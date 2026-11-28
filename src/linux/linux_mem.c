@@ -356,6 +356,8 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
     ucontext_t *u = uc;
     long err = fault_err(u);
     uint64_t addr = (uint64_t)(uintptr_t)si->si_addr;
+    // The guest window first (src/window_os.h): its first-touch commits, its PROTECT marks and its access hook
+    if (lx_window_fault(sig, si, u, err)) return;
     if (sig == SIGSEGV && access_hook && access_hook(addr)) return;   // a sealed page
     if (sig == SIGSEGV && watch_fn && (err & 2) && watch_fn(addr, (uint64_t)UC_PC(u))) return;
     plat_fault_write = (err & 2) != 0, plat_fault_pc = (uint64_t)UC_PC(u);   // for the hook
@@ -405,6 +407,8 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
     }
     signal(sig, SIG_DFL);   // returns into the faulting instruction, which faults again with the default action
 }
+
+void lx_fault_install(void) { fault_install(); }
 
 static void fault_install(void) {
     static int done;

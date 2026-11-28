@@ -31,6 +31,7 @@ typedef struct PlatConfig {
     // Prefix of every environment switch the backends read: env_prefix "DKB_" makes them DKB_LOCK_PROF, DKB_MEM_HOLES,
     // DKB_PS5_ROOT, DKB_PS5_READONLY, DKB_PS5_LOG, DKB_PS5_SCHED, DKB_PS5_INTR, DKB_PS5_CLOCK, DKB_PS5_FAULT_KB,
     // DKB_PS5_EAGER_KB, DKB_PS5_WRITE_WATCH, DKB_PS5_RAM_DIR and DKB_PS5_LANGUAGE. Upper case with the trailing '_'.
+    // <env_prefix>PS5_WRITE_WATCH=1 turns the PS5 write watch on: it is off by default (src/ps5/ps5_mem.c says why).
     const char *env_prefix;
     // Short lower-case name that starts the lines the backends write themselves ("dkb: kernel log too slow ..."), where
     // the runtime's own log is not set up yet or not reachable (PS5's kernel log, the boot log of ps5_gametext.c).
@@ -67,7 +68,8 @@ void plat_thread_detach(PlatThread *t);   // frees t; the thread runs on
 // Restricts t (NULL: the calling thread) to the logical processors in mask (bit n = processor n of the first group).
 // Returns the previous mask, 0 on failure.
 uint64_t plat_thread_affinity(PlatThread *t, uint64_t mask);
-uint32_t plat_cpu_count(void);            // logical processors of the machine (system info)
+uint32_t plat_cpu_count(void);            // logical processors of the machine (system info); PS5: the 13 the title may use,
+                                          // as plat_cpu_usable
 uint32_t plat_cpu_usable(void);           // the ones this process may run on (its affinity mask): size thread pools by it
 uint64_t plat_thread_cpu_ns(uint32_t tid);  // CPU time of the thread with id tid (plat_thread_id) so far; 0 unknown
 // The calling thread's CPU time in ns (user and kernel), fine-grained (Windows: QueryThreadCycleTime, where
@@ -408,6 +410,7 @@ typedef struct {
     uintptr_t frames[16];      // (rip is frames[0]); 0 for a fault, whose rip is exact
     // Where rip is. DKB's backends: NULL in this executable, else the file name of the module the fault is in.
     // Orbitals' backends: plat_config.exe_name, plat_config.game_module or "no module" (offset is then rip).
+    // PS5: NULL in the title (one module), "no module" otherwise: what both runtimes' crash reports read.
     const char *module;
     uintptr_t ret;             // rip in no module: the word at rsp, the caller's return address after a wild call
 } PlatCrash;

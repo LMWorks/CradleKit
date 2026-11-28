@@ -264,7 +264,8 @@ static inline void *plat_casp(void *volatile *p, void *xchg, void *cmp) {
     return cmp;
 }
 
-// ---- virtual memory: ranges reserved at fixed addresses below 2^39, their pages committed, decommitted and protected
+// ---- virtual memory: ranges reserved at fixed addresses below 2^40 (the guest window is [512 GiB, 1 TiB)), their
+// pages committed, decommitted and protected
 // at 4 KiB granularity.
 // Note: the fault and watch hooks of both runtimes are kept side by side until one guest-window model replaces them.
 enum { PLAT_PROT_NONE, PLAT_PROT_READ, PLAT_PROT_RW };
@@ -427,6 +428,7 @@ int plat_crash_host_context(uint64_t regs[16], uint8_t insn[16], uint32_t *insn_
 // to fn as one line (module+offset, the access, our first frame on the stack): a process that died there left an
 // empty log (Orbitals 25/11/2026, a load that ended with no FATAL). A driver that handles its own faults adds lines,
 // nothing else. Windows only; a no-op elsewhere (Linux signals reach plat_crash_hook's handler).
+// Linux and macOS: a fault in another module is written with a backtrace and then also given to the crash hook.
 void plat_foreign_fault_hook(void (*fn)(const char *line));
 int plat_mem_read(uint64_t addr, void *out, size_t n);    // copies n bytes, 0 instead of faulting on unmapped memory
 int plat_mem_readable(uint64_t addr, uint64_t n);         // every page of [addr, addr + n) can be read; no fault

@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// A rectangle of the input copied to the corner of a work image (gfx/post/smaa.cpp: SMAA addresses its input by
+// normalized coordinates over the whole texture, so a crop of a larger image is copied out first; with the switch
+// CG_OPT_SMAA_DIRECT on and an input that is the whole image, this pass does not run).
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(set = 0, binding = 1) uniform writeonly image2D dst;
+
+layout(push_constant) uniform Params {
+    ivec4 src_rect;   // x, y, width, height
+    ivec2 dst_offset;
+    ivec2 pad;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, pc.src_rect.zw))) return;
+    imageStore(dst, p + pc.dst_offset, vec4(texelFetch(src, p + pc.src_rect.xy, 0).rgb, 1.0));
+}

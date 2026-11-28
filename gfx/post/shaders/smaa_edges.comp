@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SMAA 1x, colour edge detection (gfx/post/smaa.cpp): our code around the MIT SMAA.hlsl (smaa/LICENSE.txt). From DKB
+// Recomp runtime/shaders/smaa/edges.glsl; gfx/tools/build_shaders.py compiles it once per SMAA_PRESET_{LOW,MEDIUM,HIGH}.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D colorTex;   // the picture at the rectangle's size, linear filter
+layout(set = 0, binding = 3) uniform writeonly image2D dst;
+
+layout(push_constant) uniform Params {
+    vec4 metrics;       // 1 / width, 1 / height, width, height
+    ivec2 dst_offset;   // unused here
+    ivec2 pad;
+} pc;
+
+#define SMAA_RT_METRICS pc.metrics
+#define SMAA_GLSL_4 1
+#define discard return float2(0.0, 0.0)
+#include "smaa/SMAA.hlsl"
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.metrics.z) || p.y >= int(pc.metrics.w)) return;
+    vec2 uv = (vec2(p) + 0.5) * pc.metrics.xy;
+    vec4 offset[3];
+    SMAAEdgeDetectionVS(uv, offset);
+    imageStore(dst, p, vec4(SMAAColorEdgeDetectionPS(uv, offset, colorTex), 0.0, 1.0));
+}

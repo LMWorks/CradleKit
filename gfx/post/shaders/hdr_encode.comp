@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// HDR encode (gfx/post/hdr.cpp): the picture to an HDR swapchain's encoding, PQ in Rec. 2020 (HDR10) or scRGB
+// (linear Rec. 709, 1.0 = 80 nits), scaled from the input rectangle to the output rectangle. One shader for what DKB
+// Recomp (runtime/shaders/hdr_encode.frag, hdr_ui.frag) and Grapnel (gpu/vk/shaders/hdr_encode.comp) each do:
+//  input 0, an SDR picture (sRGB-encoded): linearised, then lifted (lift 1: DKB's, the largest channel above the knee
+//         towards the peak, hue kept; lift 2: Grapnel's Expanded, the luminance above the knee, squared ramp), its white
+//         at the paper white.
+//  input 1, a scene-linear picture (Rec. 709, 1.0 = paper white): tone mapped by PsychoV35 (tonemap 1; psychov35.glsl)
+//         or clipped at the peak (tonemap 0).
+//  input 2, the game's own HDR10 picture (PQ, Rec. 2020): decoded to light. With PQ out, contrast and exposure 1 and no
+//         menu, its codes are written as they are (Grapnel's fast path; the switch CG_OPT_HDR_PASSTHROUGH turns it off).
+// Then Grapnel's contrast/exposure grade (RenoDX's, around mid grey, a shoulder back onto the peak), the peak limit
+// (DKB: per channel for lift 0 and 1 and clipped linear; Grapnel: by luminance for lift 2; none for the native picture),
+// and optionally the menu (premultiplied sRGB at the output's size) over it at its own white: blended in PQ codes as
+// DKB's hdr_ui.frag blends it, in light for scRGB. PQ: SMPTE ST 2084; Rec. 709 to Rec. 2020: ITU-R BT.2087.
+// gfx/tests/ref_post.h ref_hdr mirrors it; t_gpu_post compares the two.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D src;   // linear filter, clamp to edge
+layout(binding = 1) uniform writeonly image2D dst;
+layout(binding = 2) uniform sampler2D ui;    // the menu (flags bit 0), else src again and unread
+layout(push_constant) uniform P {
+    vec4 uv;          // the input rectangle in normalized coordinates: x0, y0, x1, y1
+    ivec4 dst;        // the output rectangle: x, y, width, height
+    float white;      // paper white, nits
+    float peak;       // the display's peak, nits
+    float knee;       // lift: where the highlights start (0..1 of the SDR picture's white)
+    float contrast;   // around mid grey: 1 none
+    float exposure;   // a factor on the light: 1 none
+    float ui_white;   // the menu's white, nits
+    float tm_gain;    // PsychoV35's midgray gain (1: the game's)
+    uint input_kind;  // 0 SDR sRGB, 1 scene-linear Rec. 709, 2 PQ Rec. 2020
+    uint lift;        // 0 none, 1 largest channel (DKB), 2 luminance (Grapnel)
+    uint tonemap;     // 0 clip at the peak, 1 PsychoV35
+    uint out_kind;    // 0 PQ Rec. 2020, 1 scRGB
+    uint flags;       // bit 0: the menu, bit 1: the native fast path allowed
+    ivec2 ui_offset;  // the menu rectangle's corner in its image
+    ivec2 pad;
+} pc;
+
+#include "psychov35.glsl"
+
+const float m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+const vec3 Y709 = vec3(0.2126, 0.7152, 0.0722);
+const vec3 Y2020 = vec3(0.2627, 0.6780, 0.0593);
+const mat3 to2020 = mat3(0.6274, 0.0691, 0.0164, 0.3293, 0.9195, 0.0880, 0.0433, 0.0114, 0.8956);
+const mat3 to709 = mat3(1.6605, -0.1246, -0.0182, -0.5876, 1.1329, -0.1006, -0.0728, -0.0083, 1.1187);
+
+vec3 srgb_to_linear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045))); }
+vec3 pq(vec3 nits) {
+    const vec3 l = pow(clamp(nits / 10000.0, 0.0, 1.0), vec3(m1));
+    return pow((c1 + c2 * l) / (1.0 + c3 * l), vec3(m2));
+}
+vec3 pq_decode(vec3 e) {
+    const vec3 p = pow(clamp(e, 0.0, 1.0), vec3(1.0 / m2));
+    return 10000.0 * pow(max(p - c1, 0.0) / (c2 - c3 * p), vec3(1.0 / m1));
+}
+// RenoDX's contrast (Grapnel): light relative to the paper white, around mid grey
+float grade(float y) { return pow(max(y * pc.exposure / 0.18, 0.0), pc.contrast) * 0.18; }
+// Grapnel's shoulder: above the knee k, graded light [k, m] onto [k, p] (Reinhard's rational shape)
+float shoulder(float x, float m, float p) {
+    const float k = min(1.0, 0.5 * min(m, p));
+    const float s = (m - k) / (p - k);
+    if (x <= k || abs(s - 1.0) < 1e-4) return x;
+    const float t = (x - k) / (m - k);
+    if (t >= 1.0) return p + (x - m);
+    const float b = 1.0 / (s - 1.0);
+    return k + (p - k) * t * (1.0 + b) / (t + b);
+}
+
+void main() {
+    const ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, pc.dst.zw))) return;
+    const vec2 t = (vec2(at) + 0.5) / vec2(pc.dst.zw);
+    // at 1:1 the texel itself (so the native picture's codes pass through bit for bit on any driver's filtering),
+    // else bilinear
+    const vec2 size = vec2(textureSize(src, 0));
+    const ivec2 origin = ivec2(round(pc.uv.xy * size));
+    const vec3 c = all(equal(ivec2(round((pc.uv.zw - pc.uv.xy) * size)), pc.dst.zw))
+                       ? texelFetch(src, origin + at, 0).rgb
+                       : textureLod(src, mix(pc.uv.xy, pc.uv.zw, t), 0.0).rgb;
+    const bool graded = pc.contrast != 1.0 || pc.exposure != 1.0;
+    const bool menu = (pc.flags & 1u) != 0u;
+    if (pc.input_kind == 2u && pc.out_kind == 0u && !graded && !menu && (pc.flags & 2u) != 0u) {
+        imageStore(dst, at + pc.dst.xy, vec4(c, 1.0));
+        return;
+    }
+    vec3 nits;   // Rec. 2020 light
+    if (pc.input_kind == 0u) {
+        vec3 lin = srgb_to_linear(clamp(c, 0.0, 1.0));
+        float gain = 1.0;
+        if (pc.lift == 1u) {
+            const float headroom = max(pc.peak / pc.white, 1.0), m = max(lin.r, max(lin.g, lin.b));
+            if (m > pc.knee) {
+                const float s = (m - pc.knee) / (1.0 - pc.knee);
+                gain = (m + (headroom - 1.0) * s * s) / m;
+            }
+        } else if (pc.lift == 2u) {
+            const float y = dot(lin, Y709);
+            const float over = clamp((y - pc.knee) / max(1.0 - pc.knee, 1e-3), 0.0, 1.0);
+            gain = 1.0 + (pc.peak / pc.white - 1.0) * over * over;
+        }
+        nits = max(to2020 * lin, vec3(0.0)) * pc.white * gain;
+    } else if (pc.input_kind == 1u) {
+        const vec3 lin = pc.tonemap == 1u ? psychov35(c, pc.tm_gain, pc.peak / pc.white) : c;
+        nits = max(to2020 * lin, vec3(0.0)) * pc.white;
+    } else {
+        nits = pq_decode(c);
+    }
+    const float y = dot(nits, Y2020) / pc.white;
+    if (graded && y > 1e-6) {
+        const float top = pc.peak / pc.white;
+        nits *= shoulder(grade(y), grade(top), top) / y;
+    }
+    if (pc.input_kind == 0u && pc.lift == 2u) {
+        const float yn = dot(nits, Y2020);
+        if (yn > pc.peak) nits *= pc.peak / yn;
+    } else if (pc.input_kind != 2u) {
+        nits = min(nits, vec3(pc.peak));
+    }
+    vec4 u = vec4(0.0);
+    vec3 ui_nits = vec3(0.0);
+    if (menu) {
+        u = texelFetch(ui, at + pc.ui_offset, 0);
+        if (u.a > 0.0) ui_nits = max(to2020 * srgb_to_linear(clamp(u.rgb / u.a, 0.0, 1.0)), vec3(0.0)) * pc.ui_white;
+    }
+    vec3 o;
+    if (pc.out_kind == 0u) {
+        o = pq(max(nits, vec3(0.0)));
+        if (u.a > 0.0) o = mix(o, pq(ui_nits), u.a);
+    } else {
+        if (u.a > 0.0) nits = mix(nits, ui_nits, u.a);
+        o = to709 * nits / 80.0;
+    }
+    imageStore(dst, at + pc.dst.xy, vec4(o, 1.0));
+}

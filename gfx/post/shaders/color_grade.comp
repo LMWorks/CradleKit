@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Colour adjustment (gfx/post/color.cpp): brightness, contrast around mid-grey, saturation against Rec. 709 luma, then
+// a power curve, the order and ranges of STS78721's colour profiles (DKB Recomp issue #136). From DKB Recomp
+// runtime/shaders/color_grade.comp; here the output is written at an offset into a storage image of any format.
+// The formula is mirrored by gfx/tests/ref_post.h ref_color, which the GPU test compares against.
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D src;
+layout(binding = 1) uniform writeonly image2D dst;
+layout(push_constant) uniform P {
+    ivec2 offset;       // the input rectangle's corner in src
+    ivec2 size;         // its size, the output rectangle's size
+    vec4 adj;           // brightness (added), contrast, saturation, gamma (exponent)
+    ivec2 dst_offset;   // the output rectangle's corner in dst
+    ivec2 pad;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, pc.size))) return;
+    vec3 c = texelFetch(src, p + pc.offset, 0).rgb;
+    c += pc.adj.x;
+    c = (c - 0.5) * pc.adj.y + 0.5;
+    c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, pc.adj.z);
+    c = pow(max(c, vec3(0.0)), vec3(pc.adj.w));
+    imageStore(dst, p + pc.dst_offset, vec4(clamp(c, 0.0, 1.0), 1.0));
+}

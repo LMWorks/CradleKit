@@ -26,6 +26,7 @@ Work in progress. What exists today is listed per component below; everything el
 |---|---|
 | `core/` | Version and shared definitions |
 | `driver/` | The driver kit: the PS5 RADV recipe and patches, the driver preset, the Vulkan trampolines, the display surface, the driver fault list (`driver/README.md`) |
+| `post/` | The post-process passes (FSR 1, the window filter, SMAA, CRT, colour, HDR encode; the vendor upscalers and frame generation declared) and the GPU texture transcoder (ASTC decode, BC1/BC3/BC7 encode): `include/cradlegfx/post.h`, `transcode.h`, `post/README.md` |
 
 ## Building
 
@@ -33,5 +34,7 @@ Work in progress. What exists today is listed per component below; everything el
 python3 tools/build.py --target darwin --lib gfx --run
 ```
 
-builds the OS layer, then the graphics library and its tests, and runs them. Vulkan's headers come from
+builds the OS layer, then the graphics library and its tests, and runs them. Tests named `t_gpu_*` need a Vulkan device:
+they open the system's loader at run time (on this Mac Homebrew's, with MoltenVK, KosmicKrisp and lavapipe; `VK_DRIVER_FILES`
+picks one, `CG_TEST_VK_DEVICE` filters by name), run on every device it offers and skip, passing, where there is none. Vulkan's headers come from
 `VULKAN_INC` (default: Homebrew's `vulkan-headers` keg), for every target.

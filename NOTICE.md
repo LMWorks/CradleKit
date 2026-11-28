@@ -19,6 +19,28 @@ CradleKit is distributed under the GNU General Public License, version 3 or (at 
 The full provenance of the two runtimes (what TotK Recomp itself took from others) is in their own
 `THIRD_PARTY_NOTICES.md`; the rows above are the ones that reach the platform layer.
 
+## The post-process library (`gfx/post/`)
+
+The shaders are kept as sources under `gfx/post/shaders/` and compiled into `gfx/post/spv/*_spv.h`
+(`gfx/tools/build_shaders.py`); the generated headers carry the licences of their sources.
+
+| What | Source | Licence | Here |
+|---|---|---|---|
+| FidelityFX Super Resolution 1 (EASU, RCAS): `ffx_a.h`, `ffx_fsr1.h`, unmodified | AMD FidelityFX FSR 1, as vendored by DKB Recomp `runtime/shaders/ffx/` @ `465a0f1`, Copyright (c) 2021 Advanced Micro Devices, Inc. | MIT (`gfx/post/shaders/ffx/LICENSE.txt`) | `gfx/post/shaders/ffx/`, `fsr1_con.c`, `spv/fsr_*_spv.h` |
+| SMAA 1x: `SMAA.hlsl`, `AreaTex.h`, `SearchTex.h`, unmodified | Jimenez et al., via DKB Recomp `runtime/shaders/smaa/` @ `465a0f1`, Copyright (C) 2013 Jorge Jimenez, Jose I. Echevarria, Belen Masia, Fernando Navarro, Diego Gutierrez | MIT (`gfx/post/shaders/smaa/LICENSE.txt`) | `gfx/post/shaders/smaa/`, `spv/smaa_*_spv.h`, `smaa.cpp` (lookup textures) |
+| The compute wrappers of FSR 1, SMAA, the colour adjustment, the window filter (`win_scale.comp`), the HDR lift and menu (`hdr_encode.frag`, `hdr_ui.frag`), the ASTC decoder and the BC1/BC3 encoders, and the passes' C code they are rewritten from | DKB Recomp `runtime/` @ `465a0f1` (`vk_fsr.c`, `vk_smaa.c`, `vk_crt.c`, `vk_color.c`, `vk_hdr.c`, `vk_astc.c`, `shaders/*.comp`) | GPL-3.0-or-later | `gfx/post/` |
+| The window filter's filters and sharpen; the CRT passes' compute ports and the area-weighted raster (`crt_downsample.comp`) | Hookshot, https://git.notrexed.dev/Hookshot/Hookshot, `gpu/vk/shaders/fg_scale.comp` @ `d6c5ec91` and `crt_*.comp` @ `709cbf8c`, Copyright 2026 Hookshot contributors (through DKB Recomp; identical in Grapnel) | GPL-3.0-or-later | `scale.comp`, `crt_*.comp`, `crt.cpp` |
+| crt-lottes | Timothy Lottes, libretro/slang-shaders @ `2345ee91` `crt/shaders/crt-lottes.slang` | Public domain (the dedication is kept in the file) | `crt_lottes.comp` |
+| crt-hyllian-fast | Copyright (C) 2011-2015 Hyllian, with cgwg's dotmask, ported by DariusG and hunterk; libretro/slang-shaders @ `2345ee91` | MIT (the notice is kept in the file) | `crt_hyllian.comp` |
+| zfast_crt (finemask) | Copyright (C) 2017 Greg Hogan (SoltanGris42); libretro/slang-shaders @ `2345ee91` | GPL-2.0-or-later (the notice is kept in the file; combined here under GPL-3.0-or-later) | `crt_zfast.comp` |
+| The HDR10 pass's Expanded and Native modes, the contrast/exposure grade and its shoulder | Grapnel (Longshot) `gpu/vk/shaders/hdr_encode.comp` @ `44047b8` | GPL-3.0 | `hdr_encode.comp` |
+| PsychoV35, the scene tone mapper: Grapnel's reduced form, and the line-by-line reference port its test compares against | RenoDX, https://github.com/clshortfuse/renodx (`src/games/zelda-oot-oz/scene_tonemap.slangi`, `src/shaders/tonemap/psychov/test35.hlsl`), Copyright (c) 2025 Carlos Lopez Jr.; via Grapnel `gpu/vk/eden/shader_recompiler/ir_opt/psychov35.h` and `tests/test_psychov35.py` @ `44047b8` | MIT (`gfx/post/shaders/LICENSE-renodx.md`) | `psychov35.glsl`, `gfx/tests/ref_post.h` |
+| ASTC LDR decode (tables, integer sequence decode, partitions, endpoints; matches astcenc's 8-bit decode) | LAS Recomp `runtime/nvn/astc.c` @ `da35b83a`, Copyright (c) 2026 Peiikai, as DKB Recomp ported it to compute (`runtime/shaders/astc_decode.comp`) and kept it on the CPU (`runtime/tex_astc.c`) | MIT (LAS Recomp) and GPL-3.0-or-later (DKB's compute port) | `astc_decode.comp`, `astc_tables.inc`, `gfx/tests/ref_astc.h` |
+| BC7 mode 6 encoder | Orbitals (pmocer-latibro) `runtime/shaders/bc7_encode.comp` @ `c7036a4` | GPL-3.0-or-later | `bc7_encode.comp` |
+
+The MIT notices of AMD, the SMAA authors and RenoDX are in the licence files named above, beside the sources they
+cover; Hyllian's and the public-domain dedication of crt-lottes are at the top of their shaders, as upstream has them.
+
 ## MIT notice (TotK Recomp)
 
 Orbitals keeps the same notice with this preamble: "The code written before 17/11/2026 is also available under these

@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// AMD FidelityFX Super Resolution 1, edge-adaptive spatial upsampling (EASU): the input rectangle scaled to the output
+// rectangle (gfx/post/fsr1.cpp). ffx/ffx_a.h and ffx/ffx_fsr1.h are AMD's headers, unmodified (MIT, ffx/LICENSE.txt).
+// From DKB Recomp runtime/shaders/fsr_easu.comp; here the four constant vectors come from the CPU (FsrEasuConOffset in
+// fsr1_con.c, the same function AMD's sample calls) instead of being recomputed by every invocation, and the result is
+// written at an offset into a storage image of any format (StorageImageWriteWithoutFormat).
+// Each invocation writes four pixels of a 16x16 tile, as AMD's sample does.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D src;      // linear filter, clamp to edge
+layout(set = 0, binding = 1) uniform writeonly image2D dst;
+
+layout(push_constant) uniform Params {
+    uvec4 con0, con1, con2, con3;   // FsrEasuConOffset
+    ivec4 dst_rect;                 // output rectangle: x, y, width, height
+} pc;
+
+#define A_GPU 1
+#define A_GLSL 1
+#include "ffx/ffx_a.h"
+#define FSR_EASU_F 1
+AF4 FsrEasuRF(AF2 p) { return textureGather(src, p, 0); }
+AF4 FsrEasuGF(AF2 p) { return textureGather(src, p, 1); }
+AF4 FsrEasuBF(AF2 p) { return textureGather(src, p, 2); }
+#include "ffx/ffx_fsr1.h"
+
+void put(AU2 p) {
+    if (p.x >= uint(pc.dst_rect.z) || p.y >= uint(pc.dst_rect.w)) return;
+    AF3 c;
+    FsrEasuF(c, p, pc.con0, pc.con1, pc.con2, pc.con3);
+    imageStore(dst, ivec2(p) + pc.dst_rect.xy, vec4(c, 1.0));
+}
+
+void main() {
+    AU2 p = ARmp8x8(gl_LocalInvocationID.x) + AU2(gl_WorkGroupID.x << 4u, gl_WorkGroupID.y << 4u);
+    put(p);
+    p.x += 8u;
+    put(p);
+    p.y += 8u;
+    put(p);
+    p.x -= 8u;
+    put(p);
+}

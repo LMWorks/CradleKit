@@ -1,0 +1,36 @@
+# CradleKit graphics library
+
+The graphics layer shared by the Switch static-recompilation runtimes: the game's NVN calls in, Vulkan out, on Windows,
+Linux, macOS and PS5. It is built as its own library, `libcradlegfx.a`, next to the OS layer (`libcradlekit.a`), which
+it uses and which never depends on it.
+
+Work in progress. What exists today is listed per component below; everything else is still in the runtimes.
+
+## Conventions
+
+- Public headers are C (`include/cradlegfx/`), prefix `cg_`, so C and C++ runtimes call the same interface.
+- The library is C++20 without exceptions or RTTI. Parts carried over from the runtimes may stay C.
+- No reference counting, virtual dispatch or allocation on the per-draw path.
+- What differs per game is data the runtime hands over at start-up, never a compile-time constant.
+- Every optimisation has a switch and a counter, so it can be measured on and off.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `include/cradlegfx/` | The public interface |
+| `<component>/` | One folder per component: its `*.c` / `*.cpp`, and per-target sources in `<component>/<target>/` |
+| `tests/` | Game-free tests (`t_*`) and benchmarks (`b_*`), C or C++ |
+
+| Component | What it is |
+|---|---|
+| `core/` | Version and shared definitions |
+
+## Building
+
+```sh
+python3 tools/build.py --target darwin --lib gfx --run
+```
+
+builds the OS layer, then the graphics library and its tests, and runs them. Vulkan's headers come from
+`VULKAN_INC` (default: Homebrew's `vulkan-headers` keg), for every target.

@@ -18,6 +18,7 @@ machine load, behind one C interface (`plat_*`) for Windows, Linux, macOS and PS
 | `tests/` | Game-free tests (`t_*.c`), benchmarks (`b_*.c`), `t.h` (checks), `test_config.c` (the tests' `plat_config`) |
 | `tools/build.py` | Builds the library and the tests |
 | `tools/check_api.py` | Lists names the runtimes use that `platform.h` lacks |
+| `gfx/` | The graphics library, built with `tools/build.py --lib gfx` (`gfx/README.md`) |
 
 ## Using it
 

@@ -48,8 +48,8 @@ below the window) and one query, `plat_win_written`; per range the table is fill
 (`plat_win_mark`), the OS's write watch (Windows, Linux) or write protection and faults. Faults go to the library first,
 then to the application's access hook, then to the crash hook. `src/window.c` holds all of that; a backend
 (`src/<os>/<os>_window.c`) only reserves, commits, decommits and protects host pages, installs the handler and runs the
-OS write watch (`src/window_os.h`). macOS is implemented; Linux, Windows and PS5 build but `plat_win_init` reports
-"not implemented on this OS yet", and their `*_window.c` say what to write.
+OS write watch (`src/window_os.h`). All four backends implement it; the PS5 one has only been compiled and run against a
+host-side stand-in of the console's calls (`tests/t_ps5_window_host.c`), never on a console.
 
 Build-time parameters, fields of the application's `plat_config` (0 takes the default):
 

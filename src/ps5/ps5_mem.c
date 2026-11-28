@@ -68,8 +68,8 @@
 // window (0x2_0000_0000); RADV's device-memory region, which PS5_Mesa puts at 0x40_0000_0000, is moved above the window
 // when the title is linked (the runtimes' link scripts: patch_radv_region.py, patch-radv-region.py). A reservation
 // inside the window is bookkeeping only: the pages' state goes from free to reserved.
-#define WIN_LO 0x2400000000ull
-#define WIN_HI 0x8000000000ull
+#define WIN_LO PS5_OLD_WIN_LO   // 0x24_0000_0000
+#define WIN_HI PS5_OLD_WIN_HI   // 0x80_0000_0000: the new window (ps5_window.c) starts here by default
 #define NGIB ((WIN_HI - WIN_LO) >> GIB_SHIFT)
 #define GIB_PAGES (GIB / PG)
 #define GIB_UNITS (GIB / UNIT)
@@ -685,6 +685,7 @@ int plat_mem_access_hook(int (*fn)(uint64_t addr)) {
 // of a unit without memory, where a user-mode access would have faulted into the handler.
 void ps5_back_for_syscall(const void *buf, size_t n) {
     uint64_t a = (uint64_t)(uintptr_t)buf;
+    if (ps5_win_syscall(buf, n)) return;   // the new window's (plat_win_kernel_access)
     if (!n || !in_win(a)) return;
     uint64_t e = a + n < WIN_HI ? a + n : WIN_HI;
     back_range(a, e, 0);
@@ -692,6 +693,15 @@ void ps5_back_for_syscall(const void *buf, size_t n) {
 }
 
 void plat_mem_kernel_write(const void *p, size_t n) { ps5_back_for_syscall(p, n); }
+
+// The new window's dirty table lies right below it, at the top of this window by default (ps5_window.c ck_os_table):
+// booked reserved here, so plat_mem_alloc, the stacks and memory.c's reservations never get it. Nothing of it is
+// committed here, so window_fault leaves its faults to ps5_win_fault, which backs it.
+int ps5_mem_claim(uint64_t at, uint64_t n) {
+    if (!n || at >= WIN_HI || at + n <= WIN_LO || win_state <= 0) return 0;
+    if (at < WIN_LO || n > WIN_HI - at) return -1;
+    return plat_mem_reserve(at, n, 0) ? 1 : -1;
+}
 
 // Before the GPU is given [addr, addr + n) (vk_mem_back.c, the import of a guest range as host memory): every unit of it
 // backed and marked, so no decommit gives it back and no protection change takes the GPU's access away. 1 on success;
@@ -1035,6 +1045,16 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
     uint64_t rip = (uint64_t)u->uc_mcontext.mc_rip, rsp = (uint64_t)u->uc_mcontext.mc_rsp;
     if (mem && window_fault(addr)) return;
     if (mem && (err & 2) && ww_fault(addr)) return;   // the write watch's own fault
+    // The new window (ps5_window.c, src/window.c): its tables' parts backed at their first touch, its first-touch commits
+    // and PROTECT faults, then the application's plat_win_access_hook for any address. After the old window's own two
+    // above, which take only faults of [WIN_LO, WIN_HI) that are theirs, so the access hook never sees those.
+    if (mem) {
+        uint64_t ret = plat_mem_readable(rsp, 8) ? *(const uint64_t *)(uintptr_t)rsp : 0, resume = rip;
+        if (ps5_win_fault(addr, (err & 16) ? 8 : (err & 2) ? 1 : 0, rip, ret, &resume)) {
+            if (resume != rip) u->uc_mcontext.mc_rip = (__typeof__(u->uc_mcontext.mc_rip))resume;
+            return;
+        }
+    }
     if (mem && watch_fn && (err & 2) && watch_fn(addr, rip)) return;
     if (mem && lazy_fn && reserved_page(addr) && lazy_fn(addr)) return;
     plat_fault_write = (err & 2) != 0, plat_fault_pc = rip;   // for the hook
@@ -1066,6 +1086,7 @@ static void fault_install(void) {
     sigaction(SIGILL, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL);
 }
+void ps5_fault_install(void) { fault_install(); }   // ps5_int.h: the new window's ck_os_fault_install
 
 // The window's own fault handling is on from the start: a committed page is backed at its first touch whether or not
 // the runtime installed a hook.

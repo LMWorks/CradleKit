@@ -1,0 +1,470 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// New for CradleKit.
+// The PS5 guest window's primitives (src/ps5/ps5_window.c) under the window's core (src/window.c), run on macOS over a
+// stand-in of the console's calls: direct memory is a shared memory object (allocated in 64 KiB blocks, filled with
+// 0xa5 at each allocation as the console hands back what the memory last held), sceKernelMapDirectMemory maps it,
+// sceKernelReserveVirtualRange and ps5_vrange_* are PROT_NONE mappings, sceKernelMprotect is mprotect (its GPU bits kept
+// in a table for the checks). Both files are included with their exported names changed, so the host's own backend
+// (src/darwin, linked in) is not involved; a SIGSEGV/SIGBUS handler hands faults to ps5_win_fault as ps5_mem.c's does.
+// What it covers: the reservation and the dirty table claimed in the old window, the tables backed by faults, units
+// zeroed before they are placed, eager and first-touch commits, decommit reading zero (whole units given back, partial
+// ones zeroed in place), protection per 16 KiB host page, GPU pins keeping their bits and their memory, kernel access
+// before read(), the MARKS and PROTECT sources, residency. Not the console's kernel: that is tests/t_ps5_window.c.
+// Elsewhere (the console, Linux, Windows) main returns 0.
+#if defined(__APPLE__) && !defined(__PROSPERO__)
+#define _DARWIN_C_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/ucontext.h>
+#include <unistd.h>
+
+// ---- the core's and the backend's exported names, changed (the library linked in has its own)
+#define plat_win_dirty_table t5_plat_win_dirty_table
+#define plat_win_dirty_mask t5_plat_win_dirty_mask
+#define plat_win_init t5_plat_win_init
+#define plat_win_base t5_plat_win_base
+#define plat_win_size t5_plat_win_size
+#define plat_win_host_page t5_plat_win_host_page
+#define plat_win_reserve t5_plat_win_reserve
+#define plat_win_release t5_plat_win_release
+#define plat_win_commit t5_plat_win_commit
+#define plat_win_decommit t5_plat_win_decommit
+#define plat_win_protect t5_plat_win_protect
+#define plat_win_state t5_plat_win_state
+#define plat_win_commit_policy t5_plat_win_commit_policy
+#define plat_win_mark_range t5_plat_win_mark_range
+#define plat_win_watch t5_plat_win_watch
+#define plat_win_written t5_plat_win_written
+#define plat_win_access_hook t5_plat_win_access_hook
+#define plat_win_resume_hook t5_plat_win_resume_hook
+#define plat_win_kernel_access t5_plat_win_kernel_access
+#define plat_win_read t5_plat_win_read
+#define plat_win_readable t5_plat_win_readable
+#define plat_win_gpu_pin t5_plat_win_gpu_pin
+#define plat_win_gpu_pinned_any t5_plat_win_gpu_pinned_any
+#define plat_win_stats t5_plat_win_stats
+#define plat_win_resident t5_plat_win_resident
+#define plat_win_memfd t5_plat_win_memfd
+#define ck_win_fault t5_ck_win_fault
+#define ck_win_host_prot t5_ck_win_host_prot
+#define ck_win_contains t5_ck_win_contains
+#define ck_win_resumed t5_ck_win_resumed
+#define ck_os_info t5_ck_os_info
+#define ck_os_reserve t5_ck_os_reserve
+#define ck_os_table t5_ck_os_table
+#define ck_os_commit t5_ck_os_commit
+#define ck_os_decommit t5_ck_os_decommit
+#define ck_os_protect t5_ck_os_protect
+#define ck_os_fault_install t5_ck_os_fault_install
+#define ck_os_watch t5_ck_os_watch
+#define ck_os_watch_collect t5_ck_os_watch_collect
+#define ck_os_pin t5_ck_os_pin
+#define ck_os_resident t5_ck_os_resident
+#define ck_os_memfd t5_ck_os_memfd
+
+#include "platform.h"
+#include "t.h"
+
+// ---- the console's calls, stood in for
+#define PS5_KERNEL_PROT_CPU_READ 0x01
+#define PS5_KERNEL_PROT_CPU_WRITE 0x02
+#define PS5_KERNEL_PROT_GPU_READ 0x10
+#define PS5_KERNEL_PROT_GPU_WRITE 0x20
+#define PS5_KERNEL_MAP_FIXED 0x10
+#define PS5_KERNEL_DIRECT_TYPE_CPU 12
+#define PS5_KERNEL_PAGE_SIZE ((size_t)0x4000)
+#define PS5_SHM_NO_PLACE ((int)0x80ff0101)
+
+#define FAKE_DM (512ull << 20)
+#define BLK 0x10000ull
+#define NBLK (FAKE_DM / BLK)
+#define TRACK_LO 0x8000000000ull   // the default window's first 64 MiB: their host pages' protection is kept
+#define TRACK_N 4096
+static int dm_fd = -1;
+static uint8_t *dm_view;
+static uint8_t blk_used[NBLK];
+static int64_t blocks_live, maps_scratch, maps_fixed;
+static int kprot_of[TRACK_N];   // the last protection given to each tracked host page (GPU bits included)
+
+static int host_prot(int p) {
+    return (p & PS5_KERNEL_PROT_CPU_WRITE ? PROT_READ | PROT_WRITE : 0) | (p & PS5_KERNEL_PROT_CPU_READ ? PROT_READ : 0);
+}
+static void track(uint64_t a, uint64_t len, int p) {
+    for (uint64_t h = a & ~0x3fffull; h < a + len; h += 0x4000)
+        if (h >= TRACK_LO && h < TRACK_LO + TRACK_N * 0x4000ull) kprot_of[(h - TRACK_LO) / 0x4000] = p;
+}
+static int32_t sceKernelAllocateDirectMemory(int64_t lo, int64_t hi, size_t len, size_t align, int type, int64_t *out) {
+    (void)lo, (void)hi, (void)align, (void)type;
+    uint64_t n = (len + BLK - 1) / BLK;
+    for (uint64_t i = 0; i + n <= NBLK; i++) {
+        uint64_t k = 0;
+        while (k < n && !blk_used[i + k]) k++;
+        if (k < n) {
+            i += k;
+            continue;
+        }
+        memset(blk_used + i, 1, (size_t)n);
+        memset(dm_view + i * BLK, 0xa5, (size_t)(n * BLK));   // what the memory last held
+        blocks_live += (int64_t)n;
+        *out = (int64_t)(i * BLK);
+        return 0;
+    }
+    return -1;
+}
+static int32_t sceKernelReleaseDirectMemory(int64_t start, size_t len) {
+    uint64_t i = (uint64_t)start / BLK, n = (len + BLK - 1) / BLK;
+    memset(blk_used + i, 0, (size_t)n);
+    blocks_live -= (int64_t)n;
+    return 0;
+}
+static int32_t sceKernelMapDirectMemory(void **addr, size_t len, int prot, int flags, int64_t start, size_t align) {
+    (void)align;
+    int fixed = flags & PS5_KERNEL_MAP_FIXED;
+    void *p = mmap(fixed ? *addr : NULL, len, host_prot(prot), MAP_SHARED | (fixed ? MAP_FIXED : 0), dm_fd, start);
+    if (p == MAP_FAILED) return -1;
+    if (fixed) maps_fixed++, track((uint64_t)(uintptr_t)p, len, prot);
+    else maps_scratch++;
+    *addr = p;
+    return 0;
+}
+static int32_t sceKernelMunmap(void *a, size_t len) { return munmap(a, len) ? -1 : 0; }
+static int32_t sceKernelReserveVirtualRange(void **addr, size_t len, int flags, size_t align) {
+    (void)align;
+    if (!(flags & PS5_KERNEL_MAP_FIXED)) return -1;
+    void *p = mmap(*addr, len, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    if (p == MAP_FAILED) return -1;
+    track((uint64_t)(uintptr_t)p, len, 0);
+    *addr = p;
+    return 0;
+}
+static int32_t sceKernelMprotect(const void *a, size_t len, int prot) {
+    if (mprotect((void *)(uintptr_t)a, len, host_prot(prot))) return -1;
+    track((uint64_t)(uintptr_t)a, len, prot);
+    return 0;
+}
+static int64_t sceKernelGetDirectMemorySize(void) { return (int64_t)FAKE_DM; }
+static int vm_fixed(uint64_t at, uint64_t len) {   // PROT_NONE at exactly at, refused when anything is there
+    mach_vm_address_t a = at;
+    if (mach_vm_allocate(mach_task_self(), &a, len, VM_FLAGS_FIXED) != KERN_SUCCESS) return PS5_SHM_NO_PLACE;
+    mach_vm_protect(mach_task_self(), a, len, FALSE, VM_PROT_NONE);
+    return 0;
+}
+static int ps5_vrange_reserve_at(void *address, size_t bytes) { return vm_fixed((uint64_t)(uintptr_t)address, bytes); }
+static int ps5_vrange_reserve(size_t bytes, void *hint, size_t alignment, void **base) {
+    (void)hint;
+    uint8_t *p = mmap(NULL, bytes + alignment, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) return -1;
+    uint8_t *a = (uint8_t *)(((uintptr_t)p + alignment - 1) & ~(uintptr_t)(alignment - 1));
+    if (a > p) munmap(p, (size_t)(a - p));
+    if (a + bytes < p + bytes + alignment) munmap(a + bytes, (size_t)(p + bytes + alignment - (a + bytes)));
+    *base = a;
+    return 0;
+}
+static int ps5_vrange_release(void *base, size_t bytes) { return munmap(base, bytes); }
+
+// ---- the rest of the backend, stood in for
+static int env_protect = 1;
+static uint64_t claimed_at, claimed_n;
+const char *ps5_getenv(const char *suffix) { return !strcmp(suffix, "WIN_PROTECT") && env_protect ? "1" : NULL; }
+int ps5_window_reserved(void) { return 1; }
+// The old window holds the range below the new one: reserved already, booked here
+int ps5_mem_claim(uint64_t at, uint64_t n) {
+    if (at + n != TRACK_LO) return 0;
+    if (vm_fixed(at, n)) return -1;
+    claimed_at = at, claimed_n = n;
+    return 1;
+}
+static void fault_install_here(void);
+void ps5_fault_install(void) { fault_install_here(); }
+
+#include "../src/window.c"
+#include "../src/ps5/ps5_window.c"
+
+// ---- faults: ps5_mem.c's order, reduced to the new window; a probe that faults for good jumps back
+static sigjmp_buf probe_jb;
+static volatile int probing, faults_seen;
+static void handler(int sig, siginfo_t *si, void *uc) {
+    ucontext_t *u = uc;
+    int access = 0;
+#if defined(__aarch64__)
+    uint64_t esr = (uint64_t)u->uc_mcontext->__es.__esr, ec = (esr >> 26) & 0x3f;
+    access = (ec == 0x20 || ec == 0x21) ? 8 : ((ec == 0x24 || ec == 0x25) && (esr & (1u << 6))) ? 1 : 0;
+    uint64_t pc = (uint64_t)__darwin_arm_thread_state64_get_pc(u->uc_mcontext->__ss);
+#else
+    access = (u->uc_mcontext->__es.__err & 2) ? 1 : 0;
+    uint64_t pc = (uint64_t)u->uc_mcontext->__ss.__rip;
+#endif
+    uint64_t resume = pc;
+    faults_seen++;
+    if (ps5_win_fault((uint64_t)(uintptr_t)si->si_addr, access, pc, 0, &resume)) return;
+    if (probing) siglongjmp(probe_jb, 1);
+    signal(sig, SIG_DFL);
+}
+static void fault_install_here(void) {
+    struct sigaction sa = {.sa_sigaction = handler, .sa_flags = SA_SIGINFO | SA_NODEFER};
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+}
+// 1 when the access went through (after any number of faults the library answered)
+static int try_write(uint64_t a, uint8_t v) {
+    probing = 1;
+    if (sigsetjmp(probe_jb, 1)) {
+        probing = 0;
+        return 0;
+    }
+    *(volatile uint8_t *)(uintptr_t)a = v;
+    probing = 0;
+    return 1;
+}
+static int try_read(uint64_t a, uint8_t *v) {
+    probing = 1;
+    if (sigsetjmp(probe_jb, 1)) {
+        probing = 0;
+        return 0;
+    }
+    *v = *(volatile uint8_t *)(uintptr_t)a;
+    probing = 0;
+    return 1;
+}
+
+#define KB 1024ull
+#define MB (1024 * KB)
+#define GB (1024 * MB)
+#define PG 4096ull
+#define CRW (PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE)
+#define GRW (PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE)
+static uint64_t B;
+static int kp(uint64_t h) { return kprot_of[(h - TRACK_LO) / 0x4000]; }
+static int all_zero(uint64_t a, uint64_t n) {
+    for (uint64_t i = 0; i < n; i++)
+        if (((volatile uint8_t *)(uintptr_t)a)[i]) return 0;
+    return 1;
+}
+static int unit_backed(uint64_t a) { return (upeek(a & ~(UNIT - 1)) & U_BACKED) != 0; }
+
+int main(void) {
+    char name[] = "/ck-ps5w-XXXXXX";
+    snprintf(name + 9, 7, "%06d", (int)(getpid() % 1000000));
+    dm_fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (dm_fd < 0) {
+        perror("shm_open");
+        return 1;
+    }
+    shm_unlink(name);
+    if (ftruncate(dm_fd, (off_t)FAKE_DM)) {
+        perror("ftruncate");
+        return 1;
+    }
+    dm_view = mmap(NULL, FAKE_DM, PROT_READ | PROT_WRITE, MAP_SHARED, dm_fd, 0);
+    T_CHECK(dm_view != MAP_FAILED);
+
+    // 1. init: the window, the dirty table claimed in the old window right below it, the tables reserved
+    const char *why = NULL;
+    int up = plat_win_init(&why);
+    T_CHECK(up);
+    if (!up) {
+        fprintf(stderr, "plat_win_init: %s\n", why ? why : "?");
+        return T_DONE();
+    }
+    B = plat_win_base();
+    T_EQ_U64(B, PLAT_WIN_DEFAULT_BASE);
+    T_EQ_U64(plat_win_host_page(), 16384);
+    T_EQ_U64((uint64_t)(uintptr_t)plat_win_dirty_table, PLAT_WIN_DIRTY_AT(B, plat_win_size()));
+    T_EQ_U64(claimed_at, B - plat_win_size() / 4096);
+    T_EQ_U64(claimed_n, plat_win_size() / 4096);
+    T_EQ_U64(P.nt, 4);                            // units, dirty, pages, host pages
+    T_CHECK(P.t[1].claimed && P.t[1].shift == 12 && P.t[2].shift == 12 && P.t[3].shift == 14 && P.t[0].shift == 16);
+    T_EQ_U64(P.parts, 0);                         // nothing backed until touched
+    CkOsInfo o;
+    env_protect = 0;
+    ck_os_info(&o);
+    T_CHECK(!(o.sources & CK_SRC_PROTECT) && o.default_source == PLAT_WIN_SRC_MARKS && o.pin_grain == 65536);
+    env_protect = 1;
+    ck_os_info(&o);
+    T_CHECK(o.sources & CK_SRC_PROTECT);
+    T_CHECK(!ck_os_reserve(B, plat_win_size(), &why));   // once only
+
+    // 2. eager commit: one unit, zeroed before it was placed (the allocation was filled with 0xa5)
+    uint64_t r = B + 1 * MB;
+    T_CHECK(plat_win_reserve(r, 32 * MB));
+    int64_t scratch0 = maps_scratch, fixed0 = maps_fixed;
+    T_CHECK(plat_win_commit(r, 64 * KB, PLAT_WIN_RW, 0));
+    T_EQ_U64(P.units, 1);
+    T_CHECK(unit_backed(r));
+    // every placement (the unit, and the tables' parts the commit touched) zeroed at a scratch mapping first
+    T_CHECK(maps_fixed - fixed0 >= 1);
+    T_EQ_U64(maps_scratch - scratch0, maps_fixed - fixed0);
+    T_CHECK(all_zero(r, 64 * KB));
+    for (int k = 0; k < 4; k++) T_EQ_U64(kp(r + k * 16 * KB), CRW);
+    T_CHECK(P.parts >= 1);   // the units' table's first part (and the core's tables, touched by faults)
+
+    // 3. a unit backed for one host page: the others inaccessible
+    uint64_t u2 = r + 64 * KB;
+    T_CHECK(plat_win_commit(u2, 16 * KB, PLAT_WIN_R, 0));
+    T_EQ_U64(P.units, 2);
+    T_EQ_U64(kp(u2), PS5_KERNEL_PROT_CPU_READ);
+    T_EQ_U64(kp(u2 + 16 * KB), 0);
+    uint8_t v = 1;
+    T_CHECK(try_read(u2, &v) && v == 0);
+    T_CHECK(!try_write(u2, 1));                  // read-only for the guest
+    T_CHECK(!try_write(u2 + 16 * KB, 1));        // not committed
+    T_CHECK(plat_win_commit(u2 + 16 * KB, 16 * KB, PLAT_WIN_RW, 0));   // the same unit: no new one
+    T_EQ_U64(P.units, 2);
+    T_EQ_U64(kp(u2 + 16 * KB), CRW);
+    T_CHECK(try_write(u2 + 16 * KB, 3));
+
+    // 4. first touch: the 1 MiB chunk around it backed, 16 units
+    uint64_t t0 = r + 4 * MB;
+    T_CHECK(plat_win_commit(t0, 8 * MB, PLAT_WIN_RW, PLAT_WIN_ON_TOUCH));
+    T_EQ_U64(P.units, 2);
+    T_CHECK(!unit_backed(t0));
+    int f0 = faults_seen;
+    T_CHECK(try_write(t0 + 300 * KB, 7));
+    T_CHECK(faults_seen > f0);
+    T_EQ_U64(P.units, 18);
+    PlatWinStats s;
+    plat_win_stats(&s);
+    T_EQ_U64(s.touch_faults, 1);
+    T_EQ_U64(s.backed, 1 * MB + 96 * KB);   // 16 units, and the four host pages of 2. and two of 3.
+    T_CHECK(all_zero(t0, 300 * KB) && all_zero(t0 + 300 * KB + 1, MB - 300 * KB - 1));
+
+    // 5. decommit: whole units given back (their memory released), reading zero when committed again
+    int64_t live = blocks_live;
+    T_CHECK(plat_win_decommit(t0, 8 * MB));
+    T_EQ_U64(P.units, 2);
+    T_EQ_U64(live - blocks_live, 16);
+    T_CHECK(!unit_backed(t0));
+    T_EQ_U64(kp(t0), 0);
+    T_CHECK(plat_win_commit(t0, 64 * KB, PLAT_WIN_RW, PLAT_WIN_EAGER));
+    T_CHECK(all_zero(t0, 64 * KB));
+
+    // 6. a unit partly decommitted: its host page zeroed in place and left inaccessible, the unit kept; given back when
+    // its last host page goes
+    uint64_t p0 = r + 16 * MB;
+    T_CHECK(plat_win_commit(p0, 64 * KB, PLAT_WIN_RW, PLAT_WIN_EAGER));
+    memset((void *)(uintptr_t)p0, 0x11, 64 * KB);
+    uint64_t units = P.units;
+    T_CHECK(plat_win_decommit(p0, 16 * KB));
+    T_EQ_U64(P.units, units);
+    T_CHECK(unit_backed(p0));
+    T_EQ_U64(kp(p0), 0);
+    T_CHECK(!try_read(p0, &v));
+    T_EQ_U64(*(volatile uint8_t *)(uintptr_t)(p0 + 16 * KB), 0x11);
+    T_CHECK(plat_win_commit(p0, 16 * KB, PLAT_WIN_RW, 0));
+    T_CHECK(all_zero(p0, 16 * KB));
+    T_CHECK(plat_win_decommit(p0 + 16 * KB, 48 * KB));   // the rest: the unit keeps p0's host page
+    T_CHECK(unit_backed(p0));
+    T_CHECK(plat_win_decommit(p0, 16 * KB));             // and now none
+    T_CHECK(!unit_backed(p0));
+    T_EQ_U64(P.units, units - 1);
+
+    // 7. protection per host page: two guest pages straddling a host-page boundary
+    uint64_t hb = r + 20 * MB + 16 * KB;   // a host page boundary
+    T_CHECK(plat_win_commit(hb - PG, PG, PLAT_WIN_RW, 0));
+    T_CHECK(plat_win_commit(hb, PG, PLAT_WIN_R, 0));
+    T_EQ_U64(kp(hb - 16 * KB), CRW);
+    T_EQ_U64(kp(hb), PS5_KERNEL_PROT_CPU_READ);
+    T_CHECK(try_write(hb - 1, 1));
+    T_CHECK(!try_write(hb, 1));
+    T_CHECK(plat_win_protect(hb, PG, PLAT_WIN_RW));
+    T_EQ_U64(kp(hb), CRW);
+    T_CHECK(try_write(hb, 1));
+    T_CHECK(plat_win_protect(hb - PG, PG, PLAT_WIN_R));
+    T_EQ_U64(kp(hb - 16 * KB), PS5_KERNEL_PROT_CPU_READ);
+
+    // 8. GPU pins: the unit keeps the GPU's bits through protection changes and its memory through a decommit
+    uint64_t g0 = r + 24 * MB;
+    T_CHECK(plat_win_commit(g0, 128 * KB, PLAT_WIN_RW, PLAT_WIN_EAGER));
+    memset((void *)(uintptr_t)g0, 0x22, 128 * KB);
+    T_CHECK(plat_win_gpu_pin(g0 + 4 * KB, 8 * KB));   // rounded out to its unit
+    T_EQ_U64(P.pinned, 1);
+    T_CHECK(plat_win_gpu_pinned_any(g0, PG) && !plat_win_gpu_pinned_any(g0 + 64 * KB, PG));
+    for (int k = 0; k < 4; k++) T_EQ_U64(kp(g0 + k * 16 * KB), CRW | GRW);
+    T_EQ_U64(kp(g0 + 64 * KB), CRW);
+    T_CHECK(plat_win_protect(g0, 16 * KB, PLAT_WIN_R));
+    T_EQ_U64(kp(g0), PS5_KERNEL_PROT_CPU_READ | GRW);
+    units = P.units;
+    T_CHECK(plat_win_decommit(g0, 128 * KB));
+    T_EQ_U64(P.units, units - 1);      // the second unit given back, the pinned one kept
+    T_CHECK(unit_backed(g0) && !unit_backed(g0 + 64 * KB));
+    for (int k = 0; k < 4; k++) T_EQ_U64(kp(g0 + k * 16 * KB), GRW);
+    T_CHECK(plat_win_commit(g0, 64 * KB, PLAT_WIN_RW, 0));
+    T_EQ_U64(kp(g0), CRW | GRW);
+    T_CHECK(all_zero(g0, 64 * KB));
+
+    // 9. kernel access before read(): a first-touch page is EFAULT to the kernel until it is backed
+    uint64_t k0 = r + 28 * MB;
+    T_CHECK(plat_win_commit(k0, 256 * KB, PLAT_WIN_RW, PLAT_WIN_ON_TOUCH));
+    T_EQ_U64(plat_win_watch(k0, 256 * KB, PLAT_WIN_SRC_DEFAULT), PLAT_WIN_SRC_MARKS);
+    int fds[2];
+    T_CHECK(!pipe(fds));
+    char msg[100];
+    memset(msg, 'x', sizeof msg);
+    T_CHECK(write(fds[1], msg, sizeof msg) == (ssize_t)sizeof msg);
+    errno = 0;
+    T_CHECK(read(fds[0], (void *)(uintptr_t)(k0 + 8 * KB), sizeof msg) < 0 && errno == EFAULT);
+    T_CHECK(ps5_win_syscall((void *)(uintptr_t)(k0 + 8 * KB), sizeof msg));
+    T_CHECK(read(fds[0], (void *)(uintptr_t)(k0 + 8 * KB), sizeof msg) == (ssize_t)sizeof msg);
+    T_CHECK(!memcmp((void *)(uintptr_t)(k0 + 8 * KB), msg, sizeof msg));
+    uint64_t pages[16];
+    T_EQ_U64(plat_win_written(k0, 256 * KB, pages, 16, 0), 1);   // the kernel's write marked
+    T_EQ_U64(pages[0], k0 + 8 * KB);
+    close(fds[0]), close(fds[1]);
+    T_CHECK(!ps5_win_syscall(&msg, sizeof msg));   // not the window's
+
+    // 10. MARKS (the default): lifted code's stores into the table, which is backed by its first faults
+    uint64_t m0 = B + 5 * GB;   // a GiB of its own: new parts of the tables
+    uint64_t parts = P.parts;
+    T_CHECK(plat_win_reserve(m0, MB) && plat_win_commit(m0, MB, PLAT_WIN_RW, PLAT_WIN_EAGER));
+    T_CHECK(P.parts >= parts + 2);   // the page and dirty tables' parts of that GiB, backed by the core's own faults
+    T_EQ_U64(plat_win_watch(m0, MB, PLAT_WIN_SRC_DEFAULT), PLAT_WIN_SRC_MARKS);
+    T_EQ_U64(plat_win_watch(m0, MB, PLAT_WIN_SRC_OSWATCH), (uint64_t)-1);
+    *(volatile uint8_t *)(uintptr_t)(m0 + 5 * PG) = 1;
+    plat_win_mark(m0 + 5 * PG, 1);
+    T_EQ_U64(plat_win_written(m0, MB, pages, 16, 0), 1);
+    T_EQ_U64(pages[0], m0 + 5 * PG);
+    T_EQ_U64(plat_win_written(m0, MB, pages, 16, 0), 0);
+    uint64_t d0 = B + 9 * GB;   // a mark into a part of the dirty table nothing touched yet: backed by the fault
+    parts = P.parts;
+    f0 = faults_seen;
+    plat_win_mark(d0, 1);
+    T_CHECK(faults_seen > f0 && P.parts == parts + 1);
+    T_EQ_U64(plat_win_dirty_table[(d0 >> 12) & plat_win_dirty_mask], 1);
+
+    // 11. PROTECT (on here: WIN_PROTECT=1): the host page write-protected, its first write marks, the query arms again
+    T_EQ_U64(plat_win_watch(m0, MB, PLAT_WIN_SRC_PROTECT), PLAT_WIN_SRC_PROTECT);
+    uint64_t w0 = r + 4 * MB;   // the unit committed again in 5., in the tracked range
+    T_EQ_U64(plat_win_watch(w0, 64 * KB, PLAT_WIN_SRC_PROTECT), PLAT_WIN_SRC_PROTECT);
+    T_EQ_U64(kp(w0), PS5_KERNEL_PROT_CPU_READ);
+    T_CHECK(try_write(w0 + 16 * KB + 8, 9));
+    T_EQ_U64(kp(w0 + 16 * KB), CRW);
+    T_EQ_U64(kp(w0), PS5_KERNEL_PROT_CPU_READ);
+    T_EQ_U64(plat_win_written(w0, 64 * KB, pages, 16, 0), 4);   // every guest page of the host page
+    T_EQ_U64(kp(w0 + 16 * KB), PS5_KERNEL_PROT_CPU_READ);
+
+    // 12. residency: the backed units of a range
+    T_EQ_U64(plat_win_resident(g0, 128 * KB), 64 * KB);
+    T_EQ_U64(plat_win_resident(B + 100 * GB, 4 * GB), 0);
+    T_EQ_U64(plat_win_resident(B, plat_win_size()), P.units * 64 * KB);
+
+    // 13. a fault outside the window and its tables: not the library's
+    T_CHECK(!try_write(B + plat_win_size() + 64 * KB, 1));
+    char line[300];
+    ps5_win_report(line, sizeof line);
+    printf("%s\n", line);
+    T_EQ_U64(P.failures, 0);
+    return T_DONE();
+}
+
+#else
+int main(void) { return 0; }
+#endif

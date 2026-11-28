@@ -26,6 +26,18 @@ int ps5_window_reserved(void);   // 1 when the guest window was granted at load
 int32_t ps5_window_error(void);  // the kernel's answer when it was refused
 void ps5_mem_settings(void);     // env.txt was read: the window's settings are read again
 uint64_t ps5_backed_bytes(void); // guest window memory backed now
+// The old plat_mem_* window, reserved at load; the new one (ps5_window.c, plat_win_*) must lie outside it
+#define PS5_OLD_WIN_LO 0x2400000000ull
+#define PS5_OLD_WIN_HI 0x8000000000ull
+void ps5_fault_install(void);   // the process's fault handler (idempotent)
+// [at, at + n) booked reserved in the old window for a table of the new one (its dirty table lies right below it): 1
+// claimed, 0 the range is not the old window's (or the old window was refused), -1 the old window's but taken
+int ps5_mem_claim(uint64_t at, uint64_t n);
+
+// ps5_window.c: the new window's side of the fault handler and of system calls
+int ps5_win_fault(uint64_t addr, int access, uint64_t pc, uint64_t ret, uint64_t *resume);   // 1: run it again
+int ps5_win_syscall(const void *buf, size_t n);   // 1 when buf is the new window's (its pages backed now)
+void ps5_win_report(char *out, size_t cap);       // a line of the new window's counters
 
 // ps5_sync.c
 void ps5_clock_syscall(void);   // <env_prefix>PS5_CLOCK=syscall: the monotonic clock from clock_gettime from now on

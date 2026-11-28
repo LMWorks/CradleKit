@@ -408,9 +408,9 @@ typedef struct {
     uint64_t addr;             // its address when access >= 0
     int nframes;               // abort and invalid parameter: return addresses in this executable, innermost first
     uintptr_t frames[16];      // (rip is frames[0]); 0 for a fault, whose rip is exact
-    // Where rip is. DKB's backends: NULL in this executable, else the file name of the module the fault is in.
-    // Orbitals' backends: plat_config.exe_name, plat_config.game_module or "no module" (offset is then rip).
-    // PS5: NULL in the title (one module), "no module" otherwise: what both runtimes' crash reports read.
+    // Where rip is: NULL in this executable, plat_config.game_module in the game code library, "no module" in none
+    // (offset is then rip), else the file name of the module. (DKB's reports look lifted functions up only for NULL;
+    // Orbitals' print the executable's own name for NULL.) PS5 has one module: NULL in the title, "no module" otherwise.
     const char *module;
     uintptr_t ret;             // rip in no module: the word at rsp, the caller's return address after a wild call
 } PlatCrash;

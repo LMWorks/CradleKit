@@ -11,6 +11,7 @@ monolithic `win32.c`, taking every `plat_*` either implements):
 | `win32_fs.c` | Files and file system (UTF-16 paths) |
 | `win32_sys.c` | Process, child processes, environment, desktop and libraries |
 | `win32_load.c` | Machine load (CPU, PDH for temperature and GPU), commit and working-set queries, desktop shortcut |
+| `link.txt` | The system libraries (and `-static`) a program linking the backend adds, one flag per line |
 
 Not in the backend: `plat_clipboard_set` (common.c calls the application's `plat_clipboard_hook`), and anything named
 after a game: environment switches are `plat_config.env_prefix` + name, module names come from `plat_config.exe_name` and

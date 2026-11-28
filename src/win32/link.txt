@@ -1,0 +1,10 @@
+# Linked by every program that uses the Windows backend, one flag per line (tools/build.py).
+-static
+-lpsapi
+-lbcrypt
+-lwinmm
+-ladvapi32
+-luser32
+-lshell32
+-lole32
+-luuid

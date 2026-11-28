@@ -170,8 +170,6 @@ static volatile uint64_t lazy_base, lazy_end, lazy_faults;
 #define LAZY_MAP_CHUNKS ((16ull << 30) >> LAZY_CHUNK_SHIFT)
 static volatile uint64_t lazy_map[LAZY_MAP_CHUNKS / 64];
 
-static void fault_install(void);
-
 // Clears the bits of the chunks in [lo, hi), offsets from lazy_base, chunk-aligned.
 static void lazy_map_clear(uint64_t lo, uint64_t hi) {
     uint64_t c0 = lo >> LAZY_CHUNK_SHIFT, c1 = hi >> LAZY_CHUNK_SHIFT;
@@ -355,7 +353,8 @@ static LONG fault_continue(EXCEPTION_POINTERS *ep) {
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
-// Registered first, before the crash handler; no lock. Each runtime installs only its own hooks, and the order keeps
+// Registered first, before the crash handler (added with first = 0, so it stays behind this one whichever of the two
+// is installed first); no lock. Each runtime installs only its own hooks, and the order keeps
 // what each of them saw alone:
 //  1. DKB's probe hook (memory.c's guarded PAGE_NOACCESS pages: GPU-owned pages and the read probe's), reads and
 //     writes, before anything else: the lazy-heap path below lets a read on a committed page that is not readable go
@@ -366,9 +365,13 @@ static LONG fault_continue(EXCEPTION_POINTERS *ep) {
 //     through to the crash handler.
 //  4. Writes only (ExceptionInformation[0] == 1): Orbitals' watch hook, which also gets the faulting instruction, then
 //     the fault hook of both. Reads are not trapped there (plat_mem_poke cannot, so memory.c sets no read traps).
+// Before all of them, the guest window (win32_window.c window_fault: its tables' commit on touch, the core's own faults,
+// then the application's access hook), as platform.h orders the faults. It rewrites Rip itself through the window's
+// resume hook, so a fault it takes does not also go through fault_continue (the old interface's fault-return hook).
 static LONG CALLBACK fault_veh(EXCEPTION_POINTERS *ep) {
     const EXCEPTION_RECORD *er = ep->ExceptionRecord;
     if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    if (window_fault(ep)) return EXCEPTION_CONTINUE_EXECUTION;
     uint64_t a = (uint64_t)er->ExceptionInformation[1];
     ULONG_PTR kind = er->ExceptionInformation[0];   // 0 read, 1 write, 8 execute
     int (*pf)(uint64_t, int, uint64_t) = __atomic_load_n(&probe_fault, __ATOMIC_ACQUIRE);
@@ -399,7 +402,7 @@ static LONG CALLBACK fault_veh(EXCEPTION_POINTERS *ep) {
     return fh && fh(a) ? fault_continue(ep) : EXCEPTION_CONTINUE_SEARCH;
 }
 
-static void fault_install(void) {
+void fault_install(void) {
     static volatile LONG done;
     if (!InterlockedExchange(&done, 1)) AddVectoredExceptionHandler(1, fault_veh);
 }

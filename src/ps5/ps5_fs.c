@@ -57,8 +57,13 @@ int ps5_readonly(void) {
     return ro_mode;
 }
 
+// After env.txt was read: its <env_prefix>PS5_ROOT moves the data root for everything after (env.txt itself is always
+// read from the root found without it). A test title built beside a game's own title keeps its env.txt in a folder of
+// its own and points the root at the game's data, read-only.
 void ps5_settings_reread(void) {
     ro_mode = -1;
+    const char *e = ps5_getenv("PS5_ROOT");
+    if (e && *e && strcmp(e, data_root)) snprintf(data_root, sizeof data_root, "%s", e);
     ps5_ram_reread();
 }
 

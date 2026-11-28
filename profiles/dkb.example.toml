@@ -1,0 +1,21 @@
+# DKB Recomp's games (Bananza, TotK) with the merged lifter: its own real choices, every fix on. Copy to
+# profiles/<game>.toml, add `patches` (the game's table, kept here) and, if wanted, [build_ids].
+name = "dkb"
+# patches = "dkb-458752.patches"
+# modules = ["main", "sdk"]         # Bananza 458752 has no subsdk0
+
+[options]
+reg_locals = 10                     # measured on Bananza: 59.2 against 58.8 fps at 6
+setjmp = "callsite"                 # DKB's runtime arms a host jmp_buf per call (rt_setjmp_arm)
+marker = "DKB_RECOMP_GENERATED_FROM_GAME_CODE"   # tools/check_content.py refuses files carrying it
+# cntfrq: the default rt_tick_hz() is DKB's runtime function (19.2 MHz for TotK, 31.25 MHz for Bananza)
+
+# To reproduce DKB's lifter @ 465a0f1 byte for byte (tools/equiv.py), add:
+# stlr = "release"
+# cntfrq = "19200000ull"
+# loop_barrier = false
+# adrp_clobber_check = false
+# padded_prologues = false
+# pacga = false
+# fp16_sign = false
+# tool_name = "recomp"

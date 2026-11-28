@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Options, profiles, the parameterised layout, the LZ4 fallback, and what each option changes in the lifted C."""
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from cradlelift import layout, lz4block  # noqa: E402
+from cradlelift.lifter import Lifter  # noqa: E402
+from cradlelift.options import NOT_YET, Options, OptionError  # noqa: E402
+
+PC = 0x7000001000
+
+
+def lift(w, **opt):
+    return Lifter(0x7000000000, 'c', Options(**opt)).lift(w, PC)
+
+
+class Layout(unittest.TestCase):
+    SIZES = {'main': 0x2810000, 'subsdk0': 0x6b000, 'sdk': 0xff0000}
+
+    def test_current(self):
+        # DKB's and Orbitals' layout: 448 GiB, 2 MiB alignment, load order main, subsdk*, sdk
+        got = layout.place(self.SIZES)
+        self.assertEqual(got, [('main', 0x7000000000, 0x2810000), ('subsdk0', 0x7002a00000, 0x6b000),
+                               ('sdk', 0x7002c00000, 0xff0000)])
+
+    def test_shared_window(self):
+        got = layout.place(self.SIZES, layout.SHARED)
+        self.assertEqual(got[0][1], 0x8000000000 + 0x8000000)
+        self.assertTrue(all(b % 0x200000 == 0 for _, b, _ in got))
+        self.assertLess(got[-1][1] + got[-1][2], 0x10000000000)
+
+    def test_eden_window(self):
+        got = layout.place(self.SIZES, layout.Window(base=0, module_offset=0x80000000))
+        self.assertEqual(got[0][1], 0x80000000)
+
+    def test_limit_and_alignment(self):
+        with self.assertRaises(ValueError):
+            layout.place(self.SIZES, layout.Window(module_offset=0x7000000000, limit=0x7002000000))
+        with self.assertRaises(ValueError):
+            layout.Window(module_offset=0x7000001000)
+
+
+class OptionChecks(unittest.TestCase):
+    def test_not_yet(self):
+        for name in NOT_YET:
+            with self.assertRaisesRegex(OptionError, 'not implemented yet'):
+                Options(**{name: 1 if name == 'mem_base' else True})
+
+    def test_bad_values(self):
+        for kw in ({'stlr': 'relaxed'}, {'setjmp': 'x'}, {'pac_branches': 'some'}, {'reg_locals': 40}):
+            with self.assertRaises(OptionError):
+                Options(**kw)
+        with self.assertRaises(OptionError):
+            Options.from_dict({'no_such_option': 1})
+        with self.assertRaises(OptionError):
+            Options.from_dict({'loop_barrier': 'yes'})
+
+
+class Emitted(unittest.TestCase):
+    STLR = 0xC89FFC41    # stlr x1, [x2]
+    CNTFRQ = 0xD53BE003  # mrs x3, cntfrq_el0
+    BRAA = 0xD71F0820    # braa x1, x0
+    RETAA = 0xD65F0BFF
+    PACGA = 0x9AC23020   # pacga x0, x1, x2
+    FNEG8H = 0x6EF8F820  # fneg v0.8h, v1.8h
+
+    def test_stlr(self):
+        self.assertIn('__ATOMIC_SEQ_CST', lift(self.STLR).code)
+        self.assertEqual(lift(self.STLR, stlr='release').code, 'stl64(c->x[2], c->x[1]);')
+
+    def test_cntfrq(self):
+        self.assertEqual(lift(self.CNTFRQ).code, 'c->x[3] = (uint64_t)(rt_tick_hz());')
+        self.assertEqual(lift(self.CNTFRQ, cntfrq='RT_TICK_HZ').code, 'c->x[3] = (uint64_t)(RT_TICK_HZ);')
+
+    def test_pac_branches(self):
+        self.assertEqual(lift(self.BRAA).kind, 'br')
+        self.assertEqual(lift(self.RETAA, pac_branches='ret').kind, 'ret')
+        with self.assertRaises(Exception):
+            Lifter(0, 'c', Options(pac_branches='ret')).lift(self.BRAA, PC)
+
+    def test_pacga_fp16(self):
+        self.assertIn('rt_pacga', lift(self.PACGA).code)
+        with self.assertRaises(Exception):
+            Lifter(0, 'c', Options(pacga=False)).lift(self.PACGA, PC)
+        self.assertIn('0x8000', lift(self.FNEG8H).code)
+        with self.assertRaises(Exception):
+            Lifter(0, 'c', Options(fp16_sign=False)).lift(self.FNEG8H, PC)
+
+
+class Lz4(unittest.TestCase):
+    def test_fallback(self):
+        # literals "abc", then a match of 9 at offset 3 (overlapping), then the last literals "xyz"
+        block = bytes([0x35]) + b'abc' + bytes([3, 0]) + bytes([0x30]) + b'xyz'
+        self.assertEqual(lz4block._decompress(block, 15), b'abcabcabcabcxyz')
+        with self.assertRaises(ValueError):
+            lz4block._decompress(block, 16)
+
+
+if __name__ == '__main__':
+    unittest.main()

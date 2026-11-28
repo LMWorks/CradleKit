@@ -1,0 +1,27 @@
+[project]
+name = "cradlelift"
+version = "0.1.0"
+description = "AArch64 to C lifter shared by the Switch static-recompilation runtimes"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+requires-python = ">=3.12"
+dependencies = ["numpy>=2"]
+
+[project.optional-dependencies]
+# lz4: faster NSO decompression (cradlelift/lz4block.py falls back to its own decoder without it)
+fast = ["lz4>=4"]
+# the differential tests' reference and disassembler; tools/spin_waits.py needs capstone too
+test = ["unicorn==2.1.4", "capstone==5.0.7"]
+
+[project.scripts]
+cradlelift = "cradlelift.__main__:main"
+
+[build-system]
+requires = ["setuptools>=70"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["cradlelift"]
+
+[tool.ruff]
+line-length = 120

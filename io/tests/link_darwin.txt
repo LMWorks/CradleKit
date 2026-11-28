@@ -1,0 +1,3 @@
+-L/opt/homebrew/lib
+-lSDL3
+-Wl,-rpath,/opt/homebrew/lib

@@ -1,0 +1,4 @@
+-lgdi32
+-lole32
+-limm32
+-lruntimeobject

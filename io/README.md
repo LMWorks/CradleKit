@@ -1,0 +1,230 @@
+# CradleKit host input/output library
+
+The host I/O shared by the Switch static-recompilation runtimes: the game window and its Vulkan surface, input (one
+controller state per player for the HID services), the software keyboard, and audio (the audio renderer service core,
+its mixer and effects, and the output devices). It is built as `libcradleio.a` next to the OS layer (`libcradlekit.a`),
+which it uses; it does not use the graphics library.
+
+SDL3 is the back end on Windows, Linux and macOS; the PS5 has its own (scePad, sceAudioOut, VK_KHR_display) and needs no
+SDL emulation. Every component also has a back end for tests that needs no device.
+
+## Conventions
+
+As in `gfx/README.md`:
+
+- Public headers are C, in `include/cradleio/`, prefix `cio_`. Implementation is C++20 without exceptions or RTTI; the
+  audio renderer, mixer and effects and the two Switch 2 transports are carried-over C and stay C.
+- What differs per game (key table, players, window title, fullscreen behaviour, SDK offsets, the texts of the
+  keyboard dialog) is data handed to the component's start call. The library reads no environment variable and no
+  settings file: the runtime maps its own settings onto `CioInputConfig` / `CioInputOptions`, `CioWindowConfig`,
+  `CioAudioConfig`, `CioSwkbdConfig`.
+- Nothing is allocated per frame or per poll: devices, players and rings are fixed arrays.
+- Behaviour that is a choice has a switch: HD rumble (`rumble_hd`), the delay effect's ring timing
+  (`effect_reference_delay`), exclusive or borderless fullscreen (`fullscreen_exclusive`), keeping the client size in
+  pixels across monitors (`keep_pixels_on_dpi`), fullscreen deferred to the first activation (`defer_fullscreen`).
+- Logs and fatal errors go through `cio_set_hooks` (the runtimes' `rt_log` / `rt_fatal`).
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `include/cradleio/cio.h` | Version, the log and fatal hooks, the back ends of this build |
+| `include/cradleio/cio_window.h` | Window, surface, size and modes, refresh, DPI, HDR state and format choice, vsync clock, fit rectangle |
+| `include/cradleio/cio_input.h` | Ids, bindings, gates, six-axis fusion, HD rumble encoding, scripts, the input system |
+| `include/cradleio/cio_swkbd.h` | `nn::swkbd::ShowKeyboard` |
+| `include/cradleio/cio_audio.h` | Output streams, the audio renderer, IAudioDevice's state |
+| `core/` | Version, hooks; `ps5_sce.h` (the console calls the homebrew SDK does not declare) |
+| `window/` | `window.cpp` the core; `window_sdl.cpp`, `ps5/window_ps5.cpp`, `window_fake.cpp` back ends; `win32/window_win32.cpp` the Windows helpers SDL lacks |
+| `input/` | `input.cpp` the system (registry, players, merge, scripts, rumble, motion thread); `input_map.cpp` bindings and gates; `input_script.cpp`; `motion_fusion.cpp`; `switch_rumble.cpp`; back ends `input_sdl.cpp`, `ps5/input_ps5.cpp`, `input_virtual.cpp`, `switch2.cpp` (+ `switch2_proto.h`, `linux/switch2_bluez.c`, `win32/switch2_win.c`) |
+| `swkbd/` | `swkbd.cpp` the core; `win32/swkbd_win32.cpp` the native dialog |
+| `audio/` | `audren.c` renderer, `audio_mixer.c`, `audio_effects.c`, `audio_reverb.c`, `audio_out.cpp` streams and devices |
+| `third_party/SDL3/` | SDL 3.4.18's public headers (zlib); no SDL code |
+| `tests/` | `t_io_*` tests, `link_<target>.txt`, `support_<target>.c` (the SDL3 stand-in of the cross targets) |
+
+## The interface in brief
+
+**Window.** `cio_window_init(&cfg)` brings video up before the Vulkan instance (`cio_window_vk_extensions`,
+`cio_window_vk_presentable`); `cio_window_open` makes the window, `cio_window_surface` a surface. The renderer asks
+`cio_window_size`, `cio_window_minimized`, and rebuilds the swapchain when `cio_window_dirty` (cleared by
+`cio_window_take_dirty`). Settings changes go through `cio_window_apply(w, h, mode)`, which acts only on a change;
+F11 and `cio_window_toggle_mode` switch between windowed and the last fullscreen mode and tell `on_mode` (the runtime
+saves its setting there). `cio_window_hdr` gives the display's HDR state, SDR white and headroom; `cio_hdr_pick`
+chooses HDR10, scRGB or SDR from the surface's formats under a policy (DKB Recomp's `hdr = 1`, Orbitals' `auto` that
+waits for the game to ask) and `cio_hdr_metadata` fills `VkHdrMetadataEXT`. `cio_window_vsync_bind` runs a callback
+at 60 Hz (the runtimes signal their display events there). `cio_window_exit_begin` is the exit latch; the exit
+sequence itself (saves, device release) stays the runtime's. macOS: the application calls `cio_window_main_thread()`
+on the main thread.
+
+**Input.** `cio_input_start(&cfg)` once, `cio_input_set_options(&opt)` and `cio_input_set_binds(lines)` whenever the
+runtime's settings change, then `cio_input_poll(player, flags, &poll)`: Switch button bits (stick directions included),
+stick axes, and the shortcuts that fired (`CIO_ACT_MENU`, `_FULLSCREEN`, `_OVERLAY`) for the runtime to act on.
+Player 0 has the keyboard, the mouse camera and the script; every player has a device (hot swap and co-op as DKB
+Recomp, connection order as Orbitals), a remote keyboard or script lines `p<N>`. Rumble: `cio_input_rumble` (two
+motors), `_hd` (Switch Pro / Joy-Con HD packets), `_stream` (Switch 2 over Bluetooth). Motion:
+`cio_input_motion(player)` is the player's fusion (`cio_motion_read` gives `nn::hid::SixAxisSensorState` records).
+The pure parts (map, gates, script, fusion, encoder) are public for the runtimes' own tests.
+
+**Software keyboard.** `cio_swkbd_configure(&cfg)` with the SDK's `KeyboardConfig` size and the catalog's texts, then
+`cio_swkbd_show(arg, out, caller)` from the `ShowKeyboard` override; the runtime gives the guest thread's core up in the
+`blocking` hook.
+
+**Audio.** `cio_audio_configure(&cfg)` once. The renderer: `cio_audren_open` / `_update` / `_set_running` / `_close`
+and the getters behind the runtime's IPC or sf front end; `CioAudrenHooks` translate guest buffers and signal the
+renderer's event. `cio_audio_output_channels` and `cio_audio_device_*` answer IAudioDevice. `CioAudioStream` is the
+ring and device pair the renderer writes into, usable on its own.
+
+## Building and testing
+
+```sh
+python3 tools/build.py --target darwin --lib io --run    # macOS (Homebrew SDL3)
+python3 tools/build.py --target linux --lib io --tests   # cross; also win32, ps5 (compiled, not linked)
+```
+
+SDL3 is a link-time dependency the application provides. The library compiles against the vendored headers
+(`third_party/SDL3/include`, put on the include path by `tools/build.py`); the darwin tests link Homebrew's
+`libSDL3.dylib` (`tests/link_darwin.txt`); the linux and win32 tests link `tests/sdl3_standin.inc`, which refuses
+`SDL_InitSubSystem`, because those sysroots have no SDL3.
+
+Tests (checks passing on darwin, linux on the Linux VM 192.168.51.189, win32 on rea-msi, 2026-11-29):
+
+| Test | What | Checks |
+|---|---|---|
+| `t_io_input_map` | tables, bind lines, remapping, sticks, mouse, rumble values, gates, hot-swap choice | 60 |
+| `t_io_script` | parser (players, timed, waits), scheduler, clocks shifted by waits, summary | 27 |
+| `t_io_motion` | fusion at rest, a known turn, gravity pull, restart, staleness, SDL axes, HD rumble bytes | 15 |
+| `t_io_input` | the system with virtual pads: layouts, dead zone, keyboard, chord, block release, players, hot swap, rumble paths, two-player script, recording, remote keyboard, motion thread | 39 |
+| `t_io_effects` | delay, reverb, compressor, 3D reverb against reference outputs of both runtimes' code | 7 |
+| `t_io_audren` | a hand-built RequestUpdate (voice, submix, buffer-mix effect, sink): output status, mixed values, volume, stop | 18 |
+| `t_io_stream` | prefill, order, underrun, stop flush, pacing figures, stall, overrun | 11 |
+| `t_io_window` | fake back end: deferred fullscreen, topmost while focused, F11, settings on change, probes, exit latch, fit, HDR choice, vsync | 38 |
+| `t_io_swkbd` | the request from a built ShowKeyboardArg, forced answers, filters, limits, UTF-8/16 | 15 |
+| `t_io_smoke` | real SDL window (hidden), audio device, gamepad list; skips cleanly without them | 3 on the Mac, skipped elsewhere |
+
+The effect references are the runtimes' own `audio_effects.c` / `audio_reverb.c` (DKB Recomp @ `465a0f1`, Orbitals @
+`c7036a4`) compiled alone on the Mac; they agree with the library to 2e-5 on all three targets.
+
+## Scripted input
+
+One event per line, `#` starts a comment. `[p<N> ]<tick> <BUTTON> [hold]` presses a button (A B X Y LCLICK RCLICK L R
+ZL ZR PLUS MINUS LEFT UP RIGHT DOWN) at a 60 Hz tick of game time for `hold` ticks (4); `<tick> LSTICK|RSTICK x y
+[hold]` sets a stick (up is +y). `@<ms> ...` runs on the world clock (milliseconds, hold in ms; 66.667 by default); in a
+script with timed lines the untimed ones end where the world clock starts. `[time] wait world|file <name>
+[timeout_ms]` holds the lines after it until the condition holds or times out (60 s), then shifts their clocks so they
+read `time` there. The clocks are the runtime's (`CioInputConfig.clock_ticks`, `clock_world_us`); `cio_input_file_opened`
+feeds `wait file`. The recording writes the same format. A live file's first line lists what is held now
+(`A,B LSTICK:x:y`), read every sixth poll.
+
+## SDL3 and the Win32 window
+
+The question was whether SDL3 can replace DKB Recomp's native Win32 window (`runtime/gfx_window_win.c`) including its
+HDR path. It can; one small piece of Windows code stays (`window/win32/window_win32.cpp`, about 60 lines), not a window
+back end.
+
+- **HDR.** DKB Recomp's Win32 window has no HDR code. Its HDR path is the renderer's (`vk_hdr.c`): an HDR10 format among
+  the surface's (`vk_hdr_surface_format`, VK_COLOR_SPACE_HDR10_ST2084_EXT with A2B10G10R10 / A2R10G10B10),
+  `VK_EXT_hdr_metadata` (`vk_hdr_metadata`) and the encode passes. All of it works on a surface SDL creates
+  (`SDL_Vulkan_CreateSurface` makes the same `VkWin32SurfaceKHR`). SDL3 adds what the Win32 window never had: whether
+  the display is in HDR, its SDR white and headroom (SDL 3.4 `SDL_windowsmodes.c` `WIN_GetHDRProperties`:
+  `IDXGIOutput6::GetDesc1`, HDR when the colour space is `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`, SDR white from
+  `DisplayConfigGetDeviceInfo`'s SDR white level, headroom = MaxLuminance / 80 / SDR white; refreshed on
+  `WM_DISPLAYCHANGE` with `SDL_EVENT_WINDOW_HDR_STATE_CHANGED`). That is the same detection Recompia does by hand in
+  `gfx/extras/win_display.cpp`, except Recompia also requires the CCD advanced-colour flag. `cio_window_hdr` returns
+  it and `cio_hdr_pick`'s `auto` uses it. scRGB: neither runtime uses it; `cio_hdr_pick` can choose
+  R16G16B16A16_SFLOAT / extended sRGB linear (`allow_scrgb`), which is again the surface's, not the window's.
+- **Refresh rate.** The Win32 window reads the exact rational rate with `QueryDisplayConfig`. SDL's is rational when
+  DXGI's `FindClosestMatchingMode` matches the mode, else whole hertz (`WIN_GetRefreshRate`). The library keeps the
+  `QueryDisplayConfig` read (`win32_refresh_hz`) and falls back to SDL's.
+- **DPI.** Per-monitor v2 awareness is SDL's default (`SDL_WINDOWS_DPI_AWARENESS`); the DPI is
+  `SDL_GetWindowDisplayScale` * 96. On a monitor at another scale SDL scales the client area with the DPI
+  (`WM_GETDPISCALEDSIZE`: "we instead want the client size to scale linearly"); DKB Recomp kept it in pixels. The library
+  sets the pixel size back on `SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED` (`keep_pixels_on_dpi`). Not yet checked by hand on
+  a two-monitor Windows machine.
+- **Fullscreen.** DKB Recomp's "fullscreen" is a borderless popup kept topmost while the game has the focus (no display
+  mode change: the flip-model present bypasses the compositor anyway). SDL does that as borderless fullscreen plus
+  `SDL_SetWindowAlwaysOnTop`, toggled on focus by the core (`fullscreen_exclusive = 0`, the Windows default). SDL's
+  exclusive mode (`ChangeDisplaySettingsExW` with `CDS_FULLSCREEN`) is available as `fullscreen_exclusive = 1`.
+  `VK_EXT_full_screen_exclusive` is the renderer's choice in both cases.
+- **Frame pacing.** The Win32 window does none; the present modes and the 60 Hz vsync clock are not window-system
+  code (the clock is `window.cpp`'s, from `gfx_window.c`).
+- **The rest.** Background windows (no activation: `SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN`, `SDL_WINDOW_NOT_FOCUSABLE`;
+  behind the user's windows: `win32_to_bottom`), the flashing taskbar button (`SDL_FlashWindow(SDL_FLASH_UNTIL_FOCUSED)`),
+  fullscreen deferred to the first activation (the core), the icon resource (`SDL_HINT_WINDOWS_INTRESOURCE_ICON`), the
+  IME detached (SDL does it until text input starts; `win32_detach_ime` too), keeping the system awake (SDL asks for the
+  display only, `ES_DISPLAY_REQUIRED`; `win32_keep_awake` adds `ES_SYSTEM_REQUIRED` as DKB Recomp did), raw mouse
+  motion and cursor confinement (SDL's relative mouse mode), F11 (the core). Alt+Enter was not bound and is not.
+- **What SDL cannot do here:** nothing the window needs. The Win32 software-keyboard dialog stays native
+  (`swkbd/win32/swkbd_win32.cpp`), because an edit control of Windows' own is the only text entry with a full IME
+  until the runtimes have an overlay.
+
+**Shipping SDL3.** The runtimes link SDL3 dynamically from SDL's release builds: `SDL3.dll` beside the exe on Windows
+(the official `SDL3-<ver>-win32-x64.zip`, or a mingw build), `libSDL3.so.0` on Linux bundled beside the binary with
+`$ORIGIN` in the rpath (Steam Runtime sniper also carries SDL3; the bundled one wins), `SDL3.framework` or
+`libSDL3.0.dylib` in the app bundle's `Contents/Frameworks` on macOS. The version must be at least 3.4.18 (the vendored
+headers; SDL3's ABI is stable within the major version). The PS5 build links no SDL.
+
+## What was dropped or not done
+
+- **Dropped:** DKB Recomp's Win32 window (`gfx_window_win.c`) and Win32 keyboard and mouse (`input_win.c`); the SDL
+  emulation on the PS5 for input and audio (`sdl_ps5.h`, `input_ps5.c`'s SDL functions, Orbitals' `audio_ps5.c`): the
+  library's own console back ends replace them; SDL virtual joysticks as the vehicle for Switch 2 pads and test pads
+  (registry devices now; `DKB_TEST_PAD` and `ORBITALS_VIRTUAL_PADS` become `test_pad` / `virtual_pads`); environment and
+  ini reading inside the I/O code. The pairing keys for Switch 2 pads come from a xorshift seeded by the clock
+  instead of `SDL_rand_bits` (they only need to differ per host).
+- **Changed on purpose:** the delay effect's ring is Orbitals' (one ring length, no dropout per tap) unless
+  `effect_reference_delay` asks for DKB Recomp's reference timing; the 3D reverb ring is Orbitals' (wraps at the length
+  its taps use); submixes are processed in dependency order (DKB Recomp) instead of by depth (Orbitals).
+- **Kept in the runtimes:** the IPC / sf front ends of the audio renderer and IAudioDevice, the `nn::hid` services,
+  the exit sequence, RenHDrum (via `rumble_claimed` and `device_attached`), Steam Remote Play's guest logic (via
+  `device_filter`), the menu (via `CioWindowConfig.event`), `ui_text` catalogs (handed to swkbd as strings).
+- **Not done:** a Switch 2 Bluetooth transport for macOS (CoreBluetooth; the runtimes have none either); `sceImeDialog`
+  on the PS5 and a text entry on SDL hosts (the starting text is taken, as today); HDR on the PS5; the transports'
+  threads are not stopped by `cio_input_shutdown` (as before); a Switch 2 pad's memory is kept after it disconnects
+  (a few hundred bytes) rather than freed under a reader. The SDL window, audio and gamepad back ends ran on the Mac
+  only (smoke test); on Windows and Linux they compile and link but ran against the stand-in.
+
+## Migration
+
+The runtimes rename their `input_map.h` ids to `CIO_*` (same values), build a `CioInputMap` from their default key
+table, map their settings to the config structs at start and to `cio_input_set_options` / `cio_input_set_binds` /
+`cio_window_apply` when their settings version changes, and call `cio_set_hooks(rt_log, rt_fatal)` first.
+
+### DKB Recomp (`dkb-ps5/runtime`, @ 465a0f1)
+
+| Deletes | Calls instead |
+|---|---|
+| `gfx_window_win.c:1-404`, `gfx_window_sdl.c:1-463`, `gfx_window_ps5.c:1-202`, `gfx_wsys.h` | `cio_window_*`; `vk_present.c:146,167,230,529,531,881,883,904` (`wsys_*`) become `cio_window_presented/size/minimized/open/surface`; `vk_device.c:128,271` `cio_window_vk_extensions/presentable` |
+| `gfx_window.c:32-52` (dirty, focus), `113-143` (mode, size, refresh), `145-216` (vsync), `226-236` (fit) | `cio_window_dirty/take_dirty/mark_dirty`; `on_focus` calls `oe_set_focus` + `oe_push_message`; `cio_window_apply`, `cio_window_refresh_hz`; `cio_window_vsync_bind(fn)` with `fn` signalling the event of `ov_gfx.c:108`; `cio_fit_rect(..., aspect == stretch)` |
+| `gfx_window.c:65-111` keeps the exit sequence | guarded by `cio_window_exit_begin`, `on_close` starts it |
+| `vk_hdr.c:65-118` (format pick, metadata) | `cio_hdr_pick` (mode `CIO_HDR_ON` for `hdr = 1`), `cio_hdr_metadata` + `vkSetHdrMetadataEXT`; the encode passes (`120-393`) stay |
+| `input.c:1-1328`, `input_win.c`, `input_sdl.c`, `input_ps5.c`, `input_wsys.h`, `input_win.h`, `input_sdl.h`, `sdl_ps5.h` (input part) | `cio_input_*`; `ov_input.c:82,113` `cio_input_poll(1 / 0, ...)` (actions: `menu_toggle`, `gfx_window_toggle_fullscreen`, `menu_perf_cycle`); `ov_input.c:377-384` `cio_input_rumble_stream/rumble/rumble_hd(0, ...)`; `ov_input.c:511-531` `cio_input_motion(0)`, `cio_input_motion_start` |
+| `input_map.c:1-496`, `input_script.c`, `motion_fusion.c`, `switch_rumble.c`, `switch2.c`, `switch2_bluez.c`, `switch2_win.c`, `switch2_proto.h` | the library's; `ui/binds_page.cpp` uses `cio_input_map_*` with its `CioInputMap` copy |
+| `swkbd.c:1-126` (helpers), `swkbd.c:157-205` (body), `swkbd_win.c`, `swkbd_sdl.c`, `swkbd_ps5.c` | `ov_show_keyboard` becomes `ret_x(c, cio_swkbd_show(arg, str, caller))` with `blocking` doing `kern_core_away/back`; `arg_work_offset = RT_V143 ? 0x518 : 0x4d0` |
+| `audren.c:1-415`, `audio_mixer.c:1-1062`, `audio_effects.*`, `audio_reverb.*` | `renderer_handler` (`audren.c:424-468`) calls `cio_audren_update/set_running/state/...`; `audren_manager_handler` (`496-530`) `cio_audren_open` with hooks `ipc_guest`, `kern_event_signal`; `renderer_close` (`470-481`) keeps `kern_core_away` around `cio_audren_close` |
+| `audio_mixer.c:1064-1124` keeps IAudioDevice's IPC | answers from `cio_audio_device_*`, `cio_audio_output_channels` |
+
+### Orbitals (`pmocer-latibro/runtime`, @ c7036a4 and the working tree of 2026-11-29)
+
+| Deletes | Calls instead |
+|---|---|
+| `gfx/nvn/host/gfx_window_sdl.c`, `gfx_window_ps5.c`, `gfx_wsys.h` | `cio_window_*` from `gfx/nvn/host/gfx_present.c` (its `wsys_*` callers); `app_icon_set` / `app_icon_custom` in `on_window`; `background = 2` for `ORBITALS_BACKGROUND_WINDOW=hidden`; `gfx_window_shape` = `cio_window_shape` |
+| `gfx/nvn/host/gfx_hdr.c` pick and metadata | `cio_hdr_pick` with `CIO_HDR_AUTO`, `wait_for_game = 1`, `game_asked` from `gfx_hdr_query`; `gfx_hdr_to_srgb8` stays (captures) |
+| `input/` except `README.md` (`input.c`, `input_map.*`, `input_script.*`, `input_sdl.*`, `input_ps5.c`, `motion_fusion.c`, `switch2*`, `linux_switch2.c`, `darwin_switch2.c`) | `sdk/ov/ov_input.c:121,144` `cio_input_poll(player, ...)`; `input_player_mask` = `cio_input_player_mask`; Steam RPT (`steam/steam_rpt.c`): `device_filter` (Steam virtual pads by `steam_virtual`), `cio_input_remote_*`, `cio_input_key_of_usb`, `cio_input_guest_pads`; `ORBITALS_CTL` = `cio_input_script_inject`; `max_players = 2`, `player1_hot_swap = 0` |
+| `sdk/swkbd/swkbd.c` helpers and body, `swkbd_sdl.c` | `cio_swkbd_show`, `arg_work_offset = 0x518` |
+| `audio/audren.c`, `audio_mixer.c`, `audio_effects.*`, `audio_reverb.*`, `audio_ps5.c`, `platform/sdl_ps5.h` (audio part) | `audio/audren_sf.c:85,124` call `cio_audren_open/update`; its IAudioDevice objects answer from `cio_audio_device_*`; `ORBITALS_BACKGROUND_MUTE` = `cio_audio_set_background_mute` + `cio_audio_set_focus` from `on_focus`; `ORBITALS_AUDIO_RAW` = `raw_path`; `ORBITALS_TRACE=audio` = `trace` |
+
+### Grapnel (`Grapnel`, @ 44047b8)
+
+Grapnel's HID and audio are HLE of the `nn::` library functions, not services, so it keeps its HLE surfaces and its
+own audio mixer (`host/nn_audio.c:173-718, 1210-1381`, an API-level renderer with no RequestUpdate parser) and takes the
+devices, the window and the output from the library.
+
+| Deletes | Calls instead |
+|---|---|
+| `host/display.c:128-168, 311-574` (Win32 window, wndproc, fullscreen, DPI), `host/posix/display_sdl.c:141-485` (SDL path, keeping the PS5 block `291-309` until `ps5_display_surface` moves to `window/ps5`), `host/hos_sdl.c:121-392` (SDL loader, window, events) | `cio_window_*`; `gpu/vk/vk_main.cpp:1551-1566` `cio_window_surface`, `1251-1261` `cio_window_size`, `1834-1869` `cio_window_refresh_hz`, `1614-1640` `cio_window_shape`; the renderer's `WM_APP+7..12` posts (`vk_menu.cpp:5739-5760, 6505, 6759, 6765, 6813`) become `cio_window_toggle_mode`, `cio_window_request_close` and Grapnel's own callbacks; `MkwVkWindow` (`vk_api.h:343-353`) is filled from the library |
+| `host/nn_hid.c:53-59, 747-863` (XInput, pad reading), `279-301` (`game_in_front`), `host/pad_sdl.c:1-579`, `host/display.c:46-126, 170-307` (mouse, keys), `host/posix/hos_sdl_ps5.c:228-392, 474-621` (scePad) | `cio_input_poll(0, ...)` feeding `read_input` (`nn_hid.c:1057-1166`, kept with its OoT ocarina and flight logic); `cio_window_focused`; `cio_input_rumble_hd` / `cio_input_rumble` from `rumble_map` (`nn_hid.c:1343-1401`, its OoT boost kept as data); `cio_input_motion(0)` for the six-axis HLE (`1273-1331`) |
+| `host/hos_motion.h`, `host/hd_rumble.h` | `cio_motion_*`, `cio_switch_rumble_*` (check `tests/test_motion.py` against `t_io_motion`) |
+| `host/nn_audio.c:719-1208` (waveOut/WASAPI, device choice, WAV dump), `host/audio_output_devices.c`, `host/hos_sdl.c:394-605`, `host/posix/hos_sdl_ps5.c:121-226` (sceAudioOut) | `output_frame` writes into a `CioAudioStream` (`cio_audio_stream_write`); the 5 ms mixer thread (`nn_audio.c:1442-1475`) paces on `cio_audio_stream_fill`; `raw_path` for `HOS_AUDIO_DUMP`; volume and background mute (`1382-1441`) through `cio_audio_set_*` |
+| `host/posix/win32_posix.c:1894-2045` (GetAsyncKeyState, GetForegroundWindow, PostMessage, waveOut on SDL), `host/posix/xinput.h`, `host/posix/mmsystem.h` | nothing: their callers moved to the library |
+
+Grapnel has no software keyboard; its menu's text fields keep their own path (`rx_backend.c:242-285`), fed by the
+window's `event` hook.

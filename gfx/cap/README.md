@@ -1,0 +1,267 @@
+# gfx/cap: NVN API capture and replay
+
+Records what a game does at the NVN API boundary over a few frames, then replays it, without the game, into any
+renderer that implements NVN. Two renderers (or two settings of one) can then be compared on the same frames: their
+CPU time per frame, their counters, their images. Public interface: `gfx/include/cradlegfx/cap.h`.
+
+Captures contain game data (guest memory, shaders in pools, the presented images). They are written only where the
+caller points them, never over an existing file, and never into a repository.
+
+| File | What it is |
+|---|---|
+| `cap_record.cpp` | The recorder: thunks around the procs, the capture's records, guest memory changes, images |
+| `cap_journal.cpp`, `cap_journal.h` | The journal: from start-up, the calls that built the objects alive now (captures that start mid-game) |
+| `cap_track.cpp` | The objects and driver-owned memory that are never stored nor restored (shared by both sides) |
+| `cap_mem.cpp` | Guest pages read without the tracked ranges, restored around them, window states matched |
+| `cap_replay.cpp` | The replay: memory back, calls into an adapter's renderer, translations, stand-ins, per-thread mode |
+| `cap_io.cpp` | The file: chunks, checksums, index, footer; the reader with its damage checks |
+| `cap_lz.cpp` | LZ4 block codec, CRC-32, the 128-bit page hash |
+| `cap_png.cpp` | PNG writer (deflate, fixed Huffman), image comparison |
+| `cap_tool.cpp` | `cg_cap_tool_main` (info, verify, dump, images) and `cg_cap_replay_main` (the replay driver) |
+| `cap_sig.cpp`, `cap_procs.inc` | The signature table of every NVN1 and NVN2 proc; `cap_procs.inc` is generated |
+| `cap_int.h` | Internal interface, the record layouts |
+| `../tools/gen_cap_procs.py`, `../tools/cap_sigs.txt` | The table's generator and its hand-written overrides |
+| `../tests/t_cap_*.cpp`, `t_cap_mock.h`, `b_cap.cpp` | Game-free tests with a mock renderer, and the costs |
+
+## How it works
+
+### Interception
+
+The runtimes hand the game an address per NVN proc name (`nvnBootstrapLoader`, `nvnDeviceGetProcAddress`); behind it
+is a host function that reads its arguments from the guest CPU context: `void fn(Cpu *)` in DKB and Orbitals,
+`void fn(Ctx *, void *user)` in Grapnel. With the recorder armed (`cg_cap_rec_init`, once, at start-up) the runtime's
+lookup calls `cg_cap_rec_wrap(name, real_addr, fn, user)` and hands out what it returns: the address of a thunk that the
+runtime registered through the host's `make_proc` (`hostfn_register`, `hos_hostcall`). The context-only style needs
+one distinct function per proc, so the library has a table of 1,536 template-instantiated thunks; the `(ctx, user)`
+style has one thunk and the slot in `user`. The thunk reads x0-x7 and v0-v7 through `CgCapCpuLayout` (offsets of the
+runtime's registers), logs and forwards. Names the table does not know get a thunk too: recorded raw (all 16
+registers) and flagged unknown.
+
+Calls are seen as AAPCS64 passes them; no NVN proc has a ninth integer argument (stack arguments are not recorded).
+
+### The signature table
+
+`cap_procs.inc` has a row per proc (761: the union of the DKB, Orbitals, Grapnel and nxnative name lists): class,
+flags, return kind and argument kinds. Argument kinds: value, bool, f32/f64 (v registers), object pointer (of a type,
+with its size), object array, input (a pointer to bytes the call reads: fixed size, or a count argument times a
+stride), output, string, unsized pointer, GPU address, handle (command, texture, image, separate texture/sampler),
+callback. Sources, by precedence (`gen_cap_procs.py --check` fails when the committed table is stale):
+
+1. `nvn.h` of the runtimes (h1k421, MIT): 478 prototypes; struct sizes measured by compiling against it;
+2. `cap_sigs.txt`: array sizes nvn.h cannot say (viewports are 4 floats per count...), memory the driver owns,
+   classes, waits, presents, the two prototypes NVN2 changed (recorded as the union of both), 11 NVN2 prototypes;
+3. Recompia's `nvn2_procs.tsv` (GPL-3.0, read from Pokopia's SDK): 224 NVN2 procs, argument classes per register;
+4. prototype comments in the runtimes' implementations (6), then their register use (`arg_x`, `U64`...) (11);
+5. raw: 31 procs (DLSS, ray tracing, a few no-op stubs), recorded as all registers.
+
+Classes drive the rest: `queue`, `data` and `init` calls (and a few flagged `sync`) bring guest memory up to date
+before they run; `present` ends a frame; `beginrec`/`endrec` delimit recordings; getters are not journaled except the
+ones that return a GPU address or a handle.
+
+### Memory
+
+Guest address == host address inside CradleKit's window, so pages are restored where they were. At a capture's start
+the recorder walks the window (`plat_win_state`) and stores every committed page (`REGION`, then `PAGES`/`ZERO`);
+before each sync call it stores the pages whose 128-bit hash changed. Which pages are hashed:
+
+- `CG_CAP_MEM_DIRTY` (default): the dirty table read with `PLAT_WIN_PEEK`, so a renderer that consumes it is left
+  alone; in 2 MiB pieces, and a piece no source watches (`plat_win_written` = `UINT64_MAX`) is hashed whole. With
+  `verify`, every present also hashes everything and counts the pages the table missed (`pages_missed`);
+- `CG_CAP_MEM_OWN`: the table read and cleared (only when nothing else consumes it); `arm_watch` arms the window's
+  default source first;
+- `CG_CAP_MEM_HASH`: every committed page at every sync (complete on any OS, any renderer; 2.1 ms per 16 MiB here).
+
+Pages are read with `plat_win_read` (an untouched first-touch page reads zero and stays untouched), 64 at a time.
+A page whose bytes were stored before goes as a reference to that blob (`REFS`); zero pages as runs (`ZERO`).
+
+NVN objects live in guest memory but their bytes are each renderer's private representation, often holding host
+pointers; memory handed to the driver (command, control, queue memory) is the driver's. `cap_track.cpp` follows them
+from the calls (an object argument makes `[obj, obj + size)` live; an input over it ends it; a finalizer ends it;
+`cap_sigs.txt` `own` rules add driver memory): the recorder stores those bytes as zeros and the replay never writes
+them. So a capture holds no renderer's state and a replay never overwrites its renderer's objects. Object sizes are
+nvn.h's NVN1 sizes; a runtime that allocates more (NVN2) passes `obj_sizes` (Recompia's `nvn2_sizes.inc` lists them).
+
+What only the GPU holds at the start (render targets later sampled, GPU-only pools) cannot be read from guest memory:
+the host's `flush_gpu` writes CPU-visible pools back and gives GPU-only contents to `cg_cap_rec_gpu_data` (pool object,
+offset: renderer-neutral), replayed through the adapter's `pool_write`. A renderer that writes GPU results into guest
+memory calls `cg_cap_rec_gpu_wrote` so those bytes are taken as known instead of stored (Orbitals' black cacti: the
+game's GPU results restored over the replay's own).
+
+### Journal (captures that start mid-game)
+
+A capture can start at any present (`cg_cap_rec_start(path, frames, 0)`) because the recorder keeps, from start-up,
+the calls that built the objects alive now. Calls are grouped in epochs: an object's from its Initialize or SetDefaults
+to the next one or its Finalize; a command buffer's recording from BeginRecording to the next. An entry holds a
+reference on the epochs of the other objects it reads (a texture's Initialize its builder, RegisterTexture its texture
+and view, CallCommands other recordings). An epoch goes when it is superseded and nothing alive reads it, or, with
+its readers, at Finalize; a recording goes when its handle was not submitted for `cmd_keep_frames` (4). Register calls
+keep one entry per slot, getters one per question. Over 2,000 streamed textures and 300 frames of recordings the
+journal keeps 63 of 8,105 calls (`t_cap_units`). At the start the recorder writes the live objects (`LIVE`), the
+memory, then the journal's calls (between `JOURNAL begin/end`), which the replay runs first, their inputs written
+where they were and put back after.
+
+### Replay
+
+`cg_cap_replay_open` reserves the window if needed and refuses a capture made with another window; then each
+`cg_cap_replay_frame` runs up to the next present:
+
+- calls go to the adapter's procs, looked up by name once per proc (`PROC` records); missing ones are counted;
+- inputs are written at their recorded addresses first (the stack mostly);
+- values the renderer chose are translated: handles returned by the recorded run (EndRecording, GetTextureHandle...)
+  map to the ones the replay's renderer returned, in arguments and in input arrays (submits, texture binds); GPU
+  addresses learnt from GetBufferAddress (with the pool's size) move by range, also inside `NVNbufferRange` arrays;
+- waits are capped (`wait_cap_ns`, 1 s); callbacks get stand-ins from the adapter's `make_callback`: a stand-in runs
+  the calls the game made inside the original callback (the replay reads ahead to the call's `RET` and takes them
+  out); if the renderer never calls back, they run right after the call (`nested_late`);
+- results are compared with the recorded ones (`ret_mismatch`, `out_mismatch`);
+- after a present: the adapter's `finish`, `read_present`, `counters`; the image is compared with the capture's own
+  (`IMAGE`) and dumped as `<tag>-fNNNN.png` (or `.rgba`: 8 bytes width, height, then RGBA).
+
+`per_thread`: one frame is read, then a worker per recorded thread runs its calls in order; a call waits for every
+item before it unless it is a command buffer call or getter without handle arguments, which wait only for the last
+such "serial" item (memory, queue work, object state). Frame 0 (with the journal) runs serially. `first_frame`
+fast-forwards: earlier frames run without queue work and waits (state and memory only).
+
+Measurement: each frame reports its calls, the CPU time spent inside them (`plat_self_cpu_ns`) and the wall time, the
+memory restored, and the adapter's `CgCapCounters` (passes, draws, dispatches, copies, GPU ns, named extras).
+`cg_cap_replay_main` prints them and writes `<tag>-frames.tsv`.
+
+## Format (version 1)
+
+Little-endian. A file is:
+
+```
+header      32 bytes   "CGNVNCAP", u32 version (1), u32 header size (32), u64 created ns, u64 reserved
+chunk...               u32 "CHNK", u32 codec (0 raw, 1 LZ4 block), u32 raw length, u32 stored length,
+                       u32 CRC-32 of the stored bytes, u32 records, u64 frame at its start; then the stored bytes
+index chunk            the same header with "INDX", raw: per frame {u64 frame, u64 offset of its first chunk, u64 seq, u64 0}
+footer      32 bytes   "CGCAPEND", u64 index offset, u64 frames, u32 CRC-32 of the 24 bytes before, u32 0
+```
+
+A chunk holds whole records and decompresses alone; the writer ends a chunk at every frame boundary, so the index
+points a reader at any frame. A file without a valid footer and index (cut, or the recording did not end) is refused
+unless salvaging, which replays the whole frames before the damage. Records: `{u16 type, u16 flags, u32 length}`
+then the payload, padded to 8 bytes. Types (layouts in `cap_int.h`):
+
+| Type | Payload |
+|---|---|
+| 1 META | text `key=value` lines: format, library, `win_base`, `win_size`, host page, recorder settings, the host's info |
+| 2 PROC | u32 id, u32 flags, name: the ids CALL records use (written before the first use) |
+| 3 THREAD | u32 id, u32 0, u64 OS thread id (0 when unknown), name |
+| 4 OBJTYPE | u32 id, u32 size, name: the object sizes the capture kept out |
+| 5 REGION | u64 address, u64 length, u32 state (`PLAT_WIN_*`), u32 protection |
+| 6 PAGES | u64 address, u32 pages, u32 0, u64 first blob id; then the pages (blob ids count up from 0 in the file) |
+| 7 REFS | u64 n; n × {u64 address, u64 blob id}: pages equal to a stored one |
+| 8 ZERO | u64 address, u64 length |
+| 9 LIVE | u64 n; n × {u64 address, u64 size, u32 object type, u32 kind (1 object, 2 driver memory)} |
+| 10 CALL | u64 seq, u64 parent seq, u64 ns since the start, u32 proc, u16 thread, u8 depth, u8 flags (1 journal, 2 raw), u8 x count, u8 v count, u8 inputs, 5 bytes 0; x registers (8 each), v registers (16 each), inputs: {u8 argument, 3 bytes 0, u32 length, u64 address} + bytes padded |
+| 11 RET | u64 seq, u64 ns spent, u64 x0, 16 bytes v0, u8 outputs, 7 bytes 0; outputs as inputs |
+| 12 FRAME | u64 frame, u64 last seq, u64 ns: the frame ends (after its present's RET and IMAGE) |
+| 13 IMAGE | u64 frame, u32 width, height, format (1 RGBA8, 2 BGRA8), stride; rows |
+| 14 GPUMEM | u64 pool object, u64 offset, u64 length; bytes only the GPU held |
+| 15 NOTE, 16 STATS | text (STATS: the recorder's counts, last) |
+| 17 JOURNAL | `begin` or `end` around the journal's calls |
+| 18 END | the last record |
+
+CALL records are in global sequence order (written under the recorder's lock as each call starts); a RET follows
+when the call returns, so calls of other threads, and calls made inside a callback (depth > 0, `parent`), may come
+between a CALL and its RET. Memory records always precede the call that needs them. Readers skip unknown types.
+
+Compression: the LZ4 block format, our own implementation (no third-party code; 1.4 GB/s compress, 3.1 GB/s
+decompress on an M4). Python's standard library has no LZ4; `cg_cap_tool_main info|dump|verify|images` reads captures.
+
+## Using it
+
+Recording, in a runtime (sketch):
+
+```c
+CgCapRecHost h = {.self = rt, .cpu = {offsetof(Cpu, x), offsetof(Cpu, v), 16}, .call_style = CG_CAP_CALL_CTX,
+                  .make_proc = my_hostfn_register, .read_present = my_readback, .info = "title=...\n"};
+cg_cap_rec_init(&h, &(CgCapRecConfig){.verify = 1});   // at start-up, after plat_win_init, before the first lookup
+...
+uint64_t nvn_proc_address(const char *name) {           // the runtime's lookup
+    uint64_t real = ...;  void *fn = ...;
+    uint64_t t = cg_cap_rec_wrap(name, real, fn, NULL);
+    return t ? t : real;
+}
+...
+cg_cap_rec_start("/path/outside/any/repo/frame.cgcap", 3, 0);   // from a control command: the next 3 frames
+```
+
+Replay: a runtime's `--replay` calls `cg_cap_replay_main(argc, argv, &adapter)`:
+`replay CAPTURE [--out DIR] [--tag T] [--threads] [--from N] [--frames N] [--raw] [--no-dump] [--threshold N]
+[--wait-cap-ms N] [--salvage]`; exit 0, 3 when an image differs from the capture's, 1 on an error.
+`gfx/tools/cap_compare.py A_DIR B_DIR` compares two replays' PNGs (two renderers, or a replay against
+`cg_cap_tool_main images`).
+
+## Adapters
+
+What each renderer needs (file:line in the trees as of 2026-11-29). Common to all: the replay process must be the
+runtime's own executable (its renderer, its shader provider, its `plat_config` window), started with the capture
+instead of the game.
+
+**DKB** (`dkb-ps5/runtime`):
+- Recording: wrap in `nvn_proc_address` (`nvn_procs.c:51`), which both `nvnBootstrapLoader` (`ov_gfx.c:235-258`) and
+  `nvnDeviceGetProcAddress` (`nvn_procs.c:75`) use; `make_proc` = `hostfn_register` (`nvn_procs.c:45`, procs are
+  `void nvnp_X(Cpu *)`, `nvn_api.h:13`); layout `{0, 512, 16}` (`cpu.h:8-31`). `read_present`: `vk_present_capture`
+  / `vk_present_captured` (`vk_present.c:475-488`, the swapchain image) or `GfxBackend.read_texels` (`gfx.h:192`) on
+  the presented texture. `flush_gpu`: the memory write-back of `vk_memory.c` for render targets in CPU-visible pools,
+  `cg_cap_rec_gpu_data` for pools in the GPU window (`nvn_gpu_only`, `nvn_api.h`); `cg_cap_rec_gpu_wrote` from the
+  write-back path. `obj_sizes`: none (its objects `FITS` nvn.h's sizes).
+- Replay: `get_proc` = the `procs[]` bsearch (`nvn_procs.c:51`) returning the host function; `call` = fill a zeroed
+  `Cpu` (`cg_cap_regs_to_ctx`), call `nvnp_X(&cpu)`, read back; a thread that runs NVN needs the runtime's
+  per-thread state (a guest thread object for `NVN_BLOCKING`, `kern_core_away`). `make_callback`: a hostfn whose
+  function calls `fn(user, regs)`. Present: `nvnQueuePresentTexture` (`nvn_api_obj.c:784`) then `finish`
+  (`GfxBackend.finish`) and the capture hooks above; counters from `gfx_stats` / `exec_frame`.
+
+**Orbitals** (`pmocer-latibro/runtime`):
+- Recording: the same lookup (`gfx/nvn/procs/nvn_procs.c:57`, registered at `:48-56`, bootstrap `sdk/ov/ov_gfx.c:162`),
+  same `Cpu` layout (`cpu/cpu.h:8-24`). The NVN2 `ProgramBuilder*` procs are the game SDK's own recompiled functions
+  (`nvn2_use_sdk_proc`, `nvn_procs.c:62`): guest code, not host functions; leave them unwrapped (their effect is in
+  guest memory) or wrap with a `make_proc` that can call guest code. `read_present`: `GfxBackend.read_texels` as
+  `runtime/gfx/cap/cap_replay.c` `save_png` does, or `vk_present_screen_shot` (`gfx/nvn/host/gfx_present.c:558`).
+  `flush_gpu`: what `cap_record.c` `write_gpu_textures` and `vk_mem_cap.c` already collect.
+- Replay: as DKB; present `nvn_api_obj.c:766`; counters from `perf_gpu_stats` and `vk_pt_*` (the existing
+  `--replay` prints them, `cap_replay.c`). Its back-end capture (`runtime/gfx/cap/`) stays useful below the API.
+
+**Grapnel** (`Grapnel/host`):
+- Recording: wrap in `nvn_native_proc` (`nvn_native.c:3251`), which `nvnBootstrapLoader` (`:3313`), the proc address
+  and the SDK exports routed through `nvn2_dispatch` (`:3297`) all use; `make_proc` = `hos_hostcall` (`:3269`); procs
+  are `void n_X(Ctx *, void *)` (`:36`): `CG_CAP_CALL_CTX_USER`; layout `{offsetof(Ctx, x), offsetof(Ctx, vreg), 16}`
+  (the generated `GuestContext`, `nx2/rtgen.py`). Its guest pointers are `A64_MEM + address` (`nx2/rtgen.py:42`):
+  the capture needs guest == host, so Grapnel must be on CradleKit's window first (`A64_MEM` 0).
+- Replay: `get_proc` from the `impls[]` table, `call` through a `Ctx`; present `nvnQueuePresentTexture`
+  (`nvn_native.c:2587`) reaches `rx_nvn_present` (`:2599`), the renderer behind `MkwVkHost` (`gpu/vk/vk_api.h`).
+
+**Recompia**: wrap in `proc_address`, which `bootstrap_loader` (`runtime/src/gfx/nvn/nvn_loader.cpp:110`) and the
+proc address use; its `::Ctx` keeps v registers as `v[i].d[]` (offsetof for the layout); its `nvn2_sizes.inc` gives
+the NVN2 object sizes for `obj_sizes`.
+
+## Tests and numbers
+
+`t_cap_units` (codec, CRC, hash, PNG decoded back by a small inflate, image diff, table consistency, tracker,
+journal bounds, the `(ctx, user)` style), `t_cap_roundtrip` (from the first call and mid-game: same calls with the
+same arguments, nested callback calls through the stand-in, memory equal at the same addresses, objects and control
+memory untouched, images equal; fast-forward; the driver and the tool), `t_cap_threads` (three recording threads:
+serial replay in the recorded global order, per-thread replay in each thread's order on several OS threads),
+`t_cap_corrupt` (79 cut lengths refused, salvage gives only intact frames; 160 byte flips refused or harmless; junk,
+empty, missing, other version). Passing on macOS (M4), Linux x86-64 (Ubuntu 24.04, kernel 6.8, OS write watch) and
+Windows 11 (mingw build); PS5 compiled only.
+
+`b_cap` (M4): page hash 14-20 GB/s; LZ4 1.4 GB/s compress, 3.1 GB/s decompress; a mock command buffer call
+122 ns direct, 211 ns through the thunk while armed (journaling), 300 ns while capturing; a hashing sync of 16 MiB
+2.1 ms.
+
+## Not done / limits
+
+- Nothing wires it into DKB, Orbitals or Grapnel yet (above); no real game has been captured.
+- Values a renderer chose that the game stores in guest memory (bindless texture handles in a uniform buffer, GPU
+  addresses inside indirect or descriptor data) are not translated: the replay renderers must agree on those
+  encodings (DKB and Orbitals do: GPU address == guest address for CPU-visible pools, handle = sampler << 20 | id).
+- A renderer's private state that is not rebuilt by calls (how much command memory it has left, which window texture
+  it acquires) can differ in a mid-game replay; callbacks may then come at other times (`nested_late`).
+- Pointers whose size the table cannot know (`ptr`: texel data, packaged texture data, NVN2 procs from Hex-Rays) are
+  covered by the memory sync only when the call is a sync point.
+- Stack arguments (a ninth integer argument) are not recorded; no NVN proc has one.
+- Per-thread replay of frame 0 is serial; nested calls in per-thread mode run after their call.
+- `ProgramBuilder` passthrough (Orbitals) and guest-code callbacks cannot run without the game.

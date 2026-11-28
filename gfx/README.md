@@ -25,6 +25,7 @@ Work in progress. What exists today is listed per component below; everything el
 | Component | What it is |
 |---|---|
 | `core/` | Version and shared definitions |
+| `cap/` | NVN capture and replay: records a game's NVN calls and the memory they read, replays them into any renderer without the game, and compares the pictures (`cap/README.md`) |
 | `driver/` | The driver kit: the PS5 RADV recipe and patches, the driver preset, the Vulkan trampolines, the display surface, the driver fault list (`driver/README.md`) |
 | `post/` | The post-process passes (FSR 1, the window filter, SMAA, CRT, colour, HDR encode; the vendor upscalers and frame generation declared) and the GPU texture transcoder (ASTC decode, BC1/BC3/BC7 encode): `include/cradlegfx/post.h`, `transcode.h`, `post/README.md` |
 

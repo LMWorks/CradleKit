@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Guest memory as the capture sees it: pages read with the tracked ranges (cap_track.cpp) zeroed, pages restored
+// around them, and the window's page states made to match a recorded run.
+#include "cap_int.h"
+
+namespace {
+struct Mask {
+    uint64_t base;
+    uint8_t *page;          // read: zero the range
+    const uint8_t *src;     // restore: skip the range (src and page unused)
+};
+void zero_range(void *u, uint64_t lo, uint64_t hi) {
+    Mask *m = (Mask *)u;
+    memset(m->page + (lo - m->base), 0, hi - lo);
+}
+}   // namespace
+
+void cap_mem_mask(const CapTrack *t, uint64_t addr, uint8_t *page) {
+    if (!t) return;
+    Mask m = {addr, page, nullptr};
+    cap_track_ranges(t, addr, PLAT_WIN_PAGE, zero_range, &m);
+}
+
+int cap_mem_read_masked(const CapTrack *t, uint64_t addr, uint8_t *dst) {
+    if (!plat_win_read(dst, addr, PLAT_WIN_PAGE)) return 0;
+    cap_mem_mask(t, addr, dst);
+    return 1;
+}
+
+namespace {
+// Makes the page at addr writable for a restore: commits it when only reserved; returns the protection to put back
+// (-1: none needed), or -2 when the page is outside the window or free.
+int writable(uint64_t addr) {
+    int prot = 0;
+    int st = plat_win_state(addr, &prot, nullptr);
+    if (st == PLAT_WIN_FREE) {
+        if (!plat_win_reserve(addr, PLAT_WIN_PAGE)) return -2;
+        st = PLAT_WIN_RESERVED;
+    }
+    if (st == PLAT_WIN_RESERVED) return plat_win_commit(addr, PLAT_WIN_PAGE, PLAT_WIN_RW, PLAT_WIN_EAGER) ? -1 : -2;
+    if ((prot & PLAT_WIN_RW) == PLAT_WIN_RW) return -1;
+    plat_win_protect(addr, PLAT_WIN_PAGE, prot | PLAT_WIN_RW);
+    return prot;
+}
+
+struct Copy {
+    uint64_t base, at;      // page address, next byte to copy
+    const uint8_t *src;     // NULL: zeros
+    int changed;
+};
+void copy_upto(Copy *c, uint64_t lo) {
+    if (lo > c->at) {
+        uint8_t *d = (uint8_t *)(uintptr_t)c->at;
+        size_t n = (size_t)(lo - c->at);
+        if (c->src) {
+            const uint8_t *s = c->src + (c->at - c->base);
+            if (memcmp(d, s, n)) memcpy(d, s, n), c->changed = 1;
+        } else {
+            for (size_t i = 0; i < n; i++)
+                if (d[i]) {
+                    memset(d, 0, n);
+                    c->changed = 1;
+                    break;
+                }
+        }
+    }
+}
+void copy_skip(void *u, uint64_t lo, uint64_t hi) {
+    Copy *c = (Copy *)u;
+    copy_upto(c, lo);
+    if (hi > c->at) c->at = hi;
+}
+}   // namespace
+
+void cap_mem_restore(const CapTrack *t, uint64_t addr, const uint8_t *src, uint64_t n, int zero) {
+    for (uint64_t off = 0; off < n; off += PLAT_WIN_PAGE) {
+        uint64_t a = addr + off;
+        // A page that is not committed, or reads zero already (read without faulting: an untouched first-touch page
+        // stays untouched), needs no zero restore.
+        if (zero) {
+            uint64_t probe[PLAT_WIN_PAGE / 8];
+            if (plat_win_state(a, nullptr, nullptr) != PLAT_WIN_COMMITTED) continue;
+            if (plat_win_read(probe, a, PLAT_WIN_PAGE)) {
+                uint64_t any = 0;
+                for (size_t i = 0; i < PLAT_WIN_PAGE / 8; i++) any |= probe[i];
+                if (!any) continue;
+            }
+        }
+        int back = writable(a);
+        if (back == -2) continue;
+        Copy c = {a, a, zero ? nullptr : src + off, 0};
+        if (t) cap_track_ranges(t, a, PLAT_WIN_PAGE, copy_skip, &c);
+        copy_upto(&c, a + PLAT_WIN_PAGE);
+        if (back >= 0) plat_win_protect(a, PLAT_WIN_PAGE, back);
+        if (c.changed) plat_win_mark_range(a, PLAT_WIN_PAGE);   // the renderer's dirty source sees a CPU write
+    }
+}
+
+int cap_mem_region(uint64_t addr, uint64_t len, uint32_t state, uint32_t prot) {
+    // Pages are only ever added: a replay never takes memory away (its renderer may hold some of the window), and a
+    // decommit the game made is followed by zero pages when it commits again.
+    int ok = 1;
+    for (uint64_t a = addr, end; a < addr + len; a = end) {
+        int cur_prot = 0;
+        int st = plat_win_state(a, &cur_prot, &end);
+        if (end > addr + len || end <= a) end = addr + len;
+        if (state == PLAT_WIN_FREE) continue;
+        if (st == PLAT_WIN_FREE && !plat_win_reserve(a, end - a)) {
+            ok = 0;
+            continue;
+        }
+        if (state == PLAT_WIN_COMMITTED) {
+            if (st != PLAT_WIN_COMMITTED) ok &= plat_win_commit(a, end - a, (int)prot, PLAT_WIN_ON_TOUCH);
+            else if ((uint32_t)cur_prot != prot) ok &= plat_win_protect(a, end - a, (int)prot);
+        }
+    }
+    return ok;
+}

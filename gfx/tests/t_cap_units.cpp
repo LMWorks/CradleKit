@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The capture's parts on their own: the LZ4 block codec (round trips, damaged input refused within bounds), CRC-32,
+// the page hash, the PNG writer (decoded again by a small inflate here), the image comparison, the signature table,
+// the object tracker and the journal's bounds over long runs.
+#include <vector>
+
+#include "cap/cap_journal.h"
+#include "t_cap_mock.h"
+
+namespace {
+
+// ---- a fixed-Huffman inflate: enough to read back what cap_png.cpp writes
+struct InBits {
+    const uint8_t *p;
+    size_t n, pos = 0;
+    int bit() {
+        if (pos / 8 >= n) return -1;
+        int b = p[pos / 8] >> (pos % 8) & 1;
+        pos++;
+        return b;
+    }
+    uint32_t bits(int k) {
+        uint32_t v = 0;
+        for (int i = 0; i < k; i++) v |= (uint32_t)bit() << i;
+        return v;
+    }
+    uint32_t huff(int k) {
+        uint32_t v = 0;
+        for (int i = 0; i < k; i++) v = v << 1 | (uint32_t)bit();
+        return v;
+    }
+};
+
+int inflate_fixed(const uint8_t *z, size_t n, std::vector<uint8_t> &out) {
+    static const uint16_t LB[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99,
+                                    115, 131, 163, 195, 227, 258};
+    static const uint8_t LE[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+    static const uint16_t DB[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025,
+                                    1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+    static const uint8_t DE[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12,
+                                   12, 13, 13};
+    if (n < 6 || z[0] != 0x78) return 0;
+    InBits b{z + 2, n - 6};
+    if (b.bits(1) != 1 || b.bits(2) != 1) return 0;   // one final fixed block
+    for (;;) {
+        uint32_t c = b.huff(7), sym;
+        if (c <= 0x17) sym = 256 + c;
+        else {
+            c = c << 1 | (uint32_t)b.bit();
+            if (c >= 0x30 && c <= 0xbf) sym = c - 0x30;
+            else if (c >= 0xc0 && c <= 0xc7) sym = 280 + c - 0xc0;
+            else sym = 144 + ((c << 1 | (uint32_t)b.bit()) - 0x190);
+        }
+        if (sym < 256) out.push_back((uint8_t)sym);
+        else if (sym == 256) break;
+        else {
+            uint32_t li = sym - 257;
+            if (li >= 29) return 0;
+            uint32_t len = LB[li] + b.bits(LE[li]), d = b.huff(5);
+            if (d >= 30) return 0;
+            uint32_t dist = DB[d] + b.bits(DE[d]);
+            if (dist > out.size()) return 0;
+            for (uint32_t k = 0; k < len; k++) out.push_back(out[out.size() - dist]);
+        }
+        if (b.pos / 8 > b.n) return 0;
+    }
+    uint32_t s1 = 1, s2 = 0;
+    for (uint8_t v : out) s1 = (s1 + v) % 65521, s2 = (s2 + s1) % 65521;
+    const uint8_t *ad = z + n - 4;
+    return ((uint32_t)ad[0] << 24 | (uint32_t)ad[1] << 16 | (uint32_t)ad[2] << 8 | ad[3]) == (s2 << 16 | s1);
+}
+
+uint32_t be(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+void test_codec() {
+    uint64_t seed = 88172645463325252ull;
+    auto rnd = [&]() { return seed ^= seed << 13, seed ^= seed >> 7, seed ^= seed << 17; };
+    std::vector<size_t> sizes = {0, 1, 5, 12, 13, 17, 100, 4096, 65536, 300000};
+    for (size_t n : sizes)
+        for (int kind = 0; kind < 3; kind++) {
+            std::vector<uint8_t> src(n);
+            for (size_t i = 0; i < n; i++)
+                src[i] = kind == 0 ? 0 : kind == 1 ? (uint8_t)rnd() : (uint8_t)("abcabcabd"[i % 9] + (i / 1000));
+            std::vector<uint8_t> z(cap_lz_bound(n)), back(n);
+            size_t zn = cap_lz_compress(src.data(), n, z.data(), z.size());
+            T_CHECK(zn > 0);
+            T_EQ_U64(cap_lz_decompress(z.data(), zn, back.data(), n), n);
+            T_CHECK(back == src);
+            if (kind == 0 && n >= 4096) T_CHECK(zn < n / 50);
+            // Damaged input: refused or decoded within the bounds, never past them.
+            for (int k = 0; k < 20 && zn; k++) {
+                std::vector<uint8_t> d(z.begin(), z.begin() + (long)zn);
+                d[rnd() % zn] ^= (uint8_t)(1u << (rnd() % 8));
+                std::vector<uint8_t> o(n + 64, 0xee);
+                int64_t got = cap_lz_decompress(d.data(), d.size(), o.data(), n);
+                T_CHECK(got >= -1 && got <= (int64_t)n);
+                for (size_t i = n; i < o.size(); i++) T_CHECK(o[i] == 0xee);
+            }
+        }
+    T_EQ_U64(cap_crc32(0, "123456789", 9), 0xcbf43926u);
+    uint8_t page[4096] = {0};
+    T_CHECK(cap_hash_eq(cap_hash_page(page), cap_zero_hash));
+    CapHash h0 = cap_hash_page(page);
+    page[4095] = 1;
+    CapHash h1 = cap_hash_page(page);
+    page[4095] = 0, page[0] = 0x80;
+    CapHash h2 = cap_hash_page(page);
+    T_CHECK(!cap_hash_eq(h0, h1) && !cap_hash_eq(h1, h2) && !cap_hash_eq(h0, h2));
+}
+
+void test_png() {
+    const uint32_t W = 37, H = 23;
+    std::vector<uint8_t> px(W * H * 4);
+    for (uint32_t i = 0; i < W * H; i++)
+        px[i * 4] = (uint8_t)(i * 3), px[i * 4 + 1] = (uint8_t)(i / W * 11), px[i * 4 + 2] = (uint8_t)(i % 7 * 40),
+        px[i * 4 + 3] = 255;
+    for (int fmt = CG_CAP_IMG_RGBA8; fmt <= CG_CAP_IMG_BGRA8; fmt++) {
+        CgCapImage img = {W, H, W * 4, (uint32_t)fmt, px.data()};
+        uint8_t *png = nullptr;
+        size_t n = 0;
+        T_CHECK(cap_png_encode(&img, &png, &n));
+        if (!png) continue;
+        T_CHECK(n > 57 && !memcmp(png, "\x89PNG\r\n\x1a\n", 8));
+        T_EQ_U64(be(png + 16), W);
+        T_EQ_U64(be(png + 20), H);
+        size_t at = 8;
+        std::vector<uint8_t> raw;
+        while (at + 12 <= n) {   // every chunk's CRC, and the image data inflated
+            uint32_t len = be(png + at);
+            T_EQ_U64(cap_crc32(0, png + at + 4, len + 4), be(png + at + 8 + len));
+            if (!memcmp(png + at + 4, "IDAT", 4)) T_CHECK(inflate_fixed(png + at + 8, len, raw));
+            at += 12 + len;
+        }
+        T_EQ_U64(raw.size(), (W * 3 + 1) * H);
+        int same = raw.size() == (W * 3 + 1) * H;
+        for (uint32_t y = 0; same && y < H; y++) {
+            T_EQ_U64(raw[y * (W * 3 + 1)], 1);   // Sub
+            uint8_t prev[3] = {0, 0, 0};
+            for (uint32_t x = 0; x < W; x++)
+                for (int c = 0; c < 3; c++) {
+                    uint8_t v = (uint8_t)(raw[y * (W * 3 + 1) + 1 + x * 3 + c] + prev[c]);
+                    prev[c] = v;
+                    int src = fmt == CG_CAP_IMG_BGRA8 ? 2 - c : c;
+                    if (v != px[(y * W + x) * 4 + src]) same = 0;
+                }
+        }
+        T_CHECK(same);
+        free(png);
+    }
+    // Comparison: the same image, one pixel off by 3 and one by 200, against a threshold of 2.
+    std::vector<uint8_t> q = px;
+    q[5 * 4 + 1] += 3, q[7 * 4 + 2] += 200;   // pixel 7: blue 0 before
+    CgCapImage a = {W, H, W * 4, CG_CAP_IMG_RGBA8, px.data()}, b = {W, H, W * 4, CG_CAP_IMG_RGBA8, q.data()};
+    CgCapDiff d;
+    T_CHECK(cg_cap_image_diff(&a, &a, 2, &d));
+    T_EQ_U64(d.over, 0);
+    T_CHECK(cg_cap_image_diff(&a, &b, 2, &d));
+    T_EQ_U64(d.over, 2);
+    T_EQ_U64(d.max, 200);
+    CgCapImage c = {W - 1, H, W * 4, CG_CAP_IMG_RGBA8, q.data()};
+    T_CHECK(!cg_cap_image_diff(&a, &c, 2, &d));
+}
+
+void test_table() {
+    T_CHECK(cap_sig_count() > 700);
+    uint32_t id = cap_sig_find("nvnQueueSubmitCommands");
+    T_CHECK(id != UINT32_MAX);
+    const CapSig *s = cap_sig(id);
+    T_CHECK(s && s->p->cls == CG_CAP_C_QUEUE && (s->p->flags & CG_CAP_F_SYNC));
+    T_CHECK(s && s->args[2].kind == CG_CAP_A_IN && s->args[2].type == CG_CAP_E_HCMD && s->args[2].size == 8);
+    s = cap_sig(cap_sig_find("nvnCommandBufferSetLineWidth"));
+    T_CHECK(s && s->isv[1] && s->reg[1] == 0 && s->nx == 1 && s->nv == 1);
+    s = cap_sig(cap_sig_find("nvnCommandBufferSetPolygonOffsetClamp"));   // three floats: v0-v2
+    T_CHECK(s && s->nv == 3 && s->reg[3] == 2);
+    T_EQ_U64(cap_sig_find("nvnNoSuchProc"), UINT32_MAX);
+    uint32_t u = cap_sig_add_unknown("nvnNoSuchProc");
+    T_CHECK(u != UINT32_MAX && cap_sig_find("nvnNoSuchProc") == u);
+    T_CHECK(cap_sig(u)->p->flags & CG_CAP_F_UNKNOWN);
+    T_CHECK(cap_sig(u)->nx == 8 && cap_sig(u)->nv == 8);
+    // Every row of the table is consistent: arguments resolved within the registers, counts within the arguments.
+    int bad = 0;
+    for (uint32_t i = 0; i < cap_sig_count(); i++) {
+        const CapSig *t = cap_sig(i);
+        if (!t || t->nx > 8 || t->nv > 8) bad++;
+        for (int k = 0; t && k < t->p->nargs; k++)
+            if (t->args[k].count >= t->p->nargs) bad++;
+    }
+    T_EQ_U64(bad, 0);
+}
+
+void test_track() {
+    uint64_t base = plat_win_base() + 0x200000000ull;
+    CapTrack *t = cap_track_new();
+    uint32_t tex = cap_obj_type_find("NVNtexture");
+    T_CHECK(tex != 0);
+    uint32_t init = cap_sig_find("nvnTextureInitialize"), fini = cap_sig_find("nvnTextureFinalize");
+    CgCapRegs r;
+    memset(&r, 0, sizeof r);
+    r.x[0] = base + 0x100, r.x[1] = base + 0x1000;   // texture, builder
+    cap_track_call(t, cap_sig(init), &r, nullptr, 0);
+    T_CHECK(cap_track_any(t, base + 0x100, 1));
+    T_CHECK(cap_track_any(t, base + 0x1000, 1));      // the builder too
+    T_CHECK(!cap_track_any(t, base + 0x100 + cap_track_size(t, tex), 0x10));
+    // An input array over the builder's bytes: its storage holds data now.
+    uint32_t vp = cap_sig_find("nvnCommandBufferSetViewports");
+    float f[8] = {0};
+    CapInput in = {3, 32, base + 0x1000, (const uint8_t *)f};
+    CgCapRegs v;
+    memset(&v, 0, sizeof v);
+    v.x[0] = base + 0x3000, v.x[1] = 0, v.x[2] = 2, v.x[3] = base + 0x1000;
+    cap_track_call(t, cap_sig(vp), &v, &in, 1);
+    T_CHECK(!cap_track_any(t, base + 0x1000, 1));
+    T_CHECK(cap_track_any(t, base + 0x3000, 1));      // the command buffer named in that call
+    cap_track_call(t, cap_sig(fini), &r, nullptr, 0);
+    T_CHECK(!cap_track_any(t, base + 0x100, 1));
+    // Owned control memory.
+    uint32_t ctl = cap_sig_find("nvnCommandBufferAddControlMemory");
+    CgCapRegs c;
+    memset(&c, 0, sizeof c);
+    c.x[0] = base + 0x3000, c.x[1] = base + 0x10000, c.x[2] = 0x2000;
+    cap_track_call(t, cap_sig(ctl), &c, nullptr, 0);
+    T_CHECK(cap_track_any(t, base + 0x11fff, 1) && !cap_track_any(t, base + 0x12000, 1));
+    cap_track_free(t);
+}
+
+uint64_t entries_of(CapJournal *j, uint32_t sig) {
+    struct C {
+        uint32_t sig;
+        uint64_t n;
+    } c = {sig, 0};
+    cap_journal_each(j, [](void *u, const CapJEntry *e) {
+        C *k = (C *)u;
+        k->n += e->sig == k->sig;
+    }, &c);
+    return c.n;
+}
+
+void test_journal() {
+    uint64_t base = plat_win_base() + 0x300000000ull;
+    CapJournal *j = cap_journal_new(1, 4);
+    uint32_t bdef = cap_sig_find("nvnTextureBuilderSetDefaults"), bsize = cap_sig_find("nvnTextureBuilderSetSize2D"),
+             tinit = cap_sig_find("nvnTextureInitialize"), tfini = cap_sig_find("nvnTextureFinalize"),
+             begin = cap_sig_find("nvnCommandBufferBeginRecording"), end = cap_sig_find("nvnCommandBufferEndRecording"),
+             draw = cap_sig_find("nvnCommandBufferDrawArrays"), cinit = cap_sig_find("nvnCommandBufferInitialize");
+    uint64_t seq = 0;
+    auto call = [&](uint32_t sig, uint64_t x0, uint64_t x1 = 0, uint64_t x2 = 0, uint64_t ret = 0) {
+        CgCapRegs r;
+        memset(&r, 0, sizeof r);
+        r.x[0] = x0, r.x[1] = x1, r.x[2] = x2;
+        CapJEntry *e = cap_journal_call(j, sig, &r, nullptr, 0, ++seq, 1, 0, 0);
+        cap_journal_ret(j, e, sig, &r, ret);
+    };
+    // Streaming textures: 2000 made, each finalized 10 later. One builder, set up again for each.
+    const uint64_t B = base, T = base + 0x10000;
+    for (uint64_t i = 0; i < 2000; i++) {
+        call(bdef, B);
+        call(bsize, B, 64 + i, 64);
+        call(tinit, T + i * 0x100, B, 0, 1);
+        if (i >= 10) call(tfini, T + (i - 10) * 0x100);
+    }
+    T_EQ_U64(entries_of(j, tinit), 10);    // the textures alive
+    T_CHECK(entries_of(j, bsize) <= 11);   // and the builder states they were made from
+    // Recordings: a static one made once and submitted every frame, and one recorded every frame.
+    const uint64_t C1 = base + 0x200000, C2 = base + 0x200200;
+    call(cinit, C1), call(cinit, C2);
+    call(begin, C2), call(draw, C2, 4, 0, 3), call(end, C2, 0, 0, 0x7000);
+    for (uint64_t f = 0; f < 300; f++) {
+        call(begin, C1);
+        for (int k = 0; k < 5; k++) call(draw, C1, 4, (uint64_t)k, 3);
+        call(end, C1, 0, 0, 0x8000 + f);
+        uint64_t hs[2] = {0x8000 + f, 0x7000};
+        cap_journal_used(j, hs, 2);
+        cap_journal_frame(j);
+    }
+    uint64_t draws = entries_of(j, draw);
+    T_CHECK(draws >= 1 + 5 && draws <= 1 + 5 * 6);   // the static one and the last few frames' recordings
+    T_CHECK(entries_of(j, begin) >= 2);
+    T_CHECK(cap_journal_live(j) < 200);
+    printf("journal: %llu calls made, %llu kept (textures 10, draws %llu)\n", (unsigned long long)cap_journal_total(j),
+           (unsigned long long)cap_journal_live(j), (unsigned long long)draws);
+    cap_journal_free(j);
+}
+
+// The fn(ctx, user) calling style (Grapnel's): the recorder's single thunk finds its slot through user.
+struct UserProc {
+    void (*fn)(void *ctx, void *user);
+    void *user;
+};
+int user_calls;
+void user_impl(void *ctx, void *user) {
+    MockCpu *c = (MockCpu *)ctx;
+    user_calls += user == (void *)&user_calls;
+    c->x[0] = c->x[1] + 1;
+}
+uint64_t user_make_proc(void *self, const char *name, void *fn, void *user) {
+    (void)self, (void)name;
+    return (uint64_t)(uintptr_t)new UserProc{(void (*)(void *, void *))fn, user};
+}
+void test_ctx_user() {
+    CgCapRecHost host;
+    memset(&host, 0, sizeof host);
+    host.cpu = mock_layout, host.call_style = CG_CAP_CALL_CTX_USER, host.make_proc = user_make_proc;
+    T_CHECK(cg_cap_rec_init(&host, nullptr));
+    uint64_t a = cg_cap_rec_wrap("nvnDeviceGetCurrentTimestampInNanoseconds", 0, (void *)&user_impl, &user_calls);
+    uint64_t b = cg_cap_rec_wrap("nvnSomethingNoTableHas", 0, (void *)&user_impl, &user_calls);
+    T_CHECK(a && b && a != b);
+    T_EQ_U64(cg_cap_rec_wrap("nvnSomethingNoTableHas", 0, (void *)&user_impl, &user_calls), b);   // the same thunk again
+    char path[700];
+    snprintf(path, sizeof path, "%s/t_cap_units.%u.cgcap", tmp_dir(), (unsigned)plat_thread_id());
+    plat_file_delete(path);
+    T_CHECK(cg_cap_rec_start(path, 0, 1));
+    for (uint64_t pr : {a, b, a}) {
+        MockCpu c;
+        memset(&c, 0, sizeof c);
+        c.x[1] = 41;
+        const UserProc *u = (const UserProc *)(uintptr_t)pr;
+        u->fn(&c, u->user);
+        T_EQ_U64(c.x[0], 42);
+    }
+    T_EQ_U64(user_calls, 3);
+    T_CHECK(cg_cap_rec_stop());
+    CgCapRecStats st;
+    cg_cap_rec_stats(&st);
+    T_EQ_U64(st.calls, 3);
+    T_EQ_U64(st.unknown_procs, 1);
+    char *v[] = {(char *)"verify", path};
+    T_EQ_U64(cg_cap_tool_main(2, v), 0);
+    plat_file_delete(path);
+}
+
+}   // namespace
+
+int main(void) {
+    const char *why = nullptr;
+    if (!plat_win_init(&why)) {
+        fprintf(stderr, "plat_win_init: %s\n", why);
+        return 1;
+    }
+    test_codec();
+    test_png();
+    test_table();
+    test_track();
+    test_journal();
+    test_ctx_user();
+    return T_DONE();
+}

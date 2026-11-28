@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NVN API capture and replay (gfx/cap/, format and design in gfx/cap/README.md).
+//
+// The recorder sits between the game and a renderer's NVN procs: every proc the game asks for by name is handed out
+// as a thunk that logs the call (proc, argument registers, the guest memory its pointer arguments name, return value,
+// thread, time) and forwards it. Guest memory goes into the same file: a snapshot when the capture starts, then the
+// pages that changed before each call that reaches the GPU or reads guest memory. The replay reserves the guest
+// window, puts the memory back at the same addresses and calls the procs of ANY renderer that implements NVN, through
+// an adapter (CgCapAdapter); it times each frame, collects the renderer's counters and writes or compares each
+// presented image. Captures hold game data: they are written only where the caller points them.
+//
+// Calls are seen as the AArch64 procedure call standard passes them: integer and pointer arguments in x0-x7, float
+// arguments in v0-v7, the result in x0 or v0. The runtimes keep these registers in a guest CPU context of their own;
+// CgCapCpuLayout says where, so the library reads and writes them without knowing the runtime's types.
+#ifndef CRADLEGFX_CAP_H
+#define CRADLEGFX_CAP_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define CG_CAP_FORMAT_VERSION 1u
+
+// ---- registers and the runtime's CPU context
+typedef struct CgCapRegs {
+    uint64_t x[8];        // x0-x7
+    uint8_t v[8][16];     // v0-v7, 128 bits each (a float argument in the low 32 bits)
+} CgCapRegs;
+
+// Where a runtime's guest context keeps x0.. and v0..: byte offsets from the context's start, and the distance from
+// one v register to the next (16 for a __uint128_t or uint8_t[16] array). DKB and Orbitals: Cpu {x 0, v 512, 16}.
+typedef struct CgCapCpuLayout {
+    uint32_t x_off, v_off, v_stride;
+} CgCapCpuLayout;
+void cg_cap_regs_from_ctx(const CgCapCpuLayout *l, const void *ctx, CgCapRegs *r);
+void cg_cap_regs_to_ctx(const CgCapCpuLayout *l, void *ctx, const CgCapRegs *r);
+
+// How the runtime calls a proc's host implementation: fn(ctx) (DKB, Orbitals: void nvnp_X(Cpu *)) or fn(ctx, user)
+// (Grapnel: void n_X(Ctx *, void *)).
+enum { CG_CAP_CALL_CTX = 1, CG_CAP_CALL_CTX_USER = 2 };
+typedef void (*CgCapFnCtx)(void *ctx);
+typedef void (*CgCapFnCtxUser)(void *ctx, void *user);
+
+// An image: 8-bit RGBA rows of stride bytes. Whoever fills one keeps the pixels valid until its next call.
+enum { CG_CAP_IMG_RGBA8 = 1, CG_CAP_IMG_BGRA8 = 2 };
+typedef struct CgCapImage {
+    uint32_t width, height, stride, format;
+    const uint8_t *pixels;
+} CgCapImage;
+
+// NVN object sizes a runtime allocates differently from nvn.h's NVN1 sizes (NVN2 titles): {"NVNtexture", 0x100}.
+typedef struct CgCapObjSize {
+    const char *type;
+    uint32_t size;
+} CgCapObjSize;
+
+// ---- recording
+typedef struct CgCapRecHost {
+    void *self;                 // passed back to every callback
+    CgCapCpuLayout cpu;
+    int call_style;             // CG_CAP_CALL_CTX or CG_CAP_CALL_CTX_USER
+    // The guest-callable address of a host function (DKB: hostfn_register; Grapnel: hos_hostcall): the recorder's
+    // thunk for the proc name, called by the game as fn(ctx) or fn(ctx, user). Required.
+    uint64_t (*make_proc)(void *self, const char *name, void *fn, void *user);
+    // Optional. Before the capture's memory snapshot: write into guest memory what only the GPU holds of CPU-visible
+    // pools (render targets later sampled), and give GPU-only pool contents to cg_cap_rec_gpu_data.
+    void (*flush_gpu)(void *self);
+    // Optional. After each present of the capture: the presented image (the replay compares with it). 1 when filled.
+    int (*read_present)(void *self, CgCapImage *img);
+    const char *info;           // optional "key=value\n" lines stored in the capture (title, version, renderer)
+    const CgCapObjSize *obj_sizes;
+    uint32_t n_obj_sizes;
+} CgCapRecHost;
+
+// Where the pages that changed come from (README "Memory"):
+//   DIRTY: the window's dirty table read without clearing (PLAT_WIN_PEEK), so the renderer's own use of it is left
+//     alone; ranges no source watches are hashed whole. The default.
+//   OWN: the dirty table read and cleared: only when the renderer does not consume it.
+//   HASH: every committed page hashed at every sync point (always complete, slow on large heaps).
+enum { CG_CAP_MEM_DIRTY = 0, CG_CAP_MEM_OWN = 1, CG_CAP_MEM_HASH = 2 };
+typedef struct CgCapRecConfig {
+    int mem_mode;               // CG_CAP_MEM_*
+    int verify;                 // with DIRTY/OWN: hash everything at each present too, and count pages the table missed
+    int arm_watch;              // plat_win_watch(window, DEFAULT) at the start, so that the table covers everything
+    int sync_all;               // bring memory up to date before every call, not only before the sync procs
+    int no_journal_cmd;         // keep no command buffer recordings for captures that start mid-game
+    uint32_t cmd_keep_frames;   // recordings submitted in the last N frames stay in the journal (0: 4)
+    uint32_t chunk_kb;          // uncompressed bytes per chunk (0: 4096)
+    int no_compress;            // store chunks uncompressed (measurement)
+} CgCapRecConfig;
+
+enum { CG_CAP_REC_OFF, CG_CAP_REC_ARMED, CG_CAP_REC_PENDING, CG_CAP_REC_CAPTURING, CG_CAP_REC_DONE, CG_CAP_REC_FAILED };
+
+// Arms the recorder: from now on cg_cap_rec_wrap hands out thunks and the journal follows the objects. Call once at
+// start-up, before the game asks for procs, so that a capture can begin at any later frame. 1 on success.
+int cg_cap_rec_init(const CgCapRecHost *host, const CgCapRecConfig *cfg);
+// The address the runtime returns to the game for proc name, whose implementation is fn(ctx[, user]). Unknown names
+// get a thunk too (recorded raw and flagged). Returns 0 (hand out the real proc) when not armed or out of slots.
+uint64_t cg_cap_rec_wrap(const char *name, uint64_t real_addr, void *fn, void *user);
+// Starts a capture of frames presents into path (a new file) at the next present; frames 0: until cg_cap_rec_stop.
+// now: at once instead (the game's first frame when called before any present). 1 when accepted.
+int cg_cap_rec_start(const char *path, uint32_t frames, int now);
+int cg_cap_rec_stop(void);            // ends the capture now (index and footer written); 1 when one was running
+int cg_cap_rec_state(void);           // CG_CAP_REC_*
+const char *cg_cap_rec_error(void);   // why the last capture failed (static), or NULL
+// The renderer wrote [addr, addr + n) of guest memory from GPU results: not a change the game made, so the recorder
+// takes those bytes as known instead of recording them (the replay's renderer writes them itself).
+void cg_cap_rec_gpu_wrote(uint64_t addr, uint64_t n);
+// From flush_gpu: n bytes at offset of the pool object at pool, as only the GPU holds them.
+void cg_cap_rec_gpu_data(uint64_t pool, uint64_t offset, const void *data, uint64_t n);
+
+typedef struct CgCapRecStats {
+    uint64_t calls, frames, records, bytes_raw, bytes_file;
+    uint64_t pages, pages_dedup, pages_zero, pages_missed, syncs, sync_ns, hash_bytes;
+    uint64_t journal_entries, journal_live, unknown_procs;
+} CgCapRecStats;
+void cg_cap_rec_stats(CgCapRecStats *s);
+
+// ---- replay
+typedef struct CgCapCounters {
+    uint64_t passes, draws, dispatches, copies;
+    uint64_t gpu_ns;            // GPU time of the frame, 0 when unknown
+    uint32_t n_extra;           // renderer-specific counters, named
+    const char *const *extra_names;
+    const uint64_t *extra;
+} CgCapCounters;
+
+// The stand-in for a callback the game gave NVN (the replay has no game code to run): regs hold the arguments.
+typedef void (*CgCapCallbackFn)(void *user, CgCapRegs *regs);
+
+typedef struct CgCapAdapter {
+    void *self;
+    const char *name;           // "dkb", "orbitals", "grapnel", "mock"...
+    // The renderer's proc for name, as a handle call() understands; 0 when it has none (its calls are skipped).
+    uint64_t (*get_proc)(void *self, const char *name);
+    // Calls proc with regs (x0-x7, v0-v7) and leaves its results in regs (x0, v0). Required.
+    void (*call)(void *self, uint64_t proc, CgCapRegs *regs);
+    // Optional: a guest-callable address that runs fn(user, regs) when the renderer calls it. Without it callback
+    // arguments are passed as 0.
+    uint64_t (*make_callback)(void *self, CgCapCallbackFn fn, void *user);
+    void (*finish)(void *self);   // optional: wait until the GPU is idle (before a readback, at the end)
+    // Optional: after each present. The image presented (1 when filled); the frame's counters.
+    int (*read_present)(void *self, CgCapImage *img);
+    void (*counters)(void *self, CgCapCounters *c);
+    // Optional: n bytes at offset of the pool object at pool, which only the GPU held when the capture began.
+    void (*pool_write)(void *self, uint64_t pool, uint64_t offset, const void *data, uint64_t n);
+    const CgCapObjSize *obj_sizes;   // as in CgCapRecHost: the larger size of the two is kept out of memory restores
+    uint32_t n_obj_sizes;
+} CgCapAdapter;
+
+enum { CG_CAP_DUMP_NONE = 0, CG_CAP_DUMP_PNG = 1, CG_CAP_DUMP_RAW = 2 };
+typedef struct CgCapReplayConfig {
+    const char *path;           // the capture
+    const char *out_dir;        // images and the per-frame report go here (NULL: none written)
+    const char *tag;            // image name prefix (NULL: the adapter's name)
+    int per_thread;             // 0: one thread, the recorded order; 1: a thread per recorded thread, ordered by edges
+    uint64_t first_frame;       // frames before it are fast-forwarded: state and memory only, no queue work
+    uint64_t frames;            // 0: all
+    uint64_t wait_cap_ns;       // a wait's timeout is capped to this (0: 1 s)
+    int dump;                   // CG_CAP_DUMP_*
+    int threshold;              // per-channel difference that counts a pixel as different (0: 2)
+    int salvage;                // replay what is readable of a truncated or damaged capture instead of refusing it
+} CgCapReplayConfig;
+
+typedef struct CgCapFrameStats {
+    uint64_t frame;             // the capture's frame number
+    uint64_t calls, calls_skipped, cpu_ns, wall_ns;   // the frame's calls and the CPU and wall time spent in them
+    uint64_t mem_bytes;         // guest memory restored during the frame
+    uint64_t ret_mismatch, out_mismatch;   // results that differ from the recorded ones
+    int has_image, has_diff;
+    uint64_t diff_pixels;       // pixels differing from the capture's image by more than the threshold
+    uint32_t diff_max;          // largest channel difference
+    double diff_mean;           // mean absolute channel difference
+    CgCapCounters counters;
+} CgCapFrameStats;
+
+typedef struct CgCapReplay CgCapReplay;
+// Opens the capture: header, footer and index are checked (a capture without them, cut or unfinished, is refused
+// unless cfg->salvage), each chunk's checksum as it is read; reserves the guest window when the process has not, and
+// refuses a capture made with another window. NULL with *why set on failure.
+CgCapReplay *cg_cap_replay_open(const CgCapReplayConfig *cfg, const CgCapAdapter *a, const char **why);
+// Replays up to and including the next present: 1 with st filled, 0 at the end, -1 on an error (cg_cap_replay_error).
+int cg_cap_replay_frame(CgCapReplay *r, CgCapFrameStats *st);
+const char *cg_cap_replay_error(CgCapReplay *r);
+// Totals: frames, calls, procs missing in the renderer, unknown procs, nested calls run by a stand-in or late.
+typedef struct CgCapReplayStats {
+    uint64_t frames, calls, skipped, missing_procs, raw_calls, nested_in_callback, nested_late, handle_unmapped;
+    uint64_t gpuaddr_moved, wait_capped, mem_bytes, records, late_rets;
+} CgCapReplayStats;
+void cg_cap_replay_stats(CgCapReplay *r, CgCapReplayStats *s);
+void cg_cap_replay_close(CgCapReplay *r);
+
+// The replay driver: `replay CAPTURE [--out DIR] [--tag T] [--threads] [--from N] [--frames N] [--raw] [--no-dump]
+// [--threshold N] [--salvage]`, with the adapter's renderer. Returns the process exit code.
+int cg_cap_replay_main(int argc, char **argv, const CgCapAdapter *a);
+// Commands that need no renderer: info, verify, dump (calls as text), images (the capture's own images as PNG).
+int cg_cap_tool_main(int argc, char **argv);
+
+// ---- images
+typedef struct CgCapDiff {
+    uint64_t pixels, over;      // compared pixels, those over the threshold
+    uint32_t max;
+    double mean;
+} CgCapDiff;
+// 1 when both images have the same size and were compared (alpha ignored).
+int cg_cap_image_diff(const CgCapImage *a, const CgCapImage *b, int threshold, CgCapDiff *d);
+int cg_cap_png_write(const char *path, const CgCapImage *img);   // 1 on success (8-bit RGB, deflate)
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

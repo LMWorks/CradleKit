@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Overrides and additions for gfx/tools/gen_cap_procs.py: what the NVN prototypes cannot say (array sizes, memory the
+# driver takes over, waits, frame boundaries) and the classes the name rules get wrong. One directive per line:
+#
+#   arg   PROC INDEX KIND [size=N] [count=ARG] [mult=N] [elem=E]  the INDEX-th argument (0-based, x and v counted apart
+#                                                       as the prototype's order) is KIND: val, bool, f32, f64, obj:TYPE,
+#                                                       objarr, in, out, str, ptr, gpuaddr, handle:H, callback
+#   class PROC CLASS                                    other, get, init, fini, defaults, cmd, queue, data, lookup, wait
+#   flag  PROC FLAG...                                  sync, present, beginrec, endrec, acquire, nosync
+#   own   PROC ptr A B | pool A B C                     memory the driver owns from now on: [x_A, x_A + x_B), or the
+#                                                       pool x_A's storage at offset x_B, x_C bytes
+#   storage PROC A B                                    MemoryPoolBuilderSetStorage: x_A is the storage, x_B its size
+#   timeout PROC A                                      x_A is a wait's timeout in ns (the replay caps it)
+#   sig   PROC RET ARG...                               a whole prototype for a proc nvn.h lacks (NVN2): RET and each
+#                                                       ARG as above (RET: void, val, f32, gpuaddr, handle:H, obj:TYPE, ptr)
+#   size  TYPE BYTES                                    the size of a plain struct nvn.h leaves opaque
+#   elem  TYPE E                                        translation rule of an element type: bufrange, shaderdata,
+#                                                       mapreq, hcmd, htex, himg, hstex, hssamp
+#
+# Element rules tell the replay which fields of an input array it must translate: a GPU address at offset 0
+# (bufrange, shaderdata), an object pointer at 0 (mapreq), or the whole element as a handle (h*).
+
+size NVNdrawTextureRegion 16
+size NVNmappingRequest 40
+size NVNviewportSwizzle 16
+size NVNpackagedTextureLayout 8
+
+elem NVNbufferRange bufrange
+elem NVNshaderData shaderdata
+elem NVNmappingRequest mapreq
+elem NVNcommandHandle hcmd
+elem NVNtextureHandle htex
+elem NVNimageHandle himg
+elem NVNseparateTextureHandle hstex
+elem NVNseparateSamplerHandle hssamp
+
+# Float and int arrays whose length is a count argument times a stride.
+arg nvnCommandBufferSetViewports 3 in size=4 count=2 mult=4
+arg nvnCommandBufferSetScissors 3 in size=4 count=2 mult=4
+arg nvnCommandBufferSetDepthRanges 3 in size=4 count=2 mult=2
+arg nvnCommandBufferSetViewportSwizzles 3 in size=16 count=2
+arg nvnMultisampleStateSetSampleLocations 3 in size=4 count=2 mult=2
+arg nvnCommandBufferSetProgramSubroutines 5 in size=4 count=4
+arg nvnCommandBufferSetInnerTessellationLevels 1 in size=8
+arg nvnCommandBufferSetOuterTessellationLevels 1 in size=16
+arg nvnCommandBufferBindCoverageModulationTable 1 in size=64
+arg nvnCommandBufferUpdateUniformBuffer 5 in size=1 count=4
+arg nvnCommandBufferSetRenderTargets 3 objarr:NVNtextureView count=1
+arg nvnTextureWriteTexels 3 ptr
+arg nvnTextureWriteTexelsStrided 3 ptr
+arg nvnTextureReadTexels 3 ptr
+arg nvnTextureReadTexelsStrided 3 ptr
+arg nvnSamplerGetBorderColor 1 out size=16
+arg nvnSamplerGetBorderColori 1 out size=16
+arg nvnSamplerGetBorderColorui 1 out size=16
+arg nvnSamplerBuilderGetBorderColor 1 out size=16
+arg nvnSamplerBuilderGetBorderColori 1 out size=16
+arg nvnSamplerBuilderGetBorderColorui 1 out size=16
+arg nvnQueueGetError 1 ptr
+arg nvnTextureGetSparseTileLayout 1 ptr
+arg nvnTextureBuilderGetSparseTileLayout 1 ptr
+arg nvnCommandBufferSetMemoryCallbackData 1 val
+arg nvnDeviceInstallDebugCallback 2 val
+arg nvnDeviceWalkDebugDatabase 3 val
+arg nvnProgramSetSubroutineLinkage 2 ptr
+arg nvnTextureBuilderSetPackagedTextureData 1 ptr
+
+# Signatures NVN2 changed (Recompia docs/nvn2_abi.md, checked in the SDK's assembly): recorded as the union of both,
+# strings tried at both places (a value that is no readable guest address is kept as a value only).
+arg nvnCommandBufferInsertDebugMarker 1 str
+arg nvnCommandBufferInsertDebugMarker 2 str
+arg nvnCommandBufferPopDebugGroup 1 val
+
+# Memory the driver takes over: the replay never writes recorded bytes into it, the recorder leaves it out.
+own nvnCommandBufferAddControlMemory ptr 1 2
+own nvnCommandBufferAddCommandMemory pool 1 2 3
+own nvnQueueBuilderSetQueueMemory ptr 1 2
+storage nvnMemoryPoolBuilderSetStorage 1 2
+
+# Calls that reach the GPU or read guest memory: guest memory is brought up to date before them.
+class nvnQueueSubmitCommands queue
+class nvnQueueFlush queue
+class nvnQueueFinish queue
+class nvnQueuePresentTexture queue
+class nvnQueueFenceSync queue
+class nvnQueueWaitSync queue
+class nvnQueueAcquireTexture queue
+class nvnWindowAcquireTexture queue
+class nvnSyncWait wait
+class nvnEventWait wait
+class nvnQueueGetError get
+class nvnQueueGetTotalCommandMemoryUsed get
+class nvnQueueGetTotalControlMemoryUsed get
+class nvnQueueGetTotalComputeMemoryUsed get
+class nvnQueueResetMemoryUsageCounts other
+class nvnDeviceGetProcAddress lookup
+class nvnBootstrapLoader lookup
+class nvnDeviceFinalizeCommandHandle queue
+class nvnDeviceApplyDeferredFinalizes queue
+flag nvnQueuePresentTexture present
+flag nvnQueueAcquireTexture acquire
+flag nvnWindowAcquireTexture acquire
+flag nvnCommandBufferBeginRecording beginrec
+flag nvnCommandBufferEndRecording endrec
+flag nvnProgramSetShaders sync
+flag nvnProgramSetShadersExt sync
+flag nvnMemoryPoolMapVirtual sync
+flag nvnMemoryPoolFlushMappedRange sync
+flag nvnMemoryPoolInvalidateMappedRange sync
+flag nvnBufferFlushMappedRange sync
+flag nvnBufferInvalidateMappedRange sync
+flag nvnTexturePoolRegisterTexture sync
+flag nvnTexturePoolRegisterImage sync
+flag nvnSamplerPoolRegisterSampler sync
+flag nvnSamplerPoolRegisterSamplerBuilder sync
+timeout nvnSyncWait 1
+
+# Command buffer calls that are not recording: they belong to the object's lifetime.
+class nvnCommandBufferSetMemoryCallback other
+class nvnCommandBufferSetMemoryCallbackData other
+class nvnCommandBufferSetCommandMemoryCallbackEnabled other
+class nvnCommandBufferSetControlMemoryCallbackEnabled other
+class nvnCommandBufferSetDebugLabel other
+
+# NVN2 procs whose implementations hand the context on to helpers, so neither the comment prototypes nor the argument
+# use of the trees say enough (dkb-ps5 nvn_api_cmd.c:1996-2050, Orbitals nvn2.c:430-445, nvn_api_state.c:339-370).
+# Deferred binds keep the game's array and read it at submit, so their array is a plain pointer: guest memory is
+# brought up to date before the submit anyway.
+sig nvnCommandBufferDrawMeshTasks void obj:NVNcommandBuffer val val
+sig nvnCommandBufferPushGraphicsConstants void obj:NVNcommandBuffer val val val in:size=1:count=3
+sig nvnCommandBufferPushComputeConstants void obj:NVNcommandBuffer val val val in:size=1:count=3
+sig nvnCommandBufferPushGraphicsConstantsDeferred void obj:NVNcommandBuffer val val val ptr
+sig nvnCommandBufferPushComputeConstantsDeferred void obj:NVNcommandBuffer val val val ptr
+sig nvnCommandBufferBindTexturesDeferred void obj:NVNcommandBuffer val val val ptr
+sig nvnCommandBufferBindImagesDeferred void obj:NVNcommandBuffer val val val ptr
+sig nvnCommandBufferBindSeparateTexturesDeferred void obj:NVNcommandBuffer val val val ptr
+sig nvnCommandBufferBindSeparateSamplersDeferred void obj:NVNcommandBuffer val val val ptr
+sig nvnCommandBufferBindUniformBuffersDeferred void obj:NVNcommandBuffer val val val in:size=16:count=3:elem=bufrange
+sig nvnCommandBufferBindStorageBuffersDeferred void obj:NVNcommandBuffer val val val in:size=16:count=3:elem=bufrange

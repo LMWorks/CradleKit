@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The journal (cap_journal.h, README "Journal"). Calls are grouped by epochs: an object's epoch runs from its
+// Initialize or SetDefaults to the next one (or its Finalize); a command buffer's recording epoch from BeginRecording
+// to the next BeginRecording. An entry belongs to the epoch of its first argument and holds a reference on the epochs
+// of the other objects it reads (a texture's Initialize reads its builder; RegisterTexture reads the texture and the
+// view; CallCommands reads other recordings). An epoch goes when nothing alive reads it any more and it is no longer
+// current (superseded), or at once with everything that reads it when its object is finalized. Recording epochs stay
+// while their handle was submitted in the last keep_frames frames. Every entry left is replayed, in the original
+// order, when a capture starts mid-game.
+#include <stdlib.h>
+
+#include <unordered_map>
+
+#include "cap_journal.h"
+
+namespace {
+enum { EP_OBJ = 0, EP_REC = 1 };
+struct Epoch {
+    uint64_t obj = 0, last_used = 0, handle = 0;
+    uint32_t refs = 0;
+    uint8_t kind = EP_OBJ, superseded = 0, dead = 0, open = 0, has_handle = 0;
+    std::vector<CapJEntry *> entries, referrers;
+};
+uint64_t mix(uint64_t a, uint64_t b) {
+    uint64_t h = (a ^ (b + 0x9e3779b97f4a7c15ull + (a << 6) + (a >> 2))) * 0xff51afd7ed558ccdull;
+    return (h ^ (h >> 33)) | 1;
+}
+}   // namespace
+
+struct CapJournal {
+    std::vector<CapJEntry *> order;
+    std::vector<Epoch> epochs{1};                     // id 0: calls on no object, never ended
+    std::vector<uint32_t> free_ids;
+    std::unordered_map<uint64_t, uint32_t> cur_obj, cur_rec, handles;
+    std::unordered_map<uint64_t, CapJEntry *> keys;
+    std::vector<uint32_t> rec_superseded;
+    uint64_t frame = 0, ndead = 0, total = 0;
+    int journal_cmd = 1;
+    uint32_t keep = 4;
+};
+
+CapJournal *cap_journal_new(int journal_cmd, uint32_t keep_frames) {
+    CapJournal *j = new CapJournal;
+    j->journal_cmd = journal_cmd;
+    j->keep = keep_frames ? keep_frames : 4;
+    return j;
+}
+
+void cap_journal_free(CapJournal *j) {
+    if (!j) return;
+    for (CapJEntry *e : j->order) delete e;
+    delete j;
+}
+
+static uint32_t new_epoch(CapJournal *j, uint64_t obj, uint8_t kind) {
+    uint32_t id;
+    if (!j->free_ids.empty()) {
+        id = j->free_ids.back();
+        j->free_ids.pop_back();
+        j->epochs[id] = Epoch();
+    } else {
+        id = (uint32_t)j->epochs.size();
+        j->epochs.emplace_back();
+    }
+    Epoch &e = j->epochs[id];
+    e.obj = obj, e.kind = kind, e.last_used = j->frame;
+    return id;
+}
+
+static void kill_epochs(CapJournal *j, uint32_t first, int fini);
+
+static void kill_entry(CapJournal *j, CapJEntry *e, std::vector<uint32_t> &work) {
+    if (e->dead) return;
+    e->dead = 1;
+    j->ndead++;
+    for (uint32_t r : e->refs) {
+        Epoch &ep = j->epochs[r];
+        if (ep.refs) ep.refs--;
+        if (!ep.dead && ep.superseded && !ep.refs && ep.kind == EP_OBJ) work.push_back(r);
+    }
+}
+
+// Ends epoch first (and those that lose their last reader with it). fini: the entries reading it end too.
+static void kill_epochs(CapJournal *j, uint32_t first, int fini) {
+    if (!first) return;
+    std::vector<uint32_t> work{first};
+    int top = 1;
+    while (!work.empty()) {
+        uint32_t id = work.back();
+        work.pop_back();
+        Epoch &ep = j->epochs[id];
+        if (ep.dead) continue;
+        ep.dead = 1;
+        if (ep.has_handle) j->handles.erase(ep.handle);
+        std::vector<CapJEntry *> es = ep.entries;
+        for (CapJEntry *e : es) kill_entry(j, e, work);
+        if (fini && top) {
+            std::vector<CapJEntry *> rs = j->epochs[id].referrers;
+            for (CapJEntry *e : rs) kill_entry(j, e, work);
+        }
+        top = 0;
+    }
+}
+
+static void supersede(CapJournal *j, uint32_t id) {
+    if (!id) return;
+    Epoch &ep = j->epochs[id];
+    ep.superseded = 1, ep.open = 0;
+    if (ep.kind == EP_REC) j->rec_superseded.push_back(id);
+    else if (!ep.refs) kill_epochs(j, id, 0);
+}
+
+static uint32_t obj_epoch(CapJournal *j, uint64_t obj) {
+    if (!obj) return 0;
+    auto it = j->cur_obj.find(obj);
+    if (it != j->cur_obj.end()) return it->second;
+    uint32_t id = new_epoch(j, obj, EP_OBJ);
+    j->cur_obj[obj] = id;
+    return id;
+}
+
+static void compact(CapJournal *j) {
+    if (j->ndead < 4096 || j->ndead * 2 < j->order.size()) return;
+    auto alive = [](std::vector<CapJEntry *> &v) {
+        size_t k = 0;
+        for (CapJEntry *e : v)
+            if (!e->dead) v[k++] = e;
+        v.resize(k);
+    };
+    size_t n = 0;   // ids about to be reused must not stay on the sweep list
+    for (uint32_t id : j->rec_superseded)
+        if (!j->epochs[id].dead) j->rec_superseded[n++] = id;
+    j->rec_superseded.resize(n);
+    for (uint32_t id = 1; id < j->epochs.size(); id++) {
+        Epoch &ep = j->epochs[id];
+        if (ep.dead) {
+            if (!ep.entries.empty() || !ep.referrers.empty() || ep.obj) {   // a dead epoch: only dead entries name it
+                ep.entries.clear(), ep.entries.shrink_to_fit(), ep.referrers.clear(), ep.referrers.shrink_to_fit();
+                ep.obj = 0;
+                j->free_ids.push_back(id);
+            }
+            continue;
+        }
+        alive(ep.entries), alive(ep.referrers);
+    }
+    for (auto it = j->keys.begin(); it != j->keys.end();)
+        if (it->second->dead) it = j->keys.erase(it);
+        else ++it;
+    size_t k = 0;
+    for (CapJEntry *e : j->order)
+        if (e->dead) delete e;
+        else j->order[k++] = e;
+    j->order.resize(k);
+    j->ndead = 0;
+}
+
+static void add_ref(CapJournal *j, CapJEntry *e, uint32_t id) {
+    if (!id || id == e->epoch) return;
+    for (uint32_t r : e->refs)
+        if (r == id) return;
+    e->refs.push_back(id);
+    j->epochs[id].refs++;
+    j->epochs[id].referrers.push_back(e);
+}
+
+static void use_handle(CapJournal *j, CapJEntry *e, uint64_t h) {
+    auto it = j->handles.find(h);
+    if (it == j->handles.end()) return;
+    j->epochs[it->second].last_used = j->frame;
+    if (e) add_ref(j, e, it->second);
+}
+
+CapJEntry *cap_journal_call(CapJournal *j, uint32_t sig, const CgCapRegs *r, const CapInput *in, int nin, uint64_t seq,
+                            uint16_t tid, uint8_t depth, uint64_t parent) {
+    const CapSig *s = cap_sig(sig);
+    if (!s) return nullptr;
+    const CapProc *p = s->p;
+    // Getters that hand out a value the renderer chose (a GPU address, a handle) are kept too: the replay learns
+    // from them how its renderer's values map to the recorded ones.
+    int value_get = p->cls == CG_CAP_C_GET && (p->ret.kind == CG_CAP_A_GPUADDR || p->ret.kind == CG_CAP_A_HANDLE);
+    switch (p->cls) {
+    case CG_CAP_C_GET: if (!value_get) return nullptr; break;
+    case CG_CAP_C_QUEUE: case CG_CAP_C_DATA: case CG_CAP_C_LOOKUP: case CG_CAP_C_WAIT: return nullptr;
+    default: break;
+    }
+    int raw = p->flags & CG_CAP_F_RAW;
+    uint64_t obj = (s->obj0 || raw) ? r->x[0] : 0;
+    uint64_t key = 0;
+    uint32_t epoch;
+    if (p->cls == CG_CAP_C_FINI) {
+        auto it = j->cur_obj.find(obj);
+        if (it != j->cur_obj.end()) {
+            kill_epochs(j, it->second, 1);
+            j->cur_obj.erase(it);
+        }
+        auto rt = j->cur_rec.find(obj);
+        if (rt != j->cur_rec.end()) {
+            supersede(j, rt->second);
+            j->cur_rec.erase(rt);
+        }
+        compact(j);
+        return nullptr;
+    }
+    auto rt = j->cur_rec.find(obj);
+    int rec_open = rt != j->cur_rec.end() && j->epochs[rt->second].open;
+    if (p->cls == CG_CAP_C_CMD && (p->flags & CG_CAP_F_BEGINREC)) {
+        if (!j->journal_cmd) return nullptr;
+        if (rt != j->cur_rec.end()) supersede(j, rt->second);
+        epoch = new_epoch(j, obj, EP_REC);
+        j->epochs[epoch].open = 1;
+        j->cur_rec[obj] = epoch;
+    } else if (p->cls == CG_CAP_C_CMD && rec_open) {
+        if (!j->journal_cmd) return nullptr;
+        epoch = rt->second;
+    } else if (p->cls == CG_CAP_C_CMD) {
+        epoch = obj_epoch(j, obj);   // outside a recording (memory added ahead): the latest of each proc is enough
+        key = mix(obj, sig);
+    } else if (p->cls == CG_CAP_C_INIT || p->cls == CG_CAP_C_DEFAULTS) {
+        auto it = j->cur_obj.find(obj);
+        if (it != j->cur_obj.end()) supersede(j, it->second);
+        epoch = obj ? new_epoch(j, obj, EP_OBJ) : 0;
+        if (obj) j->cur_obj[obj] = epoch;
+    } else if (value_get) {
+        epoch = obj_epoch(j, obj);
+        key = mix(mix(mix(obj, sig), r->x[1]), r->x[2]);   // one per question asked
+    } else {
+        epoch = obj_epoch(j, obj);
+        if (strstr(p->name, "Register") && p->nargs > 1) key = mix(mix(obj, sig), r->x[1]);   // one entry per slot
+    }
+    CapJEntry *e = new CapJEntry;
+    e->seq = seq, e->parent = parent, e->ret = 0, e->sig = sig, e->tid = tid, e->depth = depth, e->dead = 0;
+    e->regs = *r;
+    e->epoch = epoch, e->key = key;
+    size_t total = 0;
+    for (int i = 0; i < nin; i++) total += in[i].len;
+    e->data.resize(total);
+    e->in.resize((size_t)nin);
+    size_t at = 0;
+    for (int i = 0; i < nin; i++) {
+        e->in[i] = in[i];
+        if (in[i].len) memcpy(&e->data[at], in[i].bytes, in[i].len);
+        e->in[i].bytes = e->data.data() + at;
+        at += in[i].len;
+    }
+    if (epoch) j->epochs[epoch].entries.push_back(e);
+    if (!raw) {
+        for (int i = 1; i < p->nargs && i < CAP_MAX_ARGS; i++) {
+            const CapArg *a = &s->args[i];
+            uint64_t v = cap_arg_value(s, i, r);
+            if (a->kind == CG_CAP_A_OBJ && v) {
+                add_ref(j, e, obj_epoch(j, v));
+            } else if (a->kind == CG_CAP_A_HANDLE && a->type == CG_CAP_H_CMD) {
+                use_handle(j, e, v);
+            } else if (a->kind == CG_CAP_A_OBJARR || (a->kind == CG_CAP_A_IN && a->type == CG_CAP_E_HCMD)) {
+                for (const CapInput &x : e->in)
+                    if (x.arg == i)
+                        for (uint32_t k = 0; k + 8 <= x.len; k += 8) {
+                            uint64_t el;
+                            memcpy(&el, x.bytes + k, 8);
+                            if (a->kind == CG_CAP_A_OBJARR) add_ref(j, e, obj_epoch(j, el));
+                            else use_handle(j, e, el);
+                        }
+            } else if (a->kind == CG_CAP_A_IN && a->type == CG_CAP_E_MAPREQ) {
+                for (const CapInput &x : e->in)   // NVNmappingRequest: the physical pool at offset 0
+                    if (x.arg == i)
+                        for (uint32_t k = 0; k + 40 <= x.len; k += 40) {
+                            uint64_t pool;
+                            memcpy(&pool, x.bytes + k, 8);
+                            if (pool) add_ref(j, e, obj_epoch(j, pool));
+                        }
+            }
+        }
+        if (j->epochs[epoch].kind == EP_REC && epoch) add_ref(j, e, obj_epoch(j, obj));   // the buffer's memory
+    }
+    if (key) {
+        auto it = j->keys.find(key);
+        if (it != j->keys.end() && !it->second->dead) {
+            std::vector<uint32_t> work;
+            kill_entry(j, it->second, work);
+            for (uint32_t id : work) kill_epochs(j, id, 0);
+        }
+        j->keys[key] = e;
+    }
+    j->order.push_back(e);
+    j->total++;
+    compact(j);
+    return e;
+}
+
+void cap_journal_ret(CapJournal *j, CapJEntry *e, uint32_t sig, const CgCapRegs *before, uint64_t x0) {
+    if (e) e->ret = x0;
+    const CapSig *s = cap_sig(sig);
+    if (!s || !(s->p->flags & CG_CAP_F_ENDREC)) return;
+    auto rt = j->cur_rec.find(before->x[0]);
+    if (rt == j->cur_rec.end()) return;
+    Epoch &ep = j->epochs[rt->second];
+    ep.open = 0, ep.handle = x0, ep.has_handle = 1, ep.last_used = j->frame;
+    j->handles[x0] = rt->second;
+}
+
+void cap_journal_used(CapJournal *j, const uint64_t *handles, uint64_t n) {
+    for (uint64_t i = 0; i < n; i++) use_handle(j, nullptr, handles[i]);
+}
+
+void cap_journal_frame(CapJournal *j) {
+    j->frame++;
+    size_t k = 0;
+    for (uint32_t id : j->rec_superseded) {
+        Epoch &ep = j->epochs[id];
+        if (ep.dead) continue;
+        if (!ep.refs && j->frame - ep.last_used > j->keep) kill_epochs(j, id, 0);
+        else j->rec_superseded[k++] = id;
+    }
+    j->rec_superseded.resize(k);
+    compact(j);
+}
+
+void cap_journal_each(CapJournal *j, void (*fn)(void *, const CapJEntry *), void *user) {
+    for (CapJEntry *e : j->order)
+        if (!e->dead) fn(user, e);
+}
+
+uint64_t cap_journal_live(const CapJournal *j) { return j->order.size() - j->ndead; }
+uint64_t cap_journal_total(const CapJournal *j) { return j->total; }

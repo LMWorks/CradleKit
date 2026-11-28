@@ -7,9 +7,10 @@ default: they take seconds and memory).
 
 With --lib gfx it builds the graphics library instead (gfx/README.md): build/<target>/libcradlegfx.a from every
 component folder gfx/<component>/ (its *.c and *.cpp, and those of its <target>/ subfolder), and the tests
-gfx/tests/t_*.{c,cpp} and b_*, linked against both libraries. C is gnu17, C++ is C++20 without exceptions or RTTI.
+gfx/tests/t_*.{c,cpp} and b_*, linked against the libraries. --lib io does the same for the host input/output library
+(window, input, audio: io/README.md), build/<target>/libcradleio.a. C is gnu17, C++ is C++20 without exceptions or RTTI.
 
-  python3 tools/build.py --target {darwin,linux,win32,ps5} [--lib {kit,gfx}] [--tests] [--run] [--bench]
+  python3 tools/build.py --target {darwin,linux,win32,ps5} [--lib {kit,gfx,io}] [--tests] [--run] [--bench]
 
 The compilers are the cross toolchains this machine has (paths below; LLVM_BIN and PS5_SDK override the PS5 ones as in
 the runtimes' build scripts). PS5 tests are compiled but not linked: a PS5 executable needs the title link recipe of
@@ -49,7 +50,9 @@ TARGETS = {
                   link=['-fuse-ld=lld', '-lpthread', '-ldl'], exe='', link_tests=True),
     'win32': dict(cc=['x86_64-w64-mingw32-gcc'], cxx=['x86_64-w64-mingw32-g++'], ar=['x86_64-w64-mingw32-ar', 'rcs'], flags=[], link=[], exe='.exe',
                   link_tests=True),
-    'ps5': dict(cc=[str(LLVM_BIN / 'clang')], cxx=[str(LLVM_BIN / 'clang++')], ar=[str(LLVM_BIN / 'llvm-ar'), 'rcs'], flags=PS5_FLAGS, link=[], exe='',
+    # (C++: the SDK's libc++ headers before its C headers, as the runtimes' link scripts compile app_crt.cpp)
+    'ps5': dict(cc=[str(LLVM_BIN / 'clang')],
+                cxx=[str(LLVM_BIN / 'clang++'), '-isystem', str(PS5_SDK / 'target' / 'include' / 'c++' / 'v1')], ar=[str(LLVM_BIN / 'llvm-ar'), 'rcs'], flags=PS5_FLAGS, link=[], exe='',
                 link_tests=False),
 }
 HOST = {'Darwin': 'darwin', 'Linux': 'linux', 'Windows': 'win32'}.get(platform.system())
@@ -83,7 +86,8 @@ def compile_all(jobs, t):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--target', required=True, choices=sorted(TARGETS))
-    ap.add_argument('--lib', default='kit', choices=('kit', 'gfx'), help='the OS layer (default) or the graphics library')
+    ap.add_argument('--lib', default='kit', choices=('kit', 'gfx', 'io'),
+                    help='the OS layer (default), the graphics library or the host input/output library')
     ap.add_argument('--tests', action='store_true', help='also build tests/t_*.c')
     ap.add_argument('--run', action='store_true', help='build the tests and run them (target must be this host)')
     ap.add_argument('--bench', action='store_true', help='build the tests and run the b_* benchmarks (this host)')
@@ -95,8 +99,8 @@ def main():
         if args.target != HOST:
             sys.exit(f'build: --run needs --target {HOST}, the host')
 
-    if args.lib == 'gfx':
-        return build_gfx(args)
+    if args.lib != 'kit':
+        return build_component_lib(args, args.lib)
     name = args.target
     t = dict(TARGETS[name])
     t['inc'] = ['-I', str(ROOT / 'include'), '-I', str(ROOT / 'src' / name), '-I', str(ROOT / 'src')]
@@ -153,25 +157,33 @@ def run_tests(exes, bench):
 
 
 
-def build_gfx(args):
-    """The graphics library: needs build/<target>/libcradlekit.a (built first, as without --lib)."""
+COMPONENT_LIBS = {'gfx': 'libcradlegfx.a', 'io': 'libcradleio.a'}
+
+
+def build_component_lib(args, which):
+    """A library made of component folders (gfx/ or io/): needs build/<target>/libcradlekit.a (built first, as without
+    --lib). Its tests link it, the OS layer and, for io, the graphics library when that has been built."""
     name = args.target
     t = dict(TARGETS[name])
-    gfx = ROOT / 'gfx'
+    gfx = ROOT / which
     out = ROOT / 'build' / name
-    t['inc'] = ['-I', str(ROOT / 'include'), '-I', str(gfx / 'include'), '-I', str(gfx), '-isystem', str(VULKAN_INC)]
+    t['inc'] = ['-I', str(ROOT / 'include'), '-I', str(ROOT / 'gfx' / 'include'), '-I', str(ROOT / 'io' / 'include'),
+                '-I', str(gfx), '-isystem', str(VULKAN_INC)]
+    # Vendored public headers of link-time dependencies the application provides (io: SDL3), <lib>/third_party/*/include
+    for inc in sorted((gfx / 'third_party').glob('*/include')):
+        t['inc'] += ['-isystem', str(inc)]
     kit = out / 'libcradlekit.a'
     sub = subprocess.run([sys.executable, str(Path(__file__)), '--target', name])
     if sub.returncode:
         sys.exit(sub.returncode)
-    comps = sorted(d for d in gfx.iterdir() if d.is_dir() and d.name not in ('include', 'tests', 'tools', 'shaders'))
+    comps = sorted(d for d in gfx.iterdir() if d.is_dir() and d.name not in ('include', 'tests', 'tools', 'shaders', 'third_party'))
     srcs = []
     for d in comps:
         for folder in (d, d / name):
             srcs += sorted(p for p in folder.glob('*') if p.suffix in ('.c', '.cpp'))
-    objs = [out / 'gfx' / 'obj' / s.relative_to(gfx).with_suffix('.o') for s in srcs]
+    objs = [out / which / 'obj' / s.relative_to(gfx).with_suffix('.o') for s in srcs]
     compile_all(list(zip(srcs, objs)), t)
-    lib = out / 'libcradlegfx.a'
+    lib = out / COMPONENT_LIBS[which]
     lib.unlink(missing_ok=True)
     if objs:
         ok, msg = run(t['ar'] + [str(lib)] + [str(o) for o in objs])
@@ -183,25 +195,32 @@ def build_gfx(args):
     tdir = gfx / 'tests'
     tests = sorted(p for p in tdir.glob('*') if p.suffix in ('.c', '.cpp') and p.name[:2] in ('t_', 'b_'))
     cfg_src = ROOT / 'tests' / 'test_config.c'
-    tsrcs = [cfg_src] + tests
-    tobjs = [out / 'gfx' / 'tests' / 'obj' / (s.stem + '.o') for s in tsrcs]
+    # Per-target test support linked into every test (<lib>/tests/support_<target>.*: io's SDL3 stand-in where the
+    # sysroot has no SDL3) and the flags of <lib>/tests/link_<target>.txt (io: SDL3 and system libraries)
+    support = sorted(p for p in tdir.glob(f'support_{name}.*') if p.suffix in ('.c', '.cpp'))
+    tsrcs = [cfg_src] + support + tests
+    tobjs = [out / which / 'tests' / 'obj' / (s.stem + '.o') for s in tsrcs]
     t['inc'] = t['inc'] + ['-I', str(ROOT / 'tests'), '-I', str(tdir)]
     compile_all(list(zip(tsrcs, tobjs)), t)
-    link_txt = ROOT / 'src' / name / 'link.txt'
-    extra = [l.strip() for l in link_txt.read_text().splitlines() if l.strip() and not l.startswith('#')] \
-        if link_txt.exists() else []
+    extra = []
+    for link_txt in (ROOT / 'src' / name / 'link.txt', tdir / f'link_{name}.txt'):
+        if link_txt.exists():
+            extra += [l.strip() for l in link_txt.read_text().splitlines() if l.strip() and not l.startswith('#')]
     if not t['link_tests']:
-        print(f'build: {len(tests)} graphics tests compiled, not linked (PS5 executables need the title link)')
+        print(f'build: {len(tests)} {which} tests compiled, not linked (PS5 executables need the title link)')
         return
     exes = []
-    for src, obj in zip(tests, tobjs[1:]):
-        exe = out / 'gfx' / 'tests' / (src.stem + t['exe'])
-        libs = ([str(lib)] if lib.exists() else []) + [str(kit)]
-        ok, msg = run(t['cxx'] + t['flags'] + ['-g', '-o', str(exe), str(obj), str(tobjs[0])] + libs + t['link'] + extra)
+    for src, obj in zip(tests, tobjs[1 + len(support):]):
+        exe = out / which / 'tests' / (src.stem + t['exe'])
+        gfxlib = out / COMPONENT_LIBS['gfx']
+        libs = ([str(lib)] if lib.exists() else []) + ([str(gfxlib)] if which == 'io' and gfxlib.exists() else []) \
+            + [str(kit)]
+        ok, msg = run(t['cxx'] + t['flags'] + ['-g', '-o', str(exe), str(obj), str(tobjs[0])] +
+                      [str(o) for o in tobjs[1:1 + len(support)]] + libs + t['link'] + extra)
         if not ok:
             sys.exit(msg)
         exes.append(exe)
-    print(f'build: {len(exes)} graphics tests in {(out / "gfx" / "tests").relative_to(ROOT)}')
+    print(f'build: {len(exes)} {which} tests in {(out / which / "tests").relative_to(ROOT)}')
     if args.run:
         run_tests(exes, args.bench)
 

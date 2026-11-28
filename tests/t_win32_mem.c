@@ -233,7 +233,7 @@ static void on_crash(const PlatCrash *c) {
     uint32_t ni = 0, ns = 0;
     int have = plat_crash_host_context(regs, insn, &ni, stack, &ns);
     printf("context=%d insn=%u stack=%u rsp_ok=%d\n", have, ni, ns, have && regs[4] != 0);
-    const char *dump = getenv("NXPLAT_TEST_DUMP") ? plat_crash_dump() : NULL;
+    const char *dump = getenv("CRADLEKIT_TEST_DUMP") ? plat_crash_dump() : NULL;
     if (dump) printf("dump=[%s]\n", dump);
     fflush(stdout);
     plat_exit(71);
@@ -256,7 +256,7 @@ static int crash_child(const char *mode) {
 
 static void crashes(void) {
     static char out[4096];
-    int code = plat_run_self("NXPLAT_TEST_CRASH", "read", out, sizeof out, 30000);
+    int code = plat_run_self("CRADLEKIT_TEST_CRASH", "read", out, sizeof out, 30000);
     T_EQ_U64(code, 71);
     char want[128];
     snprintf(want, sizeof want, "access=0 addr=%#llx module=[(exe)]", (unsigned long long)(BASE + (4ull << 30) + 0x40));
@@ -264,21 +264,21 @@ static void crashes(void) {
     T_CHECK(strstr(out, "context=1 insn=16 stack=32 rsp_ok=1"));
     if (code != 71 || !strstr(out, want) || !strstr(out, "context=1 insn=16 stack=32")) fprintf(stderr, "child said: %s\n", out);
 
-    code = plat_run_self("NXPLAT_TEST_CRASH", "wild", out, sizeof out, 30000);
+    code = plat_run_self("CRADLEKIT_TEST_CRASH", "wild", out, sizeof out, 30000);
     T_EQ_U64(code, 71);
     T_CHECK(strstr(out, "access=8") && strstr(out, "module=[no module]"));
     if (code != 71) fprintf(stderr, "child said: %s\n", out);
 
-    code = plat_run_self("NXPLAT_TEST_CRASH", "abort", out, sizeof out, 30000);
+    code = plat_run_self("CRADLEKIT_TEST_CRASH", "abort", out, sizeof out, 30000);
     T_EQ_U64(code, 71);
     T_CHECK(strstr(out, "what=[abort]") && strstr(out, "module=[(exe)]") && !strstr(out, "nframes=0"));
     T_CHECK(strstr(out, "context=0"));
     if (code != 71) fprintf(stderr, "child said: %s\n", out);
 
     // The minidump: written beside the executable in logs\, then removed with its folder.
-    plat_setenv("NXPLAT_TEST_DUMP", "1");
-    code = plat_run_self("NXPLAT_TEST_CRASH", "read", out, sizeof out, 60000);
-    plat_setenv("NXPLAT_TEST_DUMP", NULL);
+    plat_setenv("CRADLEKIT_TEST_DUMP", "1");
+    code = plat_run_self("CRADLEKIT_TEST_CRASH", "read", out, sizeof out, 60000);
+    plat_setenv("CRADLEKIT_TEST_DUMP", NULL);
     T_EQ_U64(code, 71);
     const char *d = strstr(out, "dump=[");
     T_CHECK(d != NULL);
@@ -299,7 +299,7 @@ static void crashes(void) {
 
 int main(void) {
     char mode[16];
-    if (plat_getenv("NXPLAT_TEST_CRASH", mode, sizeof mode)) return crash_child(mode);
+    if (plat_getenv("CRADLEKIT_TEST_CRASH", mode, sizeof mode)) return crash_child(mode);
     basic();
     lazy_heap();
     hooks();

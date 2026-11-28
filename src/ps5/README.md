@@ -14,7 +14,7 @@ monolithic `ps5.c`, taking every `plat_*` either implements):
 | `ps5_ramfs.c` | Read-only runs: the profile folder in memory (`<env_prefix>PS5_RAM_DIR`) |
 | `ps5_sys.c` | `env.txt` read before `main`, stderr through a ring to the kernel log, the exits that drain it, process and system facts, the console's language (`<env_prefix>PS5_LANGUAGE`) |
 | `ps5_gametext.c` | Maps `game_text.bin` from direct memory, first in `.preinit_array`; reads only `plat_config` (a const object) for its paths and log tag |
-| `link.txt` | What a title linking `libnxplat.a` must add: the `--wrap=` flags of `ps5_sys.c` (exit, _Exit, _exit, fopen, printf, vprintf, puts, putchar) and `-u hs_gametext_map`; the linker symbols `ps5_gametext.c` reads are listed in its header |
+| `link.txt` | What a title linking `libcradlekit.a` must add: the `--wrap=` flags of `ps5_sys.c` (exit, _Exit, _exit, fopen, printf, vprintf, puts, putchar) and `-u hs_gametext_map`; the linker symbols `ps5_gametext.c` reads are listed in its header |
 
 Not in the backend: `plat_clipboard_set` (common.c), `sdl_ps5.h` (the application's SDL subset), and anything named after
 a game: log lines start with `plat_config.app_name`, the executable is `plat_config.exe_name`.

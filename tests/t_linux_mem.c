@@ -308,13 +308,13 @@ static int crash_child(const char *mode) {
 static void crash(void) {
     char out[1024], want[160];
     uint64_t r = WIN_LO + (7ull << 30) + 5 * PGSZ + 16;
-    int rc = plat_run_self("NXPLAT_T_CRASH", "r", out, sizeof out, 20000);
+    int rc = plat_run_self("CRADLEKIT_T_CRASH", "r", out, sizeof out, 20000);
     T_EQ_U64(rc, 71);
     snprintf(want, sizeof want, "crash what=access violation code=11 access=0 addr=%#llx module=(exe) hooks=1 inexe=1",
              (unsigned long long)r);
     T_CHECK(strstr(out, want) != NULL);
     if (!strstr(out, want)) fprintf(stderr, "  child said: %s\n", out);
-    rc = plat_run_self("NXPLAT_T_CRASH", "w", out, sizeof out, 20000);
+    rc = plat_run_self("CRADLEKIT_T_CRASH", "w", out, sizeof out, 20000);
     T_EQ_U64(rc, 71);
     snprintf(want, sizeof want, "crash what=access violation code=11 access=1 addr=%#llx module=(exe) hooks=1 inexe=1",
              (unsigned long long)r);
@@ -347,7 +347,7 @@ static void misc(void) {
 
 int main(void) {
     char mode[8];
-    if (plat_getenv("NXPLAT_T_CRASH", mode, sizeof mode)) return crash_child(mode);
+    if (plat_getenv("CRADLEKIT_T_CRASH", mode, sizeof mode)) return crash_child(mode);
     reserve_and_state();
     commit_protect_decommit();
     write_watch();

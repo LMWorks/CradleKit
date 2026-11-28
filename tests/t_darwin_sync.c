@@ -210,7 +210,7 @@ static void common(void) {
     T_EQ_U64(rm.owner, 0);
 }
 
-// ---- the lock profiler: <env_prefix>LOCK_PROF=1 (the test's prefix is NXPLAT_TEST_)
+// ---- the lock profiler: <env_prefix>LOCK_PROF=1 (the test's prefix is CRADLEKIT_TEST_)
 
 static PlatMutex pm = PLAT_MUTEX_INIT;
 static void hold(void *arg) {
@@ -291,7 +291,7 @@ static void time_(void) {
 }
 
 int main(void) {
-    plat_setenv("NXPLAT_TEST_LOCK_PROF", "1");   // before the first contention, which reads it
+    plat_setenv("CRADLEKIT_TEST_LOCK_PROF", "1");   // before the first contention, which reads it
     time_();
     locks();
     conds();

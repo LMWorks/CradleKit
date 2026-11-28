@@ -259,7 +259,7 @@ static void profiler(void) {
     char buf[256];
     T_EQ_U64(plat_lock_report(0, buf, sizeof buf), 0);   // off here
     char out[4096];
-    int rc = plat_run_self("NXPLAT_TEST_LOCK_PROF", "1", out, sizeof out, 30000);
+    int rc = plat_run_self("CRADLEKIT_TEST_LOCK_PROF", "1", out, sizeof out, 30000);
     T_EQ_U64(rc, 0);
     int waits = 0, holds = 0;
     char named[16] = "";
@@ -308,7 +308,7 @@ static void times(void) {
 
 int main(void) {
     char v[8];
-    if (plat_getenv("NXPLAT_TEST_LOCK_PROF", v, sizeof v)) return prof_child();
+    if (plat_getenv("CRADLEKIT_TEST_LOCK_PROF", v, sizeof v)) return prof_child();
     mutexes();
     conds();
     common_on_backend();

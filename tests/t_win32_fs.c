@@ -209,10 +209,10 @@ static int echo_child(void) {
 static void process(void) {
     char exe[PLAT_PATH_MAX];
     T_CHECK(plat_exe_path(exe, sizeof exe) && strstr(exe, "t_win32_fs"));
-    plat_setenv("NXPLAT_TEST_ECHO", "1");
+    plat_setenv("CRADLEKIT_TEST_ECHO", "1");
     uint32_t err = 0;
     PlatChild *c = plat_child_start(exe, "an-argument", &err);
-    plat_setenv("NXPLAT_TEST_ECHO", NULL);
+    plat_setenv("CRADLEKIT_TEST_ECHO", NULL);
     T_CHECK(c != NULL);
     if (c) {
         T_CHECK(plat_child_write(c, "ping", 4));
@@ -229,11 +229,11 @@ static void process(void) {
     T_CHECK(plat_child_start("C:\\no\\such\\program.exe", NULL, &err) == NULL && err != 0);
     // environment
     char v[64];
-    T_CHECK(plat_setenv("NXPLAT_TEST_VAR", "värde"));
-    T_CHECK(plat_getenv("NXPLAT_TEST_VAR", v, sizeof v) == strlen("värde") && !strcmp(v, "värde"));
-    T_CHECK(getenv("NXPLAT_TEST_VAR") != NULL);   // the C runtime's copy too
-    T_CHECK(plat_setenv("NXPLAT_TEST_VAR", ""));
-    T_EQ_U64(plat_getenv("NXPLAT_TEST_VAR", v, sizeof v), 0);
+    T_CHECK(plat_setenv("CRADLEKIT_TEST_VAR", "värde"));
+    T_CHECK(plat_getenv("CRADLEKIT_TEST_VAR", v, sizeof v) == strlen("värde") && !strcmp(v, "värde"));
+    T_CHECK(getenv("CRADLEKIT_TEST_VAR") != NULL);   // the C runtime's copy too
+    T_CHECK(plat_setenv("CRADLEKIT_TEST_VAR", ""));
+    T_EQ_U64(plat_getenv("CRADLEKIT_TEST_VAR", v, sizeof v), 0);
     // modules
     char name[256];
     uintptr_t base = 0;
@@ -281,10 +281,10 @@ static void walk_fn(uint64_t base, uint64_t size, int kind, void *arg) { (void)b
 
 int main(void) {
     char v[8];
-    if (plat_getenv("NXPLAT_TEST_ECHO", v, sizeof v)) return echo_child();
+    if (plat_getenv("CRADLEKIT_TEST_ECHO", v, sizeof v)) return echo_child();
     char tmp[PLAT_PATH_MAX];
     T_CHECK(plat_temp_dir(tmp, sizeof tmp) && !strchr("\\/", tmp[strlen(tmp) - 1]));
-    snprintf(root, sizeof root, "%s\\nxplat-t_win32_fs-%u", tmp, plat_process_id());
+    snprintf(root, sizeof root, "%s\\cradlekit-t_win32_fs-%u", tmp, plat_process_id());
     T_EQ_U64(plat_fs_mkdir(root), PLAT_FS_OK);
     files();
     long_paths();

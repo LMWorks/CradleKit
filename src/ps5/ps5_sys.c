@@ -37,7 +37,7 @@ const char *ps5_getenv(const char *suffix) {
     return getenv(name);
 }
 
-const char *ps5_app(void) { return plat_config.app_name && *plat_config.app_name ? plat_config.app_name : "nxplat"; }
+const char *ps5_app(void) { return plat_config.app_name && *plat_config.app_name ? plat_config.app_name : "cradlekit"; }
 const char *ps5_exe(void) { return plat_config.exe_name && *plat_config.exe_name ? plat_config.exe_name : ps5_app(); }
 
 // ---- the kernel log

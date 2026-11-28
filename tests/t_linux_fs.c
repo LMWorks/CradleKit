@@ -52,7 +52,7 @@ static void appender(void *arg) {
 static void files(void) {
     char tmp[PLAT_PATH_MAX];
     T_CHECK(plat_temp_dir(tmp, sizeof tmp) && tmp[0] == '/' && (strlen(tmp) == 1 || tmp[strlen(tmp) - 1] != '/'));
-    snprintf(dir, sizeof dir, "%s/nxplat-fs-%u", tmp, plat_process_id());
+    snprintf(dir, sizeof dir, "%s/cradlekit-fs-%u", tmp, plat_process_id());
     plat_file_mkdir_p(at("a/b/c"));
     T_CHECK(plat_dir_exists(at("a/b/c")));
     T_CHECK(!plat_file_exists(at("a/b/c")));
@@ -266,13 +266,13 @@ static void process(void) {
     T_CHECK(plat_thread_id() == (uint32_t)gettid());
 
     char v[64];
-    T_CHECK(plat_setenv("NXPLAT_T_VAR", "value"));
-    T_EQ_U64(plat_getenv("NXPLAT_T_VAR", v, sizeof v), 5);
+    T_CHECK(plat_setenv("CRADLEKIT_T_VAR", "value"));
+    T_EQ_U64(plat_getenv("CRADLEKIT_T_VAR", v, sizeof v), 5);
     T_CHECK(!strcmp(v, "value"));
-    T_EQ_U64(plat_getenv("NXPLAT_T_VAR", v, 5), 0);   // too long for cap
-    T_CHECK(plat_setenv("NXPLAT_T_VAR", ""));   // empty removes
-    T_CHECK(getenv("NXPLAT_T_VAR") == NULL);
-    T_CHECK(plat_setenv("NXPLAT_T_VAR", NULL));
+    T_EQ_U64(plat_getenv("CRADLEKIT_T_VAR", v, 5), 0);   // too long for cap
+    T_CHECK(plat_setenv("CRADLEKIT_T_VAR", ""));   // empty removes
+    T_CHECK(getenv("CRADLEKIT_T_VAR") == NULL);
+    T_CHECK(plat_setenv("CRADLEKIT_T_VAR", NULL));
 
     char exe[PLAT_PATH_MAX], mod[256];
     T_CHECK(plat_exe_path(exe, sizeof exe) && strstr(exe, "t_linux_fs"));
@@ -322,7 +322,7 @@ static void process(void) {
 
     void *libc = plat_lib_open("libc.so.6");
     T_CHECK(libc && plat_lib_sym(libc, "getpid"));
-    T_CHECK(plat_lib_open("libnxplat-none.so") == NULL && plat_lib_sym(NULL, "x") == NULL);
+    T_CHECK(plat_lib_open("libcradlekit-none.so") == NULL && plat_lib_sym(NULL, "x") == NULL);
 
     // the shortcut, with HOME in the test folder and no gio on the PATH: nothing outside it is touched
     char home[PLAT_PATH_MAX * 2], oldhome[PLAT_PATH_MAX] = "", oldpath[4096] = "", out[PLAT_PATH_MAX * 2];

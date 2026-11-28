@@ -3,9 +3,9 @@
 #include "platform.h"
 
 const PlatConfig plat_config = {
-    .env_prefix = "NXPLAT_TEST_",
-    .app_name = "nxplat-test",
-    .exe_name = "nxplat-test",
+    .env_prefix = "CRADLEKIT_TEST_",
+    .app_name = "cradlekit-test",
+    .exe_name = "cradlekit-test",
     .game_module = NULL,
-    .ps5_data_dir = "/data/nxplat-test",
+    .ps5_data_dir = "/data/cradlekit-test",
 };

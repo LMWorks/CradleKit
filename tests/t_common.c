@@ -81,7 +81,7 @@ static void fp(void) {
 }
 
 static void config(void) {
-    T_CHECK(plat_config.env_prefix && !strcmp(plat_config.env_prefix, "NXPLAT_TEST_"));
+    T_CHECK(plat_config.env_prefix && !strcmp(plat_config.env_prefix, "CRADLEKIT_TEST_"));
     T_CHECK(plat_config.app_name && plat_config.exe_name && plat_config.ps5_data_dir);
     T_CHECK(plat_config.game_module == NULL);
 }

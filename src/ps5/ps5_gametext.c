@@ -21,7 +21,7 @@
    - linker symbols __hs_gametext_start, __hs_gametext_end, __hs_lazybss_start and __hs_lazybss_end around the two
      regions (its linker script). They are weak here: a title without them (an empty region) maps nothing;
    - the split script's stamp in hs_gametext_stamp (defined here: 4 words, [0] the magic "SHGAMTXT");
-   - this object in the link: nothing else of the library refers to it, so a link from libnxplat.a needs
+   - this object in the link: nothing else of the library refers to it, so a link from libcradlekit.a needs
      -u hs_gametext_map (src/ps5/link.txt), and the split script refuses a link where its .preinit_array entry is not
      the first;
    - the wraps the rest of the backend needs (ps5_sys.c): --wrap=exit --wrap=_Exit --wrap=_exit --wrap=fopen, and to
@@ -66,7 +66,7 @@ extern char __hs_gametext_start[] __attribute__((weak)), __hs_gametext_end[] __a
 /* (the split script writes [1] size, [2] CRC-32 of game_text.bin, [3] the region's link-time offset; [0] stays the magic) */
 __attribute__((used, aligned(8))) volatile uint64_t hs_gametext_stamp[4] = {0x5458544D41474853ULL, 0, 0, 0};   /* "SHGAMTXT" */
 
-static const char *app(void) { return plat_config.app_name && *plat_config.app_name ? plat_config.app_name : "nxplat"; }
+static const char *app(void) { return plat_config.app_name && *plat_config.app_name ? plat_config.app_name : "cradlekit"; }
 
 static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #include <stdarg.h>

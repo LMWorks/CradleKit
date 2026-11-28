@@ -246,7 +246,7 @@ static int rm_cb(const char *name, int kind, uint64_t size, void *ctx) {
 }
 
 int main(void) {
-    snprintf(dir, sizeof dir, "/Volumes/Working/tmp/nxplat-t-darwin-fs-%u", plat_process_id());
+    snprintf(dir, sizeof dir, "/Volumes/Working/tmp/cradlekit-t-darwin-fs-%u", plat_process_id());
     plat_file_mkdir_p(dir);
     files();
     fs();

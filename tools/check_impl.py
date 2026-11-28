@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Checks that build/<target>/libnxplat.a defines every function include/platform.h declares for that target.
+"""Checks that build/<target>/libcradlekit.a defines every function include/platform.h declares for that target.
 
   python3 tools/check_impl.py --target {darwin,linux,win32,ps5}
 
@@ -37,7 +37,7 @@ def declared(target):
 
 
 def defined(target):
-    lib = build.ROOT / 'build' / target / 'libnxplat.a'
+    lib = build.ROOT / 'build' / target / 'libcradlekit.a'
     nm = str(build.LLVM_BIN / 'llvm-nm')
     out = subprocess.run([nm, '--defined-only', '-g', str(lib)], stdout=subprocess.PIPE, text=True, check=True).stdout
     names = set()

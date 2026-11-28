@@ -1,4 +1,4 @@
-# What a title that links libnxplat.a on PS5 must add, one flag per line, in the compiler driver's form (a title that
+# What a title that links libcradlekit.a on PS5 must add, one flag per line, in the compiler driver's form (a title that
 # calls ld.lld itself drops the -Wl, prefix). The wraps: the kernel log's drain at every exit and the read-only mode's
 # fopen (ps5_sys.c; without them the link fails on __real_exit, __real_fopen ...), and stdout into the log (Orbitals'
 # link; DKB's did not wrap these, which leaves the libc's stdout as it was). -u: ps5_gametext.c is referred to by

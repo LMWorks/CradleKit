@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Builds build/<target>/libnxplat.a from src/common.c and src/<target>/*.c, and with --tests every tests/t_*.c into
+"""Builds build/<target>/libcradlekit.a from src/common.c and src/<target>/*.c, and with --tests every tests/t_*.c into
 build/<target>/tests/<name>[.exe], linked against the library and tests/test_config.c (the test's plat_config).
 
   python3 tools/build.py --target {darwin,linux,win32,ps5} [--tests] [--run]
@@ -85,7 +85,7 @@ def main():
     srcs = [ROOT / 'src' / 'common.c'] + sorted((ROOT / 'src' / name).glob('*.c'))
     objs = [out / 'obj' / s.relative_to(ROOT / 'src').with_suffix('.o') for s in srcs]
     compile_all(list(zip(srcs, objs)), t)
-    lib = out / 'libnxplat.a'
+    lib = out / 'libcradlekit.a'
     lib.unlink(missing_ok=True)   # ar rcs would keep the members of deleted sources
     ok, msg = run(t['ar'] + [str(lib)] + [str(o) for o in objs])
     if not ok:

@@ -18,13 +18,13 @@ static void process(void) {
     T_CHECK(plat_process_cpu_ns() > 0);
     uint64_t up = plat_process_uptime_ns();
     T_CHECK(up > 0 && up < 3600ull * 1000000000ull);
-    T_CHECK(plat_setenv("NXPLAT_TEST_X", "1"));
+    T_CHECK(plat_setenv("CRADLEKIT_TEST_X", "1"));
     char v[16];
-    T_EQ_U64(plat_getenv("NXPLAT_TEST_X", v, sizeof v), 1);
+    T_EQ_U64(plat_getenv("CRADLEKIT_TEST_X", v, sizeof v), 1);
     T_CHECK(!strcmp(v, "1"));
-    T_CHECK(plat_setenv("NXPLAT_TEST_X", ""));   // empty removes
-    T_EQ_U64(plat_getenv("NXPLAT_TEST_X", v, sizeof v), 0);
-    T_CHECK(getenv("NXPLAT_TEST_X") == NULL);
+    T_CHECK(plat_setenv("CRADLEKIT_TEST_X", ""));   // empty removes
+    T_EQ_U64(plat_getenv("CRADLEKIT_TEST_X", v, sizeof v), 0);
+    T_CHECK(getenv("CRADLEKIT_TEST_X") == NULL);
     uint8_t r[32] = {0}, z[32] = {0};
     T_CHECK(plat_random(r, sizeof r) && memcmp(r, z, sizeof r));
     struct tm tm;
@@ -58,7 +58,7 @@ static void child(void) {
     T_CHECK(plat_child_start("/nonexistent/prog", "x", &err) == NULL && err != 0);
     // This executable again, with a switch that makes main answer at once
     char out[256];
-    int code = plat_run_self("NXPLAT_TEST_RUN_SELF", "yes", out, sizeof out, 10000);
+    int code = plat_run_self("CRADLEKIT_TEST_RUN_SELF", "yes", out, sizeof out, 10000);
     T_EQ_U64(code, 7);
     T_CHECK(strstr(out, "run-self child") != NULL);
 }
@@ -128,7 +128,7 @@ static void load(void) {
 }
 
 int main(void) {
-    if (getenv("NXPLAT_TEST_RUN_SELF")) {
+    if (getenv("CRADLEKIT_TEST_RUN_SELF")) {
         printf("run-self child\n");
         return 7;
     }

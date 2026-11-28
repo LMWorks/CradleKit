@@ -1,6 +1,6 @@
 # Notices
 
-nxplat is distributed under the GNU General Public License, version 3 or (at your option) any later version
+CradleKit is distributed under the GNU General Public License, version 3 or (at your option) any later version
 (`LICENSE`). Its PS5 code derives from GPL-3.0 sources, so the library as a whole can only be GPL-3.0-or-later.
 
 ## Where the code comes from

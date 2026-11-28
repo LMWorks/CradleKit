@@ -76,7 +76,7 @@ const char *ps5_root(void) { return root_dir; }
 int ps5_readonly(void) { return 1; }
 void ps5_back_for_syscall(const void *buf, size_t n) { (void)buf, (void)n; }
 const char *ps5_getenv(const char *suffix) { return strcmp(suffix, "PS5_RAM_DIR") ? NULL : ram_dir_env; }
-const char *ps5_app(void) { return "nxplat-test"; }
+const char *ps5_app(void) { return "cradlekit-test"; }
 
 // ps5_fs.c's: relative paths are the data root's
 static int t_full_path(const char *path, char *out, size_t cap) {
@@ -231,7 +231,7 @@ static void open_files(void) {
 
 int main(void) {
     const char *tmp = getenv("TMPDIR");
-    snprintf(root_dir, sizeof root_dir, "%s/nxplat-ramfs-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    snprintf(root_dir, sizeof root_dir, "%s/cradlekit-ramfs-XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(root_dir)) {
         fprintf(stderr, "t_ps5_ramfs: no temporary folder\n");
         return 1;

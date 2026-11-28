@@ -1,4 +1,4 @@
-# nxplat
+# CradleKit
 
 The operating-system layer shared by the Switch static-recompilation runtimes (DKB Recomp, Orbitals, and later
 Grapnel): threads and preemption, fibers, clocks, locks, atomics, virtual memory and fault hooks, files, processes and
@@ -30,7 +30,7 @@ const PlatConfig plat_config = {.env_prefix = "MYGAME_", .app_name = "mygame", .
 
 and hands its toolkit's clipboard over at start-up, e.g. a two-line wrapper around `SDL_SetClipboardText` given to
 `plat_clipboard_hook`.
-Compile with `include/` on the include path and link `build/<target>/libnxplat.a`.
+Compile with `include/` on the include path and link `build/<target>/libcradlekit.a`.
 
 ## Building and testing
 

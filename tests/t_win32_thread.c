@@ -13,7 +13,7 @@ static volatile int32_t ran;
 static void bump(void *arg) { plat_add32(&ran, (int32_t)(intptr_t)arg); }
 
 static void threads(void) {
-    PlatThread *t = plat_thread_new(bump, (void *)3, "nxplat test");
+    PlatThread *t = plat_thread_new(bump, (void *)3, "CradleKit test");
     T_CHECK(t != NULL);
     plat_thread_join(t);
     T_EQ_U64(ran, 3);
@@ -53,13 +53,13 @@ static void spin(void *arg) {
 }
 
 // The thread arrives here with the stack wherever the loop left it: realign it before calling C.
-void nxplat_test_redirected(void) {
+void cradlekit_test_redirected(void) {
     plat_xchg32(&redirected, 1);
     ExitThread(0);
 }
-__asm__(".text\n.globl nxplat_test_redirect_stub\nnxplat_test_redirect_stub:\n"
-        "  andq $-16, %rsp\n  subq $32, %rsp\n  call nxplat_test_redirected\n  int3\n");
-void nxplat_test_redirect_stub(void);
+__asm__(".text\n.globl cradlekit_test_redirect_stub\ncradlekit_test_redirect_stub:\n"
+        "  andq $-16, %rsp\n  subq $32, %rsp\n  call cradlekit_test_redirected\n  int3\n");
+void cradlekit_test_redirect_stub(void);
 
 static void intr(void) {
     PlatThread *t = plat_thread_new(spin, NULL, "spinner");
@@ -80,7 +80,7 @@ static void intr(void) {
     for (int i = 0; i < 100 && !done; i++) {
         r = plat_intr_stop(spinner, &rip, &rsp);
         if (r == 1) {
-            T_CHECK(plat_intr_resume(spinner, (uint64_t)(uintptr_t)nxplat_test_redirect_stub));
+            T_CHECK(plat_intr_resume(spinner, (uint64_t)(uintptr_t)cradlekit_test_redirect_stub));
             done = 1;
         } else if (r) {
             plat_intr_resume(spinner, 0);
@@ -149,7 +149,7 @@ static void locks(void) {
     for (int i = 0; i < 4; i++) plat_thread_join(t[i]);
     T_EQ_U64(counter, 80000);
     char rep[2048];
-    int n = plat_lock_report(0, rep, sizeof rep);   // NXPLAT_TEST_LOCK_PROF=1 is set at start
+    int n = plat_lock_report(0, rep, sizeof rep);   // CRADLEKIT_TEST_LOCK_PROF=1 is set at start
     T_CHECK(n > 0 && (int)strlen(rep) == n && strstr(rep, "exe+"));
     if (n <= 0) fprintf(stderr, "lock report empty\n");
     T_EQ_U64(plat_lock_report(0, rep, sizeof rep), 0);   // reset
@@ -239,7 +239,7 @@ static void timing(void) {
 }
 
 int main(void) {
-    plat_setenv("NXPLAT_TEST_LOCK_PROF", "1");   // before the first contended lock
+    plat_setenv("CRADLEKIT_TEST_LOCK_PROF", "1");   // before the first contended lock
     threads();
     intr();
     fibers();

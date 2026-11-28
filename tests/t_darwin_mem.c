@@ -165,7 +165,7 @@ static void write_watch(void) {
     T_EQ_U64(pages[0], w + 8 * PG);
 
     // The kernel's writes: a pread into armed pages lands (plat_file_pread opens them first) and counts as written
-    char path[] = "/Volumes/Working/tmp/nxplat-t-darwin-mem-XXXXXX";
+    char path[] = "/Volumes/Working/tmp/cradlekit-t-darwin-mem-XXXXXX";
     int fd = mkstemp(path);
     T_CHECK(fd >= 0);
     if (fd >= 0) {

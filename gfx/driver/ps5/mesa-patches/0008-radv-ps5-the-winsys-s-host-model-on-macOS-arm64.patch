@@ -1,0 +1,234 @@
+Subject: [PATCH 08/10] radv/ps5: the winsys's host model on macOS arm64
+
+The PS5 winsys's host model (the driver built for a PC to prepare the
+console's shaders) also builds and runs on a Mac: the window placed at
+a 4 GiB boundary macOS chooses (its dyld shared region covers the
+console's address on arm64) while buffers keep the console's GPU
+addresses (radv_ps5_memory_gpu_va), no MAP_FIXED_NOREPLACE, a store
+fence instead of CLFLUSH and yield instead of pause off x86, and the
+entrypoint tables' weak references left to resolve at load
+(-undefined dynamic_lookup).
+---
+ src/amd/vulkan/layers/radv_threaded_layer.c   |  4 ++
+ src/amd/vulkan/meson.build                    |  3 +
+ src/amd/vulkan/winsys/ps5/radv_ps5_bo.c       |  4 +-
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 63 +++++++++++++++++--
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.h |  2 +
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c   |  4 ++
+ 6 files changed, 74 insertions(+), 6 deletions(-)
+
+diff --git a/src/amd/vulkan/layers/radv_threaded_layer.c b/src/amd/vulkan/layers/radv_threaded_layer.c
+index 7a7e3a2082d..2b1f7892935 100644
+--- a/src/amd/vulkan/layers/radv_threaded_layer.c
++++ b/src/amd/vulkan/layers/radv_threaded_layer.c
+@@ -101,7 +101,11 @@ radv_threaded_worker(void *opaque)
+          mtx_unlock(&rec->lock);
+          const uint64_t until = radv_threaded_now_ns() + RADV_THREADED_SPIN_NS;
+          while (!p_atomic_read(&rec->queued) && radv_threaded_now_ns() < until)
++#if defined(__x86_64__)
+             __builtin_ia32_pause();
++#else
++            __asm__ volatile("yield");
++#endif
+          mtx_lock(&rec->lock);
+ 
+          if (list_is_empty(&rec->batches) && !rec->stop) {
+diff --git a/src/amd/vulkan/meson.build b/src/amd/vulkan/meson.build
+index d50cb94e1d4..f6cfc807285 100644
+--- a/src/amd/vulkan/meson.build
++++ b/src/amd/vulkan/meson.build
+@@ -366,6 +366,9 @@ else
+     vs_module_defs : vulkan_api_def,
+     link_args : [
+       ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, vulkan_icd_link_args,
++      # (the PS5 winsys's host model on macOS: the entrypoint tables' weak references resolve at load, to NULL when absent,
++      # as an ELF link leaves them)
++      host_machine.system() == 'darwin' ? ['-Wl,-undefined,dynamic_lookup'] : [],
+     ],
+     link_depends : vulkan_icd_link_depends,
+     name_prefix : host_machine.system() == 'windows' ? '' : [],
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index 9b2ad1df683..79a73fc0283 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -125,7 +125,7 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+       bo->ws = ws;
+       bo->flags = flags;
+       bo->sparse = true;
+-      bo->base.va = (uint64_t)(uintptr_t)bo->memory.cpu;
++      bo->base.va = radv_ps5_memory_gpu_va(&bo->memory);
+       bo->base.size = size;
+       bo->base.is_local = true;
+       bo->base.use_global_list = true;
+@@ -154,7 +154,7 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+    }
+    bo->ws = ws;
+    bo->flags = flags;
+-   bo->base.va = (uint64_t)(uintptr_t)bo->memory.cpu;
++   bo->base.va = radv_ps5_memory_gpu_va(&bo->memory);
+    bo->base.size = size;
+    bo->base.is_local = true;
+    bo->base.use_global_list = true;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index b8335d7ae69..f3634f19ecb 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -184,10 +184,17 @@ radv_ps5_cpu_flush(const void *address, size_t bytes)
+     * CLFLUSH does, but not one after another; the closing MFENCE orders them
+     * before every later store and load (a submission, or a read of what the
+     * GPU wrote). A submission's words took one serialising CLFLUSH a line. */
++#if defined(__x86_64__)
+    __builtin_ia32_mfence();
+    for (; at < end; at += line)
+       __asm__ volatile("clflushopt %0" : "+m"(*(volatile char *)at));
+    __builtin_ia32_mfence();
++#else
++   /* (the host model on another CPU, e.g. a Mac's arm64: no GPU reads these lines, so only order the stores) */
++   (void)at;
++   (void)end;
++   __atomic_thread_fence(__ATOMIC_SEQ_CST);
++#endif
+ }
+ 
+ static bool
+@@ -954,6 +961,12 @@ radv_ps5_memory_unmap_at(void *address, uint64_t bytes, bool reserve)
+    sceKernelMunmap(address, bytes);
+ }
+ 
++uint64_t
++radv_ps5_memory_gpu_va(const struct radv_ps5_memory *memory)
++{
++   return (uint64_t)(uintptr_t)memory->cpu;   /* (the console: the GPU sees the CPU's addresses) */
++}
++
+ #else
+ 
+ /* --------------------------------------------------------------- host model */
+@@ -963,9 +976,32 @@ radv_ps5_memory_unmap_at(void *address, uint64_t bytes, bool reserve)
+ static struct radv_ps5_granules radv_ps5_window;
+ #define RADV_PS5_WINDOW_GRANULE UINT64_C(0x10000)
+ 
++#ifdef __APPLE__
++/* macOS has no MAP_FIXED_NOREPLACE: a hint, then the answer checked */
++#define MAP_FIXED_NOREPLACE 0
++#endif
++/* Where the window is for the CPU. At the console's address on Linux. On macOS the dyld shared region covers
++ * 0x2_0000_0000 on arm64, so the window goes at a 4 GiB boundary the system chooses, and its buffers keep the console's
++ * GPU addresses (radv_ps5_memory_gpu_va): the shaders know only address32_hi, the GPU address's high word, and the model
++ * runs no GPU work that would read through an address. */
++static uint8_t *radv_ps5_window_cpu;
++
+ static void
+ radv_ps5_platform_once(void)
+ {
++#ifdef __APPLE__
++   const uint64_t span = 2 * RADV_PS5_WINDOW_BYTES;
++   uint8_t *const raw = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++   if (raw == MAP_FAILED) {
++      fprintf(stderr, "radv/ps5: the host model could not reserve the address window: %s\n", strerror(errno));
++      return;
++   }
++   uint8_t *const window = (uint8_t *)align64((uint64_t)(uintptr_t)raw, RADV_PS5_WINDOW_BYTES);
++   if (window > raw)
++      munmap(raw, window - raw);
++   if (window + RADV_PS5_WINDOW_BYTES < raw + span)
++      munmap(window + RADV_PS5_WINDOW_BYTES, (raw + span) - (window + RADV_PS5_WINDOW_BYTES));
++#else
+    void *const window = mmap((void *)(uintptr_t)RADV_PS5_WINDOW_BASE, RADV_PS5_WINDOW_BYTES, PROT_NONE,
+                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    if (window != (void *)(uintptr_t)RADV_PS5_WINDOW_BASE) {
+@@ -974,10 +1010,29 @@ radv_ps5_platform_once(void)
+          munmap(window, RADV_PS5_WINDOW_BYTES);
+       return;
+    }
++#endif
++   radv_ps5_window_cpu = (uint8_t *)window;
+    radv_ps5_ready = radv_ps5_granules_init(&radv_ps5_window, RADV_PS5_WINDOW_BASE, RADV_PS5_WINDOW_BYTES,
+                                            RADV_PS5_WINDOW_GRANULE);
+ }
+ 
++/* Whether CPU memory is in the window, and its GPU address */
++static bool
++radv_ps5_window_holds_cpu(const void *cpu, uint64_t bytes)
++{
++   const uint8_t *const p = cpu;
++   return radv_ps5_window_cpu && p >= radv_ps5_window_cpu && bytes <= RADV_PS5_WINDOW_BYTES &&
++          (uint64_t)(p - radv_ps5_window_cpu) <= RADV_PS5_WINDOW_BYTES - bytes;
++}
++
++uint64_t
++radv_ps5_memory_gpu_va(const struct radv_ps5_memory *memory)
++{
++   if (radv_ps5_window_holds_cpu(memory->cpu, memory->bytes))
++      return RADV_PS5_WINDOW_BASE + (uint64_t)((const uint8_t *)memory->cpu - radv_ps5_window_cpu);
++   return (uint64_t)(uintptr_t)memory->cpu;
++}
++
+ /* The Vulkan loader may unload the driver once its instances are gone and load
+  * it again (the CTS does): the window goes with the library, or the next load
+  * finds it taken. */
+@@ -986,7 +1041,7 @@ radv_ps5_platform_unload(void)
+ {
+    if (!radv_ps5_ready)
+       return;
+-   munmap((void *)(uintptr_t)RADV_PS5_WINDOW_BASE, RADV_PS5_WINDOW_BYTES);
++   munmap(radv_ps5_window_cpu, RADV_PS5_WINDOW_BYTES);
+    free(radv_ps5_window.used);
+    simple_mtx_destroy(&radv_ps5_window.lock);
+ }
+@@ -1028,7 +1083,7 @@ radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct
+          &radv_ps5_window, count, (uint32_t)MAX2(util_next_power_of_two64(alignment) / RADV_PS5_WINDOW_GRANULE, 1));
+       if (first == UINT32_MAX)
+          return false;
+-      uint8_t *const cpu = (uint8_t *)(uintptr_t)(RADV_PS5_WINDOW_BASE + (uint64_t)first * RADV_PS5_WINDOW_GRANULE);
++      uint8_t *const cpu = radv_ps5_window_cpu + (uint64_t)first * RADV_PS5_WINDOW_GRANULE;
+       const uint64_t span = (uint64_t)count * RADV_PS5_WINDOW_GRANULE;
+       if (mprotect(cpu, span, PROT_READ | PROT_WRITE) != 0) {
+          radv_ps5_granules_give(&radv_ps5_window, first, count);
+@@ -1068,7 +1123,7 @@ radv_ps5_memory_alloc_replayable(uint64_t bytes, uint64_t alignment, bool window
+       const uint32_t first = (uint32_t)((replay_va - RADV_PS5_WINDOW_BASE) / RADV_PS5_WINDOW_GRANULE);
+       if (!radv_ps5_granules_take_at(&radv_ps5_window, first, count))
+          return false;
+-      uint8_t *const cpu = (uint8_t *)(uintptr_t)replay_va;
++      uint8_t *const cpu = radv_ps5_window_cpu + (replay_va - RADV_PS5_WINDOW_BASE);
+       const uint64_t span = (uint64_t)count * RADV_PS5_WINDOW_GRANULE;
+       if (mprotect(cpu, span, PROT_READ | PROT_WRITE) != 0) {
+          radv_ps5_granules_give(&radv_ps5_window, first, count);
+@@ -1150,7 +1205,7 @@ radv_ps5_memory_free(struct radv_ps5_memory *memory)
+ {
+    if (!memory->cpu)
+       return;
+-   if (radv_ps5_window_contains((uint64_t)(uintptr_t)memory->cpu, memory->bytes)) {
++   if (radv_ps5_window_holds_cpu(memory->cpu, memory->bytes)) {
+       /* Back to reserved, and zero when it is handed out again. */
+       mmap(memory->cpu, memory->bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+       radv_ps5_granules_give(&radv_ps5_window, memory->granule, memory->granules);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+index f083b795f28..9f05318d644 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -88,6 +88,8 @@ bool radv_ps5_memory_alloc_replayable(uint64_t bytes, uint64_t alignment, bool w
+  * where the CPU keeps its own: the GPU then reaches it at the CPU's address
+  * (VK_EXT_external_memory_host). Whole pages. */
+ bool radv_ps5_memory_grant_gpu(void *address, uint64_t bytes);
++/* A buffer's GPU address: its CPU address, but on the host model a window buffer's console address (macOS) */
++uint64_t radv_ps5_memory_gpu_va(const struct radv_ps5_memory *memory);
+ 
+ /* Sparse resources: a range reserved in the device-memory region, or in the
+  * window for one the shaders reach through a 32-bit pointer (a descriptor
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index bef8a7c8bcc..8ef12cb0220 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -115,7 +115,11 @@ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs
+          return false;
+       }
+       if (now < spin_until)
++#if defined(__x86_64__)
+          __builtin_ia32_pause();
++#else
++         __asm__ volatile("yield");
++#endif
+       else
+          radv_ps5_sleep_us(1000);
+    }

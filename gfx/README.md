@@ -25,6 +25,7 @@ Work in progress. What exists today is listed per component below; everything el
 | Component | What it is |
 |---|---|
 | `core/` | Version and shared definitions |
+| `driver/` | The driver kit: the PS5 RADV recipe and patches, the driver preset, the Vulkan trampolines, the display surface, the driver fault list (`driver/README.md`) |
 
 ## Building
 

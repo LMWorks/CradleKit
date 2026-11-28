@@ -101,8 +101,10 @@ void plat_intr_free(PlatIntr *t);
 // blocked in the OS); t then runs on untouched. A value above 1 also means stopped, but a redirection now could be lost
 // or unsafe: t is inside the dispatch of an exception (PLAT_INTR_IN_EXCEPTION), inside a system call
 // (PLAT_INTR_IN_SERVICE), or the OS did not say (PLAT_INTR_UNREPORTED). Callers that only read where t is treat any
-// nonzero value as stopped. Only Windows reports these: a signal handler (Linux, macOS) writes the context the kernel
-// restores, so a redirection there is never lost.
+// nonzero value as stopped. Only Windows reports these. On Linux the stop runs in a signal handler that writes the
+// context the kernel restores. On macOS a redirection has been seen to be lost (DKB, 1-7 times a run with the write
+// watch on, cause not established; suspected: the thread stopped while the kernel was dispatching a fault to the
+// signal handler), so a caller must check that a redirected thread got there and retry, as DKB's preemption does.
 enum { PLAT_INTR_IN_EXCEPTION = 2, PLAT_INTR_IN_SERVICE, PLAT_INTR_UNREPORTED };
 int plat_intr_stop(PlatIntr *t, uint64_t *rip, uint64_t *rsp);
 // Lets a stopped t go on: at to when to is nonzero, else where it stopped. 0 when the redirection failed (t then goes

@@ -1,5 +1,8 @@
 # Linked by every program that uses the Windows backend, one flag per line (tools/build.py).
 -static
+# The guest window [512 GiB, 1 TiB) needs high-entropy ASLR off: with it the window was taken in ~51% of launches
+# (the process's own heaps and stacks land anywhere below 6 TiB), without it in 0 of 1,399 (README.md).
+-Wl,--disable-high-entropy-va
 -lpsapi
 -lbcrypt
 -lwinmm

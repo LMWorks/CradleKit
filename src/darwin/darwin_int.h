@@ -12,3 +12,11 @@ int darwin_fsync_full(int fd);   // darwin_fs.c: the file's data on the disk its
 // darwin_sys.c: the environment switch plat_config.env_prefix + suffix ("LOCK_PROF" -> "<prefix>LOCK_PROF"), NULL when
 // unset. The name is built at run time, so the library names no game.
 const char *darwin_env(const char *suffix);
+// darwin_mem.c: the one handler of the synchronous faults, installed once (the guest window's core and the old
+// interface's hooks share it).
+void darwin_fault_install(void);
+// darwin_window.c: the guest window's part of that handler, asked first; 1 when it took the fault. err: 2 a write, 16 an
+// instruction fetch (fault_err).
+#include <signal.h>
+#include <sys/ucontext.h>
+int darwin_window_fault(int sig, siginfo_t *si, ucontext_t *u, long err);

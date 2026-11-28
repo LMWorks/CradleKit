@@ -8,6 +8,7 @@ monolithic `win32.c`, taking every `plat_*` either implements):
 | `win32_int.h` | What the `win32_*.c` parts share |
 | `win32.c` | Threads, preemption (`SuspendThread`, the `PLAT_INTR_*` reports), fibers, clock, locks, the lock profiler (`plat_mutex_lock_from`, `plat_lock_report`) |
 | `win32_mem.c` | Virtual memory, write watching (`MEM_WRITE_WATCH`), lazy commit (`plat_mem_lazy*`), probe and fault hooks, the vectored fault handler, crash records and minidumps, foreign-fault lines |
+| `win32_window.c` | The guest window's primitives (`src/window_os.h`): not implemented yet, its comment says how |
 | `win32_fs.c` | Files and file system (UTF-16 paths) |
 | `win32_sys.c` | Process, child processes, environment, desktop and libraries |
 | `win32_load.c` | Machine load (CPU, PDH for temperature and GPU), commit and working-set queries, desktop shortcut |

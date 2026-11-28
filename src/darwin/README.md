@@ -10,6 +10,7 @@ monolithic `darwin.c`, taking every `plat_*` either implements):
 | `darwin_sync.c` | Clock (`CLOCK_UPTIME_RAW`; timed waits on a `NOTE_CRITICAL` kqueue timer, `mach_wait_until` as fallback), locks and condition variables on `os_sync_wait_on_address` (macOS 14.4+), the lock profiler |
 | `darwin_fs.c` | Files and file system (`F_FULLFSYNC`, rename without replace through `renamex_np`) |
 | `darwin_mem.c` | Virtual memory on Mach at fixed addresses, 16 KiB host pages over 4 KiB guest pages, `plat_mem_reserve_in`, write watch by write protection, `plat_mem_kernel_write`, fault handler and its hooks, crash records |
+| `darwin_window.c` | The guest window's primitives (`src/window_os.h`): one Mach allocation, commit by protection, decommit by `VM_FLAGS_OVERWRITE`; `darwin_mem.c`'s handler asks it first |
 | `darwin_sys.c` | Process, child processes, desktop, libraries, machine load (Mach host statistics), desktop shortcut |
 | `link.txt` | What a program linking the backend adds: Core Foundation (`plat_ui_language`, `plat_user_locale`) |
 

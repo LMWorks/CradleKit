@@ -10,6 +10,7 @@ monolithic `ps5.c`, taking every `plat_*` either implements):
 | `ps5.c` | Threads made `SCHED_RR` with stacks from `ps5_mem.c`, the 8-byte cpuset affinity, preemption through SIGUSR2 with FreeBSD's machine context, fibers |
 | `ps5_sync.c` | The clock from the time-stamp counter (`<env_prefix>PS5_CLOCK=syscall`: `clock_gettime`), locks on `_umtx_op`, the lock profiler |
 | `ps5_mem.c` | The guest window backed with direct memory in 64 KiB units, GPU pins, write watch, fault handler and its hooks, the PS5-only `plat_mem_*` and `plat_ps5_*` calls, crash records |
+| `ps5_window.c` | The guest window's primitives (`src/window_os.h`): not implemented yet, its comment says how |
 | `ps5_fs.c` | Files under the data root (`<env_prefix>PS5_ROOT`, else `plat_config.ps5_data_dir`), the read-only mode `<env_prefix>PS5_READONLY=1` |
 | `ps5_ramfs.c` | Read-only runs: the profile folder in memory (`<env_prefix>PS5_RAM_DIR`) |
 | `ps5_sys.c` | `env.txt` read before `main`, stderr through a ring to the kernel log, the exits that drain it, process and system facts, the console's language (`<env_prefix>PS5_LANGUAGE`) |

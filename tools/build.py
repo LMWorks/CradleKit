@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Builds build/<target>/libcradlekit.a from src/common.c and src/<target>/*.c, and with --tests every tests/t_*.c into
-build/<target>/tests/<name>[.exe], linked against the library and tests/test_config.c (the test's plat_config).
+"""Builds build/<target>/libcradlekit.a from src/common.c, src/window.c (the guest window's core) and src/<target>/*.c,
+and with --tests every tests/t_*.c and tests/b_*.c into build/<target>/tests/<name>[.exe], linked against the library and
+tests/test_config.c (the test's plat_config). --run runs the t_* tests; --bench runs the b_* benchmarks (never by
+default: they take seconds and memory).
 
-  python3 tools/build.py --target {darwin,linux,win32,ps5} [--tests] [--run]
+  python3 tools/build.py --target {darwin,linux,win32,ps5} [--tests] [--run] [--bench]
 
 The compilers are the cross toolchains this machine has (paths below; LLVM_BIN and PS5_SDK override the PS5 ones as in
 the runtimes' build scripts). PS5 tests are compiled but not linked: a PS5 executable needs the title link recipe of
@@ -72,7 +74,10 @@ def main():
     ap.add_argument('--target', required=True, choices=sorted(TARGETS))
     ap.add_argument('--tests', action='store_true', help='also build tests/t_*.c')
     ap.add_argument('--run', action='store_true', help='build the tests and run them (target must be this host)')
+    ap.add_argument('--bench', action='store_true', help='build the tests and run the b_* benchmarks (this host)')
     args = ap.parse_args()
+    if args.bench:
+        args.run = True
     if args.run:
         args.tests = True
         if args.target != HOST:
@@ -80,9 +85,9 @@ def main():
 
     name = args.target
     t = dict(TARGETS[name])
-    t['inc'] = ['-I', str(ROOT / 'include'), '-I', str(ROOT / 'src' / name)]
+    t['inc'] = ['-I', str(ROOT / 'include'), '-I', str(ROOT / 'src' / name), '-I', str(ROOT / 'src')]
     out = ROOT / 'build' / name
-    srcs = [ROOT / 'src' / 'common.c'] + sorted((ROOT / 'src' / name).glob('*.c'))
+    srcs = [ROOT / 'src' / 'common.c', ROOT / 'src' / 'window.c'] + sorted((ROOT / 'src' / name).glob('*.c'))
     objs = [out / 'obj' / s.relative_to(ROOT / 'src').with_suffix('.o') for s in srcs]
     compile_all(list(zip(srcs, objs)), t)
     lib = out / 'libcradlekit.a'
@@ -94,7 +99,7 @@ def main():
     if not args.tests:
         return
 
-    tests = sorted((ROOT / 'tests').glob('t_*.c'))
+    tests = sorted((ROOT / 'tests').glob('t_*.c')) + sorted((ROOT / 'tests').glob('b_*.c'))
     cfg_src = ROOT / 'tests' / 'test_config.c'
     tsrcs = [cfg_src] + tests
     tobjs = [out / 'tests' / 'obj' / (s.stem + '.o') for s in tsrcs]
@@ -121,6 +126,8 @@ def main():
     failed = 0
     sys.stdout.flush()
     for exe in exes:
+        if exe.name.startswith('b_') != args.bench:
+            continue
         code = subprocess.run([str(exe)]).returncode
         print(f'{exe.name}: {"ok" if code == 0 else f"FAILED ({code})"}', flush=True)
         failed += code != 0

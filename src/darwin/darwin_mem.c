@@ -484,6 +484,10 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
     long err = fault_err(u);
     int mem = sig == SIGSEGV || sig == SIGBUS;
     if (mem && (err & 2) && ww_fault((uint64_t)(uintptr_t)si->si_addr)) return;   // the write watch's own fault
+    // The guest window (darwin_window.c: its own faults, then the access hook), then the old interface's hooks. The old
+    // write watch above only answers for its own reservations, which lie outside the window: library-own handling
+    // stays ahead of the application's hook.
+    if (mem && darwin_window_fault(sig, si, u, err)) return;
     if (mem && watch_fn && (err & 2) && watch_fn((uint64_t)(uintptr_t)si->si_addr, UC_PC(u))) return;
     plat_fault_write = (err & 2) != 0, plat_fault_pc = UC_PC(u);   // for the hook
     plat_fault_ret = UC_RET(u);   // a leaf (libc memcpy): its caller
@@ -523,6 +527,8 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
     }
     signal(sig, SIG_DFL);   // returns into the faulting instruction, which faults again with the default action
 }
+
+void darwin_fault_install(void) { fault_install(); }   // darwin_int.h
 
 static void fault_install(void) {
     static int done;

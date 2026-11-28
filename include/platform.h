@@ -30,7 +30,8 @@ extern "C" {
 typedef struct PlatConfig {
     // Prefix of every environment switch the backends read: env_prefix "DKB_" makes them DKB_LOCK_PROF, DKB_MEM_HOLES,
     // DKB_PS5_ROOT, DKB_PS5_READONLY, DKB_PS5_LOG, DKB_PS5_SCHED, DKB_PS5_INTR, DKB_PS5_CLOCK, DKB_PS5_FAULT_KB,
-    // DKB_PS5_EAGER_KB, DKB_PS5_WRITE_WATCH, DKB_PS5_RAM_DIR and DKB_PS5_LANGUAGE. Upper case with the trailing '_'.
+    // DKB_PS5_EAGER_KB, DKB_PS5_WRITE_WATCH, DKB_PS5_RAM_DIR and DKB_PS5_LANGUAGE, and the guest window's DKB_WIN_DIRTY,
+    // DKB_WIN_EAGER_KB, DKB_WIN_CHUNK_KB and DKB_WIN_PROTECT (PS5). Upper case with the trailing '_'.
     // <env_prefix>PS5_WRITE_WATCH=1 turns the PS5 write watch on: it is off by default (src/ps5/ps5_mem.c says why).
     const char *env_prefix;
     // Short lower-case name that starts the lines the backends write themselves ("dkb: kernel log too slow ..."), where
@@ -46,6 +47,14 @@ typedef struct PlatConfig {
     // PS5: the data root when <env_prefix>PS5_ROOT is unset ("/data/dkb"; created when missing and writable, else
     // /app0), and where ps5_gametext.c writes boot_log.txt and looks for game_text.bin after /app0. Unused elsewhere.
     const char *ps5_data_dir;
+    // The guest window (plat_win_*, below). These are build parameters, not settings: a title moves its window by
+    // relinking, never by touching the library. 0 in any of them takes the default the comment names.
+    uint64_t win_base;           // 0x80_0000_0000 (512 GiB); a multiple of win_size
+    uint64_t win_size;           // 0x80_0000_0000 (512 GiB); a power of two, 1 GiB or more
+    int win_dirty_source;        // PLAT_WIN_SRC_*: what fills the dirty table where a range asks for the default
+    uint64_t win_eager_max;      // plat_win_commit backs at once up to this size, larger ones on first touch
+    uint64_t win_commit_chunk;   // what a first-touch fault commits around its address (a power of two)
+    uint32_t win_flags;          // PLAT_WIN_CFG_*
 } PlatConfig;
 extern const PlatConfig plat_config;
 
@@ -389,6 +398,206 @@ void plat_ps5_watch_stats(char *out, size_t cap);
 void plat_ps5_window_stats(uint64_t *backed, uint64_t *peak, uint64_t *pinned, uint64_t *faults, uint64_t *fault_fail,
                            int32_t *error, uint64_t *error_addr);
 #endif
+
+// ---- the guest window: the unified memory model (plat_win_*; src/window.c is the OS-independent core, the backends
+// provide the primitives of src/window_os.h). The plat_mem_* group above stays until every runtime has moved over; the
+// two coexist in one process (the old one reserving outside the window).
+//
+// ONE window per process, guest address == host address: [base, base + size), by default [512 GiB, 1 TiB), base and
+// size from plat_config.win_base / win_size (guest pointers above 2^39 are not yet proven safe for the games, so a title
+// may move the window down by relinking). plat_win_init reserves it once, early, and says why when it cannot: it never
+// starts the process again. Measured share of fresh processes in which 512 GiB-1 TiB was already taken: macOS 0 of
+// 600, Linux 0 of 4000, Windows 51% of 1399 with the default link and 0 of 1399 with high-entropy ASLR off, which is
+// why every Windows program using the window must link with -Wl,--disable-high-entropy-va (MSVC /HIGHENTROPYVA:NO):
+// with it on, the process's own heaps and stacks land anywhere below 6 TiB.
+//
+// Pages: 4 KiB guest pages everywhere, over 4 KiB host pages (Windows, Linux x86-64) or 16 KiB ones (macOS arm64, PS5;
+// plat_win_host_page). Each guest page has a state (free, reserved, committed) and, when committed, a protection
+// (PLAT_WIN_R/W/X); a host page gets the strongest protection of its committed guest pages. So the protection is real
+// where a host page holds one guest page, and on 16 KiB hosts it is real for a guest page only when the other guest
+// pages of its host page allow no more: a read-only guest page next to a writable one in the same host page takes the
+// write without a fault (and an inaccessible one next to a readable one takes the read). plat_win_state still answers
+// the guest's protection. X is bookkeeping only: guest code is never run from the window (static recompilation), so no
+// host page is ever made executable (Apple silicon would refuse write-and-execute anyway).
+//
+// Commit: eager (host memory now) or on first touch: the range is committed for the guest at once, and the first access
+// to a page of it, from any thread, faults into the library, which commits the chunk around it (plat_win_commit_policy)
+// and lets the access run again. Decommitted pages read zero when committed again. Defaults (plat_config overrides,
+// then <env_prefix>WIN_EAGER_KB and <env_prefix>WIN_CHUNK_KB):
+//   macOS, Linux: everything eager (the OS backs anonymous memory on touch anyway; a fault of ours would only add cost).
+//   Windows: eager (DKB, Orbitals); Grapnel's heap and DKB's <env_prefix>HEAP_LAZY ask for PLAT_WIN_ON_TOUCH, chunk 64 KiB
+//     (memory.c's 2 MiB is a plat_win_commit_policy away). Measured: about 16-20 us per fault committing 64 KiB; 256
+//     MiB committed by faults 67-82 ms against 55-75 ms in advance, and 64 KiB or 2 MiB chunks cost about the same
+//     including the first touch. Committing on touch keeps the commit charge down (Grapnel: 12 GB of charge against a
+//     5 GB working set when its heap was committed whole).
+//   PS5: eager up to 1 MiB (DKB, Orbitals; Grapnel's HOOKSHOT_PS5_EAGER_MB was 256 MiB), chunk 1 MiB around the fault
+//     (16 times fewer faults than one 64 KiB unit each). Memory comes in 64 KiB direct-memory units there, zeroed through
+//     a scratch mapping before they appear at their address, pinned units never given back.
+//
+// Write tracking: ONE dirty table, one byte per 4 KiB guest page of the window (2^27 bytes, 128 MiB of address space, for
+// the default window; it costs no memory until a part of it is touched, but on Windows it may count as commit charge),
+// and ONE query, plat_win_written, that reports the pages written in a range since the last query and clears them. Who
+// fills the table is chosen per range (plat_win_watch) at run time:
+//   PLAT_WIN_SRC_MARKS: the application's lifted code stores into the table itself (plat_win_mark, below).
+//   PLAT_WIN_SRC_OSWATCH: the OS tracks writes (Windows GetWriteWatch, Linux userfaultfd asynchronous write protection
+//     with PAGEMAP_SCAN); the query moves the OS's answer into the table first. Not on macOS and PS5.
+//   PLAT_WIN_SRC_PROTECT: the host pages are write-protected; the first write to one faults, the library marks the
+//     written guest pages and makes it writable; the query write-protects again what it reports. On 16 KiB hosts a write
+//     marks every writable guest page of its host page (the fault cannot say which 4 KiB were written).
+// Default per OS (plat_config.win_dirty_source, then <env_prefix>WIN_DIRTY=marks|oswatch|protect): Windows and Linux
+// OSWATCH (Linux falls back to PROTECT on kernels older than 6.7), macOS PROTECT, PS5 MARKS. On PS5 PROTECT is refused
+// unless <env_prefix>WIN_PROTECT=1: on 2026-11-29 the console powered off right after a title with the protection watch
+// armed on GPU-pinned units was killed, and the cause is not established. Which source is fastest per game is not
+// measured yet. Costs measured over 2 GiB with 2048 pages written, per frame (tests/b_window.c reproduces them):
+//                       macOS            Linux             Windows
+//   MARKS (scan+clear)  0.03 ms          0.05 ms           0.05 ms
+//   OSWATCH             -                1.4 + 0.5 ms      1.7 + 4.7 ms   (first writes + query)
+//   PROTECT             1.7 + 0.3 ms     11.5 + 4.7 ms     8.2 + 1.9 ms   (faults + protecting again)
+// A PROTECT fault costs 3-6 us; macOS takes 4 times fewer of them for 4 times coarser pages. Windows' GetWriteWatch
+// over 2 GiB costs 2.3 ms clean, 7.6 ms with one page in 16 written, 30 ms all written (1024 queries of 2 MiB: 4 times
+// slower). A marked store costs 0.1-4 ns more than a plain one; Grapnel measured its marks at about 1 ms of game-thread
+// time a frame, and marking every store adds 34% (x86-64) or 46% (arm64) static instructions to lifted code.
+// Newly committed pages start unwritten and decommitted pages stop being written (the renderer learns of a decommit from
+// its own call), as with the old interface.
+//
+// Faults: the library installs the handler (signal or vectored) at plat_win_init. An access fault goes, in order, to
+// (1) the library's own handling: commit on first touch, the PROTECT source's marking, an access another thread has
+// made valid meanwhile, PS5 unit backing; (2) the application's access hook (plat_win_access_hook), for any address;
+// (3) on the old interface's hooks (plat_mem_*_hook, while they exist); (4) the crash hook (plat_crash_hook). Whenever
+// the access is let run again, whoever handled it, the resume hook may send the thread elsewhere first.
+
+enum { PLAT_WIN_R = 1, PLAT_WIN_W = 2, PLAT_WIN_X = 4, PLAT_WIN_RW = 3 };   // protection bits
+enum { PLAT_WIN_FREE, PLAT_WIN_RESERVED, PLAT_WIN_COMMITTED };            // plat_win_state
+enum { PLAT_WIN_SRC_DEFAULT, PLAT_WIN_SRC_NONE, PLAT_WIN_SRC_MARKS, PLAT_WIN_SRC_OSWATCH, PLAT_WIN_SRC_PROTECT };
+enum { PLAT_WIN_EAGER = 1, PLAT_WIN_ON_TOUCH = 2 };   // plat_win_commit flags; 0: by size (plat_win_commit_policy)
+enum { PLAT_WIN_PEEK = 1 };                          // plat_win_written flags: report without clearing
+// plat_config.win_flags. LINUX_MEMFD: back the window by one memfd (offset = address - base) mapped shared, so that
+// ranges of guest memory can be exported as dma-bufs (udmabuf, Grapnel's vk_memory.cpp); plat_win_memfd returns it.
+// Linux only (also <env_prefix>WIN_MEMFD=1); plat_win_init fails with the reason when the memfd cannot be made.
+enum { PLAT_WIN_CFG_LINUX_MEMFD = 1 };
+
+#define PLAT_WIN_DEFAULT_BASE 0x8000000000ull
+#define PLAT_WIN_DEFAULT_SIZE 0x8000000000ull
+#define PLAT_WIN_PAGE 4096ull
+
+// Reserves the window, maps its tables and installs the fault handler. 1 on success (also when it already is); 0 with
+// *why (may be NULL) set to the reason, a static string, also on every later call. Call it early, before threads and
+// before other libraries map memory. Thread-safe.
+int plat_win_init(const char **why);
+uint64_t plat_win_base(void);        // 0 before a successful plat_win_init
+uint64_t plat_win_size(void);
+uint64_t plat_win_host_page(void);   // 4096 or 16384
+
+// Guest pages [addr, addr + n), rounded out to 4 KiB, all inside the window; 1 on success, 0 when the range is not
+// inside the window or not in the state the call needs (nothing is changed then).
+int plat_win_reserve(uint64_t addr, uint64_t n);             // free -> reserved
+int plat_win_release(uint64_t addr, uint64_t n);             // reserved or committed -> free (decommitted first)
+// Reserved or committed -> committed with prot (PLAT_WIN_R/W/X). Pages committed already keep their contents and take
+// prot. flags: PLAT_WIN_EAGER, PLAT_WIN_ON_TOUCH, or 0: eager up to the policy's eager_max. 0 also when the host refuses
+// the memory (Windows: the commit limit) for an eager commit: the pages are committed then, but wait for their first
+// touch, and a first-touch commit the host refuses is an access fault that reaches the access hook and then the crash
+// hook (PlatWinStats.touch_fail counts them).
+int plat_win_commit(uint64_t addr, uint64_t n, int prot, int flags);
+int plat_win_decommit(uint64_t addr, uint64_t n);            // committed -> reserved; they read zero when committed again
+int plat_win_protect(uint64_t addr, uint64_t n, int prot);   // committed pages only
+// The state of the page at addr (PLAT_WIN_FREE outside the window); *prot (may be NULL) its protection; *end (may be
+// NULL) the end of the run of pages with the same state and protection, at most the window's end. Lock-free: callable
+// from a fault hook.
+int plat_win_state(uint64_t addr, int *prot, uint64_t *end);
+// Commit policy from now on: commits up to eager_max bytes are eager when plat_win_commit's flags leave it open, and a
+// first-touch fault commits the chunk bytes around it (a power of two of 4 KiB or more; 16 KiB or more on 16 KiB hosts,
+// 64 KiB or more on PS5). 0 for either keeps it.
+void plat_win_commit_policy(uint64_t eager_max, uint64_t chunk);
+
+// The dirty table. The byte of the guest page at addr is plat_win_dirty_table[(addr >> 12) & plat_win_dirty_mask], which
+// equals index (addr - base) >> 12 for every address inside the window because base is a multiple of size; an address
+// outside the window marks some page of it, never memory outside the table. The table lies right below the window at
+// PLAT_WIN_DIRTY_AT(base, size) = base - size / 4096 (0x7f_f800_0000 by default), so a lifter that knows the window's
+// base and size at build time can emit the store with constants, as cheap as a64-kit's A64_MARK. Nonzero means
+// written; plat_win_written clears it. Valid after plat_win_init (before: NULL and 0).
+#define PLAT_WIN_DIRTY_AT(base, size) ((uint64_t)(base) - ((uint64_t)(size) >> 12))
+extern uint8_t *plat_win_dirty_table;
+extern uint64_t plat_win_dirty_mask;
+// Marks the pages of a store of size bytes (1 to 4096) at addr written: the first and the last byte's page, as an
+// unaligned store may cross a page. Release stores (a plain store on x86): the compiler and the CPU may not move them
+// above the data store, so a query that clears a mark has seen the data it marks. Unconditional stores: reading a mark
+// first and writing only a clear one cost Grapnel's game threads 1.1 ms a frame more (cache lines moving between cores)
+// and its code 18 MB. A build that defines PLAT_WIN_BASE_CONST and PLAT_WIN_SIZE_CONST (equal to plat_config's) gets
+// the table's address and mask as constants instead of two loads.
+static inline void plat_win_mark(uint64_t addr, uint64_t size) {
+#if defined(PLAT_WIN_BASE_CONST) && defined(PLAT_WIN_SIZE_CONST)
+    uint8_t *t = (uint8_t *)(uintptr_t)PLAT_WIN_DIRTY_AT(PLAT_WIN_BASE_CONST, PLAT_WIN_SIZE_CONST);
+    const uint64_t m = ((uint64_t)(PLAT_WIN_SIZE_CONST) >> 12) - 1;
+#else
+    uint8_t *t = plat_win_dirty_table;
+    const uint64_t m = plat_win_dirty_mask;
+#endif
+    __atomic_store_n(&t[(addr >> 12) & m], (uint8_t)1, __ATOMIC_RELEASE);
+    __atomic_store_n(&t[((addr + size - 1) >> 12) & m], (uint8_t)1, __ATOMIC_RELEASE);
+}
+void plat_win_mark_range(uint64_t addr, uint64_t n);   // every page of [addr, addr + n) written (host bulk writes)
+// Who fills the table for the pages of [addr, addr + n) from now on (committed or not yet): PLAT_WIN_SRC_*. Returns the
+// source in effect (DEFAULT resolves to the platform's, and falls back to PROTECT where the OS watch is unavailable),
+// or -1 when the source is not available here (OSWATCH on macOS and PS5, PROTECT on PS5 without the switch). Pages
+// already marked stay marked.
+int plat_win_watch(uint64_t addr, uint64_t n, int source);
+// The pages of [addr, addr + n) written since the last query, up to max page addresses into pages, in address order;
+// cleared unless flags has PLAT_WIN_PEEK (a page beyond max stays marked: query again from after the last one).
+// UINT64_MAX when a committed page of the range is not tracked (PLAT_WIN_SRC_NONE). A PROTECT page that is GPU-pinned
+// cannot be write-protected and is reported written at every query.
+uint64_t plat_win_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int flags);
+
+// The application's access hook: a fault the library did not take, anywhere in the process. access: 0 read, 1 write,
+// 8 instruction fetch (as PlatCrash.access); pc: the faulting instruction; ret: a leaf function's return address (the
+// link register on arm64, the word at the stack top on x86-64; Orbitals' early-read diagnosis needs it when pc is in a
+// system library's memcpy). Return 1 when the access may run again (the hook made the page accessible), 0 to let the
+// fault go on. Runs on the faulting thread, inside the signal handler or vectored handler, with no lock of the library
+// held: it may call plat_win_protect / commit / decommit and take its own locks (DKB and Orbitals thaw frozen regions
+// and fill trapped pages under their mutexes there), but must not wait for a thread that could be stopped in a fault.
+// NULL: none.
+typedef struct {
+    uint64_t addr, pc, ret;
+    int access;
+} PlatWinFault;
+void plat_win_access_hook(int (*fn)(const PlatWinFault *f));
+// Called whenever a faulting access is let run again, whoever handled it (the library's first-touch commit included):
+// *pc may be rewritten to resume elsewhere (DKB's kern_ap_fault sends a guest thread due for preemption to its yield
+// stub from there). Not called for faults that reach the crash hook. NULL: none.
+void plat_win_resume_hook(void (*fn)(uint64_t *pc));
+
+// The kernel (or a driver) is about to access [addr, addr + n) for us: read() or pread() into guest memory (write 1),
+// write() or an import from it (write 0). A kernel access to a page that is not backed yet fails (EFAULT) instead of
+// faulting, so first-touch pages are committed now (PS5: their units backed); for a write, PROTECT-armed host pages are
+// made writable and every page of the range is marked written (whatever its source: the kernel does not run marked
+// code). Also the way for the host's own bulk writes to skip a fault per host page. 1 when every page is committed with
+// the access allowed, 0 otherwise (nothing is promised for the range then).
+int plat_win_kernel_access(uint64_t addr, uint64_t n, int write);
+// Reads guest memory from any thread without faulting: 0 when a page of the range is not committed readable (or
+// changes under the read); a first-touch page not backed yet reads zero.
+int plat_win_read(void *dst, uint64_t addr, size_t n);
+int plat_win_readable(uint64_t addr, uint64_t n);   // every page of the range committed with PLAT_WIN_R
+// Before the GPU is given [addr, addr + n) (an import of guest memory as host memory): every page of it backed now and
+// kept: no decommit gives its memory back (decommit zeroes it in place), no write watch protects it, and on PS5 its GPU
+// access survives every later protection change. Rounded out to the pin grain (PS5: 64 KiB units, never unpinned). 0
+// when a page is not committed or could not be backed.
+int plat_win_gpu_pin(uint64_t addr, uint64_t n);
+int plat_win_gpu_pinned_any(uint64_t addr, uint64_t n);   // 1 when a page of the range is pinned
+
+typedef struct {
+    uint64_t reserved, committed;    // guest bytes in each state
+    uint64_t backed;                 // bytes of host pages with memory (committed now, not waiting for a first touch)
+    uint64_t pinned;                 // bytes pinned for the GPU
+    uint64_t touch_faults;           // first-touch commits
+    uint64_t touch_fail;             // first-touch commits the host refused
+    uint64_t protect_faults;         // PROTECT-source faults
+    uint64_t hook_calls, hook_taken; // calls of the access hook, and those that returned 1
+    uint64_t queries, query_ns;      // plat_win_written calls and their time
+} PlatWinStats;
+void plat_win_stats(PlatWinStats *s);
+// Bytes of [addr, addr + n) (any address) resident in physical memory, by host page; UINT64_MAX where the OS cannot tell.
+uint64_t plat_win_resident(uint64_t addr, uint64_t n);
+// The memfd backing the window (PLAT_WIN_CFG_LINUX_MEMFD), -1 where there is none.
+int plat_win_memfd(void);
 
 // ---- crashes
 // A crash in this executable's own code (an access violation, an illegal instruction, a division by zero, a stack

@@ -10,6 +10,7 @@ monolithic `linux.c`, taking every `plat_*` either implements):
 | `linux_sync.c` | Clock, locks and condition variables on futex, the lock profiler (`plat_mutex_lock_from`, `plat_lock_report`) |
 | `linux_fs.c` | Files and file system (atomic write, rename without replace) |
 | `linux_mem.c` | Virtual memory, write watching with userfaultfd (Linux 6.7+), fault handler and its hooks, `plat_mem_poke`/`peek` through `/proc/self/mem`, crash records |
+| `linux_window.c` | The guest window's primitives (`src/window_os.h`): not implemented yet, its comment says how |
 | `linux_sys.c` | Process, child processes, desktop, libraries, signal handler save/restore, machine load (CPU, temperature, GPU), memory pressure (`include/linux_pressure.h`), desktop shortcut |
 
 Not in the backend: `plat_clipboard_set` (common.c calls the application's `plat_clipboard_hook`; no SDL include), and

@@ -148,6 +148,10 @@ submitting thread:
   earlier transfer whose bytes they meet (read after write, write after read or write: narrow barriers, counted as
   `barriers` and `barriers_saved`; `no_narrow_barriers` puts a full barrier after each again); other transfers keep
   a full barrier each.
+- ASTC on a device without it (desktop GPUs): the image is RGBA8 (UNORM or SRGB as the format), and each level's
+  blocks, deswizzled into the staging ring as for any compressed format, are decoded by gfx/post's transcoder
+  (`cradlegfx/transcode.h`, astcenc-exact) into a device buffer and copied into the image (`vk_astc.cpp`, counted as
+  `astc_uploads`). `t_core_vk` checks void-extent blocks through it on lavapipe.
 - Each batch's GPU time comes from two timestamps (`gpu_ns`, counted when the batch is found done, so one batch late). Images are made on first use and get their texels from their storage, block-linear decoded on the
   CPU; again when the CPU writes their pages (`cg_core_written`, or the write tracking for images the GPU never wrote).
   `cg_core_write_back` puts GPU-written colour images back into their storage (a capture's start).
@@ -203,7 +207,7 @@ extents (before index bounds) cost more than the splits they removed: 4.4 ms of 
 ## Not done
 
 Compute hoisting and dispatches, feedback snapshots, write-back on `MemoryPoolInvalidateMappedRange`, the
-shadow and import memory modes, ASTC transcoding, depth and stencil uploads, storage buffers and images, texture
+shadow and import memory modes, ASTC kept compressed (BC re-encode), depth and stencil uploads, storage buffers and images, texture
 arrays, quads and line loops, the fixed-function alpha test, finer barriers and layouts, parallel replay, the
 submission scheduler, pipeline caches on disk, the Metal back end. A hoisted (not versioned) index write keeps no copy
 of its bytes, so the first sprite of a pass reads its whole vertex binding.

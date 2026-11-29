@@ -30,7 +30,7 @@ class Layout(unittest.TestCase):
         got = layout.place(self.SIZES, layout.SHARED)
         self.assertEqual(got[0][1], 0x8000000000 + 0x8000000)
         self.assertTrue(all(b % 0x200000 == 0 for _, b, _ in got))
-        self.assertLess(got[-1][1] + got[-1][2], 0x10000000000)
+        self.assertLessEqual(got[-1][1] + got[-1][2], 0xFC00000000)   # CradleKit's default win_limit
 
     def test_eden_window(self):
         got = layout.place(self.SIZES, layout.Window(base=0, module_offset=0x80000000))

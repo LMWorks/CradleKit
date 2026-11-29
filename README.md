@@ -54,8 +54,8 @@ back-edges through `rt_spin_gate`). Code mods (Orbitals' `mods/*/mod.json` and `
 `[layout]`: `base` (the guest window), `module_offset` (first module from the window base), `align`, `limit`
 (the address the modules must end below). Defaults are DKB's and Orbitals' current layout: base 0, modules from
 0x70_0000_0000 (448 GiB), 2 MiB aligned, below 2^39. `layout.SHARED` is the shared memory model's window
-[512 GiB, 1 TiB) with the modules at 0x800_0000 inside it; no game uses it yet. Grapnel's Eden-hosted build is
-`module_offset = 0x8000_0000`. The runtimes' host-function window (`RT_HOSTFN_BASE`, 0x70_2000_0000 in both) must stay
+[512 GiB, 1008 GiB) (CradleKit's default span 512 GiB, limit 0xFC_0000_0000) with the modules at 0x800_0000 inside
+it; no game uses it yet. Grapnel's Eden-hosted build is `module_offset = 0x8000_0000`. The runtimes' host-function window (`RT_HOSTFN_BASE`, 0x70_2000_0000 in both) must stay
 outside the modules when the layout moves.
 
 ## Options

@@ -4,7 +4,11 @@
 // queue memory). The recorder zeroes these ranges in the pages it stores and the replay never writes into them, so a
 // capture carries no renderer's private bytes and a replay never overwrites its renderer's objects. Both sides apply
 // the same rules to the same calls:
-//   - an object argument makes [object, object + size of its type) live (an object array: each element);
+//   - the object a call acts on (argument 0) makes [object, object + size of its type) live; any other object
+//     argument (an object array: each element) only keeps one that is live already: one that is not was never named
+//     by a call acting on it, so it is a copy the game made by value of an object the renderer made (Unity copies
+//     the window's NVNtexture into its own surfaces and binds the copies as render targets), and its bytes are what
+//     the replay's renderer, the recording one, must find there: they stay in the capture;
 //   - an input argument overlapping a live object ends that object (its storage now holds data: a stack slot reused);
 //   - a finalizer ends its object;
 //   - owned-memory rules (cap_sigs.txt `own`) add ranges; MemoryPoolBuilderSetStorage + MemoryPoolInitialize tell
@@ -68,6 +72,12 @@ void cap_track_add(CapTrack *t, uint64_t addr, uint64_t size, uint32_t type, uin
     t->live.emplace(addr, Range{addr + size, type, kind});
 }
 
+// [addr, addr + size) is this live object already
+static int is_live(const CapTrack *t, uint64_t addr, uint64_t size, uint32_t type) {
+    auto it = t->live.find(addr);
+    return it != t->live.end() && it->second.end == addr + size && it->second.type == type && it->second.kind == CAP_LIVE_OBJ;
+}
+
 static const CapInput *input_of(const CapInput *in, int nin, int arg) {
     for (int i = 0; i < nin; i++)
         if (in[i].arg == arg) return &in[i];
@@ -96,7 +106,8 @@ void cap_track_call(CapTrack *t, const CapSig *s, const CgCapRegs *r, const CapI
         const CapArg *a = &s->args[i];
         if (a->kind == CG_CAP_A_OBJ) {
             uint32_t sz = cap_track_size(t, a->type);
-            if (sz) cap_track_add(t, cap_arg_value(s, i, r), sz, a->type, CAP_LIVE_OBJ);
+            uint64_t v = cap_arg_value(s, i, r);
+            if (sz && (i == 0 || is_live(t, v, sz, a->type))) cap_track_add(t, v, sz, a->type, CAP_LIVE_OBJ);
         } else if (a->kind == CG_CAP_A_OBJARR) {
             const CapInput *x = input_of(in, nin, i);
             uint32_t sz = cap_track_size(t, a->type);
@@ -104,7 +115,7 @@ void cap_track_call(CapTrack *t, const CapSig *s, const CgCapRegs *r, const CapI
             for (uint32_t k = 0; k + 8 <= x->len; k += 8) {
                 uint64_t e;
                 memcpy(&e, x->bytes + k, 8);
-                cap_track_add(t, e, sz, a->type, CAP_LIVE_OBJ);
+                if (is_live(t, e, sz, a->type)) cap_track_add(t, e, sz, a->type, CAP_LIVE_OBJ);
             }
         }
     }

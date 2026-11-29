@@ -211,8 +211,11 @@ void test_track() {
     uint32_t tex = cap_obj_type_find("NVNtexture");
     T_CHECK(tex != 0);
     uint32_t init = cap_sig_find("nvnTextureInitialize"), fini = cap_sig_find("nvnTextureFinalize");
+    uint32_t bdef = cap_sig_find("nvnTextureBuilderSetDefaults");
     CgCapRegs r;
     memset(&r, 0, sizeof r);
+    r.x[0] = base + 0x1000;   // the builder, set to its defaults
+    cap_track_call(t, cap_sig(bdef), &r, nullptr, 0);
     r.x[0] = base + 0x100, r.x[1] = base + 0x1000;   // texture, builder
     cap_track_call(t, cap_sig(init), &r, nullptr, 0);
     T_CHECK(cap_track_any(t, base + 0x100, 1));
@@ -228,6 +231,18 @@ void test_track() {
     cap_track_call(t, cap_sig(vp), &v, &in, 1);
     T_CHECK(!cap_track_any(t, base + 0x1000, 1));
     T_CHECK(cap_track_any(t, base + 0x3000, 1));      // the command buffer named in that call
+    // A texture the game copied by value (Unity's surfaces hold copies of the window's textures), named only inside
+    // SetRenderTargets' array: never named by a call acting on it, so not live; its bytes stay in the capture. The
+    // initialized one beside it in the same array stays live.
+    uint32_t srt = cap_sig_find("nvnCommandBufferSetRenderTargets");
+    uint64_t colors[2] = {base + 0x5000, base + 0x100};
+    CapInput cin = {2, 16, base + 0x6000, (const uint8_t *)colors};
+    CgCapRegs rt;
+    memset(&rt, 0, sizeof rt);
+    rt.x[0] = base + 0x3000, rt.x[1] = 2, rt.x[2] = base + 0x6000;
+    cap_track_call(t, cap_sig(srt), &rt, &cin, 1);
+    T_CHECK(!cap_track_any(t, base + 0x5000, 1));
+    T_CHECK(cap_track_any(t, base + 0x100, 1));
     cap_track_call(t, cap_sig(fini), &r, nullptr, 0);
     T_CHECK(!cap_track_any(t, base + 0x100, 1));
     // Owned control memory.

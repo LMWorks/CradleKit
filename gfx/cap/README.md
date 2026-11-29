@@ -83,7 +83,7 @@ with the version the file holds (`PDELTA`: the uniform and vertex pages a game r
 
 NVN objects live in guest memory but their bytes are each renderer's private representation, often holding host
 pointers; memory handed to the driver (command, control, queue memory) is the driver's. `cap_track.cpp` follows them
-from the calls (an object argument makes `[obj, obj + size)` live; an input over it ends it; a finalizer ends it;
+from the calls (the object a call acts on makes `[obj, obj + size)` live, another object argument only keeps one live that is already: one never acted on is a copy the game made by value, as Unity copies the window's textures into its surfaces, and its bytes stay in the capture; an input over it ends it; a finalizer ends it;
 `cap_sigs.txt` `own` rules add driver memory): the recorder stores those bytes as zeros and the replay never writes
 them. So a capture holds no renderer's state and a replay never overwrites its renderer's objects. Object sizes are
 nvn.h's NVN1 sizes; a runtime that allocates more (NVN2) passes `obj_sizes` (Recompia's `nvn2_sizes.inc` lists them).

@@ -113,6 +113,50 @@ class Emitted(unittest.TestCase):
             Lifter(0, 'c', Options(fp16_sign=False)).lift(self.FNEG8H, PC)
 
 
+class Zbic(unittest.TestCase):
+    """NSO flags bit 7: compressed segments are ZBIC (OoT's main), decoded by the optional zbic package."""
+
+    def test_zbic_segment(self):
+        import hashlib
+        import struct
+        import types
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import sample
+        from cradlelift import nso
+        plain = sample.nso(bytes(4) + bytes(0x1000 - 4))   # a text segment of zeros
+        raw = bytearray(plain.read_bytes())
+        fo, mo, size = struct.unpack_from('<III', raw, 0x10)
+        packed = b'ZBIC-TEST'
+        text = bytes(raw[fo:fo + size])
+        raw = raw[:fo] + packed + raw[fo + size:]
+        for i in (1, 2):   # the segments after .text move up
+            o = struct.unpack_from('<I', raw, 0x10 + 0x10 * i)[0]
+            struct.pack_into('<I', raw, 0x10 + 0x10 * i, o - size + len(packed))
+        struct.pack_into('<I', raw, 0x60, len(packed))
+        struct.pack_into('<I', raw, 0xC, 0x80 | 1 | 8)   # ZBIC, .text compressed, .text hash checked
+        raw[0xA0:0xC0] = hashlib.sha256(text).digest()
+        path = sample.WORK / 'zbic.nso'
+        path.write_bytes(bytes(raw))
+        fake = types.ModuleType('zbic')
+        fake.decompress = lambda data: text if data == packed else b''
+        saved = sys.modules.get('zbic')
+        sys.modules['zbic'] = fake
+        try:
+            self.assertEqual(bytes(nso.Nso(str(path)).image[:size]), text)
+            raw[0xA0] ^= 1   # a wrong hash stops the load
+            path.write_bytes(bytes(raw))
+            with self.assertRaisesRegex(ValueError, 'SHA-256'):
+                nso.Nso(str(path))
+            sys.modules['zbic'] = None   # not installed: a clear message
+            with self.assertRaisesRegex(SystemExit, 'pip install zbic'):
+                nso.Nso(str(path))
+        finally:
+            if saved is None:
+                sys.modules.pop('zbic', None)
+            else:
+                sys.modules['zbic'] = saved
+
+
 class Lz4(unittest.TestCase):
     def test_fallback(self):
         # literals "abc", then a match of 9 at offset 3 (overlapping), then the last literals "xyz"

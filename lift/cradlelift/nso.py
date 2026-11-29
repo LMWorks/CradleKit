@@ -1,12 +1,29 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Adapted from LAS Recomp tools/nso.py @ da35b83 (MIT, Copyright (c) 2026 Peiikai).
 """NSO loader: decompress segments, build the memory image, parse MOD0/dynamic info."""
+import hashlib
 import struct
 import sys
 from collections import Counter
 
 from .exefs import read as read_file   # a loose file, or "GAME.nup::exefs/NAME" read in place
 from .lz4block import decompress as lz4_decompress
+
+ZBIC = 0x80   # NSO flags: compressed segments are ZBIC, not LZ4 (Grapnel nx2/zbic.py, nx2/unpack.py)
+
+
+def zbic_decompress(data, size, path=''):
+    """A ZBIC segment, through the `zbic` package (pip install zbic: Atmosphère's ZBIC decoder, GPL-2.0, a separate
+    optional module as `lz4` is). Grapnel builds the same decoder as a program of its own (nx2/zbic_unpack)."""
+    try:
+        import zbic
+    except ImportError:
+        raise SystemExit(f'{path}: ZBIC-compressed segments need the zbic package (pip install zbic)') from None
+    out = zbic.decompress(bytes(data))
+    if len(out) != size:
+        raise ValueError(f'{path}: a ZBIC segment gave {len(out)} bytes, its header says {size}')
+    return out
+
 
 DT_NULL, DT_NEEDED, DT_PLTRELSZ, DT_HASH, DT_STRTAB, DT_SYMTAB, DT_RELA, DT_RELASZ = 0, 1, 2, 4, 5, 6, 7, 8
 DT_STRSZ, DT_JMPREL, DT_RELACOUNT = 10, 23, 0x6FFFFFF9
@@ -26,7 +43,12 @@ class Nso:
             comp_size = struct.unpack_from('<I', raw, 0x60 + i * 4)[0]
             data = raw[file_off:file_off + comp_size]
             if flags & (1 << i):
-                data = lz4_decompress(data, dec_size)
+                # flags bit 7: the segments are ZBIC (firmware 22.0.0+'s zstd variant: OoT's main), else LZ4
+                data = zbic_decompress(data, dec_size, path) if flags & ZBIC else lz4_decompress(data, dec_size)
+            if len(data) != dec_size:
+                raise ValueError(f'{path}: segment {i} is {len(data)} bytes, its header says {dec_size}')
+            if flags & (8 << i) and hashlib.sha256(data).digest() != raw[0xA0 + 0x20 * i:0xC0 + 0x20 * i]:
+                raise ValueError(f'{path}: segment {i} does not match its SHA-256')
             segs.append((mem_off, data))
         self.bss_size = struct.unpack_from('<I', raw, 0x3C)[0]
         self.text = (segs[0][0], len(segs[0][1]))

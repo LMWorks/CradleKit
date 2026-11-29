@@ -22,8 +22,10 @@ writes their output byte for byte (see "Equivalence check").
 
 ## Usage
 
-Python 3.12 or later with NumPy; `lz4` is used when installed (otherwise a built-in decoder), and a `.nup` whose ExeFS
-is zstd-compressed (DKB's) needs Python 3.14's `compression.zstd` (or extract it to a folder).
+Python 3.12 or later with NumPy; `lz4` is used when installed (otherwise a built-in decoder), a `.nup` whose ExeFS
+is zstd-compressed (DKB's) needs Python 3.14's `compression.zstd` (or extract it to a folder), and an NSO whose
+segments are ZBIC-compressed (firmware 22+'s zstd variant, OoT's main; Grapnel's nx2/zbic.py) needs the `zbic`
+package (`pip install zbic`, GPL-2.0). Segments are checked against their SHA-256 when the NSO says so.
 
 ```sh
 python3 -m cradlelift gen --exefs <dir|game.nup> --out <dir> --profile profiles/<game>.toml [--jobs N]

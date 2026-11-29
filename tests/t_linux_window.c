@@ -73,7 +73,7 @@ static int kernel_has_wp_async(void) {
 static int hook_mode;
 static volatile int hook_calls;
 static int hook(const PlatWinFault *f) {
-    if (f->addr < B || f->addr >= B + plat_win_size()) return 0;
+    if (f->addr < B || f->addr >= plat_win_limit()) return 0;
     hook_calls++;
     return hook_mode == 1 && plat_win_protect(f->addr & ~(PG - 1), PG, PLAT_WIN_RW);
 }
@@ -244,7 +244,7 @@ static void memfd_window(int oswatch) {
     if (fd < 0) return;
     struct stat st;
     T_CHECK(!fstat(fd, &st));
-    T_EQ_U64((uint64_t)st.st_size, plat_win_size());
+    T_EQ_U64((uint64_t)st.st_size, plat_win_limit() - plat_win_base());   // the usable window, not the span
     uint64_t r = B + 14 * GB, off = r - B;
     T_CHECK(plat_win_reserve(r, 4 * MB));
     T_CHECK(plat_win_commit(r, 4 * MB, PLAT_WIN_RW, 0));

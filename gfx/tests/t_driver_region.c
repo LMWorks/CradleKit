@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The PS5 driver kit's pure logic on the host: RADV's region beside the layouts the three projects run (and the one
-// CradleKit's plat_win makes, which fits none of the proven bases), the immediates the region patch rewrites, the
+// The PS5 driver kit's pure logic on the host: RADV's region beside the layouts the three projects run and the one
+// CradleKit's plat_win makes (stock region right below its window), the immediates the region patch rewrites, the
 // display mode choice, the memory-pressure rule, and the compile threads' stacks.
 #include <stdio.h>
 #include <string.h>
@@ -59,24 +59,38 @@ int main(void) {
     T_CHECK(!cg_ps5_region_fits(0x8000000000ull, grap, ng, why, sizeof why));
     T_EQ_U64(cg_ps5_region_place(grap, ng, 0), CG_PS5_RADV_REGION_STOCK);
 
-    // CradleKit's plat_win with its defaults ([512 GiB, 1 TiB), its dirty table of 128 MiB right below) beside the old
-    // window: no base fits below the end of a title's map. And plat_win alone: its dirty table lies in the top
-    // 128 MiB of the stock region, and the window itself runs past the map's end.
-    const uint64_t table = 0x8000000000ull / 4096;
-    CgRange both[8];
-    memcpy(both, dkb, sizeof dkb);
-    int nb = with_fixed(both, nd, (CgRange){0x8000000000ull - table, 0x8000000000ull + table, "plat_win"});
-    T_EQ_U64(cg_ps5_region_place(both, nb, 0), 0);
+    // CradleKit's plat_win with its defaults, the layout of every OS: the window [0x80_0000_0000, 0xFC_0000_0000) (its
+    // dirty table is in the image's .lazybss); RADV's stock region right below it fits, and is the lowest base.
+    CgRange pw = cg_ps5_win_range(0, 0, 0);
+    T_EQ_U64(pw.base, 0x8000000000ull);
+    T_EQ_U64(pw.base + pw.size, 0xFC00000000ull);
+    T_EQ_U64(pw.base + pw.size, CG_PS5_MAP_END);   // the window ends where a title's map does
+    T_EQ_U64(pw.base, CG_PS5_RADV_REGION_STOCK + CG_PS5_RADV_REGION_SIZE);   // and starts where the stock region ends
+    CgRange pw2 = cg_ps5_win_range(PLAT_WIN_DEFAULT_BASE, PLAT_WIN_DEFAULT_SPAN, PLAT_WIN_DEFAULT_LIMIT);
+    T_EQ_U64(pw2.size, 496 * GIB);
+    T_EQ_U64(cg_ps5_win_range(0x4000000000ull, 0x4000000000ull, 0).size, 256 * GIB);   // a window moved down: base + span
     CgRange win[8];
     memcpy(win, fixed, sizeof fixed);
-    int nw2 = with_fixed(win, nf, (CgRange){0x8000000000ull - table, 0x8000000000ull + table, "plat_win"});
-    T_CHECK(!cg_ps5_region_fits(CG_PS5_RADV_REGION_STOCK, win, nw2, why, sizeof why) && strstr(why, "plat_win"));
-    T_EQ_U64(cg_ps5_region_place(win, nw2, 0), 0);
-    // plat_win with a 496 GiB window and its table elsewhere (above the window, inside the map): the stock base fits.
-    CgRange win2[8];
-    memcpy(win2, fixed, sizeof fixed);
-    int nw3 = with_fixed(win2, nf, (CgRange){0x8000000000ull, 496 * GIB, "plat_win 496 GiB"});
-    T_EQ_U64(cg_ps5_region_place(win2, nw3, 0), CG_PS5_RADV_REGION_STOCK);
+    int nw2 = with_fixed(win, nf, pw);
+    T_CHECK(cg_ps5_region_fits(CG_PS5_RADV_REGION_STOCK, win, nw2, why, sizeof why));
+    T_EQ_U64(cg_ps5_region_place(win, nw2, 0), CG_PS5_RADV_REGION_STOCK);
+    T_CHECK(!cg_ps5_region_fits(0x8000000000ull, win, nw2, why, sizeof why) && strstr(why, "plat_win's window"));
+    // Beside the old window: no base fits (it overlaps the stock region), which is why a PS5 title uses one interface
+    // or the other and ps5_window.c refuses while the old window is reserved.
+    CgRange both[8];
+    memcpy(both, dkb, sizeof dkb);
+    int nb = with_fixed(both, nd, pw);
+    T_EQ_U64(cg_ps5_region_place(both, nb, 0), 0);
+    // The old placement (the table right below the window, [0x7F_F800_0000, 0x80_0000_0000)) took the stock region's
+    // top 128 MiB: nothing fitted.
+    const uint64_t table = 0x8000000000ull / 4096;
+    CgRange old[8];
+    memcpy(old, fixed, sizeof fixed);
+    int no = with_fixed(old, nf, (CgRange){0x8000000000ull - table, 496 * GIB + table, "the old table and window"});
+    T_EQ_U64(cg_ps5_region_place(old, no, 0), 0);
+    // Grapnel's window matches plat_win's to the byte.
+    T_EQ_U64(grap[nf].base, pw.base);
+    T_EQ_U64(grap[nf].size, pw.size);
 
     // The rules: the granule, 2^38, the map's end.
     T_CHECK(!cg_ps5_region_fits(0x8000100000ull, NULL, 0, why, sizeof why) && strstr(why, "granule"));

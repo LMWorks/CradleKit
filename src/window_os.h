@@ -33,13 +33,13 @@ typedef struct {
 
 // What this OS offers. Called once, first; may read the environment (plat_getenv).
 void ck_os_info(CkOsInfo *o);
-// Reserves [base, base + size) exactly there, inaccessible, costing no memory. On failure *why gets a static string
-// saying why ("taken", "not implemented on this OS yet").
+// Reserves [base, base + size) exactly there (the usable window: size = limit - base), inaccessible, costing no
+// memory. On failure *why gets a static string saying why ("taken", "not implemented on this OS yet").
 int ck_os_reserve(uint64_t base, uint64_t size, const char **why);
-// size bytes of read-write zero memory that cost nothing until touched (a lazily backed table): at exactly `at` when
-// at is nonzero (the dirty table below the window), anywhere when 0. NULL with *why set on failure. If the OS can only
-// back it on a fault (PS5), the backend's own fault handler does that before it calls ck_win_fault.
-void *ck_os_table(uint64_t at, uint64_t size, const char **why);
+// size bytes of read-write zero memory, anywhere, that cost nothing until touched (a lazily backed table: the core's
+// page and host-page tables; the dirty table is the image's, platform.h). NULL with *why set on failure. If the OS can
+// only back it on a fault (PS5), the backend's own fault handler does that before it calls ck_win_fault.
+void *ck_os_table(uint64_t size, const char **why);
 // Host pages [h, h + n): memory now (zero where it had none), with protection prot. 0 when the OS refused memory.
 int ck_os_commit(uint64_t h, uint64_t n, int prot);
 // Host pages [h, h + n): memory given back, inaccessible; they must read zero when committed again. A backend whose

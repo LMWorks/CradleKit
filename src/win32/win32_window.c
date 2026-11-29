@@ -15,13 +15,13 @@
 // slower), PROTECT (VirtualProtect through plat_mem_protect: 28-38 us per 2 MiB, but 43-48 ms to protect 2 GiB again,
 // against 4-6 ms on the other OSes, which is why it is not the default here; the core re-protects only what was written).
 //
-// The tables (ck_os_table): reserved only, and committed 64 KiB at a time by the first access to them, through the
-// same vectored handler. Committed memory counts against the commit limit even untouched, and the three tables of the
-// default window are 384 MiB (the dirty table, one byte per guest page, and the core's page and host-page states), so
-// committing them whole would cost a process 384 MiB of commit charge it never uses. A table fault costs one VirtualAlloc
-// (16-20 us per 64 KiB measured for the lazy heap), at most once per 64 KiB of table (256 MiB of guest addresses for the
-// dirty table). Table faults can nest: the core reads its tables inside the handler (a guest fault, the access hook),
-// and the nested fault commits the table page without taking any lock.
+// The tables (ck_os_table: the core's page and host-page states, 248 MiB for the default window): reserved only, and
+// committed 64 KiB at a time by the first access to them, through the same vectored handler. Committed memory counts
+// against the commit limit even untouched, so committing them whole would cost 248 MiB of commit charge never used. A
+// table fault costs one VirtualAlloc (16-20 us per 64 KiB measured for the lazy heap). Table faults can nest: the core
+// reads its tables inside the handler (a guest fault, the access hook), and the nested fault commits the table page
+// without taking any lock. The dirty table is not one of them: it is the image's .bss (platform.h), which Windows
+// commits at load (128 MiB of commit charge for the default span) and backs with memory only where it is touched.
 //
 // Faults: win32_mem.c's one vectored handler (fault_veh) asks window_fault first, which commits a table page, or hands
 // the fault to ck_win_fault (the core's own faults, then the application's access hook) and writes the Rip the resume
@@ -160,19 +160,16 @@ int ck_os_reserve(uint64_t base, uint64_t size, const char **why) {
     return 0;
 }
 
-void *ck_os_table(uint64_t at, uint64_t size, const char **why) {
+void *ck_os_table(uint64_t size, const char **why) {
     size = (size + TAB_CHUNK - 1) & ~(TAB_CHUNK - 1);
     int i = __atomic_load_n(&ntabs, __ATOMIC_RELAXED);
     if (i >= (int)(sizeof tabs / sizeof *tabs)) {
         *why = "too many window tables";
         return NULL;
     }
-    void *p = VirtualAlloc(at ? (void *)(uintptr_t)at : NULL, (SIZE_T)size, MEM_RESERVE, PAGE_NOACCESS);
-    if (!p || (at && p != (void *)(uintptr_t)at)) {
-        DWORD err = GetLastError();
-        if (p) VirtualFree(p, 0, MEM_RELEASE);
-        *why = at ? taken_why("the dirty table's address range, right below the window,", at, at + size, err)
-                  : "no address space for the window's tables";
+    void *p = VirtualAlloc(NULL, (SIZE_T)size, MEM_RESERVE, PAGE_NOACCESS);
+    if (!p) {
+        *why = "no address space for the window's tables";
         return NULL;
     }
     tabs[i].lo = (uint64_t)(uintptr_t)p, tabs[i].hi = (uint64_t)(uintptr_t)p + size;

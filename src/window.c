@@ -5,13 +5,15 @@
 // host pages' bookkeeping, the commit policy, the dirty table and its query, the fault dispatch and the statistics. The
 // backends provide the primitives of window_os.h and nothing else.
 //
-// Tables, each mapped by ck_os_table so that only the parts touched cost memory:
+// Tables, costing memory only where they are touched (ps and hs mapped by ck_os_table):
 // - ps: one byte per guest page: its state (bits 0-1: PLAT_WIN_FREE/RESERVED/COMMITTED), its protection (bits 2-4:
 //   PLAT_WIN_R/W/X), P_PENDING (committed for the guest, waiting for its first touch: its host page has no memory), and
 //   the source that fills its dirty byte (bits 6-7: PLAT_WIN_SRC_* - 1, so 0 is PLAT_WIN_SRC_NONE).
 // - hs: one byte per host page: H_BACKED (the host page has memory: ck_os_commit made it, ck_os_decommit has not undone
 //   it), H_ARMED (write-protected for the PROTECT source), H_PINNED (given to the GPU).
-// - the dirty table (platform.h), right below the window.
+// - the dirty table (platform.h), one byte per guest page of the span: an array in the program's image
+//   (plat_win_dirty_table, src/window_table.c or the application's), not mapped here.
+// The page and host-page tables cover the usable window [base, limit) only.
 // Invariants: a guest page is P_PENDING only while its host page is not H_BACKED (backing a host page backs all of its
 // committed guest pages); a host page that is not H_BACKED holds zero (it was never committed, or ck_os_decommit gave
 // its memory back); a guest page that is not committed inside an H_BACKED host page holds zero (decommit zeroes it in
@@ -27,13 +29,12 @@ enum { S_MASK = 3, P_SHIFT = 2, P_PENDING = 1 << 5, SRC_SHIFT = 6 };
 enum { SRC_NONE, SRC_MARKS, SRC_OSWATCH, SRC_PROTECT };   // the 2-bit field: PLAT_WIN_SRC_* - 1
 enum { H_BACKED = 1, H_ARMED = 2, H_PINNED = 4, H_NEW = 8 };
 
-uint8_t *plat_win_dirty_table;
 uint64_t plat_win_dirty_mask;
 
 static struct {
     volatile int state;   // 0 not tried, 1 up, -1 failed (why says why)
     const char *why;
-    uint64_t base, size, end, hpg, gph;   // gph: guest pages per host page
+    uint64_t base, span, end, hpg, gph;   // end: the limit; gph: guest pages per host page
     unsigned hshift;
     uint8_t *ps, *hs, *dirty;
     CkOsInfo os;
@@ -252,15 +253,25 @@ int plat_win_init(const char **why) {
     }
     const char *err = NULL;
     uint64_t base = plat_config.win_base ? plat_config.win_base : PLAT_WIN_DEFAULT_BASE;
-    uint64_t size = plat_config.win_size ? plat_config.win_size : PLAT_WIN_DEFAULT_SIZE;
-    uint64_t tsize = size >> 12, taddr = PLAT_WIN_DIRTY_AT(base, size);
-    if (!pow2(size) || size < (1ull << 30)) err = "plat_config.win_size is not a power of two of 1 GiB or more";
-    else if (base % size) err = "plat_config.win_base is not a multiple of win_size";
-    else if (base <= tsize || base + size > (1ull << 47) || base + size < base)
-        err = "the window does not fit the user address space (with its dirty table below it)";
+    uint64_t span = plat_config.win_span ? plat_config.win_span : PLAT_WIN_DEFAULT_SPAN;
+    uint64_t limit = plat_config.win_limit;
+    if (!limit) {   // base + span, capped at the default limit when the window starts below it
+        limit = base + span;
+        if (base < PLAT_WIN_DEFAULT_LIMIT && limit > PLAT_WIN_DEFAULT_LIMIT) limit = PLAT_WIN_DEFAULT_LIMIT;
+    }
+    uint64_t tsize = PLAT_WIN_DIRTY_BYTES(span);
+    if (!pow2(span) || span < (1ull << 30) || span > (1ull << 46))
+        err = "plat_config.win_span is not a power of two from 1 GiB to 64 TiB";
+    else if (base % span) err = "plat_config.win_base is not a multiple of win_span";
+    else if (limit <= base || limit - base > span || limit % (1ull << 30))
+        err = "plat_config.win_limit is not a multiple of 1 GiB above win_base and at most win_base + win_span";
+    else if (limit > (1ull << 47)) err = "the window does not fit the user address space";
+    else if (plat_win_dirty_table_bytes != tsize)
+        err = "the dirty table (plat_win_dirty_table_bytes) is not sized for plat_config.win_span: define it with "
+              "PLAT_WIN_DIRTY_TABLE(span) in the application";
     if (!err) {
         ck_os_info(&W.os);
-        W.base = base, W.size = size, W.end = base + size, W.hpg = W.os.host_page, W.gph = W.hpg / PG;
+        W.base = base, W.span = span, W.end = limit, W.hpg = W.os.host_page, W.gph = W.hpg / PG;
         W.hshift = (unsigned)__builtin_ctzll(W.hpg);
         W.eager_max = plat_config.win_eager_max ? plat_config.win_eager_max : W.os.eager_max;
         W.eager_max = env_u64("WIN_EAGER_KB", W.eager_max, 1024);
@@ -272,14 +283,13 @@ int plat_win_init(const char **why) {
         src = env_source(src);
         W.default_source = src != PLAT_WIN_SRC_DEFAULT && supported(src) ? src : W.os.default_source;
     }
-    if (!err && ck_os_reserve(base, size, &err)) {
-        W.dirty = ck_os_table(taddr, tsize, &err);
-        W.ps = W.dirty ? ck_os_table(0, size >> 12, &err) : NULL;
-        W.hs = W.ps ? ck_os_table(0, size >> W.hshift, &err) : NULL;
+    if (!err && ck_os_reserve(base, limit - base, &err)) {
+        W.dirty = plat_win_dirty_table;
+        W.ps = ck_os_table((limit - base) >> 12, &err);
+        W.hs = W.ps ? ck_os_table((limit - base) >> W.hshift, &err) : NULL;
         // The handler last: it reads the tables. (A failure from here leaves the window reserved: the process is not
         // expected to go on without it.)
         if (W.hs && ck_os_fault_install(&err)) {
-            plat_win_dirty_table = W.dirty;
             plat_win_dirty_mask = tsize - 1;
             __atomic_store_n(&W.state, 1, __ATOMIC_RELEASE);
             unlock();
@@ -294,7 +304,8 @@ int plat_win_init(const char **why) {
 }
 
 uint64_t plat_win_base(void) { return W.state > 0 ? W.base : 0; }
-uint64_t plat_win_size(void) { return W.state > 0 ? W.size : 0; }
+uint64_t plat_win_span(void) { return W.state > 0 ? W.span : 0; }
+uint64_t plat_win_limit(void) { return W.state > 0 ? W.end : 0; }
 uint64_t plat_win_host_page(void) { return W.state > 0 ? W.hpg : 0; }
 
 // ---- state changes
@@ -427,7 +438,7 @@ int plat_win_state(uint64_t addr, int *prot, uint64_t *end) {
         if (end) *end = W.state > 0 && addr < W.base ? W.base : addr + PG;
         return PLAT_WIN_FREE;
     }
-    uint64_t i = gidx(addr), all = W.size >> 12, n = __atomic_load_n(&W.hi, __ATOMIC_ACQUIRE);
+    uint64_t i = gidx(addr), all = (W.end - W.base) >> 12, n = __atomic_load_n(&W.hi, __ATOMIC_ACQUIRE);
     if (i >= n) {   // past everything ever reserved: free to the window's end, without reading the table
         if (prot) *prot = 0;
         if (end) *end = W.end;

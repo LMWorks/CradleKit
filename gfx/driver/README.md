@@ -111,7 +111,7 @@ is the Mac counterpart. Not taken, with reasons:
 ```sh
 python3 gfx/driver/tools/radv_build.py recipe                     # the pins
 python3 gfx/driver/tools/radv_build.py fetch                      # the prebuilt archive (SHA-256 checked), region 0x80_0000_0000
-python3 gfx/driver/tools/radv_build.py fetch --region stock       # for a title whose only window is plat_win's (section 2)
+python3 gfx/driver/tools/radv_build.py fetch --region stock       # for a plat_win title (section 2)
 python3 gfx/driver/tools/radv_build.py check-tree --mesa <clone>  # the patches give the recipe's tree (index only)
 python3 gfx/driver/tools/radv_build.py build --mesa <clone>       # meson + ninja (PS5_SDK, PS5_VULKAN, CLC_BIN)
 ```
@@ -131,17 +131,19 @@ beside its 32-bit window `[8, 12 GiB)` and the SDK's platform heap `[128, 144 Gi
 
 | Layout | Reservations | Region | |
 |---|---|---|---|
-| DKB, Orbitals today | old `plat_mem` window `[0x24_0000_0000, 0x80_0000_0000)` | `0x80_0000_0000` (`--region old-window`) | run on the console |
+| DKB, Orbitals today (old interface) | old `plat_mem` window `[0x24_0000_0000, 0x80_0000_0000)` | `0x80_0000_0000` (`--region old-window`) | run on the console |
 | Grapnel | its window `[0x80_0000_0000, 0xFC_0000_0000)` (496 GiB) | `0x40_0000_0000` (`--region stock`) | run on the console |
-| CradleKit `plat_win` defaults + the old window | `[0x80_0000_0000, 0x100_0000_0000)`, dirty table below it, old window | **none fits** | |
-| CradleKit `plat_win` defaults alone | the same without the old window | **none fits**: the dirty table `[0x7f_f800_0000, 0x80_0000_0000)` is the stock region's top 128 MiB, and the window ends past `0xFC_0000_0000` | |
+| CradleKit `plat_win` (new interface, the defaults) | window `[0x80_0000_0000, 0xFC_0000_0000)` (Grapnel's), no old window | `0x40_0000_0000` (`--region stock`): right below the window | host-tested only |
+| `plat_win` + the old window | both | **none fits**: the old window overlaps the stock region | refused by `plat_win_init` |
 
-So **a runtime cannot use `plat_win`'s default PS5 window and RADV together**. The way out the arithmetic allows is
-Grapnel's layout: a 496 GiB window at `0x80_0000_0000` with its dirty table outside `[0x40_0000_0000, 0x80_0000_0000)`,
-no old window, and the stock region. That is a change to `src/ps5/ps5_window.c` (table placement, window size) to make
-before any runtime calls `plat_win_init` on the console; it is not made here. Until then the runtimes keep the old
-window and `--region old-window`. `cg_ps5_region_check(old_window)` refuses, at start, a title whose linked region
-overlaps what it reserved.
+`plat_win`'s layout is the same on every OS and set by what the PS5 allows (`platform.h`, "the guest window"): the
+window is Grapnel's, ending at the map's end (`cg_ps5_win_range` gives it for the region arithmetic). Its dirty table
+is not a range of the layout: it is an array in the title's image (`plat_win_dirty_table`, input section
+`.bss.plat_win_dirty_table`), which the title's linker script puts in `.lazybss`, so it is neither loaded nor charged to
+the flexible pool (`src/ps5/ps5_gametext.c` reserves it at start, `ps5_window.c` backs it as touched). A title uses either the old interface (old window, `--region old-window`) or the new one
+(`PLAT_WIN_CFG_PS5_NO_OLD_WINDOW` in `plat_config.win_flags`, so `ps5_mem.c` does not reserve the old window at load;
+`--region stock`), never both: `ps5_window.c` refuses with a message while the old window is reserved.
+`cg_ps5_region_check(old_window)` refuses, at start, a title whose linked region overlaps what it reserved.
 
 ## 3. The environment preset
 

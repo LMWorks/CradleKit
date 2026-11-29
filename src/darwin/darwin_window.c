@@ -55,21 +55,11 @@ int ck_os_reserve(uint64_t base, uint64_t size, const char **why) {
     return 1;
 }
 
-void *ck_os_table(uint64_t at, uint64_t size, const char **why) {
+void *ck_os_table(uint64_t size, const char **why) {
     size = (size + DARWIN_HOST_PAGE - 1) & ~(uint64_t)(DARWIN_HOST_PAGE - 1);
-    if (!at) {
-        void *p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) *why = "no address space for the window's tables";
-        return p == MAP_FAILED ? NULL : p;
-    }
-    mach_vm_address_t a = at;
-    kern_return_t kr = mach_vm_allocate(mach_task_self(), &a, size, VM_FLAGS_FIXED);
-    if (kr != KERN_SUCCESS || a != at) {
-        if (kr == KERN_SUCCESS) mach_vm_deallocate(mach_task_self(), a, size);
-        *why = "the dirty table's address range, right below the window, is taken";
-        return NULL;
-    }
-    return (void *)(uintptr_t)at;
+    void *p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) *why = "no address space for the window's tables";
+    return p == MAP_FAILED ? NULL : p;
 }
 
 int ck_os_commit(uint64_t h, uint64_t n, int prot) {

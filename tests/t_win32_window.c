@@ -68,9 +68,6 @@ static int child(const char *mode) {
         WriteFile(f, buf, sizeof buf, &k, NULL);
         HANDLE m = CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL);
         if (!m || !MapViewOfFileEx(m, FILE_MAP_READ, 0, 0, 0, (void *)(uintptr_t)(base + 2 * GB))) return 4;
-    } else if (!strcmp(mode, "table")) {
-        uint64_t t = PLAT_WIN_DIRTY_AT(base, PLAT_WIN_DEFAULT_SIZE);
-        if (!VirtualAlloc((void *)(uintptr_t)(t + MB), 64 * KB, MEM_RESERVE, PAGE_NOACCESS)) return 3;
     }
     const char *why = NULL, *why2 = NULL;
     int ok = plat_win_init(&why), ok2 = plat_win_init(&why2);
@@ -84,7 +81,7 @@ static void taken(void) {
     char out[4096];
     T_EQ_U64(plat_run_self(CHILD_ENV, "private", out, sizeof out, 20000), 0);
     T_CHECK(strstr(out, "init=0 again=0 same=1 base=0 "));
-    T_CHECK(strstr(out, "window's address range [0x8000000000, 0x10000000000) is taken: private memory"));
+    T_CHECK(strstr(out, "window's address range [0x8000000000, 0xfc00000000) is taken: private memory"));
     T_CHECK(strstr(out, "at 0x8040000000"));
     T_CHECK(strstr(out, "High-entropy ASLR is the usual cause"));
     T_CHECK(strstr(out, "it is off for this executable"));   // the tests link with the flag
@@ -96,13 +93,6 @@ static void taken(void) {
     T_CHECK(strstr(out, "High-entropy ASLR is the usual cause"));
     printf("t_win32_window: file: %s", out);
     DeleteFileA(MAP_NAME);
-
-    T_EQ_U64(plat_run_self(CHILD_ENV, "table", out, sizeof out, 20000), 0);
-    T_CHECK(strstr(out, "init=0 "));
-    T_CHECK(strstr(out, "the dirty table's address range, right below the window, [0x7ff8000000, 0x8000000000) is "
-                        "taken: private memory"));
-    T_CHECK(strstr(out, "at 0x7ff8100000"));
-    printf("t_win32_window: table: %s", out);
 }
 
 // ---- the reservation and the tables' commit charge
@@ -116,26 +106,23 @@ static void reservation(uint64_t usage0) {
     B = plat_win_base();
     uint64_t usage1 = private_usage();
     printf("t_win32_window: commit charge of plat_win_init: %lld KiB\n", (long long)(usage1 - usage0) / 1024);
-    T_CHECK(usage1 - usage0 < 2 * MB);   // 384 MiB of tables reserved, not committed
+    T_CHECK(usage1 - usage0 < 2 * MB);   // 248 MiB of tables reserved, not committed
     MEMORY_BASIC_INFORMATION q = query(B);
     T_EQ_U64(q.State, MEM_RESERVE);
     T_EQ_U64((uint64_t)(uintptr_t)q.AllocationBase, B);
     T_EQ_U64(q.Type, MEM_PRIVATE);
-    T_EQ_U64(q.RegionSize, PLAT_WIN_DEFAULT_SIZE);   // one reservation, nothing committed yet
+    T_EQ_U64(q.RegionSize, PLAT_WIN_DEFAULT_LIMIT - B);   // one reservation up to the limit, nothing committed yet
+    T_EQ_U64(query(PLAT_WIN_DEFAULT_LIMIT).State, MEM_FREE);   // [limit, base + span) is not reserved
+    // The dirty table: the image's .bss, committed at load (its commit charge is in usage0), memory where touched
     uint64_t t = (uint64_t)(uintptr_t)plat_win_dirty_table;
-    T_EQ_U64(query(t).State, MEM_RESERVE);
-    T_EQ_U64(query(t).RegionSize, PLAT_WIN_DEFAULT_SIZE >> 12);
-
-    // A mark commits 64 KiB of the table around it, and only that
+    T_EQ_U64(query(t).Type, MEM_IMAGE);
+    T_EQ_U64(query(t).State, MEM_COMMIT);
     uint64_t u = B + 400 * GB, slot = t + ((u - B) >> 12);
+    T_EQ_U64(plat_win_resident(slot & ~(PG - 1), 64 * KB), 0);
     plat_win_mark(u, 1);
-    T_EQ_U64(query(slot).State, MEM_COMMIT);
-    T_EQ_U64((uint64_t)(uintptr_t)query(slot).BaseAddress, slot & ~(64 * KB - 1));
-    T_EQ_U64(query(slot).RegionSize, 64 * KB);
-    T_EQ_U64(query(slot + 64 * KB).State, MEM_RESERVE);
-    T_EQ_U64(plat_win_resident(slot & ~(64 * KB - 1), 64 * KB), PG);   // committed, one page touched
+    T_EQ_U64(plat_win_resident(slot & ~(PG - 1), 64 * KB), PG);   // one page touched
     uint64_t usage2 = private_usage();
-    T_CHECK(usage2 - usage1 <= 64 * KB + 64 * KB);
+    T_CHECK(usage2 - usage1 <= 64 * KB);
     // A state query of an untouched part reads the core's page table: committed on the read, zero
     int prot = -1;
     T_EQ_U64(plat_win_state(B + 450 * GB, &prot, NULL), PLAT_WIN_FREE);
@@ -308,21 +295,21 @@ static volatile int nested_calls;
 static int nested_hook(const PlatWinFault *f) {
     if (f->addr < B + 14 * GB || f->addr >= B + 14 * GB + MB) return 0;
     nested_calls++;
-    plat_win_mark(B + 480 * GB + (uint64_t)nested_calls * 8 * GB, 1);
+    // A part of the core's page table nothing touched yet: its commit is a fault nested inside this one
+    uint64_t away = B + 480 * GB + (uint64_t)nested_calls * 4 * GB;
+    if (plat_win_reserve(away, PG)) plat_win_release(away, PG);
     int prot;
-    plat_win_state(B + 490 * GB + (uint64_t)nested_calls * 4 * GB, &prot, NULL);
+    plat_win_state(away, &prot, NULL);
     return plat_win_protect(f->addr & ~(PG - 1), PG, PLAT_WIN_RW);
 }
 static void nested(void) {
-    uint64_t p = B + 14 * GB, t = (uint64_t)(uintptr_t)plat_win_dirty_table;
+    uint64_t p = B + 14 * GB;
     T_CHECK(plat_win_reserve(p, MB));
     T_CHECK(plat_win_commit(p, MB, PLAT_WIN_R, 0));
     plat_win_access_hook(nested_hook);
-    T_EQ_U64(query(t + ((480 * GB + 8 * GB) >> 12)).State, MEM_RESERVE);
     at(p + 100)[0] = 7;
     T_EQ_U64(nested_calls, 1);
     T_EQ_U64(at(p + 100)[0], 7);
-    T_EQ_U64(query(t + ((480 * GB + 8 * GB) >> 12)).State, MEM_COMMIT);
     at(p + PG)[0] = 8;
     T_EQ_U64(nested_calls, 2);
     T_EQ_U64(at(p + PG)[0], 8);
@@ -373,6 +360,8 @@ int main(void) {
     char mode[16];
     if (plat_getenv(CHILD_ENV, mode, sizeof mode)) return child(mode);
     uint64_t usage0 = private_usage();
+    printf("t_win32_window: commit charge at start: %llu KiB (the image's %llu MiB dirty table included)\n",
+           (unsigned long long)(usage0 >> 10), (unsigned long long)(plat_win_dirty_table_bytes >> 20));
     reservation(usage0);
     touch_charge();
     oswatch();

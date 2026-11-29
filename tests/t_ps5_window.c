@@ -3,8 +3,11 @@
 // The guest window on the console (src/ps5/ps5_window.c under src/window.c), through platform.h: what a title runs once
 // before it relies on the window. Compiled, not linked (tools/build.py); elsewhere main returns 0 (the primitives' logic
 // runs on macOS in tests/t_ps5_window_host.c).
-// - init: the window at its default place, the dirty table right below it and claimed in the old plat_mem_* window
-//   (booked reserved there), the old window still working beside it;
+// - init: the window at its default place [0x80_0000_0000, 0xFC_0000_0000), the dirty table in the image's .lazybss
+//   (the title's linker script must put .bss.plat_win_dirty_table there) backed by a mark's fault, no old plat_mem_*
+//   window (a title uses one interface or the other: link this test with tests/test_config.c compiled with
+//   -DCRADLEKIT_TEST_WIN_FLAGS=PLAT_WIN_CFG_PS5_NO_OLD_WINDOW; without it the test checks that plat_win_init refuses
+//   and fails);
 // - commits: eager (backed at once), on first touch (the 1 MiB chunk backed by the fault), decommit reading zero;
 // - protection per 16 KiB host page, a write to a read-only page reaching the access hook;
 // - GPU pins: the unit kept through a decommit, zeroed in place;
@@ -31,7 +34,7 @@ int ps5_window_reserved(void);
 static uint64_t B;
 static volatile int hook_calls, hook_write;
 static int hook(const PlatWinFault *f) {
-    if (f->addr < B || f->addr >= B + plat_win_size()) return 0;
+    if (f->addr < B || f->addr >= plat_win_limit()) return 0;
     hook_calls++;
     hook_write = f->access == 1;
     return plat_win_protect(f->addr & ~(PG - 1), PG, PLAT_WIN_RW);   // made writable: the write runs again
@@ -52,6 +55,12 @@ int main(void) {
     STEP("init");
     const char *why = NULL;
     int up = plat_win_init(&why);
+    if (ps5_window_reserved()) {   // linked without PLAT_WIN_CFG_PS5_NO_OLD_WINDOW: refused, with the reason
+        T_CHECK(!up && why && strstr(why, "never both"));
+        T_CHECK(!"the old window is reserved: link with -DCRADLEKIT_TEST_WIN_FLAGS=PLAT_WIN_CFG_PS5_NO_OLD_WINDOW");
+        fprintf(stderr, "t_ps5_window: plat_win_init: %s\n", why ? why : "?");
+        return T_DONE();
+    }
     T_CHECK(up);
     if (!up) {
         fprintf(stderr, "t_ps5_window: plat_win_init: %s\n", why ? why : "?");
@@ -60,12 +69,14 @@ int main(void) {
     B = plat_win_base();
     T_EQ_U64(B, PLAT_WIN_DEFAULT_BASE);
     T_EQ_U64(plat_win_host_page(), 16384);
-    uint64_t dt = PLAT_WIN_DIRTY_AT(B, plat_win_size());
-    T_EQ_U64((uint64_t)(uintptr_t)plat_win_dirty_table, dt);
-    uint64_t end = 0;
-    if (ps5_window_reserved()) T_EQ_U64(plat_mem_state(dt, dt + plat_win_size() / 4096, &end), PLAT_MEM_RESERVED);
-    void *old = plat_mem_alloc(1 * MB);   // the old window's allocator still works, below the claimed table
-    T_CHECK(old && (uint64_t)(uintptr_t)old < dt);
+    T_EQ_U64(plat_win_limit(), 0xFC00000000ull);
+    // The dirty table: the image's, in .lazybss, left reserved at start and backed by a mark's fault
+    T_EQ_U64(plat_win_dirty_table_bytes, plat_win_span() >> 12);
+    plat_win_mark(B + 200 * (1ull << 30), 1);   // a part of the table backed by this mark's fault
+    T_EQ_U64(plat_win_dirty_table[((B + 200 * (1ull << 30)) >> 12) & plat_win_dirty_mask], 1);
+    plat_win_dirty_table[((B + 200 * (1ull << 30)) >> 12) & plat_win_dirty_mask] = 0;
+    void *old = plat_mem_alloc(1 * MB);   // without the old window: direct memory mapped anywhere
+    T_CHECK(old != NULL);
     if (old) memset(old, 1, MB);
 
     uint64_t r = B + 1 * (1ull << 30);

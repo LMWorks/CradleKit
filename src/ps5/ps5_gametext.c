@@ -7,7 +7,10 @@
    under gamecode/, tools/build/ps5/orbitals-ps5.ld), and the title's split script (split-gametext.py,
    split_gametext.py) takes it out of the loaded image (the bytes go to game_text.bin beside eboot.bin) and writes the
    code's size and CRC-32 into hs_gametext_stamp. .lazybss holds the zero tables the linker script names, mapped the
-   same way (empty for DKB). Here, first in .preinit_array:
+   same way (DKB: a64_dirty, a64_gpu_pages), except the guest window's dirty table (plat_win_dirty_table, input section
+   .bss.plat_win_dirty_table) when the title links one: its range is only reserved here, and ps5_window.c backs it in
+   256 KiB parts as they are first touched (a mark costs memory where it lands, not 128 MiB of direct memory at start;
+   Grapnel's whole 128 MiB table brought a save to the memory floor). Here, first in .preinit_array:
    - the region's addresses are checked free (sceKernelVirtualQuery) and reserved exactly there, never MAP_FIXED over
      something else;
    - direct memory is mapped there read-write; the code is read from the file, checked against the stamp, then made
@@ -65,6 +68,16 @@ extern char __hs_gametext_start[] __attribute__((weak)), __hs_gametext_end[] __a
     __hs_lazybss_start[] __attribute__((weak)), __hs_lazybss_end[] __attribute__((weak));
 /* (the split script writes [1] size, [2] CRC-32 of game_text.bin, [3] the region's link-time offset; [0] stays the magic) */
 __attribute__((used, aligned(8))) volatile uint64_t hs_gametext_stamp[4] = {0x5458544D41474853ULL, 0, 0, 0};   /* "SHGAMTXT" */
+/* (weak: a title of the old interface links no table, and a reference here must not pull src/window_table.c in) */
+extern uint8_t plat_win_dirty_table[] __attribute__((weak));
+extern const uint64_t plat_win_dirty_table_bytes __attribute__((weak));
+static uintptr_t lazy_table_lo, lazy_table_hi;   /* the dirty table's range, reserved only (ps5_lazy_table) */
+static int table_outside;                        /* linked, but not in .lazybss */
+
+int ps5_lazy_table(uint64_t *lo, uint64_t *hi) {
+    *lo = lazy_table_lo, *hi = lazy_table_hi;
+    return lazy_table_hi > lazy_table_lo ? 1 : table_outside ? -1 : 0;
+}
 
 static const char *app(void) { return plat_config.app_name && *plat_config.app_name ? plat_config.app_name : "cradlekit"; }
 
@@ -192,7 +205,23 @@ __attribute__((used)) void hs_gametext_map(void) {
         }
         say("the game's code mapped from %s", used);
     }
-    if (lz_len) {
+    /* the guest window's dirty table, when it is in .lazybss: reserved only, the rest of the region mapped around it */
+    const uintptr_t t0 = &plat_win_dirty_table_bytes ? (uintptr_t)plat_win_dirty_table : 0;
+    const uintptr_t t1 = t0 ? t0 + (uintptr_t)plat_win_dirty_table_bytes : 0;
+    if (t0 && !(t0 >= lz && t1 <= lz + lz_len)) table_outside = 1;
+    if (t0 && !table_outside && !(t0 % GT_PAGE) && !(t1 % GT_PAGE)) {
+        if (t0 > lz && !map_region(lz, t0 - lz, "the zero tables below the dirty table")) fail("the zero tables' range is not free");
+        void *at = (void *)t0;
+        if (!range_free(t0, t1) || sceKernelReserveVirtualRange(&at, t1 - t0, 0, 0) != 0 || at != (void *)t0)
+            fail("the dirty table's range in .lazybss could not be reserved");
+        if (lz + lz_len > t1 && !map_region(t1, lz + lz_len - t1, "the zero tables above the dirty table"))
+            fail("the zero tables' range is not free");
+        if (t0 > lz) memset((void *)lz, 0, t0 - lz);
+        if (lz + lz_len > t1) memset((void *)t1, 0, lz + lz_len - t1);
+        lazy_table_lo = t0, lazy_table_hi = t1;
+        say("the guest window's dirty table: %zu MiB at %#lx, reserved, backed as touched", (size_t)(t1 - t0) >> 20,
+            (unsigned long)t0);
+    } else if (lz_len) {
         if (!map_region(lz, lz_len, "the zero tables")) fail("the zero tables' address range is not free");
         memset((void *)lz, 0, lz_len);
     }

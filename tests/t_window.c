@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // New for CradleKit.
-// The guest window (plat_win_*) on the default window [512 GiB, 1 TiB): init, page states across host-page boundaries,
+// The guest window (plat_win_*) on the default layout (span [512 GiB, 1 TiB), usable to the limit 1008 GiB, the dirty
+// table the image's 128 MiB array): init and the layout, page states across host-page boundaries,
 // decommit reading zero, real protection reaching the access hook, commit on first touch with two chunk sizes, the
 // MARKS and PROTECT sources and their query, the dirty table's cost, the fault order up to the crash hook, GPU pins, and
 // the old plat_mem_* interface working in the same process. OS-independent: where the backend's primitives are not
-// implemented yet, plat_win_init says so and the test reports "skipped".
+// implemented yet, plat_win_init says so and the test reports "skipped". CRADLEKIT_TEST_WIN_CHILD=init runs only
+// plat_win_init and prints the layout (exit 0) or the reason (exit 3): run it in many fresh processes to check that the
+// window and the table's fixed range are always free.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,7 +28,7 @@ static volatile uint8_t *at(uint64_t a) { return (volatile uint8_t *)(uintptr_t)
 static volatile int hook_mode, hook_calls;
 static PlatWinFault hook_last;
 static int hook(const PlatWinFault *f) {
-    if (f->addr < B || f->addr >= B + plat_win_size()) return 0;
+    if (f->addr < B || f->addr >= plat_win_limit()) return 0;
     hook_calls++;
     hook_last = *f;
     return hook_mode == 1 && plat_win_protect(f->addr & ~(PG - 1), PG, PLAT_WIN_RW);
@@ -54,17 +57,39 @@ static void init(void) {
     T_CHECK(plat_win_init(&why));   // twice: still up, nothing new reserved
     B = plat_win_base(), HP = plat_win_host_page();
     T_EQ_U64(B, PLAT_WIN_DEFAULT_BASE);
-    T_EQ_U64(plat_win_size(), PLAT_WIN_DEFAULT_SIZE);
+    T_EQ_U64(plat_win_span(), PLAT_WIN_DEFAULT_SPAN);
+    T_EQ_U64(plat_win_limit(), PLAT_WIN_DEFAULT_LIMIT);
+    T_EQ_U64(plat_win_limit(), 0xFC00000000ull);   // the same on every OS: what a PS5 title is granted
     T_CHECK(HP == 4096 || HP == 16384);
-    T_EQ_U64((uint64_t)(uintptr_t)plat_win_dirty_table, PLAT_WIN_DIRTY_AT(B, plat_win_size()));
-    T_EQ_U64(plat_win_dirty_mask, (plat_win_size() >> 12) - 1);
+    // The table: the image's zero-fill array (src/window_table.c), 128 MiB for the default span, outside the window
+    T_EQ_U64(plat_win_dirty_table_bytes, PLAT_WIN_DIRTY_BYTES(plat_win_span()));
+    T_EQ_U64(plat_win_dirty_table_bytes, 128 * MB);
+    T_EQ_U64(plat_win_dirty_mask, (plat_win_span() >> 12) - 1);
+    uint64_t t = (uint64_t)(uintptr_t)plat_win_dirty_table;
+    T_CHECK(t + plat_win_dirty_table_bytes <= B || t >= plat_win_limit());
+    T_EQ_U64(t % 4096, 0);
     int prot = -1;
     uint64_t end = 0;
     T_EQ_U64(state(B, &prot, &end), PLAT_WIN_FREE);
-    T_EQ_U64(end, B + plat_win_size());   // all free
+    T_EQ_U64(end, plat_win_limit());   // all free, up to the limit
     T_EQ_U64(state(B - PG, &prot, &end), PLAT_WIN_FREE);   // outside
     T_CHECK(!plat_win_reserve(B - PG, 2 * PG));             // not inside the window
-    T_CHECK(!plat_win_reserve(B + plat_win_size() - PG, 2 * PG));
+    T_CHECK(!plat_win_reserve(plat_win_limit() - PG, 2 * PG));   // past the limit
+    T_CHECK(!plat_win_reserve(plat_win_limit(), PG));
+    T_CHECK(!plat_win_reserve(B + plat_win_span() - PG, PG));   // in the span but above the limit
+    // The last usable page is the window's
+    uint64_t last = plat_win_limit() - PG;
+    T_CHECK(plat_win_reserve(last, PG) && plat_win_commit(last, PG, PLAT_WIN_RW, PLAT_WIN_EAGER));
+    at(last)[PG - 1] = 7;
+    T_EQ_U64(at(last)[PG - 1], 7);
+    T_CHECK(plat_win_release(last, PG));
+    // A mark above the limit (lifted code does not check) still lands in the table, at its page's index
+    uint64_t gap = plat_win_limit() + 5 * PG;
+    plat_win_mark(gap, 1);
+    T_EQ_U64(plat_win_dirty_table[(gap - B) >> 12], 1);
+    plat_win_dirty_table[(gap - B) >> 12] = 0;
+    // The whole usable window is the guest's: its first and last pages are reservable (nothing of the table is in it)
+    T_CHECK(plat_win_reserve(B, PG) && plat_win_release(B, PG));
 }
 
 // Reserve, commit, protect, state across host-page boundaries
@@ -369,7 +394,7 @@ static void table_cost(void) {
         return;
     }
     T_EQ_U64(r, 0);
-    uint64_t all = plat_win_resident((uint64_t)(uintptr_t)plat_win_dirty_table, plat_win_size() >> 12);
+    uint64_t all = plat_win_resident((uint64_t)(uintptr_t)plat_win_dirty_table, plat_win_span() >> 12);
     T_CHECK(all < 2 * MB);   // 128 MiB of table, a few host pages touched by the tests above
     plat_win_mark(u, 1);
     T_EQ_U64(plat_win_resident(slice, 16 * KB), HP < 16 * KB ? HP : 16 * KB);
@@ -406,8 +431,17 @@ static int child_hook(const PlatWinFault *f) {
     fflush(stderr);
     return 0;
 }
-static int child(void) {
-    const char *why;
+static int child(const char *mode) {
+    const char *why = NULL;
+    if (!strcmp(mode, "init")) {   // the layout in a fresh process
+        if (!plat_win_init(&why)) {
+            printf("refused: %s\n", why ? why : "?");
+            return 3;
+        }
+        printf("ok window %#llx-%#llx table %#llx\n", (unsigned long long)plat_win_base(),
+               (unsigned long long)plat_win_limit(), (unsigned long long)(uintptr_t)plat_win_dirty_table);
+        return 0;
+    }
     if (!plat_win_init(&why)) return 3;
     uint64_t r = plat_win_base() + 5 * GB;
     if (!plat_win_reserve(r, MB)) return 4;
@@ -431,11 +465,16 @@ static void crash(void) {
 
 int main(void) {
     char v[16];
-    if (plat_getenv("CRADLEKIT_TEST_WIN_CHILD", v, sizeof v)) return child();
+    if (plat_getenv("CRADLEKIT_TEST_WIN_CHILD", v, sizeof v)) return child(v);
     const char *why = NULL;
-    if (!plat_win_init(&why) && why && strstr(why, "not implemented")) {
-        printf("t_window: skipped (%s)\n", why);
-        return 0;
+    if (!plat_win_init(&why)) {
+        if (why && strstr(why, "not implemented")) {
+            printf("t_window: skipped (%s)\n", why);
+            return 0;
+        }
+        fprintf(stderr, "t_window: plat_win_init: %s\n", why ? why : "?");
+        T_CHECK(!"plat_win_init");
+        return T_DONE();
     }
     plat_win_access_hook(hook);
     plat_win_resume_hook(resume);

@@ -39,16 +39,13 @@ uint64_t cg_ps5_radv_region_linked(void) {
 }
 
 int cg_ps5_region_check(int old_window) {
-    CgRange taken[4];
+    CgRange taken[5];
     int n = cg_ps5_fixed_ranges(taken, 4);
     if (old_window)
         taken[n++] = (CgRange){CG_PS5_OLD_WINDOW_BASE, CG_PS5_OLD_WINDOW_END - CG_PS5_OLD_WINDOW_BASE,
                                "the old plat_mem window"};
-    if (plat_win_base()) {
-        // The window and, right below it, its dirty table (a byte per 4 KiB page: win_size / 4096).
-        uint64_t table = plat_win_size() / PLAT_WIN_PAGE;
-        taken[n++] = (CgRange){plat_win_base() - table, plat_win_size() + table, "plat_win's window and dirty table"};
-    }
+    if (plat_win_base())   // the window [base, limit) (its dirty table is in the image's .lazybss)
+        taken[n++] = cg_ps5_win_range(plat_win_base(), plat_win_span(), plat_win_limit());
     uint64_t base = cg_ps5_radv_region_linked();
     char why[256];
     if (cg_ps5_region_fits(base, taken, n, why, sizeof why)) {

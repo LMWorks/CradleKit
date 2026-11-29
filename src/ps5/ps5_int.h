@@ -22,17 +22,20 @@ void ps5_alt_stack(void);   // a signal stack for the calling thread (the fault 
 void *ps5_stack_new(size_t size);
 void ps5_stack_free(void *p, size_t size);
 void ps5_back_for_syscall(const void *buf, size_t n);
-int ps5_window_reserved(void);   // 1 when the guest window was granted at load
+int ps5_window_reserved(void);   // 1 when the old guest window was granted at load
 int32_t ps5_window_error(void);  // the kernel's answer when it was refused
 void ps5_mem_settings(void);     // env.txt was read: the window's settings are read again
 uint64_t ps5_backed_bytes(void); // guest window memory backed now
-// The old plat_mem_* window, reserved at load; the new one (ps5_window.c, plat_win_*) must lie outside it
+// The old plat_mem_* window, reserved at load unless plat_config.win_flags has PLAT_WIN_CFG_PS5_NO_OLD_WINDOW. A title
+// uses either it or the new one (ps5_window.c, plat_win_*), never both: it overlaps RADV's stock region and the new
+// dirty table's fixed address, so ps5_window.c refuses while it is reserved.
 #define PS5_OLD_WIN_LO 0x2400000000ull
 #define PS5_OLD_WIN_HI 0x8000000000ull
 void ps5_fault_install(void);   // the process's fault handler (idempotent)
-// [at, at + n) booked reserved in the old window for a table of the new one (its dirty table lies right below it): 1
-// claimed, 0 the range is not the old window's (or the old window was refused), -1 the old window's but taken
-int ps5_mem_claim(uint64_t at, uint64_t n);
+
+// ps5_gametext.c: the guest window's dirty table in .lazybss, left reserved at start for ps5_window.c to back as touched:
+// 1 with its range, 0 when the title links none, -1 when it is linked outside .lazybss (in .bss: flexible memory)
+int ps5_lazy_table(uint64_t *lo, uint64_t *hi);
 
 // ps5_window.c: the new window's side of the fault handler and of system calls
 int ps5_win_fault(uint64_t addr, int access, uint64_t pc, uint64_t ret, uint64_t *resume);   // 1: run it again

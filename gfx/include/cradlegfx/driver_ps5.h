@@ -34,7 +34,8 @@ extern "C" {
 #define CG_PS5_RADV_WINDOW32_SIZE 0x100000000ull
 #define CG_PS5_PLATFORM_HEAP_BASE 0x2000000000ull
 #define CG_PS5_PLATFORM_HEAP_SIZE 0x400000000ull
-// CradleKit's old plat_mem_* window (src/ps5/ps5_mem.c), which DKB's and Orbitals' ports reserve at load.
+// CradleKit's old plat_mem_* window (src/ps5/ps5_mem.c), which DKB's and Orbitals' ports reserve at load. A title uses
+// it (RADV's region moved to 0x80_0000_0000) or plat_win_* (stock region), never both (platform.h).
 #define CG_PS5_OLD_WINDOW_BASE 0x2400000000ull
 #define CG_PS5_OLD_WINDOW_END 0x8000000000ull
 
@@ -50,6 +51,10 @@ int cg_ps5_fixed_ranges(CgRange *out, int max);
 // replayed address against the base as va >> 38), below CG_PS5_MAP_END, overlapping none of them; else 0 with the
 // reason in why (may be NULL).
 int cg_ps5_region_fits(uint64_t base, const CgRange *taken, int n, char *why, size_t cap);
+// What plat_win_* reserves for a window of that base, span and limit (0: plat_win_init's defaults): [base, limit),
+// [0x80_0000_0000, 0xFC_0000_0000) by default, right above the stock region [0x40_0000_0000, 0x80_0000_0000). (Its
+// dirty table is in the title's image, .lazybss: not a range of its own here.)
+CgRange cg_ps5_win_range(uint64_t base, uint64_t span, uint64_t limit);
 // The lowest granule-aligned base at or above lo where the region fits, 0 when there is none below CG_PS5_MAP_END.
 uint64_t cg_ps5_region_place(const CgRange *taken, int n, uint64_t lo);
 // The three 64-bit immediates of radv_ps5_platform.c's object that hold the base (base, -base, base - 1), as the
@@ -61,7 +66,8 @@ void cg_ps5_region_immediates(uint64_t old_base, uint64_t new_base, uint64_t old
 // the member cg_radv_region.o), CG_PS5_RADV_REGION_STOCK for an archive it did not make. PS5 only (0 elsewhere).
 uint64_t cg_ps5_radv_region_linked(void);
 // Checks at start, before vkCreateInstance, that the linked region overlaps nothing the process reserved: the fixed
-// ranges, the old window when old_window is 1, and plat_win's window once plat_win_init has made it. 1 when it fits;
+// ranges, the old window when old_window is 1, and plat_win's window once plat_win_init has made it
+// (cg_ps5_win_range). 1 when it fits;
 // 0 with an error line in the log (the runtime should stop: RADV would map device memory over guest memory).
 int cg_ps5_region_check(int old_window);
 

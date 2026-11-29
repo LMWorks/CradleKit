@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Builds build/<target>/libcradlekit.a from src/common.c, src/window.c (the guest window's core) and src/<target>/*.c,
+"""Builds build/<target>/libcradlekit.a from src/common.c, src/window.c (the guest window's core), src/window_table.c
+(its dirty table, alone in its member so that an application can define its own) and src/<target>/*.c,
 and with --tests every tests/t_*.c and tests/b_*.c into build/<target>/tests/<name>[.exe], linked against the library and
 tests/test_config.c (the test's plat_config). --run runs the t_* tests; --bench runs the b_* benchmarks (never by
 default: they take seconds and memory).
@@ -105,7 +106,8 @@ def main():
     t = dict(TARGETS[name])
     t['inc'] = ['-I', str(ROOT / 'include'), '-I', str(ROOT / 'src' / name), '-I', str(ROOT / 'src')]
     out = ROOT / 'build' / name
-    srcs = [ROOT / 'src' / 'common.c', ROOT / 'src' / 'window.c'] + sorted((ROOT / 'src' / name).glob('*.c'))
+    srcs = [ROOT / 'src' / 'common.c', ROOT / 'src' / 'window.c', ROOT / 'src' / 'window_table.c'] + \
+        sorted((ROOT / 'src' / name).glob('*.c'))
     objs = [out / 'obj' / s.relative_to(ROOT / 'src').with_suffix('.o') for s in srcs]
     compile_all(list(zip(srcs, objs)), t)
     lib = out / 'libcradlekit.a'

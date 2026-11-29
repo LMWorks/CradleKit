@@ -20,20 +20,20 @@
 //   on every host page through every later protection change: RADV grants the GPU a range by sceKernelMprotect with the
 //   GPU bits and keeps nothing else. The core never write-protects them for the PROTECT source (it reports pinned
 //   PROTECT pages written at every query instead).
-// - The tables (the core's dirty table, page and host-page tables, and the units' own table here) are reservations
+// - The tables (the core's page and host-page tables, the units' own table here, and the dirty table) are reservations
 //   backed in parts of 256 KiB at their first touch, from the fault handler (ps5_win_fault), never out of the flexible
 //   pool: Grapnel moved its 128 MiB dirty table out of .bss for that, and backing it whole stopped a save's area at the
-//   memory floor with about 0.8 GiB to go. Lifted code marks from any thread, so that path takes only the parts'
+//   memory floor with about 0.8 GiB to go. The dirty table is the image's (platform.h): the title's linker script puts
+//   it in .lazybss, ps5_gametext.c leaves its range reserved at start (ps5_lazy_table), and it is registered here as one
+//   more table; one linked in .bss (charged to the flexible pool) makes ck_os_reserve refuse. Lifted code marks from any thread, so that path takes only the parts'
 //   spinlock. The fault handler backs the parts the core will read for a window fault before it calls ck_win_fault, so
 //   no fault nests inside the core's own handling (ps5_mem.c installs the handler with SA_NODEFER, so one would be
 //   answered, but nested faults are unproven on the console).
-// - The dirty table lies right below the window (PLAT_WIN_DIRTY_AT: 0x7f_f800_0000-0x80_0000_0000 for the default
-//   window), which is the top 128 MiB of the old plat_mem_* window [0x24_0000_0000, 0x80_0000_0000), reserved by
-//   ps5_mem.c at load, inside its plat_mem_alloc area [0x7e_0000_0000, 0x80_0000_0000). ck_os_table claims the range
-//   there (ps5_mem_claim: booked reserved in the old window, so plat_mem_alloc, the stacks and memory.c's reservations
-//   never get it, and the old fault path leaves it alone since nothing of it is committed there) and maps the table's
-//   parts over the old window's reservation, as ps5_mem.c maps its units. Outside the old window (another win_base, or
-//   the old window refused) the table is reserved here.
+// - Layout (platform.h, the same on every OS): the window [0x80_0000_0000, 0xFC_0000_0000), the end of what the kernel
+//   grants a title (the last 16 GiB below 1 TiB are refused: Grapnel's probe); RADV's device-memory region at its stock
+//   [0x40_0000_0000, 0x80_0000_0000) right below it (gfx/driver/README.md section 2). The old plat_mem_* window
+//   [0x24_0000_0000, 0x80_0000_0000) overlaps the stock region: a title uses the old interface or this one, never both. With the old window reserved (the title did not set
+//   PLAT_WIN_CFG_PS5_NO_OLD_WINDOW) ck_os_reserve refuses with a message saying so.
 // Every primitive but ck_os_resident runs with the core's lock held, never twice at once: the units' table needs no
 // lock of its own. In the fault path (the core's first-touch commit and PROTECT faults): kernel calls and the tables
 // only, no malloc, no stdio, the parts' spinlock only.
@@ -76,7 +76,6 @@ typedef struct {
     uint64_t lo, size;   // the range (size a multiple of 64 KiB)
     int shift;           // window address a: its entry at lo + ((a - base) >> shift) * esize; -1 none (not per page)
     unsigned esize;
-    int claimed;         // a range of the old window's (ps5_mem_claim), not reserved here
     uint8_t part[TMAX_PARTS / 8];   // a part backed
 } Table;
 
@@ -160,14 +159,19 @@ static int32_t tpart_back(Table *t, uint64_t k) {
 
 static int tables(void) { return __atomic_load_n(&P.nt, __ATOMIC_ACQUIRE); }
 
-static Table *table_add(uint64_t lo, uint64_t size, uint64_t asked, unsigned esize, int claimed) {
+static Table *table_add(uint64_t lo, uint64_t size, uint64_t asked, unsigned esize) {
     Table *t = &P.t[P.nt];
     memset(t, 0, sizeof *t);
-    t->lo = lo, t->size = size, t->esize = esize, t->claimed = claimed, t->shift = -1;
-    // A table with one entry per 2^k bytes of the window: its entry for an address is known (the fault path backs it first)
+    t->lo = lo, t->size = size, t->esize = esize, t->shift = -1;
+    // A table with one entry per 2^k bytes of the window: its entry for an address is known (the fault path backs it
+    // first). k is the smallest that gives the window's every address an entry: the page tables have exactly one per
+    // page of the window, the dirty table one per page of the span, which reaches past the window's limit.
     uint64_t per = asked / esize;
-    if (per && !(per & (per - 1)) && !(P.size % per) && !((P.size / per) & (P.size / per - 1)))
-        t->shift = __builtin_ctzll(P.size / per);
+    if (per && P.size) {
+        int k = 0;
+        while (k < 40 && ((P.size + (1ull << k) - 1) >> k) > per) k++;
+        if (k < 40) t->shift = k;
+    }
     __atomic_store_n(&P.nt, P.nt + 1, __ATOMIC_RELEASE);
     return t;
 }
@@ -272,12 +276,25 @@ int ck_os_reserve(uint64_t base, uint64_t size, const char **why) {
         *why = "the PS5 window is reserved already";
         return 0;
     }
-    if ((base | size) % UNIT || base + size > (1ull << 40)) {
-        *why = "the PS5 window must lie below 1 TiB, where the console grants addresses, on 64 KiB boundaries";
+    if ((base | size) % UNIT || base + size > PLAT_WIN_DEFAULT_LIMIT) {
+        *why = "the PS5 window must end at or below 0xFC_0000_0000 (the console refuses a title the last 16 GiB below "
+               "1 TiB) and lie on 64 KiB boundaries";
         return 0;
     }
-    if (ps5_window_reserved() && base < PS5_OLD_WIN_HI && base + size > PS5_OLD_WIN_LO) {
-        *why = "the window overlaps the old plat_mem_* window [0x24_0000_0000, 0x80_0000_0000)";
+    if (ps5_window_reserved()) {
+        *why = "the old plat_mem_* window [0x24_0000_0000, 0x80_0000_0000) is reserved: a PS5 title uses either plat_mem_* "
+               "or plat_win_*, never both (it overlaps RADV's stock region); a plat_win_* title sets "
+               "PLAT_WIN_CFG_PS5_NO_OLD_WINDOW in plat_config.win_flags";
+        return 0;
+    }
+    uint64_t tlo = 0, thi = 0;
+    int lazy = ps5_lazy_table(&tlo, &thi);
+    if (lazy <= 0 || tlo != (uint64_t)(uintptr_t)plat_win_dirty_table ||
+        thi - tlo != ((plat_win_dirty_table_bytes + UNIT - 1) & ~(UNIT - 1))) {
+        *why = lazy < 0 ? "the dirty table is in the image's .bss, which costs the flexible pool: the title's linker "
+                          "script must put the input section .bss.plat_win_dirty_table in .lazybss"
+                        : "the dirty table was not left reserved at start (ps5_gametext.c): link the title with .lazybss "
+                          "holding .bss.plat_win_dirty_table, 64 KiB aligned";
         return 0;
     }
     P.dm_total = sceKernelGetDirectMemorySize();
@@ -312,57 +329,30 @@ int ck_os_reserve(uint64_t base, uint64_t size, const char **why) {
         return 0;
     }
     P.unit = ut;
-    table_add((uint64_t)(uintptr_t)ut, tb, size / UNIT * 4, 4, 0);
+    table_add((uint64_t)(uintptr_t)ut, tb, size / UNIT * 4, 4);
+    // The dirty table, reserved by ps5_gametext.c: backed in parts as touched, like the tables below
+    table_add(tlo, thi - tlo, plat_win_dirty_table_bytes, 1);
     fprintf(stderr, "platform: guest window %#llx-%#llx reserved in %llu pieces; units' table at %p\n",
             (unsigned long long)base, (unsigned long long)P.end, (unsigned long long)P.npieces, ut);
     return 1;
 }
 
-void *ck_os_table(uint64_t at, uint64_t size, const char **why) {
+void *ck_os_table(uint64_t size, const char **why) {
     uint64_t rs = (size + UNIT - 1) & ~(UNIT - 1);
     if (P.nt >= NTAB || !rs || rs > (uint64_t)TMAX_PARTS * TPART) {
         *why = "the PS5 window's tables: too many or too large";
         return NULL;
     }
     void *p = NULL;
-    int claimed = 0;
-    if (at) {
-        if (at % UNIT) {
-            *why = "the dirty table's address is not on a 64 KiB boundary";
-            return NULL;
-        }
-        int c = ps5_mem_claim(at, rs);
-        if (c < 0) {
-            snprintf(why_buf, sizeof why_buf,
-                     "the dirty table's range %#llx-%#llx is taken in the old plat_mem_* window (plat_mem_alloc's area "
-                     "reaches %#llx)",
-                     (unsigned long long)at, (unsigned long long)(at + rs), (unsigned long long)PS5_OLD_WIN_HI);
-            *why = why_buf;
-            return NULL;
-        }
-        if (!c) {
-            int32_t r = ps5_vrange_reserve_at((void *)(uintptr_t)at, (size_t)rs);
-            if (r) {
-                snprintf(why_buf, sizeof why_buf, "the dirty table's range %#llx-%#llx, right below the window, is taken (%#x)",
-                         (unsigned long long)at, (unsigned long long)(at + rs), (unsigned)r);
-                *why = why_buf;
-                return NULL;
-            }
-        }
-        claimed = c > 0;
-        p = (void *)(uintptr_t)at;
-    } else {
-        int32_t r = ps5_vrange_reserve((size_t)rs, NULL, UNIT, &p);
-        if (r || !p) {
-            snprintf(why_buf, sizeof why_buf, "no address space for a table of the PS5 window (%#x)", (unsigned)r);
-            *why = why_buf;
-            return NULL;
-        }
+    int32_t r = ps5_vrange_reserve((size_t)rs, NULL, UNIT, &p);
+    if (r || !p) {
+        snprintf(why_buf, sizeof why_buf, "no address space for a table of the PS5 window (%#x)", (unsigned)r);
+        *why = why_buf;
+        return NULL;
     }
-    table_add((uint64_t)(uintptr_t)p, rs, size, 1, claimed);
-    fprintf(stderr, "platform: guest window table of %llu MiB at %p (%s), backed in %llu KiB parts as touched\n",
-            (unsigned long long)(rs >> 20), p, claimed ? "claimed in the old window" : "reserved",
-            (unsigned long long)(TPART >> 10));
+    table_add((uint64_t)(uintptr_t)p, rs, size, 1);
+    fprintf(stderr, "platform: guest window table of %llu MiB at %p, backed in %llu KiB parts as touched\n",
+            (unsigned long long)(rs >> 20), p, (unsigned long long)(TPART >> 10));
     return p;
 }
 

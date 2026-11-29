@@ -48,9 +48,13 @@ typedef struct PlatConfig {
     // /app0), and where ps5_gametext.c writes boot_log.txt and looks for game_text.bin after /app0. Unused elsewhere.
     const char *ps5_data_dir;
     // The guest window (plat_win_*, below). These are build parameters, not settings: a title moves its window by
-    // relinking, never by touching the library. 0 in any of them takes the default the comment names.
-    uint64_t win_base;           // 0x80_0000_0000 (512 GiB); a multiple of win_size
-    uint64_t win_size;           // 0x80_0000_0000 (512 GiB); a power of two, 1 GiB or more
+    // relinking, never by touching the library. 0 in any of them takes the default the comment names; the defaults
+    // give every OS the same window, [0x80_0000_0000, 0xFC_0000_0000).
+    uint64_t win_base;           // 0x80_0000_0000 (512 GiB); a multiple of win_span
+    uint64_t win_span;           // 0x80_0000_0000 (512 GiB): what the dirty table covers; a power of two, 1 GiB-64 TiB
+                                 // (another span needs its own table: PLAT_WIN_DIRTY_TABLE below)
+    uint64_t win_limit;          // the usable end (absolute): win_base + win_span, capped at 0xFC_0000_0000 (1008 GiB)
+                                 // when the window starts below that; a multiple of 1 GiB in (win_base, base + span]
     int win_dirty_source;        // PLAT_WIN_SRC_*: what fills the dirty table where a range asks for the default
     uint64_t win_eager_max;      // plat_win_commit backs at once up to this size, larger ones on first touch
     uint64_t win_commit_chunk;   // what a first-touch fault commits around its address (a power of two)
@@ -279,7 +283,7 @@ static inline void *plat_casp(void *volatile *p, void *xchg, void *cmp) {
     return cmp;
 }
 
-// ---- virtual memory: ranges reserved at fixed addresses below 2^40 (the guest window is [512 GiB, 1 TiB)), their
+// ---- virtual memory: ranges reserved at fixed addresses below 2^40 (the guest window is [512 GiB, 1008 GiB)), their
 // pages committed, decommitted and protected
 // at 4 KiB granularity.
 // Note: the fault and watch hooks of both runtimes are kept side by side until one guest-window model replaces them.
@@ -407,15 +411,27 @@ void plat_ps5_window_stats(uint64_t *backed, uint64_t *peak, uint64_t *pinned, u
 
 // ---- the guest window: the unified memory model (plat_win_*; src/window.c is the OS-independent core, the backends
 // provide the primitives of src/window_os.h). The plat_mem_* group above stays until every runtime has moved over; the
-// two coexist in one process (the old one reserving outside the window).
+// two coexist in one process on macOS, Linux and Windows (the old one reserving outside the window), but NOT on the PS5:
+// there a title uses either the old interface (the old window [0x24_0000_0000, 0x80_0000_0000) reserved at load, RADV's
+// region moved to 0x80_0000_0000: DKB and Orbitals today) or this one (PLAT_WIN_CFG_PS5_NO_OLD_WINDOW, RADV's region
+// at its stock 0x40_0000_0000), never both: the old window overlaps the stock region, and plat_win_init refuses,
+// saying so, while it is reserved.
 //
-// ONE window per process, guest address == host address: [base, base + size), by default [512 GiB, 1 TiB), base and
-// size from plat_config.win_base / win_size (guest pointers above 2^39 are not yet proven safe for the games, so a title
-// may move the window down by relinking). plat_win_init reserves it once, early, and says why when it cannot: it never
-// starts the process again. Measured share of fresh processes in which 512 GiB-1 TiB was already taken: macOS 0 of
-// 600, Linux 0 of 4000, Windows 51% of 1399 with the default link and 0 of 1399 with high-entropy ASLR off, which is
-// why every Windows program using the window must link with -Wl,--disable-high-entropy-va (MSVC /HIGHENTROPYVA:NO):
-// with it on, the process's own heaps and stacks land anywhere below 6 TiB.
+// ONE window per process, guest address == host address, the same layout on every OS (set by what the PS5 allows, so
+// guest addresses, lifted code and captures are the same everywhere):
+//   span  [base, base + span): what the dirty table's index covers, a power of two that base is a multiple of; by
+//         default [512 GiB, 1 TiB) (plat_config.win_base / win_span);
+//   limit the usable end: reservations, commits and the guest layout stay in [base, limit); by default 1008 GiB
+//         (0xFC_0000_0000, plat_config.win_limit), because a PS5 title is refused the last 16 GiB below 1 TiB
+//         (Grapnel's probe). [limit, base + span) is never reserved; an address there still indexes the table.
+//   the dirty table is not in the address layout: it is a zero-fill array in the program's own image (below).
+// Guest pointers above 2^39 are not yet proven safe for the games, so a title may move the window down by relinking
+// (base and span smaller, with a table for that span). plat_win_init reserves the window once,
+// early, and says why when it cannot: it never starts the process again. Measured share of fresh processes in which
+// 512 GiB-1 TiB was already taken: macOS 0 of 600, Linux 0 of 4000, Windows 51% of 1399 with the default link and 0 of
+// 1399 with high-entropy ASLR off, which is why every Windows program using the window must link with
+// -Wl,--disable-high-entropy-va (MSVC /HIGHENTROPYVA:NO): with it on, the process's own heaps and stacks land anywhere
+// below 6 TiB.
 //
 // Pages: 4 KiB guest pages everywhere, over 4 KiB host pages (Windows, Linux x86-64) or 16 KiB ones (macOS arm64, PS5;
 // plat_win_host_page). Each guest page has a state (free, reserved, committed) and, when committed, a protection
@@ -440,8 +456,8 @@ void plat_ps5_window_stats(uint64_t *backed, uint64_t *peak, uint64_t *pinned, u
 //     (16 times fewer faults than one 64 KiB unit each). Memory comes in 64 KiB direct-memory units there, zeroed through
 //     a scratch mapping before they appear at their address, pinned units never given back.
 //
-// Write tracking: ONE dirty table, one byte per 4 KiB guest page of the window (2^27 bytes, 128 MiB of address space, for
-// the default window; it costs no memory until a part of it is touched, but on Windows it may count as commit charge),
+// Write tracking: ONE dirty table, one byte per 4 KiB guest page of the span (2^27 bytes, 128 MiB of address space, for
+// the default span; it costs no memory until a part of it is touched, but on Windows it counts as commit charge),
 // and ONE query, plat_win_written, that reports the pages written in a range since the last query and clears them. Who
 // fills the table is chosen per range (plat_win_watch) at run time:
 //   PLAT_WIN_SRC_MARKS: the application's lifted code stores into the table itself (plat_win_mark, below).
@@ -480,10 +496,14 @@ enum { PLAT_WIN_PEEK = 1 };                          // plat_win_written flags: 
 // plat_config.win_flags. LINUX_MEMFD: back the window by one memfd (offset = address - base) mapped shared, so that
 // ranges of guest memory can be exported as dma-bufs (udmabuf, Grapnel's vk_memory.cpp); plat_win_memfd returns it.
 // Linux only (also <env_prefix>WIN_MEMFD=1); plat_win_init fails with the reason when the memfd cannot be made.
-enum { PLAT_WIN_CFG_LINUX_MEMFD = 1 };
+// PS5_NO_OLD_WINDOW: the title uses this interface and not plat_mem_*: the old window is not reserved at load (its
+// plat_mem_* calls then fail, its stacks come from direct memory outside it). Without it plat_win_init fails on the PS5.
+// Ignored elsewhere.
+enum { PLAT_WIN_CFG_LINUX_MEMFD = 1, PLAT_WIN_CFG_PS5_NO_OLD_WINDOW = 2 };
 
-#define PLAT_WIN_DEFAULT_BASE 0x8000000000ull
-#define PLAT_WIN_DEFAULT_SIZE 0x8000000000ull
+#define PLAT_WIN_DEFAULT_BASE 0x8000000000ull    // 512 GiB
+#define PLAT_WIN_DEFAULT_SPAN 0x8000000000ull    // 512 GiB
+#define PLAT_WIN_DEFAULT_LIMIT 0xFC00000000ull   // 1008 GiB: the end of a PS5 title's map
 #define PLAT_WIN_PAGE 4096ull
 
 // Reserves the window, maps its tables and installs the fault handler. 1 on success (also when it already is); 0 with
@@ -491,11 +511,12 @@ enum { PLAT_WIN_CFG_LINUX_MEMFD = 1 };
 // before other libraries map memory. Thread-safe.
 int plat_win_init(const char **why);
 uint64_t plat_win_base(void);        // 0 before a successful plat_win_init
-uint64_t plat_win_size(void);
+uint64_t plat_win_span(void);        // what the dirty table covers (base + span is a power-of-two boundary)
+uint64_t plat_win_limit(void);       // the usable end: guest pages are [base, limit)
 uint64_t plat_win_host_page(void);   // 4096 or 16384
 
-// Guest pages [addr, addr + n), rounded out to 4 KiB, all inside the window; 1 on success, 0 when the range is not
-// inside the window or not in the state the call needs (nothing is changed then).
+// Guest pages [addr, addr + n), rounded out to 4 KiB, all inside the window [base, limit); 1 on success, 0 when the
+// range is not inside the window or not in the state the call needs (nothing is changed then).
 int plat_win_reserve(uint64_t addr, uint64_t n);             // free -> reserved
 int plat_win_release(uint64_t addr, uint64_t n);             // reserved or committed -> free (decommitted first)
 // Reserved or committed -> committed with prot (PLAT_WIN_R/W/X). Pages committed already keep their contents and take
@@ -516,26 +537,46 @@ int plat_win_state(uint64_t addr, int *prot, uint64_t *end);
 void plat_win_commit_policy(uint64_t eager_max, uint64_t chunk);
 
 // The dirty table. The byte of the guest page at addr is plat_win_dirty_table[(addr >> 12) & plat_win_dirty_mask], which
-// equals index (addr - base) >> 12 for every address inside the window because base is a multiple of size; an address
-// outside the window marks some page of it, never memory outside the table. The table lies right below the window at
-// PLAT_WIN_DIRTY_AT(base, size) = base - size / 4096 (0x7f_f800_0000 by default), so a lifter that knows the window's
-// base and size at build time can emit the store with constants, as cheap as a64-kit's A64_MARK. Nonzero means
-// written; plat_win_written clears it. Valid after plat_win_init (before: NULL and 0).
-#define PLAT_WIN_DIRTY_AT(base, size) ((uint64_t)(base) - ((uint64_t)(size) >> 12))
-extern uint8_t *plat_win_dirty_table;
+// equals index (addr - base) >> 12 for every address inside the span because base is a multiple of span; an address
+// outside it marks some page of it, never memory outside the table. The table is an array in the program's own image,
+// a zero-fill section that takes no room in the file and costs memory only where it is touched: lifted code reaches it
+// PC-relative (arm64 adrp + add, x86-64 rip-relative), as Grapnel's a64_dirty, with no 64-bit constant and no fixed
+// address to find free on every OS. Its section per format:
+//   ELF (Linux, PS5): .bss.plat_win_dirty_table (NOBITS). A PS5 title's linker script must put that input section in
+//     .lazybss, which the title does not load: ps5_gametext.c leaves the table's range reserved at start and the window
+//     backs it with direct memory in 256 KiB parts as they are touched; left in .bss it would cost 128 MiB of the
+//     448 MiB flexible pool, so plat_win_init refuses then.
+//   Mach-O (macOS): __DATA,__bss (zerofill).   PE (Windows): .bss (uninitialised data; committed at load: 128 MiB of
+//     commit charge, but no memory until touched).
+// The library defines it for the default span, alone in its object (src/window_table.c). An application with another
+// span defines it itself, once, in its plat_config.c: PLAT_WIN_DIRTY_TABLE(span); with span equal to plat_config's
+// win_span, and the library's object is then not linked (plat_win_init checks plat_win_dirty_table_bytes against the
+// span). Nonzero means written; plat_win_written clears it. plat_win_dirty_mask is valid after plat_win_init (before: 0).
+#define PLAT_WIN_DIRTY_BYTES(span) ((uint64_t)(span) >> 12)
+#if defined(__ELF__)
+#define PLAT_WIN_DIRTY_TABLE_ATTR __attribute__((section(".bss.plat_win_dirty_table"), aligned(65536)))
+#elif defined(__APPLE__)
+#define PLAT_WIN_DIRTY_TABLE_ATTR __attribute__((aligned(16384)))
+#else
+#define PLAT_WIN_DIRTY_TABLE_ATTR __attribute__((aligned(4096)))
+#endif
+#define PLAT_WIN_DIRTY_TABLE(span)                                                                    \
+    PLAT_WIN_DIRTY_TABLE_ATTR uint8_t plat_win_dirty_table[PLAT_WIN_DIRTY_BYTES(span)];               \
+    const uint64_t plat_win_dirty_table_bytes = PLAT_WIN_DIRTY_BYTES(span)
+extern uint8_t plat_win_dirty_table[];
+extern const uint64_t plat_win_dirty_table_bytes;
 extern uint64_t plat_win_dirty_mask;
 // Marks the pages of a store of size bytes (1 to 4096) at addr written: the first and the last byte's page, as an
 // unaligned store may cross a page. Release stores (a plain store on x86): the compiler and the CPU may not move them
 // above the data store, so a query that clears a mark has seen the data it marks. Unconditional stores: reading a mark
 // first and writing only a clear one cost Grapnel's game threads 1.1 ms a frame more (cache lines moving between cores)
-// and its code 18 MB. A build that defines PLAT_WIN_BASE_CONST and PLAT_WIN_SIZE_CONST (equal to plat_config's) gets
-// the table's address and mask as constants instead of two loads.
+// and its code 18 MB. A build that defines PLAT_WIN_SPAN_CONST (equal to plat_config's span, PLAT_WIN_DEFAULT_SPAN by
+// default) gets the mask as a constant instead of a load; the table's address is a link-time one either way.
 static inline void plat_win_mark(uint64_t addr, uint64_t size) {
-#if defined(PLAT_WIN_BASE_CONST) && defined(PLAT_WIN_SIZE_CONST)
-    uint8_t *t = (uint8_t *)(uintptr_t)PLAT_WIN_DIRTY_AT(PLAT_WIN_BASE_CONST, PLAT_WIN_SIZE_CONST);
-    const uint64_t m = ((uint64_t)(PLAT_WIN_SIZE_CONST) >> 12) - 1;
-#else
     uint8_t *t = plat_win_dirty_table;
+#if defined(PLAT_WIN_SPAN_CONST)
+    const uint64_t m = PLAT_WIN_DIRTY_BYTES(PLAT_WIN_SPAN_CONST) - 1;
+#else
     const uint64_t m = plat_win_dirty_mask;
 #endif
     __atomic_store_n(&t[(addr >> 12) & m], (uint8_t)1, __ATOMIC_RELEASE);

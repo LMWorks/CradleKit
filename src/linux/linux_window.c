@@ -244,20 +244,22 @@ int ck_os_reserve(uint64_t base, uint64_t size, const char **why) {
         }
     }
     madvise(p, size, MADV_NOHUGEPAGE);
+    // The dirty table (the image's .bss): a mark costs a host page, not the 2 MiB a transparent huge page would populate
+    // (t_window checks the table's cost)
+    uint64_t t0 = ((uint64_t)(uintptr_t)plat_win_dirty_table + hp - 1) & ~(hp - 1);
+    uint64_t t1 = ((uint64_t)(uintptr_t)plat_win_dirty_table + plat_win_dirty_table_bytes) & ~(hp - 1);
+    if (t1 > t0) madvise((void *)(uintptr_t)t0, t1 - t0, MADV_NOHUGEPAGE);
     return 1;
 }
 
-void *ck_os_table(uint64_t at, uint64_t size, const char **why) {
+void *ck_os_table(uint64_t size, const char **why) {
     size = (size + hp - 1) & ~(hp - 1);
-    void *want = (void *)(uintptr_t)at;
-    void *p = mmap(want, size, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (at ? MAP_FIXED_NOREPLACE : 0), -1, 0);
-    if (p == MAP_FAILED || (at && p != want)) {
-        if (p != MAP_FAILED) munmap(p, size);
-        *why = at ? "the dirty table's address range, right below the window, is taken" : "no address space for the window's tables";
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) {
+        *why = "no address space for the window's tables";
         return NULL;
     }
-    // A table costs a host page where it is touched, not 2 MiB (t_window checks the dirty table's cost)
+    // A table costs a host page where it is touched, not 2 MiB
     madvise(p, size, MADV_NOHUGEPAGE);
     return p;
 }

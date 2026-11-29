@@ -6,7 +6,9 @@
 // sceKernelReserveVirtualRange and ps5_vrange_* are PROT_NONE mappings, sceKernelMprotect is mprotect (its GPU bits kept
 // in a table for the checks). Both files are included with their exported names changed, so the host's own backend
 // (src/darwin, linked in) is not involved; a SIGSEGV/SIGBUS handler hands faults to ps5_win_fault as ps5_mem.c's does.
-// What it covers: the reservation and the dirty table claimed in the old window, the tables backed by faults, units
+// What it covers: the layout (the window up to 0xFC_0000_0000, the refusal while the old plat_mem_* window is reserved
+// or while the image's dirty table is outside .lazybss), the tables backed by faults (the image's dirty table, left
+// reserved by ps5_gametext.c, included; a mark above the limit too), units
 // zeroed before they are placed, eager and first-touch commits, decommit reading zero (whole units given back, partial
 // ones zeroed in place), protection per 16 KiB host page, GPU pins keeping their bits and their memory, kernel access
 // before read(), the MARKS and PROTECT sources, residency. Not the console's kernel: that is tests/t_ps5_window.c.
@@ -28,10 +30,12 @@
 
 // ---- the core's and the backend's exported names, changed (the library linked in has its own)
 #define plat_win_dirty_table t5_plat_win_dirty_table
+#define plat_win_dirty_table_bytes t5_plat_win_dirty_table_bytes
 #define plat_win_dirty_mask t5_plat_win_dirty_mask
 #define plat_win_init t5_plat_win_init
 #define plat_win_base t5_plat_win_base
-#define plat_win_size t5_plat_win_size
+#define plat_win_span t5_plat_win_span
+#define plat_win_limit t5_plat_win_limit
 #define plat_win_host_page t5_plat_win_host_page
 #define plat_win_reserve t5_plat_win_reserve
 #define plat_win_release t5_plat_win_release
@@ -172,21 +176,29 @@ static int ps5_vrange_release(void *base, size_t bytes) { return munmap(base, by
 
 // ---- the rest of the backend, stood in for
 static int env_protect = 1;
-static uint64_t claimed_at, claimed_n;
+static int old_window;   // ps5_mem.c's old window reserved (a title without PLAT_WIN_CFG_PS5_NO_OLD_WINDOW)
 const char *ps5_getenv(const char *suffix) { return !strcmp(suffix, "WIN_PROTECT") && env_protect ? "1" : NULL; }
-int ps5_window_reserved(void) { return 1; }
-// The old window holds the range below the new one: reserved already, booked here
-int ps5_mem_claim(uint64_t at, uint64_t n) {
-    if (at + n != TRACK_LO) return 0;
-    if (vm_fixed(at, n)) return -1;
-    claimed_at = at, claimed_n = n;
-    return 1;
-}
+int ps5_window_reserved(void) { return old_window; }
+// ps5_gametext.c's part: the image's dirty table (defined below) left reserved in .lazybss; lazy_state -1 stands for a
+// table linked in .bss
+static int lazy_state = 1, lazy_reserved;
+int ps5_lazy_table(uint64_t *lo, uint64_t *hi);
 static void fault_install_here(void);
 void ps5_fault_install(void) { fault_install_here(); }
 
 #include "../src/window.c"
 #include "../src/ps5/ps5_window.c"
+
+// The image's table, as a title's plat_config.c or src/window_table.c defines it (Mach-O zerofill here)
+PLAT_WIN_DIRTY_TABLE(PLAT_WIN_DEFAULT_SPAN);
+int ps5_lazy_table(uint64_t *lo, uint64_t *hi) {
+    *lo = (uint64_t)(uintptr_t)plat_win_dirty_table, *hi = *lo + plat_win_dirty_table_bytes;
+    if (lazy_state > 0 && !lazy_reserved) {   // reserved, no memory: what .preinit_array leaves
+        lazy_reserved = mmap(plat_win_dirty_table, plat_win_dirty_table_bytes, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED,
+                             -1, 0) == (void *)plat_win_dirty_table;
+    }
+    return lazy_state;
+}
 
 // ---- faults: ps5_mem.c's order, reduced to the new window; a probe that faults for good jumps back
 static sigjmp_buf probe_jb;
@@ -267,8 +279,21 @@ int main(void) {
     dm_view = mmap(NULL, FAKE_DM, PROT_READ | PROT_WRITE, MAP_SHARED, dm_fd, 0);
     T_CHECK(dm_view != MAP_FAILED);
 
-    // 1. init: the window, the dirty table claimed in the old window right below it, the tables reserved
+    // 0. refused: with the old plat_mem_* window reserved (never both on the console), and a window past 0xFC_0000_0000
     const char *why = NULL;
+    old_window = 1;
+    T_CHECK(!ck_os_reserve(PLAT_WIN_DEFAULT_BASE, 496 * GB, &why) && strstr(why, "never both") &&
+            strstr(why, "PLAT_WIN_CFG_PS5_NO_OLD_WINDOW"));
+    old_window = 0;
+    T_CHECK(!ck_os_reserve(PLAT_WIN_DEFAULT_BASE, 512 * GB, &why) && strstr(why, "0xFC_0000_0000"));
+    lazy_state = -1;   // a title whose linker script left the table in .bss
+    T_CHECK(!ck_os_reserve(PLAT_WIN_DEFAULT_BASE, 496 * GB, &why) && strstr(why, ".lazybss"));
+    lazy_state = 0;    // ... or with no .lazybss at all
+    T_CHECK(!ck_os_reserve(PLAT_WIN_DEFAULT_BASE, 496 * GB, &why) && strstr(why, ".lazybss"));
+    lazy_state = 1;
+    T_EQ_U64(P.size, 0);
+
+    // 1. init: the window [512 GiB, 1008 GiB), the tables reserved (the image's dirty table registered, not mapped)
     int up = plat_win_init(&why);
     T_CHECK(up);
     if (!up) {
@@ -278,11 +303,18 @@ int main(void) {
     B = plat_win_base();
     T_EQ_U64(B, PLAT_WIN_DEFAULT_BASE);
     T_EQ_U64(plat_win_host_page(), 16384);
-    T_EQ_U64((uint64_t)(uintptr_t)plat_win_dirty_table, PLAT_WIN_DIRTY_AT(B, plat_win_size()));
-    T_EQ_U64(claimed_at, B - plat_win_size() / 4096);
-    T_EQ_U64(claimed_n, plat_win_size() / 4096);
+    T_EQ_U64(plat_win_span(), 512 * GB);
+    T_EQ_U64(plat_win_limit(), 0xFC00000000ull);
+    T_EQ_U64(P.base, B);
+    T_EQ_U64(P.end, 0xFC00000000ull);
+    T_EQ_U64(P.npieces, 31);                      // 496 GiB in 16 GiB pieces
+    T_CHECK(lazy_reserved);
+    T_EQ_U64(plat_win_dirty_table_bytes, 128 * MB);
     T_EQ_U64(P.nt, 4);                            // units, dirty, pages, host pages
-    T_CHECK(P.t[1].claimed && P.t[1].shift == 12 && P.t[2].shift == 12 && P.t[3].shift == 14 && P.t[0].shift == 16);
+    T_EQ_U64(P.t[1].lo, (uint64_t)(uintptr_t)plat_win_dirty_table);
+    T_EQ_U64(P.t[1].size, 128 * MB);              // the span's table, though the window is 496 GiB
+    T_EQ_U64(P.t[2].size, 124 * MB);              // the page table: the window's pages only
+    T_CHECK(P.t[1].shift == 12 && P.t[2].shift == 12 && P.t[3].shift == 14 && P.t[0].shift == 16);
     T_EQ_U64(P.parts, 0);                         // nothing backed until touched
     CkOsInfo o;
     env_protect = 0;
@@ -291,7 +323,7 @@ int main(void) {
     env_protect = 1;
     ck_os_info(&o);
     T_CHECK(o.sources & CK_SRC_PROTECT);
-    T_CHECK(!ck_os_reserve(B, plat_win_size(), &why));   // once only
+    T_CHECK(!ck_os_reserve(B, plat_win_limit() - B, &why));   // once only
 
     // 2. eager commit: one unit, zeroed before it was placed (the allocation was filled with 0xa5)
     uint64_t r = B + 1 * MB;
@@ -454,10 +486,18 @@ int main(void) {
     // 12. residency: the backed units of a range
     T_EQ_U64(plat_win_resident(g0, 128 * KB), 64 * KB);
     T_EQ_U64(plat_win_resident(B + 100 * GB, 4 * GB), 0);
-    T_EQ_U64(plat_win_resident(B, plat_win_size()), P.units * 64 * KB);
+    T_EQ_U64(plat_win_resident(B, plat_win_limit() - B), P.units * 64 * KB);
 
-    // 13. a fault outside the window and its tables: not the library's
-    T_CHECK(!try_write(B + plat_win_size() + 64 * KB, 1));
+    // 13. a mark above the limit (lifted code does not check): its byte is in the table's last part, backed by the fault
+    uint64_t above = plat_win_limit() + 8 * GB, parts2 = P.parts;
+    uint8_t *mb = &plat_win_dirty_table[(above >> 12) & plat_win_dirty_mask];
+    T_CHECK(try_write((uint64_t)(uintptr_t)mb, 1));
+    T_EQ_U64(*mb, 1);
+    T_EQ_U64(P.parts, parts2 + 1);
+    *mb = 0;
+
+    // 14. a fault outside the window and its tables: not the library's
+    T_CHECK(!try_write(plat_win_limit() + 64 * KB, 1));
     char line[300];
     ps5_win_report(line, sizeof line);
     printf("%s\n", line);

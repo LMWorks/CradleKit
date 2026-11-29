@@ -25,12 +25,13 @@ after a game: environment switches are `plat_config.env_prefix` + name, module n
   there (`VirtualQuery`; the file name of a module or mapped file) and says that high-entropy ASLR is the usual cause:
   every program using the window must link with `-Wl,--disable-high-entropy-va` (in `link.txt`; MSVC
   `/HIGHENTROPYVA:NO`). With it, 300 of 300 launches of the window test on rea-msi reserved the window.
-- **Tables** (the dirty table at `PLAT_WIN_DIRTY_AT`, the core's page and host-page states: 384 MiB of address space for
-  the default window) are only reserved; the first access to 64 KiB of one, read or write, from any code (lifted code's
-  marks, the core inside the handler), commits that 64 KiB in the vectored handler. Committing them whole would cost
-  384 MiB of commit charge even untouched. `plat_win_init` itself costs no commit charge. A query of `plat_win_state`
-  whose run reaches far (a state query at a free address runs to the window's end) reads, and so commits, that much of
-  the core's page table: 124 MiB for the whole free window.
+- **Tables** (the core's page and host-page states: 248 MiB of address space for the default window) are only
+  reserved; the first access to 64 KiB of one, read or write, from any code (the core inside the handler included),
+  commits that 64 KiB in the vectored handler. Committing them whole would cost 248 MiB of commit charge even untouched.
+  The dirty table is the image's `.bss` (`platform.h`): not stored in the file, committed at load (128 MiB of commit
+  charge for the default span), memory only where touched. A query of `plat_win_state` whose run reaches far (a state
+  query at a free address runs to the window's end) reads, and so commits, that much of the core's page table: 124 MiB
+  for the whole free window.
 - **Commit**: `MEM_COMMIT`, retried 5 times 20 ms apart on `ERROR_COMMITMENT_LIMIT` while a system-managed page file
   grows; first-touch commits run in the vectored handler. **Decommit**: `MEM_DECOMMIT` (reads zero when committed
   again; `MEM_RESET` would not), then `ResetWriteWatch` of the range.

@@ -69,7 +69,7 @@
 // when the title is linked (the runtimes' link scripts: patch_radv_region.py, patch-radv-region.py). A reservation
 // inside the window is bookkeeping only: the pages' state goes from free to reserved.
 #define WIN_LO PS5_OLD_WIN_LO   // 0x24_0000_0000
-#define WIN_HI PS5_OLD_WIN_HI   // 0x80_0000_0000: the new window (ps5_window.c) starts here by default
+#define WIN_HI PS5_OLD_WIN_HI   // 0x80_0000_0000
 #define NGIB ((WIN_HI - WIN_LO) >> GIB_SHIFT)
 #define GIB_PAGES (GIB / PG)
 #define GIB_UNITS (GIB / UNIT)
@@ -128,7 +128,7 @@ static uint32_t page_hash(uint64_t a) {
 
 static struct gmeta *gm[NGIB];
 static volatile int glock[NGIB];
-static int win_state;   // 0 not tried, 1 reserved, -1 refused
+static int win_state;   // 0 not tried, 1 reserved, -1 refused, -2 not wanted (PLAT_WIN_CFG_PS5_NO_OLD_WINDOW)
 static int32_t win_error;
 static int64_t dm_total;
 static PlatMutex vm_lock = PLAT_MUTEX_INIT;
@@ -190,8 +190,14 @@ static void *dm_block(size_t size) {
 // of 16 GiB, the size the console was measured to grant at a fixed address (PS5_PayloadSDK platform/docs/PROBE.md).
 // The settings are read once env.txt is (ps5_sys.c's start calls ps5_mem_settings): DKB's port read them here, before
 // env.txt, where a title's environment is still empty.
+// A title of the new interface (plat_win_*, PLAT_WIN_CFG_PS5_NO_OLD_WINDOW) gets no old window: it would overlap RADV's
+// stock region and the new dirty table's fixed address (platform.h); plat_config is a const object, readable here.
 __attribute__((constructor(101))) static void window_reserve(void) {
     if (win_state) return;
+    if (plat_config.win_flags & PLAT_WIN_CFG_PS5_NO_OLD_WINDOW) {
+        win_state = -2;
+        return;
+    }
     dm_total = sceKernelGetDirectMemorySize();
     for (uint64_t a = WIN_LO; a < WIN_HI; a += PIECE) {
         int32_t r = ps5_vrange_reserve_at((void *)(uintptr_t)a, (size_t)PIECE);
@@ -694,15 +700,6 @@ void ps5_back_for_syscall(const void *buf, size_t n) {
 
 void plat_mem_kernel_write(const void *p, size_t n) { ps5_back_for_syscall(p, n); }
 
-// The new window's dirty table lies right below it, at the top of this window by default (ps5_window.c ck_os_table):
-// booked reserved here, so plat_mem_alloc, the stacks and memory.c's reservations never get it. Nothing of it is
-// committed here, so window_fault leaves its faults to ps5_win_fault, which backs it.
-int ps5_mem_claim(uint64_t at, uint64_t n) {
-    if (!n || at >= WIN_HI || at + n <= WIN_LO || win_state <= 0) return 0;
-    if (at < WIN_LO || n > WIN_HI - at) return -1;
-    return plat_mem_reserve(at, n, 0) ? 1 : -1;
-}
-
 // Before the GPU is given [addr, addr + n) (vk_mem_back.c, the import of a guest range as host memory): every unit of it
 // backed and marked, so no decommit gives it back and no protection change takes the GPU's access away. 1 on success;
 // 0 when a unit could not be backed (the import must then not be made). Ranges outside the window: 1.
@@ -1111,7 +1108,8 @@ const char *plat_crash_dump(void) { return NULL; }   // no minidumps off Windows
 // not fit the next time either (memory.c reexec_or_fail).
 void plat_reexec(void) {
     fprintf(stderr, "FATAL: the guest address space did not fit in the PS5 window (window %s, error %#x)\n",
-            win_state > 0 ? "reserved" : "refused", (unsigned)win_error);
+            win_state > 0 ? "reserved" : win_state == -2 ? "not used (PLAT_WIN_CFG_PS5_NO_OLD_WINDOW)" : "refused",
+            (unsigned)win_error);
     fflush(stderr);
     _exit(70);
 }

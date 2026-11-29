@@ -264,7 +264,10 @@ __attribute__((constructor(104))) static void ps5_start(void) {
     char msg[256];
     snprintf(msg, sizeof msg, "%s: started, data root %s%s, %d variables from env.txt, guest window %s (%#x)\n",
              ps5_app(), ps5_root(), ps5_readonly() ? " (read-only)" : "", n,
-             ps5_window_reserved() ? "reserved" : "REFUSED", (unsigned)ps5_window_error());
+             ps5_window_reserved()                                  ? "reserved"
+             : plat_config.win_flags & PLAT_WIN_CFG_PS5_NO_OLD_WINDOW ? "not used (plat_win_* title)"
+                                                                     : "REFUSED",
+             (unsigned)ps5_window_error());
     sceKernelDebugOutText(0, msg);
     fputs(msg, stderr);
     const char *clk = ps5_getenv("PS5_CLOCK");

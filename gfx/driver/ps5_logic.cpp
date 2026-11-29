@@ -50,6 +50,16 @@ extern "C" int cg_ps5_region_fits(uint64_t base, const CgRange *taken, int n, ch
     return 1;
 }
 
+extern "C" CgRange cg_ps5_win_range(uint64_t base, uint64_t span, uint64_t limit) {
+    if (!base) base = PLAT_WIN_DEFAULT_BASE;
+    if (!span) span = PLAT_WIN_DEFAULT_SPAN;
+    if (!limit) {   // plat_win_init's rule: base + span, capped at the default limit when the window starts below it
+        limit = base + span;
+        if (base < PLAT_WIN_DEFAULT_LIMIT && limit > PLAT_WIN_DEFAULT_LIMIT) limit = PLAT_WIN_DEFAULT_LIMIT;
+    }
+    return CgRange{base, limit - base, "plat_win's window"};
+}
+
 static uint64_t granule_up(uint64_t a) { return (a + CG_PS5_RADV_GRANULE - 1) & ~(CG_PS5_RADV_GRANULE - 1); }
 
 extern "C" uint64_t cg_ps5_region_place(const CgRange *taken, int n, uint64_t lo) {

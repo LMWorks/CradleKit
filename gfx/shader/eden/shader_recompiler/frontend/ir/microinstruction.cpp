@@ -212,6 +212,7 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case IR::Opcode::BindlessImageAtomicXor32:
     case IR::Opcode::BindlessImageAtomicExchange32:
     case IR::Opcode::BindlessImageAtomicCompareExchange32:
+    case IR::Opcode::BindlessImageAtomic64:
     case IR::Opcode::BoundImageAtomicIAdd32:
     case IR::Opcode::BoundImageAtomicSMin32:
     case IR::Opcode::BoundImageAtomicUMin32:
@@ -224,6 +225,7 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case IR::Opcode::BoundImageAtomicXor32:
     case IR::Opcode::BoundImageAtomicExchange32:
     case IR::Opcode::BoundImageAtomicCompareExchange32:
+    case IR::Opcode::BoundImageAtomic64:
     case IR::Opcode::ImageAtomicIAdd32:
     case IR::Opcode::ImageAtomicSMin32:
     case IR::Opcode::ImageAtomicUMin32:
@@ -236,6 +238,7 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case IR::Opcode::ImageAtomicXor32:
     case IR::Opcode::ImageAtomicExchange32:
     case IR::Opcode::ImageAtomicCompareExchange32:
+    case IR::Opcode::ImageAtomic64:
         return true;
     default:
         return false;

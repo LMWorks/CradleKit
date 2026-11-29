@@ -26,9 +26,13 @@ TextureType TypeOf(const Visitor& v, u32 dim) {
     }
 }
 
-IR::Value Coords(Visitor& v, u32 reg, u32 dim) {
+// The coordinates; x_shift turns .BA's x (72: a byte offset, as CUDA writes it) into the texel's
+IR::Value Coords(Visitor& v, u32 reg, u32 dim, u32 x_shift = 0) {
     IR::IREmitter& ir{v.ir};
-    const auto r = [&](u32 i) { return reg == RZ ? ir.Imm32(0u) : v.R(reg + i); };
+    const auto r = [&](u32 i) {
+        const IR::U32 c{reg == RZ ? ir.Imm32(0u) : v.R(reg + i)};
+        return i == 0 && x_shift != 0 ? IR::U32{ir.ShiftRightLogical(c, ir.Imm32(x_shift))} : c;
+    };
     const auto layer = [&](u32 i) { return ir.BitFieldExtract(r(i), ir.Imm32(0u), ir.Imm32(16u)); };
     switch (dim) {
     case 0:
@@ -77,12 +81,19 @@ void Visitor::Surfaces() {
     const u32 dim{x.Bits(61, 3)};
     IR::TextureInstInfo info{};
     info.type.Assign(TypeOf(*this, dim));
-    const IR::Value coords{Coords(*this, x.Ra(), dim)};
+    // .BA (72, the binary and atomic forms; the formatted ones' channel mask starts there): x in bytes (CUDA's surfaces;
+    // the games' programs never set it), the texel's size by the access's (bytes 0: a formatted access)
+    const auto coords_of = [&](u32 bytes) {
+        const bool byte_x{bytes != 0 && x.Bit(72)};
+        return Coords(*this, x.Ra(), dim, byte_x ? static_cast<u32>(std::countr_zero(bytes)) : 0u);
+    };
+    static constexpr u32 kSizeBytes[8]{1, 1, 2, 2, 4, 8, 16, 0};   // (SULD.D / SUST.D's sizes 73-75)
     switch (op) {
     case 0xb97: case 0x998:     // SULD.P Rd, [Ra]: the channels of the mask
     case 0xb99: case 0x99a: {   // SULD.D Rd, [Ra]: a size
         const bool formatted{op == 0xb97 || op == 0x998};
         info.image_format.Assign(formatted ? ImageFormat::Typeless : FormatOf(*this, x.Bits(73, 3)));
+        const IR::Value coords{coords_of(formatted ? 0u : kSizeBytes[x.Bits(73, 3)])};
         const IR::Value result{ir.ImageRead(handle, coords, info)};
         if (const u32 pred{x.Bits(81, 3)}; pred != PT) {   // (the fault predicate: a page not resident, as TEX's)
             SetP(pred, ir.LogicalNot(ir.GetSparseFromOp(result)));
@@ -106,6 +117,7 @@ void Visitor::Surfaces() {
     case 0xb9b: case 0x99c:     // SUST.P [Ra], Rb
     case 0xb9d: case 0x99e: {   // SUST.D [Ra], Rb
         const bool formatted{op == 0xb9b || op == 0x99c};
+        const IR::Value coords{coords_of(formatted ? 0u : kSizeBytes[x.Bits(73, 3)])};
         u32 regs{4};
         if (formatted) {
             info.image_format.Assign(ImageFormat::Typeless);
@@ -146,18 +158,49 @@ void Visitor::Surfaces() {
     case 0x59f: case 0x3a0: {   // SURED [Ra], Rb: the same with no result
         // (81-83, SUATOM's fault predicate, NAK's OpSuAtom fault: a SPIR-V image atomic has no residency result, and
         // an image a program can write atomically is resident: false)
-        if (op == 0x593 || op == 0x394) {
+        const bool returns{op == 0x593 || op == 0x394};
+        if (returns) {
             SetP(x.Bits(81, 3), ir.Imm1(false));
         }
         const u32 size{x.Bits(73, 3)};
+        const u32 operation{x.Bits(87, 4)};
+        if (size == 2 || size == 5) {
+            // .U64 (2) and .S64 (5) on 64-bit texels, the pair Rb, Rb + 1 (Rd, Rd + 1 the old texel). CUDA probes on Ada
+            // (sured.b .u64 / .s64 patched to each operation and to SUATOM): U64 has ADD, MIN, MAX, AND, OR, XOR and EXCH,
+            // S64 MIN and MAX; the rest are illegal instructions there
+            static constexpr std::array<IR::Atomic64Op, 9> kOps{
+                IR::Atomic64Op::IAdd, IR::Atomic64Op::UMin, IR::Atomic64Op::UMax, IR::Atomic64Op::IAdd,
+                IR::Atomic64Op::IAdd, IR::Atomic64Op::And,  IR::Atomic64Op::Or,   IR::Atomic64Op::Xor,
+                IR::Atomic64Op::Exchange};
+            const bool legal{size == 2 ? (operation <= 8 && operation != 3 && operation != 4 && (returns || operation != 8))
+                                       : (operation == 1 || operation == 2)};
+            if (!legal) {
+                Fail("64-bit surface atomic operation");
+            }
+            IR::Atomic64Op o{kOps[operation]};
+            if (size == 5) {
+                o = operation == 1 ? IR::Atomic64Op::SMin : IR::Atomic64Op::SMax;
+            }
+            info.image_format.Assign(ImageFormat::Typeless);   // (R64_UINT: the texture pass knows it by the opcode)
+            const u32 rb{x.Rb()};
+            const IR::U64 value{ir.PackUint2x32(ir.CompositeConstruct(R(rb), rb == RZ ? ir.Imm32(0u) : R(rb + 1)))};
+            const IR::U64 old{ir.ImageAtomic64(handle, coords_of(8), value, ir.Imm64(u64{0}), o, info)};
+            if (returns && x.Rd() != RZ) {
+                const IR::Value pair{ir.UnpackUint2x32(old)};
+                SetR(x.Rd(), IR::U32{ir.CompositeExtract(pair, 0)});
+                SetR(x.Rd() + 1, IR::U32{ir.CompositeExtract(pair, 1)});
+            }
+            return;
+        }
         if (size != 0 && size != 1) {
             Fail("surface atomic size");
         }
         info.image_format.Assign(ImageFormat::R32_UINT);
+        const IR::Value coords{coords_of(4)};
         const bool is_signed{size == 1};
         const IR::U32 value{R(x.Rb())};
         IR::Value result;
-        switch (x.Bits(87, 4)) {
+        switch (operation) {
         case 0: result = ir.ImageAtomicIAdd(handle, coords, value, info); break;
         case 1: result = ir.ImageAtomicIMin(handle, coords, value, is_signed, info); break;
         case 2: result = ir.ImageAtomicIMax(handle, coords, value, is_signed, info); break;
@@ -169,21 +212,36 @@ void Visitor::Surfaces() {
         case 8: result = ir.ImageAtomicExchange(handle, coords, value, info); break;
         default: Fail("surface atomic operation");
         }
-        if (op == 0x593 || op == 0x394) {
+        if (returns) {
             SetR(x.Rd(), IR::U32{result});
         }
         return;
     }
     case 0x595: case 0x396: {   // SUATOM.CAS Rd, [Ra], Rb: Rb the expected word, Rb + 1 the new one (NAK's OpSuAtom with
-                                // a packed comparison: NIR's image_atomic_swap sources in that order); 32 bits
+                                // a packed comparison: NIR's image_atomic_swap sources in that order); .64 (size 2):
+                                // the pairs Rb, Rb + 1 and Rb + 2, Rb + 3, Rd's pair the old texel (CUDA probes on Ada)
         SetP(x.Bits(81, 3), ir.Imm1(false));   // (the fault predicate, as SUATOM's)
+        const u32 data{x.Rb()};
+        if (x.Bits(73, 3) == 2) {
+            info.image_format.Assign(ImageFormat::Typeless);   // (R64_UINT: the texture pass knows it by the opcode)
+            const auto pair = [&](u32 k) {
+                return IR::U64{ir.PackUint2x32(ir.CompositeConstruct(data == RZ ? ir.Imm32(0u) : R(data + k),
+                                                                     data == RZ ? ir.Imm32(0u) : R(data + k + 1)))};
+            };
+            const IR::U64 old{ir.ImageAtomic64(handle, coords_of(8), pair(2), pair(0), IR::Atomic64Op::CompareExchange, info)};
+            if (x.Rd() != RZ) {
+                const IR::Value p{ir.UnpackUint2x32(old)};
+                SetR(x.Rd(), IR::U32{ir.CompositeExtract(p, 0)});
+                SetR(x.Rd() + 1, IR::U32{ir.CompositeExtract(p, 1)});
+            }
+            return;
+        }
         if (x.Bits(73, 3) > 1) {
             Fail("surface compare-and-swap size");
         }
         info.image_format.Assign(ImageFormat::R32_UINT);
-        const u32 data{x.Rb()};
         const IR::U32 expected{R(data)}, desired{data == RZ ? ir.Imm32(0u) : R(data + 1)};
-        SetR(x.Rd(), IR::U32{ir.ImageAtomicCompareExchange(handle, coords, expected, desired, info)});
+        SetR(x.Rd(), IR::U32{ir.ImageAtomicCompareExchange(handle, coords_of(4), expected, desired, info)});
         return;
     }
     default:

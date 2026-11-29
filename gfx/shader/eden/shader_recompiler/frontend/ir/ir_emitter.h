@@ -16,6 +16,7 @@
 
 namespace Shader::IR {
 
+
 class IREmitter {
 public:
     explicit IREmitter(Block& block_) : block{&block_}, insertion_point{block->end()} {}
@@ -86,6 +87,8 @@ public:
     [[nodiscard]] F32 GetAttributeAtOffset(IR::Attribute attribute, const Value& offset);
     // (cradlekit) a tessellation control program's own output of a vertex (ALD.O)
     [[nodiscard]] F32 GetOutputAttribute(IR::Attribute attribute, const U32& vertex);
+    // (cradlekit) a fragment program's generic as vertex 0, 1 or 2 of its triangle wrote it (LDTRAM)
+    [[nodiscard]] F32 GetPerVertexAttribute(IR::Attribute attribute, u32 vertex);
     [[nodiscard]] U32 GetAttributeU32(IR::Attribute attribute);
     [[nodiscard]] U32 GetAttributeU32(IR::Attribute attribute, const U32& vertex);
     void SetAttribute(IR::Attribute attribute, const F32& value, const U32& vertex);
@@ -285,6 +288,11 @@ public:
     [[nodiscard]] U32 SharedAtomicOr(const U32& pointer_offset, const U32& value);
     [[nodiscard]] U32 SharedAtomicXor(const U32& pointer_offset, const U32& value);
     [[nodiscard]] U32U64 SharedAtomicExchange(const U32& pointer_offset, const U32U64& value);
+    // (cradlekit) ATOMS .64: comparator only for CompareExchange
+    [[nodiscard]] U64 SharedAtomic64(const U32& pointer_offset, const U64& value, const U64& comparator, Atomic64Op op);
+    // (cradlekit) SUATOM / SURED .64
+    [[nodiscard]] U64 ImageAtomic64(const Value& handle, const Value& coords, const U64& value, const U64& comparator,
+                                    Atomic64Op op, TextureInstInfo info);
     [[nodiscard]] U32 SharedAtomicCompareExchange(const U32& pointer_offset, const U32& comparator, const U32& value);   // (cradlekit)
 
     [[nodiscard]] U32U64 GlobalAtomicIAdd(const U64& pointer_offset, const U32U64& value);

@@ -11,6 +11,9 @@
 #include "shader_recompiler/shader_info.h"
 
 namespace Shader::IR {
+// (cradlekit) The operation of SharedAtomic64 / ImageAtomic64 (their last argument)
+enum class Atomic64Op : u32 { IAdd, SMin, UMin, SMax, UMax, And, Or, Xor, Exchange, CompareExchange };
+
 
 enum class FmzMode : u8 {
     DontCare, // Not specified for this instruction

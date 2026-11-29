@@ -61,6 +61,12 @@ Id EmitGetCbufF32(EmitContext& ctx, const IR::Value& binding, const IR::Value& o
 Id EmitGetCbufU32x2(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset);
 Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, Id vertex);
 Id EmitGetOutputAttribute(EmitContext& ctx, IR::Attribute attr, Id vertex);
+Id EmitGetPerVertexAttribute(EmitContext& ctx, IR::Attribute attr, const IR::Value& vertex);
+Id EmitSharedAtomic64(EmitContext& ctx, Id offset, Id value, Id comparator, const IR::Value& op);
+Id EmitBindlessImageAtomic64(EmitContext&);
+Id EmitBoundImageAtomic64(EmitContext&);
+Id EmitImageAtomic64(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords, Id value, Id comparator,
+                     const IR::Value& op);
 Id EmitGetAttributeAtOffset(EmitContext& ctx, IR::Attribute attr, Id offset);
 Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, Id vertex);
 void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, Id value, Id vertex);

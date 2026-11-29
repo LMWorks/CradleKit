@@ -504,6 +504,18 @@ Id EmitGetOutputAttribute(EmitContext& ctx, IR::Attribute attr, Id vertex) {
     return ctx.Const(0.0f);
 }
 
+// (cradlekit) LDTRAM: a generic's word as vertex 0, 1 or 2 of the triangle wrote it (the PerVertexKHR input)
+Id EmitGetPerVertexAttribute(EmitContext& ctx, IR::Attribute attr, const IR::Value& vertex) {
+    const u32 index{IR::GenericAttributeIndex(attr)};
+    const Id var{ctx.input_per_vertex.at(index)};
+    if (!Sirit::ValidId(var)) {
+        throw LogicError("Per-vertex generic {} not defined", index);
+    }
+    const Id pointer{ctx.OpAccessChain(ctx.input_f32, var, ctx.Const(vertex.U32()),
+                                       ctx.Const(static_cast<u32>(attr) % 4))};
+    return ctx.OpLoad(ctx.F32[1], pointer);
+}
+
 Id EmitGetAttributeIndexed(EmitContext& ctx, Id offset, Id vertex) {
     switch (ctx.stage) {
     case Stage::TessellationControl:

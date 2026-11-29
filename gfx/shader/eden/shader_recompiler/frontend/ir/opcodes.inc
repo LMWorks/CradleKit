@@ -49,6 +49,7 @@ OPCODE(GetCbufU32x2,                                        U32x2,          U32,
 OPCODE(GetAttribute,                                        F32,            Attribute,      U32,                                                            )
 OPCODE(GetAttributeAtOffset,                                F32,            Attribute,      F32x2,                                                          )   // (cradlekit)
 OPCODE(GetOutputAttribute,                                  F32,            Attribute,      U32,                                                            )   // (cradlekit)
+OPCODE(GetPerVertexAttribute,                               F32,            Attribute,      U32,                                                            )   // (cradlekit) LDTRAM: a generic of the triangle's vertex (an immediate 0-2)
 OPCODE(GetAttributeU32,                                     U32,            Attribute,      U32,                                                            )
 OPCODE(SetAttribute,                                        Void,           Attribute,      F32,            U32,                                            )
 OPCODE(GetAttributeIndexed,                                 F32,            U32,            U32,                                                            )
@@ -361,6 +362,7 @@ OPCODE(SharedAtomicAnd32,                                   U32,            U32,
 OPCODE(SharedAtomicOr32,                                    U32,            U32,            U32,                                                            )
 OPCODE(SharedAtomicXor32,                                   U32,            U32,            U32,                                                            )
 OPCODE(SharedAtomicExchange32,                              U32,            U32,            U32,                                                            )
+OPCODE(SharedAtomic64,                                      U64,            U32,            U64,            U64,            U32,                    ) // (cradlekit) ATOMS .64: offset, value, comparator, the operation
 OPCODE(SharedAtomicExchange64,                              U64,            U32,            U64,                                                            )
 OPCODE(SharedAtomicExchange32x2,                            U32x2,          U32,            U32x2,                                                          )
 OPCODE(SharedAtomicCompareExchange32,                       U32,            U32,            U32,            U32,                                            ) // (cradlekit) ATOMS.CAS
@@ -562,6 +564,7 @@ OPCODE(BindlessImageAtomicAnd32,                            U32,            U32,
 OPCODE(BindlessImageAtomicOr32,                             U32,            U32,            Opaque,            U32,                                         )
 OPCODE(BindlessImageAtomicXor32,                            U32,            U32,            Opaque,            U32,                                         )
 OPCODE(BindlessImageAtomicExchange32,                       U32,            U32,            Opaque,            U32,                                         )
+OPCODE(BindlessImageAtomic64,                               U64,            U32,            Opaque,         U64,            U64,            U32,    ) // (cradlekit) SUATOM .64: value, comparator, the operation (IR::ImageAtomic64Op)
 OPCODE(BindlessImageAtomicCompareExchange32,                U32,            U32,            Opaque,         U32,            U32,            ) // (cradlekit) SUATOM.CAS
 
 OPCODE(BoundImageAtomicIAdd32,                              U32,            U32,            Opaque,            U32,                                         )
@@ -575,6 +578,7 @@ OPCODE(BoundImageAtomicAnd32,                               U32,            U32,
 OPCODE(BoundImageAtomicOr32,                                U32,            U32,            Opaque,            U32,                                         )
 OPCODE(BoundImageAtomicXor32,                               U32,            U32,            Opaque,            U32,                                         )
 OPCODE(BoundImageAtomicExchange32,                          U32,            U32,            Opaque,            U32,                                         )
+OPCODE(BoundImageAtomic64,                                  U64,            U32,            Opaque,         U64,            U64,            U32,    ) // (cradlekit)
 OPCODE(BoundImageAtomicCompareExchange32,                   U32,            U32,            Opaque,         U32,            U32,            ) // (cradlekit) SUATOM.CAS
 
 OPCODE(ImageAtomicIAdd32,                                   U32,            Opaque,            Opaque,            U32,                                      )
@@ -588,6 +592,7 @@ OPCODE(ImageAtomicAnd32,                                    U32,            Opaq
 OPCODE(ImageAtomicOr32,                                     U32,            Opaque,            Opaque,            U32,                                      )
 OPCODE(ImageAtomicXor32,                                    U32,            Opaque,            Opaque,            U32,                                      )
 OPCODE(ImageAtomicExchange32,                               U32,            Opaque,            Opaque,            U32,                                      )
+OPCODE(ImageAtomic64,                                       U64,            Opaque,         Opaque,         U64,            U64,            U32,    ) // (cradlekit)
 OPCODE(ImageAtomicCompareExchange32,                        U32,            Opaque,         Opaque,         U32,            U32,            ) // (cradlekit) SUATOM.CAS
 
 // Warp operations

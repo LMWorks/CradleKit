@@ -8,6 +8,7 @@
 #include "shader_recompiler/frontend/ir/modifiers.h"
 
 #include "shader_recompiler/backend/spirv/emit_spirv_cas_loop.h"
+#include "shader_recompiler/frontend/ir/modifiers.h"
 
 namespace Shader::Backend::SPIRV {
 namespace {
@@ -155,6 +156,47 @@ Id EmitImageAtomicCompareExchange32(EmitContext& ctx, IR::Inst* inst, const IR::
     }
     const auto [scope, semantics]{AtomicArgs(ctx)};
     return ctx.OpAtomicCompareExchange(ctx.U32[1], pointer, scope, semantics, semantics, value, comparator);
+}
+
+Id EmitBindlessImageAtomic64(EmitContext&) {
+    throw LogicError("Unreachable instruction");
+}
+
+Id EmitBoundImageAtomic64(EmitContext&) {
+    throw LogicError("Unreachable instruction");
+}
+
+// (cradlekit) SUATOM / SURED .64: on an R64ui image (SPV_EXT_shader_image_int64, CgShaderHost.image_int64_atomics);
+// refused without it
+Id EmitImageAtomic64(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords, Id value, Id comparator,
+                     const IR::Value& op) {
+    if (!ctx.profile.support_image_int64_atomics) {
+        throw NotImplementedException("64-bit image atomics: the host has no shaderImageInt64Atomics "
+                                      "(CgShaderHost.image_int64_atomics)");
+    }
+    const auto info{inst->Flags<IR::TextureInstInfo>()};
+    bool non_uniform{};
+    const Id image{Image(ctx, info, index, non_uniform)};
+    const Id pointer{ctx.OpImageTexelPointer(ctx.TypePointer(spv::StorageClass::Image, ctx.U64), image, coords,
+                                             ctx.Const(0U))};
+    if (non_uniform) {
+        DecorateNonUniform(ctx, pointer);
+    }
+    const auto [scope, semantics]{AtomicArgs(ctx)};
+    switch (static_cast<IR::Atomic64Op>(op.U32())) {
+    case IR::Atomic64Op::IAdd: return ctx.OpAtomicIAdd(ctx.U64, pointer, scope, semantics, value);
+    case IR::Atomic64Op::SMin: return ctx.OpAtomicSMin(ctx.U64, pointer, scope, semantics, value);
+    case IR::Atomic64Op::UMin: return ctx.OpAtomicUMin(ctx.U64, pointer, scope, semantics, value);
+    case IR::Atomic64Op::SMax: return ctx.OpAtomicSMax(ctx.U64, pointer, scope, semantics, value);
+    case IR::Atomic64Op::UMax: return ctx.OpAtomicUMax(ctx.U64, pointer, scope, semantics, value);
+    case IR::Atomic64Op::And: return ctx.OpAtomicAnd(ctx.U64, pointer, scope, semantics, value);
+    case IR::Atomic64Op::Or: return ctx.OpAtomicOr(ctx.U64, pointer, scope, semantics, value);
+    case IR::Atomic64Op::Xor: return ctx.OpAtomicXor(ctx.U64, pointer, scope, semantics, value);
+    case IR::Atomic64Op::Exchange: return ctx.OpAtomicExchange(ctx.U64, pointer, scope, semantics, value);
+    case IR::Atomic64Op::CompareExchange:
+        return ctx.OpAtomicCompareExchange(ctx.U64, pointer, scope, semantics, semantics, value, comparator);
+    }
+    throw LogicError("Invalid 64-bit atomic operation");
 }
 
 Id EmitBindlessImageAtomicCompareExchange32(EmitContext&) {

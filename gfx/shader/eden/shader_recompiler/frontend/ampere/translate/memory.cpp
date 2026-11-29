@@ -265,7 +265,28 @@ void Visitor::Memory() {
             }
             return;
         }
-        if (x.Bits(73, 3) > 1) {   // (the other 64-bit shared atomics: the IR has only the exchange)
+        if (op == 0x38d && x.Bits(73, 3) == 2) {
+            // ATOMS.CAS.64 Rd, [a], Rb (the expected pair), Rc (the new pair): the old pair, or with .CAST (87) 1 / 0 as
+            // a pair (.SPIN, 88, as .CAST). CUDA probes on Ada: ptxas writes every 64-bit shared atomic as a loop of
+            // these; ATOMS.ADD / MIN / MAX / AND / OR / XOR .64 are illegal instructions there (refused below)
+            const auto pair = [&](u32 r) {
+                return IR::U64{ir.PackUint2x32(ir.CompositeConstruct(r == RZ ? ir.Imm32(0u) : R(r), r == RZ ? ir.Imm32(0u) : R(r + 1)))};
+            };
+            const IR::U64 expected{pair(x.Rb())};
+            const IR::U64 old{ir.SharedAtomic64(offset, pair(x.Rc()), expected, IR::Atomic64Op::CompareExchange)};
+            if (x.Rd() != RZ) {
+                if (x.Bit(87)) {
+                    SetR(x.Rd(), IR::U32{ir.Select(ir.IEqual(old, expected), ir.Imm32(1u), ir.Imm32(0u))});
+                    SetR(x.Rd() + 1, ir.Imm32(0u));
+                } else {
+                    const IR::Value p{ir.UnpackUint2x32(old)};
+                    SetR(x.Rd(), IR::U32{ir.CompositeExtract(p, 0)});
+                    SetR(x.Rd() + 1, IR::U32{ir.CompositeExtract(p, 1)});
+                }
+            }
+            return;
+        }
+        if (x.Bits(73, 3) > 1) {   // (the other 64-bit shared atomics: illegal instructions on Ada, as above)
             Fail("ATOMS size");
         }
         if (op == 0x38d) {

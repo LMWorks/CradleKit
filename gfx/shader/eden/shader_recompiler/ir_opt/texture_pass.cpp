@@ -230,6 +230,9 @@ IR::Opcode IndexedInstruction(const IR::Inst& inst) {
     case IR::Opcode::BoundImageAtomicCompareExchange32:   // (cradlekit)
     case IR::Opcode::BindlessImageAtomicCompareExchange32:
         return IR::Opcode::ImageAtomicCompareExchange32;
+    case IR::Opcode::BoundImageAtomic64:   // (cradlekit)
+    case IR::Opcode::BindlessImageAtomic64:
+        return IR::Opcode::ImageAtomic64;
     default:
         return IR::Opcode::Void;
     }
@@ -250,6 +253,7 @@ bool IsStorageImageOpcode(IR::Opcode opcode) {
     case IR::Opcode::ImageAtomicXor32:
     case IR::Opcode::ImageAtomicExchange32:
     case IR::Opcode::ImageAtomicCompareExchange32:
+    case IR::Opcode::ImageAtomic64:
     case IR::Opcode::ImageWrite:
         return true;
     default:
@@ -305,6 +309,7 @@ bool IsBindless(const IR::Inst& inst) {
     case IR::Opcode::BindlessImageAtomicXor32:
     case IR::Opcode::BindlessImageAtomicExchange32:
     case IR::Opcode::BindlessImageAtomicCompareExchange32:
+    case IR::Opcode::BindlessImageAtomic64:
         return true;
     case IR::Opcode::BoundImageSampleImplicitLod:
     case IR::Opcode::BoundImageSampleExplicitLod:
@@ -331,6 +336,7 @@ bool IsBindless(const IR::Inst& inst) {
     case IR::Opcode::BoundImageAtomicXor32:
     case IR::Opcode::BoundImageAtomicExchange32:
     case IR::Opcode::BoundImageAtomicCompareExchange32:
+    case IR::Opcode::BoundImageAtomic64:
         return false;
     default:
         throw InvalidArgument("Invalid opcode {}", inst.GetOpcode());
@@ -1720,13 +1726,18 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         case IR::Opcode::ImageAtomicXor32:
         case IR::Opcode::ImageAtomicExchange32:
         case IR::Opcode::ImageAtomicCompareExchange32:
+        case IR::Opcode::ImageAtomic64:
         case IR::Opcode::ImageWrite: {
             if (cbuf.has_secondary) {
                 throw NotImplementedException("Unexpected separate sampler");
             }
             const bool is_written{inst->GetOpcode() != IR::Opcode::ImageRead};
             const bool is_read{inst->GetOpcode() != IR::Opcode::ImageWrite};
-            const bool is_integer{flags.image_format == ImageFormat::R8_UINT ||
+            // (cradlekit) a 64-bit atomic's image is R64_UINT, which TextureInstInfo's three bits of format cannot hold:
+            // the opcode says it
+            const ImageFormat image_format{inst->GetOpcode() == IR::Opcode::ImageAtomic64 ? ImageFormat::R64_UINT
+                                                                                           : flags.image_format.Value()};
+            const bool is_integer{image_format == ImageFormat::R64_UINT || flags.image_format == ImageFormat::R8_UINT ||
                                   flags.image_format == ImageFormat::R16_UINT ||
                                   flags.image_format == ImageFormat::R32_UINT ||
                                   flags.image_format == ImageFormat::R32G32_UINT ||
@@ -1734,7 +1745,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                                   is_texture_pixel_format_integer(cbuf)};
             if (flags.type == TextureType::Buffer) {
                 index = descriptors.Add(ImageBufferDescriptor{
-                    .format = flags.image_format,
+                    .format = image_format,
                     .is_written = is_written,
                     .is_read = is_read,
                     .is_integer = is_integer,
@@ -1747,7 +1758,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
             } else {
                 index = descriptors.Add(ImageDescriptor{
                     .type = flags.type,
-                    .format = flags.image_format,
+                    .format = image_format,
                     .is_written = is_written,
                     .is_read = is_read,
                     .is_integer = is_integer,

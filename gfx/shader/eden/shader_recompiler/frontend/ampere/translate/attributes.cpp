@@ -212,6 +212,23 @@ void Visitor::Attributes() {
         }
         return;
     }
+    case 0x3ad: {   // LDTRAM Rd, a[URa + addr]: a generic's word as the triangle's vertices hold it, not interpolated; addr
+                    // 64-71 in words, URa at 24-29; .AB (72 clear) Rd vertex 0's and Rd + 1 vertex 1's, .C (72) Rd
+                    // vertex 2's (nvdisasm's fields; nxnative's Ryujinx ALdTram and NAK's OpLdTram read it so): the
+                    // PerVertexKHR input of VK_KHR_fragment_shader_barycentric (refused without it)
+        const IR::Attribute attribute{static_cast<IR::Attribute>(x.Bits(64, 8))};
+        if (env.ShaderStage() != Stage::Fragment || x.Bits(24, 6) != URZ || !IR::IsGeneric(attribute)) {
+            Fail("LDTRAM of an indexed or non-generic attribute");
+        }
+        const bool vertex_c{x.Bit(72)};
+        for (u32 i = 0; i < (vertex_c ? 1u : 2u); ++i) {
+            if (x.Rd() + i >= RZ) {
+                break;
+            }
+            SetRF(x.Rd() + i, ir.GetPerVertexAttribute(attribute, vertex_c ? 2u : i));
+        }
+        return;
+    }
     case 0x34e:   // LEPC Rd: the instruction's own address (only a geometry stage's exit stub setup reads it)
         SetR(x.Rd(), ir.Imm32(pc));
         if (x.Rd() != RZ) SetR(x.Rd() + 1, ir.Imm32(0u));

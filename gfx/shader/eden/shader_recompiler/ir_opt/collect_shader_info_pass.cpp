@@ -358,6 +358,7 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::ConvertF32U64:
     case IR::Opcode::ConvertF64U64:
     case IR::Opcode::SharedAtomicExchange64:
+    case IR::Opcode::SharedAtomic64:   // (cradlekit)
     case IR::Opcode::GlobalAtomicIAdd64:
     case IR::Opcode::GlobalAtomicSMin64:
     case IR::Opcode::GlobalAtomicUMin64:
@@ -466,6 +467,9 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::GetAttribute:
     case IR::Opcode::GetAttributeU32:
         info.loads.mask[static_cast<size_t>(inst.Arg(0).Attribute())] = true;
+        break;
+    case IR::Opcode::GetPerVertexAttribute:   // (cradlekit: its own inputs, not the interpolated ones)
+        info.loads_per_vertex.set(IR::GenericAttributeIndex(inst.Arg(0).Attribute()));
         break;
     case IR::Opcode::GetAttributeAtOffset:   // (cradlekit)
         info.loads.mask[static_cast<size_t>(inst.Arg(0).Attribute())] = true;
@@ -710,7 +714,14 @@ void VisitUsages(Info& info, IR::Inst& inst) {
         info.uses_shared_decrement = true;
         break;
     case IR::Opcode::SharedAtomicExchange64:
+    case IR::Opcode::SharedAtomic64:   // (cradlekit: both atomic with the explicit layout)
         info.uses_int64_bit_atomics = true;
+        info.uses_shared_int64_atomics = true;
+        break;
+    case IR::Opcode::ImageAtomic64:   // (cradlekit)
+        info.uses_int64 = true;
+        info.uses_int64_bit_atomics = true;
+        info.uses_image_int64_atomics = true;
         break;
     case IR::Opcode::GlobalAtomicInc32:
     case IR::Opcode::StorageAtomicInc32:

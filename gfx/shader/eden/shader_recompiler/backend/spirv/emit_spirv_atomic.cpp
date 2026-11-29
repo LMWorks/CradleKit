@@ -11,6 +11,7 @@
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 
 #include "shader_recompiler/backend/spirv/emit_spirv_cas_loop.h"
+#include "shader_recompiler/frontend/ir/modifiers.h"
 
 namespace Shader::Backend::SPIRV {
 namespace {
@@ -183,6 +184,34 @@ Id EmitSharedAtomicExchange64(EmitContext& ctx, Id offset, Id value) {
     ctx.OpStore(pointer_1, ctx.OpCompositeExtract(ctx.U32[1], new_vector, 0U));
     ctx.OpStore(pointer_2, ctx.OpCompositeExtract(ctx.U32[1], new_vector, 1U));
     return ctx.OpBitcast(ctx.U64, ctx.OpCompositeConstruct(ctx.U32[2], value_1, value_2));
+}
+
+// (cradlekit) ATOMS .64: atomic on the 64-bit view of shared memory (an explicit layout and shaderSharedInt64Atomics,
+// CgShaderHost.shared_int64_atomics); refused without them
+Id EmitSharedAtomic64(EmitContext& ctx, Id offset, Id value, Id comparator, const IR::Value& op) {
+    if (!ctx.profile.support_shared_int64_atomics || !ctx.uses_explicit_workgroup_layout ||
+        !Sirit::ValidId(ctx.shared_memory_u64)) {
+        throw NotImplementedException("64-bit shared atomics: the host has no workgroupMemoryExplicitLayout with "
+                                      "shaderSharedInt64Atomics (CgShaderHost.shared_int64_atomics)");
+    }
+    const Id index{ctx.OpShiftRightArithmetic(ctx.U32[1], offset, ctx.Const(3U))};
+    const Id pointer{ctx.OpAccessChain(ctx.shared_u64, ctx.shared_memory_u64, ctx.u32_zero_value, index)};
+    const Id scope{ctx.Const(static_cast<u32>(spv::Scope::Workgroup))};
+    const Id semantics{ctx.u32_zero_value};
+    switch (static_cast<IR::Atomic64Op>(op.U32())) {
+    case IR::Atomic64Op::IAdd: return ctx.OpAtomicIAdd(ctx.U64, pointer, scope, semantics, value);
+    case IR::Atomic64Op::SMin: return ctx.OpAtomicSMin(ctx.U64, pointer, scope, semantics, value);
+    case IR::Atomic64Op::UMin: return ctx.OpAtomicUMin(ctx.U64, pointer, scope, semantics, value);
+    case IR::Atomic64Op::SMax: return ctx.OpAtomicSMax(ctx.U64, pointer, scope, semantics, value);
+    case IR::Atomic64Op::UMax: return ctx.OpAtomicUMax(ctx.U64, pointer, scope, semantics, value);
+    case IR::Atomic64Op::And: return ctx.OpAtomicAnd(ctx.U64, pointer, scope, semantics, value);
+    case IR::Atomic64Op::Or: return ctx.OpAtomicOr(ctx.U64, pointer, scope, semantics, value);
+    case IR::Atomic64Op::Xor: return ctx.OpAtomicXor(ctx.U64, pointer, scope, semantics, value);
+    case IR::Atomic64Op::Exchange: return ctx.OpAtomicExchange(ctx.U64, pointer, scope, semantics, value);
+    case IR::Atomic64Op::CompareExchange:
+        return ctx.OpAtomicCompareExchange(ctx.U64, pointer, scope, semantics, semantics, value, comparator);
+    }
+    throw LogicError("Invalid 64-bit atomic operation");
 }
 
 Id EmitSharedAtomicExchange32x2(EmitContext& ctx, Id offset, Id value) {

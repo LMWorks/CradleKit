@@ -348,6 +348,10 @@ F32 IREmitter::GetOutputAttribute(IR::Attribute attribute, const U32& vertex) {
     return Inst<F32>(Opcode::GetOutputAttribute, attribute, vertex);
 }
 
+F32 IREmitter::GetPerVertexAttribute(IR::Attribute attribute, u32 vertex) {
+    return Inst<F32>(Opcode::GetPerVertexAttribute, attribute, Imm32(vertex));
+}
+
 U32 IREmitter::GetAttributeU32(IR::Attribute attribute) {
     return GetAttributeU32(attribute, Imm32(0));
 }
@@ -2128,6 +2132,17 @@ Value IREmitter::ImageAtomicCompareExchange(const Value& handle, const Value& co
     const Opcode op{handle.IsImmediate() ? Opcode::BoundImageAtomicCompareExchange32
                                          : Opcode::BindlessImageAtomicCompareExchange32};
     return Inst(op, Flags{info}, handle, coords, comparator, value);
+}
+
+U64 IREmitter::ImageAtomic64(const Value& handle, const Value& coords, const U64& value, const U64& comparator,
+                             Atomic64Op op, TextureInstInfo info) {   // (cradlekit)
+    const Opcode code{handle.IsImmediate() ? Opcode::BoundImageAtomic64 : Opcode::BindlessImageAtomic64};
+    return Inst<U64>(code, Flags{info}, handle, coords, value, comparator, Imm32(static_cast<u32>(op)));
+}
+
+U64 IREmitter::SharedAtomic64(const U32& pointer_offset, const U64& value, const U64& comparator,
+                              Atomic64Op op) {   // (cradlekit)
+    return Inst<U64>(Opcode::SharedAtomic64, pointer_offset, value, comparator, Imm32(static_cast<u32>(op)));
 }
 
 Value IREmitter::ImageAtomicExchange(const Value& handle, const Value& coords, const Value& value,

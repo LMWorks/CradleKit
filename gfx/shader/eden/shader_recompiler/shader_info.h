@@ -155,6 +155,7 @@ enum class ImageFormat : u32 {
     R32_UINT,
     R32G32_UINT,
     R32G32B32A32_UINT,
+    R64_UINT,   // (cradlekit) 64-bit image atomics (CG_SHADER_FMT_R64_UINT)
 };
 
 enum class Interpolation {
@@ -341,8 +342,11 @@ struct Info {
     bool uses_sampled_1d{};
     bool uses_sparse_residency{};
     bool uses_demote_to_helper_invocation{};
-    bool uses_interpolate_at_offset{};
-    bool uses_inline_cas_loop{};   // (cradlekit) the main function's variables of the inline compare-exchange loops   // (cradlekit) GetAttributeAtOffset: the InterpolationFunction capability
+    bool uses_interpolate_at_offset{};   // (cradlekit) GetAttributeAtOffset: the InterpolationFunction capability
+    bool uses_inline_cas_loop{};   // (cradlekit) the main function's variables of the inline compare-exchange loops
+    bool uses_shared_int64_atomics{};   // (cradlekit) SharedAtomic64, SharedAtomicExchange64: the explicit layout
+    bool uses_image_int64_atomics{};    // (cradlekit) ImageAtomic64
+    std::bitset<32> loads_per_vertex;   // (cradlekit) GetPerVertexAttribute's generics (PerVertexKHR inputs)
     bool uses_subgroup_vote{};
     bool uses_subgroup_mask{};
     bool uses_fswzadd{};

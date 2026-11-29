@@ -80,6 +80,8 @@ spv::ImageFormat GetImageFormat(ImageFormat format) {
         return spv::ImageFormat::Rg32ui;
     case ImageFormat::R32G32B32A32_UINT:
         return spv::ImageFormat::Rgba32ui;
+    case ImageFormat::R64_UINT:   // (cradlekit)
+        return static_cast<spv::ImageFormat>(40);   // (R64ui)
     }
     throw InvalidArgument("Invalid image format {}", format);
 }
@@ -720,8 +722,9 @@ void EmitContext::DefineLocalMemory(const IR::Program& program) {
 }
 
 void EmitContext::DefineSharedMemory(const IR::Program& program) {
+    // (cradlekit: only for the programs whose 64-bit shared atomics need it; the others keep their word array)
     uses_explicit_workgroup_layout =
-        profile.support_explicit_workgroup_layout &&
+        profile.support_explicit_workgroup_layout && program.info.uses_shared_int64_atomics &&
         (!program.info.uses_int8 || profile.support_workgroup_layout_8bit_access) &&
         (!program.info.uses_int16 || profile.support_workgroup_layout_16bit_access);
     if (program.shared_memory_size == 0) {
@@ -2337,7 +2340,13 @@ void EmitContext::DefineTextures(const Info& info, u32& binding, u32& scaling_in
 void EmitContext::DefineImages(const Info& info, u32& binding, u32& scaling_index) {
     images.reserve(info.image_descriptors.size());
     for (const ImageDescriptor& desc : info.image_descriptors) {
-        const Id sampled_type{desc.is_integer ? U32[1] : F32[1]};
+        // (cradlekit) a 64-bit atomic's image: R64ui of 64-bit integers (SPV_EXT_shader_image_int64)
+        const bool is_64{desc.format == ImageFormat::R64_UINT};
+        if (is_64) {
+            AddExtension("SPV_EXT_shader_image_int64");
+            AddCapability(static_cast<spv::Capability>(5016));   // (Int64ImageEXT)
+        }
+        const Id sampled_type{is_64 ? U64 : desc.is_integer ? U32[1] : F32[1]};
         const Id image_type{ImageType(*this, desc, sampled_type)};
         const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, image_type)};
         const Id desc_type{DescType(*this, image_type, pointer_type, desc.count)};
@@ -2499,6 +2508,31 @@ void EmitContext::DefineInputs(const IR::Program& program) {
     if (loads[IR::Attribute::TessellationEvaluationPointU] ||
         loads[IR::Attribute::TessellationEvaluationPointV]) {
         tess_coord = DefineInput(*this, F32[3], false, spv::BuiltIn::TessCoord);
+    }
+    // (cradlekit) LDTRAM's generics: each vertex's value as written, vec4[3] PerVertexKHR (a location read both so and
+    // interpolated cannot be declared twice: refused)
+    for (size_t index = 0; index < IR::NUM_GENERICS && stage == Stage::Fragment; ++index) {
+        if (!info.loads_per_vertex.test(index)) {
+            continue;
+        }
+        if (!profile.support_fragment_barycentric) {
+            throw NotImplementedException("LDTRAM: the host has no fragmentShaderBarycentric "
+                                          "(CgShaderHost.fragment_barycentric)");
+        }
+        if (loads.Generic(index)) {
+            throw NotImplementedException("LDTRAM of generic {}, which the program also interpolates", index);
+        }
+        AddExtension("SPV_KHR_fragment_shader_barycentric");
+        AddCapability(static_cast<spv::Capability>(5284));   // (FragmentBarycentricKHR)
+        const Id type{TypeArray(F32[4], Const(3U))};
+        const Id id{AddGlobalVariable(TypePointer(spv::StorageClass::Input, type), spv::StorageClass::Input)};
+        Decorate(id, spv::Decoration::Location, static_cast<u32>(index));
+        Decorate(id, static_cast<spv::Decoration>(5285));   // (PerVertexKHR)
+        Name(id, fmt::format("in_attr{}_per_vertex", index));
+        if (profile.supported_spirv >= 0x00010400) {
+            interfaces.push_back(id);
+        }
+        input_per_vertex[index] = id;
     }
     for (size_t index = 0; index < IR::NUM_GENERICS; ++index) {
         const AttributeType input_type{runtime_info.generic_input_types[index]};

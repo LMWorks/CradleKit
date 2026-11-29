@@ -870,3 +870,7 @@ const GfxBackend gfx_core_backend = {
 
 // The back end GPU=vulkan (and no GPU setting) chooses (gfx_null.c gfx_backend)
 __attribute__((constructor)) static void core_install(void) { gfx_vulkan_backend_ptr = &gfx_core_backend; }
+
+// The graphics core once it is made (NULL before the first frame, after the exit): for io/media, which decodes video on
+// the core's device (services/ov_movie.c)
+CgCore *gfx_core_current(void) { return __atomic_load_n(&core, __ATOMIC_ACQUIRE); }

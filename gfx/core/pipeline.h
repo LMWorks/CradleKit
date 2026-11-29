@@ -34,7 +34,10 @@ struct PipeDesc {             // all zero but what the key holds (pipe_normalize
     uint32_t blend_en;        // bit per colour attachment
     uint32_t blend[CG_MAX_COLOR][6];   // src rgb, dst rgb, src a, dst a, eq rgb, eq a (NVN)
     uint32_t chmask;          // 4 bits per attachment
-    uint8_t a2c, depth_clamp, pad_[2];
+    uint8_t a2c, depth_clamp;
+    uint8_t variant;          // which of the program's stage sets: 0 its own, 1 + t the geometry emulation's draw for input
+                              // topology t (CG_SHADER_POINTS...)
+    uint8_t pad_;
 };
 
 // Zeroes what the device sets dynamically (static: PS_* of the device) and what cannot matter (attachments the pass

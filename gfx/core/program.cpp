@@ -20,7 +20,7 @@ struct Programs {
     PlatCond cv;
     PlatThread *thread = nullptr;
     volatile int quit = 0;
-    int depth_zero, sync;
+    int depth_zero, sync, emulate_geometry;
     BuildFn build;
     ReleaseFn release;
     void *be_self;
@@ -47,7 +47,41 @@ static void fnv32(uint8_t out[32], const uint8_t *a, size_t n, uint64_t seed) { 
     }
 }
 
-// Translates every stage, fills the summary and lets the back end build its object
+// One translation of a stage's code (from src) into b; 0 with why set when it fails
+static int translate(StageBin &b, const StageBin &src, const CgShaderStageInfo &info, char *why, size_t why_size, int s) {
+    if (&b != &src) {
+        b.present = 1, b.stage = src.stage, b.control = src.control, b.code = src.code;
+        b.c1_off = src.c1_off, b.c1_size = src.c1_size;
+    }
+    CgShaderCode code = {b.control.data(), b.code.data(), (uint32_t)b.code.size(), 0};   // 0: the section's own length
+    CgShaderStatus st = cg_shader_translate(&code, &info, nullptr, 0, &b.res);
+    if (st != CG_SHADER_OK) {
+        snprintf(why, why_size, "stage %d: %s: %s", s, cg_shader_status_name(st), cg_shader_reason(b.res));
+        if (b.res) cg_shader_free(b.res);
+        b.res = nullptr;
+        return 0;
+    }
+    b.spirv = cg_shader_spirv(b.res, &b.words);
+    b.refl = cg_shader_reflection(b.res);
+    memcpy(b.key, b.refl->key, CG_SHADER_KEY_SIZE);
+    return 1;
+}
+
+// What the pass builder needs of a stage: the uniform banks and texture slots it reads (or-ed in)
+static void summarise(StageSummary &ss, const CgShaderReflection *r) {
+    ss.present = 1;
+    ss.ubo_mask |= r->constant_buffers >> 3;
+    for (uint32_t i = 0; i < r->resource_count; i++) {
+        const CgShaderResource &x = r->resources[i];
+        if (x.kind == CG_SHADER_RES_TEXTURE && x.bank == 2 && x.offset >= 0x20 && (x.offset - 0x20) % 8 == 0 &&
+            (x.offset - 0x20) / 8 < CG_MAX_TEX)
+            ss.tex_mask |= 1u << ((x.offset - 0x20) / 8);
+    }
+}
+
+// Translates every stage, fills the summary and lets the back end build its object. With the geometry emulation a
+// geometry stage is translated per input topology, as the compute program and as the draw stage, and the vertex
+// stage before it as the one that stores its outputs (gfx/shader/README.md, "Geometry emulation")
 static void build_one(Programs *ps, Program *p) {
     uint8_t keys[CG_STAGES * CG_SHADER_KEY_SIZE];
     memset(keys, 0, sizeof keys);
@@ -57,34 +91,48 @@ static void build_one(Programs *ps, Program *p) {
     int last_rank = -1;
     for (int s = 0; s < CG_STAGES; s++)
         if (p->st[s].present && raster_rank[s] > last_rank) last_rank = raster_rank[s];
+    p->emulated = (uint8_t)(ps->emulate_geometry && p->st[CG_STAGE_GS].present);
     for (int s = 0; s < CG_STAGES; s++) {
         StageBin &b = p->st[s];
         if (!b.present) continue;
-        CgShaderCode code = {b.control.data(), b.code.data(), (uint32_t)b.code.size(), 0};   // 0: the section's own length
         CgShaderStageInfo info;
         memset(&info, 0, sizeof info);
         info.depth_minus_one_to_one = (uint8_t)!ps->depth_zero;
         if (raster_rank[s] >= 0 && raster_rank[s] < last_rank) info.point_size = -1.0f;   // a later stage rasterises
-        CgShaderStatus st = cg_shader_translate(&code, &info, nullptr, 0, &b.res);
-        if (st != CG_SHADER_OK) {
-            snprintf(p->why, sizeof p->why, "stage %d: %s: %s", s, cg_shader_status_name(st), cg_shader_reason(b.res));
+        if (s == CG_STAGE_GS) {   // per input topology (the draw's primitive names it): native or emulated
+            int any = 0;
+            char why[sizeof p->why] = "";
+            for (int t = 0; t <= CG_SHADER_TRIANGLES_ADJACENCY; t++) {
+                info.input_topology = (uint8_t)t;
+                if (p->emulated) {
+                    info.geometry_emulation = 1;
+                    if (!translate(p->gs_cs[t], b, info, why, sizeof why, s)) continue;
+                    info.geometry_emulation = 2;
+                }
+                if (!translate(p->gs_ds[t], b, info, why, sizeof why, s)) {
+                    if (p->gs_cs[t].res) cg_shader_free(p->gs_cs[t].res), p->gs_cs[t].res = nullptr, p->gs_cs[t].refl = nullptr;
+                    continue;
+                }
+                if (!any) memcpy(keys + s * CG_SHADER_KEY_SIZE, p->gs_ds[t].key, CG_SHADER_KEY_SIZE);
+                any = 1;
+                summarise(p->sum.st[s], p->gs_ds[t].refl);
+                if (p->emulated) summarise(p->sum.st[s], p->gs_cs[t].refl);
+            }
+            if (!any) {
+                snprintf(p->why, sizeof p->why, "geometry stage: %s", why);
+                p->state = PROG_FAILED;
+                return;
+            }
+            continue;
+        }
+        if (p->emulated && s == CG_STAGE_VS) info.geometry_emulation = 1;   // stores its outputs for the compute program
+        if (!translate(b, b, info, p->why, sizeof p->why, s)) {
             p->state = PROG_FAILED;
             return;
         }
-        b.spirv = cg_shader_spirv(b.res, &b.words);
-        b.refl = cg_shader_reflection(b.res);
-        memcpy(b.key, b.refl->key, CG_SHADER_KEY_SIZE);
         memcpy(keys + s * CG_SHADER_KEY_SIZE, b.key, CG_SHADER_KEY_SIZE);
-        StageSummary &ss = p->sum.st[s];
-        ss.present = 1;
-        ss.ubo_mask = b.refl->constant_buffers >> 3;
-        for (uint32_t i = 0; i < b.refl->resource_count; i++) {
-            const CgShaderResource &r = b.refl->resources[i];
-            if (r.kind == CG_SHADER_RES_TEXTURE && r.bank == 2 && r.offset >= 0x20 && (r.offset - 0x20) % 8 == 0 &&
-                (r.offset - 0x20) / 8 < CG_MAX_TEX)
-                ss.tex_mask |= 1u << ((r.offset - 0x20) / 8);
-        }
-        if (s == CG_STAGE_VS) ss.inputs = b.refl->inputs;
+        summarise(p->sum.st[s], b.refl);
+        if (s == CG_STAGE_VS) p->sum.st[s].inputs = b.refl->inputs;
     }
     fnv32(p->pair_key, keys, sizeof keys, 0x5049504543474b31ull);   // "PIPECGK1": shaders only
     if (ps->build && !ps->build(ps->be_self, p)) {
@@ -104,6 +152,13 @@ static void finish_one(Programs *ps, Program *p) {
         logf(ps, "core: program %u failed: %s", p->id, p->why);
     } else {
         __atomic_fetch_add(&ps->ready, 1, __ATOMIC_RELAXED);
+        if (p->st[CG_STAGE_GS].present) {   // (few programs have one: each said)
+            char tops[8] = "";
+            for (int t = 0, n = 0; t < 5; t++)
+                if (p->gs_ds[t].refl) tops[n++] = "plLtT"[t];   // points, lines (L: adjacency), triangles (T)
+            logf(ps, "core: program %u: a geometry stage, %s, input topologies %s", p->id,
+                 p->emulated ? "through the emulation" : "native", tops);
+        }
     }
 }
 
@@ -129,12 +184,12 @@ static void worker(void *arg) {
     }
 }
 
-Programs *programs_new(int depth_zero, int sync, BuildFn build, ReleaseFn release, void *be_self,
+Programs *programs_new(int depth_zero, int sync, int emulate_geometry, BuildFn build, ReleaseFn release, void *be_self,
                        void (*log)(const char *line)) {
     Programs *ps = new Programs;
     plat_mutex_init(&ps->m);
     plat_cond_init(&ps->cv);
-    ps->depth_zero = depth_zero, ps->sync = sync, ps->build = build, ps->release = release, ps->be_self = be_self;
+    ps->depth_zero = depth_zero, ps->sync = sync, ps->emulate_geometry = emulate_geometry, ps->build = build, ps->release = release, ps->be_self = be_self;
     ps->log = log;
     ps->list.push_back(nullptr);
     ps->sums.push_back(nullptr);
@@ -153,6 +208,10 @@ void programs_free(Programs *ps) {
             if (p->be && ps->release) ps->release(ps->be_self, p);
             for (StageBin &b : p->st)
                 if (b.res) cg_shader_free(b.res);
+            for (int t = 0; t < 5; t++) {
+                if (p->gs_cs[t].res) cg_shader_free(p->gs_cs[t].res);
+                if (p->gs_ds[t].res) cg_shader_free(p->gs_ds[t].res);
+            }
             delete p;
         }
     delete ps;

@@ -53,7 +53,7 @@ void pipe_normalize(PipeDesc *d, uint32_t statics, uint32_t vs_inputs) {
         d->attr_mask = 0, memset(d->attr, 0, sizeof d->attr), memset(d->stride, 0, sizeof d->stride);
         memset(d->divisor, 0, sizeof d->divisor);
     }
-    d->pad_[0] = d->pad_[1] = 0;
+    d->pad_ = 0;
 }
 
 uint64_t pipe_hash(const PipeDesc &d) {

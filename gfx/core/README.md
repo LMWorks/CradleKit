@@ -17,6 +17,7 @@ data in `CgCoreConfig`. A core can be destroyed and made again in the same proce
 | `format.cpp` | What the core needs of an NVN format (block size, bytes, kind) |
 | `program.cpp`, `program.h` | Programs: stage copies, background translation through `gfx/shader`, the back end's build, the pipeline key |
 | `pipeline.cpp`, `pipeline.h` | Pipelines for devices without fully dynamic state: the key, the build thread, the disk cache, the fault table (backend-neutral) |
+| `geometry.cpp` | The geometry emulation's backend-neutral half: input topologies, a draw's input primitives, the buffers' sizes |
 | `core_int.h` | The internal interface, and the back-end boundary (`Backend`, one call per batch) |
 | `vk/` | The Vulkan back end: `vk_dev.cpp` (loader, instance, device, swapchain, present), `vk_mem.cpp` (pool copies, staging ring), `vk_img.cpp` (images, views, samplers, readback, write-back), `vk_prog.cpp` (shader objects), `vk_exec.cpp` (the schedule into a command buffer), `vk_format.cpp`, `vk_core.cpp` (its `Backend`) |
 
@@ -175,6 +176,45 @@ frames are the same in every run (the title's load at frame ~1300 up to 139 ms, 
 shared with other builds: its times are not a measurement of the Mac. On the Mac the route runs at the 60 fps limit
 (presents 16.7 ms apart on average). The skipped draws are the first frame's, before their pipelines or programs are
 ready (the stand-in pipelines would draw them).
+
+## Geometry stages without geometry stages (the emulation)
+
+KosmicKrisp and MoltenVK (Metal) have no geometry stages; `gfx/shader` translates a geometry stage as a compute program
+and a draw stage for them (gfx/shader/README.md, "Geometry emulation"), and the core makes the draw from them. The
+device decides: a device without the `geometryShader` feature, or any MoltenVK or KosmicKrisp device whatever it
+reports, sets the translator's `no_geometry_stages` and takes the emulation; `CgCoreConfig.geometry_emulation` (hos
+`CORE_GEOMETRY_EMULATION=1`) takes it on a device with geometry stages too (the A/B). It needs
+`vertexPipelineStoresAndAtomics`; a device with neither fails the programs with a geometry stage (their draws skip).
+
+- Programs (`program.cpp`): a geometry stage is translated per input topology (points, lines, lines and triangles with
+  adjacency, triangles: the draw's primitive names it), natively or, emulated, as the compute program and the draw stage;
+  the vertex stage before it as the one that stores its outputs. The back end builds a stage set per input topology
+  (`VkProg::topo`, and `emu_cs` with its compute pipeline); on the pipeline path the key's `variant` names the set.
+- The backend-neutral half (`geometry.cpp`): the draw's vertices (non-indexed, or indexed from the CPU's copy of the
+  indices, base vertex and restarts), its input primitives in Vulkan's vertex order (strips, fans, restarts resolved)
+  for B1, and the buffers' sizes.
+- A draw (`vk_exec.cpp`, `draw_emulated`): B0-B3 in the staging ring (B1 and B3's primitive count written by the CPU),
+  the storing vertex stage with the draw's own vertex and index state and the rasteriser off, the rendering ended, a
+  barrier, the compute program over (ceil(P / 32), invocations, 1) workgroups, a barrier, the rendering begun again with
+  every attachment loaded, then the draw stage with the pixel stage, no vertex input, a list of the stage's output
+  topology, `vkCmdDrawIndirect` from B3. Its pipelines (pipeline path) come first: none ready, nothing is recorded.
+- Not yet (counted as skipped draws and `gs_skipped`): instanced and indirect draws, indices only the GPU has (a
+  version in scratch), more than 64 MiB of B0 or B2.
+- Counters: `gs_draws`, `gs_primitives`, `gs_skipped` (the log line's "geometry emulated").
+- Tests: `t_core_geometry` (the neutral half without a GPU: topologies, vertices, strips, fans, restarts, sizes);
+  `t_core_vk` draws two programs with geometry stages (a point made into a quad; an indexed strip with a base vertex
+  passed through) natively and through the emulation, shader objects and pipelines, the pictures checked and, where the
+  device has geometry stages, compared with the native ones byte for byte: lavapipe both, KosmicKrisp and MoltenVK
+  through the emulation.
+
+Measured 2026-11-30. Raging Loop's route on the M4 (KosmicKrisp, the emulation on; the game has no geometry stage):
+the 17 pictures against nxnative's within 0.01-4.74 of 255 as before, 7 pipelines, the first frame's 8 draws skipped
+as before. AI: The Somnium Files' route to the first investigation (14,400 frames, its tutorial at Bloom Park) on the
+RTX 4060 natively and with `CORE_GEOMETRY_EMULATION=1`, and on the M4 (KosmicKrisp): no draw skipped in any run, the
+pictures the scenes nxnative shows, native against forced emulation no further apart than two runs of the same
+build (mean 2.3 against 1.2 of 255 over 231 shots, the difference animation timing). Its three geometry stages are
+not drawn on that route (no program with one is made), so the games have not exercised the emulation yet; the tests
+above have.
 
 ## The Vulkan back end
 

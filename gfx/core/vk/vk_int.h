@@ -51,7 +51,8 @@ namespace cg {
     X(vkCmdSetPolygonModeEXT) X(vkCmdSetRasterizationSamplesEXT) X(vkCmdSetSampleMaskEXT)                              \
     X(vkCmdSetAlphaToCoverageEnableEXT) X(vkCmdSetColorBlendEnableEXT) X(vkCmdSetColorBlendEquationEXT)                \
     X(vkCmdSetColorWriteMaskEXT) X(vkCmdSetLogicOpEnableEXT) X(vkCmdSetDepthClampEnableEXT)                            \
-    X(vkCmdPushDescriptorSetKHR) X(vkCmdPushConstants)                                                                 \
+    X(vkCmdPushDescriptorSetKHR) X(vkCmdPushConstants) X(vkCreateComputePipelines) X(vkCmdDispatch)                    \
+    X(vkCmdDrawIndirect)                                                                                               \
     X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR) X(vkAcquireNextImageKHR)               \
     X(vkQueuePresentKHR) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences)                       \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkGetQueryPoolResults) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp2) \
@@ -113,6 +114,13 @@ struct VkProg {
     Alloc c1a;
     uint64_t c1_off[CG_STAGES];
     uint32_t push_bytes = 0;
+    const StageBin *bin[CG_STAGES] = {};   // the translation in each slot
+    int state_of[CG_STAGES];               // whose bound state a slot reads (the emulation's slots: the geometry stage's)
+    // A program with a geometry stage: per input topology t (CG_SHADER_POINTS...) the set drawn, topo[t] (the program's
+    // stages with that geometry stage). With the geometry emulation (Program::emulated) this set is the storing vertex
+    // stage, topo[t] the draw stage with the pixel stage, and emu_cs[t] the compute program (its cs_pipe)
+    VkProg *topo[5] = {}, *emu_cs[5] = {};
+    VkPipeline cs_pipe = VK_NULL_HANDLE;
 };
 
 struct Frame {   // one batch in flight
@@ -139,6 +147,7 @@ struct Vk {
     VkPhysicalDeviceMemoryProperties mp;
     char name[256];
     int has_uint8_index = 0, has_geometry = 0;
+    int emulate_gs = 0;                  // geometry stages through the emulation (CgCoreConfig.geometry_emulation)
     // The pipeline path (pipeline.h, vk_pipe.cpp): no shader objects, or CgCoreConfig.pipelines. statics: the PS_* the
     // device cannot set dynamically (they are in the key)
     int pipe_mode = 0, has_portability = 0;

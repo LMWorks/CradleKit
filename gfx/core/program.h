@@ -28,6 +28,12 @@ struct Program {
     uint8_t pair_key[32];           // the pipeline key: the stages' keys, nothing else
     volatile int state = PROG_PENDING;
     void *be = nullptr;             // the back end's object (shader objects and layouts)
+    // A geometry stage is translated per input topology t (CG_SHADER_POINTS...; the draw's primitive names it): gs_ds[t]
+    // (refl NULL: not translated for t). With the geometry emulation (programs_new's emulate_geometry; gfx/shader/
+    // README.md, "Geometry emulation") gs_ds[t] is the draw stage, gs_cs[t] the compute program, and st[CG_STAGE_VS]
+    // the vertex stage that stores its outputs
+    uint8_t emulated = 0;
+    StageBin gs_cs[5], gs_ds[5];
     char why[160] = "";
 };
 
@@ -36,7 +42,7 @@ typedef int (*BuildFn)(void *be_self, Program *p);
 typedef void (*ReleaseFn)(void *be_self, Program *p);
 
 struct Programs;
-Programs *programs_new(int depth_zero, int sync, BuildFn build, ReleaseFn release, void *be_self,
+Programs *programs_new(int depth_zero, int sync, int emulate_geometry, BuildFn build, ReleaseFn release, void *be_self,
                        void (*log)(const char *line));
 void programs_free(Programs *ps);
 uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n);

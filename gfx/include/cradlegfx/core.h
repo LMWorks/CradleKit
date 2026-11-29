@@ -239,6 +239,9 @@ typedef struct CgCoreConfig {
     // Pipelines instead of shader objects (gfx/core/pipeline.h): taken when the device has no VK_EXT_shader_object
     // (KosmicKrisp, MoltenVK); 1 takes them where it has them too (the A/B)
     int pipelines;
+    // Geometry stages through the emulation (gfx/shader/README.md, "Geometry emulation"): taken when the device has no
+    // geometry stages (KosmicKrisp, Metal); 1 takes it where it has them too (the A/B, the tests)
+    int geometry_emulation;
     int log_every;            // frames between the periodic counter lines (0: 60)
     // A frame dump: every pass of frame dump_frame (1 the first) leaves its colour attachments as
     // <dump_dir>/f<frame>-b<batch>-p<pass>-c<slot>.rgba (u32 width, u32 height, RGBA8 rows: 8-bit formats only)
@@ -310,6 +313,8 @@ typedef struct CgCoreFrameStats {
     uint64_t astc_upload_ns;                       // CPU time recording ASTC uploads (hashing, cache reads, commands)
     uint64_t pipeline_waits, pipeline_wait_ns;     // the pipeline path: draws skipped for a pipeline being built; time
                                                    // the drawing thread spent getting pipelines (building them, sync)
+    uint64_t gs_draws, gs_primitives, gs_skipped;  // the geometry emulation: draws made through it, their input
+                                                   // primitives, and draws it does not make yet (counted as skipped)
 } CgCoreFrameStats;
 // The counters of the last whole frame (between the last two presents), and the totals since creation
 void cg_core_stats(CgCore *c, CgCoreFrameStats *last, CgCoreFrameStats *total);

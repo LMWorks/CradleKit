@@ -6,11 +6,18 @@
 // VK_DRIVER_FILES=/opt/homebrew/share/vulkan/icd.d/lvp_icd.aarch64.json, KosmicKrisp or MoltenVK); without one it skips.
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 #include <string.h>
 #include <unistd.h>
 
+#include <utility>
+#include <vector>
+
 #include "t.h"
 #include "cradlegfx/core.h"
+#include "cradlegfx/shader.h"
 #include "cradleio/cio_window.h"
 
 // The gfx tests are not linked with io/ (tools/build.py): the core draws offscreen here (CgCoreConfig.window 0), and
@@ -364,8 +371,175 @@ void astc_bc(int pass, const char *cache) {
 
 }   // namespace
 
+namespace {
+
+// ---- geometry stages, natively and through the emulation (gfx/shader/README.md, "Geometry emulation")
+// Hand-assembled NVN 2 stages, encoded as gfx/tests/t_gpu_ampere_gfx.cpp encodes them (its Insn, Sph, make_stage)
+struct Insn { uint64_t lo, hi; };
+const uint64_t G7 = 7ull << 12, RZ = 255;
+Insn ald(uint64_t rd, uint64_t addr, uint64_t count, uint64_t vtx = RZ) {
+    return {0x321 | G7 | rd << 16 | RZ << 24 | vtx << 32 | addr << 40, (count - 1) << 10};
+}
+Insn ast(uint64_t addr, uint64_t rb, uint64_t count) { return {0x322 | G7 | RZ << 24 | rb << 32 | addr << 40, RZ | (count - 1) << 10}; }
+Insn ipa(uint64_t rd, uint64_t addr) { return {0x326 | G7 | rd << 16 | RZ << 24 | RZ << 32, addr / 4 | 1ull << 14}; }   // constant
+Insn mov_imm(uint64_t rd, float f) {
+    uint32_t imm;
+    memcpy(&imm, &f, 4);
+    return {0x802 | G7 | rd << 16 | (uint64_t)imm << 32, 0xfull << 8};
+}
+Insn mov_int(uint64_t rd, uint32_t imm) { return {0x802 | G7 | rd << 16 | (uint64_t)imm << 32, 0xfull << 8}; }
+Insn out(uint64_t mode) { return {0x924 | G7 | RZ << 16 | RZ << 24, mode << 14}; }   // OUT RZ, RZ: 1 EMIT, 2 CUT
+struct Stage { std::vector<uint8_t> ctl, code; };
+Stage make_stage(uint32_t stage, const uint8_t *sph, std::vector<Insn> insns) {
+    Stage s;
+    s.ctl.assign(CG_SHADER_CONTROL_SIZE, 0);
+    s.code.assign(sph, sph + 0x80);
+    insns.push_back({0x94d | G7, 7ull << 23});                                // EXIT
+    insns.push_back({0x947 | G7 | 0xfffffffffff0ull << 32, 0x0383ffffull});   // BRA self
+    for (const Insn &i : insns) {
+        uint8_t b[16];
+        memcpy(b, &i.lo, 8), memcpy(b + 8, &i.hi, 8);
+        s.code.insert(s.code.end(), b, b + 16);
+    }
+    auto put32 = [&](uint32_t at, uint32_t v) { memcpy(s.ctl.data() + at, &v, 4); };
+    put32(0, 0x98761234), put32(4, 0xc9);
+    put32(0x38, (uint32_t)s.code.size()), put32(0x40, (uint32_t)s.code.size()), put32(0x44, (uint32_t)s.code.size());
+    const uint16_t st = (uint16_t)stage;
+    memcpy(s.ctl.data() + 0x56, &st, 2);
+    return s;
+}
+struct Sph {   // program headers (Eden's program_header.h)
+    uint8_t b[0x80] = {};
+    explicit Sph(uint32_t stage) {
+        static const uint32_t kType[] = {1, 5, 4, 2, 3};
+        const uint32_t w0 = (stage == CG_SHADER_FRAGMENT ? 2u : 1u) | 3u << 5 | kType[stage] << 10;
+        memcpy(b, &w0, 4);
+    }
+    void word(uint32_t i, uint32_t v) { memcpy(b + 4 * i, &v, 4); }
+    void vtg_in(uint32_t i) { b[0x18 + i / 2] |= (uint8_t)(0xf << (i % 2 * 4)); }
+    void vtg_out(uint32_t i) { b[0x36 + i / 2] |= (uint8_t)(0xf << (i % 2 * 4)); }
+    void vtg_pos_in() { b[0x17] |= 0xf0; }
+    void vtg_pos_out() { b[0x35] |= 0xf0; }
+};
+
+// Two programs with the same vertex stage (position from attribute 0) and pixel stage (colour: generic 0, flat), each
+// with a geometry stage: a point into a quad over the left half (1, 0.5, 0.25, 1); a triangle passed through (0, 1, 0, 1)
+// drawn as an indexed triangle strip of two triangles over the right half (base vertex 1). out: the 64x64 picture; the
+// emulation's counters into gs_draws; pipelines: the pipeline path where the device has shader objects. 0: not drawn (the device has neither geometry stages nor vertex stage stores)
+int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws) {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.geometry_emulation = emulate, cfg.pipelines = pipelines;
+    CgCoreHost hst = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (!c) return 0;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x18] = 0x55, ph.b[0x48] |= 0xf;   // generic 0 constant; target 0
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {ipa(0, 0x80), ipa(1, 0x84), ipa(2, 0x88), ipa(3, 0x8c)});
+    auto emit = [](std::vector<Insn> &k, float x, float y) {
+        k.insert(k.end(), {mov_imm(20, x), mov_imm(21, y), mov_imm(22, 0), mov_imm(23, 1), ast(0x70, 20, 4), ast(0x80, 24, 4), out(1)});
+    };
+    Sph g1(CG_SHADER_GEOMETRY);
+    g1.vtg_pos_in(), g1.vtg_out(0), g1.vtg_pos_out(), g1.word(3, 7u << 24), g1.word(4, 4);   // a triangle strip, 4 at most
+    std::vector<Insn> k1 = {mov_imm(24, 1), mov_imm(25, 0.5f), mov_imm(26, 0.25f), mov_imm(27, 1)};
+    for (auto q : {std::pair<float, float>{-1, -1}, {0, -1}, {-1, 1}, {0, 1}}) emit(k1, q.first, q.second);
+    k1.push_back(out(2));
+    Sph g2(CG_SHADER_GEOMETRY);
+    g2.vtg_pos_in(), g2.vtg_out(0), g2.vtg_pos_out(), g2.word(3, 7u << 24), g2.word(4, 3);
+    std::vector<Insn> k2 = {mov_imm(24, 0), mov_imm(25, 1), mov_imm(26, 0), mov_imm(27, 1)};
+    for (uint32_t v = 0; v < 3; v++)
+        k2.insert(k2.end(), {mov_int(16, v), ald(20, 0x70, 4, 16), ast(0x70, 20, 4), ast(0x80, 24, 4), out(1)});
+    k2.push_back(out(2));
+    Stage gs1 = make_stage(CG_SHADER_GEOMETRY, g1.b, k1), gs2 = make_stage(CG_SHADER_GEOMETRY, g2.b, k2);
+    uint32_t prog[2];
+    for (int i = 0; i < 2; i++) {
+        const Stage &g = i ? gs2 : gs1;
+        CgStageCode sc[3] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                             {CG_STAGE_GS, g.ctl.data(), g.code.data(), (uint32_t)g.code.size(), (uint32_t)g.ctl.size()},
+                             {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+        prog[i] = cg_core_program(c, sc, 3);
+    }
+    // vertex 0: the point; 1-4: the strip over the right half; indices 0-3 (u16) with base vertex 1
+    const uint64_t VB = 3 << 20, IB = VB + 4096;
+    const float vtx[5][4] = {{0, 0, 0, 1}, {0, -1, 0, 1}, {1, -1, 0, 1}, {0, 1, 0, 1}, {1, 1, 0, 1}};
+    memcpy(mem + VB, vtx, sizeof vtx);
+    const uint16_t idx[4] = {0, 1, 2, 3};
+    memcpy(mem + IB, idx, sizeof idx);
+    dirty = 1;
+    r.start();
+    targets();
+    CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    k->slot = 0, k->mask = 0xf, k->c.f[2] = 1.0f, k->c.f[3] = 1.0f;
+    CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+    vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
+    CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+    va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};   // RGBA32F
+    CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+    vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+    CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+    vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+    CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    pr->program = prog[0], pr->stages = 1 | 2 | 4;
+    CgRecDraw *d = r.put<CgRecDraw>(CG_REC_DRAW);
+    d->prim = 0, d->first = 0, d->count = 1, d->instances = 1;
+    pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    pr->program = prog[1], pr->stages = 1 | 2 | 4;
+    CgRecDrawIdx *di = r.put<CgRecDrawIdx>(CG_REC_DRAW_IDX);
+    di->prim = 5, di->index_type = 1, di->count = 4, di->base_vertex = 1, di->instances = 1, di->ibuf = A(IB);
+    submit(c);
+    CgCoreFrameStats last;
+    cg_core_stats(c, &last, nullptr);
+    *gs_draws = last.gs_draws;
+    T_EQ_U64(last.draws_skipped, 0);
+    CgImage i = image();
+    CgView v = whole();
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    T_CHECK(cg_core_read_image(c, &i, &v, &rg, px, 256, 64 * 256));
+    cg_core_destroy(c);
+    return 1;
+}
+
+void geometry_tests(int pipelines) {
+    static uint8_t native[64 * 256], emul[64 * 256];
+    uint64_t n_native = 0, n_emul = 0;
+    int have_native = geometry(0, pipelines, native, &n_native), have_emul = geometry(1, pipelines, emul, &n_emul);
+    if (!have_emul) {
+        printf("t_core_vk: geometry: skipped (no device)\n");
+        return;
+    }
+    T_EQ_U64(n_emul, 2);   // both draws through the emulation
+    const uint8_t left[4] = {255, 128, 64, 255}, right[4] = {0, 255, 0, 255};
+    for (int y = 0; y < 64; y += 9)
+        for (int x = 0; x < 64; x += 7) {
+            const uint8_t *p = emul + y * 256 + x * 4, *w = x < 32 ? left : right;
+            int ok = 1;
+            for (int ch = 0; ch < 4; ch++) ok &= p[ch] == w[ch] || p[ch] + 1 == w[ch];
+            if (!ok) printf("t_core_vk: geometry emulated (%d, %d): %d %d %d %d\n", x, y, p[0], p[1], p[2], p[3]);
+            T_CHECK(ok);
+        }
+    if (have_native && n_native == 0) {   // a device with geometry stages: the native picture is the same
+        T_CHECK(memcmp(native, emul, sizeof native) == 0);
+        printf("t_core_vk: geometry%s: native and emulated pictures compared\n", pipelines ? " (pipelines)" : "");
+    } else {
+        printf("t_core_vk: geometry: through the emulation only (the device has no geometry stages)\n");
+    }
+}
+
+}   // namespace
+
 int main(void) {
+#ifdef _WIN32   // (MinGW's C runtime has no aligned_alloc)
+    mem = (uint8_t *)_aligned_malloc(MEM_BYTES, 65536);
+#else
     mem = (uint8_t *)aligned_alloc(65536, MEM_BYTES);
+#endif
     memset(mem, 0, MEM_BYTES);
     CgCore *probe = make(0);
     if (!probe) {
@@ -376,6 +550,8 @@ int main(void) {
     cg_core_destroy(probe);
     clear_readback();
     clear_d24s8();
+    geometry_tests(0);
+    geometry_tests(1);
     transfers_versions(0);
     transfers_versions(1);
     narrow_barriers(0);

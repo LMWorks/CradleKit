@@ -291,6 +291,9 @@ int vk_dev_init(Vk *v, const char **why) {
     f2.features.shaderInt16 = have.features.shaderInt16, f2.features.shaderInt64 = have.features.shaderInt64;
     f2.features.shaderFloat64 = have.features.shaderFloat64, f2.features.fillModeNonSolid = have.features.fillModeNonSolid;
     f2.features.independentBlend = have.features.independentBlend, f2.features.dualSrcBlend = have.features.dualSrcBlend;
+    // Metal has no geometry stages: MoltenVK and KosmicKrisp take the emulation whatever they report
+    const int metal = drv.driverID == VK_DRIVER_ID_MOLTENVK || drv.driverID == VK_DRIVER_ID_MESA_KOSMICKRISP;
+    if (metal) have.features.geometryShader = VK_FALSE;
     f2.features.imageCubeArray = have.features.imageCubeArray, f2.features.geometryShader = have.features.geometryShader;
     f2.features.textureCompressionBC = have.features.textureCompressionBC;
     f2.features.shaderImageGatherExtended = have.features.shaderImageGatherExtended;
@@ -298,6 +301,9 @@ int vk_dev_init(Vk *v, const char **why) {
     f2.features.shaderStorageImageWriteWithoutFormat = have.features.shaderStorageImageWriteWithoutFormat;
     f2.features.shaderClipDistance = have.features.shaderClipDistance, f2.features.wideLines = have.features.wideLines;
     v->has_geometry = have.features.geometryShader;
+    // the geometry emulation's vertex stage stores its outputs (gfx/shader/README.md, "Geometry emulation")
+    f2.features.vertexPipelineStoresAndAtomics = have.features.vertexPipelineStoresAndAtomics;
+    v->emulate_gs = (!v->has_geometry || v->cfg->geometry_emulation) && have.features.vertexPipelineStoresAndAtomics;
     float prio = 1;
     VkDeviceQueueCreateInfo qi[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, v->qfam, 1, &prio},
                                      {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, v->vfam, 1, &prio}};
@@ -323,6 +329,7 @@ int vk_dev_init(Vk *v, const char **why) {
     sh.storage_alignment = (uint32_t)v->props.limits.minStorageBufferOffsetAlignment;
     sh.fragment_barycentric = (uint8_t)has_bary, sh.shared_int64_atomics = (uint8_t)has_shared64;
     sh.image_int64_atomics = (uint8_t)has_img64;
+    sh.no_geometry_stages = (uint8_t)!v->has_geometry;
     sh.fetch_bounds = v->props.vendorID != 0x10de;   // NVIDIA's GPUs answer out-of-bounds fetches with zero themselves
     cg_shader_set_host(&sh);
     vkGetDeviceQueue(v->dev, v->qfam, 0, &v->q);
@@ -330,6 +337,9 @@ int vk_dev_init(Vk *v, const char **why) {
     vk_log(v, "core: device %s, video decode queue %s; fragment barycentrics %s, 64-bit shared atomics %s, 64-bit image "
            "atomics %s", v->name, v->vfam != UINT32_MAX ? "yes" : "none", has_bary ? "yes" : "no", has_shared64 ? "yes" : "no",
            has_img64 ? "yes" : "no");
+    if (v->emulate_gs || !v->has_geometry)
+        vk_log(v, "core: geometry stages %s", v->emulate_gs ? (v->has_geometry ? "through the emulation (asked for)" : "through the emulation (the device has none)")
+                                                          : "not drawn: the device has none and no vertex stage stores for the emulation");
     VkFormatProperties d24;
     vkGetPhysicalDeviceFormatProperties(v->pd, VK_FORMAT_D24_UNORM_S8_UINT, &d24);
     v->no_d24 = !(d24.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
@@ -360,9 +370,9 @@ int vk_dev_init(Vk *v, const char **why) {
         vkAllocateCommandBuffers(v->dev, &ai, &f.cb);
     }
     v->staging_size = 256ull << 20;
-    // (storage: the ASTC transcoder reads its blocks from here)
+    // (storage: the ASTC transcoder reads its blocks from here, the geometry emulation keeps its buffers here)
     v->staging = vk_buffer(v, v->staging_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &v->staging_a);
     v->zero = vk_buffer(v, 65536, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                         VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &v->zero_a);

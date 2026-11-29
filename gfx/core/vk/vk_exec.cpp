@@ -56,6 +56,9 @@ struct Enc {
     VkSampler dummy_sampler = VK_NULL_HANDLE;
     uint64_t unsupported = 0;
     VkPipeline bound_pipe = VK_NULL_HANDLE;   // the pipeline path's
+    const VkProg *bound_set = nullptr;        // shader objects: the stage set bound
+    // the geometry emulation's buffers B0-B3 for the draw being made (in the staging ring), 0 size: none
+    struct EmuBuf { VkBuffer b; VkDeviceSize off, size; } emu[4] = {};
     // Narrow barriers (CgCoreConfig.no_narrow_barriers off): buffer transfers between passes wait only for earlier
     // transfers whose bytes they meet. What the transfers since the last barrier wrote (w 1) and read (w 0):
     struct Pend { uint64_t lo, hi; uint8_t w; } pend[64];
@@ -379,8 +382,10 @@ struct Writes {
 
 void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) {
     Vk *v = e.v;
-    const StageBin &sb = p->st[st];
+    (void)p;
+    const StageBin &sb = *vp->bin[st];
     const CgShaderReflection *r = sb.refl;
+    const int ss = vp->state_of[st];   // whose bindings (the emulation's slots read the geometry stage's)
     VkWriteDescriptorSet *w = wr.w;
     VkDescriptorBufferInfo *bi = wr.bi;
     VkDescriptorImageInfo *ii = wr.ii;
@@ -396,7 +401,7 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
             uint32_t bank = res.bank;
             if (bank == 1 && vp->c1 && sb.c1_size) b = {vp->c1, vp->c1_off[st], sb.c1_size};
             else if (bank >= 3 && bank - 3 < CG_MAX_UBO) {
-                const CgRange &u = e.s.ubo[st][bank - 3];
+                const CgRange &u = e.s.ubo[ss][bank - 3];
                 VkBuffer buf;
                 VkDeviceSize off;
                 if (u.size && buf_of(v, u.addr, u.size, &buf, &off)) {
@@ -409,7 +414,7 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
             VkDescriptorImageInfo &im = ii[n];
             im = {e.dummy_sampler, vk_img_view(v, e.dummy, nullptr, 0), VK_IMAGE_LAYOUT_GENERAL};
             if (res.bank == 2 && res.offset >= 0x20 && (res.offset - 0x20) % 8 == 0 && (res.offset - 0x20) / 8 < CG_MAX_TEX) {
-                uint64_t h = e.s.tex[st][(res.offset - 0x20) / 8];
+                uint64_t h = e.s.tex[ss][(res.offset - 0x20) / 8];
                 const TexEntry *t = h ? e.b->bt->texture(handle_tex(h)) : nullptr;
                 const SampEntry *sm = h ? e.b->bt->sampler(handle_samp(h)) : nullptr;
                 Img *img = t ? vk_img_get(v, &t->img, 0) : nullptr;
@@ -420,6 +425,11 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
             }
             x.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, x.pImageInfo = &im;
             if (res.count > 1) e.unsupported++;   // texture arrays: one descriptor only
+        } else if (res.kind == CG_SHADER_RES_STORAGE && res.bank == 254 && res.offset % 16 == 0 && res.offset / 16 < 4 &&
+                   e.emu[res.offset / 16].size) {   // the geometry emulation's B0-B3
+            const Enc::EmuBuf &eb = e.emu[res.offset / 16];
+            bi[n] = {eb.b, eb.off, eb.size};
+            x.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, x.pBufferInfo = &bi[n];
         } else {
             // storage buffers, images and texel buffers of NVN 1 graphics stages: not yet
             e.unsupported++;
@@ -446,21 +456,227 @@ int bind_program(Enc &e, Program **out) {
         if (told++ < 4) vk_log(e.v, "core: draw skipped: program %u has no vertex stage object", e.s.program);
         return 0;
     }
-    if (e.bound_program != e.s.program && e.v->pipe_mode) {   // (the pipeline is bound at the draw, by its key)
+    if (e.bound_program != e.s.program) {   // (its stages are bound at the draw: the set depends on the primitive)
         e.bound_program = e.s.program;
-        for (uint32_t &g : e.pushed_gen) g = 0;
-        e.dirty |= D_VERTEX;
-    } else if (e.bound_program != e.s.program) {
-        // only the stages the device has enabled may be named (tessellation is not enabled)
-        VkShaderStageFlagBits st[3] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_GEOMETRY_BIT};
-        VkShaderEXT sh[3] = {vp->sh[CG_STAGE_VS], vp->sh[CG_STAGE_FS], vp->sh[CG_STAGE_GS]};
-        vkCmdBindShadersEXT(e.cb, e.v->has_geometry ? 3 : 2, st, sh);
-        e.bound_program = e.s.program;
-        for (uint32_t &g : e.pushed_gen) g = 0;
         e.dirty |= D_VERTEX;
     }
     *out = p;
     return 1;
+}
+
+// Shader objects: a stage set's stages bound (only the stages the device has enabled may be named: tessellation is
+// not); its descriptors pushed again
+void bind_set(Enc &e, const VkProg *set) {
+    if (e.v->pipe_mode || set == e.bound_set) return;
+    VkShaderStageFlagBits st[3] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_GEOMETRY_BIT};
+    VkShaderEXT sh[3] = {set->sh[CG_STAGE_VS], set->sh[CG_STAGE_FS], set->sh[CG_STAGE_GS]};
+    vkCmdBindShadersEXT(e.cb, e.v->has_geometry ? 3 : 2, st, sh);
+    e.bound_set = set;
+    for (uint32_t &g : e.pushed_gen) g = 0;
+}
+
+// The pipeline path's key for a draw of program p (variant: PipeDesc.variant) with topology class tc and the vertex
+// stage's inputs
+PipeDesc pipe_desc(Enc &e, const Program *p, int tc, int variant, uint32_t vs_inputs) {
+    PipeDesc d;
+    memset(&d, 0, sizeof d);
+    const State &s = e.s;
+    d.program = p->id, d.topo_class = (uint8_t)tc, d.polygon = (uint8_t)s.poly[2], d.variant = (uint8_t)variant;
+    const Pass &ps = *e.pass;
+    d.ncolor = (uint8_t)ps.ncolor;
+    uint32_t samples = 1;
+    for (uint32_t i = 0; i < ps.ncolor; i++)
+        if (ps.has_color[i]) {
+            d.color_fmt[i] = ps.color[i].view.format ? ps.color[i].view.format : ps.color[i].img.format;
+            if (ps.color[i].img.samples > 1) samples = ps.color[i].img.samples;
+        }
+    if (ps.has_depth) {
+        d.depth_fmt = ps.depth.view.format ? ps.depth.view.format : ps.depth.img.format;
+        if (ps.depth.img.samples > 1) samples = ps.depth.img.samples;
+    }
+    d.samples = (uint8_t)samples;
+    for (int i = 0; i < CG_MAX_VERTEX; i++)
+        if (s.va[i].format) d.attr_mask |= 1u << i, d.attr[i] = s.va[i];
+    memcpy(d.stride, s.stride, sizeof d.stride), memcpy(d.divisor, s.divisor, sizeof d.divisor);
+    d.blend_en = s.blend_en;
+    for (int i = 0; i < CG_MAX_COLOR; i++) memcpy(d.blend[i], s.blend[i] + 1, sizeof d.blend[i]);
+    d.chmask = s.chmask, d.a2c = (uint8_t)(s.ms[2] != 0), d.depth_clamp = (uint8_t)(s.flags[CG_FLAG_DEPTH_CLAMP] != 0);
+    pipe_normalize(&d, e.v->statics, vs_inputs);
+    return d;
+}
+
+// The pipeline for a key (counted); NULL: being built or failed, the draw waits for a later frame
+VkPipeline pipe_get(Enc &e, const PipeDesc &d) {
+    uint64_t t0 = plat_now_ns();
+    VkPipeline pl = vk_pipe_for(e.v, d, e.b->sync);
+    e.b->pipeline_wait_ns += plat_now_ns() - t0;
+    if (!pl) e.b->pipeline_waits++;
+    return pl;
+}
+
+// One push of a stage set's descriptors and its push constants (zeros) at a bind point
+void push_set(Enc &e, const Program *p, const VkProg *vp, VkPipelineBindPoint at) {
+    static thread_local Writes wr;
+    wr.n = 0;
+    for (int st = 0; st < CG_STAGES; st++)
+        if (vp->set_of[st] >= 0) push_stage(e, p, vp, st, wr);
+    if (wr.n) vkCmdPushDescriptorSetKHR(e.cb, at, vp->layout, 0, wr.n, wr.w);
+    static const uint8_t zeros[256] = {};
+    for (int st = 0; st < CG_STAGES; st++)
+        if (vp->set_of[st] >= 0 && vp->bin[st]->refl->push_constant_bytes)
+            vkCmdPushConstants(e.cb, vp->layout, vp->bits[st], 0,
+                               vp->bin[st]->refl->push_constant_bytes < 256 ? vp->bin[st]->refl->push_constant_bytes : 256, zeros);
+}
+
+// The draw command itself (its index buffer bound); 0: not made (counted as skipped)
+int issue(Enc &e, const CgRecHdr *h) {
+    if (h->op == CG_REC_DRAW) {
+        const CgRecDraw *d = (const CgRecDraw *)(h + 1);
+        vkCmdDraw(e.cb, (uint32_t)d->count, (uint32_t)d->instances, (uint32_t)d->first, (uint32_t)d->base_instance);
+        return 1;
+    }
+    int itype = h->op == CG_REC_DRAW_IDX ? ((const CgRecDrawIdx *)(h + 1))->index_type : ((const CgRecDrawIdxInd *)(h + 1))->index_type;
+    uint64_t ibuf = h->op == CG_REC_DRAW_IDX ? ((const CgRecDrawIdx *)(h + 1))->ibuf : ((const CgRecDrawIdxInd *)(h + 1))->ibuf;
+    VkIndexType it = itype == 2 ? VK_INDEX_TYPE_UINT32 : itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT8_EXT;
+    if (it == VK_INDEX_TYPE_UINT8_EXT && !e.v->has_uint8_index) {
+        e.unsupported++;
+        e.b->draws_skipped++;
+        return 0;
+    }
+    VkBuffer b;
+    VkDeviceSize off;
+    if (!buf_of(e.v, ibuf, 1, &b, &off)) {
+        e.b->draws_skipped++;
+        return 0;
+    }
+    vkCmdBindIndexBuffer(e.cb, b, off, it);
+    if (h->op == CG_REC_DRAW_IDX) {
+        const CgRecDrawIdx *d = (const CgRecDrawIdx *)(h + 1);
+        vkCmdDrawIndexed(e.cb, (uint32_t)d->count, (uint32_t)d->instances, 0, d->base_vertex, (uint32_t)d->base_instance);
+    } else {
+        const CgRecDrawIdxInd *d = (const CgRecDrawIdxInd *)(h + 1);
+        VkBuffer ib;
+        VkDeviceSize io;
+        if (buf_of(e.v, d->ind, 20, &ib, &io)) vkCmdDrawIndexedIndirect(e.cb, ib, io, 1, 20);
+    }
+    return 1;
+}
+
+// ---- the geometry emulation (gfx/shader/README.md, "Geometry emulation")
+
+// n bytes of the staging ring at the device's storage buffer alignment (zeroed with zero), for the emulation's buffers
+uint8_t *emu_alloc(Enc &e, uint64_t n, Enc::EmuBuf *out, int zero) {
+    uint64_t align = e.v->props.limits.minStorageBufferOffsetAlignment, off;
+    if (align < 16) align = 16;
+    uint8_t *m = vk_staging(e.v, n + align, &off);
+    if (!m) return nullptr;
+    uint64_t a = (off + align - 1) / align * align;
+    m += a - off;
+    if (zero) memset(m, 0, n);
+    *out = Enc::EmuBuf{e.v->staging, a, n};
+    return m;
+}
+
+void begin_rendering(Enc &e, const Pass &p, int load);
+
+// A draw of a program whose geometry stage is emulated: the storing vertex stage with the rasteriser off (B0), the
+// compute program over the input primitives (B2, B3), the draw stage and the pixel stage indirectly
+void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
+    Vk *v = e.v;
+    VkProg *vp = (VkProg *)p->be;
+    int t = gs_input(prim);
+    VkProg *ds = t >= 0 ? vp->topo[t] : nullptr, *cs = t >= 0 ? vp->emu_cs[t] : nullptr;
+    int instances = h->op == CG_REC_DRAW ? ((const CgRecDraw *)(h + 1))->instances
+                  : h->op == CG_REC_DRAW_IDX ? ((const CgRecDrawIdx *)(h + 1))->instances : 0;
+    if (!ds || !cs || instances != 1) {   // (instanced and indirect draws: not yet)
+        e.unsupported++, e.b->draws_skipped++, e.b->gs_skipped++;
+        return;
+    }
+    const CgShaderReflection *cr = p->gs_cs[t].refl;
+    uint32_t V = cr->emulation_input_vertices, I = cr->geometry_invocations ? cr->geometry_invocations : 1;
+    uint32_t R = cr->emulation_region_vertices, WG = cr->emulation_workgroup ? cr->emulation_workgroup : 32;
+    // the vertices the draw uses, in order, as gl_VertexIndex values, and its input primitives (gfx/core/geometry.cpp)
+    static thread_local std::vector<uint32_t> vx, list;
+    const void *indices = nullptr;
+    if (h->op == CG_REC_DRAW_IDX) {
+        const CgRecDrawIdx *d = (const CgRecDrawIdx *)(h + 1);
+        uint32_t size = d->index_type == 2 ? 4 : d->index_type == 1 ? 2 : 1;
+        const PoolBuf *pb = d->count > 0 ? vk_mem_find(v, d->ibuf, (uint64_t)d->count * size) : nullptr;
+        if (!pb || !pb->cpu_visible) {   // (indices only the GPU has: not yet)
+            e.unsupported++, e.b->draws_skipped++, e.b->gs_skipped++;
+            return;
+        }
+        indices = (const void *)(uintptr_t)d->ibuf;
+    }
+    uint32_t top = 0;
+    if (!gs_vertices(h, indices, e.s.restart, vx, &top) || !gs_assemble(prim, vx.data(), vx.size(), list) || list.empty())
+        return;   // (nothing drawn)
+    uint32_t P = (uint32_t)(list.size() / V);
+    const GsSizes sz = gs_sizes(P, top, V, I, R, WG);
+    const uint32_t groups = sz.groups;
+    const uint64_t b0 = sz.b0, b1 = sz.b1, b2 = sz.b2;
+    // the draw's pipelines first: none ready, nothing is recorded
+    VkPipeline store = VK_NULL_HANDLE, drawp = VK_NULL_HANDLE;
+    uint32_t topo = ds->bin[CG_STAGE_VS]->refl->emulation_topology;   // 0 points, 1 lines, 4 triangles (GL's)
+    int lc = topo == 0 ? 0 : topo == 1 ? 1 : 2;
+    if (v->pipe_mode) {
+        store = pipe_get(e, pipe_desc(e, p, topo_class(prim), 0, p->sum.st[CG_STAGE_VS].inputs));
+        drawp = store ? pipe_get(e, pipe_desc(e, p, lc, 1 + t, 0)) : VK_NULL_HANDLE;
+        if (!store || !drawp) {
+            e.b->draws_skipped++;
+            return;
+        }
+    }
+    if (b0 > (64ull << 20) || b2 > (64ull << 20)) {   // (a far vertex index or a huge draw: not yet)
+        e.unsupported++, e.b->draws_skipped++, e.b->gs_skipped++;
+        return;
+    }
+    uint8_t *m1 = emu_alloc(e, b1, &e.emu[1], 1), *m3 = m1 ? emu_alloc(e, 32, &e.emu[3], 1) : nullptr;
+    if (!m3 || !emu_alloc(e, b0, &e.emu[0], 0) || !emu_alloc(e, b2, &e.emu[2], 0)) {
+        memset(e.emu, 0, sizeof e.emu);
+        e.b->draws_skipped++;
+        return;
+    }
+    memcpy(m1, list.data(), list.size() * 4);
+    memcpy(m3 + 16, &P, 4);
+    // 1. the vertex stage stores every vertex the draw uses (B0), the rasteriser off
+    if (v->pipe_mode) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, store);
+    else bind_set(e, vp);   // (the vertex stage alone: no pixel stage, no geometry stage)
+    int ok;
+    if (prim != e.s.prim) vkCmdSetPrimitiveTopology(e.cb, topology(prim, &ok)), e.s.prim = prim;
+    set_dynamic(e);
+    set_vertex(e, p);
+    push_set(e, p, vp, VK_PIPELINE_BIND_POINT_GRAPHICS);
+    vkCmdSetRasterizerDiscardEnable(e.cb, VK_TRUE);
+    if (!issue(e, h)) {
+        memset(e.emu, 0, sizeof e.emu);
+        e.dirty |= D_ALL, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
+        return;
+    }
+    // 2. the compute program: the input primitives' emitted vertices (B2) and the draw's arguments (B3)
+    vkCmdEndRendering(e.cb);
+    vk_barrier_all(e.cb);
+    vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cs->cs_pipe);
+    push_set(e, p, cs, VK_PIPELINE_BIND_POINT_COMPUTE);
+    vkCmdDispatch(e.cb, groups, I, 1);
+    vk_barrier_all(e.cb);
+    e.b->barriers += 2, e.b->gs_draws++, e.b->gs_primitives += P;
+    // 3. the pass again (its attachments loaded), the draw stage and the pixel stage over B2
+    begin_rendering(e, *e.pass, 1);
+    if (v->pipe_mode) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, drawp);
+    else bind_set(e, ds);
+    vkCmdSetRasterizerDiscardEnable(e.cb, e.s.flags[CG_FLAG_RASTER_DISCARD] ? VK_TRUE : VK_FALSE);
+    vkCmdSetPrimitiveTopology(e.cb, lc == 0 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : lc == 1 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+                                                                                    : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    vkCmdSetPrimitiveRestartEnable(e.cb, VK_FALSE);
+    if (!(v->statics & PS_VERTEX)) vkCmdSetVertexInputEXT(e.cb, 0, nullptr, 0, nullptr);
+    push_set(e, p, ds, VK_PIPELINE_BIND_POINT_GRAPHICS);
+    vkCmdDrawIndirect(e.cb, e.emu[3].b, e.emu[3].off, 1, 16);
+    // what the next draw finds bound is none of its own
+    memset(e.emu, 0, sizeof e.emu);
+    e.s.prim = -1, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
+    e.dirty |= D_VERTEX | D_TOPOLOGY | D_MISC;
+    for (uint32_t &g : e.pushed_gen) g = 0;
 }
 
 void draw(Enc &e, const CgRecHdr *h) {
@@ -479,36 +695,27 @@ void draw(Enc &e, const CgRecHdr *h) {
         e.b->draws_skipped++;
         return;
     }
-    if (e.v->pipe_mode) {   // the pipeline of this program and the state the device cannot set dynamically
-        PipeDesc d;
-        memset(&d, 0, sizeof d);
-        const State &s = e.s;
-        d.program = s.program, d.topo_class = (uint8_t)topo_class(prim), d.polygon = (uint8_t)s.poly[2];
-        const Pass &ps = *e.pass;
-        d.ncolor = (uint8_t)ps.ncolor;
-        uint32_t samples = 1;
-        for (uint32_t i = 0; i < ps.ncolor; i++)
-            if (ps.has_color[i]) {
-                d.color_fmt[i] = ps.color[i].view.format ? ps.color[i].view.format : ps.color[i].img.format;
-                if (ps.color[i].img.samples > 1) samples = ps.color[i].img.samples;
-            }
-        if (ps.has_depth) {
-            d.depth_fmt = ps.depth.view.format ? ps.depth.view.format : ps.depth.img.format;
-            if (ps.depth.img.samples > 1) samples = ps.depth.img.samples;
+    if (p->emulated) {
+        draw_emulated(e, h, p, prim);
+        return;
+    }
+    int variant = 0;
+    if (p->st[CG_STAGE_GS].present) {   // the set with the geometry stage for the draw's input topology
+        int t = gs_input(prim);
+        vp = t >= 0 ? vp->topo[t] : nullptr, variant = 1 + t;
+        if (!vp) {
+            e.unsupported++;
+            e.b->draws_skipped++;
+            return;
         }
-        d.samples = (uint8_t)samples;
-        for (int i = 0; i < CG_MAX_VERTEX; i++)
-            if (s.va[i].format) d.attr_mask |= 1u << i, d.attr[i] = s.va[i];
-        memcpy(d.stride, s.stride, sizeof d.stride), memcpy(d.divisor, s.divisor, sizeof d.divisor);
-        d.blend_en = s.blend_en;
-        for (int i = 0; i < CG_MAX_COLOR; i++) memcpy(d.blend[i], s.blend[i] + 1, sizeof d.blend[i]);
-        d.chmask = s.chmask, d.a2c = (uint8_t)(s.ms[2] != 0), d.depth_clamp = (uint8_t)(s.flags[CG_FLAG_DEPTH_CLAMP] != 0);
-        pipe_normalize(&d, e.v->statics, p->sum.st[CG_STAGE_VS].inputs);
-        uint64_t t0 = plat_now_ns();
-        VkPipeline pl = vk_pipe_for(e.v, d, e.b->sync);
-        e.b->pipeline_wait_ns += plat_now_ns() - t0;
+    }
+    if (vp != e.bound_set) for (uint32_t &g : e.pushed_gen) g = 0;   // (another layout)
+    bind_set(e, vp);
+    e.bound_set = vp;
+    if (e.v->pipe_mode) {   // the pipeline of this program and the state the device cannot set dynamically
+        VkPipeline pl = pipe_get(e, pipe_desc(e, p, topo_class(prim), variant, p->sum.st[CG_STAGE_VS].inputs));
         if (!pl) {   // being built (or failed): the draw waits for a later frame
-            e.b->draws_skipped++, e.b->pipeline_waits++;
+            e.b->draws_skipped++;
             return;
         }
         if (pl != e.bound_pipe) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl), e.bound_pipe = pl;
@@ -540,8 +747,8 @@ void draw(Enc &e, const CgRecHdr *h) {
     if (vp->push_bytes) {
         static const uint8_t zeros[256] = {};
         for (int st = 0; st < CG_STAGES; st++)
-            if (vp->set_of[st] >= 0 && p->st[st].refl->push_constant_bytes)
-                vkCmdPushConstants(e.cb, vp->layout, vp->bits[st], 0, p->st[st].refl->push_constant_bytes < 256 ? p->st[st].refl->push_constant_bytes : 256, zeros);
+            if (vp->set_of[st] >= 0 && vp->bin[st]->refl->push_constant_bytes)
+                vkCmdPushConstants(e.cb, vp->layout, vp->bits[st], 0, vp->bin[st]->refl->push_constant_bytes < 256 ? vp->bin[st]->refl->push_constant_bytes : 256, zeros);
     }
     if (e.b->trace) {
         State &s = e.s;
@@ -612,38 +819,11 @@ void draw(Enc &e, const CgRecHdr *h) {
                 }
             }
     }
-    if (h->op == CG_REC_DRAW) {
-        const CgRecDraw *d = (const CgRecDraw *)(h + 1);
-        vkCmdDraw(e.cb, (uint32_t)d->count, (uint32_t)d->instances, (uint32_t)d->first, (uint32_t)d->base_instance);
-        return;
-    }
-    int itype = h->op == CG_REC_DRAW_IDX ? ((const CgRecDrawIdx *)(h + 1))->index_type : ((const CgRecDrawIdxInd *)(h + 1))->index_type;
-    uint64_t ibuf = h->op == CG_REC_DRAW_IDX ? ((const CgRecDrawIdx *)(h + 1))->ibuf : ((const CgRecDrawIdxInd *)(h + 1))->ibuf;
-    VkIndexType it = itype == 2 ? VK_INDEX_TYPE_UINT32 : itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT8_EXT;
-    if (it == VK_INDEX_TYPE_UINT8_EXT && !e.v->has_uint8_index) {
-        e.unsupported++;
-        e.b->draws_skipped++;
-        return;
-    }
-    VkBuffer b;
-    VkDeviceSize off;
-    if (!buf_of(e.v, ibuf, 1, &b, &off)) {
-        e.b->draws_skipped++;
-        return;
-    }
-    vkCmdBindIndexBuffer(e.cb, b, off, it);
-    if (h->op == CG_REC_DRAW_IDX) {
-        const CgRecDrawIdx *d = (const CgRecDrawIdx *)(h + 1);
-        vkCmdDrawIndexed(e.cb, (uint32_t)d->count, (uint32_t)d->instances, 0, d->base_vertex, (uint32_t)d->base_instance);
-    } else {
-        const CgRecDrawIdxInd *d = (const CgRecDrawIdxInd *)(h + 1);
-        VkBuffer ib;
-        VkDeviceSize io;
-        if (buf_of(e.v, d->ind, 20, &ib, &io)) vkCmdDrawIndexedIndirect(e.cb, ib, io, 1, 20);
-    }
+    issue(e, h);
 }
 
-void begin_pass(Enc &e, const Pass &p) {
+// The pass's rendering; load: every attachment loaded (the pass again, after the geometry emulation's dispatch)
+void begin_rendering(Enc &e, const Pass &p, int load) {
     Vk *v = e.v;
     VkRenderingAttachmentInfo ca[CG_MAX_COLOR], da, sa;
     uint32_t nc = p.ncolor;
@@ -655,7 +835,7 @@ void begin_pass(Enc &e, const Pass &p) {
         im->gpu_written = 1;
         ca[i].imageView = vk_img_view(v, im, &p.color[i].view, 1);
         ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        ca[i].loadOp = p.load[i] == LOAD_CLEAR ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        ca[i].loadOp = p.load[i] == LOAD_CLEAR && !load ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         if (format_info(p.color[i].img.format).kind == FMT_COLOR_INT) memcpy(ca[i].clearValue.color.uint32, p.clear[i].u, 16);
         else memcpy(ca[i].clearValue.color.float32, p.clear[i].f, 16);
@@ -670,11 +850,11 @@ void begin_pass(Enc &e, const Pass &p) {
             da = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             da.imageView = vk_img_view(v, im, &p.depth.view, 1);
             da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-            da.loadOp = p.load_depth == LOAD_CLEAR ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+            da.loadOp = p.load_depth == LOAD_CLEAR && !load ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
             da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             da.clearValue.depthStencil = {p.clear_depth, p.clear_stencil};
             sa = da;
-            sa.loadOp = p.load_stencil == LOAD_CLEAR ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+            sa.loadOp = p.load_stencil == LOAD_CLEAR && !load ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
             if (im->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &da;
             if (im->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &sa;
         }
@@ -684,6 +864,7 @@ void begin_pass(Enc &e, const Pass &p) {
     e.in_pass = 1, e.pass = &p;
     v->cur_in_pass = 1;
 }
+void begin_pass(Enc &e, const Pass &p) { begin_rendering(e, p, 0); }
 
 void clear_in_pass(Enc &e, const CgRecHdr *h) {
     const Pass &p = *e.pass;
@@ -1034,6 +1215,7 @@ static void *pipe_build(void *self, const PipeDesc &d) {
     Vk *v = (Vk *)self;
     Program *p = v->progs_ref ? programs_get(v->progs_ref, d.program) : nullptr;
     VkProg *vp = p ? (VkProg *)p->be : nullptr;
+    if (vp && d.variant) vp = d.variant <= 5 ? vp->topo[d.variant - 1] : nullptr;   // per input topology (geometry)
     if (!vp || !vp->mod[CG_STAGE_VS]) return nullptr;
     VkPipelineShaderStageCreateInfo st[3];
     uint32_t nst = 0;

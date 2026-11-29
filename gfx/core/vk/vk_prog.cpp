@@ -47,10 +47,13 @@ static VkDescriptorType desc_type(uint8_t kind) {
     }
 }
 
-int vk_program_build(void *self, Program *p) {
-    Vk *v = (Vk *)self;
-    VkProg *vp = new VkProg;
+// One set of stages (bins by stage slot; state: whose bound state each slot reads) into vp: its push-descriptor set
+// layout, pipeline layout, compiler constants and shader objects, or modules on the pipeline path or with as_modules
+// (a compute set: its pipeline is made from the module). 0 with p->why set when it fails; vp is released by the caller
+static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], const int state[CG_STAGES], VkProg *vp,
+                     int as_modules) {
     for (int &s : vp->set_of) s = -1;
+    for (int s = 0; s < CG_STAGES; s++) vp->bin[s] = bins[s], vp->state_of[s] = state[s];
     static const int order[] = {CG_STAGE_VS, CG_STAGE_TCS, CG_STAGE_TES, CG_STAGE_GS, CG_STAGE_FS, CG_STAGE_CS};
     std::vector<VkDescriptorSetLayout> sets;
     std::vector<VkPushConstantRange> push;
@@ -58,8 +61,8 @@ int vk_program_build(void *self, Program *p) {
     int nstages = 0;
     uint32_t base = 0;
     for (int s : order) {
-        StageBin &b = p->st[s];
-        if (!b.present || !b.refl) continue;
+        if (!bins[s] || !bins[s]->refl) continue;
+        const StageBin &b = *bins[s];
         nstages++;
         vp->binding_base[s] = base;
         uint32_t top = 0;
@@ -79,8 +82,6 @@ int vk_program_build(void *self, Program *p) {
                                           VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, (uint32_t)bl.size(), bl.data()};
     if (vkCreateDescriptorSetLayout(v->dev, &li, nullptr, &vp->set[0])) {
         snprintf(p->why, sizeof p->why, "no descriptor set layout for %zu bindings", bl.size());
-        p->be = vp;
-        vk_program_release(self, p);
         return 0;
     }
     sets.push_back(vp->set[0]);
@@ -94,8 +95,8 @@ int vk_program_build(void *self, Program *p) {
     code.reserve(6);
     for (int k = 0; k < 6; k++) {
         int s = order[k];
-        StageBin &b = p->st[s];
-        if (!b.present || !b.refl) continue;
+        if (!bins[s] || !bins[s]->refl) continue;
+        const StageBin &b = *bins[s];
         code.push_back(with_binding_base(b.spirv, b.words, vp->binding_base[s]));
         if (const char *dir = getenv("CG_VK_DUMP_SPV")) {   // diagnosis: every stage's SPIR-V as the device gets it
             char path[512];
@@ -108,7 +109,7 @@ int vk_program_build(void *self, Program *p) {
         }
         VkShaderStageFlags next = 0;
         for (int j = k + 1; j < 5; j++)
-            if (p->st[order[j]].present) {
+            if (bins[order[j]] && bins[order[j]]->refl) {
                 next = stage_bit(order[j]);
                 break;
             }
@@ -121,15 +122,13 @@ int vk_program_build(void *self, Program *p) {
         ci.push_back(c);
         which.push_back(s);
     }
-    if (v->pipe_mode) {   // the pipeline path: modules, made into pipelines per key (vk_pipe.cpp)
+    if (v->pipe_mode || as_modules) {   // the pipeline path: modules, made into pipelines per key (vk_exec.cpp)
         for (size_t i = 0; i < which.size(); i++) {
             VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, ci[i].codeSize,
                                            (const uint32_t *)ci[i].pCode};
             VkResult r = vkCreateShaderModule(v->dev, &mi, nullptr, &vp->mod[which[i]]);
             if (r) {
                 snprintf(p->why, sizeof p->why, "vkCreateShaderModule failed (%d)", (int)r);
-                p->be = vp;
-                vk_program_release(self, p);
                 return 0;
             }
             vp->bits[which[i]] = stage_bit(which[i]);
@@ -139,8 +138,6 @@ int vk_program_build(void *self, Program *p) {
         VkResult r = ci.empty() ? VK_ERROR_UNKNOWN : vkCreateShadersEXT(v->dev, (uint32_t)ci.size(), ci.data(), nullptr, out.data());
         if (r) {
             snprintf(p->why, sizeof p->why, "vkCreateShadersEXT failed (%d)", (int)r);
-            p->be = vp;
-            vk_program_release(self, p);
             return 0;
         }
         for (size_t i = 0; i < which.size(); i++) vp->sh[which[i]] = out[i], vp->bits[which[i]] = stage_bit(which[i]);
@@ -149,14 +146,78 @@ int vk_program_build(void *self, Program *p) {
     uint64_t align = v->props.limits.minUniformBufferOffsetAlignment, total = 0;
     for (int s = 0; s < CG_STAGES; s++) {
         vp->c1_off[s] = total;
-        if (p->st[s].present && p->st[s].c1_size) total += (p->st[s].c1_size + align - 1) / align * align;
+        if (bins[s] && bins[s]->refl && bins[s]->c1_size) total += (bins[s]->c1_size + align - 1) / align * align;
     }
     if (total) {
         vp->c1 = vk_buffer(v, total, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &vp->c1a);
         for (int s = 0; vp->c1 && s < CG_STAGES; s++)
-            if (p->st[s].present && p->st[s].c1_size)
-                memcpy((uint8_t *)vp->c1a.map + vp->c1_off[s], p->st[s].code.data() + p->st[s].c1_off, p->st[s].c1_size);
+            if (bins[s] && bins[s]->refl && bins[s]->c1_size)
+                memcpy((uint8_t *)vp->c1a.map + vp->c1_off[s], bins[s]->code.data() + bins[s]->c1_off, bins[s]->c1_size);
+    }
+    return 1;
+}
+
+static void release_set(Vk *v, VkProg *vp) {
+    if (!vp) return;
+    for (VkShaderEXT s : vp->sh)
+        if (s) vkDestroyShaderEXT(v->dev, s, nullptr);
+    for (VkShaderModule m : vp->mod)
+        if (m) vkDestroyShaderModule(v->dev, m, nullptr);
+    for (VkDescriptorSetLayout l : vp->set)
+        if (l) vkDestroyDescriptorSetLayout(v->dev, l, nullptr);
+    if (vp->layout) vkDestroyPipelineLayout(v->dev, vp->layout, nullptr);
+    if (vp->cs_pipe) vkDestroyPipeline(v->dev, vp->cs_pipe, nullptr);
+    if (vp->c1) vkDestroyBuffer(v->dev, vp->c1, nullptr), vkFreeMemory(v->dev, vp->c1a.mem, nullptr);
+    for (VkProg *x : vp->topo) release_set(v, x);
+    for (VkProg *x : vp->emu_cs) release_set(v, x);
+    delete vp;
+}
+
+// The program's stages; with a geometry stage one set per input topology besides (the program's stages with that
+// geometry stage); with the geometry emulation (Program::emulated) the storing vertex stage alone, and per input
+// topology the draw stage with the pixel stage and the compute program (a compute pipeline)
+int vk_program_build(void *self, Program *p) {
+    Vk *v = (Vk *)self;
+    if (p->st[CG_STAGE_GS].present && !p->emulated && !v->has_geometry) {   // (no vertex stage stores either: vk_dev.cpp)
+        snprintf(p->why, sizeof p->why, "a geometry stage: the device has none and cannot emulate them");
+        return 0;
+    }
+    VkProg *vp = new VkProg;
+    const StageBin *bins[CG_STAGES] = {};
+    int state[CG_STAGES];
+    for (int s = 0; s < CG_STAGES; s++) bins[s] = p->st[s].present ? &p->st[s] : nullptr, state[s] = s;
+    bins[CG_STAGE_GS] = nullptr;   // (per input topology below)
+    if (p->emulated) bins[CG_STAGE_FS] = nullptr;   // the vertex stage stores, with the rasteriser off
+    int ok = build_set(v, p, bins, state, vp, 0);
+    for (int t = 0; ok && p->st[CG_STAGE_GS].present && t < 5; t++) {
+        if (!p->gs_ds[t].refl || (p->emulated && !p->gs_cs[t].refl)) continue;
+        const StageBin *db[CG_STAGES] = {}, *cb[CG_STAGES] = {};
+        int ds[CG_STAGES], cs[CG_STAGES];
+        for (int s = 0; s < CG_STAGES; s++) db[s] = bins[s], ds[s] = cs[s] = s;
+        db[CG_STAGE_FS] = p->st[CG_STAGE_FS].present ? &p->st[CG_STAGE_FS] : nullptr;
+        vp->topo[t] = new VkProg;
+        if (!p->emulated) {   // the program's stages with this geometry stage
+            db[CG_STAGE_GS] = &p->gs_ds[t];
+            ok = build_set(v, p, db, ds, vp->topo[t], 0);
+            continue;
+        }
+        db[CG_STAGE_VS] = &p->gs_ds[t], ds[CG_STAGE_VS] = CG_STAGE_GS;   // the draw stage: the geometry stage's bindings
+        cb[CG_STAGE_CS] = &p->gs_cs[t], cs[CG_STAGE_CS] = CG_STAGE_GS;
+        vp->emu_cs[t] = new VkProg;
+        ok = build_set(v, p, db, ds, vp->topo[t], 0) && build_set(v, p, cb, cs, vp->emu_cs[t], 1);
+        if (ok) {
+            VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
+                        vp->emu_cs[t]->mod[CG_STAGE_CS], "main", nullptr};
+            ci.layout = vp->emu_cs[t]->layout;
+            VkResult r = vkCreateComputePipelines(v->dev, v->pcache, 1, &ci, nullptr, &vp->emu_cs[t]->cs_pipe);
+            if (r) snprintf(p->why, sizeof p->why, "geometry emulation: vkCreateComputePipelines failed (%d)", (int)r), ok = 0;
+        }
+    }
+    if (!ok) {
+        release_set(v, vp);
+        return 0;
     }
     p->be = vp;
     return 1;
@@ -167,15 +228,7 @@ void vk_program_release(void *self, Program *p) {
     VkProg *vp = (VkProg *)p->be;
     if (!vp) return;
     if (v->pipes) vk_pipe_free(v);   // (the core is going: its pipelines and their builds go before the modules)
-    for (VkShaderEXT s : vp->sh)
-        if (s) vkDestroyShaderEXT(v->dev, s, nullptr);
-    for (VkShaderModule m : vp->mod)
-        if (m) vkDestroyShaderModule(v->dev, m, nullptr);
-    for (VkDescriptorSetLayout l : vp->set)
-        if (l) vkDestroyDescriptorSetLayout(v->dev, l, nullptr);
-    if (vp->layout) vkDestroyPipelineLayout(v->dev, vp->layout, nullptr);
-    if (vp->c1) vkDestroyBuffer(v->dev, vp->c1, nullptr), vkFreeMemory(v->dev, vp->c1a.mem, nullptr);
-    delete vp;
+    release_set(v, vp);
     p->be = nullptr;
 }
 

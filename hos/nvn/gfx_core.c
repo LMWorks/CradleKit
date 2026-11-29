@@ -8,6 +8,7 @@
 // a replay's default), CORE_TARGET_MERGE=0, CORE_HOIST=0, CORE_CLEAR_LOAD=0, CORE_VERSION=0, CORE_NARROW_BARRIERS=0 (the
 // pass builder's rules off, for the A/B), CORE_ASTC=rgba8|bc3|bc7, CORE_ASTC_ALL=1, CORE_ASTC_CACHE=0,
 // CORE_CACHE_DIR=<dir>, CORE_PIPELINES=1 (pipelines where the device has shader objects, for the A/B),
+// CORE_GEOMETRY_EMULATION=1 (geometry stages through the emulation where the device has them, for the A/B),
 // CORE_LOG_EVERY=<frames> (the core's counter line), CORE_DUMP_FRAME=<n> and CORE_DUMP_DIR=<dir> (the passes of frame
 // n as images, cradlegfx/core.h).
 // The CPU-visible side effects of a batch (gfx_fx.c): the guest-memory copies of its uniform updates, buffer copies
@@ -79,6 +80,7 @@ static CgCore *core_get(void) {
         cc.astc_all = cfg_get("CORE_ASTC_ALL") && !strcmp(cfg_get("CORE_ASTC_ALL"), "1");
         cc.no_astc_cache = setting_off("CORE_ASTC_CACHE");
         cc.pipelines = cfg_get("CORE_PIPELINES") && !strcmp(cfg_get("CORE_PIPELINES"), "1");
+        cc.geometry_emulation = cfg_get("CORE_GEOMETRY_EMULATION") && !strcmp(cfg_get("CORE_GEOMETRY_EMULATION"), "1");
         cc.cache_dir = cfg_get("CORE_CACHE_DIR") ? cfg_get("CORE_CACHE_DIR") : "cache";
         cc.log_every = every ? atoi(every) : 0;
         const char *df = cfg_get("CORE_DUMP_FRAME");
@@ -850,6 +852,9 @@ static void core_save(void) {
            "them; GPU %.1f ms over the run", (unsigned long long)t.astc_uploads,
            (unsigned long long)t.astc_bc_uploads, (unsigned long long)t.astc_cache_hits,
            (unsigned long long)t.astc_cache_misses, t.astc_upload_ns / 1e6, t.gpu_ns / 1e6);
+    if (t.gs_draws || t.gs_skipped)
+        rt_log("core: geometry emulated: %llu draws, %llu input primitives, %llu draws not made", (unsigned long long)t.gs_draws,
+               (unsigned long long)t.gs_primitives, (unsigned long long)t.gs_skipped);
 }
 static void core_exit_release(void) {
     CgCore *c = __atomic_exchange_n(&core, NULL, __ATOMIC_ACQ_REL);

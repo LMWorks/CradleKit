@@ -191,6 +191,7 @@ struct Batch {
     uint64_t astc_bc_uploads, astc_cache_hits, astc_cache_misses, astc_upload_ns;
     uint64_t pipeline_waits, pipeline_wait_ns;   // the pipeline path: draws skipped for a pipeline being built; time looking up
                                                  // (and, sync, building) pipelines
+    uint64_t gs_draws, gs_primitives, gs_skipped;   // the geometry emulation (CgCoreFrameStats)
     uint64_t gpu_ns;                     // GPU time of batches found done (an earlier batch's, not this one's)
 };
 struct Backend {
@@ -215,7 +216,23 @@ struct Backend {
     void (*queue_lock)(void *self, int lock);
     void (*program_release)(void *self, Program *p);
     int (*cpu_visible)(void *self, uint64_t addr, uint64_t size);   // [addr, addr + size) is guest memory the CPU sees
+    int emulate_geometry;   // geometry stages through the emulation (programs_new): the device has none, or asked for
 };
 Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why);   // vk/vk_core.cpp
+
+// ---- the geometry emulation's backend-neutral half (geometry.cpp; gfx/shader/README.md, "Geometry emulation")
+// The geometry stage's input topology for an NVN primitive (CG_SHADER_POINTS...); -1: one the emulation does not
+// assemble (triangle strips with adjacency, patches, quads, line loops, polygons)
+int gs_input(int prim);
+// The vertices a draw (CG_REC_DRAW, or CG_REC_DRAW_IDX with its indices as the CPU sees them) uses in order, as
+// gl_VertexIndex values (restarts as ~0u), and the highest; 0: none, or another op
+int gs_vertices(const CgRecHdr *h, const void *indices, int restart, std::vector<uint32_t> &vx, uint32_t *top);
+// The input primitives (B1): each primitive's vertices in Vulkan's order, strips, fans and restarts resolved; 0: a
+// primitive it does not assemble
+int gs_assemble(int prim, const uint32_t *vx, size_t n, std::vector<uint32_t> &out);
+// The buffers' sizes for P input primitives, the highest vertex index top and the compute program's reflection
+// (V emulation_input_vertices, I invocations, R emulation_region_vertices, WG emulation_workgroup)
+struct GsSizes { uint32_t groups; uint64_t b0, b1, b2; };
+GsSizes gs_sizes(uint32_t P, uint32_t top, uint32_t V, uint32_t I, uint32_t R, uint32_t WG);
 
 }   // namespace cg

@@ -1,0 +1,850 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The native Ampere front end's graphics-only instructions run on a GPU: hand-assembled NVN 2 stages (the control section
+// and code area with its program header, as the console's driver hands them) translated by cg_shader_translate, drawn
+// through Vulkan (dynamic rendering) into an 8 x 8 RGBA32_UINT target (and a D32_SFLOAT depth target), read back and
+// compared with a model of each instruction from its documented semantics (nxnative's Ryujinx, Mesa NAK, Eden's
+// Maxwell; no hardware: CUDA has no graphics, so these are the definitions' results, not the console's).
+//
+// The geometry: one triangle (-1, -1), (3, -1), (-1, 3) covering the target, w = 1, each vertex with a generic of its
+// own position (x, y, 0.25, 1) and one of (10 + v, 20 + v, 30 + v, 40 + v); for the geometry stage a point the stage
+// expands into a quad over the target's left half. An interpolated value is compared within 2^-16 (the rasteriser's
+// interpolation, the only inexact step); everything else exactly. The y axis is taken from the first pixel (the model
+// does not know whether the translator's position flips it), and has to hold for the whole image.
+//
+//   CG_TEST_VK_DEVICE=<name part>   the device (default: every one)
+//   CG_TEST_SPV_DIR=<dir>           the stages' SPIR-V written there
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "cradlegfx/shader.h"
+#include "gpu_harness.h"
+
+namespace {
+
+const char *TEST = "t_gpu_ampere_gfx";
+constexpr uint32_t W = 8, H = 8, CLEAR = 0xdeadbeefu;
+constexpr uint64_t G7 = 7ull << 12, RZ = 255;
+
+struct Insn {
+    uint64_t lo, hi;
+};
+Insn exit_() { return {0x94d | G7, 7ull << 23}; }
+Insn bra_self() { return {0x947 | G7 | 0xfffffffffff0ull << 32, 0x0383ffffull}; }
+// ALD Rd, a[addr] (count words, vertex in Rb) / AST a[addr], Rb (count words, vertex in Rc)
+Insn ald(uint64_t rd, uint64_t addr, uint64_t count, uint64_t vtx = RZ, bool output = false) {
+    return {0x321 | G7 | rd << 16 | RZ << 24 | vtx << 32 | addr << 40, (count - 1) << 10 | (output ? 1ull << 15 : 0)};
+}
+Insn ast(uint64_t addr, uint64_t rb, uint64_t count, uint64_t vtx = RZ) {
+    return {0x322 | G7 | RZ << 24 | rb << 32 | addr << 40, vtx | (count - 1) << 10};
+}
+// IPA Rd, a[addr] at the location (0 default, 1 centroid, 2 offset in Rb) and frequency (0 pass, 1 constant)
+Insn ipa(uint64_t rd, uint64_t addr, uint64_t loc = 0, uint64_t freq = 0, uint64_t rb = RZ) {
+    return {0x326 | G7 | rd << 16 | RZ << 24 | rb << 32, addr / 4 | loc << 12 | freq << 14};
+}
+Insn mov_imm(uint64_t rd, uint32_t imm) { return {0x802 | G7 | rd << 16 | (uint64_t)imm << 32, 0xfull << 8}; }
+Insn pixld(uint64_t rd, uint64_t mode) { return {0x925 | G7 | rd << 16, mode << 14 | 7ull << 17}; }
+Insn ldtram(uint64_t rd, uint64_t addr, bool c) { return {0x3ad | G7 | rd << 16 | 63ull << 24, addr / 4 | (c ? 1ull << 8 : 0)}; }
+Insn s2r(uint64_t rd, uint64_t sr) { return {0x919 | G7 | rd << 16, sr << 8}; }
+Insn out(uint64_t rd, uint64_t mode) { return {0x924 | G7 | rd << 16 | RZ << 24, mode << 14}; }   // OUT Rd, RZ, 0
+// FSETP.LT.AND P0, PT, Ra, 0, PT; @P0 KILL
+Insn fsetp_lt0(uint64_t ra) { return {0x80b | G7 | ra << 24, 1ull << 12 | 7ull << 20 | 7ull << 23 | 0ull << 17}; }
+Insn kill_p0() { return {0x95b | 0ull << 12, 7ull << 23}; }
+// AST.P a[addr], Rb (a patch word); ALD / AST at a uniform register's address (0x521 / 0x522); UMOV URd, imm
+Insn ast_patch(uint64_t addr, uint64_t rb) { return {0x322 | G7 | RZ << 24 | rb << 32 | addr << 40, RZ | 1ull << 12}; }
+Insn ald_ur(uint64_t rd, uint64_t ur, uint64_t off, uint64_t count) {
+    return {0x521 | G7 | rd << 16 | ur << 24 | RZ << 32 | off << 40, (count - 1) << 10};
+}
+Insn ast_ur(uint64_t ur, uint64_t off, uint64_t rb, uint64_t count) {
+    return {0x522 | G7 | ur << 24 | rb << 32 | off << 40, RZ | (count - 1) << 10};
+}
+Insn umov(uint64_t urd, uint32_t imm) { return {0x882 | G7 | urd << 16 | (uint64_t)imm << 32, 0}; }
+// FADD Rd, Ra, Rb (b negated with nb); FADD Rd, -Ra, imm; FFMA Rd, Ra, Rb, Rc
+Insn fadd(uint64_t rd, uint64_t ra, uint64_t rb, bool nb = false) {
+    return {0x221 | G7 | rd << 16 | ra << 24 | rb << 32 | (nb ? 1ull << 63 : 0), 0};
+}
+Insn fadd_neg_imm(uint64_t rd, uint64_t ra, float imm) {
+    uint32_t u;
+    memcpy(&u, &imm, 4);
+    return {0x421 | G7 | rd << 16 | ra << 24 | (uint64_t)u << 32, 1ull << 8};
+}
+Insn fmul(uint64_t rd, uint64_t ra, uint64_t rb) { return {0x220 | G7 | rd << 16 | ra << 24 | rb << 32, 4ull << 20}; }   // (84-86: no scale)
+Insn ffma(uint64_t rd, uint64_t ra, uint64_t rb, uint64_t rc) { return {0x223 | G7 | rd << 16 | ra << 24 | rb << 32, rc}; }
+
+// ---- the stages' bytes: control section and code area (the program header, then the instructions)
+struct Stage {
+    std::vector<uint8_t> ctl, code;
+};
+Stage make_stage(CgShaderStage stage, const uint8_t *sph, const std::vector<Insn> &insns) {
+    Stage s;
+    s.ctl.assign(CG_SHADER_CONTROL_SIZE, 0);
+    s.code.assign(0x80, 0);
+    memcpy(s.code.data(), sph, 0x80);
+    std::vector<Insn> all = insns;
+    all.push_back(exit_());
+    all.push_back(bra_self());
+    for (const Insn &i : all) {
+        uint8_t b[16];
+        memcpy(b, &i.lo, 8), memcpy(b + 8, &i.hi, 8);
+        s.code.insert(s.code.end(), b, b + 16);
+    }
+    auto put32 = [&](uint32_t at, uint32_t v) { memcpy(s.ctl.data() + at, &v, 4); };
+    put32(0, 0x98761234), put32(4, 0xc9);
+    put32(0x38, (uint32_t)s.code.size()), put32(0x40, (uint32_t)s.code.size()), put32(0x44, (uint32_t)s.code.size());
+    const uint16_t st = (uint16_t)stage;
+    memcpy(s.ctl.data() + 0x56, &st, 2);
+    return s;
+}
+
+// Program headers (Eden's program_header.h): word 0 the header type (1 VTG, 2 PS), version 3, the shader type
+struct Sph {
+    uint8_t b[0x80] = {};
+    explicit Sph(CgShaderStage stage) {
+        static const uint32_t kType[] = {1, 5, 4, 2, 3};
+        const uint32_t w0 = (stage == CG_SHADER_FRAGMENT ? 2u : 1u) | 3u << 5 | kType[stage] << 10;
+        memcpy(b, &w0, 4);
+    }
+    void word(uint32_t i, uint32_t v) { memcpy(b + 4 * i, &v, 4); }
+    // VTG: generic i's four components read / written; the position read / written
+    void vtg_in(uint32_t i) { b[0x18 + i / 2] |= (uint8_t)(0xf << (i % 2 * 4)); }
+    void vtg_out(uint32_t i) { b[0x36 + i / 2] |= (uint8_t)(0xf << (i % 2 * 4)); }
+    void vtg_pos_in() { b[0x17] |= 0xf0; }
+    void vtg_pos_out() { b[0x35] |= 0xf0; }
+    // PS: generic i's components interpolated (2 perspective, 1 constant), the position read, target 0, depth
+    void ps_in(uint32_t i, uint8_t mode) { b[0x18 + i] = (uint8_t)(mode | mode << 2 | mode << 4 | mode << 6); }
+    void ps_pos() { b[0x17] |= 0xf0; }
+    void ps_target0() { b[0x48] |= 0xf; }
+    void ps_depth() { b[0x4c] |= 2; }
+};
+
+// ---- the device
+
+#define T_DEV_FNS(X)                  \
+    X(vkCreateShaderModule)           \
+    X(vkDestroyShaderModule)          \
+    X(vkCreateDescriptorSetLayout)    \
+    X(vkDestroyDescriptorSetLayout)   \
+    X(vkCreatePipelineLayout)         \
+    X(vkDestroyPipelineLayout)        \
+    X(vkCreateGraphicsPipelines)      \
+    X(vkDestroyPipeline)              \
+    X(vkCreateDescriptorPool)         \
+    X(vkDestroyDescriptorPool)        \
+    X(vkAllocateDescriptorSets)       \
+    X(vkUpdateDescriptorSets)         \
+    X(vkCmdBindPipeline)              \
+    X(vkCmdBindDescriptorSets)        \
+    X(vkCmdPushConstants)             \
+    X(vkCmdBindVertexBuffers)         \
+    X(vkCmdBeginRendering)            \
+    X(vkCmdEndRendering)              \
+    X(vkCmdDraw)
+
+struct Dev {
+#define T_MEMBER(n) PFN_##n n;
+    T_DEV_FNS(T_MEMBER)
+#undef T_MEMBER
+    bool geometry = false, tessellation = false, barycentric = false;
+    CgShaderHost host{};
+};
+
+// Like gh_open, with every feature the device has (Vulkan 1.3's dynamic rendering among them) and the fragment
+// barycentrics' extension where there is one
+bool open_device(Gh *g, uint32_t i, Dev *d) {
+    g->pd = g->phys[i];
+    g->vk.vkGetPhysicalDeviceProperties(g->pd, &g->props);
+    g->vk.vkGetPhysicalDeviceMemoryProperties(g->pd, &g->mem);
+    g->dev_api = g->props.apiVersion < g->api ? g->props.apiVersion : g->api;
+    const char *want = getenv("CG_TEST_VK_DEVICE");
+    if (want && *want && !strstr(g->props.deviceName, want)) return false;
+    if (g->dev_api < VK_API_VERSION_1_3) {
+        printf("%s: %s: skipped: Vulkan 1.3 needed (dynamic rendering)\n", TEST, g->props.deviceName);
+        return false;
+    }
+    uint32_t nq = 0;
+    g->vk.vkGetPhysicalDeviceQueueFamilyProperties(g->pd, &nq, NULL);
+    VkQueueFamilyProperties qf[16];
+    if (nq > 16) nq = 16;
+    g->vk.vkGetPhysicalDeviceQueueFamilyProperties(g->pd, &nq, qf);
+    g->family = UINT32_MAX;
+    for (uint32_t q = 0; q < nq && g->family == UINT32_MAX; q++)
+        if (qf[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) g->family = q;
+    if (g->family == UINT32_MAX) return false;
+    uint32_t n = 0;
+    g->vk.vkEnumerateDeviceExtensionProperties(g->pd, NULL, &n, NULL);
+    std::vector<VkExtensionProperties> e(n ? n : 1);
+    g->vk.vkEnumerateDeviceExtensionProperties(g->pd, NULL, &n, e.data());
+    static const char *exts[4];
+    uint32_t ne = 0;
+    const bool bary_ext = gh_has_ext(e.data(), n, "VK_KHR_fragment_shader_barycentric");
+    if (bary_ext) exts[ne++] = "VK_KHR_fragment_shader_barycentric";
+    if (gh_has_ext(e.data(), n, "VK_KHR_portability_subset")) exts[ne++] = "VK_KHR_portability_subset";
+    auto f2fn = (PFN_vkGetPhysicalDeviceFeatures2)g->vk.vkGetInstanceProcAddr(g->instance, "vkGetPhysicalDeviceFeatures2");
+    if (!f2fn) return false;
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
+    VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan11Features f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    f2.pNext = &f11, f11.pNext = &f12, f12.pNext = &f13;
+    if (bary_ext) f13.pNext = &bary;
+    f2fn(g->pd, &f2);
+    f2.features.robustBufferAccess = VK_FALSE;
+    f13.robustImageAccess = VK_FALSE;
+    if (!f13.dynamicRendering) {
+        printf("%s: %s: skipped: no dynamic rendering\n", TEST, g->props.deviceName);
+        return false;
+    }
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qi = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, g->family, 1, &prio};
+    VkDeviceCreateInfo di = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2, 0, 1, &qi, 0, NULL, ne, exts, NULL};
+    if (g->vk.vkCreateDevice(g->pd, &di, NULL, &g->dev) != VK_SUCCESS) return false;
+#define GH_LOADD(n) g->vk.n = (PFN_##n)g->vk.vkGetDeviceProcAddr(g->dev, #n);
+    GH_DEVICE_FNS(GH_LOADD)
+#undef GH_LOADD
+#define T_LOADD(n) d->n = (PFN_##n)g->vk.vkGetDeviceProcAddr(g->dev, #n);
+    T_DEV_FNS(T_LOADD)
+#undef T_LOADD
+    g->vk.vkGetDeviceQueue(g->dev, g->family, 0, &g->queue);
+    VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL,
+                                  VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, g->family};
+    g->vk.vkCreateCommandPool(g->dev, &pi, NULL, &g->pool);
+    VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, g->pool,
+                                      VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    g->vk.vkAllocateCommandBuffers(g->dev, &ai, &g->cmd);
+    d->geometry = f2.features.geometryShader, d->tessellation = f2.features.tessellationShader;
+    d->barycentric = bary_ext && bary.fragmentShaderBarycentric;
+    CgShaderHost &h = d->host;
+    h.spirv_version = 0x00010600;
+    h.storage_alignment = (uint32_t)g->props.limits.minStorageBufferOffsetAlignment;
+    h.float16 = f12.shaderFloat16, h.int8 = f12.shaderInt8, h.int16 = f2.features.shaderInt16;
+    h.float64 = f2.features.shaderFloat64;
+    h.fragment_barycentric = d->barycentric;
+    printf("%s: device %s (Vulkan %u.%u): geometry %d tessellation %d barycentrics %d\n", TEST, g->props.deviceName,
+           VK_VERSION_MAJOR(g->dev_api), VK_VERSION_MINOR(g->dev_api), d->geometry, d->tessellation, d->barycentric);
+    return true;
+}
+
+// ---- a draw
+
+struct Translated {
+    std::vector<uint32_t> spv;
+    std::vector<CgShaderResource> res;
+    uint32_t push = 0;
+    std::string why;
+};
+
+Translated translate(const Stage &s, const CgShaderStageInfo &info, const char *name) {
+    Translated t;
+    CgShaderCode c = {s.ctl.data(), s.code.data(), (uint32_t)s.code.size(), CG_SHADER_CONTROL_SIZE};
+    CgShaderResult *r = NULL;
+    const CgShaderStatus st = cg_shader_translate(&c, &info, NULL, 0, &r);
+    if (st != CG_SHADER_OK) {
+        t.why = std::string(cg_shader_status_name(st)) + ": " + cg_shader_reason(r);
+        cg_shader_free(r);
+        return t;
+    }
+    size_t words = 0;
+    const uint32_t *spv = cg_shader_spirv(r, &words);
+    t.spv.assign(spv, spv + words);
+    const CgShaderReflection *rf = cg_shader_reflection(r);
+    t.res.assign(rf->resources, rf->resources + rf->resource_count);
+    t.push = rf->push_constant_bytes;
+    if (const char *dir = getenv("CG_TEST_SPV_DIR")) {
+        std::string p = std::string(dir) + "/" + name + ".spv";
+        if (FILE *f = fopen(p.c_str(), "wb")) fwrite(spv, 4, words, f), fclose(f);
+    }
+    cg_shader_free(r);
+    return t;
+}
+
+struct Draw {
+    std::vector<std::pair<VkShaderStageFlagBits, Stage>> stages;
+    CgShaderStageInfo fs_info{};
+    VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    uint32_t patch_points = 0;
+    std::vector<float> vertices;   // three vec4 locations a vertex: position, generic 1, generic 2
+    uint32_t vertex_count = 3;
+    bool depth = false;
+};
+
+struct Image {
+    std::vector<uint32_t> color;   // W * H * 4
+    std::vector<float> depth;      // W * H
+};
+
+CgShaderStage stage_of(VkShaderStageFlagBits s) {
+    switch (s) {
+    case VK_SHADER_STAGE_VERTEX_BIT: return CG_SHADER_VERTEX;
+    case VK_SHADER_STAGE_FRAGMENT_BIT: return CG_SHADER_FRAGMENT;
+    case VK_SHADER_STAGE_GEOMETRY_BIT: return CG_SHADER_GEOMETRY;
+    case VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT: return CG_SHADER_TESS_CONTROL;
+    default: return CG_SHADER_TESS_EVAL;
+    }
+}
+
+// Translates the stages, draws, reads the targets back; "" or why not
+std::string run(Gh *g, Dev *d, const Draw &dr, const char *name, Image &img) {
+    std::vector<Translated> ts;
+    for (const auto &[flag, st] : dr.stages) {
+        CgShaderStageInfo info{};
+        if (flag == VK_SHADER_STAGE_FRAGMENT_BIT) info = dr.fs_info;
+        if (flag == VK_SHADER_STAGE_GEOMETRY_BIT) info.input_topology = CG_SHADER_POINTS;
+        if (flag == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
+            info.tess_primitive = CG_SHADER_TESS_TRIANGLES, info.tess_spacing = CG_SHADER_SPACING_EQUAL;
+        const std::string n = std::string(name) + "_" + std::to_string((int)stage_of(flag));
+        ts.push_back(translate(st, info, n.c_str()));
+        if (!ts.back().why.empty()) return "translation: " + ts.back().why;
+    }
+    // the bindings: every stage's uniform buffers as zeros (the programs read none they need)
+    std::vector<VkDescriptorSetLayoutBinding> lb;
+    uint32_t push = 0;
+    for (const Translated &t : ts) {
+        push = t.push > push ? t.push : push;
+        for (const CgShaderResource &r : t.res) {
+            if (r.kind != CG_SHADER_RES_UNIFORM) return "a resource other than a uniform buffer";
+            bool have = false;
+            for (auto &b : lb) have |= b.binding == r.binding;
+            if (!have) lb.push_back({r.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL_GRAPHICS, NULL});
+        }
+    }
+    GhBuffer ubo, vbo;
+    if (!gh_buffer(g, &ubo, 65536, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
+        !gh_buffer(g, &vbo, dr.vertices.size() * 4 + 16, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT))
+        return "buffers";
+    memset(ubo.map, 0, 65536);
+    memcpy(vbo.map, dr.vertices.data(), dr.vertices.size() * 4);
+    GhImage color;
+    if (!gh_image(g, &color, VK_FORMAT_R32G32B32A32_UINT, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return "colour target";
+    // the depth target (D32_SFLOAT, cleared to 1)
+    VkImage dimg = VK_NULL_HANDLE;
+    VkImageView dview = VK_NULL_HANDLE;
+    VkDeviceMemory dmem = VK_NULL_HANDLE;
+    if (dr.depth) {
+        VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType = VK_IMAGE_TYPE_2D, ci.format = VK_FORMAT_D32_SFLOAT, ci.extent = {W, H, 1};
+        ci.mipLevels = ci.arrayLayers = 1, ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        g->vk.vkCreateImage(g->dev, &ci, NULL, &dimg);
+        VkMemoryRequirements req;
+        g->vk.vkGetImageMemoryRequirements(g->dev, dimg, &req);
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size,
+                                   gh_memtype(g, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+        g->vk.vkAllocateMemory(g->dev, &ai, NULL, &dmem);
+        g->vk.vkBindImageMemory(g->dev, dimg, dmem, 0);
+        VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = dimg, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = VK_FORMAT_D32_SFLOAT;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        g->vk.vkCreateImageView(g->dev, &vi, NULL, &dview);
+    }
+    // the pipeline
+    std::vector<VkShaderModule> mods;
+    std::vector<VkPipelineShaderStageCreateInfo> psci;
+    for (size_t i = 0; i < ts.size(); i++) {
+        VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, ts[i].spv.size() * 4,
+                                       ts[i].spv.data()};
+        VkShaderModule m = VK_NULL_HANDLE;
+        d->vkCreateShaderModule(g->dev, &mi, NULL, &m);
+        mods.push_back(m);
+        VkPipelineShaderStageCreateInfo s = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        s.stage = dr.stages[i].first, s.module = m, s.pName = "main";
+        psci.push_back(s);
+    }
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0,
+                                          (uint32_t)lb.size(), lb.data()};
+    d->vkCreateDescriptorSetLayout(g->dev, &li, NULL, &dsl);
+    VkPushConstantRange pcr = {VK_SHADER_STAGE_ALL_GRAPHICS, 0, push};
+    VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &dsl, push ? 1u : 0u, &pcr};
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    d->vkCreatePipelineLayout(g->dev, &pli, NULL, &pl);
+    VkVertexInputBindingDescription vb = {0, 48, VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription va[3];
+    for (uint32_t k = 0; k < 3; k++) va[k] = {k, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16 * k};
+    VkPipelineVertexInputStateCreateInfo vis = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, NULL, 0, 1, &vb,
+                                                3, va};
+    VkPipelineInputAssemblyStateCreateInfo ias = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0,
+                                                  dr.topology, VK_FALSE};
+    VkPipelineTessellationStateCreateInfo tss = {VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, NULL, 0,
+                                                 dr.patch_points};
+    VkViewport vp = {0, 0, (float)W, (float)H, 0, 1};
+    VkRect2D sc = {{0, 0}, {W, H}};
+    VkPipelineViewportStateCreateInfo vps = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, &vp, 1, &sc};
+    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL, rs.cullMode = VK_CULL_MODE_NONE, rs.lineWidth = 1;
+    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    ds.depthTestEnable = ds.depthWriteEnable = dr.depth, ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+    VkPipelineColorBlendAttachmentState cba = {};
+    cba.colorWriteMask = 0xf;
+    VkPipelineColorBlendStateCreateInfo cbs = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cbs.attachmentCount = 1, cbs.pAttachments = &cba;
+    const VkFormat cf = VK_FORMAT_R32G32B32A32_UINT;
+    VkPipelineRenderingCreateInfo pri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, NULL, 0, 1, &cf,
+                                         dr.depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
+    VkGraphicsPipelineCreateInfo gpi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &pri};
+    gpi.stageCount = (uint32_t)psci.size(), gpi.pStages = psci.data();
+    gpi.pVertexInputState = &vis, gpi.pInputAssemblyState = &ias, gpi.pTessellationState = dr.patch_points ? &tss : NULL;
+    gpi.pViewportState = &vps, gpi.pRasterizationState = &rs, gpi.pMultisampleState = &ms;
+    gpi.pDepthStencilState = &ds, gpi.pColorBlendState = &cbs, gpi.layout = pl;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    std::string why;
+    if (d->vkCreateGraphicsPipelines(g->dev, VK_NULL_HANDLE, 1, &gpi, NULL, &pipe) != VK_SUCCESS) why = "pipeline creation";
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (why.empty() && !lb.empty()) {
+        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, (uint32_t)lb.size()};
+        VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 1, 1, &ps};
+        d->vkCreateDescriptorPool(g->dev, &dpi, NULL, &pool);
+        VkDescriptorSetAllocateInfo dai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, pool, 1, &dsl};
+        d->vkAllocateDescriptorSets(g->dev, &dai, &set);
+        VkDescriptorBufferInfo bi = {ubo.buffer, 0, 65536};
+        for (auto &b : lb) {
+            VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, b.binding, 0, 1,
+                                       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, NULL, &bi, NULL};
+            d->vkUpdateDescriptorSets(g->dev, 1, &wr, 0, NULL);
+        }
+    }
+    if (why.empty()) {
+        VkCommandBuffer cmd = gh_begin(g);
+        gh_barrier(g, cmd, color.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        if (dr.depth) {
+            VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            b.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, b.newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = dimg, b.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            g->vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0,
+                                       NULL, 0, NULL, 1, &b);
+        }
+        VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        ca.imageView = color.view, ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        for (int k = 0; k < 4; k++) ca.clearValue.color.uint32[k] = CLEAR;
+        VkRenderingAttachmentInfo da = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        da.imageView = dview, da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.clearValue.depthStencil.depth = 1.0f;
+        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, sc, 1, 0, 1, &ca, dr.depth ? &da : NULL, NULL};
+        d->vkCmdBeginRendering(cmd, &ri);
+        d->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        if (set) d->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &set, 0, NULL);
+        if (push) {
+            std::vector<uint8_t> zeros(push, 0);
+            d->vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_ALL_GRAPHICS, 0, push, zeros.data());
+        }
+        VkDeviceSize off = 0;
+        d->vkCmdBindVertexBuffers(cmd, 0, 1, &vbo.buffer, &off);
+        d->vkCmdDraw(cmd, dr.vertex_count, 1, 0, 0);
+        d->vkCmdEndRendering(cmd);
+        gh_barrier(g, cmd, color.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+        if (!gh_submit(g)) why = "device lost";
+    }
+    if (why.empty()) {
+        img.color.assign(W * H * 4, 0);
+        if (!gh_download(g, &color, VK_IMAGE_LAYOUT_GENERAL, img.color.data(), 16)) why = "readback";
+    }
+    if (why.empty() && dr.depth) {
+        GhBuffer s;
+        gh_buffer(g, &s, W * H * 4, 0);
+        VkCommandBuffer cmd = gh_begin(g);
+        VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = dimg, b.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        g->vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL,
+                                   0, NULL, 1, &b);
+        VkBufferImageCopy c = {};
+        c.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+        c.imageExtent = {W, H, 1};
+        g->vk.vkCmdCopyImageToBuffer(cmd, dimg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.buffer, 1, &c);
+        if (gh_submit(g)) img.depth.assign((float *)s.map, (float *)s.map + W * H);
+        else why = "depth readback";
+        gh_buffer_free(g, &s);
+    }
+    if (pool) d->vkDestroyDescriptorPool(g->dev, pool, NULL);
+    if (pipe) d->vkDestroyPipeline(g->dev, pipe, NULL);
+    d->vkDestroyPipelineLayout(g->dev, pl, NULL);
+    d->vkDestroyDescriptorSetLayout(g->dev, dsl, NULL);
+    for (VkShaderModule m : mods) d->vkDestroyShaderModule(g->dev, m, NULL);
+    if (dview) g->vk.vkDestroyImageView(g->dev, dview, NULL);
+    if (dimg) g->vk.vkDestroyImage(g->dev, dimg, NULL);
+    if (dmem) g->vk.vkFreeMemory(g->dev, dmem, NULL);
+    gh_image_free(g, &color);
+    gh_buffer_free(g, &ubo);
+    gh_buffer_free(g, &vbo);
+    return why;
+}
+
+// ---- the stages and the models
+
+// The vertex stage: position from location 0, generics 0 and 1 from locations 1 and 2
+Stage vertex_stage() {
+    Sph s(CG_SHADER_VERTEX);
+    s.vtg_in(0), s.vtg_in(1), s.vtg_in(2), s.vtg_out(0), s.vtg_out(1), s.vtg_pos_out();
+    return make_stage(CG_SHADER_VERTEX, s.b,
+                      {ald(0, 0x80, 4), ast(0x70, 0, 4), ald(4, 0x90, 4), ast(0x80, 4, 4), ald(8, 0xa0, 4), ast(0x90, 8, 4)});
+}
+
+// The same with location 1 copied by ALD / AST at a uniform register's address (UR4 = 0x90: a[UR4] is location 1,
+// a[UR4 - 0x10] generic 0)
+Stage vertex_stage_ur() {
+    Sph s(CG_SHADER_VERTEX);
+    s.vtg_in(0), s.vtg_in(1), s.vtg_in(2), s.vtg_out(0), s.vtg_out(1), s.vtg_pos_out();
+    return make_stage(CG_SHADER_VERTEX, s.b,
+                      {ald(0, 0x80, 4), ast(0x70, 0, 4), umov(4, 0x90), ald_ur(4, 4, 0, 4), ast_ur(4, 0x7f0, 4, 4),
+                       ald(8, 0xa0, 4), ast(0x90, 8, 4)});
+}
+
+std::vector<float> big_triangle() {
+    const float p[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+    std::vector<float> v;
+    for (int k = 0; k < 3; k++) {
+        const float row[12] = {p[k][0], p[k][1], 0, 1, p[k][0], p[k][1], 0.25f, 1,
+                               10.0f + k, 20.0f + k, 30.0f + k, 40.0f + k};
+        v.insert(v.end(), row, row + 12);
+    }
+    return v;
+}
+
+float f32(uint32_t u) {
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+uint32_t bits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return u;
+}
+
+struct Result {
+    std::string name, status;
+    uint32_t bad = 0, total = 0;
+};
+
+// A pixel's expected value: true = exact words, with tol the interpolated components' tolerance (in floats)
+using Model = bool (*)(uint32_t x, uint32_t y, int flip, uint32_t want[4], float *tol);
+
+void check(Result &r, const Image &img, Model m) {
+    // the y axis: from pixel (0, 0)'s generic y where the model is an interpolated position, else none
+    int flip = 1;
+    {
+        uint32_t want[4];
+        float tol = -1;
+        m(0, 0, 1, want, &tol);
+        if (tol > 0) {
+            uint32_t w2[4];
+            m(0, 0, -1, w2, &tol);
+            if (std::fabs(f32(img.color[1]) - f32(w2[1])) < std::fabs(f32(img.color[1]) - f32(want[1]))) flip = -1;
+        }
+    }
+    for (uint32_t y = 0; y < H; y++)
+        for (uint32_t x = 0; x < W; x++) {
+            uint32_t want[4];
+            float tol = -1;
+            m(x, y, flip, want, &tol);
+            const uint32_t *got = &img.color[(y * W + x) * 4];
+            for (int k = 0; k < 4; k++) {
+                r.total++;
+                const bool ok = tol >= 0 && want[k] != CLEAR ? std::fabs(f32(got[k]) - f32(want[k])) <= tol
+                                                             : got[k] == want[k];
+                if (!ok) {
+                    if (r.bad < 3)
+                        printf("    %s (%u, %u)[%d]: %08x, the model %08x\n", r.name.c_str(), x, y, k, got[k], want[k]);
+                    r.bad++;
+                }
+            }
+        }
+}
+
+// the pixel centre's NDC, the y axis by flip
+float ndc_x(uint32_t x, float dx = 0) { return (x + 0.5f + dx) / (W / 2.0f) - 1; }
+float ndc_y(uint32_t y, int flip, float dy = 0) { return flip * ((y + 0.5f + dy) / (H / 2.0f) - 1); }
+
+constexpr float TOL = 1.0f / 65536;
+
+}  // namespace
+
+int main() {
+    Gh g;
+    if (!gh_init(&g, TEST)) return 0;
+    int failed = 0;
+    for (uint32_t i = 0; i < g.nphys; i++) {
+        Dev d;
+        if (!open_device(&g, i, &d)) continue;
+        static bool host_set = false;
+        if (!host_set) {   // (the first device's: the host is per process; LDTRAM's barycentrics on, as only a device
+                           // that has them runs it)
+            CgShaderHost h = d.host;
+            h.fragment_barycentric = 1;
+            cg_shader_set_host(&h), host_set = true;
+        }
+        std::vector<Result> results;
+        const Stage vs = vertex_stage();
+        auto fragment = [&](const char *name, Sph ps, std::vector<Insn> code, Model model, bool depth = false,
+                            bool needs_bary = false, const Stage *vertex = nullptr) {
+            Result r;
+            r.name = name;
+            if (needs_bary && !d.barycentric) {
+                r.status = "not run: no fragment barycentrics";
+                results.push_back(r);
+                return;
+            }
+            Draw dr;
+            dr.stages = {{VK_SHADER_STAGE_VERTEX_BIT, vertex ? *vertex : vs},
+                         {VK_SHADER_STAGE_FRAGMENT_BIT, make_stage(CG_SHADER_FRAGMENT, ps.b, code)}};
+            dr.fs_info.color_types[0] = CG_SHADER_TYPE_UINT;
+            dr.vertices = big_triangle();
+            dr.depth = depth;
+            Image img;
+            r.status = run(&g, &d, dr, name, img);
+            if (r.status.empty()) {
+                check(r, img, model);
+                if (depth)
+                    for (uint32_t k = 0; k < W * H; k++) r.total++, r.bad += img.depth[k] != 0.375f;
+                r.status = "run";
+            }
+            results.push_back(r);
+        };
+        auto ps_with = [](std::initializer_list<std::pair<uint32_t, uint8_t>> generics) {
+            Sph s(CG_SHADER_FRAGMENT);
+            for (auto [i, m] : generics) s.ps_in(i, m);
+            s.ps_target0();
+            return s;
+        };
+        // IPA.PASS of generic 0 (the position: x, y, 0.25, 1), perspective with w = 1: the pixel centre's NDC
+        fragment("ipa_pass", ps_with({{0, 2}}), {ipa(0, 0x80), ipa(1, 0x84), ipa(2, 0x88), ipa(3, 0x8c)},
+                 [](uint32_t x, uint32_t y, int flip, uint32_t w[4], float *tol) {
+                     w[0] = bits(ndc_x(x)), w[1] = bits(ndc_y(y, flip)), w[2] = bits(0.25f), w[3] = bits(1.0f), *tol = TOL;
+                     return true;
+                 });
+        // IPA.PASS.CENTROID: one sample, a pixel covered whole: the centre
+        fragment("ipa_centroid", ps_with({{0, 2}}), {ipa(0, 0x80, 1), ipa(1, 0x84, 1), mov_imm(2, 0), mov_imm(3, 0)},
+                 [](uint32_t x, uint32_t y, int flip, uint32_t w[4], float *tol) {
+                     w[0] = bits(ndc_x(x)), w[1] = bits(ndc_y(y, flip)), w[2] = 0, w[3] = 0, *tol = TOL;
+                     return true;
+                 });
+        // IPA.OFFSET: x + 0.25, y - 0.125 pixels (s4.12: 0x0400, 0xfe00 in R8)
+        fragment("ipa_offset", ps_with({{0, 2}}),
+                 {mov_imm(8, 0xfe000400u), ipa(0, 0x80, 2, 0, 8), ipa(1, 0x84, 2, 0, 8), mov_imm(2, 0), mov_imm(3, 0)},
+                 [](uint32_t x, uint32_t y, int flip, uint32_t w[4], float *tol) {
+                     w[0] = bits(ndc_x(x, 0.25f)), w[1] = bits(ndc_y(y, flip, -0.125f)), w[2] = 0, w[3] = 0, *tol = TOL;
+                     return true;
+                 });
+        // IPA.CONSTANT of generic 1 (flat): the provoking vertex's, vertex 0 (10, 20, 30, 40)
+        fragment("ipa_constant", ps_with({{1, 1}}), {ipa(0, 0x90, 0, 1), ipa(1, 0x94, 0, 1), ipa(2, 0x98, 0, 1), ipa(3, 0x9c, 0, 1)},
+                 [](uint32_t, uint32_t, int, uint32_t w[4], float *) {
+                     w[0] = bits(10), w[1] = bits(20), w[2] = bits(30), w[3] = bits(40);
+                     return true;
+                 });
+        // LDTRAM.AB R0, R1 of generic 1's x (vertices 0, 1: 10, 11); LDTRAM.C R2 (vertex 2: 12); R3 = 7
+        fragment("ldtram", ps_with({}), {ldtram(0, 0x90, false), ldtram(2, 0x90, true), mov_imm(3, 7)},
+                 [](uint32_t, uint32_t, int, uint32_t w[4], float *) {
+                     w[0] = bits(10), w[1] = bits(11), w[2] = bits(12), w[3] = 7;
+                     return true;
+                 }, false, true);
+        // PIXLD: COVMASK 1, MY_INDEX 0, CENTROID_OFFSET 0, INNER_COVERAGE 1
+        fragment("pixld", ps_with({}), {pixld(0, 1), pixld(1, 3), pixld(2, 2), pixld(3, 4)},
+                 [](uint32_t, uint32_t, int, uint32_t w[4], float *) {
+                     w[0] = 1, w[1] = 0, w[2] = 0, w[3] = 1;
+                     return true;
+                 });
+        // KILL where generic 0's x < 0 (FSETP.LT P0, R4, 0; @P0 KILL): the left half keeps the clear value; R0-R3 1-4
+        fragment("kill", ps_with({{0, 2}}),
+                 {ipa(4, 0x80), fsetp_lt0(4), kill_p0(), mov_imm(0, 1), mov_imm(1, 2), mov_imm(2, 3), mov_imm(3, 4)},
+                 [](uint32_t x, uint32_t, int, uint32_t w[4], float *) {
+                     for (int k = 0; k < 4; k++) w[k] = ndc_x(x) < 0 ? CLEAR : (uint32_t)k + 1;
+                     return true;
+                 });
+        // The depth output (R5, after the sample mask's slot): 0.375 everywhere, the colour 5, 6, 7, 8
+        {
+            Sph ps = ps_with({});
+            ps.ps_depth();
+            fragment("frag_depth", ps, {mov_imm(0, 5), mov_imm(1, 6), mov_imm(2, 7), mov_imm(3, 8), mov_imm(5, bits(0.375f))},
+                     [](uint32_t, uint32_t, int, uint32_t w[4], float *) {
+                         w[0] = 5, w[1] = 6, w[2] = 7, w[3] = 8;
+                         return true;
+                     }, true);
+        }
+        // ALD / AST at a uniform register's address in the vertex stage: generic 0 is location 1's (flat: vertex 0's)
+        {
+            const Stage vur = vertex_stage_ur();
+            fragment("ald_ast_uniform", ps_with({{0, 1}}),
+                     {ipa(0, 0x80, 0, 1), ipa(1, 0x84, 0, 1), ipa(2, 0x88, 0, 1), ipa(3, 0x8c, 0, 1)},
+                     [](uint32_t, uint32_t, int, uint32_t w[4], float *) {
+                         w[0] = bits(-1), w[1] = bits(-1), w[2] = bits(0.25f), w[3] = bits(1);
+                         return true;
+                     }, false, false, &vur);
+        }
+        // Front facing (IPA of a[0x3fc]: ~0 for a front face, 0 for a back one, Eden's): the triangle in both orders
+        // gives one of each, the same at every pixel of a draw
+        {
+            Result r;
+            r.name = "front_facing";
+            uint32_t seen[2] = {1, 1};
+            for (int order = 0; order < 2 && r.status.empty(); order++) {
+                Draw dr;
+                const Sph ps = ps_with({});
+                dr.stages = {{VK_SHADER_STAGE_VERTEX_BIT, vs},
+                             {VK_SHADER_STAGE_FRAGMENT_BIT,
+                              make_stage(CG_SHADER_FRAGMENT, ps.b, {ipa(0, 0x3fc, 0, 1), mov_imm(1, 0), mov_imm(2, 0), mov_imm(3, 0)})}};
+                dr.fs_info.color_types[0] = CG_SHADER_TYPE_UINT;
+                dr.vertices = big_triangle();
+                if (order) std::swap_ranges(dr.vertices.begin() + 12, dr.vertices.begin() + 24, dr.vertices.begin() + 24);
+                Image img;
+                r.status = run(&g, &d, dr, order ? "front_facing_b" : "front_facing_a", img);
+                if (!r.status.empty()) break;
+                seen[order] = img.color[0];
+                for (uint32_t k = 0; k < W * H; k++) {
+                    r.total++;
+                    r.bad += img.color[4 * k] != seen[order] || (seen[order] != 0 && seen[order] != ~0u);
+                }
+            }
+            if (r.status.empty()) r.status = "run", r.total++, r.bad += seen[0] != ~seen[1];
+            results.push_back(r);
+        }
+        // The primitive id (IPA of a[0x60]): a first triangle of no area, then the covering one: 1 everywhere
+        {
+            Result r;
+            r.name = "primitive_id";
+            Draw dr;
+            const Sph ps = ps_with({});
+            dr.stages = {{VK_SHADER_STAGE_VERTEX_BIT, vs},
+                         {VK_SHADER_STAGE_FRAGMENT_BIT,
+                          make_stage(CG_SHADER_FRAGMENT, ps.b, {ipa(0, 0x60, 0, 1), mov_imm(1, 0), mov_imm(2, 0), mov_imm(3, 0)})}};
+            dr.fs_info.color_types[0] = CG_SHADER_TYPE_UINT;
+            std::vector<float> t = big_triangle();
+            dr.vertices.assign(36, 0.0f);
+            for (int k = 0; k < 3; k++) dr.vertices[12 * k + 3] = 1;
+            dr.vertices.insert(dr.vertices.end(), t.begin(), t.end());
+            dr.vertex_count = 6;
+            Image img;
+            r.status = run(&g, &d, dr, "primitive_id", img);
+            if (r.status.empty()) {
+                check(r, img, [](uint32_t, uint32_t, int, uint32_t w[4], float *) {
+                    w[0] = 1, w[1] = w[2] = w[3] = 0;
+                    return true;
+                });
+                r.status = "run";
+            }
+            results.push_back(r);
+        }
+        // Tessellation: a patch of the triangle's three vertices; the control stage writes its invocation id (S2R
+        // SR 17) to generic 0, reads it back with ALD.O (its own output of that vertex) into generic 1, copies the
+        // position and sets every level to 1 (AST.P a[0x0-0x14]); the evaluation stage places the vertex by the
+        // coordinates (u, v, 1 - u - v) and passes vertex 1's generic 1 on: the pixel stage reads 1 (flat)
+        {
+            Result r;
+            r.name = "tcs_ald_output";
+            if (!d.tessellation) r.status = "not run: no tessellation";
+            else {
+                Sph tcs(CG_SHADER_TESS_CONTROL);
+                tcs.vtg_pos_in(), tcs.vtg_in(0), tcs.vtg_out(0), tcs.vtg_out(1), tcs.vtg_pos_out();
+                tcs.word(1, 6u << 24);   // (per-patch attributes: the levels)
+                tcs.word(2, 3u << 24);   // (output vertices)
+                std::vector<Insn> tc = {s2r(8, 17), ald(0, 0x70, 4, 8), ast(0x70, 0, 4, 8), ast(0x80, 8, 1, 8),
+                                        ald(9, 0x80, 1, 8, true), ast(0x90, 9, 1, 8), mov_imm(10, bits(1.0f))};
+                for (uint64_t a = 0; a < 0x18; a += 4) tc.push_back(ast_patch(a, 10));
+                Sph tes(CG_SHADER_TESS_EVAL);
+                tes.vtg_pos_in(), tes.vtg_in(1), tes.vtg_out(1), tes.vtg_pos_out();
+                std::vector<Insn> te = {ald(8, 0x2f0, 2),                  // u, v
+                                        fadd_neg_imm(10, 8, 1.0f), fadd(10, 10, 9, true),   // w = 1 - u - v
+                                        mov_imm(11, 0), mov_imm(12, 1), mov_imm(13, 2)};
+                // position = u P0 + v P1 + w P2 (x and y; z 0, w 1)
+                for (uint64_t c = 0; c < 2; c++) {
+                    te.push_back(ald(20, 0x70 + 4 * c, 1, 11)), te.push_back(ald(21, 0x70 + 4 * c, 1, 12));
+                    te.push_back(ald(22, 0x70 + 4 * c, 1, 13));
+                    te.push_back(fmul(23 + c, 8, 20)), te.push_back(ffma(23 + c, 9, 21, 23 + c));
+                    te.push_back(ffma(23 + c, 10, 22, 23 + c));
+                }
+                te.push_back(mov_imm(25, 0)), te.push_back(mov_imm(26, bits(1.0f)));
+                te.push_back(ast(0x70, 23, 4)), te.push_back(ald(27, 0x90, 1, 12)), te.push_back(ast(0x90, 27, 1));
+                Sph ps = ps_with({{1, 1}});
+                Draw dr;
+                dr.stages = {{VK_SHADER_STAGE_VERTEX_BIT, vs},
+                             {VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, make_stage(CG_SHADER_TESS_CONTROL, tcs.b, tc)},
+                             {VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, make_stage(CG_SHADER_TESS_EVAL, tes.b, te)},
+                             {VK_SHADER_STAGE_FRAGMENT_BIT,
+                              make_stage(CG_SHADER_FRAGMENT, ps.b, {ipa(0, 0x90, 0, 1), mov_imm(1, 0), mov_imm(2, 0), mov_imm(3, 0)})}};
+                dr.fs_info.color_types[0] = CG_SHADER_TYPE_UINT;
+                dr.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+                dr.patch_points = 3;
+                dr.vertices = big_triangle();
+                Image img;
+                r.status = run(&g, &d, dr, "tcs_ald_output", img);
+                if (r.status.empty()) {
+                    check(r, img, [](uint32_t, uint32_t, int, uint32_t w[4], float *) {
+                        w[0] = 1, w[1] = w[2] = w[3] = 0;
+                        return true;
+                    });
+                    r.status = "run";
+                }
+            }
+            results.push_back(r);
+        }
+        // The geometry stage: a point at the origin expanded into a quad over the left half (OUT.EMIT x 4, OUT.CUT),
+        // generic 0 its invocation id (S2R SR 17: 0) and the input point's x (ALD a[0x70] of vertex 0: 0); the pixel
+        // stage writes generic 0 (flat) and 9, 9
+        {
+            Result r;
+            r.name = "geometry_emit";
+            if (!d.geometry) r.status = "not run: no geometry stages";
+            else {
+                Sph gs(CG_SHADER_GEOMETRY);
+                gs.vtg_pos_in(), gs.vtg_out(0), gs.vtg_pos_out();
+                gs.word(3, 7u << 24);   // (output topology: triangle strip)
+                gs.word(4, 4u);         // (output vertices at most)
+                std::vector<Insn> code = {s2r(12, 17), ald(13, 0x70, 1, RZ), mov_imm(14, 0), mov_imm(15, bits(1.0f))};
+                const float q[4][2] = {{-1, -1}, {0, -1}, {-1, 1}, {0, 1}};
+                for (auto &p : q) {
+                    code.push_back(mov_imm(0, bits(p[0]))), code.push_back(mov_imm(1, bits(p[1])));
+                    code.push_back(mov_imm(2, 0)), code.push_back(mov_imm(3, bits(1.0f)));
+                    code.push_back(ast(0x70, 0, 4)), code.push_back(ast(0x80, 12, 4));
+                    code.push_back(out(RZ, 1));   // OUT.EMIT
+                }
+                code.push_back(out(RZ, 2));   // OUT.CUT
+                Sph ps = ps_with({{0, 1}});
+                Draw dr;
+                dr.stages = {{VK_SHADER_STAGE_VERTEX_BIT, vs},
+                             {VK_SHADER_STAGE_GEOMETRY_BIT, make_stage(CG_SHADER_GEOMETRY, gs.b, code)},
+                             {VK_SHADER_STAGE_FRAGMENT_BIT,
+                              make_stage(CG_SHADER_FRAGMENT, ps.b,
+                                         {ipa(0, 0x80, 0, 1), ipa(1, 0x84, 0, 1), mov_imm(2, 9), mov_imm(3, 9)})}};
+                dr.fs_info.color_types[0] = CG_SHADER_TYPE_UINT;
+                dr.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+                dr.vertices = {0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+                dr.vertex_count = 1;
+                Image img;
+                r.status = run(&g, &d, dr, r.name.c_str(), img);
+                if (r.status.empty()) {
+                    check(r, img, [](uint32_t x, uint32_t, int, uint32_t w[4], float *) {
+                        const bool in = ndc_x(x) < 0;
+                        w[0] = in ? 0 : CLEAR, w[1] = in ? 0 : CLEAR, w[2] = in ? 9 : CLEAR, w[3] = in ? 9 : CLEAR;
+                        return true;
+                    });
+                    r.status = "run";
+                }
+            }
+            results.push_back(r);
+        }
+        for (const Result &r : results) {
+            const bool ok = r.status == "run" && !r.bad;
+            if (r.status == "run" && r.bad) failed = 1;
+            printf("OP %-16s %s: %s%s\n", r.name.c_str(), g.props.deviceName,
+                   r.status == "run" ? (r.bad ? "DIFFERS " : "exact ") : r.status.c_str(),
+                   r.status == "run" ? (std::to_string(r.total - r.bad) + "/" + std::to_string(r.total)).c_str() : "");
+            (void)ok;
+        }
+        gh_close(&g);
+    }
+    gh_fini(&g);
+    printf("%s: %s\n", TEST, failed ? "FAILED" : "done");
+    return failed;
+}

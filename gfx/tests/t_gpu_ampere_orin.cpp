@@ -295,6 +295,12 @@ bool open_device(Gh *g, uint32_t i, Dev *d) {
     if (coop_ext) exts[ne++] = "VK_KHR_cooperative_matrix";
     if (af_ext) exts[ne++] = "VK_EXT_shader_atomic_float";
     if (gh_has_ext(e.data(), n, "VK_KHR_portability_subset")) exts[ne++] = "VK_KHR_portability_subset";
+    // (the optional features the 64-bit shared atomics need: CgShaderHost.shared_int64_atomics)
+    const bool wg_ext = gh_has_ext(e.data(), n, "VK_KHR_workgroup_memory_explicit_layout");
+    if (wg_ext) exts[ne++] = "VK_KHR_workgroup_memory_explicit_layout";
+    // (and the 64-bit image atomics': CgShaderHost.image_int64_atomics)
+    const bool i64_ext = gh_has_ext(e.data(), n, "VK_EXT_shader_image_atomic_int64");
+    if (i64_ext) exts[ne++] = "VK_EXT_shader_image_atomic_int64";
 
     auto f2fn = (PFN_vkGetPhysicalDeviceFeatures2)g->vk.vkGetInstanceProcAddr(g->instance, "vkGetPhysicalDeviceFeatures2");
     auto p2fn =
@@ -302,6 +308,10 @@ bool open_device(Gh *g, uint32_t i, Dev *d) {
     if (!f2fn || !p2fn) return false;
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT af = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
+    VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT i64 = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
     VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan11Features f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
@@ -311,6 +321,8 @@ bool open_device(Gh *g, uint32_t i, Dev *d) {
     if (g->dev_api >= VK_API_VERSION_1_3) *tail = &f13, tail = &f13.pNext;
     if (coop_ext) *tail = &coop, tail = &coop.pNext;
     if (af_ext) *tail = &af, tail = &af.pNext;
+    if (wg_ext) *tail = &wg, tail = &wg.pNext;
+    if (i64_ext) *tail = &i64, tail = &i64.pNext;
     f2fn(g->pd, &f2);
     f2.features.robustBufferAccess = VK_FALSE;   // (what the program does out of bounds is not under test)
     f13.robustImageAccess = VK_FALSE;
@@ -364,6 +376,11 @@ bool open_device(Gh *g, uint32_t i, Dev *d) {
     h.fused_fma = !getenv("CG_TEST_NO_FUSED_FMA");
     h.host_rounding = getenv("CG_TEST_HOST_ROUNDING") != NULL;
     h.cooperative_matrix = coop_ext && coop.cooperativeMatrix;
+    h.shared_int64_atomics = wg_ext && wg.workgroupMemoryExplicitLayout && f12.shaderSharedInt64Atomics &&
+                             !getenv("CG_TEST_NO_SHARED_INT64");
+    h.image_int64_atomics = i64_ext && i64.shaderImageInt64Atomics &&
+                            gh_format_ok(g, VK_FORMAT_R64_UINT, VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT) &&
+                            !getenv("CG_TEST_NO_IMAGE_INT64");
     if (h.cooperative_matrix && !measure_mma_order(g, d)) h.cooperative_matrix = 0;
     printf("%s: device %s (driver %u.%u, Vulkan %u.%u): subgroup %u..%u%s, f16 %d i8 %d i16 %d f64 %d coopmat %d, "
            "f32 denorm preserve %d flush %d, f16 denorm preserve %d, rte f32 %d, rtz f32 %d\n",
@@ -536,13 +553,15 @@ void run_op(Run &x, const Op &o, Result &res) {
     }
     // the bindings: the c0 uniform buffer and the storage buffer of the table's entry at c0 + 0x10
     std::vector<VkDescriptorSetLayoutBinding> lb;
-    int ubo_binding = -1, ssbo_binding = -1;
+    int ubo_binding = -1, ssbo_binding = -1, image_binding = -1;
     std::string bad;
     for (uint32_t i = 0; i < rf->resource_count; i++) {
         const CgShaderResource &r = rf->resources[i];
         if (r.kind == CG_SHADER_RES_UNIFORM && r.bank == 0 && r.count == 1) ubo_binding = (int)r.binding;
         else if (r.kind == CG_SHADER_RES_STORAGE && r.bank == 0 && r.offset == 0x10 && r.count == 1)
             ssbo_binding = (int)r.binding;
+        else if (r.kind == CG_SHADER_RES_IMAGE && r.format == CG_SHADER_FMT_R64_UINT && r.count == 1)
+            image_binding = (int)r.binding;   // (a 64-bit atomic's image: one texel a row, 1,024 x 1 R64_UINT)
         else {
             char t[96];
             snprintf(t, sizeof t, " resource kind %u bank %u offset %#x count %u;", r.kind, r.bank, r.offset, r.count);
@@ -550,6 +569,7 @@ void run_op(Run &x, const Op &o, Result &res) {
             continue;
         }
         VkDescriptorSetLayoutBinding b = {r.binding, r.kind == CG_SHADER_RES_UNIFORM ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                                                     : r.kind == CG_SHADER_RES_IMAGE ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                                                                                      : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                           1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
         lb.push_back(b);
@@ -562,6 +582,13 @@ void run_op(Run &x, const Op &o, Result &res) {
     }
     if ((rf->features & CG_SHADER_F_COOPERATIVE_MATRIX) && !d->host.cooperative_matrix) {
         res.status = "needs cooperative matrices";
+        cg_shader_free(tr);
+        return;
+    }
+    GhImage image64;
+    memset(&image64, 0, sizeof image64);
+    if (image_binding >= 0 && (o.cases > 1024 || !gh_image(g, &image64, VK_FORMAT_R64_UINT, 1024, 1, VK_IMAGE_USAGE_STORAGE_BIT))) {
+        res.status = "64-bit image allocation failed";
         cg_shader_free(tr);
         return;
     }
@@ -611,8 +638,9 @@ void run_op(Run &x, const Op &o, Result &res) {
     ci.stage.pName = "main";
     ci.layout = pl;
     if (vr == VK_SUCCESS) vr = d->vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &ci, NULL, &pipe);
-    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
-    VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 1, 2, ps};
+    VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
+    VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 1, 3, ps};
     if (vr == VK_SUCCESS) vr = d->vkCreateDescriptorPool(g->dev, &dpi, NULL, &pool);
     VkDescriptorSetAllocateInfo dai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, pool, 1, &dsl};
     if (vr == VK_SUCCESS) vr = d->vkAllocateDescriptorSets(g->dev, &dai, &set);
@@ -622,15 +650,22 @@ void run_op(Run &x, const Op &o, Result &res) {
         res.status = t;
     } else {
         VkDescriptorBufferInfo bi[2] = {{c0.buffer, 0, c0_bytes}, {data.buffer, 0, data_bytes}};
-        VkWriteDescriptorSet wr[2];
+        VkWriteDescriptorSet wr[3];
+        VkDescriptorImageInfo ii = {VK_NULL_HANDLE, image64.view, VK_IMAGE_LAYOUT_GENERAL};
         uint32_t nw = 0;
         if (ubo_binding >= 0)
             wr[nw++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)ubo_binding, 0, 1,
                         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, NULL, &bi[0], NULL};
         wr[nw++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)ssbo_binding, 0, 1,
                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi[1], NULL};
+        if (image_binding >= 0)
+            wr[nw++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)image_binding, 0, 1,
+                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii, NULL, NULL};
         d->vkUpdateDescriptorSets(g->dev, nw, wr, 0, NULL);
         VkCommandBuffer cmd = gh_begin(g);
+        if (image_binding >= 0) {   // (the general layout; the program sets each texel first)
+            gh_barrier(g, cmd, image64.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        }
         d->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         d->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set, 0, NULL);
         if (rf->push_constant_bytes) {
@@ -674,6 +709,7 @@ void run_op(Run &x, const Op &o, Result &res) {
     if (mod) d->vkDestroyShaderModule(g->dev, mod, NULL);
     gh_buffer_free(g, &data);
     gh_buffer_free(g, &c0);
+    if (image64.image) gh_image_free(g, &image64);
     cg_shader_free(tr);
 }
 

@@ -517,6 +517,80 @@ def op_bfma2_h0nh1(rng):
     return ('bfma2_h0_nh1', 'bf16x2', 'uuu', 'u', code, rows)
 
 
+def op_atoms_cas64(rng, cast):
+    # ATOMS.CAS.64 R10, [R8], R4 (the expected pair), R6 (the new pair) on the row's own first pair (size 73-75 = 2; with
+    # .CAST, 87, R10 = 1 / 0 and R11 = 0). ins: the pair (init), expected, new; outs: R10, R11, the pair after. Needs
+    # CgShaderHost.shared_int64_atomics (refused without it: the op is then not run)
+    w = 10
+    code = program(w, [lds(4, 8, 8), lds(5, 8, 12), lds(6, 8, 16), lds(7, 8, 20),
+                       insn(0x38d | G7 | 10 << 16 | 8 << 24 | 4 << 32, 6 | 2 << 9 | (1 << 23 if cast else 0)),
+                       lds(12, 8, 0), lds(13, 8, 4), sts(8, 10, 24), sts(8, 11, 28), sts(8, 12, 32), sts(8, 13, 36)])
+    rows = []
+    for _ in range(1024):
+        init = rng.getrandbits(64)
+        r = rng.random()
+        expected = init if r < 0.4 else init ^ (rng.getrandbits(32) << 32) if r < 0.6 else rng.getrandbits(64)
+        new = rng.getrandbits(64)
+        swapped = expected == init
+        after = new if swapped else init
+        rd = (1 if swapped else 0) if cast else init
+        rows.append([init & 0xffffffff, init >> 32, expected & 0xffffffff, expected >> 32, new & 0xffffffff, new >> 32,
+                     rd & 0xffffffff, rd >> 32, after & 0xffffffff, after >> 32])
+    return ('atoms_cast64' if cast else 'atoms_cas64', 'shared', 'uuuuuu', 'uuuu', code, rows)
+
+
+def suatom64(rd, ra, rb, size, op, cas=False):
+    # SUATOM.D.2D[.CAS].<size> Rd, [Ra], Rb, c[2][0x30] (the bound handle; dim 61-63 = 3, size 73-75, operation 87-90)
+    return insn((0x595 if cas else 0x593) | G7 | rd << 16 | ra << 24 | rb << 32 | (0x30 // 4) << 40 | 2 << 54 | 3 << 61,
+                size << 9 | 7 << 17 | (0 if cas else op << 23))
+
+
+def op_suatom64(rng, size, op, cas=False):
+    # 64-bit surface atomics on texel (workgroup * 32 + thread, 0) of a 1,024 x 1 R64_UINT image: EXCH sets it to init,
+    # then the operation (U64: ADD, MIN, MAX, AND, OR, XOR, EXCH; S64: MIN, MAX; CAS.64: expected, new), then ADD 0 reads
+    # it back. ins: init, value (CAS: expected, new); outs: the operation's old pair, the texel after. The models CUDA
+    # probes on Ada agreed with (sured / suatom .u64 / .s64 patched to each operation). Needs
+    # CgShaderHost.image_int64_atomics
+    w = 10 if cas else 8
+    body = [s2r(10, 37), s2r(11, 33), imad_imm(10, 10, 32, 11),
+            insn(0x810 | G7 | 11 << 16 | RZ << 24, RZ | 7 << 17 | 7 << 20 | 0xf << 23),   # IADD3 R11, RZ, 0, RZ (y)
+            lds(4, 8, 0), lds(5, 8, 4), lds(20, 8, 8), lds(21, 8, 12)]
+    if cas:
+        body += [lds(22, 8, 16), lds(23, 8, 20)]
+    body += [suatom64(12, 10, 4, 2, 8)]
+    body += [suatom64(14, 10, 20, 2, 0, cas=True)] if cas else [suatom64(14, 10, 20, size, op)]
+    body += [suatom64(16, 10, RZ, 2, 0)]
+    o = 24 if cas else 16
+    body += [sts(8, 14, o), sts(8, 15, o + 4), sts(8, 16, o + 8), sts(8, 17, o + 12)]
+    code = program(w, body)
+    m = (1 << 64) - 1
+
+    def sx(v):
+        return v - (1 << 64) if v >> 63 else v
+    rows = []
+    for _ in range(1024):
+        init, v = rng.getrandbits(64), rng.getrandbits(64)
+        if rng.random() < 0.3:
+            v = init ^ rng.getrandbits(8)
+        if cas:
+            new = rng.getrandbits(64)
+            after = new if v == init else init
+            rows.append([init & 0xffffffff, init >> 32, v & 0xffffffff, v >> 32, new & 0xffffffff, new >> 32,
+                         init & 0xffffffff, init >> 32, after & 0xffffffff, after >> 32])
+            continue
+        if op == 0:
+            after = (init + v) & m
+        elif op in (1, 2):
+            f = min if op == 1 else max
+            after = (f(sx(init), sx(v)) & m) if size == 5 else f(init, v)
+        else:
+            after = {5: init & v, 6: init | v, 7: init ^ v, 8: v}[op]
+        rows.append([init & 0xffffffff, init >> 32, v & 0xffffffff, v >> 32,
+                     init & 0xffffffff, init >> 32, after & 0xffffffff, after >> 32])
+    name = 'suatom64_cas' if cas else 'suatom64_%s_%s' % ({2: 'u', 5: 's'}[size], ['add', 'min', 'max', '', '', 'and', 'or', 'xor', 'exch'][op])
+    return (name, 'image', 'uuuuuu' if cas else 'uuuu', 'uuuu', code, rows)
+
+
 def recorded_program(orin_pack, name):
     """the program of one recorded op from the Orin pack (ampere_orin_pack.py's output)"""
     b = open(orin_pack, 'rb').read()
@@ -546,7 +620,7 @@ def main():
     if len(sys.argv) not in (2, 3):
         sys.exit('usage: ampere_extra_pack.py OUT [ORIN_PACK (for the F2F programs)]')
     rng = random.Random(20261129)
-    ops = [op_atoms_cas(rng, False), op_atoms_cas(rng, True)]
+    ops = [op_atoms_cas(rng, False), op_atoms_cas(rng, True), op_atoms_cas64(rng, False), op_atoms_cas64(rng, True)]
     for rnd in range(4):
         ops.append(op_dfma(rng, rnd))
     # (Maxwell's comparison numbers: 1 LT, 2 EQ, 5 NE, 8 NAN, 13 NEU)
@@ -581,6 +655,9 @@ def main():
     for nan_mode in (0, 1):
         ops.append(op_hmnmx2_ftz(rng, nan_mode))
     ops.append(op_bfma2_h0nh1(rng))
+    for size, op in ((2, 0), (2, 1), (2, 2), (2, 5), (2, 6), (2, 7), (2, 8), (5, 1), (5, 2)):
+        ops.append(op_suatom64(rng, size, op))
+    ops.append(op_suatom64(rng, 2, 0, cas=True))
     if len(sys.argv) == 3:
         rz = recorded_program(sys.argv[2], 'f2f_f16_rz')
         for rnd in (1, 2):

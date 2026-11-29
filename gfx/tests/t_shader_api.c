@@ -180,7 +180,7 @@ static uint32_t make_graphics(uint8_t ctl[CG_SHADER_CONTROL_SIZE], CgShaderStage
 }
 
 // Translates a graphics stage and checks that its SPIR-V has the opcode (and, for OpExtInst, the GLSL instruction
-// ext); CG_TEST_SPV_DIR=<dir> writes the SPIR-V there as <what>.spv (for spirv-val)
+// ext; for OpDecorate, the decoration ext); CG_TEST_SPV_DIR=<dir> writes the SPIR-V there as <what>.spv (for spirv-val)
 static void translate_stage_has(const char *what, CgShaderStage stage, const uint32_t (*insns)[4], uint32_t n,
                                 uint32_t opcode, uint32_t ext) {
     uint8_t ctl[CG_SHADER_CONTROL_SIZE], code[0x80 + 256];
@@ -195,7 +195,9 @@ static void translate_stage_has(const char *what, CgShaderStage stage, const uin
     int found = 0;
     for (size_t at = 5; spv && at < words && !found;) {
         const uint32_t len = spv[at] >> 16;
-        if ((spv[at] & 0xffff) == opcode && (opcode != 12 || (len > 4 && spv[at + 4] == ext))) found = 1;
+        if ((spv[at] & 0xffff) == opcode && (opcode != 12 || (len > 4 && spv[at + 4] == ext)) &&
+            (opcode != 71 || (len > 2 && spv[at + 2] == ext)))
+            found = 1;
         if (!len) break;
         at += len;
     }
@@ -311,9 +313,26 @@ static void ampere_tests(void) {
         INSN(0x94dull | G7, 7ull << 23),
         {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
     translate_stage_has("guarded_first", CG_SHADER_FRAGMENT, guarded_first, 3, 253 /* OpReturn */, 0);
+    // LDTRAM.AB R4, a[0x80] (generic 0's x: vertex 0's to R4, vertex 1's to R5); LDTRAM.C R6, a[0x80] (vertex 2's);
+    // FADD R0, R4, R5; FADD R0, R0, R6; EXIT: the generic as a PerVertexKHR (5285) input, nxnative's Ryujinx and NAK's
+    // reading (the host has fragment_barycentric: main)
+    static const uint32_t ldtram[6][4] = {
+        INSN(0x3adull | G7 | 4ull << 16 | 63ull << 24, 0x80ull / 4),
+        INSN(0x3adull | G7 | 6ull << 16 | 63ull << 24, 0x80ull / 4 | 1ull << 8),
+        INSN(0x221ull | G7 | 0ull << 16 | 4ull << 24 | 5ull << 32, 0ull),
+        INSN(0x221ull | G7 | 0ull << 16 | 0ull << 24 | 6ull << 32, 0ull),
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    translate_stage_has("ldtram", CG_SHADER_FRAGMENT, ldtram, 6, 71 /* OpDecorate */, 5285 /* PerVertexKHR */);
 }
 
 int main(void) {
+    // The host: every optional feature these translations need (LDTRAM's fragment barycentrics; the 64-bit atomics'
+    // are run by t_gpu_ampere_orin on a device that has them)
+    CgShaderHost host;
+    memset(&host, 0, sizeof host);
+    host.fragment_barycentric = 1;
+    cg_shader_set_host(&host);
     // EXIT, then BRA to itself: how the compiler ends every program
     static const uint32_t exit_bra[2][4] = {{0x0000794d, 0x00000000, 0x03800000, 0x000fea00},
                                             {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};

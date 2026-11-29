@@ -17,9 +17,9 @@ nvdisasm's output is facts about the encoding: only mnemonics, modifiers and cou
         (INVALIDn / ???n), those it prints no text for, and of the rest how many the translator took and its reasons
         for the others
 
-The committed ampere_opcode_table.tsv came from gen and six rounds (and, the first time, from mutations of encodings
-seen in Orbitals' programs as well: the opcodes found agreed). The environment variable NVDISASM names the
-disassembler (default: CUDA 12.8's on Windows)."""
+The committed ampere_opcode_table.tsv came from gen and six rounds alone (548 opcodes; an earlier run that also
+mutated encodings seen in Orbitals' programs found 546, all of them among these). The environment variable NVDISASM
+names the disassembler (default: CUDA 12.8's on Windows)."""
 import collections
 import os
 import random

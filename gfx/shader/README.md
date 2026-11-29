@@ -342,6 +342,28 @@ evaluation stage) and a geometry stage's OUT.EMIT / .CUT expanding a point into 
 invocation id, ALD of the point) exactly. 2026-11-30: every op as the model on the RTX 4060 (all 13), lavapipe and
 KosmicKrisp on the M4 (12: no fragment barycentrics; KosmicKrisp 11: no geometry stages either) and the Iris Xe (12).
 
+## Drivers' known defects (what the renderer should know)
+
+Found with `t_gpu_ampere_gfx`, which reports these as "known driver issue: ..." (its `kKnownIssues`, by
+`VkDriverId`) instead of failing; anything else not exact still fails the test. All three are MoltenVK's (SPIRV-Cross
+inside it), on the M4 (2026-11-30); KosmicKrisp, lavapipe, the RTX 4060 and the Iris Xe draw the same ops exactly.
+
+- **MoltenVK: no LDTRAM.** It advertises `fragmentShaderBarycentric`, but SPIRV-Cross cannot write a `PerVertexKHR`
+  input in MSL ("PerVertexKHR decoration is not supported in MSL"): the pipeline is not created. A renderer must leave
+  `CgShaderHost.fragment_barycentric` 0 on MoltenVK whatever the feature says; LDTRAM is then refused at translation
+  with its reason.
+- **MoltenVK: IPA.OFFSET (InterpolateAtOffset) 1/16 pixel low.** SPIRV-Cross passes `offset + 0.4375` to MSL's
+  `interpolate_at_offset`, whose offset is from the pixel's corner (the centre is 0.5): x and y both 1/16 pixel low
+  (an offset of (0.25, -0.125) gives (0.1875, -0.1875)). Our SPIR-V is the standard instruction; nothing to correct
+  here (it is visible as a slightly shifted sample, not as a failure).
+- **MoltenVK: a vertex stage that writes a point size before a tessellation control stage** (which reads none):
+  the control stage reads its inputs from the wrong place, so the positions are garbage and nothing is drawn. Shown
+  with glslang's own shaders too (`gl_PointSize = 1.0` in the vertex shader is enough), so it is the driver's. The
+  translation wrote one because a stage writing no point size gets the fixed one (`CgShaderStageInfo.point_size`, 1.0
+  by default) whether or not it is the last stage before the rasteriser. `point_size < 0` now means none is written:
+  **a renderer should give a negative `point_size` for a vertex stage that a tessellation or geometry stage follows**
+  (correct on every driver, needed on MoltenVK; translations with 0 or a positive size are unchanged).
+
 ## Geometry emulation (hosts without geometry stages)
 
 KosmicKrisp and Metal have no geometry stages; DKB has 6, Orbitals 2, AI: The Somnium Files 3 (NVN 1).

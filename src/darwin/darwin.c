@@ -186,6 +186,16 @@ int plat_intr_stop(PlatIntr *t, uint64_t *rip, uint64_t *rsp) {
     }
     *rip = (uint64_t)arm_thread_state64_get_pc(t->st);
     *rsp = (uint64_t)arm_thread_state64_get_sp(t->st);
+    // A thread in an uninterruptible wait in the kernel (a page fault waiting for its page: from the compressor, the
+    // disk, a busy page) reports the user pc of the faulting instruction, but a pc written now is lost: the fault's
+    // return path goes back to the instruction. Seen in DKB (2026-11-29): every lost redirect had been sent to a thread
+    // stopped at a store, and the one caught with the thread's state was sent in TH_STATE_UNINTERRUPTIBLE. Such a stop
+    // is reported as inside an exception's dispatch, so a caller redirects it later.
+    thread_basic_info_data_t bi;
+    mach_msg_type_number_t bn = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&bi, &bn) == KERN_SUCCESS &&
+        bi.run_state == TH_STATE_UNINTERRUPTIBLE)
+        return PLAT_INTR_IN_EXCEPTION;
     return 1;
 }
 

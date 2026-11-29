@@ -13,6 +13,8 @@
 //
 //   CG_TEST_VK_DEVICE=<name part>   the device (default: every one)
 //   CG_TEST_SPV_DIR=<dir>           the stages' SPIR-V written there
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -124,6 +126,8 @@ struct Sph {
 
 #define T_DEV_FNS(X)                  \
     X(vkCreateShaderModule)           \
+    X(vkCmdBindIndexBuffer)           \
+    X(vkCmdDrawIndexed)               \
     X(vkDestroyShaderModule)          \
     X(vkCreateDescriptorSetLayout)    \
     X(vkDestroyDescriptorSetLayout)   \
@@ -576,8 +580,9 @@ struct Bound {
     VkShaderStageFlags stages = 0;
 };
 
+// (storage: bank 254's buffers by their offset: the geometry emulation's and vertex pulling's)
 std::string bind(Gh *g, Dev *d, const std::vector<const Translated *> &ts, VkShaderStageFlags stages, VkBuffer ubo,
-                 const GhBuffer *emu, VkDescriptorPool pool, Bound &b) {
+                 const std::vector<std::pair<uint32_t, VkBuffer>> &storage, VkDescriptorPool pool, Bound &b) {
     std::vector<VkDescriptorSetLayoutBinding> lb;
     std::vector<VkDescriptorBufferInfo> infos;
     std::vector<VkDescriptorType> types;
@@ -589,9 +594,13 @@ std::string bind(Gh *g, Dev *d, const std::vector<const Translated *> &ts, VkSha
             VkDescriptorType type;
             VkDescriptorBufferInfo bi;
             if (r.kind == CG_SHADER_RES_UNIFORM) type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, bi = {ubo, 0, 65536};
-            else if (r.kind == CG_SHADER_RES_STORAGE && r.bank == 254 && r.offset / 16 < 4)
-                type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bi = {emu[r.offset / 16].buffer, 0, VK_WHOLE_SIZE};
-            else return "a resource other than a uniform buffer or the emulation's";
+            else if (r.kind == CG_SHADER_RES_STORAGE && r.bank == 254) {
+                VkBuffer buf = VK_NULL_HANDLE;
+                for (auto &[off, sb] : storage)
+                    if (off == r.offset) buf = sb;
+                if (!buf) return "a bank 254 storage buffer the draw has none for";
+                type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bi = {buf, 0, VK_WHOLE_SIZE};
+            } else return "a resource other than a uniform buffer or bank 254's";
             bool have = false;
             for (size_t k = 0; k < lb.size(); k++)
                 if (lb[k].binding == r.binding) {
@@ -626,7 +635,8 @@ VkShaderModule module_of(Gh *g, Dev *d, const Translated &t) {
 
 // A graphics pipeline of the given stages: the harness's vertex buffer layout when vertex_input, else none
 VkPipeline graphics(Gh *g, Dev *d, const std::vector<std::pair<VkShaderStageFlagBits, VkShaderModule>> &stages,
-                    bool vertex_input, VkPrimitiveTopology topology, bool discard, VkPipelineLayout pl) {
+                    bool vertex_input, VkPrimitiveTopology topology, bool discard, VkPipelineLayout pl,
+                    const VkPipelineVertexInputStateCreateInfo *custom_input = nullptr) {
     std::vector<VkPipelineShaderStageCreateInfo> psci;
     for (auto [flag, m] : stages) {
         VkPipelineShaderStageCreateInfo s = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
@@ -658,7 +668,7 @@ VkPipeline graphics(Gh *g, Dev *d, const std::vector<std::pair<VkShaderStageFlag
                                          VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
     VkGraphicsPipelineCreateInfo gpi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &pri};
     gpi.stageCount = (uint32_t)psci.size(), gpi.pStages = psci.data();
-    gpi.pVertexInputState = &vis, gpi.pInputAssemblyState = &ias;
+    gpi.pVertexInputState = custom_input ? custom_input : &vis, gpi.pInputAssemblyState = &ias;
     gpi.pViewportState = &vps, gpi.pRasterizationState = &rs, gpi.pMultisampleState = &ms;
     gpi.pDepthStencilState = &ds, gpi.pColorBlendState = &cbs, gpi.layout = pl;
     VkPipeline pipe = VK_NULL_HANDLE;
@@ -716,9 +726,11 @@ std::string run_emulated(Gh *g, Dev *d, const Draw &dr, const char *name, Image 
     VkDescriptorPool pool = VK_NULL_HANDLE;
     d->vkCreateDescriptorPool(g->dev, &dpi, NULL, &pool);
     Bound bs, bc, bd;
-    std::string why = bind(g, d, {&vs}, VK_SHADER_STAGE_VERTEX_BIT, ubo.buffer, emu, pool, bs);
-    if (why.empty()) why = bind(g, d, {&cs}, VK_SHADER_STAGE_COMPUTE_BIT, ubo.buffer, emu, pool, bc);
-    if (why.empty()) why = bind(g, d, {&ds, &fs}, VK_SHADER_STAGE_ALL_GRAPHICS, ubo.buffer, emu, pool, bd);
+    const std::vector<std::pair<uint32_t, VkBuffer>> sb = {
+        {0x00, emu[0].buffer}, {0x10, emu[1].buffer}, {0x20, emu[2].buffer}, {0x30, emu[3].buffer}};
+    std::string why = bind(g, d, {&vs}, VK_SHADER_STAGE_VERTEX_BIT, ubo.buffer, sb, pool, bs);
+    if (why.empty()) why = bind(g, d, {&cs}, VK_SHADER_STAGE_COMPUTE_BIT, ubo.buffer, sb, pool, bc);
+    if (why.empty()) why = bind(g, d, {&ds, &fs}, VK_SHADER_STAGE_ALL_GRAPHICS, ubo.buffer, sb, pool, bd);
     const VkShaderModule mv = module_of(g, d, vs), mc = module_of(g, d, cs), md = module_of(g, d, ds), mf = module_of(g, d, fs);
     VkPipeline ps_store = VK_NULL_HANDLE, ps_draw = VK_NULL_HANDLE, ps_compute = VK_NULL_HANDLE;
     if (why.empty()) {
@@ -818,6 +830,33 @@ const char *known_issue(VkDriverId driver, const std::string &op) {
     return nullptr;
 }
 
+// Vertex input against vertex pulling: the kinds of difference a driver's own vertex fetch is known for (the pulled
+// words are the model's on every driver; what differs is the driver's conversion)
+const KnownIssue kVertexInputIssues[] = {
+    {VK_DRIVER_ID_MESA_LLVMPIPE, "normalized 1 ulp", "its unorm / snorm fetch is not correctly rounded (c times 1 / d)"},
+    {VK_DRIVER_ID_MESA_LLVMPIPE, "nan payload", "its half-float fetch quiets a signalling NaN"},
+    {VK_DRIVER_ID_MESA_KOSMICKRISP, "normalized 1 ulp", "its unorm / snorm fetch is not correctly rounded"},
+    {VK_DRIVER_ID_MESA_KOSMICKRISP, "nan payload", "its half and 11 / 10-bit float fetch gives the canonical NaN"},
+    {VK_DRIVER_ID_MOLTENVK, "normalized 1 ulp", "its unorm / snorm fetch is not correctly rounded"},
+    {VK_DRIVER_ID_MOLTENVK, "nan payload", "its half and 11 / 10-bit float fetch gives the canonical NaN"},
+    {VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, "nan payload", "its half-float fetch gives the canonical NaN"},
+    {VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, "integer w 1.0",
+     "a three-component integer format's missing w is float 1.0, not the integer 1 Vulkan requires"},
+};
+
+// Every class of a result's differences known for the driver: the reasons, else ""
+std::string known_classes(VkDriverId driver, const std::vector<std::string> &classes) {
+    std::string why;
+    for (const std::string &c : classes) {
+        const char *r = nullptr;
+        for (const KnownIssue &k : kVertexInputIssues)
+            if (k.driver == driver && c == k.op) r = k.reason;
+        if (!r) return "";
+        why += (why.empty() ? "" : "; ") + c + ": " + r;
+    }
+    return why;
+}
+
 // ---- the stages and the models
 
 // The vertex stage: position from location 0, generics 0 and 1 from locations 1 and 2
@@ -860,10 +899,446 @@ uint32_t bits(float f) {
     return u;
 }
 
+// ---- vertex pulling (CgShaderStageInfo.vertex_pulling): the same vertices through vertex input and through the
+// storage buffers, each output word compared, and against a model of the formats' conversions
+
+struct VertexFormat {
+    uint32_t nvn;
+    VkFormat vk;
+    uint8_t type;   // CgShaderStageInfo.attribute_types for vertex input
+    const char *name;
+};
+const VertexFormat kVertexFormats[] = {
+#define VF(n, vk, t, name) {n, VK_FORMAT_##vk, CG_SHADER_TYPE_##t, name}
+    VF(0x01, R8_UNORM, FLOAT, "r8_unorm"), VF(0x02, R8_SNORM, FLOAT, "r8_snorm"), VF(0x03, R8_UINT, UINT, "r8_uint"),
+    VF(0x04, R8_SINT, SINT, "r8_sint"), VF(0x05, R16_SFLOAT, FLOAT, "r16_float"), VF(0x06, R16_UNORM, FLOAT, "r16_unorm"),
+    VF(0x07, R16_SNORM, FLOAT, "r16_snorm"), VF(0x08, R16_UINT, UINT, "r16_uint"), VF(0x09, R16_SINT, SINT, "r16_sint"),
+    VF(0x0a, R32_SFLOAT, FLOAT, "r32_float"), VF(0x0b, R32_UINT, UINT, "r32_uint"), VF(0x0c, R32_SINT, SINT, "r32_sint"),
+    VF(0x0d, R8G8_UNORM, FLOAT, "rg8_unorm"), VF(0x0e, R8G8_SNORM, FLOAT, "rg8_snorm"), VF(0x0f, R8G8_UINT, UINT, "rg8_uint"),
+    VF(0x10, R8G8_SINT, SINT, "rg8_sint"), VF(0x11, R16G16_SFLOAT, FLOAT, "rg16_float"),
+    VF(0x12, R16G16_UNORM, FLOAT, "rg16_unorm"), VF(0x13, R16G16_SNORM, FLOAT, "rg16_snorm"),
+    VF(0x14, R16G16_UINT, UINT, "rg16_uint"), VF(0x15, R16G16_SINT, SINT, "rg16_sint"),
+    VF(0x16, R32G32_SFLOAT, FLOAT, "rg32_float"), VF(0x17, R32G32_UINT, UINT, "rg32_uint"),
+    VF(0x18, R32G32_SINT, SINT, "rg32_sint"), VF(0x19, R8G8B8_UNORM, FLOAT, "rgb8_unorm"),
+    VF(0x1a, R8G8B8_SNORM, FLOAT, "rgb8_snorm"), VF(0x1b, R8G8B8_UINT, UINT, "rgb8_uint"),
+    VF(0x1c, R8G8B8_SINT, SINT, "rgb8_sint"), VF(0x1d, R16G16B16_SFLOAT, FLOAT, "rgb16_float"),
+    VF(0x1e, R16G16B16_UNORM, FLOAT, "rgb16_unorm"), VF(0x1f, R16G16B16_SNORM, FLOAT, "rgb16_snorm"),
+    VF(0x20, R16G16B16_UINT, UINT, "rgb16_uint"), VF(0x21, R16G16B16_SINT, SINT, "rgb16_sint"),
+    VF(0x22, R32G32B32_SFLOAT, FLOAT, "rgb32_float"), VF(0x23, R32G32B32_UINT, UINT, "rgb32_uint"),
+    VF(0x24, R32G32B32_SINT, SINT, "rgb32_sint"), VF(0x25, R8G8B8A8_UNORM, FLOAT, "rgba8_unorm"),
+    VF(0x26, R8G8B8A8_SNORM, FLOAT, "rgba8_snorm"), VF(0x27, R8G8B8A8_UINT, UINT, "rgba8_uint"),
+    VF(0x28, R8G8B8A8_SINT, SINT, "rgba8_sint"), VF(0x29, R16G16B16A16_SFLOAT, FLOAT, "rgba16_float"),
+    VF(0x2a, R16G16B16A16_UNORM, FLOAT, "rgba16_unorm"), VF(0x2b, R16G16B16A16_SNORM, FLOAT, "rgba16_snorm"),
+    VF(0x2c, R16G16B16A16_UINT, UINT, "rgba16_uint"), VF(0x2d, R16G16B16A16_SINT, SINT, "rgba16_sint"),
+    VF(0x2e, R32G32B32A32_SFLOAT, FLOAT, "rgba32_float"), VF(0x2f, R32G32B32A32_UINT, UINT, "rgba32_uint"),
+    VF(0x30, R32G32B32A32_SINT, SINT, "rgba32_sint"), VF(0x3d, A2B10G10R10_UNORM_PACK32, FLOAT, "rgb10a2_unorm"),
+    VF(0x3e, A2B10G10R10_UINT_PACK32, UINT, "rgb10a2_uint"), VF(0x3f, B10G11R11_UFLOAT_PACK32, FLOAT, "r11g11b10_float"),
+    VF(0x51, R8_USCALED, FLOAT, "r8_uscaled"), VF(0x52, R8_SSCALED, FLOAT, "r8_sscaled"),
+    VF(0x53, R16_USCALED, FLOAT, "r16_uscaled"), VF(0x54, R16_SSCALED, FLOAT, "r16_sscaled"),
+    VF(0x55, UNDEFINED, FLOAT, "r32_uscaled"), VF(0x56, UNDEFINED, FLOAT, "r32_sscaled"),
+    VF(0x57, R8G8_USCALED, FLOAT, "rg8_uscaled"), VF(0x58, R8G8_SSCALED, FLOAT, "rg8_sscaled"),
+    VF(0x59, R16G16_USCALED, FLOAT, "rg16_uscaled"), VF(0x5a, R16G16_SSCALED, FLOAT, "rg16_sscaled"),
+    VF(0x5d, R8G8B8_USCALED, FLOAT, "rgb8_uscaled"), VF(0x5e, R8G8B8_SSCALED, FLOAT, "rgb8_sscaled"),
+    VF(0x5f, R16G16B16_USCALED, FLOAT, "rgb16_uscaled"), VF(0x60, R16G16B16_SSCALED, FLOAT, "rgb16_sscaled"),
+    VF(0x63, R8G8B8A8_USCALED, FLOAT, "rgba8_uscaled"), VF(0x64, R8G8B8A8_SSCALED, FLOAT, "rgba8_sscaled"),
+    VF(0x65, R16G16B16A16_USCALED, FLOAT, "rgba16_uscaled"), VF(0x66, R16G16B16A16_SSCALED, FLOAT, "rgba16_sscaled"),
+    VF(0x67, UNDEFINED, FLOAT, "rgba32_uscaled"), VF(0x68, UNDEFINED, FLOAT, "rgba32_sscaled"),
+    VF(0x69, A2B10G10R10_SNORM_PACK32, FLOAT, "rgb10a2_snorm"), VF(0x6a, A2B10G10R10_SINT_PACK32, SINT, "rgb10a2_sint"),
+    VF(0x99, B8G8R8A8_UNORM, FLOAT, "bgra8_unorm"),
+#undef VF
+};
+
+uint32_t small_float(uint32_t raw, uint32_t mbits, bool sign) {
+    const uint32_t m = raw & ((1u << mbits) - 1), e = (raw >> mbits) & 31, sbit = sign ? (raw >> (mbits + 5)) & 1 : 0;
+    uint32_t mag;
+    if (e == 0) mag = bits((float)m * std::ldexp(1.0f, -(int)(14 + mbits)));
+    else if (e == 31) mag = 0x7f800000u | m << (23 - mbits);
+    else mag = (e + 112) << 23 | m << (23 - mbits);
+    return mag | sbit << 31;
+}
+
+// The words the console's fetch gives for an element (the format word's conversions, gfx/shader/README.md)
+void model_fetch(uint32_t fw, const uint8_t *el, uint32_t out[4]) {
+    const uint32_t size = fw & 15, type = fw >> 4 & 15, count = fw >> 8 & 7;
+    const bool integer = type == CG_SHADER_VFMT_UINT || type == CG_SHADER_VFMT_SINT;
+    for (uint32_t j = 0; j < 4; j++) {
+        if (j >= count) {
+            out[j] = j == 3 ? (integer ? 1u : 0x3f800000u) : 0;
+            continue;
+        }
+        uint32_t w = 0, off = 0, width = 0;
+        uint32_t words[4];
+        memcpy(words, el, 16);
+        if (size == CG_SHADER_VFMT_10_10_10_2) w = words[0], off = j * 10, width = j == 3 ? 2 : 10;
+        else if (size == CG_SHADER_VFMT_11_11_10) w = words[0], off = j * 11, width = j == 2 ? 10 : 11;
+        else {
+            width = size == CG_SHADER_VFMT_8 ? 8 : size == CG_SHADER_VFMT_16 ? 16 : 32;
+            w = words[j * width / 32], off = j * width % 32;
+        }
+        const uint32_t ru = width == 32 ? w >> off : (w >> off) & ((1u << width) - 1);
+        const int32_t rs = width == 32 ? (int32_t)ru : (int32_t)(ru << (32 - width)) >> (32 - width);
+        uint32_t v = 0;
+        switch (type) {
+        case CG_SHADER_VFMT_FLOAT:
+            v = size == CG_SHADER_VFMT_11_11_10 ? small_float(ru, width - 5, false)
+                : size == CG_SHADER_VFMT_16      ? small_float(ru, 10, true)
+                                                 : ru;
+            break;
+        case CG_SHADER_VFMT_UNORM: v = bits((float)((double)ru / (double)((1u << width) - 1))); break;
+        case CG_SHADER_VFMT_SNORM: {
+            const double q = (double)rs / (double)((1u << (width - 1)) - 1);
+            v = bits((float)(q < -1 ? -1 : q));
+            break;
+        }
+        case CG_SHADER_VFMT_UINT: v = ru; break;
+        case CG_SHADER_VFMT_SINT: v = (uint32_t)rs; break;
+        case CG_SHADER_VFMT_USCALED: v = bits((float)ru); break;
+        default: v = bits((float)rs); break;
+        }
+        out[j] = v;
+    }
+    if (fw >> 12 & 1) std::swap(out[0], out[2]);
+}
+
+// The vertex stage: generic 0 from attribute 0 (all four words), the position (0, 0, 0, 1); a second form also
+// placing the point by attribute 1 (an instance's pixel) for the instance tests
+Stage pull_vertex_stage(bool position_from_attribute) {
+    Sph s(CG_SHADER_VERTEX);
+    s.vtg_in(0), s.vtg_out(0), s.vtg_pos_out();
+    if (position_from_attribute) s.vtg_in(1);
+    std::vector<Insn> code = {ald(0, 0x80, 4), ast(0x80, 0, 4)};
+    if (position_from_attribute) code.push_back(ald(4, 0x90, 4)), code.push_back(ast(0x70, 4, 4));
+    else code.push_back(mov_imm(4, 0)), code.push_back(mov_imm(5, 0)), code.push_back(mov_imm(6, 0)),
+        code.push_back(mov_imm(7, bits(1.0f))), code.push_back(ast(0x70, 4, 4));
+    return make_stage(CG_SHADER_VERTEX, s.b, code);
+}
+
+constexpr uint32_t PULL_VERTICES = 16384, PULL_STRIDE = 16;
+
+// The test's vertex data: vertex v's 16 bytes are the 16-bit values 8 v .. 8 v + 7 (every 16-bit value over the
+// draw, every byte value as their halves), the odd vertices' last word a hash (32-bit floats and words of all kinds)
+std::vector<uint8_t> pull_data() {
+    std::vector<uint8_t> d(PULL_VERTICES * PULL_STRIDE);
+    for (uint32_t v = 0; v < PULL_VERTICES; v++) {
+        uint16_t h[8];
+        for (uint32_t k = 0; k < 8; k++) h[k] = (uint16_t)(8 * v + k);
+        memcpy(&d[v * PULL_STRIDE], h, 16);
+        if (v & 1) {
+            uint32_t x = v * 2654435761u;
+            x ^= x >> 13, x *= 0x5bd1e995u, x ^= x >> 15;
+            memcpy(&d[v * PULL_STRIDE + 12], &x, 4);
+        }
+    }
+    return d;
+}
+
+// A draw of a vertex stage translated in its storing form (geometry_emulation 1), the rasteriser off: the stage's
+// outputs to B0, vertex gl_VertexIndex at byte 1024 gl_VertexIndex; `generics` words of B0's first `slots` vertices
+// from generic 0 read back (slot v's at 4 v ...). Bank 254's other buffers are `storage`; vertex input is `vis`
+// with the buffers `vbufs` at `voffs`; indexed when `indices` is not empty
+struct StoredDraw {
+    std::vector<std::pair<uint32_t, VkBuffer>> storage;
+    VkPipelineVertexInputStateCreateInfo vis = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    std::vector<VkBuffer> vbufs;
+    std::vector<VkDeviceSize> voffs;
+    std::vector<uint32_t> indices;
+    uint32_t count = 0, first_vertex = 0;
+    int32_t vertex_offset = 0;
+    uint32_t slots = 0, generics = 1;
+};
+
+std::string stored_draw(Gh *g, Dev *d, const Translated &t, const StoredDraw &sd, std::vector<uint32_t> &words) {
+    GhBuffer ubo, b0, ib;
+    if (!gh_buffer(g, &ubo, 65536, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
+        !gh_buffer(g, &b0, (VkDeviceSize)sd.slots * 1024, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+        !gh_buffer(g, &ib, std::max<size_t>(sd.indices.size(), 1) * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT))
+        return "buffers";
+    memset(ubo.map, 0, 65536), memset(b0.map, 0, b0.size);
+    if (!sd.indices.empty()) memcpy(ib.map, sd.indices.data(), sd.indices.size() * 4);
+    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 40}};
+    VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 1, 2, ps};
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    d->vkCreateDescriptorPool(g->dev, &dpi, NULL, &pool);
+    std::vector<std::pair<uint32_t, VkBuffer>> storage = sd.storage;
+    storage.push_back({0x00, b0.buffer});
+    Bound b;
+    std::string why = bind(g, d, {&t}, VK_SHADER_STAGE_VERTEX_BIT, ubo.buffer, storage, pool, b);
+    const VkShaderModule m = module_of(g, d, t);
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (why.empty()) {
+        pipe = graphics(g, d, {{VK_SHADER_STAGE_VERTEX_BIT, m}}, false, VK_PRIMITIVE_TOPOLOGY_POINT_LIST, true, b.pl,
+                        &sd.vis);
+        if (!pipe) why = "pipeline creation";
+    }
+    GhImage color = {};
+    if (why.empty() && !gh_image(g, &color, VK_FORMAT_R32G32B32A32_UINT, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+        why = "colour target";
+    if (why.empty()) {
+        VkCommandBuffer cmd = gh_begin(g);
+        gh_barrier(g, cmd, color.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        ca.imageView = color.view, ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        const VkRect2D sc = {{0, 0}, {W, H}};
+        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, sc, 1, 0, 1, &ca, NULL, NULL};
+        d->vkCmdBeginRendering(cmd, &ri);
+        d->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        d->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, b.pl, 0, 1, &b.set, 0, NULL);
+        if (b.push) {
+            std::vector<uint8_t> zeros(b.push, 0);
+            d->vkCmdPushConstants(cmd, b.pl, b.stages, 0, b.push, zeros.data());
+        }
+        if (!sd.vbufs.empty())
+            d->vkCmdBindVertexBuffers(cmd, 0, (uint32_t)sd.vbufs.size(), sd.vbufs.data(), sd.voffs.data());
+        if (sd.indices.empty()) d->vkCmdDraw(cmd, sd.count, 1, sd.first_vertex, 0);
+        else {
+            d->vkCmdBindIndexBuffer(cmd, ib.buffer, 0, VK_INDEX_TYPE_UINT32);
+            d->vkCmdDrawIndexed(cmd, (uint32_t)sd.indices.size(), 1, 0, sd.vertex_offset, 0);
+        }
+        d->vkCmdEndRendering(cmd);
+        memory_barrier(g, cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+        if (!gh_submit(g)) why = "device lost";
+    }
+    if (why.empty()) {
+        words.resize((size_t)sd.slots * 4 * sd.generics);
+        for (uint32_t v = 0; v < sd.slots; v++)
+            memcpy(&words[(size_t)v * 4 * sd.generics], (uint8_t *)b0.map + (size_t)v * 1024 + 0x80, 16 * sd.generics);
+    }
+    if (pipe) d->vkDestroyPipeline(g->dev, pipe, NULL);
+    if (b.pl) d->vkDestroyPipelineLayout(g->dev, b.pl, NULL);
+    if (b.dsl) d->vkDestroyDescriptorSetLayout(g->dev, b.dsl, NULL);
+    d->vkDestroyDescriptorPool(g->dev, pool, NULL);
+    d->vkDestroyShaderModule(g->dev, m, NULL);
+    if (color.image) gh_image_free(g, &color);
+    for (GhBuffer *x : {&ubo, &b0, &ib}) gh_buffer_free(g, x);
+    return why;
+}
+
+// One format: the vertices drawn through the stage native (vertex input of the format) or pulling; generic 0's words,
+// 4 a vertex
+std::string pull_run(Gh *g, Dev *d, const Stage &vs, uint32_t nvn, VkFormat vk, uint8_t type, bool pulling,
+                     const std::vector<uint8_t> &data, std::vector<uint32_t> &words) {
+    CgShaderStageInfo info{};
+    info.geometry_emulation = 1, info.vertex_pulling = pulling;
+    info.attribute_types[0] = type;
+    const std::string tn = std::string(pulling ? "pull_vs_" : "pull_native_vs_") + std::to_string(nvn);
+    const Translated t = translate(vs, info, tn.c_str());
+    if (!t.why.empty()) return "translation: " + t.why;
+    GhBuffer vbo, layout;
+    if (!gh_buffer(g, &vbo, data.size(), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+        !gh_buffer(g, &layout, 1024, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
+        return "buffers";
+    memcpy(vbo.map, data.data(), data.size()), memset(layout.map, 0, 1024);
+    const uint32_t lw[8] = {cg_shader_vertex_format(nvn), 0, PULL_STRIDE, 0, (uint32_t)data.size(), 0, 0, 0};
+    memcpy(layout.map, lw, sizeof lw);
+    StoredDraw sd;
+    VkVertexInputBindingDescription vb = {0, PULL_STRIDE, VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription va = {0, 0, vk, 0};
+    if (pulling) sd.storage = {{0x40, layout.buffer}, {0x100, vbo.buffer}};
+    else {
+        sd.vis.vertexBindingDescriptionCount = 1, sd.vis.pVertexBindingDescriptions = &vb;
+        sd.vis.vertexAttributeDescriptionCount = 1, sd.vis.pVertexAttributeDescriptions = &va;
+        sd.vbufs = {vbo.buffer}, sd.voffs = {0};
+    }
+    sd.count = PULL_VERTICES, sd.slots = PULL_VERTICES;
+    const std::string why = stored_draw(g, d, t, sd, words);
+    gh_buffer_free(g, &vbo), gh_buffer_free(g, &layout);
+    return why;
+}
+
+// The vertex stage of the layout draw: generics 0 to n - 1 from attributes 0 to n - 1, to the outputs
+Stage pull_layout_stage(uint32_t n) {
+    Sph s(CG_SHADER_VERTEX);
+    std::vector<Insn> code;
+    for (uint32_t k = 0; k < n; k++) {
+        s.vtg_in(k), s.vtg_out(k);
+        code.push_back(ald(4 * k, 0x80 + 16 * k, 4)), code.push_back(ast(0x80 + 16 * k, 4 * k, 4));
+    }
+    s.vtg_pos_out();
+    code.push_back(mov_imm(20, 0)), code.push_back(mov_imm(21, 0)), code.push_back(mov_imm(22, 0));
+    code.push_back(mov_imm(23, bits(1.0f))), code.push_back(ast(0x70, 20, 4));
+    return make_stage(CG_SHADER_VERTEX, s.b, code);
+}
+
+// A draw's whole layout: two streams, an indexed draw with a vertex offset, three attributes from them and one with
+// no format. Stream A (stride 20): attribute 0 RGBA8_UNORM at 0, attribute 1 RG16_SINT at 8; stream B (stride 12,
+// bound from byte 4 of its buffer, the remainder a storage buffer cannot be bound at given in the layout's offset):
+// attribute 2 RGBA16_SNORM at 4; attribute 3 none (pulling only: (0, 0, 0, 1.0)). Generics 0 to 3 (0 to 2 native) of
+// the slots 0 .. PULL_LAYOUT_SLOTS - 1
+constexpr uint32_t PULL_LAYOUT_SLOTS = 1003, PULL_LAYOUT_OFFSET = 5;
+
+struct PullLayout {
+    std::vector<uint8_t> a, b;      // the streams' buffers
+    std::vector<uint32_t> indices;  // 0 .. 997
+    PullLayout() : a(PULL_LAYOUT_SLOTS * 20 + 32), b(4 + PULL_LAYOUT_SLOTS * 12 + 32) {
+        uint32_t x = 0x12345678u;
+        for (auto *v : {&a, &b})
+            for (uint8_t &c : *v) x = x * 1664525u + 1013904223u, c = (uint8_t)(x >> 24);
+        for (uint32_t i = 0; i < 1000; i++) indices.push_back(i * 7919u % 998u);
+    }
+};
+
+std::string pull_layout(Gh *g, Dev *d, const PullLayout &pl, bool pulling, std::vector<uint32_t> &words) {
+    const uint32_t n = pulling ? 4 : 3;
+    CgShaderStageInfo info{};
+    info.geometry_emulation = 1, info.vertex_pulling = pulling;
+    info.attribute_types[1] = CG_SHADER_TYPE_SINT;
+    const Translated t = translate(pull_layout_stage(n), info, pulling ? "pull_layout_vs" : "pull_layout_native_vs");
+    if (!t.why.empty()) return "translation: " + t.why;
+    GhBuffer a, b, layout;
+    const VkBufferUsageFlags u = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (!gh_buffer(g, &a, pl.a.size(), u) || !gh_buffer(g, &b, pl.b.size(), u) ||
+        !gh_buffer(g, &layout, 1024, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
+        return "buffers";
+    memcpy(a.map, pl.a.data(), pl.a.size()), memcpy(b.map, pl.b.data(), pl.b.size()), memset(layout.map, 0, 1024);
+    const uint32_t sa = (uint32_t)pl.a.size(), sb = (uint32_t)pl.b.size();
+    const uint32_t lw[32] = {cg_shader_vertex_format(0x25), 0, 20, 0, sa, 0, 0, 0,
+                             cg_shader_vertex_format(0x15), 8, 20, 0, sa, 0, 0, 0,
+                             cg_shader_vertex_format(0x2b), 4 + 4, 12, 0, sb, 0, 0, 0,
+                             0, 0, 0, 0, 0, 0, 0, 0};
+    memcpy(layout.map, lw, sizeof lw);
+    StoredDraw sd;
+    VkVertexInputBindingDescription vb[2] = {{0, 20, VK_VERTEX_INPUT_RATE_VERTEX}, {1, 12, VK_VERTEX_INPUT_RATE_VERTEX}};
+    VkVertexInputAttributeDescription va[3] = {{0, 0, VK_FORMAT_R8G8B8A8_UNORM, 0}, {1, 0, VK_FORMAT_R16G16_SINT, 8},
+                                               {2, 1, VK_FORMAT_R16G16B16A16_SNORM, 4}};
+    if (pulling)
+        sd.storage = {{0x40, layout.buffer}, {0x100, a.buffer}, {0x110, a.buffer}, {0x120, b.buffer}, {0x130, b.buffer}};
+    else {
+        sd.vis.vertexBindingDescriptionCount = 2, sd.vis.pVertexBindingDescriptions = vb;
+        sd.vis.vertexAttributeDescriptionCount = 3, sd.vis.pVertexAttributeDescriptions = va;
+        sd.vbufs = {a.buffer, b.buffer}, sd.voffs = {0, 4};
+    }
+    sd.indices = pl.indices, sd.vertex_offset = PULL_LAYOUT_OFFSET;
+    sd.slots = PULL_LAYOUT_SLOTS, sd.generics = 4;
+    const std::string why = stored_draw(g, d, t, sd, words);
+    for (GhBuffer *x : {&a, &b, &layout}) gh_buffer_free(g, x);
+    return why;
+}
+
+// The layout draw's model: slot v's generics 0 to 3 (16 words)
+void pull_layout_model(const PullLayout &pl, uint32_t v, uint32_t out[16]) {
+    model_fetch(cg_shader_vertex_format(0x25), &pl.a[v * 20], out);
+    model_fetch(cg_shader_vertex_format(0x15), &pl.a[v * 20 + 8], out + 4);
+    model_fetch(cg_shader_vertex_format(0x2b), &pl.b[4 + v * 12 + 4], out + 8);
+    out[12] = out[13] = out[14] = 0, out[15] = bits(1.0f);
+}
+
+// Per-instance attributes: 64 instances of one point from firstInstance 5, attribute 0 (RGBA32_UINT, every `divisor`
+// instances; the words 1000 e .. 1000 e + 3 for element e) into generic 0, attribute 1 (RGBA32_SFLOAT, every instance)
+// the position of instance i's pixel; the pixel stage writes generic 0 (flat). Vertex input only for divisor 1
+constexpr uint32_t PULL_FIRST_INSTANCE = 5;
+
+std::string pull_instances(Gh *g, Dev *d, bool pulling, uint32_t divisor, Image &img) {
+    Sph s(CG_SHADER_VERTEX);
+    s.vtg_in(0), s.vtg_in(1), s.vtg_out(0), s.vtg_pos_out();
+    const Stage vs = make_stage(CG_SHADER_VERTEX, s.b, {ald(0, 0x80, 4), ast(0x80, 0, 4), ald(4, 0x90, 4), ast(0x70, 4, 4)});
+    Sph ps(CG_SHADER_FRAGMENT);
+    ps.ps_in(0, 1), ps.ps_target0();
+    const Stage fs = make_stage(CG_SHADER_FRAGMENT, ps.b, {ipa(0, 0x80, 0, 1), ipa(1, 0x84, 0, 1), ipa(2, 0x88, 0, 1), ipa(3, 0x8c, 0, 1)});
+    CgShaderStageInfo vi{}, fi{};
+    vi.vertex_pulling = pulling, vi.attribute_types[0] = CG_SHADER_TYPE_UINT;
+    fi.color_types[0] = CG_SHADER_TYPE_UINT;
+    const Translated tv = translate(vs, vi, pulling ? "pull_inst_vs" : "pull_inst_native_vs");
+    const Translated tf = translate(fs, fi, "pull_inst_fs");
+    if (!tv.why.empty() || !tf.why.empty()) return "translation: " + tv.why + tf.why;
+    constexpr uint32_t COUNT = W * H, ELEMENTS = PULL_FIRST_INSTANCE + COUNT;
+    GhBuffer ubo, a0, a1, layout;
+    const VkBufferUsageFlags u = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (!gh_buffer(g, &ubo, 65536, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) || !gh_buffer(g, &a0, ELEMENTS * 16, u) ||
+        !gh_buffer(g, &a1, ELEMENTS * 16, u) || !gh_buffer(g, &layout, 1024, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
+        return "buffers";
+    memset(ubo.map, 0, 65536), memset(layout.map, 0, 1024);
+    for (uint32_t e = 0; e < ELEMENTS; e++) {
+        const uint32_t w[4] = {1000 * e, 1000 * e + 1, 1000 * e + 2, 1000 * e + 3};
+        memcpy((uint8_t *)a0.map + e * 16, w, 16);
+        const uint32_t i = e >= PULL_FIRST_INSTANCE ? e - PULL_FIRST_INSTANCE : 0;
+        const float p[4] = {((i % W) + 0.5f) / (W / 2.0f) - 1, ((i / W) + 0.5f) / (H / 2.0f) - 1, 0, 1};
+        memcpy((uint8_t *)a1.map + e * 16, p, 16);
+    }
+    const uint32_t lw[16] = {cg_shader_vertex_format(0x2f), 0, 16, divisor, ELEMENTS * 16, 0, 0, 0,
+                             cg_shader_vertex_format(0x2e), 0, 16, 1, ELEMENTS * 16, 0, 0, 0};
+    memcpy(layout.map, lw, sizeof lw);
+    VkDescriptorPoolSize dps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16}};
+    VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 1, 2, dps};
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    d->vkCreateDescriptorPool(g->dev, &dpi, NULL, &pool);
+    Bound b;
+    std::string why = bind(g, d, {&tv, &tf}, VK_SHADER_STAGE_ALL_GRAPHICS, ubo.buffer,
+                           {{0x40, layout.buffer}, {0x100, a0.buffer}, {0x110, a1.buffer}}, pool, b);
+    const VkShaderModule mv = module_of(g, d, tv), mf = module_of(g, d, tf);
+    VkVertexInputBindingDescription vb[2] = {{0, 16, VK_VERTEX_INPUT_RATE_INSTANCE}, {1, 16, VK_VERTEX_INPUT_RATE_INSTANCE}};
+    VkVertexInputAttributeDescription va[2] = {{0, 0, VK_FORMAT_R32G32B32A32_UINT, 0}, {1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0}};
+    VkPipelineVertexInputStateCreateInfo vis = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, NULL, 0,
+                                                pulling ? 0u : 2u, vb, pulling ? 0u : 2u, va};
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (why.empty() && !pulling && divisor != 1) why = "vertex input with a divisor other than 1 is not tested";
+    if (why.empty()) {
+        pipe = graphics(g, d, {{VK_SHADER_STAGE_VERTEX_BIT, mv}, {VK_SHADER_STAGE_FRAGMENT_BIT, mf}}, false,
+                        VK_PRIMITIVE_TOPOLOGY_POINT_LIST, false, b.pl, &vis);
+        if (!pipe) why = "pipeline creation";
+    }
+    Target color;
+    if (why.empty() && !target_create(g, &color, 1)) why = "colour target";
+    if (why.empty()) {
+        VkCommandBuffer cmd = gh_begin(g);
+        target_barrier(g, cmd, color, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        ca.imageView = color.view, ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        for (int k = 0; k < 4; k++) ca.clearValue.color.uint32[k] = CLEAR;
+        const VkRect2D sc = {{0, 0}, {W, H}};
+        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, sc, 1, 0, 1, &ca, NULL, NULL};
+        d->vkCmdBeginRendering(cmd, &ri);
+        d->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        d->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, b.pl, 0, 1, &b.set, 0, NULL);
+        if (b.push) {
+            std::vector<uint8_t> zeros(b.push, 0);
+            d->vkCmdPushConstants(cmd, b.pl, b.stages, 0, b.push, zeros.data());
+        }
+        if (!pulling) {
+            const VkBuffer bufs[2] = {a0.buffer, a1.buffer};
+            const VkDeviceSize offs[2] = {0, 0};
+            d->vkCmdBindVertexBuffers(cmd, 0, 2, bufs, offs);
+        }
+        d->vkCmdDraw(cmd, 1, COUNT, 0, PULL_FIRST_INSTANCE);
+        d->vkCmdEndRendering(cmd);
+        target_barrier(g, cmd, color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+        if (!gh_submit(g)) why = "device lost";
+    }
+    if (why.empty() && !target_download(g, color, img.color)) why = "readback";
+    if (pipe) d->vkDestroyPipeline(g->dev, pipe, NULL);
+    if (b.pl) d->vkDestroyPipelineLayout(g->dev, b.pl, NULL);
+    if (b.dsl) d->vkDestroyDescriptorSetLayout(g->dev, b.dsl, NULL);
+    d->vkDestroyDescriptorPool(g->dev, pool, NULL);
+    d->vkDestroyShaderModule(g->dev, mv, NULL), d->vkDestroyShaderModule(g->dev, mf, NULL);
+    target_free(g, &color);
+    for (GhBuffer *x : {&ubo, &a0, &a1, &layout}) gh_buffer_free(g, x);
+    return why;
+}
+
 struct Result {
     std::string name, status;
     uint32_t bad = 0, total = 0;
+    std::vector<std::string> classes;   // (what kinds of difference the bad words are: known_issue matches them)
 };
+
+// Vertex input's word against the pulled one (vertex v, component j of a format word fw), the difference classified
+// for kVertexInputIssues
+void compare_native(Result &rn, uint32_t fw, uint32_t v, uint32_t j, uint32_t native, uint32_t pulled) {
+    rn.total++;
+    if (native == pulled) return;
+    const uint32_t ftype = fw >> 4 & 15;
+    const bool normalized = ftype == CG_SHADER_VFMT_UNORM || ftype == CG_SHADER_VFMT_SNORM;
+    const auto nan = [](uint32_t u) { return (u & 0x7f800000u) == 0x7f800000u && (u & 0x7fffffu); };
+    const uint32_t a = native, b = pulled;
+    const char *cls = nan(a) && nan(b)                                                          ? "nan payload"
+                      : normalized && (a ^ b) < 0x80000000u && (a - b == 1 || b - a == 1)    ? "normalized 1 ulp"
+                      : (fw >> 8 & 7) == 3 && j == 3 && b == 1 && a == 0x3f800000u          ? "integer w 1.0"
+                                                                                             : "other";
+    if (std::find(rn.classes.begin(), rn.classes.end(), cls) == rn.classes.end()) rn.classes.push_back(cls);
+    if (rn.bad < 3) printf("    %s vertex %u[%u]: pulled %08x, vertex input %08x\n", rn.name.c_str(), v, j, b, a);
+    rn.bad++;
+}
 
 // A pixel's expected value: true = exact words, with tol the interpolated components' tolerance (in floats)
 using Model = bool (*)(uint32_t x, uint32_t y, int flip, uint32_t want[4], float *tol);
@@ -1348,10 +1823,142 @@ int main() {
                          return true;
                      });
         }
+        // Vertex pulling: every NVN vertex format, 16,384 vertices, the pulled words against the model and against
+        // vertex input's (where the device has the format as a vertex format)
+        if (!d.vertex_stores) {
+            Result r;
+            r.name = "vertex_formats", r.status = "not run: no vertexPipelineStoresAndAtomics";
+            results.push_back(r);
+        } else {
+            const std::vector<uint8_t> data = pull_data();
+            const Stage pvs = pull_vertex_stage(false);
+            for (const VertexFormat &f : kVertexFormats) {
+                Result rp, rn;
+                rp.name = std::string("vfmt_") + f.name, rn.name = rp.name + "=native";
+                std::vector<uint32_t> pulled, native;
+                rp.status = pull_run(&g, &d, pvs, f.nvn, f.vk, f.type, true, data, pulled);
+                if (rp.status.empty()) {
+                    rp.status = "run";
+                    const uint32_t fw = cg_shader_vertex_format(f.nvn);
+                    for (uint32_t v = 0; v < PULL_VERTICES; v++) {
+                        uint32_t want[4];
+                        model_fetch(fw, &data[v * PULL_STRIDE], want);
+                        for (int k = 0; k < 4; k++) {
+                            rp.total++;
+                            if (pulled[v * 4 + k] != want[k]) {
+                                if (rp.bad < 3)
+                                    printf("    %s vertex %u[%d]: %08x, the model %08x\n", rp.name.c_str(), v, k,
+                                           pulled[v * 4 + k], want[k]);
+                                rp.bad++;
+                            }
+                        }
+                    }
+                }
+                VkFormatProperties fp = {};
+                if (f.vk != VK_FORMAT_UNDEFINED) g.vk.vkGetPhysicalDeviceFormatProperties(g.pd, f.vk, &fp);
+                if (!(fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) rn.status = "not run: not a vertex format here";
+                else if (rp.status != "run") rn.status = "not run: pulling not run";
+                else {
+                    rn.status = pull_run(&g, &d, pvs, f.nvn, f.vk, f.type, false, data, native);
+                    if (rn.status.empty()) {
+                        rn.status = "run";
+                        const uint32_t fw = cg_shader_vertex_format(f.nvn);
+                        for (size_t k = 0; k < native.size(); k++)
+                            compare_native(rn, fw, (uint32_t)(k / 4), (uint32_t)(k % 4), native[k], pulled[k]);
+                    }
+                }
+                results.push_back(rp), results.push_back(rn);
+            }
+            // a whole layout: two streams, attribute and binding offsets, an indexed draw with a vertex offset, an
+            // attribute with no format
+            const PullLayout pl;
+            Result rp, rn;
+            rp.name = "pull_layout", rn.name = "pull_layout=native";
+            std::vector<uint32_t> pulled, native;
+            std::vector<bool> used(PULL_LAYOUT_SLOTS);
+            for (uint32_t i : pl.indices) used[i + PULL_LAYOUT_OFFSET] = true;
+            rp.status = pull_layout(&g, &d, pl, true, pulled);
+            if (rp.status.empty()) {
+                rp.status = "run";
+                for (uint32_t v = 0; v < PULL_LAYOUT_SLOTS; v++) {
+                    if (!used[v]) continue;
+                    uint32_t want[16];
+                    pull_layout_model(pl, v, want);
+                    for (uint32_t k = 0; k < 16; k++) {
+                        rp.total++;
+                        if (pulled[v * 16 + k] != want[k]) {
+                            if (rp.bad < 3)
+                                printf("    %s vertex %u[%u]: %08x, the model %08x\n", rp.name.c_str(), v, k,
+                                       pulled[v * 16 + k], want[k]);
+                            rp.bad++;
+                        }
+                    }
+                }
+                rn.status = pull_layout(&g, &d, pl, false, native);
+                if (rn.status.empty()) {
+                    rn.status = "run";
+                    const uint32_t fws[3] = {cg_shader_vertex_format(0x25), cg_shader_vertex_format(0x15),
+                                             cg_shader_vertex_format(0x2b)};
+                    for (uint32_t v = 0; v < PULL_LAYOUT_SLOTS; v++)
+                        for (uint32_t k = 0; used[v] && k < 12; k++)
+                            compare_native(rn, fws[k / 4], v, k, native[v * 16 + k], pulled[v * 16 + k]);
+                }
+            } else rn.status = "not run: pulling not run";
+            results.push_back(rp), results.push_back(rn);
+        }
+        // Vertex pulling of per-instance attributes (a divisor of 1 against vertex input too; 3 against the model)
+        for (uint32_t divisor : {1u, 3u}) {
+            Result rp, rn;
+            rp.name = "pull_instances_" + std::to_string(divisor), rn.name = rp.name + "=native";
+            Image pi, ni;
+            // (the pixels' values in any order: where each instance's point lands is not what is tested)
+            const auto sorted = [](const Image &img) {
+                std::vector<std::array<uint32_t, 4>> px(W * H);
+                for (uint32_t p = 0; p < W * H; p++) memcpy(px[p].data(), &img.color[p * 4], 16);
+                std::sort(px.begin(), px.end());
+                return px;
+            };
+            rp.status = pull_instances(&g, &d, true, divisor, pi);
+            if (rp.status.empty()) {
+                rp.status = "run";
+                std::vector<std::array<uint32_t, 4>> want(W * H);
+                for (uint32_t i = 0; i < W * H; i++) {
+                    const uint32_t e = PULL_FIRST_INSTANCE + i / divisor;
+                    want[i] = {1000 * e, 1000 * e + 1, 1000 * e + 2, 1000 * e + 3};
+                }
+                std::sort(want.begin(), want.end());
+                const auto got = sorted(pi);
+                for (uint32_t p = 0; p < W * H; p++) {
+                    rp.total++;
+                    if (got[p] != want[p]) {
+                        if (rp.bad < 3)
+                            printf("    %s pixel value %u: %08x, the model %08x\n", rp.name.c_str(), p, got[p][0], want[p][0]);
+                        rp.bad++;
+                    }
+                }
+            }
+            if (divisor != 1) rn.status = "not run: vertex input without a divisor";
+            else if (rp.status != "run") rn.status = "not run: pulling not run";
+            else if ((rn.status = pull_instances(&g, &d, false, divisor, ni)).empty()) {
+                rn.status = "run";
+                for (uint32_t k = 0; k < W * H * 4; k++) {
+                    rn.total++;
+                    if (ni.color[k] != pi.color[k]) {
+                        if (rn.bad < 3)
+                            printf("    %s word %u: pulled %08x, vertex input %08x\n", rn.name.c_str(), k, pi.color[k], ni.color[k]);
+                        rn.bad++;
+                    }
+                }
+            }
+            results.push_back(rp);
+            if (divisor == 1) results.push_back(rn);
+        }
         for (const Result &r : results) {
             const bool exact = r.status == "run" && !r.bad;
             const bool failed_here = !exact && (r.status == "run" || r.status.compare(0, 8, "not run:") != 0);
             const char *known = failed_here ? known_issue(d.driver, r.name) : nullptr;
+            const std::string kc = failed_here && !r.classes.empty() ? known_classes(d.driver, r.classes) : "";
+            if (!kc.empty()) known = kc.c_str();
             if (failed_here && !known) failed = 1;
             std::string what = r.status == "run" ? (r.bad ? "DIFFERS " : "exact ") + std::to_string(r.total - r.bad) + "/" +
                                                        std::to_string(r.total)

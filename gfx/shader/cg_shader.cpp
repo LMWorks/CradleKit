@@ -53,7 +53,7 @@ extern thread_local bool g_nvn2_miss_log_this;
 } // namespace Shader::Optimization
 
 // The translator's version: part of every stamp. Raise it with any change to what a translation gives.
-#define CG_SHADER_TRANSLATOR "cradlekit-shader 9 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
+#define CG_SHADER_TRANSLATOR "cradlekit-shader 10 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
 
 using namespace cg_shader;
 
@@ -652,6 +652,34 @@ bool assert_failed(std::string& why) {
 
 extern "C" {
 
+uint32_t cg_shader_vertex_format(uint32_t f) {
+    enum { U = CG_SHADER_VFMT_UNORM, S = CG_SHADER_VFMT_SNORM, UI = CG_SHADER_VFMT_UINT, I = CG_SHADER_VFMT_SINT,
+           F = CG_SHADER_VFMT_FLOAT, US = CG_SHADER_VFMT_USCALED, SS = CG_SHADER_VFMT_SSCALED };
+    // NVN's vertex formats: per component count c (1-4) a run of 12 from 0x01 (0x19 for three): 8-bit unorm, snorm,
+    // uint, sint; 16-bit float, unorm, snorm, uint, sint; 32-bit float, uint, sint (the RGBA run at 0x25)
+    static const uint8_t kRun[12][2] = {{CG_SHADER_VFMT_8, U},   {CG_SHADER_VFMT_8, S},   {CG_SHADER_VFMT_8, UI},
+                                        {CG_SHADER_VFMT_8, I},   {CG_SHADER_VFMT_16, F},  {CG_SHADER_VFMT_16, U},
+                                        {CG_SHADER_VFMT_16, S},  {CG_SHADER_VFMT_16, UI}, {CG_SHADER_VFMT_16, I},
+                                        {CG_SHADER_VFMT_32, F},  {CG_SHADER_VFMT_32, UI}, {CG_SHADER_VFMT_32, I}};
+    if (f >= 0x01 && f <= 0x30) {
+        const uint32_t c = (f - 1) / 12 + 1, k = (f - 1) % 12;
+        return CG_SHADER_VFMT(kRun[k][0], kRun[k][1], c, 0);
+    }
+    if (f >= 0x51 && f <= 0x68) {   // scaled: per component count a run of 6: 8-bit, 16-bit, 32-bit; unsigned, signed
+        const uint32_t c = (f - 0x51) / 6 + 1, k = (f - 0x51) % 6;
+        return CG_SHADER_VFMT(CG_SHADER_VFMT_8 + k / 2, k % 2 ? SS : US, c, 0);
+    }
+    switch (f) {
+    case 0x3d: return CG_SHADER_VFMT(CG_SHADER_VFMT_10_10_10_2, U, 4, 0);
+    case 0x3e: return CG_SHADER_VFMT(CG_SHADER_VFMT_10_10_10_2, UI, 4, 0);
+    case 0x3f: return CG_SHADER_VFMT(CG_SHADER_VFMT_11_11_10, F, 3, 0);
+    case 0x69: return CG_SHADER_VFMT(CG_SHADER_VFMT_10_10_10_2, S, 4, 0);
+    case 0x6a: return CG_SHADER_VFMT(CG_SHADER_VFMT_10_10_10_2, I, 4, 0);
+    case 0x99: case 0x9a: return CG_SHADER_VFMT(CG_SHADER_VFMT_8, U, 4, 1);
+    default: return 0;
+    }
+}
+
 int cg_shader_set_host(const CgShaderHost* h) {
     std::lock_guard lk(host_mu);
     if (host_frozen || !h) return 0;
@@ -707,6 +735,7 @@ void cg_shader_variant_key(const uint8_t key[CG_SHADER_KEY_SIZE], const CgShader
     s.add(si.mesh_control ? si.mesh_control : &none, si.mesh_control ? 0xc0 : 1);
     s.add(si.primitive_header ? si.primitive_header : &none, si.primitive_header ? CG_SHADER_HEADER_SIZE : 1);
     s.add(&si.local_memory, 4);
+    s.add(&si.vertex_pulling, 1);
     // (the answers in a canonical order)
     std::vector<CgShaderAnswer> a(answers, answers + (answers ? answer_count : 0));
     std::sort(a.begin(), a.end(), [](const CgShaderAnswer& x, const CgShaderAnswer& y) {
@@ -812,6 +841,11 @@ CgShaderStatus cg_shader_translate(const CgShaderCode* code, const CgShaderStage
             Shader::Optimization::g_gs_emulation_input_vertices = kInputVertices[si.input_topology];
         }
         Shader::Optimization::g_gs_emulation_mode = emulation;
+        struct ResetPulling {
+            ~ResetPulling() { Shader::Optimization::g_vertex_pulling = false; }
+        } reset_pulling;
+        if (si.vertex_pulling > 1) return done(CG_SHADER_INVALID, "vertex_pulling is 0 or 1");
+        Shader::Optimization::g_vertex_pulling = st == CG_SHADER_VERTEX && si.vertex_pulling;
         if (st == CG_SHADER_COMPUTE) {
             Shader::Optimization::g_nvn2_compute_ssbo_base = p.cs.ssbo ? p.cs.ssbo_at() : 0;
             Shader::Optimization::g_nvn2_compute_ssbo_count = p.cs.ssbo ? p.cs.ssbo : 16;
@@ -867,6 +901,9 @@ CgShaderStatus cg_shader_translate(const CgShaderCode* code, const CgShaderStage
         r->spirv = Shader::Backend::SPIRV::EmitSPIRV(pinned ? fz.pinned : fz.profile, rt, program, bindings);
         if (assert_failed(why)) return done(CG_SHADER_EMIT_FAILED, why);
         reflect_program(program, r);
+        for (const auto& d : program.info.storage_buffers_descriptors)   // (vertex pulling's attribute buffers)
+            if (d.cbuf_index == Shader::GS_EMULATION_BANK && d.cbuf_offset >= 0x100 && d.cbuf_offset < 0x300)
+                rf.pulled_attributes |= 1u << ((d.cbuf_offset - 0x100) / 16);
         if (emulation == GeometryEmulation::Compute || emulation == GeometryEmulation::Draw) {
             const auto& layout = Shader::Optimization::g_gs_emulation_result;
             rf.stage = emulation == GeometryEmulation::Compute ? CG_SHADER_COMPUTE : CG_SHADER_VERTEX;

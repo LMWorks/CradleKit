@@ -127,7 +127,22 @@ typedef struct CgShaderStageInfo {
     // NVN 1 compute: local memory bytes a thread (where its control section keeps them is not known). 0: none; a stage
     // that uses local memory without it is CG_SHADER_UNSUPPORTED rather than reading zeros
     uint32_t local_memory;
+    // vertex: 1 reads the generic attributes from storage buffers by gl_VertexIndex / gl_InstanceIndex and a per-draw
+    // layout block instead of vertex input (vertex pulling: one pipeline for any vertex layout; gfx/shader/README.md,
+    // "Vertex pulling", has what to bind). Other stages ignore it
+    uint8_t vertex_pulling;
+    uint8_t pad2_[3];
 } CgShaderStageInfo;
+
+// Vertex pulling's format word (the layout block's first word of an attribute; cg_shader_vertex_format makes it from
+// an NVN format): bits 0-3 the component size, 4-7 the type, 8-10 the components (1-4), 12 B and R swapped. 0: no
+// attribute, read as (0, 0, 0, 1.0)
+enum { CG_SHADER_VFMT_8 = 1, CG_SHADER_VFMT_16 = 2, CG_SHADER_VFMT_32 = 3, CG_SHADER_VFMT_10_10_10_2 = 4,
+       CG_SHADER_VFMT_11_11_10 = 5 };
+enum { CG_SHADER_VFMT_FLOAT = 0, CG_SHADER_VFMT_UNORM = 1, CG_SHADER_VFMT_SNORM = 2, CG_SHADER_VFMT_UINT = 3,
+       CG_SHADER_VFMT_SINT = 4, CG_SHADER_VFMT_USCALED = 5, CG_SHADER_VFMT_SSCALED = 6 };
+#define CG_SHADER_VFMT(size, type, components, bgra) \
+    ((uint32_t)(size) | (uint32_t)(type) << 4 | (uint32_t)(components) << 8 | ((bgra) ? 1u << 12 : 0u))
 
 // What the GPU can do: set once, before the first translation (cg_shader_set_host). Zero is a device with none of the
 // optional features below, 32 lanes and SPIR-V 1.6.
@@ -343,6 +358,9 @@ typedef struct CgShaderReflection {
     uint32_t emulation_region_vertices;   // vertices of B2 an input primitive's geometry invocation owns
     uint32_t emulation_topology;          // what the vertex stage draws: 0 points, 1 lines, 4 triangles (lists; GL's numbers)
     uint32_t emulation_workgroup;         // input primitives a compute workgroup takes (workgroup x)
+    // Vertex pulling (CgShaderStageInfo.vertex_pulling): the generic attributes the layout block must describe (bit k:
+    // attribute k, read from the storage buffer of bank 254 at offset 0x100 + 16 k)
+    uint32_t pulled_attributes;
 } CgShaderReflection;
 
 typedef struct CgShaderResult CgShaderResult;
@@ -352,6 +370,9 @@ typedef struct CgShaderResult CgShaderResult;
 // The host the translations are for; once, before the first translation (a later call is ignored and returns 0).
 // Without one, translations use the zero host.
 int cg_shader_set_host(const CgShaderHost *host);
+
+// Vertex pulling's format word for an NVN vertex format (NVNformat's number); 0 for one that is not a vertex format
+uint32_t cg_shader_vertex_format(uint32_t nvn_format);
 // The game's hooks (NULL: none), before the first translation as well
 void cg_shader_set_hooks(const CgShaderHooks *hooks);
 // The hooks that carry Grapnel's game-specific IR work for The Legend of Zelda: Ocarina of Time (NVN 2): PsychoV35

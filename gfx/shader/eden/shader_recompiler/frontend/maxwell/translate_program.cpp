@@ -533,6 +533,7 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     } else {
         Optimization::GeometryEmulationPass(program);
     }
+    Optimization::VertexPullingPass(program);   // (cradlekit: vertex_pulling_pass.cpp)
     Optimization::GeometryCompactionPass(program, normalized_host_info);
     Optimization::TexturePass(env, program, normalized_host_info);
 

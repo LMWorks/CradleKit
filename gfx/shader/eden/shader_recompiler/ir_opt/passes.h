@@ -55,6 +55,11 @@ void GeometryEmulationFinish(IR::Program& program);
 IR::Program GeometryEmulationDraw(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Block>& block_pool,
                                   const IR::Program& geometry);
 
+// (cradlekit) a vertex stage's generic attributes from storage buffers (vertex_pulling_pass.cpp), when set by the
+// translation's caller
+extern thread_local bool g_vertex_pulling;
+void VertexPullingPass(IR::Program& program);
+
 // Dual Vertex
 void VertexATransformPass(IR::Program& program);
 void VertexBTransformPass(IR::Program& program);

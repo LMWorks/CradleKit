@@ -41,17 +41,18 @@ typedef struct {
     uint8_t left_x, left_y, right_x, right_y, l2, r2;   // sticks 0..255 with 128 at rest, y down; triggers 0..255
     uint8_t padding[2];
     float orientation[4];   // x, y, z, w: the pad's own fusion (unused)
-    float accel[3];         // G, once scePadSetMotionSensorState turned the sensors on
+    float accel[3];         // G (the sensors are on unless scePadSetMotionSensorState turned them off)
     float gyro[3];          // rad/s
     uint8_t touch[24];
-    int32_t connected;
+    uint8_t connected;      // a one-byte bool: the three bytes after it are padding the library may leave unset
+    uint8_t padding2[3];
     uint64_t timestamp_us;
     uint8_t extension[16];
     uint8_t connected_count;
     uint8_t remaining[15];
 } ScePadData;
 _Static_assert(sizeof(ScePadData) == 120, "the console's pad samples are 120 bytes");
-_Static_assert(offsetof(ScePadData, connected) == 0x4c, "connection state sits at 0x4c");
+_Static_assert(offsetof(ScePadData, connected) == 0x4c && offsetof(ScePadData, timestamp_us) == 0x50, "connection state sits at 0x4c");
 _Static_assert(offsetof(ScePadData, accel) == 0x1c && offsetof(ScePadData, gyro) == 0x28, "motion sensors at 0x1c, 0x28");
 
 typedef struct { uint8_t large_motor, small_motor; } ScePadVibrationParam;

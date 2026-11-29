@@ -84,10 +84,10 @@ void draw() {
     d->prim = 4, d->count = 3, d->instances = 1;
 }
 
-CgCore *make(int no_version) {
+CgCore *make(int no_version, int no_narrow = 0) {
     CgCoreConfig cfg;
     memset(&cfg, 0, sizeof cfg);
-    cfg.device = CG_DEVICE_VULKAN, cfg.no_version = no_version;
+    cfg.device = CG_DEVICE_VULKAN, cfg.no_version = no_version, cfg.no_narrow_barriers = no_narrow;
     CgCoreHost h = {nullptr, written, quiet};
     const char *why = "";
     CgCore *c = cg_core_create(&cfg, &h, &why);
@@ -178,6 +178,46 @@ void transfers_versions(int no_version) {
     cg_core_destroy(c);
 }
 
+// Narrow barriers: a chain of copies (each reads what the one before wrote) keeps its order, a copy and a fill of
+// other bytes go without a barrier of their own; the bytes are those of the full-barrier schedule.
+void narrow_barriers(int no_narrow) {
+    memset(mem, 0, 4096);
+    for (int i = 0; i < 16; i++) mem[i] = (uint8_t)(i + 1);
+    dirty = 1;
+    CgCore *c = make(0, no_narrow);
+    r.start();
+    CgRecCopyBuf *k = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+    k->src = A(0), k->dst = A(256), k->size = 16;
+    k = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);   // reads what the copy before wrote
+    k->src = A(256), k->dst = A(512), k->size = 16;
+    k = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);   // other bytes
+    k->src = A(0), k->dst = A(768), k->size = 8;
+    CgRecFillBuf *f = r.put<CgRecFillBuf>(CG_REC_FILL_BUF);
+    f->dst = A(1024), f->size = 16, f->value = 0x01020304;
+    k = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);   // writes what an earlier copy read
+    k->src = A(1024), k->dst = A(0), k->size = 4;
+    submit(c);
+    CgCoreFrameStats last;
+    cg_core_stats(c, &last, nullptr);
+    if (no_narrow) T_EQ_U64(last.barriers_saved, 0);
+    else T_CHECK(last.barriers_saved == 5 && last.barriers <= 2);   // a barrier before the 2nd and the 5th only
+    r.start();
+    CgRecCopyBufImage *bi = r.put<CgRecCopyBufImage>(CG_REC_COPY_B2I);
+    bi->buf = A(0), bi->row_stride = 256, bi->img = image(), bi->view = whole(), bi->r = CgRegion{0, 0, 0, 64, 5, 1};
+    submit(c);
+    static uint8_t px[64 * 64 * 4];
+    CgImage i = image();
+    CgView v = whole();
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    T_CHECK(cg_core_read_image(c, &i, &v, &rg, px, 256, sizeof px));
+    T_EQ_U64(px[256], 1);
+    T_EQ_U64(px[512 + 15], 16);
+    T_EQ_U64(px[768 + 7], 8);
+    T_EQ_U64(px[0], 4);        // the last copy, after the fill
+    T_EQ_U64(px[4], 5);
+    cg_core_destroy(c);
+}
+
 }   // namespace
 
 int main(void) {
@@ -193,5 +233,7 @@ int main(void) {
     clear_readback();
     transfers_versions(0);
     transfers_versions(1);
+    narrow_barriers(0);
+    narrow_barriers(1);
     return T_DONE();
 }

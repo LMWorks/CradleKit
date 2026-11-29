@@ -51,7 +51,8 @@ namespace cg {
     X(vkCmdSetColorWriteMaskEXT) X(vkCmdSetLogicOpEnableEXT) X(vkCmdSetDepthClampEnableEXT)                            \
     X(vkCmdPushDescriptorSetKHR) X(vkCmdPushConstants)                                                                 \
     X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR) X(vkAcquireNextImageKHR)               \
-    X(vkQueuePresentKHR) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences)
+    X(vkQueuePresentKHR) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences)                       \
+    X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkGetQueryPoolResults) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp2)
 
 #define CG_VK_DECL(n) extern PFN_##n n;
 CG_VK_GLOBAL(CG_VK_DECL) CG_VK_INSTANCE(CG_VK_DECL) CG_VK_DEVICE(CG_VK_DECL)
@@ -110,6 +111,8 @@ struct Frame {   // one batch in flight
     VkCommandBuffer cb = VK_NULL_HANDLE;
     uint64_t fence = 0;          // the timeline value it signals
     uint64_t staging_start = 0, staging_end = 0;   // the staging ring's bytes it reads: [start, end) of the head count
+    VkQueryPool qp = VK_NULL_HANDLE;   // two timestamps: the batch's GPU time
+    int timed = 0;                     // qp holds a batch's timestamps not read yet
 };
 
 struct Vk {

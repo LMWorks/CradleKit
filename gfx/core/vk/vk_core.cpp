@@ -34,6 +34,10 @@ static void be_pool_add(void *self, uint64_t addr, uint64_t size, int cpu) { vk_
 static void be_pool_remove(void *self, uint64_t addr) { vk_mem_pool_remove(V(self), addr); }
 static void be_written(void *self, uint64_t addr, uint64_t size) { V(self)->host_written.push_back(CgRange{addr, size}); }
 static void be_write_back(void *self, uint64_t addr, uint64_t size) { vk_img_write_back(V(self), addr, size); }
+static int be_cpu_visible(void *self, uint64_t addr, uint64_t size) {
+    const PoolBuf *p = vk_mem_find(V(self), addr, size);
+    return p && p->cpu_visible;
+}
 static void be_destroy(void *self) {
     Vk *v = V(self);
     if (v->dev) {
@@ -78,6 +82,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->execute = be_execute, b->fence_done = be_fence_done, b->fence_wait = be_fence_wait, b->present = be_present;
     b->read_image = be_read_image, b->pool_add = be_pool_add, b->pool_remove = be_pool_remove, b->written = be_written;
     b->write_back = be_write_back;
+    b->cpu_visible = be_cpu_visible;
     b->destroy = be_destroy, b->device_name = be_name, b->program_build = vk_program_build;
     b->program_release = vk_program_release, b->vulkan = be_vulkan, b->queue_lock = be_queue_lock;
     v->owner = b;

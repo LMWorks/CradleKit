@@ -33,6 +33,7 @@ void Schedule::reset() {
     splits_dep = splits_feedback = splits_barrier = splits_other = feedback_draws = load_bytes = store_bytes = 0;
     range_merges = 0;
     versions = version_draws = version_writebacks = version_bytes = version_grows = version_full = scratch_used = 0;
+    index_bounds = 0;
     chunk = 0, chunk_used = 0;
 }
 
@@ -93,9 +94,10 @@ int same_targets(const Targets &a, const Targets &b) {
 // One read of a draw and where it comes from, so that a version can be bound in its place
 enum { RD_VB, RD_UBO, RD_IBUF, RD_OTHER };
 struct Read {
-    CgRange r;
+    CgRange r;            // the bytes read (RD_VB: the vertices the draw uses, when known)
     uint8_t kind, a, b;   // RD_VB: stream a; RD_UBO: stage a, slot b
 };
+static const uint64_t SHADOW_MAX = 64 << 10;   // extents up to this keep a CPU copy of their latest bytes when known
 
 static const int MAX_ALIAS = 64;
 static const uint64_t VERSION_MAX = 4ull << 20;   // a bound range larger than this is not taken as an extent
@@ -121,7 +123,11 @@ struct Builder {
     uint64_t (&tex)[CG_STAGES][CG_MAX_TEX];
     int32_t (&scissor)[4];
     // versions of the open pass: real extent [lo, hi) -> its latest version at s
-    struct Alias { uint64_t lo, hi, s; } alias[MAX_ALIAS];
+    struct Alias {
+        uint64_t lo, hi, s;
+        const uint8_t *shadow;   // the version's bytes as the GPU will have them, when the builder knows them
+    } alias[MAX_ALIAS];
+    BuildState &st;
     int nalias = 0;
     uint64_t scr;                                  // next free scratch byte
     uint64_t vb_cur[CG_MAX_VERTEX] = {};           // what the back end has bound: 0 the real range, else a version
@@ -129,7 +135,17 @@ struct Builder {
 
     Builder(const BuildEnv &e, BuildState &st, Schedule &o)
         : env(e), s(o), program(st.program), vattr(st.vattr), vbuf(st.vbuf), ubo(st.ubo), tex(st.tex),
-          scissor(st.scissor), scr(e.scratch_lo) {}
+          scissor(st.scissor), st(st), scr(e.scratch_lo) {}
+
+    // CPU bytes the GPU also has (never bytes the GPU may have written)
+    const uint8_t *trusted_cpu(uint64_t a, uint64_t n) const {
+        if (!env.cpu_bytes || st.gpu_unknown || st.gpu_written.overlaps(a, a + n)) return nullptr;
+        return env.cpu_bytes(env.cpu_user, a, n);
+    }
+    uint8_t *raw_alloc(uint64_t n) {
+        CgRecHdr *h = s.rec_alloc((uint32_t)(sizeof(CgRecHdr) + n));
+        return h ? (uint8_t *)(h + 1) : nullptr;
+    }
 
     int versions_on() const { return !env.no_version && !env.no_hoist && env.scratch_hi > env.scratch_lo; }
     // the alias [a, b) meets: -1 none; -2 more than one
@@ -247,6 +263,7 @@ struct Builder {
     // ends before it. reads_r / writes_r: its ranges.
     void transfer(const CgRecHdr *h, const CgRange *rd, int nrd, const CgRange *wr, int nwr) {
         s.transfers++;
+        for (int i = 0; i < nwr; i++) st.gpu_written.add(wr[i].addr, wr[i].addr + wr[i].size);
         if (open < 0) {
             item(IT_REC, 0, h);
             return;
@@ -309,9 +326,10 @@ struct Builder {
                     alias_meeting(r.addr, r.addr + r.size) == -1)
                     lo = r.addr, hi = r.addr + r.size;
             };
-            for (int i = 0; i < CG_MAX_VERTEX; i++) take(vbuf[i]);
-            for (int st = 0; st < CG_STAGES; st++)
-                for (int u = 0; u < CG_MAX_UBO; u++) take(ubo[st][u]);
+            // (vertex bindings are not taken: a draw's vertex reads are bounded by its indices when they are known,
+            // and the extent grows when they are not)
+            for (int sg = 0; sg < CG_STAGES; sg++)
+                for (int u = 0; u < CG_MAX_UBO; u++) take(ubo[sg][u]);
         }
         uint64_t size = hi - lo, at = ((scr + 255) & ~255ull) + (lo & 255);   // the extent's alignment mod 256 kept
         if (at + size > env.scratch_hi) return s.version_full++, 0;
@@ -324,8 +342,20 @@ struct Builder {
             s.version_bytes += size;
         }
         hoist(w);
-        if (k >= 0) alias[k].s = at;
-        else alias[nalias++] = Alias{lo, hi, at};
+        // what the version will hold, when known: the write's bytes over the extent's known ones
+        const uint8_t *data = nullptr;
+        if (h->op == CG_REC_UPDATE) data = (const uint8_t *)((const CgRecUpdate *)(h + 1) + 1);
+        else if (h->op == CG_REC_COPY_BUF) data = trusted_cpu(rd[0].addr, rd[0].size);
+        const uint8_t *old = k >= 0 ? alias[k].shadow : nullptr;
+        uint8_t *sh = nullptr;
+        if (size <= SHADOW_MAX && (data || h->op == CG_REC_FILL_BUF) && (old || (a == lo && b == hi)) && (sh = raw_alloc(size))) {
+            if (old) memcpy(sh, old, size);
+            if (data) memcpy(sh + (a - lo), data, b - a);
+            else
+                for (uint64_t i = 0; i + 4 <= b - a; i += 4) memcpy(sh + (a - lo) + i, &((const CgRecFillBuf *)(h + 1))->value, 4);
+        }
+        if (k >= 0) alias[k].s = at, alias[k].shadow = sh;
+        else alias[nalias++] = Alias{lo, hi, at, sh};
         s.versions++;
         return 1;
     }
@@ -346,7 +376,7 @@ struct Builder {
         hoist(mk_copy(lo, at, size));
         hoist(mk_copy(alias[k].s, at + (alias[k].lo - lo), alias[k].hi - alias[k].lo));
         s.version_bytes += size + (alias[k].hi - alias[k].lo);
-        alias[k] = Alias{lo, hi, at};
+        alias[k] = Alias{lo, hi, at, nullptr};
         s.version_grows++;
         return 1;
     }
@@ -361,8 +391,47 @@ struct Builder {
         uint32_t streams = 0;
         for (int i = 0; i < CG_MAX_VERTEX; i++)
             if ((inputs >> i & 1) && vattr[i].format) streams |= 1u << vattr[i].stream;
-        for (int i = 0; i < CG_MAX_VERTEX; i++)
-            if (streams >> i & 1) add(vbuf[i].addr, vbuf[i].size, RD_VB, i);
+        // the vertices used: [first, first + count) of a draw; of an indexed draw, its indices' range when the builder
+        // knows the index bytes (a version's, or CPU bytes the GPU did not write)
+        int64_t v0 = 0, v1 = -1;
+        if (h->op == CG_REC_DRAW) {
+            const CgRecDraw *d = (const CgRecDraw *)(h + 1);
+            if (d->count > 0 && d->first >= 0) v0 = d->first, v1 = (int64_t)d->first + d->count;
+        } else if (h->op == CG_REC_DRAW_IDX) {
+            const CgRecDrawIdx *d = (const CgRecDrawIdx *)(h + 1);
+            uint32_t isz = d->index_type == 2 ? 4 : d->index_type == 1 ? 2 : 1;
+            uint64_t ib = d->ibuf, n = (uint64_t)(d->count > 0 ? d->count : 0) * isz;
+            const uint8_t *ix = nullptr;
+            int k = n ? alias_meeting(ib, ib + n) : -1;
+            if (k >= 0 && ib >= alias[k].lo && ib + n <= alias[k].hi && alias[k].shadow) ix = alias[k].shadow + (ib - alias[k].lo);
+            else if (k == -1 && n) ix = trusted_cpu(ib, n);
+            if (ix) {
+                uint32_t mn = UINT32_MAX, mx = 0, all = isz == 4 ? UINT32_MAX : isz == 2 ? 0xffff : 0xff;
+                for (int32_t i = 0; i < d->count; i++) {
+                    uint32_t x = isz == 4 ? ((const uint32_t *)(const void *)ix)[i] : isz == 2 ? ((const uint16_t *)(const void *)ix)[i] : ix[i];
+                    if (st.restart && x == (st.restart_index & all)) continue;
+                    mn = x < mn ? x : mn, mx = x > mx ? x : mx;
+                }
+                if (mn <= mx && (int64_t)mn + d->base_vertex >= 0)
+                    v0 = (int64_t)mn + d->base_vertex, v1 = (int64_t)mx + d->base_vertex + 1, s.index_bounds++;
+            }
+        }
+        for (int i = 0; i < CG_MAX_VERTEX; i++) {
+            if (!(streams >> i & 1)) continue;
+            uint64_t lo = vbuf[i].addr, hi = vbuf[i].addr + vbuf[i].size, end = 0;
+            for (int j = 0; j < CG_MAX_VERTEX; j++)   // the last byte an attribute of this stream reads in a vertex
+                if ((inputs >> j & 1) && vattr[j].format && vattr[j].stream == (uint32_t)i) {
+                    FormatInfo f = format_info(vattr[j].format);
+                    uint64_t e = (uint64_t)vattr[j].offset + (f.bpb ? f.bpb : 16);
+                    end = e > end ? e : end;
+                }
+            uint32_t stride = st.vstride[i];
+            if (v1 > v0 && stride && !st.vdivisor[i]) {
+                uint64_t a = vbuf[i].addr + (uint64_t)v0 * stride, b = vbuf[i].addr + (uint64_t)(v1 - 1) * stride + end;
+                if (a < hi) lo = a, hi = b < hi ? b : hi;
+            }
+            add(lo, hi - lo, RD_VB, i);
+        }
         if (h->op == CG_REC_DRAW_IDX) {
             const CgRecDrawIdx *d = (const CgRecDrawIdx *)(h + 1);
             uint32_t isz = d->index_type == 2 ? 4 : d->index_type == 1 ? 2 : 1;
@@ -404,6 +473,11 @@ struct Builder {
             int t = target(rd[i].r.addr, rd[i].r.size, &to[i]);
             if (t < 0 && rd[i].kind != RD_OTHER && grow(rd[i].r.addr, rd[i].r.addr + rd[i].r.size))
                 t = target(rd[i].r.addr, rd[i].r.size, &to[i]);
+            // a vertex binding is bound at its start: mapped below scratch, the extent takes the bytes before the read
+            if (t > 0 && rd[i].kind == RD_VB && to[i] - env.scratch_lo < rd[i].r.addr - vbuf[rd[i].a].addr) {
+                t = grow(vbuf[rd[i].a].addr, rd[i].r.addr + rd[i].r.size) ? target(rd[i].r.addr, rd[i].r.size, &to[i]) : -1;
+                if (t > 0 && to[i] - env.scratch_lo < rd[i].r.addr - vbuf[rd[i].a].addr) t = -1;
+            }
             if (t < 0 || (t > 0 && rd[i].kind == RD_OTHER)) {
                 Targets keep = cur;
                 close(SPLIT_DEP);
@@ -430,8 +504,9 @@ struct Builder {
             if (rd[i].kind == RD_VB && !vb_done[rd[i].a]) {
                 int sl = rd[i].a;
                 vb_done[sl] = 1;
-                if (vb_cur[sl] != to[i])
-                    item(IT_REC, (uint32_t)open, mk_vbuf(sl, to[i] ? CgRange{to[i], vbuf[sl].size} : vbuf[sl])), vb_cur[sl] = to[i];
+                uint64_t base = to[i] ? to[i] - (rd[i].r.addr - vbuf[sl].addr) : 0;   // the binding's start, mapped
+                if (vb_cur[sl] != base)
+                    item(IT_REC, (uint32_t)open, mk_vbuf(sl, base ? CgRange{base, vbuf[sl].size} : vbuf[sl])), vb_cur[sl] = base;
             } else if (rd[i].kind == RD_UBO) {
                 int st = rd[i].a, u = rd[i].b;
                 if (ubo_cur[st][u] != to[i])
@@ -590,6 +665,7 @@ struct Builder {
             return;
         }
         case CG_REC_DISPATCH:
+            st.gpu_unknown = 1;   // its writes are not tracked: no CPU bytes are trusted from now on
             // Compute between draws: not hoisted yet (its bindings would have to travel with it); it ends the pass.
             s.dispatches++;
             if (open >= 0) {
@@ -610,6 +686,17 @@ struct Builder {
         case CG_REC_VBUF: {
             const CgRecVbuf *v = (const CgRecVbuf *)a;
             for (int i = 0; i < v->n && v->first + i < CG_MAX_VERTEX; i++) vbuf[v->first + i] = v->r[i], vb_cur[v->first + i] = 0;
+            break;
+        }
+        case CG_REC_VSTREAM: {
+            const CgRecVstream *v = (const CgRecVstream *)a;
+            for (int i = 0; i < v->n && v->first + i < CG_MAX_VERTEX; i++)
+                st.vstride[v->first + i] = v->stride[i], st.vdivisor[v->first + i] = v->divisor[i];
+            break;
+        }
+        case CG_REC_PRIM_RESTART: {
+            const CgRecPrimRestart *r = (const CgRecPrimRestart *)a;
+            st.restart = r->enable, st.restart_index = r->index;
             break;
         }
         case CG_REC_UBO: {

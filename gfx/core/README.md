@@ -59,8 +59,8 @@ with a buffer copy before each draw, so under rule 2 alone almost every draw end
 uniform update, buffer copy or fill whose bytes only earlier draws of the open pass read) is written into a version
 in scratch memory instead and hoisted like any other:
 
-- The extent is the smallest bound vertex or uniform range that holds the write (at most 4 MiB), else the write
-  itself. The version first takes the extent's latest bytes (the real ones, or the extent's last version) unless the
+- The extent is the smallest bound uniform range that holds the write (at most 4 MiB), else the write itself
+  (vertex bindings are not taken: Unity binds 1 MiB for a 96-byte sprite). The version first takes the extent's latest bytes (the real ones, or the extent's last version) unless the
   write covers it, then the write. Scratch is GPU-only memory the back end has as a pool at `1 << 56`: four 128 MiB
   windows, one per batch in turn, each reused once the batch that had it is done.
 - The draws after it bind the version: builder-made `VBUF` / `UBO` records (and the real ranges again where a
@@ -72,14 +72,23 @@ in scratch memory instead and hoisted like any other:
 - What a version cannot express ends the pass as before: a texture or indirect buffer over an extent, a transfer
   that reads an extent, a write that meets an attachment, an extent past 4 MiB, scratch full (`version_full`).
 
-Counters: versions, draws bound to versions, extents grown and written back, bytes copied for versions, refusals.
+- Rule 3 reads a draw's vertices exactly when it can: `[first, first + count)` of a draw, and of an indexed draw the
+  range its indices name, when the builder knows the index bytes: a version's (the builder keeps a copy of a
+  version's bytes up to 64 KiB when it knows them: an update's data, a copy from CPU bytes) or CPU bytes the GPU never
+  wrote (`BuildEnv.cpu_bytes`; every transfer destination is remembered as GPU-written, and after any compute no CPU
+  bytes are trusted). Each attribute's offset and size bound the last vertex's bytes; instanced streams and unknown
+  indices read the whole binding. A version bound to a vertex binding is bound at the binding's mapped start.
+
+Counters: versions, draws bound to versions, extents grown and written back, bytes copied for versions, refusals,
+indexed draws bounded by their indices.
 
 ### Switches
 
 Each rule with a switch is on by default; the core's settings turn it off for the A/B (in `hos`: `CORE_TARGET_MERGE=0`,
-`CORE_HOIST=0`, `CORE_CLEAR_LOAD=0`, `CORE_VERSION=0`), and `gfx/tests/t_core_pass.cpp` runs each rule both ways (a check
+`CORE_HOIST=0`, `CORE_CLEAR_LOAD=0`, `CORE_VERSION=0`; the back end's `CORE_NARROW_BARRIERS=0`), and `gfx/tests/t_core_pass.cpp` runs each rule both ways (a check
 fails when the rule is off). For versions it also runs both schedules on a model of memory and checks that every draw
-read the same bytes and that the real bytes end the same; `t_core_vk` does the same on a GPU.
+read the same bytes and that the real bytes end the same; `t_core_vk` does the same on a GPU, and runs narrow
+barriers both ways.
 
 ### Measured (Raging Loop, the M1 capture, 900 frames from the second present through the publisher logo)
 
@@ -134,8 +143,12 @@ Vulkan 1.3 (dynamic rendering, synchronization2, a timeline semaphore for fences
 `VK_KHR_push_descriptor`; a device without them is refused. One batch is one command buffer, encoded on the
 submitting thread:
 
-- Every image stays in `GENERAL` layout; passes and transfers are ordered by one full memory barrier each (the plan's
-  starting point). Images are made on first use and get their texels from their storage, block-linear decoded on the
+- Every image stays in `GENERAL` layout (on the devices measured so far no layout costs less). Passes are ordered by
+  a full memory barrier at their begin and end; between passes, buffer updates, copies and fills wait only for an
+  earlier transfer whose bytes they meet (read after write, write after read or write: narrow barriers, counted as
+  `barriers` and `barriers_saved`; `no_narrow_barriers` puts a full barrier after each again); other transfers keep
+  a full barrier each.
+- Each batch's GPU time comes from two timestamps (`gpu_ns`, counted when the batch is found done, so one batch late). Images are made on first use and get their texels from their storage, block-linear decoded on the
   CPU; again when the CPU writes their pages (`cg_core_written`, or the write tracking for images the GPU never wrote).
   `cg_core_write_back` puts GPU-written colour images back into their storage (a capture's start).
 - All state is dynamic; a draw sets only what changed since the last one. A program is one set of linked shader
@@ -168,10 +181,29 @@ action read back, uniform updates read by draws with versions on and off (one pa
 after), a copy and a fill, read through a buffer-to-image copy. The gfx tests are not linked with io/, so the test
 has weak stand-ins for io/window's entry points (the core draws offscreen there).
 
+Raging Loop through the title, a new game, the tutorial and the prologue (2026-11-30, rea-msi, RTX 4060 Laptop;
+the scripted route, 7200 frames; per frame on average from the periodic counter lines; pictures at frames 1000 and
+6600 the same as nxnative's in every run):
+
+| | passes | attachment MiB loaded + stored | barriers | GPU ms |
+|---|---|---|---|---|
+| title (frames 100-1300): all on | 1.0 | 20 | 8.6 | 1.10 |
+| narrow barriers off | 1.0 | 20 | 39.0 | 1.36 |
+| versions off | 8.6 | 261 | 32.4 | 1.78 |
+| tutorial (1300-5900): all on | 1.0 | 16 | 32.1 | 1.82 |
+| narrow barriers off | 1.0 | 16 | 106.7 | 1.81 |
+| versions off | 26.1 | 810 | 102.4 | 2.56 |
+| prologue (5900-7300): all on | 1.0 | 16 | 40.5 | 1.65 |
+| narrow barriers off | 1.0 | 16 | 119.0 | 1.67 |
+| versions off | 28.6 | 889 | 112.4 | 2.46 |
+
+Over the whole route: 7213 passes for 7201 frames with versions, 163361 without. Versions copying whole 1 MiB vertex
+extents (before index bounds) cost more than the splits they removed: 4.4 ms of GPU time in the prologue against 2.5.
+
 ## Not done
 
 Compute hoisting and dispatches, feedback snapshots, write-back on `MemoryPoolInvalidateMappedRange`, the
 shadow and import memory modes, ASTC transcoding, depth and stencil uploads, storage buffers and images, texture
 arrays, quads and line loops, the fixed-function alpha test, finer barriers and layouts, parallel replay, the
-submission scheduler, pipeline caches on disk, the Metal back end. Versions copy whole extents (Unity's 1 MiB vertex
-buffer binding for a 96-byte sprite): a version bounded by the index range the draw uses would copy far less.
+submission scheduler, pipeline caches on disk, the Metal back end. A hoisted (not versioned) index write keeps no copy
+of its bytes, so the first sprite of a pass reads its whole vertex binding.

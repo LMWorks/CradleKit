@@ -231,6 +231,7 @@ typedef struct CgCoreConfig {
     int no_hoist;             // rule 2: every non-draw operation ends the pass
     int no_clear_load;        // rule 4: clears are recorded in the pass instead of becoming its load action
     int no_version;           // versions: a transfer whose bytes the open pass's draws read ends the pass
+    int no_narrow_barriers;   // back end: a full barrier after every transfer, not only between those whose bytes meet
     int log_every;            // frames between the periodic counter lines (0: 60)
     // A frame dump: every pass of frame dump_frame (1 the first) leaves its colour attachments as
     // <dump_dir>/f<frame>-b<batch>-p<pass>-c<slot>.rgba (u32 width, u32 height, RGBA8 rows: 8-bit formats only)
@@ -294,6 +295,8 @@ typedef struct CgCoreFrameStats {
                                                    // bound to versions, extents copied back, bytes copied for them
     uint64_t version_grows;                        // extents grown for a read across their edge
     uint64_t version_full;                         // versions refused: the batch's scratch window was full
+    uint64_t barriers, barriers_saved;             // full barriers between items, and those narrow barriers left out
+    uint64_t index_bounds;                         // indexed draws whose vertex reads were bounded by their indices
 } CgCoreFrameStats;
 // The counters of the last whole frame (between the last two presents), and the totals since creation
 void cg_core_stats(CgCore *c, CgCoreFrameStats *last, CgCoreFrameStats *total);

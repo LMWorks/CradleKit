@@ -14,7 +14,14 @@ uint8_t buf[1 << 16] __attribute__((aligned(8)));
 CgRecWriter w;
 Bindless bt;
 ProgramSummary prog;   // program 1: vertex and fragment, reads uniform slot 0 and texture slot 0
-const ProgramSummary *progs[2] = {nullptr, &prog};
+ProgramSummary prog_v; // program 2: as 1, and its vertex stage reads attribute 0
+const ProgramSummary *progs[3] = {nullptr, &prog, &prog_v};
+uint8_t cpu_mem[4096];  // CPU-visible bytes at CPU_AT (index data)
+const uint64_t CPU_AT = 0x6000000;
+const uint8_t *cpu_bytes(void *user, uint64_t a, uint64_t n) {
+    (void)user;
+    return a >= CPU_AT && a + n <= CPU_AT + sizeof cpu_mem ? cpu_mem + (a - CPU_AT) : nullptr;
+}
 
 void start() { w = CgRecWriter{buf, sizeof buf, 0, 0}; }
 
@@ -38,7 +45,24 @@ void targets(const CgImage *c0, const CgImage *c1 = nullptr, int ncolor = -1) {
     if (c0) t->has_color[0] = 1, t->color[0] = *c0, t->color_view[0] = whole();
     if (c1) t->has_color[1] = 1, t->color[1] = *c1, t->color_view[1] = whole();
 }
-void program() { ((CgRecProgram *)cg_rec_put(&w, CG_REC_PROGRAM, sizeof(CgRecProgram)))->program = 1; }
+void program(uint32_t id = 1) { ((CgRecProgram *)cg_rec_put(&w, CG_REC_PROGRAM, sizeof(CgRecProgram)))->program = id; }
+void vertex_setup(uint64_t vb, uint64_t size, uint32_t stride) {
+    CgRecVattr *a = (CgRecVattr *)cg_rec_put(&w, CG_REC_VATTR, sizeof(CgRecVattr));
+    a->first = 0, a->n = 1, a->a[0] = CgVattr{0x25, 0, 0};   // RGBA8 at offset 0 of stream 0
+    CgRecVstream *s = (CgRecVstream *)cg_rec_put(&w, CG_REC_VSTREAM, sizeof(CgRecVstream));
+    s->first = 0, s->n = 1, s->stride[0] = stride;
+    CgRecVbuf *v = (CgRecVbuf *)cg_rec_put(&w, CG_REC_VBUF, sizeof(CgRecVbuf));
+    v->first = 0, v->n = 1, v->r[0] = CgRange{vb, size};
+}
+void draw_idx(uint64_t ibuf, int count) {
+    CgRecDrawIdx *d = (CgRecDrawIdx *)cg_rec_put(&w, CG_REC_DRAW_IDX, sizeof(CgRecDrawIdx));
+    d->prim = 4, d->index_type = 1, d->count = count, d->instances = 1, d->ibuf = ibuf;
+}
+void update_bytes(uint64_t dst, const void *src, uint64_t size) {
+    CgRecUpdate *u = (CgRecUpdate *)cg_rec_put(&w, CG_REC_UPDATE, sizeof(CgRecUpdate) + size);
+    u->dst = dst, u->size = size;
+    memcpy(u + 1, src, size);
+}
 void ubo(uint64_t addr, uint64_t size) {
     CgRecBuf *b = (CgRecBuf *)cg_rec_put(&w, CG_REC_UBO, sizeof(CgRecBuf));
     b->stage = CG_STAGE_FS, b->index = 0, b->r = CgRange{addr, size};
@@ -70,7 +94,8 @@ const uint64_t SCR = 0x8000000, SCR_BYTES = 1 << 20;
 Schedule run(int no_merge = 0, int no_hoist = 0, int no_clear = 0, int versions = 0) {
     cg_rec_end(&w);
     T_CHECK(cg_rec_valid(buf, w.used));
-    BuildEnv env = {&bt, progs, 2, no_merge, no_hoist, no_clear, 0, versions ? SCR : 0, versions ? SCR + SCR_BYTES : 0};
+    BuildEnv env = {&bt, progs, 3, no_merge, no_hoist, no_clear, 0, versions ? SCR : 0, versions ? SCR + SCR_BYTES : 0,
+                    cpu_bytes, nullptr};
     Schedule s;
     BuildState st;   // each program starts from NVN's defaults
     const void *r[1] = {buf};
@@ -387,6 +412,59 @@ void versions() {
     bt.set_texture(9, nullptr, nullptr);
 }
 
+// Index bounds: an indexed draw reads the vertices its indices name, when the builder knows the index bytes (CPU
+// bytes the GPU did not write, or a version's). A write past them is hoisted; Unity's per-sprite vertex and index
+// writes become versions of their own bytes, not of the 1 MiB vertex binding.
+void index_bounds() {
+    CgImage a = image(RT, 64, 64);
+    const uint64_t VB = 0x7000000;
+    uint16_t ix[6] = {0, 1, 2, 2, 1, 3};
+    memcpy(cpu_mem, ix, sizeof ix);
+    start();
+    program(2);
+    targets(&a);
+    vertex_setup(VB, 1 << 20, 16);
+    draw_idx(CPU_AT, 6);              // vertices 0..3: bytes [VB, VB + 52)
+    update(VB + 52, 16, 1);           // past them: hoisted
+    draw_idx(CPU_AT, 6);
+    update(VB + 51, 1, 1);            // the last byte read: not hoisted
+    draw_idx(CPU_AT, 6);
+    Schedule s = run();
+    T_EQ_U64(s.index_bounds, 3);
+    T_EQ_U64(s.hoisted, 1);
+    T_EQ_U64(s.passes.size(), 2);
+    // a vertex attribute past the stride's first bytes widens what a vertex reads; an unknown index buffer (not CPU
+    // bytes) reads the whole binding
+    start();
+    program(2);
+    targets(&a);
+    vertex_setup(VB, 1 << 20, 16);
+    draw_idx(0x9000000, 6);
+    update(VB + 4096, 16, 1);
+    draw_idx(0x9000000, 6);
+    Schedule u = run();
+    T_EQ_U64(u.index_bounds, 0);
+    T_EQ_U64(u.passes.size(), 2);
+    // Unity's way, with versions: each sprite's vertices and indices written to the same bytes before its draw
+    uint8_t verts[64];
+    memset(verts, 7, sizeof verts);
+    start();
+    program(2);
+    targets(&a);
+    vertex_setup(VB, 1 << 20, 16);
+    for (int i = 0; i < 4; i++) {
+        update_bytes(VB, verts, sizeof verts);
+        update_bytes(CPU_AT + 64, ix, sizeof ix);
+        draw_idx(CPU_AT + 64, 6);
+    }
+    Schedule v = run(0, 0, 0, 1);
+    T_EQ_U64(v.passes.size(), 1);
+    T_EQ_U64(v.versions, 6);           // the first sprite's writes are hoisted
+    T_EQ_U64(v.version_grows, 0);
+    T_CHECK(v.version_bytes < 1024);   // the write-backs of 64 + 12 bytes: no 1 MiB extent
+    T_EQ_U64(v.index_bounds, 3);       // not the first: its index bytes were hoisted, not versioned (no copy kept)
+}
+
 // The range set: merges, overlap queries, and when full the closest neighbours join (never everything)
 void ranges() {
     static RangeSet r;
@@ -409,6 +487,8 @@ int main(void) {
     prog.ready = 1;
     prog.st[CG_STAGE_VS].present = 1;
     prog.st[CG_STAGE_FS].present = 1, prog.st[CG_STAGE_FS].ubo_mask = 1, prog.st[CG_STAGE_FS].tex_mask = 1;
+    prog_v = prog;
+    prog_v.st[CG_STAGE_VS].inputs = 1;
     rule1_rebind();
     rule1_change();
     rule2_hoist();
@@ -416,6 +496,7 @@ int main(void) {
     rule4_clear();
     rule5_feedback();
     versions();
+    index_bounds();
     ranges();
     return T_DONE();
 }

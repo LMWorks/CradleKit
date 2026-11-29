@@ -253,6 +253,10 @@ int vk_dev_init(Vk *v, const char **why) {
     for (Frame &f : v->frames) {
         VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, v->qfam};
         vkCreateCommandPool(v->dev, &pci, nullptr, &f.pool);
+        if (qf[v->qfam].timestampValidBits) {   // the batch's GPU time (CgCoreFrameStats.gpu_ns)
+            VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2, 0};
+            vkCreateQueryPool(v->dev, &qi, nullptr, &f.qp);
+        }
         VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, f.pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
         vkAllocateCommandBuffers(v->dev, &ai, &f.cb);
     }
@@ -286,7 +290,10 @@ void vk_dev_destroy(Vk *v) {
     for (auto &s : v->sc_release) if (s) vkDestroySemaphore(v->dev, s, nullptr);
     if (v->present_fence) vkDestroyFence(v->dev, v->present_fence, nullptr);
     if (v->surface) vkDestroySurfaceKHR(v->inst, v->surface, nullptr);
-    for (Frame &f : v->frames) vkDestroyCommandPool(v->dev, f.pool, nullptr);
+    for (Frame &f : v->frames) {
+        vkDestroyCommandPool(v->dev, f.pool, nullptr);
+        if (f.qp) vkDestroyQueryPool(v->dev, f.qp, nullptr);
+    }
     vkDestroySemaphore(v->dev, v->timeline, nullptr);
     vkDestroyBuffer(v->dev, v->staging, nullptr), vkFreeMemory(v->dev, v->staging_a.mem, nullptr);
     vkDestroyBuffer(v->dev, v->zero, nullptr), vkFreeMemory(v->dev, v->zero_a.mem, nullptr);

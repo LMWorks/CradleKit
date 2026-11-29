@@ -130,6 +130,11 @@ struct BuildEnv {
     // into [scratch_lo, scratch_hi) instead (GPU-only memory the back end has as a pool); 0, 0: no versions
     int no_version;
     uint64_t scratch_lo, scratch_hi;
+    // The bytes the CPU sees at [addr, addr + size) (a CPU-visible pool's guest memory), or NULL: the builder reads
+    // index data with it to bound the vertices a draw reads. What the GPU wrote is never read this way (BuildState
+    // gpu_written). NULL: no CPU bytes.
+    const uint8_t *(*cpu_bytes)(void *user, uint64_t addr, uint64_t size);
+    void *cpu_user;
 };
 struct Schedule {
     std::vector<Pass> passes;
@@ -138,7 +143,8 @@ struct Schedule {
     uint64_t draws, clears_load, clears_in_pass, dispatches, transfers, target_binds, target_merges, hoisted;
     uint64_t splits_dep, splits_feedback, splits_barrier, splits_other, feedback_draws, load_bytes, store_bytes;
     uint64_t range_merges;
-    uint64_t versions, version_draws, version_writebacks, version_bytes, version_grows, version_full;   // transfers versioned, draws bound to
+    uint64_t versions, version_draws, version_writebacks, version_bytes, version_grows, version_full;
+    uint64_t index_bounds;   // indexed draws whose vertex reads were bounded by their indices   // transfers versioned, draws bound to
                                                                            // versions, extents written back, bytes copied
     uint64_t scratch_used;   // past scratch_lo
     void reset();
@@ -155,6 +161,13 @@ struct BuildState {
     CgRange ubo[CG_STAGES][CG_MAX_UBO] = {};
     uint64_t tex[CG_STAGES][CG_MAX_TEX] = {};
     int32_t scissor[4] = {0, 0, 0x7fffffff, 0x7fffffff};
+    uint32_t vstride[CG_MAX_VERTEX] = {}, vdivisor[CG_MAX_VERTEX] = {};
+    int32_t restart = 0;
+    uint32_t restart_index = 0;
+    // Buffer bytes the GPU may have written (every transfer's destination, ever: a superset), whose CPU bytes may be
+    // stale; gpu_unknown once compute ran (its writes are not tracked): no CPU bytes are trusted after it
+    RangeSet gpu_written;
+    int gpu_unknown = 0;
 };
 // Forms the passes of n recordings run in order as one batch. The schedule's items point into the recordings.
 void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, const size_t *bytes, int n, Schedule *out);
@@ -173,6 +186,8 @@ struct Batch {
     uint64_t fence;          // the value the batch signals
     // counts the back end adds
     uint64_t draws_skipped, upload_bytes, upload_pages, texture_uploads, texture_upload_bytes;
+    uint64_t barriers, barriers_saved;   // full barriers the encoder put between items, and those narrowing left out
+    uint64_t gpu_ns;                     // GPU time of batches found done (an earlier batch's, not this one's)
 };
 struct Backend {
     const char *name;
@@ -195,6 +210,7 @@ struct Backend {
     int (*vulkan)(void *self, CgCoreVulkan *out);   // NULL: not a Vulkan back end
     void (*queue_lock)(void *self, int lock);
     void (*program_release)(void *self, Program *p);
+    int (*cpu_visible)(void *self, uint64_t addr, uint64_t size);   // [addr, addr + size) is guest memory the CPU sees
 };
 Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why);   // vk/vk_core.cpp
 

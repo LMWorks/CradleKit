@@ -55,7 +55,27 @@ struct Enc {
     Img *dummy = nullptr;          // 1x1 for unbound texture slots
     VkSampler dummy_sampler = VK_NULL_HANDLE;
     uint64_t unsupported = 0;
+    // Narrow barriers (CgCoreConfig.no_narrow_barriers off): buffer transfers between passes wait only for earlier
+    // transfers whose bytes they meet. What the transfers since the last barrier wrote (w 1) and read (w 0):
+    struct Pend { uint64_t lo, hi; uint8_t w; } pend[64];
+    int npend = 0;
 };
+
+static void barrier(Enc &e) {
+    vk_barrier_all(e.cb);
+    e.npend = 0;
+    e.b->barriers++;
+}
+static int pend_meets(const Enc &e, uint64_t a, uint64_t n, int write) {
+    for (int i = 0; i < e.npend; i++)
+        if (a < e.pend[i].hi && e.pend[i].lo < a + n && (write || e.pend[i].w)) return 1;
+    return 0;
+}
+static void pend_add(Enc &e, uint64_t a, uint64_t n, int write) {
+    if (!n) return;
+    if (e.npend == (int)(sizeof e.pend / sizeof *e.pend)) barrier(e);
+    e.pend[e.npend++] = Enc::Pend{a, a + n, (uint8_t)write};
+}
 
 const VkBlendFactor blend_factor(uint32_t f) {
     switch (f) {
@@ -612,7 +632,7 @@ void begin_pass(Enc &e, const Pass &p) {
             if (im->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &sa;
         }
     }
-    vk_barrier_all(e.cb);
+    barrier(e);
     vkCmdBeginRendering(e.cb, &ri);
     e.in_pass = 1, e.pass = &p;
     v->cur_in_pass = 1;
@@ -648,6 +668,20 @@ void clear_in_pass(Enc &e, const CgRecHdr *h) {
 void transfer(Enc &e, const CgRecHdr *h) {
     Vk *v = e.v;
     const void *a = h + 1;
+    // buffer to buffer: ordered only after the earlier transfers it meets (read after write, write after either)
+    uint64_t src = 0, ns = 0, dst = 0, nd = 0;
+    int narrow = !v->cfg->no_narrow_barriers;
+    if (h->op == CG_REC_UPDATE) dst = ((const CgRecUpdate *)a)->dst, nd = ((const CgRecUpdate *)a)->size;
+    else if (h->op == CG_REC_COPY_BUF) {
+        const CgRecCopyBuf *c = (const CgRecCopyBuf *)a;
+        src = c->src, ns = c->size, dst = c->dst, nd = c->size;
+    } else if (h->op == CG_REC_FILL_BUF) dst = ((const CgRecFillBuf *)a)->dst, nd = ((const CgRecFillBuf *)a)->size;
+    else narrow = 0;
+    if (narrow) {
+        if (pend_meets(e, dst, nd, 1) || pend_meets(e, src, ns, 0)) barrier(e);
+    } else if (e.npend) {
+        barrier(e);
+    }
     switch (h->op) {
     case CG_REC_UPDATE: {
         const CgRecUpdate *u = (const CgRecUpdate *)a;
@@ -754,7 +788,12 @@ void transfer(Enc &e, const CgRecHdr *h) {
     case CG_REC_BARRIER: break;   // every transfer is followed by a full barrier already
     default: e.unsupported++; break;   // dispatches, image-to-buffer copies: not yet
     }
-    vk_barrier_all(e.cb);
+    if (narrow) {
+        pend_add(e, dst, nd, 1), pend_add(e, src, ns, 0);
+        e.b->barriers_saved++;
+        return;
+    }
+    barrier(e);
 }
 
 // Before the first pass: every image the batch uses exists, has its layout and its texels (no upload may happen
@@ -794,9 +833,19 @@ void vk_execute(Vk *v, Batch &b) {
     Frame &f = v->frames[v->cur];
     v->cur = (v->cur + 1) % Vk::NFRAMES;
     vk_wait(v, f.fence);   // the command buffer's last use is done
+    if (f.timed) {   // its GPU time, counted with this batch (one batch late)
+        uint64_t ts[2];
+        if (!vkGetQueryPoolResults(v->dev, f.qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] > ts[0])
+            b.gpu_ns += (uint64_t)((double)(ts[1] - ts[0]) * v->props.limits.timestampPeriod);
+        f.timed = 0;
+    }
     vkResetCommandPool(v->dev, f.pool, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(f.cb, &bi);
+    if (f.qp) {
+        vkCmdResetQueryPool(f.cb, f.qp, 0, 2);
+        vkCmdWriteTimestamp2(f.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f.qp, 0);
+    }
     v->batch = &b;
     v->cur_cb = f.cb, v->cur_pool = f.pool, v->cur_in_pass = 0, v->batch_start = v->staging_head;
     Enc e;
@@ -842,7 +891,7 @@ void vk_execute(Vk *v, Batch &b) {
             if (e.in_pass) vkCmdEndRendering(f.cb);
             e.in_pass = 0, e.pass = nullptr;
             v->cur_in_pass = 0;
-            vk_barrier_all(f.cb);
+            barrier(e);
             const Pass &ps = b.s->passes[it.pass];
             if (b.trace && ps.ncolor && ps.has_color[0] && format_info(ps.color[0].img.format).bpb == 4 && snaps.size() < 64) {
                 // diagnosis: the pass's first colour attachment as this pass left it
@@ -876,6 +925,7 @@ void vk_execute(Vk *v, Batch &b) {
     }
     if (e.in_pass) vkCmdEndRendering(f.cb);
     carried = e.s;
+    if (f.qp) vkCmdWriteTimestamp2(f.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f.qp, 1), f.timed = 1;
     vkEndCommandBuffer(f.cb);
     f.fence = b.fence, f.staging_start = v->batch_start, f.staging_end = v->staging_head;
     v->cur_cb = VK_NULL_HANDLE;

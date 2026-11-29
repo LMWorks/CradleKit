@@ -207,7 +207,11 @@ void EmitEmitVertex(EmitContext& ctx, const IR::Value& stream) {
     }
     const ScaledOutputs scaled{ScaleNoPerspectiveOutputs(ctx)};
     if (!ctx.profile.support_geometry_streams) {
-        throw NotImplementedException("Geometry streams");
+        // (cradlekit) stream 0 needs no geometry streams
+        if (!stream.IsImmediate() || stream.U32() != 0) {
+            throw NotImplementedException("Geometry streams");
+        }
+        ctx.OpEmitVertex();
     } else if (stream.IsImmediate()) {
         ctx.OpEmitStreamVertex(ctx.Def(stream));
     } else {
@@ -221,7 +225,10 @@ void EmitEmitVertex(EmitContext& ctx, const IR::Value& stream) {
 
 void EmitEndPrimitive(EmitContext& ctx, const IR::Value& stream) {
     if (!ctx.profile.support_geometry_streams) {
-        throw NotImplementedException("Geometry streams");
+        if (!stream.IsImmediate() || stream.U32() != 0) {   // (cradlekit) stream 0 needs no geometry streams
+            throw NotImplementedException("Geometry streams");
+        }
+        ctx.OpEndPrimitive();
     } else if (stream.IsImmediate()) {
         ctx.OpEndStreamPrimitive(ctx.Def(stream));
     } else {

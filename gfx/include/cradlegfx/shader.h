@@ -258,7 +258,7 @@ typedef struct CgShaderReflection {
     uint64_t fnv_key;                  // the FNV-1a 64 key of Grapnel and DKB (CgShaderHookInfo)
     uint32_t workgroup[3];             // compute, task, mesh
     uint32_t shared_memory, local_memory;   // bytes
-    uint32_t native_bytes;             // Ampere code the lowering took (the program's length)
+    uint32_t native_bytes;             // Ampere code the front end decoded (the end of the last reachable instruction)
     uint32_t builtins;                 // CG_SHADER_BI_*
     uint32_t features;                 // CG_SHADER_F_*
     uint32_t clip_distances;           // mask

@@ -95,6 +95,10 @@ static std::string ArgToIndex(std::map<const Inst*, size_t>& inst_to_index, size
         return fmt::format("{}", arg.Reg());
     case Type::Pred:
         return fmt::format("{}", arg.Pred());
+    case Type::UReg:
+        return fmt::format("{}", arg.UReg());
+    case Type::UPred:
+        return fmt::format("{}", arg.UPred());
     case Type::Attribute:
         return fmt::format("{}", arg.Attribute());
     default:

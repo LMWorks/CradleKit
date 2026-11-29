@@ -53,7 +53,7 @@ struct IndirectBranchVariable {
     auto operator<=>(const IndirectBranchVariable&) const noexcept = default;
 };
 
-using Variant = std::variant<IR::Reg, IR::Pred, ZeroFlagTag, SignFlagTag, CarryFlagTag, OverflowFlagTag, GotoVariable, IndirectBranchVariable>;
+using Variant = std::variant<IR::Reg, IR::Pred, IR::UReg, IR::UPred, ZeroFlagTag, SignFlagTag, CarryFlagTag, OverflowFlagTag, GotoVariable, IndirectBranchVariable>;
 // TODO: majority of these require stable iterators, test with XC beforehand
 using ValueMap = std::unordered_map<IR::Block*, IR::Value>;
 
@@ -70,6 +70,21 @@ struct DefTable {
     }
     void SetDef(IR::Block* block, IR::Pred variable, const IR::Value& value) {
         preds[IR::PredIndex(variable)].insert_or_assign(block, value);
+    }
+
+    // (cradlekit) Ampere's uniform registers and predicates
+    const IR::Value& Def(IR::Block* block, IR::UReg variable) {
+        return uregs[IR::URegIndex(variable)][block];
+    }
+    void SetDef(IR::Block* block, IR::UReg variable, const IR::Value& value) {
+        uregs[IR::URegIndex(variable)].insert_or_assign(block, value);
+    }
+
+    const IR::Value& Def(IR::Block* block, IR::UPred variable) {
+        return upreds[IR::UPredIndex(variable)][block];
+    }
+    void SetDef(IR::Block* block, IR::UPred variable, const IR::Value& value) {
+        upreds[IR::UPredIndex(variable)].insert_or_assign(block, value);
     }
 
     const IR::Value& Def(IR::Block* block, GotoVariable variable) {
@@ -115,6 +130,8 @@ struct DefTable {
     }
 
     std::array<ValueMap, IR::NUM_USER_PREDS> preds;
+    std::array<ValueMap, IR::NUM_UREGS> uregs;
+    std::array<ValueMap, IR::NUM_UPREDS> upreds;
     // TODO: Requires stable iterators
     std::unordered_map<u32, ValueMap> goto_vars;
     ValueMap indirect_branch_var;
@@ -129,6 +146,14 @@ IR::Opcode UndefOpcode(IR::Reg) noexcept {
 }
 
 IR::Opcode UndefOpcode(IR::Pred) noexcept {
+    return IR::Opcode::UndefU1;
+}
+
+IR::Opcode UndefOpcode(IR::UReg) noexcept {
+    return IR::Opcode::UndefU32;
+}
+
+IR::Opcode UndefOpcode(IR::UPred) noexcept {
     return IR::Opcode::UndefU1;
 }
 
@@ -317,6 +342,16 @@ void VisitInst(Pass& pass, IR::Block* block, IR::Inst& inst) {
             pass.WriteVariable(pred, block, inst.Arg(1));
         }
         break;
+    case IR::Opcode::SetUniformRegister:
+        if (const IR::UReg reg{inst.Arg(0).UReg()}; reg != IR::URZ) {
+            pass.WriteVariable(reg, block, inst.Arg(1));
+        }
+        break;
+    case IR::Opcode::SetUniformPred:
+        if (const IR::UPred pred{inst.Arg(0).UPred()}; pred != IR::UPT) {
+            pass.WriteVariable(pred, block, inst.Arg(1));
+        }
+        break;
     case IR::Opcode::SetGotoVariable:
         pass.WriteVariable(GotoVariable{inst.Arg(0).U32()}, block, inst.Arg(1));
         break;
@@ -343,6 +378,20 @@ void VisitInst(Pass& pass, IR::Block* block, IR::Inst& inst) {
     case IR::Opcode::GetPred:
         if (const IR::Pred pred{inst.Arg(0).Pred()}; pred != IR::Pred::PT) {
             inst.ReplaceUsesWith(pass.ReadVariable(pred, block));
+        }
+        break;
+    case IR::Opcode::GetUniformRegister:
+        if (const IR::UReg reg{inst.Arg(0).UReg()}; reg != IR::URZ) {
+            inst.ReplaceUsesWith(pass.ReadVariable(reg, block));
+        } else {
+            inst.ReplaceUsesWith(IR::Value{u32{0}});
+        }
+        break;
+    case IR::Opcode::GetUniformPred:
+        if (const IR::UPred pred{inst.Arg(0).UPred()}; pred != IR::UPT) {
+            inst.ReplaceUsesWith(pass.ReadVariable(pred, block));
+        } else {
+            inst.ReplaceUsesWith(IR::Value{true});
         }
         break;
     case IR::Opcode::GetGotoVariable:

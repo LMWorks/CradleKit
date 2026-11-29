@@ -447,8 +447,10 @@ private:
                 break;
             }
             case Flow::EndClass::IndirectBranch:
-                root.insert(ip, *pool.Create(SetIndirectBranchVariable{}, block.branch_reg,
-                                             block.branch_offset, &root_stmt));
+                if (!block.indirect_by_code) {   // (cradlekit: else the block's code set it)
+                    root.insert(ip, *pool.Create(SetIndirectBranchVariable{}, block.branch_reg,
+                                                 block.branch_offset, &root_stmt));
+                }
                 for (const Flow::IndirectBranch& indirect : block.indirect_branches) {
                     const Node indirect_label{local_labels.at(indirect.block)};
                     Statement* cond{
@@ -674,9 +676,10 @@ class TranslatePass {
 public:
     TranslatePass(ObjectPool<IR::Inst>& inst_pool_, ObjectPool<IR::Block>& block_pool_,
                   ObjectPool<Statement>& stmt_pool_, Environment& env_, Statement& root_stmt,
-                  IR::AbstractSyntaxList& syntax_list_, const HostTranslateInfo& host_info)
+                  IR::AbstractSyntaxList& syntax_list_, const HostTranslateInfo& host_info,
+                  BlockTranslator translate_)
         : stmt_pool{stmt_pool_}, inst_pool{inst_pool_}, block_pool{block_pool_}, env{env_},
-          syntax_list{syntax_list_} {
+          syntax_list{syntax_list_}, translate{translate_ ? translate_ : &Translate} {
         Visit(root_stmt, nullptr, nullptr);
 
         IR::Block& first_block{*syntax_list.front().data.block};
@@ -708,7 +711,7 @@ private:
                 break;
             case StatementType::Code: {
                 ensure_block();
-                Translate(env, current_block, stmt.block->begin.Offset(), stmt.block->end.Offset());
+                translate(env, current_block, stmt.block->begin.Offset(), stmt.block->end.Offset());
                 break;
             }
             case StatementType::SetVariable: {
@@ -1002,18 +1005,19 @@ private:
     IR::AbstractSyntaxList& syntax_list;
     bool uses_demote_to_helper{};
     const Flow::Block dummy_flow_block{};
+    BlockTranslator translate;   // (cradlekit)
 };
 } // Anonymous namespace
 
 IR::AbstractSyntaxList BuildASL(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Block>& block_pool,
                                 Environment& env, Flow::CFG& cfg,
-                                const HostTranslateInfo& host_info) {
+                                const HostTranslateInfo& host_info, BlockTranslator translate) {
     ObjectPool<Statement> stmt_pool{64};
     const Stage stage{env.ShaderStage()};
     GotoPass goto_pass{cfg, stmt_pool, stage == Stage::Task || stage == Stage::Mesh};
     Statement& root{goto_pass.RootStatement()};
     IR::AbstractSyntaxList syntax_list;
-    TranslatePass{inst_pool, block_pool, stmt_pool, env, root, syntax_list, host_info};
+    TranslatePass{inst_pool, block_pool, stmt_pool, env, root, syntax_list, host_info, translate};
     stmt_pool.ReleaseContents();
     return syntax_list;
 }

@@ -14,9 +14,14 @@ namespace Shader {
 struct HostTranslateInfo;
 namespace Maxwell {
 
+// (cradlekit) The translation of a block's instructions [begin, end): Maxwell's Translate when none is given, Ampere's
+// (frontend/ampere/translate.h) for native Ampere programs
+using BlockTranslator = void (*)(Environment& env, IR::Block* block, u32 location_begin, u32 location_end);
+
 [[nodiscard]] IR::AbstractSyntaxList BuildASL(ObjectPool<IR::Inst>& inst_pool,
                                               ObjectPool<IR::Block>& block_pool, Environment& env,
-                                              Flow::CFG& cfg, const HostTranslateInfo& host_info);
+                                              Flow::CFG& cfg, const HostTranslateInfo& host_info,
+                                              BlockTranslator translate = nullptr);
 
 } // namespace Maxwell
 } // namespace Shader

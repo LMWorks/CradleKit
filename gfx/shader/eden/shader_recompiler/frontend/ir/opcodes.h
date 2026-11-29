@@ -34,6 +34,8 @@ static constexpr Type Void{Type::Void};
 static constexpr Type Opaque{Type::Opaque};
 static constexpr Type Reg{Type::Reg};
 static constexpr Type Pred{Type::Pred};
+static constexpr Type UReg{Type::UReg};     // (cradlekit)
+static constexpr Type UPred{Type::UPred};   // (cradlekit)
 static constexpr Type Attribute{Type::Attribute};
 static constexpr Type Patch{Type::Patch};
 static constexpr Type U1{Type::U1};
@@ -57,12 +59,12 @@ static constexpr Type F64x2{Type::F64x2};
 static constexpr Type F64x3{Type::F64x3};
 static constexpr Type F64x4{Type::F64x4};
 
-extern OpcodeMeta META_TABLE[543];
+extern OpcodeMeta META_TABLE[548];   // (cradlekit: + the uniform datapath's four, IMul64)
 constexpr size_t CalculateNumArgsOf(Opcode op) noexcept {
     const auto& arg_types = META_TABLE[size_t(op)].arg_types;
     return size_t(std::distance(arg_types.begin(), std::ranges::find(arg_types, Type::Void)));
 }
-extern u8 NUM_ARGS[543];
+extern u8 NUM_ARGS[548];
 } // namespace Detail
 
 /// Get return type of an opcode

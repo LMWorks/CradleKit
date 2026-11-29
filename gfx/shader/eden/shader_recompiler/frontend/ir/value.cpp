@@ -11,6 +11,10 @@ Value::Value(IR::Reg value) noexcept : type{Type::Reg}, reg{value} {}
 
 Value::Value(IR::Pred value) noexcept : type{Type::Pred}, pred{value} {}
 
+Value::Value(IR::UReg value) noexcept : type{Type::UReg}, ureg{value} {}
+
+Value::Value(IR::UPred value) noexcept : type{Type::UPred}, upred{value} {}
+
 Value::Value(IR::Attribute value) noexcept : type{Type::Attribute}, attribute{value} {}
 
 Value::Value(IR::Patch value) noexcept : type{Type::Patch}, patch{value} {}
@@ -56,6 +60,10 @@ bool Value::operator==(const Value& other) const {
         return reg == other.reg;
     case Type::Pred:
         return pred == other.pred;
+    case Type::UReg:
+        return ureg == other.ureg;
+    case Type::UPred:
+        return upred == other.upred;
     case Type::Attribute:
         return attribute == other.attribute;
     case Type::Patch:

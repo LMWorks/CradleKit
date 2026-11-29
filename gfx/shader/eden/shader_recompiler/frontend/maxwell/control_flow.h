@@ -87,6 +87,8 @@ struct Block : boost::intrusive::set_base_hook<
     IR::Reg branch_reg{};
     s32 branch_offset{};
     std::vector<IndirectBranch> indirect_branches;
+    // (cradlekit) the block's own code sets the indirect branch variable (Ampere's BRX / BRXU), not branch_reg
+    bool indirect_by_code{};
 };
 
 struct Label {
@@ -130,6 +132,17 @@ public:
 
     [[nodiscard]] bool ExitsToDispatcher() const {
         return exits_to_dispatcher;
+    }
+
+    // (cradlekit) a CFG another front end fills (frontend/ampere/control_flow.cpp): no analysis here, its functions
+    // and the dispatch block (with exits_to_dispatcher) are the builder's
+    struct External {};
+    CFG(External, Environment& env, ObjectPool<Block>& block_pool, bool exits_to_dispatcher = false);
+    [[nodiscard]] boost::container::small_vector<Function, 1>& MutableFunctions() noexcept {
+        return functions;
+    }
+    [[nodiscard]] Block* DispatchBlock() const noexcept {
+        return dispatch_block;
     }
 
 private:

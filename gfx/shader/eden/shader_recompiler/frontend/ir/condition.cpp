@@ -21,7 +21,14 @@ std::string NameOf(Condition condition) {
     if (negated) {
         ret += '!';
     }
+    if (condition.IsUniform()) {
+        ret += 'U';   // (cradlekit) UPn
+    }
     ret += fmt::to_string(pred);
+    if (condition.HasSecond()) {   // (cradlekit)
+        const auto [p2, n2, u2]{condition.GetSecond()};
+        ret += fmt::format("&{}{}{}", n2 ? "!" : "", u2 ? "U" : "", p2);
+    }
     return ret;
 }
 

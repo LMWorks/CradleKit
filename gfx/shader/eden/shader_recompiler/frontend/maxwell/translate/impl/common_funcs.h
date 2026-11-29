@@ -20,6 +20,9 @@ namespace Shader::Maxwell {
 
 [[nodiscard]] bool IsCompareOpOrdered(FPCompareOp op);
 
+// (cradlekit) LOP3.LUT's truth table applied to three words (logic_operation_three_input.cpp)
+[[nodiscard]] IR::U32 ApplyLUT(IR::IREmitter& ir, const IR::U32& a, const IR::U32& b, const IR::U32& c, u64 ttbl);
+
 [[nodiscard]] IR::U1 FloatingPointCompare(IR::IREmitter& ir, const IR::F16F32F64& operand_1,
                                           const IR::F16F32F64& operand_2, FPCompareOp compare_op,
                                           IR::FpControl control = {});

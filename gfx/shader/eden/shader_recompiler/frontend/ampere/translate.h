@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// (cradlekit) The native Ampere front end: an NVN 2 program's SM86 code straight into Eden's IR, no Maxwell lowering.
+//
+//   Maxwell::Flow::CFG cfg{Maxwell::Flow::CFG::External{}, env, flow_blocks, exits_to_dispatcher};
+//   Ampere::BuildCFG(cfg, env, flow_blocks, start);
+//   IR::Program program{Ampere::TranslateProgram(inst_pool, block_pool, env, cfg, host_info)};
+//
+// The environment's ReadInstruction(address) gives the code's 64-bit words at byte addresses (an instruction is two),
+// start is the first instruction's address. Everything after the front end (the IR passes, the SPIR-V back end) is
+// Eden's, as for Maxwell programs.
+#pragma once
+
+#include "shader_recompiler/environment.h"
+#include "shader_recompiler/frontend/ampere/control_flow.h"
+#include "shader_recompiler/frontend/ir/basic_block.h"
+#include "shader_recompiler/frontend/ir/program.h"
+#include "shader_recompiler/frontend/maxwell/translate_program.h"
+
+namespace Shader::Ampere {
+
+// Set by the caller for the program it translates: the host has cooperative matrices (HMMA.16816.F16 in a compute
+// program becomes MatrixMulAddF16)
+inline thread_local bool cooperative_matrix = false;
+
+// The instructions of [location_begin, location_end) into block (Maxwell::BlockTranslator)
+void Translate(Environment& env, IR::Block* block, u32 location_begin, u32 location_end);
+
+[[nodiscard]] inline IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Block>& block_pool,
+                                                  Environment& env, Maxwell::Flow::CFG& cfg,
+                                                  const HostTranslateInfo& host_info) {
+    return Maxwell::TranslateProgram(inst_pool, block_pool, env, cfg, host_info, &Translate);
+}
+
+} // namespace Shader::Ampere

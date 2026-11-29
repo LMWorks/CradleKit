@@ -137,6 +137,33 @@ void IREmitter::SetPred(IR::Pred pred, const U1& value) {
     }
 }
 
+U32 IREmitter::GetUReg(IR::UReg reg) {
+    if (reg == IR::URZ) {
+        return Imm32(0);
+    }
+    return Inst<U32>(Opcode::GetUniformRegister, reg);
+}
+
+void IREmitter::SetUReg(IR::UReg reg, const U32& value) {
+    if (reg != IR::URZ) {
+        Inst(Opcode::SetUniformRegister, reg, value);
+    }
+}
+
+U1 IREmitter::GetUPred(IR::UPred pred, bool is_negated) {
+    if (pred == IR::UPT) {
+        return Imm1(!is_negated);
+    }
+    const U1 value{Inst<U1>(Opcode::GetUniformPred, pred)};
+    return is_negated ? Inst<U1>(Opcode::LogicalNot, value) : value;
+}
+
+void IREmitter::SetUPred(IR::UPred pred, const U1& value) {
+    if (pred != IR::UPT) {
+        Inst(Opcode::SetUniformPred, pred, value);
+    }
+}
+
 U1 IREmitter::GetGotoVariable(u32 id) {
     return Inst<U1>(Opcode::GetGotoVariable, id);
 }
@@ -281,8 +308,20 @@ static U1 GetFlowTest(IREmitter& ir, FlowTest flow_test) {
 }
 
 U1 IREmitter::Condition(IR::Condition cond) {
+    if (cond.HasSecond()) {   // (cradlekit) an Ampere guard and the branch's own predicate
+        const auto [p2, n2, u2]{cond.GetSecond()};
+        const U1 second{u2 ? GetUPred(static_cast<IR::UPred>(p2), n2) : GetPred(p2, n2)};
+        IR::Condition first{cond};
+        first = cond.IsUniform() ? IR::Condition::Uniform(cond.GetPred().first, cond.GetPred().second)
+                                 : IR::Condition(cond.GetFlowTest(), cond.GetPred().first, cond.GetPred().second);
+        return LogicalAnd(Condition(first), second);
+    }
     const FlowTest flow_test{cond.GetFlowTest()};
     const auto [pred, is_negated]{cond.GetPred()};
+    if (cond.IsUniform()) {   // (cradlekit) an Ampere uniform predicate guard
+        const U1 value{GetUPred(static_cast<IR::UPred>(pred), is_negated)};
+        return flow_test == FlowTest::T ? value : LogicalAnd(value, GetFlowTest(*this, flow_test));
+    }
     if (flow_test == FlowTest::T) {
         return GetPred(pred, is_negated);
     }
@@ -724,6 +763,8 @@ Value IREmitter::Select(const U1& condition, const Value& true_value, const Valu
         return Inst(Opcode::SelectU32, condition, true_value, false_value);
     case Type::U64:
         return Inst(Opcode::SelectU64, condition, true_value, false_value);
+    case Type::F16:   // (cradlekit: the opcode was there)
+        return Inst(Opcode::SelectF16, condition, true_value, false_value);
     case Type::F32:
         return Inst(Opcode::SelectF32, condition, true_value, false_value);
     case Type::F64:
@@ -1197,6 +1238,10 @@ U32U64 IREmitter::ISub(const U32U64& a, const U32U64& b) {
 
 U32 IREmitter::IMul(const U32& a, const U32& b) {
     return Inst<U32>(Opcode::IMul32, a, b);
+}
+
+U64 IREmitter::IMul(const U64& a, const U64& b) {
+    return Inst<U64>(Opcode::IMul64, a, b);
 }
 
 U32 IREmitter::IDiv(const U32& a, const U32& b, bool is_signed) {

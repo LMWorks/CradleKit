@@ -39,6 +39,8 @@ enum class Type {
     F64x2 = 1 << 22,
     F64x3 = 1 << 23,
     F64x4 = 1 << 24,
+    UReg = 1 << 25,   // (cradlekit) an Ampere uniform register (frontend/ir/ureg.h)
+    UPred = 1 << 26,  // (cradlekit) an Ampere uniform predicate
 };
 DECLARE_ENUM_FLAG_OPERATORS(Type)
 

@@ -178,6 +178,23 @@ void EmitSetRegister(EmitContext&) {
     throw LogicError("Unreachable instruction");
 }
 
+// (cradlekit) the uniform datapath's variables, which the SSA rewrite removes
+void EmitGetUniformRegister(EmitContext&) {
+    throw LogicError("Unreachable instruction");
+}
+
+void EmitSetUniformRegister(EmitContext&) {
+    throw LogicError("Unreachable instruction");
+}
+
+void EmitGetUniformPred(EmitContext&) {
+    throw LogicError("Unreachable instruction");
+}
+
+void EmitSetUniformPred(EmitContext&) {
+    throw LogicError("Unreachable instruction");
+}
+
 void EmitGetPred(EmitContext&) {
     throw LogicError("Unreachable instruction");
 }

@@ -102,6 +102,8 @@ public:
     /// (from Fritchii) A Switch 2 native program lowered to Maxwell instructions. Its storage buffer pointers are
     /// raw 8-byte arguments in constant buffers, without the NVN descriptor layout.
     [[nodiscard]] virtual bool IsNativeProgram() const { return false; }
+    // (cradlekit) the bytes of c1, the program's own constants (the native Ampere front end bounds its jump tables)
+    [[nodiscard]] virtual u32 ConstantBuffer1Size() const { return 0x10000; }
 
     /// (from Fritchii) Native programs: whether the 8-byte constant at (index, offset) is a mapped GPU address.
     /// Native argument tables mix pointers with scalars (sizes, strides).

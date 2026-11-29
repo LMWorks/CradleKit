@@ -50,6 +50,11 @@ public:
 
     [[nodiscard]] U1 GetPred(IR::Pred pred, bool is_negated = false);
     void SetPred(IR::Pred pred, const U1& value);
+    // (cradlekit) Ampere uniform registers and predicates (frontend/ir/ureg.h): URZ reads 0, UPT true; writes to them vanish
+    [[nodiscard]] U32 GetUReg(IR::UReg reg);
+    void SetUReg(IR::UReg reg, const U32& value);
+    [[nodiscard]] U1 GetUPred(IR::UPred pred, bool is_negated = false);
+    void SetUPred(IR::UPred pred, const U1& value);
 
     [[nodiscard]] U1 GetGotoVariable(u32 id);
     void SetGotoVariable(u32 id, const U1& value);
@@ -226,6 +231,7 @@ public:
     [[nodiscard]] U32U64 IAdd(const U32U64& a, const U32U64& b);
     [[nodiscard]] U32U64 ISub(const U32U64& a, const U32U64& b);
     [[nodiscard]] U32 IMul(const U32& a, const U32& b);
+    [[nodiscard]] U64 IMul(const U64& a, const U64& b);   // (cradlekit: Ampere's IMAD.WIDE / .HI)
     [[nodiscard]] U32 IDiv(const U32& a, const U32& b, bool is_signed = false);
     [[nodiscard]] U32U64 INeg(const U32U64& value);
     [[nodiscard]] U32U64 IAbs(const U32U64& value);

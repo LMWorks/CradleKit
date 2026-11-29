@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// (cradlekit) Ampere single-precision arithmetic, comparisons and special functions.
+// Encodings: nxnative's Ryujinx InstEmitAmpereAlu.cs (AFadd, AFmul, AFfma, AFmnmx, AFset, AFsetp, AFsel, AMufu,
+// AFrnd, AFswzadd; MIT), Mesa NAK sm70_encode.rs (MIT), Grapnel's lowering (lower_to_maxwell.h: the FSWZADD lane
+// codes, MUFU's turns, FMNMX.NAN). Semantics: Eden's Maxwell FADD / FMUL / FFMA / FMNMX / FSET / FSETP / MUFU /
+// FRND / FSWZADD (frontend/maxwell/translate/impl), whose rounding and denormal controls the IR carries.
+#include <array>
+#include <limits>
+
+#include "shader_recompiler/frontend/ampere/translate/visitor.h"
+
+namespace Shader::Ampere {
+namespace {
+
+// Rounding at 78-79: RN, RM, RP, RZ
+IR::FpRounding Rounding(u32 bits) {
+    static constexpr std::array table{IR::FpRounding::RN, IR::FpRounding::RM, IR::FpRounding::RP, IR::FpRounding::RZ};
+    return table[bits & 3];
+}
+
+// A directed rounding (bits 78-79: 1 RM, 2 RP, 3 RZ) of r, the round-to-nearest result, from the sign of the exact
+// residual err (value - r): Vulkan's arithmetic rounds to nearest only, so the result is stepped to its neighbour where
+// the rounding asks for the other side (the error-free transformations TwoSum and FMA give err). Infinities and NaN
+// stay as they are
+IR::F32 DirectedRound(IR::IREmitter& ir, u32 rnd, const IR::F32& r, const IR::F32& err) {
+    const IR::U32 bits{ir.BitCast<IR::U32>(r)};
+    const IR::F32 zero{ir.Imm32(0.0f)};
+    const IR::U1 negative{ir.ILessThan(bits, ir.Imm32(0u), true)};
+    const IR::U1 is_zero{ir.FPEqual(r, zero)};
+    // one step toward +inf / -inf
+    const IR::U32 up{ir.Select(is_zero, ir.Imm32(1u), ir.Select(negative, ir.ISub(bits, ir.Imm32(1u)), ir.IAdd(bits, ir.Imm32(1u))))};
+    const IR::U32 down{ir.Select(is_zero, ir.Imm32(0x80000001u), ir.Select(negative, ir.IAdd(bits, ir.Imm32(1u)), ir.ISub(bits, ir.Imm32(1u))))};
+    const IR::U1 below{ir.FPLessThan(err, zero)}, above{ir.FPGreaterThan(err, zero)};
+    IR::U32 out{bits};
+    switch (rnd) {
+    case 1: out = IR::U32{ir.Select(below, down, bits)}; break;
+    case 2: out = IR::U32{ir.Select(above, up, bits)}; break;
+    default: {
+        const IR::U1 positive{ir.FPGreaterThan(r, zero)}, minus{ir.FPLessThan(r, zero)};
+        out = IR::U32{ir.Select(ir.LogicalAnd(positive, below), down, ir.Select(ir.LogicalAnd(minus, above), up, bits))};
+        break;
+    }
+    }
+    const IR::U1 finite{ir.FPLessThan(ir.FPAbs(r), ir.Imm32(std::numeric_limits<f32>::infinity()))};
+    return ir.BitCast<IR::F32>(IR::U32{ir.Select(finite, out, bits)});
+}
+
+// The exact error of a + b = s (TwoSum)
+IR::F32 SumError(IR::IREmitter& ir, const IR::F32& a, const IR::F32& b, const IR::F32& s) {
+    const IR::FpControl exact{.no_contraction = true};
+    const IR::F32 bb{ir.FPAdd(s, ir.FPNeg(a), exact)};
+    const IR::F32 ea{ir.FPAdd(a, ir.FPNeg(ir.FPAdd(s, ir.FPNeg(bb), exact)), exact)};
+    const IR::F32 eb{ir.FPAdd(b, ir.FPNeg(bb), exact)};
+    return ir.FPAdd(ea, eb, exact);
+}
+
+// .FTZ of an operation the IR's denormal control does not reach (min / max): a subnormal reads as a zero of its sign
+IR::F32 Flush(IR::IREmitter& ir, const IR::F32& v) {
+    const IR::U32 bits{ir.BitCast<IR::U32>(v)};
+    const IR::U1 sub{ir.LogicalAnd(ir.IEqual(ir.BitwiseAnd(bits, ir.Imm32(0x7f800000u)), ir.Imm32(0u)),
+                                   ir.INotEqual(ir.BitwiseAnd(bits, ir.Imm32(0x007fffffu)), ir.Imm32(0u)))};
+    return ir.BitCast<IR::F32>(IR::U32{ir.Select(sub, ir.BitwiseAnd(bits, ir.Imm32(0x80000000u)), bits)});
+}
+
+} // Anonymous namespace
+
+void Visitor::FloatAdd() {
+    const auto [a, b]{Second(false)};
+    const IR::FpControl control{
+        .no_contraction = true,
+        .rounding = Rounding(x.Bits(78, 2)),
+        .fmz_mode = x.Bit(80) ? IR::FmzMode::FTZ : IR::FmzMode::None,
+    };
+    const IR::F32 fa{GetF(a)}, fb{GetF(b)};
+    IR::F32 value{ir.FPAdd(fa, fb, control)};
+    if (const u32 rnd{x.Bits(78, 2)}; rnd != 0) {
+        value = DirectedRound(ir, rnd, value, SumError(ir, fa, fb, value));
+    }
+    if (x.Bit(77)) {
+        value = ir.FPSaturate(value);
+    }
+    SetRF(x.Rd(), value);
+}
+
+void Visitor::FloatMul() {
+    const auto [a, b]{Second(false)};
+    IR::F32 op_a{GetF(a)};
+    const IR::F32 op_b{GetF(b)};
+    // Bits 84-86: the product times 2^(v - 4) (4: no scale)
+    const u32 scale{x.Bits(84, 3)};
+    if (scale == 0) {
+        Fail("FMUL scale 0");
+    }
+    if (scale != 4) {
+        op_a = ir.FPMul(op_a, ir.Imm32(scale > 4 ? static_cast<f32>(1u << (scale - 4)) : 1.0f / static_cast<f32>(1u << (4 - scale))));
+    }
+    const bool fmz{x.Bit(76)}, sat{x.Bit(77)};
+    const IR::FpControl control{
+        .no_contraction = true,
+        .rounding = Rounding(x.Bits(78, 2)),
+        .fmz_mode = fmz || x.Bit(80) ? IR::FmzMode::FTZ : IR::FmzMode::None,
+    };
+    IR::F32 value{ir.FPMul(op_a, op_b, control)};
+    if (const u32 rnd{x.Bits(78, 2)}; rnd != 0) {   // (the product's exact error by an FMA)
+        value = DirectedRound(ir, rnd, value, ir.FPFma(op_a, op_b, ir.FPNeg(value), IR::FpControl{.no_contraction = true}));
+    }
+    if (fmz && !sat) {   // (.FMZ: anything times zero is zero, NaN and infinity too; SAT does it by itself)
+        const IR::F32 zero{ir.Imm32(0.0f)};
+        value = IR::F32{ir.Select(ir.LogicalOr(ir.FPEqual(op_a, zero), ir.FPEqual(op_b, zero)), zero, value)};
+    }
+    if (sat) {
+        value = ir.FPSaturate(value);
+    }
+    SetRF(x.Rd(), value);
+}
+
+void Visitor::FloatFma() {
+    const Srcs s{AluSrcs(false)};
+    const IR::F32 op_a{GetF(s.a)}, op_b{GetF(s.b)}, op_c{GetF(s.c)};
+    const bool fmz{x.Bit(76)}, sat{x.Bit(77)};
+    const IR::FpControl control{
+        .no_contraction = true,
+        .rounding = Rounding(x.Bits(78, 2)),
+        .fmz_mode = fmz || x.Bit(80) ? IR::FmzMode::FTZ : IR::FmzMode::None,
+    };
+    IR::F32 value{ir.FPFma(op_a, op_b, op_c, control)};
+    if (const u32 rnd{x.Bits(78, 2)}; rnd != 0) {
+        // (the residual: the product's exact error, plus that of the rounded product and c's sum, plus its distance
+        // from the result; exact in sign wherever the result is not exact)
+        const IR::FpControl exact{.no_contraction = true};
+        const IR::F32 p{ir.FPMul(op_a, op_b, exact)};
+        const IR::F32 pe{ir.FPFma(op_a, op_b, ir.FPNeg(p), exact)};
+        const IR::F32 s{ir.FPAdd(p, op_c, exact)};
+        const IR::F32 err{ir.FPAdd(ir.FPAdd(ir.FPAdd(s, ir.FPNeg(value), exact), SumError(ir, p, op_c, s), exact), pe, exact)};
+        value = DirectedRound(ir, rnd, value, err);
+    }
+    if (fmz && !sat) {
+        const IR::F32 zero{ir.Imm32(0.0f)};
+        value = IR::F32{ir.Select(ir.LogicalOr(ir.FPEqual(op_a, zero), ir.FPEqual(op_b, zero)), op_c, value)};
+    }
+    if (sat) {
+        value = ir.FPSaturate(value);
+    }
+    SetRF(x.Rd(), value);
+}
+
+void Visitor::FloatMinMax() {
+    const auto [a, b]{Second(false)};
+    IR::F32 op_a{GetF(a)}, op_b{GetF(b)};
+    if (x.Bit(80)) {
+        op_a = Flush(ir, op_a);
+        op_b = Flush(ir, op_b);
+    }
+    const IR::FpControl control{
+        .no_contraction = false,
+        .rounding = IR::FpRounding::DontCare,
+        .fmz_mode = x.Bit(80) ? IR::FmzMode::FTZ : IR::FmzMode::None,
+    };
+    // The predicate (87-90) picks the minimum where it holds
+    IR::F32 value{ir.Select(PredAt(87, 90), ir.FPMin(op_a, op_b, control), ir.FPMax(op_a, op_b, control))};
+    if (x.Bit(81)) {   // .NAN: an unordered pair gives the canonical NaN
+        value = IR::F32{ir.Select(ir.FPUnordered(op_a, op_b), ir.BitCast<IR::F32>(ir.Imm32(0x7fffffffu)), value)};
+    }
+    SetRF(x.Rd(), value);
+}
+
+// FSET Rd, a, b (1.0 where (a cmp b) bop P holds, else 0) and FSETP Pd0, Pd1, a, b, P: the comparison at 76-79,
+// .FTZ at 80, the combination at 74-75 with P at 87-90
+void Visitor::FloatSet(bool to_predicate) {
+    const bool uniform_b{x.Form() == 6 || x.Form() == 7};
+    static_cast<void>(uniform_b);
+    const auto [a, b]{Second(false)};
+    const IR::FpControl control{
+        .no_contraction = false,
+        .rounding = IR::FpRounding::DontCare,
+        .fmz_mode = x.Bit(80) ? IR::FmzMode::FTZ : IR::FmzMode::None,
+    };
+    const IR::U1 cmp{FloatCompare(ir, GetF(a), GetF(b), x.Bits(76, 4), control)};
+    const IR::U1 p{PredAt(87, 90)};
+    const u32 bop{x.Bits(74, 2)};
+    if (to_predicate) {
+        const IR::U1 r0{PredCombine(ir, cmp, p, bop)};
+        const IR::U1 r1{PredCombine(ir, ir.LogicalNot(cmp), p, bop)};
+        SetPredPair(r0, r1, false);
+        return;
+    }
+    const IR::U1 r{PredCombine(ir, cmp, p, bop)};
+    SetR(x.Rd(), IR::U32{ir.Select(r, ir.Imm32(0x3f800000u), ir.Imm32(0u))});
+}
+
+void Visitor::FloatSelect() {
+    const auto [a, b]{Second(false)};
+    SetRF(x.Rd(), IR::F32{ir.Select(PredAt(87, 90), GetF(a), GetF(b))});
+}
+
+void Visitor::Mufu() {
+    const u32 operation{x.Bits(74, 6)};
+    const Src s{One(false)};
+    IR::F32 value;
+    if (x.Bit(73)) {   // .F16: one half of the source (bits 60-61, odd: the high one); the result in the low half
+        if (x.Form() == 4) {
+            Fail("MUFU.F16 of an immediate");
+        }
+        const IR::Value halves{ir.UnpackHalf2x16(Get(s))};
+        value = ir.FPAbsNeg(IR::F32{ir.CompositeExtract(halves, (x.Bits(60, 2) & 1) ? 1 : 0)}, s.abs, s.neg);
+    } else {
+        value = GetF(s);
+    }
+    // SIN / COS take the angle in turns (the compiler multiplies by 1 / 2pi first) and use its fraction only: t - rint(t)
+    // is exact and keeps a large angle's fraction (Ryujinx's ATurnsToRadians); the IR's are in radians
+    const auto radians = [&](const IR::F32& turns) {
+        const IR::F32 fraction{ir.FPAdd(turns, ir.FPNeg(IR::F32{ir.FPRoundEven(turns)}))};
+        return ir.FPMul(fraction, ir.Imm32(6.2831853071795864769f));
+    };
+    switch (operation) {
+    case 0: value = ir.FPCos(radians(value)); break;
+    case 1: value = ir.FPSin(radians(value)); break;
+    case 2: value = ir.FPExp2(value); break;
+    case 3: value = ir.FPLog2(value); break;
+    case 4: value = IR::F32{ir.FPRecip(value)}; break;
+    case 5: value = IR::F32{ir.FPRecipSqrt(value)}; break;
+    case 8: value = ir.FPSqrt(value); break;
+    case 6:
+    case 7: {   // RCP64H / RSQ64H: the high word of the double result of the double {value:0}
+        if (x.Bit(73)) {
+            Fail("MUFU.F16 RCP64H / RSQ64H");
+        }
+        const IR::F64 d{ir.PackDouble2x32(ir.CompositeConstruct(ir.Imm32(0u), ir.BitCast<IR::U32>(value)))};
+        const IR::F64 r{operation == 6 ? IR::F64{ir.FPRecip(d)} : IR::F64{ir.FPRecipSqrt(d)}};
+        SetR(x.Rd(), IR::U32{ir.CompositeExtract(ir.UnpackDouble2x32(r), 1)});
+        return;
+    }
+    default:
+        Fail("MUFU operation");
+    }
+    if (x.Bit(73)) {
+        SetR(x.Rd(), ir.PackHalf2x16(ir.CompositeConstruct(value, ir.Imm32(0.0f))));
+        return;
+    }
+    SetRF(x.Rd(), value);
+}
+
+// FRND: to an integral value (78-79: nearest even, floor, ceiling, truncation); sizes at 75-76 (result) and 84-85
+// (source), 2 for F32, 1 for F16 (the half 60-61 selects, the result in the low half)
+void Visitor::Frnd() {
+    const u32 size{x.Bits(84, 2)};
+    if ((size != 1 && size != 2) || x.Bits(75, 2) != size) {
+        Fail("FRND size");
+    }
+    const Src s{One(false)};
+    IR::F32 value;
+    if (size == 1) {
+        const IR::Value halves{ir.UnpackHalf2x16(Get(s))};
+        value = ir.FPAbsNeg(IR::F32{ir.CompositeExtract(halves, (x.Bits(60, 2) & 1) ? 1 : 0)}, s.abs, s.neg);
+    } else {
+        value = GetF(s);
+    }
+    const IR::FpControl control{
+        .no_contraction = true,
+        .rounding = IR::FpRounding::DontCare,
+        .fmz_mode = x.Bit(80) ? IR::FmzMode::FTZ : IR::FmzMode::None,
+    };
+    switch (x.Bits(78, 2)) {
+    case 0: value = IR::F32{ir.FPRoundEven(value, control)}; break;
+    case 1: value = IR::F32{ir.FPFloor(value, control)}; break;
+    case 2: value = IR::F32{ir.FPCeil(value, control)}; break;
+    default: value = IR::F32{ir.FPTrunc(value, control)}; break;
+    }
+    if (size == 1) {
+        SetR(x.Rd(), ir.PackHalf2x16(ir.CompositeConstruct(value, ir.Imm32(0.0f))));
+        return;
+    }
+    SetRF(x.Rd(), value);
+}
+
+// FSWZADD Rd, a, b (64), swizzle (32-39): per quad lane 0 a + b, 1 a - b, 2 b - a, 3 b (nvdisasm's PP, PN, NP, ZP);
+// Eden's FSwizzleAdd has Maxwell's codes, where 1 and 2 are the other way round (Grapnel's lowering)
+void Visitor::Fswzadd() {
+    const u32 swizzle{x.Bits(32, 8)};
+    const u32 maxwell{((swizzle & 0x55) << 1) | ((swizzle & 0xaa) >> 1)};
+    const IR::FpControl control{
+        .no_contraction = false,
+        .rounding = IR::FpRounding::DontCare,
+        .fmz_mode = x.Bit(80) ? IR::FmzMode::FTZ : IR::FmzMode::None,
+    };
+    SetRF(x.Rd(), ir.FSwizzleAdd(RF(x.Ra()), RF(x.Rc()), ir.Imm32(maxwell), control));
+}
+
+} // namespace Shader::Ampere

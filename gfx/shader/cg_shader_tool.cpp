@@ -35,6 +35,7 @@
 
 #if !defined(_WIN32)
 #include <dirent.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #else
@@ -365,6 +366,8 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
             Stage& s = stages[work[w]];
             CgShaderCode c{s.control, s.code, s.code_size, s.control_size};
             CgShaderResult* r = nullptr;
+            static const bool trace = getenv("CG_SHADER_TOOL_TRACE") != nullptr;   // (each stage's index as it starts)
+            if (trace) fprintf(stderr, "x_shader_tool: start %zu\n", w);
             s.status = cg_shader_translate(&c, &s.info, nullptr, 0, &r);
             s.reason = cg_shader_reason(r);
             s.ns = cg_shader_time_ns(r);
@@ -388,9 +391,24 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
             if (d % 2000 == 0) fprintf(stderr, "x_shader_tool: %zu / %zu\n", d, work.size());
         }
     };
+    // (the translation recurses as deep as a program's calls nest and its control flow is structured: Eden's goto
+    // elimination; 32 MiB stacks, as a runtime's translating threads have, where the default thread's 512 KiB overflowed
+    // on Orbitals' deepest programs)
+#if !defined(_WIN32)
+    std::vector<pthread_t> pool(jobs);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, size_t{32} << 20);
+    for (unsigned i = 0; i < jobs; i++)
+        pthread_create(&pool[i], &attr, [](void* f) -> void* { (*static_cast<decltype(&worker)>(f))(); return nullptr; },
+                       const_cast<void*>(static_cast<const void*>(&worker)));
+    for (auto& t : pool) pthread_join(t, nullptr);
+    pthread_attr_destroy(&attr);
+#else
     std::vector<std::thread> pool;
     for (unsigned i = 0; i < jobs; i++) pool.emplace_back(worker);
     for (auto& t : pool) t.join();
+#endif
     const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!out_dir.empty() && !keep) remove(out_dir.c_str());
 

@@ -218,6 +218,15 @@ CFG::CFG(Environment& env_, ObjectPool<Block>& block_pool_, Location start_addre
     }
 }
 
+CFG::CFG(External, Environment& env_, ObjectPool<Block>& block_pool_, bool exits_to_dispatcher_)
+    : env{env_}, block_pool{block_pool_}, exits_to_dispatcher{exits_to_dispatcher_} {
+    if (exits_to_dispatcher) {
+        dispatch_block = block_pool.Create(Block{});
+        dispatch_block->end_class = EndClass::Exit;
+        dispatch_block->cond = IR::Condition(true);
+    }
+}
+
 void CFG::AnalyzeLabel(FunctionId function_id, Label& label) {
     if (InspectVisitedBlocks(function_id, label)) {
         // Label address has been visited

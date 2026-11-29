@@ -26,6 +26,7 @@
 #include "shader_recompiler/frontend/ir/pred.h"
 #include "shader_recompiler/frontend/ir/reg.h"
 #include "shader_recompiler/frontend/ir/type.h"
+#include "shader_recompiler/frontend/ir/ureg.h"
 
 namespace Shader::IR {
 
@@ -40,6 +41,8 @@ public:
     explicit Value(IR::Inst* value) noexcept;
     explicit Value(IR::Reg value) noexcept;
     explicit Value(IR::Pred value) noexcept;
+    explicit Value(IR::UReg value) noexcept;    // (cradlekit)
+    explicit Value(IR::UPred value) noexcept;   // (cradlekit)
     explicit Value(IR::Attribute value) noexcept;
     explicit Value(IR::Patch value) noexcept;
     explicit Value(bool value) noexcept;
@@ -62,6 +65,8 @@ public:
     [[nodiscard]] IR::Value Resolve() const;
     [[nodiscard]] IR::Reg Reg() const;
     [[nodiscard]] IR::Pred Pred() const;
+    [[nodiscard]] IR::UReg UReg() const;
+    [[nodiscard]] IR::UPred UPred() const;
     [[nodiscard]] IR::Attribute Attribute() const;
     [[nodiscard]] IR::Patch Patch() const;
     [[nodiscard]] bool U1() const;
@@ -81,6 +86,8 @@ private:
         IR::Inst* inst{};
         IR::Reg reg;
         IR::Pred pred;
+        IR::UReg ureg;
+        IR::UPred upred;
         IR::Attribute attribute;
         IR::Patch patch;
         bool imm_u1;
@@ -335,6 +342,16 @@ inline IR::Reg Value::Reg() const {
 inline IR::Pred Value::Pred() const {
     DEBUG_ASSERT(type == Type::Pred);
     return pred;
+}
+
+inline IR::UReg Value::UReg() const {
+    DEBUG_ASSERT(type == Type::UReg);
+    return ureg;
+}
+
+inline IR::UPred Value::UPred() const {
+    DEBUG_ASSERT(type == Type::UPred);
+    return upred;
 }
 
 inline IR::Attribute Value::Attribute() const {

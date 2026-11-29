@@ -23,6 +23,13 @@ public:
         Align();
     }
 
+    // (cradlekit) an offset as it is, with no scheduling word skipped: Ampere's 16-byte instructions (frontend/ampere)
+    static constexpr Location Raw(u32 raw_offset) noexcept {
+        Location location;
+        location.offset = raw_offset;
+        return location;
+    }
+
     constexpr Location Virtual() const noexcept {
         Location virtual_location;
         virtual_location.offset = offset - VIRTUAL_BIAS;

@@ -763,7 +763,12 @@ void EmitContext::DefineSharedMemory(const IR::Program& program) {
         std::tie(shared_memory_u32x4, shared_u32x4, std::ignore) = make(U32[4], 16);
         return;
     }
-    const u32 num_elements{Common::DivCeil(program.shared_memory_size, 4U)};
+    u32 num_elements{Common::DivCeil(program.shared_memory_size, 4U)};
+    // (cradlekit) sirit gives equal array types one id: a length the push constants' or a constant buffer's arrays have
+    // would give the workgroup array their ArrayStride, an explicit layout Vulkan forbids there. One word more
+    if (num_elements == 2 || num_elements == 4 || num_elements == NUM_IMAGE_SCALING_WORDS || num_elements == 0x4000) {
+        ++num_elements;
+    }
     const Id type{TypeArray(U32[1], Const(num_elements))};
     shared_memory_u32_type = TypePointer(spv::StorageClass::Workgroup, type);
 

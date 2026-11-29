@@ -1036,6 +1036,15 @@ void CollectShaderInfoPass(Environment& env, IR::Program& program) {
             Visit(info, inst);
         }
     }
+    // (cradlekit) the capabilities the descriptors need, whatever instructions use them: a descriptor's type can be the
+    // texture pass's answer rather than the instruction's (a 1D sample, a buffer image read or atomic)
+    for (const auto& desc : info.texture_descriptors) {
+        info.uses_sampled_1d |= desc.type == TextureType::Color1D || desc.type == TextureType::ColorArray1D;
+    }
+    for (const auto& desc : info.image_descriptors) {
+        info.uses_image_1d |= desc.type == TextureType::Color1D || desc.type == TextureType::ColorArray1D;
+    }
+    info.uses_image_buffers |= !info.image_buffer_descriptors.empty();
     GatherInfoFromHeader(env, info);
 }
 

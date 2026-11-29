@@ -22,6 +22,8 @@ struct CgCore {
     uint64_t fence = 0, fence_cpu = 0;   // the last submitted; without a device every batch is done at once
     CgCoreFrameStats frame, last, total;
     uint64_t frame_t0 = 0;
+    // present to present on the host, over the counter line's window: the frame time a player sees, and its hitches
+    uint64_t present_ns = 0, gap_sum = 0, gap_max = 0, gap_n = 0, gap_long = 0, run_long = 0;
     char name[128] = "";
     // scratch memory for versions (pass.cpp): SCRATCH_SLOTS windows taken in turn, one a batch, each free again
     // when the batch that used it is done
@@ -217,6 +219,13 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
     if (c->be && img) c->be->present(c->be->self, img, crop);
     CgCoreFrameStats &f = c->frame;
     f.frames = 1;
+    uint64_t now = plat_now_ns();
+    if (c->present_ns) {
+        uint64_t gap = now - c->present_ns;
+        c->gap_sum += gap, c->gap_n++, c->gap_max = gap > c->gap_max ? gap : c->gap_max;
+        if (gap > 25000000) c->gap_long++, c->run_long++;   // a frame over 25 ms: a missed 60 Hz refresh at least
+    }
+    c->present_ns = now;
     programs_counts(c->progs, &f.pipelines_ready, &f.pipelines_pending, &f.shaders_failed);
     c->last = f;
     uint64_t ready = f.pipelines_ready, pending = f.pipelines_pending, failed = f.shaders_failed;
@@ -230,7 +239,8 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
                  "transfers (%llu hoisted), splits %llu dep %llu other, %llu feedback draws, clears %llu as load %llu "
                  "in pass, versions %llu (%llu draws, %llu grown, %llu back, %.2f MiB, %llu refused: scratch full), %llu draws bounded by their indices, attachments %.2f MiB loaded %.2f MiB stored, barriers %llu (%llu left out), GPU %.3f ms, uploads %.2f MiB (%llu pages, %llu textures "
                  "%.2f MiB, %llu ASTC levels transcoded: %llu as BC, %llu from the cache, %.2f ms), pipelines: %llu draws waited, "
-                 "%.2f ms getting them, programs %llu ready %llu pending %llu failed, %llu submits",
+                 "%.2f ms getting them, programs %llu ready %llu pending %llu failed, %llu submits; presents %.2f ms apart on "
+                 "average, %.2f ms the longest, %llu over 25 ms (%llu in the run)",
                  (unsigned long long)c->total.frames, (unsigned long long)l.passes, (unsigned long long)l.draws,
                  (unsigned long long)l.draws_skipped, (unsigned long long)l.target_binds,
                  (unsigned long long)l.target_merges, (unsigned long long)l.transfers, (unsigned long long)l.hoisted,
@@ -245,7 +255,10 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
                  l.texture_upload_bytes / 1048576.0, (unsigned long long)l.astc_uploads, (unsigned long long)l.astc_bc_uploads,
                  (unsigned long long)l.astc_cache_hits, l.astc_upload_ns / 1e6, (unsigned long long)l.pipeline_waits,
                  l.pipeline_wait_ns / 1e6, (unsigned long long)ready, (unsigned long long)pending,
-                 (unsigned long long)failed, (unsigned long long)l.submits);
+                 (unsigned long long)failed, (unsigned long long)l.submits,
+                 c->gap_n ? c->gap_sum / 1e6 / (double)c->gap_n : 0.0, c->gap_max / 1e6, (unsigned long long)c->gap_long,
+                 (unsigned long long)c->run_long);
+        c->gap_sum = c->gap_max = c->gap_n = c->gap_long = 0;
     }
     memset(&c->frame, 0, sizeof c->frame);
 }

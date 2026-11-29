@@ -210,7 +210,8 @@ submitting thread:
 
 Diagnosis: `CORE_DUMP_FRAME=<n>` with `CORE_DUMP_DIR` (hos) logs every draw of frame n with its state and bindings,
 the schedule, why each pass after a dependency split began (the work and the bytes that met the pass), and leaves the
-colour attachments; `CG_VK_SNAP_DIR` adds each pass's first attachment as that pass left
+colour attachments; the counter line also gives the host's present-to-present times over its window (average,
+longest, frames over 25 ms, and those in the run); `CG_VK_SNAP_DIR` adds each pass's first attachment as that pass left
 it; `CG_VK_DUMP_SPV=<dir>` keeps every stage's SPIR-V as the device gets it.
 
 Raging Loop, 2026-11-29 (rea-msi, RTX 4060 Laptop): the KEMCO and PQube publisher logos and the "Made with Unity"

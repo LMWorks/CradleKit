@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The graphics core's Vulkan back end without a game and without shaders: clears as load actions read back, buffer
+// updates, copies and fills in command order, and versions (gfx/core/pass.cpp) on the GPU: the scratch pool, the copies
+// that make and write back versions, and the real bytes after the pass, the same with versions on and off.
+// Runs on any Vulkan 1.3 device with VK_EXT_shader_object and VK_KHR_push_descriptor (on the Mac: lavapipe with
+// VK_DRIVER_FILES=/opt/homebrew/share/vulkan/icd.d/lvp_icd.aarch64.json); without one it skips.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "t.h"
+#include "cradlegfx/core.h"
+#include "cradleio/cio_window.h"
+
+// The gfx tests are not linked with io/ (tools/build.py): the core draws offscreen here (CgCoreConfig.window 0), and
+// these weak stand-ins for io/window satisfy the link; when io/ is linked its own definitions win.
+extern "C" {
+__attribute__((weak)) int cio_window_init(const CioWindowConfig *cfg) { (void)cfg; return 0; }
+__attribute__((weak)) int cio_window_main_thread(void) { return 0; }
+__attribute__((weak)) int cio_window_vk_extensions(const char **out, int max) { (void)out, (void)max; return 0; }
+__attribute__((weak)) int cio_window_open(void) { return 0; }
+__attribute__((weak)) VkSurfaceKHR cio_window_surface(VkInstance i, VkPhysicalDevice p, uint32_t f) {
+    (void)i, (void)p, (void)f;
+    return VK_NULL_HANDLE;
+}
+__attribute__((weak)) void cio_window_size(int *w, int *h) { *w = 0, *h = 0; }
+__attribute__((weak)) void cio_window_mark_dirty(void) {}
+__attribute__((weak)) int cio_window_take_dirty(void) { return 0; }
+__attribute__((weak)) void cio_window_presented(void) {}
+}
+
+namespace {
+
+const uint64_t MEM_BYTES = 4 << 20, IMG_OFF = 1 << 20;
+uint8_t *mem;
+int dirty = 1;   // the test wrote guest memory since the core last asked
+
+uint64_t written(void *user, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) {
+    (void)user;
+    if (!dirty) return 0;
+    uint64_t n = 0;
+    for (uint64_t a = addr & ~4095ull; a < addr + size && n < max; a += 4096) pages[n++] = a;
+    dirty = 0;
+    return n;
+}
+void quiet(void *user, const char *line) { (void)user, (void)line; }
+
+uint64_t A(uint64_t off) { return (uint64_t)(uintptr_t)mem + off; }
+
+CgImage image() {
+    CgImage i;
+    memset(&i, 0, sizeof i);
+    i.addr = A(IMG_OFF), i.width = 64, i.height = 64, i.depth = 1, i.levels = 1, i.layers = 1;
+    i.format = 0x25, i.target = 1, i.linear = 1, i.stride = 256, i.size = 64 * 256, i.layer_size = i.size;   // RGBA8
+    return i;
+}
+CgView whole() {
+    CgView v;
+    memset(&v, 0, sizeof v);
+    v.target = 0xff;
+    return v;
+}
+
+struct Rec {
+    uint8_t buf[1 << 16] __attribute__((aligned(8)));
+    CgRecWriter w;
+    void start() { w = CgRecWriter{buf, sizeof buf, 0, 0}; }
+    template <class T> T *put(uint32_t op, size_t extra = 0) { return (T *)cg_rec_put(&w, op, sizeof(T) + extra); }
+};
+Rec r;
+
+void targets() {
+    CgRecTargets *t = r.put<CgRecTargets>(CG_REC_TARGETS);
+    CgImage i = image();
+    t->ncolor = 1, t->has_color[0] = 1, t->color[0] = i, t->color_view[0] = whole();
+}
+void update(uint64_t off, uint64_t n, uint8_t fill) {
+    CgRecUpdate *u = r.put<CgRecUpdate>(CG_REC_UPDATE, (n + 7) & ~7ull);
+    u->dst = A(off), u->size = n;
+    memset(u + 1, fill, n);
+}
+void draw() {
+    CgRecDraw *d = r.put<CgRecDraw>(CG_REC_DRAW);
+    d->prim = 4, d->count = 3, d->instances = 1;
+}
+
+CgCore *make(int no_version) {
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.no_version = no_version;
+    CgCoreHost h = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &h, &why);
+    if (c) cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    return c;
+}
+
+void submit(CgCore *c) {
+    cg_rec_end(&r.w);
+    const void *recs[1] = {r.buf};
+    size_t n[1] = {r.w.used};
+    cg_core_submit(c, recs, n, 1);
+    cg_core_finish(c);
+    cg_core_present(c, nullptr, nullptr);   // ends the frame: its counters
+}
+
+// a clear before any draw is the pass's load action; the picture reads back
+void clear_readback() {
+    CgCore *c = make(0);
+    r.start();
+    targets();
+    CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    k->slot = 0, k->mask = 0xf, k->c.f[0] = 1.0f, k->c.f[1] = 0.5f, k->c.f[2] = 0.0f, k->c.f[3] = 1.0f;
+    submit(c);
+    CgCoreFrameStats last;
+    cg_core_stats(c, &last, nullptr);
+    T_EQ_U64(last.passes, 1);
+    T_EQ_U64(last.clears_load, 1);
+    static uint8_t px[64 * 64 * 4];
+    CgImage i = image();
+    CgView v = whole();
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    T_CHECK(cg_core_read_image(c, &i, &v, &rg, px, 256, sizeof px));
+    T_EQ_U64(px[0], 255);
+    T_CHECK(px[1] == 127 || px[1] == 128);
+    T_EQ_U64(px[2], 0);
+    T_EQ_U64(px[4 * (64 * 64 - 1) + 3], 255);
+    cg_core_destroy(c);
+}
+
+// Updates read by draws (Unity's per-draw uniforms): one pass with versions, three without; the real bytes end the
+// same (the version written back after the pass). A copy and a fill land in command order. The draws have no program (skipped on the GPU); the builder takes
+// them as reading every bound uniform range.
+void transfers_versions(int no_version) {
+    memset(mem, 0x11, 4096);
+    dirty = 1;
+    CgCore *c = make(no_version);
+    r.start();
+    targets();
+    CgRecBuf *b = r.put<CgRecBuf>(CG_REC_UBO);
+    b->stage = CG_STAGE_FS, b->index = 0, b->r = CgRange{A(0), 256};
+    draw();
+    update(64, 32, 1);
+    draw();
+    update(64, 32, 2);
+    draw();
+    CgRecCopyBuf *cp = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+    cp->src = A(64), cp->dst = A(512), cp->size = 16;
+    CgRecFillBuf *f = r.put<CgRecFillBuf>(CG_REC_FILL_BUF);
+    f->dst = A(1024), f->size = 16, f->value = 0xabcdabcd;
+    submit(c);
+    CgCoreFrameStats last;
+    cg_core_stats(c, &last, nullptr);
+    T_EQ_U64(last.passes, no_version ? 3 : 1);
+    T_EQ_U64(last.versions, no_version ? 0 : 2);
+    T_EQ_U64(last.version_writebacks, no_version ? 0 : 1);
+    // what the GPU's copy of the pool holds: rows of the (linear RGBA8) image, copied from the buffer and read back
+    r.start();
+    CgRecCopyBufImage *bi = r.put<CgRecCopyBufImage>(CG_REC_COPY_B2I);
+    bi->buf = A(0), bi->row_stride = 256, bi->img = image(), bi->view = whole(), bi->r = CgRegion{0, 0, 0, 64, 5, 1};
+    submit(c);
+    static uint8_t px[64 * 64 * 4];
+    CgImage i = image();
+    CgView v = whole();
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    T_CHECK(cg_core_read_image(c, &i, &v, &rg, px, 256, sizeof px));
+    memcpy(mem, px, 4096);
+    T_EQ_U64(mem[0], 0x11);
+    T_EQ_U64(mem[63], 0x11);
+    T_EQ_U64(mem[64], 2);
+    T_EQ_U64(mem[95], 2);
+    T_EQ_U64(mem[96], 0x11);
+    T_EQ_U64(mem[512], 2);
+    T_EQ_U64(mem[527], 2);
+    uint32_t fv;
+    memcpy(&fv, mem + 1024, 4);
+    T_EQ_U64(fv, 0xabcdabcd);
+    cg_core_destroy(c);
+}
+
+}   // namespace
+
+int main(void) {
+    mem = (uint8_t *)aligned_alloc(65536, MEM_BYTES);
+    memset(mem, 0, MEM_BYTES);
+    CgCore *probe = make(0);
+    if (!probe) {
+        printf("t_core_vk: no Vulkan device for the core: skipped\n");
+        return 0;
+    }
+    printf("t_core_vk: on %s\n", cg_core_device_name(probe));
+    cg_core_destroy(probe);
+    clear_readback();
+    transfers_versions(0);
+    transfers_versions(1);
+    return T_DONE();
+}

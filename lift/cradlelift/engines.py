@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Engine rules: code fixes found by the engine's code itself, not by one build's offsets (CradleKit hos/engines/README.md,
-"Code rewrites in the lifter"). A patch table's `match` row (cradlelift/patches.py) names a rule; when the lift has the
+"""Engine rules: code fixes found by the engine's code itself, not by one build's offsets (CradleKit
+hos/engines/README.md, "Code rewrites in the lifter"). A patch table's `match` row (cradlelift/patches.py) names a rule; when the lift has the
 module and its function starts (gen.py discovery), the rule's functions are located and its cuts become ordinary
 `site` rows of the row's set, so the generator, `check` and patches.h treat them like any other site.
 
@@ -237,6 +237,6 @@ def describe(mod, starts, offsets):
         w = mod.words[(s - mod.lo) >> 2:(e - mod.lo) >> 2]
         out.append(f'[[rules.RULE.functions]]   # {mod.name}+{s - mod.base:#x}\nrole = ""\nsize = {e - s}\n'
                    f'fingerprints = ["{fingerprint(w, s)}"]\ncuts = [\n' +
-                   ''.join(f'    {{ offset = {a - s:#x}, original = "{mod.word(a):08x}", replacement = "", why = "" }},\n'
-                           for a in sites) + ']\n')
+                   ''.join(f'    {{ offset = {a - s:#x}, original = "{mod.word(a):08x}", replacement = "", '
+                           f'why = "" }},\n' for a in sites) + ']\n')
     return '\n'.join(out)

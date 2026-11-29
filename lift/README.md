@@ -82,14 +82,15 @@ new build's fingerprint.
 
 ## Layout parameters
 
-`[layout]`: `base` (the guest window), `module_offset` (first module from the window base), `align`, `limit`
-(the address the modules must end below), `packing` (`aligned`, or `eden`: rtld first and every module right after
-the previous one's page-aligned image, as Eden's loader places them; `rtld_args`, 0x9000 when the emulator passes
-program arguments, follows rtld; rtld is placed, not lifted, unless `modules` names it). Defaults are DKB's and Orbitals' current layout: base 0, modules from
-0x70_0000_0000 (448 GiB), 2 MiB aligned, below 2^39. `layout.SHARED` is the shared memory model's window
-[512 GiB, 1008 GiB) (CradleKit's default span 512 GiB, limit 0xFC_0000_0000) with the modules at 0x800_0000 inside
-it; no game uses it yet. Grapnel's Eden-hosted build is `module_offset = 0x8000_0000` plus the emulator's ASLR offset
-(`rng_seed << 12`) with `packing = "eden"` (`layout.EDEN`) and `options.mem_base` the emulator's fast-memory base. The runtimes' host-function window (`RT_HOSTFN_BASE`, 0x70_2000_0000 in both) must stay
+`[layout]`: `base` (the guest window), `module_offset` (first module from the window base), `align`, `limit` (the
+address the modules must end below), `packing` (`aligned`, or `eden`: rtld first and every module right after the
+previous one's page-aligned image, as Eden's loader places them; `rtld_args`, 0x9000 when the emulator passes program
+arguments, follows rtld; rtld is placed, not lifted, unless `modules` names it). Defaults are DKB's and Orbitals'
+current layout: base 0, modules from 0x70_0000_0000 (448 GiB), 2 MiB aligned, below 2^39. `layout.SHARED` is the
+shared memory model's window [512 GiB, 1008 GiB) (CradleKit's default span 512 GiB, limit 0xFC_0000_0000) with the
+modules at 0x800_0000 inside it; no game uses it yet. Grapnel's Eden-hosted build is `module_offset = 0x8000_0000`
+plus the emulator's ASLR offset (`rng_seed << 12`) with `packing = "eden"` (`layout.EDEN`) and `options.mem_base` the
+emulator's fast-memory base. The runtimes' host-function window (`RT_HOSTFN_BASE`, 0x70_2000_0000 in both) must stay
 outside the modules when the layout moves.
 
 ## Options

@@ -860,8 +860,8 @@ class Emitter:
         # set, stores the registers kept in locals into the Cpu, calls rt_poll and reloads them: a safepoint with exact
         # guest registers (a GC's stop, preemption) at the price of one load and a predicted branch per pass.
         # options.loop_poll_sync = false: Grapnel's form, the call alone (registers in locals stay out of the Cpu).
-        poll_text = (f'if (__builtin_expect(RT_POLL_PENDING(c), 0)) {{ {spill}rt_poll(c);{reload} }}' if opt.loop_poll_sync
-                     else 'if (__builtin_expect(RT_POLL_PENDING(c), 0)) rt_poll(c);')
+        poll_text = (f'if (__builtin_expect(RT_POLL_PENDING(c), 0)) {{ {spill}rt_poll(c);{reload} }}'
+                     if opt.loop_poll_sync else 'if (__builtin_expect(RT_POLL_PENDING(c), 0)) rt_poll(c);')
 
         k = None
         for i, ins in enumerate(insns):

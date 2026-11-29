@@ -165,7 +165,9 @@ void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
     int tm = svc_slow_on();
     uint64_t t0 = tm ? kern_now_ns() : 0;
     if (__builtin_expect(!kern_host_track || !c->thread, 1)) {
+        kern_act_svc(1, pc);   // a safe point while it runs: SetThreadActivity's reader may read the Cpu
         svc_body(c, imm, pc);
+        kern_act_svc(-1, pc);
         if (__atomic_load_n(&kern_sched_handoff, __ATOMIC_RELAXED)) kern_svc_return();
         if (tm) svc_slow_note(imm, pc, t0);
         return;
@@ -173,7 +175,9 @@ void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
     void *t = c->thread;   // kern_host_track: the SVC counted in the thread's host depth (hostfn.c hostfn_tracked)
     int *d = kern_host_depth(t);
     __atomic_store_n(d, *d + 1, __ATOMIC_RELAXED);
+    kern_act_svc(1, pc);
     svc_body(c, imm, pc);
+    kern_act_svc(-1, pc);
     int n = *d - 1;
     __atomic_store_n(d, n, __ATOMIC_RELAXED);
     if (!n && kern_preempt_pending(t)) kern_host_left(t);

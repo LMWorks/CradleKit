@@ -227,6 +227,8 @@ void kern_run_on_guest_main(void (*fn)(Cpu *c));           // start the guest ma
 int kern_core_away(void);                                  // give the virtual core up around a blocking host wait
 void kern_core_back(int *away);
 void kern_checkpoint(void);                                // preemption point, at every SVC and indirect call
+void kern_act_svc(int n, uint64_t pc);                     // rt_svc: +1 entering, -1 leaving an SVC (a safe point for
+                                                           // SetThreadActivity; leaving parks a paused thread)
 // SCHED_HANDOFF (kernel.c, "directed core hand-off"): rt_svc calls kern_svc_return after each SVC while it is
 // nonzero. Off unless set.
 extern int kern_sched_handoff;

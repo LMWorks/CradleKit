@@ -71,7 +71,8 @@ typedef struct Fiber Fiber;
 enum { CW_WORSE_GAME, CW_WORSE_HOST, CW_EQ, CW_BETTER, CW_NOCORE, CW_WAKE, CW_LOCK, CW_WORSE_WAKER, CW_N };
 
 struct RtThread {
-    int preempt;               // first member: rt_dispatch reads it (host.h kern_preempt_pending)
+    int preempt;               // first member: rt_dispatch reads it (host.h kern_preempt_pending); also set to send a
+                               // paused thread (act_pause) to its next checkpoint
     int host_depth;            // second member: host calls and SVCs in progress, while kern_host_track (host.h)
     uint32_t handle;
     uint64_t id;
@@ -82,6 +83,10 @@ struct RtThread {
     uint64_t mask;
     int started, exited, closed, cancel, is_main;
     PlatCond cv;
+    // SetThreadActivity (holding G): act_pause asks the thread to stop at its next safe point; act_safe counts the
+    // safe points it is in (an SVC, a park), where its Cpu holds every register (kern_act_park)
+    int act_pause, act_safe;
+    uint64_t act_pc;           // the guest pc of the SVC or call the thread is stopped at
     // current wait
     int wkind, woke;
     uint64_t waddr, wkey;
@@ -1925,9 +1930,127 @@ void rt_spin_gate(Cpu *c, uint64_t head) {
 
 // A pending preempt request, at an SVC or an indirect call. The core goes over only if a better thread still waits
 // for it, so core_put grants it to a waiter better than t; a stale request (that waiter got another core) is dropped.
+// ---- SetThreadActivity / GetThreadContext3: a thread paused by another (Boehm GC's stop-the-world in IL2CPP games)
+// The lifted code keeps registers in C locals and stores them into the Cpu only before calls, SVCs and exits, so
+// another thread can read a guest thread's registers only while it stands at such a point: inside an SVC, or at a
+// checkpoint (every indirect call). Pausing therefore takes effect at the next one: SetThreadActivity marks the thread
+// and returns, as on Horizon; the thread parks at its next checkpoint or at the end of the SVC it is in (giving its
+// core up), and GetThreadContext3 waits until the thread stands at a safe point before it reads the Cpu. A thread that
+// runs for a long time without a call or SVC delays the reader for that long (a pure compute loop); it is never read
+// from an arbitrary point (the asynchronous preemption's stop is not one: the registers are still in host locals).
+static PlatCond g_act_cv = PLAT_COND_INIT;   // a thread parked or left a safe point (holding G)
+static uint64_t g_act_parks, g_act_reads;
+
+// The calling thread enters (n = 1) or leaves (n = -1) an SVC. Leaving with a pause pending parks it first.
+static void act_park_locked(RtThread *t) {
+    int had = t->cur_core >= 0;
+    if (had) core_put(t);
+    g_act_parks++;
+    plat_cond_broadcast(&g_act_cv);
+    while (t->act_pause) plat_cond_wait(&t->cv, &G);
+    if (had) core_take(t);
+}
+
+void kern_act_svc(int n, uint64_t pc) {
+    RtThread *t = tcur;
+    if (!t) return;
+    if (n > 0) {
+        __atomic_add_fetch(&t->act_safe, 1, __ATOMIC_RELEASE);
+        t->act_pc = pc;
+        return;
+    }
+    if (__atomic_load_n(&t->act_pause, __ATOMIC_ACQUIRE)) {
+        lock();
+        if (t->act_pause) act_park_locked(t);
+        unlock();
+    }
+    lock();
+    t->act_safe--;
+    plat_cond_broadcast(&g_act_cv);
+    unlock();
+}
+
+static void act_park(RtThread *t) {
+    lock();
+    if (t->act_pause) {
+        t->act_safe++;
+        t->act_pc = t->cur ? t->cur->pc : 0;
+        act_park_locked(t);
+        t->act_safe--;
+    }
+    unlock();
+}
+
+// Horizon's ThreadContext (svc::ThreadContext, 0x320 bytes): x0-x28, fp, lr, sp, pc, pstate, the 32 vector registers,
+// fpcr, fpsr, tpidr.
+typedef struct {
+    uint64_t r[29], fp, lr, sp, pc;
+    uint32_t pstate, pad;
+    __uint128_t v[32];
+    uint32_t fpcr, fpsr;
+    uint64_t tpidr;
+} KThreadContext;
+_Static_assert(sizeof(KThreadContext) == 0x320, "svc::ThreadContext");
+
+
+static uint32_t set_thread_activity(uint32_t h, uint32_t act) {
+    lock();
+    RtThread *t = h_get(h, O_THREAD);
+    uint32_t r = R_OK;
+    if (!t) r = R_BAD_HANDLE;
+    else if (t == tcur || act > 1) r = t == tcur ? R_BAD_STATE : R_INVALID_ENUM;
+    else if (act == 1) {
+        t->act_pause = 1;
+        __atomic_store_n(&t->preempt, 1, __ATOMIC_RELAXED);   // its next checkpoint takes the slow path
+    } else {
+        t->act_pause = 0;
+        plat_cond_broadcast(&t->cv);
+    }
+    unlock();
+    return r;
+}
+
+static uint32_t get_thread_context(uint64_t out, uint32_t h) {
+    KThreadContext *k = (KThreadContext *)(uintptr_t)out;
+    if (!k || !plat_mem_readable(out, sizeof *k)) return R_BAD_STATE;
+    int away = kern_core_away();
+    lock();
+    RtThread *t = h_get(h, O_THREAD);
+    uint32_t r = R_OK;
+    uint64_t t0 = kern_now_ns(), told = 0;
+    while (t && t != tcur && t->act_pause && !t->act_safe && !t->exited) {
+        plat_cond_wait_ms(&g_act_cv, &G, 1);
+        uint64_t waited = kern_now_ns() - t0;
+        if (waited > (told + 1) * 1000000000ull) {
+            told++;
+            rt_log("kernel: GetThreadContext3 waits %llu s for thread %#x to reach a safe point", (unsigned long long)told,
+                   t->handle);
+        }
+    }
+    if (!t) r = R_BAD_HANDLE;
+    else if (t == tcur || !t->act_pause) r = R_BAD_STATE;
+    else {
+        const Cpu *c = t->cur;
+        memset(k, 0, sizeof *k);
+        for (int i = 0; i < 29; i++) k->r[i] = c->x[i];
+        k->fp = c->x[29], k->lr = c->x[30], k->sp = c->sp, k->pc = t->act_pc ? t->act_pc : c->pc;
+        k->pstate = (uint32_t)c->nzcv;
+        memcpy(k->v, c->v, sizeof k->v);
+        k->fpcr = (uint32_t)c->fpcr, k->fpsr = (uint32_t)c->fpsr, k->tpidr = c->tpidr;
+        if (!g_act_reads++)
+            rt_log("kernel: first GetThreadContext3: thread %#x stopped at %s after %llu us (%llu parks so far)", t->handle,
+                   ldr_describe(k->pc, (char[96]){0}, 96), (unsigned long long)((kern_now_ns() - t0) / 1000),
+                   (unsigned long long)g_act_parks);
+    }
+    unlock();
+    kern_core_back(&away);
+    return r;
+}
+
 void kern_checkpoint(void) {
     RtThread *t = tcur;
     if (!t || !__atomic_load_n(&t->preempt, __ATOMIC_RELAXED)) return;
+    if (__atomic_load_n(&t->act_pause, __ATOMIC_ACQUIRE)) act_park(t);
     lock();
     if (g_diag > 0 && t->cur) {
         t->dg_pc = t->cur->pc;
@@ -2903,6 +3026,12 @@ int kern_svc(Cpu *c, uint32_t imm) {
         x[1] = idx >= 0 ? (uint64_t)idx : 0;
         return 1;
     }
+    case 0x32:   // SetThreadActivity(w0 thread, w1 activity: 0 runnable, 1 paused)
+        x[0] = set_thread_activity((uint32_t)x[0], (uint32_t)x[1]);
+        return 1;
+    case 0x33:   // GetThreadContext3(x0 out ThreadContext, w1 thread): the thread must be paused
+        x[0] = get_thread_context(x[0], (uint32_t)x[1]);
+        return 1;
     case 0x19: {   // CancelSynchronization(w0 thread)
         lock();
         RtThread *t = h_get((uint32_t)x[0], O_THREAD);

@@ -1,0 +1,52 @@
+Subject: [PATCH 11/13] radv/ps5: the queue's marker and the GPU clock are written past the GL2
+
+The completion packet and the GPU clock's RELEASE_MEM wrote their value with the
+default cache policy, so it stayed in the GPU's L2 and reached memory only at the
+next L2 writeback: the next submission's completion or a suspend point. AGC's
+rule for a value the CPU reads is a write that bypasses the L2, which is what
+amdgpu's gfx10 fences do too. Until now a wait for the newest submission ended
+only once the suspend point that follows it on another thread had run, and
+radv_ps5_read_gpu_clock spun for its value with the submit lock held. Both writes
+now bypass the L2; no other GPU write touches their lines, so the L2 holds them
+clean, as a bypass write requires.
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_cs.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 29a7fbc..a9493bf 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -320,6 +320,14 @@ radv_ps5_cs_annotate(struct ac_cmdbuf *cs, const char *marker)
+ #define RADV_PS5_COMPLETION_WORDS 8
+ #define RADV_PS5_COMPLETION_EVENT 20u
+ #define RADV_PS5_COMPLETION_GCR 0x30cu
++/* RELEASE_MEM's CACHE_POLICY (bits 25-26 of its second word) for the value it
++ * writes: 3 is bypass, as amdgpu's gfx10 fences use. A value the CPU reads must
++ * not stay behind in the GL2: written with the default policy (LRU) it reached
++ * memory only at the next GL2 writeback (the next completion, or a suspend
++ * point), so a wait for the newest submission lasted until one came. Bypass is
++ * defined only for a line the GL2 holds clean, which these lines are: nothing
++ * but these packets writes them on the GPU. */
++#define RADV_PS5_RELEASE_MEM_BYPASS (3u << 25)
+ 
+ /* RADV_PS5_SUBMIT_IDLE=1, an experiment: each AGC submission ends by waiting
+  * for the graphics and compute shaders it started (PS_PARTIAL_FLUSH and
+@@ -355,7 +363,7 @@ static void
+ radv_ps5_completion_words(uint32_t *words, uint64_t marker_address, uint32_t value)
+ {
+    words[0] = PKT3(PKT3_RELEASE_MEM, 6, 0);
+-   words[1] = (RADV_PS5_COMPLETION_GCR << 12) | (5u << 8) | RADV_PS5_COMPLETION_EVENT;
++   words[1] = RADV_PS5_RELEASE_MEM_BYPASS | (RADV_PS5_COMPLETION_GCR << 12) | (5u << 8) | RADV_PS5_COMPLETION_EVENT;
+    words[2] = 0x20000000u; /* DATA_SEL(1): the 32-bit value; DST_SEL(0): memory */
+    words[3] = (uint32_t)marker_address;
+    words[4] = (uint32_t)(marker_address >> 32);
+@@ -391,7 +399,7 @@ radv_ps5_read_gpu_clock(void)
+    *value = UINT64_MAX;
+    radv_ps5_cpu_flush((const void *)value, sizeof(*value));
+    words[0] = PKT3(PKT3_RELEASE_MEM, 6, 0);
+-   words[1] = EVENT_TYPE(V_028A90_BOTTOM_OF_PIPE_TS) | EVENT_INDEX(5);
++   words[1] = RADV_PS5_RELEASE_MEM_BYPASS | EVENT_TYPE(V_028A90_BOTTOM_OF_PIPE_TS) | EVENT_INDEX(5);
+    words[2] = EOP_DATA_SEL(EOP_DATA_SEL_TIMESTAMP);
+    words[3] = (uint32_t)va;
+    words[4] = (uint32_t)(va >> 32);

@@ -1,0 +1,42 @@
+Subject: [PATCH 13/13] radv/ps5: the tessellation factor ring AGC is given is one of the sizes it sets
+
+AGC sets the tessellation factor ring only to 32 KiB steps up to 256 KiB less 8
+bytes, at a 256-byte boundary, and only while no tessellation draw is in flight.
+RADV sizes its ring from the CU count, 108 KiB for this GPU's description, and
+handed that to sceAgcDriverSetTFRing as it was. The size given is now the largest
+of AGC's sizes inside RADV's buffer (96 KiB here): the hardware wraps the
+factors at the size set, so the rest of the buffer goes unused and nothing is
+written past it. A misaligned base is logged. The ring is still changed only
+after the GPU has run everything submitted before.
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index 18cc36b..ef84b74 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -966,9 +966,23 @@ radv_ps5_submit_times(uint64_t times[3])
+       times[i] = p_atomic_xchg(&radv_ps5_submit_ns[i], 0);
+ }
+ 
++/* The sizes AGC sets the tessellation factor ring to are 32 KiB steps up to
++ * 256 KiB - 8, at a 256-byte boundary. RADV sizes its ring from the CU count
++ * (108 KiB for this GPU's description), so the ring AGC is given is the largest
++ * such size inside it: the factors wrap at the size set, and the rest of the
++ * buffer stays unused. */
++#define RADV_PS5_TF_RING_STEP (UINT32_C(32) << 10)
++#define RADV_PS5_TF_RING_MAX  ((UINT32_C(256) << 10) - 8)
++
+ int
+ radv_ps5_set_tess_factor_ring(uint64_t va, uint32_t size)
+ {
++   if (size >= RADV_PS5_TF_RING_MAX)
++      size = RADV_PS5_TF_RING_MAX;
++   else if (size >= RADV_PS5_TF_RING_STEP)
++      size = size / RADV_PS5_TF_RING_STEP * RADV_PS5_TF_RING_STEP;
++   if (va % 256)
++      fprintf(stderr, "radv/ps5: the tessellation factor ring at 0x%" PRIx64 " is not 256-byte aligned\n", va);
+    return sceAgcDriverSetTFRing((uintptr_t)va, size);
+ }
+ 

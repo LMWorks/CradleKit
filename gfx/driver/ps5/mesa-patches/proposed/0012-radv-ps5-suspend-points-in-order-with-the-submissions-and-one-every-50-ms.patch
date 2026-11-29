@@ -1,0 +1,131 @@
+Subject: [PATCH 12/13] radv/ps5: suspend points in order with the submissions, and one every 50 ms when none come
+
+AGC's suspend point is a submission of its own: the graphics queue drains, its
+state is reset, the caches are written back, and the title is suspended there
+when the system asks, which the system waits 200 ms for (the kernel's
+"suspendPoint timeout 200msec" before the power-offs). AGC asks for one a frame
+and makes it on the submitting thread, after the frame's submission. The port
+made it on a thread of its own, unordered against sceAgcDriverSubmitDcb on the
+other threads, and only after a submission: none came while the title submitted
+nothing (pipelines built in play stall 100-400 ms, a cache warm much longer).
+Now the submissions and the suspend points take one lock around the AGC call,
+the thread makes one at least every 50 ms, and it waits for the previous suspend
+point's place in the queue (the marker of the submission ahead of it) before it
+takes the lock, so a second call, which AGC blocks until the first has run, does
+not hold the submitters.
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 73 ++++++++++++++++++-
+ 1 file changed, 69 insertions(+), 4 deletions(-)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index fc160be..18cc36b 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -838,18 +838,70 @@ static cnd_t radv_ps5_kick_wanted;
+ static bool radv_ps5_kick_pending;
+ static once_flag radv_ps5_kick_once = ONCE_FLAG_INIT;
+ 
++/* A suspend point is a submission of AGC's own to the graphics queue: the
++ * queue drains, its state is reset and the caches are written back, and it is
++ * where the system suspends the title, which it waits for (200 ms, the kernel's
++ * "suspendPoint timeout"). So it is made in order with the submissions, under
++ * the lock radv_ps5_submit holds around sceAgcDriverSubmitDcb; and at least
++ * every RADV_PS5_SUSPEND_IDLE_MS while the title submits nothing (a pipeline
++ * built in play held the GPU's submissions for 100-400 ms), as AGC asks for one
++ * a frame. Only one is in flight: the next call waits for the one before to have
++ * run on the GPU. That wait is made before the lock is taken, on the marker of
++ * the last submission ahead of it, so submissions are not held by a GPU that
++ * has not got there yet. */
++#define RADV_PS5_SUSPEND_IDLE_MS 50
++static mtx_t radv_ps5_agc_lock;
++static volatile uint32_t *radv_ps5_kick_marker;
++/* The marker value of the newest submission made (agc lock), and of the newest
++ * one ahead of the last suspend point. */
++static uint32_t radv_ps5_kick_last_value;
++static uint32_t radv_ps5_kick_ahead_value;
++static bool radv_ps5_kick_ahead_valid;
++
++static bool
++radv_ps5_kick_reached(uint32_t value)
++{
++   radv_ps5_cpu_flush((const void *)radv_ps5_kick_marker, sizeof(*radv_ps5_kick_marker));
++   return (int32_t)(*radv_ps5_kick_marker - value) >= 0;
++}
++
+ static int
+ radv_ps5_kick_body(void *unused)
+ {
+    (void)unused;
+    mtx_lock(&radv_ps5_kick_lock);
+    for (;;) {
+-      while (!radv_ps5_kick_pending)
+-         cnd_wait(&radv_ps5_kick_wanted, &radv_ps5_kick_lock);
++      if (!radv_ps5_kick_pending) {
++         /* (cnd_timedwait's deadline is on the realtime clock, pthread's default) */
++         struct timespec until;
++         clock_gettime(CLOCK_REALTIME, &until);
++         until.tv_nsec += RADV_PS5_SUSPEND_IDLE_MS * 1000000l;
++         if (until.tv_nsec >= 1000000000l) {
++            until.tv_sec++;
++            until.tv_nsec -= 1000000000l;
++         }
++         while (!radv_ps5_kick_pending && cnd_timedwait(&radv_ps5_kick_wanted, &radv_ps5_kick_lock, &until) == thrd_success)
++            ;
++      }
+       radv_ps5_kick_pending = false;
+       mtx_unlock(&radv_ps5_kick_lock);
++
+       const uint64_t started = os_time_get_nano();
++      /* The suspend point before this one has run once the submission ahead of
++       * it has: wait for that without the lock (polled; a stopped GPU stops the
++       * suspend points too, as the blocked call would). */
++      mtx_lock(&radv_ps5_agc_lock);
++      bool ahead_valid = radv_ps5_kick_ahead_valid;
++      uint32_t ahead = radv_ps5_kick_ahead_value;
++      mtx_unlock(&radv_ps5_agc_lock);
++      while (ahead_valid && radv_ps5_kick_marker && !radv_ps5_kick_reached(ahead))
++         radv_ps5_sleep_us(100);
++
++      mtx_lock(&radv_ps5_agc_lock);
+       const int32_t result = sceAgcSuspendPoint();
++      radv_ps5_kick_ahead_value = radv_ps5_kick_last_value;
++      radv_ps5_kick_ahead_valid = radv_ps5_kick_marker != NULL;
++      mtx_unlock(&radv_ps5_agc_lock);
+       p_atomic_add(&radv_ps5_submit_ns[2], os_time_get_nano() - started);
+       if (result != 0)
+          fprintf(stderr, "radv/ps5: sceAgcSuspendPoint failed: 0x%08x\n", (unsigned)result);
+@@ -868,11 +920,17 @@ radv_ps5_kick_start(void)
+       thrd_detach(thread);
+ }
+ 
++static void
++radv_ps5_agc_lock_init(void)
++{
++   mtx_init(&radv_ps5_agc_lock, mtx_plain);
++}
++
++static once_flag radv_ps5_agc_lock_once = ONCE_FLAG_INIT;
++
+ int
+ radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint32_t marker_value)
+ {
+-   (void)marker;
+-   (void)marker_value;
+    const uint64_t started = os_time_get_nano();
+    radv_ps5_cpu_flush(words, (size_t)count * sizeof(uint32_t));
+    const uint64_t flushed = os_time_get_nano();
+@@ -880,7 +938,14 @@ radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint
+       .words = words,
+       .word_count = count,
+    };
++   call_once(&radv_ps5_agc_lock_once, radv_ps5_agc_lock_init);
++   mtx_lock(&radv_ps5_agc_lock);
+    int32_t result = sceAgcDriverSubmitDcb(&description);
++   if (result == 0 && marker) {
++      radv_ps5_kick_marker = marker;
++      radv_ps5_kick_last_value = marker_value;
++   }
++   mtx_unlock(&radv_ps5_agc_lock);
+    const uint64_t submitted = os_time_get_nano();
+    radv_ps5_submit_ns[0] += flushed - started;
+    radv_ps5_submit_ns[1] += submitted - flushed;

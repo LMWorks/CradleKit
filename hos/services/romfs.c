@@ -116,6 +116,7 @@ uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uin
     uint64_t t0 = plat_now_ns();
     while (done < n) {
         uint32_t chunk = n - done > READ_CHUNK ? READ_CHUNK : (uint32_t)(n - done);
+        mem_touch((uintptr_t)buffer + done, chunk);   // the kernel's write fails on a lazily uncommitted heap page
         int64_t r = plat_file_pread(f, (uint8_t *)buffer + done, chunk, (uint64_t)offset + done);
         if (r <= 0) rt_fatal("RomFS read failure at %#llx of %s", (unsigned long long)(offset + done), names[h - ROMFS_HANDLE_BASE]);
         done += (uint64_t)r;

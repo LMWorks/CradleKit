@@ -191,8 +191,36 @@ int vk_dev_init(Vk *v, const char **why) {
     if (v->has_uint8_index) dext.push_back(has_ext(ex, "VK_KHR_index_type_uint8") ? "VK_KHR_index_type_uint8" : "VK_EXT_index_type_uint8");
     VkPhysicalDeviceIndexTypeUint8FeaturesEXT u8 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT};
     u8.indexTypeUint8 = VK_TRUE;
-    VkPhysicalDeviceShaderObjectFeaturesEXT so = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
-                                                  v->has_uint8_index ? &u8 : nullptr};
+    // the rarer instructions' features (CgShaderHost): fragment barycentrics (LDTRAM), 64-bit shared atomics (ATOMS .64,
+    // with the explicit workgroup layout), 64-bit image atomics (SUATOM / SURED .64): enabled where the device has them
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
+    VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT img64_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
+    VkPhysicalDeviceVulkan12Features f12_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    {
+        void *chain = nullptr;
+        if (has_ext(ex, "VK_KHR_fragment_shader_barycentric")) bary_have.pNext = chain, chain = &bary_have;
+        if (has_ext(ex, "VK_KHR_workgroup_memory_explicit_layout")) wg_have.pNext = chain, chain = &wg_have;
+        if (has_ext(ex, "VK_EXT_shader_image_atomic_int64")) img64_have.pNext = chain, chain = &img64_have;
+        f12_have.pNext = chain;
+        VkPhysicalDeviceFeatures2 q = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12_have};
+        vkGetPhysicalDeviceFeatures2(v->pd, &q);
+    }
+    int has_bary = bary_have.fragmentShaderBarycentric;
+    int has_shared64 = wg_have.workgroupMemoryExplicitLayout && f12_have.shaderSharedInt64Atomics;
+    int has_img64 = img64_have.shaderImageInt64Atomics;
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
+    VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT img64 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
+    void *opt = v->has_uint8_index ? (void *)&u8 : nullptr;
+    if (has_bary) bary.fragmentShaderBarycentric = VK_TRUE, bary.pNext = opt, opt = &bary, dext.push_back("VK_KHR_fragment_shader_barycentric");
+    if (has_shared64) {
+        wg.workgroupMemoryExplicitLayout = VK_TRUE, wg.workgroupMemoryExplicitLayout8BitAccess = wg_have.workgroupMemoryExplicitLayout8BitAccess;
+        wg.workgroupMemoryExplicitLayout16BitAccess = wg_have.workgroupMemoryExplicitLayout16BitAccess;
+        wg.pNext = opt, opt = &wg, dext.push_back("VK_KHR_workgroup_memory_explicit_layout");
+    }
+    if (has_img64) img64.shaderImageInt64Atomics = VK_TRUE, img64.pNext = opt, opt = &img64, dext.push_back("VK_EXT_shader_image_atomic_int64");
+    VkPhysicalDeviceShaderObjectFeaturesEXT so = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT, opt};
     so.shaderObject = VK_TRUE;
     VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &so};
     f13.dynamicRendering = VK_TRUE, f13.synchronization2 = VK_TRUE, f13.maintenance4 = VK_TRUE;
@@ -201,6 +229,8 @@ int vk_dev_init(Vk *v, const char **why) {
     f12.timelineSemaphore = VK_TRUE, f12.uniformBufferStandardLayout = VK_TRUE, f12.shaderFloat16 = VK_TRUE;
     f12.shaderInt8 = VK_TRUE, f12.scalarBlockLayout = VK_TRUE, f12.storageBuffer8BitAccess = VK_TRUE;
     f12.uniformAndStorageBuffer8BitAccess = VK_TRUE;
+    f12.shaderSharedInt64Atomics = has_shared64 ? VK_TRUE : VK_FALSE;
+    f12.shaderBufferInt64Atomics = f12_have.shaderBufferInt64Atomics;
     VkPhysicalDeviceVulkan11Features f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
     f11.storageBuffer16BitAccess = VK_TRUE, f11.uniformAndStorageBuffer16BitAccess = VK_TRUE;
     // what the device has of the optional ones the translations may use
@@ -241,11 +271,15 @@ int vk_dev_init(Vk *v, const char **why) {
     sh.float16 = sh.int8 = 1;
     sh.int16 = (uint8_t)have.features.shaderInt16, sh.float64 = (uint8_t)have.features.shaderFloat64;
     sh.storage_alignment = (uint32_t)v->props.limits.minStorageBufferOffsetAlignment;
+    sh.fragment_barycentric = (uint8_t)has_bary, sh.shared_int64_atomics = (uint8_t)has_shared64;
+    sh.image_int64_atomics = (uint8_t)has_img64;
     sh.fetch_bounds = v->props.vendorID != 0x10de;   // NVIDIA's GPUs answer out-of-bounds fetches with zero themselves
     cg_shader_set_host(&sh);
     vkGetDeviceQueue(v->dev, v->qfam, 0, &v->q);
     if (v->vfam != UINT32_MAX) vkGetDeviceQueue(v->dev, v->vfam, 0, &v->vq);
-    vk_log(v, "core: device %s, video decode queue %s", v->name, v->vfam != UINT32_MAX ? "yes" : "none");
+    vk_log(v, "core: device %s, video decode queue %s; fragment barycentrics %s, 64-bit shared atomics %s, 64-bit image "
+           "atomics %s", v->name, v->vfam != UINT32_MAX ? "yes" : "none", has_bary ? "yes" : "no", has_shared64 ? "yes" : "no",
+           has_img64 ? "yes" : "no");
     plat_mutex_init(&v->qlock);
     VkSemaphoreTypeCreateInfo st = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
     VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &st};

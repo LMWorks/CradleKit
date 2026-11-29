@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <type_traits>
 #include <climits>
@@ -85,6 +86,15 @@
  * TODO(neobrain): Confirm that this is a proper fix and not just masking
  * symptoms.
  */
+// (cradlekit) The decoders are written for the Itanium bit-field layout of every target but MinGW's default, which lays
+// them out as MSVC does (a field of another type starts a new unit): build with -mno-ms-bitfields there (tools/build.py)
+namespace bit_field_layout_check {
+struct Mixed {
+    std::uint8_t a : 4;
+    std::uint32_t b : 4;
+};
+static_assert(sizeof(Mixed) == 4, "MS bit-field layout: build the shader translator with -mno-ms-bitfields");
+} // namespace bit_field_layout_check
 #pragma pack(1)
 template <std::size_t Position, std::size_t Bits, typename T, typename EndianTag = LETag>
     requires std::is_trivially_copyable_v<T>

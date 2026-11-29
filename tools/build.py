@@ -62,8 +62,11 @@ TARGETS = {
                        f'--sysroot={CROSS / "sysroot"}'],
                   ar=[str(CROSS / 'emsdk' / 'upstream' / 'bin' / 'llvm-ar'), 'rcs'], flags=[],
                   link=['-fuse-ld=lld', '-lpthread', '-ldl'], exe='', link_tests=True),
-    'win32': dict(cc=['x86_64-w64-mingw32-gcc'], cxx=['x86_64-w64-mingw32-g++'], ar=['x86_64-w64-mingw32-ar', 'rcs'], flags=[], link=[], exe='.exe',
-                  link_tests=True),
+    # (-mno-ms-bitfields: MinGW lays C bit-fields out as MSVC does by default; Eden's instruction decoders in gfx/shader
+    # and HOS's NVN state words over guest memory are written for the Itanium layout every other target has: an F16
+    # operand decoded wrong failed translations on Windows only, as in ragingloop-cradle's build)
+    'win32': dict(cc=['x86_64-w64-mingw32-gcc'], cxx=['x86_64-w64-mingw32-g++'], ar=['x86_64-w64-mingw32-ar', 'rcs'],
+                  flags=['-mno-ms-bitfields'], link=[], exe='.exe', link_tests=True),
     # (C++: the SDK's libc++ headers before its C headers, as the runtimes' link scripts compile app_crt.cpp)
     'ps5': dict(cc=[str(LLVM_BIN / 'clang')],
                 cxx=[str(LLVM_BIN / 'clang++'), '-isystem', str(PS5_SDK / 'target' / 'include' / 'c++' / 'v1')], ar=[str(LLVM_BIN / 'llvm-ar'), 'rcs'], flags=PS5_FLAGS, link=[], exe='',

@@ -321,6 +321,9 @@ const CgShaderHooks *cg_shader_hooks_grapnel(int scene_tonemap, const char *mesh
 // to the control section's end (c1 included).
 // 0 and no key when the control section is not NVN's or the area is shorter than it says.
 int cg_shader_key(const CgShaderCode *code, uint8_t key[CG_SHADER_KEY_SIZE]);
+// The stage's number (CgShaderStage), or -1 when the control section is not NVN's. NVN 2 has it in its control
+// section; an NVN 1 stage's is read from its code area (code needed).
+int cg_shader_stage(const CgShaderCode *code);
 // What a cache of translations is good for: the translator's version, the host and the switches the translator reads
 // (RX_VK_* / EDEN_NX2_* environment variables, read once). Changes when any of them does.
 void cg_shader_stamp(uint8_t stamp[CG_SHADER_KEY_SIZE]);

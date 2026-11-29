@@ -70,6 +70,10 @@ static void nvn1_tests(void) {
         cg_shader_free(r);
     }
     T_CHECK(words[0] && words[0] == words[1]);
+    {
+        CgShaderCode no_code = {ctl, NULL, 0, 0};
+        T_CHECK(cg_shader_stage(&no_code) == -1);   // (NVN 1: the stage is in the code)
+    }
     // graphics: the stage from the program header (type 1 VTG version 3; shader type 1 vertex, 5 fragment with type 2)
     static const struct { uint32_t w0; CgShaderStage stage; } g[] = {{0x0461, CG_SHADER_VERTEX},
                                                                       {0x0061, CG_SHADER_VERTEX},
@@ -78,6 +82,7 @@ static void nvn1_tests(void) {
         CgShaderCode c = {ctl, area, make_nvn1(ctl, area, 1, g[i].w0), 0};
         uint8_t key[32];
         T_CHECK(cg_shader_key(&c, key));
+        T_EQ_U64(cg_shader_stage(&c), g[i].stage);
         const CgShaderStatus st = cg_shader_translate(&c, NULL, NULL, 0, &r);
         if (st != CG_SHADER_OK) printf("NVN 1 stage %#x: %s\n", g[i].w0, cg_shader_reason(r));
         T_EQ_U64(st, CG_SHADER_OK);

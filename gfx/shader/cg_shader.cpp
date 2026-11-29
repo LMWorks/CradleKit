@@ -664,6 +664,13 @@ int cg_shader_key(const CgShaderCode* code, uint8_t key[CG_SHADER_KEY_SIZE]) {
     return 1;
 }
 
+int cg_shader_stage(const CgShaderCode* code) {
+    Control c;
+    if (read_control(code, &c)) return -1;
+    if (c.generation == 1 && (!code->code || code->code_size < 4)) return -1;
+    return c.stage;
+}
+
 void cg_shader_stamp(uint8_t stamp[CG_SHADER_KEY_SIZE]) { std::memcpy(stamp, frozen().stamp, 32); }
 
 void cg_shader_variant_key(const uint8_t key[CG_SHADER_KEY_SIZE], const CgShaderStageInfo* info, const CgShaderAnswer* answers,

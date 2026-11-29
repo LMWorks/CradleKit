@@ -96,7 +96,8 @@ buffer addresses in c0 0x100..0x700 (Eden's NVN bias). Where an NVN 1 compute co
 size is not known: the renderer gives it (`CgShaderStageInfo.local_memory`), and a stage that uses local memory without
 it is refused instead of reading zeros.
 
-Checked on hand-made stages only (`tests/t_shader_api.c`); no game's NVN 1 shaders have been through it yet.
+Checked on hand-made stages (`tests/t_shader_api.c`) and on Raging Loop 1.0.0's 467 stages (nxnative's
+`shader_split.py` output as `.ctl` + `.code` pairs): all translate, spirv-val clean; not yet drawn with.
 
 ## The native Ampere front end (`eden/shader_recompiler/frontend/ampere/`)
 
@@ -177,6 +178,7 @@ The native front end; the lowering's run of the same inputs (fe9cedf) in bracket
 | Ocarina of Time (Grapnel's `HKSEED01` seed, 38,809 programs) | 42,856 | 42,856 (42,856) | 0 | 0 | 1.1 / 20 ms / 5.6 s (1.7 / 59 ms / 42 s) |
 | Donkey Kong Bananza v458752 (`dkb_shader_census.py --nup`) | 19,825 | 19,824 (19,806), the 6 geometry stages too | 1: a compute RED.ADD.F16x2 on an address no storage buffer is found for (the back end has no global F16x2 atomic) | 0 | 1.0 / 6.6 ms / 0.12 s (2.1 / 28 ms / 0.8 s) |
 | Orbitals v327680 (`iostore.py programs`) | 23,432 | 23,430 (20,715), both geometry stages | 2: TXQ of the sample count (no IR op); a bindless handle read from local memory (failed before too) | 0 | 1.3 / 28 ms / 1.0 s (2.4 / 47 ms / 2.3 s) |
+| Raging Loop 1.0.0, NVN 1 (nxnative `shader_split.py`) | 467 (227 vertex, 225 fragment, 15 compute) | 467 | 0 | 0 | 0.16 / 1.3 ms / 1.4 ms |
 
 Where both translate, the SPIR-V is 0.87x (OoT), 1.09x (DKB) and 1.05x (Orbitals) the lowering's in words (median per
 stage 0.95 / 1.10 / 1.08); the largest differences are compute programs whose global accesses now bind their c0 storage

@@ -115,15 +115,22 @@ uint32_t u32_at(const std::vector<uint8_t>& b, size_t at) {
     return v;
 }
 
-uint16_t control_stage(const uint8_t* ctl) {
-    uint16_t s;
-    std::memcpy(&s, ctl + 0x56, 2);
-    return s;
+bool nvn2_control(const uint8_t* ctl) {
+    uint32_t v;
+    std::memcpy(&v, ctl + 4, 4);
+    return v == 0xc9;
+}
+// (NVN 1 stages have no number in the control section: the translator reads it from the code; -1 none)
+int stage_of(const Stage& s) {
+    CgShaderCode c{s.control, s.code, s.code_size, s.control_size};
+    return cg_shader_stage(&c);
 }
 bool control_header_only(const uint8_t* ctl) {
+    if (!nvn2_control(ctl)) return false;
     uint32_t len;
-    std::memcpy(&len, ctl + 0x38, 4);
-    return control_stage(ctl) != CG_SHADER_COMPUTE && len <= CG_SHADER_HEADER_SIZE + 16;
+    uint16_t st;
+    std::memcpy(&len, ctl + 0x38, 4), std::memcpy(&st, ctl + 0x56, 2);
+    return st != CG_SHADER_COMPUTE && len <= CG_SHADER_HEADER_SIZE + 16;
 }
 
 // Stages of a seed pack or folder, appended to `stages`; false with a message when the input is not one
@@ -133,7 +140,8 @@ bool load(Input& in, std::vector<Stage>& stages, size_t index, std::string& err)
         if (csize < 0xc0) return;
         Stage s;
         s.input = index, s.name = std::move(name), s.control = ctl, s.code = code, s.code_size = bytes;
-        s.control_size = std::min<uint32_t>(csize, CG_SHADER_CONTROL_SIZE);
+        // (NVN 2: at most its control section's size; NVN 1: 0, its own length (CgShaderCode.control_size))
+        s.control_size = nvn2_control(ctl) ? std::min<uint32_t>(csize, CG_SHADER_CONTROL_SIZE) : 0;
         stages.push_back(s);
     };
     if (is_dir(in.path)) {
@@ -205,7 +213,7 @@ bool load(Input& in, std::vector<Stage>& stages, size_t index, std::string& err)
             for (uint32_t k : idx) {
                 if (k >= in.count) continue;
                 Stage& s = stages[in.first + k];
-                const uint16_t st = control_stage(s.control);
+                const uint16_t st = stage_of(s);
                 if (st == CG_SHADER_TASK) task = &s;
                 else if (st == CG_SHADER_MESH) mesh = &s;
                 else if (control_header_only(s.control)) prim = &s;
@@ -327,7 +335,7 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
         std::vector<long> per_input(inputs.size(), 0);
         for (size_t i = 0; i < stages.size(); i++) {
             Stage& s = stages[i];
-            if (only_stage >= 0 && control_stage(s.control) != only_stage) continue;
+            if (only_stage >= 0 && stage_of(s) != only_stage) continue;
             if (limit >= 0 && per_input[s.input] >= limit) continue;
             CgShaderCode c{s.control, s.code, s.code_size, s.control_size};
             uint8_t key[32];
@@ -430,7 +438,7 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
             total++;
             const char* st = cg_shader_status_name(s.status);
             by_status[st]++;
-            const int stage = control_stage(s.control);
+            const int stage = stage_of(s);
             auto& bs = by_stage[stage];
             if (s.status == CG_SHADER_OK) {
                 ok++, bs[0]++;
@@ -442,7 +450,7 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
             }
             if (tf)
                 fprintf(tf, "%zu\t%016llx\t%s\t%s\t%.0f\t%u\t%u\t%s\t%s\n", in, static_cast<unsigned long long>(s.fnv),
-                        stage < 8 ? stage_names[stage] : "?", st, s.ns / 1e3, s.questions, s.words, s.val.c_str(), s.reason.c_str());
+                        stage >= 0 && stage < 8 ? stage_names[stage] : "?", st, s.ns / 1e3, s.questions, s.words, s.val.c_str(), s.reason.c_str());
         }
         std::sort(times.begin(), times.end());
         double sum = 0;

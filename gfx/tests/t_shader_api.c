@@ -304,6 +304,13 @@ static void ampere_tests(void) {
         INSN(0x94dull | G7, 7ull << 23),
         {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
     translate_stage_has("ald_ast_uniform", CG_SHADER_VERTEX, ald_ur, 5, 57 /* OpFunctionCall */, 0);
+    // A pixel stage whose first instruction is guarded: @P0 KILL; EXIT (entered through a NOP in the header's last
+    // word; 55 of the games' pixel programs start so)
+    static const uint32_t guarded_first[3][4] = {
+        INSN(0x95bull | 0ull << 12, 7ull << 23),
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    translate_stage_has("guarded_first", CG_SHADER_FRAGMENT, guarded_first, 3, 253 /* OpReturn */, 0);
 }
 
 int main(void) {

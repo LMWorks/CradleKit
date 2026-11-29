@@ -222,29 +222,24 @@ void Visitor::FrndDouble() {
     SetD(x.Rd(), r);
 }
 
-// FCHK Pd, a, b: whether the quotient a / b needs the precise slow path instead of the reciprocal and its two FFMA
-// corrections, which round correctly only for normal operands whose quotient and divisor's reciprocal stay normal.
-// The console's exact conditions are not documented; this asks for the slow path in each case where the fast one can
-// be wrong (a subnormal, zero, infinite or NaN divisor, a dividend near the subnormals or special, a quotient or
-// reciprocal near either end of the range), which costs only time: the slow path's result is exact (CallAbs)
+// FCHK Pd, a, b: whether the quotient a / b needs the precise slow path instead of the reciprocal and its FFMA
+// corrections. On the exponent fields alone (ea, eb): the fast path when 2 <= eb <= 251, ea >= 25 and -124 <= ea - eb
+// <= 126 (so never for a zero, subnormal, infinite or NaN operand). Measured on an RTX 4060 (Ada, sm_89): div.rn.f32's
+// FCHK on every pair of exponent fields, two operands each, its fast path's result replaced by a marker in the cubin;
+// no pair of fields gave both answers. The Orin's (Ampere) FCHK is not observable in its recordings; their div.rn rows
+// agree with this rule's results
 void Visitor::Fchk() {
     const auto [sa, sb]{Second(false, true, true)};
     const IR::U32 a{ir.BitCast<IR::U32>(GetF(sa))}, b{ir.BitCast<IR::U32>(GetF(sb))};   // (Pd at 81-83)
-    const auto exponent = [&](const IR::U32& v) {
-        return ir.BitFieldExtract(v, ir.Imm32(23u), ir.Imm32(8u));
-    };
+    const auto exponent = [&](const IR::U32& v) { return ir.BitFieldExtract(v, ir.Imm32(23u), ir.Imm32(8u)); };
     const IR::U32 ea{exponent(a)}, eb{exponent(b)};
-    const IR::U1 a_zero{ir.IEqual(ir.BitwiseAnd(a, ir.Imm32(0x7fffffffu)), ir.Imm32(0u))};
-    const IR::U1 b_bad{ir.LogicalOr(ir.IEqual(eb, ir.Imm32(0u)), ir.IGreaterThanEqual(eb, ir.Imm32(253u), false))};
-    // (a dividend within 2^24 of the subnormals: the fast path's residual a - b * q would be one, which a host may
-    // flush; the Orin's quotient of -8.79e-36 by -0.013 took the slow path's value)
-    const IR::U1 a_bad{ir.LogicalAnd(ir.LogicalNot(a_zero),
-                                     ir.LogicalOr(ir.ILessThan(ea, ir.Imm32(25u), false), ir.IEqual(ea, ir.Imm32(255u))))};
-    // the quotient's biased exponent is ea - eb + 127 or one less
-    const IR::U32 eq{ir.IAdd(ir.ISub(ea, eb), ir.Imm32(127u))};
-    const IR::U1 q_bad{ir.LogicalAnd(ir.LogicalNot(a_zero),
-                                     ir.LogicalOr(ir.ILessThan(eq, ir.Imm32(3), true), ir.IGreaterThan(eq, ir.Imm32(252), true)))};
-    SetP(x.Bits(81, 3), ir.LogicalOr(b_bad, ir.LogicalOr(a_bad, q_bad)));
+    const IR::U32 d{ir.ISub(ea, eb)};
+    const IR::U1 fast{ir.LogicalAnd(
+        ir.LogicalAnd(ir.IGreaterThanEqual(eb, ir.Imm32(2u), false), ir.ILessThanEqual(eb, ir.Imm32(251u), false)),
+        ir.LogicalAnd(ir.LogicalAnd(ir.IGreaterThanEqual(ea, ir.Imm32(25u), false), ir.ILessThanEqual(ea, ir.Imm32(254u), false)),
+                      ir.LogicalAnd(ir.IGreaterThanEqual(d, ir.Imm32(static_cast<u32>(-124)), true),
+                                    ir.ILessThanEqual(d, ir.Imm32(126u), true))))};
+    SetP(x.Bits(81, 3), ir.LogicalNot(fast));
 }
 
 // CALL.ABS.NOINC: a call into the CUDA driver's code, which the program does not contain (its address a relocation the

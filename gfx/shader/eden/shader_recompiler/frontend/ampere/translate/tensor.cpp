@@ -122,18 +122,21 @@ void Visitor::Tensor() {
 
 namespace {
 
-// The tensor core's sum of one block of exact products and the accumulator, as measured on nxnative's Orin recordings
-// (hmma_16816_f16, hmma_1688_f16: every word; the f32 forms within a few ULP, see below): each term is truncated toward
-// zero to a multiple of 2^(e - 24), e the largest term's exponent, the truncated terms summed exactly, and the sum
-// rounded once to the accumulator's type: a half to nearest even, a float toward zero. Terms are floats here (products
-// of halves, bfloat16s and tf32s are exact in one); their sum as an integer number of 2^(e - 24) steps (each below
-// 2^25, nine of them below 2^29)
-IR::F32 TensorBlockSum(IR::IREmitter& ir, const std::vector<IR::F32>& terms, bool half_result) {
+// The tensor core's sum of one block of exact products and the accumulator: each term is truncated toward zero to a
+// multiple of 2^(e - 24), e the largest of the products' exponents before normalisation (the operands' exponents
+// added: a product of significands in [2, 4) counts one less than its own) and the accumulator's, the truncated terms
+// summed exactly, and the sum rounded once to the accumulator's type: a half to nearest even, a float toward zero.
+// Found with single-product mma.sync probes on an RTX 4060 (Ada), whose HMMA gave the Orin's results on all 12,288
+// recorded f32-accumulator words; the rule gives every recorded word of the five HMMA forms (f16, bf16, tf32 sources,
+// f16 and f32 accumulators). Terms are floats here (products of halves, bfloat16s and tf32s are exact in one); their
+// sum as an integer number of 2^(e - 24) steps (each below 2^26, nine of them below 2^30). exps: each term's e, biased
+IR::F32 TensorBlockSum(IR::IREmitter& ir, const std::vector<IR::F32>& terms, const std::vector<IR::U32>& exps,
+                       bool half_result) {
     IR::U32 emax{ir.Imm32(24u)};   // (biased; at least 24, which keeps the scale a normal float)
     IR::U1 special{ir.Imm1(false)};
-    for (const IR::F32& t : terms) {
-        const IR::U32 e{ir.BitFieldExtract(ir.BitCast<IR::U32>(t), ir.Imm32(23u), ir.Imm32(8u))};
-        emax = ir.UMax(emax, e);
+    for (size_t i = 0; i < terms.size(); ++i) {
+        const IR::U32 e{ir.BitFieldExtract(ir.BitCast<IR::U32>(terms[i]), ir.Imm32(23u), ir.Imm32(8u))};
+        emax = ir.UMax(emax, exps[i]);
         special = ir.LogicalOr(special, ir.IEqual(e, ir.Imm32(255u)));
     }
     emax = ir.UMin(emax, ir.Imm32(254u));
@@ -189,9 +192,8 @@ IR::F32 TensorBlockSum(IR::IREmitter& ir, const std::vector<IR::F32>& terms, boo
 // The per-lane form of HMMA: each lane gathers its rows of A and columns of B from the lanes holding them (PTX
 // mma.m16n8k16 / .m16n8k8 fragment layouts; tf32's m16n8k8: a0 (g, t), a1 (g + 8, t), a2 (g, t + 4), a3 (g + 8, t + 4),
 // b0 (t, g), b1 (t + 4, g)) and sums its four elements by blocks of 8 products (4 for tf32), each block with the
-// accumulator in TensorBlockSum. f16 results are bit for bit the Orin's; f32 results (HMMA.F32 of f16, bf16, tf32)
-// matched 96 % (f16), 99 % (bf16) and 94 % (tf32) of the recorded words, the rest a few ULP off (the tensor core's
-// alignment of a float accumulator is not fully known), where per-product FMAs matched 34 %, 67 % and 47 %
+// accumulator in TensorBlockSum: bit for bit the Orin's in every recorded word (per-product FMAs had matched 34 %, 67 %
+// and 47 % of the f32 accumulator's words)
 void Visitor::HmmaPerLane(u32 k, bool f32, u32 type) {
     const IR::U32 lane{ir.LaneId()};
     const IR::U32 g{ir.ShiftRightLogical(lane, ir.Imm32(2u))}, t{ir.BitwiseAnd(lane, ir.Imm32(3u))};
@@ -258,11 +260,20 @@ void Visitor::HmmaPerLane(u32 k, bool f32, u32 type) {
         acc[i] = f32 ? ir.BitCast<IR::F32>(gpr(x.Rc(), i)) : HalfOf(ir, gpr(x.Rc(), row), c);
         for (u32 k0 = 0; k0 < k; k0 += block) {
             std::vector<IR::F32> terms;
+            std::vector<IR::U32> exps;
+            const auto field = [&](const IR::F32& v) {
+                return ir.BitFieldExtract(ir.BitCast<IR::U32>(v), ir.Imm32(23u), ir.Imm32(8u));
+            };
             for (u32 kk = k0; kk < k0 + block; ++kk) {
-                terms.push_back(IR::F32{ir.FPMul(a[row][kk], b[c][kk], exact)});
+                const IR::F32 p{ir.FPMul(a[row][kk], b[c][kk], exact)};
+                terms.push_back(p);
+                // (the exponent fields added less the bias, at most 254; a zero product none)
+                const IR::U32 sum{ir.SMin(ir.ISub(ir.IAdd(field(a[row][kk]), field(b[c][kk])), ir.Imm32(127u)), ir.Imm32(254u))};
+                exps.push_back(IR::U32{ir.Select(ir.FPEqual(p, ir.Imm32(0.0f)), ir.Imm32(0u), ir.SMax(sum, ir.Imm32(0u)))});
             }
             terms.push_back(acc[i]);
-            acc[i] = TensorBlockSum(ir, terms, !f32);
+            exps.push_back(field(acc[i]));
+            acc[i] = TensorBlockSum(ir, terms, exps, !f32);
         }
     }
     if (x.Rd() == RZ) {

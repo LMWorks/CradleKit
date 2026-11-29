@@ -304,9 +304,13 @@ void Visitor::Mufu() {
     default:
         Fail("MUFU operation");
     }
-    if (x.Bit(73)) {   // (the float result truncated to a half: the Orin's MUFU.EX2.F16 rounded toward zero in 1,438 of
-                       // its 1,885 inexact lanes where nearest and toward zero differ, the rest its approximation's)
-        SetR(x.Rd(), F32ToF16Directed(ir, value, 3));
+    if (x.Bit(73)) {   // (the float result truncated to a half, 2^16 and above infinite: every one of the 65,536 halves'
+                       // EX2.F16 and TANH.F16 on an RTX 4060 (Ada) is its MUFU.EX2 / TANH of the half as a float so
+                       // rounded, and Ada's results are the Orin's on all 2,048 recorded lanes)
+        const IR::U32 h{F32ToF16Directed(ir, value, 3)};
+        const IR::U1 over{ir.FPGreaterThanEqual(ir.FPAbs(value), ir.Imm32(65536.0f))};
+        const IR::U32 inf{ir.BitwiseOr(ir.BitwiseAnd(h, ir.Imm32(0x8000u)), ir.Imm32(0x7c00u))};
+        SetR(x.Rd(), IR::U32{ir.Select(over, inf, h)});
         return;
     }
     SetRF(x.Rd(), value);

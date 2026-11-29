@@ -5,7 +5,8 @@
 // Semantics follow the ARM pseudocode, not the host: NaN propagation (first signalling NaN quietened, then
 // first quiet NaN), FPCR.DN default NaN, FPCR.FZ flushing (inputs and pre-rounding-tiny results), FPCR.RMode
 // for arithmetic / conversions / FRINTX/I, saturating FP->int conversions, fused multiply-add, ARM estimate
-// tables. Not modelled: FPSR cumulative exception bits and QC, FPCR trap enables, FP16 arithmetic (ARMv8.2).
+// tables. FPSR's cumulative exception bits and QC with options.fpsr (RT_FPSR). Not modelled: FPCR trap enables, FP16
+// arithmetic (ARMv8.2).
 // FPCR.AHP is honoured by the half-precision conversions. Host assumptions: IEEE binary32/64, MXCSR in
 // round-to-nearest outside the slow paths, with FTZ|DAZ equal to FPCR.FZ (cpu.h rt_fpcr_sync keeps it so); fma must be
 // correctly rounded (build x86 with -mfma).
@@ -282,6 +283,53 @@ SI int simd_directed_fpcr(uint64_t fpcr) { return __builtin_expect((fpcr & FPCR_
 SI int simd_directed(const Cpu *c) { return simd_directed_fpcr(c->fpcr); }
 #endif
 
+// ---- FPSR cumulative exception bits (options.fpsr: the generated chunks define RT_FPSR)
+// Every FP helper ORs the bits its instruction raises into c->fpsr, as the ARM pseudocode does (Grapnel's lifter
+// keeps them exactly the same way: IOC, DZC, OFC, UFC, IXC, IDC, and QC for the saturating integer instructions). A
+// helper first checks, from its result and operands, that nothing beyond IXC can have happened while IXC is already
+// set (the common case once a thread has rounded anything); only otherwise a cold function decides the bits: IOC, DZC
+// and IDC (an input flushed by FPCR.FZ) from the operands, OFC and IXC from the host's own exception flags around the
+// operation computed again without flushing in the FPCR rounding mode, and UFC from tininess before rounding (ARM's
+// rule; x86 detects it after rounding), with FZ's flush of a tiny result raising UFC alone.
+#ifdef RT_FPSR
+enum { FPSR_IOC = 1, FPSR_DZC = 2, FPSR_OFC = 4, FPSR_UFC = 8, FPSR_IXC = 16, FPSR_IDC = 128 };
+#define FPSR_QC (1u << 27)
+#if defined(__aarch64__) || defined(_M_ARM64)
+// Host FPCR: the guest's RMode, no flush, no default NaN; host FPSR cleared, read back as the ARM bits it is.
+typedef struct { uint64_t fpcr, fpsr; } simd_fe;
+SI simd_fe simd_fe_begin(uint64_t fpcr) {
+    simd_fe s;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(s.fpcr));
+    __asm__ volatile("mrs %0, fpsr" : "=r"(s.fpsr));
+    uint64_t want = (s.fpcr & ~((1ull << 24) | (1ull << 25) | (3ull << 22))) | (fpcr & (3ull << 22));
+    __asm__ volatile("msr fpcr, %0" ::"r"(want));
+    __asm__ volatile("msr fpsr, %0" ::"r"(0ull));
+    return s;
+}
+SI uint32_t simd_fe_end(simd_fe s) {
+    uint64_t f;
+    __asm__ volatile("mrs %0, fpsr" : "=r"(f));
+    __asm__ volatile("msr fpcr, %0" ::"r"(s.fpcr));
+    __asm__ volatile("msr fpsr, %0" ::"r"(s.fpsr));
+    return (uint32_t)f & 0x1f;
+}
+#else
+// MXCSR: exceptions masked, RC from FPCR.RMode, FTZ and DAZ off, flags cleared; IE ZE OE UE PE read back as ARM bits
+typedef unsigned simd_fe;
+SI simd_fe simd_fe_begin(uint64_t fpcr) {
+    static const unsigned rc[4] = {0x0000u, 0x4000u, 0x2000u, 0x6000u};
+    unsigned old = _mm_getcsr();
+    _mm_setcsr(0x1f80u | rc[(fpcr >> 22) & 3]);
+    return old;
+}
+SI uint32_t simd_fe_end(simd_fe old) {
+    unsigned f = _mm_getcsr();
+    _mm_setcsr(old);
+    return (f & 1u) | (f >> 1 & (FPSR_DZC | FPSR_OFC | FPSR_UFC | FPSR_IXC));   // IE, ZE, OE, UE, PE
+}
+#endif
+#endif
+
 #define F s
 #define T float
 #define U uint32_t
@@ -334,9 +382,33 @@ SI int simd_directed(const Cpu *c) { return simd_directed_fpcr(c->fpcr); }
 #undef NL
 
 // ---- precision conversions (FCVT, FCVTL/N, FCVTXN); FZ flushes single/double inputs, never halves
+#ifdef RT_FPSR
+#define FPSR_SET(bits) (c->fpsr |= (bits))
+// options.fpsr: a narrowing conversion's OFC, UFC and IXC: the host's flags in the FPCR rounding mode, tininess before
+// rounding (a result rounded up to the smallest normal is decided toward zero), FZ's flush raising UFC alone
+SN uint32_t simd_d2s_fl(uint64_t fpcr, double x) {
+#pragma STDC FENV_ACCESS ON
+    simd_fe s = simd_fe_begin(fpcr);
+    volatile double vx = x;
+    volatile float r = (float)vx;
+    uint32_t h = simd_fe_end(s);
+    uint32_t m = fb_s(r) & 0x7fffffffu;
+    int inexact = !!(h & FPSR_IXC), tiny = m < 0x00800000u && (m || inexact);
+    if (!tiny && m == 0x00800000u && inexact) {
+        simd_fe z = simd_fe_begin(fpcr | FPCR_RM);
+        volatile float rz = (float)vx;
+        simd_fe_end(z);
+        tiny = (fb_s(rz) & 0x7fffffffu) < 0x00800000u;
+    }
+    return (h & (FPSR_OFC | FPSR_IXC)) | (tiny && inexact ? FPSR_UFC : 0);
+}
+#else
+#define FPSR_SET(bits) ((void)0)
+#endif
 SI double simd_s2d(Cpu *c, float x) {
     uint32_t u = fb_s(fz_s(c, x));
     if (isnan_s(u)) {
+        if (issnan_s(u)) FPSR_SET(FPSR_IOC);
         if (c->fpcr & FPCR_DN) return fv_d(0x7ff8000000000000ull);
         return fv_d(((uint64_t)(u >> 31) << 63) | 0x7ff8000000000000ull | ((uint64_t)(u & 0x3fffff) << 29));
     }
@@ -353,12 +425,24 @@ SN float simd_d2s_slow(uint64_t fpcr, double x) {
 SI float simd_d2s(Cpu *c, double x) {
     uint64_t u = fb_d(fz_d(c, x));
     if (isnan_d(u)) {
+        if (issnan_d(u)) FPSR_SET(FPSR_IOC);
         if (c->fpcr & FPCR_DN) return fv_s(0x7fc00000u);
         return fv_s((uint32_t)(u >> 63) << 31 | 0x7fc00000u | (uint32_t)((u >> 29) & 0x3fffff));
     }
     x = fv_d(u);
     // FZ: tiny before rounding (host FTZ would keep a result rounded up to the smallest normal)
-    if ((c->fpcr & FPCR_FZ) && __builtin_fabs(x) < 0x1p-126 && x != 0) return fv_s((uint32_t)(u >> 63) << 31);
+    if ((c->fpcr & FPCR_FZ) && __builtin_fabs(x) < 0x1p-126 && x != 0) {
+        FPSR_SET(FPSR_UFC);
+        return fv_s((uint32_t)(u >> 63) << 31);
+    }
+#ifdef RT_FPSR
+    {   // quiet: IXC set, round to nearest, |x| in the normal range of single (only IXC is possible)
+        double ax = __builtin_fabs(x);
+        if (__builtin_expect(!((c->fpsr & FPSR_IXC) && !(c->fpcr & FPCR_RM) && ax > 0x1p-126 &&
+                               ax < 0x1.fffffefffffffp+127) && ax != 0 && ax != __builtin_inf(), 0))
+            c->fpsr |= simd_d2s_fl(c->fpcr, x);
+    }
+#endif
     if (__builtin_expect(c->fpcr & FPCR_RM, 0)) return simd_d2s_slow(c->fpcr, x);
     return (float)x;
 }
@@ -367,9 +451,14 @@ SI float simd_d2s_odd(Cpu *c, double x) {
     uint64_t u = fb_d(fz_d(c, x));
     if (isnan_d(u)) return simd_d2s(c, x);
     x = fv_d(u);
-    if ((c->fpcr & FPCR_FZ) && __builtin_fabs(x) < 0x1p-126 && x != 0) return fv_s((uint32_t)(u >> 63) << 31);
+    if ((c->fpcr & FPCR_FZ) && __builtin_fabs(x) < 0x1p-126 && x != 0) {
+        FPSR_SET(FPSR_UFC);
+        return fv_s((uint32_t)(u >> 63) << 31);
+    }
     float f = (float)x;
     if ((double)f != x && x == x) {
+        // options.fpsr: inexact; tiny (below the smallest normal) and inexact: underflow
+        FPSR_SET(FPSR_IXC | (__builtin_fabs(x) < 0x1p-126 ? FPSR_UFC : 0));
         uint32_t b = fb_s(f);
         if (__builtin_fabs((double)f) > __builtin_fabs(x)) b--;
         return fv_s(b | 1);
@@ -392,6 +481,8 @@ SI uint16_t simd_d2h(Cpu *c, uint64_t u) {
     int e = (int)((u >> 52) & 0x7ff);
     uint64_t f = u & ((1ull << 52) - 1);
     if (e == 0x7ff) {
+        // options.fpsr: a signalling NaN, and in the alternative format (no NaN, no infinity) any NaN or infinity
+        if (ahp || (f && !(f >> 51))) FPSR_SET(FPSR_IOC);
         if (f) return ahp ? s : (fpcr & FPCR_DN) ? 0x7e00 : (uint16_t)(s | 0x7e00 | (f >> 42));
         return ahp ? (uint16_t)(s | 0x7fff) : (uint16_t)(s | 0x7c00);
     }
@@ -399,19 +490,27 @@ SI uint16_t simd_d2h(Cpu *c, uint64_t u) {
     uint64_t m = e ? f | (1ull << 52) : f;
     int E = e ? e - 1075 : -1074, ue = e ? e - 1023 : -1023;
     uint64_t q;
-    int bits;
+    int bits, sh = ue < -14 ? -24 - E : 42;
     if (ue < -14) {
-        q = simd_rnd_shift(m, -24 - E, rm, neg);
+        q = simd_rnd_shift(m, sh, rm, neg);
         bits = (int)q;
     } else {
-        q = simd_rnd_shift(m, 42, rm, neg);
+        q = simd_rnd_shift(m, sh, rm, neg);
         bits = ((ue + 14) << 10) + (int)q;
     }
-    if (ahp) return (uint16_t)(s | (bits > 0x7fff ? 0x7fff : bits));
+    int inexact = sh >= 64 ? m != 0 : (m & ((1ull << sh) - 1)) != 0;
+    if (ahp) {
+        if (bits > 0x7fff) FPSR_SET(FPSR_IOC);   // out of range: the largest value, Invalid Operation
+        else if (inexact) FPSR_SET(FPSR_IXC | (ue < -14 ? FPSR_UFC : 0));
+        return (uint16_t)(s | (bits > 0x7fff ? 0x7fff : bits));
+    }
     if (bits >= 0x7c00) {
         int inf = rm == 0 || (rm == 1 && !neg) || (rm == 2 && neg);
+        FPSR_SET(FPSR_OFC | FPSR_IXC);
         return (uint16_t)(s | (inf ? 0x7c00 : 0x7bff));
     }
+    if (inexact) FPSR_SET(FPSR_IXC | (ue < -14 ? FPSR_UFC : 0));
+    (void)inexact;
     return (uint16_t)(s | bits);
 }
 SI uint16_t simd_s2h(Cpu *c, float x) {
@@ -425,6 +524,7 @@ SI uint64_t simd_h2dbits(Cpu *c, uint16_t h) {
     uint64_t s = (uint64_t)(h >> 15) << 63;
     int e = (h >> 10) & 31, f = h & 0x3ff;
     if (e == 31 && !(c->fpcr & FPCR_AHP)) {
+        if (f && !(f & 0x200)) FPSR_SET(FPSR_IOC);
         if (!f) return s | 0x7ff0000000000000ull;
         if (c->fpcr & FPCR_DN) return 0x7ff8000000000000ull;
         return s | 0x7ff8000000000000ull | ((uint64_t)f << 42);
@@ -438,6 +538,8 @@ SI float simd_h2s(Cpu *c, uint16_t h) {
     if (isnan_d(d)) return fv_s((uint32_t)(d >> 63) << 31 | 0x7fc00000u | (uint32_t)((d >> 29) & 0x3fffff));
     return (float)fv_d(d);
 }
+
+#undef FPSR_SET
 
 // ---- scalar FP instructions (FP data processing)
 #define FP_SETS(d, x) (c->v[d] = fb_s(x))
@@ -457,6 +559,158 @@ SI void fp_fma_d(Cpu *c, int na, int nn, int d, int n, int m, int a) {
     if (nn) y = neg_d(y);
     FP_SETD(d, op_d(c, FOP_MADD, x, y, VSF64(m)));
 }
+
+// ---- options.fast_fp: fast float regions (Grapnel nx2/fastfp.py)
+// cradlelift/gen.py lifts a straight run of single-precision arithmetic twice: a fast copy whose adds, subtracts,
+// multiplies, divides, square roots and fused multiply-adds are single host instructions, with the host's exception
+// flags cleared before it and read once after, and the exact copy. rt_ff_begin/rt_ff_end bracket the fast copy; the
+// ops are inline asm so they stay between them, in ARM's operand order.
+//   x86-64: MXCSR masked, round to nearest (RT_FF_ON: FPCR.RMode is nearest), DAZ off, FTZ = FPCR.FZ. A clean run
+//     (no invalid, denormal or underflow flag) is the ARM result; its inexact, overflow and divide-by-zero flags go
+//     into FPSR. Results x86 gets right but not ARM's flags, or under FZ not ARM's value, raise the invalid flag on
+//     purpose (ff_spoil_s): a NaN (x86 propagates NaNs in another order and without ARM's default NaN), exactly the
+//     smallest normal from a multiply, divide or multiply-add (x86 detects tininess after rounding, ARM before), a
+//     subnormal divided by zero. Then the registers the run names are put back and the exact copy runs.
+//   AArch64: the host FPCR is the guest's (FZ, DN, RMode) and the host FPSR the guest's bits: a run is always exact,
+//     its bits are or-ed into FPSR as they are.
+// Grapnel measured its regions at 1.79x on OoT's hottest float function with 0 mismatches in 150,000 calls.
+#ifdef RT_FPSR
+#ifndef RT_FF_ON
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define RT_FF_ON(c) 1
+#elif defined(__x86_64__) || defined(_M_X64)
+#define RT_FF_ON(c) (!((c)->fpcr & FPCR_RM))
+#else
+#define RT_FF_ON(c) 0
+#endif
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+typedef struct { uint64_t fpcr, fpsr; } rt_ff_state;
+SI rt_ff_state rt_ff_begin(const Cpu *c) {
+    rt_ff_state s;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(s.fpcr));
+    __asm__ volatile("mrs %0, fpsr" : "=r"(s.fpsr));
+    uint64_t g = (1ull << 25) | (1ull << 24) | (3ull << 22);   // DN, FZ, RMode
+    __asm__ volatile("msr fpcr, %0" ::"r"((s.fpcr & ~g) | (c->fpcr & g)));
+    __asm__ volatile("msr fpsr, %0" ::"r"(0ull));
+    return s;
+}
+SI int rt_ff_end(Cpu *c, rt_ff_state s) {
+    uint64_t f;
+    __asm__ volatile("mrs %0, fpsr" : "=r"(f));
+    __asm__ volatile("msr fpcr, %0" ::"r"(s.fpcr));
+    __asm__ volatile("msr fpsr, %0" ::"r"(s.fpsr));
+    c->fpsr |= f & 0x9f;
+    return 1;
+}
+#define FF_OP(ins, r, a, b) __asm__ volatile(ins " %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b))
+#define FF_VOP(ins, r, a, b) __asm__ volatile(ins " %0.4s, %1.4s, %2.4s" : "=w"(r) : "w"(a), "w"(b))
+SI float ff_op_s(Cpu *c, int op, float a, float b, float d) {
+    float r;
+    (void)c;
+    switch (op) {
+    case FOP_ADD: FF_OP("fadd", r, a, b); break;
+    case FOP_SUB: FF_OP("fsub", r, a, b); break;
+    case FOP_MUL: FF_OP("fmul", r, a, b); break;
+    case FOP_DIV: FF_OP("fdiv", r, a, b); break;
+    case FOP_SQRT: __asm__ volatile("fsqrt %s0, %s1" : "=w"(r) : "w"(a)); break;
+    default: __asm__ volatile("fmadd %s0, %s1, %s2, %s3" : "=w"(r) : "w"(b), "w"(d), "w"(a)); break;   // a + b*d
+    }
+    return r;
+}
+SI vf32 ff_vop_s(Cpu *c, int op, vf32 a, vf32 b) {
+    vf32 r;
+    (void)c;
+    if (op == FOP_ADD) FF_VOP("fadd", r, a, b);
+    else if (op == FOP_SUB) FF_VOP("fsub", r, a, b);
+    else FF_VOP("fmul", r, a, b);
+    return r;
+}
+#elif defined(__x86_64__) || defined(_M_X64)
+typedef unsigned rt_ff_state;
+SI rt_ff_state rt_ff_begin(const Cpu *c) {
+    unsigned m = _mm_getcsr();
+    _mm_setcsr((m & ~0xE07Fu) | 0x1F80u | (c->fpcr & FPCR_FZ ? 0x8000u : 0));
+    return m;
+}
+SI int rt_ff_end(Cpu *c, rt_ff_state m) {
+    unsigned f = _mm_getcsr();
+    _mm_setcsr(m);
+    if (f & 0x13u) return 0;   // invalid, denormal, underflow: the exact copy
+    c->fpsr |= (f & 0x20u ? FPSR_IXC : 0) | (f & 0x08u ? FPSR_OFC | FPSR_IXC : 0) | (f & 0x04u ? FPSR_DZC : 0);
+    return 1;
+}
+SI void ff_spoil_s(void) {   // a signalling compare of a NaN: the invalid flag
+    __asm__ volatile("comiss %0, %0" : : "x"(_mm_castsi128_ps(_mm_cvtsi32_si128(0x7fc00000))) : "cc");
+}
+SI void ff_guard_s(float r, int tiny) {   // (integer tests on the bits: a float compare would flag a subnormal)
+    uint32_t m = fb_s(r) & 0x7fffffffu;
+    if (__builtin_expect(m > 0x7f800000u || (tiny && m == 0x00800000u), 0)) ff_spoil_s();
+}
+#ifdef __AVX__
+#define FF_OP(ins, r, a, b) __asm__ volatile("v" ins " %2, %1, %0" : "=x"(r) : "x"(a), "x"(b))
+#else
+#define FF_OP(ins, r, a, b) do { (r) = (a); __asm__ volatile(ins " %1, %0" : "+x"(r) : "x"(b)); } while (0)
+#endif
+SI float ff_op_s(Cpu *c, int op, float a, float b, float d) {
+    float r;
+    switch (op) {
+    case FOP_ADD: FF_OP("addss", r, a, b); ff_guard_s(r, 0); break;
+    case FOP_SUB: FF_OP("subss", r, a, b); ff_guard_s(r, 0); break;
+    case FOP_MUL: FF_OP("mulss", r, a, b); ff_guard_s(r, 1); break;
+    case FOP_DIV:
+        if (__builtin_expect((fb_s(b) << 1) == 0 && (fb_s(a) << 1) - 1u < 0x00ffffffu, 0)) ff_spoil_s();
+        FF_OP("divss", r, a, b);
+        ff_guard_s(r, 1);
+        break;
+    case FOP_SQRT: __asm__ volatile("sqrtss %1, %0" : "=x"(r) : "x"(a)); ff_guard_s(r, 0); break;
+    default:
+#ifdef __FMA__
+        r = a;
+        __asm__ volatile("vfmadd231ss %2, %1, %0" : "+x"(r) : "x"(b), "x"(d));   // a + b*d, one rounding
+        ff_guard_s(r, 1);
+#else
+        r = op_s(c, FOP_MADD, a, b, d);   // (no FMA3: the exact helper)
+#endif
+        break;
+    }
+    (void)c;
+    return r;
+}
+SI vf32 ff_vop_s(Cpu *c, int op, vf32 a, vf32 b) {
+    vf32 r;
+    (void)c;
+#ifdef __AVX__
+    if (op == FOP_ADD) __asm__ volatile("vaddps %2, %1, %0" : "=x"(r) : "x"(a), "x"(b));
+    else if (op == FOP_SUB) __asm__ volatile("vsubps %2, %1, %0" : "=x"(r) : "x"(a), "x"(b));
+    else __asm__ volatile("vmulps %2, %1, %0" : "=x"(r) : "x"(a), "x"(b));
+#else
+    r = a;
+    if (op == FOP_ADD) __asm__ volatile("addps %1, %0" : "+x"(r) : "x"(b));
+    else if (op == FOP_SUB) __asm__ volatile("subps %1, %0" : "+x"(r) : "x"(b));
+    else __asm__ volatile("mulps %1, %0" : "+x"(r) : "x"(b));
+#endif
+    vu32 m = (vu32)r & 0x7fffffffu;
+    vs32 bad = (m > 0x7f800000u) | (op == FOP_MUL ? (vs32)(m == 0x00800000u) : (vs32){});
+    if (__builtin_expect(__builtin_reduce_or(bad) != 0, 0)) ff_spoil_s();
+    return r;
+}
+#else   // no host flags to read: the fast copies are never run (RT_FF_ON is 0) and name the exact helpers
+typedef int rt_ff_state;
+SI rt_ff_state rt_ff_begin(const Cpu *c) { (void)c; return 0; }
+SI int rt_ff_end(Cpu *c, rt_ff_state s) { (void)c; (void)s; return 0; }
+SI float ff_op_s(Cpu *c, int op, float a, float b, float d) { return op_s(c, op, a, b, d); }
+SI vf32 ff_vop_s(Cpu *c, int op, vf32 a, vf32 b) { return vop_s(c, op, a, b, (vf32){}); }
+#endif
+SI void ff_fp_op_s(Cpu *c, int op, int d, int n, int m) { c->v[d] = fb_s(ff_op_s(c, op, VSF32(n), VSF32(m), 0)); }
+SI void ff_fp_fma_s(Cpu *c, int na, int nn, int d, int n, int m, int a) {
+    float x = VSF32(a), y = VSF32(n);
+    if (na) x = neg_s(x);
+    if (nn) y = neg_s(y);
+    c->v[d] = fb_s(ff_op_s(c, FOP_MADD, x, y, VSF32(m)));
+}
+#define SV_FF_S(op, Q, d, n, m, a) VW(vf32, Q, d, ff_vop_s(c, op, n, m))
+#endif
 
 // ---- integer lanes (complex ops run lane by lane; constant sizes fold to plain loads/stores)
 SI uint64_t lmask(int sz) { return sz == 3 ? ~0ull : (1ull << (8 << sz)) - 1; }
@@ -488,6 +742,20 @@ SI uint64_t sat_u(__int128 v, int sz) {
     return (uint64_t)(v > hi ? hi : v < 0 ? 0 : v);
 }
 SI uint64_t sat_uu(unsigned __int128 v, int sz) { return v > lmask(sz) ? lmask(sz) : (uint64_t)v; }
+// The same, setting *q when they saturate (options.fpsr: QC)
+SI uint64_t sat_sq(__int128 v, int sz, int *q) {
+    __int128 hi = ((__int128)1 << ((8 << sz) - 1)) - 1, lo = -hi - 1;
+    if (v > hi || v < lo) *q = 1;
+    return sat_s(v, sz);
+}
+SI uint64_t sat_uq(__int128 v, int sz, int *q) {
+    if (v > ((__int128)1 << (8 << sz)) - 1 || v < 0) *q = 1;
+    return sat_u(v, sz);
+}
+SI uint64_t sat_uuq(unsigned __int128 v, int sz, int *q) {
+    if (v > lmask(sz)) *q = 1;
+    return sat_uu(v, sz);
+}
 SI __int128 shl128(__int128 v, int s) { return (__int128)((unsigned __int128)v << s); }
 // right shift by s >= 1 with optional rounding, as an infinite-precision value
 SI __int128 lshr_s(int64_t v, int s, int rnd) {
@@ -523,7 +791,11 @@ enum {
 };
 #define LOP_U 256 // unsigned variant flag
 
-SI uint64_t lop(int op, int sz, uint64_t a, uint64_t b, uint64_t d) {
+// *q is set when a saturating op saturates (QC)
+#define sat_s(v, z) sat_sq(v, z, q)
+#define sat_u(v, z) sat_uq(v, z, q)
+#define sat_uu(v, z) sat_uuq(v, z, q)
+SI uint64_t lopq(int op, int sz, uint64_t a, uint64_t b, uint64_t d, int *q) {
     int u = op >> 8, es = 8 << sz;
     op &= 255;
     int64_t sa = lsx(a, sz), sb = lsx(b, sz);
@@ -613,6 +885,13 @@ SI uint64_t lop(int op, int sz, uint64_t a, uint64_t b, uint64_t d) {
     }
     return 0;
 }
+#undef sat_s
+#undef sat_u
+#undef sat_uu
+SI uint64_t lop(int op, int sz, uint64_t a, uint64_t b, uint64_t d) {
+    int q = 0;
+    return lopq(op, sz, a, b, d, &q);
+}
 
 // Generic lane loop: ne lanes; result lane i (size szd) goes to lane offd+i of d (other lanes kept when keep,
 // else zero); a = n lane offn+i (size szn), b = m lane offm+i (size szm), or lane bidx of m when bidx >= 0,
@@ -620,10 +899,15 @@ SI uint64_t lop(int op, int sz, uint64_t a, uint64_t b, uint64_t d) {
 SI void sl_gen(Cpu *c, int op, int sz, int ne, int d, int szd, int offd, int keep, int n, int szn, int offn, int m,
                int szm, int offm, int bidx, uint64_t bimm) {
     u128 a = c->v[n], b = m >= 0 ? c->v[m] : 0, o = c->v[d], r = keep ? o : 0;
+    int q = 0;
     for (int i = 0; i < ne; i++) {
         uint64_t y = m < 0 ? bimm : lget(&b, szm, bidx >= 0 ? bidx : offm + i);
-        lset(&r, szd, offd + i, lop(op, sz, lget(&a, szn, offn + i), y, lget(&o, szd, offd + i)));
+        lset(&r, szd, offd + i, lopq(op, sz, lget(&a, szn, offn + i), y, lget(&o, szd, offd + i), &q));
     }
+#ifdef RT_FPSR
+    if (q) c->fpsr |= FPSR_QC;   // options.fpsr: a lane saturated
+#endif
+    (void)q;
     c->v[d] = r;
 }
 // SADDLP/UADDLP/SADALP/UADALP
@@ -658,8 +942,13 @@ SI void sl_pmull64(Cpu *c, int part, int d, int n, int m) {
 // ---- FP vector helpers: lanes of the 64-bit form are computed on a zero upper half
 SI vf32 vsplat_s(vf32 v, int i, int Q) { float x = v[i]; return Q ? (vf32){x, x, x, x} : (vf32){x, x, 0, 0}; }
 SI vf64 vsplat_d(vf64 v, int i, int Q) { double x = v[i]; (void)Q; return (vf64){x, x}; }
+#ifdef RT_FPSR   // options.fpsr: the bits of the Q lanes only
+#define SV_FOP_S(op, Q, d, n, m, a) VW(vf32, Q, d, vopq_s(c, op, Q, n, m, a))
+#define SV_FOP_D(op, Q, d, n, m, a) VW(vf64, Q, d, vopq_d(c, op, Q, n, m, a))
+#else
 #define SV_FOP_S(op, Q, d, n, m, a) VW(vf32, Q, d, vop_s(c, op, n, m, a))
 #define SV_FOP_D(op, Q, d, n, m, a) VW(vf64, Q, d, vop_d(c, op, n, m, a))
+#endif
 SI vf32 vneg_s(vf32 v) { return (vf32)((vu32)v ^ 0x80000000u); }
 SI vf64 vneg_d(vf64 v) { return (vf64)((vu64)v ^ 0x8000000000000000ull); }
 SI float pair_s(Cpu *c, int op, float a, float b) { return op_s(c, op, a, b, 0); }
@@ -682,6 +971,9 @@ SI vu64 vtoint_d(Cpu *c, vf64 v, int rm, int fbits, int uns) {
 }
 SI vf32 vfromint_s(Cpu *c, vu32 v, int fbits, int uns) {
     vf32 r;
+#ifdef RT_FPSR
+    for (int i = 0; i < 4; i++) fromint_flags_s(c, v[i], 32, uns);
+#endif
     if (!(c->fpcr & FPCR_RM)) {
         r = uns ? CVT(v, vf32) : CVT((vs32)v, vf32);
         if (fbits) r = r / (float)(1ull << (fbits - 1)) / 2.0f;
@@ -699,6 +991,11 @@ SI vf32 vrecpe_s(Cpu *c, vf32 v) { for (int i = 0; i < 4; i++) v[i] = recpe_s(c,
 SI vf64 vrecpe_d(Cpu *c, vf64 v) { for (int i = 0; i < 2; i++) v[i] = recpe_d(c, v[i]); return v; }
 SI vf32 vrsqrte_s(Cpu *c, vf32 v) { for (int i = 0; i < 4; i++) v[i] = rsqrte_s(c, v[i]); return v; }
 SI vf64 vrsqrte_d(Cpu *c, vf64 v) { for (int i = 0; i < 2; i++) v[i] = rsqrte_d(c, v[i]); return v; }
+// options.fpsr: the Q lanes only (a zero upper lane of the 64-bit form would raise DZC)
+SI vf32 vrecpeq_s(Cpu *c, vf32 v, int Q) { for (int i = 0; i < (Q ? 4 : 2); i++) v[i] = recpe_s(c, v[i]); return v; }
+SI vf64 vrecpeq_d(Cpu *c, vf64 v, int Q) { for (int i = 0; i < (Q ? 2 : 1); i++) v[i] = recpe_d(c, v[i]); return v; }
+SI vf32 vrsqrteq_s(Cpu *c, vf32 v, int Q) { for (int i = 0; i < (Q ? 4 : 2); i++) v[i] = rsqrte_s(c, v[i]); return v; }
+SI vf64 vrsqrteq_d(Cpu *c, vf64 v, int Q) { for (int i = 0; i < (Q ? 2 : 1); i++) v[i] = rsqrte_d(c, v[i]); return v; }
 
 // FCVTL/FCVTL2 (h->s, s->d), FCVTN/FCVTN2 (s->h, d->s), FCVTXN/FCVTXN2
 SI void sv_fcvtl(Cpu *c, int sz, int part, int d, int n) {

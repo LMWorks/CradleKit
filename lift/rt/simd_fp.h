@@ -27,8 +27,23 @@ SI T FN(flush)(T x) {
     __asm__("" : "+r"(u));
     return FN(fv)(FN(isden)(u) ? u & SGN : u);
 }
-// FPCR.FZ input flush for helpers that run host FP.
+// The bits of x, opaque to the compiler: a bit test on them is not turned into an FP compare, which the host's
+// flush-to-zero (FPCR.FZ mirrored) would answer for a denormal as for zero (the same reason as in FN(flush)).
+SI U FN(ob)(T x) {
+    U u = FN(fb)(x);
+    __asm__("" : "+r"(u));
+    return u;
+}
+// FPCR.FZ input flush for helpers that run host FP (options.fpsr: a flushed input raises IDC).
+#ifdef RT_FPSR
+SI T FN(fz)(Cpu *c, T x) {
+    if (!(c->fpcr & FPCR_FZ)) return x;
+    if (__builtin_expect(FN(isden)(FN(ob)(x)), 0)) c->fpsr |= FPSR_IDC;
+    return FN(flush)(x);
+}
+#else
 SI T FN(fz)(Cpu *c, T x) { return c->fpcr & FPCR_FZ ? FN(flush)(x) : x; }
+#endif
 SI T FN(neg)(T x) { return FN(fv)(FN(fb)(x) ^ SGN); }
 
 // FPProcessNaN(s): first signalling NaN (quietened), else first quiet NaN, else (invalid op) default NaN
@@ -84,7 +99,7 @@ SN T FN(rsqrts)(T a, T b) {
 
 // ARM result for a lane flagged by FBAD (operands already flushed).
 SN T FN(fix)(uint64_t fpcr, int op, T a, T b, T d) {
-    U x = FN(fb)(a), y = FN(fb)(b), z = FN(fb)(d);
+    U x = FN(ob)(a), y = FN(ob)(b), z = FN(ob)(d);
     int nan = FN(isnan)(x) || FN(isnan)(y);
     switch (op) {
     case FOP_SQRT: return FN(nan1)(fpcr, a); // NaN in, or negative -> default NaN
@@ -176,7 +191,81 @@ SI T FN(op_fpcr)(uint64_t fpcr, int op, T a, T b, T d) {
     if (__builtin_expect(op == FOP_RSQRTS ? FREDO(op, r) : !FOK(r), 0)) r = FN(redo)(fpcr, op, a, b, d, r);
     return r;
 }
+#ifdef RT_FPSR
+// options.fpsr: the bits of one operation (the comment above simd_fe_begin in simd.h). Cold: only reached when the
+// result alone does not show that IXC, already set, is all it can have raised.
+SN uint32_t FN(fl)(uint64_t fpcr, int op, T a, T b, T d) {
+#pragma STDC FENV_ACCESS ON
+    uint32_t f = 0;
+    int madd = op == FOP_MADD, unary = op == FOP_SQRT;
+    if (fpcr & FPCR_FZ) {
+        if (FN(isden)(FN(ob)(a)) || (!unary && FN(isden)(FN(ob)(b))) || (madd && FN(isden)(FN(ob)(d)))) f |= FPSR_IDC;
+        a = FN(flush)(a), b = FN(flush)(b), d = FN(flush)(d);
+    }
+    U x = FN(ob)(a), y = FN(ob)(b), z = FN(ob)(d);
+    int nan = FN(isnan)(x) || (!unary && FN(isnan)(y)) || (madd && FN(isnan)(z));
+    if (FN(issnan)(x) || (!unary && FN(issnan)(y)) || (madd && FN(issnan)(z))) return f | FPSR_IOC;
+    if (FMINMAX(op)) return f;
+    if (nan) {   // quiet NaNs propagate silently, but for the addend of an invalid product (FPMulAdd)
+        if (madd && FN(isqnan)(x) && ((FN(isinf)(y) && FN(iszero)(z)) || (FN(iszero)(y) && FN(isinf)(z))))
+            f |= FPSR_IOC;
+        return f;
+    }
+    if ((op == FOP_MULX || op == FOP_RECPS || op == FOP_RSQRTS) &&
+        ((FN(isinf)(x) && FN(iszero)(y)) || (FN(iszero)(x) && FN(isinf)(y))))
+        return f;   // the defined results 2, 2, 1.5: no exception
+    simd_fe s = simd_fe_begin(fpcr);
+    volatile T va = a, vb = b, vd = d;
+    volatile T vr = op == FOP_RSQRTS ? FN(rsqrts)(va, vb) : FCALC(op, va, vb, vd, K);
+    uint32_t h = simd_fe_end(s);
+    T r = vr;
+    f |= h & (FPSR_IOC | FPSR_DZC);
+    if (h & (FPSR_IOC | FPSR_DZC)) return f;
+    int inexact = !!(h & FPSR_IXC);
+    U m = FN(fb)(r) & ~SGN;
+    // tiny before rounding: below the smallest normal, or rounded up to it from below (decided toward zero)
+    int tiny = (m < MINN && (m || inexact));
+    if (!tiny && m == MINN && inexact) {
+        simd_fe z2 = simd_fe_begin(fpcr | FPCR_RM);
+        volatile T vz = op == FOP_RSQRTS ? FN(rsqrts)(va, vb) : FCALC(op, va, vb, vd, K);
+        simd_fe_end(z2);
+        tiny = (FN(fb)(vz) & ~SGN) < MINN;
+    }
+    if (tiny && (fpcr & FPCR_FZ)) return f | FPSR_UFC;   // flushed to zero: underflow alone
+    if (inexact) f |= FPSR_IXC | (tiny ? FPSR_UFC : 0);
+    return f | (h & FPSR_OFC);
+}
+// Nothing but IXC can have been raised, and IXC already is: finite operands not flushed, a finite result above the
+// smallest normal in magnitude (or an exact zero sum), round to nearest (directed rounding saturates on overflow).
+SI int FN(fquiet)(Cpu *c, int op, T a, T b, T d, T r) {
+    uint64_t fpcr = c->fpcr;
+    if (!(c->fpsr & FPSR_IXC) || (fpcr & FPCR_RM)) return 0;
+    T ar = __builtin_elementwise_abs(r);
+    if (!(ar > FN(fv)(MINN) && ar < K(INFINITY)) &&
+        !(ar == K(0) && (op == FOP_ADD || op == FOP_SUB || op == FOP_ABD)))
+        return 0;
+    if (FMINMAX(op) || (fpcr & FPCR_FZ)) {   // NaN operands, IDC: flushed or compared operands
+        if (FN(isnan)(FN(fb)(a)) || FN(isnan)(FN(fb)(b))) return 0;
+        if ((fpcr & FPCR_FZ) && (FN(isden)(FN(ob)(a)) || FN(isden)(FN(ob)(b)) || FN(isden)(FN(ob)(d)))) return 0;
+    }
+    return 1;
+}
+static __attribute__((noinline, cold)) void FN(op_fl)(Cpu *c, int op, T a, T b, T d, T r) {
+    if (!FN(fquiet)(c, op, a, b, d, r)) c->fpsr |= FN(fl)(c->fpcr, op, a, b, op == FOP_MADD ? d : 0);
+}
+SI T FN(op)(Cpu *c, int op, T a, T b, T d) {
+    T r = FN(op_fpcr)(c->fpcr, op, a, b, d);
+    // inline, the common case of fquiet: IXC set, round to nearest without FZ, a finite result above the smallest
+    // normal; everything else out of line
+    T ar = __builtin_elementwise_abs(r);
+    if (__builtin_expect(!(c->fpsr & FPSR_IXC) || (c->fpcr & (FPCR_RM | FPCR_FZ)) || FMINMAX(op) ||
+                         !(ar > FN(fv)(MINN) && ar < K(INFINITY)), 0))
+        FN(op_fl)(c, op, a, b, op == FOP_MADD ? d : 0, r);
+    return r;
+}
+#else
 SI T FN(op)(Cpu *c, int op, T a, T b, T d) { return FN(op_fpcr)(c->fpcr, op, a, b, d); }
+#endif
 
 SN VT FN(vslow)(uint64_t fpcr, int op, VT a, VT b, VT d) {
     VT r;
@@ -216,6 +305,37 @@ SI VT FN(vop)(Cpu *c, int op, VT a, VT b, VT d) {
 }
 
 SI VT FN(vfz)(Cpu *c, VT a) { return c->fpcr & FPCR_FZ ? FN(vflush)(a) : a; }
+#ifdef RT_FPSR
+// options.fpsr: a vector op's bits from its Q lanes (the others hold zeros of the 64-bit form)
+static __attribute__((noinline, cold)) void FN(vopq_fl)(Cpu *c, int op, int Q, VT a, VT b, VT d, VT r) {
+    int nl = Q ? NL : NL / 2;
+    for (int i = 0; i < nl; i++)
+        if (!FN(fquiet)(c, op, a[i], b[i], op == FOP_MADD ? d[i] : 0, r[i]))
+            c->fpsr |= FN(fl)(c->fpcr, op, a[i], b[i], op == FOP_MADD ? d[i] : 0);
+}
+SI VT FN(vopq)(Cpu *c, int op, int Q, VT a, VT b, VT d) {
+    VT r = FN(vop)(c, op, a, b, d);
+    // quiet when IXC is set, FPCR is round to nearest without FZ (no operand flushed), and every lane's result is
+    // finite above the smallest normal (the upper lanes of the 64-bit form hold zeros: counted as quiet there)
+    VT ar = __builtin_elementwise_abs(r);
+    VTS ok = (ar > VK(FN(fv)(MINN))) & (ar < VK(INFINITY));
+    for (int i = Q ? NL : NL / 2; i < NL; i++) ok[i] = -1;
+    if (__builtin_expect(!(c->fpsr & FPSR_IXC) || (c->fpcr & (FPCR_RM | FPCR_FZ)) || FMINMAX(op) ||
+                         __builtin_reduce_and(ok) == 0, 0))
+        FN(vopq_fl)(c, op, Q, a, b, d, r);
+    return r;
+}
+// compares: IOC for a signalling NaN, for any NaN when the compare signals (FCMPE, FCMGE/GT, FACGE/GT); IDC
+SI void FN(cmpfl)(Cpu *c, T a, T b, int sig) {
+    U x = FN(ob)(a), y = FN(ob)(b);
+    if (__builtin_expect(FN(isnan)(x) || FN(isnan)(y), 0) && (sig || FN(issnan)(x) || FN(issnan)(y)))
+        c->fpsr |= FPSR_IOC;
+    if ((c->fpcr & FPCR_FZ) && (FN(isden)(x) || FN(isden)(y))) c->fpsr |= FPSR_IDC;
+}
+#define FPSR_CMP(c, a, b, sig) FN(cmpfl)(c, a, b, sig)
+#else
+#define FPSR_CMP(c, a, b, sig) ((void)0)
+#endif
 
 // ---- compares
 // On x86-64, rt_fpcr_sync keeps MXCSR.DAZ == FPCR.FZ so host SSE/AVX compares already flush denormal inputs to zero in
@@ -225,6 +345,7 @@ SI VT FN(vfz)(Cpu *c, VT a) { return c->fpcr & FPCR_FZ ? FN(vflush)(a) : a; }
 // set came out "not equal" (tests/flags_check.py on x86-64, 29/11/2026). The asm emits no instruction.
 #define SIMD_OPAQUE_FP(a, b) __asm__("" : "+x"(a), "+x"(b))
 SI uint64_t FN(cmp)(Cpu *c, T a, T b) { // FCMP NZCV
+    FPSR_CMP(c, a, b, 0);
 #if !(defined(__x86_64__) || defined(_M_X64))
     a = FN(fz)(c, a), b = FN(fz)(c, b);
 #else
@@ -234,8 +355,17 @@ SI uint64_t FN(cmp)(Cpu *c, T a, T b) { // FCMP NZCV
     return ((uint64_t)(a < b) << 31) | ((uint64_t)(a == b) << 30) |
            ((uint64_t)!(a < b) << 29) | ((uint64_t)!(a <= b || a > b) << 28);
 }
+#ifdef RT_FPSR
+SI uint64_t FN(cmpe)(Cpu *c, T a, T b) { // FCMPE, FCCMPE (options.fpsr): FCMP that signals on a quiet NaN too
+    FPSR_CMP(c, a, b, 1);
+    return FN(cmp)(c, a, b);
+}
+#endif
 // FCMEQ/FCMGE/FCMGT/FACGE/FACGT (op 0..4)
 SI VTU FN(vcmp)(Cpu *c, int op, VT a, VT b) {
+#ifdef RT_FPSR
+    for (int i = 0; i < NL; i++) FPSR_CMP(c, a[i], b[i], op != 0);
+#endif
 #if !(defined(__x86_64__) || defined(_M_X64))
     a = FN(vfz)(c, a), b = FN(vfz)(c, b);
 #else
@@ -261,17 +391,34 @@ SI T FN(rnd)(T x, int rm) {
     }
 }
 SI T FN(frint)(Cpu *c, T x, int rm) {
-#if defined(__x86_64__) || defined(_M_X64)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(RT_FPSR)
     if (rm == 4) x = FN(fz)(c, x);   // vroundss/sd obeys MXCSR.DAZ; roundf/round may not
 #else
-    x = FN(fz)(c, x);
+    x = FN(fz)(c, x);   // (options.fpsr: always, for IDC)
 #endif
+    int exact = rm == 5;   // FRINTX: inexact raises IXC
     if (rm >= 5) rm = (int)((c->fpcr >> 22) & 3);
     T r = FN(rnd)(x, rm);
-    if (__builtin_expect(r != r, 0)) r = FN(nan1)(c->fpcr, x);
+    if (__builtin_expect(r != r, 0)) {
+#ifdef RT_FPSR
+        if (FN(issnan)(FN(fb)(x))) c->fpsr |= FPSR_IOC;
+#endif
+        r = FN(nan1)(c->fpcr, x);
+    }
+#ifdef RT_FPSR
+    else if (exact && r != x) c->fpsr |= FPSR_IXC;
+#endif
+    (void)exact;
     return r;
 }
 SI VT FN(vfrint)(Cpu *c, VT x, int rm) {
+#ifdef RT_FPSR
+    {   // options.fpsr: lane by lane through frint (IDC, IOC, FRINTX's IXC)
+        VT r;
+        for (int i = 0; i < NL; i++) r[i] = FN(frint)(c, x[i], rm);
+        return r;
+    }
+#endif
 #if defined(__x86_64__) || defined(_M_X64)
     if (rm == 4) x = FN(vfz)(c, x);
 #else
@@ -295,15 +442,32 @@ SI VT FN(vfrint)(Cpu *c, VT x, int rm) {
 }
 
 // ---- FP -> integer (FCVT[NPMZA][SU], fixed point): saturating, NaN -> 0. ib = 32/64.
+#ifdef RT_FPSR
+// options.fpsr: NaN or out of range raise IOC (the result saturates), otherwise an inexact result IXC
+#define FPSR_TOINT(bad, r, x) (c->fpsr |= (bad) ? FPSR_IOC : (r) != (x) ? FPSR_IXC : 0)
+#else
+#define FPSR_TOINT(bad, r, x) ((void)0)
+#endif
 SI uint64_t FN(toint)(Cpu *c, T x, int rm, int fbits, int ib, int uns) {
-#if defined(__x86_64__) || defined(_M_X64)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(RT_FPSR)
     if (rm == 4) x = FN(fz)(c, x);
 #else
     x = FN(fz)(c, x);
 #endif
     if (fbits) x = x * (T)(1ull << (fbits - 1)) * K(2);
     T r = FN(rnd)(x, rm);
-    if (r != r) return 0;
+    if (r != r) {
+        FPSR_TOINT(1, r, x);
+        return 0;
+    }
+#ifdef RT_FPSR
+    {
+        T lo = uns ? K(0) : ib == 32 ? K(-2147483648.0) : K(-9223372036854775808.0);
+        T hi = uns ? (ib == 32 ? K(4294967296.0) : K(18446744073709551616.0))
+                   : (ib == 32 ? K(2147483648.0) : K(9223372036854775808.0));
+        FPSR_TOINT(r < lo || r >= hi, r, x);
+    }
+#endif
     if (uns) {
         if (r <= K(0)) return 0;
         if (ib == 32) return r >= K(4294967296.0) ? 0xffffffffull : (uint32_t)r;
@@ -327,8 +491,30 @@ SN T FN(fromint_slow)(uint64_t fpcr, uint64_t v, int ib, int uns, int fbits) {
     if (fbits) x = x / (T)(1ull << (fbits - 1)) / K(2);
     return x;
 }
+#ifdef RT_FPSR
+// options.fpsr: IXC when the integer does not convert exactly (the host's flag in the FPCR rounding mode)
+SN uint32_t FN(fromint_fl)(uint64_t fpcr, uint64_t v, int ib, int uns) {
+#pragma STDC FENV_ACCESS ON
+    simd_fe s = simd_fe_begin(fpcr);
+    volatile uint64_t vv = v;
+    volatile T r;
+    if (uns) r = ib == 32 ? (T)(uint32_t)vv : (T)vv;
+    else r = ib == 32 ? (T)(int32_t)vv : (T)(int64_t)vv;
+    (void)r;
+    return simd_fe_end(s) & FPSR_IXC;
+}
+SI void FN(fromint_flags)(Cpu *c, uint64_t v, int ib, int uns) {
+    uint64_t m = uns ? (ib == 32 ? (uint32_t)v : v) : (uint64_t)(ib == 32 ? (int64_t)(int32_t)v : (int64_t)v);
+    if (!uns && (int64_t)m < 0) m = 0 - m;
+    if (__builtin_expect(m >> (MB + 1), 0)) c->fpsr |= FN(fromint_fl)(c->fpcr, v, ib, uns);
+}
+#else
+#define fromint_flags_s(c, v, ib, uns) ((void)0)
+#define fromint_flags_d(c, v, ib, uns) ((void)0)
+#endif
 SI T FN(fromint)(Cpu *c, uint64_t v, int ib, int uns, int fbits) {
     uint64_t fpcr = c->fpcr;
+    FN(fromint_flags)(c, v, ib, uns);
     if (__builtin_expect(fpcr & FPCR_RM, 0)) return FN(fromint_slow)(fpcr, v, ib, uns, fbits);
     T r;
     if (uns) r = ib == 32 ? (T)(uint32_t)v : (T)v;
@@ -338,20 +524,35 @@ SI T FN(fromint)(Cpu *c, uint64_t v, int ib, int uns, int fbits) {
 }
 
 // ---- reciprocal estimates (bit-exact ARMv8.0 pseudocode)
+#ifdef RT_FPSR
+#define FPSR_SET(bits) (c->fpsr |= (bits))
+#else
+#define FPSR_SET(bits) ((void)0)
+#endif
 SI T FN(recpe)(Cpu *c, T a) {
     U x = FN(fb)(FN(fz)(c, a)), s = x & SGN;
-    if (FN(isnan)(x)) return FN(nan1)(c->fpcr, a);
+    if (FN(isnan)(x)) {
+        if (FN(issnan)(x)) FPSR_SET(FPSR_IOC);
+        return FN(nan1)(c->fpcr, a);
+    }
     if (FN(isinf)(x)) return FN(fv)(s);
-    if (FN(iszero)(x)) return FN(fv)(s | EXPM);
+    if (FN(iszero)(x)) {
+        FPSR_SET(FPSR_DZC);
+        return FN(fv)(s | EXPM);
+    }
     U mag = x & ~SGN;
     if (mag < ((U)1 << (MB - 2))) { // |x| < 2^(emin - 2): result overflows
         int rm = (c->fpcr >> 22) & 3;
         int inf = rm == 0 || (rm == 1 && !s) || (rm == 2 && s);
+        FPSR_SET(FPSR_OFC | FPSR_IXC);
         return FN(fv)(s | (inf ? EXPM : EXPM - 1));
     }
     int64_t e = (int64_t)(mag >> MB);
     U frac = mag & (((U)1 << MB) - 1);
-    if ((c->fpcr & FPCR_FZ) && e >= (int64_t)((1 << EB) - 3)) return FN(fv)(s); // result would be tiny
+    if ((c->fpcr & FPCR_FZ) && e >= (int64_t)((1 << EB) - 3)) { // result would be tiny
+        FPSR_SET(FPSR_UFC);
+        return FN(fv)(s);
+    }
     if (e == 0) {
         if (!(frac >> (MB - 1))) e = -1, frac = (frac << 2) & (((U)1 << MB) - 1);
         else frac = (frac << 1) & (((U)1 << MB) - 1);
@@ -366,9 +567,18 @@ SI T FN(recpe)(Cpu *c, T a) {
 }
 SI T FN(rsqrte)(Cpu *c, T a) {
     U x = FN(fb)(FN(fz)(c, a)), s = x & SGN;
-    if (FN(isnan)(x)) return FN(nan1)(c->fpcr, a);
-    if (FN(iszero)(x)) return FN(fv)(s | EXPM);
-    if (s) return FN(fv)(DNAN);
+    if (FN(isnan)(x)) {
+        if (FN(issnan)(x)) FPSR_SET(FPSR_IOC);
+        return FN(nan1)(c->fpcr, a);
+    }
+    if (FN(iszero)(x)) {
+        FPSR_SET(FPSR_DZC);
+        return FN(fv)(s | EXPM);
+    }
+    if (s) {
+        FPSR_SET(FPSR_IOC);
+        return FN(fv)(DNAN);
+    }
     if (FN(isinf)(x)) return K(0);
     int64_t e = (int64_t)(x >> MB);
     U frac = x & (((U)1 << MB) - 1);
@@ -383,7 +593,10 @@ SI T FN(rsqrte)(Cpu *c, T a) {
 }
 SI T FN(recpx)(Cpu *c, T a) {
     U x = FN(fb)(FN(fz)(c, a)), s = x & SGN;
-    if (FN(isnan)(x)) return FN(nan1)(c->fpcr, a);
+    if (FN(isnan)(x)) {
+        if (FN(issnan)(x)) FPSR_SET(FPSR_IOC);
+        return FN(nan1)(c->fpcr, a);
+    }
     if (!(x & EXPM)) return FN(fv)(s | (EXPM - MINN));
     return FN(fv)(s | (~x & EXPM));
 }
@@ -393,6 +606,7 @@ SI T FN(recpx)(Cpu *c, T a) {
 // keeps MXCSR.DAZ == FPCR.FZ so host compares already flush denormal inputs in hardware (gen.py disables lazy FCMP in
 // functions that execute MSR FPCR / rt_fpcr_sync).
 SI void FN(ffcmp)(Flags *f, Cpu *c, T a, T b) {
+    FPSR_CMP(c, a, b, 0);
 #if !(defined(__x86_64__) || defined(_M_X64))
     a = FN(fz)(c, a), b = FN(fz)(c, b);
 #else
@@ -426,6 +640,9 @@ SI uint64_t FN(fnz_fcmp)(const Flags *f) {
 }
 
 #undef SIMD_OPAQUE_FP
+#undef FPSR_CMP
+#undef FPSR_TOINT
+#undef FPSR_SET
 #undef FN
 #undef SGN
 #undef EXPM

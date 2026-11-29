@@ -90,7 +90,8 @@ class Gen(unittest.TestCase):
             for c in sorted(out.glob('main/*.c')):
                 subprocess.check_call(['clang', '-target', target, *flags, '-O1', '-fno-strict-aliasing', '-Wall',
                                        '-Wno-unused-label', '-Werror', *[f'-D{d}' for d in defines],
-                                       '-I', str(ROOT / 'rt'), '-I', str(out), '-c', str(c), '-o', os.devnull])
+                                       '-I', str(ROOT / 'rt'), '-I', str(ROOT.parent / 'include'), '-I', str(out),
+                                       '-c', str(c), '-o', os.devnull])
 
     def text(self, out):
         return ''.join(p.read_text() for p in sorted(out.glob('main/main_0*.c')))
@@ -137,11 +138,14 @@ class Gen(unittest.TestCase):
             self.compile(out, ['RT_MEM_BASE=0'])
         self.assertNotIn('RT_MEM_BASE', (self.lift('nobase', '') / 'layout.h').read_text())
 
-    def test_not_yet(self):
-        prof = sample.WORK / 'poll.toml'
-        prof.write_text('[options]\nfpsr = true\n')
-        with self.assertRaisesRegex(ValueError, 'fpsr: not implemented yet'):
-            profile.load(prof)
+    def test_grapnel_options(self):
+        # every Grapnel option at once: the C compiles for both hosts (rt/ with CradleKit's include/ for the marks)
+        out = self.lift('grapnel', 'loop_poll = true\nmem_base = 0x100000000000\ndirty_marks = true\nfpsr = true\n'
+                                   'fast_fp = true\n')
+        t = self.text(out)
+        for s in ('RT_POLL_PENDING(c)', 'RT_MARK(', '#define RT_FPSR 1', '#define RT_DIRTY_MARKS 1', 'RT_HOST('):
+            self.assertIn(s, t)
+        self.compile(out)
 
 
 if __name__ == '__main__':

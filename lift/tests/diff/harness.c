@@ -119,8 +119,8 @@ static uint32_t crc32_buf(const uint8_t *p, size_t n) {
 }
 
 // Layouts match IN_FMT / OUT_FMT in tests/diff/common.py.
-struct In { uint64_t k, fpcr, x[32], sp, nzcv; __uint128_t v[32]; uint64_t memchk, stubs; };
-struct Out { uint64_t x[32], sp, nzcv, pc, mem; __uint128_t v[32]; };
+struct In { uint64_t k, fpcr, x[32], sp, nzcv; __uint128_t v[32]; uint64_t memchk, stubs, fpsr, pad; };
+struct Out { uint64_t x[32], sp, nzcv, pc, mem; __uint128_t v[32]; uint64_t fpsr, pad; };
 
 int main(int argc, char **argv) {
     if (argc < 6 || (argc - 4) % 2) {
@@ -153,6 +153,7 @@ int main(int argc, char **argv) {
         c.sp = in.sp;
         c.nzcv = in.nzcv;
         c.fpcr = in.fpcr;
+        c.fpsr = in.fpsr;   // options.fpsr: the cumulative bits before the instruction
         rt_fpcr_sync(&c);
         memcpy(c.v, in.v, sizeof c.v);
         c.excl_addr = ~0ull;
@@ -181,6 +182,7 @@ int main(int argc, char **argv) {
             memcpy(buf, pristine, BUF_SIZE);
         }
         memcpy(out.v, c.v, sizeof out.v);
+        out.fpsr = c.fpsr;
         fwrite(&out, sizeof out, 1, o);
         // Flushed per case so a crash leaves the completed cases readable.
         fflush(o);

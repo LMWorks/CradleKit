@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from cradlelift import layout, lz4block  # noqa: E402
 from cradlelift.lifter import Lifter  # noqa: E402
-from cradlelift.options import NOT_YET, Options, OptionError  # noqa: E402
+from cradlelift.options import Options, OptionError  # noqa: E402
 
 PC = 0x7000001000
 
@@ -56,10 +56,11 @@ class Layout(unittest.TestCase):
 
 
 class OptionChecks(unittest.TestCase):
-    def test_not_yet(self):
-        for name in NOT_YET:
-            with self.assertRaisesRegex(OptionError, 'not implemented yet'):
-                Options(**{name: 1 if name == 'mem_base' else True})
+    def test_grapnel_options(self):
+        # Grapnel's options are accepted (no longer "not implemented yet") and off by default
+        o = Options(loop_poll=True, mem_base=0x1000, dirty_marks=True, fpsr=True, fast_fp=True)
+        self.assertEqual(set(o.changed()), {'loop_poll', 'mem_base', 'dirty_marks', 'fpsr', 'fast_fp'})
+        self.assertEqual(Options().changed(), {})
 
     def test_bad_values(self):
         for kw in ({'stlr': 'relaxed'}, {'setjmp': 'x'}, {'pac_branches': 'some'}, {'reg_locals': 40}):
@@ -103,6 +104,38 @@ class Emitted(unittest.TestCase):
         for bad in (-1, 0x1001, 1 << 64):
             with self.assertRaises(OptionError):
                 Options(mem_base=bad)
+
+    def test_fpsr(self):
+        FCMPE, FCMP = 0x1E212010, 0x1E212000   # fcmpe s0, s1; fcmp s0, s1
+        self.assertIn('cmpe_s(c, ', lift(FCMPE, fpsr=True).code)
+        self.assertNotIn('cmpe', lift(FCMPE).code)
+        self.assertNotIn('cmpe', lift(FCMP, fpsr=True).code)
+        self.assertIn('vrecpeq_s(c, ', lift(0x0EA1D820, fpsr=True).code)   # frecpe v0.2s, v1.2s: the Q lanes
+        self.assertIn('sl_gen(c, ', lift(0x4E210C00, fpsr=True).code)      # sqadd v0.16b: lane by lane for QC
+        with self.assertRaisesRegex(OptionError, 'fast_fp needs fpsr'):
+            Options(fast_fp=True)
+
+    def test_fast_fp_regions(self):
+        from cradlelift.gen import Emitter
+
+        class Mod:
+            words = [0x1E202800, 0x1E200800, 0x1E203800, 0x1E201800,   # fadd, fmul, fsub, fdiv s0, s0, s0
+                     0x1E204800,                                        # fmax: not made fast, so it ends the run
+                     0x1E202800, 0x1E202800, 0x1E202800, 0x1E202800, 0xF9400000, 0x1E202800]   # ... ldr x0, [x0]
+
+            def word(self, a):
+                return self.words[(a - PC) // 4]
+
+        opt = Options(fpsr=True, fast_fp=True, fast_fp_min=4, setjmp='none')
+        lf = Lifter(0x7000000000, 'c', opt)
+        insns = [lf.lift(w, PC + 4 * i) for i, w in enumerate(Mod.words)]
+        e = Emitter(Mod(), set(), opt=opt)
+        self.assertEqual(e.fast_fp_regions(insns, PC, set(), {}), {0: (3, 4), 5: (10, 5)})
+        self.assertEqual(e.fast_fp_regions(insns, PC, {PC + 4 * 7}, {}), {0: (3, 4)})   # a label inside: too short
+        head, tail = e.fast_fp_text(insns, PC, 0, 3)
+        self.assertIn('ff_fp_op_s(c, FOP_DIV, 0, 0, 0);', head)
+        self.assertIn('c->v[0] = ffv0;', head)
+        self.assertEqual(tail, f'    L_ff_{PC:x}:; }}')
 
     def test_pacga_fp16(self):
         self.assertIn('rt_pacga', lift(self.PACGA).code)

@@ -365,6 +365,8 @@ class SimdC:
             raise Unsupported('3same size')
         if opc == 0:
             return same(lop('HADD', U), sz, ne, d, n, m)
+        if opc in (1, 5) and self.opt.fpsr:   # SQADD/UQADD/SQSUB/UQSUB lane by lane: a saturated lane sets QC
+            return same(lop(('UQ' if U else 'SQ') + ('ADD' if opc == 1 else 'SUB')), sz, ne, d, n, m)
         if opc == 1:
             return VWr(T, Q, d, f'({T})__builtin_elementwise_{"add"}_sat({x}, {y})')
         if opc == 2:
@@ -692,9 +694,12 @@ class SimdC:
             if not a_:  # SCVTF / UCVTF
                 if scalar:
                     return f'{SET}({d}, fromint_{F}(c, {SU}({n}), {32 << sz}, {U}, 0));'
-                return VWr(VT, Q, d, f'vfromint_{F}(c, {VR(VU, n)}, 0, {U})')
+                src = VQ(VU, Q, n) if self.opt.fpsr else VR(VU, n)   # (options.fpsr: no flags from the upper half)
+                return VWr(VT, Q, d, f'vfromint_{F}(c, {src}, 0, {U})')
             if scalar:  # FRECPE / FRSQRTE
                 return f'{SET}({d}, {"rsqrte" if U else "recpe"}_{F}(c, {SF}({n})));'
+            if self.opt.fpsr:   # the Q lanes only: a zero upper lane would raise DZC
+                return VWr(VT, Q, d, f'v{"rsqrte" if U else "recpe"}q_{F}(c, {x}, {Q})')
             return VWr(VT, Q, d, f'v{"rsqrte" if U else "recpe"}_{F}(c, {x})')
         raise Unsupported('fp misc opcode')
 
@@ -774,7 +779,8 @@ class SimdC:
             if opc == 0b11100:
                 if scalar:
                     return f'{SET}({d}, fromint_{F}(c, {SU}({n}), {es}, {U}, {fb}));'
-                return VWr(VT, Q, d, f'vfromint_{F}(c, {VR(VU, n)}, {fb}, {U})')
+                src = VQ(VU, Q, n) if self.opt.fpsr else VR(VU, n)
+                return VWr(VT, Q, d, f'vfromint_{F}(c, {src}, {fb}, {U})')
             if scalar:
                 return f'c->v[{d}] = ({ut(sz)})toint_{F}(c, {SF}({n}), 3, {fb}, {es}, {U});'
             return VWr(VU, Q, d, f'vtoint_{F}(c, {VQ(VT, Q, n)}, 3, {fb}, {U})')
@@ -965,13 +971,16 @@ class SimdC:
         F, VT, VU, T, SF, SU, SET = FT[t]
         n, m, zero = bits(w, 5, 5), bits(w, 16, 5), bits(w, 3, 1)
         b = '0' if zero else f'{SF}({m})'
+        if self.opt.fpsr and bits(w, 4, 1):   # FCMPE: IOC on a quiet NaN too (packed flags, flags.py)
+            return f'c->nzcv = cmpe_{F}(c, {SF}({n}), {b});'
         return f'c->nzcv = cmp_{F}(c, {SF}({n}), {b});'
 
     def fp_ccmp(self, w):
         t = self._ftype(w)
         F, VT, VU, T, SF, SU, SET = FT[t]
         n, m, cnd, nzcv = bits(w, 5, 5), bits(w, 16, 5), bits(w, 12, 4), bits(w, 0, 4)
-        return f'c->nzcv = {cond(cnd)} ? cmp_{F}(c, {SF}({n}), {SF}({m})) : {hx(nzcv << 28)};'
+        cmp = 'cmpe' if self.opt.fpsr and bits(w, 4, 1) else 'cmp'   # FCCMPE (options.fpsr)
+        return f'c->nzcv = {cond(cnd)} ? {cmp}_{F}(c, {SF}({n}), {SF}({m})) : {hx(nzcv << 28)};'
 
     def fp_csel(self, w):
         t = self._ftype(w)

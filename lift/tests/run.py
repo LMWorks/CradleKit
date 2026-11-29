@@ -46,6 +46,12 @@ def runs(quick, jobs):
         ('intops mem_base', [PY, 'tests/diff/intops.py', '--option', 'mem_base=0x100000000000'] + enc + j, True),
         ('atomic mem_base', [PY, 'tests/diff/atomic.py', '--option', 'mem_base=0x100000000000'] + j, True),
         ('simd mem_base', [PY, 'tests/diff/simd.py', '--option', 'mem_base=0x100000000000'] + enc + j, True),
+        # options.fpsr: FPSR's cumulative bits and QC compared too; options.fast_fp: the regions
+        ('simd fpsr', [PY, 'tests/diff/simd.py', '--option', 'fpsr=true'] + enc + j, True),
+        ('simd fp16 fpsr (max)', [PY, 'tests/diff/simd.py', '--model', 'max', '--filter', '0EF8F800/9FFFFC00',
+                                  '--cases', '50', '--option', 'fpsr=true'] + j, True),
+        ('intops fpsr', [PY, 'tests/diff/intops.py', '--option', 'fpsr=true'] + enc + j, True),
+        ('fastfp', [PY, 'tests/diff/fastfp.py'] + (['--runs', '100'] if quick else []) + j, True),
         # options.dirty_marks: every page a lifted store changes is marked (harness.c checks after each case)
         ('intops dirty_marks', [PY, 'tests/diff/intops.py', '--option', 'dirty_marks=true', '--option',
                                 "dirty_marks_skip='none'"] + enc + j, True),
@@ -65,6 +71,9 @@ def runs(quick, jobs):
                 ('simd x86-64', [PY, 'tests/diff/simd.py', '--no-validity'] + enc[:-1] + h + j, True),
                 ('intops x86-64', [PY, 'tests/diff/intops.py', '--no-validity'] + enc[:-1] + h + j, True),
                 ('dispatch x86-64', [PY, 'tests/c/dispatch_check.py'] + h, True),
+                ('simd x86-64 fpsr', [PY, 'tests/diff/simd.py', '--no-validity', '--option', 'fpsr=true'] + enc[:-1]
+                 + h + j, True),
+                ('fastfp x86-64', [PY, 'tests/diff/fastfp.py'] + (['--runs', '100'] if quick else []) + h + j, True),
                 ('intops x86-64 mem_base dirty_marks', [PY, 'tests/diff/intops.py', '--no-validity'] + enc[:-1] + h
                  + ['--option', 'mem_base=0x100000000000', '--option', 'dirty_marks=true', '--option',
                     "dirty_marks_skip='none'"] + j, True)]

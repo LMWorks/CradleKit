@@ -5,8 +5,8 @@ Needs no game files. Enumerates every opcode bit pattern of the FP/SIMD data-pro
 the FP/SIMD load/store space and CRC32 with random register fields, and compares which encodings the lifter and
 Unicorn accept. Then a stratified sample of encodings both accept is compiled and run with random interesting
 operands (NaNs, infinities, denormals, +-0, saturation edges, random FPCR.DN/FZ/RMode/AHP): X0-X30, SP, NZCV, V0-V31
-and, for stores, memory must match. FPSR is not compared; the lowering does not model the cumulative exception bits
-or QC.
+and, for stores, memory must match. With --option fpsr=true FPSR's cumulative exception bits and QC must match too,
+from random starting values (IXC set or not: the helpers take a shortcut once it is).
 
 Adapted from LAS Recomp tools/test_simd.py @ da35b83 (MIT, Copyright (c) 2026 Peiikai).
 
@@ -135,7 +135,8 @@ def main():
     args = ap.parse_args()
     r = random.Random(args.seed)
     t0 = time.time()
-    lifter = Lifter(0, 'c', options_of(args))
+    opt = options_of(args)
+    lifter = Lifter(0, 'c', opt)
     emu = Emu([(CODE, bytes(CODE_SIZE))], A.UC_CPU_ARM64_MAX if args.model == 'max' else A.UC_CPU_ARM64_A57)
     cands = candidates(r)
     if args.filter:
@@ -199,8 +200,11 @@ def main():
         st = is_store(w)
         for _ in range(args.cases):
             fpcr, x, sp, nzcv, v = make_case(r, w)
+            fpsr0 = 0
+            if opt.fpsr:   # none, IXC alone (the helpers' shortcut), or any cumulative bits
+                fpsr0 = r.choice([0, 0x10, 0x10, r.getrandbits(32) & 0x0800009F])
             try:
-                ox, osp, onz, opc, ov = emu.run(pc, fpcr, x, sp, nzcv, v)
+                ox, osp, onz, opc, ov = emu.run(pc, fpcr, x, sp, nzcv, v, fpsr=fpsr0)
             except uc.UcError:
                 if st:
                     mu.mem_write(BUF, buf0)
@@ -209,8 +213,8 @@ def main():
             if st:
                 mh = zlib.crc32(bytes(mu.mem_read(BUF, BUF_SIZE)))
                 mu.mem_write(BUF, buf0)
-            cases.append((k, fpcr, x, sp, nzcv, v, st))
-            expect.append((ox, osp, onz, opc, ov, mh))
+            cases.append((k, fpcr, x, sp, nzcv, v, st, fpsr0))
+            expect.append((ox, osp, onz, opc, ov, mh, emu.fpsr if opt.fpsr else None))
     print(f'unicorn: {len(cases)} cases ({time.time() - t2:.0f}s)')
 
     t3 = time.time()

@@ -28,8 +28,9 @@ UC_INVALID = (uc.UC_ERR_INSN_INVALID, uc.UC_ERR_EXCEPTION)
 
 # Record layouts of struct In / struct Out in harness.c.
 IN_FMT = '<QQ32QQQ'
-IN_TAIL = '<QQ'
-OUT_SIZE = 32 * 8 + 4 * 8 + 32 * 16
+IN_TAIL = '<QQQQ'   # memchk, stubs, fpsr, padding
+OUT_SIZE = 32 * 8 + 4 * 8 + 32 * 16 + 16
+FPSR_BITS = 0x0800009F   # QC, IDC, IXC, UFC, OFC, DZC, IOC: what options.fpsr keeps
 
 MSYS_BIN = Path(r'C:\msys64\ucrt64\bin')
 
@@ -179,12 +180,15 @@ class Emu:
         self.qregs = [A.UC_ARM64_REG_Q0 + i for i in range(32)]
         self.out_regs = self.xregs + [A.UC_ARM64_REG_SP, A.UC_ARM64_REG_NZCV, A.UC_ARM64_REG_PC] + self.qregs
 
-    def run(self, pc, fpcr, x, sp, nzcv, v, count=1):
-        """Run count instructions from pc. Returns (x[31], sp, nzcv, pc, v[32])."""
+    def run(self, pc, fpcr, x, sp, nzcv, v, count=1, fpsr=0):
+        """Run count instructions from pc, FPSR starting at fpsr. Returns (x[31], sp, nzcv, pc, v[32]); the FPSR after
+        it is self.fpsr."""
         mu = self.mu
         mu.reg_write_batch(list(zip(self.xregs, x[:31])) + list(zip(self.qregs, v)) +
-                           [(A.UC_ARM64_REG_SP, sp), (A.UC_ARM64_REG_NZCV, nzcv), (A.UC_ARM64_REG_FPCR, fpcr)])
+                           [(A.UC_ARM64_REG_SP, sp), (A.UC_ARM64_REG_NZCV, nzcv), (A.UC_ARM64_REG_FPCR, fpcr),
+                            (A.UC_ARM64_REG_FPSR, fpsr)])
         mu.emu_start(pc, pc + 4 * count + 4, count=count)
+        self.fpsr = mu.reg_read(A.UC_ARM64_REG_FPSR)
         o = mu.reg_read_batch(self.out_regs)
         return list(o[:31]), o[31], o[32] & 0xF0000000, o[33], list(o[34:])
 
@@ -242,6 +246,7 @@ def cflags_of(args):
     mb = [f'-DRT_MEM_BASE={opt.mem_base:#x}ull'] if opt.mem_base else []
     # options.dirty_marks: the harness checks every changed page of its buffer is marked (platform.h, CradleKit include/)
     mb += ['-DRT_DIRTY_MARKS', '-I', str(ROOT.parent / 'include')] if opt.dirty_marks else []
+    mb += ['-DRT_FPSR'] if opt.fpsr else []   # options.fpsr (the chunks define it in a game's build)
     return ' '.join(host_flags(args.host) + [f'-D{d}' for d in args.define] + mb +
                     ([args.cflags] if args.cflags else []))
 
@@ -296,13 +301,13 @@ def build_harness(work, bodies, jobs, cflags):
 
 
 def write_cases(path, cases, stubs=False):
-    """cases: (k, fpcr, x[31], sp, nzcv, v[32], memchk). stubs: calls go to harness.c's call stub (rt_stub)."""
+    """cases: (k, fpcr, x[31], sp, nzcv, v[32], memchk[, fpsr]). stubs: calls go to harness.c's call stub (rt_stub)."""
     with open(path, 'wb') as f:
-        for k, fpcr, x, sp, nzcv, v, memchk in cases:
+        for k, fpcr, x, sp, nzcv, v, memchk, *rest in cases:
             f.write(struct.pack(IN_FMT, k, fpcr, *(list(x[:31]) + [0]), sp, nzcv))
             for q in v:
                 f.write(q.to_bytes(16, 'little'))
-            f.write(struct.pack(IN_TAIL, int(memchk), int(stubs)))
+            f.write(struct.pack(IN_TAIL, int(memchk), int(stubs), rest[0] if rest else 0, 0))
 
 
 def run_harness(exe, work, buf0, cases, images, stubs=False):
@@ -323,14 +328,15 @@ def run_harness(exe, work, buf0, cases, images, stubs=False):
         x = struct.unpack_from('<31Q', rec, 0)
         sp, nzcv, pc, mem = struct.unpack_from('<4Q', rec, 256)
         v = [int.from_bytes(rec[288 + 16 * j:304 + 16 * j], 'little') for j in range(32)]
-        recs.append((x, sp, nzcv, pc, mem, v))
+        recs.append((x, sp, nzcv, pc, mem, v, struct.unpack_from('<Q', rec, 800)[0]))
     return recs, err
 
 
 def diff_state(got, want, check_pc, check_mem, check_nzcv=True):
-    """got: harness record; want: (x, sp, nzcv, pc, v, mem). Returns a list of mismatches."""
-    hx, hsp, hnz, hpc, hmem, hv = got
-    ex, esp, enz, epc, ev, emem = want
+    """got: harness record; want: (x, sp, nzcv, pc, v, mem[, fpsr]): FPSR's cumulative bits are compared when the
+    expected state has them (options.fpsr). Returns a list of mismatches."""
+    hx, hsp, hnz, hpc, hmem, hv = got[:6]
+    ex, esp, enz, epc, ev, emem = want[:6]
     d = [f'x{j}: got {hx[j]:x} want {ex[j]:x}' for j in range(31) if hx[j] != ex[j]]
     if hsp != esp:
         d.append(f'sp: got {hsp:x} want {esp:x}')
@@ -341,4 +347,6 @@ def diff_state(got, want, check_pc, check_mem, check_nzcv=True):
     if check_mem and hmem != emem:
         d.append('memory differs')
     d += [f'v{j}: got {hv[j]:032x} want {ev[j]:032x}' for j in range(32) if hv[j] != ev[j]]
+    if len(want) > 6 and want[6] is not None and (got[6] ^ want[6]) & FPSR_BITS:
+        d.append(f'fpsr: got {got[6] & FPSR_BITS:x} want {want[6] & FPSR_BITS:x}')
     return d

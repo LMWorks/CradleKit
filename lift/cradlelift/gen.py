@@ -61,6 +61,18 @@ MARK = re.compile(r' RT_MARK\([^;]*\);')
 MARK_EA = re.compile(r' RT_MARK\(ea, (\d+)\);')
 EA_BASE = re.compile(r'uint64_t ea = c->x\[(\d+)\](?: ([+-]) (0x[0-9a-f]+ull|\d+))?;')
 FRAME_SET = re.compile(r'^c->x\[29\] = \(uint64_t\)\(c->sp \+ 0x[0-9a-f]+ull\);$')
+# options.fast_fp (fast_fp_regions): the single-precision operations a fast copy makes host instructions, and what an
+# instruction of a region may call: only those and helpers that move bits (no other FP helper: they rely on the
+# host's flush mode, which a region changes, and none may write memory, the Cpu's FP state or the flags).
+FF_SCALAR = re.compile(r'\b(fp_op_s|op_s)\(c, (FOP_ADD|FOP_SUB|FOP_MUL|FOP_DIV|FOP_SQRT|FOP_MADD),|\bfp_fma_s\(c, ')
+FF_VECTOR = re.compile(r'\bSV_FOP_S\((FOP_ADD|FOP_SUB|FOP_MUL),')
+FF_CALL = re.compile(r'\b([A-Za-z_]\w*)\s*\(')
+FF_PURE = frozenset({'fp_op_s', 'op_s', 'fp_fma_s', 'SV_FOP_S', 'VSF32', 'VS32', 'VS64', 'VS16', 'VS8', 'VSF64',
+                     'FP_SETS', 'VW', 'VQ', 'VREG', 'VHI64', 'fb_s', 'fv_s', 'neg_s', 'vneg_s', 'vsplat_s', 'SHUF',
+                     '__builtin_shufflevector', 'LD8', 'LD16', 'LD32', 'LD64', 'LD128', 'ROR32', 'ROR64'})
+FF_BAD = ('c->fpsr', 'c->fpcr', 'c->nzcv', 'c->pc', 'goto', 'return', 'ST8', 'ST16', 'ST32', 'ST64', 'ST128',
+          'RT_MARK', '__atomic', 'c->excl')
+FF_REG = re.compile(r'c->x\[(\d+)\]|c->sp\b')
 MARK_SYNC = re.compile(r'__atomic|\b(?:stl|stx|ldx|lda)\w*\(|\brt_\w+\(|\bexcl_|memset\(')
 V0 = 100
 
@@ -665,6 +677,53 @@ class Emitter:
         flush_all()
         return out
 
+    def fast_fp_regions(self, insns, entry, labels, guards):
+        """options.fast_fp: {first index: (last index, number of fast ops)} of the runs of the function lifted twice
+        (rt/simd.h "fast float regions"): straight runs of plain instructions, none a label after the first, a patched,
+        guarded or spanned word, a flag reader or writer, or an instruction calling anything but FF_PURE, holding at
+        least fast_fp_min single-precision operations FF_SCALAR / FF_VECTOR make fast."""
+        out, run = {}, []
+
+        def flush():
+            n = sum(len(FF_SCALAR.findall(insns[i].code)) + len(FF_VECTOR.findall(insns[i].code)) for i in run)
+            if run and n >= self.opt.fast_fp_min:
+                out[run[0]] = (run[-1], n)
+            del run[:]
+
+        for i, ins in enumerate(insns):
+            a = entry + 4 * i
+            c = ins.code or ''
+            ok = (ins.kind == 'op' and c and a not in self.patched and a not in guards and
+                  not any(s <= a < e for s, (_, e) in self.spanned.items()) and flags.effect(c) == (False, None) and
+                  not any(b in c for b in FF_BAD) and all(f in FF_PURE for f in FF_CALL.findall(c)) and
+                  # every FP operation of it one the fast copy makes a host instruction
+                  sum(f in ('fp_op_s', 'op_s', 'fp_fma_s', 'SV_FOP_S') for f in FF_CALL.findall(c)) ==
+                  len(FF_SCALAR.findall(c)) + len(FF_VECTOR.findall(c)))
+            if not ok or (a in labels and run):
+                flush()
+            if ok:
+                run.append(i)
+        flush()
+        return out
+
+    def fast_fp_text(self, insns, entry, i0, i1):
+        """The fast copy of the region [i0, i1] and the jump over the exact copy after it (fast_fp_regions)."""
+        exact = [insns[i].code for i in range(i0, i1 + 1)]
+        fast = ' '.join(FF_VECTOR.sub(lambda m: f'SV_FF_S({m.group(1)},',
+                                      FF_SCALAR.sub(lambda m: f'ff_{m.group(1) or "fp_fma_s"}(c, ' + (
+                                          f'{m.group(2)},' if m.group(2) else ''), c)) for c in exact)
+        xs = sorted({r for c in exact for r in regs.refs(c)})
+        # vector registers a region's FP/SIMD words name (Rd, Rn, Rm, Ra): the ones it can write among them
+        vs = sorted({(self.mod.word(entry + 4 * i) >> s) & 31 for i in range(i0, i1 + 1) for s in (0, 5, 10, 16)
+                     if (self.mod.word(entry + 4 * i) >> 25) & 7 == 7 or (self.mod.word(entry + 4 * i) >> 26) & 1})
+        save = ''.join(f'const uint64_t ffx{r} = {regs.cpu(r)}; ' for r in xs) + \
+            ''.join(f'const u128 ffv{r} = c->v[{r}]; ' for r in vs) + 'const uint64_t ffsr = c->fpsr; '
+        restore = ''.join(f'{regs.cpu(r)} = ffx{r}; ' for r in xs) + ''.join(f'c->v[{r}] = ffv{r}; ' for r in vs) + \
+            'c->fpsr = ffsr;'
+        label = f'L_ff_{entry + 4 * i0:x}'
+        return (f'    {{ if (RT_FF_ON(c)) {{ {save}rt_ff_state ffm = rt_ff_begin(c); {fast} '
+                f'if (__builtin_expect(rt_ff_end(c, ffm), 1)) goto {label}; {restore} }}', f'    {label}:; }}')
+
     def replacement_text(self, a):
         return ' '.join(r.code or '' for r in self.replacements(a))
 
@@ -828,6 +887,8 @@ class Emitter:
 
         why_cache = {}
         marked = self.dirty_marks_plan(insns, entry, end, labels, guards) if opt.dirty_marks else {}
+        ff = self.fast_fp_regions(insns, entry, labels, guards) if opt.fast_fp else {}
+        ff_end = {}
 
         def barrier_why(i, ins):
             """loop_barrier's reason for the call-free loop closed at i (gen.py loop_reads_exit), or 0."""
@@ -889,10 +950,18 @@ class Emitter:
                          f'{{ uint64_t ea = c->x[{b}] - {-o:#x}ull; ST32(ea, {v:#x}u);{mk} }} '
                 arg = f'c->x[{r[0]}] + (c->x[{r[1]}] << {r[2]})' if isinstance(r, tuple) else f'c->x[{r}]'
                 emit(i, f'    if (rt_patch_on[{gk}] && !rt_guard_{kind}({arg})) {{ {st}goto L_{gt:x}; }}')
+            if i in ff:   # options.fast_fp: the fast copy, then the exact one as usual
+                head, tail = self.fast_fp_text(insns, entry, i, ff[i][0])
+                emit(i, head)
+                ff_end[ff[i][0]] = tail
+                self.stats['fast_fp_regions'] += 1
+                self.stats['fast_fp_ops'] += ff[i][1]
             if a in self.patched:
                 emit(i, patch(i, ins, a))
             elif k == 'op':
                 emit(i, '    ' + op(i, marked.get(i, ins.code)))
+                if i in ff_end:
+                    emit(i, ff_end.pop(i))
             elif k == 'trap':
                 emit(i, f'    {spill}{fx(i, ins.code)}')
             elif k in ('b', 'bcond'):
@@ -996,6 +1065,8 @@ def chunk_text(name, number, emitter, fns):
 def prelude(opt):
     """Lines before the includes of every chunk: the guest-model macros the options fix (none by default)."""
     out = ''
+    if opt.fpsr:
+        out += '#define RT_FPSR 1   // options.fpsr: FPSR cumulative bits and QC in c->fpsr (rt/simd.h)\n'
     if opt.dirty_marks:
         out += '#define RT_DIRTY_MARKS 1   // options.dirty_marks: RT_MARK is platform.h plat_win_mark (rt/cpu.h)\n'
     if opt.mem_base:
@@ -1240,6 +1311,9 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
         if opt.dirty_marks:
             for k in ('dirty_marks_frame', 'dirty_mark_groups', 'dirty_marks_grouped'):
                 s[k] = stats[k]
+        if opt.fast_fp:
+            s['fast_fp_regions'] = stats['fast_fp_regions']
+            s['fast_fp_ops'] = stats['fast_fp_ops']
         if opt.loop_barrier:
             s['loop_barriers'] = stats['loop_barriers']
             s['loop_barriers_skipped'] = stats['loop_barriers_skipped']

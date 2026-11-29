@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The lifter's emit options: every choice of emitted behaviour on which DKB Recomp and Orbitals differed, and the slots
-for what Grapnel's lifter does that this one does not do yet.
+"""The lifter's emit options: every choice of emitted behaviour on which DKB Recomp and Orbitals differed, and what
+Grapnel's lifter does that theirs did not.
 
 Why one place: the three games share one lifter, so a per-game difference must be a value in the game's profile
 (cradlelift/profile.py), never a branch on the game in code. Each option says what each choice means and why it exists;
@@ -11,16 +11,10 @@ Three kinds of option:
 - fixes and coverage one lifter had and the other did not (loop_barrier, adrp_clobber_check, padded_prologues, pacga,
   fp16_sign, pac_branches): the default is the fix, for every game; the old value exists only so that the
   original output can be reproduced (tools/equiv.py) and a hunk of a diff can be traced to the fix that made it;
-- Grapnel's (loop_poll, mem_base, dirty_marks, fpsr, fast_fp): named now so a profile can say what it will need, and
-  refused with "not implemented yet" until a later step ports them. Their defaults are what this lifter does today.
+- Grapnel's (loop_poll, mem_base, dirty_marks, fpsr, fast_fp and their variants; shared-platform-plan.md 3.4, 3.5,
+  3.10): off by default, which is the output without them byte for byte; a game or build that needs one turns it on.
 """
 from dataclasses import dataclass, field, fields
-
-# Grapnel's emit features (shared-platform-plan.md 3.4, 3.5, 3.10), ported in later steps. Option -> what it will do.
-NOT_YET = {
-    'fpsr': 'FPSR cumulative exception bits and QC',
-    'fast_fp': 'Grapnel\'s fast FP path (MXCSR-based, x86-64 only)',
-}
 
 
 class OptionError(ValueError):
@@ -95,8 +89,7 @@ class Options:
     # RT_IMAGE_PATCHES macros in patches.h. Orbitals removed the mods page on 27/11/2026 but kept these until its next
     # generator change.
     code_mods: bool = False
-    # ---- Grapnel's, not implemented yet (NOT_YET) -------------------------------------------------------------------
-    # ---- Grapnel's, ported ------------------------------------------------------------------------------------------
+    # ---- Grapnel's (off by default) ---------------------------------------------------------------------------------
     # A poll at loop back-edges (Grapnel nx2/poll.py, A64_POLL): one relaxed load of the thread's flag (rt/cpu.h
     # RT_POLL_PENDING, c->poll) and a predicted branch per pass; only when the flag is set, the registers the function
     # keeps in locals are stored into the Cpu, rt_poll(c) is called, and they are reloaded. So the poll is a safepoint
@@ -145,8 +138,21 @@ class Options:
     # most 4 KiB, keep their data stores and share one mark of the span after the last of them. The pages marked are
     # the same. Off: a mark per store (A64_MARK_EACH).
     dirty_marks_group: bool = True
+    # FPSR's cumulative exception bits (IOC, DZC, OFC, UFC, IXC, IDC) and QC accumulated in c->fpsr as the ARM
+    # pseudocode raises them (Grapnel's lifter keeps them always): MRS FPSR then reads what the guest's FP code raised.
+    # rt/simd.h does it under RT_FPSR, which the chunks define: each helper checks from its result that nothing but IXC,
+    # already set, can have been raised, and otherwise a cold function decides the bits (the host's flags around the
+    # operation without flushing, tininess before rounding, FZ's flush raising UFC alone). The lifted text changes
+    # only for FCMPE/FCCMPE (cmpe_*: packed flags instead of lazy ones) and vector FRECPE/FRSQRTE (the Q lanes).
     fpsr: bool = False
+    # Grapnel's fast float regions (nx2/fastfp.py; rt/simd.h "fast float regions"): a straight run of at least
+    # fast_fp_min single-precision adds, subtracts, multiplies, divides, square roots and multiply-adds, with no
+    # store, call, branch, flag or other FP helper in it, is lifted twice: a fast copy of single host instructions whose
+    # exception flags are read once at its end, and the exact copy, which runs instead when the flags show the fast
+    # result may not be ARM's (x86-64: invalid, denormal, underflow; AArch64 hosts run the guest's FPCR, so a fast copy
+    # is always exact). Needs fpsr: it saves the per-operation FPSR work that options.fpsr adds.
     fast_fp: bool = False
+    fast_fp_min: int = 8
 
     def __post_init__(self):
         if self.stlr not in ('seq_cst', 'release'):
@@ -159,6 +165,10 @@ class Options:
             raise OptionError(f'reg_locals = {self.reg_locals}: 0 to 32')
         if not 0 <= self.mem_base < 1 << 64 or self.mem_base % 0x1000:
             raise OptionError(f'mem_base = {self.mem_base:#x}: a 4 KiB-aligned 64-bit address')
+        if self.fast_fp and not self.fpsr:
+            raise OptionError('fast_fp needs fpsr (it replaces the per-operation FPSR work)')
+        if self.fast_fp_min < 1:
+            raise OptionError(f'fast_fp_min = {self.fast_fp_min}: 1 or more')
         if self.dirty_marks_skip not in ('none', 'sp', 'frame'):
             raise OptionError(f"dirty_marks_skip = {self.dirty_marks_skip!r}: 'none', 'sp' or 'frame'")
         if self.loop_poll_scope not in ('all', 'call_free', 'barrier'):
@@ -167,9 +177,6 @@ class Options:
             raise OptionError("loop_poll_scope = 'barrier' needs loop_barrier")
         if not self.cntfrq.strip():
             raise OptionError('cntfrq is empty')
-        for name, what in NOT_YET.items():
-            if getattr(self, name) != DEFAULTS[name]:
-                raise OptionError(f'{name}: not implemented yet ({what})')
 
     @classmethod
     def from_dict(cls, d, where='options'):

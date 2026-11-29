@@ -121,7 +121,8 @@ are the fixes; a game's real choices are set in its profile.
 | `dirty_marks` | false | | | Software dirty marks (the PS5's write-tracking source, `PLAT_WIN_SRC_MARKS`; Grapnel's `A64_MARK`): each guest store also marks its first and last byte's page in CradleKit's `plat_win_dirty_table` (rt/cpu.h `RT_MARK` = platform.h `plat_win_mark`), after the data: plain, pair, FP/SIMD and structure stores, STLR, store exclusives that succeed, CAS/CASP and LSE atomics, DC ZVA, guard stores. Needs CradleKit's `include/` |
 | `dirty_marks_skip` | `frame` | | | Stores left unmarked: `none`; `sp` (the guest stack, Grapnel's `A64_MARK_STACK`); `frame`: also X29 stores in a function where X29 is only ever the frame (`A64_MARK_FRAME`). Counted as `dirty_marks_frame` |
 | `dirty_marks_group` | true | | | Grapnel's `mark_groups`: in a straight run, two or more stores through one base register plus constants within 4 KiB share one mark after the last (`dirty_mark_groups`, `dirty_marks_grouped`); false: a mark per store |
-| `fpsr`, `fast_fp` | off | | | Grapnel's, refused as "not implemented yet": FPSR accumulation, the fast FP path |
+| `fpsr` | false | | | FPSR's cumulative bits (IOC, DZC, OFC, UFC, IXC, IDC) and QC accumulated in `c->fpsr` as the ARM pseudocode raises them, as Grapnel's lifter keeps them: `MRS FPSR` reads what the guest's FP code raised. rt/simd.h under `RT_FPSR` (the chunks define it): each helper checks from its result that nothing but IXC, already set, can have been raised; otherwise a cold function decides (operands for IOC/DZC/IDC, the host's flags around the operation without flushing for OFC/IXC, tininess before rounding for UFC, FZ's flush raising UFC alone). Text changes: FCMPE/FCCMPE (`cmpe_*`, packed flags), vector FRECPE/FRSQRTE and SCVTF/UCVTF (the Q lanes), vector SQADD/UQADD/SQSUB/UQSUB (lane by lane for QC) |
+| `fast_fp` | false | | | Grapnel's fast float regions (nx2/fastfp.py): a straight run of at least `fast_fp_min` (8) single-precision FADD/FSUB/FMUL/FDIV/FSQRT/FMADD family and vector FADD/FSUB/FMUL, with no store, call, branch, flag or other FP helper, is lifted twice: a fast copy of single host instructions (inline asm) whose exception flags are read once, and the exact copy. x86-64: the exact copy runs on an invalid, denormal or underflow flag (NaN results and ARM-only tininess cases raise invalid on purpose), with FPCR.RMode nearest; AArch64 hosts run the guest's FPCR and harvest its FPSR, so the fast copy is always exact. Needs `fpsr`. Counted as `fast_fp_regions`, `fast_fp_ops` |
 
 ## Measurements
 
@@ -143,9 +144,13 @@ instructions counted with llvm-objdump (shared-platform-plan.md 4.4 measured Gra
 | `dirty_marks`, skip `frame`, a mark per store | 3,628 frame stores unmarked | +15.0% | +17.9% |
 | `dirty_marks` (defaults: skip `frame`, grouped) | 13,608 stores in 3,739 groups | +10.3% | +12.4% |
 | `mem_base = 0x1000_0000_0000` | | +3.4% | +14.5% |
+| `fpsr` | | +40.0% | +44.7% |
+| `fpsr`, `fast_fp` | 9,937 operations in 502 regions | +57.6% | +18.7% |
 
 The poll's own cost is the load and branch; the rest of `loop_poll_sync`'s difference is the cold path's stores and
-reloads of the registers kept in locals.
+reloads of the registers kept in locals. `fpsr` adds an inline check per FP operation (IXC set, nearest rounding
+without FZ, a finite result above the smallest normal) and a cold call otherwise. With `fast_fp` an x86-64 region
+keeps both copies; on arm64 the fast copy never falls back, so the compiler drops the exact one and its checks.
 
 ## Guest model
 
@@ -161,6 +166,8 @@ reloads of the registers kept in locals.
 | `RT_MEM_BASE` | 0 | generated (`options.mem_base`) | Added to every guest data address (`RT_HOST`) |
 | `RT_DIRTY_MARKS` | off | generated (`options.dirty_marks`) | `RT_MARK` is `plat_win_mark` (platform.h); a runtime may define `RT_MARK` itself |
 | `RT_POLL_PENDING(c)` | `c->poll` | `options.loop_poll` | The poll flag a back-edge reads; `rt_poll(c)`, the runtime's, clears it |
+| `RT_FPSR` | off | generated (`options.fpsr`) | The FP helpers accumulate FPSR's cumulative bits and QC in `c->fpsr` |
+| `RT_FF_ON(c)` | RMode nearest (x86-64), always (AArch64) | `options.fast_fp` | When a fast float region may run its fast copy (a runtime may add its own switch) |
 
 `rt/dispatch.c` needs from the runtime what `rt/dispatch_runtime.h` declares (fatal errors, the kernel's preemption
 checkpoint, `plat_mem_alloc`/`plat_mem_protect` from CradleKit).
@@ -177,6 +184,7 @@ about 2) and prints one line per run. On an Apple silicon Mac the x86-64 runs ex
 | `tests/diff/simd.py` | Every FP/SIMD and FP/SIMD load/store encoding pattern: which the lifter and Unicorn (Cortex-A57) accept, then 20 000 encodings x 8 random states (NaNs, denormals, FPCR DN/FZ/RMode/AHP): X, SP, NZCV, V0-V31, memory. `--model max` for the FP16 forms and UDOT/SDOT (ARMv8.2 DotProd, vector and by element: Orbitals' and OoT's main, the one instruction class Grapnel lifted and this lifter did not, `tools/lift_coverage.py` over the four games) |
 | `tests/diff/intops.py` | The same for everything else: data processing (immediate, register: shifts, extends, carry, logic, bitfields, multiply, divide, conditional select/compare, CRC32), loads/stores of every size and mode (pairs, pre/post-index, literal, unscaled, register offset), LSE atomics, CAS/CASP, LDAR/STLR/LDAPR under both `stlr` values, branches with flags, the supported MRS/MSR, PAC; Unicorn "max" |
 | `tests/diff/atomic.py` | Exclusive pairs and sequences, LSE atomics and CAS/CASP with matching compare values |
+| `tests/diff/fastfp.py` | `options.fast_fp`'s regions: random runs of single-precision arithmetic lifted as regions (fast copy, exact copy), V0-V31 and FPSR against Unicorn |
 | `tests/diff/lift_new.py` | Orbitals' check of the ARMv8.1+ classes (LSE, CAS/CASP, LDAPR, XPAC, RETAA/RETAB) |
 | `tests/flags_check.py` | The local-flag helpers against the packed ones, FCMP against ARM's rules with FZ |
 | `tests/excl_mt.py` | The exclusive monitor under threads: ABA, contention |
@@ -185,7 +193,8 @@ about 2) and prints one line per run. On an Apple silicon Mac the x86-64 runs ex
 
 Every test takes `--host x86_64` (cross-compiled; Rosetta on a Mac) and `--define` for the guest-model macros; the
 differential tests take `--option NAME=VALUE` for lifter options (`mem_base`: the harness maps guest memory at the
-base; `dirty_marks`: it checks every page a case changed is marked).
+base; `dirty_marks`: it checks every page a case changed is marked; `fpsr`: FPSR's cumulative bits and QC are compared
+too, from random starting values).
 Differences from Unicorn that are intended are reported apart: PAC as identity, the console's CNTFRQ/CNTPCT/DCZID/CTR
 values, FPCR bits not modelled, CONSTRAINED UNPREDICTABLE writebacks, and Unicorn 2.1's unsigned LDSMIN/LDSMAX (the
 ARM pseudocode is the reference there). `intops.py` found two lifter bugs both originals share, fixed here: `ret xN`

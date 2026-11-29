@@ -210,11 +210,23 @@ machine (the runs shared it with builds) and vary by tens of percent between run
 | Orbitals v327680 (`iostore.py programs`) | 23,432 | 23,432 (23,430), both geometry stages | 0 (2: TXQ of the sample count; a bindless handle read from local memory) | 0 | 1.5 / 71 ms / 5.8 s (1.4 / 45 ms / 4.5 s) |
 | Raging Loop 1.0.0, NVN 1 (nxnative `shader_split.py`) | 467 (227 vertex, 225 fragment, 15 compute) | 467 (467) | 0 | 0 | 0.15 / 1.6 ms / 2.8 ms |
 
-The SPIR-V grew to 1.19x (OoT), 1.29x (DKB) and 1.13x (Orbitals) the words of before (medians per stage 1.19 / 1.23 /
-1.17; Raging Loop's Maxwell stages unchanged): nearly all of it the exact directed roundings of FMUL / FFMA .RZ / .RM /
-.RP, which the games' compiler writes often (Dekker's product in single precision, about 30 instructions each, many
-of the words their NoContraction decorations), the rest MUFU.SIN / COS's zero sign. The per-stage reports are `--tsv`
-files; no game data is kept.
+**Directed roundings' cost.** The games' compiler writes FMUL.RZ by the hundred thousand (OoT 420,706 FMUL.RZ, 1,604
+FADD.RM, 688 FFMA.RZ translated; DKB 242,055 / 3,464 / 1,366; Orbitals 144,624 / 16,673 / 7,104), mostly a
+perspective-interpolated attribute (IPA) times a reciprocal (MUFU.RCP), and the integer division sequences (I2FP.RZ,
+MUFU.RCP, FMUL.RZ, F2I). None has a power-of-two immediate or operands whose product can be shown exact at translation
+(a quarter of OoT's and an eighth of DKB's have an immediate, 1/2pi before MUFU.SIN / COS among them; the rest
+registers from IPA, MUFU and I2FP), no consumer of them discards the bits the rounding changes, and no stage has every
+float operation in one rounding (float controls' RoundingModeRTZ is the stage's): what the rounding costs is its
+error term. A host whose GLSL Fma without NoContraction is fused (`CgShaderHost.fused_fma`: NVIDIA's and lavapipe's
+are, the decorated one NVIDIA computes as a multiply and an add, which is why fma(a, b, -p) was zero there) gets the
+product's error in one instruction instead of Dekker's split; `host_rounding` leaves the directed roundings to the
+host's nearest (inexact, for comparison; `x_shader_tool --rounding exact|split|host`). SPIR-V words of all stages
+against the host's rounding: fused 1.14x (OoT), 1.23x (DKB), 1.10x (Orbitals); Dekker 1.24x, 1.40x, 1.18x; against
+before this round (whose fma error NVIDIA folded) 1.05x, 1.07x, 1.04x. A chain of 1,024 FMUL.RZ over 32,768 threads
+(`ampere_extra_pack.py`'s benchmark op, `CG_TEST_AMPERE_ORIN_REPEAT`) on the RTX 4060: 192 us a dispatch fused, 280 us
+Dekker, 167 us the host's rounding (whose result matched 10 of the 32,768 rows). The Orin ops: fused 172 of 193 exact,
+Dekker 173, the host's rounding 169; the difference between the two exact ones is in rows of subnormal operands, which
+this driver flushes. The per-stage reports are `--tsv` files; no game data is kept.
 
 ## Ground truth (`gfx/tests/t_gpu_ampere_orin.cpp`)
 

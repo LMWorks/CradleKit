@@ -154,7 +154,13 @@ typedef struct CgShaderHost {
     // with cooperative_matrix should give it (else HMMA's results are the elements in the wrong places)
     uint8_t mma_order_given;
     uint8_t mma_order_a[8], mma_order_b[4], mma_order_c[4];
-    uint8_t pad2_[3];
+    // GLSL's Fma without NoContraction rounds once on this host (NVIDIA's and lavapipe's do; Vulkan does not promise
+    // it): a directed rounding's product error is then one instruction instead of Dekker's twenty
+    uint8_t fused_fma;
+    // FADD / FMUL / FFMA .RZ / .RM / .RP rounded to nearest as the host rounds, not stepped to the console's result: a
+    // faster, inexact choice for comparison (0, the default: exact)
+    uint8_t host_rounding;
+    uint8_t pad2_[1];
 } CgShaderHost;
 
 // A question the translation asks about bound state, and its answer

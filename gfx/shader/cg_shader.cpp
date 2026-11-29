@@ -397,6 +397,8 @@ bool prepare(const CgShaderCode& in, const Control& ctl, Prepared& p, Fail& fail
     }
     Shader::Ampere::cooperative_matrix = frozen().h.cooperative_matrix && !p.graphics;
     Shader::Ampere::host_float64 = frozen().h.float64 != 0;
+    Shader::Ampere::fused_fma = frozen().h.fused_fma != 0;
+    Shader::Ampere::host_rounding = frozen().h.host_rounding != 0;
     p.start = hdr;
     p.native_bytes = ctl.len - hdr;
     p.code.assign((ctl.len + 15) / 16 * 2, 0);

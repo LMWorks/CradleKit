@@ -17,6 +17,8 @@
 //   CG_TEST_AMPERE_ORIN_ONLY  comma-separated op names or families to run
 //   CG_TEST_AMPERE_ORIN_DUMP  a folder: each op's SPIR-V as <op>.spv
 //   CG_TEST_AMPERE_ORIN_SHOW  mismatching rows printed per op (default 3)
+//   CG_TEST_AMPERE_ORIN_REPEAT  each op's dispatch timed: this many more in one command buffer, GPU time a dispatch
+//   CG_TEST_NO_FUSED_FMA, CG_TEST_HOST_ROUNDING  the host's fused_fma off, host_rounding on
 #include <math.h>
 
 #include <map>
@@ -177,7 +179,12 @@ void build_control(uint8_t *c, uint32_t code_len, uint32_t shared) {
     X(vkCmdBindPipeline)              \
     X(vkCmdBindDescriptorSets)        \
     X(vkCmdPushConstants)             \
-    X(vkCmdDispatch)
+    X(vkCmdDispatch)                  \
+    X(vkCreateQueryPool)              \
+    X(vkDestroyQueryPool)             \
+    X(vkCmdResetQueryPool)            \
+    X(vkCmdWriteTimestamp)            \
+    X(vkGetQueryPoolResults)
 
 struct Dev {
 #define T_MEMBER(n) PFN_##n n;
@@ -352,6 +359,10 @@ bool open_device(Gh *g, uint32_t i, Dev *d) {
     h.float16 = f12.shaderFloat16, h.int8 = f12.shaderInt8, h.int16 = f2.features.shaderInt16;
     h.float64 = f2.features.shaderFloat64;
     h.float32_atomic_add = af_ext && af.shaderBufferFloat32AtomicAdd;
+    // (fused unless CG_TEST_NO_FUSED_FMA: the recorded directed roundings say whether it is; CG_TEST_HOST_ROUNDING:
+    // the fast, inexact directed roundings)
+    h.fused_fma = !getenv("CG_TEST_NO_FUSED_FMA");
+    h.host_rounding = getenv("CG_TEST_HOST_ROUNDING") != NULL;
     h.cooperative_matrix = coop_ext && coop.cooperativeMatrix;
     if (h.cooperative_matrix && !measure_mma_order(g, d)) h.cooperative_matrix = 0;
     printf("%s: device %s (driver %u.%u, Vulkan %u.%u): subgroup %u..%u%s, f16 %d i8 %d i16 %d f64 %d coopmat %d, "
@@ -384,6 +395,7 @@ struct Result {
     std::string status;   // "run", or why not
     uint32_t matched = 0, cases = 0;
     uint64_t worst_ulp = 0;
+    double us = 0;   // CG_TEST_AMPERE_ORIN_REPEAT: GPU microseconds a dispatch
     std::map<std::string, uint32_t> causes;
 };
 
@@ -491,6 +503,7 @@ struct Run {
     Gh *g;
     Dev *d;
     int show;
+    int repeat;   // CG_TEST_AMPERE_ORIN_REPEAT
     const char *dump;
 };
 
@@ -630,6 +643,28 @@ void run_op(Run &x, const Op &o, Result &res) {
         else {
             res.status = "run";
             compare(o, rows, res, x.show);
+            if (x.repeat > 0) {   // (the same dispatch again, between two timestamps)
+                VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, 2, 0};
+                VkQueryPool qp = VK_NULL_HANDLE;
+                if (d->vkCreateQueryPool(g->dev, &qi, NULL, &qp) == VK_SUCCESS) {
+                    VkCommandBuffer c2 = gh_begin(g);
+                    d->vkCmdResetQueryPool(c2, qp, 0, 2);
+                    d->vkCmdBindPipeline(c2, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+                    d->vkCmdBindDescriptorSets(c2, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set, 0, NULL);
+                    if (rf->push_constant_bytes) {
+                        std::vector<uint8_t> zeros(rf->push_constant_bytes, 0);
+                        d->vkCmdPushConstants(c2, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, rf->push_constant_bytes, zeros.data());
+                    }
+                    d->vkCmdWriteTimestamp(c2, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
+                    for (int k = 0; k < x.repeat; k++) d->vkCmdDispatch(c2, o.cases / 32, 1, 1);
+                    d->vkCmdWriteTimestamp(c2, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
+                    uint64_t ts[2] = {0, 0};
+                    if (gh_submit(g) && d->vkGetQueryPoolResults(g->dev, qp, 0, 2, sizeof ts, ts, 8,
+                                                                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS)
+                        res.us = (double)(ts[1] - ts[0]) * g->props.limits.timestampPeriod / 1000.0 / x.repeat;
+                    d->vkDestroyQueryPool(g->dev, qp, NULL);
+                }
+            }
         }
     }
     if (pool) d->vkDestroyDescriptorPool(g->dev, pool, NULL);
@@ -668,7 +703,8 @@ int main() {
     }
     cg_shader_set_host(&d.host);
     const char *show_env = getenv("CG_TEST_AMPERE_ORIN_SHOW");
-    Run x = {&g, &d, show_env ? atoi(show_env) : 3, getenv("CG_TEST_AMPERE_ORIN_DUMP")};
+    const char *repeat_env = getenv("CG_TEST_AMPERE_ORIN_REPEAT");
+    Run x = {&g, &d, show_env ? atoi(show_env) : 3, repeat_env ? atoi(repeat_env) : 0, getenv("CG_TEST_AMPERE_ORIN_DUMP")};
     const char *only = getenv("CG_TEST_AMPERE_ORIN_ONLY");
     struct Fam {
         uint32_t ops = 0, exact = 0, rows = 0, matched = 0, not_run = 0;
@@ -701,6 +737,7 @@ int main() {
                res.cases, res.matched == res.cases ? " exact" : "", tag);
         if (!why.empty()) printf(" |%s", why.c_str());
         if (res.worst_ulp) printf(" | max ulp %llu", (unsigned long long)res.worst_ulp);
+        if (res.us > 0) printf(" | %.1f us a dispatch", res.us);
         if (!o.note.empty()) printf(" | nxnative: %s", o.note.c_str());
         printf("\n");
     }

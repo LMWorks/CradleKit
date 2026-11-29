@@ -3,7 +3,8 @@
 the instructions the Orin recordings do not have, each a small program in the recordings' form (thread t's W words at
 shared word t * W, its inputs then its outputs) with the outputs computed here from the operation's definition, not
 recorded on hardware: IEEE 754 for the doubles and the directed half conversions (exact rationals), PTX's atom.cas for
-ATOMS.CAS. A difference from these is a difference from the definition, which the console follows for them.
+ATOMS.CAS. A difference from these is a difference from the definition, which the console follows for them. One more
+op is a benchmark (CG_TEST_AMPERE_ORIN_REPEAT times its dispatch): 1,024 chained FMUL.RZ on 32,768 rows.
 
   python3 gfx/tests/ampere_extra_pack.py /Volumes/Working/tmp/cradlekit_extra.bin
   CG_TEST_AMPERE_ORIN=/Volumes/Working/tmp/cradlekit_extra.bin build/<target>/gfx/tests/t_gpu_ampere_orin
@@ -216,6 +217,37 @@ def op_f2f_f16(rng, recorded_code, rnd):
     return (f'f2f_f16_{mode}', 'convert', 'f', 'h', bytes(code), rows)
 
 
+def fmul_rz(x, y):
+    """x * y rounded toward zero, both normal floats with a normal product (bits in, bits out)"""
+    ma, mb = (x & 0x7fffff) | 0x800000, (y & 0x7fffff) | 0x800000
+    e = ((x >> 23) & 0xff) + ((y >> 23) & 0xff) - 127
+    m = ma * mb   # (47 or 48 bits)
+    if m >> 47:
+        m >>= 24
+        e += 1
+    else:
+        m >>= 23
+    return ((x ^ y) & 0x80000000) | (e << 23) | (m & 0x7fffff)
+
+
+def op_bench_fmul_rz(rng, steps=1024, rows=32768):
+    """A chain of FMUL.RZ R4, R4, R5 (the directed rounding the games' fragment programs use most: an interpolated
+    attribute times a reciprocal), long enough to time; checked as the other ops are"""
+    w = 3
+    body = [lds(4, 8, 0), lds(5, 8, 4)]
+    body += [insn(0x220 | G7 | 4 << 16 | 4 << 24 | 5 << 32, 3 << 14 | 4 << 20) for _ in range(steps)]
+    body.append(sts(8, 4, 8))
+    out = []
+    for _ in range(rows):
+        x = 0x3f800000 | rng.getrandbits(23)                               # [1, 2)
+        y = (0x3f7e0000 + rng.getrandbits(18)) if rng.random() < 0.5 else (0x3f800000 | rng.getrandbits(16))
+        v = x
+        for _ in range(steps):
+            v = fmul_rz(v, y)
+        out.append([x, y, v])
+    return (f'bench_fmul_rz_{steps}', 'bench', 'uu', 'u', program(w, body), out)
+
+
 def recorded_program(orin_pack, name):
     """the program of one recorded op from the Orin pack (ampere_orin_pack.py's output)"""
     b = open(orin_pack, 'rb').read()
@@ -254,6 +286,7 @@ def main():
     ops.append(op_dsetp(rng, 5, 'dsetp_ne', lambda a, b: a != b and not (math.isnan(a) or math.isnan(b))))
     ops.append(op_dsetp(rng, 8, 'dsetp_nan', lambda a, b: math.isnan(a) or math.isnan(b)))
     ops.append(op_dsetp(rng, 13, 'dsetp_neu', lambda a, b: a != b or math.isnan(a) or math.isnan(b)))
+    ops.append(op_bench_fmul_rz(rng))
     if len(sys.argv) == 3:
         rz = recorded_program(sys.argv[2], 'f2f_f16_rz')
         for rnd in (1, 2):

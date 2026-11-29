@@ -24,6 +24,12 @@ inline thread_local bool cooperative_matrix = false;
 // Set by the caller: the host has double precision (CgShaderHost.float64); without it the double arithmetic is refused
 // (Eden's LowerFp64ToFp32 would give a lossy single-precision result)
 inline thread_local bool host_float64 = true;
+// Set by the caller: the host's GLSL Fma without NoContraction rounds once (CgShaderHost.fused_fma): a product's exact
+// error in one instruction. Else Dekker's product
+inline thread_local bool fused_fma = false;
+// Set by the caller: directed roundings (FADD / FMUL / FFMA .RZ / .RM / .RP) left to the host's nearest rounding, as a
+// faster, inexact choice (CgShaderHost.host_rounding)
+inline thread_local bool host_rounding = false;
 
 // The instructions of [location_begin, location_end) into block (Maxwell::BlockTranslator)
 void Translate(Environment& env, IR::Block* block, u32 location_begin, u32 location_end);

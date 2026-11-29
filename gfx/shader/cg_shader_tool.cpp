@@ -15,7 +15,10 @@
 //     --stage S      only NVN stage S (0 vertex, 1 fragment, 2 geometry, 3/4 tessellation, 5 compute, 6 task, 7 mesh)
 //     --host H       the host to translate for: "default" (a desktop GPU: 16-bit floats and integers, cooperative
 //                    matrices, 64 lanes, compute pinned to 32), "nocoopmat" (the same without cooperative matrices:
-//                    HMMA is then computed per lane) or "zero" (nothing optional)
+//                    HMMA is then computed per lane) or "zero" (nothing optional); "default" and "nocoopmat"
+//                    have a fused Fma (CgShaderHost.fused_fma)
+//     --rounding R   "exact" (the default), "split" (exact, a product's error by Dekker's split: fused_fma 0) or "host"
+//                    (directed roundings to nearest: CgShaderHost.host_rounding)
 //     --grapnel      install Grapnel's OoT hooks (scene tone map on)
 // Every stage is translated once (by key) and counted once: ok, header-only, or failed with its status and reason.
 // A stage whose code area ends before the program does is "truncated", never ok.
@@ -278,14 +281,14 @@ std::string validate(const std::string& tool, const std::string& path) {
 
 void usage() {
     fprintf(stderr, "usage: x_shader_tool [--jobs N] [--validate spirv-val] [--out DIR] [--keep] [--tsv FILE] [--limit N] "
-                    "[--stage S] [--stack MIB] [--host default|nocoopmat|zero] [--grapnel] <seed pack or folder>...\n");
+                    "[--stage S] [--stack MIB] [--host default|nocoopmat|zero] [--rounding exact|split|host] [--grapnel] <seed pack or folder>...\n");
 }
 
 } // namespace
 
 extern "C" int cg_shader_tool_main(int argc, char** argv) {
     unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
-    std::string validator, out_dir, tsv, host_name = "default";
+    std::string validator, out_dir, tsv, host_name = "default", rounding = "exact";
     bool keep = false, grapnel = false;
     long limit = -1, only_stage = -1;
     size_t stack_mib = 32;
@@ -302,6 +305,7 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
         else if (a == "--stack" && more) stack_mib = static_cast<size_t>(std::max(1, atoi(argv[++i])));
         else if (a == "--stage" && more) only_stage = atol(argv[++i]);
         else if (a == "--host" && more) host_name = argv[++i];
+        else if (a == "--rounding" && more) rounding = argv[++i];
         else if (a == "--grapnel") grapnel = true;
         else if (!a.empty() && a[0] == '-') return usage(), 2;
         else inputs.push_back(Input{a});
@@ -317,9 +321,13 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
         host.handle_tables = 1;
         host.storage_alignment = 16;
         host.cooperative_matrix = host_name == "default";
+        host.fused_fma = 1;
     } else if (host_name != "zero") {
         return usage(), 2;
     }
+    if (rounding != "exact" && rounding != "split" && rounding != "host") return usage(), 2;
+    host.host_rounding = rounding == "host";
+    if (rounding == "split") host.fused_fma = 0;
     cg_shader_set_host(&host);
     if (grapnel) cg_shader_set_hooks(cg_shader_hooks_grapnel(1, nullptr));
 

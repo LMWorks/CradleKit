@@ -19,6 +19,7 @@
 
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ampere/decode.h"
+#include "shader_recompiler/frontend/ampere/translate.h"
 
 namespace Shader::Ampere {
 namespace {
@@ -41,6 +42,9 @@ Location Next(Location pc) {
 }
 
 Instruction Read(Environment& env, u32 pc) {
+    if (pc == entry_nop_pc) {   // (the entry NOP: Builder::Run)
+        return Instruction{0x0000000000007918ull, 0x000fc00000000000ull};
+    }
     return Instruction{env.ReadInstruction(pc), env.ReadInstruction(pc + 8)};
 }
 
@@ -142,13 +146,21 @@ public:
         FindTables();
         // A program whose very first instruction is guarded (a predicate nothing set) or a KILL would have the
         // guard's virtual block as its entry, which the structured control flow cannot start from (the SPIR-V back
-        // end then asserted on a missing label and aborted the process). Refused instead; a NOP before it is enough
-        // (the virtual block is then not the entry)
+        // end asserted on a missing label and aborted the process). The program is entered through a NOP in the word
+        // before it instead (entry_nop_pc: a graphics program's header ends there); a compute program, which starts
+        // at the code area's first word, is refused
+        entry_nop_pc = ~0u;
+        u32 entry{start};
         if (const Instruction first{Read(env, start)}; !first.Never() && !IsPerThreadNop(first) &&
                                                        (GuardOf(first) != IR::Condition{true} || first.Opcode() == Op::KILL)) {
-            throw NotImplementedException("the program starts with a guarded instruction or a KILL ({:03x})", first.Opcode());
+            if (start < INST_SIZE) {
+                throw NotImplementedException("the program starts with a guarded instruction or a KILL ({:03x})",
+                                              first.Opcode());
+            }
+            entry = start - INST_SIZE;
+            entry_nop_pc = entry;
         }
-        functions.emplace_back(block_pool, At(start));
+        functions.emplace_back(block_pool, At(entry));
         for (FunctionId function_id = 0; function_id < functions.size(); ++function_id) {
             while (!functions[function_id].labels.empty()) {
                 Function& function{functions[function_id]};

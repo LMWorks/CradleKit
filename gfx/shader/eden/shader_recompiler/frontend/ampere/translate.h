@@ -30,6 +30,10 @@ inline thread_local bool fused_fma = false;
 // Set by the caller: directed roundings (FADD / FMUL / FFMA .RZ / .RM / .RP) left to the host's nearest rounding, as a
 // faster, inexact choice (CgShaderHost.host_rounding)
 inline thread_local bool host_rounding = false;
+// Set by BuildCFG: where a program starts with a guarded instruction or a KILL, the word before its start is a NOP the
+// structured control flow enters by (a guard's virtual block cannot be the entry); ~0 when there is none. Translate
+// skips it (its bytes are the program header's)
+inline thread_local u32 entry_nop_pc = ~0u;
 
 // The instructions of [location_begin, location_end) into block (Maxwell::BlockTranslator)
 void Translate(Environment& env, IR::Block* block, u32 location_begin, u32 location_end);

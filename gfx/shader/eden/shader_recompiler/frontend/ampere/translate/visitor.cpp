@@ -420,7 +420,7 @@ void Visitor::Translate() {
 void Translate(Environment& env, IR::Block* block, u32 location_begin, u32 location_end) {
     for (u32 pc = location_begin; pc < location_end; pc += INST_SIZE) {
         const Instruction insn{env.ReadInstruction(pc), env.ReadInstruction(pc + 8)};
-        if (insn.Never()) {
+        if (insn.Never() || pc == entry_nop_pc) {   // (the entry NOP: control_flow.cpp)
             continue;
         }
         Visitor{env, *block, pc, insn}.Translate();

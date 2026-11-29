@@ -1070,7 +1070,7 @@ static void *pipe_build(void *self, const PipeDesc &d) {
         const uint32_t *b = d.blend[i];
         cba[i] = {(VkBool32)(d.blend_en >> i & 1), blend_factor(b[0]), blend_factor(b[1]), blend_op(b[4]), blend_factor(b[2]),
                   blend_factor(b[3]), blend_op(b[5]), (v->statics & PS_WRITE_MASK) ? (VkColorComponentFlags)(d.chmask >> (4 * i) & 0xf) : 0xfu};
-        cf[i] = d.color_fmt[i] ? vk_format(d.color_fmt[i]) : VK_FORMAT_UNDEFINED;
+        cf[i] = d.color_fmt[i] ? vk_format_dev(v, d.color_fmt[i]) : VK_FORMAT_UNDEFINED;
     }
     VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE,
                                               VK_LOGIC_OP_COPY, d.ncolor, cba, {0, 0, 0, 0}};
@@ -1093,7 +1093,7 @@ static void *pipe_build(void *self, const PipeDesc &d) {
     if (!(v->statics & PS_A2C)) dyn[nd++] = VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT;
     if (!(v->statics & PS_DEPTH_CLAMP)) dyn[nd++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
     VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, nd, dyn};
-    VkFormat dfmt = d.depth_fmt ? vk_format(d.depth_fmt) : VK_FORMAT_UNDEFINED;
+    VkFormat dfmt = d.depth_fmt ? vk_format_dev(v, d.depth_fmt) : VK_FORMAT_UNDEFINED;
     VkImageAspectFlags da = d.depth_fmt ? vk_aspects(d.depth_fmt) : 0;
     VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, d.ncolor, cf,
                                         (da & VK_IMAGE_ASPECT_DEPTH_BIT) ? dfmt : VK_FORMAT_UNDEFINED,

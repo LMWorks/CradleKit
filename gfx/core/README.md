@@ -162,7 +162,9 @@ plan 2.5 and 2.9), and so does any device with `CgCoreConfig.pipelines` (hos `CO
 
 Vulkan 1.3 (dynamic rendering, synchronization2, a timeline semaphore for fences) with `VK_KHR_push_descriptor`; a
 device without it is refused. `VK_EXT_shader_object` where the device has it, pipelines otherwise (above); portability
-devices (MoltenVK, KosmicKrisp) are enumerated. Driver self-reports get a correction table: MoltenVK advertises fragment barycentrics but its SPIR-V to MSL
+devices (MoltenVK, KosmicKrisp) are enumerated. A device without 24-bit depth attachments (Apple's GPUs) gets 32-bit
+float depth for NVN's D24 formats (`vk_format_dev`): depth images never leave the GPU, so only the depth bias's unit
+differs. Driver self-reports get a correction table: MoltenVK advertises fragment barycentrics but its SPIR-V to MSL
 conversion rejects `PerVertexKHR`, so the translator never gets them there. One batch is one command buffer, encoded on the
 submitting thread:
 

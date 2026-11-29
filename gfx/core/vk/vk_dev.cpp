@@ -330,6 +330,10 @@ int vk_dev_init(Vk *v, const char **why) {
     vk_log(v, "core: device %s, video decode queue %s; fragment barycentrics %s, 64-bit shared atomics %s, 64-bit image "
            "atomics %s", v->name, v->vfam != UINT32_MAX ? "yes" : "none", has_bary ? "yes" : "no", has_shared64 ? "yes" : "no",
            has_img64 ? "yes" : "no");
+    VkFormatProperties d24;
+    vkGetPhysicalDeviceFormatProperties(v->pd, VK_FORMAT_D24_UNORM_S8_UINT, &d24);
+    v->no_d24 = !(d24.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    if (v->no_d24) vk_log(v, "core: no 24-bit depth attachments; 32-bit float depth in their place");
     if (v->pipe_mode) {
         snprintf(v->device_id, sizeof v->device_id, "%04x-%04x-%08x-", v->props.vendorID, v->props.deviceID,
                  v->props.driverVersion);

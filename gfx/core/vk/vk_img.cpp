@@ -71,7 +71,7 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
     uint64_t key = cg_image_key(d);
     auto it = v->imgs.find(key);
     if (it != v->imgs.end()) return it->second;
-    VkFormat fmt = vk_format(d->format);
+    VkFormat fmt = vk_format_dev(v, d->format);
     static uint32_t told[8];
     static int ntold;
     if (fmt == VK_FORMAT_UNDEFINED || d->target == 10) {
@@ -391,7 +391,7 @@ VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment) {
     ci.image = im->img;
     ci.viewType = attachment ? (na > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D) : view_type(target, na);
     if (im->d.target == 2 && attachment) ci.viewType = VK_IMAGE_VIEW_TYPE_3D;
-    ci.format = vw.format ? vk_format(vw.format) : im->fmt;
+    ci.format = vw.format ? vk_format_dev(v, vw.format) : im->fmt;
     if (ci.format == VK_FORMAT_UNDEFINED || im->astc_bw) ci.format = im->fmt;   // (ASTC kept as RGBA8: its format)
     static const VkComponentSwizzle sw[6] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R,
                                              VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};

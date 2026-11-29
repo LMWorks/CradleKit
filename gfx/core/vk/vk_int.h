@@ -66,6 +66,8 @@ CG_VK_GLOBAL(CG_VK_DECL) CG_VK_INSTANCE(CG_VK_DECL) CG_VK_DEVICE(CG_VK_DECL)
 VkFormat vk_format(uint32_t nvn_format);              // VK_FORMAT_UNDEFINED: none
 VkFormat vk_vertex_format(uint32_t nvn_format);
 VkImageAspectFlags vk_aspects(uint32_t nvn_format);
+struct Vk;
+VkFormat vk_format_dev(const Vk *v, uint32_t nvn_format);   // vk_format with the device's stand-ins (no D24 on Apple)
 
 // ---- device memory
 struct Alloc {
@@ -174,6 +176,7 @@ struct Vk {
     uint64_t astc_bc_size = 0;
     int astc_policy = -1;                // Grapnel's policy (vk_img.cpp): 1 every large texture as BC (a small VRAM budget)
     int bc_ok = -1;                      // the device samples BC3 and BC7
+    int no_d24 = 0;                      // no 24-bit depth attachments (Apple GPUs): D32 float in their place
     uint64_t astc_bytes[2] = {};         // image memory of transcoded ASTC: as RGBA8, as BC
     uint64_t astc_images[2] = {};
     std::string astc_cache;              // <cache_dir>/astc, empty: no disk cache

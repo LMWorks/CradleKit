@@ -132,6 +132,15 @@ VkFormat vk_vertex_format(uint32_t f) {
     }
 }
 
+// Depth images never leave the GPU (vk_img_prepare, vk_img_write_back), so a device without 24-bit depth attachments
+// takes 32-bit float depth in their place: the same values to sampling and testing, the depth bias's unit aside
+VkFormat vk_format_dev(const Vk *v, uint32_t f) {
+    VkFormat r = vk_format(f);
+    if (v->no_d24 && r == VK_FORMAT_X8_D24_UNORM_PACK32) return VK_FORMAT_D32_SFLOAT;
+    if (v->no_d24 && r == VK_FORMAT_D24_UNORM_S8_UINT) return VK_FORMAT_D32_SFLOAT_S8_UINT;
+    return r;
+}
+
 VkImageAspectFlags vk_aspects(uint32_t f) {
     switch (format_info(f).kind) {
     case FMT_DEPTH: return VK_IMAGE_ASPECT_DEPTH_BIT;

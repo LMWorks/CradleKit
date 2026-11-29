@@ -129,6 +129,51 @@ void clear_readback() {
     cg_core_destroy(c);
 }
 
+// The same with a D24S8 depth target (Unity's): a device without 24-bit depth attachments (Apple's GPUs) takes D32S8 in its
+// place: the depth image is made (none, before: the pass ran without it and pipelines named a format the device lacks)
+int no_image_lines;
+void count_no_image(void *user, const char *line) {
+    (void)user;
+    no_image_lines += strstr(line, "no NVN format") != nullptr || strstr(line, "no image for") != nullptr;
+}
+void clear_d24s8() {
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN;
+    CgCoreHost h = {nullptr, written, count_no_image};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &h, &why);
+    T_CHECK(c != nullptr);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    r.start();
+    CgRecTargets *t = r.put<CgRecTargets>(CG_REC_TARGETS);
+    t->ncolor = 1, t->has_color[0] = 1, t->color[0] = image(), t->color_view[0] = whole();
+    CgImage d;
+    memset(&d, 0, sizeof d);
+    d.addr = A(IMG_OFF + (64 << 10)), d.width = 64, d.height = 64, d.depth = 1, d.levels = 1, d.layers = 1;
+    d.format = 0x35, d.target = 1, d.tile_h = 1, d.size = 64 << 10, d.layer_size = d.size;
+    t->has_depth = 1, t->depth = d, t->depth_view = whole();
+    CgRecClearDs *z = r.put<CgRecClearDs>(CG_REC_CLEAR_DS);
+    z->depth = 0.5f, z->depth_mask = 1, z->stencil = 7, z->stencil_mask = 0xff;
+    CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    k->slot = 0, k->mask = 0xf, k->c.f[0] = 0.0f, k->c.f[1] = 1.0f, k->c.f[2] = 0.0f, k->c.f[3] = 1.0f;
+    submit(c);
+    CgCoreFrameStats last;
+    cg_core_stats(c, &last, nullptr);
+    T_EQ_U64(last.passes, 1);
+    static uint8_t px[64 * 64 * 4];
+    CgImage i = image();
+    CgView v = whole();
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    T_CHECK(cg_core_read_image(c, &i, &v, &rg, px, 256, sizeof px));
+    T_EQ_U64(no_image_lines, 0);   // the depth image was made
+    T_EQ_U64(px[0], 0);
+    T_EQ_U64(px[1], 255);
+    T_EQ_U64(px[4 * (64 * 64 - 1) + 3], 255);
+    cg_core_destroy(c);
+}
+
 // Updates read by draws (Unity's per-draw uniforms): one pass with versions, three without; the real bytes end the
 // same (the version written back after the pass). A copy and a fill land in command order. The draws have no program (skipped on the GPU); the builder takes
 // them as reading every bound uniform range.
@@ -328,6 +373,7 @@ int main(void) {
     printf("t_core_vk: on %s\n", cg_core_device_name(probe));
     cg_core_destroy(probe);
     clear_readback();
+    clear_d24s8();
     transfers_versions(0);
     transfers_versions(1);
     narrow_barriers(0);

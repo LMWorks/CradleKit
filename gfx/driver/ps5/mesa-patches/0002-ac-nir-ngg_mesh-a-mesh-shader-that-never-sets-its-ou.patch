@@ -1,4 +1,5 @@
-Subject: [PATCH 2/7] ac/nir/ngg_mesh: a mesh shader that never sets its outputs emits nothing
+Subject: [PATCH 2/5] ac/nir/ngg_mesh: a mesh shader that never sets its
+ outputs emits nothing
 
 ac_nir_lower_ngg_mesh creates vertex_count_var and primitive_count_var
 without a value. Only OpSetMeshOutputsEXT stores them
@@ -22,13 +23,12 @@ OpReturn (Hash 2213704083, Code_size 423876), which the console drew with
 no hang (draw ok, 169 us of GPU, nothing covered).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-
 ---
  src/amd/common/nir/ac_nir_lower_ngg_mesh.c | 8 ++++++++
  1 file changed, 8 insertions(+)
 
 diff --git a/src/amd/common/nir/ac_nir_lower_ngg_mesh.c b/src/amd/common/nir/ac_nir_lower_ngg_mesh.c
-index 5733b07ad651ec125243f5c2b24bd9af47e070e9..36616d6e132f9d6857ca7b2424ee3df424530dff 100644
+index 5733b07..36616d6 100644
 --- a/src/amd/common/nir/ac_nir_lower_ngg_mesh.c
 +++ b/src/amd/common/nir/ac_nir_lower_ngg_mesh.c
 @@ -1856,6 +1856,14 @@ ac_nir_lower_ngg_mesh(nir_shader *shader, const ac_nir_lower_ngg_options *option

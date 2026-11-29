@@ -1,4 +1,5 @@
-Subject: [PATCH 3/7] radv/ps5: the command processor skips an emulated indirect task draw's empty chunks
+Subject: [PATCH 3/5] radv/ps5: the command processor skips an emulated
+ indirect task draw's empty chunks
 
 With its draws' task workgroups one draw after the other (the previous
 change), an emulated indirect task draw's chunks past its workgroups are all
@@ -33,15 +34,14 @@ RADV_PS5_TASK_COND_EXEC=0 turns it off.
 (cherry picked from commit 662b28af6d492032bd010452b44f0674b4cf103a)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-
 ---
- src/amd/vulkan/radv_cmd_buffer.c | 84 ++++++++++++++++++++++++++++++++++++++++
+ src/amd/vulkan/radv_cmd_buffer.c | 84 ++++++++++++++++++++++++++++++++
  src/amd/vulkan/radv_device.c     |  1 +
  src/amd/vulkan/radv_device.h     |  3 ++
  3 files changed, 88 insertions(+)
 
 diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
-index 193c3ae17b9e8323f8c9fb4e052e1d48d687878e..79d5e0ac1852c58aa3c1954b8af303a60da40af9 100644
+index 193c3ae..79d5e0a 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.c
 +++ b/src/amd/vulkan/radv_cmd_buffer.c
 @@ -15602,6 +15602,72 @@ radv_task_emu_draw_direct(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32
@@ -161,7 +161,7 @@ index 193c3ae17b9e8323f8c9fb4e052e1d48d687878e..79d5e0ac1852c58aa3c1954b8af303a6
     }
  
 diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
-index 57b2be5a888b5cf2ba04f7bfe61abc4123ea7c8f..ff788e70f28edc7044c3d38276bfe08fc557c409 100644
+index 57b2be5..ff788e7 100644
 --- a/src/amd/vulkan/radv_device.c
 +++ b/src/amd/vulkan/radv_device.c
 @@ -1743,6 +1743,7 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
@@ -173,7 +173,7 @@ index 57b2be5a888b5cf2ba04f7bfe61abc4123ea7c8f..ff788e70f28edc7044c3d38276bfe08f
  
     if (pdev->info.has_graphics && !(instance->debug_flags & RADV_DEBUG_NO_IB_CHAINING))
 diff --git a/src/amd/vulkan/radv_device.h b/src/amd/vulkan/radv_device.h
-index 4c3f13167ad16f1a3350744d07624696494a3393..cdfb8192b14fc200bd2c432964d8ae420f15d958 100644
+index 4c3f131..cdfb819 100644
 --- a/src/amd/vulkan/radv_device.h
 +++ b/src/amd/vulkan/radv_device.h
 @@ -190,6 +190,9 @@ struct radv_device {

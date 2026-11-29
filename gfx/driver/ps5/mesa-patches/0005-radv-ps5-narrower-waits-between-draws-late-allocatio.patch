@@ -1,4 +1,5 @@
-Subject: [PATCH 6/7] radv/ps5: narrower waits between draws, late allocation and shader culling switches (lot 57)
+Subject: [PATCH 5/5] radv/ps5: narrower waits between draws, late allocation
+ and shader culling switches (lot 57)
 
 RADV_DEBUG=syncshaders keeps the title's GPU hangs away on the console: every
 draw waits for the pixel shaders of the one before (PS_PARTIAL_FLUSH and
@@ -19,16 +20,16 @@ radv_ps5_waits_stats and radv_ps5_waits_settings (radv_ps5_waits.h) give the tit
 the counts of draws and waits and the switches as read, for its log.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-
 ---
- src/amd/vulkan/radv_cmd_buffer.c | 227 +++++++++++++++++++++++++++++++++++++--
+ src/amd/vulkan/radv_cmd_buffer.c | 227 ++++++++++++++++++++++++++++++-
  src/amd/vulkan/radv_cmd_buffer.h |  16 +++
- src/amd/vulkan/radv_ps5_waits.h  |  64 +++++++++++
- src/amd/vulkan/radv_shader.c     |  54 ++++++++++
+ src/amd/vulkan/radv_ps5_waits.h  |  64 +++++++++
+ src/amd/vulkan/radv_shader.c     |  54 ++++++++
  4 files changed, 354 insertions(+), 7 deletions(-)
+ create mode 100644 src/amd/vulkan/radv_ps5_waits.h
 
 diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
-index 3061ecef3a12a64ab565c4ec7e174111c58cd9bb..32b39771a12fda790c6f31dc5df039e9b4fdc270 100644
+index 3061ece..32b3977 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.c
 +++ b/src/amd/vulkan/radv_cmd_buffer.c
 @@ -24,6 +24,7 @@
@@ -342,7 +343,7 @@ index 3061ecef3a12a64ab565c4ec7e174111c58cd9bb..32b39771a12fda790c6f31dc5df039e9
        radv_cmd_buffer_trace_emit(cmd_buffer);
  
 diff --git a/src/amd/vulkan/radv_cmd_buffer.h b/src/amd/vulkan/radv_cmd_buffer.h
-index 0bf0b92b47337cd6ad095df788323d962603aac2..026d4d43059823d148d71d511f01e195f9ceac03 100644
+index 0bf0b92..026d4d4 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.h
 +++ b/src/amd/vulkan/radv_cmd_buffer.h
 @@ -356,10 +356,26 @@ struct radv_cond_render_state {
@@ -374,7 +375,7 @@ index 0bf0b92b47337cd6ad095df788323d962603aac2..026d4d43059823d148d71d511f01e195
     /* Whether the draw is a geometry shader's rasterization copy (its compute
 diff --git a/src/amd/vulkan/radv_ps5_waits.h b/src/amd/vulkan/radv_ps5_waits.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..9fb520a9d19f2282399578d1abea757719a8bd3a
+index 0000000..9fb520a
 --- /dev/null
 +++ b/src/amd/vulkan/radv_ps5_waits.h
 @@ -0,0 +1,64 @@
@@ -443,7 +444,7 @@ index 0000000000000000000000000000000000000000..9fb520a9d19f2282399578d1abea7577
 +
 +#endif /* RADV_PS5_WAITS_H */
 diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
-index 2818119291f66ef6f67587c23f2ebd3af5eb7709..7ff6e6db82e7cf34e077a38b842c45703b90145f 100644
+index 2818119..7ff6e6d 100644
 --- a/src/amd/vulkan/radv_shader.c
 +++ b/src/amd/vulkan/radv_shader.c
 @@ -9,6 +9,7 @@

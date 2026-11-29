@@ -71,7 +71,7 @@ int main(void) {
 
     const CgPreset *p = cg_preset_ps5();
     T_CHECK(p != NULL);
-    T_EQ_U64(cg_preset_count(p), 30);
+    T_EQ_U64(cg_preset_count(p), 28);
 
     // The hang-class switches: exactly these, and each set by the preset.
     const char *const hang[] = {"RADV_DEBUG", "RADV_PS5_SYNC_CS", "RADV_PS5_LATE_ALLOC", "cg.submit_batch_max",
@@ -97,7 +97,7 @@ int main(void) {
     T_CHECK(!strcmp(cg_preset_value(p, "RADV_PS5_SYNC_PS", "unset"), "unset"));   // a diag switch: never set
     T_CHECK(cg_preset_value(p, "NO_SUCH", NULL) == NULL);
     T_EQ_U64(cg_preset_int(p, "cg.display_size", -7), (uint64_t)-7);              // "-": the fallback
-    T_CHECK(cg_preset_at(p, -1) == NULL && cg_preset_at(p, 30) == NULL);
+    T_CHECK(cg_preset_at(p, -1) == NULL && cg_preset_at(p, 28) == NULL);
 
     // The env text is tools/preset.py's, byte for byte.
     size_t need = cg_preset_env_text(p, NULL, NULL, 0);
@@ -147,7 +147,7 @@ int main(void) {
     CgApplyReport r;
     fake_reset();
     T_EQ_U64(cg_preset_apply(p, &ops, "/data/t", &r), 0);
-    T_EQ_U64(r.set, 7);
+    T_EQ_U64(r.set, 6);
     T_CHECK(r.merged == 0 && r.kept == 0 && r.failed == 0);
     T_CHECK(!strcmp(fake_get(NULL, "RADV_DEBUG"), "syncshaders"));
     T_CHECK(!strcmp(fake_get(NULL, "MESA_SHADER_CACHE_DIR"), "/data/t/mesa-cache"));
@@ -161,12 +161,12 @@ int main(void) {
     fake_reset();
     fake_set(NULL, "RADV_DEBUG", "nocache");
     fake_set(NULL, "RADV_PS5_SYNC_CS", "0");
-    fake_set(NULL, "MESA_DISK_CACHE_READ_ONLY", "0");
+    fake_set(NULL, "MESA_SHADER_CACHE_MAX_SIZE", "1G");
     T_EQ_U64(cg_preset_apply(p, &ops, NULL, &r), 1);
     T_CHECK(!strcmp(fake_get(NULL, "RADV_DEBUG"), "nocache,syncshaders"));
     T_CHECK(!strcmp(fake_get(NULL, "RADV_PS5_SYNC_CS"), "0"));
-    T_CHECK(!strcmp(fake_get(NULL, "MESA_DISK_CACHE_READ_ONLY"), "0"));
+    T_CHECK(!strcmp(fake_get(NULL, "MESA_SHADER_CACHE_MAX_SIZE"), "1G"));
     T_CHECK(fake_get(NULL, "MESA_SHADER_CACHE_DIR") == NULL);   // no data folder: left to the driver's default
-    T_CHECK(r.merged == 1 && r.kept == 2 && r.hang_overridden == 1 && r.set == 3);
+    T_CHECK(r.merged == 1 && r.kept == 2 && r.hang_overridden == 1 && r.set == 2);
     return T_DONE();
 }

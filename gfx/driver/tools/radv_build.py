@@ -11,6 +11,10 @@ driver is ever copied into git. gfx/driver/README.md says why each piece is ther
                                                --any-archive), then `region`
   radv_build.py patch-region IN.a OUT.a BASE   only the region step (what the runtimes' link scripts ran)
   radv_build.py verify A.a                     which region base the archive holds
+  radv_build.py host --mesa CLONE [--jobs N]   the same driver for this computer (Linux, macOS, or Windows over MinGW
+                                               with --cross-file), on the PS5 winsys's host model: the console tree
+                                               plus mesa-patches/host, same build id, so the shader cache it fills
+                                               (offline preparation) is the console's
 
 Common options: --out DIR (the build folder), --region BASE|old-window|stock (default old-window: 0x80_0000_0000,
 the layout DKB and Orbitals run today; stock: 0x40_0000_0000, Grapnel's, for a title whose only window is plat_win's).
@@ -20,8 +24,9 @@ The region step writes OUT/libvulkan_radeon.ps5.a with:
   - a member cg_radv_region.o defining cg_ps5_radv_region_base, which the library checks at start
     (cg_ps5_region_check),
 and OUT/PROVENANCE.txt. Tools: LLVM_BIN (llvm-ar, llvm-objcopy, llvm-readelf, llvm-objdump, llvm-mc; default
-Homebrew's llvm@21), and for `build` PS5_SDK, PS5_VULKAN (its tooling/radv/ps5-cross.ini), CLC_BIN (mesa_clc and
-vtn_bindgen2 built from the same PS5_Mesa revision), meson and ninja on PATH. Python 3 standard library only."""
+Homebrew's llvm@21; `build` also gives its llvm-config to the SDK's compiler wrappers), and for `build` PS5_SDK,
+PS5_VULKAN (its tooling/radv/ps5-cross.ini), CLC_BIN (mesa_clc and vtn_bindgen2 built from the same PS5_Mesa
+revision), meson and ninja on PATH (`host` needs only CLC_BIN, meson and ninja). Python 3 standard library only."""
 import argparse
 import hashlib
 import os
@@ -36,17 +41,25 @@ HERE = Path(__file__).resolve().parent
 DRIVER = HERE.parent
 ROOT = DRIVER.parent.parent
 PATCHES = DRIVER / 'ps5' / 'mesa-patches'
+HOST_PATCHES = PATCHES / 'host'
 NX = Path(os.environ.get('NX', '/Volumes/Working/Git/nx'))
 LLVM = Path(os.environ.get('LLVM_BIN', '/opt/homebrew/opt/llvm@21/bin'))
 
 # ---- the recipe (gfx/driver/README.md "Driver source recipe")
 UPSTREAM = 'https://github.com/mihawk-99/PS5_Mesa.git'
 BASE_REV = '0f86253f674c425052948eb3cb116c81e646a734'   # PS5_Mesa main, 2026-11-10
-# The tree the ten patches give on BASE_REV: the tree of ps5-grapnel's 0fcc39ed92e in the local PS5_Mesa clone, which
-# radv-local/grapnel/libvulkan_radeon.ps5.a (the archive DKB and Orbitals link) was built from on 2026-11-28.
-TREE = 'd2390ae5c304fade630184bfdeceaae4f589786f'
-BUILD_ID = 'b6df0e3830fbc17704a845c47cfeda643d2e75e0'   # the shader cache key; the Mac host model uses the same
+# The tree the five console patches give on BASE_REV (2026-11-30). Four experiments and fixes nothing used left the
+# recipe then (README "Driver source recipe"); none changes a compiled shader, so the build id stayed.
+TREE = '72aff1288b5589954d96760650515893c3b86cf4'
+HOST_TREE = '6f663bf8f34358dfcfb9020fb97684d35009af29'   # the console tree plus mesa-patches/host
+PATCH_COUNT = 5
+HOST_PATCH_COUNT = 6
+BUILD_ID = 'b6df0e3830fbc17704a845c47cfeda643d2e75e0'   # the shader cache key; the host model builds use the same
+# The prebuilt archive `fetch` takes: the previous recipe's (2026-11-28, ten patches, tree ARCHIVE_TREE), the one DKB
+# and Orbitals ran on the console. The five patches that left are inert under the preset, so it stands in for TREE
+# until an archive built from TREE has run on the console.
 ARCHIVE_SHA256 = 'e9b44771be7812664e1680c49ab765c7b9de08c80eb3055bfe1e052daa15fb8c'   # radv-local/grapnel's
+ARCHIVE_TREE = 'd2390ae5c304fade630184bfdeceaae4f589786f'
 ARCHIVE_DEFAULT = NX / 'ps5' / 'radv-local' / 'grapnel' / 'libvulkan_radeon.ps5.a'
 MESON_OPTIONS = [
     '-Dbuildtype=debugoptimized', '-Dvulkan-drivers=amd', '-Dgallium-drivers=', '-Dplatforms=', '-Dradv-winsys=ps5',
@@ -55,11 +68,10 @@ MESON_OPTIONS = [
     '-Dvalgrind=disabled', '-Dlibunwind=disabled', '-Dzstd=disabled', '-Dzlib=enabled', '-Dforce_fallback_for=zlib',
     '-Dexpat=disabled', '-Dxmlconfig=disabled', '-Dshader-cache=enabled', '-Dbuild-tests=false', '-Dvulkan-layers=',
     '-Dtools=', '-Dmesa-clc=system',
-    # (patch 0009's override: the archive keeps the stock base, so its bytes are the tested archive's; the region
-    # step moves it)
-    '-Dc_args=-DRADV_PS5_REGION_BASE_OVERRIDE=0x4000000000',
     f'-Dradv-build-id={BUILD_ID}',
 ]
+# The host model's build: the console's options without the cross files and the bundled zlib.
+HOST_MESON_OPTIONS = [o for o in MESON_OPTIONS if o not in ('-Dzlib=enabled', '-Dforce_fallback_for=zlib')]
 
 # ---- the region (patch-radv-region.py of DKB @ 465a0f1 and patch_radv_region.py of Orbitals, one script)
 STOCK = 0x4000000000
@@ -198,15 +210,21 @@ def sha256(path):
     return h.hexdigest()
 
 
-def patches():
+def patches(host=False):
     ps = sorted(PATCHES.glob('0*.patch'))
-    if len(ps) != 10:
-        sys.exit(f'radv_build.py: expected 10 patches in {PATCHES}, found {len(ps)}')
+    if len(ps) != PATCH_COUNT:
+        sys.exit(f'radv_build.py: expected {PATCH_COUNT} patches in {PATCHES}, found {len(ps)}')
+    if host:
+        hs = sorted(HOST_PATCHES.glob('0*.patch'))
+        if len(hs) != HOST_PATCH_COUNT:
+            sys.exit(f'radv_build.py: expected {HOST_PATCH_COUNT} patches in {HOST_PATCHES}, found {len(hs)}')
+        ps += hs
     return ps
 
 
-def provenance(out, archive, src_desc, region):
-    lines = [f'source: PS5_Mesa {BASE_REV} ({UPSTREAM}) + gfx/driver/ps5/mesa-patches 0001-0010 (tree {TREE})',
+def provenance(out, archive, src_desc, region, built):
+    lines = [f'source: PS5_Mesa {BASE_REV} ({UPSTREAM}) + gfx/driver/ps5/mesa-patches 0001-{PATCH_COUNT:04d} (tree {TREE})'
+             if built else f'source: PS5_Mesa {BASE_REV} ({UPSTREAM}), the previous recipe (tree {ARCHIVE_TREE})',
              f'build id: {BUILD_ID}', f'input: {src_desc}', f'region: {region:#x}',
              f'archive sha256: {sha256(archive)}']
     lines += [f'patch {p.name}: sha256 {hashlib.sha256(p.read_bytes()).hexdigest()}' for p in patches()]
@@ -226,16 +244,48 @@ def shared_clone(mesa, dst, checkout):
         run(['git', '-C', dst, 'checkout', '-q', '--detach', BASE_REV])
 
 
-def cmd_check_tree(a, out):
-    work = out / 'tree-check'
+def apply_tree(a, work, host):
     shared_clone(a.mesa, work, checkout=False)
     run(['git', '-C', work, 'read-tree', BASE_REV])
-    for p in patches():
+    trees = []
+    for p in patches(host):
         run(['git', '-C', work, 'apply', '--cached', p])
-    tree = run(['git', '-C', work, 'write-tree'], capture_output=True, text=True).stdout.strip()
+        if p.parent == PATCHES and p.name.startswith(f'{PATCH_COUNT:04d}-'):
+            trees.append(run(['git', '-C', work, 'write-tree'], capture_output=True, text=True).stdout.strip())
+    trees.append(run(['git', '-C', work, 'write-tree'], capture_output=True, text=True).stdout.strip())
     shutil.rmtree(work)
+    return trees[0], trees[-1]
+
+
+def cmd_check_tree(a, out):
+    tree, host = apply_tree(a, out / 'tree-check', host=True)
     print(f'radv_build.py: tree {tree} ({"the recipe" if tree == TREE else "NOT the recipe: " + TREE})')
-    return tree == TREE
+    print(f'radv_build.py: host tree {host} ({"the recipe" if host == HOST_TREE else "NOT the recipe: " + str(HOST_TREE)})')
+    return tree == TREE and host == HOST_TREE
+
+
+def sdk_llvm(out):
+    """An llvm-config for the SDK's compiler wrappers: they take clang and ld.lld from its --bindir, and Homebrew keeps
+    ld.lld apart (lld@21, LLD_BIN). A folder of links to both, and a script that answers it as the bindir."""
+    lld = Path(os.environ.get('LLD_BIN', '/opt/homebrew/opt/lld@21/bin'))
+    if (LLVM / 'ld.lld').exists():
+        return LLVM / 'llvm-config'
+    if not (lld / 'ld.lld').exists():
+        sys.exit(f'radv_build.py: no ld.lld in {LLVM} or {lld} (LLD_BIN)')
+    bindir = out / 'llvm-bin'
+    if bindir.exists():
+        shutil.rmtree(bindir)
+    bindir.mkdir()
+    for t in LLVM.iterdir():
+        (bindir / t.name).symlink_to(t.resolve())
+    (bindir / 'llvm-config').unlink()
+    for t in ('ld.lld', 'lld'):
+        (bindir / t).symlink_to((lld / t).resolve())
+    script = bindir / 'llvm-config'
+    script.write_text(f'#!/bin/sh\n[ "$1" = --bindir ] && {{ echo "{bindir}"; exit 0; }}\n'
+                      f'exec "{(LLVM / "llvm-config").resolve()}" "$@"\n')
+    script.chmod(0o755)
+    return script
 
 
 def cmd_build(a, out):
@@ -252,6 +302,8 @@ def cmd_build(a, out):
     consts = out / 'constants.ini'
     consts.write_text(f"[constants]\nsdk = '{sdk}'\n")
     env = dict(os.environ, PATH=f'{clc}{os.pathsep}{os.environ["PATH"]}')
+    if 'LLVM_CONFIG' not in env:
+        env['LLVM_CONFIG'] = str(sdk_llvm(out))
     if not (bld / 'build.ninja').exists():
         run(['meson', 'setup', bld, src, *MESON_OPTIONS, f'--cross-file={consts}',
              f'--cross-file={vk / "tooling" / "radv" / "ps5-cross.ini"}'], env=env)
@@ -259,9 +311,32 @@ def cmd_build(a, out):
     return bld / 'src' / 'amd' / 'vulkan' / 'libvulkan_radeon.a'
 
 
+def cmd_host(a, out):
+    """The host model's driver for this computer: a shared library that loads like any Vulkan ICD and fills
+    the console's shader cache (offline pipeline preparation). Extra meson arguments after `host` (e.g.
+    --cross-file for MinGW) go to meson setup."""
+    src, bld = out / 'host-src', out / 'host-build'
+    shared_clone(a.mesa, src, checkout=True)
+    for p in patches(host=True):
+        run(['git', '-C', src, 'apply', '--index', p])
+    tree = run(['git', '-C', src, 'write-tree'], capture_output=True, text=True).stdout.strip()
+    if tree != HOST_TREE:
+        sys.exit(f'radv_build.py: the patched host tree is {tree}, not the recipe\'s {HOST_TREE}')
+    clc = Path(os.environ.get('CLC_BIN', '/Volumes/Working/tools/clc-bin'))
+    env = dict(os.environ, PATH=f'{clc}{os.pathsep}{os.environ["PATH"]}')
+    if not (bld / 'build.ninja').exists():
+        run(['meson', 'setup', bld, src, *HOST_MESON_OPTIONS, *a.args], env=env)
+    run(['ninja', '-C', bld, '-j', str(a.jobs)], env=env)
+    libs = [p for p in (bld / 'src' / 'amd' / 'vulkan').iterdir()
+            if p.name.startswith(('libvulkan_radeon', 'vulkan_radeon')) and p.suffix in ('.so', '.dylib', '.dll')]
+    for lib in libs:
+        print(f'radv_build.py: host driver {lib} (build id {BUILD_ID})')
+    return libs
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('cmd', choices=('recipe', 'check-tree', 'build', 'fetch', 'patch-region', 'verify'))
+    ap.add_argument('cmd', choices=('recipe', 'check-tree', 'build', 'host', 'fetch', 'patch-region', 'verify'))
     ap.add_argument('args', nargs='*')
     ap.add_argument('--out', type=Path, default=ROOT / 'build' / 'ps5' / 'radv')
     ap.add_argument('--region', type=parse_region, default=OLD_WINDOW)
@@ -273,9 +348,9 @@ def main():
     out = a.out.resolve()
     if a.cmd == 'recipe':
         print(f'PS5_Mesa {BASE_REV} ({UPSTREAM})')
-        for p in patches():
-            print(f'  + {p.name}')
-        print(f'tree {TREE}\nbuild id {BUILD_ID}\nmeson {" ".join(MESON_OPTIONS)}\nprebuilt {ARCHIVE_DEFAULT} '
+        for p in patches(host=True):
+            print(f'  + {p.relative_to(PATCHES)}')
+        print(f'tree {TREE}\nhost tree {HOST_TREE}\nbuild id {BUILD_ID}\nmeson {" ".join(MESON_OPTIONS)}\nprebuilt {ARCHIVE_DEFAULT} '
               f'sha256 {ARCHIVE_SHA256}')
         return
     if a.cmd == 'verify':
@@ -288,6 +363,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     if a.cmd == 'check-tree':
         sys.exit(0 if cmd_check_tree(a, out) else 1)
+    if a.cmd == 'host':
+        sys.exit(0 if cmd_host(a, out) else 1)
     if a.cmd == 'build':
         archive, desc = cmd_build(a, out), f'built from {a.mesa} into {out / "build"}'
     else:
@@ -305,7 +382,7 @@ def main():
         return
     patch_region(archive, dst, a.region)
     stamp.write_text(key)
-    provenance(out, dst, desc, a.region)
+    provenance(out, dst, desc, a.region, a.cmd == 'build')
 
 
 if __name__ == '__main__':

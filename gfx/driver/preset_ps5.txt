@@ -46,7 +46,7 @@ evidence = Grapnel patch 0005: a title stopped the GPU in the first submission a
 layer = driver
 class = hang
 value = 1
-needs = patch 0005
+needs = patch 0004
 dkb = 1 (tools/ps5/env.txt:9)
 orbitals = 1 (tools/build/ps5/env.txt:11)
 grapnel = 1 (ps5/hookshot_env.default.txt:55)
@@ -57,12 +57,12 @@ evidence = Grapnel: part of "the combination that runs without GPU hangs on this
 layer = driver
 class = hang
 value = off
-needs = patches 0006, 0007
+needs = patch 0005
 dkb = off (tools/ps5/env.txt:10)
 orbitals = off (tools/build/ps5/env.txt:12)
 grapnel = off (ps5/hookshot_env.default.txt:57)
-what = No late parameter-cache allocation for NGG and vertex waves. gfx10 = GFX10's limits with CU2/CU3 kept free, masks = GFX10.3's with the CU masks taking effect (the PS5 winsys never set spi_cu_en, so every CU mask went out 0 and the CU ac_compute_late_alloc keeps free against a hardware deadlock was never kept free: patch 0007).
-evidence = Grapnel: in the hang-free combination. The masks and gfx10 variants have not been run hang-free by any project.
+what = No late parameter-cache allocation for NGG and vertex waves. gfx10 = GFX10's limits (the CU masks it asks for go out 0, which the hardware ignores: the PS5 winsys never sets spi_cu_en).
+evidence = Grapnel: in the hang-free combination. The gfx10 variant has not been run hang-free by any project.
 
 # ======================================================================== driver: cache and storage
 
@@ -77,18 +77,6 @@ grapnel = /app0/radv-shader-cache, RADV's default (host/hos_main.c:220-237)
 conflict = Location only. The data root is where DKB's and Orbitals' upload scripts put the Mac-warmed cache; a title folder is replaced when the title is reinstalled.
 what = The driver's disk cache (a database, MESA_DISK_CACHE_DATABASE=1, which RADV sets itself on the console). Keyed by the build id: a cache made by another build is empty to this one.
 evidence = DKB: 33,839 variants warmed on a Mac in ~2 min against 32 min on the console (tools/ps5/mac_warm.sh, commit 465a0f1). Orbitals: 495 records in 1.6 s on the Mac (docs/ps5.md).
-
-[MESA_DISK_CACHE_READ_ONLY]
-layer = driver
-class = safety
-value = 1
-needs = patch 0010
-dkb = unset: the cache is written in play (made writable on 2026-11-28 at the user's request)
-orbitals = 1 (tools/build/ps5/env.txt:17)
-grapnel = unset; its archive has no patch 0010
-conflict = DKB writes the cache on the console. The preset keeps it read-only: a GPU hang during a write to the console's storage has twice needed a factory reset (DKB docs/ps5.md "Writes to the console's storage"), and the cache is made on a Mac by the console's own driver. A runtime that must fill it on the console sets MESA_DISK_CACHE_READ_ONLY=0 in its env.txt (the env file wins over the preset).
-what = The cache is read and never written: files opened read-only, nothing locked, no access times written back, new entries dropped.
-evidence = Orbitals: stage 4 ran from a read-only Mac-made cache (2026-11-29).
 
 [MESA_SHADER_CACHE_MAX_SIZE]
 layer = driver
@@ -124,7 +112,7 @@ what = Ignored on the console: Mesa uses emulated timelines there, hence deferre
 layer = driver
 class = diag
 value = -
-needs = patches 0005, 0006
+needs = patches 0004, 0005
 what = The graphics half of syncshaders: 1 or each waits after every draw; program only before a draw whose shaders differ from the last draw's (and at a command buffer's first draw and a dispatch); vertex puts VS_PARTIAL_FLUSH after every draw.
 evidence = An experiment of Grapnel's lot 57; never part of a hang-free combination.
 
@@ -132,23 +120,15 @@ evidence = An experiment of Grapnel's lot 57; never part of a hang-free combinat
 layer = driver
 class = diag
 value = -
-needs = patch 0005
+needs = patch 0004
 what = Each AGC submission ends with PS_PARTIAL_FLUSH and CS_PARTIAL_FLUSH before its completion. An experiment.
 
 [RADV_PS5_NGGC]
 layer = driver
 class = diag
 value = -
-needs = patch 0006
+needs = patch 0005
 what = 0: NGG shader culling off at draw time (settings register 0). GFX10's hang with 100% culling is not in this GPU's description. An experiment.
-
-[RADV_PS5_LARGE_ALIGN]
-layer = driver
-class = diag
-value = -
-needs = patch 0004
-what = 0: allocations of 2 MiB or more keep the alignment asked for instead of 2 MiB. Unset: 2 MiB, as ever.
-evidence = Grapnel: a title that made and destroyed 2 MiB+ render targets every frame stopped the GPU within half a minute; under 2 MiB it ran. Which of the alignment or something else was the cause was not settled.
 
 [RADV_PS5_TASK_COND_EXEC]
 layer = driver
@@ -200,7 +180,7 @@ value = 1
 dkb = no switch: a part and its prologue a submission (runtime/vk_sync.c:818)
 orbitals = no switch
 grapnel = RX_VK_BATCH_MAX=1 (ps5/hookshot_env.default.txt:56; default 32, gpu/vk/vk_replay.cpp:984)
-conflict = Only Grapnel bounds it. One recording a submission alone made the hang ten times sooner (patch 0005's message); it is safe only together with RADV_PS5_SYNC_CS=1 and RADV_PS5_LATE_ALLOC=off. DKB's two command buffers a submission (prologue and part) under syncshaders have had no hang.
+conflict = Only Grapnel bounds it. One recording a submission alone made the hang ten times sooner (patch 0004's message); it is safe only together with RADV_PS5_SYNC_CS=1 and RADV_PS5_LATE_ALLOC=off. DKB's two command buffers a submission (prologue and part) under syncshaders have had no hang.
 what = Command buffers held per vkQueueSubmit at most.
 evidence = Grapnel's hang-free combination.
 

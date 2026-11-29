@@ -16,7 +16,7 @@ writes their output byte for byte (see "Equivalence check").
 | `cradlelift/` | The lifter: `gen.py` (discovery, chunking, emission), `lifter.py` and `simd_c.py` (instructions to C), `flags.py` and `regs.py` (local NZCV and registers), `jumptables.py`, `patches.py` (patch tables), `layout.py` (module bases), `module.py`, `nso.py`, `exefs.py` and `nup.py` (input), `options.py` (emit options), `profile.py` (a game's profile), `lz4block.py`, `hostmem.py`, `__main__.py` (command line) |
 | `rt/` | The guest model: `cpu.h` (Cpu, flags, memory, exclusives, atomics), `simd.h` and `simd_fp.h` (the FP/SIMD lowering's helpers), `fp_x86.h`, `fp_arm.h`, `excl.c` (the exclusive monitor's shared state), `dispatch.c`, `dispatch.h` (the indirect-branch table) and `dispatch_runtime.h` (what dispatch needs from a runtime) |
 | `tests/` | Game-free tests (below); `tests/run.py` runs them all |
-| `tools/` | `equiv.py` (compares two outputs), `spin_waits.py` (spin-loop rows for a table), `lift_coverage.py` (what a game has that the lifter cannot lift), `peek_words.py`, `self_loops.py` |
+| `tools/` | `equiv.py` (compares two outputs), `spin_waits.py` (spin-loop rows for a table), `lift_coverage.py` (what a game has that the lifter cannot lift), `peek_words.py`, `self_loops.py` (host branches to themselves beyond the guest's own: loads clang hoisted out of a wait; `--baseline` makes it a check) |
 | `profiles/` | Game profiles and their patch tables: local only, ignored by git (`*.example.toml` are tracked templates) |
 
 ## Usage

@@ -230,6 +230,7 @@ typedef struct CgCoreConfig {
     int no_target_merge;      // rule 1: every SetRenderTargets ends the pass
     int no_hoist;             // rule 2: every non-draw operation ends the pass
     int no_clear_load;        // rule 4: clears are recorded in the pass instead of becoming its load action
+    int no_version;           // versions: a transfer whose bytes the open pass's draws read ends the pass
     int log_every;            // frames between the periodic counter lines (0: 60)
     // A frame dump: every pass of frame dump_frame (1 the first) leaves its colour attachments as
     // <dump_dir>/f<frame>-b<batch>-p<pass>-c<slot>.rgba (u32 width, u32 height, RGBA8 rows: 8-bit formats only)
@@ -289,6 +290,10 @@ typedef struct CgCoreFrameStats {
     uint64_t upload_bytes, upload_pages, texture_uploads, texture_upload_bytes;
     uint64_t pipelines_ready, pipelines_pending, shaders_failed, range_merges;
     uint64_t gpu_ns;                               // GPU time of the frame's submissions, 0 unknown
+    uint64_t versions, version_draws, version_writebacks, version_bytes;   // transfers written as versions, draws
+                                                   // bound to versions, extents copied back, bytes copied for them
+    uint64_t version_grows;                        // extents grown for a read across their edge
+    uint64_t version_full;                         // versions refused: the batch's scratch window was full
 } CgCoreFrameStats;
 // The counters of the last whole frame (between the last two presents), and the totals since creation
 void cg_core_stats(CgCore *c, CgCoreFrameStats *last, CgCoreFrameStats *total);

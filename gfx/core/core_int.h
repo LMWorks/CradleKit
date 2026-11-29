@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <memory>
 #include <vector>
 
 #include "cradlegfx/core.h"
@@ -109,6 +110,10 @@ struct Pass {
     uint32_t w, h;
     uint32_t draws, clears_in_pass;
     uint8_t begun_by;        // SPLIT_*: why the pass before it ended (SPLIT_NONE: it is the batch's first)
+    // SPLIT_DEP: the work that ended the pass before, the range of it that met that pass, and what it met
+    uint16_t split_op;
+    uint8_t split_met;       // 1: a draw's reads, 2: the attachments (written), 3: the attachments (read by it)
+    uint64_t split_addr, split_size;
 };
 enum { IT_BEGIN, IT_END, IT_REC };
 struct Item {
@@ -121,6 +126,10 @@ struct BuildEnv {
     const ProgramSummary *const *progs;   // by program id; NULL entries: unknown
     size_t nprogs;
     int no_target_merge, no_hoist, no_clear_load;
+    // Versions (pass.cpp "Versions"): transfers that would end a pass because its draws read their bytes are written
+    // into [scratch_lo, scratch_hi) instead (GPU-only memory the back end has as a pool); 0, 0: no versions
+    int no_version;
+    uint64_t scratch_lo, scratch_hi;
 };
 struct Schedule {
     std::vector<Pass> passes;
@@ -129,7 +138,14 @@ struct Schedule {
     uint64_t draws, clears_load, clears_in_pass, dispatches, transfers, target_binds, target_merges, hoisted;
     uint64_t splits_dep, splits_feedback, splits_barrier, splits_other, feedback_draws, load_bytes, store_bytes;
     uint64_t range_merges;
+    uint64_t versions, version_draws, version_writebacks, version_bytes, version_grows, version_full;   // transfers versioned, draws bound to
+                                                                           // versions, extents written back, bytes copied
+    uint64_t scratch_used;   // past scratch_lo
     void reset();
+    // Records the builder makes (versions, their bindings): items point into these, valid until the next reset
+    CgRecHdr *rec_alloc(uint32_t bytes);
+    std::vector<std::unique_ptr<uint64_t[]>> chunks;
+    size_t chunk = 0, chunk_used = 0;
 };
 // The bound state the rules read; NVN's state lasts across command buffers and submits, so it carries over batches
 struct BuildState {

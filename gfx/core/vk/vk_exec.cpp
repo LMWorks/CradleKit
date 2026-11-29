@@ -486,7 +486,8 @@ void draw(Enc &e, const CgRecHdr *h) {
                                        s.va[i].offset, s.va[i].stream, (unsigned long long)s.vb[s.va[i].stream].addr,
                                        (unsigned long long)s.vb[s.va[i].stream].size, s.stride[s.va[i].stream],
                                        vk_mem_find(e.v, s.vb[s.va[i].stream].addr, 1) ? "" : " NOT IN A POOL");
-        if (s.vb[0].addr && vk_mem_find(e.v, s.vb[0].addr, 96)) {
+        const PoolBuf *vp0 = s.vb[0].addr ? vk_mem_find(e.v, s.vb[0].addr, 96) : nullptr;
+        if (vp0 && vp0->cpu_visible) {   // (a version in scratch has no CPU copy)
             const float *g = (const float *)(uintptr_t)s.vb[0].addr;
             vk_log(e.v, "core:   vertex 0 (cpu): %g %g %g | %08x | %g %g ; vertex 1: %g %g %g", g[0], g[1], g[2],
                    ((const uint32_t *)g)[3], g[4], g[5], g[6], g[7], g[8]);

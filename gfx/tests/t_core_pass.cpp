@@ -4,6 +4,8 @@
 #include "t.h"
 #include "core/core_int.h"
 
+#include <vector>
+
 using namespace cg;
 
 namespace {
@@ -49,9 +51,10 @@ void draw() {
     CgRecDraw *d = (CgRecDraw *)cg_rec_put(&w, CG_REC_DRAW, sizeof(CgRecDraw));
     d->prim = 4, d->count = 3, d->instances = 1;
 }
-void update(uint64_t dst, uint64_t size) {
+void update(uint64_t dst, uint64_t size, uint8_t fill = 0) {
     CgRecUpdate *u = (CgRecUpdate *)cg_rec_put(&w, CG_REC_UPDATE, sizeof(CgRecUpdate) + size);
     u->dst = dst, u->size = size;
+    memset(u + 1, fill, size);
 }
 void clear_color(int slot) {
     CgRecClearColor *c = (CgRecClearColor *)cg_rec_put(&w, CG_REC_CLEAR_COLOR, sizeof(CgRecClearColor));
@@ -62,10 +65,12 @@ void scissor(int x, int y, int ww, int hh) {
     s->first = 0, s->n = 1, s->r[0][0] = x, s->r[0][1] = y, s->r[0][2] = ww, s->r[0][3] = hh;
 }
 
-Schedule run(int no_merge = 0, int no_hoist = 0, int no_clear = 0) {
+const uint64_t SCR = 0x8000000, SCR_BYTES = 1 << 20;
+
+Schedule run(int no_merge = 0, int no_hoist = 0, int no_clear = 0, int versions = 0) {
     cg_rec_end(&w);
     T_CHECK(cg_rec_valid(buf, w.used));
-    BuildEnv env = {&bt, progs, 2, no_merge, no_hoist, no_clear};
+    BuildEnv env = {&bt, progs, 2, no_merge, no_hoist, no_clear, 0, versions ? SCR : 0, versions ? SCR + SCR_BYTES : 0};
     Schedule s;
     BuildState st;   // each program starts from NVN's defaults
     const void *r[1] = {buf};
@@ -229,6 +234,159 @@ void rule5_feedback() {
     T_EQ_U64(s.feedback_draws, 1);
 }
 
+// Runs a schedule on a model of memory (the uniform bytes at UB and scratch): updates and copies in item order, and
+// every draw takes the bytes of its fragment uniform slot 0 as bound. log: what the draws read, one block each.
+struct Model {
+    uint8_t ub[4096], scr[SCR_BYTES];
+    std::vector<uint8_t> log;
+    uint8_t *at(uint64_t a) {
+        if (a >= UB && a < UB + sizeof ub) return ub + (a - UB);
+        if (a >= SCR && a < SCR + SCR_BYTES) return scr + (a - SCR);
+        return nullptr;
+    }
+    void run(const Schedule &s) {
+        memset(ub, 0xee, sizeof ub), memset(scr, 0xdd, sizeof scr);
+        log.clear();
+        CgRange u = {};
+        for (const Item &it : s.items) {
+            if (it.kind != IT_REC) continue;
+            const void *a = it.rec + 1;
+            switch (it.rec->op) {
+            case CG_REC_UBO: {
+                const CgRecBuf *b = (const CgRecBuf *)a;
+                if (b->stage == CG_STAGE_FS && b->index == 0) u = b->r;
+                break;
+            }
+            case CG_REC_UPDATE: {
+                const CgRecUpdate *p = (const CgRecUpdate *)a;
+                T_CHECK(at(p->dst) != nullptr);
+                if (at(p->dst)) memcpy(at(p->dst), p + 1, p->size);
+                break;
+            }
+            case CG_REC_COPY_BUF: {
+                const CgRecCopyBuf *c = (const CgRecCopyBuf *)a;
+                T_CHECK(at(c->src) && at(c->dst));
+                if (at(c->src) && at(c->dst)) memmove(at(c->dst), at(c->src), c->size);
+                break;
+            }
+            case CG_REC_DRAW:
+                T_CHECK(at(u.addr) != nullptr);
+                if (at(u.addr)) log.insert(log.end(), at(u.addr), at(u.addr) + u.size);
+                break;
+            default: break;
+            }
+        }
+    }
+};
+
+// Versions: per-draw uniform updates to the same bytes (Unity's way) stay in one pass; the draws see what they saw
+// with the pass split at every update, and the real bytes end the same. Switched off it splits as before.
+void versions() {
+    CgImage a = image(RT, 64, 64);
+    static Model m;
+    auto per_draw = [&]() {
+        start();
+        program();
+        targets(&a);
+        ubo(UB, 256);
+        for (int i = 0; i < 5; i++) update(UB + 64, 32, (uint8_t)(i + 1)), draw();
+        update(UB, 256, 9);   // the whole extent, after the last draw
+    };
+    per_draw();
+    Schedule v = run(0, 0, 0, 1);
+    T_EQ_U64(v.passes.size(), 1);
+    T_EQ_U64(v.splits_dep, 0);
+    T_EQ_U64(v.versions, 5);         // the first update is hoisted: no draw read the bytes yet
+    T_EQ_U64(v.version_draws, 4);
+    T_EQ_U64(v.version_writebacks, 1);
+    m.run(v);
+    std::vector<uint8_t> got = m.log;
+    uint8_t end_v[256];
+    memcpy(end_v, m.ub, 256);
+    per_draw();
+    Schedule off = run();
+    T_EQ_U64(off.passes.size(), 5);
+    T_EQ_U64(off.versions, 0);
+    m.run(off);
+    T_CHECK(got == m.log);           // every draw read the same bytes
+    T_EQ_U64(got.size(), 5 * 256);
+    T_CHECK(got[64] == 1 && got[4 * 256 + 64] == 5 && got[4 * 256] == 0xee);
+    T_CHECK(memcmp(end_v, m.ub, 256) == 0 && end_v[0] == 9);
+    // a read that crosses the extent's edge grows the extent: still one pass, the same bytes read
+    auto crossing = [&]() {
+        start();
+        program();
+        targets(&a);
+        ubo(UB, 256);
+        draw();
+        update(UB + 64, 32, 1);
+        ubo(UB + 128, 256);
+        draw();
+        update(UB + 200, 8, 3);   // inside the grown extent
+        draw();
+    };
+    crossing();
+    Schedule g = run(0, 0, 0, 1);
+    T_EQ_U64(g.passes.size(), 1);
+    T_EQ_U64(g.version_grows, 1);
+    m.run(g);
+    got = m.log;
+    memcpy(end_v, m.ub, 256);
+    crossing();
+    Schedule gs = run();
+    T_EQ_U64(gs.passes.size(), 3);
+    m.run(gs);
+    T_CHECK(got == m.log);
+    T_CHECK(memcmp(end_v, m.ub, 256) == 0 && end_v[64] == 1 && end_v[200] == 3);
+    // a write across a version's edge (index data of a growing size) grows the extent too
+    auto growing = [&]() {
+        start();
+        program();
+        targets(&a);
+        ubo(UB + 1024, 32);
+        draw();
+        update(UB + 1024, 64, 5);    // more than the binding: the write alone is the extent
+        draw();
+        update(UB + 1024, 96, 6);    // across that extent's edge
+        draw();
+    };
+    growing();
+    Schedule gw = run(0, 0, 0, 1);
+    T_EQ_U64(gw.passes.size(), 1);
+    T_EQ_U64(gw.version_grows, 1);
+    m.run(gw);
+    got = m.log;
+    uint8_t end_w[128];
+    memcpy(end_w, m.ub + 1024, 128);
+    growing();
+    Schedule gws = run();
+    T_EQ_U64(gws.passes.size(), 3);
+    m.run(gws);
+    T_CHECK(got == m.log);
+    T_CHECK(memcmp(end_w, m.ub + 1024, 128) == 0 && end_w[95] == 6 && end_w[96] == 0xee);
+    // a texture over a versioned extent cannot take the version: the pass ends (the version goes back first)
+    CgImage t = image(UB, 8, 8);
+    CgView tv = whole();
+    bt.set_texture(9, &t, &tv);
+    start();
+    program();
+    targets(&a);
+    ubo(UB + 1024, 256);
+    update(UB + 1024, 16, 4);
+    draw();
+    ubo(UB, 256);
+    draw();
+    update(UB + 64, 32, 1);
+    tex(9);
+    draw();
+    Schedule x = run(0, 0, 0, 1);
+    T_EQ_U64(x.passes.size(), 2);
+    T_EQ_U64(x.splits_dep, 1);
+    m.run(x);
+    T_CHECK(m.ub[64] == 1);
+    bt.set_texture(9, nullptr, nullptr);
+}
+
 // The range set: merges, overlap queries, and when full the closest neighbours join (never everything)
 void ranges() {
     static RangeSet r;
@@ -257,6 +415,7 @@ int main(void) {
     rule3_exact();
     rule4_clear();
     rule5_feedback();
+    versions();
     ranges();
     return T_DONE();
 }

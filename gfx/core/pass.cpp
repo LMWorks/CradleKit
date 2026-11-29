@@ -12,7 +12,17 @@
 //   5. A draw that samples an attachment of its own pass is counted (feedback_draws); the pass is not split for it.
 //   7. Nothing is elided across passes: every attachment is stored.
 //   8. The back end begins and ends passes with dynamic rendering (no render pass objects).
-// The switches (BuildEnv no_*) turn rules 1, 2 and 4 off for the A/B.
+// Versions: a uniform update or buffer copy whose bytes earlier draws of the open pass read (Unity writes every
+// sprite's vertices to the same place, and every draw's uniforms) would end the pass (rule 2). Instead it is written
+// into a version of its extent in scratch memory, hoisted before the pass like any other transfer: the extent is the
+// smallest bound vertex or uniform range holding the write (the write alone when none does), the version first takes
+// the extent's latest bytes (the real ones, or the last version's) unless the write covers it. The draws after it
+// bind the version (builder-made binding records and, for the index range, a rewritten draw), the draws before it
+// still read the real bytes, and when the pass ends every extent's last version is copied back and the real bindings
+// are bound again. What a version cannot express ends the pass as before: a read that crosses an extent's edge,
+// a texture or indirect buffer in an extent, a transfer that reads an extent, a write that meets an attachment or
+// crosses an extent's edge, scratch or the extent table full.
+// The switches (BuildEnv no_*) turn rules 1, 2 and 4 and versions off for the A/B.
 #include "core_int.h"
 
 namespace cg {
@@ -22,6 +32,21 @@ void Schedule::reset() {
     draws = clears_load = clears_in_pass = dispatches = transfers = target_binds = target_merges = hoisted = 0;
     splits_dep = splits_feedback = splits_barrier = splits_other = feedback_draws = load_bytes = store_bytes = 0;
     range_merges = 0;
+    versions = version_draws = version_writebacks = version_bytes = version_grows = version_full = scratch_used = 0;
+    chunk = 0, chunk_used = 0;
+}
+
+CgRecHdr *Schedule::rec_alloc(uint32_t bytes) {
+    static const size_t CHUNK = 8192;   // words
+    size_t words = (bytes + 7) / 8;
+    if (words > CHUNK) return nullptr;
+    if (chunk < chunks.size() && chunk_used + words > CHUNK) chunk++, chunk_used = 0;
+    if (chunk == chunks.size()) chunks.emplace_back(new uint64_t[CHUNK]), chunk_used = 0;
+    CgRecHdr *h = (CgRecHdr *)(chunks[chunk].get() + chunk_used);
+    chunk_used += words;
+    memset(h, 0, words * 8);
+    h->size = (uint32_t)(words * 8);
+    return h;
 }
 
 uint64_t attach_bytes(const Attach &a) {
@@ -65,6 +90,16 @@ int same_targets(const Targets &a, const Targets &b) {
     return !a.has_depth || same_attach(a.depth, b.depth);
 }
 
+// One read of a draw and where it comes from, so that a version can be bound in its place
+enum { RD_VB, RD_UBO, RD_IBUF, RD_OTHER };
+struct Read {
+    CgRange r;
+    uint8_t kind, a, b;   // RD_VB: stream a; RD_UBO: stage a, slot b
+};
+
+static const int MAX_ALIAS = 64;
+static const uint64_t VERSION_MAX = 4ull << 20;   // a bound range larger than this is not taken as an extent
+
 struct Builder {
     const BuildEnv &env;
     Schedule &s;
@@ -74,6 +109,9 @@ struct Builder {
     int open_has_work = 0;     // a draw or an in-pass clear went into it
     int pending_empty = 0;     // an empty binding came after the open pass's targets
     uint8_t next_reason = SPLIT_NONE;
+    uint16_t next_op = 0;      // SPLIT_DEP: what met the pass, for the next pass's record
+    uint8_t next_met = 0;
+    uint64_t next_addr = 0, next_size = 0;
     RangeSet reads, writes;    // of the open pass: what its draws read, its attachments
     // bound state the dependency rules read (carried over batches)
     uint32_t &program;
@@ -82,10 +120,67 @@ struct Builder {
     CgRange (&ubo)[CG_STAGES][CG_MAX_UBO];
     uint64_t (&tex)[CG_STAGES][CG_MAX_TEX];
     int32_t (&scissor)[4];
+    // versions of the open pass: real extent [lo, hi) -> its latest version at s
+    struct Alias { uint64_t lo, hi, s; } alias[MAX_ALIAS];
+    int nalias = 0;
+    uint64_t scr;                                  // next free scratch byte
+    uint64_t vb_cur[CG_MAX_VERTEX] = {};           // what the back end has bound: 0 the real range, else a version
+    uint64_t ubo_cur[CG_STAGES][CG_MAX_UBO] = {};
 
     Builder(const BuildEnv &e, BuildState &st, Schedule &o)
         : env(e), s(o), program(st.program), vattr(st.vattr), vbuf(st.vbuf), ubo(st.ubo), tex(st.tex),
-          scissor(st.scissor) {}
+          scissor(st.scissor), scr(e.scratch_lo) {}
+
+    int versions_on() const { return !env.no_version && !env.no_hoist && env.scratch_hi > env.scratch_lo; }
+    // the alias [a, b) meets: -1 none; -2 more than one
+    int alias_meeting(uint64_t a, uint64_t b) const {
+        int k = -1;
+        for (int i = 0; i < nalias; i++)
+            if (a < alias[i].hi && alias[i].lo < b) k = k == -1 ? i : -2;
+        return k;
+    }
+    // Where a read of [a, a + n) goes: 0 the real bytes, 1 *to a version, -1 impossible (it crosses an extent's edge)
+    int target(uint64_t a, uint64_t n, uint64_t *to) const {
+        if (!n || !nalias) return 0;
+        int k = alias_meeting(a, a + n);
+        if (k == -1) return 0;
+        if (k < 0 || a < alias[k].lo || a + n > alias[k].hi) return -1;
+        *to = alias[k].s + (a - alias[k].lo);
+        return 1;
+    }
+    const CgRecHdr *mk_copy(uint64_t src, uint64_t dst, uint64_t size) {
+        CgRecHdr *h = s.rec_alloc(sizeof(CgRecHdr) + sizeof(CgRecCopyBuf));
+        h->op = CG_REC_COPY_BUF;
+        CgRecCopyBuf *c = (CgRecCopyBuf *)(h + 1);
+        c->src = src, c->dst = dst, c->size = size;
+        return h;
+    }
+    const CgRecHdr *mk_vbuf(int slot, CgRange r) {
+        CgRecHdr *h = s.rec_alloc(sizeof(CgRecHdr) + sizeof(CgRecVbuf));
+        h->op = CG_REC_VBUF;
+        CgRecVbuf *v = (CgRecVbuf *)(h + 1);
+        v->first = slot, v->n = 1, v->r[0] = r;
+        return h;
+    }
+    const CgRecHdr *mk_ubo(int st, int slot, CgRange r) {
+        CgRecHdr *h = s.rec_alloc(sizeof(CgRecHdr) + sizeof(CgRecBuf));
+        h->op = CG_REC_UBO;
+        CgRecBuf *b = (CgRecBuf *)(h + 1);
+        b->stage = st, b->index = slot, b->r = r;
+        return h;
+    }
+    // A copy of a record (a transfer, a draw) with the 8 bytes at payload offset off replaced
+    const CgRecHdr *mk_patched(const CgRecHdr *o, size_t off, uint64_t v) {
+        CgRecHdr *h = s.rec_alloc(o->size);
+        if (!h) return nullptr;
+        memcpy(h, o, o->size);
+        memcpy((uint8_t *)(h + 1) + off, &v, 8);
+        return h;
+    }
+    void hoist(const CgRecHdr *h) {
+        s.items.insert(s.items.begin() + (ptrdiff_t)open_begin, Item{IT_REC, 0, h});
+        open_begin++;
+    }
 
     void item(uint32_t kind, uint32_t pass, const CgRecHdr *rec) { s.items.push_back(Item{kind, pass, rec}); }
 
@@ -97,6 +192,16 @@ struct Builder {
         if (p.has_depth)
             s.store_bytes += attach_bytes(p.depth), s.load_bytes += p.load_depth == LOAD_LOAD ? attach_bytes(p.depth) : 0;
         item(IT_END, (uint32_t)open, nullptr);
+        for (int i = 0; i < nalias; i++) {   // the extents' last versions back to the real bytes
+            item(IT_REC, 0, mk_copy(alias[i].s, alias[i].lo, alias[i].hi - alias[i].lo));
+            s.version_writebacks++, s.version_bytes += alias[i].hi - alias[i].lo;
+        }
+        nalias = 0;
+        for (int i = 0; i < CG_MAX_VERTEX; i++)
+            if (vb_cur[i]) item(IT_REC, 0, mk_vbuf(i, vbuf[i])), vb_cur[i] = 0;
+        for (int st = 0; st < CG_STAGES; st++)
+            for (int u = 0; u < CG_MAX_UBO; u++)
+                if (ubo_cur[st][u]) item(IT_REC, 0, mk_ubo(st, u, ubo[st][u])), ubo_cur[st][u] = 0;
         s.range_merges += reads.merges + writes.merges;
         reads.merges = writes.merges = 0;
         open = -1, open_has_work = 0, pending_empty = 0;
@@ -125,6 +230,8 @@ struct Builder {
         }
         p.w = w == 0x7fffffff ? 0 : w, p.h = h == 0x7fffffff ? 0 : h;
         p.begun_by = next_reason;
+        p.split_op = next_op, p.split_met = next_met, p.split_addr = next_addr, p.split_size = next_size;
+        next_op = 0, next_met = 0, next_addr = next_size = 0;
         s.passes.push_back(p);
         open = (int)s.passes.size() - 1;
         open_begin = s.items.size();
@@ -145,40 +252,124 @@ struct Builder {
             return;
         }
         int conflict = env.no_hoist;
-        for (int i = 0; i < nwr && !conflict; i++)
-            conflict = reads.overlaps(wr[i].addr, wr[i].addr + wr[i].size) ||
-                       writes.overlaps(wr[i].addr, wr[i].addr + wr[i].size);
-        for (int i = 0; i < nrd && !conflict; i++) conflict = writes.overlaps(rd[i].addr, rd[i].addr + rd[i].size);
-        if (!conflict) {   // hoisted: in front of the pass's IT_BEGIN
-            s.items.insert(s.items.begin() + (ptrdiff_t)open_begin, Item{IT_REC, 0, h});
-            open_begin++;
+        for (int i = 0; i < nwr && !conflict; i++) {
+            if (reads.overlaps(wr[i].addr, wr[i].addr + wr[i].size)) conflict = 1;
+            else if (writes.overlaps(wr[i].addr, wr[i].addr + wr[i].size)) conflict = 2;
+            if (conflict) next_addr = wr[i].addr, next_size = wr[i].size;
+        }
+        for (int i = 0; i < nrd && !conflict; i++)
+            if (writes.overlaps(rd[i].addr, rd[i].addr + rd[i].size))
+                conflict = 3, next_addr = rd[i].addr, next_size = rd[i].size;
+        int src_versioned = 0, dst_versioned = 0;   // its bytes have versions: the real ones are not the latest
+        for (int i = 0; i < nrd; i++) src_versioned |= alias_meeting(rd[i].addr, rd[i].addr + rd[i].size) != -1;
+        for (int i = 0; i < nwr; i++) dst_versioned |= alias_meeting(wr[i].addr, wr[i].addr + wr[i].size) != -1;
+        if (!conflict && !src_versioned && !dst_versioned) {   // hoisted: in front of the pass's IT_BEGIN
+            hoist(h);
             s.hoisted++;
             return;
         }
+        if ((conflict == 0 || conflict == 1) && !src_versioned && version(h, rd, nrd, wr, nwr)) return;
+        if (!conflict) conflict = 1, next_addr = nwr ? wr[0].addr : rd[0].addr, next_size = nwr ? wr[0].size : rd[0].size;
         if (env.no_hoist) s.splits_other++;
         else s.splits_dep++;
         Targets keep = cur;
+        uint8_t met = (uint8_t)conflict;
+        uint64_t a = next_addr, z = next_size;
         close(env.no_hoist ? SPLIT_OTHER : SPLIT_DEP);
+        next_op = h->op, next_met = met, next_addr = a, next_size = z;
         cur = keep;
         item(IT_REC, 0, h);
     }
 
+    // The write as a version of its extent (see Versions above); 0: it cannot be one
+    int version(const CgRecHdr *h, const CgRange *rd, int nrd, const CgRange *wr, int nwr) {
+        if (!versions_on() || nwr != 1 || !wr[0].size) return 0;
+        size_t dst_off;
+        switch (h->op) {
+        case CG_REC_UPDATE: dst_off = offsetof(CgRecUpdate, dst); break;
+        case CG_REC_COPY_BUF: dst_off = offsetof(CgRecCopyBuf, dst); break;
+        case CG_REC_FILL_BUF: dst_off = offsetof(CgRecFillBuf, dst); break;
+        default: return 0;
+        }
+        uint64_t a = wr[0].addr, b = a + wr[0].size;
+        if (writes.overlaps(a, b)) return 0;
+        for (int i = 0; i < nrd; i++)
+            if (writes.overlaps(rd[i].addr, rd[i].addr + rd[i].size)) return 0;
+        int k = alias_meeting(a, b);
+        if (k >= 0 && (a < alias[k].lo || b > alias[k].hi) && grow(a, b)) k = alias_meeting(a, b);   // across its edge
+        if (k == -2 || (k >= 0 && (a < alias[k].lo || b > alias[k].hi))) return 0;
+        uint64_t lo = a, hi = b;
+        if (k >= 0) {
+            lo = alias[k].lo, hi = alias[k].hi;
+        } else {
+            if (nalias == MAX_ALIAS) return 0;
+            auto take = [&](CgRange r) {   // the smallest bound range that holds the write
+                if (r.size && r.size <= VERSION_MAX && r.addr <= a && b <= r.addr + r.size &&
+                    (hi - lo == b - a || r.size < hi - lo) && !writes.overlaps(r.addr, r.addr + r.size) &&
+                    alias_meeting(r.addr, r.addr + r.size) == -1)
+                    lo = r.addr, hi = r.addr + r.size;
+            };
+            for (int i = 0; i < CG_MAX_VERTEX; i++) take(vbuf[i]);
+            for (int st = 0; st < CG_STAGES; st++)
+                for (int u = 0; u < CG_MAX_UBO; u++) take(ubo[st][u]);
+        }
+        uint64_t size = hi - lo, at = ((scr + 255) & ~255ull) + (lo & 255);   // the extent's alignment mod 256 kept
+        if (at + size > env.scratch_hi) return s.version_full++, 0;
+        const CgRecHdr *w = mk_patched(h, dst_off, at + (a - lo));
+        if (!w) return 0;
+        scr = at + size;
+        s.scratch_used = scr - env.scratch_lo;
+        if (a > lo || b < hi) {   // the rest of the extent: its latest bytes
+            hoist(mk_copy(k >= 0 ? alias[k].s : lo, at, size));
+            s.version_bytes += size;
+        }
+        hoist(w);
+        if (k >= 0) alias[k].s = at;
+        else alias[nalias++] = Alias{lo, hi, at};
+        s.versions++;
+        return 1;
+    }
+
+    // A read [a, b) that crosses the edge of extent k only: the extent grows to hold it (a new version: the real bytes
+    // around, the last version's over them), when that is allowed; 1 grown
+    int grow(uint64_t a, uint64_t b) {
+        int k = alias_meeting(a, b);
+        if (k < 0 || !versions_on()) return 0;
+        uint64_t lo = a < alias[k].lo ? a : alias[k].lo, hi = b > alias[k].hi ? b : alias[k].hi, size = hi - lo;
+        if (size > VERSION_MAX || writes.overlaps(lo, hi)) return 0;
+        for (int i = 0; i < nalias; i++)
+            if (i != k && lo < alias[i].hi && alias[i].lo < hi) return 0;
+        uint64_t at = ((scr + 255) & ~255ull) + (lo & 255);
+        if (at + size > env.scratch_hi) return s.version_full++, 0;
+        scr = at + size;
+        s.scratch_used = scr - env.scratch_lo;
+        hoist(mk_copy(lo, at, size));
+        hoist(mk_copy(alias[k].s, at + (alias[k].lo - lo), alias[k].hi - alias[k].lo));
+        s.version_bytes += size + (alias[k].hi - alias[k].lo);
+        alias[k] = Alias{lo, hi, at};
+        s.version_grows++;
+        return 1;
+    }
+
     // What a draw reads, by the program's summary: unknown programs read every bound range of the stages it has
-    void draw_reads(CgRange *out, int *n, int max, const CgRecHdr *h) {
+    void draw_reads(Read *out, int *n, int max, const CgRecHdr *h) {
         const ProgramSummary *ps = program < env.nprogs ? env.progs[program] : nullptr;
-        auto add = [&](uint64_t a, uint64_t sz) {
-            if (sz && *n < max) out[(*n)++] = CgRange{a, sz};
+        auto add = [&](uint64_t a, uint64_t sz, uint8_t kind = RD_OTHER, int x = 0, int y = 0) {
+            if (sz && *n < max) out[(*n)++] = Read{CgRange{a, sz}, kind, (uint8_t)x, (uint8_t)y};
         };
         uint32_t inputs = ps && ps->ready ? ps->st[CG_STAGE_VS].inputs : 0xffff;
         uint32_t streams = 0;
         for (int i = 0; i < CG_MAX_VERTEX; i++)
             if ((inputs >> i & 1) && vattr[i].format) streams |= 1u << vattr[i].stream;
         for (int i = 0; i < CG_MAX_VERTEX; i++)
-            if (streams >> i & 1) add(vbuf[i].addr, vbuf[i].size);
+            if (streams >> i & 1) add(vbuf[i].addr, vbuf[i].size, RD_VB, i);
         if (h->op == CG_REC_DRAW_IDX) {
             const CgRecDrawIdx *d = (const CgRecDrawIdx *)(h + 1);
             uint32_t isz = d->index_type == 2 ? 4 : d->index_type == 1 ? 2 : 1;
-            add(d->ibuf, (uint64_t)d->count * isz);
+            add(d->ibuf, (uint64_t)d->count * isz, RD_IBUF);
+        } else if (h->op == CG_REC_DRAW_IDX_IND && nalias) {   // only to keep versions out of what it reads
+            const CgRecDrawIdxInd *d = (const CgRecDrawIdxInd *)(h + 1);
+            add(d->ibuf, 1), add(d->ind, 20);
         }
         for (int st = 0; st < CG_STAGES; st++) {
             if (st == CG_STAGE_CS) continue;
@@ -186,7 +377,7 @@ struct Builder {
             if (ps && ps->ready && !ss->present) continue;
             uint32_t um = ss ? ss->ubo_mask : 0x3ffff, tm = ss ? ss->tex_mask : 0xffffffffu;
             for (int u = 0; u < CG_MAX_UBO; u++)
-                if (um >> u & 1) add(ubo[st][u].addr, ubo[st][u].size);
+                if (um >> u & 1) add(ubo[st][u].addr, ubo[st][u].size, RD_UBO, st, u);
             for (int t = 0; t < CG_MAX_TEX; t++)
                 if ((tm >> t & 1) && tex[st][t]) {
                     const TexEntry *e = env.bt ? env.bt->texture(handle_tex(tex[st][t])) : nullptr;
@@ -202,14 +393,54 @@ struct Builder {
             close(SPLIT_TARGETS);
             cur = keep;
         }
-        CgRange rd[CG_MAX_VERTEX + 1 + 4 * (CG_MAX_UBO + CG_MAX_TEX)];
+        Read rd[CG_MAX_VERTEX + 3 + 4 * (CG_MAX_UBO + CG_MAX_TEX)];
         int nrd = 0;
         draw_reads(rd, &nrd, (int)(sizeof rd / sizeof *rd), h);
+        // versions: every read of a versioned extent takes its latest version, or the pass ends (its versions go back)
+        uint64_t to[sizeof rd / sizeof *rd];
+        int redirected = 0;
+        for (int i = 0; i < nrd; i++) {
+            to[i] = 0;
+            int t = target(rd[i].r.addr, rd[i].r.size, &to[i]);
+            if (t < 0 && rd[i].kind != RD_OTHER && grow(rd[i].r.addr, rd[i].r.addr + rd[i].r.size))
+                t = target(rd[i].r.addr, rd[i].r.size, &to[i]);
+            if (t < 0 || (t > 0 && rd[i].kind == RD_OTHER)) {
+                Targets keep = cur;
+                close(SPLIT_DEP);
+                next_op = h->op, next_met = 1, next_addr = rd[i].r.addr, next_size = rd[i].r.size;
+                cur = keep;
+                s.splits_dep++;
+                for (int j = 0; j < nrd; j++) to[j] = 0;
+                redirected = 0;
+                break;
+            }
+            redirected |= t;
+        }
         Pass &p = begin();
         int fb = 0;
-        for (int i = 0; i < nrd && !fb; i++) fb = writes.overlaps(rd[i].addr, rd[i].addr + rd[i].size);
+        for (int i = 0; i < nrd && !fb; i++) fb = writes.overlaps(rd[i].r.addr, rd[i].r.addr + rd[i].r.size);
         if (fb) s.feedback_draws++;
-        for (int i = 0; i < nrd; i++) reads.add(rd[i].addr, rd[i].addr + rd[i].size);
+        for (int i = 0; i < nrd; i++) {
+            uint64_t a = to[i] ? to[i] : rd[i].r.addr;
+            reads.add(a, a + rd[i].r.size);
+        }
+        // bind what the draw reads: versions, or the real ranges again where a version was bound before
+        uint8_t vb_done[CG_MAX_VERTEX] = {};
+        for (int i = 0; i < nrd; i++)
+            if (rd[i].kind == RD_VB && !vb_done[rd[i].a]) {
+                int sl = rd[i].a;
+                vb_done[sl] = 1;
+                if (vb_cur[sl] != to[i])
+                    item(IT_REC, (uint32_t)open, mk_vbuf(sl, to[i] ? CgRange{to[i], vbuf[sl].size} : vbuf[sl])), vb_cur[sl] = to[i];
+            } else if (rd[i].kind == RD_UBO) {
+                int st = rd[i].a, u = rd[i].b;
+                if (ubo_cur[st][u] != to[i])
+                    item(IT_REC, (uint32_t)open, mk_ubo(st, u, to[i] ? CgRange{to[i], ubo[st][u].size} : ubo[st][u])),
+                        ubo_cur[st][u] = to[i];
+            } else if (rd[i].kind == RD_IBUF && to[i]) {
+                h = mk_patched(h, offsetof(CgRecDrawIdx, ibuf), to[i]);
+            }
+        if (redirected) s.version_draws++;
         item(IT_REC, (uint32_t)open, h);
         p.draws++;
         open_has_work = 1;
@@ -378,12 +609,13 @@ struct Builder {
         }
         case CG_REC_VBUF: {
             const CgRecVbuf *v = (const CgRecVbuf *)a;
-            for (int i = 0; i < v->n && v->first + i < CG_MAX_VERTEX; i++) vbuf[v->first + i] = v->r[i];
+            for (int i = 0; i < v->n && v->first + i < CG_MAX_VERTEX; i++) vbuf[v->first + i] = v->r[i], vb_cur[v->first + i] = 0;
             break;
         }
         case CG_REC_UBO: {
             const CgRecBuf *b = (const CgRecBuf *)a;
-            if ((unsigned)b->stage < CG_STAGES && (unsigned)b->index < CG_MAX_UBO) ubo[b->stage][b->index] = b->r;
+            if ((unsigned)b->stage < CG_STAGES && (unsigned)b->index < CG_MAX_UBO)
+                ubo[b->stage][b->index] = b->r, ubo_cur[b->stage][b->index] = 0;
             break;
         }
         case CG_REC_TEX: {

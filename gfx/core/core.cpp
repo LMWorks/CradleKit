@@ -23,7 +23,13 @@ struct CgCore {
     CgCoreFrameStats frame, last, total;
     uint64_t frame_t0 = 0;
     char name[128] = "";
+    // scratch memory for versions (pass.cpp): SCRATCH_SLOTS windows taken in turn, one a batch, each free again
+    // when the batch that used it is done
+    int scratch = 0, scratch_slot = 0;
+    uint64_t scratch_fence[4] = {};
 };
+static const uint64_t SCRATCH_BASE = 1ull << 56, SCRATCH_SLOT_BYTES = 128ull << 20;
+static const int SCRATCH_SLOTS = 4;
 
 static CgCore *log_core;   // the log of the core being made, for the program builder's lines
 
@@ -43,6 +49,11 @@ static void prog_log(const char *line) { core_log(log_core, "%s", line); }
 // The frame dump (CgCoreConfig.dump_frame): each pass's 8-bit colour attachments, read back after the batch
 static void dump_passes(CgCore *c, uint64_t batch) {
     const Schedule &s = c->sched;
+    for (size_t p = 0; p < s.passes.size(); p++)
+        if (s.passes[p].begun_by == SPLIT_DEP)
+            core_log(c, "core: dump pass %zu begun by op %u meeting %s at %#llx+%#llx", p, s.passes[p].split_op,
+                     s.passes[p].split_met == 1 ? "reads" : s.passes[p].split_met == 2 ? "attachments" : "attachments (read)",
+                     (unsigned long long)s.passes[p].split_addr, (unsigned long long)s.passes[p].split_size);
     for (size_t p = 0; p < s.passes.size(); p++)
         for (uint32_t k = 0; k < s.passes[p].ncolor; k++) {
             if (!s.passes[p].has_color[k]) continue;
@@ -91,11 +102,16 @@ CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const ch
         snprintf(c->name, sizeof c->name, "%s", c->be->device_name(c->be->self));
         bf = c->be->program_build, rf = c->be->program_release, bs = c->be->self;
     }
+    if (c->be && !cfg->no_version && !cfg->no_hoist) {
+        c->be->pool_add(c->be->self, SCRATCH_BASE, SCRATCH_SLOT_BYTES * SCRATCH_SLOTS, 0);
+        c->scratch = 1;
+    }
     c->progs = programs_new(cfg->depth_mode_zero, cfg->sync_pipelines, bf, rf, bs, prog_log);
-    core_log(c, "core: made: device %s, memory %s, passes: target merge %s, hoist %s, clear as load %s%s",
+    core_log(c, "core: made: device %s, memory %s, passes: target merge %s, hoist %s, clear as load %s, versions %s%s",
              c->name[0] ? c->name : "none",
              cfg->device == CG_DEVICE_NONE ? "none" : "mirror (device-local, written pages through a staging ring)",
              cfg->no_target_merge ? "off" : "on", cfg->no_hoist ? "off" : "on", cfg->no_clear_load ? "off" : "on",
+             cfg->no_version || cfg->no_hoist ? "off" : c->be ? "on" : "on (no device: not run)",
              cfg->sync_pipelines ? ", programs built when first drawn (sync)" : "");
     c->frame_t0 = plat_now_ns();
     return c;
@@ -135,7 +151,16 @@ void cg_core_program_release(CgCore *c, uint32_t program) { programs_release(c->
 uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes, int n) {
     size_t nprogs;
     const ProgramSummary *const *sums = programs_summaries(c->progs, &nprogs);
-    BuildEnv env = {&c->bt, sums, nprogs, c->cfg.no_target_merge, c->cfg.no_hoist, c->cfg.no_clear_load};
+    BuildEnv env = {&c->bt, sums, nprogs, c->cfg.no_target_merge, c->cfg.no_hoist, c->cfg.no_clear_load,
+                    c->cfg.no_version, 0, 0};
+    int slot = c->scratch_slot;
+    if (c->scratch) {   // this batch's scratch window, once the batch that had it last is done
+        if (c->scratch_fence[slot]) c->be->fence_wait(c->be->self, c->scratch_fence[slot], UINT64_MAX);
+        env.scratch_lo = SCRATCH_BASE + (uint64_t)slot * SCRATCH_SLOT_BYTES;
+        env.scratch_hi = env.scratch_lo + SCRATCH_SLOT_BYTES;
+    } else if (!c->be && !c->cfg.no_version) {   // no device: the schedule is still formed with versions
+        env.scratch_lo = SCRATCH_BASE, env.scratch_hi = SCRATCH_BASE + SCRATCH_SLOT_BYTES;
+    }
     build_passes(env, &c->bstate, recs, bytes, n, &c->sched);
     const Schedule &s = c->sched;
     CgCoreFrameStats &f = c->frame;
@@ -146,7 +171,10 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes,
     f.target_merges += s.target_merges, f.hoisted += s.hoisted, f.splits_dep += s.splits_dep;
     f.splits_feedback += s.feedback_draws, f.splits_other += s.splits_other, f.load_bytes += s.load_bytes;
     f.store_bytes += s.store_bytes, f.range_merges += s.range_merges;
+    f.versions += s.versions, f.version_draws += s.version_draws, f.version_writebacks += s.version_writebacks;
+    f.version_bytes += s.version_bytes, f.version_grows += s.version_grows, f.version_full += s.version_full;
     uint64_t v = ++c->fence;
+    if (c->scratch && s.scratch_used) c->scratch_fence[slot] = v, c->scratch_slot = (slot + 1) % SCRATCH_SLOTS;
     if (c->be) {
         Batch b = {&s, &c->bt, c->progs, c->cfg.sync_pipelines, 0, v, 0, 0, 0, 0, 0};
         b.trace = c->cfg.dump_frame && c->cfg.dump_frame == c->total.frames + 1;
@@ -187,14 +215,17 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
         core_log(c,
                  "core: frame %llu: %llu passes, %llu draws (%llu skipped), %llu set-targets (%llu merged), %llu "
                  "transfers (%llu hoisted), splits %llu dep %llu other, %llu feedback draws, clears %llu as load %llu "
-                 "in pass, attachments %.2f MiB loaded %.2f MiB stored, uploads %.2f MiB (%llu pages, %llu textures "
+                 "in pass, versions %llu (%llu draws, %llu grown, %llu back, %.2f MiB, %llu refused: scratch full), attachments %.2f MiB loaded %.2f MiB stored, uploads %.2f MiB (%llu pages, %llu textures "
                  "%.2f MiB), programs %llu ready %llu pending %llu failed, %llu submits",
                  (unsigned long long)c->total.frames, (unsigned long long)l.passes, (unsigned long long)l.draws,
                  (unsigned long long)l.draws_skipped, (unsigned long long)l.target_binds,
                  (unsigned long long)l.target_merges, (unsigned long long)l.transfers, (unsigned long long)l.hoisted,
                  (unsigned long long)l.splits_dep, (unsigned long long)l.splits_other,
                  (unsigned long long)l.splits_feedback, (unsigned long long)l.clears_load,
-                 (unsigned long long)l.clears_in_pass, l.load_bytes / 1048576.0, l.store_bytes / 1048576.0,
+                 (unsigned long long)l.clears_in_pass, (unsigned long long)l.versions,
+                 (unsigned long long)l.version_draws, (unsigned long long)l.version_grows,
+                 (unsigned long long)l.version_writebacks,
+                 l.version_bytes / 1048576.0, (unsigned long long)l.version_full, l.load_bytes / 1048576.0, l.store_bytes / 1048576.0,
                  l.upload_bytes / 1048576.0, (unsigned long long)l.upload_pages, (unsigned long long)l.texture_uploads,
                  l.texture_upload_bytes / 1048576.0, (unsigned long long)ready, (unsigned long long)pending,
                  (unsigned long long)failed, (unsigned long long)l.submits);

@@ -52,11 +52,34 @@ and a schedule (`Item`: pass begin, pass end, record) that the back end encodes 
 
 Rules 6 (bindless handles from uniform data) does not arise in NVN 1 games, whose handles are bound per slot.
 
+### Versions
+
+Unity writes every sprite's vertices to the same bytes of one vertex buffer (and its indices to one index range)
+with a buffer copy before each draw, so under rule 2 alone almost every draw ended its pass. Such a transfer (a
+uniform update, buffer copy or fill whose bytes only earlier draws of the open pass read) is written into a version
+in scratch memory instead and hoisted like any other:
+
+- The extent is the smallest bound vertex or uniform range that holds the write (at most 4 MiB), else the write
+  itself. The version first takes the extent's latest bytes (the real ones, or the extent's last version) unless the
+  write covers it, then the write. Scratch is GPU-only memory the back end has as a pool at `1 << 56`: four 128 MiB
+  windows, one per batch in turn, each reused once the batch that had it is done.
+- The draws after it bind the version: builder-made `VBUF` / `UBO` records (and the real ranges again where a
+  version was bound and is no longer read), and a copy of an indexed draw with its index address moved. The draws
+  before it still read the real bytes.
+- A read or a write across an extent's edge grows the extent (a new version: the real bytes around, the last
+  version over them), within the 4 MiB.
+- When the pass ends every extent's last version is copied back to the real bytes and the real bindings are bound.
+- What a version cannot express ends the pass as before: a texture or indirect buffer over an extent, a transfer
+  that reads an extent, a write that meets an attachment, an extent past 4 MiB, scratch full (`version_full`).
+
+Counters: versions, draws bound to versions, extents grown and written back, bytes copied for versions, refusals.
+
 ### Switches
 
 Each rule with a switch is on by default; the core's settings turn it off for the A/B (in `hos`: `CORE_TARGET_MERGE=0`,
-`CORE_HOIST=0`, `CORE_CLEAR_LOAD=0`), and `gfx/tests/t_core_pass.cpp` runs each rule both ways (a check fails when the
-rule is off).
+`CORE_HOIST=0`, `CORE_CLEAR_LOAD=0`, `CORE_VERSION=0`), and `gfx/tests/t_core_pass.cpp` runs each rule both ways (a check
+fails when the rule is off). For versions it also runs both schedules on a model of memory and checks that every draw
+read the same bytes and that the real bytes end the same; `t_core_vk` does the same on a GPU.
 
 ### Measured (Raging Loop, the M1 capture, 900 frames from the second present through the publisher logo)
 
@@ -71,7 +94,7 @@ frame on average:
 for 9.8 draws and 6 render target bindings a frame. Most frames: 8 passes, 3 of 6 bindings merged, 6 of 25 transfers
 hoisted, 7 passes split by a dependency. Unity's frame has about 12 buffer copies (`CopyBufferToBuffer`) and 5
 `UpdateUniformBuffer` calls for its 6 draws; the splits are those that write bytes an earlier draw of the same pass
-read. Versioned updates (the copy goes to fresh bytes and the later draws read those) are the next step of rule 2.
+read; versions (above) took them out, see the Vulkan back end's measurements.
 
 ## Memory
 
@@ -129,7 +152,8 @@ submitting thread:
 - The translator's host is set from the device (16-bit types, subgroup 32, storage alignment).
 
 Diagnosis: `CORE_DUMP_FRAME=<n>` with `CORE_DUMP_DIR` (hos) logs every draw of frame n with its state and bindings,
-the schedule, and leaves the colour attachments; `CG_VK_SNAP_DIR` adds each pass's first attachment as that pass left
+the schedule, why each pass after a dependency split began (the work and the bytes that met the pass), and leaves the
+colour attachments; `CG_VK_SNAP_DIR` adds each pass's first attachment as that pass left
 it; `CG_VK_DUMP_SPV=<dir>` keeps every stage's SPIR-V as the device gets it.
 
 Raging Loop, 2026-11-29 (rea-msi, RTX 4060 Laptop): the KEMCO and PQube publisher logos and the "Made with Unity"
@@ -138,10 +162,16 @@ splash draw as nxnative's reference frames show them (live run, `--shot`). A cap
 300 frames. An earlier capture, made before texture swizzles and buffer-to-image copies were right, differed in 14 of
 600 frames at the splash's transitions (a few presents behind); not seen since, not traced.
 
+Tests: `gfx/tests/t_core_vk.cpp` runs the back end without a game or shaders on any device with the two extensions
+(lavapipe on the Mac: `VK_DRIVER_FILES=/opt/homebrew/share/vulkan/icd.d/lvp_icd.aarch64.json`): a clear as load
+action read back, uniform updates read by draws with versions on and off (one pass against three, the same bytes
+after), a copy and a fill, read through a buffer-to-image copy. The gfx tests are not linked with io/, so the test
+has weak stand-ins for io/window's entry points (the core draws offscreen there).
+
 ## Not done
 
-Uniform versioning (rule 2's remaining splits), compute hoisting and dispatches, feedback snapshots, write-back on
-`MemoryPoolInvalidateMappedRange`, GPU-ordered events and counter reports (the front end does them at submit), the
+Compute hoisting and dispatches, feedback snapshots, write-back on `MemoryPoolInvalidateMappedRange`, the
 shadow and import memory modes, ASTC transcoding, depth and stencil uploads, storage buffers and images, texture
 arrays, quads and line loops, the fixed-function alpha test, finer barriers and layouts, parallel replay, the
-submission scheduler, pipeline caches on disk, a GPU test of the back end (lavapipe), the Metal back end.
+submission scheduler, pipeline caches on disk, the Metal back end. Versions copy whole extents (Unity's 1 MiB vertex
+buffer binding for a 96-byte sprite): a version bounded by the index range the draw uses would copy far less.

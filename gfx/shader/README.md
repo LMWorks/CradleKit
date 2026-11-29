@@ -125,7 +125,8 @@ next. A guarded run of instructions with the same guard is one conditional block
 may test a uniform predicate and AND a second predicate (a guard and a branch's own condition); `IMul64`; `Select` of
 F16; `FPTanh` (GLSL's Tanh, sirit's `OpTanh`); `ImageQuerySamples` (`OpImageQuerySamples` on a multisampled
 descriptor, 1 on any other); `SharedAtomicCompareExchange32` and `ImageAtomicCompareExchange32`
-(`OpAtomicCompareExchange`). The opcode tables are sized from `opcodes.inc`. No GPRs are reserved and nothing is
+(`OpAtomicCompareExchange`); `GetAttributeAtOffset` (GLSL's InterpolateAtOffset) and `GetOutputAttribute` (a
+tessellation control program's own output of a vertex). The opcode tables are sized from `opcodes.inc`. No GPRs are reserved and nothing is
 renamed: the lowering's extended registers, scratch and its pseudo-instructions in the Maxwell decoder are gone.
 
 **Passes and back end** (marked `(cradlekit)`): constant propagation folds shifts of immediates (a local memory word's
@@ -195,18 +196,46 @@ instruction patched in an sm_89 kernel, against a model), checked by `ampere_ext
 alone (no Orin recording has them). A program starting with a guarded instruction or a KILL is now refused with a
 reason (it had aborted in the SPIR-V back end); an HMMA whose register tuples pass R254 too (it had taken minutes).
 
-Of the 522 named opcodes the translator takes every valid form of 349 and some of 61 (410; 365 at the start of this
-round, with 62 opcodes new); 80 have no form taken and 32 only forms with an invalid sub-field. By encodings: 78,382
-taken, 13,099 refused. Still refused and reachable from NVN 2: IPA at an offset (interpolateAtOffset) and with an
-immediate or constant multiplier (0x926, 0xb26); ALD of an output (a tessellation control program reading its own)
-and ALD / AST addressed by a uniform register (0x521, 0x522); LDTRAM; PIXLD's other forms; the texture instructions'
-.B forms with a constant handle (0xb62, 0xb65, 0xb68, 0xb6b, 0xb6e, 0xb71); TEX / TLD4 .SCR with more than four
-sources (Orbitals' programs have them: how they split is not known); TXQ's other queries; SUQUERY; the surface forms
-0x79x / 0xf9x; SUST with a mask other than the first channels; the 64-bit shared and surface atomics but the exchange,
-global 64-bit INC / DEC, and the image and global wrapping INC / DEC the SPIR-V back end has no instruction for;
-HFMA2.BF16 with .F32 / .FTZ / .H0_NH1, HMNMX2 .F32 / .FTZ, F2IP's other forms (.S8, .RELU, .NTZ, C's high half), I2IP,
-MUFU.F16 and F2I.F16 of an immediate; LDC .IL / .ISL; the special registers nvdisasm has no name for or that only a
-debugger reads.
+**The second round** (`cradlekit-shader 7`) took on the remaining forms NVN 2 programs can reach. CUDA probes on Ada
+(the instruction patched into an sm_89 kernel, every valid variant against a model; `ampere_extra_pack.py` checks the
+translations on the GPU, all of them exact; they rest on Ada alone): I2IP (every size, .SAT / no saturation /
+.SATRELU, C's part), F2IP's forms (U8 / S8, .RELU, .NTZ, nearest even or toward zero, C's high half; a NaN is 0x80
+without .NTZ), HFMA2.BF16_V2 .H0_NH1, HMNMX2.FTZ (a subnormal lane its sign's zero), MUFU.F16 and F2I.F16 of an
+immediate (the immediate's low half), LDC .IL (Ra plus the offset across the banks) and .IS / .ISL (Ra's high half
+added to the bank, 0 past 64 KiB; Eden's Maxwell .IS was the linear form). From nvdisasm's fields, NAK's sources and
+hand tests (`t_shader_api`: translated, spirv-val clean; no GPU can run them here): IPA at an offset (0x326 / 0x926 /
+0xb26: x and y signed 4.12 in B; GLSL's InterpolateAtOffset, the fragment's 1/w moved along its derivatives; new IR
+`GetAttributeAtOffset`), ALD.O in a tessellation control program (its outputs of a vertex; new IR
+`GetOutputAttribute`), ALD / AST at a uniform register's address (0x521 / 0x522), PIXLD's CENTROID_OFFSET (0: the
+centre, exact for a pixel covered whole) and INNER_COVERAGE (as COVMASK, without conservative rasterisation), the
+surface instructions' uniform register handles (0xf9x, read as the bound forms), SUST masks with gaps (the texel read
+and written back), the image and global-fallback wrapping INC / DEC as compare-exchange loops inline (an IR block such a
+loop splits records the label it ends in for the phis: `EmitContext::block_exit_labels`). A graphics program whose
+first instruction is guarded or a KILL is entered through a NOP in its header's last word: the first round's refusal
+had failed 55 of the games' pixel programs (1 OoT, 3 DKB, 51 Orbitals), all translated again.
+
+Of the 522 named opcodes the translator now takes every valid form of 355 and some of 67 (422; 410 after the first
+round); by encodings 79,469 taken, 12,012 refused. Still refused, with the reason none can be taken:
+- TEX / TLD4 .SCR with more than four sources: NVIDIA's compiler writes .SCR only up to four (CUDA's texture objects
+  and ptxas's independent-mode textures on Ada; none in the three NVN 2 games' 86,113 stages), so no program shows how more
+  would be split (the enumeration's ones are bit-flip mutations; the first round's note that Orbitals has them was
+  wrong).
+- The texture .B forms with a constant handle (0xb62, 0xb65, 0xb68, 0xb6b, 0xb6e, 0xb71), the surface forms 0x79x
+  (three immediates) and SUQUERY (whose only query is COMP_STATUS; ptxas answers suq with TXQ): ptxas writes none of
+  them for any texture or surface PTX tried and no game has them, so their operands' meaning is unknown.
+- TXQ's TEX_HEADER_SAMPLER_POS (2): no GLSL or SPIR-V query of a texture's sample positions, and nothing writes it to
+  learn its result's layout.
+- HFMA2.BF16_V2 .F32: Ada's results fit no lane model tried (the low half often C's); .BF16_V2.FTZ, HMNMX2 .F32 and
+  .BF16_V2.FTZ, unsigned I2IP / F2IP .RELU and F2IP's roundings 1 and 2 are illegal instructions on Ada.
+- LDTRAM (a vertex's attribute, not interpolated: nxnative's Ryujinx and NAK read it so): it needs per-vertex fragment
+  inputs (VK_KHR_fragment_shader_barycentric), which the host description has no field for.
+- The 64-bit shared atomics but the exchange and the 64-bit surface atomics: they need int64 atomics on workgroup
+  memory with an explicit layout (VK_KHR_workgroup_memory_explicit_layout) and on images
+  (VK_EXT_shader_image_atomic_int64), which the host description has no fields for; a compare-exchange loop needs the
+  same 64-bit compare-exchange. ATOMG / RED 64-bit INC / DEC: PTX has no 64-bit atom.inc / .dec to write them.
+- PIXLD's mode 0 and its predicate, IPA's predicate, the special registers nvdisasm has no name for: no meaning known.
+- BAR with a barrier id or count in a register, .ARV, .RED, .SCAN: named barriers and __syncthreads_count, which
+  SPIR-V has no form for (listed with the CUDA-only ones below).
 
 Refused as CUDA-only (no graphics or compute API of NVN 2 reaches them; for a later decision): LDGSTS, LDGDEPBAR,
 ARRIVES (asynchronous copies to shared memory); BMMA, DMMA, IMMA's other shapes, HMMA's other sizes, LDSM / MOVM's
@@ -266,6 +295,9 @@ machine (the runs shared it with builds) and vary by tens of percent between run
 | Orbitals v327680 (`iostore.py programs`) | 23,432 | 23,432 (23,430), both geometry stages | 0 (2: TXQ of the sample count; a bindless handle read from local memory) | 0 | 1.5 / 71 ms / 5.8 s (1.4 / 45 ms / 4.5 s) |
 | Raging Loop 1.0.0, NVN 1 (nxnative `shader_split.py`) | 467 (227 vertex, 225 fragment, 15 compute) | 467 (467) | 0 | 0 | 0.15 / 1.6 ms / 2.8 ms |
 
+With `cradlekit-shader 7` (2026-11-30, same inputs, `--host default`, 10 threads): every stage of the four translated
+(OoT 42,856, DKB 19,825, Orbitals 23,432, Raging Loop 467), spirv-val clean on all of them.
+
 **Directed roundings' cost.** The games' compiler writes FMUL.RZ by the hundred thousand (OoT 420,706 FMUL.RZ, 1,604
 FADD.RM, 688 FFMA.RZ translated; DKB 242,055 / 3,464 / 1,366; Orbitals 144,624 / 16,673 / 7,104), mostly a
 perspective-interpolated attribute (IPA) times a reciprocal (MUFU.RCP), and the integer division sequences (I2FP.RZ,
@@ -298,9 +330,9 @@ CG_TEST_AMPERE_ORIN=/Volumes/Working/tmp/cradlekit_orin.bin CG_TEST_VK_DEVICE=RT
 
 The ops the recordings lack are hand-made (`gfx/tests/ampere_extra_pack.py`: ATOMS.CAS / .CAST, DFMA in the four
 roundings, DSETP, F2F.F16.F32 .RM / .RP; FLO's and VABSDIFF's predicates, VABSDIFF4, IMAD.WIDE / .HI and IDP with a
-negated C, F2FP.SATFINITE), their outputs computed from the definitions (IEEE 754 on exact rationals, PTX's atom.cas;
-the models CUDA probes on Ada agreed with), not recorded on hardware: on the RTX 4060 all 29 ops exact (61,440 rows),
-the Orin pack 176 of 193 as before. With cooperative matrices the test measures their element order first
+negated C, F2FP.SATFINITE, I2IP, F2IP's forms, HMNMX2.FTZ, HFMA2.BF16_V2 .H0_NH1), their outputs computed from the
+definitions (IEEE 754 on exact rationals, PTX's atom.cas; the models CUDA probes on Ada agreed with), not recorded on
+hardware: on the RTX 4060 all 65 ops exact (98,304 rows), the Orin pack 176 of 193 as before. With cooperative matrices the test measures their element order first
 (`cg_shader_mma_probe`; the RTX 4060's: A 0 1 4 5 2 3 6 7, B and C as the console's); `CG_TEST_NO_COOP=1` runs HMMA
 per lane instead.
 

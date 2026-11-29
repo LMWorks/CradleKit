@@ -61,7 +61,7 @@ software inside libavcodec, and the frames say so (`CioMediaFrame.backend`).
 | Windows | Vulkan Video, D3D11VA, software | software | `VkImage` on the renderer's device | Built (mingw cross, FFmpeg DLLs); all tests pass on rea-msi (RTX 4060 Laptop, Iris Xe) |
 | Linux | Vulkan Video, VA-API, software | software | `VkImage` | Built (cross, Vulkan; VA-API only when the sysroot has libva, which the Mac's has not); not run |
 | macOS | VideoToolbox, software | software | `CVPixelBuffer` | Built; all tests pass on the M4 Mac |
-| PS5 | the console's decoder (AVC, HEVC, VP9), software (AV1 is software only) | software; the console's decoder selectable | direct memory, CPU + GPU | Compiled and linked against the stub SDK; NOT RUN ON A CONSOLE |
+| PS5 | the console's decoder (AVC, HEVC, VP9), software (AV1 is software only) | the console's decoder, software | direct memory, CPU + GPU | Compiled and linked against the stub SDK; NOT RUN ON A CONSOLE |
 
 `cio_media_default_order` gives the table's order; `cio_media_configure` reorders or restricts it per codec at run time
 (`{CIO_MB_SOFTWARE}` forces software for that codec), a stream's `order` overrides both. Back ends whose FFmpeg hwaccel
@@ -99,12 +99,14 @@ Audio: the firmware also has an audio decoder library (libSceAudiodec: ATRAC9, M
 with a sampling frequency index, or ADTS; up to 8 channels), Opus), one synchronous call per access unit, interleaved
 16-bit / float / 24-bit output, with a two-frame output delay unless its "nondelay" mode is chosen, and a separate CPU
 library (libSceAudiodecCpu, which carries only HE-VAG). The SDK headers do not say where libSceAudiodec runs; that it
-is the hardware (audio co-processor) path is an inference from the separate "Cpu" library. AAC stays on FFmpeg's
-software decoder by default: the call is synchronous either way, so the caller's thread waits as long as a hardware
-decode takes; an AAC frame costs FFmpeg well under 0.1 ms of a Zen 2 core (a movie's audio is about 47 frames a second);
-the software decoder is the one the desktops run and test bit for bit, takes any AudioSpecificConfig (the firmware wants
-a rate index and an HE-AAC switch), and needs no system module. The firmware decoder is wired as `CIO_MB_PS5` for AAC
-(nondelay mode, L R C LFE Ls Rs order): a policy `{CIO_MB_PS5, CIO_MB_SOFTWARE}` selects it. Also unverified.
+is the hardware (audio co-processor) path is an inference from the separate "Cpu" library.
+
+The PS5 uses the system's interfaces wherever there is one: AAC goes to libSceAudiodec first (nondelay mode, L R C LFE
+Ls Rs order; raw frames with the AudioSpecificConfig's rate index and HE-AAC switch, or ADTS without one), and to
+FFmpeg's software decoder only when the module does not load or the stream is outside what it takes (a rate outside
+its twelve, more than 8 channels). A policy `{CIO_MB_SOFTWARE}` for AAC switches to software. What the software
+decoder has for it: the desktops run and test it bit for bit, it takes any AudioSpecificConfig, and an AAC frame costs it
+well under 0.1 ms of a Zen 2 core. Both PS5 decoders (video and audio) are unverified on hardware until a console test.
 
 ## Per-game codecs
 

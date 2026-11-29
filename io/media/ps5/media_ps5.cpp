@@ -14,8 +14,8 @@
 // the CPU and the GPU: the frame's planes are that memory (no copy), and the renderer can sample it (CIO_GPU_PS5).
 //
 // Audio: the firmware's audio decoder library (libSceAudiodec, MPEG-4 AAC: LC, HE-AAC; raw frames with the stream's
-// sampling frequency index, or ADTS), selectable with CIO_MB_PS5 in an AAC policy; the default is FFmpeg's software
-// AAC (io/media/README.md, "PS5 audio" says why). One synchronous call per access unit, no output delay in its
+// sampling frequency index, or ADTS), first in the PS5's AAC order, FFmpeg's software AAC the fallback when the module
+// does not load or the stream is outside what it takes. One synchronous call per access unit, no output delay in its
 // "nondelay" mode, interleaved S16 or float, channels in L R C LFE Ls Rs order.
 #include <stdint.h>
 #include <stdlib.h>

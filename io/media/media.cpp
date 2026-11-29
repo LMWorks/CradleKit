@@ -66,11 +66,14 @@ extern "C" uint32_t cio_media_backends_built(void) {
 }
 
 // The platform defaults. Video: the GPU's decoder first (frames stay in GPU memory), software last; on Windows the
-// order between Vulkan Video and D3D11VA is the measured one (io/media/README.md, "Measurements"). AAC: software
-// everywhere (the PS5's audio decoder is selectable: CIO_MB_PS5 in a policy).
+// order between Vulkan Video and D3D11VA is the measured one (io/media/README.md, "Measurements"). AAC: software,
+// except on the PS5, where the console's own decoder library comes first (the system interfaces wherever there is one).
 extern "C" int cio_media_default_order(CioCodec c, CioMediaBackend *out, int cap) {
     CioMediaBackend o[4];
     int n = 0;
+#if defined(__PROSPERO__)
+    if (c == CIO_CODEC_AAC) o[n++] = CIO_MB_PS5;   // libSceAudiodec; FFmpeg when it does not load or take the stream
+#endif
     if (c != CIO_CODEC_AAC) {
 #if defined(__PROSPERO__)
         if (c != CIO_CODEC_AV1) o[n++] = CIO_MB_PS5;   // the console's decoder has AVC, HEVC, VP9; AV1 is software

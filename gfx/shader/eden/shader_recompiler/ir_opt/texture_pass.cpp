@@ -1493,7 +1493,53 @@ void PatchTexelFetch(IR::Block& block, IR::Inst& inst, TexturePixelFormat pixel_
 }
 } // Anonymous namespace
 
+// (cradlekit) A word of local memory written once, at a constant word, and read at that word where the write dominates
+// the read: the read is the written value. A handle the program parks in local memory is then tracked to the constant
+// buffer words it came from (Orbitals' fragment program 403c433b6243dcaa: texture | sampler words OR-ed, stored to
+// local word 2 and loaded back for the sample). Not done when any write's word is not a constant (it may be the same).
+void ForwardLocalStores(const IR::Program& program) {
+    std::unordered_map<u32, IR::Inst*> writes;
+    std::unordered_set<u32> rewritten;
+    for (IR::Block* const block : program.post_order_blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() != IR::Opcode::WriteLocal) {
+                continue;
+            }
+            if (!inst.Arg(0).IsImmediate()) {
+                return;
+            }
+            const u32 word{inst.Arg(0).U32()};
+            if (!writes.emplace(word, &inst).second) {
+                rewritten.insert(word);
+            }
+        }
+    }
+    if (writes.empty()) {
+        return;
+    }
+    std::optional<Dominance> dominance;
+    for (IR::Block* const block : program.post_order_blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() != IR::Opcode::LoadLocal || !inst.Arg(0).IsImmediate()) {
+                continue;
+            }
+            const u32 word{inst.Arg(0).U32()};
+            const auto it{writes.find(word)};
+            if (it == writes.end() || rewritten.contains(word)) {
+                continue;
+            }
+            if (!dominance) {
+                dominance.emplace(program);
+            }
+            if (dominance->Dominates(it->second, &inst)) {
+                inst.ReplaceUsesWith(it->second->Arg(1));
+            }
+        }
+    }
+}
+
 void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo& host_info) {
+    ForwardLocalStores(program);
     // reset per-pass caches
     env.cbuf_word_cache.clear();
     env.handle_cache.clear();

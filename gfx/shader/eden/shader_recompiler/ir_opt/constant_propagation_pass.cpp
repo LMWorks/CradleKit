@@ -1079,6 +1079,12 @@ void ConstantPropagation(Environment& env, IR::Block& block, IR::Inst& inst) {
     case IR::Opcode::ShiftRightArithmetic32:
         FoldWhenAllImmediates(inst, [](s32 a, s32 b) { return static_cast<u32>(a >> b); });
         return;
+    case IR::Opcode::ShiftRightLogical32:   // (cradlekit) a local memory word's index from a constant byte address
+        FoldWhenAllImmediates(inst, [](u32 a, u32 b) { return b < 32 ? a >> b : 0u; });
+        return;
+    case IR::Opcode::ShiftLeftLogical32:   // (cradlekit)
+        FoldWhenAllImmediates(inst, [](u32 a, u32 b) { return b < 32 ? a << b : 0u; });
+        return;
     case IR::Opcode::BitCastF32U32:
         return FoldBitCast<IR::Opcode::BitCastF32U32, f32, u32>(inst, IR::Opcode::BitCastU32F32);
     case IR::Opcode::BitCastU32F32:

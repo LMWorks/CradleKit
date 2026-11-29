@@ -328,7 +328,7 @@ struct Info {
     bool uses_local_memory{};
 
     bool uses_fp16{};
-    bool uses_cooperative_matrix{};   // (longshot: HMMA_nx2)
+    bool uses_cooperative_matrix{};   // (longshot: MatrixMulAddF16)
     bool uses_fp64{};
     bool uses_fp16_denorms_flush{};
     bool uses_fp16_denorms_preserve{};

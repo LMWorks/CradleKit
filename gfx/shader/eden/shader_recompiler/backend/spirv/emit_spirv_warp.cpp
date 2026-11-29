@@ -396,7 +396,7 @@ void DefineSoftwareMatrixFunction(EmitContext& ctx) {
 }
 
 
-// (longshot) HMMA_nx2: D(16x8) = A(16x16) * B(16x8) + C on the subgroup's cooperative matrices. Each
+// (longshot) MatrixMulAddF16 (HMMA.16816.F16): D(16x8) = A(16x16) * B(16x8) + C on the subgroup's cooperative matrices. Each
 // lane's fragment registers hold its elements in the console's order (two f16 a word); they go to and come
 // from the device's elements in its own order (mma_layout.h, measured by vk_coopmat.cpp).
 Id EmitMatrixMulAddF16(EmitContext& ctx, Id a, Id b, Id c) {

@@ -189,6 +189,8 @@ struct Batch {
     uint64_t barriers, barriers_saved;   // full barriers the encoder put between items, and those narrowing left out
     uint64_t astc_uploads;               // ASTC levels transcoded on upload (a device without ASTC)
     uint64_t astc_bc_uploads, astc_cache_hits, astc_cache_misses, astc_upload_ns;
+    uint64_t pipeline_waits, pipeline_wait_ns;   // the pipeline path: draws skipped for a pipeline being built; time looking up
+                                                 // (and, sync, building) pipelines
     uint64_t gpu_ns;                     // GPU time of batches found done (an earlier batch's, not this one's)
 };
 struct Backend {

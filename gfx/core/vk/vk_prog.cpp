@@ -121,15 +121,30 @@ int vk_program_build(void *self, Program *p) {
         ci.push_back(c);
         which.push_back(s);
     }
-    std::vector<VkShaderEXT> out(ci.size());
-    VkResult r = ci.empty() ? VK_ERROR_UNKNOWN : vkCreateShadersEXT(v->dev, (uint32_t)ci.size(), ci.data(), nullptr, out.data());
-    if (r) {
-        snprintf(p->why, sizeof p->why, "vkCreateShadersEXT failed (%d)", (int)r);
-        p->be = vp;
-        vk_program_release(self, p);
-        return 0;
+    if (v->pipe_mode) {   // the pipeline path: modules, made into pipelines per key (vk_pipe.cpp)
+        for (size_t i = 0; i < which.size(); i++) {
+            VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, ci[i].codeSize,
+                                           (const uint32_t *)ci[i].pCode};
+            VkResult r = vkCreateShaderModule(v->dev, &mi, nullptr, &vp->mod[which[i]]);
+            if (r) {
+                snprintf(p->why, sizeof p->why, "vkCreateShaderModule failed (%d)", (int)r);
+                p->be = vp;
+                vk_program_release(self, p);
+                return 0;
+            }
+            vp->bits[which[i]] = stage_bit(which[i]);
+        }
+    } else {
+        std::vector<VkShaderEXT> out(ci.size());
+        VkResult r = ci.empty() ? VK_ERROR_UNKNOWN : vkCreateShadersEXT(v->dev, (uint32_t)ci.size(), ci.data(), nullptr, out.data());
+        if (r) {
+            snprintf(p->why, sizeof p->why, "vkCreateShadersEXT failed (%d)", (int)r);
+            p->be = vp;
+            vk_program_release(self, p);
+            return 0;
+        }
+        for (size_t i = 0; i < which.size(); i++) vp->sh[which[i]] = out[i], vp->bits[which[i]] = stage_bit(which[i]);
     }
-    for (size_t i = 0; i < which.size(); i++) vp->sh[which[i]] = out[i], vp->bits[which[i]] = stage_bit(which[i]);
     // compiler constants
     uint64_t align = v->props.limits.minUniformBufferOffsetAlignment, total = 0;
     for (int s = 0; s < CG_STAGES; s++) {
@@ -151,8 +166,11 @@ void vk_program_release(void *self, Program *p) {
     Vk *v = (Vk *)self;
     VkProg *vp = (VkProg *)p->be;
     if (!vp) return;
+    if (v->pipes) vk_pipe_free(v);   // (the core is going: its pipelines and their builds go before the modules)
     for (VkShaderEXT s : vp->sh)
         if (s) vkDestroyShaderEXT(v->dev, s, nullptr);
+    for (VkShaderModule m : vp->mod)
+        if (m) vkDestroyShaderModule(v->dev, m, nullptr);
     for (VkDescriptorSetLayout l : vp->set)
         if (l) vkDestroyDescriptorSetLayout(v->dev, l, nullptr);
     if (vp->layout) vkDestroyPipelineLayout(v->dev, vp->layout, nullptr);

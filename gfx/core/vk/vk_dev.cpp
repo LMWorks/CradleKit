@@ -111,7 +111,16 @@ int vk_dev_init(Vk *v, const char **why) {
     }
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, plat_config.app_name, 1, "CradleKit", 1,
                              VK_API_VERSION_1_3};
-    VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app, 0, nullptr,
+    VkInstanceCreateFlags iflags = 0;
+    {   // portability drivers (MoltenVK) are listed only when the instance asks for them
+        uint32_t n = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> ie(n);
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, ie.data());
+        if (has_ext(ie, "VK_KHR_portability_enumeration"))
+            iext.push_back("VK_KHR_portability_enumeration"), iflags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    }
+    VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, iflags, &app, 0, nullptr,
                                 (uint32_t)iext.size(), iext.data()};
     if (vkCreateInstance(&ici, nullptr, &v->inst)) {
         *why = "vkCreateInstance failed";
@@ -124,7 +133,7 @@ int vk_dev_init(Vk *v, const char **why) {
     vkEnumeratePhysicalDevices(v->inst, &npd, nullptr);
     std::vector<VkPhysicalDevice> pds(npd);
     vkEnumeratePhysicalDevices(v->inst, &npd, pds.data());
-    // the first discrete GPU with shader objects, else the first device with them
+    // the first discrete GPU, else the first device; with push descriptors (and shader objects, or the pipeline path)
     int best = -1, best_score = -1;
     for (uint32_t i = 0; i < npd; i++) {
         uint32_t ne = 0;
@@ -133,13 +142,12 @@ int vk_dev_init(Vk *v, const char **why) {
         vkEnumerateDeviceExtensionProperties(pds[i], nullptr, &ne, ex.data());
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(pds[i], &p);
-        if (p.apiVersion < VK_API_VERSION_1_3 || !has_ext(ex, "VK_EXT_shader_object") || !has_ext(ex, "VK_KHR_push_descriptor"))
-            continue;
+        if (p.apiVersion < VK_API_VERSION_1_3 || !has_ext(ex, "VK_KHR_push_descriptor")) continue;
         int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
         if (score > best_score) best = (int)i, best_score = score;
     }
     if (best < 0) {
-        *why = "no Vulkan 1.3 device with VK_EXT_shader_object and VK_KHR_push_descriptor";
+        *why = "no Vulkan 1.3 device with VK_KHR_push_descriptor";
         return 0;
     }
     v->pd = pds[(size_t)best];
@@ -177,7 +185,32 @@ int vk_dev_init(Vk *v, const char **why) {
             v->vfam = i;
             break;
         }
-    std::vector<const char *> dext = {"VK_EXT_shader_object", "VK_KHR_push_descriptor"};
+    // shader objects where the device has them (and the pipelines are not asked for), else the pipeline path with what
+    // dynamic state the device has (pipeline.h: the rest goes into the key)
+    v->pipe_mode = !has_ext(ex, "VK_EXT_shader_object") || v->cfg->pipelines;
+    std::vector<const char *> dext = {"VK_KHR_push_descriptor"};
+    if (!v->pipe_mode) dext.push_back("VK_EXT_shader_object");
+    v->has_portability = has_ext(ex, "VK_KHR_portability_subset");
+    if (v->has_portability) dext.push_back("VK_KHR_portability_subset");
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT e3_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vi_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+    int has_e3 = has_ext(ex, "VK_EXT_extended_dynamic_state3"), has_vi = has_ext(ex, "VK_EXT_vertex_input_dynamic_state");
+    if (v->pipe_mode) {
+        void *chain = nullptr;
+        if (has_e3) e3_have.pNext = chain, chain = &e3_have;
+        if (has_vi) vi_have.pNext = chain, chain = &vi_have;
+        VkPhysicalDeviceFeatures2 q = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, chain};
+        vkGetPhysicalDeviceFeatures2(v->pd, &q);
+        v->statics = (vi_have.vertexInputDynamicState ? 0 : PS_VERTEX) |
+                     (e3_have.extendedDynamicState3ColorBlendEnable && e3_have.extendedDynamicState3ColorBlendEquation ? 0 : PS_BLEND) |
+                     (e3_have.extendedDynamicState3ColorWriteMask ? 0 : PS_WRITE_MASK) |
+                     (e3_have.extendedDynamicState3PolygonMode ? 0 : PS_POLYGON) |
+                     (e3_have.extendedDynamicState3RasterizationSamples && e3_have.extendedDynamicState3SampleMask ? 0 : PS_SAMPLES) |
+                     (e3_have.extendedDynamicState3AlphaToCoverageEnable ? 0 : PS_A2C) |
+                     (e3_have.extendedDynamicState3DepthClampEnable ? 0 : PS_DEPTH_CLAMP);
+        if (has_e3) dext.push_back("VK_EXT_extended_dynamic_state3");
+        if (vi_have.vertexInputDynamicState) dext.push_back("VK_EXT_vertex_input_dynamic_state");
+    }
     if (v->vfam != UINT32_MAX && has_ext(ex, "VK_KHR_video_queue") && has_ext(ex, "VK_KHR_video_decode_queue")) {
         dext.push_back("VK_KHR_video_queue"), dext.push_back("VK_KHR_video_decode_queue");
         for (const char *e : {"VK_KHR_video_decode_h264", "VK_KHR_video_decode_h265", "VK_KHR_video_decode_av1",
@@ -220,9 +253,17 @@ int vk_dev_init(Vk *v, const char **why) {
         wg.pNext = opt, opt = &wg, dext.push_back("VK_KHR_workgroup_memory_explicit_layout");
     }
     if (has_img64) img64.shaderImageInt64Atomics = VK_TRUE, img64.pNext = opt, opt = &img64, dext.push_back("VK_EXT_shader_image_atomic_int64");
+    // the pipeline path's dynamic state: what the device has of EDS3 and dynamic vertex input
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT e3 = e3_have;
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vi = vi_have;
+    if (v->pipe_mode && has_e3) {
+        e3.extendedDynamicState3TessellationDomainOrigin = VK_FALSE;   // (only what the encoder sets)
+        e3.pNext = opt, opt = &e3;
+    }
+    if (v->pipe_mode && vi_have.vertexInputDynamicState) vi.pNext = opt, opt = &vi;
     VkPhysicalDeviceShaderObjectFeaturesEXT so = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT, opt};
     so.shaderObject = VK_TRUE;
-    VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &so};
+    VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, v->pipe_mode ? opt : (void *)&so};
     f13.dynamicRendering = VK_TRUE, f13.synchronization2 = VK_TRUE, f13.maintenance4 = VK_TRUE;
     f13.shaderDemoteToHelperInvocation = VK_TRUE;
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
@@ -280,6 +321,17 @@ int vk_dev_init(Vk *v, const char **why) {
     vk_log(v, "core: device %s, video decode queue %s; fragment barycentrics %s, 64-bit shared atomics %s, 64-bit image "
            "atomics %s", v->name, v->vfam != UINT32_MAX ? "yes" : "none", has_bary ? "yes" : "no", has_shared64 ? "yes" : "no",
            has_img64 ? "yes" : "no");
+    if (v->pipe_mode) {
+        snprintf(v->device_id, sizeof v->device_id, "%04x-%04x-%08x-", v->props.vendorID, v->props.deviceID,
+                 v->props.driverVersion);
+        for (int i = 0; i < 8; i++)   // (the pipeline cache's UUID's first half: its data is this driver's)
+            snprintf(v->device_id + strlen(v->device_id), 3, "%02x", v->props.pipelineCacheUUID[i]);
+        vk_log(v, "core: pipelines instead of shader objects (%s); in the key besides the shaders:%s%s%s%s%s%s%s",
+               v->cfg->pipelines ? "asked for" : "the device has none", v->statics & PS_VERTEX ? " vertex input" : "",
+               v->statics & PS_BLEND ? " blend" : "", v->statics & PS_WRITE_MASK ? " write masks" : "",
+               v->statics & PS_POLYGON ? " polygon mode" : "", v->statics & PS_SAMPLES ? " samples" : "",
+               v->statics & PS_A2C ? " alpha to coverage" : "", v->statics & PS_DEPTH_CLAMP ? " depth clamp" : "");
+    }
     plat_mutex_init(&v->qlock);
     VkSemaphoreTypeCreateInfo st = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
     VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &st};

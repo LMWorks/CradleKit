@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Pipelines for back ends without fully dynamic state (pipeline.h). One map from key to pipeline, one build thread
+// taking requests in order, the drawing thread only looking up (or, with sync, building what it waits for itself).
+// Fault table: before each build the key is written to <cache_dir>/pipeline-building-<device>.txt and the file is
+// removed after; a file left over at the start names a build that brought the process down, which goes into
+// <cache_dir>/pipeline-faults-<device>.txt and is never built again on that driver.
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+
+#include "pipeline.h"
+#include "platform.h"
+
+namespace cg {
+
+void pipe_normalize(PipeDesc *d, uint32_t statics, uint32_t vs_inputs) {
+    for (uint32_t i = d->ncolor; i < CG_MAX_COLOR; i++) d->color_fmt[i] = 0;
+    uint32_t live = 0;   // attachments the pass has
+    for (uint32_t i = 0; i < d->ncolor; i++)
+        if (d->color_fmt[i]) live |= 1u << i;
+    if (statics & PS_BLEND) {
+        d->blend_en &= live;
+        for (int i = 0; i < CG_MAX_COLOR; i++)
+            if (!(d->blend_en >> i & 1)) memset(d->blend[i], 0, sizeof d->blend[i]);
+    } else {
+        d->blend_en = 0, memset(d->blend, 0, sizeof d->blend);
+    }
+    if (statics & PS_WRITE_MASK) {
+        uint32_t m = 0;
+        for (int i = 0; i < CG_MAX_COLOR; i++)
+            if (live >> i & 1) m |= d->chmask & (0xfu << (4 * i));
+        d->chmask = m;
+    } else {
+        d->chmask = 0;
+    }
+    if (!(statics & PS_POLYGON)) d->polygon = 0;
+    if (!(statics & PS_SAMPLES)) d->samples = 0;
+    if (!(statics & PS_A2C)) d->a2c = 0;
+    if (!(statics & PS_DEPTH_CLAMP)) d->depth_clamp = 0;
+    if (statics & PS_VERTEX) {
+        d->attr_mask &= vs_inputs;
+        uint32_t streams = 0;
+        for (int i = 0; i < CG_MAX_VERTEX; i++)
+            if (d->attr_mask >> i & 1) streams |= 1u << d->attr[i].stream;
+            else d->attr[i] = CgVattr{0, 0, 0};
+        for (int i = 0; i < CG_MAX_VERTEX; i++)
+            if (!(streams >> i & 1)) d->stride[i] = 0, d->divisor[i] = 0;
+    } else {
+        d->attr_mask = 0, memset(d->attr, 0, sizeof d->attr), memset(d->stride, 0, sizeof d->stride);
+        memset(d->divisor, 0, sizeof d->divisor);
+    }
+    d->pad_[0] = d->pad_[1] = 0;
+}
+
+uint64_t pipe_hash(const PipeDesc &d) {
+    const uint8_t *p = (const uint8_t *)&d;
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < sizeof d; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+    return h ? h : 1;
+}
+
+namespace {
+enum { P_QUEUED = 1, P_READY = 2, P_FAILED = 3 };
+struct Entry {
+    PipeDesc d;
+    void *pipe = nullptr;
+    volatile int state = 0;
+};
+}   // namespace
+
+struct Pipelines {
+    PipeBackend be;
+    std::string dir, id;
+    void (*log)(const char *);
+    PlatMutex m;
+    PlatCond cv;
+    PlatThread *thread = nullptr;
+    volatile int quit = 0;
+    std::unordered_map<uint64_t, Entry *> map;
+    std::vector<uint64_t> queue;
+    size_t qhead = 0;
+    std::unordered_set<uint64_t> faults;
+    std::vector<uint8_t> cache;
+    PipeStats st = {};
+    uint64_t saved_built = 0, saved_ns = 0;   // the blob was last written with this many built, at this time
+};
+
+static void plog(Pipelines *ps, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void plog(Pipelines *ps, const char *fmt, ...) {
+    char b[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    if (ps->log) ps->log(b);
+    else fprintf(stderr, "%s\n", b);
+}
+
+static std::string path_of(Pipelines *ps, const char *what) { return ps->dir + "/" + what + "-" + ps->id + ".txt"; }
+
+// The driver's blob to <dir>/pipelines-<device>.bin (through a temporary file) and the counters to the log
+static void save(Pipelines *ps, const char *when) {
+    plat_mutex_lock(&ps->m);
+    PipeStats st = ps->st;
+    plat_mutex_unlock(&ps->m);
+    size_t n = 0;
+    if (!ps->dir.empty() && ps->be.cache_save) {
+        std::vector<uint8_t> b(64u << 20);
+        n = ps->be.cache_save(ps->be.self, b.data(), b.size());
+        std::string bin = ps->dir + "/pipelines-" + ps->id + ".bin", tmp = bin + ".tmp";
+        if (n)
+            if (FILE *f = fopen(tmp.c_str(), "wb")) {
+                size_t w = fwrite(b.data(), 1, n, f);
+                fclose(f);
+                if (w == n) rename(tmp.c_str(), bin.c_str());
+                else remove(tmp.c_str());
+            }
+    }
+    plat_mutex_lock(&ps->m);
+    ps->saved_built = st.built, ps->saved_ns = plat_now_ns();
+    plat_mutex_unlock(&ps->m);
+    plog(ps, "core: pipelines (%s): %llu built (%llu failed, %llu in the fault table, %llu by a waiting draw), %.2f ms "
+         "the slowest, %.2f ms on average; %zu bytes of the driver's cache saved", when, (unsigned long long)st.built,
+         (unsigned long long)st.failed, (unsigned long long)st.faulted, (unsigned long long)st.sync_builds,
+         st.build_max_ns / 1e6, st.built ? st.build_ns / 1e6 / (double)st.built : 0.0, n);
+}
+
+// Builds one (any thread), with the fault table's marker around it
+static void build(Pipelines *ps, uint64_t key, Entry *e, int sync) {
+    std::string marker = ps->dir.empty() ? "" : path_of(ps, "pipeline-building");
+    if (!marker.empty())
+        if (FILE *f = fopen(marker.c_str(), "w")) fprintf(f, "%016llx\n", (unsigned long long)key), fclose(f);
+    uint64_t t0 = plat_now_ns();
+    void *p = ps->be.build(ps->be.self, e->d);
+    uint64_t dt = plat_now_ns() - t0;
+    if (!marker.empty()) remove(marker.c_str());
+    plat_mutex_lock(&ps->m);
+    e->pipe = p;
+    __atomic_store_n(&e->state, p ? P_READY : P_FAILED, __ATOMIC_RELEASE);
+    if (p) ps->st.built++;
+    else ps->st.failed++;
+    ps->st.build_ns += dt;
+    if (dt > ps->st.build_max_ns) ps->st.build_max_ns = dt;
+    if (sync) ps->st.sync_builds++, plat_cond_signal(&ps->cv);   // (the worker writes the blob)
+    plat_mutex_unlock(&ps->m);
+    if (!p) plog(ps, "core: pipeline %016llx of program %u could not be made", (unsigned long long)key, e->d.program);
+}
+
+// Takes the requests in order; between them, new pipelines since the blob was written are written within 10 s of the
+// last write, so a run that never shuts the core down (a game's exit) keeps its builds
+static void worker(void *arg) {
+    Pipelines *ps = (Pipelines *)arg;
+    const uint64_t every = 10000000000ull;
+    plat_mutex_lock(&ps->m);
+    for (;;) {
+        while (!ps->quit && ps->qhead == ps->queue.size()) {
+            if (ps->st.built == ps->saved_built) {
+                plat_cond_wait(&ps->cv, &ps->m);
+                continue;
+            }
+            uint64_t since = plat_now_ns() - ps->saved_ns;
+            if (since < every) {
+                plat_cond_wait_ns(&ps->cv, &ps->m, every - since);
+                continue;
+            }
+            plat_mutex_unlock(&ps->m);
+            save(ps, "while running");
+            plat_mutex_lock(&ps->m);
+        }
+        if (ps->quit) break;
+        uint64_t key = ps->queue[ps->qhead++];
+        Entry *e = ps->map[key];
+        if (e->state != P_QUEUED) continue;   // (built by a sync draw meanwhile)
+        plat_mutex_unlock(&ps->m);
+        build(ps, key, e, 0);
+        plat_mutex_lock(&ps->m);
+    }
+    plat_mutex_unlock(&ps->m);
+}
+
+Pipelines *pipelines_new(const PipeBackend &be, const char *cache_dir, const char *device_id, void (*log)(const char *)) {
+    Pipelines *ps = new Pipelines;
+    ps->be = be, ps->log = log;
+    ps->dir = cache_dir && *cache_dir ? cache_dir : "";
+    ps->id = device_id ? device_id : "device";
+    plat_mutex_init(&ps->m);
+    plat_cond_init(&ps->cv);
+    ps->saved_ns = plat_now_ns();
+    if (!ps->dir.empty()) {
+        plat_file_mkdir_p(ps->dir.c_str());
+        std::string faults = path_of(ps, "pipeline-faults"), marker = path_of(ps, "pipeline-building");
+        if (FILE *f = fopen(marker.c_str(), "r")) {   // a build the last run did not come back from
+            unsigned long long k = 0;
+            int ok = fscanf(f, "%llx", &k) == 1;
+            fclose(f);
+            remove(marker.c_str());
+            if (ok)
+                if (FILE *o = fopen(faults.c_str(), "a")) fprintf(o, "%016llx\n", k), fclose(o);
+            if (ok) plog(ps, "core: pipeline %016llx brought the last run down while it was built: never again on this driver", k);
+        }
+        if (FILE *f = fopen(faults.c_str(), "r")) {
+            unsigned long long k;
+            while (fscanf(f, "%llx", &k) == 1) ps->faults.insert(k);
+            fclose(f);
+        }
+        std::string bin = ps->dir + "/pipelines-" + ps->id + ".bin";
+        if (FILE *f = fopen(bin.c_str(), "rb")) {
+            fseek(f, 0, SEEK_END);
+            long n = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (n > 0) {
+                ps->cache.resize((size_t)n);
+                if (fread(ps->cache.data(), 1, (size_t)n, f) != (size_t)n) ps->cache.clear();
+            }
+            fclose(f);
+        }
+        plog(ps, "core: pipelines: %zu cached bytes, %zu in the fault table (%s)", ps->cache.size(), ps->faults.size(),
+             ps->id.c_str());
+    }
+    ps->thread = plat_thread_new(worker, ps, "pipelines");
+    return ps;
+}
+
+const void *pipelines_cache_data(Pipelines *ps, size_t *size) {
+    *size = ps->cache.size();
+    return ps->cache.empty() ? nullptr : ps->cache.data();
+}
+
+void pipelines_free(Pipelines *ps) {
+    if (!ps) return;
+    plat_mutex_lock(&ps->m);
+    ps->quit = 1;
+    plat_cond_broadcast(&ps->cv);
+    plat_mutex_unlock(&ps->m);
+    if (ps->thread) plat_thread_join(ps->thread);
+    save(ps, "at the end");
+    for (auto &kv : ps->map) {
+        if (kv.second->pipe) ps->be.destroy(ps->be.self, kv.second->pipe);
+        delete kv.second;
+    }
+    delete ps;
+}
+
+void *pipelines_get(Pipelines *ps, const PipeDesc &d, int sync) {
+    uint64_t key = pipe_hash(d);
+    plat_mutex_lock(&ps->m);
+    Entry *&e = ps->map[key];
+    if (!e) {
+        e = new Entry;
+        e->d = d;
+        if (ps->faults.count(key)) {
+            e->state = P_FAILED, ps->st.faulted++;
+        } else {
+            e->state = P_QUEUED;
+            ps->queue.push_back(key);
+            plat_cond_signal(&ps->cv);
+        }
+    }
+    Entry *x = e;
+    int state = x->state;
+    if (state == P_READY) ps->st.hits++;
+    plat_mutex_unlock(&ps->m);
+    if (state == P_READY) return x->pipe;
+    if (state == P_QUEUED && sync) {   // built here (a sync core: replays, shots), unless the thread has it in hand
+        plat_mutex_lock(&ps->m);
+        int mine = x->state == P_QUEUED;
+        if (mine) x->state = 0;      // taken: the worker skips it
+        plat_mutex_unlock(&ps->m);
+        if (mine) build(ps, key, x, 1);
+        while (__atomic_load_n(&x->state, __ATOMIC_ACQUIRE) == 0) plat_sleep_ns(100000);
+        if (x->state == P_READY) return x->pipe;
+    }
+    plat_mutex_lock(&ps->m);
+    ps->st.waits++;
+    plat_mutex_unlock(&ps->m);
+    return nullptr;
+}
+
+void pipelines_drop_program(Pipelines *ps, uint32_t program) {
+    plat_mutex_lock(&ps->m);
+    for (auto it = ps->map.begin(); it != ps->map.end();) {
+        Entry *e = it->second;
+        if (e->d.program == program && e->state != P_QUEUED && e->state != 0) {
+            if (e->pipe) ps->be.destroy(ps->be.self, e->pipe);
+            delete e;
+            it = ps->map.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    plat_mutex_unlock(&ps->m);
+}
+
+PipeStats pipelines_stats(Pipelines *ps) {
+    plat_mutex_lock(&ps->m);
+    PipeStats s = ps->st;
+    plat_mutex_unlock(&ps->m);
+    return s;
+}
+
+}   // namespace cg

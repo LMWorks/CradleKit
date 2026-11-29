@@ -55,6 +55,7 @@ struct Enc {
     Img *dummy = nullptr;          // 1x1 for unbound texture slots
     VkSampler dummy_sampler = VK_NULL_HANDLE;
     uint64_t unsupported = 0;
+    VkPipeline bound_pipe = VK_NULL_HANDLE;   // the pipeline path's
     // Narrow barriers (CgCoreConfig.no_narrow_barriers off): buffer transfers between passes wait only for earlier
     // transfers whose bytes they meet. What the transfers since the last barrier wrote (w 1) and read (w 0):
     struct Pend { uint64_t lo, hi; uint8_t w; } pend[64];
@@ -121,6 +122,10 @@ VkPrimitiveTopology topology(int p, int *ok) {
     case 14: return VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
     default: *ok = 0; return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;   // line loops, quads, polygons: not yet
     }
+}
+
+int topo_class(int prim) {   // NVN primitive -> 0 points, 1 lines, 2 triangles, 3 patches
+    return prim == 0 ? 0 : (prim == 1 || prim == 2 || prim == 3 || prim == 10 || prim == 11) ? 1 : prim == 14 ? 3 : 2;
 }
 
 void init_state(State &s) {
@@ -270,16 +275,18 @@ void set_dynamic(Enc &e) {
             const uint32_t *b = s.blend[i];
             eq[i] = {blend_factor(b[1]), blend_factor(b[2]), blend_op(b[5]), blend_factor(b[3]), blend_factor(b[4]), blend_op(b[6])};
         }
-        vkCmdSetColorBlendEnableEXT(cb, 0, 8, en);
-        vkCmdSetColorBlendEquationEXT(cb, 0, 8, eq);
+        if (!(v->statics & PS_BLEND)) {   // (the pipeline path: in the pipeline when the device cannot set them)
+            vkCmdSetColorBlendEnableEXT(cb, 0, 8, en);
+            vkCmdSetColorBlendEquationEXT(cb, 0, 8, eq);
+        }
         vkCmdSetBlendConstants(cb, s.blend_color);
-        vkCmdSetLogicOpEnableEXT(cb, VK_FALSE);
+        if (!v->pipe_mode) vkCmdSetLogicOpEnableEXT(cb, VK_FALSE);
         if (s.alpha_func != 8 && s.alpha_func) e.unsupported++;   // the fixed-function alpha test: not yet
     }
     if (d & D_MASK) {
         VkColorComponentFlags m[8];
         for (int i = 0; i < 8; i++) m[i] = s.chmask >> (4 * i) & 0xf;
-        vkCmdSetColorWriteMaskEXT(cb, 0, 8, m);
+        if (!(v->statics & PS_WRITE_MASK)) vkCmdSetColorWriteMaskEXT(cb, 0, 8, m);
     }
     if (d & D_DS) {
         vkCmdSetDepthTestEnable(cb, s.ds[0]);
@@ -301,7 +308,8 @@ void set_dynamic(Enc &e) {
     if (d & D_POLY) {
         vkCmdSetCullMode(cb, (VkCullModeFlags)(s.poly[0] & 3));
         vkCmdSetFrontFace(cb, s.poly[1] ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
-        vkCmdSetPolygonModeEXT(cb, s.poly[2] == 0 ? VK_POLYGON_MODE_POINT : s.poly[2] == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
+        if (!(v->statics & PS_POLYGON))
+            vkCmdSetPolygonModeEXT(cb, s.poly[2] == 0 ? VK_POLYGON_MODE_POINT : s.poly[2] == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
         uint32_t bit = s.poly[2] == 0 ? 1 : s.poly[2] == 1 ? 2 : 4;
         vkCmdSetDepthBiasEnable(cb, (s.poly[3] & bit) ? VK_TRUE : VK_FALSE);
         vkCmdSetDepthBias(cb, s.poly_offset[1], s.poly_offset[2], s.poly_offset[0]);
@@ -309,17 +317,18 @@ void set_dynamic(Enc &e) {
     }
     if (d & D_MISC) {
         vkCmdSetRasterizerDiscardEnable(cb, s.flags[CG_FLAG_RASTER_DISCARD] ? VK_TRUE : VK_FALSE);
-        vkCmdSetDepthClampEnableEXT(cb, s.flags[CG_FLAG_DEPTH_CLAMP] ? VK_TRUE : VK_FALSE);
+        if (!(v->statics & PS_DEPTH_CLAMP)) vkCmdSetDepthClampEnableEXT(cb, s.flags[CG_FLAG_DEPTH_CLAMP] ? VK_TRUE : VK_FALSE);
         uint32_t samples = e.pass && e.pass->ncolor && e.pass->has_color[0] && e.pass->color[0].img.samples > 1
                                ? e.pass->color[0].img.samples
                                : e.pass && e.pass->has_depth && e.pass->depth.img.samples > 1 ? e.pass->depth.img.samples : 1;
-        vkCmdSetRasterizationSamplesEXT(cb, (VkSampleCountFlagBits)samples);
-        VkSampleMask mask = 0xffffffffu;
-        vkCmdSetSampleMaskEXT(cb, (VkSampleCountFlagBits)samples, &mask);
-        vkCmdSetAlphaToCoverageEnableEXT(cb, s.ms[2] ? VK_TRUE : VK_FALSE);
+        if (!(v->statics & PS_SAMPLES)) {
+            vkCmdSetRasterizationSamplesEXT(cb, (VkSampleCountFlagBits)samples);
+            VkSampleMask mask = 0xffffffffu;
+            vkCmdSetSampleMaskEXT(cb, (VkSampleCountFlagBits)samples, &mask);
+        }
+        if (!(v->statics & PS_A2C)) vkCmdSetAlphaToCoverageEnableEXT(cb, s.ms[2] ? VK_TRUE : VK_FALSE);
     }
     if (d & D_TOPOLOGY) vkCmdSetPrimitiveRestartEnable(cb, s.restart ? VK_TRUE : VK_FALSE);
-    (void)v;
     e.dirty &= ~(uint32_t)(D_VIEWPORT | D_SCISSOR | D_BLEND | D_MASK | D_DS | D_STENCIL | D_POLY | D_MISC | D_TOPOLOGY);
 }
 
@@ -356,7 +365,7 @@ int set_vertex(Enc &e, const Program *p) {
             }
             vkCmdBindVertexBuffers2(e.cb, i, 1, &b, &off, &size, nullptr);
         }
-    vkCmdSetVertexInputEXT(e.cb, nb, bd, na, at);
+    if (!(e.v->statics & PS_VERTEX)) vkCmdSetVertexInputEXT(e.cb, nb, bd, na, at);   // (else in the pipeline)
     return 1;
 }
 
@@ -433,11 +442,15 @@ int bind_program(Enc &e, Program **out) {
         return 0;
     }
     VkProg *vp = (VkProg *)p->be;
-    if (!vp || !vp->sh[CG_STAGE_VS]) {
+    if (!vp || (!vp->sh[CG_STAGE_VS] && !vp->mod[CG_STAGE_VS])) {
         if (told++ < 4) vk_log(e.v, "core: draw skipped: program %u has no vertex stage object", e.s.program);
         return 0;
     }
-    if (e.bound_program != e.s.program) {
+    if (e.bound_program != e.s.program && e.v->pipe_mode) {   // (the pipeline is bound at the draw, by its key)
+        e.bound_program = e.s.program;
+        for (uint32_t &g : e.pushed_gen) g = 0;
+        e.dirty |= D_VERTEX;
+    } else if (e.bound_program != e.s.program) {
         // only the stages the device has enabled may be named (tessellation is not enabled)
         VkShaderStageFlagBits st[3] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_GEOMETRY_BIT};
         VkShaderEXT sh[3] = {vp->sh[CG_STAGE_VS], vp->sh[CG_STAGE_FS], vp->sh[CG_STAGE_GS]};
@@ -465,6 +478,40 @@ void draw(Enc &e, const CgRecHdr *h) {
         e.unsupported++;
         e.b->draws_skipped++;
         return;
+    }
+    if (e.v->pipe_mode) {   // the pipeline of this program and the state the device cannot set dynamically
+        PipeDesc d;
+        memset(&d, 0, sizeof d);
+        const State &s = e.s;
+        d.program = s.program, d.topo_class = (uint8_t)topo_class(prim), d.polygon = (uint8_t)s.poly[2];
+        const Pass &ps = *e.pass;
+        d.ncolor = (uint8_t)ps.ncolor;
+        uint32_t samples = 1;
+        for (uint32_t i = 0; i < ps.ncolor; i++)
+            if (ps.has_color[i]) {
+                d.color_fmt[i] = ps.color[i].view.format ? ps.color[i].view.format : ps.color[i].img.format;
+                if (ps.color[i].img.samples > 1) samples = ps.color[i].img.samples;
+            }
+        if (ps.has_depth) {
+            d.depth_fmt = ps.depth.view.format ? ps.depth.view.format : ps.depth.img.format;
+            if (ps.depth.img.samples > 1) samples = ps.depth.img.samples;
+        }
+        d.samples = (uint8_t)samples;
+        for (int i = 0; i < CG_MAX_VERTEX; i++)
+            if (s.va[i].format) d.attr_mask |= 1u << i, d.attr[i] = s.va[i];
+        memcpy(d.stride, s.stride, sizeof d.stride), memcpy(d.divisor, s.divisor, sizeof d.divisor);
+        d.blend_en = s.blend_en;
+        for (int i = 0; i < CG_MAX_COLOR; i++) memcpy(d.blend[i], s.blend[i] + 1, sizeof d.blend[i]);
+        d.chmask = s.chmask, d.a2c = (uint8_t)(s.ms[2] != 0), d.depth_clamp = (uint8_t)(s.flags[CG_FLAG_DEPTH_CLAMP] != 0);
+        pipe_normalize(&d, e.v->statics, p->sum.st[CG_STAGE_VS].inputs);
+        uint64_t t0 = plat_now_ns();
+        VkPipeline pl = vk_pipe_for(e.v, d, e.b->sync);
+        e.b->pipeline_wait_ns += plat_now_ns() - t0;
+        if (!pl) {   // being built (or failed): the draw waits for a later frame
+            e.b->draws_skipped++, e.b->pipeline_waits++;
+            return;
+        }
+        if (pl != e.bound_pipe) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl), e.bound_pipe = pl;
     }
     if (prim != e.s.prim) vkCmdSetPrimitiveTopology(e.cb, topo), e.s.prim = prim;
     set_dynamic(e);
@@ -848,6 +895,8 @@ void vk_execute(Vk *v, Batch &b) {
         vkCmdWriteTimestamp2(f.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f.qp, 0);
     }
     v->batch = &b;
+    v->progs_ref = b.progs;
+    if (v->pipe_mode && !v->pipes) vk_pipe_init(v);
     v->cur_cb = f.cb, v->cur_pool = f.pool, v->cur_in_pass = 0, v->batch_start = v->staging_head;
     Enc e;
     e.v = v, e.b = &b, e.cb = f.cb;
@@ -978,5 +1027,116 @@ void vk_execute(Vk *v, Batch &b) {
     }
     v->batch = nullptr;
 }
+
+// ---- the pipeline path (pipeline.h): Vulkan graphics pipelines from a PipeDesc, on the build thread
+
+static void *pipe_build(void *self, const PipeDesc &d) {
+    Vk *v = (Vk *)self;
+    Program *p = v->progs_ref ? programs_get(v->progs_ref, d.program) : nullptr;
+    VkProg *vp = p ? (VkProg *)p->be : nullptr;
+    if (!vp || !vp->mod[CG_STAGE_VS]) return nullptr;
+    VkPipelineShaderStageCreateInfo st[3];
+    uint32_t nst = 0;
+    for (int s : {CG_STAGE_VS, CG_STAGE_GS, CG_STAGE_FS})
+        if (vp->mod[s]) st[nst++] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, vp->bits[s], vp->mod[s], "main", nullptr};
+    // vertex input: the key's, or none when it is dynamic
+    VkVertexInputAttributeDescription at[CG_MAX_VERTEX];
+    VkVertexInputBindingDescription bd[CG_MAX_VERTEX];
+    uint32_t na = 0, nb = 0, streams = 0;
+    for (uint32_t i = 0; i < CG_MAX_VERTEX; i++)
+        if (d.attr_mask >> i & 1) {
+            at[na++] = {i, d.attr[i].stream, vk_vertex_format(d.attr[i].format), d.attr[i].offset};
+            streams |= 1u << d.attr[i].stream;
+        }
+    for (uint32_t i = 0; i < CG_MAX_VERTEX; i++)
+        if (streams >> i & 1)
+            bd[nb++] = {i, d.stride[i], d.divisor[i] ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
+    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, nb, bd, na, at};
+    static const VkPrimitiveTopology rep_topo[4] = {VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+                                                    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST};
+    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, rep_topo[d.topo_class & 3], VK_FALSE};
+    VkPipelineTessellationStateCreateInfo ts = {VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, nullptr, 0, 3};
+    VkPipelineViewportStateCreateInfo vps = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = d.polygon == 0 && (v->statics & PS_POLYGON) ? VK_POLYGON_MODE_POINT
+                     : d.polygon == 1 && (v->statics & PS_POLYGON) ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+    rs.depthClampEnable = d.depth_clamp ? VK_TRUE : VK_FALSE, rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = (VkSampleCountFlagBits)(d.samples ? d.samples : 1), ms.alphaToCoverageEnable = d.a2c;
+    VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendAttachmentState cba[CG_MAX_COLOR];
+    VkFormat cf[CG_MAX_COLOR];
+    for (uint32_t i = 0; i < CG_MAX_COLOR; i++) {
+        const uint32_t *b = d.blend[i];
+        cba[i] = {(VkBool32)(d.blend_en >> i & 1), blend_factor(b[0]), blend_factor(b[1]), blend_op(b[4]), blend_factor(b[2]),
+                  blend_factor(b[3]), blend_op(b[5]), (v->statics & PS_WRITE_MASK) ? (VkColorComponentFlags)(d.chmask >> (4 * i) & 0xf) : 0xfu};
+        cf[i] = d.color_fmt[i] ? vk_format(d.color_fmt[i]) : VK_FORMAT_UNDEFINED;
+    }
+    VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE,
+                                              VK_LOGIC_OP_COPY, d.ncolor, cba, {0, 0, 0, 0}};
+    VkDynamicState dyn[48];
+    uint32_t nd = 0;
+    for (VkDynamicState x : {VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT, VK_DYNAMIC_STATE_LINE_WIDTH,
+                             VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+                             VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_CULL_MODE,
+                             VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
+                             VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+                             VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
+                             VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE,
+                             VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE})
+        dyn[nd++] = x;
+    if (!(v->statics & PS_VERTEX)) dyn[nd++] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
+    if (!(v->statics & PS_BLEND)) dyn[nd++] = VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT, dyn[nd++] = VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT;
+    if (!(v->statics & PS_WRITE_MASK)) dyn[nd++] = VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT;
+    if (!(v->statics & PS_POLYGON)) dyn[nd++] = VK_DYNAMIC_STATE_POLYGON_MODE_EXT;
+    if (!(v->statics & PS_SAMPLES)) dyn[nd++] = VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT, dyn[nd++] = VK_DYNAMIC_STATE_SAMPLE_MASK_EXT;
+    if (!(v->statics & PS_A2C)) dyn[nd++] = VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT;
+    if (!(v->statics & PS_DEPTH_CLAMP)) dyn[nd++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
+    VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, nd, dyn};
+    VkFormat dfmt = d.depth_fmt ? vk_format(d.depth_fmt) : VK_FORMAT_UNDEFINED;
+    VkImageAspectFlags da = d.depth_fmt ? vk_aspects(d.depth_fmt) : 0;
+    VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, d.ncolor, cf,
+                                        (da & VK_IMAGE_ASPECT_DEPTH_BIT) ? dfmt : VK_FORMAT_UNDEFINED,
+                                        (da & VK_IMAGE_ASPECT_STENCIL_BIT) ? dfmt : VK_FORMAT_UNDEFINED};
+    VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri, 0, nst, st,
+                                       (v->statics & PS_VERTEX) ? &vi : nullptr, &ia, d.topo_class == 3 ? &ts : nullptr, &vps, &rs,
+                                       &ms, &ds, &cb, &dy, vp->layout, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1};
+    VkPipeline out = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(v->dev, v->pcache, 1, &gi, nullptr, &out)) return nullptr;
+    return (void *)out;
+}
+static void pipe_destroy(void *self, void *p) { vkDestroyPipeline(((Vk *)self)->dev, (VkPipeline)p, nullptr); }
+static size_t pipe_cache_save(void *self, void *out, size_t max) {
+    Vk *v = (Vk *)self;
+    size_t n = max;
+    if (!v->pcache || vkGetPipelineCacheData(v->dev, v->pcache, &n, out) != VK_SUCCESS) return 0;
+    return n;
+}
+static Vk *pipe_log_v;
+static void pipe_log(const char *line) { vk_log(pipe_log_v, "%s", line); }
+
+int vk_pipe_init(Vk *v) {
+    if (!v->pipe_mode || v->pipes) return 1;
+    pipe_log_v = v;
+    PipeBackend be = {v, pipe_build, pipe_destroy, pipe_cache_save};
+    v->pipes = pipelines_new(be, v->cfg->cache_dir, v->device_id, pipe_log);
+    size_t n = 0;
+    const void *data = pipelines_cache_data(v->pipes, &n);
+    VkPipelineCacheCreateInfo pc = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, nullptr, 0, n, data};
+    if (vkCreatePipelineCache(v->dev, &pc, nullptr, &v->pcache)) {   // (data of another driver: start empty)
+        pc.initialDataSize = 0, pc.pInitialData = nullptr;
+        vkCreatePipelineCache(v->dev, &pc, nullptr, &v->pcache);
+    }
+    return 1;
+}
+
+void vk_pipe_free(Vk *v) {
+    if (v->pipes) pipelines_free(v->pipes);
+    v->pipes = nullptr;
+    if (v->pcache) vkDestroyPipelineCache(v->dev, v->pcache, nullptr);
+    v->pcache = VK_NULL_HANDLE;
+}
+
+VkPipeline vk_pipe_for(Vk *v, const PipeDesc &d, int sync) { return (VkPipeline)pipelines_get(v->pipes, d, sync); }
 
 }   // namespace cg

@@ -236,6 +236,9 @@ typedef struct CgCoreConfig {
     // the rest RGBA8), 1 RGBA8 always, 3 or 7 the policy with BC3 or BC7; astc_all: every 2D texture re-encoded, not
     // only the large ones; no_astc_cache: no disk cache of the transcoded levels (<cache_dir>/astc)
     int astc, astc_all, no_astc_cache;
+    // Pipelines instead of shader objects (gfx/core/pipeline.h): taken when the device has no VK_EXT_shader_object
+    // (KosmicKrisp, MoltenVK); 1 takes them where it has them too (the A/B)
+    int pipelines;
     int log_every;            // frames between the periodic counter lines (0: 60)
     // A frame dump: every pass of frame dump_frame (1 the first) leaves its colour attachments as
     // <dump_dir>/f<frame>-b<batch>-p<pass>-c<slot>.rgba (u32 width, u32 height, RGBA8 rows: 8-bit formats only)
@@ -305,6 +308,8 @@ typedef struct CgCoreFrameStats {
     uint64_t astc_bc_uploads, astc_cache_hits, astc_cache_misses;   // of those: re-encoded as BC; levels the disk cache
                                                    // held (not transcoded); levels transcoded and written to it
     uint64_t astc_upload_ns;                       // CPU time recording ASTC uploads (hashing, cache reads, commands)
+    uint64_t pipeline_waits, pipeline_wait_ns;     // the pipeline path: draws skipped for a pipeline being built; time
+                                                   // the drawing thread spent getting pipelines (building them, sync)
 } CgCoreFrameStats;
 // The counters of the last whole frame (between the last two presents), and the totals since creation
 void cg_core_stats(CgCore *c, CgCoreFrameStats *last, CgCoreFrameStats *total);

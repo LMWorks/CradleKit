@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "core_int.h"
+#include "pipeline.h"
 #include "platform.h"
 #include "program.h"
 
@@ -53,7 +54,9 @@ namespace cg {
     X(vkCmdPushDescriptorSetKHR) X(vkCmdPushConstants)                                                                 \
     X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR) X(vkAcquireNextImageKHR)               \
     X(vkQueuePresentKHR) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences)                       \
-    X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkGetQueryPoolResults) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp2)
+    X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkGetQueryPoolResults) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp2) \
+    X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateGraphicsPipelines) X(vkDestroyPipeline)                \
+    X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) X(vkCmdBindPipeline)
 
 #define CG_VK_DECL(n) extern PFN_##n n;
 CG_VK_GLOBAL(CG_VK_DECL) CG_VK_INSTANCE(CG_VK_DECL) CG_VK_DEVICE(CG_VK_DECL)
@@ -98,6 +101,7 @@ struct Img {
 // A built program (vk_prog.cpp)
 struct VkProg {
     VkShaderEXT sh[CG_STAGES] = {};
+    VkShaderModule mod[CG_STAGES] = {};   // the pipeline path's (pipeline.h): the stages as modules
     VkShaderStageFlagBits bits[CG_STAGES] = {};
     VkDescriptorSetLayout set[CG_STAGES] = {};
     int set_of[CG_STAGES];   // 0 for a stage the program has (every stage is in set 0), -1 none
@@ -133,6 +137,14 @@ struct Vk {
     VkPhysicalDeviceMemoryProperties mp;
     char name[256];
     int has_uint8_index = 0, has_geometry = 0;
+    // The pipeline path (pipeline.h, vk_pipe.cpp): no shader objects, or CgCoreConfig.pipelines. statics: the PS_* the
+    // device cannot set dynamically (they are in the key)
+    int pipe_mode = 0, has_portability = 0;
+    uint32_t statics = 0;
+    Pipelines *pipes = nullptr;
+    Programs *progs_ref = nullptr;      // the core's programs (the pipeline builds look their modules up)
+    VkPipelineCache pcache = VK_NULL_HANDLE;
+    char device_id[96] = "";
     VkSemaphore timeline = VK_NULL_HANDLE;
     uint64_t submitted = 0;
     PlatMutex qlock;             // the queue: submits, presents and the build thread's c1 uploads
@@ -195,6 +207,10 @@ struct Vk {
 int vk_dev_init(Vk *v, const char **why);
 void vk_dev_destroy(Vk *v);
 void vk_log(Vk *v, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+// The pipeline path (vk_pipe.cpp)
+int vk_pipe_init(Vk *v);
+void vk_pipe_free(Vk *v);
+VkPipeline vk_pipe_for(Vk *v, const PipeDesc &d, int sync);
 void vk_img_transcoder_destroy(Vk *v);
 void vk_img_astc_poll(Vk *v, int wait);   // the transcoded levels the GPU finished into the disk cache
 PFN_vkGetInstanceProcAddr vk_gipa(void);   // the loader's, for the libraries handed this device (gfx/post)

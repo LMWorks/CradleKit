@@ -5,9 +5,11 @@
 // any other value, or none, takes this one.
 // Settings (cfg.h, no prefix): CORE_DEVICE=vulkan|none (none: the core forms and counts the passes without a GPU: the
 // offline pass tool over a capture), CORE_SYNC=1 (programs are built when first drawn instead of skipping the draw;
-// a replay's default), CORE_TARGET_MERGE=0, CORE_HOIST=0, CORE_CLEAR_LOAD=0, CORE_VERSION=0, CORE_NARROW_BARRIERS=0, CORE_ASTC=rgba8|bc3|bc7, CORE_ASTC_ALL=1, CORE_ASTC_CACHE=0, CORE_CACHE_DIR=<dir> (the pass builder's rules off, for the
-// A/B), CORE_LOG_EVERY=<frames> (the core's counter line), CORE_DUMP_FRAME=<n> and CORE_DUMP_DIR=<dir> (the
-// passes of frame n as images, cradlegfx/core.h).
+// a replay's default), CORE_TARGET_MERGE=0, CORE_HOIST=0, CORE_CLEAR_LOAD=0, CORE_VERSION=0, CORE_NARROW_BARRIERS=0 (the
+// pass builder's rules off, for the A/B), CORE_ASTC=rgba8|bc3|bc7, CORE_ASTC_ALL=1, CORE_ASTC_CACHE=0,
+// CORE_CACHE_DIR=<dir>, CORE_PIPELINES=1 (pipelines where the device has shader objects, for the A/B),
+// CORE_LOG_EVERY=<frames> (the core's counter line), CORE_DUMP_FRAME=<n> and CORE_DUMP_DIR=<dir> (the passes of frame
+// n as images, cradlegfx/core.h).
 // The CPU-visible side effects of a batch (gfx_fx.c): the guest-memory copies of its uniform updates, buffer copies
 // and fills (which also run on the GPU in command order), its events and its counter reports happen once the GPU has
 // done the batch: a completion thread waits for each batch's fence, and a guest that waits for a fence or asks whether
@@ -76,6 +78,7 @@ static CgCore *core_get(void) {
         cc.astc = !astc ? 0 : !strcmp(astc, "rgba8") ? 1 : !strcmp(astc, "bc7") ? 7 : !strcmp(astc, "bc3") ? 3 : 0;
         cc.astc_all = cfg_get("CORE_ASTC_ALL") && !strcmp(cfg_get("CORE_ASTC_ALL"), "1");
         cc.no_astc_cache = setting_off("CORE_ASTC_CACHE");
+        cc.pipelines = cfg_get("CORE_PIPELINES") && !strcmp(cfg_get("CORE_PIPELINES"), "1");
         cc.cache_dir = cfg_get("CORE_CACHE_DIR") ? cfg_get("CORE_CACHE_DIR") : "cache";
         cc.log_every = every ? atoi(every) : 0;
         const char *df = cfg_get("CORE_DUMP_FRAME");

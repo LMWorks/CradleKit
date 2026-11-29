@@ -2,8 +2,8 @@
 // The graphics core's Vulkan back end without a game and without shaders: clears as load actions read back, buffer
 // updates, copies and fills in command order, and versions (gfx/core/pass.cpp) on the GPU: the scratch pool, the copies
 // that make and write back versions, and the real bytes after the pass, the same with versions on and off.
-// Runs on any Vulkan 1.3 device with VK_EXT_shader_object and VK_KHR_push_descriptor (on the Mac: lavapipe with
-// VK_DRIVER_FILES=/opt/homebrew/share/vulkan/icd.d/lvp_icd.aarch64.json); without one it skips.
+// Runs on any Vulkan 1.3 device with VK_KHR_push_descriptor (on the Mac: lavapipe with
+// VK_DRIVER_FILES=/opt/homebrew/share/vulkan/icd.d/lvp_icd.aarch64.json, KosmicKrisp or MoltenVK); without one it skips.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

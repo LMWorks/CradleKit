@@ -16,6 +16,7 @@ data in `CgCoreConfig`. A core can be destroyed and made again in the same proce
 | `blocklinear.cpp` | The Tegra block-linear layout (levels, GOB order, swizzle both ways, CPU texel access), the byte-range set, the bindless table |
 | `format.cpp` | What the core needs of an NVN format (block size, bytes, kind) |
 | `program.cpp`, `program.h` | Programs: stage copies, background translation through `gfx/shader`, the back end's build, the pipeline key |
+| `pipeline.cpp`, `pipeline.h` | Pipelines for devices without fully dynamic state: the key, the build thread, the disk cache, the fault table (backend-neutral) |
 | `core_int.h` | The internal interface, and the back-end boundary (`Backend`, one call per batch) |
 | `vk/` | The Vulkan back end: `vk_dev.cpp` (loader, instance, device, swapchain, present), `vk_mem.cpp` (pool copies, staging ring), `vk_img.cpp` (images, views, samplers, readback, write-back), `vk_prog.cpp` (shader objects), `vk_exec.cpp` (the schedule into a command buffer), `vk_format.cpp`, `vk_core.cpp` (its `Backend`) |
 
@@ -132,15 +133,36 @@ memory, where those numbers turn around.
 ## Programs and pipelines
 
 `cg_core_program` copies the stages; a build thread translates them (`gfx/shader`, depth mode from
-`cg_core_depth_mode`) and lets the back end build its object. The pipeline key is the stages' keys and nothing else:
-the Vulkan back end uses shader objects (`VK_EXT_shader_object`) with every state dynamic, so no attachment format,
-vertex layout or blend state enters it. A draw whose program is not ready is skipped and counted; `sync_pipelines`
-builds on the submitting thread instead (replays, shots).
+`cg_core_depth_mode`) and lets the back end build its object. Where the device has shader objects
+(`VK_EXT_shader_object`) with every state dynamic, that object is the whole pipeline: its key is the stages' keys and
+nothing else. A draw whose program is not ready is skipped and counted; `sync_pipelines` builds on the submitting
+thread instead (replays, shots).
+
+Devices without shader objects (KosmicKrisp and MoltenVK on the Mac; Metal later) take pipelines (`pipeline.h`,
+plan 2.5 and 2.9), and so does any device with `CgCoreConfig.pipelines` (hos `CORE_PIPELINES=1`, the A/B):
+
+- The key (`PipeDesc`) is the program, the topology class, the attachment formats and only the state the device
+  cannot set dynamically (`PS_*`, from its extended dynamic state 3 and dynamic vertex input features): the vertex
+  layout, blend, write masks, polygon mode, sample count, alpha to coverage, depth clamp. `pipe_normalize` clears what
+  the device sets dynamically and what no live attachment or vertex input uses, so equivalent draws hash the same.
+- One thread builds them in the order asked; the drawing thread only looks up and skips the draw (counted:
+  `pipeline_waits`, `pipeline_wait_ns`) while its pipeline is being built, or with `sync_pipelines` builds it itself.
+- The driver's pipeline cache is kept in `<cache_dir>/pipelines-<device>.bin` (vendor, device, driver version and the
+  cache UUID in the name), written within 10 s of new builds and at the end, read at the start.
+- The fault table: each build writes its key to `pipeline-building-<device>.txt` first and removes it after; a file
+  left at the start names a build that took the process down, which goes into `pipeline-faults-<device>.txt` and is
+  never built again on that driver (the draws skip).
+- The log line `core: pipelines (...)` counts the built, failed, faulted and waited-for ones and the build times.
+- Not done: the stand-in pipeline per shader pair that would draw without a vertex layout while the real one builds
+  (it needs a vertex-pulling variant of the vertex stage from the translator); until then those draws skip.
+- `gfx/tests/t_core_pipe.cpp` checks the policy without a GPU: normalisation, the asynchronous and synchronous
+  builds, the cache blob, the fault table.
 
 ## The Vulkan back end
 
-Vulkan 1.3 (dynamic rendering, synchronization2, a timeline semaphore for fences) with `VK_EXT_shader_object` and
-`VK_KHR_push_descriptor`; a device without them is refused. One batch is one command buffer, encoded on the
+Vulkan 1.3 (dynamic rendering, synchronization2, a timeline semaphore for fences) with `VK_KHR_push_descriptor`; a
+device without it is refused. `VK_EXT_shader_object` where the device has it, pipelines otherwise (above); portability
+devices (MoltenVK, KosmicKrisp) are enumerated. One batch is one command buffer, encoded on the
 submitting thread:
 
 - Every image stays in `GENERAL` layout (on the devices measured so far no layout costs less). Passes are ordered by
@@ -223,5 +245,5 @@ extents (before index bounds) cost more than the splits they removed: 4.4 ms of 
 Compute hoisting and dispatches, feedback snapshots, write-back on `MemoryPoolInvalidateMappedRange`, the
 shadow and import memory modes, ASTC kept compressed (BC re-encode), depth and stencil uploads, storage buffers and images, texture
 arrays, quads and line loops, the fixed-function alpha test, finer barriers and layouts, parallel replay, the
-submission scheduler, pipeline caches on disk, the Metal back end. A hoisted (not versioned) index write keeps no copy
+submission scheduler, the stand-in pipelines, the Metal back end. A hoisted (not versioned) index write keeps no copy
 of its bytes, so the first sprite of a pass reads its whole vertex binding.

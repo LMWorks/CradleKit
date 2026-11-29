@@ -363,3 +363,25 @@ void *plat_lib_open(const char *name) {
 }
 
 void *plat_lib_sym(void *lib, const char *name) { return lib ? (void *)GetProcAddress((HMODULE)lib, name) : NULL; }
+
+// ---- clipboard: the default when the application registered no hook (common.c plat_clipboard_set). CF_UNICODETEXT
+// from UTF-8; a clipboard opened without a window gets no owner and SetClipboardData may then fail, so a message-only
+// window of the calling thread owns it for the call (as DKB Recomp's gfx_window_win.c did).
+int ck_win32_clipboard_set(const char *utf8) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
+    if (n <= 0) return 0;
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)n * sizeof(wchar_t));
+    if (!mem) return 0;
+    wchar_t *w = GlobalLock(mem);
+    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w, n);
+    GlobalUnlock(mem);
+    HWND owner = CreateWindowExW(0, L"STATIC", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    int ok = 0;
+    if (OpenClipboard(owner)) {
+        ok = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, mem) != NULL;
+        CloseClipboard();
+    }
+    if (owner) DestroyWindow(owner);
+    if (!ok) GlobalFree(mem);   // after a successful SetClipboardData the system owns it
+    return ok;
+}

@@ -818,8 +818,9 @@ int plat_stderr_path(char *out, size_t cap);
 
 // ---- desktop: the in-game menu's "Copy system info" and "Open log folder"
 // Replaces the clipboard's text; 1 on success. It goes to the function given to plat_clipboard_hook (common.c), so the
-// library needs no window system of its own: the application passes its toolkit's call (SDL_SetClipboardText). 0
-// while no hook is set.
+// library needs no window system of its own: the I/O library's window registers SDL's when it starts SDL video, and an
+// application with another toolkit passes that toolkit's call. With no hook: Windows uses its native clipboard
+// (win32_sys.c), the other systems return 0.
 int plat_clipboard_set(const char *utf8);
 void plat_clipboard_hook(int (*set)(const char *utf8));   // NULL: none
 int plat_open_folder(const char *path);                   // shows the folder in the file manager; 1 on success

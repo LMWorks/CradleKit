@@ -145,16 +145,26 @@ int plat_file_atomic_cleanup(const char *path) {
     return s.n;
 }
 
-// ---- clipboard: the application's toolkit does the work (platform.h plat_clipboard_hook), so no backend links a
-// window system for it.
+// ---- clipboard: the application's toolkit does the work (platform.h plat_clipboard_hook: the I/O library's window
+// registers SDL's when it opens), so no backend links a window system for it. Windows has a default of its own
+// (win32_sys.c), which needs no window: a tool without one copies too.
 
 static int (*clip_set)(const char *utf8);
 
 void plat_clipboard_hook(int (*set)(const char *utf8)) { __atomic_store_n(&clip_set, set, __ATOMIC_RELEASE); }
 
+#ifdef _WIN32
+int ck_win32_clipboard_set(const char *utf8);   // win32_sys.c
+#endif
+
 int plat_clipboard_set(const char *utf8) {
     int (*set)(const char *) = __atomic_load_n(&clip_set, __ATOMIC_ACQUIRE);
-    return set ? set(utf8) != 0 : 0;
+    if (set) return set(utf8) != 0;
+#ifdef _WIN32
+    return ck_win32_clipboard_set(utf8);
+#else
+    return 0;
+#endif
 }
 
 // ---- operations in flight (platform.h plat_op_begin)

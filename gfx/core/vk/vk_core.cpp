@@ -1,11 +1,87 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The Vulkan back end of the core: not yet.
-#include "core_int.h"
+// The Vulkan back end of the core: its Backend (core_int.h), one call per batch. The files: vk_dev.cpp (loader,
+// instance, device, swapchain, present), vk_mem.cpp (pool copies, staging ring, uploads), vk_img.cpp (images, views,
+// samplers, readback), vk_prog.cpp (shader objects), vk_exec.cpp (the schedule into a command buffer),
+// vk_format.cpp (formats).
+#include "vk_int.h"
 
 namespace cg {
-Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why) {
-    (void)cfg, (void)host;
-    if (why) *why = "the Vulkan back end is not built yet";
-    return nullptr;
+
+static Vk *V(void *s) { return (Vk *)s; }
+
+static void be_execute(void *self, Batch &b) { vk_execute(V(self), b); }
+static uint64_t be_fence_done(void *self) {
+    uint64_t v = 0;
+    vkGetSemaphoreCounterValue(V(self)->dev, V(self)->timeline, &v);
+    return v;
 }
+static int be_fence_wait(void *self, uint64_t value, uint64_t timeout_ns) {
+    VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &V(self)->timeline, &value};
+    return vkWaitSemaphores(V(self)->dev, &wi, timeout_ns) == VK_SUCCESS;
+}
+static void be_present(void *self, const CgImage *img, const int crop[4]) {
+    Vk *v = V(self);
+    auto it = v->imgs.find(cg_image_key(img));
+    if (it == v->imgs.end()) return;   // never drawn: nothing to show
+    v->last_present = *img, v->has_present = 1;
+    vk_present(v, it->second, crop);
+}
+static int be_read_image(void *self, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
+                         uint64_t row, uint64_t bytes) {
+    return vk_img_read(V(self), img, view, r, dst, row, bytes);
+}
+static void be_pool_add(void *self, uint64_t addr, uint64_t size, int cpu) { vk_mem_pool_add(V(self), addr, size, cpu); }
+static void be_pool_remove(void *self, uint64_t addr) { vk_mem_pool_remove(V(self), addr); }
+static void be_written(void *self, uint64_t addr, uint64_t size) { V(self)->host_written.push_back(CgRange{addr, size}); }
+static void be_write_back(void *self, uint64_t addr, uint64_t size) { vk_img_write_back(V(self), addr, size); }
+static void be_destroy(void *self) {
+    Vk *v = V(self);
+    if (v->dev) {
+        vkDeviceWaitIdle(v->dev);
+        vk_img_destroy_all(v);
+        vk_exec_free(v);
+        for (PoolBuf &p : v->pools) vkDestroyBuffer(v->dev, p.buf, nullptr), vkFreeMemory(v->dev, p.a.mem, nullptr);
+        v->pools.clear();
+        vk_dev_destroy(v);
+    }
+    delete v->owner;
+    delete v;
+}
+static const char *be_name(void *self) { return V(self)->name; }
+static int be_vulkan(void *self, CgCoreVulkan *o) {
+    Vk *v = V(self);
+    o->instance = v->inst, o->physical_device = v->pd, o->device = v->dev;
+    o->get_instance_proc_addr = (void *)plat_lib_sym(v->lib, "vkGetInstanceProcAddr");
+    o->graphics_queue = v->q, o->graphics_family = v->qfam;
+    o->video_queue = v->vq, o->video_family = v->vfam;
+    o->api_version = v->props.apiVersion;
+    return 1;
+}
+static void be_queue_lock(void *self, int lock) {
+    if (lock) plat_mutex_lock(&V(self)->qlock);
+    else plat_mutex_unlock(&V(self)->qlock);
+}
+
+Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why) {
+    Vk *v = new Vk;
+    v->cfg = cfg;
+    if (host) v->host = *host;
+    else memset(&v->host, 0, sizeof v->host);
+    if (!vk_dev_init(v, why)) {
+        vk_dev_destroy(v);
+        delete v;
+        return nullptr;
+    }
+    Backend *b = new Backend;
+    memset(b, 0, sizeof *b);
+    b->name = "vulkan", b->self = v;
+    b->execute = be_execute, b->fence_done = be_fence_done, b->fence_wait = be_fence_wait, b->present = be_present;
+    b->read_image = be_read_image, b->pool_add = be_pool_add, b->pool_remove = be_pool_remove, b->written = be_written;
+    b->write_back = be_write_back;
+    b->destroy = be_destroy, b->device_name = be_name, b->program_build = vk_program_build;
+    b->program_release = vk_program_release, b->vulkan = be_vulkan, b->queue_lock = be_queue_lock;
+    v->owner = b;
+    return b;
+}
+
 }   // namespace cg

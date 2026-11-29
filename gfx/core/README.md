@@ -17,7 +17,7 @@ data in `CgCoreConfig`. A core can be destroyed and made again in the same proce
 | `format.cpp` | What the core needs of an NVN format (block size, bytes, kind) |
 | `program.cpp`, `program.h` | Programs: stage copies, background translation through `gfx/shader`, the back end's build, the pipeline key |
 | `core_int.h` | The internal interface, and the back-end boundary (`Backend`, one call per batch) |
-| `vk/` | The Vulkan back end (`vk_int.h` lists its files) |
+| `vk/` | The Vulkan back end: `vk_dev.cpp` (loader, instance, device, swapchain, present), `vk_mem.cpp` (pool copies, staging ring), `vk_img.cpp` (images, views, samplers, readback, write-back), `vk_prog.cpp` (shader objects), `vk_exec.cpp` (the schedule into a command buffer), `vk_format.cpp`, `vk_core.cpp` (its `Backend`) |
 
 ## Recording format
 
@@ -105,8 +105,43 @@ the Vulkan back end uses shader objects (`VK_EXT_shader_object`) with every stat
 vertex layout or blend state enters it. A draw whose program is not ready is skipped and counted; `sync_pipelines`
 builds on the submitting thread instead (replays, shots).
 
+## The Vulkan back end
+
+Vulkan 1.3 (dynamic rendering, synchronization2, a timeline semaphore for fences) with `VK_EXT_shader_object` and
+`VK_KHR_push_descriptor`; a device without them is refused. One batch is one command buffer, encoded on the
+submitting thread:
+
+- Every image stays in `GENERAL` layout; passes and transfers are ordered by one full memory barrier each (the plan's
+  starting point). Images are made on first use and get their texels from their storage, block-linear decoded on the
+  CPU; again when the CPU writes their pages (`cg_core_written`, or the write tracking for images the GPU never wrote).
+  `cg_core_write_back` puts GPU-written colour images back into their storage (a capture's start).
+- All state is dynamic; a draw sets only what changed since the last one. A program is one set of linked shader
+  objects. A pipeline layout may hold one push-descriptor set only, so every stage shares set 0, its bindings moved up
+  by the stages before it (a rewrite of the translation's Binding decorations); the set is pushed when any stage's
+  bindings changed (descriptor generations). Constant bank 1 is the program's own buffer, banks 3 and up the bound
+  uniform ranges in the pool copies, bank 0 zeros.
+- NVN's upper-left window origin keeps clip space's +y up with row 0 on top (as D3D and Metal), so viewports are
+  flipped then (`CG_FLAG_ORIGIN_UPPER_LEFT`, which the front end sends with every batch).
+- NVN state lasts across command buffers and submits (Unity sets its viewport once): the pass builder's and the
+  encoder's bound state carry over batches, and `hos/nvn/gfx_core.c` hands the last state to captures.
+- The staging ring is 256 MiB; a batch that needs more (the first one sends every pool whole) is submitted in parts.
+  Buffer-to-image copies whose source offset is not a multiple of the texel size go through it too.
+- The translator's host is set from the device (16-bit types, subgroup 32, storage alignment).
+
+Diagnosis: `CORE_DUMP_FRAME=<n>` with `CORE_DUMP_DIR` (hos) logs every draw of frame n with its state and bindings,
+the schedule, and leaves the colour attachments; `CG_VK_SNAP_DIR` adds each pass's first attachment as that pass left
+it; `CG_VK_DUMP_SPV=<dir>` keeps every stage's SPIR-V as the device gets it.
+
+Raging Loop, 2026-11-29 (rea-msi, RTX 4060 Laptop): the KEMCO and PQube publisher logos and the "Made with Unity"
+splash draw as nxnative's reference frames show them (live run, `--shot`). A capture recorded on this back end
+(300 frames from the second present, through the KEMCO logo) replays through it with pixel-identical pictures in all
+300 frames. An earlier capture, made before texture swizzles and buffer-to-image copies were right, differed in 14 of
+600 frames at the splash's transitions (a few presents behind); not seen since, not traced.
+
 ## Not done
 
-Uniform versioning (rule 2's remaining splits), compute hoisting, feedback snapshots, write-back of GPU results to
-guest memory, GPU-ordered events and counter reports (the front end does them at submit), the shadow and import
-memory modes, ASTC transcoding, parallel replay, the submission scheduler, pipeline caches on disk.
+Uniform versioning (rule 2's remaining splits), compute hoisting and dispatches, feedback snapshots, write-back on
+`MemoryPoolInvalidateMappedRange`, GPU-ordered events and counter reports (the front end does them at submit), the
+shadow and import memory modes, ASTC transcoding, depth and stencil uploads, storage buffers and images, texture
+arrays, quads and line loops, the fixed-function alpha test, finer barriers and layouts, parallel replay, the
+submission scheduler, pipeline caches on disk, a GPU test of the back end (lavapipe), the Metal back end.

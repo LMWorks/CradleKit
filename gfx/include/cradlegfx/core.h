@@ -153,7 +153,9 @@ typedef struct CgRecVstream { int32_t first, n; uint32_t stride[CG_MAX_VERTEX], 
 typedef struct CgRecStencil { int32_t face, which, value, pad_; } CgRecStencil;   // which: 0 value mask, 1 write mask, 2 reference
 typedef struct CgRecPolyOffset { float factor, units, clamp, pad_; } CgRecPolyOffset;
 typedef struct CgRecBlendColor { float rgba[4]; } CgRecBlendColor;
-enum { CG_FLAG_DEPTH_CLAMP, CG_FLAG_RASTER_DISCARD, CG_FLAG_RENDER_ENABLE, CG_FLAGS };
+// CG_FLAG_ORIGIN_UPPER_LEFT: NVN's window origin mode (DeviceSetWindowOriginMode): upper left keeps clip space's +y up
+// with row 0 at the top (as D3D and Metal), so a Vulkan back end flips its viewports; lower left (GL) does not
+enum { CG_FLAG_DEPTH_CLAMP, CG_FLAG_RASTER_DISCARD, CG_FLAG_RENDER_ENABLE, CG_FLAG_ORIGIN_UPPER_LEFT, CG_FLAGS };
 typedef struct CgRecFlag { int32_t flag, value; } CgRecFlag;
 typedef struct CgRecPrimRestart { int32_t enable; uint32_t index; } CgRecPrimRestart;
 typedef struct CgRange { uint64_t addr, size; } CgRange;
@@ -229,6 +231,10 @@ typedef struct CgCoreConfig {
     int no_hoist;             // rule 2: every non-draw operation ends the pass
     int no_clear_load;        // rule 4: clears are recorded in the pass instead of becoming its load action
     int log_every;            // frames between the periodic counter lines (0: 60)
+    // A frame dump: every pass of frame dump_frame (1 the first) leaves its colour attachments as
+    // <dump_dir>/f<frame>-b<batch>-p<pass>-c<slot>.rgba (u32 width, u32 height, RGBA8 rows: 8-bit formats only)
+    uint64_t dump_frame;
+    const char *dump_dir;
 } CgCoreConfig;
 
 typedef struct CgCore CgCore;
@@ -264,6 +270,11 @@ void cg_core_finish(CgCore *c);   // all submitted work done
 
 // Presents crop {x, y, w, h} of an image (a window texture) and ends the frame (the periodic log line counts frames)
 void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]);
+// The CPU is about to read [addr, addr + size) of a CPU-visible pool (NVN's MemoryPoolInvalidateMappedRange, a
+// capture's start): every image the GPU drew or copied into there is written back into its storage, waiting for the
+// GPU first. Colour images whose layout the core knows; others are left as they are.
+void cg_core_write_back(CgCore *c, uint64_t addr, uint64_t size);
+
 // Reads a region of an image (level 0 of the view's first layer, or the region's layers) back as tightly packed
 // texels of its format, rows of row_bytes, images of img_bytes; waits for the GPU. 0 when the core has no such image
 // (it was never drawn or uploaded) or no device: dst is then zeroed.

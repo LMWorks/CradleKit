@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The Vulkan back end of the core: what its files share. It makes buffers and images, shader objects from the
+// translations, encodes the schedule (dynamic rendering, dynamic state, push descriptors), submits, fences and presents.
+// Everything above the schedule is the core's (core_int.h).
+#pragma once
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+
+#include <unordered_map>
+#include <vector>
+
+#include "core_int.h"
+#include "platform.h"
+#include "program.h"
+
+namespace cg {
+
+// ---- the entry points, loaded at run time (vk_dev.cpp)
+#define CG_VK_GLOBAL(X) X(vkCreateInstance) X(vkEnumerateInstanceExtensionProperties)
+#define CG_VK_INSTANCE(X)                                                                                              \
+    X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties2)                               \
+    X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) \
+    X(vkGetPhysicalDeviceFeatures2) X(vkCreateDevice) X(vkGetDeviceProcAddr) X(vkEnumerateDeviceExtensionProperties)   \
+    X(vkGetPhysicalDeviceFormatProperties) X(vkDestroySurfaceKHR) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)         \
+    X(vkGetPhysicalDeviceSurfaceFormatsKHR) X(vkGetPhysicalDeviceSurfacePresentModesKHR)                              \
+    X(vkGetPhysicalDeviceSurfaceSupportKHR)
+#define CG_VK_DEVICE(X)                                                                                                \
+    X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkDeviceWaitIdle) X(vkQueueSubmit2) X(vkQueueWaitIdle)                    \
+    X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory)                        \
+    X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkBindImageMemory)                            \
+    X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) X(vkDestroySampler)                                  \
+    X(vkAllocateMemory) X(vkFreeMemory) X(vkMapMemory)                                                                 \
+    X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkResetCommandPool)                   \
+    X(vkBeginCommandBuffer) X(vkEndCommandBuffer)                                                                      \
+    X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkWaitSemaphores) X(vkGetSemaphoreCounterValue)                       \
+    X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout)                           \
+    X(vkDestroyPipelineLayout)                                                                                         \
+    X(vkCmdPipelineBarrier2) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer)                    \
+    X(vkCmdCopyImage) X(vkCmdBlitImage) X(vkCmdUpdateBuffer) X(vkCmdFillBuffer) X(vkCmdClearColorImage)                \
+    X(vkCmdClearDepthStencilImage) X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdClearAttachments)                \
+    X(vkCmdBindVertexBuffers2) X(vkCmdBindIndexBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdDrawIndexedIndirect)    \
+    X(vkCmdSetViewportWithCount) X(vkCmdSetScissorWithCount) X(vkCmdSetCullMode) X(vkCmdSetFrontFace)                  \
+    X(vkCmdSetPrimitiveTopology) X(vkCmdSetDepthTestEnable) X(vkCmdSetDepthWriteEnable) X(vkCmdSetDepthCompareOp)      \
+    X(vkCmdSetDepthBoundsTestEnable) X(vkCmdSetStencilTestEnable) X(vkCmdSetStencilOp) X(vkCmdSetRasterizerDiscardEnable) \
+    X(vkCmdSetDepthBiasEnable) X(vkCmdSetPrimitiveRestartEnable) X(vkCmdSetStencilCompareMask)                         \
+    X(vkCmdSetStencilWriteMask) X(vkCmdSetStencilReference) X(vkCmdSetBlendConstants) X(vkCmdSetDepthBias)             \
+    X(vkCmdSetLineWidth)                                                                                               \
+    X(vkCreateShadersEXT) X(vkDestroyShaderEXT) X(vkCmdBindShadersEXT) X(vkCmdSetVertexInputEXT)                       \
+    X(vkCmdSetPolygonModeEXT) X(vkCmdSetRasterizationSamplesEXT) X(vkCmdSetSampleMaskEXT)                              \
+    X(vkCmdSetAlphaToCoverageEnableEXT) X(vkCmdSetColorBlendEnableEXT) X(vkCmdSetColorBlendEquationEXT)                \
+    X(vkCmdSetColorWriteMaskEXT) X(vkCmdSetLogicOpEnableEXT) X(vkCmdSetDepthClampEnableEXT)                            \
+    X(vkCmdPushDescriptorSetKHR) X(vkCmdPushConstants)                                                                 \
+    X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR) X(vkAcquireNextImageKHR)               \
+    X(vkQueuePresentKHR) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences)
+
+#define CG_VK_DECL(n) extern PFN_##n n;
+CG_VK_GLOBAL(CG_VK_DECL) CG_VK_INSTANCE(CG_VK_DECL) CG_VK_DEVICE(CG_VK_DECL)
+#undef CG_VK_DECL
+
+// ---- formats (vk_format.cpp)
+VkFormat vk_format(uint32_t nvn_format);              // VK_FORMAT_UNDEFINED: none
+VkFormat vk_vertex_format(uint32_t nvn_format);
+VkImageAspectFlags vk_aspects(uint32_t nvn_format);
+
+// ---- device memory
+struct Alloc {
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void *map = nullptr;
+};
+
+// A pool's device-local copy (vk_mem.cpp)
+struct PoolBuf {
+    uint64_t addr, size;
+    int cpu_visible;
+    VkBuffer buf;
+    Alloc a;
+    int need_full;   // every page goes up at the next batch (just made)
+};
+
+// An image the core made for a CgImage (vk_img.cpp)
+struct Img {
+    CgImage d;
+    uint64_t key;
+    VkImage img = VK_NULL_HANDLE;
+    Alloc a;
+    VkFormat fmt;
+    VkImageAspectFlags aspects;
+    uint32_t layers;
+    int dirty;           // its storage was written by the CPU: upload before use
+    int gpu_written;     // drawn into or copied into by the GPU
+    std::unordered_map<uint64_t, VkImageView> views;
+};
+
+// A built program (vk_prog.cpp)
+struct VkProg {
+    VkShaderEXT sh[CG_STAGES] = {};
+    VkShaderStageFlagBits bits[CG_STAGES] = {};
+    VkDescriptorSetLayout set[CG_STAGES] = {};
+    int set_of[CG_STAGES];   // 0 for a stage the program has (every stage is in set 0), -1 none
+    uint32_t binding_base[CG_STAGES] = {};   // where the stage's bindings start in set 0
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkBuffer c1 = VK_NULL_HANDLE;   // the stages' compiler constants, one after the other
+    Alloc c1a;
+    uint64_t c1_off[CG_STAGES];
+    uint32_t push_bytes = 0;
+};
+
+struct Frame {   // one batch in flight
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    uint64_t fence = 0;          // the timeline value it signals
+    uint64_t staging_start = 0, staging_end = 0;   // the staging ring's bytes it reads: [start, end) of the head count
+};
+
+struct Vk {
+    const CgCoreConfig *cfg;
+    CgCoreHost host;
+    void *lib = nullptr;
+    VkInstance inst = VK_NULL_HANDLE;
+    VkPhysicalDevice pd = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue q = VK_NULL_HANDLE;
+    uint32_t qfam = 0;
+    VkQueue vq = VK_NULL_HANDLE;   // video decode (io/media), UINT32_MAX family: none
+    uint32_t vfam = UINT32_MAX;
+    VkPhysicalDeviceProperties props;
+    VkPhysicalDeviceMemoryProperties mp;
+    char name[256];
+    int has_uint8_index = 0, has_geometry = 0;
+    VkSemaphore timeline = VK_NULL_HANDLE;
+    uint64_t submitted = 0;
+    PlatMutex qlock;             // the queue: submits, presents and the build thread's c1 uploads
+    // frames in flight
+    static const int NFRAMES = 3;
+    Frame frames[NFRAMES];
+    int cur = 0;
+    // memory
+    std::vector<PoolBuf> pools;   // by address
+    VkBuffer staging = VK_NULL_HANDLE;
+    Alloc staging_a;
+    uint64_t staging_size = 0, staging_head = 0;   // a ring: head counts up, offset = head % size
+    uint64_t batch_start = 0;                      // the head when the batch being encoded began (or last flushed)
+    VkCommandBuffer cur_cb = VK_NULL_HANDLE;       // the batch being encoded
+    VkCommandPool cur_pool = VK_NULL_HANDLE;
+    int cur_in_pass = 0;                           // inside dynamic rendering: no mid-batch flush possible
+    std::vector<uint64_t> pages;   // written pages from the host's query
+    std::vector<CgRange> host_written;   // cg_core_written since the last batch
+    VkBuffer zero = VK_NULL_HANDLE;   // 64 KiB of zeros: unbound uniform banks, c0
+    Alloc zero_a;
+    // images
+    std::unordered_map<uint64_t, Img *> imgs;
+    std::unordered_map<uint64_t, VkSampler> samplers;
+    // the window
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+    VkFormat sc_format = VK_FORMAT_UNDEFINED;
+    VkExtent2D sc_extent = {0, 0};
+    std::vector<VkImage> sc_images;
+    VkSemaphore sc_acquire[NFRAMES] = {}, sc_release[8] = {};
+    VkFence present_fence = VK_NULL_HANDLE;
+    int window = 0;
+    // the last present, for reading back
+    CgImage last_present;
+    int has_present = 0;
+    // counts of the batch being encoded
+    Batch *batch = nullptr;
+    Backend *owner = nullptr;
+    void *exec_state = nullptr;   // the bound state carried over batches (vk_exec.cpp)
+    Img *dummy = nullptr;         // 1x1 for unbound texture slots
+};
+
+// vk_dev.cpp
+int vk_dev_init(Vk *v, const char **why);
+void vk_dev_destroy(Vk *v);
+void vk_log(Vk *v, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+int vk_alloc(Vk *v, VkMemoryRequirements req, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid, Alloc *a);
+VkBuffer vk_buffer(Vk *v, uint64_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags want, Alloc *a);
+// A command buffer of its own, submitted and waited for (uploads off the batch path: c1 constants, readbacks)
+VkCommandBuffer vk_once_begin(Vk *v, VkCommandPool *pool);
+void vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb);
+void vk_wait(Vk *v, uint64_t value);
+void vk_barrier_all(VkCommandBuffer cb);   // every earlier command before every later one, memory included
+void vk_present(Vk *v, Img *src, const int crop[4]);
+
+// vk_mem.cpp
+void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, int cpu_visible);
+void vk_mem_pool_remove(Vk *v, uint64_t addr);
+const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size);   // the pool holding [addr, addr + size)
+// staging bytes for this batch, n bytes aligned 16: the mapped pointer and the offset in v->staging
+uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off);
+// the pages the CPU wrote go up (start of a batch); the images over them are marked dirty
+void vk_mem_upload(Vk *v, VkCommandBuffer cb);
+
+// vk_img.cpp
+Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment);   // made (and uploaded) on first use; NULL unsupported
+VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment);
+VkSampler vk_sampler(Vk *v, const CgSampler *s);
+void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im);   // upload when dirty
+// the CPU wrote [addr, addr + size): images there are uploaded again before use; one the GPU wrote only when host
+void vk_img_mark_written(Vk *v, uint64_t addr, uint64_t size, int host);
+int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, uint8_t *dst, uint64_t row, uint64_t img);
+void vk_img_destroy_all(Vk *v);
+void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size);   // GPU-written colour images into their storage
+
+// vk_prog.cpp
+int vk_program_build(void *self, Program *p);
+void vk_program_release(void *self, Program *p);
+
+// vk_exec.cpp
+void vk_execute(Vk *v, Batch &b);
+void vk_exec_free(Vk *v);
+
+}   // namespace cg

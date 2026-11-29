@@ -67,9 +67,10 @@ Schedule run(int no_merge = 0, int no_hoist = 0, int no_clear = 0) {
     T_CHECK(cg_rec_valid(buf, w.used));
     BuildEnv env = {&bt, progs, 2, no_merge, no_hoist, no_clear};
     Schedule s;
+    BuildState st;   // each program starts from NVN's defaults
     const void *r[1] = {buf};
     size_t n[1] = {w.used};
-    build_passes(env, r, n, 1, &s);
+    build_passes(env, &st, r, n, 1, &s);
     return s;
 }
 

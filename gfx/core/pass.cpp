@@ -75,15 +75,17 @@ struct Builder {
     int pending_empty = 0;     // an empty binding came after the open pass's targets
     uint8_t next_reason = SPLIT_NONE;
     RangeSet reads, writes;    // of the open pass: what its draws read, its attachments
-    // bound state the dependency rules read
-    uint32_t program = 0;
-    CgVattr vattr[CG_MAX_VERTEX] = {};
-    CgRange vbuf[CG_MAX_VERTEX] = {};
-    CgRange ubo[CG_STAGES][CG_MAX_UBO] = {};
-    uint64_t tex[CG_STAGES][CG_MAX_TEX] = {};
-    int32_t scissor[4] = {0, 0, 0x7fffffff, 0x7fffffff};
+    // bound state the dependency rules read (carried over batches)
+    uint32_t &program;
+    CgVattr (&vattr)[CG_MAX_VERTEX];
+    CgRange (&vbuf)[CG_MAX_VERTEX];
+    CgRange (&ubo)[CG_STAGES][CG_MAX_UBO];
+    uint64_t (&tex)[CG_STAGES][CG_MAX_TEX];
+    int32_t (&scissor)[4];
 
-    Builder(const BuildEnv &e, Schedule &o) : env(e), s(o) {}
+    Builder(const BuildEnv &e, BuildState &st, Schedule &o)
+        : env(e), s(o), program(st.program), vattr(st.vattr), vbuf(st.vbuf), ubo(st.ubo), tex(st.tex),
+          scissor(st.scissor) {}
 
     void item(uint32_t kind, uint32_t pass, const CgRecHdr *rec) { s.items.push_back(Item{kind, pass, rec}); }
 
@@ -404,9 +406,9 @@ struct Builder {
 
 }   // namespace
 
-void build_passes(const BuildEnv &env, const void *const *recs, const size_t *bytes, int n, Schedule *out) {
+void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, const size_t *bytes, int n, Schedule *out) {
     out->reset();
-    Builder b(env, *out);
+    Builder b(env, *st, *out);
     for (int r = 0; r < n; r++) {
         const uint8_t *p = (const uint8_t *)recs[r], *end = p + bytes[r];
         while (p + sizeof(CgRecHdr) <= end) {

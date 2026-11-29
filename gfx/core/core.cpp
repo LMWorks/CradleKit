@@ -17,6 +17,7 @@ struct CgCore {
     Bindless bt;
     Programs *progs = nullptr;
     Schedule sched;
+    BuildState bstate;
     Backend *be = nullptr;
     uint64_t fence = 0, fence_cpu = 0;   // the last submitted; without a device every batch is done at once
     CgCoreFrameStats frame, last, total;
@@ -38,6 +39,33 @@ static void core_log(CgCore *c, const char *fmt, ...) {
 }
 
 static void prog_log(const char *line) { core_log(log_core, "%s", line); }
+
+// The frame dump (CgCoreConfig.dump_frame): each pass's 8-bit colour attachments, read back after the batch
+static void dump_passes(CgCore *c, uint64_t batch) {
+    const Schedule &s = c->sched;
+    for (size_t p = 0; p < s.passes.size(); p++)
+        for (uint32_t k = 0; k < s.passes[p].ncolor; k++) {
+            if (!s.passes[p].has_color[k]) continue;
+            const Attach &a = s.passes[p].color[k];
+            if (format_info(a.img.format).bpb != 4 || format_info(a.img.format).bw != 1) continue;
+            std::vector<uint8_t> px((size_t)a.w * a.h * 4);
+            CgRegion r = {0, 0, 0, (int)a.w, (int)a.h, 1};
+            if (!c->be->read_image(c->be->self, &a.img, &a.view, &r, px.data(), (uint64_t)a.w * 4, px.size())) continue;
+            char path[1024];
+            snprintf(path, sizeof path, "%s/f%04llu-b%llu-p%02zu-c%u.rgba", c->cfg.dump_dir ? c->cfg.dump_dir : ".",
+                     (unsigned long long)c->total.frames + 1, (unsigned long long)batch, p, k);
+            FILE *f = fopen(path, "wb");
+            if (!f) continue;
+            uint32_t wh[2] = {a.w, a.h};
+            fwrite(wh, 4, 2, f), fwrite(px.data(), 1, px.size(), f);
+            fclose(f);
+            core_log(c, "core: dump %s (format %#x, %ux%u at %#llx, %u draws, load %s; depth %s %#x at %#llx load %s)", path,
+                     a.img.format, a.w, a.h, (unsigned long long)a.img.addr, s.passes[p].draws,
+                     s.passes[p].load[k] == LOAD_CLEAR ? "clear" : "load", s.passes[p].has_depth ? "yes" : "no",
+                     s.passes[p].depth.img.format, (unsigned long long)s.passes[p].depth.img.addr,
+                     s.passes[p].load_depth == LOAD_CLEAR ? "clear" : "load");
+        }
+}
 
 extern "C" {
 
@@ -93,6 +121,10 @@ void cg_core_written(CgCore *c, uint64_t addr, uint64_t size) {
     if (c->be) c->be->written(c->be->self, addr, size);
 }
 
+void cg_core_write_back(CgCore *c, uint64_t addr, uint64_t size) {
+    if (c->be && c->be->write_back) c->be->write_back(c->be->self, addr, size);
+}
+
 void cg_core_texture(CgCore *c, uint32_t id, const CgImage *img, const CgView *view) { c->bt.set_texture(id, img, view); }
 void cg_core_sampler(CgCore *c, uint32_t id, const CgSampler *s) { c->bt.set_sampler(id, s); }
 
@@ -104,7 +136,7 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes,
     size_t nprogs;
     const ProgramSummary *const *sums = programs_summaries(c->progs, &nprogs);
     BuildEnv env = {&c->bt, sums, nprogs, c->cfg.no_target_merge, c->cfg.no_hoist, c->cfg.no_clear_load};
-    build_passes(env, recs, bytes, n, &c->sched);
+    build_passes(env, &c->bstate, recs, bytes, n, &c->sched);
     const Schedule &s = c->sched;
     CgCoreFrameStats &f = c->frame;
     f.submits++;
@@ -116,8 +148,10 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes,
     f.store_bytes += s.store_bytes, f.range_merges += s.range_merges;
     uint64_t v = ++c->fence;
     if (c->be) {
-        Batch b = {&s, &c->bt, c->progs, c->cfg.sync_pipelines, v, 0, 0, 0, 0, 0};
+        Batch b = {&s, &c->bt, c->progs, c->cfg.sync_pipelines, 0, v, 0, 0, 0, 0, 0};
+        b.trace = c->cfg.dump_frame && c->cfg.dump_frame == c->total.frames + 1;
         c->be->execute(c->be->self, b);
+        if (c->cfg.dump_frame && c->cfg.dump_frame == c->total.frames + 1) dump_passes(c, f.submits);
         f.draws_skipped += b.draws_skipped, f.upload_bytes += b.upload_bytes, f.upload_pages += b.upload_pages;
         f.texture_uploads += b.texture_uploads, f.texture_upload_bytes += b.texture_upload_bytes;
     } else {

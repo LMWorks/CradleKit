@@ -131,8 +131,17 @@ struct Schedule {
     uint64_t range_merges;
     void reset();
 };
+// The bound state the rules read; NVN's state lasts across command buffers and submits, so it carries over batches
+struct BuildState {
+    uint32_t program = 0;
+    CgVattr vattr[CG_MAX_VERTEX] = {};
+    CgRange vbuf[CG_MAX_VERTEX] = {};
+    CgRange ubo[CG_STAGES][CG_MAX_UBO] = {};
+    uint64_t tex[CG_STAGES][CG_MAX_TEX] = {};
+    int32_t scissor[4] = {0, 0, 0x7fffffff, 0x7fffffff};
+};
 // Forms the passes of n recordings run in order as one batch. The schedule's items point into the recordings.
-void build_passes(const BuildEnv &env, const void *const *recs, const size_t *bytes, int n, Schedule *out);
+void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, const size_t *bytes, int n, Schedule *out);
 // Bytes of one attachment's level (load and store traffic)
 uint64_t attach_bytes(const Attach &a);
 
@@ -144,6 +153,7 @@ struct Batch {
     const Bindless *bt;
     Programs *progs;
     int sync;                // build programs not ready on this thread instead of skipping their draws
+    int trace;               // log every draw's state (the frame dump's frame)
     uint64_t fence;          // the value the batch signals
     // counts the back end adds
     uint64_t draws_skipped, upload_bytes, upload_pages, texture_uploads, texture_upload_bytes;
@@ -161,6 +171,7 @@ struct Backend {
     void (*pool_add)(void *self, uint64_t addr, uint64_t size, int cpu_visible);
     void (*pool_remove)(void *self, uint64_t addr);
     void (*written)(void *self, uint64_t addr, uint64_t size);
+    void (*write_back)(void *self, uint64_t addr, uint64_t size);
     void (*destroy)(void *self);
     const char *(*device_name)(void *self);
     // on the core's build thread (or the submitting one when it waits): the program's object from its translations

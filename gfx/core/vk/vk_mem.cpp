@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Memory of the Vulkan back end, mode CG_MEM_MIRROR (gfx/core/README.md, "Memory"): every pool has a device-local copy
+// at the same offsets; GPU work reads and writes the copy. At the start of each batch the pages the CPU wrote since the
+// last one (the host's write tracking: CgCoreHost.written, and cg_core_written) are copied into a host-visible staging
+// ring and from there into the copy by the batch's own command buffer, so they land in GPU order: work submitted
+// before still sees the old bytes. The images whose storage those pages hold are marked to be uploaded again.
+#include "vk_int.h"
+
+namespace cg {
+
+void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, int cpu_visible) {
+    for (const PoolBuf &p : v->pools)
+        if (p.addr == addr) return;
+    PoolBuf p;
+    memset(&p, 0, sizeof p);
+    p.addr = addr, p.size = size, p.cpu_visible = cpu_visible, p.need_full = cpu_visible;
+    VkBufferUsageFlags u = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                           VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                           VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                           VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    p.buf = vk_buffer(v, size, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &p.a);
+    if (!p.buf) {
+        vk_log(v, "core: no device memory for a pool of %.1f MiB at %#llx", size / 1048576.0, (unsigned long long)addr);
+        return;
+    }
+    size_t i = 0;
+    while (i < v->pools.size() && v->pools[i].addr < addr) i++;
+    v->pools.insert(v->pools.begin() + (ptrdiff_t)i, p);
+}
+
+void vk_mem_pool_remove(Vk *v, uint64_t addr) {
+    for (size_t i = 0; i < v->pools.size(); i++)
+        if (v->pools[i].addr == addr) {
+            vkDeviceWaitIdle(v->dev);   // rare: a pool goes when the game is done with it
+            vkDestroyBuffer(v->dev, v->pools[i].buf, nullptr);
+            vkFreeMemory(v->dev, v->pools[i].a.mem, nullptr);
+            v->pools.erase(v->pools.begin() + (ptrdiff_t)i);
+            return;
+        }
+}
+
+const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size) {
+    size_t l = 0, r = v->pools.size();   // the last pool starting at or below addr
+    while (l < r) {
+        size_t m = (l + r) / 2;
+        if (v->pools[m].addr <= addr) l = m + 1;
+        else r = m;
+    }
+    if (!l) return nullptr;
+    const PoolBuf &p = v->pools[l - 1];
+    return addr - p.addr < p.size && size <= p.size - (addr - p.addr) ? &p : nullptr;
+}
+
+// Submits what the batch has recorded so far and waits for it, so that its staging bytes are free again (a batch
+// that stages more than the ring holds: the first one, which sends every pool up whole). Outside passes only.
+static int flush_midbatch(Vk *v) {
+    if (!v->cur_cb || v->cur_in_pass) return 0;
+    vkEndCommandBuffer(v->cur_cb);
+    VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, v->cur_cb, 0};
+    VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, 0, nullptr};
+    plat_mutex_lock(&v->qlock);
+    vkQueueSubmit2(v->q, 1, &si, VK_NULL_HANDLE);
+    vkQueueWaitIdle(v->q);
+    plat_mutex_unlock(&v->qlock);
+    vkResetCommandPool(v->dev, v->cur_pool, 0);
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    vkBeginCommandBuffer(v->cur_cb, &bi);
+    v->batch_start = v->staging_head;
+    for (Frame &f : v->frames) f.staging_start = f.staging_end = v->staging_head;   // the queue is idle
+    return 1;
+}
+
+uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off) {
+    n = (n + 15) & ~15ull;
+    if (n > v->staging_size) return nullptr;
+    for (;;) {
+        uint64_t at = v->staging_head % v->staging_size;
+        uint64_t head = at + n > v->staging_size ? v->staging_head + (v->staging_size - at) : v->staging_head;   // after a wrap
+        // the oldest bytes still to be read: the oldest batch in flight's, else this batch's own
+        uint64_t done = 0, live = v->batch_start;
+        const Frame *of = nullptr;
+        vkGetSemaphoreCounterValue(v->dev, v->timeline, &done);
+        for (const Frame &f : v->frames)
+            if (f.fence > done && f.staging_end > f.staging_start && f.staging_start < live) live = f.staging_start, of = &f;
+        if (head + n - live <= v->staging_size) {
+            v->staging_head = head + n;
+            *off = head % v->staging_size;
+            return (uint8_t *)v->staging_a.map + *off;
+        }
+        if (of) vk_wait(v, of->fence);           // an older batch still reads the bytes: wait for it
+        else if (!flush_midbatch(v)) return nullptr;   // this batch alone fills the ring
+    }
+}
+
+// mark: the images over these bytes are uploaded again. Not for a pool's first upload (its images are new anyway),
+// and not over an image the GPU drew or copied into unless the host said it wrote those bytes (cg_core_written):
+// the page tracking also reports pages whose other bytes the CPU wrote.
+static void copy_run(Vk *v, VkCommandBuffer cb, const PoolBuf &p, uint64_t off, uint64_t n, int mark) {
+    while (n) {
+        uint64_t part = n > (64ull << 20) ? 64ull << 20 : n, so;
+        uint8_t *s = vk_staging(v, part, &so);
+        if (!s) return;
+        memcpy(s, (const void *)(uintptr_t)(p.addr + off), part);
+        VkBufferCopy c = {so, off, part};
+        vkCmdCopyBuffer(cb, v->staging, p.buf, 1, &c);
+        v->batch->upload_bytes += part;
+        v->batch->upload_pages += (part + 4095) / 4096;
+        if (mark) vk_img_mark_written(v, p.addr + off, part, mark == 2);
+        off += part, n -= part;
+    }
+}
+
+void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
+    for (PoolBuf &p : v->pools) {
+        if (!p.cpu_visible) continue;
+        uint64_t npages = (p.size + 4095) / 4096;
+        if (v->pages.size() < npages) v->pages.resize(npages);
+        uint64_t got = v->host.written ? v->host.written(v->host.user, p.addr, p.size, v->pages.data(), npages) : UINT64_MAX;
+        if (p.need_full || got == UINT64_MAX) {
+            if (got == UINT64_MAX && !p.need_full) {
+                static int told;
+                if (!told++) vk_log(v, "core: a pool without write tracking (%#llx): it goes up whole every batch", (unsigned long long)p.addr);
+            }
+            p.need_full = 0;
+            copy_run(v, cb, p, 0, p.size, got == UINT64_MAX && !p.need_full ? 1 : 0);
+            continue;
+        }
+        for (uint64_t i = 0; i < got;) {   // runs of consecutive pages
+            uint64_t a = v->pages[i], e = a + 4096;
+            uint64_t j = i + 1;
+            while (j < got && v->pages[j] == e) e += 4096, j++;
+            if (a < p.addr) a = p.addr;
+            if (e > p.addr + p.size) e = p.addr + p.size;
+            if (e > a) copy_run(v, cb, p, a - p.addr, e - a, 1);
+            i = j;
+        }
+    }
+    for (const CgRange &r : v->host_written) {
+        const PoolBuf *p = vk_mem_find(v, r.addr, r.size);
+        if (p && p->cpu_visible) copy_run(v, cb, *p, r.addr - p->addr, r.size, 2);
+        else vk_img_mark_written(v, r.addr, r.size, 1);
+    }
+    v->host_written.clear();
+}
+
+}   // namespace cg

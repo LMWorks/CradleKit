@@ -36,54 +36,88 @@ from pathlib import Path
 import numpy as np
 
 from . import flags, hostmem, jumptables, nso, patches, regs
+from .exefs import ExeFS
+from .layout import layout, write as write_layout
+from .lifter import hx
+from .module import Module
+from .options import Options
 
-# A guest memory read in an instruction's C: the LD* accessors (plain, acquire, exclusive), and the runtime's
-# exclusive-monitor loads. Vector registers and the FP flags are not followed by loop_reads_exit (it treats them as
-# loaded: see there).
+# A guest memory read or write in an instruction's C: the LD*/ST* accessors (plain, acquire/release, exclusive) and
+# the runtime's exclusive-monitor ones.
 LOAD = re.compile(r'\b(?:LD[A-Z]*\d*|rt_excl_load\w*|excl_load\w*)\(')
+STORE = re.compile(r'\b(?:ST[A-Z]*\d*|rt_excl_store\w*|excl_store\w*)\(')
 EA = re.compile(r'uint64_t ea = ([^;]+);')   # the address computation of a lifted load or store
-UNTRACKED = re.compile(r'c->(?:v|q|d|s|h|b)\b|\bF\.|fcmp|rt_')
+# Vector registers: c->v[n] and the accessor macros (rt/simd.h VS32(n), VSF32(n), VREG(n), ...), numbered 100 + n
+# beside the general registers. A helper that takes the Cpu and register numbers (fp_fma_s(c, 0, 1, 2), sl_lds(c, ...))
+# writes vector registers the text does not show: an instruction with one is not followed (VHELPER).
+VREF = re.compile(r'c->v\[(\d+)\]|\bV[A-Z0-9_]*\((\d+)\)')
+VWRITE = re.compile(r'(?:c->v\[(\d+)\]|\bV[A-Z0-9_]*\((\d+)\))(?:\.\w+|\[\d+\])*\s*=(?!=)')
+VHELPER = re.compile(r'\b(?!rt_)[a-z][a-z0-9_]*\(c,\s*\d')
+UNTRACKED = re.compile(r'\brt_\w+\(')   # a runtime call inside an instruction: not followed
+V0 = 100
 
 
-def loop_reads_exit(insns, head, back, entry, patched, spanned):
-    """1 when the call-free loop [head, back] (instruction indices; back is its back-edge) may leave depending on a
-    value loaded from memory inside it, so hoisting that load could make it endless (options.loop_barrier_scope).
-    The loop's ways out are its conditional branches (any of them may steer to an exit); their registers, and the
-    registers of every flag-setting instruction in the loop when a condition reads the flags, are followed backwards
-    through the loop's instructions to a fixed point. A load among them, or anything not followed (a computed branch,
-    a return, a trap, a patched or spanned word, vector or FP state, a runtime call), answers 1."""
+def refs_all(code):
+    """General and vector registers code reads or writes, once per occurrence (vector n as V0 + n)."""
+    return regs.refs(code) + [V0 + int(m.group(1) or m.group(2)) for m in VREF.finditer(code)]
+
+
+def written_all(code):
+    return regs.written(code) | {V0 + int(m.group(1) or m.group(2)) for m in VWRITE.finditer(code)}
+
+
+def reads_of(code):
+    """Registers an instruction's C reads: every reference that is not only the target of a plain assignment."""
+    targets = Counter(written_all(code))
+    refs = Counter(refs_all(code))
+    return {r for r, n in refs.items() if n > targets.get(r, 0)}
+
+
+def loop_reads_exit(insns, head, back, entry, patched, spanned, scope='exit_load'):
+    """Why the call-free loop [head, back] (instruction indices; back is its back-edge) needs the compiler barrier, or
+    0 (options.loop_barrier_scope). Its ways out are its conditional branches, its computed branches and its returns;
+    the registers those decide on (and, when a condition reads the flags, the registers of every flag-setting
+    instruction in the loop, general or vector) are followed backwards through the loop to a fixed point. A load among
+    them at an address the loop does not move ('load_invariant', 'load_sp': the compiler may hoist it) needs the
+    barrier; with scope 'wait' only when the loop could then wait for ever or waits without doing work: its exit
+    depends on nothing else that changes from pass to pass ('..._pure'), or the loop stores nothing ('..._nostore', a
+    spin with a pass limit). Anything not followed needs it too: a patched or spanned word, inline asm, a runtime call,
+    a helper that writes vector registers unseen."""
     body = range(head, back + 1)
     want, flag_conds = set(), False
     for i in body:
         ins, a = insns[i], entry + 4 * i
-        # A return is one of the loop's ways out: the conditional branches that lead to it are followed below.
-        if ins.kind not in ('op', 'b', 'bcond', 'ret'):
+        if ins.kind not in ('op', 'b', 'bcond', 'ret', 'br'):
             return 'kind_' + ins.kind
         if a in patched or any(s <= a < e for s, (_, e) in spanned.items()):
             return 'patched'
-        if ins.kind == 'bcond':
-            want |= set(regs.refs(ins.cond))
+        if ins.kind == 'br':   # a jump table: its index register decides where the loop goes
+            want |= set(refs_all(str(ins.target)))
+        elif ins.kind == 'bcond':
+            want |= set(refs_all(ins.cond))
             if flags.effect(ins.cond)[0]:
                 flag_conds = True
-            if LOAD.search(ins.cond) or re.search(r'c->(?:v|q)\b', ins.cond):
+            if LOAD.search(ins.cond) or VHELPER.search(ins.cond) or UNTRACKED.search(ins.cond):
                 return 'cond_untracked'
     if flag_conds:
         for i in body:
             ins = insns[i]
-            if ins.kind == 'op' and flags.effect(ins.code or '')[1]:
-                kind = flags.effect(ins.code)[1]
-                if kind.startswith('fcmp'):
-                    return 'fcmp'
-                want |= set(regs.refs(ins.code))
-    # Registers whose value changes from one pass to the next (variant), as the compiler sees it: start from every
-    # register the loop writes and drop one when each of its writes reads only invariant registers, constants, or
-    # memory at an invariant address (a load the compiler may assume repeats). What is left is variant: a counter, a
-    # pointer the loop moves, anything fed by them. Only a load at an invariant address can be hoisted out.
+            if ins.kind == 'op' and ins.code and flags.effect(ins.code)[1]:
+                if VHELPER.search(ins.code):
+                    return 'untracked'   # compares registers named by number: not followed
+                want |= set(refs_all(ins.code))
+    # What the loop changes from one pass to the next, as the compiler sees it: start from every register the loop
+    # writes and drop one when each of its writes reads only invariant registers, constants, or memory at an invariant
+    # address (a load the compiler may assume repeats). A helper writing vector registers unseen makes this unknown.
     defs = {}
+    stores = False
     for i in body:
         ins = insns[i]
         if ins.kind == 'op' and ins.code:
-            for r in regs.written(ins.code):
+            if VHELPER.search(ins.code) and set(refs_all(ins.code)) & want or UNTRACKED.search(ins.code):
+                return 'untracked'
+            stores = stores or bool(STORE.search(ins.code))
+            for r in written_all(ins.code):
                 defs.setdefault(r, []).append(ins.code)
     variant = set(defs)
     changed = True
@@ -93,6 +127,7 @@ def loop_reads_exit(insns, head, back, entry, patched, spanned):
             if all(not reads_of(code) & variant for code in defs[r]):
                 variant.discard(r)
                 changed = True
+    found = None
     changed = True
     while changed:
         changed = False
@@ -100,35 +135,34 @@ def loop_reads_exit(insns, head, back, entry, patched, spanned):
             ins = insns[i]
             if ins.kind != 'op' or not ins.code:
                 continue
-            w = regs.written(ins.code)
+            w = written_all(ins.code)
             if not w & want:
                 continue
+            if VHELPER.search(ins.code):
+                return 'untracked'
             if LOAD.search(ins.code):
                 ea = EA.search(ins.code)
                 if not ea:
-                    return 'load_no_ea'   # a load we cannot read the address of
-                if not set(regs.refs(ea.group(1))) & variant:   # the same address every pass: hoistable
-                    return 'load_sp' if 'c->sp' in ea.group(1) else 'load_invariant'
-                continue       # a moving address: a new place each pass, nothing to hoist from this value
-            if UNTRACKED.search(ins.code):
-                return 'untracked'
-            new = set(regs.refs(ins.code)) - want
+                    return 'load_no_ea'
+                if not set(refs_all(ea.group(1))) & variant:   # the same address every pass: hoistable
+                    found = found or ('load_sp' if 'c->sp' in ea.group(1) else 'load_invariant')
+                continue   # the loaded value: nothing further back feeds it
+            new = set(refs_all(ins.code)) - want
             if new:
                 want |= new
                 changed = True
-    return 0
+    # A helper writes vector registers the text does not show: when the exit depends on any, do not trust the slice.
+    if any(r >= V0 for r in want) and any(insns[i].kind == 'op' and insns[i].code and VHELPER.search(insns[i].code)
+                                          for i in body):
+        return 'untracked'
+    if not found:
+        return 0
+    if scope == 'exit_load':
+        return found
+    if not want & variant:
+        return found + '_pure'
+    return found + '_nostore' if not stores else 0
 
-
-def reads_of(code):
-    """Registers an instruction's C reads: every reference that is not only the target of a plain assignment."""
-    targets = Counter(regs.written(code))
-    refs = Counter(regs.refs(code))
-    return {r for r, n in refs.items() if n > targets.get(r, 0)}
-from .exefs import ExeFS
-from .layout import layout, write as write_layout
-from .lifter import hx
-from .module import Module
-from .options import Options
 
 TERMINATORS = ('b', 'br', 'ret', 'trap')
 MUSTTAIL = '__attribute__((musttail)) return'
@@ -720,7 +754,8 @@ class Emitter:
                     # changes out of the loop and leave a jmp to itself (Orbitals' main+0x27ebb20). The barrier makes
                     # every pass reload memory, as the guest does.
                     why = 'all' if opt.loop_barrier_scope == 'all' else \
-                        loop_reads_exit(insns, (ins.target - entry) // 4, i, entry, self.patched, self.spanned)
+                        loop_reads_exit(insns, (ins.target - entry) // 4, i, entry, self.patched, self.spanned,
+                                        opt.loop_barrier_scope)
                     if why:
                         j = f'__asm__ volatile("" ::: "memory"); {j}'
                         self.stats['loop_barriers'] += 1

@@ -31,8 +31,8 @@ def load(dst, ea):
     return op(f'{{ uint64_t ea = {ea}; uint64_t v = LD32(ea); c->x[{dst}] = (uint64_t)(v); }}')
 
 
-def why(insns, head=0, back=None):
-    return loop_reads_exit(insns, head, len(insns) - 1 if back is None else back, ENTRY, {}, {})
+def why(insns, head=0, back=None, scope='exit_load'):
+    return loop_reads_exit(insns, head, len(insns) - 1 if back is None else back, ENTRY, {}, {}, scope)
 
 
 class LoopBarrier(unittest.TestCase):
@@ -74,11 +74,42 @@ class LoopBarrier(unittest.TestCase):
         self.assertEqual(why([load(0, 'c->x[1] + 0'), bcond('(uint32_t)c->x[0] != 0', 3), b(0), ret()], back=2),
                          'load_invariant')
 
-    def test_computed_branch_is_kept_conservative(self):
-        self.assertEqual(why([I(kind='br', code=None, cond=None, target=None), b(0)]), 'kind_br')
+    def test_jump_table_index_is_followed(self):
+        # ldr x8, [x1]; br x8 (a jump table whose cases loop back): the index comes from a hoistable load
+        self.assertEqual(why([load(8, 'c->x[1] + 0'), I(kind='br', code=None, cond=None, target='c->x[8]'), b(0)]),
+                         'load_invariant')
+        # the index counts up: nothing to hoist
+        self.assertFalse(why([op('c->x[8] = c->x[8] + 0x1ull;'), I(kind='br', code=None, cond=None,
+                                                                    target='c->x[8]'), b(0)]))
 
-    def test_fp_compare_is_kept_conservative(self):
-        self.assertEqual(why([op('c->nzcv = cmp_s(c, 0, 1);'), bcond('COND_MI(c)', 0)]), 'fcmp')
+    def test_fp_compare_follows_vector_registers(self):
+        # ldr s0, [x1]; fcmp s0, s2; b.mi loop: the compared value is loaded from a fixed address
+        fl = [op('{ uint64_t ea = c->x[1] + 0; c->v[0] = LD32(ea); }'),
+              op('c->nzcv = cmp_s(c, VSF32(0), VSF32(2));'), bcond('COND_MI(c)', 0)]
+        self.assertEqual(why(fl), 'load_invariant')
+        # the value counts up in a vector register: no load decides the exit
+        self.assertFalse(why([op('c->v[0] = simd_add(VSF32(0), VSF32(3));'),
+                              op('c->nzcv = cmp_s(c, VSF32(0), VSF32(2));'), bcond('COND_MI(c)', 0)]))
+
+    def test_vector_helper_is_kept_conservative(self):
+        # a helper writes vector registers by number: the slice cannot be trusted
+        self.assertEqual(why([op('fp_fma_s(c, 0, 1, 2, 3);'), op('c->nzcv = cmp_s(c, VSF32(0), VSF32(2));'),
+                              bcond('COND_MI(c)', 0)]), 'untracked')
+
+    def test_wait_scope(self):
+        flag = [load(0, 'c->x[1] + 0'), bcond('(uint32_t)c->x[0] == 0', 0)]
+        self.assertEqual(why(flag, scope='wait'), 'load_invariant_pure')
+        # a spin with a pass limit, storing nothing: still a wait
+        spin_limit = [load(0, 'c->x[1] + 0'), op('c->x[2] = c->x[2] + 0x1ull;'),
+                      op('subs64(c, c->x[2], c->x[3]);'), bcond('COND_CS(c)', 5),
+                      bcond('(uint32_t)c->x[0] == 0', 0), ret()]
+        self.assertEqual(why(spin_limit, back=4, scope='wait'), 'load_invariant_nostore')
+        # a counted loop that works (stores) with a bound loaded every pass: not a wait
+        work = [load(3, 'c->x[19] + 0x8ull'),
+                op('{ uint64_t ea = c->x[4] + (c->x[2] << 2); ST32(ea, (uint32_t)c->x[5]); }'),
+                op('c->x[2] = c->x[2] + 0x1ull;'), op('subs64(c, c->x[2], c->x[3]);'), bcond('COND_CC(c)', 0)]
+        self.assertFalse(why(work, scope='wait'))
+        self.assertEqual(why(work, scope='exit_load'), 'load_invariant')
 
 
 if __name__ == '__main__':

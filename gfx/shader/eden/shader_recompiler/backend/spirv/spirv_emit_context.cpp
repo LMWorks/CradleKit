@@ -1259,7 +1259,8 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
     if (hoist) {
         for (size_t index = 0; index < info.storage_buffers_descriptors.size(); ++index) {
             const auto& ssbo{info.storage_buffers_descriptors[index]};
-            if (index == miss_index || ssbo.count != 1 || info.native_global_bounds || !Sirit::ValidId(ssbos[index].U32)) continue;
+            if (index == miss_index || ssbo.count != 1 || info.native_global_bounds || !Sirit::ValidId(ssbos[index].U32) ||
+                ssbo.cbuf_index == GS_EMULATION_BANK) continue;
             make_range(index, 0, [this, ssbo, index, align_mask_all] {
                 const Id words_pointer{OpAccessChain(uniform_types.U32x2, cbufs[ssbo.cbuf_index].U32x2, u32_zero_value,
                                                      Const(ssbo.cbuf_offset / 8))};
@@ -1324,6 +1325,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
             for (size_t index = 0; index < num_buffers; ++index) {
                 const auto& ssbo{info.storage_buffers_descriptors[index]};
                 if (index == miss_index || ssbo.count != 1 || ssbo.cbuf_index == 0 || ssbo.cbuf_offset % 8 != 0 ||
+                    ssbo.cbuf_index == GS_EMULATION_BANK ||
                     !Sirit::ValidId(ssbos[index].*ssbo_member) || !Sirit::ValidId(cbufs[ssbo.cbuf_index].U32x2)) {
                     continue;
                 }
@@ -1365,6 +1367,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
             // buffers first, the slots' own descriptors past them were skipped and their reads gave 0. A match is exact,
             // so searching a buffer the access never falls in costs a comparison and nothing else.
             if (info.storage_buffers_descriptors[index].count > 1 ||
+                info.storage_buffers_descriptors[index].cbuf_index == GS_EMULATION_BANK ||   // (cradlekit: no address)
                 !Sirit::ValidId(ssbos[index].*ssbo_member)) {
                 continue;
             }

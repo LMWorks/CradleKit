@@ -171,6 +171,10 @@ struct ConstantBufferDescriptor {
     auto operator<=>(const ConstantBufferDescriptor&) const = default;
 };
 
+// (cradlekit) the geometry emulation's buffers (ir_opt/geometry_emulation_pass.cpp): storage buffer descriptors of this
+// bank, no constant buffer behind them, so the global memory searches pass them by
+constexpr u32 GS_EMULATION_BANK = 0xfe;
+
 struct StorageBufferDescriptor {
     u32 cbuf_index;
     u32 cbuf_offset;

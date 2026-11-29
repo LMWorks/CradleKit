@@ -44,6 +44,7 @@
 #include "shader_recompiler/program_header.h"
 #include "shader_recompiler/runtime_info.h"
 
+#include "shader_recompiler/ir_opt/passes.h"
 namespace Shader::Optimization {   // (the compute storage buffer table of the program being translated: its c0 layout)
 extern thread_local u32 g_nvn2_compute_ssbo_base;
 extern thread_local u32 g_nvn2_compute_ssbo_count;
@@ -52,7 +53,7 @@ extern thread_local bool g_nvn2_miss_log_this;
 } // namespace Shader::Optimization
 
 // The translator's version: part of every stamp. Raise it with any change to what a translation gives.
-#define CG_SHADER_TRANSLATOR "cradlekit-shader 8 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
+#define CG_SHADER_TRANSLATOR "cradlekit-shader 9 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
 
 using namespace cg_shader;
 
@@ -696,7 +697,8 @@ void cg_shader_variant_key(const uint8_t key[CG_SHADER_KEY_SIZE], const CgShader
     const uint32_t words[] = {si.previous_generics, si.per_primitive_generics, si.point_coord_generics,
                               uint32_t{si.alpha_test} | uint32_t{si.early_fragment_tests} << 8 | uint32_t{si.depth_minus_one_to_one} << 16 |
                                   uint32_t{si.input_topology} << 24,
-                              uint32_t{si.tess_primitive} | uint32_t{si.tess_spacing} << 8 | uint32_t{si.tess_clockwise} << 16};
+                              uint32_t{si.tess_primitive} | uint32_t{si.tess_spacing} << 8 | uint32_t{si.tess_clockwise} << 16 |
+                                  uint32_t{si.geometry_emulation} << 24};
     s.add(words, sizeof words);
     s.add(&si.point_size, 4), s.add(&si.alpha_reference, 4);
     const uint8_t none = 0;
@@ -789,6 +791,26 @@ CgShaderStatus cg_shader_translate(const CgShaderCode* code, const CgShaderStage
             }
         } reset_table;
         Shader::Optimization::g_nvn2_miss_log_this = false;
+        // (geometry emulation, geometry_emulation_pass.cpp: which part of it this translation is)
+        using Shader::Optimization::GeometryEmulation;
+        struct ResetEmulation {
+            ~ResetEmulation() { Shader::Optimization::g_gs_emulation_mode = GeometryEmulation::None; }
+        } reset_emulation;
+        GeometryEmulation emulation = GeometryEmulation::None;
+        if (st == CG_SHADER_VERTEX && si.geometry_emulation == 1) {
+            emulation = GeometryEmulation::StoreVertex;
+        } else if (st == CG_SHADER_TESS_EVAL && si.geometry_emulation == 1) {
+            return done(CG_SHADER_UNSUPPORTED, "geometry emulation after a tessellation stage");
+        } else if (st == CG_SHADER_GEOMETRY) {
+            if (si.geometry_emulation > 2) return done(CG_SHADER_INVALID, "geometry_emulation is 0, 1 or 2");
+            if (si.input_topology > CG_SHADER_TRIANGLES_ADJACENCY) return done(CG_SHADER_INVALID, "no such input topology");
+            emulation = si.geometry_emulation == 2                               ? GeometryEmulation::Draw
+                        : si.geometry_emulation == 1 || fz.h.no_geometry_stages ? GeometryEmulation::Compute
+                                                                                 : GeometryEmulation::None;
+            static constexpr u32 kInputVertices[] = {1, 2, 4, 3, 6};
+            Shader::Optimization::g_gs_emulation_input_vertices = kInputVertices[si.input_topology];
+        }
+        Shader::Optimization::g_gs_emulation_mode = emulation;
         if (st == CG_SHADER_COMPUTE) {
             Shader::Optimization::g_nvn2_compute_ssbo_base = p.cs.ssbo ? p.cs.ssbo_at() : 0;
             Shader::Optimization::g_nvn2_compute_ssbo_count = p.cs.ssbo ? p.cs.ssbo : 16;
@@ -830,7 +852,8 @@ CgShaderStatus cg_shader_translate(const CgShaderCode* code, const CgShaderStage
             if (!fz.hooks.ir(fz.hooks.user, &hi, &program, &hook_why))
                 return done(CG_SHADER_REFUSED, hook_why ? hook_why : "refused by the game's hook");
         }
-        const Shader::RuntimeInfo rt = runtime_info(si, st, program);
+        Shader::RuntimeInfo rt = runtime_info(si, st, program);
+        if (emulation == GeometryEmulation::Compute) rt.fixed_state_point_size.reset();   // (no vertex output)
         if (st == CG_SHADER_FRAGMENT && fz.h.nan_guard) {
             uint32_t float_targets = 0;
             for (int i = 0; i < 8; i++)
@@ -843,6 +866,17 @@ CgShaderStatus cg_shader_translate(const CgShaderCode* code, const CgShaderStage
         r->spirv = Shader::Backend::SPIRV::EmitSPIRV(pinned ? fz.pinned : fz.profile, rt, program, bindings);
         if (assert_failed(why)) return done(CG_SHADER_EMIT_FAILED, why);
         reflect_program(program, r);
+        if (emulation == GeometryEmulation::Compute || emulation == GeometryEmulation::Draw) {
+            const auto& layout = Shader::Optimization::g_gs_emulation_result;
+            rf.stage = emulation == GeometryEmulation::Compute ? CG_SHADER_COMPUTE : CG_SHADER_VERTEX;
+            rf.geometry_output = static_cast<uint32_t>(program.output_topology);
+            rf.geometry_max_vertices = program.output_vertices;
+            rf.geometry_invocations = std::max<uint32_t>(program.invocations, 1);
+            rf.emulation_input_vertices = layout.input_vertices;
+            rf.emulation_region_vertices = layout.region_vertices;
+            rf.emulation_topology = layout.list == 1 ? 0 : layout.list == 2 ? 1 : 4;
+            rf.emulation_workgroup = Shader::Optimization::GS_EMULATION_WORKGROUP;
+        }
         r->questions = std::move(ask.asked);
         rf.questions = r->questions.data();
         rf.question_count = static_cast<uint32_t>(r->questions.size());

@@ -525,6 +525,14 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     Optimization::BlitConstantsPass(env, program);
 
     Optimization::GlobalMemoryToStorageBufferPass(env, program, normalized_host_info);
+    // (cradlekit) a geometry stage on a host without them: the stage before it stores its outputs, the stage itself
+    // becomes a compute program or the vertex stage that draws what that wrote (geometry_emulation_pass.cpp)
+    if (Optimization::g_gs_emulation_mode == Optimization::GeometryEmulation::Draw &&
+        program.stage == Stage::Geometry) {
+        program = Optimization::GeometryEmulationDraw(inst_pool, block_pool, program);
+    } else {
+        Optimization::GeometryEmulationPass(program);
+    }
     Optimization::GeometryCompactionPass(program, normalized_host_info);
     Optimization::TexturePass(env, program, normalized_host_info);
 
@@ -555,6 +563,7 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     CollectInterpolationInfo(env, program);
     AddNVNStorageBuffers(program);
     AddGlobalTables(program);   // (longshot: after the NVN ones, which the fallbacks index as they come)
+    Optimization::GeometryEmulationFinish(program);
     return program;
 }
 

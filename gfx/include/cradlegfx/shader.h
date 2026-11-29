@@ -109,7 +109,11 @@ typedef struct CgShaderStageInfo {
     uint8_t tess_primitive;        // tessellation evaluation: CG_SHADER_TESS_*
     uint8_t tess_spacing;          // CG_SHADER_SPACING_*
     uint8_t tess_clockwise;
-    uint8_t pad_;
+    // A geometry stage on a host without them (CgShaderHost.no_geometry_stages; gfx/shader/README.md, "Geometry
+    // emulation", has the buffers and the draw). The vertex stage before it: 1 also stores its outputs to the emulation's
+    // vertex buffer. The geometry stage: 0 the compute program when the host has no geometry stages (else the native
+    // stage), 1 the compute program on any host, 2 the vertex stage that draws what the compute program wrote
+    uint8_t geometry_emulation;
     float point_size;              // last pre-rasterisation stage that writes no point size: this one (0: 1.0)
     float alpha_reference;
     // task / mesh: the other stage of the pair's control section (NULL: a mesh stage without a task stage)
@@ -169,7 +173,9 @@ typedef struct CgShaderHost {
                                     // program needs them)
     uint8_t image_int64_atomics;    // VK_EXT_shader_image_atomic_int64's shaderImageInt64Atomics: SUATOM / SURED .64
                                     // on R64UI images (CG_SHADER_FMT_R64_UINT; the format's storage image atomics)
-    uint8_t pad3_[1];
+    // The host has no geometry stages (KosmicKrisp, Metal): a geometry stage translates as a compute program and a vertex
+    // stage (CgShaderStageInfo.geometry_emulation). 0, the default, is a host with them, as before this field
+    uint8_t no_geometry_stages;
 } CgShaderHost;
 
 // A question the translation asks about bound state, and its answer
@@ -329,6 +335,12 @@ typedef struct CgShaderReflection {
     // The questions the translation asked, each once, with the answer it used: the given one or the default
     const CgShaderAnswer *questions;
     uint32_t question_count;
+    // Geometry emulation (CgShaderStageInfo.geometry_emulation; gfx/shader/README.md): the compute program and the vertex
+    // stage that draws its output give these; 0 elsewhere
+    uint32_t emulation_input_vertices;    // vertices an input primitive lists in B1 (1 points ... 6 triangles with adjacency)
+    uint32_t emulation_region_vertices;   // vertices of B2 an input primitive's geometry invocation owns
+    uint32_t emulation_topology;          // what the vertex stage draws: 0 points, 1 lines, 4 triangles (lists; GL's numbers)
+    uint32_t emulation_workgroup;         // input primitives a compute workgroup takes (workgroup x)
 } CgShaderReflection;
 
 typedef struct CgShaderResult CgShaderResult;

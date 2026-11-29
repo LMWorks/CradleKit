@@ -8,6 +8,7 @@
 
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/frontend/ir/program.h"
+#include "shader_recompiler/object_pool.h"
 
 namespace Shader {
 struct HostTranslateInfo;
@@ -35,6 +36,24 @@ void LayerPass(IR::Program& program, const HostTranslateInfo& host_info);
 void VendorWorkaroundPass(IR::Program& program);
 void VerificationPass(const IR::Program& program);
 bool HasBrokenPattern(const IR::Program& program);
+
+// (cradlekit) Geometry stages as a compute program and a vertex stage (geometry_emulation_pass.cpp). The mode and the
+// input topology's vertices are set for the translation by its caller; the result is the compute program's layout
+enum class GeometryEmulation : u32 { None, StoreVertex, Compute, Draw };
+struct GeometryEmulationResult {
+    u32 input_vertices;    // vertices a primitive lists in B1
+    u32 region_vertices;   // vertices of B2 a primitive's invocation owns
+    u32 list;              // vertices a drawn primitive has (1, 2, 3)
+};
+constexpr u32 GS_EMULATION_WORKGROUP = 32;
+extern thread_local GeometryEmulation g_gs_emulation_mode;
+extern thread_local u32 g_gs_emulation_input_vertices;
+extern thread_local GeometryEmulationResult g_gs_emulation_result;
+GeometryEmulationResult GeometryEmulationLayout(const IR::Program& program, u32 input_vertices);
+void GeometryEmulationPass(IR::Program& program);
+void GeometryEmulationFinish(IR::Program& program);
+IR::Program GeometryEmulationDraw(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Block>& block_pool,
+                                  const IR::Program& geometry);
 
 // Dual Vertex
 void VertexATransformPass(IR::Program& program);

@@ -20,6 +20,10 @@
 //     --rounding R   "exact" (the default), "split" (exact, a product's error by Dekker's split: fused_fma 0) or "host"
 //                    (directed roundings to nearest: CgShaderHost.host_rounding)
 //     --grapnel      install Grapnel's OoT hooks (scene tone map on)
+//     --geometry-emulation
+//                    a host without geometry stages (CgShaderHost.no_geometry_stages): each geometry stage translates
+//                    as its compute program ("gs") and again as the vertex stage that draws its output ("gs-draw"), each
+//                    vertex stage again with its outputs stored for the emulation ("vs-store")
 // Every stage is translated once (by key) and counted once: ok, header-only, or failed with its status and reason.
 // A stage whose code area ends before the program does is "truncated", never ok.
 #include <algorithm>
@@ -58,6 +62,7 @@ struct Stage {
     const uint8_t* code = nullptr;
     uint32_t code_size = 0, control_size = 0;
     CgShaderStageInfo info{};
+    int variant = 0;   // (--geometry-emulation: 1 a vertex stage's store form, 2 a geometry stage's draw form)
     // results
     CgShaderStatus status = CG_SHADER_INVALID;
     std::string reason, val;
@@ -289,7 +294,7 @@ void usage() {
 extern "C" int cg_shader_tool_main(int argc, char** argv) {
     unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
     std::string validator, out_dir, tsv, host_name = "default", rounding = "exact";
-    bool keep = false, grapnel = false;
+    bool keep = false, grapnel = false, emulation = false;
     long limit = -1, only_stage = -1;
     size_t stack_mib = 32;
     std::vector<Input> inputs;
@@ -307,6 +312,7 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
         else if (a == "--host" && more) host_name = argv[++i];
         else if (a == "--rounding" && more) rounding = argv[++i];
         else if (a == "--grapnel") grapnel = true;
+        else if (a == "--geometry-emulation") emulation = true;
         else if (!a.empty() && a[0] == '-') return usage(), 2;
         else inputs.push_back(Input{a});
     }
@@ -328,6 +334,7 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
     if (rounding != "exact" && rounding != "split" && rounding != "host") return usage(), 2;
     host.host_rounding = rounding == "host";
     if (rounding == "split") host.fused_fma = 0;
+    host.no_geometry_stages = emulation;
     cg_shader_set_host(&host);
     if (grapnel) cg_shader_set_hooks(cg_shader_hooks_grapnel(1, nullptr));
 
@@ -357,6 +364,17 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
             if (!seen.insert(k).second) continue;
             per_input[s.input]++;
             work.push_back(i);
+        }
+        // (the emulation's other forms, after every stage's own)
+        const size_t own = work.size();
+        for (size_t w = 0; emulation && w < own; w++) {
+            const int st = stage_of(stages[work[w]]);
+            if (st != CG_SHADER_VERTEX && st != CG_SHADER_GEOMETRY) continue;
+            Stage copy = stages[work[w]];
+            copy.variant = st == CG_SHADER_VERTEX ? 1 : 2;
+            copy.info.geometry_emulation = static_cast<uint8_t>(copy.variant);
+            stages.push_back(copy);
+            work.push_back(stages.size() - 1);
         }
     }
     if (!validator.empty() && out_dir.empty()) {
@@ -434,7 +452,7 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
     // ---- report, per input
     FILE* tf = tsv.empty() ? nullptr : fopen(tsv.c_str(), "w");
     if (tf) fprintf(tf, "input\tfnv_key\tstage\tstatus\tus\tquestions\tspirv_words\tvalidation\treason\n");
-    static const char* const stage_names[] = {"vs", "fs", "gs", "tcs", "tes", "cs", "task", "mesh"};
+    static const char* const stage_names[] = {"vs", "fs", "gs", "tcs", "tes", "cs", "task", "mesh", "vs-store", "gs-draw"};
     int rc = 0;
     for (size_t in = 0; in < inputs.size(); in++) {
         std::map<std::string, size_t> by_status;
@@ -449,7 +467,7 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
             total++;
             const char* st = cg_shader_status_name(s.status);
             by_status[st]++;
-            const int stage = stage_of(s);
+            const int stage = s.variant ? 7 + s.variant : stage_of(s);
             auto& bs = by_stage[stage];
             if (s.status == CG_SHADER_OK) {
                 ok++, bs[0]++;
@@ -461,7 +479,7 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
             }
             if (tf)
                 fprintf(tf, "%zu\t%016llx\t%s\t%s\t%.0f\t%u\t%u\t%s\t%s\n", in, static_cast<unsigned long long>(s.fnv),
-                        stage >= 0 && stage < 8 ? stage_names[stage] : "?", st, s.ns / 1e3, s.questions, s.words, s.val.c_str(), s.reason.c_str());
+                        stage >= 0 && stage < 10 ? stage_names[stage] : "?", st, s.ns / 1e3, s.questions, s.words, s.val.c_str(), s.reason.c_str());
         }
         std::sort(times.begin(), times.end());
         double sum = 0;
@@ -469,7 +487,7 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
         printf("== %s: %zu stages (%zu programs listed)\n", inputs[in].path.c_str(), total, inputs[in].programs);
         for (const auto& [k, v] : by_status) printf("   %-18s %zu\n", k.c_str(), v);
         for (const auto& [stage, v] : by_stage)
-            printf("   stage %-5s ok %zu, failed %zu, spirv-val errors %zu\n", stage >= 0 && stage < 8 ? stage_names[stage] : "?", v[0], v[1], v[2]);
+            printf("   stage %-5s ok %zu, failed %zu, spirv-val errors %zu\n", stage >= 0 && stage < 10 ? stage_names[stage] : "?", v[0], v[1], v[2]);
         if (!validator.empty()) printf("   spirv-val: %zu of %zu translated stages invalid\n", val_err, ok);
         if (!times.empty())
             printf("   time per stage: mean %.2f ms, median %.2f ms, p99 %.2f ms, max %.2f ms\n", sum / times.size() / 1e3,

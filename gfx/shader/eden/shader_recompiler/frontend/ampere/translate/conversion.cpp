@@ -93,6 +93,31 @@ IR::F32 RoundIntegral(IR::IREmitter& ir, const IR::F32& value, u32 mode, IR::FpC
     }
 }
 
+// A float to bfloat16 bits (in the low half) with the rounding 0 nearest even, 1 down, 2 up, 3 toward zero; a NaN
+// the quiet 0x7fff, as F2FP.BF16's
+IR::U32 F32ToBf16(IR::IREmitter& ir, const IR::F32& f, u32 rnd) {
+    const IR::U32 u{ir.BitCast<IR::U32>(f)};
+    const IR::U1 nan{ir.IGreaterThan(ir.BitwiseAnd(u, ir.Imm32(0x7fffffffu)), ir.Imm32(0x7f800000u), false)};
+    IR::U32 r;
+    if (rnd == 0) {
+        const IR::U32 odd{ir.BitwiseAnd(ir.ShiftRightLogical(u, ir.Imm32(16u)), ir.Imm32(1u))};
+        r = ir.ShiftRightLogical(ir.IAdd(u, ir.IAdd(odd, ir.Imm32(0x7fffu))), ir.Imm32(16u));
+    } else {
+        // toward zero, then one step away from zero where the discarded bits are not zero and the direction is the
+        // sign's (down for a negative, up for a positive); an infinity stays (its discarded bits are zero)
+        const IR::U32 t{ir.ShiftRightLogical(u, ir.Imm32(16u))};
+        if (rnd == 3) {
+            r = t;
+        } else {
+            const IR::U1 inexact{ir.INotEqual(ir.BitwiseAnd(u, ir.Imm32(0xffffu)), ir.Imm32(0u))};
+            const IR::U1 negative{ir.ILessThan(u, ir.Imm32(0u), true)};
+            const IR::U1 away{ir.LogicalAnd(inexact, rnd == 1 ? negative : ir.LogicalNot(negative))};
+            r = IR::U32{ir.Select(away, ir.IAdd(t, ir.Imm32(1u)), t)};
+        }
+    }
+    return IR::U32{ir.Select(nan, ir.Imm32(0x7fffu), r)};
+}
+
 } // Anonymous namespace
 
 // A float to a half with a directed rounding (1 RM, 2 RP, 3 RZ), on the bits: toward zero by truncating the
@@ -169,12 +194,8 @@ void Visitor::F2I64() {
     const u32 src_size{x.Bits(84, 2)}, dst_size{x.Bits(75, 2)};
     const bool is_signed{x.Bit(72)};
     const IR::FpControl control{.no_contraction = true};
-    if (src_size == 3) {   // F64 source
-        if (s.kind != SrcKind::Reg) {
-            Fail("F2I.F64 source other than a register pair");
-        }
-        IR::F64 value{ir.PackDouble2x32(ir.CompositeConstruct(Get(s), GetHigh(s)))};
-        value = IR::F64{ir.FPAbsNeg(value, s.abs, s.neg)};
+    if (src_size == 3) {   // F64 source: a register pair, a constant pair, or an immediate (the double's high word)
+        IR::F64 value{GetD(s)};
         IR::F64 rounded;
         switch (x.Bits(78, 2)) {
         case 0: rounded = IR::F64{ir.FPRoundEven(value, control)}; break;
@@ -238,9 +259,7 @@ void Visitor::I2F() {
     if (src_size < 2) {
         const u32 bits{8u << src_size};
         v = ir.BitFieldExtract(v, ir.Imm32(select * bits), ir.Imm32(bits), is_signed);
-    } else if (select != 0) {
-        Fail("I2F byte select of a 32-bit source");
-    }
+    }   // (a 32-bit source has no select: nvdisasm decodes none)
     const u32 rnd{x.Bits(78, 2)};
     if (dst_size == 3) {
         const IR::F64 d{ir.ConvertIToF(64, 32, is_signed, v)};
@@ -281,10 +300,15 @@ void Visitor::I2F64() {
         if (x.Rd() != RZ) SetR(x.Rd() + 1, IR::U32{ir.CompositeExtract(pair, 1)});
         return;
     }
-    if (dst_size != 2) {
-        Fail("I2F from 64 bits to a half");
+    const IR::F32 f{ir.ConvertIToF(32, 64, is_signed, v, control)};
+    if (dst_size == 1) {   // (through the float, as the 32-bit sources' half results)
+        SetR(x.Rd(), ir.PackHalf2x16(ir.CompositeConstruct(f, ir.Imm32(0.0f))));
+        return;
     }
-    SetRF(x.Rd(), IR::F32{ir.ConvertIToF(32, 64, is_signed, v, control)});
+    if (dst_size != 2) {
+        Fail("I2F destination size");
+    }
+    SetRF(x.Rd(), f);
 }
 
 // I2FP.F32.S32 / .U32 (signed 74)
@@ -309,6 +333,9 @@ void Visitor::I2FP() {
 void Visitor::F2F() {
     const Src s{One(false)};
     const u32 src_size{x.Bits(84, 2)}, dst_size{x.Bits(75, 2)};
+    if (src_size == 2 && dst_size == 0) {   // F2F.BF16.F32 (nvdisasm's name of size 0 from a float)
+        return SetR(x.Rd(), F32ToBf16(ir, GetF(s), x.Bits(78, 2)));
+    }
     if (src_size < 1 || dst_size < 1) {
         Fail("F2F size");
     }

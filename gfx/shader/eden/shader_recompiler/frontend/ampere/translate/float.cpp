@@ -255,7 +255,7 @@ void Visitor::FloatSelect() {
 }
 
 void Visitor::Mufu() {
-    const u32 operation{x.Bits(74, 6)};
+    const u32 operation{x.Bits(74, 4)};   // (78-79: nvdisasm decodes nothing there)
     const Src s{One(false)};
     IR::F32 value;
     if (x.Bit(73)) {   // .F16: one half of the source (bits 60-61, odd: the high one); the result in the low half

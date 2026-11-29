@@ -179,7 +179,7 @@ void Visitor::Hmnmx2() {
     SetR(x.Rd(), ir.BitwiseOr(lo, ir.ShiftLeftLogical(hi, ir.Imm32(16u))));
 }
 
-// HADD2 / HMUL2 / HFMA2 .BF16_V2 (85): bfloat16 lanes, each result the exact value rounded once to bfloat16 (the
+// HFMA2 .BF16_V2 (85): bfloat16 lanes, each result the exact value rounded once to bfloat16 (the
 // product of two bfloat16s is exact in a float; the sum's error by TwoSum decides the ties). .RELU 79, .SAT 77
 void Visitor::Bf16Arith() {
     const u32 family{x.Opcode() & 0x1ff};
@@ -249,7 +249,9 @@ void Visitor::HalfArith() {
     if (family == 0x040) {
         return Hmnmx2();
     }
-    if (x.Bit(85) && family != 0x034 && family != 0x033) {   // (bits 84-86 are HSETP2's second predicate)
+    // .BF16_V2 (85) is HFMA2's (and HMNMX2's): nvdisasm decodes no such bit for HADD2 and HMUL2 (85 nothing there),
+    // and bits 84-86 are HSETP2's second predicate
+    if (x.Bit(85) && (family == 0x031 || family == 0x035)) {
         return Bf16Arith();
     }
     const Srcs s{AluSrcs(false, false, false)};

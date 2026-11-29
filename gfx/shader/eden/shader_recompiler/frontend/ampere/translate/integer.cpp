@@ -229,16 +229,18 @@ void Visitor::ImadHi() {
     SetR(x.Rd(), hi);
 }
 
-// IDP Rd, a, b, c (dp4a / dp2a): c plus a dot product. 73: a's parts signed, 74: b's bytes signed, 76: .2A, 77: .HI
+// IDP Rd, a, b, c (dp4a / dp2a): c plus a dot product. 73: a's parts signed, 74: b's bytes signed, 75: c negated, 76:
+// .2A, 77: .HI (with .2A; nvdisasm decodes no other field: each bit flipped)
 void Visitor::Idp() {
-    const Srcs s{AluSrcs(false, false, false)};
-    if (x.Bit(72) || x.Bit(75) || x.Bits(78, 3) != 0 || (!x.Bit(76) && x.Bit(77))) {
+    Srcs s{AluSrcs(false, false, false)};
+    if (!x.Bit(76) && x.Bit(77)) {
         Fail("IDP modifiers");
     }
+    s.c.neg = x.Bit(75);
     const bool signed_a{x.Bit(73)}, signed_b{x.Bit(74)}, two{x.Bit(76)};
     const u32 a_bits{two ? 16u : 8u}, b_first{x.Bit(77) ? 2u : 0u};
     const IR::U32 va{Get(s.a)}, vb{Get(s.b)};
-    IR::U32 res{Get(s.c)};
+    IR::U32 res{GetI(s.c)};
     for (u32 i = 0; i < (two ? 2u : 4u); ++i) {
         const IR::U32 pa{ir.BitFieldExtract(va, ir.Imm32(i * a_bits), ir.Imm32(a_bits), signed_a)};
         const IR::U32 pb{ir.BitFieldExtract(vb, ir.Imm32((b_first + i) * 8), ir.Imm32(8u), signed_b)};
@@ -582,14 +584,10 @@ void Visitor::PlopSign() {
 }
 
 // I2I.(U8|S8|U16|S16).S32.SAT Rd, b (0x238): the signed word clamped to the destination type's range, zero- or
-// sign-extended as the type says. The type at 76-78 in LDG's order (0 U8, 1 S8, 2 U16, 3 S16: the recorded
-// I2I.S8.S32.SAT has 1, I2I.U16.S32.SAT 2); the console's compiler writes only the saturating form, nvdisasm shows .SAT
-// on both, and no other field of theirs is set: anything else is refused
+// sign-extended as the type says. The type at 76-77 in LDG's order (0 U8, 1 S8, 2 U16, 3 S16: the recorded
+// I2I.S8.S32.SAT has 1, I2I.U16.S32.SAT 2); nvdisasm decodes no other field (each bit flipped), and shows .SAT on all
 void Visitor::I2I() {
-    const u32 type{x.Bits(76, 3)};
-    if (type > 3 || x.Bits(72, 4) != 0 || x.Bits(79, 2) != 0 || x.Bits(60, 2) != 0) {
-        Fail("I2I form");
-    }
+    const u32 type{x.Bits(76, 2)};
     const IR::U32 v{GetI(One(false, true, false))};
     const u32 bits{type < 2 ? 8u : 16u};
     const bool is_signed{(type & 1) != 0};

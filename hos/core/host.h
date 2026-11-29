@@ -105,6 +105,14 @@ uint64_t rt_call(Cpu *c, uint64_t fn, int n, ...);         // host -> guest, sec
 #define RT_RET_HOST 0x70200ff000ull                        // x30 sentinel inside the host-function window; a jump to
                                                            // it is a named fatal
 
+// ---- NVN capture and replay (nvn/cap_hos.c, CradleKit gfx/cap)
+void hos_cap_arm(void);                                    // CAPTURE=<file>: wraps the NVN procs; before rt_boot seals
+int hos_cap_replay_layout(int argc, char **argv);          // before mem_init: --replay's layout (MEM_AT); 1 for a replay
+int hos_cap_replay(int argc, char **argv);                 // --replay CAPTURE [options]: the exit code
+int hos_cap_tool(int argc, char **argv);                   // --cap info|verify|dump|images ...: the exit code
+void hos_cap_presented(uint64_t n);                        // after each present (present.c rt_frame_presented)
+void hos_cap_crash_note(void);                             // a replay's crash report: the NVN calls it made last
+
 // ---- guest memory (memory.c)
 typedef struct { uint64_t base, size; } RtRange;
 typedef struct { RtRange aslr, stack, heap, alias, kernel, hostfn; uint64_t pool; } RtGuestLayout;

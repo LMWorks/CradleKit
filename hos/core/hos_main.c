@@ -319,6 +319,7 @@ static void crash_handler(const PlatCrash *x) {
     if (lazy_err)
         rt_logf("  lazy heap commit failed: error %u at %#llx, commit limit reached?\n", lazy_err, (unsigned long long)lazy_at);
 #endif
+    hos_cap_crash_note();   // a capture replay: the NVN calls it made last
     uint64_t f = x->module ? 0 : lifted_function(rip);
     if (f) rt_logf("  in lifted function f_%llx = %s\n", (unsigned long long)f, ldr_describe(f, d, sizeof d));
     for (int i = 0; i < x->nframes; i++) {   // abort and invalid parameter: where the host code called it
@@ -626,7 +627,8 @@ static int selftest(void) {
 
 static int usage(const char *argv0) {
     fprintf(stderr, "usage: %s [--exefs DIR] [--romfs DIR] [--profile DIR] [--set KEY=VALUE ...] [--version] [--help] "
-                    "[--selftest | --probe-loader | --boot | --seconds S [--shot PNG]]\n", argv0);
+                    "[--selftest | --probe-loader | --boot | --seconds S [--shot PNG]]\n"
+                    "       %s --replay CAPTURE [replay options] | --cap info|verify|dump|images ...\n", argv0, argv0);
     return 2;
 }
 
@@ -689,6 +691,10 @@ int hos_main(int argc, char **argv) {
             fprintf(stderr, "--set %s: not KEY=VALUE\n", argv[i]);
             return 2;
         }
+    // --cap info|verify|dump|images ...: the NVN capture tool (nvn/cap_hos.c), no game needed
+    if (argc >= 2 && !strcmp(argv[1], "--cap")) return hos_cap_tool(argc - 2, argv + 2);
+    // --replay CAPTURE ...: the capture's memory layout for mem_init (MEM_AT)
+    int replay = hos_cap_replay_layout(argc, argv);
     mem_init();   // first: claim the guest address space before anything else can land there; reads the settings
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
@@ -702,6 +708,10 @@ int hos_main(int argc, char **argv) {
     cfg = (RtConfig){.exefs = rt_default_exefs, .romfs = rt_default_romfs, .profile = rt_default_profile,
                      .gpu = cfg_get("GPU")};
     portable_paths(&cfg);   // command-line paths below still win
+    if (replay) {
+        log_open(0);
+        return hos_cap_replay(argc - 2, argv + 2);
+    }
     const char *mode = NULL;
     for (int i = 1; i < argc; i++) {
         const char **path = !strcmp(argv[i], "--exefs") ? &cfg.exefs : !strcmp(argv[i], "--romfs") ? &cfg.romfs
@@ -742,6 +752,7 @@ int hos_main(int argc, char **argv) {
             if (why) rt_log("console: left as is: %s", why);
         }
         cfg.boot = cfg.seconds > 0;   // --seconds starts the game like --boot, with its checkpoints
+        hos_cap_arm();                // CAPTURE: the NVN recorder wraps the procs before the boot seals them
         rt_boot();
         return 0;
     }
@@ -750,7 +761,7 @@ int hos_main(int argc, char **argv) {
 #ifdef _WIN32
     if (!strcmp(mode, "--probe-commit-later")) return probe_commit_later();
 #endif
-    if (!strcmp(mode, "--boot")) { cfg.boot = 1; rt_boot(); return 0; }
+    if (!strcmp(mode, "--boot")) { cfg.boot = 1; hos_cap_arm(); rt_boot(); return 0; }
     fprintf(stderr, "%s: unknown option '%s'\n", argv[0], mode);
     return usage(argv[0]);
 }

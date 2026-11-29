@@ -169,6 +169,53 @@ a few ULP, not bit for bit (NVIDIA's Vulkan gives MUFU's own for EX2 / LG2 / RCP
 TANH); a host without double precision (`CgShaderHost.float64`) refuses the double arithmetic and the CUDA slow
 paths with a reason, where the conversions from and to doubles take Eden's lossy `LowerFp64ToFp32`.
 
+**Against the whole encoding space** (`gfx/tests/ampere_opcode_table.py`, its output `ampere_opcode_table.tsv`;
+2026-11-30). CUDA 12.8's nvdisasm (`-b SM87`) was given generated encodings of every 12-bit opcode and mutations of
+the valid ones (generated only: no game's code) until no round found more; 548 opcodes have valid encodings
+(141,113 found), 522 of them with a name (159 mnemonics), 26 that nvdisasm accepts and prints no text for. Each valid encoding was then translated on its own
+(`x_ampere_each`: a compute program of a NOP, the instruction, EXIT). The table keeps per opcode the mnemonics and
+modifiers nvdisasm gave and the translator's counts and reasons, no text of NVIDIA's. Encodings nvdisasm prints
+with an invalid sub-field (`INVALIDn`, `???n`) or with no text at all are counted apart: no compiler writes them.
+Opcode 0x9a2, which Ryujinx's `DecoderAmpere.cs` lists as a store, has no valid SM87 encoding (20,104 candidates from
+the store patterns all rejected): not an instruction of this GPU.
+
+Taken on from the table (each with its source in the code): AL2P; the other forms of P2R / R2P (a constant or uniform
+mask), UR2UP, UP2UR with a merge source, PLOP3 / UPLOP3 of signs (0x21d / 0x21e and the uniform 0x29d-0x29f),
+UIADD3.64, UBMSK; IMAD's ignored 81-83, IMAD.WIDE / IMAD.HI with a negated C pair (two's complement, with .X the
+bitwise not), FLO's predicate (a bit was found), VABSDIFF's predicate (the carry of the addition) and VABSDIFF4 (the
+bytes' differences, with .ACC summed onto C), IDP's negated C, I2I's other forms, SGXT of a width known zero;
+MUFU's operation field (74-77; 78-79 nothing), F2I from an immediate or constant double, I2F from 64 bits to a half,
+F2F.BF16.F32, F2FP.SATFINITE (and .MERGE_C's half converted as PACK_AB's); HADD2 / HMUL2 without BF16 (bit 85 is
+HFMA2's and HMNMX2's only); the texture residency predicate (TEX, TLD, TLD4, TXD: Eden's sparse forms), TEX's LOD
+clamp (modes 4 and 5, the clamp in the array word's high half as NAK has it), TXD without a scalar form (its bit 60 is
+nothing); the surface instructions' fault predicates (SULD: residency, SUATOM: false); ATOMS.EXCH.64; the remaining
+no-op forms (WARPSYNC of a register, constant or uniform mask; BMOV.32 of a convergence barrier; NANOSLEEP; CCTL,
+CCTLL, CCTLT; PMTRIG). FLO's, VABSDIFF's, IMAD's, IDP's and F2FP.SATFINITE's definitions are CUDA probes on Ada (the
+instruction patched in an sm_89 kernel, against a model), checked by `ampere_extra_pack.py`'s rows: they rest on Ada
+alone (no Orin recording has them). A program starting with a guarded instruction or a KILL is now refused with a
+reason (it had aborted in the SPIR-V back end); an HMMA whose register tuples pass R254 too (it had taken minutes).
+
+Of the 522 named opcodes the translator takes every valid form of 349 and some of 61 (410; 365 at the start of this
+round, with 62 opcodes new); 80 have no form taken and 32 only forms with an invalid sub-field. By encodings: 78,382
+taken, 13,099 refused. Still refused and reachable from NVN 2: IPA at an offset (interpolateAtOffset) and with an
+immediate or constant multiplier (0x926, 0xb26); ALD of an output (a tessellation control program reading its own)
+and ALD / AST addressed by a uniform register (0x521, 0x522); LDTRAM; PIXLD's other forms; the texture instructions'
+.B forms with a constant handle (0xb62, 0xb65, 0xb68, 0xb6b, 0xb6e, 0xb71); TEX / TLD4 .SCR with more than four
+sources (Orbitals' programs have them: how they split is not known); TXQ's other queries; SUQUERY; the surface forms
+0x79x / 0xf9x; SUST with a mask other than the first channels; the 64-bit shared and surface atomics but the exchange,
+global 64-bit INC / DEC, and the image and global wrapping INC / DEC the SPIR-V back end has no instruction for;
+HFMA2.BF16 with .F32 / .FTZ / .H0_NH1, HMNMX2 .F32 / .FTZ, F2IP's other forms (.S8, .RELU, .NTZ, C's high half), I2IP,
+MUFU.F16 and F2I.F16 of an immediate; LDC .IL / .ISL; the special registers nvdisasm has no name for or that only a
+debugger reads.
+
+Refused as CUDA-only (no graphics or compute API of NVN 2 reaches them; for a later decision): LDGSTS, LDGDEPBAR,
+ARRIVES (asynchronous copies to shared memory); BMMA, DMMA, IMMA's other shapes, HMMA's other sizes, LDSM / MOVM's
+other modes (tensor core forms beyond those taken); LD / ST / ATOM on generic addresses and QSPC; CALL through a
+register or a constant and CALL.REL / .ABS .NOINC, JMP, JMX, JMXU, BRX / BRXU with no table (function pointers);
+RPCMOV, BMOV.64 ATEXIT_PC, BPT (the exception, exit-handler and trap machinery); GETLMEMBASE, SETLMEMBASE, SETCTAID,
+B2R, R2B; BAR with a barrier id or count in a register, .ARV, .RED, .SCAN (named barriers and __syncthreads_count:
+SPIR-V has no form for them); UCLEA, ULDC's absolute form (0x8b8), UF2FP, F2FP.RS; FOOTPRINT (no NVN API known).
+
 ## Changes to the vendored code
 
 Marked `(cradlekit)` in the files:

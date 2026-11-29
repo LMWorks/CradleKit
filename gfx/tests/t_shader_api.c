@@ -257,6 +257,22 @@ static void ampere_tests(void) {
         INSN(0x94dull | G7, 7ull << 23),
         {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
     translate_has("suld_sust_uniform", sur, 5, 98 /* OpImageRead */);
+    // LDS R0, [RZ]; ISETP.NE P0, R0, RZ; IADD3 R1, RZ, 1, RZ; @P0 SUATOM.D.1D.INC R1, [RZ], R0, c[2][0x30] (operation
+    // 3 at 87-90; the wrapping increment, a compare-exchange loop inside the guarded block whose R1 a phi merges);
+    // STS [RZ], R1; RED.E.DEC on an address from shared memory (the global fallback's loop); EXIT
+    static const uint32_t wrap[10][4] = {
+        INSN(0x984ull | G7 | 0ull << 16 | 255ull << 24, 4ull << 9),
+        INSN(0x20cull | G7 | 0ull << 24 | 255ull << 32, 5ull << 12 | 7ull << 17 | 7ull << 20 | 7ull << 23),
+        INSN(0x810ull | G7 | 1ull << 16 | 255ull << 24 | 1ull << 32, 255ull | 7ull << 17 | 7ull << 20 | 0xfull << 23),
+        INSN(0x593ull | 0ull << 12 | 1ull << 16 | 255ull << 24 | 0ull << 32 | (0x30ull / 4) << 40 | 2ull << 54,
+             7ull << 17 | 3ull << 23),
+        INSN(0x388ull | G7 | 255ull << 24 | 1ull << 32, 4ull << 9),
+        INSN(0x984ull | G7 | 2ull << 16 | 255ull << 24 | 4ull << 40, 4ull << 9),
+        INSN(0x984ull | G7 | 3ull << 16 | 255ull << 24 | 8ull << 40, 4ull << 9),
+        INSN(0x98eull | G7 | 2ull << 24 | 0ull << 32, 1ull << 8 | 4ull << 23),
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    translate_has("atomic_wrap_loops", wrap, 10, 246 /* OpLoopMerge */);
 
     // IPA.PASS.OFFSET R0, a[0x80], R4 (generic 0's x at the offset R4: 76-77 = 2), the same with an immediate offset
     // (0x926), then EXIT: R0 is colour target 0's red, GLSL's InterpolateAtOffset (78) of the generic

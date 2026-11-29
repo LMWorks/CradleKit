@@ -63,6 +63,8 @@ class Options:
     # the waits only: the exit depends on nothing else that changes from pass to pass (hoisting could make it endless),
     # or the loop stores nothing (a spin with a pass limit, which would otherwise always run out). A loop that ends on
     # a count while it works keeps the optimisations the barrier forbids. Anything not followed gets the barrier.
+    # 'exit_load' and 'wait' look at the loop's call-free cycles through the back-edge (gen.py call_free_loop),
+    # wherever the loop is entered (a spin wait entered at its load after a yield head: Orbitals main+0x377aa0).
     loop_barrier_scope: str = 'wait'
     # ADRP+ADD pairing in discovery stops at an instruction that writes the ADRP's register in between (Orbitals issue
     # #40: a false function start split a switch). DKB lacks it.
@@ -102,7 +104,7 @@ class Options:
     # 'all'       every branch to an earlier instruction of the function (and a jump table with such a case), as
     #             Grapnel: no loop can run for ever without polling, save one that only leaves through rt_dispatch
     #             (an unresolved computed branch) or a call (the callee's own loops and the runtime poll there);
-    # 'call_free' loops with no call on their path (the natural loop, as loop_barrier_scope's): the cheaper set, and
+    # 'call_free' loops with a cycle that passes no call (gen.py call_free_loop, as loop_barrier_scope's): cheaper, and
     #             enough when the runtime also polls on SVCs and dispatch; a loop that calls only loop-free functions
     #             is then never polled;
     # 'barrier'   only the loops loop_barrier marks (its scope's): the waits on memory, the ones that may spin on

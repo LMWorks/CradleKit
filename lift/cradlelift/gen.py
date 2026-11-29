@@ -113,6 +113,44 @@ def loop_body(succ, head, back):
     return sorted(body)
 
 
+CALLS = ('bl', 'blr', 'trap')
+
+
+def call_free_loop(succ, kinds, head, back):
+    """The call-free part of the loop of the back-edge back -> head (instruction indices) over the flow succ: the
+    instructions on a path head -> ... -> back that passes no call (kinds[i] in CALLS) and does not pass head again,
+    sorted; None when every such path passes a call (the loop is not call-free). Unlike loop_body it also holds for a
+    loop entered in its middle (an irreducible loop: Orbitals main+0x377aa0, `yield; ldrb; tbnz -> yield` entered at
+    the ldrb), whose backward walk from the back-edge leaves the loop through the other entry and reaches calls that
+    are not on its cycle, so loop_body made it look as if it called."""
+    def cut(i):
+        return [] if i < len(kinds) and kinds[i] in CALLS else succ[i]
+    fwd, todo = {head}, [head]
+    while todo:
+        n = todo.pop()
+        for s in cut(n):
+            if s != head and s not in fwd:
+                fwd.add(s)
+                todo.append(s)
+    if back not in fwd or head not in cut(back) or (head < len(kinds) and kinds[head] in CALLS):
+        return None
+    preds = {}
+    for i in fwd:
+        for s in cut(i):
+            if s in fwd:
+                preds.setdefault(s, []).append(i)
+    body, todo = {head, back}, [back]
+    while todo:
+        n = todo.pop()
+        if n == head:
+            continue
+        for p in preds.get(n, ()):
+            if p not in body:
+                body.add(p)
+                todo.append(p)
+    return sorted(body)
+
+
 def loop_reads_exit(insns, head, back, entry, patched, spanned, scope='exit_load', body=None):
     """Why the call-free loop [head, back] (instruction indices; back is its back-edge) needs the compiler barrier, or
     0 (options.loop_barrier_scope). Its ways out are its conditional branches, its computed branches and its returns;
@@ -872,18 +910,22 @@ class Emitter:
         for ins in insns:
             calls.append(calls[-1] + (ins.kind in ('bl', 'blr', 'trap')))
         # Scope 'all' keeps Orbitals' rule (no call in the linear range [head, back-edge]) so its output is unchanged;
-        # the narrower scopes look at the natural loop (loop_body), where a call off the loop's path does not count.
+        # the narrower scopes look at the loop's call-free cycles (call_free_loop), where a call off the loop's path does
+        # not count, wherever the loop is entered.
         # A function whose computed branches are not all resolved has no trustworthy flow: the linear range then.
         loop_succ = None if opt.loop_barrier_scope == 'all' else (succ or (self.flow(insns, entry, end, tables)
                                                                            if local else None))
 
+        kinds = [ins.kind for ins in insns]
+
         def loop_nodes(back, head):
-            return loop_body(loop_succ, head, back) if loop_succ is not None else range(head, back + 1)
+            # the call-free cycles through the back-edge, wherever the loop is entered (call_free_loop)
+            return call_free_loop(loop_succ, kinds, head, back) if loop_succ is not None else range(head, back + 1)
 
         def loop_call_free(back, head):
             if loop_succ is None:
                 return calls[back] == calls[head]
-            return not any(insns[n].kind in ('bl', 'blr', 'trap') for n in loop_nodes(back, head) if n < len(insns))
+            return loop_nodes(back, head) is not None
 
         why_cache = {}
         marked = self.dirty_marks_plan(insns, entry, end, labels, guards) if opt.dirty_marks else {}

@@ -52,6 +52,33 @@ poll:
 """
 
 
+# Orbitals main+0x377aa0's shape: a spin wait whose head is a yield, entered at the load after it from a lock loop
+# that calls on its other path.
+MID = r"""
+    .arch armv8.1-a
+    .text
+    .p2align 2
+    .globl mid
+mid:
+    stp x29, x30, [sp, #-16]!
+again:
+    swpab w25, w8, [x24]
+    tbnz w8, #0, load           // enters the wait at its load
+    bl leaf
+    b again
+    .globl spin
+spin:
+    yield
+load:
+    ldrb w8, [x26, #0x500]
+    tbnz w8, #0, spin           // the back-edge: to the yield
+    b again
+    .globl leaf
+leaf:
+    ret
+"""
+
+
 def word(img, addr):
     o = addr - sample.BASE
     return int.from_bytes(img[o:o + 4], 'little')
@@ -111,6 +138,21 @@ class Gen(unittest.TestCase):
         self.assertEqual(manifest['stats']['patched_sites'], 1)
         self.compile(out)
         self.compile(out, ['RT_EXCL_CAS', 'RT_GLOBALS_HIDDEN'])
+
+    def test_entered_mid_body(self):
+        # the spin wait of MID (below), entered at its load: its back-edge gets the barrier under every scope, and the
+        # C compiles for both hosts (self.compile: arm64 and x86-64)
+        img, syms = sample.build(MID)
+        exefs = sample.exefs(img, [syms['mid'] - sample.BASE, syms['leaf'] - sample.BASE])
+        for scope in ('wait', 'exit_load', 'all'):
+            prof = sample.WORK / f'mid-{scope}.toml'
+            prof.write_text(f'name = "mid"\n[options]\nloop_barrier_scope = "{scope}"\n')
+            out = sample.WORK / f'out-mid-{scope}'
+            shutil.rmtree(out, ignore_errors=True)
+            self.assertEqual(gen.run(profile.load(prof), exefs, out, jobs=1), 0)
+            t = self.text(out)
+            self.assertIn(f'{{ __asm__ volatile("" ::: "memory"); goto L_{syms["spin"]:x}; }}', t, scope)
+            self.compile(out)
 
     def test_scope_all(self):
         t = self.text(self.lift('all', 'loop_barrier_scope = "all"\n'))

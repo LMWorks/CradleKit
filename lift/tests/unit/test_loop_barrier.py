@@ -6,7 +6,7 @@ does not. The instructions are written as the lifter's C before register locals 
 import unittest
 from types import SimpleNamespace as I
 
-from cradlelift.gen import loop_body, loop_reads_exit
+from cradlelift.gen import call_free_loop, loop_body, loop_reads_exit
 
 ENTRY = 0x1000
 
@@ -122,6 +122,30 @@ class LoopBody(unittest.TestCase):
         # 0: head  1: b.eq -> 3  2: op  3: b.ne -> 0 (back-edge)  4: after
         succ = [[1], [3, 2], [3], [0, 4], []]
         self.assertEqual(loop_body(succ, 0, 3), [0, 1, 2, 3])
+
+
+class EnteredMidBody(unittest.TestCase):
+    """A spin wait entered at its load, after the yield at its head (Orbitals main+0x377aa0):
+    0: yield (head)  1: ldrb w8, [x26, #0x500]  2: tbnz w8, #0 -> 0 (back-edge)  3: b 5
+    4: swpab  -> 1 (the other entry: tbnz into the loop's middle)  5: bl  6: b 4"""
+    KINDS = ['op', 'op', 'bcond', 'b', 'bcond', 'bl', 'b']
+    SUCC = [[1], [2], [0, 3], [5], [1, 5], [6], [4], []]
+
+    def test_call_free_loop(self):
+        # loop_body walks back from the back-edge out through the other entry, up to the call; the call-free cycle
+        # through the back-edge is the three instructions
+        self.assertIn(5, loop_body(self.SUCC, 0, 2))
+        self.assertEqual(call_free_loop(self.SUCC, self.KINDS, 0, 2), [0, 1, 2])
+
+    def test_every_cycle_calls(self):
+        # 0: head  1: bl  2: b.ne -> 0: no call-free cycle through the back-edge
+        self.assertIsNone(call_free_loop([[1], [2], [0, 3], []], ['op', 'bl', 'bcond'], 0, 2))
+
+    def test_exit_load(self):
+        insns = [op('/* hint */'), I(kind='op', code='{ uint64_t ea = c->x[26] + 0x500ull; uint64_t v = LD8(ea); '
+                                         'c->x[8] = (uint64_t)(v); }', cond=None, target=None),
+                 bcond('((c->x[8] >> 0) & 1) != 0', 0)]
+        self.assertEqual(loop_reads_exit(insns, 0, 2, ENTRY, {}, {}, 'wait', [0, 1, 2]), 'load_invariant_pure')
 
 
 if __name__ == '__main__':

@@ -6,7 +6,7 @@ does not. The instructions are written as the lifter's C before register locals 
 import unittest
 from types import SimpleNamespace as I
 
-from cradlelift.gen import loop_reads_exit
+from cradlelift.gen import loop_body, loop_reads_exit
 
 ENTRY = 0x1000
 
@@ -110,6 +110,18 @@ class LoopBarrier(unittest.TestCase):
                 op('c->x[2] = c->x[2] + 0x1ull;'), op('subs64(c, c->x[2], c->x[3]);'), bcond('COND_CC(c)', 0)]
         self.assertFalse(why(work, scope='wait'))
         self.assertEqual(why(work, scope='exit_load'), 'load_invariant')
+
+
+class LoopBody(unittest.TestCase):
+    def test_call_off_the_path_is_not_in_the_loop(self):
+        # 0: head  1: cbnz -> 4 (leaves)  2: ...  3: b 0 (back-edge)  4: bl (outside the loop)  5: ret
+        succ = [[1], [4, 2], [3], [0], [5], []]
+        self.assertEqual(loop_body(succ, 0, 3), [0, 1, 2, 3])
+
+    def test_inner_branches_stay_in(self):
+        # 0: head  1: b.eq -> 3  2: op  3: b.ne -> 0 (back-edge)  4: after
+        succ = [[1], [3, 2], [3], [0, 4], []]
+        self.assertEqual(loop_body(succ, 0, 3), [0, 1, 2, 3])
 
 
 if __name__ == '__main__':

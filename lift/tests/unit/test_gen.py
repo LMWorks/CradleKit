@@ -42,7 +42,10 @@ out:
 callee:
     add x6, x6, #1
     cmp x6, x7
-    b.ne callee                 // a loop without calls: options.loop_barrier
+    b.ne callee                 // a register-only loop: a barrier only under loop_barrier_scope = "all"
+poll:
+    ldr w10, [x11]
+    cbnz w10, poll              // exits on a load the loop does not change: a barrier under every scope
     stlr x6, [x8]               // options.stlr
     mrs x9, cntfrq_el0          // options.cntfrq
     ret
@@ -99,7 +102,7 @@ class Gen(unittest.TestCase):
         self.assertIn('if (!rt_patch_on[1]) {', t)
         self.assertIn('if (rt_patch_on[0] && !rt_guard_ptr(', t)
         self.assertIn('if (rt_patch_on[0]) {', t)
-        self.assertIn('__asm__ volatile("" ::: "memory");', t)
+        self.assertEqual(t.count('__asm__ volatile("" ::: "memory");'), 1)   # the poll loop only
         self.assertIn('__ATOMIC_SEQ_CST);', t)
         self.assertIn('rt_tick_hz()', t)
         self.assertIn('CRADLELIFT_GENERATED_FROM_GAME_CODE', t)
@@ -107,6 +110,10 @@ class Gen(unittest.TestCase):
         self.assertEqual(manifest['stats']['patched_sites'], 1)
         self.compile(out)
         self.compile(out, ['RT_EXCL_CAS', 'RT_GLOBALS_HIDDEN'])
+
+    def test_scope_all(self):
+        t = self.text(self.lift('all', 'loop_barrier_scope = "all"\n'))
+        self.assertEqual(t.count('__asm__ volatile("" ::: "memory");'), 2)   # callee and poll; spin has its gate
 
     def test_legacy_dkb_forms(self):
         out = self.lift('dkb', 'stlr = "release"\ncntfrq = "19200000ull"\nloop_barrier = false\nsetjmp = "callsite"\n'

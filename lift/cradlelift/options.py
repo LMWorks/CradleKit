@@ -72,7 +72,7 @@ class Options:
     # the waits only: the exit depends on nothing else that changes from pass to pass (hoisting could make it endless),
     # or the loop stores nothing (a spin with a pass limit, which would otherwise always run out). A loop that ends on
     # a count while it works keeps the optimisations the barrier forbids. Anything not followed gets the barrier.
-    loop_barrier_scope: str = 'all'
+    loop_barrier_scope: str = 'wait'
     # ADRP+ADD pairing in discovery stops at an instruction that writes the ADRP's register in between (Orbitals issue
     # #40: a false function start split a switch). DKB lacks it.
     adrp_clobber_check: bool = True

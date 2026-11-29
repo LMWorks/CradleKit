@@ -13,5 +13,6 @@ code_mods = true                    # gen --mods / --image and RT_IMAGE_PATCHES,
 
 # To reproduce Orbitals' lifter @ c7036a4 byte for byte (tools/equiv.py), add:
 # lazy_fcmp = false
+# loop_barrier_scope = "all"
 # pac_branches = "ret"
 # tool_name = "recomp"

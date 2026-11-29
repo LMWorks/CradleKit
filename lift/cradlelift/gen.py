@@ -73,7 +73,27 @@ def reads_of(code):
     return {r for r, n in refs.items() if n > targets.get(r, 0)}
 
 
-def loop_reads_exit(insns, head, back, entry, patched, spanned, scope='exit_load'):
+def loop_body(succ, head, back):
+    """The natural loop of the back-edge back -> head over the flow succ (Lifter.flow): head and every instruction
+    from which back is reachable without passing head, sorted. A call off the loop's path (a `bl` on a branch that
+    leaves it) is then not part of the loop, as it is not in the linear range [head, back]."""
+    preds = {}
+    for i, ss in enumerate(succ):
+        for t in ss:
+            preds.setdefault(t, []).append(i)
+    body, todo = {head, back}, [back]
+    while todo:
+        n = todo.pop()
+        if n == head:
+            continue
+        for p in preds.get(n, ()):
+            if p not in body:
+                body.add(p)
+                todo.append(p)
+    return sorted(body)
+
+
+def loop_reads_exit(insns, head, back, entry, patched, spanned, scope='exit_load', body=None):
     """Why the call-free loop [head, back] (instruction indices; back is its back-edge) needs the compiler barrier, or
     0 (options.loop_barrier_scope). Its ways out are its conditional branches, its computed branches and its returns;
     the registers those decide on (and, when a condition reads the flags, the registers of every flag-setting
@@ -83,7 +103,7 @@ def loop_reads_exit(insns, head, back, entry, patched, spanned, scope='exit_load
     depends on nothing else that changes from pass to pass ('..._pure'), or the loop stores nothing ('..._nostore', a
     spin with a pass limit). Anything not followed needs it too: a patched or spanned word, inline asm, a runtime call,
     a helper that writes vector registers unseen."""
-    body = range(head, back + 1)
+    body = range(head, back + 1) if body is None else body
     want, flag_conds = set(), False
     for i in body:
         ins, a = insns[i], entry + 4 * i
@@ -712,6 +732,19 @@ class Emitter:
         calls = [0]
         for ins in insns:
             calls.append(calls[-1] + (ins.kind in ('bl', 'blr', 'trap')))
+        # Scope 'all' keeps Orbitals' rule (no call in the linear range [head, back-edge]) so its output is unchanged;
+        # the narrower scopes look at the natural loop (loop_body), where a call off the loop's path does not count.
+        # A function whose computed branches are not all resolved has no trustworthy flow: the linear range then.
+        loop_succ = None if opt.loop_barrier_scope == 'all' else (succ or (self.flow(insns, entry, end, tables)
+                                                                           if local else None))
+
+        def loop_nodes(back, head):
+            return loop_body(loop_succ, head, back) if loop_succ is not None else range(head, back + 1)
+
+        def loop_call_free(back, head):
+            if loop_succ is None:
+                return calls[back] == calls[head]
+            return not any(insns[n].kind in ('bl', 'blr', 'trap') for n in loop_nodes(back, head) if n < len(insns))
 
         k = None
         for i, ins in enumerate(insns):
@@ -749,13 +782,14 @@ class Emitter:
                 if self.spins.get(a) == ins.target and entry <= ins.target < end:
                     j = f'rt_spin_gate(c, {hx(ins.target)}); {j}'   # a pass of a spin wait
                     self.stats['spin_gates'] += 1
-                elif opt.loop_barrier and entry <= ins.target <= a and calls[i] == calls[(ins.target - entry) // 4]:
+                elif opt.loop_barrier and entry <= ins.target <= a and loop_call_free(i, (ins.target - entry) // 4):
                     # A loop without calls: guest loads are plain C loads, so clang may hoist one another thread
-                    # changes out of the loop and leave a jmp to itself (Orbitals' main+0x27ebb20). The barrier makes
-                    # every pass reload memory, as the guest does.
+                    # changes out of the loop and leave a jmp to itself (the first lifted game's main+0x27ebb20). The
+                    # barrier makes every pass reload memory, as the guest does.
+                    hd = (ins.target - entry) // 4
                     why = 'all' if opt.loop_barrier_scope == 'all' else \
-                        loop_reads_exit(insns, (ins.target - entry) // 4, i, entry, self.patched, self.spanned,
-                                        opt.loop_barrier_scope)
+                        loop_reads_exit(insns, hd, i, entry, self.patched, self.spanned, opt.loop_barrier_scope,
+                                        loop_nodes(i, hd))
                     if why:
                         j = f'__asm__ volatile("" ::: "memory"); {j}'
                         self.stats['loop_barriers'] += 1

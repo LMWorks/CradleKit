@@ -841,6 +841,28 @@ SI void sv_sha_misc(Cpu *c, int op, int d, int n, int m) { // 0 SHA1SU0, 1 SHA1S
     memcpy(&c->v[d], r, 16);
 }
 
+// ---- dot product (ARMv8.2 DotProd: UDOT, SDOT, vector and by element; Orbitals' and OoT's main have UDOT)
+// Each 32-bit lane of the accumulator adds the four products of the corresponding bytes of a and b (b's group gi for
+// the by-element form, gi < 0: the same group), modulo 2^32; Q = 0 clears the upper half.
+SI u128 simd_dot(u128 acc, u128 a, u128 b, int sgn, int gi, int Q) {
+    uint8_t x[16], y[16];
+    uint32_t r[4];
+    memcpy(x, &a, 16);
+    memcpy(y, &b, 16);
+    memcpy(r, &acc, 16);
+    for (int e = 0; e < 4; e++) {
+        int g = gi < 0 ? e : gi;
+        uint32_t s = 0;
+        for (int k = 0; k < 4; k++)
+            s += sgn ? (uint32_t)((int32_t)(int8_t)x[4 * e + k] * (int32_t)(int8_t)y[4 * g + k])
+                     : (uint32_t)x[4 * e + k] * (uint32_t)y[4 * g + k];
+        r[e] += s;
+    }
+    u128 out;
+    memcpy(&out, r, 16);
+    return Q ? out : (u128)(uint64_t)out;
+}
+
 // ---- loads / stores of lanes
 SI uint64_t simd_ld(uint64_t a, int sz) {
     switch (sz) {

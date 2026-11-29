@@ -37,6 +37,10 @@ def runs(quick, jobs):
         ('simd', [PY, 'tests/diff/simd.py'] + enc + j, True),
         ('simd fp16 (max)', [PY, 'tests/diff/simd.py', '--model', 'max', '--filter', '0EF8F800/9FFFFC00',
                              '--cases', '50'] + j, True),
+        ('simd dot (max)', [PY, 'tests/diff/simd.py', '--model', 'max', '--filter', '0E809400/9FE0FC00',
+                            '--cases', '50'] + j, True),
+        ('simd dot indexed (max)', [PY, 'tests/diff/simd.py', '--model', 'max', '--filter', '0F80E000/9FC0F400',
+                                    '--cases', '20'] + j, True),
         ('intops', [PY, 'tests/diff/intops.py'] + enc + j, True),
         # options.mem_base: guest memory at guest + 16 TiB, every access through the base
         ('intops mem_base', [PY, 'tests/diff/intops.py', '--option', 'mem_base=0x100000000000'] + enc + j, True),

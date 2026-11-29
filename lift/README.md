@@ -171,7 +171,7 @@ about 2) and prints one line per run. On an Apple silicon Mac the x86-64 runs ex
 
 | Test | What it checks |
 |---|---|
-| `tests/diff/simd.py` | Every FP/SIMD and FP/SIMD load/store encoding pattern: which the lifter and Unicorn (Cortex-A57) accept, then 20 000 encodings x 8 random states (NaNs, denormals, FPCR DN/FZ/RMode/AHP): X, SP, NZCV, V0-V31, memory. `--model max` for the FP16 forms |
+| `tests/diff/simd.py` | Every FP/SIMD and FP/SIMD load/store encoding pattern: which the lifter and Unicorn (Cortex-A57) accept, then 20 000 encodings x 8 random states (NaNs, denormals, FPCR DN/FZ/RMode/AHP): X, SP, NZCV, V0-V31, memory. `--model max` for the FP16 forms and UDOT/SDOT (ARMv8.2 DotProd, vector and by element: Orbitals' and OoT's main, the one instruction class Grapnel lifted and this lifter did not, `tools/lift_coverage.py` over the four games) |
 | `tests/diff/intops.py` | The same for everything else: data processing (immediate, register: shifts, extends, carry, logic, bitfields, multiply, divide, conditional select/compare, CRC32), loads/stores of every size and mode (pairs, pre/post-index, literal, unscaled, register offset), LSE atomics, CAS/CASP, LDAR/STLR/LDAPR under both `stlr` values, branches with flags, the supported MRS/MSR, PAC; Unicorn "max" |
 | `tests/diff/atomic.py` | Exclusive pairs and sequences, LSE atomics and CAS/CASP with matching compare values |
 | `tests/diff/lift_new.py` | Orbitals' check of the ARMv8.1+ classes (LSE, CAS/CASP, LDAPR, XPAC, RETAA/RETAB) |

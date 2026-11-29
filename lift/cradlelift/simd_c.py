@@ -5,10 +5,11 @@
 
 Every encoding is decoded here at lift time and turned into C over the Cpu struct, calling the static
 inline helpers in rt/simd.h with constant fields (sizes, lanes, ops), so clang folds the helpers'
-switches. Covers ARMv8.0-A + Crypto + CRC32 (the Switch's Cortex-A57); unallocated or later-architecture
-encodings (FP16 arithmetic, RDM, dot product, FCMA, JSCVT, ...) raise Unsupported.
+switches. Covers ARMv8.0-A + Crypto + CRC32 (the Switch's Cortex-A57), and of the later classes what the games use
+(UDOT/SDOT, FP16 FABS/FNEG); other unallocated or later-architecture encodings (FP16 arithmetic, RDM, FCMA, JSCVT,
+...) raise Unsupported.
 """
-from .lifter import COND_NAMES, Unsupported, W, X, XS, bits, extend_expr, hx, set_reg, sext
+from .lifter import COND_NAMES, Unsupported, W, X, XS, bits, extend_expr, hx, mark_text, set_reg, sext
 
 
 def lop(name, u=0):
@@ -193,6 +194,8 @@ class SimdC:
                 return self.shift_imm(w)
             if (op1 & 2) and not (op3 & 1):
                 return self.indexed(w)
+            if not (op1 & 2) and not (op2 & 4) and (op3 & 0b000100001) == 0b000100001:
+                return self.three_same_extra(w)
             raise Unsupported(f'simd vector {w:08x}')
         if (op0 & 0b0101) == 0b0001:  # scalar FP
             if bits(w, 29, 1) or (bits(w, 31, 1) and (op1 & 2 or (op2 & 4 and op3 & 0b111111))):
@@ -825,10 +828,22 @@ class SimdC:
 
     # ------------------------------------------------------------ indexed element
 
+    @staticmethod
+    def three_same_extra(w):
+        """AdvSIMD three same (extra): UDOT/SDOT (ARMv8.2 DotProd, Grapnel nx2/insn.py dot) only; SQRDMLAH/SQRDMLSH,
+        FCMLA/FCADD and the int8 matrix forms are not lifted (no game uses them)."""
+        Q, U, sz, m, opc, n, d = (bits(w, 30, 1), bits(w, 29, 1), bits(w, 22, 2), bits(w, 16, 5), bits(w, 11, 4),
+                                  bits(w, 5, 5), bits(w, 0, 5))
+        if opc == 2 and sz == 2:
+            return f'c->v[{d}] = simd_dot(c->v[{d}], c->v[{n}], c->v[{m}], {1 - U}, -1, {Q});'
+        raise Unsupported('simd three same extra')
+
     def indexed(self, w, scalar=False):
         Q, U, sz, L, M, rm, opc, H, n, d = (bits(w, 30, 1), bits(w, 29, 1), bits(w, 22, 2), bits(w, 21, 1),
                                            bits(w, 20, 1), bits(w, 16, 4), bits(w, 12, 4), bits(w, 11, 1),
                                            bits(w, 5, 5), bits(w, 0, 5))
+        if opc == 14 and sz == 2 and not scalar:   # UDOT/SDOT (by element): Vm's 4-byte group H:L
+            return f'c->v[{d}] = simd_dot(c->v[{d}], c->v[{n}], c->v[{(M << 4) | rm}], {1 - U}, {(H << 1) | L}, {Q});'
         fp = opc in (1, 5, 9) and not (U and opc != 9)
         if fp:
             if sz < 2:

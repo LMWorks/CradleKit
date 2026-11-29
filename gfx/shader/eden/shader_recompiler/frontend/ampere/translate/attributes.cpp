@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// (cradlekit) Ampere attribute and stage instructions: IPA, ALD, AST, OUT, ISBERD / ISBEWR, LEPC.
+// (cradlekit) Ampere attribute and stage instructions: IPA, ALD, AST, AL2P, OUT, ISBERD / ISBEWR, LEPC.
 // Encodings: nxnative's Ryujinx InstEmitAmpereMem.cs (AIpa, AAld, AAst, AOut, AIsberd, AStageOut, ALepc; MIT), Mesa
 // NAK sm70_encode.rs (OpIpa, OpALd, OpASt, OpIsberd; MIT), Grapnel's lowering (lower_to_maxwell.h: IPA's sample and
 // frequency bits, ISBERD / ISBEWR's fields, the a[0x5c] store). Semantics: Eden's Maxwell IPA / ALD / AST / OUT and
@@ -149,6 +149,12 @@ void Visitor::Attributes() {
         SetR(x.Rd(), ir.Imm32(pc));
         if (x.Rd() != RZ) SetR(x.Rd() + 1, ir.Imm32(0u));
         return;
+    case 0x920: {   // AL2P Rd, Ra, addr: the attribute's address in the stage's attribute space, Ra + addr (40-49),
+                    // whatever the size (74-75) and the output bit (79): the address ALD / AST then take in Ra (NAK's
+                    // OpAL2P; Eden's Maxwell AL2P)
+        SetR(x.Rd(), ir.IAdd(R(x.Ra()), ir.Imm32(x.Bits(40, 10))));
+        return;
+    }
     default:
         break;
     }

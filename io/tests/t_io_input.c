@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The input system with virtual pads (cio_input.h): mapping by layout, sticks and dead zone, the keyboard and the
 // mouse buttons, the menu chord, the text-entry block and its release, players and hot swap, rumble paths (two motors,
-// Switch HD packets), scripts for two players on a clock of the test's, recording, remote keyboards, motion.
+// Switch HD packets, a haptic stream and its fallback), scripts for two players on a clock of the test's, recording, remote keyboards, motion.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -182,6 +182,34 @@ int main(void) {
     p = poll_(0);
     T_CHECK(p.buttons == 0);
     cio_input_script_report();
+
+    // a DualSense as player 2: two motors until its stream starts, then the stream alone; rumble_haptics off or a
+    // failed stream gives the motors back
+    uint32_t pc = cio_input_virtual_attach("Pad C", 0x054c, 0x0ce6, 0);
+    poll_(0);
+    T_CHECK(cio_input_device_of(1, &info) && info.id == pc && info.haptics);
+    T_CHECK(cio_input_rumble(1, 3000, 4000, 100) == 1);
+    cio_input_virtual_rumble(pc, &lo, &hi, NULL, NULL);
+    T_CHECK(lo == 3000 && hi == 4000);
+    cio_input_rumble(1, 0, 0, 0);
+    T_CHECK(cio_input_rumble_stream(1, v) == 1 && cio_input_rumble_stream(1, v) == 1);
+    T_CHECK(cio_input_rumble(1, 5000, 6000, 100) == 0 && cio_input_rumble_hd(1, v, 100) == 0);
+    cio_input_virtual_rumble(pc, &lo, &hi, NULL, NULL);
+    T_CHECK(lo == 0 && hi == 0 && cio_input_virtual_stream(pc, -1) == 2);
+    CioInputOptions o2 = o;
+    o2.rumble_haptics = 0;
+    cio_input_set_options(&o2);
+    T_CHECK(cio_input_rumble_stream(1, v) == 0 && cio_input_rumble(1, 5000, 6000, 100) == 1);
+    o2.rumble_haptics = 1;
+    cio_input_set_options(&o2);
+    T_CHECK(cio_input_rumble_stream(1, v) == 1 && cio_input_rumble(1, 5000, 6000, 100) == 0);
+    cio_input_virtual_stream(pc, 1);   // the stream fails: the motors take over
+    T_CHECK(cio_input_rumble_stream(1, v) == 0 && cio_input_rumble(1, 7000, 8000, 100) == 1);
+    cio_input_virtual_rumble(pc, &lo, &hi, NULL, NULL);
+    T_CHECK(lo == 7000 && hi == 8000 && cio_input_virtual_stream(pc, -1) == 3);
+    cio_input_virtual_detach(pc);
+    poll_(0);
+    T_CHECK(cio_input_player_mask() == 1);
 
     // motion: the pad's sensors feed player 1's fusion at 250 Hz
     float acc[3] = {0, 9.80665f, 0}, gyro[3] = {0, 0, 0};

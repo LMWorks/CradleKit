@@ -19,7 +19,8 @@ As in `gfx/README.md`:
   settings file: the runtime maps its own settings onto `CioInputConfig` / `CioInputOptions`, `CioWindowConfig`,
   `CioAudioConfig`, `CioSwkbdConfig`.
 - Nothing is allocated per frame or per poll: devices, players and rings are fixed arrays.
-- Behaviour that is a choice has a switch: HD rumble (`rumble_hd`), the delay effect's ring timing
+- Behaviour that is a choice has a switch: HD rumble (`rumble_hd`), HD rumble as a DualSense waveform
+  (`rumble_haptics`), the delay effect's ring timing
   (`effect_reference_delay`), exclusive or borderless fullscreen (`fullscreen_exclusive`), keeping the client size in
   pixels across monitors (`keep_pixels_on_dpi`), fullscreen deferred to the first activation (`defer_fullscreen`).
 - Logs and fatal errors go through `cio_set_hooks` (the runtimes' `rt_log` / `rt_fatal`).
@@ -33,13 +34,13 @@ As in `gfx/README.md`:
 | `include/cradleio/cio_input.h` | Ids, bindings, gates, six-axis fusion, HD rumble encoding, scripts, the input system |
 | `include/cradleio/cio_swkbd.h` | `nn::swkbd::ShowKeyboard` |
 | `include/cradleio/cio_audio.h` | Output streams, the audio renderer, IAudioDevice's state |
-| `core/` | Version, hooks; `ps5_sce.h` (the console calls the homebrew SDK does not declare) |
+| `core/` | Version, hooks; `ps5_sce.h` (the console calls the homebrew SDK does not declare, AudioOut2 included) |
 | `window/` | `window.cpp` the core; `window_sdl.cpp`, `ps5/window_ps5.cpp`, `window_fake.cpp` back ends; `win32/window_win32.cpp` the Windows helpers SDL lacks |
-| `input/` | `input.cpp` the system (registry, players, merge, scripts, rumble, motion thread); `input_map.cpp` bindings and gates; `input_script.cpp`; `motion_fusion.cpp`; `switch_rumble.cpp`; back ends `input_sdl.cpp`, `ps5/input_ps5.cpp`, `input_virtual.cpp`, `switch2.cpp` (+ `switch2_proto.h`, `linux/switch2_bluez.c`, `win32/switch2_win.c`) |
+| `input/` | `input.cpp` the system (registry, players, merge, scripts, rumble, motion thread); `input_map.cpp` bindings and gates; `input_script.cpp`; `motion_fusion.cpp`; `switch_rumble.cpp`; `haptic_synth.cpp` (HD rumble as a two-actuator waveform); back ends `input_sdl.cpp`, `ps5/input_ps5.cpp` (+ `ps5/haptics_ps5.cpp`), `input_virtual.cpp`, `switch2.cpp` (+ `switch2_proto.h`, `linux/switch2_bluez.c`, `win32/switch2_win.c`) |
 | `swkbd/` | `swkbd.cpp` the core; `win32/swkbd_win32.cpp` the native dialog |
 | `audio/` | `audren.c` renderer, `audio_mixer.c`, `audio_effects.c`, `audio_reverb.c`, `audio_out.cpp` streams and devices |
 | `third_party/SDL3/` | SDL 3.4.18's public headers (zlib); no SDL code |
-| `tests/` | `t_io_*` tests, `link_<target>.txt`, `support_<target>.c` (the SDL3 stand-in of the cross targets) |
+| `tests/` | `t_io_*` tests, `x_ps5_haptics.cpp` (the console probe, never run by the tests), `link_<target>.txt`, `support_<target>.c` (the SDL3 stand-in of the cross targets) |
 
 ## The interface in brief
 
@@ -60,7 +61,9 @@ runtime's settings change, then `cio_input_poll(player, flags, &poll)`: Switch b
 stick axes, and the shortcuts that fired (`CIO_ACT_MENU`, `_FULLSCREEN`, `_OVERLAY`) for the runtime to act on.
 Player 0 has the keyboard, the mouse camera and the script; every player has a device (hot swap and co-op as DKB
 Recomp, connection order as Orbitals), a remote keyboard or script lines `p<N>`. Rumble: `cio_input_rumble` (two
-motors), `_hd` (Switch Pro / Joy-Con HD packets), `_stream` (Switch 2 over Bluetooth). Motion:
+motors), `_hd` (Switch Pro / Joy-Con HD packets), `_stream` (every HD value: Switch 2 over Bluetooth, and the
+DualSense's waveform haptics on the PS5); the runtime calls all three for every player, and each device takes one kind
+at a time (see "DualSense haptics"). Motion:
 `cio_input_motion(player)` is the player's fusion (`cio_motion_read` gives `nn::hid::SixAxisSensorState` records).
 The pure parts (map, gates, script, fusion, encoder) are public for the runtimes' own tests.
 
@@ -92,7 +95,8 @@ Tests (checks passing on darwin, linux on the Linux VM 192.168.51.189, win32 on 
 | `t_io_input_map` | tables, bind lines, remapping, sticks, mouse, rumble values, gates, hot-swap choice | 60 |
 | `t_io_script` | parser (players, timed, waits), scheduler, clocks shifted by waits, summary | 27 |
 | `t_io_motion` | fusion at rest, a known turn, gravity pull, restart, staleness, SDL axes, HD rumble bytes | 15 |
-| `t_io_input` | the system with virtual pads: layouts, dead zone, keyboard, chord, block release, players, hot swap, rumble paths, two-player script, recording, remote keyboard, motion thread | 39 |
+| `t_io_input` | the system with virtual pads: layouts, dead zone, keyboard, chord, block release, players, hot swap, rumble paths (a haptic stream, `rumble_haptics` off, its fallback), two-player script, recording, remote keyboard, motion thread | 50 |
+| `t_io_haptics` | the HD rumble synthesizer: silence, band frequencies (Goertzel), clamps, continuity at value changes, stale fade, stereo separation, gain, s16 into channels 3/4 of four, the hand-over under a concurrent writer | 27 |
 | `t_io_effects` | delay, reverb, compressor, 3D reverb against reference outputs of both runtimes' code | 7 |
 | `t_io_audren` | a hand-built RequestUpdate (voice, submix, buffer-mix effect, sink): output status, mixed values, volume, stop | 18 |
 | `t_io_stream` | prefill, order, underrun, stop flush, pacing figures, stall, overrun | 11 |
@@ -100,8 +104,79 @@ Tests (checks passing on darwin, linux on the Linux VM 192.168.51.189, win32 on 
 | `t_io_swkbd` | the request from a built ShowKeyboardArg, forced answers, filters, limits, UTF-8/16 | 15 |
 | `t_io_smoke` | real SDL window (hidden), audio device, gamepad list; skips cleanly without them | 3 on the Mac, skipped elsewhere |
 
+`t_io_haptics` and the haptic checks of `t_io_input` (2026-11-29) ran on darwin; on linux and win32 they are built,
+not yet run.
+
 The effect references are the runtimes' own `audio_effects.c` / `audio_reverb.c` (DKB Recomp @ `465a0f1`, Orbitals @
 `c7036a4`) compiled alone on the Mac; they agree with the library to 2e-5 on all three targets.
+
+## DualSense haptics
+
+A Switch game drives HD rumble: per side a low and a high band, each a frequency and an amplitude
+(`nn::hid::VibrationValue`), up to about every 5 ms. A DualSense has a voice-coil actuator in each grip that plays a
+waveform, so the frequencies can be kept instead of mapping the bands onto two motors.
+
+**Synthesizer** (`input/haptic_synth.{h,cpp}`, OS-independent, C linkage). Per side two sine oscillators whose phase
+never resets; a new value is reached over one ramp (5 ms): the frequency glides linearly in log f, the amplitude
+linearly. Bands clamped to the Switch's encodable ranges (`switch_rumble.cpp`: low 40.875..626.5 Hz, high
+81.75..1252 Hz), amplitudes to 0..1, the two together per side capped at 1, a soft knee above 0.9, a gain, a hard clamp.
+No value for 250 ms fades the side out over 20 ms; zero amplitudes are exact zeros. The writer (`cio_hsynth_set`,
+serialised by the input lock) hands values to the render thread through a triple buffer: lock-free, nothing allocated.
+`cio_hsynth_render[_s16]` writes any two channels of an interleaved buffer (stereo on the PS5, channels 3/4 of the
+DualSense's USB audio). Measured in `t_io_haptics`: the largest step between samples over 400 random low-band values up
+to 200 Hz is 0.025 (bound 0.031; a phase reset at each value gives 0.97), over the full range 0.155 (bound 0.17).
+
+**Input system.** `DeviceOps.stream_active(ctx, allowed)` makes "this device takes the stream" dynamic: a haptic pad
+takes the two motors until its first streamed value starts the waveform, then the stream alone (`cio_input_rumble`
+returns 0 for it), and the motors again once its stream failed or `rumble_haptics` (default 1) was turned off. Switch 2
+pads have no `stream_active` and stream always, as before. `CioDeviceInfo.haptics` marks the pads that can. The library
+streams for every player; the runtimes must call `cio_input_rumble_stream` for every player too (DKB Recomp's
+`ov_input.c` calls it for player 0 only).
+
+**PS5** (`input/ps5/haptics_ps5.cpp`, `input/ps5/input_ps5.cpp`). Facts used (the console's AudioOut2 interface, all
+declared by hand in `core/ps5_sce.h`; the payload SDK's `libSceAudioOut` stubs export the names, and a title link that
+passes every SDK stub library, as the runtimes' `link-ps5.sh` does, needs no other flag):
+- `sceAudioOut2Initialize()` once: success, "already initialised" (0x80268004) and "not ready" (0x80268008) all go on.
+- A context per pad: parameters are six u32 (max ports, max object ports, guaranteed object ports, queue depth, grains,
+  flags) and ten reserved u32, reset by `sceAudioOut2ContextResetParam`; here 2 ports, no object ports, queue depth 1,
+  256 frames per grain (48 kHz), flags MAIN (1). `sceAudioOut2ContextQueryMemory` gives the size, the caller provides
+  the memory (16 KiB aligned here), `sceAudioOut2ContextCreate` returns a u64 handle.
+- `sceAudioOut2UserCreate(pad owner's user id, &user)`, a pointer-sized handle.
+- A port: u16 type, u16 padding, u32 data format, u32 rate, u32 flags, the user handle (at 0x10), ten reserved u32; type 6
+  is the pad's vibration, format `1 | 2 << 8` 16-bit stereo, 48000 Hz, flags 0. Left channel left actuator, right right.
+- Per grain: `sceAudioOut2PortSetAttributes(port, attrs, 2)` with attributes {u32 id, padding, value pointer, size}:
+  GAIN (1) one float per channel, PCM (0) a struct holding the grain's sample pointer; `sceAudioOut2ContextAdvance`;
+  `sceAudioOut2ContextPush(ctx, 1)`, which blocks and paces the feeder thread. Teardown: port, user, context.
+- `scePadSetVibrationMode`: 1 ADVANCED (the default), 2 COMPATIBLE, 3 COMPATIBLE2, 4 ADVANCED_AND_COMPATIBLE,
+  5 ADVANCED_AND_COMPATIBLE2. COMPATIBLE is what turns waveform haptics off, so the pads are no longer put into it at
+  open: the two-motor path sets it when it first drives the motors, the waveform sets ADVANCED (motors zeroed first).
+
+Fallback per pad: if the ADVANCED mode, any AudioOut2 step or the feeder fails (40 grains in a row), the return code is
+logged once, everything made is undone, and that pad uses the two-motor COMPATIBLE path for good (until it is opened
+again); there is no other haptics route. While the waveform plays `d_rumble` and the rumble expiry do nothing. The
+port goes (after a fade of one ramp) when the pad's player lets it go, its user signs out, `rumble_haptics` is turned
+off, and at `cio_input_shutdown` (the back end's stop). Not run on a console yet.
+
+**Probe** (`tests/x_ps5_haptics.cpp`, compiled with `--target ps5 --lib io --tests`): the first pad, AudioOut2 by hand
+with every return code (the context parameters' defaults dumped), a 14 s pattern capped at 0.4 of full scale (160 Hz,
+320 Hz, both, left only, right only, a 40 -> 1250 Hz sweep, amplitude steps) with the push timing per segment, teardown,
+2 s through the library's `haptics_start`, then the two-motor path (COMPATIBLE, the large motor for 0.4 s); a 25 s
+watchdog; log to stdout and `/data/hapticprobe_log.txt`. No GPU. To make a title of it, link it as a runtime's title is
+linked (e.g. `dkb-cradle/tools/ps5/link-ps5.sh OUT RSP` with its own `DKB_TITLE_ID` and param.json): the response file
+lists `build/ps5/io/tests/obj/x_ps5_haptics.o`, `build/ps5/io/tests/obj/test_config.o` (the `plat_config`),
+`build/ps5/libcradleio.a` and `build/ps5/libcradlekit.a`; the script adds the CRT, the wraps of `src/ps5/link.txt` and
+every SDK stub library (`libScePad`, `libSceAudioOut`, `libSceUserService` are the ones it uses). RADV and the AGC
+stubs that script also links are unused here (a slimmer recipe can drop them); the empty `.gametext` maps nothing.
+Run it as a title, not a payload, and only after the launch preflight.
+
+**PC (not done).** A wired DualSense is also a USB audio device of four channels at 48 kHz whose channels 3/4 drive
+the left/right actuators. The path would be: for an SDL gamepad that is a DualSense (054c:0ce6, 0df2) connected by
+wire, the SDL audio output device whose name holds "DualSense" (or "Wireless Controller"), an `SDL_AudioStream` of 4
+channels S16 or F32 at 48 kHz fed by `cio_hsynth_render(..., 4, 2, 3)` with channels 1/2 zero, and `stream` /
+`stream_active` ops on the SDL device. SDL's own DualSense rumble turns audio haptics off on the pad, so no
+`SDL_RumbleGamepad` may reach a pad that streams (one zero rumble when it starts). On macOS the device must be set to
+four channels in Audio MIDI Setup (fewer: fall back). Left for later: matching the audio device to the pad (by name,
+container id on Windows), hot plug, and a pad to test with.
 
 ## Scripted input
 
@@ -176,7 +251,8 @@ headers; SDL3's ABI is stable within the major version). The PS5 build links no 
 - **Kept in the runtimes:** the IPC / sf front ends of the audio renderer and IAudioDevice, the `nn::hid` services,
   the exit sequence, RenHDrum (via `rumble_claimed` and `device_attached`), Steam Remote Play's guest logic (via
   `device_filter`), the menu (via `CioWindowConfig.event`), `ui_text` catalogs (handed to swkbd as strings).
-- **Not done:** a Switch 2 Bluetooth transport for macOS (CoreBluetooth; the runtimes have none either); `sceImeDialog`
+- **Not done:** DualSense waveform haptics on PC (USB audio; Bluetooth report 0x32) and their first console run (see
+  "DualSense haptics"); a Switch 2 Bluetooth transport for macOS (CoreBluetooth; the runtimes have none either); `sceImeDialog`
   on the PS5 and a text entry on SDL hosts (the starting text is taken, as today); HDR on the PS5; the transports'
   threads are not stopped by `cio_input_shutdown` (as before); a Switch 2 pad's memory is kept after it disconnects
   (a few hundred bytes) rather than freed under a reader. The SDL window, audio and gamepad back ends ran on the Mac
@@ -196,7 +272,7 @@ table, map their settings to the config structs at start and to `cio_input_set_o
 | `gfx_window.c:32-52` (dirty, focus), `113-143` (mode, size, refresh), `145-216` (vsync), `226-236` (fit) | `cio_window_dirty/take_dirty/mark_dirty`; `on_focus` calls `oe_set_focus` + `oe_push_message`; `cio_window_apply`, `cio_window_refresh_hz`; `cio_window_vsync_bind(fn)` with `fn` signalling the event of `ov_gfx.c:108`; `cio_fit_rect(..., aspect == stretch)` |
 | `gfx_window.c:65-111` keeps the exit sequence | guarded by `cio_window_exit_begin`, `on_close` starts it |
 | `vk_hdr.c:65-118` (format pick, metadata) | `cio_hdr_pick` (mode `CIO_HDR_ON` for `hdr = 1`), `cio_hdr_metadata` + `vkSetHdrMetadataEXT`; the encode passes (`120-393`) stay |
-| `input.c:1-1328`, `input_win.c`, `input_sdl.c`, `input_ps5.c`, `input_wsys.h`, `input_win.h`, `input_sdl.h`, `sdl_ps5.h` (input part) | `cio_input_*`; `ov_input.c:82,113` `cio_input_poll(1 / 0, ...)` (actions: `menu_toggle`, `gfx_window_toggle_fullscreen`, `menu_perf_cycle`); `ov_input.c:377-384` `cio_input_rumble_stream/rumble/rumble_hd(0, ...)`; `ov_input.c:511-531` `cio_input_motion(0)`, `cio_input_motion_start` |
+| `input.c:1-1328`, `input_win.c`, `input_sdl.c`, `input_ps5.c`, `input_wsys.h`, `input_win.h`, `input_sdl.h`, `sdl_ps5.h` (input part) | `cio_input_*`; `ov_input.c:82,113` `cio_input_poll(1 / 0, ...)` (actions: `menu_toggle`, `gfx_window_toggle_fullscreen`, `menu_perf_cycle`); `ov_input.c:377-384` `cio_input_rumble_stream/rumble/rumble_hd(p, ...)` for every player (the stream also feeds DualSense haptics on the PS5); `ov_input.c:511-531` `cio_input_motion(0)`, `cio_input_motion_start` |
 | `input_map.c:1-496`, `input_script.c`, `motion_fusion.c`, `switch_rumble.c`, `switch2.c`, `switch2_bluez.c`, `switch2_win.c`, `switch2_proto.h` | the library's; `ui/binds_page.cpp` uses `cio_input_map_*` with its `CioInputMap` copy |
 | `swkbd.c:1-126` (helpers), `swkbd.c:157-205` (body), `swkbd_win.c`, `swkbd_sdl.c`, `swkbd_ps5.c` | `ov_show_keyboard` becomes `ret_x(c, cio_swkbd_show(arg, str, caller))` with `blocking` doing `kern_core_away/back`; `arg_work_offset = RT_V143 ? 0x518 : 0x4d0` |
 | `audren.c:1-415`, `audio_mixer.c:1-1062`, `audio_effects.*`, `audio_reverb.*` | `renderer_handler` (`audren.c:424-468`) calls `cio_audren_update/set_running/state/...`; `audren_manager_handler` (`496-530`) `cio_audren_open` with hooks `ipc_guest`, `kern_event_signal`; `renderer_close` (`470-481`) keeps `kern_core_away` around `cio_audren_close` |

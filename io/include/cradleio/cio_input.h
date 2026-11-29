@@ -205,6 +205,7 @@ typedef struct {
     int rumble, hd_rumble, sensors, battery_band;
     int steam_virtual;           // a Steam virtual gamepad (vendor 0x28de product 0x11ff by its own GUID)
     int switch2;                 // a Switch 2 controller over Bluetooth LE (this library's transport)
+    int haptics;                 // plays HD rumble as a waveform on its actuators (DualSense; rumble_haptics)
     int player;                  // the player it plays for, -1 none
 } CioDeviceInfo;
 enum {   // SDL_GamepadType's values
@@ -256,6 +257,7 @@ typedef struct {
     int pad_background;      // gamepads count while another window is in front
     int rumble_triggers;     // the high motor also drives the impulse triggers
     int rumble_hd;           // Switch HD packets for Switch pads (1), or two motors only (0)
+    int rumble_haptics;      // HD rumble as a waveform on pads with voice-coil actuators (1), or two motors only (0)
     int motion;              // feed the six-axis sensor
     int mouse_direct;        // the runtime's direct mouse camera owns raw motion (cio_input_mouse_direct)
 } CioInputOptions;
@@ -314,8 +316,11 @@ int cio_input_key_of_usb(int usage);   // CIO_KEY_* of a USB HID keyboard usage 
 int cio_input_guest_pads(void);         // players on devices the filter called a guest's
 
 // Rumble. low/high 0..65535 for ms; v[side] = {amp_low, freq_low, amp_high, freq_high} (curve and strength applied).
-// _hd sends a Switch HD packet to a Switch Pro Controller / Joy-Con (rumble_hd on), _stream feeds a Switch 2 BLE
-// controller every value the game sets. Each returns 1 if the player's device took it; a device takes one kind only.
+// _hd sends a Switch HD packet to a Switch Pro Controller / Joy-Con (rumble_hd on), _stream feeds every value the game
+// sets to a Switch 2 BLE controller or to a pad playing it as a waveform (a DualSense on the PS5, rumble_haptics on).
+// Each returns 1 if the player's device took it; a device takes one kind at a time. Call _stream for every player
+// with every value and the two-motor call too: a haptic pad takes the stream once it has started it and the motors
+// until then, and again after its stream failed or rumble_haptics was turned off.
 int cio_input_rumble(int player, uint16_t low, uint16_t high, uint32_t ms);
 int cio_input_rumble_hd(int player, const float v[2][4], uint32_t ms);
 int cio_input_rumble_stream(int player, const float v[2][4]);
@@ -345,6 +350,9 @@ void cio_input_virtual_motion(uint32_t id, const float acc_ms2[3], const float g
 void cio_input_virtual_detach(uint32_t id);
 // The last rumble a virtual pad got (tests).
 void cio_input_virtual_rumble(uint32_t id, uint16_t *low, uint16_t *high, uint8_t hd_packet[10], int *hd_count);
+// A virtual pad with a DualSense's ids (054c:0ce6) takes the stream as a haptic pad does: the values it streamed so
+// far; fail >= 0 sets whether its stream fails from now on (the console back end's fallback), -1 leaves it (tests).
+int cio_input_virtual_stream(uint32_t id, int fail);
 
 // Keyboard and mouse as the window feeds them (window thread); tests call them directly.
 void cio_input_key_event(int key, int down);

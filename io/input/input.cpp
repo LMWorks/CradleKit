@@ -660,6 +660,7 @@ extern "C" void cio_input_options_default(CioInputOptions *o) {
     o->shortcuts = 1;
     o->pad_background = 1;
     o->rumble_hd = 1;
+    o->rumble_haptics = 1;
     o->motion = 1;
 }
 
@@ -1124,12 +1125,17 @@ Device *rumble_dev(int player) {
 int uses_hd(int player, const Device *e) {
     return e->d.switch1_hd && g_opt.rumble_hd && !g_players[player].hd_failed && e->d.ops->effect;
 }
+// 1 while the device takes the stream rather than two motors (asks a haptic device to stop when the option is off).
+int stream_on(Device *e) {
+    if (!e->d.ops->stream) return 0;
+    return !e->d.ops->stream_active || e->d.ops->stream_active(e->d.ctx, g_opt.rumble_haptics);
+}
 }  // namespace
 
 extern "C" int cio_input_rumble(int player, uint16_t low, uint16_t high, uint32_t ms) {
     cio::Lock l(&g_lock);
     Device *e = rumble_dev(player);
-    if (!e || !e->d.info.rumble || uses_hd(player, e) || e->d.ops->stream || !e->d.ops->rumble) return 0;
+    if (!e || !e->d.info.rumble || uses_hd(player, e) || stream_on(e) || !e->d.ops->rumble) return 0;
     int ok = e->d.ops->rumble(e->d.ctx, low, high, ms);
     if (g_opt.rumble_triggers && e->d.ops->rumble_triggers) e->d.ops->rumble_triggers(e->d.ctx, high, high, ms);
     return ok;
@@ -1150,7 +1156,9 @@ extern "C" int cio_input_rumble_hd(int player, const float v[2][4], uint32_t ms)
 extern "C" int cio_input_rumble_stream(int player, const float v[2][4]) {
     cio::Lock l(&g_lock);
     Device *e = rumble_dev(player);
-    return e && e->d.ops->stream ? e->d.ops->stream(e->d.ctx, v) : 0;
+    if (!e || !e->d.ops->stream) return 0;
+    if (e->d.ops->stream_active && !g_opt.rumble_haptics) return e->d.ops->stream_active(e->d.ctx, 0), 0;
+    return e->d.ops->stream(e->d.ctx, v);
 }
 
 // ---- motion

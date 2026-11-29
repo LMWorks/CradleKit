@@ -28,9 +28,13 @@ struct DeviceOps {
     int (*rumble)(void *ctx, uint16_t low, uint16_t high, uint32_t ms);
     int (*rumble_triggers)(void *ctx, uint16_t left, uint16_t right, uint32_t ms);
     int (*effect)(void *ctx, const void *data, int size);   // raw packet (Switch HD rumble)
-    int (*stream)(void *ctx, const float v[2][4]);           // Switch 2 BLE: every HD value the game sets
+    int (*stream)(void *ctx, const float v[2][4]);           // every HD value the game sets (Switch 2 BLE, haptics)
     int (*battery)(void *ctx, int *mv);
     void *(*sdl_gamepad)(void *ctx);           // the SDL_Gamepad* behind it, NULL elsewhere
+    // A device whose stream can stop (a haptic waveform that failed, or rumble_haptics off): 1 while it takes the
+    // stream, so the two-motor path stays off. allowed = 0 asks it to stop its stream and take two motors again. NULL
+    // with stream set: the stream is always on (Switch 2 pads).
+    int (*stream_active)(void *ctx, int allowed);
 };
 
 struct DeviceDesc {

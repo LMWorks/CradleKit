@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Virtual pads (cio_input.h cio_input_virtual_*): devices the application or a test sets by hand. They stand in for
 // SDL's virtual joysticks the runtimes used (DKB_TEST_PAD, ORBITALS_VIRTUAL_PADS), work on every target and record the
-// rumble they get, so the rumble paths can be checked without a controller.
+// rumble they get, so the rumble paths can be checked without a controller. One with a DualSense's ids takes the HD
+// stream the way the PS5's haptic pads do (ps5/haptics_ps5.cpp): started by the first value, stopped by a failure or
+// rumble_haptics off, the two motors meanwhile.
 #include <stdio.h>
 #include <string.h>
 
@@ -20,6 +22,7 @@ struct Virtual {
     uint16_t low, high;
     uint8_t packet[10];
     int packets;
+    int streams, stream_up, stream_fail;
 };
 Virtual g_v[MAX_VIRTUAL];
 
@@ -58,7 +61,31 @@ int v_effect(void *ctx, const void *data, int size) {
     v->packets++;
     return 1;
 }
-const DeviceOps ops = {v_open, v_close, v_read, v_sensors_on, v_sensor_read, v_rumble, NULL, v_effect, NULL, NULL, NULL};
+int v_stream(void *ctx, const float[2][4]) {
+    Virtual *v = (Virtual *)ctx;
+    if (v->stream_fail) return v->stream_up = 0;
+    v->stream_up = 1;
+    v->streams++;
+    return 1;
+}
+int v_stream_active(void *ctx, int allowed) {
+    Virtual *v = (Virtual *)ctx;
+    if (!allowed || v->stream_fail) v->stream_up = 0;
+    return v->stream_up;
+}
+int v_rumble_haptic(void *ctx, uint16_t low, uint16_t high, uint32_t ms) {
+    Virtual *v = (Virtual *)ctx;
+    if (v->stream_up) return 0;   // as the console's: the motors stay off while the waveform plays
+    return v_rumble(ctx, low, high, ms);
+}
+void v_close_haptic(void *ctx) {
+    ((Virtual *)ctx)->stream_up = 0;
+    v_close(ctx);
+}
+const DeviceOps ops = {v_open, v_close, v_read, v_sensors_on, v_sensor_read, v_rumble, NULL, v_effect, NULL, NULL, NULL,
+                       NULL};
+const DeviceOps ops_haptic = {v_open, v_close_haptic, v_read, v_sensors_on, v_sensor_read, v_rumble_haptic, NULL, NULL,
+                              v_stream, NULL, NULL, v_stream_active};
 
 int start(const CioInputConfig *) { return 1; }
 }  // namespace
@@ -76,7 +103,9 @@ extern "C" uint32_t cio_input_virtual_attach(const char *name, uint16_t vendor, 
     if (v) {
         *v = Virtual{};
         DeviceDesc d = {};
-        d.ops = &ops;
+        int haptic = vendor == 0x054C && product == 0x0CE6;
+        d.ops = haptic ? &ops_haptic : &ops;
+        d.info.haptics = haptic;
         d.ctx = v;
         cio::copy_str(d.info.name, sizeof d.info.name, name);
         snprintf(d.info.key, sizeof d.info.key, "virtual:%s", name);
@@ -133,4 +162,15 @@ extern "C" void cio_input_virtual_rumble(uint32_t id, uint16_t *low, uint16_t *h
         if (count) *count = v->packets;
     }
     input_unlock();
+}
+
+extern "C" int cio_input_virtual_stream(uint32_t id, int fail) {
+    input_lock();
+    int n = 0;
+    if (Virtual *v = find(id)) {
+        if (fail >= 0) v->stream_fail = fail;
+        n = v->streams;
+    }
+    input_unlock();
+    return n;
 }

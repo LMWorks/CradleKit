@@ -56,10 +56,24 @@ ImageFormat FormatOf(const Visitor& v, u32 size) {
 } // Anonymous namespace
 
 void Visitor::Surfaces() {
-    const u32 op{x.Opcode()};
+    u32 op{x.Opcode()};
     const bool in_register{op == 0x998 || op == 0x99a || op == 0x99c || op == 0x99e || op == 0x394 || op == 0x396 ||
                            op == 0x3a0};
-    const IR::U32 handle{in_register ? R(x.Rc()) : Cbuf(x.Bits(54, 5), x.Bits(40, 14) * 4)};
+    // The handle in a uniform register (40-45; 0xf97 SULD.P, 0xf99 SULD.D, 0xf9b SUST.P, 0xf9d SUST.D, 0xf93 SUATOM,
+    // 0xf95 SUATOM.CAS, 0xf9f SURED), as the textures' 0xf6x forms (nvdisasm's operands: the register, then an 8-bit
+    // immediate at 46-53, which no compiler output examined sets: refused unless 0); read as the bound forms
+    const bool in_uniform{(op & 0xff0) == 0xf90};
+    if (in_uniform) {
+        if (x.Bits(46, 8) != 0) {
+            Fail("surface with a uniform register handle and an immediate");
+        }
+        static constexpr u32 kBound[16]{0, 0, 0, 0x593, 0, 0x595, 0, 0xb97, 0, 0xb99, 0, 0xb9b, 0, 0xb9d, 0, 0x59f};
+        op = kBound[op & 0xf];
+        if (op == 0) {
+            Unsupported();
+        }
+    }
+    const IR::U32 handle{in_uniform ? UR(x.Bits(40, 6)) : in_register ? R(x.Rc()) : Cbuf(x.Bits(54, 5), x.Bits(40, 14) * 4)};
     const u32 dim{x.Bits(61, 3)};
     IR::TextureInstInfo info{};
     info.type.Assign(TypeOf(*this, dim));
@@ -96,10 +110,26 @@ void Visitor::Surfaces() {
         if (formatted) {
             info.image_format.Assign(ImageFormat::Typeless);
             const u32 mask{x.Bits(72, 4)};
+            if (mask != 0xf && mask != (1u << std::popcount(mask)) - 1) {
+                // A mask with gaps or not from the first channel: the data registers hold its channels in order; the
+                // others keep the texel's own (read back first: the texel is this invocation's to write)
+                const IR::Value old{ir.ImageRead(handle, coords, info)};
+                const u32 data{x.Rb()};
+                std::array<IR::U32, 4> c;
+                u32 k{0};
+                for (u32 i = 0; i < 4; ++i) {
+                    if ((mask >> i) & 1) {
+                        c[i] = data == RZ ? ir.Imm32(0u) : R(data + k);
+                        ++k;
+                    } else {
+                        c[i] = IR::U32{ir.CompositeExtract(old, i)};
+                    }
+                }
+                ir.ImageWrite(handle, coords, ir.CompositeConstruct(c[0], c[1], c[2], c[3]), info);
+                return;
+            }
             if (mask != 0xf) {
-                // (the channels the mask leaves out are not written: the channels it has, in order, then zeros)
-                regs = static_cast<u32>(std::popcount(mask));
-                if (mask != (1u << regs) - 1) Fail("SUST channel mask other than the first channels");
+                regs = static_cast<u32>(std::popcount(mask));   // (the first channels: the rest written as zeros)
             }
         } else {
             const u32 size{x.Bits(73, 3)};

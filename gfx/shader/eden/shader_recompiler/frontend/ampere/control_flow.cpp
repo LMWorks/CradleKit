@@ -138,6 +138,14 @@ public:
 
     void Run() {
         FindTables();
+        // A program whose very first instruction is guarded (a predicate nothing set) or a KILL would have the
+        // guard's virtual block as its entry, which the structured control flow cannot start from (the SPIR-V back
+        // end then asserted on a missing label and aborted the process). Refused instead; a NOP before it is enough
+        // (the virtual block is then not the entry)
+        if (const Instruction first{Read(env, start)}; !first.Never() && !IsPerThreadNop(first) &&
+                                                       (GuardOf(first) != IR::Condition{true} || first.Opcode() == Op::KILL)) {
+            throw NotImplementedException("the program starts with a guarded instruction or a KILL ({:03x})", first.Opcode());
+        }
         functions.emplace_back(block_pool, At(start));
         for (FunctionId function_id = 0; function_id < functions.size(); ++function_id) {
             while (!functions[function_id].labels.empty()) {

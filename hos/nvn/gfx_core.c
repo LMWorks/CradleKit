@@ -5,12 +5,14 @@
 // any other value, or none, takes this one.
 // Settings (cfg.h, no prefix): CORE_DEVICE=vulkan|none (none: the core forms and counts the passes without a GPU: the
 // offline pass tool over a capture), CORE_SYNC=1 (programs are built when first drawn instead of skipping the draw;
-// a replay's default), CORE_TARGET_MERGE=0, CORE_HOIST=0, CORE_CLEAR_LOAD=0 (the pass builder's rules off, for the
+// a replay's default), CORE_TARGET_MERGE=0, CORE_HOIST=0, CORE_CLEAR_LOAD=0, CORE_VERSION=0 (the pass builder's rules off, for the
 // A/B), CORE_LOG_EVERY=<frames> (the core's counter line), CORE_DUMP_FRAME=<n> and CORE_DUMP_DIR=<dir> (the
 // passes of frame n as images, cradlegfx/core.h).
-// TEMPORARY: the CPU-visible side effects (events, counter reports) are done at submit, as on the null back end, not
-// when the GPU gets there; uniform updates and buffer copies run on the GPU in command order and are also written
-// into guest memory after the submit (the pages they change then go up again with their final bytes).
+// The CPU-visible side effects of a batch (events, counter reports, and the guest-memory copies of its uniform
+// updates, buffer copies and fills, which also run on the GPU in command order) happen in command order once the GPU
+// has done the batch: a completion thread waits for each batch's fence, and a guest that waits for a fence or asks
+// whether one is done finds the effects of every batch up to it applied first. CORE_GPU_ORDER=0 does them at submit
+// instead (the A/B; the null back end's way).
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,6 +61,7 @@ static CgCore *core_get(void) {
         cc.no_target_merge = setting_off("CORE_TARGET_MERGE");
         cc.no_hoist = setting_off("CORE_HOIST");
         cc.no_clear_load = setting_off("CORE_CLEAR_LOAD");
+        cc.no_version = setting_off("CORE_VERSION");
         cc.log_every = every ? atoi(every) : 0;
         const char *df = cfg_get("CORE_DUMP_FRAME");
         cc.dump_frame = df ? strtoull(df, NULL, 0) : 0;
@@ -163,10 +166,6 @@ static CgRecWriter w;
 static uint8_t *arena;
 static size_t arena_cap;
 static int64_t copy_row_stride, copy_img_stride;   // SetCopyRowStride / SetCopyImageStride, in command order
-// CPU side of uniform updates and buffer copies, done after the submit (see the header)
-typedef struct { uint8_t op; const void *a; } Deferred;
-static Deferred *later;
-static size_t nlater, later_cap;
 static uint64_t unsupported[OP_COUNT_];
 
 #define PUT(op, T) ((T *)cg_rec_put(&w, (op), sizeof(T)))
@@ -176,13 +175,35 @@ static void *cpu_addr(uint64_t addr, uint64_t size) {
     return (void *)(uintptr_t)addr;
 }
 
-static void note_later(uint8_t op, const void *a) {
-    if (nlater == later_cap) {
-        later_cap = later_cap ? later_cap * 2 : 256;
-        later = realloc(later, later_cap * sizeof *later);
-        if (!later) rt_fatal("gfx: out of memory");
+// ---- the side effects (see the header): the batch being recorded copies them into fx (the command memory they
+// come from is the guest's again after the submit); after the submit they become a Done block on the queue
+typedef struct { uint32_t op, bytes; } FxHdr;   // followed by the op's payload, 8-byte aligned
+typedef struct Done {
+    struct Done *next;
+    uint64_t fence;
+    size_t bytes;
+    uint8_t fx[];
+} Done;
+static uint8_t *fx;
+static size_t fx_used, fx_cap;
+static PlatMutex done_lock = PLAT_MUTEX_INIT;   // the queue and applying it
+static PlatCond done_cond;
+static Done *done_head, **done_tail = &done_head;
+static int done_thread, gpu_order = -1;
+static uint64_t fx_batches, fx_effects, fx_waits_applied;   // counters (the save line)
+
+static void fx_add(uint32_t op, const void *payload, size_t n, const void *extra, size_t extra_n) {
+    size_t need = (sizeof(FxHdr) + n + extra_n + 7) & ~(size_t)7;
+    if (fx_used + need > fx_cap) {
+        fx_cap = (fx_used + need) * 2;
+        fx = realloc(fx, fx_cap);
+        if (!fx) rt_fatal("gfx: out of memory");
     }
-    later[nlater++] = (Deferred){op, a};
+    FxHdr *h = (FxHdr *)(fx + fx_used);
+    h->op = op, h->bytes = (uint32_t)need;
+    memcpy(h + 1, payload, n);
+    if (extra_n) memcpy((uint8_t *)(h + 1) + n, extra, extra_n);
+    fx_used += need;
 }
 
 static void report(uint64_t addr) {   // as the null back end: timestamps in guest ticks, every other counter 0
@@ -255,13 +276,8 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
         case OP_CALL:
             if (depth < 8) walk(c, ((const p_jump *)a)->target, depth + 1);
             break;
-        case OP_SIGNAL_EVENT: {
-            const p_signal_event *e = a;
-            if (e->mode == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_fetch_add(e->val, e->value, __ATOMIC_RELEASE);
-            else __atomic_store_n(e->val, e->value, __ATOMIC_RELEASE);
-            break;
-        }
-        case OP_REPORT_COUNTER: report(((const p_report_counter *)a)->addr); break;
+        case OP_SIGNAL_EVENT: fx_add(OP_SIGNAL_EVENT, a, sizeof(p_signal_event), NULL, 0); break;
+        case OP_REPORT_COUNTER: fx_add(OP_REPORT_COUNTER, a, sizeof(p_report_counter), NULL, 0); break;
         case OP_RESET_COUNTER: break;
         case OP_SET_RT: {
             const p_set_rt *s = a;
@@ -435,21 +451,21 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             const p_update_ub *s = a;
             CgRecUpdate *r = cg_rec_put(&w, CG_REC_UPDATE, sizeof *r + s->size);
             if (r) r->dst = s->dst, r->size = s->size, memcpy(r + 1, s->data, s->size);
-            note_later(OP_UPDATE_UB, s);
+            fx_add(OP_UPDATE_UB, s, sizeof *s, s->data, s->size);
             break;
         }
         case OP_COPY_B2B: {
             const p_copy_b2b *s = a;
             CgRecCopyBuf *r = PUT(CG_REC_COPY_BUF, CgRecCopyBuf);
             if (r) *r = (CgRecCopyBuf){s->src, s->dst, s->size};
-            note_later(OP_COPY_B2B, s);
+            fx_add(OP_COPY_B2B, s, sizeof *s, NULL, 0);
             break;
         }
         case OP_CLEAR_BUF: {
             const p_clear_buf *s = a;
             CgRecFillBuf *r = PUT(CG_REC_FILL_BUF, CgRecFillBuf);
             if (r) r->dst = s->addr, r->size = s->size, r->value = s->value;
-            note_later(OP_CLEAR_BUF, s);
+            fx_add(OP_CLEAR_BUF, s, sizeof *s, NULL, 0);
             break;
         }
         case OP_COPY_STRIDE: copy_row_stride = ((const p_copy_stride *)a)->stride; break;
@@ -497,24 +513,101 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
     }
 }
 
-static void cpu_side_effects(void) {
-    for (size_t i = 0; i < nlater; i++) {
-        const void *a = later[i].a;
-        if (later[i].op == OP_UPDATE_UB) {
+static void apply_fx(const uint8_t *p, size_t bytes) {
+    for (const uint8_t *end = p + bytes; p < end;) {
+        const FxHdr *h = (const FxHdr *)p;
+        const void *a = h + 1;
+        switch (h->op) {
+        case OP_SIGNAL_EVENT: {
+            const p_signal_event *e = a;
+            if (e->mode == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_fetch_add(e->val, e->value, __ATOMIC_RELEASE);
+            else __atomic_store_n(e->val, e->value, __ATOMIC_RELEASE);
+            break;
+        }
+        case OP_REPORT_COUNTER: report(((const p_report_counter *)a)->addr); break;
+        case OP_UPDATE_UB: {
             const p_update_ub *u = a;
             void *d = cpu_addr(u->dst, u->size);
             if (d) memcpy(d, u->data, u->size);
-        } else if (later[i].op == OP_COPY_B2B) {
+            break;
+        }
+        case OP_COPY_B2B: {
             const p_copy_b2b *b = a;
             void *s = cpu_addr(b->src, b->size), *d = cpu_addr(b->dst, b->size);
             if (s && d) memmove(d, s, b->size);
-        } else {
+            break;
+        }
+        default: {
             const p_clear_buf *f = a;
             uint32_t *d = cpu_addr(f->addr, f->size);
             for (uint64_t k = 0; d && k < f->size / 4; k++) d[k] = f->value;
+            break;
         }
+        }
+        fx_effects++;
+        p += h->bytes;
     }
-    nlater = 0;
+}
+
+// Applies the effects of every batch the GPU has done (up to done), in order. done_lock held.
+static void drain_locked(uint64_t done) {
+    while (done_head && done_head->fence <= done) {
+        Done *d = done_head;
+        apply_fx(d->fx, d->bytes);
+        done_head = d->next;
+        if (!done_head) done_tail = &done_head;
+        free(d);
+    }
+}
+
+static void done_main(void *arg) {
+    CgCore *c = arg;
+    plat_mutex_lock(&done_lock);
+    for (;;) {
+        while (!done_head) plat_cond_wait(&done_cond, &done_lock);
+        uint64_t f = done_head->fence;
+        plat_mutex_unlock(&done_lock);
+        cg_core_fence_wait(c, f, UINT64_MAX);
+        plat_mutex_lock(&done_lock);
+        drain_locked(cg_core_fence_done(c));
+    }
+}
+
+// After the submit of fence f: the batch's effects, now or when the GPU is done with it
+static void fx_submitted(CgCore *c, uint64_t f) {
+    if (gpu_order < 0) gpu_order = !setting_off("CORE_GPU_ORDER");
+    if (!fx_used) return;
+    if (!gpu_order) {
+        apply_fx(fx, fx_used);
+        fx_used = 0;
+        return;
+    }
+    Done *d = malloc(sizeof *d + fx_used);
+    if (!d) rt_fatal("gfx: out of memory");
+    d->next = NULL, d->fence = f, d->bytes = fx_used;
+    memcpy(d->fx, fx, fx_used);
+    fx_used = 0;
+    fx_batches++;
+    plat_mutex_lock(&done_lock);
+    if (!done_thread) {
+        plat_cond_init(&done_cond);
+        if (!plat_thread_spawn(done_main, c, "gfx-done", 256 << 10)) rt_fatal("gfx: no completion thread");
+        done_thread = 1;
+    }
+    *done_tail = d, done_tail = &d->next;
+    plat_cond_signal(&done_cond);
+    plat_mutex_unlock(&done_lock);
+}
+
+// The GPU's progress as the guest sees it: the effects of what is done are applied first. Returns that progress.
+static uint64_t fx_catch_up(CgCore *c) {
+    uint64_t done = cg_core_fence_done(c);
+    if (!__atomic_load_n(&done_head, __ATOMIC_ACQUIRE)) return done;
+    plat_mutex_lock(&done_lock);
+    if (done_head && done_head->fence <= done) fx_waits_applied++;
+    drain_locked(done);
+    plat_mutex_unlock(&done_lock);
+    return done;
 }
 
 // ---- the state that lasts across submits. NVN's GPU state (viewports, blend states, bindings...) stays as the last
@@ -682,7 +775,7 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     CgCore *c = core_get();
     for (;;) {
         w = (CgRecWriter){arena, arena_cap, 0, 0};
-        nlater = 0;
+        fx_used = 0;
         CgRecFlag *o = PUT(CG_REC_FLAG, CgRecFlag);   // the device's window origin, for every batch
         if (o) o->flag = CG_FLAG_ORIGIN_UPPER_LEFT, o->value = nvn_origin_upper_left();
         for (int i = 0; i < n; i++) walk(c, handles[i], 0);
@@ -697,7 +790,7 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     size_t bytes[1] = {w.used};
     uint64_t f = cg_core_submit(c, recs, bytes, 1);
     carry_walk(arena, w.used);
-    cpu_side_effects();
+    fx_submitted(c, f);
     return f;
 }
 
@@ -741,8 +834,13 @@ static void core_sampler_register(const dpool_ref *pool, int id, const samp_par 
 }
 static void core_texture_release(const tex_t *t) { (void)t; }
 static void core_program_release(const prog_t *p) { (void)p; }   // the core keeps programs: recordings in flight name them
-static int core_fence_wait(uint64_t value, uint64_t timeout_ns) { return cg_core_fence_wait(core_get(), value, timeout_ns); }
-static uint64_t core_fence_done(void) { return cg_core_fence_done(core_get()); }
+static int core_fence_wait(uint64_t value, uint64_t timeout_ns) {
+    CgCore *c = core_get();
+    int r = cg_core_fence_wait(c, value, timeout_ns);
+    fx_catch_up(c);
+    return r;
+}
+static uint64_t core_fence_done(void) { return fx_catch_up(core_get()); }
 static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     (void)at_ns;
     CgImage img;
@@ -750,7 +848,10 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     cg_core_present(core_get(), t ? &img : NULL, crop);
     __atomic_fetch_add(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
 }
-static void core_finish(void) { cg_core_finish(core_get()); }
+static void core_finish(void) {
+    cg_core_finish(core_get());
+    fx_catch_up(core_get());
+}
 static void core_read_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint8_t *dst, uint64_t row,
                              uint64_t img) {
     CgImage i;
@@ -797,9 +898,10 @@ static void core_save(void) {
     uint64_t un = 0;
     for (int i = 0; i < OP_COUNT_; i++) un += unsupported[i];
     rt_log("core: %llu frames, %llu passes, %llu draws (%llu skipped), %llu uploads (%.1f MiB), %llu records not "
-           "supported yet", (unsigned long long)t.frames, (unsigned long long)t.passes, (unsigned long long)t.draws,
+           "supported yet; side effects %s: %llu batches, %llu effects, %llu applied by a waiter", (unsigned long long)t.frames, (unsigned long long)t.passes, (unsigned long long)t.draws,
            (unsigned long long)t.draws_skipped, (unsigned long long)t.upload_pages, t.upload_bytes / 1048576.0,
-           (unsigned long long)un);
+           (unsigned long long)un, gpu_order ? "in GPU order" : "at submit", (unsigned long long)fx_batches,
+           (unsigned long long)fx_effects, (unsigned long long)fx_waits_applied);
 }
 static void core_exit_release(void) {
     CgCore *c = __atomic_exchange_n(&core, NULL, __ATOMIC_ACQ_REL);

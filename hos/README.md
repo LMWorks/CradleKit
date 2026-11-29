@@ -40,7 +40,7 @@ A per-generation choice that is not a field yet (NVN 1 or NVN 2, the timestamp u
 | `loader/` | `loader.c`: NSO loading at the layout bases, dynamic linking with the overrides, `--probe-loader` |
 | `ipc/` | `ipc.c`: in-process HIPC/CMIF/TIPC, `sm:`, the service table (`IPC_SERVICE`) |
 | `nvn/` | The NVN API (both generations; NVN 1 by default, NVN 2's procs and behaviour when `HosGame.generation` is `HOS_SWITCH2`): `nvn_api_core.c`, `nvn_api_obj.c`, `nvn_api_cmd.c` (command recording), `nvn_api_nvn2.c`, `nvn_ext.c`, `nvn_procs.c` with the proc tables, `nvn_tex.c` (block-linear layout), `gfx_c0.c`; `gfx_null.c` the back end without a GPU and the back-end choice; `present.c` (pacing, game clocks, --seconds and shots, the vsync clock without a window); `ov_gfx.c` (nv, vi, nvnBootstrapLoader); `gfx.h` the back-end interface |
-| `services/` | `fs_host.c` (save data, cache storage, host files), `romfs.c` (the RomFS as the extracted folder), `ov_system.c` (oe, applet, account, time, settings, nifm, pl shared fonts, err, aoc, nfp, pctl as host overrides), `ov_hid.c` (nn::hid on `io/` input), `audio.c` (audren:u, aud:u, audout:u on `io/` audio), `ov_crypto.c`, `ov_network.c` (offline sockets and ssl) |
+| `services/` | `fs_host.c` (save data, cache storage, host files), `romfs.c` (the RomFS as the extracted folder), `ov_system.c` (oe, applet, account, time, settings, nifm, pl shared fonts, err, aoc, nfp, pctl as host overrides), `ov_hid.c` (nn::hid on `io/` input), `audio.c` (audren:u, aud:u, audout:u on `io/` audio), `ov_crypto.c`, `ov_network.c` (offline sockets and ssl), `ov_movie.c` (temporary: `movie::Decoder` is made without its implementation, so every movie fails as the SDK reports it unavailable and the game skips it, until a host decoder exists) |
 
 ## Settings
 
@@ -54,5 +54,5 @@ the library reads: `TRACE` (svc, host, ipc, fs, sched, perf, all), `CONSOLE`, `T
 
 From DKB Recomp's runtime, in the order they are needed: the Vulkan back end (with the window on `io/window` and the
 shaders through `gfx/shader`),
-the movie decoders, the software keyboard on `io/`, the probes that were game-free (kernel, IPC, the fs save
+the movie decoders (H.264 + AAC first; `services/ov_movie.c` skips every movie until then), the software keyboard on `io/`, the probes that were game-free (kernel, IPC, the fs save
 transactions) as `hos/tests/`. `engines/README.md` says how engine-wide fixes (Unity) will be found.

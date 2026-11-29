@@ -44,10 +44,10 @@ int main(int argc, char **argv) {
         uint8_t ctl[CG_SHADER_CONTROL_SIZE] = {};
         auto put32 = [&](uint32_t at, uint32_t v) { memcpy(ctl + at, &v, 4); };
         // (NVN 2's control section, shader.h: 64 code bytes, no constants of its own, a compute stage of 32 x 1 x 1
-        // with 1 KiB of shared and 256 bytes of local memory)
+        // with 1 KiB of shared and 256 bytes of local memory, +0x50 a warp's)
         put32(0, 0x98761234); put32(4, 0xc9); put32(0x38, 64); put32(0x40, 64); put32(0x44, 64);
         uint16_t st = CG_SHADER_COMPUTE; memcpy(ctl + 0x56, &st, 2);
-        put32(0x58, 32); put32(0x5c, 1); put32(0x60, 1); put32(0x64, 1024); put32(0x68, 256);
+        put32(0x58, 32); put32(0x5c, 1); put32(0x60, 1); put32(0x64, 1024); put32(0x68, 256); put32(0x50, 256 * 32);
         CgShaderCode c = {ctl, code, 64, 0};
         uint64_t lo; memcpy(&lo, code + 16, 8);
         fflush(stdout);

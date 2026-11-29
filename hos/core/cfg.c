@@ -38,6 +38,12 @@ static const CfgMeta metas[] = {
     {"HEAP_LAZY", "1", "0|1", RESTART},               // memory.c: heap pages committed on first touch
     {"FRZ_LAZY", "1", "0|1", RESTART},                // memory.c: freeze idle 2 MiB regions with lazy holes
     {"TRACE", "", NULL, RESTART},                     // svc,host,ipc,fs,gfx,perf,sched,audio,present,codec,all
+    // nvn/
+    {"CALL_REF", "1", "0|1", RESTART},                // CallCommands of a recording without deferred records records a call
+    {"LOD_GUARD", "1", "0|1", RESTART},               // a texture LOD change waits for the GPU that still reads it
+    {"NVN2_MODE_TRACE", "0", "0|1", RESTART},         // NVN 2 command buffer mode changes, logged
+    {"NVN2_MODE_TRACE_START_MS", "0", "0..600000", RESTART},
+    {"NVN2_MODE_TRACE_DURATION_MS", "0", "0..600000", RESTART},
 };
 
 static const char *prefix(void) { return plat_config.env_prefix ? plat_config.env_prefix : ""; }

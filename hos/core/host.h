@@ -301,6 +301,7 @@ const RtConfig *rt_config(void);
 void rt_write_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);
 void rt_boot_event(const char *what, Cpu *c, const char *detail);   // checkpoint log; "nvn" ends --boot
 void rt_boot(void);                                        // boot.c
+void rt_stats_line(void);                                  // "boot: passed (SVCs, threads, host calls)" (boot.c)
 void hos_run_exit_hooks(void);                             // hos_on_exit's hooks, in order (hos_main.c)
 // Modes of the exe: hos_main has run mem_init and parsed the paths; each mode calls ldr_load itself if it needs the
 // modules, registers its host functions, then seals (hostfn_seal, or implicitly at the first rt_call). Return the

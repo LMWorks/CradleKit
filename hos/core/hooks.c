@@ -9,3 +9,5 @@
 __attribute__((weak)) uint64_t perf_ph_begin(void) { return 0; }
 __attribute__((weak)) void perf_ph_end(int part, uint64_t t0) { (void)part, (void)t0; }
 __attribute__((weak)) void perf_main_thread(void) {}
+__attribute__((weak)) uint64_t perf_begin(void) { return 0; }
+__attribute__((weak)) void perf_end(int kind, uint64_t t0) { (void)kind, (void)t0; }

@@ -5,13 +5,15 @@
 //   nv::*                record the game's allocator callbacks and graphics work memory (guest addresses) for the NVN
 //                        implementation (ov_nv_state)
 //   nn::vi::*            display, layer and native window identities; the vsync event is bound here
-//   nvnBootstrapLoader   the end of --boot (rt_boot_event "nvn"); otherwise the address of an NVN proc, which the NVN
-//                        implementation gives (hos_nvn_proc_address). Without one linked, the run stops there.
+//   nvnBootstrapLoader   the end of --boot (rt_boot_event "nvn"); otherwise the synthetic address of an NVN proc
+//                        (nvn_procs.c)
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
+#include "gfx.h"
 #include "host.h"
+#include "nvn_api.h"
 #include "ov.h"
 #include "platform.h"
 
@@ -102,9 +104,6 @@ static void ov_native_window(Cpu *c) {
 // Result nn::vi::SetLayerScalingMode(Layer *, ScalingMode): the host scales the presented picture itself
 static void ov_scaling_mode(Cpu *c) { ret_x(c, arg_p(c, 0) == layer ? 0 : VI_R_INVALID); }
 
-// The window's 60 Hz clock binds the vsync event when the graphics side is linked (weak: nothing without it).
-__attribute__((weak)) void gfx_vsync_bind(uint64_t ev) { (void)ev; }
-
 // Result nn::vi::GetDisplayVsyncEvent(os::SystemEventType *event, Display *display): auto-clear system event
 static void ov_vsync_event(Cpu *c) {
     uint64_t ev = arg_x(c, 0);
@@ -114,10 +113,6 @@ static void ov_vsync_event(Cpu *c) {
     ret_x(c, 0);
 }
 
-// The NVN implementation's proc table: the synthetic address of the named proc, 0 for one it lacks. Weak: a build
-// without an NVN implementation has no procs.
-__attribute__((weak)) uint64_t hos_nvn_proc_address(const char *name) { (void)name; return 0; }
-
 // void *nvnBootstrapLoader(const char *name): the first NVN call
 static void ov_nvn_bootstrap(Cpu *c) {
     const char *name = arg_p(c, 0);
@@ -125,11 +120,12 @@ static void ov_nvn_bootstrap(Cpu *c) {
     static int32_t first = 1;
     if (rt_config()->boot && plat_xchg32(&first, 0)) rt_boot_event("nvn", c, name);   // ends --boot; returns
                                                                                        // when --seconds goes on
-    uint64_t a = hos_nvn_proc_address(name);
-    if (!a && !hos_nvn_proc_address("nvnDeviceInitialize"))
-        rt_fatal_guest(c, "nvnBootstrapLoader(\"%s\"): no NVN implementation is linked into this build", name);
-    ret_x(c, a);
+    ret_x(c, nvn_proc_address(name));
 }
+
+// The NVN procs need their synthetic addresses before hostfn_seal; the loader seals at the end of the boot, so the
+// registration runs at start-up.
+__attribute__((constructor)) static void ov_nvn_procs_register(void) { nvn_procs_register(); }
 
 HOST_OVERRIDE("_ZN2nv20SetGraphicsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_", ov_graphics_allocator);
 HOST_OVERRIDE("_ZN2nv18InitializeGraphicsEPvm", ov_initialize_graphics);

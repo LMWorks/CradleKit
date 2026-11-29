@@ -2,7 +2,9 @@
 // The shader translator's interface on hand-made NVN 2 stages (no game code): a compute stage of EXIT and the closing
 // self-branch translates to SPIR-V with its reflection; the keys are stable and the answers part of the variant's;
 // a code area shorter than the control section says, or one that ends before the program does, is truncated; a bad
-// control section is refused. From C, so the interface is checked to be C.
+// control section is refused. Then NVN 1 (Maxwell) stages: compute with and without its code header (the same program
+// either way), vertex and fragment stages read from their program headers, a header that names no stage refused.
+// From C, so the interface is checked to be C.
 #include <string.h>
 
 #include "t.h"
@@ -22,6 +24,71 @@ static void make_compute(uint8_t ctl[CG_SHADER_CONTROL_SIZE], const uint32_t (*i
     put16(ctl, 0x56, CG_SHADER_COMPUTE);
     put32(ctl, 0x58, 64), put32(ctl, 0x5c, 1), put32(ctl, 0x60, 1);   // workgroup 64 x 1 x 1
     memcpy(code, insns, n * 16);
+}
+
+static void put64(uint8_t *p, uint32_t at, uint64_t v) { memcpy(p + at, &v, 8); }
+
+// Maxwell: a bundle of a scheduling word and three instructions: EXIT, the closing self-branch, NOP
+static const uint64_t kMaxwellExit[4] = {0x001f8000fc0007e0ull, 0xe30000000007000full, 0xe2400fffff87000full,
+                                         0x50b0000000070f00ull};
+
+// An NVN 1 stage: control section (0x880 bytes) and code area. header: the 0x30-byte code header; sph_w0: a graphics
+// stage's program header word 0 (0: compute). Returns the area's bytes.
+static uint32_t make_nvn1(uint8_t *ctl, uint8_t *area, int header, uint32_t sph_w0) {
+    memset(ctl, 0, CG_SHADER_NVN1_CONTROL_SIZE);
+    put32(ctl, 0, 0x98761234);
+    put32(ctl, 4, 0x12);   // (not NVN 2's version)
+    uint32_t at = 0;
+    if (header) put32(area, 0, sph_w0 ? 0x12345678 : 0x12345679), at = 0x30;
+    if (sph_w0) {
+        memset(area + at, 0, 0x50);
+        put32(area, at, sph_w0);
+        at += 0x50;
+    }
+    for (int i = 0; i < 4; i++) put64(area, at + 8 * i, kMaxwellExit[i]);
+    at += 32;
+    put32(ctl, 0x700, at), put32(ctl, 0x704, at);   // (no c1)
+    put32(ctl, 0x748, 32), put32(ctl, 0x74c, 2), put32(ctl, 0x750, 1);
+    return at;
+}
+
+static void nvn1_tests(void) {
+    static uint8_t ctl[CG_SHADER_NVN1_CONTROL_SIZE], area[0x100];
+    CgShaderResult *r = NULL;
+    // compute: with its code header and without (as in GPU memory) the same program
+    size_t words[2] = {0, 0};
+    for (int header = 0; header < 2; header++) {
+        CgShaderCode c = {ctl, area, make_nvn1(ctl, area, header, 0), 0};
+        const CgShaderStatus st = cg_shader_translate(&c, NULL, NULL, 0, &r);
+        if (st != CG_SHADER_OK) printf("NVN 1 compute (header %d): %s\n", header, cg_shader_reason(r));
+        T_EQ_U64(st, CG_SHADER_OK);
+        const uint32_t *spv = cg_shader_spirv(r, &words[header]);
+        T_CHECK(spv && spv[0] == 0x07230203);
+        const CgShaderReflection *rf = cg_shader_reflection(r);
+        T_CHECK(rf && rf->stage == CG_SHADER_COMPUTE && rf->workgroup[0] == 32 && rf->workgroup[1] == 2);
+        T_CHECK(rf && rf->native_bytes > 0 && rf->native_bytes <= 32);
+        cg_shader_free(r);
+    }
+    T_CHECK(words[0] && words[0] == words[1]);
+    // graphics: the stage from the program header (type 1 VTG version 3; shader type 1 vertex, 5 fragment with type 2)
+    static const struct { uint32_t w0; CgShaderStage stage; } g[] = {{0x0461, CG_SHADER_VERTEX},
+                                                                      {0x0061, CG_SHADER_VERTEX},
+                                                                      {0x1462, CG_SHADER_FRAGMENT}};
+    for (size_t i = 0; i < sizeof g / sizeof g[0]; i++) {
+        CgShaderCode c = {ctl, area, make_nvn1(ctl, area, 1, g[i].w0), 0};
+        uint8_t key[32];
+        T_CHECK(cg_shader_key(&c, key));
+        const CgShaderStatus st = cg_shader_translate(&c, NULL, NULL, 0, &r);
+        if (st != CG_SHADER_OK) printf("NVN 1 stage %#x: %s\n", g[i].w0, cg_shader_reason(r));
+        T_EQ_U64(st, CG_SHADER_OK);
+        const CgShaderReflection *rf = cg_shader_reflection(r);
+        T_CHECK(rf && rf->stage == g[i].stage && !memcmp(rf->key, key, 32));
+        cg_shader_free(r);
+    }
+    // a program header that names no stage
+    CgShaderCode c = {ctl, area, make_nvn1(ctl, area, 1, 0x3c61), 0};
+    T_EQ_U64(cg_shader_translate(&c, NULL, NULL, 0, &r), CG_SHADER_FORMAT);
+    cg_shader_free(r);
 }
 
 int main(void) {
@@ -94,5 +161,6 @@ int main(void) {
     cg_shader_free(r);
     T_EQ_U64(cg_shader_translate(&c, NULL, NULL, 0, NULL), CG_SHADER_INVALID);
     T_CHECK(!strcmp(cg_shader_status_name(CG_SHADER_TRUNCATED), "truncated"));
+    nvn1_tests();
     return T_DONE();
 }

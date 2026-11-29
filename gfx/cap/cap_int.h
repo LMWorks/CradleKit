@@ -204,8 +204,8 @@ uint64_t cap_track_pool_gen(const CapTrack *t);
 // An input whose arg has this bit is memory an element of input argument (arg & 0x3f) points to, read by the call:
 // the control section of a shader stage (NVNshaderData.control). The replay writes it as any input.
 #define CAP_IN_PTRDATA 0x40u
-// The bytes of a shader stage's control section at p (an NVN 2 control: its size at +0x30; NVN 1: 0x880), at most
-// 64 KiB; 0 when p is not readable.
+// The bytes of a shader stage's control section at p (an NVN 2 control: its size at +0x30; NVN 1: 0x880, or its own
+// length at +0x20 when shorter), at most 64 KiB; 0 when p is not readable.
 uint64_t cap_shader_control_size(uint64_t p);
 int cap_obj_state_type(uint32_t type);   // 1 for builders and state objects (cap_sig.cpp)
 

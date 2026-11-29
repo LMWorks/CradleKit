@@ -1,9 +1,9 @@
 # gfx/shader: the shader translator
 
-One translator for the three runtimes' NVN 2 shaders: a stage's control section and code area (Ampere SM86 machine
-code behind a 128-byte program header, or bare compute code) in, SPIR-V and its reflection out. The interface is
-`include/cradlegfx/shader.h`. A native Ampere front end decodes the code straight into Eden's IR; Eden's passes and
-SPIR-V back end, as Grapnel carries them, do the rest. Eden's Maxwell front end is still built (NVN 1's programs).
+One translator for both NVN generations: a stage's control section and code area in, SPIR-V and its reflection out.
+The interface is `include/cradlegfx/shader.h`. NVN 2 (Switch 2: Ampere SM86 machine code behind a 128-byte program
+header, or bare compute code) goes through a native Ampere front end straight into Eden's IR; NVN 1 (Switch 1: Maxwell
+code) through Eden's own Maxwell front end. Eden's passes and SPIR-V back end, as Grapnel carries them, do the rest.
 
 | File | What it is |
 |---|---|
@@ -77,6 +77,26 @@ the NaN guard (`CgShaderHost.nan_guard`).
 **Stack.** The translation recurses as deep as a program's calls nest (each is inlined) and its control flow is
 structured: give the translating threads a few MiB of stack (the tool's have 32 MiB; a 512 KiB thread overflowed on
 Orbitals).
+
+## NVN 1 stages (Switch 1)
+
+The control section tells the generations apart: NVN 2's has its version, 0xc9, at +4. An NVN 1 section is 0x880 bytes
+(SDK 10's 0x850, its own length at +0x20); its +0x700 and +0x704 give the program's constants (c1) and the code area's
+end, from the area's start, and compute's workgroup and shared memory are at +0x748 and +0x754 (the layout nxnative's
+`dm/gfx/tools/shader_split.py` reads from 185 NVN 1 games). The code area starts with a 0x30-byte code header
+(0x12345678 graphics, 0x12345679 compute), then a graphics stage's 0x50-byte Maxwell program header, then the
+instructions up to c1. A compute area as it is in GPU memory can come without the code header; either form gives the
+same program. NVN 1 has no stage number: a compute stage is known by its code header, a graphics stage by its program
+header's shader type.
+
+Maxwell's instructions come three to a bundle behind a scheduling word, the bundles 32-byte aligned from the stream's
+start, and Eden's decoder skips the word at each multiple of 32: the decoder sees a graphics area as it is (the stream
+at 0x80) and a compute area from its first bundle. Texture handles are in c2 in every stage, compute included; storage
+buffer addresses in c0 0x100..0x700 (Eden's NVN bias). Where an NVN 1 compute control section keeps the local memory
+size is not known: the renderer gives it (`CgShaderStageInfo.local_memory`), and a stage that uses local memory without
+it is refused instead of reading zeros.
+
+Checked on hand-made stages only (`tests/t_shader_api.c`); no game's NVN 1 shaders have been through it yet.
 
 ## The native Ampere front end (`eden/shader_recompiler/frontend/ampere/`)
 

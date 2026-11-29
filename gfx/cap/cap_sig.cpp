@@ -141,7 +141,8 @@ uint64_t cap_arg_bytes(const CapSig *s, int i, const CgCapRegs *r) {
 uint64_t cap_shader_control_size(uint64_t p) {
     uint32_t h[16];
     if (!p || !cap_m_read(h, p, sizeof h)) return 0;
-    uint64_t n = 0x880;   // NVN 1: the control section's fixed layout ends there
+    uint64_t n = 0x880;   // NVN 1: the control section's fixed layout ends there, or at its own length when shorter
+    if (h[0] == 0x98761234u && h[1] != 0xC9u && h[8] >= 0x760 && h[8] < 0x880) n = h[8];   // (+0x20: SDK 10's 0x850)
     if (h[0] == 0x98761234u && h[1] == 0xC9u) {   // NVN 2: magic, version 0xC9, the size at +0x30 (0: 0xd8)
         n = h[12] ? h[12] : 0xd8;
         if (n < 0x40) n = 0x40;

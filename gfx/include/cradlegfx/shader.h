@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The shader translator (gfx/shader/, its README.md has the design): a game's precompiled NVN 2 shader stage (a
-// control section and its code area: a graphics program header and Ampere SM86 instructions, or bare compute code)
-// to SPIR-V and its reflection. Eden's shader recompiler does the work, as in Grapnel: the Ampere instructions are
-// lowered to Maxwell ones, translated to Eden's IR, optimised and emitted by sirit.
+// The shader translator (gfx/shader/, its README.md has the design): a game's precompiled shader stage (a control
+// section and its code area: a graphics program header and the instructions, or bare compute code) to SPIR-V and its
+// reflection. Both NVN generations: NVN 2 (Switch 2, Ampere SM86 code, read by a native front end) and NVN 1
+// (Switch 1, Maxwell code, read by Eden's Maxwell front end); the control section says which. Eden's recompiler does
+// the rest, as in Grapnel: its IR, its passes and sirit's SPIR-V.
 //
 // One stage at a time, with no draw state. What a translation depends on is, in full:
 //   - the stage's bytes (CgShaderCode): their SHA-256 is the program's key (cg_shader_key), state independent;
@@ -32,12 +33,13 @@ extern "C" {
 #endif
 
 #define CG_SHADER_CONTROL_SIZE 0xd8   // an NVN 2 control section, the larger of its two sizes
-#define CG_SHADER_HEADER_SIZE 0x80    // the program header (SPH) a graphics stage's code area starts with
+#define CG_SHADER_HEADER_SIZE 0x80    // the program header (SPH) an NVN 2 graphics stage's code area starts with
+#define CG_SHADER_NVN1_CONTROL_SIZE 0x880   // an NVN 1 control section (SDK 10's are 0x850: their +0x20 says so)
 #define CG_SHADER_KEY_SIZE 32
 
 // ---- input
 
-// NVN's stage numbers, as the control section has them (+0x56)
+// NVN 2's stage numbers, as its control section has them (+0x56); an NVN 1 stage's comes from its code area
 typedef enum CgShaderStage {
     CG_SHADER_VERTEX = 0,
     CG_SHADER_FRAGMENT = 1,
@@ -52,13 +54,23 @@ typedef enum CgShaderStage {
 
 // A stage as the game hands it to the GPU
 typedef struct CgShaderCode {
-    const uint8_t *control;   // the control section: magic 0x98761234, code bytes +0x38, the program's own constants
-                              // (c1) from +0x40 to +0x44 (the code area's end), stage +0x56, compute's workgroup +0x58,
-                              // shared memory +0x64, local memory +0x68, its c0 layout +0xa9..+0xb6
-    const uint8_t *code;      // the code area: graphics header, instructions, c1
+    // The control section, magic 0x98761234.
+    //   NVN 2 (version 0xc9 at +4): code bytes +0x38, the program's own constants (c1) from +0x40 to +0x44 (the code
+    //   area's end), stage +0x56, compute's workgroup +0x58, shared memory +0x64, local memory +0x68, its c0 layout
+    //   +0xa9..+0xb6.
+    //   NVN 1 (anything else at +4): c1 from +0x700 to +0x704 (the code area's end; the instructions end where c1
+    //   starts), compute's workgroup +0x748, shared memory +0x754. Its local memory size is not read from it
+    //   (CgShaderStageInfo.local_memory).
+    const uint8_t *control;
+    // The code area. NVN 2: the program header (graphics), instructions, c1. NVN 1: the 0x30-byte code header
+    // (0x12345678 graphics, 0x12345679 compute), the 0x50-byte program header (graphics), instructions, c1; a compute
+    // area may start at its instructions (no code header), as it is in GPU memory. An NVN 1 stage is read from here:
+    // compute by its code header or the lack of one, a graphics stage by its program header's shader type.
+    const uint8_t *code;
     uint32_t code_size;       // bytes readable at code; less than the control section's end is CG_SHADER_TRUNCATED
-    uint32_t control_size;    // the control section's bytes as the shader file's stage record gives them: 0xd8, or
-                              // 0xd0 for some of Bananza's; 0 is 0xd8. At least 0xc0 (the fields above)
+    uint32_t control_size;    // the control section's bytes as the shader file's stage record gives them. NVN 2: 0xd8,
+                              // or 0xd0 for some of Bananza's; 0 is 0xd8; at least 0xc0. NVN 1: 0 is its own length
+                              // (+0x20 when 0x760..0x87f, else 0x880); 0x760..0x880
 } CgShaderCode;
 
 // Vertex attribute and colour target types (CgShaderStageInfo): what the bound format makes the data
@@ -102,6 +114,9 @@ typedef struct CgShaderStageInfo {
     // mesh: the program header of the header-only stage bound with it, whose output map names the per-primitive
     // outputs (CG_SHADER_HEADER_SIZE bytes; NULL: none)
     const uint8_t *primitive_header;
+    // NVN 1 compute: local memory bytes a thread (where its control section keeps them is not known). 0: none; a stage
+    // that uses local memory without it is CG_SHADER_UNSUPPORTED rather than reading zeros
+    uint32_t local_memory;
 } CgShaderStageInfo;
 
 // What the GPU can do: set once, before the first translation (cg_shader_set_host). Zero is a device with none of the
@@ -176,10 +191,10 @@ typedef enum CgShaderStatus {
     CG_SHADER_OK = 0,
     CG_SHADER_HEADER_ONLY,       // a graphics header and no code (NVN 2's per-primitive output map of a mesh
                                  // program): reflection only, no SPIR-V
-    CG_SHADER_FORMAT,            // not an NVN 2 control section, or sizes out of range
+    CG_SHADER_FORMAT,            // not an NVN control section, sizes out of range, or an NVN 1 area with no stage
     CG_SHADER_TRUNCATED,         // the code area ends before the program does
-    CG_SHADER_LOWER_FAILED,      // an Ampere instruction or form the lowering does not take
-    CG_SHADER_TRANSLATE_FAILED,  // the Maxwell decoder, the IR or a pass
+    CG_SHADER_LOWER_FAILED,      // (no longer given: the Ampere lowering is gone; kept for the numbering)
+    CG_SHADER_TRANSLATE_FAILED,  // a front end (an instruction or form it does not take), the IR or a pass
     CG_SHADER_EMIT_FAILED,       // the SPIR-V back end
     CG_SHADER_UNSUPPORTED,       // needs what the host lacks (16-bit floats for a network), or a stage input missing
     CG_SHADER_REFUSED,           // a hook refused it
@@ -258,7 +273,7 @@ typedef struct CgShaderReflection {
     uint64_t fnv_key;                  // the FNV-1a 64 key of Grapnel and DKB (CgShaderHookInfo)
     uint32_t workgroup[3];             // compute, task, mesh
     uint32_t shared_memory, local_memory;   // bytes
-    uint32_t native_bytes;             // Ampere code the front end decoded (the end of the last reachable instruction)
+    uint32_t native_bytes;             // code the front end decoded (the end of the last reachable instruction)
     uint32_t builtins;                 // CG_SHADER_BI_*
     uint32_t features;                 // CG_SHADER_F_*
     uint32_t clip_distances;           // mask
@@ -302,9 +317,9 @@ void cg_shader_set_hooks(const CgShaderHooks *hooks);
 // FNV keys mesh_nocull lists (comma-separated hex prefixes; NULL none)
 const CgShaderHooks *cg_shader_hooks_grapnel(int scene_tonemap, const char *mesh_nocull);
 
-// The stage's key: SHA-256 of its control section (control_size bytes) and its code area up to the control section's
-// end (c1 included).
-// 0 and no key when the control section is not NVN 2's or the area is shorter than it says.
+// The stage's key: SHA-256 of its control section (its size, as CgShaderCode.control_size says) and its code area up
+// to the control section's end (c1 included).
+// 0 and no key when the control section is not NVN's or the area is shorter than it says.
 int cg_shader_key(const CgShaderCode *code, uint8_t key[CG_SHADER_KEY_SIZE]);
 // What a cache of translations is good for: the translator's version, the host and the switches the translator reads
 // (RX_VK_* / EDEN_NX2_* environment variables, read once). Changes when any of them does.

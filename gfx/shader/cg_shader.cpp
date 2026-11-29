@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The shader translator's C interface (include/cradlegfx/shader.h): an NVN 2 stage's Ampere code decoded by the native
-// front end (eden/shader_recompiler/frontend/ampere) into Eden's IR, optimised by Eden's passes and emitted as SPIR-V
-// by sirit.
+// front end (eden/shader_recompiler/frontend/ampere), or an NVN 1 stage's Maxwell code by Eden's Maxwell front end
+// (frontend/maxwell), into Eden's IR, optimised by Eden's passes and emitted as SPIR-V by sirit.
 //
 // After Grapnel's gpu/vk/vk_shader.cpp @ 44047b8 (parse_code, Env, make_profile, host_info, translate_into,
 // translate_mesh_into, mesh_registers_of) and vk_bank.cpp (the compute c0 layout), with the draw state taken out:
@@ -19,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,7 @@
 #include "shader_recompiler/frontend/ampere/translate.h"
 #include "shader_recompiler/frontend/ir/program.h"
 #include "shader_recompiler/frontend/maxwell/control_flow.h"
+#include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/host_translate_info.h"
 #include "shader_recompiler/ir_opt/fragment_output_guard.h"
 #include "shader_recompiler/object_pool.h"
@@ -50,14 +52,21 @@ extern thread_local bool g_nvn2_miss_log_this;
 } // namespace Shader::Optimization
 
 // The translator's version: part of every stamp. Raise it with any change to what a translation gives.
-#define CG_SHADER_TRANSLATOR "cradlekit-shader 2 (native Ampere front end, Eden via Grapnel 44047b8)"
+#define CG_SHADER_TRANSLATOR "cradlekit-shader 3 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
 
 using namespace cg_shader;
 
 namespace {
 
 constexpr uint32_t kMagic = 0x98761234;
+constexpr uint32_t kNvn2Version = 0xc9;   // (+4 of an NVN 2 control section; anything else there is NVN 1's)
 constexpr uint32_t kHeader = CG_SHADER_HEADER_SIZE;
+// NVN 1: the control section's own length (+0x20, when it is shorter than 0x880: SDK 10's 0x850), the code area's
+// GPU code header (graphics 0x12345678, compute 0x12345679; a compute area in memory may come without it) and the
+// Maxwell program header after it (nxnative dm/gfx/tools/shader_split.py)
+constexpr uint32_t kNvn1Control = 0x880, kNvn1MinControl = 0x760;
+constexpr uint32_t kNvn1GpuHeader = 0x30, kNvn1GraphicsMagic = 0x12345678, kNvn1ComputeMagic = 0x12345679;
+constexpr uint32_t kNvn1Sph = 0x50;
 constexpr uint32_t kMaxArea = 16u << 20;   // (as Grapnel's control_end: no program is larger)
 
 // ---- the host
@@ -180,21 +189,71 @@ const Frozen& frozen() {
 struct Control {
     uint32_t size = 0, len = 0, c1o = 0, end = 0;
     uint16_t stage = 0;
+    uint8_t generation = 2;   // NVN 1 (Maxwell code) or NVN 2 (Ampere)
 };
+
+uint32_t word_at(const uint8_t* p, uint32_t at) {
+    uint32_t v;
+    std::memcpy(&v, p + at, 4);
+    return v;
+}
+
+// An NVN 1 stage's number: compute by its code header (or none: a compute area as it is in memory), a graphics stage
+// by its program header's shader type (word 0 bits 10..13: 1 vertex, 2 tessellation control, 3 evaluation,
+// 4 geometry, 5 fragment). A type of 0 in a VTG header (word 0 type bits 1) is a vertex stage: Catherine: Full Body's
+// compiler writes it so (nxnative shader_split.py sph_stage). -1: not a stage.
+int nvn1_stage(const uint8_t* area, uint32_t size) {
+    if (size < 4) return -1;
+    const uint32_t magic = word_at(area, 0);
+    if (magic == kNvn1ComputeMagic || magic != kNvn1GraphicsMagic) return CG_SHADER_COMPUTE;
+    if (size < kNvn1GpuHeader + 4) return -1;
+    const uint32_t w0 = word_at(area, kNvn1GpuHeader);
+    switch (w0 >> 10 & 15) {
+    case 0: return (w0 & 0x1f) == 1 ? CG_SHADER_VERTEX : -1;
+    case 1: return CG_SHADER_VERTEX;
+    case 2: return CG_SHADER_TESS_CONTROL;
+    case 3: return CG_SHADER_TESS_EVAL;
+    case 4: return CG_SHADER_GEOMETRY;
+    case 5: return CG_SHADER_FRAGMENT;
+    default: return -1;
+    }
+}
 
 const char* read_control(const CgShaderCode* c, Control* out) {
     if (!c || !c->control) return "no control section";
-    uint32_t magic;
-    std::memcpy(&magic, c->control, 4);
-    out->size = c->control_size ? c->control_size : CG_SHADER_CONTROL_SIZE;
-    std::memcpy(&out->len, c->control + 0x38, 4);
-    std::memcpy(&out->c1o, c->control + 0x40, 4);
-    std::memcpy(&out->end, c->control + 0x44, 4);
-    std::memcpy(&out->stage, c->control + 0x56, 2);
-    if (magic != kMagic) return "not an NVN 2 control section (magic)";
-    if (out->size < 0xc0 || out->size > CG_SHADER_CONTROL_SIZE) return "control section size out of range";
-    if (!out->len || out->end > kMaxArea || out->c1o > out->end || out->len > out->end || out->stage > 7)
-        return "control section sizes out of range";
+    const uint32_t magic = word_at(c->control, 0);
+    if (magic != kMagic) return "not an NVN control section (magic)";
+    if (word_at(c->control, 4) == kNvn2Version) {
+        out->generation = 2;
+        out->size = c->control_size ? c->control_size : CG_SHADER_CONTROL_SIZE;
+        out->len = word_at(c->control, 0x38);
+        out->c1o = word_at(c->control, 0x40);
+        out->end = word_at(c->control, 0x44);
+        std::memcpy(&out->stage, c->control + 0x56, 2);
+        if (out->size < 0xc0 || out->size > CG_SHADER_CONTROL_SIZE) return "control section size out of range";
+        if (!out->len || out->end > kMaxArea || out->c1o > out->end || out->len > out->end || out->stage > 7)
+            return "control section sizes out of range";
+        return nullptr;
+    }
+    // NVN 1: +0x700 the program's constants (c1) in the code area, +0x704 the code area's length; both from the area's
+    // start. The instructions run from the program's start to c1.
+    out->generation = 1;
+    if (c->control_size) {
+        out->size = c->control_size;
+    } else {
+        const uint32_t own = word_at(c->control, 0x20);
+        out->size = own >= kNvn1MinControl && own < kNvn1Control ? own : kNvn1Control;
+    }
+    if (out->size < kNvn1MinControl || out->size > kNvn1Control) return "NVN 1 control section size out of range";
+    out->c1o = word_at(c->control, 0x700);
+    out->end = word_at(c->control, 0x704);
+    out->len = out->c1o;
+    if (!out->end || out->end > kMaxArea || out->c1o > out->end) return "control section sizes out of range";
+    if (!c->code || c->code_size < 4) return nullptr;   // (the stage is read with the code: cg_shader_translate)
+    const int st = nvn1_stage(c->code, std::min(c->code_size, out->end));
+    if (st < 0) return "NVN 1 code area: no stage in its program header";
+    out->stage = static_cast<uint16_t>(st);
+    if (out->stage == CG_SHADER_COMPUTE && out->size < 0x758) return "NVN 1 compute control section too short";
     return nullptr;
 }
 
@@ -250,6 +309,7 @@ std::array<u32, 3> mesh_registers_of(const MeshControl* task, const MeshControl&
 // A stage as the front end reads it
 struct Prepared {
     CgShaderStage stage{};
+    uint8_t generation = 2;
     bool graphics = false, header_only = false, scene_fit = false;
     std::vector<uint64_t> code;   // the code area's words: the program header (graphics), then the instructions
     size_t code_limit = 0;        // words the decoder may read: up to the control section's code length
@@ -267,7 +327,52 @@ struct Fail {
 
 // The stage's code as it is: the header (graphics) and the Ampere instructions, which the native front end decodes
 // from the program's start as its control flow reaches them (a read past the code length is CG_SHADER_TRUNCATED)
-bool prepare(const CgShaderCode& in, const Control& ctl, Prepared& p, Fail&) {
+// NVN 1: Maxwell's 8-byte instructions in bundles of three behind a scheduling word, every bundle 32-byte aligned
+// from the stream's start. The decoder's addresses are laid out so the first instruction's bundle is at a multiple of
+// 32: a graphics area as it is (its 0x30-byte code header, the 0x50-byte program header, the stream at 0x80), a
+// compute area from its first bundle (after the code header when it has one).
+bool prepare_nvn1(const CgShaderCode& in, const Control& ctl, Prepared& p, Fail& fail) {
+    const uint8_t* area = in.code;
+    p.generation = 1;
+    p.stage = static_cast<CgShaderStage>(ctl.stage);
+    p.graphics = ctl.stage != CG_SHADER_COMPUTE;
+    const bool has_header = word_at(area, 0) == kNvn1GraphicsMagic || word_at(area, 0) == kNvn1ComputeMagic;
+    const uint32_t base = has_header ? kNvn1GpuHeader : 0;   // (the area's offset of the decoder's address 0, compute)
+    if (p.graphics) {
+        if (ctl.end < kNvn1GpuHeader + kNvn1Sph) {
+            fail = {CG_SHADER_FORMAT, "NVN 1 graphics area shorter than its headers"};
+            return false;
+        }
+        std::memcpy(p.sph, area + kNvn1GpuHeader, std::min<size_t>(sizeof p.sph, kNvn1Sph));
+        p.start = kNvn1GpuHeader + kNvn1Sph;
+        if (ctl.c1o <= p.start) {   // (a header alone)
+            p.header_only = true;
+            return true;
+        }
+        p.code.assign((ctl.c1o + 7) / 8, 0);
+        std::memcpy(p.code.data(), area, ctl.c1o);
+        p.code_limit = ctl.c1o / 8;
+    } else {
+        if (ctl.c1o <= base) {
+            fail = {CG_SHADER_FORMAT, "NVN 1 compute area without instructions"};
+            return false;
+        }
+        const uint32_t n = ctl.c1o - base;
+        p.start = 0;
+        p.code.assign((n + 7) / 8, 0);
+        std::memcpy(p.code.data(), area + base, n);
+        p.code_limit = n / 8;
+        const uint8_t* c = in.control;
+        std::memcpy(p.local, c + 0x748, 12);
+        p.shared_memory = word_at(c, 0x754);
+    }
+    p.native_bytes = static_cast<uint32_t>(p.code_limit * 8) - p.start;
+    p.c1.assign(area + ctl.c1o, area + ctl.end);
+    return true;
+}
+
+bool prepare(const CgShaderCode& in, const Control& ctl, Prepared& p, Fail& fail) {
+    if (ctl.generation == 1) return prepare_nvn1(in, ctl, p, fail);
     const uint8_t* area = in.code;
     const uint32_t end = ctl.end;
     p.stage = static_cast<CgShaderStage>(ctl.stage);
@@ -344,13 +449,14 @@ public:
         stage = st;
         start_address = p.start;
         if (st != Shader::Stage::Compute) {
-            std::memcpy(&sph, p.code.data(), sizeof sph);
+            std::memcpy(&sph, p.sph, sizeof sph);
             local_memory = static_cast<uint32_t>(sph.LocalMemorySize()) + sph.common3.shader_local_memory_crs_size;
         } else {
             local_memory = p.local_memory;
         }
         is_proprietary_driver = true;
     }
+    bool nvn1() const { return nvn.generation == 1; }
     u64 ReadInstruction(u32 address) override {
         if (address / 8 >= nvn.code_limit) throw PastEnd{};
         return nvn.code[address / 8];
@@ -382,7 +488,9 @@ public:
     }
     u32 ReadViewportTransformState() override { return 1; }
     u32 TextureBoundBuffer() const override {
-        return stage == Shader::Stage::Compute ? 0 : 2;   // (the front end names each handle's bank itself)
+        // (NVN 1: the texture handles are in c2 in every stage, compute too (nxnative's c2 handle tables); NVN 2: the
+        // front end names each handle's bank itself)
+        return nvn1() || stage != Shader::Stage::Compute ? 2 : 0;
     }
     u32 LocalMemorySize() const override { return local_memory; }
     u32 SharedMemorySize() const override {
@@ -398,10 +506,13 @@ public:
         static const bool off = env_on("RX_VK_NO_DRAW_PARAMS");
         return !off && (stage == Shader::Stage::VertexA || stage == Shader::Stage::VertexB);
     }
-    bool HasNativeInstructions() const override { return true; }
-    bool IsNativeProgram() const override { return true; }
+    bool HasNativeInstructions() const override { return !nvn1(); }
+    bool IsNativeProgram() const override { return !nvn1(); }
     bool IsCbufStorageBufferPointer(u32 index, u32 offset) override {
         if (index == 1) return false;
+        if (nvn1())   // (NVN 1's storage buffer addresses: c0 0x100..0x700, as Eden's nvn_bias)
+            return answers.ask(CG_SHADER_Q_STORAGE_POINTER, index, offset,
+                               index == 0 && offset >= 0x100 && offset < 0x700 && !(offset & 15) ? 1 : 0) != 0;
         // (default: compute c0's buffer table entries, which the control section lays out; nothing else. Grapnel asked
         // the bound memory pools; its offline seed answered so)
         bool def = false;
@@ -575,6 +686,7 @@ void cg_shader_variant_key(const uint8_t key[CG_SHADER_KEY_SIZE], const CgShader
     s.add(si.task_control ? si.task_control : &none, si.task_control ? 0xc0 : 1);
     s.add(si.mesh_control ? si.mesh_control : &none, si.mesh_control ? 0xc0 : 1);
     s.add(si.primitive_header ? si.primitive_header : &none, si.primitive_header ? CG_SHADER_HEADER_SIZE : 1);
+    s.add(&si.local_memory, 4);
     // (the answers in a canonical order)
     std::vector<CgShaderAnswer> a(answers, answers + (answers ? answer_count : 0));
     std::sort(a.begin(), a.end(), [](const CgShaderAnswer& x, const CgShaderAnswer& y) {
@@ -632,6 +744,7 @@ CgShaderStatus cg_shader_translate(const CgShaderCode* code, const CgShaderStage
         }
         const CgShaderStage st = p.stage;
         std::array<u32, 3> mesh_regs{};
+        if (p.generation == 1 && st == CG_SHADER_COMPUTE) p.local_memory = si.local_memory;
         if (st == CG_SHADER_TASK || st == CG_SHADER_MESH) {
             const uint8_t* partner = st == CG_SHADER_TASK ? si.mesh_control : si.task_control;
             if (st == CG_SHADER_TASK && !partner)
@@ -667,19 +780,30 @@ CgShaderStatus cg_shader_translate(const CgShaderCode* code, const CgShaderStage
         phase = "decoding";
         Pools pools;
         const bool one_exit = st == CG_SHADER_TASK || st == CG_SHADER_MESH;
-        Shader::Maxwell::Flow::CFG cfg{Shader::Maxwell::Flow::CFG::External{}, env, pools.flow_blocks, one_exit};
-        Shader::Ampere::BuildCFG(cfg, env, pools.flow_blocks, p.start);
+        std::optional<Shader::Maxwell::Flow::CFG> cfg;
+        if (p.generation == 1) {
+            cfg.emplace(env, pools.flow_blocks, Shader::Maxwell::Location{p.start}, false);
+        } else {
+            cfg.emplace(Shader::Maxwell::Flow::CFG::External{}, env, pools.flow_blocks, one_exit);
+            Shader::Ampere::BuildCFG(*cfg, env, pools.flow_blocks, p.start);
+        }
         {   // (the program's length: the end of the last instruction its control flow reaches)
             u32 last = p.start;
-            for (const auto& function : cfg.Functions())
+            for (const auto& function : cfg->Functions())
                 for (const auto& block : function.blocks)
-                    if (&block != cfg.DispatchBlock()) last = std::max(last, block.end.Offset());
+                    if (&block != cfg->DispatchBlock()) last = std::max(last, block.end.Offset());
             rf.native_bytes = last - p.start;
         }
         phase = "translating";
-        Shader::IR::Program program = Shader::Ampere::TranslateProgram(pools.insts, pools.blocks, env, cfg, fz.info);
+        Shader::IR::Program program =
+            p.generation == 1 ? Shader::Maxwell::TranslateProgram(pools.insts, pools.blocks, env, *cfg, fz.info)
+                              : Shader::Ampere::TranslateProgram(pools.insts, pools.blocks, env, *cfg, fz.info);
         std::string why;
         if (assert_failed(why)) return done(CG_SHADER_TRANSLATE_FAILED, why);
+        // (NVN 1 compute: where its control section keeps the local memory size is not known; without the stage info's
+        // size a local access would read zeros, so the stage is not translated)
+        if (p.generation == 1 && st == CG_SHADER_COMPUTE && program.info.uses_local_memory && !si.local_memory)
+            return done(CG_SHADER_UNSUPPORTED, "an NVN 1 compute stage with local memory needs its size (local_memory)");
         if (program.info.uses_cooperative_matrix && !fz.h.float16)
             return done(CG_SHADER_UNSUPPORTED, "a matrix network needs 16-bit floats (CgShaderHost.float16)");
         // (the hooks: game-specific IR passes, before the NaN guard, which then guards what they wrote)

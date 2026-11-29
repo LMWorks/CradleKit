@@ -225,8 +225,8 @@ void Visitor::FrndDouble() {
 // FCHK Pd, a, b: whether the quotient a / b needs the precise slow path instead of the reciprocal and its two FFMA
 // corrections, which round correctly only for normal operands whose quotient and divisor's reciprocal stay normal.
 // The console's exact conditions are not documented; this asks for the slow path in each case where the fast one can
-// be wrong (a subnormal, zero, infinite or NaN divisor, a subnormal or special dividend, a quotient or reciprocal near
-// either end of the range), which costs only time: the slow path's result is exact (CallAbs)
+// be wrong (a subnormal, zero, infinite or NaN divisor, a dividend near the subnormals or special, a quotient or
+// reciprocal near either end of the range), which costs only time: the slow path's result is exact (CallAbs)
 void Visitor::Fchk() {
     const auto [sa, sb]{Second(false, true, true)};
     const IR::U32 a{ir.BitCast<IR::U32>(GetF(sa))}, b{ir.BitCast<IR::U32>(GetF(sb))};   // (Pd at 81-83)
@@ -236,8 +236,10 @@ void Visitor::Fchk() {
     const IR::U32 ea{exponent(a)}, eb{exponent(b)};
     const IR::U1 a_zero{ir.IEqual(ir.BitwiseAnd(a, ir.Imm32(0x7fffffffu)), ir.Imm32(0u))};
     const IR::U1 b_bad{ir.LogicalOr(ir.IEqual(eb, ir.Imm32(0u)), ir.IGreaterThanEqual(eb, ir.Imm32(253u), false))};
+    // (a dividend within 2^24 of the subnormals: the fast path's residual a - b * q would be one, which a host may
+    // flush; the Orin's quotient of -8.79e-36 by -0.013 took the slow path's value)
     const IR::U1 a_bad{ir.LogicalAnd(ir.LogicalNot(a_zero),
-                                     ir.LogicalOr(ir.IEqual(ea, ir.Imm32(0u)), ir.IEqual(ea, ir.Imm32(255u))))};
+                                     ir.LogicalOr(ir.ILessThan(ea, ir.Imm32(25u), false), ir.IEqual(ea, ir.Imm32(255u))))};
     // the quotient's biased exponent is ea - eb + 127 or one less
     const IR::U32 eq{ir.IAdd(ir.ISub(ea, eb), ir.Imm32(127u))};
     const IR::U1 q_bad{ir.LogicalAnd(ir.LogicalNot(a_zero),

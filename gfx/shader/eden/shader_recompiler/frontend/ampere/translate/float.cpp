@@ -8,7 +8,6 @@
 #include <initializer_list>
 #include <limits>
 
-#include "shader_recompiler/frontend/ampere/translate.h"
 #include "shader_recompiler/frontend/ampere/translate/visitor.h"
 
 namespace Shader::Ampere {
@@ -64,33 +63,40 @@ IR::U1 Finite(IR::IREmitter& ir, std::initializer_list<IR::F32> values) {
     return all;
 }
 
-// Where the exact product a * b lies against its rounded p: in double precision, where it is exact (48 significant
-// bits), when the host has it. Not as fma(a, b, -p): NVIDIA's compiler takes that for zero (the recorded FMUL.RZ / .RM
-// / .RP gave the nearest result in every row where it was not exact). Without doubles Dekker's product (Veltkamp's
-// split), whose terms are exact for a and b below 2^100 (farther out the fma, the only way left)
-std::pair<IR::U1, IR::U1> ProductSide(IR::IREmitter& ir, const IR::F32& a, const IR::F32& b, const IR::F32& p) {
-    if (host_float64) {
-        const IR::F64 exact{ir.FPMul(IR::F64{ir.FPConvert(64, a)}, IR::F64{ir.FPConvert(64, b)}, IR::FpControl{.no_contraction = true})};
-        const IR::F64 rounded{ir.FPConvert(64, p)};
-        return {ir.FPLessThan(exact, rounded), ir.FPGreaterThan(exact, rounded)};
-    }
+// The exact error a * b - p of the rounded product p, by Dekker's product (Veltkamp's split): every term exact for a
+// and b below 2^100; farther out the fma. Not fma(a, b, -p) everywhere: NVIDIA's compiler takes that for zero (the
+// recorded FMUL.RZ / .RM / .RP gave the nearest result in every row where it was not exact). Single precision only,
+// which costs a fragment program's FMUL.RZ before each MUFU.SIN / COS little (double precision runs at a fraction of
+// the rate on most GPUs). An operand below 2^-60 is scaled by 2^64 first (exactly, p as well), so that the split's
+// partial products stay above the subnormals a host flushes: .scaled is the error times that scale, whose sign is the
+// error's even where .error, the error itself, is too small for a float
+struct ProductErr {
+    IR::F32 error, scaled;
+};
+ProductErr ProductError(IR::IREmitter& ir, const IR::F32& a, const IR::F32& b, const IR::F32& p) {
     const IR::FpControl exact{.no_contraction = true};
+    const auto scale_of = [&](const IR::F32& v) {
+        return IR::F32{ir.Select(ir.FPLessThan(ir.FPAbs(v), ir.Imm32(0x1p-60f)), ir.Imm32(0x1p64f), ir.Imm32(1.0f))};
+    };
+    const IR::F32 ka{scale_of(a)}, kb{scale_of(b)};
+    const IR::F32 sa{ir.FPMul(a, ka, exact)}, sb{ir.FPMul(b, kb, exact)};
+    const IR::F32 sp{ir.FPMul(ir.FPMul(p, ka, exact), kb, exact)};
     const auto split = [&](const IR::F32& v) {
         const IR::F32 c{ir.FPMul(v, ir.Imm32(4097.0f), exact)};
         const IR::F32 hi{ir.FPAdd(c, ir.FPNeg(ir.FPAdd(c, ir.FPNeg(v), exact)), exact)};
         return std::pair{hi, IR::F32{ir.FPAdd(v, ir.FPNeg(hi), exact)}};
     };
-    const auto [ah, al] = split(a);
-    const auto [bh, bl] = split(b);
-    IR::F32 err{ir.FPAdd(ir.FPMul(ah, bh, exact), ir.FPNeg(p), exact)};
+    const auto [ah, al] = split(sa);
+    const auto [bh, bl] = split(sb);
+    IR::F32 err{ir.FPAdd(ir.FPMul(ah, bh, exact), ir.FPNeg(sp), exact)};
     err = IR::F32{ir.FPAdd(err, ir.FPMul(ah, bl, exact), exact)};
     err = IR::F32{ir.FPAdd(err, ir.FPMul(al, bh, exact), exact)};
     err = IR::F32{ir.FPAdd(err, ir.FPMul(al, bl, exact), exact)};
     const IR::U1 large{ir.LogicalOr(ir.FPGreaterThanEqual(ir.FPAbs(a), ir.Imm32(0x1p100f)),
                                     ir.FPGreaterThanEqual(ir.FPAbs(b), ir.Imm32(0x1p100f)))};
-    err = IR::F32{ir.Select(large, ir.FPFma(a, b, ir.FPNeg(p), exact), err)};
-    const IR::F32 zero{ir.Imm32(0.0f)};
-    return {ir.FPLessThan(err, zero), ir.FPGreaterThan(err, zero)};
+    const IR::F32 scaled{ir.Select(large, ir.FPFma(a, b, ir.FPNeg(p), exact), err)};
+    const IR::F32 unscale{ir.FPMul(IR::F32{ir.FPRecip(ka)}, IR::F32{ir.FPRecip(kb)}, exact)};
+    return {IR::F32{ir.FPMul(scaled, unscale, exact)}, scaled};
 }
 
 // The exact error of a + b = s (TwoSum)
@@ -150,8 +156,7 @@ void Visitor::FloatMul() {
     };
     IR::F32 value{ir.FPMul(op_a, op_b, control)};
     if (const u32 rnd{x.Bits(78, 2)}; rnd != 0) {
-        const auto [below, above] = ProductSide(ir, op_a, op_b, value);
-        value = DirectedRound(ir, rnd, value, below, above, Finite(ir, {op_a, op_b}));
+        value = DirectedRound(ir, rnd, value, ProductError(ir, op_a, op_b, value).scaled, Finite(ir, {op_a, op_b}));
     }
     if (fmz && !sat) {   // (.FMZ: anything times zero is zero, NaN and infinity too; SAT does it by itself)
         const IR::F32 zero{ir.Imm32(0.0f)};
@@ -180,27 +185,15 @@ void Visitor::FloatFma() {
         // (the residual: the product's exact error, plus that of the rounded product and c's sum, plus its distance
         // from the result; exact in sign wherever the result is not exact)
         const IR::FpControl exact{.no_contraction = true};
-        if (host_float64) {   // (a * b + c exactly in double precision is not, but its side of the float result is:
-                              // the double product is exact, the sum's error by TwoSum in double)
-            const IR::F64 da{ir.FPConvert(64, op_a)}, db{ir.FPConvert(64, op_b)}, dc{ir.FPConvert(64, op_c)};
-            const IR::F64 dp{ir.FPMul(da, db, exact)};
-            const IR::F64 ds{ir.FPAdd(dp, dc, exact)};
-            const IR::F64 bb{ir.FPAdd(ds, ir.FPNeg(dp), exact)};
-            const IR::F64 e{ir.FPAdd(ir.FPAdd(dp, ir.FPNeg(ir.FPAdd(ds, ir.FPNeg(bb), exact)), exact), ir.FPAdd(dc, ir.FPNeg(bb), exact), exact)};
-            const IR::F64 dv{ir.FPConvert(64, value)};
-            // exact value = ds + e: against dv by ds - dv (exact: both near) and e
-            const IR::F64 d{ir.FPAdd(ds, ir.FPNeg(dv), exact)};
-            const IR::F64 zero{ir.Imm64(0.0)};
-            const IR::U1 below{ir.LogicalOr(ir.FPLessThan(d, zero), ir.LogicalAnd(ir.FPEqual(d, zero), ir.FPLessThan(e, zero)))};
-            const IR::U1 above{ir.LogicalOr(ir.FPGreaterThan(d, zero), ir.LogicalAnd(ir.FPEqual(d, zero), ir.FPGreaterThan(e, zero)))};
-            value = DirectedRound(ir, rnd, value, below, above, Finite(ir, {op_a, op_b, op_c}));
-        } else {
-            const IR::F32 p{ir.FPMul(op_a, op_b, exact)};
-            const IR::F32 pe{ir.FPFma(op_a, op_b, ir.FPNeg(p), exact)};
-            const IR::F32 s{ir.FPAdd(p, op_c, exact)};
-            const IR::F32 err{ir.FPAdd(ir.FPAdd(ir.FPAdd(s, ir.FPNeg(value), exact), SumError(ir, p, op_c, s), exact), pe, exact)};
-            value = DirectedRound(ir, rnd, value, err, Finite(ir, {op_a, op_b, op_c}));
-        }
+        const IR::F32 p{ir.FPMul(op_a, op_b, exact)};
+        const ProductErr pe{ProductError(ir, op_a, op_b, p)};
+        const IR::F32 s{ir.FPAdd(p, op_c, exact)};
+        IR::F32 err{ir.FPAdd(ir.FPAdd(ir.FPAdd(s, ir.FPNeg(value), exact), SumError(ir, p, op_c, s), exact), pe.error, exact)};
+        // (where the product's error is too small for a float unscaled and the rest is zero, its scaled sign)
+        const IR::F32 zero{ir.Imm32(0.0f)};
+        const IR::U1 lost{ir.LogicalAnd(ir.FPEqual(pe.error, zero), ir.FPEqual(err, zero))};
+        err = IR::F32{ir.Select(lost, pe.scaled, err)};
+        value = DirectedRound(ir, rnd, value, err, Finite(ir, {op_a, op_b, op_c}));
     }
     if (fmz && !sat) {
         const IR::F32 zero{ir.Imm32(0.0f)};

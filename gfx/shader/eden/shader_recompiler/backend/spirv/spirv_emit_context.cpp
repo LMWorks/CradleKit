@@ -1816,6 +1816,71 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
         OpFunctionEnd();
         atomic_global_add_f32_func = func;
     }
+    // (cradlekit) RED/ATOM.F16x2 (add, min, max) at an address no buffer was tracked to: a compare-exchange loop on the
+    // 32-bit word through the same search, the pair's operation as the storage buffers' CasLoop makes it (f16x2, or two
+    // floats packed as halves where the host has no 16-bit floats). The old word, as the pair, or null where no buffer
+    // holds the address
+    if (info.stores_global_memory) {
+        const std::array<bool, 6> used{info.uses_atomic_f16x2_add, info.uses_atomic_f16x2_min, info.uses_atomic_f16x2_max,
+                                       info.uses_atomic_f32x2_add, info.uses_atomic_f32x2_min, info.uses_atomic_f32x2_max};
+        static constexpr std::array<Operation, 3> operations{Operation::FPAdd, Operation::FPMin, Operation::FPMax};
+        for (size_t i = 0; i < used.size(); ++i) {
+            if (!used[i]) {
+                continue;
+            }
+            const bool packed_half{i >= 3};
+            const Id value_type{packed_half ? F32[2] : F16[2]};
+            const Id op_func{CasFunction(*this, operations[i % 3], value_type)};
+            const Id func_type{TypeFunction(value_type, U64, value_type)};
+            const Id func{OpFunction(value_type, spv::FunctionControlMask::DontInline, func_type)};
+            const Id addr{OpFunctionParameter(U64)};
+            const Id value{OpFunctionParameter(value_type)};
+            AddLabel();
+            const Id expected_var{AddLocalVariable(TypePointer(spv::StorageClass::Function, U32[1]),
+                                                   spv::StorageClass::Function)};
+            const Id tries_var{AddLocalVariable(TypePointer(spv::StorageClass::Function, U32[1]),
+                                                spv::StorageClass::Function)};
+            const auto from_word{[&](Id word) {
+                return packed_half ? OpUnpackHalf2x16(F32[2], word) : OpBitcast(F16[2], word);
+            }};
+            const auto cas_loop{[&](Id pointer) {
+                OpStore(expected_var, OpLoad(U32[1], pointer, spv::MemoryAccessMask::Aligned, 4U));
+                OpStore(tries_var, u32_zero_value);
+                const Id scope_device{Const(static_cast<u32>(spv::Scope::Device))};
+                const Id ordering_relaxed{u32_zero_value};
+                const Id begin_label{OpLabel()};
+                const Id body_label{OpLabel()};
+                const Id continue_label{OpLabel()};
+                const Id end_label{OpLabel()};
+                OpBranch(begin_label);
+                AddLabel(begin_label);
+                OpLoopMerge(end_label, continue_label, spv::LoopControlMask::MaskNone);
+                OpBranch(body_label);
+                AddLabel(body_label);
+                const Id expected{OpLoad(U32[1], expected_var)};
+                const Id result{OpFunctionCall(value_type, op_func, from_word(expected), value)};
+                const Id desired{packed_half ? OpPackHalf2x16(U32[1], result) : OpBitcast(U32[1], result)};
+                const Id actual{OpAtomicCompareExchange(U32[1], pointer, scope_device, ordering_relaxed,
+                                                        ordering_relaxed, desired, expected)};
+                OpStore(expected_var, actual);
+                const Id success{OpIEqual(U1, expected, actual)};
+                OpBranchConditional(CasLoopDone(*this, tries_var, success), end_label, continue_label);
+                AddLabel(end_label);
+                OpReturnValue(from_word(actual));
+                AddLabel(continue_label);
+                OpBranch(begin_label);
+            }};
+            define_body(&StorageDefinitions::U32, addr, storage_types.U32.element, 2,
+                        [&](Id ssbo_pointer) { cas_loop(ssbo_pointer); }, false);
+            if (follow_stores) guest_lookup(addr, 4U, [&](Id target) {
+                if (gp_level < 3) OpReturnValue(ConstantNull(value_type));
+                else cas_loop(psb_member(U32[1], target));
+            });
+            OpReturnValue(ConstantNull(value_type));
+            OpFunctionEnd();
+            atomic_global_float_pair_func[i] = func;
+        }
+    }
 }
 
 void EmitContext::DefineRescalingInput(const Info& info) {

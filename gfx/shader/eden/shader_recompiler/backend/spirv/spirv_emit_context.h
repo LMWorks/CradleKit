@@ -373,7 +373,9 @@ public:
     Id write_global_cas_loop_func{};
     Id write_global_u8_func{};    // (hookshot) (address, value): the byte written directly
     Id write_global_u16_func{};   // (hookshot) (address, value): the half written directly
-    Id atomic_global_add_f32_func{};   // (longshot) (address, value) -> the old value
+    Id atomic_global_add_f32_func{};
+    // (cradlekit) the half pair atomics' fallbacks: f16x2 add, min, max, then the same on two floats packed as halves
+    std::array<Id, 6> atomic_global_float_pair_func{};   // (longshot) (address, value) -> the old value
 
     bool need_input_position_indirect{};
     Id input_position{};

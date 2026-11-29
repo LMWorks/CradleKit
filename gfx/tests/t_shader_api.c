@@ -137,7 +137,8 @@ static int translate_has(const char *what, const uint32_t (*insns)[4], uint32_t 
 }
 
 // The instructions the native front end took on after its first version, translated (their results on a GPU are
-// t_gpu_ampere_orin's, with the Orin pack and ampere_extra_pack.py's): TXQ's sample count, SUATOM.CAS, ATOMS.CAS
+// t_gpu_ampere_orin's, with the Orin pack and ampere_extra_pack.py's): TXQ's sample count, SUATOM.CAS, a RED.F16x2
+// on a global address no storage buffer is found for (the run-time search's compare-exchange loop), ATOMS.CAS
 static void ampere_tests(void) {
     // TXQ R0, c[2][0x28], the type query (62-63 = 1), z (the sample count); STS [RZ], R0; EXIT; BRA self
     static const uint32_t txq[4][4] = {
@@ -154,6 +155,14 @@ static void ampere_tests(void) {
         INSN(0x94dull | G7, 7ull << 23),
         {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
     translate_has("SUATOM.CAS", suatom, 4, 230 /* OpAtomicCompareExchange */);
+    // LDS R2, [RZ]; LDS R3, [RZ + 4]; RED.E.ADD.F16x2 [R2.64], R4; EXIT: an address from memory, no buffer tracked
+    static const uint32_t red[5][4] = {
+        INSN(0x984ull | G7 | 2ull << 16 | 255ull << 24, 4ull << 9),
+        INSN(0x984ull | G7 | 3ull << 16 | 255ull << 24 | 4ull << 40, 4ull << 9),
+        INSN(0x98eull | G7 | 2ull << 24 | 4ull << 32, 1ull << 8 | 4ull << 9),
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    translate_has("RED.F16x2 on a global address", red, 5, 230);
     // ATOMS.CAS R0, [RZ], R4, R5; STS [RZ + 4], R0
     static const uint32_t atoms[4][4] = {
         INSN(0x38dull | G7 | 255ull << 24 | 4ull << 32, 5ull),

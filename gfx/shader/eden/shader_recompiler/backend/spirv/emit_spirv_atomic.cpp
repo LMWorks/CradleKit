@@ -610,28 +610,52 @@ Id EmitGlobalAtomicAddF32(EmitContext& ctx, Id address, Id value) {   // (longsh
     return ctx.OpFunctionCall(ctx.F32[1], ctx.atomic_global_add_f32_func, address, value);
 }
 
-Id EmitGlobalAtomicAddF16x2(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitGlobalAtomicAddF16x2(EmitContext& ctx, Id address, Id value) {   // (cradlekit: the fallback)
+    if (!Sirit::ValidId(ctx.atomic_global_float_pair_func[0])) {
+        throw NotImplementedException("SPIR-V Instruction");
+    }
+    const Id result{ctx.OpFunctionCall(ctx.F16[2], ctx.atomic_global_float_pair_func[0], address, value)};
+    return ctx.OpBitcast(ctx.U32[1], result);
 }
 
-Id EmitGlobalAtomicAddF32x2(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitGlobalAtomicAddF32x2(EmitContext& ctx, Id address, Id value) {   // (cradlekit: the fallback)
+    if (!Sirit::ValidId(ctx.atomic_global_float_pair_func[3])) {
+        throw NotImplementedException("SPIR-V Instruction");
+    }
+    const Id result{ctx.OpFunctionCall(ctx.F32[2], ctx.atomic_global_float_pair_func[3], address, value)};
+    return ctx.OpPackHalf2x16(ctx.U32[1], result);
 }
 
-Id EmitGlobalAtomicMinF16x2(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitGlobalAtomicMinF16x2(EmitContext& ctx, Id address, Id value) {   // (cradlekit: the fallback)
+    if (!Sirit::ValidId(ctx.atomic_global_float_pair_func[1])) {
+        throw NotImplementedException("SPIR-V Instruction");
+    }
+    const Id result{ctx.OpFunctionCall(ctx.F16[2], ctx.atomic_global_float_pair_func[1], address, value)};
+    return ctx.OpBitcast(ctx.U32[1], result);
 }
 
-Id EmitGlobalAtomicMinF32x2(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitGlobalAtomicMinF32x2(EmitContext& ctx, Id address, Id value) {   // (cradlekit: the fallback)
+    if (!Sirit::ValidId(ctx.atomic_global_float_pair_func[4])) {
+        throw NotImplementedException("SPIR-V Instruction");
+    }
+    const Id result{ctx.OpFunctionCall(ctx.F32[2], ctx.atomic_global_float_pair_func[4], address, value)};
+    return ctx.OpPackHalf2x16(ctx.U32[1], result);
 }
 
-Id EmitGlobalAtomicMaxF16x2(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitGlobalAtomicMaxF16x2(EmitContext& ctx, Id address, Id value) {   // (cradlekit: the fallback)
+    if (!Sirit::ValidId(ctx.atomic_global_float_pair_func[2])) {
+        throw NotImplementedException("SPIR-V Instruction");
+    }
+    const Id result{ctx.OpFunctionCall(ctx.F16[2], ctx.atomic_global_float_pair_func[2], address, value)};
+    return ctx.OpBitcast(ctx.U32[1], result);
 }
 
-Id EmitGlobalAtomicMaxF32x2(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitGlobalAtomicMaxF32x2(EmitContext& ctx, Id address, Id value) {   // (cradlekit: the fallback)
+    if (!Sirit::ValidId(ctx.atomic_global_float_pair_func[5])) {
+        throw NotImplementedException("SPIR-V Instruction");
+    }
+    const Id result{ctx.OpFunctionCall(ctx.F32[2], ctx.atomic_global_float_pair_func[5], address, value)};
+    return ctx.OpPackHalf2x16(ctx.U32[1], result);
 }
 
 } // namespace Shader::Backend::SPIRV

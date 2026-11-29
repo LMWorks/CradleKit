@@ -128,6 +128,16 @@ static int translate_has(const char *what, const uint32_t (*insns)[4], uint32_t 
     const int found = spv && has_op(spv, words, opcode);
     if (!found) printf("%s: no SPIR-V opcode %u\n", what, opcode);
     T_CHECK(found);
+    const char *dir = getenv("CG_TEST_SPV_DIR");   // (for spirv-val, as translate_stage_has)
+    if (dir && spv) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/%s.spv", dir, what);
+        FILE *f = fopen(path, "wb");
+        if (f) {
+            fwrite(spv, 4, words, f);
+            fclose(f);
+        }
+    }
     int flags = -1;
     const CgShaderReflection *rf = cg_shader_reflection(r);
     for (uint32_t i = 0; rf && i < rf->resource_count && flags < 0; i++)
@@ -238,6 +248,15 @@ static void ampere_tests(void) {
         INSN(0x94dull | G7, 7ull << 23),
         {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
     translate_has("ATOMS.CAS", atoms, 4, 230);
+    // ULDC UR4, c[2][0x30]; SULD.P.1D R0, [RZ], UR4 (the uniform register form 0xf97, channel R); SUST.P.1D [RZ], R0,
+    // UR4 with the mask R and B (0xf9b: a mask with a gap, the texel read and written back); EXIT
+    static const uint32_t sur[5][4] = {
+        INSN(0xab9ull | G7 | 4ull << 16 | 0x30ull << 38 | 2ull << 54, 4ull << 9),
+        INSN(0xf97ull | G7 | 0ull << 16 | 255ull << 24 | 4ull << 40, 1ull << 8 | 7ull << 17),
+        INSN(0xf9bull | G7 | 255ull << 24 | 0ull << 32 | 4ull << 40, 5ull << 8),
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    translate_has("suld_sust_uniform", sur, 5, 98 /* OpImageRead */);
 
     // IPA.PASS.OFFSET R0, a[0x80], R4 (generic 0's x at the offset R4: 76-77 = 2), the same with an immediate offset
     // (0x926), then EXIT: R0 is colour target 0's red, GLSL's InterpolateAtOffset (78) of the generic

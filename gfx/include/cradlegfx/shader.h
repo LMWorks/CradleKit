@@ -114,7 +114,9 @@ typedef struct CgShaderStageInfo {
     // vertex buffer. The geometry stage: 0 the compute program when the host has no geometry stages (else the native
     // stage), 1 the compute program on any host, 2 the vertex stage that draws what the compute program wrote
     uint8_t geometry_emulation;
-    float point_size;              // last pre-rasterisation stage that writes no point size: this one (0: 1.0)
+    float point_size;              // last pre-rasterisation stage that writes no point size: this one (0: 1.0).
+                                   // Negative: none written (a stage another one follows: MoltenVK reads a vertex
+                                   // stage's outputs wrong for the tessellation control stage when it writes one)
     float alpha_reference;
     // task / mesh: the other stage of the pair's control section (NULL: a mesh stage without a task stage)
     const uint8_t *task_control;   // a mesh stage's task stage

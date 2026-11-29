@@ -626,7 +626,8 @@ Shader::RuntimeInfo runtime_info(const CgShaderStageInfo& si, CgShaderStage st, 
     default: break;
     }
     if (st == CG_SHADER_VERTEX || st == CG_SHADER_GEOMETRY || st == CG_SHADER_TESS_EVAL || st == CG_SHADER_MESH)
-        if (!prog.info.stores[Shader::IR::Attribute::PointSize]) rt.fixed_state_point_size = si.point_size > 0 ? si.point_size : 1.0f;
+        if (!prog.info.stores[Shader::IR::Attribute::PointSize] && !(si.point_size < 0))
+            rt.fixed_state_point_size = si.point_size > 0 ? si.point_size : 1.0f;
     return rt;
 }
 

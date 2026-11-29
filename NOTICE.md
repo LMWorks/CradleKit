@@ -22,9 +22,23 @@ CradleKit is distributed under the GNU General Public License, version 3 or (at 
 | Switch HD rumble amplitude tables and neutral value | SDL 3.4 `src/joystick/hidapi/SDL_hidapi_switch.c`, Copyright (C) 1997-2025 Sam Lantinga | zlib (kept in the file) | `io/input/switch_rumble.cpp` |
 | SDL3's public headers, 3.4.18 (no SDL code; the application links SDL3) | https://github.com/libsdl-org/SDL, Copyright (C) 1997-2025 Sam Lantinga | zlib (`io/third_party/SDL3/LICENSE.txt`) | `io/third_party/SDL3/include/` |
 | PS5 display surface, pads and audio output on the console | PS5_Grapnel / Grapnel `gpu/vk/vk_ps5.cpp`, `host/posix/hos_sdl_ps5.c` (after PS5_VulkanTemplate, MIT), through DKB Recomp | GPL-3.0 | `io/window/ps5/`, `io/input/ps5/`, `io/audio/audio_out.cpp` |
+| The movie decoder protocol io/media is shaped for (nn::movie's Decoder / Extractor calls, Android's csd-0 / csd-1 forms, the NV12 output layout games expect); nothing copied | nxnative, https://github.com/seedds/nxnative @ `fe138ad` (`dm/host/hle_movie.c`, `hle_movie_avc.c`), Copyright (c) 2026 seedds | MIT | `io/media/` (design) |
 
 The full provenance of the two runtimes (what TotK Recomp itself took from others) is in their own
 `THIRD_PARTY_NOTICES.md`; the rows above are the ones that reach the platform layer.
+
+## Media decoding (`io/media/`)
+
+io/media's own code is written for CradleKit. It links FFmpeg and dav1d, which the application provides (built by
+`io/media/deps/build_ffmpeg.sh` outside the repository; nothing of them is vendored, not even headers):
+
+| What | Source | Licence | Use |
+|---|---|---|---|
+| FFmpeg 9.0.2: libavcodec, libavformat, libavutil (decoders h264, hevc, vp9, av1, aac, libdav1d; their parsers; demuxers mov, matroska, ivf, h264, hevc, aac; hwaccels Vulkan, D3D11VA, VA-API, VideoToolbox per target), configured with `--disable-everything` plus a game's list and without `--enable-gpl` / `--enable-nonfree` (the full line per target in `io/media/README.md` and each build's `ffmpeg-configure.txt`) | https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz (sha256 `8c385028...02e`), Copyright (c) the FFmpeg developers | LGPL-2.1-or-later (combined here under GPL-3.0-or-later); its `COPYING.LGPLv2.1` is copied into each build as `FFMPEG-LICENSE.txt` | Linked: static (macOS, Linux, PS5) or DLLs (Windows) |
+| dav1d 1.5.1 (AV1 in software) | https://downloads.videolan.org/pub/videolan/dav1d/1.5.1/ (sha256 `401813f1...be21`), Copyright (c) 2018-2025 VideoLAN and dav1d authors | BSD-2-Clause (`DAV1D-LICENSE.txt` in each build) | Linked into libavcodec |
+| The PS5 video and audio decoder interfaces (libSceVideodec2, libSceAudiodec): structures, constants, call order, memory types | Facts read from the console SDK's headers and a sample; the declarations in `io/media/ps5/media_ps5.cpp` are written here, no SDK code or text | n/a | `io/media/ps5/` |
+
+A shipped game carries the two licence texts with its FFmpeg build, and FFmpeg's source offer as the LGPL asks.
 
 ## The lifter (`lift/`)
 

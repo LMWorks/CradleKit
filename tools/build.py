@@ -14,6 +14,13 @@ run). A component folder may hold a build.txt for vendored code in subfolders, i
 (window, input, audio: io/README.md), build/<target>/libcradleio.a. C is gnu17, C++ is C++20 without exceptions or RTTI.
 
   python3 tools/build.py --target {darwin,linux,win32,ps5} [--lib {kit,gfx,io}] [--tests] [--run] [--bench]
+                        [--media LIST] [--media-deps DIR]
+
+--media (io only) is the game's list of codecs and containers for io/media (io/media/README.md): a comma list of
+h264, hevc, vp9, av1, aac, mp4, webm, ivf, raw, or `all` (the default) or `none`. It becomes -DCIO_MEDIA_<NAME>=1 and,
+when FFmpeg is found in --media-deps (default $CRADLEKIT_DEPS/<target>, CRADLEKIT_DEPS defaulting to
+/Volumes/Working/Git/nx/cradlekit-deps; io/media/deps/build_ffmpeg.sh makes it), -DCIO_MEDIA_FFMPEG=1 with its
+headers, and the tests link it (pkg-config of that folder).
 
 The compilers are the cross toolchains this machine has (paths below; LLVM_BIN and PS5_SDK override the PS5 ones as in
 the runtimes' build scripts). PS5 tests are compiled but not linked: a PS5 executable needs the title link recipe of
@@ -101,6 +108,8 @@ def main():
     ap.add_argument('--tests', action='store_true', help='also build tests/t_*.c')
     ap.add_argument('--run', action='store_true', help='build the tests and run them (target must be this host)')
     ap.add_argument('--bench', action='store_true', help='build the tests and run the b_* benchmarks (this host)')
+    ap.add_argument('--media', default='all', help='io/media: codecs and containers to build (comma list, all, none)')
+    ap.add_argument('--media-deps', default=None, help='io/media: the FFmpeg prefix (include/, lib/)')
     args = ap.parse_args()
     if args.bench:
         args.run = True
@@ -169,6 +178,44 @@ def run_tests(exes, bench):
 
 
 COMPONENT_LIBS = {'gfx': 'libcradlegfx.a', 'io': 'libcradleio.a', 'hos': 'libcradlehos.a'}
+MEDIA_NAMES = ('h264', 'hevc', 'vp9', 'av1', 'aac', 'mp4', 'webm', 'ivf', 'raw')
+CRADLEKIT_DEPS = Path(os.environ.get('CRADLEKIT_DEPS', NX / 'cradlekit-deps'))
+
+
+def media_setup(args):
+    """io/media's build list: (compile flags, test link flags) from --media and --media-deps."""
+    names = [] if args.media == 'none' else list(MEDIA_NAMES) if args.media == 'all' else \
+        [n.strip() for n in args.media.split(',') if n.strip()]
+    for n in names:
+        if n not in MEDIA_NAMES:
+            sys.exit(f'build: --media: unknown name {n} (known: {", ".join(MEDIA_NAMES)})')
+    flags = [f'-DCIO_MEDIA_{n.upper()}=1' for n in names]
+    if not names:
+        return flags, []
+    deps = Path(args.media_deps) if args.media_deps else CRADLEKIT_DEPS / args.target
+    if not (deps / 'include' / 'libavcodec' / 'avcodec.h').exists():
+        print(f'build: io/media: no FFmpeg in {deps} (io/media/deps/build_ffmpeg.sh): media is built without decoders',
+              file=sys.stderr)
+        return flags, []
+    flags += ['-DCIO_MEDIA_FFMPEG=1', '-isystem', str(deps / 'include')]
+    env = dict(os.environ, PKG_CONFIG_LIBDIR=f'{deps}/lib/pkgconfig:{deps}/libdata/pkgconfig', PKG_CONFIG_PATH='')
+    pcs = [pc for pc in ('libavformat', 'libavcodec', 'libavutil') if
+           (deps / 'lib' / 'pkgconfig' / f'{pc}.pc').exists() or (deps / 'libdata' / 'pkgconfig' / f'{pc}.pc').exists()]
+    shared = (deps / 'bin').is_dir() and any((deps / 'bin').glob('avcodec-*.dll'))
+    p = subprocess.run(['pkg-config'] + ([] if shared else ['--static']) + ['--libs'] + pcs, env=env,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if p.returncode:
+        sys.exit(f'build: pkg-config for {deps}: {p.stdout}')
+    link = p.stdout.split()
+    if shared:   # (Windows links -static: the DLLs' import libraries are named by path)
+        link = [str(deps / 'lib' / f'lib{w[2:]}.dll.a') if w.startswith('-l') and (deps / 'lib' / f'lib{w[2:]}.dll.a').exists()
+                else w for w in link]
+    if args.target == 'darwin':
+        link += ['-framework', 'VideoToolbox', '-framework', 'CoreMedia', '-framework', 'CoreVideo',
+                 '-framework', 'CoreFoundation', '-framework', 'CoreServices']
+    return flags, link
+
+
 # Header-only packages a component's build.txt may name as $NAME (Homebrew's kegs, the same for every target)
 HEADER_PACKAGES = {'SPIRV_INC': os.environ.get('SPIRV_INC', '/opt/homebrew/opt/spirv-headers/include')}
 
@@ -226,6 +273,10 @@ def build_component_lib(args, which):
     # Vendored public headers of link-time dependencies the application provides (io: SDL3), <lib>/third_party/*/include
     for inc in sorted((gfx / 'third_party').glob('*/include')):
         t['inc'] += ['-isystem', str(inc)]
+    media_link = []
+    if which == 'io':
+        media_flags, media_link = media_setup(args)
+        t['flags'] = t['flags'] + media_flags
     kit = out / 'libcradlekit.a'
     sub = subprocess.run([sys.executable, str(Path(__file__)), '--target', name])
     if sub.returncode:
@@ -277,7 +328,7 @@ def build_component_lib(args, which):
         libs = ([str(lib)] if lib.exists() else []) + ([str(gfxlib)] if which == 'io' and gfxlib.exists() else []) \
             + [str(kit)]
         ok, msg = run(t['cxx'] + t['flags'] + ['-g', '-o', str(exe), str(obj), str(tobjs[0])] +
-                      [str(o) for o in tobjs[1:1 + len(support)]] + libs + t['link'] + extra)
+                      [str(o) for o in tobjs[1:1 + len(support)]] + libs + media_link + t['link'] + extra)
         if not ok:
             sys.exit(msg)
         exes.append(exe)

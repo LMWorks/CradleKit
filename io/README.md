@@ -1,8 +1,8 @@
 # CradleKit host input/output library
 
 The host I/O shared by the Switch static-recompilation runtimes: the game window and its Vulkan surface, input (one
-controller state per player for the HID services), the software keyboard, and audio (the audio renderer service core,
-its mixer and effects, and the output devices). It is built as `libcradleio.a` next to the OS layer (`libcradlekit.a`),
+controller state per player for the HID services), the software keyboard, audio (the audio renderer service core,
+its mixer and effects, and the output devices), and media decoding (movies: `media/README.md`). It is built as `libcradleio.a` next to the OS layer (`libcradlekit.a`),
 which it uses; it does not use the graphics library.
 
 SDL3 is the back end on Windows, Linux and macOS; the PS5 has its own (scePad, sceAudioOut, VK_KHR_display) and needs no
@@ -34,11 +34,13 @@ As in `gfx/README.md`:
 | `include/cradleio/cio_input.h` | Ids, bindings, gates, six-axis fusion, HD rumble encoding, scripts, the input system |
 | `include/cradleio/cio_swkbd.h` | `nn::swkbd::ShowKeyboard` |
 | `include/cradleio/cio_audio.h` | Output streams, the audio renderer, IAudioDevice's state |
+| `include/cradleio/cio_media.h` | Video and audio decoding streams, GPU frames, the demuxer, the per-game codec list (`media/README.md`) |
 | `core/` | Version, hooks; `ps5_sce.h` (the console calls the homebrew SDK does not declare, AudioOut2 included) |
 | `window/` | `window.cpp` the core; `window_sdl.cpp`, `ps5/window_ps5.cpp`, `window_fake.cpp` back ends; `win32/window_win32.cpp` the Windows helpers SDL lacks |
 | `input/` | `input.cpp` the system (registry, players, merge, scripts, rumble, motion thread); `input_map.cpp` bindings and gates; `input_script.cpp`; `motion_fusion.cpp`; `switch_rumble.cpp`; `haptic_synth.cpp` (HD rumble as a two-actuator waveform); back ends `input_sdl.cpp`, `ps5/input_ps5.cpp` (+ `ps5/haptics_ps5.cpp`), `input_virtual.cpp`, `switch2.cpp` (+ `switch2_proto.h`, `linux/switch2_bluez.c`, `win32/switch2_win.c`) |
 | `swkbd/` | `swkbd.cpp` the core; `win32/swkbd_win32.cpp` the native dialog |
 | `audio/` | `audren.c` renderer, `audio_mixer.c`, `audio_effects.c`, `audio_reverb.c`, `audio_out.cpp` streams and devices |
+| `media/` | `media.cpp` the core, `bitstream.cpp`, `media_ffmpeg.cpp` (FFmpeg: software, Vulkan Video, D3D11VA, VA-API, VideoToolbox; the demuxer), `ps5/media_ps5.cpp` (the console's decoders), `deps/build_ffmpeg.sh`, `tests/make_clips.py` |
 | `third_party/SDL3/` | SDL 3.4.18's public headers (zlib); no SDL code |
 | `tests/` | `t_io_*` tests, `x_ps5_haptics.cpp` (the console probe, never run by the tests), `link_<target>.txt`, `support_<target>.c` (the SDL3 stand-in of the cross targets) |
 
@@ -76,6 +78,11 @@ and the getters behind the runtime's IPC or sf front end; `CioAudrenHooks` trans
 renderer's event. `cio_audio_output_channels` and `cio_audio_device_*` answer IAudioDevice. `CioAudioStream` is the
 ring and device pair the renderer writes into, usable on its own.
 
+**Media.** `cio_media_open` a stream for a codec, `cio_media_send` packets, `cio_media_receive` frames (CPU planes, or
+the hardware decoder's GPU frame: a `VkImage` on the renderer's device, a `CVPixelBuffer`, PS5 direct memory);
+`cio_demux_*` reads MP4 / WebM / IVF from a file or the caller's callbacks. Which codecs and containers are built is the
+game's list (`tools/build.py --media`); FFmpeg (and dav1d) is linked by the application. `media/README.md`.
+
 ## Building and testing
 
 ```sh
@@ -102,6 +109,8 @@ Tests (checks passing on darwin, linux on the Linux VM 192.168.51.189, win32 on 
 | `t_io_stream` | prefill, order, underrun, stop flush, pacing figures, stall, overrun | 11 |
 | `t_io_window` | fake back end: deferred fullscreen, topmost while focused, F11, settings on change, probes, exit latch, fit, HDR choice, vsync | 38 |
 | `t_io_swkbd` | the request from a built ShowKeyboardArg, forced answers, filters, limits, UTF-8/16 | 15 |
+| `t_io_media` | codec lists, demuxing, every built codec and back end against reference hashes, AAC, Annex B, seek, policy (`media/README.md`; needs the clips of `media/tests/make_clips.py`) | 125 on the Mac, 177 on rea-msi |
+| `t_io_media_vk` | Vulkan Video on a renderer-made device, frames read by a graphics-queue copy | 20 on rea-msi, skipped on the Mac |
 | `t_io_smoke` | real SDL window (hidden), audio device, gamepad list; skips cleanly without them | 3 on the Mac, skipped elsewhere |
 
 `t_io_haptics` and the haptic checks of `t_io_input` (2026-11-29) ran on darwin; on linux and win32 they are built,

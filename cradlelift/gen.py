@@ -36,6 +36,94 @@ from pathlib import Path
 import numpy as np
 
 from . import flags, hostmem, jumptables, nso, patches, regs
+
+# A guest memory read in an instruction's C: the LD* accessors (plain, acquire, exclusive), and the runtime's
+# exclusive-monitor loads. Vector registers and the FP flags are not followed by loop_reads_exit (it treats them as
+# loaded: see there).
+LOAD = re.compile(r'\b(?:LD[A-Z]*\d*|rt_excl_load\w*|excl_load\w*)\(')
+EA = re.compile(r'uint64_t ea = ([^;]+);')   # the address computation of a lifted load or store
+UNTRACKED = re.compile(r'c->(?:v|q|d|s|h|b)\b|\bF\.|fcmp|rt_')
+
+
+def loop_reads_exit(insns, head, back, entry, patched, spanned):
+    """1 when the call-free loop [head, back] (instruction indices; back is its back-edge) may leave depending on a
+    value loaded from memory inside it, so hoisting that load could make it endless (options.loop_barrier_scope).
+    The loop's ways out are its conditional branches (any of them may steer to an exit); their registers, and the
+    registers of every flag-setting instruction in the loop when a condition reads the flags, are followed backwards
+    through the loop's instructions to a fixed point. A load among them, or anything not followed (a computed branch,
+    a return, a trap, a patched or spanned word, vector or FP state, a runtime call), answers 1."""
+    body = range(head, back + 1)
+    want, flag_conds = set(), False
+    for i in body:
+        ins, a = insns[i], entry + 4 * i
+        # A return is one of the loop's ways out: the conditional branches that lead to it are followed below.
+        if ins.kind not in ('op', 'b', 'bcond', 'ret'):
+            return 'kind_' + ins.kind
+        if a in patched or any(s <= a < e for s, (_, e) in spanned.items()):
+            return 'patched'
+        if ins.kind == 'bcond':
+            want |= set(regs.refs(ins.cond))
+            if flags.effect(ins.cond)[0]:
+                flag_conds = True
+            if LOAD.search(ins.cond) or re.search(r'c->(?:v|q)\b', ins.cond):
+                return 'cond_untracked'
+    if flag_conds:
+        for i in body:
+            ins = insns[i]
+            if ins.kind == 'op' and flags.effect(ins.code or '')[1]:
+                kind = flags.effect(ins.code)[1]
+                if kind.startswith('fcmp'):
+                    return 'fcmp'
+                want |= set(regs.refs(ins.code))
+    # Registers whose value changes from one pass to the next (variant), as the compiler sees it: start from every
+    # register the loop writes and drop one when each of its writes reads only invariant registers, constants, or
+    # memory at an invariant address (a load the compiler may assume repeats). What is left is variant: a counter, a
+    # pointer the loop moves, anything fed by them. Only a load at an invariant address can be hoisted out.
+    defs = {}
+    for i in body:
+        ins = insns[i]
+        if ins.kind == 'op' and ins.code:
+            for r in regs.written(ins.code):
+                defs.setdefault(r, []).append(ins.code)
+    variant = set(defs)
+    changed = True
+    while changed:
+        changed = False
+        for r in list(variant):
+            if all(not reads_of(code) & variant for code in defs[r]):
+                variant.discard(r)
+                changed = True
+    changed = True
+    while changed:
+        changed = False
+        for i in body:
+            ins = insns[i]
+            if ins.kind != 'op' or not ins.code:
+                continue
+            w = regs.written(ins.code)
+            if not w & want:
+                continue
+            if LOAD.search(ins.code):
+                ea = EA.search(ins.code)
+                if not ea:
+                    return 'load_no_ea'   # a load we cannot read the address of
+                if not set(regs.refs(ea.group(1))) & variant:   # the same address every pass: hoistable
+                    return 'load_sp' if 'c->sp' in ea.group(1) else 'load_invariant'
+                continue       # a moving address: a new place each pass, nothing to hoist from this value
+            if UNTRACKED.search(ins.code):
+                return 'untracked'
+            new = set(regs.refs(ins.code)) - want
+            if new:
+                want |= new
+                changed = True
+    return 0
+
+
+def reads_of(code):
+    """Registers an instruction's C reads: every reference that is not only the target of a plain assignment."""
+    targets = Counter(regs.written(code))
+    refs = Counter(regs.refs(code))
+    return {r for r, n in refs.items() if n > targets.get(r, 0)}
 from .exefs import ExeFS
 from .layout import layout, write as write_layout
 from .lifter import hx
@@ -631,8 +719,14 @@ class Emitter:
                     # A loop without calls: guest loads are plain C loads, so clang may hoist one another thread
                     # changes out of the loop and leave a jmp to itself (Orbitals' main+0x27ebb20). The barrier makes
                     # every pass reload memory, as the guest does.
-                    j = f'__asm__ volatile("" ::: "memory"); {j}'
-                    self.stats['loop_barriers'] += 1
+                    why = 'all' if opt.loop_barrier_scope == 'all' else \
+                        loop_reads_exit(insns, (ins.target - entry) // 4, i, entry, self.patched, self.spanned)
+                    if why:
+                        j = f'__asm__ volatile("" ::: "memory"); {j}'
+                        self.stats['loop_barriers'] += 1
+                        self.stats['loop_barrier_' + why] += 1
+                    else:
+                        self.stats['loop_barriers_skipped'] += 1
                 emit(i, '    ' + j if k == 'b' else f'    if ({fx(i, ins.cond)}) {{ {j} }}')
             elif k == 'bl':
                 emit(i, '    ' + call(ins.target, a))
@@ -936,6 +1030,10 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
         }
         if opt.loop_barrier:
             s['loop_barriers'] = stats['loop_barriers']
+            s['loop_barriers_skipped'] = stats['loop_barriers_skipped']
+            for k in sorted(stats):
+                if k.startswith('loop_barrier_') and k != 'loop_barrier_all':
+                    s[k] = stats[k]
         s.update({
             'unsupported': stats['unsupported'],
             'external_branches': stats['external_branches'],

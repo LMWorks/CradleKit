@@ -67,6 +67,11 @@ class Options:
     # A compiler barrier on every back-edge of a loop without calls: without it clang hoists a load another thread
     # changes out of the loop and leaves a jmp to itself (Orbitals main+0x27ebb20). Orbitals has it, DKB does not.
     loop_barrier: bool = True
+    # Which call-free loops get the barrier: 'all' (Orbitals' rule), or 'exit_load': only a loop whose exit can depend
+    # on a value loaded from memory inside it (gen.py loop_reads_exit). Hoisting a load out of a loop can only make it
+    # endless when the loop's way out depends on that load; a loop that ends on a count or on registers ends anyway,
+    # and keeps the optimisations the barrier forbids. Anything the analysis cannot follow gets the barrier.
+    loop_barrier_scope: str = 'all'
     # ADRP+ADD pairing in discovery stops at an instruction that writes the ADRP's register in between (Orbitals issue
     # #40: a false function start split a switch). DKB lacks it.
     adrp_clobber_check: bool = True
@@ -124,7 +129,10 @@ class Options:
         for k, v in d.items():
             if types[k] is bool and not isinstance(v, bool) or types[k] is not bool and not isinstance(v, types[k]):
                 raise OptionError(f'{where}: {k} = {v!r} is not a {types[k].__name__}')
-        return cls(**d)
+        o = cls(**d)
+        if o.loop_barrier_scope not in ('all', 'exit_load'):
+            raise OptionError(f"{where}: loop_barrier_scope = {o.loop_barrier_scope!r}: 'all' or 'exit_load'")
+        return o
 
     def changed(self):
         """{name: value} of the options that differ from the defaults (for the manifest)."""

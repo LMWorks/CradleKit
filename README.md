@@ -41,17 +41,19 @@ A game keeps its profile and its patch table **in its own repository** (DKB: `li
 templates `dkb.example.toml` and `orbitals.example.toml`.
 
 A profile (TOML, `cradlelift/profile.py`) is everything that is one game's: `name`, `patches` (its patch table, path
-relative to the profile), `modules`, `[build_ids]` (the lift refuses another build), `[layout]` and `[options]`. The
-templates `profiles/dkb.example.toml` and `profiles/orbitals.example.toml` give each game's values, and the extra
-lines that reproduce its original lifter's output.
+relative to the profile), `modules`, `[build_ids]` (the lift refuses another build), `[layout]` and `[options]`. A game
+whose repository refuses files carrying its generated-code marker writes `marker = "@<file>:<NAME>"`: the value of the
+assignment `NAME = "..."` (string literals joined by `+`) in that file, relative to the profile, read without running
+it (DKB: `@../tools/check_content.py:GENERATED_MARKER`).
 
-Patch tables hold addresses and instruction words of a game's code. Both upstream repositories commit theirs
-(`recomp/patches-*.txt`), while the sibling projects keep every game-derived file out of git; until the owner decides
-which rule applies to tables, they stay in `profiles/`, which git ignores.
+`python3 -m cradlelift check --profile <file> [--exefs <dir|file.nup>]` is what a game's CI runs: it parses the profile
+and the table, and with the ExeFS also checks the build ids and every patched word against the game's code, without
+lifting.
 
-Table rows (`cradlelift/patches.py`): `set`, `site` (replacement words behind a run-time switch), `span` (Orbitals:
-words skipped whole behind a switch), `guard` (DKB: a run-time pointer check that branches away), `spin` (spin-wait
-back-edges through `rt_spin_gate`). Code mods (Orbitals' `mods/*/mod.json` and `--image`) need `code_mods = true`.
+Table rows (`cradlelift/patches.py`, which documents the format): `set`, `site` (replacement words behind a run-time
+switch), `span` (Orbitals: words skipped whole behind a switch), `guard` (DKB: a run-time pointer check that branches
+away), `spin` (spin-wait back-edges through `rt_spin_gate`). Code mods (Orbitals' `mods/*/mod.json` and `--image`)
+need `code_mods = true`.
 
 ## Layout parameters
 
@@ -76,6 +78,7 @@ are the fixes; a game's real choices are set in its profile.
 | `setjmp` | `owner` | `callsite` | `owner` | How a guest longjmp comes back: per owning function (Orbitals' `sjlj.c`) or a host jmp_buf per call (DKB's `rt_setjmp_arm`); tied to each runtime |
 | `lazy_fcmp` | true | true | false | FCMP operands kept in F and compared at the reader (DKB's optimisation; needs this `rt/`) |
 | `loop_barrier` | true | false | true | Compiler barrier on call-free loop back-edges, so clang cannot hoist a load another thread changes. A fix DKB lacks |
+| `loop_barrier_scope` | `all` | — | — | `all`: every call-free loop (Orbitals' rule). `exit_load`: only loops whose way out depends on a load at an address that stays the same every pass (`gen.py` `loop_reads_exit`; the reasons are counted in each module's manifest). On Bananza 458752 main: 27,250 of 72,824 call-free loops keep it (all: 72,824). Under evaluation |
 | `adrp_clobber_check` | true | false | true | ADRP+ADD pairing stops at a write to the register. A fix DKB lacks |
 | `padded_prologues` | true | false | true | PACIBSP/PACIASP/BTI c after padding is a function start. Coverage DKB lacks |
 | `pac_branches` | `all` | `all` | `ret` | BRA*/BLRA*/RETA* lifted (DKB) or RETAA/RETAB only (Orbitals) |

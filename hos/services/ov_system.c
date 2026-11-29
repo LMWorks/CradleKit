@@ -502,6 +502,52 @@ static void ov_last_opened_user(Cpu *c) {
     ret_x(c, 0);
 }
 
+// Result OpenPreselectedUser(UserHandle *out) / OpenUser(UserHandle *out, const Uid &): the local user (the SDK
+// aborts on a failure of these, so they always succeed for the one user there is)
+static void ov_open_user_result(Cpu *c) {
+    ov_open_user(c);
+    ret_x(c, c->x[0] ? 0 : RT_RESULT(124, 0x20));
+}
+// Result GetUserCount(int *out), ListAllUsers / ListOpenUsers(int *count, Uid *out, int max): the local user
+static void ov_user_count(Cpu *c) {
+    int32_t *out = arg_p(c, 0);
+    if (out) *out = 1;
+    ret_x(c, 0);
+}
+static void ov_list_users(Cpu *c) {
+    int32_t *count = arg_p(c, 0);
+    Uid *out = arg_p(c, 1);
+    int max = (int)arg_x(c, 2);
+    int n = out && max > 0;
+    if (n) {
+        plat_mutex_lock(&account_lock);
+        load_uid();
+        out[0] = local;
+        plat_mutex_unlock(&account_lock);
+    }
+    if (count) *count = n;
+    ret_x(c, 0);
+}
+// Result ShowUserSelector(Uid *out, const UserSelectionSettings &): the local user, at once
+static void ov_user_selector(Cpu *c) {
+    Uid *out = arg_p(c, 0);
+    if (out) {
+        plat_mutex_lock(&account_lock);
+        load_uid();
+        *out = local;
+        plat_mutex_unlock(&account_lock);
+    }
+    ret_x(c, 0);
+}
+// Result IsNetworkServiceAccountAvailable(bool *out, const UserHandle &): no online account on the host
+static void ov_nsa_available(Cpu *c) {
+    uint8_t *out = arg_p(c, 0);
+    if (out) *out = 0;
+    ret_x(c, 0);
+}
+// The network service account and its tokens, the user creator, profile images: not on an offline host
+static void ov_account_unavailable(Cpu *c) { ret_x(c, RT_RESULT(124, 0x1c)); }
+
 // Result GetUserExistence(bool *out, const Uid &)
 static void ov_user_existence(Cpu *c) {
     uint8_t *out = arg_p(c, 0);
@@ -914,6 +960,19 @@ HOST_OBSERVER("nnMain", obs_main);
 
 HOST_OVERRIDE("_ZN2nn7account10InitializeEv", ov_account_initialize);
 HOST_OVERRIDE("_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE", ov_open_user);
+HOST_OVERRIDE("_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE", ov_open_user_result);
+HOST_OVERRIDE("_ZN2nn7account8OpenUserEPNS0_10UserHandleERKNS0_3UidE", ov_open_user_result);
+HOST_OVERRIDE("_ZN2nn7account12GetUserCountEPi", ov_user_count);
+HOST_OVERRIDE("_ZN2nn7account12ListAllUsersEPiPNS0_3UidEi", ov_list_users);
+HOST_OVERRIDE("_ZN2nn7account13ListOpenUsersEPiPNS0_3UidEi", ov_list_users);
+HOST_OVERRIDE("_ZN2nn7account16ShowUserSelectorEPNS0_3UidERKNS0_21UserSelectionSettingsE", ov_user_selector);
+HOST_OVERRIDE("_ZN2nn7account32IsNetworkServiceAccountAvailableEPbRKNS0_10UserHandleE", ov_nsa_available);
+HOST_OVERRIDE("_ZN2nn7account26GetNetworkServiceAccountIdEPNS0_23NetworkServiceAccountIdERKNS0_10UserHandleE", ov_account_unavailable);
+HOST_OVERRIDE("_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE", ov_account_unavailable);
+HOST_OVERRIDE("_ZN2nn7account15ShowUserCreatorEv", ov_account_unavailable);
+HOST_OVERRIDE("_ZN2nn7account16LoadProfileImageEPmPvmRKNS0_3UidE", ov_account_unavailable);
+HOST_OVERRIDE("_ZN2nn7account27StoreSaveDataThumbnailImageERKNS0_3UidEPKvm", ov_result_ok);
+HOST_OVERRIDE("_ZN2nn7account28DeleteSaveDataThumbnailImageERKNS0_3UidE", ov_result_ok);
 HOST_OVERRIDE("_ZN2nn7account9CloseUserERKNS0_10UserHandleE", ov_close_user);
 HOST_OVERRIDE("_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE", ov_user_id);
 HOST_OVERRIDE("_ZN2nn7account29LoadCachedNintendoAccountInfoEPNS0_25CachedNintendoAccountInfoERKNS0_10UserHandleEPvm", ov_cached_account);

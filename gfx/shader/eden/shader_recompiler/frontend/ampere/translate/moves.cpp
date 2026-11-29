@@ -337,13 +337,20 @@ void Visitor::Moves() {
         }
         return;
     }
-    case 0x925: {   // PIXLD Rd: 1 for a covered pixel, 0 for a helper invocation (78-80 = 1); 3 the sample index
+    case 0x925: {   // PIXLD Rd: the mode at 78-80 (nvdisasm: 1 COVMASK, 2 CENTROID_OFFSET, 3 MY_INDEX, 4 INNER_COVERAGE).
+                    // COVMASK 1 for a covered pixel, 0 for a helper invocation (as Ryujinx's APixelCovered: one sample);
+                    // MY_INDEX the sample index; CENTROID_OFFSET 0 (the centroid is the pixel centre where the pixel is
+                    // covered whole, all a single-sample target has); INNER_COVERAGE as COVMASK (no conservative
+                    // rasterisation: a covered pixel is covered whole). Mode 0 and the predicate (81-83) are refused
         const u32 form{x.Bits(78, 3)};
-        if ((form != 1 && form != 3) || x.Bits(81, 3) != PT || env.ShaderStage() != Stage::Fragment) {
+        if (form == 0 || form > 4 || x.Bits(81, 3) != PT || env.ShaderStage() != Stage::Fragment) {
             Fail("PIXLD form");
         }
         if (form == 3) {
             return SetR(x.Rd(), ir.SampleId());
+        }
+        if (form == 2) {
+            return SetR(x.Rd(), ir.Imm32(0u));
         }
         return SetR(x.Rd(), IR::U32{ir.Select(ir.IsHelperInvocation(), ir.Imm32(0u), ir.Imm32(1u))});
     }

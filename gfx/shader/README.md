@@ -297,8 +297,10 @@ CG_TEST_AMPERE_ORIN=/Volumes/Working/tmp/cradlekit_orin.bin CG_TEST_VK_DEVICE=RT
 ```
 
 The ops the recordings lack are hand-made (`gfx/tests/ampere_extra_pack.py`: ATOMS.CAS / .CAST, DFMA in the four
-roundings, DSETP, F2F.F16.F32 .RM / .RP), their outputs computed from the definitions (IEEE 754 on exact rationals,
-PTX's atom.cas), not recorded on hardware. With cooperative matrices the test measures their element order first
+roundings, DSETP, F2F.F16.F32 .RM / .RP; FLO's and VABSDIFF's predicates, VABSDIFF4, IMAD.WIDE / .HI and IDP with a
+negated C, F2FP.SATFINITE), their outputs computed from the definitions (IEEE 754 on exact rationals, PTX's atom.cas;
+the models CUDA probes on Ada agreed with), not recorded on hardware: on the RTX 4060 all 29 ops exact (61,440 rows),
+the Orin pack 176 of 193 as before. With cooperative matrices the test measures their element order first
 (`cg_shader_mma_probe`; the RTX 4060's: A 0 1 4 5 2 3 6 7, B and C as the console's); `CG_TEST_NO_COOP=1` runs HMMA
 per lane instead.
 

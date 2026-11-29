@@ -34,6 +34,7 @@ static void audio_start(void) {
     if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
     hos_io_hooks();
     CioAudioConfig c = {0};
+    c.trace = (rt_trace & RT_TRACE_AUDIO) != 0;   // TRACE=audio: the output's level line every 5 s
     cio_audio_configure(&c);
 }
 

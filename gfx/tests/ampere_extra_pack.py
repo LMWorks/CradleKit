@@ -381,6 +381,142 @@ def op_f2fp_satfinite(rng, bf16):
     return ('f2fp_satfinite_' + ('bf16' if bf16 else 'f16'), 'convert', 'uu', 'u', code, rows)
 
 
+def op_i2ip(rng, size, sat, c_mode):
+    # I2IP.<size>.S32(.SAT / .SATRELU) R6, R4, R5, R10 (76-78 size, 74 no saturation, 75 .SATRELU, 72-73 C's part)
+    bits = [8, 8, 16, 16, 2, 2, 4, 4][size]
+    signed = size & 1
+    w = 4
+    hi = 10 | size << 12 | (sat == 'nosat') << 10 | (sat == 'relu') << 11 | c_mode << 8
+    code = program(w, [lds(4, 8, 0), lds(5, 8, 4), lds(10, 8, 8), insn(0x239 | G7 | 6 << 16 | 4 << 24 | 5 << 32, hi),
+                       sts(8, 6, 12)])
+    lo_, hi_ = (-(1 << bits - 1), (1 << bits - 1) - 1) if signed else (0, (1 << bits) - 1)
+
+    def conv(x):
+        x = x - (1 << 32) if x >> 31 else x
+        if sat == 'relu':
+            x = max(x, 0)
+        if sat != 'nosat':
+            x = min(max(x, lo_), hi_)
+        return x & ((1 << bits) - 1)
+    rows = []
+    for _ in range(1024):
+        a, b, c = edge_words(rng), edge_words(rng), edge_words(rng)
+        r = conv(a) << bits | conv(b)
+        if bits != 16:
+            r |= (c >> 16 << 16) if c_mode == 1 else (c << 2 * bits) & 0xffffffff
+        rows.append([a, b, c, r & 0xffffffff])
+    return (f'i2ip_{"usus"[signed]}{bits}_{sat}' + ('_h1' if c_mode == 1 else ''), 'int', 'uuu', 'u', code, rows)
+
+
+def op_f2ip(rng, s8, relu, ntz, rz, h1):
+    # F2IP.(U8|S8).F32 R6, R4, R5, R10: 76 S8, 75 .RELU, 74 .NTZ, 78-79 the rounding (0 nearest even, 3 toward zero),
+    # 72 C's high half
+    w = 4
+    hi = 10 | h1 << 8 | ntz << 10 | relu << 11 | s8 << 12 | (3 if rz else 0) << 14
+    code = program(w, [lds(4, 8, 0), lds(5, 8, 4), lds(10, 8, 8), insn(0x243 | G7 | 6 << 16 | 4 << 24 | 5 << 32, hi),
+                       sts(8, 6, 12)])
+
+    def byte(u):
+        x = f32(u)
+        if math.isnan(x):
+            return 0 if ntz or relu else 0x80
+        if not math.isinf(x):
+            x = math.trunc(x) if rz else round(x)
+        lo_, hi_ = (0 if relu else -128, 127) if s8 else (0, 255)
+        return int(min(max(x, lo_), hi_)) & 255
+    rows = []
+    for _ in range(1024):
+        a, b = rand_float(rng) if rng.random() < 0.5 else rng.getrandbits(1) << 31 | rng.randint(0x3e000000, 0x43900000), \
+            rand_float(rng) if rng.random() < 0.5 else rng.getrandbits(1) << 31 | rng.randint(0x3e000000, 0x43900000)
+        if rng.random() < 0.05:
+            a = 0x7fc00000
+        c = rng.getrandbits(32)
+        rows.append([a, b, c, (byte(a) << 8 | byte(b) | ((c >> 16 << 16) if h1 else (c << 16) & 0xffffffff))])
+    name = 'f2ip_' + ('s8' if s8 else 'u8') + ('_relu' if relu else '') + ('_ntz' if ntz else '') + ('_rz' if rz else '') + \
+        ('_h1' if h1 else '')
+    return (name, 'convert', 'uuu', 'u', code, rows)
+
+
+def op_hmnmx2_ftz(rng, nan_mode):
+    # HMNMX2.FTZ R6, R4, R5, PT (the minimum): a subnormal lane its sign's zero first (halves)
+    w = 3
+    code = program(w, [lds(4, 8, 0), lds(5, 8, 4),
+                       insn(0x240 | G7 | 6 << 16 | 4 << 24 | 5 << 32, 1 << 16 | nan_mode << 17 | 7 << 23), sts(8, 6, 8)])
+
+    def key(v):
+        return 0xffff - v if v & 0x8000 else v | 0x8000
+
+    def isnan(v):
+        return (v & 0x7fff) > 0x7c00
+
+    def lane(a, b):
+        a = a & 0x8000 if a & 0x7c00 == 0 else a
+        b = b & 0x8000 if b & 0x7c00 == 0 else b
+        if isnan(a) or isnan(b):
+            return 0x7fff if nan_mode or (isnan(a) and isnan(b)) else (b if isnan(a) else a)
+        return a if key(a) < key(b) else b
+
+    def h():
+        r = rng.random()
+        if r < 0.3:
+            return rng.getrandbits(1) << 15 | rng.getrandbits(10)
+        if r < 0.35:
+            return rng.choice([0x7c00, 0xfc00, 0x7e00, 0x0000, 0x8000])
+        return rng.getrandbits(16)
+    rows = []
+    for _ in range(1024):
+        a, b = h() | h() << 16, h() | h() << 16
+        rows.append([a, b, lane(a >> 16, b >> 16) << 16 | lane(a & 0xffff, b & 0xffff)])
+    return ('hmnmx2_ftz' + ('_nan' if nan_mode else ''), 'f16x2', 'uu', 'u', code, rows)
+
+
+def op_bfma2_h0nh1(rng):
+    # HFMA2.BF16_V2 R6, R4, R5.H0_NH1, R10: the high lane a.hi * b.lo + c.hi, the low a.lo * -b.hi + c.lo, each rounded
+    # once to bfloat16 (nearest even; NaN 0x7fff)
+    w = 4
+    code = program(w, [lds(4, 8, 0), lds(5, 8, 4), lds(10, 8, 8),
+                       insn(0x231 | G7 | 6 << 16 | 4 << 24 | 5 << 32, 10 | 1 << 21 | 1 << 22), sts(8, 6, 12)])
+
+    def val(h):
+        e, m, s = h >> 7 & 0xff, h & 0x7f, -1 if h >> 15 else 1
+        if e == 0xff:
+            return None
+        return s * (Fraction(m, 128) * Fraction(2) ** -126 if e == 0 else (1 + Fraction(m, 128)) * Fraction(2) ** (e - 127))
+
+    def bf(x):
+        if x == 0:
+            return 0
+        s, x = (0x8000 if x < 0 else 0), abs(x)
+        e = x.numerator.bit_length() - x.denominator.bit_length()
+        if Fraction(2) ** e > x:
+            e -= 1
+        e = max(e, -126)
+        q = x / Fraction(2) ** (e - 7)
+        n = int(q)
+        if q - n > Fraction(1, 2) or (q - n == Fraction(1, 2) and n & 1):
+            n += 1
+        if n >= 256:
+            n //= 2
+            e += 1
+        if e > 127:
+            return s | 0x7f80
+        return s | (n if n < 128 else (e + 127) << 7 | (n - 128))
+
+    def lane(a, b, c):
+        va, vb, vc = val(a), val(b), val(c)
+        return None if None in (va, vb, vc) else bf(va * vb + vc)
+
+    def h():   # (normal bfloat16s: a host flushing float subnormals, as the RTX 4060's Vulkan does, would differ)
+        return rng.getrandbits(1) << 15 | rng.randint(0x3000, 0x4f7f)
+    rows = []
+    while len(rows) < 1024:
+        a, b, c = h() | h() << 16, h() | h() << 16, h() | h() << 16
+        hi = lane(a >> 16, b & 0xffff, c >> 16)
+        lo = lane(a & 0xffff, b >> 16 ^ 0x8000, c & 0xffff)
+        rows.append([a, b, c, hi << 16 | lo])
+    return ('bfma2_h0_nh1', 'bf16x2', 'uuu', 'u', code, rows)
+
+
 def recorded_program(orin_pack, name):
     """the program of one recorded op from the Orin pack (ampere_orin_pack.py's output)"""
     b = open(orin_pack, 'rb').read()
@@ -433,6 +569,18 @@ def main():
     ops.append(op_idp_negc(rng))
     for bf16 in (0, 1):
         ops.append(op_f2fp_satfinite(rng, bf16))
+    for size in range(8):
+        for sat in ('sat', 'nosat', 'relu'):
+            if sat == 'relu' and not size & 1:
+                continue
+            for c_mode in ((0, 1) if size < 2 else (0,) if size < 4 else (2,)):
+                ops.append(op_i2ip(rng, size, sat, c_mode))
+    for s8, relu, ntz, rz, h1 in ((0, 0, 0, 0, 0), (0, 0, 1, 0, 0), (0, 0, 1, 1, 0), (0, 0, 0, 0, 1), (1, 0, 0, 0, 0),
+                                  (1, 0, 1, 1, 0), (1, 1, 0, 0, 0), (1, 1, 1, 1, 0)):
+        ops.append(op_f2ip(rng, s8, relu, ntz, rz, h1))
+    for nan_mode in (0, 1):
+        ops.append(op_hmnmx2_ftz(rng, nan_mode))
+    ops.append(op_bfma2_h0nh1(rng))
     if len(sys.argv) == 3:
         rz = recorded_program(sys.argv[2], 'f2f_f16_rz')
         for rnd in (1, 2):

@@ -128,7 +128,9 @@ class SimdC:
     """FP/SIMD decoder emitting portable C. Methods return C statements or raise Unsupported."""
 
     def __init__(self, options=None):
-        self.fp16_sign = options.fp16_sign if options is not None else True
+        from .options import Options
+        self.opt = options if options is not None else Options()
+        self.fp16_sign = self.opt.fp16_sign
 
     def fp16_misc2(self, w):
         """AdvSIMD two-register miscellaneous (FP16): FABS and FNEG only, the sign bit of each 16-bit lane, exact with
@@ -1048,7 +1050,7 @@ class SimdC:
         else:
             cast = {2: 'VS32', 3: 'VS64', 4: 'c->v'}[scale]
             v1, v2 = (f'c->v[{rt}]', f'c->v[{rt2}]') if scale == 4 else (f'{cast}({rt})', f'{cast}({rt2})')
-            lines.append(f'{st}(ea, {v1}); {st}(ea + {sz}, {v2});')
+            lines.append(f'{st}(ea, {v1}); {st}(ea + {sz}, {v2});' + mark_text(self.opt, 'ea', 2 * sz, rn))
         if wb:
             dst = 'c->sp' if rn == 31 else f'c->x[{rn}]'
             if not post:
@@ -1097,7 +1099,8 @@ class SimdC:
             parts.append(f'c->v[{rt}] = {("LD8", "LD16", "LD32", "LD64", "LD128")[scale]}(ea);')
         else:
             src = (f'VS8({rt})', f'VS16({rt})', f'VS32({rt})', f'VS64({rt})', f'c->v[{rt}]')[scale]
-            parts.append(f'{("ST8", "ST16", "ST32", "ST64", "ST128")[scale]}(ea, {src});')
+            parts.append(f'{("ST8", "ST16", "ST32", "ST64", "ST128")[scale]}(ea, {src});'
+                         + mark_text(self.opt, 'ea', 1 << scale, rn))
         if wb:
             parts.append(f'{"c->sp" if rn == 31 else f"c->x[{rn}]"} = {wb};')
         return '{ ' + ' '.join(parts) + ' }'
@@ -1156,7 +1159,7 @@ class SimdC:
                         idx = (Q << 1) | S
                 total = selem << scale
                 acc = f'sl_{"lds" if L else "sts"}(c, {scale}, {selem}, {idx}, {rt}, ea);'
-        parts = [f'uint64_t ea = {base};', acc]
+        parts = [f'uint64_t ea = {base};', acc + ('' if L else mark_text(self.opt, 'ea', total, rn))]
         if post:
             dst = 'c->sp' if rn == 31 else f'c->x[{rn}]'
             parts.append(f'{dst} = ea + {total};' if rm == 31 else f'{dst} = ea + {X(rm)};')

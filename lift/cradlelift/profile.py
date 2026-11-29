@@ -15,6 +15,8 @@ A profile is a TOML file:
     module_offset = 0x70_0000_0000
     align = 0x20_0000
     limit = 0x80_0000_0000
+    packing = "aligned"                  # or "eden": rtld first, modules back to back by page (Eden-hosted build)
+    rtld_args = 0                        # "eden": rtld's argument block (0x9000 when the emulator passes arguments)
 
     [options]                            # cradlelift/options.py; optional (default: the defaults)
     stlr = "seq_cst"
@@ -32,7 +34,7 @@ from .nso import Nso
 from .options import Options, OptionError
 
 KEYS = {'name', 'patches', 'modules', 'build_ids', 'layout', 'options'}
-LAYOUT_KEYS = {'base', 'module_offset', 'align', 'limit'}
+LAYOUT_KEYS = {'base', 'module_offset', 'align', 'limit', 'packing', 'rtld_args'}
 
 
 @dataclass

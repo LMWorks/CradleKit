@@ -220,15 +220,37 @@ def add_host_args(ap):
     ap.add_argument('--define', action='append', default=[],
                     help='a guest-model macro for rt/cpu.h, e.g. RT_EXCL_CAS or RT_ARM_FPCR_FZ (repeatable)')
     ap.add_argument('--cflags', default='', help='more compiler flags')
+    ap.add_argument('--option', action='append', default=[], metavar='NAME=VALUE',
+                    help='a lifter option (cradlelift/options.py) for the lifted tests, value as TOML '
+                         '(e.g. mem_base=0x100000000000, fpsr=true; repeatable)')
+
+
+def options_of(args):
+    """The lifter Options of --option NAME=VALUE (values parsed as TOML)."""
+    import tomllib
+    from cradlelift.options import Options
+    d = {}
+    for o in getattr(args, 'option', []):
+        k, _, v = o.partition('=')
+        d[k.strip()] = tomllib.loads(f'v = {v}')['v']
+    return Options.from_dict(d, '--option')
 
 
 def cflags_of(args):
-    return ' '.join(host_flags(args.host) + [f'-D{d}' for d in args.define] + ([args.cflags] if args.cflags else []))
+    opt = options_of(args)
+    # options.mem_base: the harness maps guest memory at guest + RT_MEM_BASE, as the lifted code reaches it
+    mb = [f'-DRT_MEM_BASE={opt.mem_base:#x}ull'] if opt.mem_base else []
+    # options.dirty_marks: the harness checks every changed page of its buffer is marked (platform.h, CradleKit include/)
+    mb += ['-DRT_DIRTY_MARKS', '-I', str(ROOT.parent / 'include')] if opt.dirty_marks else []
+    return ' '.join(host_flags(args.host) + [f'-D{d}' for d in args.define] + mb +
+                    ([args.cflags] if args.cflags else []))
 
 
 def work_dir(name, args):
-    """build/test/<name>[-<host>][-<defines>]: one folder per configuration, so parallel runs do not collide."""
-    tag = '-'.join([name] + ([args.host] if args.host != 'native' else []) + [d.lower() for d in args.define])
+    """build/test/<name>[-<host>][-<defines>][-<options>]: one folder per configuration, so parallel runs do not
+    collide."""
+    tag = '-'.join([name] + ([args.host] if args.host != 'native' else []) + [d.lower() for d in args.define] +
+                   [o.split('=')[0].lower() for o in getattr(args, 'option', [])])
     w = ROOT / 'build' / 'test' / tag
     w.mkdir(parents=True, exist_ok=True)
     return w

@@ -59,10 +59,13 @@ need `code_mods = true`.
 ## Layout parameters
 
 `[layout]`: `base` (the guest window), `module_offset` (first module from the window base), `align`, `limit`
-(the address the modules must end below). Defaults are DKB's and Orbitals' current layout: base 0, modules from
+(the address the modules must end below), `packing` (`aligned`, or `eden`: rtld first and every module right after
+the previous one's page-aligned image, as Eden's loader places them; `rtld_args`, 0x9000 when the emulator passes
+program arguments, follows rtld; rtld is placed, not lifted, unless `modules` names it). Defaults are DKB's and Orbitals' current layout: base 0, modules from
 0x70_0000_0000 (448 GiB), 2 MiB aligned, below 2^39. `layout.SHARED` is the shared memory model's window
 [512 GiB, 1008 GiB) (CradleKit's default span 512 GiB, limit 0xFC_0000_0000) with the modules at 0x800_0000 inside
-it; no game uses it yet. Grapnel's Eden-hosted build is `module_offset = 0x8000_0000`. The runtimes' host-function window (`RT_HOSTFN_BASE`, 0x70_2000_0000 in both) must stay
+it; no game uses it yet. Grapnel's Eden-hosted build is `module_offset = 0x8000_0000` plus the emulator's ASLR offset
+(`rng_seed << 12`) with `packing = "eden"` (`layout.EDEN`) and `options.mem_base` the emulator's fast-memory base. The runtimes' host-function window (`RT_HOSTFN_BASE`, 0x70_2000_0000 in both) must stay
 outside the modules when the layout moves.
 
 ## Options
@@ -86,7 +89,38 @@ are the fixes; a game's real choices are set in its profile.
 | `pacga` | true | false | true | PACGA as `rt_pacga` (Orbitals) instead of a trap |
 | `fp16_sign` | true | false | true | FP16 vector FABS/FNEG (Orbitals) instead of a trap |
 | `marker`, `tool_name`, `env_prefix`, `code_mods` | | DKB's | Orbitals' | Naming in generated files; Orbitals' code mods |
-| `loop_poll`, `mem_base`, `dirty_marks`, `fpsr`, `fast_fp` | off | | | Grapnel's, refused as "not implemented yet": loop-back-edge polls, a constant memory base (Eden-hosted), software dirty marks, FPSR accumulation, the fast FP path |
+| `loop_poll` | false | | | Grapnel's poll at loop back-edges (nx2/poll.py): one relaxed load of `c->poll` (rt/cpu.h `RT_POLL_PENDING`) and a predicted branch per pass; when set, the registers kept in locals are stored into the Cpu, `rt_poll(c)` runs, and they are reloaded: a safepoint with exact guest registers for a GC's stop (Raging Loop's Boehm), preemption without asynchronous interrupts, and the Eden-hosted build. Counted as `loop_polls` in the manifest |
+| `loop_poll_scope` | `all` | | | `all`: every branch back to the function (and a jump table with such a case), as Grapnel; `call_free`: loops with no call on their natural loop; `barrier`: only the loops `loop_barrier` marks (its scope). Static cost on Bananza below ("Measurements") |
+| `loop_poll_sync` | true | | | The poll's slow path stores and reloads the registers kept in locals (a safepoint); false: the call alone, Grapnel's form for preemption |
+| `mem_base` | 0 | | | Host address = guest address + `mem_base` on every data access (rt/cpu.h `RT_HOST`; Grapnel's `A64_PTR` with `A64_HOST_BASE`): the Eden-hosted DLL's fast-memory arena, with `[layout] packing = "eden"`. A constant written into `layout.h` and each chunk (`RT_MEM_BASE`; a runtime built with another value stops at compile time); code addresses stay guest addresses. 0 is the originals' text |
+| `dirty_marks` | false | | | Software dirty marks (the PS5's write-tracking source, `PLAT_WIN_SRC_MARKS`; Grapnel's `A64_MARK`): each guest store also marks its first and last byte's page in CradleKit's `plat_win_dirty_table` (rt/cpu.h `RT_MARK` = platform.h `plat_win_mark`), after the data: plain, pair, FP/SIMD and structure stores, STLR, store exclusives that succeed, CAS/CASP and LSE atomics, DC ZVA, guard stores. Needs CradleKit's `include/` |
+| `dirty_marks_skip` | `frame` | | | Stores left unmarked: `none`; `sp` (the guest stack, Grapnel's `A64_MARK_STACK`); `frame`: also X29 stores in a function where X29 is only ever the frame (`A64_MARK_FRAME`). Counted as `dirty_marks_frame` |
+| `dirty_marks_group` | true | | | Grapnel's `mark_groups`: in a straight run, two or more stores through one base register plus constants within 4 KiB share one mark after the last (`dirty_mark_groups`, `dirty_marks_grouped`); false: a mark per store |
+| `fpsr`, `fast_fp` | off | | | Grapnel's, refused as "not implemented yet": FPSR accumulation, the fast FP path |
+
+## Measurements
+
+Static cost of the Grapnel options on Bananza 458752's lifted main (its profile; 16 of its chunks evenly spaced,
+12,072 functions, 511,073 guest instructions), compiled with clang -O1 for x86-64 (-march=x86-64-v3) and arm64,
+instructions counted with llvm-objdump (shared-platform-plan.md 4.4 measured Grapnel's forms the same way: polls
++8.4% / +5.5%, marks +34% / +46%, memory base +3.1% / +15.6%). Instruction counts, not run time:
+
+| Option | Sites | x86-64 | arm64 |
+|---|---|---|---|
+| none (the profile's) | | 1,827,023 | 1,691,764 |
+| `loop_poll`, scope `all` | 20,272 polls | +16.3% | +11.1% |
+| `loop_poll`, scope `all`, `loop_poll_sync = false` | 20,272 | +9.5% | +7.2% |
+| `loop_poll`, scope `call_free` | 3,532 | +4.6% | +3.0% |
+| `loop_poll`, scope `call_free`, `loop_poll_sync = false` | 3,532 | +2.9% | +2.4% |
+| `loop_poll`, scope `barrier` (`wait`) | 547 | +0.7% | +0.4% |
+| `dirty_marks`, skip `none`, a mark per store | | +32.3% | +37.8% |
+| `dirty_marks`, skip `sp`, a mark per store | | +17.0% | +20.4% |
+| `dirty_marks`, skip `frame`, a mark per store | 3,628 frame stores unmarked | +15.0% | +17.9% |
+| `dirty_marks` (defaults: skip `frame`, grouped) | 13,608 stores in 3,739 groups | +10.3% | +12.4% |
+| `mem_base = 0x1000_0000_0000` | | +3.4% | +14.5% |
+
+The poll's own cost is the load and branch; the rest of `loop_poll_sync`'s difference is the cold path's stores and
+reloads of the registers kept in locals.
 
 ## Guest model
 
@@ -99,6 +133,9 @@ are the fixes; a game's real choices are set in its profile.
 | `RT_GLOBALS_HIDDEN` | off | Orbitals | `g_fnprof`, `rt_patch_on` hidden (game code in a library of its own) |
 | `RT_DISPATCH_SJLJ` | off | Orbitals | `rt_dispatch` resumes a setjmp owner (`setjmp = "owner"`) |
 | `RT_DISPATCH_HOOK(c)` | nothing | Orbitals | A runtime hook on every dispatch (its TLS trace) |
+| `RT_MEM_BASE` | 0 | generated (`options.mem_base`) | Added to every guest data address (`RT_HOST`) |
+| `RT_DIRTY_MARKS` | off | generated (`options.dirty_marks`) | `RT_MARK` is `plat_win_mark` (platform.h); a runtime may define `RT_MARK` itself |
+| `RT_POLL_PENDING(c)` | `c->poll` | `options.loop_poll` | The poll flag a back-edge reads; `rt_poll(c)`, the runtime's, clears it |
 
 `rt/dispatch.c` needs from the runtime what `rt/dispatch_runtime.h` declares (fatal errors, the kernel's preemption
 checkpoint, `plat_mem_alloc`/`plat_mem_protect` from CradleKit).
@@ -119,9 +156,11 @@ about 2) and prints one line per run. On an Apple silicon Mac the x86-64 runs ex
 | `tests/flags_check.py` | The local-flag helpers against the packed ones, FCMP against ARM's rules with FZ |
 | `tests/excl_mt.py` | The exclusive monitor under threads: ABA, contention |
 | `tests/c/dispatch_check.py` | `rt/dispatch.c`: lookups, host functions, the hostfn window, setjmp resume, fatal paths, preemption |
-| `tests/unit/` | Discovery and jump tables on hand-assembled samples, the generator end to end (every table row kind, both option sets, the C compiled for arm64 and x86-64), options, profiles, layouts, LZ4 |
+| `tests/unit/` | Discovery and jump tables on hand-assembled samples, the generator end to end (every table row kind, both option sets, the C compiled for arm64 and x86-64), options, profiles, layouts, LZ4; `runner.py` runs lifted samples natively (`test_loop_poll.py`: the registers at a poll are exact; `test_dirty_marks.py`: the pages marked per variant) |
 
-Every test takes `--host x86_64` (cross-compiled; Rosetta on a Mac) and `--define` for the guest-model macros.
+Every test takes `--host x86_64` (cross-compiled; Rosetta on a Mac) and `--define` for the guest-model macros; the
+differential tests take `--option NAME=VALUE` for lifter options (`mem_base`: the harness maps guest memory at the
+base; `dirty_marks`: it checks every page a case changed is marked).
 Differences from Unicorn that are intended are reported apart: PAC as identity, the console's CNTFRQ/CNTPCT/DCZID/CTR
 values, FPCR bits not modelled, CONSTRAINED UNPREDICTABLE writebacks, and Unicorn 2.1's unsigned LDSMIN/LDSMAX (the
 ARM pseudocode is the reference there). `intops.py` found two lifter bugs both originals share, fixed here: `ret xN`

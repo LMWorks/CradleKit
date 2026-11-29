@@ -163,6 +163,13 @@ class AsmInsn:
         self.consts = consts or []  # list of (bit position, constant) loaded into scratch
 
 
+def mark_text(opt, addr, n, rn=None):
+    """Lifter.mark, for the FP/SIMD stores too (simd_c.py)."""
+    if not opt.dirty_marks or rn == 31 and opt.dirty_marks_skip != 'none':
+        return ''
+    return f' RT_MARK({addr}, {n});'
+
+
 def is_fp_simd_dp(w):
     return bits(w, 25, 3) == 0b111
 
@@ -182,6 +189,17 @@ class Lifter:
             # simd_c imports lifter at module level, so this import cannot move to the top.
             from .simd_c import SimdC
             self.sc = SimdC(self.opt)
+
+    def host(self, addr):
+        """C for the host pointer (as an integer) of the guest address expression addr: options.mem_base adds the
+        memory base (rt/cpu.h RT_HOST); without one the text is the originals' cast."""
+        return f'RT_HOST({addr})' if self.opt.mem_base else f'(uintptr_t)({addr})'
+
+    def mark(self, addr, n, rn=None):
+        """options.dirty_marks: C marking the guest pages of an n-byte store at addr written (rt/cpu.h RT_MARK), placed
+        after the store; '' without marks, and for a store through SP unless dirty_marks_skip is 'none' (the guest
+        stack: Grapnel's stack_stores, a quarter of the store sites). gen.py groups and drops marks further."""
+        return mark_text(self.opt, addr, n, rn)
 
     def lift(self, w, pc):
         """pc is absolute. Returns an Insn."""
@@ -350,7 +368,8 @@ class Lifter:
             raise Unsupported(f'pstate/system {w:08x}')
         if op0 == 1:  # SYS
             if not L and op1 == 3 and crn == 7 and crm == 4 and op2 == 1:  # DC ZVA
-                return Insn('op', f'memset((void*)(uintptr_t)({X(rt)} & ~63ull), 0, 64);')
+                return Insn('op', f'memset((void*){self.host(f"{X(rt)} & ~63ull")}, 0, 64);'
+                                  + self.mark(f'{X(rt)} & ~63ull', 64))
             return Insn('op', '/* cache maintenance */')
         key = (op0, op1, crn, crm, op2)
         if L:  # MRS
@@ -425,27 +444,30 @@ class Lifter:
         addr = XS(rn)
         if o1:
             if o2:
-                return self.cas(size, rs, rt, addr)
+                return self.cas(size, rs, rt, addr, rn)
             if bits(w, 31, 1):
-                return self.excl_pair(bits(w, 30, 1), L, rs, bits(w, 10, 5), rt, addr)
-            return self.casp(bits(w, 30, 1), rs, rt, addr)
+                return self.excl_pair(bits(w, 30, 1), L, rs, bits(w, 10, 5), rt, addr, rn)
+            return self.casp(bits(w, 30, 1), rs, rt, addr, rn)
         if o2 == 0:
             if L:
                 return Insn('op', set_reg(1, rt, f'ldx{nbits}(c, {addr})'))
-            return Insn('op', f'{{ uint32_t st = stx{nbits}(c, {addr}, {X(rt)}); {set_reg(0, rs, "st")} }}')
+            mk = self.mark(addr, nbits // 8, rn)
+            mk = f' if (!st){mk}' if mk else ''
+            return Insn('op', f'{{ uint32_t st = stx{nbits}(c, {addr}, {X(rt)});{mk} {set_reg(0, rs, "st")} }}')
         if L:
             return Insn('op', set_reg(1, rt, f'lda{nbits}({addr})'))
         if self.opt.stlr == 'release':
-            return Insn('op', f'stl{nbits}({addr}, {X(rt)});')
+            return Insn('op', f'stl{nbits}({addr}, {X(rt)});' + self.mark(addr, nbits // 8, rn))
         # STLR: a sequentially consistent store, not a release one. ARM's STLR then LDAR stay in order (RCsc), which
         # C++ seq_cst atomics compiled for AArch64 rely on; x86 lets a release store (a plain mov) pass a later load,
         # so the pair did not order there. A seq_cst store is XCHG and orders it. Suspected of the rare corruption of
         # Unreal's render graph structures (a freed pointer read at 0x104 after the logos, 1 run in 3, with the GPU
         # write-backs, preemption, page freezing and the VRAM mirror each ruled out, Orbitals 17/11/2026).
         t = f'uint{nbits}_t'
-        return Insn('op', f'__atomic_store_n(({t} *)(uintptr_t)({addr}), ({t}){X(rt)}, __ATOMIC_SEQ_CST);')
+        return Insn('op', f'__atomic_store_n(({t} *){self.host(addr)}, ({t}){X(rt)}, __ATOMIC_SEQ_CST);'
+                          + self.mark(addr, nbits // 8, rn))
 
-    def excl_pair(self, sz, L, rs, rt2, rt, addr):
+    def excl_pair(self, sz, L, rs, rt2, rt, addr, rn=None):
         """LDXP/LDAXP/STXP/STLXP. Two W registers form one 64-bit exclusive, two X registers one 128-bit."""
         if L:
             if sz:
@@ -457,15 +479,19 @@ class Lifter:
             st = f'stxp128(c, {addr}, {X(rt)}, {X(rt2)})'
         else:
             st = f'stx64(c, {addr}, (uint64_t){W(rt)} | ((uint64_t){W(rt2)} << 32))'
-        return Insn('op', f'{{ uint32_t st = {st}; {set_reg(0, rs, "st")} }}')
+        mk = self.mark(addr, 16 if sz else 8, rn)
+        mk = f' if (!st){mk}' if mk else ''
+        return Insn('op', f'{{ uint32_t st = {st};{mk} {set_reg(0, rs, "st")} }}')
 
-    def cas(self, size, rs, rt, addr):
+    def cas(self, size, rs, rt, addr, rn=None):
         """CAS{A}{L}{B,H}: Rs is the compare value and receives the old memory value."""
         t = f'uint{8 << size}_t'
-        return Insn('op', f'{{ {t} e = ({t}){X(rs)}; __atomic_compare_exchange_n(({t} *)(uintptr_t)({addr}), &e, '
-                          f'({t}){X(rt)}, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); {set_reg(size == 3, rs, "e")} }}')
+        mk = self.mark('ma', 1 << size, rn)
+        pre = f'uint64_t ma = {addr}; ' if mk else ''   # (Rs may be the base: the mark uses the address before)
+        return Insn('op', f'{{ {pre}{t} e = ({t}){X(rs)}; __atomic_compare_exchange_n(({t} *){self.host("ma" if mk else addr)}, &e, '
+                          f'({t}){X(rt)}, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);{mk} {set_reg(size == 3, rs, "e")} }}')
 
-    def casp(self, sz, rs, rt, addr):
+    def casp(self, sz, rs, rt, addr, rn=None):
         """CASP{A}{L}: register pairs (Rs, Rs+1) compared and (Rt, Rt+1) stored as one 64- or 128-bit access."""
         if rs & 1 or rt & 1:
             raise Unsupported('casp odd register')
@@ -479,8 +505,10 @@ class Lifter:
             e = f'(uint64_t){W(rs)} | ((uint64_t){W(rs + 1)} << 32)'
             v = f'(uint64_t){W(rt)} | ((uint64_t){W(rt + 1)} << 32)'
             lo, hi = set_reg(0, rs, 'e'), set_reg(0, rs + 1, 'e >> 32')
-        return Insn('op', f'{{ {t} e = {e}; __atomic_compare_exchange_n(({t} *)(uintptr_t)({addr}), &e, {v}, 0, '
-                          f'__ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); {lo} {hi} }}')
+        mk = self.mark('ma', 16 if sz else 8, rn)
+        pre = f'uint64_t ma = {addr}; ' if mk else ''
+        return Insn('op', f'{{ {pre}{t} e = {e}; __atomic_compare_exchange_n(({t} *){self.host("ma" if mk else addr)}, &e, {v}, 0, '
+                          f'__ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);{mk} {lo} {hi} }}')
 
     def atomic(self, w):
         """LSE LD<op>{A}{L}{B,H} and SWP{A}{L}{B,H}: Rt receives the old memory value, Rs is the operand."""
@@ -488,7 +516,9 @@ class Lifter:
                                            bits(w, 15, 1), bits(w, 12, 3), bits(w, 5, 5), bits(w, 0, 5))
         nbits = 8 << size
         t = f'uint{nbits}_t'
-        p, v = f'({t} *)(uintptr_t)({XS(rn)})', f'({t}){X(rs)}'
+        mk = '' if o3 and opc == 4 else self.mark('ma', nbits // 8, rn)   # (LDAPR stores nothing)
+        base = 'ma' if mk else XS(rn)   # (Rt may be the base: the mark uses the address before)
+        p, v = f'({t} *){self.host(base)}', f'({t}){X(rs)}'
         order = ('__ATOMIC_RELAXED', '__ATOMIC_RELEASE', '__ATOMIC_ACQUIRE', '__ATOMIC_ACQ_REL')[A << 1 | R]
         if o3:
             if opc == 4 and A and not R and rs == 31:  # LDAPR{B,H} (RCpc, ARMv8.3): acquire load
@@ -501,7 +531,9 @@ class Lifter:
             expr = f'__atomic_fetch_{fn}({p}, {operand}, {order})'
         else:
             fn = ('smax', 'smin', 'umax', 'umin')[opc - 4]
-            expr = f'atomic_{fn}{nbits}({XS(rn)}, {v})'
+            expr = f'atomic_{fn}{nbits}({base}, {v})'
+        if mk:
+            return Insn('op', f'{{ uint64_t ma = {XS(rn)}; {set_reg(size == 3, rt, expr)}{mk} }}')
         return Insn('op', set_reg(size == 3, rt, expr))
 
     def ldst_pair(self, w):
@@ -525,9 +557,9 @@ class Lifter:
                 lines.append('uint64_t a = LD32(ea), b = LD32(ea + 4);')
         else:
             if opc == 2:
-                lines.append(f'ST64(ea, {X(rt)}); ST64(ea + 8, {X(rt2)});')
+                lines.append(f'ST64(ea, {X(rt)}); ST64(ea + 8, {X(rt2)});' + self.mark('ea', 16, rn))
             else:
-                lines.append(f'ST32(ea, {W(rt)}); ST32(ea + 4, {W(rt2)});')
+                lines.append(f'ST32(ea, {W(rt)}); ST32(ea + 4, {W(rt2)});' + self.mark('ea', 8, rn))
         if wb:
             dst = 'c->sp' if rn == 31 else f'c->x[{rn}]'
             if not post:
@@ -569,7 +601,7 @@ class Lifter:
                     wb = 'ea'
         nbits = 8 << size
         if opc == 0:
-            parts = [f'ST{nbits}(ea, {X(rt) if size == 3 else W(rt)});']
+            parts = [f'ST{nbits}(ea, {X(rt) if size == 3 else W(rt)});' + self.mark('ea', nbits // 8, rn)]
             load = None
         elif opc == 1:
             parts = [f'uint64_t v = LD{nbits}(ea);']

@@ -23,7 +23,7 @@ import zlib
 import unicorn as uc
 from unicorn import arm64_const as A
 
-from common import BUF, BUF_SIZE, Emu, add_host_args, build_harness, cflags_of, diff_state, dis, rand_fpcr, rand_v, \
+from common import options_of, BUF, BUF_SIZE, Emu, add_host_args, build_harness, cflags_of, diff_state, dis, rand_fpcr, rand_v, \
     rand_x, run_harness, work_dir
 from cradlelift.lifter import Lifter
 
@@ -169,7 +169,7 @@ def main():
     ts = tests(r)
     code = [CLREX, 0, 0, 0]
     bodies = []
-    lifter = Lifter(0, 'c')
+    lifter = Lifter(0, 'c', options_of(args))
     for i, (words, _, _) in enumerate(ts):
         pc = CODE + SLOT * (i + 1)
         code += words + [0] * (SLOT // 4 - len(words))

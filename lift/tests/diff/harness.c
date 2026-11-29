@@ -25,6 +25,15 @@ extern int ntests;
 #define PTR_LO (BUF + 0x8000)
 #define PTR_SPAN 0x20000
 
+#ifdef RT_DIRTY_MARKS
+// options.dirty_marks: the dirty table of 2^20 pages (platform.h plat_win_mark masks guest addresses into it); after
+// each case that checks memory, every page of the buffer whose bytes changed must be marked (a missed mark is reported
+// as a memory difference). Marks on pages that did not change (a CAS that failed) are allowed.
+#include "platform.h"
+PLAT_WIN_DIRTY_TABLE(1ull << 32);
+uint64_t plat_win_dirty_mask = (1ull << 20) - 1;
+#endif
+
 static int g_stubs;            // In.stubs of the running case
 static uint64_t g_stub_h;      // digest of every call's state so far
 
@@ -123,8 +132,9 @@ int main(int argc, char **argv) {
         for (int k = 0; k < 8; k++) c = c & 1 ? (c >> 1) ^ 0xEDB88320u : c >> 1;
         crc_tab[i] = c;
     }
-    for (int i = 4; i < argc; i += 2) load_at(argv[i], strtoull(argv[i + 1], 0, 16));
-    uint8_t *buf = map_at(BUF, BUF_SIZE);
+    // host = guest + RT_MEM_BASE (options.mem_base; 0 by default): the lifted code adds it to every access
+    for (int i = 4; i < argc; i += 2) load_at(argv[i], strtoull(argv[i + 1], 0, 16) + (uint64_t)RT_MEM_BASE);
+    uint8_t *buf = map_at(BUF + (uint64_t)RT_MEM_BASE, BUF_SIZE);
     FILE *bf = fopen(argv[1], "rb");
     if (!bf || fread(buf, 1, BUF_SIZE, bf) != BUF_SIZE) { perror(argv[1]); return 1; }
     fclose(bf);
@@ -156,6 +166,18 @@ int main(int argc, char **argv) {
         out.mem = 0;
         if (in.memchk) {
             out.mem = crc32_buf(buf, BUF_SIZE);
+#ifdef RT_DIRTY_MARKS
+            for (uint64_t off = 0; off < BUF_SIZE; off++) {
+                uint64_t page = ((BUF + off) >> 12) & plat_win_dirty_mask;
+                if (buf[off] != pristine[off] && !plat_win_dirty_table[page]) {
+                    fprintf(stderr, "case %llu: page %llx written but not marked\n", (unsigned long long)in.k,
+                            (unsigned long long)(BUF + off));
+                    out.mem = ~out.mem;
+                    break;
+                }
+            }
+            for (uint64_t off = 0; off < BUF_SIZE; off += 4096) plat_win_dirty_table[((BUF + off) >> 12) & plat_win_dirty_mask] = 0;
+#endif
             memcpy(buf, pristine, BUF_SIZE);
         }
         memcpy(out.v, c.v, sizeof out.v);

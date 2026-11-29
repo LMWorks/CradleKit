@@ -56,8 +56,8 @@ SI double simd_vsf64(u128 v) { uint64_t u = (uint64_t)v; double d; memcpy(&d, &u
 #define VSF32(n) simd_vsf32(c->v[n])
 #define VSF64(n) simd_vsf64(c->v[n])
 #define VHI64(n) (((sa64 *)&c->v[n])[1])
-#define LD128(a) (*(const u128u *)(uintptr_t)(a))
-#define ST128(a, v) (*(u128u *)(uintptr_t)(a) = (u128)(v))
+#define LD128(a) (*(const u128u *)RT_HOST(a))
+#define ST128(a, v) (*(u128u *)RT_HOST(a) = (u128)(v))
 #define SHUF __builtin_shufflevector
 #define CVT __builtin_convertvector
 

@@ -25,7 +25,7 @@ from collections import Counter, defaultdict
 import unicorn as uc
 from unicorn import arm64_const as A
 
-from common import BUF, BUF_SIZE, UC_INVALID, Emu, add_host_args, build_harness, cflags_of, diff_state, dis, \
+from common import options_of, BUF, BUF_SIZE, UC_INVALID, Emu, add_host_args, build_harness, cflags_of, diff_state, dis, \
     mnemonic, rand_fpcr, rand_v, rand_x, run_harness, work_dir
 from cradlelift.lifter import Lifter, Unsupported
 
@@ -135,7 +135,7 @@ def main():
     args = ap.parse_args()
     r = random.Random(args.seed)
     t0 = time.time()
-    lifter = Lifter(0, 'c')
+    lifter = Lifter(0, 'c', options_of(args))
     emu = Emu([(CODE, bytes(CODE_SIZE))], A.UC_CPU_ARM64_MAX if args.model == 'max' else A.UC_CPU_ARM64_A57)
     cands = candidates(r)
     if args.filter:

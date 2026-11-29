@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""options.dirty_marks run natively: the pages a lifted function writes are marked in the dirty table, for each
+dirty_marks_skip and with and without dirty_marks_group, and what the variants leave unmarked is the guest stack only.
+(tests/diff/*.py --option dirty_marks=true checks every store form's marks against the memory it changed.)"""
+import shutil
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import runner  # noqa: E402
+import sample  # noqa: E402
+
+SRC = r"""
+    .text
+    .p2align 2
+    .globl fn_store
+fn_store:                       // x0: a buffer; stores across a page boundary, a frame, a stack slot
+    stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    str x1, [x29, #16]          // the frame: stack
+    str x1, [sp, #24]           // the stack
+    str x1, [x0, #0xff8]        // the last 8 bytes of page 0 of the buffer
+    str w1, [x0, #0x1000]       // page 1: grouped with the one above (one base, a span of 12 bytes)
+    strh w1, [x0, #0x1004]
+    add x2, x0, #0x3000
+    stp x1, x1, [x2]            // page 3
+    add x0, x0, #0x5000         // the base changes: the group above ends here
+    str x1, [x0]                // page 5
+    ldp x29, x30, [sp], #32
+    ret
+"""
+
+BODY = r"""
+    static uint8_t buf[0x8000] __attribute__((aligned(4096)));
+    c->x[0] = (uint64_t)(uintptr_t)buf; c->x[1] = 0x1122334455667788ull;
+    f_@F@(c);
+    uint64_t n = 0;
+    for (uint64_t p = 0; p < 8; p++) {
+        int marked = plat_win_dirty_table[(((uint64_t)(uintptr_t)buf >> 12) + p) & plat_win_dirty_mask];
+        int expect = p == 0 || p == 1 || p == 3 || p == 5;
+        if (marked != expect) { printf("buffer page %llu: marked %d\n", (unsigned long long)p, marked); return 1; }
+        n += marked;
+    }
+    uint64_t sp = (uint64_t)(uintptr_t)(stack + (1 << 16)) - 32;
+    printf("stack %d\n", plat_win_dirty_table[(sp >> 12) & plat_win_dirty_mask]);
+    return n == 4 ? 0 : 1;
+"""
+
+
+@unittest.skipUnless(sample.available() and shutil.which('clang') and sys.platform != 'win32',
+                     'needs clang, ld.lld and llvm-objcopy, and a POSIX host')
+class DirtyMarks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        _, syms = sample.build(SRC)
+        cls.body = BODY.replace('@F@', f"{syms['fn_store']:x}")
+
+    def run_with(self, name, options):
+        code, out, gen_out = runner.run(name, SRC, 'dirty_marks = true\n' + options, self.body)
+        self.assertEqual(code, 0, out)
+        text = ''.join(p.read_text() for p in sorted((gen_out / 'main').glob('main_0*.c')))
+        return out.strip(), text.count('RT_MARK(')
+
+    def test_variants(self):
+        # (stack page marked, marks in the C): the frame and SP stores, then the grouped pair of buffer stores
+        self.assertEqual(self.run_with('none', 'dirty_marks_skip = "none"\ndirty_marks_group = false\n'),
+                         ('stack 1', 8))
+        self.assertEqual(self.run_with('sp', 'dirty_marks_skip = "sp"\ndirty_marks_group = false\n'), ('stack 1', 6))
+        self.assertEqual(self.run_with('frame', 'dirty_marks_group = false\n'), ('stack 0', 5))
+        self.assertEqual(self.run_with('group', ''), ('stack 0', 3))   # the defaults: frame, grouped
+
+    def test_off(self):
+        code, out, gen_out = runner.run('off', SRC, '', 'return 0;')
+        self.assertEqual(code, 0, out)
+        self.assertNotIn('RT_MARK', ''.join(p.read_text() for p in (gen_out / 'main').glob('main_0*.c')))
+
+
+if __name__ == '__main__':
+    unittest.main()

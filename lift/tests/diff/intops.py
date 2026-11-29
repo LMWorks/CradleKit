@@ -18,6 +18,7 @@ FP/SIMD; this covers the rest the same way, over the encoding space instead of a
 Usage: intops.py [--encodings N] [--cases K] [--seed S] [--jobs J] [--host native|x86_64] [--no-validity]
 """
 import argparse
+import dataclasses
 import functools
 import os
 import random
@@ -30,7 +31,7 @@ from collections import Counter, defaultdict
 import unicorn as uc
 from unicorn import arm64_const as A
 
-from common import BUF, BUF_SIZE, UC_INVALID, Emu, add_host_args, build_harness, cflags_of, diff_state, dis, \
+from common import options_of, BUF, BUF_SIZE, UC_INVALID, Emu, add_host_args, build_harness, cflags_of, diff_state, dis, \
     mnemonic, rand_fpcr, rand_v, rand_x, run_harness, work_dir
 from cradlelift.lifter import Lifter, Unsupported, bits
 from cradlelift.options import Options
@@ -258,8 +259,9 @@ def main():
     args = ap.parse_args()
     r = random.Random(args.seed)
     t0 = time.time()
-    lifter = Lifter(0, 'c')
-    release = Lifter(0, 'c', Options(stlr='release'))
+    opt = options_of(args)
+    lifter = Lifter(0, 'c', opt)
+    release = Lifter(0, 'c', dataclasses.replace(opt, stlr='release'))
     emu = Emu([(CODE, bytes(CODE_SIZE))], A.UC_CPU_ARM64_MAX)
     # Direct branches reach +-128 MiB: memory around the code, so Unicorn can fetch every target (it stops there).
     emu.mu.mem_map(CODE - (128 << 20), 128 << 20)

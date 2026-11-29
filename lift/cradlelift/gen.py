@@ -38,7 +38,7 @@ import numpy as np
 from . import flags, hostmem, jumptables, nso, patches, regs
 from .exefs import ExeFS
 from .layout import layout, write as write_layout
-from .lifter import hx
+from .lifter import hx, mark_text
 from .module import Module
 from .options import Options
 
@@ -54,6 +54,14 @@ VREF = re.compile(r'c->v\[(\d+)\]|\bV[A-Z0-9_]*\((\d+)\)')
 VWRITE = re.compile(r'(?:c->v\[(\d+)\]|\bV[A-Z0-9_]*\((\d+)\))(?:\.\w+|\[\d+\])*\s*=(?!=)')
 VHELPER = re.compile(r'\b(?!rt_)[a-z][a-z0-9_]*\(c,\s*\d')
 UNTRACKED = re.compile(r'\brt_\w+\(')   # a runtime call inside an instruction: not followed
+# options.dirty_marks (dirty_marks_plan): a lifted store's mark, the store's address computation, what writes X29 as
+# a frame pointer, and what makes a run of stores end (a synchronising access or a runtime call: a mark may not move
+# past one, or another thread could see the data's signal before the mark).
+MARK = re.compile(r' RT_MARK\([^;]*\);')
+MARK_EA = re.compile(r' RT_MARK\(ea, (\d+)\);')
+EA_BASE = re.compile(r'uint64_t ea = c->x\[(\d+)\](?: ([+-]) (0x[0-9a-f]+ull|\d+))?;')
+FRAME_SET = re.compile(r'^c->x\[29\] = \(uint64_t\)\(c->sp \+ 0x[0-9a-f]+ull\);$')
+MARK_SYNC = re.compile(r'__atomic|\b(?:stl|stx|ldx|lda)\w*\(|\brt_\w+\(|\bexcl_|memset\(')
 V0 = 100
 
 
@@ -588,6 +596,78 @@ class Emitter:
                     raise patches.PatchError(f'{a:#x}: outside branch into the span at {s:#x}')
         self.stats['spans'] += 1
 
+    def dirty_marks_plan(self, insns, entry, end, labels, guards):
+        """options.dirty_marks_skip 'frame' and dirty_marks_group: {instruction index: its C with marks dropped or
+        shared} for the function [entry, end). Patched, guarded and spanned words keep what the lifter gave them."""
+        opt, out = self.opt, {}
+
+        def special(a):
+            return a in self.patched or a in guards or any(s <= a < e for s, (_, e) in self.spanned.items())
+
+        code = {i: ins.code for i, ins in enumerate(insns) if ins.kind == 'op' and ins.code}
+        if opt.dirty_marks_skip == 'frame':
+            # X29 is a frame pointer here when every write of it is `add x29, sp, #imm` (mov x29, sp) or a load
+            # through SP (the epilogue's ldp x29, x30): a store through it then goes to the guest stack. A patch's
+            # replacement that writes X29 keeps every mark.
+            def frame_write(c):
+                return 29 not in regs.written(c) or FRAME_SET.match(c) or (
+                    'uint64_t ea = c->sp' in c and LOAD.search(c) and not STORE.search(c))
+            frame = all(frame_write(c) for c in code.values()) and all(
+                frame_write(self.replacement_text(a)) for a in self.patched if entry <= a < end)
+            if frame:
+                for i, c in code.items():
+                    if 'uint64_t ea = c->x[29]' in c and 'RT_MARK(' in c and not special(entry + 4 * i):
+                        out[i] = MARK.sub('', c)
+                        self.stats['dirty_marks_frame'] += c.count('RT_MARK(')
+        if not opt.dirty_marks_group:
+            return out
+        groups = {}   # base register: [(index, lo, hi)]
+
+        def flush(r):
+            g = groups.pop(r, None)
+            if not g or len(g) < 2:
+                return
+            lo, hi = min(x[1] for x in g), max(x[2] for x in g)
+            if hi - lo > 4096:
+                return
+            for i, _, _ in g:
+                out[i] = MARK_EA.sub('', out.get(i, code[i]), count=1)
+            off = f'+ {lo:#x}ull' if lo >= 0 else f'- {-lo:#x}ull'
+            last = g[-1][0]
+            out[last] += f' RT_MARK(c->x[{r}] {off}, {hi - lo});'
+            self.stats['dirty_mark_groups'] += 1
+            self.stats['dirty_marks_grouped'] += len(g)
+
+        def flush_all():
+            for r in list(groups):
+                flush(r)
+
+        for i, ins in enumerate(insns):
+            a = entry + 4 * i
+            if a in labels or ins.kind != 'op' or special(a):
+                flush_all()
+                continue
+            c = out.get(i, code.get(i, ''))
+            if not c:
+                continue
+            if MARK_SYNC.search(c):
+                flush_all()
+                continue
+            w = written_all(c)
+            for r in [r for r in groups if r in w]:
+                flush(r)
+            m, ea = MARK_EA.search(c), EA_BASE.search(c)
+            if not m or c.count('RT_MARK(') != 1 or not ea or int(ea.group(1)) in w:
+                continue
+            r = int(ea.group(1))
+            off = 0 if not ea.group(2) else int(ea.group(3).removesuffix('ull'), 0) * (1 if ea.group(2) == '+' else -1)
+            groups.setdefault(r, []).append((i, off, off + int(m.group(1))))
+        flush_all()
+        return out
+
+    def replacement_text(self, a):
+        return ' '.join(r.code or '' for r in self.replacements(a))
+
     def function(self, entry, end):
         """(lines of C, referenced function starts) for the guest function [entry, end)."""
         mod, starts, opt = self.mod, self.starts, self.opt
@@ -746,6 +826,43 @@ class Emitter:
                 return calls[back] == calls[head]
             return not any(insns[n].kind in ('bl', 'blr', 'trap') for n in loop_nodes(back, head) if n < len(insns))
 
+        why_cache = {}
+        marked = self.dirty_marks_plan(insns, entry, end, labels, guards) if opt.dirty_marks else {}
+
+        def barrier_why(i, ins):
+            """loop_barrier's reason for the call-free loop closed at i (gen.py loop_reads_exit), or 0."""
+            if i not in why_cache:
+                hd = (ins.target - entry) // 4
+                why_cache[i] = 'all' if opt.loop_barrier_scope == 'all' else \
+                    loop_reads_exit(insns, hd, i, entry, self.patched, self.spanned, opt.loop_barrier_scope,
+                                    loop_nodes(i, hd))
+            return why_cache[i]
+
+        def barrier_wanted(i, ins):
+            return opt.loop_barrier and entry <= ins.target <= ins_addr(i) and \
+                loop_call_free(i, (ins.target - entry) // 4)
+
+        def ins_addr(i):
+            return entry + 4 * i
+
+        def poll_wanted(i, ins):
+            """options.loop_poll_scope: does the back-edge at i (a branch to an earlier or the same instruction of this
+            function) get a poll? 'all': every one; 'call_free': loops with no call on them (a loop that calls reaches
+            the callee's polls only if the callee loops; see options.py); 'barrier': the loops loop_barrier marks."""
+            scope = opt.loop_poll_scope
+            if scope == 'all':
+                return True
+            if not loop_call_free(i, (ins.target - entry) // 4):
+                return False
+            return scope == 'call_free' or bool(barrier_why(i, ins))
+
+        # options.loop_poll: a back-edge reads the thread's poll flag (rt/cpu.h RT_POLL_PENDING) and, only when it is
+        # set, stores the registers kept in locals into the Cpu, calls rt_poll and reloads them: a safepoint with exact
+        # guest registers (a GC's stop, preemption) at the price of one load and a predicted branch per pass.
+        # options.loop_poll_sync = false: Grapnel's form, the call alone (registers in locals stay out of the Cpu).
+        poll_text = (f'if (__builtin_expect(RT_POLL_PENDING(c), 0)) {{ {spill}rt_poll(c);{reload} }}' if opt.loop_poll_sync
+                     else 'if (__builtin_expect(RT_POLL_PENDING(c), 0)) rt_poll(c);')
+
         k = None
         for i, ins in enumerate(insns):
             a = entry + 4 * i
@@ -767,14 +884,15 @@ class Emitter:
                 st = ''
                 if act:   # ('st32', base register, signed offset, value)
                     _, b, o, v = act
-                    st = f'{{ uint64_t ea = c->x[{b}] + {o:#x}ull; ST32(ea, {v:#x}u); }} ' if o >= 0 else \
-                         f'{{ uint64_t ea = c->x[{b}] - {-o:#x}ull; ST32(ea, {v:#x}u); }} '
+                    mk = mark_text(opt, 'ea', 4, b)
+                    st = f'{{ uint64_t ea = c->x[{b}] + {o:#x}ull; ST32(ea, {v:#x}u);{mk} }} ' if o >= 0 else \
+                         f'{{ uint64_t ea = c->x[{b}] - {-o:#x}ull; ST32(ea, {v:#x}u);{mk} }} '
                 arg = f'c->x[{r[0]}] + (c->x[{r[1]}] << {r[2]})' if isinstance(r, tuple) else f'c->x[{r}]'
                 emit(i, f'    if (rt_patch_on[{gk}] && !rt_guard_{kind}({arg})) {{ {st}goto L_{gt:x}; }}')
             if a in self.patched:
                 emit(i, patch(i, ins, a))
             elif k == 'op':
-                emit(i, '    ' + op(i, ins.code))
+                emit(i, '    ' + op(i, marked.get(i, ins.code)))
             elif k == 'trap':
                 emit(i, f'    {spill}{fx(i, ins.code)}')
             elif k in ('b', 'bcond'):
@@ -782,20 +900,20 @@ class Emitter:
                 if self.spins.get(a) == ins.target and entry <= ins.target < end:
                     j = f'rt_spin_gate(c, {hx(ins.target)}); {j}'   # a pass of a spin wait
                     self.stats['spin_gates'] += 1
-                elif opt.loop_barrier and entry <= ins.target <= a and loop_call_free(i, (ins.target - entry) // 4):
+                elif barrier_wanted(i, ins):
                     # A loop without calls: guest loads are plain C loads, so clang may hoist one another thread
                     # changes out of the loop and leave a jmp to itself (the first lifted game's main+0x27ebb20). The
                     # barrier makes every pass reload memory, as the guest does.
-                    hd = (ins.target - entry) // 4
-                    why = 'all' if opt.loop_barrier_scope == 'all' else \
-                        loop_reads_exit(insns, hd, i, entry, self.patched, self.spanned, opt.loop_barrier_scope,
-                                        loop_nodes(i, hd))
+                    why = barrier_why(i, ins)
                     if why:
                         j = f'__asm__ volatile("" ::: "memory"); {j}'
                         self.stats['loop_barriers'] += 1
                         self.stats['loop_barrier_' + why] += 1
                     else:
                         self.stats['loop_barriers_skipped'] += 1
+                if opt.loop_poll and entry <= ins.target <= a and poll_wanted(i, ins):
+                    j = f'{poll_text} {j}'
+                    self.stats['loop_polls'] += 1
                 emit(i, '    ' + j if k == 'b' else f'    if ({fx(i, ins.cond)}) {{ {j} }}')
             elif k == 'bl':
                 emit(i, '    ' + call(ins.target, a))
@@ -807,6 +925,10 @@ class Emitter:
                     emit(i, f'    c->pc = {ins.target}; {redispatch}')
                 elif jt:
                     cases = ' '.join(f'case {hx(t)}: goto L_{t:x};' for t in jt)
+                    if opt.loop_poll and opt.loop_poll_scope == 'all' and any(entry <= t <= a for t in jt):
+                        # a jump table with a case at or before it closes a loop: one poll before the switch
+                        emit(i, f'    {poll_text}')
+                        self.stats['loop_polls'] += 1
                     emit(i, f'    switch ({ins.target}) {{ {cases} default: break; }}')
                     emit(i, f'    {publish(i)}{spill}c->pc = {ins.target}; {redispatch}')
                 else:
@@ -867,8 +989,20 @@ def chunk_text(name, number, emitter, fns):
     if emitter.uses_guards:
         protos += ('int rt_guard_ptr(uint64_t p);\nint rt_guard_vcall(uint64_t obj);\n'
                    'int rt_guard_edge(uint64_t node);\nint rt_guard_load(uint64_t p);\n')
-    return (header(f'{name} chunk {number:04d}', emitter.opt) + '#include "cpu.h"\n#include "simd.h"\n\n' + protos
-            + '\n' + '\n\n'.join(body) + '\n')
+    return (header(f'{name} chunk {number:04d}', emitter.opt) + prelude(emitter.opt)
+            + '#include "cpu.h"\n#include "simd.h"\n\n' + protos + '\n' + '\n\n'.join(body) + '\n')
+
+
+def prelude(opt):
+    """Lines before the includes of every chunk: the guest-model macros the options fix (none by default)."""
+    out = ''
+    if opt.dirty_marks:
+        out += '#define RT_DIRTY_MARKS 1   // options.dirty_marks: RT_MARK is platform.h plat_win_mark (rt/cpu.h)\n'
+    if opt.mem_base:
+        # options.mem_base: rt/cpu.h adds it to every access; a runtime built with another value stops at compile time
+        out += (f'#ifndef RT_MEM_BASE\n#define RT_MEM_BASE {opt.mem_base:#x}ull\n#endif\n'
+                f'_Static_assert(RT_MEM_BASE == {opt.mem_base:#x}ull, "options.mem_base: RT_MEM_BASE differs");\n')
+    return out
 
 
 def write_if_changed(path, text):
@@ -1004,7 +1138,7 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
     fs = ExeFS(exefs)   # a folder or a .nup package, read in place
     profile.check_build_ids(fs)
     mods = layout(exefs, profile.window)
-    write_layout(mods, out, opt.tool_name)
+    write_layout(mods, out, opt.tool_name, opt.mem_base)
     table = patches.load(profile.patches, mods) if profile.patches else patches.Table()
     bases = {n: b for n, b, _ in mods}
     image = {}
@@ -1017,7 +1151,7 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
     elif mods_dir is not None or image_path is not None:
         raise SystemExit('code mods (--mods, --image) need options.code_mods = true in the profile')
     write_if_changed(out / 'patches.h', patches.header_text(table, opt.marker, opt.tool_name, opt.code_mods))
-    want = modules or profile.modules or [n for n, _, _ in mods]
+    want = modules or profile.modules or [n for n, _, _ in mods if n != 'rtld']   # rtld: placed, not lifted (eden)
     unknown = set(want) - {n for n, _, _ in mods}
     if unknown:
         raise SystemExit(f'not in {exefs}: {", ".join(sorted(unknown))}')
@@ -1097,6 +1231,11 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
             'flag_publishing_exits': stats['flag_publishing_exits'],
             'spin_gates': stats['spin_gates'],
         }
+        if opt.loop_poll:
+            s['loop_polls'] = stats['loop_polls']
+        if opt.dirty_marks:
+            for k in ('dirty_marks_frame', 'dirty_mark_groups', 'dirty_marks_grouped'):
+                s[k] = stats[k]
         if opt.loop_barrier:
             s['loop_barriers'] = stats['loop_barriers']
             s['loop_barriers_skipped'] = stats['loop_barriers_skipped']

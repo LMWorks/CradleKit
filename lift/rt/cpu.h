@@ -30,7 +30,8 @@ typedef struct __attribute__((aligned(16))) Cpu {
     uint64_t excl_val_hi;    // 336: upper half of a 128-bit exclusive pair (LDXP/LDAXP of two X registers)
     uint64_t excl_ver;       // 344: version of the reservation granule at the load exclusive (cpu_excl_ver)
     void *sj;                // 352: the newest live setjmp owner of this guest thread (options.setjmp = owner)
-    uint8_t _pad[512 - 360];
+    uint32_t poll;           // 360: options.loop_poll: nonzero asks the thread to call rt_poll at its next back-edge
+    uint8_t _pad[512 - 364];
     __uint128_t v[32];       // 512
 } Cpu;
 
@@ -39,6 +40,7 @@ _Static_assert(offsetof(Cpu, pc) == 264, "pc");
 _Static_assert(offsetof(Cpu, nzcv) == 272, "nzcv");
 _Static_assert(offsetof(Cpu, fpcr) == 320, "fpcr");
 _Static_assert(offsetof(Cpu, fpsr) == 328, "fpsr");
+_Static_assert(offsetof(Cpu, poll) == 360, "poll");
 _Static_assert(offsetof(Cpu, v) == 512, "v");
 
 typedef void (*GuestFn)(Cpu *);
@@ -55,6 +57,16 @@ uint64_t rt_ticks_to_ns(uint64_t ticks);
 uint64_t rt_ns_to_ticks(uint64_t ns);
 // options.setjmp = 'owner': a setjmp caller's body runs under a host setjmp point of the runtime (Orbitals sjlj.c).
 void rt_sj_owner(Cpu *c, GuestFn body, uint64_t lo, uint64_t hi);
+// options.loop_poll: every polled loop back-edge (cradlelift/gen.py) tests RT_POLL_PENDING(c) and, when it is nonzero,
+// stores the guest registers the function keeps in locals into *c and calls rt_poll(c), then reloads them. Another
+// thread asks with __atomic_store_n(&c->poll, 1, __ATOMIC_RELEASE) (or anything nonzero); rt_poll is the runtime's and
+// clears c->poll itself (it knows why it was asked: a GC stop reads the registers in *c, preemption hands the core on).
+// NZCV may be in the function's locals then, not in c->nzcv. A runtime may define RT_POLL_PENDING to read its own
+// per-thread flag instead (Grapnel's c->poll is the same idea, nx2/poll.py).
+void rt_poll(Cpu *c);
+#ifndef RT_POLL_PENDING
+#define RT_POLL_PENDING(c) __atomic_load_n(&(c)->poll, __ATOMIC_RELAXED)
+#endif
 
 #if defined(__aarch64__) && defined(RT_ARM_FPCR_GUEST)
 static inline uint64_t rt_get_fpcr(void) { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
@@ -100,7 +112,15 @@ static inline void rt_fpcr_sync(const Cpu *c) {
 #endif
 #endif
 
-// ---- memory: guest addresses are host addresses
+// ---- memory: host address = guest address + RT_MEM_BASE
+// RT_MEM_BASE (options.mem_base, written by the generator into layout.h and each chunk) is 0 in the games' own builds:
+// guest addresses are host addresses. The Eden-hosted build (shared-platform-plan.md 3.5) sets it to the emulator's
+// fast-memory arena, a constant, so it folds into each access's displacement. Code addresses (dispatch, return
+// addresses, ADR) stay guest addresses; only data accesses add it.
+#ifndef RT_MEM_BASE
+#define RT_MEM_BASE 0
+#endif
+#define RT_HOST(a) ((uintptr_t)((uint64_t)(a) + (uint64_t)(RT_MEM_BASE)))
 typedef uint16_t __attribute__((aligned(1), may_alias)) u16u;
 typedef uint32_t __attribute__((aligned(1), may_alias)) u32u;
 typedef uint64_t __attribute__((aligned(1), may_alias)) u64u;
@@ -118,14 +138,22 @@ extern volatile int g_fnprof;
 void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0);
 #define FN_ENTER(a) do { if (__builtin_expect(g_fnprof, 0)) fnprof_hit(a, c->x[30], c->x[0]); } while (0)
 
-#define LD8(a)  (*(const u8a *)(uintptr_t)(a))
-#define LD16(a) (*(const u16u *)(uintptr_t)(a))
-#define LD32(a) (*(const u32u *)(uintptr_t)(a))
-#define LD64(a) (*(const u64u *)(uintptr_t)(a))
-#define ST8(a, v)  (*(u8a *)(uintptr_t)(a) = (uint8_t)(v))
-#define ST16(a, v) (*(u16u *)(uintptr_t)(a) = (uint16_t)(v))
-#define ST32(a, v) (*(u32u *)(uintptr_t)(a) = (uint32_t)(v))
-#define ST64(a, v) (*(u64u *)(uintptr_t)(a) = (uint64_t)(v))
+// options.dirty_marks: RT_MARK(a, n) after a guest store of n bytes (1 to 4096) at guest address a marks its pages in
+// CradleKit's dirty table (include/platform.h plat_win_mark: the first and the last byte's page, release stores).
+// RT_DIRTY_MARKS is defined by the generated chunks that use it; a runtime may define RT_MARK itself instead.
+#if defined(RT_DIRTY_MARKS) && !defined(RT_MARK)
+#include "platform.h"
+#define RT_MARK(a, n) plat_win_mark((uint64_t)(a), (uint64_t)(n))
+#endif
+
+#define LD8(a)  (*(const u8a *)RT_HOST(a))
+#define LD16(a) (*(const u16u *)RT_HOST(a))
+#define LD32(a) (*(const u32u *)RT_HOST(a))
+#define LD64(a) (*(const u64u *)RT_HOST(a))
+#define ST8(a, v)  (*(u8a *)RT_HOST(a) = (uint8_t)(v))
+#define ST16(a, v) (*(u16u *)RT_HOST(a) = (uint16_t)(v))
+#define ST32(a, v) (*(u32u *)RT_HOST(a) = (uint32_t)(v))
+#define ST64(a, v) (*(u64u *)RT_HOST(a) = (uint64_t)(v))
 
 // ---- exclusive monitor
 // A load exclusive remembers the address, the value and the version of the address's 16-byte reservation granule
@@ -164,7 +192,7 @@ uint64_t cpu_excl_ver[EXCL_SLOTS] __attribute__((aligned(64)));
         uint64_t *slot = excl_slot(a);                                                     \
         if (!excl_take(slot, ver)) return 1;                                               \
         T expected = (T)old;                                                               \
-        int stored = __atomic_compare_exchange_n((T *)(uintptr_t)a, &expected, (T)v, 0,    \
+        int stored = __atomic_compare_exchange_n((T *)RT_HOST(a), &expected, (T)v, 0,    \
                                                  __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);      \
         excl_give(slot, ver, stored);                                                      \
         return !stored;                                                                    \
@@ -176,7 +204,7 @@ uint64_t cpu_excl_ver[EXCL_SLOTS] __attribute__((aligned(64)));
     EXCL_STORE(N, T)                                                                       \
     static inline uint64_t ldx##N(Cpu *c, uint64_t a) {                                    \
         c->excl_ver = excl_load_ver(a);                                                    \
-        T v = __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_ACQUIRE);                        \
+        T v = __atomic_load_n((T *)RT_HOST(a), __ATOMIC_ACQUIRE);                        \
         c->excl_addr = a;                                                                  \
         c->excl_val = v;                                                                   \
         return v;                                                                          \
@@ -187,10 +215,10 @@ uint64_t cpu_excl_ver[EXCL_SLOTS] __attribute__((aligned(64)));
         return excl_store##N(a, c->excl_ver, c->excl_val, v);                              \
     }                                                                                      \
     static inline uint64_t lda##N(uint64_t a) {                                            \
-        return __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_ACQUIRE);                       \
+        return __atomic_load_n((T *)RT_HOST(a), __ATOMIC_ACQUIRE);                       \
     }                                                                                      \
     static inline void stl##N(uint64_t a, uint64_t v) {                                    \
-        __atomic_store_n((T *)(uintptr_t)a, (T)v, __ATOMIC_RELEASE);                       \
+        __atomic_store_n((T *)RT_HOST(a), (T)v, __ATOMIC_RELEASE);                       \
     }
 EXCL(8, uint8_t)
 EXCL(16, uint16_t)
@@ -206,7 +234,7 @@ __attribute__((noinline)) uint32_t excl_store128(uint64_t a, uint64_t ver, uint6
     if (!excl_take(slot, ver)) return 1;
     __uint128_t expected = ((__uint128_t)old_hi << 64) | old_lo;
     __uint128_t v = ((__uint128_t)hi << 64) | lo;
-    int stored = __atomic_compare_exchange_n((__uint128_t *)(uintptr_t)a, &expected, v, 0, __ATOMIC_SEQ_CST,
+    int stored = __atomic_compare_exchange_n((__uint128_t *)RT_HOST(a), &expected, v, 0, __ATOMIC_SEQ_CST,
                                              __ATOMIC_SEQ_CST);
     excl_give(slot, ver, stored);
     return !stored;
@@ -216,7 +244,7 @@ uint32_t excl_store128(uint64_t a, uint64_t ver, uint64_t old_lo, uint64_t old_h
 #endif
 static inline __uint128_t ldxp128(Cpu *c, uint64_t a) {
     c->excl_ver = excl_load_ver(a);
-    __uint128_t v = __atomic_load_n((__uint128_t *)(uintptr_t)a, __ATOMIC_ACQUIRE);
+    __uint128_t v = __atomic_load_n((__uint128_t *)RT_HOST(a), __ATOMIC_ACQUIRE);
     c->excl_addr = a;
     c->excl_val = (uint64_t)v;
     c->excl_val_hi = (uint64_t)(v >> 64);
@@ -231,7 +259,7 @@ static inline uint32_t stxp128(Cpu *c, uint64_t a, uint64_t lo, uint64_t hi) {
         // change and change back (ABA) between the load and the store exclusive goes unseen.
 #define EXCL(N, T)                                                                         \
     static inline uint64_t ldx##N(Cpu *c, uint64_t a) {                                    \
-        T v = __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_ACQUIRE);                        \
+        T v = __atomic_load_n((T *)RT_HOST(a), __ATOMIC_ACQUIRE);                        \
         c->excl_addr = a;                                                                  \
         c->excl_val = v;                                                                   \
         return v;                                                                          \
@@ -240,21 +268,21 @@ static inline uint32_t stxp128(Cpu *c, uint64_t a, uint64_t lo, uint64_t hi) {
         if (c->excl_addr != a) return 1;                                                   \
         c->excl_addr = ~0ull;                                                              \
         T expected = (T)c->excl_val;                                                       \
-        return !__atomic_compare_exchange_n((T *)(uintptr_t)a, &expected, (T)v, 0,         \
+        return !__atomic_compare_exchange_n((T *)RT_HOST(a), &expected, (T)v, 0,         \
                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);           \
     }                                                                                      \
     static inline uint64_t lda##N(uint64_t a) {                                            \
-        return __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_ACQUIRE);                       \
+        return __atomic_load_n((T *)RT_HOST(a), __ATOMIC_ACQUIRE);                       \
     }                                                                                      \
     static inline void stl##N(uint64_t a, uint64_t v) {                                    \
-        __atomic_store_n((T *)(uintptr_t)a, (T)v, __ATOMIC_RELEASE);                       \
+        __atomic_store_n((T *)RT_HOST(a), (T)v, __ATOMIC_RELEASE);                       \
     }
 EXCL(8, uint8_t)
 EXCL(16, uint16_t)
 EXCL(32, uint32_t)
 EXCL(64, uint64_t)
 static inline __uint128_t ldxp128(Cpu *c, uint64_t a) {
-    __uint128_t v = __atomic_load_n((__uint128_t *)(uintptr_t)a, __ATOMIC_ACQUIRE);
+    __uint128_t v = __atomic_load_n((__uint128_t *)RT_HOST(a), __ATOMIC_ACQUIRE);
     c->excl_addr = a;
     c->excl_val = (uint64_t)v;
     c->excl_val_hi = (uint64_t)(v >> 64);
@@ -265,7 +293,7 @@ static inline uint32_t stxp128(Cpu *c, uint64_t a, uint64_t lo, uint64_t hi) {
     c->excl_addr = ~0ull;
     __uint128_t expected = ((__uint128_t)c->excl_val_hi << 64) | c->excl_val;
     __uint128_t v = ((__uint128_t)hi << 64) | lo;
-    return !__atomic_compare_exchange_n((__uint128_t *)(uintptr_t)a, &expected, v, 0, __ATOMIC_SEQ_CST,
+    return !__atomic_compare_exchange_n((__uint128_t *)RT_HOST(a), &expected, v, 0, __ATOMIC_SEQ_CST,
                                         __ATOMIC_SEQ_CST);
 }
 #endif   // RT_EXCL_CAS
@@ -274,26 +302,26 @@ static inline uint32_t stxp128(Cpu *c, uint64_t a, uint64_t lo, uint64_t hi) {
 // Add, clear, xor, set and swap map to __atomic builtins in the lifter; min/max need a CAS loop. Return the old value.
 #define ATOMIC_MINMAX(N, T, S)                                                             \
     static inline T atomic_smax##N(uint64_t a, T v) {                                      \
-        T o = __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_RELAXED);                        \
-        while (!__atomic_compare_exchange_n((T *)(uintptr_t)a, &o, (S)o > (S)v ? o : v, 1, \
+        T o = __atomic_load_n((T *)RT_HOST(a), __ATOMIC_RELAXED);                        \
+        while (!__atomic_compare_exchange_n((T *)RT_HOST(a), &o, (S)o > (S)v ? o : v, 1, \
                                             __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {}        \
         return o;                                                                          \
     }                                                                                      \
     static inline T atomic_smin##N(uint64_t a, T v) {                                      \
-        T o = __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_RELAXED);                        \
-        while (!__atomic_compare_exchange_n((T *)(uintptr_t)a, &o, (S)o < (S)v ? o : v, 1, \
+        T o = __atomic_load_n((T *)RT_HOST(a), __ATOMIC_RELAXED);                        \
+        while (!__atomic_compare_exchange_n((T *)RT_HOST(a), &o, (S)o < (S)v ? o : v, 1, \
                                             __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {}        \
         return o;                                                                          \
     }                                                                                      \
     static inline T atomic_umax##N(uint64_t a, T v) {                                      \
-        T o = __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_RELAXED);                        \
-        while (!__atomic_compare_exchange_n((T *)(uintptr_t)a, &o, o > v ? o : v, 1,       \
+        T o = __atomic_load_n((T *)RT_HOST(a), __ATOMIC_RELAXED);                        \
+        while (!__atomic_compare_exchange_n((T *)RT_HOST(a), &o, o > v ? o : v, 1,       \
                                             __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {}        \
         return o;                                                                          \
     }                                                                                      \
     static inline T atomic_umin##N(uint64_t a, T v) {                                      \
-        T o = __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_RELAXED);                        \
-        while (!__atomic_compare_exchange_n((T *)(uintptr_t)a, &o, o < v ? o : v, 1,       \
+        T o = __atomic_load_n((T *)RT_HOST(a), __ATOMIC_RELAXED);                        \
+        while (!__atomic_compare_exchange_n((T *)RT_HOST(a), &o, o < v ? o : v, 1,       \
                                             __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {}        \
         return o;                                                                          \
     }

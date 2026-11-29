@@ -36,6 +36,18 @@ class Layout(unittest.TestCase):
         got = layout.place(self.SIZES, layout.Window(base=0, module_offset=0x80000000))
         self.assertEqual(got[0][1], 0x80000000)
 
+    def test_eden_packing(self):
+        # Grapnel's Eden-hosted image (nx2/image.py): rtld first, back to back by page, rtld's argument block after it
+        sizes = dict(self.SIZES, rtld=0x5000)
+        got = layout.place(sizes, layout.Window(module_offset=0x80000000 + 0x3000, packing='eden', rtld_args=0x9000))
+        self.assertEqual(got, [('rtld', 0x80003000, 0x5000), ('main', 0x80011000, 0x2810000),
+                               ('subsdk0', 0x82821000, 0x6b000), ('sdk', 0x8288c000, 0xff0000)])
+        self.assertEqual(layout.place(sizes, layout.EDEN)[1][1], 0x80005000)
+        with self.assertRaises(ValueError):
+            layout.Window(rtld_args=0x9000)                 # only with packing "eden"
+        with self.assertRaises(ValueError):
+            layout.Window(module_offset=0x80000800, packing='eden')
+
     def test_limit_and_alignment(self):
         with self.assertRaises(ValueError):
             layout.place(self.SIZES, layout.Window(module_offset=0x7000000000, limit=0x7002000000))
@@ -80,6 +92,17 @@ class Emitted(unittest.TestCase):
         self.assertEqual(lift(self.RETAA, pac_branches='ret').kind, 'ret')
         with self.assertRaises(Exception):
             Lifter(0, 'c', Options(pac_branches='ret')).lift(self.BRAA, PC)
+
+    def test_mem_base(self):
+        # options.mem_base: the accesses the lifter spells itself go through RT_HOST; LD/ST macros add it in rt/cpu.h
+        CAS, LDADD, DCZVA = 0xC8A07C41, 0xF8200041, 0xD50B7420   # casal x0, x1, [x2]; ldadd x0, x1, [x2]; dc zva, x0
+        for w in (self.STLR, CAS, LDADD, DCZVA):
+            self.assertNotIn('RT_HOST', lift(w).code)
+            self.assertIn('RT_HOST(', lift(w, mem_base=0x100000000000).code)
+        self.assertEqual(lift(0xF9400041, mem_base=0x100000000000).code, lift(0xF9400041).code)   # ldr: LD64 macro
+        for bad in (-1, 0x1001, 1 << 64):
+            with self.assertRaises(OptionError):
+                Options(mem_base=bad)
 
     def test_pacga_fp16(self):
         self.assertIn('rt_pacga', lift(self.PACGA).code)

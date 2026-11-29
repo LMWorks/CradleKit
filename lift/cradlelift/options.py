@@ -18,9 +18,6 @@ from dataclasses import dataclass, field, fields
 
 # Grapnel's emit features (shared-platform-plan.md 3.4, 3.5, 3.10), ported in later steps. Option -> what it will do.
 NOT_YET = {
-    'loop_poll': 'a poll at every loop back-edge (Grapnel; the Eden-hosted build needs it)',
-    'mem_base': 'a constant added to every guest access (the Eden-hosted build: the emulator\'s fast-memory base)',
-    'dirty_marks': 'a software dirty mark per guest store (CradleKit plat_win_mark)',
     'fpsr': 'FPSR cumulative exception bits and QC',
     'fast_fp': 'Grapnel\'s fast FP path (MXCSR-based, x86-64 only)',
 }
@@ -99,9 +96,55 @@ class Options:
     # generator change.
     code_mods: bool = False
     # ---- Grapnel's, not implemented yet (NOT_YET) -------------------------------------------------------------------
+    # ---- Grapnel's, ported ------------------------------------------------------------------------------------------
+    # A poll at loop back-edges (Grapnel nx2/poll.py, A64_POLL): one relaxed load of the thread's flag (rt/cpu.h
+    # RT_POLL_PENDING, c->poll) and a predicted branch per pass; only when the flag is set, the registers the function
+    # keeps in locals are stored into the Cpu, rt_poll(c) is called, and they are reloaded. So the poll is a safepoint
+    # with exact guest registers: Boehm's stop of a thread (Raging Loop's GetThreadContext3), preemption where
+    # asynchronous interrupts are not available or not stable (shared-platform-plan.md 3.4), and the Eden-hosted build,
+    # whose guest threads are fibers on emulated cores (Grapnel: MKW spins on GPU fences in memory). Placed before the
+    # backward goto, after the body's stores, as Grapnel found best for keeping registers in host registers.
     loop_poll: bool = False
+    # Which back-edges get the poll:
+    # 'all'       every branch to an earlier instruction of the function (and a jump table with such a case), as
+    #             Grapnel: no loop can run for ever without polling, save one that only leaves through rt_dispatch
+    #             (an unresolved computed branch) or a call (the callee's own loops and the runtime poll there);
+    # 'call_free' loops with no call on their path (the natural loop, as loop_barrier_scope's): the cheaper set, and
+    #             enough when the runtime also polls on SVCs and dispatch; a loop that calls only loop-free functions
+    #             is then never polled;
+    # 'barrier'   only the loops loop_barrier marks (its scope's): the waits on memory, the ones that may spin on
+    #             another thread; needs loop_barrier.
+    loop_poll_scope: str = 'all'
+    # The poll's slow path stores the registers kept in locals into the Cpu before rt_poll and reloads them after
+    # (true: a safepoint, what a GC's stop needs). False is Grapnel's form for preemption alone: the call only, the Cpu
+    # not current at it (smaller code: Bananza main's sample +16.3% -> see README.md "Measurements").
+    loop_poll_sync: bool = True
+    # Host address = guest address + mem_base on every data access (rt/cpu.h RT_HOST; Grapnel's A64_PTR with
+    # A64_HOST_BASE). 0, the default, is guest addresses as host addresses and the originals' text. Grapnel's
+    # Eden-hosted DLL (shared-platform-plan.md 3.5) runs inside the emulator, whose fast-memory arena holds guest memory
+    # at a constant host address: that address is mem_base, and the image is placed as Eden loads it (profile [layout]
+    # packing = "eden", module_offset = 0x8000_0000). A constant, so it folds into each access's displacement; the
+    # generator writes it into layout.h and every chunk (RT_MEM_BASE), which a runtime built with another value stops on.
+    # Code addresses (the dispatch table, return addresses, ADR/ADRP) stay guest addresses.
     mem_base: int = 0
+    # Software dirty marks (shared-platform-plan.md 3.3: the PS5's write-tracking source, PLAT_WIN_SRC_MARKS; Grapnel's
+    # A64_MARK): every guest store also marks its first and last byte's 4 KiB page in CradleKit's dirty table
+    # (rt/cpu.h RT_MARK = platform.h plat_win_mark: two release byte stores into plat_win_dirty_table, PC-relative),
+    # after the data, so a query that clears a mark has seen the data. Plain, pair, FP/SIMD and structure stores, STLR,
+    # store exclusives (when they succeed), CAS/CASP and LSE atomics (always: a failed compare marks a page it did not
+    # change, which is only more work for the renderer), DC ZVA, and the patch table's guard stores. The lifted code
+    # then needs CradleKit's include/ (platform.h).
     dirty_marks: bool = False
+    # Stores left unmarked (Grapnel's choices, each measured there): 'none'; 'sp': stores through SP, the guest stack,
+    # which the GPU never reads (a quarter of TotK's store sites; A64_MARK_STACK); 'frame' (default): also stores
+    # through X29 in a function whose every write of X29 is the frame set-up from SP or its restore by a load
+    # (A64_MARK_FRAME; Grapnel: 88k TotK sites, 66.9 -> 67.4 fps, within noise, 2 MB less code).
+    dirty_marks_skip: str = 'frame'
+    # Marks shared by a group (Grapnel's mark_groups): in a straight run of a function (no label, call, branch or
+    # synchronising access between), two or more marked stores through one base register plus constants, spanning at
+    # most 4 KiB, keep their data stores and share one mark of the span after the last of them. The pages marked are
+    # the same. Off: a mark per store (A64_MARK_EACH).
+    dirty_marks_group: bool = True
     fpsr: bool = False
     fast_fp: bool = False
 
@@ -114,6 +157,14 @@ class Options:
             raise OptionError(f'pac_branches = {self.pac_branches!r}: all or ret')
         if not 0 <= self.reg_locals <= 32:
             raise OptionError(f'reg_locals = {self.reg_locals}: 0 to 32')
+        if not 0 <= self.mem_base < 1 << 64 or self.mem_base % 0x1000:
+            raise OptionError(f'mem_base = {self.mem_base:#x}: a 4 KiB-aligned 64-bit address')
+        if self.dirty_marks_skip not in ('none', 'sp', 'frame'):
+            raise OptionError(f"dirty_marks_skip = {self.dirty_marks_skip!r}: 'none', 'sp' or 'frame'")
+        if self.loop_poll_scope not in ('all', 'call_free', 'barrier'):
+            raise OptionError(f"loop_poll_scope = {self.loop_poll_scope!r}: 'all', 'call_free' or 'barrier'")
+        if self.loop_poll and self.loop_poll_scope == 'barrier' and not self.loop_barrier:
+            raise OptionError("loop_poll_scope = 'barrier' needs loop_barrier")
         if not self.cntfrq.strip():
             raise OptionError('cntfrq is empty')
         for name, what in NOT_YET.items():

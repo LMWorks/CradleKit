@@ -51,6 +51,12 @@ static void fnv32(uint8_t out[32], const uint8_t *a, size_t n, uint64_t seed) { 
 static void build_one(Programs *ps, Program *p) {
     uint8_t keys[CG_STAGES * CG_SHADER_KEY_SIZE];
     memset(keys, 0, sizeof keys);
+    // The pre-rasterisation stages in pipeline order: only the last writes a point size (gfx/shader/README.md, "Drivers'
+    // known defects": on MoltenVK a vertex stage writing one before a control stage that reads none breaks its inputs)
+    static const int raster_rank[CG_STAGES] = {0, -1, 3, 1, 2, -1};   // VS, FS, GS, TCS, TES, CS
+    int last_rank = -1;
+    for (int s = 0; s < CG_STAGES; s++)
+        if (p->st[s].present && raster_rank[s] > last_rank) last_rank = raster_rank[s];
     for (int s = 0; s < CG_STAGES; s++) {
         StageBin &b = p->st[s];
         if (!b.present) continue;
@@ -58,6 +64,7 @@ static void build_one(Programs *ps, Program *p) {
         CgShaderStageInfo info;
         memset(&info, 0, sizeof info);
         info.depth_minus_one_to_one = (uint8_t)!ps->depth_zero;
+        if (raster_rank[s] >= 0 && raster_rank[s] < last_rank) info.point_size = -1.0f;   // a later stage rasterises
         CgShaderStatus st = cg_shader_translate(&code, &info, nullptr, 0, &b.res);
         if (st != CG_SHADER_OK) {
             snprintf(p->why, sizeof p->why, "stage %d: %s: %s", s, cg_shader_status_name(st), cg_shader_reason(b.res));

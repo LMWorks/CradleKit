@@ -136,7 +136,8 @@ memory, where those numbers turn around.
 `cg_core_depth_mode`) and lets the back end build its object. Where the device has shader objects
 (`VK_EXT_shader_object`) with every state dynamic, that object is the whole pipeline: its key is the stages' keys and
 nothing else. A draw whose program is not ready is skipped and counted; `sync_pipelines` builds on the submitting
-thread instead (replays, shots).
+thread instead (replays, shots). A vertex stage that tessellation or geometry follows is translated without a point
+size (`CgShaderStageInfo.point_size < 0`; MoltenVK reads the control stage's inputs from the wrong place otherwise).
 
 Devices without shader objects (KosmicKrisp and MoltenVK on the Mac; Metal later) take pipelines (`pipeline.h`,
 plan 2.5 and 2.9), and so does any device with `CgCoreConfig.pipelines` (hos `CORE_PIPELINES=1`, the A/B):

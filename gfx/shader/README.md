@@ -262,6 +262,9 @@ Marked `(cradlekit)` in the files:
   translator as a parameter, an externally built CFG, raw locations, a block that sets its indirect branch variable
   itself; `environment.h`: `ConstantBuffer1Size`.
 - The IR extensions and Eden fixes above.
+- `ir_opt/geometry_emulation_pass.cpp` (new), hooked in `translate_program.cpp` after the storage buffer pass and at
+  its end; `shader_info.h`: `GS_EMULATION_BANK`, whose descriptors the global memory searches in
+  `spirv_emit_context.cpp` pass by (they have no constant buffer address).
 
 ## Differences from the runtimes' translators
 
@@ -302,7 +305,7 @@ machine (the runs shared it with builds) and vary by tens of percent between run
 | Orbitals v327680 (`iostore.py programs`) | 23,432 | 23,432 (23,430), both geometry stages | 0 (2: TXQ of the sample count; a bindless handle read from local memory) | 0 | 1.5 / 71 ms / 5.8 s (1.4 / 45 ms / 4.5 s) |
 | Raging Loop 1.0.0, NVN 1 (nxnative `shader_split.py`) | 467 (227 vertex, 225 fragment, 15 compute) | 467 (467) | 0 | 0 | 0.15 / 1.6 ms / 2.8 ms |
 
-With `cradlekit-shader 7` and `8` (2026-11-30, same inputs, `--host default`, 10 threads): every stage of the four
+With `cradlekit-shader 7`, `8` and `9` (2026-11-30, same inputs, `--host default`, 10 threads): every stage of the four
 translated (OoT 42,856, DKB 19,825, Orbitals 23,432, Raging Loop 467), spirv-val clean on all of them.
 
 **Directed roundings' cost.** The games' compiler writes FMUL.RZ by the hundred thousand (OoT 420,706 FMUL.RZ, 1,604
@@ -338,6 +341,75 @@ triangle), ALD.O in a tessellation control stage (its invocation id written and 
 evaluation stage) and a geometry stage's OUT.EMIT / .CUT expanding a point into a half-target quad (S2R of its
 invocation id, ALD of the point) exactly. 2026-11-30: every op as the model on the RTX 4060 (all 13), lavapipe and
 KosmicKrisp on the M4 (12: no fragment barycentrics; KosmicKrisp 11: no geometry stages either) and the Iris Xe (12).
+
+## Geometry emulation (hosts without geometry stages)
+
+KosmicKrisp and Metal have no geometry stages; DKB has 6, Orbitals 2, AI: The Somnium Files 3 (NVN 1).
+`CgShaderHost.no_geometry_stages` (0, the default, is a host with them) makes a geometry stage translate as a compute
+program, and `CgShaderStageInfo.geometry_emulation` asks for each part of the emulation on any host (the stage info's
+variant key includes it):
+
+| Stage translated | `geometry_emulation` | Result (reflection `stage`) |
+|---|---|---|
+| the vertex stage before the geometry stage | 1 | the vertex stage, which also stores every output word to B0 |
+| the geometry stage | 0 (on a host without them) or 1 | the compute program (`CG_SHADER_COMPUTE`) |
+| the geometry stage | 2 | the draw stage (`CG_SHADER_VERTEX`) that reads B2 |
+
+A tessellation evaluation stage before a geometry stage is refused (`CG_SHADER_UNSUPPORTED`, "geometry emulation
+after a tessellation stage"). Every geometry stage of the three games translates in both forms, and every vertex
+stage of the five inputs in the storing form, spirv-val clean (`x_shader_tool --geometry-emulation`, which reports
+them as `gs`, `gs-draw` and `vs-store`).
+
+**Why the vertex stage writes a buffer** instead of the compute program running it per primitive vertex: a translation
+stays one stage (the vertex stage's own constant buffers, textures and questions stay its own; a vertex shared by
+several primitives runs once, as on the console), and the indexed attribute reads a geometry stage makes (ALD with a
+register address) find their word at the same place. The cost is one extra vertex pass with the rasteriser off and
+the device feature `vertexPipelineStoresAndAtomics`.
+
+**The buffers** are storage buffers in each result's resources: `CG_SHADER_RES_STORAGE`, bank 254, offset 0x00 (B0),
+0x10 (B1), 0x20 (B2), 0x30 (B3), at the bindings the reflection gives. A vertex's words are 1024 bytes, word i the
+attribute at byte address 4 i (the position 0x70-0x7c, generic n at 0x80 + 16 n, the layer 0x64, the viewport 0x68, the
+point size 0x6c).
+
+| Buffer | Written by | Contents | Size |
+|---|---|---|---|
+| B0 | the storing vertex stage | vertex `gl_VertexIndex` at byte `gl_VertexIndex * 1024` (index + vertexOffset when indexed, firstVertex + i when not) | (highest `gl_VertexIndex` + 1) * 1024 |
+| B1 | the renderer | for input primitive p, its `emulation_input_vertices` vertices' `gl_VertexIndex` values at u32 `p * V + k` (the draw's topology assembled into the list: strips, fans, restarts resolved by the renderer) | `ceil(P / 32) * 32 * V * 4` (the last workgroup's spare lanes read slot 0) |
+| B2 | the compute program | the emitted primitives as a list, input primitive p's invocation i in its region of `emulation_region_vertices` vertices from vertex `(p * I + i) * R`; then a spare primitive (3 vertices) at `P * I * R` the draw leaves out | `(ceil(P / 32) * 32 * I * R + 3) * 1024` |
+| B3 | the renderer (word 4), the compute program (words 0-3) | word 4: P, the input primitive count; words 0-3: `VkDrawIndirectCommand` {P * I * R, 1, 0, 0} | 32 bytes |
+
+P input primitives, V = `emulation_input_vertices` (1 points, 2 lines, 4 lines with adjacency, 3 triangles, 6 triangles
+with adjacency, from `CgShaderStageInfo.input_topology`), I = `geometry_invocations` (the header's threads per input
+primitive), R = `emulation_region_vertices` (the header's most vertices made into a list: `(n - 2) * 3` triangles,
+`(n - 1) * 2` lines, `n` points).
+
+**What the renderer does** for a draw with an emulated geometry stage:
+1. Fill B1 and B3 word 4 (P) for the draw.
+2. Draw the storing vertex stage with the draw's own vertex and index state, the rasteriser off (no pixel stage), so
+   every vertex the draw uses is in B0.
+3. Barrier (vertex shader writes → compute shader reads), then dispatch the compute program over (`ceil(P / 32)`, I,
+   1) workgroups (`emulation_workgroup` = 32 lanes in x; lane x of workgroup (gx, i) is primitive `gx * 32 + x`).
+4. Barrier (compute shader writes → indirect command read and vertex shader reads), then draw with the draw stage and
+   the pixel stage: no vertex input, topology `emulation_topology` (0 a point list, 1 a line list, 4 a triangle list:
+   GL's numbers), `vkCmdDrawIndirect(B3, 0, 1, 16)`.
+
+The compute program fills its region with primitives outside the view volume (position (2, 2, 2, 1)) before it runs,
+so a region the stage leaves short draws nothing; it cuts each strip into its primitives in order, a triangle's
+vertices in Vulkan's strip order (v<sub>i</sub>, v<sub>i+1</sub>, v<sub>i+2</sub>, the last two swapped for an odd i),
+so the provoking vertex and the winding are the native stage's. What it emits on streams other than 0 is not drawn (as
+without transform feedback). The primitive id it reads is p, the primitive's place in B1; the invocation id i. A
+passthrough geometry stage (the header's `geometry_passthrough`) is lowered to an ordinary one first (Eden's
+`LowerGeometryPassthrough`) and emulated as one. Outputs at a computed attribute address in a geometry stage are
+refused (none of the games' stages have them).
+
+**Checked on GPUs** (`t_gpu_ampere_gfx.cpp`, every geometry op drawn natively where the device has geometry stages
+and through the emulation, forced, on every device, each against the model and the emulation's image word by word
+against the native one): `geometry_emit` (a point into a quad), `geometry_strips` (a triangle in, two strips of four
+and a strip of one, CUT after each; flat generics from the provoking vertex), `geometry_invocations` (two invocations
+of a line, each reading the input vertex its invocation id names), `geometry_primitives` (two points, the primitive
+id), `geometry_passthrough` (a passthrough stage), `geometry_layer` (two strips to the two layers of a layered target).
+2026-11-30: every op exact, native and emulated, and the emulation equal to the native image, on the RTX 4060, the Iris
+Xe and lavapipe; the emulation exact on KosmicKrisp (no geometry stages).
 
 ## Ground truth (`gfx/tests/t_gpu_ampere_orin.cpp`)
 

@@ -159,6 +159,23 @@ plan 2.5 and 2.9), and so does any device with `CgCoreConfig.pipelines` (hos `CO
 - `gfx/tests/t_core_pipe.cpp` checks the policy without a GPU: normalisation, the asynchronous and synchronous
   builds, the cache blob, the fault table.
 
+Raging Loop's route (7200 frames: title, new game, tutorial, prologue; 2026-11-30), asynchronous builds, the 17
+pictures against nxnative's reference frames within 40 frames each (mean absolute difference at 480x270, 0.01-4.7 of
+255, the largest an animated date card), on every device below:
+
+| device, path | pipelines built | slowest build (cold / warm cache) | draws skipped | GPU ms per frame (median) | frames over 25 ms |
+|---|---|---|---|---|---|
+| RTX 4060 Laptop, shader objects | - | - | 4 | 1.77 | 11, 13 (two runs) |
+| RTX 4060 Laptop, pipelines (`CORE_PIPELINES=1`) | 7 | 39.4 / 4.2 ms | 7 | 1.77 | 12, 12 |
+| M4, KosmicKrisp (pipelines) | 7 | 25.8 / 0.9 ms | 8 | 0.93 | 9, 12 |
+| M4, MoltenVK 1.4 (pipelines) | 7 | 103 ms / (its cache saves no data) | 11 | 2.10 | - |
+
+Raging Loop draws with seven pipelines, all in its first frames, so the path costs it nothing measurable; the long
+frames are the same in every run (the title's load at frame ~1300 up to 139 ms, and the scene changes). The Mac was
+shared with other builds: its times are not a measurement of the Mac. On the Mac the route runs at the 60 fps limit
+(presents 16.7 ms apart on average). The skipped draws are the first frame's, before their pipelines or programs are
+ready (the stand-in pipelines would draw them).
+
 ## The Vulkan back end
 
 Vulkan 1.3 (dynamic rendering, synchronization2, a timeline semaphore for fences) with `VK_KHR_push_descriptor`; a

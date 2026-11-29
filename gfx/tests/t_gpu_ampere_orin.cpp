@@ -188,6 +188,73 @@ struct Dev {
     uint32_t sg_min = 0, sg_max = 0;
 };
 
+// The host's cooperative matrix element order (cg_shader_mma_probe): false when its lanes do not hold the console's
+// fragment positions (HMMA then expanded per lane)
+bool measure_mma_order(Gh *g, Dev *d) {
+    std::vector<uint32_t> spv(cg_shader_mma_probe(NULL, 0));
+    if (spv.empty() || cg_shader_mma_probe(spv.data(), spv.size()) != spv.size()) return false;
+    GhBuffer buf;
+    if (!gh_buffer(g, &buf, CG_SHADER_MMA_PROBE_WORDS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) return false;
+    cg_shader_mma_probe_input((uint32_t *)buf.map);
+    VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, spv.size() * 4, spv.data()};
+    VkShaderModule mod = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
+    VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, &b};
+    VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &dsl, 0, NULL};
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rs = {
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, NULL, 32};
+    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 1, 1, &ps};
+    VkResult vr = d->vkCreateShaderModule(g->dev, &mi, NULL, &mod);
+    if (vr == VK_SUCCESS) vr = d->vkCreateDescriptorSetLayout(g->dev, &li, NULL, &dsl);
+    if (vr == VK_SUCCESS) vr = d->vkCreatePipelineLayout(g->dev, &pli, NULL, &pl);
+    ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    ci.stage.pNext = d->pin32 ? &rs : NULL;
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = mod;
+    ci.stage.pName = "main";
+    ci.layout = pl;
+    if (vr == VK_SUCCESS) vr = d->vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &ci, NULL, &pipe);
+    if (vr == VK_SUCCESS) vr = d->vkCreateDescriptorPool(g->dev, &dpi, NULL, &pool);
+    VkDescriptorSetAllocateInfo dai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, pool, 1, &dsl};
+    if (vr == VK_SUCCESS) vr = d->vkAllocateDescriptorSets(g->dev, &dai, &set);
+    bool ok = false;
+    if (vr == VK_SUCCESS) {
+        VkDescriptorBufferInfo bi = {buf.buffer, 0, CG_SHADER_MMA_PROBE_WORDS * 4};
+        VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 1,
+                                   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi, NULL};
+        d->vkUpdateDescriptorSets(g->dev, 1, &wr, 0, NULL);
+        VkCommandBuffer cmd = gh_begin(g);
+        d->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        d->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set, 0, NULL);
+        d->vkCmdDispatch(cmd, 1, 1, 1);
+        gh_buffer_barrier(g, cmd);
+        ok = gh_submit(g) && cg_shader_mma_probe_order((const uint32_t *)buf.map, &d->host);
+    }
+    printf("%s: cooperative matrix order: %s", TEST, ok ? "A" : vr == VK_SUCCESS ? "not the console's positions\n" : "probe failed\n");
+    if (ok) {
+        for (int e = 0; e < 8; e++) printf(" %u", d->host.mma_order_a[e]);
+        printf(", B");
+        for (int e = 0; e < 4; e++) printf(" %u", d->host.mma_order_b[e]);
+        printf(", C");
+        for (int e = 0; e < 4; e++) printf(" %u", d->host.mma_order_c[e]);
+        printf("\n");
+    }
+    if (pool) d->vkDestroyDescriptorPool(g->dev, pool, NULL);
+    if (pipe) d->vkDestroyPipeline(g->dev, pipe, NULL);
+    if (pl) d->vkDestroyPipelineLayout(g->dev, pl, NULL);
+    if (dsl) d->vkDestroyDescriptorSetLayout(g->dev, dsl, NULL);
+    if (mod) d->vkDestroyShaderModule(g->dev, mod, NULL);
+    gh_buffer_free(g, &buf);
+    return ok;
+}
+
 // Like gh_open, with every feature the device has enabled (16-bit and 8-bit types and storage, 64-bit, subgroups,
 // cooperative matrices, float atomics) and the host the translations are for.
 bool open_device(Gh *g, uint32_t i, Dev *d) {
@@ -286,6 +353,7 @@ bool open_device(Gh *g, uint32_t i, Dev *d) {
     h.float64 = f2.features.shaderFloat64;
     h.float32_atomic_add = af_ext && af.shaderBufferFloat32AtomicAdd;
     h.cooperative_matrix = coop_ext && coop.cooperativeMatrix;
+    if (h.cooperative_matrix && !measure_mma_order(g, d)) h.cooperative_matrix = 0;
     printf("%s: device %s (driver %u.%u, Vulkan %u.%u): subgroup %u..%u%s, f16 %d i8 %d i16 %d f64 %d coopmat %d, "
            "f32 denorm preserve %d flush %d, f16 denorm preserve %d, rte f32 %d, rtz f32 %d\n",
            TEST, g->props.deviceName, VK_VERSION_MAJOR(g->props.driverVersion), VK_VERSION_MINOR(g->props.driverVersion),

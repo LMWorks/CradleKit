@@ -143,6 +143,14 @@ typedef struct CgShaderHost {
     uint8_t nan_bits;              // isnan on the bits (AMD's older Windows compiler)
     uint8_t global_table_loop;     // storage buffer tables searched in a loop (Intel's Mesa compiler)
     uint8_t pad_[2];
+    // Where the console's HMMA.16816.F16 fragment elements are in the host's cooperative matrices (16x16 A, 16x8 B,
+    // 16x8 accumulator of f16 on the subgroup): element e of the console's fragment (two a register, low half first,
+    // PTX mma.m16n8k16's layout) is the host's element mma_order_x[e] of the same lane. Only read when
+    // mma_order_given; cg_shader_mma_probe measures it. Not given: the identity, which no measured GPU has, so a host
+    // with cooperative_matrix should give it (else HMMA's results are the elements in the wrong places)
+    uint8_t mma_order_given;
+    uint8_t mma_order_a[8], mma_order_b[4], mma_order_c[4];
+    uint8_t pad2_[3];
 } CgShaderHost;
 
 // A question the translation asks about bound state, and its answer
@@ -345,6 +353,18 @@ const CgShaderReflection *cg_shader_reflection(const CgShaderResult *r);
 uint64_t cg_shader_time_ns(const CgShaderResult *r);
 void cg_shader_free(CgShaderResult *r);
 const char *cg_shader_status_name(CgShaderStatus s);
+
+// The cooperative matrix order probe (CgShaderHost.mma_order_*): a compute stage of 32 lanes (local size 32, run
+// with exactly 32 lanes a subgroup) over one storage buffer at set 0, binding 0, of CG_SHADER_MMA_PROBE_WORDS words,
+// which cg_shader_mma_probe_input fills before the dispatch of one workgroup. cg_shader_mma_probe writes the SPIR-V
+// (VK_KHR_cooperative_matrix, the Vulkan memory model, 16-bit floats) into spirv when capacity words suffice and
+// returns its length in words. cg_shader_mma_probe_order reads the buffer after the dispatch: 1 when every lane holds
+// the positions the console's fragments do (only their order differs), host->mma_order_* then set and
+// mma_order_given 1; 0 when not, and the host's cooperative matrices cannot stand for HMMA (cooperative_matrix 0).
+#define CG_SHADER_MMA_PROBE_WORDS 512
+size_t cg_shader_mma_probe(uint32_t *spirv, size_t capacity);
+void cg_shader_mma_probe_input(uint32_t data[CG_SHADER_MMA_PROBE_WORDS]);
+int cg_shader_mma_probe_order(const uint32_t data[CG_SHADER_MMA_PROBE_WORDS], CgShaderHost *host);
 
 // The command line (gfx/tests/x_shader_tool.cpp is its executable; gfx/shader/README.md has the usage): translates
 // stages from folders and seed packs and reports each one: ok, failed with the reason, or truncated.

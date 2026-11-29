@@ -163,6 +163,9 @@ const Frozen& frozen() {
         nan_bits = host_desc.nan_bits;
         global_table_loop = host_desc.global_table_loop;
         mma_software = false;
+        for (size_t e = 0; e < 8; ++e) mma_order_a[e] = host_desc.mma_order_given ? host_desc.mma_order_a[e] : e;
+        for (size_t e = 0; e < 4; ++e) mma_order_b[e] = host_desc.mma_order_given ? host_desc.mma_order_b[e] : e;
+        for (size_t e = 0; e < 4; ++e) mma_order_c[e] = host_desc.mma_order_given ? host_desc.mma_order_c[e] : e;
         // (the stamp: the translator, the host, and every switch of the RX_VK_* / EDEN_NX2_* families the translator reads
         // in this process, as Grapnel's translator_stamp walks them)
         Sha256 s;

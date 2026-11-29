@@ -58,6 +58,19 @@ void hos_io_hooks(void) {
     plat_once(&once, hooks_once, NULL);
 }
 
+uint64_t frame_step_ticks(void);   // nvn/present.c
+int64_t frame_step_world_us(void);
+
+// The scripted input's clocks: game time since the first present (present.c), 60 Hz ticks and microseconds
+static uint64_t script_ticks(void *user) {
+    (void)user;
+    return frame_step_ticks();
+}
+static int64_t script_world_us(void *user) {
+    (void)user;
+    return frame_step_world_us();
+}
+
 static void start_once(void *arg) {
     (void)arg;
     hos_io_hooks();
@@ -65,6 +78,7 @@ static void start_once(void *arg) {
     cfg.max_players = 1;
     cfg.player1_hot_swap = 1;
     cfg.script_path = cfg_get("INPUT_SCRIPT");
+    cfg.clock_ticks = script_ticks, cfg.clock_world_us = script_world_us;   // game time: scripts replay the same
     int real = cio_input_start(&cfg);
     CioInputOptions o;
     cio_input_options_default(&o);

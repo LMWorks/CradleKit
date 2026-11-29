@@ -68,6 +68,7 @@ void *SDL_ResumeAudioStreamDevice(void) { return NULL; }
 void *SDL_RumbleGamepad(void) { return NULL; }
 void *SDL_RumbleGamepadTriggers(void) { return NULL; }
 void *SDL_SendGamepadEffect(void) { return NULL; }
+void *SDL_SetClipboardText(void) { return NULL; }
 void *SDL_SetEventEnabled(void) { return NULL; }
 void *SDL_SetGamepadSensorEnabled(void) { return NULL; }
 void *SDL_SetHint(void) { return NULL; }

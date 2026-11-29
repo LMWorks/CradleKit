@@ -234,6 +234,10 @@ void handle(const SDL_Event *e) {
     event_hook(e);
 }
 
+
+// SDL's clipboard as the OS layer's (plat_clipboard_hook): text in UTF-8, 1 on success.
+static int sdl_clipboard_set(const char *utf8) { return SDL_SetClipboardText(utf8) ? 1 : 0; }
+
 void video_init(void) {
     g_window_tid = plat_thread_id();
     if (cfg().headless) {   // no video: the other threads only need the ready signal
@@ -253,6 +257,9 @@ void video_init(void) {
     SDL_SetHint(SDL_HINT_WINDOWS_ENABLE_MENU_MNEMONICS, "0");
 #endif
     g_video_ok = SDL_InitSubSystem(SDL_INIT_VIDEO);
+    // The OS layer's clipboard (plat_clipboard_set: the menus' "copy") goes to SDL's from here on, so no runtime has
+    // to register it; Windows has a native default before that (CradleKit src/win32/win32_sys.c).
+    if (g_video_ok) plat_clipboard_hook(sdl_clipboard_set);
     if (!g_video_ok) cio::log("window: SDL video init failed (%s)", SDL_GetError());
     // SDL's Vulkan queries need its Vulkan loader, which a window would load at creation: the instance and the device
     // are made before the window.

@@ -266,6 +266,7 @@ void narrow_barriers(int no_narrow) {
 
 // ASTC: the device's own when it has it, else decoded to RGBA8 on upload (gfx/post's transcoder). An 8x8 4x4-block
 // texture of void-extent blocks (one colour each) is copied into an RGBA8 image and read back.
+static int astc_native;   // the device samples ASTC: nothing is transcoded (astc_bc does not apply)
 void astc() {
     memset(mem, 0, MEM_BYTES);
     dirty = 1;
@@ -292,6 +293,7 @@ void astc() {
     submit(c);
     CgCoreFrameStats last;
     cg_core_stats(c, &last, nullptr);
+    astc_native = !last.astc_uploads;
     printf("t_core_vk: ASTC %s\n", last.astc_uploads ? "decoded by the transcoder" : "native");
     static uint8_t px[64 * 64 * 4];
     CgImage i = image();
@@ -382,8 +384,7 @@ int main(void) {
     {   // a fresh cache folder per run
         char dir[256];
         snprintf(dir, sizeof dir, "%s/t_core_vk_cache_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
-        astc_bc(0, dir);
-        astc_bc(1, dir);
+        if (!astc_native) astc_bc(0, dir), astc_bc(1, dir);
     }
     return T_DONE();
 }

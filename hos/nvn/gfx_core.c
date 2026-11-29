@@ -21,6 +21,7 @@
 
 #include "cfg.h"
 #include "cradlegfx/core.h"
+#include "cradleio/cio_window.h"
 #include "cradlegfx/shader.h"
 #include "platform.h"
 #include "gfx.h"
@@ -58,7 +59,13 @@ static CgCore *core_get(void) {
         CgCoreConfig cc = {0};
         cc.device = device_none ? CG_DEVICE_NONE : CG_DEVICE_VULKAN;
         cc.depth_mode_zero = !nvn_depth_minus_w();
-        cc.window = 1;
+        // a window (CORE_WINDOW=0: offscreen). macOS: offscreen until the boot runs the game off the main thread, as AppKit
+        // wants the window's events on the main thread (cio_window_main_thread); the shots still see every frame
+#ifdef __APPLE__
+        cc.window = cfg_get("CORE_WINDOW") && !strcmp(cfg_get("CORE_WINDOW"), "1");
+#else
+        cc.window = !setting_off("CORE_WINDOW");
+#endif
         cc.sync_pipelines = sync && !strcmp(sync, "1");
         cc.no_target_merge = setting_off("CORE_TARGET_MERGE");
         cc.no_hoist = setting_off("CORE_HOIST");
@@ -914,3 +921,6 @@ __attribute__((constructor)) static void core_install(void) { gfx_vulkan_backend
 // The graphics core once it is made (NULL before the first frame, after the exit): for io/media, which decodes video on
 // the core's device (services/ov_movie.c)
 CgCore *gfx_core_current(void) { return __atomic_load_n(&core, __ATOMIC_ACQUIRE); }
+
+// The replay's main thread on macOS (cap_hos.c): the window's events, for good
+void gfx_window_main_thread(void) { cio_window_main_thread(); }

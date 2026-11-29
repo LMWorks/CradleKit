@@ -49,36 +49,67 @@ configuration of a track.
 
 ## Back ends
 
-Hardware first where the frame can stay on the GPU, software only where the hardware lacks the codec. libavcodec's
-hwaccel framework is the glue on the desktops: it parses the bitstream, keeps the DPB and drives Vulkan Video, D3D11VA,
-VA-API or VideoToolbox; this component picks the device, checks the codec against what the device reports
-(`VkQueueFamilyVideoPropertiesKHR`, the DXVA decoder profiles, `VTIsHardwareDecodeSupported`) and turns `AVFrame`s
-into `CioMediaFrame`s. A profile the hardware refuses after open (seen only when the SPS arrives) falls back to
-software inside libavcodec, and the frames say so (`CioMediaFrame.backend`).
+Hardware first where the frame can stay on the GPU, software only where the hardware lacks the codec.
+
+- **FFmpeg's hwaccels** (`media_ffmpeg.cpp`): libavcodec parses the bitstream, keeps the DPB and drives Vulkan Video,
+  D3D11VA, VA-API or VideoToolbox; this component picks the device, checks the codec against what the device reports
+  (`VkQueueFamilyVideoPropertiesKHR`, the DXVA decoder profiles, `VTIsHardwareDecodeSupported`) and turns `AVFrame`s
+  into `CioMediaFrame`s. A profile the hardware refuses after open (seen only when the SPS arrives) falls back to
+  software inside libavcodec, and the frames say so (`CioMediaFrame.backend`).
+- **VideoToolbox directly** (`CIO_MB_VIDEOTOOLBOX_DIRECT`, `darwin/media_vt.cpp`), no FFmpeg in the decode path: a
+  `VTDecompressionSession` per stream from the parameter sets (H.264, HEVC; in band or in the configuration; a change
+  makes a new session) or the av1C record (the MP4's, or one made from the first sequence header OBU), hardware only,
+  asynchronous; samples are the access units with 4-byte lengths. VideoToolbox hands pictures out in decode order even
+  with temporal processing, so they are put back in display order by the stream's reorder bound (H.264's
+  `max_num_reorder_frames`, else its level's DPB size; HEVC's `sps_max_num_reorder_pics`; AV1 none). Frames are NV12
+  `CVPixelBuffer`s backed by IOSurfaces and Metal-compatible; CPU planes lock the buffer (no copy on Apple silicon).
+  `CIO_MEDIA_REALTIME` sets the session's RealTime property, `CIO_MEDIA_SYNCHRONOUS` turns asynchronous decompression
+  off; neither changed the numbers below.
+- **Media Foundation** (`CIO_MB_MEDIA_FOUNDATION`, `win32/media_mf.cpp`), no FFmpeg in the decode path: the system's
+  synchronous decoder MFTs (Microsoft's H.264 decoder, the HEVC, VP9 and AV1 video extensions from the Store where
+  installed: all four are on rea-msi) with a DXGI device manager on a D3D11 video device of this component's (the
+  renderer's adapter by LUID when it gave a VkDevice), so they decode with DXVA and hand out NV12 / P010 texture array
+  slices. It always runs in `MF_LOW_LATENCY` mode (display order kept: checked; see the measurements). CPU planes go
+  through `IMF2DBuffer2::Lock2DSize`.
+- **D3D11 frames into Vulkan** (`win32/d3d11_vk.cpp`): when the renderer gave its VkDevice and asks for GPU frames, a
+  D3D11 frame (Media Foundation's, FFmpeg's D3D11VA) is handed out as Vulkan images on that device: a GPU copy of the
+  slice and a small compute shader (compiled at first use with d3dcompiler_47) split it into two shareable textures,
+  R8 luma and R8G8 chroma, each imported once (`VK_KHR_external_memory_win32`, D3D11_TEXTURE NT handles, dedicated
+  allocations) from a ring of 8, and a shared `ID3D11Fence` per slot imported as a timeline semaphore
+  (`VK_KHR_external_semaphore_win32`) orders it all: the frame's `wait_value` is signalled by D3D11 after the split,
+  the consumer signals `wait_value + 1`, and D3D11 waits for that on the GPU before reusing the slot. The frame then
+  has `image` (luma) and `image_uv` (chroma), `queue_family` = `VK_QUEUE_FAMILY_EXTERNAL` (acquire from there). The
+  planes are separate because importing the NV12 texture as one G8_B8R8_2PLANE_420 image read its luma right but its
+  chroma from the wrong place on the RTX 4060, and the next submission lost the device. No CPU round trip. The VkDevice
+  needs the two extensions; without them the frames stay D3D11.
+- **libvpx** (`CIO_MB_LIBVPX`, `media_vpx.cpp`): VP9 in software as DKB Recomp and Orbitals run it (four threads, row
+  multithreading), built when the game's list has vp9; its frame buffers come from the stream's pool, so pictures are
+  handed out without a copy.
+- **The PS5's decoders** (`ps5/media_ps5.cpp`), below.
 
 | Platform | Default video order | AAC | Frames | State |
 |---|---|---|---|---|
-| Windows | Vulkan Video, D3D11VA, software | software | `VkImage` on the renderer's device | Built (mingw cross, FFmpeg DLLs); all tests pass on rea-msi (RTX 4060 Laptop, Iris Xe) |
-| Linux | Vulkan Video, VA-API, software | software | `VkImage` | Built (cross, Vulkan; VA-API only when the sysroot has libva, which the Mac's has not); not run |
-| macOS | VideoToolbox, software | software | `CVPixelBuffer` | Built; all tests pass on the M4 Mac |
-| PS5 | the console's decoder (AVC, HEVC, VP9), software (AV1 is software only) | the console's decoder, software | direct memory, CPU + GPU | Compiled and linked against the stub SDK; NOT RUN ON A CONSOLE |
+| Windows | Vulkan Video, Media Foundation, D3D11VA, (VP9: libvpx), software; VP9 without Vulkan Video | software | `VkImage`s on the renderer's device | Built (mingw cross, FFmpeg DLLs); all tests pass on rea-msi (RTX 4060 Laptop, Iris Xe) |
+| Linux | Vulkan Video, VA-API, (VP9: libvpx), software | software | `VkImage` | Built (cross, Vulkan; VA-API only when the sysroot has libva, which the Mac's has not); not run |
+| macOS | VideoToolbox direct, FFmpeg's VideoToolbox, (VP9: libvpx), software | software | `CVPixelBuffer` | Built; all tests pass on the M4 Mac |
+| PS5 | the console's decoder (AVC, HEVC, VP9), (VP9: libvpx), software (AV1 is software only) | the console's decoder, software | direct memory, CPU + GPU | Compiled and linked against the stub SDK; NOT RUN ON A CONSOLE |
 
-`cio_media_default_order` gives the table's order; `cio_media_configure` reorders or restricts it per codec at run time
-(`{CIO_MB_SOFTWARE}` forces software for that codec), a stream's `order` overrides both. Back ends whose FFmpeg hwaccel
-is not in the build answer `NO_BACKEND` and the next one is tried. Media Foundation is a reserved id for a later system
-back end (as are direct VideoToolbox / Metal paths); none is built now. A hardware back end with no device given makes
-its own on the adapter `CioMediaConfig.device_hint[backend]` names (libavutil's device string), else the system's first
-one, which on a laptop is often the integrated GPU (on rea-msi Intel's Vulkan driver crashed once in a flush on its own
-device; the renderer's device is the path that matters).
+`cio_media_default_order` gives the table's order (chosen by the measurements below); `cio_media_configure` reorders or
+restricts it per codec at run time (`{CIO_MB_SOFTWARE}` forces libavcodec's software decoder, `{CIO_MB_LIBVPX}` libvpx
+for VP9), a stream's `order` overrides both. Back ends not in the build (an FFmpeg hwaccel, a codec outside the game's
+list, libvpx without vp9) answer `NO_BACKEND` and the next one is tried. A hardware back end with no device given makes
+its own on the adapter `CioMediaConfig.device_hint[backend]` names (libavutil's device string; for Media Foundation a
+DXGI adapter index), else the system's first one, which on a laptop is often the integrated GPU (on rea-msi Intel's
+Vulkan driver crashed once in a flush on its own device; the renderer's device is the path that matters).
 
 What the RTX 4060 Laptop (driver 32.0.15.7270) decodes in hardware, each path checked picture for picture against the
 software references: Vulkan Video H.264, HEVC, AV1 (the driver exposes no `VK_KHR_video_decode_vp9` operation); D3D11VA
-H.264, HEVC, VP9, AV1. The Iris Xe decodes all four through D3D11VA as well. VideoToolbox on the M4 Mac: H.264, HEVC,
-AV1; no VP9.
+H.264, HEVC, VP9, AV1; Media Foundation (DXVA) H.264, HEVC, VP9, AV1, also imported into Vulkan. The Iris Xe decodes all
+four through D3D11VA and Media Foundation as well. VideoToolbox on the M4 Mac (both ways): H.264, HEVC, AV1; no VP9.
 
-DKB and Orbitals decode VP9 with libvpx today and Grapnel AV1 with dav1d (Media Foundation as fallback on Windows);
-libvpx stays their known-good reference. Moving DKB / Orbitals to this component's VP9 (FFmpeg's decoder, or D3D11VA)
-needs a picture and speed comparison on their own movies first.
+DKB and Orbitals decode VP9 with libvpx and Grapnel AV1 with dav1d (Media Foundation as fallback on Windows). libvpx is
+now this component's VP9 software default (bit-exact with libavcodec's VP9 on the test clips); moving DKB / Orbitals to
+a hardware VP9 path (D3D11VA, the PS5's) still needs a picture and speed comparison on their own movies first.
 
 ### PS5
 
@@ -130,10 +161,11 @@ Each game builds only the codecs and containers it uses: smaller binaries and fe
    in; opening a codec outside the list returns `CIO_MEDIA_ERR_NOT_BUILT`, a container outside it fails to open;
    `cio_media_configure` restricts or reorders back ends per codec.
 
-Measured on the Mac (t_io_media with `-g`): the full build's test is 6.4 MB, the `h264,aac,mp4` build's 3.3 MB;
-libavcodec.a 16.1 MB against 9.1 MB.
+Measured on the Mac (t_io_media with `-g`): the full build's test is 6.7 MB, the `h264,aac,mp4` build's 3.4 MB;
+libavcodec.a 16.1 MB against 9.1 MB. The system back ends (VideoToolbox direct, Media Foundation, the PS5's) follow the
+same list: they are built for the listed video codecs only.
 
-## FFmpeg and dav1d
+## FFmpeg, dav1d and libvpx
 
 FFmpeg 9.0.2 and dav1d 1.5.1 (pinned by hash in `deps/build_ffmpeg.sh`), built on the Mac into a folder outside the
 repository (`$CRADLEKIT_DEPS`, default `/Volumes/Working/Git/nx/cradlekit-deps`), never committed. FFmpeg is configured
@@ -157,6 +189,14 @@ linux: --target-os=linux --enable-vulkan --enable-hwaccel=<codec>_vulkan (and --
 ps5:   --target-os=freebsd with the console's compiler, no hardware API
 ```
 
+libvpx 1.15.2 (the tag's `git archive`, pinned by hash; only with vp9 in the list), static on every target, into the
+same prefix: `configure --target=<arm64-darwin23-gcc | x86_64-win64-gcc | x86_64-linux-gcc> --disable-vp8
+--disable-vp9-encoder --enable-vp9-decoder --disable-examples --disable-tools --disable-docs --disable-unit-tests
+--enable-static --disable-shared --enable-pic --enable-multithread --disable-webm-io --disable-libyuv` (x86: `--as=nasm`;
+PS5 also `--disable-runtime-cpu-detect --disable-avx512`, as DKB Recomp builds it; Windows with Homebrew clang and the
+MinGW-w64 sysroot). libvpx.a: 0.5 MB (darwin), 1.0 MB (linux). BSD-3-Clause with the WebM patent grant
+(`LIBVPX-LICENSE.txt`, `LIBVPX-PATENTS.txt` in the prefix).
+
 | Build | Sizes |
 |---|---|
 | darwin superset | libavcodec.a 16.1 MB, libavformat.a 3.5 MB, libavutil.a 2.9 MB, libdav1d.a 1.0 MB |
@@ -179,45 +219,81 @@ for themselves.
 | Test | Checks |
 |---|---|
 | `t_io_media` | the lists; NOT_BUILT for codecs and containers outside them; every built codec in software against the references (count, size, every picture's bytes, times; IVF against the same); AAC (rate, channels, length, the two tones by Goertzel, A/V start within 50 ms; MP4 and ADTS); the Annex B / csd-0 / csd-1 form; raw Annex B; seek and flush (the picture at 1 s equals the reference); NV12 output; a per-codec policy; every hardware back end with CPU copies and with GPU frames (all mapped), against the same references |
-| `t_io_media_vk` | Vulkan Video on a device the test makes as a renderer would: frames are VkImages, a graphics-queue copy ordered by their semaphores reads them, every picture equals the reference; the decoder takes the renderer's queue lock |
-| `b_io_media` | the benchmark below (not run by `--run`) |
+| `t_io_media_vk` | On a device the test makes as a renderer would (with the Win32 external memory and semaphore extensions): Vulkan Video's frames, and D3D11VA's and Media Foundation's imported into it, read by a graphics-queue copy ordered by their semaphores (acquired from `VK_QUEUE_FAMILY_EXTERNAL` when imported); every picture equals the reference; the decoder takes the renderer's queue lock |
+| `b_io_media` | the benchmark below (not run by `--run`; `CIO_MEDIA_BENCH_REPS` runs per configuration, default 3) |
 
-Results (2026-11-29): darwin, full build 125 checks, `h264,aac,mp4` build 59 checks, all passing (VideoToolbox H.264,
-HEVC, AV1 bit-exact); win32 on rea-msi 177 checks with the NVIDIA adapters (Vulkan H.264 / HEVC / AV1 and D3D11VA all
-four bit-exact) and `t_io_media_vk` 20 checks; ps5 compiled and a trial link against the stub SDK has no unresolved
-media or FFmpeg symbol.
+Results (2026-11-29): darwin, full build 219 checks (VideoToolbox both ways H.264, HEVC, AV1 bit-exact, also from IVF
+with a made-up av1C; libvpx bit-exact; the real-time hint keeps display order), `h264,aac,mp4` build 78 checks; win32
+on rea-msi 306 checks with the NVIDIA adapters (Vulkan Video H.264 / HEVC / AV1, D3D11VA, Media Foundation and libvpx,
+all bit-exact) and `t_io_media_vk` 68 checks (Vulkan Video's own images, and D3D11VA's and Media Foundation's frames
+imported into the device, all four codecs, read back by a graphics-queue copy and bit-exact); linux built and linked;
+ps5 compiled and a trial link against the stub SDK has no unresolved media, FFmpeg or libvpx symbol.
 
 ## Measurements
 
-rea-msi (i9-13900H, RTX 4060 Laptop, driver 32.0.15.7270), `b_io_media`, 1080p30 clips at 8 Mbit/s, 300 pictures,
-packets from memory, the mean of two runs. gpu: the frame as the back end gives it (Vulkan: waited for on its
-semaphore; D3D11VA: at receive, the GPU's completion not waited for); cpu: CPU planes. Latency: from sending a picture's
-packet to its frame being ready (B-frame reordering included). CPU: the process's time per picture (software uses
-every core).
+`b_io_media` (2026-11-29), 1080p30 clips at 8 Mbit/s (`make_clips.py --bench`), 300 pictures, packets from memory,
+each configuration run 3 (Mac) or 5 (Windows) times with a fresh stream and the run with the median time reported.
+Modes: **gpu** the back end's own frame (Vulkan Video and imported frames: waited for on their semaphore, so "ready"
+means decoded on the GPU; D3D11 textures and `CVPixelBuffer`s: at receive); **vk** a VkImage on the renderer's device
+(D3D11 frames imported, the copy and split included and waited for); **cpu** CPU planes. Latency: from sending a
+picture's packet to its frame being ready, B-frame reordering included. CPU: the process's time per picture
+(libavcodec's software decoders use every core, libvpx 4 threads). Power was not measured (`powermetrics` needs root).
+
+**M4 Mac** (macOS 26, idle):
 
 | Codec | Back end | Pictures/s | CPU ms/picture | Latency avg / p95 ms |
 |---|---|---|---|---|
-| H.264 | software | 1450 | 7.1 | 11.6 / 16.0 |
-| H.264 | Vulkan, gpu | 727 | 0.19 | 4.1 / 7.1 |
-| H.264 | Vulkan, cpu copy | 467 | 1.2 | 6.2 / 10.8 |
-| H.264 | D3D11VA, gpu | 827 | 0.29 | 3.4 / 15.5 |
-| H.264 | D3D11VA, cpu copy | 375 | 3.2 | 7.8 / 13.2 |
-| HEVC | software | 532 | 9.9 | 32.1 / 48.2 |
-| HEVC | Vulkan, gpu | 1216 | 0.31 | 2.4 / 5.5 |
-| HEVC | D3D11VA, gpu | 1386 | 0.19 | 2.0 / 12.3 |
-| VP9 | software | 758 | 5.8 | 19.1 / 24.0 |
-| VP9 | D3D11VA, gpu | 1124 | 0.11 | 0.9 / 9.7 |
-| VP9 | D3D11VA, cpu copy | 400 | 2.8 | 2.3 / 3.1 |
-| AV1 | software (dav1d) | 367 | 8.6 | 11.3 / 28.8 |
-| AV1 | Vulkan, gpu | 1253 | 0.29 | 2.7 / 7.7 |
-| AV1 | D3D11VA, gpu | 1405 | 0.05 | 2.1 / 14.2 |
+| H.264 | VideoToolbox direct | 2465 | 0.17 | 2.7 / 3.7 |
+| H.264 | FFmpeg's VideoToolbox | 263 | 0.52 | 11.3 / 27.7 |
+| H.264 | software (libavcodec) | 1739 | 4.17 | 7.4 / 12.1 |
+| HEVC | VideoToolbox direct | 2846 | 0.12 | 2.4 / 3.8 |
+| HEVC | FFmpeg's VideoToolbox | 357 | 0.48 | 8.3 / 23.7 |
+| HEVC | software | 581 | 7.40 | 21.9 / 32.9 |
+| AV1 | VideoToolbox direct | 2434 | 0.12 | 1.6 / 2.9 |
+| AV1 | FFmpeg's VideoToolbox | 461 | 0.35 | 7.3 / 21.0 |
+| AV1 | software (dav1d) | 419 | 5.22 | 8.5 / 20.7 |
+| VP9 | libvpx | 389 to 579 | 3.3 to 5.0 | 1.7 / 5.1 to 2.6 / 6.6 |
+| VP9 | software (libavcodec) | 757 | 4.80 | 13.6 / 18.3 |
 
-Every hardware path is far above a movie's 30 or 60 pictures a second at a fraction of software's CPU time. The
-platform default stays Vulkan Video first: its frames are VkImages on the renderer's device (sampled directly), while a
-D3D11VA texture reaches a Vulkan renderer only through a shared-handle import or a copy down (2.3 to 2.8 ms and 2.7 to
-3.3 ms of CPU per picture, against 1.1 to 1.8 ms of CPU for Vulkan's own copy). D3D11VA is second (VP9 on this driver),
-software last. Vulkan's H.264 rate is lower than its HEVC / AV1 rate on this driver (one stream, waited picture by
-picture); at 30 pictures a second that is still about 4 % of the time.
+VideoToolbox direct is 6 to 9 times FFmpeg's hwaccel (which decodes synchronously, one picture per call) at a third of
+its CPU time and a quarter of its latency; its CPU planes cost nothing extra (the IOSurface is locked, not copied).
+`CIO_MEDIA_REALTIME` changed nothing measurable; synchronous decompression (`CIO_MEDIA_SYNCHRONOUS`) halves to quarters
+the rate (514 / 1266 / 1118 pictures/s). Default: VideoToolbox direct, FFmpeg's VideoToolbox, software.
+
+**rea-msi** (i9-13900H, RTX 4060 Laptop, driver 32.0.15.7270; Windows 11). The machine is shared: other processes held
+it at 30 to 75 % CPU during the runs, and the same configuration varied by up to 3x between runs, so rates are
+indicative; the CPU cost per picture and the order between back ends held across runs. A Vulkan renderer's view (the
+frame in its VkDevice):
+
+| Codec | Back end, into Vulkan | Pictures/s | CPU ms/picture | Latency avg / p95 ms |
+|---|---|---|---|---|
+| H.264 | Vulkan Video | 581 (714 to 719 in quieter runs) | 0.36 | 5.1 / 9.8 |
+| H.264 | Media Foundation, imported | 543 | 0.94 | 5.4 / 9.0 |
+| H.264 | D3D11VA, imported | 178 (618 in a quieter run) | 0.89 | 16.6 / 28.1 |
+| HEVC | Vulkan Video | 415 (1326 quieter) | 0.36 | 6.8 / 16.2 |
+| HEVC | Media Foundation, imported | 623 to 851 | 0.94 to 1.30 | 3.4 / 8.7 |
+| HEVC | D3D11VA, imported | 348 (991 quieter) | 1.25 | 8.4 / 19.6 |
+| VP9 | Media Foundation, imported | 683 to 847 | 0.94 to 1.25 | 1.1 / 1.9 |
+| VP9 | D3D11VA, imported | 254 (878 quieter) | 0.94 | 3.9 / 6.3 |
+| AV1 | Vulkan Video | 633 (1196 quieter) | 0.47 | 5.3 / 14.5 |
+| AV1 | Media Foundation, imported | 466 to 821 | 1.15 to 1.61 | 1.2 / 3.4 |
+| AV1 | D3D11VA, imported | 482 (1038 quieter) | 1.30 | 6.3 / 18.6 |
+
+Without a Vulkan device (the frame as each gives it; D3D11 textures not waited for): D3D11VA 821 / 1395 / 1331 / 1343
+and Media Foundation 889 / 1612 / 1483 / 1439 pictures/s (H.264 / HEVC / VP9 / AV1), both 0.3 to 1 ms of CPU.
+CPU planes (a copy down): Vulkan 1.7 to 3.1 ms of CPU per picture, D3D11VA 4 to 6 ms, Media Foundation 0.9 to 1.8 ms of
+CPU but 7.5 to 9 ms in receive (`Lock2D`), the slowest. Software: libavcodec 7.3 to 11.8 ms of CPU per picture (H.264
+1040, HEVC 247, AV1 264 pictures/s with every core); VP9 libvpx 353 to 379 pictures/s at 8.8 to 9.6 ms of CPU and 2.6
+to 2.8 ms latency against libavcodec's 337 to 362 pictures/s at 7.3 to 8.0 ms and 40 ms latency (frame threading);
+both bit-exact with the references. Media Foundation without its low-latency mode held H.264 pictures back 35 ms on
+average (160 ms with CPU planes): it now always runs in that mode.
+
+What became the default on Windows: Vulkan Video first for H.264, HEVC and AV1 (its frames are the renderer's own
+images: no copy, the least CPU per picture in every run, a few ms of latency); then Media Foundation imported into the
+device, which beat D3D11VA imported the same way in rate and latency in the runs that had both in low-latency mode;
+then D3D11VA; for VP9 (no Vulkan Video VP9 on this driver) Media Foundation, D3D11VA. Consumers that ask for CPU
+planes get D3D11VA before Media Foundation. Then libvpx (VP9) and libavcodec's software decoders. Every order is
+switchable per codec (`cio_media_configure`).
 
 ## What hos does with it (Raging Loop)
 
@@ -247,6 +323,10 @@ Before the first stream hos calls `cio_media_configure` with gfx/core's `CioMedi
 | `media.cpp` | Names, lists, policy and default order, opening on the first back end that takes the stream, the packet form, CPU plane conversion |
 | `bitstream.cpp` | avcC / hvcC to Annex B, length prefixes to start codes, AAC AudioSpecificConfig |
 | `media_ffmpeg.cpp` | The FFmpeg back ends (software, Vulkan, D3D11VA, VA-API, VideoToolbox) and the demuxer |
+| `media_vpx.cpp` | libvpx's VP9 decoder |
+| `darwin/media_vt.cpp` | VideoToolbox directly |
+| `win32/media_mf.cpp` | Media Foundation |
+| `win32/d3d11_vk.cpp` | D3D11 frames imported into the renderer's VkDevice |
 | `ps5/media_ps5.cpp` | The console's video and audio decoders |
 | `media_int.h` | Internals: the stream, the back-end table, the build list |
 | `deps/build_ffmpeg.sh` | FFmpeg and dav1d per target and per game list |
@@ -256,5 +336,8 @@ Before the first stream hos calls `cio_media_configure` with gfx/core's `CioMedi
 
 - Nothing ran on a PS5 (the console decoders need the user's go-ahead for a console run); nothing ran on Linux.
 - HDR / 10-bit streams are passed through (P010 / I010, Vulkan's 10-bit format) but not tested.
-- The D3D11VA device is the back end's own, not shared with a D3D renderer; there is none.
-- No VideoToolbox-to-Metal or D3D11-to-Vulkan import; Media Foundation not built.
+- The D3D11VA and Media Foundation devices are the back ends' own, not shared with a D3D renderer; there is none.
+- No VideoToolbox-to-Metal import code (the frames are IOSurface-backed `CVPixelBuffer`s, ready for a
+  `CVMetalTextureCache`); vendors' asynchronous hardware MFTs are not used (Microsoft's synchronous ones use DXVA).
+- libvpx for Windows is built with Homebrew clang and the MinGW-w64 sysroot on the Mac and linked by the mingw-gcc
+  tests; linking it into the llvm-mingw game build is not checked yet.

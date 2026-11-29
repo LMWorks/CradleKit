@@ -81,15 +81,22 @@ extern "C" int cio_media_default_order(CioCodec c, CioMediaBackend *out, int cap
 #if defined(__PROSPERO__)
         if (c != CIO_CODEC_AV1) o[n++] = CIO_MB_PS5;   // the console's decoder has AVC, HEVC, VP9; AV1 is software
 #elif defined(__APPLE__)
+        o[n++] = CIO_MB_VIDEOTOOLBOX_DIRECT;   // measured: several times libavcodec's VideoToolbox hwaccel
         o[n++] = CIO_MB_VIDEOTOOLBOX;
 #elif defined(_WIN32)
-        o[n++] = CIO_MB_VULKAN;
+        // measured for a Vulkan renderer (io/media/README.md): Vulkan Video's frames are its own (the least CPU, no
+        // copy); then Media Foundation imported into the device, which beat D3D11VA imported the same way; VP9 (which
+        // the RTX 4060's Vulkan driver lacks) the same two. A CPU consumer: see cio_media_open
+        if (c != CIO_CODEC_VP9) o[n++] = CIO_MB_VULKAN;
+        o[n++] = CIO_MB_MEDIA_FOUNDATION;
         o[n++] = CIO_MB_D3D11VA;
+        if (c == CIO_CODEC_VP9) o[n++] = CIO_MB_VULKAN;
 #else
         o[n++] = CIO_MB_VULKAN;
         o[n++] = CIO_MB_VAAPI;
 #endif
     }
+    if (c == CIO_CODEC_VP9) o[n++] = CIO_MB_LIBVPX;   // VP9 in software: libvpx first, libavcodec's after it
     o[n++] = CIO_MB_SOFTWARE;
     int k = 0;
     for (int i = 0; i < n && k < cap; i++) out[k++] = o[i];
@@ -267,7 +274,18 @@ extern "C" int cio_media_open(const CioMediaStreamConfig *cfg, CioMediaStream **
                 if (g.pol[p].codec == cfg->codec)
                     for (uint32_t i = 0; i < g.pol[p].n && n < CIO_MB_COUNT; i++) order[n++] = g.pol[p].order[i];
         }
-        if (!n) n = cio_media_default_order(cfg->codec, order, CIO_MB_COUNT);
+        if (!n) {
+            n = cio_media_default_order(cfg->codec, order, CIO_MB_COUNT);
+#if defined(_WIN32)
+            // CPU planes: Media Foundation's copy down (Lock2D) was the slowest, so it goes after D3D11VA
+            if (cfg->output == CIO_MEDIA_OUT_CPU)
+                for (int i = 0; i + 1 < n; i++)
+                    if (order[i] == CIO_MB_MEDIA_FOUNDATION && order[i + 1] == CIO_MB_D3D11VA) {
+                        order[i] = CIO_MB_D3D11VA;
+                        order[i + 1] = CIO_MB_MEDIA_FOUNDATION;
+                    }
+#endif
+        }
         if (cfg->vulkan) { s->vk = *cfg->vulkan; s->have_vk = 1; }
         else if (g.have_vk) { s->vk = g.vk; s->have_vk = 1; }
         s->threads = cfg->threads ? cfg->threads : g.threads;

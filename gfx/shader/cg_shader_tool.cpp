@@ -11,6 +11,7 @@
 //     --keep         keep the .spv files
 //     --tsv FILE     one line per stage: fnv key, stage, status, microseconds, validation, reason
 //     --limit N      the first N stages of each input
+//     --stack MIB    the translating threads' stack (default 32; shader.h says how much a translation needs)
 //     --stage S      only NVN stage S (0 vertex, 1 fragment, 2 geometry, 3/4 tessellation, 5 compute, 6 task, 7 mesh)
 //     --host H       the host to translate for: "default" (a desktop GPU: 16-bit floats and integers, cooperative
 //                    matrices, 64 lanes, compute pinned to 32), "nocoopmat" (the same without cooperative matrices:
@@ -277,7 +278,7 @@ std::string validate(const std::string& tool, const std::string& path) {
 
 void usage() {
     fprintf(stderr, "usage: x_shader_tool [--jobs N] [--validate spirv-val] [--out DIR] [--keep] [--tsv FILE] [--limit N] "
-                    "[--stage S] [--host default|zero] [--grapnel] <seed pack or folder>...\n");
+                    "[--stage S] [--stack MIB] [--host default|nocoopmat|zero] [--grapnel] <seed pack or folder>...\n");
 }
 
 } // namespace
@@ -287,6 +288,7 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
     std::string validator, out_dir, tsv, host_name = "default";
     bool keep = false, grapnel = false;
     long limit = -1, only_stage = -1;
+    size_t stack_mib = 32;
     std::vector<Input> inputs;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
@@ -297,6 +299,7 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
         else if (a == "--keep") keep = true;
         else if (a == "--tsv" && more) tsv = argv[++i];
         else if (a == "--limit" && more) limit = atol(argv[++i]);
+        else if (a == "--stack" && more) stack_mib = static_cast<size_t>(std::max(1, atoi(argv[++i])));
         else if (a == "--stage" && more) only_stage = atol(argv[++i]);
         else if (a == "--host" && more) host_name = argv[++i];
         else if (a == "--grapnel") grapnel = true;
@@ -406,7 +409,7 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
     std::vector<pthread_t> pool(jobs);
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, size_t{32} << 20);
+    pthread_attr_setstacksize(&attr, stack_mib << 20);
     for (unsigned i = 0; i < jobs; i++)
         pthread_create(&pool[i], &attr, [](void* f) -> void* { (*static_cast<decltype(&worker)>(f))(); return nullptr; },
                        const_cast<void*>(static_cast<const void*>(&worker)));

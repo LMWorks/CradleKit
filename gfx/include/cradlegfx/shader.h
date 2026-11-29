@@ -19,6 +19,10 @@
 //
 // Threads: any number of translations may run at once, each on its own thread. Nothing here is on the draw path:
 // a translation allocates (its IR, its result); cg_shader_key and cg_shader_variant_key do not.
+// Stack: a translation recurses as deep as a program's calls nest (each call is inlined) and its control flow is
+// structured (Eden's goto elimination). Give the translating threads at least 2 MiB: every stage of the four measured
+// sets (Ocarina of Time, Donkey Kong Bananza, Orbitals, Raging Loop; 86,580 stages) translated with 1 MiB
+// (x_shader_tool --stack, 2026-11-29); a platform's default secondary thread (512 KiB on macOS) is not enough.
 // Errors: nothing is thrown across this interface. The translator inside uses C++ exceptions; they are caught in
 // cg_shader_translate and become a status and a reason. A stage is never reported translated when part of its code
 // was not decoded: a code area that ends before the program does is CG_SHADER_TRUNCATED.

@@ -341,7 +341,8 @@ struct Info {
     bool uses_sampled_1d{};
     bool uses_sparse_residency{};
     bool uses_demote_to_helper_invocation{};
-    bool uses_interpolate_at_offset{};   // (cradlekit) GetAttributeAtOffset: the InterpolationFunction capability
+    bool uses_interpolate_at_offset{};
+    bool uses_inline_cas_loop{};   // (cradlekit) the main function's variables of the inline compare-exchange loops   // (cradlekit) GetAttributeAtOffset: the InterpolationFunction capability
     bool uses_subgroup_vote{};
     bool uses_subgroup_mask{};
     bool uses_fswzadd{};

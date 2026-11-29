@@ -10,6 +10,8 @@
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 
+#include "shader_recompiler/backend/spirv/emit_spirv_cas_loop.h"
+
 namespace Shader::Backend::SPIRV {
 namespace {
 Id SharedPointer(EmitContext& ctx, Id offset, u32 index_offset = 0) {
@@ -472,12 +474,32 @@ Id EmitGlobalAtomicUMax32(EmitContext& ctx, Id address, Id value) {   // (longsh
     return ctx.OpFunctionCall(ctx.U32[1], ctx.atomic_global_func_u32[4], address, value);
 }
 
-Id EmitGlobalAtomicInc32(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+// (cradlekit) INC / DEC on a global address no storage buffer is found for: a compare-exchange loop through the run-time
+// buffer search (the fallback's load and compare-exchange functions)
+Id EmitGlobalAtomicInc32(EmitContext& ctx, Id address, Id value) {
+    if (!Sirit::ValidId(ctx.atomic_global_cas_func_u32)) {
+        throw NotImplementedException("SPIR-V Instruction");
+    }
+    const Id initial{ctx.OpFunctionCall(ctx.U32[1], ctx.load_global_func_u32, address)};
+    return InlineCasLoop(
+        ctx, initial,
+        [&](Id expected, Id desired) {
+            return ctx.OpFunctionCall(ctx.U32[1], ctx.atomic_global_cas_func_u32, address, expected, desired);
+        },
+        [&](Id old) { return WrapIncrement(ctx, old, value); });
 }
 
-Id EmitGlobalAtomicDec32(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitGlobalAtomicDec32(EmitContext& ctx, Id address, Id value) {
+    if (!Sirit::ValidId(ctx.atomic_global_cas_func_u32)) {
+        throw NotImplementedException("SPIR-V Instruction");
+    }
+    const Id initial{ctx.OpFunctionCall(ctx.U32[1], ctx.load_global_func_u32, address)};
+    return InlineCasLoop(
+        ctx, initial,
+        [&](Id expected, Id desired) {
+            return ctx.OpFunctionCall(ctx.U32[1], ctx.atomic_global_cas_func_u32, address, expected, desired);
+        },
+        [&](Id old) { return WrapDecrement(ctx, old, value); });
 }
 
 Id EmitGlobalAtomicAnd32(EmitContext& ctx, Id address, Id value) {   // (longshot: the fallback)

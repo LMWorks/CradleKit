@@ -7,6 +7,8 @@
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/frontend/ir/modifiers.h"
 
+#include "shader_recompiler/backend/spirv/emit_spirv_cas_loop.h"
+
 namespace Shader::Backend::SPIRV {
 namespace {
 void DecorateNonUniform(EmitContext& ctx, Id object) {   // (as emit_spirv_image.cpp's)
@@ -92,14 +94,34 @@ Id EmitImageAtomicUMax32(EmitContext& ctx, IR::Inst* inst, const IR::Value& inde
     return ImageAtomicU32(ctx, inst, index, coords, value, &Sirit::Module::OpAtomicUMax);
 }
 
-Id EmitImageAtomicInc32(EmitContext&, IR::Inst*, const IR::Value&, Id, Id) {
-    // TODO: This is not yet implemented
-    throw NotImplementedException("SPIR-V Instruction");
+// (cradlekit) The wrapping INC / DEC: a compare-exchange loop on the texel (SPIR-V has neither)
+namespace {
+template <typename Wrap>
+Id ImageAtomicWrap(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords, Id value, Wrap&& wrap) {
+    const auto info{inst->Flags<IR::TextureInstInfo>()};
+    bool non_uniform{};
+    const Id image{Image(ctx, info, index, non_uniform)};
+    const Id pointer{ctx.OpImageTexelPointer(ctx.image_u32, image, coords, ctx.Const(0U))};
+    if (non_uniform) {
+        DecorateNonUniform(ctx, pointer);
+    }
+    const auto [scope, semantics]{AtomicArgs(ctx)};
+    const Id initial{ctx.OpAtomicLoad(ctx.U32[1], pointer, scope, semantics)};
+    return InlineCasLoop(
+        ctx, initial,
+        [&](Id expected, Id desired) {
+            return ctx.OpAtomicCompareExchange(ctx.U32[1], pointer, scope, semantics, semantics, desired, expected);
+        },
+        [&](Id old) { return wrap(ctx, old, value); });
+}
+} // Anonymous namespace
+
+Id EmitImageAtomicInc32(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords, Id value) {
+    return ImageAtomicWrap(ctx, inst, index, coords, value, WrapIncrement);
 }
 
-Id EmitImageAtomicDec32(EmitContext&, IR::Inst*, const IR::Value&, Id, Id) {
-    // TODO: This is not yet implemented
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitImageAtomicDec32(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords, Id value) {
+    return ImageAtomicWrap(ctx, inst, index, coords, value, WrapDecrement);
 }
 
 Id EmitImageAtomicAnd32(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,

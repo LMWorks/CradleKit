@@ -447,6 +447,18 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     default:
         break;
     }
+    switch (inst.GetOpcode()) {   // (cradlekit: the inline compare-exchange loops' variables, emit_spirv_cas_loop.h)
+    case IR::Opcode::ImageAtomicInc32:
+    case IR::Opcode::ImageAtomicDec32:
+    case IR::Opcode::BindlessImageAtomicInc32:
+    case IR::Opcode::BindlessImageAtomicDec32:
+    case IR::Opcode::BoundImageAtomicInc32:
+    case IR::Opcode::BoundImageAtomicDec32:
+        info.uses_inline_cas_loop = true;
+        break;
+    default:
+        break;
+    }
     switch (inst.GetOpcode()) {
     case IR::Opcode::DemoteToHelperInvocation:
         info.uses_demote_to_helper_invocation = true;
@@ -702,11 +714,13 @@ void VisitUsages(Info& info, IR::Inst& inst) {
         break;
     case IR::Opcode::GlobalAtomicInc32:
     case IR::Opcode::StorageAtomicInc32:
+        info.uses_inline_cas_loop = info.uses_inline_cas_loop || inst.GetOpcode() == IR::Opcode::GlobalAtomicInc32;
         info.used_storage_buffer_types |= IR::Type::U32;
         info.uses_global_increment = true;
         break;
     case IR::Opcode::GlobalAtomicDec32:
     case IR::Opcode::StorageAtomicDec32:
+        info.uses_inline_cas_loop = info.uses_inline_cas_loop || inst.GetOpcode() == IR::Opcode::GlobalAtomicDec32;
         info.used_storage_buffer_types |= IR::Type::U32;
         info.uses_global_decrement = true;
         break;

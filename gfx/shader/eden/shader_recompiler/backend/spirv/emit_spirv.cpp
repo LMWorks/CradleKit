@@ -160,6 +160,12 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
             }
             current_block = node.data.block;
             ctx.AddLabel(label);
+            ctx.current_block_label = label;   // (cradlekit)
+            if (!prologue_done && program.info.uses_inline_cas_loop) {   // (cradlekit: a function's variables first)
+                const Id u32_ptr{ctx.TypePointer(spv::StorageClass::Function, ctx.U32[1])};
+                ctx.cas_expected_var = ctx.AddLocalVariable(u32_ptr, spv::StorageClass::Function);
+                ctx.cas_tries_var = ctx.AddLocalVariable(u32_ptr, spv::StorageClass::Function);
+            }
             if (!prologue_done) prologue_done = true, ctx.EmitEntryPrologue();   // (RX_VK_MESH_G3: before the first instruction)
             bool probed{!probe};
             for (IR::Inst& inst : node.data.block->Instructions()) {
@@ -609,7 +615,9 @@ void PatchPhiNodes(IR::Program& program, EmitContext& ctx) {
                     ++phi_index;
                 }
                 IR::Inst* phi = phi_instructions[phi_index];
-                return { ctx.Def(phi->Arg(phi_arg)), parent };
+                // (cradlekit) the block the parent's code ends in, where an instruction split it
+                const auto exit{ctx.block_exit_labels.find(parent.value)};
+                return { ctx.Def(phi->Arg(phi_arg)), exit != ctx.block_exit_labels.end() ? exit->second : parent };
             });
         }
 

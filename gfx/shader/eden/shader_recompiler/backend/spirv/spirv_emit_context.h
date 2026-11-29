@@ -7,6 +7,7 @@
 #pragma once
 
 #include <array>
+#include <unordered_map>
 #include <functional>
 
 #include <sirit/sirit.h>
@@ -362,7 +363,12 @@ public:
         entry_emitters.clear();
     }
     std::array<Id, 9> atomic_global_func_u32{};
-    Id atomic_global_cas_func_u32{};   // (longshot) (address, comparator, value) -> the old value
+    Id atomic_global_cas_func_u32{};
+    // (cradlekit) The IR block being emitted (its first label) and, where an instruction split it into constructs of
+    // its own (an inline compare-exchange loop), the label its code ends in: a phi's parent block (PatchPhiNodes)
+    Id current_block_label{};
+    Id cas_expected_var{}, cas_tries_var{};   // (cradlekit) declared first in main where an inline loop needs them
+    std::unordered_map<u32, Id> block_exit_labels;   // (longshot) (address, comparator, value) -> the old value
 
     Id load_global_func_u32{};
     Id load_global_func_u32x2{};

@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Unity 2017 engine rules for the lifter's `match` rows (cradlelift/engines.py has the format, CradleKit
+# hos/engines/README.md the design). Fingerprints are this lifter's (`python3 -m cradlelift fingerprint`).
+engine = "Unity 2017"
+
+[rules.threaded_stream_buffer]
+description = """
+Unity 2017.4's ThreadedStreamBuffer has the same Dekker wake-up handshake as Unity 2018's (the same object: positions
+at +0x40 and +0x80, sleeping flags at +0xd8 and +0x118), but orders it with a full barrier: the store of its position,
+`dmb ish`, then the plain load of the other side's flag. The lifter turns `dmb` into a sequentially consistent fence
+(an mfence on x86-64), which orders the store before the load on every host, so this build needs no cut (Unity 2018's
+store-release does: unity2018.toml). The rule changes nothing: its match row only checks that a game's build is the
+barrier form, so a Unity 2017 build that changed to the store-release form fails the lift instead of hanging: its one
+"cut" keeps the barrier word as it is (the rule applies only where every cut's original word is in place)."""
+versions = ["2017.4."]
+checked = ["AI: The Somnium Files 1.0.2 Japan (Unity 2017.4): the writer's handshake inlined at 66 sites, e.g. main+0x1b4fdc0 (+0x294 dmb ish)"]
+
+[[rules.threaded_stream_buffer.functions]]
+role = "a writer: str of the write position, dmb ish, ldr of reader sleeping (+0x298)"
+size = 784
+fingerprints = ["f9d4ea4a35124b59bcbaf06628253fb19e367976b717d2294fc146def2879ad3"]
+cuts = [
+    { offset = 0x294, original = "d5033bbf", replacement = "d5033bbf", why = "dmb ish kept: the barrier between the write position's store and the reader-sleeping load" },
+]

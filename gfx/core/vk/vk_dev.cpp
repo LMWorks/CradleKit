@@ -239,7 +239,16 @@ int vk_dev_init(Vk *v, const char **why) {
         VkPhysicalDeviceFeatures2 q = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12_have};
         vkGetPhysicalDeviceFeatures2(v->pd, &q);
     }
-    int has_bary = bary_have.fragmentShaderBarycentric;
+    // what drivers report and do not do: a correction table (driver id, the feature it cannot run)
+    VkPhysicalDeviceDriverProperties drv = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    {
+        VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+        vkGetPhysicalDeviceProperties2(v->pd, &pp);
+    }
+    // MoltenVK (M4): advertises fragment barycentrics, but its SPIR-V to MSL conversion rejects PerVertexKHR, so
+    // pipelines with LDTRAM fail to be made
+    int bary_broken = drv.driverID == VK_DRIVER_ID_MOLTENVK;
+    int has_bary = bary_have.fragmentShaderBarycentric && !bary_broken;
     int has_shared64 = wg_have.workgroupMemoryExplicitLayout && f12_have.shaderSharedInt64Atomics;
     int has_img64 = img64_have.shaderImageInt64Atomics;
     VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};

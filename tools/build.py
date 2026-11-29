@@ -38,6 +38,10 @@ LANG_FLAGS = {'.c': ['-std=gnu17'], '.cpp': ['-std=c++20', '-fno-exceptions', '-
 # Vulkan's headers are header-only and the same for every target: Homebrew's vulkan-headers keg holds nothing else.
 VULKAN_INC = Path(os.environ.get('VULKAN_INC', '/opt/homebrew/opt/vulkan-headers/include'))
 TARGET_NAMES = ('darwin', 'linux', 'win32', 'ps5')
+# HOS on the Windows target: Homebrew's LLVM with the MinGW-w64 sysroot (the GCC toolchain of the other libraries lacks
+# the clang builtins of lift/rt/cpu.h)
+MINGW_CLANG = Path(os.environ.get('MINGW_CLANG', '/opt/homebrew/opt/llvm/bin/clang'))
+MINGW_SYSROOT = Path(os.environ.get('MINGW_SYSROOT', '/opt/homebrew/opt/mingw-w64/toolchain-x86_64'))
 # The PS5 flags of the runtimes' build (dkb-ps5 tools/build_game.py PS5_FLAGS): -fno-plt lets lld relax calls into the
 # one PIE, -femulated-tls is the console's TLS model, Zen 2 is x86-64-v3 and more.
 PS5_FLAGS = ['--target=x86_64-sie-ps5', '-isysroot', str(PS5_SDK), '-isystem', str(PS5_SDK / 'target' / 'include'),
@@ -92,8 +96,8 @@ def compile_all(jobs, t):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--target', required=True, choices=sorted(TARGETS))
-    ap.add_argument('--lib', default='kit', choices=('kit', 'gfx', 'io'),
-                    help='the OS layer (default), the graphics library or the host input/output library')
+    ap.add_argument('--lib', default='kit', choices=('kit', 'gfx', 'io', 'hos'),
+                    help='the OS layer (default), the graphics library, the host input/output library or the HOS library')
     ap.add_argument('--tests', action='store_true', help='also build tests/t_*.c')
     ap.add_argument('--run', action='store_true', help='build the tests and run them (target must be this host)')
     ap.add_argument('--bench', action='store_true', help='build the tests and run the b_* benchmarks (this host)')
@@ -164,7 +168,7 @@ def run_tests(exes, bench):
 
 
 
-COMPONENT_LIBS = {'gfx': 'libcradlegfx.a', 'io': 'libcradleio.a'}
+COMPONENT_LIBS = {'gfx': 'libcradlegfx.a', 'io': 'libcradleio.a', 'hos': 'libcradlehos.a'}
 # Header-only packages a component's build.txt may name as $NAME (Homebrew's kegs, the same for every target)
 HEADER_PACKAGES = {'SPIRV_INC': os.environ.get('SPIRV_INC', '/opt/homebrew/opt/spirv-headers/include')}
 
@@ -210,6 +214,15 @@ def build_component_lib(args, which):
     out = ROOT / 'build' / name
     t['inc'] = ['-I', str(ROOT / 'include'), '-I', str(ROOT / 'gfx' / 'include'), '-I', str(ROOT / 'io' / 'include'),
                 '-I', str(gfx), '-isystem', str(VULKAN_INC)]
+    if which == 'hos':
+        # HOS compiles against the lifted code's guest model (lift/rt: cpu.h, dispatch.h), whose clang builtins GCC
+        # lacks: the Windows target uses clang with the MinGW sysroot there. Its components include each other's
+        # internal headers by name.
+        t['inc'] += ['-I', str(ROOT / 'hos' / 'include'), '-I', str(ROOT / 'lift' / 'rt')]
+        t['inc'] += [w for d in sorted((ROOT / 'hos').iterdir()) if d.is_dir() and d.name not in ('include', 'tests', 'engines')
+                     for w in ('-I', str(d))]
+        if name == 'win32':
+            t['cc'] = [str(MINGW_CLANG), '--target=x86_64-w64-mingw32', f'--sysroot={MINGW_SYSROOT}', '-march=x86-64-v3']
     # Vendored public headers of link-time dependencies the application provides (io: SDL3), <lib>/third_party/*/include
     for inc in sorted((gfx / 'third_party').glob('*/include')):
         t['inc'] += ['-isystem', str(inc)]
@@ -217,7 +230,7 @@ def build_component_lib(args, which):
     sub = subprocess.run([sys.executable, str(Path(__file__)), '--target', name])
     if sub.returncode:
         sys.exit(sub.returncode)
-    comps = sorted(d for d in gfx.iterdir() if d.is_dir() and d.name not in ('include', 'tests', 'tools', 'shaders', 'third_party'))
+    comps = sorted(d for d in gfx.iterdir() if d.is_dir() and d.name not in ('include', 'tests', 'tools', 'shaders', 'third_party', 'engines'))
     srcs, extras = [], []
     for d in comps:
         cfg = component_config(d, name)

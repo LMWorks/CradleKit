@@ -101,6 +101,15 @@ Paths in this section are below `gfx/shader/`. Changes made here are marked `(cr
 The SPIR-V headers (`spirv.hpp11`, the extended instruction sets) are not vendored: the build takes Homebrew's
 `spirv-headers` keg (`SPIRV_INC`), as it takes the Vulkan headers.
 
+## The HOS library (`hos/`)
+
+Paths in this section are below `hos/`.
+
+| What | Source | Licence | Here |
+|---|---|---|---|
+| The host runtime: entry, logging, ticks, fatal errors and crash reports, the boot driver, host functions and their dispatch window, code patch sets, settings, SHA-256, the kernel (threads on virtual cores, preemption, synchronisation, SVCs), guest memory, the loader, IPC and `sm:`, save data and host files, the RomFS interface, the system overrides (oe, applet, account, time, settings, nifm, pl, err, aoc, nfp, pctl) | DKB Recomp, `runtime/` @ `465a0f1` (`main.c`, `boot.c`, `hostfn.c`, `patches.c`, `cfg.c`, `sha256.c`, `kernel.c`, `svc.c`, `memory.c`, `loader.c`, `ipc.c`, `fs_host.c`, `romfs.c`, `romfs_path.h`, `ov_system.c`, `host.h`, `fs.h`, `kernel.h`, `ipc.h`, `ov.h`) | GPL-3.0-or-later (its TotK Recomp parts MIT, above) | `core/`, `kernel/`, `loader/`, `ipc/`, `services/` |
+| What DKB Recomp's runtime took from TotK Recomp's, which took it from MacNativeGames and LAS Recomp: threads, IPC framing, the loader, services, fs host, RomFS paths, the boot callbacks | MacNativeGames, https://github.com/ly05010419/MacNativeGames @ `b75be8c` (`games/totk/runtime/`), Copyright (c) 2026 MacNativeGames contributors; LAS Recomp @ `da35b83` (`runtime/loader.c`, `main.c`, `hle.h`, `dispatch.c`), Copyright (c) 2026 Peiikai | MIT | throughout |
+
 ## MIT notice (TotK Recomp)
 
 Orbitals keeps the same notice with this preamble: "The code written before 17/11/2026 is also available under these

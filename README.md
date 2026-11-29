@@ -20,6 +20,7 @@ machine load, behind one C interface (`plat_*`) for Windows, Linux, macOS and PS
 | `tools/check_api.py` | Lists names the runtimes use that `platform.h` lacks |
 | `gfx/` | The graphics library, built with `tools/build.py --lib gfx` (`gfx/README.md`) |
 | `io/` | The host input/output library (window, input, keyboard, audio), built with `tools/build.py --lib io` (`io/README.md`) |
+| `hos/` | The Horizon side of a recompilation (loader, kernel and SVCs, guest memory, IPC, system services), built with `tools/build.py --lib hos` (`hos/README.md`) |
 | `lift/` | The AArch64-to-C lifter (Python) and the guest model its C compiles against (`lift/rt/`); a game keeps its profile and patch table in its own repository (`lift/README.md`) |
 
 ## Using it

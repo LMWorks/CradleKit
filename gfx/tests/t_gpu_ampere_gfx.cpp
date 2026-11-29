@@ -151,6 +151,7 @@ struct Dev {
     T_DEV_FNS(T_MEMBER)
 #undef T_MEMBER
     bool geometry = false, tessellation = false, barycentric = false, vertex_stores = false, output_layer = false;
+    VkDriverId driver = (VkDriverId)0;
     CgShaderHost host{};
 };
 
@@ -222,6 +223,12 @@ bool open_device(Gh *g, uint32_t i, Dev *d) {
     d->geometry = f2.features.geometryShader, d->tessellation = f2.features.tessellationShader;
     d->barycentric = bary_ext && bary.fragmentShaderBarycentric;
     d->vertex_stores = f2.features.vertexPipelineStoresAndAtomics;
+    if (auto p2 = (PFN_vkGetPhysicalDeviceProperties2)g->vk.vkGetInstanceProcAddr(g->instance, "vkGetPhysicalDeviceProperties2")) {
+        VkPhysicalDeviceVulkan12Properties p12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+        VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p12};
+        p2(g->pd, &pp);
+        d->driver = p12.driverID;
+    }
     d->output_layer = f12.shaderOutputLayer;
     CgShaderHost &h = d->host;
     h.spirv_version = 0x00010600;
@@ -283,6 +290,7 @@ struct Draw {
     uint8_t gs_input = CG_SHADER_POINTS;   // the geometry stage's input topology (a list: the draw's topology)
     uint32_t gs_previous_generics = 0;     // CgShaderStageInfo.previous_generics of the geometry stage
     uint32_t layers = 1;                   // the colour target's layers (Image.color: one after the other)
+    float vs_point_size = 0;               // CgShaderStageInfo.point_size of the vertex stage
 };
 
 struct Image {
@@ -366,6 +374,7 @@ std::string run(Gh *g, Dev *d, const Draw &dr, const char *name, Image &img) {
     for (const auto &[flag, st] : dr.stages) {
         CgShaderStageInfo info{};
         if (flag == VK_SHADER_STAGE_FRAGMENT_BIT) info = dr.fs_info;
+        if (flag == VK_SHADER_STAGE_VERTEX_BIT) info.point_size = dr.vs_point_size;
         if (flag == VK_SHADER_STAGE_GEOMETRY_BIT) info.input_topology = dr.gs_input, info.previous_generics = dr.gs_previous_generics;
         if (flag == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
             info.tess_primitive = CG_SHADER_TESS_TRIANGLES, info.tess_spacing = CG_SHADER_SPACING_EQUAL;
@@ -788,6 +797,27 @@ std::string run_emulated(Gh *g, Dev *d, const Draw &dr, const char *name, Image 
     return why;
 }
 
+// ---- drivers' known defects: an op that is not exact on that driver is reported as a known driver issue and does not
+// fail the test; anything else not exact (or not run for a reason other than a missing feature) still fails
+struct KnownIssue {
+    VkDriverId driver;
+    const char *op, *reason;
+};
+const KnownIssue kKnownIssues[] = {
+    {VK_DRIVER_ID_MOLTENVK, "ldtram",
+     "MoltenVK advertises fragmentShaderBarycentric, but SPIRV-Cross has no PerVertexKHR in MSL (pipeline creation fails)"},
+    {VK_DRIVER_ID_MOLTENVK, "ipa_offset",
+     "SPIRV-Cross passes offset + 0.4375 to MSL's interpolate_at_offset (from the pixel's corner): 1/16 pixel low in x and y"},
+    {VK_DRIVER_ID_MOLTENVK, "tcs_vs_point_size",
+     "a vertex stage that writes a point size before a tessellation control stage that reads none: the control stage "
+     "reads its inputs at the wrong place (glslang's shaders do the same)"},
+};
+const char *known_issue(VkDriverId driver, const std::string &op) {
+    for (const KnownIssue &k : kKnownIssues)
+        if (k.driver == driver && op == k.op) return k.reason;
+    return nullptr;
+}
+
 // ---- the stages and the models
 
 // The vertex stage: position from location 0, generics 0 and 1 from locations 1 and 2
@@ -1075,10 +1105,12 @@ int main() {
         // Tessellation: a patch of the triangle's three vertices; the control stage writes its invocation id (S2R
         // SR 17) to generic 0, reads it back with ALD.O (its own output of that vertex) into generic 1, copies the
         // position and sets every level to 1 (AST.P a[0x0-0x14]); the evaluation stage places the vertex by the
-        // coordinates (u, v, 1 - u - v) and passes vertex 1's generic 1 on: the pixel stage reads 1 (flat)
-        {
+        // coordinates (u, v, 1 - u - v) and passes vertex 1's generic 1 on: the pixel stage reads 1 (flat). The
+        // vertex stage writes no point size (point_size < 0, as for a stage another follows); tcs_vs_point_size is
+        // the same draw with the vertex stage writing one (the default)
+        for (int variant = 0; variant < 2; variant++) {
             Result r;
-            r.name = "tcs_ald_output";
+            r.name = variant ? "tcs_vs_point_size" : "tcs_ald_output";
             if (!d.tessellation) r.status = "not run: no tessellation";
             else {
                 Sph tcs(CG_SHADER_TESS_CONTROL);
@@ -1113,8 +1145,9 @@ int main() {
                 dr.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
                 dr.patch_points = 3;
                 dr.vertices = big_triangle();
+                dr.vs_point_size = variant ? 0.0f : -1.0f;
                 Image img;
-                r.status = run(&g, &d, dr, "tcs_ald_output", img);
+                r.status = run(&g, &d, dr, r.name.c_str(), img);
                 if (r.status.empty()) {
                     check(r, img, [](uint32_t, uint32_t, int, uint32_t w[4], float *) {
                         w[0] = 1, w[1] = w[2] = w[3] = 0;
@@ -1316,12 +1349,15 @@ int main() {
                      });
         }
         for (const Result &r : results) {
-            const bool ok = r.status == "run" && !r.bad;
-            if (r.status == "run" && r.bad) failed = 1;
-            printf("OP %-16s %s: %s%s\n", r.name.c_str(), g.props.deviceName,
-                   r.status == "run" ? (r.bad ? "DIFFERS " : "exact ") : r.status.c_str(),
-                   r.status == "run" ? (std::to_string(r.total - r.bad) + "/" + std::to_string(r.total)).c_str() : "");
-            (void)ok;
+            const bool exact = r.status == "run" && !r.bad;
+            const bool failed_here = !exact && (r.status == "run" || r.status.compare(0, 8, "not run:") != 0);
+            const char *known = failed_here ? known_issue(d.driver, r.name) : nullptr;
+            if (failed_here && !known) failed = 1;
+            std::string what = r.status == "run" ? (r.bad ? "DIFFERS " : "exact ") + std::to_string(r.total - r.bad) + "/" +
+                                                       std::to_string(r.total)
+                                                 : r.status;
+            if (known) what = "known driver issue: " + std::string(known) + " (" + what + ")";
+            printf("OP %-16s %s: %s\n", r.name.c_str(), g.props.deviceName, what.c_str());
         }
         gh_close(&g);
     }

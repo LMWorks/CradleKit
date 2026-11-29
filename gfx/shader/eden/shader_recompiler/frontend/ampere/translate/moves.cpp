@@ -71,29 +71,41 @@ void Visitor::Ldc() {
         return;
     }
     const u32 mode{x.Bits(78, 2)};
-    if (x.Bit(91) || mode == 1 || mode == 3) {
-        Fail("LDC with a bindless bank or the .IL / .ISL address mode");
+    if (x.Bit(91)) {
+        Fail("LDC with a bindless bank");
     }
     const IR::U32 reg{R(x.Ra())};
     IR::U32 bank, offset;
-    if (mode == 2) {   // .IS: Ra + offset in a flat space of the banks (Eden's Maxwell LDC)
+    IR::U1 in_range{ir.Imm1(true)};
+    // The address modes (CUDA probes on Ada: LDC c[0x3][R] patched, Ra's high half naming banks and offsets near 64 KiB):
+    // .IL (1) Ra + offset in a flat space of the banks (bank + its bits 16-31); .IS (2) and .ISL (3) the bank plus Ra's
+    // high half, Ra's low half plus the offset within it, 0 past 64 KiB
+    if (mode == 1) {
         const IR::U32 address{ir.IAdd(reg, ir.Imm32(static_cast<s32>(x.SBits(38, 16))))};
-        bank = ir.IAdd(ir.BitFieldExtract(address, ir.Imm32(16u), ir.Imm32(16u)), ir.Imm32(x.Bits(54, 5)));
+        bank = ir.IAdd(ir.BitFieldExtract(address, ir.Imm32(16u), ir.Imm32(16u)), ir.Imm32(Bank(x.Bits(54, 5))));
         offset = ir.BitFieldExtract(address, ir.Imm32(0u), ir.Imm32(16u));
+    } else if (mode != 0) {
+        bank = ir.IAdd(ir.BitFieldExtract(reg, ir.Imm32(16u), ir.Imm32(16u)), ir.Imm32(Bank(x.Bits(54, 5))));
+        offset = ir.IAdd(ir.BitFieldExtract(reg, ir.Imm32(0u), ir.Imm32(16u)), ir.Imm32(static_cast<s32>(x.SBits(38, 16))));
+        in_range = ir.ILessThan(offset, ir.Imm32(0x10000u), false);
+        offset = ir.BitwiseAnd(offset, ir.Imm32(0xffffu));
     } else {
         bank = ir.Imm32(Bank(x.Bits(54, 5)));
         offset = x.Ra() == RZ ? ir.Imm32(x.Bits(38, 16)) : IR::U32{ir.IAdd(reg, ir.Imm32(static_cast<s32>(x.SBits(38, 16))))};
     }
+    const auto ranged = [&](const IR::U32& v) {
+        return mode >= 2 ? IR::U32{ir.Select(in_range, v, ir.Imm32(0u))} : v;
+    };
     if (size == 5) {
         const IR::Value vector{ir.GetCbuf(bank, offset, 64, false)};
         if (rd != RZ) {
-            SetR(rd, IR::U32{ir.CompositeExtract(vector, 0)});
-            SetR(rd + 1, IR::U32{ir.CompositeExtract(vector, 1)});
+            SetR(rd, ranged(IR::U32{ir.CompositeExtract(vector, 0)}));
+            SetR(rd + 1, ranged(IR::U32{ir.CompositeExtract(vector, 1)}));
         }
         return;
     }
     const size_t bits{size < 2 ? 8u : size < 4 ? 16u : 32u};
-    SetR(rd, IR::U32{ir.GetCbuf(bank, offset, bits, size < 4 && (size & 1) != 0)});
+    SetR(rd, ranged(IR::U32{ir.GetCbuf(bank, offset, bits, size < 4 && (size & 1) != 0)}));
 }
 
 // ULDC URd, c[bank][offset] (0xab9) or c[bank][URa + offset] (0xabb, URa at 24-29); with bit 91 (0xab9) cx[URa][offset]

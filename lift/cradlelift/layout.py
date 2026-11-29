@@ -14,6 +14,7 @@ a Horizon-like layout inside it; that is another Window, not yet any game's defa
 is the window at 0 with the modules at 0x8000_0000.
 """
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,12 +44,21 @@ class Window:
 
 # DKB's and Orbitals' layout: FIRST_BASE 0x7000000000, ALIGN 0x200000, ADDRESS_LIMIT 1 << 39 (recomp/layout.py).
 CURRENT = Window()
-# The shared window (CradleKit's default plat_config: base 512 GiB, span 512 GiB, limit 0xFC_0000_0000, the end of a
-# PS5 title's map, on every OS), modules at Horizon's usual code base 0x800_0000 inside it. The layout must end at or
-# below the limit, not the span's end: [limit, base + span) is never reserved. (CradleKit's dirty table is an array in
-# the program's image, plat_win_dirty_table, reached PC-relative: nothing here places it.) Exercised by the tests; no
-# game uses it yet.
-SHARED = Window(base=0x8000000000, module_offset=0x8000000, align=0x200000, limit=0xFC00000000)
+# The shared window: CradleKit's default plat_config (base 512 GiB, span 512 GiB, limit 0xFC_0000_0000, the end of a
+# PS5 title's map, on every OS), read from include/platform.h so the two cannot drift; the modules at Horizon's usual
+# code base 0x800_0000 inside it. The layout must end at or below the limit, not the span's end. (The dirty table is an
+# array in the program's image, plat_win_dirty_table, reached PC-relative: nothing here places it.) Exercised by the
+# tests; no game uses it yet.
+def _platform_define(name):
+    text = (Path(__file__).resolve().parents[2] / 'include' / 'platform.h').read_text()
+    m = re.search(r'^#define ' + name + r'\s+(0x[0-9A-Fa-f]+|\d+)u?l*l*', text, re.M)
+    if not m:
+        raise RuntimeError(f'include/platform.h has no {name}')
+    return int(m.group(1), 0)
+
+
+SHARED = Window(base=_platform_define('PLAT_WIN_DEFAULT_BASE'), module_offset=0x8000000, align=0x200000,
+                limit=_platform_define('PLAT_WIN_DEFAULT_LIMIT'))
 
 
 def align_up(v, a):

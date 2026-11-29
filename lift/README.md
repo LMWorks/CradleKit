@@ -1,11 +1,12 @@
-# CradleLift
+# CradleKit lift: the lifter
 
 The AArch64-to-C lifter shared by the Switch static-recompilation runtimes (DKB Recomp, Orbitals, and later Grapnel):
 it reads a game's ExeFS (a folder or a `.nup` package), finds its functions, and writes one C function per guest
 function, with guest addresses as host addresses, flags and the busiest registers in C locals, O(1) indirect
 dispatch, run-time switchable code patches, and FP/SIMD lowered to portable C that builds for x86-64 and arm64 hosts.
-`rt/` holds the guest model the emitted C compiles against. It sits beside the OS library CradleKit
-(`../CradleKit`). This first version is DKB's and Orbitals' lifters merged into one: with a game's legacy profile it
+`rt/` holds the guest model the emitted C compiles against. It is part of CradleKit (`lift/`, beside the OS layer in
+`../include` and `../src`, which `rt/` and its tests use); it began as the separate repository CradleLift, merged in
+with its history. This first version is DKB's and Orbitals' lifters merged into one: with a game's legacy profile it
 writes their output byte for byte (see "Equivalence check").
 
 ## Layout
@@ -107,7 +108,7 @@ checkpoint, `plat_mem_alloc`/`plat_mem_protect` from CradleKit).
 All game-free; `python3 tests/run.py` runs every configuration this machine supports (about 15 minutes; `--quick`
 about 2) and prints one line per run. On an Apple silicon Mac the x86-64 runs execute under Rosetta 2. Requirements:
 `unicorn` 2.1.4, `capstone` 5.0.7, clang; the sample builds also need `ld.lld` and `llvm-objcopy` (PATH or Homebrew's
-`lld@21`/`llvm@21`), the dispatch test CradleKit's `include/`.
+`lld@21`/`llvm@21`), the dispatch test CradleKit's `include/` (`../include`; `CRADLEKIT` names another checkout).
 
 | Test | What it checks |
 |---|---|
@@ -138,4 +139,5 @@ made on.
 
 ## Licence
 
-GPL-3.0-or-later (`LICENSE`); `NOTICE.md` says what came from where, with the MIT notices of LAS Recomp and TotK Recomp.
+GPL-3.0-or-later (CradleKit's `LICENSE`); CradleKit's `NOTICE.md`, section "The lifter", says what came from where,
+with the MIT notices of LAS Recomp and TotK Recomp.

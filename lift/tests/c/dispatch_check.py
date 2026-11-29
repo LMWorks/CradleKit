@@ -19,7 +19,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     add_host_args(ap)
     args = ap.parse_args()
-    kit = Path(os.environ.get('CRADLEKIT', ROOT.parent / 'CradleKit')) / 'include'
+    kit = Path(os.environ.get('CRADLEKIT', ROOT.parent)) / 'include'   # the lifter lives in CradleKit's lift/
     if not (kit / 'platform.h').exists():
         raise SystemExit(f'{kit}/platform.h not found: set CRADLEKIT')
     work = work_dir('dispatch', args)

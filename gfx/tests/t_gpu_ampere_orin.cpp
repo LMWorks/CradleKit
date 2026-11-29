@@ -150,6 +150,7 @@ void build_control(uint8_t *c, uint32_t code_len, uint32_t shared) {
     memset(c, 0, CG_SHADER_CONTROL_SIZE);
     auto put32 = [&](uint32_t at, uint32_t v) { memcpy(c + at, &v, 4); };
     put32(0, 0x98761234u);
+    put32(4, 0xc9);   // NVN 2's version: anything else is read as an NVN 1 control section
     put32(0x38, code_len), put32(0x40, code_len), put32(0x44, code_len);
     uint16_t stage = CG_SHADER_COMPUTE;
     memcpy(c + 0x56, &stage, 2);

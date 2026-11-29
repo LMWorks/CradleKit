@@ -5,7 +5,7 @@
 // any other value, or none, takes this one.
 // Settings (cfg.h, no prefix): CORE_DEVICE=vulkan|none (none: the core forms and counts the passes without a GPU: the
 // offline pass tool over a capture), CORE_SYNC=1 (programs are built when first drawn instead of skipping the draw;
-// a replay's default), CORE_TARGET_MERGE=0, CORE_HOIST=0, CORE_CLEAR_LOAD=0, CORE_VERSION=0 (the pass builder's rules off, for the
+// a replay's default), CORE_TARGET_MERGE=0, CORE_HOIST=0, CORE_CLEAR_LOAD=0, CORE_VERSION=0, CORE_NARROW_BARRIERS=0 (the pass builder's rules off, for the
 // A/B), CORE_LOG_EVERY=<frames> (the core's counter line), CORE_DUMP_FRAME=<n> and CORE_DUMP_DIR=<dir> (the
 // passes of frame n as images, cradlegfx/core.h).
 // The CPU-visible side effects of a batch (events, counter reports, and the guest-memory copies of its uniform
@@ -62,6 +62,7 @@ static CgCore *core_get(void) {
         cc.no_hoist = setting_off("CORE_HOIST");
         cc.no_clear_load = setting_off("CORE_CLEAR_LOAD");
         cc.no_version = setting_off("CORE_VERSION");
+        cc.no_narrow_barriers = setting_off("CORE_NARROW_BARRIERS");
         cc.log_every = every ? atoi(every) : 0;
         const char *df = cfg_get("CORE_DUMP_FRAME");
         cc.dump_frame = df ? strtoull(df, NULL, 0) : 0;

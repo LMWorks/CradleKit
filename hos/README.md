@@ -39,7 +39,7 @@ A per-generation choice that is not a field yet (NVN 1 or NVN 2, the timestamp u
 | `kernel/` | `kernel.c` (threads on virtual cores, preemption, synchronisation objects), `svc.c` (the SVC entry), `memory.c` (the guest address space, heap, alias region, QueryMemory, write watch) |
 | `loader/` | `loader.c`: NSO loading at the layout bases, dynamic linking with the overrides, `--probe-loader` |
 | `ipc/` | `ipc.c`: in-process HIPC/CMIF/TIPC, `sm:`, the service table (`IPC_SERVICE`) |
-| `services/` | `fs_host.c` (save data, cache storage, host files), `romfs.c` (the RomFS as the extracted folder), `ov_system.c` (oe, applet, account, time, settings, nifm, pl shared fonts, err, aoc, nfp, pctl as host overrides) |
+| `services/` | `fs_host.c` (save data, cache storage, host files), `romfs.c` (the RomFS as the extracted folder), `ov_system.c` (oe, applet, account, time, settings, nifm, pl shared fonts, err, aoc, nfp, pctl as host overrides), `ov_hid.c` (nn::hid on `io/` input), `ov_crypto.c`, `ov_network.c` (offline sockets and ssl), `ov_gfx.c` (nv and vi bring-up, nvnBootstrapLoader) |
 
 ## Settings
 
@@ -52,6 +52,6 @@ the library reads: `TRACE` (svc, host, ipc, fs, sched, perf, all), `CONSOLE`, `T
 ## Not here yet
 
 From DKB Recomp's runtime, in the order they are needed: the NVN API implementation and the Vulkan back end (both
-generations, NVN 1 the default), input (`ov_input.c` on `io/` input), audio (`audren:u` on `io/`'s renderer, AudioOut),
+generations, NVN 1 the default), audio (`audren:u` on `io/`'s renderer, AudioOut),
 the movie decoders, the software keyboard on `io/`, the probes that were game-free (kernel, IPC, the fs save
 transactions) as `hos/tests/`. `engines/README.md` says how engine-wide fixes (Unity) will be found.

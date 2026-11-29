@@ -21,3 +21,6 @@ uint64_t ov_bfttf_size(const uint8_t *p, uint64_t len); // decoded font size of 
 typedef struct { uint64_t alloc, free, realloc, user; } OvNvAllocator;
 typedef struct { OvNvAllocator graphics, devtools; uint64_t memory, memory_size; int initialized; } OvNvState;
 const OvNvState *ov_nv_state(void);
+
+// The I/O library (CradleKit io/) hooked to the log, once before its first call (ov_hid.c).
+void hos_io_hooks(void);

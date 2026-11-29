@@ -128,13 +128,21 @@ void Visitor::Textures() {
     };
     const bool f16{x.Bit(79) && op != 0xb6c};
     u32 lod_mode{0};
-    bool aoffi{false}, depth{false}, ms{false}, ptp{false};
+    bool aoffi{false}, depth{false}, ms{false}, ptp{false}, clamp{false};
     u32 n0{dim.coords + (dim.array ? 1u : 0u)}, n1{0};
     switch (op) {
-    case 0xb60:   // TEX: LOD 87-89 (0 auto, 1 zero, 2 bias, 3 level; 6, 7 as 2, 3), AOFFI 76, depth reference 78
+    case 0xb60:   // TEX: LOD 87-89 (0 auto, 1 zero, 2 bias, 3 level, 4 auto with a clamp, 5 bias with a clamp; 6, 7
+                  // as 2, 3), AOFFI 76, depth reference 78. The clamp (NAK's lod modes CLAMP / BIAS_CLAMP) is the high
+                  // half of A's first word, the array index's (a word of its own before the coordinates where the
+                  // texture has no layers), in 8.8 fixed point (nak_nir_lower_tex)
         lod_mode = x.Bits(87, 3);
         if (lod_mode == 6 || lod_mode == 7) lod_mode -= 4;
-        if (lod_mode > 3) Fail("TEX LOD mode");
+        if (lod_mode > 5) Fail("TEX LOD mode");
+        if (lod_mode >= 4) {
+            clamp = true;
+            lod_mode = lod_mode == 4 ? 0u : 2u;
+            if (!dim.array) ++n0;
+        }
         aoffi = x.Bit(76);
         depth = x.Bit(78);
         n1 = (lod_mode >= 2 ? 1u : 0u) + (aoffi ? 1u : 0u) + (depth ? 1u : 0u);
@@ -171,7 +179,7 @@ void Visitor::Textures() {
     const auto take = [&](u32 reg, u32 n) {
         for (u32 k = 0; k < n; ++k) seq.push_back(reg == RZ || reg + k >= RZ ? ir.Imm32(0u) : R(reg + k));
     };
-    if (x.Bit(60)) {
+    if (x.Bit(60) && op != 0xb6c) {   // (.SCR; TXD has none: nvdisasm decodes no field at its bit 60)
         const u32 total{a_count + b_count};
         if (total > 4) Fail("texture .SCR with more than four sources");
         const u32 k0{std::min(total >= 3 ? 2u : 1u, total)};
@@ -233,6 +241,13 @@ void Visitor::Textures() {
 
     switch (op) {
     case 0xb60: {
+        IR::F32 lod_clamp;
+        if (clamp) {
+            lod_clamp = ir.FPMul(IR::F32{ir.ConvertUToF(32, 32, ir.ShiftRightLogical(a[ia], ir.Imm32(16u)))},
+                                 ir.Imm32(1.0f / 256.0f));
+            info.has_lod_clamp.Assign(1);
+            if (!dim.array) ++ia;   // (the clamp's own word)
+        }
         const IR::Value coords{float_coords(ia, true)};
         IR::F32 lod{ir.Imm32(0.0f)};
         if (lod_mode >= 2) lod = ir.BitCast<IR::F32>(b[ib++]);
@@ -245,10 +260,10 @@ void Visitor::Textures() {
         IR::Value sample;
         if (!depth) {
             sample = explicit_lod ? ir.ImageSampleExplicitLod(handle, coords, lod, offset, info)
-                                  : ir.ImageSampleImplicitLod(handle, coords, lod, offset, {}, info);
+                                  : ir.ImageSampleImplicitLod(handle, coords, lod, offset, lod_clamp, info);
         } else {
             sample = explicit_lod ? IR::Value{ir.ImageSampleDrefExplicitLod(handle, coords, dref, lod, offset, info)}
-                                  : IR::Value{ir.ImageSampleDrefImplicitLod(handle, coords, dref, lod, offset, {}, info)};
+                                  : IR::Value{ir.ImageSampleDrefImplicitLod(handle, coords, dref, lod, offset, lod_clamp, info)};
         }
         sparse(sample);
         collect(sample, depth);

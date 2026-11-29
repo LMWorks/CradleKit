@@ -168,7 +168,7 @@ typedef struct CgShaderHost {
                                     // shaderSharedInt64Atomics: ATOMS .64 (shared memory as 64-bit words where a
                                     // program needs them)
     uint8_t image_int64_atomics;    // VK_EXT_shader_image_atomic_int64's shaderImageInt64Atomics: SUATOM / SURED .64
-                                    // on R64UI / R64I images
+                                    // on R64UI images (CG_SHADER_FMT_R64_UINT; the format's storage image atomics)
     uint8_t pad3_[1];
 } CgShaderHost;
 

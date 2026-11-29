@@ -196,6 +196,19 @@ instruction patched in an sm_89 kernel, against a model), checked by `ampere_ext
 alone (no Orin recording has them). A program starting with a guarded instruction or a KILL is now refused with a
 reason (it had aborted in the SPIR-V back end); an HMMA whose register tuples pass R254 too (it had taken minutes).
 
+**With the host's optional features** (`cradlekit-shader 8`; `CgShaderHost.fragment_barycentric`,
+`shared_int64_atomics`, `image_int64_atomics`, 0 refusing with a reason): LDTRAM (a generic as vertex 0 and 1 (.AB)
+or 2 (.C) of the triangle wrote it, nxnative's Ryujinx's and NAK's reading: a vec4[3] PerVertexKHR input; a generic
+the program also interpolates is refused; new IR `GetPerVertexAttribute`; translated and spirv-val'd in
+`t_shader_api`, no GPU test: the test harnesses have no graphics pipeline); ATOMS.CAS.64 / .CAST.64 (.SPIN as .CAST) on
+the 64-bit view an explicit workgroup layout gives the programs that need it, and SUATOM / SURED .64 on R64UI images
+(`CG_SHADER_FMT_R64_UINT`; U64 ADD, MIN, MAX, AND, OR, XOR, EXCH, S64 MIN and MAX, SUATOM.CAS.64), with .BA's byte x.
+CUDA probes on Ada fixed what exists: ptxas writes every 64-bit shared atomic as a loop of ATOMS.CAST.SPIN.64 and
+ATOMS.CAS.64, and ATOMS.ADD / MIN / MAX / AND / OR / XOR .64 are illegal instructions there (refused); sured.b .u64 /
+.s64 patched to each operation and to SUATOM on a CUDA surface gave the model of every legal one (INC / DEC .64 and
+the other S64 operations illegal). `t_gpu_ampere_orin` runs them through Vulkan on a device with the features (the
+RTX 4060: all 12 ops exact; `CG_TEST_NO_SHARED_INT64` / `CG_TEST_NO_IMAGE_INT64` show the refusals).
+
 **The second round** (`cradlekit-shader 7`) took on the remaining forms NVN 2 programs can reach. CUDA probes on Ada
 (the instruction patched into an sm_89 kernel, every valid variant against a model; `ampere_extra_pack.py` checks the
 translations on the GPU, all of them exact; they rest on Ada alone): I2IP (every size, .SAT / no saturation /
@@ -227,12 +240,6 @@ round); by encodings 79,469 taken, 12,012 refused. Still refused, with the reaso
   learn its result's layout.
 - HFMA2.BF16_V2 .F32: Ada's results fit no lane model tried (the low half often C's); .BF16_V2.FTZ, HMNMX2 .F32 and
   .BF16_V2.FTZ, unsigned I2IP / F2IP .RELU and F2IP's roundings 1 and 2 are illegal instructions on Ada.
-- LDTRAM (a vertex's attribute, not interpolated: nxnative's Ryujinx and NAK read it so): it needs per-vertex fragment
-  inputs (VK_KHR_fragment_shader_barycentric), which the host description has no field for.
-- The 64-bit shared atomics but the exchange and the 64-bit surface atomics: they need int64 atomics on workgroup
-  memory with an explicit layout (VK_KHR_workgroup_memory_explicit_layout) and on images
-  (VK_EXT_shader_image_atomic_int64), which the host description has no fields for; a compare-exchange loop needs the
-  same 64-bit compare-exchange. ATOMG / RED 64-bit INC / DEC: PTX has no 64-bit atom.inc / .dec to write them.
 - PIXLD's mode 0 and its predicate, IPA's predicate, the special registers nvdisasm has no name for: no meaning known.
 - BAR with a barrier id or count in a register, .ARV, .RED, .SCAN: named barriers and __syncthreads_count, which
   SPIR-V has no form for (listed with the CUDA-only ones below).
@@ -295,8 +302,8 @@ machine (the runs shared it with builds) and vary by tens of percent between run
 | Orbitals v327680 (`iostore.py programs`) | 23,432 | 23,432 (23,430), both geometry stages | 0 (2: TXQ of the sample count; a bindless handle read from local memory) | 0 | 1.5 / 71 ms / 5.8 s (1.4 / 45 ms / 4.5 s) |
 | Raging Loop 1.0.0, NVN 1 (nxnative `shader_split.py`) | 467 (227 vertex, 225 fragment, 15 compute) | 467 (467) | 0 | 0 | 0.15 / 1.6 ms / 2.8 ms |
 
-With `cradlekit-shader 7` (2026-11-30, same inputs, `--host default`, 10 threads): every stage of the four translated
-(OoT 42,856, DKB 19,825, Orbitals 23,432, Raging Loop 467), spirv-val clean on all of them.
+With `cradlekit-shader 7` and `8` (2026-11-30, same inputs, `--host default`, 10 threads): every stage of the four
+translated (OoT 42,856, DKB 19,825, Orbitals 23,432, Raging Loop 467), spirv-val clean on all of them.
 
 **Directed roundings' cost.** The games' compiler writes FMUL.RZ by the hundred thousand (OoT 420,706 FMUL.RZ, 1,604
 FADD.RM, 688 FFMA.RZ translated; DKB 242,055 / 3,464 / 1,366; Orbitals 144,624 / 16,673 / 7,104), mostly a
@@ -332,7 +339,8 @@ The ops the recordings lack are hand-made (`gfx/tests/ampere_extra_pack.py`: ATO
 roundings, DSETP, F2F.F16.F32 .RM / .RP; FLO's and VABSDIFF's predicates, VABSDIFF4, IMAD.WIDE / .HI and IDP with a
 negated C, F2FP.SATFINITE, I2IP, F2IP's forms, HMNMX2.FTZ, HFMA2.BF16_V2 .H0_NH1), their outputs computed from the
 definitions (IEEE 754 on exact rationals, PTX's atom.cas; the models CUDA probes on Ada agreed with), not recorded on
-hardware: on the RTX 4060 all 65 ops exact (98,304 rows), the Orin pack 176 of 193 as before. With cooperative matrices the test measures their element order first
+hardware: on the RTX 4060 all 77 ops exact (110,592 rows; the 64-bit atomics' among them), the Orin pack 176 of 193 as
+before. With cooperative matrices the test measures their element order first
 (`cg_shader_mma_probe`; the RTX 4060's: A 0 1 4 5 2 3 6 7, B and C as the console's); `CG_TEST_NO_COOP=1` runs HMMA
 per lane instead.
 

@@ -52,6 +52,8 @@ struct Profile {
     bool support_float32_atomic_add{};
     bool support_native_narrow_global_store{};   // (hookshot) 8/16-bit global stores written directly, not a compare-exchange loop
     bool support_shared_int64_atomics{};
+    bool support_image_int64_atomics{};   // (cradlekit) CgShaderHost.image_int64_atomics
+    bool support_fragment_barycentric{};  // (cradlekit) CgShaderHost.fragment_barycentric
     bool support_derivative_control{};
     bool support_geometry_shader_passthrough{};
     bool support_native_ndc{};

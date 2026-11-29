@@ -161,6 +161,15 @@ typedef struct CgShaderHost {
     // faster, inexact choice for comparison (0, the default: exact)
     uint8_t host_rounding;
     uint8_t pad2_[1];
+    // Optional device features the console's rarer instructions need; 0 (not available) refuses them with a reason
+    uint8_t fragment_barycentric;   // VK_KHR_fragment_shader_barycentric's fragmentShaderBarycentric: LDTRAM (a
+                                    // vertex's attribute, not interpolated) as PerVertexKHR inputs
+    uint8_t shared_int64_atomics;   // VK_KHR_workgroup_memory_explicit_layout's workgroupMemoryExplicitLayout and
+                                    // shaderSharedInt64Atomics: ATOMS .64 (shared memory as 64-bit words where a
+                                    // program needs them)
+    uint8_t image_int64_atomics;    // VK_EXT_shader_image_atomic_int64's shaderImageInt64Atomics: SUATOM / SURED .64
+                                    // on R64UI / R64I images
+    uint8_t pad3_[1];
 } CgShaderHost;
 
 // A question the translation asks about bound state, and its answer
@@ -255,7 +264,8 @@ typedef struct CgShaderResource {
 
 // Image formats (CgShaderResource.format, CG_SHADER_Q_TEXTURE_FORMAT): Eden's ImageFormat
 enum { CG_SHADER_FMT_TYPELESS = 0, CG_SHADER_FMT_R8_UINT, CG_SHADER_FMT_R8_SINT, CG_SHADER_FMT_R16_UINT,
-       CG_SHADER_FMT_R16_SINT, CG_SHADER_FMT_R32_UINT, CG_SHADER_FMT_R32G32_UINT, CG_SHADER_FMT_R32G32B32A32_UINT };
+       CG_SHADER_FMT_R16_SINT, CG_SHADER_FMT_R32_UINT, CG_SHADER_FMT_R32G32_UINT, CG_SHADER_FMT_R32G32B32A32_UINT,
+       CG_SHADER_FMT_R64_UINT };   // (R64_UINT: a 64-bit atomic's image, R64ui; CgShaderHost.image_int64_atomics)
 
 enum {   // CgShaderReflection.builtins: what the stage reads (r) or writes (w) of the fixed varyings
     CG_SHADER_BI_POSITION = 1u << 0,       // w (r in fragment: FragCoord)

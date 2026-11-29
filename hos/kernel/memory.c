@@ -471,6 +471,7 @@ static void own_open(uint64_t page) {
     plat_mutex_unlock(&frz_lock);
 }
 
+#ifdef _WIN32   // the read probe hooks into the Windows fault path only (plat_mem_probe_hooks)
 static int probe_fault(uint64_t a, int write, uint64_t rip) {
     uint32_t *s = prb_slot(a);
     if (!s) return 0;
@@ -499,7 +500,9 @@ static int probe_fault(uint64_t a, int write, uint64_t rip) {
     prb_record(0, a, v, write, guest, rip);
     return 1;
 }
+#endif
 
+#ifdef _WIN32   // the read probe hooks into the Windows fault path only (plat_mem_probe_hooks)
 static int probe_marked(uint64_t a, uint64_t n) {
     for (uint64_t p = a & ~(PAGE - 1); p < a + n; p += PAGE) {
         uint32_t *s = prb_slot(p);
@@ -508,6 +511,7 @@ static int probe_marked(uint64_t a, uint64_t n) {
     prb_add(&prb_acc[0].readable, 1);
     return 1;
 }
+#endif
 
 // counted: a host path that hands the range to the kernel or a driver (logged with its caller); 0: the probe's own
 // write-back about to write the pages (staged_wb_done), which is not an access to count.
@@ -530,9 +534,11 @@ static void prb_release(uint64_t a, uint64_t n, uintptr_t caller, int counted) {
     if (counted && pages) prb_add(&prb_acc[0].rel_calls, 1), prb_add(&prb_acc[0].rel_pages, pages);
 }
 
+#ifdef _WIN32
 static void probe_release(uint64_t a, uint64_t n, uintptr_t caller) { prb_release(a, n, caller, 1); }
 
 static void probe_atexit(void) { mem_probe_log(__atomic_load_n(&mem_probe_frame, __ATOMIC_RELAXED), 1); }
+#endif
 
 int mem_probe_on(void) {
     if (!prb_mode) {

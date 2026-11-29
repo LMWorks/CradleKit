@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The audio services on CradleKit io/audio: audren:u (and aud:u, the Switch 2 SDK's way to it) over the renderer core
+// cio_audren, with IAudioDevice; audout:u over an output stream (cio_audio_stream). The renderer front end is DKB
+// Recomp's runtime/audren.c @ 465a0f1 (from MacNativeGames games/totk/runtime/, MIT, Copyright (c) 2026 MacNativeGames
+// contributors); the audio out service follows Switchbrew's "Audio services" (IAudioOutManager, IAudioOut).
+//
+// Audio out (FMOD's output on the Switch): the game appends PCM buffers (AudioOutBuffer {next, sample buffer,
+// capacity, data size, data offset}); a player thread per open audio out copies each buffer into the output stream
+// as the device takes it, then moves it to the released list and signals the buffer event, as the console does once a
+// buffer has played.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cradleio/cio_audio.h"
+#include "host.h"
+#include "ipc.h"
+#include "ov.h"
+#include "platform.h"
+
+static void need(int ok, const char *what) {
+    if (ok) return;
+    ipc_backtrace();
+    rt_fatal("audio: %s", what);
+}
+
+static IpcBuffer pick(const IpcBuffer *a, unsigned na, const IpcBuffer *b, unsigned nb, unsigned i) {
+    IpcBuffer x = i < na ? a[i] : (IpcBuffer){0}, y = i < nb ? b[i] : (IpcBuffer){0};
+    return x.size ? x : y;
+}
+
+static void audio_start(void) {
+    static int done;
+    if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
+    hos_io_hooks();
+    CioAudioConfig c = {0};
+    cio_audio_configure(&c);
+}
+
+// ---- IAudioRenderer
+typedef struct {
+    CioAudren *r;
+    uint32_t event;   // writable end of the frame event
+    int logged;
+} Renderer;
+
+static void *guest_buffer(void *user, uint64_t addr, uint64_t size) { (void)user; return ipc_guest(addr, size); }
+static void frame_signal(void *user) { kern_event_signal(((Renderer *)user)->event); }
+
+static void renderer_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
+    Renderer *g = s->state;
+    const CioAudrenParameter *p = cio_audren_parameter(g->r);
+    switch (rq->cmd) {
+    case 0: { int32_t v = p->sample_rate; IPC_OUT(rs, v); return; }       // GetSampleRate
+    case 1: { int32_t v = p->sample_count; IPC_OUT(rs, v); return; }      // GetSampleCount
+    case 2: { int32_t v = p->mix_buffer_count; IPC_OUT(rs, v); return; }  // GetMixBufferCount
+    case 3: { uint32_t v = cio_audren_state(g->r); IPC_OUT(rs, v); return; }   // GetState
+    case 4: case 10: {   // RequestUpdate(Auto): out(output), out(performance), in(input)
+        IpcBuffer in = pick(rq->a, rq->na, rq->x, rq->nx, 0);
+        IpcBuffer out = pick(rq->b, rq->nb, rq->c, rq->nc, 0), perf = pick(rq->b, rq->nb, rq->c, rq->nc, 1);
+        need(in.size && out.size, "RequestUpdate buffers");
+        cio_audren_update(g->r, ipc_guest(out.addr, out.size), out.size, perf.size, ipc_guest(in.addr, in.size), in.size);
+        for (unsigned i = 0; i < rq->nc && rq->cmd == 10; i++)
+            if (rq->c[i].size && (i >= rq->nb || !rq->b[i].size))
+                rs->xout[rs->nxout++] = (IpcBuffer){rq->c[i].addr, rq->c[i].size, i};
+        return;
+    }
+    case 5: cio_audren_set_running(g->r, 1); return;   // Start
+    case 6: cio_audren_set_running(g->r, 0); return;   // Stop
+    case 7: rs->copy[rs->ncopy++] = kern_event_readable(g->event); return;   // QuerySystemEvent
+    case 8: cio_audren_set_time_limit(g->r, IPC_ARG(rq, uint32_t, 0)); return;   // SetRenderingTimeLimit
+    case 9: { uint32_t v = cio_audren_time_limit(g->r); IPC_OUT(rs, v); return; }   // GetRenderingTimeLimit
+    case 12: cio_audren_set_voice_drop(g->r, IPC_ARG(rq, float, 0)); return;   // [15.0.0+] Set/GetVoiceDropParameter
+    case 13: { float v = cio_audren_voice_drop(g->r); IPC_OUT(rs, v); return; }
+    case 14: return;   // [23.0.0+] SetAsyncMemoryPoolControlEnabled(bool): memory pools are always synchronous here
+    default: ipc_unimplemented(s, rq);
+    }
+}
+
+static void renderer_close(void *p) {
+    Renderer *g = p;
+    int away = kern_core_away();
+    cio_audren_close(g->r);
+    kern_core_back(&away);
+    kern_handle_close(g->event);
+    free(g);
+}
+
+// ---- IAudioDevice: one output device ("AudioTvOutput")
+static void device_name_out(const IpcRequest *rq, IpcResponse *rs, int with_count) {
+    IpcBuffer b = pick(rq->b, rq->nb, rq->c, rq->nc, 0);
+    const char *name = cio_audio_device_name();
+    int32_t n = 0;
+    if (b.size >= 0x100) {
+        char *o = ipc_guest(b.addr, 0x100);
+        memset(o, 0, 0x100);
+        snprintf(o, 0x100, "%s", name);
+        n = 1;
+        if (rq->nc && (!rq->nb || !rq->b[0].size)) rs->xout[rs->nxout++] = (IpcBuffer){b.addr, 0x100, 0};
+    }
+    if (with_count) IPC_OUT(rs, n);
+}
+
+static void device_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
+    static uint32_t event;
+    switch (rq->cmd) {
+    case 0: case 6: device_name_out(rq, rs, 1); return;   // ListAudioDeviceName(Auto) -> count
+    case 1: case 7: cio_audio_device_set_volume(IPC_ARG(rq, float, 0)); return;   // SetAudioDeviceOutputVolume(Auto)
+    case 2: case 8: { float v = cio_audio_device_volume(); IPC_OUT(rs, v); return; }   // GetAudioDeviceOutputVolume(Auto)
+    case 3: case 10: device_name_out(rq, rs, 0); return;   // GetActiveAudioDeviceName(Auto)
+    case 4: case 11: case 12: {   // QueryAudioDeviceSystemEvent / InputEvent / OutputEvent: never signalled
+        if (!event) event = kern_event_new();
+        rs->copy[rs->ncopy++] = kern_event_readable(event);
+        return;
+    }
+    case 5: { int32_t v = cio_audio_output_channels(); IPC_OUT(rs, v); return; }   // GetActiveChannelCount
+    default: ipc_unimplemented(s, rq);
+    }
+}
+
+// ---- IAudioRendererManager
+static void audren_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
+    switch (rq->cmd) {
+    case 0: {   // OpenAudioRenderer(param, pad, work size, aruid; copy tmem, process; pid)
+        audio_start();
+        CioAudrenParameter p = IPC_ARG(rq, CioAudrenParameter, 0);
+        uint64_t work = IPC_ARG(rq, uint64_t, 0x38);
+        need(rq->ncopy >= 1, "OpenAudioRenderer without a transfer memory handle");
+        IpcTransferMemory *tm = kern_handle_get(rq->copy[0], KERN_TMEM);
+        need(tm && tm->size >= work, "OpenAudioRenderer work buffer is not a transfer memory of the stated size");
+        Renderer *g = calloc(1, sizeof *g);
+        need(g != NULL, "renderer allocation");
+        g->event = kern_event_new();
+        CioAudrenHooks h = {guest_buffer, frame_signal, g, 0};
+        g->r = cio_audren_open(&p, &h);
+        rt_log("audio: renderer open %d Hz x%d, voices %d, sinks %d, REV%d", p.sample_rate, p.sample_count,
+               p.voice_count, p.sink_count, (int)(p.revision >> 24) - '0');
+        rs->move[rs->nmove++] = ipc_session_new("IAudioRenderer", renderer_handler, g, renderer_close);
+        return;
+    }
+    case 1: {   // GetWorkBufferSize(param) -> u64
+        CioAudrenParameter p = IPC_ARG(rq, CioAudrenParameter, 0);
+        uint64_t v = cio_audren_work_buffer_size(&p);
+        IPC_OUT(rs, v);
+        return;
+    }
+    case 2: case 4:   // GetAudioDeviceService(aruid), GetAudioDeviceServiceWithRevisionInfo(revision, aruid)
+        audio_start();
+        rs->move[rs->nmove++] = ipc_session_new("IAudioDevice", device_handler, NULL, NULL);
+        return;
+    default: ipc_unimplemented(s, rq);
+    }
+}
+
+// aud:u (Switch 2): IUserClientSession; command 2 is the renderer manager
+static void aud_user_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
+    if (rq->cmd != 2) ipc_unimplemented(s, rq);
+    rs->move[rs->nmove++] = ipc_session_new("audren:u", audren_handler, NULL, NULL);
+}
+
+// ---- IAudioOut
+enum { OUT_STARTED = 0, OUT_STOPPED = 1 };
+enum { PCM_INT16 = 2 };
+#define OUT_RATE 48000
+#define OUT_MAX 64   // buffers the game may have appended and not yet taken back
+typedef struct { uint64_t next, samples, capacity, size, offset; } AudioOutBuffer;   // the guest's struct
+typedef struct {
+    PlatMutex lock;
+    uint32_t event;                 // writable end of the buffer event
+    int channels, state, running;
+    uint64_t queue[OUT_MAX], released[OUT_MAX];   // guest addresses of AudioOutBuffer
+    int nqueue, nreleased;
+    uint64_t played;                // frames played (GetAudioOutPlayedSampleCount)
+    CioAudioStream *stream;
+    PlatThread *thread;
+} AudioOut;
+
+// The player: takes the oldest appended buffer while the device wants frames, converts it to float into the stream,
+// then releases it and signals the event.
+static void out_thread(void *arg) {
+    AudioOut *o = arg;
+    float *f = NULL;
+    size_t fcap = 0;
+    while (__atomic_load_n(&o->running, __ATOMIC_ACQUIRE)) {
+        int64_t have = 0, target = 0, period = 0;
+        int paced = cio_audio_stream_fill(o->stream, plat_now_ns(), &have, &target, &period);
+        plat_mutex_lock(&o->lock);
+        uint64_t b = o->state == OUT_STARTED && o->nqueue && (!paced || have < target) ? o->queue[0] : 0;
+        plat_mutex_unlock(&o->lock);
+        if (!b) {
+            plat_sleep_ms(2);
+            continue;
+        }
+        const AudioOutBuffer *ab = ipc_guest(b, sizeof *ab);
+        uint64_t bytes = ab->size, frames = bytes / 2 / (uint64_t)o->channels;
+        const int16_t *pcm = ipc_guest(ab->samples + ab->offset, bytes);
+        if (frames * (uint64_t)o->channels > fcap) {
+            fcap = frames * (uint64_t)o->channels;
+            f = realloc(f, fcap * sizeof *f);
+            if (!f) rt_fatal("audio: out of memory for an audio out buffer");
+        }
+        for (uint64_t i = 0; i < frames * (uint64_t)o->channels; i++) f[i] = pcm[i] / 32768.0f;
+        cio_audio_stream_write(o->stream, f, (int)frames);
+        if (!paced) plat_sleep_ms((uint32_t)(frames * 1000 / OUT_RATE));   // no device: keep the console's time
+        plat_mutex_lock(&o->lock);
+        memmove(o->queue, o->queue + 1, (size_t)(o->nqueue - 1) * sizeof *o->queue);
+        o->nqueue--;
+        if (o->nreleased < OUT_MAX) o->released[o->nreleased++] = b;
+        o->played += frames;
+        plat_mutex_unlock(&o->lock);
+        kern_event_signal(o->event);
+    }
+    free(f);
+}
+
+static void out_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
+    AudioOut *o = s->state;
+    switch (rq->cmd) {
+    case 0: { uint32_t v = (uint32_t)o->state; IPC_OUT(rs, v); return; }   // GetAudioOutState
+    case 1: case 2:   // StartAudioOut / StopAudioOut
+        plat_mutex_lock(&o->lock);
+        o->state = rq->cmd == 1 ? OUT_STARTED : OUT_STOPPED;
+        plat_mutex_unlock(&o->lock);
+        cio_audio_stream_set_playing(o->stream, rq->cmd == 1);
+        return;
+    case 3: case 7: {   // AppendAudioOutBuffer(Auto)(u64 tag; in buffer AudioOutBuffer)
+        IpcBuffer b = pick(rq->a, rq->na, rq->x, rq->nx, 0);
+        need(b.size >= sizeof(AudioOutBuffer), "AppendAudioOutBuffer buffer");
+        plat_mutex_lock(&o->lock);
+        need(o->nqueue < OUT_MAX, "more audio out buffers appended than the host keeps");
+        o->queue[o->nqueue++] = b.addr;
+        plat_mutex_unlock(&o->lock);
+        return;
+    }
+    case 4: rs->copy[rs->ncopy++] = kern_event_readable(o->event); return;   // RegisterBufferEvent
+    case 5: case 8: {   // GetReleasedAudioOutBuffers(Auto) -> count; out buffer of guest addresses
+        IpcBuffer b = pick(rq->b, rq->nb, rq->c, rq->nc, 0);
+        uint64_t *out = b.size ? ipc_guest(b.addr, b.size) : NULL;
+        uint32_t max = (uint32_t)(b.size / 8), n = 0;
+        plat_mutex_lock(&o->lock);
+        while (n < max && n < (uint32_t)o->nreleased) out[n] = o->released[n], n++;
+        memmove(o->released, o->released + n, (size_t)(o->nreleased - (int)n) * sizeof *o->released);
+        o->nreleased -= (int)n;
+        plat_mutex_unlock(&o->lock);
+        if (n < max && out) out[n] = 0;
+        if (rq->cmd == 8 && rq->nc && b.size) rs->xout[rs->nxout++] = (IpcBuffer){b.addr, b.size, 0};
+        IPC_OUT(rs, n);
+        return;
+    }
+    case 6: {   // ContainsAudioOutBuffer(u64 tag) -> bool
+        uint64_t tag = IPC_ARG(rq, uint64_t, 0);
+        uint8_t v = 0;
+        plat_mutex_lock(&o->lock);
+        for (int i = 0; i < o->nqueue; i++) v |= o->queue[i] == tag;
+        plat_mutex_unlock(&o->lock);
+        IPC_OUT(rs, v);
+        return;
+    }
+    case 9: { uint32_t v = (uint32_t)o->nqueue; IPC_OUT(rs, v); return; }   // GetAudioOutBufferCount
+    case 10: { uint64_t v = o->played; IPC_OUT(rs, v); return; }           // GetAudioOutPlayedSampleCount
+    case 11: { uint8_t v = 0; IPC_OUT(rs, v); return; }                     // FlushAudioOutBuffers: none pending in the DSP
+    case 12: case 13: return;                                               // Set/GetAudioOutVolume: the player's mix
+    default: ipc_unimplemented(s, rq);
+    }
+}
+
+static void out_close(void *p) {
+    AudioOut *o = p;
+    __atomic_store_n(&o->running, 0, __ATOMIC_RELEASE);
+    int away = kern_core_away();
+    plat_thread_join(o->thread);
+    kern_core_back(&away);
+    cio_audio_stream_close(o->stream);
+    kern_handle_close(o->event);
+    free(o);
+}
+
+// ---- IAudioOutManager (audout:u)
+static void audout_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
+    switch (rq->cmd) {
+    case 0: case 2: {   // ListAudioOuts(Auto) -> count; out buffer of 0x100-byte names
+        IpcBuffer b = pick(rq->b, rq->nb, rq->c, rq->nc, 0);
+        uint32_t n = 0;
+        if (b.size >= 0x100) {
+            char *o = ipc_guest(b.addr, 0x100);
+            memset(o, 0, 0x100);
+            strcpy(o, "DeviceOut");
+            n = 1;
+            if (rq->cmd == 2) rs->xout[rs->nxout++] = (IpcBuffer){b.addr, 0x100, 0};
+        }
+        IPC_OUT(rs, n);
+        return;
+    }
+    case 1: case 3: {   // OpenAudioOut(Auto)(u32 rate, u16 channels, u16 pad, u64 aruid; in name; copy process)
+        audio_start();
+        uint32_t rate = IPC_ARG(rq, uint32_t, 0);
+        uint16_t channels = IPC_ARG(rq, uint16_t, 4);
+        if (!rate) rate = OUT_RATE;
+        if (!channels) channels = 2;
+        need(rate == OUT_RATE, "OpenAudioOut at a rate other than 48000 Hz");
+        need(channels == 2 || channels == 6, "OpenAudioOut with other than 2 or 6 channels");
+        AudioOut *o = calloc(1, sizeof *o);
+        need(o != NULL, "audio out allocation");
+        o->channels = channels;
+        o->state = OUT_STOPPED;
+        o->event = kern_event_new();
+        CioAudioStreamSpec spec = {OUT_RATE, channels, 240};
+        CioAudioStreamInfo info;
+        o->stream = cio_audio_stream_open(&spec, &info);
+        need(o->stream && info.channels == channels, "audio out stream (the device takes another channel count)");
+        o->running = 1;
+        o->thread = plat_thread_new(out_thread, o, "audout");
+        need(o->thread != NULL, "audio out thread");
+        rt_log("audio: audio out open %u Hz x%u on %s", rate, channels, info.device_ok ? info.device : "no device");
+        // out: u32 rate, u32 channels, u32 sample format (PCM int16), u32 state; out buffer: the name
+        uint32_t out[4] = {rate, channels, PCM_INT16, OUT_STOPPED};
+        ipc_out(rs, out, sizeof out);
+        IpcBuffer nb = pick(rq->b, rq->nb, rq->c, rq->nc, 0);
+        if (nb.size) {
+            char *n = ipc_guest(nb.addr, nb.size);
+            snprintf(n, nb.size, "DeviceOut");
+            if (rq->cmd == 3) rs->xout[rs->nxout++] = (IpcBuffer){nb.addr, nb.size, 0};
+        }
+        rs->move[rs->nmove++] = ipc_session_new("IAudioOut", out_handler, o, out_close);
+        return;
+    }
+    default: ipc_unimplemented(s, rq);
+    }
+}
+
+IPC_SERVICE("audren:u", audren_handler);
+IPC_SERVICE("aud:u", aud_user_handler);
+IPC_SERVICE("audout:u", audout_handler);

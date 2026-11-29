@@ -297,6 +297,7 @@ typedef struct CgCoreFrameStats {
     uint64_t version_full;                         // versions refused: the batch's scratch window was full
     uint64_t barriers, barriers_saved;             // full barriers between items, and those narrow barriers left out
     uint64_t index_bounds;                         // indexed draws whose vertex reads were bounded by their indices
+    uint64_t astc_uploads;                         // ASTC levels decoded to RGBA8 on upload (a device without ASTC)
 } CgCoreFrameStats;
 // The counters of the last whole frame (between the last two presents), and the totals since creation
 void cg_core_stats(CgCore *c, CgCoreFrameStats *last, CgCoreFrameStats *total);

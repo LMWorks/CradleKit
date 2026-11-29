@@ -187,6 +187,7 @@ struct Batch {
     // counts the back end adds
     uint64_t draws_skipped, upload_bytes, upload_pages, texture_uploads, texture_upload_bytes;
     uint64_t barriers, barriers_saved;   // full barriers the encoder put between items, and those narrowing left out
+    uint64_t astc_uploads;               // ASTC levels decoded to RGBA8 on upload (a device without ASTC)
     uint64_t gpu_ns;                     // GPU time of batches found done (an earlier batch's, not this one's)
 };
 struct Backend {

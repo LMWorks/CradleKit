@@ -43,6 +43,7 @@ static void be_destroy(void *self) {
     if (v->dev) {
         vkDeviceWaitIdle(v->dev);
         vk_img_destroy_all(v);
+        vk_img_transcoder_destroy(v);
         vk_exec_free(v);
         for (PoolBuf &p : v->pools) vkDestroyBuffer(v->dev, p.buf, nullptr), vkFreeMemory(v->dev, p.a.mem, nullptr);
         v->pools.clear();

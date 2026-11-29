@@ -89,6 +89,7 @@ struct Img {
     uint32_t layers;
     int dirty;           // its storage was written by the CPU: upload before use
     int gpu_written;     // drawn into or copied into by the GPU
+    uint8_t astc_bw = 0, astc_bh = 0, astc_srgb = 0;   // ASTC kept as RGBA8 (the device has no ASTC): the block size
     std::unordered_map<uint64_t, VkImageView> views;
 };
 
@@ -148,6 +149,12 @@ struct Vk {
     int cur_in_pass = 0;                           // inside dynamic rendering: no mid-batch flush possible
     std::vector<uint64_t> pages;   // written pages from the host's query
     std::vector<CgRange> host_written;   // cg_core_written since the last batch
+    // ASTC on a device without it (vk_img.cpp): gfx/post's transcoder decodes the blocks to RGBA8 in astc_out
+    void *transcoder = nullptr;   // AstcTranscoder (vk_astc.h)
+    int transcoder_failed = 0;
+    VkBuffer astc_out = VK_NULL_HANDLE;
+    Alloc astc_out_a;
+    uint64_t astc_out_size = 0;
     VkBuffer zero = VK_NULL_HANDLE;   // 64 KiB of zeros: unbound uniform banks, c0
     Alloc zero_a;
     // images
@@ -176,6 +183,8 @@ struct Vk {
 int vk_dev_init(Vk *v, const char **why);
 void vk_dev_destroy(Vk *v);
 void vk_log(Vk *v, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+void vk_img_transcoder_destroy(Vk *v);
+PFN_vkGetInstanceProcAddr vk_gipa(void);   // the loader's, for the libraries handed this device (gfx/post)
 int vk_alloc(Vk *v, VkMemoryRequirements req, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid, Alloc *a);
 VkBuffer vk_buffer(Vk *v, uint64_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags want, Alloc *a);
 // A command buffer of its own, submitted and waited for (uploads off the batch path: c1 constants, readbacks)

@@ -5,6 +5,7 @@
 // the staging ring, then copied by the batch; again whenever the CPU writes the storage's pages. Depth and stencil
 // images are not uploaded (their packed console layouts are not decoded yet); images in GPU-only memory start cleared.
 #include "vk_int.h"
+#include "vk_astc.h"
 
 namespace cg {
 
@@ -44,6 +45,15 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(v->pd, fmt, &fp);
     VkFormatFeatureFlags ff = fp.optimalTilingFeatures;
+    uint8_t astc_bw = 0, astc_bh = 0, astc_srgb = 0;
+    if (d->format >= 0x79 && d->format <= 0x94 && !(ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+        // ASTC on a device without it (desktop GPUs): kept as RGBA8, decoded on upload by gfx/post's transcoder
+        FormatInfo af = format_info(d->format);
+        astc_bw = af.bw, astc_bh = af.bh, astc_srgb = d->format >= 0x87;
+        fmt = astc_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        vkGetPhysicalDeviceFormatProperties(v->pd, fmt, &fp);
+        ff = fp.optimalTilingFeatures;
+    }
     if (!(ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) && !(ff & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))) {
         vk_log(v, "core: the device has no NVN format %#x (Vulkan %d)", d->format, (int)fmt);
         return nullptr;
@@ -51,6 +61,7 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
     (void)for_attachment;
     Img *im = new Img;
     im->d = *d, im->key = key, im->fmt = fmt, im->aspects = vk_aspects(d->format);
+    im->astc_bw = astc_bw, im->astc_bh = astc_bh, im->astc_srgb = astc_srgb;
     uint32_t layers = d->layers ? d->layers : 1;
     int is3d = d->target == 2, is1d = d->target == 0 || d->target == 3;
     if (d->target == 3) layers = d->height ? d->height : 1;
@@ -105,6 +116,54 @@ static void barrier_img(VkCommandBuffer cb, Img *im, VkImageLayout from) {
     vkCmdPipelineBarrier2(cb, &di);
 }
 
+// gfx/post's transcoder on this device, made at the first ASTC upload; NULL when it cannot be
+static AstcTranscoder *transcoder(Vk *v) {
+    if (v->transcoder || v->transcoder_failed) return (AstcTranscoder *)v->transcoder;
+    const char *why = "";
+    AstcTranscoder *t = vk_astc_create(v->inst, v->pd, v->dev, v->qfam, vk_gipa(), &why);
+    if (!t) {
+        vk_log(v, "core: no ASTC transcoder (%s): ASTC textures stay unset", why);
+        v->transcoder_failed = 1;
+        return nullptr;
+    }
+    v->transcoder = t;
+    vk_log(v, "core: ASTC textures are decoded to RGBA8 on upload (gfx/post transcoder)");
+    return t;
+}
+
+void vk_img_transcoder_destroy(Vk *v) {
+    vk_astc_destroy((AstcTranscoder *)v->transcoder);
+    if (v->astc_out) vkDestroyBuffer(v->dev, v->astc_out, nullptr), vkFreeMemory(v->dev, v->astc_out_a.mem, nullptr);
+    v->transcoder = nullptr, v->astc_out = VK_NULL_HANDLE, v->astc_out_size = 0;
+}
+
+// One level's ASTC blocks (at staging offset so, tight rows of blocks) decoded into astc_out and copied into the image
+static int upload_astc(Vk *v, VkCommandBuffer cb, Img *im, uint32_t level, uint32_t nlayer, uint64_t so, uint64_t bytes) {
+    AstcTranscoder *t = transcoder(v);
+    if (!t) return 0;
+    uint32_t w = mip_w(im->d.width, level), h = mip_w(im->d.height, level);
+    uint64_t need = (uint64_t)w * h * nlayer * 4;
+    if (need > v->astc_out_size) {   // grows; the old one may still be read by batches in flight: wait for them
+        if (v->astc_out) {
+            vkDeviceWaitIdle(v->dev);
+            vkDestroyBuffer(v->dev, v->astc_out, nullptr), vkFreeMemory(v->dev, v->astc_out_a.mem, nullptr);
+        }
+        uint64_t size = need < (16ull << 20) ? 16ull << 20 : (need + 0xfffff) & ~0xfffffull;
+        v->astc_out = vk_buffer(v, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &v->astc_out_a);
+        v->astc_out_size = v->astc_out ? size : 0;
+        if (!v->astc_out) return 0;
+    }
+    vk_barrier_all(cb);   // the staging writes (host) and the last reads of astc_out
+    if (!vk_astc_decode(t, cb, v->staging, so, bytes, v->astc_out, need, w, h, nlayer, im->astc_bw, im->astc_bh, im->astc_srgb))
+        return 0;
+    vk_barrier_all(cb);
+    VkBufferImageCopy c = {0, w, h, {im->aspects, level, 0, nlayer}, {0, 0, 0}, {w, h, 1}};
+    vkCmdCopyBufferToImage(cb, v->astc_out, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    v->batch->astc_uploads++;
+    return 1;
+}
+
 // Outside any pass: a new image gets its layout; a written one its texels from its storage
 void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im) {
     if (!im->dirty) return;
@@ -141,6 +200,11 @@ void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im) {
                       dst + slice * nz * layer, L.row_bytes, slice);
         FormatInfo f = format_info(im->d.format);
         int is1d = im->d.target == 0 || im->d.target == 3;
+        if (im->astc_bw) {   // decoded to RGBA8 on the GPU
+            upload_astc(v, cb, im, l, nlayer, so, need);
+            bytes += need;
+            continue;
+        }
         VkBufferImageCopy c = {so, L.w * f.bw, L.h * f.bh, {im->aspects, l, 0, nlayer}, {0, 0, 0},
                                {mip_w(im->d.width, l), is1d ? 1 : mip_w(im->d.height, l), is3d ? L.d : 1}};
         vkCmdCopyBufferToImage(cb, v->staging, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
@@ -169,7 +233,7 @@ VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment) {
     ci.viewType = attachment ? (na > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D) : view_type(target, na);
     if (im->d.target == 2 && attachment) ci.viewType = VK_IMAGE_VIEW_TYPE_3D;
     ci.format = vw.format ? vk_format(vw.format) : im->fmt;
-    if (ci.format == VK_FORMAT_UNDEFINED) ci.format = im->fmt;
+    if (ci.format == VK_FORMAT_UNDEFINED || im->astc_bw) ci.format = im->fmt;   // (ASTC kept as RGBA8: its format)
     static const VkComponentSwizzle sw[6] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R,
                                              VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
     int ident = !vw.swizzle[0] && !vw.swizzle[1] && !vw.swizzle[2] && !vw.swizzle[3];

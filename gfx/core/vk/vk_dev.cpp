@@ -261,7 +261,9 @@ int vk_dev_init(Vk *v, const char **why) {
         vkAllocateCommandBuffers(v->dev, &ai, &f.cb);
     }
     v->staging_size = 256ull << 20;
-    v->staging = vk_buffer(v, v->staging_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    // (storage: the ASTC transcoder reads its blocks from here)
+    v->staging = vk_buffer(v, v->staging_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &v->staging_a);
     v->zero = vk_buffer(v, 65536, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                         VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &v->zero_a);
@@ -301,6 +303,8 @@ void vk_dev_destroy(Vk *v) {
     vkDestroyInstance(v->inst, nullptr);
     v->dev = VK_NULL_HANDLE;
 }
+
+PFN_vkGetInstanceProcAddr vk_gipa(void) { return gipa; }
 
 int vk_alloc(Vk *v, VkMemoryRequirements req, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid, Alloc *a) {
     for (int pass = 0; pass < 2; pass++)

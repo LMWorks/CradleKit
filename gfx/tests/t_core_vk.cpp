@@ -218,6 +218,48 @@ void narrow_barriers(int no_narrow) {
     cg_core_destroy(c);
 }
 
+// ASTC: the device's own when it has it, else decoded to RGBA8 on upload (gfx/post's transcoder). An 8x8 4x4-block
+// texture of void-extent blocks (one colour each) is copied into an RGBA8 image and read back.
+void astc() {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCore *c = make(0);
+    CgImage t;
+    memset(&t, 0, sizeof t);
+    t.addr = A(2 << 20), t.width = 8, t.height = 8, t.depth = 1, t.levels = 1, t.layers = 1, t.format = 0x79;   // ASTC 4x4
+    t.target = 1, t.size = 512, t.layer_size = 512;   // one GOB, block-linear
+    uint8_t blocks[4][16];
+    const uint16_t rgba[4][4] = {{0xffff, 0x8000, 0, 0xffff}, {0, 0xffff, 0, 0xffff}, {0, 0, 0xffff, 0xffff}, {0x4040, 0x4040, 0x4040, 0xffff}};
+    for (int b = 0; b < 4; b++) {
+        static const uint8_t head[8] = {0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};   // void extent, LDR
+        memcpy(blocks[b], head, 8), memcpy(blocks[b] + 8, rgba[b], 8);
+    }
+    CgView v = whole();
+    CgRegion all = {0, 0, 0, 8, 8, 1};
+    T_CHECK(cg_image_write_texels((uint8_t *)(uintptr_t)t.addr, &t, &v, &all, &blocks[0][0], 32, 64));
+    cg_core_written(c, t.addr, t.size);
+    dirty = 1;
+    r.start();
+    CgRecCopyImage *k = r.put<CgRecCopyImage>(CG_REC_COPY_I2I);
+    k->src = t, k->dst = image(), k->sv = whole(), k->dv = whole();
+    k->sr = CgRegion{0, 0, 0, 8, 8, 1}, k->dr = CgRegion{0, 0, 0, 8, 8, 1};
+    submit(c);
+    CgCoreFrameStats last;
+    cg_core_stats(c, &last, nullptr);
+    printf("t_core_vk: ASTC %s\n", last.astc_uploads ? "decoded by the transcoder" : "native");
+    static uint8_t px[64 * 64 * 4];
+    CgImage i = image();
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    T_CHECK(cg_core_read_image(c, &i, &v, &rg, px, 256, sizeof px));
+    const uint8_t want[4][4] = {{255, 128, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {64, 64, 64, 255}};
+    for (int b = 0; b < 4; b++) {
+        int x = (b & 1) * 4 + 1, y = (b >> 1) * 4 + 2;
+        const uint8_t *p = px + (uint64_t)y * 256 + (uint64_t)x * 4;
+        for (int ch = 0; ch < 4; ch++) T_CHECK(p[ch] == want[b][ch] || p[ch] + 1 == want[b][ch] || p[ch] == want[b][ch] + 1);
+    }
+    cg_core_destroy(c);
+}
+
 }   // namespace
 
 int main(void) {
@@ -235,5 +277,6 @@ int main(void) {
     transfers_versions(1);
     narrow_barriers(0);
     narrow_barriers(1);
+    astc();
     return T_DONE();
 }

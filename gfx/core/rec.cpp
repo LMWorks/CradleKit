@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The recording format's writer, checker and names (cradlegfx/core.h), and the image key.
+#include <string.h>
+
+#include "cradlegfx/core.h"
+
+void *cg_rec_put(CgRecWriter *w, uint32_t op, size_t payload) {
+    size_t sz = (sizeof(CgRecHdr) + payload + 7) & ~(size_t)7;
+    int failed = w->need != w->used || w->used + sz > w->cap;   // full once: stays failed, need keeps counting
+    w->need += sz;
+    if (failed) return nullptr;
+    CgRecHdr *h = (CgRecHdr *)(w->buf + w->used);
+    h->op = op, h->size = (uint32_t)sz;
+    memset(h + 1, 0, sz - sizeof *h);
+    w->used += sz;
+    return h + 1;
+}
+
+void cg_rec_end(CgRecWriter *w) { cg_rec_put(w, CG_REC_END, 0); }
+
+static const char *const names[CG_REC_OP_COUNT] = {
+    "END", "TARGETS", "CLEAR_COLOR", "CLEAR_DS", "VIEWPORTS", "SCISSORS", "DEPTH_RANGES", "PROGRAM", "STATE", "VATTR",
+    "VSTREAM", "STENCIL", "POLY_OFFSET", "BLEND_COLOR", "FLAG", "PRIM_RESTART", "VBUF", "UBO", "SSBO", "TEX", "IMG",
+    "TEX_POOL", "SAMP_POOL", "DRAW", "DRAW_IDX", "DRAW_IDX_IND", "DISPATCH", "BARRIER", "UPDATE", "COPY_BUF",
+    "FILL_BUF", "COPY_B2I", "COPY_I2B", "COPY_I2I", "CLEAR_IMAGE"};
+
+const char *cg_rec_op_name(uint32_t op) { return op < CG_REC_OP_COUNT ? names[op] : "?"; }
+
+int cg_rec_valid(const void *rec, size_t bytes) {
+    const uint8_t *p = (const uint8_t *)rec, *end = p + bytes;
+    if ((uintptr_t)p % 8) return 0;
+    while (p + sizeof(CgRecHdr) <= end) {
+        const CgRecHdr *h = (const CgRecHdr *)p;
+        if (h->size < sizeof *h || h->size % 8 || h->size > (size_t)(end - p) || h->op >= CG_REC_OP_COUNT) return 0;
+        if (h->op == CG_REC_UPDATE) {
+            const CgRecUpdate *u = (const CgRecUpdate *)(h + 1);
+            if (h->size < sizeof *h + sizeof *u || u->size > h->size - sizeof *h - sizeof *u) return 0;
+        }
+        if (h->op == CG_REC_END) return 1;
+        p += h->size;
+    }
+    return 0;
+}
+
+uint64_t cg_image_key(const CgImage *img) {
+    // FNV-1a 64 over the fields that make the image (not its padding)
+    uint64_t h = 0xcbf29ce484222325ull;
+    auto mix = [&h](uint64_t v, int n) {
+        for (int i = 0; i < n; i++) h = (h ^ ((v >> (8 * i)) & 0xff)) * 0x100000001b3ull;
+    };
+    mix(img->addr, 8), mix(img->size, 8), mix(img->layer_size, 8), mix(img->format, 4), mix(img->target, 4);
+    mix(img->width, 4), mix(img->height, 4), mix(img->depth, 4), mix(img->levels, 4), mix(img->layers, 4);
+    mix(img->samples, 4), mix(img->stride, 4), mix(img->linear, 1), mix(img->tile_h, 1), mix(img->tile_d, 1);
+    return h;
+}

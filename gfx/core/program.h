@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Programs: an NVN program's stages, their translations (gfx/shader) and the back end's built object, made on the
+// core's build thread (program.cpp). The submitting thread only reads `state`: a program not ready is a skipped draw.
+#pragma once
+#include "core_int.h"
+#include "cradlegfx/shader.h"
+
+namespace cg {
+
+enum { PROG_PENDING = 0, PROG_READY = 1, PROG_FAILED = 2 };
+
+struct StageBin {
+    uint8_t present = 0;
+    uint32_t stage = 0;             // CG_STAGE_*
+    std::vector<uint8_t> control, code;   // the copies the translation reads
+    CgShaderResult *res = nullptr;
+    const uint32_t *spirv = nullptr;
+    size_t words = 0;
+    const CgShaderReflection *refl = nullptr;
+    uint8_t key[CG_SHADER_KEY_SIZE];
+    uint32_t c1_off = 0, c1_size = 0;   // the stage's compiler constants (bank 1) inside code
+};
+
+struct Program {
+    uint32_t id;
+    StageBin st[CG_STAGES];
+    ProgramSummary sum;
+    uint8_t pair_key[32];           // the pipeline key: the stages' keys, nothing else
+    volatile int state = PROG_PENDING;
+    void *be = nullptr;             // the back end's object (shader objects and layouts)
+    char why[160] = "";
+};
+
+// The back end's part of a program build, on the build thread; 0 fails the program
+typedef int (*BuildFn)(void *be_self, Program *p);
+typedef void (*ReleaseFn)(void *be_self, Program *p);
+
+struct Programs;
+Programs *programs_new(int depth_zero, int sync, BuildFn build, ReleaseFn release, void *be_self,
+                       void (*log)(const char *line));
+void programs_free(Programs *ps);
+uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n);
+void programs_release(Programs *ps, uint32_t id);
+// The summaries by id for the pass builder (pointers stay valid until programs_free)
+const ProgramSummary *const *programs_summaries(Programs *ps, size_t *n);
+Program *programs_get(Programs *ps, uint32_t id);
+// sync: build it now on this thread if it is still pending (replays, shots)
+int programs_ready(Programs *ps, uint32_t id, int sync);
+void programs_depth_mode(Programs *ps, int zero);
+void programs_counts(Programs *ps, uint64_t *ready, uint64_t *pending, uint64_t *failed);
+
+}   // namespace cg

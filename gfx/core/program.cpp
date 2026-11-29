@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Programs and their background build: each stage through gfx/shader, then the back end's object. One build thread
+// takes programs in the order they were added; the submitting thread never translates or builds unless the core was
+// made with sync_pipelines (then it builds the program it waits for itself, as a replay or a shot wants).
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "platform.h"
+#include "program.h"
+
+namespace cg {
+
+struct Programs {
+    std::vector<Program *> list;               // by id; [0] unused
+    std::vector<const ProgramSummary *> sums;  // by id, for the pass builder
+    std::vector<uint32_t> queue;
+    size_t qhead = 0;
+    PlatMutex m;
+    PlatCond cv;
+    PlatThread *thread = nullptr;
+    volatile int quit = 0;
+    int depth_zero, sync;
+    BuildFn build;
+    ReleaseFn release;
+    void *be_self;
+    void (*log)(const char *line);
+    uint64_t ready = 0, failed = 0;
+};
+
+static void logf(Programs *ps, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void logf(Programs *ps, const char *fmt, ...) {
+    char b[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    if (ps->log) ps->log(b);
+    else fprintf(stderr, "%s\n", b);
+}
+
+static void fnv32(uint8_t out[32], const uint8_t *a, size_t n, uint64_t seed) {   // a 256-bit key from FNV lanes
+    for (int lane = 0; lane < 4; lane++) {
+        uint64_t h = 0xcbf29ce484222325ull ^ (seed + (uint64_t)lane * 0x9e3779b97f4a7c15ull);
+        for (size_t i = 0; i < n; i++) h = (h ^ a[i]) * 0x100000001b3ull;
+        memcpy(out + 8 * lane, &h, 8);
+    }
+}
+
+// Translates every stage, fills the summary and lets the back end build its object
+static void build_one(Programs *ps, Program *p) {
+    uint8_t keys[CG_STAGES * CG_SHADER_KEY_SIZE];
+    memset(keys, 0, sizeof keys);
+    for (int s = 0; s < CG_STAGES; s++) {
+        StageBin &b = p->st[s];
+        if (!b.present) continue;
+        CgShaderCode code = {b.control.data(), b.code.data(), (uint32_t)b.code.size(), 0};   // 0: the section's own length
+        CgShaderStageInfo info;
+        memset(&info, 0, sizeof info);
+        info.depth_minus_one_to_one = (uint8_t)!ps->depth_zero;
+        CgShaderStatus st = cg_shader_translate(&code, &info, nullptr, 0, &b.res);
+        if (st != CG_SHADER_OK) {
+            snprintf(p->why, sizeof p->why, "stage %d: %s: %s", s, cg_shader_status_name(st), cg_shader_reason(b.res));
+            p->state = PROG_FAILED;
+            return;
+        }
+        b.spirv = cg_shader_spirv(b.res, &b.words);
+        b.refl = cg_shader_reflection(b.res);
+        memcpy(b.key, b.refl->key, CG_SHADER_KEY_SIZE);
+        memcpy(keys + s * CG_SHADER_KEY_SIZE, b.key, CG_SHADER_KEY_SIZE);
+        StageSummary &ss = p->sum.st[s];
+        ss.present = 1;
+        ss.ubo_mask = b.refl->constant_buffers >> 3;
+        for (uint32_t i = 0; i < b.refl->resource_count; i++) {
+            const CgShaderResource &r = b.refl->resources[i];
+            if (r.kind == CG_SHADER_RES_TEXTURE && r.bank == 2 && r.offset >= 0x20 && (r.offset - 0x20) % 8 == 0 &&
+                (r.offset - 0x20) / 8 < CG_MAX_TEX)
+                ss.tex_mask |= 1u << ((r.offset - 0x20) / 8);
+        }
+        if (s == CG_STAGE_VS) ss.inputs = b.refl->inputs;
+    }
+    fnv32(p->pair_key, keys, sizeof keys, 0x5049504543474b31ull);   // "PIPECGK1": shaders only
+    if (ps->build && !ps->build(ps->be_self, p)) {
+        if (!p->why[0]) snprintf(p->why, sizeof p->why, "the back end could not build it");
+        p->state = PROG_FAILED;
+        return;
+    }
+    p->sum.ready = 1;
+    __atomic_store_n(&p->state, PROG_READY, __ATOMIC_RELEASE);
+}
+
+static void finish_one(Programs *ps, Program *p) {
+    build_one(ps, p);
+    if (p->state == PROG_FAILED) {
+        p->sum.failed = 1;
+        __atomic_fetch_add(&ps->failed, 1, __ATOMIC_RELAXED);
+        logf(ps, "core: program %u failed: %s", p->id, p->why);
+    } else {
+        __atomic_fetch_add(&ps->ready, 1, __ATOMIC_RELAXED);
+    }
+}
+
+static void worker(void *arg) {
+    Programs *ps = (Programs *)arg;
+    for (;;) {
+        plat_mutex_lock(&ps->m);
+        while (!ps->quit && ps->qhead == ps->queue.size()) plat_cond_wait(&ps->cv, &ps->m);
+        if (ps->quit) {
+            plat_mutex_unlock(&ps->m);
+            return;
+        }
+        Program *p = ps->list[ps->queue[ps->qhead++]];
+        plat_mutex_unlock(&ps->m);
+        if (p && __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROG_PENDING) {
+            // claimed by the worker: a sync waiter takes the lock to build it, so build under it
+            plat_mutex_lock(&ps->m);
+            int mine = p->state == PROG_PENDING;
+            if (mine) p->state = -1;   // building
+            plat_mutex_unlock(&ps->m);
+            if (mine) finish_one(ps, p);
+        }
+    }
+}
+
+Programs *programs_new(int depth_zero, int sync, BuildFn build, ReleaseFn release, void *be_self,
+                       void (*log)(const char *line)) {
+    Programs *ps = new Programs;
+    plat_mutex_init(&ps->m);
+    plat_cond_init(&ps->cv);
+    ps->depth_zero = depth_zero, ps->sync = sync, ps->build = build, ps->release = release, ps->be_self = be_self;
+    ps->log = log;
+    ps->list.push_back(nullptr);
+    ps->sums.push_back(nullptr);
+    ps->thread = plat_thread_new(worker, ps, "cg-build");
+    return ps;
+}
+
+void programs_free(Programs *ps) {
+    plat_mutex_lock(&ps->m);
+    ps->quit = 1;
+    plat_cond_broadcast(&ps->cv);
+    plat_mutex_unlock(&ps->m);
+    if (ps->thread) plat_thread_join(ps->thread);
+    for (Program *p : ps->list)
+        if (p) {
+            if (p->be && ps->release) ps->release(ps->be_self, p);
+            for (StageBin &b : p->st)
+                if (b.res) cg_shader_free(b.res);
+            delete p;
+        }
+    delete ps;
+}
+
+static uint32_t u32_at(const std::vector<uint8_t> &v, size_t off) {
+    uint32_t x = 0;
+    if (off + 4 <= v.size()) memcpy(&x, v.data() + off, 4);
+    return x;
+}
+
+uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n) {
+    Program *p = new Program;
+    memset(&p->sum, 0, sizeof p->sum);
+    memset(p->pair_key, 0, sizeof p->pair_key);
+    for (int i = 0; i < n; i++) {
+        const CgStageCode &s = stages[i];
+        if (s.stage >= CG_STAGES || !s.control || !s.code) continue;
+        StageBin &b = p->st[s.stage];
+        b.present = 1, b.stage = s.stage;
+        uint32_t cs = s.control_size ? s.control_size : CG_SHADER_NVN1_CONTROL_SIZE;
+        b.control.assign(s.control, s.control + cs);
+        b.code.assign(s.code, s.code + s.code_size);
+        if (u32_at(b.control, 4) != 0xc9) {   // NVN 1: c1 from +0x700 to +0x704
+            b.c1_off = u32_at(b.control, 0x700);
+            uint32_t end = u32_at(b.control, 0x704);
+            b.c1_size = end > b.c1_off && end <= s.code_size ? end - b.c1_off : 0;
+        }
+    }
+    plat_mutex_lock(&ps->m);
+    p->id = (uint32_t)ps->list.size();
+    ps->list.push_back(p);
+    ps->sums.push_back(&p->sum);
+    ps->queue.push_back(p->id);
+    plat_cond_signal(&ps->cv);
+    plat_mutex_unlock(&ps->m);
+    return p->id;
+}
+
+void programs_release(Programs *ps, uint32_t id) {
+    (void)ps, (void)id;   // kept until the core goes: a recording in flight may still name it
+}
+
+const ProgramSummary *const *programs_summaries(Programs *ps, size_t *n) {
+    *n = ps->sums.size();
+    return ps->sums.data();
+}
+
+Program *programs_get(Programs *ps, uint32_t id) { return id < ps->list.size() ? ps->list[id] : nullptr; }
+
+int programs_ready(Programs *ps, uint32_t id, int sync) {
+    Program *p = programs_get(ps, id);
+    if (!p) return 0;
+    int st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
+    if (st == PROG_READY) return 1;
+    if (st == PROG_FAILED || !sync) return 0;
+    // wait for the worker if it is building this one, else build it here
+    for (;;) {
+        plat_mutex_lock(&ps->m);
+        st = p->state;
+        int mine = st == PROG_PENDING;
+        if (mine) p->state = -1;
+        plat_mutex_unlock(&ps->m);
+        if (mine) {
+            finish_one(ps, p);
+            return p->state == PROG_READY;
+        }
+        if (st == PROG_READY || st == PROG_FAILED) return st == PROG_READY;
+        plat_sleep_ms(1);
+    }
+}
+
+void programs_depth_mode(Programs *ps, int zero) { ps->depth_zero = zero; }
+
+void programs_counts(Programs *ps, uint64_t *ready, uint64_t *pending, uint64_t *failed) {
+    *ready = __atomic_load_n(&ps->ready, __ATOMIC_RELAXED);
+    *failed = __atomic_load_n(&ps->failed, __ATOMIC_RELAXED);
+    size_t total = ps->list.size() - 1;
+    *pending = total > *ready + *failed ? total - *ready - *failed : 0;
+}
+
+}   // namespace cg

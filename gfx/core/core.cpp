@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The core object (cradlegfx/core.h): settings, the bindless table, programs, the pass builder per batch, the back end
+// below it, fences and the frame counters with their periodic log line.
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "core_int.h"
+#include "platform.h"
+#include "program.h"
+
+using namespace cg;
+
+struct CgCore {
+    CgCoreConfig cfg;
+    CgCoreHost host;
+    Bindless bt;
+    Programs *progs = nullptr;
+    Schedule sched;
+    Backend *be = nullptr;
+    uint64_t fence = 0, fence_cpu = 0;   // the last submitted; without a device every batch is done at once
+    CgCoreFrameStats frame, last, total;
+    uint64_t frame_t0 = 0;
+    char name[128] = "";
+};
+
+static CgCore *log_core;   // the log of the core being made, for the program builder's lines
+
+static void core_log(CgCore *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void core_log(CgCore *c, const char *fmt, ...) {
+    char b[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    if (c && c->host.log) c->host.log(c->host.user, b);
+    else fprintf(stderr, "%s\n", b);
+}
+
+static void prog_log(const char *line) { core_log(log_core, "%s", line); }
+
+extern "C" {
+
+CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why) {
+    static const char *none = "";
+    if (why) *why = none;
+    CgCore *c = new CgCore;
+    c->cfg = *cfg;
+    if (host) c->host = *host;
+    else memset(&c->host, 0, sizeof c->host);
+    memset(&c->frame, 0, sizeof c->frame), memset(&c->last, 0, sizeof c->last), memset(&c->total, 0, sizeof c->total);
+    if (!c->cfg.log_every) c->cfg.log_every = 60;
+    log_core = c;
+    BuildFn bf = nullptr;
+    ReleaseFn rf = nullptr;
+    void *bs = nullptr;
+    if (cfg->device == CG_DEVICE_VULKAN) {
+        c->be = vk_backend_new(&c->cfg, &c->host, why);
+        if (!c->be) {
+            delete c;
+            return nullptr;
+        }
+        snprintf(c->name, sizeof c->name, "%s", c->be->device_name(c->be->self));
+        bf = c->be->program_build, rf = c->be->program_release, bs = c->be->self;
+    }
+    c->progs = programs_new(cfg->depth_mode_zero, cfg->sync_pipelines, bf, rf, bs, prog_log);
+    core_log(c, "core: made: device %s, memory %s, passes: target merge %s, hoist %s, clear as load %s%s",
+             c->name[0] ? c->name : "none",
+             cfg->device == CG_DEVICE_NONE ? "none" : "mirror (device-local, written pages through a staging ring)",
+             cfg->no_target_merge ? "off" : "on", cfg->no_hoist ? "off" : "on", cfg->no_clear_load ? "off" : "on",
+             cfg->sync_pipelines ? ", programs built when first drawn (sync)" : "");
+    c->frame_t0 = plat_now_ns();
+    return c;
+}
+
+void cg_core_destroy(CgCore *c) {
+    if (!c) return;
+    cg_core_finish(c);
+    programs_free(c->progs);   // before the back end: it releases the back end's program objects
+    if (c->be) c->be->destroy(c->be->self);
+    if (log_core == c) log_core = nullptr;
+    delete c;
+}
+
+int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible) {
+    if (c->be) c->be->pool_add(c->be->self, addr, size, cpu_visible);
+    return 1;
+}
+void cg_core_pool_remove(CgCore *c, uint64_t addr) {
+    if (c->be) c->be->pool_remove(c->be->self, addr);
+}
+void cg_core_written(CgCore *c, uint64_t addr, uint64_t size) {
+    if (c->be) c->be->written(c->be->self, addr, size);
+}
+
+void cg_core_texture(CgCore *c, uint32_t id, const CgImage *img, const CgView *view) { c->bt.set_texture(id, img, view); }
+void cg_core_sampler(CgCore *c, uint32_t id, const CgSampler *s) { c->bt.set_sampler(id, s); }
+
+uint32_t cg_core_program(CgCore *c, const CgStageCode *stages, int n) { return programs_add(c->progs, stages, n); }
+void cg_core_depth_mode(CgCore *c, int near_is_zero) { programs_depth_mode(c->progs, near_is_zero); }
+void cg_core_program_release(CgCore *c, uint32_t program) { programs_release(c->progs, program); }
+
+uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes, int n) {
+    size_t nprogs;
+    const ProgramSummary *const *sums = programs_summaries(c->progs, &nprogs);
+    BuildEnv env = {&c->bt, sums, nprogs, c->cfg.no_target_merge, c->cfg.no_hoist, c->cfg.no_clear_load};
+    build_passes(env, recs, bytes, n, &c->sched);
+    const Schedule &s = c->sched;
+    CgCoreFrameStats &f = c->frame;
+    f.submits++;
+    for (int i = 0; i < n; i++) f.records += bytes[i];
+    f.passes += s.passes.size(), f.draws += s.draws, f.clears_load += s.clears_load, f.clears_in_pass += s.clears_in_pass;
+    f.dispatches += s.dispatches, f.transfers += s.transfers, f.target_binds += s.target_binds;
+    f.target_merges += s.target_merges, f.hoisted += s.hoisted, f.splits_dep += s.splits_dep;
+    f.splits_feedback += s.feedback_draws, f.splits_other += s.splits_other, f.load_bytes += s.load_bytes;
+    f.store_bytes += s.store_bytes, f.range_merges += s.range_merges;
+    uint64_t v = ++c->fence;
+    if (c->be) {
+        Batch b = {&s, &c->bt, c->progs, c->cfg.sync_pipelines, v, 0, 0, 0, 0, 0};
+        c->be->execute(c->be->self, b);
+        f.draws_skipped += b.draws_skipped, f.upload_bytes += b.upload_bytes, f.upload_pages += b.upload_pages;
+        f.texture_uploads += b.texture_uploads, f.texture_upload_bytes += b.texture_upload_bytes;
+    } else {
+        c->fence_cpu = v;
+    }
+    return v;
+}
+
+uint64_t cg_core_fence_done(CgCore *c) { return c->be ? c->be->fence_done(c->be->self) : c->fence_cpu; }
+int cg_core_fence_wait(CgCore *c, uint64_t value, uint64_t timeout_ns) {
+    return c->be ? c->be->fence_wait(c->be->self, value, timeout_ns) : value <= c->fence_cpu;
+}
+void cg_core_finish(CgCore *c) { cg_core_fence_wait(c, c->fence, UINT64_MAX); }
+
+static void add_stats(CgCoreFrameStats *t, const CgCoreFrameStats &f) {
+    uint64_t *a = (uint64_t *)t;
+    const uint64_t *b = (const uint64_t *)&f;
+    for (size_t i = 0; i < sizeof f / 8; i++) a[i] += b[i];
+}
+
+void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
+    if (c->be && img) c->be->present(c->be->self, img, crop);
+    CgCoreFrameStats &f = c->frame;
+    f.frames = 1;
+    programs_counts(c->progs, &f.pipelines_ready, &f.pipelines_pending, &f.shaders_failed);
+    c->last = f;
+    uint64_t ready = f.pipelines_ready, pending = f.pipelines_pending, failed = f.shaders_failed;
+    f.pipelines_ready = f.pipelines_pending = f.shaders_failed = 0;
+    add_stats(&c->total, f);
+    c->total.pipelines_ready = ready, c->total.pipelines_pending = pending, c->total.shaders_failed = failed;
+    if (c->total.frames % (uint64_t)c->cfg.log_every == 1 || c->cfg.log_every == 1) {
+        const CgCoreFrameStats &l = c->last;
+        core_log(c,
+                 "core: frame %llu: %llu passes, %llu draws (%llu skipped), %llu set-targets (%llu merged), %llu "
+                 "transfers (%llu hoisted), splits %llu dep %llu other, %llu feedback draws, clears %llu as load %llu "
+                 "in pass, attachments %.2f MiB loaded %.2f MiB stored, uploads %.2f MiB (%llu pages, %llu textures "
+                 "%.2f MiB), programs %llu ready %llu pending %llu failed, %llu submits",
+                 (unsigned long long)c->total.frames, (unsigned long long)l.passes, (unsigned long long)l.draws,
+                 (unsigned long long)l.draws_skipped, (unsigned long long)l.target_binds,
+                 (unsigned long long)l.target_merges, (unsigned long long)l.transfers, (unsigned long long)l.hoisted,
+                 (unsigned long long)l.splits_dep, (unsigned long long)l.splits_other,
+                 (unsigned long long)l.splits_feedback, (unsigned long long)l.clears_load,
+                 (unsigned long long)l.clears_in_pass, l.load_bytes / 1048576.0, l.store_bytes / 1048576.0,
+                 l.upload_bytes / 1048576.0, (unsigned long long)l.upload_pages, (unsigned long long)l.texture_uploads,
+                 l.texture_upload_bytes / 1048576.0, (unsigned long long)ready, (unsigned long long)pending,
+                 (unsigned long long)failed, (unsigned long long)l.submits);
+    }
+    memset(&c->frame, 0, sizeof c->frame);
+}
+
+int cg_core_read_image(CgCore *c, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
+                       uint64_t row_bytes, uint64_t img_bytes) {
+    if (c->be && c->be->read_image(c->be->self, img, view, r, dst, row_bytes, img_bytes)) return 1;
+    int h = r->h > 0 ? r->h : 1, d = r->d > 0 ? r->d : 1;
+    for (int z = 0; z < d; z++) memset(dst + (uint64_t)z * img_bytes, 0, row_bytes * (uint64_t)h);
+    return 0;
+}
+
+void cg_core_stats(CgCore *c, CgCoreFrameStats *last, CgCoreFrameStats *total) {
+    if (last) *last = c->last;
+    if (total) *total = c->total;
+}
+
+const char *cg_core_device_name(CgCore *c) { return c->name; }
+
+int cg_core_vulkan(CgCore *c, CgCoreVulkan *out) {
+    memset(out, 0, sizeof *out);
+    out->video_family = UINT32_MAX;
+    return c->be && c->be->vulkan ? c->be->vulkan(c->be->self, out) : 0;
+}
+void cg_core_queue_lock(CgCore *c) {
+    if (c->be && c->be->queue_lock) c->be->queue_lock(c->be->self, 1);
+}
+void cg_core_queue_unlock(CgCore *c) {
+    if (c->be && c->be->queue_lock) c->be->queue_lock(c->be->self, 0);
+}
+
+}   // extern "C"

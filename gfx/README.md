@@ -25,7 +25,7 @@ Work in progress. What exists today is listed per component below; everything el
 
 | Component | What it is |
 |---|---|
-| `core/` | Version and shared definitions |
+| `core/` | The graphics core: the recording format, the pass builder with byte-exact dependency tracking, the bindless table, programs and their background build, the memory layer, and the back ends below the formed pass stream (`vk/`); `include/cradlegfx/core.h`, `core/README.md` |
 | `cap/` | NVN capture and replay: records a game's NVN calls and the memory they read, replays them into any renderer without the game, and compares the pictures (`cap/README.md`) |
 | `driver/` | The driver kit: the PS5 RADV recipe and patches, the driver preset, the Vulkan trampolines, the display surface, the driver fault list (`driver/README.md`) |
 | `shader/` | The shader translator: an NVN 2 stage (Ampere SM86 code) or an NVN 1 stage (Maxwell code) to SPIR-V and its reflection, with Eden's recompiler as Grapnel runs it, state independent, and its command line `tests/x_shader_tool` (`include/cradlegfx/shader.h`, `shader/README.md`). The one component built with C++ exceptions, caught inside it |

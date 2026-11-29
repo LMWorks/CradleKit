@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The core's internal interface: the backend-neutral parts (formats, block-linear layout, byte ranges, the bindless
+// table, program summaries, the pass builder and its schedule) and the back-end boundary below the schedule.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <vector>
+
+#include "cradlegfx/core.h"
+
+namespace cg {
+
+// ---- formats (format.cpp)
+enum { FMT_COLOR_FLOAT, FMT_COLOR_INT, FMT_DEPTH, FMT_STENCIL, FMT_DEPTH_STENCIL, FMT_COMPRESSED };
+struct FormatInfo {
+    uint8_t bpb, bw, bh;   // bytes a block, block width and height in texels (1 x 1 uncompressed); bpb 0: unknown
+    uint8_t kind;          // FMT_*
+};
+FormatInfo format_info(uint32_t nvn_format);
+
+// ---- the Tegra block-linear layout (blocklinear.cpp)
+struct LevelLayout {
+    uint64_t offset, size;   // of the level inside one layer
+    uint32_t w, h, d;        // in blocks (texels for uncompressed formats); d: 3D slices
+    uint32_t row_bytes;      // w * bpb
+    uint8_t th, td;          // block height and depth (log2 GOBs) the level uses
+    uint8_t bpb;
+};
+// The level's place and shape; 0 when the format is unknown or the level is past the image's
+int level_layout(const CgImage *img, uint32_t level, LevelLayout *out);
+// Byte offset of block (x, y, z) of a level, x in bytes, inside the level
+uint64_t bl_offset(const LevelLayout &L, uint32_t xb, uint32_t y, uint32_t z);
+// The level's slices z0 .. z0 + nz - 1 between block-linear (src: the level's first byte, size L.size) and tight
+// rows (dst: row_pitch a row, slice_pitch a slice). Pitch images (img->linear) are row copies.
+void deswizzle(const CgImage *img, const LevelLayout &L, const uint8_t *src, uint32_t z0, uint32_t nz, uint8_t *dst,
+               uint64_t row_pitch, uint64_t slice_pitch);
+void swizzle(const CgImage *img, const LevelLayout &L, uint8_t *dst, uint32_t z0, uint32_t nz, const uint8_t *src,
+             uint64_t row_pitch, uint64_t slice_pitch);
+
+// ---- byte ranges (ranges.cpp): a set of [lo, hi) intervals, sorted and merged, of fixed capacity. When it is full
+// the two closest neighbours merge (over the gap between them: never "everything"); merges counts that.
+struct RangeSet {
+    static const int CAP = 1024;
+    uint64_t lo[CAP], hi[CAP];
+    int n = 0;
+    uint64_t merges = 0;
+    void clear() { n = 0; }
+    void add(uint64_t a, uint64_t b);
+    int overlaps(uint64_t a, uint64_t b) const;
+};
+
+// ---- the bindless table (bindless.cpp): NVN's texture and sampler pools as one table indexed by handle
+struct TexEntry {
+    CgImage img;
+    CgView view;
+    uint64_t key;    // cg_image_key
+    uint32_t gen;    // changes with the entry
+    uint8_t valid;
+};
+struct SampEntry {
+    CgSampler s;
+    uint32_t gen;
+    uint8_t valid;
+};
+struct Bindless {
+    std::vector<TexEntry> tex;
+    std::vector<SampEntry> samp;
+    uint64_t patches = 0;   // entries written (each a patch of the back end's table)
+    void set_texture(uint32_t id, const CgImage *img, const CgView *view);
+    void set_sampler(uint32_t id, const CgSampler *s);
+    const TexEntry *texture(uint32_t id) const { return id < tex.size() && tex[id].valid ? &tex[id] : nullptr; }
+    const SampEntry *sampler(uint32_t id) const { return id < samp.size() && samp[id].valid ? &samp[id] : nullptr; }
+};
+static inline uint32_t handle_tex(uint64_t h) { return (uint32_t)(h & 0xfffff); }
+static inline uint32_t handle_samp(uint64_t h) { return (uint32_t)((h >> 20) & 0xfff); }
+
+// ---- what the core knows of a program's stages once translated (shaders.cpp fills it)
+struct StageSummary {
+    uint8_t present;
+    uint32_t ubo_mask;   // user uniform slots read (bit i: NVN uniform slot i = constant bank i + 3)
+    uint32_t tex_mask;   // texture slots read (bit i: c2 handle 0x20 + 8 i)
+    uint32_t inputs;     // vertex stage: attributes read
+};
+struct ProgramSummary {
+    uint8_t ready, failed;
+    StageSummary st[CG_STAGES];
+};
+
+// ---- the pass builder (pass.cpp): one batch's records to passes and a schedule, pure logic
+enum { LOAD_LOAD = 0, LOAD_CLEAR = 1 };
+struct Attach {
+    CgImage img;
+    CgView view;
+    uint64_t key;
+    uint64_t lo, hi;         // the bytes it covers (the view's layers)
+    uint32_t w, h;           // of the view's level
+};
+enum { SPLIT_NONE = 0, SPLIT_TARGETS, SPLIT_DEP, SPLIT_FEEDBACK, SPLIT_BARRIER, SPLIT_OTHER };
+struct Pass {
+    uint32_t ncolor;
+    uint8_t has_color[CG_MAX_COLOR], has_depth;
+    Attach color[CG_MAX_COLOR], depth;
+    uint8_t load[CG_MAX_COLOR], load_depth, load_stencil;   // LOAD_*
+    union { float f[4]; uint32_t u[4]; } clear[CG_MAX_COLOR];
+    float clear_depth;
+    uint32_t clear_stencil;
+    uint32_t w, h;
+    uint32_t draws, clears_in_pass;
+    uint8_t begun_by;        // SPLIT_*: why the pass before it ended (SPLIT_NONE: it is the batch's first)
+};
+enum { IT_BEGIN, IT_END, IT_REC };
+struct Item {
+    uint32_t kind;           // IT_*
+    uint32_t pass;           // IT_BEGIN / IT_END: the pass
+    const CgRecHdr *rec;     // IT_REC
+};
+struct BuildEnv {
+    const Bindless *bt;
+    const ProgramSummary *const *progs;   // by program id; NULL entries: unknown
+    size_t nprogs;
+    int no_target_merge, no_hoist, no_clear_load;
+};
+struct Schedule {
+    std::vector<Pass> passes;
+    std::vector<Item> items;
+    // counts of this batch (added to the frame's)
+    uint64_t draws, clears_load, clears_in_pass, dispatches, transfers, target_binds, target_merges, hoisted;
+    uint64_t splits_dep, splits_feedback, splits_barrier, splits_other, feedback_draws, load_bytes, store_bytes;
+    uint64_t range_merges;
+    void reset();
+};
+// Forms the passes of n recordings run in order as one batch. The schedule's items point into the recordings.
+void build_passes(const BuildEnv &env, const void *const *recs, const size_t *bytes, int n, Schedule *out);
+// Bytes of one attachment's level (load and store traffic)
+uint64_t attach_bytes(const Attach &a);
+
+// ---- the back end, below the schedule (vk/, and none): one call per batch, never per draw
+struct Programs;
+struct Program;
+struct Batch {
+    const Schedule *s;
+    const Bindless *bt;
+    Programs *progs;
+    int sync;                // build programs not ready on this thread instead of skipping their draws
+    uint64_t fence;          // the value the batch signals
+    // counts the back end adds
+    uint64_t draws_skipped, upload_bytes, upload_pages, texture_uploads, texture_upload_bytes;
+};
+struct Backend {
+    const char *name;
+    void *self;
+    // the batch: encode the schedule and submit it, signalling b.fence
+    void (*execute)(void *self, Batch &b);
+    uint64_t (*fence_done)(void *self);
+    int (*fence_wait)(void *self, uint64_t value, uint64_t timeout_ns);
+    void (*present)(void *self, const CgImage *img, const int crop[4]);
+    int (*read_image)(void *self, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
+                      uint64_t row_bytes, uint64_t img_bytes);
+    void (*pool_add)(void *self, uint64_t addr, uint64_t size, int cpu_visible);
+    void (*pool_remove)(void *self, uint64_t addr);
+    void (*written)(void *self, uint64_t addr, uint64_t size);
+    void (*destroy)(void *self);
+    const char *(*device_name)(void *self);
+    // on the core's build thread (or the submitting one when it waits): the program's object from its translations
+    int (*program_build)(void *self, Program *p);
+    int (*vulkan)(void *self, CgCoreVulkan *out);   // NULL: not a Vulkan back end
+    void (*queue_lock)(void *self, int lock);
+    void (*program_release)(void *self, Program *p);
+};
+Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why);   // vk/vk_core.cpp
+
+}   // namespace cg

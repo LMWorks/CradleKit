@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The graphics core (gfx/core/, its README.md has the design): an NVN front end's command recordings in, one GPU
+// back end's work out. Everything above the formed pass stream is written once here, backend-neutral: the recording
+// format, the pass builder and its byte-exact dependency tracking, the bindless texture and sampler table, the memory
+// layer's page generations, descriptor generations, pipeline keys and the background shader and pipeline builds. A
+// back end (gfx/core/vk/ now, gfx/core/metal/ later) only makes buffers, images and heaps, builds pipelines from shader
+// binaries, encodes descriptors, draws, dispatches, copies and barriers, submits, fences and presents.
+//
+// Values are NVN's own numbers wherever NVN has one (formats, texture targets, primitive types, blend factors,
+// compare functions, sampler filters...): both NVN generations share them, and the front end then copies them through.
+//
+// Threads: one core is driven by one thread at a time (the front end's submit and present path); its background
+// translation and build threads are its own. Nothing on the submit path allocates once its arenas reached their size.
+// A core can be destroyed and made again in the same process.
+#ifndef CRADLEGFX_CORE_H
+#define CRADLEGFX_CORE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ---- resources, described by value
+
+// An image as the front end laid it out in GPU memory. Two descriptions with the same storage and the same fields
+// are the same image (cg_image_key); its bytes [addr, addr + size) are what the dependency tracker follows.
+typedef struct CgImage {
+    uint64_t addr;            // GPU address of its storage (== the guest address in a CPU-visible pool)
+    uint64_t size;            // bytes of its storage, every layer and level
+    uint64_t layer_size;      // bytes of one layer (array images)
+    uint32_t format;          // NVNformat
+    uint32_t target;          // NVNtextureTarget
+    uint32_t width, height, depth;   // depth: 3D depth or array layers as NVN counts them
+    uint32_t levels, layers;  // levels >= 1; layers >= 1 (6 per cube)
+    uint32_t samples;         // 0 or 1: single-sampled
+    uint32_t stride;          // pitch images: bytes a row
+    uint8_t linear;           // pitch storage instead of block-linear
+    uint8_t tile_h, tile_d;   // block-linear: log2 of the block height and depth in GOBs (level 0)
+    uint8_t pad_;
+    uint32_t flags;           // NVNtextureFlags
+} CgImage;
+
+// A view of an image: a range of levels and layers, a format and target to read it as, a swizzle
+typedef struct CgView {
+    uint16_t base_level, levels;     // levels 0: to the last
+    uint16_t base_layer, layers;     // layers 0: to the last
+    uint32_t format;                 // 0: the image's
+    uint8_t target;                  // 0xff: the image's
+    uint8_t swizzle[4];              // NVNtextureSwizzle per channel; all 0: identity
+    uint8_t ds_mode;                 // NVNtextureDepthStencilMode
+    uint8_t pad_[2];
+} CgView;
+
+typedef struct CgSampler {
+    uint8_t min_filter, mag_filter;  // NVNminFilter, NVNmagFilter
+    uint8_t wrap[3];                 // NVNwrapMode s, t, r
+    uint8_t compare_mode, compare_func, reduction;
+    float lod_min, lod_max, lod_bias, max_anisotropy;
+    float border[4];
+} CgSampler;
+
+// ---- the recording format
+// A recording is a sequence of 8-byte-aligned records {CgRecHdr, payload}, CG_REC_END last. The front end writes them
+// (cg_rec_* in core/rec.cpp help); the core reads them only at submit. Addresses are GPU addresses; images, views
+// and samplers are by value, so a record never points at front-end objects.
+typedef struct CgRecHdr {
+    uint32_t op;     // CgRecOp
+    uint32_t size;   // bytes of the record with its header, a multiple of 8
+} CgRecHdr;
+
+typedef enum CgRecOp {
+    CG_REC_END = 0,
+    // targets and clears
+    CG_REC_TARGETS,        // CgRecTargets
+    CG_REC_CLEAR_COLOR,    // CgRecClearColor: the bound target, scissored
+    CG_REC_CLEAR_DS,       // CgRecClearDs
+    // fixed-function state
+    CG_REC_VIEWPORTS,      // CgRecViewports
+    CG_REC_SCISSORS,       // CgRecScissors
+    CG_REC_DEPTH_RANGES,   // CgRecDepthRanges
+    CG_REC_PROGRAM,        // CgRecProgram
+    CG_REC_STATE,          // CgRecState: one NVN state object's packed fields
+    CG_REC_VATTR,          // CgRecVattr
+    CG_REC_VSTREAM,        // CgRecVstream
+    CG_REC_STENCIL,        // CgRecStencil
+    CG_REC_POLY_OFFSET,    // CgRecPolyOffset
+    CG_REC_BLEND_COLOR,    // CgRecBlendColor
+    CG_REC_FLAG,           // CgRecFlag: one boolean state
+    CG_REC_PRIM_RESTART,   // CgRecPrimRestart
+    // bindings
+    CG_REC_VBUF,           // CgRecVbuf
+    CG_REC_UBO,            // CgRecBuf
+    CG_REC_SSBO,           // CgRecBuf
+    CG_REC_TEX,            // CgRecHandles: combined texture handles (texture id | sampler id << 20)
+    CG_REC_IMG,            // CgRecHandles: image handles (texture pool ids)
+    CG_REC_TEX_POOL,       // CgRecPool
+    CG_REC_SAMP_POOL,      // CgRecPool
+    // work
+    CG_REC_DRAW,           // CgRecDraw
+    CG_REC_DRAW_IDX,       // CgRecDrawIdx
+    CG_REC_DRAW_IDX_IND,   // CgRecDrawIdxInd
+    CG_REC_DISPATCH,       // CgRecDispatch
+    CG_REC_BARRIER,        // CgRecBarrier
+    CG_REC_UPDATE,         // CgRecUpdate: bytes written at a GPU address in command order
+    CG_REC_COPY_BUF,       // CgRecCopyBuf
+    CG_REC_FILL_BUF,       // CgRecFillBuf
+    CG_REC_COPY_B2I,       // CgRecCopyBufImage: buffer to image
+    CG_REC_COPY_I2B,       // CgRecCopyBufImage: image to buffer
+    CG_REC_COPY_I2I,       // CgRecCopyImage
+    CG_REC_CLEAR_IMAGE,    // CgRecClearImage
+    CG_REC_OP_COUNT
+} CgRecOp;
+
+// Stages as NVN numbers them (NVNshaderStage; gfx/shader's CgShaderStage too)
+enum { CG_STAGE_VS = 0, CG_STAGE_FS, CG_STAGE_GS, CG_STAGE_TCS, CG_STAGE_TES, CG_STAGE_CS, CG_STAGES };
+#define CG_MAX_COLOR 8
+#define CG_MAX_VERTEX 16
+#define CG_MAX_UBO 18
+#define CG_MAX_TEX 32
+
+typedef struct CgRecTargets {
+    uint32_t ncolor;          // colour slots given; a slot with has_color 0 is empty
+    uint8_t has_color[CG_MAX_COLOR], has_depth, pad_[7];
+    CgImage color[CG_MAX_COLOR];
+    CgView color_view[CG_MAX_COLOR];
+    CgImage depth;
+    CgView depth_view;
+} CgRecTargets;
+typedef struct CgRecClearColor { int32_t slot, mask; uint32_t is_int, pad_; union { float f[4]; uint32_t u[4]; } c; } CgRecClearColor;
+typedef struct CgRecClearDs { float depth; int32_t depth_mask, stencil, stencil_mask; } CgRecClearDs;
+typedef struct CgRecViewports { int32_t first, n; float v[16][4]; } CgRecViewports;   // x, y, w, h
+typedef struct CgRecScissors { int32_t first, n; int32_t r[16][4]; } CgRecScissors;   // x, y, w, h
+typedef struct CgRecDepthRanges { int32_t first, n; float r[16][2]; } CgRecDepthRanges;
+typedef struct CgRecProgram { uint32_t program, stages; } CgRecProgram;   // cg_core_program; stages: NVNshaderStageBits
+// One NVN state object, its fields unpacked into v[] (NVN's numbers):
+//   CG_STATE_BLEND   target, src rgb, dst rgb, src alpha, dst alpha, equation rgb, equation alpha (NVNblendFunc/Equation)
+//   CG_STATE_COLOR   blend enable (bit per target), logic op, alpha test function (NVNalphaFunc)
+//   CG_STATE_CHMASK  channel mask, 4 bits a target (r 1, g 2, b 4, a 8)
+//   CG_STATE_MS      enable, samples, alpha to coverage, its dither, raster samples
+//   CG_STATE_POLY    cull face (NVNface), front face (NVNfrontFace), polygon mode, offset enables (bits)
+//   CG_STATE_DS      depth test, depth write, depth func, stencil test, stencil func front, back, then fail, depth fail,
+//                    pass ops front (v[6..8]) and back (v[9..11]) (NVNdepthFunc, NVNstencilFunc, NVNstencilOp)
+//   CG_STATE_POINT_SIZE, CG_STATE_LINE_WIDTH, CG_STATE_ALPHA_REF: f[0]
+enum { CG_STATE_BLEND, CG_STATE_COLOR, CG_STATE_CHMASK, CG_STATE_MS, CG_STATE_POLY, CG_STATE_DS, CG_STATE_POINT_SIZE,
+       CG_STATE_ALPHA_REF, CG_STATE_LINE_WIDTH, CG_STATE_KINDS };
+typedef struct CgRecState { int32_t kind, pad_; union { uint32_t v[12]; float f[12]; }; } CgRecState;
+// One vertex attribute: NVNformat, offset in its stream, stream; fmt 0 disables it
+typedef struct CgVattr { uint32_t format, offset, stream; } CgVattr;
+typedef struct CgRecVattr { int32_t first, n; CgVattr a[CG_MAX_VERTEX]; } CgRecVattr;
+typedef struct CgRecVstream { int32_t first, n; uint32_t stride[CG_MAX_VERTEX], divisor[CG_MAX_VERTEX]; } CgRecVstream;
+typedef struct CgRecStencil { int32_t face, which, value, pad_; } CgRecStencil;   // which: 0 value mask, 1 write mask, 2 reference
+typedef struct CgRecPolyOffset { float factor, units, clamp, pad_; } CgRecPolyOffset;
+typedef struct CgRecBlendColor { float rgba[4]; } CgRecBlendColor;
+enum { CG_FLAG_DEPTH_CLAMP, CG_FLAG_RASTER_DISCARD, CG_FLAG_RENDER_ENABLE, CG_FLAGS };
+typedef struct CgRecFlag { int32_t flag, value; } CgRecFlag;
+typedef struct CgRecPrimRestart { int32_t enable; uint32_t index; } CgRecPrimRestart;
+typedef struct CgRange { uint64_t addr, size; } CgRange;
+typedef struct CgRecVbuf { int32_t first, n; CgRange r[CG_MAX_VERTEX]; } CgRecVbuf;
+typedef struct CgRecBuf { int32_t stage, index; CgRange r; } CgRecBuf;   // CG_STAGE_*, slot
+typedef struct CgRecHandles { int32_t stage, first, n, pad_; uint64_t h[CG_MAX_TEX]; } CgRecHandles;
+typedef struct CgRecPool { uint64_t addr; uint32_t count, pad_; } CgRecPool;   // the descriptor pool's place (id base)
+// prim: NVNdrawPrimitive; index type: NVNindexType
+typedef struct CgRecDraw { int32_t prim, first, count, base_instance, instances, pad_; } CgRecDraw;
+typedef struct CgRecDrawIdx { int32_t prim, index_type, count, base_vertex, base_instance, instances; uint64_t ibuf; } CgRecDrawIdx;
+typedef struct CgRecDrawIdxInd { int32_t prim, index_type; uint64_t ibuf, ind; } CgRecDrawIdxInd;
+typedef struct CgRecDispatch { int32_t x, y, z, pad_; uint64_t ind; } CgRecDispatch;   // ind != 0: indirect
+typedef struct CgRecBarrier { int32_t bits, pad_; } CgRecBarrier;   // NVNbarrierBits
+typedef struct CgRecUpdate { uint64_t dst, size; } CgRecUpdate;      // followed by size bytes (padded)
+typedef struct CgRecCopyBuf { uint64_t src, dst, size; } CgRecCopyBuf;
+typedef struct CgRecFillBuf { uint64_t dst, size; uint32_t value, pad_; } CgRecFillBuf;
+// A copy region as NVN gives it: x, y, z, width, height, depth (texels; layers in z for arrays)
+typedef struct CgRegion { int32_t x, y, z, w, h, d; } CgRegion;
+typedef struct CgRecCopyBufImage { uint64_t buf; int64_t row_stride, img_stride; CgImage img; CgView view; CgRegion r; int32_t flags, pad_; } CgRecCopyBufImage;
+typedef struct CgRecCopyImage { CgImage src, dst; CgView sv, dv; CgRegion sr, dr; int32_t flags, pad_; } CgRecCopyImage;
+typedef struct CgRecClearImage { CgImage img; CgView view; CgRegion r; int32_t mask, is_int; union { float f[4]; uint32_t u[4]; } c; } CgRecClearImage;
+
+// The writer: records into a caller's buffer. cg_rec_put returns the payload (zeroed), NULL when the buffer is full
+// (the writer then keeps failing and cg_rec_bytes says how much it needed).
+typedef struct CgRecWriter { uint8_t *buf; size_t cap, used, need; } CgRecWriter;
+void *cg_rec_put(CgRecWriter *w, uint32_t op, size_t payload);
+void cg_rec_end(CgRecWriter *w);   // CG_REC_END
+// Checks a recording: every size in range and aligned, ops known, END last. 1 when valid.
+int cg_rec_valid(const void *rec, size_t bytes);
+const char *cg_rec_op_name(uint32_t op);
+uint64_t cg_image_key(const CgImage *img);   // FNV-1a over the description
+// CPU texel access to an image's storage in host-addressable memory (base: where its first byte is): a region of the
+// view's level (its first layer plus the region's z) from or to tightly packed rows of row_bytes, images of img_bytes,
+// through the block-linear layout. 0 when the format or region is not one it can address.
+int cg_image_write_texels(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r, const uint8_t *src,
+                          uint64_t row_bytes, uint64_t img_bytes);
+int cg_image_read_texels(const uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
+                         uint64_t row_bytes, uint64_t img_bytes);
+
+// ---- the core
+
+typedef enum CgDevice {
+    CG_DEVICE_NONE = 0,   // no GPU: the core forms the pass stream and counts it (offline tools, CPU-side tests)
+    CG_DEVICE_VULKAN,
+} CgDevice;
+
+// How CPU-visible pools reach the GPU (gfx/core/README.md, "Memory"); per platform, chosen at run time
+typedef enum CgMemMode {
+    CG_MEM_AUTO = 0,
+    CG_MEM_MIRROR,     // a device-local copy; the pages the CPU wrote go up through a staging ring, in GPU order
+    CG_MEM_SHADOW,     // a host-visible copy the GPU reads in place; the pages the CPU wrote are copied into it (not yet)
+    CG_MEM_IMPORT,     // the guest pages themselves, imported (unified memory; not yet)
+} CgMemMode;
+
+typedef struct CgCoreHost {
+    void *user;
+    // Pages the CPU wrote in [addr, addr + size) since the last call for that range, which resets them: up to max
+    // 4 KiB page addresses into pages, the count returned; UINT64_MAX when the range has no write tracking (the core
+    // then takes every page as written).
+    uint64_t (*written)(void *user, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max);
+    void (*log)(void *user, const char *line);   // one line, no newline; NULL: stderr
+} CgCoreHost;
+
+typedef struct CgCoreConfig {
+    CgDevice device;
+    CgMemMode mem_mode;
+    int depth_mode_zero;      // the game asked for NVN's 0..1 depth (DeviceSetDepthMode NEAR_IS_ZERO); else -1..1
+    int window;               // present into io/window's window (cradleio/cio_window.h); 0: offscreen only
+    int sync_pipelines;       // translate and build on the submitting thread instead of skipping draws (replays, shots)
+    const char *cache_dir;    // shader and pipeline caches; NULL: none
+    // Switches of the pass builder (gfx/core/README.md "Switches"); 0 keeps a rule on
+    int no_target_merge;      // rule 1: every SetRenderTargets ends the pass
+    int no_hoist;             // rule 2: every non-draw operation ends the pass
+    int no_clear_load;        // rule 4: clears are recorded in the pass instead of becoming its load action
+    int log_every;            // frames between the periodic counter lines (0: 60)
+} CgCoreConfig;
+
+typedef struct CgCore CgCore;
+
+// NULL with *why set when the device cannot be made
+CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why);
+void cg_core_destroy(CgCore *c);   // waits for the GPU; everything the core made goes
+
+// Memory pools: [addr, addr + size) is GPU memory; cpu_visible: guest memory at the same address the CPU writes
+// (its pages are uploaded when written); otherwise GPU-only memory the core keeps device-local. 0 on failure.
+int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible);
+void cg_core_pool_remove(CgCore *c, uint64_t addr);
+void cg_core_written(CgCore *c, uint64_t addr, uint64_t size);   // the host wrote these bytes of a pool
+
+// The bindless table: NVN's texture and sampler pools as one handle-indexed table (patched per entry)
+void cg_core_texture(CgCore *c, uint32_t id, const CgImage *img, const CgView *view);   // img NULL: the entry goes
+void cg_core_sampler(CgCore *c, uint32_t id, const CgSampler *s);
+
+// Programs: the stages' control sections and code (copied: the front end may free them after the call). Translation
+// runs in the background; a draw whose program is not ready is skipped and counted. Returns the program's id.
+typedef struct CgStageCode { uint32_t stage; const uint8_t *control; const uint8_t *code; uint32_t code_size, control_size; } CgStageCode;
+uint32_t cg_core_program(CgCore *c, const CgStageCode *stages, int n);
+void cg_core_program_release(CgCore *c, uint32_t program);
+
+// NVN's depth mode (DeviceSetDepthMode): programs added after the call are translated for it
+void cg_core_depth_mode(CgCore *c, int near_is_zero);
+
+// Submits one or more recordings, in order, as one batch; returns its fence value
+uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes, int n);
+uint64_t cg_core_fence_done(CgCore *c);
+int cg_core_fence_wait(CgCore *c, uint64_t value, uint64_t timeout_ns);   // 1 reached
+void cg_core_finish(CgCore *c);   // all submitted work done
+
+// Presents crop {x, y, w, h} of an image (a window texture) and ends the frame (the periodic log line counts frames)
+void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]);
+// Reads a region of an image (level 0 of the view's first layer, or the region's layers) back as tightly packed
+// texels of its format, rows of row_bytes, images of img_bytes; waits for the GPU. 0 when the core has no such image
+// (it was never drawn or uploaded) or no device: dst is then zeroed.
+int cg_core_read_image(CgCore *c, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
+                       uint64_t row_bytes, uint64_t img_bytes);
+
+typedef struct CgCoreFrameStats {
+    uint64_t frames, submits, records;
+    uint64_t passes, draws, draws_skipped, clears_load, clears_in_pass, dispatches, transfers;
+    uint64_t target_binds, target_merges, hoisted, splits_dep, splits_feedback, splits_barrier, splits_other;
+    uint64_t load_bytes, store_bytes;              // attachment bytes loaded and stored by passes
+    uint64_t upload_bytes, upload_pages, texture_uploads, texture_upload_bytes;
+    uint64_t pipelines_ready, pipelines_pending, shaders_failed, range_merges;
+    uint64_t gpu_ns;                               // GPU time of the frame's submissions, 0 unknown
+} CgCoreFrameStats;
+// The counters of the last whole frame (between the last two presents), and the totals since creation
+void cg_core_stats(CgCore *c, CgCoreFrameStats *last, CgCoreFrameStats *total);
+const char *cg_core_device_name(CgCore *c);   // "" with no device
+
+// The core's Vulkan objects, for a component that works on the same device (io/media decodes video on its video
+// decode queue). Handles as Vulkan's (VkInstance, VkPhysicalDevice, VkDevice, VkQueue), the loader's
+// vkGetInstanceProcAddr. The graphics queue is shared: a submit to it goes between cg_core_queue_lock and
+// cg_core_queue_unlock; the video queue is the caller's alone.
+// video_family is UINT32_MAX when the device has no decode queue (or the extensions). 0 without a Vulkan device.
+typedef struct CgCoreVulkan {
+    void *instance, *physical_device, *device;
+    void *get_instance_proc_addr;
+    void *graphics_queue;
+    uint32_t graphics_family;
+    void *video_queue;
+    uint32_t video_family;
+    uint32_t api_version;
+} CgCoreVulkan;
+int cg_core_vulkan(CgCore *c, CgCoreVulkan *out);
+void cg_core_queue_lock(CgCore *c);
+void cg_core_queue_unlock(CgCore *c);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

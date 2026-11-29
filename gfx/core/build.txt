@@ -1,0 +1,3 @@
+# The back ends live in subfolders of the core: compiled with it
+sources: vk/*.cpp
+include: .

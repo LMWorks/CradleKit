@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The Tegra X1 block-linear layout NVN 1 and NVN 2 textures use: a GOB is 64 bytes by 8 rows (512 bytes), a block is
+// 2^th GOBs high and 2^td GOBs deep, blocks are stored row-major, and inside a GOB the bytes follow the
+// 32 / 16-byte, 2 / 1-row interleave below. Levels follow each other in a layer; a level's block height shrinks with its
+// rows as the driver's does (the same rule as hos/nvn/nvn_tex.c, written from the layout, not copied).
+#include "core_int.h"
+
+namespace cg {
+
+static uint32_t mip(uint32_t s, uint32_t l) {
+    s >>= l;
+    return s ? s : 1;
+}
+static uint32_t div_up(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+
+// The block height or depth a level uses: the image's, lowered while one GOB row (unit) times half of it covers dim
+static uint8_t level_tile(uint32_t shift, uint32_t unit, uint32_t dim) {
+    if (!shift) return 0;
+    uint32_t x = unit << (shift - 1);
+    if (x >= dim)
+        while (--shift) {
+            x >>= 1;
+            if (x < dim) break;
+        }
+    return (uint8_t)shift;
+}
+
+static int dims(const CgImage *img, uint32_t *dpl) {   // 1, 2 or 3 dimensions of a level
+    switch (img->target) {
+    case 0: case 3: *dpl = 1; break;   // 1D, 1D array
+    case 2: *dpl = 3; break;           // 3D
+    case 10: return 0;                 // buffer textures: no levels
+    default: *dpl = 2; break;
+    }
+    return 1;
+}
+
+int level_layout(const CgImage *img, uint32_t level, LevelLayout *o) {
+    FormatInfo f = format_info(img->format);
+    uint32_t dpl;
+    if (!f.bpb || !dims(img, &dpl) || level >= (img->levels ? img->levels : 1)) return 0;
+    uint32_t sx = img->samples == 2 ? 2 : img->samples == 4 ? 2 : img->samples == 8 ? 4 : 1;
+    uint32_t sy = img->samples == 4 ? 2 : img->samples == 8 ? 2 : 1;
+    uint64_t off = 0;
+    for (uint32_t l = 0;; l++) {
+        LevelLayout L;
+        L.w = div_up(mip(img->width * sx, l), f.bw);
+        L.h = dpl >= 2 ? div_up(mip(img->height * sy, l), f.bh) : 1;
+        L.d = dpl == 3 ? mip(img->depth ? img->depth : 1, l) : 1;
+        L.row_bytes = L.w * f.bpb;
+        L.bpb = f.bpb;
+        if (img->linear) {
+            L.th = L.td = 0;
+            uint32_t stride = img->stride ? img->stride : L.row_bytes;
+            L.offset = 0, L.size = (uint64_t)stride * L.h * L.d;
+        } else {
+            L.th = level_tile(img->tile_h, 8, L.h), L.td = level_tile(img->tile_d, 1, L.d);
+            uint32_t gx = div_up(L.row_bytes, 64), gy = div_up(L.h, 8);
+            uint32_t by = (gy + (1u << L.th) - 1) >> L.th, bz = (L.d + (1u << L.td) - 1) >> L.td;
+            L.offset = off, L.size = (uint64_t)gx * by * bz << (9 + L.th + L.td);
+        }
+        if (l == level) {
+            *o = L;
+            return 1;
+        }
+        off += L.size;
+    }
+}
+
+uint64_t bl_offset(const LevelLayout &L, uint32_t x, uint32_t y, uint32_t z) {
+    uint32_t gx = (L.row_bytes + 63) / 64, gy = (L.h + 7) / 8;
+    uint32_t by = (gy + (1u << L.th) - 1) >> L.th;
+    uint32_t gob_y = y >> 3, block_y = gob_y >> L.th, block_z = z >> L.td;
+    uint64_t block = ((uint64_t)block_z * by + block_y) * gx + (x >> 6);
+    uint64_t gob_in_block = (uint64_t)(z & ((1u << L.td) - 1)) << L.th | (gob_y & ((1u << L.th) - 1));
+    uint32_t xi = x & 63, yi = y & 7;
+    uint32_t in_gob = (xi & 32) << 3 | (yi & 6) << 5 | (xi & 16) << 1 | (yi & 1) << 4 | (xi & 15);
+    return (block << (9 + L.th + L.td)) + (gob_in_block << 9) + in_gob;
+}
+
+// Both directions; 16-byte runs are contiguous in a GOB, so rows go in 16-byte pieces.
+template <int TO_LINEAR>
+static void walk(const CgImage *img, const LevelLayout &L, uint8_t *bl, uint32_t z0, uint32_t nz, uint8_t *lin,
+                 uint64_t row_pitch, uint64_t slice_pitch) {
+    if (img->linear) {
+        uint32_t stride = img->stride ? img->stride : L.row_bytes;
+        for (uint32_t z = 0; z < nz; z++)
+            for (uint32_t y = 0; y < L.h; y++) {
+                uint8_t *b = bl + ((uint64_t)(z0 + z) * L.h + y) * stride, *l = lin + z * slice_pitch + y * row_pitch;
+                if (TO_LINEAR) memcpy(l, b, L.row_bytes);
+                else memcpy(b, l, L.row_bytes);
+            }
+        return;
+    }
+    for (uint32_t z = 0; z < nz; z++)
+        for (uint32_t y = 0; y < L.h; y++) {
+            uint8_t *l = lin + z * slice_pitch + y * row_pitch;
+            uint32_t x = 0;
+            for (; x + 16 <= L.row_bytes; x += 16) {
+                uint8_t *b = bl + bl_offset(L, x, y, z0 + z);
+                if (TO_LINEAR) memcpy(l + x, b, 16);
+                else memcpy(b, l + x, 16);
+            }
+            if (x < L.row_bytes) {   // a row of fewer than 16 bytes left (narrow levels)
+                uint8_t *b = bl + bl_offset(L, x, y, z0 + z);
+                if (TO_LINEAR) memcpy(l + x, b, L.row_bytes - x);
+                else memcpy(b, l + x, L.row_bytes - x);
+            }
+        }
+}
+
+void deswizzle(const CgImage *img, const LevelLayout &L, const uint8_t *src, uint32_t z0, uint32_t nz, uint8_t *dst,
+               uint64_t row_pitch, uint64_t slice_pitch) {
+    walk<1>(img, L, (uint8_t *)src, z0, nz, dst, row_pitch, slice_pitch);
+}
+
+void swizzle(const CgImage *img, const LevelLayout &L, uint8_t *dst, uint32_t z0, uint32_t nz, const uint8_t *src,
+             uint64_t row_pitch, uint64_t slice_pitch) {
+    walk<0>(img, L, dst, z0, nz, (uint8_t *)src, row_pitch, slice_pitch);
+}
+
+// A region of one level, texel blocks between storage and packed rows
+template <int TO_STORAGE>
+static int texels(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *lin,
+                  uint64_t row_bytes, uint64_t img_bytes) {
+    uint32_t level = view ? view->base_level : 0, layer0 = view ? view->base_layer : 0;
+    LevelLayout L;
+    if (!level_layout(img, level, &L)) return 0;
+    FormatInfo f = format_info(img->format);
+    if (r->x < 0 || r->y < 0 || r->z < 0 || r->w <= 0 || r->x % f.bw || r->y % f.bh) return 0;
+    uint32_t bx0 = (uint32_t)r->x / f.bw, by0 = (uint32_t)r->y / f.bh;
+    uint32_t bw = ((uint32_t)r->w + f.bw - 1) / f.bw, bh = ((uint32_t)(r->h > 0 ? r->h : 1) + f.bh - 1) / f.bh;
+    uint32_t nz = (uint32_t)(r->d > 0 ? r->d : 1);
+    int is3d = img->target == 2;
+    if (bx0 + bw > L.w || by0 + bh > L.h || (is3d && (uint32_t)r->z + nz > L.d)) return 0;
+    uint32_t layers = img->layers ? img->layers : 1;
+    for (uint32_t z = 0; z < nz; z++) {
+        uint32_t slice = is3d ? (uint32_t)r->z + z : 0, layer = is3d ? layer0 : layer0 + (uint32_t)r->z + z;
+        if (layer >= layers) return 0;
+        uint8_t *lvl = base + (uint64_t)layer * img->layer_size + L.offset;
+        for (uint32_t y = 0; y < bh; y++) {
+            uint8_t *l = lin + z * img_bytes + y * row_bytes;
+            if (img->linear) {
+                uint32_t stride = img->stride ? img->stride : L.row_bytes;
+                uint8_t *b = lvl + ((uint64_t)slice * L.h + by0 + y) * stride + (uint64_t)bx0 * f.bpb;
+                if (TO_STORAGE) memcpy(b, l, (size_t)bw * f.bpb);
+                else memcpy(l, b, (size_t)bw * f.bpb);
+                continue;
+            }
+            for (uint32_t x = 0; x < bw; x++) {
+                uint8_t *b = lvl + bl_offset(L, (bx0 + x) * f.bpb, by0 + y, slice);
+                if (TO_STORAGE) memcpy(b, l + (size_t)x * f.bpb, f.bpb);
+                else memcpy(l + (size_t)x * f.bpb, b, f.bpb);
+            }
+        }
+    }
+    return 1;
+}
+
+}   // namespace cg
+
+extern "C" int cg_image_write_texels(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r,
+                                     const uint8_t *src, uint64_t row_bytes, uint64_t img_bytes) {
+    return cg::texels<1>(base, img, view, r, (uint8_t *)src, row_bytes, img_bytes);
+}
+extern "C" int cg_image_read_texels(const uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r,
+                                    uint8_t *dst, uint64_t row_bytes, uint64_t img_bytes) {
+    return cg::texels<0>((uint8_t *)base, img, view, r, dst, row_bytes, img_bytes);
+}
+
+namespace cg {
+
+// ---- byte ranges
+
+void RangeSet::add(uint64_t a, uint64_t b) {
+    if (a >= b) return;
+    // the first interval that ends at or after a
+    int i = 0;
+    while (i < n && hi[i] < a) i++;
+    if (i < n && lo[i] <= b) {   // overlaps or touches: merge with every one it reaches
+        uint64_t nl = lo[i] < a ? lo[i] : a, nh = hi[i] > b ? hi[i] : b;
+        int j = i + 1;
+        while (j < n && lo[j] <= nh) {
+            if (hi[j] > nh) nh = hi[j];
+            j++;
+        }
+        lo[i] = nl, hi[i] = nh;
+        int gone = j - i - 1;
+        if (gone) {
+            memmove(&lo[i + 1], &lo[j], (size_t)(n - j) * 8);
+            memmove(&hi[i + 1], &hi[j], (size_t)(n - j) * 8);
+            n -= gone;
+        }
+        return;
+    }
+    if (n == CAP) {   // full: the two closest neighbours become one
+        int best = 0;
+        uint64_t gap = UINT64_MAX;
+        for (int k = 0; k + 1 < n; k++)
+            if (lo[k + 1] - hi[k] < gap) gap = lo[k + 1] - hi[k], best = k;
+        hi[best] = hi[best + 1];
+        memmove(&lo[best + 1], &lo[best + 2], (size_t)(n - best - 2) * 8);
+        memmove(&hi[best + 1], &hi[best + 2], (size_t)(n - best - 2) * 8);
+        n--;
+        merges++;
+        if (best < i) i--;
+        add(a, b);
+        return;
+    }
+    memmove(&lo[i + 1], &lo[i], (size_t)(n - i) * 8);
+    memmove(&hi[i + 1], &hi[i], (size_t)(n - i) * 8);
+    lo[i] = a, hi[i] = b;
+    n++;
+}
+
+int RangeSet::overlaps(uint64_t a, uint64_t b) const {
+    if (a >= b) return 0;
+    int l = 0, r = n;   // the first interval whose end is past a
+    while (l < r) {
+        int m = (l + r) / 2;
+        if (hi[m] <= a) l = m + 1;
+        else r = m;
+    }
+    return l < n && lo[l] < b;
+}
+
+// ---- the bindless table
+
+void Bindless::set_texture(uint32_t id, const CgImage *img, const CgView *view) {
+    if (id >= (1u << 20)) return;
+    if (id >= tex.size()) tex.resize((size_t)id + 1 > tex.size() * 2 ? (size_t)id + 1 : tex.size() * 2);
+    TexEntry &e = tex[id];
+    if (!img) {
+        e.valid = 0, e.gen++;
+        patches++;
+        return;
+    }
+    e.img = *img;
+    if (view) e.view = *view;
+    else memset(&e.view, 0, sizeof e.view), e.view.target = 0xff;
+    e.key = cg_image_key(img);
+    e.valid = 1, e.gen++;
+    patches++;
+}
+
+void Bindless::set_sampler(uint32_t id, const CgSampler *s) {
+    if (id >= (1u << 12)) return;
+    if (id >= samp.size()) samp.resize((size_t)id + 1 > samp.size() * 2 ? (size_t)id + 1 : samp.size() * 2);
+    SampEntry &e = samp[id];
+    if (!s) {
+        e.valid = 0, e.gen++;
+        patches++;
+        return;
+    }
+    e.s = *s, e.valid = 1, e.gen++;
+    patches++;
+}
+
+}   // namespace cg

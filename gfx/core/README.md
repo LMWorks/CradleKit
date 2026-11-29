@@ -148,10 +148,24 @@ submitting thread:
   earlier transfer whose bytes they meet (read after write, write after read or write: narrow barriers, counted as
   `barriers` and `barriers_saved`; `no_narrow_barriers` puts a full barrier after each again); other transfers keep
   a full barrier each.
-- ASTC on a device without it (desktop GPUs): the image is RGBA8 (UNORM or SRGB as the format), and each level's
-  blocks, deswizzled into the staging ring as for any compressed format, are decoded by gfx/post's transcoder
-  (`cradlegfx/transcode.h`, astcenc-exact) into a device buffer and copied into the image (`vk_astc.cpp`, counted as
-  `astc_uploads`). `t_core_vk` checks void-extent blocks through it on lavapipe.
+- ASTC on a device without it (desktop GPUs): each level's blocks, deswizzled into the staging ring as for any
+  compressed format, are decoded by gfx/post's transcoder (`cradlegfx/transcode.h`, astcenc-exact; `vk_astc.cpp`)
+  and either kept as RGBA8 or re-encoded as BC3 or BC7 (`cg_transcode_astc_to_bc`), by Grapnel's measured policy
+  (`gpu/vk/astc_bc_policy.h`, its issue 519): 2D textures of 6x6 blocks or coarser from 2 MB as RGBA8 go to BC, the
+  finer ones (UI, characters) only from 64 MB, unless the VRAM budget is under 8.5 GB or the GPU is integrated, when
+  every one from 2 MB does (an 8 GB RTX 4060 Laptop is such a card). `CgCoreConfig.astc` (hos `CORE_ASTC=rgba8|bc3|
+  bc7`, BC3 by default: its alpha holds up better than BC7's mode 6, below), `astc_all`. The transcoded levels are kept
+  on disk (`<cache_dir>/astc`, `no_astc_cache`, hos `CORE_ASTC_CACHE=0`, `CORE_CACHE_DIR`): keyed by the level's ASTC
+  bytes as the guest has them, its size and format, and the transcoder's version (a hash of its shaders' SPIR-V), with
+  the output in the name; read back to the CPU once the batch is done and written then. Counters: `astc_uploads`,
+  `astc_bc_uploads`, `astc_cache_hits` / `_misses`, `astc_upload_ns`. `t_core_vk` checks void-extent blocks as RGBA8
+  and as BC3 through it on lavapipe, and a second core that takes every level from the cache.
+  Measured on AI: The Somnium Files (rea-msi, RTX 4060 Laptop, the route to the first investigation, 2026-11-30):
+  33 ASTC images took 135.6 MB as RGBA8, 40.2 MB with the policy (16 as BC3, 34.8 MB; 17 small ones stay RGBA8,
+  5.4 MB). BC against the RGBA8 decode, per level (`bcpsnr` over the cache's outputs): the large levels 33–44 dB RGB
+  with BC3 (alpha 45–61 dB), 38–56 dB with BC7 (alpha 30–50 dB); small mip levels 21–30 dB with either. The cache
+  took all 45 levels on the second run; recording them cost 28.5 ms against 26.1 ms transcoding (the key hashes the
+  guest bytes), and the GPU's transcode work goes. Raging Loop has no ASTC texture.
 - Each batch's GPU time comes from two timestamps (`gpu_ns`, counted when the batch is found done, so one batch late). Images are made on first use and get their texels from their storage, block-linear decoded on the
   CPU; again when the CPU writes their pages (`cg_core_written`, or the write tracking for images the GPU never wrote).
   `cg_core_write_back` puts GPU-written colour images back into their storage (a capture's start).

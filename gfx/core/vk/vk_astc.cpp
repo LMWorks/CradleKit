@@ -5,6 +5,9 @@
 
 #include "cradlegfx/transcode.h"
 #include "vk_astc.h"
+#include "post/spv/astc_decode_spv.h"
+#include "post/spv/bc3_encode_spv.h"
+#include "post/spv/bc7_encode_spv.h"
 
 namespace cg {
 
@@ -42,6 +45,28 @@ int vk_astc_decode(AstcTranscoder *a, VkCommandBuffer cb, VkBuffer src, uint64_t
                    uint64_t dst_bytes, uint32_t w, uint32_t h, uint32_t slices, uint32_t bw, uint32_t bh, int srgb) {
     CgAstcDecode d = {{src, src_off, src_bytes}, {dst, 0, dst_bytes}, {w, h, slices}, bw, bh, srgb};
     return cg_transcode_astc(a->t, cb, &d) == CG_OK;
+}
+
+int vk_astc_to_bc(AstcTranscoder *a, VkCommandBuffer cb, VkBuffer src, uint64_t src_off, uint64_t src_bytes, VkBuffer scratch,
+                  uint64_t scratch_bytes, VkBuffer dst, uint64_t dst_bytes, uint32_t w, uint32_t h, uint32_t slices,
+                  uint32_t bw, uint32_t bh, int srgb, int bc) {
+    CgAstcDecode d = {{src, src_off, src_bytes}, {scratch, 0, scratch_bytes}, {w, h, slices}, bw, bh, srgb};
+    return cg_transcode_astc_to_bc(a->t, cb, &d, bc == 7 ? CG_BC7 : CG_BC3, CgBufferRange{dst, 0, dst_bytes}) == CG_OK;
+}
+
+uint64_t vk_astc_version(void) {
+    static uint64_t v;
+    if (!v) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        auto mix = [&](const uint32_t *p, size_t n) {
+            const uint8_t *b = (const uint8_t *)p;
+            for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+        };
+        mix(astc_decode_spv, sizeof astc_decode_spv), mix(bc3_encode_spv, sizeof bc3_encode_spv);
+        mix(bc7_encode_spv, sizeof bc7_encode_spv);
+        v = h ? h : 1;
+    }
+    return v;
 }
 
 }   // namespace cg

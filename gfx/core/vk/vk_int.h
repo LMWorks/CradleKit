@@ -7,6 +7,7 @@
 #include <vulkan/vulkan.h>
 
 #include <unordered_map>
+#include <string>
 #include <vector>
 
 #include "core_int.h"
@@ -89,7 +90,8 @@ struct Img {
     uint32_t layers;
     int dirty;           // its storage was written by the CPU: upload before use
     int gpu_written;     // drawn into or copied into by the GPU
-    uint8_t astc_bw = 0, astc_bh = 0, astc_srgb = 0;   // ASTC kept as RGBA8 (the device has no ASTC): the block size
+    uint8_t astc_bw = 0, astc_bh = 0, astc_srgb = 0;   // ASTC transcoded (the device has no ASTC): the block size
+    uint8_t astc_bc = 0;                               // ... kept as BC3 (3) or BC7 (7); 0: as RGBA8
     std::unordered_map<uint64_t, VkImageView> views;
 };
 
@@ -155,6 +157,16 @@ struct Vk {
     VkBuffer astc_out = VK_NULL_HANDLE;
     Alloc astc_out_a;
     uint64_t astc_out_size = 0;
+    VkBuffer astc_bc = VK_NULL_HANDLE;   // the BC blocks before their copy into the image
+    Alloc astc_bc_a;
+    uint64_t astc_bc_size = 0;
+    int astc_policy = -1;                // Grapnel's policy (vk_img.cpp): 1 every large texture as BC (a small VRAM budget)
+    int bc_ok = -1;                      // the device samples BC3 and BC7
+    uint64_t astc_bytes[2] = {};         // image memory of transcoded ASTC: as RGBA8, as BC
+    uint64_t astc_images[2] = {};
+    std::string astc_cache;              // <cache_dir>/astc, empty: no disk cache
+    struct AstcWrite { VkBuffer buf; Alloc a; uint64_t bytes, fence; std::string path; };
+    std::vector<AstcWrite> astc_writes;  // transcoded levels on their way back to the CPU, then to the cache
     VkBuffer zero = VK_NULL_HANDLE;   // 64 KiB of zeros: unbound uniform banks, c0
     Alloc zero_a;
     // images
@@ -184,6 +196,7 @@ int vk_dev_init(Vk *v, const char **why);
 void vk_dev_destroy(Vk *v);
 void vk_log(Vk *v, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void vk_img_transcoder_destroy(Vk *v);
+void vk_img_astc_poll(Vk *v, int wait);   // the transcoded levels the GPU finished into the disk cache
 PFN_vkGetInstanceProcAddr vk_gipa(void);   // the loader's, for the libraries handed this device (gfx/post)
 int vk_alloc(Vk *v, VkMemoryRequirements req, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid, Alloc *a);
 VkBuffer vk_buffer(Vk *v, uint64_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags want, Alloc *a);

@@ -29,6 +29,44 @@ static VkImageViewType view_type(uint32_t target, uint32_t layers) {
     }
 }
 
+// ASTC on a device without it: which textures are re-encoded as BC after the decode, by Grapnel's measured policy
+// (Grapnel gpu/vk/astc_bc_policy.h and vk_texture.cpp's create path, Copyright the Grapnel authors, GPL-3.0-or-later):
+// 2D textures (arrays and cubes too) of 6x6 blocks or coarser (2.25 bits a texel or less: BC's 8 keep what they have)
+// from 2 MB as RGBA8; the finer ones (UI, characters) only from 64 MB, unless the driver gives the process under
+// 8.5 GB of VRAM (Grapnel issue 519: an RTX 3050 Laptop, 3.3 GB allowed, paged 1.75 GB of decoded ASTC at 4 fps; an
+// RX 7700S, 7.1 GB allowed, held 2.5 GB of it, 1.3 GB as BC3) or it is an integrated GPU (system RAM: a 7900X's
+// graphics, 2510 -> 1579 MB at the same GPU time): then every one from 2 MB. The budget here is the largest
+// device-local heap (an upper bound of what the driver allows; an 8 GB card is under 8.5 GB either way).
+static int astc_bc_for(Vk *v, const CgImage *d, uint32_t bw, uint32_t bh) {
+    if (v->cfg->astc == 1) return 0;
+    int bc = v->cfg->astc == 7 ? 7 : 3;
+    if (v->bc_ok < 0) {
+        VkFormatProperties p3, p7;
+        vkGetPhysicalDeviceFormatProperties(v->pd, VK_FORMAT_BC3_UNORM_BLOCK, &p3);
+        vkGetPhysicalDeviceFormatProperties(v->pd, VK_FORMAT_BC7_UNORM_BLOCK, &p7);
+        v->bc_ok = (p3.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) &&
+                   (p7.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
+        uint64_t heap = 0;
+        for (uint32_t i = 0; i < v->mp.memoryHeapCount; i++)
+            if ((v->mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && v->mp.memoryHeaps[i].size > heap)
+                heap = v->mp.memoryHeaps[i].size;
+        int integrated = v->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        v->astc_policy = integrated || heap < (8704ull << 20) || v->cfg->astc_all;
+        vk_log(v, "core: ASTC policy: %s; %s textures as BC%d from 2 MB%s (%llu MB of device-local memory%s)",
+               v->bc_ok ? "BC available" : "no BC: every ASTC texture as RGBA8", v->astc_policy ? "all large" : "coarse",
+               bc, v->astc_policy ? "" : ", the finer ones from 64 MB", (unsigned long long)(heap >> 20),
+               integrated ? ", integrated" : "");
+    }
+    if (!v->bc_ok) return 0;
+    uint32_t t = d->target;   // 2D, 2D array, cube, cube array; single-sampled
+    if (!(t == 1 || t == 4 || t == 8 || t == 9) || d->samples > 1) return 0;
+    uint64_t px = 0;
+    uint32_t layers = d->layers ? d->layers : 1;
+    for (uint32_t l = 0; l < (d->levels ? d->levels : 1); l++) px += (uint64_t)mip_w(d->width, l) * mip_w(d->height, l);
+    uint64_t rgba8 = px * layers * 4, from = (bw * bh >= 36 || v->astc_policy) ? 2ull << 20 : 64ull << 20;
+    return rgba8 >= from ? bc : 0;
+}
+
 Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
     uint64_t key = cg_image_key(d);
     auto it = v->imgs.find(key);
@@ -45,12 +83,15 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(v->pd, fmt, &fp);
     VkFormatFeatureFlags ff = fp.optimalTilingFeatures;
-    uint8_t astc_bw = 0, astc_bh = 0, astc_srgb = 0;
+    uint8_t astc_bw = 0, astc_bh = 0, astc_srgb = 0, astc_bc = 0;
     if (d->format >= 0x79 && d->format <= 0x94 && !(ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
         // ASTC on a device without it (desktop GPUs): kept as RGBA8, decoded on upload by gfx/post's transcoder
         FormatInfo af = format_info(d->format);
         astc_bw = af.bw, astc_bh = af.bh, astc_srgb = d->format >= 0x87;
-        fmt = astc_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        astc_bc = (uint8_t)astc_bc_for(v, d, af.bw, af.bh);
+        fmt = astc_bc == 7 ? (astc_srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK)
+            : astc_bc == 3 ? (astc_srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK)
+            : astc_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
         vkGetPhysicalDeviceFormatProperties(v->pd, fmt, &fp);
         ff = fp.optimalTilingFeatures;
     }
@@ -61,7 +102,7 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
     (void)for_attachment;
     Img *im = new Img;
     im->d = *d, im->key = key, im->fmt = fmt, im->aspects = vk_aspects(d->format);
-    im->astc_bw = astc_bw, im->astc_bh = astc_bh, im->astc_srgb = astc_srgb;
+    im->astc_bw = astc_bw, im->astc_bh = astc_bh, im->astc_srgb = astc_srgb, im->astc_bc = astc_bc;
     uint32_t layers = d->layers ? d->layers : 1;
     int is3d = d->target == 2, is1d = d->target == 0 || d->target == 3;
     if (d->target == 3) layers = d->height ? d->height : 1;
@@ -93,6 +134,13 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
         return nullptr;
     }
     vkBindImageMemory(v->dev, im->img, im->a.mem, 0);
+    if (astc_bw) {
+        v->astc_bytes[astc_bc ? 1 : 0] += req.size, v->astc_images[astc_bc ? 1 : 0]++;
+        if ((v->astc_images[0] + v->astc_images[1]) % 8 == 1)   // the memory they take, now and then
+            vk_log(v, "core: ASTC images so far: %llu as RGBA8 (%.1f MB), %llu as BC (%.1f MB)",
+                   (unsigned long long)v->astc_images[0], v->astc_bytes[0] / 1048576.0,
+                   (unsigned long long)v->astc_images[1], v->astc_bytes[1] / 1048576.0);
+    }
     im->dirty = 2;   // 2: new (a layout to set), then its texels
     v->imgs[key] = im;
     return im;
@@ -127,40 +175,151 @@ static AstcTranscoder *transcoder(Vk *v) {
         return nullptr;
     }
     v->transcoder = t;
+    if (v->cfg->cache_dir && *v->cfg->cache_dir && !v->cfg->no_astc_cache) {
+        v->astc_cache = std::string(v->cfg->cache_dir) + "/astc";
+        plat_file_mkdir_p(v->astc_cache.c_str());
+        vk_log(v, "core: transcoded ASTC levels are cached in %s", v->astc_cache.c_str());
+    }
     vk_log(v, "core: ASTC textures are decoded to RGBA8 on upload (gfx/post transcoder)");
     return t;
 }
 
 void vk_img_transcoder_destroy(Vk *v) {
+    vk_img_astc_poll(v, 1);
+    if (v->astc_images[0] + v->astc_images[1])
+        vk_log(v, "core: ASTC images: %llu as RGBA8 (%.1f MB), %llu as BC (%.1f MB)", (unsigned long long)v->astc_images[0],
+               v->astc_bytes[0] / 1048576.0, (unsigned long long)v->astc_images[1], v->astc_bytes[1] / 1048576.0);
     vk_astc_destroy((AstcTranscoder *)v->transcoder);
+    if (v->astc_bc) vkDestroyBuffer(v->dev, v->astc_bc, nullptr), vkFreeMemory(v->dev, v->astc_bc_a.mem, nullptr);
+    v->astc_bc = VK_NULL_HANDLE, v->astc_bc_size = 0;
     if (v->astc_out) vkDestroyBuffer(v->dev, v->astc_out, nullptr), vkFreeMemory(v->dev, v->astc_out_a.mem, nullptr);
     v->transcoder = nullptr, v->astc_out = VK_NULL_HANDLE, v->astc_out_size = 0;
 }
 
-// One level's ASTC blocks (at staging offset so, tight rows of blocks) decoded into astc_out and copied into the image
-static int upload_astc(Vk *v, VkCommandBuffer cb, Img *im, uint32_t level, uint32_t nlayer, uint64_t so, uint64_t bytes) {
+// A device buffer of at least need bytes (grown: the batches in flight may read the old one, so they are waited for)
+static int ensure_buf(Vk *v, VkBuffer *b, Alloc *a, uint64_t *size, uint64_t need, VkBufferUsageFlags usage) {
+    if (need <= *size) return 1;
+    if (*b) {
+        vkDeviceWaitIdle(v->dev);
+        vkDestroyBuffer(v->dev, *b, nullptr), vkFreeMemory(v->dev, a->mem, nullptr);
+    }
+    uint64_t s = need < (16ull << 20) ? 16ull << 20 : (need + 0xfffff) & ~0xfffffull;
+    *b = vk_buffer(v, s, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, a);
+    *size = *b ? s : 0;
+    return *b != VK_NULL_HANDLE;
+}
+
+// The disk cache of transcoded levels (CgCoreConfig.cache_dir, no_astc_cache): <cache_dir>/astc/<key>.bin holds a
+// level's RGBA8 texels or BC blocks as the transcoder made them; the key hashes the level's ASTC bytes as the guest
+// keeps them (all its layers), its size, block size, sRGB, the output and the transcoder's version (its shaders), so a
+// changed texture or a changed transcoder misses. Written when the GPU is done (vk_img_astc_poll).
+static std::string astc_key(Vk *v, const Img *im, uint32_t level, const LevelLayout &L, uint32_t nlayer) {
+    uint64_t h1 = 0xcbf29ce484222325ull, h2 = 0x84222325cbf29ce4ull;
+    auto mix = [&](uint64_t x) {
+        for (int i = 0; i < 8; i++, x >>= 8) h1 = (h1 ^ (x & 0xff)) * 0x100000001b3ull, h2 = (h2 ^ (x & 0xff)) * 0x1000193ull;
+    };
+    const uint8_t *base = (const uint8_t *)(uintptr_t)im->d.addr;
+    for (uint32_t layer = 0; layer < nlayer; layer++) {
+        const uint64_t *p = (const uint64_t *)(const void *)(base + (uint64_t)layer * im->d.layer_size + L.offset);
+        for (uint64_t k = 0; k < L.size / 8; k++) {
+            h1 = (h1 ^ p[k]) * 0x100000001b3ull;
+            h2 = (h2 ^ (p[k] >> 7)) * 0x9e3779b97f4a7c15ull;
+        }
+    }
+    mix(im->d.format), mix(im->d.width), mix(im->d.height), mix(level), mix(nlayer), mix(im->d.tile_h);
+    mix(vk_astc_version());
+    // <content and transcoder>-<w>x<h>x<layers>-<rgba8|bc3|bc7>: one texture's outputs side by side (their cost compared)
+    char name[96];
+    snprintf(name, sizeof name, "/%016llx%016llx-%ux%ux%u-%s.bin", (unsigned long long)h1, (unsigned long long)h2,
+             mip_w(im->d.width, level), mip_w(im->d.height, level), nlayer,
+             im->astc_bc == 7 ? "bc7" : im->astc_bc == 3 ? "bc3" : "rgba8");
+    return v->astc_cache + name;
+}
+
+// Writes the levels whose transcode the GPU has finished into the cache (all of them with wait)
+void vk_img_astc_poll(Vk *v, int wait) {
+    if (v->astc_writes.empty()) return;
+    uint64_t done = 0;
+    vkGetSemaphoreCounterValue(v->dev, v->timeline, &done);
+    size_t k = 0;
+    for (size_t i = 0; i < v->astc_writes.size(); i++) {
+        Vk::AstcWrite &w = v->astc_writes[i];
+        if (!wait && w.fence > done) {
+            v->astc_writes[k++] = w;
+            continue;
+        }
+        if (w.fence > done) vk_wait(v, w.fence);
+        std::string tmp = w.path + ".tmp";
+        if (FILE *f = fopen(tmp.c_str(), "wb")) {
+            size_t n = fwrite(w.a.map, 1, w.bytes, f);
+            fclose(f);
+            if (n == w.bytes) rename(tmp.c_str(), w.path.c_str());
+            else remove(tmp.c_str());
+        }
+        vkDestroyBuffer(v->dev, w.buf, nullptr), vkFreeMemory(v->dev, w.a.mem, nullptr);
+    }
+    v->astc_writes.resize(k);
+}
+
+// One level's ASTC blocks (at staging offset so, tight rows of blocks) into the image: from the disk cache, or decoded
+// (into astc_out) and, for a BC image, re-encoded (into astc_bc), then copied into the image
+static int upload_astc(Vk *v, VkCommandBuffer cb, Img *im, uint32_t level, uint32_t nlayer, uint64_t so, uint64_t bytes,
+                       const LevelLayout &L) {
+    uint64_t t0 = plat_now_ns();
     AstcTranscoder *t = transcoder(v);
     if (!t) return 0;
     uint32_t w = mip_w(im->d.width, level), h = mip_w(im->d.height, level);
-    uint64_t need = (uint64_t)w * h * nlayer * 4;
-    if (need > v->astc_out_size) {   // grows; the old one may still be read by batches in flight: wait for them
-        if (v->astc_out) {
-            vkDeviceWaitIdle(v->dev);
-            vkDestroyBuffer(v->dev, v->astc_out, nullptr), vkFreeMemory(v->dev, v->astc_out_a.mem, nullptr);
+    uint64_t rgba = (uint64_t)w * h * nlayer * 4, bc = (uint64_t)((w + 3) / 4) * ((h + 3) / 4) * 16 * nlayer;
+    uint64_t out = im->astc_bc ? bc : rgba;
+    uint32_t row = im->astc_bc ? (w + 3) & ~3u : w, rows = im->astc_bc ? (h + 3) & ~3u : h;
+    VkBufferImageCopy c = {0, row, rows, {im->aspects, level, 0, nlayer}, {0, 0, 0}, {w, h, 1}};
+    std::string path;
+    if (!v->astc_cache.empty()) {
+        path = astc_key(v, im, level, L, nlayer);
+        if (FILE *f = fopen(path.c_str(), "rb")) {   // a hit: the cached bytes through the staging ring
+            uint64_t o;
+            uint8_t *dst = vk_staging(v, out, &o);
+            size_t n = dst ? fread(dst, 1, out, f) : 0;
+            int extra = fgetc(f) != EOF;
+            fclose(f);
+            if (n == out && !extra) {
+                c.bufferOffset = o;
+                vkCmdCopyBufferToImage(cb, v->staging, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+                v->batch->astc_uploads++, v->batch->astc_cache_hits++, v->batch->astc_bc_uploads += im->astc_bc != 0;
+                v->batch->astc_upload_ns += plat_now_ns() - t0;
+                return 1;
+            }
         }
-        uint64_t size = need < (16ull << 20) ? 16ull << 20 : (need + 0xfffff) & ~0xfffffull;
-        v->astc_out = vk_buffer(v, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &v->astc_out_a);
-        v->astc_out_size = v->astc_out ? size : 0;
-        if (!v->astc_out) return 0;
     }
-    vk_barrier_all(cb);   // the staging writes (host) and the last reads of astc_out
-    if (!vk_astc_decode(t, cb, v->staging, so, bytes, v->astc_out, need, w, h, nlayer, im->astc_bw, im->astc_bh, im->astc_srgb))
+    if (!ensure_buf(v, &v->astc_out, &v->astc_out_a, &v->astc_out_size, rgba,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT))
         return 0;
+    if (im->astc_bc && !ensure_buf(v, &v->astc_bc, &v->astc_bc_a, &v->astc_bc_size, bc,
+                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT))
+        return 0;
+    vk_barrier_all(cb);   // the staging writes (host) and the last reads of the scratch buffers
+    VkBuffer res = im->astc_bc ? v->astc_bc : v->astc_out;
+    int ok = im->astc_bc
+                 ? vk_astc_to_bc(t, cb, v->staging, so, bytes, v->astc_out, rgba, v->astc_bc, bc, w, h, nlayer, im->astc_bw,
+                                 im->astc_bh, im->astc_srgb, im->astc_bc)
+                 : vk_astc_decode(t, cb, v->staging, so, bytes, v->astc_out, rgba, w, h, nlayer, im->astc_bw, im->astc_bh,
+                                  im->astc_srgb);
+    if (!ok) return 0;
     vk_barrier_all(cb);
-    VkBufferImageCopy c = {0, w, h, {im->aspects, level, 0, nlayer}, {0, 0, 0}, {w, h, 1}};
-    vkCmdCopyBufferToImage(cb, v->astc_out, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
-    v->batch->astc_uploads++;
+    vkCmdCopyBufferToImage(cb, res, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    if (!path.empty()) {   // the result back to a host buffer, written to the cache once the batch is done
+        Vk::AstcWrite wr = {VK_NULL_HANDLE, {}, out, v->batch->fence, path};
+        wr.buf = vk_buffer(v, out, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &wr.a);
+        if (wr.buf) {
+            VkBufferCopy bc2 = {0, 0, out};
+            vkCmdCopyBuffer(cb, res, wr.buf, 1, &bc2);
+            v->astc_writes.push_back(wr);
+            v->batch->astc_cache_misses++;
+        }
+    }
+    v->batch->astc_uploads++, v->batch->astc_bc_uploads += im->astc_bc != 0;
+    v->batch->astc_upload_ns += plat_now_ns() - t0;
     return 1;
 }
 
@@ -201,7 +360,7 @@ void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im) {
         FormatInfo f = format_info(im->d.format);
         int is1d = im->d.target == 0 || im->d.target == 3;
         if (im->astc_bw) {   // decoded to RGBA8 on the GPU
-            upload_astc(v, cb, im, l, nlayer, so, need);
+            upload_astc(v, cb, im, l, nlayer, so, need, L);
             bytes += need;
             continue;
         }

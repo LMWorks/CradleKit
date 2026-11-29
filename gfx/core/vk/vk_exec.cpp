@@ -833,6 +833,7 @@ void vk_execute(Vk *v, Batch &b) {
     Frame &f = v->frames[v->cur];
     v->cur = (v->cur + 1) % Vk::NFRAMES;
     vk_wait(v, f.fence);   // the command buffer's last use is done
+    vk_img_astc_poll(v, 0);
     if (f.timed) {   // its GPU time, counted with this batch (one batch late)
         uint64_t ts[2];
         if (!vkGetQueryPoolResults(v->dev, f.qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] > ts[0])

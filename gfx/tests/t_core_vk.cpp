@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "t.h"
 #include "cradlegfx/core.h"
@@ -260,6 +261,60 @@ void astc() {
     cg_core_destroy(c);
 }
 
+// ASTC re-encoded as BC (the policy's large textures; astc_all lowers the finer blocks' threshold to 2 MB) and the
+// disk cache: a 1024x1024 4x4-block texture of four void-extent quadrants, copied into the RGBA8 image and read back;
+// the second core finds every level in the cache and draws the same.
+static uint8_t astc_px[2][64 * 64 * 4];
+void astc_bc(int pass, const char *cache) {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.astc = 3, cfg.astc_all = 1, cfg.cache_dir = cache;
+    CgCoreHost hst = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    T_CHECK(c != nullptr);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    CgImage t;
+    memset(&t, 0, sizeof t);
+    t.addr = A(2 << 20), t.width = 1024, t.height = 1024, t.depth = 1, t.levels = 1, t.layers = 1, t.format = 0x79;
+    t.target = 1, t.tile_h = 4, t.size = 1 << 20, t.layer_size = 1 << 20;   // 256x256 blocks of 16 bytes, block-linear
+    static uint8_t blocks[256 * 256][16];
+    const uint16_t q[4][4] = {{0xffff, 0x8000, 0, 0xffff}, {0, 0xffff, 0, 0xffff}, {0, 0, 0xffff, 0xffff}, {0x4040, 0x4040, 0x4040, 0xffff}};
+    for (int by = 0; by < 256; by++)
+        for (int bx = 0; bx < 256; bx++) {
+            static const uint8_t head[8] = {0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+            memcpy(blocks[by * 256 + bx], head, 8), memcpy(blocks[by * 256 + bx] + 8, q[(by >= 128) * 2 + (bx >= 128)], 8);
+        }
+    CgView v = whole();
+    CgRegion all = {0, 0, 0, 1024, 1024, 1};
+    T_CHECK(cg_image_write_texels((uint8_t *)(uintptr_t)t.addr, &t, &v, &all, &blocks[0][0], 256 * 16, 256 * 256 * 16));
+    cg_core_written(c, t.addr, t.size);
+    dirty = 1;
+    r.start();
+    CgRecCopyImage *k = r.put<CgRecCopyImage>(CG_REC_COPY_I2I);
+    k->src = t, k->dst = image(), k->sv = whole(), k->dv = whole();
+    k->sr = CgRegion{0, 0, 0, 1024, 1024, 1}, k->dr = CgRegion{0, 0, 0, 64, 64, 1};   // scaled down: each quadrant 32x32
+    submit(c);
+    CgCoreFrameStats last;
+    cg_core_stats(c, &last, nullptr);
+    T_EQ_U64(last.astc_bc_uploads, 1);
+    T_EQ_U64(last.astc_cache_hits, pass ? 1 : 0);
+    T_EQ_U64(last.astc_cache_misses, pass ? 0 : 1);
+    CgImage i = image();
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    T_CHECK(cg_core_read_image(c, &i, &v, &rg, astc_px[pass], 256, sizeof astc_px[pass]));
+    const uint8_t want[4][4] = {{255, 128, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {64, 64, 64, 255}};
+    for (int b = 0; b < 4; b++) {
+        const uint8_t *p = astc_px[pass] + (uint64_t)((b >> 1) * 32 + 16) * 256 + (uint64_t)((b & 1) * 32 + 16) * 4;
+        for (int ch = 0; ch < 4; ch++) T_CHECK(p[ch] + 3 >= want[b][ch] && p[ch] <= want[b][ch] + 3);
+    }
+    if (pass) T_CHECK(memcmp(astc_px[0], astc_px[1], sizeof astc_px[0]) == 0);
+    cg_core_destroy(c);
+}
+
 }   // namespace
 
 int main(void) {
@@ -278,5 +333,11 @@ int main(void) {
     narrow_barriers(0);
     narrow_barriers(1);
     astc();
+    {   // a fresh cache folder per run
+        char dir[256];
+        snprintf(dir, sizeof dir, "%s/t_core_vk_cache_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
+        astc_bc(0, dir);
+        astc_bc(1, dir);
+    }
     return T_DONE();
 }

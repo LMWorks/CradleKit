@@ -185,14 +185,15 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes,
     uint64_t v = ++c->fence;
     if (c->scratch && s.scratch_used) c->scratch_fence[slot] = v, c->scratch_slot = (slot + 1) % SCRATCH_SLOTS;
     if (c->be) {
-        Batch b = {&s, &c->bt, c->progs, c->cfg.sync_pipelines, 0, v, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        Batch b = {&s, &c->bt, c->progs, c->cfg.sync_pipelines, 0, v, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
         b.trace = c->cfg.dump_frame && c->cfg.dump_frame == c->total.frames + 1;
         c->be->execute(c->be->self, b);
         if (c->cfg.dump_frame && c->cfg.dump_frame == c->total.frames + 1) dump_passes(c, f.submits);
         f.draws_skipped += b.draws_skipped, f.upload_bytes += b.upload_bytes, f.upload_pages += b.upload_pages;
         f.texture_uploads += b.texture_uploads, f.texture_upload_bytes += b.texture_upload_bytes;
         f.barriers += b.barriers, f.barriers_saved += b.barriers_saved, f.gpu_ns += b.gpu_ns;
-        f.astc_uploads += b.astc_uploads;
+        f.astc_uploads += b.astc_uploads, f.astc_bc_uploads += b.astc_bc_uploads, f.astc_cache_hits += b.astc_cache_hits;
+        f.astc_cache_misses += b.astc_cache_misses, f.astc_upload_ns += b.astc_upload_ns;
     } else {
         c->fence_cpu = v;
     }
@@ -227,7 +228,7 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
                  "core: frame %llu: %llu passes, %llu draws (%llu skipped), %llu set-targets (%llu merged), %llu "
                  "transfers (%llu hoisted), splits %llu dep %llu other, %llu feedback draws, clears %llu as load %llu "
                  "in pass, versions %llu (%llu draws, %llu grown, %llu back, %.2f MiB, %llu refused: scratch full), %llu draws bounded by their indices, attachments %.2f MiB loaded %.2f MiB stored, barriers %llu (%llu left out), GPU %.3f ms, uploads %.2f MiB (%llu pages, %llu textures "
-                 "%.2f MiB, %llu ASTC levels decoded), programs %llu ready %llu pending %llu failed, %llu submits",
+                 "%.2f MiB, %llu ASTC levels transcoded: %llu as BC, %llu from the cache, %.2f ms), programs %llu ready %llu pending %llu failed, %llu submits",
                  (unsigned long long)c->total.frames, (unsigned long long)l.passes, (unsigned long long)l.draws,
                  (unsigned long long)l.draws_skipped, (unsigned long long)l.target_binds,
                  (unsigned long long)l.target_merges, (unsigned long long)l.transfers, (unsigned long long)l.hoisted,
@@ -239,7 +240,8 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
                  l.version_bytes / 1048576.0, (unsigned long long)l.version_full, (unsigned long long)l.index_bounds, l.load_bytes / 1048576.0, l.store_bytes / 1048576.0,
                  (unsigned long long)l.barriers, (unsigned long long)l.barriers_saved, l.gpu_ns / 1e6,
                  l.upload_bytes / 1048576.0, (unsigned long long)l.upload_pages, (unsigned long long)l.texture_uploads,
-                 l.texture_upload_bytes / 1048576.0, (unsigned long long)l.astc_uploads, (unsigned long long)ready, (unsigned long long)pending,
+                 l.texture_upload_bytes / 1048576.0, (unsigned long long)l.astc_uploads, (unsigned long long)l.astc_bc_uploads,
+                 (unsigned long long)l.astc_cache_hits, l.astc_upload_ns / 1e6, (unsigned long long)ready, (unsigned long long)pending,
                  (unsigned long long)failed, (unsigned long long)l.submits);
     }
     memset(&c->frame, 0, sizeof c->frame);

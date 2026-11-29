@@ -5,7 +5,7 @@
 // any other value, or none, takes this one.
 // Settings (cfg.h, no prefix): CORE_DEVICE=vulkan|none (none: the core forms and counts the passes without a GPU: the
 // offline pass tool over a capture), CORE_SYNC=1 (programs are built when first drawn instead of skipping the draw;
-// a replay's default), CORE_TARGET_MERGE=0, CORE_HOIST=0, CORE_CLEAR_LOAD=0, CORE_VERSION=0, CORE_NARROW_BARRIERS=0 (the pass builder's rules off, for the
+// a replay's default), CORE_TARGET_MERGE=0, CORE_HOIST=0, CORE_CLEAR_LOAD=0, CORE_VERSION=0, CORE_NARROW_BARRIERS=0, CORE_ASTC=rgba8|bc3|bc7, CORE_ASTC_ALL=1, CORE_ASTC_CACHE=0, CORE_CACHE_DIR=<dir> (the pass builder's rules off, for the
 // A/B), CORE_LOG_EVERY=<frames> (the core's counter line), CORE_DUMP_FRAME=<n> and CORE_DUMP_DIR=<dir> (the
 // passes of frame n as images, cradlegfx/core.h).
 // The CPU-visible side effects of a batch (gfx_fx.c): the guest-memory copies of its uniform updates, buffer copies
@@ -65,6 +65,11 @@ static CgCore *core_get(void) {
         cc.no_clear_load = setting_off("CORE_CLEAR_LOAD");
         cc.no_version = setting_off("CORE_VERSION");
         cc.no_narrow_barriers = setting_off("CORE_NARROW_BARRIERS");
+        const char *astc = cfg_get("CORE_ASTC");   // rgba8 | bc3 | bc7 (default: the policy with BC3)
+        cc.astc = !astc ? 0 : !strcmp(astc, "rgba8") ? 1 : !strcmp(astc, "bc7") ? 7 : !strcmp(astc, "bc3") ? 3 : 0;
+        cc.astc_all = cfg_get("CORE_ASTC_ALL") && !strcmp(cfg_get("CORE_ASTC_ALL"), "1");
+        cc.no_astc_cache = setting_off("CORE_ASTC_CACHE");
+        cc.cache_dir = cfg_get("CORE_CACHE_DIR") ? cfg_get("CORE_CACHE_DIR") : "cache";
         cc.log_every = every ? atoi(every) : 0;
         const char *df = cfg_get("CORE_DUMP_FRAME");
         cc.dump_frame = df ? strtoull(df, NULL, 0) : 0;
@@ -831,6 +836,10 @@ static void core_save(void) {
            (unsigned long long)t.draws_skipped, (unsigned long long)t.upload_pages, t.upload_bytes / 1048576.0,
            (unsigned long long)un, gpu_order ? "in GPU order" : "at submit", (unsigned long long)fs.batches,
            (unsigned long long)fs.effects, (unsigned long long)fx_waits_applied, (unsigned long long)fs.superseded);
+    rt_log("core: ASTC: %llu levels transcoded (%llu as BC), %llu from the disk cache, %llu written to it, %.1f ms recording "
+           "them; GPU %.1f ms over the run", (unsigned long long)t.astc_uploads,
+           (unsigned long long)t.astc_bc_uploads, (unsigned long long)t.astc_cache_hits,
+           (unsigned long long)t.astc_cache_misses, t.astc_upload_ns / 1e6, t.gpu_ns / 1e6);
 }
 static void core_exit_release(void) {
     CgCore *c = __atomic_exchange_n(&core, NULL, __ATOMIC_ACQ_REL);

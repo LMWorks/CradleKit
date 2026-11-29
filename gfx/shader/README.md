@@ -323,6 +323,22 @@ Dekker, 167 us the host's rounding (whose result matched 10 of the 32,768 rows).
 Dekker 173, the host's rounding 169; the difference between the two exact ones is in rows of subnormal operands, which
 this driver flushes. The per-stage reports are `--tsv` files; no game data is kept.
 
+## Graphics stages on a GPU (`gfx/tests/t_gpu_ampere_gfx.cpp`)
+
+Hand-assembled NVN 2 stages (control section, program header, Ampere code) translated and drawn through Vulkan into an
+8 x 8 RGBA32_UINT target (and D32_SFLOAT), read back against a model of each instruction from its documented semantics
+(nxnative's Ryujinx, NAK, Eden's Maxwell). There is no hardware ground truth for these: CUDA has no graphics, so the
+models are the definitions, not the console. One triangle covers the target, each vertex carrying its own position as
+a generic: IPA.PASS, .CENTROID (one sample, so the centre) and .OFFSET (+0.25, -0.125 pixels) give the pixel's NDC
+within 2^-16 (the rasteriser's interpolation, the only inexact step; the y axis read from the first pixel); IPA.CONSTANT
+(the provoking vertex), LDTRAM (.AB vertices 0 and 1, .C vertex 2), PIXLD (COVMASK 1, MY_INDEX 0, CENTROID_OFFSET 0,
+INNER_COVERAGE 1), KILL under FSETP (the left half keeps the clear value), the depth output (R5), ALD / AST at a uniform
+register's address in the vertex stage, front facing (~0 / 0 for the two windings), the primitive id (1 after an empty
+triangle), ALD.O in a tessellation control stage (its invocation id written and read back, passed through the
+evaluation stage) and a geometry stage's OUT.EMIT / .CUT expanding a point into a half-target quad (S2R of its
+invocation id, ALD of the point) exactly. 2026-11-30: every op as the model on the RTX 4060 (all 13), lavapipe and
+KosmicKrisp on the M4 (12: no fragment barycentrics; KosmicKrisp 11: no geometry stages either) and the Iris Xe (12).
+
 ## Ground truth (`gfx/tests/t_gpu_ampere_orin.cpp`)
 
 nxnative's 193 ops recorded on a Jetson Orin (`dm/gfx/tests/ampere_orin/`), packed by `gfx/tests/ampere_orin_pack.py`,

@@ -82,6 +82,23 @@ The shaders are kept as sources under `gfx/post/shaders/` and compiled into `gfx
 The MIT notices of AMD, the SMAA authors and RenoDX are in the licence files named above, beside the sources they
 cover; Hyllian's and the public-domain dedication of crt-lottes are at the top of their shaders, as upstream has them.
 
+## The shader translator (`gfx/shader/`)
+
+Paths in this section are below `gfx/shader/`. Changes made here are marked `(cradlekit)` in the files.
+
+| What | Source | Licence | Here |
+|---|---|---|---|
+| Eden's shader recompiler: the Maxwell front end, the IR and its passes, the SPIR-V back end; with Longshot's, Hookshot's and Grapnel's changes (NVN 2 task and mesh programs, extended registers, storage buffer tables, HMMA as cooperative matrices, the NaN guard, handle tables) | Eden Emulator Project (yuzu lineage), as Grapnel carries it: `gpu/vk/eden/` @ `44047b8`, taken by Longshot from Eglantine build 181; Copyright 2021 yuzu Emulator Project, Copyright 2026 Eden Emulator Project, and those projects' contributors | GPL-2.0-or-later and GPL-3.0-or-later per file (the file headers) | `eden/shader_recompiler/` |
+| The Ampere (SM86) to Maxwell lowering and the native program capture | Eglantine (Eden-derived), via Grapnel `gpu/vk/eden/shader_recompiler/frontend/ampere/` @ `44047b8`; Copyright 2026 Eden Emulator Project; encoding reference Mesa NAK's `sm70_encode.rs` (MIT, Copyright 2022 Collabora, Ltd.) | GPL-3.0-or-later | `eden/shader_recompiler/frontend/ampere/` |
+| Three fixes of the capture and lowering (BRA's `.U` bit, an EXIT's second predicate) | DKB Recomp `runtime/third_party/eglantine/shader_recompiler/frontend/ampere/` (Eglantine fork PokeDinner @ `1dd40d8` with DKB's changes), dkb-cradle @ `e2bbbe1` | GPL-3.0-or-later | `program_capture.h`, `lower_to_maxwell.h` |
+| PsychoV35 and the scene tone map pass | RenoDX (MIT, `eden/shader_recompiler/ir_opt/LICENSE-renodx.md`, as in the post-process library's row) and Hookshot's pass, via Grapnel @ `44047b8` | MIT and GPL-3.0-or-later | `eden/shader_recompiler/ir_opt/psychov35.h`, `scene_tonemap_pass.h` |
+| sirit 1.0.5 with Eden's mesh shader patch | https://github.com/ReinUsesLisp/sirit, Copyright (c) 2019 sirit, via Grapnel `gpu/vk/sirit/` @ `44047b8` | BSD-3-Clause (the files' headers); the folder carries Longshot's AGPL-3.0 `LICENSE` and GPL-3.0 `LICENSE.txt` as inherited | `sirit/` |
+| Stand-ins for the emulator's `common/` (bit fields, alignment, hashes, assertions, settings), fmt on `std::format`, boost containers and intrusive lists, ankerl's map | Grapnel `gpu/vk/compat/`, `gpu/compat/` @ `44047b8` (TOTKPort / Rexcomp / mkw-recomp lineage); `bit_field.h` after Dolphin (2014 Tony Wasserka), suyu's headers | GPL-3.0-or-later and GPL-2.0-or-later per file (the files' headers); the rest Grapnel's own, GPL-3.0 | `compat/` |
+| The environment, the control section and code area parsing, the profile and host info, the compute c0 layout, the mesh registers, the OoT hooks (`cg_shader.cpp`, `cg_shader_hooks.cpp` are rewritten from these) | Grapnel `gpu/vk/vk_shader.cpp`, `gpu/vk/vk_bank.cpp` @ `44047b8` | GPL-3.0 | `cg_shader.cpp`, `cg_shader_hooks.cpp` |
+
+The SPIR-V headers (`spirv.hpp11`, the extended instruction sets) are not vendored: the build takes Homebrew's
+`spirv-headers` keg (`SPIRV_INC`), as it takes the Vulkan headers.
+
 ## MIT notice (TotK Recomp)
 
 Orbitals keeps the same notice with this preamble: "The code written before 17/11/2026 is also available under these

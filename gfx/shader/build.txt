@@ -1,0 +1,8 @@
+# How tools/build.py builds the shader translator (its component_config reads this file).
+# Eden's recompiler and sirit live in subfolders; they throw C++ exceptions, which this component catches inside its
+# own entry points (cg_shader.cpp): nothing is thrown across the public C interface. Debug info is left out of the
+# vendored code (-g0): with it the objects are ten times larger.
+sources: eden/**/*.cpp sirit/src/**/*.cpp
+include: compat eden sirit/include sirit/src $SPIRV_INC $SPIRV_INC/spirv/unified1
+flags: -fexceptions
+vendored_flags: -g0 -w -include algorithm -include cstdio -include cstdlib -include cstring -include functional -include string -include vector

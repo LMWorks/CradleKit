@@ -8,7 +8,9 @@ default: they take seconds and memory).
 
 With --lib gfx it builds the graphics library instead (gfx/README.md): build/<target>/libcradlegfx.a from every
 component folder gfx/<component>/ (its *.c and *.cpp, and those of its <target>/ subfolder), and the tests
-gfx/tests/t_*.{c,cpp} and b_*, linked against the libraries. --lib io does the same for the host input/output library
+gfx/tests/t_*.{c,cpp} and b_*, linked against the libraries (and x_*, command-line tools built the same way and never
+run). A component folder may hold a build.txt for vendored code in subfolders, its include folders and extra flags
+(component_config). --lib io does the same for the host input/output library
 (window, input, audio: io/README.md), build/<target>/libcradleio.a. C is gnu17, C++ is C++20 without exceptions or RTTI.
 
   python3 tools/build.py --target {darwin,linux,win32,ps5} [--lib {kit,gfx,io}] [--tests] [--run] [--bench]
@@ -66,12 +68,15 @@ def run(cmd):
 
 
 def compile_all(jobs, t):
-    """jobs: [(source, object)]. Compiles in parallel; exits on the first failure after all have finished."""
+    """jobs: [(source, object)] or [(source, object, extra flags)]. Compiles in parallel; exits on the first failure
+    after all have finished."""
     def one(job):
-        src, obj = job
+        src, obj = job[0], job[1]
+        extra = job[2] if len(job) > 2 else []
         obj.parent.mkdir(parents=True, exist_ok=True)
         cc = t['cxx'] if src.suffix == '.cpp' else t['cc']
-        return src, run(cc + t['flags'] + COMMON_FLAGS + LANG_FLAGS[src.suffix] + t['inc'] + ['-c', str(src), '-o', str(obj)])
+        return src, run(cc + t['flags'] + COMMON_FLAGS + LANG_FLAGS[src.suffix] + t['inc'] + extra +
+                        ['-c', str(src), '-o', str(obj)])
     failed = False
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
         for src, (ok, out) in pool.map(one, jobs):
@@ -150,7 +155,7 @@ def run_tests(exes, bench):
     failed = 0
     sys.stdout.flush()
     for exe in exes:
-        if exe.name.startswith('b_') != bench:
+        if exe.name.startswith('x_') or exe.name.startswith('b_') != bench:
             continue
         code = subprocess.run([str(exe)]).returncode
         print(f'{exe.name}: {"ok" if code == 0 else f"FAILED ({code})"}', flush=True)
@@ -160,6 +165,40 @@ def run_tests(exes, bench):
 
 
 COMPONENT_LIBS = {'gfx': 'libcradlegfx.a', 'io': 'libcradleio.a'}
+# Header-only packages a component's build.txt may name as $NAME (Homebrew's kegs, the same for every target)
+HEADER_PACKAGES = {'SPIRV_INC': os.environ.get('SPIRV_INC', '/opt/homebrew/opt/spirv-headers/include')}
+
+
+def component_config(d, target):
+    """A component's optional build.txt: `sources:` globs (relative to the component, ** allowed) of vendored code in
+    subfolders, `include:` folders (relative, or $NAME of HEADER_PACKAGES), `flags:` for all of its files,
+    `vendored_flags:` for the vendored ones only, and `flags_<target>:` for one target. Lines starting with # are
+    comments; a key may repeat."""
+    cfg = {'sources': [], 'include': [], 'flags': [], 'vendored_flags': []}
+    f = d / 'build.txt'
+    if not f.exists():
+        return cfg
+    for line in f.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith('#') or ':' not in line:
+            continue
+        key, val = (s.strip() for s in line.split(':', 1))
+        words = val.split()
+        if key == 'sources':
+            cfg['sources'] += words
+        elif key == 'include':
+            for w in words:
+                if w.startswith('$'):
+                    pkg, _, rest = w[1:].partition('/')
+                    w = str(Path(HEADER_PACKAGES[pkg]) / rest) if rest else HEADER_PACKAGES[pkg]
+                    cfg['include'] += ['-isystem', w]
+                else:
+                    cfg['include'] += ['-I', str(d / w)]
+        elif key in ('flags', 'vendored_flags'):
+            cfg[key] += words
+        elif key == f'flags_{target}':
+            cfg['flags'] += words
+    return cfg
 
 
 def build_component_lib(args, which):
@@ -179,12 +218,18 @@ def build_component_lib(args, which):
     if sub.returncode:
         sys.exit(sub.returncode)
     comps = sorted(d for d in gfx.iterdir() if d.is_dir() and d.name not in ('include', 'tests', 'tools', 'shaders', 'third_party'))
-    srcs = []
+    srcs, extras = [], []
     for d in comps:
+        cfg = component_config(d, name)
+        own = []
         for folder in (d, d / name):
-            srcs += sorted(p for p in folder.glob('*') if p.suffix in ('.c', '.cpp'))
+            own += sorted(p for p in folder.glob('*') if p.suffix in ('.c', '.cpp'))
+        vendored = sorted({p for pat in cfg['sources'] for p in d.glob(pat) if p.suffix in ('.c', '.cpp')})
+        srcs += own + vendored
+        extras += [cfg['include'] + cfg['flags']] * len(own) + \
+            [cfg['include'] + cfg['flags'] + cfg['vendored_flags']] * len(vendored)
     objs = [out / which / 'obj' / s.relative_to(gfx).with_suffix('.o') for s in srcs]
-    compile_all(list(zip(srcs, objs)), t)
+    compile_all(list(zip(srcs, objs, extras)), t)
     lib = out / COMPONENT_LIBS[which]
     lib.unlink(missing_ok=True)
     if objs:
@@ -195,7 +240,8 @@ def build_component_lib(args, which):
     if not args.tests:
         return
     tdir = gfx / 'tests'
-    tests = sorted(p for p in tdir.glob('*') if p.suffix in ('.c', '.cpp') and p.name[:2] in ('t_', 'b_'))
+    # (x_*: command-line tools linked like the tests and never run by --run, e.g. x_shader_tool)
+    tests = sorted(p for p in tdir.glob('*') if p.suffix in ('.c', '.cpp') and p.name[:2] in ('t_', 'b_', 'x_'))
     cfg_src = ROOT / 'tests' / 'test_config.c'
     # Per-target test support linked into every test (<lib>/tests/support_<target>.*: io's SDL3 stand-in where the
     # sysroot has no SDL3) and the flags of <lib>/tests/link_<target>.txt (io: SDL3 and system libraries)

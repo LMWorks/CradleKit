@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The shader translator (gfx/shader/, its README.md has the design): a game's precompiled NVN 2 shader stage (a
+// control section and its code area: a graphics program header and Ampere SM86 instructions, or bare compute code)
+// to SPIR-V and its reflection. Eden's shader recompiler does the work, as in Grapnel: the Ampere instructions are
+// lowered to Maxwell ones, translated to Eden's IR, optimised and emitted by sirit.
+//
+// One stage at a time, with no draw state. What a translation depends on is, in full:
+//   - the stage's bytes (CgShaderCode): their SHA-256 is the program's key (cg_shader_key), state independent;
+//   - the host (CgShaderHost, set once with cg_shader_set_host): its hash is in cg_shader_stamp, with the
+//     translator's version;
+//   - the stage's link and fixed-function inputs (CgShaderStageInfo): zero is the default for every field;
+//   - the answers (CgShaderAnswer) to the questions the translation asked about bound state.
+// cg_shader_variant_key hashes the four. A renderer translates each program once with the defaults and no answers
+// (the base variant, which is what an offline translation makes), reads the questions it asked
+// (CgShaderReflection.questions), and only when the bound state answers one differently translates again with those
+// answers, or derives the variant from the base SPIR-V by a rewrite (the integer inputs, outputs and images of
+// Orbitals' gfx_spirv_io.c / gfx_spirv_img.c: the next milestone).
+//
+// Threads: any number of translations may run at once, each on its own thread. Nothing here is on the draw path:
+// a translation allocates (its IR, its result); cg_shader_key and cg_shader_variant_key do not.
+// Errors: nothing is thrown across this interface. The translator inside uses C++ exceptions; they are caught in
+// cg_shader_translate and become a status and a reason. A stage is never reported translated when part of its code
+// was not decoded: a code area that ends before the program does is CG_SHADER_TRUNCATED.
+#ifndef CRADLEGFX_SHADER_H
+#define CRADLEGFX_SHADER_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define CG_SHADER_CONTROL_SIZE 0xd8   // an NVN 2 control section, the larger of its two sizes
+#define CG_SHADER_HEADER_SIZE 0x80    // the program header (SPH) a graphics stage's code area starts with
+#define CG_SHADER_KEY_SIZE 32
+
+// ---- input
+
+// NVN's stage numbers, as the control section has them (+0x56)
+typedef enum CgShaderStage {
+    CG_SHADER_VERTEX = 0,
+    CG_SHADER_FRAGMENT = 1,
+    CG_SHADER_GEOMETRY = 2,
+    CG_SHADER_TESS_CONTROL = 3,
+    CG_SHADER_TESS_EVAL = 4,
+    CG_SHADER_COMPUTE = 5,
+    CG_SHADER_TASK = 6,
+    CG_SHADER_MESH = 7,
+    CG_SHADER_STAGES = 8,
+} CgShaderStage;
+
+// A stage as the game hands it to the GPU
+typedef struct CgShaderCode {
+    const uint8_t *control;   // the control section: magic 0x98761234, code bytes +0x38, the program's own constants
+                              // (c1) from +0x40 to +0x44 (the code area's end), stage +0x56, compute's workgroup +0x58,
+                              // shared memory +0x64, local memory +0x68, its c0 layout +0xa9..+0xb6
+    const uint8_t *code;      // the code area: graphics header, instructions, c1
+    uint32_t code_size;       // bytes readable at code; less than the control section's end is CG_SHADER_TRUNCATED
+    uint32_t control_size;    // the control section's bytes as the shader file's stage record gives them: 0xd8, or
+                              // 0xd0 for some of Bananza's; 0 is 0xd8. At least 0xc0 (the fields above)
+} CgShaderCode;
+
+// Vertex attribute and colour target types (CgShaderStageInfo): what the bound format makes the data
+enum { CG_SHADER_TYPE_FLOAT = 0, CG_SHADER_TYPE_SINT, CG_SHADER_TYPE_UINT, CG_SHADER_TYPE_SSCALED, CG_SHADER_TYPE_USCALED,
+       CG_SHADER_TYPE_DISABLED };
+// Geometry input topologies
+enum { CG_SHADER_POINTS = 0, CG_SHADER_LINES, CG_SHADER_LINES_ADJACENCY, CG_SHADER_TRIANGLES, CG_SHADER_TRIANGLES_ADJACENCY };
+// Tessellation
+enum { CG_SHADER_TESS_TRIANGLES = 0, CG_SHADER_TESS_ISOLINES, CG_SHADER_TESS_QUADS };
+enum { CG_SHADER_SPACING_EQUAL = 0, CG_SHADER_SPACING_FRACTIONAL_ODD, CG_SHADER_SPACING_FRACTIONAL_EVEN };
+
+// What a stage's translation needs from outside its own bytes, other than the answers. Zero is the default of every
+// field and the base variant's value; each line says what the default means.
+typedef struct CgShaderStageInfo {
+    // vertex: each generic attribute's type (default float: the program reads raw bits, as the console does)
+    uint8_t attribute_types[32];
+    // fragment: each colour target's type (default float)
+    uint8_t color_types[8];
+    // fragment: generics the previous stage writes (bit i: generic i); 0: all of them. An input never written reads
+    // (0, 0, 0, 1) when the bit is clear
+    uint32_t previous_generics;
+    // fragment after a mesh stage: generics it writes per primitive (its primitive map), and, when it draws points,
+    // generics it never writes, which the point sprite's coordinate replaces
+    uint32_t per_primitive_generics;
+    uint32_t point_coord_generics;
+    // fragment: the fixed-function alpha test, CompareFunction + 1 as NVN numbers it (0: none), and its reference
+    uint8_t alpha_test;
+    uint8_t early_fragment_tests;   // fragment: force early depth and stencil tests
+    // last pre-rasterisation stage: depth from NVN's -1..1 to Vulkan's 0..1 (the renderer's depth mode)
+    uint8_t depth_minus_one_to_one;
+    uint8_t input_topology;        // geometry: CG_SHADER_POINTS...
+    uint8_t tess_primitive;        // tessellation evaluation: CG_SHADER_TESS_*
+    uint8_t tess_spacing;          // CG_SHADER_SPACING_*
+    uint8_t tess_clockwise;
+    uint8_t pad_;
+    float point_size;              // last pre-rasterisation stage that writes no point size: this one (0: 1.0)
+    float alpha_reference;
+    // task / mesh: the other stage of the pair's control section (NULL: a mesh stage without a task stage)
+    const uint8_t *task_control;   // a mesh stage's task stage
+    const uint8_t *mesh_control;   // a task stage's mesh stage
+    // mesh: the program header of the header-only stage bound with it, whose output map names the per-primitive
+    // outputs (CG_SHADER_HEADER_SIZE bytes; NULL: none)
+    const uint8_t *primitive_header;
+} CgShaderStageInfo;
+
+// What the GPU can do: set once, before the first translation (cg_shader_set_host). Zero is a device with none of the
+// optional features below, 32 lanes and SPIR-V 1.6.
+typedef struct CgShaderHost {
+    uint32_t spirv_version;        // 0x00010600 when 0
+    uint32_t subgroup_size;        // the host's largest subgroup (32 when 0); larger: the warp operations' long path
+    uint32_t pinned_stages;        // stages (bit CgShaderStage) the renderer runs with exactly 32 lanes
+                                   // (requiredSubgroupSize): those keep the short path
+    uint32_t storage_alignment;    // minStorageBufferOffsetAlignment (16 when less)
+    uint8_t float16, int8, int16, float64;
+    uint8_t float32_atomic_add;    // VK_EXT_shader_atomic_float's add
+    uint8_t storage_image_nonuniform, uniform_texel_nonuniform, storage_texel_nonuniform;   // descriptor indexing
+    uint8_t handle_tables;         // handles read from a table become descriptor arrays (sampled-image nonuniform
+                                   // indexing and 256 sampled images a stage)
+    uint8_t broken_fragment_shuffle;   // AMD's proprietary driver and RADV: fragment shuffles through broadcasts
+    uint8_t gather_subpixel_offset;    // AMD and Intel: gathers nudged by 1/512 of a texel
+    uint8_t cooperative_matrix;    // HMMA as VK_KHR_cooperative_matrix (its layout as mma_order_* says); else expanded
+    // Translation fixes that were per-vendor switches in Grapnel (vk_vendor.h); all off when 0
+    uint8_t nan_guard;             // float colour outputs carry no NaN or infinity
+    uint8_t position_invariant;    // gl_Position Invariant (AMD's depth-equal passes)
+    uint8_t fetch_bounds;          // out-of-bounds texel fetches answer zero, as NVIDIA's GPUs do
+    uint8_t fetch_bounds_buffers;  // and texel buffers' (without robustBufferAccess2)
+    uint8_t nan_bits;              // isnan on the bits (AMD's older Windows compiler)
+    uint8_t global_table_loop;     // storage buffer tables searched in a loop (Intel's Mesa compiler)
+    uint8_t pad_[2];
+} CgShaderHost;
+
+// A question the translation asks about bound state, and its answer
+typedef enum CgShaderQuestion {
+    CG_SHADER_Q_TEXTURE_TYPE = 1,    // the texture whose handle is at (bank, offset): CG_SHADER_TEX_* (default 2D)
+    CG_SHADER_Q_TEXTURE_INTEGER,     // whether its format is an integer one (default 0)
+    CG_SHADER_Q_TEXTURE_FORMAT,      // its format as Eden's TexturePixelFormat numbers it (default 0); asked only of a
+                                     // host that cannot read storage images without a format, which this one can
+    CG_SHADER_Q_STORAGE_POINTER,     // whether the 8 bytes at (bank, offset) are a buffer's GPU address (default: an
+                                     // entry of the compute c0 buffer tables, which the control section lays out; no
+                                     // for anything in a graphics stage's banks)
+    CG_SHADER_Q_CBUF_WORD,           // the word at (bank, offset), for a jump table outside c1 (default 0)
+} CgShaderQuestion;
+// Texture types (CG_SHADER_Q_TEXTURE_TYPE, CgShaderResource.type)
+enum { CG_SHADER_TEX_1D = 0, CG_SHADER_TEX_1D_ARRAY, CG_SHADER_TEX_2D, CG_SHADER_TEX_2D_ARRAY, CG_SHADER_TEX_3D,
+       CG_SHADER_TEX_CUBE, CG_SHADER_TEX_CUBE_ARRAY, CG_SHADER_TEX_BUFFER, CG_SHADER_TEX_2D_RECT };
+
+typedef struct CgShaderAnswer {
+    uint8_t question;   // CgShaderQuestion
+    uint8_t bank;       // constant buffer
+    uint16_t pad_;
+    uint32_t offset;    // byte offset in it
+    uint32_t value;
+} CgShaderAnswer;
+
+// Optional, per process: game-specific IR passes and policies (gfx/shader/README.md lists the ones carried over from
+// Grapnel, which a runtime installs: cg_shader_hooks_grapnel). Called on the translating thread.
+typedef struct CgShaderHookInfo {
+    const uint8_t *key;          // the stage's SHA-256 key
+    uint64_t fnv_key;            // FNV-1a 64 of the same bytes: Grapnel's code key and DKB's stage name (DKB_SHADER_DUMP),
+                                 // which their key lists use
+    CgShaderStage stage;
+    uint8_t scene_tone_fit;      // fragment: the code holds the five constants of the ACES fit (Grapnel's scene_fit)
+    uint8_t cooperative_matrix;  // the stage multiplies matrices (HMMA)
+} CgShaderHookInfo;
+typedef struct CgShaderHooks {
+    void *user;
+    // After the IR is built and optimised, before the SPIR-V. program is a Shader::IR::Program * (C++ only).
+    // Return 0 to refuse the stage (CG_SHADER_REFUSED, reason the hook's text in *why).
+    int (*ir)(void *user, const CgShaderHookInfo *info, void *program, const char **why);
+} CgShaderHooks;
+
+// ---- output
+
+typedef enum CgShaderStatus {
+    CG_SHADER_OK = 0,
+    CG_SHADER_HEADER_ONLY,       // a graphics header and no code (NVN 2's per-primitive output map of a mesh
+                                 // program): reflection only, no SPIR-V
+    CG_SHADER_FORMAT,            // not an NVN 2 control section, or sizes out of range
+    CG_SHADER_TRUNCATED,         // the code area ends before the program does
+    CG_SHADER_LOWER_FAILED,      // an Ampere instruction or form the lowering does not take
+    CG_SHADER_TRANSLATE_FAILED,  // the Maxwell decoder, the IR or a pass
+    CG_SHADER_EMIT_FAILED,       // the SPIR-V back end
+    CG_SHADER_UNSUPPORTED,       // needs what the host lacks (16-bit floats for a network), or a stage input missing
+    CG_SHADER_REFUSED,           // a hook refused it
+    CG_SHADER_INVALID,           // an argument breaks the contract
+} CgShaderStatus;
+
+typedef enum CgShaderResourceKind {
+    CG_SHADER_RES_UNIFORM = 0,   // a constant buffer: bank
+    CG_SHADER_RES_STORAGE,       // a storage buffer: its address and size at (bank, offset)
+    CG_SHADER_RES_TEXEL,         // a texel buffer read through a texture handle at (bank, offset)
+    CG_SHADER_RES_IMAGE_BUFFER,  // an image buffer through an image handle
+    CG_SHADER_RES_TEXTURE,       // a combined image and sampler through a texture handle
+    CG_SHADER_RES_IMAGE,         // a storage image through an image handle
+} CgShaderResourceKind;
+
+enum {   // CgShaderResource.flags
+    CG_SHADER_RES_WRITTEN = 1,
+    CG_SHADER_RES_READ = 2,
+    CG_SHADER_RES_INTEGER = 4,      // textures and images: read or written as integers
+    CG_SHADER_RES_DEPTH = 8,        // a depth comparison
+    CG_SHADER_RES_MULTISAMPLE = 16,
+    CG_SHADER_RES_SECONDARY = 32,   // the handle is two words ORed: (bank, offset) << shift | (bank2, offset2) << shift2
+    CG_SHADER_RES_TYPE_FIXED = 64,  // the type is the instruction's own; no answer about the bound texture set it
+    CG_SHADER_RES_PER_DRAW = 128,   // the handle is computed per draw (handle_program)
+};
+
+typedef struct CgShaderResource {
+    uint8_t kind;          // CgShaderResourceKind
+    uint8_t type;          // textures, images: CG_SHADER_TEX_*
+    uint8_t format;        // images: CG_SHADER_FMT_* (0 typeless)
+    uint8_t flags;         // CG_SHADER_RES_*
+    uint32_t binding;      // descriptor set 0
+    uint32_t count;        // array length (1: one descriptor)
+    uint8_t bank, bank2;   // the constant buffer of the handle or address; uniform buffers: the bank itself
+    uint8_t shift, shift2;
+    uint32_t offset, offset2;
+    uint32_t size_shift;   // log2 of the stride between array elements' handles
+    int32_t handle_program;   // CG_SHADER_RES_PER_DRAW: its index in handle_programs; -1 otherwise
+} CgShaderResource;
+
+// Image formats (CgShaderResource.format, CG_SHADER_Q_TEXTURE_FORMAT): Eden's ImageFormat
+enum { CG_SHADER_FMT_TYPELESS = 0, CG_SHADER_FMT_R8_UINT, CG_SHADER_FMT_R8_SINT, CG_SHADER_FMT_R16_UINT,
+       CG_SHADER_FMT_R16_SINT, CG_SHADER_FMT_R32_UINT, CG_SHADER_FMT_R32G32_UINT, CG_SHADER_FMT_R32G32B32A32_UINT };
+
+enum {   // CgShaderReflection.builtins: what the stage reads (r) or writes (w) of the fixed varyings
+    CG_SHADER_BI_POSITION = 1u << 0,       // w (r in fragment: FragCoord)
+    CG_SHADER_BI_POINT_SIZE = 1u << 1,     // w
+    CG_SHADER_BI_LAYER = 1u << 2,          // w
+    CG_SHADER_BI_VIEWPORT = 1u << 3,       // w
+    CG_SHADER_BI_CLIP = 1u << 4,           // w: clip distances (clip_distances names them)
+    CG_SHADER_BI_FRAG_DEPTH = 1u << 5,     // w
+    CG_SHADER_BI_SAMPLE_MASK = 1u << 6,    // w
+    CG_SHADER_BI_VERTEX_ID = 1u << 7,      // r
+    CG_SHADER_BI_INSTANCE_ID = 1u << 8,    // r
+    CG_SHADER_BI_BASE_VERTEX = 1u << 9,    // r: from c0 +0x640 (NVN's draw macros)
+    CG_SHADER_BI_BASE_INSTANCE = 1u << 10, // r: c0 +0x644
+    CG_SHADER_BI_DRAW_ID = 1u << 11,       // r: c0 +0x648
+    CG_SHADER_BI_FRONT_FACING = 1u << 12,  // r
+    CG_SHADER_BI_SAMPLE_ID = 1u << 13,     // r
+    CG_SHADER_BI_TESS_LEVELS = 1u << 14,   // w
+    CG_SHADER_BI_PRIMITIVE_ID = 1u << 15,  // r
+    CG_SHADER_BI_INVOCATION_ID = 1u << 16, // r
+};
+enum {   // CgShaderReflection.features: what the SPIR-V needs of the device (beyond Vulkan 1.3's core)
+    CG_SHADER_F_FLOAT16 = 1u << 0, CG_SHADER_F_FLOAT64 = 1u << 1, CG_SHADER_F_INT8 = 1u << 2, CG_SHADER_F_INT16 = 1u << 3,
+    CG_SHADER_F_INT64 = 1u << 4, CG_SHADER_F_INT64_ATOMICS = 1u << 5, CG_SHADER_F_FLOAT_ATOMIC_ADD = 1u << 6,
+    CG_SHADER_F_DEMOTE = 1u << 7, CG_SHADER_F_SUBGROUP = 1u << 8, CG_SHADER_F_COOPERATIVE_MATRIX = 1u << 9,
+    CG_SHADER_F_TYPELESS_IMAGE_READ = 1u << 10, CG_SHADER_F_TYPELESS_IMAGE_WRITE = 1u << 11,
+    CG_SHADER_F_SPARSE = 1u << 12, CG_SHADER_F_GLOBAL_MEMORY = 1u << 13,   // physical storage buffer pointers
+    CG_SHADER_F_LOCAL_MEMORY = 1u << 14, CG_SHADER_F_DERIVATIVES = 1u << 15,
+};
+
+typedef struct CgShaderReflection {
+    CgShaderStage stage;
+    uint8_t key[CG_SHADER_KEY_SIZE];   // cg_shader_key of the stage
+    uint64_t fnv_key;                  // the FNV-1a 64 key of Grapnel and DKB (CgShaderHookInfo)
+    uint32_t workgroup[3];             // compute, task, mesh
+    uint32_t shared_memory, local_memory;   // bytes
+    uint32_t native_bytes;             // Ampere code the lowering took (the program's length)
+    uint32_t builtins;                 // CG_SHADER_BI_*
+    uint32_t features;                 // CG_SHADER_F_*
+    uint32_t clip_distances;           // mask
+    // generic varyings: bit i is generic i (vertex input i: attribute i); components: 4 bits a generic, xyzw
+    uint32_t inputs, outputs;
+    uint8_t input_components[32], output_components[32];
+    uint8_t interpolation[32];         // fragment inputs: 0 smooth, 1 flat, 2 noperspective
+    uint8_t color_outputs;             // fragment: targets written (bit i)
+    uint8_t color_components[8];       // and their components (4 bits)
+    uint8_t uses_discard;
+    uint8_t mesh_topology;             // mesh: 0 points, 1 lines, 4 triangles (GL's numbers)
+    uint32_t mesh_max_vertices, mesh_max_primitives, task_payload_bytes;
+    uint32_t geometry_output, geometry_max_vertices, geometry_invocations;   // geometry: from its header
+    uint32_t constant_buffers;         // banks read (bit i: c[i])
+    uint32_t constant_buffer_sizes[18];   // bytes read of each
+    const CgShaderResource *resources; // in binding order
+    uint32_t resource_count;
+    uint32_t bindings;                 // bindings the stage uses in set 0: 0 .. bindings - 1
+    uint32_t push_constant_bytes;
+    // Per-draw texture handles (CG_SHADER_RES_PER_DRAW): stack programs over constant and storage buffer words, Eden's
+    // EvaluateHandleProgram form; handle_programs[i] is words, its length handle_program_sizes[i]
+    const uint32_t *const *handle_programs;
+    const uint32_t *handle_program_sizes;
+    uint32_t handle_program_count;
+    // The questions the translation asked, each once, with the answer it used: the given one or the default
+    const CgShaderAnswer *questions;
+    uint32_t question_count;
+} CgShaderReflection;
+
+typedef struct CgShaderResult CgShaderResult;
+
+// ---- calls
+
+// The host the translations are for; once, before the first translation (a later call is ignored and returns 0).
+// Without one, translations use the zero host.
+int cg_shader_set_host(const CgShaderHost *host);
+// The game's hooks (NULL: none), before the first translation as well
+void cg_shader_set_hooks(const CgShaderHooks *hooks);
+// The hooks that carry Grapnel's game-specific IR work for The Legend of Zelda: Ocarina of Time (NVN 2): PsychoV35
+// for the scene tone map's programs when scene_tonemap is set, the meshlet-cull override for the task programs whose
+// FNV keys mesh_nocull lists (comma-separated hex prefixes; NULL none)
+const CgShaderHooks *cg_shader_hooks_grapnel(int scene_tonemap, const char *mesh_nocull);
+
+// The stage's key: SHA-256 of its control section (control_size bytes) and its code area up to the control section's
+// end (c1 included).
+// 0 and no key when the control section is not NVN 2's or the area is shorter than it says.
+int cg_shader_key(const CgShaderCode *code, uint8_t key[CG_SHADER_KEY_SIZE]);
+// What a cache of translations is good for: the translator's version, the host and the switches the translator reads
+// (RX_VK_* / EDEN_NX2_* environment variables, read once). Changes when any of them does.
+void cg_shader_stamp(uint8_t stamp[CG_SHADER_KEY_SIZE]);
+// The variant's key: the stage's key, the stamp, the stage info (NULL: the defaults) and the answers (any order;
+// zero of them: the base variant).
+void cg_shader_variant_key(const uint8_t key[CG_SHADER_KEY_SIZE], const CgShaderStageInfo *info,
+                           const CgShaderAnswer *answers, uint32_t answer_count, uint8_t out[CG_SHADER_KEY_SIZE]);
+
+// Translates one stage. info NULL: the defaults; answers may be NULL. *out is always set (free it with
+// cg_shader_free): the SPIR-V and reflection when CG_SHADER_OK, the reason otherwise (cg_shader_reason).
+CgShaderStatus cg_shader_translate(const CgShaderCode *code, const CgShaderStageInfo *info, const CgShaderAnswer *answers,
+                                   uint32_t answer_count, CgShaderResult **out);
+CgShaderStatus cg_shader_status(const CgShaderResult *r);
+const char *cg_shader_reason(const CgShaderResult *r);   // "" when OK
+const uint32_t *cg_shader_spirv(const CgShaderResult *r, size_t *words);   // NULL unless OK
+// NULL when the control section could not be read; filled as far as the translation went otherwise
+const CgShaderReflection *cg_shader_reflection(const CgShaderResult *r);
+// Nanoseconds the translation took: lowering, IR, emit
+uint64_t cg_shader_time_ns(const CgShaderResult *r);
+void cg_shader_free(CgShaderResult *r);
+const char *cg_shader_status_name(CgShaderStatus s);
+
+// The command line (gfx/tests/x_shader_tool.cpp is its executable; gfx/shader/README.md has the usage): translates
+// stages from folders and seed packs and reports each one: ok, failed with the reason, or truncated.
+int cg_shader_tool_main(int argc, char **argv);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

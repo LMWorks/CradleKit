@@ -9,7 +9,8 @@ Work in progress. What exists today is listed per component below; everything el
 ## Conventions
 
 - Public headers are C (`include/cradlegfx/`), prefix `cg_`, so C and C++ runtimes call the same interface.
-- The library is C++20 without exceptions or RTTI. Parts carried over from the runtimes may stay C.
+- The library is C++20 without exceptions or RTTI. Parts carried over from the runtimes may stay C. The exception is
+  `shader/`, whose vendored translator throws: built with exceptions (its `build.txt`), it catches them in its entry points.
 - No reference counting, virtual dispatch or allocation on the per-draw path.
 - What differs per game is data the runtime hands over at start-up, never a compile-time constant.
 - Every optimisation has a switch and a counter, so it can be measured on and off.
@@ -27,6 +28,7 @@ Work in progress. What exists today is listed per component below; everything el
 | `core/` | Version and shared definitions |
 | `cap/` | NVN capture and replay: records a game's NVN calls and the memory they read, replays them into any renderer without the game, and compares the pictures (`cap/README.md`) |
 | `driver/` | The driver kit: the PS5 RADV recipe and patches, the driver preset, the Vulkan trampolines, the display surface, the driver fault list (`driver/README.md`) |
+| `shader/` | The shader translator: an NVN 2 stage (Ampere SM86 code) to SPIR-V and its reflection, with Eden's recompiler as Grapnel runs it, state independent, and its command line `tests/x_shader_tool` (`include/cradlegfx/shader.h`, `shader/README.md`). The one component built with C++ exceptions, caught inside it |
 | `post/` | The post-process passes (FSR 1, the window filter, SMAA, CRT, colour, HDR encode; the vendor upscalers and frame generation declared) and the GPU texture transcoder (ASTC decode, BC1/BC3/BC7 encode): `include/cradlegfx/post.h`, `transcode.h`, `post/README.md` |
 
 ## Building

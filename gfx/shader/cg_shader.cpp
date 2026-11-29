@@ -1,0 +1,783 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The shader translator's C interface (include/cradlegfx/shader.h): an NVN 2 stage, lowered from Ampere to Maxwell
+// (eden/shader_recompiler/frontend/ampere), translated by Eden's recompiler and emitted as SPIR-V by sirit.
+//
+// After Grapnel's gpu/vk/vk_shader.cpp @ 44047b8 (parse_code, Env, make_profile, host_info, translate_into,
+// translate_mesh_into, mesh_registers_of) and vk_bank.cpp (the compute c0 layout), with the draw state taken out:
+// what Grapnel read from the bound textures and buffers is asked here as questions (CgShaderQuestion), answered from
+// the caller's list or by default, and listed in the reflection. Eden's recompiler throws C++ exceptions; they end
+// here, in cg_shader_translate.
+#include "cradlegfx/shader.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "cg_shader_int.h"
+#include "common/assert.h"
+#include "shader_recompiler/backend/bindings.h"
+#include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/backend/spirv/mma_layout.h"
+#include "shader_recompiler/environment.h"
+#include "shader_recompiler/exception.h"
+#include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
+#include "shader_recompiler/frontend/ampere/program_address_map.h"
+#include "shader_recompiler/frontend/ampere/program_capture.h"
+#include "shader_recompiler/frontend/ir/program.h"
+#include "shader_recompiler/frontend/maxwell/control_flow.h"
+#include "shader_recompiler/frontend/maxwell/translate_program.h"
+#include "shader_recompiler/host_translate_info.h"
+#include "shader_recompiler/ir_opt/fragment_output_guard.h"
+#include "shader_recompiler/object_pool.h"
+#include "shader_recompiler/profile.h"
+#include "shader_recompiler/program_header.h"
+#include "shader_recompiler/runtime_info.h"
+
+namespace Shader::Optimization {   // (the compute storage buffer table of the program being translated: its c0 layout)
+extern thread_local u32 g_nvn2_compute_ssbo_base;
+extern thread_local u32 g_nvn2_compute_ssbo_count;
+extern thread_local u32 g_nvn2_compute_layout_end;
+extern thread_local bool g_nvn2_miss_log_this;
+} // namespace Shader::Optimization
+
+// The translator's version: part of every stamp. Raise it with any change to what a translation gives.
+#define CG_SHADER_TRANSLATOR "cradlekit-shader 1 (Eden via Grapnel 44047b8)"
+
+using namespace cg_shader;
+
+namespace {
+
+constexpr uint32_t kMagic = 0x98761234;
+constexpr uint32_t kHeader = CG_SHADER_HEADER_SIZE;
+constexpr uint32_t kMaxArea = 16u << 20;   // (as Grapnel's control_end: no program is larger)
+constexpr size_t kSphWords = sizeof(Shader::ProgramHeader) / 8;
+
+// ---- the host
+
+std::mutex host_mu;
+bool host_frozen = false;          // (the first translation freezes it)
+CgShaderHost host_desc{};
+CgShaderHooks hooks{};
+bool hooks_set = false;
+
+uint32_t subgroup_of(const CgShaderHost& h) { return h.subgroup_size ? h.subgroup_size : 32; }
+
+Shader::Profile make_profile(const CgShaderHost& h, bool pinned) {
+    // (Grapnel's make_profile, its device queries as the host's fields)
+    Shader::Profile p{};
+    p.supported_spirv = h.spirv_version ? h.spirv_version : 0x00010600;
+    p.unified_descriptor_binding = true;
+    p.support_descriptor_aliasing = true;
+    p.support_int8 = h.int8;
+    p.support_int16 = h.int16;
+    p.support_int64 = true;
+    p.support_uniform_and_storage_buffer_8bit = p.support_storage_buffer_8bit = true;
+    p.support_uniform_and_storage_buffer_16bit = p.support_storage_buffer_16bit = true;
+    p.support_vertex_instance_id = false;
+    p.support_float_controls = true;
+    p.support_separate_denorm_behavior = p.support_separate_rounding_mode = true;
+    p.support_fp32_denorm_preserve = p.support_fp32_denorm_flush = true;
+    p.support_fp16_signed_zero_nan_preserve = p.support_fp32_signed_zero_nan_preserve = true;
+    p.support_vote = true;
+    p.supported_subgroup_stages = 0x7fffffff;
+    p.support_viewport_index_layer_non_geometry = true;
+    p.support_typeless_image_loads = true;
+    p.support_demote_to_helper_invocation = true;
+    p.support_int64_atomics = true;
+    p.support_float32_atomic_add = h.float32_atomic_add;
+    p.support_native_narrow_global_store = !(getenv("RX_VK_NATIVE_NARROW") && atoi(getenv("RX_VK_NATIVE_NARROW")) == 0);
+    p.support_derivative_control = true;
+    p.support_native_ndc = false;   // (the stage converts NVN's -1..1 depth: CgShaderStageInfo.depth_minus_one_to_one)
+    p.support_scaled_attributes = false;
+    p.support_multi_viewport = true;
+    p.support_sampled_image_array_nonuniform_indexing = true;
+    p.support_storage_image_array_nonuniform_indexing = h.storage_image_nonuniform;
+    p.support_uniform_texel_buffer_array_nonuniform_indexing = h.uniform_texel_nonuniform;
+    p.support_storage_texel_buffer_array_nonuniform_indexing = h.storage_texel_nonuniform;
+    p.warp_size_potentially_larger_than_guest = !pinned && subgroup_of(h) > 32;
+    p.lower_left_origin_mode = false;
+    p.need_declared_frag_colors = false;
+    p.max_subgroup_size = p.warp_size_potentially_larger_than_guest ? subgroup_of(h) : 32;
+    p.has_broken_spirv_fragment_shuffle = h.broken_fragment_shuffle;
+    p.need_gather_subpixel_offset = h.gather_subpixel_offset;
+    p.min_ssbo_alignment = std::max<uint32_t>(h.storage_alignment, 16);
+    return p;
+}
+
+Shader::HostTranslateInfo make_host_info(const CgShaderHost& h) {
+    Shader::HostTranslateInfo i{};
+    i.support_handle_table_arrays = h.handle_tables;
+    i.support_float64 = h.float64;
+    i.support_float16 = h.float16;
+    i.support_int64 = true;
+    i.needs_demote_reorder = false;
+    i.support_snorm_render_buffer = true;
+    i.support_viewport_index_layer = true;
+    i.min_ssbo_alignment = std::max<uint32_t>(h.storage_alignment, 16);
+    i.support_geometry_shader_passthrough = false;
+    i.support_conditional_barrier = true;
+    return i;
+}
+
+struct Frozen {
+    CgShaderHost h;
+    Shader::Profile profile, pinned;
+    Shader::HostTranslateInfo info;
+    CgShaderHooks hooks;
+    uint8_t stamp[32];
+};
+
+// The host as the translations see it, frozen at the first one (Eden's back end reads some of it as globals)
+const Frozen& frozen() {
+    static const Frozen* f = [] {
+        std::lock_guard lk(host_mu);
+        host_frozen = true;
+        auto* z = new Frozen{};
+        z->h = host_desc;
+        z->profile = make_profile(host_desc, false);
+        z->pinned = make_profile(host_desc, true);
+        z->info = make_host_info(host_desc);
+        z->hooks = hooks_set ? hooks : CgShaderHooks{};
+        using namespace Shader::Backend::SPIRV;
+        frag_nan_guard = host_desc.nan_guard;
+        position_invariant = host_desc.position_invariant;
+        fetch_bounds = host_desc.fetch_bounds;
+        fetch_bounds_buffers = host_desc.fetch_bounds_buffers;
+        nan_bits = host_desc.nan_bits;
+        global_table_loop = host_desc.global_table_loop;
+        mma_software = false;
+        // (the stamp: the translator, the host, and every switch of the RX_VK_* / EDEN_NX2_* families the translator reads
+        // in this process, as Grapnel's translator_stamp walks them)
+        Sha256 s;
+        s.add(CG_SHADER_TRANSLATOR, sizeof CG_SHADER_TRANSLATOR);
+        s.add(&host_desc, sizeof host_desc);
+        static const char* const knobs[] = {
+            "RX_VK_MARKERS_V205", "RX_VK_NO_EXTREGS", "RX_VK_SHARED_NO_LDS_BARRIER", "EDEN_NX2_TENSOR",
+            "RX_VK_MMA_NO_LDSM_BARRIER", "RX_VK_TASK_CAP", "RX_VK_MESH_NO_ZERO", "RX_VK_FOLD_PSEUDO",
+            "RX_VK_PTR_SPLIT_FALLBACK", "EDEN_NX2_GM_LEGACY", "EDEN_NX2_GM_SPLIT", "RX_VK_NO_FOLLOW",
+            "RX_VK_FOLLOW_STORES", "RX_VK_NO_CBUF_LOAD_RULE", "EDEN_NX2_UNDEF_ZERO", "RX_VK_MESH_FIRST",
+            "EDEN_NX2_LOCAL_ZERO", "RX_VK_GP_TEST", "RX_VK_FOLLOW_GRAPHICS", "RX_VK_MESH_G3", "RX_VK_MESH_NOINLINE_ABOVE",
+            "EDEN_NX2_GM_INLINE", "RX_VK_MESH_NOINLINE", "RX_VK_MESH_NO_DEFAULTS", "RX_VK_NATIVE_NARROW",
+            "EDEN_NX2_GM_NATIVE", "RX_VK_NO_DRAW_PARAMS", "RX_VK_SHARED_48K", "EDEN_NX2_GM_PORT"};
+        for (const char* k : knobs)
+            if (const char* v = getenv(k)) s.add(k, strlen(k)), s.add("=", 1), s.add(v, strlen(v) + 1);
+        s.finish(z->stamp);
+        return z;
+    }();
+    return *f;
+}
+
+// ---- the stage's bytes
+
+struct Control {
+    uint32_t size = 0, len = 0, c1o = 0, end = 0;
+    uint16_t stage = 0;
+};
+
+const char* read_control(const CgShaderCode* c, Control* out) {
+    if (!c || !c->control) return "no control section";
+    uint32_t magic;
+    std::memcpy(&magic, c->control, 4);
+    out->size = c->control_size ? c->control_size : CG_SHADER_CONTROL_SIZE;
+    std::memcpy(&out->len, c->control + 0x38, 4);
+    std::memcpy(&out->c1o, c->control + 0x40, 4);
+    std::memcpy(&out->end, c->control + 0x44, 4);
+    std::memcpy(&out->stage, c->control + 0x56, 2);
+    if (magic != kMagic) return "not an NVN 2 control section (magic)";
+    if (out->size < 0xc0 || out->size > CG_SHADER_CONTROL_SIZE) return "control section size out of range";
+    if (!out->len || out->end > kMaxArea || out->c1o > out->end || out->len > out->end || out->stage > 7)
+        return "control section sizes out of range";
+    return nullptr;
+}
+
+uint64_t fnv64(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+
+// NVN 2 compute's c0: the workgroup counts, push constants, then the uniform buffer, storage buffer, texture handle
+// and image handle tables, as many entries as the control section says (Grapnel's vk_bank.cpp CsLayout)
+struct CsLayout {
+    uint32_t ubo = 0, ssbo = 0, tex = 0, img = 0, push = 0;
+    uint32_t ubo_at() const { return 0x10 + push; }
+    uint32_t ssbo_at() const { return ubo_at() + 16 * ubo; }
+    uint32_t tex_at() const { return ssbo_at() + 16 * ssbo; }
+    uint32_t img_at() const { return tex_at() + 8 * tex; }
+    uint32_t end() const { return img_at() + 8 * img; }
+};
+CsLayout cs_layout_of(const uint8_t* ctl) {
+    CsLayout l;
+    l.ubo = ctl[0xb1], l.ssbo = ctl[0xb2], l.tex = ctl[0xb3], l.img = ctl[0xb6];
+    l.push = (static_cast<uint32_t>(ctl[0xa9]) * 4 + 15) & ~15u;
+    return l;
+}
+
+// A task / mesh stage's control section fields (+0x58 threads and payload bytes, +0x60 primitives and vertices,
+// +0x5f the output topology)
+struct MeshControl {
+    uint32_t threads = 0, payload_bytes = 0, max_vertices = 0, max_primitives = 0, topology = 0;
+};
+MeshControl mesh_control_of(const uint8_t* ctl) {
+    MeshControl m;
+    uint32_t w58, w60;
+    std::memcpy(&w58, ctl + 0x58, 4), std::memcpy(&w60, ctl + 0x60, 4);
+    m.threads = w58 & 0xFFFF, m.payload_bytes = w58 >> 16;
+    m.max_primitives = w60 & 0xFFFF, m.max_vertices = w60 >> 16;
+    m.topology = ctl[0x5f];
+    return m;
+}
+
+// The mesh registers of a task / mesh pair as the Switch 2 driver sets them (clc597.h SET_MESH_SHADER_A / B,
+// SET_MESH_INIT_SHADER): Grapnel's mesh_registers_of, its comments there
+std::array<u32, 3> mesh_registers_of(const MeshControl* task, const MeshControl& mesh) {
+    const uint32_t topology = mesh.topology == 3 ? 4 : mesh.topology == 1 ? 0 : mesh.topology;
+    const uint32_t lines = task ? (task->payload_bytes + 127) / 128 : 0;
+    const uint32_t most = std::max(mesh.max_vertices, mesh.max_primitives);
+    return {(topology & 0xF) | (std::min(most, 0x100u) << 4) | (std::min(most, 0x100u) << 13),
+            std::min(mesh.threads, 0x3Fu) << 20,
+            (task ? std::min(task->threads, 0x3Fu) : 0) | (std::min(lines, 0x1FFu) << 12) | (std::min(lines, 0x1FFu) << 22)};
+}
+
+// A stage lowered to Maxwell: Grapnel's Code
+struct Prepared {
+    CgShaderStage stage{};
+    bool graphics = false, header_only = false, scene_fit = false;
+    std::vector<uint64_t> code;   // header (0x50 bytes, zeros for compute), Maxwell instructions, native address map
+    size_t code_limit = 0;        // words the decoder may read: the header and the instructions
+    std::vector<uint8_t> c1;
+    uint32_t local[3]{}, shared_memory = 0, local_memory = 0, native_bytes = 0;
+    uint32_t texture_bound = ~0u;
+    uint8_t sph[sizeof(Shader::ProgramHeader)]{};
+    CsLayout cs;
+};
+
+struct Fail {
+    CgShaderStatus status;
+    std::string why;
+};
+
+// Grapnel's parse_code without its switches: capture the native program, lower it, lay it out as Maxwell code
+bool prepare(const CgShaderCode& in, const Control& ctl, Prepared& p, Fail& fail) {
+    const uint8_t* area = in.code;
+    const uint32_t end = ctl.end;
+    p.stage = static_cast<CgShaderStage>(ctl.stage);
+    p.graphics = ctl.stage != CG_SHADER_COMPUTE;
+    const uint32_t hdr = p.graphics ? kHeader : 0;
+    if (p.graphics) std::memcpy(p.sph, area, std::min<size_t>(sizeof p.sph, end));
+    if (p.graphics && ctl.len <= hdr + 16) {   // (a header alone)
+        p.header_only = true;
+        return true;
+    }
+    if (ctl.stage == CG_SHADER_FRAGMENT) {   // (Grapnel: the ACES fit's five constants, for a scene tone map hook)
+        static constexpr float kFit[] = {2.51f, 0.03f, 2.43f, 0.59f, 0.14f};
+        p.scene_fit = true;
+        for (const float f : kFit) {
+            uint8_t bits[4];
+            std::memcpy(bits, &f, 4);
+            p.scene_fit = p.scene_fit && std::search(area, area + end, bits, bits + 4) != area + end;
+        }
+    }
+    using Shader::Ampere::Instruction;
+    std::vector<Instruction> native;
+    Shader::Ampere::ProgramCaptureState capture;
+    bool complete = false;
+    uint32_t outside = ~0u;   // (an instruction whose branch would leave every program: the capture stops before it)
+    for (uint32_t i = 0; hdr + (i + 1) * sizeof(Instruction) <= ctl.len; i++) {
+        Instruction& insn = native.emplace_back();
+        std::memcpy(&insn, area + hdr + i * sizeof(Instruction), sizeof insn);
+        const auto r = capture.Observe(insn, i);
+        if (r == Shader::Ampere::ProgramCaptureState::Result::InvalidTarget) {
+            native.pop_back();
+            outside = i;
+            break;
+        }
+        if (r == Shader::Ampere::ProgramCaptureState::Result::Complete) {
+            complete = true;
+            break;
+        }
+    }
+    Shader::Ampere::native_matrix_multiply = frozen().h.cooperative_matrix && !p.graphics;
+    const auto lowered = Shader::Ampere::LowerToMaxwell(native);
+    if (!lowered) {
+        char why[320];
+        const uint32_t at = lowered.error_offset / static_cast<uint32_t>(sizeof(Instruction));
+        const uint32_t op = at < native.size() ? native[at].Bits(0, 12) : 0xFFFFFFFFu;
+        // (the code area ran out before the capture saw the program's end, and the lowering stopped at that end or
+        // found no end in what there was: the program goes on past the area)
+        const std::string_view err = lowered.error;
+        const bool at_end = lowered.error_offset >= native.size() * sizeof(Instruction) ||
+                            err.find("no unconditional EXIT") != std::string_view::npos ||
+                            err.find("lacks captured library return") != std::string_view::npos;
+        if (!complete && outside == ~0u && at_end) {
+            snprintf(why, sizeof why, "the code (%#x bytes) ends before the program does: %s at +%#x", ctl.len - hdr,
+                     std::string(lowered.error).c_str(), lowered.error_offset);
+            fail = {CG_SHADER_TRUNCATED, why};
+            return false;
+        }
+        snprintf(why, sizeof why, "%s (native op %#x at +%#x)", std::string(lowered.error).c_str(), op, lowered.error_offset);
+        fail = {CG_SHADER_LOWER_FAILED, why};
+        return false;
+    }
+    p.native_bytes = lowered.source_size;
+    p.texture_bound = lowered.required_texture_buffer;
+    p.code.assign(kSphWords, 0);
+    if (p.graphics) std::memcpy(p.code.data(), area, sizeof(Shader::ProgramHeader));
+    for (const uint64_t instruction : lowered.instructions) {
+        if (p.code.size() * 8 % 32 == 0) p.code.push_back(0);   // (the Maxwell scheduling word)
+        p.code.push_back(instruction);
+    }
+    p.code.push_back(0);
+    p.code_limit = p.code.size();
+    Shader::Ampere::AppendNativeAddressMap(p.code, lowered.source_instruction_offsets);
+    p.c1.assign(area + ctl.c1o, area + end);
+    if (!p.graphics) {
+        const uint8_t* c = in.control;
+        std::memcpy(p.local, c + 0x58, 12);
+        std::memcpy(&p.shared_memory, c + 0x64, 4);
+        std::memcpy(&p.local_memory, c + 0x68, 4);
+        uint32_t warp_local = 0;   // (+0x50: the same times 32, a warp's; a size that does not match it is not trusted)
+        std::memcpy(&warp_local, c + 0x50, 4);
+        if (p.local_memory && (uint64_t{p.local_memory} * 32 != warp_local || p.local_memory > (64u << 10)))
+            p.local_memory = 0;
+        p.cs = cs_layout_of(c);
+    }
+    return true;
+}
+
+// ---- the environment: the recompiler's questions
+
+// The decoder read past the program's last instruction: what it read there was not part of the program
+struct PastEnd : std::exception {
+    const char* what() const noexcept override { return "the decoder read past the program's last instruction"; }
+};
+
+class Answers {
+public:
+    Answers(const CgShaderAnswer* a, uint32_t n) {
+        for (uint32_t i = 0; a && i < n; i++) given[key(a[i].question, a[i].bank, a[i].offset)] = a[i].value;
+    }
+    uint32_t ask(uint8_t q, uint32_t bank, uint32_t offset, uint32_t def) {
+        const uint64_t k = key(q, bank, offset);
+        auto it = given.find(k);
+        const uint32_t v = it != given.end() ? it->second : def;
+        if (asked_keys.emplace(k, 1).second)
+            asked.push_back(CgShaderAnswer{q, static_cast<uint8_t>(bank), 0, offset, v});
+        return v;
+    }
+    std::vector<CgShaderAnswer> asked;
+
+private:
+    static uint64_t key(uint8_t q, uint32_t bank, uint32_t offset) {
+        return uint64_t{q} << 56 | uint64_t{bank & 0xff} << 32 | offset;
+    }
+    std::map<uint64_t, uint32_t> given;
+    std::map<uint64_t, uint8_t> asked_keys;
+};
+
+class Env final : public Shader::Environment {
+public:
+    Env(const Prepared& p, Shader::Stage st, Answers& a) : nvn{p}, answers{a} {
+        stage = st;
+        start_address = st == Shader::Stage::Compute ? static_cast<u32>(sizeof(Shader::ProgramHeader)) : 0;
+        if (st != Shader::Stage::Compute) {
+            std::memcpy(&sph, p.code.data(), sizeof sph);
+            local_memory = static_cast<uint32_t>(sph.LocalMemorySize()) + sph.common3.shader_local_memory_crs_size;
+        } else {
+            local_memory = p.local_memory;
+        }
+        is_proprietary_driver = true;
+    }
+    u64 ReadInstruction(u32 address) override {
+        if (address / 8 >= nvn.code_limit) throw PastEnd{};
+        return nvn.code[address / 8];
+    }
+    u32 TranslateProgramAddress(u32 address) const override {
+        if (const auto t = Shader::Ampere::NativeProgramAddress(nvn.code, address)) return *t;
+        throw Shader::RuntimeError("indirect branch to native address {:#x}, not in the program", address);
+    }
+    u32 ReadCbufValue(u32 index, u32 offset) override {
+        if (index == 1) {   // (the program's own constants)
+            uint32_t v = 0;
+            if (static_cast<size_t>(offset) + 4 <= nvn.c1.size()) std::memcpy(&v, nvn.c1.data() + offset, 4);
+            return v;
+        }
+        if (asking_cbuf) return 0;   // (a texture handle: its question names the slot, not this word)
+        return answers.ask(CG_SHADER_Q_CBUF_WORD, index, offset, 0);
+    }
+    Shader::TextureType ReadTextureType(u32) override {
+        if (!asking_cbuf) return Shader::TextureType::Color2D;
+        return static_cast<Shader::TextureType>(answers.ask(CG_SHADER_Q_TEXTURE_TYPE, asking_cbuf->index, asking_cbuf->offset,
+                                                            static_cast<uint32_t>(Shader::TextureType::Color2D)));
+    }
+    Shader::TexturePixelFormat ReadTexturePixelFormat(u32) override {
+        if (!asking_cbuf) return Shader::TexturePixelFormat{};
+        return static_cast<Shader::TexturePixelFormat>(
+            answers.ask(CG_SHADER_Q_TEXTURE_FORMAT, asking_cbuf->index, asking_cbuf->offset, 0));
+    }
+    bool IsTexturePixelFormatInteger(u32) override {
+        if (!asking_cbuf) return false;
+        return answers.ask(CG_SHADER_Q_TEXTURE_INTEGER, asking_cbuf->index, asking_cbuf->offset, 0) != 0;
+    }
+    u32 ReadViewportTransformState() override { return 1; }
+    u32 TextureBoundBuffer() const override {
+        if (nvn.texture_bound != ~0u) return nvn.texture_bound;   // (as Eden's GraphicsEnvironment: TEX names it)
+        return stage == Shader::Stage::Compute ? 0 : 2;           // (NVN 2 compute: handles in c0)
+    }
+    u32 LocalMemorySize() const override { return local_memory; }
+    u32 SharedMemorySize() const override {
+        static const bool old = env_on("RX_VK_SHARED_48K");
+        return old ? 48u << 10 : nvn.shared_memory;
+    }
+    std::array<u32, 3> WorkgroupSize() const override {
+        return {std::max(1u, nvn.local[0]), std::max(1u, nvn.local[1]), std::max(1u, nvn.local[2])};
+    }
+    // NVN's draw macros put the draw's base vertex, base instance and draw index in the vertex stage's c0 at 0x640,
+    // 0x644 and 0x648 (Grapnel's Env, its comment there)
+    bool HasHLEMacroState() const override {
+        static const bool off = env_on("RX_VK_NO_DRAW_PARAMS");
+        return !off && (stage == Shader::Stage::VertexA || stage == Shader::Stage::VertexB);
+    }
+    bool HasNativeInstructions() const override { return true; }
+    bool IsNativeProgram() const override { return true; }
+    bool IsCbufStorageBufferPointer(u32 index, u32 offset) override {
+        if (index == 1) return false;
+        // (default: compute c0's buffer table entries, which the control section lays out; nothing else. Grapnel asked
+        // the bound memory pools; its offline seed answered so)
+        bool def = false;
+        if (stage == Shader::Stage::Compute && index == 0 && !(offset & 15)) {
+            const CsLayout& l = nvn.cs;
+            const auto in = [offset](uint32_t at, uint32_t n) { return offset >= at && offset < at + 16 * std::min(n, 16u); };
+            def = in(l.ubo_at(), l.ubo) || in(l.ssbo_at(), l.ssbo);
+        }
+        return answers.ask(CG_SHADER_Q_STORAGE_POINTER, index, offset, def ? 1 : 0) != 0;
+    }
+    std::optional<Shader::ReplaceConstant> GetReplaceConstBuffer(u32 bank, u32 offset) override {
+        if (bank != 0 || !HasHLEMacroState()) return std::nullopt;
+        switch (offset) {
+        case 0x640: return Shader::ReplaceConstant::BaseVertex;
+        case 0x644: return Shader::ReplaceConstant::BaseInstance;
+        case 0x648: return Shader::ReplaceConstant::DrawID;
+        default: return std::nullopt;
+        }
+    }
+    void Dump(u64, u64) override {}
+    void set_mesh(const std::array<u32, 3>& registers, const uint8_t* primitive_sph) {
+        mesh_registers = registers;
+        if (primitive_sph) std::memcpy(&mesh_primitive_header, primitive_sph, sizeof mesh_primitive_header);
+    }
+
+private:
+    const Prepared& nvn;
+    Answers& answers;
+    uint32_t local_memory = 0;
+};
+
+// The pools a translation's IR lives in (Grapnel's Pools: small block chunks)
+struct Pools {
+    Shader::ObjectPool<Shader::IR::Inst> insts{8192};
+    Shader::ObjectPool<Shader::IR::Block> blocks{32};
+    Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_blocks{32};
+};
+
+Shader::Stage eden_stage(CgShaderStage s) {
+    switch (s) {
+    case CG_SHADER_VERTEX: return Shader::Stage::VertexB;
+    case CG_SHADER_FRAGMENT: return Shader::Stage::Fragment;
+    case CG_SHADER_GEOMETRY: return Shader::Stage::Geometry;
+    case CG_SHADER_TESS_CONTROL: return Shader::Stage::TessellationControl;
+    case CG_SHADER_TESS_EVAL: return Shader::Stage::TessellationEval;
+    case CG_SHADER_COMPUTE: return Shader::Stage::Compute;
+    case CG_SHADER_TASK: return Shader::Stage::Task;
+    default: return Shader::Stage::Mesh;
+    }
+}
+
+bool control_ok(const uint8_t* ctl) {
+    uint32_t magic;
+    std::memcpy(&magic, ctl, 4);
+    return magic == kMagic;
+}
+
+Shader::RuntimeInfo runtime_info(const CgShaderStageInfo& si, CgShaderStage st, const Shader::IR::Program& prog) {
+    Shader::RuntimeInfo rt{};
+    rt.previous_stage_stores.mask.set();
+    rt.convert_depth_mode = si.depth_minus_one_to_one != 0;
+    switch (st) {
+    case CG_SHADER_VERTEX:
+        for (int i = 0; i < 32; i++) rt.generic_input_types[i] = static_cast<Shader::AttributeType>(si.attribute_types[i]);
+        break;
+    case CG_SHADER_FRAGMENT:
+        if (si.previous_generics) {
+            for (size_t g = 0; g < 32; g++)
+                if (!(si.previous_generics >> g & 1))
+                    for (size_t c = 0; c < 4; c++)
+                        rt.previous_stage_stores.mask.reset(static_cast<size_t>(Shader::IR::Attribute::Generic0X) + g * 4 + c);
+        }
+        rt.per_primitive_generics = std::bitset<32>(si.per_primitive_generics);
+        rt.point_coord_generics = std::bitset<32>(si.point_coord_generics);
+        for (int i = 0; i < 8; i++) rt.color_output_types[i] = static_cast<Shader::AttributeType>(si.color_types[i]);
+        if (si.alpha_test) {
+            rt.alpha_test_func = static_cast<Shader::CompareFunction>((si.alpha_test - 1) & 7);
+            rt.alpha_test_reference = si.alpha_reference;
+        }
+        rt.force_early_z = si.early_fragment_tests != 0;
+        break;
+    case CG_SHADER_GEOMETRY: rt.input_topology = static_cast<Shader::InputTopology>(si.input_topology); break;
+    case CG_SHADER_TESS_EVAL:
+        rt.tess_primitive = si.tess_primitive == CG_SHADER_TESS_ISOLINES ? Shader::TessPrimitive::Isolines
+                            : si.tess_primitive == CG_SHADER_TESS_QUADS  ? Shader::TessPrimitive::Quads
+                                                                         : Shader::TessPrimitive::Triangles;
+        rt.tess_spacing = static_cast<Shader::TessSpacing>(si.tess_spacing);
+        rt.tess_clockwise = si.tess_clockwise != 0;
+        break;
+    default: break;
+    }
+    if (st == CG_SHADER_VERTEX || st == CG_SHADER_GEOMETRY || st == CG_SHADER_TESS_EVAL || st == CG_SHADER_MESH)
+        if (!prog.info.stores[Shader::IR::Attribute::PointSize]) rt.fixed_state_point_size = si.point_size > 0 ? si.point_size : 1.0f;
+    return rt;
+}
+
+uint64_t now_ns() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void clear_assert() { Common::assert_file = nullptr, Common::assert_what = nullptr, Common::assert_line = 0; }
+bool assert_failed(std::string& why) {
+    if (!Common::assert_file) return false;
+    const char* f = strrchr(Common::assert_file, '/');
+    why = std::string("assertion failed at ") + (f ? f + 1 : Common::assert_file) + ":" + std::to_string(Common::assert_line) +
+          ": " + (Common::assert_what ? Common::assert_what : "");
+    clear_assert();
+    return true;
+}
+
+} // namespace
+
+// ---- calls
+
+extern "C" {
+
+int cg_shader_set_host(const CgShaderHost* h) {
+    std::lock_guard lk(host_mu);
+    if (host_frozen || !h) return 0;
+    host_desc = *h;
+    return 1;
+}
+
+void cg_shader_set_hooks(const CgShaderHooks* h) {
+    std::lock_guard lk(host_mu);
+    if (host_frozen) return;
+    hooks_set = h != nullptr;
+    if (h) hooks = *h;
+}
+
+int cg_shader_key(const CgShaderCode* code, uint8_t key[CG_SHADER_KEY_SIZE]) {
+    Control c;
+    if (read_control(code, &c) || !code->code || code->code_size < c.end) return 0;
+    Sha256 s;
+    s.add(code->control, c.size);
+    s.add(code->code, c.end);
+    s.finish(key);
+    return 1;
+}
+
+void cg_shader_stamp(uint8_t stamp[CG_SHADER_KEY_SIZE]) { std::memcpy(stamp, frozen().stamp, 32); }
+
+void cg_shader_variant_key(const uint8_t key[CG_SHADER_KEY_SIZE], const CgShaderStageInfo* info, const CgShaderAnswer* answers,
+                           uint32_t answer_count, uint8_t out[CG_SHADER_KEY_SIZE]) {
+    Sha256 s;
+    s.add(key, 32);
+    s.add(frozen().stamp, 32);
+    CgShaderStageInfo z{};
+    const CgShaderStageInfo& si = info ? *info : z;
+    // (the info's values, not its pointers: the partner control sections and header by content)
+    s.add(si.attribute_types, sizeof si.attribute_types);
+    s.add(si.color_types, sizeof si.color_types);
+    const uint32_t words[] = {si.previous_generics, si.per_primitive_generics, si.point_coord_generics,
+                              uint32_t{si.alpha_test} | uint32_t{si.early_fragment_tests} << 8 | uint32_t{si.depth_minus_one_to_one} << 16 |
+                                  uint32_t{si.input_topology} << 24,
+                              uint32_t{si.tess_primitive} | uint32_t{si.tess_spacing} << 8 | uint32_t{si.tess_clockwise} << 16};
+    s.add(words, sizeof words);
+    s.add(&si.point_size, 4), s.add(&si.alpha_reference, 4);
+    const uint8_t none = 0;
+    s.add(si.task_control ? si.task_control : &none, si.task_control ? 0xc0 : 1);
+    s.add(si.mesh_control ? si.mesh_control : &none, si.mesh_control ? 0xc0 : 1);
+    s.add(si.primitive_header ? si.primitive_header : &none, si.primitive_header ? CG_SHADER_HEADER_SIZE : 1);
+    // (the answers in a canonical order)
+    std::vector<CgShaderAnswer> a(answers, answers + (answers ? answer_count : 0));
+    std::sort(a.begin(), a.end(), [](const CgShaderAnswer& x, const CgShaderAnswer& y) {
+        return std::tie(x.question, x.bank, x.offset) < std::tie(y.question, y.bank, y.offset);
+    });
+    for (const CgShaderAnswer& e : a) {
+        const uint32_t w[] = {uint32_t{e.question} | uint32_t{e.bank} << 8, e.offset, e.value};
+        s.add(w, sizeof w);
+    }
+    s.finish(out);
+}
+
+CgShaderStatus cg_shader_translate(const CgShaderCode* code, const CgShaderStageInfo* info, const CgShaderAnswer* answers,
+                                   uint32_t answer_count, CgShaderResult** out) {
+    auto* r = new (std::nothrow) CgShaderResult{};
+    if (!out) {
+        delete r;
+        return CG_SHADER_INVALID;
+    }
+    *out = r;
+    if (!r) return CG_SHADER_INVALID;
+    const uint64_t t0 = now_ns();
+    const auto done = [&](CgShaderStatus st, std::string why) {
+        r->status = st, r->reason = std::move(why), r->ns = now_ns() - t0;
+        return st;
+    };
+    const Frozen& fz = frozen();
+    Control ctl;
+    if (const char* why = read_control(code, &ctl)) return done(CG_SHADER_FORMAT, why);
+    if (!code->code) return done(CG_SHADER_INVALID, "no code area");
+    if (code->code_size < ctl.end) {
+        char why[128];
+        snprintf(why, sizeof why, "the code area has %#x bytes, the control section says %#x", code->code_size, ctl.end);
+        return done(CG_SHADER_TRUNCATED, why);
+    }
+    CgShaderStageInfo zero{};
+    const CgShaderStageInfo& si = info ? *info : zero;
+    CgShaderReflection& rf = r->refl;
+    rf.stage = static_cast<CgShaderStage>(ctl.stage);
+    cg_shader_key(code, rf.key);
+    rf.fnv_key = fnv64(code->code, ctl.end, fnv64(code->control, ctl.size));
+    r->has_reflection = true;
+
+    Prepared p;
+    Fail fail{};
+    Answers ask{answers, answer_count};
+    std::string phase = "lowering";
+    try {
+        clear_assert();
+        if (!prepare(*code, ctl, p, fail)) return done(fail.status, fail.why);
+        rf.native_bytes = p.native_bytes;
+        if (p.header_only) {
+            reflect_header(p.sph, rf);
+            return done(CG_SHADER_HEADER_ONLY, "a program header and no code");
+        }
+        const CgShaderStage st = p.stage;
+        std::array<u32, 3> mesh_regs{};
+        if (st == CG_SHADER_TASK || st == CG_SHADER_MESH) {
+            const uint8_t* partner = st == CG_SHADER_TASK ? si.mesh_control : si.task_control;
+            if (st == CG_SHADER_TASK && !partner)
+                return done(CG_SHADER_UNSUPPORTED, "a task stage needs its mesh stage's control section (mesh_control)");
+            if (partner && !control_ok(partner)) return done(CG_SHADER_INVALID, "the partner control section is not NVN 2's");
+            const MeshControl own = mesh_control_of(code->control);
+            if (st == CG_SHADER_TASK) {
+                const MeshControl mesh = mesh_control_of(partner);
+                mesh_regs = mesh_registers_of(&own, mesh);
+            } else {
+                MeshControl task;
+                if (partner) task = mesh_control_of(partner);
+                mesh_regs = mesh_registers_of(partner ? &task : nullptr, own);
+            }
+        }
+        Env env{p, eden_stage(st), ask};
+        if (st == CG_SHADER_TASK || st == CG_SHADER_MESH)
+            env.set_mesh(mesh_regs, st == CG_SHADER_MESH ? si.primitive_header : nullptr);
+        // (compute: where the storage buffer table is in c0, from the control section; Grapnel's compute_ssbo_table)
+        struct ResetTable {
+            ~ResetTable() {
+                Shader::Optimization::g_nvn2_compute_ssbo_base = 0, Shader::Optimization::g_nvn2_compute_ssbo_count = 16;
+                Shader::Optimization::g_nvn2_compute_layout_end = 0;
+            }
+        } reset_table;
+        Shader::Optimization::g_nvn2_miss_log_this = false;
+        if (st == CG_SHADER_COMPUTE) {
+            Shader::Optimization::g_nvn2_compute_ssbo_base = p.cs.ssbo ? p.cs.ssbo_at() : 0;
+            Shader::Optimization::g_nvn2_compute_ssbo_count = p.cs.ssbo ? p.cs.ssbo : 16;
+            Shader::Optimization::g_nvn2_compute_layout_end = p.cs.ssbo ? p.cs.end() : 0;
+        }
+        phase = "decoding";
+        Pools pools;
+        const bool one_exit = st == CG_SHADER_TASK || st == CG_SHADER_MESH;
+        Shader::Maxwell::Flow::CFG cfg{env, pools.flow_blocks,
+                                       env.StartAddress() + (p.graphics ? static_cast<u32>(sizeof(Shader::ProgramHeader)) : 0u),
+                                       one_exit};
+        phase = "translating";
+        Shader::IR::Program program = Shader::Maxwell::TranslateProgram(pools.insts, pools.blocks, env, cfg, fz.info);
+        std::string why;
+        if (assert_failed(why)) return done(CG_SHADER_TRANSLATE_FAILED, why);
+        if (program.info.uses_cooperative_matrix && !fz.h.float16)
+            return done(CG_SHADER_UNSUPPORTED, "a matrix network needs 16-bit floats (CgShaderHost.float16)");
+        // (the hooks: game-specific IR passes, before the NaN guard, which then guards what they wrote)
+        if (fz.hooks.ir) {
+            CgShaderHookInfo hi{rf.key, rf.fnv_key, st, static_cast<uint8_t>(p.scene_fit), program.info.uses_cooperative_matrix};
+            const char* hook_why = nullptr;
+            if (!fz.hooks.ir(fz.hooks.user, &hi, &program, &hook_why))
+                return done(CG_SHADER_REFUSED, hook_why ? hook_why : "refused by the game's hook");
+        }
+        const Shader::RuntimeInfo rt = runtime_info(si, st, program);
+        if (st == CG_SHADER_FRAGMENT && fz.h.nan_guard) {
+            uint32_t float_targets = 0;
+            for (int i = 0; i < 8; i++)
+                if (si.color_types[i] == CG_SHADER_TYPE_FLOAT) float_targets |= 1u << i;
+            Shader::Optimization::GuardFragmentOutputs(program, float_targets);
+        }
+        phase = "emitting";
+        Shader::Backend::Bindings bindings{};
+        const bool pinned = (fz.h.pinned_stages >> st & 1) != 0;
+        r->spirv = Shader::Backend::SPIRV::EmitSPIRV(pinned ? fz.pinned : fz.profile, rt, program, bindings);
+        if (assert_failed(why)) return done(CG_SHADER_EMIT_FAILED, why);
+        reflect_program(program, r);
+        r->questions = std::move(ask.asked);
+        rf.questions = r->questions.data();
+        rf.question_count = static_cast<uint32_t>(r->questions.size());
+        return done(CG_SHADER_OK, "");
+    } catch (const PastEnd& e) {
+        r->spirv.clear();
+        return done(CG_SHADER_TRUNCATED, std::string(phase) + ": " + e.what());
+    } catch (const std::bad_alloc&) {
+        r->spirv.clear();
+        return done(phase == "emitting" ? CG_SHADER_EMIT_FAILED : CG_SHADER_TRANSLATE_FAILED, phase + ": out of memory");
+    } catch (const std::exception& e) {
+        r->spirv.clear();
+        clear_assert();
+        const CgShaderStatus st = phase == "lowering"   ? CG_SHADER_LOWER_FAILED
+                                  : phase == "emitting" ? CG_SHADER_EMIT_FAILED
+                                                        : CG_SHADER_TRANSLATE_FAILED;
+        return done(st, phase + ": " + e.what());
+    }
+}
+
+CgShaderStatus cg_shader_status(const CgShaderResult* r) { return r ? r->status : CG_SHADER_INVALID; }
+const char* cg_shader_reason(const CgShaderResult* r) { return r ? r->reason.c_str() : "no result"; }
+const uint32_t* cg_shader_spirv(const CgShaderResult* r, size_t* words) {
+    const bool ok = r && r->status == CG_SHADER_OK;
+    if (words) *words = ok ? r->spirv.size() : 0;
+    return ok ? r->spirv.data() : nullptr;
+}
+const CgShaderReflection* cg_shader_reflection(const CgShaderResult* r) { return r && r->has_reflection ? &r->refl : nullptr; }
+uint64_t cg_shader_time_ns(const CgShaderResult* r) { return r ? r->ns : 0; }
+void cg_shader_free(CgShaderResult* r) { delete r; }
+
+const char* cg_shader_status_name(CgShaderStatus s) {
+    switch (s) {
+    case CG_SHADER_OK: return "ok";
+    case CG_SHADER_HEADER_ONLY: return "header-only";
+    case CG_SHADER_FORMAT: return "format";
+    case CG_SHADER_TRUNCATED: return "truncated";
+    case CG_SHADER_LOWER_FAILED: return "lower-failed";
+    case CG_SHADER_TRANSLATE_FAILED: return "translate-failed";
+    case CG_SHADER_EMIT_FAILED: return "emit-failed";
+    case CG_SHADER_UNSUPPORTED: return "unsupported";
+    case CG_SHADER_REFUSED: return "refused";
+    case CG_SHADER_INVALID: return "invalid";
+    }
+    return "?";
+}
+
+} // extern "C"

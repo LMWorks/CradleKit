@@ -14,8 +14,16 @@ struct CapWriter {
     std::vector<uint8_t> buf, packed;
     std::vector<CapIndexEntry> index;
     uint32_t chunk_bytes = 0;
-    int compress = 1, failed = 0;
+    int compress = 1, failed = 0, strong = 0;
     uint32_t nrec = 0;
+    // strong (CAP_CODEC_LZH): whole chunks waiting to be compressed together on several threads, then written in order
+    struct Pend {
+        std::vector<uint8_t> raw, packed;
+        uint32_t nrec;
+        uint64_t frame;
+    };
+    std::vector<Pend> pend;
+    uint64_t raw_pending = 0;
     uint64_t off = 0, frame = 0, raw = 0, records = 0;
 };
 
@@ -25,8 +33,50 @@ static void w_write(CapWriter *w, const void *p, size_t n) {
     w->off += n;
 }
 
+static void w_chunk(CapWriter *w, const uint8_t *data, size_t n, size_t raw_len, uint32_t codec, uint32_t nrec,
+                    uint64_t frame) {
+    CapChunkHdr h = {CAP_CHUNK_MAGIC, codec, (uint32_t)raw_len, (uint32_t)n, cap_crc32(0, data, n), nrec, frame};
+    w_write(w, &h, sizeof h);
+    w_write(w, data, n);
+    w->raw += raw_len;
+}
+
+static void lzh_job(void *arg) {
+    CapWriter::Pend *p = (CapWriter::Pend *)arg;
+    cap_lzh_compress(p->raw.data(), p->raw.size(), &p->packed);
+}
+
+// The waiting chunks: compressed on up to 8 threads at once, written in their order.
+static void w_drain(CapWriter *w) {
+    if (w->pend.empty()) return;
+    std::vector<PlatThread *> th(w->pend.size(), nullptr);
+    for (size_t i = 1; i < w->pend.size(); i++) th[i] = plat_thread_new(lzh_job, &w->pend[i], "cap pack");
+    lzh_job(&w->pend[0]);
+    for (size_t i = 1; i < w->pend.size(); i++) {
+        if (th[i]) plat_thread_join(th[i]);
+        else lzh_job(&w->pend[i]);
+    }
+    for (CapWriter::Pend &p : w->pend) {
+        if (w->failed) break;
+        if (!p.packed.empty() && p.packed.size() < p.raw.size())
+            w_chunk(w, p.packed.data(), p.packed.size(), p.raw.size(), CAP_CODEC_LZH, p.nrec, p.frame);
+        else
+            w_chunk(w, p.raw.data(), p.raw.size(), p.raw.size(), CAP_CODEC_RAW, p.nrec, p.frame);
+    }
+    w->pend.clear();
+}
+
 static void w_flush(CapWriter *w) {
     if (w->buf.empty() || w->failed) return;
+    if (w->strong && w->compress) {
+        w->pend.push_back(CapWriter::Pend{std::move(w->buf), {}, w->nrec, w->frame});
+        w->raw_pending += w->pend.back().raw.size();
+        w->buf = std::vector<uint8_t>();
+        w->buf.reserve(w->chunk_bytes + 4096);
+        w->nrec = 0;
+        if (w->pend.size() >= 8) w->raw_pending = 0, w_drain(w);
+        return;
+    }
     const uint8_t *data = w->buf.data();
     size_t n = w->buf.size();
     uint32_t codec = CAP_CODEC_RAW;
@@ -35,13 +85,18 @@ static void w_flush(CapWriter *w) {
         size_t z = cap_lz_compress(data, n, w->packed.data(), w->packed.size());
         if (z && z < n) data = w->packed.data(), n = z, codec = CAP_CODEC_LZ4;
     }
-    CapChunkHdr h = {CAP_CHUNK_MAGIC, codec, (uint32_t)w->buf.size(), (uint32_t)n, cap_crc32(0, data, n), w->nrec,
-                     w->frame};
-    w_write(w, &h, sizeof h);
-    w_write(w, data, n);
-    w->raw += w->buf.size();
+    w_chunk(w, data, n, w->buf.size(), codec, w->nrec, w->frame);
     w->buf.clear();
     w->nrec = 0;
+}
+
+void cap_w_strong(CapWriter *w, int on) {
+    if (!on && w->strong) {
+        w_flush(w);
+        w->raw_pending = 0;
+        w_drain(w);
+    }
+    w->strong = on;
 }
 
 CapWriter *cap_w_open(const char *path, uint32_t chunk_bytes, int compress) {
@@ -91,6 +146,7 @@ int cap_w_frame(CapWriter *w, uint64_t frame, uint64_t seq) {
     CapRFrame r = {frame, seq, plat_now_ns()};
     if (!cap_w_put(w, CAP_R_FRAME, &r, sizeof r, nullptr, 0)) return 0;
     w_flush(w);
+    w_drain(w);   // the index needs the next chunk's offset
     w->frame = frame + 1;
     w->index.push_back(CapIndexEntry{frame + 1, w->off, seq, 0});
     return !w->failed;
@@ -100,6 +156,7 @@ int cap_w_close(CapWriter *w) {
     if (!w) return 0;
     cap_w_put(w, CAP_R_END, nullptr, 0, nullptr, 0);
     w_flush(w);
+    w_drain(w);
     uint64_t index_off = w->off;
     uint32_t n = (uint32_t)(w->index.size() * sizeof(CapIndexEntry));
     CapChunkHdr h = {CAP_INDEX_MAGIC, CAP_CODEC_RAW, n, n, cap_crc32(0, w->index.data(), n),
@@ -119,7 +176,7 @@ int cap_w_close(CapWriter *w) {
 }
 
 int cap_w_failed(const CapWriter *w) { return w->failed; }
-uint64_t cap_w_bytes_raw(const CapWriter *w) { return w->raw + w->buf.size(); }
+uint64_t cap_w_bytes_raw(const CapWriter *w) { return w->raw + w->raw_pending + w->buf.size(); }
 uint64_t cap_w_bytes_file(const CapWriter *w) { return w->off; }
 uint64_t cap_w_records(const CapWriter *w) { return w->records; }
 
@@ -167,7 +224,7 @@ static int r_load(CapReader *r, uint64_t off, Chunk *c) {
         return r_fail(r, "truncated: chunk header at %#llx past the end (%#llx)", off, r->end);
     if (h.magic != CAP_CHUNK_MAGIC) return r_fail(r, "damaged: no chunk at %#llx (magic %#llx)", off, h.magic);
     if (h.raw_len > CAP_MAX_CHUNK || h.stored_len > CAP_MAX_CHUNK || (h.codec == CAP_CODEC_RAW && h.raw_len != h.stored_len) ||
-        h.codec > CAP_CODEC_LZ4)
+        h.codec > CAP_CODEC_LZH)
         return r_fail(r, "damaged: chunk at %#llx has impossible sizes (%llu bytes)", off, h.stored_len);
     if (off + sizeof h + h.stored_len > r->end)
         return r_fail(r, "truncated: chunk at %#llx ends past the end (%#llx)", off, r->end);
@@ -177,8 +234,9 @@ static int r_load(CapReader *r, uint64_t off, Chunk *c) {
     if (cap_crc32(0, r->stored.data(), h.stored_len) != h.crc)
         return r_fail(r, "damaged: checksum of the chunk at %#llx (%llu bytes)", off, h.stored_len);
     c->data.resize(h.raw_len);
-    if (h.codec == CAP_CODEC_LZ4) {
-        int64_t n = cap_lz_decompress(r->stored.data(), h.stored_len, c->data.data(), h.raw_len);
+    if (h.codec == CAP_CODEC_LZ4 || h.codec == CAP_CODEC_LZH) {
+        int64_t n = h.codec == CAP_CODEC_LZ4 ? cap_lz_decompress(r->stored.data(), h.stored_len, c->data.data(), h.raw_len)
+                                             : cap_lzh_decompress(r->stored.data(), h.stored_len, c->data.data(), h.raw_len);
         if (n != (int64_t)h.raw_len) return r_fail(r, "damaged: chunk at %#llx does not decompress (%llu)", off, h.raw_len);
     } else {
         memcpy(c->data.data(), r->stored.data(), h.raw_len);

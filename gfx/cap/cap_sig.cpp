@@ -128,7 +128,7 @@ uint64_t cap_arg_bytes(const CapSig *s, int i, const CgCapRegs *r) {
         uint64_t n = a->count >= 0 && a->count < (int)s->p->nargs ? cap_arg_value(s, a->count, r) : 1;
         return n > 4096 ? 0 : n * 8;
     }
-    if (a->kind != CG_CAP_A_IN && a->kind != CG_CAP_A_OUT) return 0;
+    if (a->kind != CG_CAP_A_IN && a->kind != CG_CAP_A_OUT && a->kind != CG_CAP_A_DEFER) return 0;
     uint64_t n = 1;
     if (a->count >= 0 && a->count < (int)s->p->nargs) {
         n = cap_arg_value(s, a->count, r);
@@ -138,9 +138,22 @@ uint64_t cap_arg_bytes(const CapSig *s, int i, const CgCapRegs *r) {
     return bytes > (64u << 20) ? 0 : bytes;   // a count that large is garbage: not read
 }
 
+uint64_t cap_shader_control_size(uint64_t p) {
+    uint32_t h[16];
+    if (!p || !cap_m_read(h, p, sizeof h)) return 0;
+    uint64_t n = 0x880;   // NVN 1: the control section's fixed layout ends there
+    if (h[0] == 0x98761234u && h[1] == 0xC9u) {   // NVN 2: magic, version 0xC9, the size at +0x30 (0: 0xd8)
+        n = h[12] ? h[12] : 0xd8;
+        if (n < 0x40) n = 0x40;
+        if (n > 0x10000) n = 0x10000;
+    }
+    if (!cap_m_read(h, p + n - 4, 4)) n = PLAT_WIN_PAGE - (p & (PLAT_WIN_PAGE - 1));   // the rest of its page at least
+    return n;
+}
+
 const char *cap_kind_name(uint8_t k) {
     static const char *const n[] = {"void", "val", "bool", "f32", "f64", "obj", "objarr", "in", "out", "str", "ptr",
-                                    "gpuaddr", "handle", "callback"};
+                                    "gpuaddr", "handle", "callback", "defer"};
     return k < sizeof n / sizeof n[0] ? n[k] : "?";
 }
 

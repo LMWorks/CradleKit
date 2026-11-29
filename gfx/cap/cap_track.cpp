@@ -31,6 +31,7 @@ struct CapTrack {
     std::vector<uint32_t> size;                           // by object type
     std::unordered_map<uint64_t, Storage> builder_storage, pool_storage;
     uint32_t pool_init = UINT32_MAX;
+    uint64_t pool_gen = 0;                                // changes with pool_storage
 };
 
 CapTrack *cap_track_new(void) {
@@ -88,7 +89,7 @@ void cap_track_call(CapTrack *t, const CapSig *s, const CgCapRegs *r, const CapI
         uint64_t a = cap_arg_value(s, 0, r);
         auto it = t->live.find(a);
         if (it != t->live.end() && it->second.kind == CAP_LIVE_OBJ) t->live.erase(it);
-        t->pool_storage.erase(a);
+        if (t->pool_storage.erase(a)) t->pool_gen++;
         return;
     }
     for (int i = 0; i < p->nargs && i < CAP_MAX_ARGS; i++) {
@@ -121,7 +122,7 @@ void cap_track_call(CapTrack *t, const CapSig *s, const CgCapRegs *r, const CapI
     }
     if (s == cap_sig(t->pool_init) && p->nargs >= 2) {   // nvnMemoryPoolInitialize(pool, builder)
         auto it = t->builder_storage.find(arg(1));
-        if (it != t->builder_storage.end()) t->pool_storage[arg(0)] = it->second;
+        if (it != t->builder_storage.end()) t->pool_storage[arg(0)] = it->second, t->pool_gen++;
     }
 }
 
@@ -150,6 +151,11 @@ int cap_track_any(const CapTrack *t, uint64_t addr, uint64_t n) {
 }
 
 uint64_t cap_track_count(const CapTrack *t) { return t->live.size(); }
+
+uint64_t cap_track_pool_gen(const CapTrack *t) { return t->pool_gen; }
+void cap_track_pools(const CapTrack *t, void (*fn)(void *, uint64_t addr, uint64_t size), void *user) {
+    for (const auto &e : t->pool_storage) fn(user, e.second.addr, e.second.size);
+}
 
 void cap_track_list(const CapTrack *t, void (*fn)(void *, uint64_t, uint64_t, uint32_t, uint32_t), void *user) {
     for (const auto &e : t->live) fn(user, e.first, e.second.end - e.first, e.second.type, e.second.kind);

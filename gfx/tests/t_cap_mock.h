@@ -90,6 +90,8 @@ struct Mock {
 };
 
 static Mock *mock_active;   // the instance the procs act on
+// The last sequence number t_cap_scope's other thread passed to nvnMockUnknownThing (x0 = 0x77 << 32 | n)
+static uint64_t mock_unknown_last;
 
 static inline void mock_logf(Mock *m, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static inline void mock_logf(Mock *m, const char *fmt, ...) {
@@ -339,6 +341,7 @@ static inline void mock_dispatch(Mock *m, int p, MockCpu *c) {
         mock_logf(m, "%s %#llx %#llx %#llx %#llx %#llx %#llx %#llx %#llx %g", mock_names[p], (unsigned long long)x[0],
                   (unsigned long long)x[1], (unsigned long long)x[2], (unsigned long long)x[3], (unsigned long long)x[4],
                   (unsigned long long)x[5], (unsigned long long)x[6], (unsigned long long)x[7], fl(c, 0));
+        if (x[0] >> 32 == 0x77) __atomic_store_n(&mock_unknown_last, x[0] & 0xffffffffu, __ATOMIC_SEQ_CST);
         x[0] = 77;
         break;
     }

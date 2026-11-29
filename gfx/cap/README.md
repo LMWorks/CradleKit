@@ -16,6 +16,7 @@ caller points them, never over an existing file, and never into a repository.
 | `cap_replay.cpp` | The replay: memory back, calls into an adapter's renderer, translations, stand-ins, per-thread mode |
 | `cap_io.cpp` | The file: chunks, checksums, index, footer; the reader with its damage checks |
 | `cap_lz.cpp` | LZ4 block codec, CRC-32, the 128-bit page hash |
+| `cap_lzh.cpp` | The strong codec (LZ77 over 1 MiB, Huffman codes) for a capture's start |
 | `cap_png.cpp` | PNG writer (deflate, fixed Huffman), image comparison |
 | `cap_tool.cpp` | `cg_cap_tool_main` (info, verify, dump, images) and `cg_cap_replay_main` (the replay driver) |
 | `cap_sig.cpp`, `cap_procs.inc` | The signature table of every NVN1 and NVN2 proc; `cap_procs.inc` is generated |
@@ -75,7 +76,10 @@ before each sync call it stores the pages whose 128-bit hash changed. Which page
 - `CG_CAP_MEM_HASH`: every committed page at every sync (complete on any OS, any renderer; 2.1 ms per 16 MiB here).
 
 Pages are read with `plat_win_read` (an untouched first-touch page reads zero and stays untouched), 64 at a time.
-A page whose bytes were stored before goes as a reference to that blob (`REFS`); zero pages as runs (`ZERO`).
+A page whose bytes were stored before goes as a reference to that blob (`REFS`), across the snapshot and the frames;
+zero pages as runs (`ZERO`, no bytes); once the frames run, a page stored before that changes again goes as its XOR
+with the version the file holds (`PDELTA`: the uniform and vertex pages a game rewrites differ in a few bytes; up to
+512 MiB of such versions are kept, on both sides).
 
 NVN objects live in guest memory but their bytes are each renderer's private representation, often holding host
 pointers; memory handed to the driver (command, control, queue memory) is the driver's. `cap_track.cpp` follows them
@@ -84,8 +88,32 @@ from the calls (an object argument makes `[obj, obj + size)` live; an input over
 them. So a capture holds no renderer's state and a replay never overwrites its renderer's objects. Object sizes are
 nvn.h's NVN1 sizes; a runtime that allocates more (NVN2) passes `obj_sizes` (Recompia's `nvn2_sizes.inc` lists them).
 
-A renderer that writes GPU results into guest memory calls `cg_cap_rec_gpu_wrote` so those bytes are taken as known
-instead of stored (Orbitals' black cacti: the game's GPU results restored over the replay's own).
+Which memory the capture holds (`CgCapRecConfig.mem_scope`):
+
+- `CG_CAP_SCOPE_ALL` (default): every committed page;
+- `CG_CAP_SCOPE_READ`: only what the replay's renderer can read of guest memory after the call that names it: the
+  storage of the memory pools alive (`MemoryPoolBuilderSetStorage` + `MemoryPoolInitialize`, followed by
+  `cap_track.cpp`) and the arrays of deferred binds and pushes (argument kind `defer`, read at the submit). Everything
+  else a call reads is recorded with the call: its inputs, the bytes of builders and state objects it names, and the
+  control sections its shader stages point to (`NVNshaderData.control`, `CAP_IN_PTRDATA`: an NVN 2 control's size is
+  at +0x30, 0xd8 when 0; NVN 1: 0x880). A span that joins the scope (a new pool, a new deferred array) is hashed whole
+  at the next sync. The argument that this is enough: a renderer reads guest memory only through pools (the GPU),
+  through a call's arguments (inputs) or through pointers it keeps (deferred arrays). A call with a pointer argument
+  the table has no size for is counted (`unsized_ptr_calls`, by proc in the `STATS` record): with none, the scope is
+  complete for the calls the capture holds. DKB records with it; the A/B against `ALL` is in "Tests and numbers".
+
+A renderer that writes GPU results into guest memory (a render target written back to its storage, a counter report,
+an event) announces it: `cg_cap_rec_gpu_write_begin(addr, n)` before, which records what the game changed in those
+pages until then and holds the recorder's lock, and `cg_cap_rec_gpu_wrote(addr, n)` after, which takes the pages as
+known (not stored; the replay's renderer writes its own results). A page in which another thread changed bytes outside
+the range meanwhile is stored whole at once (`gpu_wrote_raced`). Without this the GPU results of the recorded run came
+back as restored memory at the next sync point and a renderer that mirrors guest memory uploaded them over its own
+(Orbitals' black cacti; DKB's counter reports, which its conditional rendering reads).
+
+The capture starts behind a gate: at the present that starts it, calls of other threads that may change state (all but
+waits, getters and lookups) wait, the starting thread waits until those already running returned, then `flush_gpu`
+and the start's records run and the gate opens. A submission of another thread can then fall neither between the GPU
+snapshot and the journal's writing nor during them (`t_cap_scope`).
 
 ### What only the GPU holds
 
@@ -136,8 +164,13 @@ again (its handle lives there; DKB records a worker's jobs on a buffer it finali
 recordings minutes later); a recording whose control memory is unknown goes when its handle was not submitted for
 `cmd_keep_frames` (4). Builders and state objects an argument names (not the one a call acts on) are recorded with
 their bytes (`CAP_IN_OBJSTATE`): games copy these structs with their own code. Register calls
-keep one entry per slot, getters one per question. Over 2,000 streamed textures and 300 frames of recordings the
-journal keeps 63 of 8,105 calls (`t_cap_units`). At the start the recorder writes the live objects (`LIVE`), the
+keep one entry per slot, getters one per question, and setters (calls of class other on a builder or state object, or
+named `Set...`) one per distinct call: a setter replaces an earlier one of its object's epoch only when the proc and
+every argument (registers and input bytes) are the same, so each field keeps its last writer and the kept calls, run
+in order, leave the object as all of them did (DKB sets its state objects for every draw without SetDefaults: 4
+million ChannelMask calls in a gameplay journal). Over 2,000 streamed textures and 300 frames of recordings the
+journal keeps 63 of 8,105 calls; a state object set 100,000 times keeps 24 (`t_cap_units`, which also checks the
+fields). At the start the recorder writes the live objects (`LIVE`), the
 memory, then the journal's calls (between `JOURNAL begin/end`), which the replay runs first, their inputs written
 where they were and put back after.
 
@@ -147,6 +180,11 @@ where they were and put back after.
 `cg_cap_replay_frame` runs up to the next present:
 
 - calls go to the adapter's procs, looked up by name once per proc (`PROC` records); missing ones are counted;
+- a recording the journal rebuilds is made in control memory of the replay's own (host memory, given with
+  `AddControlMemory` just before its `BeginRecording`, of the size the buffer had last): in the recorded run it was
+  made in a block the game added long before, after recordings since gone, so it cannot be made at the same place, and
+  a renderer that retires recordings when their control memory is added again (DKB) would retire it at the journal's
+  next `AddControlMemory` of that block (`journal_ctl`);
 - inputs are written at their recorded addresses first (the stack mostly);
 - values the renderer chose are translated: handles returned by the recorded run (EndRecording, GetTextureHandle...)
   map to the ones the replay's renderer returned, in arguments and in input arrays (submits, texture binds); GPU
@@ -174,7 +212,7 @@ Little-endian. A file is:
 
 ```
 header      32 bytes   "CGNVNCAP", u32 version (1), u32 header size (32), u64 created ns, u64 reserved
-chunk...               u32 "CHNK", u32 codec (0 raw, 1 LZ4 block), u32 raw length, u32 stored length,
+chunk...               u32 "CHNK", u32 codec (0 raw, 1 LZ4 block, 2 LZH), u32 raw length, u32 stored length,
                        u32 CRC-32 of the stored bytes, u32 records, u64 frame at its start; then the stored bytes
 index chunk            the same header with "INDX", raw: per frame {u64 frame, u64 offset of its first chunk, u64 seq, u64 0}
 footer      32 bytes   "CGCAPEND", u64 index offset, u64 frames, u32 CRC-32 of the 24 bytes before, u32 0
@@ -187,7 +225,7 @@ then the payload, padded to 8 bytes. Types (layouts in `cap_int.h`):
 
 | Type | Payload |
 |---|---|
-| 1 META | text `key=value` lines: format, library, `win_base`, `win_size`, host page, recorder settings, the host's info |
+| 1 META | text `key=value` lines: format, library, `win_base`, `win_size` (the usable window: limit - base, 496 GiB by default), `win_span` (what the dirty table covers, 512 GiB by default; 0 for a capture of the host's own memory), host page, recorder settings, the host's info |
 | 2 PROC | u32 id, u32 flags, name: the ids CALL records use (written before the first use) |
 | 3 THREAD | u32 id, u32 0, u64 OS thread id (0 when unknown), name |
 | 4 OBJTYPE | u32 id, u32 size, name: the object sizes the capture kept out |
@@ -196,7 +234,7 @@ then the payload, padded to 8 bytes. Types (layouts in `cap_int.h`):
 | 7 REFS | u64 n; n × {u64 address, u64 blob id}: pages equal to a stored one |
 | 8 ZERO | u64 address, u64 length |
 | 9 LIVE | u64 n; n × {u64 address, u64 size, u32 object type, u32 kind (1 object, 2 driver memory)} |
-| 10 CALL | u64 seq, u64 parent seq, u64 ns since the start, u32 proc, u16 thread, u8 depth, u8 flags (1 journal, 2 raw), u8 x count, u8 v count, u8 inputs, 5 bytes 0; x registers (8 each), v registers (16 each), inputs: {u8 argument, 3 bytes 0, u32 length, u64 address} + bytes padded |
+| 10 CALL | u64 seq, u64 parent seq, u64 ns since the start, u32 proc, u16 thread, u8 depth, u8 flags (1 journal, 2 raw), u8 x count, u8 v count, u8 inputs, 5 bytes 0; x registers (8 each), v registers (16 each), inputs: {u8 argument (+0x80: the state of that object argument, +0x40: memory an element of that input points to), 3 bytes 0, u32 length, u64 address} + bytes padded |
 | 11 RET | u64 seq, u64 ns spent, u64 x0, 16 bytes v0, u8 outputs, 7 bytes 0; outputs as inputs |
 | 12 FRAME | u64 frame, u64 last seq, u64 ns: the frame ends (after its present's RET and IMAGE) |
 | 13 IMAGE | u64 frame, u32 width, height, format (1 RGBA8, 2 BGRA8), stride; rows |
@@ -205,13 +243,19 @@ then the payload, padded to 8 bytes. Types (layouts in `cap_int.h`):
 | 17 JOURNAL | `begin` or `end` around the journal's calls |
 | 18 END | the last record |
 | 19 GPURES | u64 offset, u64 total, u64 length, u32 key length, u32 0; the key padded to 8; length bytes: part of a renderer's resource only the GPU held |
+| 20 PDELTA | as PAGES (first blob 0): each page XOR the file's last version of that page since the frames began (after `JOURNAL end`) |
 
 CALL records are in global sequence order (written under the recorder's lock as each call starts); a RET follows
 when the call returns, so calls of other threads, and calls made inside a callback (depth > 0, `parent`), may come
 between a CALL and its RET. Memory records always precede the call that needs them. Readers skip unknown types.
 
-Compression: the LZ4 block format, our own implementation (no third-party code; 1.4 GB/s compress, 3.1 GB/s
-decompress on an M4). Python's standard library has no LZ4; `cg_cap_tool_main info|dump|verify|images` reads captures.
+Compression: the start of a capture (memory snapshot, journal, GPU state) goes through LZH (`cap_lzh.cpp`: LZ77 with
+hash chains over a 1 MiB window, one step of lazy matching, canonical Huffman codes per 64 K symbols; 8 chunks at a
+time on 8 threads; 0.47 of DKB's pool pages, where LZ4 leaves 0.59), the frames through LZ4 (our own implementation;
+1.4 GB/s compress, 3.1 GB/s decompress on an M4); `fast_start` keeps LZ4 for the start too. No third-party code.
+Python's standard library has neither; `cg_cap_tool_main info|dump|verify|images` reads captures (`info` also shares
+out each chunk's stored bytes among its record types, for the start and for the frames, and lists the procs the
+journal holds most of).
 
 ## Using it
 
@@ -254,8 +298,13 @@ are the original plan against `dkb-ps5/runtime`):
   (`vk_memory.c` `vk_mem_cap_physical`) and every image that is not mirrored to `cg_cap_rec_gpu_resource`
   (`vk_texture.c` `vk_texture_cap_snapshot`, key `DKBT` 1: the texture object's fields and the image's format and
   shape); the replay's `pool_write` / `resource_write` call `vk_mem_cap_physical_write` / `vk_texture_cap_restore`.
-  `DKB_CAPTURE_GPU=0|pools|images` in a replay restores none or one part (to compare). `cg_cap_rec_gpu_wrote` from
-  the write-back path: not yet. `obj_sizes`: `NVNprogram` 0xa0.
+  `DKB_CAPTURE_GPU=0|pools|images` in a replay restores none or one part (to compare). GPU results written into guest
+  memory are announced (`cg_cap_rec_gpu_write_begin` / `cg_cap_rec_gpu_wrote`): render target write-backs
+  (`vk_texture.c` `write_back`, `wb_land`), counter reports (`vk_exec_xfer.c` `write_counter_at`, `vk_sync.c`
+  `gts_submission_cb`) and events (`event_cb`). Scope `CG_CAP_SCOPE_READ` (`DKB_CAPTURE_SCOPE=all` for every page);
+  the module window has no write watch, so its pages in the scope are hashed at each sync. `obj_sizes`: `NVNprogram`
+  0xa0. Conditional rendering (`vk_exec_xfer.c` `cond_enabled`) reads a counter report not done yet as 0, so it draws
+  or not by how far the GPU got: `DKB_COND_WAIT=1` (the replay's default) waits for reports of issued submissions.
 - Replay: `get_proc` = the `procs[]` bsearch (`nvn_procs.c:51`) returning the host function; `call` = fill a zeroed
   `Cpu` (`cg_cap_regs_to_ctx`), call `nvnp_X(&cpu)`, read back; a thread that runs NVN needs the runtime's
   per-thread state (a guest thread object for `NVN_BLOCKING`, `kern_core_away`). `make_callback`: a hostfn whose
@@ -287,14 +336,53 @@ the NVN2 object sizes for `obj_sizes`.
 
 ## Tests and numbers
 
-`t_cap_units` (codec, CRC, hash, PNG decoded back by a small inflate, image diff, table consistency, tracker,
-journal bounds, the `(ctx, user)` style), `t_cap_roundtrip` (from the first call and mid-game: same calls with the
-same arguments, nested callback calls through the stand-in, memory equal at the same addresses, objects and control
-memory untouched, images equal; fast-forward; the driver and the tool), `t_cap_threads` (three recording threads:
-serial replay in the recorded global order, per-thread replay in each thread's order on several OS threads),
-`t_cap_corrupt` (79 cut lengths refused, salvage gives only intact frames; 160 byte flips refused or harmless; junk,
-empty, missing, other version). Passing on macOS (M4), Linux x86-64 (Ubuntu 24.04, kernel 6.8, OS write watch) and
-Windows 11 (mingw build); PS5 compiled only.
+`t_cap_units` (codecs, CRC, hash, PNG decoded back by a small inflate, image diff, table consistency, tracker,
+journal bounds and setter compaction, the `(ctx, user)` style), `t_cap_roundtrip` (from the first call and mid-game:
+same calls with the same arguments, nested callback calls through the stand-in, memory equal at the same addresses,
+objects and control memory untouched, images equal; fast-forward; the driver and the tool), `t_cap_scope`
+(`CG_CAP_SCOPE_READ`: pools only, a page of the game's own never stored; a write-back not stored; a page rewritten
+every frame as `PDELTA`; the start gate against another thread calling every 0.2 ms: without the gate 165 of its
+calls fell between the snapshot and the capture), `t_cap_threads` (three recording threads: serial replay in the
+recorded global order, per-thread replay in each thread's order on several OS threads), `t_cap_corrupt` (79 cut
+lengths refused, salvage gives only intact frames; 160 byte flips refused or harmless; junk, empty, missing, other
+version). Passing on macOS (M4); earlier also on Linux x86-64 (Ubuntu 24.04, kernel 6.8, OS write watch) and Windows
+11 (mingw build); PS5 compiled only.
+
+DKB, 30 frames from 175 s of Bananza's opening (480x270 images; `dkb --cap info` gives the breakdown):
+
+| | before (2026-11-29, LZ4, every page) | after |
+|---|---|---|
+| file | 1,991 MiB | 545 MiB |
+| start: memory pages | 1,004 MiB (1.17 M pages of 4.0 GiB committed) | 402 MiB (pools: 2.8 GiB followed, 217 K pages; LZH) |
+| start: journal calls | 279 MiB (10.2 M calls) | 28 MiB (1.96 M calls) |
+| start: GPU state | 99 MiB | 71 MiB |
+| frames | 607 MiB (20.2 MiB a frame) | 43 MiB (1.4 MiB a frame, 6,634 pages as `PDELTA`) |
+| replay of frame 0 (journal) | 10.15 M calls, CPU 2,046 ms, wall 5,686 ms | 1.99 M calls, CPU 969 ms, wall 1,375 ms |
+
+The pool pages are compressed texture data: LZH stores them at 0.47 of their size (LZ4 0.59; Python's lzma at
+preset 1 does 0.54 to 0.30 on the same pages), so the start cannot shrink much further without leaving out pool
+contents the frames do not read, which the recorder cannot know.
+
+Fidelity (`gfx/tools/cap_compare.py`, threshold 2; pixels over it per frame; the live run and the replays with
+`DKB_COND_WAIT=1`):
+
+| capture | replay 1 vs live | replay 2 vs live | replay 1 vs replay 2 |
+|---|---|---|---|
+| 30 frames from 175 s, before (2026-11-29) | 11 of 30 frames differ: 34 px (HUD) or 112-2,359 | | |
+| the same, again, before (old build, conditions by timing) | 26 of 30: 10-6,315 | | 14 of 30: 34-6,197 |
+| 30 frames from 175 s, after | 20 of 30: 2-2,709 | 21 of 30: 4-2,788 | 22 of 30: 12-2,822 |
+| 30 frames from 60 s (loading), after | 4 of 30: 201-254 | 2 of 30: 197-254 | 2 of 30: 201-217 |
+| 120 frames from 175 s, after (662 MiB: start 498, frames 164) | 120 of 120: 4,609-7,635 | 120 of 120: 4,575-30,463 | 89 of 120: 10-28,966 |
+
+Every kind of difference against the live frames also occurs between two replays of the same file, at the same
+places (the HUD icon at 46-51, 30-38: 34 px up to 23 a channel; a scene-wide pattern of about 2,500 px up to 30; the
+lower-right spot of the loading screen): the renderer's run-to-run variation ("Not done / limits"), not missing input.
+Not so the 120-frame capture: both replays differ from every live frame by 4,600-7,600 pixels (up to 36 a channel, the
+scene's lit areas, from frame 0 on, not a frame offset) while agreeing with each other in its first frames; that
+difference is not explained.
+The 2,359 and 6,315-pixel frames of the captures made before came from conditional rendering decided by GPU timing:
+with `DKB_COND_WAIT=1` the 631 conditions of a replay are decided the same in two replays (logged and compared).
+
 
 `b_cap` (M4): page hash 14-20 GB/s; LZ4 1.4 GB/s compress, 3.1 GB/s decompress; a mock command buffer call
 122 ns direct, 211 ns through the thunk while armed (journaling), 300 ns while capturing; a hashing sync of 16 MiB
@@ -304,23 +392,27 @@ Windows 11 (mingw build); PS5 compiled only.
 
 - DKB is wired (dkb-cradle); Orbitals and Grapnel are not (their `flush_gpu`, `pool_write` and `resource_write`
   are the work left: "What only the GPU holds"). DKB's GPU state at a capture's start costs about 200 MiB of physical
-  pool and 165-330 MiB of images, held in memory until the journal is written, and 0.2-0.8 s; multisample images are
-  not taken (none in Bananza's frames so far). A submission another thread makes between the snapshot and the
-  journal's writing is in neither.
-- DKB's first gameplay capture (30 frames from 175 s) replays with 0 to 34 pixels of 480x270 differing in 29 frames
-  and 2,359 in one (frame 5, spread over the lower right of the scene); the 34-pixel frames differ by up to 23 in a
-  channel in one 6x8 spot of the HUD's top left. Neither is traced yet.
-- A capture's size is mostly the first snapshot (about 1.2 GiB of 4 GiB of committed heap in DKB's first gameplay)
-  and the pages written between sync points (about 25 MiB a frame there: some 260 sync points a frame).
-- The journal keeps every setter of state objects that are set again without SetDefaults (DKB's opening: 1.2 million
-  live entries, mostly `nvnChannelMaskStateSetChannelMask`): a mid-game capture's frame 0 replays them all.
+  pool and 165-330 MiB of images, held in memory until the journal is written, and 0.2-1.6 s.
+- Multisample images are not in DKB's GPU snapshot (`vk_texture_cap_snapshot` counts them as left out): Vulkan has
+  no copy between a multisample image and a buffer, so they need a shader pass each way (a compute read of every
+  sample, a per-sample fragment write back, depth through `gl_FragDepth`, stencil per bit); not written. None was
+  live in Bananza's captures so far (the capture log says how many were left out).
+- DKB does not replay deterministically, whatever the capture holds: two replays of one capture differ from each other
+  as much as from the live frames ("Tests and numbers"). Conditional rendering decided by GPU timing was one cause and
+  is gone (`DKB_COND_WAIT`); what is left also happens with the GPU idle after every submission
+  (`DKB_REPLAY_SERIAL=1`), with the same conditions decided, and with the same uniform data: in a frame dump
+  (`DKB_DUMP`) of two replays the first difference is a compute dispatch's output buffer, whose inputs compare equal.
+  Not traced further (the depth input is compared at the dump's 8-bit precision only).
+- `CG_CAP_SCOPE_READ` is complete only for calls whose pointer arguments the table sizes: the capture counts the
+  others (`unsized_ptr_calls`, by proc in `STATS`); a renderer that reads guest memory outside pools, inputs and
+  deferred arrays (none known) would need its ranges added.
+- The journal keeps one entry per distinct setter call of every live state object, and every call of the recordings
+  still in use: about 2 million entries after three minutes of Bananza, run at frame 0 (a few seconds).
 - Values a renderer chose that the game stores in guest memory (bindless texture handles in a uniform buffer, GPU
   addresses inside indirect or descriptor data) are not translated: the replay renderers must agree on those
   encodings (DKB and Orbitals do: GPU address == guest address for CPU-visible pools, handle = sampler << 20 | id).
 - A renderer's private state that is not rebuilt by calls (how much command memory it has left, which window texture
   it acquires) can differ in a mid-game replay; callbacks may then come at other times (`nested_late`).
-- Pointers whose size the table cannot know (`ptr`: texel data, packaged texture data, NVN2 procs from Hex-Rays) are
-  covered by the memory sync only when the call is a sync point.
 - Stack arguments (a ninth integer argument) are not recorded; no NVN proc has one.
 - Per-thread replay of frame 0 is serial; nested calls in per-thread mode run after their call.
 - `ProgramBuilder` passthrough (Orbitals) and guest-code callbacks cannot run without the game.

@@ -192,6 +192,47 @@ static void use_handle(CapJournal *j, CapJEntry *e, uint64_t h) {
     if (e) add_ref(j, e, it->second);
 }
 
+// The replace key of a setter (a call of class other on a builder or state object, or one named Set...): the object,
+// the proc, the epoch and every argument the call passes (registers and input bytes). A later call with the same key
+// writes the same fields with the same values, so the earlier one changes nothing the later one does not set again,
+// and dropping it leaves every field's last writer in place: the object ends up as it was. Calls of one proc that
+// differ in any argument (another index, another value) all stay, in their order, so a field set by A, then B, then
+// A again keeps the last A after the B. Games that set a state object for every draw without SetDefaults (DKB's
+// opening: 1.2 million ChannelMask calls) keep one entry per distinct call instead.
+static uint64_t setter_key(const CapSig *s, const CgCapRegs *r, const CapInput *in, int nin, uint64_t obj, uint32_t sig,
+                           uint32_t epoch) {
+    uint64_t k = mix(mix(mix(obj, sig), epoch), 0x5e77e2ull);
+    for (int i = 1; i < s->p->nargs && i < CAP_MAX_ARGS; i++) {
+        if (s->isv[i]) {
+            uint64_t lo, hi;
+            memcpy(&lo, r->v[s->reg[i]], 8), memcpy(&hi, r->v[s->reg[i]] + 8, 8);
+            k = mix(mix(k, lo), hi);
+        } else {
+            k = mix(k, r->x[s->reg[i]]);
+        }
+    }
+    for (int i = 0; i < nin; i++) {
+        k = mix(mix(k, in[i].arg), in[i].len);
+        uint64_t w = 0;
+        for (uint32_t b = 0; b < in[i].len; b++) {
+            w = w << 8 | in[i].bytes[b];
+            if ((b & 7) == 7 || b + 1 == in[i].len) k = mix(k, w), w = 0;
+        }
+    }
+    return k;
+}
+
+// Whether two calls of one setter pass the same arguments (the registers the signature names, the input bytes).
+static int same_call(const CapSig *s, const CapJEntry *a, const CapJEntry *b) {
+    if (a->sig != b->sig || a->epoch != b->epoch || a->in.size() != b->in.size() || a->data != b->data) return 0;
+    for (int i = 0; i < s->p->nargs && i < CAP_MAX_ARGS; i++)
+        if (s->isv[i] ? memcmp(a->regs.v[s->reg[i]], b->regs.v[s->reg[i]], 16) : a->regs.x[s->reg[i]] != b->regs.x[s->reg[i]])
+            return 0;
+    for (size_t i = 0; i < a->in.size(); i++)
+        if (a->in[i].arg != b->in[i].arg || a->in[i].len != b->in[i].len) return 0;   // where the bytes were: no matter
+    return 1;
+}
+
 CapJEntry *cap_journal_call(CapJournal *j, uint32_t sig, const CgCapRegs *r, const CapInput *in, int nin, uint64_t seq,
                             uint16_t tid, uint8_t depth, uint64_t parent) {
     const CapSig *s = cap_sig(sig);
@@ -208,6 +249,7 @@ CapJEntry *cap_journal_call(CapJournal *j, uint32_t sig, const CgCapRegs *r, con
     int raw = p->flags & CG_CAP_F_RAW;
     uint64_t obj = (s->obj0 || raw) ? r->x[0] : 0;
     uint64_t key = 0;
+    int exact = 0;   // the key replaces only an identical call (setter_key; a hash collision keeps both)
     uint32_t epoch;
     if (p->cls == CG_CAP_C_FINI) {
         j->ctl.erase(obj);
@@ -285,6 +327,8 @@ CapJEntry *cap_journal_call(CapJournal *j, uint32_t sig, const CgCapRegs *r, con
     } else {
         epoch = obj_epoch(j, obj);
         if (strstr(p->name, "Register") && p->nargs > 1) key = mix(mix(obj, sig), r->x[1]);   // one entry per slot
+        else if (!raw && obj && p->cls == CG_CAP_C_OTHER && (cap_obj_state_type(s->obj0) || strstr(p->name, "Set")))
+            key = setter_key(s, r, in, nin, obj, sig, epoch), exact = 1;
     }
     CapJEntry *e = new CapJEntry;
     e->seq = seq, e->parent = parent, e->ret = 0, e->sig = sig, e->tid = tid, e->depth = depth, e->dead = 0;
@@ -333,7 +377,7 @@ CapJEntry *cap_journal_call(CapJournal *j, uint32_t sig, const CgCapRegs *r, con
     }
     if (key) {
         auto it = j->keys.find(key);
-        if (it != j->keys.end() && !it->second->dead) {
+        if (it != j->keys.end() && !it->second->dead && (!exact || same_call(s, it->second, e))) {
             std::vector<uint32_t> work;
             kill_entry(j, it->second, work);
             for (uint32_t id : work) kill_epochs(j, id, 0);

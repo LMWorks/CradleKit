@@ -37,7 +37,7 @@ SIGS = ROOT / 'gfx' / 'tools' / 'cap_sigs.txt'
 KINDS = {'val': 'CG_CAP_A_VAL', 'bool': 'CG_CAP_A_BOOL', 'f32': 'CG_CAP_A_F32', 'f64': 'CG_CAP_A_F64',
          'obj': 'CG_CAP_A_OBJ', 'objarr': 'CG_CAP_A_OBJARR', 'in': 'CG_CAP_A_IN', 'out': 'CG_CAP_A_OUT',
          'str': 'CG_CAP_A_STR', 'ptr': 'CG_CAP_A_PTR', 'gpuaddr': 'CG_CAP_A_GPUADDR', 'handle': 'CG_CAP_A_HANDLE',
-         'callback': 'CG_CAP_A_CALLBACK', 'void': 'CG_CAP_A_VOID'}
+         'callback': 'CG_CAP_A_CALLBACK', 'void': 'CG_CAP_A_VOID', 'defer': 'CG_CAP_A_DEFER'}
 CLASSES = ['other', 'get', 'init', 'fini', 'defaults', 'cmd', 'queue', 'data', 'lookup', 'wait']
 FLAGS = {'sync': 'CG_CAP_F_SYNC', 'present': 'CG_CAP_F_PRESENT', 'beginrec': 'CG_CAP_F_BEGINREC',
          'endrec': 'CG_CAP_F_ENDREC', 'acquire': 'CG_CAP_F_ACQUIRE', 'nosync': 'CG_CAP_F_NOSYNC'}

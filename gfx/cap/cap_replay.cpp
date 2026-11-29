@@ -5,6 +5,7 @@
 // the replay's, waits capped, callbacks replaced by stand-ins, each present read back and compared.
 #include <stdlib.h>
 
+#include <algorithm>
 #include <deque>
 #include <unordered_map>
 #include <unordered_set>
@@ -78,6 +79,16 @@ struct CgCapReplay {
     std::vector<uint8_t> res_key, res_data;
     uint64_t res_total = 0, res_got = 0;
     int res_open = 0;
+    // Control memory of the replay's own for the recordings the journal rebuilds (journal_control)
+    uint32_t sig_add_ctl = UINT32_MAX;
+    uint64_t proc_add_ctl = 0;
+    int add_ctl_looked = 0;
+    std::unordered_map<uint64_t, uint64_t> ctl_size;   // command buffer -> size of the control memory last added
+    std::vector<void *> scratch;
+    // the file's last version of each page restored since the frames began (PDELTA bases)
+    int delta_on = 0;
+    std::unordered_map<uint64_t, uint32_t> prev;
+    std::vector<uint8_t> prev_mem;
 };
 
 namespace {
@@ -169,6 +180,30 @@ int fast_skips(const CapSig *s) {
     return s && (s->p->cls == CG_CAP_C_QUEUE || s->p->cls == CG_CAP_C_WAIT);
 }
 
+// A recording the journal rebuilds is made in control memory of the replay's own, given just before its
+// BeginRecording (host memory: guest == host): in the recorded run it was made in control memory the game added long
+// before, maybe after other recordings since gone, so the journal cannot give it the same place, and a renderer that
+// retires a recording when its control memory is given again (DKB) would retire it at the journal's next
+// AddControlMemory of that block while the capture's frames still call it. Memory of its own is never given again.
+// The size is that of the control memory the buffer had last (the recording fitted in what was left of it).
+void journal_control(CgCapReplay *r, uint64_t cmdbuf) {
+    if (!r->add_ctl_looked) {
+        r->add_ctl_looked = 1;
+        r->proc_add_ctl = r->ad.get_proc ? r->ad.get_proc(r->ad.self, "nvnCommandBufferAddControlMemory") : 0;
+    }
+    if (!r->proc_add_ctl || !cmdbuf) return;
+    auto f = r->ctl_size.find(cmdbuf);
+    uint64_t size = f != r->ctl_size.end() && f->second ? f->second : 64u << 10;
+    void *m = calloc(1, (size_t)size);
+    if (!m) return;
+    r->scratch.push_back(m);
+    CgCapRegs regs;
+    memset(&regs, 0, sizeof regs);
+    regs.x[0] = cmdbuf, regs.x[1] = (uint64_t)(uintptr_t)m, regs.x[2] = size;
+    r->ad.call(r->ad.self, r->proc_add_ctl, &regs);
+    r->st.journal_ctl++;
+}
+
 void exec_call(CgCapReplay *r, Item &it, int fast) {
     const uint8_t *p = it.data.data();
     uint32_t len = (uint32_t)it.data.size();
@@ -254,6 +289,11 @@ void exec_call(CgCapReplay *r, Item &it, int fast) {
             uint64_t cap = r->cfg.wait_cap_ns ? r->cfg.wait_cap_ns : 1000000000ull;
             if (x > cap) x = cap, r->st.wait_capped++;
         }
+    }
+    if (s && !raw) {
+        if (r->sig_add_ctl == UINT32_MAX) r->sig_add_ctl = cap_sig_find("nvnCommandBufferAddControlMemory");
+        if (pm.sig == r->sig_add_ctl) r->ctl_size[recorded.x[0]] = recorded.x[2];
+        if ((c.flags & CAP_CALL_JOURNAL) && (s->p->flags & CG_CAP_F_BEGINREC)) journal_control(r, regs.x[0]);
     }
     if (r->pt_mode) plat_mutex_unlock(&r->lock);
     std::vector<Item> *outer = cur_nested;
@@ -351,6 +391,26 @@ void exec_ret(CgCapReplay *r, const uint8_t *p, uint32_t len) {
     }
 }
 
+// The file's last version of the page at a (PDELTA's base), made when missing.
+uint8_t *prev_page(CgCapReplay *r, uint64_t a) {
+    auto it = r->prev.find(a);
+    uint32_t slot;
+    if (it != r->prev.end()) slot = it->second;
+    else {
+        slot = (uint32_t)r->prev.size();
+        r->prev.emplace(a, slot);
+        if (r->prev_mem.size() < (size_t)(slot + 1) * PLAT_WIN_PAGE)
+            r->prev_mem.resize(std::max<size_t>((size_t)(slot + 1) * PLAT_WIN_PAGE, r->prev_mem.size() * 2));
+    }
+    return &r->prev_mem[(size_t)slot * PLAT_WIN_PAGE];
+}
+void keep_page(CgCapReplay *r, uint64_t a, const uint8_t *src) {
+    if (!r->delta_on) return;
+    uint8_t *p = prev_page(r, a);
+    if (src) memcpy(p, src, PLAT_WIN_PAGE);
+    else memset(p, 0, PLAT_WIN_PAGE);
+}
+
 // Records that only change replay state; 1 handled, 0 not this kind, -1 error.
 int exec_state(CgCapReplay *r, const Item &it) {
     const uint8_t *p = it.data.data();
@@ -410,6 +470,7 @@ int exec_state(CgCapReplay *r, const Item &it) {
             r->blobs.push_back(Blob{it.chunk_off, it.rec_off, i});
             cap_mem_restore(r->track, h.addr + (uint64_t)i * PLAT_WIN_PAGE, p + sizeof h + (size_t)i * PLAT_WIN_PAGE,
                             PLAT_WIN_PAGE, 0);
+            keep_page(r, h.addr + (uint64_t)i * PLAT_WIN_PAGE, p + sizeof h + (size_t)i * PLAT_WIN_PAGE);
         }
         r->fs.mem_bytes += (uint64_t)h.npages * PLAT_WIN_PAGE;
         r->st.mem_bytes += (uint64_t)h.npages * PLAT_WIN_PAGE;
@@ -433,6 +494,7 @@ int exec_state(CgCapReplay *r, const Item &it) {
                 return -1;
             }
             cap_mem_restore(r->track, ref.addr, bp + sizeof(CapRPages) + (size_t)b.idx * PLAT_WIN_PAGE, PLAT_WIN_PAGE, 0);
+            keep_page(r, ref.addr, bp + sizeof(CapRPages) + (size_t)b.idx * PLAT_WIN_PAGE);
             r->fs.mem_bytes += PLAT_WIN_PAGE, r->st.mem_bytes += PLAT_WIN_PAGE;
         }
         return 1;
@@ -442,6 +504,24 @@ int exec_state(CgCapReplay *r, const Item &it) {
         if (len < sizeof z) return fail(r, "damaged ZERO record");
         memcpy(&z, p, sizeof z);
         cap_mem_restore(r->track, z.addr, nullptr, z.len, 1);
+        for (uint64_t a = 0; r->delta_on && a < z.len; a += PLAT_WIN_PAGE) keep_page(r, z.addr + a, nullptr);
+        return 1;
+    }
+    case CAP_R_PDELTA: {
+        CapRPages h;
+        if (len < sizeof h) return fail(r, "damaged PDELTA record");
+        memcpy(&h, p, sizeof h);
+        if ((uint64_t)h.npages * PLAT_WIN_PAGE + sizeof h > len) return fail(r, "damaged PDELTA record (%llu pages)", h.npages);
+        for (uint32_t i = 0; i < h.npages; i++) {
+            uint64_t a = h.addr + (uint64_t)i * PLAT_WIN_PAGE;
+            if (!r->delta_on || !r->prev.count(a)) return fail(r, "a page delta at %#llx has no page to apply to", a);
+            uint8_t *base = prev_page(r, a);
+            const uint8_t *d = p + sizeof h + (size_t)i * PLAT_WIN_PAGE;
+            for (size_t k = 0; k < PLAT_WIN_PAGE; k++) base[k] ^= d[k];
+            cap_mem_restore(r->track, a, base, PLAT_WIN_PAGE, 0);
+        }
+        r->fs.mem_bytes += (uint64_t)h.npages * PLAT_WIN_PAGE;
+        r->st.mem_bytes += (uint64_t)h.npages * PLAT_WIN_PAGE;
         return 1;
     }
     case CAP_R_LIVE: {
@@ -505,6 +585,7 @@ int exec_state(CgCapReplay *r, const Item &it) {
     }
     case CAP_R_JOURNAL:
         r->in_journal = len >= 5 && !memcmp(p, "begin", 5);
+        if (len >= 3 && !memcmp(p, "end", 3)) r->delta_on = 1;   // the frames' pages are kept from here (PDELTA)
         return 1;
     case CAP_R_THREAD: case CAP_R_NOTE: case CAP_R_STATS: case CAP_R_IMAGE: case CAP_R_FRAME: case CAP_R_CALL:
     case CAP_R_RET:
@@ -893,5 +974,6 @@ void cg_cap_replay_close(CgCapReplay *r) {
     if (!r) return;
     cap_r_close(r->rd);
     cap_track_free(r->track);
+    for (void *m : r->scratch) free(m);
     delete r;
 }

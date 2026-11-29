@@ -4,7 +4,9 @@
 #
 #   arg   PROC INDEX KIND [size=N] [count=ARG] [mult=N] [elem=E]  the INDEX-th argument (0-based, x and v counted apart
 #                                                       as the prototype's order) is KIND: val, bool, f32, f64, obj:TYPE,
-#                                                       objarr, in, out, str, ptr, gpuaddr, handle:H, callback
+#                                                       objarr, in, out, str, ptr, gpuaddr, handle:H, callback,
+#                                                       defer (memory the renderer reads later, at the submit; sized
+#                                                       as in)
 #   class PROC CLASS                                    other, get, init, fini, defaults, cmd, queue, data, lookup, wait
 #   flag  PROC FLAG...                                  sync, present, beginrec, endrec, acquire, nosync
 #   own   PROC ptr A B | pool A B C                     memory the driver owns from now on: [x_A, x_A + x_B), or the
@@ -64,6 +66,8 @@ arg nvnDeviceInstallDebugCallback 2 val
 arg nvnDeviceWalkDebugDatabase 3 val
 arg nvnProgramSetSubroutineLinkage 2 ptr
 arg nvnTextureBuilderSetPackagedTextureData 1 ptr
+# NVN2: the queue a builder's queue is secondary to (dkb-cradle nvn_api_nvn2.c: void (NVNqueueBuilder *, NVNqueue *))
+arg nvnQueueBuilderSetPrimaryQueue 1 obj:NVNqueue
 
 # Signatures NVN2 changed (Recompia docs/nvn2_abi.md, checked in the SDK's assembly): recorded as the union of both,
 # strings tried at both places (a value that is no readable guest address is kept as a value only).
@@ -124,8 +128,10 @@ class nvnCommandBufferSetDebugLabel other
 
 # NVN2 procs whose implementations hand the context on to helpers, so neither the comment prototypes nor the argument
 # use of the trees say enough (dkb-ps5 nvn_api_cmd.c:1996-2050, Orbitals nvn2.c:430-445, nvn_api_state.c:339-370).
-# Deferred binds keep the game's array and read it at submit, so their array is a plain pointer: guest memory is
-# brought up to date before the submit anyway.
+# Deferred binds and pushes keep the game's pointer and read it at submit (dkb-cradle nvn_api_cmd.c bind_handles,
+# push_constants; the SDK's BindTexturesDeferred stores the pointer): 8-byte handles times the count, or the push's
+# byte count. Guest memory is brought up to date before the submit; the recorder keeps these ranges in what it follows
+# (README "Memory").
 # The NVN2 program builder (Bananza builds its programs with it on the stack, one builder reused for each): the stage
 # list is read by the call, and the program's initialize reads the builder (so the journal keeps its epoch).
 sig nvnProgramBuilderSetShaders void obj:NVNprogramBuilder val in:size=16:count=1:elem=shaderdata
@@ -136,11 +142,11 @@ sig nvnProgramSetShadersExt val obj:NVNprogram val in:size=24:count=1:elem=shade
 sig nvnCommandBufferDrawMeshTasks void obj:NVNcommandBuffer val val
 sig nvnCommandBufferPushGraphicsConstants void obj:NVNcommandBuffer val val val in:size=1:count=3
 sig nvnCommandBufferPushComputeConstants void obj:NVNcommandBuffer val val val in:size=1:count=3
-sig nvnCommandBufferPushGraphicsConstantsDeferred void obj:NVNcommandBuffer val val val ptr
-sig nvnCommandBufferPushComputeConstantsDeferred void obj:NVNcommandBuffer val val val ptr
-sig nvnCommandBufferBindTexturesDeferred void obj:NVNcommandBuffer val val val ptr
-sig nvnCommandBufferBindImagesDeferred void obj:NVNcommandBuffer val val val ptr
-sig nvnCommandBufferBindSeparateTexturesDeferred void obj:NVNcommandBuffer val val val ptr
-sig nvnCommandBufferBindSeparateSamplersDeferred void obj:NVNcommandBuffer val val val ptr
+sig nvnCommandBufferPushGraphicsConstantsDeferred void obj:NVNcommandBuffer val val val defer:size=1:count=3
+sig nvnCommandBufferPushComputeConstantsDeferred void obj:NVNcommandBuffer val val val defer:size=1:count=3
+sig nvnCommandBufferBindTexturesDeferred void obj:NVNcommandBuffer val val val defer:size=8:count=3
+sig nvnCommandBufferBindImagesDeferred void obj:NVNcommandBuffer val val val defer:size=8:count=3
+sig nvnCommandBufferBindSeparateTexturesDeferred void obj:NVNcommandBuffer val val val defer:size=8:count=3
+sig nvnCommandBufferBindSeparateSamplersDeferred void obj:NVNcommandBuffer val val val defer:size=8:count=3
 sig nvnCommandBufferBindUniformBuffersDeferred void obj:NVNcommandBuffer val val val in:size=16:count=3:elem=bufrange
 sig nvnCommandBufferBindStorageBuffersDeferred void obj:NVNcommandBuffer val val val in:size=16:count=3:elem=bufrange

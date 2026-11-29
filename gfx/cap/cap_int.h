@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <vector>
+
 #include "cradlegfx/cap.h"
 #include "platform.h"
 
@@ -14,6 +16,7 @@
 enum {   // argument kinds
     CG_CAP_A_VOID, CG_CAP_A_VAL, CG_CAP_A_BOOL, CG_CAP_A_F32, CG_CAP_A_F64, CG_CAP_A_OBJ, CG_CAP_A_OBJARR, CG_CAP_A_IN,
     CG_CAP_A_OUT, CG_CAP_A_STR, CG_CAP_A_PTR, CG_CAP_A_GPUADDR, CG_CAP_A_HANDLE, CG_CAP_A_CALLBACK,
+    CG_CAP_A_DEFER,   // guest memory the renderer reads later (at the submit), sized as IN: a deferred bind's array
 };
 enum {   // classes
     CG_CAP_C_OTHER, CG_CAP_C_GET, CG_CAP_C_INIT, CG_CAP_C_FINI, CG_CAP_C_DEFAULTS, CG_CAP_C_CMD, CG_CAP_C_QUEUE,
@@ -77,6 +80,9 @@ size_t cap_lz_bound(size_t n);
 size_t cap_lz_compress(const uint8_t *src, size_t n, uint8_t *dst, size_t cap);           // 0: does not fit
 int64_t cap_lz_decompress(const uint8_t *src, size_t n, uint8_t *dst, size_t cap);        // -1: corrupt
 uint32_t cap_crc32(uint32_t crc, const void *p, size_t n);
+// The strong codec (cap_lzh.cpp): LZ77 over 1 MiB with Huffman codes; slower, for the start of a capture.
+size_t cap_lzh_compress(const uint8_t *src, size_t n, std::vector<uint8_t> *out);
+int64_t cap_lzh_decompress(const uint8_t *src, size_t n, uint8_t *dst, size_t cap);   // -1: corrupt
 // 128-bit page hash; never {0, 0}
 typedef struct { uint64_t a, b; } CapHash;
 CapHash cap_hash_page(const void *p);
@@ -89,7 +95,7 @@ extern const CapHash cap_zero_hash;
 #define CAP_CHUNK_MAGIC 0x4b4e4843u   // "CHNK"
 #define CAP_INDEX_MAGIC 0x58444e49u   // "INDX"
 #define CAP_MAX_CHUNK (1024u << 20)   // a reader refuses larger chunks
-enum { CAP_CODEC_RAW = 0, CAP_CODEC_LZ4 = 1 };
+enum { CAP_CODEC_RAW = 0, CAP_CODEC_LZ4 = 1, CAP_CODEC_LZH = 2 };
 typedef struct { char magic[8]; uint32_t version, header_size; uint64_t created_ns, reserved; } CapFileHdr;
 typedef struct { uint32_t magic, codec, raw_len, stored_len, crc, nrec; uint64_t frame; } CapChunkHdr;
 typedef struct { char magic[8]; uint64_t index_off, frames; uint32_t crc, pad; } CapFooter;
@@ -98,7 +104,7 @@ typedef struct { uint64_t frame, chunk_off, seq, pad; } CapIndexEntry;
 enum {   // record types
     CAP_R_META = 1, CAP_R_PROC, CAP_R_THREAD, CAP_R_OBJTYPE, CAP_R_REGION, CAP_R_PAGES, CAP_R_REFS, CAP_R_ZERO,
     CAP_R_LIVE, CAP_R_CALL, CAP_R_RET, CAP_R_FRAME, CAP_R_IMAGE, CAP_R_GPUMEM, CAP_R_NOTE, CAP_R_STATS,
-    CAP_R_JOURNAL, CAP_R_END, CAP_R_GPURES, CAP_R_COUNT
+    CAP_R_JOURNAL, CAP_R_END, CAP_R_GPURES, CAP_R_PDELTA, CAP_R_COUNT
 };
 typedef struct { uint16_t type, flags; uint32_t len; } CapRecHdr;
 // Payload heads (all little-endian, 8-byte aligned in the record)
@@ -107,6 +113,8 @@ typedef struct { uint32_t tid, pad; uint64_t os_id; } CapRThread;               
 typedef struct { uint32_t id, size; } CapRObjType;                               // + name, NUL
 typedef struct { uint64_t addr, len; uint32_t state, prot; } CapRRegion;
 typedef struct { uint64_t addr; uint32_t npages, pad; uint64_t first_blob; } CapRPages;   // + npages * 4096
+// CAP_R_PDELTA: a CapRPages head (first_blob 0) + npages * 4096 bytes, each page XOR the last version of that page the
+// file holds since the capture's frames began (PAGES, REFS, ZERO or PDELTA after JOURNAL end and the GPU state)
 typedef struct { uint64_t addr, blob; } CapRRef;                                  // CAP_R_REFS: u64 n, then n of these
 typedef struct { uint64_t addr, len; } CapRZero;
 typedef struct { uint64_t addr, size; uint32_t type, kind; } CapRLive;            // CAP_R_LIVE: u64 n, then these
@@ -137,6 +145,7 @@ CapWriter *cap_w_open(const char *path, uint32_t chunk_bytes, int compress);
 void *cap_w_rec(CapWriter *w, uint16_t type, uint32_t len);
 int cap_w_put(CapWriter *w, uint16_t type, const void *a, size_t na, const void *b, size_t nb);
 int cap_w_frame(CapWriter *w, uint64_t frame, uint64_t seq);   // ends the chunk; the next one starts the frame
+void cap_w_strong(CapWriter *w, int on);   // chunks from now on with CAP_CODEC_LZH (on several threads) or LZ4
 int cap_w_close(CapWriter *w);                                 // index and footer; 1 when everything was written
 int cap_w_failed(const CapWriter *w);
 uint64_t cap_w_bytes_raw(const CapWriter *w);
@@ -183,11 +192,21 @@ void cap_track_list(const CapTrack *t, void (*fn)(void *, uint64_t addr, uint64_
                     void *user);
 void cap_track_add(CapTrack *t, uint64_t addr, uint64_t size, uint32_t type, uint32_t kind);
 uint64_t cap_track_pool_storage(const CapTrack *t, uint64_t pool, uint64_t *size);
+// The storage of every memory pool alive (MemoryPoolBuilderSetStorage + MemoryPoolInitialize), and a number that
+// changes whenever that set changes.
+void cap_track_pools(const CapTrack *t, void (*fn)(void *, uint64_t addr, uint64_t size), void *user);
+uint64_t cap_track_pool_gen(const CapTrack *t);
 
 // An input whose arg has this bit is the state of object argument (arg & 0x7f), a builder or a state object, as it was
 // when the call ran: games copy these plain structs with their own code (a texture builder memcpy'd and changed), so
 // the calls alone do not rebuild them. The replay writes it before the call and leaves it (same-renderer bytes).
 #define CAP_IN_OBJSTATE 0x80u
+// An input whose arg has this bit is memory an element of input argument (arg & 0x3f) points to, read by the call:
+// the control section of a shader stage (NVNshaderData.control). The replay writes it as any input.
+#define CAP_IN_PTRDATA 0x40u
+// The bytes of a shader stage's control section at p (an NVN 2 control: its size at +0x30; NVN 1: 0x880), at most
+// 64 KiB; 0 when p is not readable.
+uint64_t cap_shader_control_size(uint64_t p);
 int cap_obj_state_type(uint32_t type);   // 1 for builders and state objects (cap_sig.cpp)
 
 // ---- guest memory helpers (cap_mem.cpp)

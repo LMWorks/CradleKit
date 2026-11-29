@@ -4,8 +4,11 @@
 // One lock covers the capture and the journal; calls the journal ignores take no lock outside a capture.
 #include <stdlib.h>
 
+#include <algorithm>
 #include <array>
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -19,6 +22,7 @@ constexpr uint32_t MAX_SLOTS = 1536;
 constexpr uint64_t PAGE = PLAT_WIN_PAGE;
 constexpr uint64_t CHUNK_PAGES = 512;                // page hashes are kept per 2 MiB
 constexpr uint32_t BATCH_PAGES = 256;                // pages per PAGES record
+constexpr size_t PREV_MAX = 131072;                  // pages kept for PDELTA (512 MiB)
 
 struct Slot {
     uint32_t sig;
@@ -68,6 +72,13 @@ struct Rec {
     std::vector<uint8_t> tid_emitted;
     std::vector<uint8_t> gpu_buf;                    // CAP_R_GPUMEM and CAP_R_GPURES records collected during flush_gpu
     int collecting_gpu = 0;
+    // The gate around a capture's start (start_gated): while it is up, calls of other threads that may change NVN or
+    // GPU state wait before they run, and the starting thread waits until those already running have returned, so
+    // that no submission falls between the GPU snapshot and the capture's first record.
+    int gate = 0;
+    uint16_t gate_tid = 0;
+    uint64_t inflight = 0;                           // gated calls running now (atomic)
+    PlatCond gate_cond{};
     uint64_t t0 = 0;
     CgCapRecStats st{};
     // staging for the memory records of one sync
@@ -76,12 +87,27 @@ struct Rec {
     uint32_t batch_n = 0;
     std::vector<CapRRef> refs;
     uint64_t zero_lo = 0, zero_hi = 0;
+    // pages stored during the frames, as the file has them: a later change of such a page goes as its XOR with them
+    // (PDELTA: the uniform and vertex pages a game rewrites every frame differ in a few bytes)
+    int delta_on = 0;
+    std::unordered_map<uint64_t, uint32_t> prev;     // page address -> slot in prev_mem
+    std::vector<uint8_t> prev_mem;
+    std::vector<uint8_t> dbatch;                     // the open PDELTA record's pages
+    uint64_t dbatch_addr = 0;
+    uint32_t dbatch_n = 0;
     std::vector<uint64_t> pagebuf;
+    // the scope (CG_CAP_SCOPE_READ): what mem_sync follows
+    int scope_read = 0, scope_built = 0, scope_stale = 0;
+    uint64_t scope_gen = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> scope, scope_new;
+    std::unordered_set<uint64_t> defer_pages;
+    std::vector<uint64_t> unsized_by_sig;            // captured calls with an unsized pointer, per proc
 };
 
 Rec *R;
 thread_local uint16_t t_tid;
 thread_local uint8_t t_depth;
+thread_local uint64_t t_inflight;                    // this thread's gated calls running (callbacks nest them)
 thread_local uint64_t t_parent[64];
 
 // ---- writing helpers (lock held)
@@ -157,6 +183,25 @@ void read_bufs(const CapSig *s, const CgCapRegs *r, int out, Bufs *b) {
         uint8_t arg = (uint8_t)(i | (s->args[i].kind == CG_CAP_A_OBJ ? CAP_IN_OBJSTATE : 0));
         b->in[b->n++] = CapInput{arg, (uint32_t)sizes[i], addr, nullptr};
         at += sizes[i];
+    }
+    // The control sections the stages of a shader list point to (NVNshaderData.control, at 8): read by the call, in
+    // CPU memory no pool holds (CAP_IN_PTRDATA).
+    for (int k = 0, nin = b->n; !out && k < nin; k++) {
+        int i = b->in[k].arg;
+        if (i >= s->p->nargs || s->args[i].kind != CG_CAP_A_IN || s->args[i].type != CG_CAP_E_SHADERDATA) continue;
+        uint32_t stride = s->args[i].size ? s->args[i].size : 16;
+        size_t off = 0;
+        for (int q = 0; q < k; q++) off += b->in[q].len;
+        for (uint32_t e = 0; e + 16 <= b->in[k].len && b->n < CAP_MAX_ARGS; e += stride) {
+            uint64_t ctl;
+            memcpy(&ctl, &b->data[off + e + 8], 8);
+            uint64_t n = ctl ? cap_shader_control_size(ctl) : 0;
+            if (!n) continue;
+            b->data.resize(at + n);
+            if (!cap_m_read(&b->data[at], ctl, n)) continue;
+            b->in[b->n++] = CapInput{(uint8_t)(i | CAP_IN_PTRDATA), (uint32_t)n, ctl, nullptr};
+            at += n;
+        }
     }
     at = 0;
     for (int i = 0; i < b->n; i++) b->in[i].bytes = &b->data[at], at += b->in[i].len;
@@ -238,6 +283,12 @@ void flush_batch() {
     R->nblobs += R->batch_n;
     R->batch_n = 0;
 }
+void flush_delta() {
+    if (!R->dbatch_n) return;
+    CapRPages h = {R->dbatch_addr, R->dbatch_n, 0, 0};
+    put(CAP_R_PDELTA, &h, sizeof h, R->dbatch.data(), (size_t)R->dbatch_n * PAGE);
+    R->dbatch_n = 0;
+}
 void flush_refs() {
     if (R->refs.empty()) return;
     uint64_t n = R->refs.size();
@@ -251,9 +302,23 @@ void flush_zero() {
     R->zero_lo = R->zero_hi = 0;
 }
 void flush_mem() {
+    flush_delta();
     flush_batch();
     flush_refs();
     flush_zero();
+}
+
+// One page as it is now (buf: its bytes, tracked ranges zeroed): recorded when its hash differs from the last one
+// recorded. Returns 1 when it was.
+// The last version of the page at a the file holds, once the frames run; NULL when not kept. keep: make room for it.
+uint8_t *prev_page(uint64_t a, int keep) {
+    auto it = R->prev.find(a);
+    if (it != R->prev.end()) return &R->prev_mem[(size_t)it->second * PAGE];
+    if (!keep || R->prev.size() >= PREV_MAX) return nullptr;
+    uint32_t slot = (uint32_t)R->prev.size();
+    R->prev.emplace(a, slot);
+    if (R->prev_mem.size() < (size_t)(slot + 1) * PAGE) R->prev_mem.resize(std::max<size_t>((size_t)(slot + 1) * PAGE, R->prev_mem.size() * 2));
+    return &R->prev_mem[(size_t)slot * PAGE];
 }
 
 // One page as it is now (buf: its bytes, tracked ranges zeroed): recorded when its hash differs from the last one
@@ -266,10 +331,12 @@ int page_have(uint64_t a, const uint8_t *buf, int silent) {
     if (cap_hash_eq(h, *slot)) return 0;
     *slot = h;
     if (silent) return 0;
+    uint8_t *prev = R->delta_on ? prev_page(a, 0) : nullptr;
     if (cap_hash_eq(h, cap_zero_hash)) {
         if (R->zero_hi != a) flush_zero(), R->zero_lo = a;
         R->zero_hi = a + PAGE;
         R->st.pages_zero++;
+        if (R->delta_on && (prev || (prev = prev_page(a, 1)))) memset(prev, 0, PAGE);
         return 1;
     }
     auto it = R->blobs.find(h);
@@ -277,6 +344,19 @@ int page_have(uint64_t a, const uint8_t *buf, int silent) {
         R->refs.push_back(CapRRef{a, it->second});
         R->st.pages_dedup++;
         if (R->refs.size() >= 4096) flush_batch(), flush_refs();   // a ref may name a page of the open batch
+        if (R->delta_on && (prev || (prev = prev_page(a, 1)))) memcpy(prev, buf, PAGE);
+        return 1;
+    }
+    if (prev) {   // the change against the version the replay has
+        if (R->dbatch_n && (R->dbatch_addr + (uint64_t)R->dbatch_n * PAGE != a || R->dbatch_n == BATCH_PAGES)) flush_delta();
+        if (!R->dbatch_n) R->dbatch_addr = a;
+        R->dbatch.resize((size_t)BATCH_PAGES * PAGE);
+        uint64_t *d = (uint64_t *)(void *)&R->dbatch[(size_t)R->dbatch_n * PAGE];
+        const uint64_t *x = (const uint64_t *)(const void *)buf, *y = (const uint64_t *)(const void *)prev;
+        for (size_t i = 0; i < PAGE / 8; i++) d[i] = x[i] ^ y[i];
+        R->dbatch_n++;
+        R->st.pages_delta++;
+        memcpy(prev, buf, PAGE);
         return 1;
     }
     if (R->batch_n && (R->batch_addr + (uint64_t)R->batch_n * PAGE != a || R->batch_n == BATCH_PAGES)) flush_batch();
@@ -286,6 +366,7 @@ int page_have(uint64_t a, const uint8_t *buf, int silent) {
     R->blobs.emplace(h, R->nblobs + R->batch_n);
     R->batch_n++;
     R->st.pages++;
+    if (R->delta_on && (prev = prev_page(a, 1))) memcpy(prev, buf, PAGE);
     return 1;
 }
 
@@ -358,27 +439,126 @@ void walk_regions() {
     R->runs.swap(now);
 }
 
-// Brings the capture's memory up to date. full: every committed page; otherwise the dirty table where it is armed.
-// Returns the pages recorded.
+// ---- what the recorder follows (README "Memory"): with CG_CAP_SCOPE_ALL every committed page, with
+// CG_CAP_SCOPE_READ only what a replay's renderer can read of guest memory after the call that names it: the storage
+// of the memory pools alive and the arrays of deferred binds (the CG_CAP_A_DEFER arguments of the captured calls and
+// of the journal's). Everything else a call reads is recorded with the call (its inputs).
+typedef std::pair<uint64_t, uint64_t> Span;
+
+void scope_pool_cb(void *u, uint64_t addr, uint64_t size) {
+    std::vector<Span> *v = (std::vector<Span> *)u;
+    if (size) v->push_back(Span{addr & ~(PAGE - 1), (addr + size + PAGE - 1) & ~(PAGE - 1)});
+}
+
+// A pointer argument the table has no size for, which the call or the renderer may read: not a getter's (its
+// pointers are outputs), not memory the driver takes over or a pool's storage (own and storage rules).
+int unsized_ptr(const CapSig *s, const CgCapRegs *r) {
+    if ((s->p->flags & CG_CAP_F_RAW) || s->p->cls == CG_CAP_C_GET) return 0;
+    const CapOwn *o = &s->p->own;
+    for (int i = 0; i < s->p->nargs && i < CAP_MAX_ARGS; i++) {
+        if (s->args[i].kind != CG_CAP_A_PTR || !cap_arg_value(s, i, r)) continue;
+        if ((o->kind == CG_CAP_O_PTR || o->kind == CG_CAP_O_STORAGE) && o->a == i) continue;
+        return 1;
+    }
+    return 0;
+}
+
+// Counts a captured or journaled call with an unsized pointer (README "Memory", CG_CAP_SCOPE_READ).
+void note_unsized(uint32_t sig, const CapSig *s, const CgCapRegs *r) {
+    if (!unsized_ptr(s, r)) return;
+    R->st.unsized_ptr_calls++;
+    if (sig >= R->unsized_by_sig.size()) R->unsized_by_sig.resize(sig + 64u);
+    R->unsized_by_sig[sig]++;
+}
+
+// The deferred arrays a call names (its CG_CAP_A_DEFER arguments): their pages join the scope.
+void scope_note_call(const CapSig *s, const CgCapRegs *r) {
+    if (!R->scope_read || (s->p->flags & CG_CAP_F_RAW)) return;
+    for (int i = 0; i < s->p->nargs && i < CAP_MAX_ARGS; i++) {
+        if (s->args[i].kind != CG_CAP_A_DEFER) continue;
+        uint64_t p = cap_arg_value(s, i, r), n = cap_arg_bytes(s, i, r);
+        if (!p || !n) continue;
+        for (uint64_t a = p & ~(PAGE - 1); a < p + n; a += PAGE)
+            if (R->defer_pages.insert(a).second) R->scope_stale = 1;
+    }
+}
+
+// The scope as sorted, merged page spans, made again when the pools or the deferred pages changed; the spans that
+// joined it go to scope_new (hashed whole at the next sync: their pages were written before they were followed).
+void scope_build() {
+    uint64_t g = cap_track_pool_gen(R->track);
+    if (!R->scope_stale && R->scope_built && g == R->scope_gen) return;
+    std::vector<Span> v;
+    cap_track_pools(R->track, scope_pool_cb, &v);
+    for (uint64_t a : R->defer_pages) v.push_back(Span{a, a + PAGE});
+    std::sort(v.begin(), v.end());
+    std::vector<Span> m;
+    for (const Span &x : v)
+        if (!m.empty() && x.first <= m.back().second) m.back().second = std::max(m.back().second, x.second);
+        else m.push_back(x);
+    // the parts of m not in the old scope
+    size_t k = 0;
+    for (const Span &x : m) {
+        uint64_t a = x.first;
+        while (a < x.second) {
+            while (k < R->scope.size() && R->scope[k].second <= a) k++;
+            if (k == R->scope.size() || R->scope[k].first >= x.second) {
+                R->scope_new.push_back(Span{a, x.second});
+                break;
+            }
+            if (R->scope[k].first > a) R->scope_new.push_back(Span{a, R->scope[k].first});
+            a = R->scope[k].second;
+        }
+    }
+    R->scope.swap(m);
+    R->scope_gen = g, R->scope_built = 1, R->scope_stale = 0;
+    uint64_t bytes = 0;
+    for (const Span &x : R->scope) bytes += x.second - x.first;
+    R->st.scope_bytes = bytes;
+}
+
+// One committed run's pieces of [a, e) that the scope holds (all of it with CG_CAP_SCOPE_ALL): fn(lo, hi).
+template <class F>
+void in_scope(uint64_t a, uint64_t e, F fn) {
+    if (!R->scope_read) return fn(a, e);
+    auto it = std::upper_bound(R->scope.begin(), R->scope.end(), Span{a, UINT64_MAX});
+    if (it != R->scope.begin()) --it;
+    for (; it != R->scope.end() && it->first < e; ++it) {
+        uint64_t lo = std::max(a, it->first), hi = std::min(e, it->second);
+        if (lo < hi) fn(lo, hi);
+    }
+}
+
+// Brings the capture's memory up to date. full: every committed page (of the scope); otherwise the dirty table where it
+// is armed. Returns the pages recorded.
 uint64_t mem_sync(int full) {
     uint64_t t = plat_now_ns(), n = 0;
     walk_regions();
+    if (R->scope_read) scope_build();
     int peek = R->cfg.mem_mode == CG_CAP_MEM_OWN ? 0 : PLAT_WIN_PEEK;
     if (R->pagebuf.empty()) R->pagebuf.resize(CHUNK_PAGES);
+    if (!full)   // spans that joined the scope: whole (committed pages only: pages_all reads nothing else)
+        for (const Span &x : R->scope_new)
+            for (const Run &r : R->runs)
+                if (r.state == PLAT_WIN_COMMITTED && (r.prot & PLAT_WIN_R) && r.addr < x.second && x.first < r.end)
+                    n += pages_all(std::max(r.addr, x.first), std::min(r.end, x.second));
+    R->scope_new.clear();
     for (const Run &r : R->runs) {
         if (r.state != PLAT_WIN_COMMITTED || !(r.prot & PLAT_WIN_R)) continue;
-        for (uint64_t a = r.addr; a < r.end; a = (a / (CHUNK_PAGES * PAGE) + 1) * CHUNK_PAGES * PAGE) {
-            uint64_t e = (a / (CHUNK_PAGES * PAGE) + 1) * CHUNK_PAGES * PAGE;
-            if (e > r.end) e = r.end;
-            uint64_t got = UINT64_MAX;
-            if (!full && R->cfg.mem_mode != CG_CAP_MEM_HASH)
-                got = cap_m->written ? cap_m->written(a, e - a, R->pagebuf.data(), CHUNK_PAGES, peek) : UINT64_MAX;
-            if (got == UINT64_MAX) {
-                n += pages_all(a, e);
-            } else {
-                for (uint64_t k = 0; k < got && k < CHUNK_PAGES; k++) n += page_now(R->pagebuf[k], 0);
+        in_scope(r.addr, r.end, [&](uint64_t lo, uint64_t hi) {
+            for (uint64_t a = lo; a < hi; a = (a / (CHUNK_PAGES * PAGE) + 1) * CHUNK_PAGES * PAGE) {
+                uint64_t e = (a / (CHUNK_PAGES * PAGE) + 1) * CHUNK_PAGES * PAGE;
+                if (e > hi) e = hi;
+                uint64_t got = UINT64_MAX;
+                if (!full && R->cfg.mem_mode != CG_CAP_MEM_HASH)
+                    got = cap_m->written ? cap_m->written(a, e - a, R->pagebuf.data(), CHUNK_PAGES, peek) : UINT64_MAX;
+                if (got == UINT64_MAX) {
+                    n += pages_all(a, e);
+                } else {
+                    for (uint64_t k = 0; k < got && k < CHUNK_PAGES; k++) n += page_now(R->pagebuf[k], 0);
+                }
             }
-        }
+        });
     }
     flush_mem();
     R->st.syncs++;
@@ -390,10 +570,10 @@ uint64_t mem_sync(int full) {
 void put_meta() {
     char m[2048];
     int n = snprintf(m, sizeof m,
-                     "format=%u\nlibrary=cradlegfx %u.%u\nwin_base=%#llx\nwin_size=%#llx\nhost_page=%llu\n"
-                     "mem_mode=%d\nframes=%u\nsync_all=%d\njournal_cmd=%d\ncall_style=%d\n",
+                     "format=%u\nlibrary=cradlegfx %u.%u\nwin_base=%#llx\nwin_size=%#llx\nwin_span=%#llx\nhost_page=%llu\n"
+                     "mem_mode=%d\nmem_scope=%d\nframes=%u\nsync_all=%d\njournal_cmd=%d\ncall_style=%d\n",
                      CG_CAP_FORMAT_VERSION, (unsigned)(cg_version() >> 16), (unsigned)(cg_version() & 0xffff), (unsigned long long)cap_m_base(),
-                     (unsigned long long)cap_m_size(), (unsigned long long)plat_win_host_page(), R->cfg.mem_mode,
+                     (unsigned long long)cap_m_size(), (unsigned long long)plat_win_span(), (unsigned long long)plat_win_host_page(), R->cfg.mem_mode, R->cfg.mem_scope,
                      R->frames_req, R->cfg.sync_all, !R->cfg.no_journal_cmd, R->host.call_style);
     if (R->host.info) snprintf(m + n, sizeof m - (size_t)n, "%s", R->host.info);
     put_text(CAP_R_META, m);
@@ -408,6 +588,8 @@ void journal_track_cb(void *u, const CapJEntry *e) {
     (void)u;
     const CapSig *s = cap_sig(e->sig);
     if (s) cap_track_call(R->track, s, &e->regs, e->in.data(), (int)e->in.size());
+    if (s) scope_note_call(s, &e->regs);
+    if (s) note_unsized(e->sig, s, &e->regs);
 }
 
 void journal_emit_cb(void *u, const CapJEntry *e) {
@@ -429,22 +611,28 @@ int begin_capture() {
     }
     R->t0 = plat_now_ns();
     R->frames_done = 0;
+    if (!R->cfg.fast_start) cap_w_strong(R->w, 1);   // the start (memory, journal, GPU state): CAP_CODEC_LZH
     R->sig_emitted.assign(cap_sig_count() + 256u, 0);
     R->tid_emitted.assign(256, 0);
     R->blobs.clear();
     R->nblobs = 0;
+    R->delta_on = 0, R->prev.clear(), R->prev_mem.clear(), R->dbatch_n = 0;
     R->runs.clear();
     R->walked = 0;
     for (CapHash *&h : R->hashes) free(h), h = nullptr;
     R->hashes.assign((cap_m_size() / PAGE + CHUNK_PAGES - 1) / CHUNK_PAGES, nullptr);
     if (R->track) cap_track_free(R->track);
     R->track = cap_track_new();
+    R->scope_read = R->cfg.mem_scope == CG_CAP_SCOPE_READ;
+    R->scope_built = R->scope_stale = 0;
+    R->scope.clear(), R->scope_new.clear(), R->defer_pages.clear();
+    R->unsized_by_sig.clear();
     {   // flush_gpu ran just before: its counts belong to this capture
         uint64_t gb = R->st.gpu_bytes, gr = R->st.gpu_resources, grb = R->st.gpu_res_bytes;
         memset(&R->st, 0, sizeof R->st);
         R->st.gpu_bytes = gb, R->st.gpu_resources = gr, R->st.gpu_res_bytes = grb;
     }
-    if (R->cfg.arm_watch && !R->host.mem) plat_win_watch(plat_win_base(), plat_win_size(), PLAT_WIN_SRC_DEFAULT);
+    if (R->cfg.arm_watch && !R->host.mem) plat_win_watch(plat_win_base(), plat_win_limit() - plat_win_base(), PLAT_WIN_SRC_DEFAULT);
     put_meta();
     for (uint32_t i = 1; i < cap_obj_type_count(); i++) {
         const CapObjType *t = cap_obj_type(i);
@@ -478,6 +666,9 @@ int begin_capture() {
         }
     }
     if (!R->w) return 0;
+    flush_mem();
+    cap_w_strong(R->w, 0);   // the frames: LZ4, fast
+    R->delta_on = 1;   // from here on (after JOURNAL end and the GPU state) pages may go as deltas
     R->mode = M_CAPTURING;
     R->last = CG_CAP_REC_CAPTURING;
     return 1;
@@ -486,15 +677,24 @@ int begin_capture() {
 void end_capture() {
     if (!R->w) return;
     flush_mem();
-    char s[512];
+    char s[1024];
     snprintf(s, sizeof s,
              "calls=%llu\nframes=%llu\npages=%llu\npages_dedup=%llu\npages_zero=%llu\npages_missed=%llu\nsyncs=%llu\n"
-             "sync_ms=%.1f\njournal_live=%llu\nunknown_procs=%llu\n",
+             "pages_delta=%llu\nsync_ms=%.1f\njournal_live=%llu\nunknown_procs=%llu\nscope_bytes=%llu\nunsized_ptr_calls=%llu\n"
+             "gpu_wrote_pages=%llu\ngpu_wrote_raced=%llu\n",
              (unsigned long long)R->st.calls, (unsigned long long)R->frames_done, (unsigned long long)R->st.pages,
              (unsigned long long)R->st.pages_dedup, (unsigned long long)R->st.pages_zero,
-             (unsigned long long)R->st.pages_missed, (unsigned long long)R->st.syncs, R->st.sync_ns / 1e6,
-             (unsigned long long)cap_journal_live(R->journal), (unsigned long long)R->st.unknown_procs);
-    put_text(CAP_R_STATS, s);
+             (unsigned long long)R->st.pages_missed, (unsigned long long)R->st.syncs,
+             (unsigned long long)R->st.pages_delta, R->st.sync_ns / 1e6,
+             (unsigned long long)cap_journal_live(R->journal), (unsigned long long)R->st.unknown_procs,
+             (unsigned long long)R->st.scope_bytes, (unsigned long long)R->st.unsized_ptr_calls,
+             (unsigned long long)R->st.gpu_wrote_pages, (unsigned long long)R->st.gpu_wrote_raced);
+    std::string up = "unsized_ptr_procs=";
+    for (uint32_t i = 0; i < R->unsized_by_sig.size(); i++)
+        if (R->unsized_by_sig[i]) up += std::string(cap_sig(i)->p->name) + ":" + std::to_string(R->unsized_by_sig[i]) + " ";
+    up += "\n";
+    std::string all = std::string(s) + up;
+    put_text(CAP_R_STATS, all.c_str());
     R->st.records = cap_w_records(R->w);
     R->st.bytes_raw = cap_w_bytes_raw(R->w);
     R->st.frames = R->frames_done;
@@ -508,6 +708,7 @@ void end_capture() {
     if (!ok) snprintf(R->error, sizeof R->error, "cannot finish %s (disk full?)", R->path);
     for (CapHash *&h : R->hashes) free(h), h = nullptr;
     R->blobs.clear();
+    R->delta_on = 0, R->prev.clear(), R->prev_mem.clear(), R->prev_mem.shrink_to_fit();
 }
 
 // Before a capture's start (lock held): the host's flush_gpu, whose gpu_data and gpu_resource calls take the lock and
@@ -527,6 +728,22 @@ void collect_gpu() {
 void drop_gpu() {
     R->gpu_buf.clear();
     R->gpu_buf.shrink_to_fit();
+}
+
+// A pending capture's start (lock held): the gate goes up, the calls other threads are running end, then the host's
+// flush_gpu takes what only the GPU holds and begin_capture writes the start, and the gate comes down. Without the gate
+// a submission another thread made after flush_gpu waited for the GPU and before the journal was written would be in
+// neither: its work missing from the GPU snapshot, its call from the capture.
+void start_gated() {
+    __atomic_store_n(&R->gate_tid, tid_of(), __ATOMIC_SEQ_CST);
+    __atomic_store_n(&R->gate, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&R->inflight, __ATOMIC_SEQ_CST) > t_inflight) plat_cond_wait_ms(&R->gate_cond, &R->lock, 5);
+    collect_gpu();
+    if (R->mode == M_PENDING) begin_capture();
+    drop_gpu();
+    __atomic_store_n(&R->gate, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&R->gate_tid, 0, __ATOMIC_SEQ_CST);
+    plat_cond_broadcast(&R->gate_cond);
 }
 
 // After a present returned (lock held): the frame's image and boundary; the start of a pending capture.
@@ -557,9 +774,7 @@ void after_present() {
         R->frames_done++;
         if (R->w && R->frames_req && R->frames_done >= R->frames_req) end_capture();
     } else if (R->mode == M_PENDING) {
-        collect_gpu();
-        if (R->mode == M_PENDING) begin_capture();
-        drop_gpu();
+        start_gated();
     }
 }
 
@@ -593,6 +808,39 @@ void note_handles(const CapSig *s, const CgCapRegs *r, const Bufs *in) {
     }
 }
 
+void rec_call_in(const Slot *sl, const CapSig *s, void *ctx, int mode);
+
+// Calls the gate holds back and waits for: all but waits, getters and lookups (they change no state; a wait may wait
+// for work only a held-back thread would submit).
+int gated(const CapSig *s) {
+    uint8_t c = s->p->cls;
+    return c != CG_CAP_C_WAIT && c != CG_CAP_C_GET && c != CG_CAP_C_LOOKUP;
+}
+
+// Before a gated call runs: counted as running, or held while the gate is up (unless this thread raised it).
+void gate_enter() {
+    for (;;) {
+        __atomic_add_fetch(&R->inflight, 1, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&R->gate, __ATOMIC_SEQ_CST) || __atomic_load_n(&R->gate_tid, __ATOMIC_SEQ_CST) == tid_of()) break;
+        __atomic_sub_fetch(&R->inflight, 1, __ATOMIC_SEQ_CST);
+        plat_mutex_lock(&R->lock);
+        plat_cond_broadcast(&R->gate_cond);
+        while (__atomic_load_n(&R->gate, __ATOMIC_SEQ_CST)) plat_cond_wait_ms(&R->gate_cond, &R->lock, 5);
+        plat_mutex_unlock(&R->lock);
+    }
+    t_inflight++;
+}
+
+void gate_leave() {
+    t_inflight--;
+    __atomic_sub_fetch(&R->inflight, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&R->gate, __ATOMIC_SEQ_CST)) {   // the starting thread may wait for this one
+        plat_mutex_lock(&R->lock);
+        plat_cond_broadcast(&R->gate_cond);
+        plat_mutex_unlock(&R->lock);
+    }
+}
+
 void rec_call(uint32_t slot, void *ctx) {
     const Slot *sl = &R->slots[slot];
     int mode = __atomic_load_n(&R->mode, __ATOMIC_ACQUIRE);
@@ -601,6 +849,13 @@ void rec_call(uint32_t slot, void *ctx) {
         return;
     }
     const CapSig *s = cap_sig(sl->sig);
+    int gate = gated(s);
+    if (gate) gate_enter();
+    rec_call_in(sl, s, ctx, mode);
+    if (gate) gate_leave();
+}
+
+void rec_call_in(const Slot *sl, const CapSig *s, void *ctx, int mode) {
     CgCapRegs regs;
     cg_cap_regs_from_ctx(&R->host.cpu, ctx, &regs);
     int jn = journaled(s), cmd = s->p->cls == CG_CAP_C_CMD;
@@ -626,6 +881,8 @@ void rec_call(uint32_t slot, void *ctx) {
         if (R->cfg.sync_all || (s->p->flags & CG_CAP_F_SYNC)) mem_sync(0);
         put_call(sl->sig, &regs, in.in, in.n, seq, parent, tid, depth, 0);
         cap_track_call(R->track, s, &regs, in.in, in.n);
+        scope_note_call(s, &regs);
+        note_unsized(sl->sig, s, &regs);
         R->st.calls++;
         if (s->p->flags & CG_CAP_F_UNKNOWN) R->st.unknown_procs++;
     }
@@ -692,6 +949,7 @@ int cg_cap_rec_init(const CgCapRecHost *host, const CgCapRecConfig *cfg) {
     r->host = *host;
     if (cfg) r->cfg = *cfg;
     r->journal = cap_journal_new(!r->cfg.no_journal_cmd, r->cfg.cmd_keep_frames);
+    plat_cond_init(&r->gate_cond);
     r->mode = M_ARMED;
     r->last = CG_CAP_REC_ARMED;
     __atomic_store_n(&R, r, __ATOMIC_RELEASE);
@@ -739,9 +997,8 @@ int cg_cap_rec_start(const char *path, uint32_t frames, int now) {
         R->mode = M_PENDING;
         R->last = CG_CAP_REC_PENDING;
         if (now) {
-            collect_gpu();
-            ok = R->mode == M_PENDING && begin_capture();
-            drop_gpu();
+            start_gated();
+            ok = R->mode == M_CAPTURING;
         }
     }
     plat_mutex_unlock(&R->lock);
@@ -761,11 +1018,51 @@ int cg_cap_rec_stop(void) {
 int cg_cap_rec_state(void) { return R ? __atomic_load_n(&R->last, __ATOMIC_ACQUIRE) : CG_CAP_REC_OFF; }
 const char *cg_cap_rec_error(void) { return R && R->error[0] ? R->error : nullptr; }
 
-void cg_cap_rec_gpu_wrote(uint64_t addr, uint64_t n) {
-    if (!R || !n || __atomic_load_n(&R->mode, __ATOMIC_ACQUIRE) != M_CAPTURING) return;
+// A renderer's write of GPU results into guest memory (README "Memory"): begin stores what the game changed in those
+// pages so far and keeps a copy of them; wrote takes the pages as they are now as known (not stored: the replay's
+// renderer writes its own results), unless bytes outside the written range changed meanwhile (another thread of the
+// game wrote the page): then the page is stored at once, with everything. The recorder's lock is held from begin to
+// wrote, so no sync point reads a page half written.
+namespace {
+thread_local int t_wb;                    // this thread is between begin and wrote
+thread_local std::vector<uint8_t> t_wb_pre;
+}   // namespace
+
+int cg_cap_rec_gpu_write_begin(uint64_t addr, uint64_t n) {
+    if (!R || !n || t_wb || __atomic_load_n(&R->mode, __ATOMIC_ACQUIRE) != M_CAPTURING) return 0;
     plat_mutex_lock(&R->lock);
-    if (R->mode == M_CAPTURING)
-        for (uint64_t a = addr & ~(PAGE - 1); a < addr + n; a += PAGE) page_now(a, 1);
+    if (R->mode != M_CAPTURING || !R->track) {
+        plat_mutex_unlock(&R->lock);
+        return 0;
+    }
+    uint64_t lo = addr & ~(PAGE - 1), hi = (addr + n + PAGE - 1) & ~(PAGE - 1);
+    t_wb_pre.assign((size_t)(hi - lo), 0);
+    for (uint64_t a = lo; a < hi; a += PAGE) {
+        uint8_t *buf = &t_wb_pre[(size_t)(a - lo)];
+        if (cap_mem_read_masked(R->track, a, buf)) page_have(a, buf, 0);
+    }
+    flush_mem();
+    t_wb = 1;
+    return 1;
+}
+
+void cg_cap_rec_gpu_wrote(uint64_t addr, uint64_t n) {
+    if (!R || !t_wb) return;   // without begin nothing is taken as known: the pages are recorded as any others
+    t_wb = 0;
+    uint64_t lo = addr & ~(PAGE - 1), hi = (addr + n + PAGE - 1) & ~(PAGE - 1);
+    if (R->mode == M_CAPTURING && R->track && t_wb_pre.size() == hi - lo) {
+        uint8_t buf[PAGE];
+        for (uint64_t a = lo; a < hi; a += PAGE) {
+            if (!cap_mem_read_masked(R->track, a, buf)) continue;
+            const uint8_t *pre = &t_wb_pre[(size_t)(a - lo)];
+            uint64_t w0 = addr > a ? addr - a : 0, w1 = addr + n < a + PAGE ? addr + n - a : PAGE;
+            int other = memcmp(buf, pre, (size_t)w0) || memcmp(buf + w1, pre + w1, (size_t)(PAGE - w1));
+            page_have(a, buf, !other);
+            if (other) R->st.gpu_wrote_raced++;
+            else R->st.gpu_wrote_pages++;
+        }
+        flush_mem();
+    }
     plat_mutex_unlock(&R->lock);
 }
 

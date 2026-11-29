@@ -4,6 +4,7 @@
 // `game --replay FILE`; t_cap_roundtrip runs both with the mock renderer.
 #include <stdlib.h>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -23,11 +24,23 @@ int usage() {
 struct Counts {
     uint64_t by_type[CAP_R_COUNT] = {0}, bytes[CAP_R_COUNT] = {0};
     uint64_t pages = 0, calls = 0, journal = 0, raw = 0, frames = 0, images = 0;
+    // stored (compressed) bytes, shared out among the records of each chunk by their raw sizes: [0] the capture's
+    // start (memory snapshot, journal, GPU state, up to frame 0's first call), [1] the frames
+    double stored[2][CAP_R_COUNT] = {{0}};
+    double journal_stored = 0;
+    std::vector<uint64_t> journal_by_proc;
 };
+
+// The stored length of the chunk at off (its header), 0 when unreadable.
+uint64_t chunk_stored(PlatFile *f, uint64_t off) {
+    CapChunkHdr h;
+    if (!f || plat_file_pread(f, &h, sizeof h, off) != (int64_t)sizeof h || h.magic != CAP_CHUNK_MAGIC) return 0;
+    return sizeof h + h.stored_len;
+}
 
 const char *rec_name(uint16_t t) {
     static const char *const n[] = {"?", "meta", "proc", "thread", "objtype", "region", "pages", "refs", "zero", "live",
-                                    "call", "ret", "frame", "image", "gpumem", "note", "stats", "journal", "end", "gpures"};
+                                    "call", "ret", "frame", "image", "gpumem", "note", "stats", "journal", "end", "gpures", "pdelta"};
     return t < sizeof n / sizeof n[0] ? n[t] : "?";
 }
 
@@ -41,8 +54,32 @@ int scan(const char *path, int salvage, Counts *c, FILE *text, uint64_t max_call
     std::vector<std::string> names;
     CapRec rec;
     int got;
+    PlatFile *raw_file = plat_file_open(path);
+    // the records of the chunk being read: type, raw bytes, section, journal call (shared out when the chunk ends)
+    struct Part { uint16_t type; uint32_t len; int section, journal; };
+    std::vector<Part> parts;
+    uint64_t cur_chunk = UINT64_MAX;
+    int section = 0, journal_open = 0;
+    auto share = [&]() {
+        if (parts.empty()) return;
+        double total = 0;
+        for (const Part &p : parts) total += p.len + 8.0;
+        double stored = (double)chunk_stored(raw_file, cur_chunk);
+        for (const Part &p : parts) {
+            double k = stored * (p.len + 8.0) / total;
+            c->stored[p.section][p.type] += k;
+            if (p.journal) c->journal_stored += k;
+        }
+        parts.clear();
+    };
     while ((got = cap_r_next(r, &rec)) > 0) {
-        if (rec.type < CAP_R_COUNT) c->by_type[rec.type]++, c->bytes[rec.type] += rec.len;
+        if (rec.chunk_off != cur_chunk) share(), cur_chunk = rec.chunk_off;
+        if (rec.type == CAP_R_JOURNAL) journal_open = rec.len >= 5 && !memcmp(rec.p, "begin", 5);
+        if (rec.type == CAP_R_CALL && !journal_open && rec.len >= sizeof(CapRCall)) section = 1;
+        if (rec.type < CAP_R_COUNT) {
+            parts.push_back(Part{rec.type, rec.len, section, journal_open && (rec.type == CAP_R_CALL || rec.type == CAP_R_RET)});
+            c->by_type[rec.type]++, c->bytes[rec.type] += rec.len;
+        }
         if (rec.type == CAP_R_META && text) fprintf(text, "%.*s", (int)rec.len, (const char *)rec.p);
         if (rec.type == CAP_R_STATS && text) fprintf(text, "recorder:\n%.*s", (int)rec.len, (const char *)rec.p);
         if (rec.type == CAP_R_PROC && rec.len > sizeof(CapRProc)) {
@@ -53,7 +90,7 @@ int scan(const char *path, int salvage, Counts *c, FILE *text, uint64_t max_call
                 names[p.id].assign((const char *)rec.p + sizeof p, strnlen((const char *)rec.p + sizeof p, rec.len - sizeof p));
             }
         }
-        if (rec.type == CAP_R_PAGES && rec.len >= sizeof(CapRPages)) {
+        if ((rec.type == CAP_R_PAGES || rec.type == CAP_R_PDELTA) && rec.len >= sizeof(CapRPages)) {
             CapRPages p;
             memcpy(&p, rec.p, sizeof p);
             c->pages += p.npages;
@@ -64,7 +101,13 @@ int scan(const char *path, int salvage, Counts *c, FILE *text, uint64_t max_call
             CapRCall k;
             memcpy(&k, rec.p, sizeof k);
             c->calls++;
-            if (k.flags & CAP_CALL_JOURNAL) c->journal++;
+            if (k.flags & CAP_CALL_JOURNAL) {
+                c->journal++;
+                if (k.proc < (1u << 20)) {
+                    if (k.proc >= c->journal_by_proc.size()) c->journal_by_proc.resize(k.proc + 1);
+                    c->journal_by_proc[k.proc]++;
+                }
+            }
             if (k.flags & CAP_CALL_RAW) c->raw++;
             if (max_calls && c->calls <= max_calls && text) {
                 printf("%8llu t%-2u %*s%s%s(", (unsigned long long)k.seq, k.tid, k.depth * 2, "",
@@ -84,8 +127,20 @@ int scan(const char *path, int salvage, Counts *c, FILE *text, uint64_t max_call
             }
         }
     }
+    share();
+    if (raw_file) plat_file_close(raw_file);
     int bad = got < 0;
     if (bad) fprintf(stderr, "cap: %s: %s\n", path, cap_r_error(r));
+    if (text && !max_calls && c->journal) {   // info: the procs the journal holds most of
+        std::vector<std::pair<uint64_t, uint32_t>> top;
+        for (uint32_t i = 0; i < c->journal_by_proc.size(); i++)
+            if (c->journal_by_proc[i]) top.push_back({c->journal_by_proc[i], i});
+        std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+        fprintf(text, "journal calls by proc (most first):\n");
+        for (size_t i = 0; i < top.size() && i < 12; i++)
+            fprintf(text, "  %10llu %s\n", (unsigned long long)top[i].first,
+                    top[i].second < names.size() ? names[top[i].second].c_str() : "?");
+    }
     if (text)
         fprintf(text, "complete: %s, frames in the index: %llu\n", cap_r_complete(r) ? "yes" : "no",
                 (unsigned long long)cap_r_frames(r));
@@ -105,10 +160,16 @@ int cg_cap_tool_main(int argc, char **argv) {
                (unsigned long long)c.frames, (unsigned long long)c.calls, (unsigned long long)c.journal,
                (unsigned long long)c.raw, (unsigned long long)c.images, (unsigned long long)c.pages,
                c.pages * 4096.0 / (1 << 20));
+        printf("  %-8s %10s %12s %12s %12s\n", "record", "records", "raw bytes", "stored start", "stored frames");
+        double tot[2] = {0, 0};
         for (int t = 1; t < CAP_R_COUNT; t++)
-            if (c.by_type[t])
-                printf("  %-8s %10llu records %12llu bytes\n", rec_name((uint16_t)t), (unsigned long long)c.by_type[t],
-                       (unsigned long long)c.bytes[t]);
+            if (c.by_type[t]) {
+                printf("  %-8s %10llu %12llu %12.0f %12.0f\n", rec_name((uint16_t)t), (unsigned long long)c.by_type[t],
+                       (unsigned long long)c.bytes[t], c.stored[0][t], c.stored[1][t]);
+                tot[0] += c.stored[0][t], tot[1] += c.stored[1][t];
+            }
+        printf("stored: start %.1f MiB (journal calls %.1f MiB), frames %.1f MiB (%.1f MiB a frame)\n", tot[0] / 1048576.0,
+               c.journal_stored / 1048576.0, tot[1] / 1048576.0, c.frames ? tot[1] / 1048576.0 / (double)c.frames : 0.0);
         return bad;
     }
     if (!strcmp(cmd, "verify")) {

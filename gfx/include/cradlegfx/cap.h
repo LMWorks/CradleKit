@@ -106,8 +106,16 @@ typedef struct CgCapRecHost {
 //   OWN: the dirty table read and cleared: only when the renderer does not consume it.
 //   HASH: every committed page hashed at every sync point (always complete, slow on large heaps).
 enum { CG_CAP_MEM_DIRTY = 0, CG_CAP_MEM_OWN = 1, CG_CAP_MEM_HASH = 2 };
+// Which guest memory the capture holds (README "Memory"):
+//   ALL: every committed page (the default).
+//   READ: only what a replay's renderer can read after the call that names it: the storage of the memory pools alive
+//     and the arrays deferred binds point to. What a call reads at the call is recorded with it (its inputs, the
+//     shader control sections its stages point to). Exact for a renderer that reads guest memory nowhere else: a call
+//     with an unsized pointer argument the table cannot follow is counted (CgCapRecStats.unsized_ptr_calls).
+enum { CG_CAP_SCOPE_ALL = 0, CG_CAP_SCOPE_READ = 1 };
 typedef struct CgCapRecConfig {
     int mem_mode;               // CG_CAP_MEM_*
+    int mem_scope;              // CG_CAP_SCOPE_*
     int verify;                 // with DIRTY/OWN: hash everything at each present too, and count pages the table missed
     int arm_watch;              // plat_win_watch(window, DEFAULT) at the start, so that the table covers everything
     int sync_all;               // bring memory up to date before every call, not only before the sync procs
@@ -115,6 +123,7 @@ typedef struct CgCapRecConfig {
     uint32_t cmd_keep_frames;   // recordings submitted in the last N frames stay in the journal (0: 4)
     uint32_t chunk_kb;          // uncompressed bytes per chunk (0: 4096)
     int no_compress;            // store chunks uncompressed (measurement)
+    int fast_start;             // the capture's start with LZ4 too (default: the strong codec, on several threads)
 } CgCapRecConfig;
 
 enum { CG_CAP_REC_OFF, CG_CAP_REC_ARMED, CG_CAP_REC_PENDING, CG_CAP_REC_CAPTURING, CG_CAP_REC_DONE, CG_CAP_REC_FAILED };
@@ -131,8 +140,13 @@ int cg_cap_rec_start(const char *path, uint32_t frames, int now);
 int cg_cap_rec_stop(void);            // ends the capture now (index and footer written); 1 when one was running
 int cg_cap_rec_state(void);           // CG_CAP_REC_*
 const char *cg_cap_rec_error(void);   // why the last capture failed (static), or NULL
-// The renderer wrote [addr, addr + n) of guest memory from GPU results: not a change the game made, so the recorder
-// takes those bytes as known instead of recording them (the replay's renderer writes them itself).
+// Around a write of GPU results into guest memory by the renderer (a write-back of a render target to its storage):
+// not a change the game made, so the recorder takes those bytes as known instead of recording them (the replay's
+// renderer has its own results). begin, on the writing thread, before the write: the pages' earlier changes are
+// recorded and the recorder's lock is held; returns 1 when wrote must follow (0: no capture is running). wrote, after
+// the write, with the same range, lets the lock go. A page another thread changed outside the range meanwhile is
+// recorded whole. wrote without begin does nothing.
+int cg_cap_rec_gpu_write_begin(uint64_t addr, uint64_t n);
 void cg_cap_rec_gpu_wrote(uint64_t addr, uint64_t n);
 // From flush_gpu: n bytes at offset of the pool object at pool, as only the GPU holds them.
 void cg_cap_rec_gpu_data(uint64_t pool, uint64_t offset, const void *data, uint64_t n);
@@ -148,8 +162,12 @@ void cg_cap_rec_gpu_resource(const void *key, uint32_t key_len, uint64_t offset,
 typedef struct CgCapRecStats {
     uint64_t calls, frames, records, bytes_raw, bytes_file;
     uint64_t pages, pages_dedup, pages_zero, pages_missed, syncs, sync_ns, hash_bytes;
+    uint64_t pages_delta;       // pages stored as their change from the file's last version of them (PDELTA)
     uint64_t journal_entries, journal_live, unknown_procs;
     uint64_t gpu_bytes, gpu_resources, gpu_res_bytes;   // flush_gpu: pool bytes, resources and their bytes stored
+    uint64_t gpu_wrote_pages, gpu_wrote_raced;          // pages a renderer's write-back left known, or stored (raced)
+    uint64_t scope_bytes;       // CG_CAP_SCOPE_READ: bytes of guest memory followed at the last sync
+    uint64_t unsized_ptr_calls; // captured calls with a pointer argument of unknown size (not followed by READ)
 } CgCapRecStats;
 void cg_cap_rec_stats(CgCapRecStats *s);
 
@@ -234,6 +252,7 @@ typedef struct CgCapReplayStats {
     uint64_t gpuaddr_moved, wait_capped, mem_bytes, records, late_rets;
     uint64_t gpu_bytes;                     // GPU-only pool bytes given to pool_write
     uint64_t res_restored, res_failed, res_bytes;   // resources given to resource_write: restored, refused, bytes
+    uint64_t journal_ctl;                   // journal recordings given control memory of the replay's own
 } CgCapReplayStats;
 void cg_cap_replay_stats(CgCapReplay *r, CgCapReplayStats *s);
 void cg_cap_replay_close(CgCapReplay *r);

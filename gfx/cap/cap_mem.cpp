@@ -17,7 +17,8 @@ void zero_range(void *u, uint64_t lo, uint64_t hi) {
 
 // ---- the guest window's memory (the default)
 namespace {
-uint64_t win_base_size(int which) { return which ? plat_win_size() : plat_win_base(); }
+// The usable window [base, limit): the guest memory a capture holds and a replay needs at the same addresses
+uint64_t win_base_size(int which) { return which ? plat_win_limit() - plat_win_base() : plat_win_base(); }
 int win_state(uint64_t addr, int *prot, uint64_t *end) { return plat_win_state(addr, prot, end); }
 int win_read(void *dst, uint64_t addr, size_t n) { return plat_win_read(dst, addr, n); }
 uint64_t win_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int flags) {

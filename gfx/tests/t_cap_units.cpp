@@ -4,6 +4,8 @@
 // the object tracker and the journal's bounds over long runs.
 #include <vector>
 
+#include <algorithm>
+
 #include "cap/cap_journal.h"
 #include "t_cap_mock.h"
 
@@ -93,6 +95,21 @@ void test_codec() {
                 d[rnd() % zn] ^= (uint8_t)(1u << (rnd() % 8));
                 std::vector<uint8_t> o(n + 64, 0xee);
                 int64_t got = cap_lz_decompress(d.data(), d.size(), o.data(), n);
+                T_CHECK(got >= -1 && got <= (int64_t)n);
+                for (size_t i = n; i < o.size(); i++) T_CHECK(o[i] == 0xee);
+            }
+            // The strong codec: the same bytes back; damaged input refused or kept within the bounds.
+            std::vector<uint8_t> h;
+            cap_lzh_compress(src.data(), n, &h);
+            std::vector<uint8_t> hb(n + 1);
+            T_EQ_U64(cap_lzh_decompress(h.data(), h.size(), hb.data(), n), n);
+            T_CHECK(std::equal(src.begin(), src.end(), hb.begin()));
+            if (kind == 2 && n >= 65536) T_CHECK(h.size() < cap_lz_compress(src.data(), n, z.data(), z.size()));
+            for (int k = 0; k < 20 && !h.empty(); k++) {
+                std::vector<uint8_t> d = h;
+                d[rnd() % d.size()] ^= (uint8_t)(1u << (rnd() % 8));
+                std::vector<uint8_t> o(n + 64, 0xee);
+                int64_t got = cap_lzh_decompress(d.data(), d.size(), o.data(), n);
                 T_CHECK(got >= -1 && got <= (int64_t)n);
                 for (size_t i = n; i < o.size(); i++) T_CHECK(o[i] == 0xee);
             }
@@ -278,6 +295,35 @@ void test_journal() {
     T_CHECK(cap_journal_live(j) < 200);
     printf("journal: %llu calls made, %llu kept (textures 10, draws %llu)\n", (unsigned long long)cap_journal_total(j),
            (unsigned long long)cap_journal_live(j), (unsigned long long)draws);
+    // A state object set again for every draw without SetDefaults: one entry per distinct call is kept, and the kept
+    // calls, run in their order, leave every field as all the calls did.
+    uint32_t mask = cap_sig_find("nvnChannelMaskStateSetChannelMask"), mdef = cap_sig_find("nvnChannelMaskStateSetDefaults");
+    const uint64_t S = base + 0x400000;
+    call(mdef, S);
+    uint64_t live_before = cap_journal_live(j), want[8][4] = {{0}};
+    for (uint64_t i = 0; i < 100000; i++) {
+        uint64_t idx = (i * 7) % 8, v = (i / 3) % 3;   // 8 targets, values cycling through 3 patterns
+        CgCapRegs r;
+        memset(&r, 0, sizeof r);
+        r.x[0] = S, r.x[1] = idx, r.x[2] = v & 1, r.x[3] = v >> 1, r.x[4] = 1, r.x[5] = (i & 7) == 0;
+        for (int k = 6; k < 8; k++) r.x[k] = i * 0x9e37;   // registers the proc does not take: no part of the call
+        CapJEntry *e = cap_journal_call(j, mask, &r, nullptr, 0, ++seq, 1, 0, 0);
+        cap_journal_ret(j, e, mask, &r, 0);
+        for (int k = 0; k < 4; k++) want[idx][k] = r.x[2 + k];
+    }
+    T_EQ_U64(entries_of(j, mask), 8 * 3);   // per target its 3 value patterns (the last component follows the target)
+    struct Fold {
+        uint32_t sig;
+        uint64_t got[8][4];
+    } fold = {mask, {{0}}};
+    cap_journal_each(j, [](void *u, const CapJEntry *e) {
+        Fold *f = (Fold *)u;
+        if (e->sig == f->sig)
+            for (int k = 0; k < 4; k++) f->got[e->regs.x[1]][k] = e->regs.x[2 + k];
+    }, &fold);
+    T_CHECK(!memcmp(fold.got, want, sizeof want));
+    printf("journal: a state object set 100000 times keeps %llu entries\n",
+           (unsigned long long)(cap_journal_live(j) - live_before));
     cap_journal_free(j);
 }
 

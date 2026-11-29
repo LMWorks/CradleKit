@@ -13,9 +13,10 @@ writes their output byte for byte (see "Equivalence check").
 
 | Path | What it is |
 |---|---|
-| `cradlelift/` | The lifter: `gen.py` (discovery, chunking, emission), `lifter.py` and `simd_c.py` (instructions to C), `flags.py` and `regs.py` (local NZCV and registers), `jumptables.py`, `patches.py` (patch tables), `layout.py` (module bases), `module.py`, `nso.py`, `exefs.py` and `nup.py` (input), `options.py` (emit options), `profile.py` (a game's profile), `lz4block.py`, `hostmem.py`, `__main__.py` (command line) |
+| `cradlelift/` | The lifter: `gen.py` (discovery, chunking, emission), `lifter.py` and `simd_c.py` (instructions to C), `flags.py` and `regs.py` (local NZCV and registers), `jumptables.py`, `patches.py` (patch tables), `engines.py` (engine rules for `match` rows), `layout.py` (module bases), `module.py`, `nso.py`, `exefs.py` and `nup.py` (input), `options.py` (emit options), `profile.py` (a game's profile), `lz4block.py`, `hostmem.py`, `__main__.py` (command line) |
 | `rt/` | The guest model: `cpu.h` (Cpu, flags, memory, exclusives, atomics), `simd.h` and `simd_fp.h` (the FP/SIMD lowering's helpers), `fp_x86.h`, `fp_arm.h`, `excl.c` (the exclusive monitor's shared state), `dispatch.c`, `dispatch.h` (the indirect-branch table) and `dispatch_runtime.h` (what dispatch needs from a runtime) |
 | `tests/` | Game-free tests (below); `tests/run.py` runs them all |
+| `engines/` | Engine rules for `match` rows (`unity2018.toml`) |
 | `tools/` | `equiv.py` (compares two outputs), `spin_waits.py` (spin-loop rows for a table), `lift_coverage.py` (what a game has that the lifter cannot lift), `peek_words.py`, `self_loops.py` (host branches to themselves beyond the guest's own: loads clang hoisted out of a wait; `--baseline` makes it a check) |
 | `profiles/` | Game profiles and their patch tables: local only, ignored by git (`*.example.toml` are tracked templates) |
 
@@ -28,6 +29,8 @@ is zstd-compressed (DKB's) needs Python 3.14's `compression.zstd` (or extract it
 python3 -m cradlelift gen --exefs <dir|game.nup> --out <dir> --profile profiles/<game>.toml [--jobs N]
 python3 -m cradlelift layout --exefs <dir|game.nup> [--profile ...]     # the module bases
 python3 -m cradlelift options                                          # every option and its default
+python3 -m cradlelift check --profile <file> [--exefs ...]             # a game's profile and table (below)
+python3 -m cradlelift fingerprint --exefs <x> --module main <off> ...  # engine-rule blocks for these functions
 ```
 
 `gen` writes `layout.h`, `layout.json`, `patches.h` and per module `<mod>_NNNN.c`, `<mod>_table.c` and `manifest.json`
@@ -53,8 +56,27 @@ lifting.
 
 Table rows (`cradlelift/patches.py`, which documents the format): `set`, `site` (replacement words behind a run-time
 switch), `span` (Orbitals: words skipped whole behind a switch), `guard` (DKB: a run-time pointer check that branches
-away), `spin` (spin-wait back-edges through `rt_spin_gate`). Code mods (Orbitals' `mods/*/mod.json` and `--image`)
+away), `spin` (spin-wait back-edges through `rt_spin_gate`), `match` (an engine rule's sites, found by function
+fingerprint when the module is lifted: below). Code mods (Orbitals' `mods/*/mod.json` and `--image`)
 need `code_mods = true`.
+
+### Engine rules (`match` rows)
+
+A fix of middleware code (CradleKit `hos/engines/README.md`) is written once, as a rule in `engines/<engine>.toml`
+(`cradlelift/engines.py` documents the format): the engine version strings it applies to, its functions by size and
+fingerprint (SHA-256 of the instruction words with what moves between builds masked: out-of-function branch targets,
+ADRP pages and their low parts, ADR and literal targets outside the function), and per function the cuts (offset,
+original word, replacement words, why). A game's table says `match <set> <module> <engine>:<rule> [require]`; `gen`
+and `check --exefs` locate the rule among the discovered function starts and add its cuts as `site` rows of the set:
+every function found exactly once with every original word in place, or the rule does not apply (a line in the log;
+`require` makes it an error), and found in part stops the lift. `patches.h` and the module's manifest list where each
+rule's sites landed. `python3 -m cradlelift fingerprint --exefs <x> --module main <offset> ...` prints the function
+blocks (size, fingerprint, the cut words) for the functions holding the given offsets, the start of a new rule or a
+new build's fingerprint.
+
+| Rule | Functions | Checked on |
+|---|---|---|
+| `unity2018:threaded_stream_buffer` | ThreadedStreamBuffer's four handshake functions: eight `ldr` after a store-release become `ldar` (nxnative's rule) | Raging Loop 1.0.0 (Unity 2018.3.10f1): the same eight sites as its former offset rows |
 
 ## Layout parameters
 
@@ -156,7 +178,7 @@ about 2) and prints one line per run. On an Apple silicon Mac the x86-64 runs ex
 | `tests/flags_check.py` | The local-flag helpers against the packed ones, FCMP against ARM's rules with FZ |
 | `tests/excl_mt.py` | The exclusive monitor under threads: ABA, contention |
 | `tests/c/dispatch_check.py` | `rt/dispatch.c`: lookups, host functions, the hostfn window, setjmp resume, fatal paths, preemption |
-| `tests/unit/` | Discovery and jump tables on hand-assembled samples, the generator end to end (every table row kind, both option sets, the C compiled for arm64 and x86-64), options, profiles, layouts, LZ4; `runner.py` runs lifted samples natively (`test_loop_poll.py`: the registers at a poll are exact; `test_dirty_marks.py`: the pages marked per variant) |
+| `tests/unit/` | Discovery and jump tables on hand-assembled samples, the generator end to end (every table row kind, both option sets, the C compiled for arm64 and x86-64), options, profiles, layouts, LZ4; `test_match.py`: engine rules; `runner.py` runs lifted samples natively (`test_loop_poll.py`: the registers at a poll are exact; `test_dirty_marks.py`: the pages marked per variant) |
 
 Every test takes `--host x86_64` (cross-compiled; Rosetta on a Mac) and `--define` for the guest-model macros; the
 differential tests take `--option NAME=VALUE` for lifter options (`mem_base`: the harness maps guest memory at the

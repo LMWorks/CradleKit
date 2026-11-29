@@ -14,6 +14,11 @@ Lifted code cannot be byte-patched when the game runs, so a patch is applied whe
 
   spin <module> <head> <back-edge> [<back-edge> ...]
 
+  match <set> <module> <engine>:<rule> [require]
+                                            the sites of an engine rule (cradlelift/engines.py, lift/engines/<engine>.toml),
+                                            found by function fingerprint when the module is lifted, become `site` rows
+                                            of <set>; `require` stops the lift when the rule does not apply
+
   guard <set> <module> <address> <target> <kind> x<n> <original> [st32 x<b> <offset> <value>]
                                             before the instruction at <address> (whose word <original> is checked),
                                             when the set is on and the runtime's check rt_guard_<kind>(x<n>) fails,
@@ -54,6 +59,14 @@ and the direct branches back to it (module offsets). Each back-edge (checked: a 
 <head>) is lifted as `rt_spin_gate(c, <head>); goto <head>`, which keeps every register and only adds time
 (the runtime's kern_spin_gate).
 
+A `match` line (CradleKit hos/engines/README.md) fixes engine code the same way in every game that ships it: the rule
+names the engine's functions by size and fingerprint (the instruction words with the build-dependent immediates masked)
+and, per function, the cuts (offset in the function, original word, replacement words). gen.py and `check --exefs`
+resolve it after discovery (resolve_matches): every function of the rule found exactly once among the module's
+function starts, with every original word in place, or none of them (the rule then does not apply: a plain line, as
+most games ship another engine; `require` makes that an error); found in part stops the lift. The resolved sites are
+listed in patches.h and the manifest.
+
 Code mods (options.code_mods, Orbitals): load_mods merges each <mod>/mod.json "patches" (spans and sites, the same
 rows as JSON), load_image the enabled mods' bytes, which the generator lifts in place.
 """
@@ -91,6 +104,8 @@ class Table:
         self.guards = guards or {}   # {module: {offset: (set index, target offset, kind, register, original, action)}}
         self.sources = {}          # {(module, offset): mod name or "table"}: who patched the site
         self.image = []            # [(module, offset, bytes)]: enabled code mods' bytes, lifted in place (load_image)
+        self.matches = []          # [(set index, module, rule spec, required, where)]: `match` rows (resolve_matches)
+        self.resolved = []         # [(rule spec, module, offset, original, [replacement words], why)]
 
     def guards_for(self, name, base):
         """{absolute address: (set index, absolute target, kind, register, action)}; action is None or
@@ -117,7 +132,8 @@ class Table:
 
 def load(path, mods):
     """Table from a patch file; mods is layout() output [(name, base, size)]."""
-    sets, index, sites, spins, spans, guards, sources = [], {}, {}, {}, {}, {}, {}
+    from . import engines
+    sets, index, sites, spins, spans, guards, sources, matches = [], {}, {}, {}, {}, {}, {}, []
     bases = {n: (b, s) for n, b, s in mods}
     for no, raw in enumerate(Path(path).read_text().splitlines(), 1):
         f = raw.split('#', 1)[0].split()
@@ -199,6 +215,20 @@ def load(path, mods):
             if off in mod:
                 raise PatchError(f'{where}: {f[2]}+{off:#x} guarded twice')
             mod[off] = (index[f[1]], target, f[5], reg, orig, act)
+        elif f[0] == 'match' and len(f) in (4, 5):
+            if f[1] not in index:
+                raise PatchError(f'{where}: unknown set {f[1]}')
+            if f[2] not in bases:
+                raise PatchError(f'{where}: module {f[2]} not in the layout')
+            if len(f) == 5 and f[4] != 'require':
+                raise PatchError(f'{where}: {f[4]!r}: the only flag of a match row is `require`')
+            try:
+                engines.load(f[3])   # the rule must exist and parse, with or without an ExeFS
+            except engines.RuleError as e:
+                raise PatchError(f'{where}: {e}')
+            if any(m[1] == f[2] and m[2] == f[3] for m in matches):
+                raise PatchError(f'{where}: {f[3]} matched twice in {f[2]}')
+            matches.append((index[f[1]], f[2], f[3], len(f) == 5, where))
         elif f[0] == 'spin' and len(f) >= 4:
             if f[1] not in bases:
                 raise PatchError(f'{where}: module {f[1]} not in the layout')
@@ -217,7 +247,40 @@ def load(path, mods):
         raise PatchError(f'no room for the patch page after main ({page:#x})')
     table = Table(sets, sites, page, spins, spans, guards)
     table.sources = sources
+    table.matches = matches
     return table
+
+
+def resolve_matches(table, mod, name, starts):
+    """The `match` rows of module name: each rule located in mod among the function starts (absolute addresses) and
+    its cuts added as `site` rows (cradlelift/engines.py). Returns [(rule spec, number of sites or None)] (None: the
+    rule does not apply here). Run after discovery and before check()."""
+    from . import engines
+    out = []
+    for k, m, spec, required, where in table.matches:
+        if m != name:
+            continue
+        try:
+            got = engines.resolve(engines.load(spec), mod, starts)
+        except engines.RuleError as e:
+            raise PatchError(f'{where}: {e}')
+        if got is None:
+            if required:
+                raise PatchError(f'{where}: {spec} does not apply to {name} (required)')
+            out.append((spec, None))
+            continue
+        mod_sites = table.sites.setdefault(name, {})
+        for off, orig, repl, why in got:
+            if off in mod_sites:
+                raise PatchError(f'{where}: {name}+{off:#x} ({spec}) is patched by {table.sources.get((name, off))} too')
+            for o, (_, ws) in table.spans.get(name, {}).items():
+                if o <= off < o + 4 * len(ws):
+                    raise PatchError(f'{where}: {name}+{off:#x} ({spec}) is in a span')
+            mod_sites[off] = (k, list(repl), orig)
+            table.sources[(name, off)] = f'match {spec}'
+            table.resolved.append((spec, name, off, orig, list(repl), why))
+        out.append((spec, len(got)))
+    return out
 
 
 def load_mods(table, mods_dir, bases, env_prefix='ORBITALS_'):
@@ -388,6 +451,10 @@ def header_text(table, marker, tool='cradlelift', image=False):
              '// X(index, name, env switch, default)',
              '#define RT_PATCH_SETS(X) ' + ' '.join(f'X({i}, {n}, "{e}", {d})' for i, (n, e, d) in
                                                     enumerate(table.sets)), '']
+    if table.resolved:   # `match` rows: where each engine rule's cuts landed in this build
+        lines[3:3] = ['// sites of the match rows (engine rules, cradlelift/engines.py):'] + [
+            f'//   {spec}: {m}+{off:#x} {orig:08x} -> {" ".join(f"{w:08x}" for w in repl)}  {why}'
+            for spec, m, off, orig, repl, why in table.resolved]
     if image:
         lines += ['// the enabled code mods\' bytes (gen.py --image): X(module, offset, "bytes", count)',
                   f'#define RT_IMAGE_PATCH_COUNT {len(table.image)}',

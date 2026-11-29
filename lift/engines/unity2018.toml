@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Unity 2018 engine rules for the lifter's `match` rows (cradlelift/engines.py has the format, CradleKit
+# hos/engines/README.md the design). The fingerprints are this lifter's (cradlelift/engines.py fingerprint), not
+# nxnative's: add one per new build of a function with `python3 -m cradlelift fingerprint`.
+engine = "Unity 2018"
+
+[rules.threaded_stream_buffer]
+description = """
+ThreadedStreamBuffer, the ring buffer every Unity worker thread is fed through (UnityGfxDeviceWorker, ...), wakes a
+sleeping side with a Dekker handshake on two words: one side stores its "sleeping" flag (or its position) with a
+store-release, then reads the other side's position (or flag) with a plain ldr. AArch64 lets that load complete before
+the earlier store-release is visible, so both sides can miss each other and the game stops presenting (seen on Apple
+cores in FINAL FANTASY CRYSTAL CHRONICLES Remastered; nxnative dm/tools/engine_patches.py, MIT, found and checked the
+rule). Each of the eight plain loads becomes a load-acquire (ldar), which the store-release before it orders after the
+store. On x86-64 hosts the hardware orders the load already (TSO), but the C compiler may still move it: the rewrite
+applies on every host."""
+versions = ["2018.3.", "2018.4."]
+checked = ["Raging Loop 1.0.0 (Unity 2018.3.10f1): main+0x73dc80, +0x73e270, +0x73e5b0, +0x73e9b0"]
+
+[[rules.threaded_stream_buffer.functions]]
+role = "reader going to sleep"
+size = 528
+fingerprints = ["95e86602be8042f2e499df1abbf8d7b4c3126ff4c09792a22edff604f9fefae0"]
+cuts = [
+    { offset = 0x120, original = "b9400108", replacement = "88dffd08", why = "ldr w8, [x8] -> ldar: the write position, after the store-release of reader sleeping" },
+]
+
+[[rules.threaded_stream_buffer.functions]]
+role = "reader"
+size = 824
+fingerprints = ["7f0297240a2288867be3a45fb07a0a066e9aaa03ae1f0f95f1ba74c6396858fd"]
+cuts = [
+    { offset = 0x13c, original = "b9400108", replacement = "88dffd08", why = "ldr w8, [x8] -> ldar: writer sleeping, after the store-release of the read position" },
+    { offset = 0x234, original = "b9400108", replacement = "88dffd08", why = "ldr w8, [x8] -> ldar: writer sleeping, after the store-release of the read position" },
+    { offset = 0x2b8, original = "b9400108", replacement = "88dffd08", why = "ldr w8, [x8] -> ldar: writer sleeping, after the store-release of the read position" },
+]
+
+[[rules.threaded_stream_buffer.functions]]
+role = "writer"
+size = 828
+fingerprints = ["74952b638c2c24314bf8b879c335f87a0990f44e6e117425718079a8c0d88ffd"]
+cuts = [
+    { offset = 0x148, original = "b9400108", replacement = "88dffd08", why = "ldr w8, [x8] -> ldar: reader sleeping, after the store-release of the write position" },
+    { offset = 0x238, original = "b9400108", replacement = "88dffd08", why = "ldr w8, [x8] -> ldar: reader sleeping, after the store-release of the write position" },
+    { offset = 0x2bc, original = "b9400108", replacement = "88dffd08", why = "ldr w8, [x8] -> ldar: reader sleeping, after the store-release of the write position" },
+]
+
+[[rules.threaded_stream_buffer.functions]]
+role = "writer going to sleep"
+size = 576
+fingerprints = ["9d3ef300117dce0110d2d4b479b580252dfbbe82f46510522d52d70d75ec5acb"]
+cuts = [
+    { offset = 0x168, original = "b9400129", replacement = "88dffd29", why = "ldr w9, [x9] -> ldar: the read position, after the store-release of writer sleeping" },
+]

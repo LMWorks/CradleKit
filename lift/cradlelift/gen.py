@@ -1150,7 +1150,6 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
         image = patches.load_image(table, image_path) if image_path else {}
     elif mods_dir is not None or image_path is not None:
         raise SystemExit('code mods (--mods, --image) need options.code_mods = true in the profile')
-    write_if_changed(out / 'patches.h', patches.header_text(table, opt.marker, opt.tool_name, opt.code_mods))
     want = modules or profile.modules or [n for n, _, _ in mods if n != 'rtld']   # rtld: placed, not lifted (eden)
     unknown = set(want) - {n for n, _, _ in mods}
     if unknown:
@@ -1163,8 +1162,11 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
         t = time.perf_counter()
         path = fs.spec(name)
         mod = Module(name, path, base, 'c', image.get(name, ()), opt)
-        patches.check(table, mod, name)
         starts, dstats = discover(mod, opt)
+        matched = patches.resolve_matches(table, mod, name, mod.lo + starts * 4)
+        for spec, n in matched:
+            print(f'{name}: match {spec}: ' + (f'{n} sites' if n is not None else 'does not apply'), file=sys.stderr)
+        patches.check(table, mod, name)
         est = estimate_sizes(mod, starts)
         abs_starts = mod.lo + starts * 4
         n = len(starts) if not limit else min(limit, len(starts))
@@ -1179,11 +1181,13 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
         starts_abs[name] = abs_starts
         info[name] = {'base': base, 'lo': mod.lo, 'hi': mod.hi, 'emitted': abs_starts[:n].tolist(),
                       'chunks': len(chunks), 'discover': dstats, 'discover_seconds': time.perf_counter() - t,
-                      'moddir': moddir}
+                      'moddir': moddir, 'matched': matched}
         print(f'{name}: {dstats["functions"]} functions ({dstats["seeds"]} seeds, {dstats["rounds"]} rounds), '
               f'{len(chunks)} chunks, discovery {time.perf_counter() - t:.1f}s', file=sys.stderr, flush=True)
         del mod
 
+    # after the match rows resolved: patches.h lists their sites
+    write_if_changed(out / 'patches.h', patches.header_text(table, opt.marker, opt.tool_name, opt.code_mods))
     # Largest chunks first, so the pool does not end on a long tail.
     tasks.sort(key=lambda t: -t[0])
     results = {name: [] for name in info}
@@ -1270,6 +1274,9 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
                 'table_s': round(time.perf_counter() - t, 2),
             },
         }
+        if d['matched']:   # match rows: each engine rule's sites in this module (patches.py resolve_matches)
+            manifest['matches'] = {spec: [f'{off:#x}' for s, m, off, *_ in table.resolved if s == spec and m == name]
+                                   if n is not None else None for spec, n in d['matched']}
         if manifest_options:
             manifest['profile'] = profile.name
             manifest['options'] = opt.changed()

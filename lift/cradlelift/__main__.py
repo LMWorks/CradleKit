@@ -6,6 +6,9 @@
   python3 -m cradlelift layout --exefs <dir|file.nup> [--profile <file>]     the module bases, one per line
   python3 -m cradlelift options                                              every option with its default
   python3 -m cradlelift check --profile <file> [--exefs <dir|file.nup>]      a game's profile and patch table
+  python3 -m cradlelift fingerprint --exefs <dir|file.nup> --module main <offset> [...]
+                                                                             engine-rule blocks for the functions
+                                                                             holding these offsets (cradlelift/engines.py)
 
 A game keeps its profile and its patch table in its own repository (README.md, "Profiles"); the lifter defines their
 formats (cradlelift/profile.py, cradlelift/patches.py) and applies them. `check` is what a game's CI runs: it parses
@@ -47,6 +50,11 @@ def main(argv=None):
     ck = sub.add_parser('check', help="check a game's profile and patch table (and, with --exefs, its patched words)")
     ck.add_argument('--profile', type=Path, required=True)
     ck.add_argument('--exefs', type=Path, help='the ExeFS folder or .nup: also check build ids and original words')
+    fp = sub.add_parser('fingerprint', help='engine-rule function blocks (size, fingerprint, cuts) for module offsets')
+    fp.add_argument('--exefs', type=Path, required=True)
+    fp.add_argument('--module', default='main')
+    fp.add_argument('--profile', type=Path, help='for its layout and discovery options')
+    fp.add_argument('offsets', nargs='+', help='module offsets (hex) of the words to cut')
     a = ap.parse_args(argv)
     if a.cmd == 'options':
         for f in fields(Options):
@@ -55,6 +63,15 @@ def main(argv=None):
     prof = load(a.profile) if a.profile else Profile()
     if a.cmd == 'check':
         return check(prof, a.exefs)
+    if a.cmd == 'fingerprint':
+        from . import engines
+        from .exefs import ExeFS
+        from .module import Module
+        bases = {n: b for n, b, _ in layout(a.exefs, prof.window)}
+        mod = Module(a.module, ExeFS(a.exefs).spec(a.module), bases[a.module], 'c', (), prof.options)
+        starts, _ = gen.discover(mod, prof.options)
+        print(engines.describe(mod, mod.lo + starts * 4, [int(o, 16) for o in a.offsets]))
+        return 0
     if a.cmd == 'layout':
         for n, b, s in layout(a.exefs, prof.window):
             print(f'{n:8} {b:#x} {s:#x}')
@@ -88,13 +105,19 @@ def check(prof, exefs):
         n_guards = sum(len(v) for v in table.guards.values())
         n_spins = sum(len(v) for v in table.spins.values())
         print(f'  table: {len(table.sets)} sets, {n_sites} sites, {n_spans} spans, {n_guards} guards, '
-              f'{n_spins} spin back-edges')
+              f'{n_spins} spin back-edges, {len(table.matches)} match rows')
         if exefs is not None:
             fs = ExeFS(exefs)
             for name, base, _ in mods:
-                if not any(name in d for d in (table.sites, table.spans, table.guards, table.spins)):
+                if not any(name in d for d in (table.sites, table.spans, table.guards, table.spins)) and \
+                        not any(m[1] == name for m in table.matches):
                     continue
-                patches.check(table, Module(name, fs.spec(name), base, 'c', (), prof.options), name)
+                mod = Module(name, fs.spec(name), base, 'c', (), prof.options)
+                if any(m[1] == name for m in table.matches):   # the rules are located among the discovered starts
+                    starts, _ = gen.discover(mod, prof.options)
+                    for spec, n in patches.resolve_matches(table, mod, name, mod.lo + starts * 4):
+                        print(f'  {name}: match {spec}: ' + (f'{n} sites' if n is not None else 'does not apply'))
+                patches.check(table, mod, name)
                 print(f'  {name}: every patched word matches')
     except patches.PatchError as e:
         raise SystemExit(f'check: {e}')

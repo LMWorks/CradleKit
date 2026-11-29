@@ -385,61 +385,58 @@ void Visitor::F2F() {
 }
 
 // F2FP.F16.F32.PACK_AB Rd, a, b: a to the high half, b to the low one, rounded to nearest (.RZ at 79-80 toward zero),
-// .RELU (75) clamping negatives, .BF16 (76) bfloat16 halves. .MERGE_C (78): b to the low half, the low half of c to the
-// high one (Ryujinx's AF2fp)
+// .RELU (75) clamping negatives, .BF16 (76) bfloat16 halves, .SATFINITE (77) an infinite result the largest finite one
+// of its sign (NaN kept: PTX cvt's .satfinite). .MERGE_C (78): b converted the same to the low half, the low half of c
+// to the high one (Ryujinx's AF2fp). nvdisasm decodes nothing at 72-74; the stochastic rounding .RS (81) is refused
 void Visitor::F2FP() {
-    if (x.Bit(72)) {
-        Fail("F2FP bit 72");
+    if (x.Bit(81)) {
+        Fail("F2FP .RS");
     }
     const auto [a, b]{Second(false, true, false)};
-    if (x.Bit(78)) {
-        const IR::U32 low{ir.PackHalf2x16(ir.CompositeConstruct(GetF(b), ir.Imm32(0.0f)))};
-        SetR(x.Rd(), ir.BitwiseOr(ir.ShiftLeftLogical(R(x.Rc()), ir.Imm32(16u)), low));
-        return;
-    }
-    IR::F32 fb{GetF(b)}, fa{GetF(a)};
-    const bool relu{x.Bit(75)}, toward_zero{x.Bits(79, 2) == 3};
+    const bool relu{x.Bit(75)}, bf16{x.Bit(76)}, satfinite{x.Bit(77)}, toward_zero{x.Bits(79, 2) == 3};
     const auto relu_of = [&](const IR::F32& f) {
-        // -0 through -inf to +0; a NaN stays for the pack
+        // -0 through -inf to +0; a NaN stays for the conversion
         const IR::U32 u{ir.BitCast<IR::U32>(f)};
         const IR::U1 neg{ir.LogicalAnd(ir.IGreaterThanEqual(u, ir.Imm32(0x80000000u), false),
                                        ir.ILessThanEqual(u, ir.Imm32(0xff800000u), false))};
         return ir.BitCast<IR::F32>(IR::U32{ir.Select(neg, ir.Imm32(0u), u)});
     };
-    if (relu) {
-        fb = relu_of(fb);
-        fa = relu_of(fa);
-    }
-    if (x.Bit(76)) {   // BF16
-        const auto bf16 = [&](const IR::F32& f) -> IR::U32 {
+    const auto convert = [&](IR::F32 f) -> IR::U32 {
+        if (relu) {
+            f = relu_of(f);
+        }
+        IR::U32 h;
+        if (bf16) {
             IR::U32 u{ir.BitCast<IR::U32>(f)};
             const IR::U1 nan{ir.IGreaterThan(ir.BitwiseAnd(u, ir.Imm32(0x7fffffffu)), ir.Imm32(0x7f800000u), false)};
             if (!toward_zero) {
                 const IR::U32 odd{ir.BitwiseAnd(ir.ShiftRightLogical(u, ir.Imm32(16u)), ir.Imm32(1u))};
                 u = ir.IAdd(u, ir.IAdd(odd, ir.Imm32(0x7fffu)));
             }
-            return IR::U32{ir.Select(nan, ir.Imm32(0x7fffu), ir.ShiftRightLogical(u, ir.Imm32(16u)))};
-        };
-        SetR(x.Rd(), ir.BitwiseOr(ir.ShiftLeftLogical(bf16(fa), ir.Imm32(16u)), bf16(fb)));
+            h = IR::U32{ir.Select(nan, ir.Imm32(0x7fffu), ir.ShiftRightLogical(u, ir.Imm32(16u)))};
+        } else {
+            // (toward zero on the bits, F32ToF16Directed: not the half read back, which a driver may fold)
+            h = toward_zero ? F32ToF16Directed(ir, f, 3)
+                            : ir.BitwiseAnd(ir.PackHalf2x16(ir.CompositeConstruct(f, ir.Imm32(0.0f))), ir.Imm32(0xffffu));
+            if (relu) {
+                const IR::U32 magnitude{ir.BitwiseAnd(ir.BitCast<IR::U32>(f), ir.Imm32(0x7fffffffu))};
+                h = IR::U32{ir.Select(ir.IGreaterThan(magnitude, ir.Imm32(0x7f800000u), false), ir.Imm32(0x7fffu), h)};
+            }
+        }
+        if (satfinite) {   // (the infinity's bits less one: 0x7bff / 0x7f7f, the sign kept; a NaN 0x7fff. CUDA probes on
+                           // Ada: cvt.rn.satfinite.f16x2.f32 / .bf16x2.f32, infinities, NaNs, the edges and random words)
+            const IR::U1 inf{ir.IEqual(ir.BitwiseAnd(h, ir.Imm32(0x7fffu)), ir.Imm32(bf16 ? 0x7f80u : 0x7c00u))};
+            h = IR::U32{ir.Select(inf, ir.ISub(h, ir.Imm32(1u)), h)};
+            const IR::U1 nan{ir.IGreaterThan(ir.BitwiseAnd(ir.BitCast<IR::U32>(f), ir.Imm32(0x7fffffffu)), ir.Imm32(0x7f800000u), false)};
+            h = IR::U32{ir.Select(nan, ir.Imm32(0x7fffu), h)};
+        }
+        return h;
+    };
+    if (x.Bit(78)) {
+        SetR(x.Rd(), ir.BitwiseOr(ir.ShiftLeftLogical(R(x.Rc()), ir.Imm32(16u)), convert(GetF(b))));
         return;
     }
-    IR::U32 packed{ir.PackHalf2x16(ir.CompositeConstruct(fb, fa))};
-    if (toward_zero || relu) {
-        const auto lane = [&](const IR::F32& f, IR::U32 half) -> IR::U32 {
-            const IR::U32 magnitude{ir.BitwiseAnd(ir.BitCast<IR::U32>(f), ir.Imm32(0x7fffffffu))};
-            if (toward_zero) {   // (on the bits, F32ToF16Directed: not the half read back, which a driver may fold)
-                half = F32ToF16Directed(ir, f, 3);
-            }
-            if (relu) {
-                half = IR::U32{ir.Select(ir.IGreaterThan(magnitude, ir.Imm32(0x7f800000u), false), ir.Imm32(0x7fffu), half)};
-            }
-            return half;
-        };
-        const IR::U32 low{lane(fb, ir.BitwiseAnd(packed, ir.Imm32(0xffffu)))};
-        const IR::U32 high{lane(fa, ir.ShiftRightLogical(packed, ir.Imm32(16u)))};
-        packed = ir.BitwiseOr(ir.ShiftLeftLogical(high, ir.Imm32(16u)), low);
-    }
-    SetR(x.Rd(), packed);
+    SetR(x.Rd(), ir.BitwiseOr(ir.ShiftLeftLogical(convert(GetF(a)), ir.Imm32(16u)), convert(GetF(b))));
 }
 
 // F2IP.U8 Rd, a, b, c: a and b to saturated bytes, a in byte 1 and b in byte 0, the low half of c above them; the

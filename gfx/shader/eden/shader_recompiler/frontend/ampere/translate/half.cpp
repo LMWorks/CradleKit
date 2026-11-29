@@ -118,11 +118,13 @@ IR::F32 AbsNeg(IR::IREmitter& ir, const IR::F32& v, bool neg, bool abs) {
 // rounding); halves, or bfloat16 with .BF16_V2 (85). -0 is below +0. A NaN lane gives the other lane's value, two give
 // the canonical NaN (0x7fff), and with .NAN (81) any NaN gives it. .XORSIGN (82): of the magnitudes, the result's sign
 // the XOR of the two signs (PTX min.xorsign.abs). Recorded on an Orin (hmin2, hmax2, hmin2_nan, bmin2, bmax2_nan)
+// .FTZ (80, halves only): a subnormal operand lane is its sign's zero before the comparison (CUDA probes on Ada; .F32
+// and .BF16_V2.FTZ are illegal instructions there, refused)
 void Visitor::Hmnmx2() {
-    if (x.Bit(78) || x.Bit(80)) {
-        Fail("HMNMX2 .F32 / .FTZ");
+    const bool bf16{x.Bit(85)}, nan_mode{x.Bit(81)}, xorsign{x.Bit(82)}, ftz{x.Bit(80)};
+    if (x.Bit(78) || (ftz && bf16)) {
+        Fail("HMNMX2 .F32 / .BF16_V2.FTZ");
     }
-    const bool bf16{x.Bit(85)}, nan_mode{x.Bit(81)}, xorsign{x.Bit(82)};
     const Srcs s{AluSrcs(false, false, false)};
     const bool b_in_32{SecondInB()};
     const Src slot32{b_in_32 ? s.b : s.c};
@@ -141,6 +143,14 @@ void Visitor::Hmnmx2() {
             if (neg) b = ir.BitwiseXor(b, ir.Imm32(0x8000u));
             return b;
         };
+        if (ftz) {
+            const auto flush = [&](const IR::U32& v) {
+                return IR::U32{ir.Select(ir.IEqual(ir.BitwiseAnd(v, ir.Imm32(0x7c00u)), ir.Imm32(0u)),
+                                         ir.BitwiseAnd(v, ir.Imm32(0x8000u)), v)};
+            };
+            ba = flush(ba);
+            bb = flush(bb);
+        }
         ba = mods(ba, neg_a, abs_a);
         bb = mods(bb, neg_b, abs_b);
         const IR::U32 sign{ir.BitwiseAnd(ir.BitwiseXor(ba, bb), ir.Imm32(0x8000u))};
@@ -183,8 +193,9 @@ void Visitor::Hmnmx2() {
 // product of two bfloat16s is exact in a float; the sum's error by TwoSum decides the ties). .RELU 79, .SAT 77
 void Visitor::Bf16Arith() {
     const u32 family{x.Opcode() & 0x1ff};
-    if (x.Bit(78) || x.Bit(80) || x.Bit(86)) {
-        Fail("BF16 pair .F32 / .FTZ / .H0_NH1");
+    // (.F32 (78): CUDA probes on Ada gave results no lane model fits; .FTZ (80) is an illegal instruction there)
+    if (x.Bit(78) || x.Bit(80)) {
+        Fail("BF16 pair .F32 / .FTZ");
     }
     const Srcs s{AluSrcs(false, false, false)};
     const bool b_in_32{SecondInB()};
@@ -204,8 +215,14 @@ void Visitor::Bf16Arith() {
     }
     mods(l64, x.Bit(84), x.Bit(83));
     const bool fma{family == 0x031 || family == 0x035};
-    const LanesF32& b{fma ? (b_in_32 ? l32 : l64) : l32};
+    LanesF32 b{fma ? (b_in_32 ? l32 : l64) : l32};
     const LanesF32& c{b_in_32 ? l64 : l32};
+    if (x.Bit(86)) {   // .H0_NH1: the high lane reads B's low half, the low lane B's high half negated (as the halves';
+                       // CUDA probes on Ada, HFMA2.BF16_V2 patched)
+        const IR::F32 lo{ir.FPNeg(b.hi)};
+        b.hi = b.lo;
+        b.lo = lo;
+    }
     const IR::FpControl exact{.no_contraction = true};
     const auto lane = [&](const IR::F32& fa, const IR::F32& fb, const IR::F32& fc) {
         IR::F32 v, err;

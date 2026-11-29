@@ -384,6 +384,7 @@ void Visitor::Translate() {
     case 0x038: return I2I();
     case 0x03e: return F2FP();
     case 0x043: return F2IP();
+    case 0x039: return I2IP();
     case 0x030: case 0x031: case 0x032: case 0x035: case 0x040: case 0x033: case 0x034:
         return HalfArith();
     case 0x002: {

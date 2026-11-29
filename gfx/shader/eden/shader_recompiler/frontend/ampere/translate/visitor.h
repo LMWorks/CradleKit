@@ -168,6 +168,7 @@ public:
     void F2F();
     void F2FP();
     void F2IP();
+    void I2IP();
     void Iadd3();
     void Iadd3Wide();
     void Imad();

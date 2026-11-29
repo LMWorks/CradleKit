@@ -172,10 +172,8 @@ void Visitor::F2I() {
     }
     IR::F32 value;
     if (src_size == 1) {
-        if (x.Form() == 4) {
-            Fail("F2I.F16 of an immediate");
-        }
-        value = ir.FPAbsNeg(Half(ir, Get(s), x.Bit(60)), s.abs, s.neg);
+        // (an immediate's half is its low 16 bits: CUDA probes on Ada)
+        value = ir.FPAbsNeg(Half(ir, Get(s), x.Form() != 4 && x.Bit(60)), s.abs, s.neg);
     } else {
         value = GetF(s);
     }
@@ -439,23 +437,60 @@ void Visitor::F2FP() {
     SetR(x.Rd(), ir.BitwiseOr(ir.ShiftLeftLogical(convert(GetF(a)), ir.Imm32(16u)), convert(GetF(b))));
 }
 
-// F2IP.U8 Rd, a, b, c: a and b to saturated bytes, a in byte 1 and b in byte 0, the low half of c above them; the
-// rounding at 78-79 (Ryujinx's AF2ip; Grapnel's lowering read c's half)
+// F2IP.(U8|S8) Rd, a, b, c: a and b rounded (78-79: 0 to nearest even, 3 toward zero) and saturated to bytes (S8 76),
+// a in byte 1 and b in byte 0, the low half of c above them (the high half with 72). A NaN is 0x80, 0 with .NTZ (74) or
+// .RELU (75: negatives to 0, signed only). CUDA probes on Ada (cvt.rni.sat.u8.f32's F2IP patched to every form; the
+// other roundings, unsigned .RELU and 77 are illegal instructions there, refused)
 void Visitor::F2IP() {
-    if (x.Bits(72, 6) != 4) {
+    const u32 mode{x.Bits(78, 2)};
+    const bool s8{x.Bit(76)}, relu{x.Bit(75)}, ntz{x.Bit(74)};
+    if ((mode != 0 && mode != 3) || x.Bit(77) || (relu && !s8) || x.Bit(73)) {
         Fail("F2IP form");
     }
-    const auto [a, b]{Second(false, true, false)};
-    const u32 mode{x.Bits(78, 2)};
+    const Srcs src{AluSrcs(false, false, false)};
     const auto byte = [&](const IR::F32& f) {
         const IR::F32 r{RoundIntegral(ir, f, mode, {})};
-        return IR::U32{ir.ConvertFToI(32, false, ir.FPClamp(r, ir.Imm32(0.0f), ir.Imm32(255.0f)))};
+        const IR::F32 lo{ir.Imm32(s8 && !relu ? -128.0f : 0.0f)}, hi{ir.Imm32(s8 ? 127.0f : 255.0f)};
+        const IR::F32 clamped{ir.FPMin(ir.FPMax(r, lo), hi)};
+        const IR::U32 v{ir.BitwiseAnd(IR::U32{ir.ConvertFToS(32, clamped)}, ir.Imm32(0xffu))};
+        return IR::U32{ir.Select(ir.FPIsNan(f), ir.Imm32(ntz || relu ? 0u : 0x80u), v)};
     };
-    // (NaN: the clamp's own result, 0 on the console)
-    const auto safe = [&](const IR::F32& f) { return IR::F32{ir.Select(ir.FPIsNan(f), ir.Imm32(0.0f), f)}; };
-    IR::U32 res{ir.BitwiseOr(ir.ShiftLeftLogical(byte(safe(GetF(a))), ir.Imm32(8u)), byte(safe(GetF(b))))};
-    if (x.Rc() != RZ) {
-        res = ir.BitwiseOr(res, ir.ShiftLeftLogical(R(x.Rc()), ir.Imm32(16u)));
+    IR::U32 res{ir.BitwiseOr(ir.ShiftLeftLogical(byte(GetF(src.a)), ir.Imm32(8u)), byte(GetF(src.b)))};
+    if (!src.c.IsZero()) {
+        const IR::U32 c{Get(src.c)};
+        res = ir.BitwiseOr(res, x.Bit(72) ? ir.BitwiseAnd(c, ir.Imm32(0xffff0000u)) : IR::U32{ir.ShiftLeftLogical(c, ir.Imm32(16u))});
+    }
+    SetR(x.Rd(), res);
+}
+
+// I2IP.(U8|S8|U16|S16|U2|S2|U4|S4).S32 Rd, a, b, c: a and b converted to the size (76-78) and packed, a above b; the
+// 8-bit forms put the low half of c above them (the high half with 72), the 2- and 4-bit forms c shifted above them
+// (73 set: nvdisasm's .24), the 16-bit forms take no c. Saturated (.SAT) unless 74; .SATRELU (75, signed only) clamps
+// negatives to 0 too; without saturation the low bits. CUDA probes on Ada (cvt.pack.sat's I2IP patched to every valid
+// form; unsigned .SATRELU is an illegal instruction there, refused)
+void Visitor::I2IP() {
+    const u32 size{x.Bits(76, 3)};
+    static constexpr u32 kBits[8]{8, 8, 16, 16, 2, 2, 4, 4};
+    const u32 bits{kBits[size]};
+    const bool is_signed{(size & 1) != 0}, nosat{x.Bit(74)}, relu{x.Bit(75)};
+    const u32 c_mode{x.Bits(72, 2)};
+    if ((relu && !is_signed) || (bits == 8 && c_mode > 1) || (bits < 8 && c_mode != 2)) {
+        Fail("I2IP form");
+    }
+    const Srcs src{AluSrcs(false, false, false)};
+    const s32 lo{relu ? 0 : is_signed ? -(1 << (bits - 1)) : 0};
+    const s32 hi{is_signed ? (1 << (bits - 1)) - 1 : (1 << bits) - 1};
+    const auto conv = [&](IR::U32 v) {
+        if (!nosat) {
+            v = ir.SMax(ir.SMin(v, ir.Imm32(hi)), ir.Imm32(lo));
+        }
+        return IR::U32{ir.BitwiseAnd(v, ir.Imm32((1u << bits) - 1))};
+    };
+    IR::U32 res{ir.BitwiseOr(ir.ShiftLeftLogical(conv(Get(src.a)), ir.Imm32(bits)), conv(Get(src.b)))};
+    if (bits != 16 && !src.c.IsZero()) {
+        const IR::U32 c{Get(src.c)};
+        res = ir.BitwiseOr(res, bits == 8 && c_mode == 1 ? ir.BitwiseAnd(c, ir.Imm32(0xffff0000u))
+                                                        : IR::U32{ir.ShiftLeftLogical(c, ir.Imm32(2 * bits))});
     }
     SetR(x.Rd(), res);
 }

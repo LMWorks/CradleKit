@@ -259,11 +259,10 @@ void Visitor::Mufu() {
     const Src s{One(false)};
     IR::F32 value;
     if (x.Bit(73)) {   // .F16: one half of the source (bits 60-61, odd: the high one); the result in the low half
-        if (x.Form() == 4) {
-            Fail("MUFU.F16 of an immediate");
-        }
+        // (an immediate's half is its low 16 bits: CUDA probes on Ada, MUFU.RCP.F16 of four immediates)
         const IR::Value halves{ir.UnpackHalf2x16(Get(s))};
-        value = ir.FPAbsNeg(IR::F32{ir.CompositeExtract(halves, (x.Bits(60, 2) & 1) ? 1 : 0)}, s.abs, s.neg);
+        const bool high{x.Form() != 4 && (x.Bits(60, 2) & 1) != 0};
+        value = ir.FPAbsNeg(IR::F32{ir.CompositeExtract(halves, high ? 1 : 0)}, s.abs, s.neg);
     } else {
         value = GetF(s);
     }

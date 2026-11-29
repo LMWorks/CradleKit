@@ -11,6 +11,7 @@ code) through Eden's own Maxwell front end. Eden's passes and SPIR-V back end, a
 | `cg_shader_reflect.cpp` | `CgShaderReflection` from Eden's `Shader::Info` and the SPIR-V's decorations; SHA-256 |
 | `cg_shader_hooks.cpp` | Grapnel's game-specific IR work for Ocarina of Time as a hook table (`cg_shader_hooks_grapnel`) |
 | `cg_shader_tool.cpp` | `cg_shader_tool_main`, the command line (`gfx/tests/x_shader_tool`) |
+| `cg_shader_mma.cpp` | The cooperative matrix order probe (`cg_shader_mma_probe*`): where the host's matrices hold HMMA's fragment elements |
 | `cg_shader_int.h` | What those files share |
 | `eden/shader_recompiler/` | Eden's recompiler as Grapnel carries it, changes marked `(cradlekit)` |
 | `eden/shader_recompiler/frontend/ampere/` | The native Ampere front end (CradleKit's): `decode.h` the instruction, `control_flow.cpp` the CFG, `translate/*.cpp` the instructions by family |
@@ -30,7 +31,7 @@ Here a stage is translated alone, and everything it depends on is an argument:
 | Input | What | Default |
 |---|---|---|
 | `CgShaderCode` | the control section and the code area | |
-| `CgShaderHost` | the device: 16-bit types, subgroup size and pinning, descriptor indexing, the vendor fixes (NaN guard, invariant position, fetch bounds...) | nothing optional, 32 lanes |
+| `CgShaderHost` | the device: 16-bit and 64-bit types, subgroup size and pinning, descriptor indexing, cooperative matrices and their element order (`mma_order_*`, which `cg_shader_mma_probe` measures), the vendor fixes (NaN guard, invariant position, fetch bounds...) | nothing optional, 32 lanes |
 | `CgShaderStageInfo` | link and fixed-function inputs: vertex attribute types, colour target types, the previous stage's generics, alpha test, early tests, depth mode, geometry input topology, tessellation mode, point size, a task / mesh stage's partner control section and the primitive header | float, all written, none |
 | `CgShaderAnswer[]` | answers to the questions about bound state the translation asked | below |
 
@@ -75,8 +76,9 @@ specific came over as it is: the storage buffer tables, HMMA as cooperative matr
 the NaN guard (`CgShaderHost.nan_guard`).
 
 **Stack.** The translation recurses as deep as a program's calls nest (each is inlined) and its control flow is
-structured: give the translating threads a few MiB of stack (the tool's have 32 MiB; a 512 KiB thread overflowed on
-Orbitals).
+structured: give the translating threads at least 2 MiB of stack (`shader.h`). Every stage of the four sets below
+translated with 1 MiB (`x_shader_tool --stack 1`, also 2, 4 and 8; the tool's default is 32); a 512 KiB thread had
+overflowed on Orbitals. The recursion is Eden's (the structured control flow pass); it was left as it is.
 
 ## NVN 1 stages (Switch 1)
 
@@ -121,15 +123,42 @@ next. A guarded run of instructions with the same guard is one conditional block
 `IR::UReg` UR0-UR62/URZ, `IR::UPred` UP0-UP6/UPT; value types `UReg`, `UPred`; opcodes `GetUniformRegister`,
 `SetUniformRegister`, `GetUniformPred`, `SetUniformPred`, which the SSA rewrite removes like GPRs); an `IR::Condition`
 may test a uniform predicate and AND a second predicate (a guard and a branch's own condition); `IMul64`; `Select` of
-F16. No GPRs are reserved and nothing is renamed: the lowering's extended registers and scratch are gone.
+F16; `FPTanh` (GLSL's Tanh, sirit's `OpTanh`); `ImageQuerySamples` (`OpImageQuerySamples` on a multisampled
+descriptor, 1 on any other); `SharedAtomicCompareExchange32` and `ImageAtomicCompareExchange32`
+(`OpAtomicCompareExchange`). The opcode tables are sized from `opcodes.inc`. No GPRs are reserved and nothing is
+renamed: the lowering's extended registers, scratch and its pseudo-instructions in the Maxwell decoder are gone.
+
+**Passes and back end** (marked `(cradlekit)`): constant propagation folds shifts of immediates (a local memory word's
+index from a constant address); the texture pass first forwards a local memory word written once at a constant word
+to the reads it dominates (`ForwardLocalStores`: a handle parked in local memory is tracked to its constant buffer
+words); a global RED / ATOM of a half pair (add, min, max) that no storage buffer is found for runs a compare-exchange
+loop on the 32-bit word through the run-time buffer search, as the f32 add's fallback does.
 
 **Fixes in Eden found on the way** (they affected every front end): `IsGeneric` stopped at Generic31X; stream 0 needs
 no geometry streams (passthrough geometry stages emitted nothing); a 2-, 4- or 16 Ki-word workgroup array took a push
 constant's or constant buffer's `ArrayStride`; 1D and buffer image capabilities now follow the descriptors.
 
-**Not done yet:** TXQ's sample count (no IR op), SUATOM.CAS / ATOMS.CAS, PRMT's byte modes, I2I.SAT, the BF16 and TF32
-forms, IMMA, DADD / DMUL, MUFU.TANH, FCHK, a global F16x2 atomic that no storage buffer is found for; HMMA through
-cooperative matrices needs the host's fragment order (`mma_order_*`, which `CgShaderHost` cannot give yet).
+**The instructions taken on after the first version** (each file names its sources): MUFU.TANH (the host's tanh, x
+itself below 2^-12, as the console), MUFU's .F16 results truncated (the Orin's EX2.F16 / TANH.F16), FCHK (the slow
+path in every case the fast one can be wrong) and CALL.ABS into the CUDA driver's precise div / rcp / sqrt slow
+paths (told apart by the FCHK, MUFU.RSQ or MUFU.RCP of its convergence region; results correctly rounded by an exact
+comparison of the midpoints in double precision), I2I.SAT, PLOP3 of register signs (0x21f), every PRMT mode,
+HMNMX2 .NAN / .XORSIGN and its order on the bits, the BF16 half-pair forms (one rounding of the exact result), DADD /
+DMUL / DFMA / DSETP / FRND.F64 / F2F.F64 (0x110; directed roundings stepped as the single forms; NaN operands as the
+Orin's), HMMA .BF16 / .TF32, IMMA (8-bit, per lane), ATOMS.CAS / .CAST and its uniform-register form (0x98c),
+SUATOM.CAS, TXQ's type query. HMMA is computed per lane as the tensor core sums (each block of 8 products, 4 for tf32,
+with the accumulator: the terms truncated to 2^(e - 24) of the largest, summed exactly, rounded once), measured on
+the Orin recordings; with cooperative matrices only HMMA.16816.F16 in compute stages, placed by the host's
+`mma_order_*`. F2F.F16.F32 / F2FP's directed roundings are done on the bits (NVIDIA's compiler removed the half read
+back the step was decided by), FMUL / FFMA's by the product's exact error in double precision (it took
+`fma(a, b, -a * b)` for 0) or Dekker's product, an overflow to the largest float where the rounding says so, and RZ as
+FFMA's addend adds nothing (-0 kept).
+
+**Not done:** the console's own approximations (MUFU's SIN / COS / EX2 / LG2 / RCP / RSQ / TANH and the .F16 forms) are
+the host's within a few ULP, not bit for bit; HMMA with a float accumulator is within a few ULP of the tensor core
+(the f16 accumulator is exact); a host without double precision (`CgShaderHost.float64`) refuses the double
+arithmetic and the CUDA slow paths with a reason, where the conversions from and to doubles take Eden's lossy
+`LowerFp64ToFp32`; FCHK's exact conditions are not documented (more slow paths than the console's cost only time).
 
 ## Changes to the vendored code
 
@@ -171,20 +200,21 @@ Vulkan 1.2's `uniformBufferStandardLayout`).
 
 ## Coverage (2026-11-29, M4, `--host default`, 10 threads, spirv-val on every output)
 
-The native front end; the lowering's run of the same inputs (fe9cedf) in brackets.
+Before this round's instructions in brackets (the same inputs and build, `cradlekit-shader 3`). Times are on a loaded
+machine (the runs shared it with builds) and vary by tens of percent between runs.
 
 | Game (input) | Stages | Translated | Failed | spirv-val errors | Median / p99 / max per stage |
 |---|---|---|---|---|---|
-| Ocarina of Time (Grapnel's `HKSEED01` seed, 38,809 programs) | 42,856 | 42,856 (42,856) | 0 | 0 | 1.1 / 20 ms / 5.6 s (1.7 / 59 ms / 42 s) |
-| Donkey Kong Bananza v458752 (`dkb_shader_census.py --nup`) | 19,825 | 19,824 (19,806), the 6 geometry stages too | 1: a compute RED.ADD.F16x2 on an address no storage buffer is found for (the back end has no global F16x2 atomic) | 0 | 1.0 / 6.6 ms / 0.12 s (2.1 / 28 ms / 0.8 s) |
-| Orbitals v327680 (`iostore.py programs`) | 23,432 | 23,430 (20,715), both geometry stages | 2: TXQ of the sample count (no IR op); a bindless handle read from local memory (failed before too) | 0 | 1.3 / 28 ms / 1.0 s (2.4 / 47 ms / 2.3 s) |
-| Raging Loop 1.0.0, NVN 1 (nxnative `shader_split.py`) | 467 (227 vertex, 225 fragment, 15 compute) | 467 | 0 | 0 | 0.16 / 1.3 ms / 1.4 ms |
+| Ocarina of Time (Grapnel's `HKSEED01` seed, 38,809 programs) | 42,856 | 42,856 (42,856) | 0 | 0 | 1.3 / 49 ms / 33 s (1.3 / 94 ms / 45 s) |
+| Donkey Kong Bananza v458752 (`dkb_shader_census.py --nup`) | 19,825 | 19,825 (19,824), the 6 geometry stages too | 0 (1: a compute RED.ADD.F16x2 on an address no storage buffer is found for) | 0 | 1.2 / 9.3 ms / 0.58 s (1.1 / 17 ms / 0.86 s) |
+| Orbitals v327680 (`iostore.py programs`) | 23,432 | 23,432 (23,430), both geometry stages | 0 (2: TXQ of the sample count; a bindless handle read from local memory) | 0 | 1.5 / 71 ms / 5.8 s (1.4 / 45 ms / 4.5 s) |
+| Raging Loop 1.0.0, NVN 1 (nxnative `shader_split.py`) | 467 (227 vertex, 225 fragment, 15 compute) | 467 (467) | 0 | 0 | 0.15 / 1.6 ms / 2.8 ms |
 
-Where both translate, the SPIR-V is 0.87x (OoT), 1.09x (DKB) and 1.05x (Orbitals) the lowering's in words (median per
-stage 0.95 / 1.10 / 1.08); the largest differences are compute programs whose global accesses now bind their c0 storage
-buffers directly where the lowered address fell back to the run-time search, and the flushes FMNMX.FTZ now does.
-Without cooperative matrices (`--host nocoopmat`) the HMMA compute programs fail unless `EDEN_NX2_TENSOR=1` expands
-them per lane. The per-stage reports are `--tsv` files; no game data is kept.
+The SPIR-V grew to 1.19x (OoT), 1.29x (DKB) and 1.13x (Orbitals) the words of before (medians per stage 1.19 / 1.23 /
+1.17; Raging Loop's Maxwell stages unchanged): nearly all of it the exact directed roundings of FMUL / FFMA .RZ / .RM /
+.RP, which the games' compiler writes often (Dekker's product in single precision, about 30 instructions each, many
+of the words their NoContraction decorations), the rest MUFU.SIN / COS's zero sign. The per-stage reports are `--tsv`
+files; no game data is kept.
 
 ## Ground truth (`gfx/tests/t_gpu_ampere_orin.cpp`)
 
@@ -198,5 +228,22 @@ python3 gfx/tests/ampere_orin_pack.py <nxnative>/dm/gfx/tests/ampere_orin /Volum
 CG_TEST_AMPERE_ORIN=/Volumes/Working/tmp/cradlekit_orin.bin CG_TEST_VK_DEVICE=RTX build/<target>/gfx/tests/t_gpu_ampere_orin
 ```
 
-2026-11-29: RTX 4060 (Ada, rea-msi) 157 of 193 ops exact; lavapipe 120 (it flushes f32 denormals and has 4-lane
-subgroups). The differences are listed in the test's output; the ops not translated are those above under "Not done".
+The ops the recordings lack are hand-made (`gfx/tests/ampere_extra_pack.py`: ATOMS.CAS / .CAST, DFMA in the four
+roundings, DSETP, F2F.F16.F32 .RM / .RP), their outputs computed from the definitions (IEEE 754 on exact rationals,
+PTX's atom.cas), not recorded on hardware. With cooperative matrices the test measures their element order first
+(`cg_shader_mma_probe`; the RTX 4060's: A 0 1 4 5 2 3 6 7, B and C as the console's); `CG_TEST_NO_COOP=1` runs HMMA
+per lane instead.
+
+```sh
+python3 gfx/tests/ampere_extra_pack.py /Volumes/Working/tmp/cradlekit_extra.bin /Volumes/Working/tmp/cradlekit_orin.bin
+```
+
+2026-11-29, Windows builds with `-mno-ms-bitfields` (`tools/build.py`): the RTX 4060 (Ada, rea-msi, driver 572.28)
+gives 173 of 193 recorded ops exact (195,801 of 197,632 rows), with and without cooperative matrices, and 13 of 13
+hand-made ones; before this work 158, 21 not translated (the same build flags; the earlier 157 was a MinGW build with
+MSVC's bit-field layout). lavapipe: 129 of 193 (it flushes f32 and f64 subnormals and has 4-lane subgroups: no warp
+op or HMMA can match there), 13 of 13. The 20 left on NVIDIA: 8 FADD / FMUL / FFMA / FABS / FNEG rows with
+subnormal operands, which this driver flushes in single precision (no shaderDenormPreserveFloat32), as it does in
+div.rn / rcp.rn / sqrt.rn's and BF16 FMA's rows; MUFU SIN / COS / TANH and EX2 / TANH .F16, approximations within
+a few ULP (1 ULP for the halves); HMMA with a float accumulator (f16, bf16 and tf32 sources): 84 %, 95 % and 68 % of
+the rows exact, the rest a few ULP off.

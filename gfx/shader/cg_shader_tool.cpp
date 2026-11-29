@@ -15,7 +15,7 @@
 //     --stage S      only NVN stage S (0 vertex, 1 fragment, 2 geometry, 3/4 tessellation, 5 compute, 6 task, 7 mesh)
 //     --host H       the host to translate for: "default" (a desktop GPU: 16-bit floats and integers, cooperative
 //                    matrices, 64 lanes, compute pinned to 32), "nocoopmat" (the same without cooperative matrices:
-//                    HMMA programs then need EDEN_NX2_TENSOR=1 to be expanded) or "zero" (nothing optional)
+//                    HMMA is then computed per lane) or "zero" (nothing optional)
 //     --grapnel      install Grapnel's OoT hooks (scene tone map on)
 // Every stage is translated once (by key) and counted once: ok, header-only, or failed with its status and reason.
 // A stage whose code area ends before the program does is "truncated", never ok.

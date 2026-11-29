@@ -5,6 +5,7 @@
 // control section is refused. Hand-assembled Ampere instructions translate to the SPIR-V they need. Then NVN 1 (Maxwell) stages: compute with and without its code header (the same program
 // either way), vertex and fragment stages read from their program headers, a header that names no stage refused.
 // From C, so the interface is checked to be C.
+#include <stdlib.h>
 #include <string.h>
 
 #include "t.h"
@@ -136,6 +137,73 @@ static int translate_has(const char *what, const uint32_t (*insns)[4], uint32_t 
     return flags;
 }
 
+// A graphics stage: its control section and code area (the 0x80-byte program header, then the instructions). The
+// header: VTG or PS (sph_type 1 / 2), the shader type, and for a pixel stage generic 0 read perspective (and w),
+// colour target 0 written; for the others every generic in and out and the position (read after the vertex stage),
+// 3 vertices a patch
+static uint32_t make_graphics(uint8_t ctl[CG_SHADER_CONTROL_SIZE], CgShaderStage stage, const uint32_t (*insns)[4],
+                              uint32_t n, uint8_t *code) {
+    memset(ctl, 0, CG_SHADER_CONTROL_SIZE);
+    memset(code, 0, 0x80);
+    const uint32_t bytes = 0x80 + n * 16;
+    put32(ctl, 0, 0x98761234);
+    put32(ctl, 4, 0xc9);
+    put32(ctl, 0x38, bytes);
+    put32(ctl, 0x40, bytes);
+    put32(ctl, 0x44, bytes);
+    put16(ctl, 0x56, (uint16_t)stage);
+    static const uint32_t kType[] = {1, 5, 4, 2, 3};   // (Eden's shader types: vertex, pixel, geometry, TCS, TES)
+    put32(code, 0, (stage == CG_SHADER_FRAGMENT ? 2u : 1u) | 3u << 5 | kType[stage] << 10);
+    if (stage == CG_SHADER_FRAGMENT) {
+        code[0x17] = 0x80;          // (imap: position w)
+        code[0x18] = 0xaa;          // (generic 0: perspective)
+        put32(code, 0x48, 0xf);     // (omap: colour target 0)
+    } else {
+        code[0xb] = 3;                    // (threads per input primitive: a control stage's output vertices)
+        code[0x17] = stage == CG_SHADER_VERTEX ? 0 : 0xf0;   // (imap: the position, a later stage's)
+        memset(code + 0x18, 0xff, 16);    // (imap: the generics)
+        code[0x35] = 0xf0;                // (omap: the position)
+        memset(code + 0x36, 0xff, 16);    // (omap: the generics)
+    }
+    memcpy(code + 0x80, insns, n * 16);
+    return bytes;
+}
+
+// Translates a graphics stage and checks that its SPIR-V has the opcode (and, for OpExtInst, the GLSL instruction
+// ext); CG_TEST_SPV_DIR=<dir> writes the SPIR-V there as <what>.spv (for spirv-val)
+static void translate_stage_has(const char *what, CgShaderStage stage, const uint32_t (*insns)[4], uint32_t n,
+                                uint32_t opcode, uint32_t ext) {
+    uint8_t ctl[CG_SHADER_CONTROL_SIZE], code[0x80 + 256];
+    const uint32_t bytes = make_graphics(ctl, stage, insns, n, code);
+    CgShaderCode c = {ctl, code, bytes, 0};
+    CgShaderResult *r = NULL;
+    const CgShaderStatus st = cg_shader_translate(&c, NULL, NULL, 0, &r);
+    if (st != CG_SHADER_OK) printf("%s: %s\n", what, cg_shader_reason(r));
+    T_EQ_U64(st, CG_SHADER_OK);
+    size_t words = 0;
+    const uint32_t *spv = cg_shader_spirv(r, &words);
+    int found = 0;
+    for (size_t at = 5; spv && at < words && !found;) {
+        const uint32_t len = spv[at] >> 16;
+        if ((spv[at] & 0xffff) == opcode && (opcode != 12 || (len > 4 && spv[at + 4] == ext))) found = 1;
+        if (!len) break;
+        at += len;
+    }
+    if (!found) printf("%s: no SPIR-V opcode %u (%u)\n", what, opcode, ext);
+    T_CHECK(found);
+    const char *dir = getenv("CG_TEST_SPV_DIR");
+    if (dir && spv) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/%s.spv", dir, what);
+        FILE *f = fopen(path, "wb");
+        if (f) {
+            fwrite(spv, 4, words, f);
+            fclose(f);
+        }
+    }
+    cg_shader_free(r);
+}
+
 // The instructions the native front end took on after its first version, translated (their results on a GPU are
 // t_gpu_ampere_orin's, with the Orin pack and ampere_extra_pack.py's): TXQ's sample count, SUATOM.CAS, a RED.F16x2
 // on a global address no storage buffer is found for (the run-time search's compare-exchange loop), ATOMS.CAS
@@ -170,6 +238,37 @@ static void ampere_tests(void) {
         INSN(0x94dull | G7, 7ull << 23),
         {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
     translate_has("ATOMS.CAS", atoms, 4, 230);
+
+    // IPA.PASS.OFFSET R0, a[0x80], R4 (generic 0's x at the offset R4: 76-77 = 2), the same with an immediate offset
+    // (0x926), then EXIT: R0 is colour target 0's red, GLSL's InterpolateAtOffset (78) of the generic
+    static const uint32_t ipa_off[3][4] = {
+        INSN(0x326ull | G7 | 0ull << 16 | 255ull << 24 | 4ull << 32, (0x80ull / 4) | 2ull << 12),
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    translate_stage_has("ipa_offset", CG_SHADER_FRAGMENT, ipa_off, 3, 12 /* OpExtInst */, 78);
+    static const uint32_t ipa_imm[3][4] = {
+        INSN(0x926ull | G7 | 0ull << 16 | 255ull << 24 | 0x08000800ull << 32, (0x80ull / 4) | 2ull << 12),
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    translate_stage_has("ipa_offset_imm", CG_SHADER_FRAGMENT, ipa_imm, 3, 12, 78);
+    // A tessellation control stage: S2R R4, SR_INVOCATION_ID (17); ALD.O R0, a[0x80], R4 (its own output, 79);
+    // AST a[0x84], R0, R4; EXIT: a load from the output array (OpLoad of the output variable: checked by spirv-val)
+    static const uint32_t ald_o[5][4] = {
+        INSN(0x919ull | G7 | 4ull << 16, 17ull << 8),
+        INSN(0x321ull | G7 | 0ull << 16 | 255ull << 24 | 4ull << 32 | 0x80ull << 40, 1ull << 15),
+        INSN(0x322ull | G7 | 255ull << 24 | 0ull << 32 | 0x84ull << 40, 4ull),
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    translate_stage_has("ald_output", CG_SHADER_TESS_CONTROL, ald_o, 5, 61 /* OpLoad */, 0);
+    // A vertex stage: UMOV UR4, 0x80; ALD R0, a[UR4], RZ (0x521); AST a[UR4 + 0x10], R0 (0x522); EXIT: the indexed
+    // attribute functions
+    static const uint32_t ald_ur[5][4] = {
+        INSN(0x882ull | G7 | 4ull << 16 | 0x80ull << 32, 0ull),
+        INSN(0x521ull | G7 | 0ull << 16 | 4ull << 24 | 255ull << 32, 0ull),
+        INSN(0x522ull | G7 | 4ull << 24 | 0ull << 32 | 0x10ull << 40, 255ull),
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    translate_stage_has("ald_ast_uniform", CG_SHADER_VERTEX, ald_ur, 5, 57 /* OpFunctionCall */, 0);
 }
 
 int main(void) {

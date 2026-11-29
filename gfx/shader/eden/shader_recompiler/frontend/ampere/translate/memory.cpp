@@ -255,7 +255,17 @@ void Visitor::Memory() {
             static_cast<void>(ir.SharedAtomicIAdd(offset, ir.Imm32(1u)));
             return;
         }
-        if (x.Bits(73, 3) > 1) {
+        if (x.Bits(73, 3) == 2 && x.Bits(87, 4) == 8 && op != 0x38d) {   // ATOMS.EXCH.64: the pair Rb, Rb + 1 to Rd, Rd + 1
+            const u32 rb{x.Rb()};
+            const IR::U64 value{ir.PackUint2x32(ir.CompositeConstruct(R(rb), rb == RZ ? ir.Imm32(0u) : R(rb + 1)))};
+            const IR::Value old{ir.UnpackUint2x32(IR::U64{ir.SharedAtomicExchange(offset, value)})};
+            if (x.Rd() != RZ) {
+                SetR(x.Rd(), IR::U32{ir.CompositeExtract(old, 0)});
+                SetR(x.Rd() + 1, IR::U32{ir.CompositeExtract(old, 1)});
+            }
+            return;
+        }
+        if (x.Bits(73, 3) > 1) {   // (the other 64-bit shared atomics: the IR has only the exchange)
             Fail("ATOMS size");
         }
         if (op == 0x38d) {

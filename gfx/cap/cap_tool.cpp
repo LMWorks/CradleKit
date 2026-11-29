@@ -183,7 +183,7 @@ int cg_cap_replay_main(int argc, char **argv, const CgCapAdapter *a) {
         snprintf(p, sizeof p, "%s/%s-frames.tsv", cfg.out_dir, tag);
         tsv = fopen(p, "w");
         if (tsv)
-            fprintf(tsv, "frame\tcalls\tskipped\tcpu_ms\twall_ms\tmem_kib\tpasses\tdraws\tdispatches\tcopies\tgpu_ms"
+            fprintf(tsv, "frame\tcalls\tskipped\tcpu_ms\twall_ms\trec_ms\tmem_kib\tpasses\tdraws\tdispatches\tcopies\tgpu_ms"
                          "\tret_mismatch\tout_mismatch\tdiff_pixels\tdiff_max\tdiff_mean\n");
     }
     CgCapFrameStats st;
@@ -193,8 +193,10 @@ int cg_cap_replay_main(int argc, char **argv, const CgCapAdapter *a) {
     while ((got = cg_cap_replay_frame(r, &st)) > 0) {
         frames++;
         cpu_total += st.cpu_ns / 1e6;
-        printf("replay %s: frame %llu: %llu calls, CPU %.3f ms, wall %.3f ms, passes %llu, draws %llu, GPU %.3f ms",
+        printf("replay %s: frame %llu: %llu calls, CPU %.3f ms, wall %.3f ms (recorded %.3f ms), passes %llu, draws %llu, "
+               "GPU %.3f ms",
                tag, (unsigned long long)st.frame, (unsigned long long)st.calls, st.cpu_ns / 1e6, st.wall_ns / 1e6,
+               st.rec_ns / 1e6,
                (unsigned long long)st.counters.passes, (unsigned long long)st.counters.draws, st.counters.gpu_ns / 1e6);
         if (st.has_diff)
             printf(", image: %llu pixels differ (max %u, mean %.3f)", (unsigned long long)st.diff_pixels, st.diff_max,
@@ -202,9 +204,9 @@ int cg_cap_replay_main(int argc, char **argv, const CgCapAdapter *a) {
         printf("\n");
         if (st.has_diff && st.diff_pixels) worst = 1;
         if (tsv)
-            fprintf(tsv, "%llu\t%llu\t%llu\t%.3f\t%.3f\t%llu\t%llu\t%llu\t%llu\t%llu\t%.3f\t%llu\t%llu\t%lld\t%d\t%.4f\n",
+            fprintf(tsv, "%llu\t%llu\t%llu\t%.3f\t%.3f\t%.3f\t%llu\t%llu\t%llu\t%llu\t%llu\t%.3f\t%llu\t%llu\t%lld\t%d\t%.4f\n",
                     (unsigned long long)st.frame, (unsigned long long)st.calls, (unsigned long long)st.calls_skipped,
-                    st.cpu_ns / 1e6, st.wall_ns / 1e6, (unsigned long long)(st.mem_bytes >> 10),
+                    st.cpu_ns / 1e6, st.wall_ns / 1e6, st.rec_ns / 1e6, (unsigned long long)(st.mem_bytes >> 10),
                     (unsigned long long)st.counters.passes, (unsigned long long)st.counters.draws,
                     (unsigned long long)st.counters.dispatches, (unsigned long long)st.counters.copies,
                     st.counters.gpu_ns / 1e6, (unsigned long long)st.ret_mismatch, (unsigned long long)st.out_mismatch,
@@ -222,4 +224,17 @@ int cg_cap_replay_main(int argc, char **argv, const CgCapAdapter *a) {
     if (got < 0) fprintf(stderr, "replay: %s\n", cg_cap_replay_error(r));
     cg_cap_replay_close(r);
     return got < 0 ? 1 : worst ? 3 : 0;
+}
+
+int cg_cap_meta(const char *path, char *out, size_t n) {
+    if (!out || !n) return 0;
+    out[0] = 0;
+    const char *why = nullptr;
+    CapReader *r = cap_r_open(path, CAP_RD_SALVAGE, &why);
+    if (!r) return 0;
+    CapRec rec;
+    int ok = cap_r_next(r, &rec) > 0 && rec.type == CAP_R_META;
+    if (ok) snprintf(out, n, "%.*s", (int)strnlen((const char *)rec.p, rec.len), (const char *)rec.p);
+    cap_r_close(r);
+    return ok;
 }

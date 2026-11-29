@@ -57,6 +57,28 @@ typedef struct CgCapObjSize {
     uint32_t size;
 } CgCapObjSize;
 
+// Guest memory as the capture reads and restores it. NULL (the default): CradleKit's guest window (plat_win_*). A
+// runtime whose guest memory is still in plat_mem_* reservations (DKB) gives its own; guest address == host address
+// either way. States and protections are the window's (PLAT_WIN_FREE/RESERVED/COMMITTED, PLAT_WIN_R/W).
+typedef struct CgCapMem {
+    uint64_t base, size;        // the guest range a capture covers; the replay process must cover the same
+    // The page at addr: its state, protection (prot may be NULL) and the end of the run in that state (end may be NULL).
+    int (*state)(uint64_t addr, int *prot, uint64_t *end);
+    int (*read)(void *dst, uint64_t addr, size_t n);    // 1 when every byte was read, without a fault
+    // Optional: the pages of [addr, addr + n) written since they were last reported here, as plat_win_written (flags
+    // PLAT_WIN_PEEK when the table is not the recorder's own); UINT64_MAX when not tracked (hashed whole). NULL: none.
+    uint64_t (*written)(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int flags);
+    // Optional: a number that changes whenever a page's state changes, so that the recorder walks the states only
+    // then (NULL: at every sync point).
+    uint64_t (*generation)(void);
+    // Replay: free -> reserved, reserved -> committed (prot), protection; 1 on success. mark (optional): a CPU write
+    // the renderer has to see (the window's marks; NULL when its write watch sees the copy itself).
+    int (*reserve)(uint64_t addr, uint64_t n);
+    int (*commit)(uint64_t addr, uint64_t n, int prot);
+    int (*protect)(uint64_t addr, uint64_t n, int prot);
+    void (*mark)(uint64_t addr, uint64_t n);
+} CgCapMem;
+
 // ---- recording
 typedef struct CgCapRecHost {
     void *self;                 // passed back to every callback
@@ -73,6 +95,7 @@ typedef struct CgCapRecHost {
     const char *info;           // optional "key=value\n" lines stored in the capture (title, version, renderer)
     const CgCapObjSize *obj_sizes;
     uint32_t n_obj_sizes;
+    const CgCapMem *mem;        // NULL: the guest window
 } CgCapRecHost;
 
 // Where the pages that changed come from (README "Memory"):
@@ -149,6 +172,11 @@ typedef struct CgCapAdapter {
     void (*pool_write)(void *self, uint64_t pool, uint64_t offset, const void *data, uint64_t n);
     const CgCapObjSize *obj_sizes;   // as in CgCapRecHost: the larger size of the two is kept out of memory restores
     uint32_t n_obj_sizes;
+    const CgCapMem *mem;             // as in CgCapRecHost (NULL: the guest window, reserved when the process has not)
+    // 1: before each call, write the recorded bytes of the builders and state objects it reads (games copy those
+    // structs with their own code, which no call rebuilds). They are the recording renderer's representation: only
+    // for a replay into the renderer that made the capture.
+    int object_states;
 } CgCapAdapter;
 
 enum { CG_CAP_DUMP_NONE = 0, CG_CAP_DUMP_PNG = 1, CG_CAP_DUMP_RAW = 2 };
@@ -168,6 +196,7 @@ typedef struct CgCapReplayConfig {
 typedef struct CgCapFrameStats {
     uint64_t frame;             // the capture's frame number
     uint64_t calls, calls_skipped, cpu_ns, wall_ns;   // the frame's calls and the CPU and wall time spent in them
+    uint64_t rec_ns;            // the wall time the recorded run spent in the same top-level calls (RET records)
     uint64_t mem_bytes;         // guest memory restored during the frame
     uint64_t ret_mismatch, out_mismatch;   // results that differ from the recorded ones
     int has_image, has_diff;
@@ -198,6 +227,9 @@ void cg_cap_replay_close(CgCapReplay *r);
 int cg_cap_replay_main(int argc, char **argv, const CgCapAdapter *a);
 // Commands that need no renderer: info, verify, dump (calls as text), images (the capture's own images as PNG).
 int cg_cap_tool_main(int argc, char **argv);
+// The capture's META text (key=value lines, the recorder's and the host's info) into out, NUL-terminated: what a
+// replay process needs before it lays out its memory. 1 on success.
+int cg_cap_meta(const char *path, char *out, size_t n);
 
 // ---- images
 typedef struct CgCapDiff {

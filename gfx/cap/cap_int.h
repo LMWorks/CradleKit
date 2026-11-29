@@ -183,7 +183,27 @@ void cap_track_list(const CapTrack *t, void (*fn)(void *, uint64_t addr, uint64_
 void cap_track_add(CapTrack *t, uint64_t addr, uint64_t size, uint32_t type, uint32_t kind);
 uint64_t cap_track_pool_storage(const CapTrack *t, uint64_t pool, uint64_t *size);
 
+// An input whose arg has this bit is the state of object argument (arg & 0x7f), a builder or a state object, as it was
+// when the call ran: games copy these plain structs with their own code (a texture builder memcpy'd and changed), so
+// the calls alone do not rebuild them. The replay writes it before the call and leaves it (same-renderer bytes).
+#define CAP_IN_OBJSTATE 0x80u
+int cap_obj_state_type(uint32_t type);   // 1 for builders and state objects (cap_sig.cpp)
+
 // ---- guest memory helpers (cap_mem.cpp)
+// The memory the capture reads and restores: the host's CgCapMem, or the guest window's. Set by cg_cap_rec_init and
+// cg_cap_replay_open (one process records or replays, not both with different memories).
+extern const CgCapMem *cap_m;
+void cap_mem_use(const CgCapMem *m);   // NULL: the guest window
+static inline uint64_t cap_m_base(void) { return cap_m->base; }
+static inline uint64_t cap_m_size(void) { return cap_m->size; }
+static inline int cap_m_read(void *dst, uint64_t addr, size_t n) { return cap_m->read(dst, addr, n); }
+static inline int cap_m_state(uint64_t addr, int *prot, uint64_t *end) { return cap_m->state(addr, prot, end); }
+static inline void cap_m_mark(uint64_t addr, uint64_t n) {
+    if (cap_m->mark) cap_m->mark(addr, n);
+}
+// Writable page for a restore: commits it when only reserved; the protection to put back (-1: none needed), or -2
+// when the page cannot be written (outside the memory, or free and not reservable).
+int cap_mem_writable(uint64_t addr);
 // Copies src over the guest page at addr except the tracked ranges, making the page writable for the copy and
 // marking it written for the renderer's dirty source. zero: write zeros instead of src.
 void cap_mem_restore(const CapTrack *t, uint64_t addr, const uint8_t *src, uint64_t n, int zero);

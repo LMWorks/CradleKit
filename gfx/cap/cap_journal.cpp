@@ -17,6 +17,7 @@ namespace {
 enum { EP_OBJ = 0, EP_REC = 1 };
 struct Epoch {
     uint64_t obj = 0, last_used = 0, handle = 0;
+    uint64_t ctl_lo = 0, ctl_hi = 0;   // recordings: the control memory their handle lives in
     uint32_t refs = 0;
     uint8_t kind = EP_OBJ, superseded = 0, dead = 0, open = 0, has_handle = 0;
     std::vector<CapJEntry *> entries, referrers;
@@ -34,6 +35,8 @@ struct CapJournal {
     std::unordered_map<uint64_t, uint32_t> cur_obj, cur_rec, handles;
     std::unordered_map<uint64_t, CapJEntry *> keys;
     std::vector<uint32_t> rec_superseded;
+    std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> ctl;   // command buffer -> its control memory now
+    uint32_t sig_add_ctl = UINT32_MAX - 1;
     uint64_t frame = 0, ndead = 0, total = 0;
     int journal_cmd = 1;
     uint32_t keep = 4;
@@ -80,25 +83,44 @@ static void kill_entry(CapJournal *j, CapJEntry *e, std::vector<uint32_t> &work)
     }
 }
 
-// Ends epoch first (and those that lose their last reader with it). fini: the entries reading it end too.
+// A reader of a finalized object takes its own object with it: the Initialize of an object (it was made from the
+// finalized one), or any call on a builder or state object (its plain state now names something gone).
+static int spreads(CapJournal *j, const CapJEntry *e, uint32_t from) {
+    const Epoch &of = j->epochs[e->epoch];
+    if (!e->epoch || e->epoch == from || of.kind != EP_OBJ || of.dead) return 0;
+    const CapSig *s = cap_sig(e->sig);
+    return s && (s->p->cls == CG_CAP_C_INIT || cap_obj_state_type(s->obj0));
+}
+
+// Ends epoch first (and those that lose their last reader with it). fini: the entries reading it end too, and so do the
+// objects those entries belonged to (a buffer initialized from a builder whose pool was finalized is gone with it; a
+// replay would initialize it from a builder that no longer names a pool), with their own readers.
 static void kill_epochs(CapJournal *j, uint32_t first, int fini) {
     if (!first) return;
-    std::vector<uint32_t> work{first};
-    int top = 1;
-    while (!work.empty()) {
-        uint32_t id = work.back();
-        work.pop_back();
+    std::vector<uint32_t> work{first}, finis;
+    if (fini) finis.push_back(first);
+    while (!work.empty() || !finis.empty()) {
+        int top = work.empty();
+        uint32_t id;
+        if (top) id = finis.back(), finis.pop_back();
+        else id = work.back(), work.pop_back();
         Epoch &ep = j->epochs[id];
+        if (top) {   // a finalized object: its readers first (even when it is already dead)
+            std::vector<CapJEntry *> rs = ep.referrers;
+            for (CapJEntry *e : rs) {
+                if (e->dead) continue;
+                kill_entry(j, e, work);
+                if (spreads(j, e, id)) finis.push_back(e->epoch);
+            }
+        }
         if (ep.dead) continue;
         ep.dead = 1;
-        if (ep.has_handle) j->handles.erase(ep.handle);
+        if (ep.has_handle) {   // the handle's value may name a newer recording by now (the renderer reused it)
+            auto h = j->handles.find(ep.handle);
+            if (h != j->handles.end() && h->second == id) j->handles.erase(h);
+        }
         std::vector<CapJEntry *> es = ep.entries;
         for (CapJEntry *e : es) kill_entry(j, e, work);
-        if (fini && top) {
-            std::vector<CapJEntry *> rs = j->epochs[id].referrers;
-            for (CapJEntry *e : rs) kill_entry(j, e, work);
-        }
-        top = 0;
     }
 }
 
@@ -188,9 +210,31 @@ CapJEntry *cap_journal_call(CapJournal *j, uint32_t sig, const CgCapRegs *r, con
     uint64_t key = 0;
     uint32_t epoch;
     if (p->cls == CG_CAP_C_FINI) {
+        j->ctl.erase(obj);
         auto it = j->cur_obj.find(obj);
         if (it != j->cur_obj.end()) {
-            kill_epochs(j, it->second, 1);
+            // A finished recording outlives its command buffer (its handle stays valid until its control memory is
+            // reused; workers finalize their buffers after each job): the buffer's calls stay while such a recording
+            // does, and only the other readers end with it.
+            uint32_t id = it->second;
+            int held = 0;
+            for (CapJEntry *e : j->epochs[id].referrers)
+                if (!e->dead && j->epochs[e->epoch].kind == EP_REC && j->epochs[e->epoch].has_handle) held = 1;
+            if (held) {
+                std::vector<uint32_t> work, finis;
+                std::vector<CapJEntry *> rs = j->epochs[id].referrers;
+                for (CapJEntry *e : rs)
+                    if (!e->dead && !(j->epochs[e->epoch].kind == EP_REC && j->epochs[e->epoch].has_handle)) {
+                        kill_entry(j, e, work);
+                        if (spreads(j, e, id)) finis.push_back(e->epoch);
+                    }
+                for (uint32_t w : work)
+                    if (w != id) kill_epochs(j, w, 0);
+                for (uint32_t f : finis) kill_epochs(j, f, 1);
+                supersede(j, id);
+            } else {
+                kill_epochs(j, id, 1);
+            }
             j->cur_obj.erase(it);
         }
         auto rt = j->cur_rec.find(obj);
@@ -200,6 +244,21 @@ CapJEntry *cap_journal_call(CapJournal *j, uint32_t sig, const CgCapRegs *r, con
         }
         compact(j);
         return nullptr;
+    }
+    // A recording's handle lives in the control memory it was made in, and stays valid, however long unused, until
+    // that memory is given to a command buffer again: the superseded recordings made there end then.
+    if (j->sig_add_ctl == UINT32_MAX - 1) j->sig_add_ctl = cap_sig_find("nvnCommandBufferAddControlMemory");
+    if (sig == j->sig_add_ctl && r->x[2]) {
+        uint64_t lo = r->x[1], hi = r->x[1] + r->x[2];
+        j->ctl[obj] = {lo, hi};
+        std::vector<uint32_t> gone;
+        for (uint32_t id : j->rec_superseded) {
+            Epoch &ep = j->epochs[id];
+            // the new memory starts at or before the one the recording was made in: given again, not continued (a
+            // game adds the rest of a block after each recording; that later part leaves earlier recordings alone)
+            if (!ep.dead && !ep.refs && ep.ctl_hi && lo <= ep.ctl_lo && ep.ctl_lo < hi) gone.push_back(id);
+        }
+        for (uint32_t id : gone) kill_epochs(j, id, 0);
     }
     auto rt = j->cur_rec.find(obj);
     int rec_open = rt != j->cur_rec.end() && j->epochs[rt->second].open;
@@ -214,7 +273,7 @@ CapJEntry *cap_journal_call(CapJournal *j, uint32_t sig, const CgCapRegs *r, con
         epoch = rt->second;
     } else if (p->cls == CG_CAP_C_CMD) {
         epoch = obj_epoch(j, obj);   // outside a recording (memory added ahead): the latest of each proc is enough
-        key = mix(obj, sig);
+        key = mix(mix(obj, sig), epoch);   // per epoch: recordings of an earlier one keep the memory they were made in
     } else if (p->cls == CG_CAP_C_INIT || p->cls == CG_CAP_C_DEFAULTS) {
         auto it = j->cur_obj.find(obj);
         if (it != j->cur_obj.end()) supersede(j, it->second);
@@ -295,6 +354,8 @@ void cap_journal_ret(CapJournal *j, CapJEntry *e, uint32_t sig, const CgCapRegs 
     if (rt == j->cur_rec.end()) return;
     Epoch &ep = j->epochs[rt->second];
     ep.open = 0, ep.handle = x0, ep.has_handle = 1, ep.last_used = j->frame;
+    auto c = j->ctl.find(before->x[0]);
+    if (c != j->ctl.end()) ep.ctl_lo = c->second.first, ep.ctl_hi = c->second.second;
     j->handles[x0] = rt->second;
 }
 
@@ -308,7 +369,8 @@ void cap_journal_frame(CapJournal *j) {
     for (uint32_t id : j->rec_superseded) {
         Epoch &ep = j->epochs[id];
         if (ep.dead) continue;
-        if (!ep.refs && j->frame - ep.last_used > j->keep) kill_epochs(j, id, 0);
+        // without known control memory, by age: unused for keep frames
+        if (!ep.refs && !ep.ctl_hi && j->frame - ep.last_used > j->keep) kill_epochs(j, id, 0);
         else j->rec_superseded[k++] = id;
     }
     j->rec_superseded.resize(k);

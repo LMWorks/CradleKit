@@ -58,7 +58,7 @@ static void erase_overlap(CapTrack *t, uint64_t lo, uint64_t hi, int objects_onl
 
 void cap_track_add(CapTrack *t, uint64_t addr, uint64_t size, uint32_t type, uint32_t kind) {
     if (!addr || !size) return;
-    uint64_t base = plat_win_base(), wsize = plat_win_size();
+    uint64_t base = cap_m_base(), wsize = cap_m_size();
     if (base && (addr < base || addr - base >= wsize || size > wsize - (addr - base))) return;   // not guest memory
     auto it = t->live.find(addr);
     if (it != t->live.end() && it->second.end == addr + size && it->second.type == type && it->second.kind == kind)

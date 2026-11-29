@@ -126,6 +126,13 @@ class nvnCommandBufferSetDebugLabel other
 # use of the trees say enough (dkb-ps5 nvn_api_cmd.c:1996-2050, Orbitals nvn2.c:430-445, nvn_api_state.c:339-370).
 # Deferred binds keep the game's array and read it at submit, so their array is a plain pointer: guest memory is
 # brought up to date before the submit anyway.
+# The NVN2 program builder (Bananza builds its programs with it on the stack, one builder reused for each): the stage
+# list is read by the call, and the program's initialize reads the builder (so the journal keeps its epoch).
+sig nvnProgramBuilderSetShaders void obj:NVNprogramBuilder val in:size=16:count=1:elem=shaderdata
+sig nvnProgramInitializeFromBuilder val obj:NVNprogram obj:NVNprogramBuilder
+# NVNshaderDataExt {data, control, reserved}: 0x18 bytes (dkb-ps5 nvn_api_obj.c nvnProgramSetShadersExt), on the
+# stack; the journal replays it at a capture's start, long after that stack is gone
+sig nvnProgramSetShadersExt val obj:NVNprogram val in:size=24:count=1:elem=shaderdata
 sig nvnCommandBufferDrawMeshTasks void obj:NVNcommandBuffer val val
 sig nvnCommandBufferPushGraphicsConstants void obj:NVNcommandBuffer val val val in:size=1:count=3
 sig nvnCommandBufferPushComputeConstants void obj:NVNcommandBuffer val val val in:size=1:count=3

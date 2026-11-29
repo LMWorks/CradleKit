@@ -32,6 +32,7 @@ struct Item {
 struct Result {
     CgCapRegs before, after;
     uint32_t proc;
+    uint8_t depth;
 };
 
 struct Blob {
@@ -87,24 +88,14 @@ void write_guest(uint64_t addr, const uint8_t *src, uint64_t n) {
     while (n) {
         uint64_t page = addr & ~(PLAT_WIN_PAGE - 1), k = page + PLAT_WIN_PAGE - addr;
         if (k > n) k = n;
-        int prot = 0, st = plat_win_state(page, &prot, nullptr);
-        int back = -1;
-        if (st == PLAT_WIN_FREE) {
-            if (!plat_win_reserve(page, PLAT_WIN_PAGE)) goto next;
-            st = PLAT_WIN_RESERVED;
+        int back = cap_mem_writable(page);
+        if (back != -2) {
+            if (memcmp((void *)(uintptr_t)addr, src, k)) {
+                memcpy((void *)(uintptr_t)addr, src, k);
+                cap_m_mark(page, PLAT_WIN_PAGE);
+            }
+            if (back >= 0) cap_m->protect(page, PLAT_WIN_PAGE, back);
         }
-        if (st == PLAT_WIN_RESERVED) {
-            if (!plat_win_commit(page, PLAT_WIN_PAGE, PLAT_WIN_RW, PLAT_WIN_EAGER)) goto next;
-        } else if ((prot & PLAT_WIN_RW) != PLAT_WIN_RW) {
-            plat_win_protect(page, PLAT_WIN_PAGE, prot | PLAT_WIN_RW);
-            back = prot;
-        }
-        if (memcmp((void *)(uintptr_t)addr, src, k)) {
-            memcpy((void *)(uintptr_t)addr, src, k);
-            plat_win_mark_range(page, PLAT_WIN_PAGE);
-        }
-        if (back >= 0) plat_win_protect(page, PLAT_WIN_PAGE, back);
-    next:
         addr += k, src += k, n -= k;
     }
 }
@@ -217,11 +208,24 @@ void exec_call(CgCapReplay *r, Item &it, int fast) {
     }
     for (size_t i = 0; i < in.size(); i++) in[i].bytes = copies[i].data();
     if (s && !raw) cap_track_call(r->track, s, &recorded, in.data(), (int)in.size());
+    // A journal call may rebuild an object in memory the game has given back since (a builder on a heap block freed
+    // before the capture began): its pages are committed again, as they were when the call was made.
+    if (s && !raw && (c.flags & CAP_CALL_JOURNAL))
+        for (int i = 0; i < s->p->nargs && i < CAP_MAX_ARGS; i++) {
+            const CapArg *a = &s->args[i];
+            uint64_t v = s->isv[i] ? 0 : recorded.x[s->reg[i]], size = a->kind == CG_CAP_A_OBJ ? cap_track_size(r->track, a->type) : 0;
+            for (uint64_t pg = v & ~(PLAT_WIN_PAGE - 1); size && pg < v + size; pg += PLAT_WIN_PAGE)
+                if (cap_m_state(pg, nullptr, nullptr) != PLAT_WIN_COMMITTED) cap_mem_writable(pg);
+        }
     for (size_t i = 0; i < in.size(); i++) {
+        if ((in[i].arg & CAP_IN_OBJSTATE) && !r->ad.object_states) {
+            if (c.flags & CAP_CALL_JOURNAL) saved.emplace_back();
+            continue;
+        }
         if (s && !raw && in[i].arg < s->p->nargs) translate_elems(r, &s->args[in[i].arg], copies[i].data(), in[i].len);
-        if (c.flags & CAP_CALL_JOURNAL) {
-            saved.emplace_back(in[i].len);
-            if (!plat_win_read(saved.back().data(), in[i].addr, in[i].len)) saved.back().clear();
+        if (c.flags & CAP_CALL_JOURNAL) {   // put back after, except object states (they stay)
+            saved.emplace_back((in[i].arg & CAP_IN_OBJSTATE) ? 0 : in[i].len);
+            if (!saved.back().empty() && !cap_m_read(saved.back().data(), in[i].addr, in[i].len)) saved.back().clear();
         }
         write_guest(in[i].addr, copies[i].data(), in[i].len);
     }
@@ -262,7 +266,7 @@ void exec_call(CgCapReplay *r, Item &it, int fast) {
     for (size_t i = 0; i < saved.size(); i++)
         if (!saved[i].empty()) write_guest(in[i].addr, saved[i].data(), saved[i].size());
     Result res;
-    res.before = recorded, res.after = regs, res.proc = c.proc;
+    res.before = recorded, res.after = regs, res.proc = c.proc, res.depth = c.depth;
     r->results[c.seq] = res;
     if (r->pt_mode) plat_mutex_unlock(&r->lock);
     if (!it.nested.empty()) {   // the renderer never called the callback: the game's calls come after
@@ -305,6 +309,7 @@ void exec_ret(CgCapReplay *r, const uint8_t *p, uint32_t len) {
     }
     Result res = f->second;
     r->results.erase(f);
+    if (!res.depth) r->fs.rec_ns += rr.dur_ns;
     const ProcMap &pm = r->procs[res.proc];
     const CapSig *s = pm.sig != UINT32_MAX ? cap_sig(pm.sig) : nullptr;
     if (!s || (s->p->flags & CG_CAP_F_RAW)) return;
@@ -337,7 +342,7 @@ void exec_ret(CgCapReplay *r, const uint8_t *p, uint32_t len) {
         at += sizeof b;
         if (at + b.len > len) break;
         std::vector<uint8_t> now(b.len);
-        if (plat_win_read(now.data(), b.addr, b.len) && memcmp(now.data(), p + at, b.len)) r->fs.out_mismatch++;
+        if (cap_m_read(now.data(), b.addr, b.len) && memcmp(now.data(), p + at, b.len)) r->fs.out_mismatch++;
         at += round8(b.len);
     }
 }
@@ -352,8 +357,8 @@ int exec_state(CgCapReplay *r, const Item &it) {
         const char *b = strstr((const char *)p, "win_base="), *z = strstr((const char *)p, "win_size=");
         if (b) base = strtoull(b + 9, nullptr, 0);
         if (z) size = strtoull(z + 9, nullptr, 0);
-        if (base != plat_win_base() || size != plat_win_size())
-            return fail(r, "the capture's guest window is %#llx+%#llx, this process's differs", base, size);
+        if (base != cap_m_base() || size != cap_m_size())
+            return fail(r, "the capture's guest memory is %#llx+%#llx, this process's differs", base, size);
         return 1;
     }
     case CAP_R_PROC: {
@@ -656,7 +661,8 @@ CgCapReplay *cg_cap_replay_open(const CgCapReplayConfig *cfg, const CgCapAdapter
         if (why) *why = "no capture path or no adapter call";
         return nullptr;
     }
-    if (!plat_win_base() && !plat_win_init(why)) return nullptr;
+    if (!a->mem && !plat_win_base() && !plat_win_init(why)) return nullptr;
+    cap_mem_use(a->mem);
     const char *rwhy = nullptr;
     CapReader *rd = cap_r_open(cfg->path, cfg->salvage ? CAP_RD_SALVAGE : 0, &rwhy);
     if (!rd) {

@@ -60,7 +60,10 @@ ones that return a GPU address or a handle.
 
 ### Memory
 
-Guest address == host address inside CradleKit's window, so pages are restored where they were. At a capture's start
+Guest address == host address inside CradleKit's window, so pages are restored where they were. A runtime whose guest
+memory is not in the window yet passes a `CgCapMem` (`CgCapRecHost.mem`, `CgCapAdapter.mem`): its range, page states,
+reads, written pages, a generation that changes with the page states (the walk is skipped while it does not), and the
+replay's commit and protect; DKB's (`runtime/cap_dkb.c`) covers its `plat_mem_*` reservations. At a capture's start
 the recorder walks the window (`plat_win_state`) and stores every committed page (`REGION`, then `PAGES`/`ZERO`);
 before each sync call it stores the pages whose 128-bit hash changed. Which pages are hashed:
 
@@ -94,7 +97,13 @@ the calls that built the objects alive now. Calls are grouped in epochs: an obje
 to the next one or its Finalize; a command buffer's recording from BeginRecording to the next. An entry holds a
 reference on the epochs of the other objects it reads (a texture's Initialize its builder, RegisterTexture its texture
 and view, CallCommands other recordings). An epoch goes when it is superseded and nothing alive reads it, or, with
-its readers, at Finalize; a recording goes when its handle was not submitted for `cmd_keep_frames` (4). Register calls
+its readers, at Finalize (and a reader that is an Initialize, or a call on a builder or state object, takes its own
+object with it: a buffer made from a builder whose pool is gone). A finished recording outlives its command buffer's
+Finalize and stays, however long unused, until control memory starting at or before the one it was made in is added
+again (its handle lives there; DKB records a worker's jobs on a buffer it finalizes after each and calls dormant
+recordings minutes later); a recording whose control memory is unknown goes when its handle was not submitted for
+`cmd_keep_frames` (4). Builders and state objects an argument names (not the one a call acts on) are recorded with
+their bytes (`CAP_IN_OBJSTATE`): games copy these structs with their own code. Register calls
 keep one entry per slot, getters one per question. Over 2,000 streamed textures and 300 frames of recordings the
 journal keeps 63 of 8,105 calls (`t_cap_units`). At the start the recorder writes the live objects (`LIVE`), the
 memory, then the journal's calls (between `JOURNAL begin/end`), which the replay runs first, their inputs written
@@ -123,6 +132,7 @@ such "serial" item (memory, queue work, object state). Frame 0 (with the journal
 fast-forwards: earlier frames run without queue work and waits (state and memory only).
 
 Measurement: each frame reports its calls, the CPU time spent inside them (`plat_self_cpu_ns`) and the wall time, the
+wall time the recorded run spent in the same top-level calls (`rec_ns`, from the RET records), the
 memory restored, and the adapter's `CgCapCounters` (passes, draws, dispatches, copies, GPU ns, named extras).
 `cg_cap_replay_main` prints them and writes `<tag>-frames.tsv`.
 
@@ -200,7 +210,8 @@ What each renderer needs (file:line in the trees as of 2026-11-29). Common to al
 runtime's own executable (its renderer, its shader provider, its `plat_config` window), started with the capture
 instead of the game.
 
-**DKB** (`dkb-ps5/runtime`):
+**DKB** (wired in `dkb-cradle/runtime/cap_dkb.c`, 2026-11-29: `DKB_CAPTURE`, `dkb --replay`, `dkb --cap`; notes below
+are the original plan against `dkb-ps5/runtime`):
 - Recording: wrap in `nvn_proc_address` (`nvn_procs.c:51`), which both `nvnBootstrapLoader` (`ov_gfx.c:235-258`) and
   `nvnDeviceGetProcAddress` (`nvn_procs.c:75`) use; `make_proc` = `hostfn_register` (`nvn_procs.c:45`, procs are
   `void nvnp_X(Cpu *)`, `nvn_api.h:13`); layout `{0, 512, 16}` (`cpu.h:8-31`). `read_present`: `vk_present_capture`
@@ -254,7 +265,13 @@ Windows 11 (mingw build); PS5 compiled only.
 
 ## Not done / limits
 
-- Nothing wires it into DKB, Orbitals or Grapnel yet (above); no real game has been captured.
+- DKB is wired (dkb-cradle); Orbitals and Grapnel are not. What only DKB's GPU holds when a capture starts (GPU-only
+  pools in its GPU window, render targets in images of their own) is not given to `cg_cap_rec_gpu_data` yet, and its
+  new images start empty in a replay: a gameplay capture replays the HUD but not the 3D scene (2026-11-29).
+- A capture's size is mostly the first snapshot (about 1.2 GiB of 4 GiB of committed heap in DKB's first gameplay)
+  and the pages written between sync points (about 25 MiB a frame there: some 260 sync points a frame).
+- The journal keeps every setter of state objects that are set again without SetDefaults (DKB's opening: 1.2 million
+  live entries, mostly `nvnChannelMaskStateSetChannelMask`): a mid-game capture's frame 0 replays them all.
 - Values a renderer chose that the game stores in guest memory (bindless texture handles in a uniform buffer, GPU
   addresses inside indirect or descriptor data) are not translated: the replay renderers must agree on those
   encodings (DKB and Orbitals do: GPU address == guest address for CPU-visible pools, handle = sampler << 20 | id).

@@ -62,6 +62,8 @@ struct Rec {
     std::unordered_map<CapHash, uint64_t, HashKey, HashEq> blobs;
     uint64_t nblobs = 0;
     std::vector<Run> runs;
+    uint64_t walk_gen = 0;                           // the memory's generation at the last walk
+    int walked = 0;
     std::vector<uint8_t> sig_emitted;
     std::vector<uint8_t> tid_emitted;
     std::vector<uint8_t> gpu_buf;                    // CAP_R_GPUMEM records collected during flush_gpu
@@ -141,6 +143,9 @@ void read_bufs(const CapSig *s, const CgCapRegs *r, int out, Bufs *b) {
         uint8_t k = s->args[i].kind;
         int want = out ? k == CG_CAP_A_OUT : (k == CG_CAP_A_IN || k == CG_CAP_A_STR || k == CG_CAP_A_OBJARR);
         if (want && cap_arg_value(s, i, r)) total += sizes[i] = (size_t)cap_arg_bytes(s, i, r);
+        // a builder or state object read by the call (not the one it acts on): its bytes (CAP_IN_OBJSTATE)
+        if (!out && i > 0 && k == CG_CAP_A_OBJ && cap_obj_state_type(s->args[i].type) && cap_arg_value(s, i, r))
+            total += sizes[i] = cap_obj_type(s->args[i].type)->size;
     }
     if (!total) return;
     b->data.resize(total);
@@ -148,8 +153,9 @@ void read_bufs(const CapSig *s, const CgCapRegs *r, int out, Bufs *b) {
     for (int i = 0; i < s->p->nargs && i < CAP_MAX_ARGS; i++) {
         if (!sizes[i]) continue;
         uint64_t addr = cap_arg_value(s, i, r);
-        if (!plat_win_read(&b->data[at], addr, sizes[i])) continue;   // not guest memory: the value alone is kept
-        b->in[b->n++] = CapInput{(uint8_t)i, (uint32_t)sizes[i], addr, nullptr};
+        if (!cap_m_read(&b->data[at], addr, sizes[i])) continue;   // not guest memory: the value alone is kept
+        uint8_t arg = (uint8_t)(i | (s->args[i].kind == CG_CAP_A_OBJ ? CAP_IN_OBJSTATE : 0));
+        b->in[b->n++] = CapInput{arg, (uint32_t)sizes[i], addr, nullptr};
         at += sizes[i];
     }
     at = 0;
@@ -219,7 +225,7 @@ void put_ret(uint64_t seq, uint64_t dur, const CgCapRegs *after, const Bufs *out
 
 // ---- guest memory (lock held)
 CapHash *hash_slot(uint64_t addr) {
-    uint64_t idx = (addr - plat_win_base()) / PAGE, c = idx / CHUNK_PAGES;
+    uint64_t idx = (addr - cap_m_base()) / PAGE, c = idx / CHUNK_PAGES;
     if (c >= R->hashes.size()) return nullptr;
     if (!R->hashes[c]) R->hashes[c] = (CapHash *)calloc(CHUNK_PAGES, sizeof(CapHash));
     return R->hashes[c] ? &R->hashes[c][idx % CHUNK_PAGES] : nullptr;
@@ -270,7 +276,7 @@ int page_have(uint64_t a, const uint8_t *buf, int silent) {
     if (it != R->blobs.end()) {
         R->refs.push_back(CapRRef{a, it->second});
         R->st.pages_dedup++;
-        if (R->refs.size() >= 4096) flush_refs();
+        if (R->refs.size() >= 4096) flush_batch(), flush_refs();   // a ref may name a page of the open batch
         return 1;
     }
     if (R->batch_n && (R->batch_addr + (uint64_t)R->batch_n * PAGE != a || R->batch_n == BATCH_PAGES)) flush_batch();
@@ -297,7 +303,7 @@ uint64_t pages_all(uint64_t a, uint64_t e) {
     uint64_t n = 0;
     for (uint64_t p = a; p < e; p += N * PAGE) {
         uint64_t k = (e - p) / PAGE < N ? (e - p) / PAGE : N;
-        if (plat_win_read(big.data(), p, k * PAGE)) {
+        if (cap_m_read(big.data(), p, k * PAGE)) {
             for (uint64_t i = 0; i < k; i++) {
                 cap_mem_mask(R->track, p + i * PAGE, &big[i * PAGE]);
                 n += page_have(p + i * PAGE, &big[i * PAGE], 0);
@@ -313,11 +319,16 @@ uint64_t pages_all(uint64_t a, uint64_t e) {
 // replay only ever adds memory, so runs that became free need no record). Pages that stopped being committed lose
 // their hash, so that they are recorded again (as zeros) when committed again.
 void walk_regions() {
+    if (cap_m->generation) {   // nothing was committed, decommitted or protected since the last walk
+        uint64_t g = cap_m->generation();
+        if (R->walked && g == R->walk_gen) return;
+        R->walk_gen = g, R->walked = 1;
+    }
     std::vector<Run> now;
-    uint64_t base = plat_win_base(), end = base + plat_win_size();
+    uint64_t base = cap_m_base(), end = base + cap_m_size();
     for (uint64_t a = base, e; a < end; a = e) {
         int prot = 0;
-        int st = plat_win_state(a, &prot, &e);
+        int st = cap_m_state(a, &prot, &e);
         if (e <= a) e = a + PAGE;
         if (st != PLAT_WIN_FREE) now.push_back(Run{a, e, st, prot});
     }
@@ -334,7 +345,7 @@ void walk_regions() {
         if (g.state != PLAT_WIN_COMMITTED) continue;
         for (uint64_t a = g.addr; a < g.end;) {
             uint64_t e;
-            int st = plat_win_state(a, nullptr, &e);
+            int st = cap_m_state(a, nullptr, &e);
             if (e <= a || e > g.end) e = g.end;
             if (st != PLAT_WIN_COMMITTED)
                 for (uint64_t p = a; p < e; p += PAGE) {
@@ -361,7 +372,7 @@ uint64_t mem_sync(int full) {
             if (e > r.end) e = r.end;
             uint64_t got = UINT64_MAX;
             if (!full && R->cfg.mem_mode != CG_CAP_MEM_HASH)
-                got = plat_win_written(a, e - a, R->pagebuf.data(), CHUNK_PAGES, peek);
+                got = cap_m->written ? cap_m->written(a, e - a, R->pagebuf.data(), CHUNK_PAGES, peek) : UINT64_MAX;
             if (got == UINT64_MAX) {
                 n += pages_all(a, e);
             } else {
@@ -381,8 +392,8 @@ void put_meta() {
     int n = snprintf(m, sizeof m,
                      "format=%u\nlibrary=cradlegfx %u.%u\nwin_base=%#llx\nwin_size=%#llx\nhost_page=%llu\n"
                      "mem_mode=%d\nframes=%u\nsync_all=%d\njournal_cmd=%d\ncall_style=%d\n",
-                     CG_CAP_FORMAT_VERSION, (unsigned)(cg_version() >> 16), (unsigned)(cg_version() & 0xffff), (unsigned long long)plat_win_base(),
-                     (unsigned long long)plat_win_size(), (unsigned long long)plat_win_host_page(), R->cfg.mem_mode,
+                     CG_CAP_FORMAT_VERSION, (unsigned)(cg_version() >> 16), (unsigned)(cg_version() & 0xffff), (unsigned long long)cap_m_base(),
+                     (unsigned long long)cap_m_size(), (unsigned long long)plat_win_host_page(), R->cfg.mem_mode,
                      R->frames_req, R->cfg.sync_all, !R->cfg.no_journal_cmd, R->host.call_style);
     if (R->host.info) snprintf(m + n, sizeof m - (size_t)n, "%s", R->host.info);
     put_text(CAP_R_META, m);
@@ -423,12 +434,13 @@ int begin_capture() {
     R->blobs.clear();
     R->nblobs = 0;
     R->runs.clear();
+    R->walked = 0;
     for (CapHash *&h : R->hashes) free(h), h = nullptr;
-    R->hashes.assign((plat_win_size() / PAGE + CHUNK_PAGES - 1) / CHUNK_PAGES, nullptr);
+    R->hashes.assign((cap_m_size() / PAGE + CHUNK_PAGES - 1) / CHUNK_PAGES, nullptr);
     if (R->track) cap_track_free(R->track);
     R->track = cap_track_new();
     memset(&R->st, 0, sizeof R->st);
-    if (R->cfg.arm_watch) plat_win_watch(plat_win_base(), plat_win_size(), PLAT_WIN_SRC_DEFAULT);
+    if (R->cfg.arm_watch && !R->host.mem) plat_win_watch(plat_win_base(), plat_win_size(), PLAT_WIN_SRC_DEFAULT);
     put_meta();
     for (uint32_t i = 1; i < cap_obj_type_count(); i++) {
         const CapObjType *t = cap_obj_type(i);
@@ -658,7 +670,8 @@ void cg_cap_regs_to_ctx(const CgCapCpuLayout *l, void *ctx, const CgCapRegs *r) 
 // ---- public interface
 int cg_cap_rec_init(const CgCapRecHost *host, const CgCapRecConfig *cfg) {
     if (R || !host || !host->make_proc) return R != nullptr;
-    if (!plat_win_base()) return 0;   // the guest window must be up: captures are of its memory
+    if (!host->mem && !plat_win_base()) return 0;   // the guest window must be up: captures are of its memory
+    cap_mem_use(host->mem);
     Rec *r = new Rec;
     r->host = *host;
     if (cfg) r->cfg = *cfg;

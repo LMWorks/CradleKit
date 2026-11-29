@@ -111,10 +111,10 @@ uint64_t cap_arg_bytes(const CapSig *s, int i, const CgCapRegs *r) {
         uint64_t p = cap_arg_value(s, i, r);
         char buf[256];
         for (uint64_t n = 0; n < 4096; n += sizeof buf) {
-            if (!plat_win_read(buf, p + n, sizeof buf)) {
+            if (!cap_m_read(buf, p + n, sizeof buf)) {
                 for (uint64_t k = 0; k < sizeof buf; k++) {   // the tail of a page: byte by byte
                     char ch;
-                    if (!plat_win_read(&ch, p + n + k, 1)) return 0;
+                    if (!cap_m_read(&ch, p + n + k, 1)) return 0;
                     if (!ch) return n + k + 1;
                 }
                 continue;
@@ -145,3 +145,15 @@ const char *cap_kind_name(uint8_t k) {
 }
 
 uint64_t cap_now_ns(void) { return plat_now_ns(); }
+
+int cap_obj_state_type(uint32_t type) {
+    static int8_t memo[256];
+    if (type >= 256) return 0;
+    if (!memo[type]) {
+        const CapObjType *t = cap_obj_type(type);
+        size_t n = t && t->name ? strlen(t->name) : 0;
+        int yes = t && t->size && ((n > 7 && !strcmp(t->name + n - 7, "Builder")) || (n > 5 && !strcmp(t->name + n - 5, "State")));
+        memo[type] = yes ? 1 : -1;
+    }
+    return memo[type] > 0;
+}

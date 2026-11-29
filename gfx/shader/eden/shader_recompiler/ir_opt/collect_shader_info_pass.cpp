@@ -455,7 +455,13 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::GetAttributeU32:
         info.loads.mask[static_cast<size_t>(inst.Arg(0).Attribute())] = true;
         break;
+    case IR::Opcode::GetAttributeAtOffset:   // (cradlekit)
+        info.loads.mask[static_cast<size_t>(inst.Arg(0).Attribute())] = true;
+        info.uses_interpolate_at_offset = true;
+        info.uses_derivatives = true;   // (the fragment w at the offset)
+        break;
     case IR::Opcode::SetAttribute:
+    case IR::Opcode::GetOutputAttribute:   // (cradlekit: read back, so declared as written)
         info.stores.mask[static_cast<size_t>(inst.Arg(0).Attribute())] = true;
         break;
     case IR::Opcode::GetPatch:

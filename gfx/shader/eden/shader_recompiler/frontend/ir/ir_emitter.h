@@ -82,6 +82,10 @@ public:
 
     [[nodiscard]] F32 GetAttribute(IR::Attribute attribute);
     [[nodiscard]] F32 GetAttribute(IR::Attribute attribute, const U32& vertex);
+    // (cradlekit) a fragment input interpolated at an offset from the pixel centre (GLSL interpolateAtOffset)
+    [[nodiscard]] F32 GetAttributeAtOffset(IR::Attribute attribute, const Value& offset);
+    // (cradlekit) a tessellation control program's own output of a vertex (ALD.O)
+    [[nodiscard]] F32 GetOutputAttribute(IR::Attribute attribute, const U32& vertex);
     [[nodiscard]] U32 GetAttributeU32(IR::Attribute attribute);
     [[nodiscard]] U32 GetAttributeU32(IR::Attribute attribute, const U32& vertex);
     void SetAttribute(IR::Attribute attribute, const F32& value, const U32& vertex);

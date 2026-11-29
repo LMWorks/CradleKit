@@ -340,6 +340,14 @@ F32 IREmitter::GetAttribute(IR::Attribute attribute, const U32& vertex) {
     return Inst<F32>(Opcode::GetAttribute, attribute, vertex);
 }
 
+F32 IREmitter::GetAttributeAtOffset(IR::Attribute attribute, const Value& offset) {
+    return Inst<F32>(Opcode::GetAttributeAtOffset, attribute, offset);
+}
+
+F32 IREmitter::GetOutputAttribute(IR::Attribute attribute, const U32& vertex) {
+    return Inst<F32>(Opcode::GetOutputAttribute, attribute, vertex);
+}
+
 U32 IREmitter::GetAttributeU32(IR::Attribute attribute) {
     return GetAttributeU32(attribute, Imm32(0));
 }

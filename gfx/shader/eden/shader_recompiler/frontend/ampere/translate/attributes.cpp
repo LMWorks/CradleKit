@@ -14,15 +14,33 @@ void Visitor::Attributes() {
     const u32 op{x.Opcode()};
     switch (op) {
     case 0x326:
-    case 0x526: {   // IPA Rd, a[addr] (64-71, words) or a[URa + addr] (0x526, URa at 24-29); sample location 76-77
-                    // (default, centroid, offset), frequency 78-79 (pass, constant)
-        if (x.Bits(76, 2) == 2) {
-            Fail("IPA at an offset");
-        }
+    case 0x526:
+    case 0x926:
+    case 0xb26: {   // IPA Rd, a[addr] (64-71, words) or a[URa + addr] (0x526, URa at 24-29); sample location 76-77
+                    // (default, centroid, offset), frequency 78-79 (pass, constant). .OFFSET's offset is B (a register at
+                    // 32, an immediate in 0x926, a constant in 0xb26; nvdisasm's operands): x in the low half, y in the
+                    // high one, signed 4.12 fixed point from the pixel centre (NAK's nak_nir_lower_fs_inputs packs it so)
         const IR::Attribute attribute{static_cast<IR::Attribute>(x.Bits(64, 8))};
         const bool indexed{op == 0x526 && x.Bits(24, 6) != URZ};
+        const bool at_offset{x.Bits(76, 2) == 2};
+        IR::Value offset;
+        if (at_offset) {
+            if (indexed) {
+                Fail("IPA at an offset of an indexed attribute");
+            }
+            const Src s{op == 0x526 ? Src{SrcKind::Reg, x.Bits(32, 8)} : One(false, false, false)};
+            const IR::U32 packed{Get(s)};
+            const auto axis = [&](u32 at) {
+                return ir.FPMul(IR::F32{ir.ConvertSToF(32, 32, ir.BitFieldExtract(packed, ir.Imm32(at), ir.Imm32(16u), true))},
+                                ir.Imm32(1.0f / 4096.0f));
+            };
+            offset = ir.CompositeConstruct(axis(0), axis(16));
+        } else if (op == 0x926 || op == 0xb26) {
+            Fail("IPA form");
+        }
+        const auto read = [&](IR::Attribute a) { return at_offset ? ir.GetAttributeAtOffset(a, offset) : ir.GetAttribute(a); };
         IR::F32 value{indexed ? ir.GetAttributeIndexed(ir.IAdd(UR(x.Bits(24, 6)), ir.Imm32(x.Bits(64, 8) * 4)))
-                              : ir.GetAttribute(attribute)};
+                              : read(attribute)};
         const bool is_legacy{IR::IsLegacyAttribute(attribute)};
         if (!indexed && (IR::IsGeneric(attribute) || is_legacy)) {
             // A perspective attribute is read divided by w, as by Maxwell's IPA.PASS: the program multiplies by 1/w
@@ -40,17 +58,25 @@ void Visitor::Attributes() {
                 is_perspective = effective == PixelImap::Perspective || effective == PixelImap::Unused;
             }
             if (is_perspective) {
-                value = ir.FPMul(value, ir.GetAttribute(IR::Attribute::PositionW));
+                value = ir.FPMul(value, read(IR::Attribute::PositionW));
             }
         }
         SetRF(x.Rd(), value);
         return;
     }
     case 0x321: {   // ALD Rd, a[Ra + addr], vtx: addr 40-49, vertex 32-39, count - 1 74-75, patch 76, physical 77, output 79
-        if (x.Bit(79)) {
-            Fail("ALD of an output");
-        }
+                    // (a tessellation control program reading its own outputs: of the vertex, or its patch's)
         const u32 address{x.Bits(40, 10)};
+        if (x.Bit(79) && !x.Bit(76)) {
+            if (env.ShaderStage() != Stage::TessellationControl || x.Ra() != RZ || address % 4 != 0) {
+                Fail("ALD of an output");
+            }
+            const IR::U32 vtx{R(x.Rb())};
+            for (u32 i = 0; i < x.Bits(74, 2) + 1u; ++i) {
+                if (x.Rd() != RZ) SetRF(x.Rd() + i, ir.GetOutputAttribute(static_cast<IR::Attribute>(address / 4 + i), vtx));
+            }
+            return;
+        }
         const u32 count{x.Bits(74, 2) + 1};
         const bool patch{x.Bit(76)};
         const IR::U32 vertex{R(x.Rb())};
@@ -71,6 +97,47 @@ void Visitor::Attributes() {
         for (u32 i = 0; i < count; ++i) {
             const IR::U32 at{ir.IAdd(R(x.Ra()), ir.Imm32(address + i * 4))};
             if (x.Rd() != RZ) SetRF(x.Rd() + i, ir.GetAttributeIndexed(at, vertex));
+        }
+        return;
+    }
+    case 0x521:
+    case 0x522: {   // ALD Rd, a[URa + addr], vtx (32) / AST a[URa + addr], data (32), vtx (64): URa at 24-29, addr signed
+                    // at 40-50, count - 1 74-75, patch 76, output 79 (ALD; nvdisasm's text of each bit, no physical
+                    // form): the attribute at the address the uniform register and the offset make
+        const bool load{op == 0x521};
+        const u32 ureg{x.Bits(24, 6)};
+        const s32 offset{static_cast<s32>(x.SBits(40, 11))};
+        const u32 count{x.Bits(74, 2) + 1};
+        const bool patch{x.Bit(76)};
+        const IR::U32 vertex{R(load ? x.Rb() : x.Rc())};
+        if (ureg == URZ) {   // (a constant address: the plain forms)
+            if (offset < 0 || offset % 4 != 0 || (load && x.Bit(79) && !patch)) {
+                Fail("ALD / AST of a uniform address");
+            }
+            for (u32 i = 0; i < count; ++i) {
+                const u32 word{static_cast<u32>(offset) / 4 + i};
+                if (load) {
+                    const IR::F32 v{patch ? ir.GetPatch(static_cast<IR::Patch>(word))
+                                          : ir.GetAttribute(static_cast<IR::Attribute>(word), vertex)};
+                    if (x.Rd() != RZ) SetRF(x.Rd() + i, v);
+                } else {
+                    const IR::F32 v{x.Rb() == RZ ? ir.Imm32(0.0f) : RF(x.Rb() + i)};
+                    patch ? ir.SetPatch(static_cast<IR::Patch>(word), v)
+                          : ir.SetAttribute(static_cast<IR::Attribute>(word), v, vertex);
+                }
+            }
+            return;
+        }
+        if (patch || (load && x.Bit(79))) {
+            Fail("ALD / AST of a patch or an output at a uniform register's address");
+        }
+        for (u32 i = 0; i < count; ++i) {
+            const IR::U32 at{ir.IAdd(UR(ureg), ir.Imm32(offset + static_cast<s32>(i * 4)))};
+            if (load) {
+                if (x.Rd() != RZ) SetRF(x.Rd() + i, ir.GetAttributeIndexed(at, vertex));
+            } else {
+                ir.SetAttributeIndexed(at, x.Rb() == RZ ? ir.Imm32(0.0f) : RF(x.Rb() + i), vertex);
+            }
         }
         return;
     }

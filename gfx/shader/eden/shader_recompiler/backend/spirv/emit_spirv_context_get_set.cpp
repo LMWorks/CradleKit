@@ -321,6 +321,27 @@ Id EmitGetCbufU32x2(EmitContext& ctx, const IR::Value& binding, const IR::Value&
     }
 }
 
+// (cradlekit) A fragment input at an offset from the pixel centre: a float generic by GLSL's InterpolateAtOffset; the
+// fragment's w (1 / w, screen-linear) moved along its derivatives; anything else as read at the centre
+Id EmitGetAttributeAtOffset(EmitContext& ctx, IR::Attribute attr, Id offset) {
+    const u32 element{static_cast<u32>(attr) % 4};
+    if (IR::IsGeneric(attr)) {
+        const u32 index{IR::GenericAttributeIndex(attr)};
+        const auto& generic{ctx.input_generics.at(index)};
+        if (ValidId(generic.id) && generic.load_op == InputGenericLoadOp::None &&
+            !ctx.runtime_info.point_coord_generics.test(index) && !ctx.noperspective_as_smooth_inputs[index]) {
+            const Id pointer{AttrPointer(ctx, generic.pointer_type, Id{}, generic.id, ctx.Const(element))};
+            return ctx.OpInterpolateAtOffset(ctx.F32[1], pointer, offset);
+        }
+    } else if (attr == IR::Attribute::PositionW && ValidId(ctx.input_position)) {
+        const Id w{ctx.OpLoad(ctx.F32[1], ctx.OpAccessChain(ctx.input_f32, ctx.input_position, ctx.Const(3u)))};
+        const Id dx{ctx.OpDPdxFine(ctx.F32[1], w)}, dy{ctx.OpDPdyFine(ctx.F32[1], w)};
+        const Id ox{ctx.OpCompositeExtract(ctx.F32[1], offset, 0u)}, oy{ctx.OpCompositeExtract(ctx.F32[1], offset, 1u)};
+        return ctx.OpFAdd(ctx.F32[1], w, ctx.OpFAdd(ctx.F32[1], ctx.OpFMul(ctx.F32[1], dx, ox), ctx.OpFMul(ctx.F32[1], dy, oy)));
+    }
+    return EmitGetAttribute(ctx, attr, Id{});
+}
+
 Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, Id vertex) {
     const u32 element{static_cast<u32>(attr) % 4};
     if (IR::IsGeneric(attr)) {
@@ -458,6 +479,29 @@ void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, Id value, [[maybe_un
     }
 
     ctx.OpStore(output->pointer, value);
+}
+
+// (cradlekit) A tessellation control program's output of the given vertex: the generics and the position (anything
+// else as 0); another stage has no per-vertex output arrays to read
+Id EmitGetOutputAttribute(EmitContext& ctx, IR::Attribute attr, Id vertex) {
+    if (ctx.stage != Stage::TessellationControl) {
+        throw NotImplementedException("Output read outside a tessellation control program");
+    }
+    const u32 element{static_cast<u32>(attr) % 4};
+    if (IR::IsGeneric(attr)) {
+        const u32 index{IR::GenericAttributeIndex(attr)};
+        const GenericElementInfo& info{ctx.output_generics.at(index).at(IR::GenericAttributeElement(attr))};
+        if (Sirit::ValidId(info.id)) {
+            const Id pointer{info.num_components == 1
+                                 ? ctx.OpAccessChain(ctx.output_f32, info.id, vertex)
+                                 : ctx.OpAccessChain(ctx.output_f32, info.id, vertex,
+                                                     ctx.Const(IR::GenericAttributeElement(attr) - info.first_element))};
+            return ctx.OpLoad(ctx.F32[1], pointer);
+        }
+    } else if (attr >= IR::Attribute::PositionX && attr <= IR::Attribute::PositionW) {
+        return ctx.OpLoad(ctx.F32[1], ctx.OpAccessChain(ctx.output_f32, ctx.output_position, vertex, ctx.Const(element)));
+    }
+    return ctx.Const(0.0f);
 }
 
 Id EmitGetAttributeIndexed(EmitContext& ctx, Id offset, Id vertex) {

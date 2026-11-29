@@ -114,7 +114,7 @@ bool WritesRd(u32 op) {
     case Op::BRA: case Op::BRX: case Op::BRXU: case Op::EXIT: case Op::KILL: case Op::CALL: case Op::RET:
     case Op::BSSY: case Op::BSYNC: case Op::BREAK: case Op::YIELD: case Op::WARPSYNC: case Op::NOP: case Op::DEPBAR:
     case Op::ERRBAR: case Op::BMOV_R: case Op::BMOV_B:
-    case 0x386: case 0x986: case 0x387: case 0x987: case 0x388: case 0x988: case 0x98e: case 0x322: case 0x927:
+    case 0x386: case 0x986: case 0x387: case 0x987: case 0x388: case 0x988: case 0x98e: case 0x322: case 0x522: case 0x927:
     case 0xb9b: case 0xb9d: case 0x99c: case 0x99e: case 0x59f: case 0x3a0: case 0xb1d: case 0x992:
     case 0x204: case 0x804: case 0xa04: case 0xc04: case 0x884: case 0xc84: case 0x81c: case 0x89c: case 0x80d:
         return false;

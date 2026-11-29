@@ -485,6 +485,9 @@ void SetupCapabilities(const Profile& profile, const Info& info, EmitContext& ct
     if (info.uses_sparse_residency) {
         ctx.AddCapability(spv::Capability::SparseResidency);
     }
+    if (info.uses_interpolate_at_offset) {   // (cradlekit)
+        ctx.AddCapability(spv::Capability::InterpolationFunction);
+    }
     if (info.uses_demote_to_helper_invocation && profile.support_demote_to_helper_invocation) {
         if (profile.supported_spirv < 0x00010600) {
             ctx.AddExtension("SPV_EXT_demote_to_helper_invocation");

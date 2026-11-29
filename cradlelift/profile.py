@@ -22,6 +22,7 @@ A profile is a TOML file:
 Profiles hold game knowledge (addresses, instruction words, build ids), so they live under profiles/, which git
 ignores.
 """
+import ast
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -54,6 +55,22 @@ class Profile:
                                  f'{want[:16]}')
 
 
+def _str_assignment(src, sym):
+    """The value of the top-level `sym = <string literals joined by +>` in the Python file src (parsed, never run),
+    or None. The marker is written split in two there so the file does not carry it."""
+    def value(n):
+        if isinstance(n, ast.Constant) and isinstance(n.value, str):
+            return n.value
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
+            a, b = value(n.left), value(n.right)
+            return a + b if a is not None and b is not None else None
+        return None
+    for n in ast.parse(Path(src).read_text()).body:
+        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == sym for t in n.targets):
+            return value(n.value)
+    return None
+
+
 def load(path):
     path = Path(path)
     with open(path, 'rb') as f:
@@ -64,12 +81,24 @@ def load(path):
     lay = d.get('layout', {})
     if set(lay) - LAYOUT_KEYS:
         raise OptionError(f'{path}: unknown [layout] key(s) {", ".join(sorted(set(lay) - LAYOUT_KEYS))}')
+    opts = dict(d.get('options', {}))
+    # A game whose repository refuses files carrying its generated-code marker cannot write the marker into its
+    # profile: `marker = "@<file>:<NAME>"` reads it from the assignment NAME = "..." in <file> (relative to the
+    # profile), e.g. DKB's tools/check_content.py GENERATED_MARKER.
+    m = opts.get('marker')
+    if isinstance(m, str) and m.startswith('@'):
+        ref, _, sym = m[1:].rpartition(':')
+        src = path.parent / ref
+        val = _str_assignment(src, sym) if ref and src.is_file() else None
+        if not val:
+            raise OptionError(f'{path}: marker {m}: no {sym} = "..." in {src}')
+        opts['marker'] = val
     p = Profile(name=d.get('name', path.stem),
                 patches=(path.parent / d['patches']) if d.get('patches') else None,
                 modules=list(d.get('modules', [])),
                 build_ids=dict(d.get('build_ids', {})),
                 window=Window(**lay) if lay else CURRENT,
-                options=Options.from_dict(d.get('options', {}), f'{path} [options]'))
+                options=Options.from_dict(opts, f'{path} [options]'))
     if p.patches is not None and not p.patches.is_file():
         raise OptionError(f'{path}: patch table {p.patches} not found')
     return p

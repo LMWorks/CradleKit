@@ -34,7 +34,11 @@ python3 -m cradlelift options                                          # every o
 switches; `--jobs` defaults to the CPU count capped by free memory (1.5 GiB a worker). Every generated file carries
 the profile's marker so a commit check can refuse it.
 
-## Profiles
+## Profiles and patch tables: the game's files, the lifter's formats
+
+A game keeps its profile and its patch table **in its own repository** (DKB: `lift/dkb458752.toml` and
+`recomp/patches-dkb458752.txt`); the lifter defines both formats and applies them. `profiles/` here holds only the
+templates `dkb.example.toml` and `orbitals.example.toml`.
 
 A profile (TOML, `cradlelift/profile.py`) is everything that is one game's: `name`, `patches` (its patch table, path
 relative to the profile), `modules`, `[build_ids]` (the lift refuses another build), `[layout]` and `[options]`. The

@@ -118,9 +118,14 @@ void Visitor::Textures() {
     }
 
     const Dim dim{DimOf(*this, x.Bits(61, 3))};
-    if (x.Bits(81, 3) != PT && op != 0xb69) {
-        Fail("texture residency predicate");
-    }
+    // The residency predicate (81-83; not TMML's): set where the sample touched a page that is not resident, as
+    // Maxwell's sparse predicate (Eden's GetSparseFromOp; NAK's fault destination)
+    const u32 sparse_pred{op != 0xb69 ? x.Bits(81, 3) : PT};
+    const auto sparse = [&](const IR::Value& sample) {
+        if (sparse_pred != PT) {
+            SetP(sparse_pred, ir.LogicalNot(ir.GetSparseFromOp(sample)));
+        }
+    };
     const bool f16{x.Bit(79) && op != 0xb6c};
     u32 lod_mode{0};
     bool aoffi{false}, depth{false}, ms{false}, ptp{false};
@@ -245,6 +250,7 @@ void Visitor::Textures() {
             sample = explicit_lod ? IR::Value{ir.ImageSampleDrefExplicitLod(handle, coords, dref, lod, offset, info)}
                                   : IR::Value{ir.ImageSampleDrefImplicitLod(handle, coords, dref, lod, offset, {}, info)};
         }
+        sparse(sample);
         collect(sample, depth);
         break;
     }
@@ -267,6 +273,7 @@ void Visitor::Textures() {
             info.type.Assign(dim.array ? TextureType::ColorArray2D : TextureType::Color2D);
         }
         const IR::Value sample{ir.ImageFetch(handle, coords, offset, lod, sample_index, info)};
+        sparse(sample);
         for (u32 c2 = 0; c2 < 4; ++c2) {
             if ((mask >> c2) & 1) results.push_back(ir.BitCast<IR::U32>(IR::F32{ir.CompositeExtract(sample, c2)}));
         }
@@ -295,6 +302,7 @@ void Visitor::Textures() {
         } else {
             sample = ir.ImageGather(handle, coords, offset, offset2, info);
         }
+        sparse(sample);
         collect(sample, false);
         break;
     }
@@ -328,6 +336,7 @@ void Visitor::Textures() {
         if (aoffi) offset = offsets(a[ia + dim.coords], 4, 4, 16);
         info.num_derivatives.Assign(dim.coords);
         const IR::Value sample{ir.ImageGradient(handle, coords, derivatives, offset, {}, info)};
+        sparse(sample);
         collect(sample, false);
         break;
     }

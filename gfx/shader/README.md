@@ -265,6 +265,8 @@ Marked `(cradlekit)` in the files:
 - `ir_opt/geometry_emulation_pass.cpp` (new), hooked in `translate_program.cpp` after the storage buffer pass and at
   its end; `shader_info.h`: `GS_EMULATION_BANK`, whose descriptors the global memory searches in
   `spirv_emit_context.cpp` pass by (they have no constant buffer address).
+- `ir_opt/vertex_pulling_pass.cpp` (new), hooked in `translate_program.cpp` after the geometry emulation pass: the
+  vertex pulling variant (below), its buffers in `GS_EMULATION_BANK` too.
 
 ## Differences from the runtimes' translators
 
@@ -307,6 +309,12 @@ machine (the runs shared it with builds) and vary by tens of percent between run
 
 With `cradlekit-shader 7`, `8` and `9` (2026-11-30, same inputs, `--host default`, 10 threads): every stage of the four
 translated (OoT 42,856, DKB 19,825, Orbitals 23,432, Raging Loop 467), spirv-val clean on all of them.
+
+With `cradlekit-shader 10` (2026-11-30, `--vertex-pulling`, which adds every vertex stage again in the pulling form,
+`vs-pull`): the same four 0 failures and spirv-val clean, and every vertex stage pulling too (OoT 15,852, DKB 8,820,
+Orbitals 3,556, Raging Loop 227, AI: The Somnium Files 6,571 of its 13,068 stages, all translated): 0 failures,
+spirv-val clean. A pulling stage is larger: SPIR-V words of all vertex stages 2.1x (OoT), 3.9x (DKB), 1.6x (Orbitals),
+6.0x (Raging Loop), 7.2x (Somnium), about 3,000 words an attribute read.
 
 **Directed roundings' cost.** The games' compiler writes FMUL.RZ by the hundred thousand (OoT 420,706 FMUL.RZ, 1,604
 FADD.RM, 688 FFMA.RZ translated; DKB 242,055 / 3,464 / 1,366; Orbitals 144,624 / 16,673 / 7,104), mostly a
@@ -432,6 +440,72 @@ of a line, each reading the input vertex its invocation id names), `geometry_pri
 id), `geometry_passthrough` (a passthrough stage), `geometry_layer` (two strips to the two layers of a layered target).
 2026-11-30: every op exact, native and emulated, and the emulation equal to the native image, on the RTX 4060, the Iris
 Xe and lavapipe; the emulation exact on KosmicKrisp (no geometry stages).
+
+## Vertex pulling (stand-in pipelines without a vertex layout)
+
+`CgShaderStageInfo.vertex_pulling` = 1 (vertex stages; other stages ignore it; in the variant key) makes the vertex
+stage read its generic attributes from storage buffers by `gl_VertexIndex` / `gl_InstanceIndex` instead of vertex
+input, so one pipeline per shader pair serves every vertex layout (shared-graphics-plan.md 2.9's stand-in). The stage
+has no vertex input attributes; create its pipeline with an empty `VkPipelineVertexInputStateCreateInfo` and bind no
+vertex buffers. It may be combined with `geometry_emulation` 1 (the storing form). It needs `shaderDrawParameters`
+(the per-instance element uses `gl_BaseInstance`).
+
+**What to bind.** In the result's resources (`CG_SHADER_RES_STORAGE`, bank 254, at the bindings the reflection gives;
+the geometry emulation's B0-B3 are offsets 0x00-0x30 of the same bank):
+
+| Offset | Buffer | Contents |
+|---|---|---|
+| 0x40 | the layout block | 32 bytes for each generic attribute k at byte 32 k (1 KiB covers all 32; a draw may bind only up to the highest attribute the stage reads) |
+| 0x100 + 16 k | A<sub>k</sub> | the vertex stream attribute k reads (several attributes of one stream bind the same buffer range) |
+
+`CgShaderReflection.pulled_attributes` has bit k set for each attribute the stage reads; only those have an A<sub>k</sub>
+and only their layout entries are read. A stage that reads no generic attribute has none of these resources.
+
+**The layout block**, attribute k's eight 32-bit words at byte 32 k:
+
+| Word | Meaning |
+|---|---|
+| 0 | the format word, `cg_shader_vertex_format(nvn_format)` (0: no attribute bound, read as (0, 0, 0, 1.0)) |
+| 1 | the byte offset of element 0 in A<sub>k</sub>: the stream's offset from where A<sub>k</sub> is bound (a storage buffer binding must be aligned to `minStorageBufferOffsetAlignment`: bind the stream from the aligned address below it and put the remainder here) plus the attribute's relative offset |
+| 2 | the stride in bytes |
+| 3 | the divisor: 0 per vertex (element `gl_VertexIndex`, so index + vertexOffset when indexed, firstVertex + i when not); n > 0 per instance (element firstInstance + instance / n) |
+| 4 | the bytes bound at A<sub>k</sub> (reads are kept inside it: an element past the end reads the last words, never out of bounds) |
+| 5-7 | unused (0) |
+
+One small storage buffer a draw (or a slice of a per-frame ring), written by the CPU from the draw's attribute and
+stream state; with push descriptors the A<sub>k</sub> are the draw's stream ranges, nothing to copy. The format word:
+bits 0-3 the component size (`CG_SHADER_VFMT_8`, `_16`, `_32`, `_10_10_10_2`, `_11_11_10`), 4-7 the type (`_FLOAT`,
+`_UNORM`, `_SNORM`, `_UINT`, `_SINT`, `_USCALED`, `_SSCALED`), 8-10 the components, 12 B and R swapped (BGRA).
+
+**What the stage gets** is the words the console's fetch gives for the format, whatever the stage's
+`attribute_types`: floats for float, normalised and scaled formats (unorm c / (2^b - 1) and snorm max(c / (2^(b-1) - 1),
+-1) correctly rounded, computed with integers alone; half and 11 / 10-bit floats exactly, NaN payloads kept), integers
+for the integer ones, the missing components (0, 0, 0, 1) with 1 the integer 1 for integer formats and 1.0 otherwise.
+Every format is one code path selected at run time by the format word, so the stand-in costs some ALU per attribute
+(it is not meant to be the fast path). An attribute read at a computed address (ALD with a register) is refused
+(`CG_SHADER_UNSUPPORTED`).
+
+**Checked on GPUs** (`t_gpu_ampere_gfx.cpp`): `vfmt_<format>`, all 74 NVN vertex formats over 16,384 vertices whose
+bytes cover every 16-bit value (and hashed 32-bit words), pulled, against a model of the conversions, and
+`vfmt_<format>=native` the same vertices through vertex input of the Vulkan format (where the device has it as a vertex
+format), word for word; `pull_layout`: an indexed draw with a vertex offset, two streams (strides 20 and 12, one bound
+from byte 4), three attributes at offsets 0, 8 and 4 and one with no format, against the model and vertex input;
+`pull_instances_1` / `_3`: per-instance attributes from firstInstance 5 with divisors 1 (and against vertex input)
+and 3. 2026-11-30: pulled = the model on every device, every format. Vertex input = pulled on the RTX 4060 for every
+format; elsewhere the differences are the drivers' fetch (`kVertexInputIssues`; the pulled words are the model's):
+
+- lavapipe: unorm / snorm 1 ulp off (it multiplies by 1 / d, not correctly rounded); a half float's signalling NaN
+  quieted.
+- KosmicKrisp (M4): unorm / snorm 1 ulp off; half and 11 / 10-bit float NaNs replaced by the canonical NaN.
+- MoltenVK (M4): RGB10A2 snorm 1 ulp off; half and 11 / 10-bit float NaNs canonical.
+- Iris Xe (Windows): half float NaNs canonical; a three-component integer format's missing w is float 1.0 instead of
+  the integer 1 Vulkan requires.
+
+**The games' formats.** From nxnative's recorded pipeline keys (`pso_manifest.tsv` / `pso_user.tsv`, the NVN format
+of each attribute the vertex stage reads): DKB 0x01, 0x03, 0x0d, 0x0e, 0x0f, 0x11, 0x12, 0x13, 0x16, 0x17, 0x22, 0x25,
+0x26, 0x27, 0x29, 0x2a, 0x2e, 0x69 (2,030 pipelines); Orbitals 0x0b, 0x11, 0x14, 0x16, 0x22, 0x25, 0x26, 0x27, 0x29,
+0x2e (588); AI: The Somnium Files 0x16, 0x22, 0x25, 0x2e (110); Raging Loop 0x16, 0x22, 0x25 (6 pipelines only: Unity's
+UI vertices; more likely in a longer run). No game used a scaled, BGRA or RGB10A2 unorm format; all are in the test.
 
 ## Ground truth (`gfx/tests/t_gpu_ampere_orin.cpp`)
 

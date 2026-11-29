@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Run every game-free test, in every host and guest-model configuration this machine can run, and print one line per
+run. Exit 0 when every gating run passed.
+
+Usage: python3 tests/run.py [--quick] [--jobs N] [--only NAME ...]
+
+On an Apple silicon Mac the x86-64 runs execute under Rosetta 2. Runs marked "info" are not gates: they show a
+configuration whose findings are documented in README.md ("Tests") rather than fixed.
+"""
+import argparse
+import os
+import platform
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PY = sys.executable
+
+
+def runs(quick, jobs):
+    enc = ['--encodings', '3000', '--cases', '4', '--no-validity'] if quick else []
+    j = ['--jobs', str(jobs)]
+    x86 = platform.machine().lower() in ('amd64', 'x86_64') or (sys.platform == 'darwin' and _rosetta())
+    arm = platform.machine().lower() in ('arm64', 'aarch64')
+    out = [
+        ('unit', [PY, '-m', 'unittest', 'discover', '-s', 'tests/unit'], True),
+        ('dispatch', [PY, 'tests/c/dispatch_check.py'], True),
+        ('flags', [PY, 'tests/flags_check.py'], True),
+        ('excl_mt', [PY, 'tests/excl_mt.py'], True),
+        ('excl_mt cas', [PY, 'tests/excl_mt.py', '--define', 'RT_EXCL_CAS'], True),
+        ('atomic', [PY, 'tests/diff/atomic.py'] + j, True),
+        ('atomic cas', [PY, 'tests/diff/atomic.py', '--define', 'RT_EXCL_CAS'] + j, True),
+        ('lift_new', [PY, 'tests/diff/lift_new.py', '--n', '2000' if quick else '5000'], True),
+        ('simd', [PY, 'tests/diff/simd.py'] + enc + j, True),
+        ('simd fp16 (max)', [PY, 'tests/diff/simd.py', '--model', 'max', '--filter', '0EF8F800/9FFFFC00',
+                             '--cases', '50'] + j, True),
+        ('intops', [PY, 'tests/diff/intops.py'] + enc + j, True),
+    ]
+    if arm:
+        out += [('flags arm-guest', [PY, 'tests/flags_check.py', '--define', 'RT_ARM_FPCR_GUEST'], True),
+                ('simd arm-guest', [PY, 'tests/diff/simd.py', '--define', 'RT_ARM_FPCR_GUEST'] + enc + j, False)]
+    if x86 and arm:
+        h = ['--host', 'x86_64']
+        out += [('flags x86-64', [PY, 'tests/flags_check.py'] + h, True),
+                ('excl_mt x86-64', [PY, 'tests/excl_mt.py'] + h, True),
+                ('atomic x86-64', [PY, 'tests/diff/atomic.py'] + h + j, True),
+                ('simd x86-64', [PY, 'tests/diff/simd.py', '--no-validity'] + enc[:-1] + h + j, True),
+                ('intops x86-64', [PY, 'tests/diff/intops.py', '--no-validity'] + enc[:-1] + h + j, True),
+                ('dispatch x86-64', [PY, 'tests/c/dispatch_check.py'] + h, True)]
+    return out
+
+
+def _rosetta():
+    try:
+        return subprocess.run(['arch', '-x86_64', '/usr/bin/true'], capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument('--quick', action='store_true', help='smaller samples (about 2 minutes instead of 15)')
+    ap.add_argument('--jobs', type=int, default=min(4, os.cpu_count() or 4))
+    ap.add_argument('--only', nargs='*', help='run names to run (prefix match)')
+    ap.add_argument('--logs', type=Path, default=ROOT / 'build' / 'test' / 'logs')
+    args = ap.parse_args()
+    args.logs.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+    failed = []
+    for name, cmd, gate in runs(args.quick, args.jobs):
+        if args.only and not any(name.startswith(o) for o in args.only):
+            continue
+        t0 = time.time()
+        log = args.logs / (name.replace(' ', '_') + '.log')
+        with open(log, 'w') as f:
+            rc = subprocess.run(cmd, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT, env=env).returncode
+        lines = [ln for ln in log.read_text().splitlines() if ln.strip()]
+        last = next((ln for ln in reversed(lines) if any(k in ln for k in ('failing', 'checks', 'agree', 'PASSED',
+                                                                           'FAILED', 'OK', 'mismatches'))),
+                    lines[-1] if lines else '')
+        status = 'pass' if rc == 0 else ('FAIL' if gate else 'info')
+        if rc and gate:
+            failed.append(name)
+        print(f'{status:4}  {name:18} {time.time() - t0:5.0f}s  {last.strip()[:110]}', flush=True)
+    print(f'{len(failed)} gating runs failed' + (f': {", ".join(failed)}' if failed else '') + f' (logs in {args.logs})')
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

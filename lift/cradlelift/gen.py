@@ -1,0 +1,1115 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Adapted from LAS Recomp tools/gen.py @ da35b83 (MIT, Copyright (c) 2026 Peiikai), through TotK Recomp; merged from
+# DKB Recomp recomp/gen.py @ 465a0f1 and Orbitals recomp/gen.py @ c7036a4.
+"""Generate C for the ExeFS modules: function discovery, then parallel emission into chunked C files.
+
+Usage: python3 -m cradlelift gen --exefs <dir|file.nup> --out <dir> --profile <file> [--jobs N] (cradlelift/__main__.py)
+
+Output, under --out:
+  layout.h, layout.json        module bases (cradlelift/layout.py, the profile's [layout])
+  <mod>/<mod>_NNNN.c           one `void f_<addr>(Cpu *c)` per guest function, about chunk_bytes of C per file
+  <mod>/<mod>_table.c          sorted <mod>_fn_addrs[] / <mod>_fn_ptrs[] / <mod>_fn_count for rt_dispatch
+  <mod>/manifest.json          chunk list, function count, statistics and timings
+  patches.h                    code patch sets for the runtime (cradlelift/patches.py; no sets without a table)
+
+Function discovery runs in this process, vectorised over the module's .text words. Function starts are the module
+seeds (.eh_frame_hdr, exported FUNC symbols, RELATIVE relocation targets), every BL target, code addresses
+materialised by ADR or ADRP+ADD (except an ADR that anchors a jump table: one with a `br` in the next 16
+instructions, or one an ADD register form uses as its base right after), and (options.padded_prologues) a PAC or BTI
+prologue right after padding. A function is [start, next start). A direct branch whose target lies outside its
+function makes the target a new start, until no new start appears.
+
+Emission runs in worker processes, one chunk per task. Each worker loads the modules itself, lifts one function at a
+time and resolves its jump tables (cradlelift/jumptables.py), so memory per worker does not grow with the module.
+Chunks are sized from a per-instruction estimate of the C they produce, so their names and contents only depend on
+the input; a chunk whose text did not change is not rewritten and keeps its mtime.
+"""
+import json
+import multiprocessing as mp
+import os
+import re
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+
+from . import flags, hostmem, jumptables, nso, patches, regs
+from .exefs import ExeFS
+from .layout import layout, write as write_layout
+from .lifter import hx
+from .module import Module
+from .options import Options
+
+# A guest memory read or write in an instruction's C: the LD*/ST* accessors (plain, acquire/release, exclusive) and
+# the runtime's exclusive-monitor ones.
+LOAD = re.compile(r'\b(?:LD[A-Z]*\d*|rt_excl_load\w*|excl_load\w*)\(')
+STORE = re.compile(r'\b(?:ST[A-Z]*\d*|rt_excl_store\w*|excl_store\w*)\(')
+EA = re.compile(r'uint64_t ea = ([^;]+);')   # the address computation of a lifted load or store
+# Vector registers: c->v[n] and the accessor macros (rt/simd.h VS32(n), VSF32(n), VREG(n), ...), numbered 100 + n
+# beside the general registers. A helper that takes the Cpu and register numbers (fp_fma_s(c, 0, 1, 2), sl_lds(c, ...))
+# writes vector registers the text does not show: an instruction with one is not followed (VHELPER).
+VREF = re.compile(r'c->v\[(\d+)\]|\bV[A-Z0-9_]*\((\d+)\)')
+VWRITE = re.compile(r'(?:c->v\[(\d+)\]|\bV[A-Z0-9_]*\((\d+)\))(?:\.\w+|\[\d+\])*\s*=(?!=)')
+VHELPER = re.compile(r'\b(?!rt_)[a-z][a-z0-9_]*\(c,\s*\d')
+UNTRACKED = re.compile(r'\brt_\w+\(')   # a runtime call inside an instruction: not followed
+V0 = 100
+
+
+def refs_all(code):
+    """General and vector registers code reads or writes, once per occurrence (vector n as V0 + n)."""
+    return regs.refs(code) + [V0 + int(m.group(1) or m.group(2)) for m in VREF.finditer(code)]
+
+
+def written_all(code):
+    return regs.written(code) | {V0 + int(m.group(1) or m.group(2)) for m in VWRITE.finditer(code)}
+
+
+def reads_of(code):
+    """Registers an instruction's C reads: every reference that is not only the target of a plain assignment."""
+    targets = Counter(written_all(code))
+    refs = Counter(refs_all(code))
+    return {r for r, n in refs.items() if n > targets.get(r, 0)}
+
+
+def loop_reads_exit(insns, head, back, entry, patched, spanned, scope='exit_load'):
+    """Why the call-free loop [head, back] (instruction indices; back is its back-edge) needs the compiler barrier, or
+    0 (options.loop_barrier_scope). Its ways out are its conditional branches, its computed branches and its returns;
+    the registers those decide on (and, when a condition reads the flags, the registers of every flag-setting
+    instruction in the loop, general or vector) are followed backwards through the loop to a fixed point. A load among
+    them at an address the loop does not move ('load_invariant', 'load_sp': the compiler may hoist it) needs the
+    barrier; with scope 'wait' only when the loop could then wait for ever or waits without doing work: its exit
+    depends on nothing else that changes from pass to pass ('..._pure'), or the loop stores nothing ('..._nostore', a
+    spin with a pass limit). Anything not followed needs it too: a patched or spanned word, inline asm, a runtime call,
+    a helper that writes vector registers unseen."""
+    body = range(head, back + 1)
+    want, flag_conds = set(), False
+    for i in body:
+        ins, a = insns[i], entry + 4 * i
+        if ins.kind not in ('op', 'b', 'bcond', 'ret', 'br'):
+            return 'kind_' + ins.kind
+        if a in patched or any(s <= a < e for s, (_, e) in spanned.items()):
+            return 'patched'
+        if ins.kind == 'br':   # a jump table: its index register decides where the loop goes
+            want |= set(refs_all(str(ins.target)))
+        elif ins.kind == 'bcond':
+            want |= set(refs_all(ins.cond))
+            if flags.effect(ins.cond)[0]:
+                flag_conds = True
+            if LOAD.search(ins.cond) or VHELPER.search(ins.cond) or UNTRACKED.search(ins.cond):
+                return 'cond_untracked'
+    if flag_conds:
+        for i in body:
+            ins = insns[i]
+            if ins.kind == 'op' and ins.code and flags.effect(ins.code)[1]:
+                if VHELPER.search(ins.code):
+                    return 'untracked'   # compares registers named by number: not followed
+                want |= set(refs_all(ins.code))
+    # What the loop changes from one pass to the next, as the compiler sees it: start from every register the loop
+    # writes and drop one when each of its writes reads only invariant registers, constants, or memory at an invariant
+    # address (a load the compiler may assume repeats). A helper writing vector registers unseen makes this unknown.
+    defs = {}
+    stores = False
+    for i in body:
+        ins = insns[i]
+        if ins.kind == 'op' and ins.code:
+            if VHELPER.search(ins.code) and set(refs_all(ins.code)) & want or UNTRACKED.search(ins.code):
+                return 'untracked'
+            stores = stores or bool(STORE.search(ins.code))
+            for r in written_all(ins.code):
+                defs.setdefault(r, []).append(ins.code)
+    variant = set(defs)
+    changed = True
+    while changed:
+        changed = False
+        for r in list(variant):
+            if all(not reads_of(code) & variant for code in defs[r]):
+                variant.discard(r)
+                changed = True
+    found = None
+    changed = True
+    while changed:
+        changed = False
+        for i in body:
+            ins = insns[i]
+            if ins.kind != 'op' or not ins.code:
+                continue
+            w = written_all(ins.code)
+            if not w & want:
+                continue
+            if VHELPER.search(ins.code):
+                return 'untracked'
+            if LOAD.search(ins.code):
+                ea = EA.search(ins.code)
+                if not ea:
+                    return 'load_no_ea'
+                if not set(refs_all(ea.group(1))) & variant:   # the same address every pass: hoistable
+                    found = found or ('load_sp' if 'c->sp' in ea.group(1) else 'load_invariant')
+                continue   # the loaded value: nothing further back feeds it
+            new = set(refs_all(ins.code)) - want
+            if new:
+                want |= new
+                changed = True
+    # A helper writes vector registers the text does not show: when the exit depends on any, do not trust the slice.
+    if any(r >= V0 for r in want) and any(insns[i].kind == 'op' and insns[i].code and VHELPER.search(insns[i].code)
+                                          for i in body):
+        return 'untracked'
+    if not found:
+        return 0
+    if scope == 'exit_load':
+        return found
+    if not want & variant:
+        return found + '_pure'
+    return found + '_nostore' if not stores else 0
+
+
+TERMINATORS = ('b', 'br', 'ret', 'trap')
+MUSTTAIL = '__attribute__((musttail)) return'
+# options.setjmp = 'callsite' (DKB): imports that return twice. A call to one gets a host setjmp in the calling
+# function's frame, armed by rt_setjmp_arm (DKB runtime/hostfn.c): the runtime's longjmp (HOST_OVERRIDE there)
+# restores the guest registers and longjmps to it, so execution goes on after the call with the host frames above it
+# unwound. The lifted guest longjmp would `br x30` into the middle of the caller instead, which rt_dispatch cannot
+# enter. The CRT's setjmp: __builtin_setjmp restores no callee-saved register on Win64 (DKB runtime/kernel.c,
+# exit_now).
+SETJMP = frozenset({'setjmp', '_setjmp', '__setjmp'})
+# options.setjmp = 'owner' (Orbitals): the setjmp entry points whose callers become setjmp owners.
+SETJMP_NAMES = frozenset({'setjmp', '_setjmp', '__setjmp', 'sigsetjmp'})
+
+# Estimated bytes of C per instruction, by class, for chunking (estimate_sizes()).
+# Least squares over every function of main, subsdk0 and sdk (TotK 1.2.1) gives 62 / 75 / 48 bytes per instruction,
+# 38 per function and 4.5 per instruction of a function with a `br` (switches; the all-label fallback costs about 60
+# per instruction but is rare); the median error per function is 7 %.
+EST_INT = 62
+EST_SIMD = 75
+EST_SIMD_LDST = 48
+EST_FN = 38          # per function: signature, FN_ENTER, closing brace
+EST_BR_LABELS = 10   # per instruction of a function with a `br`: switch cases, or labels if it falls back
+
+
+def fname(a):
+    return f'f_{a:x}'
+
+
+def header(what, opt):
+    return f'// {opt.marker}: {what}, generated by {opt.tool_name}/gen.py from game code. Do not edit or commit.\n'
+
+
+# ------------------------------------------------------------------------------------------------ discovery
+
+def _sext(v, n):
+    v = v.astype(np.int64)
+    return np.where(v & (1 << (n - 1)), v - (1 << n), v)
+
+
+def discover(mod, opt=None):
+    """Function starts of mod as a sorted int64 array of word indices into mod.words, plus discovery statistics."""
+    opt = opt or Options()
+    w = mod.words
+    n = len(w)
+
+    def idx(mask):
+        return np.flatnonzero(mask).astype(np.int64)
+
+    seeds = (np.asarray(mod.seeds(), dtype=np.int64) - mod.lo) >> 2
+
+    # B and BL: imm26. BL targets are function starts; B targets join the fixpoint below.
+    b_all = idx((w & 0x7C000000) == 0x14000000)
+    imm = _sext(w[b_all] & 0x03FFFFFF, 26)
+    is_bl = (w[b_all] >> 31).astype(bool)
+    bl_tgt = b_all[is_bl] + imm[is_bl]
+    br_src, br_tgt = [b_all[~is_bl]], [b_all[~is_bl] + imm[~is_bl]]
+    # B.cond (the lifter accepts o1 = 1 too), CBZ/CBNZ: imm19 at bit 5. TBZ/TBNZ: imm14 at bit 5.
+    for mask, val, nb in ((0xFE000010, 0x54000000, 19), (0x7E000000, 0x34000000, 19), (0x7E000000, 0x36000000, 14)):
+        s = idx((w & mask) == val)
+        br_src.append(s)
+        br_tgt.append(s + _sext((w[s] >> 5) & ((1 << nb) - 1), nb))
+    br_src, br_tgt = np.concatenate(br_src), np.concatenate(br_tgt)
+    ok = (br_tgt >= 0) & (br_tgt < n)
+    br_src, br_tgt = br_src[ok], br_tgt[ok]
+
+    # ADR: pc + imm21. ADRP: page + (imm21 << 12), then ADD (imm, 64-bit, unshifted) of the same register within
+    # 8 instructions. Targets must be aligned and in .text.
+    def imm21(s):
+        v = w[s]
+        return _sext(((v >> 5) & 0x7FFFF) << 2 | ((v >> 29) & 3), 21)
+
+    pc0 = np.int64(mod.lo)
+    adr = idx((w & 0x9F000000) == 0x10000000)
+    # Clang's jump tables add a table entry to an ADR anchor, the first case block, then `br`. That anchor is not a
+    # function (it would split the switch): an ADR with a `br` in the next 16 instructions is not a seed, nor is one
+    # whose register is the base of an ADD (shifted or extended register) in the next 4 instructions
+    # (`adr xA, L; ldrb wO, [..]; add xA, xA, wO, lsl #2`), however far the scheduler moved the `br`.
+    br = idx((w & 0xFFFFFC1F) == 0xD61F0000)
+    nxt = np.searchsorted(br, adr)
+    has_br = nxt < len(br)
+    near = np.zeros(len(adr), dtype=bool)
+    near[has_br] = br[nxt[has_br]] - adr[has_br] <= 16
+    rd = w[adr] & 31
+    for k in range(1, 5):
+        x = w[np.minimum(adr + k, n - 1)]
+        near |= (((x & 0xFF200000) == 0x8B000000) | ((x & 0xFFE00000) == 0x8B200000)) & (((x >> 5) & 31) == rd)
+    adr = adr[~near]
+    adr_bytes = pc0 + adr * 4 + imm21(adr)
+    is_adrp = (w & 0x9F000000) == 0x90000000
+    add = idx((w & 0xFFC00000) == 0x91000000)
+    rn = ((w[add] >> 5) & 31).astype(np.int64)
+    found = np.full(len(add), -1, dtype=np.int64)
+    # options.adrp_clobber_check (Orbitals): an instruction between the two that writes the register (data
+    # processing, or a load) ends the search: in `adrp x12, P; add x12, x10, x11; add x12, x12, #0x10` the last add is
+    # not P + 0x10. Taken as one, it made a function start in the middle of Orbitals' main+0x35b1c0, whose switch then
+    # lost three of its four cases (Orbitals issue #40: "no function at guest pc main+0x35bdf8").
+    clobber = opt.adrp_clobber_check
+    if clobber:
+        dp = ((w & 0x1C000000) == 0x10000000) | ((w & 0x0E000000) == 0x0A000000)
+        load = ((w & 0x0A000000) == 0x08000000) & ((w >> 22) & 1 == 1)
+        writes = (dp | load) & ~is_adrp
+        clobbered = np.zeros(len(add), dtype=bool)
+    for k in range(1, 9):
+        p = add - k
+        cand = (found < 0) & (p >= 0)
+        if clobber:
+            cand &= ~clobbered
+        pc = np.where(cand, p, 0)
+        if clobber:
+            same = (w[pc] & 31).astype(np.int64) == rn
+            hit_k = cand & is_adrp[pc] & same
+            found[hit_k] = p[hit_k]
+            clobbered |= cand & ~hit_k & writes[pc] & same
+        else:
+            cand &= is_adrp[pc] & ((w[pc] & 31).astype(np.int64) == rn)
+            found[cand] = p[cand]
+    hit = found >= 0
+    p = found[hit]
+    page = ((pc0 + p * 4) & ~np.int64(0xFFF)) + (imm21(p) << 12)
+    add_bytes = page + ((w[add[hit]] >> 10) & 0xFFF).astype(np.int64)
+    mat = np.concatenate([adr_bytes, add_bytes])
+    mat = mat[(mat >= mod.lo) & (mat < mod.hi) & (mat % 4 == 0)]
+    mat = (mat - pc0) >> 2
+
+    bl_tgt = bl_tgt[(bl_tgt >= 0) & (bl_tgt < n)]
+    found_starts = [seeds, bl_tgt, mat]
+    if opt.padded_prologues:
+        # A prologue right after padding: PACIBSP, PACIASP or BTI c with a zero word (`udf #0`, the linker's fill
+        # between functions) before it. Code never falls through a `udf`, so the prologue is only entered by a jump to
+        # it: a function whose address the steps above do not see. Orbitals (Unreal) calls main+0x4137a50 through a C++
+        # member-function pointer `{ptr, adj}` it reads from an object (`blr` at main+0x122b98c): "no function at guest
+        # pc main+0x4137a50: not a function start".
+        prologue = (w == 0xD503237F) | (w == 0xD503233F) | (w == 0xD503245F)
+        prologue[1:] &= w[:-1] == 0
+        prologue[0] = False
+        pro = idx(prologue)
+        found_starts.append(pro)
+    starts = np.unique(np.concatenate(found_starts))
+    stats = {'seeds': int(len(seeds)), 'bl_targets': int(len(np.unique(bl_tgt))),
+             'materialised_targets': int(len(np.unique(mat)))}
+    if opt.padded_prologues:
+        stats['padded_prologues'] = int(len(pro))
+        stats['padded_prologues_new'] = int(len(np.setdiff1d(pro, np.concatenate([seeds, bl_tgt, mat]))))
+    stats['initial_starts'] = int(len(starts))
+
+    rounds = 0
+    while True:
+        rounds += 1
+        f = np.searchsorted(starts, br_src, side='right') - 1
+        live = f >= 0
+        f = np.where(live, f, 0)
+        lo = starts[f]
+        hi = np.where(f + 1 < len(starts), starts[np.minimum(f + 1, len(starts) - 1)], n)
+        out = live & ((br_tgt < lo) | (br_tgt >= hi))
+        new = np.setdiff1d(br_tgt[out], starts, assume_unique=False)
+        if not len(new):
+            break
+        starts = np.union1d(starts, new)
+    stats['rounds'] = rounds
+    stats['functions'] = int(len(starts))
+    return starts, stats
+
+
+def estimate_sizes(mod, starts):
+    """Estimated bytes of C per function (for chunking only; the manifest records the real sizes)."""
+    w = mod.words
+    cost = np.full(len(w), EST_INT, dtype=np.int64)
+    cost[(w & 0x0E000000) == 0x0E000000] = EST_SIMD                    # FP/AdvSIMD data processing
+    cost[((w & 0x0A000000) == 0x08000000) & (((w >> 26) & 1) == 1)] = EST_SIMD_LDST  # FP/SIMD load/store
+    has_br = np.zeros(len(w), dtype=np.int64)
+    has_br[np.flatnonzero((w & 0xFFFFFC1F) == 0xD61F0000)] = 1           # BR Xn
+    csum = np.concatenate([[0], np.cumsum(cost)])
+    bsum = np.concatenate([[0], np.cumsum(has_br)])
+    ends = np.append(starts[1:], len(w))
+    size = csum[ends] - csum[starts] + EST_FN
+    with_br = (bsum[ends] - bsum[starts]) > 0
+    size[with_br] += (ends[with_br] - starts[with_br]) * EST_BR_LABELS
+    return size
+
+
+def partition(est, max_fns, max_bytes, big_fn):
+    """Contiguous [i0, i1) function ranges: at most max_fns functions and about max_bytes of C each; a function
+    estimated above big_fn gets a file of its own so large functions compile in parallel."""
+    chunks, i0, size = [], 0, 0
+    for i, s in enumerate(est.tolist()):
+        if s > big_fn:
+            if i > i0:
+                chunks.append((i0, i))
+            chunks.append((i, i + 1))
+            i0, size = i + 1, 0
+            continue
+        if i > i0 and (i - i0 >= max_fns or size + s > max_bytes):
+            chunks.append((i0, i))
+            i0, size = i, 0
+        size += s
+    if len(est) > i0:
+        chunks.append((i0, len(est)))
+    return chunks
+
+
+def setjmp_owners(mod, starts):
+    """options.setjmp = 'owner': function starts (absolute) of mod that call setjmp: through a PLT stub of an imported
+    setjmp, or directly an exported one. They get a host setjmp point of their own (Orbitals runtime/cpu/sjlj.c) so
+    that a guest longjmp can come back into them. starts: sorted absolute function starts."""
+    n = mod.nso
+    names = {mod.base + off: n.syms[sym][0] for off, typ, sym, _ in n.relocs
+             if typ in (nso.R_AARCH64_JUMP_SLOT, nso.R_AARCH64_GLOB_DAT) and sym}
+    w = mod.words.astype(np.int64)
+    pcs = mod.lo + 4 * np.arange(len(w), dtype=np.int64)
+    # PLT stub: ADRP x16, P; LDR x17, [x16, #o]; ADD x16, x16, #o; BR x17. Its GOT slot is P + o.
+    m = np.flatnonzero(((w[:-3] & 0x9F00001F) == 0x90000010) & ((w[1:-2] & 0xFFC003FF) == 0xF9400211)
+                       & ((w[2:-1] & 0xFFC003FF) == 0x91000210) & (w[3:] == 0xD61F0220))
+    page = (pcs[m] & ~0xFFF) + (_sext(((w[m] >> 5) & 0x7FFFF) << 2 | ((w[m] >> 29) & 3), 21) << 12)
+    got = page + (((w[m + 1] >> 10) & 0xFFF) << 3)
+    targets = {int(a) for a, g in zip(pcs[m], got) if names.get(int(g)) in SETJMP_NAMES}
+    targets |= {mod.base + value for name, info, shndx, value, _ in n.syms
+                if shndx and (info & 0xF) == 2 and name in SETJMP_NAMES}
+    if not targets:
+        return set()
+    bl = np.flatnonzero((w & 0xFC000000) == 0x94000000)
+    tgt = pcs[bl] + 4 * _sext(w[bl] & 0x03FFFFFF, 26)
+    sites = pcs[bl][np.isin(tgt, np.fromiter(targets, dtype=np.int64))]
+    i = np.searchsorted(starts, sites, side='right') - 1
+    return {int(starts[k]) for k in i[i >= 0]}
+
+
+# ------------------------------------------------------------------------------------------------ emission
+
+class Emitter:
+    """C for the functions of one module. starts is the set of every function start of the module."""
+
+    def __init__(self, mod, starts, patched=None, opt=None, spins=None, guards=None, spanned=None):
+        self.mod = mod
+        self.opt = opt = opt or Options()
+        self.guards = guards or {}     # {address: (set index, target, kind, register, action)} (patches.py `guard`)
+        self.starts = starts
+        self.patched = patched or {}   # {address: (set index, [replacement words])} (cradlelift/patches.py)
+        self.spins = spins or {}       # {spin wait back-edge: its head} (patches.py `spin`)
+        self.spanned = spanned or {}   # {span start: (set index, span end)} (skipped whole when the set is on)
+        self.reg_locals = opt.reg_locals   # cradlelift/regs.py: registers per function in C locals
+        self.kept = regs.CALLEE_SAVED if opt.callee_saved_trust else frozenset()   # not reloaded after a call
+        self.uses_patches = False
+        self.uses_guards = False
+        self.uses_setjmp = False
+        self.setjmp_stubs = mod.import_stubs(SETJMP) if opt.setjmp == 'callsite' else set()   # PLT stubs of setjmp
+        self.sj_owners = (setjmp_owners(mod, np.fromiter(sorted(starts), dtype=np.int64))
+                          if opt.setjmp == 'owner' else set())
+        self.stats = Counter()
+        self.unsupported = Counter()
+
+    def scan(self, insns, entry, end):
+        """Labels and jump tables of one function: {pc: sorted targets} for resolved tables, 'all' for an
+        unresolved computed br."""
+        mod, labels, tables = self.mod, set(), {}
+        for i, ins in enumerate(insns):
+            k = ins.kind
+            if k in ('b', 'bcond'):
+                if entry <= ins.target < end:
+                    labels.add(ins.target)
+            elif k == 'br':
+                a = entry + 4 * i
+                jt = jumptables.resolve(mod, a, entry, end)
+                if jt:
+                    tables[a] = jt
+                    labels.update(jt)
+                    self.stats['jump_tables'] += 1
+                    self.stats['jump_table_targets'] += len(jt)
+                elif jumptables.is_computed(mod, a, entry):
+                    tables[a] = 'all'
+                    self.stats['all_label_fallbacks'] += 1
+                else:
+                    self.stats['br_dispatch'] += 1
+            elif k == 'trap':
+                self.stats['traps'] += 1
+                c = ins.code
+                if c.startswith('rt_udf') and '/*' in c:
+                    self.stats['unsupported'] += 1
+                    msg = c[c.index('/*') + 2:c.rindex('*/')].strip()
+                    self.unsupported[re.sub(r'\b[0-9a-f]{8}\b', '', msg).strip()] += 1
+            elif k == 'asm':
+                raise ValueError(f'{entry + 4 * i:#x}: asm instruction from the portable lifter')
+        return labels, tables
+
+    def replacements(self, a):
+        """Lifted replacement words of the patched site a."""
+        return [self.mod.lifter.lift(w, a) for w in self.patched[a][1]]
+
+    @staticmethod
+    def flow(insns, entry, end, tables):
+        """Successors of each instruction inside the function [entry, end). Index len(insns) stands for falling
+        through into the next function and has none."""
+        def idx(t):
+            return [(t - entry) // 4] if entry <= t < end else []
+
+        succ = []
+        for i, ins in enumerate(insns):
+            k = ins.kind
+            if k in ('op', 'bl', 'blr'):
+                succ.append([i + 1])
+            elif k == 'b':
+                succ.append(idx(ins.target))
+            elif k == 'bcond':
+                succ.append(idx(ins.target) + [i + 1])
+            elif k == 'br':
+                jt = tables.get(entry + 4 * i)
+                succ.append([t for x in jt for t in idx(x)] if jt and jt != 'all' else [])
+            else:   # ret, trap
+                succ.append([])
+        succ.append([])
+        return succ
+
+    def flag_plan(self, insns, entry, end, tables, succ):
+        """cradlelift/flags.py plan for the function: each instruction's flag use over the flow succ (flow())."""
+        n = len(insns)
+        calls, effects, exits = set(), [], {n}
+        for i, ins in enumerate(insns):
+            k, a = ins.kind, entry + 4 * i
+            if k in ('bl', 'blr'):
+                calls.add(i)
+            elif k in ('b', 'bcond') and not entry <= ins.target < end:
+                exits.add(i)
+            elif k == 'br':
+                exits.add(i)   # through rt_dispatch, also a table's default
+            if a in self.patched:
+                effects.append(self.patched_effect(ins, a))
+                if any(r.kind == 'bl' for r in self.replacements(a)):
+                    calls.add(i)
+            else:
+                effects.append(flags.effect(ins.cond if k == 'bcond' else ins.code or ''))
+        effects.append((False, None))
+        # Functions that execute MSR FPCR (rt_fpcr_sync) may change MXCSR.DAZ between FCMP and its consumer; keep
+        # packed FCMP flags in those rare functions.
+        lazy_fcmp = self.opt.lazy_fcmp and not any(ins.code and 'rt_fpcr_sync' in ins.code for ins in insns)
+        return flags.plan(effects, succ, calls, exits, lazy_fcmp=lazy_fcmp)
+
+    def patched_effect(self, ins, a):
+        """Flag effect of a patched site: both alternatives must have the same one, in at most one word each."""
+        alts = []
+        for words in ([ins], self.replacements(a)):
+            fx = [flags.effect(w.code or '') for w in words if w.kind == 'op']
+            fx = [e for e in fx if e[0] or e[1]]
+            if len(fx) > 1:
+                raise patches.PatchError(f'{a:#x}: several flag-using words in one alternative')
+            alts.append(fx[0] if fx else (False, None))
+        if alts[0][1] != alts[1][1]:
+            raise patches.PatchError(f'{a:#x}: the alternatives write different flags ({alts[0][1]}, {alts[1][1]})')
+        if (alts[0][1] or alts[0][0] or alts[1][0]) and ins.kind == 'bl':
+            raise patches.PatchError(f'{a:#x}: a patched call that uses flags')
+        return alts[0][0] or alts[1][0], alts[0][1]
+
+    def check_span(self, s, se, insns, entry, end, tables):
+        """A span the switch skips whole: its words lift as usual inside if (!switch), so the function's control
+        flow, labels and jump tables stay the original's. Entries into the span must be impossible with the switch
+        on: its head is fall-through only, and an outside branch into its interior is allowed only when the source
+        is itself unreachable without the span (a re-entry from the span's own early exit, like a timer block's
+        mode check rejoining its tail)."""
+        nins = len(insns)
+        if not (entry <= s and se <= end):
+            raise patches.PatchError(f'{s:#x}: span ends at {se:#x}, outside this function')
+        si, se_i = (s - entry) // 4, (se - entry) // 4
+        targets = {}   # branch source index: target indices in this function
+        for i, ins in enumerate(insns):
+            tgts = []
+            if ins.kind in ('b', 'bcond'):
+                tgts = [ins.target]
+            elif ins.kind == 'br':
+                jt = tables.get(entry + 4 * i)
+                if jt == 'all':
+                    raise patches.PatchError(f'{s:#x}: an unresolved computed branch with the span')
+                tgts = [t for t in (jt or []) if entry <= t < end]
+            targets[i] = [(t - entry) // 4 for t in tgts if entry <= t < end]
+        for i, ins in enumerate(insns):
+            a = entry + 4 * i
+            if a in self.patched and s <= a < se:
+                raise patches.PatchError(f'{a:#x}: a site inside the span at {s:#x}')
+            for t in targets[i]:
+                if not (s <= entry + 4 * t < se and not (si <= i < se_i)):
+                    continue
+                if entry + 4 * t == s:
+                    raise patches.PatchError(f'{a:#x}: outside branch to the span head at {s:#x}')
+                # a re-entry: allowed only when the source is unreachable without the span, walking
+                # its predecessors back (through the span is gated; the function entry is not)
+                ok, todo, back = True, [i], set()
+                while todo:
+                    j = todo.pop()
+                    if j in back:
+                        continue
+                    back.add(j)
+                    if si <= j < se_i:
+                        continue   # through the span: gated
+                    if j == 0:
+                        ok = False   # function entry reaches it without the span
+                        break
+                    preds = [p for p in range(nins) if j in targets.get(p, [])]
+                    pj = j - 1
+                    if pj >= 0 and insns[pj].kind not in ('b', 'br', 'ret', 'trap'):
+                        preds.append(pj)   # falls through from the previous instruction
+                    if not preds:
+                        ok = False
+                        break
+                    todo.extend(preds)
+                if not ok:
+                    raise patches.PatchError(f'{a:#x}: outside branch into the span at {s:#x}')
+        self.stats['spans'] += 1
+
+    def function(self, entry, end):
+        """(lines of C, referenced function starts) for the guest function [entry, end)."""
+        mod, starts, opt = self.mod, self.starts, self.opt
+        insns = [mod.lift(a) for a in range(entry, end, 4)]
+        labels, tables = self.scan(insns, entry, end)
+        refs = set()
+        # options.setjmp = 'owner': a setjmp caller is re-entered at the setjmp's return address after a guest longjmp
+        # (Orbitals runtime/cpu/sjlj.c), so it is built like a function with an unresolved computed br: every
+        # instruction a label.
+        sj_owner = entry in self.sj_owners
+        all_labels = 'all' in tables.values() or sj_owner
+        if sj_owner:
+            self.stats['setjmp_owners'] += 1
+        if all_labels:
+            labels = set(range(entry, end, 4))
+        guards = {a: g for a, g in self.guards.items() if entry <= a < end}
+        for a, (_, t, _, _, _) in guards.items():
+            if not entry <= t < end:
+                raise patches.PatchError(f'{a:#x}: guard target {t:#x} outside the function {entry:#x}-{end:#x}')
+            # The guard's edge leaves before the instruction runs, but the flow keeps it as an edge of that instruction
+            # (state after it): safe only when the instruction changes no flags, makes no call (except a bl, below) and
+            # does not escape.
+            g = insns[(a - entry) // 4]
+            # A bl is allowed: the check runs before the call, so the branch skips it with x30 untouched and the
+            # registers still in their locals (the call spills them only after the check passes).
+            if a in self.patched or g.kind not in ('op', 'bl') or (g.kind == 'op' and (
+                    flags.effect(g.code or '')[1] or regs.ESCAPE.search(g.code or ''))):
+                raise patches.PatchError(f'{a:#x}: a guard needs an unpatched op that writes no flags and does not '
+                                         f'escape, or a bl, not a {g.kind}: {g.code}')
+            labels.add(t)
+        # An unresolved computed br re-enters the function through fb_<entry>, a C function of its own, which local
+        # flags would not survive; such functions keep NZCV in c->nzcv.
+        # The same holds for registers in locals (cradlelift/regs.py): fb_<entry> keeps them in the Cpu too.
+        local = not all_labels
+        spill, reload, reload_call = (regs.SPILL, regs.RELOAD, regs.RELOAD_CALL) if local else ('', '', '')
+        succ = self.flow(insns, entry, end, tables) if local else None
+        if succ is not None:
+            for a, (_, t, _, _, _) in guards.items():   # the guard's branch is an edge of the flow like any other
+                succ[(a - entry) // 4].append((t - entry) // 4)
+        fp = self.flag_plan(insns, entry, end, tables, succ) if local else None
+        if fp and fp.used:
+            self.stats['local_flag_functions'] += 1
+            self.stats['flag_reads_direct'] += sum(1 for k in fp.reader if k and k != 'nz')
+            self.stats['flag_reads_packed'] += sum(1 for k in fp.reader if k == 'nz')
+            self.stats['flag_entry_functions'] += fp.entry
+            self.stats['flag_entry_reads'] += fp.entry_read
+            self.stats['flag_reads_after_call'] += fp.after_call
+            self.stats['flag_publishing_exits'] += sum(1 for k in fp.exit if k)
+
+        def fx(i, code):
+            return fp.rewrite(i, code) if fp and fp.used else code
+
+        def publish(i):
+            return fp.publish(i) if fp and fp.used else ''
+
+        def jump(t, i):
+            if entry <= t < end:
+                return f'goto L_{t:x};'
+            if t in starts:
+                refs.add(t)
+                return f'{publish(i)}{spill}{MUSTTAIL} {fname(t)}(c);'
+            self.stats['external_branches'] += 1
+            return f'{publish(i)}{spill}c->pc = {hx(t)}; {MUSTTAIL} rt_dispatch(c);'
+
+        if all_labels:
+            # An unresolved computed br re-enters the function through fb_<entry>, which switches on c->pc to any
+            # instruction. A goto to a shared dispatch block inside the body instead turns every instruction into
+            # a loop header, and clang's loop passes then take tens of seconds on one function.
+            fb = f'fb_{entry:x}'
+            cases = ' '.join(f'case {hx(t)}: goto L_{t:x};' for t in range(entry, end, 4))
+            redispatch = f'{MUSTTAIL} {fb}(c);'
+            enter = f'rt_sj_owner(c, {fb}, {hx(entry)}, {hx(end)});' if sj_owner else redispatch
+            out = [f'static void {fb}(Cpu *c);',
+                   f'void {fname(entry)}(Cpu *c) {{', f'    FN_ENTER({hx(entry)});', f'    c->pc = {hx(entry)};',
+                   f'    {enter}', '}',
+                   f'static void {fb}(Cpu *c) {{', f'    switch (c->pc) {{ {cases} default: break; }}',
+                   f'    {MUSTTAIL} rt_dispatch(c);']
+        else:
+            redispatch = f'{MUSTTAIL} rt_dispatch(c);'
+            out = [f'void {fname(entry)}(Cpu *c) {{', f'    FN_ENTER({hx(entry)});']
+            if fp.used:
+                out.append('    ' + fp.decl())
+
+        # options.setjmp = 'callsite': a stub that is not a function start goes the normal way (rt_dispatch): the
+        # setjmp lowering calls it directly.
+        sj = {t for t in self.setjmp_stubs if t in starts}
+        jbs = [entry + 4 * i for i, ins in enumerate(insns) if ins.kind == 'bl' and ins.target in sj]
+        if jbs and all_labels:
+            # fb_<entry> re-enters through a musttail call, which replaces the frame that holds the jmp_bufs.
+            raise ValueError(f'{entry:#x}: setjmp call at {jbs[0]:#x} in a function with an unresolved computed br')
+        if jbs:
+            out.append('    ' + ' '.join(f'jmp_buf jb_{a:x};' for a in jbs))
+            self.uses_setjmp = True
+            self.stats['setjmp_sites'] += len(jbs)
+
+        def call(t, a):
+            if t in sj:   # the guest setjmp still runs, so env holds what it stores there
+                jb = f'jb_{a:x}'
+                refs.add(t)
+                return (f'c->x[30] = {hx(a + 4)}; {spill}rt_setjmp_arm(c, {jb}); '
+                        f'if (!RT_SETJMP({jb})) {fname(t)}(c);{reload}')
+            if t in starts:
+                refs.add(t)
+                return f'c->x[30] = {hx(a + 4)}; {spill}{fname(t)}(c);{reload_call}'
+            self.stats['external_calls'] += 1
+            return f'c->x[30] = {hx(a + 4)}; {spill}c->pc = {hx(t)}; rt_dispatch(c);{reload_call}'
+
+        def op(i, code):
+            code = fx(i, code)
+            return f'{spill}{code}{reload}' if regs.ESCAPE.search(code) else code
+
+        def patch(i, ins, a):
+            """if (switch) { replacement } else { original } for a patched site (cradlelift/patches.py)."""
+            k, words = self.patched[a]
+            if ins.kind not in ('op', 'bl'):
+                raise patches.PatchError(f'{a:#x}: patched instruction is a {ins.kind}')
+            repl = []
+            for j, (w, r) in enumerate(zip(words, self.replacements(a))):
+                if r.kind == 'op':
+                    repl.append(op(i, r.code))
+                elif r.kind == 'bl' and j == len(words) - 1:
+                    repl.append(call(r.target, a))
+                else:
+                    raise patches.PatchError(f'{a:#x}: replacement word {w:08x} is a {r.kind}')
+            orig = op(i, ins.code) if ins.kind == 'op' else call(ins.target, a)
+            self.uses_patches = True
+            self.stats['patched_sites'] += 1
+            return f'    if (rt_patch_on[{k}]) {{ {" ".join(repl)} }} else {{ {orig} }}'
+
+        body = []   # (instruction index or None for a label, line); a line belongs to the instruction it lifts
+
+        def emit(i, line):
+            body.append((i, line))
+
+        open_span = None
+        for s, (sk, se) in sorted(self.spanned.items()):
+            if se <= entry or s >= end:
+                continue
+            self.check_span(s, se, insns, entry, end, tables)
+
+        # Calls up to each instruction: a loop with none needs a compiler barrier on its back-edge (below).
+        calls = [0]
+        for ins in insns:
+            calls.append(calls[-1] + (ins.kind in ('bl', 'blr', 'trap')))
+
+        k = None
+        for i, ins in enumerate(insns):
+            a = entry + 4 * i
+            if open_span is not None and a == open_span:
+                emit(None, '    }')
+                open_span = None
+            if a in self.spanned:
+                sk, se = self.spanned[a]
+                emit(None, f'    if (!rt_patch_on[{sk}]) {{')
+                open_span = se
+                self.uses_patches = True
+            if a in labels:
+                emit(None, f'L_{a:x}:;')
+            k = ins.kind
+            if a in guards:
+                gk, gt, kind, r, act = guards[a]
+                self.uses_patches = self.uses_guards = True
+                self.stats['guards'] += 1
+                st = ''
+                if act:   # ('st32', base register, signed offset, value)
+                    _, b, o, v = act
+                    st = f'{{ uint64_t ea = c->x[{b}] + {o:#x}ull; ST32(ea, {v:#x}u); }} ' if o >= 0 else \
+                         f'{{ uint64_t ea = c->x[{b}] - {-o:#x}ull; ST32(ea, {v:#x}u); }} '
+                arg = f'c->x[{r[0]}] + (c->x[{r[1]}] << {r[2]})' if isinstance(r, tuple) else f'c->x[{r}]'
+                emit(i, f'    if (rt_patch_on[{gk}] && !rt_guard_{kind}({arg})) {{ {st}goto L_{gt:x}; }}')
+            if a in self.patched:
+                emit(i, patch(i, ins, a))
+            elif k == 'op':
+                emit(i, '    ' + op(i, ins.code))
+            elif k == 'trap':
+                emit(i, f'    {spill}{fx(i, ins.code)}')
+            elif k in ('b', 'bcond'):
+                j = jump(ins.target, i)
+                if self.spins.get(a) == ins.target and entry <= ins.target < end:
+                    j = f'rt_spin_gate(c, {hx(ins.target)}); {j}'   # a pass of a spin wait
+                    self.stats['spin_gates'] += 1
+                elif opt.loop_barrier and entry <= ins.target <= a and calls[i] == calls[(ins.target - entry) // 4]:
+                    # A loop without calls: guest loads are plain C loads, so clang may hoist one another thread
+                    # changes out of the loop and leave a jmp to itself (Orbitals' main+0x27ebb20). The barrier makes
+                    # every pass reload memory, as the guest does.
+                    why = 'all' if opt.loop_barrier_scope == 'all' else \
+                        loop_reads_exit(insns, (ins.target - entry) // 4, i, entry, self.patched, self.spanned,
+                                        opt.loop_barrier_scope)
+                    if why:
+                        j = f'__asm__ volatile("" ::: "memory"); {j}'
+                        self.stats['loop_barriers'] += 1
+                        self.stats['loop_barrier_' + why] += 1
+                    else:
+                        self.stats['loop_barriers_skipped'] += 1
+                emit(i, '    ' + j if k == 'b' else f'    if ({fx(i, ins.cond)}) {{ {j} }}')
+            elif k == 'bl':
+                emit(i, '    ' + call(ins.target, a))
+            elif k == 'blr':
+                emit(i, f'    c->pc = {ins.target}; c->x[30] = {hx(a + 4)}; {spill}rt_dispatch(c);{reload_call}')
+            elif k == 'br':
+                jt = tables.get(a)
+                if jt == 'all':
+                    emit(i, f'    c->pc = {ins.target}; {redispatch}')
+                elif jt:
+                    cases = ' '.join(f'case {hx(t)}: goto L_{t:x};' for t in jt)
+                    emit(i, f'    switch ({ins.target}) {{ {cases} default: break; }}')
+                    emit(i, f'    {publish(i)}{spill}c->pc = {ins.target}; {redispatch}')
+                else:
+                    emit(i, f'    {publish(i)}{spill}c->pc = {ins.target}; {MUSTTAIL} rt_dispatch(c);')
+            elif k == 'ret':
+                emit(i, f'    {spill}return;')
+            else:
+                raise ValueError(f'{a:#x}: unknown instruction kind {k!r}')
+        n = len(insns)
+        if open_span is not None:   # a span ending at the function end closes after its last word
+            emit(None, '    }')
+            open_span = None
+        if k not in TERMINATORS:  # falls through into the next function
+            if end < mod.hi:
+                emit(n, '    ' + jump(end, n))
+            else:
+                emit(n, f'    {spill}rt_udf(c, {hx(end)});')
+        if local:
+            texts = [''] * (n + 1)
+            for i, line in body:
+                if i is not None:
+                    texts[i] += line
+            # A guarded instruction is not clean: its guard edge leaves before it, so the dirty locals must be spilled
+            # along that edge too
+            clean = {i for i, ins in enumerate(insns) if entry + 4 * i not in self.patched
+                     and entry + 4 * i not in self.guards
+                     and (ins.kind in ('bl', 'blr') or (ins.kind == 'op' and regs.RELOAD in texts[i]))}
+            rp = regs.plan(texts, succ, clean, self.reg_locals, self.kept)
+            if rp.regs:
+                out.append('    ' + rp.decl())
+            self.stats['local_reg_functions'] += bool(rp.regs)
+            self.stats['reg_spills'] += sum(len(s) for s in rp.spill)
+            out += [line if i is None else rp.resolve(i, line) for i, line in body]
+        else:
+            out += [line for _, line in body]
+        out.append('}')
+        self.stats['functions'] += 1
+        self.stats['instructions'] += len(insns)
+        return out, refs
+
+
+def chunk_text(name, number, emitter, fns):
+    """C text of one chunk. fns: [(entry, end)]."""
+    body, refs = [], set()
+    emitter.uses_patches = emitter.uses_guards = emitter.uses_setjmp = False
+    for entry, end in fns:
+        lines, r = emitter.function(entry, end)
+        body.append('\n'.join(lines))
+        refs |= r
+    # Every referenced function gets a prototype, including ones defined later in this chunk.
+    protos = ''.join(f'void {fname(r)}(Cpu *c);\n' for r in sorted(refs))
+    if emitter.uses_patches:
+        protos += 'extern uint8_t rt_patch_on[];\n'
+    if emitter.uses_setjmp:
+        # _setjmp on POSIX: no signal mask to save, and the runtime's longjmp is _longjmp (DKB runtime/hostfn.c).
+        protos += ('#include <setjmp.h>\nvoid rt_setjmp_arm(Cpu *c, void *jb);\n'
+                   '#ifdef _WIN32\n#define RT_SETJMP setjmp\n#else\n#define RT_SETJMP _setjmp\n#endif\n')
+    if emitter.uses_guards:
+        protos += ('int rt_guard_ptr(uint64_t p);\nint rt_guard_vcall(uint64_t obj);\n'
+                   'int rt_guard_edge(uint64_t node);\nint rt_guard_load(uint64_t p);\n')
+    return (header(f'{name} chunk {number:04d}', emitter.opt) + '#include "cpu.h"\n#include "simd.h"\n\n' + protos
+            + '\n' + '\n\n'.join(body) + '\n')
+
+
+def write_if_changed(path, text):
+    """Returns True if the file was written. An unchanged file keeps its mtime, so the build skips it. A changed one
+    is written under a temporary name and renamed into place, so a reader never sees it half written."""
+    data = text.encode()
+    try:
+        if path.stat().st_size == len(data) and path.read_bytes() == data:
+            return False
+    except FileNotFoundError:
+        pass
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    tmp.write_bytes(data)
+    try:
+        _retry(os.replace, tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+    return True
+
+
+def _retry(fn, *args):
+    """Windows refuses to rewrite or delete a file another process has open or mapped (clang maps its sources, so a
+    build running on the output holds them; so can a scanner or an editor). Waits up to 30 s for it."""
+    for i in range(120):
+        try:
+            return fn(*args)
+        except OSError as e:
+            if i == 119 or isinstance(e, FileNotFoundError):
+                raise
+            time.sleep(0.25)
+
+
+# ------------------------------------------------------------------------------------------------ workers
+
+_W = {}  # worker state: 'mods' {name: (path, base)}, 'starts' {name: sorted array}, 'emitters' {name: Emitter}
+
+
+def _worker_init(mods, starts, table, opt, image=None):
+    _W['mods'] = mods
+    _W['starts'] = starts
+    _W['patches'] = table
+    _W['opt'] = opt
+    _W['image'] = image or {}   # {module: [(offset, bytes)]}: enabled code mods (options.code_mods)
+    _W['emitters'] = {}
+
+
+def _emitter(name):
+    e = _W['emitters'].get(name)
+    if e is None:
+        path, base = _W['mods'][name]
+        mod = Module(name, path, base, 'c', _W['image'].get(name, ()), _W['opt'])
+        e = _W['emitters'][name] = Emitter(mod, set(_W['starts'][name].tolist()),
+                                           _W['patches'].for_module(name, base), _W['opt'],
+                                           spins=_W['patches'].spins_for(name, base),
+                                           guards=_W['patches'].guards_for(name, base),
+                                           spanned=_W['patches'].spans_for(name, base))
+    return e
+
+
+def _emit_chunk(task):
+    """Worker: write one chunk. Returns its statistics."""
+    name, number, path, fns = task
+    t0 = time.perf_counter()
+    e = _emitter(name)
+    e.stats.clear()
+    e.unsupported.clear()
+    text = chunk_text(name, number, e, fns)
+    error = None
+    try:
+        written = write_if_changed(Path(path), text)
+    except OSError as ex:
+        written, error = False, f'{path}: {ex}'
+    return {'module': name, 'number': number, 'file': Path(path).name, 'functions': len(fns), 'bytes': len(text),
+            'written': written, 'error': error, 'seconds': time.perf_counter() - t0, 'stats': dict(e.stats),
+            'unsupported': dict(e.unsupported)}
+
+
+# ------------------------------------------------------------------------------------------------ driver
+
+def table_text(name, addrs, opt):
+    lines = [header(f'{name} function table', opt), '#include "cpu.h"\n\n']
+    lines += [f'void {fname(a)}(Cpu *c);\n' for a in addrs]
+    lines.append(f'\nconst uint64_t {name}_fn_addrs[] = {{\n')
+    lines.append(',\n'.join(hx(a) for a in addrs))
+    lines.append(f'\n}};\nconst GuestFn {name}_fn_ptrs[] = {{\n')
+    lines.append(',\n'.join(fname(a) for a in addrs))
+    lines.append(f'\n}};\nconst uint64_t {name}_fn_count = {len(addrs)};\n')
+    return ''.join(lines)
+
+
+def remove_stale(moddir, name, nchunks, errors):
+    """Delete chunks an earlier run wrote beyond this run's count, and temporary files an interrupted run left."""
+    pat = re.compile(re.escape(name) + r'_(\d{4})\.c')
+    removed = 0
+    for p in moddir.iterdir():
+        m = pat.fullmatch(p.name)
+        if (m and int(m.group(1)) >= nchunks) or (p.name.startswith('.') and p.name.endswith('.tmp')):
+            try:
+                _retry(p.unlink)
+                removed += 1
+            except OSError as ex:
+                errors.append(f'{p}: {ex}')
+    return removed
+
+
+# Peak memory of one emit worker on TotK 1.4.3 is 1.3 GiB (1.5 GiB with margin; Orbitals measured 0.7 GB a worker);
+# the parent holds about 0.7 GiB.
+WORKER_MEM = 1536 << 20
+MEM_SHARE = 0.8  # of the free memory the workers may take, the rest is for the system and other programs
+
+
+def pick_jobs(requested):
+    """Worker count and the reason for it: jobs if given, else the CPU count capped by the free memory."""
+    if requested:
+        return requested, '--jobs'
+    cpus = os.cpu_count() or 4
+    free = hostmem.available_ram()
+    if free is None:
+        return cpus, f'{cpus} CPUs, free memory unknown'
+    by_mem = max(1, int(free * MEM_SHARE) // WORKER_MEM)
+    return min(cpus, by_mem), f'{cpus} CPUs, {free / 2**30:.1f} GiB free memory allows {by_mem}'
+
+
+def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=3000000, big_fn=300000, modules=None,
+        mods_dir=None, image_path=None, manifest_options=True):
+    """Lift the ExeFS exefs (a folder or a .nup) into out with the profile's options, layout and patch table.
+    modules: names to emit (default: the profile's list, else every module of the ExeFS). Returns 0, or 1 when files
+    could not be written."""
+    opt = profile.options
+    t0 = time.perf_counter()
+    exefs, out = Path(exefs), Path(out)
+    fs = ExeFS(exefs)   # a folder or a .nup package, read in place
+    profile.check_build_ids(fs)
+    mods = layout(exefs, profile.window)
+    write_layout(mods, out, opt.tool_name)
+    table = patches.load(profile.patches, mods) if profile.patches else patches.Table()
+    bases = {n: b for n, b, _ in mods}
+    image = {}
+    if opt.code_mods:
+        if mods_dir is not None:
+            patches.load_mods(table, mods_dir, bases, opt.env_prefix)
+        elif (fs.beside / 'mods').is_dir():
+            patches.load_mods(table, fs.beside / 'mods', bases, opt.env_prefix)
+        image = patches.load_image(table, image_path) if image_path else {}
+    elif mods_dir is not None or image_path is not None:
+        raise SystemExit('code mods (--mods, --image) need options.code_mods = true in the profile')
+    write_if_changed(out / 'patches.h', patches.header_text(table, opt.marker, opt.tool_name, opt.code_mods))
+    want = modules or profile.modules or [n for n, _, _ in mods]
+    unknown = set(want) - {n for n, _, _ in mods}
+    if unknown:
+        raise SystemExit(f'not in {exefs}: {", ".join(sorted(unknown))}')
+
+    paths, starts_abs, info, tasks = {}, {}, {}, []
+    for name, base, _ in mods:
+        if name not in want:
+            continue
+        t = time.perf_counter()
+        path = fs.spec(name)
+        mod = Module(name, path, base, 'c', image.get(name, ()), opt)
+        patches.check(table, mod, name)
+        starts, dstats = discover(mod, opt)
+        est = estimate_sizes(mod, starts)
+        abs_starts = mod.lo + starts * 4
+        n = len(starts) if not limit else min(limit, len(starts))
+        ends = np.append(abs_starts[1:], mod.hi)
+        chunks = partition(est[:n], chunk_fns, chunk_bytes, big_fn)
+        moddir = out / name
+        moddir.mkdir(parents=True, exist_ok=True)
+        for number, (i0, i1) in enumerate(chunks):
+            fns = list(zip(abs_starts[i0:i1].tolist(), ends[i0:i1].tolist()))
+            tasks.append((int(est[i0:i1].sum()), (name, number, str(moddir / f'{name}_{number:04d}.c'), fns)))
+        paths[name] = (str(path), base)
+        starts_abs[name] = abs_starts
+        info[name] = {'base': base, 'lo': mod.lo, 'hi': mod.hi, 'emitted': abs_starts[:n].tolist(),
+                      'chunks': len(chunks), 'discover': dstats, 'discover_seconds': time.perf_counter() - t,
+                      'moddir': moddir}
+        print(f'{name}: {dstats["functions"]} functions ({dstats["seeds"]} seeds, {dstats["rounds"]} rounds), '
+              f'{len(chunks)} chunks, discovery {time.perf_counter() - t:.1f}s', file=sys.stderr, flush=True)
+        del mod
+
+    # Largest chunks first, so the pool does not end on a long tail.
+    tasks.sort(key=lambda t: -t[0])
+    results = {name: [] for name in info}
+    done_at, errors = {}, []
+    t_emit = time.perf_counter()
+    ctx = mp.get_context('spawn')
+    jobs, why = pick_jobs(jobs)
+    print(f'emitting with {jobs} workers ({why})', file=sys.stderr, flush=True)
+    with ctx.Pool(jobs, initializer=_worker_init, initargs=(paths, starts_abs, table, opt, image)) as pool:
+        for i, r in enumerate(pool.imap_unordered(_emit_chunk, [t for _, t in tasks], chunksize=1)):
+            results[r['module']].append(r)
+            if r['error']:
+                errors.append(r['error'])
+            done_at[r['module']] = time.perf_counter() - t_emit
+            if (i + 1) % 200 == 0 or i + 1 == len(tasks):
+                print(f'emitted {i + 1}/{len(tasks)} chunks, {time.perf_counter() - t_emit:.0f}s', file=sys.stderr,
+                      flush=True)
+
+    for name, d in info.items():
+        rs = sorted(results[name], key=lambda r: r['number'])
+        moddir = d['moddir']
+        stats, unsupported = Counter(), Counter()
+        for r in rs:
+            stats.update(r['stats'])
+            unsupported.update(r['unsupported'])
+        t = time.perf_counter()
+        table_written = write_if_changed(moddir / f'{name}_table.c', table_text(name, d['emitted'], opt))
+        removed = remove_stale(moddir, name, d['chunks'], errors)
+        s = {
+            **d['discover'],
+            'emitted_functions': stats['functions'],
+            'instructions': stats['instructions'],
+            'jump_tables': stats['jump_tables'],
+            'jump_table_targets': stats['jump_table_targets'],
+            'all_label_fallbacks': stats['all_label_fallbacks'],
+            'br_dispatch': stats['br_dispatch'],
+            'traps': stats['traps'],
+            'patched_sites': stats['patched_sites'],
+            'local_flag_functions': stats['local_flag_functions'],
+            'flag_reads_direct': stats['flag_reads_direct'],
+            'flag_reads_packed': stats['flag_reads_packed'],
+            'flag_entry_functions': stats['flag_entry_functions'],
+            'flag_entry_reads': stats['flag_entry_reads'],
+            'flag_reads_after_call': stats['flag_reads_after_call'],
+            'flag_publishing_exits': stats['flag_publishing_exits'],
+            'spin_gates': stats['spin_gates'],
+        }
+        if opt.loop_barrier:
+            s['loop_barriers'] = stats['loop_barriers']
+            s['loop_barriers_skipped'] = stats['loop_barriers_skipped']
+            for k in sorted(stats):
+                if k.startswith('loop_barrier_') and k != 'loop_barrier_all':
+                    s[k] = stats[k]
+        s.update({
+            'unsupported': stats['unsupported'],
+            'external_branches': stats['external_branches'],
+            'external_calls': stats['external_calls'],
+            'c_bytes': sum(r['bytes'] for r in rs),
+            'largest_chunk_bytes': max((r['bytes'] for r in rs), default=0),
+            'chunks_written': sum(r['written'] for r in rs) + table_written,
+            'stale_chunks_removed': removed,
+        })
+        manifest = {
+            'module': name,
+            'marker': opt.marker,
+            'base': f'{d["base"]:#x}',
+            'text': [f'{d["lo"]:#x}', f'{d["hi"]:#x}'],
+            'function_count': len(d['emitted']),
+            'chunks': [r['file'] for r in rs],
+            'table': f'{name}_table.c',
+            'chunk_info': [{'file': r['file'], 'functions': r['functions'], 'bytes': r['bytes'],
+                            'seconds': round(r['seconds'], 2)} for r in rs],
+            'stats': s,
+            'unsupported_census': dict(unsupported.most_common(50)),
+            'timings': {
+                'discover_s': round(d['discover_seconds'], 2),
+                'emit_wall_s': round(done_at.get(name, 0.0), 2),
+                'emit_worker_s': round(sum(r['seconds'] for r in rs), 2),
+                'table_s': round(time.perf_counter() - t, 2),
+            },
+        }
+        if manifest_options:
+            manifest['profile'] = profile.name
+            manifest['options'] = opt.changed()
+        write_if_changed(moddir / 'manifest.json', json.dumps(manifest, indent=1) + '\n')
+        print(f'{name}: {s["emitted_functions"]} functions, {len(rs)} chunks, {s["c_bytes"] / 1e6:.0f} MB of C, '
+              f'{s["jump_tables"]} jump tables, {s["all_label_fallbacks"]} all-label fallbacks, '
+              f'{s["br_dispatch"]} br via dispatch, {s["traps"]} traps ({s["unsupported"]} unsupported)',
+              file=sys.stderr)
+    print(f'total {time.perf_counter() - t0:.0f}s', file=sys.stderr)
+    if errors:
+        print(f'{len(errors)} files could not be written or removed (held open by another process?):',
+              file=sys.stderr)
+        for e in errors:
+            print(f'  {e}', file=sys.stderr)
+        return 1
+    return 0

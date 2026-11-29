@@ -1,0 +1,9 @@
+# Build and test output
+build/
+__pycache__/
+*.egg-info/
+# Game profiles hold game knowledge (patch tables with addresses and instruction words, build ids): kept local until
+# the owner decides whether patch tables may be committed (README.md, "Profiles"). Only the game-free templates are
+# tracked.
+profiles/*
+!profiles/*.example.toml

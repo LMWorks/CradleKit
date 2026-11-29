@@ -3,7 +3,8 @@
 the instructions the Orin recordings do not have, each a small program in the recordings' form (thread t's W words at
 shared word t * W, its inputs then its outputs) with the outputs computed here from the operation's definition, not
 recorded on hardware: IEEE 754 for the doubles and the directed half conversions (exact rationals), PTX's atom.cas for
-ATOMS.CAS, and for FLO's and VABSDIFF's predicates, VABSDIFF4, IMAD.WIDE / IMAD.HI and IDP with a negated C the models
+ATOMS.CAS, and for FLO's and VABSDIFF's predicates, VABSDIFF4, IMAD.WIDE / IMAD.HI and IDP with a negated C and
+F2FP.SATFINITE the models
 CUDA probes on an RTX 4060 (Ada) agreed with (rest on Ada alone: no Orin recording has them). A difference from these
 is a difference from the definition, which the console follows for them. One more
 op is a benchmark (CG_TEST_AMPERE_ORIN_REPEAT times its dispatch): 1,024 chained FMUL.RZ on 32,768 rows.
@@ -355,6 +356,31 @@ def op_idp_negc(rng):
     return ('idp_4a_negc', 'int', 'uuu', 'u', code, rows)
 
 
+def op_f2fp_satfinite(rng, bf16):
+    # F2FP.SATFINITE(.BF16).F32.PACK_AB R6, R4, R5: a to the high half, b to the low one, nearest even, an infinite
+    # result the largest finite one of its sign, NaN 0x7fff (the model CUDA probes on Ada agreed with)
+    w = 3
+    code = program(w, [lds(4, 8, 0), lds(5, 8, 4),
+                       insn(0x23e | G7 | 6 << 16 | 4 << 24 | 5 << 32, 1 << 13 | bf16 << 12), sts(8, 6, 8)])
+
+    def half(u):
+        if u & 0x7fffffff > 0x7f800000:
+            return 0x7fff
+        if bf16:
+            h = ((u + 0x7fff + (u >> 16 & 1)) & 0xffffffff) >> 16
+            return h - 1 if h & 0x7fff == 0x7f80 else h
+        neg = u >> 31
+        x = Fraction(f32(u & 0x7fffffff)) if u & 0x7fffffff != 0x7f800000 else None
+        h = 0x7c00 if x is None else to_f16_bits(x, 'rn')
+        h = 0x7bff if h == 0x7c00 else h
+        return h | neg << 15
+    rows = []
+    for _ in range(1024):
+        a, b = rand_float(rng), rand_float(rng)
+        rows.append([a, b, half(a) << 16 | half(b)])
+    return ('f2fp_satfinite_' + ('bf16' if bf16 else 'f16'), 'convert', 'uu', 'u', code, rows)
+
+
 def recorded_program(orin_pack, name):
     """the program of one recorded op from the Orin pack (ampere_orin_pack.py's output)"""
     b = open(orin_pack, 'rb').read()
@@ -405,6 +431,8 @@ def main():
         for ex in (0, 1):
             ops.append(op_imad_negc(rng, hi_form, ex))
     ops.append(op_idp_negc(rng))
+    for bf16 in (0, 1):
+        ops.append(op_f2fp_satfinite(rng, bf16))
     if len(sys.argv) == 3:
         rz = recorded_program(sys.argv[2], 'f2f_f16_rz')
         for rnd in (1, 2):

@@ -202,20 +202,28 @@ static void timing(void) {
     T_CHECK(plat_counter_hz() >= 1000000);
     uint64_t a = plat_now_ns(), c = plat_counter(), b = plat_now_ns();
     T_CHECK(b >= a && c);
-    // plat_wait_ns: never early, at most PLAT_WAIT_LATE_NS late; the bound checked is generous (a busy test machine).
-    uint64_t worst_early = 0, worst_late = 0;
-    for (int i = 0; i < 20; i++) {
-        uint64_t ns = 500000 + 250000ull * i;
+    // plat_wait_ns: never early, and the median lateness within PLAT_WAIT_LATE_NS (the margin callers budget; the
+    // worst case is not a bound: a busy machine wakes threads later).
+    enum { NW = 41 };
+    uint64_t worst_early = 0, late[NW];
+    for (int i = 0; i < NW; i++) {
+        uint64_t ns = 100000 + 120000ull * i;   // 0.1 to 4.9 ms
         uint64_t t0 = plat_now_ns();
         plat_wait_ns(ns);
         uint64_t d = plat_now_ns() - t0;
         if (d < ns && ns - d > worst_early) worst_early = ns - d;
-        if (d > ns && d - ns > worst_late) worst_late = d - ns;
+        late[i] = d > ns ? d - ns : 0;
     }
-    printf("plat_wait_ns: worst early %llu ns, worst late %llu ns\n", (unsigned long long)worst_early,
-           (unsigned long long)worst_late);
+    for (int i = 1; i < NW; i++)   // insertion sort: the median
+        for (int j = i; j > 0 && late[j - 1] > late[j]; j--) {
+            uint64_t x = late[j];
+            late[j] = late[j - 1];
+            late[j - 1] = x;
+        }
+    printf("plat_wait_ns: worst early %llu ns, late median %llu ns, worst %llu ns\n", (unsigned long long)worst_early,
+           (unsigned long long)late[NW / 2], (unsigned long long)late[NW - 1]);
     T_EQ_U64(worst_early, 0);
-    T_CHECK(worst_late < 4 * PLAT_WAIT_LATE_NS);
+    T_CHECK(late[NW / 2] <= PLAT_WAIT_LATE_NS);
     uint64_t t0 = plat_now_ns();
     plat_sleep_ns(2000000);
     uint64_t d = plat_now_ns() - t0;

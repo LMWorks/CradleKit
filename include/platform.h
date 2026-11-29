@@ -180,10 +180,14 @@ static inline uint64_t plat_scaled(PlatScale s, uint64_t t) {
     return t * s.q + (uint64_t)(((unsigned __int128)t * s.f) >> 64);
 }
 void plat_sleep_ns(uint64_t ns);          // returns no earlier than ns later; overshoot well under 1 ms
-// Sleeps about ns on the OS's high-resolution timer without spinning: wakes up to PLAT_WAIT_LATE_NS late, never early.
+// Sleeps about ns on the OS's high-resolution timer without spinning: never early, typically PLAT_WAIT_LATE_NS late
+// or less. PLAT_WAIT_LATE_NS is the margin a caller budgets (wait until deadline - margin, then spin), not a bound: a
+// loaded machine wakes the thread later. Windows' high-resolution waitable timer, measured on rea-msi (i9-13900H,
+// Windows 11, 400-600 waits each of 0.1-5 ms): median 0.1-0.58 ms late, 99th percentile 0.55-0.9 ms, the worst
+// 0.6-1.6 ms with other processes busy; never early (the plain waitable timer woke early in 2-16% of waits).
 void plat_wait_ns(uint64_t ns);
 #ifdef _WIN32
-#define PLAT_WAIT_LATE_NS 500000u   // high-resolution waitable timer
+#define PLAT_WAIT_LATE_NS 600000u   // high-resolution waitable timer: covers the median, a 2x margin the 99th percentile
 #else
 #define PLAT_WAIT_LATE_NS 60000u    // clock_nanosleep with a 1 us timer slack (plat_timer_1ms), scheduler wakeup
 #endif

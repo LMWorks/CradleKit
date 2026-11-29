@@ -27,7 +27,7 @@ enum { DT_NULL = 0, DT_PLTRELSZ = 2, DT_HASH = 4, DT_STRTAB = 5, DT_SYMTAB = 6, 
        DT_FINI_ARRAYSZ = 28, DT_RELRSZ = 0x23, DT_RELR = 0x24, DT_GNU_HASH = 0x6ffffef5 };
 enum { R_ABS64 = 257, R_GLOB_DAT = 1025, R_JUMP_SLOT = 1026, R_RELATIVE = 1027 };
 enum { K_RELATIVE, K_ABS64, K_GLOB_DAT, K_JUMP_SLOT, K_COUNT };
-enum { STB_WEAK = 2, STT_FUNC = 2 };
+enum { STB_LOCAL = 0, STB_WEAK = 2, STT_FUNC = 2 };
 
 typedef struct { uint32_t name; uint8_t info, other; uint16_t shndx; uint64_t value, size; } Elf64Sym;
 typedef struct { uint64_t off, info; int64_t addend; } Elf64Rela;
@@ -326,13 +326,19 @@ static void mark_used(int observers, const char *name) {
         if (!strcmp(hostfn_table_name(observers, i), name)) (observers ? obs_used : ovr_used)[i] = 1;
 }
 
-// Order (MNG loader.c:216-224): observer (JUMP_SLOT only), override by name, own definition, other modules in load
-// order, weak -> 0, strong -> named fatal stub. Overrides also replace a module's own symbols.
+// Order: observer (JUMP_SLOT only), override by name, the first definition in load order (main, subsdk*, sdk) as
+// Horizon's rtld binds a global symbol, the module's own for a local one, weak -> 0, strong -> named fatal stub.
+// Overrides also replace a module's own symbols. A game that defines what the SDK defines takes the SDK's references
+// too: Unity's main defines operator new and delete, and the SDK's libc++ must free through them what main's allocated
+// (MacNativeGames' order, own definition first, freed main's strings with the SDK's heap: Raging Loop's first
+// std::string append stopped in nlib's TlsHeapCentral).
 static Res resolve(Mod *m, uint32_t si, int jump) {
     Res *cache = jump ? &m->res_jump[si] : &m->res_plain[si];
     if (cache->kind != RES_UNSET) return *cache;
     const char *name = sym_name(m, si);
-    uint64_t guest = sym_defined(m, si) ? m->pub.base + m->syms[si].value : find_symbol(name, NULL);
+    uint64_t own = sym_defined(m, si) ? m->pub.base + m->syms[si].value : 0;
+    uint64_t guest = own && (m->syms[si].info >> 4) == STB_LOCAL ? own : find_symbol(name, NULL);
+    if (!guest) guest = own;
     GuestFn f;
     Res r;
     if (jump && (f = hostfn_observer(name))) {

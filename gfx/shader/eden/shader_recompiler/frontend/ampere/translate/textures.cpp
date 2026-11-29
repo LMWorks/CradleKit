@@ -94,7 +94,7 @@ void Visitor::Textures() {
         }
     };
 
-    if (op == 0xb6f) {   // TXQ Rd, Ra: query 62-63 (0 dimensions with Ra the LOD, 1 samples)
+    if (op == 0xb6f) {   // TXQ Rd, Ra: query 62-63 (0 dimensions with Ra the LOD, 1 the type: z its sample count)
         const u32 query{x.Bits(62, 2)};
         const IR::U32 lod{x.Opcode() == 0x370 ? R(x.Ra() == RZ ? RZ : x.Ra() + 1) : R(x.Ra())};
         std::vector<IR::U32> results;
@@ -102,6 +102,13 @@ void Visitor::Textures() {
             const IR::Value dims{ir.ImageQueryDimension(handle, lod, ir.Imm1(((mask >> 3) & 1) == 0))};
             for (u32 c = 0; c < 4; ++c) {
                 if ((mask >> c) & 1) results.push_back(IR::U32{ir.CompositeExtract(dims, c)});
+            }
+        } else if (query == 1) {
+            // (the texture type query: z the sample count, the other components 0, as nxnative's Ryujinx ATxq reads
+            // it; Orbitals' fragment program 14b3d64382dd0e94 asks it of the MSAA target it resolves)
+            const IR::U32 samples{ir.ImageQuerySamples(handle)};
+            for (u32 c = 0; c < 4; ++c) {
+                if ((mask >> c) & 1) results.push_back(c == 2 ? samples : ir.Imm32(0u));
             }
         } else {
             Fail("TXQ query");

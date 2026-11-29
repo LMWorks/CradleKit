@@ -918,6 +918,10 @@ F32 IREmitter::FPExp2(const F32& value) {
     return Inst<F32>(Opcode::FPExp2, value);
 }
 
+F32 IREmitter::FPTanh(const F32& value) {   // (cradlekit)
+    return Inst<F32>(Opcode::FPTanh, value);
+}
+
 F32 IREmitter::FPLog2(const F32& value) {
     return Inst<F32>(Opcode::FPLog2, value);
 }
@@ -1469,6 +1473,10 @@ U32 IREmitter::SharedAtomicXor(const U32& pointer_offset, const U32& value) {
     return Inst<U32>(Opcode::SharedAtomicXor32, pointer_offset, value);
 }
 
+U32 IREmitter::SharedAtomicCompareExchange(const U32& pointer_offset, const U32& comparator, const U32& value) {   // (cradlekit)
+    return Inst<U32>(Opcode::SharedAtomicCompareExchange32, pointer_offset, comparator, value);
+}
+
 U32U64 IREmitter::SharedAtomicExchange(const U32& pointer_offset, const U32U64& value) {
     switch (value.Type()) {
     case Type::U32:
@@ -1996,6 +2004,11 @@ Value IREmitter::ImageQueryDimension(const Value& handle, const IR::U32& lod,
     return Inst(Opcode::ImageQueryDimensions, Flags{info}, handle, lod, skip_mips);
 }
 
+U32 IREmitter::ImageQuerySamples(const Value& handle) {   // (cradlekit)
+    const Opcode op{handle.IsImmediate() ? Opcode::BoundImageQuerySamples : Opcode::BindlessImageQuerySamples};
+    return Inst<U32>(op, handle);
+}
+
 Value IREmitter::ImageQueryLod(const Value& handle, const Value& coords, TextureInstInfo info) {
     const Opcode op{handle.IsImmediate() ? Opcode::BoundImageQueryLod
                                          : Opcode::BindlessImageQueryLod};
@@ -2100,6 +2113,13 @@ Value IREmitter::ImageAtomicXor(const Value& handle, const Value& coords, const 
     const Opcode op{handle.IsImmediate() ? Opcode::BoundImageAtomicXor32
                                          : Opcode::BindlessImageAtomicXor32};
     return Inst(op, Flags{info}, handle, coords, value);
+}
+
+Value IREmitter::ImageAtomicCompareExchange(const Value& handle, const Value& coords, const Value& comparator,
+                                            const Value& value, TextureInstInfo info) {   // (cradlekit)
+    const Opcode op{handle.IsImmediate() ? Opcode::BoundImageAtomicCompareExchange32
+                                         : Opcode::BindlessImageAtomicCompareExchange32};
+    return Inst(op, Flags{info}, handle, coords, comparator, value);
 }
 
 Value IREmitter::ImageAtomicExchange(const Value& handle, const Value& coords, const Value& value,

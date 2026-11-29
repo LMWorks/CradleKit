@@ -818,6 +818,9 @@ public:
     /// [0, pi]. Result is undefined if abs x > 1.
     Id OpAcos(Id result_type, Id x);
 
+    /// (cradlekit) Hyperbolic tangent of x radians.
+    Id OpTanh(Id result_type, Id x);
+
     /// Result is x raised to the y power. Result is undefined if x < 0. Result is undefined if x =
     /// 0 and y <= 0.
     Id OpPow(Id result_type, Id x, Id y);

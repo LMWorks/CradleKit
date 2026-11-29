@@ -122,6 +122,27 @@ Id EmitImageAtomicExchange32(EmitContext& ctx, IR::Inst* inst, const IR::Value& 
     return ImageAtomicU32(ctx, inst, index, coords, value, &Sirit::Module::OpAtomicExchange);
 }
 
+Id EmitImageAtomicCompareExchange32(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
+                                    Id comparator, Id value) {   // (cradlekit) SUATOM.CAS
+    const auto info{inst->Flags<IR::TextureInstInfo>()};
+    bool non_uniform{};
+    const Id image{Image(ctx, info, index, non_uniform)};
+    const Id pointer{ctx.OpImageTexelPointer(ctx.image_u32, image, coords, ctx.Const(0U))};
+    if (non_uniform) {
+        DecorateNonUniform(ctx, pointer);
+    }
+    const auto [scope, semantics]{AtomicArgs(ctx)};
+    return ctx.OpAtomicCompareExchange(ctx.U32[1], pointer, scope, semantics, semantics, value, comparator);
+}
+
+Id EmitBindlessImageAtomicCompareExchange32(EmitContext&) {
+    throw NotImplementedException("SPIR-V Instruction");
+}
+
+Id EmitBoundImageAtomicCompareExchange32(EmitContext&) {
+    throw NotImplementedException("SPIR-V Instruction");
+}
+
 Id EmitBindlessImageAtomicIAdd32(EmitContext&) {
     throw NotImplementedException("SPIR-V Instruction");
 }

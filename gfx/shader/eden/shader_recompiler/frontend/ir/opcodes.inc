@@ -239,6 +239,7 @@ OPCODE(FPSin,                                               F32,            F32,
 OPCODE(FPExp2,                                              F32,            F32,                                                                            )
 OPCODE(FPCos,                                               F32,            F32,                                                                            )
 OPCODE(FPLog2,                                              F32,            F32,                                                                            )
+OPCODE(FPTanh,                                              F32,            F32,                                                                            ) // (cradlekit) MUFU.TANH
 OPCODE(FPSaturate16,                                        F16,            F16,                                                                            )
 OPCODE(FPSaturate32,                                        F32,            F32,                                                                            )
 OPCODE(FPSaturate64,                                        F64,            F64,                                                                            )
@@ -360,6 +361,7 @@ OPCODE(SharedAtomicXor32,                                   U32,            U32,
 OPCODE(SharedAtomicExchange32,                              U32,            U32,            U32,                                                            )
 OPCODE(SharedAtomicExchange64,                              U64,            U32,            U64,                                                            )
 OPCODE(SharedAtomicExchange32x2,                            U32x2,          U32,            U32x2,                                                          )
+OPCODE(SharedAtomicCompareExchange32,                       U32,            U32,            U32,            U32,                                            ) // (cradlekit) ATOMS.CAS
 
 OPCODE(GlobalAtomicIAdd32,                                  U32,            U64,            U32,                                                            )
 OPCODE(GlobalAtomicSMin32,                                  U32,            U64,            U32,                                                            )
@@ -509,6 +511,7 @@ OPCODE(BindlessImageGatherDref,                             F32x4,          U32,
 OPCODE(BindlessImageFetch,                                  F32x4,          U32,            Opaque,         Opaque,         U32,            Opaque,         )
 OPCODE(BindlessImageQueryDimensions,                        U32x4,          U32,            U32,            U1,                                             )
 OPCODE(BindlessImageQueryLod,                               F32x4,          U32,            Opaque,                                                         )
+OPCODE(BindlessImageQuerySamples,                           U32,            U32,                                                                            ) // (cradlekit)
 OPCODE(BindlessImageGradient,                               F32x4,          U32,            Opaque,         Opaque,         Opaque,         Opaque,         )
 OPCODE(BindlessImageRead,                                   U32x4,          U32,            Opaque,                                                         )
 OPCODE(BindlessImageWrite,                                  Void,           U32,            Opaque,         U32x4,                                          )
@@ -522,6 +525,7 @@ OPCODE(BoundImageGatherDref,                                F32x4,          U32,
 OPCODE(BoundImageFetch,                                     F32x4,          U32,            Opaque,         Opaque,         U32,            Opaque,         )
 OPCODE(BoundImageQueryDimensions,                           U32x4,          U32,            U32,            U1,                                             )
 OPCODE(BoundImageQueryLod,                                  F32x4,          U32,            Opaque,                                                         )
+OPCODE(BoundImageQuerySamples,                              U32,            U32,                                                                            ) // (cradlekit)
 OPCODE(BoundImageGradient,                                  F32x4,          U32,            Opaque,         Opaque,         Opaque,         Opaque,         )
 OPCODE(BoundImageRead,                                      U32x4,          U32,            Opaque,                                                         )
 OPCODE(BoundImageWrite,                                     Void,           U32,            Opaque,         U32x4,                                          )
@@ -535,6 +539,7 @@ OPCODE(ImageGatherDref,                                     F32x4,          Opaq
 OPCODE(ImageFetch,                                          F32x4,          Opaque,         Opaque,         Opaque,         U32,            Opaque,         )
 OPCODE(ImageQueryDimensions,                                U32x4,          Opaque,         U32,            U1,                                             )
 OPCODE(ImageQueryLod,                                       F32x4,          Opaque,         Opaque,                                                         )
+OPCODE(ImageQuerySamples,                                   U32,            Opaque,                                                                         ) // (cradlekit) TXQ's sample count
 OPCODE(ImageGradient,                                       F32x4,          Opaque,         Opaque,         Opaque,         Opaque,         Opaque,         )
 OPCODE(ImageRead,                                           U32x4,          Opaque,         Opaque,                                                         )
 OPCODE(ImageWrite,                                          Void,           Opaque,         Opaque,         U32x4,                                          )
@@ -555,6 +560,7 @@ OPCODE(BindlessImageAtomicAnd32,                            U32,            U32,
 OPCODE(BindlessImageAtomicOr32,                             U32,            U32,            Opaque,            U32,                                         )
 OPCODE(BindlessImageAtomicXor32,                            U32,            U32,            Opaque,            U32,                                         )
 OPCODE(BindlessImageAtomicExchange32,                       U32,            U32,            Opaque,            U32,                                         )
+OPCODE(BindlessImageAtomicCompareExchange32,                U32,            U32,            Opaque,         U32,            U32,            ) // (cradlekit) SUATOM.CAS
 
 OPCODE(BoundImageAtomicIAdd32,                              U32,            U32,            Opaque,            U32,                                         )
 OPCODE(BoundImageAtomicSMin32,                              U32,            U32,            Opaque,            U32,                                         )
@@ -567,6 +573,7 @@ OPCODE(BoundImageAtomicAnd32,                               U32,            U32,
 OPCODE(BoundImageAtomicOr32,                                U32,            U32,            Opaque,            U32,                                         )
 OPCODE(BoundImageAtomicXor32,                               U32,            U32,            Opaque,            U32,                                         )
 OPCODE(BoundImageAtomicExchange32,                          U32,            U32,            Opaque,            U32,                                         )
+OPCODE(BoundImageAtomicCompareExchange32,                   U32,            U32,            Opaque,         U32,            U32,            ) // (cradlekit) SUATOM.CAS
 
 OPCODE(ImageAtomicIAdd32,                                   U32,            Opaque,            Opaque,            U32,                                      )
 OPCODE(ImageAtomicSMin32,                                   U32,            Opaque,            Opaque,            U32,                                      )
@@ -579,6 +586,7 @@ OPCODE(ImageAtomicAnd32,                                    U32,            Opaq
 OPCODE(ImageAtomicOr32,                                     U32,            Opaque,            Opaque,            U32,                                      )
 OPCODE(ImageAtomicXor32,                                    U32,            Opaque,            Opaque,            U32,                                      )
 OPCODE(ImageAtomicExchange32,                               U32,            Opaque,            Opaque,            U32,                                      )
+OPCODE(ImageAtomicCompareExchange32,                        U32,            Opaque,         Opaque,         U32,            U32,            ) // (cradlekit) SUATOM.CAS
 
 // Warp operations
 OPCODE(LaneId,                                              U32,                                                                                            )

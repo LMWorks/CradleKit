@@ -52,7 +52,7 @@ extern thread_local bool g_nvn2_miss_log_this;
 } // namespace Shader::Optimization
 
 // The translator's version: part of every stamp. Raise it with any change to what a translation gives.
-#define CG_SHADER_TRANSLATOR "cradlekit-shader 3 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
+#define CG_SHADER_TRANSLATOR "cradlekit-shader 4 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
 
 using namespace cg_shader;
 
@@ -393,6 +393,7 @@ bool prepare(const CgShaderCode& in, const Control& ctl, Prepared& p, Fail& fail
         }
     }
     Shader::Ampere::cooperative_matrix = frozen().h.cooperative_matrix && !p.graphics;
+    Shader::Ampere::host_float64 = frozen().h.float64 != 0;
     p.start = hdr;
     p.native_bytes = ctl.len - hdr;
     p.code.assign((ctl.len + 15) / 16 * 2, 0);

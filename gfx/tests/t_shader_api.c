@@ -2,7 +2,7 @@
 // The shader translator's interface on hand-made NVN 2 stages (no game code): a compute stage of EXIT and the closing
 // self-branch translates to SPIR-V with its reflection; the keys are stable and the answers part of the variant's;
 // a code area shorter than the control section says, or one that ends before the program does, is truncated; a bad
-// control section is refused. Then NVN 1 (Maxwell) stages: compute with and without its code header (the same program
+// control section is refused. Hand-assembled Ampere instructions translate to the SPIR-V they need. Then NVN 1 (Maxwell) stages: compute with and without its code header (the same program
 // either way), vertex and fragment stages read from their program headers, a header that names no stage refused.
 // From C, so the interface is checked to be C.
 #include <string.h>
@@ -96,6 +96,73 @@ static void nvn1_tests(void) {
     cg_shader_free(r);
 }
 
+// An instruction as four words, low first: lo and hi as Ampere's two 64-bit halves
+#define INSN(lo, hi) {(uint32_t)(lo), (uint32_t)((lo) >> 32), (uint32_t)(hi), (uint32_t)((hi) >> 32)}
+#define G7 (7ull << 12)
+
+// Whether the SPIR-V has an instruction of the opcode
+static int has_op(const uint32_t *spv, size_t words, uint32_t opcode) {
+    for (size_t at = 5; at < words;) {
+        const uint32_t n = spv[at] >> 16;
+        if ((spv[at] & 0xffff) == opcode) return 1;
+        if (!n) break;
+        at += n;
+    }
+    return 0;
+}
+
+// Translates a compute stage of n instructions (16 bytes of shared memory) and checks that it gives SPIR-V with the
+// opcode; returns the reflection's first resource flags of a texture or image, or -1
+static int translate_has(const char *what, const uint32_t (*insns)[4], uint32_t n, uint32_t opcode) {
+    uint8_t ctl[CG_SHADER_CONTROL_SIZE], code[256];
+    make_compute(ctl, insns, n, code);
+    put32(ctl, 0x64, 16);
+    CgShaderCode c = {ctl, code, n * 16, 0};
+    CgShaderResult *r = NULL;
+    const CgShaderStatus st = cg_shader_translate(&c, NULL, NULL, 0, &r);
+    if (st != CG_SHADER_OK) printf("%s: %s\n", what, cg_shader_reason(r));
+    T_EQ_U64(st, CG_SHADER_OK);
+    size_t words = 0;
+    const uint32_t *spv = cg_shader_spirv(r, &words);
+    const int found = spv && has_op(spv, words, opcode);
+    if (!found) printf("%s: no SPIR-V opcode %u\n", what, opcode);
+    T_CHECK(found);
+    int flags = -1;
+    const CgShaderReflection *rf = cg_shader_reflection(r);
+    for (uint32_t i = 0; rf && i < rf->resource_count && flags < 0; i++)
+        if (rf->resources[i].kind == CG_SHADER_RES_TEXTURE || rf->resources[i].kind == CG_SHADER_RES_IMAGE)
+            flags = rf->resources[i].flags;
+    cg_shader_free(r);
+    return flags;
+}
+
+// The instructions the native front end took on after its first version, translated (their results on a GPU are
+// t_gpu_ampere_orin's, with the Orin pack and ampere_extra_pack.py's): TXQ's sample count, SUATOM.CAS, ATOMS.CAS
+static void ampere_tests(void) {
+    // TXQ R0, c[2][0x28], the type query (62-63 = 1), z (the sample count); STS [RZ], R0; EXIT; BRA self
+    static const uint32_t txq[4][4] = {
+        INSN(0xb6full | G7 | 255ull << 24 | (0x28ull / 4) << 40 | 2ull << 54 | 1ull << 62, 0xffull | 4ull << 8),
+        INSN(0x388ull | G7 | 255ull << 24 | 0ull << 32, 4ull << 9),
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    const int flags = translate_has("TXQ sample count", txq, 4, 107 /* OpImageQuerySamples */);
+    T_CHECK(flags >= 0 && (flags & CG_SHADER_RES_MULTISAMPLE));
+    // SUATOM.CAS R0, [RZ], R4 (expected), R5 (new), c[2][0x30] (1D); STS [RZ], R0
+    static const uint32_t suatom[4][4] = {
+        INSN(0x595ull | G7 | 255ull << 24 | 4ull << 32 | (0x30ull / 4) << 40 | 2ull << 54, 7ull << 17),
+        INSN(0x388ull | G7 | 255ull << 24 | 0ull << 32, 4ull << 9),
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    translate_has("SUATOM.CAS", suatom, 4, 230 /* OpAtomicCompareExchange */);
+    // ATOMS.CAS R0, [RZ], R4, R5; STS [RZ + 4], R0
+    static const uint32_t atoms[4][4] = {
+        INSN(0x38dull | G7 | 255ull << 24 | 4ull << 32, 5ull),
+        INSN(0x388ull | G7 | 255ull << 24 | 0ull << 32 | 4ull << 40, 4ull << 9),
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    translate_has("ATOMS.CAS", atoms, 4, 230);
+}
+
 int main(void) {
     // EXIT, then BRA to itself: how the compiler ends every program
     static const uint32_t exit_bra[2][4] = {{0x0000794d, 0x00000000, 0x03800000, 0x000fea00},
@@ -167,5 +234,6 @@ int main(void) {
     T_EQ_U64(cg_shader_translate(&c, NULL, NULL, 0, NULL), CG_SHADER_INVALID);
     T_CHECK(!strcmp(cg_shader_status_name(CG_SHADER_TRUNCATED), "truncated"));
     nvn1_tests();
+    ampere_tests();
     return T_DONE();
 }

@@ -235,15 +235,20 @@ void Visitor::Memory() {
     case 0x988:
         break;
     case 0x38c:
+    case 0x98c:
     case 0x38d:
-    case 0xf8c: {   // ATOMS Rd, [Ra + UR + offset], Rb (operation 87-90, signed 73); CAS (0x38d) Rb expected, Rc new
+    case 0xf8c: {   // ATOMS Rd, [Ra + UR + offset], Rb (operation 87-90, signed 73; 0x98c: UR at 64 with bit 91, NAK's
+                    // OpAtom); CAS (0x38d) Rb expected, Rc new
         const bool popc_inc{op == 0xf8c};
-        if (popc_inc ? (x.Bits(87, 4) != 10 || !x.Bit(91) || x.Rd() != RZ) : x.Bit(91)) {
+        if (popc_inc ? (x.Bits(87, 4) != 10 || !x.Bit(91) || x.Rd() != RZ) : (x.Bit(91) != (op == 0x98c))) {
             Fail("ATOMS form");
         }
         IR::U32 addr{x.Ra() == RZ ? ir.Imm32(0u) : R(x.Ra())};
         if (x.Ra() != RZ && x.Bits(78, 2) != 0) {
             addr = ir.ShiftLeftLogical(addr, ir.Imm32(x.Bits(78, 2) + 1));
+        }
+        if (op == 0x98c && x.Bits(64, 6) != URZ) {
+            addr = ir.IAdd(addr, UR(x.Bits(64, 6)));
         }
         const IR::U32 offset{ir.IAdd(addr, ir.Imm32(static_cast<s32>(x.SBits(40, 24))))};
         if (popc_inc) {
@@ -254,9 +259,15 @@ void Visitor::Memory() {
             Fail("ATOMS size");
         }
         if (op == 0x38d) {
-            // (CAS, nvdisasm's bit 87: clear the old value, set CAST: 1 when the swap happened) a loop-free
-            // compare-and-swap through the exchange of Eden's IR is not there: refused
-            Fail("ATOMS.CAS");
+            // CAS Rd, [a], Rb (expected, 32-39), Rc (the new value, 64-71): the old word (NAK's OpAtom CmpExch with
+            // separate sources); .CAST (87) 1 where the swap happened instead, 0 elsewhere
+            if (x.Bits(73, 3) > 1) {
+                Fail("ATOMS.CAS size");
+            }
+            const IR::U32 expected{R(x.Rb())};
+            const IR::U32 old{ir.SharedAtomicCompareExchange(offset, expected, R(x.Rc()))};
+            SetR(x.Rd(), x.Bit(87) ? IR::U32{ir.Select(ir.IEqual(old, expected), ir.Imm32(1u), ir.Imm32(0u))} : old);
+            return;
         }
         const bool is_signed{x.Bit(73)};
         const IR::U32 value{R(x.Rb())};

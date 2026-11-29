@@ -9,6 +9,8 @@
 // nxnative (LDSM reads rows that other lanes stored).
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <vector>
 
 #include "shader_recompiler/frontend/ampere/translate.h"
 #include "shader_recompiler/frontend/ampere/translate/visitor.h"
@@ -90,14 +92,20 @@ void Visitor::Tensor() {
         }
         return;
     }
+    if (op == 0x237) {
+        return Imma();
+    }
     // HMMA.16816 / .1688 Rd, Ra, Rb, Rc: D (16 x 8) = A (16 x k) * B (k x 8) + C. Size 75 / 78 (0 m16n8k8, 1 m16n8k16),
-    // F32 accumulator and result (76; else packed halves), source type 82-83 (0 f16)
+    // F32 accumulator and result (76; else packed halves), source type 82-83 (0 f16, 1 bf16, 2 tf32: NAK's OpHmma and the
+    // recorded HMMA.16816.F32.BF16 / HMMA.1688.F32.TF32)
     const u32 size{x.Bits(75, 1) | (x.Bits(78, 1) << 1)};
     const bool f32{x.Bit(76)};
-    if (size > 1 || x.Bits(82, 2) != 0) {
+    const u32 type{x.Bits(82, 2)};
+    if (size > 1 || type == 3 || (type != 0 && !f32) || (type == 2 && size != 0)) {
         Fail("HMMA size or source type");
     }
-    if (size == 1 && !f32 && cooperative_matrix && env.ShaderStage() == Stage::Compute) {
+    static const bool expand{EnvOn("EDEN_NX2_TENSOR")};
+    if (size == 1 && !f32 && type == 0 && cooperative_matrix && !expand && env.ShaderStage() == Stage::Compute) {
         const auto r = [&](u32 base, u32 i) { return base == RZ ? ir.Imm32(0u) : R(base + i); };
         const IR::Value a{ir.CompositeConstruct(r(x.Ra(), 0), r(x.Ra(), 1), r(x.Ra(), 2), r(x.Ra(), 3))};
         const IR::Value b{ir.CompositeConstruct(r(x.Rb(), 0), r(x.Rb(), 1))};
@@ -109,48 +117,152 @@ void Visitor::Tensor() {
         }
         return;
     }
-    static const bool expand{EnvOn("EDEN_NX2_TENSOR")};
-    if (!expand) {
-        Fail("HMMA without the host's cooperative matrices (set EDEN_NX2_TENSOR to expand it per lane)");
+    HmmaPerLane(size == 1 ? 16u : 8u, f32, type);
+}
+
+namespace {
+
+// The tensor core's sum of one block of exact products and the accumulator, as measured on nxnative's Orin recordings
+// (hmma_16816_f16, hmma_1688_f16: every word; the f32 forms within a few ULP, see below): each term is truncated toward
+// zero to a multiple of 2^(e - 24), e the largest term's exponent, the truncated terms summed exactly, and the sum
+// rounded once to the accumulator's type: a half to nearest even, a float toward zero. Terms are floats here (products
+// of halves, bfloat16s and tf32s are exact in one); their sum as an integer number of 2^(e - 24) steps (each below
+// 2^25, nine of them below 2^29)
+IR::F32 TensorBlockSum(IR::IREmitter& ir, const std::vector<IR::F32>& terms, bool half_result) {
+    IR::U32 emax{ir.Imm32(24u)};   // (biased; at least 24, which keeps the scale a normal float)
+    IR::U1 special{ir.Imm1(false)};
+    for (const IR::F32& t : terms) {
+        const IR::U32 e{ir.BitFieldExtract(ir.BitCast<IR::U32>(t), ir.Imm32(23u), ir.Imm32(8u))};
+        emax = ir.UMax(emax, e);
+        special = ir.LogicalOr(special, ir.IEqual(e, ir.Imm32(255u)));
     }
-    const u32 k{size == 1 ? 16u : 8u};
-    const u32 a_regs{k / 4}, b_regs{k / 8};
+    emax = ir.UMin(emax, ir.Imm32(254u));
+    // scale 2^(24 - (emax - 127)) and its inverse, as float bits
+    const IR::F32 scale{ir.BitCast<IR::F32>(IR::U32{ir.ShiftLeftLogical(ir.ISub(ir.Imm32(278u), emax), ir.Imm32(23u))})};
+    const IR::F32 step{ir.BitCast<IR::F32>(IR::U32{ir.ShiftLeftLogical(ir.ISub(emax, ir.Imm32(24u)), ir.Imm32(23u))})};
+    IR::U32 sum{ir.Imm32(0u)};
+    IR::F32 plain{ir.Imm32(0.0f)};
+    for (const IR::F32& t : terms) {
+        sum = ir.IAdd(sum, IR::U32{ir.ConvertFToI(32, true, ir.FPMul(t, scale))});
+        plain = ir.FPAdd(plain, t);
+    }
+    const IR::U1 negative{ir.ILessThan(sum, ir.Imm32(0u), true)};
+    const IR::U32 m{ir.Select(negative, ir.INeg(sum), sum)};
+    const IR::U32 msb{ir.FindUMsb(m)};   // (-1 for a zero sum: then every shift below is 0 or the result 0)
+    IR::F32 value;
+    if (half_result) {
+        // to nearest even on the integer, at the half's last place: 10 bits below the leading one, or 2^-24 for a
+        // subnormal half (the sum is m * 2^e, e = emax - 151). Not as a float rounded through a half and back: a
+        // driver may remove that round trip (mma_software.h), and then no rounding happens between the blocks
+        const IR::U32 e{ir.ISub(emax, ir.Imm32(151u))};
+        const IR::U32 normal_shift{ir.ISub(msb, ir.Imm32(10u))};
+        const IR::U32 subnormal_shift{ir.ISub(ir.Imm32(static_cast<u32>(-24)), e)};
+        IR::U32 shift{ir.SMax(normal_shift, subnormal_shift)};
+        shift = ir.SMin(ir.SMax(shift, ir.Imm32(0u)), ir.Imm32(31u));
+        const IR::U32 r0{ir.ShiftRightLogical(m, shift)};
+        const IR::U32 rem{ir.BitwiseAnd(m, ir.ISub(ir.ShiftLeftLogical(ir.Imm32(1u), shift), ir.Imm32(1u)))};
+        const IR::U32 half{ir.ShiftRightLogical(ir.ShiftLeftLogical(ir.Imm32(1u), shift), ir.Imm32(1u))};
+        const IR::U1 up{ir.LogicalAnd(ir.INotEqual(shift, ir.Imm32(0u)),
+                                      ir.LogicalOr(ir.IGreaterThan(rem, half, false),
+                                                   ir.LogicalAnd(ir.IEqual(rem, half),
+                                                                 ir.INotEqual(ir.BitwiseAnd(r0, ir.Imm32(1u)), ir.Imm32(0u)))))};
+        const IR::U32 r{ir.Select(up, ir.IAdd(r0, ir.Imm32(1u)), r0)};
+        // r * 2^(shift + e), shift + e >= -24: exact in a float; 2^16 or more is past the half's range
+        const IR::F32 place{ir.BitCast<IR::F32>(IR::U32{ir.ShiftLeftLogical(ir.IAdd(ir.IAdd(shift, e), ir.Imm32(127u)), ir.Imm32(23u))})};
+        value = ir.FPMul(IR::F32{ir.ConvertIToF(32, 32, false, r)}, place);
+        value = IR::F32{ir.Select(ir.FPGreaterThanEqual(value, ir.Imm32(65536.0f)),
+                                  ir.Imm32(std::numeric_limits<f32>::infinity()), value)};
+    } else {
+        // toward zero at 24 significant bits
+        const IR::U32 k{ir.Select(ir.IGreaterThan(msb, ir.Imm32(23u), true), ir.ISub(msb, ir.Imm32(23u)), ir.Imm32(0u))};
+        const IR::U32 kept{ir.ShiftLeftLogical(ir.ShiftRightLogical(m, k), k)};
+        value = ir.FPMul(IR::F32{ir.ConvertIToF(32, 32, false, kept)}, step);
+    }
+    value = IR::F32{ir.Select(negative, ir.FPNeg(value), value)};
+    // (an infinite or NaN term: the plain float sum, which is infinite or NaN as IEEE says)
+    value = IR::F32{ir.Select(special, plain, value)};
+    return value;
+}
+
+} // Anonymous namespace
+
+// The per-lane form of HMMA: each lane gathers its rows of A and columns of B from the lanes holding them (PTX
+// mma.m16n8k16 / .m16n8k8 fragment layouts; tf32's m16n8k8: a0 (g, t), a1 (g + 8, t), a2 (g, t + 4), a3 (g + 8, t + 4),
+// b0 (t, g), b1 (t + 4, g)) and sums its four elements by blocks of 8 products (4 for tf32), each block with the
+// accumulator in TensorBlockSum. f16 results are bit for bit the Orin's; f32 results (HMMA.F32 of f16, bf16, tf32)
+// matched 96 % (f16), 99 % (bf16) and 94 % (tf32) of the recorded words, the rest a few ULP off (the tensor core's
+// alignment of a float accumulator is not fully known), where per-product FMAs matched 34 %, 67 % and 47 %
+void Visitor::HmmaPerLane(u32 k, bool f32, u32 type) {
     const IR::U32 lane{ir.LaneId()};
     const IR::U32 g{ir.ShiftRightLogical(lane, ir.Imm32(2u))}, t{ir.BitwiseAnd(lane, ir.Imm32(3u))};
     const auto gpr = [&](u32 base, u32 i) { return base == RZ ? ir.Imm32(0u) : R(base + i); };
-    IR::F32 a[2][16], b[2][16];
-    for (u32 j = 0; j < 4; ++j) {   // A rows g, g + 8 from lanes 4g + j (k = 2j, 2j + 1, + 8)
-        const IR::U32 src{ir.IAdd(ir.ShiftLeftLogical(g, ir.Imm32(2u)), ir.Imm32(j))};
-        for (u32 reg = 0; reg < a_regs; ++reg) {
-            const IR::U32 v{Shuffle(ir, gpr(x.Ra(), reg), src)};
-            const u32 row{reg & 1}, kb{(reg >> 1) * 8 + 2 * j};
-            a[row][kb] = HalfOf(ir, v, 0);
-            a[row][kb + 1] = HalfOf(ir, v, 1);
-        }
+    // a[row][kk], b[col][kk] as floats
+    std::vector<IR::F32> a[2], b[2];
+    for (u32 i = 0; i < 2; ++i) {
+        a[i].resize(k);
+        b[i].resize(k);
     }
-    for (u32 c = 0; c < 2; ++c) {   // B columns 2t, 2t + 1 from lanes 4 col + j
-        const IR::U32 col{ir.IAdd(ir.ShiftLeftLogical(t, ir.Imm32(1u)), ir.Imm32(c))};
+    if (type == 2) {   // tf32: a word an element, its low 13 bits ignored
+        const auto tf32 = [&](const IR::U32& v) { return ir.BitCast<IR::F32>(ir.BitwiseAnd(v, ir.Imm32(0xffffe000u))); };
         for (u32 j = 0; j < 4; ++j) {
-            const IR::U32 src{ir.IAdd(ir.ShiftLeftLogical(col, ir.Imm32(2u)), ir.Imm32(j))};
-            for (u32 reg = 0; reg < b_regs; ++reg) {
-                const IR::U32 v{Shuffle(ir, gpr(x.Rb(), reg), src)};
-                const u32 kb{reg * 8 + 2 * j};
-                b[c][kb] = HalfOf(ir, v, 0);
-                b[c][kb + 1] = HalfOf(ir, v, 1);
+            const IR::U32 src{ir.IAdd(ir.ShiftLeftLogical(g, ir.Imm32(2u)), ir.Imm32(j))};
+            for (u32 reg = 0; reg < 4; ++reg) {
+                a[reg & 1][j + 4 * (reg >> 1)] = tf32(Shuffle(ir, gpr(x.Ra(), reg), src));
+            }
+        }
+        for (u32 c = 0; c < 2; ++c) {
+            const IR::U32 col{ir.IAdd(ir.ShiftLeftLogical(t, ir.Imm32(1u)), ir.Imm32(c))};
+            for (u32 j = 0; j < 4; ++j) {
+                const IR::U32 src{ir.IAdd(ir.ShiftLeftLogical(col, ir.Imm32(2u)), ir.Imm32(j))};
+                for (u32 reg = 0; reg < 2; ++reg) {
+                    b[c][j + 4 * reg] = tf32(Shuffle(ir, gpr(x.Rb(), reg), src));
+                }
+            }
+        }
+    } else {
+        const auto half = [&](const IR::U32& v, u32 h) -> IR::F32 {
+            if (type == 1) {   // bfloat16: a float's high half
+                return ir.BitCast<IR::F32>(h == 0 ? IR::U32{ir.ShiftLeftLogical(v, ir.Imm32(16u))}
+                                                  : IR::U32{ir.BitwiseAnd(v, ir.Imm32(0xffff0000u))});
+            }
+            return HalfOf(ir, v, h);
+        };
+        const u32 a_regs{k / 4}, b_regs{k / 8};
+        for (u32 j = 0; j < 4; ++j) {   // A rows g, g + 8 from lanes 4g + j (k = 2j, 2j + 1, + 8)
+            const IR::U32 src{ir.IAdd(ir.ShiftLeftLogical(g, ir.Imm32(2u)), ir.Imm32(j))};
+            for (u32 reg = 0; reg < a_regs; ++reg) {
+                const IR::U32 v{Shuffle(ir, gpr(x.Ra(), reg), src)};
+                const u32 row{reg & 1}, kb{(reg >> 1) * 8 + 2 * j};
+                a[row][kb] = half(v, 0);
+                a[row][kb + 1] = half(v, 1);
+            }
+        }
+        for (u32 c = 0; c < 2; ++c) {   // B columns 2t, 2t + 1 from lanes 4 col + j
+            const IR::U32 col{ir.IAdd(ir.ShiftLeftLogical(t, ir.Imm32(1u)), ir.Imm32(c))};
+            for (u32 j = 0; j < 4; ++j) {
+                const IR::U32 src{ir.IAdd(ir.ShiftLeftLogical(col, ir.Imm32(2u)), ir.Imm32(j))};
+                for (u32 reg = 0; reg < b_regs; ++reg) {
+                    const IR::U32 v{Shuffle(ir, gpr(x.Rb(), reg), src)};
+                    const u32 kb{reg * 8 + 2 * j};
+                    b[c][kb] = half(v, 0);
+                    b[c][kb + 1] = half(v, 1);
+                }
             }
         }
     }
+    const u32 block{type == 2 ? 4u : 8u};
+    const IR::FpControl exact{.no_contraction = true};
     IR::F32 acc[4];
     for (u32 i = 0; i < 4; ++i) {
         const u32 row{i >> 1}, c{i & 1};
         acc[i] = f32 ? ir.BitCast<IR::F32>(gpr(x.Rc(), i)) : HalfOf(ir, gpr(x.Rc(), row), c);
-        for (u32 kk = 0; kk < k; ++kk) {
-            acc[i] = IR::F32{ir.FPFma(a[row][kk], b[c][kk], acc[i])};
-            if (!f32 && kk % 8 == 7) {
-                // (an f16 accumulator is a half after each block of 8 products, as the tensor core's: nxnative's
-                // finding, PR #1897)
-                acc[i] = IR::F32{ir.FPConvert(32, IR::F16{ir.FPConvert(16, acc[i])})};
+        for (u32 k0 = 0; k0 < k; k0 += block) {
+            std::vector<IR::F32> terms;
+            for (u32 kk = k0; kk < k0 + block; ++kk) {
+                terms.push_back(IR::F32{ir.FPMul(a[row][kk], b[c][kk], exact)});
             }
+            terms.push_back(acc[i]);
+            acc[i] = TensorBlockSum(ir, terms, !f32);
         }
     }
     if (x.Rd() == RZ) {
@@ -163,6 +275,69 @@ void Visitor::Tensor() {
             SetR(x.Rd() + row, ir.PackHalf2x16(ir.CompositeConstruct(acc[row * 2], acc[row * 2 + 1])));
         }
     }
+}
+
+// IMMA.16832 / .8816 / .16816 Rd, Ra.ROW, Rb.COL, Rc: D (s32) = A * B + C on 8-bit integers, per lane (PTX
+// mma.m16n8k32 .s8 / .u8: a lane's A word r holds row g (+ 8 for odd r) at k = 4t .. 4t + 3 (+ 16 for r >= 2), its B
+// word r column g at k = 4t .. 4t + 3 (+ 16 r)). Size 75 | 85-86 << 1 (NAK's ImmaSize: 4 m16n8k16, 5 m16n8k32), A
+// signed 76, B signed 78, .SAT 82, 4-bit sources 83 / 84 (refused). The sum wraps, .SAT clamps it
+void Visitor::Imma() {
+    const u32 size{x.Bits(75, 1) | (x.Bits(85, 2) << 1)};
+    if ((size != 4 && size != 5) || x.Bit(83) || x.Bit(84) || !x.Bit(74)) {
+        Fail("IMMA shape or source type");
+    }
+    const u32 k{size == 5 ? 32u : 16u};
+    const bool a_signed{x.Bit(76)}, b_signed{x.Bit(78)}, sat{x.Bit(82)};
+    const IR::U32 lane{ir.LaneId()};
+    const IR::U32 g{ir.ShiftRightLogical(lane, ir.Imm32(2u))}, t{ir.BitwiseAnd(lane, ir.Imm32(3u))};
+    const auto gpr = [&](u32 base, u32 i) { return base == RZ ? ir.Imm32(0u) : R(base + i); };
+    const u32 a_regs{k / 8}, b_regs{k / 16};
+    std::vector<IR::U32> a[2], b[2];
+    for (u32 i = 0; i < 2; ++i) {
+        a[i].resize(k);
+        b[i].resize(k);
+    }
+    const auto byte = [&](const IR::U32& v, u32 n, bool is_signed) {
+        return ir.BitFieldExtract(v, ir.Imm32(8 * n), ir.Imm32(8u), is_signed);
+    };
+    for (u32 j = 0; j < 4; ++j) {
+        const IR::U32 src{ir.IAdd(ir.ShiftLeftLogical(g, ir.Imm32(2u)), ir.Imm32(j))};
+        for (u32 reg = 0; reg < a_regs; ++reg) {
+            const IR::U32 v{Shuffle(ir, gpr(x.Ra(), reg), src)};
+            for (u32 n = 0; n < 4; ++n) a[reg & 1][4 * j + 16 * (reg >> 1) + n] = byte(v, n, a_signed);
+        }
+    }
+    for (u32 c = 0; c < 2; ++c) {
+        const IR::U32 col{ir.IAdd(ir.ShiftLeftLogical(t, ir.Imm32(1u)), ir.Imm32(c))};
+        for (u32 j = 0; j < 4; ++j) {
+            const IR::U32 src{ir.IAdd(ir.ShiftLeftLogical(col, ir.Imm32(2u)), ir.Imm32(j))};
+            for (u32 reg = 0; reg < b_regs; ++reg) {
+                const IR::U32 v{Shuffle(ir, gpr(x.Rb(), reg), src)};
+                for (u32 n = 0; n < 4; ++n) b[c][4 * j + 16 * reg + n] = byte(v, n, b_signed);
+            }
+        }
+    }
+    if (x.Rd() == RZ) {
+        return;
+    }
+    IR::U32 d[4];
+    for (u32 i = 0; i < 4; ++i) {
+        const u32 row{i >> 1}, c{i & 1};
+        IR::U32 dot{ir.Imm32(0u)};
+        for (u32 kk = 0; kk < k; ++kk) {
+            dot = ir.IAdd(dot, ir.IMul(a[row][kk], b[c][kk]));
+        }
+        const IR::U32 acc{gpr(x.Rc(), i)};
+        IR::U32 sum{ir.IAdd(acc, dot)};
+        if (sat) {   // (the dot product fits in 32 bits; the addition's signed overflow clamps)
+            const IR::U1 overflow{ir.ILessThan(ir.BitwiseAnd(ir.BitwiseNot(ir.BitwiseXor(acc, dot)), ir.BitwiseXor(acc, sum)),
+                                               ir.Imm32(0u), true)};
+            const IR::U32 limit{ir.Select(ir.ILessThan(acc, ir.Imm32(0u), true), ir.Imm32(0x80000000u), ir.Imm32(0x7fffffffu))};
+            sum = IR::U32{ir.Select(overflow, limit, sum)};
+        }
+        d[i] = sum;
+    }
+    for (u32 i = 0; i < 4; ++i) SetR(x.Rd() + i, d[i]);
 }
 
 } // namespace Shader::Ampere

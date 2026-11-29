@@ -136,6 +136,10 @@ Id EmitFPExp2(EmitContext& ctx, Id value) {
     return ctx.OpExp2(ctx.F32[1], value);
 }
 
+Id EmitFPTanh(EmitContext& ctx, Id value) {   // (cradlekit)
+    return ctx.OpTanh(ctx.F32[1], value);
+}
+
 Id EmitFPLog2(EmitContext& ctx, Id value) {
     return ctx.OpLog2(ctx.F32[1], value);
 }

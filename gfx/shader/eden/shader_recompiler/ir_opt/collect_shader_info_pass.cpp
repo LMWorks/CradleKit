@@ -561,6 +561,7 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::BindlessImageFetch:
     case IR::Opcode::BindlessImageQueryDimensions:
     case IR::Opcode::BindlessImageQueryLod:
+    case IR::Opcode::BindlessImageQuerySamples:
     case IR::Opcode::BindlessImageGradient:
     case IR::Opcode::BoundImageSampleImplicitLod:
     case IR::Opcode::BoundImageSampleExplicitLod:
@@ -571,11 +572,13 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::BoundImageFetch:
     case IR::Opcode::BoundImageQueryDimensions:
     case IR::Opcode::BoundImageQueryLod:
+    case IR::Opcode::BoundImageQuerySamples:
     case IR::Opcode::BoundImageGradient:
     case IR::Opcode::ImageGather:
     case IR::Opcode::ImageGatherDref:
     case IR::Opcode::ImageFetch:
     case IR::Opcode::ImageQueryDimensions:
+    case IR::Opcode::ImageQuerySamples:
     case IR::Opcode::ImageGradient: {
         const TextureType type{inst.Flags<IR::TextureInstInfo>().type};
         info.uses_sampled_1d |= type == TextureType::Color1D || type == TextureType::ColorArray1D;
@@ -775,6 +778,7 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::BindlessImageAtomicOr32:
     case IR::Opcode::BindlessImageAtomicXor32:
     case IR::Opcode::BindlessImageAtomicExchange32:
+    case IR::Opcode::BindlessImageAtomicCompareExchange32:
     case IR::Opcode::BoundImageAtomicIAdd32:
     case IR::Opcode::BoundImageAtomicSMin32:
     case IR::Opcode::BoundImageAtomicUMin32:
@@ -786,6 +790,7 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::BoundImageAtomicOr32:
     case IR::Opcode::BoundImageAtomicXor32:
     case IR::Opcode::BoundImageAtomicExchange32:
+    case IR::Opcode::BoundImageAtomicCompareExchange32:
     case IR::Opcode::ImageAtomicIAdd32:
     case IR::Opcode::ImageAtomicSMin32:
     case IR::Opcode::ImageAtomicUMin32:
@@ -796,7 +801,8 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::ImageAtomicAnd32:
     case IR::Opcode::ImageAtomicOr32:
     case IR::Opcode::ImageAtomicXor32:
-    case IR::Opcode::ImageAtomicExchange32: {
+    case IR::Opcode::ImageAtomicExchange32:
+    case IR::Opcode::ImageAtomicCompareExchange32: {
         const auto flags{inst.Flags<IR::TextureInstInfo>()};
         info.uses_atomic_image_u32 = true;
         info.uses_image_1d |=

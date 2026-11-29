@@ -182,6 +182,9 @@ IR::Opcode IndexedInstruction(const IR::Inst& inst) {
     case IR::Opcode::BoundImageQueryLod:
     case IR::Opcode::BindlessImageQueryLod:
         return IR::Opcode::ImageQueryLod;
+    case IR::Opcode::BoundImageQuerySamples:   // (cradlekit)
+    case IR::Opcode::BindlessImageQuerySamples:
+        return IR::Opcode::ImageQuerySamples;
     case IR::Opcode::BoundImageGradient:
     case IR::Opcode::BindlessImageGradient:
         return IR::Opcode::ImageGradient;
@@ -224,6 +227,9 @@ IR::Opcode IndexedInstruction(const IR::Inst& inst) {
     case IR::Opcode::BoundImageAtomicExchange32:
     case IR::Opcode::BindlessImageAtomicExchange32:
         return IR::Opcode::ImageAtomicExchange32;
+    case IR::Opcode::BoundImageAtomicCompareExchange32:   // (cradlekit)
+    case IR::Opcode::BindlessImageAtomicCompareExchange32:
+        return IR::Opcode::ImageAtomicCompareExchange32;
     default:
         return IR::Opcode::Void;
     }
@@ -243,6 +249,7 @@ bool IsStorageImageOpcode(IR::Opcode opcode) {
     case IR::Opcode::ImageAtomicOr32:
     case IR::Opcode::ImageAtomicXor32:
     case IR::Opcode::ImageAtomicExchange32:
+    case IR::Opcode::ImageAtomicCompareExchange32:
     case IR::Opcode::ImageWrite:
         return true;
     default:
@@ -282,6 +289,7 @@ bool IsBindless(const IR::Inst& inst) {
     case IR::Opcode::BindlessImageFetch:
     case IR::Opcode::BindlessImageQueryDimensions:
     case IR::Opcode::BindlessImageQueryLod:
+    case IR::Opcode::BindlessImageQuerySamples:
     case IR::Opcode::BindlessImageGradient:
     case IR::Opcode::BindlessImageRead:
     case IR::Opcode::BindlessImageWrite:
@@ -296,6 +304,7 @@ bool IsBindless(const IR::Inst& inst) {
     case IR::Opcode::BindlessImageAtomicOr32:
     case IR::Opcode::BindlessImageAtomicXor32:
     case IR::Opcode::BindlessImageAtomicExchange32:
+    case IR::Opcode::BindlessImageAtomicCompareExchange32:
         return true;
     case IR::Opcode::BoundImageSampleImplicitLod:
     case IR::Opcode::BoundImageSampleExplicitLod:
@@ -306,6 +315,7 @@ bool IsBindless(const IR::Inst& inst) {
     case IR::Opcode::BoundImageFetch:
     case IR::Opcode::BoundImageQueryDimensions:
     case IR::Opcode::BoundImageQueryLod:
+    case IR::Opcode::BoundImageQuerySamples:
     case IR::Opcode::BoundImageGradient:
     case IR::Opcode::BoundImageRead:
     case IR::Opcode::BoundImageWrite:
@@ -320,6 +330,7 @@ bool IsBindless(const IR::Inst& inst) {
     case IR::Opcode::BoundImageAtomicOr32:
     case IR::Opcode::BoundImageAtomicXor32:
     case IR::Opcode::BoundImageAtomicExchange32:
+    case IR::Opcode::BoundImageAtomicCompareExchange32:
         return false;
     default:
         throw InvalidArgument("Invalid opcode {}", inst.GetOpcode());
@@ -1566,7 +1577,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
     for (const TextureInst& texture_inst : to_replace) {
         const IR::Opcode opcode{IndexedInstruction(*texture_inst.inst)};
         if (texture_inst.cbuf.handle_program != ~0U && opcode != IR::Opcode::ImageQueryDimensions &&
-            !IsStorageImageOpcode(opcode)) {
+            opcode != IR::Opcode::ImageQuerySamples && !IsStorageImageOpcode(opcode)) {
             handle_program_types.try_emplace(
                 texture_inst.cbuf.handle_program,
                 texture_inst.inst->Flags<IR::TextureInstInfo>().type.Value());
@@ -1579,7 +1590,8 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         const IR::Opcode opcode{IndexedInstruction(*texture_inst.inst)};
         const TextureType type{texture_inst.inst->Flags<IR::TextureInstInfo>().type.Value()};
         if (texture_inst.cbuf.handle_program == ~0U && !texture_inst.cbuf.has_secondary && texture_inst.cbuf.count == 1 &&
-            opcode != IR::Opcode::ImageQueryDimensions && opcode != IR::Opcode::ImageQueryLod && !IsStorageImageOpcode(opcode) &&
+            opcode != IR::Opcode::ImageQueryDimensions && opcode != IR::Opcode::ImageQuerySamples &&
+            opcode != IR::Opcode::ImageQueryLod && !IsStorageImageOpcode(opcode) &&
             (type == TextureType::ColorArray1D || type == TextureType::ColorArray2D ||
              type == TextureType::ColorArrayCube)) {
             array_types.try_emplace(u64{texture_inst.cbuf.index} << 32 | texture_inst.cbuf.offset, type);
@@ -1595,6 +1607,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         bool is_multisample{false};
         bool type_asked{false};   // (the descriptor's type is the bound texture's: TextureDescriptor::type_fixed)
         switch (inst->GetOpcode()) {
+        case IR::Opcode::ImageQuerySamples:   // (cradlekit) a sample count is a multisampled 2D texture's
         case IR::Opcode::ImageQueryDimensions:
             if (const auto it{handle_program_types.find(cbuf.handle_program)};
                 it != handle_program_types.end()) {
@@ -1609,6 +1622,9 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                         type_asked = false;
                     }
                 }
+            }
+            if (inst->GetOpcode() == IR::Opcode::ImageQuerySamples) {
+                is_multisample = flags.type == TextureType::Color2D || flags.type == TextureType::ColorArray2D;
             }
             inst->SetFlags(flags);
             break;
@@ -1657,6 +1673,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         case IR::Opcode::ImageAtomicOr32:
         case IR::Opcode::ImageAtomicXor32:
         case IR::Opcode::ImageAtomicExchange32:
+        case IR::Opcode::ImageAtomicCompareExchange32:
         case IR::Opcode::ImageWrite: {
             if (cbuf.has_secondary) {
                 throw NotImplementedException("Unexpected separate sampler");

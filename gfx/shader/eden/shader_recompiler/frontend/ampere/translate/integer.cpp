@@ -301,14 +301,44 @@ void Visitor::Iabs() {
 }
 
 // PRMT Rd, a, sel, c: byte i of the result is byte (s & 7) of {c:a}, or its sign repeated when s & 8, s = sel's nibble
-// i (the index mode, 72-74 = 0; the others are refused)
+// i (the index mode, 72-74 = 0). The other modes (NAK's PrmtMode: 1 F4E, 2 B4E, 3 RC8, 4 ECL, 5 ECR, 6 RC16) take the
+// selector's two low bits and pick the bytes as PTX's prmt documents them
 void Visitor::Prmt() {
     const bool u{IsUniformDatapath(x.Opcode())};
     const Srcs s{AluSrcs(u, false, false)};
-    if (x.Bits(72, 3) != 0) {
-        Fail("PRMT mode");
-    }
     const IR::U32 a{Get(s.a)}, c{Get(s.c)};
+    if (const u32 mode{x.Bits(72, 3)}; mode != 0) {
+        if (mode == 7) {
+            Fail("PRMT mode 7");
+        }
+        // The byte of {c:a} each result byte takes (byte 0 first), per selector value
+        static constexpr u8 kTable[6][4][4]{
+            {{0, 1, 2, 3}, {1, 2, 3, 4}, {2, 3, 4, 5}, {3, 4, 5, 6}},   // F4E
+            {{0, 7, 6, 5}, {1, 0, 7, 6}, {2, 1, 0, 7}, {3, 2, 1, 0}},   // B4E
+            {{0, 0, 0, 0}, {1, 1, 1, 1}, {2, 2, 2, 2}, {3, 3, 3, 3}},   // RC8
+            {{0, 1, 2, 3}, {1, 1, 2, 3}, {2, 2, 2, 3}, {3, 3, 3, 3}},   // ECL
+            {{0, 0, 0, 0}, {0, 1, 1, 1}, {0, 1, 2, 2}, {0, 1, 2, 3}},   // ECR
+            {{0, 1, 0, 1}, {2, 3, 2, 3}, {0, 1, 0, 1}, {2, 3, 2, 3}},   // RC16
+        };
+        const auto pick = [&](u32 sel) {
+            IR::U32 res{ir.Imm32(0u)};
+            for (u32 i = 0; i < 4; ++i) {
+                const u32 byte{kTable[mode - 1][sel][i]};
+                const IR::U32 v{ir.BitFieldExtract(byte < 4 ? a : c, ir.Imm32((byte & 3) * 8), ir.Imm32(8u))};
+                res = ir.BitwiseOr(res, ir.ShiftLeftLogical(v, ir.Imm32(i * 8)));
+            }
+            return res;
+        };
+        if (s.b.kind == SrcKind::Imm) {
+            return SetReg(x.Rd(), pick(s.b.value & 3), u);
+        }
+        const IR::U32 sel{ir.BitwiseAnd(Get(s.b), ir.Imm32(3u))};
+        IR::U32 res{pick(3)};
+        for (u32 v = 0; v < 3; ++v) {
+            res = IR::U32{ir.Select(ir.IEqual(sel, ir.Imm32(v)), pick(v), res)};
+        }
+        return SetReg(x.Rd(), res, u);
+    }
     IR::U32 res{ir.Imm32(0u)};
     if (s.b.kind == SrcKind::Imm) {
         const u32 sel{s.b.value};
@@ -441,6 +471,38 @@ void Visitor::Vabsdiff() {
     const IR::U32 a{Get(s.a)}, b{Get(s.b)};
     const bool is_signed{x.Bit(73)};
     SetR(x.Rd(), ir.IAdd(ir.ISub(ir.IMax(a, b, is_signed), ir.IMin(a, b, is_signed)), Get(s.c)));
+}
+
+// PLOP3 Pd0, Pd1, Ra.SIGN, Rb.SIGN, Rc.SIGN (0x21f): PLOP3 of the three sources' sign bits (a 0xf0, b 0xcc, c 0xaa),
+// lut0 at 72-79, lut1 at 16-23 (nvdisasm's "PLOP3.LUT P0, PT, R0.SIGN, R5.SIGN, R6.SIGN, 0x2, 0x0" of the recorded
+// add.sat.s32: 0x02 at 72, P0 at 81, PT at 84)
+void Visitor::PlopSign() {
+    const Srcs s{AluSrcs(false, false, false)};
+    const auto sign = [&](const Src& src) { return ir.ILessThan(Get(src), ir.Imm32(0u), true); };
+    const IR::U1 a{sign(s.a)}, b{sign(s.b)}, c{sign(s.c)};
+    const IR::U1 r0{PredLut(ir, a, b, c, x.Bits(72, 8))}, r1{PredLut(ir, a, b, c, x.Bits(16, 8))};
+    SetP(x.Bits(81, 3), r0);
+    SetP(x.Bits(84, 3), r1);
+}
+
+// I2I.(U8|S8|U16|S16).S32.SAT Rd, b (0x238): the signed word clamped to the destination type's range, zero- or
+// sign-extended as the type says. The type at 76-78 in LDG's order (0 U8, 1 S8, 2 U16, 3 S16: the recorded
+// I2I.S8.S32.SAT has 1, I2I.U16.S32.SAT 2); the console's compiler writes only the saturating form, nvdisasm shows .SAT
+// on both, and no other field of theirs is set: anything else is refused
+void Visitor::I2I() {
+    const u32 type{x.Bits(76, 3)};
+    if (type > 3 || x.Bits(72, 4) != 0 || x.Bits(79, 2) != 0 || x.Bits(60, 2) != 0) {
+        Fail("I2I form");
+    }
+    const IR::U32 v{GetI(One(false, true, false))};
+    const u32 bits{type < 2 ? 8u : 16u};
+    const bool is_signed{(type & 1) != 0};
+    const s32 lo{is_signed ? -(1 << (bits - 1)) : 0}, hi{is_signed ? (1 << (bits - 1)) - 1 : (1 << bits) - 1};
+    IR::U32 r{ir.SMax(ir.SMin(v, ir.Imm32(hi)), ir.Imm32(lo))};
+    if (is_signed) {
+        r = ir.BitFieldExtract(r, ir.Imm32(0u), ir.Imm32(bits), true);
+    }
+    SetR(x.Rd(), r);
 }
 
 } // namespace Shader::Ampere

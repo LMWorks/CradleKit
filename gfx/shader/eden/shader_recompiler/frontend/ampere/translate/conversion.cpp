@@ -95,6 +95,45 @@ IR::F32 RoundIntegral(IR::IREmitter& ir, const IR::F32& value, u32 mode, IR::FpC
 
 } // Anonymous namespace
 
+// A float to a half with a directed rounding (1 RM, 2 RP, 3 RZ), on the bits: toward zero by truncating the
+// significand (a subnormal half's at 2^-24, a finite value past the range the largest half), one step up in magnitude
+// where RM / RP point away from zero and anything was cut off. Not by comparing the half read back with the float: a
+// driver may remove that round trip (NVIDIA's did: F2F.F16.F32.RZ gave the nearest half in every inexact row). NaN as
+// the nearest conversion gives it
+IR::U32 F32ToF16Directed(IR::IREmitter& ir, const IR::F32& f, u32 rnd) {
+    const IR::U32 u{ir.BitCast<IR::U32>(f)};
+    const IR::U32 sign{ir.ShiftRightLogical(ir.BitwiseAnd(u, ir.Imm32(0x80000000u)), ir.Imm32(16u))};
+    const IR::U32 a{ir.BitwiseAnd(u, ir.Imm32(0x7fffffffu))};
+    const IR::U32 e{ir.ISub(ir.ShiftRightLogical(a, ir.Imm32(23u)), ir.Imm32(127u))};   // (signed)
+    const IR::U32 m{ir.BitwiseOr(ir.BitwiseAnd(a, ir.Imm32(0x7fffffu)), ir.Imm32(0x800000u))};
+    const auto lt = [&](const IR::U32& l, s32 r) { return ir.ILessThan(l, ir.Imm32(r), true); };
+    // normal half: e in [-14, 15]
+    const IR::U32 normal{ir.BitwiseOr(ir.ShiftLeftLogical(ir.IAdd(e, ir.Imm32(15u)), ir.Imm32(10u)),
+                                      ir.BitwiseAnd(ir.ShiftRightLogical(m, ir.Imm32(13u)), ir.Imm32(0x3ffu)))};
+    const IR::U32 normal_rem{ir.BitwiseAnd(m, ir.Imm32(0x1fffu))};
+    // subnormal half: e in [-25, -15], the significand shifted 13 + (-14 - e)
+    const IR::U32 shift{ir.UMin(ir.ISub(ir.Imm32(static_cast<u32>(-1)), e), ir.Imm32(31u))};
+    const IR::U32 sub{ir.ShiftRightLogical(m, shift)};
+    const IR::U32 sub_rem{ir.BitwiseAnd(m, ir.ISub(ir.ShiftLeftLogical(ir.Imm32(1u), shift), ir.Imm32(1u)))};
+    const IR::U1 over{ir.LogicalNot(lt(e, 16))};
+    const IR::U1 is_normal{ir.LogicalAnd(ir.LogicalNot(lt(e, -14)), ir.LogicalNot(over))};
+    const IR::U1 is_sub{ir.LogicalAnd(lt(e, -14), ir.LogicalNot(lt(e, -25)))};
+    IR::U32 h{ir.Select(over, ir.Imm32(0x7bffu), ir.Select(is_normal, normal, ir.Select(is_sub, sub, ir.Imm32(0u))))};
+    const IR::U1 inexact{ir.LogicalOr(over, IR::U1{ir.Select(is_normal, ir.INotEqual(normal_rem, ir.Imm32(0u)),
+                                                             IR::U1{ir.Select(is_sub, ir.INotEqual(sub_rem, ir.Imm32(0u)),
+                                                                              ir.INotEqual(a, ir.Imm32(0u)))})})};
+    const IR::U1 negative{ir.INotEqual(sign, ir.Imm32(0u))};
+    if (rnd == 1 || rnd == 2) {
+        const IR::U1 away{ir.LogicalAnd(inexact, rnd == 1 ? negative : ir.LogicalNot(negative))};
+        h = IR::U32{ir.Select(away, ir.IAdd(h, ir.Imm32(1u)), h)};
+    }
+    IR::U32 r{ir.BitwiseOr(sign, h)};
+    const IR::U1 inf{ir.IEqual(a, ir.Imm32(0x7f800000u))};
+    r = IR::U32{ir.Select(inf, ir.BitwiseOr(sign, ir.Imm32(0x7c00u)), r)};
+    const IR::U32 nearest{ir.BitwiseAnd(ir.PackHalf2x16(ir.CompositeConstruct(f, ir.Imm32(0.0f))), ir.Imm32(0xffffu))};
+    return IR::U32{ir.Select(ir.IGreaterThan(a, ir.Imm32(0x7f800000u), false), nearest, r)};
+}
+
 // F2I Rd, b: destination signed (72) and size (75-76), rounding (78-79), FTZ (80), source size (84-85)
 void Visitor::F2I() {
     const Src s{One(false)};
@@ -310,12 +349,10 @@ void Visitor::F2F() {
         SetRF(x.Rd(), src_size == 2 ? IR::F32{ir.FPAdd(f, ir.Imm32(-0.0f), control)} : f);
         return;
     }
-    // To F16: nearest by the pack, a directed rounding stepped from it by how the half compares with the float
+    // To F16: nearest by the pack, a directed rounding on the bits (F32ToF16Directed)
     IR::U32 h{ir.PackHalf2x16(ir.CompositeConstruct(f, ir.Imm32(0.0f)))};
     if (src_size == 2 && rnd != 0) {
-        const IR::F32 back{Half(ir, ir.BitwiseAnd(h, ir.Imm32(0xffffu)), false)};
-        const IR::U1 neg{ir.FPLessThan(f, ir.Imm32(0.0f))};
-        h = Directed(ir, rnd, h, ir.FPLessThan(f, back), ir.FPLessThan(back, f), &neg);
+        h = F32ToF16Directed(ir, f, rnd);
     }
     SetR(x.Rd(), h);
 }
@@ -363,11 +400,8 @@ void Visitor::F2FP() {
     if (toward_zero || relu) {
         const auto lane = [&](const IR::F32& f, IR::U32 half) -> IR::U32 {
             const IR::U32 magnitude{ir.BitwiseAnd(ir.BitCast<IR::U32>(f), ir.Imm32(0x7fffffffu))};
-            if (toward_zero) {
-                const IR::F32 nearest{Half(ir, ir.BitwiseAnd(half, ir.Imm32(0x7fffu)), false)};
-                const IR::U1 away{ir.LogicalAnd(ir.ILessThan(magnitude, ir.Imm32(0x7f800000u), false),
-                                                ir.IGreaterThan(ir.BitCast<IR::U32>(nearest), magnitude, false))};
-                half = IR::U32{ir.Select(away, ir.ISub(half, ir.Imm32(1u)), half)};
+            if (toward_zero) {   // (on the bits, F32ToF16Directed: not the half read back, which a driver may fold)
+                half = F32ToF16Directed(ir, f, 3);
             }
             if (relu) {
                 half = IR::U32{ir.Select(ir.IGreaterThan(magnitude, ir.Imm32(0x7f800000u), false), ir.Imm32(0x7fffu), half)};

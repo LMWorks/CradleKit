@@ -237,6 +237,7 @@ Id EmitFPNeg64(EmitContext& ctx, Id value);
 Id EmitFPSin(EmitContext& ctx, Id value);
 Id EmitFPCos(EmitContext& ctx, Id value);
 Id EmitFPExp2(EmitContext& ctx, Id value);
+Id EmitFPTanh(EmitContext& ctx, Id value);   // (cradlekit)
 Id EmitFPLog2(EmitContext& ctx, Id value);
 Id EmitFPRecip32(EmitContext& ctx, Id value);
 Id EmitFPRecip64(EmitContext& ctx, Id value);
@@ -356,6 +357,7 @@ Id EmitSharedAtomicAnd32(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitSharedAtomicOr32(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitSharedAtomicXor32(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitSharedAtomicExchange32(EmitContext& ctx, Id pointer_offset, Id value);
+Id EmitSharedAtomicCompareExchange32(EmitContext& ctx, Id pointer_offset, Id comparator, Id value);
 Id EmitSharedAtomicExchange64(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitSharedAtomicExchange32x2(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitStorageAtomicIAdd32(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
@@ -540,6 +542,7 @@ Id EmitBindlessImageGatherDref(EmitContext&);
 Id EmitBindlessImageFetch(EmitContext&);
 Id EmitBindlessImageQueryDimensions(EmitContext&);
 Id EmitBindlessImageQueryLod(EmitContext&);
+Id EmitBindlessImageQuerySamples(EmitContext&);
 Id EmitBindlessImageGradient(EmitContext&);
 Id EmitBindlessImageRead(EmitContext&);
 Id EmitBindlessImageWrite(EmitContext&);
@@ -552,6 +555,7 @@ Id EmitBoundImageGatherDref(EmitContext&);
 Id EmitBoundImageFetch(EmitContext&);
 Id EmitBoundImageQueryDimensions(EmitContext&);
 Id EmitBoundImageQueryLod(EmitContext&);
+Id EmitBoundImageQuerySamples(EmitContext&);
 Id EmitBoundImageGradient(EmitContext&);
 Id EmitBoundImageRead(EmitContext&);
 Id EmitBoundImageWrite(EmitContext&);
@@ -572,6 +576,7 @@ Id EmitImageFetch(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id c
 Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id lod,
                             const IR::Value& skip_mips);
 Id EmitImageQueryLod(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords);
+Id EmitImageQuerySamples(EmitContext& ctx, IR::Inst* inst, const IR::Value& index);
 Id EmitImageGradient(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
                      Id derivatives, const IR::Value& offset, Id lod_clamp);
 Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords);
@@ -589,6 +594,7 @@ Id EmitBindlessImageAtomicAnd32(EmitContext&);
 Id EmitBindlessImageAtomicOr32(EmitContext&);
 Id EmitBindlessImageAtomicXor32(EmitContext&);
 Id EmitBindlessImageAtomicExchange32(EmitContext&);
+Id EmitBindlessImageAtomicCompareExchange32(EmitContext&);
 Id EmitBoundImageAtomicIAdd32(EmitContext&);
 Id EmitBoundImageAtomicSMin32(EmitContext&);
 Id EmitBoundImageAtomicUMin32(EmitContext&);
@@ -600,6 +606,7 @@ Id EmitBoundImageAtomicAnd32(EmitContext&);
 Id EmitBoundImageAtomicOr32(EmitContext&);
 Id EmitBoundImageAtomicXor32(EmitContext&);
 Id EmitBoundImageAtomicExchange32(EmitContext&);
+Id EmitBoundImageAtomicCompareExchange32(EmitContext&);
 Id EmitImageAtomicIAdd32(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
                          Id value);
 Id EmitImageAtomicSMin32(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
@@ -622,6 +629,8 @@ Id EmitImageAtomicXor32(EmitContext& ctx, IR::Inst* inst, const IR::Value& index
                         Id value);
 Id EmitImageAtomicExchange32(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
                              Id value);
+Id EmitImageAtomicCompareExchange32(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
+                                    Id comparator, Id value);
 Id EmitLaneId(EmitContext& ctx);
 Id EmitVoteAll(EmitContext& ctx, Id pred);
 Id EmitVoteAny(EmitContext& ctx, Id pred);

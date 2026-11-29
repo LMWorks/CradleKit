@@ -3,7 +3,7 @@
 // Encodings: nxnative's Ryujinx InstEmitAmpereMem.cs (AIpa, AAld, AAst, AOut, AIsberd, AStageOut, ALepc; MIT), Mesa
 // NAK sm70_encode.rs (OpIpa, OpALd, OpASt, OpIsberd; MIT), Grapnel's lowering (lower_to_maxwell.h: IPA's sample and
 // frequency bits, ISBERD / ISBEWR's fields, the a[0x5c] store). Semantics: Eden's Maxwell IPA / ALD / AST / OUT and
-// its task and mesh stage buffer (internal_stage_buffer_entry_read.cpp, ISBE_nx2), whose IR the stage passes take.
+// its task and mesh stage buffer IR (IsbeRead / IsbeWrite*), which the stage passes take.
 #include "shader_recompiler/frontend/ampere/translate/visitor.h"
 #include "shader_recompiler/frontend/ir/attribute.h"
 #include "shader_recompiler/program_header.h"

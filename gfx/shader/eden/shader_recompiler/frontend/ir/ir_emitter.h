@@ -198,6 +198,7 @@ public:
     [[nodiscard]] F32 FPCos(const F32& value);
     [[nodiscard]] F32 FPSin(const F32& value);
     [[nodiscard]] F32 FPExp2(const F32& value);
+    [[nodiscard]] F32 FPTanh(const F32& value);   // (cradlekit)
     [[nodiscard]] F32 FPLog2(const F32& value);
     [[nodiscard]] F32F64 FPRecip(const F32F64& value);
     [[nodiscard]] F32F64 FPRecipSqrt(const F32F64& value);
@@ -280,6 +281,7 @@ public:
     [[nodiscard]] U32 SharedAtomicOr(const U32& pointer_offset, const U32& value);
     [[nodiscard]] U32 SharedAtomicXor(const U32& pointer_offset, const U32& value);
     [[nodiscard]] U32U64 SharedAtomicExchange(const U32& pointer_offset, const U32U64& value);
+    [[nodiscard]] U32 SharedAtomicCompareExchange(const U32& pointer_offset, const U32& comparator, const U32& value);   // (cradlekit)
 
     [[nodiscard]] U32U64 GlobalAtomicIAdd(const U64& pointer_offset, const U32U64& value);
     [[nodiscard]] U32U64 GlobalAtomicSMin(const U64& pointer_offset, const U32U64& value);
@@ -340,6 +342,7 @@ public:
     [[nodiscard]] F32 ImageSampleDrefExplicitLod(const Value& handle, const Value& coords,
                                                  const F32& dref, const F32& lod,
                                                  const Value& offset, TextureInstInfo info);
+    [[nodiscard]] U32 ImageQuerySamples(const Value& handle);   // (cradlekit)
     [[nodiscard]] Value ImageQueryDimension(const Value& handle, const IR::U32& lod,
                                             const IR::U1& skip_mips);
     [[nodiscard]] Value ImageQueryDimension(const Value& handle, const IR::U32& lod,
@@ -385,6 +388,8 @@ public:
                                       TextureInstInfo info);
     [[nodiscard]] Value ImageAtomicXor(const Value& handle, const Value& coords, const Value& value,
                                        TextureInstInfo info);
+    [[nodiscard]] Value ImageAtomicCompareExchange(const Value& handle, const Value& coords, const Value& comparator,
+                                                   const Value& value, TextureInstInfo info);   // (cradlekit)
     [[nodiscard]] Value ImageAtomicExchange(const Value& handle, const Value& coords,
                                             const Value& value, TextureInstInfo info);
 

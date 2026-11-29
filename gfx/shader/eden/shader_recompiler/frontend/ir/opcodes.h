@@ -59,12 +59,18 @@ static constexpr Type F64x2{Type::F64x2};
 static constexpr Type F64x3{Type::F64x3};
 static constexpr Type F64x4{Type::F64x4};
 
-extern OpcodeMeta META_TABLE[548];   // (cradlekit: + the uniform datapath's four, IMul64)
+// (cradlekit) the tables' size from the list, not a number kept by hand
+constexpr size_t OPCODE_COUNT{0
+#define OPCODE(name_token, type_token, ...) +1
+#include "opcodes.inc"
+#undef OPCODE
+};
+extern OpcodeMeta META_TABLE[OPCODE_COUNT];
 constexpr size_t CalculateNumArgsOf(Opcode op) noexcept {
     const auto& arg_types = META_TABLE[size_t(op)].arg_types;
     return size_t(std::distance(arg_types.begin(), std::ranges::find(arg_types, Type::Void)));
 }
-extern u8 NUM_ARGS[548];
+extern u8 NUM_ARGS[OPCODE_COUNT];
 } // namespace Detail
 
 /// Get return type of an opcode

@@ -139,8 +139,22 @@ void Visitor::Surfaces() {
         }
         return;
     }
+    case 0x595: case 0x396: {   // SUATOM.CAS Rd, [Ra], Rb: Rb the expected word, Rb + 1 the new one (NAK's OpSuAtom with
+                                // a packed comparison: NIR's image_atomic_swap sources in that order); 32 bits
+        if (x.Bits(81, 3) != PT) {
+            Fail("SUATOM.CAS with a predicate result");
+        }
+        if (x.Bits(73, 3) > 1) {
+            Fail("surface compare-and-swap size");
+        }
+        info.image_format.Assign(ImageFormat::R32_UINT);
+        const u32 data{x.Rb()};
+        const IR::U32 expected{R(data)}, desired{data == RZ ? ir.Imm32(0u) : R(data + 1)};
+        SetR(x.Rd(), IR::U32{ir.ImageAtomicCompareExchange(handle, coords, expected, desired, info)});
+        return;
+    }
     default:
-        Fail("surface compare-and-swap");
+        Unsupported();
     }
 }
 

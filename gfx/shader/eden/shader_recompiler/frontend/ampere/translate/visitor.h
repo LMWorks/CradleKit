@@ -17,6 +17,7 @@
 
 #include <array>
 #include <string_view>
+#include <vector>
 
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/exception.h"
@@ -118,6 +119,12 @@ public:
     }
     // An integer operand: negation as two's complement, no absolute value
     [[nodiscard]] IR::U32 GetI(const Src& s);
+    // A double operand (a register pair; an immediate is the double's high word), its modifiers applied
+    [[nodiscard]] IR::F64 GetD(const Src& s);
+    void SetD(u32 reg, const IR::F64& value);
+    [[nodiscard]] IR::F64 PropagateNan(IR::F64 value, const std::vector<IR::F64>& operands);
+    // Refuses the instruction on a host without double precision
+    void RequireFloat64(std::string_view what) const;
 
     // ---- constant buffers
     // NVN 2 banks as the translator's reflection names them: 0-17 as they are, 24 (the graphics stages' push
@@ -180,10 +187,24 @@ public:
     void Isetp();
     void Sel();
     void Vabsdiff();
+    void PlopSign();
+    void I2I();
+    void Bf16Arith();
+    void Hmnmx2();
+    void HmmaPerLane(u32 k, bool f32, u32 type);
+    void Imma();
+    void DoubleArith();
+    void DoubleSetPred();
+    void FrndDouble();
+    void Fchk();
+    void CallAbs();
     void Ldc();
     void Uldc();
     void SetPredPair(const IR::U1& r0, const IR::U1& r1, bool uniform);
 };
+
+// A float to a half's bits with a directed rounding (1 RM, 2 RP, 3 RZ), on the bits (conversion.cpp)
+[[nodiscard]] IR::U32 F32ToF16Directed(IR::IREmitter& ir, const IR::F32& f, u32 rnd);
 
 // Shared semantics (Eden's Maxwell common_funcs, named by Ampere's field values, which are Maxwell's)
 [[nodiscard]] IR::U1 IntCompare(IR::IREmitter& ir, const IR::U32& a, const IR::U32& b, u32 op, bool is_signed);

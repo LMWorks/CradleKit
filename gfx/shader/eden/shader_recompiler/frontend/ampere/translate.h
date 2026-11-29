@@ -21,6 +21,9 @@ namespace Shader::Ampere {
 // Set by the caller for the program it translates: the host has cooperative matrices (HMMA.16816.F16 in a compute
 // program becomes MatrixMulAddF16)
 inline thread_local bool cooperative_matrix = false;
+// Set by the caller: the host has double precision (CgShaderHost.float64); without it the double arithmetic is refused
+// (Eden's LowerFp64ToFp32 would give a lossy single-precision result)
+inline thread_local bool host_float64 = true;
 
 // The instructions of [location_begin, location_end) into block (Maxwell::BlockTranslator)
 void Translate(Environment& env, IR::Block* block, u32 location_begin, u32 location_end);

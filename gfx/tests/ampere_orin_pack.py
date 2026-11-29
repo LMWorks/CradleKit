@@ -18,6 +18,9 @@ import sys
 from pathlib import Path
 
 EXACT_BITS = {'f2fp_pack_bf16x2', 'f2fp_pack_f16x2_relu'}   # (as nxnative's load_fixture marks them)
+# Approximate on the console too, beyond nxnative's APPROX list: MUFU.TANH is within about 2^-11 of tanh (up to ~130
+# ULP from the correctly rounded value in the recordings), which no host formula reproduces bit for bit
+APPROX_TOO = {'mufu_tanh', 'mufu_tanh_f16x2'}
 
 
 def lists_of(test_py):
@@ -54,7 +57,7 @@ def main():
         w = len(o['ins']) + len(o['outs'])
         if len(prog) % 16 or len(rows) != o['cases'] * w * 4:
             sys.exit(f"{o['name']}: bad sizes")
-        flags = (1 if o['name'] in EXACT_BITS else 0) | (2 if o['name'] in approx else 0)
+        flags = (1 if o['name'] in EXACT_BITS else 0) | (2 if o['name'] in approx or o['name'] in APPROX_TOO else 0)
         parts += [s(o['name']), s(o['family']), s(o['ins']), s(o['outs']), s(known.get(o['name'], '')),
                   struct.pack('<III', flags, o['cases'], len(prog)), prog, rows]
     out.write_bytes(b''.join(parts))

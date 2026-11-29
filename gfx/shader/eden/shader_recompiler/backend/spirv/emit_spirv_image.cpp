@@ -586,6 +586,10 @@ Id EmitBindlessImageQueryLod(EmitContext&) {
     throw LogicError("Unreachable instruction");
 }
 
+Id EmitBindlessImageQuerySamples(EmitContext&) {
+    throw LogicError("Unreachable instruction");
+}
+
 Id EmitBindlessImageGradient(EmitContext&) {
     throw LogicError("Unreachable instruction");
 }
@@ -631,6 +635,10 @@ Id EmitBoundImageQueryDimensions(EmitContext&) {
 }
 
 Id EmitBoundImageQueryLod(EmitContext&) {
+    throw LogicError("Unreachable instruction");
+}
+
+Id EmitBoundImageQuerySamples(EmitContext&) {
     throw LogicError("Unreachable instruction");
 }
 
@@ -831,6 +839,16 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, const IR::Value& i
         return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[1]), zero, zero, mips());
     }
     throw LogicError("Unspecified image type {}", info.type.Value());
+}
+
+// (cradlekit) TXQ's sample count: a multisampled texture's, 1 for any other (the descriptor is multisampled when the
+// texture pass found the query on a 2D texture)
+Id EmitImageQuerySamples(EmitContext& ctx, IR::Inst* inst, const IR::Value& index) {
+    const auto info{inst->Flags<IR::TextureInstInfo>()};
+    if (!IsTextureMsaa(ctx, info)) {
+        return ctx.Const(1U);
+    }
+    return ctx.OpImageQuerySamples(ctx.U32[1], TextureImage(ctx, info, index));
 }
 
 Id EmitImageQueryLod(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords) {

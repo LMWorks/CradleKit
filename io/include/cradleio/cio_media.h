@@ -52,16 +52,18 @@ const char *cio_media_codec_name(CioCodec c);
 
 // ---- Back ends. Hardware back ends hand out GPU frames; the software one CPU planes. A stream tries its back ends in
 // order (the stream's list, else the codec's list from cio_media_configure, else the platform default) and keeps the
-// first that opens. Media Foundation is reserved for a later system back end.
+// first that opens.
 typedef enum {
     CIO_MB_NONE = 0,
     CIO_MB_SOFTWARE = 1,       // libavcodec (libdav1d for AV1)
     CIO_MB_VULKAN = 2,         // Vulkan Video on the renderer's device (Windows, Linux)
     CIO_MB_D3D11VA = 3,        // Windows
     CIO_MB_VAAPI = 4,          // Linux
-    CIO_MB_VIDEOTOOLBOX = 5,   // macOS
-    CIO_MB_PS5 = 6,            // the console's video decoder (AVC, HEVC, VP9)
-    CIO_MB_MEDIA_FOUNDATION = 7,   // reserved
+    CIO_MB_VIDEOTOOLBOX = 5,   // macOS: VideoToolbox through libavcodec's hwaccel
+    CIO_MB_PS5 = 6,            // the console's decoders (video: AVC, HEVC, VP9; AAC)
+    CIO_MB_MEDIA_FOUNDATION = 7,       // Windows: the system's decoder MFTs on a D3D11 device (DXVA), no FFmpeg
+    CIO_MB_VIDEOTOOLBOX_DIRECT = 8,    // macOS: a VTDecompressionSession of its own, no FFmpeg in the decode path
+    CIO_MB_LIBVPX = 9,                 // VP9 in software with libvpx (the path DKB Recomp and Orbitals proved)
     CIO_MB_COUNT
 } CioMediaBackend;
 uint32_t cio_media_backends_built(void);   // 1 << CioMediaBackend
@@ -149,7 +151,13 @@ typedef struct {
     const CioMediaBackend *order; uint32_t n_order;   // NULL: the codec's policy, else the default
     const CioMediaVulkan *vulkan;      // NULL: the one of cio_media_configure, else the back end's own device
     int threads;                       // 0: the policy's
+    uint32_t flags;                    // CIO_MEDIA_REALTIME, CIO_MEDIA_SYNCHRONOUS
 } CioMediaStreamConfig;
+enum {   // CioMediaStreamConfig.flags: hints a back end may take
+    CIO_MEDIA_REALTIME = 1,      // play-back speed matters more than throughput (VideoToolbox direct's RealTime;
+                                 // Media Foundation always runs in its low-latency mode)
+    CIO_MEDIA_SYNCHRONOUS = 2,   // decode within send (VideoToolbox direct: no asynchronous decompression)
+};
 
 typedef struct {
     CioCodec codec;
@@ -211,10 +219,16 @@ typedef struct {
             // signals it to `wait_value + 1`, set `layout` to the layout the work leaves it in, cio_media_gpu_end.
             VkImage image;
             VkFormat format;
+            // Separate planes (a D3D11 frame imported into the device): `image` is the luma (R8 / R16), `image_uv`
+            // the chroma at half size (R8G8 / R16G16); the same semaphore and layout cover both. VK_NULL_HANDLE: one
+            // multi-planar image.
+            VkImage image_uv;
+            VkFormat format_uv;
             VkImageLayout layout;
             VkSemaphore semaphore;
             uint64_t wait_value;
-            uint32_t queue_family;   // the family that owns it (exclusive sharing: transfer if another uses it)
+            uint32_t queue_family;   // the family that owns it (exclusive sharing: transfer if another uses it;
+                                     // VK_QUEUE_FAMILY_EXTERNAL for an imported frame: acquire it from there)
         } vk;
         struct { void *pixel_buffer; } vt;
         struct { void *texture; uint32_t index; } d3d11;

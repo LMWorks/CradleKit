@@ -223,6 +223,13 @@ static AVBufferRef *device_for(Stream *s, CioMediaBackend b) {
     if (!g_dev[b]) {
         char hint[128];
         device_hint(b, hint, sizeof hint);
+#if CIO_MEDIA_D3D11
+        // with a renderer's Vulkan device: its adapter, so that frames can be imported into it
+        if (b == CIO_MB_D3D11VA && !hint[0] && s->have_vk) {
+            int a = adapter_for_vk(&s->vk);
+            if (a >= 0) snprintf(hint, sizeof hint, "%d", a);
+        }
+#endif
         int e = av_hwdevice_ctx_create(&g_dev[b], hw_type(b), hint[0] ? hint : nullptr, nullptr, 0);
         if (e < 0) {
             cio::log("media: no %s device (%s)", cio_media_backend_name(b), av_err(e));

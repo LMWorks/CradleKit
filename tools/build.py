@@ -192,12 +192,20 @@ def media_setup(args):
     flags = [f'-DCIO_MEDIA_{n.upper()}=1' for n in names]
     if not names:
         return flags, []
+    # The system back ends' libraries (VideoToolbox direct, Media Foundation), with or without FFmpeg
+    system = {'darwin': ['-framework', 'VideoToolbox', '-framework', 'CoreMedia', '-framework', 'CoreVideo',
+                         '-framework', 'CoreFoundation', '-framework', 'CoreServices'],
+              'win32': ['-lmfplat', '-lmfuuid', '-ld3d11', '-ldxgi', '-lole32', '-luuid']}.get(args.target, [])
     deps = Path(args.media_deps) if args.media_deps else CRADLEKIT_DEPS / args.target
     if not (deps / 'include' / 'libavcodec' / 'avcodec.h').exists():
-        print(f'build: io/media: no FFmpeg in {deps} (io/media/deps/build_ffmpeg.sh): media is built without decoders',
+        print(f'build: io/media: no FFmpeg in {deps} (io/media/deps/build_ffmpeg.sh): only the system decoders are built',
               file=sys.stderr)
-        return flags, []
+        return flags, system
     flags += ['-DCIO_MEDIA_FFMPEG=1', '-isystem', str(deps / 'include')]
+    vpx = []
+    if 'vp9' in names and (deps / 'include' / 'vpx' / 'vp8dx.h').exists():   # libvpx's VP9 decoder (CIO_MB_LIBVPX)
+        flags.append('-DCIO_MEDIA_LIBVPX=1')
+        vpx = [str(deps / 'lib' / 'libvpx.a')]
     env = dict(os.environ, PKG_CONFIG_LIBDIR=f'{deps}/lib/pkgconfig:{deps}/libdata/pkgconfig', PKG_CONFIG_PATH='')
     pcs = [pc for pc in ('libavformat', 'libavcodec', 'libavutil') if
            (deps / 'lib' / 'pkgconfig' / f'{pc}.pc').exists() or (deps / 'libdata' / 'pkgconfig' / f'{pc}.pc').exists()]
@@ -210,10 +218,7 @@ def media_setup(args):
     if shared:   # (Windows links -static: the DLLs' import libraries are named by path)
         link = [str(deps / 'lib' / f'lib{w[2:]}.dll.a') if w.startswith('-l') and (deps / 'lib' / f'lib{w[2:]}.dll.a').exists()
                 else w for w in link]
-    if args.target == 'darwin':
-        link += ['-framework', 'VideoToolbox', '-framework', 'CoreMedia', '-framework', 'CoreVideo',
-                 '-framework', 'CoreFoundation', '-framework', 'CoreServices']
-    return flags, link
+    return flags, vpx + link + system
 
 
 # Header-only packages a component's build.txt may name as $NAME (Homebrew's kegs, the same for every target)

@@ -40,7 +40,7 @@ As in `gfx/README.md`:
 | `input/` | `input.cpp` the system (registry, players, merge, scripts, rumble, motion thread); `input_map.cpp` bindings and gates; `input_script.cpp`; `motion_fusion.cpp`; `switch_rumble.cpp`; `haptic_synth.cpp` (HD rumble as a two-actuator waveform); back ends `input_sdl.cpp`, `ps5/input_ps5.cpp` (+ `ps5/haptics_ps5.cpp`), `input_virtual.cpp`, `switch2.cpp` (+ `switch2_proto.h`, `linux/switch2_bluez.c`, `win32/switch2_win.c`) |
 | `swkbd/` | `swkbd.cpp` the core; `win32/swkbd_win32.cpp` the native dialog |
 | `audio/` | `audren.c` renderer, `audio_mixer.c`, `audio_effects.c`, `audio_reverb.c`, `audio_out.cpp` streams and devices |
-| `media/` | `media.cpp` the core, `bitstream.cpp`, `media_ffmpeg.cpp` (FFmpeg: software, Vulkan Video, D3D11VA, VA-API, VideoToolbox; the demuxer), `ps5/media_ps5.cpp` (the console's decoders), `deps/build_ffmpeg.sh`, `tests/make_clips.py` |
+| `media/` | `media.cpp` the core, `bitstream.cpp`, `media_ffmpeg.cpp` (FFmpeg: software, Vulkan Video, D3D11VA, VA-API, VideoToolbox; the demuxer), `media_vpx.cpp` (libvpx), `darwin/media_vt.cpp` (VideoToolbox directly), `win32/media_mf.cpp` (Media Foundation), `win32/d3d11_vk.cpp` (D3D11 frames into Vulkan), `ps5/media_ps5.cpp` (the console's decoders), `deps/build_ffmpeg.sh`, `tests/make_clips.py` |
 | `third_party/SDL3/` | SDL 3.4.18's public headers (zlib); no SDL code |
 | `tests/` | `t_io_*` tests, `x_ps5_haptics.cpp` (the console probe, never run by the tests), `link_<target>.txt`, `support_<target>.c` (the SDL3 stand-in of the cross targets) |
 
@@ -109,8 +109,8 @@ Tests (checks passing on darwin, linux on the Linux VM 192.168.51.189, win32 on 
 | `t_io_stream` | prefill, order, underrun, stop flush, pacing figures, stall, overrun | 11 |
 | `t_io_window` | fake back end: deferred fullscreen, topmost while focused, F11, settings on change, probes, exit latch, fit, HDR choice, vsync | 38 |
 | `t_io_swkbd` | the request from a built ShowKeyboardArg, forced answers, filters, limits, UTF-8/16 | 15 |
-| `t_io_media` | codec lists, demuxing, every built codec and back end against reference hashes, AAC, Annex B, seek, policy (`media/README.md`; needs the clips of `media/tests/make_clips.py`) | 125 on the Mac, 177 on rea-msi |
-| `t_io_media_vk` | Vulkan Video on a renderer-made device, frames read by a graphics-queue copy | 20 on rea-msi, skipped on the Mac |
+| `t_io_media` | codec lists, demuxing, every built codec and back end against reference hashes, AAC, Annex B, seek, policy (`media/README.md`; needs the clips of `media/tests/make_clips.py`) | 219 on the Mac, 306 on rea-msi |
+| `t_io_media_vk` | Vulkan Video and imported D3D11 frames on a renderer-made device, read by a graphics-queue copy | 68 on rea-msi, skipped on the Mac |
 | `t_io_smoke` | real SDL window (hidden), audio device, gamepad list; skips cleanly without them | 3 on the Mac, skipped elsewhere |
 
 `t_io_haptics` and the haptic checks of `t_io_input` (2026-11-29) ran on darwin; on linux and win32 they are built,

@@ -72,7 +72,10 @@ struct Backend {
 };
 // The back ends of this build (media_ffmpeg.cpp, ps5/media_ps5.cpp); NULL where not compiled.
 const Backend *ffmpeg_backend(CioMediaBackend id);   // SOFTWARE, VULKAN, D3D11VA, VAAPI, VIDEOTOOLBOX
-const Backend *ps5_backend(CioMediaBackend id);      // PS5 (video), and the console's AAC decoder under PS5 too
+// The system back ends of this target: ps5/media_ps5.cpp (PS5), darwin/media_vt.cpp (VIDEOTOOLBOX_DIRECT),
+// win32/media_mf.cpp (MEDIA_FOUNDATION); NULL elsewhere
+const Backend *platform_backend(CioMediaBackend id);
+const Backend *libvpx_backend(CioMediaBackend id);    // media_vpx.cpp (CIO_MEDIA_LIBVPX)
 void ps5_compute_queue(int *pipe, int *queue);       // from cio_media_configure
 void device_hint(CioMediaBackend b, char *out, size_t cap);   // from cio_media_configure ("" for none)
 
@@ -102,7 +105,20 @@ struct Stream {
     // CPU plane conversion buffers (NV12 <-> I420), reused
     uint8_t *conv[8]; size_t conv_cap[8]; int conv_busy[8];
     PlatMutex mu;               // guards conv (release may come from another thread)
+    void *bridge;               // Windows: D3D11 frames handed to the renderer's Vulkan device (win32/d3d11_vk.cpp)
 };
+
+// ---- Windows: D3D11 frames into the renderer's VkDevice (win32/d3d11_vk.cpp). bridge_take turns a CIO_GPU_D3D11
+// frame into a CIO_GPU_VULKAN one (a GPU copy into a shared texture imported into the device, ordered by a shared
+// fence imported as a timeline semaphore) and releases the decoder's frame; 0 when it cannot (the frame is left as it
+// was). adapter_for_vk: the DXGI adapter index of the Vulkan device (its LUID), -1 when none matches.
+int bridge_take(Stream *s, CioMediaFrame *f);
+bool bridge_owns(const CioMediaFrame *f);
+void bridge_begin(Stream *s, CioMediaFrame *f);
+void bridge_end(Stream *s, CioMediaFrame *f, int used);
+void bridge_release(Stream *s, CioMediaFrame *f);
+void bridge_close(Stream *s);
+int adapter_for_vk(const CioMediaVulkan *vk);
 
 // Picks a free conversion buffer of at least n bytes; returns its slot, or -1.
 int conv_take(Stream *s, size_t n);

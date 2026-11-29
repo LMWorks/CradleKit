@@ -16,8 +16,11 @@
 # Sources (pinned; the tarballs are looked for in $CRADLEKIT_SRC, default the PS5 FFmpeg work's copies):
 #   ffmpeg-9.0.2.tar.xz  sha256 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e  https://ffmpeg.org/releases/
 #   dav1d-1.5.1.tar.xz   sha256 401813f1f89fa8fd4295805aa5284d9aed9bc7fc1fdbe554af4292f64cbabe21  https://downloads.videolan.org/pub/videolan/dav1d/1.5.1/
+#   libvpx-1.15.2.tar.xz sha256 81da35d1f1980e3b4c1a9ff0660a0fa9f894c414958e657cb4ba52e7af7c7151  (with vp9 only; looked for in
+#       $VPX_SRC, default $CRADLEKIT_DEPS/src): `git archive --prefix=libvpx-1.15.2/ v1.15.2 | xz -6` of
+#       https://chromium.googlesource.com/webm/libvpx at the tag v1.15.2 (d168454ecd099805c675d4a98c66f4891373302a)
 #
-# Per codec: h264, hevc, vp9: the decoder and parser; av1: libdav1d (software) and FFmpeg's av1 front end (hardware
+# Per codec: h264, hevc, vp9: the decoder and parser (vp9 also builds libvpx's VP9 decoder, io/media's software VP9); av1: libdav1d (software) and FFmpeg's av1 front end (hardware
 # only); aac: decoder and parser. Containers: mp4 = mov, webm = matroska, ivf, raw = the h264 / hevc / aac elementary
 # demuxers of the chosen codecs. Per target the hardware paths of the chosen video codecs: darwin VideoToolbox; win32 Vulkan Video and D3D11VA; linux Vulkan Video (and VA-API when the sysroot has libva);
 # ps5 none (the console's decoder is called by io/media itself). Static libraries, except win32: DLLs with import
@@ -195,6 +198,49 @@ if has "$codecs" av1; then
 meson setup "$work/dav1d-build" "$work/dav1d-1.5.1" "${cross[@]}" --prefix "$prefix" --libdir lib --buildtype release \
     --default-library $dav1d_lib -Denable_tools=false -Denable_tests=false -Denable_examples=false -Dlogging=false
 ninja -C "$work/dav1d-build" install
+fi
+
+# ---- libvpx (vp9 only): the VP9 decoder alone, static, x86 SIMD through nasm (AVX2 at most on the PS5: Zen 2)
+if has "$codecs" vp9; then
+    vpx_src=${VPX_SRC:-$deps/src}/libvpx-1.15.2.tar.xz
+    check "$vpx_src" 81da35d1f1980e3b4c1a9ff0660a0fa9f894c414958e657cb4ba52e7af7c7151
+    tar -xf "$vpx_src" -C "$work"
+    vpx_env=() vpx_target=
+    case $target in
+        darwin) vpx_target=arm64-darwin23-gcc; vpx_env=(CROSS=) ;;
+        win32)
+            # (clang with the MinGW-w64 sysroot, as tools/build.py builds HOS for Windows)
+            vpx_target=x86_64-win64-gcc
+            vcc="/opt/homebrew/opt/llvm/bin/clang --target=x86_64-w64-mingw32 --sysroot=/opt/homebrew/opt/mingw-w64/toolchain-x86_64"
+            vpx_env=(CC="$vcc" CXX=false LD="$vcc" AR=/opt/homebrew/opt/llvm/bin/llvm-ar NM=/opt/homebrew/opt/llvm/bin/llvm-nm
+                     STRIP=/opt/homebrew/opt/llvm/bin/llvm-strip CROSS=) ;;
+        linux)
+            vpx_target=x86_64-linux-gcc
+            mkdir -p "$work/tools"
+            ln -sf "$llvm/llvm-readelf" "$work/tools/readelf"   # (configure checks nasm's ELF output with readelf)
+            vpx_env=(PATH="$work/tools:$PATH" CC="$work/cc" CXX=false LD="$work/cc" AR="$NX/hookshot-cross/emsdk/upstream/bin/llvm-ar"
+                     NM="$NX/hookshot-cross/emsdk/upstream/bin/llvm-nm" STRIP="$NX/hookshot-cross/emsdk/upstream/bin/llvm-strip" CROSS=) ;;
+        ps5)
+            vpx_target=x86_64-linux-gcc
+            mkdir -p "$work/tools"
+            ln -sf "$llvm/llvm-readelf" "$work/tools/readelf"   # (configure checks nasm's ELF output with readelf)
+            vpx_env=(PATH="$work/tools:$PATH" CC="$work/cc" CXX=false LD="$work/cc" AR="$llvm/llvm-ar" NM="$llvm/llvm-nm"
+                     STRIP="$llvm/llvm-strip" CROSS=) ;;
+    esac
+    vpx_flags=(--target=$vpx_target --prefix="$prefix" --libdir="$prefix/lib"
+               --disable-vp8 --disable-vp9-encoder --enable-vp9-decoder --disable-examples --disable-tools --disable-docs
+               --disable-unit-tests --disable-install-bins --disable-install-srcs --enable-static --disable-shared --enable-pic
+               --enable-multithread --disable-webm-io --disable-libyuv --disable-debug --extra-cflags=-DNDEBUG)
+    [[ $target != darwin ]] && vpx_flags+=(--as=nasm)
+    [[ $target == ps5 ]] && vpx_flags+=(--disable-runtime-cpu-detect --disable-avx512)
+    mkdir -p "$work/vpx-build"
+    [[ $target != darwin ]] && vpx_env+=(AS=nasm)
+    (cd "$work/vpx-build" && env "${vpx_env[@]}" "$work/libvpx-1.15.2/configure" "${vpx_flags[@]}")
+    make -C "$work/vpx-build" -j"$jobs"
+    make -C "$work/vpx-build" install
+    printf '%q ' "${vpx_flags[@]}" > "$prefix/libvpx-configure.txt"; echo >> "$prefix/libvpx-configure.txt"
+    cp "$work/libvpx-1.15.2/LICENSE" "$prefix/LIBVPX-LICENSE.txt"
+    cp "$work/libvpx-1.15.2/PATENTS" "$prefix/LIBVPX-PATENTS.txt"
 fi
 
 # ---- FFmpeg

@@ -7,6 +7,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cradleio/cio_media.h"
@@ -31,7 +32,7 @@ typedef struct {
     uint32_t gfx_family, dec_family;
     VkVideoCodecOperationFlagsKHR dec_ops;
     VkQueue gfx;
-    const char *dev_ext[16];
+    const char *dev_ext[24];
     uint32_t n_dev_ext;
     VkPhysicalDeviceFeatures2 f2;
     VkPhysicalDeviceVulkan11Features f11;
@@ -129,7 +130,8 @@ static inline int mvk_open(Mvk *v) {
     v->vkEnumerateDeviceExtensionProperties(v->phys, NULL, &ne, ext);
     static const char *want[] = {"VK_KHR_video_queue", "VK_KHR_video_decode_queue", "VK_KHR_video_decode_h264",
                                  "VK_KHR_video_decode_h265", "VK_KHR_video_decode_av1", "VK_KHR_video_decode_vp9",
-                                 "VK_KHR_video_maintenance1", "VK_KHR_push_descriptor"};
+                                 "VK_KHR_video_maintenance1", "VK_KHR_push_descriptor",
+                                 "VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32"};
     for (unsigned i = 0; i < sizeof want / sizeof *want; i++)
         if (mvk_has(ext, ne, want[i])) v->dev_ext[v->n_dev_ext++] = want[i];
     // the features the device is made with: what it has of timeline semaphores, synchronization2, YCbCr samplers
@@ -218,14 +220,26 @@ static inline int mvk_consume(Mvk *v, CioMediaStream *s, CioMediaFrame *f) {
                                VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
                                f->g.vk.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
                                VK_QUEUE_FAMILY_IGNORED, f->g.vk.image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, NULL, 0, 0, NULL, 0, NULL, 1, &b};
+    if (f->g.vk.queue_family == VK_QUEUE_FAMILY_EXTERNAL) {   // an imported image: acquired from its external owner
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        b.dstQueueFamilyIndex = v->gfx_family;
+    }
+    VkImageMemoryBarrier2 bs[2] = {b, b};
+    bs[1].image = f->g.vk.image_uv;
+    VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, NULL, 0, 0, NULL, 0, NULL, f->g.vk.image_uv ? 2u : 1u, bs};
     v->vkCmdPipelineBarrier2(v->cmd, &di);
     uint32_t w = (uint32_t)f->width, h = (uint32_t)f->height;
     VkBufferImageCopy rg[2] = {
         {0, w, h, {VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}},
         {(VkDeviceSize)w * h, w / 2, h / 2, {VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1}, {0, 0, 0}, {w / 2, h / 2, 1}},
     };
-    v->vkCmdCopyImageToBuffer(v->cmd, f->g.vk.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, v->buf, 2, rg);
+    if (f->g.vk.image_uv) {   // two images, each one plane
+        rg[0].imageSubresource.aspectMask = rg[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        v->vkCmdCopyImageToBuffer(v->cmd, f->g.vk.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, v->buf, 1, &rg[0]);
+        v->vkCmdCopyImageToBuffer(v->cmd, f->g.vk.image_uv, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, v->buf, 1, &rg[1]);
+    } else {
+        v->vkCmdCopyImageToBuffer(v->cmd, f->g.vk.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, v->buf, 2, rg);
+    }
     v->vkEndCommandBuffer(v->cmd);
     VkSemaphoreSubmitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, NULL, f->g.vk.semaphore, f->g.vk.wait_value,
                                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
@@ -237,7 +251,10 @@ static inline int mvk_consume(Mvk *v, CioMediaStream *s, CioMediaFrame *f) {
     VkResult r = v->vkQueueSubmit2(v->gfx, 1, &si, v->fence);
     f->g.vk.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     cio_media_gpu_end(s, f, r == VK_SUCCESS);
-    if (r != VK_SUCCESS) return 0;
-    return v->vkWaitForFences(v->dev, 1, &v->fence, VK_TRUE, 5000000000ull) == VK_SUCCESS;
+    static int told;
+    if (r != VK_SUCCESS) { if (told++ < 3) fprintf(stderr, "mvk_consume: vkQueueSubmit2 %d\n", (int)r); return 0; }
+    r = v->vkWaitForFences(v->dev, 1, &v->fence, VK_TRUE, 2000000000ull);
+    if (r != VK_SUCCESS && told++ < 3) fprintf(stderr, "mvk_consume: fence %d (wait value %llu)\n", (int)r, (unsigned long long)f->g.vk.wait_value);
+    return r == VK_SUCCESS;
 }
 #endif

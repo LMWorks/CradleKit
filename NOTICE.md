@@ -29,16 +29,26 @@ The full provenance of the two runtimes (what TotK Recomp itself took from other
 
 ## Media decoding (`io/media/`)
 
-io/media's own code is written for CradleKit. It links FFmpeg and dav1d, which the application provides (built by
+io/media's own code is written for CradleKit. It links FFmpeg, dav1d and libvpx, which the application provides (built by
 `io/media/deps/build_ffmpeg.sh` outside the repository; nothing of them is vendored, not even headers):
 
 | What | Source | Licence | Use |
 |---|---|---|---|
 | FFmpeg 9.0.2: libavcodec, libavformat, libavutil (decoders h264, hevc, vp9, av1, aac, libdav1d; their parsers; demuxers mov, matroska, ivf, h264, hevc, aac; hwaccels Vulkan, D3D11VA, VA-API, VideoToolbox per target), configured with `--disable-everything` plus a game's list and without `--enable-gpl` / `--enable-nonfree` (the full line per target in `io/media/README.md` and each build's `ffmpeg-configure.txt`) | https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz (sha256 `8c385028...02e`), Copyright (c) the FFmpeg developers | LGPL-2.1-or-later (combined here under GPL-3.0-or-later); its `COPYING.LGPLv2.1` is copied into each build as `FFMPEG-LICENSE.txt` | Linked: static (macOS, Linux, PS5) or DLLs (Windows) |
 | dav1d 1.5.1 (AV1 in software) | https://downloads.videolan.org/pub/videolan/dav1d/1.5.1/ (sha256 `401813f1...be21`), Copyright (c) 2018-2025 VideoLAN and dav1d authors | BSD-2-Clause (`DAV1D-LICENSE.txt` in each build) | Linked into libavcodec |
+| libvpx 1.15.2, its VP9 decoder only (CIO_MB_LIBVPX; built with vp9 in a game's list) | https://chromium.googlesource.com/webm/libvpx, tag v1.15.2 (`d168454e`), Copyright (c) 2010, The WebM Project authors | BSD-3-Clause, with the WebM project's patent grant (`LIBVPX-LICENSE.txt`, `LIBVPX-PATENTS.txt` in each build) | Linked statically |
 | The PS5 video and audio decoder interfaces (libSceVideodec2, libSceAudiodec): structures, constants, call order, memory types | Facts read from the console SDK's headers and a sample; the declarations in `io/media/ps5/media_ps5.cpp` are written here, no SDK code or text | n/a | `io/media/ps5/` |
 
-A shipped game carries the two licence texts with its FFmpeg build, and FFmpeg's source offer as the LGPL asks.
+A shipped game carries the licence texts with its build (FFmpeg's, dav1d's, libvpx's and its patent grant), and
+FFmpeg's source offer as the LGPL asks.
+
+Code this component learned from (nothing copied unless the row says so):
+
+| What | Source | Licence | Here |
+|---|---|---|---|
+| A VTDecompressionSession fed from H.264 parameter sets, 4-byte length-prefixed samples, display order restored by the stream's reorder bound | nxnative `dm/host/hle_movie_avc.c` @ `fe138ad` (see the movie protocol row above) | MIT | `io/media/darwin/media_vt.cpp` |
+| The Media Foundation MFT handling (enumeration, synchronous MFTs, stream changes, draining) | Grapnel `host/mf_av1.c` @ `44047b8` | GPL-3.0 | `io/media/win32/media_mf.cpp` |
+| libvpx's VP9 decoder set up as the runtimes run it (four threads, row multithreading) | DKB Recomp (dkb-cradle `runtime/ov_movie.c`), Orbitals (orbitals-cradle `runtime/sdk/ov/ov_codec.c`) | GPL-3.0-or-later | `io/media/media_vpx.cpp` |
 
 ## The lifter (`lift/`)
 

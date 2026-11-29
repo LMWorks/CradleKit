@@ -15,6 +15,7 @@
 #include "t.h"
 
 static char g_dir[1024];
+static uint32_t g_flags;   // CioMediaStreamConfig.flags of decode_clip
 
 typedef struct { int64_t pts; int w, h; uint64_t hash; } Ref;
 static Ref g_ref[4096];
@@ -120,6 +121,7 @@ static Run decode_clip_ref(const char *clip, const char *refname, const CioMedia
     cfg.n_order = n_order;
     cfg.output = output;
     cfg.pix_format = pix;
+    cfg.flags = g_flags;
     CioMediaStream *s;
     r.open_status = cio_media_open(&cfg, &s);
     if (r.open_status) { cio_demux_close(d); return r; }
@@ -343,10 +345,11 @@ int main(void) {
     // The adapter the hardware back ends open for themselves (e.g. "NVIDIA" on a laptop whose first adapter is the
     // integrated one)
     const char *hint_vk = getenv("CIO_MEDIA_VULKAN_DEVICE"), *hint_d3d = getenv("CIO_MEDIA_D3D11_ADAPTER");
+    const char *hint_mf = hint_d3d;   // (Media Foundation's D3D11 device: the same DXGI adapter index)
     {
         CioMediaConfig mc;
         memset(&mc, 0, sizeof mc);
-        mc.device_hint[CIO_MB_VULKAN] = hint_vk, mc.device_hint[CIO_MB_D3D11VA] = hint_d3d;
+        mc.device_hint[CIO_MB_VULKAN] = hint_vk, mc.device_hint[CIO_MB_D3D11VA] = hint_d3d, mc.device_hint[CIO_MB_MEDIA_FOUNDATION] = hint_mf;
         cio_media_configure(&mc);
     }
     uint32_t codecs = cio_media_codecs_built(), conts = cio_media_containers_built(), bes = cio_media_backends_built();
@@ -432,7 +435,7 @@ int main(void) {
         memset(&mc, 0, sizeof mc);
         mc.policies = &pol;
         mc.n_policies = 1;
-        mc.device_hint[CIO_MB_VULKAN] = hint_vk, mc.device_hint[CIO_MB_D3D11VA] = hint_d3d;
+        mc.device_hint[CIO_MB_VULKAN] = hint_vk, mc.device_hint[CIO_MB_D3D11VA] = hint_d3d, mc.device_hint[CIO_MB_MEDIA_FOUNDATION] = hint_mf;
         T_CHECK(cio_media_configure(&mc) == CIO_MEDIA_OK);
         CioMediaStreamConfig cfg;
         memset(&cfg, 0, sizeof cfg);
@@ -444,7 +447,7 @@ int main(void) {
         T_CHECK(info.backend == CIO_MB_SOFTWARE);
         cio_media_close(s);
         memset(&mc, 0, sizeof mc);
-        mc.device_hint[CIO_MB_VULKAN] = hint_vk, mc.device_hint[CIO_MB_D3D11VA] = hint_d3d;
+        mc.device_hint[CIO_MB_VULKAN] = hint_vk, mc.device_hint[CIO_MB_D3D11VA] = hint_d3d, mc.device_hint[CIO_MB_MEDIA_FOUNDATION] = hint_mf;
         cio_media_configure(&mc);
     }
 
@@ -453,8 +456,8 @@ int main(void) {
         if (!(bes >> b & 1) || b == CIO_MB_PS5) continue;
         CioMediaBackend hw = (CioMediaBackend)b;
         for (int i = 0; i < 6; i++) {
-            if (!clip_built(clips[i]) || strcmp(clips[i], refs[i])) continue;
-            Run r = decode_clip(clips[i], &hw, 1, CIO_MEDIA_OUT_CPU, 0, CIO_PIX_NATIVE);
+            if (!clip_built(clips[i])) continue;
+            Run r = decode_clip_ref(clips[i], refs[i], &hw, 1, CIO_MEDIA_OUT_CPU, 0, CIO_PIX_NATIVE);
             if (r.open_status != CIO_MEDIA_OK) {
                 printf("  %-28s %-12s not available here (%s)\n", cio_media_backend_name(hw), clips[i],
                        cio_media_status_name(r.open_status));
@@ -463,12 +466,21 @@ int main(void) {
             }
             char what[64];
             snprintf(what, sizeof what, "%s, cpu copy", cio_media_backend_name(hw));
-            check_full(what, clips[i], r);
+            check_full(what, refs[i], r);
+            if (strcmp(clips[i], refs[i])) continue;   // (the IVF copies: the CPU path is enough)
+            if (hw == CIO_MB_MEDIA_FOUNDATION || hw == CIO_MB_VIDEOTOOLBOX_DIRECT) {   // the real-time hint keeps the order
+                g_flags = CIO_MEDIA_REALTIME;
+                Run rt = decode_clip(clips[i], &hw, 1, CIO_MEDIA_OUT_CPU, 0, CIO_PIX_NATIVE);
+                g_flags = 0;
+                snprintf(what, sizeof what, "%s, real-time", cio_media_backend_name(hw));
+                check_full(what, clips[i], rt);
+            }
             Run g = decode_clip(clips[i], &hw, 1, CIO_MEDIA_OUT_GPU, 0, CIO_PIX_NATIVE);
             snprintf(what, sizeof what, "%s, gpu frames", cio_media_backend_name(hw));
             check_full(what, clips[i], g);
             printf("  %-28s %-12s %d gpu frames, %d mapped\n", what, clips[i], g.gpu_frames, g.gpu_mapped_ok);
-            if (g.frame_backend == hw) T_CHECK(g.gpu_frames == g.frames && g.gpu_mapped_ok == g.frames);
+            if (g.frame_backend == hw && hw != CIO_MB_LIBVPX)   // (libvpx: CPU frames only)
+                T_CHECK(g.gpu_frames == g.frames && g.gpu_mapped_ok == g.frames);
         }
     }
     return T_DONE();

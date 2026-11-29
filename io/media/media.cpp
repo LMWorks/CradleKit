@@ -46,6 +46,8 @@ extern "C" const char *cio_media_backend_name(CioMediaBackend b) {
     case CIO_MB_VIDEOTOOLBOX: return "videotoolbox";
     case CIO_MB_PS5: return "ps5";
     case CIO_MB_MEDIA_FOUNDATION: return "mediafoundation";
+    case CIO_MB_VIDEOTOOLBOX_DIRECT: return "vt-direct";
+    case CIO_MB_LIBVPX: return "libvpx";
     default: return "none";
     }
 }
@@ -55,7 +57,8 @@ extern "C" uint32_t cio_media_containers_built(void) { return CIO_MEDIA_CONTAINE
 
 static const Backend *backend_of(CioMediaBackend id) {
     const Backend *b = ffmpeg_backend(id);
-    return b ? b : ps5_backend(id);
+    if (!b) b = libvpx_backend(id);
+    return b ? b : platform_backend(id);
 }
 
 extern "C" uint32_t cio_media_backends_built(void) {
@@ -69,7 +72,7 @@ extern "C" uint32_t cio_media_backends_built(void) {
 // order between Vulkan Video and D3D11VA is the measured one (io/media/README.md, "Measurements"). AAC: software,
 // except on the PS5, where the console's own decoder library comes first (the system interfaces wherever there is one).
 extern "C" int cio_media_default_order(CioCodec c, CioMediaBackend *out, int cap) {
-    CioMediaBackend o[4];
+    CioMediaBackend o[8];
     int n = 0;
 #if defined(__PROSPERO__)
     if (c == CIO_CODEC_AAC) o[n++] = CIO_MB_PS5;   // libSceAudiodec; FFmpeg when it does not load or take the stream
@@ -296,6 +299,9 @@ extern "C" void cio_media_close(CioMediaStream *h) {
     Stream *s = (Stream *)h;
     if (!s) return;
     if (s->be) s->be->close(s);
+#if defined(_WIN32)
+    bridge_close(s);
+#endif
     s->extra.free_all();
     s->pkt.free_all();
     for (int i = 0; i < 8; i++) free(s->conv[i]);
@@ -375,6 +381,10 @@ extern "C" int cio_media_receive(CioMediaStream *h, CioMediaFrame *out) {
         }
         st = finish_video(s, out);
         if (st != CIO_MEDIA_OK) { s->be->release(s, out); return st; }
+#if defined(_WIN32)
+        // a D3D11 texture for a renderer that gave its Vulkan device: imported into it
+        if (out->gpu == CIO_GPU_D3D11 && s->have_vk && s->cfg.output == CIO_MEDIA_OUT_GPU) bridge_take(s, out);
+#endif
     }
     return CIO_MEDIA_OK;
 }
@@ -383,6 +393,9 @@ extern "C" int cio_media_map(CioMediaStream *h, CioMediaFrame *f) {
     Stream *s = (Stream *)h;
     if (!s || !f) return CIO_MEDIA_ERR_INVALID;
     if (f->is_audio || f->planes[0]) return CIO_MEDIA_OK;
+#if defined(_WIN32)
+    if (bridge_owns(f)) return CIO_MEDIA_ERR_INVALID;   // (imported into Vulkan: the decoder's frame is gone)
+#endif
     int st = s->be->map(s, f);
     return st ? st : finish_video(s, f);
 }
@@ -395,17 +408,27 @@ extern "C" void cio_media_release(CioMediaStream *h, CioMediaFrame *f) {
         for (int i = 0; i < 8; i++)
             if (s->conv_busy[i] && s->conv[i] == f->planes[0]) s->conv_busy[i] = 0;
     }
-    s->be->release(s, f);
+#if defined(_WIN32)
+    if (bridge_owns(f)) bridge_release(s, f);
+    else
+#endif
+        s->be->release(s, f);
     memset(f, 0, sizeof *f);
 }
 
 extern "C" void cio_media_gpu_begin(CioMediaStream *h, CioMediaFrame *f) {
     Stream *s = (Stream *)h;
+#if defined(_WIN32)
+    if (s && f && bridge_owns(f)) { bridge_begin(s, f); return; }
+#endif
     if (s && f && f->gpu != CIO_GPU_NONE && s->be->gpu_begin) s->be->gpu_begin(s, f);
 }
 
 extern "C" void cio_media_gpu_end(CioMediaStream *h, CioMediaFrame *f, int used) {
     Stream *s = (Stream *)h;
+#if defined(_WIN32)
+    if (s && f && bridge_owns(f)) { bridge_end(s, f, used); return; }
+#endif
     if (s && f && f->gpu != CIO_GPU_NONE && s->be->gpu_end) s->be->gpu_end(s, f, used);
 }
 
@@ -425,7 +448,7 @@ extern "C" void cio_media_config_from_track(const CioMediaTrack *t, CioMediaStre
     cfg->time_base_den = 1000000;
 }
 
-#if !defined(__PROSPERO__)
-// (the console's back end is ps5/media_ps5.cpp; media_ffmpeg.cpp defines ffmpeg_backend in every build)
-const Backend *cio::media::ps5_backend(CioMediaBackend) { return nullptr; }
+#if !defined(__PROSPERO__) && !defined(__APPLE__) && !defined(_WIN32)
+// (the system back ends are ps5/, darwin/, win32/; media_ffmpeg.cpp defines ffmpeg_backend in every build)
+const Backend *cio::media::platform_backend(CioMediaBackend) { return nullptr; }
 #endif

@@ -31,7 +31,9 @@ static uint64_t hash_nv12(const uint8_t *p, int w, int h) {
 
 typedef struct { long long pts; int w, h; unsigned long long hash; } Ref;
 
-static void run_clip(Mvk *v, const char *dir, const char *clip, CioCodec codec, VkVideoCodecOperationFlagsKHR op) {
+// be: Vulkan Video (VkImages of its own), or a D3D11 back end whose frames are imported into the device
+static void run_clip(Mvk *v, const char *dir, const char *clip, CioCodec codec, VkVideoCodecOperationFlagsKHR op,
+                     CioMediaBackend be) {
     char path[1200];
     snprintf(path, sizeof path, "%s/%s.ref", dir, clip);
     static Ref ref[4096];
@@ -54,16 +56,21 @@ static void run_clip(Mvk *v, const char *dir, const char *clip, CioCodec codec, 
     cio_demux_track(d, vt, &t);
     CioMediaStreamConfig cfg;
     cio_media_config_from_track(&t, &cfg);
-    CioMediaBackend order = CIO_MB_VULKAN;
+    CioMediaBackend order = be;
     cfg.order = &order;
     cfg.n_order = 1;
     cfg.output = CIO_MEDIA_OUT_GPU;
     cfg.vulkan = &v->media;
     CioMediaStream *s;
     int st = cio_media_open(&cfg, &s);
-    if (!(v->dec_ops & op)) {
+    if (be == CIO_MB_VULKAN && !(v->dec_ops & op)) {
         printf("  %-12s the device has no decode operation for it: %s\n", clip, cio_media_status_name(st));
         T_CHECK(st == CIO_MEDIA_ERR_NO_BACKEND);
+        cio_demux_close(d);
+        return;
+    }
+    if (be != CIO_MB_VULKAN && st) {
+        printf("  %-12s %s: %s\n", clip, cio_media_backend_name(be), cio_media_status_name(st));
         cio_demux_close(d);
         return;
     }
@@ -85,6 +92,12 @@ static void run_clip(Mvk *v, const char *dir, const char *clip, CioCodec codec, 
             used = f.backend;
             if (f.gpu == CIO_GPU_VULKAN && f.g.vk.image && f.g.vk.semaphore) images++;
             if (frames < nref && mvk_consume(v, s, &f)) {
+                if (!frames && getenv("MVK_DUMP")) {
+                    const uint8_t *m = (const uint8_t *)v->map;
+                    size_t uv = (size_t)f.width * f.height;
+                    fprintf(stderr, "first frame %dx%d: Y %u %u %u %u .. %u, UV %u %u %u %u\n", f.width, f.height, m[0], m[1],
+                            m[2], m[3], m[uv / 2 + 100], m[uv], m[uv + 1], m[uv + 2], m[uv + 3]);
+                }
                 equal += hash_nv12((const uint8_t *)v->map, f.width, f.height) == ref[frames].hash;
                 times += f.pts == ref[frames].pts;
             }
@@ -94,7 +107,7 @@ static void run_clip(Mvk *v, const char *dir, const char *clip, CioCodec codec, 
     }
     printf("  %-12s %d pictures, %d VkImages, %d copied on the graphics queue equal, %d times (%s)\n", clip, frames,
            images, equal, times, cio_media_backend_name(used));
-    T_CHECK(used == CIO_MB_VULKAN);
+    T_CHECK(used == be);
     T_EQ_U64(frames, nref);
     T_EQ_U64(images, nref);
     T_EQ_U64(equal, nref);
@@ -123,10 +136,16 @@ int main(void) {
            v.dec_family, (unsigned)v.dec_ops, !!(v.dec_ops & VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR),
            !!(v.dec_ops & VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR), !!(v.dec_ops & VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR),
            !!(v.dec_ops & VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR), v.gfx_family);
-    run_clip(&v, dir, "h264_aac.mp4", CIO_CODEC_H264, VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR);
-    run_clip(&v, dir, "hevc.mp4", CIO_CODEC_HEVC, VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR);
-    run_clip(&v, dir, "vp9.webm", CIO_CODEC_VP9, VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR);
-    run_clip(&v, dir, "av1.mp4", CIO_CODEC_AV1, VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR);
+    uint32_t bes = cio_media_backends_built();
+    static const CioMediaBackend kinds[] = {CIO_MB_VULKAN, CIO_MB_D3D11VA, CIO_MB_MEDIA_FOUNDATION};
+    for (int k = 0; k < 3; k++) {
+        if (!(bes >> kinds[k] & 1)) continue;
+        printf(" %s%s\n", cio_media_backend_name(kinds[k]), k ? " (D3D11 textures imported into the VkDevice)" : "");
+        run_clip(&v, dir, "h264_aac.mp4", CIO_CODEC_H264, VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR, kinds[k]);
+        run_clip(&v, dir, "hevc.mp4", CIO_CODEC_HEVC, VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR, kinds[k]);
+        run_clip(&v, dir, "vp9.webm", CIO_CODEC_VP9, VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR, kinds[k]);
+        run_clip(&v, dir, "av1.mp4", CIO_CODEC_AV1, VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR, kinds[k]);
+    }
     printf("t_io_media_vk: the decoder took the renderer's queue lock %d times\n", g_locks);
     T_CHECK(g_locks > 0);
 #else

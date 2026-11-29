@@ -594,4 +594,4 @@ const Backend kPs5 = {CIO_MB_PS5,
 
 }  // namespace
 
-const Backend *cio::media::ps5_backend(CioMediaBackend id) { return id == CIO_MB_PS5 ? &kPs5 : nullptr; }
+const Backend *cio::media::platform_backend(CioMediaBackend id) { return id == CIO_MB_PS5 ? &kPs5 : nullptr; }

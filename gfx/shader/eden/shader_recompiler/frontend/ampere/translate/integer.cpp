@@ -4,6 +4,8 @@
 // AShf, ALea, AImnmx, AIabs, APrmt, APopc, AFlo, ABrev, ASgxt, ABmsk, AIsetp, ASel, AVabsdiff; MIT), Mesa NAK
 // sm70_encode.rs and its OpIAdd3 / OpLea / OpISetP folds (MIT); Eden's Maxwell common_funcs for the comparisons and
 // LOP3's table (logic_operation_three_input.cpp).
+#include <algorithm>
+
 #include "shader_recompiler/frontend/ampere/translate/visitor.h"
 #include "shader_recompiler/frontend/maxwell/translate/impl/common_funcs.h"
 
@@ -70,7 +72,74 @@ void Visitor::Iadd3() {
     }
 }
 
+// UIADD3.64 URd, Pc0, Pc1, a, b, c: IADD3 of the register pairs (nvdisasm's text of each bit: IADD3's fields), to
+// {URd + 1:URd}; a negated source is the pair's two's complement, with .X (74) its bitwise not and the carry
+// predicates added; the carries out of the 64-bit sum to 81-83 (>= 2^64) and 84-86 (>= 2^65), as IADD3's
+void Visitor::Iadd3Wide() {
+    const bool u{IsUniformDatapath(x.Opcode())};
+    const Srcs s{AluSrcs(u, true, false)};
+    const bool ex{x.Bit(74)};
+    std::vector<std::pair<IR::U32, IR::U32>> terms;
+    u32 plus_one{0};
+    for (const Src& src : {s.a, s.b, s.c}) {
+        IR::U32 lo{Get(src)}, hi{GetHigh(src)};
+        if (src.neg) {
+            lo = ir.BitwiseNot(lo);
+            hi = ir.BitwiseNot(hi);
+            if (!ex) {
+                ++plus_one;
+            }
+        }
+        terms.emplace_back(lo, hi);
+    }
+    if (ex) {
+        for (const auto [lo, not_bit] : {std::pair{87u, 90u}, std::pair{77u, 80u}}) {
+            if (x.Bits(lo, 3) == PT && x.Bit(not_bit)) {
+                continue;
+            }
+            terms.emplace_back(Bool(ir, PredAt(lo, not_bit, u)), ir.Imm32(0u));
+        }
+    }
+    if (plus_one != 0) {
+        terms.emplace_back(ir.Imm32(plus_one), ir.Imm32(0u));
+    }
+    // The low words with their carries into the high words, then the high words with theirs out
+    IR::U32 lo{terms[0].first}, hi{terms[0].second};
+    IR::U32 carries{ir.Imm32(0u)}, outs{ir.Imm32(0u)};
+    for (size_t i = 1; i < terms.size(); ++i) {
+        const IR::U32 next{ir.IAdd(lo, terms[i].first)};
+        carries = ir.IAdd(carries, Bool(ir, ir.ILessThan(next, lo, false)));
+        lo = next;
+    }
+    for (size_t i = 1; i <= terms.size(); ++i) {
+        const IR::U32 add{i < terms.size() ? terms[i].second : carries};
+        const IR::U32 next{ir.IAdd(hi, add)};
+        outs = ir.IAdd(outs, Bool(ir, ir.ILessThan(next, hi, false)));
+        hi = next;
+    }
+    const u32 rd{x.Bits(16, 6)};
+    if (rd != Zero(u)) {
+        SetReg(rd, lo, u);
+        SetReg(rd + 1, hi, u);
+    }
+    SetP(x.Bits(81, 3), ir.INotEqual(outs, ir.Imm32(0u)), u);
+    SetP(x.Bits(84, 3), ir.ILessThan(ir.Imm32(1u), outs, false), u);
+}
+
 namespace {
+// IMAD.WIDE's and IMAD.HI's C pair: negated (75 / 63) it is the 64-bit two's complement, with .X (74) the bitwise not
+// of both words (CUDA probes on Ada: mad.wide.u32 and mad.hi.u32 with the bit set, against that model)
+std::pair<IR::U32, IR::U32> CPair(IR::IREmitter& ir, IR::U32 lo, IR::U32 hi, bool neg, bool ex) {
+    if (!neg) {
+        return {lo, hi};
+    }
+    if (ex) {
+        return {ir.BitwiseNot(lo), ir.BitwiseNot(hi)};
+    }
+    const IR::U32 nlo{ir.INeg(lo)};
+    const IR::U32 nhi{ir.IAdd(ir.BitwiseNot(hi), IR::U32{ir.Select(ir.IEqual(lo, ir.Imm32(0u)), ir.Imm32(1u), ir.Imm32(0u))})};
+    return {nlo, nhi};
+}
 // IMAD's sources: only C has a negation (75 where C is the 64-slot register, 63 where it is the 32-bit slot); the
 // other slot's bit is no modifier of B (Ryujinx's AImadSrcs, after NAK's OpIMad)
 } // Anonymous namespace
@@ -80,9 +149,7 @@ void Visitor::Imad() {
     Srcs s{AluSrcs(u, true, false)};
     s.a = s.a.Mods(false, false);
     s.b = s.b.Mods(false, false);
-    if (x.Bits(81, 3) != PT) {
-        Fail("IMAD predicate output");
-    }
+    // (81-83: nvdisasm decodes no field there for IMAD; IMAD.WIDE's carry out)
     IR::U32 res{ir.IMul(Get(s.a), Get(s.b))};
     const bool ex{x.Bit(74)};
     if (ex && s.c.neg) {
@@ -101,9 +168,6 @@ void Visitor::Imad() {
 void Visitor::ImadWide() {
     const bool u{IsUniformDatapath(x.Opcode())};
     Srcs s{AluSrcs(u, true, false)};
-    if (s.c.neg) {
-        Fail("IMAD.WIDE negation");
-    }
     const bool is_signed{x.Bit(73)};
     const IR::U32 a{Get(s.a.Mods(false, false))}, b{Get(s.b.Mods(false, false))};
     const IR::U64 a64{Widen(ir, a, is_signed)};
@@ -113,15 +177,16 @@ void Visitor::ImadWide() {
     const bool ex{x.Bit(74)} ;
     const bool carry_in{ex && !(x.Bits(87, 3) == PT && x.Bit(90))};
     IR::U1 carry_out{ir.Imm1(false)};
-    if (!s.c.IsZero() || carry_in) {
-        const IR::U32 sum{ir.IAdd(lo, Get(s.c))};
+    if (!s.c.IsZero() || s.c.neg || carry_in) {
+        const auto [c_lo, c_hi]{CPair(ir, Get(s.c), GetHigh(s.c), s.c.neg, ex)};
+        const IR::U32 sum{ir.IAdd(lo, c_lo)};
         IR::U32 carry{Bool(ir, ir.ILessThan(sum, lo, false))};
         IR::U32 total{sum};
         if (carry_in) {
             total = ir.IAdd(sum, Bool(ir, PredAt(87, 90, u)));
             carry = ir.BitwiseOr(carry, Bool(ir, ir.ILessThan(total, sum, false)));
         }
-        const IR::U32 hi1{ir.IAdd(hi, GetHigh(s.c))};
+        const IR::U32 hi1{ir.IAdd(hi, c_hi)};
         const IR::U32 hi2{ir.IAdd(hi1, carry)};
         carry_out = ir.LogicalOr(ir.ILessThan(hi1, hi, false), ir.ILessThan(hi2, hi1, false));
         lo = total;
@@ -138,9 +203,6 @@ void Visitor::ImadWide() {
 // IMAD.HI Rd, a, b, c: the high word of the 64-bit a * b (signed 73) + the pair {c + 1:c}
 void Visitor::ImadHi() {
     Srcs s{AluSrcs(false, true, false)};
-    if (s.c.neg) {
-        Fail("IMAD.HI negation");
-    }
     const bool is_signed{x.Bit(73)};
     const IR::U32 a{Get(s.a.Mods(false, false))}, b{Get(s.b.Mods(false, false))};
     const IR::U64 a64{Widen(ir, a, is_signed)};
@@ -150,14 +212,15 @@ void Visitor::ImadHi() {
     IR::U32 hi{ir.CompositeExtract(product, 1)};
     const bool carry_in{x.Bit(74) && !(x.Bits(87, 3) == PT && x.Bit(90))};
     IR::U1 carry_out{ir.Imm1(false)};
-    if (!s.c.IsZero() || carry_in) {
-        const IR::U32 sum{ir.IAdd(lo, Get(s.c))};
+    if (!s.c.IsZero() || s.c.neg || carry_in) {
+        const auto [c_lo, c_hi]{CPair(ir, Get(s.c), GetHigh(s.c), s.c.neg, x.Bit(74))};
+        const IR::U32 sum{ir.IAdd(lo, c_lo)};
         IR::U32 carry{Bool(ir, ir.ILessThan(sum, lo, false))};
         if (carry_in) {
             const IR::U32 total{ir.IAdd(sum, Bool(ir, PredAt(87, 90)))};
             carry = ir.BitwiseOr(carry, Bool(ir, ir.ILessThan(total, sum, false)));
         }
-        const IR::U32 hi1{ir.IAdd(hi, GetHigh(s.c))};
+        const IR::U32 hi1{ir.IAdd(hi, c_hi)};
         const IR::U32 hi2{ir.IAdd(hi1, carry)};
         carry_out = ir.LogicalOr(ir.ILessThan(hi1, hi, false), ir.ILessThan(hi2, hi1, false));
         hi = hi2;
@@ -375,18 +438,18 @@ void Visitor::Popc() {
     SetReg(x.Rd(), ir.BitCount(src), u);
 }
 
-// FLO Rd, b: the most significant set bit (signed 73: of the first bit unlike the sign), .SH (74) as a shift amount
+// FLO Rd, Pd, b: the most significant set bit (signed 73: of the first bit unlike the sign), .SH (74) as a shift amount;
+// Pd (81-83) whether there was one (the result before .SH is not ~0: CUDA probes on Ada, bfind.u32 with the field set,
+// unsigned, signed and .SH)
 void Visitor::Flo() {
     const bool u{IsUniformDatapath(x.Opcode())};
-    if (x.Bits(81, 3) != PT) {
-        Fail("FLO predicate output");
-    }
     IR::U32 src{Get(One(u, false, false))};
     const u32 form{x.Form()};
     if (x.Bit(63) && (form == 1 || form == 5 || form == 6)) {
         src = ir.BitwiseNot(src);
     }
     IR::U32 res{x.Bit(73) ? ir.FindSMsb(src) : ir.FindUMsb(src)};
+    SetP(x.Bits(81, 3), ir.INotEqual(res, ir.Imm32(~0u)), u);
     if (x.Bit(74)) {
         res = IR::U32{ir.Select(ir.INotEqual(res, ir.Imm32(~0u)), ir.BitwiseXor(res, ir.Imm32(31u)), res)};
     }
@@ -403,6 +466,11 @@ void Visitor::Sgxt() {
     const bool u{IsUniformDatapath(x.Opcode())};
     const auto [sa, sb]{Second(u, false, false)};
     IR::U32 n{Get(sb)};
+    if (n.IsImmediate()) {   // (a width known here: an extract of no bits would not fold)
+        const u32 w{x.Bit(75) ? (n.U32() & 31) : std::min(n.U32(), 32u)};
+        return SetReg(x.Rd(), w == 0 ? ir.Imm32(0u)
+                                     : ir.BitFieldExtract(Get(sa), ir.Imm32(0u), ir.Imm32(w), x.Bit(73)), u);
+    }
     n = x.Bit(75) ? ir.BitwiseAnd(n, ir.Imm32(31u)) : ir.UMin(n, ir.Imm32(32u));
     const IR::U32 res{ir.BitFieldExtract(Get(sa), ir.Imm32(0u), n, x.Bit(73))};
     SetReg(x.Rd(), IR::U32{ir.Select(ir.IEqual(n, ir.Imm32(0u)), ir.Imm32(0u), res)}, u);
@@ -462,27 +530,55 @@ void Visitor::Sel() {
     SetReg(x.Rd(), IR::U32{ir.Select(PredAt(87, 90, u), Get(sa), Get(sb))}, u);
 }
 
-// VABSDIFF Rd, a, b, c (sad): |a - b| + c, signed with 73
+// VABSDIFF Rd, Pd, a, b, c (sad): |a - b| + c, signed with 73; Pd (81-83) the carry out of the addition. VABSDIFF4
+// Rd, Pd, a, b, c: the four bytes' absolute differences (signed bytes without 73), with .ACC (75) summed and added to
+// c (Pd its carry out), else packed (Pd false). nvdisasm decodes no other field; CUDA probes on Ada (vabsdiff4 with
+// .add, patched to each variant and to VABSDIFF, against that model)
 void Visitor::Vabsdiff() {
     const Srcs s{AluSrcs(false, false, false)};
-    if (x.Bits(81, 3) != PT || x.Bit(72) || x.Bits(74, 7) != 0 || x.Bits(84, 7) != 0) {
-        Fail("VABSDIFF predicate field or modifiers");
-    }
-    const IR::U32 a{Get(s.a)}, b{Get(s.b)};
+    const IR::U32 a{Get(s.a)}, b{Get(s.b)}, c{Get(s.c)};
     const bool is_signed{x.Bit(73)};
-    SetR(x.Rd(), ir.IAdd(ir.ISub(ir.IMax(a, b, is_signed), ir.IMin(a, b, is_signed)), Get(s.c)));
+    const u32 pd{x.Bits(81, 3)};
+    if ((x.Opcode() & 0x1ff) == 0x014) {
+        const IR::U32 d{ir.ISub(ir.IMax(a, b, is_signed), ir.IMin(a, b, is_signed))};
+        const IR::U32 sum{ir.IAdd(d, c)};
+        SetP(pd, ir.ILessThan(sum, d, false));
+        return SetR(x.Rd(), sum);
+    }
+    const bool acc{x.Bit(75)};
+    const bool bytes_signed{!x.Bit(73)};
+    IR::U32 res{ir.Imm32(0u)};
+    for (u32 i = 0; i < 4; ++i) {
+        const IR::U32 ba{ir.BitFieldExtract(a, ir.Imm32(i * 8), ir.Imm32(8u), bytes_signed)};
+        const IR::U32 bb{ir.BitFieldExtract(b, ir.Imm32(i * 8), ir.Imm32(8u), bytes_signed)};
+        const IR::U32 d{ir.ISub(ir.SMax(ba, bb), ir.SMin(ba, bb))};
+        res = acc ? IR::U32{ir.IAdd(res, d)} : IR::U32{ir.BitwiseOr(res, ir.ShiftLeftLogical(d, ir.Imm32(i * 8)))};
+    }
+    if (!acc) {
+        SetP(pd, ir.Imm1(false));
+        return SetR(x.Rd(), res);
+    }
+    const IR::U32 sum{ir.IAdd(res, c)};
+    SetP(pd, ir.ILessThan(sum, res, false));
+    SetR(x.Rd(), sum);
 }
 
-// PLOP3 Pd0, Pd1, Ra.SIGN, Rb.SIGN, Rc.SIGN (0x21f): PLOP3 of the three sources' sign bits (a 0xf0, b 0xcc, c 0xaa),
-// lut0 at 72-79, lut1 at 16-23 (nvdisasm's "PLOP3.LUT P0, PT, R0.SIGN, R5.SIGN, R6.SIGN, 0x2, 0x0" of the recorded
-// add.sat.s32: 0x02 at 72, P0 at 81, PT at 84)
+// PLOP3 Pd0, Pd1, a, b, c, lut0 (72-79), lut1 (16-23) with sign bits among the sources (a 0xf0, b 0xcc, c 0xaa):
+// 0x21f takes the signs of A, B and C (nvdisasm's "PLOP3.LUT P0, PT, R0.SIGN, R5.SIGN, R6.SIGN, 0x2, 0x0" of the
+// recorded add.sat.s32: 0x02 at 72, P0 at 81, PT at 84); 0x21d a predicate (87-90), B's sign and a predicate (68-71);
+// 0x21e a predicate (87-90), B's and C's signs. B is a register, a constant or a uniform register by the form, C the
+// register at 64. UPLOP3 (0x29d-0x29f) the same on the uniform datapath (nvdisasm's text of each bit)
 void Visitor::PlopSign() {
-    const Srcs s{AluSrcs(false, false, false)};
+    const bool u{IsUniformDatapath(x.Opcode())};
+    const Srcs s{AluSrcs(u, false, false)};
     const auto sign = [&](const Src& src) { return ir.ILessThan(Get(src), ir.Imm32(0u), true); };
-    const IR::U1 a{sign(s.a)}, b{sign(s.b)}, c{sign(s.c)};
+    const u32 kind{x.Opcode() & 0xf};
+    const IR::U1 a{kind == 0xf ? sign(s.a) : PredAt(87, 90, u)};
+    const IR::U1 b{sign(s.b)};
+    const IR::U1 c{kind == 0xd ? PredAt(68, 71, u) : sign(s.c)};
     const IR::U1 r0{PredLut(ir, a, b, c, x.Bits(72, 8))}, r1{PredLut(ir, a, b, c, x.Bits(16, 8))};
-    SetP(x.Bits(81, 3), r0);
-    SetP(x.Bits(84, 3), r1);
+    SetP(x.Bits(81, 3), r0, u);
+    SetP(x.Bits(84, 3), r1, u);
 }
 
 // I2I.(U8|S8|U16|S16).S32.SAT Rd, b (0x238): the signed word clamped to the destination type's range, zero- or

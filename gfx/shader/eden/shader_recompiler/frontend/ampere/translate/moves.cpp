@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // (cradlekit) Ampere moves, special registers, constant loads, predicate instructions and warp operations: UMOV, R2UR,
-// CS2R, S2R / S2UR, LDC / ULDC, P2R / R2P, PLOP3 / UPLOP3, UP2UR, VOTE / VOTEU, SHFL, REDUX, MATCH, PIXLD, CSMTEST.
+// CS2R, S2R / S2UR, LDC / ULDC, P2R / R2P / UR2UP, PLOP3 / UPLOP3, UP2UR, VOTE / VOTEU, SHFL, REDUX, MATCH, PIXLD, CSMTEST.
 // Encodings: nxnative's Ryujinx InstEmitAmpereAlu.cs (AUMov, AR2ur, ACs2r, AS2r, AUldc, ALdc, ALdcBindless, AR2p,
 // AP2r, APlop3, AUp2ur, AVote, AShfl, AGuardCull, APixelCovered) and InstEmitAmpereTensor.cs (ARedux, AMatch; MIT),
 // Mesa NAK sm70_encode.rs (MIT). Semantics: Eden's Maxwell S2R (the special registers by the same numbers), LDC,
@@ -158,20 +158,29 @@ void Visitor::Moves() {
     case 0xabb:
         return Uldc();
     case 0x804:
-    case 0x204: {   // R2P PR, Ra, mask: P0-P6 from bits of one byte (76-77) of Ra, where the mask (imm or Rb) has them
-        const IR::U32 src{R(x.Ra())};
-        const IR::U32 mask{op == 0x804 ? ir.Imm32(x.Imm32()) : R(x.Rb())};
+    case 0x204:
+    case 0xa04:
+    case 0xc04:
+    case 0x884:
+    case 0xc84: {   // R2P PR, Ra, mask / UR2UP UPR, URa, mask: P0-P6 (UP0-UP6) from bits of one byte (76-77) of Ra, where
+                    // the mask (B: a register, an immediate, a constant or a uniform register) has them
+        const bool u{(op & 0x1ff) == 0x084};
+        const IR::U32 src{Reg(x.Bits(24, u ? 6 : 8), u)};
+        const IR::U32 mask{u ? (x.Form() == 4 ? ir.Imm32(x.Imm32()) : UR(x.Bits(32, 6)))
+                             : Get(One(false, false, false))};
         const u32 base{x.Bits(76, 2) * 8};
         for (u32 i = 0; i < 7; ++i) {
             const IR::U1 bit{ir.INotEqual(ir.BitFieldExtract(src, ir.Imm32(base + i), ir.Imm32(1u)), ir.Imm32(0u))};
             const IR::U1 masked{ir.INotEqual(ir.BitFieldExtract(mask, ir.Imm32(i), ir.Imm32(1u)), ir.Imm32(0u))};
-            SetP(i, IR::U1{ir.Select(masked, bit, P(i, false))});
+            SetP(i, IR::U1{ir.Select(masked, bit, P(i, false, u))}, u);
         }
         return;
     }
     case 0x803:
-    case 0x203: {   // P2R Rd, PR, Ra, mask: Ra with the predicates where the mask has them, in one byte (76-77)
-        const IR::U32 mask{ir.BitwiseAnd(op == 0x803 ? ir.Imm32(x.Imm32()) : R(x.Rb()), ir.Imm32(0x7fu))};
+    case 0x203:
+    case 0xa03:
+    case 0xc03: {   // P2R Rd, PR, Ra, mask: Ra with the predicates where the mask (B) has them, in one byte (76-77)
+        const IR::U32 mask{ir.BitwiseAnd(Get(One(false, false, false)), ir.Imm32(0x7fu))};
         IR::U32 preds{ir.Imm32(0u)};
         for (u32 i = 0; i < 7; ++i) {
             preds = ir.BitwiseOr(preds, IR::U32{ir.Select(P(i, false), ir.Imm32(1u << i), ir.Imm32(0u))});
@@ -191,17 +200,18 @@ void Visitor::Moves() {
         SetP(x.Bits(84, 3), r1, u);
         return;
     }
-    case 0x883: {   // UP2UR URd, URZ, mask: bit k of URd is UPk where bit k of the mask is set
-        if (x.Bits(24, 6) != URZ || (x.Imm32() & ~0xffu) != 0) {
-            Fail("UP2UR with a merge source or a mask past the predicates");
-        }
-        IR::U32 res{ir.Imm32(0u)};
+    case 0x883:
+    case 0xc83: {   // UP2UR URd, UPR, URa, mask: URa with UP0-UP7 (UPT the last) where the mask (an immediate or a uniform
+                    // register at 32) has them, in one byte (76-77), as P2R
+        const IR::U32 mask{ir.BitwiseAnd(op == 0x883 ? ir.Imm32(x.Imm32()) : UR(x.Bits(32, 6)), ir.Imm32(0xffu))};
+        IR::U32 preds{ir.Imm32(0u)};
         for (u32 k = 0; k < 8; ++k) {
-            if ((x.Imm32() >> k) & 1) {
-                res = ir.BitwiseOr(res, IR::U32{ir.Select(P(k, false, true), ir.Imm32(1u << k), ir.Imm32(0u))});
-            }
+            preds = ir.BitwiseOr(preds, IR::U32{ir.Select(P(k, false, true), ir.Imm32(1u << k), ir.Imm32(0u))});
         }
-        return SetUR(x.Bits(16, 6), res);
+        const IR::U32 shift{ir.Imm32(x.Bits(76, 2) * 8)};
+        const IR::U32 field{ir.ShiftLeftLogical(mask, shift)};
+        const IR::U32 kept{ir.BitwiseAnd(UR(x.Bits(24, 6)), ir.BitwiseNot(field))};
+        return SetUR(x.Bits(16, 6), ir.BitwiseOr(kept, ir.BitwiseAnd(ir.ShiftLeftLogical(preds, shift), field)));
     }
     case 0x80d: {
         // CSMTEST: a test of the console's shading state no API exposes (Kirby Air Riders' guard band cull; PRAGMATA

@@ -13,7 +13,8 @@ namespace Shader::Ampere {
 bool IsUniformDatapath(u32 opcode) noexcept {
     switch (opcode) {
     case 0x882: case 0xc82:   // UMOV
-    case 0x883:               // UP2UR
+    case 0x883: case 0xc83:   // UP2UR
+    case 0x884: case 0xc84:   // UR2UP
     case 0x9c3:               // S2UR
     case 0xab9: case 0xabb:   // ULDC
     case 0x89c:               // UPLOP3
@@ -34,6 +35,9 @@ bool IsUniformDatapath(u32 opcode) noexcept {
     case 0x096:   // UPRMT
     case 0x099:   // USHF
     case 0x09a:   // USGXT
+    case 0x09b:   // UBMSK
+    case 0x09d: case 0x09e: case 0x09f:   // UPLOP3 of signs
+    case 0x097:   // UIADD3.64
     case 0x0a4:   // UIMAD
     case 0x0a5:   // UIMAD.WIDE
     case 0x0bd:   // UFLO
@@ -58,6 +62,16 @@ bool IsPerThreadNop(const Instruction& insn) noexcept {
     case Op::BMOV_B:
     case 0x357:        // (a geometry stage's exit stub setup and its end: InstEmitAmpereMem.RegisterAmpereGeometry)
     case 0x957:
+    // (cradlekit) The other forms of the same: WARPSYNC of a register, constant or uniform register mask; BMOV.32 of a
+    // convergence barrier from and to a register, an immediate, a constant or a uniform register (the barrier state
+    // the structured control flow does not keep, as BMOV_R / BMOV_B); NANOSLEEP (a delay); CCTL / CCTLL / CCTLT
+    // (cache maintenance: a SPIR-V program's memory is coherent as its barriers order it); PMTRIG (a performance
+    // monitor trigger)
+    case 0x348: case 0xb48: case 0xd48:
+    case 0x355: case 0x356: case 0x956: case 0xb56: case 0xd56:
+    case 0x35d: case 0x95d: case 0xb5d: case 0xd5d:
+    case 0x98f: case 0xd8f: case 0x990: case 0x391: case 0xb91:
+    case 0x801:
         return true;
     default:
         return false;
@@ -312,7 +326,8 @@ void Visitor::Translate() {
         return Fswzadd();
     case 0x882: case 0xc82: case 0x883: case 0x805: case 0x919: case 0x9c3: case 0x3c2:
     case 0xab9: case 0xabb: case 0xb82: case 0x582:
-    case 0x804: case 0x204: case 0x803: case 0x203: case 0x81c: case 0x89c: case 0x80d:
+    case 0x804: case 0x204: case 0xa04: case 0xc04: case 0x884: case 0xc84:
+    case 0x803: case 0x203: case 0xa03: case 0xc03: case 0x81c: case 0x89c: case 0x80d: case 0xc83:
     case 0x806: case 0x886: case 0x389: case 0x589: case 0x989: case 0xf89:
     case 0x3c4: case 0x3a1: case 0x925:
         return Moves();
@@ -363,7 +378,9 @@ void Visitor::Translate() {
     case 0x029: case 0x028: case 0x02b: return DoubleArith();
     case 0x02a: return DoubleSetPred();
     case 0x102: return Fchk();
-    case 0x01f: return PlopSign();
+    case 0x01d: case 0x01e: case 0x01f:
+    case 0x09d: case 0x09e: case 0x09f: return PlopSign();
+    case 0x097: return Iadd3Wide();
     case 0x038: return I2I();
     case 0x03e: return F2FP();
     case 0x043: return F2IP();
@@ -390,8 +407,8 @@ void Visitor::Translate() {
     case 0x100: case 0x0bd: return Flo();
     case 0x101: case 0x0be: return Brev();
     case 0x01a: case 0x09a: return Sgxt();
-    case 0x01b: return Bmsk();
-    case 0x014: return Vabsdiff();
+    case 0x01b: case 0x09b: return Bmsk();
+    case 0x014: case 0x015: return Vabsdiff();
     case 0x124: return Attributes();   // OUT
     default:
         Unsupported();

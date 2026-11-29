@@ -141,13 +141,16 @@ struct Sph {
     X(vkCmdBindVertexBuffers)         \
     X(vkCmdBeginRendering)            \
     X(vkCmdEndRendering)              \
-    X(vkCmdDraw)
+    X(vkCmdDraw)                      \
+    X(vkCreateComputePipelines)       \
+    X(vkCmdDispatch)                  \
+    X(vkCmdDrawIndirect)
 
 struct Dev {
 #define T_MEMBER(n) PFN_##n n;
     T_DEV_FNS(T_MEMBER)
 #undef T_MEMBER
-    bool geometry = false, tessellation = false, barycentric = false;
+    bool geometry = false, tessellation = false, barycentric = false, vertex_stores = false, output_layer = false;
     CgShaderHost host{};
 };
 
@@ -218,6 +221,8 @@ bool open_device(Gh *g, uint32_t i, Dev *d) {
     g->vk.vkAllocateCommandBuffers(g->dev, &ai, &g->cmd);
     d->geometry = f2.features.geometryShader, d->tessellation = f2.features.tessellationShader;
     d->barycentric = bary_ext && bary.fragmentShaderBarycentric;
+    d->vertex_stores = f2.features.vertexPipelineStoresAndAtomics;
+    d->output_layer = f12.shaderOutputLayer;
     CgShaderHost &h = d->host;
     h.spirv_version = 0x00010600;
     h.storage_alignment = (uint32_t)g->props.limits.minStorageBufferOffsetAlignment;
@@ -236,6 +241,8 @@ struct Translated {
     std::vector<CgShaderResource> res;
     uint32_t push = 0;
     std::string why;
+    // geometry emulation (CgShaderReflection.emulation_*)
+    uint32_t region = 0, list = 0, input_vertices = 0, invocations = 0, workgroup = 0;
 };
 
 Translated translate(const Stage &s, const CgShaderStageInfo &info, const char *name) {
@@ -254,6 +261,9 @@ Translated translate(const Stage &s, const CgShaderStageInfo &info, const char *
     const CgShaderReflection *rf = cg_shader_reflection(r);
     t.res.assign(rf->resources, rf->resources + rf->resource_count);
     t.push = rf->push_constant_bytes;
+    t.region = rf->emulation_region_vertices, t.list = rf->emulation_topology;
+    t.input_vertices = rf->emulation_input_vertices, t.invocations = rf->geometry_invocations;
+    t.workgroup = rf->emulation_workgroup;
     if (const char *dir = getenv("CG_TEST_SPV_DIR")) {
         std::string p = std::string(dir) + "/" + name + ".spv";
         if (FILE *f = fopen(p.c_str(), "wb")) fwrite(spv, 4, words, f), fclose(f);
@@ -270,12 +280,75 @@ struct Draw {
     std::vector<float> vertices;   // three vec4 locations a vertex: position, generic 1, generic 2
     uint32_t vertex_count = 3;
     bool depth = false;
+    uint8_t gs_input = CG_SHADER_POINTS;   // the geometry stage's input topology (a list: the draw's topology)
+    uint32_t gs_previous_generics = 0;     // CgShaderStageInfo.previous_generics of the geometry stage
+    uint32_t layers = 1;                   // the colour target's layers (Image.color: one after the other)
 };
 
 struct Image {
     std::vector<uint32_t> color;   // W * H * 4
     std::vector<float> depth;      // W * H
 };
+
+// The colour target: RGBA32_UINT, W x H, `layers` layers
+struct Target {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    uint32_t layers = 1;
+};
+
+bool target_create(Gh *g, Target *t, uint32_t layers) {
+    t->layers = layers;
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D, ci.format = VK_FORMAT_R32G32B32A32_UINT, ci.extent = {W, H, 1};
+    ci.mipLevels = 1, ci.arrayLayers = layers, ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (g->vk.vkCreateImage(g->dev, &ci, NULL, &t->image) != VK_SUCCESS) return false;
+    VkMemoryRequirements req;
+    g->vk.vkGetImageMemoryRequirements(g->dev, t->image, &req);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size,
+                               gh_memtype(g, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+    if (g->vk.vkAllocateMemory(g->dev, &ai, NULL, &t->memory) != VK_SUCCESS) return false;
+    g->vk.vkBindImageMemory(g->dev, t->image, t->memory, 0);
+    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = t->image, vi.viewType = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = ci.format, vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
+    return g->vk.vkCreateImageView(g->dev, &vi, NULL, &t->view) == VK_SUCCESS;
+}
+
+void target_free(Gh *g, Target *t) {
+    if (t->view) g->vk.vkDestroyImageView(g->dev, t->view, NULL);
+    if (t->image) g->vk.vkDestroyImage(g->dev, t->image, NULL);
+    if (t->memory) g->vk.vkFreeMemory(g->dev, t->memory, NULL);
+}
+
+void target_barrier(Gh *g, VkCommandBuffer cmd, const Target &t, VkImageLayout from, VkImageLayout to) {
+    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    b.oldLayout = from, b.newLayout = to;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = t.image, b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, t.layers};
+    g->vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0,
+                               NULL, 1, &b);
+}
+
+// Every layer, from GENERAL, into out (W * H * 4 words a layer)
+bool target_download(Gh *g, const Target &t, std::vector<uint32_t> &out) {
+    GhBuffer s;
+    const VkDeviceSize bytes = (VkDeviceSize)W * H * 16 * t.layers;
+    if (!gh_buffer(g, &s, bytes, 0)) return false;
+    VkCommandBuffer cmd = gh_begin(g);
+    target_barrier(g, cmd, t, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy c = {};
+    c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, t.layers};
+    c.imageExtent = {W, H, 1};
+    g->vk.vkCmdCopyImageToBuffer(cmd, t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.buffer, 1, &c);
+    const bool ok = gh_submit(g);
+    if (ok) out.assign((const uint32_t *)s.map, (const uint32_t *)s.map + bytes / 4);
+    gh_buffer_free(g, &s);
+    return ok;
+}
 
 CgShaderStage stage_of(VkShaderStageFlagBits s) {
     switch (s) {
@@ -293,7 +366,7 @@ std::string run(Gh *g, Dev *d, const Draw &dr, const char *name, Image &img) {
     for (const auto &[flag, st] : dr.stages) {
         CgShaderStageInfo info{};
         if (flag == VK_SHADER_STAGE_FRAGMENT_BIT) info = dr.fs_info;
-        if (flag == VK_SHADER_STAGE_GEOMETRY_BIT) info.input_topology = CG_SHADER_POINTS;
+        if (flag == VK_SHADER_STAGE_GEOMETRY_BIT) info.input_topology = dr.gs_input, info.previous_generics = dr.gs_previous_generics;
         if (flag == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
             info.tess_primitive = CG_SHADER_TESS_TRIANGLES, info.tess_spacing = CG_SHADER_SPACING_EQUAL;
         const std::string n = std::string(name) + "_" + std::to_string((int)stage_of(flag));
@@ -318,8 +391,8 @@ std::string run(Gh *g, Dev *d, const Draw &dr, const char *name, Image &img) {
         return "buffers";
     memset(ubo.map, 0, 65536);
     memcpy(vbo.map, dr.vertices.data(), dr.vertices.size() * 4);
-    GhImage color;
-    if (!gh_image(g, &color, VK_FORMAT_R32G32B32A32_UINT, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return "colour target";
+    Target color;
+    if (!target_create(g, &color, dr.layers)) return "colour target";
     // the depth target (D32_SFLOAT, cleared to 1)
     VkImage dimg = VK_NULL_HANDLE;
     VkImageView dview = VK_NULL_HANDLE;
@@ -412,7 +485,7 @@ std::string run(Gh *g, Dev *d, const Draw &dr, const char *name, Image &img) {
     }
     if (why.empty()) {
         VkCommandBuffer cmd = gh_begin(g);
-        gh_barrier(g, cmd, color.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        target_barrier(g, cmd, color, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         if (dr.depth) {
             VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
             b.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
@@ -430,7 +503,7 @@ std::string run(Gh *g, Dev *d, const Draw &dr, const char *name, Image &img) {
         da.imageView = dview, da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
         da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         da.clearValue.depthStencil.depth = 1.0f;
-        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, sc, 1, 0, 1, &ca, dr.depth ? &da : NULL, NULL};
+        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, sc, dr.layers, 0, 1, &ca, dr.depth ? &da : NULL, NULL};
         d->vkCmdBeginRendering(cmd, &ri);
         d->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         if (set) d->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &set, 0, NULL);
@@ -442,12 +515,11 @@ std::string run(Gh *g, Dev *d, const Draw &dr, const char *name, Image &img) {
         d->vkCmdBindVertexBuffers(cmd, 0, 1, &vbo.buffer, &off);
         d->vkCmdDraw(cmd, dr.vertex_count, 1, 0, 0);
         d->vkCmdEndRendering(cmd);
-        gh_barrier(g, cmd, color.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+        target_barrier(g, cmd, color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
         if (!gh_submit(g)) why = "device lost";
     }
     if (why.empty()) {
-        img.color.assign(W * H * 4, 0);
-        if (!gh_download(g, &color, VK_IMAGE_LAYOUT_GENERAL, img.color.data(), 16)) why = "readback";
+        if (!target_download(g, color, img.color)) why = "readback";
     }
     if (why.empty() && dr.depth) {
         GhBuffer s;
@@ -476,9 +548,243 @@ std::string run(Gh *g, Dev *d, const Draw &dr, const char *name, Image &img) {
     if (dview) g->vk.vkDestroyImageView(g->dev, dview, NULL);
     if (dimg) g->vk.vkDestroyImage(g->dev, dimg, NULL);
     if (dmem) g->vk.vkFreeMemory(g->dev, dmem, NULL);
-    gh_image_free(g, &color);
+    target_free(g, &color);
     gh_buffer_free(g, &ubo);
     gh_buffer_free(g, &vbo);
+    return why;
+}
+
+// ---- a draw through the geometry emulation (gfx/shader/README.md, "Geometry emulation"): the vertex stage stores
+// its outputs (B0) in a pass of its own with the rasteriser off, the geometry stage's compute program writes the list
+// (B2) and the draw's arguments (B3) for the primitives B1 lists, the draw stage and the pixel stage draw it indirectly
+
+// One pipeline's descriptor set: uniform buffers zeros, the emulation's storage buffers (bank 254) by their offset
+struct Bound {
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    uint32_t push = 0;
+    VkShaderStageFlags stages = 0;
+};
+
+std::string bind(Gh *g, Dev *d, const std::vector<const Translated *> &ts, VkShaderStageFlags stages, VkBuffer ubo,
+                 const GhBuffer *emu, VkDescriptorPool pool, Bound &b) {
+    std::vector<VkDescriptorSetLayoutBinding> lb;
+    std::vector<VkDescriptorBufferInfo> infos;
+    std::vector<VkDescriptorType> types;
+    infos.reserve(64);
+    b.stages = stages;
+    for (const Translated *t : ts) {
+        b.push = t->push > b.push ? t->push : b.push;
+        for (const CgShaderResource &r : t->res) {
+            VkDescriptorType type;
+            VkDescriptorBufferInfo bi;
+            if (r.kind == CG_SHADER_RES_UNIFORM) type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, bi = {ubo, 0, 65536};
+            else if (r.kind == CG_SHADER_RES_STORAGE && r.bank == 254 && r.offset / 16 < 4)
+                type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bi = {emu[r.offset / 16].buffer, 0, VK_WHOLE_SIZE};
+            else return "a resource other than a uniform buffer or the emulation's";
+            bool have = false;
+            for (size_t k = 0; k < lb.size(); k++)
+                if (lb[k].binding == r.binding) {
+                    if (types[k] != type || infos[k].buffer != bi.buffer) return "two stages' resources at one binding";
+                    have = true;
+                }
+            if (!have) lb.push_back({r.binding, type, 1, stages, NULL}), infos.push_back(bi), types.push_back(type);
+        }
+    }
+    VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, (uint32_t)lb.size(),
+                                          lb.data()};
+    d->vkCreateDescriptorSetLayout(g->dev, &li, NULL, &b.dsl);
+    VkPushConstantRange pcr = {stages, 0, b.push};
+    VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &b.dsl, b.push ? 1u : 0u, &pcr};
+    d->vkCreatePipelineLayout(g->dev, &pli, NULL, &b.pl);
+    VkDescriptorSetAllocateInfo dai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, pool, 1, &b.dsl};
+    if (d->vkAllocateDescriptorSets(g->dev, &dai, &b.set) != VK_SUCCESS) return "descriptor set";
+    for (size_t k = 0; k < lb.size(); k++) {
+        VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, b.set, lb[k].binding, 0, 1, types[k], NULL,
+                                   &infos[k], NULL};
+        d->vkUpdateDescriptorSets(g->dev, 1, &wr, 0, NULL);
+    }
+    return "";
+}
+
+VkShaderModule module_of(Gh *g, Dev *d, const Translated &t) {
+    VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, t.spv.size() * 4, t.spv.data()};
+    VkShaderModule m = VK_NULL_HANDLE;
+    d->vkCreateShaderModule(g->dev, &mi, NULL, &m);
+    return m;
+}
+
+// A graphics pipeline of the given stages: the harness's vertex buffer layout when vertex_input, else none
+VkPipeline graphics(Gh *g, Dev *d, const std::vector<std::pair<VkShaderStageFlagBits, VkShaderModule>> &stages,
+                    bool vertex_input, VkPrimitiveTopology topology, bool discard, VkPipelineLayout pl) {
+    std::vector<VkPipelineShaderStageCreateInfo> psci;
+    for (auto [flag, m] : stages) {
+        VkPipelineShaderStageCreateInfo s = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        s.stage = flag, s.module = m, s.pName = "main";
+        psci.push_back(s);
+    }
+    VkVertexInputBindingDescription vb = {0, 48, VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription va[3];
+    for (uint32_t k = 0; k < 3; k++) va[k] = {k, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16 * k};
+    VkPipelineVertexInputStateCreateInfo vis = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, NULL, 0,
+                                                vertex_input ? 1u : 0u, &vb, vertex_input ? 3u : 0u, va};
+    VkPipelineInputAssemblyStateCreateInfo ias = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0,
+                                                  topology, VK_FALSE};
+    VkViewport vp = {0, 0, (float)W, (float)H, 0, 1};
+    VkRect2D sc = {{0, 0}, {W, H}};
+    VkPipelineViewportStateCreateInfo vps = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, &vp, 1, &sc};
+    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL, rs.cullMode = VK_CULL_MODE_NONE, rs.lineWidth = 1;
+    rs.rasterizerDiscardEnable = discard;
+    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendAttachmentState cba = {};
+    cba.colorWriteMask = 0xf;
+    VkPipelineColorBlendStateCreateInfo cbs = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cbs.attachmentCount = 1, cbs.pAttachments = &cba;
+    const VkFormat cf = VK_FORMAT_R32G32B32A32_UINT;
+    VkPipelineRenderingCreateInfo pri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, NULL, 0, 1, &cf,
+                                         VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
+    VkGraphicsPipelineCreateInfo gpi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &pri};
+    gpi.stageCount = (uint32_t)psci.size(), gpi.pStages = psci.data();
+    gpi.pVertexInputState = &vis, gpi.pInputAssemblyState = &ias;
+    gpi.pViewportState = &vps, gpi.pRasterizationState = &rs, gpi.pMultisampleState = &ms;
+    gpi.pDepthStencilState = &ds, gpi.pColorBlendState = &cbs, gpi.layout = pl;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (d->vkCreateGraphicsPipelines(g->dev, VK_NULL_HANDLE, 1, &gpi, NULL, &pipe) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return pipe;
+}
+
+void memory_barrier(Gh *g, VkCommandBuffer cmd, VkPipelineStageFlags from, VkPipelineStageFlags to, VkAccessFlags dst) {
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, dst};
+    g->vk.vkCmdPipelineBarrier(cmd, from, to, 0, 1, &mb, 0, NULL, 0, NULL);
+}
+
+// dr.stages: vertex, geometry, fragment
+std::string run_emulated(Gh *g, Dev *d, const Draw &dr, const char *name, Image &img) {
+    if (dr.stages.size() != 3 || dr.stages[1].first != VK_SHADER_STAGE_GEOMETRY_BIT) return "not a vertex-geometry-pixel draw";
+    if (!d->vertex_stores) return "not run: no vertexPipelineStoresAndAtomics";
+    if (dr.layers > 1 && !d->output_layer) return "not run: no shaderOutputLayer";
+    const std::string n = name;
+    CgShaderStageInfo vi{}, ci{}, di{};
+    vi.geometry_emulation = 1;
+    ci.geometry_emulation = 1, ci.input_topology = dr.gs_input, ci.previous_generics = dr.gs_previous_generics;
+    di.geometry_emulation = 2, di.input_topology = dr.gs_input, di.previous_generics = dr.gs_previous_generics;
+    const Translated vs = translate(dr.stages[0].second, vi, (n + "_vs_store").c_str());
+    const Translated cs = translate(dr.stages[1].second, ci, (n + "_gs_compute").c_str());
+    const Translated ds = translate(dr.stages[1].second, di, (n + "_gs_draw").c_str());
+    const Translated fs = translate(dr.stages[2].second, dr.fs_info, (n + "_fs").c_str());
+    for (const Translated *t : {&vs, &cs, &ds, &fs})
+        if (!t->why.empty()) return "translation: " + t->why;
+    const uint32_t v = cs.input_vertices, inv = cs.invocations ? cs.invocations : 1;
+    const uint32_t prims = dr.vertex_count / v, groups = (prims + cs.workgroup - 1) / cs.workgroup;
+    const VkPrimitiveTopology draw_topology = ds.list == 0   ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+                                              : ds.list == 1 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+                                                             : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    GhBuffer ubo, vbo, emu[4];
+    const VkBufferUsageFlags st = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (!gh_buffer(g, &ubo, 65536, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
+        !gh_buffer(g, &vbo, dr.vertices.size() * 4 + 16, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
+        !gh_buffer(g, &emu[0], (VkDeviceSize)dr.vertex_count * 1024, st) ||
+        !gh_buffer(g, &emu[1], (VkDeviceSize)groups * cs.workgroup * v * 4, st) ||
+        !gh_buffer(g, &emu[2], ((VkDeviceSize)groups * cs.workgroup * inv * cs.region + 3) * 1024, st) ||
+        !gh_buffer(g, &emu[3], 32, st | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT))
+        return "buffers";
+    memset(ubo.map, 0, 65536);
+    memcpy(vbo.map, dr.vertices.data(), dr.vertices.size() * 4);
+    memset(emu[0].map, 0, emu[0].size), memset(emu[2].map, 0xcd, emu[2].size), memset(emu[3].map, 0, 32);
+    // B1: a list's primitives, each its vertices' slots (gl_VertexIndex), the last workgroup's spare lanes slot 0
+    uint32_t *list = (uint32_t *)emu[1].map;
+    memset(list, 0, emu[1].size);
+    for (uint32_t k = 0; k < prims * v; k++) list[k] = k;
+    ((uint32_t *)emu[3].map)[4] = prims;
+    Target color;
+    if (!target_create(g, &color, dr.layers)) return "colour target";
+    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32}};
+    VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 3, 2, ps};
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    d->vkCreateDescriptorPool(g->dev, &dpi, NULL, &pool);
+    Bound bs, bc, bd;
+    std::string why = bind(g, d, {&vs}, VK_SHADER_STAGE_VERTEX_BIT, ubo.buffer, emu, pool, bs);
+    if (why.empty()) why = bind(g, d, {&cs}, VK_SHADER_STAGE_COMPUTE_BIT, ubo.buffer, emu, pool, bc);
+    if (why.empty()) why = bind(g, d, {&ds, &fs}, VK_SHADER_STAGE_ALL_GRAPHICS, ubo.buffer, emu, pool, bd);
+    const VkShaderModule mv = module_of(g, d, vs), mc = module_of(g, d, cs), md = module_of(g, d, ds), mf = module_of(g, d, fs);
+    VkPipeline ps_store = VK_NULL_HANDLE, ps_draw = VK_NULL_HANDLE, ps_compute = VK_NULL_HANDLE;
+    if (why.empty()) {
+        ps_store = graphics(g, d, {{VK_SHADER_STAGE_VERTEX_BIT, mv}}, true, VK_PRIMITIVE_TOPOLOGY_POINT_LIST, true, bs.pl);
+        ps_draw = graphics(g, d, {{VK_SHADER_STAGE_VERTEX_BIT, md}, {VK_SHADER_STAGE_FRAGMENT_BIT, mf}}, false, draw_topology,
+                           false, bd.pl);
+        VkComputePipelineCreateInfo cpi = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, mc, "main"};
+        cpi.layout = bc.pl;
+        d->vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &cpi, NULL, &ps_compute);
+        if (!ps_store || !ps_draw || !ps_compute) why = "pipeline creation";
+    }
+    if (why.empty()) {
+        VkCommandBuffer cmd = gh_begin(g);
+        target_barrier(g, cmd, color, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        ca.imageView = color.view, ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        for (int k = 0; k < 4; k++) ca.clearValue.color.uint32[k] = CLEAR;
+        const VkRect2D sc = {{0, 0}, {W, H}};
+        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, sc, dr.layers, 0, 1, &ca, NULL, NULL};
+        const auto push = [&](const Bound &b) {
+            if (!b.push) return;
+            std::vector<uint8_t> zeros(b.push, 0);
+            d->vkCmdPushConstants(cmd, b.pl, b.stages, 0, b.push, zeros.data());
+        };
+        // the vertex stage's outputs to B0
+        d->vkCmdBeginRendering(cmd, &ri);
+        d->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ps_store);
+        d->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, bs.pl, 0, 1, &bs.set, 0, NULL);
+        push(bs);
+        VkDeviceSize off = 0;
+        d->vkCmdBindVertexBuffers(cmd, 0, 1, &vbo.buffer, &off);
+        d->vkCmdDraw(cmd, dr.vertex_count, 1, 0, 0);
+        d->vkCmdEndRendering(cmd);
+        memory_barrier(g, cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_SHADER_READ_BIT);
+        // the geometry stage: B2 and B3
+        d->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ps_compute);
+        d->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bc.pl, 0, 1, &bc.set, 0, NULL);
+        push(bc);
+        d->vkCmdDispatch(cmd, groups, inv, 1);
+        memory_barrier(g, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                       VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
+        // the draw
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        d->vkCmdBeginRendering(cmd, &ri);
+        d->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ps_draw);
+        d->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, bd.pl, 0, 1, &bd.set, 0, NULL);
+        push(bd);
+        d->vkCmdDrawIndirect(cmd, emu[3].buffer, 0, 1, 16);
+        d->vkCmdEndRendering(cmd);
+        target_barrier(g, cmd, color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+        if (!gh_submit(g)) why = "device lost";
+    }
+    if (why.empty()) {
+        const uint32_t *args = (const uint32_t *)emu[3].map;
+        if (args[0] != prims * inv * cs.region || args[1] != 1) why = "the draw's arguments";
+    }
+    if (why.empty()) {
+        if (!target_download(g, color, img.color)) why = "readback";
+    }
+    for (VkPipeline p : {ps_store, ps_draw, ps_compute})
+        if (p) d->vkDestroyPipeline(g->dev, p, NULL);
+    for (Bound *b : {&bs, &bc, &bd}) {
+        if (b->pl) d->vkDestroyPipelineLayout(g->dev, b->pl, NULL);
+        if (b->dsl) d->vkDestroyDescriptorSetLayout(g->dev, b->dsl, NULL);
+    }
+    d->vkDestroyDescriptorPool(g->dev, pool, NULL);
+    for (VkShaderModule m : {mv, mc, md, mf}) d->vkDestroyShaderModule(g->dev, m, NULL);
+    target_free(g, &color);
+    gh_buffer_free(g, &ubo);
+    gh_buffer_free(g, &vbo);
+    for (GhBuffer &b : emu) gh_buffer_free(g, &b);
     return why;
 }
 
@@ -562,6 +868,36 @@ void check(Result &r, const Image &img, Model m) {
                 }
             }
         }
+}
+
+// check() with the y axis the model's either way, whichever matches better (a model of a y-dependent shape)
+void check_flip(Result &r, const Image &img, Model m) {
+    Result a = r, b = r;
+    const auto one = [&](Result &res, int flip) {
+        for (uint32_t y = 0; y < H; y++)
+            for (uint32_t x = 0; x < W; x++) {
+                uint32_t want[4];
+                float tol = -1;
+                m(x, y, flip, want, &tol);
+                for (int k = 0; k < 4; k++) res.total++, res.bad += img.color[(y * W + x) * 4 + k] != want[k];
+            }
+    };
+    one(a, 1), one(b, -1);
+    r = a.bad <= b.bad ? a : b;
+    if (r.bad) printf("    %s: %u of %u words differ from the model\n", r.name.c_str(), r.bad, r.total);
+}
+
+// check_flip of layer 0 by m and, where the target has a second, of layer 1 by m1
+void check_layers(Result &r, const Image &img, Model m, Model m1) {
+    Image one;
+    one.color.assign(img.color.begin(), img.color.begin() + W * H * 4);
+    check_flip(r, one, m);
+    if (!m1) return;
+    Result r1 = r;
+    r1.bad = r1.total = 0;
+    one.color.assign(img.color.begin() + W * H * 4, img.color.begin() + W * H * 8);
+    check_flip(r1, one, m1);
+    r.bad += r1.bad, r.total += r1.total;
 }
 
 // the pixel centre's NDC, the y axis by flip
@@ -789,50 +1125,195 @@ int main() {
             }
             results.push_back(r);
         }
-        // The geometry stage: a point at the origin expanded into a quad over the left half (OUT.EMIT x 4, OUT.CUT),
-        // generic 0 its invocation id (S2R SR 17: 0) and the input point's x (ALD a[0x70] of vertex 0: 0); the pixel
-        // stage writes generic 0 (flat) and 9, 9
-        {
-            Result r;
-            r.name = "geometry_emit";
-            if (!d.geometry) r.status = "not run: no geometry stages";
+        // The geometry stages, each drawn natively where the device has geometry stages and through the emulation
+        // (forced, on any device): both against the model, and the emulation's image against the native one
+        auto geometry = [&](const char *name, Draw dr, Model model, Model model1 = nullptr) {
+            Image native, emul;
+            Result rn, re, rc;
+            rn.name = name, re.name = std::string(name) + "_emul", rc.name = std::string(name) + "_emul=native";
+            if (!d.geometry) rn.status = "not run: no geometry stages";
             else {
-                Sph gs(CG_SHADER_GEOMETRY);
-                gs.vtg_pos_in(), gs.vtg_out(0), gs.vtg_pos_out();
-                gs.word(3, 7u << 24);   // (output topology: triangle strip)
-                gs.word(4, 4u);         // (output vertices at most)
-                std::vector<Insn> code = {s2r(12, 17), ald(13, 0x70, 1, RZ), mov_imm(14, 0), mov_imm(15, bits(1.0f))};
-                const float q[4][2] = {{-1, -1}, {0, -1}, {-1, 1}, {0, 1}};
-                for (auto &p : q) {
-                    code.push_back(mov_imm(0, bits(p[0]))), code.push_back(mov_imm(1, bits(p[1])));
-                    code.push_back(mov_imm(2, 0)), code.push_back(mov_imm(3, bits(1.0f)));
-                    code.push_back(ast(0x70, 0, 4)), code.push_back(ast(0x80, 12, 4));
-                    code.push_back(out(RZ, 1));   // OUT.EMIT
-                }
-                code.push_back(out(RZ, 2));   // OUT.CUT
-                Sph ps = ps_with({{0, 1}});
-                Draw dr;
-                dr.stages = {{VK_SHADER_STAGE_VERTEX_BIT, vs},
-                             {VK_SHADER_STAGE_GEOMETRY_BIT, make_stage(CG_SHADER_GEOMETRY, gs.b, code)},
-                             {VK_SHADER_STAGE_FRAGMENT_BIT,
-                              make_stage(CG_SHADER_FRAGMENT, ps.b,
-                                         {ipa(0, 0x80, 0, 1), ipa(1, 0x84, 0, 1), mov_imm(2, 9), mov_imm(3, 9)})}};
-                dr.fs_info.color_types[0] = CG_SHADER_TYPE_UINT;
-                dr.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
-                dr.vertices = {0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
-                dr.vertex_count = 1;
-                Image img;
-                r.status = run(&g, &d, dr, r.name.c_str(), img);
-                if (r.status.empty()) {
-                    check(r, img, [](uint32_t x, uint32_t, int, uint32_t w[4], float *) {
-                        const bool in = ndc_x(x) < 0;
-                        w[0] = in ? 0 : CLEAR, w[1] = in ? 0 : CLEAR, w[2] = in ? 9 : CLEAR, w[3] = in ? 9 : CLEAR;
-                        return true;
-                    });
-                    r.status = "run";
-                }
+                rn.status = run(&g, &d, dr, name, native);
+                if (rn.status.empty()) check_layers(rn, native, model, model1), rn.status = "run";
             }
-            results.push_back(r);
+            re.status = run_emulated(&g, &d, dr, re.name.c_str(), emul);
+            if (re.status.empty()) check_layers(re, emul, model, model1), re.status = "run";
+            if (rn.status == "run" && re.status == "run") {
+                rc.status = "run";
+                for (size_t k = 0; k < native.color.size(); k++) {
+                    rc.total++;
+                    if (native.color[k] != emul.color[k]) {
+                        if (rc.bad < 3)
+                            printf("    %s word %zu: %08x, native %08x\n", rc.name.c_str(), k, emul.color[k], native.color[k]);
+                        rc.bad++;
+                    }
+                }
+            } else rc.status = "not run: one of the two not run";
+            results.push_back(rn), results.push_back(re), results.push_back(rc);
+        };
+        auto gs_draw = [&](const Sph &gs, const std::vector<Insn> &code) {
+            Sph ps = ps_with({{0, 1}});
+            Draw dr;
+            dr.stages = {{VK_SHADER_STAGE_VERTEX_BIT, vs},
+                         {VK_SHADER_STAGE_GEOMETRY_BIT, make_stage(CG_SHADER_GEOMETRY, gs.b, code)},
+                         {VK_SHADER_STAGE_FRAGMENT_BIT,
+                          make_stage(CG_SHADER_FRAGMENT, ps.b,
+                                     {ipa(0, 0x80, 0, 1), ipa(1, 0x84, 0, 1), ipa(2, 0x88, 0, 1), ipa(3, 0x8c, 0, 1)})}};
+            dr.fs_info.color_types[0] = CG_SHADER_TYPE_UINT;
+            return dr;
+        };
+        // A vertex: the position (x, y, 0, 1) and generic 0 from R24-R27
+        auto emit = [](std::vector<Insn> &code, float x, float y) {
+            code.push_back(mov_imm(20, bits(x))), code.push_back(mov_imm(21, bits(y)));
+            code.push_back(mov_imm(22, 0)), code.push_back(mov_imm(23, bits(1.0f)));
+            code.push_back(ast(0x70, 20, 4)), code.push_back(ast(0x80, 24, 4));
+            code.push_back(out(RZ, 1));   // OUT.EMIT
+        };
+        // A point at the origin expanded into a quad over the left half (four OUT.EMIT, OUT.CUT); generic 0 the
+        // invocation id (S2R SR 17: 0), the input point's x (ALD a[0x70] of vertex 0: 0), 9, 9
+        {
+            Sph gs(CG_SHADER_GEOMETRY);
+            gs.vtg_pos_in(), gs.vtg_out(0), gs.vtg_pos_out();
+            gs.word(3, 7u << 24);   // (output topology: triangle strip)
+            gs.word(4, 4u);         // (output vertices at most)
+            std::vector<Insn> code = {s2r(24, 17), ald(25, 0x70, 1, RZ), mov_imm(26, 9), mov_imm(27, 9)};
+            const float q[4][2] = {{-1, -1}, {0, -1}, {-1, 1}, {0, 1}};
+            for (auto &p : q) emit(code, p[0], p[1]);
+            code.push_back(out(RZ, 2));   // OUT.CUT
+            Draw dr = gs_draw(gs, code);
+            dr.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST, dr.gs_input = CG_SHADER_POINTS;
+            dr.vertices = {0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+            dr.vertex_count = 1;
+            geometry("geometry_emit", dr, [](uint32_t x, uint32_t, int, uint32_t w[4], float *) {
+                const bool in = ndc_x(x) < 0;
+                w[0] = in ? 0 : CLEAR, w[1] = in ? 0 : CLEAR, w[2] = in ? 9 : CLEAR, w[3] = in ? 9 : CLEAR;
+                return true;
+            });
+        }
+        // A triangle in, two strips of four vertices out (the left and the right half; OUT.CUT after each) and a strip
+        // of one (no primitive). Generic 0: the vertex's number k (0-3, 4-7; flat: the provoking vertex's, the first of
+        // each triangle in Vulkan's strip order), the invocation id, input vertex 2's x (-1), 9
+        {
+            Sph gs(CG_SHADER_GEOMETRY);
+            gs.vtg_pos_in(), gs.vtg_out(0), gs.vtg_pos_out();
+            gs.word(3, 7u << 24), gs.word(4, 9u);
+            std::vector<Insn> code = {s2r(25, 17), mov_imm(16, 2), ald(26, 0x70, 1, 16), mov_imm(27, 9)};
+            const float q[4][2] = {{-1, -1}, {0, -1}, {-1, 1}, {0, 1}};
+            uint32_t k = 0;
+            for (float dx : {0.0f, 1.0f}) {
+                for (auto &p : q) code.push_back(mov_imm(24, k++)), emit(code, p[0] + dx, p[1]);
+                code.push_back(out(RZ, 2));
+            }
+            code.push_back(mov_imm(24, k)), emit(code, 0, 0), code.push_back(out(RZ, 2));
+            Draw dr = gs_draw(gs, code);
+            dr.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, dr.gs_input = CG_SHADER_TRIANGLES;
+            dr.vertices = big_triangle();
+            geometry("geometry_strips", dr, [](uint32_t x, uint32_t y, int flip, uint32_t w[4], float *) {
+                const float nx = ndc_x(x), ny = ndc_y(y, flip);
+                const float lx = nx < 0 ? nx : nx - 1;   // (the quad's own x: -1..0)
+                w[0] = (nx < 0 ? 0 : 4) + (2 * lx + ny + 1 < 0 ? 0 : 1), w[1] = 0, w[2] = bits(-1.0f), w[3] = 9;
+                return true;
+            });
+        }
+        // Two invocations (the header's threads per input primitive) of a line: invocation i reads input vertex i's
+        // x (ALD a[0x70] at R24 = the invocation id: -1, 0) and draws the quad from it one unit right; generic 0 the
+        // invocation id, 5, 6, 7
+        {
+            Sph gs(CG_SHADER_GEOMETRY);
+            gs.vtg_pos_in(), gs.vtg_out(0), gs.vtg_pos_out();
+            gs.word(2, 2u << 24), gs.word(3, 7u << 24), gs.word(4, 4u);
+            std::vector<Insn> code = {s2r(24, 17), mov_imm(25, 5), mov_imm(26, 6), mov_imm(27, 7),
+                                      ald(0, 0x70, 1, 24), mov_imm(5, bits(1.0f)), fadd(1, 0, 5)};
+            const uint64_t xs[4] = {0, 1, 0, 1};
+            const float ys[4] = {-1, -1, 1, 1};
+            for (int v = 0; v < 4; v++) {
+                code.push_back(fadd(20, xs[v], RZ)), code.push_back(mov_imm(21, bits(ys[v])));
+                code.push_back(mov_imm(22, 0)), code.push_back(mov_imm(23, bits(1.0f)));
+                code.push_back(ast(0x70, 20, 4)), code.push_back(ast(0x80, 24, 4)), code.push_back(out(RZ, 1));
+            }
+            Draw dr = gs_draw(gs, code);
+            dr.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST, dr.gs_input = CG_SHADER_LINES;
+            dr.vertices = {-1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+            dr.vertex_count = 2;
+            geometry("geometry_invocations", dr, [](uint32_t x, uint32_t, int, uint32_t w[4], float *) {
+                w[0] = ndc_x(x) < 0 ? 0 : 1, w[1] = 5, w[2] = 6, w[3] = 7;
+                return true;
+            });
+        }
+        // Two points in (x -1 and 0), each expanded into the quad from its x one unit right; generic 0 the primitive
+        // id (ALD a[0x60]: 0, 1), the point's x, 3, 4
+        {
+            Sph gs(CG_SHADER_GEOMETRY);
+            gs.vtg_pos_in(), gs.vtg_out(0), gs.vtg_pos_out();
+            gs.b[0x17] |= 1;   // (imap_systemb: the primitive id read)
+            gs.word(3, 7u << 24), gs.word(4, 4u);
+            std::vector<Insn> code = {ald(24, 0x60, 1, RZ), ald(0, 0x70, 1, RZ), mov_imm(26, 3), mov_imm(27, 4),
+                                      fadd(25, 0, RZ), mov_imm(5, bits(1.0f)), fadd(1, 0, 5)};
+            const uint64_t xs[4] = {0, 1, 0, 1};
+            const float ys[4] = {-1, -1, 1, 1};
+            for (int v = 0; v < 4; v++) {
+                code.push_back(fadd(20, xs[v], RZ)), code.push_back(mov_imm(21, bits(ys[v])));
+                code.push_back(mov_imm(22, 0)), code.push_back(mov_imm(23, bits(1.0f)));
+                code.push_back(ast(0x70, 20, 4)), code.push_back(ast(0x80, 24, 4)), code.push_back(out(RZ, 1));
+            }
+            Draw dr = gs_draw(gs, code);
+            dr.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST, dr.gs_input = CG_SHADER_POINTS;
+            dr.vertices = {-1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+            dr.vertex_count = 2;
+            geometry("geometry_primitives", dr, [](uint32_t x, uint32_t, int, uint32_t w[4], float *) {
+                const bool right = ndc_x(x) >= 0;
+                w[0] = right, w[1] = bits(right ? 0.0f : -1.0f), w[2] = 3, w[3] = 4;
+                return true;
+            });
+        }
+        // A passthrough geometry stage (the header's geometry_passthrough, no code of its own): the triangle as it
+        // came, the pixel stage reading generic 1 flat (vertex 0's 10, 20, 30, 40)
+        {
+            Sph gs(CG_SHADER_GEOMETRY);
+            gs.b[3] |= 1;   // (common0 bit 24: geometry_passthrough)
+            gs.vtg_pos_in(), gs.vtg_in(0), gs.vtg_in(1), gs.vtg_out(0), gs.vtg_out(1), gs.vtg_pos_out();
+            gs.word(3, 7u << 24), gs.word(4, 3u);
+            Draw dr = gs_draw(gs, {});
+            Sph ps = ps_with({{1, 1}});
+            dr.stages[2].second = make_stage(CG_SHADER_FRAGMENT, ps.b,
+                                             {ipa(0, 0x90, 0, 1), ipa(1, 0x94, 0, 1), ipa(2, 0x98, 0, 1), ipa(3, 0x9c, 0, 1)});
+            dr.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, dr.gs_input = CG_SHADER_TRIANGLES;
+            dr.gs_previous_generics = 3;
+            dr.vertices = big_triangle();
+            geometry("geometry_passthrough", dr, [](uint32_t, uint32_t, int, uint32_t w[4], float *) {
+                w[0] = bits(10), w[1] = bits(20), w[2] = bits(30), w[3] = bits(40);
+                return true;
+            });
+        }
+        // The layer (AST a[0x64], the header's rt_array_index output): a point in, the whole of layer 0 (7, 0, 1, 2)
+        // and the left half of layer 1 (8, 1, 1, 2), each strip's vertices of one layer
+        {
+            Sph gs(CG_SHADER_GEOMETRY);
+            gs.vtg_pos_in(), gs.vtg_out(0), gs.vtg_pos_out();
+            gs.b[0x35] |= 2;   // (omap_systemb: the layer written)
+            gs.word(3, 7u << 24), gs.word(4, 8u);
+            std::vector<Insn> code = {mov_imm(26, 1), mov_imm(27, 2)};
+            for (uint32_t layer = 0; layer < 2; layer++) {
+                const float right = layer ? 0.0f : 1.0f;
+                const float q[4][2] = {{-1, -1}, {right, -1}, {-1, 1}, {right, 1}};
+                code.push_back(mov_imm(24, 7 + layer)), code.push_back(mov_imm(25, layer));
+                for (auto &p : q) code.push_back(ast(0x64, 25, 1)), emit(code, p[0], p[1]);
+                code.push_back(out(RZ, 2));
+            }
+            Draw dr = gs_draw(gs, code);
+            dr.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST, dr.gs_input = CG_SHADER_POINTS;
+            dr.vertices = {0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+            dr.vertex_count = 1, dr.layers = 2;
+            geometry("geometry_layer", dr,
+                     [](uint32_t, uint32_t, int, uint32_t w[4], float *) {
+                         w[0] = 7, w[1] = 0, w[2] = 1, w[3] = 2;
+                         return true;
+                     },
+                     [](uint32_t x, uint32_t, int, uint32_t w[4], float *) {
+                         const bool in = ndc_x(x) < 0;
+                         w[0] = in ? 8 : CLEAR, w[1] = in ? 1 : CLEAR, w[2] = in ? 1 : CLEAR, w[3] = in ? 2 : CLEAR;
+                         return true;
+                     });
         }
         for (const Result &r : results) {
             const bool ok = r.status == "run" && !r.bad;

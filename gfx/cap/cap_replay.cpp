@@ -74,6 +74,10 @@ struct CgCapReplay {
     int have_image = 0;
     int pt_mode = 0;                                   // calls run on several threads: lock around shared state
     uint64_t sig_present = UINT32_MAX;
+    // the GPU resource being put together from its GPURES records (README "What only the GPU holds")
+    std::vector<uint8_t> res_key, res_data;
+    uint64_t res_total = 0, res_got = 0;
+    int res_open = 0;
 };
 
 namespace {
@@ -454,9 +458,49 @@ int exec_state(CgCapReplay *r, const Item &it) {
     }
     case CAP_R_GPUMEM: {
         CapRGpuMem g;
-        if (len < sizeof g || g.len > len - sizeof g) return fail(r, "damaged GPUMEM record");
+        if (len < sizeof g) return fail(r, "damaged GPUMEM record");
         memcpy(&g, p, sizeof g);
-        if (r->ad.pool_write) r->ad.pool_write(r->ad.self, g.pool, g.offset, p + sizeof g, g.len);
+        if (g.len > len - sizeof g) return fail(r, "damaged GPUMEM record");
+        if (r->ad.pool_write) {
+            r->ad.pool_write(r->ad.self, g.pool, g.offset, p + sizeof g, g.len);
+            r->st.gpu_bytes += g.len;
+        }
+        return 1;
+    }
+    case CAP_R_GPURES: {
+        CapRGpuRes g;
+        if (len < sizeof g) return fail(r, "damaged GPURES record");
+        memcpy(&g, p, sizeof g);
+        uint64_t kp = ((uint64_t)g.key_len + 7u) & ~7ull;
+        if (!g.key_len || g.key_len > CG_CAP_RES_KEY_MAX || kp > len - sizeof g || g.len > len - sizeof g - kp ||
+            g.offset > g.total || g.len > g.total - g.offset)
+            return fail(r, "damaged GPURES record");
+        const uint8_t *key = p + sizeof g, *data = key + kp;
+        if (g.offset == 0) {   // a new resource; one left unfinished before it is lost
+            if (r->res_open) r->st.res_failed++;
+            r->res_key.assign(key, key + g.key_len);
+            r->res_data.clear();
+            r->res_total = g.total, r->res_got = 0;
+            r->res_open = 1;
+            if (r->ad.resource_write) r->res_data.reserve(g.total);
+        } else if (!r->res_open || r->res_total != g.total || r->res_got != g.offset ||
+                   r->res_key.size() != g.key_len || memcmp(r->res_key.data(), key, g.key_len)) {
+            return fail(r, "GPURES record out of order (offset %llu)", g.offset);
+        }
+        if (r->ad.resource_write) r->res_data.insert(r->res_data.end(), data, data + g.len);
+        r->res_got += g.len;
+        if (r->res_got == r->res_total) {
+            r->res_open = 0;
+            if (r->ad.resource_write) {
+                if (r->ad.resource_write(r->ad.self, r->res_key.data(), (uint32_t)r->res_key.size(), r->res_data.data(),
+                                         r->res_total))
+                    r->st.res_restored++, r->st.res_bytes += r->res_total;
+                else
+                    r->st.res_failed++;
+            }
+            r->res_data.clear();
+            r->res_data.shrink_to_fit();
+        }
         return 1;
     }
     case CAP_R_JOURNAL:

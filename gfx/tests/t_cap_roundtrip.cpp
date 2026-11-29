@@ -9,6 +9,30 @@
 // Recorder: dirty-table mode with the watch armed and the verification pass on.
 #include "t_cap_mock.h"
 
+// The GPU state the recorder's flush_gpu hands over at each capture's start, and what the replay must give back to the
+// adapter before the capture's first frame: a GPU-only pool range, a resource larger than one record (split), one in
+// three parts, an empty one.
+static std::vector<uint8_t> gpu_pattern(size_t n, uint32_t seed) {
+    std::vector<uint8_t> v(n);
+    for (size_t i = 0; i < n; i++) v[i] = (uint8_t)((i * 2654435761u + seed) >> 13);
+    return v;
+}
+static std::vector<std::pair<std::string, uint64_t>> gpu_expected;
+static void test_flush_gpu(void *self) {
+    (void)self;
+    std::vector<uint8_t> pool = gpu_pattern(300, 1), big = gpu_pattern(20u << 20, 2), three = gpu_pattern(3005, 3);
+    cg_cap_rec_gpu_data(0x4000, 0x40, pool.data(), pool.size());
+    cg_cap_rec_gpu_resource("tex:big", 7, 0, big.size(), big.data(), big.size());
+    cg_cap_rec_gpu_resource("tex:three", 9, 0, 3005, three.data(), 1000);
+    cg_cap_rec_gpu_resource("tex:three", 9, 1000, 3005, three.data() + 1000, 2000);
+    cg_cap_rec_gpu_resource("tex:three", 9, 3000, 3005, three.data() + 3000, 5);
+    cg_cap_rec_gpu_resource("tex:empty", 9, 0, 0, nullptr, 0);
+    gpu_expected = {{"pool 0x4000+0x40", fnv(pool.data(), pool.size())},
+                    {"tex:big", fnv(big.data(), big.size())},
+                    {"tex:three", fnv(three.data(), three.size())},
+                    {"tex:empty", 0}};
+}
+
 static void check_replay(const char *what, const char *path, Game *g, const std::vector<std::string> &orig, size_t from,
                          size_t to, const std::vector<uint8_t> &mem, const char *skip, uint64_t first_frame,
                          uint64_t want_frames, CgCapReplayStats *out) {
@@ -48,6 +72,10 @@ static void check_replay(const char *what, const char *path, Game *g, const std:
     T_EQ_U64(b.foreign, 0);      // no recorded object bytes reached the replay's objects
     T_EQ_U64(b.clobbered, 0);    // nor its control memory
     T_EQ_U64(b.bad_handle, 0);   // every submitted handle was one this instance made
+    T_CHECK(b.gpu_restored == gpu_expected);   // the GPU state, whole and in order
+    T_EQ_U64(out->res_restored, 3);
+    T_EQ_U64(out->res_failed, 0);
+    T_EQ_U64(out->gpu_bytes, 300);
     if (!mem.empty()) {
         std::vector<uint8_t> now = game_memory(g);
         T_CHECK(now == mem);
@@ -84,7 +112,7 @@ int main(void) {
     CgCapRecHost host;
     memset(&host, 0, sizeof host);
     host.self = &a, host.cpu = mock_layout, host.call_style = CG_CAP_CALL_CTX, host.make_proc = host_make_proc;
-    host.read_present = host_read_present, host.info = "title=mock\n";
+    host.read_present = host_read_present, host.info = "title=mock\n", host.flush_gpu = test_flush_gpu;
     CgCapRecConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.mem_mode = CG_CAP_MEM_DIRTY, cfg.verify = 1, cfg.arm_watch = 1, cfg.chunk_kb = 64;
@@ -106,6 +134,9 @@ int main(void) {
     CgCapRecStats rs;
     cg_cap_rec_stats(&rs);
     T_EQ_U64(rs.frames, 3);
+    T_EQ_U64(rs.gpu_bytes, 300);
+    T_EQ_U64(rs.gpu_resources, 3);
+    T_EQ_U64(rs.gpu_res_bytes, (20u << 20) + 3005);
     T_CHECK(rs.pages_dedup >= 1);    // pages 100 and 101 hold the same bytes
     T_CHECK(rs.unknown_procs >= 3);  // nvnMockUnknownThing, once a frame
     T_EQ_U64(rs.pages_missed, 0);    // the armed watch saw every write the verification pass found

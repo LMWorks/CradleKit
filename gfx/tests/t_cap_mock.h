@@ -82,6 +82,9 @@ struct Mock {
     std::vector<std::string> log;
     uint64_t foreign = 0, bad_handle = 0, clobbered = 0, frames = 0, sum = 0;
     std::map<uint32_t, uint64_t> threads;   // OS threads the adapter's calls came on
+    // what the replay restored of the GPU state (pool_write, resource_write): key -> FNV of the bytes, in arrival order
+    std::vector<std::pair<std::string, uint64_t>> gpu_restored;
+    uint64_t calls_before_restore = UINT64_MAX;   // log entries made before the first restore
     PlatRMutex lock;   // a draw calls the game's callback, which calls back in
     uint8_t image[MOCK_IMG_W * MOCK_IMG_H * 4];
 };
@@ -401,11 +404,25 @@ static inline void ad_counters(void *self, CgCapCounters *c) {
     memset(c, 0, sizeof *c);
     c->draws = m->log.size();
 }
+static inline void ad_pool_write(void *self, uint64_t pool, uint64_t offset, const void *data, uint64_t n) {
+    Mock *m = (Mock *)self;
+    if (m->calls_before_restore == UINT64_MAX) m->calls_before_restore = m->log.size();
+    char k[64];
+    snprintf(k, sizeof k, "pool %#llx+%#llx", (unsigned long long)pool, (unsigned long long)offset);
+    m->gpu_restored.emplace_back(k, fnv(data, n));
+}
+static inline int ad_resource_write(void *self, const void *key, uint32_t key_len, const void *data, uint64_t n) {
+    Mock *m = (Mock *)self;
+    if (m->calls_before_restore == UINT64_MAX) m->calls_before_restore = m->log.size();
+    m->gpu_restored.emplace_back(std::string((const char *)key, key_len), n ? fnv(data, n) : 0);
+    return 1;
+}
 static inline CgCapAdapter mock_adapter(Mock *m) {
     CgCapAdapter a;
     memset(&a, 0, sizeof a);
     a.self = m, a.name = m->name, a.get_proc = ad_get_proc, a.call = ad_call, a.make_callback = ad_make_callback;
     a.read_present = ad_read_present, a.counters = ad_counters;
+    a.pool_write = ad_pool_write, a.resource_write = ad_resource_write;
     return a;
 }
 

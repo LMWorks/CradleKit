@@ -87,8 +87,10 @@ typedef struct CgCapRecHost {
     // The guest-callable address of a host function (DKB: hostfn_register; Grapnel: hos_hostcall): the recorder's
     // thunk for the proc name, called by the game as fn(ctx) or fn(ctx, user). Required.
     uint64_t (*make_proc)(void *self, const char *name, void *fn, void *user);
-    // Optional. Before the capture's memory snapshot: write into guest memory what only the GPU holds of CPU-visible
-    // pools (render targets later sampled), and give GPU-only pool contents to cg_cap_rec_gpu_data.
+    // Optional. Before the capture's memory snapshot, once per capture (never while only armed): write into guest
+    // memory what only the GPU holds of CPU-visible pools (render targets later sampled), give GPU-only pool contents
+    // to cg_cap_rec_gpu_data and the renderer's own GPU resources that later frames read (images of render targets,
+    // history buffers, exposure...) to cg_cap_rec_gpu_resource. README "What only the GPU holds" has the contract.
     void (*flush_gpu)(void *self);
     // Optional. After each present of the capture: the presented image (the replay compares with it). 1 when filled.
     int (*read_present)(void *self, CgCapImage *img);
@@ -134,11 +136,20 @@ const char *cg_cap_rec_error(void);   // why the last capture failed (static), o
 void cg_cap_rec_gpu_wrote(uint64_t addr, uint64_t n);
 // From flush_gpu: n bytes at offset of the pool object at pool, as only the GPU holds them.
 void cg_cap_rec_gpu_data(uint64_t pool, uint64_t offset, const void *data, uint64_t n);
+// From flush_gpu: part of a GPU resource the renderer keeps outside guest memory and pools (an image whose content
+// earlier frames produced). key (key_len bytes, at most CG_CAP_RES_KEY_MAX) names the resource in the renderer's own
+// terms; the replay hands it back to the adapter's resource_write with the whole content. Parts come in order:
+// offset 0 first, each following the one before, until offset + n == total. The bytes are copied (the caller may
+// reuse data at once).
+#define CG_CAP_RES_KEY_MAX 1024u
+void cg_cap_rec_gpu_resource(const void *key, uint32_t key_len, uint64_t offset, uint64_t total, const void *data,
+                             uint64_t n);
 
 typedef struct CgCapRecStats {
     uint64_t calls, frames, records, bytes_raw, bytes_file;
     uint64_t pages, pages_dedup, pages_zero, pages_missed, syncs, sync_ns, hash_bytes;
     uint64_t journal_entries, journal_live, unknown_procs;
+    uint64_t gpu_bytes, gpu_resources, gpu_res_bytes;   // flush_gpu: pool bytes, resources and their bytes stored
 } CgCapRecStats;
 void cg_cap_rec_stats(CgCapRecStats *s);
 
@@ -170,6 +181,9 @@ typedef struct CgCapAdapter {
     void (*counters)(void *self, CgCapCounters *c);
     // Optional: n bytes at offset of the pool object at pool, which only the GPU held when the capture began.
     void (*pool_write)(void *self, uint64_t pool, uint64_t offset, const void *data, uint64_t n);
+    // Optional: a resource the recording renderer gave cg_cap_rec_gpu_resource, whole (n bytes), after the journal
+    // rebuilt the objects and before the capture's first frame runs. 1 when restored (counted in res_restored).
+    int (*resource_write)(void *self, const void *key, uint32_t key_len, const void *data, uint64_t n);
     const CgCapObjSize *obj_sizes;   // as in CgCapRecHost: the larger size of the two is kept out of memory restores
     uint32_t n_obj_sizes;
     const CgCapMem *mem;             // as in CgCapRecHost (NULL: the guest window, reserved when the process has not)
@@ -218,6 +232,8 @@ const char *cg_cap_replay_error(CgCapReplay *r);
 typedef struct CgCapReplayStats {
     uint64_t frames, calls, skipped, missing_procs, raw_calls, nested_in_callback, nested_late, handle_unmapped;
     uint64_t gpuaddr_moved, wait_capped, mem_bytes, records, late_rets;
+    uint64_t gpu_bytes;                     // GPU-only pool bytes given to pool_write
+    uint64_t res_restored, res_failed, res_bytes;   // resources given to resource_write: restored, refused, bytes
 } CgCapReplayStats;
 void cg_cap_replay_stats(CgCapReplay *r, CgCapReplayStats *s);
 void cg_cap_replay_close(CgCapReplay *r);

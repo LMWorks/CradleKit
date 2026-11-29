@@ -66,7 +66,7 @@ struct Rec {
     int walked = 0;
     std::vector<uint8_t> sig_emitted;
     std::vector<uint8_t> tid_emitted;
-    std::vector<uint8_t> gpu_buf;                    // CAP_R_GPUMEM records collected during flush_gpu
+    std::vector<uint8_t> gpu_buf;                    // CAP_R_GPUMEM and CAP_R_GPURES records collected during flush_gpu
     int collecting_gpu = 0;
     uint64_t t0 = 0;
     CgCapRecStats st{};
@@ -439,7 +439,11 @@ int begin_capture() {
     R->hashes.assign((cap_m_size() / PAGE + CHUNK_PAGES - 1) / CHUNK_PAGES, nullptr);
     if (R->track) cap_track_free(R->track);
     R->track = cap_track_new();
-    memset(&R->st, 0, sizeof R->st);
+    {   // flush_gpu ran just before: its counts belong to this capture
+        uint64_t gb = R->st.gpu_bytes, gr = R->st.gpu_resources, grb = R->st.gpu_res_bytes;
+        memset(&R->st, 0, sizeof R->st);
+        R->st.gpu_bytes = gb, R->st.gpu_resources = gr, R->st.gpu_res_bytes = grb;
+    }
     if (R->cfg.arm_watch && !R->host.mem) plat_win_watch(plat_win_base(), plat_win_size(), PLAT_WIN_SRC_DEFAULT);
     put_meta();
     for (uint32_t i = 1; i < cap_obj_type_count(); i++) {
@@ -472,8 +476,6 @@ int begin_capture() {
             put(h.type, &R->gpu_buf[at + sizeof h], h.len);
             at += sizeof h + ((h.len + 7u) & ~7u);
         }
-        R->gpu_buf.clear();
-        R->gpu_buf.shrink_to_fit();
     }
     if (!R->w) return 0;
     R->mode = M_CAPTURING;
@@ -508,6 +510,25 @@ void end_capture() {
     R->blobs.clear();
 }
 
+// Before a capture's start (lock held): the host's flush_gpu, whose gpu_data and gpu_resource calls take the lock and
+// fill gpu_buf. The lock is let go meanwhile: the host may wait for its GPU and read it back.
+void collect_gpu() {
+    R->st.gpu_bytes = R->st.gpu_resources = R->st.gpu_res_bytes = 0;
+    R->gpu_buf.clear();
+    if (!R->host.flush_gpu) return;
+    R->collecting_gpu = 1;
+    plat_mutex_unlock(&R->lock);
+    R->host.flush_gpu(R->host.self);
+    plat_mutex_lock(&R->lock);
+    R->collecting_gpu = 0;
+}
+
+// After begin_capture, written or not: gpu_buf's memory goes.
+void drop_gpu() {
+    R->gpu_buf.clear();
+    R->gpu_buf.shrink_to_fit();
+}
+
 // After a present returned (lock held): the frame's image and boundary; the start of a pending capture.
 void after_present() {
     if (R->mode == M_CAPTURING) {
@@ -536,14 +557,9 @@ void after_present() {
         R->frames_done++;
         if (R->w && R->frames_req && R->frames_done >= R->frames_req) end_capture();
     } else if (R->mode == M_PENDING) {
-        if (R->host.flush_gpu) {   // what only the GPU holds; its gpu_data calls take the lock
-            R->collecting_gpu = 1;
-            plat_mutex_unlock(&R->lock);
-            R->host.flush_gpu(R->host.self);
-            plat_mutex_lock(&R->lock);
-            R->collecting_gpu = 0;
-        }
+        collect_gpu();
         if (R->mode == M_PENDING) begin_capture();
+        drop_gpu();
     }
 }
 
@@ -723,14 +739,9 @@ int cg_cap_rec_start(const char *path, uint32_t frames, int now) {
         R->mode = M_PENDING;
         R->last = CG_CAP_REC_PENDING;
         if (now) {
-            if (R->host.flush_gpu) {
-                R->collecting_gpu = 1;
-                plat_mutex_unlock(&R->lock);
-                R->host.flush_gpu(R->host.self);
-                plat_mutex_lock(&R->lock);
-                R->collecting_gpu = 0;
-            }
+            collect_gpu();
             ok = R->mode == M_PENDING && begin_capture();
+            drop_gpu();
         }
     }
     plat_mutex_unlock(&R->lock);
@@ -758,17 +769,58 @@ void cg_cap_rec_gpu_wrote(uint64_t addr, uint64_t n) {
     plat_mutex_unlock(&R->lock);
 }
 
+// A record of what only the GPU held, kept in gpu_buf (lock held) until the journal is written: the objects it belongs
+// to (pools, textures) must exist in the replay before their bytes come. Whole records: header, then the payload
+// padded to 8 bytes, as begin_capture puts them.
+static void gpu_buf_put(uint16_t type, const void *a, size_t na, const void *b, size_t nb, const void *c, size_t nc) {
+    size_t len = na + nb + nc;
+    CapRecHdr h = {type, 0, (uint32_t)len};
+    size_t at = R->gpu_buf.size(), need = sizeof h + ((len + 7u) & ~(size_t)7);
+    R->gpu_buf.resize(at + need);
+    uint8_t *p = &R->gpu_buf[at];
+    memcpy(p, &h, sizeof h);
+    memcpy(p + sizeof h, a, na);
+    if (nb) memcpy(p + sizeof h + na, b, nb);
+    if (nc) memcpy(p + sizeof h + na + nb, c, nc);
+    memset(p + sizeof h + len, 0, need - sizeof h - len);
+}
+
+// The largest piece of GPU bytes put in one record (a chunk holds whole records; readers refuse chunks over
+// CAP_MAX_CHUNK). Larger pieces are split here.
+static const uint64_t GPU_PIECE = 16ull << 20;
+
 void cg_cap_rec_gpu_data(uint64_t pool, uint64_t offset, const void *data, uint64_t n) {
-    if (!R || !data || !n || n > CAP_MAX_CHUNK / 2) return;
+    if (!R || !data || !n) return;
     plat_mutex_lock(&R->lock);
-    if (R->collecting_gpu) {   // kept until the journal is written: the pool must exist before its bytes come
-        CapRGpuMem g = {pool, offset, n};
-        CapRecHdr h = {CAP_R_GPUMEM, 0, (uint32_t)(sizeof g + n)};
-        size_t at = R->gpu_buf.size(), need = sizeof h + ((h.len + 7u) & ~7u);
-        R->gpu_buf.resize(at + need);
-        memcpy(&R->gpu_buf[at], &h, sizeof h);
-        memcpy(&R->gpu_buf[at + sizeof h], &g, sizeof g);
-        memcpy(&R->gpu_buf[at + sizeof h + sizeof g], data, n);
+    if (R->collecting_gpu)
+        for (uint64_t at = 0; at < n; at += GPU_PIECE) {
+            uint64_t k = n - at < GPU_PIECE ? n - at : GPU_PIECE;
+            CapRGpuMem g = {pool, offset + at, k};
+            gpu_buf_put(CAP_R_GPUMEM, &g, sizeof g, (const uint8_t *)data + at, k, nullptr, 0);
+            R->st.gpu_bytes += k;
+        }
+    plat_mutex_unlock(&R->lock);
+}
+
+void cg_cap_rec_gpu_resource(const void *key, uint32_t key_len, uint64_t offset, uint64_t total, const void *data,
+                             uint64_t n) {
+    if (!R || !key || !key_len || key_len > CG_CAP_RES_KEY_MAX || offset > total || n > total - offset ||
+        (n && !data) || (!n && total))
+        return;
+    uint8_t kpad[CG_CAP_RES_KEY_MAX + 8] = {};
+    memcpy(kpad, key, key_len);
+    uint32_t kp = (key_len + 7u) & ~7u;
+    plat_mutex_lock(&R->lock);
+    if (R->collecting_gpu) {
+        uint64_t at = 0;
+        do {   // a resource of 0 bytes is one empty record
+            uint64_t k = n - at < GPU_PIECE ? n - at : GPU_PIECE;
+            CapRGpuRes g = {offset + at, total, k, key_len, 0};
+            gpu_buf_put(CAP_R_GPURES, &g, sizeof g, kpad, kp, k ? (const uint8_t *)data + at : nullptr, k);
+            at += k;
+        } while (at < n);
+        if (offset == 0) R->st.gpu_resources++;
+        R->st.gpu_res_bytes += n;
     }
     plat_mutex_unlock(&R->lock);
 }

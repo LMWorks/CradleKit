@@ -27,7 +27,7 @@ struct Counts {
 
 const char *rec_name(uint16_t t) {
     static const char *const n[] = {"?", "meta", "proc", "thread", "objtype", "region", "pages", "refs", "zero", "live",
-                                    "call", "ret", "frame", "image", "gpumem", "note", "stats", "journal", "end"};
+                                    "call", "ret", "frame", "image", "gpumem", "note", "stats", "journal", "end", "gpures"};
     return t < sizeof n / sizeof n[0] ? n[t] : "?";
 }
 
@@ -221,6 +221,11 @@ int cg_cap_replay_main(int argc, char **argv, const CgCapAdapter *a) {
            (unsigned long long)s.missing_procs, (unsigned long long)s.raw_calls, frames ? cpu_total / (double)frames : 0,
            (unsigned long long)s.nested_in_callback, (unsigned long long)s.nested_late,
            (unsigned long long)s.gpuaddr_moved, (unsigned long long)s.wait_capped);
+    if (s.gpu_bytes || s.res_restored || s.res_failed)
+        printf("replay %s: GPU state restored before the first frame: %.1f MiB of GPU-only pools, %llu resources "
+               "(%.1f MiB), %llu refused\n",
+               tag, s.gpu_bytes / 1048576.0, (unsigned long long)s.res_restored, s.res_bytes / 1048576.0,
+               (unsigned long long)s.res_failed);
     if (got < 0) fprintf(stderr, "replay: %s\n", cg_cap_replay_error(r));
     cg_cap_replay_close(r);
     return got < 0 ? 1 : worst ? 3 : 0;

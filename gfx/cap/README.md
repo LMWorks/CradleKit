@@ -84,11 +84,43 @@ from the calls (an object argument makes `[obj, obj + size)` live; an input over
 them. So a capture holds no renderer's state and a replay never overwrites its renderer's objects. Object sizes are
 nvn.h's NVN1 sizes; a runtime that allocates more (NVN2) passes `obj_sizes` (Recompia's `nvn2_sizes.inc` lists them).
 
-What only the GPU holds at the start (render targets later sampled, GPU-only pools) cannot be read from guest memory:
-the host's `flush_gpu` writes CPU-visible pools back and gives GPU-only contents to `cg_cap_rec_gpu_data` (pool object,
-offset: renderer-neutral), replayed through the adapter's `pool_write`. A renderer that writes GPU results into guest
-memory calls `cg_cap_rec_gpu_wrote` so those bytes are taken as known instead of stored (Orbitals' black cacti: the
-game's GPU results restored over the replay's own).
+A renderer that writes GPU results into guest memory calls `cg_cap_rec_gpu_wrote` so those bytes are taken as known
+instead of stored (Orbitals' black cacti: the game's GPU results restored over the replay's own).
+
+### What only the GPU holds
+
+A capture that starts mid-game finds the game's memory and objects, but not what earlier frames left on the GPU:
+render targets a later frame samples (temporal history, auto exposure, shadow maps, reflection probes), GPU-only pools
+and any storage buffer the GPU wrote. A replay that starts without them draws the HUD over an empty or black scene
+(DKB's first gameplay capture, 2026-11-29: every 3D pixel black; the same capture replayed with the GPU state below
+restored matches the live frames, with pools only it stays black, with images only it matches). The contract, for
+every adapter:
+
+1. Recording: `CgCapRecHost.flush_gpu(self)` runs once per capture, just before its memory snapshot, on the thread
+   that made the present that starts it (not while only armed: no cost outside captures). It waits for the GPU's
+   submitted work, then
+   - writes into guest memory what the GPU holds of CPU-visible pools (render targets the CPU could read back), so the
+     snapshot has it;
+   - gives each GPU-only pool's bytes to `cg_cap_rec_gpu_data(pool object, offset, bytes, n)` (any size; stored in
+     16 MiB records);
+   - gives each of its own GPU resources that a later frame may read and no call rebuilds to
+     `cg_cap_rec_gpu_resource(key, key_len, offset, total, bytes, n)`: whole, or in parts in order. The key (at most
+     `CG_CAP_RES_KEY_MAX` bytes) is the renderer's own: whatever lets its replay make the same resource again (DKB: the
+     texture object's fields and the image's format and shape). The bytes are the renderer's representation too
+     (DKB: the VkImage's texels, every aspect, level and layer).
+   The recorder keeps both in memory until the journal is written (the objects must exist before their bytes come),
+   then stores them as `GPUMEM` and `GPURES` records after `JOURNAL end`.
+2. Replay: after the journal has run and before the capture's first frame, `CgCapAdapter.pool_write(pool, offset,
+   bytes, n)` for each `GPUMEM` record and `resource_write(key, key_len, bytes, n)` once per resource, whole (the
+   replay assembles the parts). `resource_write` returns 1 when it restored the resource; the replay counts restored,
+   refused and bytes (`CgCapReplayStats.res_*`, `gpu_bytes`) and the driver prints them.
+3. Keys and bytes are for the renderer that recorded them; another renderer's adapter refuses keys it does not know (a
+   magic and version at the key's start, as DKB's `DKBT` 1).
+
+What to give, per renderer: the resources whose content is produced by earlier frames and read by later ones. A
+render target written every frame before it is read needs nothing, but the renderer usually cannot tell, so DKB gives
+every image that is not mirrored from its storage (live, or released after the GPU wrote it: the game makes the same
+texture again next frame and gets the old content back), and the physical pools' bytes.
 
 ### Journal (captures that start mid-game)
 
@@ -172,6 +204,7 @@ then the payload, padded to 8 bytes. Types (layouts in `cap_int.h`):
 | 15 NOTE, 16 STATS | text (STATS: the recorder's counts, last) |
 | 17 JOURNAL | `begin` or `end` around the journal's calls |
 | 18 END | the last record |
+| 19 GPURES | u64 offset, u64 total, u64 length, u32 key length, u32 0; the key padded to 8; length bytes: part of a renderer's resource only the GPU held |
 
 CALL records are in global sequence order (written under the recorder's lock as each call starts); a RET follows
 when the call returns, so calls of other threads, and calls made inside a callback (depth > 0, `parent`), may come
@@ -216,9 +249,13 @@ are the original plan against `dkb-ps5/runtime`):
   `nvnDeviceGetProcAddress` (`nvn_procs.c:75`) use; `make_proc` = `hostfn_register` (`nvn_procs.c:45`, procs are
   `void nvnp_X(Cpu *)`, `nvn_api.h:13`); layout `{0, 512, 16}` (`cpu.h:8-31`). `read_present`: `vk_present_capture`
   / `vk_present_captured` (`vk_present.c:475-488`, the swapchain image) or `GfxBackend.read_texels` (`gfx.h:192`) on
-  the presented texture. `flush_gpu`: the memory write-back of `vk_memory.c` for render targets in CPU-visible pools,
-  `cg_cap_rec_gpu_data` for pools in the GPU window (`nvn_gpu_only`, `nvn_api.h`); `cg_cap_rec_gpu_wrote` from the
-  write-back path. `obj_sizes`: none (its objects `FITS` nvn.h's sizes).
+  the presented texture. `flush_gpu` (done in `cap_dkb.c`): the write-back of mirrored render targets in CPU-visible
+  pools (`GfxBackend.guest_read`), then `GfxBackend.cap_snapshot`: the physical pools' bytes to `cg_cap_rec_gpu_data`
+  (`vk_memory.c` `vk_mem_cap_physical`) and every image that is not mirrored to `cg_cap_rec_gpu_resource`
+  (`vk_texture.c` `vk_texture_cap_snapshot`, key `DKBT` 1: the texture object's fields and the image's format and
+  shape); the replay's `pool_write` / `resource_write` call `vk_mem_cap_physical_write` / `vk_texture_cap_restore`.
+  `DKB_CAPTURE_GPU=0|pools|images` in a replay restores none or one part (to compare). `cg_cap_rec_gpu_wrote` from
+  the write-back path: not yet. `obj_sizes`: `NVNprogram` 0xa0.
 - Replay: `get_proc` = the `procs[]` bsearch (`nvn_procs.c:51`) returning the host function; `call` = fill a zeroed
   `Cpu` (`cg_cap_regs_to_ctx`), call `nvnp_X(&cpu)`, read back; a thread that runs NVN needs the runtime's
   per-thread state (a guest thread object for `NVN_BLOCKING`, `kern_core_away`). `make_callback`: a hostfn whose
@@ -265,9 +302,14 @@ Windows 11 (mingw build); PS5 compiled only.
 
 ## Not done / limits
 
-- DKB is wired (dkb-cradle); Orbitals and Grapnel are not. What only DKB's GPU holds when a capture starts (GPU-only
-  pools in its GPU window, render targets in images of their own) is not given to `cg_cap_rec_gpu_data` yet, and its
-  new images start empty in a replay: a gameplay capture replays the HUD but not the 3D scene (2026-11-29).
+- DKB is wired (dkb-cradle); Orbitals and Grapnel are not (their `flush_gpu`, `pool_write` and `resource_write`
+  are the work left: "What only the GPU holds"). DKB's GPU state at a capture's start costs about 200 MiB of physical
+  pool and 165-330 MiB of images, held in memory until the journal is written, and 0.2-0.8 s; multisample images are
+  not taken (none in Bananza's frames so far). A submission another thread makes between the snapshot and the
+  journal's writing is in neither.
+- DKB's first gameplay capture (30 frames from 175 s) replays with 0 to 34 pixels of 480x270 differing in 29 frames
+  and 2,359 in one (frame 5, spread over the lower right of the scene); the 34-pixel frames differ by up to 23 in a
+  channel in one 6x8 spot of the HUD's top left. Neither is traced yet.
 - A capture's size is mostly the first snapshot (about 1.2 GiB of 4 GiB of committed heap in DKB's first gameplay)
   and the pages written between sync points (about 25 MiB a frame there: some 260 sync points a frame).
 - The journal keeps every setter of state objects that are set again without SetDefaults (DKB's opening: 1.2 million

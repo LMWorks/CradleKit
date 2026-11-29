@@ -98,7 +98,7 @@ typedef struct { uint64_t frame, chunk_off, seq, pad; } CapIndexEntry;
 enum {   // record types
     CAP_R_META = 1, CAP_R_PROC, CAP_R_THREAD, CAP_R_OBJTYPE, CAP_R_REGION, CAP_R_PAGES, CAP_R_REFS, CAP_R_ZERO,
     CAP_R_LIVE, CAP_R_CALL, CAP_R_RET, CAP_R_FRAME, CAP_R_IMAGE, CAP_R_GPUMEM, CAP_R_NOTE, CAP_R_STATS,
-    CAP_R_JOURNAL, CAP_R_END, CAP_R_COUNT
+    CAP_R_JOURNAL, CAP_R_END, CAP_R_GPURES, CAP_R_COUNT
 };
 typedef struct { uint16_t type, flags; uint32_t len; } CapRecHdr;
 // Payload heads (all little-endian, 8-byte aligned in the record)
@@ -128,6 +128,7 @@ typedef struct {
 typedef struct { uint64_t frame, seq, t_ns; } CapRFrame;
 typedef struct { uint64_t frame; uint32_t width, height, format, stride; } CapRImage;   // + height * stride
 typedef struct { uint64_t pool, offset, len; } CapRGpuMem;                            // + len bytes
+typedef struct { uint64_t offset, total, len; uint32_t key_len, pad; } CapRGpuRes;     // + key padded to 8, + len bytes
 
 // ---- writer (cap_io.cpp): one writer at a time (the recorder's lock)
 typedef struct CapWriter CapWriter;

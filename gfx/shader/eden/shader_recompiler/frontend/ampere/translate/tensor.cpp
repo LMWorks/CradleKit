@@ -104,6 +104,13 @@ void Visitor::Tensor() {
     if (size > 1 || type == 3 || (type != 0 && !f32) || (type == 2 && size != 0)) {
         Fail("HMMA size or source type");
     }
+    // (a register tuple past R254 names RZ or nothing: refused rather than read or written)
+    for (const auto [reg, count] : {std::pair{x.Rd(), f32 ? 4u : 2u}, std::pair{x.Ra(), size == 1 || type == 2 ? 4u : 2u},
+                                    std::pair{x.Rb(), size == 1 || type == 2 ? 2u : 1u}, std::pair{x.Rc(), f32 ? 4u : 2u}}) {
+        if (reg != RZ && reg + count > RZ) {
+            Fail("HMMA register tuple past R254");
+        }
+    }
     static const bool expand{EnvOn("EDEN_NX2_TENSOR")};
     if (size == 1 && !f32 && type == 0 && cooperative_matrix && !expand && env.ShaderStage() == Stage::Compute) {
         const auto r = [&](u32 base, u32 i) { return base == RZ ? ir.Imm32(0u) : R(base + i); };

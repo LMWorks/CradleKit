@@ -70,10 +70,13 @@ void Visitor::Surfaces() {
         const bool formatted{op == 0xb97 || op == 0x998};
         info.image_format.Assign(formatted ? ImageFormat::Typeless : FormatOf(*this, x.Bits(73, 3)));
         const IR::Value result{ir.ImageRead(handle, coords, info)};
+        if (const u32 pred{x.Bits(81, 3)}; pred != PT) {   // (the fault predicate: a page not resident, as TEX's)
+            SetP(pred, ir.LogicalNot(ir.GetSparseFromOp(result)));
+        }
         u32 dest{x.Rd()};
         if (formatted) {
             const u32 mask{x.Bits(72, 4)};
-            if (mask == 0) Fail("SULD channel mask");
+            if (mask == 0) return;   // (no channel: nothing written)
             for (u32 c = 0; c < 4; ++c) {
                 if (((mask >> c) & 1) == 0) continue;
                 if (dest != RZ) SetR(dest, IR::U32{ir.CompositeExtract(result, c)});
@@ -111,8 +114,10 @@ void Visitor::Surfaces() {
     }
     case 0x593: case 0x394:     // SUATOM Rd, [Ra], Rb: operation 87-90, size 73-75
     case 0x59f: case 0x3a0: {   // SURED [Ra], Rb: the same with no result
-        if (x.Bits(81, 3) != PT && (op == 0x593 || op == 0x394)) {
-            Fail("SUATOM with a predicate result");
+        // (81-83, SUATOM's fault predicate, NAK's OpSuAtom fault: a SPIR-V image atomic has no residency result, and
+        // an image a program can write atomically is resident: false)
+        if (op == 0x593 || op == 0x394) {
+            SetP(x.Bits(81, 3), ir.Imm1(false));
         }
         const u32 size{x.Bits(73, 3)};
         if (size != 0 && size != 1) {
@@ -141,9 +146,7 @@ void Visitor::Surfaces() {
     }
     case 0x595: case 0x396: {   // SUATOM.CAS Rd, [Ra], Rb: Rb the expected word, Rb + 1 the new one (NAK's OpSuAtom with
                                 // a packed comparison: NIR's image_atomic_swap sources in that order); 32 bits
-        if (x.Bits(81, 3) != PT) {
-            Fail("SUATOM.CAS with a predicate result");
-        }
+        SetP(x.Bits(81, 3), ir.Imm1(false));   // (the fault predicate, as SUATOM's)
         if (x.Bits(73, 3) > 1) {
             Fail("surface compare-and-swap size");
         }

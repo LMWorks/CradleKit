@@ -23,6 +23,7 @@ CradleKit is distributed under the GNU General Public License, version 3 or (at 
 | SDL3's public headers, 3.4.18 (no SDL code; the application links SDL3) | https://github.com/libsdl-org/SDL, Copyright (C) 1997-2025 Sam Lantinga | zlib (`io/third_party/SDL3/LICENSE.txt`) | `io/third_party/SDL3/include/` |
 | PS5 display surface, pads and audio output on the console | PS5_Grapnel / Grapnel `gpu/vk/vk_ps5.cpp`, `host/posix/hos_sdl_ps5.c` (after PS5_VulkanTemplate, MIT), through DKB Recomp | GPL-3.0 | `io/window/ps5/`, `io/input/ps5/`, `io/audio/audio_out.cpp` |
 | The movie decoder protocol io/media is shaped for (nn::movie's Decoder / Extractor calls, Android's csd-0 / csd-1 forms, the NV12 output layout games expect); nothing copied | nxnative, https://github.com/seedds/nxnative @ `fe138ad` (`dm/host/hle_movie.c`, `hle_movie_avc.c`), Copyright (c) 2026 seedds | MIT | `io/media/` (design) |
+| nn::movie's Decoder protocol as the host serves it: the client's four events, input-index bookkeeping, output slots, end of stream and flush (ported) | nxnative, https://github.com/seedds/nxnative @ `fe138ad` (`dm/host/hle_movie.c`), Copyright (c) 2026 seedds | MIT | `hos/services/ov_movie.c` |
 
 The full provenance of the two runtimes (what TotK Recomp itself took from others) is in their own
 `THIRD_PARTY_NOTICES.md`; the rows above are the ones that reach the platform layer.

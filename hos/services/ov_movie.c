@@ -3,7 +3,7 @@
 // hardware decoder, which needs nvdrv. The host takes the decoder over and decodes with CradleKit io/media
 // (cio_media): H.264 to NV12 in the client's buffers (CPU output mode, Unity's), AAC to interleaved PCM16.
 // The protocol (events, input-index bookkeeping, output slots, end of stream, flush) is ported from nxnative
-// dm/host/hle_movie.c (GPL-3.0-or-later, Copyright (c) 2026 seedds), which played Raging Loop's opening movie:
+// dm/host/hle_movie.c (MIT, Copyright (c) 2026 seedds; see NOTICE.md), which played Raging Loop's opening movie:
 //   - the client registers 4 nn::os events {input available, output ready, format changed, error} (read at signal
 //     time: the SDK keeps only the pointer to the client's struct);
 //   - input: AcquireInputBufferIndex (none: 0x1011), GetInputBuffer hands the index's buffer to the client's

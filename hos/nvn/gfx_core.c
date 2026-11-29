@@ -6,7 +6,8 @@
 // Settings (cfg.h, no prefix): CORE_DEVICE=vulkan|none (none: the core forms and counts the passes without a GPU: the
 // offline pass tool over a capture), CORE_SYNC=1 (programs are built when first drawn instead of skipping the draw;
 // a replay's default), CORE_TARGET_MERGE=0, CORE_HOIST=0, CORE_CLEAR_LOAD=0 (the pass builder's rules off, for the
-// A/B), CORE_LOG_EVERY=<frames> (the core's counter line).
+// A/B), CORE_LOG_EVERY=<frames> (the core's counter line), CORE_DUMP_FRAME=<n> and CORE_DUMP_DIR=<dir> (the
+// passes of frame n as images, cradlegfx/core.h).
 // TEMPORARY: the CPU-visible side effects (events, counter reports) are done at submit, as on the null back end, not
 // when the GPU gets there; uniform updates and buffer copies run on the GPU in command order and are also written
 // into guest memory after the submit (the pages they change then go up again with their final bytes).
@@ -59,6 +60,9 @@ static CgCore *core_get(void) {
         cc.no_hoist = setting_off("CORE_HOIST");
         cc.no_clear_load = setting_off("CORE_CLEAR_LOAD");
         cc.log_every = every ? atoi(every) : 0;
+        const char *df = cfg_get("CORE_DUMP_FRAME");
+        cc.dump_frame = df ? strtoull(df, NULL, 0) : 0;
+        cc.dump_dir = cfg_get("CORE_DUMP_DIR");
         CgCoreHost h = {NULL, host_written, host_log};
         const char *why = "";
         CgCore *made = cg_core_create(&cc, &h, &why);
@@ -97,34 +101,58 @@ static void view_of(const view_t *v, int has, CgView *o) {
     if (v->set_dsmode) o->ds_mode = v->dsmode;
 }
 
-// ---- programs: an NVNprogram (by its SetShaders serial) to the core's program
+// ---- programs. NVN binds a program per stage set (BindProgram(program, stage bits)): Unity binds a vertex program and
+// a fragment program apiece. The core's program is the combination bound at a draw, made once per combination of
+// stage copies (keyed by the NVN programs' SetShaders serials per stage); its translation and pipeline key follow the
+// stages, so two combinations of the same stages are one pipeline.
 
-static nvn_hmap progs = {.klen = 8};   // serial -> core program id (as a pointer-sized value + 1)
+typedef struct { const uint8_t *control, *code; uint32_t end; int present; } StageSrc;
+static uint64_t bound_serial[CG_STAGES];
+static StageSrc bound_stage[CG_STAGES];
+static nvn_hmap combos = {.klen = 8 * CG_STAGES};   // serials per stage -> core program id + 1
 static PlatMutex prog_lock = PLAT_MUTEX_INIT;
 
-static uint32_t program_of(CgCore *c, const prog_t *p) {
-    if (!p || !p->serial) return 0;
-    uint64_t serial = p->serial;
-    plat_mutex_lock(&prog_lock);
-    void *v = nvn_hm_get(&progs, &serial);
-    plat_mutex_unlock(&prog_lock);
-    if (v) return (uint32_t)((uintptr_t)v - 1);
-    CgStageCode st[6];
-    int n = 0;
+// BindProgram: the program's stages among the bits replace the bound ones; a bit whose stage the program lacks unbinds
+// that stage
+static void bind_program(const prog_t *p, uint32_t bits) {
+    for (int st = 0; st < CG_STAGES; st++) {
+        uint32_t bit = st == CG_STAGE_VS ? 1 : st == CG_STAGE_FS ? 2 : st == CG_STAGE_GS ? 4 : st == CG_STAGE_TCS ? 8 : st == CG_STAGE_TES ? 16 : 32;
+        if (!(bits & bit)) continue;
+        bound_serial[st] = 0;
+        memset(&bound_stage[st], 0, sizeof bound_stage[st]);
+    }
+    if (!p || !p->serial) return;
     for (uint32_t i = 0; i < p->nstage && i < 6; i++) {
         const uint8_t *ctl = p->sd[i].control, *code = (const uint8_t *)(uintptr_t)p->sd[i].data;
         if (!ctl || !code || nvn_gpu_only((uint64_t)(uintptr_t)code)) continue;
         uint32_t end;
         memcpy(&end, ctl + (gfx_shader_is_nvn2(ctl) ? 0x44 : 0x704), 4);   // the code area's end (c1 included)
         CgShaderCode sc = {ctl, code, end, 0};
-        int stage = cg_shader_stage(&sc);
-        if (stage < 0 || stage >= CG_STAGES) continue;
-        st[n++] = (CgStageCode){(uint32_t)stage, ctl, code, end, 0};
+        int st = cg_shader_stage(&sc);
+        if (st < 0 || st >= CG_STAGES) continue;
+        uint32_t bit = st == CG_STAGE_VS ? 1 : st == CG_STAGE_FS ? 2 : st == CG_STAGE_GS ? 4 : st == CG_STAGE_TCS ? 8 : st == CG_STAGE_TES ? 16 : 32;
+        if (!(bits & bit)) continue;
+        bound_serial[st] = p->serial;
+        bound_stage[st] = (StageSrc){ctl, code, end, 1};
     }
+}
+
+static uint32_t bound_program(CgCore *c) {
+    uint64_t key[CG_STAGES];
+    memcpy(key, bound_serial, sizeof key);
+    plat_mutex_lock(&prog_lock);
+    void *v = nvn_hm_get(&combos, key);
+    plat_mutex_unlock(&prog_lock);
+    if (v) return (uint32_t)((uintptr_t)v - 1);
+    CgStageCode st[CG_STAGES];
+    int n = 0;
+    for (int s = 0; s < CG_STAGES; s++)
+        if (bound_stage[s].present)
+            st[n++] = (CgStageCode){(uint32_t)s, bound_stage[s].control, bound_stage[s].code, bound_stage[s].end, 0};
     cg_core_depth_mode(c, !nvn_depth_minus_w());
     uint32_t id = cg_core_program(c, st, n);
     plat_mutex_lock(&prog_lock);
-    nvn_hm_put(&progs, &serial, (void *)(uintptr_t)(id + 1));
+    nvn_hm_put(&combos, key, (void *)(uintptr_t)(id + 1));
     plat_mutex_unlock(&prog_lock);
     return id;
 }
@@ -288,7 +316,8 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
         case OP_BIND_PROGRAM: {
             const p_bind_program *s = a;
             CgRecProgram *r = PUT(CG_REC_PROGRAM, CgRecProgram);
-            if (r) r->program = program_of(c, s->prog), r->stages = (uint32_t)s->stages;
+            bind_program(s->prog, (uint32_t)s->stages);
+            if (r) r->program = bound_program(c), r->stages = (uint32_t)s->stages;
             break;
         }
         case OP_BIND_STATE: state_record(a); break;
@@ -488,12 +517,174 @@ static void cpu_side_effects(void) {
     nlater = 0;
 }
 
+// ---- the state that lasts across submits. NVN's GPU state (viewports, blend states, bindings...) stays as the last
+// command buffer left it; a capture that starts mid-game finds it only on the GPU (Unity sets its viewport once, in a
+// command buffer submitted long before). The last record of each kind is kept here, given to the capture as the back
+// end's GPU-only state (cap_snapshot, key "CGRS1") and submitted again by the replay before its first frame
+// (cap_resource_write).
+static struct {
+    CgRecViewports vp;
+    CgRecScissors sc;
+    CgRecDepthRanges dr;
+    CgRecState blend[8], other[CG_STATE_KINDS];
+    uint8_t has_blend[8], has_other[CG_STATE_KINDS];
+    CgRecVattr va;
+    CgRecVstream vs;
+    CgRecVbuf vb;
+    CgRecBuf ubo[CG_STAGES][CG_MAX_UBO];
+    CgRecHandles tex[CG_STAGES];
+    CgRecStencil stencil[2][3];
+    uint8_t has_stencil[2][3];
+    CgRecPolyOffset po;
+    CgRecBlendColor bc;
+    CgRecFlag flag[CG_FLAGS];
+    uint8_t has_flag[CG_FLAGS];
+    CgRecPrimRestart pr;
+    int any;
+} carry;
+
+static void carry_record(const CgRecHdr *h) {
+    const void *a = h + 1;
+    carry.any = 1;
+    switch (h->op) {
+    case CG_REC_VIEWPORTS: {
+        const CgRecViewports *r = a;
+        for (int i = 0; i < r->n && r->first + i < 16; i++) memcpy(carry.vp.v[r->first + i], r->v[i], 16);
+        if (r->first + r->n > carry.vp.n) carry.vp.n = r->first + r->n > 16 ? 16 : r->first + r->n;
+        break;
+    }
+    case CG_REC_SCISSORS: {
+        const CgRecScissors *r = a;
+        for (int i = 0; i < r->n && r->first + i < 16; i++) memcpy(carry.sc.r[r->first + i], r->r[i], 16);
+        if (r->first + r->n > carry.sc.n) carry.sc.n = r->first + r->n > 16 ? 16 : r->first + r->n;
+        break;
+    }
+    case CG_REC_DEPTH_RANGES: {
+        const CgRecDepthRanges *r = a;
+        for (int i = 0; i < r->n && r->first + i < 16; i++) memcpy(carry.dr.r[r->first + i], r->r[i], 8);
+        if (r->first + r->n > carry.dr.n) carry.dr.n = r->first + r->n > 16 ? 16 : r->first + r->n;
+        break;
+    }
+    case CG_REC_STATE: {
+        const CgRecState *r = a;
+        if (r->kind == CG_STATE_BLEND && r->v[0] < 8) carry.blend[r->v[0]] = *r, carry.has_blend[r->v[0]] = 1;
+        else if ((unsigned)r->kind < CG_STATE_KINDS) carry.other[r->kind] = *r, carry.has_other[r->kind] = 1;
+        break;
+    }
+    case CG_REC_VATTR: {
+        const CgRecVattr *r = a;
+        for (int i = 0; i < r->n && r->first + i < CG_MAX_VERTEX; i++) carry.va.a[r->first + i] = r->a[i];
+        if (r->first + r->n > carry.va.n) carry.va.n = r->first + r->n > CG_MAX_VERTEX ? CG_MAX_VERTEX : r->first + r->n;
+        break;
+    }
+    case CG_REC_VSTREAM: {
+        const CgRecVstream *r = a;
+        for (int i = 0; i < r->n && r->first + i < CG_MAX_VERTEX; i++)
+            carry.vs.stride[r->first + i] = r->stride[i], carry.vs.divisor[r->first + i] = r->divisor[i];
+        if (r->first + r->n > carry.vs.n) carry.vs.n = r->first + r->n > CG_MAX_VERTEX ? CG_MAX_VERTEX : r->first + r->n;
+        break;
+    }
+    case CG_REC_VBUF: {
+        const CgRecVbuf *r = a;
+        for (int i = 0; i < r->n && r->first + i < CG_MAX_VERTEX; i++) carry.vb.r[r->first + i] = r->r[i];
+        if (r->first + r->n > carry.vb.n) carry.vb.n = r->first + r->n > CG_MAX_VERTEX ? CG_MAX_VERTEX : r->first + r->n;
+        break;
+    }
+    case CG_REC_UBO: {
+        const CgRecBuf *r = a;
+        if ((unsigned)r->stage < CG_STAGES && (unsigned)r->index < CG_MAX_UBO) carry.ubo[r->stage][r->index] = *r;
+        break;
+    }
+    case CG_REC_TEX: {
+        const CgRecHandles *r = a;
+        if ((unsigned)r->stage >= CG_STAGES) break;
+        CgRecHandles *t = &carry.tex[r->stage];
+        t->stage = r->stage;
+        for (int i = 0; i < r->n && r->first + i < CG_MAX_TEX; i++) t->h[r->first + i] = r->h[i];
+        if (r->first + r->n > t->n) t->n = r->first + r->n > CG_MAX_TEX ? CG_MAX_TEX : r->first + r->n;
+        break;
+    }
+    case CG_REC_STENCIL: {
+        const CgRecStencil *r = a;
+        for (int f = 0; f < 2; f++)
+            if ((r->face >> f & 1) && (unsigned)r->which < 3) carry.stencil[f][r->which] = *r, carry.stencil[f][r->which].face = 1 << f, carry.has_stencil[f][r->which] = 1;
+        break;
+    }
+    case CG_REC_POLY_OFFSET: carry.po = *(const CgRecPolyOffset *)a; break;
+    case CG_REC_BLEND_COLOR: carry.bc = *(const CgRecBlendColor *)a; break;
+    case CG_REC_FLAG: {
+        const CgRecFlag *r = a;
+        if ((unsigned)r->flag < CG_FLAGS) carry.flag[r->flag] = *r, carry.has_flag[r->flag] = 1;
+        break;
+    }
+    case CG_REC_PRIM_RESTART: carry.pr = *(const CgRecPrimRestart *)a; break;
+    default: carry.any = carry.any; break;
+    }
+}
+
+static void carry_walk(const uint8_t *p, size_t n) {
+    for (const uint8_t *end = p + n; p + sizeof(CgRecHdr) <= end;) {
+        const CgRecHdr *h = (const CgRecHdr *)p;
+        if (h->op == CG_REC_END || h->size < sizeof *h) break;
+        carry_record(h);
+        p += h->size;
+    }
+}
+
+#define CARRY_PUT(op, T, v) do { T *r_ = cg_rec_put(cw, (op), sizeof(T)); if (r_) *r_ = (v); } while (0)
+static void carry_write(CgRecWriter *cw) {
+    if (carry.vp.n) CARRY_PUT(CG_REC_VIEWPORTS, CgRecViewports, carry.vp);
+    if (carry.sc.n) CARRY_PUT(CG_REC_SCISSORS, CgRecScissors, carry.sc);
+    if (carry.dr.n) CARRY_PUT(CG_REC_DEPTH_RANGES, CgRecDepthRanges, carry.dr);
+    for (int i = 0; i < 8; i++) if (carry.has_blend[i]) CARRY_PUT(CG_REC_STATE, CgRecState, carry.blend[i]);
+    for (int i = 0; i < CG_STATE_KINDS; i++) if (carry.has_other[i]) CARRY_PUT(CG_REC_STATE, CgRecState, carry.other[i]);
+    if (carry.va.n) CARRY_PUT(CG_REC_VATTR, CgRecVattr, carry.va);
+    if (carry.vs.n) CARRY_PUT(CG_REC_VSTREAM, CgRecVstream, carry.vs);
+    if (carry.vb.n) CARRY_PUT(CG_REC_VBUF, CgRecVbuf, carry.vb);
+    for (int s = 0; s < CG_STAGES; s++) {
+        for (int i = 0; i < CG_MAX_UBO; i++) if (carry.ubo[s][i].r.size) CARRY_PUT(CG_REC_UBO, CgRecBuf, carry.ubo[s][i]);
+        if (carry.tex[s].n) CARRY_PUT(CG_REC_TEX, CgRecHandles, carry.tex[s]);
+    }
+    for (int f = 0; f < 2; f++)
+        for (int k = 0; k < 3; k++) if (carry.has_stencil[f][k]) CARRY_PUT(CG_REC_STENCIL, CgRecStencil, carry.stencil[f][k]);
+    CARRY_PUT(CG_REC_POLY_OFFSET, CgRecPolyOffset, carry.po);
+    CARRY_PUT(CG_REC_BLEND_COLOR, CgRecBlendColor, carry.bc);
+    for (int i = 0; i < CG_FLAGS; i++) if (carry.has_flag[i]) CARRY_PUT(CG_REC_FLAG, CgRecFlag, carry.flag[i]);
+    CARRY_PUT(CG_REC_PRIM_RESTART, CgRecPrimRestart, carry.pr);
+    cg_rec_end(cw);
+}
+
+static void core_cap_snapshot(GfxCapSink *sink) {
+    static uint8_t buf[64 << 10] __attribute__((aligned(8)));
+    CgRecWriter cw = {buf, sizeof buf, 0, 0};
+    carry_write(&cw);
+    if (cw.need > sizeof buf) return;
+    sink->res(sink->u, "CGRS1", 5, buf, cw.used);
+    sink->res_count++, sink->res_bytes += cw.used;
+}
+
+static int core_cap_resource_write(const void *key, uint32_t key_len, const void *p, uint64_t n) {
+    if (key_len != 5 || memcmp(key, "CGRS1", 5) || n % 8 || !cg_rec_valid(p, n)) return 0;
+    static uint8_t *copy;   // the core reads it at submit only; kept for the run
+    free(copy);
+    if (!(copy = malloc(n))) return 0;
+    memcpy(copy, p, n);
+    carry_walk(copy, n);
+    const void *recs[1] = {copy};
+    size_t bytes[1] = {n};
+    cg_core_submit(core_get(), recs, bytes, 1);
+    rt_log("replay: the graphics state the capture started with is set again (%llu bytes)", (unsigned long long)n);
+    return 1;
+}
+
 static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_ticks) {
     (void)submitted_ticks;
     CgCore *c = core_get();
     for (;;) {
         w = (CgRecWriter){arena, arena_cap, 0, 0};
         nlater = 0;
+        CgRecFlag *o = PUT(CG_REC_FLAG, CgRecFlag);   // the device's window origin, for every batch
+        if (o) o->flag = CG_FLAG_ORIGIN_UPPER_LEFT, o->value = nvn_origin_upper_left();
         for (int i = 0; i < n; i++) walk(c, handles[i], 0);
         cg_rec_end(&w);
         if (w.need <= arena_cap) break;
@@ -505,6 +696,7 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     const void *recs[1] = {arena};
     size_t bytes[1] = {w.used};
     uint64_t f = cg_core_submit(c, recs, bytes, 1);
+    carry_walk(arena, w.used);
     cpu_side_effects();
     return f;
 }
@@ -533,6 +725,11 @@ static void core_texture_register(const dpool_ref *pool, int id, const tex_t *t,
     }
     image_of(t, &img);
     view_of(v, v != NULL, &view);
+    // the texture's own swizzle (TextureBuilderSetSwizzle) when the view sets none
+    if (!(v && v->set_swizzle)) {
+        uint8_t sw[4] = {(uint8_t)t->d.swizzle_r, (uint8_t)t->d.swizzle_g, (uint8_t)t->d.swizzle_b, (uint8_t)t->d.swizzle_a};
+        memcpy(view.swizzle, sw, 4);
+    }
     cg_core_texture(core_get(), (uint32_t)id, &img, &view);
 }
 static void core_sampler_register(const dpool_ref *pool, int id, const samp_par *s) {
@@ -586,7 +783,10 @@ static void core_write_texels(const tex_t *t, const view_t *v, const NVNcopyRegi
     cg_core_written(core_get(), i.addr, i.size);
 }
 static void core_guest_written(uint64_t addr, uint64_t size) { cg_core_written(core_get(), addr, size); }
-static void core_guest_read(uint64_t addr, uint64_t size) { (void)addr, (void)size; }   // write-back: not yet
+// The CPU reads pool storage (a capture's start, MemoryPoolInvalidateMappedRange): what the GPU wrote goes there first
+static void core_guest_read(uint64_t addr, uint64_t size) {
+    if (core) cg_core_write_back(core, addr, size);
+}
 static void core_cpu_synced(uint64_t fence) { (void)fence; }
 static void core_nothing(void) {}
 static int core_zero(void) { return 0; }
@@ -664,6 +864,8 @@ const GfxBackend gfx_core_backend = {
     .exec_frame = core_exec_frame,
     .device_text = core_device_text,
     .dump_request = core_nothing,
+    .cap_snapshot = core_cap_snapshot,
+    .cap_resource_write = core_cap_resource_write,
 };
 
 // The back end GPU=vulkan (and no GPU setting) chooses (gfx_null.c gfx_backend)

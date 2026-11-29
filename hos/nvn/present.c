@@ -117,6 +117,17 @@ void frame_step_present(uint64_t display_ns, int interval) {
 // (NVN_FORMAT_RGB10A2, an A2B10G10R10 image: red in the low 10 bits) has its codes taken as display values. A test
 // tool's picture, to compare runs with each other. alpha: keep an 8-bit image's alpha (--shot did), else every pixel is
 // opaque.
+// The window's crop of the presented texture (nvnWindowSetCrop; 0 sizes: the whole texture): what the screen shows,
+// and what the shots take (AI: The Somnium Files draws 1280x720 into a 1920x1080 texture and crops it)
+static int present_crop[4];
+void rt_present_crop(const int crop[4]) { memcpy(present_crop, crop, sizeof present_crop); }
+static void crop_of(const tex_t *t, uint32_t *cx, uint32_t *cy, uint32_t *cw, uint32_t *ch) {
+    uint32_t w = t->d.width, h = t->d.height;
+    int x = present_crop[0], y = present_crop[1], cwi = present_crop[2], chi = present_crop[3];
+    if (cwi <= 0 || chi <= 0 || x < 0 || y < 0 || (uint32_t)(x + cwi) > w || (uint32_t)(y + chi) > h) x = y = 0, cwi = (int)w, chi = (int)h;
+    *cx = (uint32_t)x, *cy = (uint32_t)y, *cw = (uint32_t)cwi, *ch = (uint32_t)chi;
+}
+
 static int shot_pixels(const tex_t *t, uint32_t ow, uint32_t oh, uint8_t *out, int alpha) {
     int fmt = t->d.format;
     int bgra = fmt == NVN_FORMAT_BGRA8 || fmt == NVN_FORMAT_BGRA8_SRGB, rgb10 = fmt == NVN_FORMAT_RGB10A2;
@@ -132,9 +143,11 @@ static int shot_pixels(const tex_t *t, uint32_t ow, uint32_t oh, uint8_t *out, i
     static float lut[1024];   // a 10-bit code to what is averaged: code / 1023
     if (rgb10 && lut[1023] != 1.0f)
         for (int i = 0; i < 1024; i++) lut[i] = (float)i / 1023.0f;
+    uint32_t cx, cy, cw, ch;
+    crop_of(t, &cx, &cy, &cw, &ch);
     for (uint32_t y = 0; y < oh; y++)
         for (uint32_t x = 0; x < ow; x++) {
-            uint32_t x0 = x * w / ow, x1 = (x + 1) * w / ow, y0 = y * h / oh, y1 = (y + 1) * h / oh;
+            uint32_t x0 = cx + x * cw / ow, x1 = cx + (x + 1) * cw / ow, y0 = cy + y * ch / oh, y1 = cy + (y + 1) * ch / oh;
             if (x1 <= x0) x1 = x0 + 1;
             if (y1 <= y0) y1 = y0 + 1;
             uint8_t *o = out + 4ull * (y * ow + x);
@@ -165,7 +178,9 @@ static int shot_pixels(const tex_t *t, uint32_t ow, uint32_t oh, uint8_t *out, i
 }
 
 static void save_shot(const tex_t *t, const char *path) {
-    uint32_t w = t->d.width, h = t->d.height;
+    uint32_t cx, cy, w, h;
+    crop_of(t, &cx, &cy, &w, &h);
+    (void)cx, (void)cy;
     uint8_t *px = malloc(4ull * w * h);
     if (!px) rt_fatal("boot: out of memory for the shot");
     if (!shot_pixels(t, w, h, px, 1))
@@ -204,7 +219,9 @@ static void series_shot(const tex_t *t, uint64_t n) {
     } else if (n < lo || n > hi || (n - lo) % step) {
         return;
     }
-    uint32_t ow = full ? t->d.width : 480, oh = full ? t->d.height : 270;
+    uint32_t cx, cy, cw, ch;
+    crop_of(t, &cx, &cy, &cw, &ch);
+    uint32_t ow = full ? cw : 480, oh = full ? ch : 270;
     uint8_t *out = malloc(4ull * ow * oh);
     if (!out) rt_fatal("boot: out of memory for a SHOTS frame");
     if (!shot_pixels(t, ow, oh, out, 0)) {   // a format shot_pixels does not convert: said once, no file

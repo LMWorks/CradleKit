@@ -246,6 +246,7 @@ typedef struct { uint64_t frames, nvn_calls, nvn_distinct, unimplemented, valida
                  draws_skipped; } GfxStats;
 GfxStats gfx_stats(void);
 void rt_frame_presented(const tex_t *t, uint64_t n);       // present.c: --seconds S ends the run at that present
+void rt_present_crop(const int crop[4]);                   // present.c: the window crop the shots take
 int rt_present_rgba(uint8_t *out, uint32_t w, uint32_t h, uint32_t *fw, uint32_t *fh);   // the last presented frame
 // ---- present pacing and the game clocks (present.c)
 void frame_step_init(void);

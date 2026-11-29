@@ -3,7 +3,9 @@
 the instructions the Orin recordings do not have, each a small program in the recordings' form (thread t's W words at
 shared word t * W, its inputs then its outputs) with the outputs computed here from the operation's definition, not
 recorded on hardware: IEEE 754 for the doubles and the directed half conversions (exact rationals), PTX's atom.cas for
-ATOMS.CAS. A difference from these is a difference from the definition, which the console follows for them. One more
+ATOMS.CAS, and for FLO's and VABSDIFF's predicates, VABSDIFF4, IMAD.WIDE / IMAD.HI and IDP with a negated C the models
+CUDA probes on an RTX 4060 (Ada) agreed with (rest on Ada alone: no Orin recording has them). A difference from these
+is a difference from the definition, which the console follows for them. One more
 op is a benchmark (CG_TEST_AMPERE_ORIN_REPEAT times its dispatch): 1,024 chained FMUL.RZ on 32,768 rows.
 
   python3 gfx/tests/ampere_extra_pack.py /Volumes/Working/tmp/cradlekit_extra.bin
@@ -248,6 +250,111 @@ def op_bench_fmul_rz(rng, steps=1024, rows=32768):
     return (f'bench_fmul_rz_{steps}', 'bench', 'uu', 'u', program(w, body), out)
 
 
+# ---- integer forms whose definitions come from CUDA probes on Ada (patched instructions in sm_89 kernels), not from
+# the Orin recordings: FLO's and VABSDIFF's predicates, VABSDIFF4, IMAD.WIDE / IMAD.HI with a negated C pair, IDP's
+# negated C
+
+def mov1(rd):
+    return insn(0x810 | G7 | rd << 16 | RZ << 24 | 1 << 32, RZ | 7 << 17 | 7 << 20 | 0xf << 23)   # IADD3 rd, RZ, 1, RZ
+
+
+def sel_p0(rd, one):
+    return insn(0x207 | G7 | rd << 16 | one << 24 | RZ << 32, RZ)   # SEL rd, one, RZ, P0
+
+
+def edge_words(rng):
+    r = rng.random()
+    if r < 0.15:
+        return rng.choice([0, 1, 0x7fffffff, 0x80000000, 0xffffffff, 0xfffffffe])
+    if r < 0.3:
+        return rng.getrandbits(rng.randrange(1, 32))
+    return rng.getrandbits(32)
+
+
+def op_flo(rng, signed, sh):
+    # FLO R6, P0, R4 (73 signed, 74 .SH); outs: R6, P0 (1 / 0): P0 whether a bit was found
+    w = 3
+    code = program(w, [lds(4, 8, 0), mov1(9),
+                       insn(0x300 | G7 | 6 << 16 | 4 << 32, signed << 9 | sh << 10),
+                       sel_p0(7, 9), sts(8, 6, 4), sts(8, 7, 8)])
+    rows = []
+    for _ in range(1024):
+        a = edge_words(rng)
+        v = a - (1 << 32) if signed and a >> 31 else a
+        if signed:
+            m = a if v >= 0 else ~a & 0xffffffff
+        else:
+            m = a
+        r = m.bit_length() - 1 if m else -1
+        found = r >= 0
+        if sh and found:
+            r = 31 - r
+        rows.append([a, r & 0xffffffff, 1 if found else 0])
+    return (f'flo_{"s" if signed else "u"}{"_sh" if sh else ""}_pred', 'int', 'u', 'uu', code, rows)
+
+
+def op_vabsdiff(rng, v4, signed, acc):
+    # VABSDIFF(4) R6, P0, R4, R5, R10; outs: R6, P0 (the carry out of the accumulation)
+    w = 5
+    hi = 10 | (0 if signed else 1) << 9 | (acc << 11 if v4 else 0) if v4 else 10 | signed << 9
+    code = program(w, [lds(4, 8, 0), lds(5, 8, 4), lds(10, 8, 8), mov1(9),
+                       insn((0x215 if v4 else 0x214) | G7 | 6 << 16 | 4 << 24 | 5 << 32, hi),
+                       sel_p0(7, 9), sts(8, 6, 12), sts(8, 7, 16)])
+
+    def sx(v, b):
+        v &= (1 << b) - 1
+        return v - (1 << b) if v >> (b - 1) else v
+    rows = []
+    for _ in range(1024):
+        a, b, c = edge_words(rng), edge_words(rng), edge_words(rng)
+        if v4:
+            ds = [abs((sx(a >> 8 * i, 8) if signed else a >> 8 * i & 255) - (sx(b >> 8 * i, 8) if signed else b >> 8 * i & 255))
+                  for i in range(4)]
+            if acc:
+                t = sum(ds) + c
+                r, p = t & 0xffffffff, int(t >> 32 != 0)
+            else:
+                r, p = sum(d << 8 * i for i, d in enumerate(ds)), 0
+        else:
+            t = abs((sx(a, 32) if signed else a) - (sx(b, 32) if signed else b)) + c
+            r, p = t & 0xffffffff, int(t >> 32 != 0)
+        rows.append([a, b, c, r, p])
+    name = ('vabsdiff4' if v4 else 'vabsdiff') + ('_s' if signed else '_u') + ('_acc' if v4 and acc else '')
+    return (name, 'int', 'uuu', 'uu', code, rows)
+
+
+def op_imad_negc(rng, hi_form, ex):
+    # IMAD.WIDE.U32 R6, R4, R5, -R10 (pair) / IMAD.HI.U32 R6, R4, R5, -R10; .X (74) with no carry in (!PT): ~C
+    w = 5 if hi_form else 6
+    code = program(w, [lds(4, 8, 0), lds(5, 8, 4), lds(10, 8, 8), lds(11, 8, 12),
+                       insn((0x227 if hi_form else 0x225) | G7 | 6 << 16 | 4 << 24 | 5 << 32,
+                            10 | 1 << 11 | ex << 10 | 7 << 17 | 0xf << 23),
+                       sts(8, 6, 16)] + ([] if hi_form else [sts(8, 7, 20)]))
+    m64 = (1 << 64) - 1
+    rows = []
+    for _ in range(1024):
+        a, b, cl, ch = edge_words(rng), edge_words(rng), edge_words(rng), edge_words(rng)
+        c = cl | ch << 32
+        c = (~c & m64) if ex else (-c & m64)
+        t = (a * b + c) & m64
+        rows.append([a, b, cl, ch, t >> 32] if hi_form else [a, b, cl, ch, t & 0xffffffff, t >> 32])
+    name = ('imad_hi' if hi_form else 'imad_wide') + ('_x_notc' if ex else '_negc')
+    return (name, 'int', 'uuuu', 'u' if hi_form else 'uu', code, rows)
+
+
+def op_idp_negc(rng):
+    # IDP.4A.U8.U8 R6, R4, R5, -R10 (75): the bytes' dot product minus c
+    w = 4
+    code = program(w, [lds(4, 8, 0), lds(5, 8, 4), lds(10, 8, 8),
+                       insn(0x226 | G7 | 6 << 16 | 4 << 24 | 5 << 32, 10 | 1 << 11), sts(8, 6, 12)])
+    rows = []
+    for _ in range(1024):
+        a, b, c = edge_words(rng), edge_words(rng), edge_words(rng)
+        d = sum((a >> 8 * k & 255) * (b >> 8 * k & 255) for k in range(4))
+        rows.append([a, b, c, (d - c) & 0xffffffff])
+    return ('idp_4a_negc', 'int', 'uuu', 'u', code, rows)
+
+
 def recorded_program(orin_pack, name):
     """the program of one recorded op from the Orin pack (ampere_orin_pack.py's output)"""
     b = open(orin_pack, 'rb').read()
@@ -287,6 +394,17 @@ def main():
     ops.append(op_dsetp(rng, 8, 'dsetp_nan', lambda a, b: math.isnan(a) or math.isnan(b)))
     ops.append(op_dsetp(rng, 13, 'dsetp_neu', lambda a, b: a != b or math.isnan(a) or math.isnan(b)))
     ops.append(op_bench_fmul_rz(rng))
+    for signed in (0, 1):
+        for sh in (0, 1):
+            ops.append(op_flo(rng, signed, sh))
+    for signed in (0, 1):
+        ops.append(op_vabsdiff(rng, False, signed, 0))
+        for acc in (0, 1):
+            ops.append(op_vabsdiff(rng, True, signed, acc))
+    for hi_form in (0, 1):
+        for ex in (0, 1):
+            ops.append(op_imad_negc(rng, hi_form, ex))
+    ops.append(op_idp_negc(rng))
     if len(sys.argv) == 3:
         rz = recorded_program(sys.argv[2], 'f2f_f16_rz')
         for rnd in (1, 2):

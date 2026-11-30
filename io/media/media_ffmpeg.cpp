@@ -441,6 +441,7 @@ static int planes_from(const AVFrame *fr, CioMediaFrame *out) {
         if (!told++) cio::log("media: pixel format %s is not handed out", av_get_pix_fmt_name((AVPixelFormat)fr->format));
         return CIO_MEDIA_ERR_DECODE;
     }
+    if (full) out->full_range = 1;
     out->n_planes = out->format == CIO_PIX_NV12 || out->format == CIO_PIX_P010 ? 2 : 3;
     int bpp = out->format == CIO_PIX_P010 || out->format == CIO_PIX_I010 ? 2 : 1;
     for (int i = 0; i < out->n_planes; i++) {

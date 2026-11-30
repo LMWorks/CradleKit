@@ -54,6 +54,8 @@ static void be_destroy(void *self) {
         vk_exec_free(v);
         for (PoolBuf &p : v->pools) vkDestroyBuffer(v->dev, p.buf, nullptr), vkFreeMemory(v->dev, p.a.mem, nullptr);
         v->pools.clear();
+        if (v->gpages) vkDestroyBuffer(v->dev, v->gpages, nullptr), vkFreeMemory(v->dev, v->gpages_a.mem, nullptr);
+        v->gpages = VK_NULL_HANDLE;
         vk_dev_destroy(v);
     }
     delete v->owner;

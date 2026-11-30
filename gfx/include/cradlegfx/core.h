@@ -263,6 +263,10 @@ typedef struct CgCoreConfig {
     // The descriptor pools' texture arrays: elements of each (texture ids 0 .. pool_textures - 1; 0: 65536), at most the
     // device's limit. A texture registered past it is never sampled (counted in the log)
     uint32_t pool_textures;
+    // The guest page table (gfx/core/README.md, "Global memory"): two windows of GPU addresses (base, bytes) whose
+    // pools' pages a stage reaches through addresses it reads (NVN 2's storage buffers in graphics stages, the pointers
+    // compute follows), mapped to the pools' device addresses. bytes 0 in both: none (such reads give zeros)
+    uint64_t guest_window[2][2];
     int log_every;            // frames between the periodic counter lines (0: 60)
     // A frame dump: every pass of frame dump_frame (1 the first) leaves its colour attachments as
     // <dump_dir>/f<frame>-b<batch>-p<pass>-c<slot>.rgba (u32 width, u32 height, RGBA8 rows: 8-bit formats only)

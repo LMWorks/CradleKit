@@ -172,6 +172,10 @@ const Frozen& frozen() {
         nan_bits = host_desc.nan_bits;
         global_table_loop = host_desc.global_table_loop;
         mma_software = false;
+        for (int w = 0; w < 2; ++w)   // (the guest page table's windows: the host's, else Grapnel's)
+            if (host_desc.guest_pages_bytes[w])
+                guest_pages_window[w][0] = host_desc.guest_pages_base[w], guest_pages_window[w][1] = host_desc.guest_pages_bytes[w];
+        static_assert(Shader::Backend::SPIRV::GUEST_PAGES_PUSH_OFFSET == CG_SHADER_PUSH_GUEST_PAGES);
         for (size_t e = 0; e < 8; ++e) mma_order_a[e] = host_desc.mma_order_given ? host_desc.mma_order_a[e] : e;
         for (size_t e = 0; e < 4; ++e) mma_order_b[e] = host_desc.mma_order_given ? host_desc.mma_order_b[e] : e;
         for (size_t e = 0; e < 4; ++e) mma_order_c[e] = host_desc.mma_order_given ? host_desc.mma_order_c[e] : e;

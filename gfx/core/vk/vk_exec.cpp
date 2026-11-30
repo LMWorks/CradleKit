@@ -667,7 +667,17 @@ void bind_pools(Enc &e, VkPipelineLayout layout, VkPipelineBindPoint at) {
     bound = layout;
 }
 
-// One push of a stage set's descriptors and its push constants (zeros) at a bind point
+// A stage set's push constants: zeros, the guest page table's address at CG_SHADER_PUSH_GUEST_PAGES where the block
+// reaches it (the stages' rescaling and render area words stay zero)
+void push_consts(Enc &e, const VkProg *vp) {
+    if (!vp->push_bytes || !vp->push_stages) return;
+    uint8_t b[256] = {};
+    uint32_t n = vp->push_bytes < 256 ? vp->push_bytes : 256;
+    if (n >= CG_SHADER_PUSH_GUEST_PAGES + 8) memcpy(b + CG_SHADER_PUSH_GUEST_PAGES, &e.v->gpages_addr, 8);
+    vkCmdPushConstants(e.cb, vp->layout, vp->push_stages, 0, n, b);
+}
+
+// One push of a stage set's descriptors and its push constants at a bind point
 void push_set(Enc &e, const Program *p, const VkProg *vp, VkPipelineBindPoint at) {
     static thread_local Writes wr;
     wr.n = 0;
@@ -676,10 +686,7 @@ void push_set(Enc &e, const Program *p, const VkProg *vp, VkPipelineBindPoint at
     if (wr.n) vkCmdPushDescriptorSetKHR(e.cb, at, vp->layout, 0, wr.n, wr.w);
     e.pools_bound[at == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0] = VK_NULL_HANDLE;   // (a push may have disturbed it)
     bind_pools(e, vp->layout, at);
-    if (vp->push_bytes && vp->push_stages) {
-        static const uint8_t zeros[256] = {};
-        vkCmdPushConstants(e.cb, vp->layout, vp->push_stages, 0, vp->push_bytes < 256 ? vp->push_bytes : 256, zeros);
-    }
+    push_consts(e, vp);
 }
 
 // The draw command itself (its index buffer bound); 0: not made (counted as skipped)
@@ -997,10 +1004,7 @@ void draw(Enc &e, const CgRecHdr *h) {
             for (uint32_t &g : e.pushed_gen) g = 0;   // (the next draw pushes its own)
         }
     }
-    if (vp->push_bytes && vp->push_stages) {
-        static const uint8_t zeros[256] = {};
-        vkCmdPushConstants(e.cb, vp->layout, vp->push_stages, 0, vp->push_bytes < 256 ? vp->push_bytes : 256, zeros);
-    }
+    push_consts(e, vp);
     if (e.b->trace) {
         State &s = e.s;
         char vb[256] = "";

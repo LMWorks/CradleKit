@@ -202,7 +202,15 @@ typedef struct CgShaderHost {
     // flushing stage's float moves into fcanonicalize, which its Metal back end cannot write (Orbitals' stages failed
     // to build). 0, the default: every mode, as before these fields
     uint8_t no_denorm_flush32, no_denorm_preserve32, no_signed_zero16, no_signed_zero32;
+    // The guest page table (global memory a stage reaches through an address no bound buffer holds: NVN 2's storage
+    // buffers in graphics stages, pointers compute stages follow): two windows of guest addresses, base and bytes,
+    // mapped 4 KiB a page by the table whose device address the renderer pushes at CG_SHADER_PUSH_GUEST_PAGES (window
+    // 0's pages first, then window 1's; an entry 0: not mapped, read as zeros). bytes 0: Grapnel's windows
+    // (0x1000000000 for 8 GiB, 0x7f00000000 for 4 GiB)
+    uint64_t guest_pages_base[2], guest_pages_bytes[2];
 } CgShaderHost;
+// Where a stage's push constants hold the guest page table's device address (a u64; the block's other words are zero)
+#define CG_SHADER_PUSH_GUEST_PAGES 48u
 
 // The pools' descriptor set (CgShaderHost.texture_pools): one runtime array per binding, every element written by the
 // renderer (a stand-in where nothing is registered). Sampled images and storage images have a binding per view type,

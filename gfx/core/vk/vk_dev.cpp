@@ -306,6 +306,9 @@ int vk_dev_init(Vk *v, const char **why) {
     f12.shaderStorageImageArrayNonUniformIndexing = f12_have.shaderStorageImageArrayNonUniformIndexing;
     f12.shaderUniformTexelBufferArrayNonUniformIndexing = f12_have.shaderUniformTexelBufferArrayNonUniformIndexing;
     f12.shaderStorageTexelBufferArrayNonUniformIndexing = f12_have.shaderStorageTexelBufferArrayNonUniformIndexing;
+    // the guest page table (vk_mem.cpp): buffer device addresses, when the front end gave windows
+    v->has_bda = (v->cfg->guest_window[0][1] || v->cfg->guest_window[1][1]) && f12_have.bufferDeviceAddress;
+    f12.bufferDeviceAddress = v->has_bda ? VK_TRUE : VK_FALSE;
     if (!f12_have.runtimeDescriptorArray || !f12_have.descriptorBindingPartiallyBound ||
         !f12_have.descriptorBindingSampledImageUpdateAfterBind || !f12_have.shaderSampledImageArrayNonUniformIndexing ||
         !f12_have.descriptorBindingUpdateUnusedWhilePending) {
@@ -375,6 +378,10 @@ int vk_dev_init(Vk *v, const char **why) {
     sh.fetch_bounds = v->props.vendorID != 0x10de;   // NVIDIA's GPUs answer out-of-bounds fetches with zero themselves
     // textures, samplers, storage images and texel buffers through the descriptor pools (vk_pool.cpp)
     sh.texture_pools = 1;
+    if (v->has_bda)
+        for (int w = 0; w < 2; w++)
+            v->win[w][0] = sh.guest_pages_base[w] = v->cfg->guest_window[w][0],
+            v->win[w][1] = sh.guest_pages_bytes[w] = v->cfg->guest_window[w][1] / 4096 * 4096;
     sh.storage_image_nonuniform = (uint8_t)f12_have.shaderStorageImageArrayNonUniformIndexing;
     sh.uniform_texel_nonuniform = (uint8_t)f12_have.shaderUniformTexelBufferArrayNonUniformIndexing;
     sh.storage_texel_nonuniform = (uint8_t)f12_have.shaderStorageTexelBufferArrayNonUniformIndexing;
@@ -456,6 +463,20 @@ int vk_dev_init(Vk *v, const char **why) {
         return 0;
     }
     memset(v->zero_a.map, 0, 65536);
+    if (v->has_bda) {   // the guest page table: one u64 a page of the two windows, zeros (nothing mapped)
+        uint64_t bytes = (v->win[0][1] / 4096 + v->win[1][1] / 4096) * 8;
+        v->gpages = bytes ? vk_buffer(v, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &v->gpages_a)
+                         : VK_NULL_HANDLE;
+        if (v->gpages) {
+            memset(v->gpages_a.map, 0, bytes);
+            VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, v->gpages};
+            v->gpages_addr = vkGetBufferDeviceAddress(v->dev, &ai);
+        }
+        vk_log(v, "core: guest page table: %s (%#llx + %llu MiB, %#llx + %llu MiB; %.1f MiB)", v->gpages ? "made" : "NO MEMORY",
+               (unsigned long long)v->win[0][0], (unsigned long long)(v->win[0][1] >> 20), (unsigned long long)v->win[1][0],
+               (unsigned long long)(v->win[1][1] >> 20), bytes / 1048576.0);
+    }
     if (v->window) {
         VkSemaphoreCreateInfo bs = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         for (auto &s : v->sc_acquire) vkCreateSemaphore(v->dev, &bs, nullptr, &s);
@@ -500,7 +521,10 @@ int vk_alloc(Vk *v, VkMemoryRequirements req, VkMemoryPropertyFlags want, VkMemo
         for (uint32_t i = 0; i < v->mp.memoryTypeCount; i++) {
             VkMemoryPropertyFlags f = v->mp.memoryTypes[i].propertyFlags;
             if (!(req.memoryTypeBits >> i & 1) || (f & want) != want || (pass == 0 && (f & avoid))) continue;
-            VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, i};
+            // (buffer device addresses: every allocation may hold a buffer that has one; the guest page table)
+            VkMemoryAllocateFlagsInfo fl = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr,
+                                            VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
+            VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, v->has_bda ? &fl : nullptr, req.size, i};
             if (vkAllocateMemory(v->dev, &ai, nullptr, &a->mem)) continue;
             if (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) vkMapMemory(v->dev, a->mem, 0, VK_WHOLE_SIZE, 0, &a->map);
             return 1;

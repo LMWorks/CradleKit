@@ -1084,12 +1084,13 @@ void EmitContext::DefineWriteStorageCasLoopFunction(const Info& info) {
 }
 
 // (longshot) The page table of guest memory for pointers no bound buffer holds: 4 KB pages from this base, a device address each
-constexpr unsigned long long kGuestPagesBase = 0x1000000000ull;
-constexpr unsigned long long kGuestPagesBytes = 8ull << 30;
+// ((cradlekit) the windows are the host's, CgShaderHost.guest_pages_*: these are their defaults, mma_layout.h)
+#define kGuestPagesBase (guest_pages_window[0][0])
+#define kGuestPagesBytes (guest_pages_window[0][1])
 // (a second window, its entries after the first's: the pools the game's GPU allocator puts at 0x7fxxxxxxxx, where its storage
 // buffers are. Pointers there read 0 with the first alone)
-constexpr unsigned long long kGuestPagesBase2 = 0x7f00000000ull;
-constexpr unsigned long long kGuestPagesBytes2 = 4ull << 30;
+#define kGuestPagesBase2 (guest_pages_window[1][0])
+#define kGuestPagesBytes2 (guest_pages_window[1][1])
 
 void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
     if (!info.uses_global_memory || !profile.support_int64) {

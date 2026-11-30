@@ -8,6 +8,25 @@
 
 namespace cg {
 
+// The guest page table's entries of [addr, addr + size): the pool's device address there (buf from base), or 0
+static void pages_map(Vk *v, uint64_t addr, uint64_t size, VkBuffer buf) {
+    if (!v->gpages) return;
+    uint64_t dev = 0;
+    if (buf) {
+        VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf};
+        dev = vkGetBufferDeviceAddress(v->dev, &ai);
+    }
+    uint64_t *t = (uint64_t *)v->gpages_a.map, first = 0;
+    for (int w = 0; w < 2; first += v->win[w][1] / 4096, w++) {
+        uint64_t lo = addr > v->win[w][0] ? addr : v->win[w][0];
+        uint64_t hi = addr + size < v->win[w][0] + v->win[w][1] ? addr + size : v->win[w][0] + v->win[w][1];
+        for (uint64_t a = (lo + 4095) / 4096 * 4096; a + 4096 <= hi; a += 4096) {   // (whole pages of the pool only)
+            t[first + (a - v->win[w][0]) / 4096] = buf ? dev + (a - addr) : 0;
+            v->gpages_mapped += buf ? 1 : -1;
+        }
+    }
+}
+
 void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, int cpu_visible) {
     for (const PoolBuf &p : v->pools)
         if (p.addr == addr) return;
@@ -19,6 +38,7 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, int cpu_visible) {
                            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                            // (buffer textures and images in the pools: texel buffer views of the pool's bytes)
                            VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+    if (v->has_bda) u |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;   // (the guest page table's entries)
     p.buf = vk_buffer(v, size, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &p.a);
     if (!p.buf) {
         vk_log(v, "core: no device memory for a pool of %.1f MiB at %#llx", size / 1048576.0, (unsigned long long)addr);
@@ -27,12 +47,14 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, int cpu_visible) {
     size_t i = 0;
     while (i < v->pools.size() && v->pools[i].addr < addr) i++;
     v->pools.insert(v->pools.begin() + (ptrdiff_t)i, p);
+    pages_map(v, addr, size, p.buf);
 }
 
 void vk_mem_pool_remove(Vk *v, uint64_t addr) {
     for (size_t i = 0; i < v->pools.size(); i++)
         if (v->pools[i].addr == addr) {
             vkDeviceWaitIdle(v->dev);   // rare: a pool goes when the game is done with it
+            pages_map(v, v->pools[i].addr, v->pools[i].size, VK_NULL_HANDLE);
             vkDestroyBuffer(v->dev, v->pools[i].buf, nullptr);
             vkFreeMemory(v->dev, v->pools[i].a.mem, nullptr);
             v->pools.erase(v->pools.begin() + (ptrdiff_t)i);

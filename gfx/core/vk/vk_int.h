@@ -61,7 +61,8 @@ namespace cg {
     X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateGraphicsPipelines) X(vkDestroyPipeline)                \
     X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) X(vkCmdBindPipeline)                \
     X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets)         \
-    X(vkCmdBindDescriptorSets) X(vkCreateBufferView) X(vkDestroyBufferView) X(vkCmdDispatchIndirect)
+    X(vkCmdBindDescriptorSets) X(vkCreateBufferView) X(vkDestroyBufferView) X(vkCmdDispatchIndirect)                \
+    X(vkGetBufferDeviceAddress)
 
 #define CG_VK_DECL(n) extern PFN_##n n;
 CG_VK_GLOBAL(CG_VK_DECL) CG_VK_INSTANCE(CG_VK_DECL) CG_VK_DEVICE(CG_VK_DECL)
@@ -257,6 +258,14 @@ struct Vk {
     std::vector<Img *> pool_img;                 // the image of each texture id written (prepared every batch)
     std::unordered_map<uint64_t, VkBufferView> texel_views;   // buffer textures' views, by address, size and format
     uint64_t pool_writes = 0, pool_overflow = 0, pool_unsupported = 0;
+    // The guest page table (vk_mem.cpp; CgCoreConfig.guest_window): a device address per 4 KiB page of the two
+    // windows (window 0's pages first), the pools' pages mapped, the rest 0; its own address pushed to every stage at
+    // CG_SHADER_PUSH_GUEST_PAGES. has_bda: buffer device addresses (pools made with them)
+    int has_bda = 0;
+    uint64_t win[2][2] = {};
+    VkBuffer gpages = VK_NULL_HANDLE;
+    Alloc gpages_a;
+    uint64_t gpages_addr = 0, gpages_mapped = 0;
 };
 
 // vk_dev.cpp

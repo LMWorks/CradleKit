@@ -18,6 +18,7 @@
 
 #include "platform.h"
 #include "darwin_int.h"
+#include "window_os.h"
 
 // fsync on macOS hands the data to the drive, which may keep it in its cache across a power loss; F_FULLFSYNC asks
 // the drive to write it out. Some file systems (network, FAT) refuse that: plain fsync then.
@@ -240,7 +241,10 @@ int64_t plat_file_pread(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
     // 29/11/2026). A read is idempotent: opened and made again; a buffer that stays read-only (a frozen region) still
     // answers -2.
     for (int tries = 0;; tries++) {
-        plat_mem_kernel_write(buf, n);
+        if (n && ck_win_contains((uint64_t)(uintptr_t)buf))
+            plat_win_kernel_access((uint64_t)(uintptr_t)buf, n, 1);
+        else
+            plat_mem_kernel_write(buf, n);
         do k = pread(fd_of(f), buf, n, (off_t)off);
         while (k < 0 && errno == EINTR);
         if (k >= 0 || errno != EFAULT || tries == 8) break;

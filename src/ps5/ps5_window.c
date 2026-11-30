@@ -359,14 +359,19 @@ void *ck_os_table(uint64_t size, const char **why) {
 
 int ck_os_commit(uint64_t h, uint64_t n, int prot) {
     if (!n || !inside(h, n)) return 0;
-    uint64_t e = h + n;
+    uint64_t e = h + n, ua0 = h & ~(UNIT - 1);
+    uint64_t n_units = ((e - 1) & ~(UNIT - 1)) / UNIT - ua0 / UNIT + 1;
+    uint8_t fresh_stack[256];
+    uint8_t *fresh_map = n_units <= sizeof fresh_stack ? fresh_stack : calloc((size_t)n_units, 1);
+    if (!fresh_map) return 0;
+    if (fresh_map == fresh_stack) memset(fresh_stack, 0, (size_t)n_units);
     int ok = 1;
     Run r = {0};
-    for (uint64_t ua = h & ~(UNIT - 1); ua < e; ua += UNIT) {
+    for (uint64_t ua = ua0, ui = 0; ua < e; ua += UNIT, ui++) {
         uint32_t *c = ucell(ua);
         if (!c) {
             ok = 0, run_flush(&r);
-            continue;
+            break;
         }
         int fresh = 0;
         if (!(*c & U_BACKED)) {
@@ -375,12 +380,13 @@ int ck_os_commit(uint64_t h, uint64_t n, int prot) {
             if (err) {
                 note(err, ua);
                 ok = 0, run_flush(&r);
-                continue;
+                break;
             }
             uset(c, U_BACKED | (uint32_t)((uint64_t)start / UNIT));
             uint64_t now = __atomic_add_fetch(&P.units, 1, __ATOMIC_RELAXED), pk = __atomic_load_n(&P.peak, __ATOMIC_RELAXED);
             while (now > pk && !__atomic_compare_exchange_n(&P.peak, &pk, now, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
             fresh = 1;
+            fresh_map[ui] = 1;
         }
         int pin = (*c & U_PINNED) != 0;
         for (uint64_t hp = ua; hp < ua + UNIT; hp += HPG) {
@@ -400,6 +406,17 @@ int ck_os_commit(uint64_t h, uint64_t n, int prot) {
     }
     run_flush(&r);
     if (r.err) note(r.err, h), ok = 0;
+    if (!ok) {
+        // Roll back units newly backed in this failed commit so direct memory is not leaked
+        // (window.c leaves H_BACKED unset when ck_os_commit returns 0).
+        for (uint64_t ui = 0; ui < n_units; ui++) {
+            if (!fresh_map[ui]) continue;
+            uint64_t ua = ua0 + ui * UNIT;
+            uint32_t *c = ucell(ua);
+            if (c && (*c & U_BACKED) && !(*c & U_PINNED)) unback(ua, c);
+        }
+    }
+    if (fresh_map != fresh_stack) free(fresh_map);
     return ok;
 }
 

@@ -37,7 +37,12 @@ SDL_Window *g_win;
 uint32_t g_ev_base;   // SDL_RegisterEvents: the user events below
 enum { EV_RUN, EV_POST, EV_WAKE, EV_CLOSE, EV_COUNT };
 PlatEvent g_video_ready;
-PlatOnce g_ready_once = PLAT_ONCE_INIT, g_thread_once = PLAT_ONCE_INIT;
+PlatOnce g_ready_once = PLAT_ONCE_INIT;
+#if defined(__APPLE__)
+PlatOnce g_main_init_once = PLAT_ONCE_INIT;   // video_init on the main thread
+#else
+PlatOnce g_thread_once = PLAT_ONCE_INIT;
+#endif
 int g_video_ok, g_open_ok;
 uint32_t g_window_tid;
 volatile int32_t g_density_milli = 1000, g_cursor_pending, g_minimized;
@@ -256,7 +261,7 @@ void video_init(void) {
     // Enter is the Plus button and F10 is the menu's: no system menu key, no Alt+F4 handling beyond closing
     SDL_SetHint(SDL_HINT_WINDOWS_ENABLE_MENU_MNEMONICS, "0");
 #endif
-    g_video_ok = SDL_InitSubSystem(SDL_INIT_VIDEO);
+    __atomic_store_n(&g_video_ok, SDL_InitSubSystem(SDL_INIT_VIDEO) ? 1 : 0, __ATOMIC_RELEASE);
     // The OS layer's clipboard (plat_clipboard_set: the menus' "copy") goes to SDL's from here on, so no runtime has
     // to register it; Windows has a native default before that (CradleKit src/win32/win32_sys.c).
     if (g_video_ok) plat_clipboard_hook(sdl_clipboard_set);
@@ -297,25 +302,27 @@ void window_main(void *) {
 }
 #endif
 
+#if !defined(__APPLE__)
 void video_start(void *) {
     plat_once(&g_ready_once, ready_init, NULL);
-#if defined(__APPLE__)
-    // A probe or test on the main thread initialises video itself, without the event loop; the game's thread waits for
-    // cio_window_main_thread.
-    if (on_main_thread()) {
-        video_init();
-        return;
-    }
-    plat_event_wait(&g_video_ready);
-#else
     if (!plat_thread_spawn(window_main, NULL, "window", 0)) cio::fatal("window: cannot start the window thread");
     plat_event_wait(&g_video_ready);
-#endif
 }
+#endif
 
 int video_up(void) {
+#if defined(__APPLE__)
+    plat_once(&g_ready_once, ready_init, NULL);
+    if (on_main_thread()) {
+        plat_once(&g_main_init_once, [](void *) { video_init(); }, NULL);
+    } else {
+        plat_event_wait(&g_video_ready);
+    }
+    return __atomic_load_n(&g_video_ok, __ATOMIC_ACQUIRE);
+#else
     plat_once(&g_thread_once, video_start, NULL);
-    return g_video_ok;
+    return __atomic_load_n(&g_video_ok, __ATOMIC_ACQUIRE);
+#endif
 }
 
 // ---- Backend
@@ -333,8 +340,7 @@ int s_init(const CioWindowConfig *) {
 int s_main_thread(void) {
 #if defined(__APPLE__)
     plat_once(&g_ready_once, ready_init, NULL);
-    plat_once(&g_thread_once, [](void *) {}, NULL);
-    video_init();
+    plat_once(&g_main_init_once, [](void *) { video_init(); }, NULL);   // once, if a probe here already did it
     if (!cfg().headless) window_loop();
     for (;;) plat_sleep_ms(1000);   // no video: the game's thread ends the process
 #endif

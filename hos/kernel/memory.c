@@ -34,15 +34,20 @@
 // their heap from TotalMemorySize (GetInfo 6, the pool below). The heap is committed as the game asks (SetHeapSize),
 // and Windows commit charge only grows with it.
 #ifdef __APPLE__
-// macOS maps nothing between 63 GiB and 448 GiB (a kernel guard region), so the stack and heap block, the alias
-// region and the module window all share the 64 GiB from 448 GiB to 2^39, in whatever holes libmalloc has left. The
-// block still holds the 768 MiB of stack and heap offset plus the 12 GiB heap cap, so it is 13 GiB here; the alias
-// region is ALIAS_SIZE at most, since the 64 GiB of the other hosts fit in no hole of this window.
+// macOS maps nothing between 63 GiB and 448 GiB (a kernel guard region). Below 63 GiB the process image, dyld's shared
+// region and libmalloc leave holes (12-27 GiB free in a fresh process on an M4, 2026-12-01); the 64 GiB from 448 GiB
+// to 2^39 hold the module window and are otherwise free. The stack and heap block (the 768 MiB of stack and heap
+// offset plus the 12 GiB heap cap: 13 GiB) goes into a hole below 63 GiB when there is one, so the alias region can
+// take what is above the modules: Orbitals (Switch 2) reserves a 62 GiB address region in it (os::AllocateAddressRegion)
+// before nnMain. Without such a hole the block goes above the modules too, and the alias region shrinks to fit.
 #define LOW_SIZE (13 * GiB)
+#define LOW_HOLES_END (63 * GiB)
 // The alias region is where the game maps its pools, so it has to hold a pool-sized alias: ALIAS_MIN leaves room for
-// the offsets those aliases are mapped at, ALIAS_SIZE is what a window with room gives, and mem_init steps down to
-// the largest that fits, logging when it does.
-#define ALIAS_SIZE (16 * GiB)
+// the offsets those aliases are mapped at. mem_init takes the whole room above the host-function window (63.5 GiB from
+// 2 MiB past it) when it is free, else steps down to the largest that fits, logging when it is under that room.
+// Orbitals needs nearly all of it: its SDK (21.4.2) takes a ~1 GiB node area at the start of the alias region
+// (AddressRegionManager) and Unreal then the 62 GiB region (orbitals-cradle runtime/core/memory/memory.c alias_above).
+#define ALIAS_SIZE (64 * GiB)   // the cap; the room above the host-function window is less
 #define ALIAS_MIN (10 * GiB)
 #else
 #define LOW_SIZE (16 * GiB)
@@ -922,19 +927,21 @@ void mem_init(void) {
         alias_page_count = asize / PAGE;
     } else {
 #ifdef __APPLE__
-    // Nothing below the module window is mappable on macOS, so both regions go into the holes above the host-function
-    // window: plat_mem_reserve_in walks the region list and skips whatever the system and libmalloc already hold
-    // there, and a fresh process (reexec_or_fail) gets a fresh layout when this one's holes are too small. The block
-    // goes first: it is the fixed size the heap cap needs, and the alias region fits above it more often than below.
-    if (!plat_mem_reserve_in(RT_HOSTFN_BASE + RT_HOSTFN_SIZE, RT_ADDRESS_LIMIT, LOW_SIZE, GiB, 1, &low))
-        reexec_or_fail("a 13 GiB stack and heap block above the modules");
+    // The block first, in a hole below 63 GiB, else above the host-function window; then the alias region above the
+    // host-function window. plat_mem_reserve_in walks the region list and skips whatever the system and libmalloc
+    // already hold there, and a fresh process (reexec_or_fail) gets a fresh layout when this one's holes are too small.
+    if (!plat_mem_reserve_in(LOW_SEARCH_FROM, LOW_HOLES_END, LOW_SIZE, GiB, 1, &low) &&
+        !plat_mem_reserve_in(RT_HOSTFN_BASE + RT_HOSTFN_SIZE, RT_ADDRESS_LIMIT, LOW_SIZE, GiB, 1, &low))
+        reexec_or_fail("a 13 GiB stack and heap block below 63 GiB or above the modules");
+    // From the whole room above the host-function window down, in GiB steps.
+    uint64_t room = (RT_ADDRESS_LIMIT - align_up(RT_HOSTFN_BASE + RT_HOSTFN_SIZE, ALIAS_ALIGN)) & ~(uint64_t)(ALIAS_ALIGN - 1);
     asize = 0;
-    for (uint64_t s = ALIAS_SIZE; s >= ALIAS_MIN && !asize; s -= 2 * GiB)
+    for (uint64_t s = room < ALIAS_SIZE ? room : ALIAS_SIZE; s >= ALIAS_MIN && !asize; s = (s - 1) & ~(GiB - 1))
         if (plat_mem_reserve_in(RT_HOSTFN_BASE + RT_HOSTFN_SIZE, RT_ADDRESS_LIMIT, s, ALIAS_ALIGN, 1, &alias)) asize = s;
     if (!asize) reexec_or_fail("a 10 GiB alias region above the modules");
-    if (asize != ALIAS_SIZE)
+    if (asize != (room < ALIAS_SIZE ? room : ALIAS_SIZE))
         rt_log("mem: alias region %llu MiB: the holes above the modules hold no %llu MiB one",
-               (unsigned long long)(asize >> 20), (unsigned long long)(ALIAS_SIZE >> 20));
+               (unsigned long long)(asize >> 20), (unsigned long long)((room < ALIAS_SIZE ? room : ALIAS_SIZE) >> 20));
     alias_page_count = asize / PAGE;
 #else
     for (uint64_t at = LOW_SEARCH_FROM; at + LOW_SIZE <= mods_lo && !low; at += GiB)

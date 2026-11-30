@@ -67,17 +67,18 @@ struct Puller {
     // at the top of a word, then copies of itself shifted by b, 2b, 4b, 8b, 16b (32 bits from c's leading one for
     // any b >= 2). 2 <= b <= 16
     IR::U32 Normalized(const IR::U32& c, const IR::U32& b) {
-        const IR::U32 d{ir.ISub(ir.ShiftLeftLogical(Imm(1), b), Imm(1))};
+        const IR::U32 bc{ir.UMin(b, Imm(16))};   // keep shift counts in range even when Select discards this arm
+        const IR::U32 d{ir.ISub(ir.ShiftLeftLogical(Imm(1), bc), Imm(1))};
         const IR::U32 length{ir.IAdd(IR::U32{ir.FindUMsb(c)}, Imm(1))};
         // (c == 0: length 0, a shift of 32, its result selected away below; kept in range all the same)
         IR::U32 pattern{ir.ShiftLeftLogical(c, ir.UMin(ir.ISub(Imm(32), length), Imm(31)))};
         for (u32 i = 0; i < 5; ++i) {
-            const IR::U32 s{ir.ShiftLeftLogical(b, Imm(i))};
+            const IR::U32 s{ir.ShiftLeftLogical(bc, Imm(i))};
             const IR::U32 copy{Sel(ir.ILessThan(s, Imm(32), false),
                                    ir.ShiftRightLogical(pattern, ir.UMin(s, Imm(31))), Imm(0))};
             pattern = ir.BitwiseOr(pattern, copy);
         }
-        const IR::U32 exponent{ir.ISub(Imm(126), ir.ISub(b, length))};   // (127 - (b - length + 1))
+        const IR::U32 exponent{ir.ISub(Imm(126), ir.ISub(bc, length))};   // (127 - (b - length + 1))
         const IR::U32 mantissa{ir.BitwiseAnd(ir.ShiftRightLogical(pattern, Imm(8)), Imm(0x7fffff))};
         const IR::U32 round{ir.BitwiseAnd(ir.ShiftRightLogical(pattern, Imm(7)), Imm(1))};
         const IR::U32 value{ir.IAdd(ir.BitwiseOr(ir.ShiftLeftLogical(exponent, Imm(23)), mantissa), round)};
@@ -115,18 +116,22 @@ struct Puller {
         const IR::U32 element{Sel(Eq(divisor, 0), vertex, per_instance)};
         const IR::U32 address{ir.IAdd(offset, ir.IMul(element, stride))};
         // five words from the aligned one (an element is at most 16 bytes), each kept inside the bound range
+        const IR::U1 empty{Eq(bound, 0)};
         const IR::U32 first{ir.ShiftRightLogical(address, Imm(2))};
-        const IR::U32 last{ir.ISub(ir.ShiftRightLogical(ir.UMin(bound, Imm(0xfffffffcu)), Imm(2)), Imm(1))};
+        const IR::U32 last{Sel(empty, Imm(0), ir.ShiftRightLogical(ir.ISub(bound, Imm(1)), Imm(2)))};
         std::array<IR::U32, 5> w;
         for (u32 i = 0; i < 5; ++i) {
-            const IR::U32 at_word{ir.UMin(ir.IAdd(first, Imm(i)), last)};
-            w[i] = Sel(ir.ILessThan(bound, Imm(4), false), Imm(0), Load(data, ir.ShiftLeftLogical(at_word, Imm(2))));
+            const IR::U32 idx{ir.IAdd(first, Imm(i))};
+            const IR::U1 wrap{ir.ILessThan(idx, first, false)};
+            const IR::U32 at_word{Sel(empty, Imm(0), Sel(wrap, last, ir.UMin(idx, last)))};
+            w[i] = Sel(empty, Imm(0), Load(data, ir.ShiftLeftLogical(at_word, Imm(2))));
         }
         const IR::U32 sh{ir.ShiftLeftLogical(ir.BitwiseAnd(address, Imm(3)), Imm(3))};
         const IR::U1 aligned{Eq(sh, 0)};
+        const IR::U32 rsh{Sel(aligned, Imm(0), ir.ISub(Imm(32), sh))};
         std::array<IR::U32, 4> e;
         for (u32 i = 0; i < 4; ++i) {
-            const IR::U32 joined{ir.BitwiseOr(ir.ShiftRightLogical(w[i], sh), ir.ShiftLeftLogical(w[i + 1], ir.ISub(Imm(32), sh)))};
+            const IR::U32 joined{ir.BitwiseOr(ir.ShiftRightLogical(w[i], sh), ir.ShiftLeftLogical(w[i + 1], rsh))};
             e[i] = Sel(aligned, w[i], joined);
         }
         // bits a component: 8, 16, 32
@@ -156,7 +161,7 @@ struct Puller {
             const IR::U32 rs{ir.BitFieldExtract(src, off, width, true)};
             // float: 32-bit as is, 16-bit and 11 / 10-bit through the small float decoding
             const IR::U32 f16{SmallFloat(ru, Imm(10), Imm(1))};
-            const IR::U32 f1110{SmallFloat(ru, ir.ISub(width, Imm(5)), Imm(0))};
+            const IR::U32 f1110{SmallFloat(ru, Sel(p111110, ir.ISub(width, Imm(5)), Imm(6)), Imm(0))};
             const IR::U32 as_float{Sel(p111110, f1110, Sel(Eq(size, SIZE_16), f16, ru))};
             // normalised: c / (2^w - 1), max(c / (2^(w-1) - 1), -1)
             const IR::U32 dn_s{ir.ISub(ir.ShiftLeftLogical(Imm(1), ir.ISub(width, Imm(1))), Imm(1))};

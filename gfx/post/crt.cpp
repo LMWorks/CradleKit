@@ -23,7 +23,7 @@ CgResult cg_crt_create(CgPass *p) {
 
 CgResult cg_crt_resize(CgPass *p) {
     if (!p->max_out.width || !p->max_out.height) return CG_OK;   // (nothing of this size is needed yet)
-    uint32_t w = p->max_out.width / 2, h = p->max_out.height / 2;
+    uint32_t w = (p->max_out.width + 1) / 2, h = (p->max_out.height + 1) / 2;
     if (h > 720) h = 720;
     VkResult r = cg_img_create(p->ctx, &p->work[0], VK_FORMAT_R8G8B8A8_UNORM, w ? w : 1, h ? h : 1,
                                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);

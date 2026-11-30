@@ -8,8 +8,15 @@ either re-emitted as inline assembly (simd='asm', AArch64 hosts), with guest V r
 loaded from / stored to the Cpu struct around each batch, so their semantics are
 bit-exact by construction, or lowered to portable C (simd='c', cradlelift/simd_c.py + rt/simd.h).
 Emitted behaviour that differs between games comes from an Options (cradlelift/options.py).
+
+Each instruction's C is built as a cradlelift/sem.py tree (Insn.sem), which prints the C text (Insn.code, .cond and
+.target stay that text) and which the LLVM IR backend (cradlelift/ir.py) lowers. simd_c.py still writes text, kept as
+sem.Raw.
 """
 from .options import Options
+from .sem import (CPU, INT, REGS, SP, U32, U64, U128, ZERO32, ZERO64, AddrOf, Assign, Bin, Block, Call, Cast, Comment, Cond,
+                  Decl, Discard, Do, Expr, Field, Host, If, Lit, Load, Mark, Paren, Ptr, RawExpr, Reg, Select, Seq, Stmt,
+                  Store, Sym, Un, Var, dec, hxl)
 
 # Cpu struct offsets (must match rt/cpu.h)
 OFF_X = 0
@@ -79,19 +86,22 @@ def hx(v):
 # ---------------------------------------------------------------- register helpers
 
 def X(r):
-    return '0ull' if r == 31 else f'c->x[{r}]'
+    return ZERO64 if r == 31 else REGS[r]
 
 
 def XS(r):
-    return 'c->sp' if r == 31 else f'c->x[{r}]'
+    return REGS[r]   # REGS[31] is SP
+
+
+WREGS = [Cast('uint32_t', REGS[r]) for r in range(31)] + [ZERO32]
 
 
 def W(r):
-    return '0u' if r == 31 else f'(uint32_t)c->x[{r}]'
+    return WREGS[r]
 
 
 def WS(r):
-    return '(uint32_t)c->sp' if r == 31 else f'(uint32_t)c->x[{r}]'
+    return Cast('uint32_t', REGS[r])
 
 
 def R(sf, r, sp=False):
@@ -101,50 +111,66 @@ def R(sf, r, sp=False):
 
 
 def set_reg(sf, r, expr, sp=False):
-    """Statement writing expr to Rd (zero-extending 32-bit results)."""
+    """Statement writing expr to Rd (zero-extending 32-bit results). expr: a sem expression, or C text (simd_c.py)."""
+    if isinstance(expr, str):
+        expr = RawExpr(expr)
     if r == 31 and not sp:
-        return f'(void)({expr});'
-    dst = 'c->sp' if r == 31 else f'c->x[{r}]'
-    if sf:
-        return f'{dst} = (uint64_t)({expr});'
-    return f'{dst} = (uint32_t)({expr});'
+        return Discard(expr)
+    return Assign(REGS[r], Cast('uint64_t' if sf else 'uint32_t', expr, paren=True))
+
+
+def ty(sf):
+    """The result type of a helper of the operation size."""
+    return U64 if sf else U32
+
+
+def uint(size):
+    return f'uint{size}_t'
 
 
 def shift_expr(sf, val, typ, amt):
     if amt == 0 and typ != 3:
         return val
     if typ == 0:
-        return f'({val} << {amt})'
+        return Bin('<<', val, dec(amt), paren=True)
     if typ == 1:
-        return f'({val} >> {amt})'
+        return Bin('>>', val, dec(amt), paren=True)
     if typ == 2:
-        return f'(uint64_t)((int64_t){val} >> {amt})' if sf else f'(uint32_t)((int32_t){val} >> {amt})'
-    return f'ROR{64 if sf else 32}({val}, {amt})'
+        s = 64 if sf else 32
+        return Cast(uint(s), Bin('>>', Cast(f'int{s}_t', val), dec(amt), paren=True))
+    return Call(f'ROR{64 if sf else 32}', [val, dec(amt)], ty(sf))
+
+
+EXTEND = {0: ('uint8_t',), 1: ('uint16_t',), 2: ('uint32_t',), 4: ('int64_t', 'int8_t'), 5: ('int64_t', 'int16_t'),
+          6: ('int64_t', 'int32_t')}
 
 
 def extend_expr(r, option, shift):
-    base = X(r)
-    e = {
-        0: f'(uint64_t)(uint8_t){base}',
-        1: f'(uint64_t)(uint16_t){base}',
-        2: f'(uint64_t)(uint32_t){base}',
-        3: base,
-        4: f'(uint64_t)(int64_t)(int8_t){base}',
-        5: f'(uint64_t)(int64_t)(int16_t){base}',
-        6: f'(uint64_t)(int64_t)(int32_t){base}',
-        7: base,
-    }[option]
-    return f'({e} << {shift})' if shift else e
+    e = X(r)
+    for spell in reversed(EXTEND.get(option, ())):
+        e = Cast(spell, e)
+    if option in EXTEND:
+        e = Cast('uint64_t', e)
+    return Bin('<<', e, dec(shift), paren=True) if shift else e
 
 
 # ---------------------------------------------------------------- instruction classes
 
 class Insn:
     """Result of lifting one instruction."""
-    __slots__ = ('kind', 'code', 'target', 'cond', 'asm')
+    __slots__ = ('kind', 'code', 'target', 'cond', 'asm', 'sem')
 
     def __init__(self, kind, code='', target=None, cond=None, asm=None):
         self.kind = kind      # 'op', 'asm', 'b', 'bcond', 'bl', 'blr', 'br', 'ret', 'trap'
+        # sem: the cradlelift/sem.py tree of code ('op', 'trap'), of cond ('bcond') or of the register target ('br',
+        # 'blr'); None for text the tree does not model (simd_c.py, the asm path) and for direct branches.
+        self.sem = None
+        if isinstance(code, Stmt):
+            self.sem, code = code, code.s
+        if isinstance(cond, Expr):
+            self.sem, cond = cond, cond.s
+        if isinstance(target, Expr):
+            self.sem, target = target, target.s
         self.code = code      # C statements (for 'op'), or condition expr for 'bcond'
         self.target = target  # branch target (int) or register expr
         self.cond = cond
@@ -164,10 +190,22 @@ class AsmInsn:
 
 
 def mark_text(opt, addr, n, rn=None):
-    """Lifter.mark, for the FP/SIMD stores too (simd_c.py)."""
+    """Lifter.mark as text, for the FP/SIMD stores (simd_c.py) and gen.py's guard stores."""
     if not opt.dirty_marks or rn == 31 and opt.dirty_marks_skip != 'none':
         return ''
     return f' RT_MARK({addr}, {n});'
+
+
+def mark_node(opt, addr, n, rn=None):
+    """mark_text as a sem.Mark (None without one): addr an expression, n a byte count."""
+    if not opt.dirty_marks or rn == 31 and opt.dirty_marks_skip != 'none':
+        return None
+    return Mark(addr, dec(n))
+
+
+ORDER = {k: Sym(k) for k in ('__ATOMIC_RELAXED', '__ATOMIC_RELEASE', '__ATOMIC_ACQUIRE', '__ATOMIC_ACQ_REL',
+                             '__ATOMIC_SEQ_CST')}
+SEQ = ORDER['__ATOMIC_SEQ_CST']
 
 
 def is_fp_simd_dp(w):
@@ -191,15 +229,16 @@ class Lifter:
             self.sc = SimdC(self.opt)
 
     def host(self, addr):
-        """C for the host pointer (as an integer) of the guest address expression addr: options.mem_base adds the
-        memory base (rt/cpu.h RT_HOST); without one the text is the originals' cast."""
-        return f'RT_HOST({addr})' if self.opt.mem_base else f'(uintptr_t)({addr})'
+        """The host pointer (as an integer) of the guest address expression addr: options.mem_base adds the memory
+        base (rt/cpu.h RT_HOST); without one the text is the originals' cast."""
+        return Host(addr, self.opt.mem_base)
 
     def mark(self, addr, n, rn=None):
-        """options.dirty_marks: C marking the guest pages of an n-byte store at addr written (rt/cpu.h RT_MARK), placed
-        after the store; '' without marks, and for a store through SP unless dirty_marks_skip is 'none' (the guest
-        stack: Grapnel's stack_stores, a quarter of the store sites). gen.py groups and drops marks further."""
-        return mark_text(self.opt, addr, n, rn)
+        """options.dirty_marks: a statement marking the guest pages of an n-byte store at addr written (rt/cpu.h
+        RT_MARK), placed after the store; None without marks, and for a store through SP unless dirty_marks_skip is
+        'none' (the guest stack: Grapnel's stack_stores, a quarter of the store sites). gen.py groups and drops marks
+        further."""
+        return mark_node(self.opt, addr, n, rn)
 
     def lift(self, w, pc):
         """pc is absolute. Returns an Insn."""
@@ -215,7 +254,7 @@ class Lifter:
         if (op0 & 0b0111) == 0b0111:
             return self.fp_simd(w, pc)
         # padding, trap words (e7ffdefe), header data: trap if ever executed
-        return Insn('trap', f'rt_udf(c, {hx(pc)});')
+        return Insn('trap', Do(Call('rt_udf', [CPU, hxl(pc)], None)))
 
     # ------------------------------------------------------------ data processing (imm)
 
@@ -229,15 +268,15 @@ class Lifter:
                 val = (pc & ~0xFFF) + (imm << 12)
             else:
                 val = pc + imm
-            return Insn('op', set_reg(1, rd, hx(val & ones(64))))
+            return Insn('op', set_reg(1, rd, hxl(val & ones(64))))
         if op == 2:  # add/sub imm
             opc, S, sh = bits(w, 30, 1), bits(w, 29, 1), bits(w, 22, 1)
             imm = bits(w, 10, 12) << (12 if sh else 0)
             a = R(sf, rn, sp=True)
             if S:
                 fn = ('subs' if opc else 'adds') + ('64' if sf else '32')
-                return Insn('op', set_reg(sf, rd, f'{fn}(c, {a}, {hx(imm)})'))
-            return Insn('op', set_reg(sf, rd, f'{a} {"-" if opc else "+"} {hx(imm)}', sp=True))
+                return Insn('op', set_reg(sf, rd, Call(fn, [CPU, a, hxl(imm)], ty(sf))))
+            return Insn('op', set_reg(sf, rd, Bin('-' if opc else '+', a, hxl(imm)), sp=True))
         if op == 4:  # logical imm
             opc, N = bits(w, 29, 2), bits(w, 22, 1)
             if not sf and N:
@@ -245,25 +284,21 @@ class Lifter:
             size = 64 if sf else 32
             imm, _ = decode_bit_masks(N, bits(w, 10, 6), bits(w, 16, 6), size, True)
             a = R(sf, rn)
-            if opc == 0:
-                return Insn('op', set_reg(sf, rd, f'{a} & {hx(imm)}', sp=True))
-            if opc == 1:
-                return Insn('op', set_reg(sf, rd, f'{a} | {hx(imm)}', sp=True))
-            if opc == 2:
-                return Insn('op', set_reg(sf, rd, f'{a} ^ {hx(imm)}', sp=True))
-            return Insn('op', set_reg(sf, rd, f'logic{size}(c, {a} & {hx(imm)})'))
+            if opc < 3:
+                return Insn('op', set_reg(sf, rd, Bin('&|^'[opc], a, hxl(imm)), sp=True))
+            return Insn('op', set_reg(sf, rd, Call(f'logic{size}', [CPU, Bin('&', a, hxl(imm))], ty(sf))))
         if op == 5:  # move wide
             opc, hw = bits(w, 29, 2), bits(w, 21, 2)
             if not sf and hw > 1:
                 raise Unsupported('movw hw')
             imm = bits(w, 5, 16) << (hw * 16)
             if opc == 0:
-                return Insn('op', set_reg(sf, rd, hx(~imm & ones(64 if sf else 32))))
+                return Insn('op', set_reg(sf, rd, hxl(~imm & ones(64 if sf else 32))))
             if opc == 2:
-                return Insn('op', set_reg(sf, rd, hx(imm)))
+                return Insn('op', set_reg(sf, rd, hxl(imm)))
             if opc == 3:
                 mask = ~(0xFFFF << (hw * 16)) & ones(64)
-                return Insn('op', set_reg(sf, rd, f'({X(rd)} & {hx(mask)}) | {hx(imm)}'))
+                return Insn('op', set_reg(sf, rd, Bin('|', Bin('&', X(rd), hxl(mask), paren=True), hxl(imm))))
             raise Unsupported('movw opc')
         if op == 6:  # bitfield
             opc, N = bits(w, 29, 2), bits(w, 22, 1)
@@ -275,18 +310,20 @@ class Lifter:
                 raise Unsupported('bitfield imm')
             wmask, tmask = decode_bit_masks(N, imms, immr, size, False)
             src = R(sf, rn)
-            rot = f'ROR{size}({src}, {immr})' if immr else src
+            rot = Call(f'ROR{size}', [src, dec(immr)], ty(sf)) if immr else src
             if opc == 2:  # UBFM
-                return Insn('op', set_reg(sf, rd, f'{rot} & {hx(wmask & tmask)}'))
+                return Insn('op', set_reg(sf, rd, Bin('&', rot, hxl(wmask & tmask))))
             if opc == 0:  # SBFM
-                top = f'(uint{size}_t)(-(int{size}_t)(({src} >> {imms}) & 1))'
-                return Insn('op', set_reg(
-                    sf, rd, f'({top} & {hx(~tmask & ones(size))}) | ({rot} & {hx(wmask & tmask)})'))
+                bit = Bin('&', Bin('>>', src, dec(imms), paren=True), dec(1), paren=True)
+                top = Cast(uint(size), Un('-', Cast(f'int{size}_t', bit)), paren=True)
+                return Insn('op', set_reg(sf, rd, Bin('|', Bin('&', top, hxl(~tmask & ones(size)), paren=True),
+                                                      Bin('&', rot, hxl(wmask & tmask), paren=True))))
             if opc == 1:  # BFM
                 dst = R(sf, rd)
-                bot = f'(({dst} & {hx(~wmask & ones(size))}) | ({rot} & {hx(wmask)}))'
-                return Insn('op', set_reg(
-                    sf, rd, f'({dst} & {hx(~tmask & ones(size))}) | ({bot} & {hx(tmask)})'))
+                bot = Bin('|', Bin('&', dst, hxl(~wmask & ones(size)), paren=True),
+                          Bin('&', rot, hxl(wmask), paren=True), paren=True)
+                return Insn('op', set_reg(sf, rd, Bin('|', Bin('&', dst, hxl(~tmask & ones(size)), paren=True),
+                                                      Bin('&', bot, hxl(tmask), paren=True))))
             raise Unsupported('bitfield opc')
         if op == 7:  # EXTR
             rm, lsb = bits(w, 16, 5), bits(w, 10, 6)
@@ -295,8 +332,8 @@ class Lifter:
                 raise Unsupported('extr')
             if lsb == 0:
                 return Insn('op', set_reg(sf, rd, R(sf, rm)))
-            return Insn('op', set_reg(
-                sf, rd, f'({R(sf, rm)} >> {lsb}) | ((uint{size}_t){R(sf, rn)} << {size - lsb})'))
+            return Insn('op', set_reg(sf, rd, Bin('|', Bin('>>', R(sf, rm), dec(lsb), paren=True),
+                                                  Bin('<<', Cast(uint(size), R(sf, rn)), dec(size - lsb), paren=True))))
         raise Unsupported(f'dp_imm {w:08x}')
 
     # ------------------------------------------------------------ branches / system
@@ -310,16 +347,17 @@ class Lifter:
             cond = bits(w, 0, 4)
             if cond >= 14:
                 return Insn('b', target=t)
-            return Insn('bcond', target=t, cond=f'COND_{COND_NAMES[cond].upper()}(c)')
+            return Insn('bcond', target=t, cond=Cond(cond))
         if bits(w, 25, 6) == 0b011010:  # CBZ/CBNZ
             sf, nz, rt = bits(w, 31, 1), bits(w, 24, 1), bits(w, 0, 5)
             t = pc + sext(bits(w, 5, 19), 19) * 4
-            return Insn('bcond', target=t, cond=f'{R(sf, rt)} {"!=" if nz else "=="} 0')
+            return Insn('bcond', target=t, cond=Bin('!=' if nz else '==', R(sf, rt), dec(0)))
         if bits(w, 25, 6) == 0b011011:  # TBZ/TBNZ
             b = (bits(w, 31, 1) << 5) | bits(w, 19, 5)
             nz, rt = bits(w, 24, 1), bits(w, 0, 5)
             t = pc + sext(bits(w, 5, 14), 14) * 4
-            return Insn('bcond', target=t, cond=f'(({X(rt)} >> {b}) & 1) {"!=" if nz else "=="} 0')
+            bit = Bin('&', Bin('>>', X(rt), dec(b), paren=True), dec(1), paren=True)
+            return Insn('bcond', target=t, cond=Bin('!=' if nz else '==', bit, dec(0)))
         if bits(w, 25, 7) == 0b1101011:  # branch register
             opc, rn = bits(w, 21, 4), bits(w, 5, 5)
             op3 = bits(w, 10, 6)
@@ -350,9 +388,9 @@ class Lifter:
         if bits(w, 24, 8) == 0b11010100:  # exception generation
             opc, ll, imm = bits(w, 21, 3), bits(w, 0, 5), bits(w, 5, 16)
             if opc == 0 and ll == 1:
-                return Insn('op', f'rt_svc(c, {imm}, {hx(pc)});')
+                return Insn('op', Do(Call('rt_svc', [CPU, dec(imm), hxl(pc)], None)))
             if opc == 1 and ll == 0:
-                return Insn('trap', f'rt_brk(c, {imm}, {hx(pc)});')
+                return Insn('trap', Do(Call('rt_brk', [CPU, dec(imm), hxl(pc)], None)))
             raise Unsupported('exception')
         if bits(w, 22, 10) == 0b1101010100:
             return self.system(w, pc)
@@ -364,53 +402,58 @@ class Lifter:
                                        bits(w, 8, 4), bits(w, 5, 3), bits(w, 0, 5))
         if op0 == 0 and not L:
             if crn == 2 and op1 == 3 and rt == 31:  # hints
-                return Insn('op', '/* hint */')
+                return Insn('op', Comment('hint'))
             if crn == 3 and op1 == 3 and rt == 31:  # barriers
                 if op2 == 2:
-                    return Insn('op', 'c->excl_addr = ~0ull;')
+                    return Insn('op', Assign(Field('excl_addr'), Un('~', ZERO64)))
                 if self.opt.barriers == 'typed':
                     # options.barriers: DMB/DSB by what they order (CRm's low bits: 1 loads, 2 stores, 3 or 0 all), ISB
                     # (no memory ordering) a compiler barrier
                     if op2 == 6:
-                        return Insn('op', '__atomic_signal_fence(__ATOMIC_SEQ_CST);')
+                        return Insn('op', Do(Call('__atomic_signal_fence', [SEQ], None)))
                     if op2 in (4, 5) and crm & 3 == 1:
-                        return Insn('op', '__atomic_thread_fence(__ATOMIC_ACQUIRE);')
+                        return Insn('op', Do(Call('__atomic_thread_fence', [ORDER['__ATOMIC_ACQUIRE']], None)))
                     if op2 in (4, 5) and crm & 3 == 2:
-                        return Insn('op', '__atomic_thread_fence(__ATOMIC_RELEASE);')
-                return Insn('op', '__atomic_thread_fence(__ATOMIC_SEQ_CST);')
+                        return Insn('op', Do(Call('__atomic_thread_fence', [ORDER['__ATOMIC_RELEASE']], None)))
+                return Insn('op', Do(Call('__atomic_thread_fence', [SEQ], None)))
             raise Unsupported(f'pstate/system {w:08x}')
         if op0 == 1:  # SYS
             if not L and op1 == 3 and crn == 7 and crm == 4 and op2 == 1:  # DC ZVA
-                return Insn('op', f'memset((void*){self.host(f"{X(rt)} & ~63ull")}, 0, 64);'
-                                  + self.mark(f'{X(rt)} & ~63ull', 64))
-            return Insn('op', '/* cache maintenance */')
+                a = Bin('&', X(rt), Un('~', Lit(63, '63ull', U64)))
+                return Insn('op', Seq([Do(Call('memset', [Ptr('void', self.host(a)), dec(0), dec(64)], None)),
+                                       self.mark(a, 64)]))
+            return Insn('op', Comment('cache maintenance'))
         key = (op0, op1, crn, crm, op2)
         if L:  # MRS
             src = {
-                (3, 3, 13, 0, 3): 'c->tpidrro',
-                (3, 3, 13, 0, 2): 'c->tpidr',
+                (3, 3, 13, 0, 3): Field('tpidrro'),
+                (3, 3, 13, 0, 2): Field('tpidr'),
                 # CNTFRQ_EL0: 19.2 MHz on Switch, 31.25 MHz on Switch 2 (options.cntfrq)
-                (3, 3, 14, 0, 0): self.opt.cntfrq,
-                (3, 3, 14, 0, 1): 'rt_ticks()',
-                (3, 3, 14, 0, 2): 'rt_ticks()',
-                (3, 3, 4, 2, 0): 'c->nzcv',
-                (3, 3, 4, 4, 0): 'c->fpcr' if self.sc else 'rt_get_fpcr()',
-                (3, 3, 4, 4, 1): 'c->fpsr' if self.sc else 'rt_get_fpsr()',
-                (3, 3, 0, 0, 7): '4ull',
-                (3, 3, 0, 0, 1): '0x8444c004ull',
+                (3, 3, 14, 0, 0): RawExpr(self.opt.cntfrq),
+                (3, 3, 14, 0, 1): Call('rt_ticks', [], U64),
+                (3, 3, 14, 0, 2): Call('rt_ticks', [], U64),
+                (3, 3, 4, 2, 0): Field('nzcv'),
+                (3, 3, 4, 4, 0): Field('fpcr') if self.sc else Call('rt_get_fpcr', [], U64),
+                (3, 3, 4, 4, 1): Field('fpsr') if self.sc else Call('rt_get_fpsr', [], U64),
+                (3, 3, 0, 0, 7): Lit(4, '4ull', U64),   # DCZID_EL0
+                (3, 3, 0, 0, 1): Lit(0x8444c004, '0x8444c004ull', U64),   # CTR_EL0
             }.get(key)
             if src is None:
                 raise Unsupported(f'mrs {key}')
             return Insn('op', set_reg(1, rt, src))
+        v = X(rt)
         dst = {
-            (3, 3, 13, 0, 2): 'c->tpidr = {v};',
-            (3, 3, 4, 2, 0): 'c->nzcv = {v} & 0xf0000000ull;',
-            (3, 3, 4, 4, 0): 'c->fpcr = {v} & 0x7c00000ull; rt_fpcr_sync(c);' if self.sc else 'rt_set_fpcr({v});',
-            (3, 3, 4, 4, 1): 'c->fpsr = {v} & 0xf800009full;' if self.sc else 'rt_set_fpsr({v});',
+            (3, 3, 13, 0, 2): lambda: Assign(Field('tpidr'), v),
+            (3, 3, 4, 2, 0): lambda: Assign(Field('nzcv'), Bin('&', v, hxl(0xf0000000))),
+            (3, 3, 4, 4, 0): (lambda: Seq([Assign(Field('fpcr'), Bin('&', v, hxl(0x7c00000))),
+                                           Do(Call('rt_fpcr_sync', [CPU], None))])) if self.sc else
+                             (lambda: Do(Call('rt_set_fpcr', [v], None))),
+            (3, 3, 4, 4, 1): (lambda: Assign(Field('fpsr'), Bin('&', v, hxl(0xf800009f)))) if self.sc else
+                             (lambda: Do(Call('rt_set_fpsr', [v], None))),
         }.get(key)
         if dst is None:
             raise Unsupported(f'msr {key}')
-        return Insn('op', dst.format(v=X(rt)))
+        return Insn('op', dst())
 
     # ------------------------------------------------------------ loads / stores
 
@@ -426,12 +469,12 @@ class Lifter:
             opc, rt = bits(w, 30, 2), bits(w, 0, 5)
             addr = pc + sext(bits(w, 5, 19), 19) * 4
             if opc == 0:
-                return Insn('op', set_reg(0, rt, f'LD32({hx(addr)})'))
+                return Insn('op', set_reg(0, rt, Load(32, hxl(addr))))
             if opc == 1:
-                return Insn('op', set_reg(1, rt, f'LD64({hx(addr)})'))
+                return Insn('op', set_reg(1, rt, Load(64, hxl(addr))))
             if opc == 2:
-                return Insn('op', set_reg(1, rt, f'(int64_t)(int32_t)LD32({hx(addr)})'))
-            return Insn('op', '/* prfm */')
+                return Insn('op', set_reg(1, rt, Cast('int64_t', Cast('int32_t', Load(32, hxl(addr))))))
+            return Insn('op', Comment('prfm'))
         if bits(w, 27, 3) == 0b101:
             return self.ldst_pair(w)
         if bits(w, 27, 3) == 0b111:
@@ -445,10 +488,9 @@ class Lifter:
         changes no memory; only the base writeback remains (1.4.3 sdk+0x640050)."""
         mode, rn = bits(w, 10, 2), bits(w, 5, 5)
         if mode == 2:
-            return Insn('op', '/* stg */')
+            return Insn('op', Comment('stg'))
         off = sext(bits(w, 12, 9), 9) << 4
-        dst = 'c->sp' if rn == 31 else f'c->x[{rn}]'
-        return Insn('op', f'{dst} = {XS(rn)} + {hx(off & 0xFFFFFFFFFFFFFFFF)}; /* stg */')
+        return Insn('op', Seq([Assign(Reg(rn), Bin('+', XS(rn), hxl(off & 0xFFFFFFFFFFFFFFFF))), Comment('stg')]))
 
     def ldst_excl(self, w, pc):
         size, o2, L, o1, rs, o0, rn, rt = (bits(w, 30, 2), bits(w, 23, 1), bits(w, 22, 1), bits(w, 21, 1),
@@ -463,65 +505,80 @@ class Lifter:
             return self.casp(bits(w, 30, 1), rs, rt, addr, rn)
         if o2 == 0:
             if L:
-                return Insn('op', set_reg(1, rt, f'ldx{nbits}(c, {addr})'))
-            mk = self.mark(addr, nbits // 8, rn)
-            mk = f' if (!st){mk}' if mk else ''
-            return Insn('op', f'{{ uint32_t st = stx{nbits}(c, {addr}, {X(rt)});{mk} {set_reg(0, rs, "st")} }}')
+                return Insn('op', set_reg(1, rt, Call(f'ldx{nbits}', [CPU, addr], U64)))
+            return Insn('op', self.store_excl(Call(f'stx{nbits}', [CPU, addr, X(rt)], U32), addr, nbits // 8, rs, rn))
         if L:
-            return Insn('op', set_reg(1, rt, f'lda{nbits}({addr})'))
+            return Insn('op', set_reg(1, rt, Call(f'lda{nbits}', [addr], U64)))
         if self.opt.stlr == 'release':
-            return Insn('op', f'stl{nbits}({addr}, {X(rt)});' + self.mark(addr, nbits // 8, rn))
+            return Insn('op', Seq([Do(Call(f'stl{nbits}', [addr, X(rt)], None)), self.mark(addr, nbits // 8, rn)]))
         # STLR: a sequentially consistent store, not a release one. ARM's STLR then LDAR stay in order (RCsc), which
         # C++ seq_cst atomics compiled for AArch64 rely on; x86 lets a release store (a plain mov) pass a later load,
         # so the pair did not order there. A seq_cst store is XCHG and orders it. Suspected of the rare corruption of
         # Unreal's render graph structures (a freed pointer read at 0x104 after the logos, 1 run in 3, with the GPU
         # write-backs, preemption, page freezing and the VRAM mirror each ruled out, Orbitals 17/11/2026).
         t = f'uint{nbits}_t'
-        return Insn('op', f'__atomic_store_n(({t} *){self.host(addr)}, ({t}){X(rt)}, __ATOMIC_SEQ_CST);'
-                          + self.mark(addr, nbits // 8, rn))
+        return Insn('op', Seq([Do(Call('__atomic_store_n', [Ptr(t, self.host(addr)), Cast(t, X(rt)), SEQ], None)),
+                               self.mark(addr, nbits // 8, rn)]))
+
+    def store_excl(self, st, addr, n, rs, rn):
+        """{ uint32_t st = <store exclusive>; [mark when it succeeded] Ws = st; }"""
+        v = Var('st', U32)
+        mk = self.mark(addr, n, rn)
+        return Block([Decl('uint32_t', [(v, st)]), If(Un('!', v), mk) if mk else None, set_reg(0, rs, v)])
 
     def excl_pair(self, sz, L, rs, rt2, rt, addr, rn=None):
         """LDXP/LDAXP/STXP/STLXP. Two W registers form one 64-bit exclusive, two X registers one 128-bit."""
         if L:
             if sz:
-                return Insn('op', f'{{ __uint128_t p = ldxp128(c, {addr}); '
-                                  f'{set_reg(1, rt, "(uint64_t)p")} {set_reg(1, rt2, "(uint64_t)(p >> 64)")} }}')
-            return Insn('op', f'{{ uint64_t p = ldx64(c, {addr}); '
-                              f'{set_reg(0, rt, "p")} {set_reg(0, rt2, "p >> 32")} }}')
+                p = Var('p', U128)
+                return Insn('op', Block([Decl('__uint128_t', [(p, Call('ldxp128', [CPU, addr], U128))]),
+                                         set_reg(1, rt, Cast('uint64_t', p)),
+                                         set_reg(1, rt2, Cast('uint64_t', Bin('>>', p, dec(64)), paren=True))]))
+            p = Var('p', U64)
+            return Insn('op', Block([Decl('uint64_t', [(p, Call('ldx64', [CPU, addr], U64))]),
+                                     set_reg(0, rt, p), set_reg(0, rt2, Bin('>>', p, dec(32)))]))
         if sz:
-            st = f'stxp128(c, {addr}, {X(rt)}, {X(rt2)})'
+            st = Call('stxp128', [CPU, addr, X(rt), X(rt2)], U32)
         else:
-            st = f'stx64(c, {addr}, (uint64_t){W(rt)} | ((uint64_t){W(rt2)} << 32))'
-        mk = self.mark(addr, 16 if sz else 8, rn)
-        mk = f' if (!st){mk}' if mk else ''
-        return Insn('op', f'{{ uint32_t st = {st};{mk} {set_reg(0, rs, "st")} }}')
+            st = Call('stx64', [CPU, addr, Bin('|', Cast('uint64_t', W(rt)),
+                                               Bin('<<', Cast('uint64_t', W(rt2)), dec(32), paren=True))], U32)
+        return Insn('op', self.store_excl(st, addr, 16 if sz else 8, rs, rn))
 
     def cas(self, size, rs, rt, addr, rn=None):
         """CAS{A}{L}{B,H}: Rs is the compare value and receives the old memory value."""
         t = f'uint{8 << size}_t'
-        mk = self.mark('ma', 1 << size, rn)
-        pre = f'uint64_t ma = {addr}; ' if mk else ''   # (Rs may be the base: the mark uses the address before)
-        return Insn('op', f'{{ {pre}{t} e = ({t}){X(rs)}; __atomic_compare_exchange_n(({t} *){self.host("ma" if mk else addr)}, &e, '
-                          f'({t}){X(rt)}, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);{mk} {set_reg(size == 3, rs, "e")} }}')
+        ma, e = Var('ma', U64), Var('e', (False, 8 << size))
+        mk = self.mark(ma, 1 << size, rn)
+        # (Rs may be the base: the mark uses the address before)
+        return Insn('op', Block([Decl('uint64_t', [(ma, addr)]) if mk else None, Decl(t, [(e, Cast(t, X(rs)))]),
+                                 self.cmpxchg(t, ma if mk else addr, e, Cast(t, X(rt))), mk,
+                                 set_reg(size == 3, rs, e)]))
+
+    def cmpxchg(self, t, addr, e, v):
+        """__atomic_compare_exchange_n((T *)host, &e, v, 0, seq_cst, seq_cst): e receives the old value."""
+        return Do(Call('__atomic_compare_exchange_n', [Ptr(t, self.host(addr)), AddrOf(e), v, dec(0), SEQ, SEQ], INT))
 
     def casp(self, sz, rs, rt, addr, rn=None):
         """CASP{A}{L}: register pairs (Rs, Rs+1) compared and (Rt, Rt+1) stored as one 64- or 128-bit access."""
         if rs & 1 or rt & 1:
             raise Unsupported('casp odd register')
+        ma = Var('ma', U64)
         if sz:
             t = '__uint128_t'
-            e = f'(({t}){X(rs + 1)} << 64) | {X(rs)}'
-            v = f'(({t}){X(rt + 1)} << 64) | {X(rt)}'
-            lo, hi = set_reg(1, rs, '(uint64_t)e'), set_reg(1, rs + 1, '(uint64_t)(e >> 64)')
+            ev = Var('e', U128)
+            e = Bin('|', Bin('<<', Cast(t, X(rs + 1)), dec(64), paren=True), X(rs))
+            v = Bin('|', Bin('<<', Cast(t, X(rt + 1)), dec(64), paren=True), X(rt))
+            lo = set_reg(1, rs, Cast('uint64_t', ev))
+            hi = set_reg(1, rs + 1, Cast('uint64_t', Bin('>>', ev, dec(64)), paren=True))
         else:
             t = 'uint64_t'
-            e = f'(uint64_t){W(rs)} | ((uint64_t){W(rs + 1)} << 32)'
-            v = f'(uint64_t){W(rt)} | ((uint64_t){W(rt + 1)} << 32)'
-            lo, hi = set_reg(0, rs, 'e'), set_reg(0, rs + 1, 'e >> 32')
-        mk = self.mark('ma', 16 if sz else 8, rn)
-        pre = f'uint64_t ma = {addr}; ' if mk else ''
-        return Insn('op', f'{{ {pre}{t} e = {e}; __atomic_compare_exchange_n(({t} *){self.host("ma" if mk else addr)}, &e, {v}, 0, '
-                          f'__ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);{mk} {lo} {hi} }}')
+            ev = Var('e', U64)
+            e = Bin('|', Cast(t, W(rs)), Bin('<<', Cast(t, W(rs + 1)), dec(32), paren=True))
+            v = Bin('|', Cast(t, W(rt)), Bin('<<', Cast(t, W(rt + 1)), dec(32), paren=True))
+            lo, hi = set_reg(0, rs, ev), set_reg(0, rs + 1, Bin('>>', ev, dec(32)))
+        mk = self.mark(ma, 16 if sz else 8, rn)
+        return Insn('op', Block([Decl('uint64_t', [(ma, addr)]) if mk else None, Decl(t, [(ev, e)]),
+                                 self.cmpxchg(t, ma if mk else addr, ev, v), mk, lo, hi]))
 
     def atomic(self, w):
         """LSE LD<op>{A}{L}{B,H} and SWP{A}{L}{B,H}: Rt receives the old memory value, Rs is the operand."""
@@ -529,24 +586,26 @@ class Lifter:
                                            bits(w, 15, 1), bits(w, 12, 3), bits(w, 5, 5), bits(w, 0, 5))
         nbits = 8 << size
         t = f'uint{nbits}_t'
-        mk = '' if o3 and opc == 4 else self.mark('ma', nbits // 8, rn)   # (LDAPR stores nothing)
-        base = 'ma' if mk else XS(rn)   # (Rt may be the base: the mark uses the address before)
-        p, v = f'({t} *){self.host(base)}', f'({t}){X(rs)}'
-        order = ('__ATOMIC_RELAXED', '__ATOMIC_RELEASE', '__ATOMIC_ACQUIRE', '__ATOMIC_ACQ_REL')[A << 1 | R]
+        tt = (False, nbits)
+        ma = Var('ma', U64)
+        mk = None if o3 and opc == 4 else self.mark(ma, nbits // 8, rn)   # (LDAPR stores nothing)
+        base = ma if mk else XS(rn)   # (Rt may be the base: the mark uses the address before)
+        p, v = Ptr(t, self.host(base)), Cast(t, X(rs))
+        order = ORDER[('__ATOMIC_RELAXED', '__ATOMIC_RELEASE', '__ATOMIC_ACQUIRE', '__ATOMIC_ACQ_REL')[A << 1 | R]]
         if o3:
             if opc == 4 and A and not R and rs == 31:  # LDAPR{B,H} (RCpc, ARMv8.3): acquire load
-                return Insn('op', set_reg(size == 3, rt, f'__atomic_load_n({p}, __ATOMIC_ACQUIRE)'))
+                return Insn('op', set_reg(size == 3, rt, Call('__atomic_load_n', [p, ORDER['__ATOMIC_ACQUIRE']], tt)))
             if opc:
                 raise Unsupported('ldapr')
-            expr = f'__atomic_exchange_n({p}, {v}, {order})'
+            expr = Call('__atomic_exchange_n', [p, v, order], tt)
         elif opc < 4:
-            fn, operand = (('add', v), ('and', f'({t})~{X(rs)}'), ('xor', v), ('or', v))[opc]
-            expr = f'__atomic_fetch_{fn}({p}, {operand}, {order})'
+            fn, operand = (('add', v), ('and', Cast(t, Un('~', X(rs)))), ('xor', v), ('or', v))[opc]
+            expr = Call(f'__atomic_fetch_{fn}', [p, operand, order], tt)
         else:
             fn = ('smax', 'smin', 'umax', 'umin')[opc - 4]
-            expr = f'atomic_{fn}{nbits}({base}, {v})'
+            expr = Call(f'atomic_{fn}{nbits}', [base, v], tt)
         if mk:
-            return Insn('op', f'{{ uint64_t ma = {XS(rn)}; {set_reg(size == 3, rt, expr)}{mk} }}')
+            return Insn('op', Block([Decl('uint64_t', [(ma, XS(rn))]), set_reg(size == 3, rt, expr), mk]))
         return Insn('op', set_reg(size == 3, rt, expr))
 
     def ldst_pair(self, w):
@@ -559,37 +618,33 @@ class Lifter:
         base = XS(rn)
         post = mode == 1
         wb = mode in (1, 3)
-        ea = base if post else (f'{base} + {off}' if off >= 0 else f'{base} - {-off}')
-        lines = [f'uint64_t ea = {ea};']
+        ea, a, b = EA, Var('a', U64), Var('b', U64)
+        lines = [Decl('uint64_t', [(ea, base if post else offset(base, off))])]
         if L:
-            if opc == 2:
-                lines.append('uint64_t a = LD64(ea), b = LD64(ea + 8);')
-            elif opc == 1:  # LDPSW
-                lines.append('uint64_t a = (int64_t)(int32_t)LD32(ea), b = (int64_t)(int32_t)LD32(ea + 4);')
+            n = 8 if opc == 2 else 4
+            if opc == 1:  # LDPSW
+                la, lb = (Cast('int64_t', Cast('int32_t', Load(32, x))) for x in (ea, Bin('+', ea, dec(4))))
             else:
-                lines.append('uint64_t a = LD32(ea), b = LD32(ea + 4);')
+                la, lb = Load(8 * n, ea), Load(8 * n, Bin('+', ea, dec(n)))
+            lines.append(Decl('uint64_t', [(a, la), (b, lb)]))
         else:
             if opc == 2:
-                lines.append(f'ST64(ea, {X(rt)}); ST64(ea + 8, {X(rt2)});' + self.mark('ea', 16, rn))
+                lines += [Store(64, ea, X(rt)), Store(64, Bin('+', ea, dec(8)), X(rt2)), self.mark(ea, 16, rn)]
             else:
-                lines.append(f'ST32(ea, {W(rt)}); ST32(ea + 4, {W(rt2)});' + self.mark('ea', 8, rn))
+                lines += [Store(32, ea, W(rt)), Store(32, Bin('+', ea, dec(4)), W(rt2)), self.mark(ea, 8, rn)]
         if wb:
-            dst = 'c->sp' if rn == 31 else f'c->x[{rn}]'
-            if not post:
-                lines.append(f'{dst} = ea;')
-            else:
-                lines.append(f'{dst} = ea + {off};' if off >= 0 else f'{dst} = ea - {-off};')
+            lines.append(Assign(Reg(rn), offset(ea, off) if post else ea))
         if L:
-            lines.append(set_reg(1, rt, 'a'))
-            lines.append(set_reg(1, rt2, 'b'))
-        return Insn('op', '{ ' + ' '.join(lines) + ' }')
+            lines.append(set_reg(1, rt, a))
+            lines.append(set_reg(1, rt2, b))
+        return Insn('op', Block(lines))
 
     def ldst_reg(self, w):
         size, opc, rn, rt = bits(w, 30, 2), bits(w, 22, 2), bits(w, 5, 5), bits(w, 0, 5)
         base = XS(rn)
         wb = None
         if bits(w, 24, 2) == 1:
-            ea = f'{base} + {hx(bits(w, 10, 12) << size)}'
+            ea = Bin('+', base, hxl(bits(w, 10, 12) << size))
         else:
             kind = bits(w, 10, 2)
             if bits(w, 21, 1):
@@ -600,39 +655,39 @@ class Lifter:
                 rm, option, S = bits(w, 16, 5), bits(w, 13, 3), bits(w, 12, 1)
                 if option not in (2, 3, 6, 7):
                     raise Unsupported('ldst reg option')
-                ea = f'{base} + {extend_expr(rm, option, size if S else 0)}'
+                ea = Bin('+', base, extend_expr(rm, option, size if S else 0))
             else:
                 imm9 = sext(bits(w, 12, 9), 9)
-                sign_imm = f'+ {imm9}' if imm9 >= 0 else f'- {-imm9}'
                 if kind in (0, 2):  # unscaled, unprivileged
-                    ea = f'{base} {sign_imm}'
+                    ea = offset(base, imm9)
                 elif kind == 1:  # post
                     ea = base
-                    wb = f'{base} {sign_imm}'
+                    wb = offset(base, imm9)
                 else:  # pre
-                    ea = f'{base} {sign_imm}'
-                    wb = 'ea'
+                    ea = offset(base, imm9)
+                    wb = EA
         nbits = 8 << size
+        v = Var('v', U64)
         if opc == 0:
-            parts = [f'ST{nbits}(ea, {X(rt) if size == 3 else W(rt)});' + self.mark('ea', nbits // 8, rn)]
+            parts = [Store(nbits, EA, X(rt) if size == 3 else W(rt)), self.mark(EA, nbits // 8, rn)]
             load = None
         elif opc == 1:
-            parts = [f'uint64_t v = LD{nbits}(ea);']
-            load = set_reg(1, rt, 'v')
+            parts = [Decl('uint64_t', [(v, Load(nbits, EA))])]
+            load = set_reg(1, rt, v)
         elif size == 3:
-            return Insn('op', '/* prfm */')
+            return Insn('op', Comment('prfm'))
         elif size == 2 and opc == 3:
             raise Unsupported('ldst size2 opc3')
         else:
-            parts = [f'uint64_t v = (uint64_t)(int64_t)(int{nbits}_t)LD{nbits}(ea);']
-            load = set_reg(1 if opc == 2 else 0, rt, 'v')
-        parts.insert(0, f'uint64_t ea = {ea};')
+            parts = [Decl('uint64_t', [(v, Cast('uint64_t', Cast('int64_t', Cast(f'int{nbits}_t', Load(nbits, EA)))))])]
+            load = set_reg(1 if opc == 2 else 0, rt, v)
+        parts.insert(0, Decl('uint64_t', [(EA, ea)]))
         if wb:
             # writeback before the register load, so a load into rn wins
-            parts.append(f'{"c->sp" if rn == 31 else f"c->x[{rn}]"} = {wb};')
+            parts.append(Assign(Reg(rn), wb))
         if load:
             parts.append(load)
-        return Insn('op', '{ ' + ' '.join(parts) + ' }')
+        return Insn('op', Block(parts))
 
     def ldst_simd(self, w, pc):
         """FP/SIMD loads and stores are passed through as asm; GPR address regs are remapped."""
@@ -682,11 +737,11 @@ class Lifter:
                     raise Unsupported('logical shift amount')
                 b = shift_expr(sf, R(sf, rm), sh, amt)
                 if N:
-                    b = f'(uint{size}_t)~{b}'
-                a = R(sf, rn)
-                expr = {0: f'{a} & {b}', 1: f'{a} | {b}', 2: f'{a} ^ {b}', 3: f'{a} & {b}'}[opc]
+                    b = Cast(uint(size), Un('~', b))
+                expr = Bin('&|^&'[opc], R(sf, rn), b)
                 if opc == 3:
-                    return Insn('op', set_reg(sf, rd, f'logic{size}(c, (uint{size}_t)({expr}))'))
+                    return Insn('op', set_reg(sf, rd, Call(f'logic{size}', [CPU, Cast(uint(size), expr, paren=True)],
+                                                           ty(sf))))
                 return Insn('op', set_reg(sf, rd, expr))
             if bits(w, 24, 4) == 0b1011:  # add/sub shifted or extended
                 op, S = bits(w, 30, 1), bits(w, 29, 1)
@@ -706,12 +761,12 @@ class Lifter:
                     a = R(sf, rn, sp=True)
                     b = extend_expr(rm, option, amt)
                     if not sf:
-                        b = f'(uint32_t)({b})'
+                        b = Cast('uint32_t', b, paren=True)
                     sp_ok = not S
                 if S:
                     fn = ('subs' if op else 'adds') + str(size)
-                    return Insn('op', set_reg(sf, rd, f'{fn}(c, {a}, (uint{size}_t)({b}))'))
-                return Insn('op', set_reg(sf, rd, f'{a} {"-" if op else "+"} {b}', sp=sp_ok))
+                    return Insn('op', set_reg(sf, rd, Call(fn, [CPU, a, Cast(uint(size), b, paren=True)], ty(sf))))
+                return Insn('op', set_reg(sf, rd, Bin('-' if op else '+', a, b), sp=sp_ok))
             raise Unsupported(f'dp_reg {w:08x}')
         op2 = bits(w, 21, 4)
         if bits(w, 24, 4) == 0b1011:  # 3-source
@@ -720,16 +775,20 @@ class Lifter:
                 raise Unsupported('dp3 op54')
             sgn = '-' if o0 else '+'
             if op31 == 0:
-                return Insn('op', set_reg(sf, rd, f'{R(sf, ra)} {sgn} {R(sf, rn)} * {R(sf, rm)}'))
+                return Insn('op', set_reg(sf, rd, Bin(sgn, R(sf, ra), Bin('*', R(sf, rn), R(sf, rm)))))
             if op31 == 1:
-                return Insn('op', set_reg(1, rd, f'{X(ra)} {sgn} (uint64_t)((int64_t)(int32_t){W(rn)} * (int64_t)(int32_t){W(rm)})'))
+                n, m = (Cast('int64_t', Cast('int32_t', W(r))) for r in (rn, rm))
+                return Insn('op', set_reg(1, rd, Bin(sgn, X(ra), Cast('uint64_t', Bin('*', n, m, paren=True)))))
             if op31 == 5:
-                return Insn('op', set_reg(1, rd, f'{X(ra)} {sgn} (uint64_t){W(rn)} * (uint64_t){W(rm)}'))
+                return Insn('op', set_reg(1, rd, Bin(sgn, X(ra), Bin('*', Cast('uint64_t', W(rn)),
+                                                                     Cast('uint64_t', W(rm))))))
             if op31 == 2:
-                return Insn('op', set_reg(
-                    1, rd, f'(uint64_t)(((__int128)(int64_t){X(rn)} * (__int128)(int64_t){X(rm)}) >> 64)'))
+                n, m = (Cast('__int128', Cast('int64_t', X(r))) for r in (rn, rm))
+                return Insn('op', set_reg(1, rd, Cast('uint64_t', Bin('>>', Bin('*', n, m, paren=True), dec(64),
+                                                                      paren=True))))
             if op31 == 6:
-                return Insn('op', set_reg(1, rd, f'(uint64_t)(((unsigned __int128){X(rn)} * {X(rm)}) >> 64)'))
+                return Insn('op', set_reg(1, rd, Cast('uint64_t', Bin(
+                    '>>', Bin('*', Cast('unsigned __int128', X(rn)), X(rm), paren=True), dec(64), paren=True))))
             raise Unsupported('dp3')
         if op2 == 0:  # add/sub with carry
             if bits(w, 10, 6):
@@ -738,41 +797,42 @@ class Lifter:
                 raise Unsupported('flag manipulation')
             op, S = bits(w, 30, 1), bits(w, 29, 1)
             fn = ('sbc' if op else 'adc') + ('s' if S else '') + str(size)
-            return Insn('op', set_reg(sf, rd, f'{fn}(c, {R(sf, rn)}, {R(sf, rm)})'))
+            return Insn('op', set_reg(sf, rd, Call(fn, [CPU, R(sf, rn), R(sf, rm)], ty(sf))))
         if op2 == 2:  # conditional compare
             op, imm_form, cond, nzcv = bits(w, 30, 1), bits(w, 11, 1), bits(w, 12, 4), bits(w, 0, 4)
-            b = hx(rm) if imm_form else R(sf, rm)
+            b = hxl(rm) if imm_form else R(sf, rm)
             fn = ('subs' if op else 'adds') + str(size)
-            return Insn('op', f'if ({cond_expr(cond)}) (void){fn}(c, {R(sf, rn)}, {b}); '
-                              f'else c->nzcv = {hx(nzcv << 28)};')
+            return Insn('op', If(cond_expr(cond), Discard(Call(fn, [CPU, R(sf, rn), b], ty(sf)), paren=False),
+                                 Assign(Field('nzcv'), hxl(nzcv << 28))))
         if op2 == 4:  # conditional select
             op, o2, cond = bits(w, 30, 1), bits(w, 10, 2), bits(w, 12, 4)
             b = R(sf, rm)
-            alt = {(0, 0): b, (0, 1): f'{b} + 1', (1, 0): f'~{b}', (1, 1): f'-{b}'}.get((op, o2))
+            alt = {(0, 0): lambda: b, (0, 1): lambda: Bin('+', b, dec(1)), (1, 0): lambda: Un('~', b),
+                   (1, 1): lambda: Un('-', b)}.get((op, o2))
             if alt is None:
                 raise Unsupported('csel variant')
-            return Insn('op', set_reg(sf, rd, f'({cond_expr(cond)}) ? {R(sf, rn)} : (uint{size}_t)({alt})'))
+            return Insn('op', set_reg(sf, rd, Select(Paren(cond_expr(cond)), R(sf, rn),
+                                                     Cast(uint(size), alt(), paren=True))))
         if op2 == 6:
             opcode = bits(w, 10, 6)
             if bits(w, 30, 1):  # 1-source
                 if bits(w, 16, 5) == 1 and sf and opcode <= 17:
                     # PAC*/AUT* (opcode 0-15) and XPAC{I,D} (16, 17): pointers are never signed on the host, so
                     # signing, authenticating and stripping all leave the register as it is.
-                    return Insn('op', '/* pac */')
+                    return Insn('op', Comment('pac'))
                 if bits(w, 16, 5):
                     raise Unsupported('dp1 opcode2')
-                a = R(sf, rn)
-                expr = {
-                    0: f'rbit{size}({a})',
-                    1: f'rev16_{size}({a})',
-                    2: f'__builtin_bswap32({a})' if not sf else f'rev32_64({a})',
-                    3: f'__builtin_bswap64({a})' if sf else None,
-                    4: f'clz{size}({a})',
-                    5: f'cls{size}({a})',
+                fn = {
+                    0: f'rbit{size}',
+                    1: f'rev16_{size}',
+                    2: '__builtin_bswap32' if not sf else 'rev32_64',
+                    3: '__builtin_bswap64' if sf else None,
+                    4: f'clz{size}',
+                    5: f'cls{size}',
                 }.get(opcode)
-                if expr is None:
+                if fn is None:
                     raise Unsupported('dp1')
-                return Insn('op', set_reg(sf, rd, expr))
+                return Insn('op', set_reg(sf, rd, Call(fn, [R(sf, rn)], ty(sf))))
             if 16 <= opcode <= 23:  # CRC32: host has the same instruction
                 if self.sc:
                     return Insn('op', self.sc.crc(w))
@@ -782,18 +842,20 @@ class Lifter:
                 # PAC* and AUT* are the identity here, so only the game's own use of the code matters: it compares one
                 # with one computed again from the same values (Orbitals' 1.8.0 sdk, 58 sites); any fixed function of
                 # both does (cpu.h rt_pacga).
-                return Insn('op', set_reg(1, rd, f'((uint64_t)rt_pacga({R(1, rn)}, {R(1, rm, sp=True)}) << 32)'))
+                code = Call('rt_pacga', [R(1, rn), R(1, rm, sp=True)], U32)
+                return Insn('op', set_reg(1, rd, Bin('<<', Cast('uint64_t', code), dec(32), paren=True)))
             a, b = R(sf, rn), R(sf, rm)
-            expr = {
-                2: f'udiv{size}({a}, {b})',
-                3: f'sdiv{size}({a}, {b})',
-                8: f'{a} << ({b} & {size - 1})',
-                9: f'{a} >> ({b} & {size - 1})',
-                10: f'(uint{size}_t)((int{size}_t){a} >> ({b} & {size - 1}))',
-                11: f'ROR{size}({a}, {b} & {size - 1})',
-            }.get(opcode)
-            if expr is None:
+            if opcode in (2, 3):
+                return Insn('op', set_reg(sf, rd, Call(f'{"us"[opcode - 2]}div{size}', [a, b], ty(sf))))
+            if not 8 <= opcode <= 11:
                 raise Unsupported('dp2')
+            amt = Bin('&', b, dec(size - 1), paren=opcode != 11)
+            if opcode == 10:
+                expr = Cast(uint(size), Bin('>>', Cast(f'int{size}_t', a), amt, paren=True))
+            elif opcode == 11:
+                expr = Call(f'ROR{size}', [a, amt], ty(sf))
+            else:
+                expr = Bin('<<' if opcode == 8 else '>>', a, amt)
             return Insn('op', set_reg(sf, rd, expr))
         raise Unsupported(f'dp_reg {w:08x}')
 
@@ -842,7 +904,15 @@ class Lifter:
 
 
 def cond_expr(cond):
-    return f'COND_{COND_NAMES[cond].upper()}(c)' if cond < 14 else '1'
+    return Cond(cond) if cond < 14 else dec(1)
+
+
+EA = Var('ea', U64)   # the address temporary of a lifted load or store (gen.py reads `uint64_t ea = ...;`)
+
+
+def offset(base, off):
+    """base + off or base - |off|, off a decimal int."""
+    return Bin('+', base, dec(off)) if off >= 0 else Bin('-', base, dec(-off))
 
 
 def emit_asm_batch(batch):

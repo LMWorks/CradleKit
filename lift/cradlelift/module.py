@@ -10,7 +10,8 @@ from collections import OrderedDict
 
 import numpy as np
 
-from .lifter import Insn, Lifter, Unsupported, hx
+from .lifter import Insn, Lifter, Unsupported
+from .sem import CPU, Call, Comment, Do, Seq, hxl
 from .nso import Nso, R_AARCH64_RELATIVE, R_AARCH64_GLOB_DAT, R_AARCH64_JUMP_SLOT
 
 LIFT_CACHE = 1 << 16  # lifted instructions kept per module; analyses revisit nearby addresses only
@@ -78,7 +79,7 @@ class Module:
         try:
             ins = self.lifter.lift(self.word(a), a)
         except Unsupported as e:
-            ins = Insn('trap', f'rt_udf(c, {hx(a)}); /* {e} */')
+            ins = Insn('trap', Seq([Do(Call('rt_udf', [CPU, hxl(a)], None)), Comment(str(e))]))
         self._cache[a] = ins
         if len(self._cache) > LIFT_CACHE:
             self._cache.popitem(last=False)

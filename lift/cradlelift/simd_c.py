@@ -10,6 +10,7 @@ switches. Covers ARMv8.0-A + Crypto + CRC32 (the Switch's Cortex-A57), and of th
 ...) raise Unsupported.
 """
 from .lifter import COND_NAMES, Unsupported, W, X, XS, bits, extend_expr, hx, mark_text, set_reg, sext
+from .sem import U32, Call, dec
 
 
 def lop(name, u=0):
@@ -1197,5 +1198,5 @@ class SimdC:
         if (sz == 3) != bool(sf):
             raise Unsupported('crc size')
         val = X(rm) if sz == 3 else W(rm)
-        return set_reg(0, rd, f'{"CRC32C" if C else "CRC32"}({W(rn)}, {val}, {1 << sz})')
+        return set_reg(0, rd, Call('CRC32C' if C else 'CRC32', [W(rn), val, dec(1 << sz)], U32))
 

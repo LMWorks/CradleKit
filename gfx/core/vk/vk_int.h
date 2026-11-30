@@ -131,6 +131,8 @@ struct Frame {   // one batch in flight
     uint64_t staging_start = 0, staging_end = 0;   // the staging ring's bytes it reads: [start, end) of the head count
     VkQueryPool qp = VK_NULL_HANDLE;   // two timestamps: the batch's GPU time
     int timed = 0;                     // qp holds a batch's timestamps not read yet
+    struct RetiredBuf { VkBuffer buf; VkDeviceMemory mem; };
+    std::vector<RetiredBuf> retired;   // grown scratch buffers freed once this frame's fence completes
 };
 
 struct Vk {
@@ -164,6 +166,8 @@ struct Vk {
     static const int NFRAMES = 3;
     Frame frames[NFRAMES];
     int cur = 0;
+    int cur_frame = -1;            // frame slot currently being encoded (-1 outside vk_execute)
+    uint64_t flush_gen = 0;        // incremented by flush_midbatch so vk_execute re-binds dynamic/pipeline state
     // memory
     std::vector<PoolBuf> pools;   // by address
     VkBuffer staging = VK_NULL_HANDLE;
@@ -204,6 +208,9 @@ struct Vk {
     VkExtent2D sc_extent = {0, 0};
     std::vector<VkImage> sc_images;
     VkSemaphore sc_acquire[NFRAMES] = {}, sc_release[8] = {};
+    VkCommandPool present_pools[NFRAMES] = {};
+    VkCommandBuffer present_cbs[NFRAMES] = {};
+    int present_slot = 0;
     VkFence present_fence = VK_NULL_HANDLE;
     int window = 0;
     // the last present, for reading back

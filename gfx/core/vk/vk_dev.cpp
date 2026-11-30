@@ -400,23 +400,28 @@ int vk_dev_init(Vk *v, const char **why) {
 }
 
 void vk_dev_destroy(Vk *v) {
-    if (!v->dev) return;
-    vkDeviceWaitIdle(v->dev);
-    if (v->swapchain) vkDestroySwapchainKHR(v->dev, v->swapchain, nullptr);
-    for (auto &s : v->sc_acquire) if (s) vkDestroySemaphore(v->dev, s, nullptr);
-    for (auto &s : v->sc_release) if (s) vkDestroySemaphore(v->dev, s, nullptr);
-    if (v->present_fence) vkDestroyFence(v->dev, v->present_fence, nullptr);
-    if (v->surface) vkDestroySurfaceKHR(v->inst, v->surface, nullptr);
-    for (Frame &f : v->frames) {
-        vkDestroyCommandPool(v->dev, f.pool, nullptr);
-        if (f.qp) vkDestroyQueryPool(v->dev, f.qp, nullptr);
+    if (v->dev) {
+        vkDeviceWaitIdle(v->dev);
+        if (v->swapchain) vkDestroySwapchainKHR(v->dev, v->swapchain, nullptr);
+        for (auto &s : v->sc_acquire) if (s) vkDestroySemaphore(v->dev, s, nullptr);
+        for (auto &s : v->sc_release) if (s) vkDestroySemaphore(v->dev, s, nullptr);
+        for (auto &p : v->present_pools) if (p) vkDestroyCommandPool(v->dev, p, nullptr), p = VK_NULL_HANDLE;
+        for (auto &c : v->present_cbs) c = VK_NULL_HANDLE;
+        if (v->present_fence) vkDestroyFence(v->dev, v->present_fence, nullptr);
+        for (Frame &f : v->frames) {
+            for (const auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vkFreeMemory(v->dev, rb.mem, nullptr);
+            f.retired.clear();
+            if (f.pool) vkDestroyCommandPool(v->dev, f.pool, nullptr);
+            if (f.qp) vkDestroyQueryPool(v->dev, f.qp, nullptr);
+        }
+        if (v->timeline) vkDestroySemaphore(v->dev, v->timeline, nullptr);
+        if (v->staging) vkDestroyBuffer(v->dev, v->staging, nullptr), vkFreeMemory(v->dev, v->staging_a.mem, nullptr);
+        if (v->zero) vkDestroyBuffer(v->dev, v->zero, nullptr), vkFreeMemory(v->dev, v->zero_a.mem, nullptr);
+        vkDestroyDevice(v->dev, nullptr);
+        v->dev = VK_NULL_HANDLE;
     }
-    vkDestroySemaphore(v->dev, v->timeline, nullptr);
-    vkDestroyBuffer(v->dev, v->staging, nullptr), vkFreeMemory(v->dev, v->staging_a.mem, nullptr);
-    vkDestroyBuffer(v->dev, v->zero, nullptr), vkFreeMemory(v->dev, v->zero_a.mem, nullptr);
-    vkDestroyDevice(v->dev, nullptr);
-    vkDestroyInstance(v->inst, nullptr);
-    v->dev = VK_NULL_HANDLE;
+    if (v->surface && v->inst) vkDestroySurfaceKHR(v->inst, v->surface, nullptr), v->surface = VK_NULL_HANDLE;
+    if (v->inst) vkDestroyInstance(v->inst, nullptr), v->inst = VK_NULL_HANDLE;
 }
 
 PFN_vkGetInstanceProcAddr vk_gipa(void) { return gipa; }
@@ -507,8 +512,8 @@ void vk_present(Vk *v, Img *src, const int crop[4]) {
         if (!create_swapchain(v)) return;
     }
     vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, UINT64_MAX);
-    static int slot;
-    slot = (slot + 1) % Vk::NFRAMES;
+    v->present_slot = (v->present_slot + 1) % Vk::NFRAMES;
+    int slot = v->present_slot;
     uint32_t idx;
     VkResult r = vkAcquireNextImageKHR(v->dev, v->swapchain, UINT64_MAX, v->sc_acquire[slot], VK_NULL_HANDLE, &idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -517,16 +522,13 @@ void vk_present(Vk *v, Img *src, const int crop[4]) {
     }
     if (r && r != VK_SUBOPTIMAL_KHR) return;
     vkResetFences(v->dev, 1, &v->present_fence);
-    VkCommandPool pool;
     VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, v->qfam};
-    static VkCommandPool pools[Vk::NFRAMES];
-    if (!pools[slot]) vkCreateCommandPool(v->dev, &pci, nullptr, &pools[slot]);
-    pool = pools[slot];
+    if (!v->present_pools[slot]) vkCreateCommandPool(v->dev, &pci, nullptr, &v->present_pools[slot]);
+    VkCommandPool pool = v->present_pools[slot];
     vkResetCommandPool(v->dev, pool, 0);
     VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-    static VkCommandBuffer cbs[Vk::NFRAMES];
-    if (!cbs[slot]) vkAllocateCommandBuffers(v->dev, &ai, &cbs[slot]);
-    VkCommandBuffer cb = cbs[slot];
+    if (!v->present_cbs[slot]) vkAllocateCommandBuffers(v->dev, &ai, &v->present_cbs[slot]);
+    VkCommandBuffer cb = v->present_cbs[slot];
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(cb, &bi);
     VkImage dst = v->sc_images[idx];

@@ -886,6 +886,7 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
     barrier(e);
     vkCmdBeginRendering(e.cb, &ri);
     e.in_pass = 1, e.pass = &p;
+    e.dirty |= D_MISC;   // rasterization samples may differ from the previous pass
     v->cur_in_pass = 1;
 }
 void begin_pass(Enc &e, const Pass &p) { begin_rendering(e, p, 0); }
@@ -1083,7 +1084,8 @@ struct Snap { uint32_t w, h, pass; VkBuffer buf; Alloc a; };
 static std::vector<Snap> snaps;   // diagnosis only (CORE_DUMP_FRAME): never on a normal batch
 
 void vk_execute(Vk *v, Batch &b) {
-    Frame &f = v->frames[v->cur];
+    int fi = v->cur;
+    Frame &f = v->frames[fi];
     v->cur = (v->cur + 1) % Vk::NFRAMES;
     vk_wait(v, f.fence);   // the command buffer's last use is done
     vk_img_astc_poll(v, 0);
@@ -1116,6 +1118,8 @@ void vk_execute(Vk *v, Batch &b) {
     State &carried = *(State *)v->exec_state;
     e.s = carried;
     e.s.prim = -1;
+    for (const auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vkFreeMemory(v->dev, rb.mem, nullptr);
+    f.retired.clear();
     for (uint32_t &g : e.pushed_gen) g = 0;
     Img *&dummy = v->dummy;
     CgSampler dummy_s;
@@ -1133,7 +1137,9 @@ void vk_execute(Vk *v, Batch &b) {
     vk_barrier_all(f.cb);
     prepare_images(e, *b.s);
     if (b.trace) {   // the schedule of the dumped frame: passes and the work in them
+    v->cur_frame = fi;
         for (const Item &it : b.s->items) {
+    uint64_t fgen = v->flush_gen;
             if (it.kind != IT_REC) vk_log(v, "core: item %s pass %u", it.kind == IT_BEGIN ? "BEGIN" : "END", it.pass);
             else if (it.rec->op >= CG_REC_DRAW) vk_log(v, "core: item %s", cg_rec_op_name(it.rec->op));
         }
@@ -1168,7 +1174,15 @@ void vk_execute(Vk *v, Batch &b) {
             continue;
         }
         const CgRecHdr *h = it.rec;
+    auto sync_flush = [&]() {
+        if (v->flush_gen == fgen) return;
+        fgen = v->flush_gen;
+        e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
+        e.s.prim = -1;   // (npend kept: a wait for idle is not a memory dependency, its barrier still needed)
+        memset(e.pushed_gen, 0, sizeof e.pushed_gen);
+    };
         switch (h->op) {
+        sync_flush();
         case CG_REC_DRAW: case CG_REC_DRAW_IDX: case CG_REC_DRAW_IDX_IND: draw(e, h); break;
         case CG_REC_CLEAR_COLOR: case CG_REC_CLEAR_DS:
             if (e.in_pass) clear_in_pass(e, h);
@@ -1217,6 +1231,7 @@ void vk_execute(Vk *v, Batch &b) {
             VkBuffer dst = vk_buffer(v, 64, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &al);
             VkCommandPool pool;
             VkCommandBuffer cb = vk_once_begin(v, &pool);
+    v->cur_frame = -1;
             VkBufferCopy c = {off, 0, 64};
             vkCmdCopyBuffer(cb, src, dst, 1, &c);
             vk_barrier_all(cb);

@@ -66,7 +66,12 @@ static int flush_midbatch(Vk *v) {
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(v->cur_cb, &bi);
     v->batch_start = v->staging_head;
-    for (Frame &f : v->frames) f.staging_start = f.staging_end = v->staging_head;   // the queue is idle
+    for (Frame &f : v->frames) {
+        f.staging_start = f.staging_end = v->staging_head;   // the queue is idle
+        for (const auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vkFreeMemory(v->dev, rb.mem, nullptr);
+        f.retired.clear();
+    }
+    v->flush_gen++;
     return 1;
 }
 

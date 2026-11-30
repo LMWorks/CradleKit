@@ -196,17 +196,26 @@ void vk_img_transcoder_destroy(Vk *v) {
     v->transcoder = nullptr, v->astc_out = VK_NULL_HANDLE, v->astc_out_size = 0;
 }
 
-// A device buffer of at least need bytes (grown: the batches in flight may read the old one, so they are waited for)
+// A device buffer of at least need bytes (grown: defer destruction of the old buffer until the current batch's fence
+// completes, because earlier commands in the currently-recording command buffer may still reference it).
 static int ensure_buf(Vk *v, VkBuffer *b, Alloc *a, uint64_t *size, uint64_t need, VkBufferUsageFlags usage) {
     if (need <= *size) return 1;
-    if (*b) {
-        vkDeviceWaitIdle(v->dev);
-        vkDestroyBuffer(v->dev, *b, nullptr), vkFreeMemory(v->dev, a->mem, nullptr);
-    }
+    VkBuffer old_b = *b;
+    VkDeviceMemory old_m = a->mem;
     uint64_t s = need < (16ull << 20) ? 16ull << 20 : (need + 0xfffff) & ~0xfffffull;
-    *b = vk_buffer(v, s, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, a);
-    *size = *b ? s : 0;
-    return *b != VK_NULL_HANDLE;
+    Alloc na = {};
+    VkBuffer nb = vk_buffer(v, s, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &na);
+    if (!nb) return 0;
+    if (old_b) {
+        if (v->cur_frame >= 0 && v->cur_frame < Vk::NFRAMES) {
+            v->frames[v->cur_frame].retired.push_back({old_b, old_m});
+        } else {
+            vkDeviceWaitIdle(v->dev);
+            vkDestroyBuffer(v->dev, old_b, nullptr), vkFreeMemory(v->dev, old_m, nullptr);
+        }
+    }
+    *b = nb, *a = na, *size = s;
+    return 1;
 }
 
 // The disk cache of transcoded levels (CgCoreConfig.cache_dir, no_astc_cache): <cache_dir>/astc/<key>.bin holds a

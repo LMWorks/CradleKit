@@ -489,8 +489,13 @@ static int vt_receive(Stream *s, CioMediaFrame *out) {
 }
 
 static int vt_map(Stream *, CioMediaFrame *f) {
-    CVPixelBufferRef pb = (CVPixelBufferRef)f->priv_;
-    if (!pb || CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly)) return CIO_MEDIA_ERR_DECODE;
+    uintptr_t raw = (uintptr_t)f->priv_;
+    CVPixelBufferRef pb = (CVPixelBufferRef)(raw & ~(uintptr_t)1);
+    if (!pb) return CIO_MEDIA_ERR_DECODE;
+    if (!(raw & 1u)) {
+        if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly)) return CIO_MEDIA_ERR_DECODE;
+        f->priv_ = (void *)(raw | 1u);
+    }
     f->n_planes = 2;
     for (int i = 0; i < 2; i++) {
         f->planes[i] = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, (size_t)i);
@@ -500,10 +505,10 @@ static int vt_map(Stream *, CioMediaFrame *f) {
 }
 
 static void vt_release(Stream *, CioMediaFrame *f) {
-    CVPixelBufferRef pb = (CVPixelBufferRef)f->priv_;
+    uintptr_t raw = (uintptr_t)f->priv_;
+    CVPixelBufferRef pb = (CVPixelBufferRef)(raw & ~(uintptr_t)1);
     if (!pb) return;
-    if (f->planes[0] && f->planes[0] == (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0))
-        CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    if (raw & 1u) CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     CVPixelBufferRelease(pb);
 }
 

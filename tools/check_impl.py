@@ -19,8 +19,8 @@ import build
 def declared(target):
     t = build.TARGETS[target]
     header = build.ROOT / 'include' / 'platform.h'
-    cmd = t['cc'] + t['flags'] + ['-std=gnu17', '-E', '-I', str(header.parent), str(header)]
-    text = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=True).stdout
+    cmd = t['cc'] + t['flags'] + ['-std=gnu17', '-E', '-x', 'c', '-I', str(header.parent), '-']
+    text = subprocess.run(cmd, input='#include "platform.h"\n', stdout=subprocess.PIPE, text=True, check=True).stdout
     # Only platform.h's own lines: the preprocessor's line markers say which file the following lines come from
     own, keep = [], False
     for line in text.splitlines():

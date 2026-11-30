@@ -222,10 +222,32 @@ struct PlatChild {
 };
 
 PlatChild *plat_child_start(const char *exe, const char *arg, uint32_t *err) {
-    wchar_t we[WPATH], wa[256] = L"", cmd[WPATH + 300];
+    wchar_t we[WPATH], wa[256] = L"", cmd[WPATH + 540];
     if (err) *err = 0;
     if (!widen(exe, we, WPATH) || (arg && !widen(arg, wa, 256))) return NULL;
-    swprintf(cmd, WPATH + 300, arg ? L"\"%ls\" %ls" : L"\"%ls\"", we, wa);
+    if (arg) {
+        // One argv element as CommandLineToArgvW reads it back: backslashes are doubled before a quote and at the end,
+        // a quote is escaped. wa holds at most 255 characters, so 2 * 255 + 3 always fits.
+        wchar_t qa[2 * 256 + 3];
+        size_t o = 0, bs = 0;
+        qa[o++] = L'"';
+        for (const wchar_t *p = wa;; p++) {
+            if (*p == L'\\') {
+                bs++;
+                continue;
+            }
+            size_t emit = *p == L'"' || !*p ? 2 * bs : bs;
+            while (emit--) qa[o++] = L'\\';
+            bs = 0;
+            if (!*p) break;
+            if (*p == L'"') qa[o++] = L'\\';
+            qa[o++] = *p;
+        }
+        qa[o++] = L'"', qa[o] = 0;
+        swprintf(cmd, WPATH + 540, L"\"%ls\" %ls", we, qa);
+    } else {
+        swprintf(cmd, WPATH + 540, L"\"%ls\"", we);
+    }
     SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
     HANDLE in_r, in_w, out_r, out_w;
     // Pipes are created and handed out one child at a time: a child started meanwhile would inherit the other pipe

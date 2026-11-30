@@ -107,33 +107,103 @@ int plat_time_zone(char *out, size_t cap) {
     return ok;
 }
 
+static SRWLOCK g_spawn_lock = SRWLOCK_INIT;
+
+static wchar_t *env_block_with(const char *name, const char *val) {
+    wchar_t wn[256], wv[WPATH];
+    if (!widen(name, wn, 256) || !widen(val, wv, WPATH)) return NULL;
+    size_t nl = wcslen(wn), vl = wcslen(wv);
+    wchar_t *orig = GetEnvironmentStringsW();
+    if (!orig) return NULL;
+    size_t total = nl + 1 + vl + 2;
+    for (const wchar_t *p = orig; *p; p += wcslen(p) + 1) total += wcslen(p) + 1;
+    wchar_t *blk = malloc(total * sizeof *blk);
+    if (!blk) {
+        FreeEnvironmentStringsW(orig);
+        return NULL;
+    }
+    wchar_t *dst = blk;
+    for (const wchar_t *p = orig; *p;) {
+        size_t l = wcslen(p);
+        if (!(l > nl && p[nl] == L'=' && _wcsnicmp(p, wn, nl) == 0)) {
+            memcpy(dst, p, (l + 1) * sizeof *dst);
+            dst += l + 1;
+        }
+        p += l + 1;
+    }
+    memcpy(dst, wn, nl * sizeof *dst);
+    dst[nl] = L'=';
+    memcpy(dst + nl + 1, wv, (vl + 1) * sizeof *dst);
+    dst += nl + 1 + vl + 1;
+    *dst = 0;
+    FreeEnvironmentStringsW(orig);
+    return blk;
+}
+
 int plat_run_self(const char *env_name_, const char *env_value, char *out, size_t cap, uint32_t timeout_ms) {
     SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
     HANDLE rd, wr;
-    if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
+    wchar_t *cmdline = _wcsdup(GetCommandLineW());
+    wchar_t *env = env_block_with(env_name_, env_value);
+    if (!cmdline || !env) {
+        free(cmdline), free(env);
+        return -1;
+    }
+    AcquireSRWLockExclusive(&g_spawn_lock);
+    if (!CreatePipe(&rd, &wr, &sa, 0)) {
+        ReleaseSRWLockExclusive(&g_spawn_lock);
+        free(cmdline), free(env);
+        return -1;
+    }
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     STARTUPINFOW si = {.cb = sizeof si, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = GetStdHandle(STD_INPUT_HANDLE),
                        .hStdOutput = wr, .hStdError = wr};
     PROCESS_INFORMATION pi;
-    wchar_t *cmdline = _wcsdup(GetCommandLineW());
-    SetEnvironmentVariableA(env_name_, env_value);
-    BOOL ok = cmdline && CreateProcessW(NULL, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
-    SetEnvironmentVariableA(env_name_, NULL);
-    free(cmdline);
+    BOOL ok = CreateProcessW(NULL, cmdline, NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT, env, NULL, &si, &pi);
     CloseHandle(wr);
+    ReleaseSRWLockExclusive(&g_spawn_lock);
+    free(cmdline);
+    free(env);
     if (!ok) {
         CloseHandle(rd);
         return -1;
     }
+    uint64_t now = plat_now_ns();
+    uint64_t tns = (uint64_t)timeout_ms * 1000000ull;
+    uint64_t end = timeout_ms ? (tns > UINT64_MAX - now ? UINT64_MAX : now + tns) : 0;
     size_t len = 0;
-    DWORD got;
+    DWORD got = 0, avail = 0;
     char sink[512];
-    while (len + 1 < cap && ReadFile(rd, out + len, (DWORD)(cap - 1 - len), &got, NULL) && got) len += got;
+    int timed_out = 0;
+    for (;;) {
+        while (PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            DWORD ask = len + 1 < cap ? (DWORD)((cap - 1 - len) < avail ? (cap - 1 - len) : avail)
+                                      : (DWORD)(sizeof sink < avail ? sizeof sink : avail);
+            if (!ReadFile(rd, len + 1 < cap ? out + len : sink, ask, &got, NULL) || !got) break;
+            if (len + 1 < cap) len += got;
+        }
+        if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) {
+            // Drain any remaining buffered pipe output after exit
+            while (PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+                DWORD ask = len + 1 < cap ? (DWORD)((cap - 1 - len) < avail ? (cap - 1 - len) : avail)
+                                          : (DWORD)(sizeof sink < avail ? sizeof sink : avail);
+                if (!ReadFile(rd, len + 1 < cap ? out + len : sink, ask, &got, NULL) || !got) break;
+                if (len + 1 < cap) len += got;
+            }
+            break;
+        }
+        if (timeout_ms && plat_now_ns() >= end) {
+            timed_out = 1;
+            break;
+        }
+        WaitForSingleObject(pi.hProcess, 10);
+    }
     if (cap) out[len] = 0;
-    while (ReadFile(rd, sink, sizeof sink, &got, NULL) && got) {}
     CloseHandle(rd);
-    if (WaitForSingleObject(pi.hProcess, timeout_ms ? timeout_ms : INFINITE) != WAIT_OBJECT_0)
-        TerminateProcess(pi.hProcess, 1), WaitForSingleObject(pi.hProcess, INFINITE);
+    if (timed_out) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+    }
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
@@ -160,12 +230,11 @@ PlatChild *plat_child_start(const char *exe, const char *arg, uint32_t *err) {
     HANDLE in_r, in_w, out_r, out_w;
     // Pipes are created and handed out one child at a time: a child started meanwhile would inherit the other pipe
     // ends and keep them open after their owner closed them.
-    static SRWLOCK spawn = SRWLOCK_INIT;
-    AcquireSRWLockExclusive(&spawn);
-    if (!CreatePipe(&in_r, &in_w, &sa, 0)) return ReleaseSRWLockExclusive(&spawn), NULL;
+    AcquireSRWLockExclusive(&g_spawn_lock);
+    if (!CreatePipe(&in_r, &in_w, &sa, 0)) return ReleaseSRWLockExclusive(&g_spawn_lock), NULL;
     if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
         CloseHandle(in_r), CloseHandle(in_w);
-        return ReleaseSRWLockExclusive(&spawn), NULL;
+        return ReleaseSRWLockExclusive(&g_spawn_lock), NULL;
     }
     SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
@@ -178,7 +247,7 @@ PlatChild *plat_child_start(const char *exe, const char *arg, uint32_t *err) {
     CloseHandle(in_r);
     CloseHandle(out_w);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-    ReleaseSRWLockExclusive(&spawn);
+    ReleaseSRWLockExclusive(&g_spawn_lock);
     if (!ok) {
         CloseHandle(in_w), CloseHandle(out_r);
         if (err) *err = e;

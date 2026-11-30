@@ -13,6 +13,7 @@
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -267,24 +268,65 @@ int plat_run_self(const char *env_name, const char *env_value, char *out, size_t
         close(p[0]);
         return -1;
     }
+    int fl = fcntl(p[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(p[0], F_SETFL, fl | O_NONBLOCK);
+    uint64_t now = plat_now_ns();
+    uint64_t tns = (uint64_t)timeout_ms * 1000000ull;
+    uint64_t end = timeout_ms ? (tns > UINT64_MAX - now ? UINT64_MAX : now + tns) : 0;
     size_t len = 0;
     char sink[512];
-    ssize_t k;
-    while (len + 1 < cap && (k = read(p[0], out + len, cap - 1 - len)) != 0)
-        if (k > 0) len += (size_t)k;
-        else if (errno != EINTR) break;
-    if (cap) out[len] = 0;
-    while ((k = read(p[0], sink, sizeof sink)) > 0 || (k < 0 && errno == EINTR)) {}
-    close(p[0]);
-    int status = 0;
-    uint64_t end = plat_now_ns() + (uint64_t)timeout_ms * 1000000u;
-    while (waitpid(pid, &status, timeout_ms ? WNOHANG : 0) == 0) {
-        if (plat_now_ns() >= end) {
-            kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
+    int timed_out = 0;
+    for (;;) {
+        int wait_ms = -1;
+        if (timeout_ms) {
+            uint64_t cur = plat_now_ns();
+            if (cur >= end) { timed_out = 1; break; }
+            uint64_t rem = (end - cur + 999999ull) / 1000000ull;
+            wait_ms = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem;
+        }
+        struct pollfd pfd = {.fd = p[0], .events = POLLIN};
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
             break;
         }
-        plat_sleep_ms(10);
+        if (pr == 0) { timed_out = 1; break; }
+        int eof = 0;
+        for (;;) {
+            ssize_t k = len + 1 < cap ? read(p[0], out + len, cap - 1 - len) : read(p[0], sink, sizeof sink);
+            if (k > 0) {
+                if (len + 1 < cap) len += (size_t)k;
+                continue;
+            }
+            if (k == 0) { eof = 1; break; }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            eof = 1;
+            break;
+        }
+        if (eof) break;
+    }
+    if (cap) out[len] = 0;
+    close(p[0]);
+    int status = 0;
+    if (timed_out) {
+        kill(pid, SIGKILL);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    } else {
+        for (;;) {
+            pid_t w = waitpid(pid, &status, timeout_ms ? WNOHANG : 0);
+            if (w == pid) break;
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (plat_now_ns() >= end) {
+                kill(pid, SIGKILL);
+                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                break;
+            }
+            plat_sleep_ms(10);
+        }
     }
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
 }

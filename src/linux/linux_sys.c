@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -246,51 +247,113 @@ long plat_tz_west(void) {
 
 int plat_run_self(const char *env_name, const char *env_value, char *out, size_t cap, uint32_t timeout_ms) {
     // the arguments, NUL-separated, from /proc/self/cmdline
-    static char args[16384];
+    char *args = malloc(16384);
+    if (!args) return -1;
     char *argv[256];
     int argc = 0;
     FILE *f = fopen("/proc/self/cmdline", "rb");
-    size_t n = f ? fread(args, 1, sizeof args - 1, f) : 0;
+    size_t n = f ? fread(args, 1, 16383, f) : 0;
     if (f) fclose(f);
     args[n] = 0;
     for (size_t i = 0; i < n && argc < 255; i += strlen(args + i) + 1) argv[argc++] = args + i;
     argv[argc] = NULL;
     char exe[PATH_MAX];
-    if (!argc || !plat_exe_path(exe, sizeof exe)) return -1;
+    if (!argc || !plat_exe_path(exe, sizeof exe)) {
+        free(args);
+        return -1;
+    }
     int p[2];
-    if (pipe2(p, O_CLOEXEC)) return -1;
+    if (pipe2(p, O_CLOEXEC)) {
+        free(args);
+        return -1;
+    }
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, p[1], 1);
     posix_spawn_file_actions_adddup2(&fa, p[1], 2);
-    setenv(env_name, env_value, 1);
+    // Copy environ so we never mutate the process-wide environment across threads.
+    size_t ne = 0, nl = strlen(env_name);
+    while (environ && environ[ne]) ne++;
+    char **envp = calloc(ne + 2, sizeof *envp);
+    char *entry = malloc(nl + strlen(env_value) + 2);
     pid_t pid;
-    int e = posix_spawn(&pid, exe, &fa, NULL, argv, environ);
-    unsetenv(env_name);
+    int e = -1;
+    if (envp && entry) {
+        snprintf(entry, nl + strlen(env_value) + 2, "%s=%s", env_name, env_value);
+        size_t k = 0;
+        for (size_t i = 0; i < ne; i++)
+            if (strncmp(environ[i], env_name, nl) || environ[i][nl] != '=') envp[k++] = environ[i];
+        envp[k] = entry;
+        e = posix_spawn(&pid, exe, &fa, NULL, argv, envp);
+    }
+    free(envp);
+    free(entry);
+    free(args);
     posix_spawn_file_actions_destroy(&fa);
     close(p[1]);
     if (e) {
         close(p[0]);
         return -1;
     }
+    int fl = fcntl(p[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(p[0], F_SETFL, fl | O_NONBLOCK);
+    uint64_t now = plat_now_ns();
+    uint64_t tns = (uint64_t)timeout_ms * 1000000ull;
+    uint64_t end = timeout_ms ? (tns > UINT64_MAX - now ? UINT64_MAX : now + tns) : 0;
     size_t len = 0;
     char sink[512];
-    ssize_t k;
-    while (len + 1 < cap && (k = read(p[0], out + len, cap - 1 - len)) != 0)
-        if (k > 0) len += (size_t)k;
-        else if (errno != EINTR) break;
-    if (cap) out[len] = 0;
-    while ((k = read(p[0], sink, sizeof sink)) > 0 || (k < 0 && errno == EINTR)) {}
-    close(p[0]);
-    int status = 0;
-    uint64_t end = plat_now_ns() + (uint64_t)timeout_ms * 1000000u;
-    while (waitpid(pid, &status, timeout_ms ? WNOHANG : 0) == 0) {
-        if (plat_now_ns() >= end) {
-            kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
+    int timed_out = 0;
+    for (;;) {
+        int wait_ms = -1;
+        if (timeout_ms) {
+            uint64_t cur = plat_now_ns();
+            if (cur >= end) { timed_out = 1; break; }
+            uint64_t rem = (end - cur + 999999ull) / 1000000ull;
+            wait_ms = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem;
+        }
+        struct pollfd pfd = {.fd = p[0], .events = POLLIN};
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
             break;
         }
-        plat_sleep_ms(10);
+        if (pr == 0) { timed_out = 1; break; }
+        int eof = 0;
+        for (;;) {
+            ssize_t k = len + 1 < cap ? read(p[0], out + len, cap - 1 - len) : read(p[0], sink, sizeof sink);
+            if (k > 0) {
+                if (len + 1 < cap) len += (size_t)k;
+                continue;
+            }
+            if (k == 0) { eof = 1; break; }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            eof = 1;
+            break;
+        }
+        if (eof) break;
+    }
+    if (cap) out[len] = 0;
+    close(p[0]);
+    int status = 0;
+    if (timed_out) {
+        kill(pid, SIGKILL);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    } else {
+        for (;;) {
+            pid_t w = waitpid(pid, &status, timeout_ms ? WNOHANG : 0);
+            if (w == pid) break;
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (plat_now_ns() >= end) {
+                kill(pid, SIGKILL);
+                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                break;
+            }
+            plat_sleep_ms(10);
+        }
     }
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
 }

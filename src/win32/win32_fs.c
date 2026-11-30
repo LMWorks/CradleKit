@@ -111,13 +111,22 @@ uint8_t *plat_file_read(const char *path, uint64_t *size) {
     return buf;
 }
 
+static int write_all(HANDLE h, const void *data, size_t n) {
+    const uint8_t *p = data;
+    while (n) {
+        DWORD chunk = n > 0x7fffffffu ? 0x7fffffffu : (DWORD)n, put = 0;
+        if (!WriteFile(h, p, chunk, &put, NULL) || !put) return 0;
+        p += put, n -= put;
+    }
+    return 1;
+}
+
 int plat_file_write(const char *path, const void *data, size_t n) {
     wchar_t w[WPATH];
     if (!widen(path, w, WPATH)) return 0;
     HANDLE h = CreateFileW(w, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return 0;
-    DWORD put = 0;
-    int ok = WriteFile(h, data, (DWORD)n, &put, NULL) && put == n;
+    int ok = write_all(h, data, n);
     CloseHandle(h);
     return ok;
 }
@@ -131,6 +140,7 @@ PlatAppend *plat_append_open(const char *path) {
 }
 
 int plat_append_write(PlatAppend *f, const void *data, size_t n) {
+    if (n > UINT32_MAX) return 0;
     // Offset and OffsetHigh all ones: WriteFile appends at the end of the file, atomically against other writers.
     OVERLAPPED o = {.Offset = 0xffffffff, .OffsetHigh = 0xffffffff};
     DWORD put = 0;
@@ -151,8 +161,7 @@ static int write_renamed(const char *path, const void *data, size_t n, int flush
     if (len < 0 || len >= (int)sizeof tmp || !widen(tmp, a, WPATH) || !widen(path, b, WPATH)) return 0;
     HANDLE h = CreateFileW(a, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return 0;
-    DWORD put = 0;
-    int ok = WriteFile(h, data, (DWORD)n, &put, NULL) && put == n && (!flush || FlushFileBuffers(h));
+    int ok = write_all(h, data, n) && (!flush || FlushFileBuffers(h));
     CloseHandle(h);
     if (ok && MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING | (flush ? MOVEFILE_WRITE_THROUGH : 0))) return 1;
     DeleteFileW(a);

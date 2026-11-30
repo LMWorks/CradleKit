@@ -446,9 +446,14 @@ NVN_API(nvnBufferInitialize) {
 // void nvnBufferFinalize(NVNbuffer *b)
 NVN_API(nvnBufferFinalize) { memset(arg_p(c, 0), 0, sizeof(buf_t)); }
 static uint64_t buf_address(const buf_t *o) { return o->pool && o->pool->mem ? (uintptr_t)o->pool->mem + (uint64_t)o->off : 0; }
-// void *nvnBufferMap(const NVNbuffer *b): NULL in a GPU-window pool, which has no CPU view
+// void *nvnBufferMap(const NVNbuffer *b): NULL in a GPU-window or CPU_NO_ACCESS pool
 NVN_API(nvnBufferMap) {
-    uint64_t a = buf_address(arg_p(c, 0));
+    const buf_t *o = arg_p(c, 0);
+    if (!o->pool || (o->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) {
+        ret_x(c, 0);
+        return;
+    }
+    uint64_t a = buf_address(o);
     ret_x(c, nvn_gpu_only(a) ? 0 : a);
 }
 // NVNbufferAddress nvnBufferGetAddress(const NVNbuffer *b)
@@ -515,8 +520,11 @@ NVN_API(nvnEventBuilderSetStorage) { *(ev_builder_t *)arg_p(c, 0) = (ev_builder_
 // NVNboolean nvnEventInitialize(NVNevent *e, const NVNeventBuilder *b): the value lives in pool storage
 NVN_API(nvnEventInitialize) {
     const ev_builder_t *s = arg_p(c, 1);
-    if (!s->pool || !s->pool->mem || nvn_gpu_only((uintptr_t)s->pool->mem)) {
-        rt_log("nvn: EventInitialize without CPU-visible storage (pool %p)", (const void *)s->pool);
+    if (!s->pool || !s->pool->mem || (s->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) ||
+        nvn_gpu_only((uintptr_t)s->pool->mem) || s->off < 0 || s->pool->size < 4 ||
+        (uint64_t)s->off > s->pool->size - 4) {
+        rt_log("nvn: EventInitialize without valid CPU-visible storage (pool %p off %lld)", (const void *)s->pool,
+               (long long)s->off);
         ret_x(c, 0);
         return;
     }
@@ -526,13 +534,17 @@ NVN_API(nvnEventInitialize) {
 // void nvnEventFinalize(NVNevent *e)
 NVN_API(nvnEventFinalize) { ((ev_t *)arg_p(c, 0))->magic = 0; }
 // uint32_t nvnEventGetValue(const NVNevent *e)
-NVN_API(nvnEventGetValue) { ret_x(c, *((const ev_t *)arg_p(c, 0))->val); }
+NVN_API(nvnEventGetValue) {
+    const ev_t *e = arg_p(c, 0);
+    ret_x(c, e && e->magic == EVENT_MAGIC && e->val ? __atomic_load_n(e->val, __ATOMIC_ACQUIRE) : 0);
+}
 // void nvnEventSignal(NVNevent *e, NVNeventSignalMode mode, uint32_t value)
 NVN_API(nvnEventSignal) {
     const ev_t *e = arg_p(c, 0);
+    if (!e || e->magic != EVENT_MAGIC || !e->val) return;
     uint32_t v = (uint32_t)arg_x(c, 2);
-    if ((uint32_t)arg_x(c, 1) == NVN_EVENT_SIGNAL_MODE_ADD) *e->val += v;
-    else *e->val = v;
+    if ((uint32_t)arg_x(c, 1) == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_fetch_add(e->val, v, __ATOMIC_RELEASE);
+    else __atomic_store_n(e->val, v, __ATOMIC_RELEASE);
 }
 
 // ---------- Queue
@@ -630,8 +642,13 @@ NVN_API(nvnQueueSubmitCommands) {
         plat_mutex_unlock(&submit_lock);
         if (hs != local) free(hs);
     } else {
+        static PlatMutex sync_submit_lock = PLAT_MUTEX_INIT;
+        plat_mutex_lock(&sync_submit_lock);
         nvn_submit_prepare(h, n);
+        uint64_t done_sub = nvn_submit_count();
         f = gfx_backend()->submit(h, n, submitted);
+        __atomic_store_n(&sync_replayed, done_sub, __ATOMIC_RELEASE);
+        plat_mutex_unlock(&sync_submit_lock);
     }
     uint64_t prev = __atomic_load_n(&last_fence, __ATOMIC_RELAXED);
     while (f > prev && !__atomic_compare_exchange_n(&last_fence, &prev, f, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
@@ -642,19 +659,12 @@ NVN_API(nvnQueueSubmitCommands) {
 // The producer (1.2.1 main f_70008c6460) releases the read lock on obj+0x538 at lr 0x70008c70c8; when
 // [obj+0x529] == [obj+0x528] (x19 = obj) it goes on to rewrite the back half. Waits off the core, at most ~400 ms.
 static void obs_release_read(Cpu *c) {
-        static PlatMutex sync_submit_lock = PLAT_MUTEX_INIT;
-        plat_mutex_lock(&sync_submit_lock);
     uint64_t lr = c->x[30], obj = c->x[19];
-        uint64_t done_sub = nvn_submit_count();
     rt_original(c);
-        __atomic_store_n(&sync_replayed, done_sub, __ATOMIC_RELEASE);
-        plat_mutex_unlock(&sync_submit_lock);
-    if (lr != 0x70008c70c8ull) return;
     static int on = -1;
-    if (on < 0) {
-        on = cfg_bool("LOD_GUARD");
-    }
-    if (!on || *(volatile uint8_t *)(uintptr_t)(obj + 0x528) != *(volatile uint8_t *)(uintptr_t)(obj + 0x529)) return;
+    if (on < 0) on = cfg_bool("LOD_GUARD");
+    if (!on || lr != 0x70008c70c8ull || !plat_mem_readable(obj + 0x528, 2)) return;
+    if (*(volatile uint8_t *)(uintptr_t)(obj + 0x528) != *(volatile uint8_t *)(uintptr_t)(obj + 0x529)) return;
     uint64_t e = __atomic_load_n(&lod_entered, __ATOMIC_SEQ_CST);
     if (!e) return;
     NVN_BLOCKING();

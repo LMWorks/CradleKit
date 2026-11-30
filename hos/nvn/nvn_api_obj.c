@@ -214,7 +214,18 @@ NVN_API(nvnTextureInitialize) {
     o->has_layout = s->has_layout;
     memcpy(o->layout, s->layout, 8);
     nvn_tex_layout(&o->d, &o->L);
-    o->mem = s->pool && s->pool->mem ? s->pool->mem + s->off : NULL;
+    if (s->pool && s->pool->mem) {
+        if (s->off < 0 || (uint64_t)s->off > s->pool->size || o->L.size > s->pool->size - (uint64_t)s->off) {
+            o->magic = 0;
+            rt_log("nvn: TextureInitialize out of pool bounds (off %lld size %#llx pool %#llx)", (long long)s->off,
+                   (unsigned long long)o->L.size, (unsigned long long)s->pool->size);
+            ret_x(c, 0);
+            return;
+        }
+        o->mem = s->pool->mem + s->off;
+    } else {
+        o->mem = NULL;
+    }
     if (s->pkg_data) {
         if (!o->mem || nvn_gpu_only((uintptr_t)o->mem))
             rt_fatal("nvn: packaged texture data without CPU-visible storage");
@@ -239,7 +250,7 @@ NVN_API(nvnTextureGetFlags) { ret_x(c, (uint32_t)CTX(c)->d.flags); }
 NVN_API(nvnTextureGetWidth) { ret_x(c, CTX(c)->d.width); }
 NVN_API(nvnTextureGetHeight) { ret_x(c, CTX(c)->d.height); }
 NVN_API(nvnTextureGetDepth) { ret_x(c, CTX(c)->d.depth); }
-NVN_API(nvnTextureGetStorageSize) { ret_x(c, (uint32_t)(int)CTX(c)->L.size); }
+NVN_API(nvnTextureGetStorageSize) { ret_x(c, CTX(c)->L.size); }
 // NVNboolean nvnTextureCompare(const NVNtexture *a, const NVNtexture *b)
 NVN_API(nvnTextureCompare) {
     const tex_t *x = arg_p(c, 0), *y = arg_p(c, 1);
@@ -525,6 +536,7 @@ NVN_API(nvnProgramInitializeFromBuilder) {
     prog_t *o = arg_p(c, 0);
     const prog_builder_t *b = arg_p(c, 1);
     if (!o || !b || b->magic != NVN_PROG_BUILDER_MAGIC) rt_fatal("nvn: ProgramInitializeFromBuilder(%p, %p)", (void *)o, (const void *)b);
+    if (o->magic == NVN_PROG_MAGIC && o->serial) prog_release(o);
     memset(o, 0, sizeof *o);
     o->magic = NVN_PROG_MAGIC;
     ret_x(c, prog_set_shaders(o, (int)b->nstage, b->sd));

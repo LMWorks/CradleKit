@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Linux memory pressure, as a rule with nothing of Vulkan or the operating system in it (tests/linux_pressure_test.py
+// Linux memory pressure, as a rule with nothing of Vulkan or the operating system in it (tests/t_linux_pressure.c
 // compiles this file alone): the reading of /proc/meminfo, how far below its reserves the system is, and when the
 // renderer gives memory back (vk_mem_pressure.c vk_mem_pressure_check). The rule and its default reserves are
 // Hookshot's (gpu/vk/linux_pressure.h, commit 58ec158c "give memory back under Linux memory pressure and after the
@@ -55,8 +55,10 @@ static inline uint64_t lp_reserve_bytes(const char *text, uint32_t def_mb) {
     if (!text || !*text) return (uint64_t)def_mb << 20;
     uint64_t v = 0;
     for (const char *p = text; *p; p++) {
-        if (*p < '0' || *p > '9' || v > (UINT64_MAX >> 21)) return (uint64_t)def_mb << 20;
-        v = v * 10 + (uint64_t)(*p - '0');
+        if (*p < '0' || *p > '9') return (uint64_t)def_mb << 20;
+        uint64_t d = (uint64_t)(*p - '0');
+        if (v > ((UINT64_MAX >> 20) - d) / 10) return (uint64_t)def_mb << 20;
+        v = v * 10 + d;
     }
     return v << 20;
 }
@@ -105,9 +107,9 @@ static inline int lp_episode_step(LpEpisode *e, uint64_t shortfall, uint64_t now
         e->active = 1, e->deepest = shortfall, e->last_ms = now_ms;
         return 1;
     }
-    int grew = shortfall >= e->deepest + LP_CLEAR_MARGIN;
-    if (shortfall > e->deepest) e->deepest = shortfall;
+    int grew = shortfall > e->deepest && shortfall - e->deepest >= LP_CLEAR_MARGIN;
     if (grew || now_ms - e->last_ms >= LP_RETRY_MS) {
+        if (shortfall > e->deepest) e->deepest = shortfall;
         e->last_ms = now_ms;
         return 1;
     }

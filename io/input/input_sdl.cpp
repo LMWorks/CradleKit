@@ -24,6 +24,7 @@ struct Pad {
     uint32_t id;
     SDL_Gamepad *g;
     int listed;
+    int gone;
     char base[96];       // GUID:namehash, the key without its serial or ordinal
     char key[128];
 };
@@ -67,11 +68,13 @@ int p_open(void *ctx) {
 }
 void p_close(void *ctx) {
     Pad *p = (Pad *)ctx;
-    if (!p->g) return;
-    SDL_RumbleGamepad(p->g, 0, 0, 0);
-    SDL_RumbleGamepadTriggers(p->g, 0, 0, 0);
-    SDL_CloseGamepad(p->g);
-    p->g = NULL;
+    if (p->g) {
+        SDL_RumbleGamepad(p->g, 0, 0, 0);
+        SDL_RumbleGamepadTriggers(p->g, 0, 0, 0);
+        SDL_CloseGamepad(p->g);
+        p->g = NULL;
+    }
+    if (p->gone) *p = Pad{};
 }
 int p_read(void *ctx, RawPad *out) {
     Pad *p = (Pad *)ctx;
@@ -163,7 +166,7 @@ void list_new(SDL_JoystickID jid) {
             snprintf(d.info.key, sizeof d.info.key, "%s:n%d", p->base, ordinal);
             used = 0;
             for (auto &s : g_pads)
-                if (s.jid && &s != p && !strcmp(s.key, d.info.key)) used = 1;
+                if (s.jid && !s.gone && &s != p && !strcmp(s.key, d.info.key)) used = 1;
         }
         snprintf(d.info.name, sizeof d.info.name, "%s (#%d, ID %u)", name ? name : "Unknown controller", ordinal, (unsigned)jid);
     }
@@ -201,15 +204,15 @@ void scan(void) {
     for (int i = 0; ids && i < n; i++) {
         int known = 0;
         for (auto &p : g_pads)
-            if (p.jid == ids[i]) p.listed = 1, known = 1;
+            if (!p.gone && p.jid == ids[i]) p.listed = 1, known = 1;
         if (!known) list_new(ids[i]);
     }
     SDL_free(ids);
     for (auto &p : g_pads)
-        if (p.jid && !p.listed) {   // gone: the registry lets its player go; the handle closes here
+        if (p.jid && !p.gone && !p.listed) {   // gone: let assign() notify device_attached(..., 0) and close via p_close
+            p.gone = 1;
             dev_gone(p.id, 0);
-            if (p.g) SDL_CloseGamepad(p.g);
-            p = Pad{};
+            if (!p.g) p = Pad{};
         }
 }
 

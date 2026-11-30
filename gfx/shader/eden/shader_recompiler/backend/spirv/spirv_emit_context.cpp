@@ -348,6 +348,12 @@ void DefineSsbos(EmitContext& ctx, StorageTypeDefinition& type_def,
         const Id id{ctx.AddGlobalVariable(struct_pointer, spv::StorageClass::StorageBuffer)};
         ctx.Decorate(id, spv::Decoration::Binding, binding);
         ctx.Decorate(id, spv::Decoration::DescriptorSet, 0U);
+        // (cradlekit) The host-bank buffers a stage only reads (a vertex-pulling stage's streams and layout block) are
+        // NonWritable: a vertex stage may then read them on a device without vertexPipelineStoresAndAtomics. A
+        // variable takes the decoration from SPIR-V 1.4; game buffers keep the pass's writes as they are.
+        if (desc.cbuf_index == GS_EMULATION_BANK && !desc.is_written && ctx.profile.supported_spirv >= 0x00010400) {
+            ctx.Decorate(id, spv::Decoration::NonWritable);
+        }
         ctx.Name(id, fmt::format("ssbo{}", index));
         if (ctx.profile.supported_spirv >= 0x00010400) {
             ctx.interfaces.push_back(id);

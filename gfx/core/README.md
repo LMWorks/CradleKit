@@ -202,10 +202,12 @@ every vertex layout of a program and state.
   block's word 1), at most `maxStorageBufferRange` and never past its pool; the layout block (format word, offset,
   stride, divisor, bound bytes) is written per draw into the staging ring; descriptors are pushed every stand-in draw.
   The geometry emulation's storing draw takes the stand-in the same way.
-- Device needs: the pipeline path, `shaderDrawParameters` (the per-instance element reads `gl_BaseInstance`) and
-  `vertexPipelineStoresAndAtomics`: reading a storage buffer in the vertex stage needs no feature only when it is
-  decorated NonWritable, and the translation does not decorate the pulled streams (checked with `CG_VK_DUMP_SPV`).
-  Without them, no stand-ins.
+- Device needs: the pipeline path and `shaderDrawParameters` (the per-instance element reads `gl_BaseInstance`).
+  The translation decorates the pulled streams and the layout block NonWritable, so the vertex stage reads them
+  without `vertexPipelineStoresAndAtomics`. Without them, no stand-ins.
+- Instance-rate divisors above 1 go into the real pipelines and the dynamic vertex input too, where the device has
+  `vertexAttributeInstanceRateDivisor` (`VK_KHR_vertex_attribute_divisor`, else the EXT); before, real pipelines
+  advanced such a stream every instance while stand-ins honoured the divisor.
 - Switches: `CgCoreConfig.no_standins` (hos `CORE_STANDIN=0`), `standin_only` (`CORE_STANDIN=only`: the real
   pipelines never asked for, every draw with a stand-in takes it, built on the drawing thread: the check that pulled
   draws are right).

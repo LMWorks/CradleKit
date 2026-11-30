@@ -366,11 +366,11 @@ int vk_dev_init(Vk *v, const char **why) {
     for (int i = 0; i < 8; i++)   // (the pipeline cache's UUID's first half: its data is this driver's)
         snprintf(v->device_id + strlen(v->device_id), 3, "%02x", v->props.pipelineCacheUUID[i]);
     // Stand-ins: where the vertex layout is in the key (or asked for alone, the tests), with shaderDrawParameters
-    // (the pulling vertex stage reads gl_BaseInstance) and vertexPipelineStoresAndAtomics: reading a storage buffer in
-    // the vertex stage needs no feature only when the buffer is decorated NonWritable, and the translation does not
-    // decorate the pulled streams (checked 2026-11-30 with CG_VK_DUMP_SPV). The set's size is checked per program
+    // (the pulling vertex stage reads gl_BaseInstance). The translation decorates the pulled streams and the layout
+    // block NonWritable, so reading them in the vertex stage needs no vertexPipelineStoresAndAtomics (a storing stage
+    // of the geometry emulation still does: v->emulate_gs asks for it). The set's size is checked per program
     // (vk_prog.cpp)
-    v->has_draw_params = f11_have.shaderDrawParameters && have.features.vertexPipelineStoresAndAtomics;
+    v->has_draw_params = f11_have.shaderDrawParameters;
     {
         VkPhysicalDevicePushDescriptorPropertiesKHR pd = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
         VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pd};
@@ -395,7 +395,7 @@ int vk_dev_init(Vk *v, const char **why) {
                v->statics & PS_POLYGON ? " polygon mode" : "", v->statics & PS_SAMPLES ? " samples" : "",
                v->statics & PS_A2C ? " alpha to coverage" : "", v->statics & PS_DEPTH_CLAMP ? " depth clamp" : "");
         vk_log(v, "core: stand-in pipelines %s", v->standins ? (v->cfg->standin_only ? "only (the real ones never asked for)" : "on")
-                   : !v->has_draw_params ? "off: no shaderDrawParameters or vertexPipelineStoresAndAtomics" : v->cfg->no_standins ? "off (asked for)"
+                   : !v->has_draw_params ? "off: no shaderDrawParameters" : v->cfg->no_standins ? "off (asked for)"
                    : "off: the vertex layout is dynamic");
     }
     plat_mutex_init(&v->qlock);

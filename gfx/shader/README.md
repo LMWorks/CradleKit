@@ -316,6 +316,10 @@ Orbitals 3,556, Raging Loop 227, AI: The Somnium Files 6,571 of its 13,068 stage
 spirv-val clean. A pulling stage is larger: SPIR-V words of all vertex stages 2.1x (OoT), 3.9x (DKB), 1.6x (Orbitals),
 6.0x (Raging Loop), 7.2x (Somnium), about 3,000 words an attribute read.
 
+With `cradlekit-shader 11` (2026-11-30, the read-only bank-254 buffers decorated NonWritable; `--vertex-pulling
+--geometry-emulation`): the same five inputs translated whole (OoT 74,560 stages with both forms, DKB 37,471, Orbitals
+30,546, Raging Loop 921, AI: The Somnium Files 26,213), 0 failures, spirv-val clean.
+
 **Directed roundings' cost.** The games' compiler writes FMUL.RZ by the hundred thousand (OoT 420,706 FMUL.RZ, 1,604
 FADD.RM, 688 FFMA.RZ translated; DKB 242,055 / 3,464 / 1,366; Orbitals 144,624 / 16,673 / 7,104), mostly a
 perspective-interpolated attribute (IPA) times a reciprocal (MUFU.RCP), and the integer division sequences (I2FP.RZ,
@@ -448,7 +452,8 @@ stage read its generic attributes from storage buffers by `gl_VertexIndex` / `gl
 input, so one pipeline per shader pair serves every vertex layout (shared-graphics-plan.md 2.9's stand-in). The stage
 has no vertex input attributes; create its pipeline with an empty `VkPipelineVertexInputStateCreateInfo` and bind no
 vertex buffers. It may be combined with `geometry_emulation` 1 (the storing form). It needs `shaderDrawParameters`
-(the per-instance element uses `gl_BaseInstance`).
+(the per-instance element uses `gl_BaseInstance`). The buffers it only reads (the streams, the layout block) are
+decorated NonWritable, so it needs no `vertexPipelineStoresAndAtomics` (the storing form does, for B0).
 
 **What to bind.** In the result's resources (`CG_SHADER_RES_STORAGE`, bank 254, at the bindings the reflection gives;
 the geometry emulation's B0-B3 are offsets 0x00-0x30 of the same bank):

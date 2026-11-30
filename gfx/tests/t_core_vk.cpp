@@ -725,10 +725,11 @@ void prebuild_tests(int pipelines) {
     T_EQ_U64(p2.pipelines_built, p1.pipelines_built);
     T_EQ_U64(p2.standins_built, p1.standins_built);
     // A driver whose cache keeps pipelines (more than Vulkan's 32-byte header: MoltenVK and lavapipe keep none) finds
-    // them all, compiling nothing where it says so, and the cache file does not grow
+    // them all, compiling nothing where it says so, and the cache file does not grow (KosmicKrisp writes an entry it
+    // loaded a few bytes shorter than the one it compiled: smaller is fine)
     int keeps = blob > 32, feedback = p2.pipelines_cached + p2.pipelines_compiled == p2.pipelines_built;
     if (keeps && feedback) T_EQ_U64(p2.pipelines_compiled, 0);
-    if (keeps) T_EQ_U64(size_of(bin), blob);
+    if (keeps) T_CHECK(size_of(bin) <= blob);
     c = pull_core(pipelines, 0, 1, pre.c_str());
     T_CHECK(pull_run(c, last, &st));
     cg_core_destroy(c);

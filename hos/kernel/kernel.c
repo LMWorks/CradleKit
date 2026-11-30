@@ -296,10 +296,10 @@ static void wake(RtThread *t, uint32_t res) {
     if (rt_trace & RT_TRACE_SCHED) t->wake_at = kern_now_ns();
     if (g_crit_on) crit_add(CRIT_WAKE, t->handle, t->waker, 0, 0, t->wake_at);
     if (kern_sched_handoff) ho_note(t);
+    __atomic_store_n(&t->woke, 1, __ATOMIC_RELEASE);
     plat_cond_signal(&t->cv);
 }
 
-    __atomic_store_n(&t->woke, 1, __ATOMIC_RELEASE);
 static void wake_sync_waiters(void) {
     for (RtThread *w = g_wait; w;) {
         RtThread *n = w->next;
@@ -353,18 +353,18 @@ static uint32_t block_inner(RtThread *t, int kind, int64_t ns) {
     t->next = g_wait;
     g_wait = t;
     if (ns == 0) {
-        wait_unlink(t);
-        t->wkind = W_NONE;
-        return R_TIMEOUT;
         int was_cv = t->wkind == W_CONDVAR;
         uint64_t cv_key = t->wkey;
-    }
-    uint64_t now = kern_now_ns();
+        wait_unlink(t);
+        t->wkind = W_NONE;
         if (was_cv) {
             int left = 0;
             for (RtThread *w = g_wait; w && !left; w = w->next) left = w->wkind == W_CONDVAR && w->wkey == cv_key;
             if (!left) __atomic_store_n((uint32_t *)(uintptr_t)cv_key, 0, __ATOMIC_SEQ_CST);
         }
+        return R_TIMEOUT;
+    }
+    uint64_t now = kern_now_ns();
     int forever = ns < 0 || (uint64_t)ns > UINT64_MAX - now;
     uint64_t deadline = forever ? 0 : now + (uint64_t)ns;
     if (g_mspin_ns && (kind == W_LOCK || kind == W_CONDVAR))
@@ -376,18 +376,18 @@ static uint32_t block_inner(RtThread *t, int kind, int64_t ns) {
         }
         now = kern_now_ns();
         if (now >= deadline) {
-            wait_unlink(t);
-            t->wkind = W_NONE;
-            return R_TIMEOUT;
             int was_cv = t->wkind == W_CONDVAR;
             uint64_t cv_key = t->wkey;
-        }
-        uint64_t ms = (deadline - now + 999999) / 1000000;
+            wait_unlink(t);
+            t->wkind = W_NONE;
             if (was_cv) {
                 int left = 0;
                 for (RtThread *w = g_wait; w && !left; w = w->next) left = w->wkind == W_CONDVAR && w->wkey == cv_key;
                 if (!left) __atomic_store_n((uint32_t *)(uintptr_t)cv_key, 0, __ATOMIC_SEQ_CST);
             }
+            return R_TIMEOUT;
+        }
+        uint64_t ms = (deadline - now + 999999) / 1000000;
         plat_cond_wait_ms(&t->cv, &G, ms > 0xFFFFFFF0u ? 0xFFFFFFF0u : (uint32_t)ms);
     }
     if (t->wake_at) {
@@ -851,9 +851,6 @@ __asm__(".text\n"
         "    vmovdqa %ymm13, 480(%rsp)\n"
         "    vmovdqa %ymm14, 512(%rsp)\n"
         "    vmovdqa %ymm15, 544(%rsp)\n"
-        "    stmxcsr 32(%rsp)\n"
-        "    movl $0x1f80, 36(%rsp)\n"
-        "    ldmxcsr 36(%rsp)\n"
 #else
         "    movdqa %xmm0, 64(%rsp)\n"
         "    movdqa %xmm1, 80(%rsp)\n"
@@ -872,18 +869,21 @@ __asm__(".text\n"
         "    movdqa %xmm14, 288(%rsp)\n"
         "    movdqa %xmm15, 304(%rsp)\n"
 #endif
+        "    stmxcsr 32(%rsp)\n"
+        "    movl $0x1f80, 36(%rsp)\n"
+        "    ldmxcsr 36(%rsp)\n"
         "    cld\n"
+#ifdef __AVX__
         "    vzeroupper\n"
+#endif
         "    call kern_ap_rip\n"
         "    movq %rax, 72(%rbp)\n"   // the return slot: rbp + 8 pushes + pushfq
-#ifdef __AVX__
         "    call kern_ap_yield\n"
-#endif
         "    ldmxcsr 32(%rsp)\n"
+#ifdef __AVX__
         "    vmovdqa 64(%rsp), %ymm0\n"
         "    vmovdqa 96(%rsp), %ymm1\n"
         "    vmovdqa 128(%rsp), %ymm2\n"
-#ifdef __AVX__
         "    vmovdqa 160(%rsp), %ymm3\n"
         "    vmovdqa 192(%rsp), %ymm4\n"
         "    vmovdqa 224(%rsp), %ymm5\n"
@@ -897,9 +897,6 @@ __asm__(".text\n"
         "    vmovdqa 480(%rsp), %ymm13\n"
         "    vmovdqa 512(%rsp), %ymm14\n"
         "    vmovdqa 544(%rsp), %ymm15\n"
-        "    movq %rbp, %rsp\n"
-        "    popq %rbp\n"
-        "    popq %r11\n"
 #else
         "    movdqa 64(%rsp), %xmm0\n"
         "    movdqa 80(%rsp), %xmm1\n"
@@ -918,6 +915,9 @@ __asm__(".text\n"
         "    movdqa 288(%rsp), %xmm14\n"
         "    movdqa 304(%rsp), %xmm15\n"
 #endif
+        "    movq %rbp, %rsp\n"
+        "    popq %rbp\n"
+        "    popq %r11\n"
         "    popq %r10\n"
         "    popq %r9\n"
         "    popq %r8\n"
@@ -1032,9 +1032,6 @@ __asm__(".text\n"
         "    vmovdqa %ymm13, 480(%rsp)\n"
         "    vmovdqa %ymm14, 512(%rsp)\n"
         "    vmovdqa %ymm15, 544(%rsp)\n"
-        "    stmxcsr 32(%rsp)\n"
-        "    movl $0x1f80, 36(%rsp)\n"
-        "    ldmxcsr 36(%rsp)\n"
 #else
         "    movdqa %xmm0, 64(%rsp)\n"
         "    movdqa %xmm1, 80(%rsp)\n"
@@ -1053,18 +1050,21 @@ __asm__(".text\n"
         "    movdqa %xmm14, 288(%rsp)\n"
         "    movdqa %xmm15, 304(%rsp)\n"
 #endif
+        "    stmxcsr 32(%rsp)\n"
+        "    movl $0x1f80, 36(%rsp)\n"
+        "    ldmxcsr 36(%rsp)\n"
         "    cld\n"
+#ifdef __AVX__
         "    vzeroupper\n"
+#endif
         "    call kern_ap_rip\n"
         "    movq %rax, 88(%rbp)\n"   // the return slot: rbp + 10 pushes + pushfq
-#ifdef __AVX__
         "    call kern_ap_yield\n"
-#endif
         "    ldmxcsr 32(%rsp)\n"
+#ifdef __AVX__
         "    vmovdqa 64(%rsp), %ymm0\n"
         "    vmovdqa 96(%rsp), %ymm1\n"
         "    vmovdqa 128(%rsp), %ymm2\n"
-#ifdef __AVX__
         "    vmovdqa 160(%rsp), %ymm3\n"
         "    vmovdqa 192(%rsp), %ymm4\n"
         "    vmovdqa 224(%rsp), %ymm5\n"
@@ -1078,9 +1078,6 @@ __asm__(".text\n"
         "    vmovdqa 480(%rsp), %ymm13\n"
         "    vmovdqa 512(%rsp), %ymm14\n"
         "    vmovdqa 544(%rsp), %ymm15\n"
-        "    movq %rbp, %rsp\n"
-        "    popq %rbp\n"
-        "    popq %r11\n"
 #else
         "    movdqa 64(%rsp), %xmm0\n"
         "    movdqa 80(%rsp), %xmm1\n"
@@ -1099,6 +1096,9 @@ __asm__(".text\n"
         "    movdqa 288(%rsp), %xmm14\n"
         "    movdqa 304(%rsp), %xmm15\n"
 #endif
+        "    movq %rbp, %rsp\n"
+        "    popq %rbp\n"
+        "    popq %r11\n"
         "    popq %r10\n"
         "    popq %r9\n"
         "    popq %r8\n"
@@ -1235,10 +1235,10 @@ static int ap_try(RtThread *w) {
         rt_log("kernel: the redirect of %#x p%d sent %.2f ms ago at exe+%#llx was lost (it runs at exe+%#llx)",
                lost_h, lost_prio, lost_age_ms, (unsigned long long)(lost_old_rip - plat_exe_base()),
                (unsigned long long)(lost_cur_rip - plat_exe_base()));
+    }
     if (unrep_log)
         rt_log("kernel: asynchronous preemption redirect refused because the OS did not set "
                "CONTEXT_EXCEPTION_REPORTING (e.g. Wine); set AP_SAFE=0 to redirect anyway");
-    }
     if (g_cw_on) {   // core wait counters: the cost of a stop and resume, and when the first interruption went out
         uint64_t d = kern_now_ns() - now;
         g_cwf.stops++;
@@ -2549,6 +2549,8 @@ static void thr_link(RtThread *t) {   // holding G
 }
 
 static void thr_free(RtThread *t) {   // holding G; t has exited and its handle is closed
+    for (RtThread *w = g_core_wait; w; w = w->cnext)
+        if (w->target == t) w->target = NULL;
     for (RtThread **p = &g_all; *p; p = &(*p)->all)
         if (*p == t) {
             *p = t->all;
@@ -2556,16 +2558,14 @@ static void thr_free(RtThread *t) {   // holding G; t has exited and its handle 
         }
     mem_kernel_free(t->tlr, TLR_SIZE + THREAD_OBJ_SIZE);
     mem_kernel_free(t->tls, TLS_SIZE);
+    hostfn_clear_cpu(t->cpu);
     plat_aligned_free(t->cpu);
     free(t);
-    hostfn_clear_cpu(t->cpu);
 }
 
 // The end of every guest thread, on its own host context after the unwind: give the core up, signal the thread
 // object, free it if its handle is already closed. t is not touched after the unlock.
 static void thread_finish(RtThread *t) {
-    for (RtThread *w = g_core_wait; w; w = w->cnext)
-        if (w->target == t) w->target = NULL;
     if (t->base_fiber) plat_fiber_unself();
     t->base_fiber = NULL;
     tcur = NULL;
@@ -2762,8 +2762,8 @@ static uint32_t handle_close(uint32_t h) {
         if (ok) {
             g_h[i].type = O_FREE;
             g_h[i].obj = NULL;
-        }
             if (type == O_EVENT_R || type == O_EVENT_W || type == O_THREAD) wake_sync_waiters();
+        }
     }
     unlock();
     if (ipc) ipc_handle_closed(kind, ipc);
@@ -2912,21 +2912,6 @@ int kern_svc(Cpu *c, uint32_t imm) {
     }
     case 0x0F: {   // SetThreadCoreMask(w0 handle, w1 ideal core, x2 mask): -2 the process's ideal core and that core
                    // alone, -3 keeps the ideal core, -1 (no ideal core) prefers core 0
-        lock();
-        RtThread *t = h_get((uint32_t)x[0], O_THREAD);
-        if (t) {
-            if (core >= 0) t->core = core;
-            else if (core == -1) t->core = MAIN_CORE;
-            if (core == -2) t->core = MAIN_CORE, t->mask = 1ull << MAIN_CORE;   // Horizon: the ideal core alone
-            else if (x[2]) t->mask = x[2] & all_cores;
-            if (t == tcur && t->cur_core >= 0 && !core_allowed(t, t->cur_core)) {   // move off a forbidden core
-                core_put(t);
-                core_take(t);
-            }
-        }
-        x[0] = t ? R_OK : R_BAD_HANDLE;
-        unlock();
-        return 1;
         int core = (int)(int32_t)x[1];
         uint64_t all_cores = (1ull << NCORE) - 1;
         // Horizon: InvalidCoreId for a core outside the process's, InvalidCombination for a mask with none of its
@@ -2939,6 +2924,24 @@ int kern_svc(Cpu *c, uint32_t imm) {
             x[0] = R_INVALID_COMBINATION;
             return 1;
         }
+        lock();
+        RtThread *t = h_get((uint32_t)x[0], O_THREAD);
+        if (t) {
+            if (core >= 0) t->core = core;
+            else if (core == -1) t->core = MAIN_CORE;
+            if (core == -2) t->core = MAIN_CORE, t->mask = 1ull << MAIN_CORE;   // Horizon: the ideal core alone
+            else if (x[2]) t->mask = x[2] & all_cores;
+            if (t == tcur && t->cur_core >= 0 && !core_allowed(t, t->cur_core)) {   // move off a forbidden core
+                core_put(t);
+                core_take(t);
+            } else if (t != tcur && t->cur_core >= 0 && !core_allowed(t, t->cur_core)) {
+                __atomic_store_n(&t->preempt, 1, __ATOMIC_RELEASE);
+            }
+            core_kick();
+        }
+        x[0] = t ? R_OK : R_BAD_HANDLE;
+        unlock();
+        return 1;
     }
     case 0x10: {   // GetCurrentProcessorNumber: the virtual core held
         RtThread *t = cur(imm);
@@ -2950,10 +2953,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
         RtThread *t = cur(imm);
         volatile uint16_t *flag = (volatile uint16_t *)(t->tlr + 0x102);
         __atomic_fetch_add(&g_sync36, 1, __ATOMIC_RELAXED);
-            } else if (t != tcur && t->cur_core >= 0 && !core_allowed(t, t->cur_core)) {
-                __atomic_store_n(&t->preempt, 1, __ATOMIC_RELEASE);
         if (*flag) __atomic_fetch_add(&g_sync36_flag, 1, __ATOMIC_RELAXED);
-            core_kick();
         *flag = 0;
         ap_sync(t);
         x[0] = R_OK;
@@ -2971,8 +2971,8 @@ int kern_svc(Cpu *c, uint32_t imm) {
     case 0x1A: {   // ArbitrateLock(w0 owner handle, x1 address, w2 tag)
         RtThread *t = cur(imm);
         uint64_t addr = x[1];
-        uint32_t r = R_OK;
         if (guest_u32_check(addr)) { x[0] = guest_u32_check(addr); return 1; }
+        uint32_t r = R_OK;
         lock();
         if (ld32(addr) == ((uint32_t)x[0] | WAITERS_BIT)) {
             t->waddr = addr;
@@ -2985,8 +2985,8 @@ int kern_svc(Cpu *c, uint32_t imm) {
         return 1;
     }
     case 0x1B:   // ArbitrateUnlock(x0 address)
-        lock();
         if (guest_u32_check(x[0])) { x[0] = guest_u32_check(x[0]); return 1; }
+        lock();
         lock_handoff(x[0]);
         unlock();
         x[0] = R_OK;
@@ -2998,11 +2998,11 @@ int kern_svc(Cpu *c, uint32_t imm) {
         // 439-446). Linking into the wait list happens in block, still holding G, so svc 0x1D cannot come between.
         RtThread *t = cur(imm);
         uint64_t addr = x[0], key = x[1];
-        lock();
         if (guest_u32_check(addr) || guest_u32_check(key)) {
             x[0] = guest_u32_check(addr) ? guest_u32_check(addr) : guest_u32_check(key);
             return 1;
         }
+        lock();
         if (!kern_test_cv_old_order) {
             st32(key, 1);
             t->wkey = key;
@@ -3026,8 +3026,8 @@ int kern_svc(Cpu *c, uint32_t imm) {
     }
     case 0x1D: {   // SignalProcessWideKey(x0 key, w1 count; <= 0 all)
         uint64_t key = x[0];
-        int cnt = (int)x[1], n = 0;
         if (guest_u32_check(key)) return 1;   // (no result in Horizon: a bad key signals nobody)
+        int cnt = (int)x[1], n = 0;
         lock();
         for (RtThread *w; (cnt <= 0 || n < cnt) && (w = pick(W_CONDVAR, key)); n++) lock_acquire_for(w, w->waddr, w->wtag);
         int left = 0;
@@ -3047,8 +3047,8 @@ int kern_svc(Cpu *c, uint32_t imm) {
             x[0] = R_INVALID_ENUM;
             return 1;
         }
-        lock();
         if (guest_u32_check(addr)) { x[0] = guest_u32_check(addr); return 1; }
+        lock();
         uint32_t r, v = ld32(addr);
         int ok = type == 2 ? (int32_t)v == val : (int32_t)v < val;
         if (ok && type == 1)
@@ -3076,8 +3076,8 @@ int kern_svc(Cpu *c, uint32_t imm) {
             x[0] = R_INVALID_ENUM;
             return 1;
         }
-        lock();
         if (guest_u32_check(addr)) { x[0] = guest_u32_check(addr); return 1; }
+        lock();
         int nw = 0;
         for (RtThread *w = g_wait; w; w = w->next) nw += w->wkind == W_ADDRESS && w->waddr == addr;
         uint32_t r = R_OK;
@@ -3143,9 +3143,9 @@ int kern_svc(Cpu *c, uint32_t imm) {
             x[0] = R_BAD_STATE;
             return 1;
         }
-        uint64_t start = kern_now_ns();
         uint32_t hbuf[64];
         if (n) memcpy(hbuf, hs, (size_t)n * 4);
+        uint64_t start = kern_now_ns();
         uint32_t r;
         int idx = -1;
         lock();
@@ -3284,19 +3284,29 @@ static uint32_t se_find(uint64_t ev) {
     return wh;
 }
 
+static uint64_t g_se_create, g_se_getw;
+static PlatOnce g_se_once = PLAT_ONCE_INIT;
+static void se_syms_init(void *arg) {
+    (void)arg;
+    g_se_create = ldr_symbol("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
+    g_se_getw = ldr_symbol("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE");
+    if (!g_se_create || !g_se_getw) rt_fatal("kern_bind_system_event: the SDK's system event functions are not loaded");
+}
+
 void kern_bind_system_event(Cpu *c, uint64_t ev, int autoclear) {
     if (se_find(ev)) return;
     if (!tcur || !c) rt_fatal("kern_bind_system_event(%#llx) on a host thread", (unsigned long long)ev);
-    static uint64_t create, getw;
-    if (!create) {
-        create = ldr_symbol("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
-        getw = ldr_symbol("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE");
-        if (!create || !getw) rt_fatal("kern_bind_system_event: the SDK's system event functions are not loaded");
-    }
-    uint32_t r = (uint32_t)rt_call(c, create, 3, ev, (uint64_t)(autoclear ? 1 : 0), (uint64_t)1);
+    plat_once(&g_se_once, se_syms_init, NULL);
+    uint32_t r = (uint32_t)rt_call(c, g_se_create, 3, ev, (uint64_t)(autoclear ? 1 : 0), (uint64_t)1);
     if (r) rt_fatal("kern_bind_system_event: CreateSystemEvent(%#llx) failed %#x", (unsigned long long)ev, r);
-    uint32_t wh = (uint32_t)rt_call(c, getw, 1, ev);
+    uint32_t wh = (uint32_t)rt_call(c, g_se_getw, 1, ev);
     plat_mutex_lock(&g_se_lock);
+    for (int i = 0; i < g_nse; i++)
+        if (g_se[i].ev == ev) {
+            g_se[i].wh = wh;
+            plat_mutex_unlock(&g_se_lock);
+            return;
+        }
     if (g_nse == (int)(sizeof g_se / sizeof *g_se)) rt_fatal("kern_bind_system_event: table full");
     g_se[g_nse].ev = ev;
     g_se[g_nse++].wh = wh;
@@ -3400,32 +3410,50 @@ static void fiber_switch_to(RtThread *t, const Cpu *from, Fiber *to) {
 // InitializeFiber(x0 FiberType*, x1 function, x2 argument, x3 stack, x4 stack size, w5 flags)
 void kern_fiber_initialize(Cpu *c) {
     uint64_t addr = c->x[0];
-    Fiber *f = fiber_find(addr);
-    if (f && f->running) rt_fatal("InitializeFiber(%#llx): the fiber is running", (unsigned long long)addr);
+    plat_mutex_lock(&g_fiber_lock);
+    Fiber *f = NULL;
+    int empty = -1;
+    for (int i = 0; i < FIBER_MAX; i++) {
+        if (g_fibers[i] && g_fibers[i]->addr == addr) {
+            f = g_fibers[i];
+            break;
+        }
+        if (!g_fibers[i] && empty < 0) empty = i;
+    }
+    if (f && __atomic_load_n(&f->running, __ATOMIC_ACQUIRE)) {
+        plat_mutex_unlock(&g_fiber_lock);
+        rt_fatal("InitializeFiber(%#llx): the fiber is running", (unsigned long long)addr);
+    }
+    PlatFiber *old_host = NULL;
     if (!f) {
+        if (empty < 0) {
+            plat_mutex_unlock(&g_fiber_lock);
+            rt_fatal("kernel: more than %d fibers", FIBER_MAX);
+        }
         f = calloc(1, sizeof *f);
         Cpu *fc = plat_aligned_alloc(sizeof(Cpu), 64);
-        if (!f || !fc) rt_fatal("kernel: fiber allocation");
+        if (!f || !fc) {
+            plat_mutex_unlock(&g_fiber_lock);
+            rt_fatal("kernel: fiber allocation");
+        }
         f->cpu = fc;
-        plat_mutex_lock(&g_fiber_lock);
-        int i = 0;
-        while (i < FIBER_MAX && g_fibers[i]) i++;
-        if (i == FIBER_MAX) rt_fatal("kernel: more than %d fibers", FIBER_MAX);
-        g_fibers[i] = f;
-        plat_mutex_unlock(&g_fiber_lock);
-    } else if (f->host) {
-        plat_fiber_free(f->host);
+        f->addr = addr;
+        g_fibers[empty] = f;
+    } else {
+        old_host = f->host;
+        f->host = NULL;
     }
     memset(f->cpu, 0, sizeof *f->cpu);
     f->cpu->excl_addr = ~0ull;
-    f->addr = addr;
     f->func = c->x[1];
     f->arg = c->x[2];
     f->stack = c->x[3];
     f->size = c->x[4];
     f->state = F_NEW;
-    f->running = 0;
+    __atomic_store_n(&f->running, 0, __ATOMIC_RELEASE);
     f->host = plat_fiber_new(HOST_STACK, fiber_main, f);
+    plat_mutex_unlock(&g_fiber_lock);
+    if (old_host) plat_fiber_free(old_host);
     if (!f->host) rt_fatal("kernel: cannot create a host fiber");
 }
 

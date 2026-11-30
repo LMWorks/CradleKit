@@ -1429,6 +1429,7 @@ NVN_API(nvnCommandBufferFinalize) {
     o->seg = o->cur = o->end = NULL;
     o->seg_tok = 0;
     o->magic = 0;
+    release_copies((uintptr_t)o, (uintptr_t)o + 1);   // any recording taken without control memory
     cb_set_disabled(o, CB_NO_COMMAND | CB_NO_CONTROL, 0);
     nvn_mode_trace(NVN_MODE_FINALIZE, (uintptr_t)o, 0, 0, 0);
 }
@@ -1504,8 +1505,9 @@ NVN_API(nvnCommandBufferEndRecording) {
     o->recording = 0;
     uint8_t *copy = take_recording(o);
     // Finalizing the recorder does not retire its handle; only reusing the control memory it was recorded in does.
-    uintptr_t lo = (uintptr_t)o->ctl + (o->ctl_used < o->ctl_size ? o->ctl_used : 0);
-    uintptr_t hi = o->ctl ? lo + 1 : 0;
+    // Without control memory, tag with the recorder address so Finalize can release the copy instead of leaking it.
+    uintptr_t lo = o->ctl ? (uintptr_t)o->ctl + (o->ctl_used < o->ctl_size ? o->ctl_used : 0) : (uintptr_t)o;
+    uintptr_t hi = lo + 1;
     o->ctl_used += CTL_PER_RECORDING;
     copy_add(lo, hi, copy);
     nvn_mode_trace(NVN_MODE_END, (uintptr_t)o, (uintptr_t)copy, 0, 0);
@@ -1539,7 +1541,8 @@ static void inline_recording(cmd_t *o, uint64_t handle, const char *what) {
             __atomic_add_fetch(&pf->refs, 1, __ATOMIC_RELAXED);
             plat_mutex_unlock_shared(&copy_lock);
             ((p_jump *)rec(o, OP_CALL, sizeof(p_jump)))->target = handle;
-            o->hw_used += (size_t)bytes - 16 - (8 + sizeof(p_jump));   // the game sees the usage a copy would have taken
+            size_t body_sz = (size_t)bytes - 16, call_sz = 8 + sizeof(p_jump);
+            if (body_sz > call_sz) o->hw_used += body_sz - call_sz;   // the game sees the usage a copy would have taken
             o->last_rec = 0;
             rec_track *tr = rec_track_of(o);
             if (tr) {
@@ -1620,7 +1623,10 @@ static void call_commands_fast(cmd_t *o, const uint64_t *h, int n, const char *w
     while (i < n) {
         int chunk = n - i;
         if (chunk > 64) chunk = 64;
-        if (o->recording) cmd_reserve(o, (size_t)chunk * 16);
+        if (o->recording) {
+            cmd_reserve(o, (size_t)chunk * 16);
+            tr = rec_track_of(o);
+        }
         plat_mutex_lock_shared(&copy_lock);
         uint64_t sub = __atomic_load_n(&nsubmits, __ATOMIC_RELAXED);
         for (int k = 0; k < chunk; k++, i++) {
@@ -1640,7 +1646,10 @@ static void call_commands_fast(cmd_t *o, const uint64_t *h, int n, const char *w
             const int shallow = pf->depth < CALL_REF_DEPTH;
             if (__builtin_expect(pf->deferred == 1 && bytes > 16 && o->recording && shallow, 1)) {
                 __atomic_add_fetch(&pf->refs, 1, __ATOMIC_RELAXED);
-                if (__builtin_expect(o->cur + 16 + OP_RESERVE > o->end, 0)) cmd_reserve(o, 16);
+                if (__builtin_expect(o->cur + 16 + OP_RESERVE > o->end, 0)) {
+                    cmd_reserve(o, 16);
+                    tr = rec_track_of(o);
+                }
                 _Static_assert(sizeof(p_jump) == 8, "the 16-byte OP_CALL written below is an 8-byte header and a p_jump");
                 uint8_t *dst = o->cur;
                 put_hdr(dst, OP_CALL, 16);
@@ -1662,6 +1671,7 @@ static void call_commands_fast(cmd_t *o, const uint64_t *h, int n, const char *w
                 if (bytes > 16) {
                     size_t body = (size_t)bytes - 16;
                     cmd_reserve(o, body);
+                    tr = rec_track_of(o);
                     memcpy(o->cur, (const uint8_t *)(uintptr_t)handle + 8, body);
                     if ((pf->flags & COPY_CALLS) && o->recording) {
                         if (pf->flags & COPY_CALLEES) {
@@ -2010,7 +2020,9 @@ static void bind_handles(cmd_t *o, uint32_t op, int st, int first, int n, const 
     r->first = first;
     r->n = n;
     r->src = deferred ? (uint64_t)(uintptr_t)h : 0;
-    memcpy(r->h, h, 8 * (size_t)n);
+    // (a deferred bind keeps the values at record time too: the submit compares them with what it reads then)
+    if (n > 0 && h) memcpy(r->h, h, 8 * (size_t)n);
+    else if (n > 0) memset(r->h, 0, 8 * (size_t)n);
     if (r->src) {
         rec_track *tr = rec_track_of(o);
         if (tr) tr->deferred = 1;

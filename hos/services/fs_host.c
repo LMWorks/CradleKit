@@ -30,8 +30,10 @@
 #define APPLICATION_ID rt_application_id   // the program id main.npdm gives (boot.c)
 #define FILE_BASE (RT_HOSTFN_BASE + 0x60000ull)   // fs.h ROMFS_HANDLE_BASE: inaccessible values
 #define DIR_BASE (RT_HOSTFN_BASE + 0x80000ull)
+#define CACHE_BASE (RT_HOSTFN_BASE + 0x90000ull)
 #define NFILES 1024
 #define NDIRS 256
+#define NCACHE 64
 #define NMOUNTS 16
 #define PATH_CAP 1100
 
@@ -775,6 +777,7 @@ static uint32_t open_cache_list(uint64_t *out) {
     char p[PATH_CAP];
     snprintf(p, sizeof p, "%s/cache", profile);
     Listing ls;
+static CacheList *cache_lists[NCACHE];
     list_dir(p, &ls);
     for (int i = 0; i < ls.n; i++) {
         char *end;
@@ -782,13 +785,27 @@ static uint32_t open_cache_list(uint64_t *out) {
         if (ls.e[i].kind == PLAT_FS_DIR && *ls.e[i].name && !*end && v >= 0 && l->count < 64) l->list[l->count++] = (int)v;
     }
     listing_free(ls.e, ls.n);
-    *out = (uint64_t)(uintptr_t)l;
-    return 0;
+    plat_mutex_lock(&lock);
+    for (int i = 0; i < NCACHE; i++)
+        if (!cache_lists[i]) {
+            cache_lists[i] = l;
+            *out = CACHE_BASE + (uint64_t)i;
+            plat_mutex_unlock(&lock);
+            return 0;
+        }
+    plat_mutex_unlock(&lock);
+    free(l);
+    rt_fatal("fs: cache list handle table full (%d)", NCACHE);
 }
 
 static uint32_t read_cache_list(int *count, CacheStorageInfo *out, uint64_t h, int max) {
-    CacheList *l = (CacheList *)(uintptr_t)h;
-    if (!l || !count || max < 0 || (!out && max)) return FS_R_INVALID_ARGUMENT;
+    if (h < CACHE_BASE || h >= CACHE_BASE + NCACHE || !count || max < 0 || (!out && max)) return FS_R_INVALID_ARGUMENT;
+    plat_mutex_lock(&lock);
+    CacheList *l = cache_lists[h - CACHE_BASE];
+    if (!l) {
+        plat_mutex_unlock(&lock);
+        return FS_R_INVALID_ARGUMENT;
+    }
     int n = 0;
     while (n < max && l->next < l->count) {
         memset(&out[n], 0, sizeof *out);
@@ -798,11 +815,19 @@ static uint32_t read_cache_list(int *count, CacheStorageInfo *out, uint64_t h, i
     return 0;
 }
 
-static void close_cache_list(uint64_t h) { free((void *)(uintptr_t)h); }
+static void close_cache_list(uint64_t h) {
+    if (h < CACHE_BASE || h >= CACHE_BASE + NCACHE) return;
+    plat_mutex_lock(&lock);
+    CacheList *l = cache_lists[h - CACHE_BASE];
+    cache_lists[h - CACHE_BASE] = NULL;
+    plat_mutex_unlock(&lock);
+    free(l);
+}
 
 static void unmount(const char *name) {
     save_wait_commit();   // else the working copy could go before a Commit queued just now has copied it
     plat_mutex_lock(&tx_lock);
+    plat_mutex_unlock(&lock);
     plat_mutex_lock(&lock);
     for (int i = 0; i < NMOUNTS; i++)
         if (name && mounts[i].kind && !strcmp(mounts[i].name, name)) {

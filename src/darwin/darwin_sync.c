@@ -70,7 +70,9 @@ static int timer_wait_until(uint64_t end) {
         uint64_t now = plat_now_ns();
         if (now >= end) return 1;
         struct kevent ev, out;
-        EV_SET(&ev, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL, (intptr_t)(end - now), 0);
+        uint64_t rem = end - now;
+        if (rem > (uint64_t)INTPTR_MAX) rem = (uint64_t)INTPTR_MAX;
+        EV_SET(&ev, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL, (intptr_t)rem, 0);
         if (kevent(wait_kq, &ev, 1, &out, 1, NULL) < 0 && errno != EINTR) return 0;
     }
 }
@@ -80,7 +82,8 @@ static int timer_wait_until(uint64_t end) {
 #define PLAT_SPIN_NS 100000u
 
 void plat_sleep_ns(uint64_t ns) {
-    uint64_t end = plat_now_ns() + ns;
+    uint64_t now = plat_now_ns();
+    uint64_t end = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
     if (ns > PLAT_SPIN_NS && !timer_wait_until(end - PLAT_SPIN_NS)) {
         mach_timebase_info_data_t tb = timebase();
         uint64_t at = (ns - PLAT_SPIN_NS) * tb.denom / tb.numer;
@@ -90,7 +93,9 @@ void plat_sleep_ns(uint64_t ns) {
 }
 
 void plat_wait_ns(uint64_t ns) {
-    if (timer_wait_until(plat_now_ns() + ns)) return;
+    uint64_t now = plat_now_ns();
+    uint64_t end = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
+    if (timer_wait_until(end)) return;
     struct timespec ts = {(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)};
     while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
 }

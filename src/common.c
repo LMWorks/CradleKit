@@ -103,7 +103,8 @@ void plat_event_wait(PlatEvent *e) {
 }
 
 int plat_event_wait_ns(PlatEvent *e, uint64_t ns) {
-    uint64_t end = plat_now_ns() + ns;
+    uint64_t now0 = plat_now_ns();
+    uint64_t end = ns > UINT64_MAX - now0 ? UINT64_MAX : now0 + ns;
     plat_mutex_lock(&e->m);
     while (!e->set) {
         uint64_t now = plat_now_ns();

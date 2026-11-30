@@ -373,7 +373,8 @@ void plat_thread_join(PlatThread *t) {
 }
 
 int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
-    uint64_t end = plat_now_ns() + ns;
+    uint64_t now0 = plat_now_ns();
+    uint64_t end = ns > UINT64_MAX - now0 ? UINT64_MAX : now0 + ns;
     plat_mutex_lock(&t->done_m);
     while (!t->done) {
         uint64_t now = plat_now_ns();

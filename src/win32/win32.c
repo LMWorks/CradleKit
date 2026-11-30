@@ -55,7 +55,7 @@ void plat_thread_join(PlatThread *t) {
 }
 
 int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
-    uint64_t ms = (ns + 999999) / 1000000;
+    uint64_t ms = ns / 1000000 + (ns % 1000000 != 0);
     if (WaitForSingleObject(t->h, ms >= INFINITE ? INFINITE - 1 : (DWORD)ms) != WAIT_OBJECT_0) return 0;
     CloseHandle(t->h);
     free(t);
@@ -348,11 +348,15 @@ void plat_wait_ns(uint64_t ns) {
     if (!due.QuadPart) due.QuadPart = -1;
     if (sleep_timer && SetWaitableTimerEx(sleep_timer, &due, 0, NULL, NULL, NULL, 0))
         WaitForSingleObject(sleep_timer, INFINITE);
-    else Sleep((DWORD)((ns + 999999) / 1000000));
+    else {
+        uint64_t ms = ns / 1000000 + (ns % 1000000 != 0);
+        Sleep(ms >= INFINITE ? INFINITE - 1 : (DWORD)ms);
+    }
 }
 
 void plat_sleep_ns(uint64_t ns) {
-    uint64_t end = plat_now_ns() + ns;
+    uint64_t now = plat_now_ns();
+    uint64_t end = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
     if (ns > PLAT_SPIN_NS) plat_wait_ns(ns - PLAT_SPIN_NS);
     while (plat_now_ns() < end) SwitchToThread();
 }
@@ -489,7 +493,7 @@ void plat_cond_init(PlatCond *c) { InitializeConditionVariable((PCONDITION_VARIA
 void plat_cond_wait(PlatCond *c, PlatMutex *m) { plat_cond_wait_ns(c, m, UINT64_MAX); }
 
 int plat_cond_wait_ns(PlatCond *c, PlatMutex *m, uint64_t ns) {
-    uint64_t ms = ns == UINT64_MAX ? INFINITE : (ns + 999999) / 1000000;
+    uint64_t ms = ns == UINT64_MAX ? INFINITE : (ns / 1000000 + (ns % 1000000 != 0));
     DWORD to = ns == UINT64_MAX ? INFINITE : ms >= INFINITE ? INFINITE - 1 : (DWORD)ms;
     uintptr_t ra = lp_on > 0 ? lh_pop(m) : 0;
     int r = SleepConditionVariableSRW((PCONDITION_VARIABLE)c, (PSRWLOCK)m, to, 0) ? 1 : GetLastError() != ERROR_TIMEOUT;

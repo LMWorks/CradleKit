@@ -40,7 +40,8 @@ const char *plat_console_hide(void) { return NULL; }
 #define PLAT_SPIN_NS 100000u
 
 void plat_sleep_ns(uint64_t ns) {
-    uint64_t end = plat_now_ns() + ns;
+    uint64_t now = plat_now_ns();
+    uint64_t end = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
     if (ns > PLAT_SPIN_NS) {
         uint64_t at = end - PLAT_SPIN_NS;
         struct timespec ts = {(time_t)(at / 1000000000u), (long)(at % 1000000000u)};

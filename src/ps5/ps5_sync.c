@@ -74,7 +74,8 @@ const char *plat_console_hide(void) { return NULL; }   // no console window
 #define PLAT_SPIN_NS 100000u
 
 void plat_sleep_ns(uint64_t ns) {
-    uint64_t end = plat_now_ns() + ns;
+    uint64_t now = plat_now_ns();
+    uint64_t end = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
     if (ns > PLAT_SPIN_NS) {
         // (relative: the clock above and CLOCK_MONOTONIC share no epoch once the counter is in use. DKB slept to an
         // absolute CLOCK_MONOTONIC time computed from this clock, which drifts from it by the counter's rate error)

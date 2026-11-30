@@ -130,7 +130,8 @@ void plat_thread_join(PlatThread *t) {
 int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
     struct timespec at;
     clock_gettime(CLOCK_REALTIME, &at);
-    uint64_t end = (uint64_t)at.tv_sec * 1000000000u + (uint64_t)at.tv_nsec + ns;
+    uint64_t now = (uint64_t)at.tv_sec * 1000000000u + (uint64_t)at.tv_nsec;
+    uint64_t end = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
     at.tv_sec = (time_t)(end / 1000000000u), at.tv_nsec = (long)(end % 1000000000u);
     if (pthread_timedjoin_np(t->t, NULL, &at)) return 0;
     ps5_stack_free(t->stack, t->stack_size);

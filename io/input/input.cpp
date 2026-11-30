@@ -96,7 +96,9 @@ uint64_t g_mouse_direct_frame = ~0ull;
 PlatMutex g_script_lock = PLAT_MUTEX_INIT;
 CioScriptEv *g_ev;
 int g_nev, g_cap_ev, g_script_state, g_script_mixed, g_script_done, g_wait_armed = -1;
-const char *volatile g_wait_file;
+PlatMutex g_wait_file_lock = PLAT_MUTEX_INIT;
+char g_wait_file_buf[64];
+volatile int32_t g_wait_file_active;
 volatile int32_t g_wait_file_hit;
 // recording
 FILE *g_rec;
@@ -506,7 +508,14 @@ int wait_met(const CioScriptEv *e, int i, int64_t w) {
     if (g_wait_armed != i) {   // the first call arms it: a file opened before does not count
         g_wait_armed = i;
         plat_xchg32(&g_wait_file_hit, 0);
-        __atomic_store_n(&g_wait_file, e->wait == CIO_SCRIPT_WAIT_FILE ? e->arg : NULL, __ATOMIC_RELEASE);
+        cio::Lock wl(&g_wait_file_lock);
+        if (e->wait == CIO_SCRIPT_WAIT_FILE && e->arg[0]) {
+            cio::copy_str(g_wait_file_buf, sizeof g_wait_file_buf, e->arg);
+            __atomic_store_n(&g_wait_file_active, 1, __ATOMIC_RELEASE);
+        } else {
+            g_wait_file_buf[0] = 0;
+            __atomic_store_n(&g_wait_file_active, 0, __ATOMIC_RELEASE);
+        }
     }
     return e->wait == CIO_SCRIPT_WAIT_WORLD ? w >= 0 : e->wait == CIO_SCRIPT_WAIT_FILE && g_wait_file_hit;
 }
@@ -526,7 +535,11 @@ void script_apply(int player, uint64_t *b, int32_t sl[2], int32_t sr[2]) {
             if (player != 0) continue;   // waits advance on player 1's polls
             int r = e->logged ? 0 : cio_script_wait(g_ev, i, tick, w, wait_met(e, i, w));
             if (!r) continue;
-            __atomic_store_n(&g_wait_file, (const char *)NULL, __ATOMIC_RELEASE);
+            {
+                cio::Lock wl(&g_wait_file_lock);
+                g_wait_file_buf[0] = 0;
+                __atomic_store_n(&g_wait_file_active, 0, __ATOMIC_RELEASE);
+            }
             double unit = e->timed ? 1e-3 : 1000.0 / 60, at = e->at * unit, got = e->landed * unit;
             if (e->timed && !e->off_w && !e->landed)
                 cio::log("input: script frame %llu: %s %s before the world clock (asked %.1f ms)", (unsigned long long)fr,
@@ -1260,8 +1273,9 @@ extern "C" int cio_input_script_inject(const char *text) {
 }
 
 extern "C" void cio_input_file_opened(const char *path) {
-    const char *want = __atomic_load_n(&g_wait_file, __ATOMIC_ACQUIRE);
-    if (want && path && strstr(path, want)) plat_xchg32(&g_wait_file_hit, 1);
+    if (!path || !__atomic_load_n(&g_wait_file_active, __ATOMIC_ACQUIRE)) return;
+    cio::Lock wl(&g_wait_file_lock);
+    if (g_wait_file_buf[0] && strstr(path, g_wait_file_buf)) plat_xchg32(&g_wait_file_hit, 1);
 }
 
 extern "C" void cio_input_script_report(void) {

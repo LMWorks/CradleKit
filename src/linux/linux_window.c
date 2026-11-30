@@ -384,7 +384,11 @@ uint64_t ck_os_resident(uint64_t addr, uint64_t n) {
         if (k > sizeof v) k = sizeof v;
         if (mincore((void *)(uintptr_t)h, (size_t)(k * hp), v)) {
             if (errno != ENOMEM) return UINT64_MAX;
-            h += hp;   // a hole in the address space: nothing resident, one page at a time past it
+            if (k > 1 && !mincore((void *)(uintptr_t)h, (size_t)hp, v) && (v[0] & 1)) {
+                uint64_t e = h + hp;
+                got += (e > end ? end : e) - (h < addr ? addr : h);
+            }
+            h += hp;   // a hole in the address space: step past it one page at a time
             continue;
         }
         for (uint64_t i = 0; i < k; i++) {

@@ -6,6 +6,7 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
+#include <set>
 #include <unordered_map>
 #include <string>
 #include <vector>
@@ -266,6 +267,7 @@ struct Vk {
     VkBuffer gpages = VK_NULL_HANDLE;
     Alloc gpages_a;
     uint64_t gpages_addr = 0, gpages_mapped = 0;
+    std::set<uint64_t> traced_pages;   // (diagnosis: the pages uploaded at the traced batch's start)
 };
 
 // vk_dev.cpp

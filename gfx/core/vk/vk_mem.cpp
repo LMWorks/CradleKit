@@ -4,6 +4,8 @@
 // last one (the host's write tracking: CgCoreHost.written, and cg_core_written) are copied into a host-visible staging
 // ring and from there into the copy by the batch's own command buffer, so they land in GPU order: work submitted
 // before still sees the old bytes. The images whose storage those pages hold are marked to be uploaded again.
+#include <stdlib.h>
+
 #include "vk_int.h"
 
 namespace cg {
@@ -144,6 +146,8 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
         uint64_t npages = (p.size + 4095) / 4096;
         if (v->pages.size() < npages) v->pages.resize(npages);
         uint64_t got = v->host.written ? v->host.written(v->host.user, p.addr, p.size, v->pages.data(), npages) : UINT64_MAX;
+        static const int all = getenv("CG_DIAG_UPLOAD_ALL") != nullptr;   // (diagnosis: every page every batch)
+        if (all) got = UINT64_MAX;
         if (p.need_full || got == UINT64_MAX) {
             int first = p.need_full;
             if (got == UINT64_MAX && !first) {
@@ -153,6 +157,9 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
             p.need_full = 0;
             copy_run(v, cb, p, 0, p.size, got == UINT64_MAX && !first ? 1 : 0);
             continue;
+        }
+        if (v->batch && v->batch->trace) {   // (diagnosis: which pages went up for the traced batch)
+            for (uint64_t i = 0; i < got && i < npages; i++) v->traced_pages.insert(v->pages[i]);
         }
         for (uint64_t i = 0; i < got;) {   // runs of consecutive pages
             uint64_t a = v->pages[i], e = a + 4096;

@@ -450,9 +450,18 @@ int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDescripto
     if (want > e.v->props.limits.maxStorageBufferRange) want = e.v->props.limits.maxStorageBufferRange / 4 * 4;
     *out = {pb->buf, base, want};
     if (e.b->trace && trace_storage.size() < 16) trace_storage.push_back(addr);
-    if (e.b->trace)
+    if (e.b->trace) {
         vk_log(e.v, "core:   storage c%u+%#x: %#llx (%u bytes) -> pool %#llx +%#llx, %llu bytes", res.bank, res.offset,
                (unsigned long long)addr, size, (unsigned long long)pb->addr, (unsigned long long)base, (unsigned long long)want);
+        if (pb->cpu_visible) {   // (its first words as the CPU has them)
+            const uint32_t *wv = (const uint32_t *)(uintptr_t)addr;
+            int up = 0;
+            for (uint64_t pg = addr & ~4095ull; pg < addr + 65536; pg += 4096) up += e.v->traced_pages.count(pg) != 0;
+            vk_log(e.v, "core:     %d of its first 16 pages went up at this batch's start", up);
+            vk_log(e.v, "core:     cpu words: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x", wv[0], wv[1], wv[2],
+                   wv[3], wv[4], wv[5], wv[6], wv[7], wv[8], wv[9], wv[10], wv[11]);
+        }
+    }
     return 1;
 }
 
@@ -1050,6 +1059,13 @@ void draw(Enc &e, const CgRecHdr *h) {
                                  vk_mem_find(e.v, s.vb[s.va[i].stream].addr, 1) ? "" : " NOT IN A POOL");
                 if (w > 0) at += (size_t)w < sizeof vb - at ? (size_t)w : sizeof vb - 1 - at;
             }
+        for (int i = 0; i < CG_MAX_VERTEX; i++)   // (each attribute's first element as the CPU has it, as words)
+            if (s.va[i].format && s.va[i].stream < CG_MAX_VERTEX && (p->sum.st[CG_STAGE_VS].inputs >> i & 1)) {
+                uint64_t a = s.vb[s.va[i].stream].addr + s.va[i].offset;
+                const PoolBuf *pa = vk_mem_find(e.v, a, 16);
+                const uint32_t *wv = pa && pa->cpu_visible ? (const uint32_t *)(uintptr_t)a : nullptr;
+                if (wv) vk_log(e.v, "core:   attribute %d (format %#x) element 0: %08x %08x %08x %08x", i, s.va[i].format, wv[0], wv[1], wv[2], wv[3]);
+            }
         const PoolBuf *vp0 = s.vb[0].addr ? vk_mem_find(e.v, s.vb[0].addr, 96) : nullptr;
         if (vp0 && vp0->cpu_visible) {   // (a version in scratch has no CPU copy)
             const float *g = (const float *)(uintptr_t)s.vb[0].addr;
@@ -1544,17 +1560,23 @@ void vk_execute(Vk *v, Batch &b) {
         for (uint64_t a : addrs) {
             VkBuffer src;
             VkDeviceSize off;
-            if (!a || !buf_of(v, a, 64, &src, &off)) continue;
+            const uint64_t nb = 2048;   // (enough for a few of Unreal's 704-byte primitive records)
+            if (!a || !buf_of(v, a, nb, &src, &off)) continue;
             Alloc al;
-            VkBuffer dst = vk_buffer(v, 64, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &al);
+            VkBuffer dst = vk_buffer(v, nb, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &al);
             VkCommandPool pool;
             VkCommandBuffer cb = vk_once_begin(v, &pool);
-            VkBufferCopy c = {off, 0, 64};
+            VkBufferCopy c = {off, 0, nb};
             vkCmdCopyBuffer(cb, src, dst, 1, &c);
             vk_barrier_all(cb);
             vk_once_end(v, pool, cb);
             const float *g = (const float *)al.map;
             vk_log(v, "core: GPU copy at %#llx: %g %g %g %g %g %g %g %g", (unsigned long long)a, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7]);
+            if (const char *dir = getenv("CG_VK_SNAP_DIR")) {   // (the 2 KiB, for a closer look)
+                char path[512];
+                snprintf(path, sizeof path, "%s/gpu-%llx.bin", dir, (unsigned long long)a);
+                if (FILE *fo = fopen(path, "wb")) fwrite(al.map, 1, nb, fo), fclose(fo);
+            }
             vkDestroyBuffer(v->dev, dst, nullptr), vkFreeMemory(v->dev, al.mem, nullptr);
         }
     }

@@ -2,6 +2,7 @@
 // The PS5 driver kit's pure logic, built on every target so that the host tests run it: RADV's region beside the
 // title's reservations, the immediates the region patch rewrites, the display mode choice. And what driver_ps5.h
 // promises off the console (the calls that do nothing there).
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -100,7 +101,7 @@ extern "C" uint32_t cg_display_pick(const CgDisplayMode *modes, uint32_t n, uint
     if (!want_mhz) want_mhz = 59940;
     const CgDisplayMode first = modes[0];
     uint32_t pick = 0;
-    long best = -1;
+    long best = LONG_MIN;
     int found = 0;
     for (uint32_t i = 0; i < n; i++) {
         const CgDisplayMode &m = modes[i];

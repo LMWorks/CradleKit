@@ -669,8 +669,8 @@ int begin_capture() {
     flush_mem();
     cap_w_strong(R->w, 0);   // the frames: LZ4, fast
     R->delta_on = 1;   // from here on (after JOURNAL end and the GPU state) pages may go as deltas
-    R->mode = M_CAPTURING;
-    R->last = CG_CAP_REC_CAPTURING;
+    __atomic_store_n(&R->mode, M_CAPTURING, __ATOMIC_RELEASE);
+    __atomic_store_n(&R->last, CG_CAP_REC_CAPTURING, __ATOMIC_RELEASE);
     return 1;
 }
 
@@ -703,8 +703,8 @@ void end_capture() {
     int64_t sz = plat_file_size(R->path);
     if (sz > 0) R->st.bytes_file = (uint64_t)sz;
     R->w = nullptr;
-    R->mode = M_ARMED;
-    R->last = ok ? CG_CAP_REC_DONE : CG_CAP_REC_FAILED;
+    __atomic_store_n(&R->mode, M_ARMED, __ATOMIC_RELEASE);
+    __atomic_store_n(&R->last, ok ? CG_CAP_REC_DONE : CG_CAP_REC_FAILED, __ATOMIC_RELEASE);
     if (!ok) snprintf(R->error, sizeof R->error, "cannot finish %s (disk full?)", R->path);
     for (CapHash *&h : R->hashes) free(h), h = nullptr;
     R->blobs.clear();
@@ -766,9 +766,9 @@ void after_present() {
             }
         }
         if (R->cfg.verify && R->cfg.mem_mode != CG_CAP_MEM_HASH && R->w) {
-            uint64_t before = R->st.pages + R->st.pages_dedup + R->st.pages_zero;
+            uint64_t before = R->st.pages + R->st.pages_dedup + R->st.pages_zero + R->st.pages_delta;
             mem_sync(1);   // what the dirty table missed since the last sync
-            R->st.pages_missed += R->st.pages + R->st.pages_dedup + R->st.pages_zero - before;
+            R->st.pages_missed += R->st.pages + R->st.pages_dedup + R->st.pages_zero + R->st.pages_delta - before;
         }
         if (R->w && !cap_w_frame(R->w, R->frames_done, R->seq)) fail("cannot write the capture (disk full?)");
         R->frames_done++;
@@ -850,7 +850,10 @@ void rec_call(uint32_t slot, void *ctx) {
     }
     const CapSig *s = cap_sig(sl->sig);
     int gate = gated(s);
-    if (gate) gate_enter();
+    if (gate) {
+        gate_enter();
+        mode = __atomic_load_n(&R->mode, __ATOMIC_ACQUIRE);   // start_gated() may have transitioned PENDING -> CAPTURING
+    }
     rec_call_in(sl, s, ctx, mode);
     if (gate) gate_leave();
 }
@@ -994,8 +997,8 @@ int cg_cap_rec_start(const char *path, uint32_t frames, int now) {
         snprintf(R->path, sizeof R->path, "%s", path);
         R->frames_req = frames;
         R->error[0] = 0;
-        R->mode = M_PENDING;
-        R->last = CG_CAP_REC_PENDING;
+        __atomic_store_n(&R->mode, M_PENDING, __ATOMIC_RELEASE);
+        __atomic_store_n(&R->last, CG_CAP_REC_PENDING, __ATOMIC_RELEASE);
         if (now) {
             start_gated();
             ok = R->mode == M_CAPTURING;
@@ -1010,7 +1013,10 @@ int cg_cap_rec_stop(void) {
     plat_mutex_lock(&R->lock);
     int was = R->mode == M_CAPTURING;
     if (was) end_capture();
-    else if (R->mode == M_PENDING) R->mode = M_ARMED, R->last = CG_CAP_REC_ARMED;
+    else if (R->mode == M_PENDING) {
+        __atomic_store_n(&R->mode, M_ARMED, __ATOMIC_RELEASE);
+        __atomic_store_n(&R->last, CG_CAP_REC_ARMED, __ATOMIC_RELEASE);
+    }
     plat_mutex_unlock(&R->lock);
     return was;
 }

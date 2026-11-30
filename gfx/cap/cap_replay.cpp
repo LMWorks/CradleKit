@@ -63,7 +63,8 @@ struct CgCapReplay {
     std::unordered_map<uint64_t, Result> results;
     std::unordered_set<uint64_t> skipped;              // calls not made: their RET is expected and ignored
     std::unordered_map<uint64_t, uint64_t> standins;   // recorded callback address -> stand-in
-    std::unordered_map<uint64_t, uint16_t> call_tid;
+    struct CallInfo { uint16_t tid; int serial; };
+    std::unordered_map<uint64_t, CallInfo> call_tid;
     std::deque<Item> queue;
     PlatMutex lock = PLAT_MUTEX_INIT;                  // maps and results, for the per-thread mode
     char err[512] = "";
@@ -315,7 +316,9 @@ void exec_call(CgCapReplay *r, Item &it, int fast) {
     r->results[c.seq] = res;
     if (r->pt_mode) plat_mutex_unlock(&r->lock);
     if (!it.nested.empty()) {   // the renderer never called the callback: the game's calls come after
+        if (r->pt_mode) plat_mutex_lock(&r->lock);
         r->st.nested_late += it.nested.size();
+        if (r->pt_mode) plat_mutex_unlock(&r->lock);
         run_nested(r, it.nested);
     }
     if (s && (s->p->flags & CG_CAP_F_PRESENT) && !fast) {
@@ -418,10 +421,10 @@ int exec_state(CgCapReplay *r, const Item &it) {
     uint32_t len = (uint32_t)it.data.size();
     switch (it.type) {
     case CAP_R_META: {
+        std::string txt((const char *)p, len);
         unsigned long long base = 0, size = 0;
         const char *b = strstr(txt.c_str(), "win_base="), *z = strstr(txt.c_str(), "win_size=");
         if (b) base = strtoull(b + 9, nullptr, 0);
-        std::string txt((const char *)p, len);
         if (z) size = strtoull(z + 9, nullptr, 0);
         if (base != cap_m_base() || size != cap_m_size())
             return fail(r, "the capture's guest memory is %#llx+%#llx, this process's differs", base, size);
@@ -507,14 +510,14 @@ int exec_state(CgCapReplay *r, const Item &it) {
         CapRZero z;
         if (len < sizeof z) return fail(r, "damaged ZERO record");
         memcpy(&z, p, sizeof z);
+        if (z.len > cap_m_size() || z.addr < cap_m_base() || z.addr - cap_m_base() > cap_m_size() - z.len)
+            return fail(r, "damaged ZERO record (%#llx+%#llx)", z.addr, z.len);
         cap_mem_restore(r->track, z.addr, nullptr, z.len, 1);
         for (uint64_t a = 0; r->delta_on && a < z.len; a += PLAT_WIN_PAGE) {
             keep_page(r, z.addr + a, nullptr);
             if (z.len - a <= PLAT_WIN_PAGE) break;
         }
         return 1;
-        if (z.len > cap_m_size() || z.addr < cap_m_base() || z.addr - cap_m_base() > cap_m_size() - z.len)
-            return fail(r, "damaged ZERO record (%#llx+%#llx)", z.addr, z.len);
     }
     case CAP_R_PDELTA: {
         CapRPages h;
@@ -918,15 +921,15 @@ static int replay_frame_pt(CgCapReplay *r, CgCapFrameStats *st, int fast) {
             CapRCall c;
             memcpy(&c, it.data.data(), sizeof c);
             x.tid = c.tid;
-            r->call_tid[c.seq] = c.tid;
             x.serial = !pt_free_call(r, it);
+            r->call_tid[c.seq] = CgCapReplay::CallInfo{c.tid, x.serial};
         } else if (it.type == CAP_R_RET && it.data.size() >= 8) {
             uint64_t seq;
             memcpy(&seq, it.data.data(), 8);
             auto f = r->call_tid.find(seq);
-            x.tid = f != r->call_tid.end() ? f->second : 0;
+            x.tid = f != r->call_tid.end() ? f->second.tid : 0;
+            x.serial = f != r->call_tid.end() ? f->second.serial : 1;
             if (f != r->call_tid.end()) r->call_tid.erase(f);
-            x.serial = 0;
         }
         uint64_t idx = pt.items.size();
         x.wait = x.serial ? idx : last_serial_end;

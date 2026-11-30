@@ -26,15 +26,54 @@ static const char *const names[CG_REC_OP_COUNT] = {
 
 const char *cg_rec_op_name(uint32_t op) { return op < CG_REC_OP_COUNT ? names[op] : "?"; }
 
+static const size_t min_payload[CG_REC_OP_COUNT] = {
+    0,                          // CG_REC_END
+    sizeof(CgRecTargets),       // CG_REC_TARGETS
+    sizeof(CgRecClearColor),    // CG_REC_CLEAR_COLOR
+    sizeof(CgRecClearDs),       // CG_REC_CLEAR_DS
+    sizeof(CgRecViewports),     // CG_REC_VIEWPORTS
+    sizeof(CgRecScissors),      // CG_REC_SCISSORS
+    sizeof(CgRecDepthRanges),   // CG_REC_DEPTH_RANGES
+    sizeof(CgRecProgram),       // CG_REC_PROGRAM
+    sizeof(CgRecState),         // CG_REC_STATE
+    sizeof(CgRecVattr),         // CG_REC_VATTR
+    sizeof(CgRecVstream),       // CG_REC_VSTREAM
+    sizeof(CgRecStencil),       // CG_REC_STENCIL
+    sizeof(CgRecPolyOffset),    // CG_REC_POLY_OFFSET
+    sizeof(CgRecBlendColor),    // CG_REC_BLEND_COLOR
+    sizeof(CgRecFlag),          // CG_REC_FLAG
+    sizeof(CgRecPrimRestart),   // CG_REC_PRIM_RESTART
+    sizeof(CgRecVbuf),          // CG_REC_VBUF
+    sizeof(CgRecBuf),           // CG_REC_UBO
+    sizeof(CgRecBuf),           // CG_REC_SSBO
+    sizeof(CgRecHandles),       // CG_REC_TEX
+    sizeof(CgRecHandles),       // CG_REC_IMG
+    sizeof(CgRecPool),          // CG_REC_TEX_POOL
+    sizeof(CgRecPool),          // CG_REC_SAMP_POOL
+    sizeof(CgRecDraw),          // CG_REC_DRAW
+    sizeof(CgRecDrawIdx),       // CG_REC_DRAW_IDX
+    sizeof(CgRecDrawIdxInd),    // CG_REC_DRAW_IDX_IND
+    sizeof(CgRecDispatch),      // CG_REC_DISPATCH
+    sizeof(CgRecBarrier),       // CG_REC_BARRIER
+    sizeof(CgRecUpdate),        // CG_REC_UPDATE
+    sizeof(CgRecCopyBuf),       // CG_REC_COPY_BUF
+    sizeof(CgRecFillBuf),       // CG_REC_FILL_BUF
+    sizeof(CgRecCopyBufImage),  // CG_REC_COPY_B2I
+    sizeof(CgRecCopyBufImage),  // CG_REC_COPY_I2B
+    sizeof(CgRecCopyImage),     // CG_REC_COPY_I2I
+    sizeof(CgRecClearImage),    // CG_REC_CLEAR_IMAGE
+};
+
 int cg_rec_valid(const void *rec, size_t bytes) {
     const uint8_t *p = (const uint8_t *)rec, *end = p + bytes;
     if ((uintptr_t)p % 8) return 0;
     while (p + sizeof(CgRecHdr) <= end) {
         const CgRecHdr *h = (const CgRecHdr *)p;
         if (h->size < sizeof *h || h->size % 8 || h->size > (size_t)(end - p) || h->op >= CG_REC_OP_COUNT) return 0;
+        if (h->size < sizeof *h + min_payload[h->op]) return 0;
         if (h->op == CG_REC_UPDATE) {
             const CgRecUpdate *u = (const CgRecUpdate *)(h + 1);
-            if (h->size < sizeof *h + sizeof *u || u->size > h->size - sizeof *h - sizeof *u) return 0;
+            if (u->size > h->size - sizeof *h - sizeof *u) return 0;
         }
         if (h->op == CG_REC_END) return 1;
         p += h->size;

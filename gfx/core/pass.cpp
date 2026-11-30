@@ -390,7 +390,7 @@ struct Builder {
         uint32_t inputs = ps && ps->ready ? ps->st[CG_STAGE_VS].inputs : 0xffff;
         uint32_t streams = 0;
         for (int i = 0; i < CG_MAX_VERTEX; i++)
-            if ((inputs >> i & 1) && vattr[i].format) streams |= 1u << vattr[i].stream;
+            if ((inputs >> i & 1) && vattr[i].format && vattr[i].stream < CG_MAX_VERTEX) streams |= 1u << vattr[i].stream;
         // the vertices used: [first, first + count) of a draw; of an indexed draw, its indices' range when the builder
         // knows the index bytes (a version's, or CPU bytes the GPU did not write)
         int64_t v0 = 0, v1 = -1;
@@ -462,7 +462,7 @@ struct Builder {
             close(SPLIT_TARGETS);
             cur = keep;
         }
-        Read rd[CG_MAX_VERTEX + 3 + 4 * (CG_MAX_UBO + CG_MAX_TEX)];
+        Read rd[CG_MAX_VERTEX + 3 + 5 * (CG_MAX_UBO + CG_MAX_TEX)];
         int nrd = 0;
         draw_reads(rd, &nrd, (int)(sizeof rd / sizeof *rd), h);
         // versions: every read of a versioned extent takes its latest version, or the pass ends (its versions go back)
@@ -680,18 +680,22 @@ struct Builder {
         case CG_REC_PROGRAM: program = ((const CgRecProgram *)a)->program; break;
         case CG_REC_VATTR: {
             const CgRecVattr *v = (const CgRecVattr *)a;
-            for (int i = 0; i < v->n && v->first + i < CG_MAX_VERTEX; i++) vattr[v->first + i] = v->a[i];
+            if (v->first >= 0 && v->n > 0)
+                for (int i = 0; i < v->n && i < CG_MAX_VERTEX && v->first + i < CG_MAX_VERTEX; i++) vattr[v->first + i] = v->a[i];
             break;
         }
         case CG_REC_VBUF: {
             const CgRecVbuf *v = (const CgRecVbuf *)a;
-            for (int i = 0; i < v->n && v->first + i < CG_MAX_VERTEX; i++) vbuf[v->first + i] = v->r[i], vb_cur[v->first + i] = 0;
+            if (v->first >= 0 && v->n > 0)
+                for (int i = 0; i < v->n && i < CG_MAX_VERTEX && v->first + i < CG_MAX_VERTEX; i++)
+                    vbuf[v->first + i] = v->r[i], vb_cur[v->first + i] = 0;
             break;
         }
         case CG_REC_VSTREAM: {
             const CgRecVstream *v = (const CgRecVstream *)a;
-            for (int i = 0; i < v->n && v->first + i < CG_MAX_VERTEX; i++)
-                st.vstride[v->first + i] = v->stride[i], st.vdivisor[v->first + i] = v->divisor[i];
+            if (v->first >= 0 && v->n > 0)
+                for (int i = 0; i < v->n && i < CG_MAX_VERTEX && v->first + i < CG_MAX_VERTEX; i++)
+                    st.vstride[v->first + i] = v->stride[i], st.vdivisor[v->first + i] = v->divisor[i];
             break;
         }
         case CG_REC_PRIM_RESTART: {
@@ -707,8 +711,8 @@ struct Builder {
         }
         case CG_REC_TEX: {
             const CgRecHandles *t = (const CgRecHandles *)a;
-            if ((unsigned)t->stage < CG_STAGES)
-                for (int i = 0; i < t->n && t->first + i < CG_MAX_TEX; i++) tex[t->stage][t->first + i] = t->h[i];
+            if ((unsigned)t->stage < CG_STAGES && t->first >= 0 && t->n > 0)
+                for (int i = 0; i < t->n && i < CG_MAX_TEX && t->first + i < CG_MAX_TEX; i++) tex[t->stage][t->first + i] = t->h[i];
             break;
         }
         case CG_REC_SCISSORS: {

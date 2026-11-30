@@ -54,7 +54,7 @@ static void check_npdm(void) {
     memcpy(&stack, npdm + 0x1C, 4);
     memcpy(&aci, npdm + 0x70, 4);
     int prio = npdm[0xE], core = npdm[0xF];
-    if (aci + 0x18 <= n && !memcmp(npdm + aci, "ACI0", 4)) memcpy(&rt_application_id, npdm + aci + 0x10, 8);
+    if (aci <= n && n - aci >= 0x18 && !memcmp(npdm + aci, "ACI0", 4)) memcpy(&rt_application_id, npdm + aci + 0x10, 8);
     free(npdm);
     if ((hos_game.main_priority && prio != hos_game.main_priority) || (hos_game.main_core && core != hos_game.main_core) ||
         (hos_game.main_stack && stack != hos_game.main_stack))

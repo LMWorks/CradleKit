@@ -157,6 +157,7 @@ static uint32_t fnv(const char *s) {
 }
 
 static void make_hash(Mod *m) {
+    if (m->nsyms > (1u << 29)) rt_fatal("loader: %s symbol count %u too large", m->pub.name, m->nsyms);
     uint32_t cap = 16;
     while (cap < m->nsyms * 2) cap <<= 1;
     m->hash = calloc(cap, sizeof *m->hash);
@@ -210,22 +211,29 @@ static void make_funcs(Mod *m) {
 
 // ---- loading
 static void parse_dynamic(Mod *m) {
-    uint64_t base = m->pub.base;
-    uint64_t mod0 = base + rd32(base + 4);
+    uint64_t base = m->pub.base, end = base + m->pub.size;
+    uint32_t mod0_off = rd32(base + 4);
+    if ((uint64_t)mod0_off + 8 > m->pub.size) rt_fatal("loader: %s MOD0 offset out of image", m->pub.name);
+    uint64_t mod0 = base + mod0_off;
     if (memcmp((const void *)(uintptr_t)mod0, "MOD0", 4)) rt_fatal("loader: %s has no MOD0 header", m->pub.name);
-    uint64_t dyn = mod0 + (int64_t)(int32_t)rd32(mod0 + 4);
+    int64_t dyn_rel = (int64_t)(int32_t)rd32(mod0 + 4);
+    if ((dyn_rel < 0 && (uint64_t)(-dyn_rel) > mod0 - base) || (dyn_rel > 0 && (uint64_t)dyn_rel >= end - mod0))
+        rt_fatal("loader: %s dynamic section out of image", m->pub.name);
+    uint64_t dyn = (uint64_t)((int64_t)mod0 + dyn_rel);
     uint64_t rela = 0, relasz = 0, jmprel = 0, pltsz = 0, hash = 0, gnu_hash = 0, relr = 0, relrsz = 0;
-    for (const uint64_t *d = (const uint64_t *)(uintptr_t)dyn; d[0] != DT_NULL; d += 2) {
+    for (uint64_t p = dyn; p + 16 <= end; p += 16) {
+        const uint64_t *d = (const uint64_t *)(uintptr_t)p;
+        if (d[0] == DT_NULL) break;
         switch (d[0]) {
-        case DT_SYMTAB: m->syms = (const Elf64Sym *)(uintptr_t)(base + d[1]); break;
-        case DT_STRTAB: m->strtab = (const char *)(uintptr_t)(base + d[1]); break;
-        case DT_HASH: hash = base + d[1]; break;
-        case DT_GNU_HASH: gnu_hash = base + d[1]; break;
-        case DT_RELR: relr = base + d[1]; break;
+        case DT_SYMTAB: if (d[1] < m->pub.size) m->syms = (const Elf64Sym *)(uintptr_t)(base + d[1]); break;
+        case DT_STRTAB: if (d[1] < m->pub.size) m->strtab = (const char *)(uintptr_t)(base + d[1]); break;
+        case DT_HASH: if (d[1] + 8 <= m->pub.size) hash = base + d[1]; break;
+        case DT_GNU_HASH: if (d[1] + 16 <= m->pub.size) gnu_hash = base + d[1]; break;
+        case DT_RELR: if (d[1] <= m->pub.size) relr = base + d[1]; break;
         case DT_RELRSZ: relrsz = d[1]; break;
-        case DT_RELA: rela = base + d[1]; break;
+        case DT_RELA: if (d[1] <= m->pub.size) rela = base + d[1]; break;
         case DT_RELASZ: relasz = d[1]; break;
-        case DT_JMPREL: jmprel = base + d[1]; break;
+        case DT_JMPREL: if (d[1] <= m->pub.size) jmprel = base + d[1]; break;
         case DT_PLTRELSZ: pltsz = d[1]; break;
         case DT_INIT: m->pub.init = base + d[1]; m->init_off = (uint32_t)d[1]; break;
         case DT_INIT_ARRAY: m->pub.init_array = base + d[1]; break;
@@ -239,17 +247,28 @@ static void parse_dynamic(Mod *m) {
     } else {
         // DT_GNU_HASH only (1.4.3 sdk, subsdk0): one past the last symbol the highest bucket's chain reaches.
         uint32_t nbuckets = rd32(gnu_hash), symoffset = rd32(gnu_hash + 4), bloom = rd32(gnu_hash + 8);
-        uint64_t buckets = gnu_hash + 16 + 8ull * bloom, chains = buckets + 4ull * nbuckets;
+        if ((uint64_t)bloom > (end - gnu_hash - 16) / 8) rt_fatal("loader: %s GNU_HASH bloom out of image", m->pub.name);
+        uint64_t buckets = gnu_hash + 16 + 8ull * bloom;
+        if ((uint64_t)nbuckets > (end - buckets) / 4) rt_fatal("loader: %s GNU_HASH buckets out of image", m->pub.name);
+        uint64_t chains = buckets + 4ull * nbuckets;
         uint32_t last = 0;
         for (uint32_t i = 0; i < nbuckets; i++)
             if (rd32(buckets + 4ull * i) > last) last = rd32(buckets + 4ull * i);
         if (last < symoffset) {
             m->nsyms = symoffset;
         } else {
-            while (!(rd32(chains + 4ull * (last - symoffset)) & 1)) last++;
+            while (chains + 4ull * (last - symoffset) + 4 <= end && !(rd32(chains + 4ull * (last - symoffset)) & 1))
+                last++;
+            if (chains + 4ull * (last - symoffset) + 4 > end)
+                rt_fatal("loader: %s GNU_HASH chain out of image", m->pub.name);
             m->nsyms = last + 1;
         }
     }
+    if ((uint64_t)m->nsyms * sizeof(Elf64Sym) > end - (uint64_t)(uintptr_t)m->syms)
+        rt_fatal("loader: %s symbol table out of image", m->pub.name);
+    if ((relrsz && (!relr || relrsz > end - relr)) || (relasz && (!rela || relasz > end - rela)) ||
+        (pltsz && (!jmprel || pltsz > end - jmprel)))
+        rt_fatal("loader: %s relocation table out of image", m->pub.name);
     m->relr = (const uint64_t *)(uintptr_t)relr;
     m->nrelr = relrsz / 8;
     m->rela = (const Elf64Rela *)(uintptr_t)rela;
@@ -466,6 +485,8 @@ void ldr_load(const char *exefs_dir) {
         relocate_table(&mods[i], mods[i].rela, mods[i].nrela);
         relocate_table(&mods[i], mods[i].jmprel, mods[i].njmprel);
         relocate_relr(&mods[i]);
+        free(mods[i].res_plain), free(mods[i].res_jump);
+        mods[i].res_plain = mods[i].res_jump = NULL;
         count_imports(&mods[i]);
         mods[i].pub.ctor_flag = decode_ctor_flag(&mods[i]);
     }

@@ -61,11 +61,11 @@ static void *thread_main(void *p) {
     if (__atomic_load_n(&t->has_prio, __ATOMIC_SEQ_CST)) renice(my_tid, __atomic_load_n(&t->pending_prio, __ATOMIC_ACQUIRE));
     if (t->name[0]) pthread_setname_np(pthread_self(), t->name);
     t->fn(t->arg);
+    if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0) free(t);
     return NULL;
 }
 
 PlatThread *plat_thread_new(PlatThreadFn fn, void *arg, const char *name) {
-    if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0) free(t);
     return plat_thread_new_ex(fn, arg, name, 0);
 }
 
@@ -74,11 +74,11 @@ PlatThread *plat_thread_new_ex(PlatThreadFn fn, void *arg, const char *name, siz
     if (!t) return NULL;
     t->fn = fn;
     t->arg = arg;
+    t->refs = 2;
     if (name) snprintf(t->name, sizeof t->name, "%s", name);
     pthread_attr_t a;
     pthread_attr_init(&a);
     // The stack is mapped lazily, as Windows reserves it: only the pages a thread touches cost memory.
-    t->refs = 2;
     pthread_attr_setstacksize(&a, stack ? stack : PLAT_STACK_DEFAULT);
     int e = pthread_create(&t->t, &a, thread_main, t);
     pthread_attr_destroy(&a);
@@ -415,13 +415,17 @@ void plat_fiber_unself(void) { fiber_cur = NULL; }
 PlatFiber *plat_fiber_new(size_t stack, void (*fn)(void *arg), void *arg) {
     PlatFiber *f = calloc(1, sizeof *f);
     if (!f) return NULL;
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t pg = ps > 0 ? (size_t)ps : 4096;
+    if (stack < 2 * pg) stack = 2 * pg;
+    stack = (stack + pg - 1) & ~(pg - 1);
     // Reserved, not committed; the lowest page stays inaccessible, so an overflow faults instead of corrupting.
     void *m = mmap(NULL, stack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
     if (m == MAP_FAILED) {
         free(f);
         return NULL;
     }
-    mprotect(m, 4096, PROT_NONE);
+    mprotect(m, pg, PROT_NONE);
     f->stack = m, f->size = stack;
     uint64_t *top = (uint64_t *)(((uintptr_t)m + stack) & ~(uintptr_t)15);
 #if defined(__aarch64__)

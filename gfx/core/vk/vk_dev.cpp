@@ -350,16 +350,34 @@ int vk_dev_init(Vk *v, const char **why) {
     vkGetPhysicalDeviceFormatProperties(v->pd, VK_FORMAT_D24_UNORM_S8_UINT, &d24);
     v->no_d24 = !(d24.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
     if (v->no_d24) vk_log(v, "core: no 24-bit depth attachments; 32-bit float depth in their place");
+    // the device and driver in cache file names (the pipeline cache, the fault tables)
+    snprintf(v->device_id, sizeof v->device_id, "%04x-%04x-%08x-", v->props.vendorID, v->props.deviceID,
+             v->props.driverVersion);
+    for (int i = 0; i < 8; i++)   // (the pipeline cache's UUID's first half: its data is this driver's)
+        snprintf(v->device_id + strlen(v->device_id), 3, "%02x", v->props.pipelineCacheUUID[i]);
+    // Stand-ins: where the vertex layout is in the key (or asked for alone, the tests), with shaderDrawParameters
+    // (the pulling vertex stage reads gl_BaseInstance) and vertexPipelineStoresAndAtomics: reading a storage buffer in
+    // the vertex stage needs no feature only when the buffer is decorated NonWritable, and the translation does not
+    // decorate the pulled streams (checked 2026-11-30 with CG_VK_DUMP_SPV). The set's size is checked per program
+    // (vk_prog.cpp)
+    v->has_draw_params = f11_have.shaderDrawParameters && have.features.vertexPipelineStoresAndAtomics;
+    {
+        VkPhysicalDevicePushDescriptorPropertiesKHR pd = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pd};
+        vkGetPhysicalDeviceProperties2(v->pd, &pp);
+        if (pd.maxPushDescriptors) v->max_push_descriptors = pd.maxPushDescriptors;
+    }
+    v->standins = v->pipe_mode && v->has_draw_params &&
+                  (v->cfg->standin_only || (!v->cfg->no_standins && (v->statics & PS_VERTEX)));
     if (v->pipe_mode) {
-        snprintf(v->device_id, sizeof v->device_id, "%04x-%04x-%08x-", v->props.vendorID, v->props.deviceID,
-                 v->props.driverVersion);
-        for (int i = 0; i < 8; i++)   // (the pipeline cache's UUID's first half: its data is this driver's)
-            snprintf(v->device_id + strlen(v->device_id), 3, "%02x", v->props.pipelineCacheUUID[i]);
         vk_log(v, "core: pipelines instead of shader objects (%s); in the key besides the shaders:%s%s%s%s%s%s%s",
                v->cfg->pipelines ? "asked for" : "the device has none", v->statics & PS_VERTEX ? " vertex input" : "",
                v->statics & PS_BLEND ? " blend" : "", v->statics & PS_WRITE_MASK ? " write masks" : "",
                v->statics & PS_POLYGON ? " polygon mode" : "", v->statics & PS_SAMPLES ? " samples" : "",
                v->statics & PS_A2C ? " alpha to coverage" : "", v->statics & PS_DEPTH_CLAMP ? " depth clamp" : "");
+        vk_log(v, "core: stand-in pipelines %s", v->standins ? (v->cfg->standin_only ? "only (the real ones never asked for)" : "on")
+                   : !v->has_draw_params ? "off: no shaderDrawParameters or vertexPipelineStoresAndAtomics" : v->cfg->no_standins ? "off (asked for)"
+                   : "off: the vertex layout is dynamic");
     }
     plat_mutex_init(&v->qlock);
     VkSemaphoreTypeCreateInfo st = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};

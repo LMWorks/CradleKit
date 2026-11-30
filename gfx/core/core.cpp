@@ -114,8 +114,9 @@ CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const ch
         c->be->pool_add(c->be->self, SCRATCH_BASE, SCRATCH_SLOT_BYTES * SCRATCH_SLOTS, 0);
         c->scratch = 1;
     }
-    c->progs = programs_new(cfg->depth_mode_zero, cfg->sync_pipelines, c->be ? c->be->emulate_geometry : 0, bf, rf, bs,
-                            prog_log);
+    ProgramsConfig pc = {cfg->depth_mode_zero, cfg->sync_pipelines, c->be ? c->be->emulate_geometry : 0,
+                         c->be ? c->be->standins : 0, bf, rf, bs, prog_log};
+    c->progs = programs_new(pc);
     core_log(c, "core: made: device %s, memory %s, passes: target merge %s, hoist %s, clear as load %s, versions %s, "
              "narrow barriers %s%s",
              c->name[0] ? c->name : "none",
@@ -188,7 +189,9 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes,
     uint64_t v = ++c->fence;
     if (c->scratch && s.scratch_used) c->scratch_fence[slot] = v, c->scratch_slot = (slot + 1) % SCRATCH_SLOTS;
     if (c->be) {
-        Batch b = {&s, &c->bt, c->progs, c->cfg.sync_pipelines, 0, v, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        Batch b;
+        memset(&b, 0, sizeof b);
+        b.s = &s, b.bt = &c->bt, b.progs = c->progs, b.sync = c->cfg.sync_pipelines, b.fence = v;
         b.trace = c->cfg.dump_frame && c->cfg.dump_frame == c->total.frames + 1;
         c->be->execute(c->be->self, b);
         if (c->cfg.dump_frame && c->cfg.dump_frame == c->total.frames + 1) dump_passes(c, f.submits);
@@ -199,6 +202,7 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes,
         f.astc_cache_misses += b.astc_cache_misses, f.astc_upload_ns += b.astc_upload_ns;
         f.pipeline_waits += b.pipeline_waits, f.pipeline_wait_ns += b.pipeline_wait_ns;
         f.gs_draws += b.gs_draws, f.gs_primitives += b.gs_primitives, f.gs_skipped += b.gs_skipped;
+        f.standin_draws += b.standin_draws;
     } else {
         c->fence_cpu = v;
     }
@@ -241,7 +245,7 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
                  "transfers (%llu hoisted), splits %llu dep %llu other, %llu feedback draws, clears %llu as load %llu "
                  "in pass, versions %llu (%llu draws, %llu grown, %llu back, %.2f MiB, %llu refused: scratch full), %llu draws bounded by their indices, attachments %.2f MiB loaded %.2f MiB stored, barriers %llu (%llu left out), GPU %.3f ms, uploads %.2f MiB (%llu pages, %llu textures "
                  "%.2f MiB, %llu ASTC levels transcoded: %llu as BC, %llu from the cache, %.2f ms), pipelines: %llu draws waited, "
-                 "%.2f ms getting them, geometry emulated: %llu draws (%llu primitives, %llu not made), programs %llu ready %llu pending %llu failed, %llu submits; presents %.2f ms apart on "
+                 "%llu drawn by a stand-in, %.2f ms getting them, geometry emulated: %llu draws (%llu primitives, %llu not made), programs %llu ready %llu pending %llu failed, %llu submits; presents %.2f ms apart on "
                  "average, %.2f ms the longest, %llu over 25 ms (%llu in the run)",
                  (unsigned long long)c->total.frames, (unsigned long long)l.passes, (unsigned long long)l.draws,
                  (unsigned long long)l.draws_skipped, (unsigned long long)l.target_binds,
@@ -256,7 +260,7 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
                  l.upload_bytes / 1048576.0, (unsigned long long)l.upload_pages, (unsigned long long)l.texture_uploads,
                  l.texture_upload_bytes / 1048576.0, (unsigned long long)l.astc_uploads, (unsigned long long)l.astc_bc_uploads,
                  (unsigned long long)l.astc_cache_hits, l.astc_upload_ns / 1e6, (unsigned long long)l.pipeline_waits,
-                 l.pipeline_wait_ns / 1e6, (unsigned long long)l.gs_draws, (unsigned long long)l.gs_primitives,
+                 (unsigned long long)l.standin_draws, l.pipeline_wait_ns / 1e6, (unsigned long long)l.gs_draws, (unsigned long long)l.gs_primitives,
                  (unsigned long long)l.gs_skipped, (unsigned long long)ready, (unsigned long long)pending,
                  (unsigned long long)failed, (unsigned long long)l.submits,
                  c->gap_n ? c->gap_sum / 1e6 / (double)c->gap_n : 0.0, c->gap_max / 1e6, (unsigned long long)c->gap_long,

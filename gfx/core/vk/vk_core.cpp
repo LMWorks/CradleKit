@@ -88,6 +88,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->destroy = be_destroy, b->device_name = be_name, b->program_build = vk_program_build;
     b->program_release = vk_program_release, b->vulkan = be_vulkan, b->queue_lock = be_queue_lock;
     b->emulate_geometry = v->emulate_gs;
+    b->standins = v->standins;
     v->owner = b;
     return b;
 }

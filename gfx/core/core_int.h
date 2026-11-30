@@ -193,6 +193,7 @@ struct Batch {
     uint64_t pipeline_waits, pipeline_wait_ns;   // the pipeline path: draws skipped for a pipeline being built; time looking up
                                                  // (and, sync, building) pipelines
     uint64_t gs_draws, gs_primitives, gs_skipped;   // the geometry emulation (CgCoreFrameStats)
+    uint64_t standin_draws;              // draws a stand-in pipeline drew
     uint64_t gpu_ns;                     // GPU time of batches found done (an earlier batch's, not this one's)
 };
 struct Backend {
@@ -218,6 +219,7 @@ struct Backend {
     void (*program_release)(void *self, Program *p);
     int (*cpu_visible)(void *self, uint64_t addr, uint64_t size);   // [addr, addr + size) is guest memory the CPU sees
     int emulate_geometry;   // geometry stages through the emulation (programs_new): the device has none, or asked for
+    int standins;           // stand-in pipelines: programs also translate the vertex stage's pulling form
 };
 Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why);   // vk/vk_core.cpp
 

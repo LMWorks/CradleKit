@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The pipeline path's policy (gfx/core/pipeline.cpp) without a GPU: the key keeps only what the device cannot set
 // dynamically and normalises the rest, pipelines are built off the drawing thread (or on it with sync), the binary
-// cache comes back on the next run, and a build that brought a run down is never tried again on that driver.
+// cache comes back on the next run, and a build that brought a run down is never tried again on that driver. Stand-ins:
+// one key for every vertex layout, their own Pipelines that never writes the cache file, counted in the real one's.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#include <string>
 
 #include "t.h"
 #include "core/pipeline.h"
@@ -16,7 +19,8 @@ using namespace cg;
 namespace {
 
 int builds;
-void *fake_build(void *, const PipeDesc &d) {
+void *fake_build(void *, const PipeDesc &d, int *hit) {
+    *hit = d.program == 9 ? 1 : 0;
     __atomic_add_fetch(&builds, 1, __ATOMIC_SEQ_CST);
     return (void *)(uintptr_t)(0x1000 + d.program);
 }
@@ -79,6 +83,8 @@ void cache_and_faults(const char *dir) {
     T_CHECK(pipelines_get(ps, b, 1) == (void *)(uintptr_t)0x1009);   // sync: built here
     PipeStats st = pipelines_stats(ps);
     T_EQ_U64(st.built, 2);
+    T_EQ_U64(st.cache_hits, 1);    // the driver's creation feedback: program 9's from its cache, 7's compiled
+    T_EQ_U64(st.cache_misses, 1);
     T_EQ_U64(st.sync_builds, 1);
     T_CHECK(st.waits >= 1);
     pipelines_free(ps);
@@ -102,6 +108,47 @@ void cache_and_faults(const char *dir) {
     T_CHECK(access(marker, F_OK) != 0);
 }
 
+// Stand-ins: every vertex layout of a key has one stand-in, which is not the real pipeline of any layout; their
+// Pipelines builds on its own thread, keeps no cache file and its counts go into the real one's log line
+std::string lines;
+void keep(const char *l) { lines += l, lines += "\n"; }
+void standins(const char *dir) {
+    PipeDesc a = base(), b = base();
+    b.attr[0].offset = 4, b.stride[0] = 32;   // another vertex layout
+    pipe_normalize(&a, PS_VERTEX | PS_BLEND, 3), pipe_normalize(&b, PS_VERTEX | PS_BLEND, 3);
+    T_CHECK(pipe_hash(a) != pipe_hash(b));
+    PipeDesc sa = a, sb = b;
+    pipe_standin(&sa), pipe_standin(&sb);
+    T_CHECK(pipe_hash(sa) == pipe_hash(sb));          // one stand-in for both layouts
+    T_CHECK(pipe_hash(sa) != pipe_hash(a));
+    T_CHECK(sa.attr_mask == 0 && sa.stride[0] == 0 && sa.standin == 1);
+    PipeDesc c = a;
+    c.blend_en = 3;                                   // state the device keeps in the key: another stand-in
+    pipe_standin(&c);
+    T_CHECK(pipe_hash(c) != pipe_hash(sa));
+    PipeBackend be = {nullptr, fake_build, fake_destroy, fake_save};
+    lines.clear();
+    Pipelines *real = pipelines_new(be, dir, "test-standins", keep);
+    Pipelines *st = pipelines_new(be, dir, "test-standins-standins", keep, 1);
+    pipelines_set_standins(real, st);
+    T_CHECK(pipelines_get(st, sa, 1) != nullptr);     // (with sync: built here)
+    T_CHECK(pipelines_get(st, sb, 1) == pipelines_get(st, sa, 1));
+    pipelines_standin_draws(real, 2);
+    PipeStats ss = pipelines_stats(st);
+    T_EQ_U64(ss.built, 1);
+    T_EQ_U64(ss.cache_misses, 1);                     // (fake_build: compiled unless program 9)
+    pipelines_stop(st);
+    pipelines_free(real);
+    pipelines_free(st);
+    char bin[512];
+    snprintf(bin, sizeof bin, "%s/pipelines-test-standins-standins.bin", dir);
+    T_CHECK(access(bin, F_OK) != 0);                  // the stand-ins' Pipelines writes no cache file
+    snprintf(bin, sizeof bin, "%s/pipelines-test-standins.bin", dir);
+    T_CHECK(access(bin, F_OK) == 0);
+    T_CHECK(lines.find("stand-ins: 1 built (1 compiled, 0 failed), 2 draws drawn by one") != std::string::npos);
+    if (lines.find("stand-ins: 1 built") == std::string::npos) printf("%s", lines.c_str());
+}
+
 }   // namespace
 
 int main(void) {
@@ -109,5 +156,6 @@ int main(void) {
     char dir[256];
     snprintf(dir, sizeof dir, "%s/t_core_pipe_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
     cache_and_faults(dir);
+    standins(dir);
     return T_DONE();
 }

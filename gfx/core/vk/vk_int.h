@@ -122,6 +122,9 @@ struct VkProg {
     // stage, topo[t] the draw stage with the pixel stage, and emu_cs[t] the compute program (its cs_pipe)
     VkProg *topo[5] = {}, *emu_cs[5] = {};
     VkPipeline cs_pipe = VK_NULL_HANDLE;
+    // The stand-in's set (Program::vs_pull; gfx/core/README.md, "Stand-in pipelines"): the pulling vertex stage with
+    // the pixel stage, or with the emulation the pulling storing vertex stage alone. NULL: no stand-in
+    VkProg *pull = nullptr;
 };
 
 struct Frame {   // one batch in flight
@@ -156,6 +159,11 @@ struct Vk {
     int pipe_mode = 0, has_portability = 0;
     uint32_t statics = 0;
     Pipelines *pipes = nullptr;
+    // Stand-ins (gfx/core/README.md, "Stand-in pipelines"): the pipeline path with the vertex layout in the key, and
+    // shaderDrawParameters (and vertexPipelineStoresAndAtomics: vk_dev.cpp); their own Pipelines and build thread
+    int standins = 0, has_draw_params = 0;
+    Pipelines *standin_pipes = nullptr;
+    uint32_t max_push_descriptors = 32;
     Programs *progs_ref = nullptr;      // the core's programs (the pipeline builds look their modules up)
     VkPipelineCache pcache = VK_NULL_HANDLE;
     char device_id[96] = "";

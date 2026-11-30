@@ -34,16 +34,29 @@ struct Program {
     // the vertex stage that stores its outputs
     uint8_t emulated = 0;
     StageBin gs_cs[5], gs_ds[5];
+    // The stand-in's vertex stage (programs_new's standins; gfx/shader/README.md, "Vertex pulling"): the vertex stage
+    // translated with vertex_pulling (and the storing form with the emulation). refl NULL: none (the program reads no
+    // attribute, has a native geometry stage, or the translation refused it: standin_why)
+    StageBin vs_pull;
     char why[160] = "";
+    char standin_why[120] = "";
 };
 
 // The back end's part of a program build, on the build thread; 0 fails the program
 typedef int (*BuildFn)(void *be_self, Program *p);
 typedef void (*ReleaseFn)(void *be_self, Program *p);
 
+struct ProgramsConfig {
+    int depth_zero, sync;
+    int emulate_geometry;    // geometry stages through the emulation (the back end's choice)
+    int standins;            // also translate each vertex stage's vertex-pulling form (the back end's stand-ins)
+    BuildFn build;
+    ReleaseFn release;
+    void *be_self;
+    void (*log)(const char *line);
+};
 struct Programs;
-Programs *programs_new(int depth_zero, int sync, int emulate_geometry, BuildFn build, ReleaseFn release, void *be_self,
-                       void (*log)(const char *line));
+Programs *programs_new(const ProgramsConfig &cfg);
 void programs_free(Programs *ps);
 uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n);
 void programs_release(Programs *ps, uint32_t id);

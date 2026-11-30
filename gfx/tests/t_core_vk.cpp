@@ -426,12 +426,13 @@ struct Sph {   // program headers (Eden's program_header.h)
 // with a geometry stage: a point into a quad over the left half (1, 0.5, 0.25, 1); a triangle passed through (0, 1, 0, 1)
 // drawn as an indexed triangle strip of two triangles over the right half (base vertex 1). out: the 64x64 picture; the
 // emulation's counters into gs_draws; pipelines: the pipeline path where the device has shader objects. 0: not drawn (the device has neither geometry stages nor vertex stage stores)
-int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws) {
+int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws, int standin_only = 0, uint64_t *standins = nullptr) {
     memset(mem, 0, MEM_BYTES);
     dirty = 1;
     CgCoreConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.geometry_emulation = emulate, cfg.pipelines = pipelines;
+    cfg.standin_only = standin_only;
     CgCoreHost hst = {nullptr, written, quiet};
     const char *why = "";
     CgCore *c = cg_core_create(&cfg, &hst, &why);
@@ -497,6 +498,7 @@ int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws) {
     CgCoreFrameStats last;
     cg_core_stats(c, &last, nullptr);
     *gs_draws = last.gs_draws;
+    if (standins) *standins = last.standin_draws;
     T_EQ_U64(last.draws_skipped, 0);
     CgImage i = image();
     CgView v = whole();
@@ -524,12 +526,148 @@ void geometry_tests(int pipelines) {
             if (!ok) printf("t_core_vk: geometry emulated (%d, %d): %d %d %d %d\n", x, y, p[0], p[1], p[2], p[3]);
             T_CHECK(ok);
         }
+    // the emulation's storing draws through the stand-in (its vertex stage pulling, and storing): the same picture
+    static uint8_t pulled[64 * 256];
+    uint64_t n_pulled = 0, standins = 0;
+    if (geometry(1, pipelines, pulled, &n_pulled, 1, &standins) && standins) {
+        T_EQ_U64(standins, 2);
+        T_CHECK(memcmp(pulled, emul, sizeof emul) == 0);
+        printf("t_core_vk: geometry%s: the emulation's storing draws through stand-ins: the same picture\n",
+               pipelines ? " (pipelines)" : "");
+    }
     if (have_native && n_native == 0) {   // a device with geometry stages: the native picture is the same
         T_CHECK(memcmp(native, emul, sizeof native) == 0);
         printf("t_core_vk: geometry%s: native and emulated pictures compared\n", pipelines ? " (pipelines)" : "");
     } else {
         printf("t_core_vk: geometry: through the emulation only (the device has no geometry stages)\n");
     }
+}
+
+// ---- stand-in pipelines (gfx/core/README.md, "Stand-in pipelines")
+
+// A vertex stage reading its position (attribute 0) and colour (attribute 1, out as generic 0) and the flat pixel stage
+// of the geometry test
+uint32_t pull_program(CgCore *c) {
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_in(1), vh.vtg_pos_out(), vh.vtg_out(0);
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ald(4, 0x90, 4), ast(0x70, 0, 4), ast(0x80, 4, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x18] = 0x55, ph.b[0x48] |= 0xf;
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {ipa(0, 0x80), ipa(1, 0x84), ipa(2, 0x88), ipa(3, 0x8c)});
+    CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                         {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+    return cg_core_program(c, sc, 2);
+}
+
+// Two draws with two vertex layouts over the 64x64 target cleared blue: a triangle list over the left half from one
+// interleaved stream (RGB32F position, its w the default 1; RGBA8 unorm colour at 12; stride 16) bound 4 bytes past an
+// aligned address, each triangle its own colour; an indexed list over the right half (base vertex 6) whose colour comes
+// from a second stream per instance (divisor 1, base instance 1)
+const uint8_t kLeft[2][4] = {{255, 128, 64, 255}, {10, 200, 30, 255}}, kRight[4] = {40, 80, 160, 255};
+void pull_scene(CgCore *c, uint32_t prog) {
+    const uint64_t VB = 3 << 20, IB = VB + 2048, IN = VB + 1024;
+    struct V { float x, y, z; uint8_t c[4]; };
+    V vtx[10] = {{-1, -1, 0, {}}, {0, -1, 0, {}}, {-1, 1, 0, {}}, {0, -1, 0, {}}, {0, 1, 0, {}}, {-1, 1, 0, {}},
+                 {0, -1, 0, {}}, {1, -1, 0, {}}, {0, 1, 0, {}}, {1, 1, 0, {}}};
+    for (int i = 0; i < 6; i++) memcpy(vtx[i].c, kLeft[i / 3], 4);
+    for (int i = 6; i < 10; i++) memset(vtx[i].c, 0x7f, 4);   // (not read: the right half's colour is per instance)
+    memcpy(mem + VB + 4, vtx, sizeof vtx);
+    const uint8_t inst[2][4] = {{1, 2, 3, 4}, {kRight[0], kRight[1], kRight[2], kRight[3]}};
+    memcpy(mem + IN, inst, sizeof inst);
+    const uint16_t idx[6] = {0, 1, 2, 1, 3, 2};
+    memcpy(mem + IB, idx, sizeof idx);
+    dirty = 1;
+    r.start();
+    targets();
+    CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    k->slot = 0, k->mask = 0xf, k->c.f[2] = 1.0f, k->c.f[3] = 1.0f;
+    CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+    vp->first = 0, vp->n = 1, vp->v[0][2] = 64, vp->v[0][3] = 64;
+    CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    pr->program = prog, pr->stages = 1 | 2;
+    CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+    va->first = 0, va->n = 2, va->a[0] = CgVattr{0x22, 0, 0}, va->a[1] = CgVattr{0x25, 12, 0};
+    CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+    vst->first = 0, vst->n = 2, vst->stride[0] = 16, vst->stride[1] = 4, vst->divisor[1] = 1;
+    CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+    vb->first = 0, vb->n = 2, vb->r[0] = CgRange{A(VB + 4), sizeof vtx}, vb->r[1] = CgRange{A(IN), sizeof inst};
+    CgRecDraw *d = r.put<CgRecDraw>(CG_REC_DRAW);
+    d->prim = 4, d->first = 0, d->count = 6, d->instances = 1;
+    va = r.put<CgRecVattr>(CG_REC_VATTR);
+    va->first = 1, va->n = 1, va->a[0] = CgVattr{0x25, 0, 1};
+    CgRecDrawIdx *di = r.put<CgRecDrawIdx>(CG_REC_DRAW_IDX);
+    di->prim = 4, di->index_type = 1, di->count = 6, di->base_vertex = 6, di->base_instance = 1, di->instances = 1;
+    di->ibuf = A(IB);
+    submit(c);
+}
+
+CgCore *pull_core(int pipelines, int only, int sync, const char *cache) {
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = sync, cfg.pipelines = pipelines, cfg.standin_only = only;
+    cfg.cache_dir = cache;
+    CgCoreHost hst = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (c) cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    return c;
+}
+
+// The scene through a core; its picture and the frame's counters
+int pull_run(CgCore *c, uint8_t *px, CgCoreFrameStats *st) {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    pull_scene(c, pull_program(c));
+    cg_core_stats(c, st, nullptr);
+    CgImage i = image();
+    CgView v = whole();
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    return cg_core_read_image(c, &i, &v, &rg, px, 256, 64 * 256);
+}
+
+int near(const uint8_t *a, const uint8_t *b) {   // equal, or 1 apart (unorm conversions: gfx/shader/README.md)
+    for (int ch = 0; ch < 4; ch++)
+        if (a[ch] != b[ch] && a[ch] + 1 != b[ch] && a[ch] != b[ch] + 1) return 0;
+    return 1;
+}
+
+// Stand-ins against the real pipelines: the same picture (within the drivers' 1-ulp fetches), every draw made
+void standin_tests(int pipelines) {
+    static uint8_t real[64 * 256], pull[64 * 256];
+    CgCoreFrameStats sr, sp;
+    CgCore *c = pull_core(pipelines, 0, 1, nullptr);
+    if (!c) return;
+    int ok = pull_run(c, real, &sr);
+    cg_core_destroy(c);
+    c = pull_core(pipelines, 1, 1, nullptr);
+    ok &= pull_run(c, pull, &sp);
+    cg_core_destroy(c);
+    T_CHECK(ok);
+    T_EQ_U64(sr.draws_skipped, 0);
+    T_EQ_U64(sr.standin_draws, 0);
+    T_EQ_U64(sp.draws_skipped, 0);
+    if (!sp.standin_draws) {   // (shader objects without pipelines asked for, or no shaderDrawParameters)
+        printf("t_core_vk: stand-ins: none on this device%s\n", pipelines ? "" : " (shader objects)");
+        return;
+    }
+    T_EQ_U64(sp.standin_draws, 2);
+    int same = 1, diff = 0;
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++) {
+            const uint8_t *a = real + y * 256 + x * 4, *b = pull + y * 256 + x * 4;
+            same &= near(a, b), diff += memcmp(a, b, 4) != 0;
+        }
+    T_CHECK(same);
+    // and both are the scene: left half's two triangles, the right half the second instance's colour
+    const uint8_t *tl = pull + 50 * 256 + 4 * 4, *br = pull + 10 * 256 + 28 * 4, *rh = pull + 32 * 256 + 48 * 4;
+    int left = (near(tl, kLeft[0]) || near(tl, kLeft[1])) && (near(br, kLeft[0]) || near(br, kLeft[1])) && memcmp(tl, br, 4);
+    T_CHECK(left);
+    T_CHECK(near(rh, kRight));
+    if (!left || !near(rh, kRight))
+        printf("t_core_vk: stand-ins: %d %d %d %d / %d %d %d %d / %d %d %d %d\n", tl[0], tl[1], tl[2], tl[3], br[0], br[1],
+               br[2], br[3], rh[0], rh[1], rh[2], rh[3]);
+    printf("t_core_vk: stand-ins%s: 2 draws, the picture the real pipelines draw (%d of 4096 texels 1 apart)\n",
+           pipelines ? " (pipelines asked for)" : "", diff);
 }
 
 }   // namespace
@@ -552,6 +690,8 @@ int main(void) {
     clear_d24s8();
     geometry_tests(0);
     geometry_tests(1);
+    standin_tests(0);
+    standin_tests(1);
     transfers_versions(0);
     transfers_versions(1);
     narrow_barriers(0);

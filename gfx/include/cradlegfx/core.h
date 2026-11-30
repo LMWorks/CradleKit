@@ -242,6 +242,11 @@ typedef struct CgCoreConfig {
     // Geometry stages through the emulation (gfx/shader/README.md, "Geometry emulation"): taken when the device has no
     // geometry stages (KosmicKrisp, Metal); 1 takes it where it has them too (the A/B, the tests)
     int geometry_emulation;
+    // Stand-in pipelines (gfx/core/README.md, "Stand-in pipelines"): on the pipeline path of a device that keeps the
+    // vertex layout in the key, a draw whose pipeline is being built draws with one made for its program and state
+    // without the vertex layout, its vertex stage pulling the attributes. no_standins: those draws skip (the A/B);
+    // standin_only: the real pipelines are never asked for and every such draw takes its stand-in (tests, diagnosis)
+    int no_standins, standin_only;
     int log_every;            // frames between the periodic counter lines (0: 60)
     // A frame dump: every pass of frame dump_frame (1 the first) leaves its colour attachments as
     // <dump_dir>/f<frame>-b<batch>-p<pass>-c<slot>.rgba (u32 width, u32 height, RGBA8 rows: 8-bit formats only)
@@ -315,6 +320,7 @@ typedef struct CgCoreFrameStats {
                                                    // the drawing thread spent getting pipelines (building them, sync)
     uint64_t gs_draws, gs_primitives, gs_skipped;  // the geometry emulation: draws made through it, their input
                                                    // primitives, and draws it does not make yet (counted as skipped)
+    uint64_t standin_draws;                        // the pipeline path: draws a stand-in pipeline drew
 } CgCoreFrameStats;
 // The counters of the last whole frame (between the last two presents), and the totals since creation
 void cg_core_stats(CgCore *c, CgCoreFrameStats *last, CgCoreFrameStats *total);

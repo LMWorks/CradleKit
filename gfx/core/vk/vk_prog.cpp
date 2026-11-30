@@ -178,7 +178,47 @@ static void release_set(Vk *v, VkProg *vp) {
     if (vp->c1) vkDestroyBuffer(v->dev, vp->c1, nullptr), vkFreeMemory(v->dev, vp->c1a.mem, nullptr);
     for (VkProg *x : vp->topo) release_set(v, x);
     for (VkProg *x : vp->emu_cs) release_set(v, x);
+    release_set(v, vp->pull);
     delete vp;
+}
+
+// The stand-in's set (Program::vs_pull): the pulling vertex stage in the vertex stage's place. A set past the device's
+// push descriptors or storage buffers per stage is not made; neither is one whose build fails: the program keeps its
+// real pipelines and its draws skip while those build (standin_why says why)
+static void build_pull(Vk *v, Program *p, VkProg *vp, const StageBin *const bins[CG_STAGES], const int state[CG_STAGES]) {
+    const CgShaderReflection *r = p->vs_pull.refl;
+    if (!r) return;
+    uint32_t bindings = 0, storage = 0;
+    for (int s = 0; s < CG_STAGES; s++) {
+        const StageBin *b = s == CG_STAGE_VS ? &p->vs_pull : bins[s];
+        if (!b || !b->refl) continue;
+        uint32_t top = b->refl->bindings;
+        for (uint32_t i = 0; i < b->refl->resource_count; i++) {
+            const CgShaderResource &x = b->refl->resources[i];
+            uint32_t end = x.binding + (x.count ? x.count : 1);
+            if (end > top) top = end;
+            if (s == CG_STAGE_VS && x.kind == CG_SHADER_RES_STORAGE) storage += x.count ? x.count : 1;
+        }
+        bindings += top;
+    }
+    if (bindings > v->max_push_descriptors || storage > v->props.limits.maxPerStageDescriptorStorageBuffers) {
+        snprintf(p->standin_why, sizeof p->standin_why, "%u bindings, %u storage buffers in the vertex stage: past the device's",
+                 bindings, storage);
+        return;
+    }
+    const StageBin *pb[CG_STAGES];
+    for (int s = 0; s < CG_STAGES; s++) pb[s] = bins[s];
+    pb[CG_STAGE_VS] = &p->vs_pull;
+    VkProg *x = new VkProg;
+    char why[sizeof p->why];
+    memcpy(why, p->why, sizeof why);
+    if (build_set(v, p, pb, state, x, 0)) {
+        vp->pull = x;
+    } else {
+        snprintf(p->standin_why, sizeof p->standin_why, "%.119s", p->why);
+        memcpy(p->why, why, sizeof why);   // (the program itself is fine)
+        release_set(v, x);
+    }
 }
 
 // The program's stages; with a geometry stage one set per input topology besides (the program's stages with that
@@ -197,6 +237,7 @@ int vk_program_build(void *self, Program *p) {
     bins[CG_STAGE_GS] = nullptr;   // (per input topology below)
     if (p->emulated) bins[CG_STAGE_FS] = nullptr;   // the vertex stage stores, with the rasteriser off
     int ok = build_set(v, p, bins, state, vp, 0);
+    if (ok && v->standins && (!p->st[CG_STAGE_GS].present || p->emulated)) build_pull(v, p, vp, bins, state);
     for (int t = 0; ok && p->st[CG_STAGE_GS].present && t < 5; t++) {
         if (!p->gs_ds[t].refl || (p->emulated && !p->gs_cs[t].refl)) continue;
         const StageBin *db[CG_STAGES] = {}, *cb[CG_STAGES] = {};

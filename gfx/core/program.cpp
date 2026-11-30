@@ -20,11 +20,8 @@ struct Programs {
     PlatCond cv;
     PlatThread *thread = nullptr;
     volatile int quit = 0;
-    int depth_zero, sync, emulate_geometry;
-    BuildFn build;
-    ReleaseFn release;
-    void *be_self;
-    void (*log)(const char *line);
+    ProgramsConfig cfg;
+    int depth_zero;   // the current depth mode
     uint64_t ready = 0, failed = 0;
 };
 
@@ -35,7 +32,7 @@ static void logf(Programs *ps, const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(b, sizeof b, fmt, ap);
     va_end(ap);
-    if (ps->log) ps->log(b);
+    if (ps->cfg.log) ps->cfg.log(b);
     else fprintf(stderr, "%s\n", b);
 }
 
@@ -91,7 +88,7 @@ static void build_one(Programs *ps, Program *p) {
     int last_rank = -1;
     for (int s = 0; s < CG_STAGES; s++)
         if (p->st[s].present && raster_rank[s] > last_rank) last_rank = raster_rank[s];
-    p->emulated = (uint8_t)(ps->emulate_geometry && p->st[CG_STAGE_GS].present);
+    p->emulated = (uint8_t)(ps->cfg.emulate_geometry && p->st[CG_STAGE_GS].present);
     p->sum.emulated = p->emulated;
     for (int s = 0; s < CG_STAGES; s++) {
         StageBin &b = p->st[s];
@@ -134,9 +131,16 @@ static void build_one(Programs *ps, Program *p) {
         memcpy(keys + s * CG_SHADER_KEY_SIZE, b.key, CG_SHADER_KEY_SIZE);
         summarise(p->sum.st[s], b.refl);
         if (s == CG_STAGE_VS) p->sum.st[s].inputs = b.refl->inputs;
+        // The stand-in's vertex stage: the same translation pulling its attributes (only a stage that reads some, and
+        // not before a native geometry stage: the stand-in set has none). A refusal leaves the program without one.
+        if (s == CG_STAGE_VS && ps->cfg.standins && b.refl->inputs && (!p->st[CG_STAGE_GS].present || p->emulated)) {
+            info.vertex_pulling = 1;
+            if (!translate(p->vs_pull, b, info, p->standin_why, sizeof p->standin_why, s)) p->vs_pull.refl = nullptr;
+            info.vertex_pulling = 0;
+        }
     }
     fnv32(p->pair_key, keys, sizeof keys, 0x5049504543474b31ull);   // "PIPECGK1": shaders only
-    if (ps->build && !ps->build(ps->be_self, p)) {
+    if (ps->cfg.build && !ps->cfg.build(ps->cfg.be_self, p)) {
         if (!p->why[0]) snprintf(p->why, sizeof p->why, "the back end could not build it");
         __atomic_store_n(&p->state, PROG_FAILED, __ATOMIC_RELEASE);
         return;
@@ -185,13 +189,11 @@ static void worker(void *arg) {
     }
 }
 
-Programs *programs_new(int depth_zero, int sync, int emulate_geometry, BuildFn build, ReleaseFn release, void *be_self,
-                       void (*log)(const char *line)) {
+Programs *programs_new(const ProgramsConfig &cfg) {
     Programs *ps = new Programs;
     plat_mutex_init(&ps->m);
     plat_cond_init(&ps->cv);
-    ps->depth_zero = depth_zero, ps->sync = sync, ps->emulate_geometry = emulate_geometry, ps->build = build, ps->release = release, ps->be_self = be_self;
-    ps->log = log;
+    ps->cfg = cfg, ps->depth_zero = cfg.depth_zero;
     ps->list.push_back(nullptr);
     ps->sums.push_back(nullptr);
     ps->thread = plat_thread_new(worker, ps, "cg-build");
@@ -206,9 +208,10 @@ void programs_free(Programs *ps) {
     if (ps->thread) plat_thread_join(ps->thread);
     for (Program *p : ps->list)
         if (p) {
-            if (p->be && ps->release) ps->release(ps->be_self, p);
+            if (p->be && ps->cfg.release) ps->cfg.release(ps->cfg.be_self, p);
             for (StageBin &b : p->st)
                 if (b.res) cg_shader_free(b.res);
+            if (p->vs_pull.res) cg_shader_free(p->vs_pull.res);
             for (int t = 0; t < 5; t++) {
                 if (p->gs_cs[t].res) cg_shader_free(p->gs_cs[t].res);
                 if (p->gs_ds[t].res) cg_shader_free(p->gs_ds[t].res);

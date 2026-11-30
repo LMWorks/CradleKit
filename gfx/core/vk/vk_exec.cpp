@@ -63,6 +63,9 @@ struct Enc {
     // transfers whose bytes they meet. What the transfers since the last barrier wrote (w 1) and read (w 0):
     struct Pend { uint64_t lo, hi; uint8_t w; } pend[64];
     int npend = 0;
+    // A stand-in draw's storage buffers (bank 254; gfx/shader/README.md, "Vertex pulling"): the layout block (0x40)
+    // and A_k (0x100 + 16 k); 0 size: none
+    EmuBuf pull_layout = {}, pull_a[32] = {};
 };
 
 static void barrier(Enc &e) {
@@ -437,6 +440,13 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
             const Enc::EmuBuf &eb = e.emu[res.offset / 16];
             bi[n] = {eb.b, eb.off, eb.size};
             x.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, x.pBufferInfo = &bi[n];
+        } else if (res.kind == CG_SHADER_RES_STORAGE && res.bank == 254 &&
+                   (res.offset == 0x40 ? e.pull_layout.size != 0
+                                       : res.offset >= 0x100 && res.offset % 16 == 0 && (res.offset - 0x100) / 16 < 32 &&
+                                             e.pull_a[(res.offset - 0x100) / 16].size)) {   // a stand-in's (pull_bind)
+            const Enc::EmuBuf &eb = res.offset == 0x40 ? e.pull_layout : e.pull_a[(res.offset - 0x100) / 16];
+            bi[n] = {eb.b, eb.off, eb.size};
+            x.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, x.pBufferInfo = &bi[n];
         } else {
             // storage buffers, images and texel buffers of NVN 1 graphics stages: not yet
             e.unsupported++;
@@ -482,13 +492,28 @@ void bind_set(Enc &e, const VkProg *set) {
     for (uint32_t &g : e.pushed_gen) g = 0;
 }
 
-// The pipeline path's key for a draw of program p (variant: PipeDesc.variant) with topology class tc and the vertex
-// stage's inputs
-PipeDesc pipe_desc(Enc &e, const Program *p, int tc, int variant, uint32_t vs_inputs) {
-    PipeDesc d;
-    memset(&d, 0, sizeof d);
+}   // namespace
+
+// The pipeline key of a draw state on this device (the real pipeline, or with standin the stand-in: no vertex layout)
+// for a draw of program p (variant: PipeDesc.variant) with topology class tc and the vertex stage's inputs
+static PipeDesc desc_of(const Vk *v, const Program *p, const DrawKey &k, int tc, int variant, uint32_t vs_inputs, int standin) {
+    PipeDesc d = k.d;
+    d.program = p->id, d.topo_class = (uint8_t)tc, d.variant = (uint8_t)variant;
+    if (standin) pipe_standin(&d);
+    pipe_normalize(&d, v->statics, vs_inputs);
+    return d;
+}
+
+namespace {
+
+// The draw's state before the device's normalisation (pipeline.h DrawKey): every state a pipeline key may hold, only
+// the dead state cleared
+DrawKey draw_key(Enc &e, const Program *p, int prim, int store_restart) {
+    DrawKey k;
+    memset(&k, 0, sizeof k);
+    PipeDesc &d = k.d;
     const State &s = e.s;
-    d.program = p->id, d.topo_class = (uint8_t)tc, d.polygon = (uint8_t)s.poly[2], d.variant = (uint8_t)variant;
+    d.polygon = (uint8_t)s.poly[2];
     const Pass &ps = *e.pass;
     d.ncolor = (uint8_t)ps.ncolor;
     uint32_t samples = 1;
@@ -508,17 +533,68 @@ PipeDesc pipe_desc(Enc &e, const Program *p, int tc, int variant, uint32_t vs_in
     d.blend_en = s.blend_en;
     for (int i = 0; i < CG_MAX_COLOR; i++) memcpy(d.blend[i], s.blend[i] + 1, sizeof d.blend[i]);
     d.chmask = s.chmask, d.a2c = (uint8_t)(s.ms[2] != 0), d.depth_clamp = (uint8_t)(s.flags[CG_FLAG_DEPTH_CLAMP] != 0);
-    pipe_normalize(&d, e.v->statics, vs_inputs);
-    return d;
+    pipe_normalize(&d, PS_ALL_STATIC, p->sum.st[CG_STAGE_VS].inputs);
+    k.prim = (uint8_t)prim, k.store_restart = (uint8_t)store_restart;
+    return k;
 }
 
-// The pipeline for a key (counted); NULL: being built or failed, the draw waits for a later frame
+// The pipeline for a key (its time counted); NULL: being built or failed
 VkPipeline pipe_get(Enc &e, const PipeDesc &d) {
     uint64_t t0 = plat_now_ns();
     VkPipeline pl = vk_pipe_for(e.v, d, e.b->sync);
     e.b->pipeline_wait_ns += plat_now_ns() - t0;
-    if (!pl) e.b->pipeline_waits++;
     return pl;
+}
+// The stand-in for a key; NULL: being built or failed
+VkPipeline standin_get(Enc &e, const PipeDesc &d) {
+    uint64_t t0 = plat_now_ns();
+    VkPipeline pl = (VkPipeline)pipelines_get(e.v->standin_pipes, d, e.b->sync || e.v->cfg->standin_only);
+    e.b->pipeline_wait_ns += plat_now_ns() - t0;
+    return pl;
+}
+
+// The real pipeline is asked for unless only stand-ins are (CgCoreConfig.standin_only) and the program has one
+int want_real(const Enc &e, const Program *p) { return !(e.v->cfg->standin_only && ((const VkProg *)p->be)->pull); }
+
+uint8_t *emu_alloc(Enc &e, uint64_t n, Enc::EmuBuf *out, int zero);
+
+// A stand-in draw's storage buffers from the bound vertex state (gfx/shader/README.md, "Vertex pulling"): the layout
+// block in the staging ring, each pulled attribute's stream bound from the storage alignment below its start (the rest
+// in word 1), at most maxStorageBufferRange of it, never past its pool. 0: no staging memory (the draw skips)
+int pull_bind(Enc &e, const Program *p) {
+    Vk *v = e.v;
+    const State &s = e.s;
+    uint32_t mask = p->vs_pull.refl ? p->vs_pull.refl->pulled_attributes : 0;
+    uint32_t top = 0;
+    for (uint32_t k = 0; k < 32; k++)
+        if (mask >> k & 1) top = k + 1;
+    uint32_t *w = (uint32_t *)emu_alloc(e, 32ull * (top ? top : 1), &e.pull_layout, 1);
+    if (!w) return 0;
+    uint64_t align = v->props.limits.minStorageBufferOffsetAlignment, maxr = v->props.limits.maxStorageBufferRange;
+    if (!align) align = 1;
+    for (uint32_t k = 0; k < top; k++) {
+        if (!(mask >> k & 1)) continue;
+        uint32_t *a = w + 8 * k;
+        const CgVattr *va = k < CG_MAX_VERTEX ? &s.va[k] : nullptr;
+        e.pull_a[k] = Enc::EmuBuf{v->zero, 0, 65536};   // (no attribute, or no stream: zeros, its format word 0)
+        if (!va || !va->format || va->stream >= CG_MAX_VERTEX) continue;
+        const CgRange &r = s.vb[va->stream];
+        const PoolBuf *pb = r.size ? vk_mem_find(v, r.addr, 1) : nullptr;
+        uint64_t rem = 0, size = 65536;
+        if (pb) {
+            uint64_t off = r.addr - pb->addr, base = off / align * align;
+            rem = off - base, size = rem + (r.size < pb->size - off ? r.size : pb->size - off);
+            if (size > maxr) size = maxr / 4 * 4;
+            e.pull_a[k] = Enc::EmuBuf{pb->buf, base, size};
+        }
+        a[0] = cg_shader_vertex_format(va->format), a[1] = (uint32_t)rem + va->offset;
+        a[2] = s.stride[va->stream], a[3] = s.divisor[va->stream], a[4] = (uint32_t)size;
+    }
+    return 1;
+}
+void pull_unbind(Enc &e) {
+    e.pull_layout = {};
+    for (Enc::EmuBuf &b : e.pull_a) b = {};
 }
 
 // One push of a stage set's descriptors and its push constants (zeros) at a bind point
@@ -639,11 +715,16 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     VkPipeline store = VK_NULL_HANDLE, drawp = VK_NULL_HANDLE;
     uint32_t topo = ds->bin[CG_STAGE_VS]->refl->emulation_topology;   // 0 points, 1 lines, 4 triangles (GL's)
     int lc = topo == 0 ? 0 : topo == 1 ? 1 : 2;
+    int standin = 0;   // the storing draw through the stand-in (its vertex stage pulling)
     if (v->pipe_mode) {
-        store = pipe_get(e, pipe_desc(e, p, topo_class(store_prim), 0, p->sum.st[CG_STAGE_VS].inputs));
-        drawp = store ? pipe_get(e, pipe_desc(e, p, lc, 1 + t, 0)) : VK_NULL_HANDLE;
+        const DrawKey k = draw_key(e, p, prim, store_restart);
+        const uint32_t in = p->sum.st[CG_STAGE_VS].inputs;
+        store = want_real(e, p) ? pipe_get(e, desc_of(v, p, k, topo_class(store_prim), 0, in, 0)) : VK_NULL_HANDLE;
+        if (!store && v->standins && vp->pull)
+            store = standin_get(e, desc_of(v, p, k, topo_class(store_prim), 0, in, 1)), standin = store != VK_NULL_HANDLE;
+        drawp = store ? pipe_get(e, desc_of(v, p, k, lc, 1 + t, 0, 0)) : VK_NULL_HANDLE;
         if (!store || !drawp) {
-            e.b->draws_skipped++;
+            e.b->draws_skipped++, e.b->pipeline_waits++;
             return;
         }
     }
@@ -659,6 +740,11 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     }
     memcpy(m1, list.data(), list.size() * 4);
     memcpy(m3 + 16, &P, 4);
+    if (standin && !pull_bind(e, p)) {
+        memset(e.emu, 0, sizeof e.emu);
+        e.b->draws_skipped++;
+        return;
+    }
     // 1. the vertex stage stores every vertex the draw uses (B0), the rasteriser off
     if (v->pipe_mode) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, store);
     else bind_set(e, vp);   // (the vertex stage alone: no pixel stage, no geometry stage)
@@ -666,8 +752,15 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     if (store_prim != e.s.prim) vkCmdSetPrimitiveTopology(e.cb, topology(store_prim, &ok)), e.s.prim = store_prim;
     set_dynamic(e);
     vkCmdSetPrimitiveRestartEnable(e.cb, store_restart ? VK_TRUE : VK_FALSE);
-    set_vertex(e, p);
-    push_set(e, p, vp, VK_PIPELINE_BIND_POINT_GRAPHICS);
+    if (standin) {   // (no vertex input: the stage pulls)
+        if (!(v->statics & PS_VERTEX)) vkCmdSetVertexInputEXT(e.cb, 0, nullptr, 0, nullptr);
+        push_set(e, p, vp->pull, VK_PIPELINE_BIND_POINT_GRAPHICS);
+        pull_unbind(e);
+        e.b->standin_draws++;
+    } else {
+        set_vertex(e, p);
+        push_set(e, p, vp, VK_PIPELINE_BIND_POINT_GRAPHICS);
+    }
     vkCmdSetRasterizerDiscardEnable(e.cb, VK_TRUE);
     if (!issue(e, h)) {
         memset(e.emu, 0, sizeof e.emu);
@@ -721,7 +814,8 @@ void draw(Enc &e, const CgRecHdr *h) {
         return;
     }
     int variant = 0;
-    if (p->st[CG_STAGE_GS].present) {   // the set with the geometry stage for the draw's input topology
+    const int has_gs = p->st[CG_STAGE_GS].present;
+    if (has_gs) {   // the set with the geometry stage for the draw's input topology
         int t = gs_input(prim);
         vp = t >= 0 ? vp->topo[t] : nullptr, variant = 1 + t;
         if (!vp) {
@@ -730,22 +824,43 @@ void draw(Enc &e, const CgRecHdr *h) {
             return;
         }
     }
+    const int store_restart = has_gs && e.s.restart && h->op == CG_REC_DRAW_IDX && prim != 0;   // (the draw key's)
+    int standin = 0;   // drawn by the stand-in: its set, the vertex stage pulling
+    VkPipeline pl = VK_NULL_HANDLE;
+    if (e.v->pipe_mode) {   // the pipeline of this program and the state the device cannot set dynamically
+        const DrawKey k = draw_key(e, p, prim, store_restart);
+        const uint32_t in = p->sum.st[CG_STAGE_VS].inputs;
+        pl = want_real(e, p) ? pipe_get(e, desc_of(e.v, p, k, topo_class(prim), variant, in, 0)) : VK_NULL_HANDLE;
+        VkProg *pull = ((VkProg *)p->be)->pull;
+        if (!pl && !variant && e.v->standins && pull) {   // the real one being built: its stand-in while it is
+            pl = standin_get(e, desc_of(e.v, p, k, topo_class(prim), 0, in, 1));
+            if (pl) standin = 1, vp = pull;
+        }
+        if (!pl) {   // being built (or failed): the draw waits for a later frame
+            e.b->draws_skipped++, e.b->pipeline_waits++;
+            return;
+        }
+    }
     if (vp != e.bound_set) for (uint32_t &g : e.pushed_gen) g = 0;   // (another layout)
     bind_set(e, vp);
     e.bound_set = vp;
-    if (e.v->pipe_mode) {   // the pipeline of this program and the state the device cannot set dynamically
-        VkPipeline pl = pipe_get(e, pipe_desc(e, p, topo_class(prim), variant, p->sum.st[CG_STAGE_VS].inputs));
-        if (!pl) {   // being built (or failed): the draw waits for a later frame
+    if (pl && pl != e.bound_pipe) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl), e.bound_pipe = pl;
+    if (prim != e.s.prim) vkCmdSetPrimitiveTopology(e.cb, topo), e.s.prim = prim;
+    set_dynamic(e);
+    if (standin) {   // no vertex input: the stage pulls its attributes from the streams as storage buffers
+        if (!pull_bind(e, p)) {
             e.b->draws_skipped++;
             return;
         }
-        if (pl != e.bound_pipe) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl), e.bound_pipe = pl;
+        if (!(e.v->statics & PS_VERTEX)) vkCmdSetVertexInputEXT(e.cb, 0, nullptr, 0, nullptr);
+        e.dirty |= D_VERTEX;   // (the next real draw sets its vertex input again)
+        e.b->standin_draws++;
+    } else if (e.dirty & D_VERTEX) {
+        set_vertex(e, p), e.dirty &= ~(uint32_t)D_VERTEX;
     }
-    if (prim != e.s.prim) vkCmdSetPrimitiveTopology(e.cb, topo), e.s.prim = prim;
-    set_dynamic(e);
-    if (e.dirty & D_VERTEX) set_vertex(e, p), e.dirty &= ~(uint32_t)D_VERTEX;
-    // one push of every stage's descriptors (one push-descriptor set a layout) when any stage's bindings changed
-    int changed = 0;
+    // one push of every stage's descriptors (one push-descriptor set a layout) when any stage's bindings changed; a
+    // stand-in's every draw (its layout block is the draw's)
+    int changed = standin;
     for (int st = 0; st < CG_STAGES; st++) changed |= vp->set_of[st] >= 0 && e.pushed_gen[st] != e.s.gen[st];
     if (changed) {
         static thread_local Writes wr;
@@ -764,6 +879,10 @@ void draw(Enc &e, const CgRecHdr *h) {
                        wr.w[i].pImageInfo ? (void *)wr.w[i].pImageInfo->imageView : nullptr,
                        wr.w[i].pImageInfo ? (void *)wr.w[i].pImageInfo->sampler : nullptr);
         if (wr.n) vkCmdPushDescriptorSetKHR(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vp->layout, 0, wr.n, wr.w);
+        if (standin) {
+            pull_unbind(e);
+            for (uint32_t &g : e.pushed_gen) g = 0;   // (the next draw pushes its own)
+        }
     }
     if (vp->push_bytes && vp->push_stages) {
         static const uint8_t zeros[256] = {};
@@ -1227,6 +1346,7 @@ void vk_execute(Vk *v, Batch &b) {
     }
     if (e.in_pass) vkCmdEndRendering(f.cb);
     carried = e.s;
+    if (v->pipes && b.standin_draws) pipelines_standin_draws(v->pipes, b.standin_draws);   // (its log line's count)
     if (f.qp) vkCmdWriteTimestamp2(f.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f.qp, 1), f.timed = 1;
     vkEndCommandBuffer(f.cb);
     f.fence = b.fence, f.staging_start = v->batch_start, f.staging_end = v->staging_head;
@@ -1283,11 +1403,12 @@ void vk_execute(Vk *v, Batch &b) {
 
 // ---- the pipeline path (pipeline.h): Vulkan graphics pipelines from a PipeDesc, on the build thread
 
-static void *pipe_build(void *self, const PipeDesc &d) {
+static void *pipe_build(void *self, const PipeDesc &d, int *cache_hit) {
     Vk *v = (Vk *)self;
     Program *p = v->progs_ref ? programs_get(v->progs_ref, d.program) : nullptr;
     VkProg *vp = p ? (VkProg *)p->be : nullptr;
     if (vp && d.variant) vp = d.variant <= 5 ? vp->topo[d.variant - 1] : nullptr;   // per input topology (geometry)
+    else if (vp && d.standin) vp = vp->pull;                                         // the stand-in's set
     if (!vp || !vp->mod[CG_STAGE_VS]) return nullptr;
     VkPipelineShaderStageCreateInfo st[3];
     uint32_t nst = 0;
@@ -1349,7 +1470,10 @@ static void *pipe_build(void *self, const PipeDesc &d) {
     VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, nd, dyn};
     VkFormat dfmt = d.depth_fmt ? vk_format_dev(v, d.depth_fmt) : VK_FORMAT_UNDEFINED;
     VkImageAspectFlags da = d.depth_fmt ? vk_aspects(d.depth_fmt) : 0;
-    VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, nullptr, 0, d.ncolor, cf,
+    // creation feedback (Vulkan 1.3): whether the driver found the pipeline in its cache
+    VkPipelineCreationFeedback fb = {}, fbs[3] = {};
+    VkPipelineCreationFeedbackCreateInfo fbi = {VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO, nullptr, &fb, nst, fbs};
+    VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, &fbi, 0, d.ncolor, cf,
                                         (da & VK_IMAGE_ASPECT_DEPTH_BIT) ? dfmt : VK_FORMAT_UNDEFINED,
                                         (da & VK_IMAGE_ASPECT_STENCIL_BIT) ? dfmt : VK_FORMAT_UNDEFINED};
     VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri, 0, nst, st,
@@ -1357,6 +1481,8 @@ static void *pipe_build(void *self, const PipeDesc &d) {
                                        &ms, &ds, &cb, &dy, vp->layout, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1};
     VkPipeline out = VK_NULL_HANDLE;
     if (vkCreateGraphicsPipelines(v->dev, v->pcache, 1, &gi, nullptr, &out)) return nullptr;
+    if (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT)
+        *cache_hit = (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) ? 1 : 0;
     return (void *)out;
 }
 static void pipe_destroy(void *self, void *p) { vkDestroyPipeline(((Vk *)self)->dev, (VkPipeline)p, nullptr); }
@@ -1374,6 +1500,11 @@ int vk_pipe_init(Vk *v) {
     pipe_log_v = v;
     PipeBackend be = {v, pipe_build, pipe_destroy, pipe_cache_save};
     v->pipes = pipelines_new(be, v->cfg->cache_dir, v->device_id, pipe_log);
+    if (v->standins) {   // (their own thread and fault table; the driver's cache object is shared, saved by the above)
+        std::string id = std::string(v->device_id) + "-standins";
+        v->standin_pipes = pipelines_new(be, v->cfg->cache_dir, id.c_str(), pipe_log, 1);
+        pipelines_set_standins(v->pipes, v->standin_pipes);
+    }
     size_t n = 0;
     const void *data = pipelines_cache_data(v->pipes, &n);
     VkPipelineCacheCreateInfo pc = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, nullptr, 0, n, data};
@@ -1385,8 +1516,11 @@ int vk_pipe_init(Vk *v) {
 }
 
 void vk_pipe_free(Vk *v) {
+    pipelines_stop(v->standin_pipes);   // (its builds end first; the real ones' Pipelines saves the shared cache)
     if (v->pipes) pipelines_free(v->pipes);
     v->pipes = nullptr;
+    if (v->standin_pipes) pipelines_free(v->standin_pipes);
+    v->standin_pipes = nullptr;
     if (v->pcache) vkDestroyPipelineCache(v->dev, v->pcache, nullptr);
     v->pcache = VK_NULL_HANDLE;
 }

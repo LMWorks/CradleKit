@@ -9,6 +9,8 @@
 // pass builder's rules off, for the A/B), CORE_ASTC=rgba8|bc3|bc7, CORE_ASTC_ALL=1, CORE_ASTC_CACHE=0,
 // CORE_CACHE_DIR=<dir>, CORE_PIPELINES=1 (pipelines where the device has shader objects, for the A/B),
 // CORE_GEOMETRY_EMULATION=1 (geometry stages through the emulation where the device has them, for the A/B),
+// CORE_STANDIN=0 (no stand-in pipelines: a draw whose pipeline is being built skips, for the A/B) or only (the real
+// pipelines never asked for: every draw with a stand-in takes it, diagnosis),
 // CORE_LOG_EVERY=<frames> (the core's counter line), CORE_DUMP_FRAME=<n> and CORE_DUMP_DIR=<dir> (the passes of frame
 // n as images, cradlegfx/core.h).
 // The CPU-visible side effects of a batch (gfx_fx.c): the guest-memory copies of its uniform updates, buffer copies
@@ -82,6 +84,9 @@ static CgCore *core_get(void) {
         cc.pipelines = cfg_get("CORE_PIPELINES") && !strcmp(cfg_get("CORE_PIPELINES"), "1");
         cc.geometry_emulation = cfg_get("CORE_GEOMETRY_EMULATION") && !strcmp(cfg_get("CORE_GEOMETRY_EMULATION"), "1");
         cc.cache_dir = cfg_get("CORE_CACHE_DIR") ? cfg_get("CORE_CACHE_DIR") : "cache";
+        const char *standin = cfg_get("CORE_STANDIN");
+        cc.no_standins = standin && !strcmp(standin, "0");
+        cc.standin_only = standin && !strcmp(standin, "only");
         cc.log_every = every ? atoi(every) : 0;
         const char *df = cfg_get("CORE_DUMP_FRAME");
         cc.dump_frame = df ? strtoull(df, NULL, 0) : 0;

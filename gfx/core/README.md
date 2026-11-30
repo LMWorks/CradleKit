@@ -16,7 +16,7 @@ data in `CgCoreConfig`. A core can be destroyed and made again in the same proce
 | `blocklinear.cpp` | The Tegra block-linear layout (levels, GOB order, swizzle both ways, CPU texel access), the byte-range set, the bindless table |
 | `format.cpp` | What the core needs of an NVN format (block size, bytes, kind) |
 | `program.cpp`, `program.h` | Programs: stage copies, background translation through `gfx/shader`, the back end's build, the pipeline key |
-| `pipeline.cpp`, `pipeline.h` | Pipelines for devices without fully dynamic state: the key, the build thread, the disk cache, the fault table (backend-neutral) |
+| `pipeline.cpp`, `pipeline.h` | Pipelines for devices without fully dynamic state: the key, the build thread, the disk cache, the fault table, the stand-ins' key (backend-neutral) |
 | `geometry.cpp` | The geometry emulation's backend-neutral half: input topologies, a draw's input primitives, the buffers' sizes |
 | `core_int.h` | The internal interface, and the back-end boundary (`Backend`, one call per batch) |
 | `vk/` | The Vulkan back end: `vk_dev.cpp` (loader, instance, device, swapchain, present), `vk_mem.cpp` (pool copies, staging ring), `vk_img.cpp` (images, views, samplers, readback, write-back), `vk_prog.cpp` (shader objects), `vk_exec.cpp` (the schedule into a command buffer), `vk_format.cpp`, `vk_core.cpp` (its `Backend`) |
@@ -155,10 +155,11 @@ plan 2.5 and 2.9), and so does any device with `CgCoreConfig.pipelines` (hos `CO
   left at the start names a build that took the process down, which goes into `pipeline-faults-<device>.txt` and is
   never built again on that driver (the draws skip).
 - The log line `core: pipelines (...)` counts the built, failed, faulted and waited-for ones and the build times.
-- Not done: the stand-in pipeline per shader pair that would draw without a vertex layout while the real one builds
-  (it needs a vertex-pulling variant of the vertex stage from the translator); until then those draws skip.
+- Stand-ins (below) draw while a pipeline builds when the device keeps the vertex layout in the key.
 - `gfx/tests/t_core_pipe.cpp` checks the policy without a GPU: normalisation, the asynchronous and synchronous
-  builds, the cache blob, the fault table.
+  builds, the cache blob, the fault table, the stand-ins' key and their Pipelines.
+- The log line also says how many pipelines the driver found in its cache and how many it compiled (Vulkan 1.3's
+  creation feedback; MoltenVK and lavapipe keep nothing in theirs).
 
 Raging Loop's route (7200 frames: title, new game, tutorial, prologue; 2026-11-30), asynchronous builds, the 17
 pictures against nxnative's reference frames within 40 frames each (mean absolute difference at 480x270, 0.01-4.7 of
@@ -175,7 +176,57 @@ Raging Loop draws with seven pipelines, all in its first frames, so the path cos
 frames are the same in every run (the title's load at frame ~1300 up to 139 ms, and the scene changes). The Mac was
 shared with other builds: its times are not a measurement of the Mac. On the Mac the route runs at the 60 fps limit
 (presents 16.7 ms apart on average). The skipped draws are the first frame's, before their pipelines or programs are
-ready (the stand-in pipelines would draw them).
+ready. Stand-ins do not change that (measured below: each of those draws is the first of its program and state, so its
+stand-in is as new as its pipeline).
+
+### Stand-in pipelines
+
+On the pipeline path of a device that keeps the vertex layout in the key (no `VK_EXT_vertex_input_dynamic_state`:
+KosmicKrisp, MoltenVK), a draw whose pipeline is still being built draws with a stand-in instead of skipping: a pipeline
+made for its program and key without the vertex layout (`pipe_standin`), whose vertex stage is the translator's
+vertex-pulling form (`CgShaderStageInfo.vertex_pulling`; gfx/shader/README.md, "Vertex pulling"). One stand-in serves
+every vertex layout of a program and state.
+
+- Programs (`program.cpp`): with stand-ins on, a vertex stage that reads attributes is translated a second time,
+  pulling (`Program::vs_pull`); the back end makes a second stage set from it (`VkProg::pull`: the pulling stage with
+  the pixel stage, or with the geometry emulation the pulling storing stage alone). A set past the device's push
+  descriptors or storage buffers a stage, or a refused translation, leaves the program without one
+  (`Program::standin_why`); a native geometry stage has none (its draws skip as before).
+- The draw (`vk_exec.cpp`): the real pipeline when it is ready; else its stand-in when that is (a Pipelines of its own,
+  `Vk::standin_pipes`, with its own build thread and fault table, the driver's cache object shared, saved with the
+  real ones'); else it skips. A stand-in draw binds no vertex buffers: each pulled attribute's stream goes to bank
+  254's A<sub>k</sub> as a storage buffer, bound from the storage alignment below its start (the rest in the layout
+  block's word 1), at most `maxStorageBufferRange` and never past its pool; the layout block (format word, offset,
+  stride, divisor, bound bytes) is written per draw into the staging ring; descriptors are pushed every stand-in draw.
+  The geometry emulation's storing draw takes the stand-in the same way.
+- Device needs: the pipeline path, `shaderDrawParameters` (the per-instance element reads `gl_BaseInstance`) and
+  `vertexPipelineStoresAndAtomics`: reading a storage buffer in the vertex stage needs no feature only when it is
+  decorated NonWritable, and the translation does not decorate the pulled streams (checked with `CG_VK_DUMP_SPV`).
+  Without them, no stand-ins.
+- Switches: `CgCoreConfig.no_standins` (hos `CORE_STANDIN=0`), `standin_only` (`CORE_STANDIN=only`: the real
+  pipelines never asked for, every draw with a stand-in takes it, built on the drawing thread: the check that pulled
+  draws are right).
+- Counters: the frame line's "drawn by a stand-in", the `core: pipelines (...)` line's stand-ins built (compiled,
+  failed) and draws drawn by one.
+- Tests: `t_core_vk` draws two vertex layouts (an interleaved stream bound 4 bytes past an aligned address, RGB32F
+  with its default w and RGBA8 unorm; an indexed draw with a base vertex and a per-instance colour from base instance
+  1) through the real pipelines and through stand-ins only: the same picture, every texel, on KosmicKrisp, MoltenVK and
+  lavapipe (with `pipelines`); and the geometry emulation's storing draws through stand-ins, the same picture as
+  without. `t_core_pipe`: the key, one stand-in for two layouts, no cache file of their own, their counts.
+
+Measured on Raging Loop's route on the M4 (KosmicKrisp, 7200 frames, 2026-11-30; pictures against nxnative's
+within 0.01-4.75 of 255 in every run):
+
+| run | first frame: draws skipped of 11 | pipelines built (compiled) | stand-ins built (compiled) | draws by a stand-in |
+|---|---|---|---|---|
+| cold cache, stand-ins off (`CORE_STANDIN=0`) | 10 | 7 (7) | - | - |
+| cold cache, stand-ins on | 9 | 7 (7) | 7 (7) | 0 |
+| warm cache, stand-ins on | 7 | 7 (0) | 7 (7) | 0 |
+| `CORE_STANDIN=only` | 0 | - | 7 | every draw (median GPU 0.94 ms a frame against 0.85) |
+
+Raging Loop draws each program with one vertex layout, so every stand-in is as new as its pipeline and none drew in
+play; `CORE_STANDIN=only` shows the pulled draws right across the route.
+
 
 ## Geometry stages without geometry stages (the emulation)
 
@@ -307,5 +358,5 @@ extents (before index bounds) cost more than the splits they removed: 4.4 ms of 
 Compute hoisting and dispatches, feedback snapshots, write-back on `MemoryPoolInvalidateMappedRange`, the
 shadow and import memory modes, ASTC kept compressed (BC re-encode), depth and stencil uploads, storage buffers and images, texture
 arrays, quads and line loops, the fixed-function alpha test, finer barriers and layouts, parallel replay, the
-submission scheduler, the stand-in pipelines, the Metal back end. A hoisted (not versioned) index write keeps no copy
+submission scheduler, the Metal back end; stand-ins for a native geometry stage. A hoisted (not versioned) index write keeps no copy
 of its bytes, so the first sprite of a pass reads its whole vertex binding.

@@ -2,10 +2,14 @@
 // Pipelines for back ends whose device cannot take every state dynamically (pipeline.cpp; plan 2.5 and 2.9): Vulkan
 // without VK_EXT_shader_object (KosmicKrisp, MoltenVK), Metal later. The key is the program and only the state the
 // device cannot make dynamic (PipeStatic), normalised so equivalent pipelines hash the same. Pipelines are built on a
-// background thread and never on the drawing thread in play (a draw whose pipeline is not ready is skipped and
-// counted); sync (replays, shots) builds on the drawing thread. The back end's binary cache is kept on disk per device
-// and driver, and a pipeline whose build brought the process down is written to a per-driver fault table and never
-// built again (Grapnel's way).
+// background thread and never on the drawing thread in play (a draw whose pipeline is not ready draws with its
+// stand-in when it has one, else is skipped and counted); sync (replays, shots) builds on the drawing thread. The back
+// end's binary cache is kept on disk per device and driver, and a pipeline whose build brought the process down is
+// written to a per-driver fault table and never built again (Grapnel's way).
+//
+// Stand-ins (gfx/core/README.md, "Stand-in pipelines"): on a device that keeps the vertex layout in the key, a second
+// Pipelines of its own thread builds, per program and key without the vertex layout, a pipeline whose vertex stage
+// pulls its attributes from storage buffers; a draw uses it only while its real pipeline is not ready.
 #pragma once
 #include "core_int.h"
 
@@ -37,18 +41,32 @@ struct PipeDesc {             // all zero but what the key holds (pipe_normalize
     uint8_t a2c, depth_clamp;
     uint8_t variant;          // which of the program's stage sets: 0 its own, 1 + t the geometry emulation's draw for input
                               // topology t (CG_SHADER_POINTS...)
-    uint8_t pad_;
+    uint8_t standin;          // 1: the stand-in for this key (vertex layout cleared, the vertex stage pulling)
 };
+
+// A draw's pipeline state before any device's normalisation (the back end makes the real and the stand-in keys from
+// it): PipeDesc with program, topo_class and variant 0, normalised with every state static
+// (pipe_normalize(&d, PS_ALL_STATIC, the vertex stage's inputs): only dead state cleared), and the primitive the back
+// end derives the topology class and stage set from
+struct DrawKey {
+    PipeDesc d;
+    uint8_t prim;            // NVNdrawPrimitive
+    uint8_t store_restart;   // the geometry emulation's storing draw has primitive restart (indexed, restart on)
+};
+enum { PS_ALL_STATIC = PS_VERTEX | PS_BLEND | PS_WRITE_MASK | PS_POLYGON | PS_SAMPLES | PS_A2C | PS_DEPTH_CLAMP };
 
 // Zeroes what the device sets dynamically (static: PS_* of the device) and what cannot matter (attachments the pass
 // lacks, equations of disabled blends, attributes the program does not read)
 void pipe_normalize(PipeDesc *d, uint32_t statics, uint32_t vs_inputs);
+// The stand-in's key of a key: the vertex layout cleared, marked as the stand-in (one for every vertex layout)
+void pipe_standin(PipeDesc *d);
 uint64_t pipe_hash(const PipeDesc &d);
 
 struct PipeBackend {
     void *self;
-    // makes the pipeline (on the build thread, or the drawing thread with sync); NULL: it failed
-    void *(*build)(void *self, const PipeDesc &d);
+    // makes the pipeline (on the build thread, or the drawing thread with sync); NULL: it failed. *cache_hit: 1 the
+    // driver found it in its cache (creation feedback), 0 it compiled it, -1 the driver does not say
+    void *(*build)(void *self, const PipeDesc &d, int *cache_hit);
     void (*destroy)(void *self, void *pipeline);
     // the back end's binary cache as bytes (saved at exit), and loaded from them at the start
     size_t (*cache_save)(void *self, void *out, size_t max);
@@ -56,9 +74,15 @@ struct PipeBackend {
 
 struct Pipelines;
 // cache_dir: where the binary cache and the fault table live (NULL: nowhere); device_id: the device and driver, part
-// of their file names
-Pipelines *pipelines_new(const PipeBackend &be, const char *cache_dir, const char *device_id, void (*log)(const char *));
-void pipelines_free(Pipelines *ps);   // after the device is idle: destroys every pipeline, saves the cache
+// of their file names. no_blob: this one neither reads nor writes the binary cache file (the stand-ins' Pipelines:
+// they share the driver's cache object with the real ones, whose Pipelines saves it)
+Pipelines *pipelines_new(const PipeBackend &be, const char *cache_dir, const char *device_id, void (*log)(const char *),
+                         int no_blob = 0);
+void pipelines_stop(Pipelines *ps);   // the build thread ends (a queued build is not made); idempotent
+void pipelines_free(Pipelines *ps);   // after the device is idle: stops, destroys every pipeline, saves the cache
+// The stand-ins' Pipelines: its counters go into this one's log line (set once, before the first build)
+void pipelines_set_standins(Pipelines *ps, Pipelines *standins);
+void pipelines_standin_draws(Pipelines *ps, uint64_t n);   // draws a stand-in drew (counted in the log line)
 // The pipeline for d (normalised), or NULL: then it is being built (or failed, or in the fault table) and the draw is
 // skipped. sync: built here and now when it is missing.
 void *pipelines_get(Pipelines *ps, const PipeDesc &d, int sync);
@@ -70,6 +94,9 @@ struct PipeStats {
     uint64_t built, failed, faulted, waits, hits;   // made; failed; refused by the fault table; draws that waited; found
     uint64_t build_ns, build_max_ns;                // time building them, the longest
     uint64_t sync_builds;                           // built on the drawing thread (sync)
+    uint64_t cache_hits, cache_misses;              // of those built: found in the driver's cache, compiled (creation
+                                                    // feedback; neither: the driver does not say)
+    uint64_t standin_draws;                         // draws a stand-in drew (pipelines_standin_draws)
 };
 PipeStats pipelines_stats(Pipelines *ps);
 

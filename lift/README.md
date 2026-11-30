@@ -167,10 +167,19 @@ the default under `abi = "pinned"`. Builds (whole game, `--jobs 3` lift; M4 Mac 
 | Compile, Mac (Homebrew clang 23) | 128 s, `__text` 120.3 MiB | 130 s, 123.1 MiB |
 | Compile, Windows (llvm-mingw 20261020) | 938.7 s, `.text` 158.2 MiB | 939.7 s, 156.3 MiB |
 
-Frame time: on the Mac the game runs at its 30 fps whatever the build (three 120 s runs of the new-game opening each:
-frame interval after warm-up 26.8/27.5/27.1 ms against 26.9/27.6/26.7 ms pinned, the render thread waiting for pacing
-77-79% in both), so it shows no difference; the Windows runs did not complete (rea-msi's GPU had reset before them,
-nvlddmkm 153, and both builds stalled at start-up alike). Raging Loop (Mac, its 17-shot route): both modes match the
+Frame time on Windows (rea-msi, i9-13900H, RTX 4060; DKB built with its own CradleKit 6b1682b and llvm-mingw 20261020;
+headless, the new-game opening script, 180 game seconds a run, modes alternating; "fps" is the mean of the game's fps
+lines). With the default 60 fps limit the scene sits under it with the render thread waiting for pacing half the time
+(c 51.4, 53.4, 52.9 against pinned 54.0, 52.9, 53.2), so the runs that decide are without the limit
+(`DKB_REALTIME=1 DKB_FPS_LIMIT=unlimited`, below its 120 fps hold): `c` 88.2, 87.0, 86.1 (mean 87.1) against pinned
+(c, 3) 87.9, 87.7, 86.4 (87.3); frame interval after warm-up 15.8, 16.2, 17.8 ms against 15.8, 16.1, 16.8 ms. Then
+`barriers`: `seq_cst` 86.2, 87.5, 87.8 (87.2) against `typed` 87.1, 87.2, 86.4 (86.9). Both differences are within
+the run-to-run spread (about 1 fps). Startup through the scheduled-task desktop session stalled in the shader prewarm
+on this machine (0 of 33,904 shaders in minutes, no translator started), while the same build from SSH, headless,
+prewarmed in 2 s, hence headless runs.
+
+On the Mac the game runs at its 30 fps whatever the build (three 120 s runs of the new-game opening each: frame interval
+after warm-up 26.8/27.5/27.1 ms against 26.9/27.6/26.7 ms pinned, the render thread waiting for pacing 77-79% in both). Raging Loop (Mac, its 17-shot route): both modes match the
 reference within 0.01-4.75/255 (one pinned run of five reached 5.66 at shot 3700, a timing variation that its other four
 and the C runs did not show).
 

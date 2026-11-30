@@ -546,20 +546,29 @@ static void commit_main(void *arg) {
     return;
 }
 
+static PlatMutex commit_lock = PLAT_MUTEX_INIT;
+
 static uint32_t save_commit(void) {
+    plat_mutex_lock(&commit_lock);
     save_wait_commit();   // the previous Commit
     static int quiet;
     if (!plat_cas32(&save_dirty, 0, 0)) {
         if (!quiet++) rt_log("fs commit save: nothing changed (logged once)");
+        plat_mutex_unlock(&commit_lock);
         return 0;
     }
     plat_inc32(&save_writers);   // fs_save_busy until the thread is done
-    plat_xchg32(&commit_pending, 1);
+    plat_mutex_lock(&pend_lock);
+    commit_pending = 1;
+    plat_mutex_unlock(&pend_lock);
     if (plat_thread_spawn(commit_main, NULL, "save commit", 0)) {
+        plat_mutex_unlock(&commit_lock);
         return 0;
     }
     rt_log("fs: cannot start the save commit thread; committing on the game thread");
-    return commit_run();
+    uint32_t r = commit_run();
+    plat_mutex_unlock(&commit_lock);
+    return r;
 }
 
 // ---- storage roots

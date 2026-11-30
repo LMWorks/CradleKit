@@ -929,12 +929,19 @@ static int win_readable(uint64_t a, uint64_t n) {
 }
 
 static int other_readable(uint64_t a, uint64_t n) {
-    for (uint64_t p = a & ~(PG - 1); p < a + n; p += PG) {
+    if (n > UINT64_MAX - a) return 0;
+    uint64_t end = a + n;
+    for (uint64_t p = a & ~(PG - 1); p < end; p += PG) {
         void *s, *e;
         uint32_t prot = 0;
         if (sceKernelQueryMemoryProtection((void *)(uintptr_t)p, &s, &e, &prot) || !(prot & PS5_KERNEL_PROT_CPU_READ))
             return 0;
-        if ((uint64_t)(uintptr_t)e > p + PG) p = ((uint64_t)(uintptr_t)e & ~(PG - 1)) - PG;
+        if ((uint64_t)(uintptr_t)e > p + PG) {
+            uint64_t next = (uint64_t)(uintptr_t)e & ~(PG - 1);
+            if (next >= end) break;
+            p = next - PG;
+        }
+        if (p > UINT64_MAX - PG) break;
     }
     return 1;
 }

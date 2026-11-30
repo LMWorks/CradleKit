@@ -2558,6 +2558,7 @@ static void thr_free(RtThread *t) {   // holding G; t has exited and its handle 
     mem_kernel_free(t->tls, TLS_SIZE);
     plat_aligned_free(t->cpu);
     free(t);
+    hostfn_clear_cpu(t->cpu);
 }
 
 // The end of every guest thread, on its own host context after the unwind: give the core up, signal the thread

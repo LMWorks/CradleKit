@@ -369,6 +369,14 @@ static PlatMutex jmp_lock = PLAT_MUTEX_INIT;
 
 static int *host_depth(Cpu *c) { return kern_host_track && c->thread ? kern_host_depth(c->thread) : NULL; }
 
+void hostfn_clear_cpu(Cpu *c) {
+    if (!c) return;
+    plat_mutex_lock(&jmp_lock);
+    for (int i = 0; i < JMP_SLOTS; i++)
+        if (jmps[i].c == c) jmps[i].c = NULL;
+    plat_mutex_unlock(&jmp_lock);
+}
+
 void rt_setjmp_arm(Cpu *c, void *jb) {
     uint64_t sp = c->sp, lr = c->x[30];
     int *d = host_depth(c);

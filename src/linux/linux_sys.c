@@ -185,7 +185,10 @@ int plat_setenv(const char *name, const char *value) {
 
 uint32_t plat_process_id(void) { return (uint32_t)getpid(); }
 
-int plat_process_alive(uint32_t pid) { return kill((pid_t)pid, 0) == 0 || errno == EPERM; }
+int plat_process_alive(uint32_t pid) {
+    if (!pid || pid > (uint32_t)INT32_MAX) return 0;
+    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
+}
 
 uint64_t plat_process_cpu_ns(void) {
     struct timespec t;

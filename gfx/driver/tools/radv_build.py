@@ -48,16 +48,16 @@ LLVM = Path(os.environ.get('LLVM_BIN', '/opt/homebrew/opt/llvm@21/bin'))
 # ---- the recipe (gfx/driver/README.md "Driver source recipe")
 UPSTREAM = 'https://github.com/mihawk-99/PS5_Mesa.git'
 BASE_REV = '0f86253f674c425052948eb3cb116c81e646a734'   # PS5_Mesa main, 2026-11-10
-# The tree the five console patches give on BASE_REV (2026-11-30). Four experiments and fixes nothing used left the
-# recipe then (README "Driver source recipe"); none changes a compiled shader, so the build id stayed.
-TREE = '72aff1288b5589954d96760650515893c3b86cf4'
-HOST_TREE = '4682fbdcc26a7b406e8405940b807ddc4bf447f4'   # the console tree plus mesa-patches/host
-PATCH_COUNT = 5
+# The tree the eleven console patches give on BASE_REV (2026-11-30): 0001-0005 plus the six GPU-hang fixes 0006-0011
+# (README "Driver source recipe"). None of 0006-0011 changes a compiled shader or compiler_info, so the build id stays.
+TREE = 'a6ab4933c2e5f0d2fd40a87b0535ffbdd32bdcb4'
+HOST_TREE = '696365bf4a1b6680c31bee8f7fb59b5cd3276013'   # the console tree plus mesa-patches/host
+PATCH_COUNT = 11
 HOST_PATCH_COUNT = 6
 BUILD_ID = 'b6df0e3830fbc17704a845c47cfeda643d2e75e0'   # the shader cache key; the host model builds use the same
 # The prebuilt archive `fetch` takes: the previous recipe's (2026-11-28, ten patches, tree ARCHIVE_TREE), the one DKB
-# and Orbitals ran on the console. The five patches that left are inert under the preset, so it stands in for TREE
-# until an archive built from TREE has run on the console.
+# and Orbitals ran on the console. It does NOT yet contain 0006-0011; run `radv_build.py build` to produce an archive
+# with the GPU-hang fixes until one built from TREE has been verified on the console.
 ARCHIVE_SHA256 = 'e9b44771be7812664e1680c49ab765c7b9de08c80eb3055bfe1e052daa15fb8c'   # radv-local/grapnel's
 ARCHIVE_TREE = 'd2390ae5c304fade630184bfdeceaae4f589786f'
 ARCHIVE_DEFAULT = NX / 'ps5' / 'radv-local' / 'grapnel' / 'libvulkan_radeon.ps5.a'

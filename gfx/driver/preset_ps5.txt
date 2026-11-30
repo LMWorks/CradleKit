@@ -61,7 +61,7 @@ needs = patch 0005
 dkb = off (tools/ps5/env.txt:10)
 orbitals = off (tools/build/ps5/env.txt:12)
 grapnel = off (ps5/hookshot_env.default.txt:57)
-what = No late parameter-cache allocation for NGG and vertex waves. gfx10 = GFX10's limits (the CU masks it asks for go out 0, which the hardware ignores: the PS5 winsys never sets spi_cu_en).
+what = No late parameter-cache allocation for NGG and vertex waves. gfx10 = GFX10's limits (patch 0009 now sets info->spi_cu_en = ~0u so the CU masks go out instead of 0, though off remains the preset default until gfx10 is verified on the console).
 evidence = Grapnel: in the hang-free combination. The gfx10 variant has not been run hang-free by any project.
 
 # ======================================================================== driver: cache and storage
@@ -120,8 +120,16 @@ evidence = An experiment of Grapnel's lot 57; never part of a hang-free combinat
 layer = driver
 class = diag
 value = -
-needs = patch 0004
-what = Each AGC submission ends with PS_PARTIAL_FLUSH and CS_PARTIAL_FLUSH before its completion. An experiment.
+needs = patches 0004, 0011
+what = Each AGC submission ends with PS_PARTIAL_FLUSH and CS_PARTIAL_FLUSH before its completion (patch 0011 already emits CS_PARTIAL_FLUSH at every AGC submission boundary by default; set RADV_PS5_SUBMIT_CS_FLUSH=0 to disable). An experiment.
+
+[RADV_PS5_SUBMIT_CS_FLUSH]
+layer = driver
+class = diag
+value = -
+needs = patch 0011
+what = Unset or 1: each AGC submission waits for its compute waves (CS_PARTIAL_FLUSH) before its completion and the next submission, which starts from reset GPU state; 0 turns it off. RADV_PS5_SUBMIT_IDLE=1 covers it.
+evidence = Not run on the console yet. With RADV_PS5_SYNC_CS=1 (the preset) every dispatch already waits, so it adds one wait a submission.
 
 [RADV_PS5_NGGC]
 layer = driver

@@ -1,0 +1,59 @@
+Subject: [PATCH 10/11] radv/ps5: use TIME_UTC (CLOCK_REALTIME) for
+ cnd_timedwait deadlines
+
+radv_ps5_sync_wait_many() passed os_time_get_nano() (CLOCK_MONOTONIC) directly
+to cnd_timedwait(), which uses TIME_UTC (CLOCK_REALTIME, pthread_cond_timedwait
+default). Because the monotonic clock is far behind Unix epoch time, every
+cnd_timedwait() returned ETIMEDOUT immediately, turning sync waits into a tight
+spin loop under queue->sync_lock that can starve lower-priority / SCHED_FIFO
+threads on the console.
+
+Compute the relative wait (capped at 1 ms) from os_time_get_nano() and add it
+to timespec_get(&until, TIME_UTC), which maps to CLOCK_REALTIME on POSIX/PS5
+and GetSystemTimeAsFileTime on Windows/MinGW.
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_sync.c | 23 ++++++++++++++++++-----
+ 1 file changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+index a01b3bc..d7f4856 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+@@ -6,6 +6,7 @@
+ 
+ #include "radv_ps5_winsys.h"
+ 
++#include "c11/time.h"
+ #include "util/os_time.h"
+ #include "vk_sync.h"
+ 
+@@ -157,12 +158,24 @@ radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const str
+          continue;
+       }
+       /* A signal still has to be submitted: sleep until one is, or a
+-       * millisecond passes so running work is polled too. */
++       * millisecond passes so running work is polled too. cnd_timedwait takes
++       * a TIME_UTC (CLOCK_REALTIME) deadline, whereas os_time_get_nano() is
++       * monotonic: add the relative wait to the realtime clock instead of
++       * passing the monotonic timestamp directly. */
+       struct timespec until;
+-      const uint64_t wake = MIN2(abs_timeout_ns, now + 1000000);
+-      until.tv_sec = wake / 1000000000;
+-      until.tv_nsec = wake % 1000000000;
+-      cnd_timedwait(&queue->sync_cond, &queue->sync_lock, &until);
++      const uint64_t wait_ns = MIN2(abs_timeout_ns - now, UINT64_C(1000000));
++      if (timespec_get(&until, TIME_UTC) == TIME_UTC) {
++         until.tv_nsec += (long)wait_ns;
++         if (until.tv_nsec >= 1000000000L) {
++            until.tv_sec += 1;
++            until.tv_nsec -= 1000000000L;
++         }
++         cnd_timedwait(&queue->sync_cond, &queue->sync_lock, &until);
++      } else {
++         mtx_unlock(&queue->sync_lock);
++         radv_ps5_sleep_us(100);
++         mtx_lock(&queue->sync_lock);
++      }
+    }
+ }
+ 

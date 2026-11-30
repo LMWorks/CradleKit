@@ -1,0 +1,64 @@
+Subject: [PATCH 08/11] radv/ps5: clamp tessellation factor and off-chip ring
+ params to AGC steps
+
+AGC sets the tessellation factor ring only to 32 KiB steps up to 256 KiB - 8
+bytes, at a 256-byte boundary, and sets the off-chip tessellation ring only to
+4, 8, 12 or 16 MiB (granularity 0, buffering 127/255/383/511). RADV sizes the
+factor ring from the CU count (108 KiB) and
+the off-chip ring to 144 workgroups (buffering 143, 4.5 MiB) and passed both
+through unchanged. Clamp both down to the largest AGC step inside RADV's
+buffers (96 KiB and 127/4 MiB here) and log misaligned or undersized factor
+rings. The hardware wraps within the clamped sizes, so nothing is written past
+RADV's buffers.
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 28 +++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index 0ba2a72..b5b1d6b 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -889,15 +889,43 @@ radv_ps5_submit_times(uint64_t times[3])
+       times[i] = p_atomic_xchg(&radv_ps5_submit_ns[i], 0);
+ }
+ 
++/* The sizes AGC sets the tessellation factor ring to are 32 KiB steps up to
++ * 256 KiB - 8, at a 256-byte boundary. RADV sizes its ring
++ * from the CU count (108 KiB for this GPU's description), so the ring AGC is
++ * given is the largest such size inside it: the factors wrap at the size set,
++ * and the rest of the buffer stays unused. */
++#define RADV_PS5_TF_RING_STEP (UINT32_C(32) << 10)
++#define RADV_PS5_TF_RING_MAX  ((UINT32_C(256) << 10) - 8)
++
+ int
+ radv_ps5_set_tess_factor_ring(uint64_t va, uint32_t size)
+ {
++   if (size >= RADV_PS5_TF_RING_MAX)
++      size = RADV_PS5_TF_RING_MAX;
++   else if (size >= RADV_PS5_TF_RING_STEP)
++      size = size / RADV_PS5_TF_RING_STEP * RADV_PS5_TF_RING_STEP;
++   else
++      fprintf(stderr, "radv/ps5: the tessellation factor ring size %u is below AGC's 32 KiB minimum\n", size);
++   if (va % 256)
++      fprintf(stderr, "radv/ps5: the tessellation factor ring at 0x%" PRIx64 " is not 256-byte aligned\n", va);
+    return sceAgcDriverSetTFRing((uintptr_t)va, size);
+ }
+ 
++/* AGC sets VGT_HS_OFFCHIP_PARAM only to granularity 0 (8K dwords = 32 KiB per
++ * threadgroup) and buffering in {127, 255, 383, 511} (4, 8, 12, 16 MiB
++ * total). RADV allocates (buffering + 1) workgroups (144 -> 143
++ * here, 4.5 MiB), so clamp buffering down to the largest AGC step inside it
++ * (127 -> 4 MiB) so hardware stays within the buffer and gets a legal step. */
++#define RADV_PS5_HS_OFFCHIP_STEP 128u
++#define RADV_PS5_HS_OFFCHIP_MAX  511u
++
+ int
+ radv_ps5_set_hs_offchip_param(uint32_t granularity, uint32_t buffering)
+ {
++   if (granularity == 0 && buffering + 1 >= RADV_PS5_HS_OFFCHIP_STEP) {
++      const uint32_t groups = (buffering + 1) / RADV_PS5_HS_OFFCHIP_STEP * RADV_PS5_HS_OFFCHIP_STEP;
++      buffering = MIN2(groups - 1, RADV_PS5_HS_OFFCHIP_MAX);
++   }
+    return sceAgcDriverSetHsOffchipParam(granularity, buffering);
+ }
+ 

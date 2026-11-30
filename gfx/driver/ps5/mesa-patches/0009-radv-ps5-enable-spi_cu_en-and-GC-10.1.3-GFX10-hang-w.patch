@@ -1,0 +1,67 @@
+Subject: [PATCH 09/11] radv/ps5: enable spi_cu_en and GC 10.1.3 GFX10 hang
+ workarounds
+
+radv_ps5_fill_info() zeroed radeon_info and never initialized info->spi_cu_en
+(which ac_query_gpu_info sets to ~0 in set_custom_cu_en_mask()). Every CU_EN
+mask passed through ac_apply_cu_en -- SPI_SHADER_PGM_RSRC3_* for graphics and
+COMPUTE_STATIC_THREAD_MGMT_SE* for compute -- was therefore emitted as 0,
+defeating late-alloc CU reservation for pixel shaders and leaving compute CU
+masks zeroed.
+
+Also inherit two GFX10 (GC 10.1.3) hardware-hang workarounds from the
+CHIP_GFX1013 model in radv_ps5_take_gc_10_1_3_traits():
+- has_zero_index_buffer_bug: binds a 4 KiB zero BO for empty index buffers so
+  GFX10 VGT does not hang on 0-sized index buffers.
+- has_two_planes_iterate256_bug: sets DECOMPRESS_ON_Z_PLANES = 2 for 4x MSAA
+  depth/stencil surfaces to avoid a GFX10 DB hang.
+
+None of these fields enter compiler_info or radv_device_init_cache_key, so
+compiled shader binaries and disk cache keys are unchanged.
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index ba3e181..a5338f0 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -222,6 +222,11 @@ radv_ps5_fill_info(struct radeon_info *info, bool compiler_compat_mode, uint32_t
+    ac_identify_chip(info, &dev);
+    ac_fill_memory_info(info, &dev, &memory);
+    ac_fill_hw_info(info, &dev);
++   /* ac_query_gpu_info initializes spi_cu_en to ~0 in set_custom_cu_en_mask,
++    * which this winsys does not call. Leaving it 0 zeroes every CU_EN field
++    * passed through ac_apply_cu_en (SPI_SHADER_PGM_RSRC3_* and
++    * COMPUTE_STATIC_THREAD_MGMT_SE*), defeating late-alloc PS CU reservation. */
++   info->spi_cu_en = ~0u;
+    ac_fill_tiling_info(info, &gpu_info);
+    ac_fill_feature_info(info, &dev);
+    ac_fill_bug_info(info);
+@@ -271,6 +276,10 @@ radv_ps5_fill_info(struct radeon_info *info, bool compiler_compat_mode, uint32_t
+  *   mips was laid out in three 64 KiB blocks, its 128x128 level in the mip tail,
+  *   while the depth block wrote level 0 into a fourth
+  *   (dEQP-VK.glsl.texture_functions.texture.sampler2dshadow_*).
++ * - GFX10 hardware-hang workarounds: has_zero_index_buffer_bug (points empty
++ *   index buffers at a 4 KiB zero BO to prevent a GFX10 VGT hang) and
++ *   has_two_planes_iterate256_bug (sets DECOMPRESS_ON_Z_PLANES = 2 for 4x MSAA
++ *   depth/stencil to prevent a GFX10 DB hang). Neither affects shader codegen.
+  *
+  * GFX1013's model differs from GFX10.3 in more than these; the rest is not
+  * taken until measured here (the audit lists them). */
+@@ -290,12 +299,15 @@ radv_ps5_take_gc_10_1_3_traits(struct radeon_info *info, bool compiler_compat_mo
+    info->has_rgb9e5_color_target = model.has_rgb9e5_color_target;
+    info->has_htile_tc_z_clear_bug_without_stencil = model.has_htile_tc_z_clear_bug_without_stencil;
+    info->has_htile_tc_z_clear_bug_with_stencil = model.has_htile_tc_z_clear_bug_with_stencil;
++   info->has_zero_index_buffer_bug = model.has_zero_index_buffer_bug;
++   info->has_two_planes_iterate256_bug = model.has_two_planes_iterate256_bug;
+    info->chip_external_rev = model.chip_external_rev;
+ 
+    assert(!info->compiler_info.has_accelerated_dot_product && !info->compiler_info.has_cs_wave_id &&
+           !info->compiler_info.has_ngg_per_prim_params && !info->has_ps_strict_vertex_order && !info->has_vrs &&
+           !info->rbplus_allowed && !info->has_rgb9e5_color_target && info->has_htile_tc_z_clear_bug_without_stencil &&
+-          info->has_htile_tc_z_clear_bug_with_stencil && info->chip_external_rev == RADV_PS5_GFX1013_REV);
++          info->has_htile_tc_z_clear_bug_with_stencil && info->has_zero_index_buffer_bug &&
++          info->has_two_planes_iterate256_bug && info->chip_external_rev == RADV_PS5_GFX1013_REV);
+ }
+ 
+ static void

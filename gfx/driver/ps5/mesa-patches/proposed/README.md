@@ -1,22 +1,22 @@
-# Proposed driver patches (not in the recipe yet)
+# Proposed driver patches
 
-Changes to the PS5 RADV port that follow from checking how it uses the firmware's GPU driver, suspend points and
-video output. None of them has been built or run on a console, so `tools/radv_build.py` does not apply them (the recipe
-is 0001-0010). Each moves into the recipe, renumbered, only after the console checks below pass; the driver's build id
-then changes and the Mac-warmed shader caches must be made again.
+All three previously proposed patches (`0011`–`0013`) were promoted into the active console recipe on 2026-11-30 alongside three additional GPU-hang fixes (`0009`–`0011` in `../`):
 
-| Patch | What | Why |
+| Former | Now in `../` | Summary |
 |---|---|---|
-| 0011 | The queue's completion marker and the GPU clock value are written past the GL2 cache | A value the CPU polls must not stay in the GL2; today waits finish only because the next suspend point writes the cache back, and a clock read can spin up to a second under the submit lock |
-| 0012 | Suspend points are made under the same lock as submissions, wait for the previous one to finish, and one is made every 50 ms when nothing is submitted | The system expects the title to reach a suspend point regularly (the kernel log before a power-off read "suspendPoint timeout 200msec"); the port makes them on a detached thread, unordered with submissions, and none at all while the CPU stalls in pipeline builds |
-| 0013 | The tessellation-factor ring is given one of the sizes the driver accepts (96 KiB), and a misaligned base is logged | The port passes RADV's 108 KiB, which is not one of them |
+| `proposed/0011` | `0006` | `RELEASE_MEM` `CACHE_POLICY = kBypass` (`3u << 25`) for CPU-polled queue markers and GPU clock reads |
+| `proposed/0012` | `0007` | Serialize `sceAgcSuspendPoint()` with `sceAgcDriverSubmitDcb()`, still one after each submission (no wait for the previous), 50 ms idle heartbeat |
+| `proposed/0013` | `0008` | Clamp tessellation factor ring (32 KiB steps up to `256 KiB - 8`) and HS off-chip buffering (`{127, 255, 383, 511}` for 4–16 MiB) to AGC steps |
+| — | `0009` | Initialize `info->spi_cu_en = ~0u` and inherit `has_zero_index_buffer_bug` + `has_two_planes_iterate256_bug` from `CHIP_GFX1013` |
+| — | `0010` | Fix `cnd_timedwait()` deadline clock in `radv_ps5_sync.c` (`TIME_UTC` / `CLOCK_REALTIME` instead of monotonic) |
+| — | `0011` | Emit `CS_PARTIAL_FLUSH` before every AGC submission boundary by default (`RADV_PS5_SUBMIT_CS_FLUSH=0` to disable) |
 
-Order of the console checks (safest first; stop at the first anomaly):
+None of `0006`–`0011` changes `compiler_info`, compiled shader ISA, or `radv_device_init_cache_key`, so `BUILD_ID` (`b6df0e38...`) and existing Mac-warmed shader caches remain valid.
 
-1. A title that does no GPU work: whether `cnd_timedwait` with the deadlines the port computes (monotonic) returns at
-   once on the console's default clock; if it does, the port's waits spin and can starve other SCHED_FIFO threads.
-2. Still no GPU work: video output open and buffer registration, and 0012's 50 ms suspend points while idle.
-3. The smallest GPU work with 0011 and the full current preset: submit-and-wait latency and calibrated timestamps.
-4. 0012 with the full preset, a short run with the kernel log captured.
-5. 0013 only with a title that draws with tessellation.
-6. Only with a plan the owner approves: draining at each submission boundary instead of `RADV_PS5_SYNC_CS`.
+## Console verification checklist (safest first; stop at the first anomaly)
+
+1. **No-GPU title**: verify `cnd_timedwait()` (`0010`) sleeps instead of spinning, video output opens cleanly, and `0007`'s 50 ms idle suspend points do not trigger `suspendPoint timeout 200msec` in `klog`.
+2. **Smallest GPU work with full preset**: check submit-and-wait latency (`0006`), calibrated GPU timestamps (`0006`), and `radv/ps5 submissions: ... cs_flush=1` (`0011`).
+3. **Short gameplay run with `klog` captured**: verify `0007` eliminates `suspendPoint timeout 200msec` during pipeline compile stalls and `suspend_ms` stays bounded.
+4. **Tessellation workload**: verify `0008` (96 KiB TFRing, 4 MiB HS off-chip step) draws cleanly with no ring warnings or faults.
+5. **Optional perf experiment (only with user-approved plan)**: test `RADV_PS5_LATE_ALLOC=gfx10` (`0009` fixes `spi_cu_en`) or relaxing `RADV_DEBUG=syncshaders` with `0011`'s per-submission `CS_PARTIAL_FLUSH`.

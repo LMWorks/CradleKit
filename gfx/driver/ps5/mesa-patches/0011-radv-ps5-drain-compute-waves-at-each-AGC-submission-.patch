@@ -1,0 +1,141 @@
+Subject: [PATCH 11/11] radv/ps5: drain compute waves at each AGC submission
+ boundary
+
+Each AGC submission starts from reset GPU state (AGC's preamble /
+sceAgcSuspendPoint), and RELEASE_MEM(CACHE_FLUSH_AND_INV_TS_EVENT) does not
+wait for in-flight compute wavefronts on GFX10 without CS_PARTIAL_FLUSH.
+Submissions carrying compute passes (including internal meta passes and
+emulated task prepasses) could therefore still have compute waves active when
+the completion marker wrote or when the next AGC submission reset state.
+
+Emit PKT3_EVENT_WRITE(CS_PARTIAL_FLUSH) before every AGC submission boundary
+(including multi-part splits and before RELEASE_MEM) by default. Setting
+RADV_PS5_SUBMIT_CS_FLUSH=0 disables it; RADV_PS5_SUBMIT_IDLE=1 continues to
+emit both PS_PARTIAL_FLUSH and CS_PARTIAL_FLUSH without duplicating the flush.
+---
+ src/amd/vulkan/winsys/ps5/radv_ps5_cs.c | 66 ++++++++++++++++---------
+ 1 file changed, 42 insertions(+), 24 deletions(-)
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 10e8067..ee59f6d 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -329,14 +329,14 @@ radv_ps5_cs_annotate(struct ac_cmdbuf *cs, const char *marker)
+  * but these packets writes them on the GPU. */
+ #define RADV_PS5_RELEASE_MEM_BYPASS (3u << 25)
+ 
+-/* RADV_PS5_SUBMIT_IDLE=1, an experiment: each AGC submission ends by waiting
+- * for the graphics and compute shaders it started (PS_PARTIAL_FLUSH and
+- * CS_PARTIAL_FLUSH), before its completion and so before the next submission,
+- * which starts from reset GPU state. A title stopped the GPU in the first
+- * submission after one that held its compute passes, ten times sooner with one
+- * command buffer a submission, and not at all with RADV_DEBUG=syncshaders.
+- * Unset or 0: as ever. */
++/* Each AGC submission starts from reset GPU state (AGC's preamble /
++ * suspendPoint), and RELEASE_MEM(CACHE_FLUSH_AND_INV_TS_EVENT) does not wait
++ * for in-flight compute wavefronts on GFX10 without CS_PARTIAL_FLUSH.
++ * Drain compute waves before every AGC submission boundary by default
++ * (RADV_PS5_SUBMIT_CS_FLUSH=0 disables it); RADV_PS5_SUBMIT_IDLE=1 adds
++ * PS_PARTIAL_FLUSH as well. */
+ #define RADV_PS5_IDLE_WORDS 4
++#define RADV_PS5_CS_FLUSH_WORDS 2
+ 
+ static bool
+ radv_ps5_submit_idle(void)
+@@ -349,14 +349,30 @@ radv_ps5_submit_idle(void)
+    return on != 0;
+ }
+ 
+-static uint32_t *
+-radv_ps5_idle_words(uint32_t *words)
++static bool
++radv_ps5_submit_cs_flush(void)
+ {
+-   words[0] = PKT3(PKT3_EVENT_WRITE, 0, 0);
+-   words[1] = EVENT_TYPE(V_028A90_PS_PARTIAL_FLUSH) | EVENT_INDEX(4);
+-   words[2] = PKT3(PKT3_EVENT_WRITE, 0, 0);
+-   words[3] = EVENT_TYPE(V_028A90_CS_PARTIAL_FLUSH) | EVENT_INDEX(4);
+-   return words + RADV_PS5_IDLE_WORDS;
++   static int on = -1;
++   if (on < 0) {
++      const char *const setting = getenv("RADV_PS5_SUBMIT_CS_FLUSH");
++      on = !setting || atoi(setting) != 0;
++   }
++   return on != 0;
++}
++
++static uint32_t *
++radv_ps5_end_words(uint32_t *words, uint32_t count)
++{
++   if (count == RADV_PS5_IDLE_WORDS) {
++      words[0] = PKT3(PKT3_EVENT_WRITE, 0, 0);
++      words[1] = EVENT_TYPE(V_028A90_PS_PARTIAL_FLUSH) | EVENT_INDEX(4);
++      words[2] = PKT3(PKT3_EVENT_WRITE, 0, 0);
++      words[3] = EVENT_TYPE(V_028A90_CS_PARTIAL_FLUSH) | EVENT_INDEX(4);
++   } else if (count == RADV_PS5_CS_FLUSH_WORDS) {
++      words[0] = PKT3(PKT3_EVENT_WRITE, 0, 0);
++      words[1] = EVENT_TYPE(V_028A90_CS_PARTIAL_FLUSH) | EVENT_INDEX(4);
++   }
++   return words + count;
+ }
+ 
+ static void
+@@ -561,10 +577,10 @@ radv_ps5_note_submission(uint32_t words, uint64_t claim_ns, uint64_t copy_ns)
+    radv_ps5_submit_times(times);
+    fprintf(stderr,
+            "radv/ps5 submissions: window count=%" PRIu64 " kwords=%" PRIu64 " claim_ms=%.1f copy_ms=%.1f flush_ms=%.1f"
+-           " agc_ms=%.1f suspend_ms=%.1f submit_idle=%u\n",
++           " agc_ms=%.1f suspend_ms=%.1f submit_idle=%u cs_flush=%u\n",
+            radv_ps5_submit_window.count, radv_ps5_submit_window.words / 1024, radv_ps5_submit_window.claim_ns / 1e6,
+            radv_ps5_submit_window.copy_ns / 1e6, times[0] / 1e6, times[1] / 1e6, times[2] / 1e6,
+-           (unsigned)radv_ps5_submit_idle());
++           (unsigned)radv_ps5_submit_idle(), (unsigned)radv_ps5_submit_cs_flush());
+    memset(&radv_ps5_submit_window, 0, sizeof(radv_ps5_submit_window));
+    radv_ps5_submit_window.window_start = now;
+ }
+@@ -645,9 +661,11 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+ 
+    /* Plan: which unit starts each AGC submission, and the words in all. */
+    const unsigned unit_count = util_dynarray_num_elements(&units, struct radv_ps5_unit);
+-   const uint32_t idle_words = radv_ps5_submit_idle() ? RADV_PS5_IDLE_WORDS : 0;
+-   const uint32_t room = RADV_PS5_SUBMIT_MAX_DW - RADV_PS5_COMPLETION_WORDS - idle_words;
+-   uint32_t count = preamble_words + idle_words + RADV_PS5_COMPLETION_WORDS;
++   const uint32_t end_words = radv_ps5_submit_idle()      ? RADV_PS5_IDLE_WORDS
++                              : radv_ps5_submit_cs_flush() ? RADV_PS5_CS_FLUSH_WORDS
++                                                           : 0;
++   const uint32_t room = RADV_PS5_SUBMIT_MAX_DW - RADV_PS5_COMPLETION_WORDS - end_words;
++   uint32_t count = preamble_words + end_words + RADV_PS5_COMPLETION_WORDS;
+    uint32_t fill = preamble_words;
+    bool too_large = false;
+    for (unsigned u = 0; u < unit_count; u++) {
+@@ -656,7 +674,7 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+          too_large = true;
+       if (fill > preamble_words && fill + unit->words > room) {
+          unit->starts_part = true;
+-         count += idle_words + preamble_words;
++         count += end_words + preamble_words;
+          fill = preamble_words;
+       }
+       fill += unit->words;
+@@ -683,8 +701,8 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+    for (unsigned u = 0; u < unit_count; u++) {
+       const struct radv_ps5_unit *const unit = util_dynarray_element(&units, struct radv_ps5_unit, u);
+       if (unit->starts_part) {
+-         if (idle_words)
+-            at = radv_ps5_idle_words(at);
++         if (end_words)
++            at = radv_ps5_end_words(at, end_words);
+          util_dynarray_append(&starts, (uint32_t)(at - words));
+          at = radv_ps5_copy_streams(at, submit->initial_preamble_cs, submit->initial_preamble_count);
+       }
+@@ -696,8 +714,8 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+          at += piece->cdw;
+       }
+    }
+-   if (idle_words)
+-      at = radv_ps5_idle_words(at);
++   if (end_words)
++      at = radv_ps5_end_words(at, end_words);
+    radv_ps5_completion_words(at, (uint64_t)(uintptr_t)queue->marker, (uint32_t)seq);
+    at += RADV_PS5_COMPLETION_WORDS;
+    assert((uint32_t)(at - words) == count);

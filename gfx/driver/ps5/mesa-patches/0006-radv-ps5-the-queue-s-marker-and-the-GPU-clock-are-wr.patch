@@ -1,20 +1,20 @@
-Subject: [PATCH 11/13] radv/ps5: the queue's marker and the GPU clock are written past the GL2
+Subject: [PATCH 06/11] radv/ps5: the queue's marker and the GPU clock are
+ written past the GL2
 
 The completion packet and the GPU clock's RELEASE_MEM wrote their value with the
 default cache policy, so it stayed in the GPU's L2 and reached memory only at the
-next L2 writeback: the next submission's completion or a suspend point. AGC's
-rule for a value the CPU reads is a write that bypasses the L2, which is what
-amdgpu's gfx10 fences do too. Until now a wait for the newest submission ended
-only once the suspend point that follows it on another thread had run, and
-radv_ps5_read_gpu_clock spun for its value with the submit lock held. Both writes
-now bypass the L2; no other GPU write touches their lines, so the L2 holds them
-clean, as a bypass write requires.
+next L2 writeback: the next submission's completion or a suspend point. A value
+the CPU reads is written past the L2, as amdgpu's gfx10 fences do. Until
+now a wait for the newest submission ended only once the suspend point that
+follows it on another thread had run, and radv_ps5_read_gpu_clock spun for its
+value with the submit lock held. Both writes now bypass the L2; no other GPU
+write touches their lines, so the L2 holds them clean, as a bypass write requires.
 ---
  src/amd/vulkan/winsys/ps5/radv_ps5_cs.c | 12 ++++++++++--
  1 file changed, 10 insertions(+), 2 deletions(-)
 
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
-index 29a7fbc..a9493bf 100644
+index 3afc7f2..10e8067 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
 @@ -320,6 +320,14 @@ radv_ps5_cs_annotate(struct ac_cmdbuf *cs, const char *marker)

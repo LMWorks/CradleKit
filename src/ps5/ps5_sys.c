@@ -148,11 +148,13 @@ static void klog_pipe_main(void *arg) {
 // ---- exits: every way out of the process passes here first (the link wraps exit, _Exit and _exit): stdout and
 // stderr flushed, the stderr pipe closed and given up to 300 ms to reach the ring and 2 s for the ring to reach the
 // kernel log (about 45 KB at its pace), and the exit code said there.
-static void exit_drain(int code, const char *how) {
+static void exit_drain(int code, const char *how, int do_flush) {
     static volatile int once;
     if (__atomic_exchange_n(&once, 1, __ATOMIC_ACQ_REL)) return;
-    fflush(stdout);
-    fflush(stderr);
+    if (do_flush) {
+        fflush(stdout);
+        fflush(stderr);
+    }
     int w = klog_pipe_w;
     if (w >= 0) {
         klog_pipe_w = -1;
@@ -174,15 +176,15 @@ void __wrap_exit(int code) __attribute__((noreturn));
 void __wrap__Exit(int code) __attribute__((noreturn));
 void __wrap__exit(int code) __attribute__((noreturn));
 void __wrap_exit(int code) {
-    exit_drain(code, "exit");
+    exit_drain(code, "exit", 1);
     __real_exit(code);
 }
 void __wrap__Exit(int code) {
-    exit_drain(code, "_Exit");
+    exit_drain(code, "_Exit", 0);
     __real__Exit(code);
 }
 void __wrap__exit(int code) {
-    exit_drain(code, "_exit");
+    exit_drain(code, "_exit", 0);
     __real__exit(code);
 }
 

@@ -118,12 +118,11 @@ static struct {
 
 extern "C" int cio_media_configure(const CioMediaConfig *cfg) {
     if (!cfg || cfg->n_policies > 8) return CIO_MEDIA_ERR_INVALID;
+    for (uint32_t i = 0; i < cfg->n_policies; i++)
+        if (cfg->policies[i].n > CIO_MB_COUNT) return CIO_MEDIA_ERR_INVALID;
     cio::Lock l(&g_mu);
     g.n_pol = cfg->n_policies;
-    for (uint32_t i = 0; i < cfg->n_policies; i++) {
-        g.pol[i] = cfg->policies[i];
-        if (g.pol[i].n > CIO_MB_COUNT) return CIO_MEDIA_ERR_INVALID;
-    }
+    for (uint32_t i = 0; i < cfg->n_policies; i++) g.pol[i] = cfg->policies[i];
     g.have_vk = cfg->vulkan != nullptr;
     if (cfg->vulkan) g.vk = *cfg->vulkan;
     g.threads = cfg->threads;
@@ -223,10 +222,10 @@ static int prepare_extra(Stream *s, const CioMediaStreamConfig &c) {
     s->nal_len = 4;
     Bytes raw;
     if (c.extradata && c.extradata_size) {
-        if (!raw.append(c.extradata, c.extradata_size)) return CIO_MEDIA_ERR_NOMEM;
+        if (!raw.append(c.extradata, c.extradata_size)) { raw.free_all(); return CIO_MEDIA_ERR_NOMEM; }
     } else {
         for (int i = 0; i < 2; i++)
-            if (c.csd[i] && c.csd_size[i] && !raw.append(c.csd[i], c.csd_size[i])) return CIO_MEDIA_ERR_NOMEM;
+            if (c.csd[i] && c.csd_size[i] && !raw.append(c.csd[i], c.csd_size[i])) { raw.free_all(); return CIO_MEDIA_ERR_NOMEM; }
     }
     int ok = 1;
     if ((c.codec == CIO_CODEC_H264 || c.codec == CIO_CODEC_HEVC) && raw.n && !is_annexb(raw.p, raw.n)) {

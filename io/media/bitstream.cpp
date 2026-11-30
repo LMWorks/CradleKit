@@ -11,7 +11,10 @@ namespace cio::media {
 bool Bytes::reserve(size_t want) {
     if (want <= cap) return true;
     size_t c = cap ? cap : 256;
-    while (c < want) c *= 2;
+    while (c < want) {
+        if (c > SIZE_MAX / 2) { c = want; break; }
+        c *= 2;
+    }
     uint8_t *q = (uint8_t *)realloc(p, c);
     if (!q) return false;
     p = q;
@@ -19,6 +22,7 @@ bool Bytes::reserve(size_t want) {
     return true;
 }
 bool Bytes::append(const void *src, size_t len) {
+    if (len > SIZE_MAX - n) return false;
     if (!reserve(n + len)) return false;
     if (len) memcpy(p + n, src, len);
     n += len;

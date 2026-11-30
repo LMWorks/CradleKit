@@ -117,10 +117,12 @@ static int av1c_from_packet(Vt *v, const uint8_t *p, size_t n) {
     while (at < n) {
         uint8_t h = p[at];
         int type = h >> 3 & 15, ext = h >> 2 & 1, has_size = h >> 1 & 1;
-        size_t hdr = 1 + (size_t)ext, ll = 0, size = n - at - hdr;
-        if (has_size) { size = leb128(p + at + hdr, n - at - hdr, &ll); if (!ll) return 0; }
+        size_t hdr = 1 + (size_t)ext, ll = 0;
+        if (hdr > n - at) return 0;
+        size_t rem = n - at - hdr, size = rem;
+        if (has_size) { size = leb128(p + at + hdr, rem, &ll); if (!ll) return 0; }
         size_t body = at + hdr + ll;
-        if (body + size > n) return 0;
+        if (body > n || size > n - body) return 0;
         if (type == 1) {   // OBU_SEQUENCE_HEADER
             Bits b = {p + body, size, 0};
             int profile = (int)b.f(3);

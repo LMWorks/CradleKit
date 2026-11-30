@@ -39,6 +39,8 @@ struct PlatThread {
     char name[16];                 // the kernel keeps 15 characters
 };
 
+static void renice(pid_t tid, int prio);
+
 // A signal stack for the calling thread, so the fault and crash handlers still run when its own stack is exhausted.
 // Never freed: threads that end are few, and a stack freed while a handler might run on it would be worse.
 void lx_alt_stack(void) {
@@ -54,7 +56,9 @@ void lx_alt_stack(void) {
 static void *thread_main(void *p) {
     PlatThread *t = p;
     lx_alt_stack();
-    __atomic_store_n(&t->tid, (int32_t)syscall(SYS_gettid), __ATOMIC_RELEASE);
+    pid_t my_tid = (pid_t)syscall(SYS_gettid);
+    __atomic_store_n(&t->tid, (int32_t)my_tid, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&t->has_prio, __ATOMIC_SEQ_CST)) renice(my_tid, __atomic_load_n(&t->pending_prio, __ATOMIC_ACQUIRE));
     if (t->name[0]) pthread_setname_np(pthread_self(), t->name);
     t->fn(t->arg);
     return NULL;
@@ -540,7 +544,13 @@ static void renice(pid_t tid, int prio) {
 
 void plat_thread_priority(int prio) { renice((pid_t)syscall(SYS_gettid), prio); }
 
-void plat_thread_set_priority(PlatThread *t, int prio) { renice(__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE), prio); }
+void plat_thread_set_priority(PlatThread *t, int prio) {
+    if (!t) return;
+    __atomic_store_n(&t->pending_prio, prio, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->has_prio, 1, __ATOMIC_SEQ_CST);
+    int32_t tid = __atomic_load_n(&t->tid, __ATOMIC_SEQ_CST);
+    if (tid > 0) renice((pid_t)tid, prio);
+}
 
 int plat_thread_priority_get(void) {
     errno = 0;

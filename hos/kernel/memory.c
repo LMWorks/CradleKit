@@ -711,6 +711,7 @@ int mem_guard_own(uint64_t p) {
 int mem_guard_own_range(uint64_t a, uint64_t n, int *failed) {
     int made = 0;
     *failed = 0;
+    if (!n || a >= RT_ADDRESS_LIMIT || n > RT_ADDRESS_LIMIT - a) return 0;
     uint64_t r0 = 0, r1 = 0;   // the run of claimed open pages
     for (uint64_t p = a & ~(PAGE - 1), end = a + n;; p += PAGE) {
         uint32_t *s = NULL, v = 1;
@@ -749,6 +750,7 @@ int mem_guard_own_range(uint64_t a, uint64_t n, int *failed) {
 int mem_guard_drop(uint64_t a, uint64_t n, int *claimed) {
     int opened = 0;
     *claimed = 0;
+    if (!n || a >= RT_ADDRESS_LIMIT || n > RT_ADDRESS_LIMIT - a) return 0;
     for (uint64_t p = a & ~(PAGE - 1); p < a + n; p += PAGE) {
         uint32_t *s = prb_slot(p), v = PRB_OWN;
         if (!s || !__atomic_compare_exchange_n(s, &v, PRB_BUSY, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -1295,7 +1297,12 @@ static void heap_lazy_chunk_init(void) {
 uint32_t mem_set_heap_size(uint64_t size, uint64_t *addr) {
     int op = plat_op_begin(PLAT_OP_HEAP_SIZE, L.heap.base, size);
     plat_mutex_lock(&lock);
-    if (size > HEAP_CAP || size % 0x200000 || size + image_bytes() > L.pool) {
+    int blocked_by_stack = 0;
+    if (size < heap_size)
+        for (unsigned i = 0; i < nstack_maps; i++)
+            if (overlaps(L.heap.base + size, heap_size - size, stack_maps[i].src, stack_maps[i].size))
+                blocked_by_stack = 1;
+    if (size > HEAP_CAP || size % 0x200000 || blocked_by_stack || size + image_bytes() + alias_bytes > L.pool) {
         plat_mutex_unlock(&lock);
         plat_op_end(op, 0);
         return R_INVALID_STATE;
@@ -1317,7 +1324,7 @@ uint32_t mem_set_heap_size(uint64_t size, uint64_t *addr) {
     if (heap_lazy() && size < heap_size) plat_mem_lazy(L.heap.base, size);
 #endif
     if (size < heap_size) decommit(L.heap.base + size, heap_size - size, "heap");
-    heap_size = size;
+    __atomic_store_n(&heap_size, size, __ATOMIC_RELEASE);
 #ifdef _WIN32
     if (heap_lazy()) plat_mem_lazy(L.heap.base, heap_size);
 #endif
@@ -1411,11 +1418,17 @@ static int alias_all_mapped(uint64_t a, uint64_t n) {   // under lock
 static uint32_t stack_move(int unmap, uint64_t dst, uint64_t src, uint64_t n) {
     if (!n || ((dst | src | n) & (PAGE - 1))) return R_INVALID_ADDRESS;
     if (!inside(dst, n, L.stack)) return R_INVALID_REGION;
-    int in_heap = inside(src, n, (RtRange){L.heap.base, heap_size});
+    uint64_t hs = __atomic_load_n(&heap_size, __ATOMIC_ACQUIRE);
+    int in_heap = inside(src, n, (RtRange){L.heap.base, hs});
     int in_alias = inside(src, n, L.alias);
     if (!in_heap && !in_alias) return R_INVALID_REGION;
+    if (!unmap && in_heap) mem_touch(src, n);   // before taking lock: mem_touch takes lock shared
     plat_mutex_lock(&lock);
     uint32_t r = R_OK;
+    if (in_heap && !inside(src, n, (RtRange){L.heap.base, heap_size})) {
+        r = R_INVALID_REGION;
+        goto out;
+    }
     if (in_alias && !alias_all_mapped(src, n)) {
         r = R_INVALID_REGION;
         goto out;
@@ -1444,9 +1457,9 @@ static uint32_t stack_move(int unmap, uint64_t dst, uint64_t src, uint64_t n) {
                 goto out;
             }
         commit(dst, n, "moved stack");
-        if (in_heap) mem_touch(src, n);   // protect() below fails on a page the lazy heap never committed
         memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n);
         protect(src, n, PLAT_PROT_NONE, "moved stack source");
+        __atomic_add_fetch(&map_gen, 1, __ATOMIC_RELEASE);
         stack_maps[nstack_maps++] = (StackMap){dst, src, n};
     }
 out:
@@ -1657,6 +1670,13 @@ int mem_guest_readable(uint64_t a, uint64_t n) {
     return r;
 }
 
+// A guest pointer the kernel reads or writes: the guest's map when it knows the range (no system call, and a lazily
+// committed heap page counts), the platform elsewhere.
+int mem_guest_ok(uint64_t a, uint64_t n) {
+    int known = mem_guest_readable(a, n);
+    return known > 0 || (known < 0 && plat_mem_readable(a, n ? n : 1));
+}
+
 // ---- GetInfo memory ids
 int mem_info(uint32_t id, uint64_t *out) {
     uint64_t v;
@@ -1670,13 +1690,6 @@ int mem_info(uint32_t id, uint64_t *out) {
         plat_mutex_lock_shared(&lock);
         v = image_bytes() + heap_size + alias_bytes;
         plat_mutex_unlock_shared(&lock);
-// A guest pointer the kernel reads or writes: the guest's map when it knows the range (no system call, and a lazily
-// committed heap page counts), the platform elsewhere.
-int mem_guest_ok(uint64_t a, uint64_t n) {
-    int known = mem_guest_readable(a, n);
-    return known > 0 || (known < 0 && plat_mem_readable(a, n ? n : 1));
-}
-
         break;
     case 12: v = L.aslr.base; break;
     case 13: v = L.aslr.size; break;

@@ -136,8 +136,8 @@ int stage_of(const Stage& s) {
     CgShaderCode c{s.control, s.code, s.code_size, s.control_size};
     return cg_shader_stage(&c);
 }
-bool control_header_only(const uint8_t* ctl) {
-    if (!nvn2_control(ctl)) return false;
+bool control_header_only(const uint8_t* ctl, uint32_t csize) {
+    if (!ctl || csize < 0x58 || !nvn2_control(ctl)) return false;
     uint32_t len;
     uint16_t st;
     std::memcpy(&len, ctl + 0x38, 4), std::memcpy(&st, ctl + 0x56, 2);
@@ -227,11 +227,12 @@ bool load(Input& in, std::vector<Stage>& stages, size_t index, std::string& err)
                 const uint16_t st = stage_of(s);
                 if (st == CG_SHADER_TASK) task = &s;
                 else if (st == CG_SHADER_MESH) mesh = &s;
-                else if (control_header_only(s.control)) prim = &s;
+                else if (control_header_only(s.control, s.control_size)) prim = &s;
             }
             if (mesh) {
                 if (task && !mesh->info.task_control) mesh->info.task_control = task->control;
-                if (prim && !mesh->info.primitive_header) mesh->info.primitive_header = prim->code;
+                if (prim && prim->code_size >= CG_SHADER_HEADER_SIZE && !mesh->info.primitive_header)
+                    mesh->info.primitive_header = prim->code;
                 if (task && !task->info.mesh_control) task->info.mesh_control = mesh->control;
             }
             in.programs++;

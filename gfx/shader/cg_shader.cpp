@@ -229,16 +229,17 @@ int nvn1_stage(const uint8_t* area, uint32_t size) {
 
 const char* read_control(const CgShaderCode* c, Control* out) {
     if (!c || !c->control) return "no control section";
+    if (c->control_size && c->control_size < 8) return "control section size out of range";
     const uint32_t magic = word_at(c->control, 0);
     if (magic != kMagic) return "not an NVN control section (magic)";
     if (word_at(c->control, 4) == kNvn2Version) {
         out->generation = 2;
         out->size = c->control_size ? c->control_size : CG_SHADER_CONTROL_SIZE;
+        if (out->size < 0xc0 || out->size > CG_SHADER_CONTROL_SIZE) return "control section size out of range";
         out->len = word_at(c->control, 0x38);
         out->c1o = word_at(c->control, 0x40);
         out->end = word_at(c->control, 0x44);
         std::memcpy(&out->stage, c->control + 0x56, 2);
-        if (out->size < 0xc0 || out->size > CG_SHADER_CONTROL_SIZE) return "control section size out of range";
         if (!out->len || out->end > kMaxArea || out->c1o > out->end || out->len > out->end || out->stage > 7)
             return "control section sizes out of range";
         return nullptr;

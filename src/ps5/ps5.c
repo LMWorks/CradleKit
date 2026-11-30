@@ -265,6 +265,9 @@ PlatIntr *plat_intr_self(void) {
 void plat_intr_free(PlatIntr *t) {
     if (!t) return;
     if (intr_me == t) intr_me = NULL;
+    else {
+        while (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == INTR_GO) plat_pause();
+    }
     free(t);
 }
 

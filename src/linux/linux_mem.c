@@ -334,14 +334,18 @@ static long fault_err(const ucontext_t *u) {
 }
 #define UC_PC(u) ((u)->uc_mcontext.pc)
 #define UC_SP(u) ((u)->uc_mcontext.sp)
-static uint64_t uc_ret(const ucontext_t *u) { return (uint64_t)u->uc_mcontext.regs[30]; }
+static uint64_t uc_ret(const ucontext_t *u, uint64_t fault) { (void)fault; return (uint64_t)u->uc_mcontext.regs[30]; }
 #else
 static long fault_err(const ucontext_t *u) { return u->uc_mcontext.gregs[REG_ERR]; }
 #define UC_PC(u) ((u)->uc_mcontext.gregs[REG_RIP])
 #define UC_SP(u) ((u)->uc_mcontext.gregs[REG_RSP])
-static uint64_t uc_ret(const ucontext_t *u) {
+// The word at rsp, read in place unless the fault is in or next to rsp's page (see linux_window.c wuc_ret).
+static uint64_t uc_ret(const ucontext_t *u, uint64_t fault) {
     uint64_t sp = (uint64_t)u->uc_mcontext.gregs[REG_RSP], ret = 0;
-    return sp && !(sp & 7) && plat_mem_read(sp, &ret, sizeof ret) ? ret : 0;
+    if (!sp || (sp & 7)) return 0;
+    uint64_t page = sp & ~(uint64_t)4095;
+    if (fault + 4096 < page || fault >= page + 2 * 4096) return *(const uint64_t *)(uintptr_t)sp;
+    return plat_mem_read(sp, &ret, sizeof ret) ? ret : 0;
 }
 #endif
 
@@ -364,7 +368,7 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
     if (sig == SIGSEGV && access_hook && access_hook(addr)) return;   // a sealed page
     if (sig == SIGSEGV && watch_fn && (err & 2) && watch_fn(addr, (uint64_t)UC_PC(u))) return;
     plat_fault_write = (err & 2) != 0, plat_fault_pc = (uint64_t)UC_PC(u);   // for the hook
-    plat_fault_ret = uc_ret(u);   // a leaf (libc memcpy): its caller
+    plat_fault_ret = uc_ret(u, addr);   // a leaf (libc memcpy): its caller
     if (sig == SIGSEGV && fault_hook && fault_hook(addr)) return;   // reads too: traps
     uintptr_t rip = (uintptr_t)UC_PC(u);
     Dl_info at = {0}, self = {0};

@@ -405,12 +405,18 @@ int ck_os_memfd(void) { return memfd; }
 
 #if defined(__aarch64__)
 #define WUC_PC(u) ((u)->uc_mcontext.pc)
-static uint64_t wuc_ret(const ucontext_t *u) { return (uint64_t)u->uc_mcontext.regs[30]; }
+static uint64_t wuc_ret(const ucontext_t *u, uint64_t fault) { (void)fault; return (uint64_t)u->uc_mcontext.regs[30]; }
 #else
 #define WUC_PC(u) ((u)->uc_mcontext.gregs[REG_RIP])
-static uint64_t wuc_ret(const ucontext_t *u) {
+// The word at rsp. A fault in the page of rsp or next to it may be the stack itself (an overflow into its guard):
+// that word is read with a system call that cannot fault again; any other fault reads it in place, as nearly every
+// window fault (first touches, PROTECT marks) is far from the stack and a system call each was measurable.
+static uint64_t wuc_ret(const ucontext_t *u, uint64_t fault) {
     uint64_t sp = (uint64_t)u->uc_mcontext.gregs[REG_RSP], ret = 0;
-    return sp && !(sp & 7) && plat_mem_read(sp, &ret, sizeof ret) ? ret : 0;
+    if (!sp || (sp & 7)) return 0;
+    uint64_t page = sp & ~(uint64_t)4095;
+    if (fault + 4096 < page || fault >= page + 2 * 4096) return *(const uint64_t *)(uintptr_t)sp;
+    return plat_mem_read(sp, &ret, sizeof ret) ? ret : 0;
 }
 #endif
 
@@ -420,7 +426,8 @@ static uint64_t wuc_ret(const ucontext_t *u) {
 int lx_window_fault(int sig, siginfo_t *si, ucontext_t *u, long err) {
     if (sig != SIGSEGV && sig != SIGBUS) return 0;
     uint64_t pc = (uint64_t)WUC_PC(u), resume = pc;
-    CkFault f = {(uint64_t)(uintptr_t)si->si_addr, pc, wuc_ret(u), (err & 16) ? 8 : (err & 2) ? 1 : 0, &resume};
+    uint64_t addr = (uint64_t)(uintptr_t)si->si_addr;
+    CkFault f = {addr, pc, wuc_ret(u, addr), (err & 16) ? 8 : (err & 2) ? 1 : 0, &resume};
     if (!ck_win_fault(&f)) return 0;
     if (resume != pc) WUC_PC(u) = resume;
     return 1;

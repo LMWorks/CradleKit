@@ -346,7 +346,8 @@ uint64_t rt_original(Cpu *c) {
 // longjmps to jb, and the calling function reloads its registers and goes on after the call.
 // Update 3.2.0 lays out Thai text with them (main imports setjmp and longjmp; 1.0.0's main does not); the SDK's
 // libpng has them for its errors.
-// env as the SDK's setjmp fills it (1.0.0 and 3.2.0): x19-x30 at 0, sp at 0x68, d8-d15 at 0x70.
+// env as the SDK's setjmp fills it (1.0.0 and 3.2.0; Switch 2 SDKs the same, with x30 ^ 1): x19-x30 at 0, sp at
+// 0x68, d8-d15 at 0x70.
 enum { ENV_X30 = 0x58, ENV_SP = 0x68, ENV_D8 = 0x70 };
 
 // The armed setjmps, by Cpu and the sp and return address the guest setjmp stores, so a longjmp finds its setjmp
@@ -402,8 +403,12 @@ static void ov_longjmp(Cpu *c) {
     void *jb = NULL;
     int depth = 0;
     plat_mutex_lock(&jmp_lock);
+    // Switch 2 SDKs (Orbitals' 21.4.2, sdk+0xaeea0) store x30 ^ 1, then PAC-signed (identity here), and check the
+    // stored registers with PACGA: the return address is either form
+    int flipped = 0;
     for (int i = 0; i < JMP_SLOTS && !jb; i++)
-        if (jmps[i].c == c && jmps[i].sp == sp && jmps[i].lr == lr) jb = jmps[i].jb, depth = jmps[i].depth;
+        if (jmps[i].c == c && jmps[i].sp == sp && (jmps[i].lr == lr || jmps[i].lr == (lr ^ 1)))
+            jb = jmps[i].jb, depth = jmps[i].depth, flipped = jmps[i].lr != lr;
     plat_mutex_unlock(&jmp_lock);
     char at[96];
     if (!jb)
@@ -416,6 +421,7 @@ static void ov_longjmp(Cpu *c) {
         rt_fatal("longjmp to setjmp return %s would cross %d host call(s) still in progress",
                  rt_guest_name(lr, at, sizeof at), *d - depth - 1);
     for (int i = 0; i < 12; i++) c->x[19 + i] = LD64(env + 8 * i);
+    if (flipped) c->x[30] ^= 1;
     c->sp = sp;
     for (int i = 0; i < 8; i++) c->v[8 + i] = LD64(env + ENV_D8 + 8 * i);   // LDP Dn clears the upper half
     c->x[0] = val ? val : 1;

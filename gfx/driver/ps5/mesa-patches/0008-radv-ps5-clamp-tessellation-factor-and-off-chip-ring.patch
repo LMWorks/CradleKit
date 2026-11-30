@@ -15,10 +15,10 @@ RADV's buffers.
  1 file changed, 28 insertions(+)
 
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-index 0ba2a72..b5b1d6b 100644
+index d2daae2..7c710aa 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-@@ -889,15 +889,43 @@ radv_ps5_submit_times(uint64_t times[3])
+@@ -915,15 +915,43 @@ radv_ps5_submit_times(uint64_t times[3])
        times[i] = p_atomic_xchg(&radv_ps5_submit_ns[i], 0);
  }
  

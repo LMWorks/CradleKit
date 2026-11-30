@@ -74,7 +74,7 @@ is the only difference that matters on the console).
 
 ### The patches
 
-The console's archive (`ps5/mesa-patches/`, tree `a6ab4933...`):
+The console's archive (`ps5/mesa-patches/`, tree `0616fc60...`):
 
 | # | Patch | Reason | Evidence |
 |---|---|---|---|
@@ -84,13 +84,13 @@ The console's archive (`ps5/mesa-patches/`, tree `a6ab4933...`):
 | 0004 | radv/ps5: three experiments on waiting for the shaders | `RADV_PS5_SYNC_CS`, `RADV_PS5_SYNC_PS`, `RADV_PS5_SUBMIT_IDLE`: the halves of `syncshaders` and an end-of-submission flush. **`RADV_PS5_SYNC_CS=1` is in all three presets**. (Grapnel's 0005; its submission log line no longer prints Grapnel 0004's large-allocation counters) | Grapnel: a title stopped the GPU in the first submission after the frame's compute passes (ten times sooner with one command buffer a submission) and ran with `syncshaders` |
 | 0005 | radv/ps5: narrower waits between draws, late allocation and shader culling switches | `RADV_PS5_SYNC_PS=program/vertex`, `RADV_PS5_LATE_ALLOC=off/gfx10`, `RADV_PS5_NGGC=0`, counters for the log. **`RADV_PS5_LATE_ALLOC=off` is in all three presets** (Grapnel's 0006) | Grapnel lot 57; off is in its hang-free combination |
 | 0006 | radv/ps5: the queue's marker and the GPU clock are written past the GL2 | Sets `CACHE_POLICY = kBypass` (`3u << 25`) on completion and GPU-clock `RELEASE_MEM` packets so CPU-polled writes reach memory immediately instead of sitting dirty in GL2 | amdgpu GFX10 fences; previously waits stalled until the next GL2 writeback / suspendPoint |
-| 0007 | radv/ps5: suspend points in order with the submissions, and one every 50 ms when none come | Serializes `sceAgcSuspendPoint()` and `sceAgcDriverSubmitDcb()` under one lock and emits a suspend point every 50 ms while idle. Still one right after each submission, without waiting for the previous one to run on the GPU: a submission without one after it can start up to a refresh late, and waiting left the GPU idle between submissions | Console `klog.log` (`### suspendPoint timeout 200msec` before power-offs during compile stalls) |
+| 0007 | radv/ps5: suspend points in order with the submissions, once a frame, and one every 50 ms when none come | Serializes `sceAgcSuspendPoint()` and `sceAgcDriverSubmitDcb()` under one lock; one suspend point a frame, when a present is queued, and one every 50 ms while idle, without waiting for the previous one (the system blocks the call while one is in flight). `RADV_PS5_SUSPEND_POINT=submit` restores one after each submission | DKB on the console, same route: 52.7 fps over it and 46.7 in the mining tunnel once a frame, against 42.2 and 31.4 after each submission; console `klog.log` (`### suspendPoint timeout 200msec` before power-offs, which is also what a GPU hang leaves) |
 | 0008 | radv/ps5: clamp tessellation factor and off-chip ring params to AGC steps | Clamps TFRing size down to AGC's 32 KiB steps up to `256 KiB - 8` (108 KiB -> 96 KiB), logs misaligned/undersized rings, and clamps HS off-chip `buffering` down to AGC's 4/8/12/16 MiB steps (`{127, 255, 383, 511}`; 143 -> 127) | AGC's accepted ring sizes (the firmware driver's `sceAgcDriverSetTFRing` / `sceAgcDriverSetHsOffchipParam`) |
 | 0009 | radv/ps5: enable `spi_cu_en` and GC 10.1.3 GFX10 hang workarounds | Initializes `info->spi_cu_en = ~0u` so `SPI_SHADER_PGM_RSRC3_*` and `COMPUTE_STATIC_THREAD_MGMT_SE*` CU masks are not zeroed, and inherits `has_zero_index_buffer_bug` and `has_two_planes_iterate256_bug` from `CHIP_GFX1013` | `ac_gpu_info.c` (`set_custom_cu_en_mask`, GFX10 VGT zero-index-buffer hang, GFX10 4x MSAA D/S DB hang); none touches `compiler_info` or shader cache keys |
 | 0010 | radv/ps5: use `TIME_UTC` (`CLOCK_REALTIME`) for `cnd_timedwait` deadlines | Converts the relative wait from monotonic `os_time_get_nano()` onto `timespec_get(&until, TIME_UTC)` so `cnd_timedwait()` actually sleeps instead of immediately returning `ETIMEDOUT` and spinning under `sync_lock` | `radv_ps5_sync.c` previously passed monotonic timestamps to `pthread_cond_timedwait` (realtime default), risking `SCHED_FIFO` starvation on the console |
 | 0011 | radv/ps5: drain compute waves at each AGC submission boundary | Emits `PKT3_EVENT_WRITE(CS_PARTIAL_FLUSH)` before every AGC submission boundary / completion by default (`RADV_PS5_SUBMIT_CS_FLUSH=0` disables; skipped if `RADV_PS5_SUBMIT_IDLE=1` already emits PS+CS flushes) | Each AGC submission starts from reset GPU state (`PKT3_CLEAR_STATE` / `suspendPoint`), and `RELEASE_MEM` alone does not drain in-flight compute waves on GFX10 |
 
-The shader-preparation driver (`ps5/mesa-patches/host/`, on top of the eleven; tree `696365bf...`): the same driver
+The shader-preparation driver (`ps5/mesa-patches/host/`, on top of the eleven; tree `b657fa53...`): the same driver
 built for a computer on the PS5 winsys's host model, with the same build id, so the cache it fills is the console's.
 This is what offline pipeline preparation runs (a Mac, a Linux or a Windows PC preparing a PS5 title's cache).
 
@@ -155,7 +155,7 @@ python3 gfx/driver/tools/radv_build.py host --mesa <clone> --cross-file=<mingw.i
 (or `vulkan_radeon.dll`), loaded as an ICD or with `dlopen`; meson, ninja and `CLC_BIN` as for `build`.
 
 `fetch`'s prebuilt archive is still the 2026-11-28 one (the old ten-patch tree `d2390ae5...`, without `0006`–`0011`):
-run `radv_build.py build` to produce an archive containing the six GPU-hang fixes until a build from tree `a6ab4933...`
+run `radv_build.py build` to produce an archive containing the six GPU-hang fixes until a build from tree `0616fc60...`
 has been verified on the console.
 
 Output: `build/ps5/radv/libvulkan_radeon.ps5.a` and `PROVENANCE.txt` (source, tree, build id, input, region, SHA-256s of
@@ -192,7 +192,7 @@ the flexible pool (`src/ps5/ps5_gametext.c` reserves it at start, `ps5_window.c`
 
 ## 3. The environment preset
 
-`preset_ps5.txt` holds 29 switches: 16 driver switches (`RADV_*`, `MESA_*`) the library sets in the environment before
+`preset_ps5.txt` holds 30 switches: 17 driver switches (`RADV_*`, `MESA_*`) the library sets in the environment before
 `vkCreateInstance` (`cg_ps5_driver_env_apply`), 13 renderer and platform policies the library hands the runtime
 (`cg_preset_value`), each with its class, its value, what each project sets today and the evidence. `env.txt` wins over
 the preset; a hang-class switch it overrides gets a WARNING line and is counted. `RADV_DEBUG` is merged as a list.

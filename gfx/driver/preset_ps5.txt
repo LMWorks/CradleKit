@@ -131,6 +131,14 @@ needs = patch 0011
 what = Unset or 1: each AGC submission waits for its compute waves (CS_PARTIAL_FLUSH) before its completion and the next submission, which starts from reset GPU state; 0 turns it off. RADV_PS5_SUBMIT_IDLE=1 covers it.
 evidence = Not run on the console yet. With RADV_PS5_SYNC_CS=1 (the preset) every dispatch already waits, so it adds one wait a submission.
 
+[RADV_PS5_SUSPEND_POINT]
+layer = driver
+class = diag
+value = -
+needs = patch 0007
+what = Unset or frame: the suspend point once a frame, when a present is queued, as the system recommends (plus one every 50 ms while nothing is submitted); submit: after each submission, as before.
+evidence = DKB on the console (2026-11-30, DKCK00001, the same route): once a frame 52.7 fps over the route and 46.7 in the mining tunnel, against 42.2 and 31.4 after each submission; no GPU fault. A note of PS5_Vulkan (R68) says a submission without a suspend point after it can start up to a refresh late; not seen on DKB.
+
 [RADV_PS5_NGGC]
 layer = driver
 class = diag

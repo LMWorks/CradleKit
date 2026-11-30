@@ -1,27 +1,45 @@
 Subject: [PATCH 07/11] radv/ps5: suspend points in order with the submissions,
- and one every 50 ms when none come
+ once a frame, and one every 50 ms when none come
 
 AGC's suspend point is a submission of its own: the graphics queue drains, its
 state is reset, the caches are written back, and the title is suspended there
 when the system asks, which the system waits 200 ms for (the kernel's
-"suspendPoint timeout 200msec" before the power-offs). The port made it on a
-thread of its own, unordered against sceAgcDriverSubmitDcb on other threads,
-and only after a submission: none came while the title submitted nothing
-(pipelines built in play stall 100-400 ms, a cache warm much longer). Now
-submissions and suspend points serialize under one lock around the AGC call,
-and the thread makes one at least every 50 ms while idle. It still makes one
-right after each submission and does not wait for the previous one to have run
-on the GPU: a submission without a suspend point after it can start up to a
-refresh late, and waiting left the GPU idle between consecutive submissions.
+"suspendPoint timeout 200msec" before the power-offs). The port made one on a
+thread of its own after every submission, unordered against
+sceAgcDriverSubmitDcb on other threads, and none while the title submitted
+nothing (pipelines built in play stall 100-400 ms, a cache warm much longer).
+Now submissions and suspend points serialize under one lock around the AGC
+call, the thread makes one once a frame, when a present is queued
+(wsi_videoout_present_hook), and at least every 50 ms while idle. It does not
+wait for the previous one to have run on the GPU: the system blocks the call
+while one is in flight. One after each submission drained the GPU between them:
+DKB's mining tunnel ran at 31 fps with it and 47 once a frame.
+RADV_PS5_SUSPEND_POINT=submit restores one after each submission.
 ---
- src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 41 ++++++++++++++++++-
- 1 file changed, 39 insertions(+), 2 deletions(-)
+ src/amd/vulkan/winsys/ps5/radv_ps5_platform.c | 85 ++++++++++++++++---
+ src/vulkan/wsi/wsi_common_videoout.c          |  8 ++
+ 2 files changed, 82 insertions(+), 11 deletions(-)
 
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-index 1e56791..0ba2a72 100644
+index 1e56791..d2daae2 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-@@ -789,18 +789,44 @@ static cnd_t radv_ps5_kick_wanted;
+@@ -779,28 +779,80 @@ radv_ps5_memory_free(struct radv_ps5_memory *memory)
+  * thread's. */
+ static uint64_t radv_ps5_submit_ns[3];
+ 
+-/* Without a suspend point after it the console starts a submission up to a
+- * refresh late (PS5_Vulkan R68), and the suspend point took about 0.3 ms a
+- * submission of the submitting thread (RPCS3's renderer: 2,000 of them in
+- * 10 s). A thread of its own makes it instead, as soon as a submission is
+- * made; submissions made while it is at one share the next. */
++/* The suspend point took about 0.3 ms of the submitting thread (RPCS3's
++ * renderer: 2,000 of them in 10 s), so a thread of its own makes it; requests
++ * made while it is at one share the next. (PS5_Vulkan R68 found a submission
++ * without one after it could start up to a refresh late; on DKB one a frame
++ * lost nothing at 60 fps and gained in the GPU-heavy scenes.) */
+ static mtx_t radv_ps5_kick_lock;
+ static cnd_t radv_ps5_kick_wanted;
  static bool radv_ps5_kick_pending;
  static once_flag radv_ps5_kick_once = ONCE_FLAG_INIT;
  
@@ -29,14 +47,40 @@ index 1e56791..0ba2a72 100644
 + * queue drains, its state is reset and the caches are written back, and it is
 + * where the system suspends the title, which it waits for (200 ms, the kernel's
 + * "suspendPoint timeout"). It is made in order with the submissions, under the
-+ * lock radv_ps5_submit holds around sceAgcDriverSubmitDcb, still right after
-+ * each one (it is what starts the submission without a refresh's delay, above);
++ * lock radv_ps5_submit holds around sceAgcDriverSubmitDcb; once a frame (below)
 + * and at least every RADV_PS5_SUSPEND_IDLE_MS while the title submits nothing (a
 + * pipeline built in play held the GPU's submissions for 100-400 ms). The next
-+ * one is not held until the one before has run on the GPU: that wait left the
-+ * GPU idle between consecutive submissions. */
++ * one is not held until the one before has run on the GPU: the system blocks
++ * the call itself while one is in flight. */
 +#define RADV_PS5_SUSPEND_IDLE_MS 50
 +static mtx_t radv_ps5_agc_lock;
++
++/* Unset or RADV_PS5_SUSPEND_POINT=frame: once a frame, when a present is
++ * queued (wsi_videoout_present_hook), as the system recommends, plus the idle
++ * one; submit: after each submission, as before. One after each submission
++ * drained the GPU between them: DKB's mining tunnel ran at 31 fps with it and
++ * 47 with one a frame (2026-11-30). */
++extern void (*wsi_videoout_present_hook)(void);
++
++static bool
++radv_ps5_suspend_per_frame(void)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *const setting = getenv("RADV_PS5_SUSPEND_POINT");
++      on = !setting || strcmp(setting, "submit") != 0;
++   }
++   return on != 0;
++}
++
++static void
++radv_ps5_kick(void)
++{
++   mtx_lock(&radv_ps5_kick_lock);
++   radv_ps5_kick_pending = true;
++   cnd_signal(&radv_ps5_kick_wanted);
++   mtx_unlock(&radv_ps5_kick_lock);
++}
 +
  static int
  radv_ps5_kick_body(void *unused)
@@ -68,8 +112,12 @@ index 1e56791..0ba2a72 100644
        p_atomic_add(&radv_ps5_submit_ns[2], os_time_get_nano() - started);
        if (result != 0)
           fprintf(stderr, "radv/ps5: sceAgcSuspendPoint failed: 0x%08x\n", (unsigned)result);
-@@ -819,6 +845,14 @@ radv_ps5_kick_start(void)
+@@ -817,8 +869,18 @@ radv_ps5_kick_start(void)
+    thrd_t thread;
+    if (thrd_create(&thread, radv_ps5_kick_body, NULL) == thrd_success)
        thrd_detach(thread);
++   if (radv_ps5_suspend_per_frame())
++      p_atomic_set(&wsi_videoout_present_hook, radv_ps5_kick);
  }
  
 +static void
@@ -83,7 +131,7 @@ index 1e56791..0ba2a72 100644
  int
  radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint32_t marker_value)
  {
-@@ -831,7 +865,10 @@ radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint
+@@ -831,17 +893,18 @@ radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint
        .words = words,
        .word_count = count,
     };
@@ -94,3 +142,48 @@ index 1e56791..0ba2a72 100644
     const uint64_t submitted = os_time_get_nano();
     radv_ps5_submit_ns[0] += flushed - started;
     radv_ps5_submit_ns[1] += submitted - flushed;
+    if (result != 0)
+       return result;
+    call_once(&radv_ps5_kick_once, radv_ps5_kick_start);
+-   mtx_lock(&radv_ps5_kick_lock);
+-   radv_ps5_kick_pending = true;
+-   cnd_signal(&radv_ps5_kick_wanted);
+-   mtx_unlock(&radv_ps5_kick_lock);
++   if (!radv_ps5_suspend_per_frame())
++      radv_ps5_kick();
+    return 0;
+ }
+ 
+diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
+index 1f59ac2..323ee69 100644
+--- a/src/vulkan/wsi/wsi_common_videoout.c
++++ b/src/vulkan/wsi/wsi_common_videoout.c
+@@ -49,6 +49,7 @@
+ #include "c11/threads.h"
+ #include "util/macros.h"
+ #include "util/os_time.h"
++#include "util/u_atomic.h"
+ #include "util/u_math.h"
+ #include "vk_device.h"
+ #include "vk_instance.h"
+@@ -1057,6 +1058,10 @@ videoout_swapchain_release_images(struct wsi_swapchain *wsi_chain, uint32_t coun
+    return VK_SUCCESS;
+ }
+ 
++/* Called after each present is queued: the frame's submissions are made by
++ * then (the PS5 winsys makes its suspend point there, once a frame). */
++void (*wsi_videoout_present_hook)(void);
++
+ static VkResult
+ videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image_index, uint64_t present_id,
+                                  const VkPresentRegionKHR *damage)
+@@ -1090,6 +1095,9 @@ videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image
+    chain->in_flight++;
+    cnd_broadcast(&out->changed);
+    mtx_unlock(&out->lock);
++   void (*const hook)(void) = p_atomic_read_relaxed(&wsi_videoout_present_hook);
++   if (hook)
++      hook();
+    return VK_SUCCESS;
+ }
+ 

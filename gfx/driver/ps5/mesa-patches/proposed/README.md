@@ -5,7 +5,7 @@ All three previously proposed patches (`0011`–`0013`) were promoted into the a
 | Former | Now in `../` | Summary |
 |---|---|---|
 | `proposed/0011` | `0006` | `RELEASE_MEM` `CACHE_POLICY = kBypass` (`3u << 25`) for CPU-polled queue markers and GPU clock reads |
-| `proposed/0012` | `0007` | Serialize `sceAgcSuspendPoint()` with `sceAgcDriverSubmitDcb()`, still one after each submission (no wait for the previous), 50 ms idle heartbeat |
+| `proposed/0012` | `0007` | Serialize `sceAgcSuspendPoint()` with `sceAgcDriverSubmitDcb()`, once a frame at each present (no wait for the previous), 50 ms idle heartbeat |
 | `proposed/0013` | `0008` | Clamp tessellation factor ring (32 KiB steps up to `256 KiB - 8`) and HS off-chip buffering (`{127, 255, 383, 511}` for 4–16 MiB) to AGC steps |
 | — | `0009` | Initialize `info->spi_cu_en = ~0u` and inherit `has_zero_index_buffer_bug` + `has_two_planes_iterate256_bug` from `CHIP_GFX1013` |
 | — | `0010` | Fix `cnd_timedwait()` deadline clock in `radv_ps5_sync.c` (`TIME_UTC` / `CLOCK_REALTIME` instead of monotonic) |

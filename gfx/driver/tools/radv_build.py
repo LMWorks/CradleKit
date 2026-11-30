@@ -50,8 +50,8 @@ UPSTREAM = 'https://github.com/mihawk-99/PS5_Mesa.git'
 BASE_REV = '0f86253f674c425052948eb3cb116c81e646a734'   # PS5_Mesa main, 2026-11-10
 # The tree the eleven console patches give on BASE_REV (2026-11-30): 0001-0005 plus the six GPU-hang fixes 0006-0011
 # (README "Driver source recipe"). None of 0006-0011 changes a compiled shader or compiler_info, so the build id stays.
-TREE = 'a6ab4933c2e5f0d2fd40a87b0535ffbdd32bdcb4'
-HOST_TREE = '696365bf4a1b6680c31bee8f7fb59b5cd3276013'   # the console tree plus mesa-patches/host
+TREE = '0616fc605598d026408477803e923eb20064d03a'
+HOST_TREE = 'b657fa538e00addead595c30507f0e1cd82b6e2e'   # the console tree plus mesa-patches/host
 PATCH_COUNT = 11
 HOST_PATCH_COUNT = 6
 BUILD_ID = 'b6df0e3830fbc17704a845c47cfeda643d2e75e0'   # the shader cache key; the host model builds use the same

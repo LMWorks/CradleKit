@@ -71,7 +71,7 @@ int main(void) {
 
     const CgPreset *p = cg_preset_ps5();
     T_CHECK(p != NULL);
-    T_EQ_U64(cg_preset_count(p), 29);
+    T_EQ_U64(cg_preset_count(p), 30);
 
     // The hang-class switches: exactly these, and each set by the preset.
     const char *const hang[] = {"RADV_DEBUG", "RADV_PS5_SYNC_CS", "RADV_PS5_LATE_ALLOC", "cg.submit_batch_max",
@@ -97,7 +97,7 @@ int main(void) {
     T_CHECK(!strcmp(cg_preset_value(p, "RADV_PS5_SYNC_PS", "unset"), "unset"));   // a diag switch: never set
     T_CHECK(cg_preset_value(p, "NO_SUCH", NULL) == NULL);
     T_EQ_U64(cg_preset_int(p, "cg.display_size", -7), (uint64_t)-7);              // "-": the fallback
-    T_CHECK(cg_preset_at(p, -1) == NULL && cg_preset_at(p, 29) == NULL);
+    T_CHECK(cg_preset_at(p, -1) == NULL && cg_preset_at(p, 30) == NULL);
 
     // The env text is tools/preset.py's, byte for byte.
     size_t need = cg_preset_env_text(p, NULL, NULL, 0);

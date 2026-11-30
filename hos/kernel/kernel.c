@@ -2071,17 +2071,13 @@ void kern_act_svc(int n, uint64_t pc) {
     RtThread *t = tcur;
     if (!t) return;
     if (n > 0) {
-        __atomic_add_fetch(&t->act_safe, 1, __ATOMIC_RELEASE);
         t->act_pc = pc;
+        __atomic_add_fetch(&t->act_safe, 1, __ATOMIC_RELEASE);
         return;
     }
-    if (__atomic_load_n(&t->act_pause, __ATOMIC_ACQUIRE)) {
-        lock();
-        if (t->act_pause) act_park_locked(t);
-        unlock();
-    }
     lock();
-    t->act_safe--;
+    while (t->act_pause) act_park_locked(t);
+    __atomic_sub_fetch(&t->act_safe, 1, __ATOMIC_RELEASE);
     plat_cond_broadcast(&g_act_cv);
     unlock();
 }
@@ -2133,9 +2129,13 @@ static uint32_t get_thread_context(uint64_t out, uint32_t h) {
     lock();
     RtThread *t = h_get(h, O_THREAD);
     uint32_t r = R_OK;
+    KThreadContext snap;
+    int have_snap = 0;
     uint64_t t0 = kern_now_ns(), told = 0;
-    while (t && t != tcur && t->act_pause && !t->act_safe && !t->exited) {
+    while (t && t != tcur && t->act_pause && !__atomic_load_n(&t->act_safe, __ATOMIC_ACQUIRE) && !t->exited) {
         plat_cond_wait_ms(&g_act_cv, &G, 1);
+        t = h_peek(h, O_THREAD);
+        if (!t) break;
         uint64_t waited = kern_now_ns() - t0;
         if (waited > (told + 1) * 1000000000ull) {
             told++;
@@ -2144,21 +2144,27 @@ static uint32_t get_thread_context(uint64_t out, uint32_t h) {
         }
     }
     if (!t) r = R_BAD_HANDLE;
-    else if (t == tcur || !t->act_pause) r = R_BAD_STATE;
+    else if (t == tcur || !t->act_pause || !t->cur) r = R_BAD_STATE;
     else {
         const Cpu *c = t->cur;
-        memset(k, 0, sizeof *k);
-        for (int i = 0; i < 29; i++) k->r[i] = c->x[i];
-        k->fp = c->x[29], k->lr = c->x[30], k->sp = c->sp, k->pc = t->act_pc ? t->act_pc : c->pc;
-        k->pstate = (uint32_t)c->nzcv;
-        memcpy(k->v, c->v, sizeof k->v);
-        k->fpcr = (uint32_t)c->fpcr, k->fpsr = (uint32_t)c->fpsr, k->tpidr = c->tpidr;
+        memset(&snap, 0, sizeof snap);
+        for (int i = 0; i < 29; i++) snap.r[i] = c->x[i];
+        snap.fp = c->x[29], snap.lr = c->x[30], snap.sp = c->sp, snap.pc = t->act_pc ? t->act_pc : c->pc;
+        snap.pstate = (uint32_t)c->nzcv;
+        memcpy(snap.v, c->v, sizeof snap.v);
+        snap.fpcr = (uint32_t)c->fpcr, snap.fpsr = (uint32_t)c->fpsr, snap.tpidr = c->tpidr;
+        have_snap = 1;
         if (!g_act_reads++)
             rt_log("kernel: first GetThreadContext3: thread %#x stopped at %s after %llu us (%llu parks so far)", t->handle,
-                   ldr_describe(k->pc, (char[96]){0}, 96), (unsigned long long)((kern_now_ns() - t0) / 1000),
+                   ldr_describe(snap.pc, (char[96]){0}, 96), (unsigned long long)((kern_now_ns() - t0) / 1000),
                    (unsigned long long)g_act_parks);
     }
     unlock();
+    if (have_snap) {
+        mem_thaw(out, sizeof snap);
+        mem_touch(out, sizeof snap);
+        memcpy(k, &snap, sizeof snap);
+    }
     kern_core_back(&away);
     return r;
 }

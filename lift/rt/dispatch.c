@@ -162,6 +162,8 @@ void rt_dispatch_init(const RtModule *mods, int count) {
 GuestFn rt_dispatch_lookup(uint64_t pc) {
     uint64_t i = __builtin_rotateright64(pc - D.lo, 2);   // a misaligned pc lands far above D.slots
     if (i < D.slots && D.slot[i]) return (GuestFn)(D.anchor + D.slot[i]);
+    uint64_t hi = __builtin_rotateright64(pc - RT_HOSTFN_BASE, 4);
+    if (hi < __atomic_load_n(&D.hostfn_slots, __ATOMIC_ACQUIRE)) return D.hostfn_entry;
     return g_ready ? host_lookup(pc) : NULL;
 }
 

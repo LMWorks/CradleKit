@@ -7,6 +7,7 @@
 
 #define PLAT_FP_RC_MASK (3u << 22)   // RMode: 0 nearest, 1 +inf, 2 -inf, 3 toward zero
 #define PLAT_FP_FZ (1u << 24)        // flush denormals to zero
+#define PLAT_FP_FTZ PLAT_FP_FZ
 #define PLAT_FP_DAZ 0u               // no separate denormals-are-zero flag; FPCR.FZ covers both
 
 static inline uint32_t plat_fp_get(void) {

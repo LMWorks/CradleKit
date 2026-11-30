@@ -460,9 +460,12 @@ There is no per-slot binding of textures, no generation switch in the core and n
   builder ends the pass before it), binds it, pushes its descriptors, dispatches (indirectly from a pool's bytes too)
   between two full barriers. A dispatch whose stage reads a c0 nobody gave (NVN 1's, which hos/nvn does not lay out)
   is skipped and counted, as before.
-- **Checks**: `t_core_vk` (every program's layout carries the pools' set; its draws as before) on KosmicKrisp,
-  lavapipe and MoltenVK; the translator's coverage; Raging Loop's route and AI: The Somnium Files' to its first
-  investigation, whose every texture now comes through the pools (below).
+- **Checks** (2026-12-01): `t_core_vk` on KosmicKrisp (296 checks), lavapipe (332) and MoltenVK (292), every
+  program's layout carrying the pools' set. Raging Loop's route, every texture through the pools: the 17 pictures
+  against nxnative's within 0.01-4.76 of 255 on the M4 (KosmicKrisp, pipelines) and 0.01-4.70 on the RTX 4060 (shader
+  objects), one pass a frame as before. AI: The Somnium Files to its first investigation on the M4 (KosmicKrisp): the
+  scenes nxnative shows, no draw skipped (231 shots against an earlier run's: median 3.4 of 255 at the closest frame,
+  the rest animation timing). Orbitals: its interface drawn, not yet its scenes (hos/README.md).
 
 ## Global memory (the guest page table)
 
@@ -495,8 +498,8 @@ lavapipe and MoltenVK, so the default stays at what the games register (ids far 
 
 ## Not done
 
-Compute hoisting and dispatches, feedback snapshots, write-back on `MemoryPoolInvalidateMappedRange`, the
-shadow and import memory modes, ASTC kept compressed (BC re-encode), depth and stencil uploads, storage buffers and images, texture
+Compute hoisting, NVN 1's dispatches (its c0), feedback snapshots, write-back on `MemoryPoolInvalidateMappedRange`, the
+shadow and import memory modes, ASTC kept compressed (BC re-encode), depth and stencil uploads, texture
 arrays, quads and line loops, the fixed-function alpha test, finer barriers and layouts, parallel replay, the
 submission scheduler, the Metal back end; a parallel offline prebuild (it builds one program at a time); stand-ins for
 a native geometry stage. A hoisted (not versioned) index write keeps no copy

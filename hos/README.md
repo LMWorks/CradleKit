@@ -53,10 +53,11 @@ the library reads: `TRACE` (svc, host, ipc, fs, sched, perf, all), `CONSOLE`, `T
 
 ## Not here yet
 
-NVN 2's resource model on the graphics core: `gfx_core.c` and gfx/core bind what NVN 1 games bind (textures and
-samplers per slot in bank 2, uniform buffers); an NVN 2 game's stages read texture handles from uniform data and
-storage buffers, images and texel buffers through the driver's bank 0, which the core's Vulkan back end leaves unbound
-("records not supported yet"), so Orbitals draws, presents and keeps running, but every picture is black.
+NVN 2's drawing on the graphics core is partial: textures, samplers and images go through the core's descriptor
+pools (gfx/core/README.md), compute dispatches run with c0 packed per dispatch (`gfx_core.c` `put_c0`), and storage
+buffers in graphics stages through the guest page table. Orbitals (2026-12-01, M4 KosmicKrisp and RTX 4060) draws its
+interface (the photosensitivity warning, the start prompt, the controller icons) but not the Unreal logo, the title
+logo or the background; NVN 1's image slots and NVN 2's graphics push constants are not given to the core yet.
 From DKB Recomp's runtime, in the order they are needed: the Vulkan back end (with the window on `io/window` and the
 shaders through `gfx/shader`),
 the movie decoders beyond H.264 + AAC in CPU output (`services/ov_movie.c`: VP9, the native texture mode), the software keyboard on `io/`, the probes that were game-free (kernel, IPC, the fs save

@@ -8,14 +8,25 @@ inline helpers in rt/simd.h with constant fields (sizes, lanes, ops), so clang f
 switches. Covers ARMv8.0-A + Crypto + CRC32 (the Switch's Cortex-A57), and of the later classes what the games use
 (UDOT/SDOT, FP16 FABS/FNEG); other unallocated or later-architecture encodings (FP16 arithmetic, RDM, FCMA, JSCVT,
 ...) raise Unsupported.
+
+Each instruction is built as a cradlelift/sem.py tree (the IR backend lowers it); its C text is what this file wrote
+as text before, byte for byte. Helper calls carry their result types from cradlelift/helpers.py.
 """
-from .lifter import COND_NAMES, Unsupported, W, X, XS, bits, extend_expr, hx, mark_text, set_reg, sext
-from .sem import U32, Call, dec
+from . import helpers
+from .lifter import (COND_NAMES, EA, REGS, Unsupported, W, X, XS, bits, extend_expr, mark_node, offset, set_reg,
+                     sext)
+from .sem import (CPU, F32, F64, U8, U16, U32, U64, U128, VEC, Assign, Bin, Block, Call, Cast, Cond, Decl, Do, Field,
+                  Index, Lane, Lit, Load, Paren, Select, Seq, Store, Sym, TName, Un, Var, VecLit, VFull, dec, hxl)
+
+
+def H(name, *args):
+    """A call of an rt/simd.h helper, typed from cradlelift/helpers.py."""
+    return Call(name, list(args), helpers.result(name))
 
 
 def lop(name, u=0):
-    """C name of a lane op (enum in rt/simd.h), with the unsigned flag."""
-    return f'LOP_{name}' + (' | LOP_U' if u else '')
+    """A lane op (enum in rt/simd.h), with the unsigned flag."""
+    return Sym(f'LOP_{name}' + (' | LOP_U' if u else ''))
 
 
 def vu(sz):
@@ -31,24 +42,44 @@ def ut(sz):
 
 
 def VR(T, n):
-    return f'VREG({T}, {n})'
+    """VREG(T, n): V register n as the vector type T."""
+    return Call('VREG', [TName(T), dec(n)], VEC[T])
 
 
 def VQ(T, Q, n):
-    return f'VREG({T}, {n})' if Q else f'VQ({T}, 0, {n})'
+    """VQ(T, 0, n): the low half, the upper half zero; VREG when Q."""
+    return VR(T, n) if Q else Call('VQ', [TName(T), dec(0), dec(n)], VEC[T])
 
 
 def VWr(T, Q, d, e):
-    return f'VW({T}, {Q}, {d}, {e});'
+    """VW(T, Q, d, e); writes e to V register d, the upper half zero unless Q."""
+    return Do(Call('VW', [TName(T), dec(Q), dec(d), e], None))
+
+
+def V(view, n):
+    """A scalar view of lane 0 (VS8..VS64, VSF32, VSF64) or the upper 64 bits (VHI64) of V register n."""
+    return Call(view, [dec(n)], VIEW_T[view])
+
+
+VIEW_T = {'VS8': U8, 'VS16': U16, 'VS32': U32, 'VS64': U64, 'VSF32': F32, 'VSF64': F64, 'VHI64': U64}
+
+
+def fpset(name, d, e):
+    """FP_SETS(d, e); / FP_SETD(d, e);: a float or double into V register d, the rest zero."""
+    return Do(Call(name, [dec(d), e], None))
 
 
 def cond(c):
-    return f'COND_{COND_NAMES[c].upper()}(c)' if c < 14 else '1'
+    return Cond(c) if c < 14 else dec(1)
+
+
+def vzero(T):
+    return VecLit(T, [])
 
 
 def gen(op, sz, ne, d, szd, offd, keep, n, szn, offn, m=-1, szm=0, offm=0, bidx=-1, bimm=0):
-    return (f'sl_gen(c, {op}, {sz}, {ne}, {d}, {szd}, {offd}, {keep}, {n}, {szn}, {offn}, {m}, {szm}, {offm}, '
-            f'{bidx}, {hx(bimm)});')
+    return Do(H('sl_gen', CPU, op, *(dec(x) for x in (sz, ne, d, szd, offd, keep, n, szn, offn, m, szm, offm, bidx)),
+                hxl(bimm)))
 
 
 def same(op, sz, ne, d, n, m=-1, bimm=0, bidx=-1):
@@ -61,12 +92,45 @@ def lanes(Q, sz):
 
 
 def shuf(T, a, b, idx):
-    return f'SHUF({a}, {b}, {", ".join(str(i) for i in idx)})'
+    return Call('SHUF', [a, b] + [dec(i) for i in idx], VEC[T])
 
 
 def u128(v):
     lo, hi = v & ((1 << 64) - 1), v >> 64
-    return f'((u128){hx(hi)} << 64 | {hx(lo)})' if hi else hx(lo)
+    return Paren(Bin('|', Bin('<<', Cast('u128', hxl(hi)), dec(64)), hxl(lo))) if hi else hxl(lo)
+
+
+def ints(*xs):
+    return [dec(x) for x in xs]
+
+
+ONES = Un('~', Lit(0, '0ull', U64))   # ~0ull
+
+
+def neg(F, x):
+    return Call(f'neg_{F}', [x], F32 if F == 's' else F64)
+
+
+def vneg(F, x):
+    return Call(f'vneg_{F}', [x], VEC['vf32' if F == 's' else 'vf64'])
+
+
+def svfop(F, fop, Q, d, a, b, c3):
+    """SV_FOP_S(op, Q, d, a, b, c); / SV_FOP_D: a vector FP operation written to V register d."""
+    return Do(Call(f'SV_FOP_{F.upper()}', [Sym(fop), dec(Q), dec(d), a, b, c3], None))
+
+
+SIGN = {0: Lit(0x80000000, '0x80000000u', U32), 1: Lit(0x8000000000000000, '0x8000000000000000ull', U64)}
+
+
+def lane0(d, e):
+    """c->v[d] = (uint64_t)((e)[0]); the scalar form of a vector expression."""
+    return Assign(VFull(d), Cast('uint64_t', Index(Paren(e), 0), paren=True))
+
+
+def mask_ones(x):
+    """(x) ? ~0ull : 0"""
+    return Select(Paren(x), ONES, dec(0))
 
 
 FT = {0: ('s', 'vf32', 'vu32', 'float', 'VSF32', 'VS32', 'FP_SETS'),
@@ -142,7 +206,8 @@ class SimdC:
         if opc != 0b01111:
             raise Unsupported('fp16 misc')
         x = VQ('vu16', Q, n)
-        return VWr('vu16', Q, d, f'{x} ^ (uint16_t)0x8000' if U else f'{x} & (uint16_t)0x7fff')
+        return VWr('vu16', Q, d, Bin('^', x, Cast('uint16_t', Lit(0x8000, '0x8000', (True, 32)))) if U else
+                   Bin('&', x, Cast('uint16_t', Lit(0x7fff, '0x7fff', (True, 32)))))
 
     # ------------------------------------------------------------ top level
 
@@ -230,20 +295,20 @@ class SimdC:
         opc = bits(w, 12, 5)
         if opc not in (4, 5, 6, 7):
             raise Unsupported('aes opcode')
-        return f'sv_aes(c, {opc - 4}, {bits(w, 0, 5)}, {bits(w, 5, 5)});'
+        return Do(H('sv_aes', CPU, *ints(opc - 4, bits(w, 0, 5), bits(w, 5, 5))))
 
     def crypto_sha3(self, w):
         if bits(w, 22, 2):
             raise Unsupported('sha size')
         opc, d, n, m = bits(w, 12, 3), bits(w, 0, 5), bits(w, 5, 5), bits(w, 16, 5)
         if opc < 3:
-            return f'sv_sha1hash(c, {opc}, {d}, {n}, {m});'
+            return Do(H('sv_sha1hash', CPU, *ints(opc, d, n, m)))
         if opc == 3:
-            return f'sv_sha_misc(c, 0, {d}, {n}, {m});'
+            return Do(H('sv_sha_misc', CPU, *ints(0, d, n, m)))
         if opc in (4, 5):
-            return f'sv_sha256hash(c, {int(opc == 4)}, {d}, {n}, {m});'
+            return Do(H('sv_sha256hash', CPU, *ints(int(opc == 4), d, n, m)))
         if opc == 6:
-            return f'sv_sha_misc(c, 3, {d}, {n}, {m});'
+            return Do(H('sv_sha_misc', CPU, *ints(3, d, n, m)))
         raise Unsupported('sha3 opcode')
 
     def crypto_sha2(self, w):
@@ -253,7 +318,7 @@ class SimdC:
         op = {0: 4, 1: 1, 2: 2}.get(opc)
         if op is None:
             raise Unsupported('sha2 opcode')
-        return f'sv_sha_misc(c, {op}, {d}, {n}, 0);'
+        return Do(H('sv_sha_misc', CPU, *ints(op, d, n, 0)))
 
     # ------------------------------------------------------------ copy / permute / table
 
@@ -271,7 +336,7 @@ class SimdC:
         if sz > 3:
             raise Unsupported('scalar dup size')
         d, n = bits(w, 0, 5), bits(w, 5, 5)
-        return f'c->v[{d}] = (({("uint8_t", "sa16", "sa32", "sa64")[sz]} *)&c->v[{n}])[{idx}];'
+        return Assign(VFull(d), Lane(('uint8_t', 'sa16', 'sa32', 'sa64')[sz], n, idx))
 
     def copy(self, w):
         Q, op, imm5, imm4 = bits(w, 30, 1), bits(w, 29, 1), bits(w, 16, 5), bits(w, 11, 4)
@@ -284,7 +349,7 @@ class SimdC:
             if not Q:
                 raise Unsupported('ins elem Q')
             idx2 = imm4 >> sz
-            return f'(({P} *)&c->v[{d}])[{idx}] = (({P} *)&c->v[{n}])[{idx2}];'
+            return Assign(Lane(P, d, idx), Lane(P, n, idx2))
         if imm4 == 0:  # DUP (element)
             if sz == 3 and not Q:
                 raise Unsupported('dup 1d')
@@ -293,20 +358,20 @@ class SimdC:
         if imm4 == 1:  # DUP (general)
             if sz == 3 and not Q:
                 raise Unsupported('dup 1d')
-            return VWr(vu(sz), Q, d, f'({vu(sz)}){{}} + ({ut(sz)}){X(n)}')
+            return VWr(vu(sz), Q, d, Bin('+', vzero(vu(sz)), Cast(ut(sz), X(n))))
         if imm4 == 3:  # INS (general)
             if not Q:
                 raise Unsupported('ins Q')
-            return f'(({P} *)&c->v[{d}])[{idx}] = ({ut(sz)}){X(n)};'
+            return Assign(Lane(P, d, idx), Cast(ut(sz), X(n)))
         if imm4 == 5:  # SMOV
             if sz >= 2 + Q:
                 raise Unsupported('smov size')
             st = ('int8_t', 'int16_t', 'int32_t')[sz]
-            return set_reg(Q, d, f'(uint64_t)(int64_t)({st})(({P} *)&c->v[{n}])[{idx}]')
+            return set_reg(Q, d, Cast('uint64_t', Cast('int64_t', Cast(st, Lane(P, n, idx)))))
         if imm4 == 7:  # UMOV
             if (Q and sz != 3) or (not Q and sz == 3):
                 raise Unsupported('umov size')
-            return set_reg(Q, d, f'(({P} *)&c->v[{n}])[{idx}]')
+            return set_reg(Q, d, Lane(P, n, idx))
         raise Unsupported('copy imm4')
 
     def permute(self, w):
@@ -344,7 +409,7 @@ class SimdC:
         Q, m, ln, op, n, d = bits(w, 30, 1), bits(w, 16, 5), bits(w, 13, 2), bits(w, 12, 1), bits(w, 5, 5), bits(w, 0, 5)
         if bits(w, 22, 2):
             raise Unsupported('tbl op2')
-        return f'sv_tbl(c, {Q}, {ln}, {op}, {d}, {n}, {m});'
+        return Do(H('sv_tbl', CPU, *ints(Q, ln, op, d, n, m)))
 
     # ------------------------------------------------------------ three same
 
@@ -369,46 +434,52 @@ class SimdC:
         if opc in (1, 5) and self.opt.fpsr:   # SQADD/UQADD/SQSUB/UQSUB lane by lane: a saturated lane sets QC
             return same(lop(('UQ' if U else 'SQ') + ('ADD' if opc == 1 else 'SUB')), sz, ne, d, n, m)
         if opc == 1:
-            return VWr(T, Q, d, f'({T})__builtin_elementwise_{"add"}_sat({x}, {y})')
+            return VWr(T, Q, d, Cast(T, Call('__builtin_elementwise_add_sat', [x, y], x.t)))
         if opc == 2:
             return same(lop('RHADD', U), sz, ne, d, n, m)
         if opc == 3:
             a64, b64, o64 = VR('vu64', n), VR('vu64', m), VR('vu64', d)
-            e = [[f'{a64} & {b64}', f'{a64} & ~{b64}', f'{a64} | {b64}', f'{a64} | ~{b64}'],
-                 [f'{a64} ^ {b64}', f'({o64} & {a64}) | (~{o64} & {b64})', f'({o64} & ~{b64}) | ({a64} & {b64})',
-                  f'({o64} & {b64}) | ({a64} & ~{b64})']][U][sz]
+            nb = Un('~', b64)
+            e = [[lambda: Bin('&', a64, b64), lambda: Bin('&', a64, nb), lambda: Bin('|', a64, b64),
+                  lambda: Bin('|', a64, nb)],
+                 [lambda: Bin('^', a64, b64),
+                  lambda: Bin('|', Bin('&', o64, a64, paren=True), Bin('&', Un('~', o64), b64, paren=True)),
+                  lambda: Bin('|', Bin('&', o64, nb, paren=True), Bin('&', a64, b64, paren=True)),
+                  lambda: Bin('|', Bin('&', o64, b64, paren=True), Bin('&', a64, nb, paren=True))]][U][sz]()
             return VWr('vu64', Q, d, e)
         if opc == 4:
             return same(lop('HSUB', U), sz, ne, d, n, m)
         if opc == 5:
-            return VWr(T, Q, d, f'({T})__builtin_elementwise_sub_sat({x}, {y})')
+            return VWr(T, Q, d, Cast(T, Call('__builtin_elementwise_sub_sat', [x, y], x.t)))
         if opc == 6:
-            return VWr(T, Q, d, f'({T})({x} > {y})')
+            return VWr(T, Q, d, Cast(T, Bin('>', x, y), paren=True))
         if opc == 7:
-            return VWr(T, Q, d, f'({T})({x} >= {y})')
+            return VWr(T, Q, d, Cast(T, Bin('>=', x, y), paren=True))
         if 8 <= opc <= 11:
             return same(lop(('SHL', 'QSHL', 'RSHL', 'QRSHL')[opc - 8], U), sz, ne, d, n, m)
         if opc == 12:
-            return VWr(T, Q, d, f'({T})__builtin_elementwise_max({x}, {y})')
+            return VWr(T, Q, d, Cast(T, Call('__builtin_elementwise_max', [x, y], x.t)))
         if opc == 13:
-            return VWr(T, Q, d, f'({T})__builtin_elementwise_min({x}, {y})')
+            return VWr(T, Q, d, Cast(T, Call('__builtin_elementwise_min', [x, y], x.t)))
         if opc in (14, 15):
-            e = f'({T})__builtin_elementwise_max({x}, {y}) - ({T})__builtin_elementwise_min({x}, {y})'
-            return VWr(T, Q, d, f'{o} + ({e})' if opc == 15 else e)
+            e = Bin('-', Cast(T, Call('__builtin_elementwise_max', [x, y], x.t)),
+                    Cast(T, Call('__builtin_elementwise_min', [x, y], x.t)))
+            return VWr(T, Q, d, Bin('+', o, Paren(e)) if opc == 15 else e)
         if opc == 16:
-            return VWr(T, Q, d, f'{a} {"-" if U else "+"} {b}')
+            return VWr(T, Q, d, Bin('-' if U else '+', a, b))
         if opc == 17:
-            return VWr(T, Q, d, f'({T})({a} == {b})' if U else f'({T})(({a} & {b}) != 0)')
+            return VWr(T, Q, d, Cast(T, Bin('==', a, b), paren=True) if U else
+                       Cast(T, Bin('!=', Bin('&', a, b, paren=True), dec(0)), paren=True))
         if sz == 3 and opc != 23:
             raise Unsupported('3same size')
         if opc == 18:
-            return VWr(T, Q, d, f'{o} {"-" if U else "+"} {a} * {b}')
+            return VWr(T, Q, d, Bin('-' if U else '+', o, Bin('*', a, b)))
         if opc == 19:
             if U:
                 if sz:
                     raise Unsupported('pmul size')
                 return same(lop('PMUL'), 0, ne, d, n, m)
-            return VWr(T, Q, d, f'{a} * {b}')
+            return VWr(T, Q, d, Bin('*', a, b))
         if opc in (20, 21, 23):
             if opc == 23 and U:
                 raise Unsupported('addp U')
@@ -416,8 +487,8 @@ class SimdC:
             A, B = (a, b) if (U or opc == 23) else (sa, sb)
             L, R = shuf(T, A, B, ev), shuf(T, A, B, od)
             if opc == 23:
-                return VWr(T, Q, d, f'({T})({L} + {R})')
-            return VWr(T, Q, d, f'({T})__builtin_elementwise_{"max" if opc == 20 else "min"}({L}, {R})')
+                return VWr(T, Q, d, Cast(T, Bin('+', L, R), paren=True))
+            return VWr(T, Q, d, Cast(T, Call(f'__builtin_elementwise_{"max" if opc == 20 else "min"}', [L, R], L.t)))
         if opc == 22:
             if sz not in (1, 2):
                 raise Unsupported('sqdmulh size')
@@ -445,19 +516,19 @@ class SimdC:
             return same(lop('SQRDMULH' if U else 'SQDMULH'), sz, 1, d, n, m)
         if sz != 3:
             raise Unsupported('scalar 3same size')
-        a, b = f'VS64({n})', f'VS64({m})'
-        sa, sb = f'(int64_t)VS64({n})', f'(int64_t)VS64({m})'
+        a, b = V('VS64', n), V('VS64', m)
+        sa, sb = Cast('int64_t', a), Cast('int64_t', b)
         x, y = (a, b) if U else (sa, sb)
         if opc == 6:
-            return f'c->v[{d}] = ({x} > {y}) ? ~0ull : 0;'
+            return Assign(VFull(d), mask_ones(Bin('>', x, y)))
         if opc == 7:
-            return f'c->v[{d}] = ({x} >= {y}) ? ~0ull : 0;'
+            return Assign(VFull(d), mask_ones(Bin('>=', x, y)))
         if opc in (8, 10):
             return same(lop('SHL' if opc == 8 else 'RSHL', U), 3, 1, d, n, m)
         if opc == 16:
-            return f'c->v[{d}] = (uint64_t)({a} {"-" if U else "+"} {b});'
+            return Assign(VFull(d), Cast('uint64_t', Bin('-' if U else '+', a, b), paren=True))
         if opc == 17:
-            return f'c->v[{d}] = ({a} == {b}) ? ~0ull : 0;' if U else f'c->v[{d}] = ({a} & {b}) ? ~0ull : 0;'
+            return Assign(VFull(d), mask_ones(Bin('==' if U else '&', a, b)))
         raise Unsupported('scalar 3same opcode')
 
     def three_same_fp(self, w, scalar):
@@ -470,27 +541,27 @@ class SimdC:
         if key in FCMP3:
             cop = FCMP3[key]
             if scalar:
-                return (f'c->v[{d}] = ({ut(2 + sz)})vcmp_{F}(c, {cop}, ({VT}){{{SF}({n})}}, '
-                        f'({VT}){{{SF}({m})}})[0];')
-            return VWr(VU, Q, d, f'vcmp_{F}(c, {cop}, {VQ(VT, Q, n)}, {VQ(VT, Q, m)})')
+                return Assign(VFull(d), Cast(ut(2 + sz), Index(H(f'vcmp_{F}', CPU, dec(cop), VecLit(VT, [V(SF, n)]),
+                                                                  VecLit(VT, [V(SF, m)])), 0)))
+            return VWr(VU, Q, d, H(f'vcmp_{F}', CPU, dec(cop), VQ(VT, Q, n), VQ(VT, Q, m)))
         if scalar:
             if key not in ((0, 0, 0b11011), (0, 0, 0b11111), (0, 1, 0b11111), (1, 1, 0b11010)):
                 raise Unsupported('scalar fp 3same')
             fop = FOP3[key]
-            x = f'neg_{F}({SF}({n}))' if fop in ('FOP_RECPS', 'FOP_RSQRTS') else f'{SF}({n})'
-            return f'{SET}({d}, op_{F}(c, {fop}, {x}, {SF}({m}), 0));'
+            x = neg(F, V(SF, n)) if fop in ('FOP_RECPS', 'FOP_RSQRTS') else V(SF, n)
+            return fpset(SET, d, H(f'op_{F}', CPU, Sym(fop), x, V(SF, m), dec(0)))
         A, B = VQ(VT, Q, n), VQ(VT, Q, m)
         if key in FPAIRV:
             ev, od = self._pair_idx(Q, 2 + sz)
-            return f'SV_FOP_{F.upper()}({FPAIRV[key]}, {Q}, {d}, {shuf(VT, A, B, ev)}, {shuf(VT, A, B, od)}, ({VT}){{}});'
+            return svfop(F, FPAIRV[key], Q, d, shuf(VT, A, B, ev), shuf(VT, A, B, od), vzero(VT))
         if U == 0 and opc == 0b11001:  # FMLA / FMLS: the multiplicand is negated for FMLS
-            return f'SV_FOP_{F.upper()}(FOP_MADD, {Q}, {d}, {VQ(VT, Q, d)}, {f"vneg_{F}({A})" if a_ else A}, {B});'
+            return svfop(F, 'FOP_MADD', Q, d, VQ(VT, Q, d), vneg(F, A) if a_ else A, B)
         fop = FOP3.get(key)
         if fop is None:
             raise Unsupported('fp 3same opcode')
         if fop in ('FOP_RECPS', 'FOP_RSQRTS'):
-            A = f'vneg_{F}({A})'
-        return f'SV_FOP_{F.upper()}({fop}, {Q}, {d}, {A}, {B}, ({VT}){{}});'
+            A = vneg(F, A)
+        return svfop(F, fop, Q, d, A, B, vzero(VT))
 
     # ------------------------------------------------------------ three different
 
@@ -506,7 +577,7 @@ class SimdC:
             if U:
                 raise Unsupported('pmull U')
             if sz == 3:
-                return f'sl_pmull64(c, {Q}, {d}, {n}, {m});'
+                return Do(H('sl_pmull64', CPU, *ints(Q, d, n, m)))
             if sz:
                 raise Unsupported('pmull size')
         if sz == 3 or opc == 15:
@@ -554,7 +625,7 @@ class SimdC:
         if opc in (2, 6):
             if sz == 3:
                 raise Unsupported('addlp size')
-            return f'sl_addlp(c, {U}, {int(opc == 6)}, {Q}, {sz}, {d}, {n});'
+            return Do(H('sl_addlp', CPU, *ints(U, int(opc == 6), Q, sz, d, n)))
         if opc == 3:
             return same(lop('USQADD' if U else 'SUQADD'), sz, ne, d, n)
         if opc == 4:
@@ -567,7 +638,7 @@ class SimdC:
                     raise Unsupported('cnt size')
                 return same(lop('CNT'), 0, ne, d, n)
             if sz == 0:
-                return VWr('vu64', Q, d, f'~{VR("vu64", n)}')
+                return VWr('vu64', Q, d, Un('~', VR('vu64', n)))
             if sz == 1:
                 return same(lop('RBIT'), 0, lanes(Q, 0), d, n)
             raise Unsupported('not/rbit size')
@@ -575,15 +646,16 @@ class SimdC:
             return same(lop('SQNEG' if U else 'SQABS'), sz, ne, d, n)
         a, sa = VR(T, n), VR(S, n)
         if opc == 8:
-            return VWr(T, Q, d, f'({T})({sa} {">=" if U else ">"} 0)')
+            return VWr(T, Q, d, Cast(T, Bin('>=' if U else '>', sa, dec(0)), paren=True))
         if opc == 9:
-            return VWr(T, Q, d, f'({T})({sa} {"<=" if U else "=="} 0)')
+            return VWr(T, Q, d, Cast(T, Bin('<=' if U else '==', sa, dec(0)), paren=True))
         if opc == 10 and not U:
-            return VWr(T, Q, d, f'({T})({sa} < 0)')
+            return VWr(T, Q, d, Cast(T, Bin('<', sa, dec(0)), paren=True))
         if opc == 11:
             if U:
-                return VWr(T, Q, d, f'-{a}')
-            return VWr(T, Q, d, f'(({T}){sa} ^ ({T})({sa} >> {(8 << sz) - 1})) - ({T})({sa} >> {(8 << sz) - 1})')
+                return VWr(T, Q, d, Un('-', a))
+            sgn = Cast(T, Bin('>>', sa, dec((8 << sz) - 1)), paren=True)
+            return VWr(T, Q, d, Bin('-', Bin('^', Cast(T, sa), sgn, paren=True), sgn))
         if opc in (0b10010, 0b10100):  # XTN / SQXTUN / SQXTN / UQXTN
             if sz == 3:
                 raise Unsupported('xtn size')
@@ -609,15 +681,17 @@ class SimdC:
             return gen(lop(op), sz, 1, d, sz, 0, 0, n, sz + 1, 0)
         if sz != 3:
             raise Unsupported('scalar misc size')
-        a, sa = f'VS64({n})', f'(int64_t)VS64({n})'
+        a = V('VS64', n)
+        sa = Cast('int64_t', a)
         if opc == 8:
-            return f'c->v[{d}] = ({sa} {">=" if U else ">"} 0) ? ~0ull : 0;'
+            return Assign(VFull(d), mask_ones(Bin('>=' if U else '>', sa, dec(0))))
         if opc == 9:
-            return f'c->v[{d}] = ({sa} {"<=" if U else "=="} 0) ? ~0ull : 0;'
+            return Assign(VFull(d), mask_ones(Bin('<=' if U else '==', sa, dec(0))))
         if opc == 10 and not U:
-            return f'c->v[{d}] = ({sa} < 0) ? ~0ull : 0;'
+            return Assign(VFull(d), mask_ones(Bin('<', sa, dec(0))))
         if opc == 11:
-            return f'c->v[{d}] = (uint64_t)-{a};' if U else f'c->v[{d}] = ({sa} < 0) ? (uint64_t)-{a} : {a};'
+            na = Cast('uint64_t', Un('-', a))
+            return Assign(VFull(d), na if U else Select(Paren(Bin('<', sa, dec(0))), na, a))
         raise Unsupported('scalar misc opcode')
 
     def misc2_fp(self, w, scalar):
@@ -632,13 +706,13 @@ class SimdC:
                 if not sz:
                     raise Unsupported('fcvtxn size')
                 if scalar:
-                    return f'FP_SETS({d}, simd_d2s_odd(c, VSF64({n})));'
-                return f'sv_fcvtn(c, 1, {Q}, 1, {d}, {n});'
+                    return fpset('FP_SETS', d, H('simd_d2s_odd', CPU, V('VSF64', n)))
+                return Do(H('sv_fcvtn', CPU, *ints(1, Q, 1, d, n)))
             if scalar or U:
                 raise Unsupported('fcvtn/l')
             if opc == 0b10110:
-                return f'sv_fcvtn(c, {sz}, {Q}, 0, {d}, {n});'
-            return f'sv_fcvtl(c, {sz}, {Q}, {d}, {n});'
+                return Do(H('sv_fcvtn', CPU, *ints(sz, Q, 0, d, n)))
+            return Do(H('sv_fcvtl', CPU, *ints(sz, Q, d, n)))
         if not scalar and sz and not Q:
             raise Unsupported('fp misc 2d Q')
         x = VQ(VT, Q, n)
@@ -648,32 +722,32 @@ class SimdC:
             if opc == 0b01111:  # FABS / FNEG
                 if scalar:
                     raise Unsupported('scalar fabs')
-                mask = '0x80000000u' if not sz else '0x8000000000000000ull'
-                return VWr(VU, Q, d, f'{VR(VU, n)} ^ {mask}' if U else f'{VR(VU, n)} & ~{mask}')
+                mask = SIGN[sz]
+                return VWr(VU, Q, d, Bin('^', VR(VU, n), mask) if U else Bin('&', VR(VU, n), Un('~', mask)))
             cop = {(0b01100, 0): (2, 0), (0b01100, 1): (1, 0), (0b01101, 0): (0, 0), (0b01101, 1): (1, 1),
                    (0b01110, 0): (2, 1)}.get((opc, U))
             if cop is None:
                 raise Unsupported('fcm zero')
             op, swap = cop
             if scalar:
-                a, b = f'({VT}){{{SF}({n})}}', f'({VT}){{}}'
+                a, b = VecLit(VT, [V(SF, n)]), vzero(VT)
                 if swap:
                     a, b = b, a
-                return f'c->v[{d}] = ({ut(2 + sz)})vcmp_{F}(c, {op}, {a}, {b})[0];'
-            a, b = x, f'({VT}){{}}'
+                return Assign(VFull(d), Cast(ut(2 + sz), Index(H(f'vcmp_{F}', CPU, dec(op), a, b), 0)))
+            a, b = x, vzero(VT)
             if swap:
                 a, b = b, a
-            return VWr(VU, Q, d, f'vcmp_{F}(c, {op}, {a}, {b})')
+            return VWr(VU, Q, d, H(f'vcmp_{F}', CPU, dec(op), a, b))
         if opc == 0b11111:
             if not a_:
                 raise Unsupported('fp misc 11111')
             if U:
                 if scalar:
                     raise Unsupported('scalar fsqrt')
-                return f'SV_FOP_{F.upper()}(FOP_SQRT, {Q}, {d}, {x}, {x}, ({VT}){{}});'
+                return svfop(F, 'FOP_SQRT', Q, d, x, x, vzero(VT))
             if not scalar:
                 raise Unsupported('vector frecpx')
-            return f'{SET}({d}, recpx_{F}(c, {SF}({n})));'
+            return fpset(SET, d, H(f'recpx_{F}', CPU, V(SF, n)))
         if opc in (0b11000, 0b11001):  # FRINT*
             if scalar:
                 raise Unsupported('scalar frint')
@@ -681,12 +755,12 @@ class SimdC:
                 (U, a_, opc & 1))
             if rm is None:
                 raise Unsupported('frint')
-            return VWr(VT, Q, d, f'vfrint_{F}(c, {x}, {rm})')
+            return VWr(VT, Q, d, H(f'vfrint_{F}', CPU, x, dec(rm)))
         if opc in (0b11010, 0b11011) or (opc == 0b11100 and not a_):  # FCVT[NPMZA][SU]
             rm = {(0b11010, 0): 0, (0b11010, 1): 1, (0b11011, 0): 2, (0b11011, 1): 3, (0b11100, 0): 4}[(opc, a_)]
             if scalar:
-                return f'c->v[{d}] = ({ut(2 + sz)})toint_{F}(c, {SF}({n}), {rm}, 0, {32 << sz}, {U});'
-            return VWr(VU, Q, d, f'vtoint_{F}(c, {x}, {rm}, 0, {U})')
+                return Assign(VFull(d), Cast(ut(2 + sz), H(f'toint_{F}', CPU, V(SF, n), *ints(rm, 0, 32 << sz, U))))
+            return VWr(VU, Q, d, H(f'vtoint_{F}', CPU, x, *ints(rm, 0, U)))
         if opc == 0b11100:  # URECPE / URSQRTE
             if scalar or sz:
                 raise Unsupported('urecpe')
@@ -694,14 +768,14 @@ class SimdC:
         if opc == 0b11101:
             if not a_:  # SCVTF / UCVTF
                 if scalar:
-                    return f'{SET}({d}, fromint_{F}(c, {SU}({n}), {32 << sz}, {U}, 0));'
+                    return fpset(SET, d, H(f'fromint_{F}', CPU, V(SU, n), *ints(32 << sz, U, 0)))
                 src = VQ(VU, Q, n) if self.opt.fpsr else VR(VU, n)   # (options.fpsr: no flags from the upper half)
-                return VWr(VT, Q, d, f'vfromint_{F}(c, {src}, 0, {U})')
+                return VWr(VT, Q, d, H(f'vfromint_{F}', CPU, src, *ints(0, U)))
             if scalar:  # FRECPE / FRSQRTE
-                return f'{SET}({d}, {"rsqrte" if U else "recpe"}_{F}(c, {SF}({n})));'
+                return fpset(SET, d, H(f'{"rsqrte" if U else "recpe"}_{F}', CPU, V(SF, n)))
             if self.opt.fpsr:   # the Q lanes only: a zero upper lane would raise DZC
-                return VWr(VT, Q, d, f'v{"rsqrte" if U else "recpe"}q_{F}(c, {x}, {Q})')
-            return VWr(VT, Q, d, f'v{"rsqrte" if U else "recpe"}_{F}(c, {x})')
+                return VWr(VT, Q, d, H(f'v{"rsqrte" if U else "recpe"}q_{F}', CPU, x, dec(Q)))
+            return VWr(VT, Q, d, H(f'v{"rsqrte" if U else "recpe"}_{F}', CPU, x))
         raise Unsupported('fp misc opcode')
 
     # ------------------------------------------------------------ across lanes / pairwise
@@ -715,24 +789,24 @@ class SimdC:
                 raise Unsupported('fp across size')
             fop = {(0b01100, 0): 'FOP_MAXNM', (0b01100, 1): 'FOP_MINNM', (0b01111, 0): 'FOP_MAX',
                    (0b01111, 1): 'FOP_MIN'}[(opc, sz >> 1)]
-            return f'sv_fred_s(c, {fop}, {d}, {n});'
+            return Do(H('sv_fred_s', CPU, Sym(fop), *ints(d, n)))
         op = {0b00011: 1, 0b01010: 2, 0b11010: 3, 0b11011: 0}.get(opc)
         if op is None or (op == 0 and U) or sz == 3 or (sz == 2 and not Q):
             raise Unsupported('across')
-        return f'sl_across(c, {op}, {U}, {Q}, {sz}, {d}, {n});'
+        return Do(H('sl_across', CPU, *ints(op, U, Q, sz, d, n)))
 
     def scalar_pairwise(self, w):
         U, sz, opc, n, d = bits(w, 29, 1), bits(w, 22, 2), bits(w, 12, 5), bits(w, 5, 5), bits(w, 0, 5)
         if not U:
             if opc == 0b11011 and sz == 3:
-                return f'c->v[{d}] = (uint64_t)(VS64({n}) + VHI64({n}));'
+                return Assign(VFull(d), Cast('uint64_t', Bin('+', V('VS64', n), V('VHI64', n)), paren=True))
             raise Unsupported('scalar pairwise')
         fop = {(0b01100, 0): 'FOP_MAXNM', (0b01100, 1): 'FOP_MINNM', (0b01101, 0): 'FOP_ADD',
                (0b01111, 0): 'FOP_MAX', (0b01111, 1): 'FOP_MIN'}.get((opc, sz >> 1))
         if fop is None:
             raise Unsupported('scalar fp pairwise')
         F, VT, VU, T, SF, SU, SET = FT[sz & 1]
-        return f'{SET}({d}, pair_{F}(c, {fop}, {VR(VT, n)}[0], {VR(VT, n)}[1]));'
+        return fpset(SET, d, H(f'pair_{F}', CPU, Sym(fop), Index(VR(VT, n), 0), Index(VR(VT, n), 1)))
 
     # ------------------------------------------------------------ modified immediate
 
@@ -748,12 +822,12 @@ class SimdC:
         if (c4 < 8 and c4 & 1) or (8 <= c4 < 12 and c4 & 1):  # ORR / BIC
             if op:
                 imm = ~imm & ((1 << 64) - 1)
-                return VWr('vu64', Q, d, f'{VR("vu64", d)} & {hx(imm)}')
-            return VWr('vu64', Q, d, f'{VR("vu64", d)} | {hx(imm)}')
+                return VWr('vu64', Q, d, Bin('&', VR('vu64', d), hxl(imm)))
+            return VWr('vu64', Q, d, Bin('|', VR('vu64', d), hxl(imm)))
         if op and not (c4 == 14 or c4 == 15):  # MVNI
             imm = ~imm & ((1 << 64) - 1)
         v = imm | (imm << 64) if Q else imm
-        return f'c->v[{d}] = {u128(v)};'
+        return Assign(VFull(d), u128(v))
 
     # ------------------------------------------------------------ shift by immediate
 
@@ -779,12 +853,12 @@ class SimdC:
             fb = rsh
             if opc == 0b11100:
                 if scalar:
-                    return f'{SET}({d}, fromint_{F}(c, {SU}({n}), {es}, {U}, {fb}));'
+                    return fpset(SET, d, H(f'fromint_{F}', CPU, V(SU, n), *ints(es, U, fb)))
                 src = VQ(VU, Q, n) if self.opt.fpsr else VR(VU, n)
-                return VWr(VT, Q, d, f'vfromint_{F}(c, {src}, {fb}, {U})')
+                return VWr(VT, Q, d, H(f'vfromint_{F}', CPU, src, *ints(fb, U)))
             if scalar:
-                return f'c->v[{d}] = ({ut(sz)})toint_{F}(c, {SF}({n}), 3, {fb}, {es}, {U});'
-            return VWr(VU, Q, d, f'vtoint_{F}(c, {VQ(VT, Q, n)}, 3, {fb}, {U})')
+                return Assign(VFull(d), Cast(ut(sz), H(f'toint_{F}', CPU, V(SF, n), *ints(3, fb, es, U))))
+            return VWr(VU, Q, d, H(f'vtoint_{F}', CPU, VQ(VT, Q, n), *ints(3, fb, U)))
         if narrow:
             if sz == 3:
                 raise Unsupported('narrow shift size')
@@ -808,12 +882,12 @@ class SimdC:
         T, S = vu(sz), vs(sz)
         if opc in (0, 2):  # SSHR/USHR, SSRA/USRA
             if U:
-                e = f'({T}){{}}' if rsh >= es else f'({VR(T, n)} >> {rsh})'
+                e = vzero(T) if rsh >= es else Bin('>>', VR(T, n), dec(rsh), paren=True)
             else:
-                e = f'({T})({VR(S, n)} >> {min(rsh, es - 1)})'
+                e = Cast(T, Bin('>>', VR(S, n), dec(min(rsh, es - 1))), paren=True)
             if opc == 2:
-                e = f'{VR(T, d)} + {e}'
-            return VWr(T, Q, d, e) if not scalar else f'c->v[{d}] = (uint64_t)(({e})[0]);'
+                e = Bin('+', VR(T, d), e)
+            return VWr(T, Q, d, e) if not scalar else lane0(d, e)
         if opc in (4, 6):
             return same(lop('RSHRI' if opc == 4 else 'RSRAI', U), sz, ne, d, n, -1, rsh)
         if opc == 8:
@@ -823,8 +897,8 @@ class SimdC:
         if opc == 10:
             if U:
                 return same(lop('SLI'), sz, ne, d, n, -1, lsh)
-            e = f'{VR(T, n)} << {lsh}'
-            return VWr(T, Q, d, e) if not scalar else f'c->v[{d}] = (uint64_t)(({e})[0]);'
+            e = Bin('<<', VR(T, n), dec(lsh))
+            return VWr(T, Q, d, e) if not scalar else lane0(d, e)
         if opc == 12:
             if not U:
                 raise Unsupported('sqshlu U')
@@ -842,15 +916,15 @@ class SimdC:
         Q, U, sz, m, opc, n, d = (bits(w, 30, 1), bits(w, 29, 1), bits(w, 22, 2), bits(w, 16, 5), bits(w, 11, 4),
                                   bits(w, 5, 5), bits(w, 0, 5))
         if opc == 2 and sz == 2:
-            return f'c->v[{d}] = simd_dot(c->v[{d}], c->v[{n}], c->v[{m}], {1 - U}, -1, {Q});'
+            return Assign(VFull(d), H('simd_dot', VFull(d), VFull(n), VFull(m), *ints(1 - U, -1, Q)))
         raise Unsupported('simd three same extra')
 
     def indexed(self, w, scalar=False):
-        Q, U, sz, L, M, rm, opc, H, n, d = (bits(w, 30, 1), bits(w, 29, 1), bits(w, 22, 2), bits(w, 21, 1),
+        Q, U, sz, L, M, rm, opc, H_, n, d = (bits(w, 30, 1), bits(w, 29, 1), bits(w, 22, 2), bits(w, 21, 1),
                                            bits(w, 20, 1), bits(w, 16, 4), bits(w, 12, 4), bits(w, 11, 1),
                                            bits(w, 5, 5), bits(w, 0, 5))
         if opc == 14 and sz == 2 and not scalar:   # UDOT/SDOT (by element): Vm's 4-byte group H:L
-            return f'c->v[{d}] = simd_dot(c->v[{d}], c->v[{n}], c->v[{(M << 4) | rm}], {1 - U}, {(H << 1) | L}, {Q});'
+            return Assign(VFull(d), H('simd_dot', VFull(d), VFull(n), VFull((M << 4) | rm), *ints(1 - U, (H_ << 1) | L, Q)))
         fp = opc in (1, 5, 9) and not (U and opc != 9)
         if fp:
             if sz < 2:
@@ -859,28 +933,28 @@ class SimdC:
             if fsz:
                 if L:
                     raise Unsupported('indexed L')
-                idx = H
+                idx = H_
             else:
-                idx = (H << 1) | L
+                idx = (H_ << 1) | L
             m = (M << 4) | rm
             if not scalar and fsz and not Q:
                 raise Unsupported('indexed 2d Q')
             F, VT, VU, T, SF, SU, SET = FT[fsz]
             if scalar:
-                el = f'{VR(VT, m)}[{idx}]'
+                el = Index(VR(VT, m), idx)
                 if opc == 9:
-                    return f'{SET}({d}, op_{F}(c, {"FOP_MULX" if U else "FOP_MUL"}, {SF}({n}), {el}, 0));'
-                x = f'{SF}({n})' if opc == 1 else f'neg_{F}({SF}({n}))'
-                return f'{SET}({d}, op_{F}(c, FOP_MADD, {SF}({d}), {x}, {el}));'
-            el = f'vsplat_{F}({VR(VT, m)}, {idx}, {Q})'
+                    return fpset(SET, d, H(f'op_{F}', CPU, Sym('FOP_MULX' if U else 'FOP_MUL'), V(SF, n), el, dec(0)))
+                x = V(SF, n) if opc == 1 else neg(F, V(SF, n))
+                return fpset(SET, d, H(f'op_{F}', CPU, Sym('FOP_MADD'), V(SF, d), x, el))
+            el = Call(f'vsplat_{F}', [VR(VT, m), dec(idx), dec(Q)], VEC[VT])
             if opc == 9:
-                return f'SV_FOP_{F.upper()}({"FOP_MULX" if U else "FOP_MUL"}, {Q}, {d}, {VQ(VT, Q, n)}, {el}, ({VT}){{}});'
-            x = VQ(VT, Q, n) if opc == 1 else f'vneg_{F}({VQ(VT, Q, n)})'
-            return f'SV_FOP_{F.upper()}(FOP_MADD, {Q}, {d}, {VQ(VT, Q, d)}, {x}, {el});'
+                return svfop(F, 'FOP_MULX' if U else 'FOP_MUL', Q, d, VQ(VT, Q, n), el, vzero(VT))
+            x = VQ(VT, Q, n) if opc == 1 else vneg(F, VQ(VT, Q, n))
+            return svfop(F, 'FOP_MADD', Q, d, VQ(VT, Q, d), x, el)
         if sz == 1:
-            idx, m = (H << 2) | (L << 1) | M, rm
+            idx, m = (H_ << 2) | (L << 1) | M, rm
         elif sz == 2:
-            idx, m = (H << 1) | L, (M << 4) | rm
+            idx, m = (H_ << 1) | L, (M << 4) | rm
         else:
             raise Unsupported('indexed size')
         T = vu(sz)
@@ -895,9 +969,9 @@ class SimdC:
         ne = lanes(Q, sz)
         el = shuf(T, VR(T, m), VR(T, m), [idx] * (16 >> sz))
         if (U, opc) == (0, 8):
-            return VWr(T, Q, d, f'{VR(T, n)} * {el}')
+            return VWr(T, Q, d, Bin('*', VR(T, n), el))
         if (U, opc) in ((1, 0), (1, 4)):
-            return VWr(T, Q, d, f'{VR(T, d)} {"+" if opc == 0 else "-"} {VR(T, n)} * {el}')
+            return VWr(T, Q, d, Bin('+' if opc == 0 else '-', VR(T, d), Bin('*', VR(T, n), el)))
         if (U, opc) in ((0, 12), (0, 13)):
             return same(lop('SQDMULH' if opc == 12 else 'SQRDMULH'), sz, ne, d, n, m, 0, idx)
         lng = {2: 'MLAL', 6: 'MLSL', 10: 'MULL', 3: 'SQDMLAL', 7: 'SQDMLSL', 11: 'SQDMULL'}.get(opc)
@@ -921,7 +995,7 @@ class SimdC:
         d, n, m, a = bits(w, 0, 5), bits(w, 5, 5), bits(w, 16, 5), bits(w, 10, 5)
         F = FT[t][0]
         na, nn = o1, o1 ^ o0  # FMADD 00, FMSUB 01 (-n), FNMADD 10 (-a, -n), FNMSUB 11 (-a)
-        return f'fp_fma_{F}(c, {na}, {nn}, {d}, {n}, {m}, {a});'
+        return Do(H(f'fp_fma_{F}', CPU, *ints(na, nn, d, n, m, a)))
 
     def fp_dp2(self, w):
         t = self._ftype(w)
@@ -930,40 +1004,41 @@ class SimdC:
                'FOP_NMUL')[opc] if opc <= 8 else None
         if fop is None:
             raise Unsupported('fp dp2')
-        return f'fp_op_{FT[t][0]}(c, {fop}, {d}, {n}, {m});'
+        return Do(H(f'fp_op_{FT[t][0]}', CPU, Sym(fop), *ints(d, n, m)))
 
     def fp_dp1(self, w):
         t = bits(w, 22, 2)
         opc, d, n = bits(w, 15, 6), bits(w, 0, 5), bits(w, 5, 5)
         if t == 3:  # half source: only FCVT
             if opc == 4:
-                return f'FP_SETS({d}, simd_h2s(c, VS16({n})));'
+                return fpset('FP_SETS', d, H('simd_h2s', CPU, V('VS16', n)))
             if opc == 5:
-                return f'FP_SETD({d}, simd_h2d(c, VS16({n})));'
+                return fpset('FP_SETD', d, H('simd_h2d', CPU, V('VS16', n)))
             raise Unsupported('fp16 dp1')
         if t == 2:
             raise Unsupported('fp type')
         F, VT, VU, T, SF, SU, SET = FT[t]
-        sign = '0x80000000u' if not t else '0x8000000000000000ull'
+        sign = SIGN[t]
         if opc == 0:
-            return f'c->v[{d}] = {SU}({n});'
+            return Assign(VFull(d), V(SU, n))
         if opc == 1:
-            return f'c->v[{d}] = {SU}({n}) & ~{sign};'
+            return Assign(VFull(d), Bin('&', V(SU, n), Un('~', sign)))
         if opc == 2:
-            return f'c->v[{d}] = {SU}({n}) ^ {sign};'
+            return Assign(VFull(d), Bin('^', V(SU, n), sign))
         if opc == 3:
-            return f'fp_op_{F}(c, FOP_SQRT, {d}, {n}, {n});'
+            return Do(H(f'fp_op_{F}', CPU, Sym('FOP_SQRT'), *ints(d, n, n)))
         if opc in (4, 5, 7):
             to = {4: 0, 5: 1, 7: 3}[opc]
             if to == t:
                 raise Unsupported('fcvt same')
             if to == 3:
-                return f'c->v[{d}] = {"simd_s2h" if not t else "simd_dd2h"}(c, {SF}({n}));'
-            return f'FP_SETD({d}, simd_s2d(c, VSF32({n})));' if to else f'FP_SETS({d}, simd_d2s(c, VSF64({n})));'
+                return Assign(VFull(d), H('simd_s2h' if not t else 'simd_dd2h', CPU, V(SF, n)))
+            return fpset('FP_SETD', d, H('simd_s2d', CPU, V('VSF32', n))) if to else \
+                fpset('FP_SETS', d, H('simd_d2s', CPU, V('VSF64', n)))
         rm = {8: 0, 9: 1, 10: 2, 11: 3, 12: 4, 14: 5, 15: 6}.get(opc)
         if rm is None:
             raise Unsupported('fp dp1 opcode')
-        return f'{SET}({d}, frint_{F}(c, {SF}({n}), {rm}));'
+        return fpset(SET, d, H(f'frint_{F}', CPU, V(SF, n), dec(rm)))
 
     def fp_cmp(self, w):
         t = self._ftype(w)
@@ -971,30 +1046,30 @@ class SimdC:
             raise Unsupported('fcmp op')
         F, VT, VU, T, SF, SU, SET = FT[t]
         n, m, zero = bits(w, 5, 5), bits(w, 16, 5), bits(w, 3, 1)
-        b = '0' if zero else f'{SF}({m})'
+        b = dec(0) if zero else V(SF, m)
         if self.opt.fpsr and bits(w, 4, 1):   # FCMPE: IOC on a quiet NaN too (packed flags, flags.py)
-            return f'c->nzcv = cmpe_{F}(c, {SF}({n}), {b});'
-        return f'c->nzcv = cmp_{F}(c, {SF}({n}), {b});'
+            return Assign(Field('nzcv'), H(f'cmpe_{F}', CPU, V(SF, n), b))
+        return Assign(Field('nzcv'), H(f'cmp_{F}', CPU, V(SF, n), b))
 
     def fp_ccmp(self, w):
         t = self._ftype(w)
         F, VT, VU, T, SF, SU, SET = FT[t]
         n, m, cnd, nzcv = bits(w, 5, 5), bits(w, 16, 5), bits(w, 12, 4), bits(w, 0, 4)
         cmp = 'cmpe' if self.opt.fpsr and bits(w, 4, 1) else 'cmp'   # FCCMPE (options.fpsr)
-        return f'c->nzcv = {cond(cnd)} ? {cmp}_{F}(c, {SF}({n}), {SF}({m})) : {hx(nzcv << 28)};'
+        return Assign(Field('nzcv'), Select(cond(cnd), H(f'{cmp}_{F}', CPU, V(SF, n), V(SF, m)), hxl(nzcv << 28)))
 
     def fp_csel(self, w):
         t = self._ftype(w)
         SU = FT[t][5]
         d, n, m, cnd = bits(w, 0, 5), bits(w, 5, 5), bits(w, 16, 5), bits(w, 12, 4)
-        return f'c->v[{d}] = {cond(cnd)} ? {SU}({n}) : {SU}({m});'
+        return Assign(VFull(d), Select(cond(cnd), V(SU, n), V(SU, m)))
 
     def fp_imm(self, w):
         t = self._ftype(w)
         if bits(w, 5, 5):
             raise Unsupported('fmov imm5')
         imm8, d = bits(w, 13, 8), bits(w, 0, 5)
-        return f'c->v[{d}] = {hx(vfp_expand_imm(imm8, 32 << t))};'
+        return Assign(VFull(d), hxl(vfp_expand_imm(imm8, 32 << t)))
 
     def fp_fixed(self, w):
         sf, t, rmode, opc, scale, n, d = (bits(w, 31, 1), bits(w, 22, 2), bits(w, 19, 2), bits(w, 16, 3), bits(w, 10, 6),
@@ -1007,21 +1082,21 @@ class SimdC:
         fb, ib = 64 - scale, 64 if sf else 32
         if rmode == 0 and opc in (2, 3):
             src = X(n) if sf else W(n)
-            return f'{SET}({d}, fromint_{F}(c, {src}, {ib}, {opc & 1}, {fb}));'
+            return fpset(SET, d, H(f'fromint_{F}', CPU, src, *ints(ib, opc & 1, fb)))
         if rmode == 3 and opc in (0, 1):
-            return set_reg(sf, d, f'toint_{F}(c, {SF}({n}), 3, {fb}, {ib}, {opc})')
+            return set_reg(sf, d, H(f'toint_{F}', CPU, V(SF, n), *ints(3, fb, ib, opc)))
         raise Unsupported('fixed opcode')
 
     def fp_int(self, w):
         sf, t, rmode, opc, n, d = bits(w, 31, 1), bits(w, 22, 2), bits(w, 19, 2), bits(w, 16, 3), bits(w, 5, 5), bits(w, 0, 5)
         if opc in (6, 7):  # FMOV
             if t == 2 and sf and rmode == 1:
-                return set_reg(1, d, f'VHI64({n})') if opc == 6 else f'VHI64({d}) = {X(n)};'
+                return set_reg(1, d, V('VHI64', n)) if opc == 6 else Assign(V('VHI64', d), X(n))
             if rmode or t != sf or t > 1:
                 raise Unsupported('fmov general')
             if opc == 6:
-                return set_reg(sf, d, f'VS64({n})' if sf else f'VS32({n})')
-            return f'c->v[{d}] = {X(n) if sf else W(n)};'
+                return set_reg(sf, d, V('VS64' if sf else 'VS32', n))
+            return Assign(VFull(d), X(n) if sf else W(n))
         if t > 1:
             raise Unsupported('fp int type')
         F, VT, VU, T, SF, SU, SET = FT[t]
@@ -1029,14 +1104,14 @@ class SimdC:
         if opc in (2, 3):
             if rmode:
                 raise Unsupported('cvtf rmode')
-            return f'{SET}({d}, fromint_{F}(c, {X(n) if sf else W(n)}, {ib}, {opc & 1}, 0));'
+            return fpset(SET, d, H(f'fromint_{F}', CPU, X(n) if sf else W(n), *ints(ib, opc & 1, 0)))
         if opc in (4, 5):
             if rmode:
                 raise Unsupported('fcvta rmode')
             rm = 4
         else:
             rm = (0, 1, 2, 3)[rmode]
-        return set_reg(sf, d, f'toint_{F}(c, {SF}({n}), {rm}, 0, {ib}, {opc & 1})')
+        return set_reg(sf, d, H(f'toint_{F}', CPU, V(SF, n), *ints(rm, 0, ib, opc & 1)))
 
     # ------------------------------------------------------------ loads / stores
 
@@ -1047,7 +1122,7 @@ class SimdC:
             if opc == 3:
                 raise Unsupported('ldr literal opc')
             addr = (pc + sext(bits(w, 5, 19), 19) * 4) & ((1 << 64) - 1)
-            return f'c->v[{rt}] = {("LD32", "LD64", "LD128")[opc]}({hx(addr)});'
+            return Assign(VFull(rt), Load((32, 64, 128)[opc], hxl(addr)))
         if bits(w, 31, 1) == 0 and bits(w, 24, 6) in (0b001100, 0b001101):
             return self.ldst_struct(w)
         if bits(w, 27, 3) == 0b101:
@@ -1065,24 +1140,19 @@ class SimdC:
         off = imm7 << scale
         base = XS(rn)
         post, wb = mode == 1, mode in (1, 3)
-        ea = base if post else (f'{base} + {off}' if off >= 0 else f'{base} - {-off}')
-        ld, st = {2: ('LD32', 'ST32'), 3: ('LD64', 'ST64'), 4: ('LD128', 'ST128')}[scale]
+        nb = 8 << scale
         sz = 1 << scale
-        lines = [f'uint64_t ea = {ea};']
+        lines = [Decl('uint64_t', [(EA, base if post else offset(base, off))])]
         if L:
-            lines.append(f'u128 a = {ld}(ea), b = {ld}(ea + {sz});')
-            lines.append(f'c->v[{rt}] = a; c->v[{rt2}] = b;')
+            a, b = Var('a', U128), Var('b', U128)
+            lines.append(Decl('u128', [(a, Load(nb, EA)), (b, Load(nb, Bin('+', EA, dec(sz))))]))
+            lines += [Assign(VFull(rt), a), Assign(VFull(rt2), b)]
         else:
-            cast = {2: 'VS32', 3: 'VS64', 4: 'c->v'}[scale]
-            v1, v2 = (f'c->v[{rt}]', f'c->v[{rt2}]') if scale == 4 else (f'{cast}({rt})', f'{cast}({rt2})')
-            lines.append(f'{st}(ea, {v1}); {st}(ea + {sz}, {v2});' + mark_text(self.opt, 'ea', 2 * sz, rn))
+            v1, v2 = (VFull(rt), VFull(rt2)) if scale == 4 else (V(f'VS{nb}', rt), V(f'VS{nb}', rt2))
+            lines += [Store(nb, EA, v1), Store(nb, Bin('+', EA, dec(sz)), v2), mark_node(self.opt, EA, 2 * sz, rn)]
         if wb:
-            dst = 'c->sp' if rn == 31 else f'c->x[{rn}]'
-            if not post:
-                lines.append(f'{dst} = ea;')
-            else:
-                lines.append(f'{dst} = ea + {off};' if off >= 0 else f'{dst} = ea - {-off};')
-        return '{ ' + ' '.join(lines) + ' }'
+            lines.append(Assign(REGS[rn], offset(EA, off) if post else EA))
+        return Block(lines)
 
     def ldst_reg(self, w):
         size, opc, rn, rt = bits(w, 30, 2), bits(w, 22, 2), bits(w, 5, 5), bits(w, 0, 5)
@@ -1096,7 +1166,7 @@ class SimdC:
         base = XS(rn)
         wb = None
         if bits(w, 24, 2) == 1:
-            ea = f'{base} + {hx(bits(w, 10, 12) << scale)}'
+            ea = Bin('+', base, hxl(bits(w, 10, 12) << scale))
         elif bits(w, 24, 2) == 0:
             kind = bits(w, 10, 2)
             if bits(w, 21, 1):
@@ -1105,30 +1175,28 @@ class SimdC:
                 rm, option, S = bits(w, 16, 5), bits(w, 13, 3), bits(w, 12, 1)
                 if option not in (2, 3, 6, 7):
                     raise Unsupported('ldst simd reg option')
-                ea = f'{base} + {extend_expr(rm, option, scale if S else 0)}'
+                ea = Bin('+', base, extend_expr(rm, option, scale if S else 0))
             else:
                 imm9 = sext(bits(w, 12, 9), 9)
-                si = f'+ {imm9}' if imm9 >= 0 else f'- {-imm9}'
                 if kind == 0:
-                    ea = f'{base} {si}'
+                    ea = offset(base, imm9)
                 elif kind == 1:
-                    ea, wb = base, f'{base} {si}'
+                    ea, wb = base, offset(base, imm9)
                 elif kind == 3:
-                    ea, wb = f'{base} {si}', 'ea'
+                    ea, wb = offset(base, imm9), EA
                 else:
                     raise Unsupported('ldst simd unprivileged')
         else:
             raise Unsupported('ldst simd')
-        parts = [f'uint64_t ea = {ea};']
+        parts = [Decl('uint64_t', [(EA, ea)])]
+        nb = 8 << scale
         if L:
-            parts.append(f'c->v[{rt}] = {("LD8", "LD16", "LD32", "LD64", "LD128")[scale]}(ea);')
+            parts.append(Assign(VFull(rt), Load(nb, EA)))
         else:
-            src = (f'VS8({rt})', f'VS16({rt})', f'VS32({rt})', f'VS64({rt})', f'c->v[{rt}]')[scale]
-            parts.append(f'{("ST8", "ST16", "ST32", "ST64", "ST128")[scale]}(ea, {src});'
-                         + mark_text(self.opt, 'ea', 1 << scale, rn))
+            parts += [Store(nb, EA, VFull(rt) if scale == 4 else V(f'VS{nb}', rt)), mark_node(self.opt, EA, 1 << scale, rn)]
         if wb:
-            parts.append(f'{"c->sp" if rn == 31 else f"c->x[{rn}]"} = {wb};')
-        return '{ ' + ' '.join(parts) + ' }'
+            parts.append(Assign(REGS[rn], wb))
+        return Block(parts)
 
     def ldst_struct(self, w):
         Q, L, post, rm, rn, rt, sz = (bits(w, 30, 1), bits(w, 22, 1), bits(w, 23, 1), bits(w, 16, 5), bits(w, 5, 5),
@@ -1150,13 +1218,14 @@ class SimdC:
             if selem == 1:  # LD1/ST1: whole registers
                 regs = [(rt + i) % 32 for i in range(rpt)]
                 step = 16 if Q else 8
+                nb = 128 if Q else 64
                 if L:
-                    acc = ' '.join(f'c->v[{r}] = {"LD128" if Q else "LD64"}(ea + {i * step});' for i, r in enumerate(regs))
+                    acc = Seq([Assign(VFull(r), Load(nb, Bin('+', EA, dec(i * step)))) for i, r in enumerate(regs)])
                 else:
-                    acc = ' '.join(f'{"ST128" if Q else "ST64"}(ea + {i * step}, {"c->v[%d]" % r if Q else "VS64(%d)" % r});'
-                                   for i, r in enumerate(regs))
+                    acc = Seq([Store(nb, Bin('+', EA, dec(i * step)), VFull(r) if Q else V('VS64', r))
+                               for i, r in enumerate(regs)])
             else:
-                acc = f'sl_{"ldm" if L else "stm"}(c, {Q}, {sz}, {selem}, {rpt}, {rt}, ea);'
+                acc = Do(H(f'sl_{"ldm" if L else "stm"}', CPU, *ints(Q, sz, selem, rpt, rt), EA))
         else:  # single structure
             opc, S, R = bits(w, 13, 3), bits(w, 12, 1), bits(w, 21, 1)
             scale = opc >> 1
@@ -1165,7 +1234,7 @@ class SimdC:
                 if not L or S:
                     raise Unsupported('ldnr')
                 total = selem << sz
-                acc = f'sl_ldr(c, {Q}, {sz}, {selem}, {rt}, ea);'
+                acc = Do(H('sl_ldr', CPU, *ints(Q, sz, selem, rt), EA))
             else:
                 if scale == 0:
                     idx = (Q << 3) | (S << 2) | sz
@@ -1183,12 +1252,11 @@ class SimdC:
                     else:
                         idx = (Q << 1) | S
                 total = selem << scale
-                acc = f'sl_{"lds" if L else "sts"}(c, {scale}, {selem}, {idx}, {rt}, ea);'
-        parts = [f'uint64_t ea = {base};', acc + ('' if L else mark_text(self.opt, 'ea', total, rn))]
+                acc = Do(H(f'sl_{"lds" if L else "sts"}', CPU, *ints(scale, selem, idx, rt), EA))
+        parts = [Decl('uint64_t', [(EA, base)]), acc, None if L else mark_node(self.opt, EA, total, rn)]
         if post:
-            dst = 'c->sp' if rn == 31 else f'c->x[{rn}]'
-            parts.append(f'{dst} = ea + {total};' if rm == 31 else f'{dst} = ea + {X(rm)};')
-        return '{ ' + ' '.join(parts) + ' }'
+            parts.append(Assign(REGS[rn], Bin('+', EA, dec(total) if rm == 31 else X(rm))))
+        return Block(parts)
 
     # ------------------------------------------------------------ CRC32
 

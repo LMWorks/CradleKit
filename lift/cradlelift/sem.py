@@ -23,11 +23,36 @@ it, the IR backend refuses the function, which then stays C (ir.py, "fallback").
 INT = (True, 32)
 U8, U16, U32, U64, U128 = (False, 8), (False, 16), (False, 32), (False, 64), (False, 128)
 S8, S16, S32, S64, S128 = (True, 8), (True, 16), (True, 32), (True, 64), (True, 128)
+# Floating-point scalars ('f', bits) and the vector types of rt/simd.h ('v', element type, lanes): the FP/SIMD
+# lowering's (simd_c.py).
+F32, F64 = ('f', 32), ('f', 64)
+
+
+def vec(e, n):
+    return ('v', e, n)
+
+
+VEC = {'vu8': vec(U8, 16), 'vs8': vec(S8, 16), 'vu16': vec(U16, 8), 'vs16': vec(S16, 8), 'vu32': vec(U32, 4),
+       'vs32': vec(S32, 4), 'vu64': vec(U64, 2), 'vs64': vec(S64, 2), 'vf32': vec(F32, 4), 'vf64': vec(F64, 2)}
 SPELL = {
     'uint8_t': U8, 'uint16_t': U16, 'uint32_t': U32, 'uint64_t': U64, 'uintptr_t': U64,
     'int8_t': S8, 'int16_t': S16, 'int32_t': S32, 'int64_t': S64, 'int': INT,
     '__int128': S128, 'unsigned __int128': U128, '__uint128_t': U128, 'u128': U128,
+    'sa16': U16, 'sa32': U32, 'sa64': U64, 'float': F32, 'double': F64, **VEC,
 }
+
+
+def is_vec(t):
+    return t is not None and t[0] == 'v'
+
+
+def is_float(t):
+    return t is not None and t[0] == 'f'
+
+
+def bits_of(t):
+    """Width of a scalar or vector type in bits."""
+    return t[1][1] * t[2] if t[0] == 'v' else t[1]
 
 
 def spelling(t):
@@ -37,11 +62,16 @@ def spelling(t):
 
 
 def promote(t):
-    return INT if t[1] < 32 else t
+    return INT if t[0] in (True, False) and t[1] < 32 else t
 
 
 def arith(a, b):
-    """C's usual arithmetic conversions of two integer types."""
+    """C's usual arithmetic conversions of two types (a vector operand makes the vector type, as clang's vector
+    extension does with a scalar operand; a float makes the float type)."""
+    if is_vec(a) or is_vec(b):
+        return a if is_vec(a) else b
+    if is_float(a) or is_float(b):
+        return max((x for x in (a, b) if is_float(x)), key=lambda x: x[1])
     a, b = promote(a), promote(b)
     if a == b:
         return a
@@ -156,6 +186,9 @@ class Bin(Expr):
     @property
     def t(self):   # (computed when asked: the C backend never asks, and lifting is the generator's hot path)
         if self.op in self.CMP:
+            v = self.a.t if is_vec(self.a.t) else self.b.t
+            if is_vec(v):   # a vector compare: lanes of -1 or 0, signed, of the operands' lane width
+                return vec((True, v[1][1]), v[2])
             return INT
         if self.op in ('<<', '>>'):
             return promote(self.a.t)
@@ -236,6 +269,53 @@ class Host(Expr):
     def __init__(self, a, base):
         self.a, self.base, self.t = a, base, U64
         self.s = f'RT_HOST({a.s})' if base else f'(uintptr_t)({a.s})'
+
+
+class TName(Expr):
+    """A type name as a macro argument (VREG(vu32, 3))."""
+    __slots__ = ('spell',)
+
+    def __init__(self, spell):
+        self.spell, self.s, self.t = spell, spell, None
+
+
+class VecLit(Expr):
+    """(T){e1, e2} or (T){}: a vector with its first lanes given and the others zero."""
+    __slots__ = ('spell', 'items')
+
+    def __init__(self, spell, items):
+        self.spell, self.items, self.t = spell, items, SPELL[spell]
+        self.s = f'({spell}){{{", ".join(e.s for e in items)}}}'
+
+
+class Index(Expr):
+    """e[i]: lane i of the vector e."""
+    __slots__ = ('e', 'i')
+
+    def __init__(self, e, i):
+        self.e, self.i = e, i
+        self.s = f'{e.s}[{i}]'
+
+    @property
+    def t(self):
+        return self.e.t[1]
+
+
+class VFull(Expr):
+    """c->v[n]: the whole 128-bit V register n."""
+    __slots__ = ('n',)
+
+    def __init__(self, n):
+        self.n, self.s, self.t = n, f'c->v[{n}]', U128
+
+
+class Lane(Expr):
+    """((P *)&c->v[n])[i]: lane i of V register n seen as an array of P (uint8_t, sa16, sa32, sa64)."""
+    __slots__ = ('spell', 'n', 'i')
+
+    def __init__(self, spell, n, i):
+        self.spell, self.n, self.i, self.t = spell, n, i, SPELL[spell]
+        self.s = f'(({spell} *)&c->v[{n}])[{i}]'
 
 
 class Ptr(Expr):
@@ -406,4 +486,4 @@ def walk(node):
 KIDS.update({Cast: ('e',), Bin: ('a', 'b'), Un: ('e',), Paren: ('e',), Select: ('c', 'a', 'b'), Call: ('args',),
              Load: ('a',), Host: ('a',), Ptr: ('h',), AddrOf: ('v',), Assign: ('lhs', 'rhs'), Discard: ('e',),
              Decl: ('items',), Store: ('a', 'v'), Mark: ('a', 'n'), Do: ('e',), If: ('c', 'then', 'other'),
-             Seq: ('items',), Block: ('items',)})
+             Seq: ('items',), Block: ('items',), VecLit: ('items',), Index: ('e',)})

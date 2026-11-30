@@ -9,6 +9,7 @@
 // or 1920x1080; 0 x 0 the display's largest, its first) nearest ps5_refresh_mhz (59940 by default; 119880 needs the
 // title's param.json to declare the high frame rate, or the swapchain is refused). VideoOut scales the mode to the
 // screen. The first present that succeeded takes the system's launch screen away (cio_window_presented).
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -81,7 +82,7 @@ VkSurfaceKHR p_surface(VkInstance inst, VkPhysicalDevice phys, uint32_t family) 
     if (want_mhz <= 0) want_mhz = DEFAULT_REFRESH_MHZ;
     const VkExtent2D first = modes[0].parameters.visibleRegion;
     uint32_t pick = 0;
-    long best = -1;
+    long best = LONG_MIN;
     for (uint32_t i = 0; i < n; i++) {
         VkExtent2D e = modes[i].parameters.visibleRegion;
         int size_ok = want_w ? e.width == want_w && e.height == want_h : e.width == first.width && e.height == first.height;

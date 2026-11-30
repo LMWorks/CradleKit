@@ -97,6 +97,16 @@ VkFormat vk_format(uint32_t f) {
 }
 
 VkFormat vk_vertex_format(uint32_t f) {
+    // 32-bit integer attributes as the float format of their size: the translation reads every attribute as float
+    // words holding the raw bits (CgShaderStageInfo.attribute_types' default), and an integer format would be
+    // converted to float on the way (Metal's fetch does: Unreal's per-draw primitive index 1 became 1.0, 0x3f800000)
+    switch (f) {
+    case 0xb: case 0xc: return VK_FORMAT_R32_SFLOAT;                // R32UI, R32I
+    case 0x17: case 0x18: return VK_FORMAT_R32G32_SFLOAT;           // RG32UI, RG32I
+    case 0x23: case 0x24: return VK_FORMAT_R32G32B32_SFLOAT;        // RGB32UI, RGB32I
+    case 0x2f: case 0x30: return VK_FORMAT_R32G32B32A32_SFLOAT;     // RGBA32UI, RGBA32I
+    default: break;
+    }
     switch (f) {
     case 0x19: return VK_FORMAT_R8G8B8_UNORM;
     case 0x1a: return VK_FORMAT_R8G8B8_SNORM;

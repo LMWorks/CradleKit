@@ -229,6 +229,12 @@ int vk_dev_init(Vk *v, const char **why) {
     VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
     VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
     VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT img64_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
+    // instance-rate divisors above 1 (a vertex stream that advances every n instances): the KHR extension, else the
+    // EXT one it came from (one feature structure for both)
+    const char *div_ext = has_ext(ex, "VK_KHR_vertex_attribute_divisor")   ? "VK_KHR_vertex_attribute_divisor"
+                          : has_ext(ex, "VK_EXT_vertex_attribute_divisor") ? "VK_EXT_vertex_attribute_divisor"
+                                                                           : nullptr;
+    VkPhysicalDeviceVertexAttributeDivisorFeatures div_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES};
     VkPhysicalDeviceVulkan11Features f11_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     VkPhysicalDeviceVulkan12Features f12_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan13Features f13_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
@@ -237,6 +243,7 @@ int vk_dev_init(Vk *v, const char **why) {
         if (has_ext(ex, "VK_KHR_fragment_shader_barycentric")) bary_have.pNext = chain, chain = &bary_have;
         if (has_ext(ex, "VK_KHR_workgroup_memory_explicit_layout")) wg_have.pNext = chain, chain = &wg_have;
         if (has_ext(ex, "VK_EXT_shader_image_atomic_int64")) img64_have.pNext = chain, chain = &img64_have;
+        if (div_ext) div_have.pNext = chain, chain = &div_have;
         f13_have.pNext = chain, f12_have.pNext = &f13_have, f11_have.pNext = &f12_have;
         VkPhysicalDeviceFeatures2 q = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11_have};
         vkGetPhysicalDeviceFeatures2(v->pd, &q);
@@ -264,6 +271,9 @@ int vk_dev_init(Vk *v, const char **why) {
         wg.pNext = opt, opt = &wg, dext.push_back("VK_KHR_workgroup_memory_explicit_layout");
     }
     if (has_img64) img64.shaderImageInt64Atomics = VK_TRUE, img64.pNext = opt, opt = &img64, dext.push_back("VK_EXT_shader_image_atomic_int64");
+    VkPhysicalDeviceVertexAttributeDivisorFeatures divf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES};
+    v->has_divisor = div_ext && div_have.vertexAttributeInstanceRateDivisor;
+    if (v->has_divisor) divf.vertexAttributeInstanceRateDivisor = VK_TRUE, divf.pNext = opt, opt = &divf, dext.push_back(div_ext);
     // the pipeline path's dynamic state: what the device has of EDS3 and dynamic vertex input
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT e3 = e3_have;
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vi = vi_have;

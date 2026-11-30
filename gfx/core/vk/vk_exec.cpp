@@ -374,8 +374,10 @@ int set_vertex(Enc &e, const Program *p) {
     }
     for (uint32_t i = 0; i < CG_MAX_VERTEX; i++)
         if (streams >> i & 1) {
+            // (a divisor above 1 needs the device's divisor feature; without it the stream advances every instance)
+            uint32_t div = s.divisor[i] > 1 && !e.v->has_divisor ? 1 : s.divisor[i] ? s.divisor[i] : 1;
             bd[nb++] = {VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, nullptr, i, s.stride[i],
-                        s.divisor[i] ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX, s.divisor[i] ? s.divisor[i] : 1};
+                        s.divisor[i] ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX, div};
             VkBuffer b = VK_NULL_HANDLE;
             VkDeviceSize off = 0, size = s.vb[i].size;
             // the bound range, cut at its pool's end (a range past it would let the GPU read past the buffer)
@@ -1448,10 +1450,15 @@ static void *pipe_build(void *self, const PipeDesc &d, int *cache_hit) {
             at[na++] = {i, d.attr[i].stream, vk_vertex_format(d.attr[i].format), d.attr[i].offset};
             streams |= 1u << d.attr[i].stream;
         }
+    VkVertexInputBindingDivisorDescription bdiv[CG_MAX_VERTEX];
+    uint32_t ndiv = 0;
     for (uint32_t i = 0; i < CG_MAX_VERTEX; i++)
-        if (streams >> i & 1)
+        if (streams >> i & 1) {
             bd[nb++] = {i, d.stride[i], d.divisor[i] ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
-    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, nb, bd, na, at};
+            if (d.divisor[i] > 1 && v->has_divisor) bdiv[ndiv++] = {i, d.divisor[i]};   // (else every instance)
+        }
+    VkPipelineVertexInputDivisorStateCreateInfo vdiv = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO, nullptr, ndiv, bdiv};
+    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, ndiv ? &vdiv : nullptr, 0, nb, bd, na, at};
     static const VkPrimitiveTopology rep_topo[4] = {VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
                                                     VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST};
     VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, rep_topo[d.topo_class & 3], VK_FALSE};

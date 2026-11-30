@@ -563,8 +563,9 @@ uint32_t pull_program(CgCore *c) {
 
 // Two draws with two vertex layouts over the 64x64 target cleared blue: a triangle list over the left half from one
 // interleaved stream (RGB32F position, its w the default 1; RGBA8 unorm colour at 12; stride 16) bound 4 bytes past an
-// aligned address, each triangle its own colour; an indexed list over the right half (base vertex 6) whose colour comes
-// from a second stream per instance (divisor 1, base instance 1)
+// aligned address, each triangle its own colour; an indexed list over the right half (base vertex 6), two instances
+// over each other, whose colour comes from a second stream per instance with divisor 2 and base instance 1: both read
+// element 1 (element 2, a third colour, shows a divisor taken as 1)
 const uint8_t kLeft[2][4] = {{255, 128, 64, 255}, {10, 200, 30, 255}}, kRight[4] = {40, 80, 160, 255};
 void pull_scene(CgCore *c, uint32_t prog) {
     const uint64_t VB = 3 << 20, IB = VB + 2048, IN = VB + 1024;
@@ -574,7 +575,7 @@ void pull_scene(CgCore *c, uint32_t prog) {
     for (int i = 0; i < 6; i++) memcpy(vtx[i].c, kLeft[i / 3], 4);
     for (int i = 6; i < 10; i++) memset(vtx[i].c, 0x7f, 4);   // (not read: the right half's colour is per instance)
     memcpy(mem + VB + 4, vtx, sizeof vtx);
-    const uint8_t inst[2][4] = {{1, 2, 3, 4}, {kRight[0], kRight[1], kRight[2], kRight[3]}};
+    const uint8_t inst[3][4] = {{1, 2, 3, 4}, {kRight[0], kRight[1], kRight[2], kRight[3]}, {200, 10, 10, 255}};
     memcpy(mem + IN, inst, sizeof inst);
     const uint16_t idx[6] = {0, 1, 2, 1, 3, 2};
     memcpy(mem + IB, idx, sizeof idx);
@@ -590,7 +591,7 @@ void pull_scene(CgCore *c, uint32_t prog) {
     CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
     va->first = 0, va->n = 2, va->a[0] = CgVattr{0x22, 0, 0}, va->a[1] = CgVattr{0x25, 12, 0};
     CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
-    vst->first = 0, vst->n = 2, vst->stride[0] = 16, vst->stride[1] = 4, vst->divisor[1] = 1;
+    vst->first = 0, vst->n = 2, vst->stride[0] = 16, vst->stride[1] = 4, vst->divisor[1] = 2;
     CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
     vb->first = 0, vb->n = 2, vb->r[0] = CgRange{A(VB + 4), sizeof vtx}, vb->r[1] = CgRange{A(IN), sizeof inst};
     CgRecDraw *d = r.put<CgRecDraw>(CG_REC_DRAW);
@@ -598,7 +599,7 @@ void pull_scene(CgCore *c, uint32_t prog) {
     va = r.put<CgRecVattr>(CG_REC_VATTR);
     va->first = 1, va->n = 1, va->a[0] = CgVattr{0x25, 0, 1};
     CgRecDrawIdx *di = r.put<CgRecDrawIdx>(CG_REC_DRAW_IDX);
-    di->prim = 4, di->index_type = 1, di->count = 6, di->base_vertex = 6, di->base_instance = 1, di->instances = 1;
+    di->prim = 4, di->index_type = 1, di->count = 6, di->base_vertex = 6, di->base_instance = 1, di->instances = 2;
     di->ibuf = A(IB);
     submit(c);
 }

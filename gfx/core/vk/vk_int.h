@@ -164,6 +164,7 @@ struct Vk {
     // Stand-ins (gfx/core/README.md, "Stand-in pipelines"): the pipeline path with the vertex layout in the key, and
     // shaderDrawParameters (and vertexPipelineStoresAndAtomics: vk_dev.cpp); their own Pipelines and build thread
     int standins = 0, has_draw_params = 0;
+    int has_divisor = 0;   // instance-rate divisors above 1 (vertexAttributeInstanceRateDivisor)
     Pipelines *standin_pipes = nullptr;
     uint32_t max_push_descriptors = 32;
     Programs *progs_ref = nullptr;      // the core's programs (the pipeline builds look their modules up)

@@ -646,7 +646,7 @@ class Emitter:
                     raise patches.PatchError(f'{a:#x}: outside branch into the span at {s:#x}')
         self.stats['spans'] += 1
 
-    def dirty_marks_plan(self, insns, entry, end, labels, guards):
+    def dirty_marks_plan(self, insns, entry, end, labels, guards, succ=None):
         """options.dirty_marks_skip 'frame' and dirty_marks_group: {instruction index: its C with marks dropped or
         shared} for the function [entry, end). Patched, guarded and spanned words keep what the lifter gave them."""
         opt, out = self.opt, {}
@@ -655,20 +655,51 @@ class Emitter:
             return a in self.patched or a in guards or any(s <= a < e for s, (_, e) in self.spanned.items())
 
         code = {i: ins.code for i, ins in enumerate(insns) if ins.kind == 'op' and ins.code}
-        if opt.dirty_marks_skip == 'frame':
-            # X29 is a frame pointer here when every write of it is `add x29, sp, #imm` (mov x29, sp) or a load
-            # through SP (the epilogue's ldp x29, x30): a store through it then goes to the guest stack. A patch's
-            # replacement that writes X29 keeps every mark.
-            def frame_write(c):
-                return 29 not in regs.written(c) or FRAME_SET.match(c) or (
-                    'uint64_t ea = c->sp' in c and LOAD.search(c) and not STORE.search(c))
-            frame = all(frame_write(c) for c in code.values()) and all(
-                frame_write(self.replacement_text(a)) for a in self.patched if entry <= a < end)
-            if frame:
-                for i, c in code.items():
-                    if 'uint64_t ea = c->x[29]' in c and 'RT_MARK(' in c and not special(entry + 4 * i):
-                        out[i] = MARK.sub('', c)
-                        self.stats['dirty_marks_frame'] += c.count('RT_MARK(')
+        if opt.dirty_marks_skip == 'frame' and succ is not None and insns:
+            # Forward dataflow over the CFG: X29 is a frame pointer at instruction i iff every path from function
+            # entry reaches i with X29 set by `add x29, sp, #imm` (FRAME_SET) and not overwritten since (e.g. by
+            # epilogue `ldp x29, x30, [sp]` or a general-purpose write). Starts False at entry so leaf functions
+            # that never set X29 keep their marks.
+            n = len(insns)
+            in_fp = [None] * n
+            in_fp[0] = False
+            work = [0]
+            while work:
+                i = work.pop()
+                cur = in_fp[i]
+                a = entry + 4 * i
+                if any(s <= a < e for s, (_, e) in self.spanned.items()):
+                    nxt = False
+                elif a in self.patched:
+                    c = code.get(i, '')
+                    rep = self.replacement_text(a)
+                    if FRAME_SET.match(c) and FRAME_SET.match(rep):
+                        nxt = True
+                    elif 29 in regs.written(c) or 29 in regs.written(rep):
+                        nxt = False
+                    else:
+                        nxt = cur
+                elif insns[i].kind == 'op':
+                    c = code.get(i, '')
+                    if FRAME_SET.match(c):
+                        nxt = True
+                    elif 29 in regs.written(c):
+                        nxt = False
+                    else:
+                        nxt = cur
+                else:
+                    nxt = cur
+                for s_idx in succ[i]:
+                    if s_idx >= n:   # falls through into the next function: not this one's frame
+                        continue
+                    merged = nxt if in_fp[s_idx] is None else (in_fp[s_idx] and nxt)
+                    if merged != in_fp[s_idx]:
+                        in_fp[s_idx] = merged
+                        work.append(s_idx)
+            for i, c in code.items():
+                if in_fp[i] is True and 'uint64_t ea = c->x[29]' in c and 'RT_MARK(' in c and not special(entry + 4 * i):
+                    out[i] = MARK.sub('', c)
+                    self.stats['dirty_marks_frame'] += c.count('RT_MARK(')
         if not opt.dirty_marks_group:
             return out
         groups = {}   # base register: [(index, lo, hi)]
@@ -931,7 +962,7 @@ class Emitter:
             return loop_nodes(back, head) is not None
 
         why_cache = {}
-        marked = self.dirty_marks_plan(insns, entry, end, labels, guards) if opt.dirty_marks else {}
+        marked = self.dirty_marks_plan(insns, entry, end, labels, guards, succ) if opt.dirty_marks else {}
         ff = self.fast_fp_regions(insns, entry, labels, guards) if opt.fast_fp else {}
         ff_end = {}
 

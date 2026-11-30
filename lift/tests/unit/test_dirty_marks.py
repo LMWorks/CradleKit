@@ -77,5 +77,30 @@ class DirtyMarks(unittest.TestCase):
         self.assertNotIn('RT_MARK', ''.join(p.read_text() for p in (gen_out / 'main').glob('main_0*.c')))
 
 
+# A function whose last instruction is a call falls through, in the CFG, past its own end: the frame-pointer
+# dataflow must not index that successor (it raised IndexError on every real game with dirty_marks on).
+SRC_TAIL = r"""
+    .text
+    .p2align 2
+    .globl fn_tail
+fn_tail:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    str x1, [x29, #8]
+    bl fn_leaf
+    .globl fn_leaf
+fn_leaf:
+    ret
+"""
+
+
+@unittest.skipUnless(sample.available() and shutil.which('clang') and sys.platform != 'win32',
+                     'needs clang, ld.lld and llvm-objcopy, and a POSIX host')
+class DirtyMarksTailCall(unittest.TestCase):
+    def test_frame_skip_with_a_trailing_call(self):
+        code, out, gen_out = runner.run('tail', SRC_TAIL, 'dirty_marks = true\n', 'return 0;')
+        self.assertEqual(code, 0, out)
+
+
 if __name__ == '__main__':
     unittest.main()

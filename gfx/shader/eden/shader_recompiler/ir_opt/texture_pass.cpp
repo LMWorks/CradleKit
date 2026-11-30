@@ -1716,7 +1716,9 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
             if (flags.type != TextureType::Color1D) {
                 break;
             }
-            if (ReadTextureTypeCached(env, cbuf) == TextureType::Buffer) {
+            // (cradlekit) descriptor pools: a 1D fetch reads a buffer texture (NVN 2's buffer SRVs: Unreal's vertex
+            // factory and scene data), which the pools hold as texel buffers; no bound state says otherwise here
+            if (host_info.texture_pools || ReadTextureTypeCached(env, cbuf) == TextureType::Buffer) {
                 // Replace with the bound texture type only when it's a texture buffer
                 // If the instruction is 1D and the bound type is 2D, don't change the code and let
                 // the rasterizer robustness handle it

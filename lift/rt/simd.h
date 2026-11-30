@@ -457,10 +457,11 @@ SI float simd_d2s_odd(Cpu *c, double x) {
     }
     float f = (float)x;
     if ((double)f != x && x == x) {
-        // options.fpsr: inexact; tiny (below the smallest normal) and inexact: underflow
-        FPSR_SET(FPSR_IXC | (__builtin_fabs(x) < 0x1p-126 ? FPSR_UFC : 0));
+        // options.fpsr: inexact; tiny and inexact -> underflow; magnitude >= 2^128 -> overflow
+        double ax = __builtin_fabs(x);
+        FPSR_SET(FPSR_IXC | (ax < 0x1p-126 ? FPSR_UFC : 0) | (ax >= 0x1p+128 ? FPSR_OFC : 0));
         uint32_t b = fb_s(f);
-        if (__builtin_fabs((double)f) > __builtin_fabs(x)) b--;
+        if (__builtin_fabs((double)f) > ax) b--;
         return fv_s(b | 1);
     }
     return f;
@@ -670,7 +671,8 @@ SI float ff_op_s(Cpu *c, int op, float a, float b, float d) {
         __asm__ volatile("vfmadd231ss %2, %1, %0" : "+x"(r) : "x"(b), "x"(d));   // a + b*d, one rounding
         ff_guard_s(r, 1);
 #else
-        r = op_s(c, FOP_MADD, a, b, d);   // (no FMA3: the exact helper)
+        ff_spoil_s();   // no FMA3: fall back to the exact copy instead of touching MXCSR / FPSR here
+        r = 0.0f;
 #endif
         break;
     }
@@ -834,7 +836,7 @@ SI uint64_t lopq(int op, int sz, uint64_t a, uint64_t b, uint64_t d, int *q) {
     case LOP_PMUL: return pmul64(a, b, 0);
     case LOP_SQABS: return sat_s(sa < 0 ? -(__int128)sa : sa, sz);
     case LOP_SQNEG: return sat_s(-(__int128)sa, sz);
-    case LOP_ABS: return sa < 0 ? (uint64_t)-sa : (uint64_t)sa;
+    case LOP_ABS: return sa < 0 ? -(uint64_t)sa : (uint64_t)sa;
     case LOP_NEG: return -a;
     case LOP_CLS: {
         uint64_t x = (uint64_t)(sa ^ (sa >> 1)) & lmask(sz);

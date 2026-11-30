@@ -95,10 +95,9 @@ void plat_file_mkdir_p(const char *path) {
     if (snprintf(tmp, sizeof tmp, "%s", path) >= (int)sizeof tmp) return;
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/' || *p == '\\') {
-            char c = *p;
             *p = 0;
             mkdir(tmp, DIR_MODE);
-            *p = c;
+            *p = '/';
         }
     }
     mkdir(tmp, DIR_MODE);

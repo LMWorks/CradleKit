@@ -29,13 +29,17 @@ static IpcBuffer pick(const IpcBuffer *a, unsigned na, const IpcBuffer *b, unsig
     return x.size ? x : y;
 }
 
-static void audio_start(void) {
-    static int done;
-    if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
+static void audio_start_once(void *arg) {
+    (void)arg;
     hos_io_hooks();
     CioAudioConfig c = {0};
     c.trace = (rt_trace & RT_TRACE_AUDIO) != 0;   // TRACE=audio: the output's level line every 5 s
     cio_audio_configure(&c);
+}
+
+static void audio_start(void) {
+    static PlatOnce once = PLAT_ONCE_INIT;
+    plat_once(&once, audio_start_once, NULL);
 }
 
 // ---- IAudioRenderer
@@ -102,16 +106,22 @@ static void device_name_out(const IpcRequest *rq, IpcResponse *rs, int with_coun
     if (with_count) IPC_OUT(rs, n);
 }
 
+static uint32_t g_device_event;
+static void device_event_init(void *arg) {
+    (void)arg;
+    g_device_event = kern_event_new();
+}
+
 static void device_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
-    static uint32_t event;
+    static PlatOnce event_once = PLAT_ONCE_INIT;
     switch (rq->cmd) {
     case 0: case 6: device_name_out(rq, rs, 1); return;   // ListAudioDeviceName(Auto) -> count
     case 1: case 7: cio_audio_device_set_volume(IPC_ARG(rq, float, 0)); return;   // SetAudioDeviceOutputVolume(Auto)
     case 2: case 8: { float v = cio_audio_device_volume(); IPC_OUT(rs, v); return; }   // GetAudioDeviceOutputVolume(Auto)
     case 3: case 10: device_name_out(rq, rs, 0); return;   // GetActiveAudioDeviceName(Auto)
     case 4: case 11: case 12: {   // QueryAudioDeviceSystemEvent / InputEvent / OutputEvent: never signalled
-        if (!event) event = kern_event_new();
-        rs->copy[rs->ncopy++] = kern_event_readable(event);
+        plat_once(&event_once, device_event_init, NULL);
+        rs->copy[rs->ncopy++] = kern_event_readable(g_device_event);
         return;
     }
     case 5: { int32_t v = cio_audio_output_channels(); IPC_OUT(rs, v); return; }   // GetActiveChannelCount

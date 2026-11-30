@@ -29,6 +29,9 @@
 #define R_TIMEOUT KERN_R_TIMEOUT
 #define R_CANCELLED KERN_R_CANCELLED
 #define R_BAD_HANDLE KERN_R_BAD_HANDLE
+#define R_BAD_ADDRESS 0xCC01u
+#define R_INVALID_CORE 0xF201u
+#define R_INVALID_COMBINATION 0xF601u
 #define R_BAD_STATE KERN_R_BAD_STATE
 #define R_INVALID_ENUM KERN_R_INVALID_ENUM
 #define WAITERS_BIT KERN_WAITERS_BIT
@@ -1640,7 +1643,8 @@ static void core_grant(int c) {
     if (!b) return;
     *bp = b->cnext;
     b->cnext = NULL;
-    b->cur_core = c;
+    b->target = NULL;
+    __atomic_store_n(&b->cur_core, c, __ATOMIC_RELEASE);
     g_core_owner[c] = b;
     core_count();
     if (g_diag > 0) b->dg_rel = g_dg_rel;
@@ -1668,9 +1672,11 @@ static int core_release(RtThread *t) {
         t->dg_kick = t->dg_host_end = t->dg_pc = t->dg_lr = t->dg_hrip = 0;
         t->dg_host_kick = 0;
     }
-    t->cur_core = -1;
+    __atomic_store_n(&t->cur_core, -1, __ATOMIC_RELEASE);
     t->preempt = 0;
     g_core_owner[c] = NULL;
+    for (RtThread *w = g_core_wait; w; w = w->cnext)
+        if (w->target == t) w->target = NULL;
     return c;
 }
 
@@ -1692,17 +1698,30 @@ static int core_better_waiter(const RtThread *t, int c) {
 // every worse holder made several drop their cores for one waiter; the spare cores went to worse waiters, which asked
 // again.
 static void core_kick(void) {
-    RtThread *w[64];
+    RtThread *w[64], *old_target[64];
     int wp[64], op[NCORE_MAX], n = 0, claimed = 0;
     for (int i = 0; i < NCORE; i++) g_kick_op[i] = op[i] = g_core_owner[i] ? prio_of(g_core_owner[i]) : 0;
-    for (RtThread *p = g_core_wait; p && n < 64; p = p->cnext) {
-        int i = n++, pp = prio_of(p);
+    for (RtThread *p = g_core_wait; p; p = p->cnext) {
+        int pp = prio_of(p);
         p->cw_prio = pp;
+        RtThread *ot = p->target;
+        p->target = NULL;
+        // Keep the top 64 highest-priority (lowest pp, earliest cseq) waiters so >64 waiters never starve urgent ones.
+        int i;
+        if (n < 64) {
+            i = n++;
+        } else if (wp[63] > pp || (wp[63] == pp && w[63]->cseq > p->cseq)) {
+            i = 63;
+        } else {
+            continue;
+        }
         for (; i > 0 && (wp[i - 1] > pp || (wp[i - 1] == pp && w[i - 1]->cseq > p->cseq)); i--) {
             w[i] = w[i - 1];
+            old_target[i] = old_target[i - 1];
             wp[i] = wp[i - 1];
         }
         w[i] = p;
+        old_target[i] = ot;
         wp[i] = pp;
     }
     for (int k = 0; k < n && claimed != (1 << NCORE) - 1; k++) {
@@ -1720,7 +1739,7 @@ static void core_kick(void) {
         // when woken. So a waiter whose target changes, or whose target is marked just now, is woken to interrupt it:
         // otherwise an owner in game code with no SVC or indirect call (a long loop) keeps its core and the waiter
         // sleeps for good.
-        int wake = g_ap_int && (w[k]->target != o || !o->preempt);
+        int wake = g_ap_int && (old_target[k] != o || !o->preempt);
         w[k]->target = o;
         if (wake) plat_cond_signal(&w[k]->cv);
         if (o->preempt) continue;
@@ -2530,6 +2549,8 @@ static void thr_free(RtThread *t) {   // holding G; t has exited and its handle 
 // The end of every guest thread, on its own host context after the unwind: give the core up, signal the thread
 // object, free it if its handle is already closed. t is not touched after the unlock.
 static void thread_finish(RtThread *t) {
+    for (RtThread *w = g_core_wait; w; w = w->cnext)
+        if (w->target == t) w->target = NULL;
     if (t->base_fiber) plat_fiber_unself();
     t->base_fiber = NULL;
     tcur = NULL;
@@ -2854,7 +2875,10 @@ int kern_svc(Cpu *c, uint32_t imm) {
         }
         lock();
         RtThread *t = h_get((uint32_t)x[0], O_THREAD);
-        if (t) t->prio = (int)x[1];
+        if (t) {
+            t->prio = (int)x[1];
+            core_kick();
+        }
         x[0] = t ? R_OK : R_BAD_HANDLE;
         unlock();
         return 1;
@@ -2875,11 +2899,10 @@ int kern_svc(Cpu *c, uint32_t imm) {
         lock();
         RtThread *t = h_get((uint32_t)x[0], O_THREAD);
         if (t) {
-            int core = (int)x[1];
             if (core >= 0) t->core = core;
             else if (core == -1) t->core = MAIN_CORE;
             if (core == -2) t->core = MAIN_CORE, t->mask = 1ull << MAIN_CORE;   // Horizon: the ideal core alone
-            else if (x[2]) t->mask = x[2];
+            else if (x[2]) t->mask = x[2] & all_cores;
             if (t == tcur && t->cur_core >= 0 && !core_allowed(t, t->cur_core)) {   // move off a forbidden core
                 core_put(t);
                 core_take(t);
@@ -2888,6 +2911,18 @@ int kern_svc(Cpu *c, uint32_t imm) {
         x[0] = t ? R_OK : R_BAD_HANDLE;
         unlock();
         return 1;
+        int core = (int)(int32_t)x[1];
+        uint64_t all_cores = (1ull << NCORE) - 1;
+        // Horizon: InvalidCoreId for a core outside the process's, InvalidCombination for a mask with none of its
+        // cores. Mask bits past the process's cores are dropped, not refused: this host's core count may differ.
+        if (core < -3 || core >= NCORE) {
+            x[0] = R_INVALID_CORE;
+            return 1;
+        }
+        if (core != -2 && x[2] && !(x[2] & all_cores)) {
+            x[0] = R_INVALID_COMBINATION;
+            return 1;
+        }
     }
     case 0x10: {   // GetCurrentProcessorNumber: the virtual core held
         RtThread *t = cur(imm);
@@ -2899,7 +2934,10 @@ int kern_svc(Cpu *c, uint32_t imm) {
         RtThread *t = cur(imm);
         volatile uint16_t *flag = (volatile uint16_t *)(t->tlr + 0x102);
         __atomic_fetch_add(&g_sync36, 1, __ATOMIC_RELAXED);
+            } else if (t != tcur && t->cur_core >= 0 && !core_allowed(t, t->cur_core)) {
+                __atomic_store_n(&t->preempt, 1, __ATOMIC_RELEASE);
         if (*flag) __atomic_fetch_add(&g_sync36_flag, 1, __ATOMIC_RELAXED);
+            core_kick();
         *flag = 0;
         ap_sync(t);
         x[0] = R_OK;

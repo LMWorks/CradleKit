@@ -64,7 +64,7 @@ void vsync_ensure(void) {
     cio::Lock l(&g_vs_lock);
     if (g_vs_started) return;
     g_vs_started = 1;
-    g_vs_start = (int64_t)plat_now_ns();
+    __atomic_store_n(&g_vs_start, (int64_t)plat_now_ns(), __ATOMIC_RELEASE);
     if (!plat_thread_spawn(vsync_main, NULL, "vsync", 0)) cio::fatal("window: cannot start the vsync thread");
 }
 
@@ -79,14 +79,19 @@ void set_mode(int mode) {
 }
 
 struct Apply { int w, h, mode; };
-void apply_on_thread(void *arg) {
-    Apply *a = (Apply *)arg;
-    int size_changed = a->w != g_applied_w || a->h != g_applied_h, mode_changed = a->mode != g_applied_mode;
-    g_applied_w = a->w, g_applied_h = a->h, g_applied_mode = a->mode;
-    if (size_changed && g_be->mode() == CIO_MODE_WINDOWED) g_be->resize(a->w, a->h);
-    else if (size_changed) g_be->set_mode(CIO_MODE_WINDOWED, 0), g_be->resize(a->w, a->h), set_mode(a->mode);
-    if (mode_changed) set_mode(a->mode);
-    delete a;
+PlatMutex g_apply_lock = PLAT_MUTEX_INIT;
+Apply g_apply_pending;
+void apply_on_thread(void *) {
+    Apply a;
+    {
+        cio::Lock l(&g_apply_lock);
+        a = g_apply_pending;
+    }
+    int size_changed = a.w != g_applied_w || a.h != g_applied_h, mode_changed = a.mode != g_applied_mode;
+    g_applied_w = a.w, g_applied_h = a.h, g_applied_mode = a.mode;
+    if (size_changed && g_be->mode() == CIO_MODE_WINDOWED) g_be->resize(a.w, a.h);
+    else if (size_changed) g_be->set_mode(CIO_MODE_WINDOWED, 0), g_be->resize(a.w, a.h), set_mode(a.mode);
+    if (mode_changed) set_mode(a.mode);
 }
 
 void toggle_on_thread(void *) {
@@ -208,7 +213,11 @@ void cio_window_resize(int w, int h) {
 
 void cio_window_apply(int w, int h, int mode) {
     if (!g_init_ok) return;
-    g_be->post(apply_on_thread, new Apply{w, h, mode});
+    {
+        cio::Lock l(&g_apply_lock);
+        g_apply_pending = Apply{w, h, mode};
+    }
+    g_be->post(apply_on_thread, NULL);
 }
 
 void cio_window_toggle_mode(void) {
@@ -268,7 +277,7 @@ void cio_window_vsync_bind_counter(volatile int32_t *counter) {
 }
 
 uint64_t cio_window_vsync_ticks(void) { return (uint64_t)plat_cas64(&g_ticks, 0, 0); }
-uint64_t cio_window_vsync_time_ns(uint64_t tick) { return (uint64_t)g_vs_start + tick * period_ns(); }
+uint64_t cio_window_vsync_time_ns(uint64_t tick) { return (uint64_t)__atomic_load_n(&g_vs_start, __ATOMIC_ACQUIRE) + tick * period_ns(); }
 
 void cio_fit_rect(int cw, int ch, int dw, int dh, int stretch, int out[4]) {
     out[0] = out[1] = 0, out[2] = dw, out[3] = dh;

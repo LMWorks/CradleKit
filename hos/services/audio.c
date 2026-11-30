@@ -175,11 +175,14 @@ enum { PCM_INT16 = 2 };
 #define OUT_RATE 48000
 #define OUT_MAX 64   // buffers the game may have appended and not yet taken back
 typedef struct { uint64_t next, samples, capacity, size, offset; } AudioOutBuffer;   // the guest's struct
+typedef struct { uint64_t tag; AudioOutBuffer buf; } QueuedOut;
 typedef struct {
     PlatMutex lock;
     uint32_t event;                 // writable end of the buffer event
     int channels, state, running;
-    uint64_t queue[OUT_MAX], released[OUT_MAX];   // guest addresses of AudioOutBuffer
+    float volume;
+    QueuedOut queue[OUT_MAX];
+    uint64_t released[OUT_MAX];     // tags of released AudioOutBuffers
     int nqueue, nreleased;
     uint64_t played;                // frames played (GetAudioOutPlayedSampleCount)
     CioAudioStream *stream;
@@ -195,28 +198,39 @@ static void out_thread(void *arg) {
     while (__atomic_load_n(&o->running, __ATOMIC_ACQUIRE)) {
         int64_t have = 0, target = 0, period = 0;
         int paced = cio_audio_stream_fill(o->stream, plat_now_ns(), &have, &target, &period);
+        QueuedOut q = {0};
+        int has = 0;
+        float vol = 1.0f;
         plat_mutex_lock(&o->lock);
-        uint64_t b = o->state == OUT_STARTED && o->nqueue && (!paced || have < target) ? o->queue[0] : 0;
+        if (o->state == OUT_STARTED && o->nqueue && (!paced || have < target)) {
+            q = o->queue[0];
+            has = 1;
+            vol = o->volume;
+        }
         plat_mutex_unlock(&o->lock);
-        if (!b) {
+        if (!has) {
             plat_sleep_ms(2);
             continue;
         }
-        const AudioOutBuffer *ab = ipc_guest(b, sizeof *ab);
-        uint64_t bytes = ab->size, frames = bytes / 2 / (uint64_t)o->channels;
-        const int16_t *pcm = ipc_guest(ab->samples + ab->offset, bytes);
-        if (frames * (uint64_t)o->channels > fcap) {
-            fcap = frames * (uint64_t)o->channels;
-            f = realloc(f, fcap * sizeof *f);
-            if (!f) rt_fatal("audio: out of memory for an audio out buffer");
+        uint64_t bytes = q.buf.size, frames = bytes / 2 / (uint64_t)o->channels;
+        if (bytes && frames) {
+            const int16_t *pcm = ipc_guest(q.buf.samples + q.buf.offset, bytes);
+            if (frames * (uint64_t)o->channels > fcap) {
+                fcap = frames * (uint64_t)o->channels;
+                f = realloc(f, fcap * sizeof *f);
+                if (!f) rt_fatal("audio: out of memory for an audio out buffer");
+            }
+            float scale = vol / 32768.0f;
+            for (uint64_t i = 0; i < frames * (uint64_t)o->channels; i++) f[i] = pcm[i] * scale;
+            cio_audio_stream_write(o->stream, f, (int)frames);
+            if (!paced) plat_sleep_ms((uint32_t)(frames * 1000 / OUT_RATE));   // no device: keep the console's time
         }
-        for (uint64_t i = 0; i < frames * (uint64_t)o->channels; i++) f[i] = pcm[i] / 32768.0f;
-        cio_audio_stream_write(o->stream, f, (int)frames);
-        if (!paced) plat_sleep_ms((uint32_t)(frames * 1000 / OUT_RATE));   // no device: keep the console's time
         plat_mutex_lock(&o->lock);
-        memmove(o->queue, o->queue + 1, (size_t)(o->nqueue - 1) * sizeof *o->queue);
-        o->nqueue--;
-        if (o->nreleased < OUT_MAX) o->released[o->nreleased++] = b;
+        if (o->nqueue > 0) {
+            memmove(o->queue, o->queue + 1, (size_t)(o->nqueue - 1) * sizeof *o->queue);
+            o->nqueue--;
+        }
+        if (o->nreleased < OUT_MAX) o->released[o->nreleased++] = q.tag;
         o->played += frames;
         plat_mutex_unlock(&o->lock);
         kern_event_signal(o->event);
@@ -227,7 +241,13 @@ static void out_thread(void *arg) {
 static void out_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
     AudioOut *o = s->state;
     switch (rq->cmd) {
-    case 0: { uint32_t v = (uint32_t)o->state; IPC_OUT(rs, v); return; }   // GetAudioOutState
+    case 0: {   // GetAudioOutState
+        plat_mutex_lock(&o->lock);
+        uint32_t v = (uint32_t)o->state;
+        plat_mutex_unlock(&o->lock);
+        IPC_OUT(rs, v);
+        return;
+    }
     case 1: case 2:   // StartAudioOut / StopAudioOut
         plat_mutex_lock(&o->lock);
         o->state = rq->cmd == 1 ? OUT_STARTED : OUT_STOPPED;
@@ -235,16 +255,19 @@ static void out_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
         cio_audio_stream_set_playing(o->stream, rq->cmd == 1);
         return;
     case 3: case 7: {   // AppendAudioOutBuffer(Auto)(u64 tag; in buffer AudioOutBuffer)
+        uint64_t tag = IPC_ARG(rq, uint64_t, 0);
         IpcBuffer b = pick(rq->a, rq->na, rq->x, rq->nx, 0);
         need(b.size >= sizeof(AudioOutBuffer), "AppendAudioOutBuffer buffer");
+        AudioOutBuffer ab;
+        memcpy(&ab, ipc_guest(b.addr, sizeof ab), sizeof ab);
         plat_mutex_lock(&o->lock);
         need(o->nqueue < OUT_MAX, "more audio out buffers appended than the host keeps");
-        o->queue[o->nqueue++] = b.addr;
+        o->queue[o->nqueue++] = (QueuedOut){tag, ab};
         plat_mutex_unlock(&o->lock);
         return;
     }
     case 4: rs->copy[rs->ncopy++] = kern_event_readable(o->event); return;   // RegisterBufferEvent
-    case 5: case 8: {   // GetReleasedAudioOutBuffers(Auto) -> count; out buffer of guest addresses
+    case 5: case 8: {   // GetReleasedAudioOutBuffers(Auto) -> count; out buffer of guest tags
         IpcBuffer b = pick(rq->b, rq->nb, rq->c, rq->nc, 0);
         uint64_t *out = b.size ? ipc_guest(b.addr, b.size) : NULL;
         uint32_t max = (uint32_t)(b.size / 8), n = 0;
@@ -254,7 +277,8 @@ static void out_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
         o->nreleased -= (int)n;
         plat_mutex_unlock(&o->lock);
         if (n < max && out) out[n] = 0;
-        if (rq->cmd == 8 && rq->nc && b.size) rs->xout[rs->nxout++] = (IpcBuffer){b.addr, b.size, 0};
+        if (rq->cmd == 8 && rq->nc && (!rq->nb || !rq->b[0].size) && b.size)
+            rs->xout[rs->nxout++] = (IpcBuffer){b.addr, b.size, 0};
         IPC_OUT(rs, n);
         return;
     }
@@ -262,15 +286,40 @@ static void out_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
         uint64_t tag = IPC_ARG(rq, uint64_t, 0);
         uint8_t v = 0;
         plat_mutex_lock(&o->lock);
-        for (int i = 0; i < o->nqueue; i++) v |= o->queue[i] == tag;
+        for (int i = 0; i < o->nqueue; i++) v |= o->queue[i].tag == tag;
         plat_mutex_unlock(&o->lock);
         IPC_OUT(rs, v);
         return;
     }
-    case 9: { uint32_t v = (uint32_t)o->nqueue; IPC_OUT(rs, v); return; }   // GetAudioOutBufferCount
-    case 10: { uint64_t v = o->played; IPC_OUT(rs, v); return; }           // GetAudioOutPlayedSampleCount
+    case 9: {   // GetAudioOutBufferCount
+        plat_mutex_lock(&o->lock);
+        uint32_t v = (uint32_t)o->nqueue;
+        plat_mutex_unlock(&o->lock);
+        IPC_OUT(rs, v);
+        return;
+    }
+    case 10: {   // GetAudioOutPlayedSampleCount
+        plat_mutex_lock(&o->lock);
+        uint64_t v = o->played;
+        plat_mutex_unlock(&o->lock);
+        IPC_OUT(rs, v);
+        return;
+    }
     case 11: { uint8_t v = 0; IPC_OUT(rs, v); return; }                     // FlushAudioOutBuffers: none pending in the DSP
-    case 12: case 13: return;                                               // Set/GetAudioOutVolume: the player's mix
+    case 12: {   // SetAudioOutVolume(float)
+        float v = IPC_ARG(rq, float, 0);
+        plat_mutex_lock(&o->lock);
+        o->volume = v;
+        plat_mutex_unlock(&o->lock);
+        return;
+    }
+    case 13: {   // GetAudioOutVolume -> float
+        plat_mutex_lock(&o->lock);
+        float v = o->volume;
+        plat_mutex_unlock(&o->lock);
+        IPC_OUT(rs, v);
+        return;
+    }
     default: ipc_unimplemented(s, rq);
     }
 }
@@ -314,6 +363,7 @@ static void audout_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
         need(o != NULL, "audio out allocation");
         o->channels = channels;
         o->state = OUT_STOPPED;
+        o->volume = 1.0f;
         o->event = kern_event_new();
         CioAudioStreamSpec spec = {OUT_RATE, channels, 240};
         CioAudioStreamInfo info;

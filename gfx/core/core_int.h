@@ -86,6 +86,7 @@ struct StageSummary {
 };
 struct ProgramSummary {
     uint8_t ready, failed;
+    uint8_t emulated;   // its geometry stage runs through the emulation (which reads the indices on the CPU)
     StageSummary st[CG_STAGES];
 };
 
@@ -229,7 +230,7 @@ int gs_input(int prim);
 int gs_vertices(const CgRecHdr *h, const void *indices, int restart, std::vector<uint32_t> &vx, uint32_t *top);
 // The input primitives (B1): each primitive's vertices in Vulkan's order, strips, fans and restarts resolved; 0: a
 // primitive it does not assemble
-int gs_assemble(int prim, const uint32_t *vx, size_t n, std::vector<uint32_t> &out);
+int gs_assemble(int prim, const uint32_t *vx, size_t n, std::vector<uint32_t> &out, int restart = 1);
 // The buffers' sizes for P input primitives, the highest vertex index top and the compute program's reflection
 // (V emulation_input_vertices, I invocations, R emulation_region_vertices, WG emulation_workgroup)
 struct GsSizes { uint32_t groups; uint64_t b0, b1, b2; };

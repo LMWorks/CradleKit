@@ -606,14 +606,19 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     }
     const CgShaderReflection *cr = p->gs_cs[t].refl;
     uint32_t V = cr->emulation_input_vertices, I = cr->geometry_invocations ? cr->geometry_invocations : 1;
+    if (!V) {
+        e.unsupported++, e.b->draws_skipped++, e.b->gs_skipped++;
+        return;
+    }
     uint32_t R = cr->emulation_region_vertices, WG = cr->emulation_workgroup ? cr->emulation_workgroup : 32;
     // the vertices the draw uses, in order, as gl_VertexIndex values, and its input primitives (gfx/core/geometry.cpp)
     static thread_local std::vector<uint32_t> vx, list;
     const void *indices = nullptr;
     if (h->op == CG_REC_DRAW_IDX) {
+        if (d->count <= 0) return;   // (nothing drawn)
         const CgRecDrawIdx *d = (const CgRecDrawIdx *)(h + 1);
         uint32_t size = d->index_type == 2 ? 4 : d->index_type == 1 ? 2 : 1;
-        const PoolBuf *pb = d->count > 0 ? vk_mem_find(v, d->ibuf, (uint64_t)d->count * size) : nullptr;
+        const PoolBuf *pb = vk_mem_find(v, d->ibuf, (uint64_t)d->count * size);
         if (!pb || !pb->cpu_visible) {   // (indices only the GPU has: not yet)
             e.unsupported++, e.b->draws_skipped++, e.b->gs_skipped++;
             return;
@@ -621,25 +626,29 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
         indices = (const void *)(uintptr_t)d->ibuf;
     }
     uint32_t top = 0;
-    if (!gs_vertices(h, indices, e.s.restart, vx, &top) || !gs_assemble(prim, vx.data(), vx.size(), list) || list.empty())
+    if (!gs_vertices(h, indices, e.s.restart, vx, &top) || !gs_assemble(prim, vx.data(), vx.size(), list, e.s.restart) ||
+        list.empty())
         return;   // (nothing drawn)
     uint32_t P = (uint32_t)(list.size() / V);
     const GsSizes sz = gs_sizes(P, top, V, I, R, WG);
     const uint32_t groups = sz.groups;
     const uint64_t b0 = sz.b0, b1 = sz.b1, b2 = sz.b2;
-    // the draw's pipelines first: none ready, nothing is recorded
+    // the draw's pipelines first: none ready, nothing is recorded. Step 1 only invokes VS to populate B0 with
+    // rasterisation off, so avoid adjacency and triangle-fan topologies (illegal without geometryShader / portability)
+    const int store_restart = e.s.restart && h->op == CG_REC_DRAW_IDX && prim != 0;
+    const int store_prim = store_restart ? 3 : 0;   // LINE_STRIP (allows core restart) or POINT_LIST
     VkPipeline store = VK_NULL_HANDLE, drawp = VK_NULL_HANDLE;
     uint32_t topo = ds->bin[CG_STAGE_VS]->refl->emulation_topology;   // 0 points, 1 lines, 4 triangles (GL's)
     int lc = topo == 0 ? 0 : topo == 1 ? 1 : 2;
     if (v->pipe_mode) {
-        store = pipe_get(e, pipe_desc(e, p, topo_class(prim), 0, p->sum.st[CG_STAGE_VS].inputs));
+        store = pipe_get(e, pipe_desc(e, p, topo_class(store_prim), 0, p->sum.st[CG_STAGE_VS].inputs));
         drawp = store ? pipe_get(e, pipe_desc(e, p, lc, 1 + t, 0)) : VK_NULL_HANDLE;
         if (!store || !drawp) {
             e.b->draws_skipped++;
             return;
         }
     }
-    if (b0 > (64ull << 20) || b2 > (64ull << 20)) {   // (a far vertex index or a huge draw: not yet)
+    if (b0 > (64ull << 20) || b1 > (64ull << 20) || b2 > (64ull << 20)) {   // (a far vertex index or a huge draw: not yet)
         e.unsupported++, e.b->draws_skipped++, e.b->gs_skipped++;
         return;
     }
@@ -655,7 +664,8 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     if (v->pipe_mode) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, store);
     else bind_set(e, vp);   // (the vertex stage alone: no pixel stage, no geometry stage)
     int ok;
-    if (prim != e.s.prim) vkCmdSetPrimitiveTopology(e.cb, topology(prim, &ok)), e.s.prim = prim;
+    if (store_prim != e.s.prim) vkCmdSetPrimitiveTopology(e.cb, topology(store_prim, &ok)), e.s.prim = store_prim;
+    vkCmdSetPrimitiveRestartEnable(e.cb, store_restart ? VK_TRUE : VK_FALSE);
     set_dynamic(e);
     set_vertex(e, p);
     push_set(e, p, vp, VK_PIPELINE_BIND_POINT_GRAPHICS);

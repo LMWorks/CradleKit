@@ -435,7 +435,10 @@ struct Builder {
         if (h->op == CG_REC_DRAW_IDX) {
             const CgRecDrawIdx *d = (const CgRecDrawIdx *)(h + 1);
             uint32_t isz = d->index_type == 2 ? 4 : d->index_type == 1 ? 2 : 1;
-            add(d->ibuf, (uint64_t)d->count * isz, RD_IBUF);
+            // (the geometry emulation reads the indices on the CPU: a version cannot stand in for them)
+            int has_gs = ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE) && ps->st[CG_STAGE_GS].present &&
+                         ps->emulated;
+            add(d->ibuf, (uint64_t)(d->count > 0 ? d->count : 0) * isz, has_gs ? RD_OTHER : RD_IBUF);
         } else if (h->op == CG_REC_DRAW_IDX_IND && nalias) {   // only to keep versions out of what it reads
             const CgRecDrawIdxInd *d = (const CgRecDrawIdxInd *)(h + 1);
             add(d->ibuf, 1), add(d->ind, 20);

@@ -28,6 +28,7 @@ int gs_vertices(const CgRecHdr *h, const void *indices, int restart, std::vector
         hi = (uint32_t)(d->first + d->count - 1);
     } else if (h->op == CG_REC_DRAW_IDX && indices) {
         const CgRecDrawIdx *d = (const CgRecDrawIdx *)(h + 1);
+        if (d->count <= 0) return 0;
         const uint8_t *ib = (const uint8_t *)indices;
         uint32_t size = d->index_type == 2 ? 4 : d->index_type == 1 ? 2 : 1;
         uint32_t cut = size == 4 ? 0xffffffffu : size == 2 ? 0xffffu : 0xffu;   // (Vulkan's restart index, as drawn)
@@ -48,12 +49,12 @@ int gs_vertices(const CgRecHdr *h, const void *indices, int restart, std::vector
     return 1;
 }
 
-int gs_assemble(int prim, const uint32_t *vx, size_t n, std::vector<uint32_t> &out) {
+int gs_assemble(int prim, const uint32_t *vx, size_t n, std::vector<uint32_t> &out, int restart) {
     out.clear();
     size_t at = 0;
     while (at <= n) {
-        size_t end = at;
-        while (end < n && vx[end] != ~0u) end++;
+        size_t end = restart ? at : n;
+        if (restart) while (end < n && vx[end] != ~0u) end++;
         const uint32_t *v = vx + at;
         size_t k = end - at;
         switch (prim) {

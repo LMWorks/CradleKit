@@ -401,10 +401,13 @@ int ck_os_memfd(void) { return memfd; }
 
 #if defined(__aarch64__)
 #define WUC_PC(u) ((u)->uc_mcontext.pc)
-#define WUC_RET(u) ((u)->uc_mcontext.regs[30])
+static uint64_t wuc_ret(const ucontext_t *u) { return (uint64_t)u->uc_mcontext.regs[30]; }
 #else
 #define WUC_PC(u) ((u)->uc_mcontext.gregs[REG_RIP])
-#define WUC_RET(u) (*(const uint64_t *)(uintptr_t)(u)->uc_mcontext.gregs[REG_RSP])
+static uint64_t wuc_ret(const ucontext_t *u) {
+    uint64_t sp = (uint64_t)u->uc_mcontext.gregs[REG_RSP], ret = 0;
+    return sp && !(sp & 7) && plat_mem_read(sp, &ret, sizeof ret) ? ret : 0;
+}
 #endif
 
 // From linux_mem.c's signal handler, before anything else of it: 1 when the window's core (or the access hook) took
@@ -413,7 +416,7 @@ int ck_os_memfd(void) { return memfd; }
 int lx_window_fault(int sig, siginfo_t *si, ucontext_t *u, long err) {
     if (sig != SIGSEGV && sig != SIGBUS) return 0;
     uint64_t pc = (uint64_t)WUC_PC(u), resume = pc;
-    CkFault f = {(uint64_t)(uintptr_t)si->si_addr, pc, (uint64_t)WUC_RET(u), (err & 16) ? 8 : (err & 2) ? 1 : 0, &resume};
+    CkFault f = {(uint64_t)(uintptr_t)si->si_addr, pc, wuc_ret(u), (err & 16) ? 8 : (err & 2) ? 1 : 0, &resume};
     if (!ck_win_fault(&f)) return 0;
     if (resume != pc) WUC_PC(u) = resume;
     return 1;

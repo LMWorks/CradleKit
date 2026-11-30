@@ -334,12 +334,15 @@ static long fault_err(const ucontext_t *u) {
 }
 #define UC_PC(u) ((u)->uc_mcontext.pc)
 #define UC_SP(u) ((u)->uc_mcontext.sp)
-#define UC_RET(u) ((u)->uc_mcontext.regs[30])
+static uint64_t uc_ret(const ucontext_t *u) { return (uint64_t)u->uc_mcontext.regs[30]; }
 #else
 static long fault_err(const ucontext_t *u) { return u->uc_mcontext.gregs[REG_ERR]; }
 #define UC_PC(u) ((u)->uc_mcontext.gregs[REG_RIP])
 #define UC_SP(u) ((u)->uc_mcontext.gregs[REG_RSP])
-#define UC_RET(u) (*(const uint64_t *)(uintptr_t)(u)->uc_mcontext.gregs[REG_RSP])
+static uint64_t uc_ret(const ucontext_t *u) {
+    uint64_t sp = (uint64_t)u->uc_mcontext.gregs[REG_RSP], ret = 0;
+    return sp && !(sp & 7) && plat_mem_read(sp, &ret, sizeof ret) ? ret : 0;
+}
 #endif
 
 // fname's leaf is plat_config.game_module + ".so" (no snprintf: this runs in the signal handler).
@@ -361,7 +364,7 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
     if (sig == SIGSEGV && access_hook && access_hook(addr)) return;   // a sealed page
     if (sig == SIGSEGV && watch_fn && (err & 2) && watch_fn(addr, (uint64_t)UC_PC(u))) return;
     plat_fault_write = (err & 2) != 0, plat_fault_pc = (uint64_t)UC_PC(u);   // for the hook
-    plat_fault_ret = (uint64_t)UC_RET(u);   // a leaf (libc memcpy): its caller
+    plat_fault_ret = uc_ret(u);   // a leaf (libc memcpy): its caller
     if (sig == SIGSEGV && fault_hook && fault_hook(addr)) return;   // reads too: traps
     uintptr_t rip = (uintptr_t)UC_PC(u);
     Dl_info at = {0}, self = {0};

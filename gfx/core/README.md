@@ -411,6 +411,35 @@ the scripted route, 7200 frames; per frame on average from the periodic counter 
 Over the whole route: 7213 passes for 7201 frames with versions, 163361 without. Versions copying whole 1 MiB vertex
 extents (before index bounds) cost more than the splits they removed: 4.4 ms of GPU time in the prologue against 2.5.
 
+## Descriptor pools (the binding model being adopted)
+
+One binding model for both NVN generations: the game's texture pool and sampler pool, which both generations register,
+are mirrored as large descriptor arrays (descriptor indexing: runtime arrays, update after bind, partially bound), and a
+stage indexes them by the handle, texture id (low 20 bits) and sampler id (next 12 bits). Only where a stage finds its
+handle depends on the generation, and the translator already knows that: NVN 1 reads it from the bank-2 slot words
+(`0x20 + 8 i`, which hos/nvn feeds), NVN 2 from the stage's own uniform data (bindless). NVN 2's storage buffers,
+images and texel buffers go through the same pools, so bank 0's contents are indices or addresses into pooled
+descriptors instead of per-slot bindings. The per-slot path (textures bound per draw from bank 2) is to be removed, not
+kept beside it.
+
+What the devices offer the pools (2026-12-01, `VkPhysicalDeviceVulkan12Features` / `Properties`): every one has
+runtime descriptor arrays, partially bound and variable-count bindings, non-uniform indexing and update after bind for
+sampled images, storage images, storage buffers and both texel buffer kinds, and buffer device addresses.
+
+| Device, driver | Update-after-bind descriptors a set: sampled images / samplers / storage images / storage buffers | In all pools | Samplers that may exist |
+|---|---|---|---|
+| Apple M4, KosmicKrisp (Mesa 26.3.1) | 1,048,576 / 1,048,576 / 1,048,576 / 1,048,576 | 2^32 - 1 | 4,096 |
+| Apple M4, MoltenVK 1.4.2 (Metal argument buffers) | 1,000,000 / 500,000 / 1,000,000 / 1,000,000 | 2^30 | 500,000 |
+| llvmpipe, lavapipe (Mesa 26.3.1, LLVM 23) | 1,015,808 each | 2^32 - 1 | 32,768 |
+| NVIDIA GeForce RTX 4060 Laptop (Windows) | 1,048,576 each | 2^32 - 1 | 4,000 |
+| PS5 GPU, RADV host model (Mesa 26.2.0, `RADV_FORCE_FAMILY=gfx1013`) | 8,388,606 each | 67,108,863 | 65,536 |
+
+NVN's own maxima are 2^20 textures (a 20-bit id) and 4,096 samplers (12 bits). The texture array is therefore capped
+at the device's per-set limit where that is lower (MoltenVK: 1,000,000 of the 1,048,576 ids; a texture past the cap is
+not sampled and is counted). The sampler array holds 4,096 descriptors, but descriptors of equal samplers share one
+`VkSampler` (the back end's sampler cache), so the allocation limits (KosmicKrisp 4,096, NVIDIA 4,000) bound the
+distinct sampler states, not the pool size.
+
 ## Not done
 
 Compute hoisting and dispatches, feedback snapshots, write-back on `MemoryPoolInvalidateMappedRange`, the

@@ -237,14 +237,17 @@ int plat_file_lock(const char *path) {
 
 int plat_file_list(const char *dir, const char *ext, int (*cb)(const char *name, void *ctx), void *ctx) {
     wchar_t pat[WPATH];
-    char tail[80];
-    if (snprintf(tail, sizeof tail, "*%s", ext) >= (int)sizeof tail || !widen_pattern(dir, tail, pat, WPATH)) return 0;
+    if (!widen_pattern(dir, "*", pat, WPATH)) return 0;
     WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(pat, &fd);
-    if (h == INVALID_HANDLE_VALUE) return 0;
+    HANDLE h = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND && plat_dir_exists(dir);
+    size_t elen = ext ? strlen(ext) : 0;
     do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         char name[1024];
         if (!WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name, sizeof name, NULL, NULL)) continue;
+        size_t nlen = strlen(name);
+        if (elen && (nlen < elen || _stricmp(name + nlen - elen, ext) != 0)) continue;
         if (!cb(name, ctx)) break;
     } while (FindNextFileW(h, &fd));
     FindClose(h);

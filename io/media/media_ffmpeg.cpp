@@ -100,7 +100,9 @@ static const char *av_err(int e) {
 
 static PlatMutex g_dev_mu = PLAT_MUTEX_INIT;
 static AVBufferRef *g_dev[CIO_MB_COUNT];
+#if CIO_MEDIA_VK
 static VkDevice g_dev_vk;   // the external device g_dev[CIO_MB_VULKAN] wraps, or VK_NULL_HANDLE for its own
+#endif
 
 static AVHWDeviceType hw_type(CioMediaBackend b) {
     switch (b) {
@@ -147,7 +149,7 @@ static AVBufferRef *vk_wrap(const CioMediaVulkan &v) {
         h->qf[i].flags = (VkQueueFlagBits)v.queues[i].flags;
         h->qf[i].video_caps = (VkVideoCodecOperationFlagBitsKHR)v.queues[i].video_ops;
     }
-    h->nb_qf = (int)v.n_queues;
+    h->nb_qf = (int)(v.n_queues < 8 ? v.n_queues : 8);
     if (v.lock_queue && v.unlock_queue) {
         VkUser *u = (VkUser *)calloc(1, sizeof(VkUser));
         if (!u) { av_buffer_unref(&ref); return nullptr; }
@@ -236,7 +238,9 @@ static AVBufferRef *device_for(Stream *s, CioMediaBackend b) {
             g_dev[b] = nullptr;
             return nullptr;
         }
-        g_dev_vk = VK_NULL_HANDLE;
+#if CIO_MEDIA_VK
+        if (b == CIO_MB_VULKAN) g_dev_vk = VK_NULL_HANDLE;
+#endif
         log_device(g_dev[b], b);
     }
     return av_buffer_ref(g_dev[b]);

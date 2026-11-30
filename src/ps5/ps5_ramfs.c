@@ -83,6 +83,7 @@ static Node *kid(Node *d, const char *name, size_t len) {
 }
 
 static int set_size(Node *n, uint64_t size) {
+    if (size > (1ull << 62)) return 0;
     if (size > n->cap) {
         uint64_t cap = n->cap ? n->cap : 4096;
         while (cap < size) cap *= 2;
@@ -410,6 +411,7 @@ int64_t ps5_ram_pread(void *h, void *buf, uint32_t n, uint64_t off) {
 int64_t ps5_ram_pwrite(void *h, const void *buf, uint32_t n, uint64_t off) {
     RamFile *f = h;
     if (!f->write) return errno = EBADF, -1;
+    if (n > UINT64_MAX - off) return errno = EFBIG, -1;
     ps5_back_for_syscall(buf, n);
     pthread_mutex_lock(&mu);
     int ok = off + n <= f->n->size || set_size(f->n, off + n);
@@ -452,7 +454,7 @@ uint8_t *ps5_ram_read(const char *path, uint64_t *size) {
     pthread_mutex_lock(&mu);
     Node *n = walk(path, NULL, NULL, NULL);
     uint8_t *buf = NULL;
-    if (n && !n->dir && (buf = malloc(n->size + 1))) {
+    if (n && !n->dir && n->size > 0 && n->size < (1ull << 30) && (buf = malloc(n->size + 1))) {
         memcpy(buf, n->data, n->size);
         buf[n->size] = 0;
         if (size) *size = n->size;
@@ -478,8 +480,24 @@ int ps5_ram_write(const char *path, const void *data, size_t n) {
 // replace: rename over an existing file
 int ps5_ram_replace(const char *from, const char *to) {
     pthread_mutex_lock(&mu);
-    Node *t = walk(to, NULL, NULL, NULL);
-    if (t && !t->dir) node_detach(t);
+    Node *f = walk(from, NULL, NULL, NULL);
+    if (!f) {
+        pthread_mutex_unlock(&mu);
+        return 0;
+    }
+    Node *tp = NULL;
+    const char *tn = NULL;
+    size_t tl = 0;
+    Node *t = walk(to, &tp, &tn, &tl);
+    if (f == t) {
+        pthread_mutex_unlock(&mu);
+        return 1;
+    }
+    if (!tp || !tp->dir || !tl || (t && t->dir)) {
+        pthread_mutex_unlock(&mu);
+        return 0;
+    }
+    if (t) node_detach(t);
     int ok = rename_l(from, to) == PLAT_FS_OK;
     pthread_mutex_unlock(&mu);
     return ok;

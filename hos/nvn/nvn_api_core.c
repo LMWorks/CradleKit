@@ -172,9 +172,9 @@ static int pool_place(pool_t *o) {
 static int pool_gpu_visible(const pool_t *o) { return !(o->flags & NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS); }
 
 // ---------- Device
-static const int devinfo[] = {   // Tegra X1 values (nnheaders nvn_DeviceConstantsNX.h, measured on SMO)
-    // Base Bananza requires 231.16 (main+0x5b29a4); the update's gate is handled below. The other limits remain Tegra X1 values.
-    [0x00] = 231, [0x01] = 16,
+static const int devinfo[] = {   // NVN 1: Tegra X1 values (nnheaders nvn_DeviceConstantsNX.h, measured on SMO)
+    // The API version rows are answered in nvnDeviceGetInteger (53.313)
+    [0x00] = 53, [0x01] = 313,
     [0x02] = 14, [0x03] = 65536, [0x04] = 256, [0x05] = 8, [0x06] = 16, [0x07] = 4, [0x08] = 16, [0x09] = 32,
     [0x0A] = 16, [0x0B] = 4, [0x0C] = 4, [0x0D] = 4, [0x0E] = 16, [0x0F] = 32, [0x10] = 32, [0x11] = 256, [0x12] = 256,
     [0x13] = 4, [0x14] = 8, [0x15] = 512, [0x16] = 256, [0x17] = 2, [0x18] = 256, [0x19] = 4096, [0x1A] = 131072,
@@ -205,21 +205,30 @@ NVN_API(nvnDeviceInitialize) {
 }
 // void nvnDeviceFinalize(NVNdevice *d)
 NVN_API(nvnDeviceFinalize) { ((dev_t_ *)arg_p(c, 0))->magic = 0; }
+// The Switch 2 driver's answers (nvn2_devinfo.inc: 0xaa queries of an API 231.39 driver, its own limits and alignments)
+static const int devinfo_nvn2[] = {
+#include "nvn2_devinfo.inc"
+};
+
 // void nvnDeviceGetInteger(const NVNdevice *d, NVNdeviceInfo what, int *out)
 NVN_API(nvnDeviceGetInteger) {
     unsigned w = (unsigned)arg_x(c, 1);
     int *out = arg_p(c, 2);
+    if (hos_game.generation == HOS_SWITCH2) {   // the generation's own table, API version 231.39 included
+        if (w >= sizeof devinfo_nvn2 / sizeof *devinfo_nvn2) rt_fatal("nvn: unsupported NVN 2 device property %#x", w);
+        *out = devinfo_nvn2[w];
+        NVN_LOG("DeviceGetInteger %#x -> %d", w, *out);
+        return;
+    }
     if (w >= sizeof devinfo / sizeof *devinfo) rt_fatal("nvn: unsupported NVN device property %#x", w);
-    // Update 458752's graphics initializer (main+0x5c61ac) rejects the base ABI before creating its device singleton.
     *out = devinfo[w];
-    // The API version is the generation's: NVN 1 53.313 (what SDKs up to 10 build against; Raging Loop's SDK 7.3
-    // checks it), NVN 2 231.16 (Donkey Kong Bananza's base requirement)
-    if (w == NVN_DEVICE_INFO_API_MAJOR_VERSION) *out = hos_game.generation == HOS_SWITCH2 ? 231 : 53;
-    if (w == NVN_DEVICE_INFO_API_MINOR_VERSION) *out = hos_game.generation == HOS_SWITCH2 ? 16 : 313;
+    // NVN 1's API version: 53.313 (what SDKs up to 10 build against; Raging Loop's SDK 7.3 checks it)
+    if (w == NVN_DEVICE_INFO_API_MAJOR_VERSION) *out = 53;
+    if (w == NVN_DEVICE_INFO_API_MINOR_VERSION) *out = 313;
     // Entries the table leaves at 0 are defaults, not measured values; list each asked enum once.
     static volatile uint32_t zero_seen[4];
     if (!devinfo[w] && !(__atomic_fetch_or(&zero_seen[w / 32], 1u << (w % 32), __ATOMIC_RELAXED) & (1u << (w % 32))))
-        rt_log("nvn2: DeviceGetInteger %#x answered with the default 0", w);
+        rt_log("nvn: DeviceGetInteger %#x answered with the default 0", w);
     NVN_LOG("DeviceGetInteger %#x -> %d", w, *out);
 }
 // NVNboolean nvnDeviceRegisterFastClearColor{,i,ui}(NVNdevice *d, const T *color, NVNformat format), ...Depth(d, float):
@@ -502,7 +511,16 @@ NVN_API(nvnQueueWaitSync) { (void)c; }
 NVN_API(nvnSyncWait) {
     const sync_t *s = arg_p(c, 0);
     uint64_t timeout = arg_x(c, 1);
-    if (!s->fenced) { ret_x(c, NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); return; }
+    if (!__atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE)) {
+        // A sync a command buffer fences (nvnCommandBufferFenceSync) is set when its batch completes: wait for that,
+        // up to the timeout, in 100 us steps; one never fenced times out
+        uint64_t t0 = kern_now_ns();
+        NVN_BLOCKING();
+        while (!__atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE)) {
+            if (!timeout || kern_now_ns() - t0 >= timeout) { ret_x(c, NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); return; }
+            plat_sleep_ns(100000);
+        }
+    }
     const GfxBackend *b = gfx_backend();
     if (b->fence_done() >= s->fence) { b->cpu_synced(s->fence); ret_x(c, NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED); return; }
     int ok;

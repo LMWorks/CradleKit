@@ -198,3 +198,55 @@ NVN2_DLSS(nvnDlssParametersSetOverlayFullScreen)
 NVN2_DLSS(nvnDlssParametersSetOverlayJitterDebug)
 NVN2_DLSS(nvnDlssParametersSetOverlayShowNans)
 NVN2_DLSS(nvnDlssParametersSetPreExposure)
+NVN2_DLSS(nvnDlssNetworkBuilderGetTextureIDs)
+NVN2_DLSS(nvnDlssNetworkBuilderGetTexturePool)
+NVN2_DLSS(nvnDlssNetworkResize)
+
+// ---- Getters of builders and descriptor pools (NVN 1 has them too; Switch 2 games call them, NVN 2's front ends of
+// Orbitals and MKW answered them, orbitals-cradle runtime/gfx/nvn/api). Each reads back what its setter stored.
+// int nvnTexturePoolGetSize / nvnSamplerPoolGetSize(const NVN*Pool *), NVNmemoryPool *...GetMemoryPool, ptrdiff_t
+// ...GetMemoryOffset
+NVN_API(nvnTexturePoolGetSize) { ret_x(c, (uint64_t)(int64_t)((const dpool_t *)arg_p(c, 0))->n); }
+NVN_API(nvnTexturePoolGetMemoryPool) { ret_x(c, (uint64_t)(uintptr_t)((const dpool_t *)arg_p(c, 0))->pool); }
+NVN_API(nvnTexturePoolGetMemoryOffset) { ret_x(c, (uint64_t)((const dpool_t *)arg_p(c, 0))->off); }
+NVN_API(nvnSamplerPoolGetSize) { ret_x(c, (uint64_t)(int64_t)((const dpool_t *)arg_p(c, 0))->n); }
+NVN_API(nvnSamplerPoolGetMemoryPool) { ret_x(c, (uint64_t)(uintptr_t)((const dpool_t *)arg_p(c, 0))->pool); }
+NVN_API(nvnSamplerPoolGetMemoryOffset) { ret_x(c, (uint64_t)((const dpool_t *)arg_p(c, 0))->off); }
+// NVNbufferBuilder: device, memory pool, offset, size
+NVN_API(nvnBufferBuilderGetDevice) { ret_x(c, (uint64_t)(uintptr_t)((const buf_builder_t *)arg_p(c, 0))->dev); }
+NVN_API(nvnBufferBuilderGetMemoryPool) { ret_x(c, (uint64_t)(uintptr_t)((const buf_builder_t *)arg_p(c, 0))->pool); }
+NVN_API(nvnBufferBuilderGetMemoryOffset) { ret_x(c, (uint64_t)((const buf_builder_t *)arg_p(c, 0))->off); }
+NVN_API(nvnBufferBuilderGetSize) { ret_x(c, ((const buf_builder_t *)arg_p(c, 0))->size); }
+// NVNmemoryPoolBuilder: device, memory, size, flags
+NVN_API(nvnMemoryPoolBuilderGetDevice) { ret_x(c, (uint64_t)(uintptr_t)((const pool_builder_t *)arg_p(c, 0))->dev); }
+NVN_API(nvnMemoryPoolBuilderGetMemory) { ret_x(c, (uint64_t)(uintptr_t)((const pool_builder_t *)arg_p(c, 0))->mem); }
+NVN_API(nvnMemoryPoolBuilderGetSize) { ret_x(c, ((const pool_builder_t *)arg_p(c, 0))->size); }
+NVN_API(nvnMemoryPoolBuilderGetFlags) { ret_x(c, ((const pool_builder_t *)arg_p(c, 0))->flags); }
+// NVNqueueBuilder: device, flags, the memory sizes, the flush threshold, the queue memory
+NVN_API(nvnQueueBuilderGetDevice) { ret_x(c, (uint64_t)(uintptr_t)((const queue_builder_t *)arg_p(c, 0))->dev); }
+NVN_API(nvnQueueBuilderGetFlags) { ret_x(c, ((const queue_builder_t *)arg_p(c, 0))->flags); }
+NVN_API(nvnQueueBuilderGetCommandMemorySize) { ret_x(c, ((const queue_builder_t *)arg_p(c, 0))->cmd_sz); }
+NVN_API(nvnQueueBuilderGetComputeMemorySize) { ret_x(c, ((const queue_builder_t *)arg_p(c, 0))->comp_sz); }
+NVN_API(nvnQueueBuilderGetControlMemorySize) { ret_x(c, ((const queue_builder_t *)arg_p(c, 0))->ctl_sz); }
+NVN_API(nvnQueueBuilderGetCommandFlushThreshold) { ret_x(c, ((const queue_builder_t *)arg_p(c, 0))->flush); }
+NVN_API(nvnQueueBuilderGetMemory) { ret_x(c, (uint64_t)(uintptr_t)((const queue_builder_t *)arg_p(c, 0))->mem); }
+NVN_API(nvnQueueBuilderGetMemorySize) { ret_x(c, ((const queue_builder_t *)arg_p(c, 0))->mem_sz); }
+// NVNeventBuilder: memory pool and offset; NVNdeviceBuilder: flags
+NVN_API(nvnEventBuilderGetMemoryPool) { ret_x(c, (uint64_t)(uintptr_t)((const ev_builder_t *)arg_p(c, 0))->pool); }
+NVN_API(nvnEventBuilderGetMemoryOffset) { ret_x(c, (uint64_t)((const ev_builder_t *)arg_p(c, 0))->off); }
+NVN_API(nvnDeviceBuilderGetFlags) { ret_x(c, ((const dev_builder_t *)arg_p(c, 0))->flags); }
+
+// ---- Scheduling hints of NVN 2 command buffers: the workload priority of graphics and compute and the resource
+// occupancy share the GPU between queues; one host queue runs everything in order, so there is nothing to share.
+NVN_API(nvnCommandBufferSetGraphicsWorkloadPriority) { (void)c; }
+NVN_API(nvnCommandBufferSetComputeWorkloadPriority) { (void)c; }
+NVN_API(nvnCommandBufferSetResourceOccupancy) { (void)c; }
+
+// void nvnTexturePoolRegisterImage(const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v): an
+// image handle is the texture pool index (nvnDeviceGetImageHandle returns the id), so an image descriptor is the
+// texture descriptor at that index, as orbitals-cradle runtime/gfx/nvn/procs/nvn2.c registers it
+NVN_API(nvnTexturePoolRegisterImage) {
+    dpool_ref pool;
+    if (!nvn_dpool_snapshot(arg_p(c, 0), 1u << 20, &pool)) rt_fatal("nvn: invalid texture descriptor pool");
+    gfx_backend()->texture_register(&pool, (int)arg_x(c, 1), arg_p(c, 2), arg_p(c, 3));
+}

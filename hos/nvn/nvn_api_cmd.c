@@ -1748,6 +1748,19 @@ NVN_API(nvnCommandBufferSignalEvent) {
     const ev_t *e = arg_p(c, 1);
     *REC(cmd_of(c), OP_SIGNAL_EVENT, p_signal_event) = (p_signal_event){e->val, (uint32_t)arg_x(c, 2), (uint32_t)arg_x(c, 5)};
 }
+// void nvnCommandBufferFenceSync(NVNcommandBuffer *cmd, NVNsync *s, NVNsyncCondition, int flags) (NVN 2; Orbitals'
+// Unreal): s is signalled when the work recorded before it has completed. Recorded as an event signal that writes 3
+// into the sync's `fenced` word once the GPU has done the batch (the GPU-ordered side effects, as SignalEvent), with
+// fence 0: nvnSyncWait then finds it signalled, as a window acquire's sync (fenced 3, fence 0). Until then the sync is
+// unfenced (a wait on it waits for the store).
+NVN_API(nvnCommandBufferFenceSync) {
+    sync_t *s = arg_p(c, 1);
+    if (!s) rt_fatal("nvn: CommandBufferFenceSync without a sync");
+    __atomic_store_n(&s->fenced, 0, __ATOMIC_RELEASE);
+    s->fence = 0;
+    *REC(cmd_of(c), OP_SIGNAL_EVENT, p_signal_event) =
+        (p_signal_event){(volatile uint32_t *)&s->fenced, NVN_EVENT_SIGNAL_MODE_WRITE, 3};
+}
 // void nvnCommandBufferResetCounter(NVNcommandBuffer *cmd, NVNcounterType type)
 NVN_API(nvnCommandBufferResetCounter) { REC(cmd_of(c), OP_RESET_COUNTER, p_reset_counter)->type = (uint32_t)arg_x(c, 1); }
 // void nvnCommandBufferReportCounter(NVNcommandBuffer *cmd, NVNcounterType type, NVNbufferAddress address)

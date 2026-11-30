@@ -256,6 +256,7 @@ double frame_step_limit_hz(void);
 int64_t frame_step_world_us(void);                         // game time since the first present, -1 before
 uint64_t frame_step_ticks(void);                           // the same in 60 Hz ticks
 void frame_step_present(uint64_t display_ns, int interval);
+void vi_history_present(uint64_t display_ns);              // ov_gfx.c: a present queued, shown at display_ns
 void movie_tick(Cpu *c);                                   // movie decoders: hand frames over at a present (weak)
 // TRACE=perf timing of the render thread's waits (weak defaults in core/hooks.c)
 enum { PERF_PACE, PERF_FENCE, PERF_DRAIN, PERF_PIPE, PERF_XLATE, PERF_TEX, PERF_ASTC, PERF_N };

@@ -138,3 +138,108 @@ HOST_OVERRIDE("_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE", ov_native_window);
 HOST_OVERRIDE("_ZN2nn2vi19SetLayerScalingModeEPNS0_5LayerENS0_11ScalingModeE", ov_scaling_mode);
 HOST_OVERRIDE("_ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7DisplayE", ov_vsync_event);
 HOST_OVERRIDE("nvnBootstrapLoader", ov_nvn_bootstrap);
+
+// ---- the rest of nn::vi that Switch 2 SDKs call, from orbitals-cradle runtime/sdk/ov/ov_gfx.c (Orbitals 0.2.0;
+// MKW 1.8.0 before it). Several are weak imports a game's SDK does not define (Orbitals' main binds
+// SetDisplayVrrCapability, SetDisplay120HzRefreshRateCapability and SetLayerExtendedSwapInterval to nothing and calls
+// them), the rest reach the vi2 layer object behind nn::vi::Layer, which the layer made above does not have. HDR
+// metadata describes the next frame for the console's display pipeline, which the host's SDR swapchain does not take;
+// VRR and 120 Hz: a display without them.
+static void ov_vi_nothing(Cpu *c) { ret_x(c, 0); }
+// Result QueryDisplayVrrSupported(bool *, const Display *) / QueryDisplayHdrStatus(bool *, HdrOutputFormat *,
+// uint16_t *, const Display *): no VRR, no HDR
+static void ov_vi_vrr(Cpu *c) {
+    uint8_t *b = arg_p(c, 0);
+    if (b) *b = 0;
+    ret_x(c, 0);
+}
+static void ov_hdr_status(Cpu *c) {
+    uint8_t *on = arg_p(c, 0);
+    uint32_t *format = arg_p(c, 1);
+    uint16_t *nits = arg_p(c, 2);
+    if (on) *on = 0;
+    if (format) *format = 0;
+    if (nits) *nits = 0;
+    ret_x(c, 0);
+}
+// Result QueryDisplayHdrPaperWhite(uint16_t *nits, const Display *): SDR reference white
+static void ov_hdr_paper_white(Cpu *c) {
+    uint16_t *nits = arg_p(c, 0);
+    if (nits) *nits = 203;
+    ret_x(c, 0);
+}
+
+// ---- frame history (Orbitals' Unreal reads it each frame and its RenderThread waits for each frame's record). What
+// the console's SDK answers, measured on 2026-11-17 on a console (orbitals-cradle's notes):
+//   - ListFrameHistory(NULL, 0, layer), the size query, answers 8, the history's capacity, before any frame and after.
+//   - ListFrameHistory(array, n, layer) fills one 40-byte FrameInfo per frame shown, newest first, and returns how
+//     many; entries past the count stay as the caller zeroed them.
+//   - A FrameInfo is five u64: +0x00 = 2, +0x08 the frame number (from 1), +0x10 a tick taken when the game queued
+//     the present, +0x18 and +0x20 a tick taken when it was shown, the two equal. Ticks are the guest clock.
+//   - GetLatestFrameNumber counts the presents queued, which runs ahead of the history; before the first present it
+//     fails with 0x1672 (module 114, vi; description 11).
+// A frame counts as shown once the pacer's display time for it (nvnQueuePresentTexture's slot) has passed.
+#define VI_HISTORY_MAX 8
+#define VI_R_NO_FRAME 0x1672u
+typedef struct { uint64_t frame, queued_ticks, shown_ticks, shown_ns; } ViFrame;
+static ViFrame hist[VI_HISTORY_MAX];   // ring, by frame number
+static uint64_t presents_queued;
+
+// nvnQueuePresentTexture: the present is queued now and shown at display_ns (kern_now_ns clock)
+void vi_history_present(uint64_t display_ns) {
+    uint64_t now = rt_ticks(), now_ns = kern_now_ns();
+    uint64_t shown = now + (display_ns > now_ns ? rt_ns_to_ticks(display_ns - now_ns) : 0);
+    plat_mutex_lock(&lock);
+    uint64_t f = ++presents_queued;
+    hist[f % VI_HISTORY_MAX] = (ViFrame){f, now, shown, display_ns};
+    plat_mutex_unlock(&lock);
+}
+
+// Result GetLatestFrameNumber(uint64_t *out, const Layer *): the presents queued so far
+static void ov_latest_frame(Cpu *c) {
+    uint64_t *out = arg_p(c, 0);
+    plat_mutex_lock(&lock);
+    uint64_t queued = presents_queued;
+    plat_mutex_unlock(&lock);
+    if (out && queued) *out = queued;
+    ret_x(c, !out ? 1 : queued ? 0 : VI_R_NO_FRAME);
+}
+
+// int ListFrameHistory(FrameInfo *out, int count, const Layer *): the size query answers the capacity; with an array,
+// the frames shown, newest first, as many as fit.
+static void ov_frame_history(Cpu *c) {
+    uint64_t *e = arg_p(c, 0);
+    int count = (int)arg_x(c, 1);
+    if (!e && count == 0) { ret_x(c, VI_HISTORY_MAX); return; }
+    uint64_t n = 0, now = kern_now_ns();
+    if (e && count > 0) {
+        plat_mutex_lock(&lock);
+        uint64_t f = presents_queued;
+        while (f >= 1 && hist[f % VI_HISTORY_MAX].frame == f && hist[f % VI_HISTORY_MAX].shown_ns > now) f--;   // not yet shown
+        for (; f >= 1 && n < VI_HISTORY_MAX && n < (uint64_t)count; f--) {
+            const ViFrame *h = &hist[f % VI_HISTORY_MAX];
+            if (h->frame != f) break;   // older than the ring holds
+            uint64_t *o = e + n * 5;
+            o[0] = 2, o[1] = f, o[2] = h->queued_ticks, o[3] = o[4] = h->shown_ticks;
+            n++;
+        }
+        plat_mutex_unlock(&lock);
+    }
+    ret_x(c, n);
+}
+
+HOST_OVERRIDE("_ZN2nn2vi8FinalizeEv", ov_vi_nothing);
+HOST_OVERRIDE("_ZN2nn2vi24QueryDisplayVrrSupportedEPbPKNS0_7DisplayE", ov_vi_vrr);
+HOST_OVERRIDE("_ZN2nn2vi23SetDisplayVrrCapabilityEPNS0_7DisplayEb", ov_vi_nothing);
+HOST_OVERRIDE("_ZN2nn2vi36SetDisplay120HzRefreshRateCapabilityEPNS0_7DisplayEb", ov_vi_nothing);
+HOST_OVERRIDE("_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii", ov_vi_nothing);
+HOST_OVERRIDE("_ZN2nn2vi30ClearLayerExtendedSwapIntervalEPNS0_5LayerE", ov_vi_nothing);
+HOST_OVERRIDE("_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7DisplayE", ov_hdr_status);
+HOST_OVERRIDE("_ZN2nn2vi25QueryDisplayHdrPaperWhiteEPtPKNS0_7DisplayE", ov_hdr_paper_white);
+HOST_OVERRIDE("_ZN2nn2vi52SetLayerNextHdrStandardContentLuminanceRangeMetadataEPNS0_5LayerEtt", ov_vi_nothing);
+HOST_OVERRIDE("_ZN2nn2vi52SetLayerNextHdrExtendedContentLuminanceRangeMetadataEPNS0_5LayerEtt", ov_vi_nothing);
+HOST_OVERRIDE("_ZN2nn2vi35SetLayerNextHdrContentGamutMetadataEPNS0_5LayerENS0_15HdrContentGamutE", ov_vi_nothing);
+HOST_OVERRIDE("_ZN2nn2vi39SetLayerNextHdrAdjustableBezierMetadataEPNS0_5LayerEfff", ov_vi_nothing);
+HOST_OVERRIDE("_ZN2nn2vi39SetLayerNextHdrToSdrToneMappingMetadataEPNS0_5LayerENS0_14HdrToneMappingE", ov_vi_nothing);
+HOST_OVERRIDE("_ZN2nn2vi20GetLatestFrameNumberEPmPKNS0_5LayerE", ov_latest_frame);
+HOST_OVERRIDE("_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE", ov_frame_history);

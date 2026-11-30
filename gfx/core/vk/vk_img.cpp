@@ -102,6 +102,7 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
     (void)for_attachment;
     Img *im = new Img;
     im->d = *d, im->key = key, im->fmt = fmt, im->aspects = vk_aspects(d->format);
+    im->storage = (ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && d->samples <= 1 && !astc_bw;
     im->astc_bw = astc_bw, im->astc_bh = astc_bh, im->astc_srgb = astc_srgb, im->astc_bc = astc_bc;
     uint32_t layers = d->layers ? d->layers : 1;
     int is3d = d->target == 2, is1d = d->target == 0 || d->target == 3;
@@ -111,6 +112,8 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
     if (ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
     if (ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (ff & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    // (a stage may read or write it as a storage image through the pools: NVN 2's images)
+    if ((ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && d->samples <= 1 && !astc_bw) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     if ((d->target == 8 || d->target == 9) && layers % 6 == 0) ci.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
@@ -385,7 +388,10 @@ void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im) {
     vk_barrier_all(cb);
 }
 
+// attachment: 1 a render target's view (one level, 2D or 2D array), 2 a storage image's (one level, no swizzle; none
+// for a format without storage), 0 a sampled one
 VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment) {
+    if (attachment == 2 && !im->storage) return VK_NULL_HANDLE;
     CgView vw;
     memset(&vw, 0, sizeof vw);
     if (view) {
@@ -404,27 +410,32 @@ VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment) {
     if (nl > levels - base_level) nl = levels - base_level;
     if (attachment) nl = 1;
     int is3d = im->d.target == 2;
-    uint32_t avail_layers = is3d && attachment ? mip_w(im->d.depth ? im->d.depth : 1, base_level) : im->layers;
+    uint32_t avail_layers = is3d && attachment == 1 ? mip_w(im->d.depth ? im->d.depth : 1, base_level) : im->layers;
     uint32_t base_layer = vw.base_layer < avail_layers ? vw.base_layer : avail_layers - 1;
     uint32_t na = vw.layers ? vw.layers : avail_layers - base_layer;
     if (na > avail_layers - base_layer) na = avail_layers - base_layer;
     VkImageViewCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     ci.image = im->img;
-    ci.viewType = attachment ? (na > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D) : view_type(target, na);
+    ci.viewType = attachment == 1 ? (na > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D) : view_type(target, na);
     ci.format = vw.format ? vk_format_dev(v, vw.format) : im->fmt;
     if (ci.format == VK_FORMAT_UNDEFINED || im->astc_bw) ci.format = im->fmt;   // (ASTC kept as RGBA8: its format)
+    if (attachment == 2) {   // (a storage view: the view's format only when it can be one)
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(v->pd, ci.format, &fp);
+        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) ci.format = im->fmt;
+    }
     static const VkComponentSwizzle sw[6] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R,
                                              VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
     int ident = !vw.swizzle[0] && !vw.swizzle[1] && !vw.swizzle[2] && !vw.swizzle[3];
-    if (!attachment && !ident)
+    if (attachment != 1 && attachment != 2 && !ident)
         ci.components = {sw[vw.swizzle[0] % 6], sw[vw.swizzle[1] % 6], sw[vw.swizzle[2] % 6], sw[vw.swizzle[3] % 6]};
     uint32_t f = vw.format ? vw.format : im->d.format;
-    if (!attachment && (f == 0x6d || f == 0x71 || f == 0x76 || f == 0x37 || f == 0x99 || f == 0x9b))   // RGBX: alpha one
+    if (attachment != 1 && attachment != 2 && (f == 0x6d || f == 0x71 || f == 0x76 || f == 0x37 || f == 0x99 || f == 0x9b))   // RGBX: alpha one
         ci.components.a = VK_COMPONENT_SWIZZLE_ONE;
     VkImageAspectFlags asp = im->aspects;
     if (!attachment && asp == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
         asp = vw.ds_mode == 1 ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
-    ci.subresourceRange = {asp, base_level, nl, is3d && !attachment ? 0u : base_layer, is3d && !attachment ? 1u : na};
+    ci.subresourceRange = {asp, base_level, nl, is3d && attachment != 1 ? 0u : base_layer, is3d && attachment != 1 ? 1u : na};
     VkImageView out = VK_NULL_HANDLE;
     if (vkCreateImageView(v->dev, &ci, nullptr, &out)) vk_log(v, "core: vkCreateImageView failed");
     im->views[k] = out;

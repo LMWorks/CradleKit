@@ -10,17 +10,17 @@ data in `CgCoreConfig`. A core can be destroyed and made again in the same proce
 
 | File | What |
 |---|---|
-| `core.cpp` | The `CgCore` object: settings, bindless table, programs, one pass build per batch, the back end, fences, the frame counters and their periodic log line |
+| `core.cpp` | The `CgCore` object: settings, the pools' table, programs, one pass build per batch, the back end, fences, the frame counters and their periodic log line |
 | `rec.cpp` | The recording format: writer, checker, op names, the image key |
 | `pass.cpp` | The pass builder and its byte-exact dependency tracking (pure logic) |
-| `blocklinear.cpp` | The Tegra block-linear layout (levels, GOB order, swizzle both ways, CPU texel access), the byte-range set, the bindless table |
+| `blocklinear.cpp` | The Tegra block-linear layout (levels, GOB order, swizzle both ways, CPU texel access), the byte-range set, the pools' table (texture and sampler entries by id) |
 | `format.cpp` | What the core needs of an NVN format (block size, bytes, kind) |
 | `program.cpp`, `program.h` | Programs: stage copies, background translation through `gfx/shader`, the back end's build, the pipeline key |
 | `pipeline.cpp`, `pipeline.h` | Pipelines for devices without fully dynamic state: the key, the build thread, the disk cache, the fault table, the stand-ins' key (backend-neutral) |
 | `manifest.cpp`, `manifest.h` | The manifest of programs and draw states for the offline prebuild: recording, reading, merging (backend-neutral) |
 | `geometry.cpp` | The geometry emulation's backend-neutral half: input topologies, a draw's input primitives, the buffers' sizes |
 | `core_int.h` | The internal interface, and the back-end boundary (`Backend`, one call per batch) |
-| `vk/` | The Vulkan back end: `vk_dev.cpp` (loader, instance, device, swapchain, present), `vk_mem.cpp` (pool copies, staging ring), `vk_img.cpp` (images, views, samplers, readback, write-back), `vk_prog.cpp` (shader objects), `vk_exec.cpp` (the schedule into a command buffer), `vk_format.cpp`, `vk_core.cpp` (its `Backend`) |
+| `vk/` | The Vulkan back end: `vk_dev.cpp` (loader, instance, device, swapchain, present), `vk_mem.cpp` (pool copies, staging ring), `vk_img.cpp` (images, views, samplers, readback, write-back), `vk_prog.cpp` (shader objects), `vk_pool.cpp` (the descriptor pools), `vk_exec.cpp` (the schedule into a command buffer), `vk_format.cpp`, `vk_core.cpp` (its `Backend`) |
 
 ## Recording format
 
@@ -41,7 +41,8 @@ and a schedule (`Item`: pass begin, pass end, record) that the back end encodes 
    its bytes meet the pass's: it is hoisted in front of the pass's begin. Barriers inside a pass are dropped (the
    builder's own tracking orders the work), kept between passes. Compute between draws still ends the pass.
 3. Byte-exact dependencies: a draw reads the vertex streams its program's attributes use, the index range, the
-   uniform ranges and texture images its program reads (from the translation's reflection: `ProgramSummary`); a pass
+   uniform ranges and the texture images whose handles bank 2's slot words hold (NVN 1: the reflection's pooled
+   textures traced to `c2[0x20 + 8 i]`, `ProgramSummary`, and the bank's bytes from `CG_REC_CONST`); a pass
    writes its attachments' bytes (the view's layers). Ranges are kept in a fixed-size sorted set that, when full,
    joins the two closest neighbours (`range_merges`), never "everything". A program not translated yet reads every
    bound range of its stages.
@@ -53,7 +54,9 @@ and a schedule (`Item`: pass begin, pass end, record) that the back end encodes 
 7. Nothing is elided across passes: every attachment is stored.
 8. Passes are dynamic rendering (no render pass objects).
 
-Rules 6 (bindless handles from uniform data) does not arise in NVN 1 games, whose handles are bound per slot.
+6. A draw whose textures' handles come from anywhere else (NVN 2's uniform data: `StageSummary.tex_dynamic`) reads
+   images the builder cannot name; a barrier (the game's own before sampling what it drew) then ends the pass that
+   draw is in (`SPLIT_BARRIER`). A program not translated yet counts as one.
 
 ### Versions
 
@@ -411,16 +414,55 @@ the scripted route, 7200 frames; per frame on average from the periodic counter 
 Over the whole route: 7213 passes for 7201 frames with versions, 163361 without. Versions copying whole 1 MiB vertex
 extents (before index bounds) cost more than the splits they removed: 4.4 ms of GPU time in the prologue against 2.5.
 
-## Descriptor pools (the binding model being adopted)
+## Descriptor pools (the binding model)
 
-One binding model for both NVN generations: the game's texture pool and sampler pool, which both generations register,
-are mirrored as large descriptor arrays (descriptor indexing: runtime arrays, update after bind, partially bound), and a
-stage indexes them by the handle, texture id (low 20 bits) and sampler id (next 12 bits). Only where a stage finds its
-handle depends on the generation, and the translator already knows that: NVN 1 reads it from the bank-2 slot words
-(`0x20 + 8 i`, which hos/nvn feeds), NVN 2 from the stage's own uniform data (bindless). NVN 2's storage buffers,
-images and texel buffers go through the same pools, so bank 0's contents are indices or addresses into pooled
-descriptors instead of per-slot bindings. The per-slot path (textures bound per draw from bank 2) is to be removed, not
-kept beside it.
+One binding model for both NVN generations: the game's texture pool and sampler pool, which both generations register
+(`cg_core_texture`, `cg_core_sampler`), are mirrored as large descriptor arrays (descriptor indexing: runtime arrays,
+update after bind, partially bound), and a stage indexes them with the handle it loads at run time, texture id (low
+20 bits) and sampler id (next 12). Only where a stage finds its handle depends on the generation, and the translator
+knows it (gfx/shader/README.md, "Descriptor pools"): NVN 1 loads it from its bank-2 slot words (`0x20 + 8 i`), which
+hos/nvn gives the core inline (`CG_REC_CONST` of bank 2 whenever a texture bind changes them), NVN 2 from the stage's
+own uniform data (bindless), or for compute from the driver bank c0, which hos/nvn packs at each dispatch
+(`nvn2_c0_pack`: root tables, uniform and storage buffer tables, texture and image handles; `CG_REC_CONST` of bank 0).
+There is no per-slot binding of textures, no generation switch in the core and no fallback.
+
+- **The set** (`vk/vk_pool.cpp`): set `CG_SHADER_POOL_SET` (1) of every pipeline layout, set 0 staying each program's
+  push descriptors. Bindings as `cradlegfx/shader.h` numbers them: 4,096 samplers; per sampled view type (1D, 1D array,
+  2D, 2D array, 3D, cube, cube array, 2D multisampled and its array) an array of `pool_n` sampled images; the texel
+  buffers; per storage view type (1D .. 3D) an array of storage images; the storage texel buffers. `pool_n` is
+  `CgCoreConfig.pool_textures` (65,536 by default) within the device's update-after-bind limits for a stage and a set,
+  a power of two. A texture registered past it is not sampled and is counted in the log.
+- **Every element is written.** The first batch writes stand-ins everywhere (1x1 images per view type made cleared, a
+  16-byte texel buffer, the default sampler), so a stage reading an id nothing was registered at, or a texture as
+  another view type than the ones it is written as, reads zeros rather than an undefined descriptor. A registered
+  texture is written into every view type it can be read as (a 2D texture as 2D and as a one-layer 2D array, a 2D
+  array as 2D array and as its first layer, a cube as cube, cube array and six-layer 2D array, a multisampled one as
+  both multisampled kinds), and where its format allows into the storage arrays of those view types (no swizzle, the
+  first level); a buffer texture (target 10) as a texel buffer view of its pool's bytes and, where its format can be, a
+  storage texel buffer. Images get `STORAGE` usage where their format has it (single-sampled, not transcoded ASTC).
+- **When entries are written.** The table queues the ids that changed (`Bindless::dirty_tex`, `dirty_samp`); the back
+  end writes them at the start of the next batch, outside any pass, and then makes every registered texture's image
+  and uploads its texels when its storage changed (any stage may read any of them). The set is updated after bind and
+  `UPDATE_UNUSED_WHILE_PENDING`, as the console's GPU reads its pools when it runs: a game does not rewrite an entry
+  the GPU still reads.
+- **Samplers are shared by state**: the sampler cache (`vk_sampler`) gives equal states one `VkSampler`, so the
+  allocation limits (KosmicKrisp 4,096, NVIDIA 4,000) bound the distinct sampler states, not the pool.
+- **Binding**: after set 0 is pushed with a layout the pools' set is bound with the same layout
+  (`bind_pools`), again only when the layout changed (sets of layouts that differ in set 0 disturb each other).
+- **Inline banks** (`CG_REC_CONST`): a stage's bank given as bytes (at most 2,048) instead of a bound uniform buffer,
+  two per stage in the encoder's state (it lasts across batches); a stage reading it gets them through the staging
+  ring at each push. A storage buffer whose address and size an inline bank holds (NVN 2 compute's c0 tables) is bound
+  from its pool, aligned down to the storage alignment; one whose address is not known gets 64 KiB of zeros of its
+  own in the staging ring (counted), never the shared zero buffer.
+- **Compute** (`CG_REC_DISPATCH`): binding a program of the compute stage alone (`CgRecProgram.stages`
+  `CG_PROGRAM_COMPUTE`, which hos/nvn sends for BindProgram's compute bit) leaves the draws' program bound, and the
+  other way round. The back end builds such a program as a compute pipeline; a dispatch, outside any pass (the
+  builder ends the pass before it), binds it, pushes its descriptors, dispatches (indirectly from a pool's bytes too)
+  between two full barriers. A dispatch whose stage reads a c0 nobody gave (NVN 1's, which hos/nvn does not lay out)
+  is skipped and counted, as before.
+- **Checks**: `t_core_vk` (every program's layout carries the pools' set; its draws as before) on KosmicKrisp,
+  lavapipe and MoltenVK; the translator's coverage; Raging Loop's route and AI: The Somnium Files' to its first
+  investigation, whose every texture now comes through the pools (below).
 
 What the devices offer the pools (2026-12-01, `VkPhysicalDeviceVulkan12Features` / `Properties`): every one has
 runtime descriptor arrays, partially bound and variable-count bindings, non-uniform indexing and update after bind for
@@ -434,11 +476,10 @@ sampled images, storage images, storage buffers and both texel buffer kinds, and
 | NVIDIA GeForce RTX 4060 Laptop (Windows) | 1,048,576 each | 2^32 - 1 | 4,000 |
 | PS5 GPU, RADV host model (Mesa 26.2.0, `RADV_FORCE_FAMILY=gfx1013`) | 8,388,606 each | 67,108,863 | 65,536 |
 
-NVN's own maxima are 2^20 textures (a 20-bit id) and 4,096 samplers (12 bits). The texture array is therefore capped
-at the device's per-set limit where that is lower (MoltenVK: 1,000,000 of the 1,048,576 ids; a texture past the cap is
-not sampled and is counted). The sampler array holds 4,096 descriptors, but descriptors of equal samplers share one
-`VkSampler` (the back end's sampler cache), so the allocation limits (KosmicKrisp 4,096, NVIDIA 4,000) bound the
-distinct sampler states, not the pool size.
+NVN's own maxima are 2^20 textures (a 20-bit id) and 4,096 samplers (12 bits). With nine sampled and five storage
+view types an array, the per-stage limits divided among the arrays bound `pool_n` (65,536 on every device above: the
+default); 2^20 a view type would be 9.4 M sampled images, past every device but the PS5's, and memory a descriptor on
+lavapipe and MoltenVK, so the default stays at what the games register (ids far below it so far).
 
 ## Not done
 

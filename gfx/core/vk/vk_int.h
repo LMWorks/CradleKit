@@ -59,7 +59,9 @@ namespace cg {
     X(vkQueuePresentKHR) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences)                       \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkGetQueryPoolResults) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp2) \
     X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateGraphicsPipelines) X(vkDestroyPipeline)                \
-    X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) X(vkCmdBindPipeline)
+    X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) X(vkCmdBindPipeline)                \
+    X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets)         \
+    X(vkCmdBindDescriptorSets) X(vkCreateBufferView) X(vkDestroyBufferView) X(vkCmdDispatchIndirect)
 
 #define CG_VK_DECL(n) extern PFN_##n n;
 CG_VK_GLOBAL(CG_VK_DECL) CG_VK_INSTANCE(CG_VK_DECL) CG_VK_DEVICE(CG_VK_DECL)
@@ -100,6 +102,7 @@ struct Img {
     int gpu_written;     // drawn into or copied into by the GPU
     uint8_t astc_bw = 0, astc_bh = 0, astc_srgb = 0;   // ASTC transcoded (the device has no ASTC): the block size
     uint8_t astc_bc = 0;                               // ... kept as BC3 (3) or BC7 (7); 0: as RGBA8
+    uint8_t storage = 0;                               // usable as a storage image (its format, single-sampled)
     std::unordered_map<uint64_t, VkImageView> views;
 };
 
@@ -124,6 +127,9 @@ struct VkProg {
     // stage, topo[t] the draw stage with the pixel stage, and emu_cs[t] the compute program (its cs_pipe)
     VkProg *topo[5] = {}, *emu_cs[5] = {};
     VkPipeline cs_pipe = VK_NULL_HANDLE;
+    // Constant banks a stage reads inline (CG_REC_CONST): bit b of a stage's word, so its descriptors are pushed again
+    // when the bytes change (they go through the staging ring)
+    uint32_t inline_banks[CG_STAGES] = {};
     // The stand-in's set (Program::vs_pull; gfx/core/README.md, "Stand-in pipelines"): the pulling vertex stage with
     // the pixel stage, or with the emulation the pulling storing vertex stage alone. NULL: no stand-in
     VkProg *pull = nullptr;
@@ -236,6 +242,21 @@ struct Vk {
     Backend *owner = nullptr;
     void *exec_state = nullptr;   // the bound state carried over batches (vk_exec.cpp)
     Img *dummy = nullptr;         // 1x1 for unbound texture slots
+    // The descriptor pools (vk_pool.cpp; gfx/core/README.md "Descriptor pools"): set CG_SHADER_POOL_SET of every
+    // pipeline layout, one runtime array a binding (cradlegfx/shader.h CG_SHADER_POOL_*), update after bind, every
+    // element written (stand-ins where nothing is registered); pool_n texture elements an array
+    VkDescriptorSetLayout pool_layout = VK_NULL_HANDLE;
+    VkDescriptorPool pool_pool = VK_NULL_HANDLE;
+    VkDescriptorSet pool_set = VK_NULL_HANDLE;
+    uint32_t pool_n = 0;
+    int pool_filled = 0;                         // the stand-ins written (the first batch)
+    Img *pool_dummy[CG_SHADER_POOL_VIEWS] = {};  // a stand-in image per sampled view type
+    VkBuffer pool_dummy_buf = VK_NULL_HANDLE;    // the texel buffers' stand-in
+    Alloc pool_dummy_a;
+    VkBufferView pool_dummy_texel = VK_NULL_HANDLE, pool_dummy_storage_texel = VK_NULL_HANDLE;
+    std::vector<Img *> pool_img;                 // the image of each texture id written (prepared every batch)
+    std::unordered_map<uint64_t, VkBufferView> texel_views;   // buffer textures' views, by address, size and format
+    uint64_t pool_writes = 0, pool_overflow = 0, pool_unsupported = 0;
 };
 
 // vk_dev.cpp
@@ -283,6 +304,13 @@ void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size);   // GPU-written co
 // vk_prog.cpp
 int vk_program_build(void *self, Program *p);
 void vk_program_release(void *self, Program *p);
+
+// vk_pool.cpp: the descriptor pools
+int vk_pool_init(Vk *v, const char **why);   // the layout and the set (device creation)
+// At a batch's start, outside any pass: the stand-ins (first batch), the changed entries of the table written, every
+// registered texture's image made and its texels uploaded when its storage changed
+void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt);
+void vk_pool_free(Vk *v);
 
 // vk_exec.cpp
 void vk_execute(Vk *v, Batch &b);

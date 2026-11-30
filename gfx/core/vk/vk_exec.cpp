@@ -37,9 +37,12 @@ struct State {
     uint32_t stride[CG_MAX_VERTEX], divisor[CG_MAX_VERTEX];
     CgRange vb[CG_MAX_VERTEX];
     CgRange ubo[CG_STAGES][CG_MAX_UBO];
-    uint64_t tex[CG_STAGES][CG_MAX_TEX];
     uint32_t gen[CG_STAGES];       // bindings of the stage changed
     int prim = -1;
+    uint32_t cprogram = 0;         // the program dispatches run (CgRecProgram of CG_PROGRAM_COMPUTE)
+    // Constant banks given inline (CG_REC_CONST: NVN 1's bank 2, NVN 2 compute's c0), by value (the state carries over
+    // batches, the recordings do not); two a stage, bank -1 none
+    struct Inline { int32_t bank; uint32_t size; uint8_t data[CG_CONST_MAX]; } cbank[CG_STAGES][2];
 };
 
 struct Enc {
@@ -71,6 +74,10 @@ struct Enc {
     uint64_t rec_gen = 1, recorded_gen = 0;
     uint32_t recorded_prog = 0;
     int recorded_prim = -1;
+    // The descriptor pools' set (CG_SHADER_POOL_SET) as bound at each bind point (graphics, compute), by the layout it
+    // was bound with: bound again after a push with another layout (sets of different layouts disturb each other)
+    VkPipelineLayout pools_bound[2] = {};
+    uint64_t dispatches = 0, dispatches_skipped = 0, storage_unresolved = 0;
 };
 
 static void barrier(Enc &e) {
@@ -150,8 +157,10 @@ void init_state(State &s) {
         memcpy(s.blend[i], d, sizeof d);
     }
     memset(s.va, 0, sizeof s.va), memset(s.stride, 0, sizeof s.stride), memset(s.divisor, 0, sizeof s.divisor);
-    memset(s.vb, 0, sizeof s.vb), memset(s.ubo, 0, sizeof s.ubo), memset(s.tex, 0, sizeof s.tex);
+    memset(s.vb, 0, sizeof s.vb), memset(s.ubo, 0, sizeof s.ubo);
     for (uint32_t &g : s.gen) g = 1;
+    for (auto &st : s.cbank)
+        for (State::Inline &k : st) k.bank = -1, k.size = 0;
 }
 
 // a buffer range in the pool copies
@@ -192,7 +201,10 @@ void apply(Enc &e, const CgRecHdr *h) {
         e.dirty |= D_VIEWPORT;
         break;
     }
-    case CG_REC_PROGRAM: s.program = ((const CgRecProgram *)a)->program; break;
+    case CG_REC_PROGRAM:   // (a compute program's binding leaves the draws' bound, and the other way round)
+        if (((const CgRecProgram *)a)->stages == CG_PROGRAM_COMPUTE) s.cprogram = ((const CgRecProgram *)a)->program;
+        else s.program = ((const CgRecProgram *)a)->program;
+        break;
     case CG_REC_STATE: {
         const CgRecState *r = (const CgRecState *)a;
         switch (r->kind) {
@@ -257,12 +269,14 @@ void apply(Enc &e, const CgRecHdr *h) {
         if ((unsigned)r->stage < CG_STAGES && (unsigned)r->index < CG_MAX_UBO) s.ubo[r->stage][r->index] = r->r, s.gen[r->stage]++;
         break;
     }
-    case CG_REC_TEX: {
-        const CgRecHandles *r = (const CgRecHandles *)a;
-        if ((unsigned)r->stage < CG_STAGES && r->first >= 0 && r->n > 0) {
-            for (int i = 0; i < r->n && i < CG_MAX_TEX && r->first + i < CG_MAX_TEX; i++) s.tex[r->stage][r->first + i] = r->h[i];
-            s.gen[r->stage]++;
-        }
+    case CG_REC_CONST: {
+        const CgRecConst *k = (const CgRecConst *)a;
+        if ((unsigned)k->stage >= CG_STAGES || k->size > CG_CONST_MAX) break;
+        State::Inline *slot = &s.cbank[k->stage][0];
+        if (slot->bank != k->bank) slot = s.cbank[k->stage][1].bank == k->bank || slot->bank >= 0 ? &s.cbank[k->stage][1] : slot;
+        slot->bank = k->bank, slot->size = k->size;
+        memcpy(slot->data, k + 1, k->size);
+        s.gen[k->stage]++;
         break;
     }
     default: break;
@@ -394,11 +408,39 @@ int set_vertex(Enc &e, const Program *p) {
     return 1;
 }
 
+uint8_t *emu_alloc(Enc &e, uint64_t n, Enc::EmuBuf *out, int zero);
+
+// The bytes a stage's bank is given inline (CG_REC_CONST), NULL none
+const State::Inline *inline_bank(const Enc &e, int ss, uint32_t bank) {
+    for (const State::Inline &k : e.s.cbank[ss])
+        if (k.bank >= 0 && (uint32_t)k.bank == bank) return &k;
+    return nullptr;
+}
+
+// A storage buffer whose address and size a stage reads from an inline bank ({u64 address, u32 size} at the offset):
+// bound from the storage alignment below the address, as the translation finds the buffer's base (Eden's storage
+// buffer pass aligns the address it reads down), to its size or its pool's end. 0: not known there
+int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDescriptorBufferInfo *out) {
+    const State::Inline *k = inline_bank(e, ss, res.bank);
+    if (!k || (uint64_t)res.offset + 12 > k->size) return 0;
+    uint64_t addr;
+    uint32_t size;
+    memcpy(&addr, k->data + res.offset, 8), memcpy(&size, k->data + res.offset + 8, 4);
+    const PoolBuf *pb = addr ? vk_mem_find(e.v, addr, 1) : nullptr;
+    if (!pb) return 0;
+    uint64_t align = e.v->props.limits.minStorageBufferOffsetAlignment ? e.v->props.limits.minStorageBufferOffsetAlignment : 16;
+    uint64_t off = addr - pb->addr, base = off / align * align, room = pb->size - base;
+    uint64_t want = size ? size + (off - base) : room;   // (a size of 0: to the pool's end)
+    if (want > room) want = room;
+    if (want > e.v->props.limits.maxStorageBufferRange) want = e.v->props.limits.maxStorageBufferRange / 4 * 4;
+    *out = {pb->buf, base, want};
+    return 1;
+}
+
 // a stage's descriptors from its reflection and the bound state
 struct Writes {
     VkWriteDescriptorSet w[128];
     VkDescriptorBufferInfo bi[128];
-    VkDescriptorImageInfo ii[128];
     uint32_t n = 0;
 };
 
@@ -410,7 +452,6 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
     const int ss = vp->state_of[st];   // whose bindings (the emulation's slots read the geometry stage's)
     VkWriteDescriptorSet *w = wr.w;
     VkDescriptorBufferInfo *bi = wr.bi;
-    VkDescriptorImageInfo *ii = wr.ii;
     uint32_t &n = wr.n;
     uint64_t maxu = v->props.limits.maxUniformBufferRange, align = v->props.limits.minUniformBufferOffsetAlignment;
     for (uint32_t i = 0; i < r->resource_count && n < 128; i++) {
@@ -421,8 +462,18 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
             VkDescriptorBufferInfo &b = bi[n];
             b = {v->zero, 0, 65536 < maxu ? 65536 : maxu};
             uint32_t bank = res.bank;
-            if (bank == 1 && vp->c1 && sb.c1_size) b = {vp->c1, vp->c1_off[st], sb.c1_size};
-            else if (bank >= 3 && bank - 3 < CG_MAX_UBO) {
+            const State::Inline *k = inline_bank(e, ss, bank);
+            if (bank == 1 && vp->c1 && sb.c1_size) {
+                b = {vp->c1, vp->c1_off[st], sb.c1_size};
+            } else if (k && k->size) {   // given inline (CG_REC_CONST): its bytes through the staging ring
+                uint64_t ua = align < 16 ? 16 : align, so;
+                uint8_t *m = vk_staging(v, k->size + ua, &so);
+                if (m) {
+                    uint64_t at = (so + ua - 1) / ua * ua;
+                    memcpy(m + (at - so), k->data, k->size);
+                    b = {v->staging, at, k->size};
+                }
+            } else if (bank >= 3 && bank - 3 < CG_MAX_UBO) {
                 const CgRange &u = e.s.ubo[ss][bank - 3];
                 VkBuffer buf;
                 VkDeviceSize off;
@@ -432,21 +483,6 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
                 }
             }
             x.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, x.pBufferInfo = &b;
-        } else if (res.kind == CG_SHADER_RES_TEXTURE) {
-            VkDescriptorImageInfo &im = ii[n];
-            im = {e.dummy_sampler, vk_img_view(v, e.dummy, nullptr, 0), VK_IMAGE_LAYOUT_GENERAL};
-            if (res.bank == 2 && res.offset >= 0x20 && (res.offset - 0x20) % 8 == 0 && (res.offset - 0x20) / 8 < CG_MAX_TEX) {
-                uint64_t h = e.s.tex[ss][(res.offset - 0x20) / 8];
-                const TexEntry *t = h ? e.b->bt->texture(handle_tex(h)) : nullptr;
-                const SampEntry *sm = h ? e.b->bt->sampler(handle_samp(h)) : nullptr;
-                Img *img = t ? vk_img_get(v, &t->img, 0) : nullptr;
-                if (img && !img->dirty) im.imageView = vk_img_view(v, img, &t->view, 0);
-                if (sm) im.sampler = vk_sampler(v, &sm->s);
-            } else {
-                e.unsupported++;
-            }
-            x.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, x.pImageInfo = &im;
-            if (res.count > 1) e.unsupported++;   // texture arrays: one descriptor only
         } else if (res.kind == CG_SHADER_RES_STORAGE && res.bank == 254 && res.offset % 16 == 0 && res.offset / 16 < 4 &&
                    e.emu[res.offset / 16].size) {   // the geometry emulation's B0-B3
             const Enc::EmuBuf &eb = e.emu[res.offset / 16];
@@ -459,15 +495,20 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
             const Enc::EmuBuf &eb = res.offset == 0x40 ? e.pull_layout : e.pull_a[(res.offset - 0x100) / 16];
             bi[n] = {eb.b, eb.off, eb.size};
             x.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, x.pBufferInfo = &bi[n];
-        } else {
-            // storage buffers, images and texel buffers of NVN 1 graphics stages: not yet
-            e.unsupported++;
-            if (res.kind == CG_SHADER_RES_STORAGE) {
-                bi[n] = {v->zero, 0, 65536};
-                x.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, x.pBufferInfo = &bi[n];
-            } else {
-                continue;
+        } else if (res.kind == CG_SHADER_RES_STORAGE) {
+            // a storage buffer whose address an inline bank holds (NVN 2 compute's c0 tables); otherwise 64 KiB of
+            // zeros of its own in the staging ring (never the shared zero buffer: the stage may write it)
+            x.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, x.pBufferInfo = &bi[n];
+            if (!storage_from_inline(e, ss, res, &bi[n])) {
+                Enc::EmuBuf sink;
+                e.storage_unresolved++;
+                if (!emu_alloc(e, 65536, &sink, 1)) continue;
+                bi[n] = {sink.b, sink.off, sink.size};
             }
+        } else {
+            // textures, images and texel buffers come through the descriptor pools (set CG_SHADER_POOL_SET), never here
+            e.unsupported++;
+            continue;
         }
         n++;
     }
@@ -618,6 +659,14 @@ void pull_unbind(Enc &e) {
     for (Enc::EmuBuf &b : e.pull_a) b = {};
 }
 
+// The descriptor pools' set, bound with this layout after its set 0 was pushed (a push with another layout disturbs it)
+void bind_pools(Enc &e, VkPipelineLayout layout, VkPipelineBindPoint at) {
+    VkPipelineLayout &bound = e.pools_bound[at == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0];
+    if (bound == layout) return;
+    vkCmdBindDescriptorSets(e.cb, at, layout, CG_SHADER_POOL_SET, 1, &e.v->pool_set, 0, nullptr);
+    bound = layout;
+}
+
 // One push of a stage set's descriptors and its push constants (zeros) at a bind point
 void push_set(Enc &e, const Program *p, const VkProg *vp, VkPipelineBindPoint at) {
     static thread_local Writes wr;
@@ -625,6 +674,8 @@ void push_set(Enc &e, const Program *p, const VkProg *vp, VkPipelineBindPoint at
     for (int st = 0; st < CG_STAGES; st++)
         if (vp->set_of[st] >= 0) push_stage(e, p, vp, st, wr);
     if (wr.n) vkCmdPushDescriptorSetKHR(e.cb, at, vp->layout, 0, wr.n, wr.w);
+    e.pools_bound[at == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0] = VK_NULL_HANDLE;   // (a push may have disturbed it)
+    bind_pools(e, vp->layout, at);
     if (vp->push_bytes && vp->push_stages) {
         static const uint8_t zeros[256] = {};
         vkCmdPushConstants(e.cb, vp->layout, vp->push_stages, 0, vp->push_bytes < 256 ? vp->push_bytes : 256, zeros);
@@ -817,6 +868,39 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     for (uint32_t &g : e.pushed_gen) g = 0;
 }
 
+// A compute dispatch (outside any pass: the builder ends the pass before one): the compute program's pipeline, its
+// stage's descriptors from the compute stage's bound state (its c0 given inline by the front end), the work, and a full
+// barrier on each side (its reads and writes are not tracked). A program whose stage reads bank 0 without one given
+// inline (NVN 1's, whose c0 the front end does not lay out yet) is skipped and counted
+void dispatch(Enc &e, const CgRecHdr *h) {
+    Vk *v = e.v;
+    const CgRecDispatch *d = (const CgRecDispatch *)(h + 1);
+    Program *p = programs_get(e.b->progs, e.s.cprogram);
+    e.dispatches++;
+    VkProg *vp = p && p->st[CG_STAGE_CS].present && programs_ready(e.b->progs, e.s.cprogram, e.b->sync) ? (VkProg *)p->be : nullptr;
+    const char *why = !p ? "unknown" : !p->st[CG_STAGE_CS].present ? "has no compute stage"
+                    : !vp ? (p->state == PROG_FAILED ? p->why : "not ready") : nullptr;
+    if (!why && !vp->cs_pipe) why = "has no pipeline";
+    if (!why && (vp->inline_banks[CG_STAGE_CS] & 1) && !inline_bank(e, CG_STAGE_CS, 0)) why = "reads a c0 not given";
+    if (!why && e.in_pass) why = "inside a pass";
+    VkBuffer ib = VK_NULL_HANDLE;
+    VkDeviceSize ioff = 0;
+    if (!why && d->ind && !buf_of(v, d->ind, 12, &ib, &ioff)) why = "indirect arguments in no pool";
+    if (why) {
+        static int told;
+        if (told++ < 8) vk_log(v, "core: dispatch skipped: compute program %u %s", e.s.cprogram, why);
+        e.dispatches_skipped++;
+        return;
+    }
+    if (!d->ind && (d->x <= 0 || d->y <= 0 || d->z <= 0)) return;
+    barrier(e);
+    vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, vp->cs_pipe);
+    push_set(e, p, vp, VK_PIPELINE_BIND_POINT_COMPUTE);
+    if (d->ind) vkCmdDispatchIndirect(e.cb, ib, ioff);
+    else vkCmdDispatch(e.cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
+    barrier(e);
+}
+
 void draw(Enc &e, const CgRecHdr *h) {
     Program *p;
     if (!e.in_pass || !bind_program(e, &p)) {
@@ -906,6 +990,8 @@ void draw(Enc &e, const CgRecHdr *h) {
                        wr.w[i].pImageInfo ? (void *)wr.w[i].pImageInfo->imageView : nullptr,
                        wr.w[i].pImageInfo ? (void *)wr.w[i].pImageInfo->sampler : nullptr);
         if (wr.n) vkCmdPushDescriptorSetKHR(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vp->layout, 0, wr.n, wr.w);
+        if (e.pools_bound[0] != vp->layout) e.pools_bound[0] = VK_NULL_HANDLE;
+        bind_pools(e, vp->layout, VK_PIPELINE_BIND_POINT_GRAPHICS);
         if (standin) {
             pull_unbind(e);
             for (uint32_t &g : e.pushed_gen) g = 0;   // (the next draw pushes its own)
@@ -961,31 +1047,19 @@ void draw(Enc &e, const CgRecHdr *h) {
                         vk_log(e.v, "core:   stage %d binding %u: c%u (%#llx+%llu)%s cpu %g %g %g %g %g %g %g %g", st, res.binding,
                                res.bank, (unsigned long long)u.addr, (unsigned long long)u.size,
                                res.bank >= 3 && !pb ? " NOT IN A POOL" : "", f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
-                    } else if (res.kind == CG_SHADER_RES_TEXTURE) {
-                        uint64_t hh = res.bank == 2 && res.offset >= 0x20 ? s.tex[st][((res.offset - 0x20) / 8) % CG_MAX_TEX] : 0;
-                        const TexEntry *t = hh ? e.b->bt->texture(handle_tex(hh)) : nullptr;
-                        if (t && t->img.format == 0x25 && t->img.width * t->img.height <= 4096 * 4096) {
-                            std::vector<uint8_t> px((size_t)t->img.width * t->img.height * 4);
-                            CgRegion rg = {0, 0, 0, (int)t->img.width, (int)t->img.height, 1};
-                            const PoolBuf *tp = vk_mem_find(e.v, t->img.addr, t->img.size);
-                            if (tp && tp->cpu_visible &&
-                                cg_image_read_texels((const uint8_t *)(uintptr_t)t->img.addr, &t->img, nullptr, &rg, px.data(), (uint64_t)t->img.width * 4, px.size())) {
-                                uint64_t a0 = 0, a255 = 0, cyan = 0;
-                                for (size_t q = 0; q < px.size(); q += 4) {
-                                    a0 += px[q + 3] == 0, a255 += px[q + 3] == 255;
-                                    cyan += px[q] == 0 && px[q + 1] == 255 && px[q + 2] == 255;
-                                }
-                                vk_log(e.v, "core:   texture texels: alpha 0 %llu, 255 %llu, cyan %llu of %zu; first %02x%02x%02x%02x tile_h %u",
-                                       (unsigned long long)a0, (unsigned long long)a255, (unsigned long long)cyan, px.size() / 4,
-                                       px[0], px[1], px[2], px[3], t->img.tile_h);
-                            }
-                        }
-                        vk_log(e.v, "core:   stage %d binding %u: texture c2+%#x handle %#llx -> %s %ux%u fmt %#x at %#llx", st,
-                               res.binding, res.offset, (unsigned long long)hh, t ? "image" : "NONE", t ? t->img.width : 0,
-                               t ? t->img.height : 0, t ? t->img.format : 0, t ? (unsigned long long)t->img.addr : 0ull);
                     } else {
                         vk_log(e.v, "core:   stage %d binding %u: kind %u (not bound)", st, res.binding, res.kind);
                     }
+                }
+                for (uint32_t i = 0; i < r->pooled_count; i++) {   // (what it reads through the descriptor pools)
+                    const CgShaderResource &res = r->pooled[i];
+                    const State::Inline *k = res.bank == 2 ? inline_bank(e, st, 2) : nullptr;
+                    uint32_t hh = 0;
+                    if (k && res.offset + 4 <= k->size) memcpy(&hh, k->data + res.offset, 4);
+                    const TexEntry *t = k ? e.b->bt->texture(handle_tex(hh)) : nullptr;
+                    vk_log(e.v, "core:   stage %d pool binding %u: kind %u, handle from c%u+%#x%s%#x -> %s %ux%u fmt %#x", st,
+                           res.binding, res.kind, res.bank, res.offset, k ? " = " : " (in GPU memory) ", hh,
+                           t ? "texture" : "-", t ? t->img.width : 0, t ? t->img.height : 0, t ? t->img.format : 0);
                 }
             }
     }
@@ -1210,7 +1284,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
         break;
     }
     case CG_REC_BARRIER: break;   // every transfer is followed by a full barrier already
-    default: e.unsupported++; break;   // dispatches, image-to-buffer copies: not yet
+    default: e.unsupported++; break;   // image-to-buffer copies: not yet
     }
     if (narrow) {
         pend_add(e, dst, nd, 1), pend_add(e, src, ns, 0);
@@ -1220,8 +1294,8 @@ void transfer(Enc &e, const CgRecHdr *h) {
     barrier(e);
 }
 
-// Before the first pass: every image the batch uses exists, has its layout and its texels (no upload may happen
-// inside a pass)
+// Before the first pass: every attachment the batch uses exists and has its layout and texels (no upload may happen
+// inside a pass); the textures, which any stage may read through the pools, are vk_pool_sync's
 void prepare_images(Enc &e, const Schedule &s) {
     Vk *v = e.v;
     for (const Pass &p : s.passes) {
@@ -1230,21 +1304,6 @@ void prepare_images(Enc &e, const Schedule &s) {
                 if (Img *im = vk_img_get(v, &p.color[i].img, 1)) vk_img_prepare(v, e.cb, im);
         if (p.has_depth)
             if (Img *im = vk_img_get(v, &p.depth.img, 1)) vk_img_prepare(v, e.cb, im);
-    }
-    for (int st = 0; st < CG_STAGES; st++)
-        for (int i = 0; i < CG_MAX_TEX; i++) {
-            const TexEntry *t = e.s.tex[st][i] ? e.b->bt->texture(handle_tex(e.s.tex[st][i])) : nullptr;
-            if (t)
-                if (Img *im = vk_img_get(v, &t->img, 0)) vk_img_prepare(v, e.cb, im);
-        }
-    for (const Item &it : s.items) {
-        if (it.kind != IT_REC || it.rec->op != CG_REC_TEX) continue;
-        const CgRecHandles *r = (const CgRecHandles *)(it.rec + 1);
-        for (int i = 0; i < r->n && i < CG_MAX_TEX; i++) {
-            const TexEntry *t = r->h[i] ? e.b->bt->texture(handle_tex(r->h[i])) : nullptr;
-            if (t)
-                if (Img *im = vk_img_get(v, &t->img, 0)) vk_img_prepare(v, e.cb, im);
-        }
     }
     vk_img_prepare(v, e.cb, e.dummy);
 }
@@ -1313,6 +1372,7 @@ void vk_execute(Vk *v, Batch &b) {
     e.dummy = dummy, e.dummy_sampler = vk_sampler(v, &dummy_s);
     vk_mem_upload(v, f.cb);
     vk_barrier_all(f.cb);
+    vk_pool_sync(v, f.cb, *b.bt);
     prepare_images(e, *b.s);
     if (b.trace) {   // the schedule of the dumped frame: passes and the work in them
         for (const Item &it : b.s->items) {
@@ -1324,6 +1384,7 @@ void vk_execute(Vk *v, Batch &b) {
         if (v->flush_gen == fgen) return;
         fgen = v->flush_gen;
         e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
+        e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;   // (a new command buffer: nothing bound)
         e.s.prim = -1;   // (npend kept: a wait for idle is not a memory dependency, its barrier still needed)
         memset(e.pushed_gen, 0, sizeof e.pushed_gen);
     };
@@ -1363,8 +1424,9 @@ void vk_execute(Vk *v, Batch &b) {
         case CG_REC_CLEAR_COLOR: case CG_REC_CLEAR_DS:
             if (e.in_pass) clear_in_pass(e, h);
             break;
+        case CG_REC_DISPATCH: dispatch(e, h); break;
         case CG_REC_UPDATE: case CG_REC_COPY_BUF: case CG_REC_FILL_BUF: case CG_REC_COPY_B2I: case CG_REC_COPY_I2B:
-        case CG_REC_COPY_I2I: case CG_REC_CLEAR_IMAGE: case CG_REC_BARRIER: case CG_REC_DISPATCH:
+        case CG_REC_COPY_I2I: case CG_REC_CLEAR_IMAGE: case CG_REC_BARRIER:
             if (e.in_pass) e.unsupported++;   // the builder never leaves one inside a pass
             else transfer(e, h);
             break;
@@ -1373,6 +1435,13 @@ void vk_execute(Vk *v, Batch &b) {
     }
     if (e.in_pass) vkCmdEndRendering(f.cb);
     carried = e.s;
+    {   // dispatches skipped and storage buffers whose address was not known: a line for the first batches with any
+        static int told;
+        if ((e.dispatches_skipped || e.storage_unresolved) && told++ < 8)
+            vk_log(v, "core: batch: %llu dispatches (%llu skipped), %llu storage buffers not found (zeros bound)",
+                   (unsigned long long)e.dispatches, (unsigned long long)e.dispatches_skipped,
+                   (unsigned long long)e.storage_unresolved);
+    }
     if (v->pipes && b.standin_draws) pipelines_standin_draws(v->pipes, b.standin_draws);   // (its log line's count)
     if (f.qp) vkCmdWriteTimestamp2(f.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f.qp, 1), f.timed = 1;
     vkEndCommandBuffer(f.cb);

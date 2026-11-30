@@ -28,6 +28,7 @@
 
 #include "cfg.h"
 #include "cradlegfx/core.h"
+#include "cradlehos/hos.h"
 #include "cradleio/cio_window.h"
 #include "cradlegfx/shader.h"
 #include "platform.h"
@@ -37,6 +38,7 @@
 #include "gfx_fx.h"
 #include "nvn_hmap.h"
 #include "nvn_tex.h"
+#include "nvn2_c0.h"
 
 static CgCore *core;
 static PlatMutex core_lock = PLAT_MUTEX_INIT;
@@ -170,9 +172,14 @@ static void bind_program(const prog_t *p, uint32_t bits) {
     }
 }
 
-static uint32_t bound_program(CgCore *c) {
+// The core's program of the bound stages: the compute stage alone (compute), or every other bound stage. NVN binds
+// compute and graphics stages in the same BindProgram calls; the core keeps one program bound for draws and one for
+// dispatches (CgRecProgram)
+static uint32_t bound_program(CgCore *c, int compute) {
     uint64_t key[CG_STAGES];
     memcpy(key, bound_serial, sizeof key);
+    for (int s = 0; s < CG_STAGES; s++)
+        if ((s == CG_STAGE_CS) != !!compute) key[s] = 0;
     plat_mutex_lock(&prog_lock);
     void *v = nvn_hm_get(&combos, key);
     plat_mutex_unlock(&prog_lock);
@@ -180,7 +187,7 @@ static uint32_t bound_program(CgCore *c) {
     CgStageCode st[CG_STAGES];
     int n = 0;
     for (int s = 0; s < CG_STAGES; s++)
-        if (bound_stage[s].present)
+        if (bound_stage[s].present && (s == CG_STAGE_CS) == !!compute)
             st[n++] = (CgStageCode){(uint32_t)s, bound_stage[s].control, bound_stage[s].code, bound_stage[s].end, 0};
     cg_core_depth_mode(c, !nvn_depth_minus_w());
     uint32_t id = cg_core_program(c, st, n);
@@ -193,10 +200,51 @@ static uint32_t bound_program(CgCore *c) {
 // ---- the recording at submit
 
 static CgRecWriter w;
+static uint64_t unsupported[OP_COUNT_];
+
+// ---- the handles the stages index the descriptor pools with (gfx/core/README.md, "Descriptor pools"). NVN 1: each
+// stage's texture slots as the words of its bank 2 (0x20 + 8 i, the handle texture id | sampler id << 20), given to the
+// core inline whenever a bind changes them. NVN 2 compute: the driver bank c0 the program's control section lays out
+// (root tables, uniform and storage buffer tables, texture and image handles), given inline at each dispatch. NVN 2's
+// graphics stages read their handles from the game's own uniform data: nothing to give. The binds last across submits.
+static uint64_t slot_tex[CG_STAGES][32], slot_img[CG_STAGES][32];
+static p_bind_buf cs_ubo[16], cs_ssbo[16];
+static uint32_t cs_roots[NVN2_ROOT_TABLES][NVN2_ROOT_WORDS];
+#define BANK2_BYTES (0x20 + 8 * CG_MAX_TEX)
+
+static void put_bank2(int stage) {
+    CgRecConst *r = cg_rec_put(&w, CG_REC_CONST, sizeof *r + BANK2_BYTES);   // (zeroed)
+    if (!r) return;
+    r->stage = stage, r->bank = 2, r->size = BANK2_BYTES;
+    for (int i = 0; i < CG_MAX_TEX; i++) memcpy((uint8_t *)(r + 1) + 0x20 + 8 * i, &slot_tex[stage][i], 8);
+}
+
+// NVN 2 compute's c0 for the dispatch that follows (nvn2_c0_pack: the program's layout from its control section,
+// +0xa9.. the root tables' words, +0xb1 uniform buffers, +0xb2 storage buffers, +0xb3 textures, +0xb6 images)
+static void put_c0(void) {
+    const StageSrc *cs = &bound_stage[CG_STAGE_CS];
+    if (!cs->present || !gfx_shader_is_nvn2(cs->control)) return;
+    const uint8_t *ctl = cs->control;
+    Nvn2C0Layout l;
+    memset(&l, 0, sizeof l);
+    l.ubos = ctl[0xb1], l.ssbos = ctl[0xb2], l.textures = ctl[0xb3], l.images = ctl[0xb6];
+    for (int i = 0; i < NVN2_ROOT_TABLES; i++) l.roots[i] = ctl[0xa9 + i];
+    if (!nvn2_c0_valid(&l, CG_CONST_MAX)) {
+        unsupported[OP_DISPATCH]++;
+        return;
+    }
+    uint32_t size = (uint32_t)nvn2_c0_part(&l, 5);
+    CgRecConst *r = cg_rec_put(&w, CG_REC_CONST, sizeof *r + ((size + 15) & ~15u));
+    if (!r) return;
+    r->stage = CG_STAGE_CS, r->bank = 0, r->size = (size + 15) & ~15u;
+    uint8_t *b = (uint8_t *)(r + 1);
+    nvn2_c0_pack(b, r->size, &l, (const uint32_t (*)[NVN2_ROOT_WORDS])cs_roots, cs_ssbo, cs_ubo);
+    for (unsigned i = 0; i < l.textures && i < 32; i++) memcpy(b + nvn2_c0_part(&l, 3) + 8 * i, &slot_tex[CG_STAGE_CS][i], 8);
+    for (unsigned i = 0; i < l.images && i < 32; i++) memcpy(b + nvn2_c0_part(&l, 4) + 8 * i, &slot_img[CG_STAGE_CS][i], 8);
+}
 static uint8_t *arena;
 static size_t arena_cap;
 static int64_t copy_row_stride, copy_img_stride;   // SetCopyRowStride / SetCopyImageStride, in command order
-static uint64_t unsupported[OP_COUNT_];
 
 #define PUT(op, T) ((T *)cg_rec_put(&w, (op), sizeof(T)))
 
@@ -339,9 +387,15 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
         }
         case OP_BIND_PROGRAM: {
             const p_bind_program *s = a;
-            CgRecProgram *r = PUT(CG_REC_PROGRAM, CgRecProgram);
             bind_program(s->prog, (uint32_t)s->stages);
-            if (r) r->program = bound_program(c), r->stages = (uint32_t)s->stages;
+            if (s->stages & 32) {   // the compute stage: the program dispatches run
+                CgRecProgram *r = PUT(CG_REC_PROGRAM, CgRecProgram);
+                if (r) r->program = bound_program(c, 1), r->stages = CG_PROGRAM_COMPUTE;
+            }
+            if (s->stages & 31) {   // graphics stages: the program draws run
+                CgRecProgram *r = PUT(CG_REC_PROGRAM, CgRecProgram);
+                if (r) r->program = bound_program(c, 0), r->stages = (uint32_t)s->stages & 31;
+            }
             break;
         }
         case OP_BIND_STATE: state_record(a); break;
@@ -377,14 +431,29 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             const p_bind_buf *s = a;
             CgRecBuf *r = PUT(h->op == OP_BIND_UBO ? CG_REC_UBO : CG_REC_SSBO, CgRecBuf);
             if (r) r->stage = s->stage, r->index = s->index, r->r = (CgRange){s->addr, s->size};
+            if (s->stage == CG_STAGE_CS && (unsigned)s->index < 16) (h->op == OP_BIND_UBO ? cs_ubo : cs_ssbo)[s->index] = *s;
             break;
         }
         case OP_BIND_TEX: case OP_BIND_IMG: {
             const p_bind_handles *s = a;
-            CgRecHandles *r = PUT(h->op == OP_BIND_TEX ? CG_REC_TEX : CG_REC_IMG, CgRecHandles);
-            if (!r) break;
-            r->stage = s->stage, r->first = s->first, r->n = s->n < CG_MAX_TEX ? s->n : CG_MAX_TEX;
-            memcpy(r->h, s->h, 8 * (size_t)r->n);
+            if ((unsigned)s->stage >= CG_STAGES || s->first < 0) break;
+            uint64_t *slots = h->op == OP_BIND_TEX ? slot_tex[s->stage] : slot_img[s->stage];
+            for (int i = 0; i < s->n && s->first + i < 32; i++) slots[s->first + i] = s->h[i];
+            // NVN 1's texture slots are its stages' bank 2 (NVN 1's images have no bank layout here yet)
+            if (hos_game.generation != HOS_SWITCH2) {
+                if (h->op == OP_BIND_TEX) put_bank2(s->stage);
+                else unsupported[h->op]++;
+            }
+            break;
+        }
+        case OP_PUSH_CONST: {   // NVN 2 compute's root tables (c0); the graphics pipeline's: not yet
+            const p_push_const *s = a;
+            if (!s->compute || (unsigned)s->table >= NVN2_ROOT_TABLES || s->offset < 0 || s->bytes < 0 ||
+                s->offset % 4 || s->offset / 4 + s->bytes / 4 > NVN2_ROOT_WORDS || s->bytes / 4 > 64) {
+                unsupported[h->op]++;
+                break;
+            }
+            memcpy(&cs_roots[s->table][s->offset / 4], s->w, (size_t)s->bytes / 4 * 4);
             break;
         }
         case OP_BIND_SAMP: unsupported[h->op]++; break;   // separate samplers: not yet
@@ -440,6 +509,7 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             break;
         }
         case OP_DISPATCH: case OP_DISPATCH_IND: {
+            put_c0();
             CgRecDispatch *r = PUT(CG_REC_DISPATCH, CgRecDispatch);
             if (!r) break;
             if (h->op == OP_DISPATCH) {
@@ -587,7 +657,8 @@ static struct {
     CgRecVstream vs;
     CgRecVbuf vb;
     CgRecBuf ubo[CG_STAGES][CG_MAX_UBO];
-    CgRecHandles tex[CG_STAGES];
+    uint8_t bank2[CG_STAGES][BANK2_BYTES];   // NVN 1's texture slots (CG_REC_CONST of bank 2)
+    uint8_t has_bank2[CG_STAGES];
     CgRecStencil stencil[2][3];
     uint8_t has_stencil[2][3];
     CgRecPolyOffset po;
@@ -650,13 +721,10 @@ static void carry_record(const CgRecHdr *h) {
         if ((unsigned)r->stage < CG_STAGES && (unsigned)r->index < CG_MAX_UBO) carry.ubo[r->stage][r->index] = *r;
         break;
     }
-    case CG_REC_TEX: {
-        const CgRecHandles *r = a;
-        if ((unsigned)r->stage >= CG_STAGES) break;
-        CgRecHandles *t = &carry.tex[r->stage];
-        t->stage = r->stage;
-        for (int i = 0; i < r->n && r->first + i < CG_MAX_TEX; i++) t->h[r->first + i] = r->h[i];
-        if (r->first + r->n > t->n) t->n = r->first + r->n > CG_MAX_TEX ? CG_MAX_TEX : r->first + r->n;
+    case CG_REC_CONST: {
+        const CgRecConst *r = a;
+        if ((unsigned)r->stage >= CG_STAGES || r->bank != 2 || r->size != BANK2_BYTES) break;
+        memcpy(carry.bank2[r->stage], r + 1, BANK2_BYTES), carry.has_bank2[r->stage] = 1;
         break;
     }
     case CG_REC_STENCIL: {
@@ -698,7 +766,10 @@ static void carry_write(CgRecWriter *cw) {
     if (carry.vb.n) CARRY_PUT(CG_REC_VBUF, CgRecVbuf, carry.vb);
     for (int s = 0; s < CG_STAGES; s++) {
         for (int i = 0; i < CG_MAX_UBO; i++) if (carry.ubo[s][i].r.size) CARRY_PUT(CG_REC_UBO, CgRecBuf, carry.ubo[s][i]);
-        if (carry.tex[s].n) CARRY_PUT(CG_REC_TEX, CgRecHandles, carry.tex[s]);
+        if (carry.has_bank2[s]) {
+            CgRecConst *r = cg_rec_put(cw, CG_REC_CONST, sizeof *r + BANK2_BYTES);
+            if (r) r->stage = s, r->bank = 2, r->size = BANK2_BYTES, memcpy(r + 1, carry.bank2[s], BANK2_BYTES);
+        }
     }
     for (int f = 0; f < 2; f++)
         for (int k = 0; k < 3; k++) if (carry.has_stencil[f][k]) CARRY_PUT(CG_REC_STENCIL, CgRecStencil, carry.stencil[f][k]);

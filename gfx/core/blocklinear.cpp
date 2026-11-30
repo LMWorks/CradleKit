@@ -240,6 +240,7 @@ void Bindless::set_texture(uint32_t id, const CgImage *img, const CgView *view) 
     if (id >= (1u << 20)) return;
     if (id >= tex.size()) tex.resize((size_t)id + 1 > tex.size() * 2 ? (size_t)id + 1 : tex.size() * 2);
     TexEntry &e = tex[id];
+    if (!e.queued) e.queued = 1, dirty_tex.push_back(id);
     if (!img) {
         e.valid = 0, e.gen++;
         patches++;
@@ -257,6 +258,7 @@ void Bindless::set_sampler(uint32_t id, const CgSampler *s) {
     if (id >= (1u << 12)) return;
     if (id >= samp.size()) samp.resize((size_t)id + 1 > samp.size() * 2 ? (size_t)id + 1 : samp.size() * 2);
     SampEntry &e = samp[id];
+    if (!e.queued) e.queued = 1, dirty_samp.push_back(id);
     if (!s) {
         e.valid = 0, e.gen++;
         patches++;

@@ -67,9 +67,11 @@ void ubo(uint64_t addr, uint64_t size) {
     CgRecBuf *b = (CgRecBuf *)cg_rec_put(&w, CG_REC_UBO, sizeof(CgRecBuf));
     b->stage = CG_STAGE_FS, b->index = 0, b->r = CgRange{addr, size};
 }
+// texture id in the fragment stage's first slot: NVN 1's bank 2 given inline, the handle at 0x20
 void tex(uint32_t id) {
-    CgRecHandles *h = (CgRecHandles *)cg_rec_put(&w, CG_REC_TEX, sizeof(CgRecHandles));
-    h->stage = CG_STAGE_FS, h->first = 0, h->n = 1, h->h[0] = id;
+    CgRecConst *k = (CgRecConst *)cg_rec_put(&w, CG_REC_CONST, sizeof(CgRecConst) + 0x120);
+    k->stage = CG_STAGE_FS, k->bank = 2, k->size = 0x120;
+    memcpy((uint8_t *)(k + 1) + 0x20, &id, 4);
 }
 void draw() {
     CgRecDraw *d = (CgRecDraw *)cg_rec_put(&w, CG_REC_DRAW, sizeof(CgRecDraw));

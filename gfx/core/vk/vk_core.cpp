@@ -47,6 +47,7 @@ static void be_destroy(void *self) {
                    "%llu sets' binaries the driver refused)", (unsigned long long)v->sobin_hits, v->sobin_dir.c_str(),
                    (unsigned long long)v->sobin_compiled, (unsigned long long)v->sobin_written,
                    (unsigned long long)v->sobin_refused);
+        vk_pool_free(v);
         vk_img_destroy_all(v);
         vk_img_transcoder_destroy(v);
         vk_pipe_free(v);   // (before the programs go: the pipelines hold their modules)

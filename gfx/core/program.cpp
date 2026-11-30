@@ -69,15 +69,18 @@ static int translate(StageBin &b, const StageBin &src, const CgShaderStageInfo &
     return 1;
 }
 
-// What the pass builder needs of a stage: the uniform banks and texture slots it reads (or-ed in)
+// What the pass builder needs of a stage: the uniform banks it reads, and the textures it reads through the pools by
+// where their handles come from: bank 2's slot words (NVN 1), or anywhere else (or-ed in)
 static void summarise(StageSummary &ss, const CgShaderReflection *r) {
     ss.present = 1;
     ss.ubo_mask |= r->constant_buffers >> 3;
-    for (uint32_t i = 0; i < r->resource_count; i++) {
-        const CgShaderResource &x = r->resources[i];
+    for (uint32_t i = 0; i < r->pooled_count; i++) {
+        const CgShaderResource &x = r->pooled[i];
         if (x.kind == CG_SHADER_RES_TEXTURE && x.bank == 2 && x.offset >= 0x20 && (x.offset - 0x20) % 8 == 0 &&
-            (x.offset - 0x20) / 8 < CG_MAX_TEX)
+            (x.offset - 0x20) / 8 < CG_MAX_TEX && !(x.flags & CG_SHADER_RES_SECONDARY))
             ss.tex_mask |= 1u << ((x.offset - 0x20) / 8);
+        else
+            ss.tex_dynamic = 1;
     }
 }
 

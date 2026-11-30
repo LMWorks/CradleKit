@@ -294,6 +294,24 @@ int vk_dev_init(Vk *v, const char **why) {
     f12.uniformAndStorageBuffer8BitAccess = f12_have.uniformAndStorageBuffer8BitAccess;
     f12.shaderSharedInt64Atomics = has_shared64 ? VK_TRUE : VK_FALSE;
     f12.shaderBufferInt64Atomics = f12_have.shaderBufferInt64Atomics;
+    // the descriptor pools (vk_pool.cpp): runtime arrays indexed nonuniformly, updated after bind, partially bound
+    f12.descriptorIndexing = f12_have.descriptorIndexing, f12.runtimeDescriptorArray = f12_have.runtimeDescriptorArray;
+    f12.descriptorBindingPartiallyBound = f12_have.descriptorBindingPartiallyBound;
+    f12.descriptorBindingUpdateUnusedWhilePending = f12_have.descriptorBindingUpdateUnusedWhilePending;
+    f12.descriptorBindingSampledImageUpdateAfterBind = f12_have.descriptorBindingSampledImageUpdateAfterBind;
+    f12.descriptorBindingStorageImageUpdateAfterBind = f12_have.descriptorBindingStorageImageUpdateAfterBind;
+    f12.descriptorBindingUniformTexelBufferUpdateAfterBind = f12_have.descriptorBindingUniformTexelBufferUpdateAfterBind;
+    f12.descriptorBindingStorageTexelBufferUpdateAfterBind = f12_have.descriptorBindingStorageTexelBufferUpdateAfterBind;
+    f12.shaderSampledImageArrayNonUniformIndexing = f12_have.shaderSampledImageArrayNonUniformIndexing;
+    f12.shaderStorageImageArrayNonUniformIndexing = f12_have.shaderStorageImageArrayNonUniformIndexing;
+    f12.shaderUniformTexelBufferArrayNonUniformIndexing = f12_have.shaderUniformTexelBufferArrayNonUniformIndexing;
+    f12.shaderStorageTexelBufferArrayNonUniformIndexing = f12_have.shaderStorageTexelBufferArrayNonUniformIndexing;
+    if (!f12_have.runtimeDescriptorArray || !f12_have.descriptorBindingPartiallyBound ||
+        !f12_have.descriptorBindingSampledImageUpdateAfterBind || !f12_have.shaderSampledImageArrayNonUniformIndexing ||
+        !f12_have.descriptorBindingUpdateUnusedWhilePending) {
+        *why = "the device has no descriptor indexing for the pools (runtime arrays, partially bound, update after bind)";
+        return 0;
+    }
     VkPhysicalDeviceVulkan11Features f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
     f11.storageBuffer16BitAccess = f11_have.storageBuffer16BitAccess;
     f11.uniformAndStorageBuffer16BitAccess = f11_have.uniformAndStorageBuffer16BitAccess;
@@ -355,6 +373,11 @@ int vk_dev_init(Vk *v, const char **why) {
     sh.no_signed_zero16 = !p12.shaderSignedZeroInfNanPreserveFloat16;
     sh.no_signed_zero32 = !p12.shaderSignedZeroInfNanPreserveFloat32;
     sh.fetch_bounds = v->props.vendorID != 0x10de;   // NVIDIA's GPUs answer out-of-bounds fetches with zero themselves
+    // textures, samplers, storage images and texel buffers through the descriptor pools (vk_pool.cpp)
+    sh.texture_pools = 1;
+    sh.storage_image_nonuniform = (uint8_t)f12_have.shaderStorageImageArrayNonUniformIndexing;
+    sh.uniform_texel_nonuniform = (uint8_t)f12_have.shaderUniformTexelBufferArrayNonUniformIndexing;
+    sh.storage_texel_nonuniform = (uint8_t)f12_have.shaderStorageTexelBufferArrayNonUniformIndexing;
     cg_shader_set_host(&sh);
     vkGetDeviceQueue(v->dev, v->qfam, 0, &v->q);
     if (v->vfam != UINT32_MAX) vkGetDeviceQueue(v->dev, v->vfam, 0, &v->vq);
@@ -406,6 +429,7 @@ int vk_dev_init(Vk *v, const char **why) {
                    : !v->has_draw_params ? "off: no shaderDrawParameters" : v->cfg->no_standins ? "off (asked for)"
                    : "off: the vertex layout is dynamic");
     }
+    if (!vk_pool_init(v, why)) return 0;
     plat_mutex_init(&v->qlock);
     VkSemaphoreTypeCreateInfo st = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
     VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &st};

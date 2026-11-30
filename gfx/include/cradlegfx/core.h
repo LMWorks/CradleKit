@@ -93,8 +93,10 @@ typedef enum CgRecOp {
     CG_REC_VBUF,           // CgRecVbuf
     CG_REC_UBO,            // CgRecBuf
     CG_REC_SSBO,           // CgRecBuf
-    CG_REC_TEX,            // CgRecHandles: combined texture handles (texture id | sampler id << 20)
-    CG_REC_IMG,            // CgRecHandles: image handles (texture pool ids)
+    // A stage's constant bank given inline: the bank reads these bytes from here on instead of a bound uniform buffer.
+    // NVN 1's bank 2 (the texture handles of its slots at 0x20 + 8 i, which the stages load and index the descriptor
+    // pools with), NVN 2 compute's driver bank c0 (laid out from the bound buffers, the roots and the dispatch size)
+    CG_REC_CONST,          // CgRecConst, followed by size bytes (padded)
     CG_REC_TEX_POOL,       // CgRecPool
     CG_REC_SAMP_POOL,      // CgRecPool
     // work
@@ -133,7 +135,10 @@ typedef struct CgRecClearDs { float depth; int32_t depth_mask, stencil, stencil_
 typedef struct CgRecViewports { int32_t first, n; float v[16][4]; } CgRecViewports;   // x, y, w, h
 typedef struct CgRecScissors { int32_t first, n; int32_t r[16][4]; } CgRecScissors;   // x, y, w, h
 typedef struct CgRecDepthRanges { int32_t first, n; float r[16][2]; } CgRecDepthRanges;
-typedef struct CgRecProgram { uint32_t program, stages; } CgRecProgram;   // cg_core_program; stages: NVNshaderStageBits
+// cg_core_program; stages: NVNshaderStageBits. A program of the compute stage alone (CG_PROGRAM_COMPUTE) is the one
+// dispatches run, any other the one draws run: binding one leaves the other bound, as NVN's BindProgram does
+typedef struct CgRecProgram { uint32_t program, stages; } CgRecProgram;
+#define CG_PROGRAM_COMPUTE 32u   // NVN_SHADER_STAGE_COMPUTE_BIT
 // One NVN state object, its fields unpacked into v[] (NVN's numbers):
 //   CG_STATE_BLEND   target, src rgb, dst rgb, src alpha, dst alpha, equation rgb, equation alpha (NVNblendFunc/Equation)
 //   CG_STATE_COLOR   blend enable (bit per target), logic op, alpha test function (NVNalphaFunc)
@@ -161,7 +166,8 @@ typedef struct CgRecPrimRestart { int32_t enable; uint32_t index; } CgRecPrimRes
 typedef struct CgRange { uint64_t addr, size; } CgRange;
 typedef struct CgRecVbuf { int32_t first, n; CgRange r[CG_MAX_VERTEX]; } CgRecVbuf;
 typedef struct CgRecBuf { int32_t stage, index; CgRange r; } CgRecBuf;   // CG_STAGE_*, slot
-typedef struct CgRecHandles { int32_t stage, first, n, pad_; uint64_t h[CG_MAX_TEX]; } CgRecHandles;
+typedef struct CgRecConst { int32_t stage, bank; uint32_t size, pad_; } CgRecConst;   // size: at most CG_CONST_MAX
+#define CG_CONST_MAX 2048u   // (NVN 2 compute's c0 is 0x800 bytes)
 typedef struct CgRecPool { uint64_t addr; uint32_t count, pad_; } CgRecPool;   // the descriptor pool's place (id base)
 // prim: NVNdrawPrimitive; index type: NVNindexType
 typedef struct CgRecDraw { int32_t prim, first, count, base_instance, instances, pad_; } CgRecDraw;
@@ -254,6 +260,9 @@ typedef struct CgCoreConfig {
     // Shader objects' binaries kept in <cache_dir>/shaders-<driver>/ and made again from them (gfx/core/README.md,
     // "Offline prebuild"); no_object_cache: not (the A/B)
     int no_object_cache;
+    // The descriptor pools' texture arrays: elements of each (texture ids 0 .. pool_textures - 1; 0: 65536), at most the
+    // device's limit. A texture registered past it is never sampled (counted in the log)
+    uint32_t pool_textures;
     int log_every;            // frames between the periodic counter lines (0: 60)
     // A frame dump: every pass of frame dump_frame (1 the first) leaves its colour attachments as
     // <dump_dir>/f<frame>-b<batch>-p<pass>-c<slot>.rgba (u32 width, u32 height, RGBA8 rows: 8-bit formats only)
@@ -273,8 +282,10 @@ int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible);
 void cg_core_pool_remove(CgCore *c, uint64_t addr);
 void cg_core_written(CgCore *c, uint64_t addr, uint64_t size);   // the host wrote these bytes of a pool
 
-// The bindless table: NVN's texture and sampler pools as one handle-indexed table (patched per entry)
-void cg_core_texture(CgCore *c, uint32_t id, const CgImage *img, const CgView *view);   // img NULL: the entry goes
+// The descriptor pools (gfx/core/README.md, "Descriptor pools"): NVN's texture and sampler pools, by id, mirrored into
+// the back end's pool arrays as they are registered (patched per entry). A stage indexes them with the handle it loads
+// (texture id the low 20 bits, sampler id the next 12). img NULL: the entry goes
+void cg_core_texture(CgCore *c, uint32_t id, const CgImage *img, const CgView *view);
 void cg_core_sampler(CgCore *c, uint32_t id, const CgSampler *s);
 
 // Programs: the stages' control sections and code (copied: the front end may free them after the call). Translation

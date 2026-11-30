@@ -52,23 +52,28 @@ struct RangeSet {
     int overlaps(uint64_t a, uint64_t b) const;
 };
 
-// ---- the bindless table (bindless.cpp): NVN's texture and sampler pools as one table indexed by handle
+// ---- the descriptor pools' table (blocklinear.cpp): NVN's texture and sampler pools by id, which the back end
+// mirrors into its pool arrays (gen: an entry's change since the back end last wrote it)
 struct TexEntry {
     CgImage img;
     CgView view;
     uint64_t key;    // cg_image_key
     uint32_t gen;    // changes with the entry
     uint8_t valid;
+    uint8_t queued;  // in dirty_tex
 };
 struct SampEntry {
     CgSampler s;
     uint32_t gen;
     uint8_t valid;
+    uint8_t queued;  // in dirty_samp
 };
 struct Bindless {
     std::vector<TexEntry> tex;
     std::vector<SampEntry> samp;
     uint64_t patches = 0;   // entries written (each a patch of the back end's table)
+    // Entries changed since the back end last took them (it mirrors them into its pool arrays), each once
+    std::vector<uint32_t> dirty_tex, dirty_samp;
     void set_texture(uint32_t id, const CgImage *img, const CgView *view);
     void set_sampler(uint32_t id, const CgSampler *s);
     const TexEntry *texture(uint32_t id) const { return id < tex.size() && tex[id].valid ? &tex[id] : nullptr; }
@@ -81,7 +86,9 @@ static inline uint32_t handle_samp(uint64_t h) { return (uint32_t)((h >> 20) & 0
 struct StageSummary {
     uint8_t present;
     uint32_t ubo_mask;   // user uniform slots read (bit i: NVN uniform slot i = constant bank i + 3)
-    uint32_t tex_mask;   // texture slots read (bit i: c2 handle 0x20 + 8 i)
+    uint32_t tex_mask;   // textures read through handles in bank 2's slot words (bit i: the word at 0x20 + 8 i; NVN 1)
+    uint8_t tex_dynamic; // textures read through handles from elsewhere (NVN 2's uniform data): not known before the GPU
+                         // reads them, so a barrier ends the pass of a draw that reads them
     uint32_t inputs;     // vertex stage: attributes read
 };
 struct ProgramSummary {
@@ -160,7 +167,7 @@ struct BuildState {
     CgVattr vattr[CG_MAX_VERTEX] = {};
     CgRange vbuf[CG_MAX_VERTEX] = {};
     CgRange ubo[CG_STAGES][CG_MAX_UBO] = {};
-    uint64_t tex[CG_STAGES][CG_MAX_TEX] = {};
+    uint64_t tex[CG_STAGES][CG_MAX_TEX] = {};   // the handles bank 2 holds (CG_REC_CONST of bank 2: NVN 1's slots)
     int32_t scissor[4] = {0, 0, 0x7fffffff, 0x7fffffff};
     uint32_t vstride[CG_MAX_VERTEX] = {}, vdivisor[CG_MAX_VERTEX] = {};
     int32_t restart = 0;
@@ -183,7 +190,7 @@ struct DrawKey;
 struct PipeStats;
 struct Batch {
     const Schedule *s;
-    const Bindless *bt;
+    Bindless *bt;            // the back end takes its changed entries (dirty_tex, dirty_samp) into its pools
     Programs *progs;
     Manifest *manifest;      // the draws' states are recorded there (NULL: none)
     int sync;                // build programs not ready on this thread instead of skipping their draws

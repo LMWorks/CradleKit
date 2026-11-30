@@ -109,6 +109,7 @@ struct Builder {
     int open = -1;             // the pass whose items are being written; -1 none
     size_t open_begin = 0;     // index of its IT_BEGIN in s.items
     int open_has_work = 0;     // a draw or an in-pass clear went into it
+    int open_dynamic_tex = 0;  // a draw in it reads textures through handles only the GPU knows (StageSummary)
     int pending_empty = 0;     // an empty binding came after the open pass's targets
     uint8_t next_reason = SPLIT_NONE;
     uint16_t next_op = 0;      // SPLIT_DEP: what met the pass, for the next pass's record
@@ -220,7 +221,7 @@ struct Builder {
                 if (ubo_cur[st][u]) item(IT_REC, 0, mk_ubo(st, u, ubo[st][u])), ubo_cur[st][u] = 0;
         s.range_merges += reads.merges + writes.merges;
         reads.merges = writes.merges = 0;
-        open = -1, open_has_work = 0, pending_empty = 0;
+        open = -1, open_has_work = 0, open_dynamic_tex = 0, pending_empty = 0;
         next_reason = why;
     }
 
@@ -523,6 +524,11 @@ struct Builder {
         item(IT_REC, (uint32_t)open, h);
         p.draws++;
         open_has_work = 1;
+        {   // (textures through handles only the GPU knows: a program not translated yet may have them too)
+            const ProgramSummary *ps = program < env.nprogs ? env.progs[program] : nullptr;
+            int ready = ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE);
+            for (int st = 0; st < CG_STAGES; st++) open_dynamic_tex |= !ready || ps->st[st].tex_dynamic;
+        }
     }
 
     int scissor_covers(uint32_t w, uint32_t h) const {
@@ -607,6 +613,14 @@ struct Builder {
     void barrier(const CgRecHdr *h) {
         // Inside a pass the builder's own tracking orders the draws (a draw reading its pass's attachments is
         // counted, rule 5); outside one the back end orders every item anyway. Kept in the schedule outside passes.
+        // A pass with a draw that reads textures through handles from uniform data (NVN 2): which images it read is
+        // not known here, so the barrier the game put before sampling what the pass drew ends the pass
+        if (open >= 0 && open_dynamic_tex) {
+            Targets keep = cur;
+            close(SPLIT_BARRIER);
+            cur = keep;
+            s.splits_barrier++;
+        }
         if (open < 0) item(IT_REC, 0, h);
     }
 
@@ -681,7 +695,9 @@ struct Builder {
             item(IT_REC, 0, h);
             return;
         // state: tracked here for the rules, executed in place by the back end
-        case CG_REC_PROGRAM: program = ((const CgRecProgram *)a)->program; break;
+        case CG_REC_PROGRAM:   // (the draws' program; a compute program's dispatches end the pass and are not tracked)
+            if (((const CgRecProgram *)a)->stages != CG_PROGRAM_COMPUTE) program = ((const CgRecProgram *)a)->program;
+            break;
         case CG_REC_VATTR: {
             const CgRecVattr *v = (const CgRecVattr *)a;
             if (v->first >= 0 && v->n > 0)
@@ -713,10 +729,14 @@ struct Builder {
                 ubo[b->stage][b->index] = b->r, ubo_cur[b->stage][b->index] = 0;
             break;
         }
-        case CG_REC_TEX: {
-            const CgRecHandles *t = (const CgRecHandles *)a;
-            if ((unsigned)t->stage < CG_STAGES && t->first >= 0 && t->n > 0)
-                for (int i = 0; i < t->n && i < CG_MAX_TEX && t->first + i < CG_MAX_TEX; i++) tex[t->stage][t->first + i] = t->h[i];
+        case CG_REC_CONST: {   // bank 2 given inline: NVN 1's texture handles, the slot words at 0x20 + 8 i
+            const CgRecConst *k = (const CgRecConst *)a;
+            if ((unsigned)k->stage < CG_STAGES && k->bank == 2)
+                for (int i = 0; i < CG_MAX_TEX; i++) {
+                    uint32_t w = 0;
+                    if (0x20 + 8u * i + 4 <= k->size) memcpy(&w, (const uint8_t *)(k + 1) + 0x20 + 8 * i, 4);
+                    tex[k->stage][i] = w;
+                }
             break;
         }
         case CG_REC_SCISSORS: {

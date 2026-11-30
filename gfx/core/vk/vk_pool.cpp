@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The descriptor pools of the Vulkan back end (gfx/core/README.md, "Descriptor pools"): NVN's texture and sampler pools
+// mirrored as runtime descriptor arrays in one set (CG_SHADER_POOL_SET of every pipeline layout), which the stages index
+// with the handle they load (texture id the low 20 bits, sampler id the next 12). Sampled and storage images have an
+// array per view type, each texture written into every view type it can be read as (a 2D texture as 2D and as a
+// one-layer 2D array, a cube as cube, cube array and 2D array...), so a stage whose instruction names another view type
+// than the texture's reads the same texels instead of an undefined descriptor. Every element is written: stand-ins
+// (1x1 images, a 16-byte texel buffer, the default sampler) wherever nothing is registered. The set is update after
+// bind and partially bound; entries are written at the start of the batch after they were registered, as the console's
+// GPU reads its pools when it runs (a game does not rewrite an entry the GPU still uses).
+#include <stdio.h>
+
+#include "vk_int.h"
+
+namespace cg {
+
+namespace {
+
+// The NVN texture target a view type is made from (vk_img.cpp view_type), and its layer count (0: the view's own)
+struct ViewOf { uint8_t target; uint16_t layers; };
+
+// The sampled view types a texture of NVN target t (with layers) is written into: the first its own, the rest what a
+// stage may read it as. n returned
+int sampled_views(uint32_t t, uint32_t layers, int has_cube_array, int out[4], ViewOf vo[4]) {
+    int n = 0;
+    auto add = [&](int view, uint8_t target, uint16_t nl) { out[n] = view, vo[n] = ViewOf{target, nl}, n++; };
+    switch (t) {
+    case 0: add(CG_SHADER_POOL_VIEW_1D, 0, 1), add(CG_SHADER_POOL_VIEW_1D_ARRAY, 3, 1); break;
+    case 3: add(CG_SHADER_POOL_VIEW_1D_ARRAY, 3, 0), add(CG_SHADER_POOL_VIEW_1D, 0, 1); break;
+    case 2: add(CG_SHADER_POOL_VIEW_3D, 2, 0); break;
+    case 4: add(CG_SHADER_POOL_VIEW_2D_ARRAY, 4, 0), add(CG_SHADER_POOL_VIEW_2D, 1, 1); break;
+    case 5: add(CG_SHADER_POOL_VIEW_2D_MS, 5, 1), add(CG_SHADER_POOL_VIEW_2D_MS_ARRAY, 6, 1); break;
+    case 6: add(CG_SHADER_POOL_VIEW_2D_MS_ARRAY, 6, 0), add(CG_SHADER_POOL_VIEW_2D_MS, 5, 1); break;
+    case 8:
+        add(CG_SHADER_POOL_VIEW_CUBE, 8, 6), add(CG_SHADER_POOL_VIEW_2D_ARRAY, 4, 6);
+        if (has_cube_array) add(CG_SHADER_POOL_VIEW_CUBE_ARRAY, 9, 0);
+        break;
+    case 9:
+        if (has_cube_array) add(CG_SHADER_POOL_VIEW_CUBE_ARRAY, 9, 0);
+        add(CG_SHADER_POOL_VIEW_CUBE, 8, 6), add(CG_SHADER_POOL_VIEW_2D_ARRAY, 4, 0);
+        break;
+    default:   // 2D, rectangle
+        add(CG_SHADER_POOL_VIEW_2D, 1, 1), add(CG_SHADER_POOL_VIEW_2D_ARRAY, 4, 1);
+        break;
+    }
+    (void)layers;
+    return n;
+}
+
+// The stand-in images' descriptions: 1x1 RGBA8 in no pool (made cleared), one per sampled view type
+CgImage dummy_desc(int view) {
+    CgImage d;
+    memset(&d, 0, sizeof d);
+    static const uint8_t target[CG_SHADER_POOL_VIEWS] = {0, 3, 1, 4, 2, 8, 9, 5, 6};
+    d.addr = 0x7fffffe00000ull + (uint64_t)view * 0x1000, d.size = 4 * 6, d.layer_size = 4, d.format = 0x25;
+    d.target = target[view], d.width = d.height = d.depth = 1, d.levels = 1, d.layers = 1;
+    if (d.target == 8 || d.target == 9) d.layers = 6, d.depth = 6;
+    if (d.target == 5 || d.target == 6) d.samples = 4;
+    return d;
+}
+
+// One batch's writes into the pool set (the infos kept by index until the vectors stop growing)
+struct PoolWrites {
+    struct W { uint32_t binding, element; VkDescriptorType type; size_t at; };
+    std::vector<W> w;
+    std::vector<VkDescriptorImageInfo> ii;
+    std::vector<VkBufferView> bv;
+    std::vector<VkWriteDescriptorSet> out;
+    void image(Vk *, uint32_t binding, uint32_t element, VkDescriptorType type, VkImageView view, VkSampler s) {
+        ii.push_back({s, view, VK_IMAGE_LAYOUT_GENERAL});
+        w.push_back({binding, element, type, ii.size() - 1});
+    }
+    void texel(Vk *, uint32_t binding, uint32_t element, VkDescriptorType type, VkBufferView view) {
+        if (!view) return;
+        bv.push_back(view);
+        w.push_back({binding, element, type, bv.size() - 1});
+    }
+    void flush(Vk *v) {
+        out.clear();
+        for (const W &x : w) {
+            VkWriteDescriptorSet o = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, v->pool_set, x.binding, x.element, 1, x.type};
+            if (x.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || x.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
+                o.pTexelBufferView = &bv[x.at];
+            else
+                o.pImageInfo = &ii[x.at];
+            out.push_back(o);
+        }
+        v->pool_writes += out.size();
+        if (!out.empty()) vkUpdateDescriptorSets(v->dev, (uint32_t)out.size(), out.data(), 0, nullptr);
+        w.clear(), ii.clear(), bv.clear();
+    }
+};
+
+}   // namespace
+
+// The view of a buffer texture's texels (NVN_TEXTURE_TARGET_BUFFER) as a texel buffer (storage: a storage texel
+// buffer, NULL when the format cannot be one); kept for the device's life, by address, size, format and kind
+static VkBufferView texel_view(Vk *v, const CgImage &img, int storage) {
+    FormatInfo f = format_info(img.format);
+    VkFormat fmt = vk_format(img.format);
+    uint64_t bytes = (uint64_t)img.width * (f.bpb ? f.bpb : 4);
+    if (fmt == VK_FORMAT_UNDEFINED || !bytes) return VK_NULL_HANDLE;
+    uint64_t key = (img.addr * 31 + bytes) * 1031 + img.format * 2 + (storage ? 1 : 0);
+    auto it = v->texel_views.find(key);
+    if (it != v->texel_views.end()) return it->second;
+    VkFormatProperties fp;
+    vkGetPhysicalDeviceFormatProperties(v->pd, fmt, &fp);
+    VkBufferView bv = VK_NULL_HANDLE;
+    const PoolBuf *pb = vk_mem_find(v, img.addr, bytes);
+    uint64_t align = v->props.limits.minTexelBufferOffsetAlignment ? v->props.limits.minTexelBufferOffsetAlignment : 16;
+    int ok = storage ? (fp.bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT) != 0
+                     : (fp.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT) != 0;
+    if (ok && pb && (img.addr - pb->addr) % align == 0) {
+        uint64_t maxb = (uint64_t)v->props.limits.maxTexelBufferElements * (f.bpb ? f.bpb : 4);
+        VkBufferViewCreateInfo ci = {VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, nullptr, 0, pb->buf, fmt, img.addr - pb->addr,
+                                     bytes < maxb ? bytes : maxb};
+        if (vkCreateBufferView(v->dev, &ci, nullptr, &bv)) bv = VK_NULL_HANDLE;
+    }
+    v->texel_views[key] = bv;
+    return bv;
+}
+
+int vk_pool_init(Vk *v, const char **why) {
+    // the texture arrays' size: asked for (65536 by default), within the device's update-after-bind limits for one
+    // stage and one set (nine sampled view types and the texel buffers count as sampled images; five storage view
+    // types and the storage texel buffers as storage images), a power of two
+    VkPhysicalDeviceVulkan12Properties p12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+    VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p12};
+    vkGetPhysicalDeviceProperties2(v->pd, &pp);
+    uint64_t want = v->cfg->pool_textures ? v->cfg->pool_textures : 65536;
+    uint64_t lim = want;
+    auto cap = [&](uint64_t limit, uint64_t arrays) {
+        if (limit / arrays < lim) lim = limit / arrays;
+    };
+    cap(p12.maxPerStageDescriptorUpdateAfterBindSampledImages, CG_SHADER_POOL_VIEWS + 1);
+    cap(p12.maxDescriptorSetUpdateAfterBindSampledImages, CG_SHADER_POOL_VIEWS + 1);
+    cap(p12.maxPerStageDescriptorUpdateAfterBindStorageImages, 6);
+    cap(p12.maxDescriptorSetUpdateAfterBindStorageImages, 6);
+    cap(p12.maxPerStageUpdateAfterBindResources > 4096 ? p12.maxPerStageUpdateAfterBindResources - 4096 : 0,
+        CG_SHADER_POOL_BINDINGS - 1);
+    uint32_t n = 1;
+    while ((uint64_t)n * 2 <= lim && n < (1u << 20)) n *= 2;
+    uint32_t nsamp = 4096;
+    if (p12.maxPerStageDescriptorUpdateAfterBindSamplers < nsamp) nsamp = p12.maxPerStageDescriptorUpdateAfterBindSamplers;
+    if (n < 1024 || nsamp < 4096) {
+        static char b[160];
+        snprintf(b, sizeof b, "the device's descriptor indexing limits allow %u textures and %u samplers in the pools", n, nsamp);
+        *why = b;
+        return 0;
+    }
+    v->pool_n = n;
+    VkDescriptorSetLayoutBinding bl[CG_SHADER_POOL_BINDINGS];
+    VkDescriptorBindingFlags bf[CG_SHADER_POOL_BINDINGS];
+    VkDescriptorPoolSize ps[5] = {{VK_DESCRIPTOR_TYPE_SAMPLER, nsamp},
+                                  {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, n * CG_SHADER_POOL_VIEWS},
+                                  {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, n},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, n * 5},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, n}};
+    for (uint32_t b = 0; b < CG_SHADER_POOL_BINDINGS; b++) {
+        VkDescriptorType t = b == CG_SHADER_POOL_SAMPLERS ? VK_DESCRIPTOR_TYPE_SAMPLER
+                           : b < CG_SHADER_POOL_TEXEL     ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                           : b == CG_SHADER_POOL_TEXEL    ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                           : b < CG_SHADER_POOL_STORAGE_TEXEL ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                                              : VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        bl[b] = {b, t, b == CG_SHADER_POOL_SAMPLERS ? nsamp : n, VK_SHADER_STAGE_ALL, nullptr};
+        bf[b] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+    }
+    VkDescriptorSetLayoutBindingFlagsCreateInfo fi = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, nullptr,
+                                                      CG_SHADER_POOL_BINDINGS, bf};
+    VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &fi,
+                                          VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, CG_SHADER_POOL_BINDINGS, bl};
+    if (vkCreateDescriptorSetLayout(v->dev, &li, nullptr, &v->pool_layout)) {
+        *why = "no descriptor set layout for the pools";
+        return 0;
+    }
+    VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr,
+                                     VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, 1, 5, ps};
+    if (vkCreateDescriptorPool(v->dev, &pi, nullptr, &v->pool_pool)) {
+        *why = "no descriptor pool for the pools";
+        return 0;
+    }
+    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, v->pool_pool, 1, &v->pool_layout};
+    if (vkAllocateDescriptorSets(v->dev, &ai, &v->pool_set)) {
+        *why = "the pools' descriptor set could not be allocated";
+        return 0;
+    }
+    vk_log(v, "core: descriptor pools: %u textures (each sampled and storage view type), %u samplers", n, nsamp);
+    return 1;
+}
+
+// The stand-ins in every element (the first batch): images made cleared, the texel buffer zeros
+static void pool_fill(Vk *v, VkCommandBuffer cb, PoolWrites &wr) {
+    CgSampler ds;
+    memset(&ds, 0, sizeof ds);
+    ds.max_anisotropy = 1;
+    VkSampler sampler = vk_sampler(v, &ds);
+    VkImageView sampled[CG_SHADER_POOL_VIEWS] = {}, storage[5] = {};
+    for (int k = 0; k < CG_SHADER_POOL_VIEWS; k++) {
+        CgImage d = dummy_desc(k);
+        v->pool_dummy[k] = vk_img_get(v, &d, 0);
+        if (!v->pool_dummy[k]) continue;
+        vk_img_prepare(v, cb, v->pool_dummy[k]);
+        sampled[k] = vk_img_view(v, v->pool_dummy[k], nullptr, 0);
+        if (k < 5) storage[k] = vk_img_view(v, v->pool_dummy[k], nullptr, 2);
+    }
+    v->pool_dummy_buf = vk_buffer(v, 256, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
+                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &v->pool_dummy_a);
+    if (v->pool_dummy_buf) {
+        memset(v->pool_dummy_a.map, 0, 256);
+        VkBufferViewCreateInfo ci = {VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, nullptr, 0, v->pool_dummy_buf,
+                                     VK_FORMAT_R8G8B8A8_UNORM, 0, 256};
+        vkCreateBufferView(v->dev, &ci, nullptr, &v->pool_dummy_texel);
+        ci.format = VK_FORMAT_R32_UINT;
+        vkCreateBufferView(v->dev, &ci, nullptr, &v->pool_dummy_storage_texel);
+    }
+    // one write an array, its infos all the same stand-in
+    std::vector<VkDescriptorImageInfo> ii;
+    std::vector<VkBufferView> bv;
+    std::vector<VkWriteDescriptorSet> w;
+    ii.reserve((size_t)CG_SHADER_POOL_BINDINGS * v->pool_n);
+    bv.reserve(2 * (size_t)v->pool_n);
+    for (uint32_t b = 0; b < CG_SHADER_POOL_BINDINGS; b++) {
+        uint32_t cnt = b == CG_SHADER_POOL_SAMPLERS ? 4096 : v->pool_n;
+        VkWriteDescriptorSet x = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, v->pool_set, b, 0, cnt};
+        if (b == CG_SHADER_POOL_TEXEL || b == CG_SHADER_POOL_STORAGE_TEXEL) {
+            VkBufferView view = b == CG_SHADER_POOL_TEXEL ? v->pool_dummy_texel : v->pool_dummy_storage_texel;
+            if (!view) continue;
+            size_t at = bv.size();
+            bv.insert(bv.end(), cnt, view);
+            x.descriptorType = b == CG_SHADER_POOL_TEXEL ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+            x.pTexelBufferView = &bv[at];
+        } else {
+            VkDescriptorImageInfo info = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL};
+            if (b == CG_SHADER_POOL_SAMPLERS) info.sampler = sampler, x.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+            else if (b < CG_SHADER_POOL_TEXEL) info.imageView = sampled[b - CG_SHADER_POOL_SAMPLED], x.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            else info.imageView = storage[b - CG_SHADER_POOL_STORAGE], x.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            if (!info.sampler && !info.imageView) continue;
+            size_t at = ii.size();
+            ii.insert(ii.end(), cnt, info);
+            x.pImageInfo = &ii[at];
+        }
+        w.push_back(x);
+    }
+    vkUpdateDescriptorSets(v->dev, (uint32_t)w.size(), w.data(), 0, nullptr);
+    (void)wr;
+    v->pool_filled = 1;
+}
+
+// Texture id's elements from its table entry (or the stand-ins when it went)
+static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t id, PoolWrites &wr) {
+    if (id >= v->pool_n) {
+        if (t) v->pool_overflow++;
+        return;
+    }
+    if (v->pool_img.size() <= id) v->pool_img.resize((size_t)id + 1, nullptr);
+    v->pool_img[id] = nullptr;
+    static const int has_cube_array = 1;
+    int views[4];
+    ViewOf vo[4];
+    if (!t) {   // gone: the stand-ins again
+        for (int k = 0; k < CG_SHADER_POOL_VIEWS; k++)
+            if (v->pool_dummy[k])
+                wr.image(v, CG_SHADER_POOL_SAMPLED + k, id, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                         vk_img_view(v, v->pool_dummy[k], nullptr, 0), VK_NULL_HANDLE);
+        return;
+    }
+    if (t->img.target == 10) {   // a buffer texture: its texels as a texel buffer and, where the format can be, a storage one
+        VkBufferView tv = texel_view(v, t->img, 0), sv = texel_view(v, t->img, 1);
+        wr.texel(v, CG_SHADER_POOL_TEXEL, id, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, tv ? tv : v->pool_dummy_texel);
+        wr.texel(v, CG_SHADER_POOL_STORAGE_TEXEL, id, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, sv ? sv : v->pool_dummy_storage_texel);
+        if (!tv) v->pool_unsupported++;
+        return;
+    }
+    Img *im = vk_img_get(v, &t->img, 0);
+    if (!im) {
+        v->pool_unsupported++;
+        return;
+    }
+    v->pool_img[id] = im;
+    vk_img_prepare(v, cb, im);
+    uint32_t layers = t->view.layers ? t->view.layers : im->layers;
+    uint32_t target = t->view.target != 0xff ? t->view.target : t->img.target;
+    int n = sampled_views(target, layers, has_cube_array, views, vo);
+    for (int i = 0; i < n; i++) {
+        CgView cv = t->view;
+        cv.target = vo[i].target;
+        if (vo[i].layers) cv.layers = vo[i].layers;
+        if ((vo[i].target == 8 || vo[i].target == 9) && im->layers % 6) continue;   // (not cube compatible)
+        VkImageView view = vk_img_view(v, im, &cv, 0);
+        if (view) wr.image(v, CG_SHADER_POOL_SAMPLED + views[i], id, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, view, VK_NULL_HANDLE);
+        // the storage view types (1D, 1D array, 2D, 2D array, 3D) the same, without swizzle, the first level
+        if (views[i] <= CG_SHADER_POOL_VIEW_3D && im->storage) {
+            CgView sv = cv;
+            memset(sv.swizzle, 0, sizeof sv.swizzle);
+            VkImageView s = vk_img_view(v, im, &sv, 2);
+            if (s) wr.image(v, CG_SHADER_POOL_STORAGE + views[i], id, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, s, VK_NULL_HANDLE);
+        }
+    }
+}
+
+void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt) {
+    static thread_local PoolWrites wr;
+    if (!v->pool_filled) pool_fill(v, cb, wr);
+    for (uint32_t id : bt.dirty_samp) {
+        if (id < bt.samp.size()) bt.samp[id].queued = 0;
+        const SampEntry *s = bt.sampler(id);
+        if (id >= 4096) continue;
+        CgSampler ds;
+        memset(&ds, 0, sizeof ds);
+        ds.max_anisotropy = 1;
+        wr.image(v, CG_SHADER_POOL_SAMPLERS, id, VK_DESCRIPTOR_TYPE_SAMPLER, VK_NULL_HANDLE, vk_sampler(v, s ? &s->s : &ds));
+    }
+    bt.dirty_samp.clear();
+    for (uint32_t id : bt.dirty_tex) {
+        if (id < bt.tex.size()) bt.tex[id].queued = 0;
+        pool_texture(v, cb, bt.texture(id), id, wr);
+    }
+    bt.dirty_tex.clear();
+    wr.flush(v);
+    // every registered texture's texels as its storage has them now (the CPU wrote its pages since): any stage may
+    // read any of them
+    for (Img *im : v->pool_img)
+        if (im && im->dirty) vk_img_prepare(v, cb, im);
+    static uint64_t told_overflow;
+    if (v->pool_overflow > told_overflow) {
+        told_overflow = v->pool_overflow;
+        vk_log(v, "core: descriptor pools: %llu textures registered past the %u the arrays hold (not sampled)",
+               (unsigned long long)v->pool_overflow, v->pool_n);
+    }
+}
+
+void vk_pool_free(Vk *v) {
+    for (auto &kv : v->texel_views)
+        if (kv.second) vkDestroyBufferView(v->dev, kv.second, nullptr);
+    v->texel_views.clear();
+    if (v->pool_dummy_texel) vkDestroyBufferView(v->dev, v->pool_dummy_texel, nullptr);
+    if (v->pool_dummy_storage_texel) vkDestroyBufferView(v->dev, v->pool_dummy_storage_texel, nullptr);
+    if (v->pool_dummy_buf) vkDestroyBuffer(v->dev, v->pool_dummy_buf, nullptr), vkFreeMemory(v->dev, v->pool_dummy_a.mem, nullptr);
+    v->pool_dummy_texel = v->pool_dummy_storage_texel = VK_NULL_HANDLE, v->pool_dummy_buf = VK_NULL_HANDLE;
+    if (v->pool_pool) vkDestroyDescriptorPool(v->dev, v->pool_pool, nullptr);
+    if (v->pool_layout) vkDestroyDescriptorSetLayout(v->dev, v->pool_layout, nullptr);
+    v->pool_pool = VK_NULL_HANDLE, v->pool_layout = VK_NULL_HANDLE, v->pool_set = VK_NULL_HANDLE;
+    v->pool_img.clear();
+    for (Img *&d : v->pool_dummy) d = nullptr;   // (the images themselves go with every other, vk_img_destroy_all)
+    v->pool_filled = 0;
+}
+
+}   // namespace cg

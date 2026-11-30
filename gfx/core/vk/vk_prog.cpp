@@ -23,14 +23,21 @@ static VkShaderStageFlagBits stage_bit(int s) {
     }
 }
 
-// OpDecorate %x DescriptorSet s -> 0, OpDecorate %x Binding b -> b + base
+// OpDecorate %x Binding b -> b + base for the variables of set 0 (the descriptor pools' set keeps its bindings)
 static std::vector<uint32_t> with_binding_base(const uint32_t *w, size_t n, uint32_t base) {
     std::vector<uint32_t> out(w, w + n);
+    std::vector<uint8_t> pooled(n > 3 ? out[3] : 0, 0);   // (by id: decorated with another set)
     for (size_t i = 5; i < n;) {
         uint32_t wc = out[i] >> 16, op = out[i] & 0xffff;
-        if (!wc) break;
-        if (op == 71 && wc == 4 && out[i + 2] == 34) out[i + 3] = 0;           // OpDecorate DescriptorSet
-        if (op == 71 && wc == 4 && out[i + 2] == 33) out[i + 3] += base;       // OpDecorate Binding
+        if (!wc || i + wc > n) break;
+        if (op == 71 && wc == 4 && out[i + 2] == 34 && out[i + 3] != 0 && out[i + 1] < pooled.size()) pooled[out[i + 1]] = 1;
+        i += wc;
+    }
+    for (size_t i = 5; i < n;) {
+        uint32_t wc = out[i] >> 16, op = out[i] & 0xffff;
+        if (!wc || i + wc > n) break;
+        if (op == 71 && wc == 4 && out[i + 2] == 33 && !(out[i + 1] < pooled.size() && pooled[out[i + 1]]))
+            out[i + 3] += base;   // OpDecorate Binding
         i += wc;
     }
     return out;
@@ -57,6 +64,7 @@ static std::string sobin_path(Vk *v, const std::vector<VkShaderCreateInfoEXT> &c
         lanes(h, w, sizeof w);
     }
     for (const VkPushConstantRange &r : push) lanes(h, &r, sizeof r);
+    lanes(h, &v->pool_n, sizeof v->pool_n);   // (the pools' set layout, CG_SHADER_POOL_SET, is sized by it)
     char name[40];
     snprintf(name, sizeof name, "/%016llx%016llx.bin", (unsigned long long)h[0], (unsigned long long)h[1]);
     return v->sobin_dir + name;
@@ -160,6 +168,13 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
         return 0;
     }
     sets.push_back(vp->set[0]);
+    sets.push_back(v->pool_layout);   // (CG_SHADER_POOL_SET: the descriptor pools, every program's)
+    for (int s = 0; s < CG_STAGES; s++)   // the constant banks given inline (CG_REC_CONST) it reads
+        if (bins[s] && bins[s]->refl)
+            for (uint32_t i = 0; i < bins[s]->refl->resource_count; i++) {
+                const CgShaderResource &r = bins[s]->refl->resources[i];
+                if (r.kind == CG_SHADER_RES_UNIFORM && (r.bank == 0 || r.bank == 2)) vp->inline_banks[s] |= 1u << r.bank;
+            }
     VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, (uint32_t)sets.size(),
                                      sets.data(), (uint32_t)push.size(), push.data()};
     if (vkCreatePipelineLayout(v->dev, &pl, nullptr, &vp->layout)) {
@@ -303,6 +318,28 @@ static void build_pull(Vk *v, Program *p, VkProg *vp, const StageBin *const bins
 // topology the draw stage with the pixel stage and the compute program (a compute pipeline)
 int vk_program_build(void *self, Program *p) {
     Vk *v = (Vk *)self;
+    if (p->st[CG_STAGE_CS].present) {   // a compute program: its stage as a module, made into a compute pipeline
+        VkProg *vp = new VkProg;
+        const StageBin *bins[CG_STAGES] = {};
+        int state[CG_STAGES];
+        for (int s = 0; s < CG_STAGES; s++) state[s] = s;
+        bins[CG_STAGE_CS] = &p->st[CG_STAGE_CS];
+        int ok = build_set(v, p, bins, state, vp, 1);
+        if (ok) {
+            VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
+                        vp->mod[CG_STAGE_CS], "main", nullptr};
+            ci.layout = vp->layout;
+            VkResult r = vkCreateComputePipelines(v->dev, v->pcache, 1, &ci, nullptr, &vp->cs_pipe);
+            if (r) snprintf(p->why, sizeof p->why, "vkCreateComputePipelines failed (%d)", (int)r), ok = 0;
+        }
+        if (!ok) {
+            release_set(v, vp);
+            return 0;
+        }
+        p->be = vp;
+        return 1;
+    }
     if (p->st[CG_STAGE_GS].present && !p->emulated && !v->has_geometry) {   // (no vertex stage stores either: vk_dev.cpp)
         snprintf(p->why, sizeof p->why, "a geometry stage: the device has none and cannot emulate them");
         return 0;

@@ -20,7 +20,7 @@ void cg_rec_end(CgRecWriter *w) { cg_rec_put(w, CG_REC_END, 0); }
 
 static const char *const names[CG_REC_OP_COUNT] = {
     "END", "TARGETS", "CLEAR_COLOR", "CLEAR_DS", "VIEWPORTS", "SCISSORS", "DEPTH_RANGES", "PROGRAM", "STATE", "VATTR",
-    "VSTREAM", "STENCIL", "POLY_OFFSET", "BLEND_COLOR", "FLAG", "PRIM_RESTART", "VBUF", "UBO", "SSBO", "TEX", "IMG",
+    "VSTREAM", "STENCIL", "POLY_OFFSET", "BLEND_COLOR", "FLAG", "PRIM_RESTART", "VBUF", "UBO", "SSBO", "CONST",
     "TEX_POOL", "SAMP_POOL", "DRAW", "DRAW_IDX", "DRAW_IDX_IND", "DISPATCH", "BARRIER", "UPDATE", "COPY_BUF",
     "FILL_BUF", "COPY_B2I", "COPY_I2B", "COPY_I2I", "CLEAR_IMAGE"};
 
@@ -46,8 +46,7 @@ static const size_t min_payload[CG_REC_OP_COUNT] = {
     sizeof(CgRecVbuf),          // CG_REC_VBUF
     sizeof(CgRecBuf),           // CG_REC_UBO
     sizeof(CgRecBuf),           // CG_REC_SSBO
-    sizeof(CgRecHandles),       // CG_REC_TEX
-    sizeof(CgRecHandles),       // CG_REC_IMG
+    sizeof(CgRecConst),         // CG_REC_CONST
     sizeof(CgRecPool),          // CG_REC_TEX_POOL
     sizeof(CgRecPool),          // CG_REC_SAMP_POOL
     sizeof(CgRecDraw),          // CG_REC_DRAW
@@ -74,6 +73,12 @@ int cg_rec_valid(const void *rec, size_t bytes) {
         if (h->op == CG_REC_UPDATE) {
             const CgRecUpdate *u = (const CgRecUpdate *)(h + 1);
             if (u->size > h->size - sizeof *h - sizeof *u) return 0;
+        }
+        if (h->op == CG_REC_CONST) {
+            const CgRecConst *k = (const CgRecConst *)(h + 1);
+            if (k->size > h->size - sizeof *h - sizeof *k || k->size > CG_CONST_MAX || k->stage < 0 ||
+                k->stage >= CG_STAGES || k->bank < 0 || k->bank >= 18)
+                return 0;
         }
         if (h->op == CG_REC_END) return 1;
         p += h->size;

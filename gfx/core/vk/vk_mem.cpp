@@ -16,7 +16,9 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, int cpu_visible) {
     VkBufferUsageFlags u = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                           VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+                           VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                           // (buffer textures and images in the pools: texel buffer views of the pool's bytes)
+                           VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
     p.buf = vk_buffer(v, size, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &p.a);
     if (!p.buf) {
         vk_log(v, "core: no device memory for a pool of %.1f MiB at %#llx", size / 1048576.0, (unsigned long long)addr);

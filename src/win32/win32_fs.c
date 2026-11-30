@@ -276,9 +276,25 @@ void plat_file_close(PlatFile *f) {
     if (f) CloseHandle((HANDLE)f);
 }
 
+static DWORD io_ev_fls = FLS_OUT_OF_INDEXES;
+static INIT_ONCE io_ev_once = INIT_ONCE_STATIC_INIT;
+static void WINAPI io_ev_free(void *p) { if (p) CloseHandle((HANDLE)p); }
+static BOOL CALLBACK io_ev_init(PINIT_ONCE o, PVOID p, PVOID *c) {
+    (void)o, (void)p, (void)c;
+    io_ev_fls = FlsAlloc(io_ev_free);
+    return TRUE;
+}
+static HANDLE thread_io_event(void) {
+    InitOnceExecuteOnce(&io_ev_once, io_ev_init, NULL, NULL);
+    if (io_ev_fls == FLS_OUT_OF_INDEXES) return NULL;
+    HANDLE ev = (HANDLE)FlsGetValue(io_ev_fls);
+    if (!ev && (ev = CreateEventW(NULL, TRUE, FALSE, NULL))) FlsSetValue(io_ev_fls, ev);
+    return ev;
+}
+
 int64_t plat_file_pread(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
-    static __thread HANDLE ev;
-    if (!ev && !(ev = CreateEventW(NULL, TRUE, FALSE, NULL))) return -1;
+    HANDLE ev = thread_io_event();
+    if (!ev) return -1;
     OVERLAPPED ov = {.Offset = (DWORD)off, .OffsetHigh = (DWORD)(off >> 32), .hEvent = ev};
     DWORD got = 0;
     if (ReadFile((HANDLE)f, buf, n, &got, &ov)) return got;
@@ -534,8 +550,8 @@ PlatFile *plat_fs_open(const char *path, int write, int *err) {
 PlatFile *plat_fs_create(const char *path, int *err) { return fs_open(path, GENERIC_WRITE, 0, CREATE_NEW, err); }
 
 int64_t plat_file_pwrite(PlatFile *f, const void *buf, uint32_t n, uint64_t off) {
-    static __thread HANDLE ev;
-    if (!ev && !(ev = CreateEventW(NULL, TRUE, FALSE, NULL))) return -1;
+    HANDLE ev = thread_io_event();
+    if (!ev) return -1;
     OVERLAPPED ov = {.Offset = (DWORD)off, .OffsetHigh = (DWORD)(off >> 32), .hEvent = ev};
     DWORD put = 0;
     if (WriteFile((HANDLE)f, buf, n, &put, &ov)) return put;

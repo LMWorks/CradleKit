@@ -340,15 +340,30 @@ uint64_t plat_now_ns(void) {
 // Without that timer kind, Sleep(1) granularity applies.
 #define PLAT_SPIN_NS 300000u
 
-static __thread HANDLE sleep_timer;
-static __thread int sleep_timer_tried;
+static DWORD sleep_timer_fls = FLS_OUT_OF_INDEXES;
+static INIT_ONCE sleep_timer_once = INIT_ONCE_STATIC_INIT;
+static void WINAPI sleep_timer_free(void *p) { if (p && p != INVALID_HANDLE_VALUE) CloseHandle((HANDLE)p); }
+static BOOL CALLBACK sleep_timer_init(PINIT_ONCE o, PVOID p, PVOID *c) {
+    (void)o, (void)p, (void)c;
+    sleep_timer_fls = FlsAlloc(sleep_timer_free);
+    return TRUE;
+}
+static HANDLE thread_sleep_timer(void) {
+    InitOnceExecuteOnce(&sleep_timer_once, sleep_timer_init, NULL, NULL);
+    if (sleep_timer_fls == FLS_OUT_OF_INDEXES) return NULL;
+    HANDLE h = (HANDLE)FlsGetValue(sleep_timer_fls);
+    if (!h) {
+        h = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        FlsSetValue(sleep_timer_fls, h ? h : INVALID_HANDLE_VALUE);
+    }
+    return h == INVALID_HANDLE_VALUE ? NULL : h;
+}
 
 void plat_wait_ns(uint64_t ns) {
-    if (!sleep_timer_tried) {
-        sleep_timer_tried = 1;
-        sleep_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    }
-    LARGE_INTEGER due = {.QuadPart = -(LONGLONG)(ns / 100)};   // relative, 100 ns units
+    HANDLE sleep_timer = thread_sleep_timer();
+    uint64_t ticks = ns / 100;
+    if (ticks > (uint64_t)INT64_MAX) ticks = (uint64_t)INT64_MAX;
+    LARGE_INTEGER due = {.QuadPart = -(LONGLONG)ticks};   // relative, 100 ns units
     if (!due.QuadPart) due.QuadPart = -1;
     if (sleep_timer && SetWaitableTimerEx(sleep_timer, &due, 0, NULL, NULL, NULL, 0))
         WaitForSingleObject(sleep_timer, INFINITE);

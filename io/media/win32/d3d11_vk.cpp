@@ -43,6 +43,8 @@ struct Slot {
     uint64_t value;        // the fence's last value: the slot may be written once it is reached
     uint64_t wait;         // the frame's wait_value while handed out
     VkImageLayout layout;  // what the consumer left the images in
+    UINT w, h;
+    DXGI_FORMAT fmt;
     int busy, used, made;
 };
 
@@ -176,6 +178,9 @@ bool make_slot(Bridge *b, Slot *s) {
     CloseHandle(fh);
     if (r != VK_SUCCESS) { cio::log("media/d3d11-vk: importing the fence failed (%d)", (int)r); return false; }
     s->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    s->w = b->w;
+    s->h = b->h;
+    s->fmt = b->fmt;
     s->made = 1;
     return true;
 }
@@ -328,6 +333,7 @@ int cio::media::bridge_take(Stream *s, CioMediaFrame *f) {
         if (!b->slot[i].busy) k = i;
     if (k < 0) return 0;   // the caller holds every slot: the frame stays D3D11
     Slot *sl = &b->slot[k];
+    if (sl->made && (sl->w != b->w || sl->h != b->h || sl->fmt != b->fmt)) free_slot(b, sl);
     if (!sl->made && !make_slot(b, sl)) {
         free_slot(b, sl);
         b->failed = 1;

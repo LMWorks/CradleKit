@@ -88,7 +88,7 @@ static void apply(const uint8_t *p, size_t bytes, const Done *later) {
             else __atomic_store_n(e->val, e->value, __ATOMIC_RELEASE);
             break;
         }
-        case OP_REPORT_COUNTER: host.report(((const p_report_counter *)a)->addr); break;
+        case OP_REPORT_COUNTER: host.report(((const p_report_counter *)a)->type, ((const p_report_counter *)a)->addr); break;
         case OP_UPDATE_UB: case OP_COPY_B2B: case OP_CLEAR_BUF: {
             uint64_t da, dn, from, lo, hi;
             dst_of(h, &da, &dn);

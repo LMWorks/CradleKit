@@ -15,7 +15,7 @@
 static uint8_t guest[256], shadow[256], gpu[256];   // shadow: the guest bytes at the last upload
 
 static void *addr_of(uint64_t a, uint64_t n) { return a + n <= sizeof guest ? guest + a : NULL; }
-static void no_report(uint64_t a) { (void)a; }
+static void no_report(uint64_t t, uint64_t a) { (void)t, (void)a; }
 static void upload(void) {   // a batch's start: the bytes the CPU changed go up (gfx/core: the written pages)
     for (size_t i = 0; i < sizeof guest; i++)
         if (guest[i] != shadow[i]) gpu[i] = guest[i], shadow[i] = guest[i];

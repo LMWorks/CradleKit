@@ -272,10 +272,13 @@ static void fx_add(uint32_t op, const void *payload, size_t n, const void *extra
     fx_record(op, payload, n, extra, extra_n);
 }
 
-static void report(uint64_t addr) {   // as the null back end: timestamps in guest ticks, every other counter 0
+// Timestamps in guest ticks; samples passed as a number no occlusion test fails (the GPU's own count is not read back:
+// Unreal culls whatever its occlusion queries report 0 samples for, which left Orbitals' scenes without their base
+// pass); every other counter 0
+static void report(uint64_t type, uint64_t addr) {
     NVNcounterData *d = cpu_addr(addr, sizeof *d);
     if (!d) return;
-    uint64_t rec[2] = {0, rt_report_time(rt_ns_to_ticks(kern_now_ns()))};
+    uint64_t rec[2] = {type == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 1u << 20 : 0, rt_report_time(rt_ns_to_ticks(kern_now_ns()))};
     memcpy(d, rec, sizeof rec);
 }
 
@@ -953,6 +956,8 @@ static void core_save(void) {
     cg_core_stats(core, NULL, &t);
     uint64_t un = 0;
     for (int i = 0; i < OP_COUNT_; i++) un += unsupported[i];
+    for (int i = 0; i < OP_COUNT_; i++)   // (which records, by op)
+        if (unsupported[i]) rt_log("core: %llu records of op %d not supported yet", (unsigned long long)unsupported[i], i);
     FxStats fs = fx_stats();
     rt_log("core: %llu frames, %llu passes, %llu draws (%llu skipped), %llu uploads (%.1f MiB), %llu records not "
            "supported yet; side effects %s: %llu batches waited for, %llu effects, %llu applied by a waiter, %llu bytes left to a later batch", (unsigned long long)t.frames, (unsigned long long)t.passes, (unsigned long long)t.draws,

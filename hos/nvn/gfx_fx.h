@@ -8,7 +8,7 @@
 
 typedef struct FxHost {
     void *(*cpu_addr)(uint64_t addr, uint64_t size);   // guest bytes the CPU sees, NULL: none
-    void (*report)(uint64_t addr);                     // a counter report's write
+    void (*report)(uint64_t type, uint64_t addr);      // a counter report's write (NVNcounterType)
 } FxHost;
 
 typedef struct FxStats {

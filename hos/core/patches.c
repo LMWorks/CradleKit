@@ -105,10 +105,16 @@ static int guard_fail(const char *kind, uint64_t v, uint64_t w) {
 #define GUARD_PAGES 16
 #define GUARD_COUNT_BATCH 1024
 static _Thread_local uint64_t g_good[GUARD_PAGES];
+static _Thread_local uint64_t g_good_gen;
 static _Thread_local unsigned g_good_next, g_checks;
 static volatile int64_t g_check_total, g_miss_total;
 static int guard_readable(uint64_t p, uint64_t n) {
     if (++g_checks == GUARD_COUNT_BATCH) __atomic_add_fetch(&g_check_total, GUARD_COUNT_BATCH, __ATOMIC_RELAXED), g_checks = 0;
+    uint64_t gen = mem_map_generation();
+    if (gen != g_good_gen) {
+        memset(g_good, 0, sizeof g_good);
+        g_good_gen = gen;
+    }
     uint64_t first = p >> 12, last = (p + n - 1) >> 12;
     for (uint64_t pg = first; pg <= last; pg++) {
         int hit = 0;

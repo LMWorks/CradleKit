@@ -173,8 +173,11 @@ static void worker(void *arg) {
         }
         if (ps->quit) break;
         uint64_t key = ps->queue[ps->qhead++];
-        Entry *e = ps->map[key];
+        auto it = ps->map.find(key);
+        if (it == ps->map.end()) continue;
+        Entry *e = it->second;
         if (e->state != P_QUEUED) continue;   // (built by a sync draw meanwhile)
+        e->state = 0;                         // claimed: sync draw waits instead of building concurrently
         plat_mutex_unlock(&ps->m);
         build(ps, key, e, 0);
         plat_mutex_lock(&ps->m);
@@ -265,14 +268,14 @@ void *pipelines_get(Pipelines *ps, const PipeDesc &d, int sync) {
     if (state == P_READY) ps->st.hits++;
     plat_mutex_unlock(&ps->m);
     if (state == P_READY) return x->pipe;
-    if (state == P_QUEUED && sync) {   // built here (a sync core: replays, shots), unless the thread has it in hand
+    if ((state == P_QUEUED || state == 0) && sync) {   // built here (a sync core: replays, shots), or wait if worker holds it
         plat_mutex_lock(&ps->m);
         int mine = x->state == P_QUEUED;
         if (mine) x->state = 0;      // taken: the worker skips it
         plat_mutex_unlock(&ps->m);
         if (mine) build(ps, key, x, 1);
         while (__atomic_load_n(&x->state, __ATOMIC_ACQUIRE) == 0) plat_sleep_ns(100000);
-        if (x->state == P_READY) return x->pipe;
+        if (__atomic_load_n(&x->state, __ATOMIC_ACQUIRE) == P_READY) return x->pipe;
     }
     plat_mutex_lock(&ps->m);
     ps->st.waits++;

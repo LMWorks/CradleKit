@@ -387,7 +387,7 @@ struct Builder {
         auto add = [&](uint64_t a, uint64_t sz, uint8_t kind = RD_OTHER, int x = 0, int y = 0) {
             if (sz && *n < max) out[(*n)++] = Read{CgRange{a, sz}, kind, (uint8_t)x, (uint8_t)y};
         };
-        uint32_t inputs = ps && ps->ready ? ps->st[CG_STAGE_VS].inputs : 0xffff;
+        uint32_t inputs = ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE) ? ps->st[CG_STAGE_VS].inputs : 0xffff;
         uint32_t streams = 0;
         for (int i = 0; i < CG_MAX_VERTEX; i++)
             if ((inputs >> i & 1) && vattr[i].format && vattr[i].stream < CG_MAX_VERTEX) streams |= 1u << vattr[i].stream;
@@ -445,8 +445,9 @@ struct Builder {
         }
         for (int st = 0; st < CG_STAGES; st++) {
             if (st == CG_STAGE_CS) continue;
-            const StageSummary *ss = ps && ps->ready ? &ps->st[st] : nullptr;
-            if (ps && ps->ready && !ss->present) continue;
+            int ps_ready = ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE);
+            const StageSummary *ss = ps_ready ? &ps->st[st] : nullptr;
+            if (ps_ready && !ss->present) continue;
             uint32_t um = ss ? ss->ubo_mask : 0x3ffff, tm = ss ? ss->tex_mask : 0xffffffffu;
             for (int u = 0; u < CG_MAX_UBO; u++)
                 if (um >> u & 1) add(ubo[st][u].addr, ubo[st][u].size, RD_UBO, st, u);

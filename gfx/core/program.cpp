@@ -92,12 +92,13 @@ static void build_one(Programs *ps, Program *p) {
     for (int s = 0; s < CG_STAGES; s++)
         if (p->st[s].present && raster_rank[s] > last_rank) last_rank = raster_rank[s];
     p->emulated = (uint8_t)(ps->emulate_geometry && p->st[CG_STAGE_GS].present);
+    p->sum.emulated = p->emulated;
     for (int s = 0; s < CG_STAGES; s++) {
         StageBin &b = p->st[s];
         if (!b.present) continue;
         CgShaderStageInfo info;
         memset(&info, 0, sizeof info);
-        info.depth_minus_one_to_one = (uint8_t)!ps->depth_zero;
+        info.depth_minus_one_to_one = (uint8_t)!__atomic_load_n(&ps->depth_zero, __ATOMIC_RELAXED);
         if (raster_rank[s] >= 0 && raster_rank[s] < last_rank) info.point_size = -1.0f;   // a later stage rasterises
         if (s == CG_STAGE_GS) {   // per input topology (the draw's primitive names it): native or emulated
             int any = 0;
@@ -120,14 +121,14 @@ static void build_one(Programs *ps, Program *p) {
             }
             if (!any) {
                 snprintf(p->why, sizeof p->why, "geometry stage: %s", why);
-                p->state = PROG_FAILED;
+                __atomic_store_n(&p->state, PROG_FAILED, __ATOMIC_RELEASE);
                 return;
             }
             continue;
         }
         if (p->emulated && s == CG_STAGE_VS) info.geometry_emulation = 1;   // stores its outputs for the compute program
         if (!translate(b, b, info, p->why, sizeof p->why, s)) {
-            p->state = PROG_FAILED;
+            __atomic_store_n(&p->state, PROG_FAILED, __ATOMIC_RELEASE);
             return;
         }
         memcpy(keys + s * CG_SHADER_KEY_SIZE, b.key, CG_SHADER_KEY_SIZE);
@@ -137,17 +138,17 @@ static void build_one(Programs *ps, Program *p) {
     fnv32(p->pair_key, keys, sizeof keys, 0x5049504543474b31ull);   // "PIPECGK1": shaders only
     if (ps->build && !ps->build(ps->be_self, p)) {
         if (!p->why[0]) snprintf(p->why, sizeof p->why, "the back end could not build it");
-        p->state = PROG_FAILED;
+        __atomic_store_n(&p->state, PROG_FAILED, __ATOMIC_RELEASE);
         return;
     }
-    p->sum.ready = 1;
+    __atomic_store_n(&p->sum.ready, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&p->state, PROG_READY, __ATOMIC_RELEASE);
 }
 
 static void finish_one(Programs *ps, Program *p) {
     build_one(ps, p);
-    if (p->state == PROG_FAILED) {
-        p->sum.failed = 1;
+    if (__atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROG_FAILED) {
+        __atomic_store_n(&p->sum.failed, 1, __ATOMIC_RELEASE);
         __atomic_fetch_add(&ps->failed, 1, __ATOMIC_RELAXED);
         logf(ps, "core: program %u failed: %s", p->id, p->why);
     } else {
@@ -260,7 +261,12 @@ const ProgramSummary *const *programs_summaries(Programs *ps, size_t *n) {
     return ps->sums.data();
 }
 
-Program *programs_get(Programs *ps, uint32_t id) { return id < ps->list.size() ? ps->list[id] : nullptr; }
+Program *programs_get(Programs *ps, uint32_t id) {
+    plat_mutex_lock(&ps->m);
+    Program *p = id < ps->list.size() ? ps->list[id] : nullptr;
+    plat_mutex_unlock(&ps->m);
+    return p;
+}
 
 int programs_ready(Programs *ps, uint32_t id, int sync) {
     Program *p = programs_get(ps, id);
@@ -271,20 +277,20 @@ int programs_ready(Programs *ps, uint32_t id, int sync) {
     // wait for the worker if it is building this one, else build it here
     for (;;) {
         plat_mutex_lock(&ps->m);
-        st = p->state;
+        st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
         int mine = st == PROG_PENDING;
-        if (mine) p->state = -1;
+        if (mine) __atomic_store_n(&p->state, -1, __ATOMIC_RELAXED);
         plat_mutex_unlock(&ps->m);
         if (mine) {
             finish_one(ps, p);
-            return p->state == PROG_READY;
+            return __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROG_READY;
         }
         if (st == PROG_READY || st == PROG_FAILED) return st == PROG_READY;
         plat_sleep_ms(1);
     }
 }
 
-void programs_depth_mode(Programs *ps, int zero) { ps->depth_zero = zero; }
+void programs_depth_mode(Programs *ps, int zero) { __atomic_store_n(&ps->depth_zero, zero, __ATOMIC_RELAXED); }
 
 void programs_counts(Programs *ps, uint64_t *ready, uint64_t *pending, uint64_t *failed) {
     *ready = __atomic_load_n(&ps->ready, __ATOMIC_RELAXED);

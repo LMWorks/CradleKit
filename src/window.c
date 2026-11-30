@@ -350,15 +350,44 @@ static int decommit_locked(uint64_t i0, uint64_t i1, int st) {
             h = e;
             continue;
         }
-        // Kept: zero our guest pages of it in place
+        // Kept: zero our guest pages of it in place. Flush OSWATCH for live neighbors before zeroing, then clear
+        // OSWATCH after zeroing so the zeroing write itself is not reported as dirty after recommit (preserving any
+        // concurrent write on live neighbors).
+        int any_os = 0;
+        uint64_t g0 = h * W.gph, g1 = g0 + W.gph;
+        if (W.os.sources & CK_SRC_OSWATCH) {
+            for (uint64_t g = g0; g < g1; g++)
+                if (src_of(W.ps[g]) == SRC_OSWATCH) { any_os = 1; break; }
+            if (any_os) {
+                uint8_t tmp[64];
+                if (W.gph <= sizeof tmp) {
+                    memset(tmp, 0, (size_t)W.gph);
+                    (void)ck_os_watch_collect(haddr(h), W.hpg, tmp);
+                    for (uint64_t g = g0; g < g1; g++)
+                        if (tmp[g - g0] && st_of(W.ps[g]) == PLAT_WIN_COMMITTED && src_of(W.ps[g]) == SRC_OSWATCH)
+                            __atomic_store_n(&W.dirty[g], (uint8_t)1, __ATOMIC_RELAXED);
+                }
+            }
+        }
         if (f & H_ARMED) {
             mark_protect_w(h);
             hs_set(h, 0, H_ARMED);
         }
         if (!ck_os_protect(haddr(h), W.hpg, CK_R | CK_W)) ok = 0;
         else {
-            uint64_t a = h * W.gph < i0 ? i0 : h * W.gph, e = (h + 1) * W.gph > i1 ? i1 : (h + 1) * W.gph;
+            uint64_t a = g0 < i0 ? i0 : g0, e = g1 > i1 ? i1 : g1;
             memset((void *)(uintptr_t)(W.base + a * PG), 0, (size_t)((e - a) * PG));
+            if (any_os) {
+                uint8_t tmp[64];
+                if (W.gph <= sizeof tmp) {
+                    memset(tmp, 0, (size_t)W.gph);
+                    (void)ck_os_watch_collect(haddr(h), W.hpg, tmp);
+                    for (uint64_t g = g0; g < g1; g++)
+                        if ((g < a || g >= e) && tmp[g - g0] && st_of(W.ps[g]) == PLAT_WIN_COMMITTED &&
+                            src_of(W.ps[g]) == SRC_OSWATCH)
+                            __atomic_store_n(&W.dirty[g], (uint8_t)1, __ATOMIC_RELAXED);
+                }
+            }
         }
         h++;
     }
@@ -473,6 +502,20 @@ void plat_win_mark_range(uint64_t addr, uint64_t n) {
     for (uint64_t i = i0; i < i1; i++) __atomic_store_n(&W.dirty[i], (uint8_t)1, __ATOMIC_RELEASE);
 }
 
+// The OS's record of writes to the committed, OS-watched pages of [i0, i1) into the dirty table (with the lock held).
+static void collect_os(uint64_t i0, uint64_t i1) {
+    uint64_t os_lo = UINT64_MAX;
+    for (uint64_t i = i0; i < i1; i++) {
+        int in = st_of(W.ps[i]) == PLAT_WIN_COMMITTED && src_of(W.ps[i]) == SRC_OSWATCH;
+        if (in && os_lo == UINT64_MAX) os_lo = i;
+        if (!in && os_lo != UINT64_MAX) {
+            ck_os_watch_collect(W.base + os_lo * PG, (i - os_lo) * PG, W.dirty + os_lo);
+            os_lo = UINT64_MAX;
+        }
+    }
+    if (os_lo != UINT64_MAX) ck_os_watch_collect(W.base + os_lo * PG, (i1 - os_lo) * PG, W.dirty + os_lo);
+}
+
 int plat_win_watch(uint64_t addr, uint64_t n, int source) {
     uint64_t i0, i1;
     if (!range(addr, n, &i0, &i1)) return -1;
@@ -480,21 +523,41 @@ int plat_win_watch(uint64_t addr, uint64_t n, int source) {
     if (dflt) source = W.default_source;
     if (!supported(source)) return -1;
     lock();
-    int had_os = 0;
-    for (uint64_t i = i0; i < i1 && !had_os; i++) had_os = src_of(W.ps[i]) == SRC_OSWATCH;
+    int had_os = 0, all_os = 1;
+    for (uint64_t i = i0; i < i1; i++) {
+        int is_os = src_of(W.ps[i]) == SRC_OSWATCH;
+        had_os |= is_os;
+        all_os &= is_os;
+    }
     uint64_t a = W.base + i0 * PG, len = (i1 - i0) * PG;
-    if (had_os && source != PLAT_WIN_SRC_OSWATCH) ck_os_watch(a, len, 0);
-    if (source == PLAT_WIN_SRC_OSWATCH && !had_os && !ck_os_watch(a, len, 1)) {
+    // Arming resets the OS's record over the whole range (ResetWriteWatch, a full write-protect): what the pages
+    // already watched have recorded is collected first.
+    if (source == PLAT_WIN_SRC_OSWATCH && had_os && !all_os) collect_os(i0, i1);
+    if (source == PLAT_WIN_SRC_OSWATCH && !all_os && !ck_os_watch(a, len, 1)) {
         if (!dflt || !supported(PLAT_WIN_SRC_PROTECT)) {
             unlock();
             return -1;
         }
         source = PLAT_WIN_SRC_PROTECT;   // the OS watch is not there (Linux before 6.7)
     }
+    if (had_os && source != PLAT_WIN_SRC_OSWATCH) collect_os(i0, i1);
     uint8_t bits = (uint8_t)((source - 1) << SRC_SHIFT);
     for (uint64_t i = i0; i < i1; i++)
         __atomic_store_n(&W.ps[i], (uint8_t)((W.ps[i] & ~(3u << SRC_SHIFT)) | bits), __ATOMIC_RELAXED);
     uint64_t h0 = h_of(i0), h1 = h_of(i1 - 1) + 1;
+    if (had_os && source != PLAT_WIN_SRC_OSWATCH) {
+        uint64_t u0 = UINT64_MAX;
+        for (uint64_t h = h0; h < h1; h++) {
+            int any = 0;
+            for (uint64_t g = h * W.gph, ge = g + W.gph; g < ge && !any; g++) any = src_of(W.ps[g]) == SRC_OSWATCH;
+            if (!any && u0 == UINT64_MAX) u0 = h;
+            if (any && u0 != UINT64_MAX) {
+                ck_os_watch(haddr(u0), (h - u0) << W.hshift, 0);
+                u0 = UINT64_MAX;
+            }
+        }
+        if (u0 != UINT64_MAX) ck_os_watch(haddr(u0), (h1 - u0) << W.hshift, 0);
+    }
     if (source == PLAT_WIN_SRC_PROTECT) {
         arm(h0, h1, 0);
     } else {   // armed host pages with nothing left to track: writable again

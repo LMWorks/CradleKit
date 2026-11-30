@@ -511,17 +511,22 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
     }
 }
 
+static PlatThread *done_thr;
+static int done_quit;
+
 static void done_main(void *arg) {
     CgCore *c = arg;
     plat_mutex_lock(&done_lock);
     for (;;) {
-        while (!fx_head_fence()) plat_cond_wait(&done_cond, &done_lock);
+        while (!done_quit && !fx_head_fence()) plat_cond_wait(&done_cond, &done_lock);
+        if (done_quit && !fx_head_fence()) break;
         uint64_t f = fx_head_fence();
         plat_mutex_unlock(&done_lock);
         cg_core_fence_wait(c, f, UINT64_MAX);
         plat_mutex_lock(&done_lock);
         fx_drain(cg_core_fence_done(c));
     }
+    plat_mutex_unlock(&done_lock);
 }
 
 static void *fx_cpu_addr(uint64_t addr, uint64_t size) { return cpu_addr(addr, size); }
@@ -537,7 +542,9 @@ static void fx_submitted_core(CgCore *c, uint64_t f) {
     if (fx_submitted(f)) {
         if (!done_thread) {
             plat_cond_init(&done_cond);
-            if (!plat_thread_spawn(done_main, c, "gfx-done", 256 << 10)) rt_fatal("gfx: no completion thread");
+            done_quit = 0;
+            done_thr = plat_thread_new_ex(done_main, c, "gfx-done", 256 << 10);
+            if (!done_thr) rt_fatal("gfx: no completion thread");
             done_thread = 1;
         }
         plat_cond_signal(&done_cond);
@@ -715,18 +722,18 @@ static int core_cap_resource_write(const void *key, uint32_t key_len, const void
     return 1;
 }
 
+static PlatMutex submit_mu = PLAT_MUTEX_INIT;
+
 static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_ticks) {
     (void)submitted_ticks;
+    plat_mutex_lock(&submit_mu);
     CgCore *c = core_get();
     for (;;) {
         w = (CgRecWriter){arena, arena_cap, 0, 0};
         fx_reset();
         CgRecFlag *o = PUT(CG_REC_FLAG, CgRecFlag);   // the device's window origin, for every batch
-static PlatMutex submit_mu = PLAT_MUTEX_INIT;
-
         if (o) o->flag = CG_FLAG_ORIGIN_UPPER_LEFT, o->value = nvn_origin_upper_left();
         for (int i = 0; i < n; i++) walk(c, handles[i], 0);
-    plat_mutex_lock(&submit_mu);
         cg_rec_end(&w);
         if (w.need <= arena_cap) break;
         free(arena);
@@ -739,6 +746,7 @@ static PlatMutex submit_mu = PLAT_MUTEX_INIT;
     uint64_t f = cg_core_submit(c, recs, bytes, 1);
     carry_walk(arena, w.used);
     fx_submitted_core(c, f);
+    plat_mutex_unlock(&submit_mu);
     return f;
 }
 
@@ -746,7 +754,6 @@ static PlatMutex submit_mu = PLAT_MUTEX_INIT;
 
 static int core_pool_init(pool_t *p) {
     if (p->mem && p->size) cg_core_pool_add(core_get(), (uint64_t)(uintptr_t)p->mem, p->size, !nvn_gpu_only((uint64_t)(uintptr_t)p->mem));
-    plat_mutex_unlock(&submit_mu);
     return 1;
 }
 static void core_pool_fini(pool_t *p) {
@@ -861,6 +868,14 @@ static void core_save(void) {
                (unsigned long long)t.gs_primitives, (unsigned long long)t.gs_skipped);
 }
 static void core_exit_release(void) {
+    plat_mutex_lock(&done_lock);
+    done_quit = 1;
+    PlatThread *th = done_thr;
+    done_thr = NULL;
+    done_thread = 0;
+    plat_cond_broadcast(&done_cond);
+    plat_mutex_unlock(&done_lock);
+    if (th) plat_thread_join(th);
     CgCore *c = __atomic_exchange_n(&core, NULL, __ATOMIC_ACQ_REL);
     if (c) cg_core_destroy(c);
 }

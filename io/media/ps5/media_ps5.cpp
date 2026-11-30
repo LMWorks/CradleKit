@@ -27,7 +27,7 @@
 using namespace cio::media;
 
 extern "C" {
-int sceSysmoduleLoadModule(uint32_t id);
+int sceSysmoduleLoadModule(uint16_t id);
 int sceKernelLoadStartModule(const char *path, size_t args, const void *argp, uint32_t flags, void *opt, int *res);
 int sceKernelDlsym(int handle, const char *name, void **address);
 int sceKernelAllocateMainDirectMemory(size_t len, size_t alignment, int type, off_t *start);
@@ -40,7 +40,7 @@ namespace {
 
 // ---- direct memory
 enum { kTypeC = 11, kTypeCShared = 12 };   // memory types: GPU (C), CPU and GPU (C shared)
-enum { kProtCpuRead = 0x01, kProtCpuRw = 0x02, kProtGpuRw = 0x30 };
+enum { kProtCpuRead = 0x01, kProtCpuRw = 0x02, kProtGpuRw = 0x30, kMapNoCoalesce = 0x400000 };
 const size_t kPage = 16384;
 
 struct Dmem {
@@ -58,7 +58,7 @@ static int dmem_alloc(Dmem *m, size_t size, size_t align, int type) {
     size = round_up(size, kPage);
     int r = sceKernelAllocateMainDirectMemory(size, align, type, &m->off);
     if (r) { cio::log("media/ps5: direct memory of %zu bytes (type %d): %#x", size, type, (unsigned)r); return r; }
-    r = sceKernelMapDirectMemory(&m->addr, size, kProtCpuRead | kProtCpuRw | kProtGpuRw, 0, m->off, align);
+    r = sceKernelMapDirectMemory(&m->addr, size, kProtCpuRead | kProtCpuRw | kProtGpuRw, kMapNoCoalesce, m->off, align);
     if (r) {
         cio::log("media/ps5: mapping direct memory: %#x", (unsigned)r);
         sceKernelReleaseDirectMemory(m->off, size);
@@ -77,7 +77,7 @@ static void dmem_free(Dmem *m) {
     memset(m, 0, sizeof *m);
 }
 
-static int module_open(uint32_t id, const char *path) {
+static int module_open(uint16_t id, const char *path) {
     int r = sceSysmoduleLoadModule(id);
     if (r) { cio::log("media/ps5: sceSysmoduleLoadModule(%#x): %#x", id, (unsigned)r); return -1; }
     int res = 0;
@@ -286,7 +286,6 @@ static int vid_open(Stream *s) {
         cfg.codec_type = kCodecHevc;
         cfg.profile = 1;                // Main
         cfg.max_level = big ? 153 : 123;   // 5.1, 4.1
-        cfg.max_dpb = 6;
         v->hevc = VdHevcExtra{sizeof(VdHevcExtra), 1 /* high tier */, 8, 8, 0, -1, 0, 1};
         cfg.extra = &v->hevc;
     } else {
@@ -508,7 +507,7 @@ static int aud_open(Stream *s) {
     a->rate = rate;
     a->channels = ch;
     a->param = AdAacParam{sizeof(AdAacParam), s->cfg.sample_format == CIO_SAMPLE_F32 ? 2 : 1, raw ? 2u : 1u,
-                          (uint32_t)(fi < 0 ? 3 : fi), (uint32_t)(ch > 0 ? ch : 2), ot == 5 || ot == 29 ? 1u : 0u, 1, 2};
+                          (uint32_t)(fi < 0 ? 3 : fi), (uint32_t)(ch > 0 ? ch : 8), ot == 5 || ot == 29 ? 1u : 0u, 1, 2};
     a->info.size = sizeof a->info;
     a->au.size = sizeof a->au;
     a->pcm.size = sizeof a->pcm;

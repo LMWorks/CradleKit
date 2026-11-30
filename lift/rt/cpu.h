@@ -210,8 +210,9 @@ uint64_t cpu_excl_ver[EXCL_SLOTS] __attribute__((aligned(64)));
         return v;                                                                          \
     }                                                                                      \
     static inline uint32_t stx##N(Cpu *c, uint64_t a, uint64_t v) {                        \
-        if (c->excl_addr != a) return 1;                                                   \
+        uint64_t ea = c->excl_addr;                                                        \
         c->excl_addr = ~0ull;                                                              \
+        if (ea != a) return 1;                                                             \
         return excl_store##N(a, c->excl_ver, c->excl_val, v);                              \
     }                                                                                      \
     static inline uint64_t lda##N(uint64_t a) {                                            \
@@ -251,8 +252,9 @@ static inline __uint128_t ldxp128(Cpu *c, uint64_t a) {
     return v;
 }
 static inline uint32_t stxp128(Cpu *c, uint64_t a, uint64_t lo, uint64_t hi) {
-    if (c->excl_addr != a) return 1;
+    uint64_t ea = c->excl_addr;
     c->excl_addr = ~0ull;
+    if (ea != a) return 1;
     return excl_store128(a, c->excl_ver, c->excl_val, c->excl_val_hi, lo, hi);
 }
 #else   // RT_EXCL_CAS (Orbitals): the monitor is a compare-and-swap of the remembered value alone, so another thread's
@@ -265,8 +267,9 @@ static inline uint32_t stxp128(Cpu *c, uint64_t a, uint64_t lo, uint64_t hi) {
         return v;                                                                          \
     }                                                                                      \
     static inline uint32_t stx##N(Cpu *c, uint64_t a, uint64_t v) {                        \
-        if (c->excl_addr != a) return 1;                                                   \
+        uint64_t ea = c->excl_addr;                                                        \
         c->excl_addr = ~0ull;                                                              \
+        if (ea != a) return 1;                                                             \
         T expected = (T)c->excl_val;                                                       \
         return !__atomic_compare_exchange_n((T *)RT_HOST(a), &expected, (T)v, 0,         \
                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);           \
@@ -289,8 +292,9 @@ static inline __uint128_t ldxp128(Cpu *c, uint64_t a) {
     return v;
 }
 static inline uint32_t stxp128(Cpu *c, uint64_t a, uint64_t lo, uint64_t hi) {
-    if (c->excl_addr != a) return 1;
+    uint64_t ea = c->excl_addr;
     c->excl_addr = ~0ull;
+    if (ea != a) return 1;
     __uint128_t expected = ((__uint128_t)c->excl_val_hi << 64) | c->excl_val;
     __uint128_t v = ((__uint128_t)hi << 64) | lo;
     return !__atomic_compare_exchange_n((__uint128_t *)RT_HOST(a), &expected, v, 0, __ATOMIC_SEQ_CST,

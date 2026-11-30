@@ -125,6 +125,12 @@ static void device_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
         return;
     }
     case 5: { int32_t v = cio_audio_output_channels(); IPC_OUT(rs, v); return; }   // GetActiveChannelCount
+    case 13: device_name_out(rq, rs, 0); return;   // GetActiveAudioOutputDeviceName (13.0.0+)
+    case 14: device_name_out(rq, rs, 1); return;   // ListAudioOutputDeviceName (13.0.0+) -> count
+    // Switch 2: SetAudioDeviceOutputVolumeAutoTuneEnabled(bool) / IsAudioDeviceOutputVolumeAutoTuneEnabled -> bool:
+    // the console's loudness tuning; the host has none (orbitals-cradle runtime/audio/audren_sf.c)
+    case 19: return;
+    case 20: { uint8_t v = 0; IPC_OUT(rs, v); return; }
     default: ipc_unimplemented(s, rq);
     }
 }
@@ -392,3 +398,224 @@ static void audout_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
 IPC_SERVICE("audren:u", audren_handler);
 IPC_SERVICE("aud:u", aud_user_handler);
 IPC_SERVICE("audout:u", audout_handler);
+
+// ---- nn::audio's output streams (Switch 2 SDKs): OpenOutputStream on a virtual output device, then Write / Start /
+// Stop / Purge / Close, with a free-frame count and an event as the stream drains. The SDK's own code reaches them
+// through the device manager service auddmg:u, which is not served: they are replaced by name on an output stream of
+// io/audio, as nxnative's dm/host/hle_audio.c (fe138ad, MIT, Copyright (c) 2026 seedds) does on its AudioOut; the
+// state numbers, the device properties and the statistics' size are its findings. Orbitals' Unreal (its Opus-decoded
+// voices and music) writes one.
+enum { OS_NONE = 0, OS_STOPPED = 1, OS_STARTED = 2 };
+enum { OS_FMT_PCM16 = 2, OS_FMT_FLOAT = 5 };   // nn::audio::SampleFormat
+enum { VDEV_NAME = 0x100 };                    // nn::audio::AudioDeviceName
+static const char VDEV_OUT[] = "AudioVirtualOutput";   // the host's one virtual output device
+#define OS_MIN_NS 10000000ll                   // the shortest stream the device asks for: one 10 ms period
+#define OS_MAX 16
+
+typedef struct {
+    uint64_t guest;            // the game's OutputStreamType
+    uint64_t event;            // its SystemEventType (0: the game polls)
+    int channels, format, cap, out_channels, state;
+    float gain;
+    CioAudioStream *stream;
+} OutStream;
+static OutStream *streams[OS_MAX];
+static PlatMutex streams_lock = PLAT_MUTEX_INIT;
+static PlatThread *streams_thread;
+
+static OutStream *os_find(uint64_t g) {   // holding streams_lock
+    for (int i = 0; i < OS_MAX; i++)
+        if (streams[i] && streams[i]->guest == g) return streams[i];
+    return NULL;
+}
+static int os_free(OutStream *o) {   // holding streams_lock
+    int n = o->cap - cio_audio_stream_queued(o->stream);
+    return n < 0 ? 0 : n;
+}
+
+// Signals each started stream's event every 5 ms while it has room: the console signals as blocks play.
+static void streams_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        plat_sleep_ms(5);
+        plat_mutex_lock(&streams_lock);
+        for (int i = 0; i < OS_MAX; i++) {
+            OutStream *o = streams[i];
+            if (o && o->event && o->state == OS_STARTED && os_free(o) > 0) kern_signal_system_event(o->event);
+        }
+        plat_mutex_unlock(&streams_lock);
+    }
+}
+
+// void GetDefaultVirtualOutputDevice(AudioDeviceName *)
+static void ov_default_vdev(Cpu *c) {
+    char *name = arg_p(c, 0);
+    if (!name) return;
+    memset(name, 0, VDEV_NAME);
+    memcpy(name, VDEV_OUT, sizeof VDEV_OUT);
+}
+// Result GetVirtualOutputDeviceProperties(VirtualDeviceProperties *, const AudioDeviceName &): 0x110 bytes, the
+// name at +0, the shortest stream in ns at +0x100 (OutputStreamImpl::Open refuses a capacity below it), 0 at +0x108
+static void ov_vdev_props(Cpu *c) {
+    uint8_t *p = arg_p(c, 0);
+    const char *name = arg_p(c, 1);
+    if (!p || !name || strncmp(name, VDEV_OUT, VDEV_NAME)) { ret_x(c, RT_RESULT(153, 1)); return; }
+    memset(p, 0, 0x110);
+    memcpy(p, name, sizeof VDEV_OUT);
+    int64_t min_ns = OS_MIN_NS;
+    memcpy(p + 0x100, &min_ns, 8);
+    ret_x(c, 0);
+}
+
+// Result OpenOutputStream(OutputStreamType *, SystemEvent *, void *buffer, size_t, const AudioDeviceName &,
+// const StreamFormat &, int frames, int threshold, BitFlagSet flags) and its forms without flags and without an event.
+// StreamFormat: {format, channels, rate}.
+static void os_open(Cpu *c, uint64_t g, uint64_t ev, const int32_t *fmt, int frames) {
+    audio_start();
+    int f = fmt ? fmt[0] : 0, ch = fmt ? fmt[1] : 0, rate = fmt ? fmt[2] : 0;
+    if ((f != OS_FMT_FLOAT && f != OS_FMT_PCM16) || (rate && rate != OUT_RATE) || ch <= 0 || ch > 6 || frames <= 0) {
+        rt_log("audio: OpenOutputStream format %d, %d channels, %d Hz, %d frames: not supported", f, ch, rate, frames);
+        ret_x(c, RT_RESULT(153, 2));
+        return;
+    }
+    OutStream *o = calloc(1, sizeof *o);
+    need(o != NULL, "output stream allocation");
+    o->guest = g, o->channels = ch, o->format = f, o->cap = frames, o->state = OS_STOPPED, o->gain = 1.0f;
+    o->out_channels = ch == 6 ? 6 : 2;
+    CioAudioStreamSpec spec = {OUT_RATE, o->out_channels, 240};
+    CioAudioStreamInfo info;
+    o->stream = cio_audio_stream_open(&spec, &info);
+    need(o->stream && info.channels == o->out_channels, "output stream (the device takes another channel count)");
+    if (ev) {
+        uint64_t sev = ev;   // nn::os::SystemEvent holds its SystemEventType first
+        kern_bind_system_event(c, sev, 1);
+        o->event = sev;
+    }
+    plat_mutex_lock(&streams_lock);
+    int slot = -1;
+    for (int i = 0; i < OS_MAX && slot < 0; i++)
+        if (!streams[i]) slot = i;
+    need(slot >= 0, "more output streams open than the host keeps");
+    streams[slot] = o;
+    if (!streams_thread) streams_thread = plat_thread_new(streams_main, NULL, "outstream");
+    plat_mutex_unlock(&streams_lock);
+    rt_log("audio: output stream %d ch, %s, %d frames on %s", ch, f == OS_FMT_FLOAT ? "float" : "pcm16", frames,
+           info.device_ok ? info.device : "no device");
+    ret_x(c, 0);
+}
+static void ov_os_open(Cpu *c) { os_open(c, arg_x(c, 0), arg_x(c, 1), arg_p(c, 5), (int)arg_x(c, 6)); }
+static void ov_os_open_noev(Cpu *c) { os_open(c, arg_x(c, 0), 0, arg_p(c, 4), (int)arg_x(c, 5)); }
+
+static void os_set_state(Cpu *c, int state) {
+    plat_mutex_lock(&streams_lock);
+    OutStream *o = os_find(arg_x(c, 0));
+    if (o) {
+        o->state = state;
+        cio_audio_stream_set_playing(o->stream, state == OS_STARTED);
+    }
+    plat_mutex_unlock(&streams_lock);
+}
+static void ov_os_start(Cpu *c) { os_set_state(c, OS_STARTED); ret_x(c, 0); }   // Result StartOutputStream(*)
+static void ov_os_stop(Cpu *c) { os_set_state(c, OS_STOPPED); }                // void StopOutputStream(*)
+// void PurgeOutputStream(*): drops the frames not played yet (stopping the device stream drops its queue)
+static void ov_os_purge(Cpu *c) {
+    plat_mutex_lock(&streams_lock);
+    OutStream *o = os_find(arg_x(c, 0));
+    if (o) {
+        cio_audio_stream_set_playing(o->stream, 0);
+        if (o->state == OS_STARTED) cio_audio_stream_set_playing(o->stream, 1);
+    }
+    plat_mutex_unlock(&streams_lock);
+}
+static void ov_os_close(Cpu *c) {   // void CloseOutputStream(*)
+    OutStream *o = NULL;
+    plat_mutex_lock(&streams_lock);
+    for (int i = 0; i < OS_MAX; i++)
+        if (streams[i] && streams[i]->guest == arg_x(c, 0)) o = streams[i], streams[i] = NULL;
+    plat_mutex_unlock(&streams_lock);
+    if (!o) return;
+    cio_audio_stream_close(o->stream);
+    free(o);
+}
+static void ov_os_state(Cpu *c) {   // int GetOutputStreamState(const *): 0 not open, 1 stopped, 2 started
+    plat_mutex_lock(&streams_lock);
+    OutStream *o = os_find(arg_x(c, 0));
+    int s = o ? o->state : OS_NONE;
+    plat_mutex_unlock(&streams_lock);
+    ret_x(c, (uint64_t)s);
+}
+static void ov_os_free_frames(Cpu *c) {   // int GetOutputStreamFreeFrameCount(const *)
+    plat_mutex_lock(&streams_lock);
+    OutStream *o = os_find(arg_x(c, 0));
+    int n = o ? os_free(o) : 0;
+    plat_mutex_unlock(&streams_lock);
+    ret_x(c, (uint64_t)n);
+}
+static void ov_os_filled_frames(Cpu *c) {   // int GetOutputStreamFilledFrameCount(const *)
+    plat_mutex_lock(&streams_lock);
+    OutStream *o = os_find(arg_x(c, 0));
+    int n = o ? cio_audio_stream_queued(o->stream) : 0;
+    plat_mutex_unlock(&streams_lock);
+    ret_x(c, (uint64_t)n);
+}
+// int WriteOutputStream(*, const void *data, int frames): the frames taken, at most the free count; converted to the
+// device stream's float frames with the gain (mono goes to both sides, 3-5 channels keep the first two)
+static void ov_os_write(Cpu *c) {
+    const void *data = arg_p(c, 1);
+    int frames = (int)arg_x(c, 2);
+    plat_mutex_lock(&streams_lock);
+    OutStream *o = os_find(arg_x(c, 0));
+    if (!o || !data || frames <= 0) {
+        plat_mutex_unlock(&streams_lock);
+        ret_x(c, 0);
+        return;
+    }
+    int room = os_free(o);
+    if (frames > room) frames = room;
+    float *f = malloc((size_t)(frames ? frames : 1) * (size_t)o->out_channels * sizeof *f);
+    need(f != NULL, "output stream block");
+    for (int i = 0; i < frames; i++)
+        for (int k = 0; k < o->out_channels; k++) {
+            int src = o->channels == 1 ? 0 : k < o->channels ? k : -1;
+            float v = 0;
+            if (src >= 0) {
+                size_t at = (size_t)i * (size_t)o->channels + (size_t)src;
+                v = o->format == OS_FMT_FLOAT ? ((const float *)data)[at] : ((const int16_t *)data)[at] / 32768.0f;
+            }
+            f[(size_t)i * (size_t)o->out_channels + (size_t)k] = v * o->gain;
+        }
+    if (frames) cio_audio_stream_write(o->stream, f, frames);
+    plat_mutex_unlock(&streams_lock);
+    free(f);
+    ret_x(c, (uint64_t)frames);
+}
+// void SetOutputStreamGain(*, float gain, TimeSpan fade): the gain at once (no fade)
+static void ov_os_gain(Cpu *c) {
+    plat_mutex_lock(&streams_lock);
+    OutStream *o = os_find(arg_x(c, 0));
+    if (o) o->gain = arg_s(c, 0);
+    plat_mutex_unlock(&streams_lock);
+}
+// Statistics GetOutputStreamStatistics(*, bool reset): 24 bytes returned through x8; a count above 0 at +0x10 reads as
+// a glitch to the game, so none are reported
+static void ov_os_stats(Cpu *c) {
+    void *out = (void *)(uintptr_t)c->x[8];
+    if (out) memset(out, 0, 24);
+}
+
+HOST_OVERRIDE("_ZN2nn5audio29GetDefaultVirtualOutputDeviceEPNS0_15AudioDeviceNameE", ov_default_vdev);
+HOST_OVERRIDE("_ZN2nn5audio6detail29GetDefaultVirtualOutputDeviceEPNS0_15AudioDeviceNameE", ov_default_vdev);
+HOST_OVERRIDE("_ZN2nn5audio32GetVirtualOutputDevicePropertiesEPNS0_23VirtualDevicePropertiesERKNS0_15AudioDeviceNameE", ov_vdev_props);
+HOST_OVERRIDE("_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeEPNS_2os11SystemEventEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEiiNS_4util10BitFlagSetILi32ENS0_16OutputStreamFlagEEE", ov_os_open);
+HOST_OVERRIDE("_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeEPNS_2os11SystemEventEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEii", ov_os_open);
+HOST_OVERRIDE("_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEiNS_4util10BitFlagSetILi32ENS0_16OutputStreamFlagEEE", ov_os_open_noev);
+HOST_OVERRIDE("_ZN2nn5audio17StartOutputStreamEPNS0_16OutputStreamTypeE", ov_os_start);
+HOST_OVERRIDE("_ZN2nn5audio16StopOutputStreamEPNS0_16OutputStreamTypeE", ov_os_stop);
+HOST_OVERRIDE("_ZN2nn5audio17PurgeOutputStreamEPNS0_16OutputStreamTypeE", ov_os_purge);
+HOST_OVERRIDE("_ZN2nn5audio17CloseOutputStreamEPNS0_16OutputStreamTypeE", ov_os_close);
+HOST_OVERRIDE("_ZN2nn5audio20GetOutputStreamStateEPKNS0_16OutputStreamTypeE", ov_os_state);
+HOST_OVERRIDE("_ZN2nn5audio29GetOutputStreamFreeFrameCountEPKNS0_16OutputStreamTypeE", ov_os_free_frames);
+HOST_OVERRIDE("_ZN2nn5audio31GetOutputStreamFilledFrameCountEPKNS0_16OutputStreamTypeE", ov_os_filled_frames);
+HOST_OVERRIDE("_ZN2nn5audio17WriteOutputStreamEPNS0_16OutputStreamTypeEPKvi", ov_os_write);
+HOST_OVERRIDE("_ZN2nn5audio19SetOutputStreamGainEPNS0_16OutputStreamTypeEfNS_8TimeSpanE", ov_os_gain);
+HOST_OVERRIDE("_ZN2nn5audio25GetOutputStreamStatisticsEPNS0_16OutputStreamTypeEb", ov_os_stats);

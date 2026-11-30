@@ -163,7 +163,12 @@ static void mf_close(Stream *s) {
     Mf *m = mf(s);
     if (!m) return;
     for (int i = 0; i < kHeld; i++) {
-        if (m->held[i].locked) { m->held[i].locked->Unlock(); m->held[i].locked->Release(); }
+        if (m->held[i].locked) {
+            IMF2DBuffer *b2 = nullptr;
+            if (SUCCEEDED(m->held[i].locked->QueryInterface(IID_IMF2DBuffer, (void **)&b2))) { b2->Unlock2D(); b2->Release(); }
+            else m->held[i].locked->Unlock();
+            m->held[i].locked->Release();
+        }
         if (m->held[i].sample) m->held[i].sample->Release();
     }
     if (m->mft) {
@@ -187,7 +192,11 @@ static int mf_open(Stream *s) {
         return CIO_MEDIA_ERR_NO_BACKEND;
     }
     Mf *m = (Mf *)calloc(1, sizeof(Mf));
-    if (!m) return CIO_MEDIA_ERR_NOMEM;
+    if (!m) {
+        for (UINT32 i = 0; i < n; i++) acts[i]->Release();
+        CoTaskMemFree(acts);
+        return CIO_MEDIA_ERR_NOMEM;
+    }
     s->impl = m;
     char name[128] = "?";
     for (UINT32 i = 0; i < n && !m->mft; i++) {
@@ -258,7 +267,11 @@ static int mf_send(Stream *s, const CioMediaPacket *p) {
         return CIO_MEDIA_ERR_NOMEM;
     }
     BYTE *d = nullptr;
-    b->Lock(&d, nullptr, nullptr);
+    if (FAILED(b->Lock(&d, nullptr, nullptr))) {
+        b->Release();
+        smp->Release();
+        return CIO_MEDIA_ERR_DECODE;
+    }
     memcpy(d, p->data, p->size);
     b->Unlock();
     b->SetCurrentLength((DWORD)p->size);

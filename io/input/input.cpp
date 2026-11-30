@@ -736,16 +736,21 @@ extern "C" int cio_input_start(const CioInputConfig *cfg) {
     return g_real;
 }
 
+static int g_cursor_opt;   // g_opt.mouse_sens > 0 && !g_opt.disabled, for cio_input_cursor_allowed
+
 extern "C" void cio_input_set_options(const CioInputOptions *o) {
-    cio::Lock l(&g_lock);
-    int layout_changed = strcmp(o->pad_layout, g_opt.pad_layout) != 0;
-    g_opt = *o;
-    g_opt.dead_zone = cio::clamp(g_opt.dead_zone, 0.0f, 0.5f);
-    g_opt.mouse_sens = cio::clamp(g_opt.mouse_sens, 0.0f, 10.0f);
-    g_opt.pad_layout[sizeof g_opt.pad_layout - 1] = 0;
-    if (layout_changed)
-        for (auto &p : g_players) p.layout = -1;
-    if (!g_opt.mouse_direct) g_mouse_direct_frame = ~0ull;
+    {
+        cio::Lock l(&g_lock);
+        int layout_changed = strcmp(o->pad_layout, g_opt.pad_layout) != 0;
+        g_opt = *o;
+        g_opt.dead_zone = cio::clamp(g_opt.dead_zone, 0.0f, 0.5f);
+        g_opt.mouse_sens = cio::clamp(g_opt.mouse_sens, 0.0f, 10.0f);
+        g_opt.pad_layout[sizeof g_opt.pad_layout - 1] = 0;
+        if (layout_changed)
+            for (auto &p : g_players) p.layout = -1;
+        if (!g_opt.mouse_direct) g_mouse_direct_frame = ~0ull;
+        __atomic_store_n(&g_cursor_opt, g_opt.mouse_sens > 0 && !g_opt.disabled, __ATOMIC_RELAXED);
+    }
     cursor_changed();
 }
 
@@ -918,7 +923,9 @@ extern "C" void cio_input_menu(int open) {
 }
 
 extern "C" int cio_input_cursor_allowed(void) {
-    return g_block != 1 && g_menu != 1 && g_opt.mouse_sens > 0 && !g_opt.disabled;
+    // (the window thread asks: a snapshot, not g_lock, which callers may hold while they wait on that thread)
+    if (g_block == 1 || g_menu == 1) return 0;
+    return __atomic_load_n(&g_cursor_opt, __ATOMIC_RELAXED);
 }
 
 extern "C" int cio_input_devices(CioDeviceInfo *out, int max) {

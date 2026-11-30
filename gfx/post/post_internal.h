@@ -93,6 +93,9 @@ enum { CG_PUSH_BYTES = 128 };   // every pipeline layout takes the guaranteed 12
 
 struct CgPostContext {
     CgPostDeviceDesc desc;
+    CgDeviceMemoryCallbacks memory_copy;
+    VkAllocationCallbacks host_alloc_copy;
+    CgLibraryLoader loader_copy;
     VkDevice device;
     CgVk vk;
     VkPhysicalDeviceProperties props;

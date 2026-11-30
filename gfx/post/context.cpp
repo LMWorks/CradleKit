@@ -233,6 +233,9 @@ CgResult cg_post_context_create(const CgPostDeviceDesc *desc, CgPostContext **ou
     CgPostContext *ctx = (CgPostContext *)calloc(1, sizeof *ctx);
     if (!ctx) return CG_ERR_HOST_MEMORY;
     ctx->desc = *desc;
+    if (desc->memory) ctx->memory_copy = *desc->memory, ctx->desc.memory = &ctx->memory_copy;
+    if (desc->host_allocator) ctx->host_alloc_copy = *desc->host_allocator, ctx->desc.host_allocator = &ctx->host_alloc_copy;
+    if (desc->loader) ctx->loader_copy = *desc->loader, ctx->desc.loader = &ctx->loader_copy;
     ctx->device = desc->device;
     PFN_vkGetInstanceProcAddr gipa = desc->get_instance_proc_addr;
     int missing = 0;

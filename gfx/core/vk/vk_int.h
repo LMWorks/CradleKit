@@ -114,6 +114,7 @@ struct VkProg {
     Alloc c1a;
     uint64_t c1_off[CG_STAGES];
     uint32_t push_bytes = 0;
+    VkShaderStageFlags push_stages = 0;
     const StageBin *bin[CG_STAGES] = {};   // the translation in each slot
     int state_of[CG_STAGES];               // whose bound state a slot reads (the emulation's slots: the geometry stage's)
     // A program with a geometry stage: per input topology t (CG_SHADER_POINTS...) the set drawn, topo[t] (the program's

@@ -528,11 +528,10 @@ void push_set(Enc &e, const Program *p, const VkProg *vp, VkPipelineBindPoint at
     for (int st = 0; st < CG_STAGES; st++)
         if (vp->set_of[st] >= 0) push_stage(e, p, vp, st, wr);
     if (wr.n) vkCmdPushDescriptorSetKHR(e.cb, at, vp->layout, 0, wr.n, wr.w);
-    static const uint8_t zeros[256] = {};
-    for (int st = 0; st < CG_STAGES; st++)
-        if (vp->set_of[st] >= 0 && vp->bin[st]->refl->push_constant_bytes)
-            vkCmdPushConstants(e.cb, vp->layout, vp->bits[st], 0,
-                               vp->bin[st]->refl->push_constant_bytes < 256 ? vp->bin[st]->refl->push_constant_bytes : 256, zeros);
+    if (vp->push_bytes && vp->push_stages) {
+        static const uint8_t zeros[256] = {};
+        vkCmdPushConstants(e.cb, vp->layout, vp->push_stages, 0, vp->push_bytes < 256 ? vp->push_bytes : 256, zeros);
+    }
 }
 
 // The draw command itself (its index buffer bound); 0: not made (counted as skipped)
@@ -766,11 +765,9 @@ void draw(Enc &e, const CgRecHdr *h) {
                        wr.w[i].pImageInfo ? (void *)wr.w[i].pImageInfo->sampler : nullptr);
         if (wr.n) vkCmdPushDescriptorSetKHR(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vp->layout, 0, wr.n, wr.w);
     }
-    if (vp->push_bytes) {
+    if (vp->push_bytes && vp->push_stages) {
         static const uint8_t zeros[256] = {};
-        for (int st = 0; st < CG_STAGES; st++)
-            if (vp->set_of[st] >= 0 && vp->bin[st]->refl->push_constant_bytes)
-                vkCmdPushConstants(e.cb, vp->layout, vp->bits[st], 0, vp->bin[st]->refl->push_constant_bytes < 256 ? vp->bin[st]->refl->push_constant_bytes : 256, zeros);
+        vkCmdPushConstants(e.cb, vp->layout, vp->push_stages, 0, vp->push_bytes < 256 ? vp->push_bytes : 256, zeros);
     }
     if (e.b->trace) {
         State &s = e.s;

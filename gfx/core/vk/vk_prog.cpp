@@ -75,8 +75,12 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
         if (b.refl->bindings > top) top = b.refl->bindings;
         base += top;
         vp->set_of[s] = 0;
-        if (b.refl->push_constant_bytes)
-            push.push_back({(VkShaderStageFlags)stage_bit(s), 0, b.refl->push_constant_bytes}), vp->push_bytes = b.refl->push_constant_bytes;
+        if (b.refl->push_constant_bytes) {
+            if (b.refl->push_constant_bytes > vp->push_bytes) vp->push_bytes = b.refl->push_constant_bytes;
+            vp->push_stages |= (VkShaderStageFlags)stage_bit(s);
+            if (push.empty()) push.push_back({vp->push_stages, 0, vp->push_bytes});
+            else push[0].stageFlags = vp->push_stages, push[0].size = vp->push_bytes;
+        }
     }
     VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
                                           VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, (uint32_t)bl.size(), bl.data()};
@@ -87,7 +91,10 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
     sets.push_back(vp->set[0]);
     VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, (uint32_t)sets.size(),
                                      sets.data(), (uint32_t)push.size(), push.data()};
-    vkCreatePipelineLayout(v->dev, &pl, nullptr, &vp->layout);
+    if (vkCreatePipelineLayout(v->dev, &pl, nullptr, &vp->layout)) {
+        snprintf(p->why, sizeof p->why, "vkCreatePipelineLayout failed");
+        return 0;
+    }
     // the shader objects, linked when there is more than one graphics stage
     std::vector<std::vector<uint32_t>> code;
     std::vector<VkShaderCreateInfoEXT> ci;

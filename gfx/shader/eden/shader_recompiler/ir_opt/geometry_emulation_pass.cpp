@@ -231,19 +231,24 @@ void Compute(IR::Program& program) {
                 }
                 Emitter e{*block, it};
                 IR::IREmitter& ir{e.ir};
+                const IR::U32 p_count{e.Load(b3, ir.Imm32(16u))};
                 const IR::U32 n{ir.LoadLocal(ir.Imm32(n_at))}, t{ir.LoadLocal(ir.Imm32(t_at))};
-                IR::U1 ok{ir.ILessThan(t, ir.Imm32(primitives), false)};
+                const IR::U1 is_s0{stream.IsImmediate() ? ir.Imm1(true) : ir.IEqual(IR::U32{stream}, ir.Imm32(0u))};
+                IR::U1 ok{ir.LogicalAnd(ir.ILessThan(e.Primitive(), p_count, false),
+                                        ir.ILessThan(t, ir.Imm32(primitives), false))};
                 if (per > 1) {
                     ok = ir.LogicalAnd(ok, ir.IGreaterThanEqual(n, ir.Imm32(per - 1), false));
                 }
                 if (!stream.IsImmediate()) {
-                    ok = ir.LogicalAnd(ok, ir.IEqual(IR::U32{stream}, ir.Imm32(0u)));
+                    ok = ir.LogicalAnd(ok, is_s0);
                 }
                 // (a vertex that completes no primitive, or one past the most, goes to the spare primitive after
-                // every region, which the draw leaves out)
+                // every workgroup's regions, which the draw leaves out)
                 const IR::U32 region{ir.IMul(ir.IAdd(ir.IMul(e.Primitive(), ir.Imm32(invocations)), ir.WorkgroupIdY()),
                                              ir.Imm32(layout.region_vertices))};
-                const IR::U32 spare{ir.IMul(e.Load(b3, ir.Imm32(16u)), ir.Imm32(invocations * layout.region_vertices))};
+                const IR::U32 padded{ir.BitwiseAnd(ir.IAdd(p_count, ir.Imm32(GS_EMULATION_WORKGROUP - 1)),
+                                                   ir.Imm32(~(GS_EMULATION_WORKGROUP - 1)))};
+                const IR::U32 spare{ir.IMul(padded, ir.Imm32(invocations * layout.region_vertices))};
                 const IR::U32 first_vertex{ir.Select(ok, ir.IAdd(region, ir.IMul(t, ir.Imm32(per))), spare)};
                 // (triangle i of a strip, i = n - 2, as Vulkan orders it: v_i, v_i+1, v_i+2, the last two swapped
                 // when i is odd, so the provoking vertex is v_i and the winding the strip's)
@@ -255,12 +260,12 @@ void Compute(IR::Program& program) {
                         const IR::U32 p1{ir.LoadLocal(ir.Imm32(prev1 + k))};
                         const IR::U32 p2{ir.LoadLocal(ir.Imm32(prev2 + k))};
                         order = {p2, IR::U32{ir.Select(odd, c, p1)}, IR::U32{ir.Select(odd, p1, c)}};
-                        ir.WriteLocal(ir.Imm32(prev2 + k), p1);
-                        ir.WriteLocal(ir.Imm32(prev1 + k), c);
+                        ir.WriteLocal(ir.Imm32(prev2 + k), IR::U32{ir.Select(is_s0, p1, p2)});
+                        ir.WriteLocal(ir.Imm32(prev1 + k), IR::U32{ir.Select(is_s0, c, p1)});
                     } else if (per == 2) {
                         const IR::U32 p1{ir.LoadLocal(ir.Imm32(prev1 + k))};
                         order = {p1, c};
-                        ir.WriteLocal(ir.Imm32(prev1 + k), c);
+                        ir.WriteLocal(ir.Imm32(prev1 + k), IR::U32{ir.Select(is_s0, c, p1)});
                     } else {
                         order = {c};
                     }
@@ -269,7 +274,7 @@ void Compute(IR::Program& program) {
                         e.Store(b2, ir.IAdd(at, ir.Imm32(static_cast<u32>(attr) * 4)), order[v]);
                     }
                 }
-                ir.WriteLocal(ir.Imm32(n_at), ir.IAdd(n, ir.Imm32(1u)));
+                ir.WriteLocal(ir.Imm32(n_at), IR::U32{ir.Select(is_s0, ir.IAdd(n, ir.Imm32(1u)), n)});
                 ir.WriteLocal(ir.Imm32(t_at), IR::U32{ir.Select(ok, ir.IAdd(t, ir.Imm32(1u)), t)});
                 inst.Invalidate();
                 it = block->Instructions().erase(it);

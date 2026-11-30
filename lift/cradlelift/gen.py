@@ -751,9 +751,12 @@ class Emitter:
                                       FF_SCALAR.sub(lambda m: f'ff_{m.group(1) or "fp_fma_s"}(c, ' + (
                                           f'{m.group(2)},' if m.group(2) else ''), c)) for c in exact)
         xs = sorted({r for c in exact for r in regs.refs(c)})
-        # vector registers a region's FP/SIMD words name (Rd, Rn, Rm, Ra): the ones it can write among them
-        vs = sorted({(self.mod.word(entry + 4 * i) >> s) & 31 for i in range(i0, i1 + 1) for s in (0, 5, 10, 16)
-                     if (self.mod.word(entry + 4 * i) >> 25) & 7 == 7 or (self.mod.word(entry + 4 * i) >> 26) & 1})
+        # vector registers a region's FP/SIMD words name (Rd, Rn, Rm, Ra) plus any c->v[N] / V*(N) in lifted C
+        # (catches implicit registers of multi-register LD1/LD2/LD3/LD4 as well as helper args like fp_fma_s).
+        vs = sorted(
+            {(self.mod.word(entry + 4 * i) >> s) & 31 for i in range(i0, i1 + 1) for s in (0, 5, 10, 16)
+             if (self.mod.word(entry + 4 * i) >> 25) & 7 == 7 or (self.mod.word(entry + 4 * i) >> 26) & 1} |
+            {int(m.group(1) or m.group(2)) for c in exact for m in VREF.finditer(c)})
         save = ''.join(f'const uint64_t ffx{r} = {regs.cpu(r)}; ' for r in xs) + \
             ''.join(f'const u128 ffv{r} = c->v[{r}]; ' for r in vs) + 'const uint64_t ffsr = c->fpsr; '
         restore = ''.join(f'{regs.cpu(r)} = ffx{r}; ' for r in xs) + ''.join(f'c->v[{r}] = ffv{r}; ' for r in vs) + \

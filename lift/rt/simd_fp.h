@@ -380,10 +380,20 @@ SI VTU FN(vcmp)(Cpu *c, int op, VT a, VT b) {
 }
 
 // ---- rounding to integral (FRINT*): rm 0 N, 1 P, 2 M, 3 Z, 4 A; 5 X / 6 I = FPCR mode
-// (rint = ties-to-even: the host stays in round-to-nearest outside the slow paths; no roundeven in MinGW's CRT)
+// roundeven = ties-to-even independent of FPCR.RMode (frintn on AArch64, roundss/sd on SSE4.1+; no CRT call)
+#ifndef SIMD_ROUNDEVEN
+#if (defined(__aarch64__) || defined(__SSE4_1__)) && defined(__has_builtin)
+#if __has_builtin(__builtin_elementwise_roundeven)
+#define SIMD_ROUNDEVEN(x) __builtin_elementwise_roundeven(x)
+#endif
+#endif
+#ifndef SIMD_ROUNDEVEN
+#define SIMD_ROUNDEVEN(x) __builtin_elementwise_rint(x)
+#endif
+#endif
 SI T FN(rnd)(T x, int rm) {
     switch (rm) {
-    case 0: return __builtin_elementwise_rint(x);
+    case 0: return SIMD_ROUNDEVEN(x);
     case 1: return __builtin_elementwise_ceil(x);
     case 2: return __builtin_elementwise_floor(x);
     case 3: return __builtin_elementwise_trunc(x);
@@ -427,7 +437,7 @@ SI VT FN(vfrint)(Cpu *c, VT x, int rm) {
     if (rm >= 5) rm = (int)((c->fpcr >> 22) & 3);
     VT r;
     switch (rm) {
-    case 0: r = __builtin_elementwise_rint(x); break;
+    case 0: r = SIMD_ROUNDEVEN(x); break;
     case 1: r = __builtin_elementwise_ceil(x); break;
     case 2: r = __builtin_elementwise_floor(x); break;
     case 3: r = __builtin_elementwise_trunc(x); break;

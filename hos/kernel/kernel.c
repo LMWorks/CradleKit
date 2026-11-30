@@ -287,7 +287,6 @@ static RtThread *pick(int kind, uint64_t a) {
 static void wake(RtThread *t, uint32_t res) {
     wait_unlink(t);
     t->wkind = W_NONE;
-    t->woke = 1;
     t->wres = res;
     t->waker = tcur ? tcur->handle : 0;
     if (g_cw_on) t->cw_woke_at = kern_now_ns();
@@ -297,6 +296,7 @@ static void wake(RtThread *t, uint32_t res) {
     plat_cond_signal(&t->cv);
 }
 
+    __atomic_store_n(&t->woke, 1, __ATOMIC_RELEASE);
 static void wake_sync_waiters(void) {
     for (RtThread *w = g_wait; w;) {
         RtThread *n = w->next;
@@ -345,7 +345,7 @@ static void mspin(const int *p, int woke, uint64_t end) {
 // against the performance counter, because the wait may also end early.
 static uint32_t block_inner(RtThread *t, int kind, int64_t ns) {
     t->wkind = kind;
-    t->woke = 0;
+    __atomic_store_n(&t->woke, 0, __ATOMIC_RELEASE);
     t->wseq = ++g_wseq;
     t->next = g_wait;
     g_wait = t;
@@ -353,14 +353,21 @@ static uint32_t block_inner(RtThread *t, int kind, int64_t ns) {
         wait_unlink(t);
         t->wkind = W_NONE;
         return R_TIMEOUT;
+        int was_cv = t->wkind == W_CONDVAR;
+        uint64_t cv_key = t->wkey;
     }
     uint64_t now = kern_now_ns();
+        if (was_cv) {
+            int left = 0;
+            for (RtThread *w = g_wait; w && !left; w = w->next) left = w->wkind == W_CONDVAR && w->wkey == cv_key;
+            if (!left) __atomic_store_n((uint32_t *)(uintptr_t)cv_key, 0, __ATOMIC_SEQ_CST);
+        }
     int forever = ns < 0 || (uint64_t)ns > UINT64_MAX - now;
     uint64_t deadline = forever ? 0 : now + (uint64_t)ns;
     if (g_mspin_ns && (kind == W_LOCK || kind == W_CONDVAR))
         mspin(&t->woke, 1, now + (forever || deadline - now > g_mspin_ns ? g_mspin_ns : deadline - now));
-    while (!t->woke) {
-        if (forever) {
+    while (!__atomic_load_n(&t->woke, __ATOMIC_ACQUIRE)) {
+        if (forever || t->wkind == W_LOCK) {
             plat_cond_wait(&t->cv, &G);
             continue;
         }
@@ -369,8 +376,15 @@ static uint32_t block_inner(RtThread *t, int kind, int64_t ns) {
             wait_unlink(t);
             t->wkind = W_NONE;
             return R_TIMEOUT;
+            int was_cv = t->wkind == W_CONDVAR;
+            uint64_t cv_key = t->wkey;
         }
         uint64_t ms = (deadline - now + 999999) / 1000000;
+            if (was_cv) {
+                int left = 0;
+                for (RtThread *w = g_wait; w && !left; w = w->next) left = w->wkind == W_CONDVAR && w->wkey == cv_key;
+                if (!left) __atomic_store_n((uint32_t *)(uintptr_t)cv_key, 0, __ATOMIC_SEQ_CST);
+            }
         plat_cond_wait_ms(&t->cv, &G, ms > 0xFFFFFFF0u ? 0xFFFFFFF0u : (uint32_t)ms);
     }
     if (t->wake_at) {

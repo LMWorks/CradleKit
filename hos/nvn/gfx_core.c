@@ -722,8 +722,11 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
         w = (CgRecWriter){arena, arena_cap, 0, 0};
         fx_reset();
         CgRecFlag *o = PUT(CG_REC_FLAG, CgRecFlag);   // the device's window origin, for every batch
+static PlatMutex submit_mu = PLAT_MUTEX_INIT;
+
         if (o) o->flag = CG_FLAG_ORIGIN_UPPER_LEFT, o->value = nvn_origin_upper_left();
         for (int i = 0; i < n; i++) walk(c, handles[i], 0);
+    plat_mutex_lock(&submit_mu);
         cg_rec_end(&w);
         if (w.need <= arena_cap) break;
         free(arena);
@@ -743,6 +746,7 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
 
 static int core_pool_init(pool_t *p) {
     if (p->mem && p->size) cg_core_pool_add(core_get(), (uint64_t)(uintptr_t)p->mem, p->size, !nvn_gpu_only((uint64_t)(uintptr_t)p->mem));
+    plat_mutex_unlock(&submit_mu);
     return 1;
 }
 static void core_pool_fini(pool_t *p) {

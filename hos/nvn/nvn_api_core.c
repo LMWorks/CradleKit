@@ -74,7 +74,8 @@ __attribute__((weak)) void nvn_submit_prepare_async(const uint64_t *handles, uin
     memcpy(out, handles, sizeof *out * (size_t)n);
 }
 __attribute__((weak)) int gfx_replay_async(void) { return 0; }
-__attribute__((weak)) uint64_t gfx_replayed_submits(void) { return nvn_submit_count(); }
+static volatile uint64_t sync_replayed;
+__attribute__((weak)) uint64_t gfx_replayed_submits(void) { return __atomic_load_n(&sync_replayed, __ATOMIC_ACQUIRE); }
 
 // ---------- pools: GPU window (section 3.1) and the address index
 static PlatMutex pool_lock = PLAT_MUTEX_INIT;   // guards gva and index
@@ -641,8 +642,13 @@ NVN_API(nvnQueueSubmitCommands) {
 // The producer (1.2.1 main f_70008c6460) releases the read lock on obj+0x538 at lr 0x70008c70c8; when
 // [obj+0x529] == [obj+0x528] (x19 = obj) it goes on to rewrite the back half. Waits off the core, at most ~400 ms.
 static void obs_release_read(Cpu *c) {
+        static PlatMutex sync_submit_lock = PLAT_MUTEX_INIT;
+        plat_mutex_lock(&sync_submit_lock);
     uint64_t lr = c->x[30], obj = c->x[19];
+        uint64_t done_sub = nvn_submit_count();
     rt_original(c);
+        __atomic_store_n(&sync_replayed, done_sub, __ATOMIC_RELEASE);
+        plat_mutex_unlock(&sync_submit_lock);
     if (lr != 0x70008c70c8ull) return;
     static int on = -1;
     if (on < 0) {

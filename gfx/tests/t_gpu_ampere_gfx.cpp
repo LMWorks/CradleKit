@@ -944,7 +944,7 @@ const VertexFormat kVertexFormats[] = {
     VF(0x65, R16G16B16A16_USCALED, FLOAT, "rgba16_uscaled"), VF(0x66, R16G16B16A16_SSCALED, FLOAT, "rgba16_sscaled"),
     VF(0x67, UNDEFINED, FLOAT, "rgba32_uscaled"), VF(0x68, UNDEFINED, FLOAT, "rgba32_sscaled"),
     VF(0x69, A2B10G10R10_SNORM_PACK32, FLOAT, "rgb10a2_snorm"), VF(0x6a, A2B10G10R10_SINT_PACK32, SINT, "rgb10a2_sint"),
-    VF(0x99, B8G8R8A8_UNORM, FLOAT, "bgra8_unorm"),
+    VF(0x9a, B8G8R8A8_UNORM, FLOAT, "bgra8_unorm"),
 #undef VF
 };
 

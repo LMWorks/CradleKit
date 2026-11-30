@@ -676,7 +676,8 @@ uint32_t cg_shader_vertex_format(uint32_t f) {
     case 0x3f: return CG_SHADER_VFMT(CG_SHADER_VFMT_11_11_10, F, 3, 0);
     case 0x69: return CG_SHADER_VFMT(CG_SHADER_VFMT_10_10_10_2, S, 4, 0);
     case 0x6a: return CG_SHADER_VFMT(CG_SHADER_VFMT_10_10_10_2, I, 4, 0);
-    case 0x99: case 0x9a: return CG_SHADER_VFMT(CG_SHADER_VFMT_8, U, 4, 1);
+    case 0x99: return CG_SHADER_VFMT(CG_SHADER_VFMT_8, U, 3, 1);   // BGRX8: alpha 1.0
+    case 0x9a: return CG_SHADER_VFMT(CG_SHADER_VFMT_8, U, 4, 1);   // BGRA8
     default: return 0;
     }
 }

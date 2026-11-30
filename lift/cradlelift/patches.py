@@ -370,7 +370,7 @@ def load_mods(table, mods_dir, bases, env_prefix='ORBITALS_'):
                 off, orig = int(st["off"], 16), int(st["orig"], 16)
                 repl = []
                 for w in st["repl"]:
-                    repl.append(("page", int(w[7:], 16)) if isinstance(w, str) and w.startswith("@page:x") else int(w, 16))
+                    repl.append(("page", int(w[7:])) if isinstance(w, str) and w.startswith("@page:x") else int(w, 16))
             except ValueError:
                 raise PatchError(f'{where}: site {st["set"]} has non-hex words')
             other = clash(st["module"], off, 1)

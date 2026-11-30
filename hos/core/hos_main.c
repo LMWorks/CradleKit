@@ -206,8 +206,9 @@ void rt_guest_dump(Cpu *c) {
     char d[160];
     for (int i = 0; i < 31; i++)
         rt_logf("  x%-2d %016llx%s", i, (unsigned long long)c->x[i], i % 4 == 3 ? "\n" : "");
-    rt_logf("  sp  %016llx\n  pc  %016llx  lr %s\n", (unsigned long long)c->sp, (unsigned long long)c->pc,
-            ldr_describe(c->x[30], d, sizeof d));
+    char pcd[160];   // the pc named too: a host function's name (the guest called into the host and faulted there)
+    rt_logf("  sp  %016llx\n  pc  %016llx (%s)  lr %s\n", (unsigned long long)c->sp, (unsigned long long)c->pc,
+            ldr_describe(c->pc, pcd, sizeof pcd), ldr_describe(c->x[30], d, sizeof d));
     uint64_t fp = c->x[29];
     for (int n = 0; n < 32 && fp && !(fp & 7) && plat_mem_readable(fp, 16); n++) {
         uint64_t next = LD64(fp), lr = LD64(fp + 8);

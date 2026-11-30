@@ -43,7 +43,7 @@ index 842a0be..4f3682d 100644
  #else
  #include <sys/mman.h>
  #endif
-@@ -938,15 +940,119 @@ radv_ps5_memory_unmap_at(void *address, uint64_t bytes, bool reserve)
+@@ -938,15 +940,132 @@ radv_ps5_memory_unmap_at(void *address, uint64_t bytes, bool reserve)
  static struct radv_ps5_granules radv_ps5_window;
  #define RADV_PS5_WINDOW_GRANULE UINT64_C(0x10000)
  
@@ -74,8 +74,16 @@ index 842a0be..4f3682d 100644
 +static void *
 +radv_ps5_host_map(uint64_t address, uint64_t bytes, uint64_t alignment)
 +{
-+   if (address)
-+      return VirtualAlloc((void *)(uintptr_t)address, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++   if (address) {
++      if (address & 0xffff)
++         return NULL;
++      void *const got = VirtualAlloc((void *)(uintptr_t)address, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++      if (got && got != (void *)(uintptr_t)address) {
++         VirtualFree(got, 0, MEM_RELEASE);
++         return NULL;
++      }
++      return got;
++   }
 +   for (int attempt = 0; attempt < 8; attempt++) {
 +      uint8_t *const raw = VirtualAlloc(NULL, bytes + alignment, MEM_RESERVE, PAGE_NOACCESS);
 +      if (!raw)
@@ -162,7 +170,12 @@ index 842a0be..4f3682d 100644
 +radv_ps5_platform_once(void)
 +{
 +   if (!radv_ps5_host_reserve(RADV_PS5_WINDOW_BASE, RADV_PS5_WINDOW_BYTES)) {
++#ifdef _WIN32
++      fprintf(stderr, "radv/ps5: the host model could not reserve the address window: error %lu\n",
++              (unsigned long)GetLastError());
++#else
        fprintf(stderr, "radv/ps5: the host model could not reserve the address window: %s\n", strerror(errno));
++#endif
 -      if (window != MAP_FAILED)
 -         munmap(window, RADV_PS5_WINDOW_BYTES);
        return;
@@ -313,7 +326,7 @@ new file mode 100644
 index 0000000..0494c00
 --- /dev/null
 +++ b/src/util/grapnel_win_posix.h
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,113 @@
 +/*
 + * Copyright 2026 Grapnel contributors
 + * SPDX-License-Identifier: MIT
@@ -373,6 +386,8 @@ index 0000000..0494c00
 +   at.OffsetHigh = GRAPNEL_LOCK_OFFSET_HI;
 +   if (op & LOCK_UN)
 +      return UnlockFileEx(h, 0, 1, 0, &at) ? 0 : -1;
++   /* Release any existing lock on this handle first so LOCK_SH -> LOCK_EX upgrade cannot self-deadlock. */
++   UnlockFileEx(h, 0, 1, 0, &at);
 +   DWORD flags = (op & LOCK_EX) ? LOCKFILE_EXCLUSIVE_LOCK : 0;
 +   if (op & LOCK_NB)
 +      flags |= LOCKFILE_FAIL_IMMEDIATELY;

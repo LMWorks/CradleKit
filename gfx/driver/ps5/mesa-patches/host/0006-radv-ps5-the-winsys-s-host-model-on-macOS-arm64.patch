@@ -43,7 +43,7 @@ index 7a7e3a2..2b1f789 100644
           while (!p_atomic_read(&rec->queued) && radv_threaded_now_ns() < until)
 +#if defined(__x86_64__)
              __builtin_ia32_pause();
-+#else
++#elif defined(__aarch64__) || defined(__arm__)
 +            __asm__ volatile("yield");
 +#endif
           mtx_lock(&rec->lock);
@@ -171,9 +171,9 @@ index 4f3682d..8491165 100644
 -   if (!radv_ps5_host_reserve(RADV_PS5_WINDOW_BASE, RADV_PS5_WINDOW_BYTES)) {
 +   radv_ps5_window_cpu = radv_ps5_host_reserve(RADV_PS5_WINDOW_BASE, RADV_PS5_WINDOW_BYTES);
 +   if (!radv_ps5_window_cpu) {
-       fprintf(stderr, "radv/ps5: the host model could not reserve the address window: %s\n", strerror(errno));
-       return;
-    }
+ #ifdef _WIN32
+       fprintf(stderr, "radv/ps5: the host model could not reserve the address window: error %lu\n",
+               (unsigned long)GetLastError());
 @@ -1059,6 +1101,23 @@ radv_ps5_platform_once(void)
                                             RADV_PS5_WINDOW_GRANULE);
  }
@@ -258,7 +258,7 @@ index ba3e181..b0623f8 100644
        if (now < spin_until)
 +#if defined(__x86_64__)
           __builtin_ia32_pause();
-+#else
++#elif defined(__aarch64__) || defined(__arm__)
 +         __asm__ volatile("yield");
 +#endif
        else

@@ -83,7 +83,7 @@ The console's archive (`ps5/mesa-patches/`, tree `72aff128...`):
 | 0004 | radv/ps5: three experiments on waiting for the shaders | `RADV_PS5_SYNC_CS`, `RADV_PS5_SYNC_PS`, `RADV_PS5_SUBMIT_IDLE`: the halves of `syncshaders` and an end-of-submission flush. **`RADV_PS5_SYNC_CS=1` is in all three presets**. (Grapnel's 0005; its submission log line no longer prints Grapnel 0004's large-allocation counters) | Grapnel: a title stopped the GPU in the first submission after the frame's compute passes (ten times sooner with one command buffer a submission) and ran with `syncshaders` |
 | 0005 | radv/ps5: narrower waits between draws, late allocation and shader culling switches | `RADV_PS5_SYNC_PS=program/vertex`, `RADV_PS5_LATE_ALLOC=off/gfx10`, `RADV_PS5_NGGC=0`, counters for the log. **`RADV_PS5_LATE_ALLOC=off` is in all three presets** (Grapnel's 0006) | Grapnel lot 57; off is in its hang-free combination |
 
-The shader-preparation driver (`ps5/mesa-patches/host/`, on top of the five; tree `6f663bf8...`): the same driver
+The shader-preparation driver (`ps5/mesa-patches/host/`, on top of the five; tree `4682fbdc...`): the same driver
 built for a computer on the PS5 winsys's host model, with the same build id, so the cache it fills is the console's.
 This is what offline pipeline preparation runs (a Mac, a Linux or a Windows PC preparing a PS5 title's cache).
 

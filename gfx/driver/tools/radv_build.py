@@ -51,7 +51,7 @@ BASE_REV = '0f86253f674c425052948eb3cb116c81e646a734'   # PS5_Mesa main, 2026-11
 # The tree the five console patches give on BASE_REV (2026-11-30). Four experiments and fixes nothing used left the
 # recipe then (README "Driver source recipe"); none changes a compiled shader, so the build id stayed.
 TREE = '72aff1288b5589954d96760650515893c3b86cf4'
-HOST_TREE = '6f663bf8f34358dfcfb9020fb97684d35009af29'   # the console tree plus mesa-patches/host
+HOST_TREE = '4682fbdcc26a7b406e8405940b807ddc4bf447f4'   # the console tree plus mesa-patches/host
 PATCH_COUNT = 5
 HOST_PATCH_COUNT = 6
 BUILD_ID = 'b6df0e3830fbc17704a845c47cfeda643d2e75e0'   # the shader cache key; the host model builds use the same

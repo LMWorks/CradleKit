@@ -159,18 +159,19 @@ static int32_t tpart_back(Table *t, uint64_t k) {
 
 static int tables(void) { return __atomic_load_n(&P.nt, __ATOMIC_ACQUIRE); }
 
-static Table *table_add(uint64_t lo, uint64_t size, uint64_t asked, unsigned esize) {
+static Table *table_add(uint64_t lo, uint64_t size, uint64_t asked, unsigned esize, int shift) {
     Table *t = &P.t[P.nt];
     memset(t, 0, sizeof *t);
-    t->lo = lo, t->size = size, t->esize = esize, t->shift = -1;
+    t->lo = lo, t->size = size, t->esize = esize, t->shift = shift;
     // A table with one entry per 2^k bytes of the window: its entry for an address is known (the fault path backs it
-    // first). k is the smallest that gives the window's every address an entry: the page tables have exactly one per
-    // page of the window, the dirty table one per page of the span, which reaches past the window's limit.
-    uint64_t per = asked / esize;
-    if (per && P.size) {
-        int k = 0;
-        while (k < 40 && ((P.size + (1ull << k) - 1) >> k) > per) k++;
-        if (k < 40) t->shift = k;
+    // first). When shift < 0, infer k as the smallest shift that gives the window's every address an entry.
+    if (shift < 0) {
+        uint64_t per = asked / esize;
+        if (per && P.size) {
+            int k = 0;
+            while (k < 40 && ((P.size + (1ull << k) - 1) >> k) > per) k++;
+            if (k < 40) t->shift = k;
+        }
     }
     __atomic_store_n(&P.nt, P.nt + 1, __ATOMIC_RELEASE);
     return t;
@@ -329,9 +330,9 @@ int ck_os_reserve(uint64_t base, uint64_t size, const char **why) {
         return 0;
     }
     P.unit = ut;
-    table_add((uint64_t)(uintptr_t)ut, tb, size / UNIT * 4, 4);
-    // The dirty table, reserved by ps5_gametext.c: backed in parts as touched, like the tables below
-    table_add(tlo, thi - tlo, plat_win_dirty_table_bytes, 1);
+    table_add((uint64_t)(uintptr_t)ut, tb, size / UNIT * 4, 4, 16);
+    // The dirty table, reserved by ps5_gametext.c: 1 byte per 4 KiB guest page, backed in parts as touched
+    table_add(tlo, thi - tlo, plat_win_dirty_table_bytes, 1, 12);
     fprintf(stderr, "platform: guest window %#llx-%#llx reserved in %llu pieces; units' table at %p\n",
             (unsigned long long)base, (unsigned long long)P.end, (unsigned long long)P.npieces, ut);
     return 1;
@@ -350,7 +351,7 @@ void *ck_os_table(uint64_t size, const char **why) {
         *why = why_buf;
         return NULL;
     }
-    table_add((uint64_t)(uintptr_t)p, rs, size, 1);
+    table_add((uint64_t)(uintptr_t)p, rs, size, 1, -1);
     fprintf(stderr, "platform: guest window table of %llu MiB at %p, backed in %llu KiB parts as touched\n",
             (unsigned long long)(rs >> 20), p, (unsigned long long)(TPART >> 10));
     return p;

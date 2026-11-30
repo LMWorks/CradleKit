@@ -32,8 +32,11 @@ struct PlatThread {
     pthread_t t;
     PlatThreadFn fn;
     void *arg;
-    volatile int32_t tid;   // the kernel's id once the thread runs, for plat_thread_set_priority
-    char name[16];          // the kernel keeps 15 characters
+    volatile int32_t tid;          // the kernel's id once the thread runs, for plat_thread_set_priority
+    volatile int32_t pending_prio; // priority requested before thread_main published tid
+    volatile int32_t has_prio;
+    volatile int32_t refs;         // 2: creator + thread_main; last to drop frees t
+    char name[16];                 // the kernel keeps 15 characters
 };
 
 // A signal stack for the calling thread, so the fault and crash handlers still run when its own stack is exhausted.
@@ -58,6 +61,7 @@ static void *thread_main(void *p) {
 }
 
 PlatThread *plat_thread_new(PlatThreadFn fn, void *arg, const char *name) {
+    if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0) free(t);
     return plat_thread_new_ex(fn, arg, name, 0);
 }
 
@@ -70,6 +74,7 @@ PlatThread *plat_thread_new_ex(PlatThreadFn fn, void *arg, const char *name, siz
     pthread_attr_t a;
     pthread_attr_init(&a);
     // The stack is mapped lazily, as Windows reserves it: only the pages a thread touches cost memory.
+    t->refs = 2;
     pthread_attr_setstacksize(&a, stack ? stack : PLAT_STACK_DEFAULT);
     int e = pthread_create(&t->t, &a, thread_main, t);
     pthread_attr_destroy(&a);
@@ -469,8 +474,11 @@ int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
     return 1;
 }
 
-// The thread keeps using t->fn and t->arg, so the struct stays allocated (a few bytes per detached thread).
-void plat_thread_detach(PlatThread *t) { pthread_detach(t->t); }
+void plat_thread_detach(PlatThread *t) {
+    if (!t) return;
+    pthread_detach(t->t);
+    if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0) free(t);
+}
 
 uint64_t plat_thread_affinity(PlatThread *t, uint64_t mask) {
     pthread_t th = t ? t->t : pthread_self();

@@ -20,11 +20,13 @@ struct PlatThread {
     HANDLE h;
     PlatThreadFn fn;
     void *arg;
+    volatile int32_t refs;   // 2: creator + thread_main; last to drop frees t
 };
 
 static DWORD WINAPI thread_main(LPVOID p) {
     PlatThread *t = p;
     t->fn(t->arg);
+    if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0) free(t);
     return 0;
 }
 
@@ -37,6 +39,7 @@ PlatThread *plat_thread_new_ex(PlatThreadFn fn, void *arg, const char *name, siz
     if (!t) return NULL;
     t->fn = fn;
     t->arg = arg;
+    t->refs = 2;
     t->h = CreateThread(NULL, stack ? stack : PLAT_STACK_DEFAULT, thread_main, t,
                         CREATE_SUSPENDED | STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!t->h) { free(t); return NULL; }
@@ -62,10 +65,11 @@ int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
     return 1;
 }
 
-// The thread keeps using t->fn and t->arg, so the struct stays allocated (a few bytes per detached thread).
 void plat_thread_detach(PlatThread *t) {
+    if (!t) return;
     CloseHandle(t->h);
     t->h = NULL;
+    if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0) free(t);
 }
 
 int plat_cpu_cores(uint64_t *all, uint64_t *first) {

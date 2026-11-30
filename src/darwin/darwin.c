@@ -39,6 +39,7 @@ struct PlatThread {
     PlatMutex done_m;
     PlatCond done_c;
     int done;
+    volatile int32_t refs;    // 2: creator + thread_main; last to drop frees t
 };
 
 // A signal stack for the calling thread, so the fault and crash handlers still run when its own stack is exhausted.
@@ -62,6 +63,10 @@ static void *thread_main(void *p) {
     t->done = 1;
     plat_cond_broadcast(&t->done_c);
     plat_mutex_unlock(&t->done_m);
+    if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (t->qos) pthread_override_qos_class_end_np(t->qos);
+        free(t);
+    }
     return NULL;
 }
 
@@ -74,6 +79,7 @@ PlatThread *plat_thread_new_ex(PlatThreadFn fn, void *arg, const char *name, siz
     if (!t) return NULL;
     t->fn = fn;
     t->arg = arg;
+    t->refs = 2;
     if (name) snprintf(t->name, sizeof t->name, "%s", name);
     // The stack is mapped lazily, as Windows reserves it: only the pages a thread touches cost memory. pthreads wants
     // whole host pages, and at least PTHREAD_STACK_MIN.
@@ -388,8 +394,14 @@ int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
     return 1;
 }
 
-// The thread keeps using t (fn, arg and the completion), so the struct stays allocated (a few bytes per thread).
-void plat_thread_detach(PlatThread *t) { pthread_detach(t->t); }
+void plat_thread_detach(PlatThread *t) {
+    if (!t) return;
+    pthread_detach(t->t);
+    if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (t->qos) pthread_override_qos_class_end_np(t->qos);
+        free(t);
+    }
+}
 
 // QoS classes stand in for Windows' seven levels. A thread with no class of its own inherits the class of the thread
 // that created it; every class here is one the runtime set, so the mapping back is unambiguous.

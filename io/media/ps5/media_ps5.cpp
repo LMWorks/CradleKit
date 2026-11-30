@@ -323,7 +323,7 @@ static int vid_open(Stream *s) {
 
 static int free_fb(Vid *v) {
     for (int i = 0; i < kBuffers; i++)
-        if (!v->fb_busy[i]) return i;
+        if (!__atomic_load_n(&v->fb_busy[i], __ATOMIC_ACQUIRE)) return i;
     return -1;
 }
 
@@ -349,7 +349,7 @@ static void take(Stream *s, Vid *v, int fb, const VdOutput &o) {
         if (!V.vp9_info(&o, &a) && a.valid) { pts = (int64_t)a.pts; user = a.attached; }
     }
     if ((uint64_t)pts == kTsInvalid) pts = INT64_MIN;
-    v->fb_busy[fb] = 1;
+    __atomic_store_n(&v->fb_busy[fb], 1, __ATOMIC_RELEASE);
     v->ready[v->n_ready++] = Pic{fb, pts, user, o.width, o.height, o.pitch};
 }
 
@@ -422,13 +422,13 @@ static int vid_map(Stream *, CioMediaFrame *) { return CIO_MEDIA_OK; }   // the 
 static void vid_release(Stream *s, CioMediaFrame *f) {
     Vid *v = vid(s);
     int fb = (int)(uintptr_t)f->priv_ - 1;
-    if (fb >= 0 && fb < kBuffers) v->fb_busy[fb] = 0;
+    if (fb >= 0 && fb < kBuffers) __atomic_store_n(&v->fb_busy[fb], 0, __ATOMIC_RELEASE);
 }
 
 static int vid_flush(Stream *s) {
     Vid *v = vid(s);
     V.reset(v->dec);
-    for (int i = 0; i < v->n_ready; i++) v->fb_busy[v->ready[i].fb] = 0;
+    for (int i = 0; i < v->n_ready; i++) __atomic_store_n(&v->fb_busy[v->ready[i].fb], 0, __ATOMIC_RELEASE);
     v->n_ready = 0;
     v->eos = v->drained = 0;
     return CIO_MEDIA_OK;

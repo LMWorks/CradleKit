@@ -320,7 +320,7 @@ int cio::media::bridge_take(Stream *s, CioMediaFrame *f) {
     src->GetDesc(&sd);
     if (sd.Width != b->w || sd.Height != b->h || sd.Format != b->fmt) {   // a new size: a new ring (idle slots now)
         for (int i = 0; i < kSlots; i++)
-            if (!b->slot[i].busy) free_slot(b, &b->slot[i]);
+            if (!__atomic_load_n(&b->slot[i].busy, __ATOMIC_ACQUIRE)) free_slot(b, &b->slot[i]);
         free_stage(b);
         b->w = sd.Width;
         b->h = sd.Height;
@@ -330,7 +330,7 @@ int cio::media::bridge_take(Stream *s, CioMediaFrame *f) {
     }
     int k = -1;
     for (int i = 0; i < kSlots && k < 0; i++)
-        if (!b->slot[i].busy) k = i;
+        if (!__atomic_load_n(&b->slot[i].busy, __ATOMIC_ACQUIRE)) k = i;
     if (k < 0) return 0;   // the caller holds every slot: the frame stays D3D11
     Slot *sl = &b->slot[k];
     if (sl->made && (sl->w != b->w || sl->h != b->h || sl->fmt != b->fmt)) free_slot(b, sl);
@@ -355,7 +355,7 @@ int cio::media::bridge_take(Stream *s, CioMediaFrame *f) {
     b->ctx4->Signal(sl->fence, sl->wait);
     b->ctx->Flush();
     if (b->mt) b->mt->Leave();
-    sl->busy = 1;
+    __atomic_store_n(&sl->busy, 1, __ATOMIC_RELEASE);
     sl->used = 0;
     CioMediaFrame orig = *f;
     s->be->release(s, &orig);   // the work is queued: the decoder may have its texture back
@@ -392,7 +392,7 @@ void cio::media::bridge_release(Stream *s, CioMediaFrame *f) {
         if (b->mt) b->mt->Leave();
     }
     sl->value = sl->wait + 1;
-    sl->busy = 0;
+    __atomic_store_n(&sl->busy, 0, __ATOMIC_RELEASE);
 }
 
 void cio::media::bridge_close(Stream *s) {

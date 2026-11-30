@@ -41,7 +41,9 @@ static int get_fb(void *priv, size_t min, vpx_codec_frame_buffer_t *out) {
     Vpx *v = (Vpx *)priv;
     Fb *best = nullptr;
     for (Fb &f : v->fb)
-        if (!f.lib && !f.held && (!best || (f.size >= min && best->size < min))) best = &f;
+        if (!__atomic_load_n(&f.lib, __ATOMIC_ACQUIRE) && !__atomic_load_n(&f.held, __ATOMIC_ACQUIRE) &&
+            (!best || (f.size >= min && best->size < min)))
+            best = &f;
     if (!best) return -1;
     if (best->size < min) {
         free(best->data);
@@ -49,7 +51,7 @@ static int get_fb(void *priv, size_t min, vpx_codec_frame_buffer_t *out) {
         best->size = best->data ? min : 0;
         if (!best->data) return -1;
     }
-    best->lib = 1;
+    __atomic_store_n(&best->lib, 1, __ATOMIC_RELEASE);
     out->data = best->data;
     out->size = best->size;
     out->priv = best;
@@ -57,7 +59,7 @@ static int get_fb(void *priv, size_t min, vpx_codec_frame_buffer_t *out) {
 }
 
 static int release_fb(void *, vpx_codec_frame_buffer_t *fb) {
-    if (fb && fb->priv) ((Fb *)fb->priv)->lib = 0;
+    if (fb && fb->priv) __atomic_store_n(&((Fb *)fb->priv)->lib, 0, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -98,7 +100,7 @@ static void collect(Vpx *v) {
         if (v->n_ready == kReady) break;
         uint32_t k = (uint32_t)(uintptr_t)img->user_priv % kTimes;
         Fb *fb = (Fb *)img->fb_priv;
-        if (fb) fb->held++;
+        if (fb) __atomic_add_fetch(&fb->held, 1, __ATOMIC_RELEASE);
         v->ready[v->n_ready++] = Pic{*img, fb, v->times[k].pts, v->times[k].user};
     }
 }
@@ -141,7 +143,7 @@ static int vpx_receive_(Stream *s, CioMediaFrame *out) {
     out->primaries = out->transfer = 2;
     int deep = (im.fmt & VPX_IMG_FMT_HIGHBITDEPTH) != 0;
     if ((im.fmt & ~VPX_IMG_FMT_HIGHBITDEPTH) != VPX_IMG_FMT_I420) {   // 4:2:2 / 4:4:4 profiles: not handed out
-        if (p.fb) p.fb->held--;
+        if (p.fb) __atomic_sub_fetch(&p.fb->held, 1, __ATOMIC_RELEASE);
         if (v->red++ < 8) cio::log("media/libvpx: picture format %#x is not 4:2:0", (unsigned)im.fmt);
         return CIO_MEDIA_ERR_DECODE;
     }
@@ -157,12 +159,12 @@ static int vpx_receive_(Stream *s, CioMediaFrame *out) {
 
 static int vpx_map_(Stream *, CioMediaFrame *) { return CIO_MEDIA_OK; }
 static void vpx_release_(Stream *, CioMediaFrame *f) {
-    if (f->priv_) ((Fb *)f->priv_)->held--;
+    if (f->priv_) __atomic_sub_fetch(&((Fb *)f->priv_)->held, 1, __ATOMIC_RELEASE);
 }
 static int vpx_flush_(Stream *s) {
     Vpx *v = vpx(s);
     for (int i = 0; i < v->n_ready; i++)
-        if (v->ready[i].fb) v->ready[i].fb->held--;
+        if (v->ready[i].fb) __atomic_sub_fetch(&v->ready[i].fb->held, 1, __ATOMIC_RELEASE);
     v->n_ready = 0;
     v->eos = 0;
     // (libvpx has no flush: the next key frame starts afresh; pictures in its frame-parallel queue are dropped by

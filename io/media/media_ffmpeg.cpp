@@ -458,13 +458,13 @@ static int ff_receive(Stream *s, CioMediaFrame *out) {
     Ff *f = ff(s);
     Held *h = nullptr;
     for (int i = 0; i < kHeld; i++)
-        if (!f->held[i].used) { h = &f->held[i]; break; }
+        if (!__atomic_load_n(&f->held[i].used, __ATOMIC_ACQUIRE)) { h = &f->held[i]; break; }
     if (!h) return CIO_MEDIA_ERR_NOMEM;   // the caller holds every frame
     if (!h->frame && !(h->frame = av_frame_alloc())) return CIO_MEDIA_ERR_NOMEM;
     int e = avcodec_receive_frame(f->ctx, h->frame);
     if (e < 0) return st_of(e);
     AVFrame *fr = h->frame;
-    h->used = 1;
+    __atomic_store_n(&h->used, 1, __ATOMIC_RELEASE);
     h->pcm = -1;
     out->priv_ = h;
     out->pts = fr->pts != AV_NOPTS_VALUE ? fr->pts : fr->best_effort_timestamp;
@@ -480,7 +480,7 @@ static int ff_receive(Stream *s, CioMediaFrame *out) {
         int ch = out->channels, n = fr->nb_samples;
         size_t bytes = (size_t)ch * n * (s->cfg.sample_format == CIO_SAMPLE_F32 ? 4 : 2);
         h->pcm = conv_take(s, bytes ? bytes : 1);
-        if (h->pcm < 0) { av_frame_unref(fr); h->used = 0; return CIO_MEDIA_ERR_NOMEM; }
+        if (h->pcm < 0) { av_frame_unref(fr); __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE); return CIO_MEDIA_ERR_NOMEM; }
         void *dst = s->conv[h->pcm];
         out->pcm = dst;
         int planar = av_sample_fmt_is_planar((AVSampleFormat)fr->format);
@@ -513,7 +513,7 @@ static int ff_receive(Stream *s, CioMediaFrame *out) {
         out->backend = CIO_MB_SOFTWARE;
         if (f->hw_fell_back) s->info.backend = CIO_MB_SOFTWARE;
         int st = planes_from(fr, out);
-        if (st) { av_frame_unref(fr); h->used = 0; }
+        if (st) { av_frame_unref(fr); __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE); }
         return st;
     }
     out->backend = f->id;
@@ -576,7 +576,7 @@ static void ff_release(Stream *s, CioMediaFrame *out) {
     h->pcm = -1;
     if (h->frame) av_frame_unref(h->frame);
     if (h->sw) av_frame_unref(h->sw);
-    h->used = 0;
+    __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE);
 }
 
 static int ff_flush(Stream *s) {

@@ -298,7 +298,7 @@ static int mf_receive(Stream *s, CioMediaFrame *out) {
     Mf *m = mf(s);
     Held *h = nullptr;
     for (int i = 0; i < kHeld && !h; i++)
-        if (!m->held[i].used) h = &m->held[i];
+        if (!__atomic_load_n(&m->held[i].used, __ATOMIC_ACQUIRE)) h = &m->held[i];
     if (!h) return CIO_MEDIA_ERR_NOMEM;
     for (int tries = 0; tries < 4; tries++) {
         MFT_OUTPUT_DATA_BUFFER ob = {};
@@ -333,7 +333,7 @@ static int mf_receive(Stream *s, CioMediaFrame *out) {
             return CIO_MEDIA_ERR_DECODE;
         }
         h->sample = ob.pSample;   // (own, or the MFT's)
-        h->used = 1;
+        __atomic_store_n(&h->used, 1, __ATOMIC_RELEASE);
         LONGLONG t = 0;
         h->sample->GetSampleTime(&t);
         out->pts = from_100ns(s, t);
@@ -406,7 +406,7 @@ static void mf_release(Stream *, CioMediaFrame *f) {
     }
     if (h->sample) h->sample->Release();
     h->sample = nullptr;
-    h->used = 0;
+    __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE);
 }
 
 static int mf_flush(Stream *s) {

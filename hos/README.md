@@ -7,7 +7,7 @@ and system services. It is built as `libcradlehos.a` (`tools/build.py --lib hos`
 It began as the host runtime of DKB Recomp (`runtime/` @ `465a0f1`), which came from TotK Recomp's: the Switch 1
 behaviour of TotK and the Switch 2 behaviour of Donkey Kong Bananza are both kept, and a game picks its generation at
 run time (`HosGame.generation`), never by a build switch or a game-version constant. Raging Loop (Switch 1, SDK 7.3.2,
-Unity 2018.3) is its first user.
+Unity 2018.3) is its first user; Orbitals (Switch 2, SDK 21.4.2, Unreal Engine) its first Switch 2 one.
 
 ## What a game provides
 
@@ -40,7 +40,7 @@ A per-generation choice that is not a field yet (NVN 1 or NVN 2, the timestamp u
 | `loader/` | `loader.c`: NSO loading at the layout bases, dynamic linking with the overrides, `--probe-loader` |
 | `ipc/` | `ipc.c`: in-process HIPC/CMIF/TIPC, `sm:`, the service table (`IPC_SERVICE`) |
 | `nvn/` | The NVN API (both generations; NVN 1 by default, NVN 2's procs and behaviour when `HosGame.generation` is `HOS_SWITCH2`): `nvn_api_core.c`, `nvn_api_obj.c`, `nvn_api_cmd.c` (command recording), `nvn_api_nvn2.c`, `nvn_ext.c`, `nvn_procs.c` with the proc tables, `nvn_tex.c` (block-linear layout), `gfx_c0.c`; `gfx_null.c` the back end without a GPU and the back-end choice; `gfx_core.c` the back end on CradleKit's graphics core (gfx/core: the recordings in its format at submit, the bindless table, programs, pools; `GPU=null` keeps the null one; `CORE_*` settings in its header); `present.c` (pacing, game clocks, --seconds and shots, the vsync clock without a window); `ov_gfx.c` (nv, vi, nvnBootstrapLoader); `cap_hos.c` (the NVN capture's recorder host and replay adapter: `CAPTURE=<file>`, `--replay`, `--cap`; gfx/cap); `gfx.h` the back-end interface |
-| `services/` | `fs_host.c` (save data, cache storage, host files), `romfs.c` (the RomFS as the extracted folder, or read in place from the game's `.nup` package: `--romfs game.nup`), `ov_system.c` (oe, applet, account, time, settings, nifm, pl shared fonts, err, aoc, nfp, pctl as host overrides), `ov_hid.c` (nn::hid on `io/` input), `audio.c` (audren:u, aud:u, audout:u on `io/` audio), `ov_crypto.c`, `ov_network.c` (offline sockets and ssl), `ov_online.c` (friends, ldn, nsd, eShop and the rest of nifm and ssl, offline), `ov_chat.c` (GameChat never started), `ov_time2.c` (time zone and network clock calls, the C and C++ clocks, the Switch 2 SDK musl's clock pointers), `ov_movie.c` (`movie::Decoder` on `io/media`: H.264 to NV12 in the client's buffers and AAC to PCM16, a decode thread per decoder, on the renderer's Vulkan device; nxnative's protocol) |
+| `services/` | `fs_host.c` (save data, cache storage, host files), `romfs.c` (the RomFS as the extracted folder, or read in place from the game's `.nup` package: `--romfs game.nup`), `ov_system.c` (oe, applet, account, time, settings, nifm, pl shared fonts, err, aoc, nfp, pctl as host overrides), `ov_hid.c` (nn::hid on `io/` input), `audio.c` (audren:u, aud:u, audout:u and nn::audio's output streams on `io/` audio), `ov_opus.c` (the hardware Opus decoder on libopus; built with `HOS_OPUS=1` and libopus on the link), `ov_crypto.c`, `ov_network.c` (offline sockets and ssl), `ov_online.c` (friends, ldn, nsd, eShop and the rest of nifm and ssl, offline), `ov_chat.c` (GameChat never started), `ov_time2.c` (time zone and network clock calls, the C and C++ clocks, the Switch 2 SDK musl's clock pointers), `ov_movie.c` (`movie::Decoder` on `io/media`: H.264 to NV12 in the client's buffers and AAC to PCM16, a decode thread per decoder, on the renderer's Vulkan device; nxnative's protocol) |
 
 ## Settings
 
@@ -53,6 +53,10 @@ the library reads: `TRACE` (svc, host, ipc, fs, sched, perf, all), `CONSOLE`, `T
 
 ## Not here yet
 
+NVN 2's resource model on the graphics core: `gfx_core.c` and gfx/core bind what NVN 1 games bind (textures and
+samplers per slot in bank 2, uniform buffers); an NVN 2 game's stages read texture handles from uniform data and
+storage buffers, images and texel buffers through the driver's bank 0, which the core's Vulkan back end leaves unbound
+("records not supported yet"), so Orbitals draws, presents and keeps running, but every picture is black.
 From DKB Recomp's runtime, in the order they are needed: the Vulkan back end (with the window on `io/window` and the
 shaders through `gfx/shader`),
 the movie decoders beyond H.264 + AAC in CPU output (`services/ov_movie.c`: VP9, the native texture mode), the software keyboard on `io/`, the probes that were game-free (kernel, IPC, the fs save

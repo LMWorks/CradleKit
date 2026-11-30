@@ -115,9 +115,19 @@ static void syms(void) {
     plat_once(&once, syms_once, NULL);
 }
 
+#define MV_MAX_DECS 64
+static Dec *g_decs[MV_MAX_DECS];
+static PlatMutex g_decs_lock = PLAT_MUTEX_INIT;
+
 static Dec *dec_of(Cpu *c) {
     uint64_t self = arg_x(c, 0);
-    return self ? (Dec *)(uintptr_t)LD64(self + 8) : NULL;
+    if (!self) return NULL;
+    uint64_t id = LD64(self + 8);
+    if (!id || id > MV_MAX_DECS) return NULL;
+    plat_mutex_lock_shared(&g_decs_lock);
+    Dec *d = g_decs[id - 1];
+    plat_mutex_unlock_shared(&g_decs_lock);
+    return d;
 }
 
 // The trace: the first 12 calls of each kind, then every 2^k-th (TRACE=codec: every one)
@@ -387,33 +397,36 @@ static void frame_to_slot(Dec *d, CioMediaFrame *f, Slot *s) {
         return;
     }
     int w = d->w, h = d->h;
-    size_t need = (size_t)w * h * 3 / 2;
+    size_t uw = (size_t)((w + 1) & ~1), uh = (size_t)((h + 1) / 2);
+    size_t y_bytes = (size_t)w * h, need = y_bytes + uw * uh;
     slot_reserve(s, need);
     s->bytes = need;
     d->matrix = f->matrix, d->full_range = f->full_range;
     if (!f->planes[0]) {
         if (!d->red++) rt_log("movie: [RED] an H.264 frame without CPU planes: black frame");
-        memset(s->buf, 16, (size_t)w * h);
-        memset(s->buf + (size_t)w * h, 128, need - (size_t)w * h);
+        memset(s->buf, 16, y_bytes);
+        memset(s->buf + y_bytes, 128, need - y_bytes);
         return;
     }
     int cw = f->width < w ? f->width : w, chh = f->height < h ? f->height : h;
     if (cw < w || chh < h) {
-        memset(s->buf, 16, (size_t)w * h);
-        memset(s->buf + (size_t)w * h, 128, need - (size_t)w * h);
+        memset(s->buf, 16, y_bytes);
+        memset(s->buf + y_bytes, 128, need - y_bytes);
         if (!d->red++) rt_log("movie: [RED] frame %dx%d does not match the output %dx%d: cropped / padded", f->width,
                               f->height, w, h);
     }
     for (int y = 0; y < chh; y++) memcpy(s->buf + (size_t)y * w, f->planes[0] + (size_t)y * f->strides[0], (size_t)cw);
-    uint8_t *uv = s->buf + (size_t)w * h;
+    uint8_t *uv = s->buf + y_bytes;
+    size_t uv_cw = (size_t)((cw + 1) & ~1);
+    if (uv_cw > uw) uv_cw = uw;
     if (f->format == CIO_PIX_NV12) {
-        for (int y = 0; y < (chh + 1) / 2 && y < h / 2; y++)
-            memcpy(uv + (size_t)y * w, f->planes[1] + (size_t)y * f->strides[1], (size_t)((cw + 1) & ~1));
+        for (size_t y = 0; y < (size_t)((chh + 1) / 2) && y < uh; y++)
+            memcpy(uv + y * uw, f->planes[1] + y * (size_t)f->strides[1], uv_cw);
     } else if (f->format == CIO_PIX_I420) {
-        for (int y = 0; y < (chh + 1) / 2 && y < h / 2; y++) {
-            const uint8_t *u = f->planes[1] + (size_t)y * f->strides[1], *v = f->planes[2] + (size_t)y * f->strides[2];
-            uint8_t *o = uv + (size_t)y * w;
-            for (int x = 0; x < (cw + 1) / 2; x++) o[2 * x] = u[x], o[2 * x + 1] = v[x];
+        for (size_t y = 0; y < (size_t)((chh + 1) / 2) && y < uh; y++) {
+            const uint8_t *u = f->planes[1] + y * (size_t)f->strides[1], *v = f->planes[2] + y * (size_t)f->strides[2];
+            uint8_t *o = uv + y * uw;
+            for (size_t x = 0; x < uv_cw / 2; x++) o[2 * x] = u[x], o[2 * x + 1] = v[x];
         }
     } else if (!d->red++) {
         rt_log("movie: [RED] frame format %d is not NV12 / I420", (int)f->format);
@@ -590,7 +603,17 @@ static void decoder_make(uint64_t self, int type, int fmt, int mode) {
     d->ninfree = MV_NIN;
     d->thr = plat_thread_new_ex(worker_main, d, audio ? "movie aac" : "movie h264", 1u << 20);
     if (!d->thr) rt_fatal("movie: cannot start a decode thread");
-    ST64(self + 8, (uint64_t)(uintptr_t)d);
+    uint64_t slot_id = 0;
+    plat_mutex_lock(&g_decs_lock);
+    for (int i = 0; i < MV_MAX_DECS; i++)
+        if (!g_decs[i]) {
+            g_decs[i] = d;
+            slot_id = (uint64_t)(i + 1);
+            break;
+        }
+    plat_mutex_unlock(&g_decs_lock);
+    if (!slot_id) rt_fatal("movie: decoder handle table full (%d)", MV_MAX_DECS);
+    ST64(self + 8, slot_id);
     rt_log("movie: decoder %#llx: %s on the host (io/media), output %d mode %d", (unsigned long long)self,
            audio ? "AAC to PCM16" : "H.264 to NV12", fmt, mode);
 }
@@ -605,7 +628,13 @@ static void ov_decoder_ctor3(Cpu *c) {
 
 static void decoder_free(Cpu *c) {
     uint64_t self = arg_x(c, 0);
-    Dec *d = dec_of(c);
+    if (!self) return;
+    uint64_t id = LD64(self + 8);
+    if (!id || id > MV_MAX_DECS) return;
+    plat_mutex_lock(&g_decs_lock);
+    Dec *d = g_decs[id - 1];
+    g_decs[id - 1] = NULL;
+    plat_mutex_unlock(&g_decs_lock);
     if (!d) return;
     ST64(self + 8, 0);
     rt_log("movie: %s decoder %p destroyed: %llu packets in, %llu frames out, %llu decoded; %.2f ms per frame in the "
@@ -983,9 +1012,12 @@ static int get_output(Cpu *c, Dec *d, int i, uint64_t buf) {
     uint8_t *p = (uint8_t *)(uintptr_t)GCALL(c, G.data, buf, 0, 0, 0, 0, 0);
     uint64_t cap = GCALL(c, G.cap, buf, 0, 0, 0, 0, 0);
     Slot *s = &d->out[i];
+    plat_mutex_lock(&d->mu);
     size_t need;
     if (d->audio) need = s->pic ? s->bytes : 0;
     else need = (size_t)(d->w > 0 ? d->w : 1920) * (d->h > 0 ? d->h : 1080) * 3 / 2;
+    int has_pic = s->pic;
+    plat_mutex_unlock(&d->mu);
     if (need && (!p || cap < need)) {
         rt_log("movie: [RED] the client's output buffer is %llu bytes, this output needs %zu", (unsigned long long)cap,
                need);
@@ -994,6 +1026,8 @@ static int get_output(Cpu *c, Dec *d, int i, uint64_t buf) {
     if (need) {
         mem_touch((uintptr_t)p, need);
         mem_thaw((uintptr_t)p, need);
+        plat_mutex_lock(&d->mu);
+        has_pic = s->pic;
         if (s->pic && s->buf && s->bytes >= need) {
             memcpy(p, s->buf, need);
         } else {   // no picture (the end-of-stream output): black
@@ -1001,10 +1035,11 @@ static int get_output(Cpu *c, Dec *d, int i, uint64_t buf) {
             memset(p, 16, y);
             memset(p + y, 128, need - y);
         }
+        plat_mutex_unlock(&d->mu);
     }
     GCALL(c, G.set_range, buf, 0, (uint64_t)(uint32_t)need, 0, 0, 0);
     MV_TRACE(12, "GetOutputBuffer (%s) index %d -> %zu bytes%s", d->audio ? "AAC" : "H.264", i, need,
-             s->pic ? "" : " (no frame)");
+             has_pic ? "" : " (no frame)");
     return 0;
 }
 

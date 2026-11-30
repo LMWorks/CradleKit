@@ -275,7 +275,13 @@ static int zero_range(uint64_t addr, uint64_t n) {
 int plat_mem_decommit(uint64_t addr, uint64_t n) {
     if (!n) return 1;
     plat_mutex_lock(&vm_lock);
-    int ok = pstate && addr < PS_LIMIT && n <= PS_LIMIT - addr && zero_range(addr, n) && ps_apply(addr, n, PS_RESERVED);
+    int ok = 0;
+    if (pstate && addr < PS_LIMIT && n <= PS_LIMIT - addr) {
+        uint64_t a0 = addr & ~(PG - 1);
+        uint64_t a1 = (addr + n + PG - 1) & ~(PG - 1);
+        if (a1 >= a0 && a1 <= PS_LIMIT)
+            ok = zero_range(a0, a1 - a0) && ps_apply(a0, a1 - a0, PS_RESERVED);
+    }
     plat_mutex_unlock(&vm_lock);
     return ok;
 }

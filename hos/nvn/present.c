@@ -204,10 +204,12 @@ static void series_shot(const tex_t *t, uint64_t n) {
         full = cfg_get("SHOTS_FULL") != NULL;
         const char *e = cfg_get("SHOTS");
         double wl, wh, ws;
-        if (e && e[0] == 'w' && sscanf(e + 1, "%lf-%lf:%lf", &wl, &wh, &ws) == 3 && ws > 0)   // world-clock seconds
-            world = 1, lo = (unsigned long long)(wl * 1e6), hi = (unsigned long long)(wh * 1e6),
-            step = (unsigned long long)(ws * 1e6), next = lo;
-        else if (!e || sscanf(e, "%llu-%llu:%llu", &lo, &hi, &step) != 3 || !step) hi = 0;
+        if (e && e[0] == 'w' && sscanf(e + 1, "%lf-%lf:%lf", &wl, &wh, &ws) == 3 && wl >= 0 && wh >= wl && ws > 0) {
+            unsigned long long st = (unsigned long long)(ws * 1e6);
+            if (st > 0)
+                world = 1, lo = (unsigned long long)(wl * 1e6), hi = (unsigned long long)(wh * 1e6), step = st, next = lo;
+            else hi = 0;
+        } else if (!e || sscanf(e, "%llu-%llu:%llu", &lo, &hi, &step) != 3 || !step) hi = 0;
         dir = cfg_get("SHOTS_DIR") ? cfg_get("SHOTS_DIR") : ".";
         if (hi) plat_file_mkdir_p(dir);
         parsed = 1;

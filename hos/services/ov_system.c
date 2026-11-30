@@ -496,9 +496,10 @@ static void ov_cached_account(Cpu *c) {
 static void ov_last_opened_user(Cpu *c) {
     Uid *out = arg_p(c, 0);
     if (!out) rt_fatal("nn::account::GetLastOpenedUser: null output");
-    plat_mutex_lock_shared(&account_lock);
+    plat_mutex_lock(&account_lock);
+    load_uid();
     *out = local;
-    plat_mutex_unlock_shared(&account_lock);
+    plat_mutex_unlock(&account_lock);
     ret_x(c, 0);
 }
 
@@ -870,7 +871,10 @@ static void ov_font_address(Cpu *c) {
 static void ov_font_size(Cpu *c) {
     int64_t t = font_type(c, "GetSharedFontSize");
     font_data(c, "GetSharedFontSize", t);
-    ret_x(c, fonts.size[t]);
+    plat_mutex_lock_shared(&fonts.lock);
+    uint64_t sz = fonts.size[t];
+    plat_mutex_unlock_shared(&fonts.lock);
+    ret_x(c, sz);
 }
 
 // ==== registration

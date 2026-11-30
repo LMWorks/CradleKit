@@ -373,7 +373,7 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
             if (h + HPG > hi) hi = h + HPG;
         }
     }
-    if (got != UINT64_MAX && lo < hi && !hp_apply(lo, hi)) got = UINT64_MAX;
+    if (lo < hi && !hp_apply(lo, hi)) got = UINT64_MAX;
     plat_mutex_unlock(&vm_lock);
     return got;
 }

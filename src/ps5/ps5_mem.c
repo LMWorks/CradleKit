@@ -621,7 +621,7 @@ static uint64_t written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max
                 if (h + HPG > hi) hi = h + HPG;
             }
         }
-        if (got != UINT64_MAX && lo < hi && apply_prot(m, lo, hi)) got = UINT64_MAX;
+        if (lo < hi && apply_prot(m, lo, hi)) got = UINT64_MAX;
         unlock_gib(g);
         if (got == UINT64_MAX) return got;
         a = stop > a ? a : stop;

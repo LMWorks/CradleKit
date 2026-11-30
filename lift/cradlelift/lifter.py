@@ -368,6 +368,15 @@ class Lifter:
             if crn == 3 and op1 == 3 and rt == 31:  # barriers
                 if op2 == 2:
                     return Insn('op', 'c->excl_addr = ~0ull;')
+                if self.opt.barriers == 'typed':
+                    # options.barriers: DMB/DSB by what they order (CRm's low bits: 1 loads, 2 stores, 3 or 0 all), ISB
+                    # (no memory ordering) a compiler barrier
+                    if op2 == 6:
+                        return Insn('op', '__atomic_signal_fence(__ATOMIC_SEQ_CST);')
+                    if op2 in (4, 5) and crm & 3 == 1:
+                        return Insn('op', '__atomic_thread_fence(__ATOMIC_ACQUIRE);')
+                    if op2 in (4, 5) and crm & 3 == 2:
+                        return Insn('op', '__atomic_thread_fence(__ATOMIC_RELEASE);')
                 return Insn('op', '__atomic_thread_fence(__ATOMIC_SEQ_CST);')
             raise Unsupported(f'pstate/system {w:08x}')
         if op0 == 1:  # SYS

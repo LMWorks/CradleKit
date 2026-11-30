@@ -84,6 +84,20 @@ class Emitted(unittest.TestCase):
         self.assertIn('__ATOMIC_SEQ_CST', lift(self.STLR).code)
         self.assertEqual(lift(self.STLR, stlr='release').code, 'stl64(c->x[2], c->x[1]);')
 
+    def test_barriers(self):
+        # options.barriers: DMB ISH, ISHLD, ISHST, DSB SY, ISB, CLREX
+        words = {0xD5033BBF: 'SEQ_CST', 0xD50339BF: 'ACQUIRE', 0xD5033ABF: 'RELEASE', 0xD5033F9F: 'SEQ_CST',
+                 0xD5033FDF: 'signal'}
+        for w in words:
+            self.assertEqual(lift(w).code, '__atomic_thread_fence(__ATOMIC_SEQ_CST);')
+        for w, want in words.items():
+            code = lift(w, barriers='typed').code
+            self.assertIn('__atomic_signal_fence' if want == 'signal' else f'__atomic_thread_fence(__ATOMIC_{want})',
+                          code, hex(w))
+        self.assertEqual(lift(0xD503305F, barriers='typed').code, 'c->excl_addr = ~0ull;')
+        with self.assertRaises(OptionError):
+            Options(barriers='acquire')
+
     def test_abi(self):
         self.assertEqual((Options().abi, Options().abi_cc, Options().abi_regs), ('c', 'c', 3))
         for bad in ({'abi': 'fast'}, {'abi_cc': 'swift'}, {'abi_regs': 0}, {'abi_regs': 24},

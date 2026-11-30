@@ -155,6 +155,14 @@ class Options:
     # is always exact). Needs fpsr: it saves the per-operation FPSR work that options.fpsr adds.
     fast_fp: bool = False
     fast_fp_min: int = 8
+    # Memory barriers. 'seq_cst' (default, the originals' output): every DMB, DSB and ISB is a sequentially consistent
+    # fence (MFENCE on x86-64, DMB ISH on AArch64). 'typed': as the barrier orders: DMB/DSB LD (CRm 1, 5, 9, 13) an
+    # acquire fence and DMB/DSB ST (CRm 2, 6, 10, 14) a release fence, which are compiler barriers only on x86-64 (TSO
+    # keeps those orders) and DMB ISHLD / DMB ISH on AArch64; the full ones stay seq_cst; ISB, which orders no memory
+    # access, a compiler barrier. Bananza 458752 has 296 DMB ISHLD and 23 DMB ISHST (main and sdk), each an MFENCE on
+    # x86-64 under 'seq_cst'. Unlike STLR (options.stlr), no ARM ordering is lost: an acquire fence orders earlier
+    # loads before later loads and stores, a release fence earlier loads and stores before later stores.
+    barriers: str = 'seq_cst'
     # ---- calling convention of the lifted functions (shared-platform-plan.md 3.10, stage 1 of the move to LLVM) ------
     # 'c' (default): every lifted function is `void f(Cpu *c)`, the guest registers travel through the Cpu at every
     # call and return (regs.py: spilled before, reloaded after). 'pinned': the first abi_regs registers of
@@ -201,6 +209,8 @@ class Options:
             raise OptionError("loop_poll_scope = 'barrier' needs loop_barrier")
         if not self.cntfrq.strip():
             raise OptionError('cntfrq is empty')
+        if self.barriers not in ('seq_cst', 'typed'):
+            raise OptionError(f"barriers = {self.barriers!r}: 'seq_cst' or 'typed'")
         if self.abi not in ('c', 'pinned'):
             raise OptionError(f"abi = {self.abi!r}: 'c' or 'pinned'")
         if self.abi_cc not in ('preserve_none', 'c'):

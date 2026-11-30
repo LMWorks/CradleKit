@@ -16,6 +16,7 @@ static uint32_t div_up(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 // The block height or depth a level uses: the image's, lowered while one GOB row (unit) times half of it covers dim
 static uint8_t level_tile(uint32_t shift, uint32_t unit, uint32_t dim) {
     if (!shift) return 0;
+    if (shift > 5) shift = 5;
     uint32_t x = unit << (shift - 1);
     if (x >= dim)
         while (--shift) {
@@ -137,7 +138,9 @@ static int texels(uint8_t *base, const CgImage *img, const CgView *view, const C
     for (uint32_t z = 0; z < nz; z++) {
         uint32_t slice = is3d ? (uint32_t)r->z + z : 0, layer = is3d ? layer0 : layer0 + (uint32_t)r->z + z;
         if (layer >= layers) return 0;
-        uint8_t *lvl = base + (uint64_t)layer * img->layer_size + L.offset;
+        uint64_t lvl_off = (uint64_t)layer * img->layer_size + L.offset;
+        if (img->size && (lvl_off > img->size || L.size > img->size - lvl_off)) return 0;
+        uint8_t *lvl = base + lvl_off;
         for (uint32_t y = 0; y < bh; y++) {
             uint8_t *l = lin + z * img_bytes + y * row_bytes;
             if (img->linear) {
@@ -148,9 +151,16 @@ static int texels(uint8_t *base, const CgImage *img, const CgView *view, const C
                 continue;
             }
             for (uint32_t x = 0; x < bw; x++) {
-                uint8_t *b = lvl + bl_offset(L, (bx0 + x) * f.bpb, by0 + y, slice);
-                if (TO_STORAGE) memcpy(b, l + (size_t)x * f.bpb, f.bpb);
-                else memcpy(l + (size_t)x * f.bpb, b, f.bpb);
+                uint32_t xoff = (bx0 + x) * f.bpb, rem = f.bpb;
+                uint8_t *lp = l + (size_t)x * f.bpb;
+                while (rem) {
+                    uint32_t chunk = 16 - (xoff & 15);
+                    if (chunk > rem) chunk = rem;
+                    uint8_t *b = lvl + bl_offset(L, xoff, by0 + y, slice);
+                    if (TO_STORAGE) memcpy(b, lp, chunk);
+                    else memcpy(lp, b, chunk);
+                    xoff += chunk, lp += chunk, rem -= chunk;
+                }
             }
         }
     }

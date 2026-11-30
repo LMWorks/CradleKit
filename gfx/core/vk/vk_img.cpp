@@ -114,6 +114,7 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     if ((d->target == 8 || d->target == 9) && layers % 6 == 0) ci.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    if (is3d) ci.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
     ci.imageType = is3d ? VK_IMAGE_TYPE_3D : is1d ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D;
     ci.format = fmt;
     ci.extent = {d->width ? d->width : 1, is1d ? 1 : (d->height ? d->height : 1), is3d ? (d->depth ? d->depth : 1) : 1};
@@ -386,20 +387,30 @@ void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im) {
 
 VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment) {
     CgView vw;
-    if (view) vw = *view;
-    else memset(&vw, 0, sizeof vw), vw.target = 0xff;
+    memset(&vw, 0, sizeof vw);
+    if (view) {
+        vw = *view;
+        vw.pad_[0] = vw.pad_[1] = 0;
+    } else {
+        vw.target = 0xff;
+    }
     uint64_t k = fnv(&vw, sizeof vw, (uint64_t)attachment + 1);
     auto it = im->views.find(k);
     if (it != im->views.end()) return it->second;
     uint32_t target = vw.target != 0xff ? vw.target : im->d.target;
     uint32_t levels = im->d.levels ? im->d.levels : 1;
-    uint32_t nl = vw.levels ? vw.levels : levels - vw.base_level;
-    uint32_t na = vw.layers ? vw.layers : im->layers - vw.base_layer;
+    uint32_t base_level = vw.base_level < levels ? vw.base_level : levels - 1;
+    uint32_t nl = vw.levels ? vw.levels : levels - base_level;
+    if (nl > levels - base_level) nl = levels - base_level;
     if (attachment) nl = 1;
+    int is3d = im->d.target == 2;
+    uint32_t avail_layers = is3d && attachment ? mip_w(im->d.depth ? im->d.depth : 1, base_level) : im->layers;
+    uint32_t base_layer = vw.base_layer < avail_layers ? vw.base_layer : avail_layers - 1;
+    uint32_t na = vw.layers ? vw.layers : avail_layers - base_layer;
+    if (na > avail_layers - base_layer) na = avail_layers - base_layer;
     VkImageViewCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     ci.image = im->img;
     ci.viewType = attachment ? (na > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D) : view_type(target, na);
-    if (im->d.target == 2 && attachment) ci.viewType = VK_IMAGE_VIEW_TYPE_3D;
     ci.format = vw.format ? vk_format_dev(v, vw.format) : im->fmt;
     if (ci.format == VK_FORMAT_UNDEFINED || im->astc_bw) ci.format = im->fmt;   // (ASTC kept as RGBA8: its format)
     static const VkComponentSwizzle sw[6] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R,
@@ -413,7 +424,7 @@ VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment) {
     VkImageAspectFlags asp = im->aspects;
     if (!attachment && asp == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
         asp = vw.ds_mode == 1 ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
-    ci.subresourceRange = {asp, vw.base_level, nl, im->d.target == 2 ? 0u : vw.base_layer, im->d.target == 2 ? 1u : na};
+    ci.subresourceRange = {asp, base_level, nl, is3d && !attachment ? 0u : base_layer, is3d && !attachment ? 1u : na};
     VkImageView out = VK_NULL_HANDLE;
     if (vkCreateImageView(v->dev, &ci, nullptr, &out)) vk_log(v, "core: vkCreateImageView failed");
     im->views[k] = out;
@@ -462,6 +473,7 @@ int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, 
     auto it = v->imgs.find(cg_image_key(d));
     if (it == v->imgs.end() || it->second->dirty == 2) return 0;
     Img *im = it->second;
+    if (im->astc_bw) return 0;   // transcoded ASTC is stored as RGBA8/BC on the GPU, not raw ASTC blocks
     FormatInfo f = format_info(d->format);
     if (!f.bpb || im->aspects != VK_IMAGE_ASPECT_COLOR_BIT) return 0;
     uint32_t level = view ? view->base_level : 0, layer = view ? view->base_layer : 0;

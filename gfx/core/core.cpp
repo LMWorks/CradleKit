@@ -269,8 +269,11 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
 int cg_core_read_image(CgCore *c, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
                        uint64_t row_bytes, uint64_t img_bytes) {
     if (c->be && c->be->read_image(c->be->self, img, view, r, dst, row_bytes, img_bytes)) return 1;
-    int h = r->h > 0 ? r->h : 1, d = r->d > 0 ? r->d : 1;
-    for (int z = 0; z < d; z++) memset(dst + (uint64_t)z * img_bytes, 0, row_bytes * (uint64_t)h);
+    FormatInfo f = img ? format_info(img->format) : FormatInfo{};
+    uint64_t bh_div = f.bh ? f.bh : 1;
+    uint64_t h = (uint64_t)(r->h > 0 ? r->h : 1), bh = (h + bh_div - 1) / bh_div;
+    int d = r->d > 0 ? r->d : 1;
+    for (int z = 0; z < d; z++) memset(dst + (uint64_t)z * img_bytes, 0, row_bytes * bh);
     return 0;
 }
 

@@ -213,7 +213,18 @@ static void dump_passes(CgCore *c, uint64_t batch) {
         for (uint32_t k = 0; k < s.passes[p].ncolor; k++) {
             if (!s.passes[p].has_color[k]) continue;
             const Attach &a = s.passes[p].color[k];
-            if (format_info(a.img.format).bpb != 4 || format_info(a.img.format).bw != 1) continue;
+            const FormatInfo fi = format_info(a.img.format);
+            if (fi.bw != 1 || !fi.bpb) continue;
+            if (fi.bpb != 4) {   // (other formats: how much of it is not zero, for the log)
+                std::vector<uint8_t> raw((size_t)a.w * a.h * fi.bpb);
+                CgRegion r = {0, 0, 0, (int)a.w, (int)a.h, 1};
+                if (!c->be->read_image(c->be->self, &a.img, &a.view, &r, raw.data(), (uint64_t)a.w * fi.bpb, raw.size())) continue;
+                size_t nz = 0;
+                for (uint8_t b : raw) nz += b != 0;
+                core_log(c, "core: dump pass %zu colour %u: format %#x, %ux%u at %#llx, %u draws, %.1f%% of its bytes not zero", p, k,
+                         a.img.format, a.w, a.h, (unsigned long long)a.img.addr, s.passes[p].draws, 100.0 * nz / (raw.size() ? raw.size() : 1));
+                continue;
+            }
             std::vector<uint8_t> px((size_t)a.w * a.h * 4);
             CgRegion r = {0, 0, 0, (int)a.w, (int)a.h, 1};
             if (!c->be->read_image(c->be->self, &a.img, &a.view, &r, px.data(), (uint64_t)a.w * 4, px.size())) continue;

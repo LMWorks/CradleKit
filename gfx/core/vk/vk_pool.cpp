@@ -9,6 +9,7 @@
 // bind and partially bound; entries are written at the start of the batch after they were registered, as the console's
 // GPU reads its pools when it runs (a game does not rewrite an entry the GPU still uses).
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "vk_int.h"
 
@@ -201,6 +202,12 @@ static void pool_fill(Vk *v, VkCommandBuffer cb, PoolWrites &wr) {
         v->pool_dummy[k] = vk_img_get(v, &d, 0);
         if (!v->pool_dummy[k]) continue;
         vk_img_prepare(v, cb, v->pool_dummy[k]);
+        if (getenv("CG_DIAG_DUMMY_MAGENTA") && v->pool_dummy[k]->d.samples <= 1) {   // (diagnosis: stand-ins visible)
+            VkClearColorValue m = {{1, 0, 1, 1}};
+            VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+            vkCmdClearColorImage(cb, v->pool_dummy[k]->img, VK_IMAGE_LAYOUT_GENERAL, &m, 1, &all);
+            vk_barrier_all(cb);
+        }
         sampled[k] = vk_img_view(v, v->pool_dummy[k], nullptr, 0);
         if (k < 5) storage[k] = vk_img_view(v, v->pool_dummy[k], nullptr, 2);
     }

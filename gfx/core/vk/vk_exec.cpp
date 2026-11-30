@@ -326,7 +326,8 @@ void set_dynamic(Enc &e) {
         if (!(v->statics & PS_WRITE_MASK)) vkCmdSetColorWriteMaskEXT(cb, 0, 8, m);
     }
     if (d & D_DS) {
-        vkCmdSetDepthTestEnable(cb, s.ds[0]);
+        static const int no_depth = getenv("CG_DIAG_NO_DEPTH") != nullptr;   // (diagnosis: depth tests off)
+        vkCmdSetDepthTestEnable(cb, no_depth ? 0 : s.ds[0]);
         vkCmdSetDepthWriteEnable(cb, s.ds[1]);
         vkCmdSetDepthCompareOp(cb, cmp(s.ds[2]));
         vkCmdSetDepthBoundsTestEnable(cb, VK_FALSE);
@@ -409,6 +410,7 @@ int set_vertex(Enc &e, const Program *p) {
 }
 
 uint8_t *emu_alloc(Enc &e, uint64_t n, Enc::EmuBuf *out, int zero);
+std::vector<uint64_t> trace_storage;   // (diagnosis: storage buffers a traced frame's stages read, their GPU bytes logged)
 
 // The bytes a stage's bank is given inline (CG_REC_CONST), NULL none
 const State::Inline *inline_bank(const Enc &e, int ss, uint32_t bank) {
@@ -417,15 +419,28 @@ const State::Inline *inline_bank(const Enc &e, int ss, uint32_t bank) {
     return nullptr;
 }
 
-// A storage buffer whose address and size a stage reads from an inline bank ({u64 address, u32 size} at the offset):
+// A storage buffer whose address and size a stage reads from an inline bank or a bound uniform range in CPU-visible
+// memory ({u64 address, u32 size} at the offset):
 // bound from the storage alignment below the address, as the translation finds the buffer's base (Eden's storage
 // buffer pass aligns the address it reads down), to its size or its pool's end. 0: not known there
 int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDescriptorBufferInfo *out) {
     const State::Inline *k = inline_bank(e, ss, res.bank);
-    if (!k || (uint64_t)res.offset + 12 > k->size) return 0;
     uint64_t addr;
     uint32_t size;
-    memcpy(&addr, k->data + res.offset, 8), memcpy(&size, k->data + res.offset + 8, 4);
+    if (k && (uint64_t)res.offset + 12 <= k->size) {
+        memcpy(&addr, k->data + res.offset, 8), memcpy(&size, k->data + res.offset + 8, 4);
+    } else if (!k && res.bank >= 3 && res.bank - 3 < CG_MAX_UBO) {
+        // a bound uniform range (NVN 2 compute's own uniform data holds buffer addresses too): its bytes as the CPU
+        // has them in a CPU-visible pool, which is what the batch uploads before its work (the game writes its uniform
+        // data before it submits)
+        const CgRange &u = e.s.ubo[ss][res.bank - 3];
+        const PoolBuf *pb = u.size >= (uint64_t)res.offset + 12 ? vk_mem_find(e.v, u.addr + res.offset, 12) : nullptr;
+        if (!pb || !pb->cpu_visible) return 0;
+        memcpy(&addr, (const void *)(uintptr_t)(u.addr + res.offset), 8);
+        memcpy(&size, (const void *)(uintptr_t)(u.addr + res.offset + 8), 4);
+    } else {
+        return 0;
+    }
     const PoolBuf *pb = addr ? vk_mem_find(e.v, addr, 1) : nullptr;
     if (!pb) return 0;
     uint64_t align = e.v->props.limits.minStorageBufferOffsetAlignment ? e.v->props.limits.minStorageBufferOffsetAlignment : 16;
@@ -434,6 +449,10 @@ int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDescripto
     if (want > room) want = room;
     if (want > e.v->props.limits.maxStorageBufferRange) want = e.v->props.limits.maxStorageBufferRange / 4 * 4;
     *out = {pb->buf, base, want};
+    if (e.b->trace && trace_storage.size() < 16) trace_storage.push_back(addr);
+    if (e.b->trace)
+        vk_log(e.v, "core:   storage c%u+%#x: %#llx (%u bytes) -> pool %#llx +%#llx, %llu bytes", res.bank, res.offset,
+               (unsigned long long)addr, size, (unsigned long long)pb->addr, (unsigned long long)base, (unsigned long long)want);
     return 1;
 }
 
@@ -502,6 +521,17 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
             if (!storage_from_inline(e, ss, res, &bi[n])) {
                 Enc::EmuBuf sink;
                 e.storage_unresolved++;
+                {
+                    static int told;
+                    const State::Inline *k = inline_bank(e, ss, res.bank);
+                    uint64_t addr = 0;
+                    uint32_t size = 0;
+                    if (k && (uint64_t)res.offset + 12 <= k->size) memcpy(&addr, k->data + res.offset, 8), memcpy(&size, k->data + res.offset + 8, 4);
+                    if (told++ < 40)
+                        vk_log(v, "core: storage buffer not found: program %u stage %d c%u+%#x (%s, %u bytes inline) address %#llx size %u%s",
+                               p->id, st, res.bank, res.offset, k ? "inline" : "not inline", k ? k->size : 0,
+                               (unsigned long long)addr, size, addr && !vk_mem_find(v, addr, 1) ? " in no pool" : "");
+                }
                 if (!emu_alloc(e, 65536, &sink, 1)) continue;
                 bi[n] = {sink.b, sink.off, sink.size};
             }
@@ -894,8 +924,11 @@ void dispatch(Enc &e, const CgRecHdr *h) {
     VkDeviceSize ioff = 0;
     if (!why && d->ind && !buf_of(v, d->ind, 12, &ib, &ioff)) why = "indirect arguments in no pool";
     if (why) {
-        static int told;
-        if (told++ < 8) vk_log(v, "core: dispatch skipped: compute program %u %s", e.s.cprogram, why);
+        static uint64_t told[64];   // (a line for each program and reason, the first 64)
+        uint64_t key = (uint64_t)e.s.cprogram << 32 | (uint32_t)(uintptr_t)why;
+        int seen = 0, n = 0;
+        for (uint64_t k : told) seen |= k == key, n += k != 0;
+        if (!seen && n < 64) told[n] = key, vk_log(v, "core: dispatch skipped: compute program %u %s", e.s.cprogram, why);
         e.dispatches_skipped++;
         return;
     }
@@ -1060,10 +1093,25 @@ void draw(Enc &e, const CgRecHdr *h) {
                     const State::Inline *k = res.bank == 2 ? inline_bank(e, st, 2) : nullptr;
                     uint32_t hh = 0;
                     if (k && res.offset + 4 <= k->size) memcpy(&hh, k->data + res.offset, 4);
+                    if (!k && res.bank >= 3 && res.bank - 3 < CG_MAX_UBO) {   // (the CPU's bytes of a uniform bank)
+                        const CgRange u = s.ubo[st][res.bank - 3];
+                        const PoolBuf *pb = u.size > res.offset + 4 ? vk_mem_find(e.v, u.addr + res.offset, 4) : nullptr;
+                        if (pb && pb->cpu_visible) memcpy(&hh, (const void *)(uintptr_t)(u.addr + res.offset), 4), k = &s.cbank[0][0];
+                    }
                     const TexEntry *t = k ? e.b->bt->texture(handle_tex(hh)) : nullptr;
-                    vk_log(e.v, "core:   stage %d pool binding %u: kind %u, handle from c%u+%#x%s%#x -> %s %ux%u fmt %#x", st,
-                           res.binding, res.kind, res.bank, res.offset, k ? " = " : " (in GPU memory) ", hh,
-                           t ? "texture" : "-", t ? t->img.width : 0, t ? t->img.height : 0, t ? t->img.format : 0);
+                    const PoolBuf *tp = t ? vk_mem_find(e.v, t->img.addr, 1) : nullptr;
+                    if (t && tp && tp->cpu_visible) {   // (how much of its storage the CPU sees is not zero)
+                        uint64_t n = t->img.size < 65536 ? t->img.size : 65536, nz = 0;
+                        for (uint64_t q = 0; q < n; q++) nz += ((const uint8_t *)(uintptr_t)t->img.addr)[q] != 0;
+                        Img *im = vk_img_get(e.v, &t->img, 0);
+                        vk_log(e.v, "core:     its storage: %llu of the first %llu bytes not zero; image %s gpu_written %d", (unsigned long long)nz,
+                               (unsigned long long)n, im ? "made" : "NONE", im ? im->gpu_written : -1);
+                    }
+                    vk_log(e.v, "core:   stage %d pool binding %u: kind %u, handle from c%u+%#x%s%#x -> %s %ux%u fmt %#x target %u at %#llx%s",
+                           st, res.binding, res.kind, res.bank, res.offset, k ? " = " : " (in GPU memory) ", hh,
+                           t ? "texture" : "-", t ? t->img.width : 0, t ? t->img.height : 0, t ? t->img.format : 0,
+                           t ? t->img.target : 0, t ? (unsigned long long)t->img.addr : 0ull,
+                           !t ? "" : !tp ? " (in no pool)" : tp->cpu_visible ? " (CPU-visible)" : " (GPU-only)");
                 }
             }
     }
@@ -1319,7 +1367,7 @@ void vk_exec_free(Vk *v) {
     v->exec_state = nullptr;
 }
 
-struct Snap { uint32_t w, h, pass; VkBuffer buf; Alloc a; };
+struct Snap { uint32_t w, h, pass, bpp; VkBuffer buf; Alloc a; };
 static std::vector<Snap> snaps;   // diagnosis only (CORE_DUMP_FRAME): never on a normal batch
 
 void vk_execute(Vk *v, Batch &b) {
@@ -1404,13 +1452,30 @@ void vk_execute(Vk *v, Batch &b) {
             v->cur_in_pass = 0;
             barrier(e);
             const Pass &ps = b.s->passes[it.pass];
-            if (b.trace && ps.ncolor && ps.has_color[0] && format_info(ps.color[0].img.format).bpb == 4 && snaps.size() < 64) {
+            if (b.trace && ps.has_depth && snaps.size() < 64) {   // diagnosis: its depth as the pass left it (32-bit float)
+                Img *im = vk_img_get(v, &ps.depth.img, 1);
+                if (im && im->fmt == VK_FORMAT_D32_SFLOAT_S8_UINT || (im && im->fmt == VK_FORMAT_D32_SFLOAT)) {
+                    Snap sn;
+                    sn.w = ps.w, sn.h = ps.h, sn.pass = it.pass + 1000, sn.bpp = 4;
+                    sn.buf = vk_buffer(v, (uint64_t)sn.w * sn.h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &sn.a);
+                    if (sn.buf) {
+                        VkBufferImageCopy c = {0, 0, 0, {VK_IMAGE_ASPECT_DEPTH_BIT, ps.depth.view.base_level, 0, 1}, {0, 0, 0}, {sn.w, sn.h, 1}};
+                        vkCmdCopyImageToBuffer(f.cb, im->img, VK_IMAGE_LAYOUT_GENERAL, sn.buf, 1, &c);
+                        vk_barrier_all(f.cb);
+                        snaps.push_back(sn);
+                    }
+                }
+            }
+            if (b.trace && ps.ncolor && ps.has_color[0] && (format_info(ps.color[0].img.format).bpb == 4 || format_info(ps.color[0].img.format).bpb == 8) &&
+                format_info(ps.color[0].img.format).bw == 1 && snaps.size() < 64) {
                 // diagnosis: the pass's first colour attachment as this pass left it
                 Img *im = vk_img_get(v, &ps.color[0].img, 1);
                 if (im) {
                     Snap sn;
                     sn.w = ps.w, sn.h = ps.h, sn.pass = it.pass;
-                    sn.buf = vk_buffer(v, (uint64_t)sn.w * sn.h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    sn.bpp = format_info(ps.color[0].img.format).bpb;
+                    sn.buf = vk_buffer(v, (uint64_t)sn.w * sn.h * sn.bpp, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &sn.a);
                     if (sn.buf) {
                         VkBufferImageCopy c = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, ps.color[0].view.base_level, 0, 1}, {0, 0, 0}, {sn.w, sn.h, 1}};
@@ -1465,15 +1530,17 @@ void vk_execute(Vk *v, Batch &b) {
         const char *dir = getenv("CG_VK_SNAP_DIR");
         for (Snap &sn : snaps) {
             char path[512];
-            snprintf(path, sizeof path, "%s/snap-p%02u.rgba", dir ? dir : ".", sn.pass);
+            snprintf(path, sizeof path, "%s/snap-p%02u-%ubpp.raw", dir ? dir : ".", sn.pass, sn.bpp);
             if (FILE *fo = fopen(path, "wb")) {
                 uint32_t wh[2] = {sn.w, sn.h};
-                fwrite(wh, 4, 2, fo), fwrite(sn.a.map, 4, (size_t)sn.w * sn.h, fo), fclose(fo);
+                fwrite(wh, 4, 2, fo), fwrite(sn.a.map, sn.bpp, (size_t)sn.w * sn.h, fo), fclose(fo);
             }
             vkDestroyBuffer(v->dev, sn.buf, nullptr), vkFreeMemory(v->dev, sn.a.mem, nullptr);
         }
         snaps.clear();
-        uint64_t addrs[2] = {e.s.ubo[CG_STAGE_VS][0].addr, e.s.vb[0].addr};
+        std::vector<uint64_t> addrs = {e.s.ubo[CG_STAGE_VS][0].addr, e.s.vb[0].addr};
+        addrs.insert(addrs.end(), trace_storage.begin(), trace_storage.end());
+        trace_storage.clear();
         for (uint64_t a : addrs) {
             VkBuffer src;
             VkDeviceSize off;

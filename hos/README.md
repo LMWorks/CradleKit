@@ -40,7 +40,7 @@ A per-generation choice that is not a field yet (NVN 1 or NVN 2, the timestamp u
 | `loader/` | `loader.c`: NSO loading at the layout bases, dynamic linking with the overrides, `--probe-loader` |
 | `ipc/` | `ipc.c`: in-process HIPC/CMIF/TIPC, `sm:`, the service table (`IPC_SERVICE`) |
 | `nvn/` | The NVN API (both generations; NVN 1 by default, NVN 2's procs and behaviour when `HosGame.generation` is `HOS_SWITCH2`): `nvn_api_core.c`, `nvn_api_obj.c`, `nvn_api_cmd.c` (command recording), `nvn_api_nvn2.c`, `nvn_ext.c`, `nvn_procs.c` with the proc tables, `nvn_tex.c` (block-linear layout), `gfx_c0.c`; `gfx_null.c` the back end without a GPU and the back-end choice; `gfx_core.c` the back end on CradleKit's graphics core (gfx/core: the recordings in its format at submit, the bindless table, programs, pools; `GPU=null` keeps the null one; `CORE_*` settings in its header); `present.c` (pacing, game clocks, --seconds and shots, the vsync clock without a window); `ov_gfx.c` (nv, vi, nvnBootstrapLoader); `cap_hos.c` (the NVN capture's recorder host and replay adapter: `CAPTURE=<file>`, `--replay`, `--cap`; gfx/cap); `gfx.h` the back-end interface |
-| `services/` | `fs_host.c` (save data, cache storage, host files), `romfs.c` (the RomFS as the extracted folder), `ov_system.c` (oe, applet, account, time, settings, nifm, pl shared fonts, err, aoc, nfp, pctl as host overrides), `ov_hid.c` (nn::hid on `io/` input), `audio.c` (audren:u, aud:u, audout:u on `io/` audio), `ov_crypto.c`, `ov_network.c` (offline sockets and ssl), `ov_movie.c` (`movie::Decoder` on `io/media`: H.264 to NV12 in the client's buffers and AAC to PCM16, a decode thread per decoder, on the renderer's Vulkan device; nxnative's protocol) |
+| `services/` | `fs_host.c` (save data, cache storage, host files), `romfs.c` (the RomFS as the extracted folder, or read in place from the game's `.nup` package: `--romfs game.nup`), `ov_system.c` (oe, applet, account, time, settings, nifm, pl shared fonts, err, aoc, nfp, pctl as host overrides), `ov_hid.c` (nn::hid on `io/` input), `audio.c` (audren:u, aud:u, audout:u on `io/` audio), `ov_crypto.c`, `ov_network.c` (offline sockets and ssl), `ov_movie.c` (`movie::Decoder` on `io/media`: H.264 to NV12 in the client's buffers and AAC to PCM16, a decode thread per decoder, on the renderer's Vulkan device; nxnative's protocol) |
 
 ## Settings
 
@@ -48,7 +48,7 @@ A per-generation choice that is not a field yet (NVN 1 or NVN 2, the timestamp u
 the library reads: `TRACE` (svc, host, ipc, fs, sched, perf, all), `CONSOLE`, `TIMER_1MS`, `ASSUME_FOCUS`, `LANG`,
 `LOCALE`, `OPERATION_MODE`, `APP_POOL`, `ASYNC_PREEMPT`, `FREE_CORES`, `STALL_DUMP`, `SPIN`, `SPIN_HANDOFF_US`,
 `SCHED_HANDOFF`, `CORE_DIAG`, `CORE_WAITS`, `MUTEX_SPIN`, `HEAP_LAZY`, `FRZ_LAZY`, `REEXEC`, `SVC_SLOW`,
-`HOSTFN_FAST`, `SHARED_FONTS`, `EXEFS`, `ROMFS`, `PROFILE_DIR`, `MOVIE_DEVICE` (`own`: io/media picks its devices), `MOVIE_DECODER` (`software`: H.264 in software); the capture's `CAPTURE`, `CAPTURE_AT`, `CAPTURE_FRAMES`,
+`HOSTFN_FAST`, `SHARED_FONTS`, `EXEFS`, `ROMFS` (a folder or a `.nup`), `PROFILE_DIR`, `MOVIE_DEVICE` (`own`: io/media picks its devices), `MOVIE_DECODER` (`software`: H.264 in software); the capture's `CAPTURE`, `CAPTURE_AT`, `CAPTURE_FRAMES`,
 `CAPTURE_IMAGE`, `CAPTURE_VERIFY`, `CAPTURE_GPU`, `CAPTURE_SCOPE`, `REPLAY_SERIAL` (`nvn/cap_hos.c`).
 
 ## Not here yet

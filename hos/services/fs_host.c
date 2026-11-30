@@ -1123,15 +1123,24 @@ static uint32_t delete_recursive(const char *path) {
 }
 
 static uint32_t open_directory(uint64_t *out, const char *path, int mode) {
-    char p[PATH_CAP];
-    // The RomFS is a host folder too (romfs.c): its listing is the folder's
-    uint32_t r = romfs_owns(path) ? romfs_host_path(path, p, sizeof p) : host_path(path, p, sizeof p);
-    if (r) return r;
-    if (!out || mode < 1 || mode > 3) return FS_R_INVALID_ARGUMENT;
-    if (plat_fs_kind(p) != PLAT_FS_DIR) return FS_R_PATH_NOT_FOUND;
-    Listing l;
-    int e = list_dir(p, &l);
-    if (e) return fs_result(e);
+    fs_trace("dir", path);
+    Listing l = {0};
+    if (romfs_owns(path)) {   // the RomFS lists itself (romfs.c): a host folder's listing, or a .nup package's
+        if (!out || mode < 1 || mode > 3) return FS_R_INVALID_ARGUMENT;
+        uint32_t r = romfs_list(path, listing_add, &l);
+        if (r) {
+            listing_free(l.e, l.n);
+            return r;
+        }
+    } else {
+        char p[PATH_CAP];
+        uint32_t r = host_path(path, p, sizeof p);
+        if (r) return r;
+        if (!out || mode < 1 || mode > 3) return FS_R_INVALID_ARGUMENT;
+        if (plat_fs_kind(p) != PLAT_FS_DIR) return FS_R_PATH_NOT_FOUND;
+        int e = list_dir(p, &l);
+        if (e) return fs_result(e);
+    }
     plat_mutex_lock(&lock);
     for (int i = 0; i < NDIRS; i++)
         if (!dirs[i].used) {

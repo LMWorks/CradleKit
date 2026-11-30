@@ -43,6 +43,9 @@ uint32_t romfs_size(int64_t *out, uint64_t h);
 void romfs_close(uint64_t h);
 uint32_t romfs_entry_type(int *out, const char *path);
 uint32_t romfs_host_path(const char *path, char *out, size_t cap);   // the host file or folder of a RomFS path
+                                                                      // (none when the RomFS is a .nup package)
+// A RomFS directory's entries through add (name, PLAT_FS_FILE or PLAT_FS_DIR, size); FS_R_PATH_NOT_FOUND for no directory
+uint32_t romfs_list(const char *path, int (*add)(const char *name, int kind, uint64_t size, void *ctx), void *ctx);
 void fs_trace(const char *what, const char *path);         // TRACE=fs: one line per open
 
 // ---- fs_host.c

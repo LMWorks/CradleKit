@@ -830,11 +830,19 @@ int plat_win_gpu_pin(uint64_t addr, uint64_t n) {
         if (a1 > W.end) a1 = W.end;
         uint64_t h0 = hidx(a0), h1 = hidx(a1 - 1) + 1;
         ok = host_commit(h0, h1);
-        for (uint64_t h = h0; h < h1 && ok; h++) {
-            if (hs_get(h) & H_ARMED) mark_protect_w(h);
-            hs_set(h, H_PINNED, H_ARMED);
+        if (ok) {
+            for (uint64_t h = h0; h < h1; h++) {
+                if (hs_get(h) & H_ARMED) mark_protect_w(h);
+                hs_set(h, 0, H_ARMED);
+            }
+            ok = apply(h0, h1, 0) && ck_os_pin(a0, a1 - a0);
+            if (ok) {
+                for (uint64_t h = h0; h < h1; h++) hs_set(h, H_PINNED, H_ARMED);
+            } else {
+                arm(h0, h1, 0);
+                apply(h0, h1, 0);
+            }
         }
-        ok = ok && apply(h0, h1, 0) && ck_os_pin(a0, a1 - a0);
     }
     unlock();
     return ok;

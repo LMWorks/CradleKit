@@ -271,6 +271,8 @@ class Lifter:
             size = 64 if sf else 32
             if N != sf:
                 raise Unsupported('bitfield N')
+            if not sf and (immr >= 32 or imms >= 32):
+                raise Unsupported('bitfield imm')
             wmask, tmask = decode_bit_masks(N, imms, immr, size, False)
             src = R(sf, rn)
             rot = f'ROR{size}({src}, {immr})' if immr else src
@@ -289,6 +291,8 @@ class Lifter:
         if op == 7:  # EXTR
             rm, lsb = bits(w, 16, 5), bits(w, 10, 6)
             size = 64 if sf else 32
+            if bits(w, 22, 1) != sf or bits(w, 21, 1) or (not sf and lsb >= 32):
+                raise Unsupported('extr')
             if lsb == 0:
                 return Insn('op', set_reg(sf, rd, R(sf, rm)))
             return Insn('op', set_reg(
@@ -681,6 +685,8 @@ class Lifter:
                     sh, amt = bits(w, 22, 2), bits(w, 10, 6)
                     if sh == 3:
                         raise Unsupported('add shift ror')
+                    if not sf and amt >= 32:
+                        raise Unsupported('add shift amount')
                     a = R(sf, rn)
                     b = shift_expr(sf, R(sf, rm), sh, amt)
                     sp_ok = False

@@ -1157,9 +1157,9 @@ static int ap_try(RtThread *w) {
     int r = AP_RETRY, in_gen = rip >= g_gen_lo && rip <= g_gen_hi;
     int lost_log = 0, unrep_log = 0;
     uint32_t lost_h = 0;
-    int lost_prio = 0;
+    int lost_prio = 0, lost_run = 0, lost_flags = 0, lost_susp = 0, lost_same = 0;
     double lost_age_ms = 0;
-    uint64_t lost_old_rip = 0, lost_cur_rip = 0;
+    uint64_t lost_old_rip = 0, lost_cur_rip = 0, lost_stub_n = 0, lost_sent_sp = 0, lost_since_ret = 0;
     uint64_t to = 0;
     if (stale && in_gen) {
         g_ap_lost++;
@@ -1171,12 +1171,10 @@ static int ap_try(RtThread *w) {
             lost_age_ms = (now - o->ap_sent_at) / 1e6;
             lost_old_rip = o->ap_rip;
             lost_cur_rip = rip;
-            rt_log("kernel: lost redirect: the stub ran %llu times since it was sent (0: the OS dropped it); sp then %#llx, now %#llx",
-                   (unsigned long long)(__atomic_load_n(&o->ap_stub_n, __ATOMIC_RELAXED) - o->ap_stub_n_sent),
-                   (unsigned long long)o->ap_sent_sp, (unsigned long long)rsp);
-            rt_log("kernel: DIAG lost: at the send run_state %d flags %#x suspend %d; %.3f ms after the stub's last return, "
-                   "%s its return pc", o->ap_send_run, o->ap_send_flags, o->ap_send_susp, o->ap_send_since_ret / 1e6,
-                   o->ap_send_same ? "AT" : "not at");
+            lost_stub_n = __atomic_load_n(&o->ap_stub_n, __ATOMIC_RELAXED) - o->ap_stub_n_sent;
+            lost_sent_sp = o->ap_sent_sp;
+            lost_run = o->ap_send_run, lost_flags = o->ap_send_flags, lost_susp = o->ap_send_susp;
+            lost_since_ret = o->ap_send_since_ret, lost_same = o->ap_send_same;
         }
         o->ap_pending = 0;
     }
@@ -1226,13 +1224,18 @@ static int ap_try(RtThread *w) {
         g_ap_sent++;
         r = AP_SENT;
     }
-    if (lost_log)
+    if (lost_log) {
+        rt_log("kernel: lost redirect: the stub ran %llu times since it was sent (0: the OS dropped it); sp then %#llx, now %#llx",
+               (unsigned long long)lost_stub_n, (unsigned long long)lost_sent_sp, (unsigned long long)rsp);
+        rt_log("kernel: DIAG lost: at the send run_state %d flags %#x suspend %d; %.3f ms after the stub's last return, "
+               "%s its return pc", lost_run, lost_flags, lost_susp, lost_since_ret / 1e6, lost_same ? "AT" : "not at");
         rt_log("kernel: the redirect of %#x p%d sent %.2f ms ago at exe+%#llx was lost (it runs at exe+%#llx)",
                lost_h, lost_prio, lost_age_ms, (unsigned long long)(lost_old_rip - plat_exe_base()),
                (unsigned long long)(lost_cur_rip - plat_exe_base()));
     if (unrep_log)
         rt_log("kernel: asynchronous preemption redirect refused because the OS did not set "
                "CONTEXT_EXCEPTION_REPORTING (e.g. Wine); set AP_SAFE=0 to redirect anyway");
+    }
     if (g_cw_on) {   // core wait counters: the cost of a stop and resume, and when the first interruption went out
         uint64_t d = kern_now_ns() - now;
         g_cwf.stops++;

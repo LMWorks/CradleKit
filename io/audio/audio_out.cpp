@@ -95,6 +95,10 @@ const char *cio_audio_device_name(void) { return "AudioTvOutput"; }
 float cio_audio_device_volume(void) { return g_device_volume; }
 void cio_audio_device_set_volume(float v) { g_device_volume = isfinite(v) ? v : 0.0f; }
 
+#if CIO_SDL
+static PlatMutex g_sdl_audio_mu = PLAT_MUTEX_INIT;
+#endif
+
 // The output channels of this run, decided once: 2, 6, or with auto 6 when the default playback device has at least
 // six (FL FR C LFE RL RR, the device sink's order and SDL's). IAudioDevice reports the same count to the game, which
 // picks its sink layout from it.
@@ -105,6 +109,7 @@ int cio_audio_output_channels(void) {
     else if (g_cfg.channels == 6) n = 6;
 #if CIO_SDL
     else if (backend() == CIO_AUDIO_OUT_SDL) {
+        cio::Lock l(&g_sdl_audio_mu);
         SDL_AudioSpec dev = {};
         int inited = SDL_InitSubSystem(SDL_INIT_AUDIO);
         n = inited && SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &dev, NULL) && dev.channels >= 6 ? 6 : 2;
@@ -203,6 +208,7 @@ void SDLCALL sdl_pull(void *user, SDL_AudioStream *stream, int additional, int) 
 }
 
 int sdl_open(CioAudioStream *m, CioAudioStreamInfo *info) {
+    cio::Lock l(&g_sdl_audio_mu);
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
         cio::log("audio: SDL audio init failed (%s): no sound", SDL_GetError());
         return 0;
@@ -242,7 +248,10 @@ int sdl_open(CioAudioStream *m, CioAudioStreamInfo *info) {
             m->sdl = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, sdl_pull, m);
             cio::log("audio: the device opened with a %d-frame period, not a multiple of %d: reopened asking for %d (%s)",
                      f0, m->block, m->block, m->sdl ? "ok" : SDL_GetError());
-            if (!m->sdl) return 0;
+            if (!m->sdl) {
+                SDL_QuitSubSystem(SDL_INIT_AUDIO);
+                return 0;
+            }
         }
     }
 #endif
@@ -256,6 +265,7 @@ int sdl_open(CioAudioStream *m, CioAudioStreamInfo *info) {
         SDL_DestroyAudioStream(m->sdl);
         m->sdl = NULL;
         m->device_ok = 0;
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
         return 0;
     }
     const char *name = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(m->sdl));
@@ -393,6 +403,7 @@ void cio_audio_stream_close(CioAudioStream *m) {
     if (!m) return;
 #if CIO_SDL
     if (m->sdl) {   // destroying the stream closes the device and waits for the callback to finish
+        cio::Lock l(&g_sdl_audio_mu);
         SDL_DestroyAudioStream(m->sdl);
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
     }

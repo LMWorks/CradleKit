@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -418,8 +419,9 @@ int exec_state(CgCapReplay *r, const Item &it) {
     switch (it.type) {
     case CAP_R_META: {
         unsigned long long base = 0, size = 0;
-        const char *b = strstr((const char *)p, "win_base="), *z = strstr((const char *)p, "win_size=");
+        const char *b = strstr(txt.c_str(), "win_base="), *z = strstr(txt.c_str(), "win_size=");
         if (b) base = strtoull(b + 9, nullptr, 0);
+        std::string txt((const char *)p, len);
         if (z) size = strtoull(z + 9, nullptr, 0);
         if (base != cap_m_base() || size != cap_m_size())
             return fail(r, "the capture's guest memory is %#llx+%#llx, this process's differs", base, size);
@@ -444,10 +446,12 @@ int exec_state(CgCapReplay *r, const Item &it) {
         CapRObjType o;
         if (len <= sizeof o) return 1;
         memcpy(&o, p, sizeof o);
-        uint32_t local = cap_obj_type_find((const char *)p + sizeof o);
+        char name[128];
+        snprintf(name, sizeof name, "%.*s", (int)(len - sizeof o), (const char *)p + sizeof o);
+        uint32_t local = cap_obj_type_find(name);
         uint32_t size = o.size;
         for (uint32_t k = 0; k < r->ad.n_obj_sizes; k++)
-            if (r->ad.obj_sizes[k].type && !strcmp(r->ad.obj_sizes[k].type, (const char *)p + sizeof o) &&
+            if (r->ad.obj_sizes[k].type && !strcmp(r->ad.obj_sizes[k].type, name) &&
                 r->ad.obj_sizes[k].size > size)
                 size = r->ad.obj_sizes[k].size;
         if (local) cap_track_set_size(r->track, local, size);
@@ -504,8 +508,13 @@ int exec_state(CgCapReplay *r, const Item &it) {
         if (len < sizeof z) return fail(r, "damaged ZERO record");
         memcpy(&z, p, sizeof z);
         cap_mem_restore(r->track, z.addr, nullptr, z.len, 1);
-        for (uint64_t a = 0; r->delta_on && a < z.len; a += PLAT_WIN_PAGE) keep_page(r, z.addr + a, nullptr);
+        for (uint64_t a = 0; r->delta_on && a < z.len; a += PLAT_WIN_PAGE) {
+            keep_page(r, z.addr + a, nullptr);
+            if (z.len - a <= PLAT_WIN_PAGE) break;
+        }
         return 1;
+        if (z.len > cap_m_size() || z.addr < cap_m_base() || z.addr - cap_m_base() > cap_m_size() - z.len)
+            return fail(r, "damaged ZERO record (%#llx+%#llx)", z.addr, z.len);
     }
     case CAP_R_PDELTA: {
         CapRPages h;
@@ -553,7 +562,7 @@ int exec_state(CgCapReplay *r, const Item &it) {
         memcpy(&g, p, sizeof g);
         uint64_t kp = ((uint64_t)g.key_len + 7u) & ~7ull;
         if (!g.key_len || g.key_len > CG_CAP_RES_KEY_MAX || kp > len - sizeof g || g.len > len - sizeof g - kp ||
-            g.offset > g.total || g.len > g.total - g.offset)
+            g.total > (1ull << 30) || g.offset > g.total || g.len > g.total - g.offset)
             return fail(r, "damaged GPURES record");
         const uint8_t *key = p + sizeof g, *data = key + kp;
         if (g.offset == 0) {   // a new resource; one left unfinished before it is lost

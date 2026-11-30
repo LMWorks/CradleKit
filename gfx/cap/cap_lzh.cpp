@@ -236,18 +236,23 @@ struct BitR {
     const uint8_t *p, *end;
     uint64_t acc = 0;
     int n = 0;
+    int avail = 0;
     int bad = 0;
     void fill() {
-        while (n <= 56) {
-            uint64_t b = p < end ? *p++ : (bad |= n == 0 && p >= end, 0);
-            acc |= b << n, n += 8;
+        while (n <= 56 && p < end) {
+            acc |= (uint64_t)(*p++) << n;
+            n += 8, avail += 8;
         }
     }
     uint32_t get(int bits) {
         if (!bits) return 0;
         if (n < bits) fill();
+        if (avail < bits) {
+            bad = 1;
+            return 0;
+        }
         uint32_t v = (uint32_t)(acc & ((1ull << bits) - 1));
-        acc >>= bits, n -= bits;
+        acc >>= bits, n -= bits, avail -= bits;
         return v;
     }
 };
@@ -270,8 +275,11 @@ struct Table {
     int decode(BitR &br) {
         if (br.n < MAXBITS) br.fill();
         uint32_t k = (uint32_t)(br.acc & ((1u << MAXBITS) - 1));
-        if (!len[k]) return -1;
-        br.acc >>= len[k], br.n -= len[k];
+        if (!len[k] || br.avail < len[k]) {
+            br.bad = 1;
+            return -1;
+        }
+        br.acc >>= len[k], br.n -= len[k], br.avail -= len[k];
         return sym[k];
     }
 };

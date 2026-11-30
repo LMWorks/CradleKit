@@ -135,6 +135,7 @@ void *cap_w_rec(CapWriter *w, uint16_t type, uint32_t len) {
 }
 
 int cap_w_put(CapWriter *w, uint16_t type, const void *a, size_t na, const void *b, size_t nb) {
+    if (na > CAP_MAX_CHUNK || nb > CAP_MAX_CHUNK - na) return 0;
     uint8_t *p = (uint8_t *)cap_w_rec(w, type, (uint32_t)(na + nb));
     if (!p) return 0;
     if (na) memcpy(p, a, na);
@@ -282,10 +283,11 @@ CapReader *cap_r_open(const char *path, int flags, const char **why) {
     CapFooter f;
     if (r->size >= h.header_size + sizeof f && r_read(r, &f, sizeof f, r->size - sizeof f) &&
         !memcmp(f.magic, CAP_FOOT_MAGIC, 8) && f.crc == cap_crc32(0, &f, offsetof(CapFooter, crc)) &&
-        f.index_off >= h.header_size && f.index_off + sizeof(CapChunkHdr) <= r->size - sizeof f) {
+        f.index_off >= h.header_size && f.index_off <= r->size - sizeof f - sizeof(CapChunkHdr)) {
         CapChunkHdr ih;
         if (r_read(r, &ih, sizeof ih, f.index_off) && ih.magic == CAP_INDEX_MAGIC &&
-            ih.stored_len == ih.nrec * sizeof(CapIndexEntry) &&
+            (uint64_t)ih.nrec * sizeof(CapIndexEntry) == ih.stored_len &&
+            ih.stored_len <= r->size - sizeof f - sizeof ih - f.index_off &&
             f.index_off + sizeof ih + ih.stored_len + sizeof f == r->size) {
             r->index.resize(ih.nrec);
             if (r_read(r, r->index.data(), ih.stored_len, f.index_off + sizeof ih) &&
@@ -362,6 +364,7 @@ const uint8_t *cap_r_at(CapReader *r, uint64_t chunk_off, uint32_t rec_off, uint
     if ((uint64_t)rec_off + sizeof(CapRecHdr) > c->data.size()) return nullptr;
     CapRecHdr h;
     memcpy(&h, &c->data[rec_off], sizeof h);
+    if ((uint64_t)h.len > c->data.size() - rec_off - sizeof h) return nullptr;
     *len = h.len;
     return &c->data[rec_off + sizeof h];
 }

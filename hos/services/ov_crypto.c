@@ -9,7 +9,12 @@
 static void ov_random_bytes(Cpu *c) {
     void *p = arg_p(c, 0);
     uint64_t n = arg_x(c, 1);
-    if (n && (!p || !plat_mem_readable((uint64_t)(uintptr_t)p, n) || !plat_random(p, (size_t)n)))
+    if (!n) return;
+    if (!p || !mem_guest_ok((uint64_t)(uintptr_t)p, n))
+        rt_fatal_guest(c, "crypto: GenerateCryptographicallyRandomBytes(%p, %#llx) failed", p, (unsigned long long)n);
+    mem_thaw((uint64_t)(uintptr_t)p, n);
+    mem_touch((uint64_t)(uintptr_t)p, n);
+    if (!plat_random(p, (size_t)n))
         rt_fatal_guest(c, "crypto: GenerateCryptographicallyRandomBytes(%p, %#llx) failed", p, (unsigned long long)n);
 }
 

@@ -1670,6 +1670,13 @@ int mem_info(uint32_t id, uint64_t *out) {
         plat_mutex_lock_shared(&lock);
         v = image_bytes() + heap_size + alias_bytes;
         plat_mutex_unlock_shared(&lock);
+// A guest pointer the kernel reads or writes: the guest's map when it knows the range (no system call, and a lazily
+// committed heap page counts), the platform elsewhere.
+int mem_guest_ok(uint64_t a, uint64_t n) {
+    int known = mem_guest_readable(a, n);
+    return known > 0 || (known < 0 && plat_mem_readable(a, n ? n : 1));
+}
+
         break;
     case 12: v = L.aslr.base; break;
     case 13: v = L.aslr.size; break;

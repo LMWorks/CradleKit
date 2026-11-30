@@ -157,6 +157,9 @@ int mem_guest_readable(uint64_t a, uint64_t n);            // 1 a read of [a, a+
                                                            // GPU-owned staged pages fault into the fetch), 0 it may
                                                            // not, -1 not guest heap or alias memory; from memory.c's
                                                            // own map, no system call
+int mem_guest_ok(uint64_t a, uint64_t n);                  // a guest pointer usable: the map, else the platform
+uint64_t mem_map_generation(void);                         // bumped on unmap/decommit/prot-none so caches invalidate
+void hostfn_clear_cpu(Cpu *c);                             // drop armed setjmp slots for a dying guest thread
 void mem_touch_stats(uint64_t out[4]);                     // mem_touch totals: calls, 64 KiB chunks the commit map
                                                            // answered, chunks queried, map errors (TOUCH_MAP=verify)
 void mem_touch(uint64_t a, uint64_t n);                    // commits the lazy guest heap (HEAP_LAZY) over [a, a+n)

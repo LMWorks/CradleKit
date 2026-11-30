@@ -2463,6 +2463,14 @@ void kern_sched_report(uint64_t frame) {
         }
 }
 
+// A guest word the lock and condvar SVCs read and write: 0, or the result Horizon gives (misaligned: InvalidAddress;
+// not mapped: InvalidCurrentMemory). Only the guest's map is asked: these SVCs run on every contended lock, and the
+// guest has just used the word, so a frozen or lazily committed page is left to the fault handler as for its own code.
+static uint32_t guest_u32_check(uint64_t addr) {
+    if (addr & 3) return R_BAD_ADDRESS;
+    return addr && mem_guest_readable(addr, 4) ? 0 : KERN_R_INVALID_STATE_MEM;
+}
+
 // ---- locks: tag word = owner handle | WAITERS_BIT
 static inline uint32_t ld32(uint64_t a) { return __atomic_load_n((uint32_t *)(uintptr_t)a, __ATOMIC_SEQ_CST); }
 static inline void st32(uint64_t a, uint32_t v) { __atomic_store_n((uint32_t *)(uintptr_t)a, v, __ATOMIC_SEQ_CST); }
@@ -2754,6 +2762,7 @@ static uint32_t handle_close(uint32_t h) {
             g_h[i].type = O_FREE;
             g_h[i].obj = NULL;
         }
+            if (type == O_EVENT_R || type == O_EVENT_W || type == O_THREAD) wake_sync_waiters();
     }
     unlock();
     if (ipc) ipc_handle_closed(kind, ipc);
@@ -2962,6 +2971,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
         RtThread *t = cur(imm);
         uint64_t addr = x[1];
         uint32_t r = R_OK;
+        if (guest_u32_check(addr)) { x[0] = guest_u32_check(addr); return 1; }
         lock();
         if (ld32(addr) == ((uint32_t)x[0] | WAITERS_BIT)) {
             t->waddr = addr;
@@ -2975,6 +2985,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
     }
     case 0x1B:   // ArbitrateUnlock(x0 address)
         lock();
+        if (guest_u32_check(x[0])) { x[0] = guest_u32_check(x[0]); return 1; }
         lock_handoff(x[0]);
         unlock();
         x[0] = R_OK;
@@ -2987,6 +2998,10 @@ int kern_svc(Cpu *c, uint32_t imm) {
         RtThread *t = cur(imm);
         uint64_t addr = x[0], key = x[1];
         lock();
+        if (guest_u32_check(addr) || guest_u32_check(key)) {
+            x[0] = guest_u32_check(addr) ? guest_u32_check(addr) : guest_u32_check(key);
+            return 1;
+        }
         if (!kern_test_cv_old_order) {
             st32(key, 1);
             t->wkey = key;
@@ -3011,6 +3026,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
     case 0x1D: {   // SignalProcessWideKey(x0 key, w1 count; <= 0 all)
         uint64_t key = x[0];
         int cnt = (int)x[1], n = 0;
+        if (guest_u32_check(key)) return 1;   // (no result in Horizon: a bad key signals nobody)
         lock();
         for (RtThread *w; (cnt <= 0 || n < cnt) && (w = pick(W_CONDVAR, key)); n++) lock_acquire_for(w, w->waddr, w->wtag);
         int left = 0;
@@ -3031,6 +3047,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
             return 1;
         }
         lock();
+        if (guest_u32_check(addr)) { x[0] = guest_u32_check(addr); return 1; }
         uint32_t r, v = ld32(addr);
         int ok = type == 2 ? (int32_t)v == val : (int32_t)v < val;
         if (ok && type == 1)
@@ -3059,6 +3076,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
             return 1;
         }
         lock();
+        if (guest_u32_check(addr)) { x[0] = guest_u32_check(addr); return 1; }
         int nw = 0;
         for (RtThread *w = g_wait; w; w = w->next) nw += w->wkind == W_ADDRESS && w->waddr == addr;
         uint32_t r = R_OK;
@@ -3120,11 +3138,13 @@ int kern_svc(Cpu *c, uint32_t imm) {
         const uint32_t *hs = (const uint32_t *)(uintptr_t)x[1];
         int n = (int)x[2];
         int64_t ns = (int64_t)x[3];
-        if (n < 0 || n > 64 || (!hs && n)) {
+        if (n < 0 || n > 64 || (n && (!hs || !mem_guest_ok(x[1], (uint64_t)n * 4)))) {
             x[0] = R_BAD_STATE;
             return 1;
         }
         uint64_t start = kern_now_ns();
+        uint32_t hbuf[64];
+        if (n) memcpy(hbuf, hs, (size_t)n * 4);
         uint32_t r;
         int idx = -1;
         lock();
@@ -3136,8 +3156,11 @@ int kern_svc(Cpu *c, uint32_t imm) {
                 break;
             }
             int bad = 0;
-            for (int i = 0; i < n && idx < 0; i++)
-                if (sig_obj(hs[i], &bad)) idx = i;
+            for (int i = 0; i < n; i++) {
+                int sig = sig_obj(hbuf[i], &bad);
+                if (bad) break;
+                if (sig && idx < 0) idx = i;
+            }
             if (bad) {
                 r = R_BAD_HANDLE;
                 break;
@@ -3155,7 +3178,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
                 }
                 left = ns - (int64_t)spent;
             }
-            t->wobj = n ? hs[0] | (uint64_t)n << 32 : 0;
+            t->wobj = n ? hbuf[0] | (uint64_t)n << 32 : 0;
             g_sync_blocks++;
             if (block(t, W_SYNC, left) == R_TIMEOUT) {
                 r = R_TIMEOUT;

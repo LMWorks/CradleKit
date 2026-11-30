@@ -28,7 +28,7 @@ RtStats rt_stats(void) {
     return (RtStats){__atomic_load_n(&g_svcs, __ATOMIC_RELAXED), kern_threads_created(), hostfn_calls()};
 }
 
-static int readable(uint64_t a, uint64_t n) { return plat_mem_readable(a, n); }
+static int readable(uint64_t a, uint64_t n) { return mem_guest_ok(a, n); }
 
 void kern_backtrace(const Cpu *c) {
     char d[160];
@@ -87,7 +87,8 @@ static void main_stack_query(uint64_t a, RtMemoryInfo *r) {
 static int on_main_stack(uint64_t a, uint64_t n) {
     uint64_t mb, ms;
     kern_main_stack(&mb, &ms);
-    return ms && a < mb + ms && mb < a + n;
+    if (!ms || !n || n > UINT64_MAX - a) return 0;
+    return a < mb + ms && mb < a + n;
 }
 
 static uint64_t user_exception_context(void) {
@@ -215,8 +216,17 @@ static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
     case 0x06: {   // QueryMemory(x0 MemoryInfo*, x2 address -> w1 page info)
         RtMemoryInfo mi;
         uint32_t r = mem_query(x[2], &mi);
-        main_stack_query(x[2], &mi);
-        if (!r && x[0]) memcpy((void *)(uintptr_t)x[0], &mi, sizeof mi);
+        if (!r) {
+            main_stack_query(x[2], &mi);
+            if (!x[0] || !readable(x[0], sizeof mi)) {   // (Mesosphere's user copy: InvalidPointer)
+                x[0] = KERN_R_INVALID_POINTER;
+                x[1] = 0;
+                return;
+            }
+            mem_thaw(x[0], sizeof mi);
+            mem_touch(x[0], sizeof mi);
+            memcpy((void *)(uintptr_t)x[0], &mi, sizeof mi);
+        }
         x[0] = r;
         x[1] = 0;
         return;
@@ -239,6 +249,10 @@ static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
         uint64_t n = x[1];
         if (n > 65536) svc_fatal(c, imm, pc, "debug string longer than 64 KiB");
         if (n) {
+            if (!x[0] || !readable(x[0], n)) {
+                x[0] = KERN_R_INVALID_POINTER;
+                return;
+            }
             fflush(stdout);
             rt_log_raw((const char *)(uintptr_t)x[0], n);
         }

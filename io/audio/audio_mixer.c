@@ -320,6 +320,7 @@ static int16_t adpcm_next(Walk *w, const AudrenWaveBuffer *b, const int16_t *coe
 static float sample_at(Walk *w, int ch) {
     if (w->ended || !w->valid[w->index]) return 0;
     ServerVoice *v = w->v; const AudrenWaveBuffer *b = &v->buffers[w->index];
+    if (b->start < 0 || b->end < b->start) return 0;
     uint64_t i = (uint64_t)b->start + w->offset; int f = v->in.sample_format, cc = (int)v->in.channel_count;
     if (f == FMT_ADPCM) {
         if (cc != 1 || !v->in.extra_address || v->in.extra_size < 32) return 0;
@@ -614,8 +615,16 @@ void audio_mixer_render(AudioRenderer *r, double seconds) {
     const int frames = m->frame, mc = r->param.submix_count + 1;
     memset(m->buf, 0, (size_t)m->nbuf * (size_t)frames * sizeof(float));
     int at = 0;
-    for (int i = 0; i < mc; i++) { m->offset[i] = at; if (r->mixes[i].in_use) at += r->mixes[i].buffer_count; }
-    if (at > m->nbuf) { cio_log_c("audio: mixes use %d buffers, renderer has %d", at, m->nbuf); cio_fatal_c("audio mix buffer layout"); }
+    for (int i = 0; i < mc; i++) {
+        m->offset[i] = at;
+        if (r->mixes[i].in_use) {
+            if (r->mixes[i].buffer_count < 0 || r->mixes[i].buffer_count > m->nbuf - at) {
+                cio_log_c("audio: mix %d buffer_count %d out of range (at %d, nbuf %d)", i, r->mixes[i].buffer_count, at, m->nbuf);
+                cio_fatal_c("audio mix buffer layout");
+            }
+            at += r->mixes[i].buffer_count;
+        }
+    }
 
     float (*vs)[MAX_FRAME]=m->voice_scratch,*filtered=m->filter_scratch;
     for (int i = 0; i < r->param.voice_count; i++) {

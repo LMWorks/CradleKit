@@ -68,7 +68,7 @@ static void renderer_free(AudioRenderer *r) {
 typedef struct { const uint8_t *p, *end; } Reader;
 
 static const uint8_t *take(Reader *in, uint32_t n, const char *what) {
-    if ((size_t)(in->end - in->p) < n) {
+    if (in->p > in->end || (size_t)(in->end - in->p) < n) {
         cio_log_c("audren: input section %s (%u bytes) overruns the request", what, n);
         need(0, "update input section size");
     }
@@ -197,7 +197,7 @@ static void request_update(AudioRenderer *r, const uint8_t *input, uint64_t in_s
     need(in_size >= sizeof(AudrenHeader), "update input too small");
     AudrenHeader h;
     memcpy(&h, input, sizeof h);
-    need(h.total <= in_size, "update total size");
+    need(h.total >= sizeof h && h.total <= in_size, "update total size");
     Reader in = {input + sizeof h, input + h.total};
     plat_mutex_lock(&r->lock);
     r->revision = h.revision;

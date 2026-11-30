@@ -536,6 +536,20 @@ static inline uint32_t sdiv32(uint32_t a, uint32_t b) {
     return (uint32_t)((int32_t)a / (int32_t)b);
 }
 
+// ---- calling convention of the lifted functions (options.abi): rt_abi.h, which the generator writes beside layout.h.
+// With the C convention (the default, or no rt_abi.h on the include path) a lifted function is a GuestFn. Under
+// abi = 'pinned' it is RT_PIN_FN(f): `uint64_t f(Cpu *c, <pinned registers>)` returning X0, in RT_PIN_CC
+// (preserve_none); the lifted code calls rt_dispatch_p (rt/dispatch.c) for its indirect branches, and the runtime enters
+// lifted code through rt_dispatch, which stays a GuestFn (cradlelift/regs.py, "Pinned ABI").
+#if defined(__has_include)
+#if __has_include("rt_abi.h")
+#include "rt_abi.h"
+#endif
+#endif
+#ifndef RT_ABI_PINNED
+#define RT_ABI_PINNED 0
+#endif
+
 // Portable FP/SIMD helpers for code lifted with --simd=c (cradlelift/gen.py includes simd.h itself as well). Every host,
 // AArch64 too, runs the --simd=c code.
 #if !defined(__cplusplus)

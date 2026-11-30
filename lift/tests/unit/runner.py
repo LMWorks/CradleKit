@@ -35,9 +35,27 @@ uint64_t plat_win_dirty_mask = (1ull << 20) - 1;
 volatile int g_fnprof;
 uint8_t rt_patch_on[64];
 void fnprof_hit(uint64_t a, uint64_t lr, uint64_t x0) { (void)a; (void)lr; (void)x0; }
+#ifndef RUNNER_DISPATCH   // (a test defining it brings rt_dispatch, rt_dispatch_p and rt_svc in its hooks)
 void rt_dispatch(Cpu *c) { fprintf(stderr, "rt_dispatch %llx\n", (unsigned long long)c->pc); exit(3); }
-void rt_spin_gate(Cpu *c, uint64_t h) { (void)c; (void)h; }
 void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) { (void)c; (void)imm; (void)pc; }
+#endif
+// options.abi: LIFTED(f) declares a lifted function, CALL(f) calls one as rt/dispatch.c's rt_dispatch enters lifted
+// code (under abi = 'pinned' the pinned registers go in from the Cpu and X0 comes back)
+#if RT_ABI_PINNED
+#define LIFTED(f) RT_PIN_FN(f)
+#define CALL(f) do { RT_PIN_KS_SAVE(c); c->x[0] = f(c, RT_PIN_ARGS(c)); RT_PIN_KS_RESTORE(c); } while (0)
+#ifndef RUNNER_DISPATCH
+RT_PIN_FN(rt_dispatch_p) {
+    RT_PIN_STORE(c);
+    fprintf(stderr, "rt_dispatch %llx\n", (unsigned long long)c->pc);
+    exit(3);
+}
+#endif
+#else
+#define LIFTED(f) void f(Cpu *c)
+#define CALL(f) f(c)
+#endif
+void rt_spin_gate(Cpu *c, uint64_t h) { (void)c; (void)h; }
 void rt_brk(Cpu *c, uint32_t imm, uint64_t pc) { (void)c; (void)imm; (void)pc; exit(4); }
 void rt_udf(Cpu *c, uint64_t pc) { (void)c; fprintf(stderr, "rt_udf %llx\n", (unsigned long long)pc); exit(5); }
 uint64_t rt_ticks(void) { return 0; }
@@ -80,7 +98,7 @@ def run(name, src, options, body, hooks='', defines=(), kind='s'):
     if gen.run(profile.load(prof), exefs, out, jobs=1) != 0:
         raise RuntimeError('gen failed')
     fns = sorted({f'f_{v:x}' for k, v in syms.items() if k.startswith('fn_')})
-    protos = ''.join(f'void {f}(Cpu *c);\n' for f in fns)
+    protos = ''.join(f'LIFTED({f});\n' for f in fns)
     macros = ''.join(f'#define SYM_{k} {v:#x}ull\n' for k, v in syms.items() if k.isidentifier())
     text = DRIVER
     for k, v in (('hooks', hooks), ('protos', protos), ('body', body), ('base', hex(sample.BASE) + 'ull')):

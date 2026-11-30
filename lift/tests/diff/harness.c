@@ -72,6 +72,15 @@ static void rt_stub(Cpu *c, uint64_t target) {
 void rt_dispatch(Cpu *c) {
     if (g_stubs) rt_stub(c, c->pc);
 }
+#if RT_ABI_PINNED
+// options.abi = 'pinned' (func.py --option abi=pinned; rt_abi.h is in its work folder): the lifted code's indirect
+// branches, with the guest registers stored into the Cpu for the stub as rt/dispatch.c does for a host function
+RT_PIN_FN(rt_dispatch_p) {
+    RT_PIN_STORE(c);
+    if (g_stubs) rt_stub(c, c->pc);
+    return c->x[0];
+}
+#endif
 void rt_stub_call(Cpu *c, uint64_t target) { rt_stub(c, target); }
 void rt_spin_gate(Cpu *c, uint64_t head) { (void)c; (void)head; }
 // gen.py lifts a setjmp call as rt_setjmp_arm then the host setjmp; nothing longjmps here, so arming is a no-op.
@@ -159,7 +168,17 @@ int main(int argc, char **argv) {
         c.excl_addr = ~0ull;
         g_stubs = (int)in.stubs;
         g_stub_h = 0;
+#if RT_ABI_PINNED
+        {   // as rt/dispatch.c's rt_dispatch enters lifted code: X0 is the value, the pinned callee-saved registers
+            // are as they went in (AAPCS64; the lifted code does not store them at its return)
+            Cpu *cp = &c;
+            RT_PIN_KS_SAVE(cp);
+            cp->x[0] = ((RtPinFn)tests[in.k])(cp, RT_PIN_ARGS(cp));
+            RT_PIN_KS_RESTORE(cp);
+        }
+#else
         tests[in.k](&c);
+#endif
         memcpy(out.x, c.x, sizeof out.x);
         out.sp = c.sp;
         out.nzcv = c.nzcv & 0xf0000000ull;

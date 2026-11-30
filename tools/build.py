@@ -14,7 +14,11 @@ run). A component folder may hold a build.txt for vendored code in subfolders, i
 (window, input, audio: io/README.md), build/<target>/libcradleio.a. C is gnu17, C++ is C++20 without exceptions or RTTI.
 
   python3 tools/build.py --target {darwin,linux,win32,ps5} [--lib {kit,gfx,io}] [--tests] [--run] [--bench]
-                        [--media LIST] [--media-deps DIR]
+                        [--media LIST] [--media-deps DIR] [--gen DIR]
+
+--gen (hos only) is the lifter's output folder the HOS library is built for: its rt_abi.h (the lifted functions'
+calling convention, lift/cradlelift/options.py `abi`) goes on the include path before lift/rt, so lift/rt/cpu.h and
+hos/kernel follow it. Without it HOS is built for the C convention.
 
 --media (io only) is the game's list of codecs and containers for io/media (io/media/README.md): a comma list of
 h264, hevc, vp9, av1, aac, mp4, webm, ivf, raw, or `all` (the default) or `none`. It becomes -DCIO_MEDIA_<NAME>=1 and,
@@ -113,6 +117,7 @@ def main():
     ap.add_argument('--bench', action='store_true', help='build the tests and run the b_* benchmarks (this host)')
     ap.add_argument('--media', default='all', help='io/media: codecs and containers to build (comma list, all, none)')
     ap.add_argument('--media-deps', default=None, help='io/media: the FFmpeg prefix (include/, lib/)')
+    ap.add_argument('--gen', type=Path, default=None, help="hos: the lifted output whose rt_abi.h to build for")
     args = ap.parse_args()
     if args.bench:
         args.run = True
@@ -273,7 +278,8 @@ def build_component_lib(args, which):
         # HOS compiles against the lifted code's guest model (lift/rt: cpu.h, dispatch.h), whose clang builtins GCC
         # lacks: the Windows target uses clang with the MinGW sysroot there. Its components include each other's
         # internal headers by name.
-        t['inc'] += ['-I', str(ROOT / 'hos' / 'include'), '-I', str(ROOT / 'lift' / 'rt')]
+        t['inc'] += (['-I', str(args.gen.resolve())] if args.gen else []) + \
+            ['-I', str(ROOT / 'hos' / 'include'), '-I', str(ROOT / 'lift' / 'rt')]
         t['inc'] += [w for d in sorted((ROOT / 'hos').iterdir()) if d.is_dir() and d.name not in ('include', 'tests', 'engines')
                      for w in ('-I', str(d))]
         if name == 'win32':

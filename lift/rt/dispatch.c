@@ -156,6 +156,10 @@ void rt_dispatch_init(const RtModule *mods, int count) {
     D.anchor = anchor;
     D.lo = lo;
     D.slots = slots;
+#if RT_ABI_PINNED
+    // The pinned tables define RT_ABI_TAG: lifted code of the C convention does not link with this dispatcher.
+    (void)*(const volatile uint8_t *)&RT_ABI_TAG;
+#endif
     __atomic_store_n(&g_ready, true, __ATOMIC_RELEASE);
 }
 
@@ -187,6 +191,7 @@ void rt_dispatch_set_hostfn(GuestFn entry, uint64_t slots) {
     rt_dispatch_set_hostfn_slots(slots);
 }
 
+#if !RT_ABI_PINNED
 // Host functions, and the fatal error. A separate tail call keeps the fast path below free of a stack frame.
 __attribute__((noinline)) static void dispatch_slow(Cpu *c) {
     uint64_t hi = __builtin_rotateright64(c->pc - RT_HOSTFN_BASE, 4);
@@ -220,6 +225,59 @@ void rt_dispatch(Cpu *c) {
     GuestFn f = (GuestFn)(D.anchor + off);
     __attribute__((musttail)) return f(c);
 }
+#else
+// options.abi = 'pinned' (rt_abi.h; cradlelift/regs.py "Pinned ABI"). Lifted code jumps through rt_dispatch_p with the
+// pinned guest registers as arguments; a lifted target gets them as they are, in host registers. Where the dispatch
+// leaves lifted code (a host function, a setjmp owner's resume, the fatal report) or stops at a safe point (the
+// preemption checkpoint, where another thread may read the registers), it stores them into the Cpu first.
+// RT_DISPATCH_HOOK sees c->pc; the pinned registers in the Cpu may be stale there.
+
+// Host functions (C functions on the Cpu: GuestFn), the setjmp resume and the fatal error. A host function returns as
+// the guest function it stands for: X0 from the Cpu, the caller reloads the other caller-saved registers from there.
+__attribute__((noinline)) static RT_PIN_FN(dispatch_slow_p) {
+    RT_PIN_STORE(c);
+    GuestFn f;
+    uint64_t hi = __builtin_rotateright64(c->pc - RT_HOSTFN_BASE, 4);
+    if (__builtin_expect(hi < __atomic_load_n(&D.hostfn_slots, __ATOMIC_ACQUIRE), 1)) {
+        f = D.hostfn_entry;
+    } else {
+        f = g_ready ? host_lookup(c->pc) : NULL;
+#ifdef RT_DISPATCH_SJLJ
+        if (!f) rt_sj_resume(c);   // a guest longjmp back into a live setjmp owner does not return
+#endif
+        if (!f) dispatch_fail(c);
+    }
+    f(c);
+    return c->x[0];
+}
+
+// A pending preempt request: a safe point with every guest register in the Cpu, as in the C convention.
+__attribute__((noinline)) static RT_PIN_FN(dispatch_preempt_p) {
+    RT_PIN_STORE(c);
+    kern_checkpoint();
+    __attribute__((musttail)) return rt_dispatch_p(c, RT_PIN_ARGS(c));
+}
+
+RT_PIN_FN(rt_dispatch_p) {
+    RT_DISPATCH_HOOK(c);
+    if (__builtin_expect(c->thread && kern_preempt_pending(c->thread), 0))
+        __attribute__((musttail)) return dispatch_preempt_p(c, RT_PIN_PASS);
+    uint64_t i = __builtin_rotateright64(c->pc - D.lo, 2);
+    uint32_t off = i < D.slots ? D.slot[i] : 0;
+    if (__builtin_expect(!off, 0)) __attribute__((musttail)) return dispatch_slow_p(c, RT_PIN_PASS);
+    RtPinFn f = (RtPinFn)(D.anchor + off);
+    __attribute__((musttail)) return f(c, RT_PIN_PASS);
+}
+
+// The runtime's way into lifted code (rt_call, thread entry): a GuestFn as in the C convention. The pinned registers go
+// in from the Cpu and X0 comes back into it; the pinned callee-saved registers are put back as they went in, which
+// AAPCS64 says they are (a callee may have stored another value there at a sync point and changed it back since).
+void rt_dispatch(Cpu *c) {
+    RT_PIN_KS_SAVE(c);
+    c->x[0] = rt_dispatch_p(c, RT_PIN_ARGS(c));
+    RT_PIN_KS_RESTORE(c);
+}
+#endif
 
 RtDispatchStats rt_dispatch_stats(void) {
     return (RtDispatchStats){D.lo, D.lo + D.slots * 4, D.slots, g_table_bytes, g_functions, g_nhost};

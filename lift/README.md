@@ -123,6 +123,55 @@ are the fixes; a game's real choices are set in its profile.
 | `dirty_marks_group` | true | | | Grapnel's `mark_groups`: in a straight run, two or more stores through one base register plus constants within 4 KiB share one mark after the last (`dirty_mark_groups`, `dirty_marks_grouped`); false: a mark per store |
 | `fpsr` | false | | | FPSR's cumulative bits (IOC, DZC, OFC, UFC, IXC, IDC) and QC accumulated in `c->fpsr` as the ARM pseudocode raises them, as Grapnel's lifter keeps them: `MRS FPSR` reads what the guest's FP code raised. rt/simd.h under `RT_FPSR` (the chunks define it): each helper checks from its result that nothing but IXC, already set, can have been raised; otherwise a cold function decides (operands for IOC/DZC/IDC, the host's flags around the operation without flushing for OFC/IXC, tininess before rounding for UFC, FZ's flush raising UFC alone). Text changes: FCMPE/FCCMPE (`cmpe_*`, packed flags), vector FRECPE/FRSQRTE and SCVTF/UCVTF (the Q lanes), vector SQADD/UQADD/SQSUB/UQSUB (lane by lane for QC) |
 | `fast_fp` | false | | | Grapnel's fast float regions (nx2/fastfp.py): a straight run of at least `fast_fp_min` (8) single-precision FADD/FSUB/FMUL/FDIV/FSQRT/FMADD family and vector FADD/FSUB/FMUL, with no store, call, branch, flag or other FP helper, is lifted twice: a fast copy of single host instructions (inline asm) whose exception flags are read once, and the exact copy. x86-64: the exact copy runs on an invalid, denormal or underflow flag (NaN results and ARM-only tininess cases raise invalid on purpose), with FPCR.RMode nearest; AArch64 hosts run the guest's FPCR and harvest its FPSR, so the fast copy is always exact. Needs `fpsr`. Counted as `fast_fp_regions`, `fast_fp_ops` |
+| `abi` | `c` | | | The lifted functions' calling convention (below, "Calling convention"): `c`, `void f(Cpu *c)`; `pinned`, the first `abi_regs` registers of `regs.PIN_ORDER` also arguments and X0 the return value |
+| `abi_regs` | 3 | | | Pinned registers under `abi = "pinned"`, a prefix of X0, X30, SP, X29, X19, X1, X20, X21, X2, X22, ... (`regs.PIN_ORDER`); with `abi_cc = "c"` 3 is what Win64 passes in registers (7 on AArch64, 5 System V), with `preserve_none` at most 10 on x86-64 |
+| `abi_cc` | `c` | | | The host convention under `abi = "pinned"`: the platform's `c`, or clang's `preserve_none` (more argument registers, no callee-saved ones) |
+
+## Calling convention (`abi`)
+
+Stage 1 of the move to LLVM (shared-platform-plan.md 3.10): what an IR backend's own calling convention would give,
+in the C. Under `abi = "pinned"` a lifted function is `uint64_t f(Cpu *c, px0, px30, psp, ...)` (`rt_abi.h`, which
+`gen` writes beside `layout.h` and `rt/cpu.h` includes), returning X0; the pinned registers are its locals from the
+start, pass to direct calls, tail calls (`musttail`) and `rt_dispatch_p` (the indirect branches) in host registers, and
+reach the Cpu only where the runtime reads it: SVCs, traps, polls, setjmp arming, and a dispatch that leaves lifted code
+(a host function, the preemption checkpoint, a setjmp resume, the fatal report: `rt/dispatch.c`). A return stores the
+pinned caller-saved registers but X0 (the caller reloads them); pinned X19-X29 and SP are not stored (AAPCS64, as
+`callee_saved_trust`), nor X30, which after a call is its return address. The runtime enters lifted code through
+`rt_dispatch` as before (a GuestFn), which passes the pinned registers from the Cpu and puts X0 and the callee-saved
+ones back. Host functions stay GuestFn; the module tables keep their type (the pinned functions cast). A runtime built
+for the other convention does not link (`rt_dispatch_p` and `RT_ABI_TAG` are named after the configuration).
+`cradlelift/regs.py` ("Pinned ABI") has the rules, `tests/unit/test_abi.py` and `tests/diff/func.py` check them.
+
+Measured on DKB (Bananza 458752, its profile, main and sdk) on 2026-12-01. Static: 16 evenly spaced chunks of main
+compiled -O1 for arm64 (macOS) and x86-64-v3 (MinGW), instructions and memory instructions by llvm-objdump; the first
+pinned order was by Cpu stores (X0, X30, SP, X29, X19, X1, X20, X8, X21, X9, ...), the second (`regs.PIN_ORDER`) by
+registers read before written, with X30 set after a call instead of reloaded:
+
+| Configuration | arm64 instructions | arm64 memory | x86-64 instructions | x86-64 memory |
+|---|---|---|---|---|
+| `c` (the default) | 1,719,742 | 722,026 | 1,605,292 | 877,435 |
+| pinned, `preserve_none`, 10, first order | +11.7% | +4.2% | +10.3% | +7.0% |
+| pinned, `preserve_none`, 10 | +11.3% | +4.3% | +12.0% | +9.4% |
+| pinned, `c`, 7 | +10.7% | -12.5% | +11.5% | -0.5% (4 on the stack) |
+| pinned, `c`, 3 (X0, X30, SP) | +1.9% | -10.4% | +2.5% | -12.1% |
+
+`preserve_none` leaves no callee-saved host register, so every value a caller needs after a call (the Cpu pointer, the
+guest's X19-X29 and SP in locals) goes to the host stack around it: more memory operations than the C convention
+without pinning. The C convention with X0, X30 and SP (in argument registers on every host, Win64's four included) is
+the default under `abi = "pinned"`. Builds (whole game, `--jobs 3` lift; M4 Mac and rea-msi's i9-13900H):
+
+| | `c` | `pinned` (c, 3) |
+|---|---|---|
+| Lift, Mac | 72.5 s, 645 MB of C | 73.0 s, 637 MB |
+| Compile, Mac (Homebrew clang 23) | 128 s, `__text` 120.3 MiB | 130 s, 123.1 MiB |
+| Compile, Windows (llvm-mingw 20261020) | 938.7 s, `.text` 158.2 MiB | 939.7 s, 156.3 MiB |
+
+Frame time: on the Mac the game runs at its 30 fps whatever the build (three 120 s runs of the new-game opening each:
+frame interval after warm-up 26.8/27.5/27.1 ms against 26.9/27.6/26.7 ms pinned, the render thread waiting for pacing
+77-79% in both), so it shows no difference; the Windows runs did not complete (rea-msi's GPU had reset before them,
+nvlddmkm 153, and both builds stalled at start-up alike). Raging Loop (Mac, its 17-shot route): both modes match the
+reference within 0.01-4.75/255 (one pinned run of five reached 5.66 at shot 3700, a timing variation that its other four
+and the C runs did not show).
 
 ## Measurements
 
@@ -185,11 +234,12 @@ about 2) and prints one line per run. On an Apple silicon Mac the x86-64 runs ex
 | `tests/diff/intops.py` | The same for everything else: data processing (immediate, register: shifts, extends, carry, logic, bitfields, multiply, divide, conditional select/compare, CRC32), loads/stores of every size and mode (pairs, pre/post-index, literal, unscaled, register offset), LSE atomics, CAS/CASP, LDAR/STLR/LDAPR under both `stlr` values, branches with flags, the supported MRS/MSR, PAC; Unicorn "max" |
 | `tests/diff/atomic.py` | Exclusive pairs and sequences, LSE atomics and CAS/CASP with matching compare values |
 | `tests/diff/fastfp.py` | `options.fast_fp`'s regions: random runs of single-precision arithmetic lifted as regions (fast copy, exact copy), V0-V31 and FPSR against Unicorn |
+| `tests/diff/func.py` | Whole functions of a game's ExeFS (`--exefs` or `CRADLELIFT_TEST_EXEFS`; the one test that needs a game, run by `tests/run.py` only when that variable is set) emitted by the generator against Unicorn from entry to return: loops, jump tables, SIMD, calls and tail calls to a stub that checks the registers at the call, under both `abi` values. From DKB's `tests/diff/func.py` |
 | `tests/diff/lift_new.py` | Orbitals' check of the ARMv8.1+ classes (LSE, CAS/CASP, LDAPR, XPAC, RETAA/RETAB) |
 | `tests/flags_check.py` | The local-flag helpers against the packed ones, FCMP against ARM's rules with FZ |
 | `tests/excl_mt.py` | The exclusive monitor under threads: ABA, contention |
 | `tests/c/dispatch_check.py` | `rt/dispatch.c`: lookups, host functions, the hostfn window, setjmp resume, fatal paths, preemption |
-| `tests/unit/` | Discovery and jump tables on hand-assembled samples, the generator end to end (every table row kind, both option sets, the C compiled for arm64 and x86-64), options, profiles, layouts, LZ4; `test_match.py`: engine rules; `runner.py` runs lifted samples natively (`test_loop_poll.py`: the registers at a poll are exact; `test_dirty_marks.py`: the pages marked per variant) |
+| `tests/unit/` | Discovery and jump tables on hand-assembled samples, the generator end to end (every table row kind, both option sets, the C compiled for arm64 and x86-64), options, profiles, layouts, LZ4; `test_match.py`: engine rules; `runner.py` runs lifted samples natively (`test_loop_poll.py`: the registers at a poll are exact; `test_dirty_marks.py`: the pages marked per variant; `test_abi.py`: calls, an indirect call, a tail call, an SVC and polls end in the same state under every `abi` configuration, with the Cpu exact at the SVC and the polls) |
 
 Every test takes `--host x86_64` (cross-compiled; Rosetta on a Mac) and `--define` for the guest-model macros; the
 differential tests take `--option NAME=VALUE` for lifter options (`mem_base`: the harness maps guest memory at the

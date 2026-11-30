@@ -60,7 +60,7 @@ BODY = r"""
     static uint64_t a[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
     c->x[0] = (uint64_t)(uintptr_t)a; c->x[1] = 10;
     keep = 1; c->poll = 1;
-    f_@SUM@(c);
+    CALL(f_@SUM@);
     if (c->x[0] != 55) { printf("sum %llu\n", (unsigned long long)c->x[0]); return 1; }
     // a poll at each of the 9 back-edges taken; at the k-th, x3 = k + 1 and x2 = 1 + ... + (k + 1)
     if (polls != 9) { printf("polls %d\n", polls); return 1; }
@@ -71,7 +71,7 @@ BODY = r"""
         }
     polls = 0; keep = 0; c->poll = 1;   // rt_poll clears it: one poll, then none
     c->x[0] = (uint64_t)(uintptr_t)a; c->x[1] = 10;
-    f_@SUM@(c);
+    CALL(f_@SUM@);
     if (c->x[0] != 55 || polls != 1) { printf("once: %d polls\n", polls); return 1; }
     printf("ok\n");
     return 0;

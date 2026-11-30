@@ -189,6 +189,24 @@ class Gen(unittest.TestCase):
             self.assertIn(s, t)
         self.compile(out)
 
+    def test_pinned(self):
+        # options.abi = 'pinned': the lifted functions take the pinned registers and return X0 (rt_abi.h); the C
+        # compiles for both hosts with either host convention, and the C convention's text is unchanged
+        for cc in ('preserve_none', 'c'):
+            out = self.lift(f'pinned-{cc}', f'abi = "pinned"\nabi_cc = "{cc}"\nabi_regs = 10\n')
+            t = self.text(out)
+            abi = (out / 'rt_abi.h').read_text()
+            self.assertIn('#define RT_ABI_PINNED 1', abi)
+            self.assertEqual('__attribute__((preserve_none))' in abi, cc == 'preserve_none')
+            self.assertIn('#include "rt_abi.h"', t)
+            self.assertIn('RT_PIN_FN(f_', t)
+            self.assertRegex(t, r'x0 = f_[0-9a-f]+\(c, x0, x30, sp_, x29, x19, x1, x20, x21, x2, x22\);')
+            self.assertIn('return x0;', t)
+            self.assertNotIn('rt_dispatch(c)', t)
+            self.assertIn('(GuestFn)f_', (out / 'main' / 'main_table.c').read_text())
+            self.compile(out)
+        self.assertIn('#define RT_ABI_PINNED 0', (self.lift('cabi', '') / 'rt_abi.h').read_text())
+
 
 if __name__ == '__main__':
     unittest.main()

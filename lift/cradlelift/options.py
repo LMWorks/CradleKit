@@ -155,6 +155,28 @@ class Options:
     # is always exact). Needs fpsr: it saves the per-operation FPSR work that options.fpsr adds.
     fast_fp: bool = False
     fast_fp_min: int = 8
+    # ---- calling convention of the lifted functions (shared-platform-plan.md 3.10, stage 1 of the move to LLVM) ------
+    # 'c' (default): every lifted function is `void f(Cpu *c)`, the guest registers travel through the Cpu at every
+    # call and return (regs.py: spilled before, reloaded after). 'pinned': the first abi_regs registers of
+    # regs.PIN_ORDER are also arguments, `uint64_t f(Cpu *c, <pinned>)`, with X0 the return value, so they stay in host
+    # registers across direct calls, tail calls and rt_dispatch's fast path; the Cpu holds them only where the runtime
+    # reads it (regs.py "Pinned ABI": SVCs, polls, traps, setjmp, a dispatch that leaves lifted code). The generator
+    # writes rt_abi.h beside layout.h; rt/cpu.h includes it, so the runtime's dispatch.c follows the mode, and a
+    # runtime built for the other mode fails to link (rt_dispatch_p's name and an ABI tag carry the configuration).
+    abi: str = 'c'
+    # Pinned registers (abi = 'pinned'): a prefix of regs.PIN_ORDER, X0 first. The host's argument registers bound it:
+    # with preserve_none 10 on x86-64 (12 argument registers, one is the Cpu, and rt_dispatch_p's indirect tail call
+    # needs one more: at 11 clang runs out of registers there), 23 on AArch64; with the C convention 5 (System V), 3
+    # (Win64), 7 (AArch64) before arguments go to the stack. The lifted C is the same for every host, so a game built
+    # for x86-64 keeps to 10.
+    abi_regs: int = 3
+    # The host calling convention of the lifted functions under abi = 'pinned': 'c' (the platform's) or
+    # 'preserve_none' (clang 19+, x86-64 including Win64, and AArch64: more argument registers, but every register
+    # caller-saved, so a caller keeps whatever lives across a call on the host stack: the Cpu pointer, the guest's
+    # callee-saved registers). Measured on 16 chunks of DKB's main (README.md "Calling convention"): preserve_none with
+    # 10 registers had more memory instructions than the C convention without pinning; 'c' with 3 (X0, X30, SP, all in
+    # argument registers on every host, Win64 included) about 10% fewer.
+    abi_cc: str = 'c'
 
     def __post_init__(self):
         if self.stlr not in ('seq_cst', 'release'):
@@ -179,6 +201,14 @@ class Options:
             raise OptionError("loop_poll_scope = 'barrier' needs loop_barrier")
         if not self.cntfrq.strip():
             raise OptionError('cntfrq is empty')
+        if self.abi not in ('c', 'pinned'):
+            raise OptionError(f"abi = {self.abi!r}: 'c' or 'pinned'")
+        if self.abi_cc not in ('preserve_none', 'c'):
+            raise OptionError(f"abi_cc = {self.abi_cc!r}: 'preserve_none' or 'c'")
+        if not 1 <= self.abi_regs <= 23:
+            raise OptionError(f'abi_regs = {self.abi_regs}: 1 to 23 (X0 is always the first)')
+        if self.abi == 'pinned' and not self.callee_saved_trust:
+            raise OptionError("abi = 'pinned' needs callee_saved_trust (pinned X19-X29 and SP are not stored at returns)")
 
     @classmethod
     def from_dict(cls, d, where='options'):

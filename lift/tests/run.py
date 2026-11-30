@@ -3,10 +3,13 @@
 """Run every game-free test, in every host and guest-model configuration this machine can run, and print one line per
 run. Exit 0 when every gating run passed.
 
-Usage: python3 tests/run.py [--quick] [--jobs N] [--only NAME ...]
+Usage: python3 tests/run.py [--quick] [--jobs N] [--only NAME ...] [--abi c|pinned]
 
 On an Apple silicon Mac the x86-64 runs execute under Rosetta 2. Runs marked "info" are not gates: they show a
-configuration whose findings are documented in README.md ("Tests") rather than fixed.
+configuration whose findings are documented in README.md ("Tests") rather than fixed. --abi pinned runs every test that
+takes lifter options with options.abi = 'pinned' (the instruction-level tests lift one instruction into a function of
+their own, so only the convention around it changes). The dispatch test and, when CRADLELIFT_TEST_EXEFS names a game's
+ExeFS, the whole-function test (tests/diff/func.py, the one test that needs a game) run under both conventions anyway.
 """
 import argparse
 import os
@@ -20,14 +23,16 @@ ROOT = Path(__file__).resolve().parent.parent
 PY = sys.executable
 
 
-def runs(quick, jobs):
+def runs(quick, jobs, abi='c'):
     enc = ['--encodings', '3000', '--cases', '4', '--no-validity'] if quick else []
     j = ['--jobs', str(jobs)]
+    pinned = ['--option', "abi='pinned'"]
     x86 = platform.machine().lower() in ('amd64', 'x86_64') or (sys.platform == 'darwin' and _rosetta())
     arm = platform.machine().lower() in ('arm64', 'aarch64')
     out = [
         ('unit', [PY, '-m', 'unittest', 'discover', '-s', 'tests/unit'], True),
         ('dispatch', [PY, 'tests/c/dispatch_check.py'], True),
+        ('dispatch pinned', [PY, 'tests/c/dispatch_check.py'] + pinned, True),
         ('flags', [PY, 'tests/flags_check.py'], True),
         ('excl_mt', [PY, 'tests/excl_mt.py'], True),
         ('excl_mt cas', [PY, 'tests/excl_mt.py', '--define', 'RT_EXCL_CAS'], True),
@@ -71,12 +76,25 @@ def runs(quick, jobs):
                 ('simd x86-64', [PY, 'tests/diff/simd.py', '--no-validity'] + enc[:-1] + h + j, True),
                 ('intops x86-64', [PY, 'tests/diff/intops.py', '--no-validity'] + enc[:-1] + h + j, True),
                 ('dispatch x86-64', [PY, 'tests/c/dispatch_check.py'] + h, True),
+                ('dispatch x86-64 pinned', [PY, 'tests/c/dispatch_check.py'] + h + pinned, True),
                 ('simd x86-64 fpsr', [PY, 'tests/diff/simd.py', '--no-validity', '--option', 'fpsr=true'] + enc[:-1]
                  + h + j, True),
                 ('fastfp x86-64', [PY, 'tests/diff/fastfp.py'] + (['--runs', '100'] if quick else []) + h + j, True),
                 ('intops x86-64 mem_base dirty_marks', [PY, 'tests/diff/intops.py', '--no-validity'] + enc[:-1] + h
                  + ['--option', 'mem_base=0x100000000000', '--option', 'dirty_marks=true', '--option',
                     "dirty_marks_skip='none'"] + j, True)]
+    exefs = os.environ.get('CRADLELIFT_TEST_EXEFS')
+    if exefs:   # whole functions of a game against Unicorn (tests/diff/func.py), both conventions
+        fn = [PY, 'tests/diff/func.py', '--exefs', exefs] + (['--functions', '100', '--cases', '4'] if quick else []) + j
+        out += [('func', fn, True), ('func pinned', fn + pinned, True)]
+        if x86 and arm:
+            out += [('func x86-64', fn + ['--host', 'x86_64'], True),
+                    ('func x86-64 pinned', fn + ['--host', 'x86_64'] + pinned, True)]
+    if abi == 'pinned':
+        takes = ('tests/diff/', 'tests/flags_check.py', 'tests/excl_mt.py', 'tests/c/dispatch_check.py')
+        out = [(n, cmd + pinned if any(cmd[1].startswith(t) for t in takes) and pinned[1] not in cmd
+                and 'lift_new' not in cmd[1] else cmd, g)
+               for n, cmd, g in out]
     return out
 
 
@@ -93,11 +111,12 @@ def main():
     ap.add_argument('--jobs', type=int, default=min(4, os.cpu_count() or 4))
     ap.add_argument('--only', nargs='*', help='run names to run (prefix match)')
     ap.add_argument('--logs', type=Path, default=ROOT / 'build' / 'test' / 'logs')
+    ap.add_argument('--abi', default='c', choices=('c', 'pinned'), help="options.abi for the tests that take options")
     args = ap.parse_args()
     args.logs.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
     failed = []
-    for name, cmd, gate in runs(args.quick, args.jobs):
+    for name, cmd, gate in runs(args.quick, args.jobs, args.abi):
         if args.only and not any(name.startswith(o) for o in args.only):
             continue
         t0 = time.time()

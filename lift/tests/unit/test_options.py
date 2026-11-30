@@ -84,6 +84,13 @@ class Emitted(unittest.TestCase):
         self.assertIn('__ATOMIC_SEQ_CST', lift(self.STLR).code)
         self.assertEqual(lift(self.STLR, stlr='release').code, 'stl64(c->x[2], c->x[1]);')
 
+    def test_abi(self):
+        self.assertEqual((Options().abi, Options().abi_cc, Options().abi_regs), ('c', 'c', 3))
+        for bad in ({'abi': 'fast'}, {'abi_cc': 'swift'}, {'abi_regs': 0}, {'abi_regs': 24},
+                    {'abi': 'pinned', 'callee_saved_trust': False}):
+            with self.assertRaises(OptionError):
+                Options(**bad)
+
     def test_cntfrq(self):
         self.assertEqual(lift(self.CNTFRQ).code, 'c->x[3] = (uint64_t)(rt_tick_hz());')
         self.assertEqual(lift(self.CNTFRQ, cntfrq='RT_TICK_HZ').code, 'c->x[3] = (uint64_t)(RT_TICK_HZ);')

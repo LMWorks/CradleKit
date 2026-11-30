@@ -35,7 +35,7 @@ fn_store:                       // x0: a buffer; stores across a page boundary, 
 BODY = r"""
     static uint8_t buf[0x8000] __attribute__((aligned(4096)));
     c->x[0] = (uint64_t)(uintptr_t)buf; c->x[1] = 0x1122334455667788ull;
-    f_@F@(c);
+    CALL(f_@F@);
     uint64_t n = 0;
     for (uint64_t p = 0; p < 8; p++) {
         int marked = plat_win_dirty_table[(((uint64_t)(uintptr_t)buf >> 12) + p) & plat_win_dirty_mask];

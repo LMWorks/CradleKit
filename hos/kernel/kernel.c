@@ -748,7 +748,12 @@ static void ap_init(void) {
         const uintptr_t host[] = {(uintptr_t)kern_ap_stub, (uintptr_t)kern_ap_rip, (uintptr_t)kern_ap_yield,
                                   (uintptr_t)kern_checkpoint, (uintptr_t)rt_svc, (uintptr_t)rt_dispatch,
                                   (uintptr_t)rt_call, (uintptr_t)excl_store8, (uintptr_t)excl_store16,
-                                  (uintptr_t)excl_store32, (uintptr_t)excl_store64, (uintptr_t)excl_store128};
+                                  (uintptr_t)excl_store32, (uintptr_t)excl_store64, (uintptr_t)excl_store128,
+#if RT_ABI_PINNED
+                                  // options.abi = 'pinned': the lifted code's way into the dispatcher (rt/dispatch.c)
+                                  (uintptr_t)rt_dispatch_p,
+#endif
+        };
         int bad = !n || lo >= hi;
         for (unsigned i = 0; i < sizeof host / sizeof *host; i++) bad |= host[i] >= lo && host[i] <= hi;
         if (bad) {

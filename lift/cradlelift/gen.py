@@ -30,6 +30,7 @@ import os
 import re
 import sys
 import time
+import zlib
 from collections import Counter
 from pathlib import Path
 
@@ -482,6 +483,8 @@ class Emitter:
         self.spanned = spanned or {}   # {span start: (set index, span end)} (skipped whole when the set is on)
         self.reg_locals = opt.reg_locals   # cradlelift/regs.py: registers per function in C locals
         self.kept = regs.CALLEE_SAVED if opt.callee_saved_trust else frozenset()   # not reloaded after a call
+        # options.abi = 'pinned': the registers passed as arguments (regs.py "Pinned ABI"); () for the C convention
+        self.pin = tuple(regs.PIN_ORDER[:opt.abi_regs]) if opt.abi == 'pinned' else ()
         self.uses_patches = False
         self.uses_guards = False
         self.uses_setjmp = False
@@ -834,6 +837,30 @@ class Emitter:
         # The same holds for registers in locals (cradlelift/regs.py): fb_<entry> keeps them in the Cpu too.
         local = not all_labels
         spill, reload, reload_call = (regs.SPILL, regs.RELOAD, regs.RELOAD_CALL) if local else ('', '', '')
+        # options.abi = 'pinned' (regs.py "Pinned ABI"): calls and tail calls pass the pinned registers as arguments
+        # and spill only the other locals, a return stores the pinned caller-saved ones but X0, which it returns. A
+        # function without locals works on the Cpu: it passes the pinned registers from there, and puts the pinned
+        # callee-saved ones back after a call (a callee may leave a value there it later changed back).
+        pinned = bool(self.pin)
+        dispatch = 'rt_dispatch_p' if pinned else 'rt_dispatch'
+        if pinned:
+            spill_call, spill_ret = (regs.SPILL_CALL, regs.SPILL_RET) if local else ('', '')
+            args = regs.ARGS if local else 'RT_PIN_ARGS(c)'
+        else:
+            spill_call = spill_ret = spill
+
+        def tail(fn):
+            return f'{MUSTTAIL} {fn}(c, {args});' if pinned else f'{MUSTTAIL} {fn}(c);'
+
+        def callx(fn, ra=None):
+            """A call that returns: its X0 is the value under the pinned ABI, and a pinned X30 is set to the return address
+            ra after it (regs.KEEP_PIN)."""
+            if not pinned:
+                return f'{fn}(c);'
+            if local:
+                return f'c->x[0] = {fn}(c, {args});' + (f' c->x[30] = {hx(ra)};' if ra is not None and 30 in self.pin
+                                                         else '')
+            return f'{{ RT_PIN_KS_SAVE(c); c->x[0] = {fn}(c, {args}); RT_PIN_KS_RESTORE(c); }}'
         succ = self.flow(insns, entry, end, tables) if local else None
         if succ is not None:
             for a, (_, t, _, _, _) in guards.items():   # the guard's branch is an edge of the flow like any other
@@ -859,9 +886,9 @@ class Emitter:
                 return f'goto L_{t:x};'
             if t in starts:
                 refs.add(t)
-                return f'{publish(i)}{spill}{MUSTTAIL} {fname(t)}(c);'
+                return f'{publish(i)}{spill_call}{tail(fname(t))}'
             self.stats['external_branches'] += 1
-            return f'{publish(i)}{spill}c->pc = {hx(t)}; {MUSTTAIL} rt_dispatch(c);'
+            return f'{publish(i)}{spill_call}c->pc = {hx(t)}; {tail(dispatch)}'
 
         if all_labels:
             # An unresolved computed br re-enters the function through fb_<entry>, which switches on c->pc to any
@@ -869,16 +896,32 @@ class Emitter:
             # a loop header, and clang's loop passes then take tens of seconds on one function.
             fb = f'fb_{entry:x}'
             cases = ' '.join(f'case {hx(t)}: goto L_{t:x};' for t in range(entry, end, 4))
-            redispatch = f'{MUSTTAIL} {fb}(c);'
-            enter = f'rt_sj_owner(c, {fb}, {hx(entry)}, {hx(end)});' if sj_owner else redispatch
-            out = [f'static void {fb}(Cpu *c);',
-                   f'void {fname(entry)}(Cpu *c) {{', f'    FN_ENTER({hx(entry)});', f'    c->pc = {hx(entry)};',
-                   f'    {enter}', '}',
-                   f'static void {fb}(Cpu *c) {{', f'    switch (c->pc) {{ {cases} default: break; }}',
-                   f'    {MUSTTAIL} rt_dispatch(c);']
+            redispatch = tail(fb)
+            if not pinned:
+                enter = f'rt_sj_owner(c, {fb}, {hx(entry)}, {hx(end)});' if sj_owner else redispatch
+                out = [f'static void {fb}(Cpu *c);',
+                       f'void {fname(entry)}(Cpu *c) {{', f'    FN_ENTER({hx(entry)});', f'    c->pc = {hx(entry)};',
+                       f'    {enter}', '}',
+                       f'static void {fb}(Cpu *c) {{', f'    switch (c->pc) {{ {cases} default: break; }}',
+                       f'    {MUSTTAIL} rt_dispatch(c);']
+            else:
+                # The pinned registers go into the Cpu at entry; fb_ (a tail call target, so of the same type) reads
+                # the Cpu and ignores its arguments. A setjmp owner's body runs under rt_sj_owner, which calls a C
+                # function: fbc_ calls fb_ from there.
+                fbc = f'fbc_{entry:x}'
+                enter = (f'rt_sj_owner(c, {fbc}, {hx(entry)}, {hx(end)}); return c->x[0];' if sj_owner
+                         else f'{MUSTTAIL} {fb}(c, RT_PIN_PASS);')
+                out = [f'static RT_PIN_FN({fb});']
+                if sj_owner:
+                    out.append(f'static void {fbc}(Cpu *c) {{ c->x[0] = {fb}(c, RT_PIN_ARGS(c)); }}')
+                out += [f'RT_PIN_FN({fname(entry)}) {{', f'    RT_PIN_FN_ENTER({hx(entry)});', '    RT_PIN_STORE(c);',
+                        f'    c->pc = {hx(entry)};', f'    {enter}', '}',
+                        f'static RT_PIN_FN({fb}) {{', f'    switch (c->pc) {{ {cases} default: break; }}',
+                        f'    {tail(dispatch)}']
         else:
-            redispatch = f'{MUSTTAIL} rt_dispatch(c);'
-            out = [f'void {fname(entry)}(Cpu *c) {{', f'    FN_ENTER({hx(entry)});']
+            redispatch = tail(dispatch)
+            out = ([f'RT_PIN_FN({fname(entry)}) {{', f'    RT_PIN_FN_ENTER({hx(entry)});'] if pinned else
+                   [f'void {fname(entry)}(Cpu *c) {{', f'    FN_ENTER({hx(entry)});'])
             if fp.used:
                 out.append('    ' + fp.decl())
 
@@ -898,13 +941,16 @@ class Emitter:
             if t in sj:   # the guest setjmp still runs, so env holds what it stores there
                 jb = f'jb_{a:x}'
                 refs.add(t)
+                if pinned:   # after a longjmp every register comes from the Cpu, after a return as after any call
+                    return (f'c->x[30] = {hx(a + 4)}; {spill}rt_setjmp_arm(c, {jb}); '
+                            f'if (!RT_SETJMP({jb})) {{ {callx(fname(t), a + 4)}{reload_call} }} else {{{reload} }}')
                 return (f'c->x[30] = {hx(a + 4)}; {spill}rt_setjmp_arm(c, {jb}); '
                         f'if (!RT_SETJMP({jb})) {fname(t)}(c);{reload}')
             if t in starts:
                 refs.add(t)
-                return f'c->x[30] = {hx(a + 4)}; {spill}{fname(t)}(c);{reload_call}'
+                return f'c->x[30] = {hx(a + 4)}; {spill_call}{callx(fname(t), a + 4)}{reload_call}'
             self.stats['external_calls'] += 1
-            return f'c->x[30] = {hx(a + 4)}; {spill}c->pc = {hx(t)}; rt_dispatch(c);{reload_call}'
+            return f'c->x[30] = {hx(a + 4)}; {spill_call}c->pc = {hx(t)}; {callx(dispatch, a + 4)}{reload_call}'
 
         def op(i, code):
             code = fx(i, code)
@@ -1063,7 +1109,7 @@ class Emitter:
             elif k == 'bl':
                 emit(i, '    ' + call(ins.target, a))
             elif k == 'blr':
-                emit(i, f'    c->pc = {ins.target}; c->x[30] = {hx(a + 4)}; {spill}rt_dispatch(c);{reload_call}')
+                emit(i, f'    c->pc = {ins.target}; c->x[30] = {hx(a + 4)}; {spill_call}{callx(dispatch, a + 4)}{reload_call}')
             elif k == 'br':
                 jt = tables.get(a)
                 if jt == 'all':
@@ -1075,11 +1121,11 @@ class Emitter:
                         emit(i, f'    {poll_text}')
                         self.stats['loop_polls'] += 1
                     emit(i, f'    switch ({ins.target}) {{ {cases} default: break; }}')
-                    emit(i, f'    {publish(i)}{spill}c->pc = {ins.target}; {redispatch}')
+                    emit(i, f'    {publish(i)}{spill_call}c->pc = {ins.target}; {redispatch}')
                 else:
-                    emit(i, f'    {publish(i)}{spill}c->pc = {ins.target}; {MUSTTAIL} rt_dispatch(c);')
+                    emit(i, f'    {publish(i)}{spill_call}c->pc = {ins.target}; {tail(dispatch)}')
             elif k == 'ret':
-                emit(i, f'    {spill}return;')
+                emit(i, f'    {spill_ret}return c->x[0];' if pinned else f'    {spill}return;')
             else:
                 raise ValueError(f'{a:#x}: unknown instruction kind {k!r}')
         n = len(insns)
@@ -1101,7 +1147,8 @@ class Emitter:
             clean = {i for i, ins in enumerate(insns) if entry + 4 * i not in self.patched
                      and entry + 4 * i not in self.guards
                      and (ins.kind in ('bl', 'blr') or (ins.kind == 'op' and regs.RELOAD in texts[i]))}
-            rp = regs.plan(texts, succ, clean, self.reg_locals, self.kept)
+            calls = {i for i in clean if insns[i].kind in ('bl', 'blr')}
+            rp = regs.plan(texts, succ, clean, self.reg_locals, self.kept, self.pin, calls)
             if rp.regs:
                 out.append('    ' + rp.decl())
             self.stats['local_reg_functions'] += bool(rp.regs)
@@ -1124,7 +1171,10 @@ def chunk_text(name, number, emitter, fns):
         body.append('\n'.join(lines))
         refs |= r
     # Every referenced function gets a prototype, including ones defined later in this chunk.
-    protos = ''.join(f'void {fname(r)}(Cpu *c);\n' for r in sorted(refs))
+    if emitter.pin:   # options.abi = 'pinned': rt_abi.h declares the convention
+        protos = ''.join(f'RT_PIN_FN({fname(r)});\n' for r in sorted(refs))
+    else:
+        protos = ''.join(f'void {fname(r)}(Cpu *c);\n' for r in sorted(refs))
     if emitter.uses_patches:
         protos += 'extern uint8_t rt_patch_on[];\n'
     if emitter.uses_setjmp:
@@ -1134,8 +1184,47 @@ def chunk_text(name, number, emitter, fns):
     if emitter.uses_guards:
         protos += ('int rt_guard_ptr(uint64_t p);\nint rt_guard_vcall(uint64_t obj);\n'
                    'int rt_guard_edge(uint64_t node);\nint rt_guard_load(uint64_t p);\n')
+    abi = '#include "rt_abi.h"\n' if emitter.pin else ''
     return (header(f'{name} chunk {number:04d}', emitter.opt) + prelude(emitter.opt)
-            + '#include "cpu.h"\n#include "simd.h"\n\n' + protos + '\n' + '\n\n'.join(body) + '\n')
+            + '#include "cpu.h"\n#include "simd.h"\n' + abi + '\n' + protos + '\n' + '\n\n'.join(body) + '\n')
+
+
+def abi_header(opt):
+    """rt_abi.h: the lifted functions' calling convention (options.abi; regs.py "Pinned ABI"). rt/cpu.h includes it when
+    the output folder is on the include path, so the runtime's rt/dispatch.c is built for the same convention."""
+    out = header('calling convention of the lifted functions', opt) + '#pragma once\n'
+    if opt.abi != 'pinned':
+        return out + '#define RT_ABI_PINNED 0   // options.abi = c: void f(Cpu *c)\n'
+    pin = regs.PIN_ORDER[:opt.abi_regs]
+    ks = [r for r in pin if r in regs.KEEP_PIN]
+    cpu = [regs.cpu(r).replace('c->', '(c)->') for r in pin]
+    sig = f'{len(pin)}{"n" if opt.abi_cc == "preserve_none" else "c"}_{zlib.crc32(repr(pin).encode()) & 0xffff:04x}'
+    lr = regs.param(30) if 30 in pin else 'c->x[30]'
+    lines = [
+        f'// options.abi = pinned: {len(pin)} guest registers as arguments ({", ".join(regs.name(r) for r in pin)}), '
+        f'X0 also the return value',
+        '#define RT_ABI_PINNED 1',
+        f'#define RT_PIN_N {len(pin)}',
+        '#define RT_PIN_CC ' + ('__attribute__((preserve_none))' if opt.abi_cc == 'preserve_none' else ''),
+        '#define RT_PIN_PARAMS ' + ', '.join(f'uint64_t {regs.param(r)}' for r in pin),
+        '#define RT_PIN_PASS ' + ', '.join(regs.param(r) for r in pin),
+        '#define RT_PIN_ARGS(c) ' + ', '.join(cpu),
+        '#define RT_PIN_STORE(c) (' + ', '.join(f'{x} = {regs.param(r)}' for x, r in zip(cpu, pin)) + ')',
+        '// the pinned callee-saved registers and X30, kept around a call by code that works on the Cpu (regs.py)',
+        '#define RT_PIN_KS_SAVE(c) ' + (('uint64_t ' + ', '.join(f'rt_ks_{regs.name(r)} = {regs.cpu(r).replace("c->", "(c)->")}'
+                                                                   for r in ks) + ';') if ks else '(void)0;'),
+        '#define RT_PIN_KS_RESTORE(c) (' + (', '.join(f'{regs.cpu(r).replace("c->", "(c)->")} = rt_ks_{regs.name(r)}'
+                                                      for r in ks) if ks else '(void)0') + ')',
+        '#define RT_PIN_FN(name) RT_PIN_CC uint64_t name(Cpu *c, RT_PIN_PARAMS)',
+        f'#define RT_PIN_FN_ENTER(a) do {{ if (__builtin_expect(g_fnprof, 0)) fnprof_hit(a, {lr}, px0); }} while (0)',
+        '// the names carry the configuration: a runtime built for another one does not link',
+        f'#define rt_dispatch_p rt_dispatch_pin{sig}',
+        f'#define RT_ABI_TAG rt_abi_tag_pin{sig}',
+        'extern const uint8_t RT_ABI_TAG;   // defined by the module tables, read by rt/dispatch.c',
+        'typedef RT_PIN_CC uint64_t (*RtPinFn)(Cpu *c, RT_PIN_PARAMS);',
+        'RT_PIN_FN(rt_dispatch_p);',
+    ]
+    return out + '\n'.join(lines) + '\n'
 
 
 def prelude(opt):
@@ -1231,12 +1320,21 @@ def _emit_chunk(task):
 # ------------------------------------------------------------------------------------------------ driver
 
 def table_text(name, addrs, opt):
-    lines = [header(f'{name} function table', opt), '#include "cpu.h"\n\n']
-    lines += [f'void {fname(a)}(Cpu *c);\n' for a in addrs]
+    if opt.abi == 'pinned':
+        # The table keeps the type the runtimes' module glue declares (GuestFn); rt/dispatch.c calls through the pinned
+        # type. RT_ABI_TAG: a runtime built for the C convention does not link with these tables (rt/dispatch.c).
+        lines = [header(f'{name} function table', opt), '#include "cpu.h"\n#include "rt_abi.h"\n\n',
+                 '__attribute__((weak)) const uint8_t RT_ABI_TAG = 1;\n']
+        lines += [f'RT_PIN_FN({fname(a)});\n' for a in addrs]
+        ptr = '(GuestFn){}'
+    else:
+        lines = [header(f'{name} function table', opt), '#include "cpu.h"\n\n']
+        lines += [f'void {fname(a)}(Cpu *c);\n' for a in addrs]
+        ptr = '{}'
     lines.append(f'\nconst uint64_t {name}_fn_addrs[] = {{\n')
     lines.append(',\n'.join(hx(a) for a in addrs))
     lines.append(f'\n}};\nconst GuestFn {name}_fn_ptrs[] = {{\n')
-    lines.append(',\n'.join(fname(a) for a in addrs))
+    lines.append(',\n'.join(ptr.format(fname(a)) for a in addrs))
     lines.append(f'\n}};\nconst uint64_t {name}_fn_count = {len(addrs)};\n')
     return ''.join(lines)
 
@@ -1286,6 +1384,8 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
     profile.check_build_ids(fs)
     mods = layout(exefs, profile.window)
     write_layout(mods, out, opt.tool_name, opt.mem_base)
+    out.mkdir(parents=True, exist_ok=True)
+    write_if_changed(out / 'rt_abi.h', abi_header(opt))
     table = patches.load(profile.patches, mods) if profile.patches else patches.Table()
     bases = {n: b for n, b, _ in mods}
     image = {}

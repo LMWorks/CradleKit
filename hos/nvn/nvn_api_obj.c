@@ -453,14 +453,18 @@ static int prog_set_shaders(prog_t *o, int n, const NVNshaderData *sd) {
     NVNshaderData next[6] = {0};
     uint8_t *owned = NULL;
     if (n) memcpy(next, sd, (size_t)n * sizeof *sd);
-    for (int i = 0; i < n; i++) {   // NVN 2 stages go to the translator as they are (CradleKit gfx/shader reads both)
+    for (int i = 0; i < n; i++) {   // both generations' sections go to the translator as they are (gfx/shader reads both)
         const uint8_t *ctl = next[i].control, *code = (const uint8_t *)(uintptr_t)next[i].data;
-        // NVN 1: the program keeps its own copy of each control section. Unity frees the shader data right after
-        // SetShaders, so a stage translated later (or replayed) would read freed memory. The section's length is at
-        // +0x20 (0x880; SDK 10's 0x850); a tagged geometry control (TKGSMETA) is checked first, as DKB Recomp did.
-        if (!ctl || !code || gfx_shader_is_nvn2(ctl)) continue;
+        // The program keeps its own copy of each control section. Unity (NVN 1) and Unreal (Orbitals, NVN 2) free the
+        // shader data right after SetShaders, so a stage translated later (or replayed) would read freed memory: the
+        // graphics core's copy at submit faulted on an unmapped page in Orbitals. An NVN 1 section's length is at
+        // +0x20 (0x880; SDK 10's 0x850); a tagged geometry control (TKGSMETA) is checked first, as DKB Recomp did. An
+        // NVN 2 section is 0xd8 bytes at most (CG_SHADER_CONTROL_SIZE).
+        if (!ctl || !code) continue;
         uint32_t length = 0x880;
-        if (!memcmp(ctl + NVN_GEOMETRY_CONTROL_OFFSET, "TKGSMETA", 8)) {
+        if (gfx_shader_is_nvn2(ctl)) {   // the smaller form (0xc0) where the larger would run past readable memory
+            length = mem_guest_ok((uint64_t)(uintptr_t)ctl, 0xd8) ? 0xd8 : 0xc0;
+        } else if (!memcmp(ctl + NVN_GEOMETRY_CONTROL_OFFSET, "TKGSMETA", 8)) {
             uint32_t glen = nvn_geometry_control_u32(ctl + 0x704);
             if (nvn_geometry_control_get(ctl, 0x880, code, glen, NULL) != 1) goto fail;
         } else {

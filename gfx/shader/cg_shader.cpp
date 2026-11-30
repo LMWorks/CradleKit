@@ -53,7 +53,7 @@ extern thread_local bool g_nvn2_miss_log_this;
 } // namespace Shader::Optimization
 
 // The translator's version: part of every stamp. Raise it with any change to what a translation gives.
-#define CG_SHADER_TRANSLATOR "cradlekit-shader 11 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
+#define CG_SHADER_TRANSLATOR "cradlekit-shader 12 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
 
 using namespace cg_shader;
 
@@ -125,12 +125,14 @@ Shader::Profile make_profile(const CgShaderHost& h, bool pinned) {
     p.has_broken_spirv_fragment_shuffle = h.broken_fragment_shuffle;
     p.need_gather_subpixel_offset = h.gather_subpixel_offset;
     p.min_ssbo_alignment = std::max<uint32_t>(h.storage_alignment, 16);
+    p.texture_pools = h.texture_pools != 0;
     return p;
 }
 
 Shader::HostTranslateInfo make_host_info(const CgShaderHost& h) {
     Shader::HostTranslateInfo i{};
-    i.support_handle_table_arrays = h.handle_tables;
+    i.support_handle_table_arrays = h.handle_tables && !h.texture_pools;   // (the pools take every handle as it is)
+    i.texture_pools = h.texture_pools != 0;
     i.support_float64 = h.float64;
     i.support_float16 = h.float16;
     i.support_int64 = true;

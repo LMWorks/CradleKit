@@ -181,7 +181,11 @@ typedef struct CgShaderHost {
     // FADD / FMUL / FFMA .RZ / .RM / .RP rounded to nearest as the host rounds, not stepped to the console's result: a
     // faster, inexact choice for comparison (0, the default: exact)
     uint8_t host_rounding;
-    uint8_t pad2_[1];
+    // Descriptor pools (the core's binding model, gfx/core/README.md "Descriptor pools"): every texture, sampler,
+    // storage image and texel buffer is an element of a large array in descriptor set CG_SHADER_POOL_SET, indexed by
+    // the handle the stage loads at run time from its bank (texture id the low 20 bits, sampler id the next 12),
+    // instead of a descriptor of its own in set 0. 0, the default: one descriptor in set 0 per handle, as before
+    uint8_t texture_pools;
     // Optional device features the console's rarer instructions need; 0 (not available) refuses them with a reason
     uint8_t fragment_barycentric;   // VK_KHR_fragment_shader_barycentric's fragmentShaderBarycentric: LDTRAM (a
                                     // vertex's attribute, not interpolated) as PerVertexKHR inputs
@@ -199,6 +203,25 @@ typedef struct CgShaderHost {
     // to build). 0, the default: every mode, as before these fields
     uint8_t no_denorm_flush32, no_denorm_preserve32, no_signed_zero16, no_signed_zero32;
 } CgShaderHost;
+
+// The pools' descriptor set (CgShaderHost.texture_pools): one runtime array per binding, every element written by the
+// renderer (a stand-in where nothing is registered). Sampled images and storage images have a binding per view type,
+// each holding every texture as that view type where it can be one (CG_SHADER_POOL_VIEW_*, storage images the first
+// five); texel buffers and storage texel buffers one each. A stage reads element (handle & 0xfffff) of a texture or
+// image array and element (handle >> 20) of the samplers.
+enum {
+    CG_SHADER_POOL_SET = 1,
+    CG_SHADER_POOL_SAMPLERS = 0,         // VK_DESCRIPTOR_TYPE_SAMPLER, 4096 (NVN's 12-bit sampler id)
+    CG_SHADER_POOL_SAMPLED = 1,          // + CG_SHADER_POOL_VIEW_*: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+    CG_SHADER_POOL_TEXEL = 10,           // VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+    CG_SHADER_POOL_STORAGE = 11,         // + CG_SHADER_POOL_VIEW_1D .. _3D: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+    CG_SHADER_POOL_STORAGE_TEXEL = 16,   // VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+    CG_SHADER_POOL_BINDINGS = 17,
+};
+enum { CG_SHADER_POOL_VIEW_1D = 0, CG_SHADER_POOL_VIEW_1D_ARRAY, CG_SHADER_POOL_VIEW_2D, CG_SHADER_POOL_VIEW_2D_ARRAY,
+       CG_SHADER_POOL_VIEW_3D, CG_SHADER_POOL_VIEW_CUBE, CG_SHADER_POOL_VIEW_CUBE_ARRAY, CG_SHADER_POOL_VIEW_2D_MS,
+       CG_SHADER_POOL_VIEW_2D_MS_ARRAY, CG_SHADER_POOL_VIEWS };
+#define CG_SHADER_POOL_UNKNOWN_BANK 0xfd   // a pooled handle the translation could not trace to a bank word
 
 // A question the translation asks about bound state, and its answer
 typedef enum CgShaderQuestion {
@@ -366,6 +389,13 @@ typedef struct CgShaderReflection {
     // Vertex pulling (CgShaderStageInfo.vertex_pulling): the generic attributes the layout block must describe (bit k:
     // attribute k, read from the storage buffer of bank 254 at offset 0x100 + 16 k)
     uint32_t pulled_attributes;
+    // Descriptor pools (CgShaderHost.texture_pools): the textures, storage images and texel buffers the stage reads
+    // through the pools, each with the bank word its handle comes from where the translation traced it (bank
+    // CG_SHADER_POOL_UNKNOWN_BANK where not); binding is the pool binding (set CG_SHADER_POOL_SET). None of them is in
+    // resources. pools: the pool bindings the stage declares (bit b: binding b)
+    const CgShaderResource *pooled;
+    uint32_t pooled_count;
+    uint32_t pools;
 } CgShaderReflection;
 
 typedef struct CgShaderResult CgShaderResult;

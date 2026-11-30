@@ -7,6 +7,8 @@
 #pragma once
 
 #include <array>
+#include <map>
+#include <utility>
 #include <unordered_map>
 #include <functional>
 
@@ -43,12 +45,14 @@ struct TextureDefinition {
     u32 count;
     bool is_multisample;
     bool is_integer;
+    bool pooled{};   ///< (cradlekit) a pool's runtime array (set 1), indexed by the handle's texture id
 };
 
 struct TextureBufferDefinition {
     Id id;
     Id pointer_type;
     u32 count;
+    bool pooled{};
 };
 
 struct ImageBufferDefinition {
@@ -57,6 +61,7 @@ struct ImageBufferDefinition {
     Id pointer_type;
     u32 count;
     bool is_integer;
+    bool pooled{};
 };
 
 struct ImageDefinition {
@@ -65,6 +70,7 @@ struct ImageDefinition {
     Id pointer_type;
     u32 count;
     bool is_integer;
+    bool pooled{};
 };
 
 struct UniformDefinitions {
@@ -254,6 +260,15 @@ public:
     Id output_u32{};
 
     Id image_buffer_type{};
+    // (cradlekit) descriptor pools (Profile::texture_pools): the samplers' runtime array and its element pointer type,
+    // and each pool variable by binding and element type (aliases of one binding with different image types)
+    Id pool_samplers{};
+    Id pool_sampler_pointer{};
+    Id pool_sampler_type{};
+    std::map<std::pair<u32, u32>, Id> pool_vars;
+    u32 pool_mask{};   ///< the pool bindings declared (CgShaderReflection.pools)
+    Id PoolVariable(u32 binding, Id element_type);
+    void DefinePoolSamplers();
     Id image_u32{};
 
     std::array<UniformDefinitions, Info::MAX_CBUFS> cbufs{};

@@ -83,15 +83,15 @@ struct SpvVar {
     uint32_t binding, kind, count;
 };
 
-// The variables with a Binding, as (binding, kind, count), one per binding (aliases of one binding share it), and
-// the push constant block's size
-std::vector<SpvVar> spirv_descriptors(const std::vector<uint32_t>& w, uint32_t* push_bytes) {
+// The variables with a Binding in set 0, as (binding, kind, count), one per binding (aliases of one binding share it),
+// the push constant block's size, and the pool set's bindings (CG_SHADER_POOL_SET; bit b: binding b)
+std::vector<SpvVar> spirv_descriptors(const std::vector<uint32_t>& w, uint32_t* push_bytes, uint32_t* pools) {
     std::vector<SpvVar> out;
-    *push_bytes = 0;
+    *push_bytes = 0, *pools = 0;
     if (w.size() < 5) return out;
     const uint32_t bound = w[3];
     if (bound > (1u << 22)) return out;
-    std::vector<uint32_t> binding(bound, ~0u), op_of(bound, 0), constant(bound, 0);
+    std::vector<uint32_t> binding(bound, ~0u), set(bound, 0), op_of(bound, 0), constant(bound, 0);
     std::vector<size_t> at(bound, 0);
     std::map<uint64_t, uint32_t> member_offset;   // (struct << 32 | member) -> Offset
     for (size_t i = 5; i < w.size();) {
@@ -99,6 +99,7 @@ std::vector<SpvVar> spirv_descriptors(const std::vector<uint32_t>& w, uint32_t* 
         if (!len || i + len > w.size()) break;
         const uint32_t* a = &w[i + 1];
         if (op == OpDecorate && len >= 4 && a[0] < bound && a[1] == DecBinding) binding[a[0]] = a[2];
+        else if (op == OpDecorate && len >= 4 && a[0] < bound && a[1] == DecDescriptorSet) set[a[0]] = a[2];
         else if (op == OpMemberDecorate && len >= 5 && a[2] == DecOffset) member_offset[uint64_t{a[0]} << 32 | a[1]] = a[3];
         else if ((op == OpTypeInt || op == OpTypeFloat || op == OpTypeVector || op == OpTypeMatrix || op == OpTypeImage ||
                   op == OpTypeSampler || op == OpTypeSampledImage || op == OpTypeArray || op == OpTypeRuntimeArray ||
@@ -136,6 +137,8 @@ std::vector<SpvVar> spirv_descriptors(const std::vector<uint32_t>& w, uint32_t* 
             uint32_t pointee = type < bound && op_of[type] == OpTypePointer ? w[at[type] + 3] : 0;
             if (sc == ScPushConstant) {
                 *push_bytes = std::max(*push_bytes, size_of(size_of, pointee, 0));
+            } else if (id < bound && binding[id] != ~0u && set[id] == CG_SHADER_POOL_SET) {
+                if (binding[id] < 32) *pools |= 1u << binding[id];
             } else if (id < bound && binding[id] != ~0u && pointee < bound) {
                 uint32_t count = 1;
                 while (pointee < bound && (op_of[pointee] == OpTypeArray || op_of[pointee] == OpTypeRuntimeArray)) {
@@ -248,9 +251,10 @@ void reflect_program(const Shader::IR::Program& program, CgShaderResult* r) {
 
     // The descriptors: Eden's Info in its emission order, each kind paired in binding order with the SPIR-V's
     // variables of that kind. One the SPIR-V has and Info does not (a storage buffer table's) is listed with bank 0xff.
-    uint32_t push = 0;
-    const std::vector<SpvVar> vars = spirv_descriptors(r->spirv, &push);
+    uint32_t push = 0, pools = 0;
+    const std::vector<SpvVar> vars = spirv_descriptors(r->spirv, &push, &pools);
     rf.push_constant_bytes = push;
+    rf.pools = pools;
     std::vector<CgShaderResource>& out = r->resources;
     std::vector<CgShaderResource> made;
     const auto pair = [&](uint32_t kind, std::vector<CgShaderResource> descs) {
@@ -339,6 +343,52 @@ void reflect_program(const Shader::IR::Program& program, CgShaderResult* r) {
         pair(CG_SHADER_RES_IMAGE, d);
     }
     std::sort(made.begin(), made.end(), [](const CgShaderResource& a, const CgShaderResource& b) { return a.binding < b.binding; });
+    // Descriptor pools: what the stage reads through them, by the bank word of each handle (no set 0 binding). The
+    // pool binding is the view type's (sampled images and storage images) or the kind's
+    r->pooled.clear();
+    if (pools) {
+        const auto view = [](uint8_t type, bool ms) -> uint32_t {
+            switch (type) {
+            case CG_SHADER_TEX_1D: return CG_SHADER_POOL_VIEW_1D;
+            case CG_SHADER_TEX_1D_ARRAY: return CG_SHADER_POOL_VIEW_1D_ARRAY;
+            case CG_SHADER_TEX_2D_ARRAY: return ms ? CG_SHADER_POOL_VIEW_2D_MS_ARRAY : CG_SHADER_POOL_VIEW_2D_ARRAY;
+            case CG_SHADER_TEX_3D: return CG_SHADER_POOL_VIEW_3D;
+            case CG_SHADER_TEX_CUBE: return CG_SHADER_POOL_VIEW_CUBE;
+            case CG_SHADER_TEX_CUBE_ARRAY: return CG_SHADER_POOL_VIEW_CUBE_ARRAY;
+            default: return ms ? CG_SHADER_POOL_VIEW_2D_MS : CG_SHADER_POOL_VIEW_2D;
+            }
+        };
+        const auto add = [&](uint32_t kind, CgShaderResource e, uint32_t binding) {
+            e.kind = static_cast<uint8_t>(kind), e.binding = binding, e.count = 1;
+            r->pooled.push_back(e);
+        };
+        for (const auto& t : info.texture_buffer_descriptors)
+            add(CG_SHADER_RES_TEXEL, res(t.cbuf_index, t.cbuf_offset, 1), CG_SHADER_POOL_TEXEL);
+        for (const auto& t : info.image_buffer_descriptors) {
+            CgShaderResource e = res(t.cbuf_index, t.cbuf_offset, 1);
+            e.type = CG_SHADER_TEX_BUFFER, e.format = static_cast<uint8_t>(t.format);
+            e.flags = (t.is_written ? CG_SHADER_RES_WRITTEN : 0) | (t.is_read ? CG_SHADER_RES_READ : 0) |
+                      (t.is_integer ? CG_SHADER_RES_INTEGER : 0);
+            add(CG_SHADER_RES_IMAGE_BUFFER, e, CG_SHADER_POOL_STORAGE_TEXEL);
+        }
+        for (const auto& t : info.texture_descriptors) {
+            CgShaderResource e = res(t.cbuf_index, t.cbuf_offset, 1);
+            e.type = static_cast<uint8_t>(t.type);
+            e.flags = CG_SHADER_RES_READ | (t.is_integer ? CG_SHADER_RES_INTEGER : 0) | (t.is_depth ? CG_SHADER_RES_DEPTH : 0) |
+                      (t.is_multisample ? CG_SHADER_RES_MULTISAMPLE : 0) | (t.type_fixed ? CG_SHADER_RES_TYPE_FIXED : 0);
+            handle(e, t.has_secondary, t.shift_left, t.secondary_cbuf_index, t.secondary_cbuf_offset, t.secondary_shift_left, 0, ~0u);
+            add(CG_SHADER_RES_TEXTURE, e, CG_SHADER_POOL_SAMPLED + view(e.type, t.is_multisample));
+        }
+        for (const auto& t : info.image_descriptors) {
+            CgShaderResource e = res(t.cbuf_index, t.cbuf_offset, 1);
+            e.type = static_cast<uint8_t>(t.type), e.format = static_cast<uint8_t>(t.format);
+            e.flags = (t.is_written ? CG_SHADER_RES_WRITTEN : 0) | (t.is_read ? CG_SHADER_RES_READ : 0) |
+                      (t.is_integer ? CG_SHADER_RES_INTEGER : 0);
+            add(CG_SHADER_RES_IMAGE, e, CG_SHADER_POOL_STORAGE + view(e.type, false));
+        }
+    }
+    rf.pooled = r->pooled.data();
+    rf.pooled_count = static_cast<uint32_t>(r->pooled.size());
     out = std::move(made);
     rf.resources = out.data();
     rf.resource_count = static_cast<uint32_t>(out.size());

@@ -240,8 +240,36 @@ private:
     spv::ImageOperandsMask mask{};
 };
 
+// (cradlekit) descriptor pools (Profile::texture_pools): element id of a pool's runtime array, id the handle's texture
+// id (low 20 bits) or, sampler, its sampler id (the next 12). Nonuniform: the handle may differ between invocations
+Id PoolElement(EmitContext& ctx, Id array, Id pointer_type, Id type, const IR::Value& handle, bool sampler,
+               NonUniformKind kind) {
+    const Id h{handle.IsImmediate() ? ctx.Const(handle.U32()) : ctx.Def(handle)};
+    const Id id{sampler ? ctx.OpShiftRightLogical(ctx.U32[1], h, ctx.Const(20U))
+                        : ctx.OpBitwiseAnd(ctx.U32[1], h, ctx.Const(0xfffffU))};
+    const bool non_uniform{MarkNonUniform(ctx, id, handle, kind)};
+    const Id pointer{ctx.OpAccessChain(pointer_type, array, id)};
+    const Id object{ctx.OpLoad(type, pointer)};
+    if (non_uniform) {
+        DecorateNonUniform(ctx, pointer);
+        DecorateNonUniform(ctx, object);
+    }
+    return object;
+}
+
 Id Texture(EmitContext& ctx, IR::TextureInstInfo info, [[maybe_unused]] const IR::Value& index) {
     const TextureDefinition& def{ctx.textures.at(info.descriptor_index)};
+    if (def.pooled) {
+        const Id image{PoolElement(ctx, def.id, def.pointer_type, def.image_type, index, false,
+                                   NonUniformKind::SampledImage)};
+        const Id sampler{PoolElement(ctx, ctx.pool_samplers, ctx.pool_sampler_pointer, ctx.pool_sampler_type, index,
+                                     true, NonUniformKind::SampledImage)};
+        const Id sampled{ctx.OpSampledImage(def.sampled_type, image, sampler)};
+        if (!index.IsImmediate() && IsNonUniformSupported(ctx.profile, NonUniformKind::SampledImage)) {
+            DecorateNonUniform(ctx, sampled);
+        }
+        return sampled;
+    }
     if (def.count > 1) {
         auto const idx = index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index);
         const bool non_uniform{MarkNonUniform(ctx, idx, index, NonUniformKind::SampledImage)};
@@ -260,6 +288,10 @@ Id Texture(EmitContext& ctx, IR::TextureInstInfo info, [[maybe_unused]] const IR
 Id TextureImage(EmitContext& ctx, IR::TextureInstInfo info, const IR::Value& index) {
     if (info.type == TextureType::Buffer) {
         const TextureBufferDefinition& def{ctx.texture_buffers.at(info.descriptor_index)};
+        if (def.pooled) {
+            return PoolElement(ctx, def.id, def.pointer_type, ctx.image_buffer_type, index, false,
+                               NonUniformKind::UniformTexelBuffer);
+        }
         if (def.count > 1) {
             const Id idx{index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index)};
             const bool non_uniform{
@@ -275,6 +307,10 @@ Id TextureImage(EmitContext& ctx, IR::TextureInstInfo info, const IR::Value& ind
         return ctx.OpLoad(ctx.image_buffer_type, def.id);
     } else {
         const TextureDefinition& def{ctx.textures.at(info.descriptor_index)};
+        if (def.pooled) {
+            return PoolElement(ctx, def.id, def.pointer_type, def.image_type, index, false,
+                               NonUniformKind::SampledImage);
+        }
         if (def.count > 1) {
             auto const idx = index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index);
             const bool non_uniform{MarkNonUniform(ctx, idx, index, NonUniformKind::SampledImage)};
@@ -295,6 +331,11 @@ Id TextureImage(EmitContext& ctx, IR::TextureInstInfo info, const IR::Value& ind
 std::pair<Id, bool> Image(EmitContext& ctx, const IR::Value& index, IR::TextureInstInfo info) {
     if (info.type == TextureType::Buffer) {
         const ImageBufferDefinition def{ctx.image_buffers.at(info.descriptor_index)};
+        if (def.pooled) {
+            return {PoolElement(ctx, def.id, def.pointer_type, def.image_type, index, false,
+                                NonUniformKind::StorageTexelBuffer),
+                    def.is_integer};
+        }
         if (def.count > 1) {
             const Id idx{index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index)};
             const bool non_uniform{
@@ -310,6 +351,11 @@ std::pair<Id, bool> Image(EmitContext& ctx, const IR::Value& index, IR::TextureI
         return {ctx.OpLoad(def.image_type, def.id), def.is_integer};
     } else {
         const ImageDefinition def{ctx.images.at(info.descriptor_index)};
+        if (def.pooled) {
+            return {PoolElement(ctx, def.id, def.pointer_type, def.image_type, index, false,
+                                NonUniformKind::StorageImage),
+                    def.is_integer};
+        }
         if (def.count > 1) {
             const Id idx{index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index)};
             const bool non_uniform{MarkNonUniform(ctx, idx, index, NonUniformKind::StorageImage)};

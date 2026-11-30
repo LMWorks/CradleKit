@@ -44,6 +44,9 @@ struct HostTranslateInfo {
     /// a descriptor array of the table's entries: the device indexes sampled image arrays
     /// nonuniformly and has the descriptors for it
     bool support_handle_table_arrays{};
+    /// (cradlekit) Descriptor pools (CgShaderHost.texture_pools): every texture instruction takes its handle's value
+    /// as its operand, traced to a bank word or not, and the back end indexes the pools with it
+    bool texture_pools{};
 
     void ApplyDescriptorLimitPolicy() noexcept {
         if (min_ssbo_alignment == 0) {

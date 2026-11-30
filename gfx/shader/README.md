@@ -252,11 +252,41 @@ RPCMOV, BMOV.64 ATEXIT_PC, BPT (the exception, exit-handler and trap machinery);
 B2R, R2B; BAR with a barrier id or count in a register, .ARV, .RED, .SCAN (named barriers and __syncthreads_count:
 SPIR-V has no form for them); UCLEA, ULDC's absolute form (0x8b8), UF2FP, F2FP.RS; FOOTPRINT (no NVN API known).
 
+## Descriptor pools (`CgShaderHost.texture_pools`)
+
+The graphics core's binding model (gfx/core/README.md, "Descriptor pools"). With `texture_pools` set, no texture,
+sampler, storage image or texel buffer gets a descriptor of its own in set 0: each is an element of a runtime array in
+set `CG_SHADER_POOL_SET` (1), and the stage indexes the arrays with the handle it holds at run time.
+
+- **The handle is a value of the program.** The texture pass (`ir_opt/texture_pass.cpp`) makes every texture and
+  image instruction's operand the handle itself: for a bindless instruction the register value the program computed
+  (NVN 2: whatever it read from its uniform data, OR-ed texture and sampler handles included, a handle parked in local
+  memory or read from a storage buffer too), for a bound one (NVN 1's slots) a load of its bank word (`c2[0x20 + 8 i]`)
+  inserted there. Nothing is resolved at translation; the pass still traces a handle to its bank word where it can,
+  only to name it in the reflection and the questions (an untraced one is bank `CG_SHADER_POOL_UNKNOWN_BANK`, asked
+  nothing, answered with the defaults). Handle tables and per-draw handle programs are not used then.
+- **The SPIR-V** (`backend/spirv`, `PoolElement`, `EmitContext::PoolVariable`): a sampled texture is
+  `OpSampledImage(images[h & 0xfffff], samplers[h >> 20])`, an image, texel buffer or storage texel buffer
+  `array[h & 0xfffff]`, every index and loaded object `NonUniform`. The arrays (`cradlegfx/shader.h`
+  `CG_SHADER_POOL_*`): binding 0 the samplers, 1-9 the sampled images by view type (1D, 1D array, 2D, 2D array, 3D,
+  cube, cube array, 2D multisampled and its array: the instruction's type picks the binding), 10 the texel buffers,
+  11-15 the storage images by view type (1D .. 3D), 16 the storage texel buffers. Several image types of one binding
+  (a depth comparison's, an integer or formatted image's) are aliases of it, a variable each.
+- **The reflection**: `resources` holds set 0 only (uniform and storage buffers); `pooled` lists what the stage reads
+  through the pools with each handle's bank word, `pools` the pool bindings it declares.
+- `x_shader_tool` translates for the pools unless `--no-pools`.
+
+Coverage with `cradlekit-shader 12` (2026-12-01, M4, the five inputs below, `--host default --vertex-pulling
+--geometry-emulation`, pools): every stage translated (OoT 74,560, DKB 37,471, Orbitals 30,546, Raging Loop 921,
+AI: The Somnium Files 26,213), 0 failures, spirv-val clean on all 169,711.
+
 ## Changes to the vendored code
 
 Marked `(cradlekit)` in the files:
 - `environment.h`, `ir_opt/texture_pass.cpp`: `Environment::asking_cbuf`, the handle's slot while a texture question
   is asked, so questions are keyed by slot, not by a bound handle's value.
+- `profile.h`, `host_translate_info.h`, `shader_info.h`, `ir_opt/texture_pass.cpp`, `backend/spirv/spirv_emit_context.*`,
+  `emit_spirv_image.cpp`, `emit_spirv_image_atomic.cpp`: the descriptor pools (above).
 - `compat/common/assert.h`: failed assertions noted per thread, `UNREACHABLE` throws.
 - `frontend/maxwell/structured_control_flow.*`, `translate_program.*`, `control_flow.*`, `location.h`: the block
   translator as a parameter, an externally built CFG, raw locations, a block that sets its indirect branch variable

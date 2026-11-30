@@ -14,6 +14,9 @@ enum class Stage : u32;
 
 struct Profile {
     u32 supported_spirv{0x00010000};
+    /// (cradlekit) Descriptor pools (CgShaderHost.texture_pools): textures, samplers, storage images and texel buffers
+    /// as elements of runtime arrays in descriptor set 1, indexed by the handle (cradlegfx/shader.h CG_SHADER_POOL_*)
+    bool texture_pools{};
     bool unified_descriptor_binding{};
     bool support_descriptor_aliasing{};
     bool support_int8{};

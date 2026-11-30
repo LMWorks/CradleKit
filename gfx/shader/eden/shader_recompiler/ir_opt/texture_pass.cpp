@@ -36,6 +36,9 @@ struct TextureInst {
     IR::Block* block;
     /// (Lichii 282a585a) The handle word reaches the handle only as the address of a load (ReachesOutsideLoads)
     bool pointer_word{};
+    /// (cradlekit) descriptor pools: the bindless handle's value as the instruction had it (empty for a bound handle,
+    /// whose bank word the pass loads itself)
+    IR::Value handle{};
 };
 
 using TextureInstVector = boost::container::small_vector<TextureInst, 24>;
@@ -386,19 +389,19 @@ struct AskingCbuf {
     ~AskingCbuf() { env.asking_cbuf = nullptr; }
 };
 static inline TextureType ReadTextureTypeCached(Environment& env, const ConstBufferAddr& cbuf) {
-    if (cbuf.handle_program != ~0U) return TextureType::Color2D;
+    if (cbuf.handle_program != ~0U || cbuf.index == POOL_UNKNOWN_BANK) return TextureType::Color2D;
     const AskingCbuf asking{env, cbuf};
     return env.ReadTextureType(GetTextureHandleCached(env, cbuf));
 }
 static inline TexturePixelFormat ReadTexturePixelFormatCached(Environment& env,
                                                                 const ConstBufferAddr& cbuf) {
-    if (cbuf.handle_program != ~0U) return TexturePixelFormat::A8B8G8R8_UNORM;
+    if (cbuf.handle_program != ~0U || cbuf.index == POOL_UNKNOWN_BANK) return TexturePixelFormat::A8B8G8R8_UNORM;
     const AskingCbuf asking{env, cbuf};
     return env.ReadTexturePixelFormat(GetTextureHandleCached(env, cbuf));
 }
 static inline bool IsTexturePixelFormatIntegerCached(Environment& env,
                                                         const ConstBufferAddr& cbuf) {
-    if (cbuf.handle_program != ~0U) return false;
+    if (cbuf.handle_program != ~0U || cbuf.index == POOL_UNKNOWN_BANK) return false;
     const AskingCbuf asking{env, cbuf};
     return env.IsTexturePixelFormatInteger(GetTextureHandleCached(env, cbuf));
 }
@@ -1202,6 +1205,21 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
 
 TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const HostTranslateInfo& host_info) {
     ConstBufferAddr addr;
+    if (host_info.texture_pools && IsBindless(inst)) {
+        // (cradlekit) descriptor pools: the handle's value is the operand, whatever computed it; the bank word it came
+        // from, where it can be traced, only names it for the reflection and the questions
+        const std::optional<ConstBufferAddr> track_addr{TrackCached(inst.Arg(0), env, host_info, block)};
+        if (track_addr) {
+            addr = *track_addr;
+            addr.dynamic_offset = {};
+            addr.count = 1;
+        } else {
+            addr = ConstBufferAddr{.index = POOL_UNKNOWN_BANK, .offset = 0, .shift_left = 0, .secondary_index = 0,
+                                   .secondary_offset = 0, .secondary_shift_left = 0, .dynamic_offset = {}, .count = 1,
+                                   .has_secondary = false};
+        }
+        return TextureInst{.cbuf = addr, .inst = &inst, .block = block, .handle = inst.Arg(0)};
+    }
     if (IsBindless(inst)) {
         const std::optional<ConstBufferAddr> track_addr{TrackCached(inst.Arg(0), env, host_info, block)};
 
@@ -1728,7 +1746,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         case IR::Opcode::ImageAtomicCompareExchange32:
         case IR::Opcode::ImageAtomic64:
         case IR::Opcode::ImageWrite: {
-            if (cbuf.has_secondary) {
+            if (cbuf.has_secondary && !host_info.texture_pools) {
                 throw NotImplementedException("Unexpected separate sampler");
             }
             const bool is_written{inst->GetOpcode() != IR::Opcode::ImageRead};
@@ -1786,7 +1804,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                     .handle_program = cbuf.handle_program,
                 });
             } else {
-                if (cbuf.handle_program == ~0U) {   // (a handle table's array keeps its size: HANDLE_TABLE_SIZE)
+                if (cbuf.handle_program == ~0U && !host_info.texture_pools) {   // (a handle table's array keeps its size)
                     count = std::min(count, sampled_dynamic_cap);
                 }
                 const bool is_integer{!flags.is_depth && is_texture_pixel_format_integer(cbuf)};
@@ -1815,7 +1833,16 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         flags.descriptor_index.Assign(index);
         inst->SetFlags(flags);
 
-        if (count > 1) {
+        if (host_info.texture_pools) {
+            // (cradlekit) descriptor pools: the operand is the handle itself; a bound handle's bank word is loaded here
+            IR::Value handle{texture_inst.handle};
+            if (handle.IsEmpty()) {
+                const auto insert_point{IR::Block::InstructionList::s_iterator_to(*inst)};
+                IR::IREmitter ir{*texture_inst.block, insert_point};
+                handle = ir.GetCbuf(ir.Imm32(cbuf.index), ir.Imm32(cbuf.offset));
+            }
+            inst->SetArg(0, handle);
+        } else if (count > 1) {
             const auto insert_point{IR::Block::InstructionList::s_iterator_to(*inst)};
             IR::IREmitter ir{*texture_inst.block, insert_point};
             // (a handle table's array: the index word is the element itself)

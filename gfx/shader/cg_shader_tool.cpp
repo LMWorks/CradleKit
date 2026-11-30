@@ -26,6 +26,8 @@
 //                    vertex stage again with its outputs stored for the emulation ("vs-store")
 //     --vertex-pulling
 //                    each vertex stage again reading its attributes from storage buffers ("vs-pull")
+//     --no-pools     one descriptor in set 0 per texture handle (CgShaderHost.texture_pools 0) instead of the
+//                    descriptor pools the graphics core binds (the default)
 // Every stage is translated once (by key) and counted once: ok, header-only, or failed with its status and reason.
 // A stage whose code area ends before the program does is "truncated", never ok.
 #include <algorithm>
@@ -297,7 +299,7 @@ void usage() {
 extern "C" int cg_shader_tool_main(int argc, char** argv) {
     unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
     std::string validator, out_dir, tsv, host_name = "default", rounding = "exact";
-    bool keep = false, grapnel = false, emulation = false, pulling = false;
+    bool keep = false, grapnel = false, emulation = false, pulling = false, pools = true;
     long limit = -1, only_stage = -1;
     size_t stack_mib = 32;
     std::vector<Input> inputs;
@@ -317,6 +319,7 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
         else if (a == "--grapnel") grapnel = true;
         else if (a == "--geometry-emulation") emulation = true;
         else if (a == "--vertex-pulling") pulling = true;
+        else if (a == "--no-pools") pools = false;
         else if (!a.empty() && a[0] == '-') return usage(), 2;
         else inputs.push_back(Input{a});
     }
@@ -339,6 +342,7 @@ extern "C" int cg_shader_tool_main(int argc, char** argv) {
     host.host_rounding = rounding == "host";
     if (rounding == "split") host.fused_fma = 0;
     host.no_geometry_stages = emulation;
+    host.texture_pools = pools;
     cg_shader_set_host(&host);
     if (grapnel) cg_shader_set_hooks(cg_shader_hooks_grapnel(1, nullptr));
 

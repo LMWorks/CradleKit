@@ -21,6 +21,7 @@ struct CgShaderResult {
     CgShaderReflection refl{};
     bool has_reflection = false;
     std::vector<CgShaderResource> resources;
+    std::vector<CgShaderResource> pooled;   // (CgShaderReflection.pooled)
     std::vector<CgShaderAnswer> questions;
     std::vector<std::vector<uint32_t>> handle_programs;
     std::vector<const uint32_t*> handle_program_ptrs;

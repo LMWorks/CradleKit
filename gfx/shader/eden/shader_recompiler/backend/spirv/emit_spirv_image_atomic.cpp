@@ -23,15 +23,28 @@ void DecorateNonUniform(EmitContext& ctx, Id object) {   // (as emit_spirv_image
 // stores; nonuniform (true) where the profile indexes that kind of array so. A single image still takes no index
 Id Image(EmitContext& ctx, IR::TextureInstInfo info, const IR::Value& index, bool& non_uniform) {
     const bool buffer{info.type == TextureType::Buffer};
-    const auto [id, pointer_type, count]{[&] {
+    const auto [id, pointer_type, count, pooled]{[&] {
         if (buffer) {
             const ImageBufferDefinition& def{ctx.image_buffers.at(info.descriptor_index)};
-            return std::tuple{def.id, def.pointer_type, def.count};
+            return std::tuple{def.id, def.pointer_type, def.count, def.pooled};
         }
         const ImageDefinition& def{ctx.images.at(info.descriptor_index)};
-        return std::tuple{def.id, def.pointer_type, def.count};
+        return std::tuple{def.id, def.pointer_type, def.count, def.pooled};
     }()};
     non_uniform = false;
+    if (pooled) {   // (cradlekit) descriptor pools: the element the handle's texture id names
+        const Id h{index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index)};
+        const Id idx{ctx.OpBitwiseAnd(ctx.U32[1], h, ctx.Const(0xfffffU))};
+        const Id element{ctx.OpAccessChain(pointer_type, id, idx)};
+        non_uniform = !index.IsImmediate() && (buffer ? ctx.profile.support_storage_texel_buffer_array_nonuniform_indexing
+                                                      : ctx.profile.support_storage_image_array_nonuniform_indexing);
+        if (non_uniform) {
+            DecorateNonUniform(ctx, idx);
+            DecorateNonUniform(ctx, element);
+            (buffer ? ctx.uses_nonuniform_storage_texel_buffer : ctx.uses_nonuniform_storage_image) = true;
+        }
+        return element;
+    }
     if (count <= 1) {
         if (!index.IsImmediate() || index.U32() != 0) {
             throw NotImplementedException("Image indexing");

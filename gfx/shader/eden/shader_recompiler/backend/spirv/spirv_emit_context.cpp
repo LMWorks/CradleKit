@@ -2261,6 +2261,54 @@ void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
     }
 }
 
+// (cradlekit) descriptor pools (Profile::texture_pools, cradlegfx/shader.h CG_SHADER_POOL_*): a runtime array of
+// element_type at the pool binding, in set 1; one variable per binding and element type (the aliases of a binding)
+namespace {
+constexpr u32 kPoolSet = 1, kPoolSampled = 1, kPoolTexel = 10, kPoolStorage = 11, kPoolStorageTexel = 16;
+u32 PoolView(TextureType type, bool ms) {   // CG_SHADER_POOL_VIEW_*
+    switch (type) {
+    case TextureType::Color1D: return 0;
+    case TextureType::ColorArray1D: return 1;
+    case TextureType::Color2D: case TextureType::Color2DRect: return ms ? 7 : 2;
+    case TextureType::ColorArray2D: return ms ? 8 : 3;
+    case TextureType::Color3D: return 4;
+    case TextureType::ColorCube: return 5;
+    case TextureType::ColorArrayCube: return 6;
+    default: return 2;
+    }
+}
+} // namespace
+
+Id EmitContext::PoolVariable(u32 binding, Id element_type) {
+    const auto key{std::make_pair(binding, element_type.value)};
+    if (const auto it{pool_vars.find(key)}; it != pool_vars.end()) {
+        return it->second;
+    }
+    if (pool_vars.empty()) {
+        if (profile.supported_spirv < 0x00010500) AddExtension("SPV_EXT_descriptor_indexing");
+        AddCapability(spv::Capability::RuntimeDescriptorArray);
+    }
+    const Id array{TypeRuntimeArray(element_type)};
+    const Id id{AddGlobalVariable(TypePointer(spv::StorageClass::UniformConstant, array), spv::StorageClass::UniformConstant)};
+    Decorate(id, spv::Decoration::Binding, binding);
+    Decorate(id, spv::Decoration::DescriptorSet, kPoolSet);
+    if (profile.supported_spirv >= 0x00010400) {
+        interfaces.push_back(id);
+    }
+    pool_vars.emplace(key, id);
+    pool_mask |= 1u << binding;
+    return id;
+}
+
+void EmitContext::DefinePoolSamplers() {
+    if (pool_samplers.value != 0) {
+        return;
+    }
+    pool_sampler_type = TypeSampler();
+    pool_sampler_pointer = TypePointer(spv::StorageClass::UniformConstant, pool_sampler_type);
+    pool_samplers = PoolVariable(0, pool_sampler_type);
+}
+
 void EmitContext::DefineTextureBuffers(const Info& info, u32& binding) {
     if (info.texture_buffer_descriptors.empty()) {
         return;
@@ -2270,6 +2318,13 @@ void EmitContext::DefineTextureBuffers(const Info& info, u32& binding) {
 
     const Id type{TypePointer(spv::StorageClass::UniformConstant, image_buffer_type)};
     texture_buffers.reserve(info.texture_buffer_descriptors.size());
+    if (profile.texture_pools) {
+        const Id id{PoolVariable(kPoolTexel, image_buffer_type)};
+        for (size_t i = 0; i < info.texture_buffer_descriptors.size(); ++i) {
+            texture_buffers.push_back({.id = id, .pointer_type = type, .count = 0, .pooled = true});
+        }
+        return;
+    }
     for (const TextureBufferDescriptor& desc : info.texture_buffer_descriptors) {
         const Id desc_type{DescType(*this, image_buffer_type, type, desc.count)};
         const Id id{AddGlobalVariable(desc_type, spv::StorageClass::UniformConstant)};
@@ -2296,6 +2351,12 @@ void EmitContext::DefineImageBuffers(const Info& info, u32& binding) {
         const Id image_type{
             TypeImage(sampled_type, spv::Dim::Buffer, false, false, false, 2, format)};
         const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, image_type)};
+        if (profile.texture_pools) {
+            image_buffers.push_back({.id = PoolVariable(kPoolStorageTexel, image_type), .image_type = image_type,
+                                     .pointer_type = pointer_type, .count = 0, .is_integer = desc.is_integer,
+                                     .pooled = true});
+            continue;
+        }
         const Id desc_type{DescType(*this, image_type, pointer_type, desc.count)};
         const Id id{AddGlobalVariable(desc_type, spv::StorageClass::UniformConstant)};
         Decorate(id, spv::Decoration::Binding, binding);
@@ -2320,6 +2381,20 @@ void EmitContext::DefineTextures(const Info& info, u32& binding, u32& scaling_in
     for (const TextureDescriptor& desc : info.texture_descriptors) {
         const Id image_type{ImageType(*this, desc)};
         const Id sampled_type{TypeSampledImage(image_type)};
+        if (profile.texture_pools) {   // (the image's runtime array, the sampler's chosen at the access)
+            DefinePoolSamplers();
+            textures.push_back({
+                .id = PoolVariable(kPoolSampled + PoolView(desc.type, desc.is_multisample), image_type),
+                .sampled_type = sampled_type,
+                .pointer_type = TypePointer(spv::StorageClass::UniformConstant, image_type),
+                .image_type = image_type,
+                .count = 0,
+                .is_multisample = desc.is_multisample,
+                .is_integer = desc.is_integer,
+                .pooled = true,
+            });
+            continue;
+        }
         const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, sampled_type)};
         const Id desc_type{DescType(*this, sampled_type, pointer_type, desc.count)};
         const Id id{AddGlobalVariable(desc_type, spv::StorageClass::UniformConstant)};
@@ -2358,6 +2433,12 @@ void EmitContext::DefineImages(const Info& info, u32& binding, u32& scaling_inde
         const Id sampled_type{is_64 ? U64 : desc.is_integer ? U32[1] : F32[1]};
         const Id image_type{ImageType(*this, desc, sampled_type)};
         const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, image_type)};
+        if (profile.texture_pools) {
+            images.push_back({.id = PoolVariable(kPoolStorage + PoolView(desc.type, false), image_type),
+                              .image_type = image_type, .pointer_type = pointer_type, .count = 0,
+                              .is_integer = desc.is_integer, .pooled = true});
+            continue;
+        }
         const Id desc_type{DescType(*this, image_type, pointer_type, desc.count)};
         const Id id{AddGlobalVariable(desc_type, spv::StorageClass::UniformConstant)};
         Decorate(id, spv::Decoration::Binding, binding);

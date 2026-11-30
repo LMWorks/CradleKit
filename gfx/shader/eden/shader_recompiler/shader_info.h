@@ -174,6 +174,9 @@ struct ConstantBufferDescriptor {
 // (cradlekit) the geometry emulation's buffers (ir_opt/geometry_emulation_pass.cpp): storage buffer descriptors of this
 // bank, no constant buffer behind them, so the global memory searches pass them by
 constexpr u32 GS_EMULATION_BANK = 0xfe;
+// (cradlekit) descriptor pools: a texture handle the texture pass could not trace to a bank word (its value is still the
+// operand: HostTranslateInfo::texture_pools). Asked nothing about
+constexpr u32 POOL_UNKNOWN_BANK = 0xfd;
 
 struct StorageBufferDescriptor {
     u32 cbuf_index;

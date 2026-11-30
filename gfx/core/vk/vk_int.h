@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "core_int.h"
+#include "manifest.h"
 #include "pipeline.h"
 #include "platform.h"
 #include "program.h"
@@ -48,6 +49,7 @@ namespace cg {
     X(vkCmdSetStencilWriteMask) X(vkCmdSetStencilReference) X(vkCmdSetBlendConstants) X(vkCmdSetDepthBias)             \
     X(vkCmdSetLineWidth)                                                                                               \
     X(vkCreateShadersEXT) X(vkDestroyShaderEXT) X(vkCmdBindShadersEXT) X(vkCmdSetVertexInputEXT)                       \
+    X(vkGetShaderBinaryDataEXT)                                                                                        \
     X(vkCmdSetPolygonModeEXT) X(vkCmdSetRasterizationSamplesEXT) X(vkCmdSetSampleMaskEXT)                              \
     X(vkCmdSetAlphaToCoverageEnableEXT) X(vkCmdSetColorBlendEnableEXT) X(vkCmdSetColorBlendEquationEXT)                \
     X(vkCmdSetColorWriteMaskEXT) X(vkCmdSetLogicOpEnableEXT) X(vkCmdSetDepthClampEnableEXT)                            \
@@ -165,6 +167,10 @@ struct Vk {
     Pipelines *standin_pipes = nullptr;
     uint32_t max_push_descriptors = 32;
     Programs *progs_ref = nullptr;      // the core's programs (the pipeline builds look their modules up)
+    // Shader objects' binaries (vk_prog.cpp): <cache_dir>/shaders-<shaderBinaryUUID>-<version>/, the driver's own
+    // compiled code, made again from it on the next start (or on the device a prebuild was for); "" none
+    std::string sobin_dir;
+    uint64_t sobin_hits = 0, sobin_compiled = 0, sobin_written = 0, sobin_refused = 0;   // (the build threads: atomics)
     VkPipelineCache pcache = VK_NULL_HANDLE;
     char device_id[96] = "";
     VkSemaphore timeline = VK_NULL_HANDLE;
@@ -239,6 +245,8 @@ void vk_log(Vk *v, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 int vk_pipe_init(Vk *v);
 void vk_pipe_free(Vk *v);
 VkPipeline vk_pipe_for(Vk *v, const PipeDesc &d, int sync);
+void vk_prebuild_draw(void *self, Program *p, const DrawKey &k, int sync);   // Backend.prebuild_draw
+void vk_pipe_stats(void *self, PipeStats *real, PipeStats *standins);
 void vk_img_transcoder_destroy(Vk *v);
 void vk_img_astc_poll(Vk *v, int wait);   // the transcoded levels the GPU finished into the disk cache
 PFN_vkGetInstanceProcAddr vk_gipa(void);   // the loader's, for the libraries handed this device (gfx/post)

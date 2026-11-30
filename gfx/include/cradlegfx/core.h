@@ -247,6 +247,13 @@ typedef struct CgCoreConfig {
     // without the vertex layout, its vertex stage pulling the attributes. no_standins: those draws skip (the A/B);
     // standin_only: the real pipelines are never asked for and every such draw takes its stand-in (tests, diagnosis)
     int no_standins, standin_only;
+    // The manifest and the offline prebuild (gfx/core/README.md, "Offline prebuild"): every program and draw state is
+    // recorded in <cache_dir>/manifest.txt (no_manifest: not). prebuild: at the start the manifest's programs and
+    // pipelines are built in the background (cg_core_prebuild without waiting); 0, the default: not
+    int no_manifest, prebuild;
+    // Shader objects' binaries kept in <cache_dir>/shaders-<driver>/ and made again from them (gfx/core/README.md,
+    // "Offline prebuild"); no_object_cache: not (the A/B)
+    int no_object_cache;
     int log_every;            // frames between the periodic counter lines (0: 60)
     // A frame dump: every pass of frame dump_frame (1 the first) leaves its colour attachments as
     // <dump_dir>/f<frame>-b<batch>-p<pass>-c<slot>.rgba (u32 width, u32 height, RGBA8 rows: 8-bit formats only)
@@ -325,6 +332,29 @@ typedef struct CgCoreFrameStats {
 // The counters of the last whole frame (between the last two presents), and the totals since creation
 void cg_core_stats(CgCore *c, CgCoreFrameStats *last, CgCoreFrameStats *total);
 const char *cg_core_device_name(CgCore *c);   // "" with no device
+
+// The prebuild (gfx/core/README.md, "Offline prebuild"): every program of a manifest (its stages from the stages folder
+// beside it) translated for this core's device and built, then every draw state's pipelines (and stand-ins) as this
+// device's draws would ask for them, so that the core's caches (its pipeline cache file, the driver's own disk cache)
+// hold them; on a device with shader objects, the binaries they were compiled into (<cache_dir>/shaders-*/: a driver
+// such as RADV keeps no disk cache of shader objects). wait 1: on this thread, the counts when it returns; 0: on a thread of its own (cg_core_prebuild_stats
+// says how far it is). A program or pipeline whose build brought a process down (the fault tables in the cache dir)
+// is not built again. 0 when the manifest cannot be read.
+typedef struct CgCorePrebuildStats {
+    uint64_t programs, programs_built, programs_failed, programs_faulted, programs_missing;   // missing: stage binaries
+    uint64_t draws, pipelines_built, pipelines_failed, pipelines_faulted;   // the draw states, the pipelines they made
+    uint64_t pipelines_cached, pipelines_compiled;   // of those built: the driver found them in its cache, compiled them
+    uint64_t standins_built, standins_failed;
+    // shader objects (a device with them): stages made from the binaries the core kept in its cache dir, compiled
+    uint64_t objects_cached, objects_compiled;
+    uint64_t skipped;      // draw states of programs that did not build, or a device without pipelines (shader objects)
+    uint64_t ns;           // time it took
+    int done;
+} CgCorePrebuildStats;
+int cg_core_prebuild(CgCore *c, const char *manifest_path, int wait, CgCorePrebuildStats *out);
+void cg_core_prebuild_stats(CgCore *c, CgCorePrebuildStats *out);
+// The core's cache dir name of this device and driver (the pipeline cache's and the fault tables'), "" with no device
+const char *cg_core_device_id(CgCore *c);
 
 // The core's Vulkan objects, for a component that works on the same device (io/media decodes video on its video
 // decode queue). Handles as Vulkan's (VkInstance, VkPhysicalDevice, VkDevice, VkQueue), the loader's

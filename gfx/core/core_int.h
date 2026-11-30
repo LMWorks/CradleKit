@@ -178,10 +178,14 @@ uint64_t attach_bytes(const Attach &a);
 // ---- the back end, below the schedule (vk/, and none): one call per batch, never per draw
 struct Programs;
 struct Program;
+struct Manifest;
+struct DrawKey;
+struct PipeStats;
 struct Batch {
     const Schedule *s;
     const Bindless *bt;
     Programs *progs;
+    Manifest *manifest;      // the draws' states are recorded there (NULL: none)
     int sync;                // build programs not ready on this thread instead of skipping their draws
     int trace;               // log every draw's state (the frame dump's frame)
     uint64_t fence;          // the value the batch signals
@@ -220,6 +224,14 @@ struct Backend {
     int (*cpu_visible)(void *self, uint64_t addr, uint64_t size);   // [addr, addr + size) is guest memory the CPU sees
     int emulate_geometry;   // geometry stages through the emulation (programs_new): the device has none, or asked for
     int standins;           // stand-in pipelines: programs also translate the vertex stage's pulling form
+    // The prebuild (core.cpp): the pipelines (and stand-ins) a draw of program p with state k asks for, built (sync)
+    // or queued; counted into the stats. NULL: a back end without pipelines
+    void (*prebuild_draw)(void *self, Program *p, const DrawKey &k, int sync);
+    void (*pipe_stats)(void *self, PipeStats *real, PipeStats *standins);   // zeros where there are none
+    const char *(*device_id)(void *self);   // the device and driver in cache file names
+    void (*set_programs)(void *self, Programs *ps);   // the core's programs (the pipeline builds look them up)
+    // shader objects: stages made from the core's kept binaries, compiled (NULL: none)
+    void (*object_stats)(void *self, uint64_t *cached, uint64_t *compiled);
 };
 Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why);   // vk/vk_core.cpp
 

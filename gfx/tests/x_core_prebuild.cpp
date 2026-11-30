@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The offline prebuild (gfx/core/README.md, "Offline prebuild"): a title's programs and pipelines built ahead of time
+// for a chosen Vulkan driver, on any machine, from the manifests its runs recorded (on any device), into a cache dir
+// that the title's core then starts with: the core's pipeline cache file (pipelines-<device>.bin) and the driver's own
+// disk cache (Mesa's, under <out>/mesa-cache). For the PS5 the driver is the host-model RADV
+// (`python3 gfx/driver/tools/radv_build.py host`), which reports the console's GPU and keys its cache as the console's
+// driver does; --ps5 applies the console's driver preset (gfx/driver/preset_ps5.txt) and the database cache format.
+//
+//   x_core_prebuild build <manifest> <out-dir> [--icd <json> | --driver <library>] [--ps5] [--pipelines]
+//                         [--no-standins] [--once]
+//   x_core_prebuild merge <out-dir> <manifest>...     the union of several runs' manifests (their stages copied along)
+//   x_core_prebuild list <manifest>                   what a manifest holds
+//
+// build runs the prebuild in a child process of itself and starts it again when it dies (a driver crash on one
+// program or pipeline): the core's fault tables in <out-dir> name what it was building, which is then never built again
+// on that driver (--once: no child, no restart). Exit 0 when every program and pipeline built, 1 when some failed or
+// were refused, 2 on a usage or setup error.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char **environ;
+#endif
+
+#include <string>
+#include <vector>
+
+#include "core/manifest.h"
+#include "cradlegfx/core.h"
+#include "cradlegfx/driver.h"
+#include "cradleio/cio_window.h"
+#include "platform.h"
+
+// The core draws offscreen here; io/ is not linked (tools/build.py): these stand in for io/window's entry points
+extern "C" {
+__attribute__((weak)) int cio_window_init(const CioWindowConfig *cfg) { (void)cfg; return 0; }
+__attribute__((weak)) int cio_window_main_thread(void) { return 0; }
+__attribute__((weak)) int cio_window_vk_extensions(const char **out, int max) { (void)out, (void)max; return 0; }
+__attribute__((weak)) int cio_window_open(void) { return 0; }
+__attribute__((weak)) VkSurfaceKHR cio_window_surface(VkInstance i, VkPhysicalDevice p, uint32_t f) {
+    (void)i, (void)p, (void)f;
+    return VK_NULL_HANDLE;
+}
+__attribute__((weak)) void cio_window_size(int *w, int *h) { *w = 0, *h = 0; }
+__attribute__((weak)) void cio_window_mark_dirty(void) {}
+__attribute__((weak)) int cio_window_take_dirty(void) { return 0; }
+__attribute__((weak)) void cio_window_presented(void) {}
+}
+
+namespace {
+
+int verbose;
+void log_line(void *, const char *line) {
+    // the core's lines: the prebuild's own, the device's and the failures always; the rest with -v
+    if (verbose || strstr(line, "prebuild") || strstr(line, "failed") || strstr(line, "could not") || strstr(line, "device") ||
+        strstr(line, "pipelines") || strstr(line, "fault") || strstr(line, "stand-in"))
+        fprintf(stderr, "%s\n", line);
+}
+
+int usage() {
+    fprintf(stderr,
+            "usage: x_core_prebuild build <manifest> <out-dir> [--icd <json> | --driver <library>] [--ps5] [--pipelines]\n"
+            "                             [--no-standins] [--once] [-v]\n"
+            "       x_core_prebuild merge <out-dir> <manifest>...\n"
+            "       x_core_prebuild list <manifest>\n");
+    return 2;
+}
+
+int setenv_(const char *k, const char *v) {
+#ifdef _WIN32
+    return _putenv_s(k, v) == 0;
+#else
+    return setenv(k, v, 1) == 0;
+#endif
+}
+
+std::string absolute(const std::string &p) {
+    char b[4096];
+    return plat_full_path(p.c_str(), b, sizeof b) ? std::string(b) : p;
+}
+
+int list(const char *path) {
+    cg::ManifestData md;
+    int r = cg::manifest_read(path, &md);
+    if (r <= 0) {
+        fprintf(stderr, "x_core_prebuild: %s %s\n", path, r < 0 ? "cannot be read" : "is not a manifest of this version");
+        return 2;
+    }
+    size_t missing = 0;
+    for (const cg::ManifestProgram &p : md.programs)
+        for (int s = 0; s < CG_STAGES; s++) {
+            uint32_t st;
+            std::vector<uint8_t> c, k;
+            if (p.present >> s & 1) missing += !cg::manifest_stage_load(path, p.stage_hash[s], &st, &c, &k);
+        }
+    printf("%s: %zu programs (%zu stage binaries missing), %zu draw states, %d malformed lines\n", path, md.programs.size(),
+           missing, md.draws.size(), md.malformed);
+    return 0;
+}
+
+int merge(int argc, char **argv) {
+    if (argc < 4) return usage();
+    std::vector<const char *> in(argv + 3, argv + argc);
+    std::string why;
+    long n = cg::manifest_merge(argv[2], in.data(), (int)in.size(), &why);
+    if (n < 0) {
+        fprintf(stderr, "x_core_prebuild: %s\n", why.c_str());
+        return 2;
+    }
+    printf("x_core_prebuild: %ld lines added to %s/manifest.txt%s%s\n", n, argv[2], why.empty() ? "" : "; ", why.c_str());
+    return why.empty() ? 0 : 1;
+}
+
+// The prebuild itself, in this process
+int build_here(const std::string &manifest, const std::string &out, int pipelines, int no_standins) {
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.cache_dir = out.c_str(), cfg.pipelines = pipelines, cfg.no_standins = no_standins;
+    CgCoreHost host = {nullptr, nullptr, log_line};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &host, &why);
+    if (!c) {
+        fprintf(stderr, "x_core_prebuild: no Vulkan device for the core: %s\n", why);
+        return 2;
+    }
+    printf("x_core_prebuild: device %s (%s)\n", cg_core_device_name(c), cg_core_device_id(c));
+    CgCorePrebuildStats st;
+    int ok = cg_core_prebuild(c, manifest.c_str(), 1, &st);
+    std::string id = cg_core_device_id(c);
+    cg_core_destroy(c);   // (writes the pipeline cache file)
+    if (!ok) return 2;
+    printf("x_core_prebuild: %llu programs: %llu built, %llu failed, %llu in the fault table, %llu without their stages; "
+           "shader objects: %llu stages from the kept binaries, %llu compiled\n",
+           (unsigned long long)st.programs, (unsigned long long)st.programs_built, (unsigned long long)st.programs_failed,
+           (unsigned long long)st.programs_faulted, (unsigned long long)st.programs_missing,
+           (unsigned long long)st.objects_cached, (unsigned long long)st.objects_compiled);
+    printf("x_core_prebuild: %llu draw states (%llu skipped: shader objects, or their program did not build): %llu "
+           "pipelines built (%llu from the driver's cache, %llu compiled), %llu failed, %llu in the fault table; %llu "
+           "stand-ins built, %llu failed; %.2f s\n",
+           (unsigned long long)st.draws, (unsigned long long)st.skipped, (unsigned long long)st.pipelines_built,
+           (unsigned long long)st.pipelines_cached, (unsigned long long)st.pipelines_compiled,
+           (unsigned long long)st.pipelines_failed, (unsigned long long)st.pipelines_faulted,
+           (unsigned long long)st.standins_built, (unsigned long long)st.standins_failed, st.ns / 1e9);
+    std::string bin = out + "/pipelines-" + id + ".bin";
+    int64_t n = plat_file_size(bin.c_str());
+    if (n > 0) printf("x_core_prebuild: %s: %lld bytes\n", bin.c_str(), (long long)n);
+    const char *mesa = getenv("MESA_SHADER_CACHE_DIR");
+    if (mesa) printf("x_core_prebuild: the driver's disk cache (if it keeps one): %s\n", mesa);
+    return st.programs_failed + st.programs_faulted + st.programs_missing + st.pipelines_failed + st.pipelines_faulted +
+                       st.standins_failed
+               ? 1
+               : 0;
+}
+
+// The prebuild in a child of this process, again after each crash (at most 64 times)
+int build_children(int argc, char **argv) {
+    std::vector<std::string> args(argv, argv + argc);
+    args.push_back("--once");
+    std::vector<char *> av;
+    for (std::string &a : args) av.push_back(&a[0]);
+    av.push_back(nullptr);
+    for (int round = 0; round < 64; round++) {
+#ifdef _WIN32
+        intptr_t code = _spawnv(_P_WAIT, argv[0], av.data());
+        if (code >= 0 && code <= 2) return (int)code;
+        fprintf(stderr, "x_core_prebuild: the prebuild ended with %#llx: again, without what it was building\n",
+                (unsigned long long)code);
+#else
+        pid_t pid;
+        if (posix_spawnp(&pid, argv[0], nullptr, nullptr, av.data(), environ)) {
+            fprintf(stderr, "x_core_prebuild: cannot start %s\n", argv[0]);
+            return 2;
+        }
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0) {}
+        if (WIFEXITED(status) && WEXITSTATUS(status) <= 2) return WEXITSTATUS(status);
+        fprintf(stderr, "x_core_prebuild: the prebuild died (%s %d): again, without what it was building\n",
+                WIFSIGNALED(status) ? "signal" : "exit", WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
+#endif
+    }
+    fprintf(stderr, "x_core_prebuild: 64 crashes: given up\n");
+    return 2;
+}
+
+int build(int argc, char **argv) {
+    if (argc < 4) return usage();
+    std::string manifest = absolute(argv[2]), out = absolute(argv[3]), icd, driver;
+    int ps5 = 0, pipelines = 0, no_standins = 0, once = 0;
+    for (int i = 4; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--icd" && i + 1 < argc) icd = absolute(argv[++i]);
+        else if (a == "--driver" && i + 1 < argc) driver = absolute(argv[++i]);
+        else if (a == "--ps5") ps5 = 1;
+        else if (a == "--pipelines") pipelines = 1;
+        else if (a == "--no-standins") no_standins = 1;
+        else if (a == "--once") once = 1;
+        else if (a == "-v") verbose = 1;
+        else return usage();
+    }
+    plat_file_mkdir_p(out.c_str());
+    if (!driver.empty()) {   // a driver library: an ICD manifest of its own for the loader
+        icd = out + "/icd.json";
+        std::string j = "{\"file_format_version\": \"1.0.0\", \"ICD\": {\"library_path\": \"" + driver +
+                        "\", \"api_version\": \"1.3.0\"}}\n";
+        if (!plat_file_write(icd.c_str(), j.data(), j.size())) {
+            fprintf(stderr, "x_core_prebuild: cannot write %s\n", icd.c_str());
+            return 2;
+        }
+    }
+    if (!icd.empty()) setenv_("VK_DRIVER_FILES", icd.c_str()), setenv_("VK_ICD_FILENAMES", icd.c_str());
+    if (ps5) {   // the console's driver switches (the environment wins), the cache in its database format
+        CgApplyReport rep;
+        cg_preset_apply(cg_preset_ps5(), nullptr, out.c_str(), &rep);
+        setenv_("MESA_DISK_CACHE_DATABASE", "1");
+    }
+    if (!getenv("MESA_SHADER_CACHE_DIR")) setenv_("MESA_SHADER_CACHE_DIR", (out + "/mesa-cache").c_str());
+    if (!once) return build_children(argc, argv);
+    return build_here(manifest, out, pipelines, no_standins);
+}
+
+}   // namespace
+
+int main(int argc, char **argv) {
+    if (argc < 2) return usage();
+    std::string cmd = argv[1];
+    if (cmd == "build") return build(argc, argv);
+    if (cmd == "merge") return merge(argc, argv);
+    if (cmd == "list" && argc == 3) return list(argv[2]);
+    return usage();
+}

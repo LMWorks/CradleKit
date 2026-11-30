@@ -36,6 +36,77 @@ static std::vector<uint32_t> with_binding_base(const uint32_t *w, size_t n, uint
     return out;
 }
 
+// ---- shader objects' binaries (Vk::sobin_dir): what the driver compiled a set's linked stages into
+// (vkGetShaderBinaryDataEXT), kept by a hash of everything the creation reads, and made again from it
+// (VK_SHADER_CODE_TYPE_BINARY_EXT) on a later start or on the device a prebuild ran for: a driver that keeps no disk
+// cache of shader objects (RADV) compiles nothing then. The folder is named by the driver's shaderBinaryUUID and
+// version, which say which binaries it takes; one it refuses anyway is compiled from the SPIR-V again.
+static void lanes(uint64_t h[2], const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    for (size_t i = 0; i < n; i++) h[0] = (h[0] ^ b[i]) * 0x100000001b3ull, h[1] = (h[1] ^ b[i]) * 0x100000001b3ull;
+}
+static std::string sobin_path(Vk *v, const std::vector<VkShaderCreateInfoEXT> &ci,
+                              const std::vector<VkDescriptorSetLayoutBinding> &bl, const std::vector<VkPushConstantRange> &push) {
+    uint64_t h[2] = {0xcbf29ce484222325ull, 0x84222325cbf29ce4ull};
+    for (const VkShaderCreateInfoEXT &c : ci) {
+        uint32_t w[4] = {(uint32_t)c.stage, (uint32_t)c.nextStage, (uint32_t)c.flags, (uint32_t)c.codeSize};
+        lanes(h, w, sizeof w), lanes(h, c.pCode, c.codeSize);
+    }
+    for (const VkDescriptorSetLayoutBinding &b : bl) {
+        uint32_t w[4] = {b.binding, (uint32_t)b.descriptorType, b.descriptorCount, (uint32_t)b.stageFlags};
+        lanes(h, w, sizeof w);
+    }
+    for (const VkPushConstantRange &r : push) lanes(h, &r, sizeof r);
+    char name[40];
+    snprintf(name, sizeof name, "/%016llx%016llx.bin", (unsigned long long)h[0], (unsigned long long)h[1]);
+    return v->sobin_dir + name;
+}
+// "CGSOBIN1", the count, per shader its stage and size, then the bytes; 1 when the shaders were made from it
+static int sobin_load(Vk *v, const std::string &path, const std::vector<VkShaderCreateInfoEXT> &ci, VkShaderEXT *out) {
+    uint64_t n = 0;
+    uint8_t *f = plat_file_read(path.c_str(), &n);
+    if (!f) return 0;
+    uint32_t cnt = 0;
+    int ok = n >= 12 && !memcmp(f, "CGSOBIN1", 8);
+    if (ok) memcpy(&cnt, f + 8, 4), ok = cnt == ci.size() && n >= 12 + 8ull * cnt;
+    std::vector<VkShaderCreateInfoEXT> bi(ci);
+    uint64_t at = 12 + 8ull * cnt;
+    for (uint32_t i = 0; ok && i < cnt; i++) {
+        uint32_t w[2];
+        memcpy(w, f + 12 + 8 * i, 8);
+        ok = w[0] == (uint32_t)ci[i].stage && at + w[1] <= n;
+        bi[i].codeType = VK_SHADER_CODE_TYPE_BINARY_EXT, bi[i].codeSize = w[1], bi[i].pCode = f + at;
+        at += w[1];
+    }
+    VkResult r = ok ? vkCreateShadersEXT(v->dev, cnt, bi.data(), nullptr, out) : VK_ERROR_UNKNOWN;
+    free(f);
+    if (ok && r == VK_SUCCESS) {
+        __atomic_fetch_add(&v->sobin_hits, cnt, __ATOMIC_RELAXED);
+        return 1;
+    }
+    for (uint32_t i = 0; i < cnt && i < ci.size(); i++)
+        if (out[i]) vkDestroyShaderEXT(v->dev, out[i], nullptr), out[i] = VK_NULL_HANDLE;
+    if (ok) __atomic_fetch_add(&v->sobin_refused, 1, __ATOMIC_RELAXED);   // (the driver did not take them: compiled again)
+    return 0;
+}
+static void sobin_store(Vk *v, const std::string &path, const std::vector<VkShaderCreateInfoEXT> &ci, const VkShaderEXT *sh) {
+    std::vector<uint8_t> f(12 + 8 * ci.size());
+    memcpy(f.data(), "CGSOBIN1", 8);
+    uint32_t cnt = (uint32_t)ci.size();
+    memcpy(f.data() + 8, &cnt, 4);
+    for (uint32_t i = 0; i < cnt; i++) {
+        size_t n = 0;
+        if (vkGetShaderBinaryDataEXT(v->dev, sh[i], &n, nullptr) != VK_SUCCESS || !n) return;
+        size_t at = f.size();
+        f.resize(at + n);
+        if (vkGetShaderBinaryDataEXT(v->dev, sh[i], &n, f.data() + at) != VK_SUCCESS) return;
+        f.resize(at + n);
+        uint32_t w[2] = {(uint32_t)ci[i].stage, (uint32_t)n};
+        memcpy(f.data() + 12 + 8 * i, w, 8);
+    }
+    if (plat_file_write_cache(path.c_str(), f.data(), f.size())) __atomic_fetch_add(&v->sobin_written, 1, __ATOMIC_RELAXED);
+}
+
 static VkDescriptorType desc_type(uint8_t kind) {
     switch (kind) {
     case CG_SHADER_RES_UNIFORM: return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -142,7 +213,13 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
         }
     } else {
         std::vector<VkShaderEXT> out(ci.size());
-        VkResult r = ci.empty() ? VK_ERROR_UNKNOWN : vkCreateShadersEXT(v->dev, (uint32_t)ci.size(), ci.data(), nullptr, out.data());
+        std::string bin = v->sobin_dir.empty() || ci.empty() ? "" : sobin_path(v, ci, bl, push);
+        VkResult r = VK_SUCCESS;
+        if (bin.empty() || !sobin_load(v, bin, ci, out.data())) {
+            r = ci.empty() ? VK_ERROR_UNKNOWN : vkCreateShadersEXT(v->dev, (uint32_t)ci.size(), ci.data(), nullptr, out.data());
+            if (!r) __atomic_fetch_add(&v->sobin_compiled, ci.size(), __ATOMIC_RELAXED);
+            if (!r && !bin.empty()) sobin_store(v, bin, ci, out.data());
+        }
         if (r) {
             snprintf(p->why, sizeof p->why, "vkCreateShadersEXT failed (%d)", (int)r);
             return 0;

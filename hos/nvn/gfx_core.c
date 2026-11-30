@@ -10,7 +10,9 @@
 // CORE_CACHE_DIR=<dir>, CORE_PIPELINES=1 (pipelines where the device has shader objects, for the A/B),
 // CORE_GEOMETRY_EMULATION=1 (geometry stages through the emulation where the device has them, for the A/B),
 // CORE_STANDIN=0 (no stand-in pipelines: a draw whose pipeline is being built skips, for the A/B) or only (the real
-// pipelines never asked for: every draw with a stand-in takes it, diagnosis),
+// pipelines never asked for: every draw with a stand-in takes it, diagnosis), CORE_MANIFEST=0 (no manifest of the
+// programs and draw states in the cache dir), CORE_PREBUILD=1 (the manifest's programs and pipelines built in the
+// background at the start), CORE_OBJECT_CACHE=0 (shader objects' binaries not kept in the cache dir),
 // CORE_LOG_EVERY=<frames> (the core's counter line), CORE_DUMP_FRAME=<n> and CORE_DUMP_DIR=<dir> (the passes of frame
 // n as images, cradlegfx/core.h).
 // The CPU-visible side effects of a batch (gfx_fx.c): the guest-memory copies of its uniform updates, buffer copies
@@ -87,6 +89,9 @@ static CgCore *core_get(void) {
         const char *standin = cfg_get("CORE_STANDIN");
         cc.no_standins = standin && !strcmp(standin, "0");
         cc.standin_only = standin && !strcmp(standin, "only");
+        cc.no_manifest = setting_off("CORE_MANIFEST");
+        cc.prebuild = cfg_get("CORE_PREBUILD") && !strcmp(cfg_get("CORE_PREBUILD"), "1");
+        cc.no_object_cache = setting_off("CORE_OBJECT_CACHE");
         cc.log_every = every ? atoi(every) : 0;
         const char *df = cfg_get("CORE_DUMP_FRAME");
         cc.dump_frame = df ? strtoull(df, NULL, 0) : 0;

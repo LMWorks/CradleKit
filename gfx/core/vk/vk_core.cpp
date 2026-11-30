@@ -42,6 +42,11 @@ static void be_destroy(void *self) {
     Vk *v = V(self);
     if (v->dev) {
         vkDeviceWaitIdle(v->dev);
+        if (!v->sobin_dir.empty())
+            vk_log(v, "core: shader objects: %llu stages made from the kept binaries (%s), %llu compiled (%llu sets kept, "
+                   "%llu sets' binaries the driver refused)", (unsigned long long)v->sobin_hits, v->sobin_dir.c_str(),
+                   (unsigned long long)v->sobin_compiled, (unsigned long long)v->sobin_written,
+                   (unsigned long long)v->sobin_refused);
         vk_img_destroy_all(v);
         vk_img_transcoder_destroy(v);
         vk_pipe_free(v);   // (before the programs go: the pipelines hold their modules)
@@ -54,6 +59,16 @@ static void be_destroy(void *self) {
     delete v;
 }
 static const char *be_name(void *self) { return V(self)->name; }
+static const char *be_device_id(void *self) { return V(self)->device_id; }
+static void be_object_stats(void *self, uint64_t *cached, uint64_t *compiled) {
+    *cached = __atomic_load_n(&V(self)->sobin_hits, __ATOMIC_RELAXED);
+    *compiled = __atomic_load_n(&V(self)->sobin_compiled, __ATOMIC_RELAXED);
+}
+static void be_set_programs(void *self, Programs *ps) {
+    Vk *v = V(self);
+    v->progs_ref = ps;
+    if (v->pipe_mode) vk_pipe_init(v);   // (before a prebuild asks for pipelines ahead of the first batch)
+}
 static int be_vulkan(void *self, CgCoreVulkan *o) {
     Vk *v = V(self);
     o->instance = v->inst, o->physical_device = v->pd, o->device = v->dev;
@@ -89,6 +104,9 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->program_release = vk_program_release, b->vulkan = be_vulkan, b->queue_lock = be_queue_lock;
     b->emulate_geometry = v->emulate_gs;
     b->standins = v->standins;
+    b->prebuild_draw = v->pipe_mode ? vk_prebuild_draw : nullptr;
+    b->pipe_stats = vk_pipe_stats, b->device_id = be_device_id, b->set_programs = be_set_programs;
+    b->object_stats = v->pipe_mode ? nullptr : be_object_stats;
     v->owner = b;
     return b;
 }

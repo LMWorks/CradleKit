@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The manifest (manifest.cpp; gfx/core/README.md, "Offline prebuild"): what the core was asked to build, kept
+// device-independently so a run on one machine (a Mac, a Windows PC) can feed a prebuild for another driver (the PS5's
+// RADV): every program (its stages' binaries by content hash, and the depth mode, the one translation input that is
+// not the host's) and every draw state a pipeline was made or would have been made for, before the device's
+// normalisation. One text file in the core's cache dir, append-only and deduplicated, its stages beside it.
+//
+//   <cache_dir>/manifest.txt        "cradlegfx-manifest 1" first, then one line a program or draw state:
+//     P <program> <depth: 1 near-is-zero, 0 -1..1> <stage>:<stage hash> ...
+//     D <program> p<prim> [R] s<samples> y<polygon> [c<fmt>,...] [z<fmt>] [a<k>:<fmt>.<offset>.<stream>]...
+//       [t<stream>:<stride>.<divisor>]... [b<target>:<6 blend words>]... [m<channel mask>] [A] [C]
+//     (numbers in hex; R: the geometry emulation's storing draw restarts, A: alpha to coverage, C: depth clamp)
+//   <cache_dir>/stages/<stage hash>.bin   "CGSTAGE1", stage, control and code sizes (u32 each, 4 words), the bytes
+//
+// Lines are merged across runs and machines by taking the union (manifest_merge).
+#pragma once
+#include <string>
+#include <vector>
+
+#include "pipeline.h"
+
+namespace cg {
+
+struct Program;
+
+struct Manifest;
+// The manifest of a cache dir (made when missing); NULL without one
+Manifest *manifest_open(const char *cache_dir, void (*log)(const char *line));
+void manifest_close(Manifest *m);   // writes what is pending
+// Records a program (its stage binaries and its line): the build thread, before its translation
+void manifest_program(Manifest *m, const Program *p);
+// Records a draw state of the program with this hash (the drawing thread: a lookup; new lines wait for a flush)
+void manifest_draw(Manifest *m, const uint8_t program[16], const DrawKey &k);
+// Appends the pending lines to the file (at most once a second unless now)
+void manifest_flush(Manifest *m, int now);
+uint64_t manifest_counts(Manifest *m, uint64_t *draws);   // the programs and draw states it holds
+
+// ---- reading and merging (the prebuild, the tool)
+struct ManifestProgram {
+    uint8_t hash[16];
+    int depth_zero;
+    uint8_t present;                       // stages it has (bit CG_STAGE_*)
+    uint8_t stage_hash[CG_STAGES][16];
+};
+struct ManifestDraw {
+    uint8_t program[16];
+    DrawKey k;
+};
+struct ManifestData {
+    std::vector<ManifestProgram> programs;
+    std::vector<ManifestDraw> draws;
+    int malformed = 0;                     // lines it could not read (skipped)
+};
+// 1 read; 0 not a manifest of this version; -1 not readable
+int manifest_read(const char *path, ManifestData *out);
+// The binary of a stage (from the stages folder beside the manifest at path): 1 when found and whole
+int manifest_stage_load(const char *manifest_path, const uint8_t hash[16], uint32_t *stage, std::vector<uint8_t> *control,
+                        std::vector<uint8_t> *code);
+// The union of the manifests at in[0..n) into out_dir's (made when missing), their stage binaries copied; the lines
+// added, -1 when out_dir's cannot be written
+long manifest_merge(const char *out_dir, const char *const *in, int n, std::string *why);
+
+// The draw key's line text (after "D <program> ") and back; 0 when the text is not one
+std::string drawkey_text(const DrawKey &k);
+int drawkey_parse(const char *text, DrawKey *k);
+std::string hex16(const uint8_t h[16]);
+int unhex16(const char *s, uint8_t h[16]);
+
+}   // namespace cg

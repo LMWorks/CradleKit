@@ -16,9 +16,11 @@
 #include <vector>
 
 #include "t.h"
+#include "core/manifest.h"
 #include "cradlegfx/core.h"
 #include "cradlegfx/shader.h"
 #include "cradleio/cio_window.h"
+#include "platform.h"
 
 // The gfx tests are not linked with io/ (tools/build.py): the core draws offscreen here (CgCoreConfig.window 0), and
 // these weak stand-ins for io/window satisfy the link; when io/ is linked its own definitions win.
@@ -543,7 +545,7 @@ void geometry_tests(int pipelines) {
     }
 }
 
-// ---- stand-in pipelines (gfx/core/README.md, "Stand-in pipelines")
+// ---- stand-in pipelines (gfx/core/README.md, "Stand-in pipelines") and the prebuild ("Offline prebuild")
 
 // A vertex stage reading its position (attribute 0) and colour (attribute 1, out as generic 0) and the flat pixel stage
 // of the geometry test
@@ -670,6 +672,72 @@ void standin_tests(int pipelines) {
            pipelines ? " (pipelines asked for)" : "", diff);
 }
 
+// The prebuild: a run records its manifest; a prebuild from it into a fresh cache dir builds its programs and
+// pipelines; a second prebuild from that cache dir finds every pipeline in the driver's cache (nothing compiled, the
+// cache file the same size) and a run drawing from that cache dir draws the same picture
+int64_t size_of(const std::string &path) { return plat_file_size(path.c_str()); }
+void prebuild_tests(int pipelines) {
+    char base[256];
+    snprintf(base, sizeof base, "%s/t_core_vk_prebuild_%d_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid(),
+             pipelines);
+    std::string run = std::string(base) + "/run", pre = std::string(base) + "/pre";
+    static uint8_t first[64 * 256], last[64 * 256];
+    CgCoreFrameStats st;
+    CgCore *c = pull_core(pipelines, 0, 1, run.c_str());
+    if (!c) return;
+    T_CHECK(pull_run(c, first, &st));
+    std::string id = cg_core_device_id(c);
+    cg_core_destroy(c);
+    cg::ManifestData md;
+    T_EQ_U64(cg::manifest_read((run + "/manifest.txt").c_str(), &md), 1);
+    T_EQ_U64(md.programs.size(), 1);
+    T_EQ_U64(md.draws.size(), 2);   // the two vertex layouts
+    CgCorePrebuildStats p1, p2;
+    c = pull_core(pipelines, 0, 0, pre.c_str());
+    T_CHECK(cg_core_prebuild(c, (run + "/manifest.txt").c_str(), 1, &p1));
+    cg_core_destroy(c);
+    T_EQ_U64(p1.programs_built, 1);
+    T_EQ_U64(p1.programs_failed + p1.programs_missing + p1.programs_faulted, 0);
+    if (p1.skipped == 2) {   // shader objects: no pipelines; their binaries kept, and taken by the second prebuild
+        T_CHECK(p1.objects_compiled > 0);
+        c = pull_core(pipelines, 0, 0, pre.c_str());
+        T_CHECK(cg_core_prebuild(c, (pre + "/manifest.txt").c_str(), 1, &p2));
+        cg_core_destroy(c);
+        T_EQ_U64(p2.objects_compiled, 0);
+        T_EQ_U64(p2.objects_cached, p1.objects_compiled);
+        c = pull_core(pipelines, 0, 1, pre.c_str());
+        T_CHECK(pull_run(c, last, &st));
+        cg_core_destroy(c);
+        T_CHECK(memcmp(first, last, sizeof first) == 0);
+        printf("t_core_vk: prebuild: 1 program (shader objects: %llu stages compiled, then all from the kept binaries)\n",
+               (unsigned long long)p1.objects_compiled);
+        return;
+    }
+    // one pipeline per vertex layout where the layout is in the key, one for both where it is dynamic (lavapipe)
+    T_CHECK(p1.pipelines_built == 1 || p1.pipelines_built == 2);
+    T_EQ_U64(p1.pipelines_failed, 0);
+    std::string bin = pre + "/pipelines-" + id + ".bin";
+    int64_t blob = size_of(bin);
+    c = pull_core(pipelines, 0, 0, pre.c_str());
+    T_CHECK(cg_core_prebuild(c, (pre + "/manifest.txt").c_str(), 1, &p2));   // (its own manifest: the same lines)
+    cg_core_destroy(c);
+    T_EQ_U64(p2.pipelines_built, p1.pipelines_built);
+    T_EQ_U64(p2.standins_built, p1.standins_built);
+    // A driver whose cache keeps pipelines (more than Vulkan's 32-byte header: MoltenVK and lavapipe keep none) finds
+    // them all, compiling nothing where it says so, and the cache file does not grow
+    int keeps = blob > 32, feedback = p2.pipelines_cached + p2.pipelines_compiled == p2.pipelines_built;
+    if (keeps && feedback) T_EQ_U64(p2.pipelines_compiled, 0);
+    if (keeps) T_EQ_U64(size_of(bin), blob);
+    c = pull_core(pipelines, 0, 1, pre.c_str());
+    T_CHECK(pull_run(c, last, &st));
+    cg_core_destroy(c);
+    T_CHECK(memcmp(first, last, sizeof first) == 0);
+    printf("t_core_vk: prebuild: 1 program, %llu pipelines and %llu stand-ins built; again from its cache: %s, %lld bytes\n",
+           (unsigned long long)p1.pipelines_built, (unsigned long long)p1.standins_built,
+           !keeps ? "the driver's cache keeps no pipelines" : feedback ? "0 compiled" : "the driver does not say what it compiled",
+           (long long)blob);
+}
+
 }   // namespace
 
 int main(void) {
@@ -692,6 +760,8 @@ int main(void) {
     geometry_tests(1);
     standin_tests(0);
     standin_tests(1);
+    prebuild_tests(0);
+    prebuild_tests(1);
     transfers_versions(0);
     transfers_versions(1);
     narrow_barriers(0);

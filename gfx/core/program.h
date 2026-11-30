@@ -23,6 +23,11 @@ struct StageBin {
 
 struct Program {
     uint32_t id;
+    // The program's identity across runs and devices (the manifest's): a hash of its stages' keys (cg_shader_key) and
+    // the depth mode it is translated for (taken when it is added: cradlegfx/core.h's cg_core_depth_mode)
+    uint8_t hash[16];
+    uint8_t stage_hash[CG_STAGES][16];   // each present stage's key (its first half), the name of its binary
+    int depth_zero = 0;
     StageBin st[CG_STAGES];
     ProgramSummary sum;
     uint8_t pair_key[32];           // the pipeline key: the stages' keys, nothing else
@@ -46,6 +51,7 @@ struct Program {
 typedef int (*BuildFn)(void *be_self, Program *p);
 typedef void (*ReleaseFn)(void *be_self, Program *p);
 
+struct Manifest;
 struct ProgramsConfig {
     int depth_zero, sync;
     int emulate_geometry;    // geometry stages through the emulation (the back end's choice)
@@ -54,11 +60,14 @@ struct ProgramsConfig {
     ReleaseFn release;
     void *be_self;
     void (*log)(const char *line);
+    Manifest *manifest;      // each program is recorded there before its build (NULL: none)
 };
 struct Programs;
 Programs *programs_new(const ProgramsConfig &cfg);
 void programs_free(Programs *ps);
-uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n);
+// A program of these stages: the one already added with the same stages and depth mode (programs are kept until the
+// core goes), else a new one queued for the build thread. depth_zero < 0: the current depth mode
+uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_zero = -1);
 void programs_release(Programs *ps, uint32_t id);
 // The summaries by id for the pass builder (pointers stay valid until programs_free)
 const ProgramSummary *const *programs_summaries(Programs *ps, size_t *n);
@@ -67,5 +76,7 @@ Program *programs_get(Programs *ps, uint32_t id);
 int programs_ready(Programs *ps, uint32_t id, int sync);
 void programs_depth_mode(Programs *ps, int zero);
 void programs_counts(Programs *ps, uint64_t *ready, uint64_t *pending, uint64_t *failed);
+// The program with this hash (Program::hash), 0: none
+uint32_t programs_find(Programs *ps, const uint8_t hash[16]);
 
 }   // namespace cg

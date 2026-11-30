@@ -45,7 +45,7 @@ struct PipeDesc {             // all zero but what the key holds (pipe_normalize
 };
 
 // A draw's pipeline state before any device's normalisation (the back end makes the real and the stand-in keys from
-// it): PipeDesc with program, topo_class and variant 0, normalised with every state static
+// it; the manifest keeps it): PipeDesc with program, topo_class and variant 0, normalised with every state static
 // (pipe_normalize(&d, PS_ALL_STATIC, the vertex stage's inputs): only dead state cleared), and the primitive the back
 // end derives the topology class and stage set from
 struct DrawKey {

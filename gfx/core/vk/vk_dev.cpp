@@ -350,7 +350,7 @@ int vk_dev_init(Vk *v, const char **why) {
     vkGetPhysicalDeviceFormatProperties(v->pd, VK_FORMAT_D24_UNORM_S8_UINT, &d24);
     v->no_d24 = !(d24.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
     if (v->no_d24) vk_log(v, "core: no 24-bit depth attachments; 32-bit float depth in their place");
-    // the device and driver in cache file names (the pipeline cache, the fault tables)
+    // the device and driver in cache file names (the pipeline cache, the fault tables, the prebuild's)
     snprintf(v->device_id, sizeof v->device_id, "%04x-%04x-%08x-", v->props.vendorID, v->props.deviceID,
              v->props.driverVersion);
     for (int i = 0; i < 8; i++)   // (the pipeline cache's UUID's first half: its data is this driver's)
@@ -366,6 +366,15 @@ int vk_dev_init(Vk *v, const char **why) {
         VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pd};
         vkGetPhysicalDeviceProperties2(v->pd, &pp);
         if (pd.maxPushDescriptors) v->max_push_descriptors = pd.maxPushDescriptors;
+    }
+    if (!v->pipe_mode && v->cfg->cache_dir && *v->cfg->cache_dir && !v->cfg->no_object_cache) {   // shader objects' binaries (vk_prog.cpp)
+        VkPhysicalDeviceShaderObjectPropertiesEXT so = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &so};
+        vkGetPhysicalDeviceProperties2(v->pd, &pp);
+        char d[64] = "";
+        for (int i = 0; i < 16; i++) snprintf(d + 2 * i, 3, "%02x", so.shaderBinaryUUID[i]);
+        v->sobin_dir = std::string(v->cfg->cache_dir) + "/shaders-" + d + "-" + std::to_string(so.shaderBinaryVersion);
+        plat_file_mkdir_p(v->sobin_dir.c_str());
     }
     v->standins = v->pipe_mode && v->has_draw_params &&
                   (v->cfg->standin_only || (!v->cfg->no_standins && (v->statics & PS_VERTEX)));

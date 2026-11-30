@@ -6,6 +6,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <string>
+#include <unordered_map>
+
+#include "manifest.h"
 #include "platform.h"
 #include "program.h"
 
@@ -21,7 +25,8 @@ struct Programs {
     PlatThread *thread = nullptr;
     volatile int quit = 0;
     ProgramsConfig cfg;
-    int depth_zero;   // the current depth mode
+    int depth_zero;                                      // the current depth mode (programs added take it)
+    std::unordered_map<std::string, uint32_t> by_hash;   // Program::hash -> id
     uint64_t ready = 0, failed = 0;
 };
 
@@ -95,7 +100,7 @@ static void build_one(Programs *ps, Program *p) {
         if (!b.present) continue;
         CgShaderStageInfo info;
         memset(&info, 0, sizeof info);
-        info.depth_minus_one_to_one = (uint8_t)!__atomic_load_n(&ps->depth_zero, __ATOMIC_RELAXED);
+        info.depth_minus_one_to_one = (uint8_t)!p->depth_zero;
         if (raster_rank[s] >= 0 && raster_rank[s] < last_rank) info.point_size = -1.0f;   // a later stage rasterises
         if (s == CG_STAGE_GS) {   // per input topology (the draw's primitive names it): native or emulated
             int any = 0;
@@ -150,6 +155,7 @@ static void build_one(Programs *ps, Program *p) {
 }
 
 static void finish_one(Programs *ps, Program *p) {
+    if (ps->cfg.manifest) manifest_program(ps->cfg.manifest, p);   // (what was asked for, whether it builds or not)
     build_one(ps, p);
     if (__atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROG_FAILED) {
         __atomic_store_n(&p->sum.failed, 1, __ATOMIC_RELEASE);
@@ -227,10 +233,12 @@ static uint32_t u32_at(const std::vector<uint8_t> &v, size_t off) {
     return x;
 }
 
-uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n) {
+uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_zero) {
     Program *p = new Program;
     memset(&p->sum, 0, sizeof p->sum);
     memset(p->pair_key, 0, sizeof p->pair_key);
+    memset(p->hash, 0, sizeof p->hash), memset(p->stage_hash, 0, sizeof p->stage_hash);
+    p->depth_zero = depth_zero >= 0 ? depth_zero : __atomic_load_n(&ps->depth_zero, __ATOMIC_RELAXED);
     for (int i = 0; i < n; i++) {
         const CgStageCode &s = stages[i];
         if (s.stage >= CG_STAGES || !s.control || !s.code) continue;
@@ -245,8 +253,38 @@ uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n) {
             b.c1_size = end > b.c1_off && end <= s.code_size ? end - b.c1_off : 0;
         }
     }
+    // Its identity: each stage's key (SHA-256 of what the translation reads; the bytes themselves when the control
+    // section is not NVN's), then the stages and the depth mode
+    uint8_t ids[CG_STAGES * 16 + 4];
+    memset(ids, 0, sizeof ids);
+    for (int s = 0; s < CG_STAGES; s++) {
+        StageBin &b = p->st[s];
+        if (!b.present) continue;
+        uint8_t key[CG_SHADER_KEY_SIZE];
+        CgShaderCode code = {b.control.data(), b.code.data(), (uint32_t)b.code.size(), (uint32_t)b.control.size()};
+        if (!cg_shader_key(&code, key)) {
+            std::vector<uint8_t> all(b.control);
+            all.insert(all.end(), b.code.begin(), b.code.end());
+            fnv32(key, all.data(), all.size(), 0x5354414745424e31ull);   // "STAGEBN1"
+        }
+        memcpy(p->stage_hash[s], key, 16);
+        memcpy(ids + 16 * s, key, 16);
+    }
+    ids[CG_STAGES * 16] = (uint8_t)p->depth_zero;
+    uint8_t h[32];
+    fnv32(h, ids, sizeof ids, 0x50524f4743474b31ull);   // "PROGCGK1"
+    memcpy(p->hash, h, 16);
+    const std::string hk((const char *)p->hash, 16);
     plat_mutex_lock(&ps->m);
+    auto same = ps->by_hash.find(hk);
+    if (same != ps->by_hash.end()) {   // (the same stages again: one program, translated once)
+        uint32_t id = same->second;
+        plat_mutex_unlock(&ps->m);
+        delete p;
+        return id;
+    }
     p->id = (uint32_t)ps->list.size();
+    ps->by_hash[hk] = p->id;
     ps->list.push_back(p);
     ps->sums.push_back(&p->sum);
     ps->queue.push_back(p->id);
@@ -294,6 +332,14 @@ int programs_ready(Programs *ps, uint32_t id, int sync) {
 }
 
 void programs_depth_mode(Programs *ps, int zero) { __atomic_store_n(&ps->depth_zero, zero, __ATOMIC_RELAXED); }
+
+uint32_t programs_find(Programs *ps, const uint8_t hash[16]) {
+    plat_mutex_lock(&ps->m);
+    auto it = ps->by_hash.find(std::string((const char *)hash, 16));
+    uint32_t id = it == ps->by_hash.end() ? 0 : it->second;
+    plat_mutex_unlock(&ps->m);
+    return id;
+}
 
 void programs_counts(Programs *ps, uint64_t *ready, uint64_t *pending, uint64_t *failed) {
     *ready = __atomic_load_n(&ps->ready, __ATOMIC_RELAXED);

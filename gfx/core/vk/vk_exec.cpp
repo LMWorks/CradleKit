@@ -66,6 +66,11 @@ struct Enc {
     // A stand-in draw's storage buffers (bank 254; gfx/shader/README.md, "Vertex pulling"): the layout block (0x40)
     // and A_k (0x100 + 16 k); 0 size: none
     EmuBuf pull_layout = {}, pull_a[32] = {};
+    // The manifest (manifest.h): the bound state's generation, bumped by every record a pipeline key reads, and the
+    // last draw state recorded (a draw records only when one of them changed)
+    uint64_t rec_gen = 1, recorded_gen = 0;
+    uint32_t recorded_prog = 0;
+    int recorded_prim = -1;
 };
 
 static void barrier(Enc &e) {
@@ -160,6 +165,11 @@ int buf_of(Vk *v, uint64_t addr, uint64_t size, VkBuffer *b, VkDeviceSize *off) 
 void apply(Enc &e, const CgRecHdr *h) {
     State &s = e.s;
     const void *a = h + 1;
+    switch (h->op) {   // (what a pipeline key reads: the manifest's draw state may have changed)
+    case CG_REC_PROGRAM: case CG_REC_STATE: case CG_REC_VATTR: case CG_REC_VSTREAM: case CG_REC_FLAG:
+    case CG_REC_PRIM_RESTART: e.rec_gen++; break;
+    default: break;
+    }
     switch (h->op) {
     case CG_REC_VIEWPORTS: {
         const CgRecViewports *r = (const CgRecViewports *)a;
@@ -538,6 +548,15 @@ DrawKey draw_key(Enc &e, const Program *p, int prim, int store_restart) {
     return k;
 }
 
+// The manifest's line for this draw's state when the state changed since the last one recorded (k: the key when the
+// draw made it already)
+void record(Enc &e, const Program *p, int prim, int store_restart, const DrawKey *k) {
+    if (!e.b->manifest || (e.recorded_gen == e.rec_gen && e.recorded_prog == p->id && e.recorded_prim == prim)) return;
+    e.recorded_gen = e.rec_gen, e.recorded_prog = p->id, e.recorded_prim = prim;
+    if (k) manifest_draw(e.b->manifest, p->hash, *k);
+    else manifest_draw(e.b->manifest, p->hash, draw_key(e, p, prim, store_restart));
+}
+
 // The pipeline for a key (its time counted); NULL: being built or failed
 VkPipeline pipe_get(Enc &e, const PipeDesc &d) {
     uint64_t t0 = plat_now_ns();
@@ -718,6 +737,7 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     int standin = 0;   // the storing draw through the stand-in (its vertex stage pulling)
     if (v->pipe_mode) {
         const DrawKey k = draw_key(e, p, prim, store_restart);
+        record(e, p, prim, store_restart, &k);
         const uint32_t in = p->sum.st[CG_STAGE_VS].inputs;
         store = want_real(e, p) ? pipe_get(e, desc_of(v, p, k, topo_class(store_prim), 0, in, 0)) : VK_NULL_HANDLE;
         if (!store && v->standins && vp->pull)
@@ -727,6 +747,8 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
             e.b->draws_skipped++, e.b->pipeline_waits++;
             return;
         }
+    } else {
+        record(e, p, prim, store_restart, nullptr);
     }
     if (b0 > (64ull << 20) || b1 > (64ull << 20) || b2 > (64ull << 20)) {   // (a far vertex index or a huge draw: not yet)
         e.unsupported++, e.b->draws_skipped++, e.b->gs_skipped++;
@@ -829,6 +851,7 @@ void draw(Enc &e, const CgRecHdr *h) {
     VkPipeline pl = VK_NULL_HANDLE;
     if (e.v->pipe_mode) {   // the pipeline of this program and the state the device cannot set dynamically
         const DrawKey k = draw_key(e, p, prim, store_restart);
+        record(e, p, prim, store_restart, &k);
         const uint32_t in = p->sum.st[CG_STAGE_VS].inputs;
         pl = want_real(e, p) ? pipe_get(e, desc_of(e.v, p, k, topo_class(prim), variant, in, 0)) : VK_NULL_HANDLE;
         VkProg *pull = ((VkProg *)p->be)->pull;
@@ -840,6 +863,8 @@ void draw(Enc &e, const CgRecHdr *h) {
             e.b->draws_skipped++, e.b->pipeline_waits++;
             return;
         }
+    } else {
+        record(e, p, prim, store_restart, nullptr);
     }
     if (vp != e.bound_set) for (uint32_t &g : e.pushed_gen) g = 0;   // (another layout)
     bind_set(e, vp);
@@ -1004,7 +1029,7 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
     }
     barrier(e);
     vkCmdBeginRendering(e.cb, &ri);
-    e.in_pass = 1, e.pass = &p;
+    e.in_pass = 1, e.pass = &p, e.rec_gen++;
     e.dirty |= D_MISC;   // rasterization samples may differ from the previous pass
     v->cur_in_pass = 1;
 }
@@ -1526,5 +1551,38 @@ void vk_pipe_free(Vk *v) {
 }
 
 VkPipeline vk_pipe_for(Vk *v, const PipeDesc &d, int sync) { return (VkPipeline)pipelines_get(v->pipes, d, sync); }
+
+// The prebuild (core.cpp): what draw() and draw_emulated() would ask for with this state
+void vk_prebuild_draw(void *self, Program *p, const DrawKey &k, int sync) {
+    Vk *v = (Vk *)self;
+    VkProg *vp = p ? (VkProg *)p->be : nullptr;
+    if (!vp || !v->pipes) return;
+    const uint32_t in = p->sum.st[CG_STAGE_VS].inputs;
+    const int prim = k.prim, real = !(v->cfg->standin_only && vp->pull);
+    auto get = [&](const PipeDesc &d) { pipelines_get(d.standin ? v->standin_pipes : v->pipes, d, sync); };
+    if (p->st[CG_STAGE_GS].present) {
+        int t = gs_input(prim);
+        if (t < 0 || !vp->topo[t]) return;
+        if (!p->emulated) {
+            get(desc_of(v, p, k, topo_class(prim), 1 + t, in, 0));
+            return;
+        }
+        const int store_prim = k.store_restart ? 3 : 0;
+        uint32_t topo = p->gs_ds[t].refl ? p->gs_ds[t].refl->emulation_topology : 4;
+        if (real) get(desc_of(v, p, k, topo_class(store_prim), 0, in, 0));
+        if (v->standins && vp->pull) get(desc_of(v, p, k, topo_class(store_prim), 0, in, 1));
+        get(desc_of(v, p, k, topo == 0 ? 0 : topo == 1 ? 1 : 2, 1 + t, 0, 0));
+        return;
+    }
+    if (real) get(desc_of(v, p, k, topo_class(prim), 0, in, 0));
+    if (v->standins && vp->pull) get(desc_of(v, p, k, topo_class(prim), 0, in, 1));
+}
+
+void vk_pipe_stats(void *self, PipeStats *real, PipeStats *standins) {
+    Vk *v = (Vk *)self;
+    memset(real, 0, sizeof *real), memset(standins, 0, sizeof *standins);
+    if (v->pipes) *real = pipelines_stats(v->pipes);
+    if (v->standin_pipes) *standins = pipelines_stats(v->standin_pipes);
+}
 
 }   // namespace cg

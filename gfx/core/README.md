@@ -17,6 +17,7 @@ data in `CgCoreConfig`. A core can be destroyed and made again in the same proce
 | `format.cpp` | What the core needs of an NVN format (block size, bytes, kind) |
 | `program.cpp`, `program.h` | Programs: stage copies, background translation through `gfx/shader`, the back end's build, the pipeline key |
 | `pipeline.cpp`, `pipeline.h` | Pipelines for devices without fully dynamic state: the key, the build thread, the disk cache, the fault table, the stand-ins' key (backend-neutral) |
+| `manifest.cpp`, `manifest.h` | The manifest of programs and draw states for the offline prebuild: recording, reading, merging (backend-neutral) |
 | `geometry.cpp` | The geometry emulation's backend-neutral half: input topologies, a draw's input primitives, the buffers' sizes |
 | `core_int.h` | The internal interface, and the back-end boundary (`Backend`, one call per batch) |
 | `vk/` | The Vulkan back end: `vk_dev.cpp` (loader, instance, device, swapchain, present), `vk_mem.cpp` (pool copies, staging ring), `vk_img.cpp` (images, views, samplers, readback, write-back), `vk_prog.cpp` (shader objects), `vk_exec.cpp` (the schedule into a command buffer), `vk_format.cpp`, `vk_core.cpp` (its `Backend`) |
@@ -134,7 +135,9 @@ memory, where those numbers turn around.
 ## Programs and pipelines
 
 `cg_core_program` copies the stages; a build thread translates them (`gfx/shader`, depth mode from
-`cg_core_depth_mode`) and lets the back end build its object. Where the device has shader objects
+`cg_core_depth_mode` as it was when the program was added) and lets the back end build its object. A program is known
+by a hash of its stages' keys (`cg_shader_key`) and its depth mode: the same stages added again are the same program,
+translated once. Where the device has shader objects
 (`VK_EXT_shader_object`) with every state dynamic, that object is the whole pipeline: its key is the stages' keys and
 nothing else. A draw whose program is not ready is skipped and counted; `sync_pipelines` builds on the submitting
 thread instead (replays, shots). A vertex stage that tessellation or geometry follows is translated without a point
@@ -177,7 +180,7 @@ frames are the same in every run (the title's load at frame ~1300 up to 139 ms, 
 shared with other builds: its times are not a measurement of the Mac. On the Mac the route runs at the 60 fps limit
 (presents 16.7 ms apart on average). The skipped draws are the first frame's, before their pipelines or programs are
 ready. Stand-ins do not change that (measured below: each of those draws is the first of its program and state, so its
-stand-in is as new as its pipeline).
+stand-in is as new as its pipeline); a prebuild does.
 
 ### Stand-in pipelines
 
@@ -225,8 +228,61 @@ within 0.01-4.75 of 255 in every run):
 | `CORE_STANDIN=only` | 0 | - | 7 | every draw (median GPU 0.94 ms a frame against 0.85) |
 
 Raging Loop draws each program with one vertex layout, so every stand-in is as new as its pipeline and none drew in
-play; `CORE_STANDIN=only` shows the pulled draws right across the route.
+play; `CORE_STANDIN=only` shows the pulled draws right across the route. What empties the first frame is the prebuild
+(next section).
 
+## The manifest and the offline prebuild
+
+The core records, on every device, what it was asked to build: `<cache_dir>/manifest.txt` (`manifest.h` has the
+format: one line a program, its stages by content hash with the binaries in `<cache_dir>/stages/`, and its depth mode,
+the one translation input that is not the host's; one line a draw state, the pipeline key before the device's
+normalisation: only dead state cleared, with the primitive the stage set and topology class come from). It is
+appended to, never rewritten, deduplicated within and across runs, versioned (`cradlegfx-manifest 1`), and merged by
+taking the union of lines (`manifest_merge`, `x_core_prebuild merge`). Programs are recorded by the build thread,
+draw states by the drawing thread when the bound state changed (a lookup), written at a present at most once a second.
+`no_manifest` (hos `CORE_MANIFEST=0`) turns it off.
+
+`cg_core_prebuild` builds a manifest's programs (translated with this device's host answers) and, for each draw state,
+the pipelines and stand-ins this device's draw would ask for (normalised for it: `vk_prebuild_draw`), each on the
+calling thread, so that the caches hold them: the core's `pipelines-<device>.bin`, the driver's disk cache, and on a
+device with shader objects the binaries the driver compiled them into: `<cache_dir>/shaders-<shaderBinaryUUID>-<version>/`
+(`vkGetShaderBinaryDataEXT`; the core makes shader objects from them when it finds them, else from the SPIR-V and keeps
+the result; `no_object_cache`, hos `CORE_OBJECT_CACHE=0`). That last one matters for RADV: its shader objects never go
+through a cache (`radv_shader_object.c`), so with shader objects Mesa's disk cache stays empty and the binaries are
+what a prebuild can hand over. A program whose build took a process down is never built again on that driver
+(`prebuild-building-<device>.txt`, `prebuild-faults-<device>.txt`), pipelines have their fault table as ever.
+
+- Offline (the point of it): `gfx/tests/x_core_prebuild build <manifest> <out-dir> [--icd <json> | --driver <library>]
+  [--ps5] [--pipelines]` makes the core's device on the chosen driver and prebuilds into `<out-dir>`, which the title's
+  core then takes as its cache dir. `--ps5` applies the console's driver preset (`gfx/driver/preset_ps5.txt`: the
+  driver switches, `MESA_SHADER_CACHE_DIR=<out-dir>/mesa-cache`, the 4 GB limit) and `MESA_DISK_CACHE_DATABASE=1`,
+  the console's format. It runs the prebuild in a child process and starts it again when it dies, the fault tables
+  naming what it was building. `x_core_prebuild list` says what a manifest holds.
+- At the start (optional, off by default): `CgCoreConfig.prebuild` (hos `CORE_PREBUILD=1`) runs the cache dir's
+  manifest on a thread of its own as the game starts; the game's programs are the same programs (the hash), so their
+  draws find the pipelines made.
+- Tests: `t_core_manifest` (no GPU: a draw key's text both ways, writing with deduplication within and across runs,
+  reading with the stage binaries, another version refused, malformed lines skipped, merging two runs and merging
+  again adds nothing); `t_core_vk` records a manifest, prebuilds into a fresh cache dir (1 program, 2 pipelines and a
+  stand-in on KosmicKrisp), prebuilds again from that dir (nothing compiled, the cache file the same size; with shader
+  objects on lavapipe: every stage from the kept binaries) and draws from it the same picture.
+
+Measured 2026-11-30 on the M4:
+
+- Raging Loop (KosmicKrisp): the manifest of a cold run holds 13 programs and 7 draw states (2 KB, 10 stage binaries).
+  `x_core_prebuild` from it into a fresh cache dir: 13 programs, 7 pipelines and 7 stand-ins compiled in 0.76 s, a
+  1,540,132-byte cache file. A run on that cache dir: 7 pipelines and 7 stand-ins made, all 14 from the driver's
+  cache, 0 compiled, the cache file unchanged; its first frame still skips 7 draws (the builds are asynchronous). With
+  `CORE_PREBUILD=1` besides: the start-up prebuild made them all from the cache in 0.03 s, before the first frame,
+  which skips 0 of its 11 draws; the 17 pictures as before.
+- For the PS5, on the M4: the host-model RADV (`radv_build.py host`, build id `b6df0e38...`) reports "PlayStation 5 GPU
+  (RADV NAVI21)", device id `1002-0000-06802000-e6f42503a195e7a8`, shader objects. Raging Loop's manifest (recorded on
+  KosmicKrisp): 13 programs translated for that device, 26 stages compiled, 13 sets' binaries kept (56 KB in
+  `shaders-e6f42503a195e7a8a48de48ae2280e9d-1/`); a second prebuild makes all 26 from them, 0 compiled. Its 7 draw
+  states are skipped there (shader objects need no pipelines). With `--pipelines` (the console's `CORE_PIPELINES=1`):
+  7 pipelines (6 compiled, 1 found in the driver's memory), Mesa's database 7.6 KB, the core's cache file 14,856
+  bytes. Nothing of it has run on a console: whether the console's driver takes the binaries (the same build id and
+  `shaderBinaryUUID`) is not checked.
 
 ## Geometry stages without geometry stages (the emulation)
 
@@ -358,5 +414,6 @@ extents (before index bounds) cost more than the splits they removed: 4.4 ms of 
 Compute hoisting and dispatches, feedback snapshots, write-back on `MemoryPoolInvalidateMappedRange`, the
 shadow and import memory modes, ASTC kept compressed (BC re-encode), depth and stencil uploads, storage buffers and images, texture
 arrays, quads and line loops, the fixed-function alpha test, finer barriers and layouts, parallel replay, the
-submission scheduler, the Metal back end; stand-ins for a native geometry stage. A hoisted (not versioned) index write keeps no copy
+submission scheduler, the Metal back end; a parallel offline prebuild (it builds one program at a time); stand-ins for
+a native geometry stage. A hoisted (not versioned) index write keeps no copy
 of its bytes, so the first sprite of a pass reads its whole vertex binding.

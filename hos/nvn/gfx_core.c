@@ -207,6 +207,9 @@ static uint32_t bound_program(CgCore *c, int compute) {
 // ---- the recording at submit
 
 static CgRecWriter w;
+// The core is driven by one thread at a time (cradlegfx/core.h): its submits, and the calls guest threads make into it
+// (pools, the pools' table entries, CPU writes and reads of pool storage), all hold this
+static PlatMutex submit_mu = PLAT_MUTEX_INIT;
 static uint64_t unsupported[OP_COUNT_];
 
 // ---- the handles the stages index the descriptor pools with (gfx/core/README.md, "Descriptor pools"). NVN 1: each
@@ -810,7 +813,6 @@ static int core_cap_resource_write(const void *key, uint32_t key_len, const void
     return 1;
 }
 
-static PlatMutex submit_mu = PLAT_MUTEX_INIT;
 
 static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_ticks) {
     (void)submitted_ticks;
@@ -841,11 +843,17 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
 // ---- the rest of the back-end interface
 
 static int core_pool_init(pool_t *p) {
-    if (p->mem && p->size) cg_core_pool_add(core_get(), (uint64_t)(uintptr_t)p->mem, p->size, !nvn_gpu_only((uint64_t)(uintptr_t)p->mem));
+    CgCore *c = core_get();
+    plat_mutex_lock(&submit_mu);
+    if (p->mem && p->size) cg_core_pool_add(c, (uint64_t)(uintptr_t)p->mem, p->size, !nvn_gpu_only((uint64_t)(uintptr_t)p->mem));
+    plat_mutex_unlock(&submit_mu);
     return 1;
 }
 static void core_pool_fini(pool_t *p) {
-    if (p->mem) cg_core_pool_remove(core_get(), (uint64_t)(uintptr_t)p->mem);
+    CgCore *c = core_get();
+    plat_mutex_lock(&submit_mu);
+    if (p->mem) cg_core_pool_remove(c, (uint64_t)(uintptr_t)p->mem);
+    plat_mutex_unlock(&submit_mu);
 }
 static int core_pool_map_virtual(pool_t *v, int n, const void *requests) {
     (void)v, (void)n, (void)requests;
@@ -857,7 +865,7 @@ static void core_texture_register(const dpool_ref *pool, int id, const tex_t *t,
     CgImage img;
     CgView view;
     if (!t || t->magic != NVN_TEX_MAGIC) {
-        cg_core_texture(core_get(), (uint32_t)id, NULL, NULL);
+        plat_mutex_lock(&submit_mu), cg_core_texture(core_get(), (uint32_t)id, NULL, NULL), plat_mutex_unlock(&submit_mu);
         return;
     }
     image_of(t, &img);
@@ -867,14 +875,14 @@ static void core_texture_register(const dpool_ref *pool, int id, const tex_t *t,
         uint8_t sw[4] = {(uint8_t)t->d.swizzle_r, (uint8_t)t->d.swizzle_g, (uint8_t)t->d.swizzle_b, (uint8_t)t->d.swizzle_a};
         memcpy(view.swizzle, sw, 4);
     }
-    cg_core_texture(core_get(), (uint32_t)id, &img, &view);
+    plat_mutex_lock(&submit_mu), cg_core_texture(core_get(), (uint32_t)id, &img, &view), plat_mutex_unlock(&submit_mu);
 }
 static void core_sampler_register(const dpool_ref *pool, int id, const samp_par *s) {
     (void)pool;
     if (id < 0 || !s) return;
     CgSampler o = {s->minf, s->magf, {s->ws, s->wt, s->wr}, s->cmp_mode, s->cmp_func, s->reduction,
                    s->lod_min, s->lod_max, s->lod_bias, s->aniso, {s->border[0], s->border[1], s->border[2], s->border[3]}};
-    cg_core_sampler(core_get(), (uint32_t)id, &o);
+    plat_mutex_lock(&submit_mu), cg_core_sampler(core_get(), (uint32_t)id, &o), plat_mutex_unlock(&submit_mu);
 }
 static void core_texture_release(const tex_t *t) { (void)t; }
 static void core_program_release(const prog_t *p) { (void)p; }   // the core keeps programs: recordings in flight name them
@@ -925,12 +933,16 @@ static void core_write_texels(const tex_t *t, const view_t *v, const NVNcopyRegi
     if (!cg_image_write_texels(base, &i, &vw, &rg, src, row, img))
         rt_log("gfx: WriteTexels: format %#x region %dx%dx%d at %d,%d,%d not addressable", i.format, rg.w, rg.h, rg.d,
                rg.x, rg.y, rg.z);
-    cg_core_written(core_get(), i.addr, i.size);
+    CgCore *c = core_get();
+    plat_mutex_lock(&submit_mu), cg_core_written(c, i.addr, i.size), plat_mutex_unlock(&submit_mu);
 }
-static void core_guest_written(uint64_t addr, uint64_t size) { cg_core_written(core_get(), addr, size); }
+static void core_guest_written(uint64_t addr, uint64_t size) {
+    CgCore *c = core_get();
+    plat_mutex_lock(&submit_mu), cg_core_written(c, addr, size), plat_mutex_unlock(&submit_mu);
+}
 // The CPU reads pool storage (a capture's start, MemoryPoolInvalidateMappedRange): what the GPU wrote goes there first
 static void core_guest_read(uint64_t addr, uint64_t size) {
-    if (core) cg_core_write_back(core, addr, size);
+    if (core) plat_mutex_lock(&submit_mu), cg_core_write_back(core, addr, size), plat_mutex_unlock(&submit_mu);
 }
 static void core_cpu_synced(uint64_t fence) { (void)fence; }
 static void core_nothing(void) {}

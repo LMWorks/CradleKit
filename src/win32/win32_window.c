@@ -277,14 +277,10 @@ int window_fault(EXCEPTION_POINTERS *ep) {
     ULONG_PTR kind = er->ExceptionInformation[0];   // 0 read, 1 write, 8 execute (DEP)
     CONTEXT *c = ep->ContextRecord;
     uint64_t pc = (uint64_t)c->Rip, resume = pc;
-    // The tables first: the backend's own memory (window_os.h ck_os_table). The resume hook is offered here too: the
-    // access may be lifted code's first mark into an untouched part of the dirty table, and a redirect asked for at that
-    // moment must not be lost.
-    if (kind <= 1 && table_fault(a)) {
-        ck_win_resumed(&resume);
-        if (resume != pc) c->Rip = (DWORD64)resume;
-        return 1;
-    }
+    // The tables first: the backend's own memory (window_os.h ck_os_table). Only W.ps and W.hs live here (never the
+    // dirty table), so they fault while W.lock is held; do not invoke ck_win_resumed here (which could redirect out of
+    // window.c while holding W.lock).
+    if (kind <= 1 && table_fault(a)) return 1;
     CkFault f = {a, pc, stack_top((uint64_t)c->Rsp), kind == 8 ? 8 : kind == 1 ? 1 : 0, &resume};
     if (!ck_win_fault(&f)) return 0;
     // The resume hook's redirect is applied here, to the context the dispatch returns to: a SetThreadContext from a

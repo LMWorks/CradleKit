@@ -517,7 +517,9 @@ int ps5_win_fault(uint64_t addr, int access, uint64_t pc, uint64_t ret, uint64_t
         // A table is read-write wherever it has memory: a fault on a part with memory lost a race with another thread
         // backing it, and runs again
         if (access == 8 || tpart_back(t, (addr - t->lo) / TPART) != 0) return 0;
-        ck_win_resumed(resume);   // (lifted code's first mark into this part: a redirect asked for now is not lost)
+        // Only offer the resume redirect for the dirty table (lifted code's first mark); other tables (P.unit, W.ps,
+        // W.hs) fault while window.c holds W.lock and must never be redirected out.
+        if (t->lo == (uint64_t)(uintptr_t)plat_win_dirty_table) ck_win_resumed(resume);
         return 1;
     }
     if (P.size && addr - P.base < P.size) tables_for(addr);

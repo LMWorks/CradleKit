@@ -882,9 +882,10 @@ static void reexec_or_fail(const char *what) {
     const char *e = cfg_get("REEXEC");
     int n = e ? atoi(e) : 0;
     if (n >= REEXEC_LIMIT) rt_fatal("memory: %s is not free after %d attempts", what, n);
-    char buf[16];
+    char var[128], buf[16];
+    snprintf(var, sizeof var, "%sREEXEC", plat_config.env_prefix ? plat_config.env_prefix : "");
     snprintf(buf, sizeof buf, "%d", n + 1);
-    plat_setenv("REEXEC", buf);
+    plat_setenv(var, buf);
     plat_reexec();
 }
 
@@ -947,8 +948,9 @@ void mem_init(void) {
     plat_mem_lazy_commit_hook(lazy_commit_thaw);
     alias_pages = calloc(alias_page_count, 1);
     if (!alias_pages) rt_fatal("memory: cannot allocate the alias page map");
-    // ragingloop.ini is read here, once the address space is claimed and before the first setting: the pool size below
-    // depends on APP_POOL and on the resolution settings (resolution.c decides them once, on this first call).
+    // The settings file was read before mem_init (hos_main, so that --set overrides it); cfg_init is a no-op then, and
+    // reads it here for a caller that did not. The pool size below depends on APP_POOL and on the resolution settings
+    // (resolution.c decides them once, on this first call).
     cfg_init();
     const char *pool = cfg_get("APP_POOL");
     L = (RtGuestLayout){

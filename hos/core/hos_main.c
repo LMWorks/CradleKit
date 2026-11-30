@@ -685,6 +685,8 @@ static void require_cpu(void) {
 
 int hos_main(int argc, char **argv) {
     require_cpu();
+    // Load the settings file first so CLI --set overrides take precedence over it.
+    cfg_init();
     // --set KEY=VALUE first: mem_init and the lines below already read settings.
     for (int i = 1; i + 1 < argc; i++)
         if (!strcmp(argv[i], "--set") && !cfg_set_arg(argv[++i])) {

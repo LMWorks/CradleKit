@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cfg.h"
 #include "host.h"
 #include "platform.h"
 
@@ -261,7 +262,8 @@ void hostfn_seal(void) {
     sealed = 1;
     int n = rt_linked_modules(mods, 16);
     rt_dispatch_init(mods, n);
-    fast_mode = rt_knob("HOSTFN_FAST", "1");
+    const char *hf = cfg_get("HOSTFN_FAST");
+    fast_mode = hf && !strcmp(hf, "ab") ? 2 : rt_knob("HOSTFN_FAST", "1");
     if (fast_mode == 1) {
         fast_applied = 1;
         rt_dispatch_set_hostfn(hostfn_entry_fast, (uint64_t)nslots);

@@ -997,7 +997,7 @@ def _domain(e):
         return tuple(sorted({_BIN[k](x, y, e[1]) for x in a for y in b}))
     if k == 'lsr' and e[3] > e[1] - 10:
         return range(1 << (e[1] - e[3]))
-    if (k == 'xt' and not e[2]) or (k == 'ld' and not e[2] and e[1] == 1):
+    if (k == 'xt' and not e[2] and e[1] == 8) or (k == 'ld' and not e[2] and e[1] == 1):
         return range(256)
     if k == 'csel':
         a, b = (_domain(x) if x[0] != 'c' else (x[1],) for x in e[2:4])

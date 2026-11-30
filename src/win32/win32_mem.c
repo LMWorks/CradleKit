@@ -222,7 +222,7 @@ static volatile uint64_t lazy_fail_addr;
 static volatile uint32_t lazy_fail_err;
 
 uint32_t plat_mem_lazy_failure(uint64_t *addr) {
-    *addr = __atomic_load_n(&lazy_fail_addr, __ATOMIC_RELAXED);
+    if (addr) *addr = __atomic_load_n(&lazy_fail_addr, __ATOMIC_RELAXED);
     return __atomic_load_n(&lazy_fail_err, __ATOMIC_RELAXED);
 }
 
@@ -646,7 +646,7 @@ static LONG WINAPI crash_unhandled(EXCEPTION_POINTERS *ep) {
     if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2)
         c.access = (int)ep->ExceptionRecord->ExceptionInformation[0], c.addr = ep->ExceptionRecord->ExceptionInformation[1];
     crash_ep = ep;
-    crash_fn(&c);
+    if (crash_fn) crash_fn(&c);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -675,7 +675,7 @@ static LONG CALLBACK crash_veh(EXCEPTION_POINTERS *ep) {
     if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2)
         c.access = (int)ep->ExceptionRecord->ExceptionInformation[0], c.addr = ep->ExceptionRecord->ExceptionInformation[1];
     crash_ep = ep;
-    crash_fn(&c);
+    if (crash_fn) crash_fn(&c);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -705,7 +705,7 @@ __attribute__((noinline)) static void crash_from_runtime(const char *what, uint3
     }
     crash_ep = NULL;
     crash_host_context_valid = 0;
-    crash_fn(&c);
+    if (crash_fn) crash_fn(&c);
 }
 
 static void abort_signal(int sig) { crash_from_runtime("abort", (uint32_t)sig); }

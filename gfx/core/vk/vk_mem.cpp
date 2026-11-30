@@ -11,8 +11,7 @@ namespace cg {
 void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, int cpu_visible) {
     for (const PoolBuf &p : v->pools)
         if (p.addr == addr) return;
-    PoolBuf p;
-    memset(&p, 0, sizeof p);
+    PoolBuf p{};
     p.addr = addr, p.size = size, p.cpu_visible = cpu_visible, p.need_full = cpu_visible;
     VkBufferUsageFlags u = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -122,12 +121,13 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
         if (v->pages.size() < npages) v->pages.resize(npages);
         uint64_t got = v->host.written ? v->host.written(v->host.user, p.addr, p.size, v->pages.data(), npages) : UINT64_MAX;
         if (p.need_full || got == UINT64_MAX) {
-            if (got == UINT64_MAX && !p.need_full) {
+            int first = p.need_full;
+            if (got == UINT64_MAX && !first) {
                 static int told;
                 if (!told++) vk_log(v, "core: a pool without write tracking (%#llx): it goes up whole every batch", (unsigned long long)p.addr);
             }
             p.need_full = 0;
-            copy_run(v, cb, p, 0, p.size, got == UINT64_MAX && !p.need_full ? 1 : 0);
+            copy_run(v, cb, p, 0, p.size, got == UINT64_MAX && !first ? 1 : 0);
             continue;
         }
         for (uint64_t i = 0; i < got;) {   // runs of consecutive pages

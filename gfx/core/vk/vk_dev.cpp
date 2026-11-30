@@ -229,14 +229,16 @@ int vk_dev_init(Vk *v, const char **why) {
     VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
     VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
     VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT img64_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
+    VkPhysicalDeviceVulkan11Features f11_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     VkPhysicalDeviceVulkan12Features f12_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan13Features f13_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     {
         void *chain = nullptr;
         if (has_ext(ex, "VK_KHR_fragment_shader_barycentric")) bary_have.pNext = chain, chain = &bary_have;
         if (has_ext(ex, "VK_KHR_workgroup_memory_explicit_layout")) wg_have.pNext = chain, chain = &wg_have;
         if (has_ext(ex, "VK_EXT_shader_image_atomic_int64")) img64_have.pNext = chain, chain = &img64_have;
-        f12_have.pNext = chain;
-        VkPhysicalDeviceFeatures2 q = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12_have};
+        f13_have.pNext = chain, f12_have.pNext = &f13_have, f11_have.pNext = &f12_have;
+        VkPhysicalDeviceFeatures2 q = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11_have};
         vkGetPhysicalDeviceFeatures2(v->pd, &q);
     }
     // what drivers report and do not do: a correction table (driver id, the feature it cannot run)
@@ -273,16 +275,19 @@ int vk_dev_init(Vk *v, const char **why) {
     VkPhysicalDeviceShaderObjectFeaturesEXT so = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT, opt};
     so.shaderObject = VK_TRUE;
     VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, v->pipe_mode ? opt : (void *)&so};
-    f13.dynamicRendering = VK_TRUE, f13.synchronization2 = VK_TRUE, f13.maintenance4 = VK_TRUE;
-    f13.shaderDemoteToHelperInvocation = VK_TRUE;
+    f13.dynamicRendering = VK_TRUE, f13.synchronization2 = VK_TRUE, f13.maintenance4 = f13_have.maintenance4;
+    f13.shaderDemoteToHelperInvocation = f13_have.shaderDemoteToHelperInvocation;
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
-    f12.timelineSemaphore = VK_TRUE, f12.uniformBufferStandardLayout = VK_TRUE, f12.shaderFloat16 = VK_TRUE;
-    f12.shaderInt8 = VK_TRUE, f12.scalarBlockLayout = VK_TRUE, f12.storageBuffer8BitAccess = VK_TRUE;
-    f12.uniformAndStorageBuffer8BitAccess = VK_TRUE;
+    f12.timelineSemaphore = VK_TRUE, f12.uniformBufferStandardLayout = VK_TRUE, f12.shaderFloat16 = f12_have.shaderFloat16;
+    f12.shaderInt8 = f12_have.shaderInt8, f12.scalarBlockLayout = f12_have.scalarBlockLayout;
+    f12.storageBuffer8BitAccess = f12_have.storageBuffer8BitAccess;
+    f12.uniformAndStorageBuffer8BitAccess = f12_have.uniformAndStorageBuffer8BitAccess;
     f12.shaderSharedInt64Atomics = has_shared64 ? VK_TRUE : VK_FALSE;
     f12.shaderBufferInt64Atomics = f12_have.shaderBufferInt64Atomics;
     VkPhysicalDeviceVulkan11Features f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
-    f11.storageBuffer16BitAccess = VK_TRUE, f11.uniformAndStorageBuffer16BitAccess = VK_TRUE;
+    f11.storageBuffer16BitAccess = f11_have.storageBuffer16BitAccess;
+    f11.uniformAndStorageBuffer16BitAccess = f11_have.uniformAndStorageBuffer16BitAccess;
+    f11.shaderDrawParameters = f11_have.shaderDrawParameters;
     // what the device has of the optional ones the translations may use
     VkPhysicalDeviceFeatures2 have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     vkGetPhysicalDeviceFeatures2(v->pd, &have);
@@ -301,6 +306,7 @@ int vk_dev_init(Vk *v, const char **why) {
     f2.features.shaderStorageImageWriteWithoutFormat = have.features.shaderStorageImageWriteWithoutFormat;
     f2.features.shaderClipDistance = have.features.shaderClipDistance, f2.features.wideLines = have.features.wideLines;
     v->has_geometry = have.features.geometryShader;
+    v->has_anisotropy = have.features.samplerAnisotropy;
     // the geometry emulation's vertex stage stores its outputs (gfx/shader/README.md, "Geometry emulation")
     f2.features.vertexPipelineStoresAndAtomics = have.features.vertexPipelineStoresAndAtomics;
     v->emulate_gs = (!v->has_geometry || v->cfg->geometry_emulation) && have.features.vertexPipelineStoresAndAtomics;
@@ -324,7 +330,7 @@ int vk_dev_init(Vk *v, const char **why) {
     CgShaderHost sh;
     memset(&sh, 0, sizeof sh);
     sh.subgroup_size = 32;
-    sh.float16 = sh.int8 = 1;
+    sh.float16 = (uint8_t)f12_have.shaderFloat16, sh.int8 = (uint8_t)f12_have.shaderInt8;
     sh.int16 = (uint8_t)have.features.shaderInt16, sh.float64 = (uint8_t)have.features.shaderFloat64;
     sh.storage_alignment = (uint32_t)v->props.limits.minStorageBufferOffsetAlignment;
     sh.fragment_barycentric = (uint8_t)has_bary, sh.shared_int64_atomics = (uint8_t)has_shared64;

@@ -426,10 +426,15 @@ VkSampler vk_sampler(Vk *v, const CgSampler *s) {
     ci.mipmapMode = (m == 4 || m == 5) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     ci.addressModeU = wrap[s->wrap[0] & 7], ci.addressModeV = wrap[s->wrap[1] & 7], ci.addressModeW = wrap[s->wrap[2] & 7];
     ci.mipLodBias = s->lod_bias;
-    ci.anisotropyEnable = s->max_anisotropy > 1 ? VK_TRUE : VK_FALSE;
-    ci.maxAnisotropy = s->max_anisotropy > 16 ? 16 : s->max_anisotropy;
+    ci.anisotropyEnable = v->has_anisotropy && s->max_anisotropy > 1 ? VK_TRUE : VK_FALSE;
+    float max_a = v->props.limits.maxSamplerAnisotropy;
+    if (max_a < 1.0f) max_a = 1.0f;
+    float a = s->max_anisotropy < 1.0f ? 1.0f : s->max_anisotropy;
+    if (a > max_a) a = max_a;
+    if (a > 16.0f) a = 16.0f;
+    ci.maxAnisotropy = a;
     ci.compareEnable = s->compare_mode ? VK_TRUE : VK_FALSE;
-    ci.compareOp = (VkCompareOp)(s->compare_func ? s->compare_func - 1 : 7);
+    ci.compareOp = s->compare_func >= 1 && s->compare_func <= 8 ? (VkCompareOp)(s->compare_func - 1) : VK_COMPARE_OP_ALWAYS;
     ci.minLod = s->lod_min < 0 ? 0 : s->lod_min;
     ci.maxLod = m <= 1 ? 0.25f : s->lod_max;   // no mipmapping: level 0 only
     if (ci.maxLod < ci.minLod) ci.maxLod = ci.minLod;

@@ -227,7 +227,8 @@ def provenance(out, archive, src_desc, region, built):
              if built else f'source: PS5_Mesa {BASE_REV} ({UPSTREAM}), the previous recipe (tree {ARCHIVE_TREE})',
              f'build id: {BUILD_ID}', f'input: {src_desc}', f'region: {region:#x}',
              f'archive sha256: {sha256(archive)}']
-    lines += [f'patch {p.name}: sha256 {hashlib.sha256(p.read_bytes()).hexdigest()}' for p in patches()]
+    if built:
+        lines += [f'patch {p.name}: sha256 {hashlib.sha256(p.read_bytes()).hexdigest()}' for p in patches()]
     (out / 'PROVENANCE.txt').write_text('\n'.join(lines) + '\n')
     print('\n'.join(lines[:5]))
 
@@ -324,8 +325,13 @@ def cmd_host(a, out):
         sys.exit(f'radv_build.py: the patched host tree is {tree}, not the recipe\'s {HOST_TREE}')
     clc = Path(os.environ.get('CLC_BIN', '/Volumes/Working/tools/clc-bin'))
     env = dict(os.environ, PATH=f'{clc}{os.pathsep}{os.environ["PATH"]}')
-    if not (bld / 'build.ninja').exists():
+    args_stamp = bld / 'meson-args.stamp'
+    want_args = '\0'.join([*HOST_MESON_OPTIONS, *a.args])
+    if not (bld / 'build.ninja').exists() or not args_stamp.exists() or args_stamp.read_text() != want_args:
+        if bld.exists():
+            shutil.rmtree(bld)
         run(['meson', 'setup', bld, src, *HOST_MESON_OPTIONS, *a.args], env=env)
+        args_stamp.write_text(want_args)
     run(['ninja', '-C', bld, '-j', str(a.jobs)], env=env)
     libs = [p for p in (bld / 'src' / 'amd' / 'vulkan').iterdir()
             if p.name.startswith(('libvulkan_radeon', 'vulkan_radeon')) and p.suffix in ('.so', '.dylib', '.dll')]
@@ -344,7 +350,11 @@ def main():
     ap.add_argument('--archive', type=Path, default=ARCHIVE_DEFAULT)
     ap.add_argument('--any-archive', action='store_true', help='fetch: accept an archive of another SHA-256')
     ap.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
-    a = ap.parse_args()
+    a, extra = ap.parse_known_args()
+    if extra:
+        if a.cmd != 'host':
+            ap.error(f'unrecognized arguments: {" ".join(extra)}')
+        a.args = list(a.args) + extra
     out = a.out.resolve()
     if a.cmd == 'recipe':
         print(f'PS5_Mesa {BASE_REV} ({UPSTREAM})')

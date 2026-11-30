@@ -191,7 +191,11 @@ extern "C" int cg_switch_hang(const CgSwitch *s) { return s && !strcmp(s->klass,
 static std::string expand(const char *value, const char *data_dir) {
     std::string v = value;
     if (!data_dir) return v;
-    for (size_t at; (at = v.find("${DATA}")) != std::string::npos;) v.replace(at, 7, data_dir);
+    size_t dlen = strlen(data_dir);
+    for (size_t at = 0; (at = v.find("${DATA}", at)) != std::string::npos;) {
+        v.replace(at, 7, data_dir);
+        at += dlen;
+    }
     return v;
 }
 

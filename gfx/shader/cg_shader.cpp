@@ -94,8 +94,10 @@ Shader::Profile make_profile(const CgShaderHost& h, bool pinned) {
     p.support_vertex_instance_id = false;
     p.support_float_controls = true;
     p.support_separate_denorm_behavior = p.support_separate_rounding_mode = true;
-    p.support_fp32_denorm_preserve = p.support_fp32_denorm_flush = true;
-    p.support_fp16_signed_zero_nan_preserve = p.support_fp32_signed_zero_nan_preserve = true;
+    p.support_fp32_denorm_preserve = !h.no_denorm_preserve32;
+    p.support_fp32_denorm_flush = !h.no_denorm_flush32;
+    p.support_fp16_signed_zero_nan_preserve = !h.no_signed_zero16;
+    p.support_fp32_signed_zero_nan_preserve = !h.no_signed_zero32;
     p.support_vote = true;
     p.supported_subgroup_stages = 0x7fffffff;
     p.support_viewport_index_layer_non_geometry = true;

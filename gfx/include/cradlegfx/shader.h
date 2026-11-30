@@ -193,6 +193,11 @@ typedef struct CgShaderHost {
     // The host has no geometry stages (KosmicKrisp, Metal): a geometry stage translates as a compute program and a vertex
     // stage (CgShaderStageInfo.geometry_emulation). 0, the default, is a host with them, as before this field
     uint8_t no_geometry_stages;
+    // Float controls the device lacks (VkPhysicalDeviceVulkan12Properties' shaderDenormFlushToZeroFloat32 and the
+    // rest): a stage then gets no such execution mode. KosmicKrisp has no denorm flush or preserve, and Mesa turns a
+    // flushing stage's float moves into fcanonicalize, which its Metal back end cannot write (Orbitals' stages failed
+    // to build). 0, the default: every mode, as before these fields
+    uint8_t no_denorm_flush32, no_denorm_preserve32, no_signed_zero16, no_signed_zero32;
 } CgShaderHost;
 
 // A question the translation asks about bound state, and its answer

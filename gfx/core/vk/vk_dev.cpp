@@ -346,6 +346,14 @@ int vk_dev_init(Vk *v, const char **why) {
     sh.fragment_barycentric = (uint8_t)has_bary, sh.shared_int64_atomics = (uint8_t)has_shared64;
     sh.image_int64_atomics = (uint8_t)has_img64;
     sh.no_geometry_stages = (uint8_t)!v->has_geometry;
+    // the float controls the device has (KosmicKrisp: no denorm flush or preserve; its Metal back end cannot write the
+    // fcanonicalize a flushing stage turns into)
+    VkPhysicalDeviceVulkan12Properties p12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+    VkPhysicalDeviceProperties2 pp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p12};
+    vkGetPhysicalDeviceProperties2(v->pd, &pp2);
+    sh.no_denorm_flush32 = !p12.shaderDenormFlushToZeroFloat32, sh.no_denorm_preserve32 = !p12.shaderDenormPreserveFloat32;
+    sh.no_signed_zero16 = !p12.shaderSignedZeroInfNanPreserveFloat16;
+    sh.no_signed_zero32 = !p12.shaderSignedZeroInfNanPreserveFloat32;
     sh.fetch_bounds = v->props.vendorID != 0x10de;   // NVIDIA's GPUs answer out-of-bounds fetches with zero themselves
     cg_shader_set_host(&sh);
     vkGetDeviceQueue(v->dev, v->qfam, 0, &v->q);

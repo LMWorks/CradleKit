@@ -1369,3 +1369,40 @@ HOST_OVERRIDE(S_CLOSE_CACHE_LIST, ov_close_cache_list);
 HOST_OVERRIDE(S_SET_PRIORITY, ov_set_priority);
 HOST_OVERRIDE(S_IS_MOUNTED, ov_is_mounted);
 
+// ---- Switch 2 additions, from orbitals-cradle runtime/sdk/fs/fs_host.c (Orbitals 0.2.0, SDK 21.4.2)
+// Result MountCacheStorage(const char *name): the form without an index, index 0
+static void ov_mount_cache0(Cpu *c) { ret_x(c, mount_cache(arg_p(c, 0), 0)); }
+// Result GetFreeSpaceSize(int64_t *out, const char *mount): a console save has its own fixed quota; the host disk is
+// not that quota, so a fixed 1 GiB (more than any Switch save asks for) says "there is room"
+static void ov_free_space(Cpu *c) {
+    int64_t *out = arg_p(c, 0);
+    if (out) *out = (int64_t)1 << 30;
+    ret_x(c, out ? 0 : FS_R_INVALID);
+}
+// Result GetSaveDataSize(int64_t *data, int64_t *journal, const Uid &) / GetCacheStorageSize(data, journal, int index):
+// the save and the cache storage are folders on the host, with room for any size the game asks: 1 GiB, no journal.
+// ExtendSaveData(const Uid &, data, journal) has nothing to do.
+static void ov_storage_size(Cpu *c) {
+    int64_t *data = arg_p(c, 0), *journal = arg_p(c, 1);
+    if (data) *data = (int64_t)1 << 30;
+    if (journal) *journal = 0;
+    ret_x(c, data ? 0 : FS_R_INVALID);
+}
+static void ov_extend_save(Cpu *c) { ret_x(c, 0); }
+// void DisableGlobalFileDataCache(): host reads go to the OS file cache
+static void ov_disable_data_cache(Cpu *c) { (void)c; }
+// FsContext *GetCurrentThreadFsContext() / void SetCurrentThreadFsContext(const FsContext *): how the SDK's fs code
+// treats a failed result on this thread (abort or return it). The host returns results and never aborts, so one
+// context, kept per thread for the game to read back.
+static _Thread_local uint64_t fs_context;
+static void ov_get_fs_context(Cpu *c) { ret_x(c, fs_context); }
+static void ov_set_fs_context(Cpu *c) { fs_context = arg_x(c, 0); }
+
+HOST_OVERRIDE("_ZN2nn2fs17MountCacheStorageEPKc", ov_mount_cache0);
+HOST_OVERRIDE("_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", ov_free_space);
+HOST_OVERRIDE("_ZN2nn2fs15GetSaveDataSizeEPlS1_RKNS_7account3UidE", ov_storage_size);
+HOST_OVERRIDE("_ZN2nn2fs19GetCacheStorageSizeEPlS1_i", ov_storage_size);
+HOST_OVERRIDE("_ZN2nn2fs14ExtendSaveDataERKNS_7account3UidEll", ov_extend_save);
+HOST_OVERRIDE("_ZN2nn2fs26DisableGlobalFileDataCacheEv", ov_disable_data_cache);
+HOST_OVERRIDE("_ZN2nn2fs25GetCurrentThreadFsContextEv", ov_get_fs_context);
+HOST_OVERRIDE("_ZN2nn2fs25SetCurrentThreadFsContextEPKNS0_9FsContextE", ov_set_fs_context);

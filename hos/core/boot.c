@@ -93,6 +93,7 @@ static void cb_module_inits(Cpu *c) {
         uint32_t state = ctor_state(m);
         rt_logf("boot: DT_INIT %s state=%u (%llu)\n", m->name, state, (unsigned long long)entries);
         if (state != CTOR_DONE) rt_fatal("boot: %s DT_INIT left its constructor flag at %u, not 2", m->name, state);
+        hos_musl_clock_hooks(m->name);   // the SDK's constructors may have set musl's clock pointers to its stubs
         if (want && entries != want)
             rt_fatal("boot: %s has %llu init_array entries, this game version has %llu", m->name, (unsigned long long)entries,
                      (unsigned long long)want);

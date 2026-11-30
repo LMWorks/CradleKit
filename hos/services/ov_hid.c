@@ -380,3 +380,56 @@ HID("22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDevice
 HID("18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", ov_vib_send);
 HID("23GetActualVibrationValueEPNS0_14VibrationValueERKNS0_21VibrationDeviceHandleE", ov_vib_actual);
 HID("20IsVibrationPermittedEv", ov_true);
+
+// ---- Mouse, keyboard and the Switch 2 mice, from orbitals-cradle runtime/sdk/ov/ov_input.c (Orbitals 0.2.0; MKW 1.8.0
+// before it). None is connected: the states are zeroed whole, MouseState 0x28 bytes (sampling, x, y, dx, dy, wheel
+// x/y, buttons, attributes), KeyboardState 0x30 (sampling, modifiers, attributes, 256 key bits), attributes 0 = not
+// connected. The Joy-Con 2 as a mouse (Jcms) has handles but no samples; there is no USB mouse (Nmouse). Their SDK
+// forms open the hid server through sm, which the library does not serve.
+static volatile int64_t kb_sample, mouse_sample;
+static void ov_mouse_state(Cpu *c) {
+    uint8_t *st = arg_p(c, 0);
+    if (!st) return;
+    memset(st, 0, 0x28);
+    *(int64_t *)st = __atomic_add_fetch(&mouse_sample, 1, __ATOMIC_RELAXED);
+}
+static void ov_keyboard_state(Cpu *c) {
+    uint8_t *st = arg_p(c, 0);
+    if (!st) return;
+    memset(st, 0, 0x30);
+    *(int64_t *)st = __atomic_add_fetch(&kb_sample, 1, __ATOMIC_RELAXED);
+}
+static void ov_zero(Cpu *c) { ret_x(c, 0); }
+// JcmsHandle GetJcmsHandle(const NpadId &, const JcmsType &): a u32, id << 8 | type
+static void ov_jcms_handle(Cpu *c) {
+    const uint32_t *id = arg_p(c, 0);
+    const uint8_t *type = arg_p(c, 1);
+    ret_x(c, (id ? *id : 0) << 8 | (type ? *type : 0));
+}
+// int GetNmouseStates(int *count, NmouseState *, int max, NmouseHandle): no samples
+static void ov_nmouse_states(Cpu *c) {
+    int32_t *count = arg_p(c, 0);
+    if (count) *count = 0;
+    ret_x(c, 0);
+}
+// void GetNmouseTypeSet(BitFlagSet<32, NmouseType> *, NmouseHandle): no type
+static void ov_nmouse_types(Cpu *c) {
+    uint32_t *set = arg_p(c, 0);
+    if (set) *set = 0;
+}
+HID("15InitializeMouseEv", ov_void);
+HID("18InitializeKeyboardEv", ov_void);
+HID("13GetMouseStateEPNS0_10MouseStateE", ov_mouse_state);
+HID("16GetKeyboardStateEPNS0_13KeyboardStateE", ov_keyboard_state);
+HID("14InitializeJcmsEPvm", ov_zero);
+HID("12FinalizeJcmsEv", ov_zero);
+HID("13GetJcmsHandleERKjRKNS0_8JcmsTypeE", ov_jcms_handle);
+HID("9StartJcmsERKNS0_10JcmsHandleE", ov_zero);
+HID("8StopJcmsERKNS0_10JcmsHandleE", ov_zero);
+HID("13GetJcmsStatesEPNS0_9JcmsStateEiRKNS0_10JcmsHandleE", ov_zero);   // 0 samples
+HID("16InitializeNmouseEPvmii", ov_zero);
+HID("14FinalizeNmouseEv", ov_zero);
+HID("16GetNmouseHandlesEPNS0_12NmouseHandleEij", ov_zero);   // 0 mice
+HID("15GetNmouseStatesEPiPNS0_11NmouseStateEiNS0_12NmouseHandleE", ov_nmouse_states);
+HID("16GetNmouseTypeSetEPNS_4util10BitFlagSetILi32ENS0_10NmouseTypeEEENS0_12NmouseHandleE", ov_nmouse_types);
+HID("19EnableNmousePointerENS0_12NmouseHandleEb", ov_zero);

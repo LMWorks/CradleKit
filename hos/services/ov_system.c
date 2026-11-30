@@ -722,6 +722,13 @@ static void ov_to_calendar(Cpu *c) {
     ret_x(c, 0);
 }
 
+// int GetDayOfWeek(int year, int month, int day): 0 Sunday .. 6 Saturday (Unreal's FPlatformTime::UtcTime; from
+// orbitals-cradle runtime/sdk/ov/ov_system.c)
+static void ov_day_of_week(Cpu *c) {
+    int64_t d = days_from_civil((int32_t)arg_x(c, 0), (unsigned)(int32_t)arg_x(c, 1), (unsigned)(int32_t)arg_x(c, 2));
+    ret_x(c, (uint64_t)(((d % 7) + 11) % 7));
+}
+
 // CalendarTime ToCalendarTimeInUtc(const PosixTime &t): 8 bytes in x0
 static void ov_to_calendar_utc(Cpu *c) {
     const int64_t *t = arg_p(c, 0);
@@ -957,6 +964,43 @@ HOST_OVERRIDE("_ZN2nn4diag34InitializeApplicationAbortObserverEv", ov_abort_obse
 
 HOST_OBSERVER("_ZN2nn2os21AllocateAddressRegionEPmm", obs_address_region);
 HOST_OBSERVER("_ZN2nn2os19AllocateMemoryPagesEmm", obs_memory_pages);
+// ---- Switch 2 additions, from orbitals-cradle runtime/sdk/ov/ov_system.c (Orbitals 0.2.0, SDK 21.4.2)
+// void oe::{Enable,Disable}ScreenShot / {Enable,Disable,Mute,Unmute}Recording(): the host takes no captures
+static void ov_capture_switch(Cpu *c) { (void)c; }
+// void oe::GetPseudoDeviceId(util::Uuid *): a stable per-installation id, the local user's Uid
+static void ov_pseudo_device_id(Cpu *c) {
+    uint64_t *out = arg_p(c, 0);
+    if (out) account_uid(out);
+}
+// void aoc::GetAddOnContentListChangedEvent(os::SystemEvent *): a real event the game can wait on (Orbitals does, on
+// its own thread from main+0xd91c), never signalled: the host's list does not change. nn::os::SystemEvent holds its
+// SystemEventType first.
+static void ov_aoc_changed_event(Cpu *c) {
+    static uint64_t create;
+    if (!create && !(create = ldr_symbol("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb")))
+        rt_fatal("aoc: nn::os::CreateSystemEvent not found");
+    rt_call(c, create, 3, arg_x(c, 0), 0, 0);   // manual clear, not interprocess
+}
+// void account::PushOpenUsers(): the list is kept for the next program; there is one program here
+static void ov_push_open_users(Cpu *c) { (void)c; }
+// void account::PopOpenUsers(int *count, UserHandle *out, int max): the local user, opened
+static void ov_pop_open_users(Cpu *c) {
+    int32_t *count = arg_p(c, 0);
+    UserHandle *out = arg_p(c, 1);
+    int max = (int)arg_x(c, 2);
+    int n = 0;
+    plat_mutex_lock(&account_lock);
+    load_uid();
+    for (int i = 0; i < 64 && max > 0 && out && !n; i++)
+        if (!tokens[i]) {
+            tokens[i] = next_token++;
+            out[0] = (UserHandle){local, tokens[i]};
+            n = 1;
+        }
+    plat_mutex_unlock(&account_lock);
+    if (count) *count = n;
+}
+
 HOST_OBSERVER("nnosInitialize", obs_os_initialize);
 HOST_OBSERVER("nninitInitializeSdkModule", obs_sdk_initialize);
 HOST_OBSERVER("nninitStartup", obs_startup);
@@ -984,6 +1028,20 @@ HOST_OVERRIDE("_ZN2nn7account17GetLastOpenedUserEPNS0_3UidE", ov_last_opened_use
 HOST_OVERRIDE("_ZN2nn7account16GetUserExistenceEPbRKNS0_3UidE", ov_user_existence);
 HOST_OVERRIDE("_ZN2nn7account11GetNicknameEPNS0_8NicknameERKNS0_3UidE", ov_nickname);
 
+HOST_OVERRIDE("_ZN2nn2oe16EnableScreenShotEv", ov_capture_switch);
+HOST_OVERRIDE("_ZN2nn2oe17DisableScreenShotEv", ov_capture_switch);
+HOST_OVERRIDE("_ZN2nn2oe15EnableRecordingEv", ov_capture_switch);
+HOST_OVERRIDE("_ZN2nn2oe16DisableRecordingEv", ov_capture_switch);
+HOST_OVERRIDE("_ZN2nn2oe13MuteRecordingEv", ov_capture_switch);
+HOST_OVERRIDE("_ZN2nn2oe15UnmuteRecordingEv", ov_capture_switch);
+HOST_OVERRIDE("_ZN2nn2oe17GetPseudoDeviceIdEPNS_4util4UuidE", ov_pseudo_device_id);
+HOST_OVERRIDE("_ZN2nn3aoc31GetAddOnContentListChangedEventEPNS_2os11SystemEventE", ov_aoc_changed_event);
+HOST_OVERRIDE("_ZN2nn7account13PushOpenUsersEv", ov_push_open_users);
+HOST_OVERRIDE("_ZN2nn7account12PopOpenUsersEPiPNS0_10UserHandleEi", ov_pop_open_users);
+HOST_OVERRIDE("_ZN2nn7account18ListQualifiedUsersEPiPNS0_3UidEi", ov_list_users);
+HOST_OVERRIDE("_ZN2nn7account37LoadNetworkServiceAccountIdTokenCacheEPmPcmRKNS0_10UserHandleE", ov_account_unavailable);
+HOST_OVERRIDE("_ZN2nn7account44EnsureNetworkServiceAccountIdTokenCacheAsyncEPNS0_12AsyncContextERKNS0_10UserHandleE", ov_account_unavailable);
+
 HOST_OVERRIDE("_ZN2nn4time10InitializeEv", ov_time_initialize);
 HOST_OVERRIDE("_ZN2nn4time8FinalizeEv", ov_time_finalize);
 HOST_OVERRIDE("_ZN2nn4time13IsInitializedEv", ov_time_ready);
@@ -993,6 +1051,10 @@ HOST_OVERRIDE("_ZN2nn4time19StandardSteadyClock3nowEv", ov_steady_now);
 HOST_OVERRIDE("_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeE",
               ov_to_calendar);
 HOST_OVERRIDE("_ZN2nn4time19ToCalendarTimeInUtcERKNS0_9PosixTimeE", ov_to_calendar_utc);
+// The form with a TimeZoneRule: the rule LoadTimeZoneRule left empty (ov_time2.c), so host local time as above
+HOST_OVERRIDE("_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeERKNS0_12TimeZoneRuleE",
+              ov_to_calendar);
+HOST_OVERRIDE("_ZN2nn4time12GetDayOfWeekEiii", ov_day_of_week);
 HOST_OVERRIDE("_ZN2nn4time18ToPosixTimeFromUtcERKNS0_12CalendarTimeE", ov_to_posix_utc);
 HOST_OVERRIDE("_ZN2nn4time13ClockSnapshotC1Ev", ov_snapshot_init);
 HOST_OVERRIDE("_ZN2nn4time13ClockSnapshot29CreateWithStandardSystemClockEPS1_", ov_snapshot_create);

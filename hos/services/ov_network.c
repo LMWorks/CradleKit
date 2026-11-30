@@ -73,6 +73,35 @@ HOST_OVERRIDE("_ZN2nn6socket7ConnectEiPK8sockaddrj", ov_down);
 HOST_OVERRIDE("_ZN2nn6socket8RecvFromEiPvmiP8sockaddrPj", ov_down);
 HOST_OVERRIDE("_ZN2nn6socket8ShutdownEii", ov_down);
 
+// ---- The typed forms of Switch 2 SDKs (Family/Type/Protocol, Level/Option, SockAddr, AddrInfo, MsgFlag), its
+// Initialize variants and eventfd, from orbitals-cradle runtime/sdk/ov/ov_socket.c's names (Orbitals 0.2.0, SDK
+// 21.4.2), offline as above. nn::socket::EventFd's SDK code aborts without a bsd session, so it fails with ENETDOWN
+// here: Orbitals asks for one only for its online services (gRPC), after its availability check.
+static void ov_is_initialized(Cpu *c) { ret_x(c, 1); }
+static void ov_nothing(Cpu *c) { (void)c; }
+// int GetAddrInfo(...): no resolver offline; *out is cleared so a FreeAddrInfo of it frees nothing
+static void ov_gai_typed(Cpu *c) {
+    void **out = arg_p(c, 3);
+    if (out) *out = NULL;
+    ret_x(c, NX_EAI_FAIL);
+}
+HOST_OVERRIDE("_ZN2nn6socket8internal10InitializeEi", ov_initialize);
+HOST_OVERRIDE("_ZN2nn6socket6detail10InitializeEPvmmi", ov_initialize);
+HOST_OVERRIDE("_ZN2nn6socket6detail10InitializeERKNS0_6ConfigE", ov_initialize);
+HOST_OVERRIDE("_ZN2nn6socket13IsInitializedEv", ov_is_initialized);
+HOST_OVERRIDE("_ZN2nn6socket12SetAllocatorEPNS_14MemoryResourceE", ov_nothing);
+HOST_OVERRIDE("_ZN2nn6socket12GetLastErrorEv", ov_get_errno);   // nn::socket::Errno: the same numbers
+HOST_OVERRIDE("_ZN2nn6socket6SocketENS0_6FamilyENS0_4TypeENS0_8ProtocolE", ov_down);
+HOST_OVERRIDE("_ZN2nn6socket4BindEiPKNS0_8SockAddrEj", ov_down);
+HOST_OVERRIDE("_ZN2nn6socket10SetSockOptEiNS0_5LevelENS0_6OptionEPKvj", ov_down);
+HOST_OVERRIDE("_ZN2nn6socket8RecvFromEiPvmNS0_7MsgFlagEPNS0_8SockAddrEPj", ov_down);
+HOST_OVERRIDE("_ZN2nn6socket6SendToEiPKvmNS0_7MsgFlagEPKNS0_8SockAddrEj", ov_down);
+HOST_OVERRIDE("_ZN2nn6socket7EventFdEmNS0_12EventFdFlagsE", ov_down);
+HOST_OVERRIDE("_ZN2nn6socket11EventFdReadEiPm", ov_down);
+HOST_OVERRIDE("_ZN2nn6socket12EventFdWriteEim", ov_down);
+HOST_OVERRIDE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", ov_gai_typed);
+HOST_OVERRIDE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", ov_free_addrinfo);
+
 // ---- nn::ssl: Result nnsslInitialize(void) / nnsslFinalize(void), nn::ssl::Context::Create(SslVersion)
 #define SSL_R_UNAVAILABLE RT_RESULT(123, 201)   // module ssl; no connection can be made
 static void ov_ssl_ok(Cpu *c) { ret_x(c, 0); }

@@ -23,6 +23,8 @@ static PlatMutex lock = PLAT_MUTEX_INIT;
 static PlatFile *handles[NH];
 static uint64_t sizes[NH];
 static char *names[NH];               // the RomFS path of an open handle, for the slow-read line
+static int refs[NH];
+static uint8_t closing[NH];
 
 static void init_once(void *param) {
     (void)param;
@@ -89,6 +91,8 @@ uint32_t romfs_open(uint64_t *out, const char *path, int mode) {
             handles[j] = f;
             sizes[j] = size;
             names[j] = strdup(p);
+            refs[j] = 1;
+            closing[j] = 0;
             *out = ROMFS_HANDLE_BASE + j;
             plat_mutex_unlock(&lock);
             return 0;
@@ -97,57 +101,85 @@ uint32_t romfs_open(uint64_t *out, const char *path, int mode) {
     rt_fatal("RomFS file handle table full (%d)", NH);
 }
 
-static PlatFile *handle_file(uint64_t h, uint64_t *size) {
+static PlatFile *handle_acquire(uint64_t h, uint64_t *size, const char **name) {
     if (!romfs_handle(h)) return NULL;
     uint64_t j = h - ROMFS_HANDLE_BASE;
-    plat_mutex_lock_shared(&lock);
-    PlatFile *f = handles[j];
-    *size = sizes[j];
-    plat_mutex_unlock_shared(&lock);
+    plat_mutex_lock(&lock);
+    PlatFile *f = !closing[j] ? handles[j] : NULL;
+    if (f) {
+        refs[j]++;
+        if (size) *size = sizes[j];
+        if (name) *name = names[j];
+    }
+    plat_mutex_unlock(&lock);
     return f;
 }
 
+static void handle_release(uint64_t h) {
+    uint64_t j = h - ROMFS_HANDLE_BASE;
+    PlatFile *f = NULL;
+    char *name = NULL;
+    plat_mutex_lock(&lock);
+    if (--refs[j] == 0) {
+        f = handles[j];
+        name = names[j];
+        handles[j] = NULL;
+        names[j] = NULL;
+        closing[j] = 0;
+    }
+    plat_mutex_unlock(&lock);
+    if (f) plat_file_close(f);
+    free(name);
+}
+
 uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uint64_t size) {
-    uint64_t fsize;
-    PlatFile *f = handle_file(h, &fsize);
-    if (!out || offset < 0 || !f) return FS_R_INVALID;
-    if ((uint64_t)offset > fsize || (!buffer && size)) return FS_R_INVALID;
+    uint64_t fsize = 0;
+    const char *name = NULL;
+    PlatFile *f = handle_acquire(h, &fsize, &name);
+    if (!out || offset < 0 || !f) {
+        if (f) handle_release(h);
+        return FS_R_INVALID;
+    }
+    if ((uint64_t)offset > fsize || (!buffer && size)) {
+        handle_release(h);
+        return FS_R_INVALID;
+    }
     uint64_t n = size < fsize - (uint64_t)offset ? size : fsize - (uint64_t)offset, done = 0;
     uint64_t t0 = plat_now_ns();
     while (done < n) {
         uint32_t chunk = n - done > READ_CHUNK ? READ_CHUNK : (uint32_t)(n - done);
+        mem_thaw((uintptr_t)buffer + done, chunk);    // thaw frozen pages before the kernel writes them
         mem_touch((uintptr_t)buffer + done, chunk);   // the kernel's write fails on a lazily uncommitted heap page
         int64_t r = plat_file_pread(f, (uint8_t *)buffer + done, chunk, (uint64_t)offset + done);
-        if (r <= 0) rt_fatal("RomFS read failure at %#llx of %s", (unsigned long long)(offset + done), names[h - ROMFS_HANDLE_BASE]);
+        if (r <= 0) rt_fatal("RomFS read failure at %#llx of %s", (unsigned long long)(offset + done), name ? name : "?");
         done += (uint64_t)r;
     }
     uint64_t dt = plat_now_ns() - t0;
     if (dt >= 50000000ull)   // 50 ms: long enough to be the whole frame
-        rt_log("romfs: slow read %s: %llu KiB in %.1f ms", names[h - ROMFS_HANDLE_BASE], (unsigned long long)(n / 1024),
+        rt_log("romfs: slow read %s: %llu KiB in %.1f ms", name ? name : "?", (unsigned long long)(n / 1024),
                dt / 1e6);
+    handle_release(h);
     *out = done;
     return 0;
 }
 
 uint32_t romfs_size(int64_t *out, uint64_t h) {
-    uint64_t size;
-    if (!out || !handle_file(h, &size)) return FS_R_INVALID;
+    uint64_t size = 0;
+    if (!out || !handle_acquire(h, &size, NULL)) return FS_R_INVALID;
+    handle_release(h);
     *out = (int64_t)size;
     return 0;
 }
 
 void romfs_close(uint64_t h) {
-    uint64_t size;
-    if (!handle_file(h, &size)) rt_fatal("RomFS: close of invalid file handle %#llx", (unsigned long long)h);
+    if (!romfs_handle(h)) rt_fatal("RomFS: close of invalid file handle %#llx", (unsigned long long)h);
     uint64_t j = h - ROMFS_HANDLE_BASE;
     plat_mutex_lock(&lock);
-    PlatFile *f = handles[j];
-    char *name = names[j];
-    handles[j] = NULL;
-    names[j] = NULL;
+    int ok = handles[j] != NULL && !closing[j];
+    if (ok) closing[j] = 1;
     plat_mutex_unlock(&lock);
-    plat_file_close(f);
-    free(name);
+    if (!ok) rt_fatal("RomFS: close of invalid file handle %#llx", (unsigned long long)h);
+    handle_release(h);
 }
 
 uint32_t romfs_host_path(const char *path, char *out, size_t cap) {

@@ -40,7 +40,7 @@
 enum { M_FREE, M_SAVE, M_TEMP, M_CACHE, M_SAVE_RO };   // M_SAVE: the working copy; M_SAVE_RO: the committed save
 
 typedef struct { int kind; char name[32]; char root[1024]; } Mount;
-typedef struct { PlatFile *h; int mode, save; } File;   // h NULL = free; save: on a save-data mount
+typedef struct { PlatFile *h; int mode, save, refs, closing; } File;   // h NULL = free; save: on a save-data mount
 typedef struct { char *name; int kind; uint64_t size; } Listed;
 typedef struct { Listed *e; int n, next, mode, used; } Dir;   // the directory's entries at open; used 0 = free
 
@@ -777,6 +777,7 @@ static uint32_t mount_cache(const char *name, int index) {
 typedef struct { int32_t index; uint8_t reserved[0x1c]; } CacheStorageInfo;
 _Static_assert(sizeof(CacheStorageInfo) == 0x20, "nn::fs::CacheStorageInfo");
 typedef struct { int list[64]; int count, next; } CacheList;
+static CacheList *cache_lists[NCACHE];
 
 static uint32_t open_cache_list(uint64_t *out) {
     ready();
@@ -786,7 +787,6 @@ static uint32_t open_cache_list(uint64_t *out) {
     char p[PATH_CAP];
     snprintf(p, sizeof p, "%s/cache", profile);
     Listing ls;
-static CacheList *cache_lists[NCACHE];
     list_dir(p, &ls);
     for (int i = 0; i < ls.n; i++) {
         char *end;
@@ -820,6 +820,7 @@ static uint32_t read_cache_list(int *count, CacheStorageInfo *out, uint64_t h, i
         memset(&out[n], 0, sizeof *out);
         out[n++].index = l->list[l->next++];
     }
+    plat_mutex_unlock(&lock);
     *count = n;
     return 0;
 }
@@ -836,7 +837,6 @@ static void close_cache_list(uint64_t h) {
 static void unmount(const char *name) {
     save_wait_commit();   // else the working copy could go before a Commit queued just now has copied it
     plat_mutex_lock(&tx_lock);
-    plat_mutex_unlock(&lock);
     plat_mutex_lock(&lock);
     for (int i = 0; i < NMOUNTS; i++)
         if (name && mounts[i].kind && !strcmp(mounts[i].name, name)) {
@@ -872,15 +872,40 @@ static uint32_t commit(const char *name) {
 }
 
 // ---- files
-static File *file_of(uint64_t h, PlatFile **fh, int *mode) {
-    if (h < FILE_BASE || h >= FILE_BASE + NFILES) return NULL;
-    plat_mutex_lock_shared(&lock);
+static int file_acquire(uint64_t h, PlatFile **fh, int *mode, int *save) {
+    if (h < FILE_BASE || h >= FILE_BASE + NFILES) return 0;
+    plat_mutex_lock(&lock);
     File *f = &files[h - FILE_BASE];
-    PlatFile *v = f->h;
+    if (!f->h || f->closing) {
+        plat_mutex_unlock(&lock);
+        return 0;
+    }
+    f->refs++;
     if (fh) *fh = f->h;
     if (mode) *mode = f->mode;
-    plat_mutex_unlock_shared(&lock);
-    return v ? f : NULL;
+    if (save) *save = f->save;
+    plat_mutex_unlock(&lock);
+    return 1;
+}
+
+static void file_release(uint64_t h) {
+    PlatFile *fh = NULL;
+    int save = 0;
+    plat_mutex_lock(&lock);
+    File *f = &files[h - FILE_BASE];
+    if (--f->refs == 0) {
+        fh = f->h;
+        save = f->save;
+        *f = (File){0};
+    }
+    plat_mutex_unlock(&lock);
+    if (fh) {
+        plat_file_close(fh);
+        if (save) {
+            save_touched();
+            plat_dec32(&save_writers);
+        }
+    }
 }
 
 // Positional reads: bytes read at off, 0 at the end, -1 on an error.
@@ -912,7 +937,7 @@ static uint32_t open_file(uint64_t *out, const char *path, int mode) {
     plat_mutex_lock(&lock);
     for (int i = 0; i < NFILES; i++)
         if (!files[i].h) {
-            files[i] = (File){f, mode, save_writer};
+            files[i] = (File){f, mode, save_writer, 1, 0};
             *out = FILE_BASE + (uint64_t)i;
             plat_mutex_unlock(&lock);
             if (save_writer) {
@@ -927,10 +952,13 @@ static uint32_t open_file(uint64_t *out, const char *path, int mode) {
 
 static uint32_t read_file(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uint64_t size) {
     if (romfs_handle(h)) return romfs_read(out, h, offset, buffer, size);
-    PlatFile *f;
-    int mode;
-    if (!out || offset < 0 || (!buffer && size) || !file_of(h, &f, &mode)) return FS_R_INVALID_ARGUMENT;
-    if (!(mode & FS_OPEN_READ)) return FS_R_OPEN_MODE;
+    PlatFile *f = NULL;
+    int mode = 0;
+    if (!out || offset < 0 || (!buffer && size) || !file_acquire(h, &f, &mode, NULL)) return FS_R_INVALID_ARGUMENT;
+    if (!(mode & FS_OPEN_READ)) {
+        file_release(h);
+        return FS_R_OPEN_MODE;
+    }
     uint64_t done = 0;
     while (done < size) {
         uint32_t chunk = size - done > 0x40000000 ? 0x40000000 : (uint32_t)(size - done);
@@ -939,6 +967,7 @@ static uint32_t read_file(uint64_t *out, uint64_t h, int64_t offset, void *buffe
         if (!n) break;
         done += (uint64_t)n;
     }
+    file_release(h);
     *out = done;
     return 0;
 }
@@ -950,15 +979,24 @@ static uint32_t read_exact(uint64_t h, int64_t off, void *buf, uint64_t size) {
 }
 
 static uint32_t write_file(uint64_t h, int64_t offset, const void *buffer, uint64_t size, const int32_t *option) {
-    PlatFile *f;
-    int mode;
-    File *file = offset < 0 || (!buffer && size) ? NULL : file_of(h, &f, &mode);
-    if (!file) return FS_R_INVALID_ARGUMENT;
-    if (!(mode & FS_OPEN_WRITE)) return FS_R_OPEN_MODE;
+    PlatFile *f = NULL;
+    int mode = 0, save = 0;
+    if (offset < 0 || (!buffer && size) || !file_acquire(h, &f, &mode, &save)) return FS_R_INVALID_ARGUMENT;
+    if (!(mode & FS_OPEN_WRITE)) {
+        file_release(h);
+        return FS_R_OPEN_MODE;
+    }
+    if (size > UINT64_MAX - (uint64_t)offset) {
+        file_release(h);
+        return FS_R_INVALID_ARGUMENT;
+    }
     PlatFileId id;
     if (!plat_file_id(f, &id)) rt_fatal("fs: host save size");
-    if ((uint64_t)offset + size > id.size && !(mode & FS_OPEN_APPEND)) return FS_R_APPEND_REQUIRED;
-    if (file->save) save_touched();
+    if ((uint64_t)offset + size > id.size && !(mode & FS_OPEN_APPEND)) {
+        file_release(h);
+        return FS_R_APPEND_REQUIRED;
+    }
+    if (save) save_touched();
     for (uint64_t done = 0; done < size;) {
         uint32_t chunk = size - done > 0x40000000 ? 0x40000000 : (uint32_t)(size - done);
         mem_touch((uintptr_t)buffer + done, chunk);   // WriteFile from a lazily uncommitted page fails with ERROR_NOACCESS
@@ -967,33 +1005,42 @@ static uint32_t write_file(uint64_t h, int64_t offset, const void *buffer, uint6
         done += (uint64_t)put;
     }
     if (option && (*option & 1)) plat_file_fsync(f);   // WriteOptionFlag_Flush
+    file_release(h);
     return 0;
 }
 
 static uint32_t file_size(int64_t *out, uint64_t h) {
     if (romfs_handle(h)) return romfs_size(out, h);
-    PlatFile *f;
+    PlatFile *f = NULL;
     PlatFileId id;
-    if (!out || !file_of(h, &f, NULL) || !plat_file_id(f, &id)) return FS_R_INVALID_ARGUMENT;
+    if (!out || !file_acquire(h, &f, NULL, NULL)) return FS_R_INVALID_ARGUMENT;
+    int ok = plat_file_id(f, &id);
+    file_release(h);
+    if (!ok) return FS_R_INVALID_ARGUMENT;
     *out = (int64_t)id.size;
     return 0;
 }
 
 static uint32_t set_file_size(uint64_t h, int64_t size) {
-    PlatFile *f;
-    int mode;
-    File *file = size < 0 ? NULL : file_of(h, &f, &mode);
-    if (!file) return FS_R_INVALID_ARGUMENT;
-    if (!(mode & FS_OPEN_WRITE)) return FS_R_OPEN_MODE;
-    if (file->save) save_touched();
-    return fs_result(plat_file_set_size(f, (uint64_t)size));
+    PlatFile *f = NULL;
+    int mode = 0, save = 0;
+    if (size < 0 || !file_acquire(h, &f, &mode, &save)) return FS_R_INVALID_ARGUMENT;
+    if (!(mode & FS_OPEN_WRITE)) {
+        file_release(h);
+        return FS_R_OPEN_MODE;
+    }
+    if (save) save_touched();
+    uint32_t r = fs_result(plat_file_set_size(f, (uint64_t)size));
+    file_release(h);
+    return r;
 }
 
 static uint32_t flush_file(uint64_t h) {
-    PlatFile *f;
-    int mode;
-    if (!file_of(h, &f, &mode)) return FS_R_INVALID_ARGUMENT;
+    PlatFile *f = NULL;
+    int mode = 0;
+    if (!file_acquire(h, &f, &mode, NULL)) return FS_R_INVALID_ARGUMENT;
     if (mode & FS_OPEN_WRITE) plat_file_fsync(f);
+    file_release(h);
     return 0;
 }
 
@@ -1002,17 +1049,14 @@ static void close_file(uint64_t h) {
         romfs_close(h);
         return;
     }
-    if (!file_of(h, NULL, NULL)) rt_fatal("fs: close of invalid file handle %#llx", (unsigned long long)h);
+    if (h < FILE_BASE || h >= FILE_BASE + NFILES) rt_fatal("fs: close of invalid file handle %#llx", (unsigned long long)h);
     plat_mutex_lock(&lock);
-    PlatFile *f = files[h - FILE_BASE].h;
-    int save = files[h - FILE_BASE].save;
-    files[h - FILE_BASE] = (File){0};
+    File *f = &files[h - FILE_BASE];
+    int ok = f->h != NULL && !f->closing;
+    if (ok) f->closing = 1;
     plat_mutex_unlock(&lock);
-    plat_file_close(f);
-    if (save) {
-        save_touched();
-        plat_dec32(&save_writers);
-    }
+    if (!ok) rt_fatal("fs: close of invalid file handle %#llx", (unsigned long long)h);
+    file_release(h);
 }
 
 static uint32_t create_file(const char *path, int64_t size) {
@@ -1102,8 +1146,12 @@ static uint32_t open_directory(uint64_t *out, const char *path, int mode) {
 
 static uint32_t read_directory(int64_t *count, DirectoryEntry *out, uint64_t h, int64_t max) {
     if (h < DIR_BASE || h >= DIR_BASE + NDIRS || !count || max < 0 || (!out && max)) return FS_R_INVALID_ARGUMENT;
+    plat_mutex_lock(&lock);
     Dir *d = &dirs[h - DIR_BASE];
-    if (!d->used) return FS_R_INVALID_ARGUMENT;
+    if (!d->used) {
+        plat_mutex_unlock(&lock);
+        return FS_R_INVALID_ARGUMENT;
+    }
     int64_t n = 0;
     while (n < max && d->next < d->n) {
         const Listed *e = &d->e[d->next++];
@@ -1117,6 +1165,7 @@ static uint32_t read_directory(int64_t *count, DirectoryEntry *out, uint64_t h, 
         out[n].size = is_dir ? 0 : (int64_t)e->size;
         n++;
     }
+    plat_mutex_unlock(&lock);
     *count = n;
     return 0;
 }
@@ -1124,22 +1173,31 @@ static uint32_t read_directory(int64_t *count, DirectoryEntry *out, uint64_t h, 
 // The entries of the directory the open mode lists, as ReadDirectory gives them from the start.
 static uint32_t directory_entry_count(int64_t *count, uint64_t h) {
     if (h < DIR_BASE || h >= DIR_BASE + NDIRS || !count) return FS_R_INVALID_ARGUMENT;
+    plat_mutex_lock(&lock);
     Dir *d = &dirs[h - DIR_BASE];
-    if (!d->used) return FS_R_INVALID_ARGUMENT;
+    if (!d->used) {
+        plat_mutex_unlock(&lock);
+        return FS_R_INVALID_ARGUMENT;
+    }
     int64_t n = 0;
     for (int i = 0; i < d->n; i++) {
         const Listed *e = &d->e[i];
         if (strlen(e->name) + 1 > 769) continue;
         n += (d->mode & (e->kind == PLAT_FS_DIR ? 1 : 2)) != 0;
     }
+    plat_mutex_unlock(&lock);
     *count = n;
     return 0;
 }
 
 static void close_directory(uint64_t h) {
-    if (h < DIR_BASE || h >= DIR_BASE + NDIRS || !dirs[h - DIR_BASE].used)
+    if (h < DIR_BASE || h >= DIR_BASE + NDIRS)
         rt_fatal("fs: close of invalid directory handle %#llx", (unsigned long long)h);
     plat_mutex_lock(&lock);
+    if (!dirs[h - DIR_BASE].used) {
+        plat_mutex_unlock(&lock);
+        rt_fatal("fs: close of invalid directory handle %#llx", (unsigned long long)h);
+    }
     Dir d = dirs[h - DIR_BASE];
     dirs[h - DIR_BASE] = (Dir){0};
     plat_mutex_unlock(&lock);
@@ -1174,7 +1232,8 @@ static void ov_open_mode(Cpu *c) {
     uint64_t h = arg_x(c, 0);
     int mode = 0;
     if (romfs_handle(h)) mode = FS_OPEN_READ;
-    else if (!file_of(h, NULL, &mode)) rt_fatal_guest(c, "fs: GetFileOpenMode on invalid handle %#llx", (unsigned long long)h);
+    else if (file_acquire(h, NULL, &mode, NULL)) file_release(h);
+    else rt_fatal_guest(c, "fs: GetFileOpenMode on invalid handle %#llx", (unsigned long long)h);
     ret_x(c, (uint64_t)mode);
 }
 static void ov_mount_save(Cpu *c) { ret_x(c, mount_save(arg_p(c, 0), arg_p(c, 1))); }

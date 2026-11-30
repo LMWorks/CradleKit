@@ -199,10 +199,12 @@ int plat_lock_report(int holds, char *buf, int size) {
         for (int i = 0; i < LP_N; i++)
             if (t[i].a && t[i].ns > 0 && (best < 0 || t[i].ns > t[best].ns)) best = i;
         if (best < 0) break;
-        if (k < size)
-            k += snprintf(buf + k, (size_t)(size - k), "%s exe+%#lx from exe+%#lx %.1f ms (%lld)", top ? ";" : "",
-                          (unsigned long)(t[best].lk - plat_exe_base()), (unsigned long)(t[best].ra - plat_exe_base()),
-                          t[best].ns / 1e6, (long long)t[best].n);
+        if (k < size) {
+            int n = snprintf(buf + k, (size_t)(size - k), "%s exe+%#lx from exe+%#lx %.1f ms (%lld)", top ? ";" : "",
+                             (unsigned long)(t[best].lk - plat_exe_base()), (unsigned long)(t[best].ra - plat_exe_base()),
+                             t[best].ns / 1e6, (long long)t[best].n);
+            if (n > 0) k += n < size - k ? n : size - k - 1;
+        }
         t[best].ns = -t[best].ns;   // taken; restored to zero below
     }
     for (int i = 0; i < LP_N; i++) t[i].ns = 0, t[i].n = 0;

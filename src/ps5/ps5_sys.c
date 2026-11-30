@@ -417,12 +417,15 @@ static const char *const console_tags[] = {
 
 const char *plat_ui_language(void) {
     static const char *tag;
+    static char env_buf[64];
     if (tag) return tag;
     const char *e = ps5_getenv("PS5_LANGUAGE");
     int32_t id = -1;
-    if (e && *e) tag = e;
-    else if (sceSystemServiceParamGetInt(SCE_SYSTEM_SERVICE_PARAM_ID_LANG, &id) >= 0 && id >= 0 &&
-             (size_t)id < sizeof console_tags / sizeof *console_tags && console_tags[id])
+    if (e && *e) {
+        snprintf(env_buf, sizeof env_buf, "%s", e);
+        tag = env_buf;
+    } else if (sceSystemServiceParamGetInt(SCE_SYSTEM_SERVICE_PARAM_ID_LANG, &id) >= 0 && id >= 0 &&
+               (size_t)id < sizeof console_tags / sizeof *console_tags && console_tags[id])
         tag = console_tags[id];
     else tag = "en-US";
     char line[160];
@@ -544,10 +547,10 @@ void plat_process_memory(uint64_t *resident, uint64_t *private_bytes) {
 // Linux's memory-pressure inputs, from direct memory (DKB): no swap.
 int plat_mem_avail(uint64_t *avail, uint64_t *swap_free, uint64_t *total, int *has_swap) {
     int64_t t = (int64_t)sceKernelGetDirectMemorySize();
-    *avail = dm_free();
-    *swap_free = 0;
-    *total = (uint64_t)t;
-    *has_swap = 0;
+    if (avail) *avail = dm_free();
+    if (swap_free) *swap_free = 0;
+    if (total) *total = t > 0 ? (uint64_t)t : 0;
+    if (has_swap) *has_swap = 0;
     return t > 0;
 }
 

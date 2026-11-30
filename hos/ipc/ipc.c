@@ -78,7 +78,7 @@ void ipc_handle_closed(int kind, void *obj) {
 }
 
 // ---- helpers for services
-static int readable(uint64_t a, uint64_t n) { return plat_mem_readable(a, n); }
+static int readable(uint64_t a, uint64_t n) { return mem_guest_ok(a, n); }
 
 void ipc_backtrace(void) {
     const Cpu *c = t_req;
@@ -103,7 +103,7 @@ void *ipc_guest(uint64_t addr, uint64_t size) {
 }
 
 const void *ipc_arg(const IpcRequest *rq, uint32_t off, uint32_t n) {
-    if (off + n > rq->data_size) {
+    if (off > rq->data_size || n > rq->data_size - off) {
         ipc_backtrace();
         rt_fatal("ipc: command %u argument %u+%u beyond %u bytes", rq->cmd, off, n, rq->data_size);
     }
@@ -135,6 +135,7 @@ static uint64_t buffer_size(const uint32_t *d) { return d[0] | ((uint64_t)((d[2]
 
 static void parse(const uint32_t *m, IpcRequest *rq, const uint32_t **data_words, unsigned *ndata) {
     memset(rq, 0, sizeof *rq);
+    const uint32_t *end_buf = m + IPC_MSG_BYTES / 4;
     rq->type = m[0] & 0xffff;
     rq->nx = (m[0] >> 16) & 0xf;
     rq->na = (m[0] >> 20) & 0xf;
@@ -146,11 +147,14 @@ static void parse(const uint32_t *m, IpcRequest *rq, const uint32_t **data_words
         rt_fatal("ipc: too many buffers (x%u a%u b%u w%u)", rq->nx, rq->na, rq->nb, rq->nw);
     const uint32_t *p = m + 2;
     if (special) {
+        if (p >= end_buf) rt_fatal("ipc: request exceeds the message buffer");
         uint32_t h = *p++;
         rq->has_pid = h & 1;
         rq->ncopy = (h >> 1) & 0xf;
         rq->nmove = (h >> 5) & 0xf;
         if (rq->ncopy > 8 || rq->nmove > 8) rt_fatal("ipc: too many handles (copy %u move %u)", rq->ncopy, rq->nmove);
+        size_t need = (rq->has_pid ? 2u : 0u) + rq->ncopy + rq->nmove;
+        if ((size_t)(end_buf - p) < need) rt_fatal("ipc: request exceeds the message buffer");
         if (rq->has_pid) {
             memcpy(&rq->pid, p, 8);
             p += 2;
@@ -158,18 +162,21 @@ static void parse(const uint32_t *m, IpcRequest *rq, const uint32_t **data_words
         for (unsigned i = 0; i < rq->ncopy; i++) rq->copy[i] = *p++;
         for (unsigned i = 0; i < rq->nmove; i++) rq->move[i] = *p++;
     }
+    size_t desc_words = (size_t)rq->nx * 2 + (size_t)(rq->na + rq->nb + rq->nw) * 3;
+    if ((size_t)(end_buf - p) < desc_words) rt_fatal("ipc: request exceeds the message buffer");
     for (unsigned i = 0; i < rq->nx; i++, p += 2) rq->x[i] = (IpcBuffer){static_addr(p), p[0] >> 16, p[0] & 0x3f};
     IpcBuffer *lists[3] = {rq->a, rq->b, rq->w};
     unsigned counts[3] = {rq->na, rq->nb, rq->nw};
     for (unsigned k = 0; k < 3; k++)
         for (unsigned i = 0; i < counts[k]; i++, p += 3) lists[k][i] = (IpcBuffer){buffer_addr(p), buffer_size(p), i};
     *data_words = p;
+    if ((size_t)(end_buf - p) < *ndata) rt_fatal("ipc: request exceeds the message buffer");
     const uint32_t *recv = p + *ndata;
     rq->nc = recv_mode == 2 ? 1 : recv_mode > 2 ? recv_mode - 2 : 0;
     if (rq->nc > IPC_MAX_BUF) rt_fatal("ipc: %u receive buffers", rq->nc);
+    if ((size_t)(end_buf - recv) < (size_t)rq->nc * 2) rt_fatal("ipc: request exceeds the message buffer");
     for (unsigned i = 0; i < rq->nc; i++, recv += 2)
         rq->c[i] = (IpcBuffer){recv[0] | ((uint64_t)(recv[1] & 0xffff) << 32), recv[1] >> 16, i};
-    if ((const uint8_t *)recv - (const uint8_t *)m > IPC_MSG_BYTES) rt_fatal("ipc: request exceeds the message buffer");
 }
 
 static void respond(uint32_t *m, int tipc, const IpcResponse *rs) {
@@ -192,7 +199,8 @@ static void respond(uint32_t *m, int tipc, const IpcResponse *rs) {
     unsigned header = tipc ? 4 : 16;
     payload = tipc ? words : (uint8_t *)out + (((words - (uint8_t *)out) + 15) & ~15);
     unsigned used = (unsigned)(payload - words) + header + rs->data_size;
-    unsigned nwords = tipc ? (used + 3) / 4 : (used + 16 + 3) / 4;   // CMIF keeps alignment slack like libnx
+    unsigned slack = tipc ? 0 : (16u - (unsigned)(payload - words));   // CMIF keeps 16 bytes total alignment slack
+    unsigned nwords = (used + slack + 3) / 4;
     if ((size_t)(words - (uint8_t *)out) + nwords * 4 > IPC_MSG_BYTES) rt_fatal("ipc: response exceeds the message buffer");
     if (tipc) memcpy(payload, &rs->result, 4);
     else {
@@ -233,6 +241,10 @@ static void dispatch(IpcSession *s, uint32_t *m) {
         rq.data_size = (uint32_t)(end - bytes);
     } else if (rq.type == T_REQUEST || rq.type == T_REQUEST_CTX || rq.type == T_CONTROL || rq.type == T_CONTROL_CTX) {
         const uint8_t *payload = (const uint8_t *)m + (((bytes - (const uint8_t *)m) + 15) & ~15);
+        if (payload > end || (size_t)(end - payload) < 16) {
+            ipc_backtrace();
+            rt_fatal("ipc: %s: truncated CMIF payload", s->name);
+        }
         uint32_t h[4];
         memcpy(h, payload, 16);
         if (h[0] != CMIF_IN_MAGIC) {
@@ -241,7 +253,7 @@ static void dispatch(IpcSession *s, uint32_t *m) {
         }
         rq.cmd = h[2];
         rq.data = payload + 16;
-        rq.data_size = payload + 16 <= end ? (uint32_t)(end - payload - 16) : 0;
+        rq.data_size = (uint32_t)(end - payload - 16);
     } else {
         fflush(stdout);
         rt_logf("ipc: %s message type %u:", s->name, rq.type);
@@ -290,7 +302,11 @@ int ipc_svc(Cpu *c, uint32_t imm) {
         char name[13] = {0};
         const char *p = (const char *)(uintptr_t)x[1];
         if (!p || !readable(x[1], 1)) rt_fatal("ConnectToNamedPort: name at %#llx", (unsigned long long)x[1]);
-        for (int i = 0; i < 12 && p[i]; i++) name[i] = p[i];
+        for (int i = 0; i < 12; i++) {
+            if (!readable(x[1] + (uint64_t)i, 1)) rt_fatal("ConnectToNamedPort: unreadable name at %#llx", (unsigned long long)x[1]);
+            if (!p[i]) break;
+            name[i] = p[i];
+        }
         if (strcmp(name, "sm:")) {
             t_req = c;
             ipc_backtrace();
@@ -308,9 +324,14 @@ int ipc_svc(Cpu *c, uint32_t imm) {
             x[0] = IPC_R_BAD_HANDLE;
             return 1;
         }
-        uint32_t *m = (uint32_t *)(uintptr_t)(imm == 0x21 ? c->tpidrro : x[0]);
-        if (!m || (imm == 0x22 && x[1] < IPC_MSG_BYTES))
+        uint64_t ma = imm == 0x21 ? c->tpidrro : x[0];
+        uint32_t *m = (uint32_t *)(uintptr_t)ma;
+        if (!m || (imm == 0x22 && (x[1] < IPC_MSG_BYTES || !readable(ma, IPC_MSG_BYTES))))
             rt_fatal("ipc: svc %#x message buffer %p size %#llx", imm, (void *)m, (unsigned long long)x[1]);
+        if (imm == 0x22) {
+            mem_thaw(ma, IPC_MSG_BYTES);
+            mem_touch(ma, IPC_MSG_BYTES);
+        }
         const Cpu *outer = t_req;
         t_req = c;
         dispatch(s, m);

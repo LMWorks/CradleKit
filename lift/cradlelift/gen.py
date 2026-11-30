@@ -985,59 +985,11 @@ class Emitter:
                 continue
             self.check_span(s, se, insns, entry, end, tables)
 
-        # Calls up to each instruction: a loop with none needs a compiler barrier on its back-edge (below).
-        calls = [0]
-        for ins in insns:
-            calls.append(calls[-1] + (ins.kind in ('bl', 'blr', 'trap')))
-        # Scope 'all' keeps Orbitals' rule (no call in the linear range [head, back-edge]) so its output is unchanged;
-        # the narrower scopes look at the loop's call-free cycles (call_free_loop), where a call off the loop's path does
-        # not count, wherever the loop is entered.
-        # A function whose computed branches are not all resolved has no trustworthy flow: the linear range then.
-        loop_succ = None if opt.loop_barrier_scope == 'all' else (succ or (self.flow(insns, entry, end, tables)
-                                                                           if local else None))
-
-        kinds = [ins.kind for ins in insns]
-
-        def loop_nodes(back, head):
-            # the call-free cycles through the back-edge, wherever the loop is entered (call_free_loop)
-            return call_free_loop(loop_succ, kinds, head, back) if loop_succ is not None else range(head, back + 1)
-
-        def loop_call_free(back, head):
-            if loop_succ is None:
-                return calls[back] == calls[head]
-            return loop_nodes(back, head) is not None
-
-        why_cache = {}
+        loops = Loops(self, insns, entry, end, tables, succ, local)
+        barrier_wanted, barrier_why, poll_wanted = loops.barrier_wanted, loops.why, loops.poll_wanted
         marked = self.dirty_marks_plan(insns, entry, end, labels, guards, succ) if opt.dirty_marks else {}
         ff = self.fast_fp_regions(insns, entry, labels, guards) if opt.fast_fp else {}
         ff_end = {}
-
-        def barrier_why(i, ins):
-            """loop_barrier's reason for the call-free loop closed at i (gen.py loop_reads_exit), or 0."""
-            if i not in why_cache:
-                hd = (ins.target - entry) // 4
-                why_cache[i] = 'all' if opt.loop_barrier_scope == 'all' else \
-                    loop_reads_exit(insns, hd, i, entry, self.patched, self.spanned, opt.loop_barrier_scope,
-                                    loop_nodes(i, hd))
-            return why_cache[i]
-
-        def barrier_wanted(i, ins):
-            return opt.loop_barrier and entry <= ins.target <= ins_addr(i) and \
-                loop_call_free(i, (ins.target - entry) // 4)
-
-        def ins_addr(i):
-            return entry + 4 * i
-
-        def poll_wanted(i, ins):
-            """options.loop_poll_scope: does the back-edge at i (a branch to an earlier or the same instruction of this
-            function) get a poll? 'all': every one; 'call_free': loops with no call on them (a loop that calls reaches
-            the callee's polls only if the callee loops; see options.py); 'barrier': the loops loop_barrier marks."""
-            scope = opt.loop_poll_scope
-            if scope == 'all':
-                return True
-            if not loop_call_free(i, (ins.target - entry) // 4):
-                return False
-            return scope == 'call_free' or bool(barrier_why(i, ins))
 
         # options.loop_poll: a back-edge reads the thread's poll flag (rt/cpu.h RT_POLL_PENDING) and, only when it is
         # set, stores the registers kept in locals into the Cpu, calls rt_poll and reloads them: a safepoint with exact
@@ -1160,6 +1112,63 @@ class Emitter:
         self.stats['functions'] += 1
         self.stats['instructions'] += len(insns)
         return out, refs
+
+
+class Loops:
+    """options.loop_barrier and options.loop_poll for one function: which back-edges get the compiler barrier, and
+    why, and which get a poll. Shared by the C backend (Emitter.function) and the IR backend (cradlelift/ir.py)."""
+
+    def __init__(self, em, insns, entry, end, tables, succ, local):
+        opt = self.opt = em.opt
+        self.em, self.insns, self.entry = em, insns, entry
+        # Calls up to each instruction: a loop with none needs a compiler barrier on its back-edge (below).
+        calls = self.calls = [0]
+        for ins in insns:
+            calls.append(calls[-1] + (ins.kind in ('bl', 'blr', 'trap')))
+        # Scope 'all' keeps Orbitals' rule (no call in the linear range [head, back-edge]) so its output is unchanged;
+        # the narrower scopes look at the loop's call-free cycles (call_free_loop), where a call off the loop's path
+        # does not count, wherever the loop is entered.
+        # A function whose computed branches are not all resolved has no trustworthy flow: the linear range then.
+        self.succ = None if opt.loop_barrier_scope == 'all' else (succ or (em.flow(insns, entry, end, tables)
+                                                                          if local else None))
+        self.kinds = [ins.kind for ins in insns]
+        self.why_cache = {}
+
+    def nodes(self, back, head):
+        """The call-free cycles through the back-edge, wherever the loop is entered (call_free_loop)."""
+        if self.succ is not None:
+            return call_free_loop(self.succ, self.kinds, head, back)
+        return range(head, back + 1)
+
+    def call_free(self, back, head):
+        if self.succ is None:
+            return self.calls[back] == self.calls[head]
+        return self.nodes(back, head) is not None
+
+    def why(self, i, ins):
+        """loop_barrier's reason for the call-free loop closed at i (gen.py loop_reads_exit), or 0."""
+        if i not in self.why_cache:
+            hd = (ins.target - self.entry) // 4
+            em = self.em
+            self.why_cache[i] = 'all' if self.opt.loop_barrier_scope == 'all' else \
+                loop_reads_exit(self.insns, hd, i, self.entry, em.patched, em.spanned, self.opt.loop_barrier_scope,
+                                self.nodes(i, hd))
+        return self.why_cache[i]
+
+    def barrier_wanted(self, i, ins):
+        return self.opt.loop_barrier and self.entry <= ins.target <= self.entry + 4 * i and \
+            self.call_free(i, (ins.target - self.entry) // 4)
+
+    def poll_wanted(self, i, ins):
+        """options.loop_poll_scope: does the back-edge at i (a branch to an earlier or the same instruction of this
+        function) get a poll? 'all': every one; 'call_free': loops with no call on them (a loop that calls reaches
+        the callee's polls only if the callee loops; see options.py); 'barrier': the loops loop_barrier marks."""
+        scope = self.opt.loop_poll_scope
+        if scope == 'all':
+            return True
+        if not self.call_free(i, (ins.target - self.entry) // 4):
+            return False
+        return scope == 'call_free' or bool(self.why(i, ins))
 
 
 def chunk_text(name, number, emitter, fns):

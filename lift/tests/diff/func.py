@@ -159,6 +159,8 @@ def callees(emitter, entry, end):
         ins = mod.lift(a)
         if ins.kind in ('bl', 'b', 'bcond') and not entry <= ins.target < end and ins.target in emitter.starts:
             out.add(ins.target)
+        elif ins.kind == 'bl' and ins.target in emitter.starts:   # a recursive call: the C calls the function itself
+            out.add(ins.target)
     if mod.lift(end - 4).kind not in gen.TERMINATORS and end in emitter.starts:
         out.add(end)   # falls through into the next function: a tail call too
     return out

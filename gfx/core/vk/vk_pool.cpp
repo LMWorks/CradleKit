@@ -309,10 +309,20 @@ static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t 
 void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt) {
     static thread_local PoolWrites wr;
     if (!v->pool_filled) pool_fill(v, cb, wr);
+    // Even with UPDATE_AFTER_BIND, Vulkan forbids updating a descriptor element that an in-flight batch may still
+    // dynamically use: wait for submitted GPU work before overwriting any already-populated slot.
+    int overwrite = 0;
+    for (uint32_t id : bt.dirty_samp)
+        if (id < 4096 && v->pool_used_samp[id]) { overwrite = 1; break; }
+    if (!overwrite)
+        for (uint32_t id : bt.dirty_tex)
+            if (id < v->pool_used_tex.size() && v->pool_used_tex[id]) { overwrite = 1; break; }
+    if (overwrite && v->submitted) vk_wait(v, v->submitted);
     for (uint32_t id : bt.dirty_samp) {
         if (id < bt.samp.size()) bt.samp[id].queued = 0;
         const SampEntry *s = bt.sampler(id);
         if (id >= 4096) continue;
+        v->pool_used_samp[id] = s ? 1 : 0;
         CgSampler ds;
         memset(&ds, 0, sizeof ds);
         ds.max_anisotropy = 1;
@@ -321,7 +331,12 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt) {
     bt.dirty_samp.clear();
     for (uint32_t id : bt.dirty_tex) {
         if (id < bt.tex.size()) bt.tex[id].queued = 0;
-        pool_texture(v, cb, bt.texture(id), id, wr);
+        const TexEntry *t = bt.texture(id);
+        if (id < v->pool_n) {
+            if (v->pool_used_tex.size() <= id) v->pool_used_tex.resize((size_t)id + 1, 0);
+            v->pool_used_tex[id] = t ? 1 : 0;
+        }
+        pool_texture(v, cb, t, id, wr);
     }
     bt.dirty_tex.clear();
     wr.flush(v);
@@ -349,6 +364,8 @@ void vk_pool_free(Vk *v) {
     if (v->pool_layout) vkDestroyDescriptorSetLayout(v->dev, v->pool_layout, nullptr);
     v->pool_pool = VK_NULL_HANDLE, v->pool_layout = VK_NULL_HANDLE, v->pool_set = VK_NULL_HANDLE;
     v->pool_img.clear();
+    v->pool_used_tex.clear();
+    memset(v->pool_used_samp, 0, sizeof v->pool_used_samp);
     for (Img *&d : v->pool_dummy) d = nullptr;   // (the images themselves go with every other, vk_img_destroy_all)
     v->pool_filled = 0;
 }

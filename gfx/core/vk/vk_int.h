@@ -184,6 +184,7 @@ struct Vk {
     char device_id[96] = "";
     VkSemaphore timeline = VK_NULL_HANDLE;
     uint64_t submitted = 0;
+    uint64_t last_batch_ns = 0;   // GPU duration of the most recent timed batch (adaptive in-flight throttle)
     PlatMutex qlock;             // the queue: submits, presents and the build thread's c1 uploads
     struct Readback { uint64_t dst, size, fence; void *map; uint32_t fill; int is_fill; };
     PlatMutex rblock;
@@ -261,6 +262,8 @@ struct Vk {
     Alloc pool_dummy_a;
     VkBufferView pool_dummy_texel = VK_NULL_HANDLE, pool_dummy_storage_texel = VK_NULL_HANDLE;
     std::vector<Img *> pool_img;                 // the image of each texture id written (prepared every batch)
+    std::vector<uint8_t> pool_used_tex;          // 1 when texture id holds a live descriptor (must wait before overwrite)
+    uint8_t pool_used_samp[4096] = {};           // 1 when sampler id holds a live descriptor
     std::unordered_map<uint64_t, VkBufferView> texel_views;   // buffer textures' views, by address, size and format
     uint64_t pool_writes = 0, pool_overflow = 0, pool_unsupported = 0;
     // The guest page table (vk_mem.cpp; CgCoreConfig.guest_window): a device address per 4 KiB page of the two

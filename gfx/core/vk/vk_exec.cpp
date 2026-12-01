@@ -1419,8 +1419,11 @@ void vk_execute(Vk *v, Batch &b) {
     vk_img_astc_poll(v, 0);
     if (f.timed) {   // its GPU time, counted with this batch (one batch late)
         uint64_t ts[2];
-        if (!vkGetQueryPoolResults(v->dev, f.qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] > ts[0])
-            b.gpu_ns += (uint64_t)((double)(ts[1] - ts[0]) * v->props.limits.timestampPeriod);
+        if (!vkGetQueryPoolResults(v->dev, f.qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] > ts[0]) {
+            uint64_t ns = (uint64_t)((double)(ts[1] - ts[0]) * v->props.limits.timestampPeriod);
+            b.gpu_ns += ns;
+            v->last_batch_ns = ns;
+        }
         f.timed = 0;
     }
     vkResetCommandPool(v->dev, f.pool, 0);
@@ -1559,6 +1562,9 @@ void vk_execute(Vk *v, Batch &b) {
     VkSemaphoreSubmitInfo sig = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, v->timeline, b.fence, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
     VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.cb, 0};
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, 1, &sig};
+    // Keep at most one heavy batch in flight on the GPU: queuing multiple 100-600 ms command buffers trips Apple
+    // Silicon's Metal command queue watchdog (VK_ERROR_DEVICE_LOST) and multiplies in-flight command memory.
+    if (v->submitted && (b.s->passes.size() >= 68 || v->last_batch_ns >= 80000000ull)) vk_wait(v, v->submitted);
     plat_mutex_lock(&v->qlock);
     VkResult r = vkQueueSubmit2(v->q, 1, &si, VK_NULL_HANDLE);
     plat_mutex_unlock(&v->qlock);

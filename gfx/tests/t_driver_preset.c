@@ -13,6 +13,8 @@
 static char *read_src(const char *rel, size_t *len) {
     char path[1024];
     snprintf(path, sizeof path, "%s", __FILE__);
+    for (char *c = path; *c; c++)   // (Windows' __FILE__ has backslashes)
+        if (*c == '\\') *c = '/';
     char *cut = strstr(path, "tests/t_driver_preset.c");
     if (!cut) return NULL;
     snprintf(cut, sizeof path - (size_t)(cut - path), "%s", rel);

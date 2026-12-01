@@ -187,7 +187,24 @@ pool's last bytes back), then its buffer and memory are freed. When the call ret
 last writes and the game may use them at once. `cg_core_destroy` undoes the placed maps left.
 
 Measured (M4, KosmicKrisp, 2026-12-01, a 64 MiB GPU copy, best of 5): from imported pages 1.87 ms, from placed memory
-1.85 ms, from device-local memory into host-visible 1.83 ms: the same memory. Raging Loop's route: below.
+1.85 ms, from device-local memory into host-visible 1.83 ms: the same memory.
+
+Raging Loop's route on the M4 (KosmicKrisp, 7201 frames, 120 s; measured before main's sub-allocator, lazy pools and
+page table were merged in; the game paces itself at 60 fps, so the present interval is 16.7 ms in both modes;
+`CG_DIAG_POOLS=1` logs every pool as it comes): 18 pools, 14 imported, 3 placed, 1 GPU-only copy; 10 removed during the
+route. The pictures match: nxnative's reference frames against the closest shot give the same differences in both modes
+(0.01 to 4.76 with a shot every 20 frames; with one every 40, mirror and import alike 0.01 to 6.07, the animated frame
+360 between 2.6 and 3.7 from run to run).
+
+| Mode | Buffer uploads | GPU time a frame | Frames over 25 ms | CPU (user + sys) |
+|---|---|---|---|---|
+| mirror (`CORE_MEM=mirror`, 2 runs) | 0.21 MiB a frame (2.1 GB in the run) | 0.81, 0.82 ms | 9, 19 | 21.8, 20.2 s |
+| import (default, 4 runs) | none | 0.84 to 1.13 ms | 7 to 119 | 18.3 to 28.3 s |
+| import, host-pointer imports only (`CORE_MEM_PLACED=0`) | none | 1.25 ms | 36 | 30.8 s |
+
+Runs of one mode spread widely (other work on the same machine), more than the frame-time difference between the
+modes: the import saves the uploads; its GPU time a frame tended higher (3 of 4 runs about 1.0 to 1.1 ms against 0.8),
+not yet explained (the end-of-batch host barrier left out: 1.07 ms, no change), and the presents keep 60 fps in both.
 
 Why the mirror on a discrete GPU (rea-msi, RTX 4060 Laptop, Windows 11, 2026-11-29; an engine-only probe, 64 MiB
 copied by the GPU into device-local memory, best of 5):

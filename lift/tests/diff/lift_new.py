@@ -33,6 +33,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from cradlelift.lifter import Lifter  # noqa: E402
+from cradlelift.options import Options  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import backend as be  # noqa: E402
 
 MEM = 0x10000  # bytes of guest memory around the address, same contents on both sides
 CODE = 0x1000  # Unicorn: where the instruction sits
@@ -100,6 +104,32 @@ size_t cpu_size(void) { return sizeof(Cpu); }
 %s
 void (*const cases[])(Cpu *) = { %s };
 """
+
+
+# Function-form cases (--backend c-fn / ir): the lifted functions leave through rt_dispatch, which does nothing here.
+FN_STUBS = """
+void rt_dispatch(Cpu *c) { (void)c; }
+volatile int g_fnprof;
+void fnprof_hit(uint64_t a, uint64_t l, uint64_t x) { (void)a; (void)l; (void)x; }
+"""
+
+
+def build_fn(cases: list[tuple[str, int, int]], tmp: Path, backend: str) -> tuple[ctypes.CDLL, list[str]]:
+    """Each case's word a generated function of its own at CODE + 4k (backend.py), in the shared library."""
+    from cradlelift.gen import fname
+    words = [w for _, w, _ in cases] + [0] * 4
+    fns = [(CODE + 4 * k, CODE + 4 * k + 4, 0) for k in range(len(cases))]
+    objs, procs, cov = be.compile_functions(tmp, CODE, words, fns, {0: Options()}, backend, 4, "", ["-fPIC"])
+    src = tmp / "h.c"
+    names = [fname(e) for e, _, _ in fns]
+    src.write_text(HARNESS % (MEM, FN_STUBS + "".join(f"void {n}(Cpu *c);\n" for n in names), ", ".join(names)))
+    objs += be.compile_c(tmp, [src], "", procs, ["-fPIC"])
+    if procs.failed():
+        sys.exit("compile failed")
+    lib = tmp / "h.so"
+    extra = ["-undefined", "dynamic_lookup"] if sys.platform == "darwin" else []
+    subprocess.run(["clang", "-shared", *extra, "-o", str(lib)] + [str(o) for o in objs], check=True)
+    return ctypes.CDLL(str(lib)), [cov[k] for k in range(len(cases))]
 
 
 def build(cases: list[tuple[str, int, int]], tmp: Path) -> ctypes.CDLL:
@@ -188,6 +218,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--n", type=int, default=2000, help="cases in all, spread over the classes")
     ap.add_argument("--seed", type=int, default=1)
+    be.add_backend_arg(ap)
     args = ap.parse_args()
     rng = random.Random(args.seed)
     cases = [CLASSES[k % len(CLASSES)](rng) for k in range(args.n)]
@@ -197,13 +228,20 @@ def main() -> None:
             sys.exit(f"{w:#010x} is not lifted as ret")
     (ROOT / "build" / "test").mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "build" / "test") as tmp:
-        lib = build(cases, Path(tmp))
+        if args.backend == "c":
+            lib, built = build(cases, Path(tmp)), ["c"] * len(cases)
+        else:
+            lib, built = build_fn(cases, Path(tmp), args.backend)
+            if args.backend == "ir":
+                print(f"IR coverage: {built.count('ir')} of {len(built)} cases in IR")
         per, fails = {}, 0
+        tally = be.Tally("lift_new", args.backend)
         for k, (name, w, align) in enumerate(cases):
             x, mem, off = operands(rng, align)
             base_reg = (w >> 5) & 31
             bad = run(lib, k, w, x, mem, base_reg, off) if name != "xpac" else run(lib, k, w, x, mem, 0, off)
             per[name] = per.get(name, 0) + 1
+            tally.add(name, built[k], bool(bad))
             if bad:
                 fails += 1
                 if fails <= 30:
@@ -212,6 +250,7 @@ def main() -> None:
                           f"Rs x{rs} {x[rs] if rs < 31 else 0:#x})")  # fmt: skip
     print("cases: " + ", ".join(f"{n} {c}" for n, c in sorted(per.items())) + "; RETAA/RETAB lifted as ret")
     print(f"{args.n - fails} of {args.n} agree with Unicorn")
+    tally.print()
     sys.exit(1 if fails else 0)
 
 

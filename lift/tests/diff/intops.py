@@ -35,6 +35,7 @@ from common import options_of, BUF, BUF_SIZE, UC_INVALID, Emu, add_host_args, bu
     mnemonic, rand_fpcr, rand_v, rand_x, run_harness, work_dir
 from cradlelift.lifter import Lifter, Unsupported, bits
 from cradlelift.options import Options
+import backend as be
 
 print = functools.partial(print, flush=True)
 BUF_MID = BUF + 0x10000
@@ -256,6 +257,9 @@ def main():
     ap.add_argument('--no-validity', action='store_true', help='sample 4 x --encodings candidates instead of all')
     ap.add_argument('--show', type=int, default=40)
     add_host_args(ap)
+    be.add_backend_arg(ap)
+    ap.add_argument('--native', action='store_true', help='also run the cases on this AArch64 Mac\'s own CPU and '
+                    'report where Unicorn and the CPU disagree (native.py)')
     args = ap.parse_args()
     r = random.Random(args.seed)
     t0 = time.time()
@@ -310,6 +314,7 @@ def main():
     tests = [(w, CODE + 4 * i, to_test_body(lifter.lift(w, CODE + 4 * i), CODE + 4 * i), 'sweep')
              for i, w in enumerate(pick)]
     words = list(pick)
+    fn = {}   # --backend c-fn / ir: {test: (words in its function, code before the call, options group)}
 
     # RET with a register other than X30, which the sweep meets only by chance.
     for rn in r.sample([n for n in range(31) if n != 30], 3):
@@ -324,6 +329,7 @@ def main():
             pc = CODE + 4 * len(words)
             words.append(w)
             tests.append((w, pc, to_test_body(release.lift(w, pc), pc), 'stlr release'))
+            fn[len(tests) - 1] = (1, '', 1)
     # System registers: MRS alone, and MSR then MRS of the same register.
     sysfix = {}
     for name, mrs, msr, ureg in SYSREGS:
@@ -334,6 +340,7 @@ def main():
                 if ureg else ''
             tests.append((mrs | rt, pc, pre + to_test_body(lifter.lift(mrs | rt, pc), pc), 'mrs ' + name))
             sysfix[len(tests) - 1] = (name, rt, ureg)
+            fn[len(tests) - 1] = (1, pre, 0)
         if msr is not None:
             rs, rt = r.sample(range(31), 2)
             pc = CODE + 4 * len(words)
@@ -341,11 +348,25 @@ def main():
             body = ' '.join(to_test_body(lifter.lift(w, pc + 4 * j), pc + 4 * j) for j, w in enumerate((msr | rs, mrs | rt)))
             tests.append((msr | rs, pc, body, 'msr ' + name))
             sysfix[len(tests) - 1] = (name, rt, ureg)
+            fn[len(tests) - 1] = (2, '', 0)
             words.append(0)
     code_bytes = struct.pack(f'<{len(words)}I', *words) + bytes(0x1000 + 64)
     work = work_dir('intops', args)
     t1 = time.time()
-    exe = build_harness(work, [t[2] for t in tests], args.jobs, cflags_of(args))
+    if args.backend == 'c':
+        exe = build_harness(work, [t[2] for t in tests], args.jobs, cflags_of(args))
+        built = ['c'] * len(tests)
+    else:
+        # each test a function of its own: [pc, pc + 4n), options group 0 (the run's) or 1 (stlr = 'release')
+        ftests = [(pc, pc + 4 * fn.get(k, (1,))[0], fn.get(k, (1, '', 0))[1], fn.get(k, (1, '', 0))[2])
+                  for k, (w, pc, _, _) in enumerate(tests)]
+        exe, cov = be.build_functions(work, CODE, words + [0] * 16, ftests,
+                                      {0: opt, 1: dataclasses.replace(opt, stlr='release')}, args.backend,
+                                      args.jobs, cflags_of(args))
+        built = [cov[k] for k in range(len(tests))]
+        print('IR coverage: ' + (f'{built.count("ir")} of {len(built)} tests in IR; left to C: ' +
+                                 str(dict(Counter(b[3:] for b in built if b != 'ir').most_common(8)))
+                                 if args.backend == 'ir' else 'none (C backend)'))
     print(f'compiled {len(tests)} tests ({time.time() - t1:.0f}s)')
 
     mu = emu.mu
@@ -403,20 +424,52 @@ def main():
     for name, m in dropped.items():
         print(f'  MSR {name}: bits {m:#x} Unicorn keeps and the lifter drops (not modelled)')
     t3 = time.time()
-    recs, err = run_harness(exe, work, buf0, cases, [(CODE, code_path)])
+    recs, err = run_harness(exe, work, buf0, cases, [(CODE, code_path)], pcmode=args.backend != 'c')
+    if args.ubsan:
+        from common import ubsan_reports
+        be.print_ubsan('intops', ubsan_reports(exe, work, buf0, cases, [(CODE, code_path)], pcmode=args.backend != 'c'),
+                       lambda k: f'{tests[k][0]:08x} {dis(tests[k][0], tests[k][1])} [{tests[k][3]}]')
     print(f'harness: {len(recs)} of {len(cases)} cases ({time.time() - t3:.0f}s)')
     if err:
         k = cases[len(recs)][0] if len(recs) < len(cases) else None
         print(f'harness failed: {err}' + (f', stopped at {tests[k][0]:08x} {dis(tests[k][0])}' if k is not None else ''))
 
+    if args.native:   # the second reference (native.py): Unicorn against this machine's own CPU
+        import native
+        if not native.available():
+            print('native: not an AArch64 Mac, skipped')
+        else:
+            meta = []
+            for k, (w, pc, _, what) in enumerate(tests):
+                meta.append((pc, fn.get(k, (1,))[0]) + native.literal_data(w, pc))
+
+            def eligible(k):
+                w, pc, _, what = tests[k]
+                d0, dn = meta[k][2], meta[k][3]
+                return (what in ('sweep', 'stlr release') and kind_of(w) not in ('sys', 'skip', 'excl') and
+                        not pac(w) and not (dn and d0 < pc + 8 and d0 + dn > pc + 4))   # (data over the stop)
+
+            def check(case):
+                w = tests[case[0]][0]
+                return (w >> 26) & 7 == 0b101 and not is_sysreg(w), case[6]
+            native.cross_check('intops', cases, expect, recs, eligible,
+                               lambda k: tests[k][3] if tests[k][3] != 'sweep' else kind_of(tests[k][0]),
+                               lambda k: f'{tests[k][0]:08x} {dis(tests[k][0], tests[k][1])}', check, work, buf0,
+                               CODE, code_bytes, meta)
     fails, pac_diff, nfail, known = {}, Counter(), 0, defaultdict(set)
     per_kind = Counter()
+    tally = be.Tally('intops', args.backend)
     for case, want, got in zip(cases, expect, recs):
         k = case[0]
         w, pc, _, what = tests[k]
-        per_kind[what if what != 'sweep' else kind_of(w)] += 1
+        cls = what if what != 'sweep' else kind_of(w)
+        cls = cls.split(' ')[0] if cls.startswith(('mrs ', 'msr ')) else cls
+        per_kind[cls] += 1
         branch = (w >> 26) & 7 == 0b101 and not is_sysreg(w) and (w & 0xFFC00000) != 0xD5000000
+        if args.backend != 'c':
+            got = be.fix_pc(got, lifter.lift(w, pc).kind == 'ret')
         d = diff_state(got, want, check_pc=branch, check_mem=case[6])
+        tally.add('pac' if pac(w) else cls, built[k], bool(d), intended=bool(d) and pac(w))
         if d:
             if pac(w):
                 pac_diff[mnemonic(w)] += 1
@@ -426,7 +479,7 @@ def main():
                 known[why].add(w)
                 continue
             nfail += 1
-            fails.setdefault(w, (what, pc, d[:4], case[2]))
+            fails.setdefault(w, (what, pc, d[:4], case[2], built[k]))
     print('cases by kind: ' + ', '.join(f'{k} {n}' for k, n in sorted(per_kind.items())))
     if pac_diff:
         print(f'  PAC as identity, differing from Unicorn (intended): {dict(pac_diff)}')
@@ -436,8 +489,9 @@ def main():
           f'({time.time() - t0:.0f}s total)')
     if fails:
         print('  failing by mnemonic:', dict(Counter(mnemonic(w) for w in fails).most_common(40)))
-    for w, (what, pc, d, x) in list(fails.items())[:args.show]:
-        print(f'  {w:08x} {dis(w, pc):40} [{what}] {"; ".join(d)}')
+    for w, (what, pc, d, x, b) in list(fails.items())[:args.show]:
+        print(f'  {w:08x} {dis(w, pc):40} [{what}{"" if b in ("c", "ir") else ", IR fallback"}] {"; ".join(d)}')
+    tally.print()
     return 1 if fails or err else 0
 
 

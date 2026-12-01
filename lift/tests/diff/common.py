@@ -28,7 +28,7 @@ UC_INVALID = (uc.UC_ERR_INSN_INVALID, uc.UC_ERR_EXCEPTION)
 
 # Record layouts of struct In / struct Out in harness.c.
 IN_FMT = '<QQ32QQQ'
-IN_TAIL = '<QQQQ'   # memchk, stubs, fpsr, padding
+IN_TAIL = '<QQQQ'   # memchk, stubs, fpsr, pcmode (backend.py: function-form tests)
 OUT_SIZE = 32 * 8 + 4 * 8 + 32 * 16 + 16
 FPSR_BITS = 0x0800009F   # QC, IDC, IXC, UFC, OFC, DZC, IOC: what options.fpsr keeps
 
@@ -193,6 +193,24 @@ class Emu:
         return list(o[:31]), o[31], o[32] & 0xF0000000, o[33], list(o[34:])
 
 
+class Jobs:
+    """Compile commands run at most n at a time (the Mac shares 16 GiB with the desktop: never all cores)."""
+
+    def __init__(self, n):
+        self.n, self.cmds = max(1, n), []
+
+    def append(self, cmd, env=None):
+        self.cmds.append((cmd, env))
+
+    def failed(self):
+        """Run the queued commands; True when any failed."""
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(self.n) as ex:
+            rcs = list(ex.map(lambda c: subprocess.run(c[0], env=c[1]).returncode, self.cmds))
+        self.cmds = []
+        return any(rcs)
+
+
 def compiler():
     cc = os.environ.get('CC')
     if cc:
@@ -224,6 +242,9 @@ def add_host_args(ap):
     ap.add_argument('--define', action='append', default=[],
                     help='a guest-model macro for rt/cpu.h, e.g. RT_EXCL_CAS or RT_ARM_FPCR_FZ (repeatable)')
     ap.add_argument('--cflags', default='', help='more compiler flags')
+    ap.add_argument('--ubsan', action='store_true',
+                    help='build the lifted C and the harness with -fsanitize=undefined and list every report by the '
+                         'instruction that reached it (C backends only)')
     ap.add_argument('--option', action='append', default=[], metavar='NAME=VALUE',
                     help='a lifter option (cradlelift/options.py) for the lifted tests, value as TOML '
                          '(e.g. mem_base=0x100000000000, fpsr=true; repeatable)')
@@ -247,6 +268,9 @@ def cflags_of(args):
     # options.dirty_marks: the harness checks every changed page of its buffer is marked (platform.h, CradleKit include/)
     mb += ['-DRT_DIRTY_MARKS', '-I', str(ROOT.parent / 'include')] if opt.dirty_marks else []
     mb += ['-DRT_FPSR'] if opt.fpsr else []   # options.fpsr (the chunks define it in a game's build)
+    if getattr(args, 'ubsan', False) and getattr(args, 'backend', 'c') == 'ir':
+        raise SystemExit('--ubsan checks C: use it with --backend c or c-fn')
+    mb += ['-fsanitize=undefined'] if getattr(args, 'ubsan', False) else []
     return ' '.join(host_flags(args.host) + [f'-D{d}' for d in args.define] + mb +
                     ([args.cflags] if args.cflags else []))
 
@@ -254,8 +278,10 @@ def cflags_of(args):
 def work_dir(name, args):
     """build/test/<name>[-<host>][-<defines>][-<options>]: one folder per configuration, so parallel runs do not
     collide."""
+    be = getattr(args, 'backend', 'c')
     tag = '-'.join([name] + ([args.host] if args.host != 'native' else []) + [d.lower() for d in args.define] +
-                   [o.split('=')[0].lower() for o in getattr(args, 'option', [])])
+                   [o.split('=')[0].lower() for o in getattr(args, 'option', [])] + ([be] if be != 'c' else []) +
+                   (['ubsan'] if getattr(args, 'ubsan', False) else []))
     w = ROOT / 'build' / 'test' / tag
     w.mkdir(parents=True, exist_ok=True)
     return w
@@ -285,36 +311,38 @@ def build_harness(work, bodies, jobs, cflags):
         f.write(f'int ntests = {len(bodies)};\n')
     srcs += [work / 'table.c', ROOT / 'tests' / 'diff' / 'harness.c']
     jobs = max(1, jobs)
-    objs, procs = [], []
+    objs, procs = [], Jobs(jobs)
     for s in srcs:
         o = work / (s.stem + '.o')
         objs.append(o)
-        procs.append(subprocess.Popen([cc] + flags + ['-c', str(s), '-o', str(o)], env=env))
-    if any(p.wait() for p in procs):
+        procs.append([cc] + flags + ['-c', str(s), '-o', str(o)], env)
+    if procs.failed():
         raise SystemExit('compile failed')
     exe = work / ('harness.exe' if os.name == 'nt' else 'harness')
     tgt = cflags.split()
     tgt = tgt[tgt.index('-target'):tgt.index('-target') + 2] if '-target' in tgt else []
-    subprocess.check_call([cc] + tgt + ([] if sys.platform == 'darwin' else ['-fuse-ld=lld']) + ['-o', str(exe)]
+    subprocess.check_call([cc] + tgt + ([] if sys.platform == 'darwin' else ['-fuse-ld=lld']) +
+                          [f for f in cflags.split() if f.startswith('-fsanitize')] + ['-o', str(exe)]
                           + [str(o) for o in objs], env=env)
     return exe
 
 
-def write_cases(path, cases, stubs=False):
-    """cases: (k, fpcr, x[31], sp, nzcv, v[32], memchk[, fpsr]). stubs: calls go to harness.c's call stub (rt_stub)."""
+def write_cases(path, cases, stubs=False, pcmode=False):
+    """cases: (k, fpcr, x[31], sp, nzcv, v[32], memchk[, fpsr]). stubs: calls go to harness.c's call stub (rt_stub).
+    pcmode: function-form tests (backend.py), the PC is where the function left to."""
     with open(path, 'wb') as f:
         for k, fpcr, x, sp, nzcv, v, memchk, *rest in cases:
             f.write(struct.pack(IN_FMT, k, fpcr, *(list(x[:31]) + [0]), sp, nzcv))
             for q in v:
                 f.write(q.to_bytes(16, 'little'))
-            f.write(struct.pack(IN_TAIL, int(memchk), int(stubs), rest[0] if rest else 0, 0))
+            f.write(struct.pack(IN_TAIL, int(memchk), int(stubs), rest[0] if rest else 0, int(pcmode)))
 
 
-def run_harness(exe, work, buf0, cases, images, stubs=False):
+def run_harness(exe, work, buf0, cases, images, stubs=False, pcmode=False):
     """Run the lifted tests. Returns (records, stderr tail or None). images: (base, path) pairs."""
     with open(work / 'buf.bin', 'wb') as f:
         f.write(buf0)
-    write_cases(work / 'cases.bin', cases, stubs)
+    write_cases(work / 'cases.bin', cases, stubs, pcmode)
     out = work / 'out.bin'
     args = [str(exe), str(work / 'buf.bin'), str(work / 'cases.bin'), str(out)]
     for base, path in images:
@@ -350,3 +378,38 @@ def diff_state(got, want, check_pc, check_mem, check_nzcv=True):
     if len(want) > 6 and want[6] is not None and (got[6] ^ want[6]) & FPSR_BITS:
         d.append(f'fpsr: got {got[6] & FPSR_BITS:x} want {want[6] & FPSR_BITS:x}')
     return d
+
+
+def ubsan_reports(exe, work, buf0, cases, images, stubs=False, pcmode=False, rounds=6):
+    """--ubsan: UndefinedBehaviorSanitizer's reports of the lifted code, as [(site, message, test index)].
+
+    UBSan reports a source location once per process, so the harness runs again without the cases of the tests that
+    reached a reported site (up to rounds times): a site then shows up to `rounds` of the tests that reach it. harness.c
+    writes each case's test index before it runs (CRADLE_CASE_MARK), so a report names its test."""
+    import re
+    env = dict(os.environ, CRADLE_CASE_MARK='1', UBSAN_OPTIONS='print_stacktrace=0:halt_on_error=0:color=never')
+    out, todo = [], list(cases)
+    args0 = [str(exe), str(work / 'buf.bin'), str(work / 'ubsan_cases.bin'), str(work / 'ubsan_out.bin')]
+    for base, path in images:
+        args0 += [str(path), f'{base:x}']
+    (work / 'buf.bin').write_bytes(buf0)
+    pat = re.compile(r'^(.*?:\d+:\d+): runtime error: (.*)$')
+    for _ in range(rounds):
+        if not todo:
+            break
+        write_cases(work / 'ubsan_cases.bin', todo, stubs, pcmode)
+        p = subprocess.run(args0, capture_output=True, env=env)
+        k, hit = None, set()
+        for line in p.stderr.decode(errors='replace').splitlines():
+            if line.startswith('@case '):
+                k = int(line[6:])
+                continue
+            m = pat.match(line)
+            if m:
+                site = m.group(1).replace(str(ROOT) + '/', '').replace(str(work) + '/', '')
+                out.append((site, m.group(2), k))
+                hit.add(k)
+        if not hit:
+            break
+        todo = [c for c in todo if c[0] not in hit]
+    return out

@@ -4,12 +4,19 @@
 run. Exit 0 when every gating run passed.
 
 Usage: python3 tests/run.py [--quick] [--jobs N] [--only NAME ...] [--abi c|pinned]
+       python3 tests/run.py --accuracy [--quick] [--jobs N] [--only NAME ...]
 
 On an Apple silicon Mac the x86-64 runs execute under Rosetta 2. Runs marked "info" are not gates: they show a
 configuration whose findings are documented in README.md ("Tests") rather than fixed. --abi pinned runs every test that
 takes lifter options with options.abi = 'pinned' (the instruction-level tests lift one instruction into a function of
 their own, so only the convention around it changes). The dispatch test and, when CRADLELIFT_TEST_EXEFS names a game's
 ExeFS, the whole-function test (tests/diff/func.py, the one test that needs a game) run under both conventions anyway.
+
+--accuracy runs the differential tests with each backend (tests/diff/backend.py: c-fn, the C backend's generated
+functions, and ir, the same functions through the LLVM IR backend with C for what it leaves) and prints them side by
+side per test class: cases, mismatches against Unicorn, the cases the IR backend built itself (IR coverage). On an Apple
+silicon Mac it also runs the cases natively (native.py) and lists where Unicorn and the CPU disagree, and builds the C
+with UndefinedBehaviorSanitizer (--ubsan) and lists each report by the instruction that reached it.
 """
 import argparse
 import os
@@ -98,6 +105,113 @@ def runs(quick, jobs, abi='c'):
     return out
 
 
+def accuracy_runs(quick, jobs):
+    """(name, command, config) of the --accuracy runs; each command gets --backend appended."""
+    enc = ['--encodings', '3000', '--cases', '4'] if quick else []
+    j = ['--jobs', str(jobs)]
+    x86 = platform.machine().lower() in ('amd64', 'x86_64') or (sys.platform == 'darwin' and _rosetta())
+    arm = platform.machine().lower() in ('arm64', 'aarch64')
+    out = [
+        ('intops', [PY, 'tests/diff/intops.py'] + enc + j),
+        ('intops fpsr', [PY, 'tests/diff/intops.py', '--option', 'fpsr=true', '--no-validity'] + enc + j),
+        ('atomic', [PY, 'tests/diff/atomic.py'] + j),
+        ('lift_new', [PY, 'tests/diff/lift_new.py', '--n', '2000' if quick else '5000']),
+        ('simd', [PY, 'tests/diff/simd.py'] + enc + j),
+        ('simd fpsr', [PY, 'tests/diff/simd.py', '--option', 'fpsr=true'] + enc + j),
+        ('simd fp16 (max)', [PY, 'tests/diff/simd.py', '--model', 'max', '--filter', '0EF8F800/9FFFFC00',
+                             '--cases', '50'] + j),
+        ('simd dot (max)', [PY, 'tests/diff/simd.py', '--model', 'max', '--filter', '0E809400/9FE0FC00',
+                            '--cases', '50'] + j),
+        ('fastfp', [PY, 'tests/diff/fastfp.py'] + (['--runs', '100'] if quick else []) + j),
+        # the FP and vector spaces alone (the default sample is mostly loads and stores)
+        ('simd fp only', [PY, 'tests/diff/simd.py', '--filter', '1E000000/5E000000'] + enc + j),
+        ('simd vector only', [PY, 'tests/diff/simd.py', '--filter', '0E000000/9E000000'] + enc + j),
+    ]
+    if x86 and arm:
+        h = ['--host', 'x86_64']
+        out += [('simd x86-64 fp only', [PY, 'tests/diff/simd.py', '--filter', '1E000000/5E000000'] + enc + h + j),
+                ('simd x86-64 vector only', [PY, 'tests/diff/simd.py', '--filter', '0E000000/9E000000'] + enc + h
+                 + j),
+                ('intops x86-64', [PY, 'tests/diff/intops.py', '--no-validity'] + enc + h + j),
+                ('atomic x86-64', [PY, 'tests/diff/atomic.py'] + h + j),
+                ('simd x86-64', [PY, 'tests/diff/simd.py', '--no-validity'] + enc + h + j),
+                ('simd x86-64 fpsr', [PY, 'tests/diff/simd.py', '--no-validity', '--option', 'fpsr=true'] + enc + h
+                 + j),
+                ('fastfp x86-64', [PY, 'tests/diff/fastfp.py'] + (['--runs', '100'] if quick else []) + h + j)]
+    exefs = os.environ.get('CRADLELIFT_TEST_EXEFS')
+    if exefs:
+        fn = [PY, 'tests/diff/func.py', '--exefs', exefs] + (['--functions', '100', '--cases', '4'] if quick else []) + j
+        out += [('func', fn)] + ([('func x86-64', fn + ['--host', 'x86_64'])] if x86 and arm else [])
+    return out
+
+
+def accuracy(args, env):
+    """--accuracy: every run of accuracy_runs with --backend c-fn and ir, then the table; the c-fn run also takes
+    --native on an AArch64 Mac; a third run per test (c-fn, native host) builds with --ubsan."""
+    import json
+    arm_mac = sys.platform == 'darwin' and platform.machine().lower() == 'arm64'
+    rows, natives, ubsans, failed = {}, [], [], []
+    native_ok = ('intops', 'intops fpsr', 'atomic', 'simd', 'simd fpsr', 'simd fp16 (max)', 'simd dot (max)',
+                 'simd fp only', 'simd vector only')
+    for name, cmd in accuracy_runs(args.quick, args.jobs):
+        if args.only and not any(name.startswith(o) for o in args.only):
+            continue
+        variants = [('c-fn', ['--native'] if arm_mac and name in native_ok else []), ('ir', [])]
+        if 'x86-64' not in name and 'lift_new' not in name:
+            variants.append(('ubsan', []))
+        for be, extra in variants:
+            full = cmd + (['--backend', 'c-fn', '--ubsan'] if be == 'ubsan' else ['--backend', be]) + extra
+            t0 = time.time()
+            log = args.logs / ('accuracy_' + f'{name}_{be}'.replace(' ', '_').replace('(', '').replace(')', '') + '.log')
+            with open(log, 'w') as f:
+                rc = subprocess.run(full, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT, env=env).returncode
+            text = log.read_text()
+            got = False
+            for line in text.splitlines():
+                if line.startswith('ACCURACY ') and be != 'ubsan':
+                    rows.setdefault(name, {})[be] = json.loads(line[9:])['classes']
+                    got = True
+                elif line.startswith('NATIVE '):
+                    natives.append((name, json.loads(line[7:])))
+                elif line.startswith('UBSAN '):
+                    ubsans.append((name, json.loads(line[6:])))
+                    got = True
+            if not got:
+                failed.append(f'{name} {be}')
+            print(f'{"done" if got else "FAIL"}  {name:18} {be:5} {time.time() - t0:5.0f}s  rc {rc}  ({log.name})',
+                  flush=True)
+    print('\nAccuracy against Unicorn, per class: cases; mismatching cases (C backend, IR backend); the cases the IR '
+          'backend built (the rest is its C fallback)')
+    print(f'{"run":18} {"class":16} {"cases":>8} {"C mism":>7} {"IR mism":>8} {"IR mism in IR":>13} {"IR coverage":>12} '
+          f'{"intended":>8}')
+    for name, by in rows.items():
+        c, i = by.get('c-fn', {}), by.get('ir', {})
+        for cls in sorted(set(c) | set(i)):
+            rc_, ri = c.get(cls, {}), i.get(cls, {})
+            cases = ri.get('cases', rc_.get('cases', 0))
+            cov = f'{100 * ri["ir_cases"] / ri["cases"]:.1f}%' if ri.get('cases') else '-'
+            print(f'{name:18} {cls:16} {cases:8} {rc_.get("mismatches", "-"):>7} {ri.get("mismatches", "-"):>8} '
+                  f'{ri.get("ir_mismatches", "-"):>13} {cov:>12} {max(rc_.get("intended", 0), ri.get("intended", 0)):>8}')
+    if natives:
+        print('\nUnicorn against this CPU (native.py; not lifter results): disagreements per class')
+        for name, n in natives:
+            for cls, r in sorted(n['classes'].items()):
+                print(f'{name:18} {cls:16} {r["cases"]:8} cases  {r["disagree"]:6} disagree  (lifted code matched '
+                      f'native {r["lifted_matches_native"]}, Unicorn {r["lifted_matches_unicorn"]}); '
+                      f'{r.get("unpredictable_differ", 0)} CONSTRAINED UNPREDICTABLE differ, {r["stopped"]} stopped')
+                for k, e in n['examples'].get(cls, [])[:4]:
+                    print(f'{"":36}{k}: {e}'[:220])
+    if ubsans:
+        print('\nUndefinedBehaviorSanitizer (C backend, generated functions): reports by site')
+        for name, u in ubsans:
+            if not u['sites']:
+                print(f'{name:18} none')
+            for site in u['sites']:
+                print(f'{name:18} {site["site"]}: {site["message"]}\n{"":20}from {" | ".join(site["from"][:4])}')
+    print(f'\n{len(failed)} runs without a result' + (f': {", ".join(failed)}' if failed else '') + f' (logs in {args.logs})')
+    return 1 if failed else 0
+
+
 def _rosetta():
     try:
         return subprocess.run(['arch', '-x86_64', '/usr/bin/true'], capture_output=True).returncode == 0
@@ -112,9 +226,13 @@ def main():
     ap.add_argument('--only', nargs='*', help='run names to run (prefix match)')
     ap.add_argument('--logs', type=Path, default=ROOT / 'build' / 'test' / 'logs')
     ap.add_argument('--abi', default='c', choices=('c', 'pinned'), help="options.abi for the tests that take options")
+    ap.add_argument('--accuracy', action='store_true',
+                    help='the C and IR backends side by side, the native cross-check of Unicorn and UBSan (above)')
     args = ap.parse_args()
     args.logs.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+    if args.accuracy:
+        return accuracy(args, env)
     failed = []
     for name, cmd, gate in runs(args.quick, args.jobs, args.abi):
         if args.only and not any(name.startswith(o) for o in args.only):

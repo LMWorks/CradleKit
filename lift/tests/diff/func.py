@@ -50,6 +50,7 @@ from common import (BUF, BUF_SIZE, MSYS_BIN, ROOT, Emu, add_host_args, compiler,
 from cradlelift import gen, patches
 from cradlelift.layout import layout
 from cradlelift.module import Module
+import backend as be
 
 SENTINEL = 0x7210000000  # LR on entry; never executed
 PTR_LO, PTR_HI = BUF + 0x8000, BUF + 0x28000
@@ -194,8 +195,10 @@ def check_function(emitter, entry, end):
     return tags
 
 
-def build(work, emitted, jobs, cflags, opt):
-    """Compile the emitted functions with harness.c into work/func[.exe]; tests[k] is emitted[k]."""
+def build(work, emitted, jobs, cflags, opt, backend='c'):
+    """Compile the emitted functions with harness.c into work/func[.exe]; tests[k] is emitted[k]. backend 'ir': the
+    functions through the IR backend, C for what it leaves (backend.py). Returns (exe, {entry: 'c' | 'ir' |
+    'c: <reason>'})."""
     cc = compiler()
     env = dict(os.environ)
     if os.name == 'nt' and MSYS_BIN.exists():
@@ -208,13 +211,36 @@ def build(work, emitted, jobs, cflags, opt):
     groups = {}
     for name, entry, end, emitter in emitted:
         groups.setdefault(name, []).append((entry, end))
-    srcs, n = [], max(1, jobs)
+    srcs, n, lls, cov = [], max(1, jobs), [], {}
+    for p in work.glob('*.ll'):
+        p.unlink()
     for name, fns in groups.items():
         emitter = next(e for m, _, _, e in emitted if m == name)
         per = (len(fns) + n - 1) // n
         for j in range(0, len(fns), per):
+            part = fns[j:j + per]
+            for e, _ in part:
+                cov[e] = 'c'
+            if backend == 'ir':
+                from cradlelift.ir import IRModule
+                irm = IRModule(emitter)
+                text, fallback = irm.chunk(name, j // per, part)
+                ll = work / f'{name}_{j // per:03d}.ll'
+                ll.write_text(text)
+                lls.append(ll)
+                for e, end in part:
+                    cov[e] = 'ir'
+                for e, end in fallback:
+                    try:
+                        irm.function(e, end)
+                        cov[e] = 'c: ?'
+                    except Exception as ex:
+                        cov[e] = f'c: {ex}'
+                part = fallback
+                if not part:
+                    continue
             path = work / f'{name}_{j // per:03d}.c'
-            path.write_text(gen.chunk_text(name, j // per, emitter, fns[j:j + per]))
+            path.write_text(gen.chunk_text(name, j // per, emitter, part))
             srcs.append(path)
     table = work / 'table.c'
     called = set()
@@ -231,19 +257,18 @@ def build(work, emitted, jobs, cflags, opt):
                      f'int ntests = {len(emitted)};\n' + 'void rt_stub_call(Cpu *c, uint64_t target);\n' +
                      ''.join(stub.format(gen.fname(t), hex(t)) for t in sorted(called)))
     srcs += [table, ROOT / 'tests' / 'diff' / 'harness.c']
-    objs, procs = [], []
+    objs, procs = [], be.Jobs(jobs)
     for s in srcs:
         o = work / (s.stem + '.o')
         objs.append(o)
-        procs.append(subprocess.Popen([cc] + flags + ['-c', str(s), '-o', str(o)], env=env))
-    if any(p.wait() for p in procs):
+        procs.append([cc] + flags + ['-c', str(s), '-o', str(o)], env)
+    if lls:
+        objs += be.compile_ir(work, lls, cflags, procs)
+    if procs.failed():
         raise SystemExit('compile failed')
     exe = work / ('func.exe' if os.name == 'nt' else 'func')
-    tgt = cflags.split()
-    tgt = tgt[tgt.index('-target'):tgt.index('-target') + 2] if '-target' in tgt else []
-    subprocess.check_call([cc] + tgt + ([] if sys.platform == 'darwin' else ['-fuse-ld=lld']) + ['-o', str(exe)]
-                          + [str(o) for o in objs], env=env)
-    return exe
+    subprocess.check_call([cc] + be.link_flags(cflags) + ['-o', str(exe)] + [str(o) for o in objs], env=env)
+    return exe, cov
 
 
 def make_buffer(r):
@@ -388,21 +413,26 @@ def main():
     ap.add_argument('--cases', type=int, default=12, help='random states tried per function')
     ap.add_argument('--steps', type=int, default=200000, help='Unicorn instruction cap per case')
     ap.add_argument('--seed', type=int, default=1)
-    ap.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
+    ap.add_argument('--jobs', type=int, default=min(4, os.cpu_count() or 4))
     ap.add_argument('--show', type=int, default=20)
     ap.add_argument('--patches', type=Path, help='patch table whose spin waits are emitted with their gates')
     add_host_args(ap)
+    be.add_backend_arg(ap)
     args = ap.parse_args()
     if not args.exefs:
         raise SystemExit('func.py needs a game ExeFS: --exefs DIR or CRADLELIFT_TEST_EXEFS')
     opt = options_of(args)
-    cflags = ' '.join(host_flags(args.host) + [f'-D{d}' for d in args.define] + ([args.cflags] if args.cflags else []))
+    if args.backend == 'ir' and opt.abi == 'pinned':
+        raise SystemExit("--backend ir: the IR backend writes the C convention only (options.abi = 'pinned' refused)")
+    cflags = ' '.join(host_flags(args.host) + [f'-D{d}' for d in args.define] + ([args.cflags] if args.cflags else []) +
+                      (['-fsanitize=undefined'] if getattr(args, 'ubsan', False) else []))
     r = random.Random(args.seed)
     t0 = time.time()
     want = args.modules.split(',')
 
     tag = '-'.join(['func'] + ([args.host] if args.host != 'native' else []) + [d.lower() for d in args.define] +
-                   [o.replace('=', '_').replace("'", '').replace('"', '') for o in args.option])
+                   [o.replace('=', '_').replace("'", '').replace('"', '') for o in args.option] +
+                   ([args.backend] if args.backend != 'c' else []))
     work = ROOT / 'build' / 'test' / tag
     work.mkdir(parents=True, exist_ok=True)
     images, emitted, tags = [], [], []
@@ -423,7 +453,11 @@ def main():
     print(f'picked {len(emitted)} functions ({time.time() - t0:.0f}s)', flush=True)
 
     t1 = time.time()
-    exe = build(work, emitted, args.jobs, cflags, opt)
+    exe, cov = build(work, emitted, args.jobs, cflags, opt, args.backend)
+    if args.backend == 'ir':
+        built_all = list(cov.values())
+        print(f'IR coverage: {built_all.count("ir")} of {len(built_all)} functions in IR; left to C: '
+              f'{dict(Counter(b[3:] for b in built_all if b != "ir").most_common(8))}', flush=True)
     print(f'compiled ({time.time() - t1:.0f}s)', flush=True)
 
     buf0 = make_buffer(r)
@@ -449,6 +483,11 @@ def main():
 
     t3 = time.time()
     recs, err = run_harness(exe, work, buf0, cases, [(base, img) for base, img, _ in images], stubs=True)
+    if args.ubsan:
+        from common import ubsan_reports
+        be.print_ubsan('func', ubsan_reports(exe, work, buf0, cases, [(base, img) for base, img, _ in images],
+                                             stubs=True),
+                       lambda k: f'{emitted[k][0]} {gen.fname(emitted[k][1])} {sorted(tags[k])}')
     print(f'harness: {len(recs)} of {len(cases)} cases ({time.time() - t3:.0f}s)')
     if err:
         k = cases[len(recs)][0] if len(recs) < len(cases) else None
@@ -456,10 +495,13 @@ def main():
         print(f'harness failed: {err}{where}')
 
     fails, nfail = {}, 0
+    tally = be.Tally('func', args.backend)
     for case, want_state, got in zip(cases, expect, recs):
         # Generated functions keep NZCV in a local (cradlelift/flags.py) and leave c->nzcv as it was: flags only count
         # where the function reads them, which the registers and memory show.
         d = diff_state(got, want_state, check_pc=False, check_mem=True, check_nzcv=False)
+        tally.add('functions (' + ('simd' if 'simd' in tags[case[0]] else 'integer') + ')',
+                  'ir' if cov[emitted[case[0]][1]] == 'ir' else 'c', bool(d))
         if d:
             nfail += 1
             fails.setdefault(case[0], d[:4])
@@ -473,7 +515,9 @@ def main():
     print(f'  tested by tag: {dict(by_tag)}; failing by tag: {dict(fail_tag)}')
     for k, d in list(fails.items())[:args.show]:
         name, entry, end, _ = emitted[k]
-        print(f'  {name:8} {gen.fname(entry)} ({(end - entry) // 4} insns, {sorted(tags[k])}): {"; ".join(d)}')
+        print(f'  {name:8} {gen.fname(entry)} ({(end - entry) // 4} insns, {sorted(tags[k])}, '
+              f'{cov[entry]}): {"; ".join(d)}')
+    tally.print()
     return 1 if fails or err else 0
 
 

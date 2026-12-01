@@ -28,6 +28,7 @@ from unicorn import arm64_const as A
 from common import options_of, BUF, BUF_SIZE, UC_INVALID, Emu, add_host_args, build_harness, cflags_of, diff_state, dis, \
     mnemonic, rand_fpcr, rand_v, rand_x, run_harness, work_dir
 from cradlelift.lifter import Lifter, Unsupported
+import backend as be
 
 print = functools.partial(print, flush=True)
 BASE_AREA = BUF + 0x8000
@@ -102,6 +103,24 @@ def validity(lifter, ws, emu):
     return res
 
 
+def ldp_same(w):
+    """A SIMD load pair with Rt == Rt2: CONSTRAINED UNPREDICTABLE (an Apple core makes it UNDEFINED)."""
+    return (w & 0x3A400000) == 0x28400000 and (w & 31) == (w >> 10) & 31
+
+
+def class_of(w):
+    """The class a case is reported under (tests/run.py --accuracy)."""
+    if (w & 0x7FE0E000) == 0x1AC04000:
+        return 'crc32'
+    if is_ldst(w):
+        return 'simd ldst'
+    if (w & 0x5E000000) == 0x1E000000:
+        return 'fp scalar'
+    if (w & 0xDE000000) == 0x5E000000:
+        return 'simd scalar'
+    return 'simd vector'
+
+
 def make_case(r, w):
     fpcr = rand_fpcr(r)
     v = [rand_v(r) for _ in range(32)]
@@ -132,6 +151,9 @@ def main():
     ap.add_argument('--model', choices=('a57', 'max'), default='a57',
                     help='Unicorn CPU: the Switch\'s Cortex-A57, or "max" (ARMv8.x with FP16, for the FP16 forms)')
     add_host_args(ap)
+    be.add_backend_arg(ap)
+    ap.add_argument('--native', action='store_true', help='also run the cases on this AArch64 Mac\'s own CPU and '
+                    'report where Unicorn and the CPU disagree (native.py)')
     args = ap.parse_args()
     r = random.Random(args.seed)
     t0 = time.time()
@@ -183,7 +205,17 @@ def main():
     work = work_dir('simd', args)
     work.mkdir(parents=True, exist_ok=True)
     t1 = time.time()
-    exe = build_harness(work, bodies, args.jobs, cflags_of(args))
+    if args.backend == 'c':
+        exe = build_harness(work, bodies, args.jobs, cflags_of(args))
+        built = ['c'] * len(pick)
+    else:   # each encoding a function of its own (backend.py)
+        exe, cov = be.build_functions(work, CODE, pick + [0] * 16, [(CODE + 4 * i, CODE + 4 * i + 4, '', 0)
+                                                                     for i in range(len(pick))],
+                                      {0: opt}, args.backend, args.jobs, cflags_of(args))
+        built = [cov[k] for k in range(len(pick))]
+        if args.backend == 'ir':
+            print(f'IR coverage: {built.count("ir")} of {len(built)} encodings in IR; left to C: '
+                  f'{dict(Counter(b[3:] for b in built if b != "ir").most_common(8))}')
     print(f'compiled {len(bodies)} tests ({time.time() - t1:.0f}s)')
 
     mu = emu.mu
@@ -218,22 +250,40 @@ def main():
     print(f'unicorn: {len(cases)} cases ({time.time() - t2:.0f}s)')
 
     t3 = time.time()
-    recs, err = run_harness(exe, work, buf0, cases, [(CODE, code_path)])
+    recs, err = run_harness(exe, work, buf0, cases, [(CODE, code_path)], pcmode=args.backend != 'c')
+    if args.ubsan:
+        from common import ubsan_reports
+        be.print_ubsan('simd', ubsan_reports(exe, work, buf0, cases, [(CODE, code_path)], pcmode=args.backend != 'c'),
+                       lambda k: f'{pick[k]:08x} {dis(pick[k])} [{class_of(pick[k])}]')
     print(f'harness: {len(recs)} of {len(cases)} cases ({time.time() - t3:.0f}s)')
     if err:
         k = cases[len(recs)][0] if len(recs) < len(cases) else None
         print(f'harness failed: {err}' + (f', stopped at {pick[k]:08x} {dis(pick[k])}' if k is not None else ''))
 
+    if args.native:   # the second reference (native.py): Unicorn against this machine's own CPU
+        import native
+        if not native.available():
+            print('native: not an AArch64 Mac, skipped')
+        else:
+            meta = [(CODE + 4 * k, 1) + native.literal_data(w, CODE + 4 * k) for k, w in enumerate(pick)]
+            native.cross_check('simd' + (' max' if args.model == 'max' else ''), cases, expect, recs,
+                               lambda k: not (meta[k][3] and meta[k][2] < meta[k][0] + 8 and
+                                              meta[k][2] + meta[k][3] > meta[k][0] + 4),
+                               lambda k: class_of(pick[k]), lambda k: f'{pick[k]:08x} {dis(pick[k])}',
+                               lambda case: (False, case[6]), work, buf0, CODE, code_bytes, meta, fpsr=opt.fpsr,
+                               unpredictable=lambda k: ldp_same(pick[k]))
     fails, nfail = {}, 0
+    tally = be.Tally('simd' + (' max' if args.model == 'max' else ''), args.backend)
     for case, want, got in zip(cases, expect, recs):
         k, v, st = case[0], case[5], case[6]
         d = diff_state(got, want, check_pc=False, check_mem=st)
+        tally.add(class_of(pick[k]), built[k], bool(d))
         if d:
             nfail += 1
             w = pick[k]
             if w not in fails:
                 ins = [f'v{j}={v[j]:032x}' for j in sorted({(w >> 5) & 31, (w >> 16) & 31, w & 31})]
-                fails[w] = (case[1], d[:3], ins)
+                fails[w] = (case[1], d[:3], ins + ([] if built[k] in ('c', 'ir') else ['(IR fallback: C)']))
     print(f'{len(pick)} encodings, {len(cases)} cases: {nfail} failing cases, {len(fails)} failing encodings '
           f'({time.time() - t0:.0f}s total)')
     if fails:
@@ -241,6 +291,7 @@ def main():
     for w, (fpcr, d, ins) in list(fails.items())[:args.show]:
         print(f'  {w:08x} {dis(w):40} fpcr={fpcr:x} {"; ".join(d)}')
         print(f'      {" ".join(ins)}')
+    tally.print()
     return 1 if fails or err else 0
 
 

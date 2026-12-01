@@ -13,6 +13,7 @@ LSE. So this test enumerates every variant and runs short sequences, with the mo
 Needs no game files. Usage: atomic.py [--cases K] [--seed S] [--jobs J]
 """
 import argparse
+from collections import Counter
 import os
 import random
 import struct
@@ -26,6 +27,7 @@ from unicorn import arm64_const as A
 from common import options_of, BUF, BUF_SIZE, Emu, add_host_args, build_harness, cflags_of, diff_state, dis, rand_fpcr, rand_v, \
     rand_x, run_harness, work_dir
 from cradlelift.lifter import Lifter
+import backend as be
 
 BUF_MID = BUF + 0x10000
 CODE = 0x7220000000
@@ -162,6 +164,9 @@ def main():
     ap.add_argument('--seed', type=int, default=1)
     ap.add_argument('--jobs', type=int, default=min(4, os.cpu_count() or 4))
     add_host_args(ap)
+    be.add_backend_arg(ap)
+    ap.add_argument('--native', action='store_true', help='also run the cases on this AArch64 Mac\'s own CPU and '
+                    'report where Unicorn and the CPU disagree (native.py)')
     args = ap.parse_args()
     r = random.Random(args.seed)
     t0 = time.time()
@@ -179,7 +184,18 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
     code_path = work / 'code.bin'
     code_path.write_bytes(code_bytes)
-    exe = build_harness(work, bodies, args.jobs, cflags_of(args))
+    if args.backend == 'c':
+        exe = build_harness(work, bodies, args.jobs, cflags_of(args))
+        built = ['c'] * len(ts)
+    else:   # each test's words a function of its own (backend.py)
+        exe, cov = be.build_functions(work, CODE, code + [0] * 16,
+                                      [(CODE + SLOT * (i + 1), CODE + SLOT * (i + 1) + 4 * len(w), '', 0)
+                                       for i, (w, _, _) in enumerate(ts)],
+                                      {0: options_of(args)}, args.backend, args.jobs, cflags_of(args))
+        built = [cov[k] for k in range(len(ts))]
+        if args.backend == 'ir':
+            print(f'IR coverage: {built.count("ir")} of {len(built)} tests in IR; left to C: '
+                  f'{dict(Counter(b[3:] for b in built if b != "ir").most_common(8))}')
 
     emu = Emu([(CODE, code_bytes)], A.UC_CPU_ARM64_MAX)
     mu = emu.mu
@@ -204,13 +220,28 @@ def main():
             cases.append((k, fpcr, x, sp, nzcv, v, True))
             expect.append((ox, osp, onz, opc, ov, mh))
 
-    recs, err = run_harness(exe, work, buf0, cases, [(CODE, code_path)])
+    recs, err = run_harness(exe, work, buf0, cases, [(CODE, code_path)], pcmode=args.backend != 'c')
+    if args.ubsan:
+        from common import ubsan_reports
+        be.print_ubsan('atomic', ubsan_reports(exe, work, buf0, cases, [(CODE, code_path)], pcmode=args.backend != 'c'),
+                       lambda k: ' ; '.join(dis(w) for w in ts[k][0]) + f' [{ts[k][2]}]')
     if err:
         k = cases[len(recs)][0] if len(recs) < len(cases) else None
         print(f'harness failed: {err}' + (f', stopped at {" ; ".join(dis(w) for w in ts[k][0])}' if k is not None else ''))
+    if args.native:   # the second reference (native.py): Unicorn against this machine's own CPU
+        import native
+        if not native.available():
+            print('native: not an AArch64 Mac, skipped')
+        else:
+            meta = [(CODE + SLOT * (k + 1), len(w), 0, 0) for k, (w, _, _) in enumerate(ts)]
+            native.cross_check('atomic', cases, expect, recs, lambda k: True, lambda k: ts[k][2],
+                               lambda k: ' ; '.join(dis(w) for w in ts[k][0]), lambda case: (False, True), work, buf0,
+                               CODE, code_bytes, meta)
     fails, nfail = {}, 0
+    tally = be.Tally('atomic', args.backend)
     for case, want, got in zip(cases, expect, recs):
         d = diff_state(got, want, check_pc=False, check_mem=True)
+        tally.add(ts[case[0]][2], built[case[0]], bool(d))
         if d:
             nfail += 1
             fails.setdefault(case[0], d[:4])
@@ -218,6 +249,7 @@ def main():
           f'({time.time() - t0:.0f}s)')
     for k, d in fails.items():
         print(f'  {" ; ".join(dis(w) for w in ts[k][0]):70} {"; ".join(d)}')
+    tally.print()
     return 1 if fails or err else 0
 
 

@@ -246,6 +246,7 @@ about 2) and prints one line per run. On an Apple silicon Mac the x86-64 runs ex
 | `tests/diff/fastfp.py` | `options.fast_fp`'s regions: random runs of single-precision arithmetic lifted as regions (fast copy, exact copy), V0-V31 and FPSR against Unicorn |
 | `tests/diff/func.py` | Whole functions of a game's ExeFS (`--exefs` or `CRADLELIFT_TEST_EXEFS`; the one test that needs a game, run by `tests/run.py` only when that variable is set) emitted by the generator against Unicorn from entry to return: loops, jump tables, SIMD, calls and tail calls to a stub that checks the registers at the call, under both `abi` values. From DKB's `tests/diff/func.py` |
 | `tests/diff/lift_new.py` | Orbitals' check of the ARMv8.1+ classes (LSE, CAS/CASP, LDAPR, XPAC, RETAA/RETAB) |
+| `tests/diff/native.c`, `native.py` | The second reference: the differential tests' cases on the host's own AArch64 CPU (`--native`, below) |
 | `tests/flags_check.py` | The local-flag helpers against the packed ones, FCMP against ARM's rules with FZ |
 | `tests/excl_mt.py` | The exclusive monitor under threads: ABA, contention |
 | `tests/c/dispatch_check.py` | `rt/dispatch.c`: lookups, host functions, the hostfn window, setjmp resume, fatal paths, preemption |
@@ -255,6 +256,28 @@ Every test takes `--host x86_64` (cross-compiled; Rosetta on a Mac) and `--defin
 differential tests take `--option NAME=VALUE` for lifter options (`mem_base`: the harness maps guest memory at the
 base; `dirty_marks`: it checks every page a case changed is marked; `fpsr`: FPSR's cumulative bits and QC are compared
 too, from random starting values).
+
+### Accuracy of the backends
+
+`python3 tests/run.py --accuracy [--quick]` decides between the C and the IR backend by accuracy: every differential
+test with each backend side by side, the native cross-check of the reference and UBSan, one table each. The parts:
+
+- `--backend` (all differential tests, `tests/diff/backend.py`): `c` (default, unchanged) pastes each instruction's C
+  into a function body; `c-fn` lifts each test as a guest function of its own with the generator's Emitter (registers
+  in locals, the flag plan, the sync at the exits: the C a game compiles); `ir` lifts the same functions through the IR
+  backend, compiled by LLVM 21 (`LLVM_BIN`, else Homebrew's `llvm@21`) with the IR shims linked in. A function the IR
+  backend leaves to C counts under "IR coverage", never as IR. A function leaves through `rt_dispatch`, whose first
+  pc harness.c records (`In.pcmode`). Each test prints an `ACCURACY` line: cases and mismatches per class.
+- `--native` (intops, simd, atomic; Apple silicon Mac, `tests/diff/native.c`): the same cases run on the host CPU
+  (guest ISA = host ISA) from the same states, FPCR included: a signal handler swaps the case's registers in and out
+  around the instruction, the code region is BRK except the running test. Where Unicorn and the CPU disagree it is a
+  reference question (a Unicorn bug, an IMPLEMENTATION DEFINED choice, or an Apple core's own behaviour), so it is
+  listed apart with which of the two the lifted code matched, never counted as a lifter failure. Not run natively:
+  system registers, PAC, timers, exceptions. macOS zeroes X18 on every return to user mode: a trampoline loads it,
+  and a case runs until two runs agree.
+- `--ubsan` (C backends): the lifted C and the harness built with `-fsanitize=undefined`, every report listed with the
+  instructions that reached its site (the harness runs again without them, as UBSan reports a site once).
+
 Differences from Unicorn that are intended are reported apart: PAC as identity, the console's CNTFRQ/CNTPCT/DCZID/CTR
 values, FPCR bits not modelled, CONSTRAINED UNPREDICTABLE writebacks, and Unicorn 2.1's unsigned LDSMIN/LDSMAX (the
 ARM pseudocode is the reference there). `intops.py` found two lifter bugs both originals share, fixed here: `ret xN`

@@ -36,6 +36,8 @@ uint64_t plat_win_dirty_mask = (1ull << 20) - 1;
 
 static int g_stubs;            // In.stubs of the running case
 static uint64_t g_stub_h;      // digest of every call's state so far
+static int g_pcmode, g_pc_set; // In.pcmode: the case's PC is the first one rt_dispatch sees (tests/diff/backend.py)
+static uint64_t g_pc;
 
 static uint64_t splitmix(uint64_t z) {
     z += 0x9E3779B97F4A7C15ull;
@@ -70,6 +72,10 @@ static void rt_stub(Cpu *c, uint64_t target) {
 }
 
 void rt_dispatch(Cpu *c) {
+    if (g_pcmode && !g_pc_set) {
+        g_pc_set = 1;
+        g_pc = c->pc;
+    }
     if (g_stubs) rt_stub(c, c->pc);
 }
 #if RT_ABI_PINNED
@@ -128,7 +134,7 @@ static uint32_t crc32_buf(const uint8_t *p, size_t n) {
 }
 
 // Layouts match IN_FMT / OUT_FMT in tests/diff/common.py.
-struct In { uint64_t k, fpcr, x[32], sp, nzcv; __uint128_t v[32]; uint64_t memchk, stubs, fpsr, pad; };
+struct In { uint64_t k, fpcr, x[32], sp, nzcv; __uint128_t v[32]; uint64_t memchk, stubs, fpsr, pcmode; };
 struct Out { uint64_t x[32], sp, nzcv, pc, mem; __uint128_t v[32]; uint64_t fpsr, pad; };
 
 int main(int argc, char **argv) {
@@ -155,8 +161,11 @@ int main(int argc, char **argv) {
     static struct In in;
     static struct Out out;
     static Cpu c;
+    // --ubsan (common.ubsan_reports): each case's test index on stderr before it runs, so a report names its test
+    int mark = getenv("CRADLE_CASE_MARK") != NULL;
     while (fread(&in, sizeof in, 1, f) == 1) {
         if (in.k >= (uint64_t)ntests) { fprintf(stderr, "bad test index %llu\n", (unsigned long long)in.k); return 1; }
+        if (mark) fprintf(stderr, "@case %llu\n", (unsigned long long)in.k);
         memset(&c, 0, sizeof c);
         memcpy(c.x, in.x, sizeof c.x);
         c.sp = in.sp;
@@ -168,6 +177,8 @@ int main(int argc, char **argv) {
         c.excl_addr = ~0ull;
         g_stubs = (int)in.stubs;
         g_stub_h = 0;
+        g_pcmode = (int)in.pcmode;
+        g_pc_set = 0;
 #if RT_ABI_PINNED
         {   // as rt/dispatch.c's rt_dispatch enters lifted code: X0 is the value, the pinned callee-saved registers
             // are as they went in (AAPCS64; the lifted code does not store them at its return)
@@ -182,7 +193,8 @@ int main(int argc, char **argv) {
         memcpy(out.x, c.x, sizeof out.x);
         out.sp = c.sp;
         out.nzcv = c.nzcv & 0xf0000000ull;
-        out.pc = c.pc;
+        // function-form tests (In.pcmode): where the function left to, ~0 when it returned
+        out.pc = g_pcmode ? (g_pc_set ? g_pc : ~0ull) : c.pc;
         out.mem = 0;
         if (in.memchk) {
             out.mem = crc32_buf(buf, BUF_SIZE);

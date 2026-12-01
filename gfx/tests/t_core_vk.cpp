@@ -1473,6 +1473,239 @@ void prebuild_tests(int pipelines) {
            (long long)blob);
 }
 
+// ---- memory modes (gfx/core/README.md, "Memory")
+
+// The AUTO rule as the README states it, from the device the core made: unified memory (an integrated GPU, or a single
+// device-local heap with a host-visible coherent type) and an import (host pointers, or placed maps on macOS)
+int device_ext(CgCore *c, const char *name) {
+    CgCoreVulkan vk;
+    if (!cg_core_vulkan(c, &vk)) return 0;
+    auto gipa = (PFN_vkGetInstanceProcAddr)vk.get_instance_proc_addr;
+    auto exts = (PFN_vkEnumerateDeviceExtensionProperties)gipa((VkInstance)vk.instance, "vkEnumerateDeviceExtensionProperties");
+    uint32_t n = 0;
+    exts((VkPhysicalDevice)vk.physical_device, nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> ex(n);
+    exts((VkPhysicalDevice)vk.physical_device, nullptr, &n, ex.data());
+    for (const auto &e : ex)
+        if (!strcmp(e.extensionName, name)) return 1;
+    return 0;
+}
+
+int auto_expect_import(CgCore *c) {
+    CgCoreVulkan vk;
+    if (!cg_core_vulkan(c, &vk)) return 0;
+    auto gipa = (PFN_vkGetInstanceProcAddr)vk.get_instance_proc_addr;
+    VkInstance inst = (VkInstance)vk.instance;
+    VkPhysicalDevice pd = (VkPhysicalDevice)vk.physical_device;
+    auto props = (PFN_vkGetPhysicalDeviceProperties)gipa(inst, "vkGetPhysicalDeviceProperties");
+    auto memp = (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(inst, "vkGetPhysicalDeviceMemoryProperties");
+    VkPhysicalDeviceProperties p;
+    VkPhysicalDeviceMemoryProperties mp;
+    props(pd, &p), memp(pd, &mp);
+    int unified = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    if (mp.memoryHeapCount == 1 && (mp.memoryHeaps[0].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
+            if ((mp.memoryTypes[i].propertyFlags & 7) == 7) unified = 1;   // device-local, host-visible, host-coherent
+    int can = device_ext(c, "VK_EXT_external_memory_host");
+#ifdef __APPLE__
+    can |= device_ext(c, "VK_EXT_map_memory_placed");
+#endif
+    return unified && can;
+}
+
+CgCore *make_mem(CgMemMode mode, int no_placed, uint64_t (*wr)(void *, uint64_t, uint64_t, uint64_t *, uint64_t)) {
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = mode, cfg.mem_no_placed = no_placed;
+    CgCoreHost h = {nullptr, wr, quiet};
+    const char *why = "";
+    return cg_core_create(&cfg, &h, &why);
+}
+
+// The host's write watch over platform memory (plat_mem_reserve with watch): what a game's pools are in
+uint64_t watched_written(void *user, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) {
+    (void)user;
+    return plat_mem_written(addr, size, pages, max, 1);
+}
+// every written page of [a, a + n) reset (armed again), none reported
+void watch_drain(uint64_t a, uint64_t n) {
+    static uint64_t pg[4096];
+    while (plat_mem_written(a, n, pg, 4096, 1) == 4096) {}
+}
+
+// The image (linear RGBA8, 64x64) at base + IMG_OFF copied by the GPU into a second one at base + IMG_OFF + 64 KiB:
+// the first is uploaded from its storage when its pages were written
+void image_to_image(uint8_t *base) {
+    r.start();
+    CgRecCopyImage *ci = r.put<CgRecCopyImage>(CG_REC_COPY_I2I);
+    ci->src = image(), ci->src.addr = (uint64_t)(uintptr_t)base + IMG_OFF;
+    ci->dst = ci->src, ci->dst.addr += 64 << 10;
+    ci->sv = ci->dv = whole(), ci->sr = ci->dr = CgRegion{0, 0, 0, 64, 64, 1};
+}
+
+// CPU write -> GPU read -> GPU write -> CPU read through one pool at base: the CPU writes a pattern, the GPU copies it
+// (and fills bytes) within the pool; after the fence the CPU sees what the GPU wrote (IMPORT: in the guest pages
+// themselves; MIRROR: read back from the device's copy into them). Then an image over CPU-written pages: the
+// write tracking uploads its texels again in both modes. Returns 1 when the GPU's writes reached the guest pages.
+int round_trip(CgCore *c, uint8_t *base, int *upload_seen) {
+    for (int i = 0; i < 256; i++) base[8192 + i] = (uint8_t)(i * 7 + 1);
+    memset(base + 16384, 0, 512);
+    dirty = 1;
+    r.start();
+    CgRecCopyBuf *cp = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+    cp->src = (uint64_t)(uintptr_t)base + 8192, cp->dst = (uint64_t)(uintptr_t)base + 16384, cp->size = 256;
+    CgRecFillBuf *f = r.put<CgRecFillBuf>(CG_REC_FILL_BUF);
+    f->dst = (uint64_t)(uintptr_t)base + 16384 + 256, f->size = 256, f->value = 0x5a5a5a5a;
+    submit(c);
+    CgCoreFrameStats last;
+    cg_core_stats(c, &last, nullptr);
+    *upload_seen = last.upload_bytes > 0;
+    int gpu_wrote = 1;
+    for (int i = 0; i < 256; i++) gpu_wrote &= base[16384 + i] == (uint8_t)(i * 7 + 1) && base[16384 + 256 + i] == 0x5a;
+    // the image's texels: two values in turn, each copied by the GPU into a second image after the CPU wrote them
+    for (int round = 0; round < 2; round++) {
+        memset(base + IMG_OFF, 0x30 + round, 64 * 256);
+        dirty = 1;
+        image_to_image(base);
+        submit(c);
+        static uint8_t px[64 * 64 * 4];
+        CgImage i = image();
+        i.addr = (uint64_t)(uintptr_t)base + IMG_OFF + (64 << 10);
+        CgView v = whole();
+        CgRegion rg = {0, 0, 0, 64, 64, 1};
+        T_CHECK(cg_core_read_image(c, &i, &v, &rg, px, 256, sizeof px));
+        T_EQ_U64(px[0], 0x30 + round);   // (the copy holds the CPU's latest texels)
+        T_EQ_U64(px[sizeof px - 1], 0x30 + round);
+    }
+    return gpu_wrote;
+}
+
+void mem_modes() {
+    // AUTO: the README's rule
+    CgCore *c = make_mem(CG_MEM_AUTO, 0, written);
+    T_CHECK(c != nullptr);
+    if (!c) return;
+    CgCoreMemInfo mi;
+    cg_core_mem_info(c, &mi);
+    int expect = auto_expect_import(c);
+    T_EQ_U64(mi.mode, expect ? CG_MEM_IMPORT : CG_MEM_MIRROR);
+    printf("t_core_vk: memory: AUTO is %s on this device\n", mi.mode == CG_MEM_IMPORT ? "import" : "mirror");
+    cg_core_destroy(c);
+
+    // MIRROR asked for (the override): a copy; the CPU's writes go up, the GPU's come back through the readbacks
+    c = make_mem(CG_MEM_MIRROR, 0, written);
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    cg_core_mem_info(c, &mi);
+    T_EQ_U64(mi.mode, CG_MEM_MIRROR);
+    T_EQ_U64(mi.pools_imported + mi.pools_placed, 0);
+    int up = 0;
+    T_EQ_U64(round_trip(c, mem, &up), 1);   // (the copy made on first use, with the pool's bytes)
+    T_EQ_U64(round_trip(c, mem, &up), 1);
+    T_CHECK(up);   // (the pattern written again went up through the staging ring)
+    cg_core_destroy(c);
+
+    // IMPORT asked for: heap memory (not the platform's) is imported, never placed
+    c = make_mem(CG_MEM_IMPORT, 0, written);
+    cg_core_mem_info(c, &mi);
+    if (mi.mode != CG_MEM_IMPORT) {
+        printf("t_core_vk: memory: no import on this device (mirror taken)\n");
+        cg_core_destroy(c);
+        return;
+    }
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    cg_core_mem_info(c, &mi);
+    T_EQ_U64(mi.pools_imported, 1);
+    T_EQ_U64(mi.pools_placed, 0);
+    T_EQ_U64(round_trip(c, mem, &up), 1);
+    T_EQ_U64(up, 0);   // (no buffer uploads)
+    // a pool that does not start on a host page (4 KiB in): imported over the host pages around it
+    cg_core_pool_add(c, A(MEM_BYTES / 2 + 4096), MEM_BYTES / 4, 1);
+    cg_core_mem_info(c, &mi);
+    T_EQ_U64(mi.pools_imported, 2);
+    // lazy only for copies: a texture-only CPU-visible pool and a GPU-only one (no guest page table here) are not made
+    // at pool_add, and neither is imported (counted from here: the core has a GPU-only scratch pool of its own)
+    const uint64_t unbacked0 = mi.pools_unbacked, copied0 = mi.pools_copied;
+    T_CHECK(cg_core_pool_add_flags(c, A(MEM_BYTES * 7 / 8), MEM_BYTES / 16, CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY));
+    T_CHECK(cg_core_pool_add(c, 0x7000000000ull, 1 << 20, 0));
+    cg_core_mem_info(c, &mi);
+    T_EQ_U64(mi.pools_imported, 2);
+    T_EQ_U64(mi.pools_unbacked, unbacked0 + 2);
+    T_EQ_U64(mi.pools_copied, copied0);
+    cg_core_pool_remove(c, A(MEM_BYTES * 7 / 8));
+    cg_core_pool_remove(c, 0x7000000000ull);
+    // release: a pool removed while the GPU still works in it waits for the GPU (main's order: idle, readbacks, purge,
+    // unmap, free); when the call returns its pages hold what the GPU wrote last
+    cg_core_pool_remove(c, A(0));
+    uint8_t *big = mem + MEM_BYTES / 2 + 4096;
+    r.start();
+    for (int i = 0; i < 64; i++) {
+        CgRecFillBuf *f = r.put<CgRecFillBuf>(CG_REC_FILL_BUF);
+        f->dst = (uint64_t)(uintptr_t)big, f->size = MEM_BYTES / 4, f->value = 0x01010101u * (uint32_t)(i + 1);
+    }
+    cg_rec_end(&r.w);
+    const void *recs[1] = {r.buf};
+    size_t nb[1] = {r.w.used};
+    uint64_t fence = cg_core_submit(c, recs, nb, 1);
+    cg_core_pool_remove(c, (uint64_t)(uintptr_t)big);
+    T_CHECK(cg_core_fence_done(c) >= fence);
+    T_EQ_U64(big[0], 64);
+    T_EQ_U64(big[MEM_BYTES / 4 - 1], 64);
+    cg_core_mem_info(c, &mi);
+    T_EQ_U64(mi.pools_imported, 0);
+    cg_core_destroy(c);
+
+    // Placed maps (macOS): platform memory with the write watch on, the pool on whole host pages
+    const uint64_t PN = 8 << 20;
+    uint64_t at = 0;
+    if (!plat_mem_reserve_in(1ull << 39, 1ull << 40, PN, 1 << 16, 1, &at) || !plat_mem_commit(at, PN)) {
+        printf("t_core_vk: memory: no watched platform memory: placed maps not tried\n");
+        return;
+    }
+    uint8_t *g = (uint8_t *)(uintptr_t)at;
+    memset(g, 0x22, PN);
+    uint64_t pg[8];
+    watch_drain(at, PN);   // (the watch armed over all of it)
+    for (int no_placed = 0; no_placed < 2; no_placed++) {
+        watch_drain(at, PN);   // (every page armed, read-only, when the pool comes: an import must still see GPU writes)
+        c = make_mem(CG_MEM_IMPORT, no_placed, watched_written);
+        cg_core_pool_add(c, at, PN, 1);
+        cg_core_mem_info(c, &mi);
+#ifdef __APPLE__
+        if (device_ext(c, "VK_EXT_map_memory_placed")) T_EQ_U64(mi.pools_placed, no_placed ? 0 : 1);
+#endif
+        T_EQ_U64(mi.pools_placed + mi.pools_imported, 1);
+        T_EQ_U64(g[PN - 1], 0x22);   // (the bytes moved into the placed memory)
+        T_EQ_U64(round_trip(c, g, &up), 1);   // (the image test needs the watch to see the CPU's writes)
+        T_EQ_U64(up, 0);
+        // the watch sees a write into the pool's pages
+        watch_drain(at, PN);
+        g[PN / 2] = 9;   // (the guest pages of its host page: 1 on 4 KiB pages, 4 on 16 KiB ones)
+        uint64_t n = plat_mem_written(at, PN, pg, 8, 1);
+        T_CHECK(n >= 1 && n <= 4);
+        int seen = 0;
+        for (uint64_t k = 0; k < n && k < 8; k++) seen |= pg[k] == at + PN / 2;
+        T_CHECK(seen);
+        g[PN - 5] = 0x77;
+        cg_core_pool_remove(c, at);   // (a placed map undone: the pages keep the pool's bytes)
+        T_EQ_U64(g[PN - 5], 0x77);
+        T_EQ_U64(g[16384], (uint8_t)1);   // (the GPU's copy of the pattern, round_trip)
+        watch_drain(at, PN);
+        g[4096 * 3] = 1;   // (and the watch still sees writes after it)
+        n = plat_mem_written(at, PN, pg, 8, 1);
+        T_CHECK(n >= 1 && n <= 4);
+        cg_core_destroy(c);
+        printf("t_core_vk: memory: watched platform memory %s: the write watch kept, the bytes kept on removal\n",
+               mi.pools_placed ? "placed" : "imported");
+    }
+    // a pool placed at destruction: the core's end undoes it
+    c = make_mem(CG_MEM_IMPORT, 0, watched_written);
+    cg_core_pool_add(c, at, PN, 1);
+    g[100] = 0x44;
+    cg_core_destroy(c);
+    T_EQ_U64(g[100], 0x44);
+    g[101] = 0x45;   // (writable)
+}
+
 }   // namespace
 
 int main(void) {
@@ -1512,6 +1745,7 @@ int main(void) {
     narrow_barriers(0);
     narrow_barriers(1);
     astc();
+    mem_modes();
     {   // a fresh cache folder per run
         char dir[256];
         snprintf(dir, sizeof dir, "%s/t_core_vk_cache_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());

@@ -239,6 +239,7 @@ struct Backend {
     void (*set_programs)(void *self, Programs *ps);   // the core's programs (the pipeline builds look them up)
     // shader objects: stages made from the core's kept binaries, compiled (NULL: none)
     void (*object_stats)(void *self, uint64_t *cached, uint64_t *compiled);
+    void (*mem_info)(void *self, CgCoreMemInfo *out);   // the memory mode in effect and the pools (cg_core_mem_info)
 };
 Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why);   // vk/vk_core.cpp
 

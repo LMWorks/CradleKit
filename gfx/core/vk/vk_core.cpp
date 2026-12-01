@@ -57,9 +57,7 @@ static void be_destroy(void *self) {
         vk_img_transcoder_destroy(v);
         vk_pipe_free(v);   // (before the programs go: the pipelines hold their modules)
         vk_exec_free(v);
-        for (PoolBuf &p : v->pools)
-            if (p.buf) vkDestroyBuffer(v->dev, p.buf, nullptr), vk_free(v, &p.a);
-        v->pools.clear(), v->pools_backed = 0;
+        vk_mem_free(v);   // (placed maps undone: the guest pages outlive the core)
         for (Vk::GPagesSlab &s : v->gpages_slabs) vkDestroyBuffer(v->dev, s.buf, nullptr), vk_free(v, &s.a);
         v->gpages_slabs.clear();
         v->gpages_l2.clear();
@@ -69,6 +67,16 @@ static void be_destroy(void *self) {
     }
     delete v->owner;
     delete v;
+}
+static void be_mem_info(void *self, CgCoreMemInfo *o) {
+    Vk *v = V(self);
+    o->mode = (CgMemMode)v->mem_mode;
+    for (const PoolBuf &p : v->pools) {
+        if (p.kind == POOL_PLACED) o->pools_placed++;
+        else if (p.kind == POOL_IMPORTED) o->pools_imported++;
+        else if (p.buf) o->pools_copied++;
+        else o->pools_unbacked++;
+    }
 }
 static const char *be_name(void *self) { return V(self)->name; }
 static const char *be_device_id(void *self) { return V(self)->device_id; }
@@ -119,6 +127,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->prebuild_draw = v->pipe_mode ? vk_prebuild_draw : nullptr;
     b->pipe_stats = vk_pipe_stats, b->device_id = be_device_id, b->set_programs = be_set_programs;
     b->object_stats = v->pipe_mode ? nullptr : be_object_stats;
+    b->mem_info = be_mem_info;
     v->owner = b;
     return b;
 }

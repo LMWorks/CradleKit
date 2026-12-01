@@ -33,7 +33,7 @@ namespace cg {
     X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory)                        \
     X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkBindImageMemory)                            \
     X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) X(vkDestroySampler)                                  \
-    X(vkAllocateMemory) X(vkFreeMemory) X(vkMapMemory)                                                                 \
+    X(vkAllocateMemory) X(vkFreeMemory) X(vkMapMemory) X(vkUnmapMemory)                                                \
     X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkResetCommandPool)                   \
     X(vkBeginCommandBuffer) X(vkEndCommandBuffer)                                                                      \
     X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkWaitSemaphores) X(vkGetSemaphoreCounterValue) X(vkSignalSemaphore)  \
@@ -85,14 +85,20 @@ struct Alloc {
     int32_t block = -1;   // index into Vk::mem_blocks, or -1 for a dedicated vkAllocateMemory
 };
 
-// A pool's device-local copy (vk_mem.cpp): registered on pool_add, VkBuffer allocated lazily on first buffer use
+// A pool's buffer (vk_mem.cpp): its device-local copy (registered on pool_add, VkBuffer allocated lazily on first
+// buffer use unless the guest page table needs it at once), or (CG_MEM_IMPORT) the guest pages themselves, made at
+// pool_add
+enum { POOL_COPY = 0, POOL_IMPORTED, POOL_PLACED };
 struct PoolBuf {
     uint64_t addr = 0, size = 0;
     int cpu_visible = 0;
     int texture_only = 0;
     VkBuffer buf = VK_NULL_HANDLE;
-    Alloc a;
-    int need_full = 0;   // every page goes up once buf is materialized
+    Alloc a;             // a copy: from vk_alloc; imported or placed: a dedicated allocation of its own (a.block -1,
+                         // not counted by the sub-allocator: never through vk_free)
+    int need_full = 0;   // every page goes up once buf is materialized (a copy only)
+    int kind = POOL_COPY;     // POOL_*: a copy, or the guest pages (imported, or a placed map over them)
+    uint64_t lo = 0, hi = 0;  // imported or placed: the host pages [lo, hi) the memory covers (buf bound at addr - lo)
 };
 
 // An image the core made for a CgImage (vk_img.cpp)
@@ -208,7 +214,15 @@ struct Vk {
     uint64_t flush_gen = 0;        // incremented by flush_midbatch so vk_execute re-binds dynamic/pipeline state
     // memory
     std::vector<PoolBuf> pools;   // by address
-    int lazy_pools = 1;           // CG_VK_LAZY_POOLS=0 disables lazy PoolBuf materialization
+    int lazy_pools = 1;           // CG_VK_LAZY_POOLS=0 disables lazy PoolBuf materialization (copies only)
+    // The memory mode in effect (vk_dev.cpp mem_mode_pick): CG_MEM_MIRROR or CG_MEM_IMPORT. IMPORT: host-pointer
+    // imports (has_host_import, their pointer and size alignment) and placed maps (has_placed, theirs)
+    int mem_mode = CG_MEM_MIRROR;
+    int has_host_import = 0, has_placed = 0;
+    uint64_t import_align = 0, placed_align = 0;
+    PFN_vkGetMemoryHostPointerPropertiesEXT host_props = nullptr;
+    PFN_vkMapMemory2KHR map2 = nullptr;
+    PFN_vkUnmapMemory2KHR unmap2 = nullptr;
     uint64_t pools_backed = 0;    // pools that have a live VkBuffer allocation
     VkBuffer staging = VK_NULL_HANDLE;
     Alloc staging_a;
@@ -369,6 +383,9 @@ void vk_mem_readback_copy(Vk *v, VkCommandBuffer cb, VkBuffer src, uint64_t src_
 void vk_mem_readback_staged(Vk *v, uint64_t dst_addr, void *map, uint64_t size, uint64_t fence);
 void vk_mem_readback_fill(Vk *v, uint64_t dst_addr, uint64_t size, uint32_t val, uint64_t fence);
 void vk_mem_readback_drain(Vk *v, uint64_t done);
+// IMPORT: the batch's writes made available to the host (the CPU reads the guest pages after the fence)
+void vk_mem_host_barrier(Vk *v, VkCommandBuffer cb);
+void vk_mem_free(Vk *v);   // every pool (the device is idle): placed maps undone
 
 // vk_img.cpp
 Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment);   // made (and uploaded) on first use; NULL unsupported

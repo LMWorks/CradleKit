@@ -20,7 +20,7 @@ data in `CgCoreConfig`. A core can be destroyed and made again in the same proce
 | `manifest.cpp`, `manifest.h` | The manifest of programs and draw states for the offline prebuild: recording, reading, merging (backend-neutral) |
 | `geometry.cpp` | The geometry emulation's backend-neutral half: input topologies, a draw's input primitives, the buffers' sizes |
 | `core_int.h` | The internal interface, and the back-end boundary (`Backend`, one call per batch) |
-| `vk/` | The Vulkan back end: `vk_dev.cpp` (loader, instance, device, swapchain, present), `vk_mem.cpp` (pool copies, staging ring), `vk_img.cpp` (images, views, samplers, readback, write-back), `vk_prog.cpp` (shader objects), `vk_pool.cpp` (the descriptor pools), `vk_exec.cpp` (the schedule into a command buffer), `vk_format.cpp`, `vk_core.cpp` (its `Backend`) |
+| `vk/` | The Vulkan back end: `vk_dev.cpp` (loader, instance, device, swapchain, present), `vk_mem.cpp` (pools: copies, imports, placed maps; staging ring, readbacks), `vk_img.cpp` (images, views, samplers, readback, write-back), `vk_prog.cpp` (shader objects), `vk_pool.cpp` (the descriptor pools), `vk_exec.cpp` (the schedule into a command buffer), `vk_format.cpp`, `vk_core.cpp` (its `Backend`) |
 
 ## Recording format
 
@@ -113,13 +113,81 @@ read; versions (above) took them out, see the Vulkan back end's measurements.
 
 ## Memory
 
-Three modes in the interface (`CgMemMode`), chosen per platform at run time; one written so far:
+Three modes in the interface (`CgMemMode`, `CgCoreConfig.mem_mode`), chosen per device at run time; two written:
 
-- `CG_MEM_MIRROR` (discrete GPUs; the default): every pool has a device-local copy at the same offsets. At the start of
+- `CG_MEM_MIRROR` (discrete GPUs): every pool has a device-local copy at the same offsets. At the start of
   each batch the pages the CPU wrote since the last one (the host's write tracking, `CgCoreHost.written`, plus
   `cg_core_written`) go through a host-visible staging ring and are copied into the copy by the batch's own command
-  buffer, so they land in GPU order; images over those pages are uploaded again before use.
-- `CG_MEM_SHADOW` and `CG_MEM_IMPORT`: declared, not written.
+  buffer, so they land in GPU order; images over those pages are uploaded again before use. GPU writes into a
+  CPU-visible pool's copy (updates, buffer copies, fills) are also staged back and copied into the guest pages once
+  their batch's fence has passed (the readbacks: drained at each batch start, at waits and before a pool goes).
+- `CG_MEM_IMPORT` (unified memory): a CPU-visible pool's buffer is bound to the guest pages themselves. Nothing is
+  uploaded or read back for buffers: the GPU reads what the CPU wrote and the CPU reads what the GPU wrote. The write
+  tracking is still asked at each batch, only to mark the images over written pages (their texels are block-linear on
+  the console, so the image is a separate object uploaded again). GPU-only and texture-only pools keep device-local
+  copies, and a pool that cannot be backed by its pages (below) gets a copy as in MIRROR; the modes mix per pool.
+- `CG_MEM_SHADOW`: declared, not written (taken as MIRROR).
+
+Device memory for everything else (copies, images, staging, the page table's slabs) comes from a block
+sub-allocator (`vk_alloc`/`vk_free`, vk_dev.cpp): objects up to half a block come from 16 MiB device-local or 4 MiB
+host-visible blocks per memory type (and buffer-device-address, mapped, optimal-tiling kind), larger ones get a
+dedicated allocation; an empty block is freed at once. Images have a budget (integrated GPUs: a quarter of the device
+heap, at most 1 GiB on a heap up to 16 GiB, else 2 GiB; discrete: half, at most 4 GiB; `CG_VK_IMG_BUDGET_MB`
+overrides, 0 turns it off): at a batch's start, over it (or with the sub-allocator's memory past three times it),
+images over CPU-visible pools that no descriptor holds, the GPU never wrote and no batch used for 60 batches are
+destroyed, oldest first (made again from their storage on next use); an allocation that fails evicts any such image
+idle for a batch and tries again. Pools are never evicted. Imported and placed pools are a dedicated allocation of
+their own, outside the sub-allocator's blocks and counts (and so outside the budget's sum).
+
+When a pool's buffer is made: a copy lazily, on the first command that names the pool's bytes as a buffer (texture-only
+pools, NVN's compressible ones, never need one; `CG_VK_LAZY_POOLS=0` makes every copy at `cg_core_pool_add`), except
+that with the guest page table (below, "Global memory") every pool that is not texture-only is made at
+`cg_core_pool_add`: a shader reaches it through pointers it reads, with no command naming it. A copy of a CPU-visible
+pool gets its bytes at once through a command buffer of its own. IMPORT's pools are always made at `cg_core_pool_add`
+(a placed map copies the bytes and maps over them, which assumes the game does not use the pool yet). Either way the
+buffer's device address enters the guest page table only after the GPU finished the work submitted before (KosmicKrisp
+gives a command buffer the residency set of its submission time, without buffers made since).
+
+`CG_MEM_AUTO` (the default) takes IMPORT on a unified-memory device that can import, MIRROR otherwise. Unified memory:
+the device type is `INTEGRATED_GPU`, or the device has a single memory heap, device-local, with a memory type that is
+`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`. Can import: `VK_EXT_external_memory_host`, or (macOS)
+`VK_EXT_map_memory_placed` with `memoryUnmapReserve`. Apple M4 with KosmicKrisp (integrated, one 12 GiB heap, one type
+with all four host and device bits) and lavapipe (a CPU device, one such heap) take IMPORT; the RTX 4060 of rea-msi
+(discrete, a heap of its own) keeps MIRROR. hos/nvn: `CORE_MEM=mirror|import` forces a mode (the A/B), `CORE_MEM_PLACED=0`
+(`CgCoreConfig.mem_no_placed`) keeps IMPORT to host-pointer imports. The core's start line names the mode and why;
+`cg_core_mem_info` gives it and the pools by kind.
+
+How a pool is backed (vk_mem.cpp), first that works:
+
+1. A placed map (macOS only, the pool on whole host pages: address and size multiples of
+   `minPlacedMemoryMapAlignment` and the host page, 16 KiB on the M4, and its guest pages committed read-write in the
+   platform's memory): an allocation of the pool's size gets the pool's bytes, then the driver maps it over the
+   pool's pages, which it replaces. Whole host pages only, so no neighbour's bytes move while another thread may write
+   them. The write watch (page protection) is told the new pages are written (`plat_mem_prewrite`); its next query arms
+   them again. Linux's watch (userfaultfd, PAGEMAP_SCAN) does not follow the driver's mapping, so placed maps are not
+   taken there.
+2. A host-pointer import of the host pages around the pool (`minImportedHostPointerAlignment`, at least the host
+   page): the buffer is the pool's size, bound at the pool's offset in the import (an offset that breaks the
+   buffer's alignment falls to 3). Pools sharing an edge page import it twice (allowed). The pages are made writable
+   first (`plat_mem_prewrite`: the watch disarmed over them, counted written once): KosmicKrisp imports a page that is
+   read-only at the time (an armed one) as one whose GPU writes never reach the CPU, while protection changed after the
+   import works both ways (probed 2026-12-01, M4: 20 arm, write, GPU read, GPU write rounds).
+3. A device-local copy, as in MIRROR.
+
+Coherence (Vulkan's rules, though Apple's memory is coherent anyway): the pools' memory types are
+`HOST_VISIBLE | HOST_COHERENT`. The CPU's writes before `cg_core_submit` need no barrier (a queue submission makes host
+writes visible to the work it submits). Each IMPORT batch ends with a barrier from every command's writes to
+`HOST_READ | HOST_WRITE`, so after its fence the CPU reads what the GPU wrote. Unlike MIRROR, a CPU write reaches work
+already submitted that has not run yet: the console's own behaviour, which games order with their syncs.
+
+Release (`cg_core_pool_remove`, both modes): the device goes idle, the readbacks land, the descriptors and buffer
+views over the pool are reset to stand-ins and its images destroyed, it leaves the guest page table, a placed map is
+undone (the driver unmaps keeping the range reserved, fresh pages replace it, `plat_mem_replace_anon`, and get the
+pool's last bytes back), then its buffer and memory are freed. When the call returns the guest pages hold the GPU's
+last writes and the game may use them at once. `cg_core_destroy` undoes the placed maps left.
+
+Measured (M4, KosmicKrisp, 2026-12-01, a 64 MiB GPU copy, best of 5): from imported pages 1.87 ms, from placed memory
+1.85 ms, from device-local memory into host-visible 1.83 ms: the same memory. Raging Loop's route: below.
 
 Why the mirror on a discrete GPU (rea-msi, RTX 4060 Laptop, Windows 11, 2026-11-29; an engine-only probe, 64 MiB
 copied by the GPU into device-local memory, best of 5):
@@ -132,8 +200,7 @@ copied by the GPU into device-local memory, best of 5):
 
 Imported or host-visible memory is read across PCIe every time the GPU reads it: 9.3 times the cost of device-local
 memory. With the mirror a page crosses PCIe once per CPU write (the CPU copy into the staging ring: 5.2 ms for 64 MiB;
-into the BAR-mapped device-local heap 7.1 ms). The shadow mode stays for integrated GPUs and the import for unified
-memory, where those numbers turn around.
+into the BAR-mapped device-local heap 7.1 ms). The import is for unified memory, where those numbers turn around.
 
 ## Programs and pipelines
 
@@ -500,7 +567,8 @@ lavapipe and MoltenVK, so the default stays at what the games register (ids far 
 ## Not done
 
 Compute hoisting, NVN 1's dispatches (its c0), feedback snapshots, write-back on `MemoryPoolInvalidateMappedRange`, the
-shadow and import memory modes, ASTC kept compressed (BC re-encode), depth and stencil uploads, texture
+shadow memory mode, the import on the PS5 (its RADV's imports, GPU protection of the pages, bypass memory for what the
+CPU polls: plan 3.12), ASTC kept compressed (BC re-encode), depth and stencil uploads, texture
 arrays, quads and line loops, the fixed-function alpha test, finer barriers and layouts, parallel replay, the
 submission scheduler, the Metal back end; a parallel offline prebuild (it builds one program at a time); stand-ins for
 a native geometry stage. A hoisted (not versioned) index write keeps no copy

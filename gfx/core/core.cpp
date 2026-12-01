@@ -246,6 +246,18 @@ static void dump_passes(CgCore *c, uint64_t batch) {
 
 extern "C" {
 
+void cg_core_mem_info(CgCore *c, CgCoreMemInfo *out) {
+    memset(out, 0, sizeof *out);
+    if (c->be && c->be->mem_info) c->be->mem_info(c->be->self, out);
+}
+
+static const char *mem_name(CgCore *c) {
+    CgCoreMemInfo m;
+    cg_core_mem_info(c, &m);
+    return m.mode == CG_MEM_IMPORT ? "import (the guest pages are the pools' memory; written images uploaded again)"
+                                   : "mirror (device-local, written pages through a staging ring)";
+}
+
 CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why) {
     static const char *none = "";
     if (why) *why = none;
@@ -283,7 +295,7 @@ CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const ch
     core_log(c, "core: made: device %s, memory %s, passes: target merge %s, hoist %s, clear as load %s, versions %s, "
              "narrow barriers %s%s",
              c->name[0] ? c->name : "none",
-             cfg->device == CG_DEVICE_NONE ? "none" : "mirror (device-local, written pages through a staging ring)",
+             cfg->device == CG_DEVICE_NONE ? "none" : mem_name(c),
              cfg->no_target_merge ? "off" : "on", cfg->no_hoist ? "off" : "on", cfg->no_clear_load ? "off" : "on",
              cfg->no_version || cfg->no_hoist ? "off" : c->be ? "on" : "on (no device: not run)",
              cfg->no_narrow_barriers ? "off" : "on",

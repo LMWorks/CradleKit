@@ -208,12 +208,15 @@ typedef enum CgDevice {
     CG_DEVICE_VULKAN,
 } CgDevice;
 
-// How CPU-visible pools reach the GPU (gfx/core/README.md, "Memory"); per platform, chosen at run time
+// How CPU-visible pools reach the GPU (gfx/core/README.md, "Memory"); per platform, chosen at run time. AUTO: IMPORT
+// on a unified-memory device that can import (gfx/core/README.md has the rule), MIRROR otherwise
 typedef enum CgMemMode {
     CG_MEM_AUTO = 0,
     CG_MEM_MIRROR,     // a device-local copy; the pages the CPU wrote go up through a staging ring, in GPU order
-    CG_MEM_SHADOW,     // a host-visible copy the GPU reads in place; the pages the CPU wrote are copied into it (not yet)
-    CG_MEM_IMPORT,     // the guest pages themselves, imported (unified memory; not yet)
+    CG_MEM_SHADOW,     // a host-visible copy the GPU reads in place; the pages the CPU wrote are copied into it (not yet:
+                       // taken as MIRROR)
+    CG_MEM_IMPORT,     // the guest pages themselves are the pool's memory (placed maps or host-pointer imports): no
+                       // buffer uploads; images over written pages are still uploaded again
 } CgMemMode;
 
 typedef struct CgCoreHost {
@@ -228,6 +231,9 @@ typedef struct CgCoreHost {
 typedef struct CgCoreConfig {
     CgDevice device;
     CgMemMode mem_mode;
+    // CG_MEM_IMPORT: host-pointer imports only, never placed maps (the A/B; placed maps are taken where the platform
+    // keeps its write watch over them: macOS)
+    int mem_no_placed;
     int depth_mode_zero;      // the game asked for NVN's 0..1 depth (DeviceSetDepthMode NEAR_IS_ZERO); else -1..1
     int window;               // present into io/window's window (cradleio/cio_window.h); 0: offscreen only
     int sync_pipelines;       // translate and build on the submitting thread instead of skipping draws (replays, shots)
@@ -289,7 +295,9 @@ enum {
     CG_POOL_TEXTURE_ONLY = 1u << 1,
 };
 // Memory pools: [addr, addr + size) is GPU memory; cpu_visible: guest memory at the same address the CPU writes
-// (its pages are uploaded when written); otherwise GPU-only memory the core keeps device-local. 0 on failure.
+// (MIRROR: its pages are uploaded when written; IMPORT: the GPU works in those pages, which must stay mapped while the
+// pool exists); otherwise GPU-only memory the core keeps device-local. 0 on failure. Removing a pool waits for the
+// GPU to go idle; when it returns the pool's guest pages hold the GPU's last writes and are the game's again.
 int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible);
 int cg_core_pool_add_flags(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags);
 void cg_core_pool_remove(CgCore *c, uint64_t addr);
@@ -356,6 +364,17 @@ typedef struct CgCoreFrameStats {
 // The counters of the last whole frame (between the last two presents), and the totals since creation
 void cg_core_stats(CgCore *c, CgCoreFrameStats *last, CgCoreFrameStats *total);
 const char *cg_core_device_name(CgCore *c);   // "" with no device
+
+// The memory mode in effect (CgCoreConfig.mem_mode resolved for the device; AUTO with no device) and the pools by how
+// they reach the GPU
+typedef struct CgCoreMemInfo {
+    CgMemMode mode;
+    uint64_t pools_copied;     // a device-local copy (MIRROR, the GPU-only pools, an IMPORT pool that could not be imported)
+    uint64_t pools_imported;   // CPU-visible pools whose guest pages were imported (VK_EXT_external_memory_host)
+    uint64_t pools_placed;     // CPU-visible pools whose guest pages were replaced by a placed map (VK_EXT_map_memory_placed)
+    uint64_t pools_unbacked;   // pools with no buffer yet (a lazy copy not used yet, texture-only pools)
+} CgCoreMemInfo;
+void cg_core_mem_info(CgCore *c, CgCoreMemInfo *out);
 
 // The prebuild (gfx/core/README.md, "Offline prebuild"): every program of a manifest (its stages from the stages folder
 // beside it) translated for this core's device and built, then every draw state's pipelines (and stand-ins) as this

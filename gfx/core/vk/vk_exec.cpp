@@ -1360,7 +1360,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
         }
         VkBufferCopy c = {so, u->dst - dp->addr, u->size};
         vkCmdCopyBuffer(e.cb, v->staging, dp->buf, 1, &c);
-        if (dp->cpu_visible) vk_mem_readback_staged(v, u->dst, s, u->size, e.b->fence);
+        if (dp->cpu_visible && dp->kind == POOL_COPY) vk_mem_readback_staged(v, u->dst, s, u->size, e.b->fence);
         break;
     }
     case CG_REC_COPY_BUF: {
@@ -1372,7 +1372,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
             VkDeviceSize dof = c->dst - dp->addr;
             VkBufferCopy r = {so, dof, c->size};
             vkCmdCopyBuffer(e.cb, sb, dp->buf, 1, &r);
-            if (dp->cpu_visible) vk_mem_readback_copy(v, e.cb, sb, so, c->dst, c->size, e.b->fence);
+            if (dp->cpu_visible && dp->kind == POOL_COPY) vk_mem_readback_copy(v, e.cb, sb, so, c->dst, c->size, e.b->fence);
         } else {
             e.unsupported++;
         }
@@ -1387,7 +1387,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
         uint64_t fill_sz = f->size & ~3ull;
         if (fill_sz && dp && !((f->dst - dp->addr) % 4)) {
             vkCmdFillBuffer(e.cb, dp->buf, f->dst - dp->addr, fill_sz, f->value);
-            if (dp->cpu_visible) vk_mem_readback_fill(v, f->dst, fill_sz, f->value, e.b->fence);
+            if (dp->cpu_visible && dp->kind == POOL_COPY) vk_mem_readback_fill(v, f->dst, fill_sz, f->value, e.b->fence);
         }
         break;
     }
@@ -1716,6 +1716,7 @@ void vk_execute(Vk *v, Batch &b) {
                    (unsigned long long)e.storage_unresolved);
     }
     if (v->pipes && b.standin_draws) pipelines_standin_draws(v->pipes, b.standin_draws);   // (its log line's count)
+    vk_mem_host_barrier(v, f.cb);   // (IMPORT: the guest pages the GPU wrote, for the CPU after the fence)
     if (f.qp) vkCmdWriteTimestamp2(f.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f.qp, 1), f.timed = 1;
     vkEndCommandBuffer(f.cb);
     f.fence = b.fence, f.staging_start = v->batch_start, f.staging_end = v->staging_head;

@@ -4,6 +4,9 @@
 // dynamic, push descriptors, a timeline semaphore), memory helpers, and the window's swapchain on io/window.
 #include <stdarg.h>
 #include <stdio.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "cradlegfx/shader.h"
 #include "cradleio/cio_window.h"
@@ -94,6 +97,70 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL dbg_cb(VkDebugUtilsMessageSeverityFlagBits
     (void)sev, (void)type;
     if (data && data->pMessage) vk_log((Vk *)user, "core: vk: %s", data->pMessage);
     return VK_FALSE;
+}
+
+// A unified-memory device (gfx/core/README.md, "Memory"): an integrated GPU, or one whose memory is a single
+// device-local heap with a type the host sees coherently (Apple's GPUs report both; lavapipe the second). A discrete
+// GPU has a device-local heap of its own besides the host's.
+static int unified_memory(const Vk *v) {
+    if (v->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) return 1;
+    if (v->mp.memoryHeapCount != 1 || !(v->mp.memoryHeaps[0].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) return 0;
+    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (uint32_t i = 0; i < v->mp.memoryTypeCount; i++)
+        if ((v->mp.memoryTypes[i].propertyFlags & want) == want) return 1;
+    return 0;
+}
+
+// The memory mode (CgCoreConfig.mem_mode): IMPORT asked for, or AUTO on a unified-memory device, when the device can
+// back a pool with the guest pages (a host-pointer import, or a placed map where the platform keeps its write watch
+// over one: macOS, whose watch is page protection the core puts back after the map); MIRROR otherwise. SHADOW is not
+// written: taken as MIRROR. Before the device is made: the extensions IMPORT needs are enabled then.
+static void mem_mode_pick(Vk *v, const std::vector<VkExtensionProperties> &ex, VkPhysicalDeviceMapMemoryPlacedFeaturesEXT *pf) {
+    int want = v->cfg->mem_mode;
+    const char *why = want == CG_MEM_IMPORT ? "asked for" : want == CG_MEM_MIRROR ? "asked for"
+                      : want == CG_MEM_SHADOW ? "shadow asked for, not written" : nullptr;
+    v->has_host_import = has_ext(ex, "VK_EXT_external_memory_host");
+    VkPhysicalDeviceMapMemoryPlacedFeaturesEXT pl = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
+#ifdef __APPLE__
+    if (!v->cfg->mem_no_placed && has_ext(ex, "VK_EXT_map_memory_placed") && has_ext(ex, "VK_KHR_map_memory2")) {
+        VkPhysicalDeviceFeatures2 q = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &pl};
+        vkGetPhysicalDeviceFeatures2(v->pd, &q);
+        v->has_placed = pl.memoryMapPlaced && pl.memoryUnmapReserve;
+    }
+#endif
+    int can = v->has_host_import || v->has_placed, unified = unified_memory(v);
+    if (want == CG_MEM_AUTO) {
+        want = can && unified ? CG_MEM_IMPORT : CG_MEM_MIRROR;
+        why = want == CG_MEM_IMPORT ? "unified memory" : unified ? "unified memory, but no import or placed maps"
+                                                                 : "not unified memory";
+    }
+    if (want == CG_MEM_IMPORT && !can) want = CG_MEM_MIRROR, why = "import asked for: the device has no import or placed maps";
+    if (want != CG_MEM_IMPORT) want = CG_MEM_MIRROR, v->has_host_import = v->has_placed = 0;
+    v->mem_mode = want;
+    if (want == CG_MEM_IMPORT) {
+        VkPhysicalDeviceMapMemoryPlacedPropertiesEXT pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT};
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+        void *chain = nullptr;
+        if (v->has_placed) pp.pNext = chain, chain = &pp;
+        if (v->has_host_import) hp.pNext = chain, chain = &hp;
+        VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, chain};
+        vkGetPhysicalDeviceProperties2(v->pd, &p2);
+        // (at least the host's page: what the platform maps and protects)
+        uint64_t page = 4096;
+#ifndef _WIN32
+        if (sysconf(_SC_PAGESIZE) > 0) page = (uint64_t)sysconf(_SC_PAGESIZE);
+#endif
+        v->import_align = hp.minImportedHostPointerAlignment > page ? hp.minImportedHostPointerAlignment : page;
+        v->placed_align = pp.minPlacedMemoryMapAlignment > page ? pp.minPlacedMemoryMapAlignment : page;
+        if (v->has_placed) pf->memoryMapPlaced = VK_TRUE, pf->memoryUnmapReserve = VK_TRUE;
+    }
+    vk_log(v, "core: memory: %s (%s)%s%s", want == CG_MEM_IMPORT ? "import" : "mirror", why,
+           v->has_placed ? "; placed maps over whole host pages" : "",
+           v->has_host_import ? (v->has_placed ? ", else host-pointer imports" : "; host-pointer imports") : "");
+    if (want == CG_MEM_IMPORT)
+        vk_log(v, "core: memory: import alignment %llu, placed map alignment %llu", (unsigned long long)v->import_align,
+               (unsigned long long)(v->has_placed ? v->placed_align : 0));
 }
 
 int vk_dev_init(Vk *v, const char **why) {
@@ -299,6 +366,14 @@ int vk_dev_init(Vk *v, const char **why) {
     VkPhysicalDeviceVertexAttributeDivisorFeatures divf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES};
     v->has_divisor = div_ext && div_have.vertexAttributeInstanceRateDivisor;
     if (v->has_divisor) divf.vertexAttributeInstanceRateDivisor = VK_TRUE, divf.pNext = opt, opt = &divf, dext.push_back(div_ext);
+    // the memory mode (vk_mem.cpp): IMPORT's extensions
+    VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placedf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
+    mem_mode_pick(v, ex, &placedf);
+    if (v->has_host_import) dext.push_back("VK_EXT_external_memory_host");
+    if (v->has_placed) {
+        dext.push_back("VK_KHR_map_memory2"), dext.push_back("VK_EXT_map_memory_placed");
+        placedf.pNext = opt, opt = &placedf;
+    }
     // the pipeline path's dynamic state: what the device has of EDS3 and dynamic vertex input
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT e3 = e3_have;
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vi = vi_have;
@@ -384,6 +459,14 @@ int vk_dev_init(Vk *v, const char **why) {
 #define D(n) n = (PFN_##n)vkGetDeviceProcAddr(v->dev, #n);
     CG_VK_DEVICE(D)
 #undef D
+    if (v->has_host_import)
+        v->host_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(v->dev, "vkGetMemoryHostPointerPropertiesEXT");
+    if (v->has_placed) {
+        v->map2 = (PFN_vkMapMemory2KHR)vkGetDeviceProcAddr(v->dev, "vkMapMemory2KHR");
+        v->unmap2 = (PFN_vkUnmapMemory2KHR)vkGetDeviceProcAddr(v->dev, "vkUnmapMemory2KHR");
+    }
+    v->has_host_import = v->has_host_import && v->host_props;
+    v->has_placed = v->has_placed && v->map2 && v->unmap2;
     // the translator's host: what this device can run (before the first translation; the core translates for one
     // device per process)
     CgShaderHost sh;

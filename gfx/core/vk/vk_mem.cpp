@@ -1,10 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Memory of the Vulkan back end, mode CG_MEM_MIRROR (gfx/core/README.md, "Memory"): every pool has a device-local copy
-// at the same offsets; GPU work reads and writes the copy. At the start of each batch the pages the CPU wrote since the
-// last one (the host's write tracking: CgCoreHost.written, and cg_core_written) are copied into a host-visible staging
-// ring and from there into the copy by the batch's own command buffer, so they land in GPU order: work submitted
-// before still sees the old bytes. The images whose storage those pages hold are marked to be uploaded again.
+// Memory of the Vulkan back end (gfx/core/README.md, "Memory"). Two modes (vk_dev.cpp mem_mode_pick):
+// - CG_MEM_MIRROR: every pool has a device-local copy at the same offsets; GPU work reads and writes the copy. At the
+//   start of each batch the pages the CPU wrote since the last one (the host's write tracking: CgCoreHost.written, and
+//   cg_core_written) are copied into a host-visible staging ring and from there into the copy by the batch's own
+//   command buffer, so they land in GPU order: work submitted before still sees the old bytes. The images whose
+//   storage those pages hold are marked to be uploaded again. GPU writes into a CPU-visible pool's copy are read back
+//   into the guest pages after their fence (vk_mem_readback_*). A copy is made lazily on first buffer use, or at
+//   pool_add when the guest page table needs it (every non-texture pool), from the block sub-allocator (vk_alloc).
+// - CG_MEM_IMPORT (unified memory): a CPU-visible pool's buffer is bound to the guest pages themselves, through a
+//   placed map (the pool's pages replaced by the driver's memory, mapped at the same address) or a host-pointer import
+//   (the driver wraps the pages as they are), made at pool_add, each a dedicated allocation outside the
+//   sub-allocator. Nothing is uploaded or read back for buffers; the write tracking still marks the images over
+//   written pages, whose texels (block-linear on the console) are uploaded again. A pool that cannot be backed so
+//   gets a copy, as in MIRROR. GPU-only and texture-only pools are copies in both modes.
+// A removed pool: the device goes idle, the readbacks land, its descriptors and images go, it leaves the page table,
+// a placed map is undone (the pages get the pool's last bytes back), then its buffer and memory are freed.
 #include <stdlib.h>
+#include <string.h>
 
 #include "vk_int.h"
 
@@ -76,8 +88,7 @@ static void copy_run(Vk *v, VkCommandBuffer cb, const PoolBuf &p, uint64_t off, 
 
 // Allocates device-local VkBuffer backing for pool p on first GPU buffer/transfer use (lazy pool materialization).
 // Uploads initial guest bytes immediately if cpu_visible and maps the pool into the 2-level guest page table.
-static int materialize_pool(Vk *v, PoolBuf &p) {
-    if (p.buf) return 1;
+static VkBufferUsageFlags pool_usage(const Vk *v) {
     VkBufferUsageFlags u = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
@@ -85,6 +96,165 @@ static int materialize_pool(Vk *v, PoolBuf &p) {
                            // (buffer textures and images in the pools: texel buffer views of the pool's bytes)
                            VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
     if (v->has_bda) u |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;   // (the guest page table's entries)
+    return u;
+}
+
+// A memory type among bits the host sees coherently: device-local and cached preferred. UINT32_MAX: none
+static uint32_t host_type(const Vk *v, uint32_t bits) {
+    const VkMemoryPropertyFlags need = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t best = UINT32_MAX;
+    int best_score = -1;
+    for (uint32_t i = 0; i < v->mp.memoryTypeCount; i++) {
+        VkMemoryPropertyFlags f = v->mp.memoryTypes[i].propertyFlags;
+        if (!(bits >> i & 1) || (f & need) != need) continue;
+        int score = (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? 2 : 0) + (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT ? 1 : 0);
+        if (score > best_score) best = i, best_score = score;
+    }
+    return best;
+}
+
+static VkResult alloc_mem(Vk *v, uint64_t n, uint32_t type, const void *chain, VkDeviceMemory *mem) {
+    // (buffer device addresses: the guest page table's entries)
+    VkMemoryAllocateFlagsInfo fl = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, chain, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, v->has_bda ? (const void *)&fl : chain, n, type};
+    return vkAllocateMemory(v->dev, &ai, nullptr, mem);
+}
+
+// [a, a + n) is committed read-write in the platform's guest memory (what a placed map may replace and protect again)
+static int guest_rw(uint64_t a, uint64_t n) {
+    for (uint64_t e, end = a + n; a < end; a = e)
+        if (plat_mem_state(a, end, &e) != PLAT_PROT_RW || e <= a) return 0;
+    return 1;
+}
+
+// A placed map (VK_EXT_map_memory_placed): an allocation of the pool's size filled with its bytes, then mapped by the
+// driver over the pool's pages, which it replaces: the game's pages ARE the buffer's memory. Only a pool of whole
+// host pages (placed_align), so that no neighbour's bytes move (another thread could write them in between); a write
+// into the pool itself between the copy and the map would be lost (a game does not use a pool it is still
+// registering). The platform's write watch (page protection on macOS) is told the pages are written: the next query
+// re-arms them over the new mapping.
+static int back_placed(Vk *v, PoolBuf &p) {
+    if (!v->has_placed || p.addr % v->placed_align || p.size % v->placed_align || !guest_rw(p.addr, p.size)) return 0;
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, p.size, pool_usage(v), VK_SHARING_MODE_EXCLUSIVE};
+    VkBuffer b = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    const char *why = nullptr;
+    if (vkCreateBuffer(v->dev, &bi, nullptr, &b)) return 0;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(v->dev, b, &req);
+    uint32_t type = host_type(v, req.memoryTypeBits);
+    void *m = nullptr;
+    if (type == UINT32_MAX) why = "no host-visible coherent memory type";
+    else if (req.size > p.size) why = "the buffer needs more than the pool's bytes";
+    else if (alloc_mem(v, p.size, type, nullptr, &mem)) why = "no memory", mem = VK_NULL_HANDLE;
+    else if (vkBindBufferMemory(v->dev, b, mem, 0)) why = "bind failed";
+    else if (vkMapMemory(v->dev, mem, 0, VK_WHOLE_SIZE, 0, &m) || !m) why = "map failed";
+    if (!why) {
+        memcpy(m, (const void *)(uintptr_t)p.addr, p.size);
+        vkUnmapMemory(v->dev, mem);
+        VkMemoryMapPlacedInfoEXT pl = {VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT, nullptr, (void *)(uintptr_t)p.addr};
+        VkMemoryMapInfoKHR mi = {VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR, &pl, VK_MEMORY_MAP_PLACED_BIT_EXT, mem, 0, VK_WHOLE_SIZE};
+        void *at = nullptr;
+        VkResult r = v->map2(v->dev, &mi, &at);
+        if (r || at != (void *)(uintptr_t)p.addr) {
+            // the pages may be gone: fresh ones with the bytes back from the allocation
+            if (!r) {
+                VkMemoryUnmapInfoKHR ui = {VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR, nullptr, 0, mem};
+                v->unmap2(v->dev, &ui);
+            }
+            if (!guest_rw(p.addr, p.size) || !plat_mem_replace_anon(p.addr, p.size) ||
+                vkMapMemory(v->dev, mem, 0, VK_WHOLE_SIZE, 0, &m)) {
+                vk_log(v, "core: pool %#llx: a failed placed map lost its pages", (unsigned long long)p.addr);
+                abort();
+            }
+            plat_mem_prewrite(p.addr, p.size);
+            memcpy((void *)(uintptr_t)p.addr, m, p.size);
+            vkUnmapMemory(v->dev, mem);
+            why = "placed map failed";
+        }
+    }
+    if (why) {
+        static int told;
+        if (told++ < 4) vk_log(v, "core: pool %#llx (%.1f MiB) not placed: %s", (unsigned long long)p.addr, p.size / 1048576.0, why);
+        if (mem) vkFreeMemory(v->dev, mem, nullptr);
+        vkDestroyBuffer(v->dev, b, nullptr);
+        return 0;
+    }
+    // The write watch over the driver's pages, which are writable: its state made to match (armed host pages taken
+    // as written); the next query of written pages re-arms them
+    plat_mem_prewrite(p.addr, p.size);
+    p.buf = b, p.a.mem = mem, p.a.map = (void *)(uintptr_t)p.addr, p.kind = POOL_PLACED;
+    p.lo = p.addr, p.hi = p.addr + p.size;
+    return 1;
+}
+
+// A host-pointer import (VK_EXT_external_memory_host) of the host pages the pool touches ([lo, hi), import_align: a
+// pool of 4 KiB guest pages shares its edge pages with its neighbours, which an import leaves as they are; two
+// imports may cover the same page). The buffer is the pool's size, bound at the pool's offset in the import. The
+// pages must be writable when they are imported: KosmicKrisp (Metal) imports a read-only page, such as one the write
+// watch armed, as one whose GPU writes never reach the CPU (2026-12-01, M4). Protection changed after the import is
+// fine (the watch arms and disarms them as before), so the watch is disarmed over them first: they count as written
+// once, and the next query arms them again.
+static int back_imported(Vk *v, PoolBuf &p) {
+    if (!v->has_host_import) return 0;
+    uint64_t al = v->import_align, lo = p.addr & ~(al - 1), hi = (p.addr + p.size + al - 1) & ~(al - 1), off = p.addr - lo;
+    VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    const char *why = nullptr;
+    uint64_t e;
+    if (plat_mem_state(p.addr, p.addr + p.size, &e) != PLAT_MEM_FREE && !guest_rw(p.addr, p.size)) {
+        static int told;
+        if (told++ < 4) vk_log(v, "core: pool %#llx (%.1f MiB) not imported: its guest pages are not all read-write",
+                               (unsigned long long)p.addr, p.size / 1048576.0);
+        return 0;
+    }
+    plat_mem_prewrite(lo, hi - lo);
+    VkExternalMemoryBufferCreateInfo eb = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr,
+                                           VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &eb, 0, p.size, pool_usage(v), VK_SHARING_MODE_EXCLUSIVE};
+    VkBuffer b = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkMemoryRequirements req = {};
+    uint32_t type = UINT32_MAX;
+    if (v->host_props(v->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)(uintptr_t)lo, &hp) ||
+        !hp.memoryTypeBits)
+        why = "the pages cannot be imported";
+    else if (vkCreateBuffer(v->dev, &bi, nullptr, &b))
+        why = "no buffer", b = VK_NULL_HANDLE;
+    if (!why) {
+        vkGetBufferMemoryRequirements(v->dev, b, &req);
+        type = host_type(v, req.memoryTypeBits & hp.memoryTypeBits);
+        if (type == UINT32_MAX) why = "no host-visible coherent memory type for the import";
+        else if (off % (req.alignment ? req.alignment : 1)) why = "the pool's offset in its host page breaks the buffer's alignment";
+        else if (req.size > hi - lo - off) why = "the buffer needs more than the import holds";
+    }
+    if (!why) {
+        VkImportMemoryHostPointerInfoEXT im = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, nullptr,
+                                               VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)(uintptr_t)lo};
+        if (alloc_mem(v, hi - lo, type, &im, &mem)) why = "the import failed", mem = VK_NULL_HANDLE;
+        else if (vkBindBufferMemory(v->dev, b, mem, off)) why = "bind failed";
+    }
+    if (why) {
+        static int told;
+        if (told++ < 4) vk_log(v, "core: pool %#llx (%.1f MiB) not imported: %s", (unsigned long long)p.addr, p.size / 1048576.0, why);
+        if (mem) vkFreeMemory(v->dev, mem, nullptr);
+        if (b) vkDestroyBuffer(v->dev, b, nullptr);
+        return 0;
+    }
+    p.buf = b, p.a.mem = mem, p.a.map = (void *)(uintptr_t)lo, p.kind = POOL_IMPORTED, p.lo = lo, p.hi = hi;
+    return 1;
+}
+
+// Publishes a pool's buffer in the guest page table. Waits for submitted GPU work first: on Metal 4 (KosmicKrisp),
+// in-flight command buffers carry an earlier MTLResidencySet snapshot that excludes new buffers.
+static void pool_publish(Vk *v, PoolBuf &p, int idle) {
+    if (v->gpages && v->submitted && !idle) vk_wait(v, v->submitted);
+    pages_map(v, p.addr, p.size, p.buf);
+    v->pools_backed++;
+}
+
+static int materialize_pool(Vk *v, PoolBuf &p) {
+    if (p.buf) return 1;
+    const VkBufferUsageFlags u = pool_usage(v);
     p.buf = vk_buffer(v, p.size, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &p.a);
     if (!p.buf && !v->cur_in_pass) {
         vk_img_evict(v, p.size > (128ull << 20) ? p.size : (128ull << 20), 1);
@@ -123,12 +293,7 @@ static int materialize_pool(Vk *v, PoolBuf &p) {
             uploaded = 1;
         }
     }
-    // Wait for submitted GPU work before publishing new BDA pointers into live L1/L2 page tables: on Metal 4
-    // (KosmicKrisp), in-flight command buffers carry an earlier MTLResidencySet snapshot that excludes new buffers.
-    // (vk_once_end already drained the queue when uploaded != 0.)
-    if (v->gpages && v->submitted && !uploaded) vk_wait(v, v->submitted);
-    pages_map(v, p.addr, p.size, p.buf);
-    v->pools_backed++;
+    pool_publish(v, p, uploaded);   // (vk_once_end already drained the queue when uploaded != 0)
     return 1;
 }
 
@@ -140,14 +305,71 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags) {
     p.cpu_visible = (flags & CG_POOL_CPU_VISIBLE) != 0;
     p.texture_only = (flags & CG_POOL_TEXTURE_ONLY) != 0;
     p.need_full = p.cpu_visible;
+    // IMPORT: a CPU-visible pool backed by its guest pages now, while the game does not use it yet (a placed map
+    // copies the bytes, then maps over them). Texture-only pools stay lazy copies.
+    const int backed = p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT &&
+                       (back_placed(v, p) || back_imported(v, p));
+    if (backed) p.need_full = 0;
     size_t i = 0;
     while (i < v->pools.size() && v->pools[i].addr < addr) i++;
     v->pools.insert(v->pools.begin() + (ptrdiff_t)i, p);
+    if (backed) {
+        pool_publish(v, v->pools[i], 0);
+        return;
+    }
+    if (p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT) {
+        static int told;
+        if (told++ < 4) vk_log(v, "core: pool %#llx (%.1f MiB): a device-local copy instead", (unsigned long long)addr, size / 1048576.0);
+    }
     // By default (v->lazy_pools), defer VkBuffer allocation until a buffer/transfer command actually uses the pool,
     // so texture/render-target pools never duplicate their backing storage on unified-memory GPUs. Not with the guest
     // page table: a shader reaches a pool through pointers it reads from memory, without any command naming the pool,
     // and an unmaterialized pool has no table entries (its reads would give zeros, its writes would be lost).
     if ((!v->lazy_pools || v->gpages) && !v->pools[i].texture_only) materialize_pool(v, v->pools[i]);
+}
+
+// Undoes a placed map (the GPU done with the pool): the driver's map leaves the range reserved and inaccessible, fresh
+// pages replace it (the platform protects them again for its write watch) and get the pool's last bytes back, so the
+// game's memory outlives the pool as on the console.
+static void placed_undo(Vk *v, PoolBuf &p) {
+    VkMemoryUnmapInfoKHR ui = {VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR, nullptr, VK_MEMORY_UNMAP_RESERVE_BIT_EXT, p.a.mem};
+    void *m = nullptr;
+    if (v->unmap2(v->dev, &ui) || !plat_mem_replace_anon(p.lo, p.hi - p.lo) ||
+        vkMapMemory(v->dev, p.a.mem, 0, VK_WHOLE_SIZE, 0, &m) || !m) {
+        vk_log(v, "core: pool %#llx: its placed map could not be undone", (unsigned long long)p.addr);
+        abort();
+    }
+    plat_mem_prewrite(p.lo, p.hi - p.lo);   // (one disarm, not a write fault per host page)
+    memcpy((void *)(uintptr_t)p.lo, m, p.hi - p.lo);
+    vkUnmapMemory(v->dev, p.a.mem);
+}
+
+// A pool's buffer and memory freed (the device idle): a placed map undone first. Imported and placed memory is a
+// dedicated allocation of the pool's own, never the sub-allocator's.
+static void pool_release(Vk *v, PoolBuf &p) {
+    if (p.kind == POOL_PLACED) placed_undo(v, p);
+    vkDestroyBuffer(v->dev, p.buf, nullptr);
+    if (p.kind == POOL_COPY) vk_free(v, &p.a);
+    else vkFreeMemory(v->dev, p.a.mem, nullptr), p.a = {};
+    p.buf = VK_NULL_HANDLE;
+}
+
+void vk_mem_free(Vk *v) {
+    for (PoolBuf &p : v->pools)
+        if (p.buf) pool_release(v, p);
+    v->pools.clear(), v->pools_backed = 0;
+}
+
+void vk_mem_host_barrier(Vk *v, VkCommandBuffer cb) {
+    if (v->mem_mode != CG_MEM_IMPORT) return;
+    // The batch's writes into the guest pages made available to the host: the CPU reads them after the fence (the
+    // memory is host-coherent: no invalidate). The host's own writes before the submit need no barrier: a queue
+    // submission makes them visible to the work it submits.
+    VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+                           VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT};
+    VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &mb, 0, nullptr, 0, nullptr};
+    vkCmdPipelineBarrier2(cb, &di);
 }
 
 void vk_mem_pool_remove(Vk *v, uint64_t addr) {
@@ -160,8 +382,7 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr) {
             vk_img_purge_range(v, p_addr, p_size);
             if (v->pools[i].buf) {
                 pages_map(v, p_addr, p_size, VK_NULL_HANDLE);
-                vkDestroyBuffer(v->dev, v->pools[i].buf, nullptr);
-                vk_free(v, &v->pools[i].a);
+                pool_release(v, v->pools[i]);
                 if (v->pools_backed) v->pools_backed--;
             }
             v->pools.erase(v->pools.begin() + (ptrdiff_t)i);
@@ -258,7 +479,12 @@ uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off) {
 // mark: the images over these bytes are uploaded again. Not for a pool's first upload (its images are new anyway),
 // and not over an image the GPU drew or copied into unless the host said it wrote those bytes (cg_core_written):
 // the page tracking also reports pages whose other bytes the CPU wrote.
+// A pool backed by the guest pages (IMPORT) has nothing to copy: only the marks.
 static void copy_run(Vk *v, VkCommandBuffer cb, const PoolBuf &p, uint64_t off, uint64_t n, int mark) {
+    if (p.kind != POOL_COPY) {
+        if (mark) vk_img_mark_written(v, p.addr + off, n, mark == 2);
+        return;
+    }
     while (n) {
         uint64_t part = n > (64ull << 20) ? 64ull << 20 : n, so;
         uint8_t *s = vk_staging(v, part, &so);
@@ -376,10 +602,11 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
             int first = p.need_full;
             if (got == UINT64_MAX && !first) {
                 static int told;
-                if (!told++) vk_log(v, "core: a pool without write tracking (%#llx): it goes up whole every batch", (unsigned long long)p.addr);
+                if (!told++) vk_log(v, "core: a pool without write tracking (%#llx): %s every batch", (unsigned long long)p.addr,
+                                    p.kind == POOL_COPY ? "it goes up whole" : "its images are uploaded again");
             }
             p.need_full = 0;
-            if (!first) drain_overlapping(v, p.addr, p.addr + p.size);
+            if (!first && p.kind == POOL_COPY) drain_overlapping(v, p.addr, p.addr + p.size);
             copy_run(v, cb, p, 0, p.size, got == UINT64_MAX && !first ? 1 : 0);
             continue;
         }

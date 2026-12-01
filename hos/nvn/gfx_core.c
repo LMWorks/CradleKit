@@ -13,6 +13,8 @@
 // pipelines never asked for: every draw with a stand-in takes it, diagnosis), CORE_MANIFEST=0 (no manifest of the
 // programs and draw states in the cache dir), CORE_PREBUILD=1 (the manifest's programs and pipelines built in the
 // background at the start), CORE_OBJECT_CACHE=0 (shader objects' binaries not kept in the cache dir),
+// CORE_MEM=mirror|import (the memory mode, gfx/core/README.md "Memory"; default auto: import on unified memory, for the
+// A/B), CORE_MEM_PLACED=0 (import: host-pointer imports only, no placed maps),
 // CORE_LOG_EVERY=<frames> (the core's counter line), CORE_DUMP_FRAME=<n> and CORE_DUMP_DIR=<dir> (the passes of frame
 // n as images, cradlegfx/core.h).
 // The CPU-visible side effects of a batch (gfx_fx.c): the guest-memory copies of its uniform updates, buffer copies
@@ -97,6 +99,9 @@ static CgCore *core_get(void) {
         cc.no_manifest = setting_off("CORE_MANIFEST");
         cc.prebuild = cfg_get("CORE_PREBUILD") && !strcmp(cfg_get("CORE_PREBUILD"), "1");
         cc.no_object_cache = setting_off("CORE_OBJECT_CACHE");
+        const char *mem = cfg_get("CORE_MEM");
+        cc.mem_mode = mem && !strcmp(mem, "mirror") ? CG_MEM_MIRROR : mem && !strcmp(mem, "import") ? CG_MEM_IMPORT : CG_MEM_AUTO;
+        cc.mem_no_placed = setting_off("CORE_MEM_PLACED");
         cc.log_every = every ? atoi(every) : 0;
         // two-level 4 KiB guest page table covering [0, 1 TiB) (heap, alias region, GPU-only pools). CORE_GUEST_PAGES=0: none
         cc.guest_pages = !setting_off("CORE_GUEST_PAGES");

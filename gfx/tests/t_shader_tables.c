@@ -8,8 +8,12 @@
 // storage_table.spv (for spirv-val). From C, so the interface is checked to be C.
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include "t.h"
 #include "cradlegfx/shader.h"
@@ -106,9 +110,25 @@ static int run(int pools, uint32_t cap) {
     return t_report(pools ? "t_shader_tables (pools)" : "t_shader_tables (no pools)");
 }
 
-int main(void) {
-    static const struct { int pools; uint32_t cap; } kHosts[] = {
-        {1, 0}, {1, 2}, {1, 3}, {0, 0}};
+int main(int argc, char **argv) {
+    static const struct { int pools; uint32_t cap; } kHosts[] = {{1, 0}, {1, 2}, {1, 3}, {0, 0}};
+#ifdef _WIN32
+    // Windows has no fork: each host runs in a copy of this program started with its index
+    if (argc == 2) {
+        const size_t i = (size_t)atoi(argv[1]);
+        return i < sizeof kHosts / sizeof kHosts[0] ? run(kHosts[i].pools, kHosts[i].cap) : 2;
+    }
+    for (size_t i = 0; i < sizeof kHosts / sizeof kHosts[0]; i++) {
+        fflush(stdout);
+        char arg[8];
+        snprintf(arg, sizeof arg, "%zu", i);
+        const intptr_t code = _spawnl(_P_WAIT, argv[0], argv[0], arg, NULL);
+        if (code != 0) printf("host %zu (pools %d, cap %u) failed\n", i, kHosts[i].pools, kHosts[i].cap);
+        T_CHECK(code == 0);
+    }
+    return T_DONE();
+#else
+    (void)argc, (void)argv;
     for (size_t i = 0; i < sizeof kHosts / sizeof kHosts[0]; i++) {
         fflush(stdout);
         const pid_t pid = fork();
@@ -124,4 +144,5 @@ int main(void) {
         T_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
     return T_DONE();
+#endif
 }

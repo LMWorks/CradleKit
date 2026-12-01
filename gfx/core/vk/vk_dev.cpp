@@ -89,6 +89,13 @@ static int create_swapchain(Vk *v) {
     return 1;
 }
 
+static VKAPI_ATTR VkBool32 VKAPI_CALL dbg_cb(VkDebugUtilsMessageSeverityFlagBitsEXT sev, VkDebugUtilsMessageTypeFlagsEXT type,
+                                             const VkDebugUtilsMessengerCallbackDataEXT *data, void *user) {
+    (void)sev, (void)type;
+    if (data && data->pMessage) vk_log((Vk *)user, "core: vk: %s", data->pMessage);
+    return VK_FALSE;
+}
+
 int vk_dev_init(Vk *v, const char **why) {
     if (!load_loader(v)) {
         *why = "no Vulkan loader";
@@ -112,6 +119,7 @@ int vk_dev_init(Vk *v, const char **why) {
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, plat_config.app_name, 1, "CradleKit", 1,
                              VK_API_VERSION_1_3};
     VkInstanceCreateFlags iflags = 0;
+    int has_dbg = 0;
     {   // portability drivers (MoltenVK) are listed only when the instance asks for them
         uint32_t n = 0;
         vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
@@ -119,6 +127,7 @@ int vk_dev_init(Vk *v, const char **why) {
         vkEnumerateInstanceExtensionProperties(nullptr, &n, ie.data());
         if (has_ext(ie, "VK_KHR_portability_enumeration"))
             iext.push_back("VK_KHR_portability_enumeration"), iflags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+        if (has_ext(ie, "VK_EXT_debug_utils")) iext.push_back("VK_EXT_debug_utils"), has_dbg = 1;
     }
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, iflags, &app, 0, nullptr,
                                 (uint32_t)iext.size(), iext.data()};
@@ -129,6 +138,13 @@ int vk_dev_init(Vk *v, const char **why) {
 #define I(n) n = (PFN_##n)gipa(v->inst, #n);
     CG_VK_INSTANCE(I)
 #undef I
+    if (has_dbg && vkCreateDebugUtilsMessengerEXT) {
+        VkDebugUtilsMessengerCreateInfoEXT di = {VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+        di.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+        di.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
+        di.pfnUserCallback = dbg_cb, di.pUserData = v;
+        vkCreateDebugUtilsMessengerEXT(v->inst, &di, nullptr, &v->dbg_messenger);
+    }
     uint32_t npd = 0;
     vkEnumeratePhysicalDevices(v->inst, &npd, nullptr);
     std::vector<VkPhysicalDevice> pds(npd);
@@ -451,6 +467,7 @@ int vk_dev_init(Vk *v, const char **why) {
     }
     if (!vk_pool_init(v, why)) return 0;
     plat_mutex_init(&v->qlock);
+    plat_mutex_init(&v->rblock);
     VkSemaphoreTypeCreateInfo st = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
     VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &st};
     vkCreateSemaphore(v->dev, &sci, nullptr, &v->timeline);
@@ -467,7 +484,8 @@ int vk_dev_init(Vk *v, const char **why) {
     v->staging_size = 256ull << 20;
     // (storage: the ASTC transcoder reads its blocks from here, the geometry emulation keeps its buffers here)
     v->staging = vk_buffer(v, v->staging_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                           VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                           VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &v->staging_a);
     v->zero = vk_buffer(v, 65536, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                         VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &v->zero_a);
@@ -523,6 +541,8 @@ void vk_dev_destroy(Vk *v) {
         vkDestroyDevice(v->dev, nullptr);
         v->dev = VK_NULL_HANDLE;
     }
+    if (v->dbg_messenger && v->inst && vkDestroyDebugUtilsMessengerEXT)
+        vkDestroyDebugUtilsMessengerEXT(v->inst, v->dbg_messenger, nullptr), v->dbg_messenger = VK_NULL_HANDLE;
     if (v->surface && v->inst) vkDestroySurfaceKHR(v->inst, v->surface, nullptr), v->surface = VK_NULL_HANDLE;
     if (v->inst) vkDestroyInstance(v->inst, nullptr), v->inst = VK_NULL_HANDLE;
 }
@@ -589,7 +609,7 @@ void vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb) {
 void vk_wait(Vk *v, uint64_t value) {
     if (!value) return;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->timeline, &value};
-    vkWaitSemaphores(v->dev, &wi, UINT64_MAX);
+    if (vkWaitSemaphores(v->dev, &wi, UINT64_MAX) == VK_SUCCESS) vk_mem_readback_drain(v, value);
 }
 
 void vk_barrier_all(VkCommandBuffer cb) {

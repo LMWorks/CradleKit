@@ -233,6 +233,40 @@ void transfers_versions(int no_version) {
     cg_core_destroy(c);
 }
 
+// GPU-to-CPU buffer readback in CG_MEM_MIRROR: GPU-ordered UPDATE, COPY_BUF, and FILL_BUF into a CPU-visible pool
+// land in guest RAM when the batch's fence completes.
+void buffer_readback() {
+    memset(mem, 0, 4096);
+    for (int i = 0; i < 16; i++) mem[i] = (uint8_t)(0x40 + i);
+    dirty = 1;
+    CgCore *c = make(0);
+    r.start();
+    // 1. COPY_BUF from [0, 16) -> [256, 272)
+    CgRecCopyBuf *cp = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+    cp->src = A(0), cp->dst = A(256), cp->size = 16;
+    // 2. UPDATE [256, 260) in-band on top of the copy (must land after COPY_BUF in GPU order)
+    CgRecUpdate *u = (CgRecUpdate *)cg_rec_put(&r.w, CG_REC_UPDATE, sizeof *u + 4);
+    u->dst = A(256), u->size = 4;
+    const uint32_t uv = 0x11223344u;
+    memcpy(u + 1, &uv, 4);
+    // 3. FILL_BUF [512, 528) and COPY_BUF [512, 520) -> [768, 776)
+    CgRecFillBuf *fl = r.put<CgRecFillBuf>(CG_REC_FILL_BUF);
+    fl->dst = A(512), fl->size = 16, fl->value = 0xdeadbeefu;
+    cp = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+    cp->src = A(512), cp->dst = A(768), cp->size = 8;
+    submit(c);
+    uint32_t w0 = 0, w1 = 0, w2 = 0;
+    memcpy(&w0, mem + 256, 4);
+    memcpy(&w1, mem + 512, 4);
+    memcpy(&w2, mem + 768, 4);
+    T_EQ_U64(w0, 0x11223344u);
+    T_EQ_U64(mem[260], 0x44);
+    T_EQ_U64(mem[271], 0x4f);
+    T_EQ_U64(w1, 0xdeadbeefu);
+    T_EQ_U64(w2, 0xdeadbeefu);
+    cg_core_destroy(c);
+}
+
 // Narrow barriers: a chain of copies (each reads what the one before wrote) keeps its order, a copy and a fill of
 // other bytes go without a barrier of their own; the bytes are those of the full-barrier schedule.
 void narrow_barriers(int no_narrow) {
@@ -935,6 +969,7 @@ int main(void) {
     prebuild_tests(1);
     transfers_versions(0);
     transfers_versions(1);
+    buffer_readback();
     narrow_barriers(0);
     narrow_barriers(1);
     astc();

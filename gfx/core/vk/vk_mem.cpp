@@ -56,6 +56,7 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr) {
     for (size_t i = 0; i < v->pools.size(); i++)
         if (v->pools[i].addr == addr) {
             vkDeviceWaitIdle(v->dev);   // rare: a pool goes when the game is done with it
+            vk_mem_readback_drain(v, UINT64_MAX);
             pages_map(v, v->pools[i].addr, v->pools[i].size, VK_NULL_HANDLE);
             vkDestroyBuffer(v->dev, v->pools[i].buf, nullptr);
             vkFreeMemory(v->dev, v->pools[i].a.mem, nullptr);
@@ -84,9 +85,11 @@ static int flush_midbatch(Vk *v) {
     VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, v->cur_cb, 0};
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, 0, nullptr};
     plat_mutex_lock(&v->qlock);
-    vkQueueSubmit2(v->q, 1, &si, VK_NULL_HANDLE);
+    VkResult r = vkQueueSubmit2(v->q, 1, &si, VK_NULL_HANDLE);
     vkQueueWaitIdle(v->q);
     plat_mutex_unlock(&v->qlock);
+    if (r) vk_log(v, "core: flush_midbatch vkQueueSubmit2 failed (%d)", (int)r);
+    vk_mem_readback_drain(v, UINT64_MAX);   // every GPU copy recorded so far completed; flush staging before reuse
     vkResetCommandPool(v->dev, v->cur_pool, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(v->cur_cb, &bi);
@@ -110,6 +113,7 @@ uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off) {
         uint64_t done = 0, live = v->batch_start;
         const Frame *of = nullptr;
         vkGetSemaphoreCounterValue(v->dev, v->timeline, &done);
+        vk_mem_readback_drain(v, done);
         for (const Frame &f : v->frames)
             if (f.fence > done && f.staging_end > f.staging_start && f.staging_start < live) live = f.staging_start, of = &f;
         if (head + n - live <= v->staging_size) {
@@ -140,7 +144,78 @@ static void copy_run(Vk *v, VkCommandBuffer cb, const PoolBuf &p, uint64_t off, 
     }
 }
 
+void vk_mem_readback_drain(Vk *v, uint64_t done) {
+    if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
+    plat_mutex_lock(&v->rblock);
+    size_t keep = 0;
+    for (size_t i = 0; i < v->readbacks.size(); i++) {
+        const Vk::Readback &rb = v->readbacks[i];
+        if (rb.fence <= done) {
+            if (rb.is_fill) {
+                uint32_t *d = (uint32_t *)(uintptr_t)rb.dst;
+                for (uint64_t k = 0; k < rb.size / 4; k++) d[k] = rb.fill;
+            } else {
+                memcpy((void *)(uintptr_t)rb.dst, rb.map, rb.size);
+            }
+        } else {
+            if (keep != i) v->readbacks[keep] = rb;
+            keep++;
+        }
+    }
+    v->readbacks.resize(keep);
+    __atomic_store_n(&v->has_readbacks, keep ? 1 : 0, __ATOMIC_RELEASE);
+    plat_mutex_unlock(&v->rblock);
+}
+
+void vk_mem_readback_copy(Vk *v, VkCommandBuffer cb, VkBuffer src, uint64_t src_off, uint64_t dst_addr, uint64_t size,
+                          uint64_t fence) {
+    while (size) {
+        uint64_t part = size > (16ull << 20) ? (16ull << 20) : size, so;
+        uint8_t *m = vk_staging(v, part, &so);
+        if (!m) return;
+        VkBufferCopy c = {src_off, so, part};
+        vkCmdCopyBuffer(cb, src, v->staging, 1, &c);
+        plat_mutex_lock(&v->rblock);
+        v->readbacks.push_back(Vk::Readback{dst_addr, part, fence, m, 0, 0});
+        __atomic_store_n(&v->has_readbacks, 1, __ATOMIC_RELEASE);
+        plat_mutex_unlock(&v->rblock);
+        src_off += part, dst_addr += part, size -= part;
+    }
+}
+
+void vk_mem_readback_staged(Vk *v, uint64_t dst_addr, void *map, uint64_t size, uint64_t fence) {
+    if (!size || !map) return;
+    plat_mutex_lock(&v->rblock);
+    v->readbacks.push_back(Vk::Readback{dst_addr, size, fence, map, 0, 0});
+    __atomic_store_n(&v->has_readbacks, 1, __ATOMIC_RELEASE);
+    plat_mutex_unlock(&v->rblock);
+}
+
+void vk_mem_readback_fill(Vk *v, uint64_t dst_addr, uint64_t size, uint32_t val, uint64_t fence) {
+    size &= ~3ull;
+    if (!size) return;
+    plat_mutex_lock(&v->rblock);
+    v->readbacks.push_back(Vk::Readback{dst_addr, size, fence, nullptr, val, 1});
+    __atomic_store_n(&v->has_readbacks, 1, __ATOMIC_RELEASE);
+    plat_mutex_unlock(&v->rblock);
+}
+
+// Wait for any in-flight GPU readback overlapping [lo, hi) so uploading those pages from guest RAM does not clobber
+// pending GPU writes into the mirror.
+static void drain_overlapping(Vk *v, uint64_t lo, uint64_t hi) {
+    if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
+    uint64_t wait_f = 0;
+    plat_mutex_lock(&v->rblock);
+    for (const Vk::Readback &rb : v->readbacks)
+        if (rb.dst < hi && rb.dst + rb.size > lo && rb.fence > wait_f) wait_f = rb.fence;
+    plat_mutex_unlock(&v->rblock);
+    if (wait_f) vk_wait(v, wait_f);
+}
+
 void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
+    uint64_t done = 0;
+    vkGetSemaphoreCounterValue(v->dev, v->timeline, &done);
+    vk_mem_readback_drain(v, done);
     for (PoolBuf &p : v->pools) {
         if (!p.cpu_visible) continue;
         uint64_t npages = (p.size + 4095) / 4096;
@@ -155,6 +230,7 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
                 if (!told++) vk_log(v, "core: a pool without write tracking (%#llx): it goes up whole every batch", (unsigned long long)p.addr);
             }
             p.need_full = 0;
+            if (!first) drain_overlapping(v, p.addr, p.addr + p.size);
             copy_run(v, cb, p, 0, p.size, got == UINT64_MAX && !first ? 1 : 0);
             continue;
         }
@@ -167,14 +243,21 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
             while (j < got && v->pages[j] == e) e += 4096, j++;
             if (a < p.addr) a = p.addr;
             if (e > p.addr + p.size) e = p.addr + p.size;
-            if (e > a) copy_run(v, cb, p, a - p.addr, e - a, 1);
+            if (e > a) {
+                drain_overlapping(v, a, e);
+                copy_run(v, cb, p, a - p.addr, e - a, 1);
+            }
             i = j;
         }
     }
     for (const CgRange &r : v->host_written) {
         const PoolBuf *p = vk_mem_find(v, r.addr, r.size);
-        if (p && p->cpu_visible) copy_run(v, cb, *p, r.addr - p->addr, r.size, 2);
-        else vk_img_mark_written(v, r.addr, r.size, 1);
+        if (p && p->cpu_visible) {
+            drain_overlapping(v, r.addr, r.addr + r.size);
+            copy_run(v, cb, *p, r.addr - p->addr, r.size, 2);
+        } else {
+            vk_img_mark_written(v, r.addr, r.size, 1);
+        }
     }
     v->host_written.clear();
 }

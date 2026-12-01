@@ -899,8 +899,8 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     // 2. the compute program: the input primitives' emitted vertices (B2) and the draw's arguments (B3)
     vkCmdEndRendering(e.cb);
     vk_barrier_all(e.cb);
-    vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cs->cs_pipe);
     push_set(e, p, cs, VK_PIPELINE_BIND_POINT_COMPUTE);
+    vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cs->cs_pipe);
     vkCmdDispatch(e.cb, groups, I, inst);
     vk_barrier_all(e.cb);
     e.b->barriers += 2, e.b->gs_draws++, e.b->gs_primitives += (uint64_t)P * inst;
@@ -931,7 +931,9 @@ void dispatch(Enc &e, const CgRecHdr *h) {
     const CgRecDispatch *d = (const CgRecDispatch *)(h + 1);
     Program *p = programs_get(e.b->progs, e.s.cprogram);
     e.dispatches++;
-    VkProg *vp = p && p->st[CG_STAGE_CS].present && programs_ready(e.b->progs, e.s.cprogram, e.b->sync) ? (VkProg *)p->be : nullptr;
+    // Always wait for compute shaders in async mode: compute dispatches populate GPU state and CPU readbacks
+    // (culling, indirect args, DistanceField readback counts) that cannot be skipped without leaving stale memory.
+    VkProg *vp = p && p->st[CG_STAGE_CS].present && programs_ready(e.b->progs, e.s.cprogram, 1) ? (VkProg *)p->be : nullptr;
     const char *why = !p ? "unknown" : !p->st[CG_STAGE_CS].present ? "has no compute stage"
                     : !vp ? (p->state == PROG_FAILED ? p->why : "not ready") : nullptr;
     if (!why && !vp->cs_pipe) why = "has no pipeline";
@@ -951,8 +953,9 @@ void dispatch(Enc &e, const CgRecHdr *h) {
     }
     if (!d->ind && (d->x <= 0 || d->y <= 0 || d->z <= 0)) return;
     barrier(e);
-    vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, vp->cs_pipe);
+    // push_set stages inline banks / sinks first (which may flush_midbatch and reset e.cb), so bind the pipeline after.
     push_set(e, p, vp, VK_PIPELINE_BIND_POINT_COMPUTE);
+    vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, vp->cs_pipe);
     if (d->ind) vkCmdDispatchIndirect(e.cb, ib, ioff);
     else vkCmdDispatch(e.cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
     barrier(e);
@@ -1240,9 +1243,9 @@ void transfer(Enc &e, const CgRecHdr *h) {
     switch (h->op) {
     case CG_REC_UPDATE: {
         const CgRecUpdate *u = (const CgRecUpdate *)a;
-        VkBuffer b;
-        VkDeviceSize off, so;
-        uint8_t *s = buf_of(v, u->dst, u->size, &b, &off) ? vk_staging(v, u->size, &so) : nullptr;
+        const PoolBuf *dp = u->size ? vk_mem_find(v, u->dst, u->size) : nullptr;
+        VkDeviceSize so;
+        uint8_t *s = dp ? vk_staging(v, u->size, &so) : nullptr;
         if (!s) break;
         memcpy(s, u + 1, u->size);
         if (e.b->trace) {
@@ -1250,17 +1253,21 @@ void transfer(Enc &e, const CgRecHdr *h) {
             vk_log(v, "core: update %#llx (%llu bytes): %g %g %g %g", (unsigned long long)u->dst, (unsigned long long)u->size,
                    u->size >= 4 ? g[0] : 0.f, u->size >= 8 ? g[1] : 0.f, u->size >= 12 ? g[2] : 0.f, u->size >= 16 ? g[3] : 0.f);
         }
-        VkBufferCopy c = {so, off, u->size};
-        vkCmdCopyBuffer(e.cb, v->staging, b, 1, &c);
+        VkBufferCopy c = {so, u->dst - dp->addr, u->size};
+        vkCmdCopyBuffer(e.cb, v->staging, dp->buf, 1, &c);
+        if (dp->cpu_visible) vk_mem_readback_staged(v, u->dst, s, u->size, e.b->fence);
         break;
     }
     case CG_REC_COPY_BUF: {
         const CgRecCopyBuf *c = (const CgRecCopyBuf *)a;
-        VkBuffer sb, db;
-        VkDeviceSize so, dof;
-        if (c->size && buf_of(v, c->src, c->size, &sb, &so) && buf_of(v, c->dst, c->size, &db, &dof)) {
+        VkBuffer sb;
+        VkDeviceSize so;
+        const PoolBuf *dp = c->size ? vk_mem_find(v, c->dst, c->size) : nullptr;
+        if (c->size && dp && buf_of(v, c->src, c->size, &sb, &so)) {
+            VkDeviceSize dof = c->dst - dp->addr;
             VkBufferCopy r = {so, dof, c->size};
-            vkCmdCopyBuffer(e.cb, sb, db, 1, &r);
+            vkCmdCopyBuffer(e.cb, sb, dp->buf, 1, &r);
+            if (dp->cpu_visible) vk_mem_readback_copy(v, e.cb, sb, so, c->dst, c->size, e.b->fence);
         } else {
             e.unsupported++;
         }
@@ -1271,10 +1278,12 @@ void transfer(Enc &e, const CgRecHdr *h) {
     }
     case CG_REC_FILL_BUF: {
         const CgRecFillBuf *f = (const CgRecFillBuf *)a;
-        VkBuffer b;
-        VkDeviceSize off;
+        const PoolBuf *dp = f->size ? vk_mem_find(v, f->dst, f->size) : nullptr;
         uint64_t fill_sz = f->size & ~3ull;
-        if (fill_sz && buf_of(v, f->dst, f->size, &b, &off) && !(off % 4)) vkCmdFillBuffer(e.cb, b, off, fill_sz, f->value);
+        if (fill_sz && dp && !((f->dst - dp->addr) % 4)) {
+            vkCmdFillBuffer(e.cb, dp->buf, f->dst - dp->addr, fill_sz, f->value);
+            if (dp->cpu_visible) vk_mem_readback_fill(v, f->dst, fill_sz, f->value, e.b->fence);
+        }
         break;
     }
     case CG_REC_COPY_B2I: {
@@ -1623,7 +1632,9 @@ static void *pipe_build(void *self, const PipeDesc &d, int *cache_hit) {
     uint32_t na = 0, nb = 0, streams = 0;
     for (uint32_t i = 0; i < CG_MAX_VERTEX; i++)
         if ((d.attr_mask >> i & 1) && d.attr[i].stream < CG_MAX_VERTEX) {
-            at[na++] = {i, d.attr[i].stream, vk_vertex_format(d.attr[i].format), d.attr[i].offset};
+            VkFormat vf = vk_vertex_format(d.attr[i].format);
+            if (vf == VK_FORMAT_UNDEFINED) continue;
+            at[na++] = {i, d.attr[i].stream, vf, d.attr[i].offset};
             streams |= 1u << d.attr[i].stream;
         }
     VkVertexInputBindingDivisorDescription bdiv[CG_MAX_VERTEX];

@@ -27,7 +27,7 @@ namespace cg {
     X(vkGetPhysicalDeviceFeatures2) X(vkCreateDevice) X(vkGetDeviceProcAddr) X(vkEnumerateDeviceExtensionProperties)   \
     X(vkGetPhysicalDeviceFormatProperties) X(vkDestroySurfaceKHR) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)         \
     X(vkGetPhysicalDeviceSurfaceFormatsKHR) X(vkGetPhysicalDeviceSurfacePresentModesKHR)                              \
-    X(vkGetPhysicalDeviceSurfaceSupportKHR)
+    X(vkGetPhysicalDeviceSurfaceSupportKHR) X(vkCreateDebugUtilsMessengerEXT) X(vkDestroyDebugUtilsMessengerEXT)
 #define CG_VK_DEVICE(X)                                                                                                \
     X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkDeviceWaitIdle) X(vkQueueSubmit2) X(vkQueueWaitIdle)                    \
     X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory)                        \
@@ -185,6 +185,10 @@ struct Vk {
     VkSemaphore timeline = VK_NULL_HANDLE;
     uint64_t submitted = 0;
     PlatMutex qlock;             // the queue: submits, presents and the build thread's c1 uploads
+    struct Readback { uint64_t dst, size, fence; void *map; uint32_t fill; int is_fill; };
+    PlatMutex rblock;
+    std::vector<Readback> readbacks;
+    volatile int32_t has_readbacks = 0;
     // frames in flight
     static const int NFRAMES = 3;
     Frame frames[NFRAMES];
@@ -268,6 +272,7 @@ struct Vk {
     Alloc gpages_a;
     uint64_t gpages_addr = 0, gpages_mapped = 0;
     std::set<uint64_t> traced_pages;   // (diagnosis: the pages uploaded at the traced batch's start)
+    VkDebugUtilsMessengerEXT dbg_messenger = VK_NULL_HANDLE;
 };
 
 // vk_dev.cpp
@@ -300,6 +305,12 @@ const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size);   // the pool h
 uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off);
 // the pages the CPU wrote go up (start of a batch); the images over them are marked dirty
 void vk_mem_upload(Vk *v, VkCommandBuffer cb);
+// GPU writes into cpu_visible pools copied back to guest RAM once their fence completes
+void vk_mem_readback_copy(Vk *v, VkCommandBuffer cb, VkBuffer src, uint64_t src_off, uint64_t dst_addr, uint64_t size,
+                          uint64_t fence);
+void vk_mem_readback_staged(Vk *v, uint64_t dst_addr, void *map, uint64_t size, uint64_t fence);
+void vk_mem_readback_fill(Vk *v, uint64_t dst_addr, uint64_t size, uint32_t val, uint64_t fence);
+void vk_mem_readback_drain(Vk *v, uint64_t done);
 
 // vk_img.cpp
 Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment);   // made (and uploaded) on first use; NULL unsupported

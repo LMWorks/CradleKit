@@ -542,21 +542,18 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             const p_update_ub *s = a;
             CgRecUpdate *r = cg_rec_put(&w, CG_REC_UPDATE, sizeof *r + s->size);
             if (r) r->dst = s->dst, r->size = s->size, memcpy(r + 1, s->data, s->size);
-            fx_add(OP_UPDATE_UB, s, sizeof *s, s->data, s->size);
             break;
         }
         case OP_COPY_B2B: {
             const p_copy_b2b *s = a;
             CgRecCopyBuf *r = PUT(CG_REC_COPY_BUF, CgRecCopyBuf);
             if (r) *r = (CgRecCopyBuf){s->src, s->dst, s->size};
-            fx_add(OP_COPY_B2B, s, sizeof *s, NULL, 0);
             break;
         }
         case OP_CLEAR_BUF: {
             const p_clear_buf *s = a;
             CgRecFillBuf *r = PUT(CG_REC_FILL_BUF, CgRecFillBuf);
             if (r) r->dst = s->addr, r->size = s->size, r->value = s->value;
-            fx_add(OP_CLEAR_BUF, s, sizeof *s, NULL, 0);
             break;
         }
         case OP_COPY_STRIDE: copy_row_stride = ((const p_copy_stride *)a)->stride; break;

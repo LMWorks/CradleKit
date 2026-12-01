@@ -13,11 +13,14 @@ static void be_execute(void *self, Batch &b) { vk_execute(V(self), b); }
 static uint64_t be_fence_done(void *self) {
     uint64_t v = 0;
     vkGetSemaphoreCounterValue(V(self)->dev, V(self)->timeline, &v);
+    vk_mem_readback_drain(V(self), v);
     return v;
 }
 static int be_fence_wait(void *self, uint64_t value, uint64_t timeout_ns) {
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &V(self)->timeline, &value};
-    return vkWaitSemaphores(V(self)->dev, &wi, timeout_ns) == VK_SUCCESS;
+    if (vkWaitSemaphores(V(self)->dev, &wi, timeout_ns) != VK_SUCCESS) return 0;
+    vk_mem_readback_drain(V(self), value);
+    return 1;
 }
 static void be_present(void *self, const CgImage *img, const int crop[4]) {
     Vk *v = V(self);
@@ -42,6 +45,8 @@ static void be_destroy(void *self) {
     Vk *v = V(self);
     if (v->dev) {
         vkDeviceWaitIdle(v->dev);
+        v->readbacks.clear();
+        __atomic_store_n(&v->has_readbacks, 0, __ATOMIC_RELEASE);
         if (!v->sobin_dir.empty())
             vk_log(v, "core: shader objects: %llu stages made from the kept binaries (%s), %llu compiled (%llu sets kept, "
                    "%llu sets' binaries the driver refused)", (unsigned long long)v->sobin_hits, v->sobin_dir.c_str(),

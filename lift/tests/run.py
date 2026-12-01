@@ -19,6 +19,7 @@ silicon Mac it also runs the cases natively (native.py) and lists where Unicorn 
 with UndefinedBehaviorSanitizer (--ubsan) and lists each report by the instruction that reached it.
 """
 import argparse
+import shutil
 import os
 import platform
 import subprocess
@@ -166,6 +167,10 @@ def accuracy(args, env):
             with open(log, 'w') as f:
                 rc = subprocess.run(full, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT, env=env).returncode
             text = log.read_text()
+            # the work folders hold hundreds of MB of cases and records each: gone once the log has the result
+            for d in (ROOT / 'build' / 'test').glob('*'):
+                if d.is_dir() and d.resolve() != args.logs.resolve():
+                    shutil.rmtree(d, ignore_errors=True)
             got = False
             for line in text.splitlines():
                 if line.startswith('ACCURACY ') and be != 'ubsan':

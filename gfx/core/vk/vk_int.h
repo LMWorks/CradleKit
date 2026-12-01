@@ -105,7 +105,7 @@ struct Img {
     VkImageAspectFlags aspects;
     uint32_t layers;
     int dirty;           // its storage was written by the CPU: upload before use
-    int gpu_written;     // drawn into or copied into by the GPU
+    int gpu_written = 0; // drawn into or copied into by the GPU
     uint64_t last_frame = 0;   // Vk::frame_seq when last referenced (for idle eviction)
     uint32_t pool_ref = 0;     // number of descriptor-pool slots currently pointing to this image
     uint8_t astc_bw = 0, astc_bh = 0, astc_srgb = 0;   // ASTC transcoded (the device has no ASTC): the block size

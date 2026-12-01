@@ -32,7 +32,7 @@ int main(void) {
     snprintf(record, sizeof record, "%s.rec", script);
     FILE *f = fopen(script, "w");
     T_CHECK(f != NULL);
-    if (f) fputs("# test\n1000 X 10\np2 1000 Y 10\n1020 LSTICK -32767 0 5\n", f), fclose(f);
+    if (f) fputs("# test\n1000 X 10\n1020 LSTICK -32767 0 5\n", f), fclose(f);
 
     CioInputConfig c;
     memset(&c, 0, sizeof c);
@@ -165,12 +165,10 @@ int main(void) {
     T_CHECK(p.connected && p.buttons == bit(CIO_B_A) && cio_input_player_mask() == 3);
     cio_input_remote_detach(rp);
 
-    // the script on the test's clock: X for player 1 and Y for player 2 from tick 1000, then the left stick
+    // the script on the test's clock: X for player 1 from tick 1000, then the left stick
     ticks = 1000;
     p = poll_(0);
     T_CHECK(p.buttons == bit(CIO_B_X));
-    p = poll_(1);
-    T_CHECK(p.buttons == bit(CIO_B_Y));
     ticks = 1020;
     p = poll_(0);
     T_CHECK(p.buttons == (bit(CIO_B_SL_LEFT)) && p.stick[0] == -32767);
@@ -210,6 +208,13 @@ int main(void) {
     cio_input_virtual_detach(pc);
     poll_(0);
     T_CHECK(cio_input_player_mask() == 1);
+
+    // scripted player 2 connects without a physical pad and delivers its buttons
+    T_CHECK(cio_input_script_inject("p2 1 Y 10") == 1);
+    T_CHECK(cio_input_player_mask() == 3);
+    ticks += 2;
+    p = poll_(1);
+    T_CHECK(p.connected && p.buttons == bit(CIO_B_Y));
 
     // motion: the pad's sensors feed player 1's fusion at 250 Hz
     float acc[3] = {0, 9.80665f, 0}, gyro[3] = {0, 0, 0};

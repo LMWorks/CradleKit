@@ -283,7 +283,7 @@ typedef struct {
     int connected;           // the player has a device (player 0: always)
 } CioPoll;
 void cio_input_poll(int player, int flags, CioPoll *out);
-uint32_t cio_input_player_mask(void);              // bit p: player p has a device (bit 0 always)
+uint32_t cio_input_player_mask(void);              // bit p: player p has a device or scripted input (bit 0 always)
 int cio_input_pad_read(uint64_t *buttons, int32_t stick[2]);   // player 1's gamepad alone (menus); 0 without one
 
 // Blocks: the text entry (cio_swkbd) and the in-game menu each hold the game's input; after they close nothing

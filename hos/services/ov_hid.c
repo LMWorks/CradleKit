@@ -25,7 +25,7 @@
 enum { STYLE_FULL_KEY = 1u << 0, STYLE_HANDHELD = 1u << 1, STYLE_JOY_DUAL = 1u << 2 };
 enum { STYLE_INDEX_FULL_KEY = 3, STYLE_INDEX_HANDHELD = 4 };
 enum { ATTR_CONNECTED = 1u << 0, ATTR_WIRED = 1u << 1 };
-enum { ID_HANDHELD = 0x20 };
+enum { ID_HANDHELD = 0x20, BIT_HANDHELD = 8 };
 
 // NpadFullKeyState, NpadHandheldState, NpadJoy*State: one 0x28-byte layout
 typedef struct { int64_t sampling; uint64_t buttons; int32_t lx, ly, rx, ry; uint32_t attributes, pad; } NpadState;
@@ -35,12 +35,17 @@ typedef struct { uint32_t type, position; } VibrationDeviceInfo;   // 1 linear r
 
 static PlatMutex lock = PLAT_MUTEX_INIT;
 static uint32_t supported_styles = STYLE_FULL_KEY | STYLE_HANDHELD;
+static uint32_t supported_ids = ~0u, disconnected;   // bits 0..7: npad ids 0..7, bit 8: handheld
+static int multi;                                     // ShowControllerSupport granted two or more players
+static int8_t assigned[CIO_MAX_PLAYERS] = {0, 1, 2, 3, 4, 5, 6, 7};
 static int32_t hold_type = 1, comm_mode, handheld_mode;   // hold type 1: horizontal (the SDK's default)
 static int64_t sampling = 1;
 
-static uint32_t pad_id(void) { return ov_handheld() ? ID_HANDHELD : 0; }
-static uint32_t pad_style(void) { return ov_handheld() ? STYLE_HANDHELD : STYLE_FULL_KEY; }
-static uint32_t style_index(void) { return ov_handheld() ? STYLE_INDEX_HANDHELD : STYLE_INDEX_FULL_KEY; }
+static int on_handheld(void) { return ov_handheld() && !multi; }
+static uint32_t pad_id(void) { return on_handheld() ? ID_HANDHELD : 0; }
+static uint32_t pad_style(void) { return on_handheld() ? STYLE_HANDHELD : STYLE_FULL_KEY; }
+static uint32_t style_index(void) { return on_handheld() ? STYLE_INDEX_HANDHELD : STYLE_INDEX_FULL_KEY; }
+static int id_bit(uint32_t id) { return id == ID_HANDHELD ? BIT_HANDHELD : id < CIO_MAX_PLAYERS ? (int)id : -1; }
 
 // ---- the input library: started on the first hid call
 static void io_log(void *user, const char *line) { (void)user, rt_log("%s", line); }
@@ -75,7 +80,7 @@ static void start_once(void *arg) {
     (void)arg;
     hos_io_hooks();
     CioInputConfig cfg = {0};
-    cfg.max_players = 1;
+    cfg.max_players = CIO_MAX_PLAYERS;
     cfg.player1_hot_swap = 1;
     cfg.script_path = cfg_get("INPUT_SCRIPT");
     cfg.clock_ticks = script_ticks, cfg.clock_world_us = script_world_us;   // game time: scripts replay the same
@@ -84,8 +89,9 @@ static void start_once(void *arg) {
     cio_input_options_default(&o);
     o.disabled = cfg_get("INPUT") && !strcmp(cfg_get("INPUT"), "none");
     cio_input_set_options(&o);
-    rt_log("hid: %s, player 1 %s (id %#x)", real ? "gamepads and keyboard" : "keyboard only",
-           ov_handheld() ? "handheld" : "full-key", pad_id());
+    uint32_t mask = cio_input_player_mask();
+    rt_log("hid: %s, player 1 %s (id %#x), %d players", real ? "gamepads and keyboard" : "keyboard only",
+           ov_handheld() ? "handheld" : "full-key", pad_id(), __builtin_popcount(mask));
 }
 
 static void start(void) {
@@ -99,19 +105,34 @@ static const uint32_t *need_id(Cpu *c, int i, const char *fn) {
     return id;
 }
 
-static int ours(uint32_t id) { return id == pad_id(); }
+// The player (0..CIO_MAX_PLAYERS-1) connected on npad id, or -1 if none.
+static int id_player(uint32_t id, uint32_t *style) {
+    start();
+    uint32_t mask = cio_input_player_mask();
+    plat_mutex_lock(&lock);
+    int bit = id_bit(id), hh = on_handheld();
+    int slot = hh ? (id == ID_HANDHELD ? 0 : -1) : (id < CIO_MAX_PLAYERS ? (int)id : -1);
+    int p = -1;
+    if (slot >= 0 && bit >= 0 && (supported_ids >> bit & 1) && !(disconnected >> bit & 1)) {
+        int cand = assigned[slot];
+        if (cand >= 0 && cand < CIO_MAX_PLAYERS && (mask >> cand & 1)) p = cand;
+    }
+    if (p >= 0 && style) *style = hh ? STYLE_HANDHELD : STYLE_FULL_KEY;
+    plat_mutex_unlock(&lock);
+    return p;
+}
 
-// The state of player 1 now, a new sampling number per read.
-static void poll(NpadState *s) {
+// The state of a player now, a new sampling number per read.
+static void poll(int player, int handheld, NpadState *s) {
     start();
     CioPoll p;
-    cio_input_poll(0, 0, &p);
+    cio_input_poll(player, 0, &p);
     plat_mutex_lock(&lock);
     s->sampling = sampling++;
     plat_mutex_unlock(&lock);
     s->buttons = p.buttons;
     s->lx = p.stick[0], s->ly = p.stick[1], s->rx = p.stick[2], s->ry = p.stick[3];
-    s->attributes = ATTR_CONNECTED | (ov_handheld() ? ATTR_WIRED : 0);
+    s->attributes = ATTR_CONNECTED | (handheld ? ATTR_WIRED : 0);
     s->pad = 0;
 }
 
@@ -125,9 +146,25 @@ static void ov_set_styles(Cpu *c) {
 }
 static void ov_get_styles(Cpu *c) { ret_x(c, supported_styles); }
 // void SetSupportedNpadIdType(const NpadIdType *, size_t)
-static void ov_supported_ids(Cpu *c) { (void)c; }
+static void ov_supported_ids(Cpu *c) {
+    const uint32_t *ids = arg_p(c, 0);
+    uint64_t n = arg_x(c, 1);
+    if (!ids || !n || n > 10) return;
+    uint32_t m = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        int bit = id_bit(ids[i]);
+        if (bit >= 0) m |= 1u << bit;
+    }
+    plat_mutex_lock(&lock);
+    supported_ids = m;
+    plat_mutex_unlock(&lock);
+}
 // NpadStyleSet GetNpadStyleSet(const NpadIdType &id)
-static void ov_style_set(Cpu *c) { ret_x(c, ours(*need_id(c, 0, "GetNpadStyleSet")) ? pad_style() : 0); }
+static void ov_style_set(Cpu *c) {
+    uint32_t style = 0;
+    int p = id_player(*need_id(c, 0, "GetNpadStyleSet"), &style);
+    ret_x(c, p >= 0 ? (supported_styles & style) : 0);
+}
 
 // GetNpadState(<State> *out, const NpadIdType &id) and GetNpadStates(<State> *out, int count, const NpadIdType &id):
 // want is the overload's style (0 for the Joy-Con overloads, never connected); one state, the newest.
@@ -137,7 +174,9 @@ static void npad_state(Cpu *c, uint32_t want, int many) {
     const uint32_t *id = need_id(c, many ? 2 : 1, "GetNpadState");
     if (!out || count <= 0) { if (many) ret_x(c, 0); return; }
     NpadState s = {0};
-    if (want && want == pad_style() && ours(*id)) poll(&s);
+    uint32_t style = 0;
+    int p = want ? id_player(*id, &style) : -1;
+    if (p >= 0 && want == style && (supported_styles & want)) poll(p, style == STYLE_HANDHELD, &s);
     else s.sampling = sampling;
     *out = s;
     if (many) ret_x(c, 1);
@@ -161,8 +200,28 @@ static void ov_void(Cpu *c) { (void)c; }
 static void ov_result_ok(Cpu *c) { ret_x(c, 0); }
 // bool SetNpadJoyAssignmentModeSingle(NpadIdType *out, const NpadIdType &, NpadJoyDeviceType): no Joy-Con to split
 static void ov_single_out(Cpu *c) { ret_x(c, 0); }
-// u64 GetPlayerLedPattern(const NpadIdType &): player 1's LED
-static void ov_led(Cpu *c) { (void)c, ret_x(c, 1); }
+// u64 GetPlayerLedPattern(const NpadIdType &): player 1..4 LEDs
+static void ov_led(Cpu *c) {
+    uint32_t id = *need_id(c, 0, "GetPlayerLedPattern");
+    ret_x(c, id < 4 ? (1ull << id) : 1ull);
+}
+// void SwapNpadAssignment(const NpadIdType &, const NpadIdType &)
+static void ov_swap(Cpu *c) {
+    uint32_t a = *need_id(c, 0, "SwapNpadAssignment"), b = *need_id(c, 1, "SwapNpadAssignment");
+    if (a >= CIO_MAX_PLAYERS || b >= CIO_MAX_PLAYERS) return;
+    plat_mutex_lock(&lock);
+    int8_t t = assigned[a];
+    assigned[a] = assigned[b], assigned[b] = t;
+    plat_mutex_unlock(&lock);
+}
+// void DisconnectNpad(const NpadIdType &)
+static void ov_disconnect(Cpu *c) {
+    int bit = id_bit(*need_id(c, 0, "DisconnectNpad"));
+    if (bit < 0) return;
+    plat_mutex_lock(&lock);
+    disconnected |= 1u << bit;
+    plat_mutex_unlock(&lock);
+}
 // Result GetNpadControllerColor(NpadControllerColor *main[, *sub], const NpadIdType &): a dark grey controller
 static void ov_color(Cpu *c) {
     uint32_t *m = arg_p(c, 0);
@@ -184,18 +243,31 @@ static void ov_bind_style_event(Cpu *c) {
     kern_signal_system_event(ev);
 }
 
-// Result ShowControllerSupport([ControllerSupportResultInfo *out,] const ControllerSupportArg &): the controller is
-// connected already; the applet returns at once with player 1. ControllerSupportResultInfo {s8 players; u32 id}.
-static void ov_controller_support(Cpu *c) {
-    uint8_t *out = arg_p(c, 0);
+// Result ShowControllerSupport([ControllerSupportResultInfo *out,] const ControllerSupportArg &): the controllers are
+// already connected; the applet returns at once with contiguous connected players up to the arg's maximum.
+// ControllerSupportArg {s8 min, max; ...}; ControllerSupportResultInfo {s8 players; u32 id}.
+static void controller_support(Cpu *c, uint8_t *out, const int8_t *arg) {
+    start();
+    int lo = arg && arg[0] >= 1 ? arg[0] : 1;
+    int hi = arg && arg[1] >= 1 && arg[1] <= CIO_MAX_PLAYERS ? arg[1] : CIO_MAX_PLAYERS;
+    uint32_t mask = cio_input_player_mask();
+    int have = 0;
+    while (have < hi && (mask >> have & 1)) have++;
+    int players = have >= lo ? have : 0;
+    plat_mutex_lock(&lock);
+    if (players) multi = players > 1, disconnected = 0;
+    uint32_t id = pad_id();
+    plat_mutex_unlock(&lock);
+    rt_log("hid: controller applet asks for %d-%d players, %d connected -> %d players", lo, hi, have, players);
     if (out) {
         memset(out, 0, 8);
-        out[0] = 1;
-        uint32_t id = pad_id();
+        out[0] = (uint8_t)players;
         memcpy(out + 4, &id, 4);
     }
     ret_x(c, 0);
 }
+static void ov_controller_support(Cpu *c) { controller_support(c, arg_p(c, 0), arg_p(c, 1)); }
+static void ov_controller_support_arg(Cpu *c) { controller_support(c, NULL, arg_p(c, 0)); }
 
 // ---- touch screen and gestures: nothing is touched
 // GetTouchScreenState<N>(TouchScreenState<N> *out) and GetTouchScreenStates<N>(out, int count) for N = 1..16: the
@@ -221,7 +293,7 @@ static void ov_six_handles(Cpu *c) {
     uint32_t *out = arg_p(c, 0);
     int count = (int)arg_x(c, 1);
     uint32_t id = *need_id(c, 2, "GetSixAxisSensorHandles");
-    if (!out || count <= 0 || !ours(id)) { ret_x(c, 0); return; }
+    if (!out || count <= 0 || id_player(id, NULL) < 0) { ret_x(c, 0); return; }
     out[0] = handle_of(id, 2);
     ret_x(c, 1);
 }
@@ -234,9 +306,10 @@ static void six_rest(CioSixAxis *s) {
     s->attributes = 1;
 }
 
-static int six_read(CioSixAxis *out, int max) {
+static int six_read(const uint32_t *h, CioSixAxis *out, int max) {
     start();
-    CioMotion *m = cio_input_motion(0);
+    int player = h ? id_player((*h >> 8) & 0xff, NULL) : 0;
+    CioMotion *m = player >= 0 ? cio_input_motion(player) : NULL;
     int n = m ? cio_motion_read(m, out, max, plat_now_ns()) : 0;
     if (n <= 0) {
         six_rest(out);
@@ -250,12 +323,12 @@ static int six_read(CioSixAxis *out, int max) {
 // int count, handle)
 static void ov_six_state(Cpu *c) {
     CioSixAxis *out = arg_p(c, 0);
-    if (out) six_read(out, 1);
+    if (out) six_read(arg_p(c, 1), out, 1);
 }
 static void ov_six_states(Cpu *c) {
     CioSixAxis *out = arg_p(c, 0);
     int count = (int)arg_x(c, 1);
-    ret_x(c, out && count > 0 ? (uint64_t)six_read(out, count < 32 ? count : 32) : 0);
+    ret_x(c, out && count > 0 ? (uint64_t)six_read(arg_p(c, 2), out, count < 32 ? count : 32) : 0);
 }
 static void ov_six_start(Cpu *c) { (void)c, start(), cio_input_motion_start(); }
 static void ov_true(Cpu *c) { ret_x(c, 1); }   // IsSixAxisSensorAtRest, IsSixAxisSensorFusionEnabled
@@ -273,7 +346,7 @@ static void ov_vib_handles(Cpu *c) {
     uint32_t *out = arg_p(c, 0);
     int count = (int)arg_x(c, 1);
     uint32_t id = *need_id(c, 2, "GetVibrationDeviceHandles");
-    if (!out || count <= 0 || !ours(id)) { ret_x(c, 0); return; }
+    if (!out || count <= 0 || id_player(id, NULL) < 0) { ret_x(c, 0); return; }
     int n = count < 2 ? count : 2;
     for (int i = 0; i < n; i++) out[i] = handle_of(id, (uint32_t)i);
     ret_x(c, (uint64_t)n);
@@ -284,7 +357,7 @@ static void ov_vib_info(Cpu *c) {
     if (out) out->type = 1, out->position = h ? (*h >> 16 & 1) : 0;
 }
 
-static VibrationValue vib_last[2] = {{0, 160, 0, 320}, {0, 160, 0, 320}};
+static VibrationValue vib_last[CIO_MAX_PLAYERS][2];
 static float clamp01(float v) { return v > 0 ? (v < 1 ? v : 1) : 0; }   // NaN -> 0
 
 // The two sides onto the heavy (low band) and light (high band) motor, the stronger side driving each; every send lasts
@@ -293,14 +366,16 @@ static void vib_send(Cpu *c) {
     const uint32_t *h = arg_p(c, 0);
     const VibrationValue *v = arg_p(c, 1);
     if (!h || !v) return;
+    int player = id_player((*h >> 8) & 0xff, NULL);
+    if (player < 0 || player >= CIO_MAX_PLAYERS) return;
     int side = *h >> 16 & 1;
     plat_mutex_lock(&lock);
-    vib_last[side] = *v;
-    float lo = fmaxf(clamp01(vib_last[0].amp_low), clamp01(vib_last[1].amp_low));
-    float hi = fmaxf(clamp01(vib_last[0].amp_high), clamp01(vib_last[1].amp_high));
+    vib_last[player][side] = *v;
+    float lo = fmaxf(clamp01(vib_last[player][0].amp_low), clamp01(vib_last[player][1].amp_low));
+    float hi = fmaxf(clamp01(vib_last[player][0].amp_high), clamp01(vib_last[player][1].amp_high));
     plat_mutex_unlock(&lock);
     start();
-    cio_input_rumble(0, cio_rumble_motor(lo, 0.6f, 1.3f), cio_rumble_motor(hi, 0.6f, 1.3f), lo > 0 || hi > 0 ? 250 : 0);
+    cio_input_rumble(player, cio_rumble_motor(lo, 0.6f, 1.3f), cio_rumble_motor(hi, 0.6f, 1.3f), lo > 0 || hi > 0 ? 250 : 0);
 }
 static void ov_vib_send(Cpu *c) { vib_send(c); }
 // void GetActualVibrationValue(VibrationValue *out, const VibrationDeviceHandle &): the last value sent
@@ -308,9 +383,12 @@ static void ov_vib_actual(Cpu *c) {
     VibrationValue *out = arg_p(c, 0);
     const uint32_t *h = arg_p(c, 1);
     if (!out) return;
+    int player = h ? id_player((*h >> 8) & 0xff, NULL) : 0;
+    if (player < 0 || player >= CIO_MAX_PLAYERS) player = 0;
     plat_mutex_lock(&lock);
-    *out = vib_last[h ? (*h >> 16 & 1) : 0];
+    VibrationValue v = vib_last[player][h ? (*h >> 16 & 1) : 0];
     plat_mutex_unlock(&lock);
+    *out = v.freq_low || v.freq_high ? v : (VibrationValue){0, 160, 0, 320};
 }
 
 #define HID(sym, fn) HOST_OVERRIDE("_ZN2nn3hid" sym, fn)
@@ -343,16 +421,16 @@ HID("30SetNpadJoyAssignmentModeSingleERKj", ov_void);
 HID("30SetNpadJoyAssignmentModeSingleERKjNS0_17NpadJoyDeviceTypeE", ov_void);
 HID("30SetNpadJoyAssignmentModeSingleEPjRKjNS0_17NpadJoyDeviceTypeE", ov_single_out);
 HID("23MergeSingleJoyAsDualJoyERKjS2_", ov_result_ok);
-HID("18SwapNpadAssignmentERKjS2_", ov_void);
+HID("18SwapNpadAssignmentERKjS2_", ov_swap);
 HID("21StartLrAssignmentModeEv", ov_void);
 HID("20StopLrAssignmentModeEv", ov_void);
-HID("14DisconnectNpadERKj", ov_void);
+HID("14DisconnectNpadERKj", ov_disconnect);
 HID("19GetPlayerLedPatternERKj", ov_led);
 HID("22GetNpadControllerColorEPNS0_19NpadControllerColorERKj", ov_color);
 HID("22GetNpadControllerColorEPNS0_19NpadControllerColorES2_RKj", ov_color2);
 HID("27BindNpadStyleSetUpdateEventERKjPNS_2os15SystemEventTypeENS3_14EventClearModeE", ov_bind_style_event);
 HID("21ShowControllerSupportEPNS0_27ControllerSupportResultInfoERKNS0_20ControllerSupportArgE", ov_controller_support);
-HID("21ShowControllerSupportERKNS0_20ControllerSupportArgE", ov_result_ok);
+HID("21ShowControllerSupportERKNS0_20ControllerSupportArgE", ov_controller_support_arg);
 HID("24ShowControllerStrapGuideEv", ov_result_ok);
 HID("28ShowControllerFirmwareUpdateERKNS0_27ControllerFirmwareUpdateArgE", ov_result_ok);
 HID("16GetGestureStatesEPNS0_12GestureStateEi", ov_none);

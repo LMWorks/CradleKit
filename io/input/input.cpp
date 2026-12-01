@@ -96,6 +96,7 @@ uint64_t g_mouse_direct_frame = ~0ull;
 PlatMutex g_script_lock = PLAT_MUTEX_INIT;
 CioScriptEv *g_ev;
 int g_nev, g_cap_ev, g_script_state, g_script_mixed, g_script_done, g_wait_armed = -1;
+uint32_t g_script_players;   // bit p: the script has events for player p + 1
 PlatMutex g_wait_file_lock = PLAT_MUTEX_INIT;
 char g_wait_file_buf[64];
 volatile int32_t g_wait_file_active;
@@ -477,10 +478,12 @@ void script_add(const CioScriptEv &e) {
         g_ev = n, g_cap_ev = cap;
     }
     g_ev[g_nev++] = e;
+    if (!e.wait && e.player >= 0 && e.player < CIO_MAX_PLAYERS) g_script_players |= 1u << e.player;
 }
 
 void script_load(void) {
     g_script_state = 1;
+    g_script_players = 0;
     if (!g_script_path[0]) return;
     FILE *f = fopen(g_script_path, "r");
     if (!f) {
@@ -520,9 +523,10 @@ int wait_met(const CioScriptEv *e, int i, int64_t w) {
     return e->wait == CIO_SCRIPT_WAIT_WORLD ? w >= 0 : e->wait == CIO_SCRIPT_WAIT_FILE && g_wait_file_hit;
 }
 
-void script_apply(int player, uint64_t *b, int32_t sl[2], int32_t sr[2]) {
+void script_apply(int player, uint64_t *b, int32_t sl[2], int32_t sr[2], int *connected) {
     cio::Lock l(&g_script_lock);
     if (!g_script_state) script_load();
+    if (connected && player >= 0 && player < CIO_MAX_PLAYERS && (g_script_players >> player & 1)) *connected = 1;
     if (!g_nev) return;
     uint64_t fr = frames(), tick = ticks();
     int64_t w = world_us();
@@ -846,7 +850,7 @@ extern "C" void cio_input_poll(int player, int flags, CioPoll *out) {
     int32_t st[4];
     if (player == 0) {
         plat_mutex_unlock(&g_lock);
-        script_apply(0, &b, sl, sr);
+        script_apply(0, &b, sl, sr, &connected);
         rec_apply(b, sl, sr);
         plat_mutex_lock(&g_lock);
         st[0] = sl[0], st[1] = sl[1], st[2] = sr[0], st[3] = sr[1];
@@ -864,7 +868,7 @@ extern "C" void cio_input_poll(int player, int flags, CioPoll *out) {
         plat_mutex_unlock(&g_lock);
     } else {
         plat_mutex_unlock(&g_lock);
-        script_apply(player, &b, sl, sr);
+        script_apply(player, &b, sl, sr, &connected);
     }
     stick_bits(&b, sl[0], sl[1], CIO_B_SL_LEFT);
     stick_bits(&b, sr[0], sr[1], CIO_B_SR_LEFT);
@@ -883,11 +887,20 @@ extern "C" void cio_input_poll(int player, int flags, CioPoll *out) {
 }
 
 extern "C" uint32_t cio_input_player_mask(void) {
-    cio::Lock l(&g_lock);
-    start_locked();
     uint32_t m = 1;
-    for (int p = 1; p < g_max_players; p++)
-        if (g_players[p].dev || g_players[p].remote || (p == 1 && g_live[1].path[0])) m |= 1u << p;
+    int max_p;
+    {
+        cio::Lock l(&g_lock);
+        start_locked();
+        max_p = g_max_players;
+        for (int p = 1; p < max_p; p++)
+            if (g_players[p].dev || g_players[p].remote || (p == 1 && g_live[1].path[0])) m |= 1u << p;
+    }
+    {
+        cio::Lock sl(&g_script_lock);
+        if (!g_script_state) script_load();
+        m |= g_script_players & ((1u << max_p) - 1);
+    }
     return m;
 }
 

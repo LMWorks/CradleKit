@@ -471,13 +471,14 @@ There is no per-slot binding of textures, no generation switch in the core and n
 
 A stage that reads memory through an address it found in its own data, which no bound buffer holds (NVN 2's storage
 buffers in graphics stages: address and size in the game's uniform data; the pointers compute follows), goes through
-the translator's guest page table (gfx/shader/README.md). `CgCoreConfig.guest_window` gives its two windows of GPU
-addresses; hos/nvn gives the heap (where the game's CPU-visible pools are; at most 16 GiB) and the first 8 GiB of its
-GPU-only window (`CORE_GUEST_PAGES=0`: none). The back end then makes every pool with a buffer device address, keeps a
-host-visible table of one u64 a 4 KiB page of the windows (a mapped page: its pool's device address; else 0, read as
-zeros), written when pools come and go, and pushes the table's address to every stage at
-`CG_SHADER_PUSH_GUEST_PAGES`. Raging Loop and Orbitals: 40 MiB of table (12 GiB of heap, 8 GiB of GPU-only window).
-Stores through it stay off (the translator's `RX_VK_FOLLOW_STORES`).
+the translator's two-level 4 KiB guest page table (gfx/shader/README.md) covering `[0, 1 TiB)` of guest GPU addresses.
+`CgCoreConfig.guest_pages` enables it; hos/nvn turns it on unless `CORE_GUEST_PAGES=0`. The back end then makes every
+pool with a buffer device address, allocates a 2 MiB host-visible L1 root table (262,144 u64 entries, one per 4 MiB
+chunk), allocates 8 KiB L2 leaf tables (1,024 u64 entries, one per 4 KiB page) on demand from 1 MiB host-visible BDA
+slabs as pools are added and removed (mapped page: its pool's device address; else 0, read as zeros), and pushes L1's
+device address to every stage at `CG_SHADER_PUSH_GUEST_PAGES`. Because no host ASLR addresses are baked into translated
+SPIR-V, disk caches stay valid across runs, and sparse alias regions at arbitrary offsets cost only ~8–10 MiB instead
+of flat fixed windows. Stores through it stay off (the translator's `RX_VK_FOLLOW_STORES`).
 
 What the devices offer the pools (2026-12-01, `VkPhysicalDeviceVulkan12Features` / `Properties`): every one has
 runtime descriptor arrays, partially bound and variable-count bindings, non-uniform indexing and update after bind for

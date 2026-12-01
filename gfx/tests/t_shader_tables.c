@@ -52,17 +52,12 @@ static uint32_t storage_buffers(const CgShaderReflection *rf) {
     return n;
 }
 
-// One host: pools on or off, the cap, optional 3-window guest page table. Returns the child's checks' result (0: all passed)
-static int run(int pools, uint32_t cap, int three_win) {
+// One host: pools on or off, the cap. Returns the child's checks' result (0: all passed)
+static int run(int pools, uint32_t cap) {
     CgShaderHost host;
     memset(&host, 0, sizeof host);
     host.texture_pools = (uint8_t)pools;
     host.max_storage_buffers = cap;
-    if (three_win) {
-        host.guest_pages_base[0] = 0x1000000000ull, host.guest_pages_bytes[0] = 12ull << 30;
-        host.guest_pages_base[1] = 0x7a00000000ull, host.guest_pages_bytes[1] = 12ull << 30;
-        host.guest_pages_base[2] = 0x8000000000ull, host.guest_pages_bytes[2] = 8ull << 30;
-    }
     cg_shader_set_host(&host);
     uint8_t ctl[CG_SHADER_CONTROL_SIZE], code[N_INSNS * 16];
     memset(ctl, 0, sizeof ctl);
@@ -97,7 +92,7 @@ static int run(int pools, uint32_t cap, int three_win) {
         const uint32_t *spv = cg_shader_spirv(r, &words);
         if (dir && spv) {
             char path[512];
-            snprintf(path, sizeof path, "%s/%s", dir, three_win ? "storage_table_3win.spv" : "storage_table.spv");
+            snprintf(path, sizeof path, "%s/storage_table.spv", dir);
             FILE *f = fopen(path, "wb");
             if (f) fwrite(spv, 4, words, f), fclose(f);
         }
@@ -112,13 +107,13 @@ static int run(int pools, uint32_t cap, int three_win) {
 }
 
 int main(void) {
-    static const struct { int pools; uint32_t cap; int three_win; } kHosts[] = {
-        {1, 0, 0}, {1, 0, 1}, {1, 2, 0}, {1, 3, 0}, {0, 0, 0}};
+    static const struct { int pools; uint32_t cap; } kHosts[] = {
+        {1, 0}, {1, 2}, {1, 3}, {0, 0}};
     for (size_t i = 0; i < sizeof kHosts / sizeof kHosts[0]; i++) {
         fflush(stdout);
         const pid_t pid = fork();
         if (pid == 0) {
-            const int failed = run(kHosts[i].pools, kHosts[i].cap, kHosts[i].three_win);
+            const int failed = run(kHosts[i].pools, kHosts[i].cap);
             fflush(stdout), fflush(stderr);
             _exit(failed);
         }

@@ -1083,15 +1083,10 @@ void EmitContext::DefineWriteStorageCasLoopFunction(const Info& info) {
     write_storage_cas_loop_func = func;
 }
 
-// (longshot) The page table of guest memory for pointers no bound buffer holds: 4 KB pages from this base, a device address each
-// ((cradlekit) the windows are the host's, CgShaderHost.guest_pages_*: these are their defaults, mma_layout.h)
-#define kGuestPagesBase (guest_pages_window[0][0])
-#define kGuestPagesBytes (guest_pages_window[0][1])
-// (a second and third window, their entries after the previous ones': the alias region and GPU-only pools)
-#define kGuestPagesBase2 (guest_pages_window[1][0])
-#define kGuestPagesBytes2 (guest_pages_window[1][1])
-#define kGuestPagesBase3 (guest_pages_window[2][0])
-#define kGuestPagesBytes3 (guest_pages_window[2][1])
+// Two-level 4 KiB guest page table covering [0, 1 TiB) (40-bit guest address space):
+// L1: 262,144 u64 entries (2 MiB, indexed by addr >> 22) -> L2 device address or 0.
+// L2: 1,024 u64 entries (8 KiB, indexed by (addr >> 12) & 0x3ff) -> 4 KiB page device address or 0.
+constexpr u64 kGuestPagesLimit = u64{1} << 40;
 
 void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
     if (!info.uses_global_memory || !profile.support_int64) {
@@ -1159,39 +1154,36 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
         const Id table{wants_guest_pages && rescaling_push_constants.value != 0
                            ? OpLoad(U64, OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U64), rescaling_push_constants,
                                                        Const(guest_pages_member_index)))
-                           : Constant(U64, u64{0})};   // (pushed: the table's device address, 0 for none)
-        const Id offset_a{OpISub(U64, addr, Constant(U64, u64{kGuestPagesBase}))};
-        const Id offset_b{OpISub(U64, addr, Constant(U64, u64{kGuestPagesBase2}))};
-        const Id in_a{OpULessThan(U1, offset_a, Constant(U64, u64{kGuestPagesBytes}))};
-        const Id in_b{OpULessThan(U1, offset_b, Constant(U64, u64{kGuestPagesBytes2}))};
-        const Id page_b{OpIAdd(U64, OpShiftRightLogical(U64, offset_b, Const(12U)), Constant(U64, u64{kGuestPagesBytes >> 12}))};
-        Id page_index{OpSelect(U64, in_a, OpShiftRightLogical(U64, offset_a, Const(12U)), page_b)};
-        Id in_any{OpLogicalOr(U1, in_a, in_b)};
-        if (kGuestPagesBytes3) {
-            const Id offset_c{OpISub(U64, addr, Constant(U64, u64{kGuestPagesBase3}))};
-            const Id in_c{OpULessThan(U1, offset_c, Constant(U64, u64{kGuestPagesBytes3}))};
-            const Id page_c{OpIAdd(U64, OpShiftRightLogical(U64, offset_c, Const(12U)),
-                                   Constant(U64, u64{(kGuestPagesBytes >> 12) + (kGuestPagesBytes2 >> 12)}))};
-            page_index = OpSelect(U64, in_any, page_index, page_c);
-            in_any = OpLogicalOr(U1, in_any, in_c);
-        }
+                           : Constant(U64, u64{0})};   // (pushed: L1 root table's device address, 0 for none)
+        const Id in_range{OpULessThan(U1, addr, Constant(U64, kGuestPagesLimit))};
         const Id fits{OpULessThanEqual(U1, OpBitwiseAnd(U64, addr, Constant(U64, u64{0xfff})), Constant(U64, u64{0x1000 - size}))};
-        const Id inside{OpLogicalAnd(U1, OpLogicalAnd(U1, in_any, OpINotEqual(U1, table, Constant(U64, u64{0}))), fits)};
-        const Id then_label{OpLabel()};
+        const Id inside{OpLogicalAnd(U1, OpLogicalAnd(U1, in_range, OpINotEqual(U1, table, Constant(U64, u64{0}))), fits)};
+        const Id l1_label{OpLabel()};
         const Id else_label{OpLabel()};
         OpSelectionMerge(else_label, spv::SelectionControlMask::MaskNone);
-        OpBranchConditional(inside, then_label, else_label);
-        AddLabel(then_label);
-        const Id slot{OpIAdd(U64, table, OpShiftLeftLogical(U64, page_index, Const(3U)))};
-        const Id page{psb_load(U64, slot, 8U)};
-        const Id mapped{OpINotEqual(U1, page, Constant(U64, u64{0}))};   // (before the merge: it must stand right before its branch)
+        OpBranchConditional(inside, l1_label, else_label);
+        AddLabel(l1_label);
+        const Id l1_slot{OpIAdd(U64, table, OpShiftLeftLogical(U64, OpShiftRightLogical(U64, addr, Const(22U)), Const(3U)))};
+        const Id l2{psb_load(U64, l1_slot, 8U)};
+        const Id has_l2{OpINotEqual(U1, l2, Constant(U64, u64{0}))};   // (before the merge: it must stand right before its branch)
+        const Id l2_label{OpLabel()};
+        const Id miss_l1_label{OpLabel()};
+        OpSelectionMerge(miss_l1_label, spv::SelectionControlMask::MaskNone);
+        OpBranchConditional(has_l2, l2_label, miss_l1_label);
+        AddLabel(l2_label);
+        const Id l2_idx{OpBitwiseAnd(U64, OpShiftRightLogical(U64, addr, Const(12U)), Constant(U64, u64{0x3ff}))};
+        const Id l2_slot{OpIAdd(U64, l2, OpShiftLeftLogical(U64, l2_idx, Const(3U)))};
+        const Id page{psb_load(U64, l2_slot, 8U)};
+        const Id mapped{OpINotEqual(U1, page, Constant(U64, u64{0}))};
         const Id hit_label{OpLabel()};
-        const Id miss_label{OpLabel()};
-        OpSelectionMerge(miss_label, spv::SelectionControlMask::MaskNone);
-        OpBranchConditional(mapped, hit_label, miss_label);
+        const Id miss_l2_label{OpLabel()};
+        OpSelectionMerge(miss_l2_label, spv::SelectionControlMask::MaskNone);
+        OpBranchConditional(mapped, hit_label, miss_l2_label);
         AddLabel(hit_label);
         hit(OpIAdd(U64, page, OpBitwiseAnd(U64, addr, Constant(U64, u64{0xfff}))));
-        AddLabel(miss_label);
+        AddLabel(miss_l2_label);
+        OpBranch(miss_l1_label);
+        AddLabel(miss_l1_label);
         OpBranch(else_label);
         AddLabel(else_label);
     };

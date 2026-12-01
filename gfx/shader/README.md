@@ -277,9 +277,9 @@ set `CG_SHADER_POOL_SET` (1), and the stage indexes the arrays with the handle i
 - **The reflection**: `resources` holds set 0 only (uniform and storage buffers); `pooled` lists what the stage reads
   through the pools with each handle's bank word, `pools` the pool bindings it declares.
 - `x_shader_tool` translates for the pools unless `--no-pools`.
-- The guest page table's windows (`CgShaderHost.guest_pages_base` / `_bytes`, Grapnel's two by default) are the
-  host's: the graphics core gives the game's heap and GPU-only window; the table's address is pushed at
-  `CG_SHADER_PUSH_GUEST_PAGES` (48).
+- The guest page table is a two-level 4 KiB table covering `[0, 1 TiB)` (L1: 262,144 u64 entries indexed by
+  `addr >> 22`, L2: 1,024 u64 entries indexed by `(addr >> 12) & 0x3ff`); L1's device address is pushed at
+  `CG_SHADER_PUSH_GUEST_PAGES` (48), or 0 to disable lookups.
 - **Storage tables** (`translate_program.cpp` `AddStorageTables`): a global access the storage pass cannot trace (an
   address the program computes) is searched at run time among the bound storage buffers only, and a store none holds is
   lost. So a bank that holds a traced `{address, size}` entry (Unreal's uniform data: 16 bytes an entry) has every other

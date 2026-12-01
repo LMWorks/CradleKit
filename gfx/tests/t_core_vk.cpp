@@ -745,6 +745,109 @@ void nvn2_c1_test() {
     cg_core_destroy(c);
 }
 
+// Two-level 4 KiB guest page table covering [0, 1 TiB): a fragment shader loads a 64-bit guest address from UBO c3 and
+// reads four floats through LDG.E.128 (untraced -> guest_lookup). Verifies a 4 KiB-aligned (non-64 KiB-aligned) pool at
+// a high alias-like offset crossing a 4 MiB L1 boundary, unmapped L2/L1 misses, >= 1 TiB misses, and pool removal.
+void guest_pages_2level_test() {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.guest_pages = 1;
+    CgCoreHost h = {nullptr, written, nullptr};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &h, &why);
+    if (!c) {
+        printf("t_core_vk: guest_pages_2level: skipped (%s)\n", why);
+        return;
+    }
+    T_CHECK(cg_core_pool_add(c, A(0), MEM_BYTES, 1));
+    const uint64_t HI_POOL = 0x7a343fe000ull;       // 4 KiB-aligned (not 64 KiB), spans 4 MiB boundary at 0x7a34400000
+    const uint64_t HI_SIZE = 0x4000ull;             // 4 pages: 0x7a343fe000, 3ff000 (L1 0x1e8d0) + 400000, 401000 (L1 0x1e8d1)
+    const uint64_t OVER_1TIB = 0x100000000000000ull;
+    T_CHECK(cg_core_pool_add(c, HI_POOL, HI_SIZE, 0));
+    T_CHECK(cg_core_pool_add(c, OVER_1TIB, 0x10000ull, 0));
+
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x48] |= 0xf;
+    // LDC.64 R4, c[3][0x00]; LDG.E.128 R0, [R4.64]
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {
+        {0xb82ull | G7 | 4ull << 16 | RZ << 24 | 0x0ull << 38 | 3ull << 54, 5ull << 9},
+        {0x381ull | G7 | 0ull << 16 | 4ull << 24, 1ull << 8 | 6ull << 9},
+    });
+    CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                         {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+    uint32_t prog = cg_core_program(c, sc, 2);
+
+    const uint64_t VB = 3 << 20, UBO = VB + 4096;
+    const float vtx[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    memcpy(mem + VB, vtx, sizeof vtx);
+    const float col_lo[4] = {1.0f, 0.25f, 0.5f, 1.0f};
+    const float col_hi[4] = {0.25f, 0.75f, 1.0f, 1.0f};
+    // Populate the two pages on opposite sides of the 4 MiB L1 boundary via GPU-ordered UPDATE
+    r.start();
+    CgRecUpdate *u1 = (CgRecUpdate *)cg_rec_put(&r.w, CG_REC_UPDATE, sizeof *u1 + sizeof col_lo);
+    u1->dst = 0x7a343ff000ull, u1->size = sizeof col_lo;
+    memcpy(u1 + 1, col_lo, sizeof col_lo);
+    CgRecUpdate *u2 = (CgRecUpdate *)cg_rec_put(&r.w, CG_REC_UPDATE, sizeof *u2 + sizeof col_hi);
+    u2->dst = 0x7a34400000ull, u2->size = sizeof col_hi;
+    memcpy(u2 + 1, col_hi, sizeof col_hi);
+    submit(c);
+
+    auto probe = [&](uint64_t ptr, uint8_t out[4]) {
+        uint64_t ubo_words[4] = {ptr, 0, 0, 0};
+        memcpy(mem + UBO, ubo_words, sizeof ubo_words);
+        dirty = 1;
+        r.start();
+        targets();
+        CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+        k->slot = 0, k->mask = 0xf, k->c.f[0] = 0.5f, k->c.f[1] = 0.5f, k->c.f[2] = 0.5f, k->c.f[3] = 1.0f;
+        CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+        vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
+        CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+        va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+        CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+        vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+        CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+        vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+        CgRecBuf *ub = r.put<CgRecBuf>(CG_REC_UBO);
+        ub->stage = CG_STAGE_FS, ub->index = 0, ub->r = CgRange{A(UBO), 256};
+        CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = prog, pr->stages = 1 | 2;
+        draw();
+        submit(c);
+        static uint8_t px[64 * 64 * 4];
+        CgImage im = image();
+        CgView vw = whole();
+        CgRegion rg = {0, 0, 0, 64, 64, 1};
+        T_CHECK(cg_core_read_image(c, &im, &vw, &rg, px, 256, sizeof px));
+        memcpy(out, px + (32 * 64 + 32) * 4, 4);
+    };
+
+    uint8_t p[4];
+    probe(0x7a343ff000ull, p);   // last 4 KiB page of L1 0x1e8d0
+    T_CHECK(abs((int)p[0] - 255) <= 1 && abs((int)p[1] - 64) <= 1 && abs((int)p[2] - 128) <= 1 && p[3] == 255);
+    probe(0x7a34400000ull, p);   // first 4 KiB page of L1 0x1e8d1
+    T_CHECK(abs((int)p[0] - 64) <= 1 && abs((int)p[1] - 191) <= 1 && abs((int)p[2] - 255) <= 1 && p[3] == 255);
+    probe(0x7a34402000ull, p);   // same L2 table, unmapped page -> zeros
+    T_CHECK(p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0);
+    probe(0x7a35000000ull, p);   // unmapped L1 entry -> zeros
+    T_CHECK(p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0);
+    probe(OVER_1TIB, p);         // >= 1 TiB -> zeros
+    T_CHECK(p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0);
+
+    cg_core_pool_remove(c, HI_POOL);
+    cg_core_pool_remove(c, OVER_1TIB);
+    probe(0x7a343ff000ull, p);   // removed pool -> unmapped -> zeros
+    T_CHECK(p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0);
+
+    printf("t_core_vk: guest_pages_2level: ok (L1 boundary + L2/L1/>=1TiB misses + unmap)\n");
+    cg_core_destroy(c);
+}
+
 // ---- stand-in pipelines (gfx/core/README.md, "Stand-in pipelines") and the prebuild ("Offline prebuild")
 
 // A vertex stage reading its position (attribute 0) and colour (attribute 1, out as generic 0) and the flat pixel stage
@@ -963,6 +1066,7 @@ int main(void) {
     geometry_layered_test(0);
     geometry_layered_test(1);
     nvn2_c1_test();
+    guest_pages_2level_test();
     standin_tests(0);
     standin_tests(1);
     prebuild_tests(0);

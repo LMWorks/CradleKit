@@ -10,21 +10,64 @@
 
 namespace cg {
 
-// The guest page table's entries of [addr, addr + size): the pool's device address there (buf from base), or 0
+// Returns the CPU pointer to the 8 KiB L2 table for l1_idx (each L1 entry covers 4 MiB), allocating from 1 MiB
+// host-visible BDA slabs on demand when create is non-zero.
+static uint64_t *gpages_l2_get(Vk *v, uint32_t l1_idx, int create) {
+    auto it = v->gpages_l2.find(l1_idx);
+    if (it != v->gpages_l2.end()) return it->second;
+    if (!create) return nullptr;
+    if (v->gpages_slabs.empty() || v->gpages_slabs.back().used >= Vk::GPAGES_SLAB_TABLES) {
+        Vk::GPagesSlab s{};
+        s.buf = vk_buffer(v, Vk::GPAGES_SLAB_BYTES,
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &s.a);
+        if (!s.buf) {
+            vk_log(v, "core: no device memory for guest page table L2 slab");
+            return nullptr;
+        }
+        memset(s.a.map, 0, Vk::GPAGES_SLAB_BYTES);
+        VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, s.buf};
+        s.dev = vkGetBufferDeviceAddress(v->dev, &ai);
+        v->gpages_slabs.push_back(s);
+    }
+    Vk::GPagesSlab &s = v->gpages_slabs.back();
+    const uint64_t off = (uint64_t)s.used++ * Vk::GPAGES_L2_BYTES;
+    uint64_t *l2_cpu = (uint64_t *)((uint8_t *)s.a.map + off);
+    const uint64_t l2_dev = s.dev + off;
+    v->gpages_l2.emplace(l1_idx, l2_cpu);
+    // Publish L1 pointer after the L2 slab is zeroed so in-flight GPU work never reads uninitialized entries
+    __atomic_store_n((uint64_t *)v->gpages_a.map + l1_idx, l2_dev, __ATOMIC_RELEASE);
+    return l2_cpu;
+}
+
+// The two-level guest page table's entries of [addr, addr + size) within [0, 1 TiB): the pool's device address per
+// whole 4 KiB page (buf from base), or 0 when unmapping
 static void pages_map(Vk *v, uint64_t addr, uint64_t size, VkBuffer buf) {
-    if (!v->gpages) return;
+    if (!v->gpages || addr >= Vk::GPAGES_LIMIT || !size) return;
+    uint64_t hi = size > Vk::GPAGES_LIMIT - addr ? Vk::GPAGES_LIMIT : addr + size;
+    const uint64_t lo = (addr + 4095) & ~4095ull;   // (whole 4 KiB pages of the pool only)
+    hi &= ~4095ull;
+    if (lo >= hi) return;
     uint64_t dev = 0;
     if (buf) {
         VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf};
         dev = vkGetBufferDeviceAddress(v->dev, &ai);
     }
-    uint64_t *t = (uint64_t *)v->gpages_a.map, first = 0;
-    for (int w = 0; w < 3; first += v->win[w][1] / 4096, w++) {
-        uint64_t lo = addr > v->win[w][0] ? addr : v->win[w][0];
-        uint64_t hi = addr + size < v->win[w][0] + v->win[w][1] ? addr + size : v->win[w][0] + v->win[w][1];
-        for (uint64_t a = (lo + 4095) / 4096 * 4096; a + 4096 <= hi; a += 4096) {   // (whole pages of the pool only)
-            t[first + (a - v->win[w][0]) / 4096] = buf ? dev + (a - addr) : 0;
-            v->gpages_mapped += buf ? 1 : -1;
+    for (uint64_t a = lo; a < hi; ) {
+        const uint32_t l1_idx = (uint32_t)(a >> 22);
+        const uint64_t chunk_end = (uint64_t)(l1_idx + 1) << 22;
+        const uint64_t end = hi < chunk_end ? hi : chunk_end;
+        uint64_t *l2 = gpages_l2_get(v, l1_idx, buf != VK_NULL_HANDLE);
+        if (l2) {
+            for (; a < end; a += 4096) {
+                const uint32_t l2_idx = (uint32_t)((a >> 12) & 0x3ffu);
+                const uint64_t val = buf ? dev + (a - addr) : 0;
+                if (val && !l2[l2_idx]) v->gpages_mapped++;
+                else if (!val && l2[l2_idx]) v->gpages_mapped--;
+                __atomic_store_n(&l2[l2_idx], val, __ATOMIC_RELEASE);
+            }
+        } else {
+            a = end;
         }
     }
 }

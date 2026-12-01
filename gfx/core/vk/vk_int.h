@@ -266,14 +266,30 @@ struct Vk {
     uint8_t pool_used_samp[4096] = {};           // 1 when sampler id holds a live descriptor
     std::unordered_map<uint64_t, VkBufferView> texel_views;   // buffer textures' views, by address, size and format
     uint64_t pool_writes = 0, pool_overflow = 0, pool_unsupported = 0;
-    // The guest page table (vk_mem.cpp; CgCoreConfig.guest_window): a device address per 4 KiB page of the two
-    // windows (window 0's pages first), the pools' pages mapped, the rest 0; its own address pushed to every stage at
+    // Two-level 4 KiB guest page table (vk_mem.cpp; CgCoreConfig.guest_pages) covering [0, 1 TiB):
+    // L1: 262,144 u64 entries (2 MiB, indexed by addr >> 22) -> device address of an 8 KiB L2 table, or 0.
+    // L2: 1,024 u64 entries (8 KiB, indexed by (addr >> 12) & 0x3ff) -> device address of the 4 KiB page, or 0.
+    // L2 tables are allocated on demand from 1 MiB host-visible BDA slabs; L1's address is pushed at
     // CG_SHADER_PUSH_GUEST_PAGES. has_bda: buffer device addresses (pools made with them)
+    static constexpr uint64_t GPAGES_LIMIT = 1ull << 40;
+    static constexpr uint32_t GPAGES_L1_ENTRIES = 1u << 18;   // 262,144 entries (2 MiB)
+    static constexpr uint32_t GPAGES_L2_ENTRIES = 1u << 10;   // 1,024 entries (8 KiB)
+    static constexpr uint64_t GPAGES_L1_BYTES = (uint64_t)GPAGES_L1_ENTRIES * 8;
+    static constexpr uint64_t GPAGES_L2_BYTES = (uint64_t)GPAGES_L2_ENTRIES * 8;
+    static constexpr uint32_t GPAGES_SLAB_TABLES = 128;       // 1 MiB per slab (covers 512 MiB)
+    static constexpr uint64_t GPAGES_SLAB_BYTES = (uint64_t)GPAGES_SLAB_TABLES * GPAGES_L2_BYTES;
+    struct GPagesSlab {
+        VkBuffer buf = VK_NULL_HANDLE;
+        Alloc a;
+        uint64_t dev = 0;
+        uint32_t used = 0;
+    };
     int has_bda = 0;
-    uint64_t win[3][2] = {};
-    VkBuffer gpages = VK_NULL_HANDLE;
+    VkBuffer gpages = VK_NULL_HANDLE;   // L1 root table (2 MiB)
     Alloc gpages_a;
     uint64_t gpages_addr = 0, gpages_mapped = 0;
+    std::vector<GPagesSlab> gpages_slabs;
+    std::unordered_map<uint32_t, uint64_t *> gpages_l2;   // l1_idx -> CPU pointer to its 8 KiB L2 table
     std::set<uint64_t> traced_pages;   // (diagnosis: the pages uploaded at the traced batch's start)
     VkDebugUtilsMessengerEXT dbg_messenger = VK_NULL_HANDLE;
 };

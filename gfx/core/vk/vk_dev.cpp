@@ -324,9 +324,8 @@ int vk_dev_init(Vk *v, const char **why) {
     f12.shaderStorageImageArrayNonUniformIndexing = f12_have.shaderStorageImageArrayNonUniformIndexing;
     f12.shaderUniformTexelBufferArrayNonUniformIndexing = f12_have.shaderUniformTexelBufferArrayNonUniformIndexing;
     f12.shaderStorageTexelBufferArrayNonUniformIndexing = f12_have.shaderStorageTexelBufferArrayNonUniformIndexing;
-    // the guest page table (vk_mem.cpp): buffer device addresses, when the front end gave windows
-    v->has_bda = (v->cfg->guest_window[0][1] || v->cfg->guest_window[1][1] || v->cfg->guest_window[2][1]) &&
-                 f12_have.bufferDeviceAddress;
+    // the guest page table (vk_mem.cpp): buffer device addresses, when the front end asked for it
+    v->has_bda = v->cfg->guest_pages && f12_have.bufferDeviceAddress;
     f12.bufferDeviceAddress = v->has_bda ? VK_TRUE : VK_FALSE;
     if (!f12_have.runtimeDescriptorArray || !f12_have.descriptorBindingPartiallyBound ||
         !f12_have.descriptorBindingSampledImageUpdateAfterBind || !f12_have.shaderSampledImageArrayNonUniformIndexing ||
@@ -408,10 +407,6 @@ int vk_dev_init(Vk *v, const char **why) {
         vk_log(v, "core: storage buffers a stage: %u (%u a stage, %u push descriptors a set)", sh.max_storage_buffers,
                v->props.limits.maxPerStageDescriptorStorageBuffers, pd.maxPushDescriptors);
     }
-    if (v->has_bda)
-        for (int w = 0; w < 3; w++)
-            v->win[w][0] = sh.guest_pages_base[w] = v->cfg->guest_window[w][0],
-            v->win[w][1] = sh.guest_pages_bytes[w] = v->cfg->guest_window[w][1] / 4096 * 4096;
     sh.storage_image_nonuniform = (uint8_t)f12_have.shaderStorageImageArrayNonUniformIndexing;
     sh.uniform_texel_nonuniform = (uint8_t)f12_have.shaderUniformTexelBufferArrayNonUniformIndexing;
     sh.storage_texel_nonuniform = (uint8_t)f12_have.shaderStorageTexelBufferArrayNonUniformIndexing;
@@ -495,21 +490,16 @@ int vk_dev_init(Vk *v, const char **why) {
         return 0;
     }
     memset(v->zero_a.map, 0, 65536);
-    if (v->has_bda) {   // the guest page table: one u64 a page of the configured windows, zeros (nothing mapped)
-        uint64_t bytes = (v->win[0][1] / 4096 + v->win[1][1] / 4096 + v->win[2][1] / 4096) * 8;
-        v->gpages = bytes ? vk_buffer(v, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &v->gpages_a)
-                         : VK_NULL_HANDLE;
+    if (v->has_bda) {   // two-level 4 KiB guest page table: L1 root (2 MiB, covers [0, 1 TiB)), L2 tables on demand
+        v->gpages = vk_buffer(v, Vk::GPAGES_L1_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &v->gpages_a);
         if (v->gpages) {
-            memset(v->gpages_a.map, 0, bytes);
+            memset(v->gpages_a.map, 0, Vk::GPAGES_L1_BYTES);
             VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, v->gpages};
             v->gpages_addr = vkGetBufferDeviceAddress(v->dev, &ai);
         }
-        vk_log(v, "core: guest page table: %s (%#llx + %llu MiB, %#llx + %llu MiB, %#llx + %llu MiB; %.1f MiB)",
-               v->gpages ? "made" : "NO MEMORY",
-               (unsigned long long)v->win[0][0], (unsigned long long)(v->win[0][1] >> 20),
-               (unsigned long long)v->win[1][0], (unsigned long long)(v->win[1][1] >> 20),
-               (unsigned long long)v->win[2][0], (unsigned long long)(v->win[2][1] >> 20), bytes / 1048576.0);
+        vk_log(v, "core: guest page table: %s (2-level 4 KiB, [0, 1 TiB), %.1f MiB L1 root, L2 on demand)",
+               v->gpages ? "made" : "NO MEMORY", Vk::GPAGES_L1_BYTES / 1048576.0);
     }
     if (v->window) {
         VkSemaphoreCreateInfo bs = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};

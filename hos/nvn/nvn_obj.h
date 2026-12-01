@@ -167,9 +167,9 @@ typedef struct { int32_t enable; uint32_t index; } p_prim_restart;   // SetPrimi
 typedef struct { float n, f; } p_depth_range;
 typedef struct { const prog_t *prog; int32_t stages; } p_bind_program;
 typedef struct { int32_t kind; uint8_t bytes[0x18]; } p_bind_state;      // kind: 0 blend 1 color 2 chmask 3 ms 4 poly 5 ds 6 point size (float) 7 alpha ref (float)
-typedef struct { int32_t first, n; uint32_t st[16]; } p_bind_vattr;
-typedef struct { int32_t first, n; vs_st st[16]; } p_bind_vstream;
-typedef struct { int32_t first, n; NVNbufferRange r[16]; } p_bind_vbuf;
+typedef struct { int32_t first, n; uint32_t st[32]; } p_bind_vattr;
+typedef struct { int32_t first, n; vs_st st[32]; } p_bind_vstream;
+typedef struct { int32_t first, n; NVNbufferRange r[32]; } p_bind_vbuf;
 typedef struct { int32_t stage, index; uint64_t addr, size; } p_bind_buf;  // UBO / SSBO
 // src: NVN 55 *Deferred binds keep the game's handle array pointer (read at submit into h, see hle_nvn.c resolve_deferred); 0 = immediate
 typedef struct { int32_t stage, first, n, pad_; uint64_t src; uint64_t h[32]; } p_bind_handles; // Separate texture / sampler handles

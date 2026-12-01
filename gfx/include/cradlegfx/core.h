@@ -118,7 +118,7 @@ typedef enum CgRecOp {
 // Stages as NVN numbers them (NVNshaderStage; gfx/shader's CgShaderStage too)
 enum { CG_STAGE_VS = 0, CG_STAGE_FS, CG_STAGE_GS, CG_STAGE_TCS, CG_STAGE_TES, CG_STAGE_CS, CG_STAGES };
 #define CG_MAX_COLOR 8
-#define CG_MAX_VERTEX 16
+#define CG_MAX_VERTEX 32
 #define CG_MAX_UBO 18
 #define CG_MAX_TEX 32
 

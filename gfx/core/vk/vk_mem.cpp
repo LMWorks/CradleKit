@@ -313,11 +313,8 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags) {
     size_t i = 0;
     while (i < v->pools.size() && v->pools[i].addr < addr) i++;
     v->pools.insert(v->pools.begin() + (ptrdiff_t)i, p);
-    if (backed) {
-        pool_publish(v, v->pools[i], 0);
-        return;
-    }
-    if (p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT) {
+    if (backed) pool_publish(v, v->pools[i], 0);
+    else if (p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT) {
         static int told;
         if (told++ < 4) vk_log(v, "core: pool %#llx (%.1f MiB): a device-local copy instead", (unsigned long long)addr, size / 1048576.0);
     }
@@ -325,7 +322,14 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags) {
     // so texture/render-target pools never duplicate their backing storage on unified-memory GPUs. Not with the guest
     // page table: a shader reaches a pool through pointers it reads from memory, without any command naming the pool,
     // and an unmaterialized pool has no table entries (its reads would give zeros, its writes would be lost).
-    if ((!v->lazy_pools || v->gpages) && !v->pools[i].texture_only) materialize_pool(v, v->pools[i]);
+    if (!backed && (!v->lazy_pools || v->gpages) && !v->pools[i].texture_only) materialize_pool(v, v->pools[i]);
+    static const int diag = getenv("CG_DIAG_POOLS") != nullptr;   // (diagnosis: every pool as it comes)
+    if (diag) {
+        const PoolBuf &q = v->pools[i];
+        vk_log(v, "core: pool %#llx + %.2f MiB %s%s: %s", (unsigned long long)addr, size / 1048576.0,
+               q.cpu_visible ? "CPU-visible" : "GPU-only", q.texture_only ? ", texture-only" : "",
+               q.kind == POOL_PLACED ? "placed" : q.kind == POOL_IMPORTED ? "imported" : q.buf ? "copy" : "copy (lazy, not made yet)");
+    }
 }
 
 // Undoes a placed map (the GPU done with the pool): the driver's map leaves the range reserved and inaccessible, fresh
@@ -376,6 +380,8 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr) {
     for (size_t i = 0; i < v->pools.size(); i++)
         if (v->pools[i].addr == addr) {
             const uint64_t p_addr = v->pools[i].addr, p_size = v->pools[i].size;
+            static const int diag = getenv("CG_DIAG_POOLS") != nullptr;
+            if (diag) vk_log(v, "core: pool %#llx removed", (unsigned long long)p_addr);
             vkDeviceWaitIdle(v->dev);   // rare: a pool goes when the game is done with it
             vk_mem_readback_drain(v, UINT64_MAX);
             vk_pool_purge_range(v, p_addr, p_size);

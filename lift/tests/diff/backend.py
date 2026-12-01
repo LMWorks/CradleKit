@@ -137,7 +137,8 @@ def compile_functions(work, base, words, fns, groups, backend, jobs, cflags, ext
     """Emit and start compiling the functions fns ([(entry, end, group)]) with the C backend (c-fn) or the IR backend
     (ir, C for its fallback). Returns (objects, processes, coverage by index of fns)."""
     from cradlelift import gen
-    from cradlelift.ir import IRModule
+    if backend == 'ir':
+        from cradlelift.ir import IRModule   # the llvm-stage2 branch only
     for p in list(work.glob('g*_*.ll')) + list(work.glob('g*_*.c')):
         p.unlink()
     srcs, lls, coverage = [], [], {}

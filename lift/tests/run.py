@@ -149,6 +149,10 @@ def accuracy_runs(quick, jobs):
 def accuracy(args, env):
     """--accuracy: every run of accuracy_runs with --backend c-fn and ir, then the table; the c-fn run also takes
     --native on an AArch64 Mac; a third run per test (c-fn, native host) builds with --ubsan."""
+    # The IR backend (cradlelift/ir.py) lives on the llvm-stage2 branch; without it only the C runs are made.
+    has_ir = (ROOT / 'cradlelift' / 'ir.py').exists()
+    if not has_ir:
+        print('accuracy: no IR backend in this tree (cradlelift/ir.py): C backend, native reference and UBSan only')
     import json
     arm_mac = sys.platform == 'darwin' and platform.machine().lower() == 'arm64'
     rows, natives, ubsans, failed = {}, [], [], []
@@ -157,7 +161,7 @@ def accuracy(args, env):
     for name, cmd in accuracy_runs(args.quick, args.jobs):
         if args.only and not any(name.startswith(o) for o in args.only):
             continue
-        variants = [('c-fn', ['--native'] if arm_mac and name in native_ok else []), ('ir', [])]
+        variants = [('c-fn', ['--native'] if arm_mac and name in native_ok else [])] + ([('ir', [])] if has_ir else [])
         if 'x86-64' not in name and 'lift_new' not in name:
             variants.append(('ubsan', []))
         for be, extra in variants:

@@ -1025,9 +1025,9 @@ class Emitter:
                 arg = f'c->x[{r[0]}] + (c->x[{r[1]}] << {r[2]})' if isinstance(r, tuple) else f'c->x[{r}]'
                 emit(i, f'    if (rt_patch_on[{gk}] && !rt_guard_{kind}({arg})) {{ {st}goto L_{gt:x}; }}')
             if i in ff:   # options.fast_fp: the fast copy, then the exact one as usual
-                head, tail = self.fast_fp_text(insns, entry, i, ff[i][0])
+                head, ff_tail = self.fast_fp_text(insns, entry, i, ff[i][0])   # (not `tail`: the tail-call helper)
                 emit(i, head)
-                ff_end[ff[i][0]] = tail
+                ff_end[ff[i][0]] = ff_tail
                 self.stats['fast_fp_regions'] += 1
                 self.stats['fast_fp_ops'] += ff[i][1]
             if a in self.patched:

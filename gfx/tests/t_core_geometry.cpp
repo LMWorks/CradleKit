@@ -95,7 +95,12 @@ int main(void) {
     T_EQ_U64(s.groups, 2);
     T_EQ_U64(s.b0, 100 * 1024);
     T_EQ_U64(s.b1, 64 * 3 * 4);
-    T_EQ_U64(s.b2, (64 * 2 * 6 + 3) * 1024);
+    T_EQ_U64(s.b2, (33 * 2 * 6 + 6) * 1024);
+    GsSizes si = gs_sizes(2, 3, 3, 1, 3, 32, 32);
+    T_EQ_U64(si.groups, 1);
+    T_EQ_U64(si.b0, 32 * 4 * 1024);
+    T_EQ_U64(si.b1, 32 * 3 * 4);
+    T_EQ_U64(si.b2, (32 * 2 * 1 * 3 + 3) * 1024);
     T_DONE();
     return 0;
 }

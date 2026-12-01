@@ -255,6 +255,6 @@ int gs_assemble(int prim, const uint32_t *vx, size_t n, std::vector<uint32_t> &o
 // The buffers' sizes for P input primitives, the highest vertex index top and the compute program's reflection
 // (V emulation_input_vertices, I invocations, R emulation_region_vertices, WG emulation_workgroup)
 struct GsSizes { uint32_t groups; uint64_t b0, b1, b2; };
-GsSizes gs_sizes(uint32_t P, uint32_t top, uint32_t V, uint32_t I, uint32_t R, uint32_t WG);
+GsSizes gs_sizes(uint32_t P, uint32_t top, uint32_t V, uint32_t I, uint32_t R, uint32_t WG, uint32_t instances = 1);
 
 }   // namespace cg

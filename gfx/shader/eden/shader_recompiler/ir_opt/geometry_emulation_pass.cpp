@@ -77,6 +77,55 @@ void StoreVertex(IR::Program& program) {
         throw NotImplementedException("Geometry emulation after a stage other than the vertex stage");
     }
     const u32 b0{AddBuffer(program, B0, true)};
+    const u32 b3{AddBuffer(program, B3, false)};
+    // Match EmitPrologue's default outputs: Position and any written generics start at (0, 0, 0, 1) so a stage that
+    // writes only .xy still leaves .zw = (0, 1) for a geometry stage that reads all four components.
+    u32 written_generics{0};
+    bool indexed_stores{false};
+    for (IR::Block* const block : program.blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            const IR::Opcode op{inst.GetOpcode()};
+            if (op == IR::Opcode::SetAttribute) {
+                const IR::Attribute attr{inst.Arg(0).Attribute()};
+                if (IR::IsGeneric(attr)) {
+                    written_generics |= 1u << IR::GenericAttributeIndex(attr);
+                }
+            } else if (op == IR::Opcode::SetAttributeIndexed) {
+                indexed_stores = true;
+            }
+        }
+    }
+    if (indexed_stores) {
+        written_generics = ~0u;
+    }
+    IR::Block* const entry{program.blocks.front()};
+    auto first{entry->Instructions().begin()};
+    while (first != entry->Instructions().end() &&
+           (first->GetOpcode() == IR::Opcode::Phi || first->GetOpcode() == IR::Opcode::Prologue)) {
+        ++first;
+    }
+    {
+        Emitter e{*entry, first};
+        const IR::U32 vstride{e.Load(b3, e.ir.Imm32(20u))};
+        const IR::U32 inst{e.ir.GetAttributeU32(IR::Attribute::InstanceId)};
+        const IR::U32 slot{e.ir.IAdd(e.ir.IMul(inst, vstride), e.ir.GetAttributeU32(IR::Attribute::VertexId))};
+        const IR::U32 base{e.ir.IMul(slot, e.ir.Imm32(VERTEX_BYTES))};
+        const IR::U32 zero{e.ir.Imm32(0u)};
+        const IR::U32 one{e.ir.Imm32(std::bit_cast<u32>(1.0f))};
+        auto init_vec4 = [&](IR::Attribute x) {
+            const u32 off{static_cast<u32>(x) * 4};
+            e.Store(b0, e.ir.IAdd(base, e.ir.Imm32(off + 0)), zero);
+            e.Store(b0, e.ir.IAdd(base, e.ir.Imm32(off + 4)), zero);
+            e.Store(b0, e.ir.IAdd(base, e.ir.Imm32(off + 8)), zero);
+            e.Store(b0, e.ir.IAdd(base, e.ir.Imm32(off + 12)), one);
+        };
+        init_vec4(IR::Attribute::PositionX);
+        for (u32 g = 0; g < 32; ++g) {
+            if ((written_generics & (1u << g)) != 0) {
+                init_vec4(IR::Attribute::Generic0X + g * 4);
+            }
+        }
+    }
     for (IR::Block* const block : program.blocks) {
         for (auto it = block->Instructions().begin(); it != block->Instructions().end(); ++it) {
             const IR::Opcode op{it->GetOpcode()};
@@ -87,7 +136,9 @@ void StoreVertex(IR::Program& program) {
             const IR::U32 byte{op == IR::Opcode::SetAttribute
                                    ? e.ir.Imm32(static_cast<u32>(it->Arg(0).Attribute()) * 4)
                                    : IR::U32{it->Arg(0)}};
-            const IR::U32 slot{e.ir.GetAttributeU32(IR::Attribute::VertexId)};
+            const IR::U32 vstride{e.Load(b3, e.ir.Imm32(20u))};
+            const IR::U32 inst{e.ir.GetAttributeU32(IR::Attribute::InstanceId)};
+            const IR::U32 slot{e.ir.IAdd(e.ir.IMul(inst, vstride), e.ir.GetAttributeU32(IR::Attribute::VertexId))};
             e.Store(b0, e.ir.IAdd(e.ir.IMul(slot, e.ir.Imm32(VERTEX_BYTES)), byte), e.Bits(it->Arg(1)));
         }
     }
@@ -155,16 +206,27 @@ void Compute(IR::Program& program) {
         ir.WriteLocal(ir.Imm32(n_at), ir.Imm32(0u));
         ir.WriteLocal(ir.Imm32(t_at), ir.Imm32(0u));
         for (const auto& [attr, k] : words) {
-            ir.WriteLocal(ir.Imm32(cur + k), ir.Imm32(0u));
+            const bool is_w{attr == IR::Attribute::PositionW ||
+                            (IR::IsGeneric(attr) && IR::GenericAttributeElement(attr) == 3)};
+            ir.WriteLocal(ir.Imm32(cur + k), ir.Imm32(is_w ? std::bit_cast<u32>(1.0f) : 0u));
         }
         // The draw's arguments (every lane writes the same words) and the region's primitives out of view
-        const IR::U32 count{ir.IMul(e.Load(b3, ir.Imm32(16u)), ir.Imm32(invocations * layout.region_vertices))};
+        const IR::U32 p_count{e.Load(b3, ir.Imm32(16u))};
+        const IR::U32 inst_count{ir.UMax(e.Load(b3, ir.Imm32(24u)), ir.Imm32(1u))};
+        const IR::U32 total_prims{ir.IMul(p_count, inst_count)};
+        const IR::U32 count{ir.IMul(total_prims, ir.Imm32(invocations * layout.region_vertices))};
         e.Store(b3, ir.Imm32(0u), count);
         e.Store(b3, ir.Imm32(4u), ir.Imm32(1u));
         e.Store(b3, ir.Imm32(8u), ir.Imm32(0u));
         e.Store(b3, ir.Imm32(12u), ir.Imm32(0u));
-        const IR::U32 region{ir.IMul(ir.IAdd(ir.IMul(e.Primitive(), ir.Imm32(invocations)), ir.WorkgroupIdY()),
-                                     ir.Imm32(layout.region_vertices))};
+        const IR::U32 prim{e.Primitive()};
+        const IR::U1 in_range{ir.ILessThan(prim, p_count, false)};
+        const IR::U32 global_prim{ir.IAdd(ir.IMul(ir.WorkgroupIdZ(), p_count), prim)};
+        const IR::U32 region{ir.Select(
+            in_range,
+            ir.IMul(ir.IAdd(ir.IMul(global_prim, ir.Imm32(invocations)), ir.WorkgroupIdY()),
+                    ir.Imm32(layout.region_vertices)),
+            count)};
         constexpr std::array<f32, 4> OUT_OF_VIEW{2.0f, 2.0f, 2.0f, 1.0f};
         for (u32 v = 0; v < layout.region_vertices; ++v) {
             const IR::U32 at{ir.IMul(ir.IAdd(region, ir.Imm32(v)), ir.Imm32(VERTEX_BYTES))};
@@ -191,7 +253,8 @@ void Compute(IR::Program& program) {
                     const IR::U32 vertex{inst.Arg(1)};
                     const IR::U32 list_at{ir.IMul(
                         ir.IAdd(ir.IMul(e.Primitive(), ir.Imm32(input_vertices)), vertex), ir.Imm32(4u))};
-                    const IR::U32 slot{e.Load(b1, list_at)};
+                    const IR::U32 vstride{e.Load(b3, ir.Imm32(20u))};
+                    const IR::U32 slot{ir.IAdd(ir.IMul(ir.WorkgroupIdZ(), vstride), e.Load(b1, list_at))};
                     const IR::U32 byte{indexed ? IR::U32{inst.Arg(0)}
                                                : ir.Imm32(static_cast<u32>(inst.Arg(0).Attribute()) * 4)};
                     value = e.Load(b0, ir.IAdd(ir.IMul(slot, ir.Imm32(VERTEX_BYTES)), byte));
@@ -204,6 +267,12 @@ void Compute(IR::Program& program) {
             case IR::Opcode::InvocationId: {
                 Emitter e{*block, it};
                 inst.ReplaceUsesWith(e.ir.WorkgroupIdY());
+                ++it;
+                continue;
+            }
+            case IR::Opcode::InvocationInfo: {
+                Emitter e{*block, it};
+                inst.ReplaceUsesWith(e.ir.Imm32(input_vertices << 16));
                 ++it;
                 continue;
             }
@@ -242,13 +311,13 @@ void Compute(IR::Program& program) {
                 if (!stream.IsImmediate()) {
                     ok = ir.LogicalAnd(ok, is_s0);
                 }
-                // (a vertex that completes no primitive, or one past the most, goes to the spare primitive after
-                // every workgroup's regions, which the draw leaves out)
-                const IR::U32 region{ir.IMul(ir.IAdd(ir.IMul(e.Primitive(), ir.Imm32(invocations)), ir.WorkgroupIdY()),
+                // (a vertex that completes no primitive, or one past the most, goes to the spare region after
+                // all instances' regions, which the draw leaves out)
+                const IR::U32 inst_count{ir.UMax(e.Load(b3, ir.Imm32(24u)), ir.Imm32(1u))};
+                const IR::U32 global_prim{ir.IAdd(ir.IMul(ir.WorkgroupIdZ(), p_count), e.Primitive())};
+                const IR::U32 region{ir.IMul(ir.IAdd(ir.IMul(global_prim, ir.Imm32(invocations)), ir.WorkgroupIdY()),
                                              ir.Imm32(layout.region_vertices))};
-                const IR::U32 padded{ir.BitwiseAnd(ir.IAdd(p_count, ir.Imm32(GS_EMULATION_WORKGROUP - 1)),
-                                                   ir.Imm32(~(GS_EMULATION_WORKGROUP - 1)))};
-                const IR::U32 spare{ir.IMul(padded, ir.Imm32(invocations * layout.region_vertices))};
+                const IR::U32 spare{ir.IMul(ir.IMul(p_count, inst_count), ir.Imm32(invocations * layout.region_vertices))};
                 const IR::U32 first_vertex{ir.Select(ok, ir.IAdd(region, ir.IMul(t, ir.Imm32(per))), spare)};
                 // (triangle i of a strip, i = n - 2, as Vulkan orders it: v_i, v_i+1, v_i+2, the last two swapped
                 // when i is odd, so the provoking vertex is v_i and the winding the strip's)

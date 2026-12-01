@@ -451,10 +451,10 @@ point size 0x6c).
 
 | Buffer | Written by | Contents | Size |
 |---|---|---|---|
-| B0 | the storing vertex stage | vertex `gl_VertexIndex` at byte `gl_VertexIndex * 1024` (index + vertexOffset when indexed, firstVertex + i when not) | (highest `gl_VertexIndex` + 1) * 1024 |
+| B0 | the storing vertex stage | vertex `(inst * vstride + gl_VertexIndex)` at byte `(inst * vstride + gl_VertexIndex) * 1024`, initialised to `Position = (0, 0, 0, 1)` and written generics `(0, 0, 0, 1)` | `(highest gl_VertexIndex + 1) * instances * 1024` |
 | B1 | the renderer | for input primitive p, its `emulation_input_vertices` vertices' `gl_VertexIndex` values at u32 `p * V + k` (the draw's topology assembled into the list: strips, fans, restarts resolved by the renderer) | `ceil(P / 32) * 32 * V * 4` (the last workgroup's spare lanes read slot 0) |
-| B2 | the compute program | the emitted primitives as a list, input primitive p's invocation i in its region of `emulation_region_vertices` vertices from vertex `(p * I + i) * R`; then a spare primitive (3 vertices) at `P * I * R` the draw leaves out | `(ceil(P / 32) * 32 * I * R + 3) * 1024` |
-| B3 | the renderer (word 4), the compute program (words 0-3) | word 4: P, the input primitive count; words 0-3: `VkDrawIndirectCommand` {P * I * R, 1, 0, 0} | 32 bytes |
+| B2 | the compute program | the emitted primitives as a list, instance `z` primitive `p`'s invocation `i` in its region of `emulation_region_vertices` vertices from vertex `((z * P + p) * I + i) * R`; then a spare region (`max(R, 3)` vertices) at `P * instances * I * R` the draw leaves out | `(P * instances * I * R + max(R, 3)) * 1024` |
+| B3 | the renderer (words 4-6), the compute program (words 0-3) | word 4: `P`, the input primitive count; word 5: `vstride` (`highest gl_VertexIndex + 1`); word 6: `instances` (0 treated as 1); words 0-3: `VkDrawIndirectCommand` `{P * instances * I * R, 1, 0, 0}` | 32 bytes |
 
 P input primitives, V = `emulation_input_vertices` (1 points, 2 lines, 4 lines with adjacency, 3 triangles, 6 triangles
 with adjacency, from `CgShaderStageInfo.input_topology`), I = `geometry_invocations` (the header's threads per input
@@ -462,11 +462,12 @@ primitive), R = `emulation_region_vertices` (the header's most vertices made int
 `(n - 1) * 2` lines, `n` points).
 
 **What the renderer does** for a draw with an emulated geometry stage:
-1. Fill B1 and B3 word 4 (P) for the draw.
-2. Draw the storing vertex stage with the draw's own vertex and index state, the rasteriser off (no pixel stage), so
-   every vertex the draw uses is in B0.
+1. Fill B1 and B3 words 4-6 (`P`, `vstride`, `instances`) for the draw.
+2. Draw the storing vertex stage with the draw's own vertex, index and instance counts, the rasteriser off (no pixel
+   stage), so every vertex of every instance is in B0.
 3. Barrier (vertex shader writes → compute shader reads), then dispatch the compute program over (`ceil(P / 32)`, I,
-   1) workgroups (`emulation_workgroup` = 32 lanes in x; lane x of workgroup (gx, i) is primitive `gx * 32 + x`).
+   `instances`) workgroups (`emulation_workgroup` = 32 lanes in x; lane x of workgroup (gx, i, z) is primitive
+   `gx * 32 + x` of instance `z`).
 4. Barrier (compute shader writes → indirect command read and vertex shader reads), then draw with the draw stage and
    the pixel stage: no vertex input, topology `emulation_topology` (0 a point list, 1 a line list, 4 a triangle list:
    GL's numbers), `vkCmdDrawIndirect(B3, 0, 1, 16)`.

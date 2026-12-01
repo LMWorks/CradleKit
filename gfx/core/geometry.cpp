@@ -78,12 +78,14 @@ int gs_assemble(int prim, const uint32_t *vx, size_t n, std::vector<uint32_t> &o
     return 1;
 }
 
-GsSizes gs_sizes(uint32_t P, uint32_t top, uint32_t V, uint32_t I, uint32_t R, uint32_t WG) {
+GsSizes gs_sizes(uint32_t P, uint32_t top, uint32_t V, uint32_t I, uint32_t R, uint32_t WG, uint32_t instances) {
     GsSizes s;
+    uint32_t inst = instances ? instances : 1;
+    uint64_t spare = R > 3 ? R : 3;
     s.groups = (P + WG - 1) / WG;
-    s.b0 = ((uint64_t)top + 1) * 1024;
+    s.b0 = (uint64_t)inst * ((uint64_t)top + 1) * 1024;
     s.b1 = (uint64_t)s.groups * WG * V * 4;
-    s.b2 = ((uint64_t)s.groups * WG * I * R + 3) * 1024;
+    s.b2 = ((uint64_t)inst * P * I * R + spare) * 1024;
     return s;
 }
 

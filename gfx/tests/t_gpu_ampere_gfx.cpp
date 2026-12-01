@@ -719,6 +719,8 @@ std::string run_emulated(Gh *g, Dev *d, const Draw &dr, const char *name, Image 
     memset(list, 0, emu[1].size);
     for (uint32_t k = 0; k < prims * v; k++) list[k] = k;
     ((uint32_t *)emu[3].map)[4] = prims;
+    ((uint32_t *)emu[3].map)[5] = dr.vertex_count;
+    ((uint32_t *)emu[3].map)[6] = 1;
     Target color;
     if (!target_create(g, &color, dr.layers)) return "colour target";
     VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32}};
@@ -1048,12 +1050,14 @@ struct StoredDraw {
 };
 
 std::string stored_draw(Gh *g, Dev *d, const Translated &t, const StoredDraw &sd, std::vector<uint32_t> &words) {
-    GhBuffer ubo, b0, ib;
+    GhBuffer ubo, b0, b3, ib;
     if (!gh_buffer(g, &ubo, 65536, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
         !gh_buffer(g, &b0, (VkDeviceSize)sd.slots * 1024, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+        !gh_buffer(g, &b3, 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
         !gh_buffer(g, &ib, std::max<size_t>(sd.indices.size(), 1) * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT))
         return "buffers";
-    memset(ubo.map, 0, 65536), memset(b0.map, 0, b0.size);
+    memset(ubo.map, 0, 65536), memset(b0.map, 0, b0.size), memset(b3.map, 0, 32);
+    ((uint32_t *)b3.map)[5] = sd.slots, ((uint32_t *)b3.map)[6] = 1;
     if (!sd.indices.empty()) memcpy(ib.map, sd.indices.data(), sd.indices.size() * 4);
     VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 40}};
     VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 1, 2, ps};
@@ -1061,6 +1065,7 @@ std::string stored_draw(Gh *g, Dev *d, const Translated &t, const StoredDraw &sd
     d->vkCreateDescriptorPool(g->dev, &dpi, NULL, &pool);
     std::vector<std::pair<uint32_t, VkBuffer>> storage = sd.storage;
     storage.push_back({0x00, b0.buffer});
+    storage.push_back({0x30, b3.buffer});
     Bound b;
     std::string why = bind(g, d, {&t}, VK_SHADER_STAGE_VERTEX_BIT, ubo.buffer, storage, pool, b);
     const VkShaderModule m = module_of(g, d, t);
@@ -1110,7 +1115,7 @@ std::string stored_draw(Gh *g, Dev *d, const Translated &t, const StoredDraw &sd
     d->vkDestroyDescriptorPool(g->dev, pool, NULL);
     d->vkDestroyShaderModule(g->dev, m, NULL);
     if (color.image) gh_image_free(g, &color);
-    for (GhBuffer *x : {&ubo, &b0, &ib}) gh_buffer_free(g, x);
+    for (GhBuffer *x : {&ubo, &b0, &b3, &ib}) gh_buffer_free(g, x);
     return why;
 }
 

@@ -202,7 +202,7 @@ def compile_ir(work, lls, cflags, procs, extra=()):
     for ll in lls:
         bc = ll.with_suffix('.linked.bc')
         subprocess.check_call([link, str(ll), '--only-needed', '--internalize'] + shims + ['-o', str(bc)])
-        o = ll.with_suffix('.o')
+        o = ll.with_suffix('.ir.o')   # (the chunk's C fallback is <stem>.o)
         objs.append(o)
         # -O1, as the C parts: the IR is optimised the way the C chunks are
         procs.append([clang, '-O1', '-Wno-override-module'] + list(extra) + cflags.split() +

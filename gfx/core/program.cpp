@@ -250,7 +250,11 @@ uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_
         uint32_t cs = s.control_size ? s.control_size : CG_SHADER_NVN1_CONTROL_SIZE;
         b.control.assign(s.control, s.control + cs);
         b.code.assign(s.code, s.code + s.code_size);
-        if (u32_at(b.control, 4) != 0xc9) {   // NVN 1: c1 from +0x700 to +0x704
+        if (u32_at(b.control, 4) == 0xc9) {   // NVN 2: c1 from +0x40 to +0x44
+            b.c1_off = u32_at(b.control, 0x40);
+            uint32_t end = u32_at(b.control, 0x44);
+            b.c1_size = end > b.c1_off && end <= s.code_size ? end - b.c1_off : 0;
+        } else {   // NVN 1: c1 from +0x700 to +0x704
             b.c1_off = u32_at(b.control, 0x700);
             uint32_t end = u32_at(b.control, 0x704);
             b.c1_size = end > b.c1_off && end <= s.code_size ? end - b.c1_off : 0;

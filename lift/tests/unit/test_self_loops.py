@@ -47,7 +47,7 @@ L_10:;
 """
 
 
-@unittest.skipUnless(sample.available() and shutil.which('objdump'), 'needs clang, ld.lld, llvm-objcopy and objdump')
+@unittest.skipUnless(sample.available() and (shutil.which('llvm-objdump') or shutil.which('objdump')),'needs clang, ld.lld, llvm-objcopy and objdump')
 class SelfLoops(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

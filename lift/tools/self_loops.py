@@ -18,6 +18,7 @@ The baseline holds one `function count` per line; `#` starts a comment. Takes ab
 
 import argparse
 import re
+import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -39,7 +40,9 @@ def host_name(sym: str) -> str:
 
 def host_counts(binary: Path) -> Counter:
     out, fn = Counter(), None
-    dis = subprocess.Popen(["objdump", "-d", "--no-show-raw-insn", str(binary)], stdout=subprocess.PIPE, text=True)
+    # (llvm-objdump first: a GNU objdump on PATH, as MinGW's on Windows, has no arm64; macOS's objdump is LLVM's)
+    tool = shutil.which("llvm-objdump") or "objdump"
+    dis = subprocess.Popen([tool, "-d", "--no-show-raw-insn", str(binary)], stdout=subprocess.PIPE, text=True)
     for line in dis.stdout:
         if m := FUNC.match(line):
             fn = host_name(m.group(1))

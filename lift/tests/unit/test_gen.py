@@ -112,7 +112,9 @@ class Gen(unittest.TestCase):
 
     def compile(self, out, defines=()):
         for target, flags in (('arm64-apple-macos11', []), ('x86_64-apple-macos11', ['-march=x86-64-v3'])):
-            if sys.platform != 'darwin':
+            if sys.platform == 'win32':   # (llvm-mingw has the headers of its own targets, not Linux's)
+                target = target.replace('apple-macos11', 'w64-mingw32').replace('arm64', 'aarch64')
+            elif sys.platform != 'darwin':
                 target = target.replace('apple-macos11', 'linux-gnu').replace('arm64', 'aarch64')
             for c in sorted(out.glob('main/*.c')):
                 subprocess.check_call(['clang', '-target', target, *flags, '-O1', '-fno-strict-aliasing', '-Wall',

@@ -28,7 +28,7 @@ def main():
     (work / 'rt_abi.h').write_text(abi_header(options_of(args)))
     rc = 0
     for extra in ([], ['-DRT_DISPATCH_SJLJ']):
-        exe = work / ('dispatch_check' + ('_sjlj' if extra else ''))
+        exe = work / ('dispatch_check' + ('_sjlj' if extra else '') + ('.exe' if sys.platform == 'win32' else ''))
         subprocess.check_call([compiler(), '-O1', '-Wall', *cflags_of(args).split(), *extra, '-I', str(work), '-I', str(ROOT / 'rt'),
                                '-I', str(kit), str(ROOT / 'rt' / 'dispatch.c'), str(ROOT / 'tests' / 'c' / 'dispatch_check.c'),
                                '-o', str(exe)])

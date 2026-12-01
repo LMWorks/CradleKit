@@ -9,7 +9,11 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 
 #include "dispatch.h"
 #include "dispatch_runtime.h"
@@ -17,6 +21,13 @@
 static int checks, fails;
 #define CHECK(c) do { checks++; if (!(c)) { fails++; fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
+#ifdef _WIN32   // (the same stubs over VirtualAlloc and VirtualProtect)
+void *plat_mem_alloc(size_t n) { return VirtualAlloc(0, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); }
+int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
+    DWORD old;
+    return VirtualProtect((void *)(uintptr_t)addr, n, prot == PLAT_PROT_READ ? PAGE_READONLY : PAGE_READWRITE, &old) != 0;
+}
+#else
 void *plat_mem_alloc(size_t n) {
     void *p = mmap(0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     return p == MAP_FAILED ? 0 : p;
@@ -24,6 +35,7 @@ void *plat_mem_alloc(size_t n) {
 int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
     return mprotect((void *)(uintptr_t)addr, n, prot == PLAT_PROT_READ ? PROT_READ : PROT_READ | PROT_WRITE) == 0;
 }
+#endif
 static int checkpoints, resumes;
 static int *pending;   // the running thread's preempt request, which the checkpoint serves
 void kern_checkpoint(void) { checkpoints++; if (pending) *pending = 0; }

@@ -406,7 +406,8 @@ def ubsan_reports(exe, work, buf0, cases, images, stubs=False, pcmode=False, rou
                 continue
             m = pat.match(line)
             if m:
-                site = m.group(1).replace(str(ROOT) + '/', '').replace(str(work) + '/', '')
+                # (os.sep: Windows' reports have backslashes)
+                site = m.group(1).replace(str(ROOT) + os.sep, '').replace(str(work) + os.sep, '')
                 out.append((site, m.group(2), k))
                 hit.add(k)
         if not hit:

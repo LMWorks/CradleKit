@@ -1415,8 +1415,9 @@ void vk_execute(Vk *v, Batch &b) {
     Frame &f = v->frames[fi];
     v->cur = (v->cur + 1) % Vk::NFRAMES;
     vk_wait(v, f.fence);   // the command buffer's last use is done
-    for (const auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vkFreeMemory(v->dev, rb.mem, nullptr);
+    for (auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vk_free(v, &rb.a);
     f.retired.clear();
+    v->frame_seq++;
     vk_img_astc_poll(v, 0);
     if (f.timed) {   // its GPU time, counted with this batch (one batch late)
         uint64_t ts[2];
@@ -1467,8 +1468,21 @@ void vk_execute(Vk *v, Batch &b) {
     e.dummy = dummy, e.dummy_sampler = vk_sampler(v, &dummy_s);
     vk_mem_upload(v, f.cb);
     vk_barrier_all(f.cb);
+    if (v->img_budget && v->img_bytes > v->img_budget) {
+        if (v->submitted) vk_wait(v, v->submitted);
+        vk_img_evict(v, v->img_bytes - (v->img_budget * 3 / 4), 0);
+    }
     vk_pool_sync(v, f.cb, *b.bt);
     prepare_images(e, *b.s);
+    {   // Log GPU memory watermarks in 512 MiB steps so growth and sub-allocator packing are visible
+        static uint64_t mem_mark;
+        if (v->mem_allocated >= mem_mark + (512ull << 20)) {
+            mem_mark = v->mem_allocated;
+            vk_log(v, "core: memory: %.1f MiB allocated (%.1f MiB used, %llu allocs), %.1f MiB images (%zu imgs), %zu pools",
+                   v->mem_allocated / 1048576.0, v->mem_used / 1048576.0, (unsigned long long)v->mem_allocs,
+                   v->img_bytes / 1048576.0, v->imgs.size(), v->pools.size());
+        }
+    }
     if (b.trace) {   // the schedule of the dumped frame: passes and the work in them
         for (const Item &it : b.s->items) {
             if (it.kind != IT_REC) vk_log(v, "core: item %s pass %u", it.kind == IT_BEGIN ? "BEGIN" : "END", it.pass);
@@ -1610,7 +1624,7 @@ void vk_execute(Vk *v, Batch &b) {
                 uint32_t wh[2] = {sn.w, sn.h};
                 fwrite(wh, 4, 2, fo), fwrite(sn.a.map, sn.bpp, (size_t)sn.w * sn.h, fo), fclose(fo);
             }
-            vkDestroyBuffer(v->dev, sn.buf, nullptr), vkFreeMemory(v->dev, sn.a.mem, nullptr);
+            vkDestroyBuffer(v->dev, sn.buf, nullptr), vk_free(v, &sn.a);
         }
         snaps.clear();
         std::vector<uint64_t> addrs = {e.s.ubo[CG_STAGE_VS][0].addr, e.s.vb[0].addr};
@@ -1636,7 +1650,7 @@ void vk_execute(Vk *v, Batch &b) {
                 snprintf(path, sizeof path, "%s/gpu-%llx.bin", dir, (unsigned long long)a);
                 if (FILE *fo = fopen(path, "wb")) fwrite(al.map, 1, nb, fo), fclose(fo);
             }
-            vkDestroyBuffer(v->dev, dst, nullptr), vkFreeMemory(v->dev, al.mem, nullptr);
+            vkDestroyBuffer(v->dev, dst, nullptr), vk_free(v, &al);
         }
     }
     static uint64_t unsupported_total, told_at;

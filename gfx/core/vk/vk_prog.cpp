@@ -271,7 +271,7 @@ static void release_set(Vk *v, VkProg *vp) {
         if (l) vkDestroyDescriptorSetLayout(v->dev, l, nullptr);
     if (vp->layout) vkDestroyPipelineLayout(v->dev, vp->layout, nullptr);
     if (vp->cs_pipe) vkDestroyPipeline(v->dev, vp->cs_pipe, nullptr);
-    if (vp->c1) vkDestroyBuffer(v->dev, vp->c1, nullptr), vkFreeMemory(v->dev, vp->c1a.mem, nullptr);
+    if (vp->c1) vkDestroyBuffer(v->dev, vp->c1, nullptr), vk_free(v, &vp->c1a);
     for (VkProg *x : vp->topo) release_set(v, x);
     for (VkProg *x : vp->emu_cs) release_set(v, x);
     release_set(v, vp->pull);

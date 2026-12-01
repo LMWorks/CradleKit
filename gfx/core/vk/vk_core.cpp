@@ -57,12 +57,12 @@ static void be_destroy(void *self) {
         vk_img_transcoder_destroy(v);
         vk_pipe_free(v);   // (before the programs go: the pipelines hold their modules)
         vk_exec_free(v);
-        for (PoolBuf &p : v->pools) vkDestroyBuffer(v->dev, p.buf, nullptr), vkFreeMemory(v->dev, p.a.mem, nullptr);
+        for (PoolBuf &p : v->pools) vkDestroyBuffer(v->dev, p.buf, nullptr), vk_free(v, &p.a);
         v->pools.clear();
-        for (Vk::GPagesSlab &s : v->gpages_slabs) vkDestroyBuffer(v->dev, s.buf, nullptr), vkFreeMemory(v->dev, s.a.mem, nullptr);
+        for (Vk::GPagesSlab &s : v->gpages_slabs) vkDestroyBuffer(v->dev, s.buf, nullptr), vk_free(v, &s.a);
         v->gpages_slabs.clear();
         v->gpages_l2.clear();
-        if (v->gpages) vkDestroyBuffer(v->dev, v->gpages, nullptr), vkFreeMemory(v->dev, v->gpages_a.mem, nullptr);
+        if (v->gpages) vkDestroyBuffer(v->dev, v->gpages, nullptr), vk_free(v, &v->gpages_a);
         v->gpages = VK_NULL_HANDLE;
         vk_dev_destroy(v);
     }

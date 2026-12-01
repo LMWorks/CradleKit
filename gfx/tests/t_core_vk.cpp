@@ -977,6 +977,66 @@ void split_batch_test() {
     printf("t_core_vk: split_batch: ok (in-pass + pass-boundary split matches unsplit byte-for-byte)\n");
 }
 
+static void set_budget_env(const char *val) {
+#ifdef _WIN32
+    _putenv_s("CG_VK_IMG_BUDGET_MB", val ? val : "");
+#else
+    if (val) setenv("CG_VK_IMG_BUDGET_MB", val, 1);
+    else unsetenv("CG_VK_IMG_BUDGET_MB");
+#endif
+}
+
+// Block sub-allocator and idle image eviction: allocate > 1 MiB of CPU-mirrored images under a 1 MiB budget, advance
+// past the idle window so eviction reclaims old images and detaches pool slots, then verify evicted images re-upload
+// their exact guest bytes cleanly when accessed again.
+void suballoc_and_evict_test() {
+    set_budget_env("1");
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCore *c = make(0);
+    set_budget_env(nullptr);
+    CgView vw = whole();
+    // Place 12 distinct 256x256 RGBA8 images (256 KiB each = 3 MiB > 1 MiB budget) inside mem
+    const int N = 12;
+    CgImage imgs[N];
+    for (int i = 0; i < N; i++) {
+        memset(&imgs[i], 0, sizeof imgs[i]);
+        const uint64_t off = (uint64_t)i * (256u * 1024u);
+        imgs[i].addr = A(off), imgs[i].width = 256, imgs[i].height = 256, imgs[i].depth = 1;
+        imgs[i].levels = 1, imgs[i].layers = 1, imgs[i].format = 0x25, imgs[i].target = 1;
+        imgs[i].linear = 1, imgs[i].stride = 256 * 4, imgs[i].size = 256u * 1024u, imgs[i].layer_size = imgs[i].size;
+        uint8_t *p = mem + off;
+        for (size_t k = 0; k < 256u * 256u; k++) p[k * 4 + 0] = (uint8_t)(i * 20 + 5), p[k * 4 + 1] = (uint8_t)(250 - i * 15), p[k * 4 + 2] = 0x42, p[k * 4 + 3] = 255;
+        cg_core_texture(c, (uint32_t)(10 + i), &imgs[i], &vw);
+    }
+    r.start();
+    submit(c);
+    // Unregister the first 8 images so Pass 1 eviction can reclaim them after 60 batches; keep the last 4 registered
+    for (int i = 0; i < 8; i++) cg_core_texture(c, (uint32_t)(10 + i), nullptr, nullptr);
+    for (int f = 0; f < 65; f++) {
+        r.start();
+        submit(c);
+    }
+    // Verify image 0 was genuinely evicted while retained image 11 stayed intact, then re-register image 0 and verify
+    // it re-creates and re-uploads its exact guest RAM pixels cleanly.
+    static uint8_t px[256 * 256 * 4];
+    CgRegion rg = {0, 0, 0, 256, 256, 1};
+    T_EQ_U64(cg_core_read_image(c, &imgs[0], &vw, &rg, px, 256 * 4, sizeof px), 0);
+    T_CHECK(cg_core_read_image(c, &imgs[11], &vw, &rg, px, 256 * 4, sizeof px));
+    T_EQ_U64(px[0], 11 * 20 + 5);
+    T_EQ_U64(px[1], 250 - 11 * 15);
+    T_EQ_U64(px[2], 0x42);
+    cg_core_texture(c, 10, &imgs[0], &vw);
+    r.start();
+    submit(c);
+    T_CHECK(cg_core_read_image(c, &imgs[0], &vw, &rg, px, 256 * 4, sizeof px));
+    T_EQ_U64(px[0], 5);
+    T_EQ_U64(px[1], 250);
+    T_EQ_U64(px[2], 0x42);
+    printf("t_core_vk: suballoc_and_evict: ok (12x256KiB under 1 MiB budget, evicted + re-uploaded cleanly)\n");
+    cg_core_destroy(c);
+}
+
 // ---- stand-in pipelines (gfx/core/README.md, "Stand-in pipelines") and the prebuild ("Offline prebuild")
 
 // A vertex stage reading its position (attribute 0) and colour (attribute 1, out as generic 0) and the flat pixel stage
@@ -1198,6 +1258,7 @@ int main(void) {
     guest_pages_2level_test();
     pool_remove_purges_images_test();
     split_batch_test();
+    suballoc_and_evict_test();
     standin_tests(0);
     standin_tests(1);
     prebuild_tests(0);

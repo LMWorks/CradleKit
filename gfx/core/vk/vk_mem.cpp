@@ -108,7 +108,7 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr) {
             vk_img_purge_range(v, p_addr, p_size);
             pages_map(v, p_addr, p_size, VK_NULL_HANDLE);
             vkDestroyBuffer(v->dev, v->pools[i].buf, nullptr);
-            vkFreeMemory(v->dev, v->pools[i].a.mem, nullptr);
+            vk_free(v, &v->pools[i].a);
             v->pools.erase(v->pools.begin() + (ptrdiff_t)i);
             return;
         }
@@ -159,7 +159,7 @@ int vk_mem_flush_midbatch(Vk *v) {
     v->batch_start = v->staging_head;
     for (Frame &f : v->frames) {
         f.staging_start = f.staging_end = v->staging_head;   // the queue is idle
-        for (const auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vkFreeMemory(v->dev, rb.mem, nullptr);
+        for (auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vk_free(v, &rb.a);
         f.retired.clear();
     }
     v->flush_gen++;

@@ -4,6 +4,8 @@
 // optimisation). Its texels come from its storage when the storage is CPU-visible: block-linear decoded on the CPU into
 // the staging ring, then copied by the batch; again whenever the CPU writes the storage's pages. Depth and stencil
 // images are not uploaded (their packed console layouts are not decoded yet); images in GPU-only memory start cleared.
+#include <algorithm>
+
 #include "vk_int.h"
 #include "vk_astc.h"
 
@@ -70,7 +72,10 @@ static int astc_bc_for(Vk *v, const CgImage *d, uint32_t bw, uint32_t bh) {
 Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
     uint64_t key = cg_image_key(d);
     auto it = v->imgs.find(key);
-    if (it != v->imgs.end()) return it->second;
+    if (it != v->imgs.end()) {
+        it->second->last_frame = v->frame_seq;
+        return it->second;
+    }
     VkFormat fmt = vk_format_dev(v, d->format);
     static uint32_t told[8];
     static int ntold;
@@ -132,12 +137,21 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
     }
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(v->dev, im->img, &req);
-    if (!vk_alloc(v, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &im->a)) {
-        vkDestroyImage(v->dev, im->img, nullptr);
-        delete im;
-        return nullptr;
+    if (!vk_alloc(v, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &im->a, 0, 1)) {
+        // Out of device memory: when outside a render pass, wait for in-flight work, evict idle images, and retry once
+        if (!v->cur_in_pass) {
+            if (v->submitted) vk_wait(v, v->submitted);
+            vk_img_evict(v, req.size > (128ull << 20) ? req.size : (128ull << 20), 1);
+        }
+        if (!vk_alloc(v, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &im->a, 0, 1)) {
+            vkDestroyImage(v->dev, im->img, nullptr);
+            delete im;
+            return nullptr;
+        }
     }
-    vkBindImageMemory(v->dev, im->img, im->a.mem, 0);
+    vkBindImageMemory(v->dev, im->img, im->a.mem, im->a.off);
+    v->img_bytes += im->a.size;
+    im->last_frame = v->frame_seq;
     if (astc_bw) {
         v->astc_bytes[astc_bc ? 1 : 0] += req.size, v->astc_images[astc_bc ? 1 : 0]++;
         if ((v->astc_images[0] + v->astc_images[1]) % 8 == 1)   // the memory they take, now and then
@@ -194,9 +208,9 @@ void vk_img_transcoder_destroy(Vk *v) {
         vk_log(v, "core: ASTC images: %llu as RGBA8 (%.1f MB), %llu as BC (%.1f MB)", (unsigned long long)v->astc_images[0],
                v->astc_bytes[0] / 1048576.0, (unsigned long long)v->astc_images[1], v->astc_bytes[1] / 1048576.0);
     vk_astc_destroy((AstcTranscoder *)v->transcoder);
-    if (v->astc_bc) vkDestroyBuffer(v->dev, v->astc_bc, nullptr), vkFreeMemory(v->dev, v->astc_bc_a.mem, nullptr);
+    if (v->astc_bc) vkDestroyBuffer(v->dev, v->astc_bc, nullptr), vk_free(v, &v->astc_bc_a);
     v->astc_bc = VK_NULL_HANDLE, v->astc_bc_size = 0;
-    if (v->astc_out) vkDestroyBuffer(v->dev, v->astc_out, nullptr), vkFreeMemory(v->dev, v->astc_out_a.mem, nullptr);
+    if (v->astc_out) vkDestroyBuffer(v->dev, v->astc_out, nullptr), vk_free(v, &v->astc_out_a);
     v->transcoder = nullptr, v->astc_out = VK_NULL_HANDLE, v->astc_out_size = 0;
 }
 
@@ -205,17 +219,17 @@ void vk_img_transcoder_destroy(Vk *v) {
 static int ensure_buf(Vk *v, VkBuffer *b, Alloc *a, uint64_t *size, uint64_t need, VkBufferUsageFlags usage) {
     if (need <= *size) return 1;
     VkBuffer old_b = *b;
-    VkDeviceMemory old_m = a->mem;
+    Alloc old_a = *a;
     uint64_t s = need < (16ull << 20) ? 16ull << 20 : (need + 0xfffff) & ~0xfffffull;
     Alloc na = {};
     VkBuffer nb = vk_buffer(v, s, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &na);
     if (!nb) return 0;
     if (old_b) {
         if (v->cur_frame >= 0 && v->cur_frame < Vk::NFRAMES) {
-            v->frames[v->cur_frame].retired.push_back({old_b, old_m});
+            v->frames[v->cur_frame].retired.push_back({old_b, old_a});
         } else {
             vkDeviceWaitIdle(v->dev);
-            vkDestroyBuffer(v->dev, old_b, nullptr), vkFreeMemory(v->dev, old_m, nullptr);
+            vkDestroyBuffer(v->dev, old_b, nullptr), vk_free(v, &old_a);
         }
     }
     *b = nb, *a = na, *size = s;
@@ -269,7 +283,7 @@ void vk_img_astc_poll(Vk *v, int wait) {
             if (n == w.bytes) rename(tmp.c_str(), w.path.c_str());
             else remove(tmp.c_str());
         }
-        vkDestroyBuffer(v->dev, w.buf, nullptr), vkFreeMemory(v->dev, w.a.mem, nullptr);
+        vkDestroyBuffer(v->dev, w.buf, nullptr), vk_free(v, &w.a);
     }
     v->astc_writes.resize(k);
 }
@@ -519,7 +533,7 @@ int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, 
     for (uint32_t z = 0; z < nz; z++)
         for (uint64_t y = 0; y < bh; y++) memcpy(dst + z * img + y * row, s + (z * bh + y) * tight, tight);
     vkDestroyBuffer(v->dev, b, nullptr);
-    vkFreeMemory(v->dev, a.mem, nullptr);
+    vk_free(v, &a);
     return 1;
 }
 
@@ -549,19 +563,30 @@ void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size) {
     }
 }
 
+static int is_dummy_img(const Vk *v, const Img *im) {
+    if (im == v->dummy) return 1;
+    for (const Img *d : v->pool_dummy)
+        if (im == d) return 1;
+    return 0;
+}
+
+static void destroy_img(Vk *v, Img *im) {
+    for (auto &vv : im->views) vkDestroyImageView(v->dev, vv.second, nullptr);
+    vkDestroyImage(v->dev, im->img, nullptr);
+    if (v->img_bytes >= im->a.size) v->img_bytes -= im->a.size;
+    else v->img_bytes = 0;
+    vk_free(v, &im->a);
+    delete im;
+}
+
 void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size) {
     if (!size) return;
     const uint64_t end = size > UINT64_MAX - addr ? UINT64_MAX : addr + size;
     for (auto it = v->imgs.begin(); it != v->imgs.end(); ) {
         Img *im = it->second;
-        int is_dummy = im == v->dummy;
-        for (Img *d : v->pool_dummy) is_dummy |= im == d;
         const uint64_t iend = im->d.size > UINT64_MAX - im->d.addr ? UINT64_MAX : im->d.addr + im->d.size;
-        if (!is_dummy && im->d.addr < end && addr < iend) {
-            for (auto &vv : im->views) vkDestroyImageView(v->dev, vv.second, nullptr);
-            vkDestroyImage(v->dev, im->img, nullptr);
-            vkFreeMemory(v->dev, im->a.mem, nullptr);
-            delete im;
+        if (!is_dummy_img(v, im) && im->d.addr < end && addr < iend) {
+            destroy_img(v, im);
             it = v->imgs.erase(it);
         } else {
             ++it;
@@ -569,15 +594,48 @@ void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size) {
     }
 }
 
-void vk_img_destroy_all(Vk *v) {
-    for (auto &kv : v->imgs) {
-        Img *im = kv.second;
-        for (auto &vv : im->views) vkDestroyImageView(v->dev, vv.second, nullptr);
-        vkDestroyImage(v->dev, im->img, nullptr);
-        vkFreeMemory(v->dev, im->a.mem, nullptr);
-        delete im;
+// Evict idle CPU-mirrored images (oldest last_frame first) until at least target_bytes are freed.
+// Caller must ensure no in-flight GPU work references evicted images (vk_wait(v, v->submitted) before calling).
+// Pass 1: unreferenced images (pool_ref == 0, not gpu_written).
+// Pass 2 (if still needed): oldest pool-referenced CPU-visible images (detaches their descriptor slots to stand-ins).
+uint64_t vk_img_evict(Vk *v, uint64_t target_bytes, int aggressive) {
+    if (!target_bytes) return 0;
+    uint64_t freed = 0, count = 0;
+    for (int pass = 0; pass < 2 && freed < target_bytes; pass++) {
+        const uint64_t min_age = pass == 0 ? (aggressive ? 1 : 60) : (aggressive ? 2 : 180);
+        std::vector<Img *> cands;
+        for (auto &kv : v->imgs) {
+            Img *im = kv.second;
+            if (is_dummy_img(v, im) || im->gpu_written) continue;
+            if (v->frame_seq < im->last_frame || v->frame_seq - im->last_frame < min_age) continue;
+            if (pass == 0 && im->pool_ref > 0) continue;
+            const PoolBuf *pb = vk_mem_find(v, im->d.addr, im->d.size);
+            if (!pb || !pb->cpu_visible) continue;
+            cands.push_back(im);
+        }
+        std::sort(cands.begin(), cands.end(), [](const Img *a, const Img *b) { return a->last_frame < b->last_frame; });
+        for (Img *im : cands) {
+            if (freed >= target_bytes) break;
+            if (im->pool_ref) vk_pool_detach_img(v, im);
+            const uint64_t sz = im->a.size;
+            v->imgs.erase(im->key);
+            destroy_img(v, im);
+            freed += sz, count++;
+        }
     }
+    if (count) {
+        v->img_evicted += count, v->img_evicted_bytes += freed;
+        vk_log(v, "core: memory: evicted %llu idle images (%.1f MiB); now %.1f MiB images, %.1f MiB allocated (%llu allocs)",
+               (unsigned long long)count, freed / 1048576.0, v->img_bytes / 1048576.0,
+               v->mem_allocated / 1048576.0, (unsigned long long)v->mem_allocs);
+    }
+    return freed;
+}
+
+void vk_img_destroy_all(Vk *v) {
+    for (auto &kv : v->imgs) destroy_img(v, kv.second);
     v->imgs.clear();
+    v->img_bytes = 0;
     for (auto &kv : v->samplers) vkDestroySampler(v->dev, kv.second, nullptr);
     v->samplers.clear();
 }

@@ -276,7 +276,10 @@ static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t 
     }
     if (v->pool_img.size() <= id) v->pool_img.resize((size_t)id + 1, nullptr);
     if (v->pool_texel_addr.size() <= id) v->pool_texel_addr.resize((size_t)id + 1, 0), v->pool_texel_size.resize((size_t)id + 1, 0);
-    v->pool_img[id] = nullptr;
+    if (v->pool_img[id]) {
+        if (v->pool_img[id]->pool_ref) v->pool_img[id]->pool_ref--;
+        v->pool_img[id] = nullptr;
+    }
     v->pool_texel_addr[id] = v->pool_texel_size[id] = 0;
     static const int has_cube_array = 1;
     int views[4];
@@ -301,6 +304,7 @@ static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t 
         return;
     }
     v->pool_img[id] = im;
+    im->pool_ref++;
     vk_img_prepare(v, cb, im);
     uint32_t layers = t->view.layers ? t->view.layers : im->layers;
     uint32_t target = t->view.target != 0xff ? t->view.target : t->img.target;
@@ -373,6 +377,7 @@ void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size) {
             if (!im) continue;
             const uint64_t iend = im->d.size > UINT64_MAX - im->d.addr ? UINT64_MAX : im->d.addr + im->d.size;
             if (im->d.addr < end && addr < iend) {
+                if (im->pool_ref) im->pool_ref--;
                 v->pool_img[id] = nullptr;
                 if (id < v->pool_used_tex.size()) v->pool_used_tex[id] = 0;
                 pool_reset_slot(v, id, wr);
@@ -402,13 +407,26 @@ void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size) {
     }
 }
 
+void vk_pool_detach_img(Vk *v, Img *im) {
+    if (!im || !im->pool_ref) return;
+    static thread_local PoolWrites wr;
+    for (uint32_t id = 0; id < (uint32_t)v->pool_img.size(); id++)
+        if (v->pool_img[id] == im) {
+            v->pool_img[id] = nullptr;
+            if (id < v->pool_used_tex.size()) v->pool_used_tex[id] = 0;
+            if (v->pool_filled) pool_reset_slot(v, id, wr);
+        }
+    im->pool_ref = 0;
+    if (v->pool_filled) wr.flush(v);
+}
+
 void vk_pool_free(Vk *v) {
     for (auto &kv : v->texel_views)
         if (kv.second.view) vkDestroyBufferView(v->dev, kv.second.view, nullptr);
     v->texel_views.clear();
     if (v->pool_dummy_texel) vkDestroyBufferView(v->dev, v->pool_dummy_texel, nullptr);
     if (v->pool_dummy_storage_texel) vkDestroyBufferView(v->dev, v->pool_dummy_storage_texel, nullptr);
-    if (v->pool_dummy_buf) vkDestroyBuffer(v->dev, v->pool_dummy_buf, nullptr), vkFreeMemory(v->dev, v->pool_dummy_a.mem, nullptr);
+    if (v->pool_dummy_buf) vkDestroyBuffer(v->dev, v->pool_dummy_buf, nullptr), vk_free(v, &v->pool_dummy_a);
     v->pool_dummy_texel = v->pool_dummy_storage_texel = VK_NULL_HANDLE, v->pool_dummy_buf = VK_NULL_HANDLE;
     if (v->pool_pool) vkDestroyDescriptorPool(v->dev, v->pool_pool, nullptr);
     if (v->pool_layout) vkDestroyDescriptorSetLayout(v->dev, v->pool_layout, nullptr);

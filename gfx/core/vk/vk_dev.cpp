@@ -464,6 +464,26 @@ int vk_dev_init(Vk *v, const char **why) {
     if (!vk_pool_init(v, why)) return 0;
     plat_mutex_init(&v->qlock);
     plat_mutex_init(&v->rblock);
+    plat_mutex_init(&v->mem_lock);
+    v->mem_lock_init = 1;
+    {   // Image memory budget for idle texture eviction (CG_VK_IMG_BUDGET_MB overrides; 0 disables budget eviction)
+        uint64_t dev_heap = 0;
+        for (uint32_t i = 0; i < v->mp.memoryHeapCount; i++)
+            if ((v->mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && v->mp.memoryHeaps[i].size > dev_heap)
+                dev_heap = v->mp.memoryHeaps[i].size;
+        const int integrated = v->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        uint64_t cap = integrated ? (2048ull << 20) : (4096ull << 20);
+        uint64_t share = integrated ? dev_heap / 4 : dev_heap / 2;
+        if (share && share < cap) cap = share;
+        if (cap < (256ull << 20)) cap = 256ull << 20;
+        if (const char *eb = getenv("CG_VK_IMG_BUDGET_MB")) {
+            long long mb = atoll(eb);
+            cap = mb > 0 ? (uint64_t)mb << 20 : 0;
+        }
+        v->img_budget = cap;
+        vk_log(v, "core: memory sub-allocator on (16 MiB dev / 4 MiB host blocks); image budget %.0f MiB (device heap %.0f MiB)",
+               v->img_budget / 1048576.0, dev_heap / 1048576.0);
+    }
     VkSemaphoreTypeCreateInfo st = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
     VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &st};
     vkCreateSemaphore(v->dev, &sci, nullptr, &v->timeline);
@@ -523,17 +543,25 @@ void vk_dev_destroy(Vk *v) {
         for (auto &c : v->present_cbs) c = VK_NULL_HANDLE;
         if (v->present_fence) vkDestroyFence(v->dev, v->present_fence, nullptr);
         for (Frame &f : v->frames) {
-            for (const auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vkFreeMemory(v->dev, rb.mem, nullptr);
+            for (auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vk_free(v, &rb.a);
             f.retired.clear();
             if (f.pool) vkDestroyCommandPool(v->dev, f.pool, nullptr);
             if (f.qp) vkDestroyQueryPool(v->dev, f.qp, nullptr);
         }
         if (v->timeline) vkDestroySemaphore(v->dev, v->timeline, nullptr);
-        if (v->staging) vkDestroyBuffer(v->dev, v->staging, nullptr), vkFreeMemory(v->dev, v->staging_a.mem, nullptr);
-        if (v->zero) vkDestroyBuffer(v->dev, v->zero, nullptr), vkFreeMemory(v->dev, v->zero_a.mem, nullptr);
+        if (v->staging) vkDestroyBuffer(v->dev, v->staging, nullptr), vk_free(v, &v->staging_a);
+        if (v->zero) vkDestroyBuffer(v->dev, v->zero, nullptr), vk_free(v, &v->zero_a);
+        for (Vk::MemBlock &b : v->mem_blocks)
+            if (b.mem) vkFreeMemory(v->dev, b.mem, nullptr), b.mem = VK_NULL_HANDLE, b.map = nullptr;
+        v->mem_blocks.clear();
+        if (v->mem_peak_allocs)
+            vk_log(v, "core: memory: peak %llu VkDeviceMemory allocations, %llu images evicted (%.1f MiB)",
+                   (unsigned long long)v->mem_peak_allocs, (unsigned long long)v->img_evicted,
+                   v->img_evicted_bytes / 1048576.0);
         vkDestroyDevice(v->dev, nullptr);
         v->dev = VK_NULL_HANDLE;
     }
+    v->mem_lock_init = 0;
     if (v->dbg_messenger && v->inst && vkDestroyDebugUtilsMessengerEXT)
         vkDestroyDebugUtilsMessengerEXT(v->inst, v->dbg_messenger, nullptr), v->dbg_messenger = VK_NULL_HANDLE;
     if (v->surface && v->inst) vkDestroySurfaceKHR(v->inst, v->surface, nullptr), v->surface = VK_NULL_HANDLE;
@@ -542,24 +570,147 @@ void vk_dev_destroy(Vk *v) {
 
 PFN_vkGetInstanceProcAddr vk_gipa(void) { return gipa; }
 
-int vk_alloc(Vk *v, VkMemoryRequirements req, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid, Alloc *a, int bda) {
-    a->mem = VK_NULL_HANDLE, a->map = nullptr;
+static int alloc_from_block(Vk::MemBlock &b, uint64_t size, uint64_t align, uint64_t *out_off) {
+    for (size_t i = 0; i < b.free.size(); i++) {
+        const Vk::MemSpan sp = b.free[i];
+        const uint64_t aligned = align > 1 ? ((sp.off + align - 1) / align) * align : sp.off;
+        if (aligned < sp.off || size > sp.size || aligned - sp.off > sp.size - size) continue;
+        const uint64_t end = aligned + size;
+        const uint64_t sp_end = sp.off + sp.size;
+        const uint64_t pre = aligned - sp.off;
+        const uint64_t post = sp_end - end;
+        if (pre && post) {
+            b.free[i] = {sp.off, pre};
+            b.free.insert(b.free.begin() + (ptrdiff_t)(i + 1), {end, post});
+        } else if (pre) {
+            b.free[i] = {sp.off, pre};
+        } else if (post) {
+            b.free[i] = {end, post};
+        } else {
+            b.free.erase(b.free.begin() + (ptrdiff_t)i);
+        }
+        b.used += size;
+        *out_off = aligned;
+        return 1;
+    }
+    return 0;
+}
+
+int vk_alloc(Vk *v, VkMemoryRequirements req, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid, Alloc *a,
+             int bda, int optimal) {
+    *a = {};
+    const uint64_t align = req.alignment ? req.alignment : 1;
+    const uint8_t need_bda = (uint8_t)((bda && v->has_bda) ? 1 : 0);
+    const uint8_t need_map = (uint8_t)((want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0);
+    const uint8_t is_opt = (uint8_t)(optimal ? 1 : 0);
+    const uint64_t block_bytes = need_map ? (4ull << 20) : (16ull << 20);
+    const uint64_t suballoc_max = block_bytes / 2;
+
+    if (v->mem_lock_init) plat_mutex_lock(&v->mem_lock);
     for (int pass = 0; pass < 2; pass++)
         for (uint32_t i = 0; i < v->mp.memoryTypeCount; i++) {
             VkMemoryPropertyFlags f = v->mp.memoryTypes[i].propertyFlags;
             if (!(req.memoryTypeBits >> i & 1) || (f & want) != want || (pass == 0 && (f & avoid))) continue;
-            // Only attach DEVICE_ADDRESS_BIT for buffers that actually use shader device addresses: on KosmicKrisp
-            // (Metal 4), BDA allocations are pinned into the global residency set and keep GPU memory wired.
+            const uint8_t mapped = (uint8_t)(need_map && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT));
+            // 1. Sub-allocate smaller objects from per-(type, bda, mapped, optimal) blocks to keep VkDeviceMemory
+            //    counts low (dozens instead of thousands) and keep linear/optimal allocations separated.
+            if (req.size <= suballoc_max && align <= suballoc_max) {
+                for (size_t bi = 0; bi < v->mem_blocks.size(); bi++) {
+                    Vk::MemBlock &b = v->mem_blocks[bi];
+                    if (!b.mem || b.mem_type != i || b.bda != need_bda || b.mapped != mapped || b.optimal != is_opt) continue;
+                    uint64_t off = 0;
+                    if (alloc_from_block(b, req.size, align, &off)) {
+                        a->mem = b.mem, a->off = off, a->size = req.size, a->block = (int32_t)bi;
+                        a->map = b.map ? (uint8_t *)b.map + off : nullptr;
+                        v->mem_used += req.size;
+                        if (v->mem_lock_init) plat_mutex_unlock(&v->mem_lock);
+                        return 1;
+                    }
+                }
+                // Allocate a new block; on OOM fall through to a dedicated allocation of req.size
+                VkMemoryAllocateFlagsInfo fl = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr,
+                                                VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
+                VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, need_bda ? &fl : nullptr, block_bytes, i};
+                VkDeviceMemory bm = VK_NULL_HANDLE;
+                if (!vkAllocateMemory(v->dev, &ai, nullptr, &bm)) {
+                    void *bmap = nullptr;
+                    if (mapped) vkMapMemory(v->dev, bm, 0, VK_WHOLE_SIZE, 0, &bmap);
+                    size_t bi = v->mem_blocks.size();
+                    for (size_t k = 0; k < v->mem_blocks.size(); k++)
+                        if (!v->mem_blocks[k].mem) { bi = k; break; }
+                    if (bi == v->mem_blocks.size()) v->mem_blocks.emplace_back();
+                    Vk::MemBlock &b = v->mem_blocks[bi];
+                    b.mem = bm, b.map = bmap, b.size = block_bytes, b.used = 0;
+                    b.mem_type = i, b.bda = need_bda, b.mapped = mapped, b.optimal = is_opt;
+                    b.free.assign(1, {0, block_bytes});
+                    v->mem_allocated += block_bytes;
+                    v->mem_allocs++;
+                    if (v->mem_allocs > v->mem_peak_allocs) v->mem_peak_allocs = v->mem_allocs;
+                    uint64_t off = 0;
+                    if (alloc_from_block(b, req.size, align, &off)) {
+                        a->mem = b.mem, a->off = off, a->size = req.size, a->block = (int32_t)bi;
+                        a->map = b.map ? (uint8_t *)b.map + off : nullptr;
+                        v->mem_used += req.size;
+                        if (v->mem_lock_init) plat_mutex_unlock(&v->mem_lock);
+                        return 1;
+                    }
+                }
+            }
+            // 2. Dedicated allocation (large objects > suballoc_max, or fallback if block allocation failed)
             VkMemoryAllocateFlagsInfo fl = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr,
                                             VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
-            VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, (bda && v->has_bda) ? &fl : nullptr, req.size, i};
+            VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, need_bda ? &fl : nullptr, req.size, i};
             if (vkAllocateMemory(v->dev, &ai, nullptr, &a->mem)) continue;
-            // Only map memory when the caller requested CPU access (unified-memory GPUs set HOST_VISIBLE on DEVICE_LOCAL too)
-            if ((want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-                vkMapMemory(v->dev, a->mem, 0, VK_WHOLE_SIZE, 0, &a->map);
+            if (mapped) vkMapMemory(v->dev, a->mem, 0, VK_WHOLE_SIZE, 0, &a->map);
+            a->off = 0, a->size = req.size, a->block = -1;
+            v->mem_allocated += req.size;
+            v->mem_used += req.size;
+            v->mem_allocs++;
+            if (v->mem_allocs > v->mem_peak_allocs) v->mem_peak_allocs = v->mem_allocs;
+            if (v->mem_lock_init) plat_mutex_unlock(&v->mem_lock);
             return 1;
         }
+    if (v->mem_lock_init) plat_mutex_unlock(&v->mem_lock);
     return 0;
+}
+
+void vk_free(Vk *v, Alloc *a) {
+    if (!a || !a->mem) return;
+    if (v->mem_lock_init) plat_mutex_lock(&v->mem_lock);
+    if (a->block < 0) {
+        vkFreeMemory(v->dev, a->mem, nullptr);
+        v->mem_allocated -= a->size;
+        v->mem_used -= a->size;
+        v->mem_allocs--;
+    } else if ((size_t)a->block < v->mem_blocks.size()) {
+        Vk::MemBlock &b = v->mem_blocks[(size_t)a->block];
+        if (b.mem == a->mem) {
+            // Insert [a->off, a->off + a->size) in sorted order and coalesce adjacent free spans
+            size_t pos = 0;
+            while (pos < b.free.size() && b.free[pos].off < a->off) pos++;
+            b.free.insert(b.free.begin() + (ptrdiff_t)pos, {a->off, a->size});
+            if (pos + 1 < b.free.size() && b.free[pos].off + b.free[pos].size == b.free[pos + 1].off) {
+                b.free[pos].size += b.free[pos + 1].size;
+                b.free.erase(b.free.begin() + (ptrdiff_t)(pos + 1));
+            }
+            if (pos > 0 && b.free[pos - 1].off + b.free[pos - 1].size == b.free[pos].off) {
+                b.free[pos - 1].size += b.free[pos].size;
+                b.free.erase(b.free.begin() + (ptrdiff_t)pos);
+            }
+            b.used -= a->size;
+            v->mem_used -= a->size;
+            // Reclaim completely empty blocks back to the OS immediately
+            if (b.used == 0) {
+                vkFreeMemory(v->dev, b.mem, nullptr);
+                v->mem_allocated -= b.size;
+                v->mem_allocs--;
+                b.mem = VK_NULL_HANDLE, b.map = nullptr, b.size = 0;
+                b.free.clear();
+            }
+        }
+    }
+    *a = {};
+    if (v->mem_lock_init) plat_mutex_unlock(&v->mem_lock);
 }
 
 VkBuffer vk_buffer(Vk *v, uint64_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags want, Alloc *a) {
@@ -569,11 +720,11 @@ VkBuffer vk_buffer(Vk *v, uint64_t size, VkBufferUsageFlags usage, VkMemoryPrope
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(v->dev, b, &req);
     VkMemoryPropertyFlags avoid = want & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? 0 : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    if (!vk_alloc(v, req, want, avoid, a, (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0)) {
+    if (!vk_alloc(v, req, want, avoid, a, (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0, 0)) {
         vkDestroyBuffer(v->dev, b, nullptr);
         return VK_NULL_HANDLE;
     }
-    vkBindBufferMemory(v->dev, b, a->mem, 0);
+    vkBindBufferMemory(v->dev, b, a->mem, a->off);
     return b;
 }
 

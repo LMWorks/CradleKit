@@ -76,10 +76,12 @@ VkImageAspectFlags vk_aspects(uint32_t nvn_format);
 struct Vk;
 VkFormat vk_format_dev(const Vk *v, uint32_t nvn_format);   // vk_format with the device's stand-ins (no D24 on Apple)
 
-// ---- device memory
+// ---- device memory (sub-allocated from per-kind blocks in vk_dev.cpp, dedicated above threshold)
 struct Alloc {
     VkDeviceMemory mem = VK_NULL_HANDLE;
     void *map = nullptr;
+    uint64_t off = 0, size = 0;
+    int32_t block = -1;   // index into Vk::mem_blocks, or -1 for a dedicated vkAllocateMemory
 };
 
 // A pool's device-local copy (vk_mem.cpp)
@@ -102,6 +104,8 @@ struct Img {
     uint32_t layers;
     int dirty;           // its storage was written by the CPU: upload before use
     int gpu_written;     // drawn into or copied into by the GPU
+    uint64_t last_frame = 0;   // Vk::frame_seq when last referenced (for idle eviction)
+    uint32_t pool_ref = 0;     // number of descriptor-pool slots currently pointing to this image
     uint8_t astc_bw = 0, astc_bh = 0, astc_srgb = 0;   // ASTC transcoded (the device has no ASTC): the block size
     uint8_t astc_bc = 0;                               // ... kept as BC3 (3) or BC7 (7); 0: as RGBA8
     uint8_t storage = 0;                               // usable as a storage image (its format, single-sampled)
@@ -144,7 +148,7 @@ struct Frame {   // one batch in flight
     uint64_t staging_start = 0, staging_end = 0;   // the staging ring's bytes it reads: [start, end) of the head count
     VkQueryPool qp = VK_NULL_HANDLE;   // two timestamps: the batch's GPU time
     int timed = 0;                     // qp holds a batch's timestamps not read yet
-    struct RetiredBuf { VkBuffer buf; VkDeviceMemory mem; };
+    struct RetiredBuf { VkBuffer buf; Alloc a; };
     std::vector<RetiredBuf> retired;   // grown scratch buffers freed once this frame's fence completes
 };
 
@@ -296,6 +300,22 @@ struct Vk {
     uint64_t gpages_addr = 0, gpages_mapped = 0;
     std::vector<GPagesSlab> gpages_slabs;
     std::unordered_map<uint32_t, uint64_t *> gpages_l2;   // l1_idx -> CPU pointer to its 8 KiB L2 table
+    // Block sub-allocator (vk_dev.cpp) and image memory budget / eviction stats (vk_img.cpp)
+    struct MemSpan { uint64_t off, size; };
+    struct MemBlock {
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        void *map = nullptr;
+        uint64_t size = 0, used = 0;
+        uint32_t mem_type = 0;
+        uint8_t bda = 0, mapped = 0, optimal = 0;
+        std::vector<MemSpan> free;   // sorted by off, coalesced on vk_free
+    };
+    PlatMutex mem_lock;
+    int mem_lock_init = 0;
+    std::vector<MemBlock> mem_blocks;
+    uint64_t mem_allocated = 0, mem_used = 0, mem_allocs = 0, mem_peak_allocs = 0;
+    uint64_t img_bytes = 0, img_budget = 0, img_evicted = 0, img_evicted_bytes = 0;
+    uint64_t frame_seq = 0;   // incremented each batch for image LRU tracking
     std::set<uint64_t> traced_pages;   // (diagnosis: the pages uploaded at the traced batch's start)
     VkDebugUtilsMessengerEXT dbg_messenger = VK_NULL_HANDLE;
 };
@@ -313,7 +333,9 @@ void vk_pipe_stats(void *self, PipeStats *real, PipeStats *standins);
 void vk_img_transcoder_destroy(Vk *v);
 void vk_img_astc_poll(Vk *v, int wait);   // the transcoded levels the GPU finished into the disk cache
 PFN_vkGetInstanceProcAddr vk_gipa(void);   // the loader's, for the libraries handed this device (gfx/post)
-int vk_alloc(Vk *v, VkMemoryRequirements req, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid, Alloc *a, int bda = 0);
+int vk_alloc(Vk *v, VkMemoryRequirements req, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid, Alloc *a,
+             int bda = 0, int optimal = 0);
+void vk_free(Vk *v, Alloc *a);
 VkBuffer vk_buffer(Vk *v, uint64_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags want, Alloc *a);
 // A command buffer of its own, submitted and waited for (uploads off the batch path: c1 constants, readbacks)
 VkCommandBuffer vk_once_begin(Vk *v, VkCommandPool *pool);
@@ -350,6 +372,7 @@ void vk_img_mark_written(Vk *v, uint64_t addr, uint64_t size, int host);
 int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, uint8_t *dst, uint64_t row, uint64_t img);
 void vk_img_destroy_all(Vk *v);
 void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size);   // destroy cached images overlapping a removed pool
+uint64_t vk_img_evict(Vk *v, uint64_t target_bytes, int aggressive);   // evict idle mirrored images to reclaim VRAM
 void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size);   // GPU-written colour images into their storage
 
 // vk_prog.cpp
@@ -362,6 +385,7 @@ int vk_pool_init(Vk *v, const char **why);   // the layout and the set (device c
 // registered texture's image made and its texels uploaded when its storage changed
 void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt);
 void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size);   // reset descriptors & destroy buffer views in removed pool
+void vk_pool_detach_img(Vk *v, Img *im);                         // reset any descriptor-pool slots holding im to stand-ins
 void vk_pool_free(Vk *v);
 
 // vk_exec.cpp

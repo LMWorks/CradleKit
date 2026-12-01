@@ -28,9 +28,11 @@ struct Block {
 
 Block push_block(const uint32_t *w, size_t words) {
     Block b;
-    std::vector<uint32_t> ptr_to(4096, 0), scalar_bytes(4096, 0), vec_of(4096, 0), vec_n(4096, 0), struct_members(4096, 0);
-    std::vector<std::vector<uint32_t>> member_types(4096);
-    std::vector<std::vector<int64_t>> offsets(4096);
+    // ids are below the header's bound (word 3): FSR's EASU has more than 17000
+    const size_t bound = words > 3 ? w[3] : 0;
+    std::vector<uint32_t> ptr_to(bound, 0), scalar_bytes(bound, 0), vec_of(bound, 0), vec_n(bound, 0), struct_members(bound, 0);
+    std::vector<std::vector<uint32_t>> member_types(bound);
+    std::vector<std::vector<int64_t>> offsets(bound);
     uint32_t pc_ptr = 0;
     for (size_t i = 5; i < words;) {
         uint32_t op = w[i] & 0xffff, n = w[i] >> 16;

@@ -549,6 +549,26 @@ void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size) {
     }
 }
 
+void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size) {
+    if (!size) return;
+    const uint64_t end = size > UINT64_MAX - addr ? UINT64_MAX : addr + size;
+    for (auto it = v->imgs.begin(); it != v->imgs.end(); ) {
+        Img *im = it->second;
+        int is_dummy = im == v->dummy;
+        for (Img *d : v->pool_dummy) is_dummy |= im == d;
+        const uint64_t iend = im->d.size > UINT64_MAX - im->d.addr ? UINT64_MAX : im->d.addr + im->d.size;
+        if (!is_dummy && im->d.addr < end && addr < iend) {
+            for (auto &vv : im->views) vkDestroyImageView(v->dev, vv.second, nullptr);
+            vkDestroyImage(v->dev, im->img, nullptr);
+            vkFreeMemory(v->dev, im->a.mem, nullptr);
+            delete im;
+            it = v->imgs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void vk_img_destroy_all(Vk *v) {
     for (auto &kv : v->imgs) {
         Img *im = kv.second;

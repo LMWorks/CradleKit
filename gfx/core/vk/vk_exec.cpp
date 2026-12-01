@@ -898,6 +898,7 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     }
     // 2. the compute program: the input primitives' emitted vertices (B2) and the draw's arguments (B3)
     vkCmdEndRendering(e.cb);
+    v->cur_in_pass = 0;
     vk_barrier_all(e.cb);
     push_set(e, p, cs, VK_PIPELINE_BIND_POINT_COMPUTE);
     vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cs->cs_pipe);

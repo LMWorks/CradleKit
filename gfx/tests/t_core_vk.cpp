@@ -848,6 +848,43 @@ void guest_pages_2level_test() {
     cg_core_destroy(c);
 }
 
+// Removing a memory pool destroys cached VkImages and descriptor-pool entries overlapping that pool so GPU memory is
+// reclaimed and re-adding a pool at the same address gets fresh image state instead of stale cached pixels.
+void pool_remove_purges_images_test() {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCore *c = make(0);
+    CgImage im = image();
+    CgView vw = whole();
+    // Register texture id 7 in the bindless pool and render a bright colour into it
+    cg_core_texture(c, 7, &im, &vw);
+    r.start();
+    targets();
+    CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    k->slot = 0, k->mask = 0xf, k->c.f[0] = 1.0f, k->c.f[1] = 0.0f, k->c.f[2] = 0.5f, k->c.f[3] = 1.0f;
+    submit(c);
+    static uint8_t px[64 * 64 * 4];
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    T_CHECK(cg_core_read_image(c, &im, &vw, &rg, px, 256, sizeof px));
+    T_EQ_U64(px[0], 255);
+    T_EQ_U64(px[2], 128);
+    // Remove the pool (must purge im + reset bindless slot 7 to stand-ins), zero guest RAM, and re-add the pool
+    cg_core_pool_remove(c, A(0));
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    T_CHECK(cg_core_pool_add(c, A(0), MEM_BYTES, 1));
+    cg_core_texture(c, 7, &im, &vw);
+    // Reading im now must upload fresh zeroed guest RAM instead of returning stale GPU pixels (255, 0, 128, 255)
+    r.start();
+    submit(c);
+    T_CHECK(cg_core_read_image(c, &im, &vw, &rg, px, 256, sizeof px));
+    T_EQ_U64(px[0], 0);
+    T_EQ_U64(px[2], 0);
+    T_EQ_U64(px[3], 0);
+    printf("t_core_vk: pool_remove_purges_images: ok\n");
+    cg_core_destroy(c);
+}
+
 // ---- stand-in pipelines (gfx/core/README.md, "Stand-in pipelines") and the prebuild ("Offline prebuild")
 
 // A vertex stage reading its position (attribute 0) and colour (attribute 1, out as generic 0) and the flat pixel stage
@@ -1067,6 +1104,7 @@ int main(void) {
     geometry_layered_test(1);
     nvn2_c1_test();
     guest_pages_2level_test();
+    pool_remove_purges_images_test();
     standin_tests(0);
     standin_tests(1);
     prebuild_tests(0);

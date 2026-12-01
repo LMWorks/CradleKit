@@ -542,17 +542,21 @@ void vk_dev_destroy(Vk *v) {
 
 PFN_vkGetInstanceProcAddr vk_gipa(void) { return gipa; }
 
-int vk_alloc(Vk *v, VkMemoryRequirements req, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid, Alloc *a) {
+int vk_alloc(Vk *v, VkMemoryRequirements req, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid, Alloc *a, int bda) {
+    a->mem = VK_NULL_HANDLE, a->map = nullptr;
     for (int pass = 0; pass < 2; pass++)
         for (uint32_t i = 0; i < v->mp.memoryTypeCount; i++) {
             VkMemoryPropertyFlags f = v->mp.memoryTypes[i].propertyFlags;
             if (!(req.memoryTypeBits >> i & 1) || (f & want) != want || (pass == 0 && (f & avoid))) continue;
-            // (buffer device addresses: every allocation may hold a buffer that has one; the guest page table)
+            // Only attach DEVICE_ADDRESS_BIT for buffers that actually use shader device addresses: on KosmicKrisp
+            // (Metal 4), BDA allocations are pinned into the global residency set and keep GPU memory wired.
             VkMemoryAllocateFlagsInfo fl = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr,
                                             VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
-            VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, v->has_bda ? &fl : nullptr, req.size, i};
+            VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, (bda && v->has_bda) ? &fl : nullptr, req.size, i};
             if (vkAllocateMemory(v->dev, &ai, nullptr, &a->mem)) continue;
-            if (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) vkMapMemory(v->dev, a->mem, 0, VK_WHOLE_SIZE, 0, &a->map);
+            // Only map memory when the caller requested CPU access (unified-memory GPUs set HOST_VISIBLE on DEVICE_LOCAL too)
+            if ((want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+                vkMapMemory(v->dev, a->mem, 0, VK_WHOLE_SIZE, 0, &a->map);
             return 1;
         }
     return 0;
@@ -565,7 +569,7 @@ VkBuffer vk_buffer(Vk *v, uint64_t size, VkBufferUsageFlags usage, VkMemoryPrope
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(v->dev, b, &req);
     VkMemoryPropertyFlags avoid = want & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? 0 : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    if (!vk_alloc(v, req, want, avoid, a)) {
+    if (!vk_alloc(v, req, want, avoid, a, (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0)) {
         vkDestroyBuffer(v->dev, b, nullptr);
         return VK_NULL_HANDLE;
     }

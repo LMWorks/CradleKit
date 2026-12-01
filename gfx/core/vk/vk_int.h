@@ -261,10 +261,16 @@ struct Vk {
     VkBuffer pool_dummy_buf = VK_NULL_HANDLE;    // the texel buffers' stand-in
     Alloc pool_dummy_a;
     VkBufferView pool_dummy_texel = VK_NULL_HANDLE, pool_dummy_storage_texel = VK_NULL_HANDLE;
+    struct TexelView {
+        VkBufferView view = VK_NULL_HANDLE;
+        uint64_t addr = 0, size = 0;
+    };
     std::vector<Img *> pool_img;                 // the image of each texture id written (prepared every batch)
-    std::vector<uint8_t> pool_used_tex;          // 1 when texture id holds a live descriptor (must wait before overwrite)
+    std::vector<uint64_t> pool_texel_addr;       // guest address of buffer texture id written (0 if none)
+    std::vector<uint64_t> pool_texel_size;       // byte size of buffer texture id written
+    std::vector<uint8_t> pool_used_tex;          // 1 when texture id holds a live descriptor
     uint8_t pool_used_samp[4096] = {};           // 1 when sampler id holds a live descriptor
-    std::unordered_map<uint64_t, VkBufferView> texel_views;   // buffer textures' views, by address, size and format
+    std::unordered_map<uint64_t, TexelView> texel_views;   // buffer textures' views, by address, size and format
     uint64_t pool_writes = 0, pool_overflow = 0, pool_unsupported = 0;
     // Two-level 4 KiB guest page table (vk_mem.cpp; CgCoreConfig.guest_pages) covering [0, 1 TiB):
     // L1: 262,144 u64 entries (2 MiB, indexed by addr >> 22) -> device address of an 8 KiB L2 table, or 0.
@@ -307,7 +313,7 @@ void vk_pipe_stats(void *self, PipeStats *real, PipeStats *standins);
 void vk_img_transcoder_destroy(Vk *v);
 void vk_img_astc_poll(Vk *v, int wait);   // the transcoded levels the GPU finished into the disk cache
 PFN_vkGetInstanceProcAddr vk_gipa(void);   // the loader's, for the libraries handed this device (gfx/post)
-int vk_alloc(Vk *v, VkMemoryRequirements req, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid, Alloc *a);
+int vk_alloc(Vk *v, VkMemoryRequirements req, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid, Alloc *a, int bda = 0);
 VkBuffer vk_buffer(Vk *v, uint64_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags want, Alloc *a);
 // A command buffer of its own, submitted and waited for (uploads off the batch path: c1 constants, readbacks)
 VkCommandBuffer vk_once_begin(Vk *v, VkCommandPool *pool);
@@ -341,6 +347,7 @@ void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im);   // upload when dirty
 void vk_img_mark_written(Vk *v, uint64_t addr, uint64_t size, int host);
 int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, uint8_t *dst, uint64_t row, uint64_t img);
 void vk_img_destroy_all(Vk *v);
+void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size);   // destroy cached images overlapping a removed pool
 void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size);   // GPU-written colour images into their storage
 
 // vk_prog.cpp
@@ -352,6 +359,7 @@ int vk_pool_init(Vk *v, const char **why);   // the layout and the set (device c
 // At a batch's start, outside any pass: the stand-ins (first batch), the changed entries of the table written, every
 // registered texture's image made and its texels uploaded when its storage changed
 void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt);
+void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size);   // reset descriptors & destroy buffer views in removed pool
 void vk_pool_free(Vk *v);
 
 // vk_exec.cpp

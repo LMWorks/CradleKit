@@ -92,15 +92,21 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, int cpu_visible) {
     size_t i = 0;
     while (i < v->pools.size() && v->pools[i].addr < addr) i++;
     v->pools.insert(v->pools.begin() + (ptrdiff_t)i, p);
+    // Wait for submitted GPU work before publishing new BDA pointers into live L1/L2 page tables: on Metal 4
+    // (KosmicKrisp), in-flight command buffers carry an earlier MTLResidencySet snapshot that excludes new buffers.
+    if (v->gpages && v->submitted) vk_wait(v, v->submitted);
     pages_map(v, addr, size, p.buf);
 }
 
 void vk_mem_pool_remove(Vk *v, uint64_t addr) {
     for (size_t i = 0; i < v->pools.size(); i++)
         if (v->pools[i].addr == addr) {
+            const uint64_t p_addr = v->pools[i].addr, p_size = v->pools[i].size;
             vkDeviceWaitIdle(v->dev);   // rare: a pool goes when the game is done with it
             vk_mem_readback_drain(v, UINT64_MAX);
-            pages_map(v, v->pools[i].addr, v->pools[i].size, VK_NULL_HANDLE);
+            vk_pool_purge_range(v, p_addr, p_size);
+            vk_img_purge_range(v, p_addr, p_size);
+            pages_map(v, p_addr, p_size, VK_NULL_HANDLE);
             vkDestroyBuffer(v->dev, v->pools[i].buf, nullptr);
             vkFreeMemory(v->dev, v->pools[i].a.mem, nullptr);
             v->pools.erase(v->pools.begin() + (ptrdiff_t)i);

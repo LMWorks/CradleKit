@@ -227,7 +227,8 @@ def main() -> None:
         if lift.lift(w, CODE).kind != "ret":
             sys.exit(f"{w:#010x} is not lifted as ret")
     (ROOT / "build" / "test").mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=ROOT / "build" / "test") as tmp:
+    # (ignore_cleanup_errors: on Windows the loaded library cannot be deleted while this process holds it)
+    with tempfile.TemporaryDirectory(dir=ROOT / "build" / "test", ignore_cleanup_errors=True) as tmp:
         if args.backend == "c":
             lib, built = build(cases, Path(tmp)), ["c"] * len(cases)
         else:

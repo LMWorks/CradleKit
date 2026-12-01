@@ -168,9 +168,10 @@ def accuracy(args, env):
             full = cmd + (['--backend', 'c-fn', '--ubsan'] if be == 'ubsan' else ['--backend', be]) + extra
             t0 = time.time()
             log = args.logs / ('accuracy_' + f'{name}_{be}'.replace(' ', '_').replace('(', '').replace(')', '') + '.log')
-            with open(log, 'w') as f:
+            with open(log, 'w', encoding='utf-8') as f:
                 rc = subprocess.run(full, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT, env=env).returncode
-            text = log.read_text()
+            # (errors='replace': a compiler or OS message may still come in the locale's code page)
+            text = log.read_text(encoding='utf-8', errors='replace')
             # the work folders hold hundreds of MB of cases and records each: gone once the log has the result
             for d in (ROOT / 'build' / 'test').glob('*'):
                 if d.is_dir() and d.resolve() != args.logs.resolve():
@@ -239,7 +240,8 @@ def main():
                     help='the C and IR backends side by side, the native cross-check of Unicorn and UBSan (above)')
     args = ap.parse_args()
     args.logs.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+    # (PYTHONIOENCODING: the tests' output in UTF-8 whatever the locale, e.g. GBK on a Chinese Windows)
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONIOENCODING='utf-8')
     if args.accuracy:
         return accuracy(args, env)
     failed = []
@@ -248,9 +250,9 @@ def main():
             continue
         t0 = time.time()
         log = args.logs / (name.replace(' ', '_') + '.log')
-        with open(log, 'w') as f:
+        with open(log, 'w', encoding='utf-8') as f:
             rc = subprocess.run(cmd, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT, env=env).returncode
-        lines = [ln for ln in log.read_text().splitlines() if ln.strip()]
+        lines = [ln for ln in log.read_text(encoding='utf-8', errors='replace').splitlines() if ln.strip()]
         last = next((ln for ln in reversed(lines) if any(k in ln for k in ('failing', 'checks', 'agree', 'PASSED',
                                                                            'FAILED', 'OK', 'mismatches'))),
                     lines[-1] if lines else '')

@@ -95,12 +95,13 @@ static CgCore *core_get(void) {
         cc.prebuild = cfg_get("CORE_PREBUILD") && !strcmp(cfg_get("CORE_PREBUILD"), "1");
         cc.no_object_cache = setting_off("CORE_OBJECT_CACHE");
         cc.log_every = every ? atoi(every) : 0;
-        // the guest page table's windows: the heap (where the game's CPU-visible pools are) and the first 8 GiB of the
-        // GPU-only window (its pools are placed first fit from its base). CORE_GUEST_PAGES=0: none
+        // the guest page table's windows: heap (Switch 1 CPU-visible pools), alias region (Switch 2 / HOS
+        // MapPhysicalMemory CPU-visible pools), and the first 8 GiB of the GPU-only window. CORE_GUEST_PAGES=0: none
         if (!setting_off("CORE_GUEST_PAGES")) {
             const RtGuestLayout *gl = mem_layout();
-            cc.guest_window[0][0] = gl->heap.base, cc.guest_window[0][1] = gl->heap.size < (16ull << 30) ? gl->heap.size : 16ull << 30;
-            cc.guest_window[1][0] = RT_GPU_VA_BASE, cc.guest_window[1][1] = 8ull << 30;
+            cc.guest_window[0][0] = gl->heap.base, cc.guest_window[0][1] = gl->heap.size < (12ull << 30) ? gl->heap.size : 12ull << 30;
+            cc.guest_window[1][0] = gl->alias.base, cc.guest_window[1][1] = gl->alias.size < (12ull << 30) ? gl->alias.size : 12ull << 30;
+            cc.guest_window[2][0] = RT_GPU_VA_BASE, cc.guest_window[2][1] = 8ull << 30;
         }
         const char *df = cfg_get("CORE_DUMP_FRAME");
         cc.dump_frame = df ? strtoull(df, NULL, 0) : 0;

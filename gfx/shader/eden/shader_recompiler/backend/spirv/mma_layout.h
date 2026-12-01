@@ -24,8 +24,8 @@ inline bool mma_software_quad = false;
 // through bloom/blur/downsample averages into glowing blocks (OoT's flowers on AMD, Longshot issue 606). On for every
 // card since v2.0.6 (vk_coopmat.cpp coopmat_init); RX_VK_NAN_GUARD=0 turns it off. Idea from NX2navi patch 0027.
 inline bool frag_nan_guard = false;
-// (cradlekit) the guest page table's two windows, base and bytes (CgShaderHost.guest_pages_*; spirv_emit_context.cpp)
-inline unsigned long long guest_pages_window[2][2] = {{0x1000000000ull, 8ull << 30}, {0x7f00000000ull, 4ull << 30}};
+// (cradlekit) the guest page table's windows, base and bytes (CgShaderHost.guest_pages_*; spirv_emit_context.cpp)
+inline unsigned long long guest_pages_window[3][2] = {{0x1000000000ull, 8ull << 30}, {0x7f00000000ull, 4ull << 30}, {0, 0}};
 // (amd-fix) gl_Position decorated Invariant (vertex and mesh outputs): the game draws a depth pre-pass, then the colour
 // pass again with depth EQUAL; Maxwell computes the same position in both, AMD's compiler may not without Invariant, and
 // the colour pass is then rejected in spots: holes showing the bright sky, blown up by bloom (the glowing flowers).

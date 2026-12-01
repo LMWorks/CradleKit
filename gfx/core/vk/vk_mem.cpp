@@ -19,7 +19,7 @@ static void pages_map(Vk *v, uint64_t addr, uint64_t size, VkBuffer buf) {
         dev = vkGetBufferDeviceAddress(v->dev, &ai);
     }
     uint64_t *t = (uint64_t *)v->gpages_a.map, first = 0;
-    for (int w = 0; w < 2; first += v->win[w][1] / 4096, w++) {
+    for (int w = 0; w < 3; first += v->win[w][1] / 4096, w++) {
         uint64_t lo = addr > v->win[w][0] ? addr : v->win[w][0];
         uint64_t hi = addr + size < v->win[w][0] + v->win[w][1] ? addr + size : v->win[w][0] + v->win[w][1];
         for (uint64_t a = (lo + 4095) / 4096 * 4096; a + 4096 <= hi; a += 4096) {   // (whole pages of the pool only)

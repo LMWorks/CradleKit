@@ -267,7 +267,7 @@ struct Vk {
     // windows (window 0's pages first), the pools' pages mapped, the rest 0; its own address pushed to every stage at
     // CG_SHADER_PUSH_GUEST_PAGES. has_bda: buffer device addresses (pools made with them)
     int has_bda = 0;
-    uint64_t win[2][2] = {};
+    uint64_t win[3][2] = {};
     VkBuffer gpages = VK_NULL_HANDLE;
     Alloc gpages_a;
     uint64_t gpages_addr = 0, gpages_mapped = 0;

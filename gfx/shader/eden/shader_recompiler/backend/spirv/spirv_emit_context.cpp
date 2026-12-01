@@ -1087,10 +1087,11 @@ void EmitContext::DefineWriteStorageCasLoopFunction(const Info& info) {
 // ((cradlekit) the windows are the host's, CgShaderHost.guest_pages_*: these are their defaults, mma_layout.h)
 #define kGuestPagesBase (guest_pages_window[0][0])
 #define kGuestPagesBytes (guest_pages_window[0][1])
-// (a second window, its entries after the first's: the pools the game's GPU allocator puts at 0x7fxxxxxxxx, where its storage
-// buffers are. Pointers there read 0 with the first alone)
+// (a second and third window, their entries after the previous ones': the alias region and GPU-only pools)
 #define kGuestPagesBase2 (guest_pages_window[1][0])
 #define kGuestPagesBytes2 (guest_pages_window[1][1])
+#define kGuestPagesBase3 (guest_pages_window[2][0])
+#define kGuestPagesBytes3 (guest_pages_window[2][1])
 
 void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
     if (!info.uses_global_memory || !profile.support_int64) {
@@ -1163,10 +1164,19 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
         const Id offset_b{OpISub(U64, addr, Constant(U64, u64{kGuestPagesBase2}))};
         const Id in_a{OpULessThan(U1, offset_a, Constant(U64, u64{kGuestPagesBytes}))};
         const Id in_b{OpULessThan(U1, offset_b, Constant(U64, u64{kGuestPagesBytes2}))};
-        const Id page_index{OpSelect(U64, in_a, OpShiftRightLogical(U64, offset_a, Const(12U)),
-                                     OpIAdd(U64, OpShiftRightLogical(U64, offset_b, Const(12U)), Constant(U64, u64{kGuestPagesBytes >> 12})))};
+        const Id page_b{OpIAdd(U64, OpShiftRightLogical(U64, offset_b, Const(12U)), Constant(U64, u64{kGuestPagesBytes >> 12}))};
+        Id page_index{OpSelect(U64, in_a, OpShiftRightLogical(U64, offset_a, Const(12U)), page_b)};
+        Id in_any{OpLogicalOr(U1, in_a, in_b)};
+        if (kGuestPagesBytes3) {
+            const Id offset_c{OpISub(U64, addr, Constant(U64, u64{kGuestPagesBase3}))};
+            const Id in_c{OpULessThan(U1, offset_c, Constant(U64, u64{kGuestPagesBytes3}))};
+            const Id page_c{OpIAdd(U64, OpShiftRightLogical(U64, offset_c, Const(12U)),
+                                   Constant(U64, u64{(kGuestPagesBytes >> 12) + (kGuestPagesBytes2 >> 12)}))};
+            page_index = OpSelect(U64, in_any, page_index, page_c);
+            in_any = OpLogicalOr(U1, in_any, in_c);
+        }
         const Id fits{OpULessThanEqual(U1, OpBitwiseAnd(U64, addr, Constant(U64, u64{0xfff})), Constant(U64, u64{0x1000 - size}))};
-        const Id inside{OpLogicalAnd(U1, OpLogicalAnd(U1, OpLogicalOr(U1, in_a, in_b), OpINotEqual(U1, table, Constant(U64, u64{0}))), fits)};
+        const Id inside{OpLogicalAnd(U1, OpLogicalAnd(U1, in_any, OpINotEqual(U1, table, Constant(U64, u64{0}))), fits)};
         const Id then_label{OpLabel()};
         const Id else_label{OpLabel()};
         OpSelectionMerge(else_label, spv::SelectionControlMask::MaskNone);

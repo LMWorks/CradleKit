@@ -53,7 +53,7 @@ extern thread_local bool g_nvn2_miss_log_this;
 } // namespace Shader::Optimization
 
 // The translator's version: part of every stamp. Raise it with any change to what a translation gives.
-#define CG_SHADER_TRANSLATOR "cradlekit-shader 15 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
+#define CG_SHADER_TRANSLATOR "cradlekit-shader 16 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
 
 using namespace cg_shader;
 
@@ -174,8 +174,8 @@ const Frozen& frozen() {
         nan_bits = host_desc.nan_bits;
         global_table_loop = host_desc.global_table_loop;
         mma_software = false;
-        for (int w = 0; w < 2; ++w)   // (the guest page table's windows: the host's, else Grapnel's)
-            if (host_desc.guest_pages_bytes[w])
+        if (host_desc.guest_pages_bytes[0] || host_desc.guest_pages_bytes[1] || host_desc.guest_pages_bytes[2])
+            for (int w = 0; w < 3; ++w)
                 guest_pages_window[w][0] = host_desc.guest_pages_base[w], guest_pages_window[w][1] = host_desc.guest_pages_bytes[w];
         static_assert(Shader::Backend::SPIRV::GUEST_PAGES_PUSH_OFFSET == CG_SHADER_PUSH_GUEST_PAGES);
         for (size_t e = 0; e < 8; ++e) mma_order_a[e] = host_desc.mma_order_given ? host_desc.mma_order_a[e] : e;

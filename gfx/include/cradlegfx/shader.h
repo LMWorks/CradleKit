@@ -203,11 +203,11 @@ typedef struct CgShaderHost {
     // to build). 0, the default: every mode, as before these fields
     uint8_t no_denorm_flush32, no_denorm_preserve32, no_signed_zero16, no_signed_zero32;
     // The guest page table (global memory a stage reaches through an address no bound buffer holds: NVN 2's storage
-    // buffers in graphics stages, pointers compute stages follow): two windows of guest addresses, base and bytes,
-    // mapped 4 KiB a page by the table whose device address the renderer pushes at CG_SHADER_PUSH_GUEST_PAGES (window
-    // 0's pages first, then window 1's; an entry 0: not mapped, read as zeros). bytes 0: Grapnel's windows
-    // (0x1000000000 for 8 GiB, 0x7f00000000 for 4 GiB)
-    uint64_t guest_pages_base[2], guest_pages_bytes[2];
+    // buffers in graphics stages, pointers compute stages follow): up to three windows of guest addresses, base and
+    // bytes, mapped 4 KiB a page by the table whose device address the renderer pushes at CG_SHADER_PUSH_GUEST_PAGES
+    // (window 0's pages first, then window 1's and 2's; an entry 0: not mapped, read as zeros). All bytes 0: Grapnel's
+    // windows (0x1000000000 for 8 GiB, 0x7f00000000 for 4 GiB)
+    uint64_t guest_pages_base[3], guest_pages_bytes[3];
     // Storage buffers a stage may have (the device's maxPerStageDescriptorStorageBuffers; 0: the translator's 64). With
     // texture_pools, a stage whose global accesses the translation cannot trace to a buffer also gets every other
     // {address, size} entry of a bank table that holds a traced one (16 bytes an entry, up to the bank's used size)

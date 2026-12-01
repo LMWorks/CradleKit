@@ -126,10 +126,12 @@ const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size) {
     return addr - p.addr < p.size && size <= p.size - (addr - p.addr) ? &p : nullptr;
 }
 
-// Submits what the batch has recorded so far and waits for it, so that its staging bytes are free again (a batch
-// that stages more than the ring holds: the first one, which sends every pool up whole). Outside passes only.
-static int flush_midbatch(Vk *v) {
+// Submits what the batch has recorded so far and waits for it, so that its staging bytes are free again and oversized
+// frames stay split into bounded GPU submissions. Outside passes only.
+int vk_mem_flush_midbatch(Vk *v) {
     if (!v->cur_cb || v->cur_in_pass) return 0;
+    VkQueryPool qp = (v->cur_frame >= 0 && v->cur_frame < Vk::NFRAMES) ? v->frames[v->cur_frame].qp : VK_NULL_HANDLE;
+    if (qp) vkCmdWriteTimestamp2(v->cur_cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qp, 1);
     vkEndCommandBuffer(v->cur_cb);
     VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, v->cur_cb, 0};
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, 0, nullptr};
@@ -138,10 +140,22 @@ static int flush_midbatch(Vk *v) {
     vkQueueWaitIdle(v->q);
     plat_mutex_unlock(&v->qlock);
     if (r) vk_log(v, "core: flush_midbatch vkQueueSubmit2 failed (%d)", (int)r);
+    if (qp && v->batch) {
+        uint64_t ts[2];
+        if (!vkGetQueryPoolResults(v->dev, qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] > ts[0]) {
+            uint64_t ns = (uint64_t)((double)(ts[1] - ts[0]) * v->props.limits.timestampPeriod);
+            v->batch->gpu_ns += ns;
+            v->last_batch_ns = ns;
+        }
+    }
     vk_mem_readback_drain(v, UINT64_MAX);   // every GPU copy recorded so far completed; flush staging before reuse
     vkResetCommandPool(v->dev, v->cur_pool, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(v->cur_cb, &bi);
+    if (qp) {
+        vkCmdResetQueryPool(v->cur_cb, qp, 0, 2);
+        vkCmdWriteTimestamp2(v->cur_cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qp, 0);
+    }
     v->batch_start = v->staging_head;
     for (Frame &f : v->frames) {
         f.staging_start = f.staging_end = v->staging_head;   // the queue is idle
@@ -171,7 +185,7 @@ uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off) {
             return (uint8_t *)v->staging_a.map + *off;
         }
         if (of) vk_wait(v, of->fence);           // an older batch still reads the bytes: wait for it
-        else if (!flush_midbatch(v)) return nullptr;   // this batch alone fills the ring
+        else if (!vk_mem_flush_midbatch(v)) return nullptr;   // this batch alone fills the ring
     }
 }
 

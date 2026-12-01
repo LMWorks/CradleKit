@@ -1475,9 +1475,16 @@ void vk_execute(Vk *v, Batch &b) {
             else if (it.rec->op >= CG_REC_DRAW) vk_log(v, "core: item %s", cg_rec_op_name(it.rec->op));
         }
     }
+    uint32_t split_draws = 1024;
+    if (const char *se = getenv("CG_VK_SPLIT_DRAWS")) {
+        int sv = atoi(se);
+        split_draws = sv > 0 ? (uint32_t)sv : 0;
+    }
+    uint32_t part_draws = 0;
     auto sync_flush = [&]() {
         if (v->flush_gen == fgen) return;
         fgen = v->flush_gen;
+        part_draws = 0;
         e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
         e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;   // (a new command buffer: nothing bound)
         e.s.prim = -1;   // (npend kept: a wait for idle is not a memory dependency, its barrier still needed)
@@ -1497,7 +1504,7 @@ void vk_execute(Vk *v, Batch &b) {
             const Pass &ps = b.s->passes[it.pass];
             if (b.trace && ps.has_depth && snaps.size() < 64) {   // diagnosis: its depth as the pass left it (32-bit float)
                 Img *im = vk_img_get(v, &ps.depth.img, 1);
-                if (im && im->fmt == VK_FORMAT_D32_SFLOAT_S8_UINT || (im && im->fmt == VK_FORMAT_D32_SFLOAT)) {
+                if ((im && im->fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) || (im && im->fmt == VK_FORMAT_D32_SFLOAT)) {
                     Snap sn;
                     sn.w = ps.w, sn.h = ps.h, sn.pass = it.pass + 1000, sn.bpp = 4;
                     sn.buf = vk_buffer(v, (uint64_t)sn.w * sn.h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -1528,15 +1535,37 @@ void vk_execute(Vk *v, Batch &b) {
                     }
                 }
             }
+            // Split oversized multi-pass frames between passes so a single Metal 4 command buffer stays bounded
+            if (split_draws && part_draws >= split_draws) {
+                vk_mem_flush_midbatch(v);
+                sync_flush();
+            }
             continue;
         }
         const CgRecHdr *h = it.rec;
         switch (h->op) {
-        case CG_REC_DRAW: case CG_REC_DRAW_IDX: case CG_REC_DRAW_IDX_IND: draw(e, h); break;
+        case CG_REC_DRAW: case CG_REC_DRAW_IDX: case CG_REC_DRAW_IDX_IND: {
+            const uint64_t prev_skip = e.b->draws_skipped;
+            draw(e, h);
+            if (e.b->draws_skipped == prev_skip) part_draws++;
+            // Split inside unusually long passes too (LOAD_OP_LOAD preserves every attachment)
+            if (e.in_pass && split_draws && part_draws >= split_draws * 2) {
+                const Pass *cur_pass = e.pass;
+                vkCmdEndRendering(f.cb);
+                e.in_pass = 0, v->cur_in_pass = 0;
+                vk_mem_flush_midbatch(v);
+                sync_flush();
+                begin_rendering(e, *cur_pass, 1);
+            }
+            break;
+        }
         case CG_REC_CLEAR_COLOR: case CG_REC_CLEAR_DS:
             if (e.in_pass) clear_in_pass(e, h);
             break;
-        case CG_REC_DISPATCH: dispatch(e, h); break;
+        case CG_REC_DISPATCH:
+            dispatch(e, h);
+            part_draws++;
+            break;
         case CG_REC_UPDATE: case CG_REC_COPY_BUF: case CG_REC_FILL_BUF: case CG_REC_COPY_B2I: case CG_REC_COPY_I2B:
         case CG_REC_COPY_I2I: case CG_REC_CLEAR_IMAGE: case CG_REC_BARRIER:
             if (e.in_pass) e.unsupported++;   // the builder never leaves one inside a pass

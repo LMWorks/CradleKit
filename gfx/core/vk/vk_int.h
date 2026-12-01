@@ -328,6 +328,8 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr);
 const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size);   // the pool holding [addr, addr + size)
 // staging bytes for this batch, n bytes aligned 16: the mapped pointer and the offset in v->staging
 uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off);
+// Submit what the current command buffer has recorded so far (outside a pass), wait for idle, and restart it
+int vk_mem_flush_midbatch(Vk *v);
 // the pages the CPU wrote go up (start of a batch); the images over them are marked dirty
 void vk_mem_upload(Vk *v, VkCommandBuffer cb);
 // GPU writes into cpu_visible pools copied back to guest RAM once their fence completes

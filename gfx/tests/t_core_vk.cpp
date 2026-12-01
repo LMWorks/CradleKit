@@ -885,6 +885,98 @@ void pool_remove_purges_images_test() {
     cg_core_destroy(c);
 }
 
+static void set_split_env(const char *val) {
+#ifdef _WIN32
+    _putenv_s("CG_VK_SPLIT_DRAWS", val ? val : "");
+#else
+    if (val) setenv("CG_VK_SPLIT_DRAWS", val, 1);
+    else unsetenv("CG_VK_SPLIT_DRAWS");
+#endif
+}
+
+// Mid-batch splitting (CG_VK_SPLIT_DRAWS): drawing across both an in-pass split (>= 2*N draws in one pass) and a
+// pass-boundary split (>= N draws across passes) produces the exact same pixels as an unsplit batch.
+void split_batch_test() {
+    static uint8_t ref[64 * 64 * 4], split[64 * 64 * 4];
+    const uint64_t VB = 3 << 20;
+    struct V { float x, y, z, w; uint8_t c[4]; };
+    // 6 distinct vertical strips covering x = -1..+1 in a single pass, each a different colour
+    const uint8_t cols[6][4] = {{255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255},
+                                {255, 255, 0, 255}, {255, 0, 255, 255}, {0, 255, 255, 255}};
+    V vtx[6 * 6];
+    for (int s = 0; s < 6; s++) {
+        float x0 = -1.0f + s * (2.0f / 6.0f), x1 = -1.0f + (s + 1) * (2.0f / 6.0f);
+        V q[6] = {{x0, -1, 0, 1, {}}, {x1, -1, 0, 1, {}}, {x0, 1, 0, 1, {}},
+                  {x1, -1, 0, 1, {}}, {x1, 1, 0, 1, {}}, {x0, 1, 0, 1, {}}};
+        for (int k = 0; k < 6; k++) memcpy(q[k].c, cols[s], 4), vtx[s * 6 + k] = q[k];
+    }
+    auto run_once = [&](const char *env, uint8_t *out) {
+        set_split_env(env);
+        memset(mem, 0, MEM_BYTES);
+        memcpy(mem + VB, vtx, sizeof vtx);
+        dirty = 1;
+        CgCoreConfig cfg;
+        memset(&cfg, 0, sizeof cfg);
+        cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1;
+        CgCoreHost ch = {nullptr, written, quiet};
+        const char *why = "";
+        CgCore *c = cg_core_create(&cfg, &ch, &why);
+        T_CHECK(c != nullptr);
+        T_CHECK(cg_core_pool_add(c, A(0), MEM_BYTES, 1));
+        Sph vh(CG_SHADER_VERTEX);
+        vh.vtg_in(0), vh.vtg_in(1), vh.vtg_pos_out(), vh.vtg_out(0);
+        Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ald(4, 0x90, 4), ast(0x70, 0, 4), ast(0x80, 4, 4)});
+        Sph ph(CG_SHADER_FRAGMENT);
+        ph.b[0x18] = 0x55, ph.b[0x48] |= 0xf;
+        Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {ipa(0, 0x80), ipa(1, 0x84), ipa(2, 0x88), ipa(3, 0x8c)});
+        CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                             {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+        uint32_t prog = cg_core_program(c, sc, 2);
+        r.start();
+        targets();
+        CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+        k->slot = 0, k->mask = 0xf, k->c.f[3] = 1.0f;
+        CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+        vp->first = 0, vp->n = 1, vp->v[0][2] = 64, vp->v[0][3] = 64;
+        CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+        va->first = 0, va->n = 2, va->a[0] = CgVattr{0x2e, 0, 0}, va->a[1] = CgVattr{0x25, 16, 0};
+        CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+        vst->first = 0, vst->n = 1, vst->stride[0] = sizeof(V);
+        CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+        vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+        CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = prog, pr->stages = 1 | 2;
+        // 5 draws in pass 1 (triggers in-pass split at 2*2=4 draws), barrier splits into pass 2 (1 draw)
+        for (int s = 0; s < 5; s++) {
+            CgRecDraw *d = r.put<CgRecDraw>(CG_REC_DRAW);
+            d->prim = 4, d->first = s * 6, d->count = 6, d->instances = 1;
+        }
+        r.put<CgRecBarrier>(CG_REC_BARRIER)->bits = 0xffffffffu;
+        CgRecDraw *d = r.put<CgRecDraw>(CG_REC_DRAW);
+        d->prim = 4, d->first = 5 * 6, d->count = 6, d->instances = 1;
+        submit(c);
+        CgImage im = image();
+        CgView vw = whole();
+        CgRegion rg = {0, 0, 0, 64, 64, 1};
+        T_CHECK(cg_core_read_image(c, &im, &vw, &rg, out, 256, 64 * 64 * 4));
+        cg_core_destroy(c);
+    };
+    run_once("0", ref);
+    run_once("2", split);
+    set_split_env(nullptr);
+    T_CHECK(memcmp(ref, split, sizeof ref) == 0);
+    // Verify all 6 strips drew their exact colours across the in-pass and pass-boundary splits
+    for (int s = 0; s < 6; s++) {
+        int x = (int)((s + 0.5f) * (64.0f / 6.0f));
+        const uint8_t *px = split + (32 * 64 + x) * 4;
+        T_EQ_U64(px[0], cols[s][0]);
+        T_EQ_U64(px[1], cols[s][1]);
+        T_EQ_U64(px[2], cols[s][2]);
+        T_EQ_U64(px[3], cols[s][3]);
+    }
+    printf("t_core_vk: split_batch: ok (in-pass + pass-boundary split matches unsplit byte-for-byte)\n");
+}
+
 // ---- stand-in pipelines (gfx/core/README.md, "Stand-in pipelines") and the prebuild ("Offline prebuild")
 
 // A vertex stage reading its position (attribute 0) and colour (attribute 1, out as generic 0) and the flat pixel stage
@@ -1105,6 +1197,7 @@ int main(void) {
     nvn2_c1_test();
     guest_pages_2level_test();
     pool_remove_purges_images_test();
+    split_batch_test();
     standin_tests(0);
     standin_tests(1);
     prebuild_tests(0);

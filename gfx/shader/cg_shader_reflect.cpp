@@ -387,6 +387,7 @@ void reflect_program(const Shader::IR::Program& program, CgShaderResult* r) {
             add(CG_SHADER_RES_IMAGE, e, CG_SHADER_POOL_STORAGE + view(e.type, false));
         }
     }
+    rf.storage_table_cut = info.storage_table_cut;
     rf.pooled = r->pooled.data();
     rf.pooled_count = static_cast<uint32_t>(r->pooled.size());
     out = std::move(made);

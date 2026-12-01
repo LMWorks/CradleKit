@@ -135,6 +135,43 @@ void AddGlobalTables(IR::Program& program) {
     }
 }
 
+// (cradlekit) The descriptor pools' storage tables (HostTranslateInfo::storage_tables): a bank that holds a storage
+// buffer's {address, size} entry the storage pass traced holds a table of them (Unreal's uniform data: 16 bytes an
+// entry). A global access the pass could not trace to one (an address the program computes) is searched among the
+// bound buffers only, so every other entry of that table up to the bank's used size is bound too, as a candidate.
+// At most max_storage entries in all (0: Info::MAX_SSBOS); the entries left out are counted (Info::storage_table_cut).
+void AddStorageTables(IR::Program& program, const HostTranslateInfo& host_info) {
+    if (!host_info.storage_tables || !program.info.uses_global_memory) {
+        return;
+    }
+    auto& descs{program.info.storage_buffers_descriptors};
+    const size_t cap{std::min<size_t>(Info::MAX_SSBOS, host_info.max_storage ? host_info.max_storage : Info::MAX_SSBOS)};
+    std::vector<std::pair<u32, u32>> tables;   // (bank, the entries' offset modulo 16)
+    for (const auto& d : descs) {
+        if (d.count == 1 && d.cbuf_index >= 3 && d.cbuf_index < Info::MAX_CBUFS &&
+            std::ranges::find(tables, std::make_pair(d.cbuf_index, d.cbuf_offset % 16)) == tables.end()) {
+            tables.emplace_back(d.cbuf_index, d.cbuf_offset % 16);
+        }
+    }
+    for (const auto& [bank, phase] : tables) {
+        const u32 used{program.info.constant_buffer_used_sizes[bank]};
+        for (u32 offset = phase; offset + 16 <= used; offset += 16) {
+            const bool have{std::ranges::any_of(descs, [&](const StorageBufferDescriptor& d) {
+                return d.count == 1 && d.cbuf_index == bank && d.cbuf_offset == offset;
+            })};
+            if (have) {
+                continue;
+            }
+            if (descs.size() >= cap) {
+                ++program.info.storage_table_cut;
+                continue;
+            }
+            descs.push_back({.cbuf_index = bank, .cbuf_offset = offset, .count = 1,
+                             .is_written = program.info.stores_global_memory});
+        }
+    }
+}
+
 void AddNVNStorageBuffers(IR::Program& program) {
     if (!program.info.uses_global_memory) {
         return;
@@ -564,6 +601,7 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     CollectInterpolationInfo(env, program);
     AddNVNStorageBuffers(program);
     AddGlobalTables(program);   // (longshot: after the NVN ones, which the fallbacks index as they come)
+    AddStorageTables(program, normalized_host_info);   // (cradlekit: after both)
     Optimization::GeometryEmulationFinish(program);
     return program;
 }

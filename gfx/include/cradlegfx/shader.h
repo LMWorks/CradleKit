@@ -208,6 +208,12 @@ typedef struct CgShaderHost {
     // 0's pages first, then window 1's; an entry 0: not mapped, read as zeros). bytes 0: Grapnel's windows
     // (0x1000000000 for 8 GiB, 0x7f00000000 for 4 GiB)
     uint64_t guest_pages_base[2], guest_pages_bytes[2];
+    // Storage buffers a stage may have (the device's maxPerStageDescriptorStorageBuffers; 0: the translator's 64). With
+    // texture_pools, a stage whose global accesses the translation cannot trace to a buffer also gets every other
+    // {address, size} entry of a bank table that holds a traced one (16 bytes an entry, up to the bank's used size)
+    // as a candidate binding, within this many (CgShaderReflection.storage_table_cut counts those left out)
+    uint32_t max_storage_buffers;
+    uint32_t pad3_;
 } CgShaderHost;
 // Where a stage's push constants hold the guest page table's device address (a u64; the block's other words are zero)
 #define CG_SHADER_PUSH_GUEST_PAGES 48u
@@ -404,6 +410,7 @@ typedef struct CgShaderReflection {
     const CgShaderResource *pooled;
     uint32_t pooled_count;
     uint32_t pools;
+    uint32_t storage_table_cut;   // storage table entries not bound for the cap (CgShaderHost.max_storage_buffers)
 } CgShaderReflection;
 
 typedef struct CgShaderResult CgShaderResult;

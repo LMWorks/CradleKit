@@ -53,7 +53,7 @@ extern thread_local bool g_nvn2_miss_log_this;
 } // namespace Shader::Optimization
 
 // The translator's version: part of every stamp. Raise it with any change to what a translation gives.
-#define CG_SHADER_TRANSLATOR "cradlekit-shader 13 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
+#define CG_SHADER_TRANSLATOR "cradlekit-shader 14 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
 
 using namespace cg_shader;
 
@@ -133,6 +133,8 @@ Shader::HostTranslateInfo make_host_info(const CgShaderHost& h) {
     Shader::HostTranslateInfo i{};
     i.support_handle_table_arrays = h.handle_tables && !h.texture_pools;   // (the pools take every handle as it is)
     i.texture_pools = h.texture_pools != 0;
+    i.storage_tables = h.texture_pools != 0;
+    i.max_storage = h.max_storage_buffers;
     i.support_float64 = h.float64;
     i.support_float16 = h.float16;
     i.support_int64 = true;

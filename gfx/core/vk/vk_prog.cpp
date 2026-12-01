@@ -161,6 +161,10 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
             else push[0].stageFlags = vp->push_stages, push[0].size = vp->push_bytes;
         }
     }
+    for (int s = 0; s < CG_STAGES; s++)   // (storage table entries the translation left out for the cap)
+        if (bins[s] && bins[s]->refl && bins[s]->refl->storage_table_cut)
+            vk_log(v, "core: program %u stage %d: %u storage table entries not bound (the device's storage buffers)", p->id, s,
+                   bins[s]->refl->storage_table_cut);
     VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
                                           VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, (uint32_t)bl.size(), bl.data()};
     if (vkCreateDescriptorSetLayout(v->dev, &li, nullptr, &vp->set[0])) {

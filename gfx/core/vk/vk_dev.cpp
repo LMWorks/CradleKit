@@ -378,6 +378,17 @@ int vk_dev_init(Vk *v, const char **why) {
     sh.fetch_bounds = v->props.vendorID != 0x10de;   // NVIDIA's GPUs answer out-of-bounds fetches with zero themselves
     // textures, samplers, storage images and texel buffers through the descriptor pools (vk_pool.cpp)
     sh.texture_pools = 1;
+    {   // (the storage table candidates: within a stage's storage buffers and the push descriptors set 0 holds, room
+        // left for its uniform banks and the other stages')
+        VkPhysicalDevicePushDescriptorPropertiesKHR pd = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pd};
+        vkGetPhysicalDeviceProperties2(v->pd, &pp);
+        uint32_t cap = v->props.limits.maxPerStageDescriptorStorageBuffers;
+        if (pd.maxPushDescriptors && pd.maxPushDescriptors < cap) cap = pd.maxPushDescriptors;
+        sh.max_storage_buffers = cap > 24 ? cap - 16 : 8;
+        vk_log(v, "core: storage buffers a stage: %u (%u a stage, %u push descriptors a set)", sh.max_storage_buffers,
+               v->props.limits.maxPerStageDescriptorStorageBuffers, pd.maxPushDescriptors);
+    }
     if (v->has_bda)
         for (int w = 0; w < 2; w++)
             v->win[w][0] = sh.guest_pages_base[w] = v->cfg->guest_window[w][0],

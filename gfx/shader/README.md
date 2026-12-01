@@ -96,7 +96,9 @@ start, and Eden's decoder skips the word at each multiple of 32: the decoder see
 at 0x80) and a compute area from its first bundle. Texture handles are in c2 in every stage, compute included; storage
 buffer addresses in c0 0x100..0x700 (Eden's NVN bias). Where an NVN 1 compute control section keeps the local memory
 size is not known: the renderer gives it (`CgShaderStageInfo.local_memory`), and a stage that uses local memory without
-it is refused instead of reading zeros.
+it is refused instead of reading zeros. Known gap: an NVN 2 stage that reads or writes shared memory (LDS / STS) while
+its control section declares none (0x64 zero) fails in the back end (Sirit asserts on `EmitLoadSharedU32` with no shared
+variable) instead of being refused; the games' stages declare it, a hand-made test once did not.
 
 Checked on hand-made stages (`tests/t_shader_api.c`) and on Raging Loop 1.0.0's 467 stages (nxnative's
 `shader_split.py` output as `.ctl` + `.code` pairs): all translate, spirv-val clean; not yet drawn with.
@@ -278,8 +280,17 @@ set `CG_SHADER_POOL_SET` (1), and the stage indexes the arrays with the handle i
 - The guest page table's windows (`CgShaderHost.guest_pages_base` / `_bytes`, Grapnel's two by default) are the
   host's: the graphics core gives the game's heap and GPU-only window; the table's address is pushed at
   `CG_SHADER_PUSH_GUEST_PAGES` (48).
+- **Storage tables** (`translate_program.cpp` `AddStorageTables`): a global access the storage pass cannot trace (an
+  address the program computes) is searched at run time among the bound storage buffers only, and a store none holds is
+  lost. So a bank that holds a traced `{address, size}` entry (Unreal's uniform data: 16 bytes an entry) has every other
+  entry up to the bank's used size bound too, as a candidate, written if the stage stores. At most
+  `CgShaderHost.max_storage_buffers` storage buffers a stage (the graphics core: the device's per-stage storage buffers
+  or push descriptors, less 16, so 16 on KosmicKrisp); the entries left out are counted in
+  `CgShaderReflection.storage_table_cut` and logged by the core. Orbitals' culling compute programs 10 and 20 wrote their
+  output through such addresses (`RX_VK_MISS_LOG`: every logged miss of program 10 and 27 of 30 checks of program 20
+  in an entry of their c3 table); with the candidates none is missed. `t_shader_tables` checks it on a hand-made stage.
 
-Coverage with `cradlekit-shader 12` (2026-12-01, M4, the five inputs below, `--host default --vertex-pulling
+Coverage with `cradlekit-shader 14` (2026-12-01, M4, the five inputs below, `--host default --vertex-pulling
 --geometry-emulation`, pools): every stage translated (OoT 74,560, DKB 37,471, Orbitals 30,546, Raging Loop 921,
 AI: The Somnium Files 26,213), 0 failures, spirv-val clean on all 169,711.
 

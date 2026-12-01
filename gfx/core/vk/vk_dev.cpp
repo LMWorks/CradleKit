@@ -294,6 +294,8 @@ int vk_dev_init(Vk *v, const char **why) {
     f12.uniformAndStorageBuffer8BitAccess = f12_have.uniformAndStorageBuffer8BitAccess;
     f12.shaderSharedInt64Atomics = has_shared64 ? VK_TRUE : VK_FALSE;
     f12.shaderBufferInt64Atomics = f12_have.shaderBufferInt64Atomics;
+    f12.shaderOutputLayer = f12_have.shaderOutputLayer;
+    f12.shaderOutputViewportIndex = f12_have.shaderOutputViewportIndex;
     // the descriptor pools (vk_pool.cpp): runtime arrays indexed nonuniformly, updated after bind, partially bound
     f12.descriptorIndexing = f12_have.descriptorIndexing, f12.runtimeDescriptorArray = f12_have.runtimeDescriptorArray;
     f12.descriptorBindingPartiallyBound = f12_have.descriptorBindingPartiallyBound;

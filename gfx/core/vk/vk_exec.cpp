@@ -55,6 +55,7 @@ struct Enc {
     uint32_t pushed_gen[CG_STAGES];
     int in_pass = 0;
     const Pass *pass = nullptr;
+    uint32_t pass_layers = 1;
     Img *dummy = nullptr;          // 1x1 for unbound texture slots
     VkSampler dummy_sampler = VK_NULL_HANDLE;
     uint64_t unsupported = 0;
@@ -553,10 +554,14 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
     }
 }
 
+// Layered / 3D render targets (such as one-shot colour-grading LUTs or volume bakes) may be rendered once and cached
+// for the rest of the run: wait for their program and pipeline instead of skipping the draw in async mode.
+int must_draw(const Enc &e) { return e.b->sync || (e.pass && e.pass_layers > 1); }
+
 int bind_program(Enc &e, Program **out) {
     Program *p = programs_get(e.b->progs, e.s.program);
     static int told;
-    if (!p || !programs_ready(e.b->progs, e.s.program, e.b->sync)) {
+    if (!p || !programs_ready(e.b->progs, e.s.program, must_draw(e))) {
         if (told++ < 4) vk_log(e.v, "core: draw skipped: program %u %s", e.s.program, p ? (p->state == PROG_FAILED ? p->why : "not ready") : "unknown");
         return 0;
     }
@@ -642,7 +647,7 @@ void record(Enc &e, const Program *p, int prim, int store_restart, const DrawKey
 // The pipeline for a key (its time counted); NULL: being built or failed
 VkPipeline pipe_get(Enc &e, const PipeDesc &d) {
     uint64_t t0 = plat_now_ns();
-    VkPipeline pl = vk_pipe_for(e.v, d, e.b->sync);
+    VkPipeline pl = vk_pipe_for(e.v, d, must_draw(e));
     e.b->pipeline_wait_ns += plat_now_ns() - t0;
     return pl;
 }
@@ -793,7 +798,7 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     VkProg *ds = t >= 0 ? vp->topo[t] : nullptr, *cs = t >= 0 ? vp->emu_cs[t] : nullptr;
     int instances = h->op == CG_REC_DRAW ? ((const CgRecDraw *)(h + 1))->instances
                   : h->op == CG_REC_DRAW_IDX ? ((const CgRecDrawIdx *)(h + 1))->instances : 0;
-    if (!ds || !cs || instances != 1) {   // (instanced and indirect draws: not yet)
+    if (!ds || !cs || instances <= 0 || (uint32_t)instances > v->props.limits.maxComputeWorkGroupCount[2]) {   // (indirect draws: not yet)
         e.unsupported++, e.b->draws_skipped++, e.b->gs_skipped++;
         return;
     }
@@ -823,7 +828,8 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
         list.empty())
         return;   // (nothing drawn)
     uint32_t P = (uint32_t)(list.size() / V);
-    const GsSizes sz = gs_sizes(P, top, V, I, R, WG);
+    uint32_t inst = (uint32_t)instances, vstride = top + 1;
+    const GsSizes sz = gs_sizes(P, top, V, I, R, WG, inst);
     const uint32_t groups = sz.groups;
     const uint64_t b0 = sz.b0, b1 = sz.b1, b2 = sz.b2;
     // the draw's pipelines first: none ready, nothing is recorded. Step 1 only invokes VS to populate B0 with
@@ -854,13 +860,15 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
         return;
     }
     uint8_t *m1 = emu_alloc(e, b1, &e.emu[1], 1), *m3 = m1 ? emu_alloc(e, 32, &e.emu[3], 1) : nullptr;
-    if (!m3 || !emu_alloc(e, b0, &e.emu[0], 0) || !emu_alloc(e, b2, &e.emu[2], 0)) {
+    if (!m3 || !emu_alloc(e, b0, &e.emu[0], 1) || !emu_alloc(e, b2, &e.emu[2], 0)) {
         memset(e.emu, 0, sizeof e.emu);
         e.b->draws_skipped++;
         return;
     }
     memcpy(m1, list.data(), list.size() * 4);
     memcpy(m3 + 16, &P, 4);
+    memcpy(m3 + 20, &vstride, 4);
+    memcpy(m3 + 24, &inst, 4);
     if (standin && !pull_bind(e, p)) {
         memset(e.emu, 0, sizeof e.emu);
         e.b->draws_skipped++;
@@ -893,9 +901,9 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     vk_barrier_all(e.cb);
     vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cs->cs_pipe);
     push_set(e, p, cs, VK_PIPELINE_BIND_POINT_COMPUTE);
-    vkCmdDispatch(e.cb, groups, I, 1);
+    vkCmdDispatch(e.cb, groups, I, inst);
     vk_barrier_all(e.cb);
-    e.b->barriers += 2, e.b->gs_draws++, e.b->gs_primitives += P;
+    e.b->barriers += 2, e.b->gs_draws++, e.b->gs_primitives += (uint64_t)P * inst;
     // 3. the pass again (its attachments loaded), the draw stage and the pixel stage over B2
     begin_rendering(e, *e.pass, 1);
     if (v->pipe_mode) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, drawp);
@@ -1138,7 +1146,7 @@ void draw(Enc &e, const CgRecHdr *h) {
 void begin_rendering(Enc &e, const Pass &p, int load) {
     Vk *v = e.v;
     VkRenderingAttachmentInfo ca[CG_MAX_COLOR], da, sa;
-    uint32_t nc = p.ncolor;
+    uint32_t nc = p.ncolor, layers = UINT32_MAX;
     for (uint32_t i = 0; i < nc; i++) {
         ca[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         if (!p.has_color[i]) continue;
@@ -1151,10 +1159,12 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
         ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         if (format_info(p.color[i].img.format).kind == FMT_COLOR_INT) memcpy(ca[i].clearValue.color.uint32, p.clear[i].u, 16);
         else memcpy(ca[i].clearValue.color.float32, p.clear[i].f, 16);
+        uint32_t nl = vk_img_view_layers(im, &p.color[i].view, 1);
+        if (nl < layers) layers = nl;
     }
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
     ri.renderArea = {{0, 0}, {p.w ? p.w : 1, p.h ? p.h : 1}};
-    ri.layerCount = 1, ri.colorAttachmentCount = nc, ri.pColorAttachments = ca;
+    ri.colorAttachmentCount = nc, ri.pColorAttachments = ca;
     if (p.has_depth) {
         Img *im = vk_img_get(v, &p.depth.img, 1);
         if (im) {
@@ -1169,11 +1179,15 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
             sa.loadOp = p.load_stencil == LOAD_CLEAR && !load ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
             if (im->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &da;
             if (im->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &sa;
+            uint32_t nl = vk_img_view_layers(im, &p.depth.view, 1);
+            if (nl < layers) layers = nl;
         }
     }
+    if (layers == UINT32_MAX || !layers) layers = 1;
+    ri.layerCount = layers;
     barrier(e);
     vkCmdBeginRendering(e.cb, &ri);
-    e.in_pass = 1, e.pass = &p, e.rec_gen++;
+    e.in_pass = 1, e.pass = &p, e.pass_layers = layers, e.rec_gen++;
     e.dirty |= D_MISC;   // rasterization samples may differ from the previous pass
     v->cur_in_pass = 1;
 }
@@ -1202,7 +1216,7 @@ void clear_in_pass(Enc &e, const CgRecHdr *h) {
     if (x + w > p.w) w = (int64_t)p.w - x;
     if (y + hh > p.h) hh = (int64_t)p.h - y;
     if (w <= 0 || hh <= 0) return;
-    VkClearRect r = {{{(int32_t)x, (int32_t)y}, {(uint32_t)w, (uint32_t)hh}}, 0, 1};
+    VkClearRect r = {{{(int32_t)x, (int32_t)y}, {(uint32_t)w, (uint32_t)hh}}, 0, e.pass_layers};
     vkCmdClearAttachments(e.cb, 1, &ca, 1, &r);
 }
 

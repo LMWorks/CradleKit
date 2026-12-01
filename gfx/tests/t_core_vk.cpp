@@ -545,6 +545,172 @@ void geometry_tests(int pipelines) {
     }
 }
 
+// Instanced layered draw into a 16x16x8 3D colour target (Orbitals' 32x32x32 LUT / volumetric fog pattern):
+// the vertex stage writes only Position.xy (relying on default Position.zw = (0, 1)) and passes InstanceId;
+// the geometry stage reads InvocationInfo (expects 3 << 16 for triangles), emits Position.xyzw, routes Layer
+// to InstanceId, and encodes both Layer and InvocationInfo into the fragment colour across all 8 slices.
+void geometry_layered_test(int pipelines) {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.geometry_emulation = 1, cfg.pipelines = pipelines;
+    CgCoreHost hst = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    auto s2r = [](uint64_t rd, uint64_t sr) -> Insn { return {0x919 | G7 | rd << 16, sr << 8}; };
+    auto lop3_or = [](uint64_t rd, uint64_t ra, uint32_t imm) -> Insn {
+        return {0x812 | G7 | rd << 16 | ra << 24 | (uint64_t)imm << 32, RZ | 0xfcull << 8 | 7ull << 17};
+    };
+    auto imad_imm = [](uint64_t rd, uint64_t ra, uint32_t imm, uint64_t rc) -> Insn {
+        return {0x824 | G7 | rd << 16 | ra << 24 | (uint64_t)imm << 32, rc};
+    };
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out(), vh.vtg_out(0);
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b,
+                          {ald(0, 0x80, 2), ald(4, 0x2f8, 1), ast(0x70, 0, 2), ast(0x80, 4, 1)});
+    Sph gh(CG_SHADER_GEOMETRY);
+    gh.vtg_pos_in(), gh.vtg_in(0), gh.vtg_pos_out(), gh.vtg_out(0);
+    gh.b[0x34] |= 0x2;   // omap_systemb.rt_array_index (Layer)
+    gh.word(3, 7u << 24), gh.word(4, 3);
+    // R10 = InvocationInfo() (0x00030000 for triangles), R11 = 0x3f000000 | R10 (~0.5117 -> u8 130; stub 0xff -> 255)
+    // R12 = 0x3f000000; per vertex: R24 = layer * 0x00080000 + 0x3f000000 (0.500..0.71875 -> u8 128..183)
+    std::vector<Insn> kg = {s2r(10, 29), lop3_or(11, 10, 0x3f000000u), mov_int(12, 0x3f000000u),
+                            mov_imm(26, 0.25f), mov_imm(27, 1.0f)};
+    for (uint32_t v = 0; v < 3; v++) {
+        kg.insert(kg.end(),
+                  {mov_int(16, v), ald(20, 0x70, 4, 16), ald(18, 0x80, 1, 16),
+                   imad_imm(24, 18, 0x00080000u, 12), lop3_or(25, 11, 0u),
+                   ast(0x70, 20, 4), ast(0x80, 24, 4), ast(0x64, 18, 1), out(1)});
+    }
+    kg.push_back(out(2));
+    Stage gs = make_stage(CG_SHADER_GEOMETRY, gh.b, kg);
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x18] = 0x55, ph.b[0x48] |= 0xf;
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {ipa(0, 0x80), ipa(1, 0x84), ipa(2, 0x88), ipa(3, 0x8c)});
+    CgStageCode sc[3] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                         {CG_STAGE_GS, gs.ctl.data(), gs.code.data(), (uint32_t)gs.code.size(), (uint32_t)gs.ctl.size()},
+                         {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+    uint32_t prog = cg_core_program(c, sc, 3);
+    CgImage img3d;
+    memset(&img3d, 0, sizeof img3d);
+    img3d.addr = A(2 << 20), img3d.size = 16 * 16 * 8 * 4, img3d.layer_size = 16 * 16 * 4;
+    img3d.width = 16, img3d.height = 16, img3d.depth = 8, img3d.layers = 1, img3d.levels = 1;
+    img3d.format = 0x25, img3d.target = 2, img3d.samples = 1, img3d.linear = 1, img3d.stride = 16 * 4;
+    CgView vw;
+    memset(&vw, 0, sizeof vw);
+    vw.target = 0xff, vw.layers = 8;
+    const uint64_t VB = 3 << 20;
+    const float vtx[4][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
+    memcpy(mem + VB, vtx, sizeof vtx);
+    dirty = 1;
+    r.start();
+    CgRecTargets *tg = r.put<CgRecTargets>(CG_REC_TARGETS);
+    tg->ncolor = 1, tg->has_color[0] = 1, tg->color[0] = img3d, tg->color_view[0] = vw;
+    CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    k->slot = 0, k->mask = 0xf;
+    CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+    vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 16, vp->v[0][3] = 16;
+    CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+    va->first = 0, va->n = 1, va->a[0] = CgVattr{0x16, 0, 0};   // RG32F
+    CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+    vst->first = 0, vst->n = 1, vst->stride[0] = 8;
+    CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+    vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+    CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    pr->program = prog, pr->stages = 1 | 2 | 4;
+    CgRecDraw *d = r.put<CgRecDraw>(CG_REC_DRAW);
+    d->prim = 5, d->first = 0, d->count = 4, d->instances = 8;   // 2 triangles * 8 instances -> 8 layers
+    submit(c);
+    CgCoreFrameStats last;
+    cg_core_stats(c, &last, nullptr);
+    T_EQ_U64(last.draws_skipped, 0);
+    T_EQ_U64(last.gs_draws, 1);
+    T_EQ_U64(last.gs_primitives, 16);
+    uint8_t vol[8 * 16 * 16 * 4] = {};
+    CgRegion rg = {0, 0, 0, 16, 16, 8};
+    T_CHECK(cg_core_read_image(c, &img3d, &vw, &rg, vol, 16 * 4, 16 * 16 * 4));
+    for (int z = 0; z < 8; z++) {
+        const uint8_t *p = vol + z * 16 * 16 * 4 + (8 * 16 + 8) * 4;
+        uint32_t rb = 0x3f000000u + (uint32_t)z * 0x00080000u;
+        float rf;
+        memcpy(&rf, &rb, 4);
+        int want_r = (int)(rf * 255.0f + 0.5f), want_g = 130, want_b = 64, want_a = 255;
+        int ok = abs((int)p[0] - want_r) <= 1 && abs((int)p[1] - want_g) <= 1 &&
+                 abs((int)p[2] - want_b) <= 1 && abs((int)p[3] - want_a) <= 1;
+        if (!ok)
+            printf("t_core_vk: geometry_layered%s slice %d: got %d %d %d %d want %d %d %d %d\n",
+                   pipelines ? " (pipelines)" : "", z, p[0], p[1], p[2], p[3], want_r, want_g, want_b, want_a);
+        T_CHECK(ok);
+    }
+    printf("t_core_vk: geometry_layered%s: 8 slices of 3D target verified\n", pipelines ? " (pipelines)" : "");
+    cg_core_destroy(c);
+}
+
+// NVN 2 stage reading compiler constants from bank c1 (control +0x40..+0x44): without c1 extraction for NVN 2,
+// bank 1 fell back to the zero buffer and shaders reading c1 jump tables or constants saw zeros.
+void nvn2_c1_test() {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1;
+    CgCoreHost hst = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    auto mov_c1 = [](uint64_t rd, uint32_t word) -> Insn {
+        return {0xa02 | G7 | rd << 16 | (uint64_t)word << 40 | 1ull << 54, 0xfull << 8};
+    };
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x48] |= 0xf;
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {mov_c1(0, 0), mov_c1(1, 1), mov_c1(2, 2), mov_c1(3, 3)});
+    const float c1[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    const uint32_t c1_off = (uint32_t)fs.code.size(), c1_end = c1_off + sizeof c1;
+    fs.code.resize(c1_end);
+    memcpy(fs.code.data() + c1_off, c1, sizeof c1);
+    memcpy(fs.ctl.data() + 0x40, &c1_off, 4);
+    memcpy(fs.ctl.data() + 0x44, &c1_end, 4);
+    CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                         {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+    uint32_t prog = cg_core_program(c, sc, 2);
+    const uint64_t VB = 3 << 20;
+    const float vtx[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    memcpy(mem + VB, vtx, sizeof vtx);
+    dirty = 1;
+    r.start();
+    targets();
+    CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    k->slot = 0, k->mask = 0xf;
+    CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+    vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
+    CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+    va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+    CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+    vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+    CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+    vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+    CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    pr->program = prog, pr->stages = 1 | 2;
+    draw();
+    submit(c);
+    static uint8_t px[64 * 64 * 4];
+    CgImage im = image();
+    CgView vw = whole();
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    T_CHECK(cg_core_read_image(c, &im, &vw, &rg, px, 256, sizeof px));
+    const uint8_t *p = px + (32 * 64 + 32) * 4;
+    T_CHECK(abs((int)p[0] - 64) <= 1 && abs((int)p[1] - 128) <= 1 && abs((int)p[2] - 191) <= 1 && p[3] == 255);
+    printf("t_core_vk: nvn2_c1: %u %u %u %u\n", p[0], p[1], p[2], p[3]);
+    cg_core_destroy(c);
+}
+
 // ---- stand-in pipelines (gfx/core/README.md, "Stand-in pipelines") and the prebuild ("Offline prebuild")
 
 // A vertex stage reading its position (attribute 0) and colour (attribute 1, out as generic 0) and the flat pixel stage
@@ -760,6 +926,9 @@ int main(void) {
     clear_d24s8();
     geometry_tests(0);
     geometry_tests(1);
+    geometry_layered_test(0);
+    geometry_layered_test(1);
+    nvn2_c1_test();
     standin_tests(0);
     standin_tests(1);
     prebuild_tests(0);

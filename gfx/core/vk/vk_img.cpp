@@ -388,6 +388,17 @@ void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im) {
     vk_barrier_all(cb);
 }
 
+uint32_t vk_img_view_layers(const Img *im, const CgView *view, int attachment) {
+    uint32_t levels = im->d.levels ? im->d.levels : 1;
+    uint32_t base_level = !view ? 0 : view->base_level < levels ? view->base_level : levels - 1;
+    int is3d = im->d.target == 2;
+    uint32_t avail = is3d && attachment == 1 ? mip_w(im->d.depth ? im->d.depth : 1, base_level) : im->layers;
+    uint32_t base_layer = !view ? 0 : view->base_layer < avail ? view->base_layer : avail - 1;
+    uint32_t na = view && view->layers ? view->layers : avail - base_layer;
+    if (na > avail - base_layer) na = avail - base_layer;
+    return na ? na : 1;
+}
+
 // attachment: 1 a render target's view (one level, 2D or 2D array), 2 a storage image's (one level, no swizzle; none
 // for a format without storage), 0 a sampled one
 VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment) {
@@ -412,8 +423,7 @@ VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment) {
     int is3d = im->d.target == 2;
     uint32_t avail_layers = is3d && attachment == 1 ? mip_w(im->d.depth ? im->d.depth : 1, base_level) : im->layers;
     uint32_t base_layer = vw.base_layer < avail_layers ? vw.base_layer : avail_layers - 1;
-    uint32_t na = vw.layers ? vw.layers : avail_layers - base_layer;
-    if (na > avail_layers - base_layer) na = avail_layers - base_layer;
+    uint32_t na = vk_img_view_layers(im, &vw, attachment);
     VkImageViewCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     ci.image = im->img;
     ci.viewType = attachment == 1 ? (na > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D) : view_type(target, na);

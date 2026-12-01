@@ -304,6 +304,7 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb);
 // vk_img.cpp
 Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment);   // made (and uploaded) on first use; NULL unsupported
 VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment);
+uint32_t vk_img_view_layers(const Img *im, const CgView *view, int attachment);
 VkSampler vk_sampler(Vk *v, const CgSampler *s);
 void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im);   // upload when dirty
 // the CPU wrote [addr, addr + size): images there are uploaded again before use; one the GPU wrote only when host

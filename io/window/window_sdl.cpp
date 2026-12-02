@@ -377,7 +377,13 @@ void open_window(void *) {
         return;
     }
     if (c.on_window) c.on_window(c.user, g_win);
+#if !defined(__APPLE__)
     set_pixel_size(c.width, c.height);   // width x height were window units; the setting is in pixels
+#else
+    // macOS sizes windows in points, as every Mac app (and nxnative's 1280x720 window): on a Retina display the window
+    // has twice the pixels, and the picture is scaled up into them. In pixels it was a 640x360-point window there, and a
+    // 1080p game picture scaled down into 1280x720 pixels showed moire on Orbitals' screen tones.
+#endif
     g_scale_seen = SDL_GetWindowDisplayScale(g_win);
     density_update();
     refresh_update();

@@ -28,6 +28,7 @@ static PlatMutex set_lock = PLAT_MUTEX_INIT;
 static const CfgMeta metas[] = {
     {"CONSOLE", "1", "0|1", RESTART},                 // keep the console window of a game run
     {"TIMER_1MS", "1", "0|1", RESTART},               // 1 ms timer resolution for timed guest waits
+    {"METAL_HUD", "0", "0|1", RESTART},               // macOS: Apple's Metal performance HUD (frame rate, times) on the window
     {"ASSUME_FOCUS", "1", "0|1", LIVE},               // the game keeps running when the window loses the focus
     {"LANG", "", NULL, RESTART},                      // the system language the game reads (default: the host's)
     {"OPERATION_MODE", "docked", "docked|handheld", RESTART},

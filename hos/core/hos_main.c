@@ -694,6 +694,11 @@ int hos_main(int argc, char **argv) {
             fprintf(stderr, "--set %s: not KEY=VALUE\n", argv[i]);
             return 2;
         }
+#ifdef __APPLE__
+    // METAL_HUD=1: Apple's Metal performance HUD over the window (frame rate, frame and GPU time, memory; top right), as
+    // nxnative's DM_METAL_HUD. Metal reads MTL_HUD_ENABLED when the first device is made, so before anything starts.
+    if (cfg_bool("METAL_HUD")) setenv("MTL_HUD_ENABLED", "1", 0);
+#endif
     // --cap info|verify|dump|images ...: the NVN capture tool (nvn/cap_hos.c), no game needed
     if (argc >= 2 && !strcmp(argv[1], "--cap")) return hos_cap_tool(argc - 2, argv + 2);
     // --replay CAPTURE ...: the capture's memory layout for mem_init (MEM_AT)

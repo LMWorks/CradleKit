@@ -13,8 +13,8 @@ writes their output byte for byte (see "Equivalence check").
 
 | Path | What it is |
 |---|---|
-| `cradlelift/` | The lifter: `gen.py` (discovery, chunking, emission), `lifter.py` and `simd_c.py` (instructions to C), `flags.py` and `regs.py` (local NZCV and registers), `jumptables.py`, `patches.py` (patch tables), `engines.py` (engine rules for `match` rows), `layout.py` (module bases), `module.py`, `nso.py`, `exefs.py` and `nup.py` (input), `options.py` (emit options), `profile.py` (a game's profile), `lz4block.py`, `hostmem.py`, `__main__.py` (command line) |
-| `rt/` | The guest model: `cpu.h` (Cpu, flags, memory, exclusives, atomics), `simd.h` and `simd_fp.h` (the FP/SIMD lowering's helpers), `fp_x86.h`, `fp_arm.h`, `excl.c` (the exclusive monitor's shared state), `dispatch.c`, `dispatch.h` (the indirect-branch table) and `dispatch_runtime.h` (what dispatch needs from a runtime) |
+| `cradlelift/` | The lifter: `gen.py` (discovery, chunking, emission), `lifter.py` and `simd_c.py` (instructions to C), `flags.py` and `regs.py` (local NZCV and registers), `jumptables.py`, `patches.py` (patch tables), `engines.py` (engine rules for `match` rows), `unreal.py` (Unreal facts for the runtime), `layout.py` (module bases), `module.py`, `nso.py`, `exefs.py` and `nup.py` (input), `options.py` (emit options), `profile.py` (a game's profile), `lz4block.py`, `hostmem.py`, `__main__.py` (command line) |
+| `rt/` | The guest model: `cpu.h` (Cpu, flags, memory, exclusives, atomics), `simd.h` and `simd_fp.h` (the FP/SIMD lowering's helpers), `fp_x86.h`, `fp_arm.h`, `excl.c` (the exclusive monitor's shared state), `dispatch.c`, `dispatch.h` (the indirect-branch table), `dispatch_runtime.h` (what dispatch needs from a runtime) and `engine_facts.h` (the engine facts a module registers with its runtime) |
 | `tests/` | Game-free tests (below); `tests/run.py` runs them all |
 | `engines/` | Engine rules for `match` rows (`unity2018.toml`) |
 | `tools/` | `equiv.py` (compares two outputs), `spin_waits.py` (spin-loop rows for a table), `lift_coverage.py` (what a game has that the lifter cannot lift), `peek_words.py`, `self_loops.py` (host branches to themselves beyond the guest's own: loads clang hoisted out of a wait; `--baseline` makes it a check) |
@@ -79,6 +79,20 @@ new build's fingerprint.
 | Rule | Functions | Checked on |
 |---|---|---|
 | `unity2018:threaded_stream_buffer` | ThreadedStreamBuffer's four handshake functions: eight `ldr` after a store-release become `ldar` (nxnative's rule) | Raging Loop 1.0.0 (Unity 2018.3.10f1): the same eight sites as its former offset rows |
+
+### Engine facts
+
+Some engine-wide fixes are not code rewrites but places the runtime writes or reads (CradleKit `hos/engines/README.md`,
+"Engine facts"). `gen` looks for them in every lifted module by the engine's own code and names, never by a build's
+addresses, logs each (`main: unreal: console variable t.MaxFPS at main+0x9cd50d0`), lists them in the module's
+manifest (`engine_facts`) and writes `<mod>/<mod>_engine.c`, a table of `RtEngineFact` (`rt/engine_facts.h`: a name and
+a guest address) that registers itself with the runtime's `rt_engine_facts_add` before `main`. The file is listed
+among the module's chunks, so a game's build compiles it with the rest; a module with no facts gets none, and a
+runtime that links a module with facts must define `rt_engine_facts_add` (CradleKit `hos/core/engine_ue.c`).
+
+| Facts | Found by | Checked on |
+|---|---|---|
+| `unreal.cvar:t.MaxFPS`, `rhi.SyncInterval`, `nvn.SyncInterval`, `r.Streaming.PoolSize` (`cradlelift/unreal.py`) | Each TAutoConsoleVariable by its registered name (UTF-16 or UTF-32) and its static constructor's registration: the variable's own constructor (UE 4.18), the console manager's call with the value pointer stored at +0x10 (UE 4.2x, 5), or the inlined form from one page base (UE 4.18); a name registered at two objects gives none (nxnative's `dm/tools/ue_cvar.py`) | Orbitals 0.2.0 (UE 5.6.1): the three, at nxnative's offsets |
 
 ## Layout parameters
 
@@ -250,7 +264,7 @@ about 2) and prints one line per run. On an Apple silicon Mac the x86-64 runs ex
 | `tests/flags_check.py` | The local-flag helpers against the packed ones, FCMP against ARM's rules with FZ |
 | `tests/excl_mt.py` | The exclusive monitor under threads: ABA, contention |
 | `tests/c/dispatch_check.py` | `rt/dispatch.c`: lookups, host functions, the hostfn window, setjmp resume, fatal paths, preemption |
-| `tests/unit/` | Discovery and jump tables on hand-assembled samples, the generator end to end (every table row kind, both option sets, the C compiled for arm64 and x86-64), options, profiles, layouts, LZ4; `test_match.py`: engine rules; `runner.py` runs lifted samples natively (`test_loop_poll.py`: the registers at a poll are exact; `test_dirty_marks.py`: the pages marked per variant; `test_abi.py`: calls, an indirect call, a tail call, an SVC and polls end in the same state under every `abi` configuration, with the Cpu exact at the SVC and the polls) |
+| `tests/unit/` | Discovery and jump tables on hand-assembled samples, the generator end to end (every table row kind, both option sets, the C compiled for arm64 and x86-64), options, profiles, layouts, LZ4; `test_match.py`: engine rules; `test_unreal.py`: Unreal facts and `<mod>_engine.c`; `runner.py` runs lifted samples natively (`test_loop_poll.py`: the registers at a poll are exact; `test_dirty_marks.py`: the pages marked per variant; `test_abi.py`: calls, an indirect call, a tail call, an SVC and polls end in the same state under every `abi` configuration, with the Cpu exact at the SVC and the polls) |
 
 Every test takes `--host x86_64` (cross-compiled; Rosetta on a Mac) and `--define` for the guest-model macros; the
 differential tests take `--option NAME=VALUE` for lifter options (`mem_base`: the harness maps guest memory at the

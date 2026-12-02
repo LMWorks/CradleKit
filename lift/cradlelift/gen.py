@@ -10,6 +10,8 @@ Output, under --out:
   <mod>/<mod>_NNNN.c           one `void f_<addr>(Cpu *c)` per guest function, about chunk_bytes of C per file
   <mod>/<mod>_table.c          sorted <mod>_fn_addrs[] / <mod>_fn_ptrs[] / <mod>_fn_count for rt_dispatch
   <mod>/manifest.json          chunk list, function count, statistics and timings
+  <mod>/<mod>_engine.c         engine facts for the runtime (cradlelift/unreal.py, rt/engine_facts.h), listed among
+                               the chunks; only for a module with facts
   patches.h                    code patch sets for the runtime (cradlelift/patches.py; no sets without a table)
 
 Function discovery runs in this process, vectorised over the module's .text words. Function starts are the module
@@ -36,7 +38,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import flags, hostmem, jumptables, nso, patches, regs
+from . import flags, hostmem, jumptables, nso, patches, regs, unreal
 from .exefs import ExeFS
 from .layout import layout, write as write_layout
 from .lifter import hx, mark_text
@@ -1423,6 +1425,9 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
         for spec, n in matched:
             print(f'{name}: match {spec}: ' + (f'{n} sites' if n is not None else 'does not apply'), file=sys.stderr)
         patches.check(table, mod, name)
+        engine, engine_log = unreal.facts(mod)   # engine facts: found by the engine's code and names
+        for line in engine_log:
+            print(f'{name}: {line}', file=sys.stderr)
         est = estimate_sizes(mod, starts)
         abs_starts = mod.lo + starts * 4
         n = len(starts) if not limit else min(limit, len(starts))
@@ -1437,7 +1442,7 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
         starts_abs[name] = abs_starts
         info[name] = {'base': base, 'lo': mod.lo, 'hi': mod.hi, 'emitted': abs_starts[:n].tolist(),
                       'chunks': len(chunks), 'discover': dstats, 'discover_seconds': time.perf_counter() - t,
-                      'moddir': moddir, 'matched': matched}
+                      'moddir': moddir, 'matched': matched, 'engine': engine}
         print(f'{name}: {dstats["functions"]} functions ({dstats["seeds"]} seeds, {dstats["rounds"]} rounds), '
               f'{len(chunks)} chunks, discovery {time.perf_counter() - t:.1f}s', file=sys.stderr, flush=True)
         del mod
@@ -1472,6 +1477,16 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
         t = time.perf_counter()
         table_written = write_if_changed(moddir / f'{name}_table.c', table_text(name, d['emitted'], opt))
         removed = remove_stale(moddir, name, d['chunks'], errors)
+        engine_file = moddir / f'{name}_engine.c'
+        if d['engine']:
+            table_written += write_if_changed(engine_file, unreal.engine_c(
+                name, d['engine'], header(f'{name} engine facts (cradlelift/unreal.py)', opt)))
+        elif engine_file.exists():
+            try:
+                _retry(engine_file.unlink)
+                removed += 1
+            except OSError as ex:
+                errors.append(f'{engine_file}: {ex}')
         s = {
             **d['discover'],
             'emitted_functions': stats['functions'],
@@ -1520,7 +1535,7 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
             'base': f'{d["base"]:#x}',
             'text': [f'{d["lo"]:#x}', f'{d["hi"]:#x}'],
             'function_count': len(d['emitted']),
-            'chunks': [r['file'] for r in rs],
+            'chunks': [r['file'] for r in rs] + ([engine_file.name] if d['engine'] else []),
             'table': f'{name}_table.c',
             'chunk_info': [{'file': r['file'], 'functions': r['functions'], 'bytes': r['bytes'],
                             'seconds': round(r['seconds'], 2)} for r in rs],
@@ -1536,6 +1551,8 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
         if d['matched']:   # match rows: each engine rule's sites in this module (patches.py resolve_matches)
             manifest['matches'] = {spec: [f'{off:#x}' for s, m, off, *_ in table.resolved if s == spec and m == name]
                                    if n is not None else None for spec, n in d['matched']}
+        if d['engine']:   # engine facts (cradlelift/unreal.py): the file is among the chunks, so a build compiles it
+            manifest['engine_facts'] = {n: f'{a:#x}' for n, a in d['engine']}
         if manifest_options:
             manifest['profile'] = profile.name
             manifest['options'] = opt.changed()

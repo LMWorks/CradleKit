@@ -78,6 +78,7 @@ extern "C" void cio_window_fake_resize(int w, int h) {
         cio::Lock l(&g_mu);
         g_w = w, g_h = h;
     }
+    if (!g_mode) resized_by_hand(w, h);
     cio_window_mark_dirty();
 }
 

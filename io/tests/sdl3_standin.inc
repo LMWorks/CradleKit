@@ -6,8 +6,10 @@
 #include <stddef.h>
 
 void *SDL_CloseGamepad(void) { return NULL; }
+void *SDL_CreateSurfaceFrom(void) { return NULL; }
 void *SDL_CreateWindow(void) { return NULL; }
 void *SDL_DestroyAudioStream(void) { return NULL; }
+void *SDL_DestroySurface(void) { return NULL; }
 void *SDL_FlashWindow(void) { return NULL; }
 void *SDL_GUIDToString(void) { return NULL; }
 void *SDL_GamepadConnected(void) { return NULL; }
@@ -20,6 +22,7 @@ void *SDL_GetCurrentDisplayMode(void) { return NULL; }
 void *SDL_GetCurrentVideoDriver(void) { return NULL; }
 void *SDL_GetDesktopDisplayMode(void) { return NULL; }
 void *SDL_GetDisplayForWindow(void) { return NULL; }
+void *SDL_GetDisplays(void) { return NULL; }
 const char *SDL_GetError(void) { return "SDL3 is not linked into this test (a stand-in)"; }
 float SDL_GetFloatProperty(void) { return 0.0f; }
 void *SDL_GetFullscreenDisplayModes(void) { return NULL; }
@@ -76,6 +79,8 @@ void *SDL_SetHintWithPriority(void) { return NULL; }
 void *SDL_SetWindowAlwaysOnTop(void) { return NULL; }
 void *SDL_SetWindowFullscreen(void) { return NULL; }
 void *SDL_SetWindowFullscreenMode(void) { return NULL; }
+void *SDL_SetWindowIcon(void) { return NULL; }
+void *SDL_SetWindowPosition(void) { return NULL; }
 void *SDL_SetWindowRelativeMouseMode(void) { return NULL; }
 void *SDL_SetWindowSize(void) { return NULL; }
 void *SDL_SyncWindow(void) { return NULL; }

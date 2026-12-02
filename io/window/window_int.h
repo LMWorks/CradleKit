@@ -40,6 +40,8 @@ void closed(void);                                 // the player closed the wind
 void set_refresh(double hz);
 void set_dpi(unsigned dpi);
 void key_f11(void);                                // window thread: F11 pressed (not a repeat)
+void resized_by_hand(int w, int h);                // window thread: the player resized the windowed window
+void os_mode(int fullscreen);                      // window thread: the window system entered or left fullscreen
 void event_hook(const void *sdl_event);            // window thread: after the library's handling
 int applied_mode(void);
 void note_applied(int w, int h, int mode);

@@ -9,7 +9,8 @@
 #include "platform.h"
 #include "t.h"
 
-static int saved_mode = -1, focus_calls, closes;
+static int saved_mode = -1, focus_calls, closes, resized_w, resized_h;
+static void on_resize(void *u, int w, int h) { (void)u, resized_w = w, resized_h = h; }
 static void on_mode(void *u, int mode) { (void)u, saved_mode = mode; }
 static void on_focus(void *u, int in) { (void)u, (void)in, focus_calls++; }
 static void on_close(void *u) { (void)u, closes++; }
@@ -21,7 +22,7 @@ int main(void) {
     CioWindowConfig c;
     memset(&c, 0, sizeof c);
     c.backend = CIO_WINDOW_FAKE, c.title = "test", c.width = 1280, c.height = 720, c.mode = CIO_MODE_FULLSCREEN;
-    c.defer_fullscreen = 1, c.on_mode = on_mode, c.on_focus = on_focus, c.on_close = on_close;
+    c.defer_fullscreen = 1, c.on_mode = on_mode, c.on_focus = on_focus, c.on_close = on_close, c.on_resize = on_resize;
     T_CHECK(cio_window_init(&c) == 1 && cio_window_main_thread() == 0);
     const char *ext[4];
     T_CHECK(cio_window_vk_extensions(ext, 4) == 1);
@@ -45,6 +46,7 @@ int main(void) {
     cio_window_apply(1280, 720, CIO_MODE_WINDOWED);
     T_CHECK(cio_window_mode() == CIO_MODE_WINDOWED);
     cio_window_fake_resize(1000, 600);
+    T_CHECK(resized_w == 1000 && resized_h == 600);   // by hand: the application saves it
     cio_window_apply(1280, 720, CIO_MODE_WINDOWED);   // nothing changed in the settings
     cio_window_size(&w, &h);
     T_CHECK(w == 1000 && h == 600);

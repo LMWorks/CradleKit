@@ -7,6 +7,7 @@
 // runtime/gfx/nvn/host/gfx_hdr.c @ c7036a4 (the HDR choice; DKB Recomp's vk_hdr.c surface pick).
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "core/cio_internal.h"
@@ -138,6 +139,21 @@ void set_dpi(unsigned dpi) {
 
 void key_f11(void) { toggle_on_thread(NULL); }
 
+// The window system changed the mode itself (macOS's green button or Ctrl+Cmd+F, a window manager's key): the
+// application saves it as an F11. Our own changes record the mode before their events arrive, so they are not reported.
+void os_mode(int fullscreen) {
+    int mode = fullscreen ? (g_applied_mode ? g_applied_mode : g_last_fs) : CIO_MODE_WINDOWED;
+    if (mode == g_applied_mode) return;
+    cio::log("window: %s fullscreen by the window system", fullscreen ? "entered" : "left");
+    if (mode) g_last_fs = mode;
+    g_applied_mode = mode;
+    if (g_cfg.on_mode) g_cfg.on_mode(g_cfg.user, mode);
+}
+
+void resized_by_hand(int w, int h) {
+    if (g_cfg.on_resize) g_cfg.on_resize(g_cfg.user, w, h);
+}
+
 void event_hook(const void *e) {
     if (g_cfg.event) g_cfg.event(g_cfg.user, e);
 }
@@ -162,6 +178,11 @@ int cio_window_init(const CioWindowConfig *cfg) {
     cio::copy_str(g_title, sizeof g_title, g_cfg.title ? g_cfg.title : "CradleKit");
     cio::copy_str(g_app_id, sizeof g_app_id, g_cfg.app_id);
     g_cfg.title = g_title;
+    g_cfg.icon_rgba = NULL;   // (the caller's pixels need not outlive the call: the back end copies them at open)
+    if (cfg && cfg->icon_rgba && cfg->icon_w > 0 && cfg->icon_h > 0 && cfg->icon_w <= 1024 && cfg->icon_h <= 1024) {
+        size_t n = (size_t)cfg->icon_w * (size_t)cfg->icon_h * 4;
+        if (uint8_t *p = (uint8_t *)malloc(n)) memcpy(p, cfg->icon_rgba, n), g_cfg.icon_rgba = p;
+    }
     g_cfg.app_id = g_app_id[0] ? g_app_id : NULL;
     if (g_cfg.width < 320 || g_cfg.height < 200) g_cfg.width = 1280, g_cfg.height = 720;
     if (!g_cfg.vsync_hz) g_cfg.vsync_hz = 60;

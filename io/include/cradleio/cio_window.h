@@ -25,7 +25,12 @@ typedef struct {
     int backend;                  // CIO_WINDOW_* [SDL on the desktop, PS5 on the console]
     const char *title;            // [the application's name]
     const char *app_id;           // Wayland's app id (the desktop file matches it); NULL: none
-    int width, height;            // client area in pixels [1280 x 720]
+    int width, height;            // client area in pixels [1280 x 720] (macOS: in points, as every Mac window)
+    int display;                  // the monitor the window opens on: 1 the first SDL lists, ... [0: the system's choice]
+    // The window's icon (title bar, taskbar, Dock): icon_w x icon_h RGBA8 pixels, rows packed; NULL: the default. Copied
+    // by cio_window_open.
+    const uint8_t *icon_rgba;
+    int icon_w, icon_h;
     int mode;                     // CIO_MODE_*
     // Fullscreen (mode 2): 1 switches the display to its desktop size at the highest refresh it offers (SDL's
     // exclusive mode), 0 keeps the desktop's mode and keeps the borderless window above every other window while it has
@@ -45,7 +50,11 @@ typedef struct {
     // Callbacks, on the window thread unless noted. NULL: none.
     void (*on_close)(void *user);                  // the player closed the window
     void (*on_focus)(void *user, int in);          // focus gained (1) or lost (0)
-    void (*on_mode)(void *user, int mode);         // F11 or cio_window_toggle_mode changed the mode: save the setting
+    // F11, cio_window_toggle_mode or the window system (macOS's green button) changed the mode: save the setting
+    void (*on_mode)(void *user, int mode);
+    // The player resized the windowed window by hand (not a scale change, not fullscreen): its new client size, in the
+    // units of width and height. Save the setting; it comes once per resize event, many while dragging.
+    void (*on_resize)(void *user, int w, int h);
     void (*on_window)(void *user, void *native);   // the window exists (SDL_Window*): icons, the menu's hooks
     void (*event)(void *user, const void *sdl_event);   // every event after the library handled it (the menu, F9)
     void *user;

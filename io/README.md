@@ -51,7 +51,8 @@ As in `gfx/README.md`:
 `cio_window_size`, `cio_window_minimized`, and rebuilds the swapchain when `cio_window_dirty` (cleared by
 `cio_window_take_dirty`). Settings changes go through `cio_window_apply(w, h, mode)`, which acts only on a change;
 F11 and `cio_window_toggle_mode` switch between windowed and the last fullscreen mode and tell `on_mode` (the runtime
-saves its setting there). `cio_window_hdr` gives the display's HDR state, SDR white and headroom; `cio_hdr_pick`
+saves its setting there), and `on_resize` reports a window the player resized by hand; `display` picks the monitor
+the window opens on and `icon_rgba` its icon. `cio_window_hdr` gives the display's HDR state, SDR white and headroom; `cio_hdr_pick`
 chooses HDR10, scRGB or SDR from the surface's formats under a policy (DKB Recomp's `hdr = 1`, Orbitals' `auto` that
 waits for the game to ask) and `cio_hdr_metadata` fills `VkHdrMetadataEXT`. `cio_window_vsync_bind` runs a callback
 at 60 Hz (the runtimes signal their display events there). `cio_window_exit_begin` is the exit latch; the exit

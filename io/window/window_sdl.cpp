@@ -195,8 +195,18 @@ void handle(const SDL_Event *e) {
         break;
     case SDL_EVENT_WINDOW_RESIZED:
         // a resize by hand (not one a scale change made): the size to keep from now on
-        if (SDL_GetWindowDisplayScale(g_win) == g_scale_seen && mode_now() == CIO_MODE_WINDOWED)
+        if (SDL_GetWindowDisplayScale(g_win) == g_scale_seen && mode_now() == CIO_MODE_WINDOWED &&
+            !(SDL_GetWindowFlags(g_win) & SDL_WINDOW_MAXIMIZED)) {
+            int ow = g_want_w, oh = g_want_h;
             SDL_GetWindowSizeInPixels(g_win, &g_want_w, &g_want_h);
+            if (g_want_w != ow || g_want_h != oh) {
+#if defined(__APPLE__)
+                resized_by_hand(e->window.data1, e->window.data2);   // (points on macOS, as the configuration's size)
+#else
+                resized_by_hand(g_want_w, g_want_h);
+#endif
+            }
+        }
         [[fallthrough]];
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
     case SDL_EVENT_WINDOW_RESTORED:
@@ -205,6 +215,14 @@ void handle(const SDL_Event *e) {
         density_update();
         cio_window_mark_dirty();
         refresh_update();
+        break;
+    case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+    case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+        os_mode(e->type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN);
+        __atomic_store_n(&g_minimized, 0, __ATOMIC_RELAXED);
+        density_update();
+        refresh_update();
+        cio_window_mark_dirty();
         break;
     case SDL_EVENT_WINDOW_MINIMIZED:
         __atomic_store_n(&g_minimized, 1, __ATOMIC_RELAXED);
@@ -377,6 +395,20 @@ void open_window(void *) {
         cio::log("window: SDL_CreateWindow failed (%s)", SDL_GetError());
         return;
     }
+    if (c.icon_rgba) {
+        SDL_Surface *s = SDL_CreateSurfaceFrom(c.icon_w, c.icon_h, SDL_PIXELFORMAT_RGBA32, (void *)c.icon_rgba, c.icon_w * 4);
+        if (!s || !SDL_SetWindowIcon(g_win, s)) cio::log("window: the icon was not set (%s)", SDL_GetError());
+        SDL_DestroySurface(s);
+    }
+    if (c.display > 0) {   // centred on that monitor (fullscreen then takes it too)
+        int n = 0;
+        SDL_DisplayID *ids = SDL_GetDisplays(&n);
+        if (ids && c.display <= n) {
+            int id = (int)ids[c.display - 1];
+            SDL_SetWindowPosition(g_win, SDL_WINDOWPOS_CENTERED_DISPLAY(id), SDL_WINDOWPOS_CENTERED_DISPLAY(id));
+        } else cio::log("window: display %d of %d: the system's choice", c.display, n);
+        SDL_free(ids);
+    }
     if (c.on_window) c.on_window(c.user, g_win);
 #if !defined(__APPLE__)
     set_pixel_size(c.width, c.height);   // width x height were window units; the setting is in pixels
@@ -384,6 +416,7 @@ void open_window(void *) {
     // macOS sizes windows in points, as every Mac app (and nxnative's 1280x720 window): on a Retina display the window
     // has twice the pixels, and the picture is scaled up into them. In pixels it was a 640x360-point window there, and a
     // 1080p game picture scaled down into 1280x720 pixels showed moire on Orbitals' screen tones.
+    SDL_GetWindowSizeInPixels(g_win, &g_want_w, &g_want_h);   // the windowed size, before any fullscreen
 #endif
     g_scale_seen = SDL_GetWindowDisplayScale(g_win);
     density_update();
@@ -402,6 +435,9 @@ void open_window(void *) {
         cio_input_cursor_suspend(0);
     }
     SDL_SyncWindow(g_win);
+    // the size the window really got (a window larger than the screen is cut to it: macOS fits a 1280x720-point window
+    // into a 1280x720-point screen's free area): its resize event is not one by hand
+    if (!c.mode || background || c.defer_fullscreen) SDL_GetWindowSizeInPixels(g_win, &g_want_w, &g_want_h);
     plat_xchg32((volatile int32_t *)&g_minimized, 0);
     g_open_ok = 1;
     cursor_apply();

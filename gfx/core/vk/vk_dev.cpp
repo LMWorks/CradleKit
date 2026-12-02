@@ -322,6 +322,7 @@ int vk_dev_init(Vk *v, const char **why) {
             break;
         }
     // shader objects where the device has them (and the pipelines are not asked for), else the pipeline path with what
+        cio_window_open();   // (the surface is the window's: there is none before the window exists)
     // dynamic state the device has (pipeline.h: the rest goes into the key)
     v->pipe_mode = !has_ext(ex, "VK_EXT_shader_object") || v->cfg->pipelines;
     std::vector<const char *> dext = {"VK_KHR_push_descriptor"};

@@ -11,11 +11,11 @@
 #include <string>
 #include <vector>
 
-#include "core_int.h"
-#include "manifest.h"
-#include "pipeline.h"
+#include "../core_int.h"   // (relative to this folder: the tests include it as core/vk/vk_int.h)
+#include "../manifest.h"
+#include "../pipeline.h"
 #include "platform.h"
-#include "program.h"
+#include "../program.h"
 
 namespace cg {
 
@@ -434,6 +434,12 @@ void vk_img_destroy_all(Vk *v);
 void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size);   // destroy cached images overlapping a removed pool
 uint64_t vk_img_evict(Vk *v, uint64_t target_bytes, int aggressive);   // evict idle mirrored images to reclaim VRAM
 void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size);   // GPU-written colour images into their storage
+// A stage's stores into storage images through the descriptor pools (r->pooled: CG_SHADER_RES_IMAGE written): those
+// images marked gpu_written (never evicted, never uploaded again over the GPU's texels by the page tracking).
+// handle(u, res, k): the k-th handle of res (array element k) as the CPU sees it, -1 not known there: then every
+// registered image with a storage view, as the stage may reach any of them
+void vk_img_storage_writes(Vk *v, const CgShaderReflection *r, int64_t (*handle)(void *u, const CgShaderResource &res, uint32_t k),
+                           void *u);
 
 // vk_prog.cpp
 int vk_program_build(void *self, Program *p);

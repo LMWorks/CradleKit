@@ -577,6 +577,34 @@ void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size) {
     }
 }
 
+void vk_img_storage_writes(Vk *v, const CgShaderReflection *r, int64_t (*handle)(void *u, const CgShaderResource &res, uint32_t k),
+                           void *u) {
+    if (!r) return;
+    for (uint32_t i = 0; i < r->pooled_count; i++) {
+        const CgShaderResource &res = r->pooled[i];
+        if (res.kind != CG_SHADER_RES_IMAGE || !(res.flags & CG_SHADER_RES_WRITTEN)) continue;
+        const uint32_t n = res.count ? res.count : 1;
+        int any = n > 64;   // (a long array: any of them)
+        for (uint32_t k = 0; k < n && !any; k++) {
+            const int64_t h = handle(u, res, k);
+            if (h < 0) {
+                any = 1;
+                break;
+            }
+            const uint32_t id = handle_tex((uint64_t)h);
+            if (id < v->pool_img.size() && v->pool_img[id]) v->pool_img[id]->gpu_written = 1;
+        }
+        if (any) {   // the handle is not known on the CPU: every image a storage view of which the pools hold
+            for (Img *im : v->pool_img)
+                if (im && im->storage) im->gpu_written = 1;
+            static int told;
+            if (told++ < 4)
+                vk_log(v, "core: a stage stores into a storage image whose handle (c%u+%#x) the CPU does not see: every "
+                       "registered storage image taken as written by the GPU", res.bank, res.offset);
+        }
+    }
+}
+
 static int is_dummy_img(const Vk *v, const Img *im) {
     if (im == v->dummy) return 1;
     for (const Img *d : v->pool_dummy)

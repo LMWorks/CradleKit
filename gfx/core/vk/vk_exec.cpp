@@ -1107,6 +1107,40 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
 // stage's descriptors from the compute stage's bound state (its c0 given inline by the front end), the work, and a full
 // barrier on each side (its reads and writes are not tracked). A program whose stage reads bank 0 without one given
 // inline (NVN 1's, whose c0 the front end does not lay out yet) is skipped and counted
+// ---- storage images the GPU writes (vk_img_storage_writes): their handles as the CPU sees them, from the stage's
+// inline banks or its bound uniform ranges in CPU-visible memory
+struct HandleOf { Enc *e; int ss; };
+static int64_t handle_word(const HandleOf &h, uint32_t bank, uint64_t off) {
+    uint32_t w = 0;
+    if (const State::Inline *k = inline_bank(*h.e, h.ss, bank)) {
+        if (off + 4 > k->size) return -1;
+        memcpy(&w, k->data + off, 4);
+        return w;
+    }
+    if (bank < 3 || bank - 3 >= CG_MAX_UBO) return -1;
+    const CgRange &u = h.e->s.ubo[h.ss][bank - 3];
+    const PoolBuf *pb = u.size >= off + 4 ? vk_mem_find(h.e->v, u.addr + off, 4) : nullptr;
+    if (!pb || !pb->cpu_visible) return -1;
+    memcpy(&w, (const void *)(uintptr_t)(u.addr + off), 4);
+    return w;
+}
+static int64_t pooled_handle(void *u, const CgShaderResource &res, uint32_t k) {
+    const HandleOf &h = *(const HandleOf *)u;
+    if (res.flags & CG_SHADER_RES_PER_DRAW) return -1;
+    const uint64_t at = (uint64_t)res.offset + ((uint64_t)k << res.size_shift);
+    int64_t a = handle_word(h, res.bank, at);
+    if (a < 0 || !(res.flags & CG_SHADER_RES_SECONDARY)) return a < 0 ? -1 : (int64_t)((uint64_t)a << res.shift);
+    int64_t b = handle_word(h, res.bank2, (uint64_t)res.offset2 + ((uint64_t)k << res.size_shift));
+    return b < 0 ? -1 : (int64_t)(((uint64_t)a << res.shift | (uint64_t)b << res.shift2) & 0xffffffffull);
+}
+static void mark_storage_writes(Enc &e, const VkProg *vp) {
+    for (int st = 0; st < CG_STAGES; st++)
+        if (vp->set_of[st] >= 0 && vp->bin[st] && vp->bin[st]->refl && vp->bin[st]->refl->pooled_count) {
+            HandleOf h = {&e, vp->state_of[st]};
+            vk_img_storage_writes(e.v, vp->bin[st]->refl, pooled_handle, &h);
+        }
+}
+
 int dispatch(Enc &e, const CgRecHdr *h) {   // 1: work recorded
     Vk *v = e.v;
     const CgRecDispatch *d = (const CgRecDispatch *)(h + 1);
@@ -1143,6 +1177,7 @@ int dispatch(Enc &e, const CgRecHdr *h) {   // 1: work recorded
     if (d->ind) vkCmdDispatchIndirect(e.cb, ib, ioff);
     else vkCmdDispatch(e.cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
     barrier(e);
+    mark_storage_writes(e, vp);
     return 1;
 }
 
@@ -1169,6 +1204,10 @@ void draw(Enc &e, const CgRecHdr *h) {
     }
     if (p->emulated) {
         draw_emulated(e, h, p, prim);
+        for (int t = 0; t < 5; t++)   // (its stages: the storing vertex stage's set, the compute program, the draw stage)
+            for (const VkProg *q : {vp->topo[t], vp->emu_cs[t]})
+                if (q) mark_storage_writes(e, q);
+        mark_storage_writes(e, vp);
         return;
     }
     int variant = 0;
@@ -1339,6 +1378,7 @@ void draw(Enc &e, const CgRecHdr *h) {
             }
     }
     issue(e, h);
+    mark_storage_writes(e, vp);
 }
 
 // The pass's rendering; load: every attachment loaded (the pass again, after the geometry emulation's dispatch)

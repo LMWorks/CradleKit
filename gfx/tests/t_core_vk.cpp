@@ -17,6 +17,7 @@
 
 #include "t.h"
 #include "core/manifest.h"
+#include "core/vk/vk_int.h"   // (storage_writes_test: the back end's images, white-box)
 #include "cradlegfx/core.h"
 #include "cradlegfx/shader.h"
 #include "cradleio/cio_window.h"
@@ -2072,6 +2073,74 @@ void pool_fail_test() {
     printf("t_core_vk: pool_fail: ok (not published, not retried until memory is freed, then made with its bytes)\n");
 }
 
+// Storage images written through the pools (white-box, the back end's own objects): the image a written storage
+// image's handle names is marked written by the GPU, an unknown handle marks every registered storage image, and the
+// eviction leaves those alone.
+int64_t handle_2(void *u, const CgShaderResource &res, uint32_t k) { return (void)u, (void)res, (void)k, 2 | (7 << 20); }
+int64_t handle_unknown(void *u, const CgShaderResource &res, uint32_t k) { return (void)u, (void)res, (void)k, -1; }
+void storage_writes_test() {
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN;
+    CgCoreHost h = {nullptr, written, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &h, &why);
+    T_CHECK(be != nullptr);
+    if (!be) return;
+    cg::Vk *v = (cg::Vk *)be->self;
+    be->pool_add(be->self, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE);
+    cg::Img *im[3];
+    for (int i = 0; i < 3; i++) {
+        CgImage d = image();
+        d.addr = A(IMG_OFF + (uint64_t)i * (64 << 10));
+        im[i] = cg::vk_img_get(v, &d, 0);
+        T_CHECK(im[i] != nullptr);
+        if (!im[i]) return;
+    }
+    if (!im[0]->storage) {
+        printf("t_core_vk: storage_writes: RGBA8 is no storage image here: skipped\n");
+        be->destroy(be->self);
+        return;
+    }
+    v->pool_img.assign(4, nullptr);
+    v->pool_img[1] = im[0], v->pool_img[2] = im[1];   // (registered; im[2] is not)
+    CgShaderResource res;
+    memset(&res, 0, sizeof res);
+    res.kind = CG_SHADER_RES_IMAGE, res.flags = CG_SHADER_RES_READ, res.count = 1, res.bank = 3;
+    CgShaderReflection rf;
+    memset(&rf, 0, sizeof rf);
+    rf.pooled = &res, rf.pooled_count = 1;
+    cg::vk_img_storage_writes(v, &rf, handle_2, nullptr);   // (read only)
+    T_EQ_U64(im[1]->gpu_written, 0);
+    res.flags |= CG_SHADER_RES_WRITTEN;
+    cg::vk_img_storage_writes(v, &rf, handle_2, nullptr);
+    T_EQ_U64(im[0]->gpu_written, 0);
+    T_EQ_U64(im[1]->gpu_written, 1);
+    T_EQ_U64(im[2]->gpu_written, 0);
+    // idle for long: the eviction takes the ones the GPU never wrote, never the written one
+    v->frame_seq += 1000;
+    const uint64_t k0 = im[0]->key, k1 = im[1]->key, k2 = im[2]->key;
+    v->pool_img.assign(4, nullptr);   // (none registered now: only gpu_written keeps im[1])
+    cg::vk_img_evict(v, UINT64_MAX / 2, 0);
+    T_EQ_U64(v->imgs.count(k0), 0);
+    T_EQ_U64(v->imgs.count(k1), 1);
+    T_EQ_U64(v->imgs.count(k2), 0);
+    // a handle the CPU cannot see: every registered storage image
+    CgImage d = image();
+    d.addr = A(IMG_OFF + (3 << 16));
+    cg::Img *a = cg::vk_img_get(v, &d, 0);
+    T_CHECK(a != nullptr);
+    if (a) {
+        v->pool_img[3] = a;
+        T_EQ_U64(a->gpu_written, 0);
+        cg::vk_img_storage_writes(v, &rf, handle_unknown, nullptr);
+        T_EQ_U64(a->gpu_written, 1);
+    }
+    v->pool_img.clear();
+    be->destroy(be->self);
+    printf("t_core_vk: storage_writes: ok\n");
+}
+
 }   // namespace
 
 int main(void) {
@@ -2121,6 +2190,7 @@ int main(void) {
     readback_order(CG_MEM_MIRROR);
     readback_order(CG_MEM_IMPORT);
     pool_fail_test();
+    storage_writes_test();
     {   // a fresh cache folder per run
         char dir[256];
         snprintf(dir, sizeof dir, "%s/t_core_vk_cache_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());

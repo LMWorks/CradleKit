@@ -191,13 +191,17 @@ NVN_API(nvnDlssNetworkBuilderGetStorageSize) { ret_x(c, 0x1000); }
 // NVNboolean nvnDlssNetworkBuilderGetOptimalSettings(const NVNdlssNetworkBuilder *b, int *w, int *h, int *min_w,
 // int *min_h, int *max_w, int *max_h, float *sharpness): the optimal input size, then the smallest and the largest
 // input the network takes (not NGX's order: Xenoblade Chronicles 2 checks min <= input <= max before it evaluates, and
-// answering one size made it skip DLSS and show black frames in nxnative). The range is the host's: a third of the
-// output (ultra performance) up to the output (DLAA); the resample takes any scale in it.
+// answering one size made it skip DLSS and show black frames in nxnative). With DLSS (gfx_upscale_sizes) its own
+// sizes for the method; else the host's range: a third of the output (ultra performance) up to the output (DLAA),
+// which the filtered copy takes at any scale.
 NVN_API(nvnDlssNetworkBuilderGetOptimalSettings) {
     const dlss_builder_t *b = dlss_b(c);
     int f = dlss_factor(b->method);
     int *o[6] = {arg_p(c, 1), arg_p(c, 2), arg_p(c, 3), arg_p(c, 4), arg_p(c, 5), arg_p(c, 6)};
     int v[6] = {ceil_div(b->w, f), ceil_div(b->h, f), ceil_div(b->w, 3), ceil_div(b->h, 3), b->w, b->h};
+    uint32_t d[6];
+    if (gfx_upscale_sizes && b->w > 0 && b->h > 0 && gfx_upscale_sizes(b->method, (uint32_t)b->w, (uint32_t)b->h, d))
+        for (int i = 0; i < 6; i++) v[i] = (int)d[i];
     for (int i = 0; i < 6; i++)
         if (o[i]) *o[i] = v[i];
     float *sharp = arg_p(c, 7);

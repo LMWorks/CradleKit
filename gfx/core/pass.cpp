@@ -689,6 +689,16 @@ struct Builder {
             transfer(h, nullptr, 0, &w, 1);
             return;
         }
+        case CG_REC_UPSCALE: {   // (outside passes, like a copy: it reads its inputs and writes the output)
+            const CgRecUpscale *u = (const CgRecUpscale *)a;
+            CgRange r[5];
+            int nr = 0;
+            for (const CgImage *im : {&u->color, &u->depth, &u->motion, &u->exposure, &u->bias})
+                if (im->addr) r[nr++] = CgRange{im->addr, im->size};
+            CgRange w = {u->out.addr, u->out.size};
+            transfer(h, r, nr, &w, 1);
+            return;
+        }
         case CG_REC_DISPATCH:
             st.gpu_unknown = 1;   // its writes are not tracked: no CPU bytes are trusted from now on
             // Compute between draws: not hoisted yet (its bindings would have to travel with it); it ends the pass.

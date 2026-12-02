@@ -33,6 +33,9 @@ static int kept_users;
 
 static VkResult instance_get(Vk *v, const VkInstanceCreateInfo &ici) {
     std::string key = std::to_string(ici.flags);
+    // (and the entry point it was made through: an instance made without Streamline is not one Streamline saw, so a
+    // core that takes DLSS after it gets its own, vk_dlss.cpp)
+    key += ' ', key += std::to_string((uintptr_t)gipa);
     for (uint32_t i = 0; i < ici.enabledExtensionCount; i++) key += ' ', key += ici.ppEnabledExtensionNames[i];
     plat_mutex_lock(&kept_lock);
     VkResult r = VK_SUCCESS;
@@ -90,6 +93,8 @@ static int load_loader(Vk *v) {
     if (!v->lib) return 0;
     gipa = (PFN_vkGetInstanceProcAddr)plat_lib_sym(v->lib, "vkGetInstanceProcAddr");
     if (!gipa) return 0;
+    // DLSS wanted: Streamline's entry point instead, so that it sees the instance, the device and the swapchain
+    if (PFN_vkGetInstanceProcAddr sl = vk_dlss_preinit(v, gipa)) gipa = sl;
 #define G(n) n = (PFN_##n)gipa(nullptr, #n);
     CG_VK_GLOBAL(G)
 #undef G
@@ -285,6 +290,8 @@ int vk_dev_init(Vk *v, const char **why) {
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(pds[i], &p);
         if (p.apiVersion < VK_API_VERSION_1_3 || !has_ext(ex, "VK_KHR_push_descriptor")) continue;
+        static const char *only = getenv("CG_VK_DEVICE_NAME");   // (tests: the device whose name holds this)
+        if (only && *only && !strstr(p.deviceName, only)) continue;
         int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
         if (score > best_score) best = (int)i, best_score = score;
     }
@@ -555,6 +562,7 @@ int vk_dev_init(Vk *v, const char **why) {
 #define D(n) n = (PFN_##n)vkGetDeviceProcAddr(v->dev, #n);
     CG_VK_DEVICE(D)
 #undef D
+    vk_dlss_device(v);   // (CG_REC_UPSCALE: DLSS where Streamline runs it on this device)
     if (v->has_host_import)
         v->host_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(v->dev, "vkGetMemoryHostPointerPropertiesEXT");
     if (v->has_placed) {

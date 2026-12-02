@@ -20,6 +20,7 @@ typedef struct GfxUpscaleFrame {
     float mv_scale[2], pre_exposure;
     int reset;                    // no usable history
     int method, preset;           // the network's (NVN's numbers)
+    uint32_t flags;               // the network builder's (taken to be NGX's DLSS feature flags: CgRecUpscale)
     uint64_t network;             // the network's serial: a history per network
 } GfxUpscaleFrame;
 
@@ -40,5 +41,8 @@ int gfx_upscale_record(CgRecWriter *w, const GfxUpscaleFrame *f);
 void gfx_upscale_add(const GfxUpscaler *u);
 // The upscaler a frame of a whole input and output would take now (for the log)
 const char *gfx_upscaler_name(void);
+// The input sizes the upscaler the back end runs takes for an output of w x h at NVN's method: optimal, smallest,
+// largest (cg_core_upscale_sizes); NULL, or 0 returned: none (the host's range stands)
+extern int (*gfx_upscale_sizes)(int method, uint32_t w, uint32_t h, uint32_t out[6]);
 // The filtered copy, for tests: the input rectangle onto the output one, linear filtering
 int gfx_upscale_bilinear(void *self, CgRecWriter *w, const GfxUpscaleFrame *f);

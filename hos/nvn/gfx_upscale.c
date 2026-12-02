@@ -7,6 +7,7 @@
 
 #include "gfx_upscale.h"
 
+int (*gfx_upscale_sizes)(int method, uint32_t w, uint32_t h, uint32_t out[6]);
 static GfxUpscaler ups[4];
 static int nups;
 
@@ -30,6 +31,7 @@ void gfx_upscale_frame(const p_dlss *d, void (*image_of)(const tex_t *t, CgImage
     f->out = (CgRegion){ox, oy, 0, (int32_t)out->width - ox, (int32_t)out->height - oy, 1};
     memcpy(f->jitter, d->jitter, sizeof f->jitter), memcpy(f->mv_scale, d->mv, sizeof f->mv_scale);
     f->pre_exposure = d->pre_exposure, f->reset = d->reset != 0, f->method = d->method, f->preset = d->preset;
+    f->flags = d->flags;
     f->network = d->net;
 }
 

@@ -119,6 +119,7 @@ typedef enum CgRecOp {
     CG_REC_CLEAR_IMAGE,    // CgRecClearImage
     CG_REC_DRAW_MESH,      // CgRecDrawMesh: NVN 2's DrawMeshTasks* (the task and mesh stages of the bound program)
     CG_REC_COUNTER,        // CgRecCounter: the samples-passed counter (cg_core_counter_results)
+    CG_REC_UPSCALE,        // CgRecUpscale: NVN 2's DLSS evaluation (CgCoreConfig.upscaler)
     CG_REC_OP_COUNT
 } CgRecOp;
 
@@ -219,6 +220,21 @@ typedef struct CgRecDrawMesh {
 enum { CG_COUNTER_RESET, CG_COUNTER_REPORT };
 typedef struct CgRecCounter { int32_t op, pad_; } CgRecCounter;
 #define CG_COUNTER_UNKNOWN UINT64_MAX   // a report whose count the core does not know (draws it did not count)
+// A temporal upscale (NVN 2's nvnCommandBufferEvaluateDlss) of the input colour's rectangle in onto the output's dst,
+// with the depth and motion vectors at the input's size from their bases, the jitter (input pixels), the motion
+// vector scale (to input pixels), the pre-exposure, a history reset, and NVN's network flags (taken to be NGX's DLSS
+// feature flags: 1 HDR, 2 motion vectors at the input's size, 4 jittered motion vectors, 8 inverted depth, 0x40 auto
+// exposure). An image of addr 0 is not given (color and out are needed). network: its history (one a network). Run
+// with DLSS where the core has it (cg_core_upscaler), else as a filtered copy of in onto dst (CG_REC_COPY_I2I flag 1).
+typedef struct CgRecUpscale {
+    CgImage color, depth, motion, exposure, bias, out;
+    CgRegion in, dst;
+    int32_t depth_base[2], motion_base[2], bias_base[2];
+    float jitter[2], mv_scale[2], pre_exposure;
+    uint32_t flags;
+    int32_t reset, pad_;
+    uint64_t network;
+} CgRecUpscale;
 
 // The writer: records into a caller's buffer. cg_rec_put returns the payload (zeroed), NULL when the buffer is full
 // (the writer then keeps failing and cg_rec_bytes says how much it needed).
@@ -326,7 +342,16 @@ typedef struct CgCoreConfig {
     // <dump_dir>/f<frame>-b<batch>-p<pass>-c<slot>.rgba (u32 width, u32 height, RGBA8 rows: 8-bit formats only)
     uint64_t dump_frame;
     const char *dump_dir;
+    // CG_REC_UPSCALE's upscaler: CG_UPSCALER_AUTO NVIDIA DLSS through Streamline where sl.interposer.dll (NVIDIA-signed),
+    // sl.dlss.dll and nvngx_dlss.dll are found and the GPU runs DLSS (Windows), else the filtered copy; OFF the filtered
+    // copy always; DLSS the same as AUTO, with a log line saying why when DLSS cannot be had. Streamline is started
+    // with the first core of the process that wants it, before its Vulkan instance (it must see the instance, the
+    // device and the swapchain): the cores after it in the process are made through it too. upscaler_dir: the folder
+    // of the DLLs (NULL: upscalers/streamline next to the executable when it has them, else the executable's folder)
+    int upscaler;
+    const char *upscaler_dir;
 } CgCoreConfig;
+enum { CG_UPSCALER_AUTO = 0, CG_UPSCALER_OFF, CG_UPSCALER_DLSS };
 
 typedef struct CgCore CgCore;
 
@@ -390,6 +415,11 @@ void cg_core_finish(CgCore *c);   // all submitted work done
 // (no device, or a batch whose results were dropped: the core keeps the last 256 batches'). Ask in fence order: asking
 // for a batch drops the results of the batches before it (the same batch may be asked again). Any thread.
 uint32_t cg_core_counter_results(CgCore *c, uint64_t fence, uint64_t *out, uint32_t max);
+// The upscaler CG_REC_UPSCALE runs with ("DLSS"); NULL: none (the records are filtered copies)
+const char *cg_core_upscaler(CgCore *c);
+// That upscaler's input sizes for an output of out_w x out_h at NVN's DLSS method (0: half the output, 1: a third,
+// 2: the same): the optimal width and height, the smallest, the largest. 0: no upscaler (sizes untouched)
+int cg_core_upscale_sizes(CgCore *c, int method, uint32_t out_w, uint32_t out_h, uint32_t sizes[6]);
 
 // Presents crop {x, y, w, h} of an image (a window texture) and ends the frame (the periodic log line counts frames)
 void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]);

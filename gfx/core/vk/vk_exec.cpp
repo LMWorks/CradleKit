@@ -1974,6 +1974,23 @@ void transfer(Enc &e, const CgRecHdr *h) {
         vk_img_gpu_wrote(e.v, im);
         break;
     }
+    case CG_REC_UPSCALE: {
+        const CgRecUpscale *u = (const CgRecUpscale *)a;
+        if (vk_dlss_evaluate(v, e.cb, u)) {   // (DLSS's own pipelines and descriptors: everything is bound again)
+            e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
+            e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;
+            e.s.prim = -1;
+            memset(e.pushed_gen, 0, sizeof e.pushed_gen);
+            break;
+        }
+        struct { CgRecHdr h; CgRecCopyImage c; } f;   // without DLSS: the input's rectangle filtered onto the output's
+        memset(&f, 0, sizeof f);
+        f.h.op = CG_REC_COPY_I2I, f.h.size = (uint32_t)sizeof f;
+        f.c.src = u->color, f.c.dst = u->out, f.c.sv.target = f.c.dv.target = 0xff;
+        f.c.sr = u->in, f.c.dr = u->dst, f.c.flags = 1;
+        transfer(e, &f.h);
+        break;
+    }
     case CG_REC_BARRIER: break;   // every transfer is followed by a full barrier already
     default: e.unsupported++; break;   // image-to-buffer copies: not yet
     }
@@ -2184,7 +2201,7 @@ void vk_execute(Vk *v, Batch &b) {
             if (dispatch(e, h)) e.part_draws++;   // (one skipped records nothing: no part of the split's count)
             break;
         case CG_REC_UPDATE: case CG_REC_COPY_BUF: case CG_REC_FILL_BUF: case CG_REC_COPY_B2I: case CG_REC_COPY_I2B:
-        case CG_REC_COPY_I2I: case CG_REC_CLEAR_IMAGE: case CG_REC_BARRIER:
+        case CG_REC_COPY_I2I: case CG_REC_CLEAR_IMAGE: case CG_REC_BARRIER: case CG_REC_UPSCALE:
             if (e.in_pass) e.unsupported++;   // the builder never leaves one inside a pass
             else transfer(e, h);
             break;

@@ -130,6 +130,7 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
     if (ff & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     // (a stage may read or write it as a storage image through the pools: NVN 2's images)
     if ((ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && d->samples <= 1 && !astc_bw) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    im->usage = usage;
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     if ((d->target == 8 || d->target == 9) && layers % 6 == 0) ci.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;

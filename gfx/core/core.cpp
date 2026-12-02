@@ -542,6 +542,10 @@ void cg_core_finish(CgCore *c) { cg_core_fence_wait(c, c->fence, UINT64_MAX); }
 uint32_t cg_core_counter_results(CgCore *c, uint64_t fence, uint64_t *out, uint32_t max) {
     return c->be && c->be->counter_results ? c->be->counter_results(c->be->self, fence, out, max) : 0;
 }
+const char *cg_core_upscaler(CgCore *c) { return c->be && c->be->upscaler ? c->be->upscaler(c->be->self) : nullptr; }
+int cg_core_upscale_sizes(CgCore *c, int method, uint32_t out_w, uint32_t out_h, uint32_t sizes[6]) {
+    return c->be && c->be->upscale_sizes ? c->be->upscale_sizes(c->be->self, method, out_w, out_h, sizes) : 0;
+}
 
 static void add_stats(CgCoreFrameStats *t, const CgCoreFrameStats &f) {
     uint64_t *a = (uint64_t *)t;

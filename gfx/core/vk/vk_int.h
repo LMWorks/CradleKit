@@ -126,6 +126,7 @@ struct Img {
     uint8_t astc_bw = 0, astc_bh = 0, astc_srgb = 0;   // ASTC transcoded (the device has no ASTC): the block size
     uint8_t astc_bc = 0;                               // ... kept as BC3 (3) or BC7 (7); 0: as RGBA8
     uint8_t storage = 0;                               // usable as a storage image (its format, single-sampled)
+    VkImageUsageFlags usage = 0;                       // what it was made for
     std::unordered_map<uint64_t, VkImageView> views;
 };
 
@@ -339,6 +340,7 @@ struct Vk {
     void *exec_state = nullptr;   // the bound state carried over batches (vk_exec.cpp)
     void *queries = nullptr;      // the samples-passed counter (vk_query.cpp); NULL until the first counter record
     int has_precise_occlusion = 0;
+    int dlss = 0;                 // CG_REC_UPSCALE runs DLSS (vk_dlss.cpp)
     Img *dummy = nullptr;         // 1x1 for unbound texture slots
     // The descriptor pools (vk_pool.cpp; gfx/core/README.md "Descriptor pools"): set CG_SHADER_POOL_SET of every
     // pipeline layout, one runtime array a binding (cradlegfx/shader.h CG_SHADER_POOL_*), update after bind, every
@@ -531,6 +533,13 @@ void vk_query_draw(Vk *v, VkCommandBuffer cb, int end);                  // righ
 void vk_query_batch_end(Vk *v, uint64_t fence);                          // after the batch's submit
 uint32_t vk_query_results(Vk *v, uint64_t fence, uint64_t *out, uint32_t max);   // cg_core_counter_results
 void vk_query_free(Vk *v);                                               // (the device idle)
+
+// vk_dlss.cpp: NVIDIA DLSS through Streamline (Windows) for CG_REC_UPSCALE
+PFN_vkGetInstanceProcAddr vk_dlss_preinit(Vk *v, PFN_vkGetInstanceProcAddr loader);   // Streamline's entry point, NULL: the loader's
+void vk_dlss_device(Vk *v);                          // after the device: v->dlss when DLSS runs on it
+int vk_dlss_evaluate(Vk *v, VkCommandBuffer cb, const CgRecUpscale *u);   // outside passes; 1 recorded, 0 not (copy)
+int vk_dlss_sizes(Vk *v, int method, uint32_t w, uint32_t h, uint32_t out[6]);   // cg_core_upscale_sizes
+const char *vk_dlss_name(Vk *v);                     // cg_core_upscaler
 
 // vk_prog.cpp
 int vk_program_build(void *self, Program *p);

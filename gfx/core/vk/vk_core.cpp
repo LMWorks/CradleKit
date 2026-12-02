@@ -85,6 +85,10 @@ static void be_mem_info(void *self, CgCoreMemInfo *o) {
 static uint32_t be_counter_results(void *self, uint64_t fence, uint64_t *out, uint32_t max) {
     return vk_query_results(V(self), fence, out, max);
 }
+static const char *be_upscaler(void *self) { return vk_dlss_name(V(self)); }
+static int be_upscale_sizes(void *self, int method, uint32_t w, uint32_t h, uint32_t out[6]) {
+    return vk_dlss_sizes(V(self), method, w, h, out);
+}
 static const char *be_name(void *self) { return V(self)->name; }
 static const char *be_device_id(void *self) { return V(self)->device_id; }
 static void be_object_stats(void *self, uint64_t *cached, uint64_t *compiled) {
@@ -139,6 +143,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->mem_info = be_mem_info;
     b->pool_map = be_pool_map;
     b->counter_results = be_counter_results;
+    b->upscaler = be_upscaler, b->upscale_sizes = be_upscale_sizes;
     v->owner = b;
     return b;
 }

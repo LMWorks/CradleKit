@@ -314,6 +314,9 @@ struct Backend {
     void (*pool_map)(void *self, const VirtMap *m, uint64_t vaddr, uint64_t size);
     // cg_core_counter_results (any thread); NULL: no samples-passed queries
     uint32_t (*counter_results)(void *self, uint64_t fence, uint64_t *out, uint32_t max);
+    // cg_core_upscaler, cg_core_upscale_sizes; NULL: no upscaler
+    const char *(*upscaler)(void *self);
+    int (*upscale_sizes)(void *self, int method, uint32_t out_w, uint32_t out_h, uint32_t sizes[6]);
 };
 Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why);   // vk/vk_core.cpp
 

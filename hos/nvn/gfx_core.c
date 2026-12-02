@@ -67,6 +67,27 @@ static int setting_off(const char *key) {
     return v && !strcmp(v, "0");
 }
 
+// NVN 2's DLSS on the core's upscaler (CG_REC_UPSCALE), for evaluations with depth and motion vectors
+static int core_upscale(void *self, CgRecWriter *rw, const GfxUpscaleFrame *f) {
+    (void)self;
+    if (!f->has[DLSS_DEPTH] || !f->has[DLSS_MOTION]) return 0;
+    CgRecUpscale *u = cg_rec_put(rw, CG_REC_UPSCALE, sizeof *u);
+    if (!u) return 1;   // (the writer is full: the batch is recorded again in a larger one)
+    u->color = f->img[DLSS_COLOR], u->depth = f->img[DLSS_DEPTH], u->motion = f->img[DLSS_MOTION], u->out = f->img[DLSS_OUTPUT];
+    if (f->has[DLSS_EXPOSURE]) u->exposure = f->img[DLSS_EXPOSURE];
+    if (f->has[DLSS_BIAS]) u->bias = f->img[DLSS_BIAS];
+    u->in = f->in, u->dst = f->out;
+    memcpy(u->depth_base, f->base[DLSS_DEPTH], 8), memcpy(u->motion_base, f->base[DLSS_MOTION], 8);
+    memcpy(u->bias_base, f->base[DLSS_BIAS], 8);
+    memcpy(u->jitter, f->jitter, 8), memcpy(u->mv_scale, f->mv_scale, 8);
+    u->pre_exposure = f->pre_exposure, u->flags = f->flags, u->reset = f->reset, u->network = f->network;
+    return 1;
+}
+static int core_upscale_sizes(int method, uint32_t w, uint32_t h, uint32_t out[6]) {
+    CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
+    return c && cg_core_upscale_sizes(c, method, w, h, out);
+}
+
 static CgCore *core_get(void) {
     CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
     if (c) return c;
@@ -113,11 +134,23 @@ static CgCore *core_get(void) {
         const char *df = cfg_get("CORE_DUMP_FRAME");
         cc.dump_frame = df ? strtoull(df, NULL, 0) : 0;
         cc.dump_dir = cfg_get("CORE_DUMP_DIR");
+        // NVN 2's DLSS: CORE_DLSS=auto (the default: NVIDIA DLSS through Streamline where its DLLs are found and the GPU
+        // runs it, Windows), off (the filtered copy) or on (auto, saying why DLSS is not had); CORE_DLSS_DIR=<folder>
+        // of the DLLs (default: upscalers/streamline next to the executable, then the executable's folder)
+        const char *dlss = cfg_get("CORE_DLSS");
+        cc.upscaler = dlss && (!strcmp(dlss, "off") || !strcmp(dlss, "0")) ? CG_UPSCALER_OFF
+                      : dlss && (!strcmp(dlss, "on") || !strcmp(dlss, "1")) ? CG_UPSCALER_DLSS : CG_UPSCALER_AUTO;
+        cc.upscaler_dir = cfg_get("CORE_DLSS_DIR");
         CgCoreHost h = {NULL, host_written, host_log};
         const char *why = "";
         CgCore *made = cg_core_create(&cc, &h, &why);
         if (!made) rt_fatal("gfx: the graphics core could not start: %s", why);
         __atomic_store_n(&core, made, __ATOMIC_RELEASE);
+        if (cg_core_upscaler(made)) {   // the core's DLSS stands in for NVN 2's DLSS (gfx_upscale.h)
+            static const GfxUpscaler up = {"NVIDIA DLSS", NULL, core_upscale};
+            gfx_upscale_add(&up);
+            gfx_upscale_sizes = core_upscale_sizes;
+        }
     }
     plat_mutex_unlock(&core_lock);
     return core;

@@ -192,7 +192,7 @@ int settings_window(void) {
     CioUiSettings s;
     memset(&s, 0, sizeof s);
     char sub[160];
-    snprintf(sub, sizeof sub, "Version %s  ·  %s", rt_game_display, rt_port_version);
+    snprintf(sub, sizeof sub, "Game %s, port %s", rt_game_display, rt_port_version);
     s.title = hos_title(), s.subtitle = sub;
     s.icon_rgba = hos_icon(&s.icon_w, &s.icon_h);
     s.rows = rows, s.row_count = n;

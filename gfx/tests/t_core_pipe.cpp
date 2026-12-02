@@ -160,6 +160,38 @@ void clear(const char *dir) {
     plat_file_list(dir, "", clear_one, nullptr);
 }
 
+// The drawing thread's front cache: a ready key found again without a build, another key asked of the set, and a
+// dropped program's pipeline never handed out again
+void front(const char *dir) {
+    PipeBackend be = {nullptr, fake_build, fake_destroy, fake_save};
+    builds = 0;
+    Pipelines *ps = pipelines_new(be, dir, "test-front", quiet);
+    PipeFront *f = pipe_front_new();
+    PipeDesc a = base();
+    a.program = 21;
+    T_CHECK(pipelines_get_front(ps, f, a, 1) == (void *)(uintptr_t)0x1015);
+    T_CHECK(builds == 1);
+    uint64_t hits = pipelines_stats(ps).hits;
+    T_CHECK(pipelines_get_front(ps, f, a, 1) == (void *)(uintptr_t)0x1015);
+    T_CHECK(builds == 1 && pipelines_stats(ps).hits == hits + 1);   // (found in front: counted as a hit)
+    PipeDesc b = a;
+    b.stride[0] = 32;
+    T_CHECK(pipelines_get_front(ps, f, b, 1) == (void *)(uintptr_t)0x1015);
+    T_CHECK(builds == 2);                                            // another key: built, not taken from front
+    pipelines_drop_program(ps, 21);
+    T_CHECK(pipelines_get_front(ps, f, a, 1) == (void *)(uintptr_t)0x1015);
+    T_CHECK(builds == 3);                                            // dropped: built again, the old one not reused
+    PipeDesc c = a;
+    c.program = 22;
+    for (int i = 0; i < 2000; i++) {                                 // many keys through the same slots
+        c.stride[1] = (uint32_t)i;
+        T_CHECK(pipelines_get_front(ps, f, c, 1) == (void *)(uintptr_t)0x1016);
+    }
+    T_CHECK(pipelines_get_front(ps, f, a, 1) == (void *)(uintptr_t)0x1015);
+    pipe_front_free(f);
+    pipelines_free(ps);
+}
+
 }   // namespace
 
 int main(void) {
@@ -169,6 +201,7 @@ int main(void) {
     clear(dir);
     cache_and_faults(dir);
     standins(dir);
+    front(dir);
     clear(dir);
     rmdir(dir);
     return T_DONE();

@@ -775,14 +775,14 @@ void record(Enc &e, const Program *p, int prim, int store_restart, const DrawKey
 // The pipeline for a key (its time counted); NULL: being built or failed
 VkPipeline pipe_get(Enc &e, const PipeDesc &d) {
     uint64_t t0 = plat_now_ns();
-    VkPipeline pl = vk_pipe_for(e.v, d, must_draw(e));
+    VkPipeline pl = (VkPipeline)pipelines_get_front(e.v->pipes, e.v->pipe_front, d, must_draw(e));
     e.b->pipeline_wait_ns += plat_now_ns() - t0;
     return pl;
 }
 // The stand-in for a key; NULL: being built or failed
 VkPipeline standin_get(Enc &e, const PipeDesc &d) {
     uint64_t t0 = plat_now_ns();
-    VkPipeline pl = (VkPipeline)pipelines_get(e.v->standin_pipes, d, e.b->sync || e.v->cfg->standin_only);
+    VkPipeline pl = (VkPipeline)pipelines_get_front(e.v->standin_pipes, e.v->standin_front, d, e.b->sync || e.v->cfg->standin_only);
     e.b->pipeline_wait_ns += plat_now_ns() - t0;
     return pl;
 }
@@ -2379,6 +2379,7 @@ int vk_pipe_init(Vk *v) {
     pipe_log_v = v;
     PipeBackend be = {v, pipe_build, pipe_destroy, pipe_cache_save};
     v->pipes = pipelines_new(be, v->cfg->cache_dir, v->device_id, pipe_log);
+    v->pipe_front = pipe_front_new(), v->standin_front = pipe_front_new();
     if (v->standins) {   // (their own thread and fault table; the driver's cache object is shared, saved by the above)
         std::string id = std::string(v->device_id) + "-standins";
         v->standin_pipes = pipelines_new(be, v->cfg->cache_dir, id.c_str(), pipe_log, 1);
@@ -2400,6 +2401,8 @@ void vk_pipe_free(Vk *v) {
     v->pipes = nullptr;
     if (v->standin_pipes) pipelines_free(v->standin_pipes);
     v->standin_pipes = nullptr;
+    pipe_front_free(v->pipe_front), pipe_front_free(v->standin_front);
+    v->pipe_front = v->standin_front = nullptr;
     if (v->pcache) vkDestroyPipelineCache(v->dev, v->pcache, nullptr);
     v->pcache = VK_NULL_HANDLE;
 }

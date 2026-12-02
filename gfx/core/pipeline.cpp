@@ -7,6 +7,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <string>
 #include <unordered_map>
@@ -94,6 +95,7 @@ struct Pipelines {
     uint64_t saved_built = 0, saved_ns = 0;   // the blob was last written with this many built, at this time
     int no_blob = 0;
     Pipelines *standins = nullptr;            // (its counters in this one's log line)
+    uint32_t gen = 1;                         // moves when pipelines are destroyed (PipeFront entries go)
 };
 
 static void plog(Pipelines *ps, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -298,7 +300,7 @@ void *pipelines_get(Pipelines *ps, const PipeDesc &d, int sync) {
     }
     Entry *x = e;
     int state = x->state;
-    if (state == P_READY) ps->st.hits++;
+    if (state == P_READY) __atomic_add_fetch(&ps->st.hits, 1, __ATOMIC_RELAXED);   // (PipeFront adds without the lock)
     if (state == P_QUEUED && sync) x->state = 0, mine = 1;   // taken: the worker skips it
     plat_mutex_unlock(&ps->m);
     if (state == P_READY) return x->pipe;
@@ -313,11 +315,64 @@ void *pipelines_get(Pipelines *ps, const PipeDesc &d, int sync) {
     return nullptr;
 }
 
+struct PipeFront {
+    enum { N = 512 };   // direct-mapped (a frame of Orbitals' cutscene uses a few hundred keys)
+    struct Slot {
+        uint64_t h;
+        uint32_t gen;
+        void *pipe;   // nullptr: empty
+        PipeDesc d;
+    } s[N];
+};
+
+PipeFront *pipe_front_new(void) { return new PipeFront(); }
+void pipe_front_free(PipeFront *f) { delete f; }
+
+// Four independent multiply-xorshift lanes over the key's words: no long dependency chain
+static uint64_t front_hash(const PipeDesc &d) {
+    static_assert(sizeof(PipeDesc) % 4 == 0, "PipeDesc is made of 32-bit fields");
+    const uint8_t *p = (const uint8_t *)&d;
+    const size_t n = sizeof d;
+    uint64_t a = 0x9e3779b97f4a7c15ull, b = 0xc2b2ae3d27d4eb4full, c = 0x165667b19e3779f9ull, e = 0x27d4eb2f165667c5ull;
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        uint64_t w[4];
+        memcpy(w, p + i, 32);
+        a = (a ^ w[0]) * 0xff51afd7ed558ccdull, a ^= a >> 29;
+        b = (b ^ w[1]) * 0xff51afd7ed558ccdull, b ^= b >> 29;
+        c = (c ^ w[2]) * 0xff51afd7ed558ccdull, c ^= c >> 29;
+        e = (e ^ w[3]) * 0xff51afd7ed558ccdull, e ^= e >> 29;
+    }
+    for (; i + 4 <= n; i += 4) {
+        uint32_t w;
+        memcpy(&w, p + i, 4);
+        a = (a ^ w) * 0xc4ceb9fe1a85ec53ull, a ^= a >> 31;
+    }
+    uint64_t h = a ^ (b * 0x9e3779b97f4a7c15ull) ^ (c * 0xc2b2ae3d27d4eb4full) ^ (e * 0x165667b19e3779f9ull);
+    h ^= h >> 33, h *= 0xff51afd7ed558ccdull, h ^= h >> 33;
+    return h;
+}
+
+void *pipelines_get_front(Pipelines *ps, PipeFront *f, const PipeDesc &d, int sync) {
+    if (!f) return pipelines_get(ps, d, sync);
+    uint64_t h = front_hash(d);
+    uint32_t gen = __atomic_load_n(&ps->gen, __ATOMIC_ACQUIRE);
+    PipeFront::Slot &s = f->s[h % PipeFront::N];
+    if (s.pipe && s.h == h && s.gen == gen && !memcmp(&s.d, &d, sizeof d)) {
+        __atomic_add_fetch(&ps->st.hits, 1, __ATOMIC_RELAXED);
+        return s.pipe;
+    }
+    void *pipe = pipelines_get(ps, d, sync);
+    if (pipe) s.h = h, s.gen = gen, s.pipe = pipe, s.d = d;
+    return pipe;
+}
+
 void pipelines_drop_program(Pipelines *ps, uint32_t program) {
     plat_mutex_lock(&ps->m);
     for (auto it = ps->map.begin(); it != ps->map.end();) {
         Entry *e = it->second;
         if (e->d.program == program && e->state != P_QUEUED && e->state != 0) {
+            __atomic_add_fetch(&ps->gen, 1, __ATOMIC_RELEASE);
             if (e->pipe) ps->be.destroy(ps->be.self, e->pipe);
             delete e;
             it = ps->map.erase(it);

@@ -88,6 +88,14 @@ void pipelines_standin_draws(Pipelines *ps, uint64_t n);   // draws a stand-in d
 // The pipeline for d (normalised), or NULL: then it is being built (or failed, or in the fault table) and the draw is
 // skipped. sync: built here and now when it is missing.
 void *pipelines_get(Pipelines *ps, const PipeDesc &d, int sync);
+// One thread's cache in front of pipelines_get for the drawing path: a key it found ready before is found again by a
+// word-wise hash and a compare of the whole key, without pipe_hash's byte-wise FNV (about 1 us for this ~900-byte key,
+// 10% of the render thread at 13k draws a frame) or the set's lock. Entries go when the set's generation moves
+// (pipelines_drop_program). Only ready pipelines are kept, so a miss is pipelines_get's answer.
+struct PipeFront;
+PipeFront *pipe_front_new(void);
+void pipe_front_free(PipeFront *f);
+void *pipelines_get_front(Pipelines *ps, PipeFront *f, const PipeDesc &d, int sync);
 // A program's pipelines go (it is released)
 void pipelines_drop_program(Pipelines *ps, uint32_t program);
 // The cache bytes a previous run saved (NULL, 0: none); the back end makes its cache from them before the first build

@@ -102,7 +102,7 @@ Tests (checks passing on darwin, linux on the Linux VM 192.168.51.189, win32 on 
 | `t_io_input_map` | tables, bind lines, remapping, sticks, mouse, rumble values, gates, hot-swap choice | 60 |
 | `t_io_script` | parser (players, timed, waits), scheduler, clocks shifted by waits, summary | 27 |
 | `t_io_motion` | fusion at rest, a known turn, gravity pull, restart, staleness, SDL axes, HD rumble bytes | 15 |
-| `t_io_input` | the system with virtual pads: layouts, dead zone, keyboard, chord, block release, players, hot swap, rumble paths (a haptic stream, `rumble_haptics` off, its fallback), two-player script, recording, remote keyboard, motion thread | 50 |
+| `t_io_input` | the system with virtual pads: layouts, dead zone, keyboard, chord, block release, players, hot swap, rumble paths (a haptic stream, `rumble_haptics` off, its fallback), two-player script (a scripted player 2 leaving when its lines end, none past `max_players`), recording, remote keyboard, motion thread | 55 |
 | `t_io_haptics` | the HD rumble synthesizer: silence, band frequencies (Goertzel), clamps, continuity at value changes, stale fade, stereo separation, gain, s16 into channels 3/4 of four, the hand-over under a concurrent writer | 27 |
 | `t_io_effects` | delay, reverb, compressor, 3D reverb against reference outputs of both runtimes' code | 7 |
 | `t_io_audren` | a hand-built RequestUpdate (voice, submix, buffer-mix effect, sink): output status, mixed values, volume, stop | 18 |
@@ -196,7 +196,8 @@ script with timed lines the untimed ones end where the world clock starts. `[tim
 [timeout_ms]` holds the lines after it until the condition holds or times out (60 s), then shifts their clocks so they
 read `time` there. The clocks are the runtime's (`CioInputConfig.clock_ticks`, `clock_world_us`); `cio_input_file_opened`
 feeds `wait file`. The recording writes the same format. A live file's first line lists what is held now
-(`A,B LSTICK:x:y`), read every sixth poll.
+(`A,B LSTICK:x:y`), read every sixth poll. A player with `p<N>` lines (N >= 2, within `max_players`) is connected from the script's start
+until its last line has ended, then disconnected unless a device plays it.
 
 ## SDL3 and the Win32 window
 

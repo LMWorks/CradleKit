@@ -96,7 +96,6 @@ uint64_t g_mouse_direct_frame = ~0ull;
 PlatMutex g_script_lock = PLAT_MUTEX_INIT;
 CioScriptEv *g_ev;
 int g_nev, g_cap_ev, g_script_state, g_script_mixed, g_script_done, g_wait_armed = -1;
-uint32_t g_script_players;   // bit p: the script has events for player p + 1
 PlatMutex g_wait_file_lock = PLAT_MUTEX_INIT;
 char g_wait_file_buf[64];
 volatile int32_t g_wait_file_active;
@@ -478,12 +477,10 @@ void script_add(const CioScriptEv &e) {
         g_ev = n, g_cap_ev = cap;
     }
     g_ev[g_nev++] = e;
-    if (!e.wait && e.player >= 0 && e.player < CIO_MAX_PLAYERS) g_script_players |= 1u << e.player;
 }
 
 void script_load(void) {
     g_script_state = 1;
-    g_script_players = 0;
     if (!g_script_path[0]) return;
     FILE *f = fopen(g_script_path, "r");
     if (!f) {
@@ -523,13 +520,33 @@ int wait_met(const CioScriptEv *e, int i, int64_t w) {
     return e->wait == CIO_SCRIPT_WAIT_WORLD ? w >= 0 : e->wait == CIO_SCRIPT_WAIT_FILE && g_wait_file_hit;
 }
 
+// The players 2.. a script line still drives (bit p for player p + 1): a scripted player is connected from the
+// script's start until its last line has ended, the way cio_script_due ends a line (an untimed line also ends where
+// the world clock starts in a script with timed lines). Lines behind a wait that has not passed have not ended.
+uint32_t script_players(uint64_t tick, int64_t w) {
+    uint32_t m = 0;
+    for (int i = 0; i < g_nev; i++) {
+        const CioScriptEv *e = &g_ev[i];
+        if (e->wait || e->player <= 0 || e->player >= CIO_MAX_PLAYERS || (m >> e->player & 1)) continue;
+        uint64_t t = tick;
+        int64_t sw = w;
+        int ended = 0;
+        if (cio_script_clock(g_ev, i, &t, &sw)) {
+            if (e->timed) ended = sw >= 0 && (uint64_t)sw >= e->at + e->hold && e->logged;
+            else ended = (g_script_mixed && sw >= 0) || t >= e->at + e->hold;
+        }
+        if (!ended) m |= 1u << e->player;
+    }
+    return m;
+}
+
 void script_apply(int player, uint64_t *b, int32_t sl[2], int32_t sr[2], int *connected) {
     cio::Lock l(&g_script_lock);
     if (!g_script_state) script_load();
-    if (connected && player >= 0 && player < CIO_MAX_PLAYERS && (g_script_players >> player & 1)) *connected = 1;
     if (!g_nev) return;
     uint64_t fr = frames(), tick = ticks();
     int64_t w = world_us();
+    if (connected && player > 0 && player < CIO_MAX_PLAYERS && (script_players(tick, w) >> player & 1)) *connected = 1;
     for (int i = 0; i < g_nev; i++) {
         CioScriptEv *e = &g_ev[i];
         uint64_t t = tick;
@@ -787,7 +804,8 @@ extern "C" void cio_input_poll(int player, int flags, CioPoll *out) {
     int guide = 0, connected = player == 0, guide_toggle = 0, fullscreen = 0;
     plat_mutex_lock(&g_lock);
     start_locked();
-    if (player < g_max_players) {
+    int in_range = player < g_max_players;   // a player past max_players has no device and no script lines
+    if (in_range) {
         if (g_state == 1 && !g_opt.disabled) {
             pump();
             if (pad_read(player, &pb, pl_, pr, &guide)) connected = 1;
@@ -868,7 +886,7 @@ extern "C" void cio_input_poll(int player, int flags, CioPoll *out) {
         plat_mutex_unlock(&g_lock);
     } else {
         plat_mutex_unlock(&g_lock);
-        script_apply(player, &b, sl, sr, &connected);
+        if (in_range) script_apply(player, &b, sl, sr, &connected);
     }
     stick_bits(&b, sl[0], sl[1], CIO_B_SL_LEFT);
     stick_bits(&b, sr[0], sr[1], CIO_B_SR_LEFT);
@@ -899,7 +917,7 @@ extern "C" uint32_t cio_input_player_mask(void) {
     {
         cio::Lock sl(&g_script_lock);
         if (!g_script_state) script_load();
-        m |= g_script_players & ((1u << max_p) - 1);
+        if (g_nev) m |= script_players(ticks(), world_us()) & ((1u << max_p) - 1);
     }
     return m;
 }

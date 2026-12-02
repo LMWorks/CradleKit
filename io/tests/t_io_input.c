@@ -215,6 +215,16 @@ int main(void) {
     ticks += 2;
     p = poll_(1);
     T_CHECK(p.connected && p.buttons == bit(CIO_B_Y));
+    // its line ends: player 2 leaves the mask and its poll is no longer connected
+    ticks += 10;
+    p = poll_(1);
+    T_CHECK(!p.connected && p.buttons == 0 && cio_input_player_mask() == 1);
+    // a scripted player past max_players (2) is neither in the mask nor connected, and its lines reach nothing
+    T_CHECK(cio_input_script_inject("p3 1 B 10") == 1);
+    ticks += 2;
+    p = poll_(2);
+    T_CHECK(!p.connected && p.buttons == 0 && cio_input_player_mask() == 1);
+    ticks += 10;
 
     // motion: the pad's sensors feed player 1's fusion at 250 Hz
     float acc[3] = {0, 9.80665f, 0}, gyro[3] = {0, 0, 0};

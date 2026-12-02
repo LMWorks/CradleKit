@@ -886,9 +886,13 @@ static void ov_font_size(Cpu *c) {
 
 // ==== registration
 // ---- Switch 2 oe calls
-// int nn::oe::GetCurrentGraphicsScale(): an enum 0-2 (Donkey Kong Bananza maps it through a float table {3, 12, 16}).
-// The host is a docked console with the most to give, so the highest value. Unverified against hardware.
-static void ov_graphics_scale(Cpu *c) { ret_x(c, 2); }
+// int nn::oe::GetCurrentGraphicsScale(): a tier 0-2, how much of the GPU the game may use; 0 is all of it, full size
+// (Donkey Kong Bananza scales its frame buffer by {1.0, 0.8, 2/3}[tier]; nxnative dm/host/hle_oe.c, which answers 0
+// in both operation modes). The setting GRAPHICS_SCALE (cfg.c) picks another tier, to see what a game does with it.
+static void ov_graphics_scale(Cpu *c) {
+    int v = cfg_int("GRAPHICS_SCALE");
+    ret_x(c, (uint64_t)(v >= 0 && v <= 2 ? v : 0));
+}
 // void nn::oe::SetGraphicsScaleChangedNotificationEnabled(bool): the scale never changes on the host
 static void ov_graphics_scale_notify(Cpu *c) { (void)c; }
 // void nn::oe::SetAlbumImageOrientation(album::ImageOrientation): there is no capture album

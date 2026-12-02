@@ -45,6 +45,8 @@ static const CfgMeta metas[] = {
     {"NVN2_MODE_TRACE", "0", "0|1", RESTART},         // NVN 2 command buffer mode changes, logged
     {"NVN2_MODE_TRACE_START_MS", "0", "0..600000", RESTART},
     {"NVN2_MODE_TRACE_DURATION_MS", "0", "0..600000", RESTART},
+    // services/
+    {"GRAPHICS_SCALE", "0", "0..2", RESTART},         // nn::oe::GetCurrentGraphicsScale (Switch 2): 0 the whole GPU, 1-2 less
 };
 
 static const char *prefix(void) { return plat_config.env_prefix ? plat_config.env_prefix : ""; }

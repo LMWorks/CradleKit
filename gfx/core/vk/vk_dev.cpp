@@ -718,6 +718,7 @@ int vk_alloc(Vk *v, VkMemoryRequirements req, VkMemoryPropertyFlags want, VkMemo
     const uint64_t block_bytes = need_map ? (4ull << 20) : (16ull << 20);
     const uint64_t suballoc_max = block_bytes / 2;
 
+    int map_failed = 0;
     if (v->mem_lock_init) plat_mutex_lock(&v->mem_lock);
     for (int pass = 0; pass < 2; pass++)
         for (uint32_t i = 0; i < v->mp.memoryTypeCount; i++) {
@@ -744,9 +745,14 @@ int vk_alloc(Vk *v, VkMemoryRequirements req, VkMemoryPropertyFlags want, VkMemo
                                                 VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
                 VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, need_bda ? &fl : nullptr, block_bytes, i};
                 VkDeviceMemory bm = VK_NULL_HANDLE;
-                if (!vkAllocateMemory(v->dev, &ai, nullptr, &bm)) {
-                    void *bmap = nullptr;
-                    if (mapped) vkMapMemory(v->dev, bm, 0, VK_WHOLE_SIZE, 0, &bmap);
+                void *bmap = nullptr;
+                VkResult mr = VK_SUCCESS;
+                if (vkAllocateMemory(v->dev, &ai, nullptr, &bm)) bm = VK_NULL_HANDLE;
+                else if (mapped && ((mr = vkMapMemory(v->dev, bm, 0, VK_WHOLE_SIZE, 0, &bmap)) != VK_SUCCESS || !bmap)) {
+                    map_failed = mr ? (int)mr : -1;   // (a block that cannot be mapped is no block: a dedicated one next)
+                    vkFreeMemory(v->dev, bm, nullptr), bm = VK_NULL_HANDLE;
+                }
+                if (bm) {
                     size_t bi = v->mem_blocks.size();
                     for (size_t k = 0; k < v->mem_blocks.size(); k++)
                         if (!v->mem_blocks[k].mem) { bi = k; break; }
@@ -772,8 +778,19 @@ int vk_alloc(Vk *v, VkMemoryRequirements req, VkMemoryPropertyFlags want, VkMemo
             VkMemoryAllocateFlagsInfo fl = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr,
                                             VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
             VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, need_bda ? &fl : nullptr, req.size, i};
-            if (vkAllocateMemory(v->dev, &ai, nullptr, &a->mem)) continue;
-            if (mapped) vkMapMemory(v->dev, a->mem, 0, VK_WHOLE_SIZE, 0, &a->map);
+            if (vkAllocateMemory(v->dev, &ai, nullptr, &a->mem)) {
+                a->mem = VK_NULL_HANDLE;
+                continue;
+            }
+            if (mapped) {
+                VkResult mr = vkMapMemory(v->dev, a->mem, 0, VK_WHOLE_SIZE, 0, &a->map);
+                if (mr || !a->map) {   // (the caller writes through the map: no allocation rather than none to write to)
+                    map_failed = mr ? (int)mr : -1;
+                    vkFreeMemory(v->dev, a->mem, nullptr);
+                    *a = {};
+                    continue;
+                }
+            }
             a->off = 0, a->size = req.size, a->block = -1;
             v->mem_allocated += req.size;
             v->mem_used += req.size;
@@ -783,20 +800,29 @@ int vk_alloc(Vk *v, VkMemoryRequirements req, VkMemoryPropertyFlags want, VkMemo
             return 1;
         }
     if (v->mem_lock_init) plat_mutex_unlock(&v->mem_lock);
+    if (map_failed) {
+        static int told;
+        if (told++ < 4) vk_log(v, "core: memory: vkMapMemory failed (%d): an allocation of %llu bytes failed", map_failed,
+                               (unsigned long long)req.size);
+    }
     return 0;
 }
 
 void vk_free(Vk *v, Alloc *a) {
     if (!a || !a->mem) return;
+    int mismatch = 0;
+    const Alloc was = *a;
     if (v->mem_lock_init) plat_mutex_lock(&v->mem_lock);
     if (a->block < 0) {
         vkFreeMemory(v->dev, a->mem, nullptr);
         v->mem_allocated -= a->size;
         v->mem_used -= a->size;
         v->mem_allocs--;
-    } else if ((size_t)a->block < v->mem_blocks.size()) {
+    } else if ((size_t)a->block >= v->mem_blocks.size() || v->mem_blocks[(size_t)a->block].mem != a->mem) {
+        mismatch = 1;   // (not this block's: freeing it there would corrupt another object's span; leaked instead)
+    } else {
         Vk::MemBlock &b = v->mem_blocks[(size_t)a->block];
-        if (b.mem == a->mem) {
+        {
             // Insert [a->off, a->off + a->size) in sorted order and coalesce adjacent free spans
             size_t pos = 0;
             while (pos < b.free.size() && b.free[pos].off < a->off) pos++;
@@ -823,6 +849,12 @@ void vk_free(Vk *v, Alloc *a) {
     }
     *a = {};
     if (v->mem_lock_init) plat_mutex_unlock(&v->mem_lock);
+    if (mismatch) {
+        static int told;
+        if (told++ < 4)
+            vk_log(v, "core: memory: freeing %llu bytes at %llu of block %d, which does not hold that memory: not freed",
+                   (unsigned long long)was.size, (unsigned long long)was.off, (int)was.block);
+    }
 }
 
 VkBuffer vk_buffer(Vk *v, uint64_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags want, Alloc *a) {

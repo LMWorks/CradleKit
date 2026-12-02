@@ -518,6 +518,9 @@ int vk_dev_init(Vk *v, const char **why) {
     f2.features.shaderInt16 = have.features.shaderInt16, f2.features.shaderInt64 = have.features.shaderInt64;
     f2.features.shaderFloat64 = have.features.shaderFloat64, f2.features.fillModeNonSolid = have.features.fillModeNonSolid;
     f2.features.independentBlend = have.features.independentBlend, f2.features.dualSrcBlend = have.features.dualSrcBlend;
+    // the samples-passed counter's exact counts (vk_query.cpp); without it a query may give any nonzero number
+    f2.features.occlusionQueryPrecise = have.features.occlusionQueryPrecise;
+    v->has_precise_occlusion = have.features.occlusionQueryPrecise;
     // Metal has no geometry stages: MoltenVK and KosmicKrisp take the emulation whatever they report
     const int metal = drv.driverID == VK_DRIVER_ID_MOLTENVK || drv.driverID == VK_DRIVER_ID_MESA_KOSMICKRISP;
     if (metal) have.features.geometryShader = VK_FALSE;

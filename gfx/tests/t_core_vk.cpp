@@ -1178,6 +1178,84 @@ void graphics_c0_test() {
     cg_core_destroy(c);
 }
 
+// The samples-passed counter (CG_REC_COUNTER, vk_query.cpp): a full-target triangle passes 64 x 64 samples. Reports
+// in command order over batches: counts since the last reset, the carry over batches, and the first report past draws
+// that were not counted (a batch's trailing draws, while the game has always reset first) unknown, the later ones not.
+void occlusion_test() {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1;
+    CgCoreHost hst = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x48] |= 0xf;
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {mov_imm(0, 1.0f), mov_imm(1, 0.0f), mov_imm(2, 0.0f), mov_imm(3, 1.0f)});
+    CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                         {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+    uint32_t prog = cg_core_program(c, sc, 2);
+    const uint64_t VB = 3 << 20;
+    const float vtx[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    memcpy(mem + VB, vtx, sizeof vtx);
+    dirty = 1;
+    auto counter = [](int op) { r.put<CgRecCounter>(CG_REC_COUNTER)->op = op; };
+    auto batch = [&](int first, const char *ops) {   // 'd' a draw, 'r' a reset, 'p' a report; the batch's reports
+        r.start();
+        targets();
+        if (first) {
+            CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+            vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
+            CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+            va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+            CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+            vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+            CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+            vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+            CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+            pr->program = prog, pr->stages = 1 | 2;
+        }
+        for (const char *o = ops; *o; o++)
+            if (*o == 'd') draw();
+            else counter(*o == 'r' ? CG_COUNTER_RESET : CG_COUNTER_REPORT);
+        cg_rec_end(&r.w);
+        const void *recs[1] = {r.buf};
+        size_t n[1] = {r.w.used};
+        uint64_t f = cg_core_submit(c, recs, n, 1);
+        cg_core_finish(c);
+        std::vector<uint64_t> v(16);
+        v.resize(cg_core_counter_results(c, f, v.data(), 16));
+        return v;
+    };
+    const uint64_t S = 64 * 64, U = CG_COUNTER_UNKNOWN;
+    std::vector<std::vector<uint64_t>> got = {batch(1, "drdpdprp"), batch(0, "dp"), batch(0, "d"), batch(0, "pdp"),
+                                              batch(0, "d"), batch(0, "p")};
+    std::vector<std::vector<uint64_t>> want = {{S, 2 * S, 0}, {S}, {}, {U, 2 * S}, {}, {3 * S}};
+    // (a device without precise occlusion queries may give any nonzero number for a nonzero count)
+    int exact = 1, ok = got.size() == want.size();
+    for (size_t b = 0; ok && b < got.size(); b++) {
+        ok &= got[b].size() == want[b].size();
+        for (size_t i = 0; ok && i < got[b].size(); i++) {
+            exact &= got[b][i] == want[b][i];
+            ok &= (got[b][i] == 0) == (want[b][i] == 0) && (got[b][i] == U) == (want[b][i] == U);
+        }
+    }
+    for (size_t b = 0; b < got.size(); b++) {
+        printf("t_core_vk: occlusion batch %zu:", b);
+        for (uint64_t x : got[b]) printf(x == U ? " unknown" : " %llu", (unsigned long long)x);
+        printf("\n");
+    }
+    T_CHECK(ok);
+    if (!exact) printf("t_core_vk: occlusion: counts not exact (no precise occlusion queries?)\n");
+    cg_core_destroy(c);
+}
+
 // Two-level 4 KiB guest page table covering [0, 1 TiB): a fragment shader loads a 64-bit guest address from UBO c3 and
 // reads four floats through LDG.E.128 (untraced -> guest_lookup). Verifies a 4 KiB-aligned (non-64 KiB-aligned) pool at
 // a high alias-like offset crossing a 4 MiB L1 boundary, unmapped L2/L1 misses, >= 1 TiB misses, and pool removal.
@@ -2825,6 +2903,7 @@ int main(void) {
     nvn2_dispatch_counts_test();
     bindless_cbuf_test();
     graphics_c0_test();
+    occlusion_test();
     guest_pages_2level_test();
     pool_remove_purges_images_test();
     split_batch_test();

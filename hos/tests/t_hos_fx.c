@@ -15,7 +15,7 @@
 static uint8_t guest[256], shadow[256], gpu[256];   // shadow: the guest bytes at the last upload
 
 static void *addr_of(uint64_t a, uint64_t n) { return a + n <= sizeof guest ? guest + a : NULL; }
-static void no_report(uint64_t t, uint64_t a) { (void)t, (void)a; }
+static void no_report(uint64_t t, uint64_t a, uint64_t f, uint32_t nth) { (void)t, (void)a, (void)f, (void)nth; }
 static void upload(void) {   // a batch's start: the bytes the CPU changed go up (gfx/core: the written pages)
     for (size_t i = 0; i < sizeof guest; i++)
         if (guest[i] != shadow[i]) gpu[i] = guest[i], shadow[i] = guest[i];
@@ -94,7 +94,38 @@ static void transfers(int cpu) {
     T_EQ_U64(guest[55], cpu ? 0xa1 : 0);
 }
 
+// A counter report reaches the host with its batch's fence (0 at submit, without gpu_order) and the uint32_t recorded
+// after its payload (its place among the batch's samples-passed reports; UINT32_MAX when none was recorded)
+static uint64_t rep_type, rep_addr, rep_fence;
+static uint32_t rep_nth;
+static int reps;
+static void take_report(uint64_t t, uint64_t a, uint64_t f, uint32_t nth) { rep_type = t, rep_addr = a, rep_fence = f, rep_nth = nth, reps++; }
+static void reports(void) {
+    FxHost h = {addr_of, take_report};
+    p_report_counter r = {NVN_COUNTER_TYPE_SAMPLES_PASSED, 0x40};
+    uint32_t nth = 3;
+    fx_setup(&h, 1, 1);
+    fx_reset();
+    reps = 0;
+    fx_record(OP_REPORT_COUNTER, &r, sizeof r, &nth, sizeof nth);
+    fx_submitted(9);
+    T_EQ_U64(reps, 0);
+    fx_drain(9);
+    T_EQ_U64(reps, 1);
+    T_EQ_U64(rep_type, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+    T_EQ_U64(rep_addr, 0x40);
+    T_EQ_U64(rep_fence, 9);
+    T_EQ_U64(rep_nth, 3);
+    fx_setup(&h, 0, 1);   // (effects at submit: no fence, no extra)
+    fx_record(OP_REPORT_COUNTER, &r, sizeof r, NULL, 0);
+    fx_submitted(10);
+    T_EQ_U64(reps, 2);
+    T_EQ_U64(rep_fence, 0);
+    T_EQ_U64(rep_nth, UINT32_MAX);
+}
+
 int main(void) {
+    reports();
     run(0);
     run(1);
     transfers(0);

@@ -58,7 +58,7 @@ namespace cg {
     X(vkCmdDrawIndirect)                                                                                               \
     X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR) X(vkAcquireNextImageKHR)               \
     X(vkQueuePresentKHR) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences)                       \
-    X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkGetQueryPoolResults) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp2) \
+    X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkGetQueryPoolResults) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp2) X(vkCmdBeginQuery) X(vkCmdEndQuery) \
     X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateGraphicsPipelines) X(vkDestroyPipeline)                \
     X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) X(vkCmdBindPipeline)                \
     X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets)          \
@@ -337,6 +337,8 @@ struct Vk {
     Batch *batch = nullptr;
     Backend *owner = nullptr;
     void *exec_state = nullptr;   // the bound state carried over batches (vk_exec.cpp)
+    void *queries = nullptr;      // the samples-passed counter (vk_query.cpp); NULL until the first counter record
+    int has_precise_occlusion = 0;
     Img *dummy = nullptr;         // 1x1 for unbound texture slots
     // The descriptor pools (vk_pool.cpp; gfx/core/README.md "Descriptor pools"): set CG_SHADER_POOL_SET of every
     // pipeline layout, one runtime array a binding (cradlegfx/shader.h CG_SHADER_POOL_*), update after bind, every
@@ -521,6 +523,14 @@ void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size);   // GPU-written co
 // registered image with a storage view, as the stage may reach any of them
 void vk_img_storage_writes(Vk *v, const CgShaderReflection *r, int64_t (*handle)(void *u, const CgShaderResource &res, uint32_t k),
                            void *u);
+
+// vk_query.cpp: the samples-passed counter (CG_REC_COUNTER) through occlusion queries, one around each counted draw
+void vk_query_batch_begin(Vk *v, const Schedule &s, VkCommandBuffer cb);   // the batch's first commands (outside a pass)
+void vk_query_op(Vk *v, int op);                                         // a CG_REC_COUNTER, in command order
+void vk_query_draw(Vk *v, VkCommandBuffer cb, int end);                  // right before (0) and after (1) a draw
+void vk_query_batch_end(Vk *v, uint64_t fence);                          // after the batch's submit
+uint32_t vk_query_results(Vk *v, uint64_t fence, uint64_t *out, uint32_t max);   // cg_core_counter_results
+void vk_query_free(Vk *v);                                               // (the device idle)
 
 // vk_prog.cpp
 int vk_program_build(void *self, Program *p);

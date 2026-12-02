@@ -118,6 +118,7 @@ typedef enum CgRecOp {
     CG_REC_COPY_I2I,       // CgRecCopyImage
     CG_REC_CLEAR_IMAGE,    // CgRecClearImage
     CG_REC_DRAW_MESH,      // CgRecDrawMesh: NVN 2's DrawMeshTasks* (the task and mesh stages of the bound program)
+    CG_REC_COUNTER,        // CgRecCounter: the samples-passed counter (cg_core_counter_results)
     CG_REC_OP_COUNT
 } CgRecOp;
 
@@ -212,6 +213,12 @@ typedef struct CgRecDrawMesh {
     uint32_t draws, stride;    // INDIRECT*: records (at least 1) and the bytes from one to the next (0: tightly packed)
     uint64_t ind, count;       // INDIRECT*: the records' address, the draw count's (0: none)
 } CgRecDrawMesh;
+// The samples-passed counter (NVN's SAMPLES_PASSED): the samples the draws since the last CG_COUNTER_RESET passed.
+// It counts from the first CG_REC_COUNTER on (draws before any are not counted, as no one reads them); a report
+// takes its value at that point in command order, given by cg_core_counter_results once the batch is done.
+enum { CG_COUNTER_RESET, CG_COUNTER_REPORT };
+typedef struct CgRecCounter { int32_t op, pad_; } CgRecCounter;
+#define CG_COUNTER_UNKNOWN UINT64_MAX   // a report whose count the core does not know (draws it did not count)
 
 // The writer: records into a caller's buffer. cg_rec_put returns the payload (zeroed), NULL when the buffer is full
 // (the writer then keeps failing and cg_rec_bytes says how much it needed).
@@ -378,6 +385,11 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes,
 uint64_t cg_core_fence_done(CgCore *c);
 int cg_core_fence_wait(CgCore *c, uint64_t value, uint64_t timeout_ns);   // 1 reached
 void cg_core_finish(CgCore *c);   // all submitted work done
+// The values of the CG_COUNTER_REPORT records of the batch whose fence is given, in recording order, once that batch is
+// done: up to max of them into out. Returns how many the batch had; 0 when it had none, or when they are not known
+// (no device, or a batch whose results were dropped: the core keeps the last 256 batches'). Ask in fence order: asking
+// for a batch drops the results of the batches before it (the same batch may be asked again). Any thread.
+uint32_t cg_core_counter_results(CgCore *c, uint64_t fence, uint64_t *out, uint32_t max);
 
 // Presents crop {x, y, w, h} of an image (a window texture) and ends the frame (the periodic log line counts frames)
 void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]);

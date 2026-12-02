@@ -17,7 +17,7 @@
 // CORE_MEM=mirror|import (the memory mode, gfx/core/README.md "Memory"; default auto: import on unified memory, for the
 // A/B), CORE_MEM_PLACED=0 (import: host-pointer imports only, no placed maps),
 // CORE_LOG_EVERY=<frames> (the core's counter line), CORE_DUMP_FRAME=<n> and CORE_DUMP_DIR=<dir> (the passes of frame
-// n as images, cradlegfx/core.h).
+// n as images, cradlegfx/core.h), CORE_OCCLUSION=0 (samples-passed reports say 2^20 again instead of the GPU's count).
 // The CPU-visible side effects of a batch (gfx_fx.c): its events and its counter reports happen once the GPU has done
 // the batch: a completion thread waits for each batch's fence, and a guest that waits for a fence or asks whether one
 // is done finds the effects of every batch up to it applied first. Its uniform updates, buffer copies and fills reach
@@ -342,13 +342,35 @@ static void fx_add(uint32_t op, const void *payload, size_t n, const void *extra
     fx_record(op, payload, n, extra, extra_n);
 }
 
-// Timestamps in guest ticks; samples passed as a number no occlusion test fails (the GPU's own count is not read back:
-// Unreal culls whatever its occlusion queries report 0 samples for, which left Orbitals' scenes without their base
-// pass); every other counter 0
-static void report(uint64_t type, uint64_t addr) {
+// Samples-passed reports: the GPU's count (the core's occlusion queries, cg_core_counter_results) once the batch is
+// done. A count the core does not know (no device, CORE_OCCLUSION=0, effects at submit, draws it did not count) is a
+// number no occlusion test fails, as before the queries: Unreal culls whatever its queries report 0 samples for, so a
+// made-up 0 would leave Orbitals' scenes without their base pass.
+static int occlusion = -1;
+static uint32_t samples_reports;   // the batch being recorded: its samples-passed reports so far
+static uint64_t samples_of(uint64_t fence, uint32_t nth) {
+    static uint64_t *vals, cached_fence;
+    static uint32_t n, cap;
+    if (nth == UINT32_MAX || !fence) return 1u << 20;
+    if (fence != cached_fence) {
+        cached_fence = fence;
+        n = cg_core_counter_results(core_get(), fence, vals, cap);
+        if (n > cap) {
+            uint64_t *grown = realloc(vals, (size_t)n * sizeof *vals);
+            if (grown) vals = grown, cap = n;
+            n = cg_core_counter_results(core_get(), fence, vals, cap);
+            if (n > cap) n = cap;
+        }
+    }
+    return nth < n && vals[nth] != CG_COUNTER_UNKNOWN ? vals[nth] : 1u << 20;
+}
+// NVNcounterData {counter, timestamp}: timestamps in guest ticks (NVN 1) or nanoseconds (NVN 2, rt_report_time);
+// samples passed as above; every other counter 0 (the core counts no pipeline statistics)
+static void report(uint64_t type, uint64_t addr, uint64_t fence, uint32_t nth) {
     NVNcounterData *d = cpu_addr(addr, sizeof *d);
     if (!d) return;
-    uint64_t rec[2] = {type == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 1u << 20 : 0, rt_report_time(rt_ns_to_ticks(kern_now_ns()))};
+    uint64_t rec[2] = {type == NVN_COUNTER_TYPE_SAMPLES_PASSED ? samples_of(fence, nth) : 0,
+                       rt_report_time(rt_ns_to_ticks(kern_now_ns()))};
     memcpy(d, rec, sizeof rec);
 }
 
@@ -416,8 +438,18 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             if (depth < 8) walk(c, ((const p_jump *)a)->target, depth + 1);
             break;
         case OP_SIGNAL_EVENT: fx_add(OP_SIGNAL_EVENT, a, sizeof(p_signal_event), NULL, 0); break;
-        case OP_REPORT_COUNTER: fx_add(OP_REPORT_COUNTER, a, sizeof(p_report_counter), NULL, 0); break;
-        case OP_RESET_COUNTER: break;
+        case OP_REPORT_COUNTER: case OP_RESET_COUNTER: {
+            // (both payloads start with the type)
+            uint32_t type = h->op == OP_REPORT_COUNTER ? ((const p_report_counter *)a)->type : ((const p_reset_counter *)a)->type;
+            uint32_t nth = UINT32_MAX;   // the report's place among the batch's samples-passed reports
+            if (type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occlusion) {
+                CgRecCounter *r = PUT(CG_REC_COUNTER, CgRecCounter);
+                if (r) r->op = h->op == OP_REPORT_COUNTER ? CG_COUNTER_REPORT : CG_COUNTER_RESET;
+                if (h->op == OP_REPORT_COUNTER) nth = samples_reports++;
+            }
+            if (h->op == OP_REPORT_COUNTER) fx_add(OP_REPORT_COUNTER, a, sizeof(p_report_counter), &nth, sizeof nth);
+            break;
+        }
         case OP_SET_RT: {
             const p_set_rt *s = a;
             const tex_t *first = s->n > 0 && s->color[0] ? s->color[0] : s->depth;
@@ -941,6 +973,8 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     for (;;) {
         w = (CgRecWriter){arena, arena_cap, 0, 0};
         fx_reset();
+        samples_reports = 0;
+        if (occlusion < 0) occlusion = !setting_off("CORE_OCCLUSION");
         CgRecFlag *o = PUT(CG_REC_FLAG, CgRecFlag);   // the device's window origin, for every batch
         if (o) o->flag = CG_FLAG_ORIGIN_UPPER_LEFT, o->value = nvn_origin_upper_left();
         for (int i = 0; i < n; i++) walk(c, handles[i], 0);

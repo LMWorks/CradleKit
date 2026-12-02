@@ -79,7 +79,7 @@ static int next_piece(const Done *later, uint64_t a, uint64_t n, uint64_t *from,
     return 0;
 }
 
-static void apply(const uint8_t *p, size_t bytes, const Done *later) {
+static void apply(const uint8_t *p, size_t bytes, const Done *later, uint64_t fence) {
     for (const uint8_t *end = p + bytes; p < end;) {
         const FxHdr *h = (const FxHdr *)p;
         const void *a = h + 1;
@@ -90,7 +90,13 @@ static void apply(const uint8_t *p, size_t bytes, const Done *later) {
             else __atomic_store_n(e->val, e->value, __ATOMIC_RELEASE);
             break;
         }
-        case OP_REPORT_COUNTER: host.report(((const p_report_counter *)a)->type, ((const p_report_counter *)a)->addr); break;
+        case OP_REPORT_COUNTER: {
+            const p_report_counter *r = a;
+            uint32_t nth = UINT32_MAX;
+            if (h->bytes >= sizeof *h + sizeof *r + sizeof nth) memcpy(&nth, r + 1, sizeof nth);
+            host.report(r->type, r->addr, fence, nth);
+            break;
+        }
         case OP_UPDATE_UB: case OP_COPY_B2B: case OP_CLEAR_BUF: {
             uint64_t da, dn, from, lo, hi;
             dst_of(h, &da, &dn);
@@ -122,7 +128,7 @@ static void apply(const uint8_t *p, size_t bytes, const Done *later) {
 int fx_submitted(uint64_t fence) {
     if (!sigs.used) return 0;
     if (!gpu_order) {
-        apply(sigs.p, sigs.used, NULL);
+        apply(sigs.p, sigs.used, NULL, 0);
         sigs.used = 0;
         return 0;
     }
@@ -139,7 +145,7 @@ int fx_submitted(uint64_t fence) {
 void fx_drain(uint64_t done) {
     while (head && head->fence <= done) {
         Done *d = head;
-        apply(d->fx, d->bytes, d->next);
+        apply(d->fx, d->bytes, d->next, d->fence);
         head = d->next;
         if (!head) tail = &head;
         free(d);

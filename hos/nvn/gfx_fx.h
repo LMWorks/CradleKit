@@ -8,7 +8,9 @@
 
 typedef struct FxHost {
     void *(*cpu_addr)(uint64_t addr, uint64_t size);   // guest bytes the CPU sees, NULL: none
-    void (*report)(uint64_t type, uint64_t addr);      // a counter report's write (NVNcounterType)
+    // a counter report's write (NVNcounterType) of the batch of fence (0: at submit, not done), nth: the uint32_t
+    // recorded after its payload (UINT32_MAX: none)
+    void (*report)(uint64_t type, uint64_t addr, uint64_t fence, uint32_t nth);
 } FxHost;
 
 typedef struct FxStats {

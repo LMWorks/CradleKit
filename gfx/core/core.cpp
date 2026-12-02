@@ -539,6 +539,9 @@ int cg_core_fence_wait(CgCore *c, uint64_t value, uint64_t timeout_ns) {
     return c->be ? c->be->fence_wait(c->be->self, value, timeout_ns) : value <= c->fence_cpu;
 }
 void cg_core_finish(CgCore *c) { cg_core_fence_wait(c, c->fence, UINT64_MAX); }
+uint32_t cg_core_counter_results(CgCore *c, uint64_t fence, uint64_t *out, uint32_t max) {
+    return c->be && c->be->counter_results ? c->be->counter_results(c->be->self, fence, out, max) : 0;
+}
 
 static void add_stats(CgCoreFrameStats *t, const CgCoreFrameStats &f) {
     uint64_t *a = (uint64_t *)t;

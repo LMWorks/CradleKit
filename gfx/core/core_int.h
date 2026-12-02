@@ -312,6 +312,8 @@ struct Backend {
     // Virtual pools: [vaddr, vaddr + size) of m (the core's, which outlives the back end's use of it) changed its
     // mapping; the guest page table follows. NULL: none
     void (*pool_map)(void *self, const VirtMap *m, uint64_t vaddr, uint64_t size);
+    // cg_core_counter_results (any thread); NULL: no samples-passed queries
+    uint32_t (*counter_results)(void *self, uint64_t fence, uint64_t *out, uint32_t max);
 };
 Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why);   // vk/vk_core.cpp
 

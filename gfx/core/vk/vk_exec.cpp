@@ -309,6 +309,7 @@ void apply(Enc &e, const CgRecHdr *h) {
         e.dirty |= D_POLY;
         break;
     }
+    case CG_REC_COUNTER: vk_query_op(e.v, ((const CgRecCounter *)a)->op); break;
     case CG_REC_BLEND_COLOR: memcpy(s.blend_color, ((const CgRecBlendColor *)a)->rgba, 16); e.dirty |= D_BLEND; break;
     case CG_REC_FLAG: {
         const CgRecFlag *r = (const CgRecFlag *)a;
@@ -919,7 +920,9 @@ int issue(Enc &e, const CgRecHdr *h) {
     if (h->op == CG_REC_DRAW) {
         const CgRecDraw *d = (const CgRecDraw *)(h + 1);
         if (d->count <= 0 || d->instances <= 0) return 0;
+        vk_query_draw(e.v, e.cb, 0);
         vkCmdDraw(e.cb, (uint32_t)d->count, (uint32_t)d->instances, (uint32_t)d->first, (uint32_t)d->base_instance);
+        vk_query_draw(e.v, e.cb, 1);
         return 1;
     }
     int itype = h->op == CG_REC_DRAW_IDX ? ((const CgRecDrawIdx *)(h + 1))->index_type : ((const CgRecDrawIdxInd *)(h + 1))->index_type;
@@ -944,12 +947,15 @@ int issue(Enc &e, const CgRecHdr *h) {
     vkCmdBindIndexBuffer(e.cb, b, off, it);
     if (h->op == CG_REC_DRAW_IDX) {
         const CgRecDrawIdx *d = (const CgRecDrawIdx *)(h + 1);
+        vk_query_draw(e.v, e.cb, 0);
         vkCmdDrawIndexed(e.cb, (uint32_t)d->count, (uint32_t)d->instances, 0, d->base_vertex, (uint32_t)d->base_instance);
+        vk_query_draw(e.v, e.cb, 1);
     } else {
         const CgRecDrawIdxInd *d = (const CgRecDrawIdxInd *)(h + 1);
         VkBuffer ib;
         VkDeviceSize io;
-        if (buf_of(e.v, d->ind, 20, &ib, &io)) vkCmdDrawIndexedIndirect(e.cb, ib, io, 1, 20);
+        if (buf_of(e.v, d->ind, 20, &ib, &io))
+            vk_query_draw(e.v, e.cb, 0), vkCmdDrawIndexedIndirect(e.cb, ib, io, 1, 20), vk_query_draw(e.v, e.cb, 1);
     }
     return 1;
 }
@@ -1132,7 +1138,8 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
                                                                                     : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     vkCmdSetPrimitiveRestartEnable(e.cb, VK_FALSE);
     if (!(v->statics & PS_VERTEX)) vkCmdSetVertexInputEXT(e.cb, 0, nullptr, 0, nullptr);
-    if (push_set(e, p, ds, VK_PIPELINE_BIND_POINT_GRAPHICS)) vkCmdDrawIndirect(e.cb, e.emu[3].b, e.emu[3].off, 1, 16);
+    if (push_set(e, p, ds, VK_PIPELINE_BIND_POINT_GRAPHICS))
+        vk_query_draw(v, e.cb, 0), vkCmdDrawIndirect(e.cb, e.emu[3].b, e.emu[3].off, 1, 16), vk_query_draw(v, e.cb, 1);
     else e.b->draws_skipped++;
     // what the next draw finds bound is none of its own
     memset(e.emu, 0, sizeof e.emu);
@@ -1575,9 +1582,11 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
     if (e.b->trace)
         vk_log(v, "core: draw op DRAW_MESH kind %d prog %u: %u %u %u, indirect %#llx (%u, stride %u) count %#llx", d->kind,
                e.s.program, d->x, d->y, d->z, (unsigned long long)d->ind, d->draws, d->stride, (unsigned long long)d->count);
+    vk_query_draw(v, e.cb, 0);
     if (d->kind == CG_MESH_DIRECT || d->kind == CG_MESH_DIRECT_3D) vkCmdDrawMeshTasksEXT(e.cb, g[0], g[1], g[2]);
     else if (cbuf) vkCmdDrawMeshTasksIndirectCountEXT(e.cb, ib, io, cbuf, co, draws, stride);
     else vkCmdDrawMeshTasksIndirectEXT(e.cb, ib, io, draws, stride);
+    vk_query_draw(v, e.cb, 1);
     e.b->mesh_draws++;
     // (a mesh pipeline has no vertex input, topology or restart state: a vertex draw after it sets them again)
     e.dirty |= D_VERTEX | D_TOPOLOGY, e.s.prim = -1;
@@ -2069,6 +2078,7 @@ void vk_execute(Vk *v, Batch &b) {
         vk_img_evict(v, v->img_bytes - target_keep, 0);   // (waits for the GPU only when it has something to evict)
     }
     vk_pool_sync(v, e.cb, *b.bt);
+    vk_query_batch_begin(v, *b.s, e.cb);
     prepare_images(e, *b.s);
     {   // Log GPU memory watermarks in 512 MiB steps so growth and sub-allocator packing are visible
         static uint64_t mem_mark;
@@ -2214,6 +2224,7 @@ void vk_execute(Vk *v, Batch &b) {
         }
     }
     v->submitted = b.fence;
+    vk_query_batch_end(v, b.fence);
     if (b.trace) {   // diagnosis: what the GPU's copies of the last draw's uniform block and vertices hold now
         vk_wait(v, b.fence);
         const char *dir = getenv("CG_VK_SNAP_DIR");

@@ -60,6 +60,7 @@ static void be_destroy(void *self) {
         vk_img_transcoder_destroy(v);
         vk_pipe_free(v);   // (before the programs go: the pipelines hold their modules)
         vk_exec_free(v);
+        vk_query_free(v);
         vk_mem_free(v);   // (placed maps undone: the guest pages outlive the core)
         for (Vk::GPagesSlab &s : v->gpages_slabs) vkDestroyBuffer(v->dev, s.buf, nullptr), vk_free(v, &s.a);
         v->gpages_slabs.clear();
@@ -80,6 +81,9 @@ static void be_mem_info(void *self, CgCoreMemInfo *o) {
         else if (p.buf) o->pools_copied++;
         else o->pools_unbacked++;
     }
+}
+static uint32_t be_counter_results(void *self, uint64_t fence, uint64_t *out, uint32_t max) {
+    return vk_query_results(V(self), fence, out, max);
 }
 static const char *be_name(void *self) { return V(self)->name; }
 static const char *be_device_id(void *self) { return V(self)->device_id; }
@@ -134,6 +138,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->object_stats = v->pipe_mode ? nullptr : be_object_stats;
     b->mem_info = be_mem_info;
     b->pool_map = be_pool_map;
+    b->counter_results = be_counter_results;
     v->owner = b;
     return b;
 }

@@ -310,6 +310,11 @@ struct Vk {
     Alloc zero_a;
     // images
     std::unordered_map<uint64_t, Img *> imgs;
+    // imgs by guest address, for the write tracking's lookups (vk_img_mark_written): rebuilt when imgs_gen moves
+    // (an image added or removed). img_span_max: the largest image, how far before an address a start may lie
+    struct ImgSpan { uint64_t addr; Img *im; };
+    std::vector<ImgSpan> img_spans;
+    uint64_t imgs_gen = 1, img_spans_gen = 0, img_span_max = 0;
     std::unordered_map<uint64_t, VkSampler> samplers;
     // the window
     VkSurfaceKHR surface = VK_NULL_HANDLE;
@@ -352,6 +357,8 @@ struct Vk {
     std::vector<Img *> pool_img;                 // the image of each texture id written (prepared every batch)
     std::vector<uint64_t> pool_texel_addr;       // guest address of buffer texture id written (0 if none)
     std::vector<uint64_t> pool_texel_size;       // byte size of buffer texture id written
+    // buffer texture ids written and the range their addresses span (vk_pool_purge_range skips a pool outside it)
+    uint64_t pool_texel_count = 0, pool_texel_lo = UINT64_MAX, pool_texel_hi = 0;
     std::vector<uint8_t> pool_used_tex;          // 1 when texture id holds a live descriptor
     uint8_t pool_used_samp[4096] = {};           // 1 when sampler id holds a live descriptor
     // What each element holds, so that an entry registered again unchanged is not written again: texture id's entry
@@ -493,6 +500,8 @@ VkSampler vk_sampler(Vk *v, const CgSampler *s);
 void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im);   // upload when dirty
 // the CPU wrote [addr, addr + size): images there are uploaded again before use; one the GPU wrote only when host
 void vk_img_mark_written(Vk *v, uint64_t addr, uint64_t size, int host);
+// The images over [addr, addr + size), through the address index (appended to out)
+void vk_img_in_range(Vk *v, uint64_t addr, uint64_t size, std::vector<Img *> &out);
 int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, uint8_t *dst, uint64_t row, uint64_t img);
 void vk_img_destroy_all(Vk *v);
 void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size);   // destroy cached images overlapping a removed pool

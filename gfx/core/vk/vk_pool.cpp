@@ -292,6 +292,7 @@ static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t 
         if (v->pool_img[id]->pool_ref) v->pool_img[id]->pool_ref--;
         v->pool_img[id] = nullptr;
     }
+    if (v->pool_texel_addr[id] && v->pool_texel_count) v->pool_texel_count--;
     v->pool_texel_addr[id] = v->pool_texel_size[id] = 0;
     static const int has_cube_array = 1;
     int views[4];
@@ -304,6 +305,12 @@ static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t 
         FormatInfo f = format_info(t->img.format);
         v->pool_texel_addr[id] = t->img.addr;
         v->pool_texel_size[id] = (uint64_t)t->img.width * (f.bpb ? f.bpb : 4);
+        if (t->img.addr) {
+            v->pool_texel_count++;
+            if (t->img.addr < v->pool_texel_lo) v->pool_texel_lo = t->img.addr;
+            const uint64_t te = t->img.addr + v->pool_texel_size[id];
+            if (te > v->pool_texel_hi) v->pool_texel_hi = te;
+        }
         VkBufferView tv = texel_view(v, t->img, 0), sv = texel_view(v, t->img, 1);
         wr.texel(v, CG_SHADER_POOL_TEXEL, id, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, tv ? tv : v->pool_dummy_texel);
         wr.texel(v, CG_SHADER_POOL_STORAGE_TEXEL, id, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, sv ? sv : v->pool_dummy_storage_texel);
@@ -414,26 +421,38 @@ void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size) {
     const uint64_t end = size > UINT64_MAX - addr ? UINT64_MAX : addr + size;
     static thread_local PoolWrites wr;
     if (v->pool_filled) {
-        for (uint32_t id = 0; id < (uint32_t)v->pool_img.size(); id++) {
+        // The slots pointing at images over the range: as many as those images' pool_ref, found by a scan that ends
+        // once they all are (a pool going without textures in it, most of them in a cutscene's churn, costs no scan)
+        static thread_local std::vector<Img *> over;
+        over.clear();
+        vk_img_in_range(v, addr, size, over);
+        uint64_t refs = 0;
+        for (Img *im : over) refs += im->pool_ref;
+        for (uint32_t id = 0; refs && id < (uint32_t)v->pool_img.size(); id++) {
             Img *im = v->pool_img[id];
             if (!im) continue;
             const uint64_t iend = im->d.size > UINT64_MAX - im->d.addr ? UINT64_MAX : im->d.addr + im->d.size;
             if (im->d.addr < end && addr < iend) {
                 if (im->pool_ref) im->pool_ref--;
+                refs--;
                 v->pool_img[id] = nullptr;
                 if (id < v->pool_used_tex.size()) v->pool_used_tex[id] = 0;
                 pool_reset_slot(v, id, wr);
             }
         }
-        for (uint32_t id = 0; id < (uint32_t)v->pool_texel_addr.size(); id++) {
-            const uint64_t ta = v->pool_texel_addr[id], ts = v->pool_texel_size[id];
-            if (!ta || !ts) continue;
-            const uint64_t tend = ts > UINT64_MAX - ta ? UINT64_MAX : ta + ts;
-            if (ta < end && addr < tend) {
-                v->pool_texel_addr[id] = v->pool_texel_size[id] = 0;
-                if (id < v->pool_used_tex.size()) v->pool_used_tex[id] = 0;
-                pool_reset_slot(v, id, wr);
+        if (v->pool_texel_count && v->pool_texel_lo < end && addr < v->pool_texel_hi) {
+            for (uint32_t id = 0; id < (uint32_t)v->pool_texel_addr.size(); id++) {
+                const uint64_t ta = v->pool_texel_addr[id], ts = v->pool_texel_size[id];
+                if (!ta || !ts) continue;
+                const uint64_t tend = ts > UINT64_MAX - ta ? UINT64_MAX : ta + ts;
+                if (ta < end && addr < tend) {
+                    v->pool_texel_addr[id] = v->pool_texel_size[id] = 0;
+                    if (v->pool_texel_count) v->pool_texel_count--;
+                    if (id < v->pool_used_tex.size()) v->pool_used_tex[id] = 0;
+                    pool_reset_slot(v, id, wr);
+                }
             }
+            if (!v->pool_texel_count) v->pool_texel_lo = UINT64_MAX, v->pool_texel_hi = 0;
         }
         wr.flush(v);
     }
@@ -476,6 +495,7 @@ void vk_pool_free(Vk *v) {
     v->pool_img.clear();
     v->pool_texel_addr.clear();
     v->pool_texel_size.clear();
+    v->pool_texel_count = 0, v->pool_texel_lo = UINT64_MAX, v->pool_texel_hi = 0;
     v->pool_used_tex.clear();
     memset(v->pool_used_samp, 0, sizeof v->pool_used_samp);
     v->pool_tex_key.clear();

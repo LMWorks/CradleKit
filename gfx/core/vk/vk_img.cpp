@@ -175,15 +175,45 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
     }
     im->dirty = 2;   // 2: new (a layout to set), then its texels
     v->imgs[key] = im;
+    v->imgs_gen++;
     return im;
 }
 
-void vk_img_mark_written(Vk *v, uint64_t addr, uint64_t size, int host) {
+// The address index of imgs, rebuilt when an image came or went
+static void spans_sync(Vk *v) {
+    if (v->img_spans_gen == v->imgs_gen) return;
+    v->img_spans.clear();
+    v->img_span_max = 0;
     for (auto &kv : v->imgs) {
-        Img *im = kv.second;
-        if (addr < im->d.addr + im->d.size && im->d.addr < addr + size && !im->dirty && (host || !im->gpu_written))
-            im->dirty = 1;
+        v->img_spans.push_back({kv.second->d.addr, kv.second});
+        if (kv.second->d.size > v->img_span_max) v->img_span_max = kv.second->d.size;
     }
+    std::sort(v->img_spans.begin(), v->img_spans.end(), [](const Vk::ImgSpan &a, const Vk::ImgSpan &b) { return a.addr < b.addr; });
+    v->img_spans_gen = v->imgs_gen;
+}
+
+template <class F> static void each_in_range(Vk *v, uint64_t addr, uint64_t size, F f) {
+    if (!size) return;
+    spans_sync(v);
+    const uint64_t end = size > UINT64_MAX - addr ? UINT64_MAX : addr + size;
+    const uint64_t from = addr > v->img_span_max ? addr - v->img_span_max : 0;
+    auto it = std::lower_bound(v->img_spans.begin(), v->img_spans.end(), from,
+                               [](const Vk::ImgSpan &s, uint64_t a) { return s.addr < a; });
+    for (; it != v->img_spans.end() && it->addr < end; ++it)
+        if (addr < it->im->d.addr + it->im->d.size) f(it->im);
+}
+
+void vk_img_in_range(Vk *v, uint64_t addr, uint64_t size, std::vector<Img *> &out) {
+    each_in_range(v, addr, size, [&](Img *im) { out.push_back(im); });
+}
+
+// The images over [addr, addr + size): uploaded again. Through the address index, not every image: the upload asks
+// this for each run of written pages of every pool before every submit (a scan of all images was 4% of the render
+// thread with a few thousand of them)
+void vk_img_mark_written(Vk *v, uint64_t addr, uint64_t size, int host) {
+    each_in_range(v, addr, size, [&](Img *im) {
+        if (!im->dirty && (host || !im->gpu_written)) im->dirty = 1;
+    });
 }
 
 static void barrier_img(VkCommandBuffer cb, Img *im, VkImageLayout from) {
@@ -683,6 +713,7 @@ void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size) {
         if (!is_dummy_img(v, im) && im->d.addr < end && addr < iend) {
             destroy_img(v, im);
             it = v->imgs.erase(it);
+            v->imgs_gen++;
         } else {
             ++it;
         }
@@ -714,6 +745,7 @@ uint64_t vk_img_evict(Vk *v, uint64_t target_bytes, int aggressive) {
         if (freed >= target_bytes) break;
         const uint64_t sz = im->a.size;
         v->imgs.erase(im->key);
+        v->imgs_gen++;
         destroy_img(v, im);
         freed += sz, count++;
     }
@@ -729,6 +761,7 @@ uint64_t vk_img_evict(Vk *v, uint64_t target_bytes, int aggressive) {
 void vk_img_destroy_all(Vk *v) {
     for (auto &kv : v->imgs) destroy_img(v, kv.second);
     v->imgs.clear();
+    v->imgs_gen++;
     v->img_bytes = 0;
     for (auto &kv : v->samplers) vkDestroySampler(v->dev, kv.second, nullptr);
     v->samplers.clear();

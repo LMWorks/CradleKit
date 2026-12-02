@@ -282,11 +282,14 @@ void *pipelines_get(Pipelines *ps, const PipeDesc &d, int sync) {
     uint64_t key = pipe_hash(d);
     plat_mutex_lock(&ps->m);
     Entry *&e = ps->map[key];
+    int mine = 0;
     if (!e) {
         e = new Entry;
         e->d = d;
         if (ps->faults.count(key)) {
             e->state = P_FAILED, ps->st.faulted++;
+        } else if (sync) {
+            e->state = 0, mine = 1;   // never queued: the worker could otherwise claim it before this thread does
         } else {
             e->state = P_QUEUED;
             ps->queue.push_back(key);
@@ -296,13 +299,10 @@ void *pipelines_get(Pipelines *ps, const PipeDesc &d, int sync) {
     Entry *x = e;
     int state = x->state;
     if (state == P_READY) ps->st.hits++;
+    if (state == P_QUEUED && sync) x->state = 0, mine = 1;   // taken: the worker skips it
     plat_mutex_unlock(&ps->m);
     if (state == P_READY) return x->pipe;
     if ((state == P_QUEUED || state == 0) && sync) {   // built here (a sync core: replays, shots), or wait if worker holds it
-        plat_mutex_lock(&ps->m);
-        int mine = x->state == P_QUEUED;
-        if (mine) x->state = 0;      // taken: the worker skips it
-        plat_mutex_unlock(&ps->m);
         if (mine) build(ps, key, x, 1);
         while (__atomic_load_n(&x->state, __ATOMIC_ACQUIRE) == 0) plat_sleep_ns(100000);
         if (__atomic_load_n(&x->state, __ATOMIC_ACQUIRE) == P_READY) return x->pipe;

@@ -100,6 +100,10 @@ static void start_once(void *arg) {
     CioInputOptions o;
     cio_input_options_default(&o);
     o.disabled = cfg_get("INPUT") && !strcmp(cfg_get("INPUT"), "none");
+    // MOUSE_CAMERA (cfg.c): io's mouse camera captures and hides the cursor while the window has the focus; a Switch game
+    // has no mouse, so it stays off (the cursor moves freely in and out of the window) unless the port or the player
+    // gives it a sensitivity
+    o.mouse_sens = (float)cfg_double("MOUSE_CAMERA");
     cio_input_set_options(&o);
     const char *n = cfg_get("INPUT_PLAYERS");
     int cap = n ? atoi(n) : 1;

@@ -134,6 +134,7 @@ void cursor_apply(void) {
         return;
     }
     cio::input::kbm_set_captured(want);
+    cio::log("input: cursor %s", want ? "captured (mouse camera)" : "released");
 }
 
 void cursor_hook(void) {   // any thread: the window thread applies it at its next event

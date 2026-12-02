@@ -38,6 +38,8 @@ static const CfgMeta metas[] = {
     {"SPIN", "1", "0|1", RESTART},                    // kernel.c: spin-wait gate
     {"HEAP_LAZY", "1", "0|1", RESTART},               // memory.c: heap pages committed on first touch
     {"FRZ_LAZY", "1", "0|1", RESTART},                // memory.c: freeze idle 2 MiB regions with lazy holes
+    {"MOUSE_CAMERA", "0", "0..10", RESTART},          // services/ov_hid.c: the mouse turns the camera (right stick) at this
+                                                      // sensitivity and the window captures the cursor; 0 off
     {"TRACE", "", NULL, RESTART},                     // svc,host,ipc,fs,gfx,perf,sched,audio,present,codec,all
     // nvn/
     {"CALL_REF", "1", "0|1", RESTART},                // CallCommands of a recording without deferred records records a call

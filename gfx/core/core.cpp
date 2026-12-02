@@ -229,8 +229,9 @@ static void dump_passes(CgCore *c, uint64_t batch) {
             n += snprintf(t + n, sizeof t - (size_t)n, " d %#llx/%u/%u fmt %#x %s", (unsigned long long)q.depth.key, q.depth.view.base_level,
                           q.depth.view.base_layer, q.depth.view.format ? q.depth.view.format : q.depth.img.format,
                           q.load_depth == LOAD_CLEAR ? "clear" : "load");
-        core_log(c, "core: dump batch %llu pass %zu begun after %s: %ux%u, %u draws, %u clears in it;%s", (unsigned long long)batch, p,
-                 why[q.begun_by < 6 ? q.begun_by : 0], q.w, q.h, q.draws, q.clears_in_pass, n ? t : " no targets");
+        core_log(c, "core: dump batch %llu pass %zu begun after %s: %ux%u, %u draws, %u clears in it;%s%s", (unsigned long long)batch, p,
+                 why[q.begun_by < 6 ? q.begun_by : 0], q.w, q.h, q.draws, q.clears_in_pass, n ? t : " no targets",
+                 q.elided ? " (left out: its clears went to later passes)" : "");
     }
     for (size_t p = 0; p < s.passes.size(); p++)
         if (s.passes[p].begun_by == SPLIT_DEP)
@@ -503,7 +504,7 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *byt
     size_t nprogs;
     const ProgramSummary *const *sums = programs_summaries(c->progs, &nprogs);
     BuildEnv env = {&c->bt, sums, nprogs, c->cfg.no_target_merge, c->cfg.no_hoist, c->cfg.no_clear_load,
-                    c->cfg.no_version, 0, 0, c->be ? cpu_bytes : nullptr, c->be, c->cfg.no_handles};
+                    c->cfg.no_version, 0, 0, c->be ? cpu_bytes : nullptr, c->be, c->cfg.no_clear_fold, c->cfg.no_handles};
     int slot = c->scratch_slot;
     if (c->scratch) {   // this batch's scratch window, once the batch that had it last is done
         if (c->scratch_fence[slot]) c->be->fence_wait(c->be->self, c->scratch_fence[slot], UINT64_MAX);
@@ -517,7 +518,7 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *byt
     CgCoreFrameStats &f = c->frame;
     f.submits++;
     for (int i = 0; i < n; i++) f.records += bytes[i];
-    f.passes += s.passes.size(), f.draws += s.draws, f.clears_load += s.clears_load, f.clears_in_pass += s.clears_in_pass;
+    f.passes += s.passes.size() - s.passes_elided, f.draws += s.draws, f.clears_load += s.clears_load, f.clears_in_pass += s.clears_in_pass;
     f.dispatches += s.dispatches, f.transfers += s.transfers, f.target_binds += s.target_binds;
     f.target_merges += s.target_merges, f.hoisted += s.hoisted, f.splits_dep += s.splits_dep;
     f.splits_feedback += s.feedback_draws, f.splits_barrier += s.splits_barrier, f.splits_other += s.splits_other, f.load_bytes += s.load_bytes;
@@ -525,6 +526,7 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *byt
     f.versions += s.versions, f.version_draws += s.version_draws, f.version_writebacks += s.version_writebacks;
     f.version_bytes += s.version_bytes, f.version_grows += s.version_grows, f.version_full += s.version_full;
     f.index_bounds += s.index_bounds, f.handle_draws += s.handle_draws, f.handle_unknown += s.handle_unknown;
+    f.clears_folded += s.clears_folded;
     uint64_t v = ++c->fence;
     if (c->scratch && s.scratch_used) c->scratch_fence[slot] = v, c->scratch_slot = (slot + 1) % SCRATCH_SLOTS;
     if (c->be) {
@@ -605,7 +607,7 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
         core_log(c,
                  "core: frame %llu: %llu passes, %llu draws (%llu skipped), %llu set-targets (%llu merged), %llu "
                  "transfers (%llu hoisted), splits %llu dep %llu barrier %llu other, handles read for %llu draws (%llu not), %llu feedback draws, clears %llu as load %llu "
-                 "in pass, versions %llu (%llu draws, %llu grown, %llu back, %.2f MiB, %llu refused: scratch full), %llu draws bounded by their indices, attachments %.2f MiB loaded %.2f MiB stored, barriers %llu (%llu left out), GPU %.3f ms, uploads %.2f MiB (%llu pages, %llu textures "
+                 "in pass %llu folded, versions %llu (%llu draws, %llu grown, %llu back, %.2f MiB, %llu refused: scratch full), %llu draws bounded by their indices, attachments %.2f MiB loaded %.2f MiB stored, barriers %llu (%llu left out), GPU %.3f ms, uploads %.2f MiB (%llu pages, %llu textures "
                  "%.2f MiB, %llu ASTC levels transcoded: %llu as BC, %llu from the cache, %.2f ms), pipelines: %llu draws waited, "
                  "%llu drawn by a stand-in, %.2f ms getting them, geometry emulated: %llu draws (%llu primitives, %llu not made), programs %llu ready %llu pending %llu failed, %llu submits; presents %.2f ms apart on "
                  "average, %.2f ms the longest, %llu over 25 ms (%llu in the run)",
@@ -615,7 +617,7 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
                  (unsigned long long)l.splits_dep, (unsigned long long)l.splits_barrier, (unsigned long long)l.splits_other,
                  (unsigned long long)l.handle_draws, (unsigned long long)l.handle_unknown,
                  (unsigned long long)l.splits_feedback, (unsigned long long)l.clears_load,
-                 (unsigned long long)l.clears_in_pass, (unsigned long long)l.versions,
+                 (unsigned long long)l.clears_in_pass, (unsigned long long)l.clears_folded, (unsigned long long)l.versions,
                  (unsigned long long)l.version_draws, (unsigned long long)l.version_grows,
                  (unsigned long long)l.version_writebacks,
                  l.version_bytes / 1048576.0, (unsigned long long)l.version_full, (unsigned long long)l.index_bounds, l.load_bytes / 1048576.0, l.store_bytes / 1048576.0,

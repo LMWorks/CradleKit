@@ -14,6 +14,10 @@
 //      drew (its reads meet the attachments, or it reads textures through handles the builder cannot name) ends it
 //      there, and so does the next transfer when a draw of the pass read such textures. NVN 2's handles are read from
 //      the bound uniform bytes when the builder knows them (a version's, or CPU bytes the GPU did not write).
+//   9. A pass that only clears (its load actions; no draw, no clear inside it) gives each cleared attachment to the next
+//      pass of the batch that attaches it the same way, as that pass's load action, when nothing between them reads or
+//      writes its bytes and both passes cover the attachment whole (one layer, the same size); a pass whose clears all
+//      went is left out of the schedule.
 //   7. Nothing is elided across passes: every attachment is stored.
 //   8. The back end begins and ends passes with dynamic rendering (no render pass objects).
 // Versions: a uniform update or buffer copy whose bytes earlier draws of the open pass read (Unity writes every
@@ -26,7 +30,7 @@
 // are bound again. What a version cannot express ends the pass as before: a read that crosses an extent's edge,
 // a texture or indirect buffer in an extent, a transfer that reads an extent, a write that meets an attachment or
 // crosses an extent's edge, scratch or the extent table full.
-// The switches (BuildEnv no_*) turn rules 1, 2, 4 and 6 and versions off for the A/B.
+// The switches (BuildEnv no_*) turn rules 1, 2, 4, 6 and 9 and versions off for the A/B.
 #include "core_int.h"
 
 namespace cg {
@@ -37,7 +41,7 @@ void Schedule::reset() {
     splits_dep = splits_feedback = splits_barrier = splits_other = feedback_draws = load_bytes = store_bytes = 0;
     range_merges = 0;
     versions = version_draws = version_writebacks = version_bytes = version_grows = version_full = scratch_used = 0;
-    index_bounds = handle_draws = handle_unknown = 0;
+    index_bounds = handle_draws = handle_unknown = clears_folded = passes_elided = 0;
     chunk = 0, chunk_used = 0;
 }
 
@@ -121,6 +125,12 @@ struct Builder {
     uint8_t next_met = 0;
     uint64_t next_addr = 0, next_size = 0;
     RangeSet reads, writes;    // of the open pass: what its draws read, its attachments
+    // rule 9: attachments that clear-only passes cleared, waiting for a later pass to take the clear
+    struct Cleared {
+        uint32_t pass, slot;   // slot CG_MAX_COLOR: depth and stencil
+        Attach a;
+    };
+    std::vector<Cleared> cleared;
     // bound state the dependency rules read (carried over batches)
     uint32_t &program;
     CgVattr (&vattr)[CG_MAX_VERTEX];
@@ -214,6 +224,16 @@ struct Builder {
         if (p.has_depth)
             s.store_bytes += attach_bytes(p.depth), s.load_bytes += p.load_depth == LOAD_LOAD ? attach_bytes(p.depth) : 0;
         item(IT_END, (uint32_t)open, nullptr);
+        if (!env.no_clear_fold && !p.draws && !p.clears_in_pass) {   // rule 9: its clears may go to a later pass
+            auto whole = [&](const Attach &a) {
+                return a.w == p.w && a.h == p.h && a.img.depth <= 1 && (a.img.layers <= 1 || a.view.layers == 1);
+            };
+            for (uint32_t i = 0; i < p.ncolor; i++)
+                if (p.has_color[i] && p.load[i] == LOAD_CLEAR && whole(p.color[i]) && cleared.size() < 64)
+                    cleared.push_back(Cleared{(uint32_t)open, i, p.color[i]});
+            if (p.has_depth && p.load_depth == LOAD_CLEAR && p.load_stencil == LOAD_CLEAR && whole(p.depth) && cleared.size() < 64)
+                cleared.push_back(Cleared{(uint32_t)open, CG_MAX_COLOR, p.depth});
+        }
         for (int i = 0; i < nalias; i++) {   // the extents' last versions back to the real bytes
             item(IT_REC, 0, mk_copy(alias[i].s, alias[i].lo, alias[i].hi - alias[i].lo));
             s.version_writebacks++, s.version_bytes += alias[i].hi - alias[i].lo;
@@ -262,7 +282,55 @@ struct Builder {
         for (uint32_t i = 0; i < cur.ncolor; i++)
             if (cur.has_color[i]) writes.add(cur.color[i].lo, cur.color[i].hi);
         if (cur.has_depth) writes.add(cur.depth.lo, cur.depth.hi);
+        if (!cleared.empty()) take_clears(s.passes[(size_t)open]);
         return s.passes[(size_t)open];
+    }
+
+    // Rule 9: the waiting clears of the new pass q's attachments become its load actions; a waiting clear whose bytes
+    // q attaches otherwise stays where it is
+    void take_clears(Pass &q) {
+        for (size_t k = 0; k < cleared.size();) {
+            const Cleared &c = cleared[k];
+            int slot = -1, other = 0;
+            for (uint32_t i = 0; i < q.ncolor; i++)
+                if (q.has_color[i] && c.a.lo < q.color[i].hi && q.color[i].lo < c.a.hi) {
+                    if (c.slot < CG_MAX_COLOR && same_attach(q.color[i], c.a) && q.color[i].w == q.w && q.color[i].h == q.h && slot < 0)
+                        slot = (int)i;
+                    else
+                        other = 1;
+                }
+            if (q.has_depth && c.a.lo < q.depth.hi && q.depth.lo < c.a.hi) {
+                if (c.slot == CG_MAX_COLOR && same_attach(q.depth, c.a) && q.depth.w == q.w && q.depth.h == q.h && slot < 0)
+                    slot = CG_MAX_COLOR;
+                else
+                    other = 1;
+            }
+            if (slot < 0 && !other) {
+                k++;
+                continue;
+            }
+            if (slot >= 0 && !other) {
+                Pass &p = s.passes[c.pass];
+                if (slot < CG_MAX_COLOR) {
+                    q.load[slot] = LOAD_CLEAR, q.clear[slot] = p.clear[c.slot], p.has_color[c.slot] = 0;
+                } else {
+                    q.load_depth = q.load_stencil = LOAD_CLEAR, p.has_depth = 0;
+                    q.clear_depth = p.clear_depth, q.clear_stencil = p.clear_stencil;
+                }
+                s.store_bytes -= attach_bytes(c.a);   // (p's store of it; q's load of it is not counted at its close)
+                s.clears_folded++;
+                int left = p.has_depth;
+                for (uint32_t i = 0; i < p.ncolor; i++) left |= p.has_color[i];
+                if (!left) p.elided = 1, s.passes_elided++;
+            }
+            cleared.erase(cleared.begin() + (ptrdiff_t)k);
+        }
+    }
+    // Rule 9: bytes [a, b) read or written: a waiting clear over them must happen where it is
+    void touch_cleared(uint64_t a, uint64_t b) {
+        for (size_t k = 0; k < cleared.size();)
+            if (a < cleared[k].a.hi && cleared[k].a.lo < b) cleared.erase(cleared.begin() + (ptrdiff_t)k);
+            else k++;
     }
 
     // Work that is not a draw: before the open pass when its bytes do not meet the pass's (rule 2), else the pass
@@ -270,6 +338,10 @@ struct Builder {
     void transfer(const CgRecHdr *h, const CgRange *rd, int nrd, const CgRange *wr, int nwr) {
         s.transfers++;
         for (int i = 0; i < nwr; i++) st.gpu_written.add(wr[i].addr, wr[i].addr + wr[i].size);
+        if (!cleared.empty()) {
+            for (int i = 0; i < nrd; i++) touch_cleared(rd[i].addr, rd[i].addr + rd[i].size);
+            for (int i = 0; i < nwr; i++) touch_cleared(wr[i].addr, wr[i].addr + wr[i].size);
+        }
         if (open >= 0 && barrier_pending && open_dynamic_tex) {   // (rule 6: it may write what those draws read)
             Targets keep = cur;
             close(SPLIT_BARRIER);
@@ -538,6 +610,10 @@ struct Builder {
                 for (int sg = 0; sg < CG_STAGES; sg++) has_handles |= ps->st[sg].present && ps->st[sg].tex_dynamic;
             if (has_handles) unknown ? s.handle_unknown++ : s.handle_draws++;
         }
+        if (!cleared.empty()) {   // (rule 9: what the draw reads, or anything when it reads unknown textures)
+            if (unknown) cleared.clear();
+            for (int i = 0; i < nrd && !cleared.empty(); i++) touch_cleared(rd[i].r.addr, rd[i].r.addr + rd[i].r.size);
+        }
         if (open >= 0 && barrier_pending) {   // rule 6: after a barrier, a draw that may sample what the pass drew
             int meet = unknown;
             for (int i = 0; i < nrd && !meet; i++) meet = writes.overlaps(rd[i].r.addr, rd[i].r.addr + rd[i].r.size);
@@ -774,6 +850,7 @@ struct Builder {
         }
         case CG_REC_DISPATCH:
             st.gpu_unknown = 1;   // its writes are not tracked: no CPU bytes are trusted from now on
+            cleared.clear();      // (nor are its reads and writes: rule 9's waiting clears stay where they are)
             // Compute between draws: not hoisted yet (its bindings would have to travel with it); it ends the pass.
             s.dispatches++;
             if (open >= 0) {
@@ -856,6 +933,12 @@ void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, 
         }
     }
     b.close(SPLIT_NONE);
+    if (out->passes_elided) {   // rule 9: the passes whose clears all went elsewhere are not begun
+        size_t k = 0;
+        for (const Item &it : out->items)
+            if (it.kind == IT_REC || !out->passes[it.pass].elided) out->items[k++] = it;
+        out->items.resize(k);
+    }
 }
 
 }   // namespace cg

@@ -1293,6 +1293,93 @@ void handles_test() {
     T_CHECK(all_green);
 }
 
+// Rule 9 on the GPU: target A cleared red in a pass of its own, then a draw into B, then A's left half drawn green:
+// A's clear becomes the last pass's load action (two passes; three with the rule off), and A reads back the same:
+// green on the left, red on the right
+void fold_case(int no_fold, uint8_t *px, uint64_t *passes, uint64_t *folded) {
+    memset(mem, 0, MEM_BYTES);
+    const uint64_t B = IMG_OFF + (64 << 10), VB = 3 << 20;
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.no_clear_fold = no_fold;
+    CgCoreHost hst = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    CgImage ia = image(), ib = image();
+    ib.addr = A(B);
+    CgView vw = whole();
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x48] |= 0xf;
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {mov_imm(0, 0), mov_imm(1, 1), mov_imm(2, 0), mov_imm(3, 1)});
+    CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                         {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+    const uint32_t prog = cg_core_program(c, sc, 2);
+    const float vtx[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    memcpy(mem + VB, vtx, sizeof vtx);
+    dirty = 1;
+    auto bind = [&](const CgImage &i) {
+        CgRecTargets *t = r.put<CgRecTargets>(CG_REC_TARGETS);
+        t->ncolor = 1, t->has_color[0] = 1, t->color[0] = i, t->color_view[0] = vw;
+    };
+    auto scissor = [&](int w) {
+        CgRecScissors *k = r.put<CgRecScissors>(CG_REC_SCISSORS);
+        k->first = 0, k->n = 1, k->r[0][0] = 0, k->r[0][1] = 0, k->r[0][2] = w, k->r[0][3] = 64;
+    };
+    for (int frame = 0; frame < 2; frame++) {   // (the second with the program ready)
+        r.start();
+        CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+        vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
+        CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+        va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+        CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+        vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+        CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+        vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+        CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = prog, pr->stages = 1 | 2;
+        scissor(64);
+        bind(ia);
+        CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+        k->slot = 0, k->mask = 0xf, k->c.f[0] = 1.0f, k->c.f[3] = 1.0f;   // red
+        bind(ib), draw();
+        bind(ia), scissor(32), draw();
+        submit(c);
+    }
+    CgCoreFrameStats last;
+    cg_core_stats(c, &last, nullptr);
+    *passes = last.passes, *folded = last.clears_folded;
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    T_CHECK(cg_core_read_image(c, &ia, &vw, &rg, px, 256, 64 * 256));
+    cg_core_destroy(c);
+}
+void fold_test() {
+    static uint8_t on[64 * 64 * 4], off[64 * 64 * 4];
+    uint64_t p_on = 0, p_off = 0, f_on = 0, f_off = 0;
+    fold_case(0, on, &p_on, &f_on);
+    fold_case(1, off, &p_off, &f_off);
+    printf("t_core_vk: clear fold: %llu passes (%llu with the rule off), %llu folded; left %u %u %u %u, right %u %u %u %u\n",
+           (unsigned long long)p_on, (unsigned long long)p_off, (unsigned long long)f_on, on[0], on[1], on[2], on[3],
+           on[4 * 63], on[4 * 63 + 1], on[4 * 63 + 2], on[4 * 63 + 3]);
+    T_EQ_U64(p_on, 2);
+    T_EQ_U64(p_off, 3);
+    T_EQ_U64(f_on, 1);
+    T_EQ_U64(f_off, 0);
+    int ok = 1;
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++) {
+            const uint8_t *q = on + 4 * (64 * y + x);
+            ok &= x < 32 ? q[0] == 0 && q[1] == 255 && q[2] == 0 && q[3] == 255 : q[0] == 255 && q[1] == 0 && q[2] == 0 && q[3] == 255;
+        }
+    T_CHECK(ok);
+    T_CHECK(!memcmp(on, off, sizeof on));
+}
+
 // The samples-passed counter (CG_REC_COUNTER, vk_query.cpp): a full-target triangle passes 64 x 64 samples. Reports
 // in command order over batches: counts since the last reset, the carry over batches, and the first report past draws
 // that were not counted (a batch's trailing draws, while the game has always reset first) unknown, the later ones not.
@@ -3019,6 +3106,7 @@ int main(void) {
     bindless_cbuf_test();
     graphics_c0_test();
     handles_test();
+    fold_test();
     occlusion_test();
     guest_pages_2level_test();
     pool_remove_purges_images_test();

@@ -96,11 +96,11 @@ void scissor(int x, int y, int ww, int hh) {
 
 const uint64_t SCR = 0x8000000, SCR_BYTES = 1 << 20;
 
-Schedule run(int no_merge = 0, int no_hoist = 0, int no_clear = 0, int versions = 0, int no_handles = 0) {
+Schedule run(int no_merge = 0, int no_hoist = 0, int no_clear = 0, int versions = 0, int no_handles = 0, int no_fold = 0) {
     cg_rec_end(&w);
     T_CHECK(cg_rec_valid(buf, w.used));
     BuildEnv env = {&bt, progs, 5, no_merge, no_hoist, no_clear, 0, versions ? SCR : 0, versions ? SCR + SCR_BYTES : 0,
-                    cpu_bytes, nullptr, no_handles};
+                    cpu_bytes, nullptr, no_fold, no_handles};
     Schedule s;
     BuildState st;   // each program starts from NVN's defaults
     const void *r[1] = {buf};
@@ -384,6 +384,82 @@ void rule6_barrier() {
     bt.set_texture(11, nullptr, nullptr), bt.set_texture(12, nullptr, nullptr);
 }
 
+// Rule 9: a pass that only clears gives its clears to the next pass that attaches the same images, and is left out
+// when all went; anything that reads or writes those bytes in between keeps the clear where it was.
+size_t begun(const Schedule &s) {   // passes the back end begins
+    size_t n = 0;
+    for (const Item &it : s.items) n += it.kind == IT_BEGIN;
+    T_EQ_U64(n, s.passes.size() - s.passes_elided);
+    return n;
+}
+void rule9_fold() {
+    CgImage a = image(RT, 64, 64), b = image(RT2, 64, 64), small = image(TEX + 0x100000, 32, 32);
+    CgView v = whole();
+    // clear A alone, draw into B, then draw into A: A's clear is the last pass's load action
+    start();
+    program();
+    targets(&a), clear_color(0);
+    targets(&b), draw();
+    targets(&a), draw();
+    Schedule s = run();
+    T_EQ_U64(begun(s), 2);
+    T_EQ_U64(s.clears_folded, 1);
+    T_EQ_U64(s.passes[2].load[0], LOAD_CLEAR);
+    T_CHECK(s.passes[0].elided);
+    Schedule off = run(0, 0, 0, 0, 0, 1);
+    T_EQ_U64(begun(off), 3);
+    T_EQ_U64(off.passes[2].load[0], LOAD_LOAD);
+    // each target cleared alone, then both drawn together (Unreal's G-buffer): one pass
+    start();
+    program();
+    targets(&a), clear_color(0);
+    targets(&b), clear_color(0);
+    targets(&a, &b), draw();
+    s = run();
+    T_EQ_U64(begun(s), 1);
+    T_EQ_U64(s.clears_folded, 2);
+    T_CHECK(s.passes[2].load[0] == LOAD_CLEAR && s.passes[2].load[1] == LOAD_CLEAR);
+    T_EQ_U64(s.load_bytes, 0);
+    // both cleared together, then only A drawn: A's clear moves, the first pass stays for B's
+    start();
+    program();
+    targets(&a, &b), clear_color(0), clear_color(1);
+    targets(&a), draw();
+    s = run();
+    T_EQ_U64(begun(s), 2);
+    T_EQ_U64(s.clears_folded, 1);
+    T_CHECK(!s.passes[0].elided && !s.passes[0].has_color[0] && s.passes[0].has_color[1]);
+    // a draw sampling A in between: the clear stays
+    bt.set_texture(13, &a, &v);
+    start();
+    program();
+    targets(&a), clear_color(0);
+    targets(&b), tex(13), draw();
+    targets(&a), draw();
+    s = run();
+    T_EQ_U64(begun(s), 3);
+    T_EQ_U64(s.clears_folded, 0);
+    bt.set_texture(13, nullptr, nullptr);
+    // a transfer writing A in between: the clear stays
+    start();
+    program();
+    targets(&a), clear_color(0);
+    targets(&b), draw();
+    update(RT + 64, 16);
+    targets(&a), draw();
+    s = run();
+    T_EQ_U64(begun(s), 3);
+    T_EQ_U64(s.clears_folded, 0);
+    // a later pass smaller than A (another attachment of 32x32): its clear would not cover A, so it stays
+    start();
+    program();
+    targets(&a), clear_color(0);
+    targets(&a, &small), draw();
+    s = run();
+    T_EQ_U64(begun(s), 2);
+    T_EQ_U64(s.clears_folded, 0);
+}
+
 // Runs a schedule on a model of memory (the uniform bytes at UB and scratch): updates and copies in item order, and
 // every draw takes the bytes of its fragment uniform slot 0 as bound. log: what the draws read, one block each.
 struct Model {
@@ -626,6 +702,7 @@ int main(void) {
     rule4_clear();
     rule5_feedback();
     rule6_barrier();
+    rule9_fold();
     versions();
     index_bounds();
     ranges();

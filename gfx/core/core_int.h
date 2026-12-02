@@ -193,6 +193,7 @@ struct Pass {
     uint32_t clear_stencil;
     uint32_t w, h;
     uint32_t draws, clears_in_pass;
+    uint8_t elided;          // rule 9: its clears all went to later passes; not encoded (no IT_BEGIN / IT_END)
     uint8_t begun_by;        // SPLIT_*: why the pass before it ended (SPLIT_NONE: it is the batch's first)
     // SPLIT_DEP: the work that ended the pass before, the range of it that met that pass, and what it met
     uint16_t split_op;
@@ -219,6 +220,7 @@ struct BuildEnv {
     // gpu_written). NULL: no CPU bytes.
     const uint8_t *(*cpu_bytes)(void *user, uint64_t addr, uint64_t size);
     void *cpu_user;
+    int no_clear_fold;   // rule 9 off: a pass that only clears is kept
     int no_handles;   // rule 6 off: NVN 2's handles are not read, and a barrier ends a pass with a draw that has them
 };
 struct Schedule {
@@ -230,6 +232,7 @@ struct Schedule {
     uint64_t range_merges;
     uint64_t versions, version_draws, version_writebacks, version_bytes, version_grows, version_full;
     uint64_t handle_draws, handle_unknown;   // draws with NVN 2's handles: all read (rule 6), and not all
+    uint64_t clears_folded, passes_elided;   // rule 9: clears moved into a later pass, clear-only passes left out
     uint64_t index_bounds;   // indexed draws whose vertex reads were bounded by their indices   // transfers versioned, draws bound to
                                                                            // versions, extents written back, bytes copied
     uint64_t scratch_used;   // past scratch_lo

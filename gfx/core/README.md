@@ -48,12 +48,19 @@ and a schedule (`Item`: pass begin, pass end, record) that the back end encodes 
    bound range of its stages.
 4. A clear is the pass's load action when no work went into the pass yet, all channels are cleared and the scissor
    covers the attachment; otherwise it is recorded in the pass. A clear of targets replaced before any work still
-   makes its pass.
+   makes its pass (rule 9 may then give that clear to a later pass).
 5. A draw sampling an attachment of its own pass is counted (`feedback_draws`); the snapshot or feedback-loop path is
    not written yet.
 7. Nothing is elided across passes: every attachment is stored.
 8. Passes are dynamic rendering (no render pass objects).
-
+9. A pass that only clears (load actions, no draw and no clear inside it) gives each cleared attachment to the next
+   pass of the batch that attaches it with the same view, as that pass's load action, when nothing between them
+   reads or writes its bytes (a draw's reads, a draw with textures the builder cannot name, a transfer, any dispatch,
+   another pass over them) and both passes cover it whole (one layer; the attachment as large as each pass's render
+   area, which a load action clears). A pass whose clears all went is left out (`Pass.elided`, no begin or end in the
+   schedule). Unreal clears its G-buffer targets one binding at a time and then binds them together: on Orbitals'
+   cutscene 6 of 101 passes a frame. nxnative's lazy clears do the same on Metal (`lc_push`, "Lazy clears folded into
+   the next pass").
 6. A game barrier inside a pass does not end it by itself; it is pending. The next draw of the pass that may sample
    what the pass drew ends the pass there (`SPLIT_BARRIER`): one whose reads meet the pass's attachments, or one that
    reads textures the builder cannot name. A draw's textures through NVN 2's handles (its uniform data:
@@ -99,7 +106,7 @@ indexed draws bounded by their indices.
 ### Switches
 
 Each rule with a switch is on by default; the core's settings turn it off for the A/B (in `hos`: `CORE_TARGET_MERGE=0`,
-`CORE_HOIST=0`, `CORE_CLEAR_LOAD=0`, `CORE_VERSION=0`, `CORE_HANDLES=0` (rule 6 off: no handle is read and the
+`CORE_HOIST=0`, `CORE_CLEAR_LOAD=0`, `CORE_VERSION=0`, `CORE_CLEAR_FOLD=0` (rule 9), `CORE_HANDLES=0` (rule 6 off: no handle is read and the
 barrier ends a pass whose draws have such handles at once); the back end's `CORE_NARROW_BARRIERS=0`), and `gfx/tests/t_core_pass.cpp` runs each rule both ways (a check
 fails when the rule is off). For versions it also runs both schedules on a model of memory and checks that every draw
 read the same bytes and that the real bytes end the same; `t_core_vk` does the same on a GPU, and runs narrow

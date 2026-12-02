@@ -112,7 +112,9 @@ Checked on hand-made stages (`tests/t_shader_api.c`) and on Raging Loop 1.0.0's 
 patched Ryujinx (`DecoderAmpere.cs`, `InstEmitAmpere*.cs`, MIT; after Mesa NAK's `sm70_encode.rs`), where it and Eden
 agree the semantics are Eden's Maxwell ones (rounding and denormal controls, F2I's bounds, the texture forms); each file
 names its sources. The lowering's empirical rules that still apply (bank 24 read as 17, the LDS and LDSM subgroup
-barriers, a[0x5c], CSMTEST false) are kept, named so in the code.
+barriers, a[0x5c], CSMTEST false) are kept, named so in the code. Banks 24 to 29 are the push blocks 0 to 5, all in
+bank 17 at 0x100 apart: 24 the graphics stages' push constants, 25 + i graphics stage i's buffer entries (vertex 0,
+hull or mesh 1, domain 2, geometry 3, pixel 4; nxnative shaders.md "NVN2 graphics stages' buffer banks").
 
 **Control flow** (`control_flow.cpp`): Eden's Maxwell analysis restructured for 16-byte instructions, building the
 same `Flow::CFG` the structured control flow pass takes (`Location::Raw`). BRA / EXIT / KILL take guard AND the

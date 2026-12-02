@@ -58,7 +58,8 @@ pools (gfx/core/README.md), compute dispatches run with c0 packed per dispatch (
 stages get their c0 (`gfx_c0_fill`: storage buffer tables, point size, sample positions) whenever it changes
 (`put_graphics_c0`), and storage buffers in graphics stages go through the guest page table. Orbitals (2026-12-01, M4 KosmicKrisp and RTX 4060) draws its
 interface (the photosensitivity warning, the start prompt, the controller icons) but not the Unreal logo, the title
-logo or the background; NVN 1's image slots and NVN 2's graphics push constants are not given to the core yet.
+logo or the background; NVN 1's image slots are not given to the core yet. NVN 2's graphics push blocks go to the
+graphics stages as bank 17 (`put_graphics_push`), where the translator reads banks 24 to 29.
 From DKB Recomp's runtime, in the order they are needed: the Vulkan back end (with the window on `io/window` and the
 shaders through `gfx/shader`),
 the movie decoders beyond H.264 + AAC in CPU output (`services/ov_movie.c`: VP9, the native texture mode; `nn::codec`'s GPU route, `GetDecoderImagePoolNativeImageHandle`, in `services/ov_codec_video.c`), the software keyboard on `io/`, the probes that were game-free (kernel, IPC, the fs save

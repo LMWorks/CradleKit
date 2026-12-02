@@ -127,10 +127,13 @@ public:
     void RequireFloat64(std::string_view what) const;
 
     // ---- constant buffers
-    // NVN 2 banks as the translator's reflection names them: 0-17 as they are, 24 (the graphics stages' push
-    // constants, which the console's driver leaves unbound where a program reads it unasked) as 17, as the lowering
-    // read it; the stage buffer banks past 24 are refused
+    // NVN 2 banks as the translator's reflection names them: 0-17 as they are; the push blocks as 17, block b at
+    // b * 0x100 (BankBase): 24 is block 0 (the graphics stages' push constants, which the console's driver leaves
+    // unbound where a program reads it unasked), and graphics stage i's buffer bank 25 + i is block 1 + i, the entries
+    // the game pushes for that stage (nxnative shaders.md "NVN2 graphics stages' buffer banks (c[25] to c[29]) are
+    // push blocks": vertex 0, hull or mesh 1, domain 2, geometry 3, pixel 4); others past 17 are refused
     [[nodiscard]] u32 Bank(u32 bank) const;
+    [[nodiscard]] u32 BankBase(u32 bank) const;
     [[nodiscard]] IR::U32 Cbuf(u32 bank, u32 byte_offset);
     // cx[UR][index + offset]: the bindless constant buffer whose 64-bit handle a uniform register pair holds
     // (bits 0-44 the address >> 4), read from global memory (Ryujinx's ABindlessConstant)

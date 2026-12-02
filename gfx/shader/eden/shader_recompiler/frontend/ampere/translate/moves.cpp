@@ -80,6 +80,7 @@ void Visitor::Ldc() {
     // The address modes (CUDA probes on Ada: LDC c[0x3][R] patched, Ra's high half naming banks and offsets near 64 KiB):
     // .IL (1) Ra + offset in a flat space of the banks (bank + its bits 16-31); .IS (2) and .ISL (3) the bank plus Ra's
     // high half, Ra's low half plus the offset within it, 0 past 64 KiB
+    const u32 base{BankBase(x.Bits(54, 5))};   // (a push block's place in bank 17)
     if (mode == 1) {
         const IR::U32 address{ir.IAdd(reg, ir.Imm32(static_cast<s32>(x.SBits(38, 16))))};
         bank = ir.IAdd(ir.BitFieldExtract(address, ir.Imm32(16u), ir.Imm32(16u)), ir.Imm32(Bank(x.Bits(54, 5))));
@@ -92,6 +93,9 @@ void Visitor::Ldc() {
     } else {
         bank = ir.Imm32(Bank(x.Bits(54, 5)));
         offset = x.Ra() == RZ ? ir.Imm32(x.Bits(38, 16)) : IR::U32{ir.IAdd(reg, ir.Imm32(static_cast<s32>(x.SBits(38, 16))))};
+    }
+    if (base) {
+        offset = ir.IAdd(offset, ir.Imm32(base));
     }
     const auto ranged = [&](const IR::U32& v) {
         return mode >= 2 ? IR::U32{ir.Select(in_range, v, ir.Imm32(0u))} : v;
@@ -127,9 +131,10 @@ void Visitor::Uldc() {
         return;
     }
     const IR::U32 bank{ir.Imm32(Bank(x.Bits(54, 5)))};
+    const u32 base{BankBase(x.Bits(54, 5))};   // (a push block's place in bank 17)
     const IR::U32 offset{x.Opcode() == Op::ULDC_INDEXED
-                             ? IR::U32{ir.IAdd(UR(x.Bits(24, 6)), ir.Imm32(static_cast<s32>(x.SBits(38, 16))))}
-                             : ir.Imm32(x.Bits(38, 16))};
+                             ? IR::U32{ir.IAdd(UR(x.Bits(24, 6)), ir.Imm32(static_cast<s32>(x.SBits(38, 16) + base)))}
+                             : ir.Imm32(x.Bits(38, 16) + base)};
     if (size == 5) {
         const IR::Value vector{ir.GetCbuf(bank, offset, 64, false)};
         if (rd != URZ) {

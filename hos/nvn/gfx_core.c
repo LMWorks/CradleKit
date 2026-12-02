@@ -297,6 +297,26 @@ static void put_graphics_c0(void) {
     }
 }
 
+// NVN 2's graphics push blocks (PushGraphicsConstants(block, offset, size, data)): the stages read them as bank 24 and
+// stage i's buffer entries as bank 25 + i, block 1 + i, both through the translator's bank 17, block b at b * 0x100
+// (gfx/shader Visitor::Bank; nxnative shaders.md "NVN2 graphics stages' buffer banks (c[25] to c[29]) are push
+// blocks"). Given inline to each bound graphics stage before a draw after a push, up to the highest block pushed
+#define GFX_PUSH_BANK 17
+#define GFX_PUSH_BLOCK 0x100u
+static uint32_t gfx_push[NVN2_ROOT_TABLES][NVN2_ROOT_WORDS];
+static uint32_t gfx_push_blocks, gfx_push_dirty;   // blocks given (the highest pushed + 1); stages to give them to
+static void put_graphics_push(void) {
+    for (int st = 0; st < CG_STAGES; st++) {
+        if (!(gfx_push_dirty >> st & 1) || !bound_stage[st].present) continue;
+        const uint32_t size = gfx_push_blocks * GFX_PUSH_BLOCK;
+        CgRecConst *r = cg_rec_put(&w, CG_REC_CONST, sizeof *r + size);
+        if (!r) return;
+        gfx_push_dirty &= ~(1u << st);
+        r->stage = st, r->bank = GFX_PUSH_BANK, r->size = size;
+        memcpy(r + 1, gfx_push, size);
+    }
+}
+
 static uint8_t *arena;
 static size_t arena_cap;
 static int64_t copy_row_stride, copy_img_stride;   // SetCopyRowStride / SetCopyImageStride, in command order
@@ -524,14 +544,18 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             }
             break;
         }
-        case OP_PUSH_CONST: {   // NVN 2 compute's root tables (c0); the graphics pipeline's: not yet
+        case OP_PUSH_CONST: {   // NVN 2's push blocks: compute's in its c0 (put_c0), the graphics stages' bank 17
             const p_push_const *s = a;
-            if (!s->compute || (unsigned)s->table >= NVN2_ROOT_TABLES || s->offset < 0 || s->bytes < 0 ||
-                s->offset % 4 || s->offset / 4 + s->bytes / 4 > NVN2_ROOT_WORDS || s->bytes / 4 > 64) {
+            if ((unsigned)s->table >= NVN2_ROOT_TABLES || s->offset < 0 || s->bytes < 0 || s->offset % 4 ||
+                s->offset / 4 + s->bytes / 4 > NVN2_ROOT_WORDS || s->bytes / 4 > 64) {
                 unsupported[h->op]++;
                 break;
             }
-            memcpy(&cs_roots[s->table][s->offset / 4], s->w, (size_t)s->bytes / 4 * 4);
+            memcpy(&(s->compute ? cs_roots : gfx_push)[s->table][s->offset / 4], s->w, (size_t)s->bytes / 4 * 4);
+            if (!s->compute) {
+                if ((uint32_t)s->table + 1 > gfx_push_blocks) gfx_push_blocks = (uint32_t)s->table + 1;
+                gfx_push_dirty = GFX_GRAPHICS_STAGES;
+            }
             break;
         }
         case OP_STENCIL: {
@@ -567,6 +591,7 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
         }
         case OP_DRAW: {
             put_graphics_c0();
+            put_graphics_push();
             const p_draw *s = a;
             CgRecDraw *r = PUT(CG_REC_DRAW, CgRecDraw);
             if (r) *r = (CgRecDraw){s->prim, s->first, s->count, s->base_instance, s->instances ? s->instances : 1, 0};
@@ -574,6 +599,7 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
         }
         case OP_DRAW_IDX: {
             put_graphics_c0();
+            put_graphics_push();
             const p_draw_idx *s = a;
             CgRecDrawIdx *r = PUT(CG_REC_DRAW_IDX, CgRecDrawIdx);
             if (r)
@@ -583,6 +609,7 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
         }
         case OP_DRAW_IDX_IND: {
             put_graphics_c0();
+            put_graphics_push();
             const p_draw_idx_ind *s = a;
             CgRecDrawIdxInd *r = PUT(CG_REC_DRAW_IDX_IND, CgRecDrawIdxInd);
             if (r) *r = (CgRecDrawIdxInd){s->prim, s->itype, s->ibuf, s->ind};
@@ -590,6 +617,7 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
         }
         case OP_DRAW_MESH: {   // (NVN 2: the bound program's task and mesh stages)
             put_graphics_c0();
+            put_graphics_push();
             const p_draw_mesh *s = a;
             CgRecDrawMesh *r = PUT(CG_REC_DRAW_MESH, CgRecDrawMesh);
             if (r) *r = (CgRecDrawMesh){s->kind, s->x, s->y, s->z, s->draws, s->stride, s->ind, s->count};

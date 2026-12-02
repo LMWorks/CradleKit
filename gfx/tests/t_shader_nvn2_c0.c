@@ -4,7 +4,8 @@
 // textures, separate samplers, images), the end checked against the control section's +0xba; a compute stage whose
 // storage entry lies past a second push block is translated with that entry as its buffer's address. A bindless
 // constant buffer read (cx[UR][offset]) takes its pair as a handle in the hardware's layout only when a bit at 45 or
-// above is set, else as a plain address (a run-time choice: OpSelect).
+// above is set, else as a plain address (a run-time choice: OpSelect). A pixel stage's push constants (bank 24) and its
+// buffer bank (29, pixel stage 4's) are the push blocks 0 and 5 of bank 17.
 // From C, so the interface is checked to be C.
 #include <stdlib.h>
 #include <string.h>
@@ -128,8 +129,34 @@ static void bindless_cbuf_test(void) {
     cg_shader_free(r);
 }
 
+// A pixel stage: LDC R0, c[24][0x8]; LDC R1, c[29][0x10]; MOV R2, R3 = 0; EXIT (colour target 0)
+static void push_block_test(void) {
+    static const uint32_t prog[6][4] = {LDC(0, 24, 0x8, 0), LDC(1, 29, 0x10, 0), LDC(2, 1, 0, 0), LDC(3, 1, 0, 0), EXIT_BRA};
+    uint8_t ctl[CG_SHADER_CONTROL_SIZE], code[0x80 + sizeof prog];
+    const uint32_t bytes = 0x80 + sizeof prog;
+    memset(ctl, 0, sizeof ctl);
+    memset(code, 0, 0x80);
+    put32(ctl, 0, 0x98761234);
+    put32(ctl, 4, 0xc9);
+    put32(ctl, 0x38, bytes), put32(ctl, 0x40, bytes), put32(ctl, 0x44, bytes);
+    put16(ctl, 0x56, CG_SHADER_FRAGMENT);
+    put32(code, 0, 2u | 3u << 5 | 5u << 10);   // (a pixel stage's header: colour target 0 written)
+    put32(code, 0x48, 0xf);
+    memcpy(code + 0x80, prog, sizeof prog);
+    const CgShaderCode c = {ctl, code, bytes, 0};
+    CgShaderResult *r = NULL;
+    const CgShaderStatus st = cg_shader_translate(&c, NULL, NULL, 0, &r);
+    if (st != CG_SHADER_OK) printf("push blocks: %s\n", cg_shader_reason(r));
+    T_EQ_U64(st, CG_SHADER_OK);
+    const CgShaderReflection *rf = cg_shader_reflection(r);
+    T_CHECK(rf && (rf->constant_buffers >> 17 & 1));
+    T_EQ_U64(rf ? rf->constant_buffer_sizes[17] : 0, 0x520);   // (block 5 + 0x10, 4 bytes, rounded to 16)
+    cg_shader_free(r);
+}
+
 int main(void) {
     layout_tests();
+    push_block_test();
     storage_entry_test();
     bindless_cbuf_test();
     return T_DONE();

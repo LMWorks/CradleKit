@@ -185,7 +185,7 @@ std::pair<Src, Src> Visitor::Second(bool uniform, bool neg, bool abs) {
 }
 
 u32 Visitor::Bank(u32 bank) const {
-    if (bank == 24) {
+    if (bank >= 24 && bank <= 29) {
         return 17;
     }
     if (bank > 17) {
@@ -194,8 +194,12 @@ u32 Visitor::Bank(u32 bank) const {
     return bank;
 }
 
+u32 Visitor::BankBase(u32 bank) const {
+    return bank >= 24 && bank <= 29 ? (bank - 24) * 0x100 : 0;
+}
+
 IR::U32 Visitor::Cbuf(u32 bank, u32 byte_offset) {
-    return ir.GetCbuf(ir.Imm32(Bank(bank)), ir.Imm32(byte_offset));
+    return ir.GetCbuf(ir.Imm32(Bank(bank)), ir.Imm32(byte_offset + BankBase(bank)));
 }
 
 IR::U32 Visitor::BindlessCbuf(u32 ureg, const IR::U32& index, s32 offset) {

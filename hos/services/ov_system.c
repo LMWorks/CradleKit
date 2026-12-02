@@ -366,7 +366,12 @@ static void observe(Cpu *c, const char *name) {
 }
 static void obs_os_initialize(Cpu *c) { observe(c, "nnosInitialize"); }
 static void obs_sdk_initialize(Cpu *c) { observe(c, "nninitInitializeSdkModule"); }
-static void obs_startup(Cpu *c) { observe(c, "nninitStartup"); }
+// The game's arguments are in place before nninitStartup, as on hardware (core/game_args.c: Unreal reads its memory
+// and NVN options there)
+static void obs_startup(Cpu *c) {
+    game_args_apply(c);
+    observe(c, "nninitStartup");
+}
 static void obs_main(Cpu *c) { observe(c, "nnMain"); }
 
 // Result os::AllocateAddressRegion(uintptr_t *out, size_t size)

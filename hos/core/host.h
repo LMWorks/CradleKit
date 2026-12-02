@@ -218,6 +218,9 @@ const char *ldr_describe(uint64_t a, char *buf, int n);    // "main+0x1234 (symb
 // ---- engine facts (core/engine_ue.c; lift/rt/engine_facts.h, hos/engines/README.md)
 uint64_t engine_fact(const char *name, const char **module);   // guest address of the named fact, 0 if none
 void engine_ue_present(void);                              // every present: Unreal's console variables (UE_FPS, ...)
+// ---- game arguments (core/game_args.c): GAME_ARGS to nn::os right before nninitStartup (services/ov_system.c)
+int game_args_layout(const char *line, uint8_t *mem, uint64_t guest, uint64_t n);   // argv in mem; argc or 0
+void game_args_apply(Cpu *c);
 uint8_t *ldr_read_verified(const char *dir, const char *file, size_t *len);   // whole file, SHA-256 checked against
                                                            // modules.c (fatal on mismatch); free() it
 

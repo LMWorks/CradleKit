@@ -111,5 +111,6 @@ uint64_t cg_image_key(const CgImage *img) {
     mix(img->addr, 8), mix(img->size, 8), mix(img->layer_size, 8), mix(img->format, 4), mix(img->target, 4);
     mix(img->width, 4), mix(img->height, 4), mix(img->depth, 4), mix(img->levels, 4), mix(img->layers, 4);
     mix(img->samples, 4), mix(img->stride, 4), mix(img->linear, 1), mix(img->tile_h, 1), mix(img->tile_d, 1);
+    mix(img->gob_order, 1);
     return h;
 }

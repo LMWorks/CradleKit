@@ -38,9 +38,14 @@ typedef struct CgImage {
     uint32_t stride;          // pitch images: bytes a row
     uint8_t linear;           // pitch storage instead of block-linear
     uint8_t tile_h, tile_d;   // block-linear: log2 of the block height and depth in GOBs (level 0)
-    uint8_t pad_;
+    uint8_t gob_order;        // block-linear: the byte order inside a GOB, CG_GOB_* (0: the Tegra X1's)
     uint32_t flags;           // NVNtextureFlags
 } CgImage;
+
+// The byte order inside a 64 x 8 GOB. Switch 2 swaps offset bits 5 and 6 of the Tegra X1's: bit 5 comes from row bit 1
+// and bit 6 from x bit 4 (eden-nx2 NativeGobOffset, as the earlier Orbitals port found; with the X1 order its textures
+// came out in interleaved 16-byte strips).
+enum { CG_GOB_TX1 = 0, CG_GOB_SWITCH2 = 1 };
 
 // A view of an image: a range of levels and layers, a format and target to read it as, a swizzle
 typedef struct CgView {

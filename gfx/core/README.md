@@ -13,7 +13,7 @@ data in `CgCoreConfig`. A core can be destroyed and made again in the same proce
 | `core.cpp` | The `CgCore` object: settings, the pools' table, programs, one pass build per batch, the back end, fences, the frame counters and their periodic log line |
 | `rec.cpp` | The recording format: writer, checker, op names, the image key |
 | `pass.cpp` | The pass builder and its byte-exact dependency tracking (pure logic) |
-| `blocklinear.cpp` | The Tegra block-linear layout (levels, GOB order, swizzle both ways, CPU texel access), the byte-range set, the pools' table (texture and sampler entries by id) |
+| `blocklinear.cpp` | The Tegra block-linear layout (levels, GOB order: the Tegra X1's or Switch 2's by `CgImage.gob_order`, swizzle both ways, CPU texel access), the byte-range set, the pools' table (texture and sampler entries by id) |
 | `format.cpp` | What the core needs of an NVN format (block size, bytes, kind) |
 | `program.cpp`, `program.h` | Programs: stage copies, background translation through `gfx/shader`, the back end's build, the pipeline key |
 | `pipeline.cpp`, `pipeline.h` | Pipelines for devices without fully dynamic state: the key, the build thread, the disk cache, the fault table, the stand-ins' key (backend-neutral) |

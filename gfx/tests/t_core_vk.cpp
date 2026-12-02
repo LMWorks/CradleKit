@@ -353,6 +353,48 @@ void astc() {
     cg_core_destroy(c);
 }
 
+// Block-linear upload in both GOB orders: one GOB of RGBA8 (16x8 texels) written at offsets computed here by hand
+// (not through the core's bl_offset), copied into the linear image and read back. Each texel holds its own x and y.
+void gob_order_upload_test() {
+    memset(mem, 0, MEM_BYTES);
+    CgCore *c = make(0);
+    for (int order = 0; order < 2; order++) {
+        CgImage t;
+        memset(&t, 0, sizeof t);
+        t.addr = A((2 << 20) + (uint64_t)order * 4096), t.width = 16, t.height = 8, t.depth = 1, t.levels = 1;
+        t.layers = 1, t.format = 0x25, t.target = 1, t.size = 512, t.layer_size = 512, t.gob_order = (uint8_t)order;
+        uint8_t *g = (uint8_t *)(uintptr_t)t.addr;
+        for (uint32_t y = 0; y < 8; y++)
+            for (uint32_t xb = 0; xb < 64; xb++) {
+                uint32_t o = order ? (xb % 64 / 32) * 256 + (y % 8 / 4) * 128 + (xb % 32 / 16) * 64 + (y % 4 / 2) * 32 +
+                                         (y % 2) * 16 + xb % 16
+                                   : (xb % 64 / 32) * 256 + (y % 8 / 2) * 64 + (xb % 32 / 16) * 32 + (y % 2) * 16 + xb % 16;
+                uint32_t x = xb / 4, ch = xb % 4;
+                g[o] = (uint8_t)(ch == 0 ? x : ch == 1 ? y : ch == 2 ? 0x40 + order : 0xff);
+            }
+        dirty = 1;
+        r.start();
+        CgRecCopyImage *k = r.put<CgRecCopyImage>(CG_REC_COPY_I2I);
+        k->src = t, k->dst = image(), k->sv = whole(), k->dv = whole();
+        k->sr = CgRegion{0, 0, 0, 16, 8, 1}, k->dr = CgRegion{0, 0, 0, 16, 8, 1};
+        submit(c);
+        static uint8_t px[64 * 64 * 4];
+        CgImage i = image();
+        CgView v = whole();
+        CgRegion rg = {0, 0, 0, 64, 64, 1};
+        T_CHECK(cg_core_read_image(c, &i, &v, &rg, px, 256, sizeof px));
+        int ok = 1;
+        for (uint32_t y = 0; y < 8; y++)
+            for (uint32_t x = 0; x < 16; x++) {
+                const uint8_t *p = px + (uint64_t)y * 256 + x * 4;
+                ok &= p[0] == x && p[1] == y && p[2] == 0x40 + order && p[3] == 0xff;
+            }
+        if (!ok) printf("t_core_vk: GOB order %d: texels out of place\n", order);
+        T_CHECK(ok);
+    }
+    cg_core_destroy(c);
+}
+
 // ASTC re-encoded as BC (the policy's large textures; astc_all lowers the finer blocks' threshold to 2 MB) and the
 // disk cache: a 1024x1024 4x4-block texture of four void-extent quadrants, copied into the RGBA8 image and read back;
 // the second core finds every level in the cache and draws the same.
@@ -2806,6 +2848,7 @@ int main(void) {
     narrow_barriers(0);
     narrow_barriers(1);
     astc();
+    gob_order_upload_test();
     mem_modes();
     readback_order(CG_MEM_MIRROR);
     readback_order(CG_MEM_IMPORT);

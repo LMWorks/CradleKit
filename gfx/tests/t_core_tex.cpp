@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The core's block-linear layout (gfx/core/blocklinear.cpp): GOB byte order by hand, level offsets against the
-// driver's sizes for a few shapes, and swizzle / deswizzle / texel access round trips.
+// The core's block-linear layout (gfx/core/blocklinear.cpp): GOB byte order by hand (Tegra X1 and Switch 2), level
+// offsets against the driver's sizes for a few shapes, and swizzle / deswizzle / texel access round trips.
 #include <stdlib.h>
 #include <string.h>
 
@@ -33,6 +33,28 @@ int main(void) {
     T_EQ_U64(bl_offset(L, 32, 0, 0), 256);
     T_EQ_U64(bl_offset(L, 0, 2, 0), 64);
     T_EQ_U64(bl_offset(L, 63, 7, 0), 511);
+    // Switch 2 (gob_order 1) swaps bits 5 and 6: (x&32)<<3 | (y&4)<<5 | (x&16)<<2 | (y&2)<<4 | (y&1)<<4 | (x&15)
+    CgImage g2 = g;
+    g2.gob_order = CG_GOB_SWITCH2;
+    T_CHECK(level_layout(&g2, 0, &L));
+    T_EQ_U64(L.size, 512);
+    T_EQ_U64(bl_offset(L, 15, 0, 0), 15);
+    T_EQ_U64(bl_offset(L, 0, 1, 0), 16);
+    T_EQ_U64(bl_offset(L, 0, 2, 0), 32);
+    T_EQ_U64(bl_offset(L, 16, 0, 0), 64);
+    T_EQ_U64(bl_offset(L, 0, 4, 0), 128);
+    T_EQ_U64(bl_offset(L, 32, 0, 0), 256);
+    T_EQ_U64(bl_offset(L, 16, 3, 0), 64 + 32 + 16);
+    T_EQ_U64(bl_offset(L, 63, 7, 0), 511);
+    T_CHECK(cg_image_key(&g) != cg_image_key(&g2));
+    {   // every byte of the GOB is hit once
+        uint8_t hit[512] = {0};
+        for (uint32_t y = 0; y < 8; y++)
+            for (uint32_t x = 0; x < 64; x++) hit[bl_offset(L, x, y, 0)]++;
+        int once = 1;
+        for (int i = 0; i < 512; i++) once &= hit[i] == 1;
+        T_CHECK(once);
+    }
     // Blocks of 2^th GOBs high, row-major: a 128-byte-wide image, block height 2 (4 GOBs): GOB (1, 0) is the next block
     CgImage b = img2d(32, 64, 0x25, 2);
     T_CHECK(level_layout(&b, 0, &L));
@@ -70,6 +92,36 @@ int main(void) {
     deswizzle(&r, L, st, 0, 1, back, L.row_bytes, lin_bytes);
     T_EQ_U64(back[(uint64_t)7 * L.row_bytes + 10 * 4], 0xab);
     T_EQ_U64(back[(uint64_t)4 * L.row_bytes + 10 * 4], lin[(uint64_t)4 * L.row_bytes + 10 * 4]);
+    // The same round trips in Switch 2's order, and its storage differs from the X1 order's for the same texels
+    {
+        CgImage r2 = r;
+        r2.gob_order = CG_GOB_SWITCH2;
+        LevelLayout L2;
+        T_CHECK(level_layout(&r2, 0, &L2));
+        T_EQ_U64(L2.size, L.size);
+        uint8_t *st2 = (uint8_t *)calloc(1, r2.size);
+        for (uint64_t i = 0; i < lin_bytes; i++) lin[i] = (uint8_t)(i * 2654435761u >> 13);
+        swizzle(&r2, L2, st2, 0, 1, lin, L2.row_bytes, lin_bytes);
+        memset(back, 0, lin_bytes);
+        deswizzle(&r2, L2, st2, 0, 1, back, L2.row_bytes, lin_bytes);
+        T_CHECK(!memcmp(lin, back, lin_bytes));
+        swizzle(&r, L, st, 0, 1, lin, L.row_bytes, lin_bytes);
+        T_CHECK(memcmp(st, st2, r.size) != 0);
+        uint8_t sub2[20 * 9 * 4];
+        T_CHECK(cg_image_read_texels(st2, &r2, nullptr, &rg, sub2, 80, sizeof sub2));
+        int same2 = 1;
+        for (int y = 0; y < 9; y++) same2 &= !memcmp(sub2 + y * 80, lin + (uint64_t)(5 + y) * L.row_bytes + 8 * 4, 80);
+        T_CHECK(same2);
+        for (uint32_t i = 0; i < sizeof sub2; i++) sub2[i] = (uint8_t)(i * 7 + 1);
+        T_CHECK(cg_image_write_texels(st2, &r2, nullptr, &rg, sub2, 80, sizeof sub2));
+        uint8_t rb2[20 * 9 * 4];
+        T_CHECK(cg_image_read_texels(st2, &r2, nullptr, &rg, rb2, 80, sizeof rb2));
+        T_CHECK(!memcmp(sub2, rb2, sizeof sub2));
+        deswizzle(&r2, L2, st2, 0, 1, back, L2.row_bytes, lin_bytes);
+        T_EQ_U64(back[(uint64_t)7 * L.row_bytes + 10 * 4], sub2[2 * 80 + 2 * 4]);
+        T_EQ_U64(back[(uint64_t)4 * L.row_bytes + 10 * 4], lin[(uint64_t)4 * L.row_bytes + 10 * 4]);
+        free(st2);
+    }
     // Compressed blocks: BC1 64x64 is 16x16 blocks of 8 bytes
     CgImage c = img2d(64, 64, 0x42, 1);
     T_CHECK(level_layout(&c, 0, &L));

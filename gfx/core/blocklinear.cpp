@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The Tegra X1 block-linear layout NVN 1 and NVN 2 textures use: a GOB is 64 bytes by 8 rows (512 bytes), a block is
+// The Tegra block-linear layout NVN 1 and NVN 2 textures use: a GOB is 64 bytes by 8 rows (512 bytes), a block is
 // 2^th GOBs high and 2^td GOBs deep, blocks are stored row-major, and inside a GOB the bytes follow the
-// 32 / 16-byte, 2 / 1-row interleave below. Levels follow each other in a layer; a level's block height shrinks with its
+// 32 / 16-byte, 2 / 1-row interleave below (Switch 2's GOB swaps two of its bits: CgImage.gob_order). Levels follow each other in a layer; a level's block height shrinks with its
 // rows as the driver's does (the same rule as hos/nvn/nvn_tex.c, written from the layout, not copied).
 #include "core_int.h"
 
@@ -52,6 +52,7 @@ int level_layout(const CgImage *img, uint32_t level, LevelLayout *o) {
         L.d = dpl == 3 ? mip(img->depth ? img->depth : 1, l) : 1;
         L.row_bytes = L.w * f.bpb;
         L.bpb = f.bpb;
+        L.gob = img->gob_order;
         if (img->linear) {
             L.th = L.td = 0;
             uint32_t stride = img->stride ? img->stride : L.row_bytes;
@@ -77,7 +78,11 @@ uint64_t bl_offset(const LevelLayout &L, uint32_t x, uint32_t y, uint32_t z) {
     uint64_t block = ((uint64_t)block_z * by + block_y) * gx + (x >> 6);
     uint64_t gob_in_block = (uint64_t)(z & ((1u << L.td) - 1)) << L.th | (gob_y & ((1u << L.th) - 1));
     uint32_t xi = x & 63, yi = y & 7;
-    uint32_t in_gob = (xi & 32) << 3 | (yi & 6) << 5 | (xi & 16) << 1 | (yi & 1) << 4 | (xi & 15);
+    // Tegra X1: x/32 -> 256, y/2 -> 64, x/16 -> 32, y&1 -> 16, x&15. Switch 2 swaps bits 5 and 6:
+    // x/32 -> 256, y/4 -> 128, x/16 -> 64, y/2&1 -> 32, y&1 -> 16, x&15 (16-byte runs stay contiguous in both).
+    uint32_t in_gob = L.gob == CG_GOB_SWITCH2
+        ? (xi & 32) << 3 | (yi & 4) << 5 | (xi & 16) << 2 | (yi & 2) << 4 | (yi & 1) << 4 | (xi & 15)
+        : (xi & 32) << 3 | (yi & 6) << 5 | (xi & 16) << 1 | (yi & 1) << 4 | (xi & 15);
     return (block << (9 + L.th + L.td)) + (gob_in_block << 9) + in_gob;
 }
 

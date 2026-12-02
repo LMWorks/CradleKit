@@ -34,6 +34,7 @@ struct LevelLayout {
     uint32_t row_bytes;      // w * bpb
     uint8_t th, td;          // block height and depth (log2 GOBs) the level uses
     uint8_t bpb;
+    uint8_t gob;             // the image's gob_order (CG_GOB_*)
 };
 // The level's place and shape; 0 when the format is unknown or the level is past the image's
 int level_layout(const CgImage *img, uint32_t level, LevelLayout *out);

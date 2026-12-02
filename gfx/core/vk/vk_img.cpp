@@ -252,8 +252,8 @@ static int ensure_buf(Vk *v, VkBuffer *b, Alloc *a, uint64_t *size, uint64_t nee
 
 // The disk cache of transcoded levels (CgCoreConfig.cache_dir, no_astc_cache): <cache_dir>/astc/<key>.bin holds a
 // level's RGBA8 texels or BC blocks as the transcoder made them; the key hashes the level's ASTC bytes as the guest
-// keeps them (all its layers), its size, block size, sRGB, the output and the transcoder's version (its shaders), so a
-// changed texture or a changed transcoder misses. Written when the GPU is done (vk_img_astc_poll).
+// keeps them (all its layers), its size, block size, GOB order, sRGB, the output and the transcoder's version (its
+// shaders), so a changed texture or a changed transcoder misses. Written when the GPU is done (vk_img_astc_poll).
 static std::string astc_key(Vk *v, const Img *im, uint32_t level, const LevelLayout &L, uint32_t nlayer) {
     uint64_t h1 = 0xcbf29ce484222325ull, h2 = 0x84222325cbf29ce4ull;
     auto mix = [&](uint64_t x) {
@@ -268,6 +268,7 @@ static std::string astc_key(Vk *v, const Img *im, uint32_t level, const LevelLay
         }
     }
     mix(im->d.format), mix(im->d.width), mix(im->d.height), mix(level), mix(nlayer), mix(im->d.tile_h);
+    if (im->d.gob_order) mix(0x60b0000ull | im->d.gob_order);   // (only then: the Tegra X1 order keeps its old keys)
     mix(vk_astc_version());
     // <content and transcoder>-<w>x<h>x<layers>-<rgba8|bc3|bc7>: one texture's outputs side by side (their cost compared)
     char name[96];

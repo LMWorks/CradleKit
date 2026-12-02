@@ -245,6 +245,8 @@ int vk_dev_init(Vk *v, const char **why) {
     VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
     VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
     VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT img64_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
+    VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT unused_have = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT};
     // instance-rate divisors above 1 (a vertex stream that advances every n instances): the KHR extension, else the
     // EXT one it came from (one feature structure for both)
     const char *div_ext = has_ext(ex, "VK_KHR_vertex_attribute_divisor")   ? "VK_KHR_vertex_attribute_divisor"
@@ -259,6 +261,7 @@ int vk_dev_init(Vk *v, const char **why) {
         if (has_ext(ex, "VK_KHR_fragment_shader_barycentric")) bary_have.pNext = chain, chain = &bary_have;
         if (has_ext(ex, "VK_KHR_workgroup_memory_explicit_layout")) wg_have.pNext = chain, chain = &wg_have;
         if (has_ext(ex, "VK_EXT_shader_image_atomic_int64")) img64_have.pNext = chain, chain = &img64_have;
+        if (has_ext(ex, "VK_EXT_dynamic_rendering_unused_attachments")) unused_have.pNext = chain, chain = &unused_have;
         if (div_ext) div_have.pNext = chain, chain = &div_have;
         f13_have.pNext = chain, f12_have.pNext = &f13_have, f11_have.pNext = &f12_have;
         VkPhysicalDeviceFeatures2 q = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11_have};
@@ -279,6 +282,8 @@ int vk_dev_init(Vk *v, const char **why) {
     VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
     VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
     VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT img64 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
+    VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT unused = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT};
     void *opt = v->has_uint8_index ? (void *)&u8 : nullptr;
     if (has_bary) bary.fragmentShaderBarycentric = VK_TRUE, bary.pNext = opt, opt = &bary, dext.push_back("VK_KHR_fragment_shader_barycentric");
     if (has_shared64) {
@@ -287,6 +292,10 @@ int vk_dev_init(Vk *v, const char **why) {
         wg.pNext = opt, opt = &wg, dext.push_back("VK_KHR_workgroup_memory_explicit_layout");
     }
     if (has_img64) img64.shaderImageInt64Atomics = VK_TRUE, img64.pNext = opt, opt = &img64, dext.push_back("VK_EXT_shader_image_atomic_int64");
+    if (unused_have.dynamicRenderingUnusedAttachments) {
+        unused.dynamicRenderingUnusedAttachments = VK_TRUE, unused.pNext = opt, opt = &unused;
+        dext.push_back("VK_EXT_dynamic_rendering_unused_attachments");
+    }
     VkPhysicalDeviceVertexAttributeDivisorFeatures divf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES};
     v->has_divisor = div_ext && div_have.vertexAttributeInstanceRateDivisor;
     if (v->has_divisor) divf.vertexAttributeInstanceRateDivisor = VK_TRUE, divf.pNext = opt, opt = &divf, dext.push_back(div_ext);
@@ -358,7 +367,8 @@ int vk_dev_init(Vk *v, const char **why) {
     v->has_anisotropy = have.features.samplerAnisotropy;
     // the geometry emulation's vertex stage stores its outputs (gfx/shader/README.md, "Geometry emulation")
     f2.features.vertexPipelineStoresAndAtomics = have.features.vertexPipelineStoresAndAtomics;
-    v->emulate_gs = (!v->has_geometry || v->cfg->geometry_emulation) && have.features.vertexPipelineStoresAndAtomics;
+    v->emulate_gs = !v->cfg->no_geometry_emulation && (!v->has_geometry || v->cfg->geometry_emulation) &&
+                    have.features.vertexPipelineStoresAndAtomics;
     float prio = 1;
     VkDeviceQueueCreateInfo qi[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, v->qfam, 1, &prio},
                                      {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, v->vfam, 1, &prio}};
@@ -396,14 +406,14 @@ int vk_dev_init(Vk *v, const char **why) {
     sh.fetch_bounds = v->props.vendorID != 0x10de;   // NVIDIA's GPUs answer out-of-bounds fetches with zero themselves
     // textures, samplers, storage images and texel buffers through the descriptor pools (vk_pool.cpp)
     sh.texture_pools = 1;
-    {   // (the storage table candidates: within a stage's storage buffers and the push descriptors set 0 holds, room
-        // left for its uniform banks and the other stages')
+    {   // Storage table candidates per stage: up to the translator's 64 within the device's per-stage SSBO limit.
+        // Programs whose combined set 0 exceeds maxPushDescriptors fall back to per-frame VkDescriptorSets (vk_prog.cpp),
+        // so push descriptor limits no longer truncate storage buffer tables.
         VkPhysicalDevicePushDescriptorPropertiesKHR pd = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
         VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pd};
         vkGetPhysicalDeviceProperties2(v->pd, &pp);
         uint32_t cap = v->props.limits.maxPerStageDescriptorStorageBuffers;
-        if (pd.maxPushDescriptors && pd.maxPushDescriptors < cap) cap = pd.maxPushDescriptors;
-        sh.max_storage_buffers = cap > 24 ? cap - 16 : 8;
+        sh.max_storage_buffers = cap >= 80 ? 64 : (cap > 24 ? cap - 16 : 8);
         vk_log(v, "core: storage buffers a stage: %u (%u a stage, %u push descriptors a set)", sh.max_storage_buffers,
                v->props.limits.maxPerStageDescriptorStorageBuffers, pd.maxPushDescriptors);
     }
@@ -439,6 +449,7 @@ int vk_dev_init(Vk *v, const char **why) {
         VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pd};
         vkGetPhysicalDeviceProperties2(v->pd, &pp);
         if (pd.maxPushDescriptors) v->max_push_descriptors = pd.maxPushDescriptors;
+        if (const char *np = getenv("CG_VK_NO_PUSH_DESC")) v->force_desc_set = atoi(np) != 0;
     }
     if (!v->pipe_mode && v->cfg->cache_dir && *v->cfg->cache_dir && !v->cfg->no_object_cache) {   // shader objects' binaries (vk_prog.cpp)
         VkPhysicalDeviceShaderObjectPropertiesEXT so = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_PROPERTIES_EXT};
@@ -545,6 +556,8 @@ void vk_dev_destroy(Vk *v) {
         for (Frame &f : v->frames) {
             for (auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vk_free(v, &rb.a);
             f.retired.clear();
+            for (VkDescriptorPool dp : f.desc_pools) vkDestroyDescriptorPool(v->dev, dp, nullptr);
+            f.desc_pools.clear(), f.desc_pool_cur = 0;
             if (f.pool) vkDestroyCommandPool(v->dev, f.pool, nullptr);
             if (f.qp) vkDestroyQueryPool(v->dev, f.qp, nullptr);
         }

@@ -87,6 +87,9 @@ static CgCore *core_get(void) {
         cc.no_astc_cache = setting_off("CORE_ASTC_CACHE");
         cc.pipelines = cfg_get("CORE_PIPELINES") && !strcmp(cfg_get("CORE_PIPELINES"), "1");
         cc.geometry_emulation = cfg_get("CORE_GEOMETRY_EMULATION") && !strcmp(cfg_get("CORE_GEOMETRY_EMULATION"), "1");
+        cc.no_geometry_emulation = setting_off("CORE_GEOMETRY_EMULATION");
+        const char *pt = cfg_get("CORE_POOL_TEXTURES");
+        if (pt && *pt) cc.pool_textures = (uint32_t)strtoul(pt, NULL, 0);
         cc.cache_dir = cfg_get("CORE_CACHE_DIR") ? cfg_get("CORE_CACHE_DIR") : "cache";
         const char *standin = cfg_get("CORE_STANDIN");
         cc.no_standins = standin && !strcmp(standin, "0");
@@ -892,7 +895,10 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     (void)at_ns;
     CgImage img;
     if (t) image_of(t, &img);
-    cg_core_present(core_get(), t ? &img : NULL, crop);
+    CgCore *c = core_get();
+    plat_mutex_lock(&submit_mu);
+    cg_core_present(c, t ? &img : NULL, crop);
+    plat_mutex_unlock(&submit_mu);
     __atomic_fetch_add(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
 }
 static void core_finish(void) {
@@ -906,7 +912,11 @@ static void core_read_texels(const tex_t *t, const view_t *v, const NVNcopyRegio
     image_of(t, &i);
     view_of(v, v != NULL, &vw);
     CgRegion rg = {r->xoffset, r->yoffset, r->zoffset, r->width, r->height, r->depth};
-    if (cg_core_read_image(core_get(), &i, &vw, &rg, dst, row, img)) return;
+    CgCore *c = core_get();
+    plat_mutex_lock(&submit_mu);
+    int ok = cg_core_read_image(c, &i, &vw, &rg, dst, row, img);
+    plat_mutex_unlock(&submit_mu);
+    if (ok) return;
     const uint8_t *base = cpu_addr(i.addr, i.size);   // never on the GPU: what its storage holds
     if (base) cg_image_read_texels(base, &i, &vw, &rg, dst, row, img);
 }

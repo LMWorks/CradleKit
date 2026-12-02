@@ -78,8 +78,20 @@ struct Enc {
     // The descriptor pools' set (CG_SHADER_POOL_SET) as bound at each bind point (graphics, compute), by the layout it
     // was bound with: bound again after a push with another layout (sets of different layouts disturb each other)
     VkPipelineLayout pools_bound[2] = {};
+    uint64_t fgen = 0;
+    uint32_t part_draws = 0;
     uint64_t dispatches = 0, dispatches_skipped = 0, storage_unresolved = 0;
 };
+
+static void sync_flush(Enc &e) {
+    if (e.v->flush_gen == e.fgen) return;
+    e.fgen = e.v->flush_gen;
+    e.part_draws = 0;
+    e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
+    e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;   // (a new command buffer: nothing bound)
+    e.s.prim = -1;   // (npend kept: a wait for idle is not a memory dependency, its barrier still needed)
+    memset(e.pushed_gen, 0, sizeof e.pushed_gen);
+}
 
 static void barrier(Enc &e) {
     vk_barrier_all(e.cb);
@@ -721,13 +733,47 @@ void push_consts(Enc &e, const VkProg *vp) {
     vkCmdPushConstants(e.cb, vp->layout, vp->push_stages, 0, n, b);
 }
 
-// One push of a stage set's descriptors and its push constants at a bind point
+// Allocate a per-frame descriptor set for a program whose set 0 exceeds maxPushDescriptors (reset on frame reuse/flush)
+VkDescriptorSet alloc_set0(Vk *v, VkDescriptorSetLayout layout) {
+    if (v->cur_frame < 0 || v->cur_frame >= Vk::NFRAMES || !layout) return VK_NULL_HANDLE;
+    Frame &f = v->frames[v->cur_frame];
+    for (int attempt = 0; attempt < 2; attempt++) {
+        while (f.desc_pool_cur < f.desc_pools.size()) {
+            VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr,
+                                              f.desc_pools[f.desc_pool_cur], 1, &layout};
+            VkDescriptorSet ds = VK_NULL_HANDLE;
+            if (!vkAllocateDescriptorSets(v->dev, &ai, &ds)) return ds;
+            f.desc_pool_cur++;
+        }
+        VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096},
+                                      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192}};
+        VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 256, 2, ps};
+        VkDescriptorPool dp = VK_NULL_HANDLE;
+        if (vkCreateDescriptorPool(v->dev, &pi, nullptr, &dp)) return VK_NULL_HANDLE;
+        f.desc_pools.push_back(dp);
+    }
+    return VK_NULL_HANDLE;
+}
+
+void bind_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, Writes &wr) {
+    if (!vp->use_desc_set) {
+        if (wr.n) vkCmdPushDescriptorSetKHR(e.cb, at, vp->layout, 0, wr.n, wr.w);
+        return;
+    }
+    VkDescriptorSet ds = alloc_set0(e.v, vp->set[0]);
+    if (!ds) return;
+    for (uint32_t i = 0; i < wr.n; i++) wr.w[i].dstSet = ds;
+    if (wr.n) vkUpdateDescriptorSets(e.v->dev, wr.n, wr.w, 0, nullptr);
+    vkCmdBindDescriptorSets(e.cb, at, vp->layout, 0, 1, &ds, 0, nullptr);
+}
+
+// One push (or per-frame descriptor set bind) of a stage set's descriptors and its push constants at a bind point
 void push_set(Enc &e, const Program *p, const VkProg *vp, VkPipelineBindPoint at) {
     static thread_local Writes wr;
     wr.n = 0;
     for (int st = 0; st < CG_STAGES; st++)
         if (vp->set_of[st] >= 0) push_stage(e, p, vp, st, wr);
-    if (wr.n) vkCmdPushDescriptorSetKHR(e.cb, at, vp->layout, 0, wr.n, wr.w);
+    bind_set0(e, vp, at, wr);
     e.pools_bound[at == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0] = VK_NULL_HANDLE;   // (a push may have disturbed it)
     bind_pools(e, vp->layout, at);
     push_consts(e, vp);
@@ -900,7 +946,16 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     vkCmdEndRendering(e.cb);
     v->cur_in_pass = 0;
     vk_barrier_all(e.cb);
+    const uint64_t fg_before = v->flush_gen;
     push_set(e, p, cs, VK_PIPELINE_BIND_POINT_COMPUTE);
+    if (v->flush_gen != fg_before) {
+        // A mid-batch flush reset e.cb before push_set recorded compute descriptors; re-emit all graphics state in step 3
+        e.fgen = v->flush_gen, e.part_draws = 0;
+        e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
+        e.pools_bound[0] = VK_NULL_HANDLE;
+        e.s.prim = -1;
+        memset(e.pushed_gen, 0, sizeof e.pushed_gen);
+    }
     vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cs->cs_pipe);
     vkCmdDispatch(e.cb, groups, I, inst);
     vk_barrier_all(e.cb);
@@ -909,6 +964,7 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     begin_rendering(e, *e.pass, 1);
     if (v->pipe_mode) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, drawp);
     else bind_set(e, ds);
+    set_dynamic(e);
     vkCmdSetRasterizerDiscardEnable(e.cb, e.s.flags[CG_FLAG_RASTER_DISCARD] ? VK_TRUE : VK_FALSE);
     vkCmdSetPrimitiveTopology(e.cb, lc == 0 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : lc == 1 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
                                                                                     : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
@@ -1050,7 +1106,7 @@ void draw(Enc &e, const CgRecHdr *h) {
                        wr.w[i].pBufferInfo ? (unsigned long long)wr.w[i].pBufferInfo->range : 0ull,
                        wr.w[i].pImageInfo ? (void *)wr.w[i].pImageInfo->imageView : nullptr,
                        wr.w[i].pImageInfo ? (void *)wr.w[i].pImageInfo->sampler : nullptr);
-        if (wr.n) vkCmdPushDescriptorSetKHR(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vp->layout, 0, wr.n, wr.w);
+        bind_set0(e, vp, VK_PIPELINE_BIND_POINT_GRAPHICS, wr);
         if (e.pools_bound[0] != vp->layout) e.pools_bound[0] = VK_NULL_HANDLE;
         bind_pools(e, vp->layout, VK_PIPELINE_BIND_POINT_GRAPHICS);
         if (standin) {
@@ -1336,27 +1392,48 @@ void transfer(Enc &e, const CgRecHdr *h) {
         }
         vk_img_prepare(v, e.cb, s), vk_img_prepare(v, e.cb, d);
         uint32_t sh = (uint32_t)(c->sr.h > 0 ? c->sr.h : 1), dh = (uint32_t)(c->dr.h > 0 ? c->dr.h : 1);
+        uint32_t sd = (uint32_t)(c->sr.d > 0 ? c->sr.d : 1), dd = (uint32_t)(c->dr.d > 0 ? c->dr.d : 1);
+        int s3d = s->d.target == 2, d3d = d->d.target == 2;
+        uint32_t s_layer = s3d ? 0u : c->sv.base_layer, d_layer = d3d ? 0u : c->dv.base_layer;
+        uint32_t s_samp = s->d.samples > 1 ? s->d.samples : 1, d_samp = d->d.samples > 1 ? d->d.samples : 1;
         FormatInfo sf = format_info(c->src.format), df = format_info(c->dst.format);
         int dst_compressed = df.bw > 1 && (!d->astc_bw || d->astc_bc != 0);
         int src_compressed = sf.bw > 1 && (!s->astc_bw || s->astc_bc != 0);
         int ds = s->aspects != VK_IMAGE_ASPECT_COLOR_BIT || d->aspects != VK_IMAGE_ASPECT_COLOR_BIT;
         int same_extent = (uint32_t)c->sr.w == (uint32_t)c->dr.w && sh == dh && s->aspects == d->aspects;
-        if ((src_compressed || dst_compressed || ds) && same_extent && s->fmt == d->fmt) {
-            VkImageCopy cp = {{s->aspects, c->sv.base_level, c->sv.base_layer, 1}, {c->sr.x, c->sr.y, 0},
-                              {d->aspects, c->dv.base_level, c->dv.base_layer, 1}, {c->dr.x, c->dr.y, 0},
-                              {(uint32_t)c->sr.w, sh, 1}};
+        if ((src_compressed || dst_compressed || ds || (s_samp > 1 && s_samp == d_samp)) && same_extent && s->fmt == d->fmt &&
+            (!s3d || !d3d || sd == dd)) {
+            uint32_t copy_d = (s3d || d3d) ? (sd < dd ? sd : dd) : 1u;
+            VkImageCopy cp = {{s->aspects, c->sv.base_level, s_layer, 1}, {c->sr.x, c->sr.y, s3d ? c->sr.z : 0},
+                              {d->aspects, c->dv.base_level, d_layer, 1}, {c->dr.x, c->dr.y, d3d ? c->dr.z : 0},
+                              {(uint32_t)c->sr.w, sh, copy_d}};
             vkCmdCopyImage(e.cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
             d->gpu_written = 1;
             break;
         }
-        if (dst_compressed) {
+        if (s_samp > 1 && d_samp == 1 && !ds && same_extent && s->fmt == d->fmt && !s3d && !d3d) {
+            VkImageResolve rs = {{s->aspects, c->sv.base_level, s_layer, 1}, {c->sr.x, c->sr.y, 0},
+                                 {d->aspects, c->dv.base_level, d_layer, 1}, {c->dr.x, c->dr.y, 0},
+                                 {(uint32_t)c->sr.w, sh, 1}};
+            vkCmdResolveImage(e.cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rs);
+            d->gpu_written = 1;
+            break;
+        }
+        if (dst_compressed || s_samp > 1 || d_samp > 1) {
             e.unsupported++;
             break;
         }
-        VkImageBlit bl = {{s->aspects, c->sv.base_level, c->sv.base_layer, 1}, {{c->sr.x, c->sr.y, 0}, {c->sr.x + c->sr.w, c->sr.y + (int32_t)sh, 1}},
-                          {d->aspects, c->dv.base_level, c->dv.base_layer, 1}, {{c->dr.x, c->dr.y, 0}, {c->dr.x + c->dr.w, c->dr.y + (int32_t)dh, 1}}};
-        vkCmdBlitImage(e.cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
-                       (!ds && (c->flags & 1)) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+        VkFilter flt = VK_FILTER_NEAREST;
+        if (!ds && (c->flags & 1)) {
+            VkFormatProperties fp;
+            vkGetPhysicalDeviceFormatProperties(v->pd, s->fmt, &fp);
+            if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) flt = VK_FILTER_LINEAR;
+        }
+        VkImageBlit bl = {{s->aspects, c->sv.base_level, s_layer, 1},
+                          {{c->sr.x, c->sr.y, s3d ? c->sr.z : 0}, {c->sr.x + c->sr.w, c->sr.y + (int32_t)sh, s3d ? c->sr.z + (int32_t)sd : 1}},
+                          {d->aspects, c->dv.base_level, d_layer, 1},
+                          {{c->dr.x, c->dr.y, d3d ? c->dr.z : 0}, {c->dr.x + c->dr.w, c->dr.y + (int32_t)dh, d3d ? c->dr.z + (int32_t)dd : 1}}};
+        vkCmdBlitImage(e.cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, flt);
         d->gpu_written = 1;
         break;
     }
@@ -1370,7 +1447,8 @@ void transfer(Enc &e, const CgRecHdr *h) {
         vk_img_prepare(v, e.cb, im);
         VkClearColorValue cv;
         memcpy(cv.uint32, c->c.u, 16);
-        VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, c->view.base_level, 1, c->view.base_layer, 1};
+        VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, c->view.base_level, 1,
+                                      im->d.target == 2 ? 0u : c->view.base_layer, 1};
         vkCmdClearColorImage(e.cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &rg);
         im->gpu_written = 1;
         break;
@@ -1417,6 +1495,8 @@ void vk_execute(Vk *v, Batch &b) {
     vk_wait(v, f.fence);   // the command buffer's last use is done
     for (auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vk_free(v, &rb.a);
     f.retired.clear();
+    for (VkDescriptorPool dp : f.desc_pools) vkResetDescriptorPool(v->dev, dp, 0);
+    f.desc_pool_cur = 0;
     v->frame_seq++;
     vk_img_astc_poll(v, 0);
     if (f.timed) {   // its GPU time, counted with this batch (one batch late)
@@ -1440,9 +1520,8 @@ void vk_execute(Vk *v, Batch &b) {
     if (v->pipe_mode && !v->pipes) vk_pipe_init(v);
     v->cur_frame = fi;
     v->cur_cb = f.cb, v->cur_pool = f.pool, v->cur_in_pass = 0, v->batch_start = v->staging_head;
-    uint64_t fgen = v->flush_gen;
     Enc e;
-    e.v = v, e.b = &b, e.cb = f.cb;
+    e.v = v, e.b = &b, e.cb = f.cb, e.fgen = v->flush_gen;
     // NVN's state lasts across command buffers and submits: the bound state carries over batches (the dynamic state
     // is set again in each command buffer: dirty starts full)
     if (!v->exec_state) {
@@ -1494,18 +1573,8 @@ void vk_execute(Vk *v, Batch &b) {
         int sv = atoi(se);
         split_draws = sv > 0 ? (uint32_t)sv : 0;
     }
-    uint32_t part_draws = 0;
-    auto sync_flush = [&]() {
-        if (v->flush_gen == fgen) return;
-        fgen = v->flush_gen;
-        part_draws = 0;
-        e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
-        e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;   // (a new command buffer: nothing bound)
-        e.s.prim = -1;   // (npend kept: a wait for idle is not a memory dependency, its barrier still needed)
-        memset(e.pushed_gen, 0, sizeof e.pushed_gen);
-    };
     for (const Item &it : b.s->items) {
-        sync_flush();
+        sync_flush(e);
         if (it.kind == IT_BEGIN) {
             begin_pass(e, b.s->passes[it.pass]);
             continue;
@@ -1550,9 +1619,9 @@ void vk_execute(Vk *v, Batch &b) {
                 }
             }
             // Split oversized multi-pass frames between passes so a single Metal 4 command buffer stays bounded
-            if (split_draws && part_draws >= split_draws) {
+            if (split_draws && e.part_draws >= split_draws) {
                 vk_mem_flush_midbatch(v);
-                sync_flush();
+                sync_flush(e);
             }
             continue;
         }
@@ -1561,14 +1630,14 @@ void vk_execute(Vk *v, Batch &b) {
         case CG_REC_DRAW: case CG_REC_DRAW_IDX: case CG_REC_DRAW_IDX_IND: {
             const uint64_t prev_skip = e.b->draws_skipped;
             draw(e, h);
-            if (e.b->draws_skipped == prev_skip) part_draws++;
+            if (e.b->draws_skipped == prev_skip) e.part_draws++;
             // Split inside unusually long passes too (LOAD_OP_LOAD preserves every attachment)
-            if (e.in_pass && split_draws && part_draws >= split_draws * 2) {
+            if (e.in_pass && split_draws && e.part_draws >= split_draws * 2) {
                 const Pass *cur_pass = e.pass;
                 vkCmdEndRendering(f.cb);
                 e.in_pass = 0, v->cur_in_pass = 0;
                 vk_mem_flush_midbatch(v);
-                sync_flush();
+                sync_flush(e);
                 begin_rendering(e, *cur_pass, 1);
             }
             break;
@@ -1578,7 +1647,7 @@ void vk_execute(Vk *v, Batch &b) {
             break;
         case CG_REC_DISPATCH:
             dispatch(e, h);
-            part_draws++;
+            e.part_draws++;
             break;
         case CG_REC_UPDATE: case CG_REC_COPY_BUF: case CG_REC_FILL_BUF: case CG_REC_COPY_B2I: case CG_REC_COPY_I2B:
         case CG_REC_COPY_I2I: case CG_REC_CLEAR_IMAGE: case CG_REC_BARRIER:

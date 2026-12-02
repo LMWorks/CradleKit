@@ -161,6 +161,8 @@ int vk_mem_flush_midbatch(Vk *v) {
         f.staging_start = f.staging_end = v->staging_head;   // the queue is idle
         for (auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vk_free(v, &rb.a);
         f.retired.clear();
+        for (VkDescriptorPool dp : f.desc_pools) vkResetDescriptorPool(v->dev, dp, 0);
+        f.desc_pool_cur = 0;
     }
     v->flush_gen++;
     return 1;

@@ -40,7 +40,7 @@ namespace cg {
     X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout)                           \
     X(vkDestroyPipelineLayout)                                                                                         \
     X(vkCmdPipelineBarrier2) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer)                    \
-    X(vkCmdCopyImage) X(vkCmdBlitImage) X(vkCmdUpdateBuffer) X(vkCmdFillBuffer) X(vkCmdClearColorImage)                \
+    X(vkCmdCopyImage) X(vkCmdBlitImage) X(vkCmdResolveImage) X(vkCmdUpdateBuffer) X(vkCmdFillBuffer) X(vkCmdClearColorImage) \
     X(vkCmdClearDepthStencilImage) X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdClearAttachments)                \
     X(vkCmdBindVertexBuffers2) X(vkCmdBindIndexBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdDrawIndexedIndirect)    \
     X(vkCmdSetViewportWithCount) X(vkCmdSetScissorWithCount) X(vkCmdSetCullMode) X(vkCmdSetFrontFace)                  \
@@ -61,7 +61,8 @@ namespace cg {
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkGetQueryPoolResults) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp2) \
     X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateGraphicsPipelines) X(vkDestroyPipeline)                \
     X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) X(vkCmdBindPipeline)                \
-    X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets)         \
+    X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets)          \
+    X(vkUpdateDescriptorSets)                                                                                          \
     X(vkCmdBindDescriptorSets) X(vkCreateBufferView) X(vkDestroyBufferView) X(vkCmdDispatchIndirect)                \
     X(vkGetBufferDeviceAddress)
 
@@ -119,6 +120,7 @@ struct VkProg {
     VkShaderStageFlagBits bits[CG_STAGES] = {};
     VkDescriptorSetLayout set[CG_STAGES] = {};
     int set_of[CG_STAGES];   // 0 for a stage the program has (every stage is in set 0), -1 none
+    int use_desc_set = 0;    // 1 when set 0 exceeds maxPushDescriptors and uses per-frame VkDescriptorSet allocation
     uint32_t binding_base[CG_STAGES] = {};   // where the stage's bindings start in set 0
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkBuffer c1 = VK_NULL_HANDLE;   // the stages' compiler constants, one after the other
@@ -150,6 +152,8 @@ struct Frame {   // one batch in flight
     int timed = 0;                     // qp holds a batch's timestamps not read yet
     struct RetiredBuf { VkBuffer buf; Alloc a; };
     std::vector<RetiredBuf> retired;   // grown scratch buffers freed once this frame's fence completes
+    std::vector<VkDescriptorPool> desc_pools;   // per-frame pools for programs whose set 0 exceeds maxPushDescriptors
+    uint32_t desc_pool_cur = 0;
 };
 
 struct Vk {
@@ -179,6 +183,7 @@ struct Vk {
     int has_divisor = 0;   // instance-rate divisors above 1 (vertexAttributeInstanceRateDivisor)
     Pipelines *standin_pipes = nullptr;
     uint32_t max_push_descriptors = 32;
+    int force_desc_set = 0;   // CG_VK_NO_PUSH_DESC=1: use per-frame VkDescriptorSets for set 0 even below maxPushDescriptors
     Programs *progs_ref = nullptr;      // the core's programs (the pipeline builds look their modules up)
     // Shader objects' binaries (vk_prog.cpp): <cache_dir>/shaders-<shaderBinaryUUID>-<version>/, the driver's own
     // compiled code, made again from it on the next start (or on the device a prebuild was for); "" none

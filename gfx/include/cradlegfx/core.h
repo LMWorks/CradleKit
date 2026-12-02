@@ -246,8 +246,9 @@ typedef struct CgCoreConfig {
     // (KosmicKrisp, MoltenVK); 1 takes them where it has them too (the A/B)
     int pipelines;
     // Geometry stages through the emulation (gfx/shader/README.md, "Geometry emulation"): taken when the device has no
-    // geometry stages (KosmicKrisp, Metal); 1 takes it where it has them too (the A/B, the tests)
-    int geometry_emulation;
+    // geometry stages (KosmicKrisp, Metal); 1 takes it where it has them too (the A/B, the tests). no_geometry_emulation:
+    // keep geometry emulation off even without native geometry stages (diagnosis / A/B).
+    int geometry_emulation, no_geometry_emulation;
     // Stand-in pipelines (gfx/core/README.md, "Stand-in pipelines"): on the pipeline path of a device that keeps the
     // vertex layout in the key, a draw whose pipeline is being built draws with one made for its program and state
     // without the vertex layout, its vertex stage pulling the attributes. no_standins: those draws skip (the A/B);

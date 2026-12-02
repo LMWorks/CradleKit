@@ -1037,6 +1037,95 @@ void suballoc_and_evict_test() {
     cg_core_destroy(c);
 }
 
+static void set_nopush_env(const char *val) {
+#ifdef _WIN32
+    _putenv_s("CG_VK_NO_PUSH_DESC", val ? val : "");
+#else
+    if (val) setenv("CG_VK_NO_PUSH_DESC", val, 1);
+    else unsetenv("CG_VK_NO_PUSH_DESC");
+#endif
+}
+
+// Per-frame descriptor-set fallback for set 0 (used when a program exceeds maxPushDescriptors or CG_VK_NO_PUSH_DESC=1):
+// draw a 6-strip batch with mid-batch splitting under both push descriptors and per-frame VkDescriptorSets and verify
+// byte-for-byte identical output.
+void desc_set_fallback_test() {
+    static uint8_t ref[64 * 64 * 4], dset[64 * 64 * 4];
+    const uint64_t VB = 3 << 20;
+    struct V { float x, y, z, w; uint8_t c[4]; };
+    static const uint8_t cols[6][4] = {{220, 40, 40, 255}, {40, 220, 40, 255}, {40, 40, 220, 255},
+                                       {220, 220, 40, 255}, {220, 40, 220, 255}, {40, 220, 220, 255}};
+    V vtx[6 * 6];
+    for (int s = 0; s < 6; s++) {
+        float x0 = -1.0f + s * (2.0f / 6.0f), x1 = -1.0f + (s + 1) * (2.0f / 6.0f);
+        V q[6] = {{x0, -1, 0, 1, {}}, {x1, -1, 0, 1, {}}, {x0, 1, 0, 1, {}},
+                  {x1, -1, 0, 1, {}}, {x1, 1, 0, 1, {}}, {x0, 1, 0, 1, {}}};
+        for (int k = 0; k < 6; k++) memcpy(q[k].c, cols[s], 4), vtx[s * 6 + k] = q[k];
+    }
+    auto run_once = [&](const char *nopush, uint8_t *out) {
+        set_nopush_env(nopush);
+        set_split_env("2");
+        memset(mem, 0, MEM_BYTES);
+        memcpy(mem + VB, vtx, sizeof vtx);
+        dirty = 1;
+        CgCoreConfig cfg;
+        memset(&cfg, 0, sizeof cfg);
+        cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1;
+        CgCoreHost ch = {nullptr, written, quiet};
+        const char *why = "";
+        CgCore *c = cg_core_create(&cfg, &ch, &why);
+        T_CHECK(c != nullptr);
+        T_CHECK(cg_core_pool_add(c, A(0), MEM_BYTES, 1));
+        Sph vh(CG_SHADER_VERTEX);
+        vh.vtg_in(0), vh.vtg_in(1), vh.vtg_pos_out(), vh.vtg_out(0);
+        Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ald(4, 0x90, 4), ast(0x70, 0, 4), ast(0x80, 4, 4)});
+        Sph ph(CG_SHADER_FRAGMENT);
+        ph.b[0x18] = 0x55, ph.b[0x48] |= 0xf;
+        Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {ipa(0, 0x80), ipa(1, 0x84), ipa(2, 0x88), ipa(3, 0x8c)});
+        CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                             {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+        uint32_t prog = cg_core_program(c, sc, 2);
+        r.start();
+        targets();
+        CgRecClearColor *cl = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+        cl->slot = 0, cl->mask = 0xf, cl->c.f[3] = 1.0f;
+        CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+        vp->first = 0, vp->n = 1, vp->v[0][2] = 64, vp->v[0][3] = 64;
+        CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+        va->first = 0, va->n = 2, va->a[0] = CgVattr{0x2e, 0, 0}, va->a[1] = CgVattr{0x25, 16, 0};
+        CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+        vst->first = 0, vst->n = 1, vst->stride[0] = sizeof(V);
+        CgRecVbuf *vbr = r.put<CgRecVbuf>(CG_REC_VBUF);
+        vbr->first = 0, vbr->n = 1, vbr->r[0] = CgRange{A(VB), sizeof vtx};
+        CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = prog, pr->stages = 1 | 2;
+        for (int s = 0; s < 6; s++) {
+            CgRecDraw *d = r.put<CgRecDraw>(CG_REC_DRAW);
+            d->prim = 4, d->first = s * 6, d->count = 6, d->instances = 1;
+        }
+        submit(c);
+        CgImage im = image();
+        CgView vw = whole();
+        CgRegion rg = {0, 0, 0, 64, 64, 1};
+        T_CHECK(cg_core_read_image(c, &im, &vw, &rg, out, 256, 64 * 64 * 4));
+        cg_core_destroy(c);
+    };
+    run_once("0", ref);
+    run_once("1", dset);
+    set_nopush_env(nullptr);
+    set_split_env(nullptr);
+    T_CHECK(memcmp(ref, dset, sizeof ref) == 0);
+    for (int s = 0; s < 6; s++) {
+        int x = (int)((s + 0.5f) * (64.0f / 6.0f));
+        const uint8_t *px = dset + (32 * 64 + x) * 4;
+        T_EQ_U64(px[0], cols[s][0]);
+        T_EQ_U64(px[1], cols[s][1]);
+        T_EQ_U64(px[2], cols[s][2]);
+        T_EQ_U64(px[3], cols[s][3]);
+    }
+    printf("t_core_vk: desc_set_fallback: ok (per-frame VkDescriptorSet fallback matches push descriptors byte-for-byte)\n");
+}
+
 // ---- stand-in pipelines (gfx/core/README.md, "Stand-in pipelines") and the prebuild ("Offline prebuild")
 
 // A vertex stage reading its position (attribute 0) and colour (attribute 1, out as generic 0) and the flat pixel stage
@@ -1259,6 +1348,7 @@ int main(void) {
     pool_remove_purges_images_test();
     split_batch_test();
     suballoc_and_evict_test();
+    desc_set_fallback_test();
     standin_tests(0);
     standin_tests(1);
     prebuild_tests(0);

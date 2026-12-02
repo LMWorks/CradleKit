@@ -165,8 +165,12 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
         if (bins[s] && bins[s]->refl && bins[s]->refl->storage_table_cut)
             vk_log(v, "core: program %u stage %d: %u storage table entries not bound (the device's storage buffers)", p->id, s,
                    bins[s]->refl->storage_table_cut);
+    uint32_t total_desc = 0;
+    for (const VkDescriptorSetLayoutBinding &b : bl) total_desc += b.descriptorCount;
+    vp->use_desc_set = (v->force_desc_set || total_desc > v->max_push_descriptors) ? 1 : 0;
     VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
-                                          VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, (uint32_t)bl.size(), bl.data()};
+                                          vp->use_desc_set ? 0u : (VkDescriptorSetLayoutCreateFlags)VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+                                          (uint32_t)bl.size(), bl.data()};
     if (vkCreateDescriptorSetLayout(v->dev, &li, nullptr, &vp->set[0])) {
         snprintf(p->why, sizeof p->why, "no descriptor set layout for %zu bindings", bl.size());
         return 0;
@@ -297,7 +301,7 @@ static void build_pull(Vk *v, Program *p, VkProg *vp, const StageBin *const bins
         }
         bindings += top;
     }
-    if (bindings > v->max_push_descriptors || storage > v->props.limits.maxPerStageDescriptorStorageBuffers) {
+    if (storage > v->props.limits.maxPerStageDescriptorStorageBuffers) {
         snprintf(p->standin_why, sizeof p->standin_why, "%u bindings, %u storage buffers in the vertex stage: past the device's",
                  bindings, storage);
         return;

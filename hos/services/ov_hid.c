@@ -240,10 +240,12 @@ static void ov_void(Cpu *c) { (void)c; }
 static void ov_result_ok(Cpu *c) { ret_x(c, 0); }
 // bool SetNpadJoyAssignmentModeSingle(NpadIdType *out, const NpadIdType &, NpadJoyDeviceType): no Joy-Con to split
 static void ov_single_out(Cpu *c) { ret_x(c, 0); }
-// u64 GetPlayerLedPattern(const NpadIdType &): player 1..4 LEDs
+// u64 GetPlayerLedPattern(const NpadIdType &): the console's player LEDs, bit 0 the first LED: players 1-4 light the
+// first one to four, players 5-8 1+4, 1+3, 1+3+4, 2+3. The handheld id shows player 1's; other ids none.
 static void ov_led(Cpu *c) {
+    static const uint8_t pattern[CIO_MAX_PLAYERS] = {0x1, 0x3, 0x7, 0xf, 0x9, 0x5, 0xd, 0x6};
     uint32_t id = *need_id(c, 0, "GetPlayerLedPattern");
-    ret_x(c, id < 4 ? (1ull << id) : 1ull);
+    ret_x(c, id < CIO_MAX_PLAYERS ? pattern[id] : id == ID_HANDHELD ? 0x1 : 0);
 }
 // void SwapNpadAssignment(const NpadIdType &, const NpadIdType &)
 static void ov_swap(Cpu *c) {

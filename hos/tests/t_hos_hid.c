@@ -168,5 +168,12 @@ int main(void) {
     mask = 1;
     T_EQ_U64(style_of(1), 0);   // its gamepad left
 
+    // player LEDs, bit 0 the first: 1, 1-2, 1-3, 1-4, then 1+4, 1+3, 1+3+4, 2+3; handheld as player 1
+    static const uint64_t led[8] = {0x1, 0x3, 0x7, 0xf, 0x9, 0x5, 0xd, 0x6};
+    for (uint32_t i = 0; i < 8; i++) T_EQ_U64(call(ov_led, ptr(&i), 0, 0), led[i]);
+    T_EQ_U64(call(ov_led, ptr(&idh), 0, 0), 0x1);
+    uint32_t other = 0x10;
+    T_EQ_U64(call(ov_led, ptr(&other), 0, 0), 0);
+
     return T_DONE();
 }

@@ -197,6 +197,17 @@ void init_state(State &s) {
         for (State::Inline &k : st) k.bank = -1, k.size = 0;
 }
 
+// Draw data (an index, vertex or uniform range) in no pool the core was given: the draw is skipped or reads zeros.
+// Logged once per kind, since the only other trace is a counter (a front end that does not give the core every pool
+// holding draw data makes whole frames vanish without a word).
+void no_pool(Vk *v, const char *what, uint64_t addr) {
+    static int told[3];
+    const int k = what[0] == 'i' ? 0 : what[0] == 'v' ? 1 : 2;
+    if (told[k]++ < 1)
+        vk_log(v, "core: %s at %#llx is in no pool the core was given (draws using it are skipped or read zeros; "
+               "logged once)", what, (unsigned long long)addr);
+}
+
 // a buffer range in the pool copies (materializes lazy PoolBuf on first buffer use)
 int buf_of(Vk *v, uint64_t addr, uint64_t size, VkBuffer *b, VkDeviceSize *off) {
     const PoolBuf *p = vk_mem_buf(v, addr, size ? size : 1);
@@ -466,6 +477,7 @@ int set_vertex(Enc &e, const Program *p) {
                 b = pb->buf, off = s.vb[i].addr - pb->addr;
                 if (size > pb->size - off) size = pb->size - off;
             } else {
+                if (s.vb[i].addr) no_pool(e.v, "vertex stream", s.vb[i].addr);
                 b = e.v->zero, off = 0, size = 65536;
             }
             vkCmdBindVertexBuffers2(e.cb, i, 1, &b, &off, &size, nullptr);
@@ -579,6 +591,8 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
                 if (u.size && buf_of(v, u.addr, u.size, &buf, &off)) {
                     if (off % align) e.unsupported++;
                     else b = {buf, off, u.size < maxu ? u.size : maxu};
+                } else if (u.size) {
+                    no_pool(v, "uniform buffer", u.addr);
                 }
             }
             x.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, x.pBufferInfo = &b;
@@ -900,6 +914,7 @@ int issue(Enc &e, const CgRecHdr *h) {
     VkBuffer b;
     VkDeviceSize off;
     if (!buf_of(e.v, ibuf, 1, &b, &off)) {
+        no_pool(e.v, "index buffer", ibuf);
         e.b->draws_skipped++;
         return 0;
     }

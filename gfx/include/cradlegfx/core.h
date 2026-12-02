@@ -372,8 +372,8 @@ enum {
 };
 // Memory pools: [addr, addr + size) is GPU memory; cpu_visible: guest memory at the same address the CPU writes
 // (MIRROR: its pages are uploaded when written; IMPORT: the GPU works in those pages, which must stay mapped while the
-// pool exists); otherwise GPU-only memory the core keeps device-local. 0 on failure. Removing a pool waits for the
-// GPU to go idle; when it returns the pool's guest pages hold the GPU's last writes and are the game's again.
+// pool exists); otherwise GPU-only memory the core keeps device-local. 0 on failure. Removing a pool waits for the work
+// submitted before it; when it returns the pool's guest pages hold the GPU's last writes and are the game's again.
 int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible);
 int cg_core_pool_add_flags(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags);
 void cg_core_pool_remove(CgCore *c, uint64_t addr);

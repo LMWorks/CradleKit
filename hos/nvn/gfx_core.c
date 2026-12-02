@@ -263,6 +263,10 @@ static int64_t copy_row_stride, copy_img_stride;   // SetCopyRowStride / SetCopy
 #define PUT(op, T) ((T *)cg_rec_put(&w, (op), sizeof(T)))
 
 static void *cpu_addr(uint64_t addr, uint64_t size) {
+    if (size && nvn_gpu_only(addr) && core) {   // a virtual pool's page mapped to a CPU-visible physical pool's
+        uint64_t a = cg_core_pool_resolve(core, addr, size);
+        if (a != addr && !nvn_gpu_only(a)) return (void *)(uintptr_t)a;
+    }
     if (!size || nvn_gpu_only(addr) || !nvn_pool_find(addr, size)) return NULL;
     return (void *)(uintptr_t)addr;
 }
@@ -871,6 +875,13 @@ static int core_pool_init(pool_t *p) {
     if (!nvn_gpu_only((uint64_t)(uintptr_t)p->mem)) flags |= CG_POOL_CPU_VISIBLE;
     // NVN COMPRESSIBLE pools hold textures and render targets only (never buffers); keep them metadata-only for images.
     if (p->flags & NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE) flags |= CG_POOL_TEXTURE_ONLY;
+    // a virtual pool has no memory: its pages are physical pools' pages (core_pool_map_virtual). CORE_VPOOLS=0: a
+    // GPU-only pool of its own, mappings ignored (the A/B)
+    if ((p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && !setting_off("CORE_VPOOLS"))
+        flags = CG_POOL_VIRTUAL | (flags & CG_POOL_TEXTURE_ONLY);
+    if (p->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_PHYSICAL))
+        rt_log("gfx: %s pool %#llx + %#llx (flags %#x)", p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL ? "virtual" : "physical",
+               (unsigned long long)(uintptr_t)p->mem, (unsigned long long)p->size, p->flags);
     plat_mutex_lock(&submit_mu);
     if (p->mem && p->size) cg_core_pool_add_flags(c, (uint64_t)(uintptr_t)p->mem, p->size, flags);
     plat_mutex_unlock(&submit_mu);
@@ -882,9 +893,36 @@ static void core_pool_fini(pool_t *p) {
     if (p->mem) cg_core_pool_remove(c, (uint64_t)(uintptr_t)p->mem);
     plat_mutex_unlock(&submit_mu);
 }
+// MapVirtual: the virtual pool's pages reach the physical pools' pages (the core resolves the GPU addresses through
+// its map; the requests were checked in nvn_api_core.c). A physical pool's GPU address is its mem: the game's storage
+// for a CPU-visible one, its GPU window range otherwise.
 static int core_pool_map_virtual(pool_t *v, int n, const void *requests) {
-    (void)v, (void)n, (void)requests;
-    return 1;   // virtual pools: not yet (Raging Loop maps none)
+    const nvn_mapping_t *r = requests;
+    if (setting_off("CORE_VPOOLS")) return 1;
+    CgPoolMapping stack[64], *m = n <= 64 ? stack : malloc(sizeof *m * (size_t)n);
+    if (!m) return 0;
+    static uint64_t calls, mapped, unmapped;
+    for (int i = 0; i < n; i++) {
+        const pool_t *p = (const pool_t *)(const void *)r[i].physical_pool;
+        m[i].vaddr = (uint64_t)(uintptr_t)v->mem + (uint64_t)r[i].virtual_offset;
+        m[i].paddr = p ? (uint64_t)(uintptr_t)p->mem + (uint64_t)r[i].physical_offset : 0;
+        m[i].size = r[i].size;
+        if (p) mapped += r[i].size;
+        else unmapped += r[i].size;
+        if (calls < 4 && i < 4)
+            rt_log("gfx: MapVirtual %#llx + %#llx -> %#llx (storage class %#x)", (unsigned long long)m[i].vaddr,
+                   (unsigned long long)m[i].size, (unsigned long long)m[i].paddr, r[i].storage_class);
+    }
+    CgCore *c = core_get();
+    plat_mutex_lock(&submit_mu);
+    int ok = cg_core_pool_map(c, m, n);
+    plat_mutex_unlock(&submit_mu);
+    if (m != stack) free(m);
+    calls++;
+    if (!(calls & (calls - 1)))
+        rt_log("gfx: MapVirtual %llu calls: %.1f MiB mapped, %.1f MiB unmapped", (unsigned long long)calls,
+               mapped / 1048576.0, unmapped / 1048576.0);
+    return ok;
 }
 static void core_texture_register(const dpool_ref *pool, int id, const tex_t *t, const view_t *v) {
     (void)pool;
@@ -897,6 +935,18 @@ static void core_texture_register(const dpool_ref *pool, int id, const tex_t *t,
     }
     image_of(t, &img);
     view_of(v, v != NULL, &view);
+    if (nvn_gpu_only(img.addr)) {   // (which textures live in virtual pools: the first ones, then the count)
+        const pool_t *p = nvn_pool_find(img.addr, 1);
+        static uint64_t in_virtual;
+        if (p && (p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) {
+            uint64_t k = __atomic_add_fetch(&in_virtual, 1, __ATOMIC_RELAXED);
+            if (k <= 24 || !(k & (k - 1)))
+                rt_log("gfx: texture id %d in virtual pool %#llx + %#llx: %ux%ux%u format %#x target %u levels %u, "
+                       "%#llx bytes (%llu so far)", id, (unsigned long long)(uintptr_t)p->mem,
+                       (unsigned long long)(img.addr - (uintptr_t)p->mem), img.width, img.height, img.depth, img.format,
+                       img.target, img.levels, (unsigned long long)img.size, (unsigned long long)k);
+        }
+    }
     // the texture's own swizzle (TextureBuilderSetSwizzle) when the view sets none
     if (!(v && v->set_swizzle)) {
         uint8_t sw[4] = {(uint8_t)t->d.swizzle_r, (uint8_t)t->d.swizzle_g, (uint8_t)t->d.swizzle_b, (uint8_t)t->d.swizzle_a};

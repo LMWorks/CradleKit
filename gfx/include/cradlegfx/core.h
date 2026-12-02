@@ -457,6 +457,7 @@ typedef struct CgCoreFrameStats {
     uint64_t passes, draws, draws_skipped, clears_load, clears_in_pass, dispatches, transfers;
     uint64_t target_binds, target_merges, hoisted, splits_dep, splits_feedback, splits_barrier, splits_other;
     uint64_t load_bytes, store_bytes;              // attachment bytes loaded and stored by passes
+    uint64_t stores_kept, store_kept_bytes;        // attachments loaded and not written: not stored (STORE_OP_NONE)
     uint64_t upload_bytes, upload_pages, texture_uploads, texture_upload_bytes;
     uint64_t pipelines_ready, pipelines_pending, shaders_failed, range_merges;
     uint64_t gpu_ns;                               // GPU time of the frame's submissions, 0 unknown

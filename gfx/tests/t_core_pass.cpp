@@ -683,6 +683,42 @@ void ranges() {
 
 }   // namespace
 
+// Store actions: a colour target the pass loads and never writes (channel mask 0, or raster discard) is kept (no
+// store); one a draw writes, one cleared as the load action and one cleared inside the pass are stored.
+void chmask(uint32_t m) {
+    CgRecState *r = (CgRecState *)cg_rec_put(&w, CG_REC_STATE, sizeof(CgRecState));
+    r->kind = CG_STATE_CHMASK, r->v[0] = m;
+}
+void raster_discard(int on) {
+    CgRecFlag *f = (CgRecFlag *)cg_rec_put(&w, CG_REC_FLAG, sizeof(CgRecFlag));
+    f->flag = CG_FLAG_RASTER_DISCARD, f->value = on;
+}
+void store_keep() {
+    CgImage a = image(RT, 64, 64), b = image(RT2, 64, 64);
+    start();
+    program();
+    chmask(0);
+    targets(&a), draw();                  // 1: loaded, never written: kept
+    chmask(0xffffffffu);
+    targets(&b), draw();                  // 2: written: stored
+    raster_discard(1);
+    targets(&a), draw();                  // 3: raster discard: kept
+    raster_discard(0);
+    chmask(0);
+    targets(&b), clear_color(0), draw();  // 4: cleared as its load action: stored
+    scissor(0, 0, 8, 8);
+    targets(&a), draw(), clear_color(0);  // 5: a scissored clear inside the pass: stored
+    Schedule s = run();
+    T_EQ_U64(s.passes.size(), 5);
+    T_EQ_U64(s.passes[0].wrote[0], 0);
+    T_EQ_U64(s.passes[1].wrote[0], 1);
+    T_EQ_U64(s.passes[2].wrote[0], 0);
+    T_EQ_U64(s.passes[3].load[0], LOAD_CLEAR);
+    T_EQ_U64(s.passes[4].wrote[0], 1);
+    T_EQ_U64(s.stores_kept, 2);
+    T_EQ_U64(s.store_kept_bytes, 2 * attach_bytes(s.passes[0].color[0]));
+}
+
 int main(void) {
     memset(&prog, 0, sizeof prog);
     prog.ready = 1;
@@ -706,5 +742,6 @@ int main(void) {
     versions();
     index_bounds();
     ranges();
+    store_keep();
     return T_DONE();
 }

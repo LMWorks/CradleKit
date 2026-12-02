@@ -39,6 +39,7 @@ void Schedule::reset() {
     passes.clear(), items.clear();
     draws = clears_load = clears_in_pass = dispatches = transfers = target_binds = target_merges = hoisted = 0;
     splits_dep = splits_feedback = splits_barrier = splits_other = feedback_draws = load_bytes = store_bytes = 0;
+    stores_kept = store_kept_bytes = 0;
     range_merges = 0;
     versions = version_draws = version_writebacks = version_bytes = version_grows = version_full = scratch_used = 0;
     index_bounds = handle_draws = handle_unknown = clears_folded = passes_elided = 0;
@@ -216,13 +217,41 @@ struct Builder {
 
     void item(uint32_t kind, uint32_t pass, const CgRecHdr *rec) { s.items.push_back(Item{kind, pass, rec}); }
 
+    // ---- Store actions: an attachment the pass loaded and never wrote keeps its memory (STORE_OP_NONE), as nxnative's
+    // sd_finish does for an unchanged loaded attachment (dm/gfx/nvn/nvn_mtl.m). Written: a draw with channel mask bits
+    // for it (raster discard off), or with depth writes (depth test and write on), or stencil writes (stencil test on and
+    // a write mask), an in-pass clear, or the load action's clear. Image stores into an attachment go around the tiles
+    // and are kept the better for it. Unknown depth state (not seen in this run yet) counts as writing.
+    void mark_writes(Pass &p) {
+        if (st.raster_discard) return;
+        for (uint32_t i = 0; i < p.ncolor && i < 8; i++)
+            if (p.has_color[i] && (st.chmask >> (4 * i) & 0xf)) p.wrote[i] = 1;
+        if (!p.has_depth) return;
+        if (!st.ds_known || (st.ds[0] && st.ds[1])) p.wrote_depth = 1;
+        if (!st.ds_known || (st.ds[3] && ((st.stencil_wmask[0] | st.stencil_wmask[1]) & 0xff))) p.wrote_stencil = 1;
+    }
+    // slot CG_MAX_COLOR: depth and stencil
+    static int pass_keeps(const Pass &p, uint32_t slot) {
+        if (slot < CG_MAX_COLOR) return p.load[slot] == LOAD_LOAD && !p.wrote[slot];
+        return p.load_depth == LOAD_LOAD && p.load_stencil == LOAD_LOAD && !p.wrote_depth && !p.wrote_stencil;
+    }
+
     void close(uint8_t why) {
         if (open < 0) return;
         Pass &p = s.passes[(size_t)open];
         for (uint32_t i = 0; i < p.ncolor; i++)
-            if (p.has_color[i]) s.store_bytes += attach_bytes(p.color[i]), s.load_bytes += p.load[i] == LOAD_LOAD ? attach_bytes(p.color[i]) : 0;
-        if (p.has_depth)
-            s.store_bytes += attach_bytes(p.depth), s.load_bytes += p.load_depth == LOAD_LOAD ? attach_bytes(p.depth) : 0;
+            if (p.has_color[i]) {
+                const uint64_t b = attach_bytes(p.color[i]);
+                s.load_bytes += p.load[i] == LOAD_LOAD ? b : 0;
+                if (pass_keeps(p, i)) s.stores_kept++, s.store_kept_bytes += b;
+                else s.store_bytes += b;
+            }
+        if (p.has_depth) {
+            const uint64_t b = attach_bytes(p.depth);
+            s.load_bytes += p.load_depth == LOAD_LOAD ? b : 0;
+            if (pass_keeps(p, CG_MAX_COLOR)) s.stores_kept++, s.store_kept_bytes += b;
+            else s.store_bytes += b;
+        }
         item(IT_END, (uint32_t)open, nullptr);
         if (!env.no_clear_fold && !p.draws && !p.clears_in_pass) {   // rule 9: its clears may go to a later pass
             auto whole = [&](const Attach &a) {
@@ -678,6 +707,7 @@ struct Builder {
         item(IT_REC, (uint32_t)open, h);
         p.draws++;
         open_has_work = 1;
+        mark_writes(p);
         open_dynamic_tex |= unknown;   // (textures through handles the builder could not read; a program not
                                        // translated yet may have them too)
     }
@@ -720,6 +750,12 @@ struct Builder {
             }
         }
         item(IT_REC, (uint32_t)open, h);
+        if (h->op == CG_REC_CLEAR_COLOR) {
+            const uint32_t slot = (uint32_t)((const CgRecClearColor *)(h + 1))->slot;
+            if (slot < CG_MAX_COLOR) p.wrote[slot] = 1;
+        } else {
+            p.wrote_depth = p.wrote_stencil = 1;
+        }
         p.clears_in_pass++;
         s.clears_in_pass++;
         open_has_work = 1;
@@ -904,6 +940,24 @@ struct Builder {
                     if (0x20 + 8u * i + 4 <= k->size) memcpy(&w, (const uint8_t *)(k + 1) + 0x20 + 8 * i, 4);
                     tex[k->stage][i] = w;
                 }
+            break;
+        }
+        case CG_REC_STATE: {
+            const CgRecState *r = (const CgRecState *)a;
+            if (r->kind == CG_STATE_CHMASK) st.chmask = r->v[0];
+            else if (r->kind == CG_STATE_DS) memcpy(st.ds, r->v, sizeof st.ds), st.ds_known = 1;
+            break;
+        }
+        case CG_REC_STENCIL: {
+            const CgRecStencil *r = (const CgRecStencil *)a;
+            if (r->which == 1)
+                for (int f = 0; f < 2; f++)
+                    if (r->face >> f & 1) st.stencil_wmask[f] = (uint32_t)r->value;
+            break;
+        }
+        case CG_REC_FLAG: {
+            const CgRecFlag *r = (const CgRecFlag *)a;
+            if (r->flag == CG_FLAG_RASTER_DISCARD) st.raster_discard = r->value != 0;
             break;
         }
         case CG_REC_SCISSORS: {

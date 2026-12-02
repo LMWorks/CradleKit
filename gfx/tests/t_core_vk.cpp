@@ -1178,6 +1178,87 @@ void graphics_c0_test() {
     cg_core_destroy(c);
 }
 
+// Store actions (gfx/core/pass.cpp): a pass that loads the target and never writes it (channel mask 0) is not stored
+// (STORE_OP_NONE), and the target keeps what an earlier pass drew; the next pass that writes it is stored again.
+void store_keep_test() {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1;
+    CgCoreHost hst = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x48] |= 0xf;
+    auto ldc0 = [](uint64_t rd, uint64_t off) -> Insn { return {0xb82 | G7 | rd << 16 | RZ << 24 | off << 38, 4ull << 9}; };
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {ldc0(0, 0x600), ldc0(1, 0x610), ldc0(2, 0x620), ldc0(3, 0x630)});
+    CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                         {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+    uint32_t prog = cg_core_program(c, sc, 2);
+    const uint64_t VB = 3 << 20;
+    const float vtx[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    memcpy(mem + VB, vtx, sizeof vtx);
+    dirty = 1;
+    r.start();
+    targets();
+    CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    k->slot = 0, k->mask = 0xf;
+    CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+    vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
+    CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+    va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+    CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+    vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+    CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+    vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+    CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    pr->program = prog, pr->stages = 1 | 2;
+    CgRecConst *bank = r.put<CgRecConst>(CG_REC_CONST, 0x800);
+    bank->stage = CG_STAGE_FS, bank->bank = 0, bank->size = 0x800;
+    uint8_t *b = (uint8_t *)(bank + 1);
+    memset(b, 0, 0x800);
+    const float words[4] = {1.0f, 0.25f, 0.5f, 0.75f};
+    for (int i = 0; i < 4; i++) memcpy(b + 0x600 + 0x10 * i, &words[i], 4);
+    draw();
+    submit(c);
+    static uint8_t px[64 * 64 * 4];
+    CgImage im = image();
+    CgView vw = whole();
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    // a pass with channel mask 0: loaded, not written, kept
+    r.start();
+    targets();
+    CgRecState *m = r.put<CgRecState>(CG_REC_STATE);
+    m->kind = CG_STATE_CHMASK, m->v[0] = 0;
+    draw();
+    submit(c);
+    CgCoreFrameStats last;
+    cg_core_stats(c, &last, nullptr);
+    T_CHECK(last.stores_kept >= 1);
+    T_CHECK(cg_core_read_image(c, &im, &vw, &rg, px, 256, sizeof px));
+    const uint8_t *p = px + (32 * 64 + 32) * 4;
+    T_CHECK(p[0] == 255 && abs((int)p[1] - 64) <= 1 && abs((int)p[2] - 128) <= 1 && abs((int)p[3] - 191) <= 1);
+    // a pass that clears it: stored
+    r.start();
+    targets();
+    m = r.put<CgRecState>(CG_REC_STATE);
+    m->kind = CG_STATE_CHMASK, m->v[0] = 0xffffffffu;
+    CgRecClearColor *k2 = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    k2->slot = 0, k2->mask = 0xf;
+    submit(c);
+    T_CHECK(cg_core_read_image(c, &im, &vw, &rg, px, 256, sizeof px));
+    T_CHECK(p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0);
+    printf("t_core_vk: store_keep: an unwritten loaded target kept its pixels (%llu kept), a cleared one stored\n",
+           (unsigned long long)last.stores_kept);
+    cg_core_destroy(c);
+}
+
 // Rule 6 on the GPU (gfx/core/pass.cpp): NVN 2's handles read from the uniform bytes. A pixel stage that fetches
 // texel (0, 0) of the texture whose handle is c3[0] (TLD, LOD zero), the handles in uniform slot 0. Continue: two
 // draws either side of a barrier, scissored to the left and right halves, fetch another texture (blue): one pass, the
@@ -3214,6 +3295,7 @@ int main(void) {
     nvn2_dispatch_counts_test();
     bindless_cbuf_test();
     graphics_c0_test();
+    store_keep_test();
     handles_test();
     fold_test();
     occlusion_test();

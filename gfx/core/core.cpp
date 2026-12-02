@@ -527,6 +527,7 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *byt
     f.target_merges += s.target_merges, f.hoisted += s.hoisted, f.splits_dep += s.splits_dep;
     f.splits_feedback += s.feedback_draws, f.splits_barrier += s.splits_barrier, f.splits_other += s.splits_other, f.load_bytes += s.load_bytes;
     f.store_bytes += s.store_bytes, f.range_merges += s.range_merges;
+    f.stores_kept += s.stores_kept, f.store_kept_bytes += s.store_kept_bytes;
     f.versions += s.versions, f.version_draws += s.version_draws, f.version_writebacks += s.version_writebacks;
     f.version_bytes += s.version_bytes, f.version_grows += s.version_grows, f.version_full += s.version_full;
     f.index_bounds += s.index_bounds, f.handle_draws += s.handle_draws, f.handle_unknown += s.handle_unknown;
@@ -611,7 +612,7 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
         core_log(c,
                  "core: frame %llu: %llu passes, %llu draws (%llu skipped), %llu set-targets (%llu merged), %llu "
                  "transfers (%llu hoisted), splits %llu dep %llu barrier %llu other, handles read for %llu draws (%llu not), %llu feedback draws, clears %llu as load %llu "
-                 "in pass %llu folded, versions %llu (%llu draws, %llu grown, %llu back, %.2f MiB, %llu refused: scratch full), %llu draws bounded by their indices, attachments %.2f MiB loaded %.2f MiB stored, barriers %llu (%llu left out), GPU %.3f ms, uploads %.2f MiB (%llu pages, %llu textures "
+                 "in pass %llu folded, versions %llu (%llu draws, %llu grown, %llu back, %.2f MiB, %llu refused: scratch full), %llu draws bounded by their indices, attachments %.2f MiB loaded %.2f MiB stored (%llu kept: %.2f MiB not stored), barriers %llu (%llu left out), GPU %.3f ms, uploads %.2f MiB (%llu pages, %llu textures "
                  "%.2f MiB, %llu ASTC levels transcoded: %llu as BC, %llu from the cache, %.2f ms), pipelines: %llu draws waited, "
                  "%llu drawn by a stand-in, %.2f ms getting them, geometry emulated: %llu draws (%llu primitives, %llu not made), programs %llu ready %llu pending %llu failed, %llu submits; presents %.2f ms apart on "
                  "average, %.2f ms the longest, %llu over 25 ms (%llu in the run)",
@@ -625,6 +626,7 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
                  (unsigned long long)l.version_draws, (unsigned long long)l.version_grows,
                  (unsigned long long)l.version_writebacks,
                  l.version_bytes / 1048576.0, (unsigned long long)l.version_full, (unsigned long long)l.index_bounds, l.load_bytes / 1048576.0, l.store_bytes / 1048576.0,
+                 (unsigned long long)l.stores_kept, l.store_kept_bytes / 1048576.0,
                  (unsigned long long)l.barriers, (unsigned long long)l.barriers_saved, l.gpu_ns / 1e6,
                  l.upload_bytes / 1048576.0, (unsigned long long)l.upload_pages, (unsigned long long)l.texture_uploads,
                  l.texture_upload_bytes / 1048576.0, (unsigned long long)l.astc_uploads, (unsigned long long)l.astc_bc_uploads,

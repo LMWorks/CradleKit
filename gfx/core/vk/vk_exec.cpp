@@ -1596,6 +1596,14 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
 // The pass's rendering; load: every attachment loaded (the pass again, after the geometry emulation's dispatch)
 void begin_rendering(Enc &e, const Pass &p, int load) {
     Vk *v = e.v;
+    // (pass.cpp "Store actions": an attachment loaded and never written in the pass keeps its memory; CG_VK_STORE_KEEP=0
+    // stores every attachment, the A/B)
+    static const int keep_on = !(getenv("CG_VK_STORE_KEEP") && !atoi(getenv("CG_VK_STORE_KEEP")));
+    auto keeps = [&](uint32_t slot) {
+        if (!keep_on) return 0;
+        if (slot < CG_MAX_COLOR) return p.load[slot] == LOAD_LOAD && !p.wrote[slot] ? 1 : 0;
+        return p.load_depth == LOAD_LOAD && p.load_stencil == LOAD_LOAD && !p.wrote_depth && !p.wrote_stencil ? 1 : 0;
+    };
     VkRenderingAttachmentInfo ca[CG_MAX_COLOR], da, sa;
     uint32_t nc = p.ncolor, layers = UINT32_MAX;
     for (uint32_t i = 0; i < nc; i++) {
@@ -1603,11 +1611,12 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
         if (!p.has_color[i]) continue;
         Img *im = vk_img_get(v, &p.color[i].img, 1);
         if (!im) continue;
-        vk_img_gpu_wrote(e.v, im);
+        const int keep = keeps(i);
+        if (!keep) vk_img_gpu_wrote(e.v, im);   // (one the pass does not write: nothing new to write back)
         ca[i].imageView = vk_img_view(v, im, &p.color[i].view, 1);
         ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         ca[i].loadOp = p.load[i] == LOAD_CLEAR && !load ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-        ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca[i].storeOp = keep ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
         if (format_info(p.color[i].img.format).kind == FMT_COLOR_INT) memcpy(ca[i].clearValue.color.uint32, p.clear[i].u, 16);
         else memcpy(ca[i].clearValue.color.float32, p.clear[i].f, 16);
         uint32_t nl = vk_img_view_layers(im, &p.color[i].view, 1);
@@ -1619,12 +1628,13 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
     if (p.has_depth) {
         Img *im = vk_img_get(v, &p.depth.img, 1);
         if (im) {
-            vk_img_gpu_wrote(e.v, im);
+            const int keep = keeps(CG_MAX_COLOR);
+            if (!keep) vk_img_gpu_wrote(e.v, im);
             da = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             da.imageView = vk_img_view(v, im, &p.depth.view, 1);
             da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
             da.loadOp = p.load_depth == LOAD_CLEAR && !load ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-            da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            da.storeOp = keep ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
             da.clearValue.depthStencil = {p.clear_depth, p.clear_stencil};
             sa = da;
             sa.loadOp = p.load_stencil == LOAD_CLEAR && !load ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;

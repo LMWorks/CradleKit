@@ -194,6 +194,9 @@ struct Pass {
     uint32_t w, h;
     uint32_t draws, clears_in_pass;
     uint8_t elided;          // rule 9: its clears all went to later passes; not encoded (no IT_BEGIN / IT_END)
+    // Attachments the pass may write (a draw's channel mask, depth or stencil writes, a clear): one loaded and never
+    // written is stored with STORE_OP_NONE, its memory left as it was (pass.cpp, "Store actions")
+    uint8_t wrote[CG_MAX_COLOR], wrote_depth, wrote_stencil;
     uint8_t begun_by;        // SPLIT_*: why the pass before it ended (SPLIT_NONE: it is the batch's first)
     // SPLIT_DEP: the work that ended the pass before, the range of it that met that pass, and what it met
     uint16_t split_op;
@@ -229,6 +232,7 @@ struct Schedule {
     // counts of this batch (added to the frame's)
     uint64_t draws, clears_load, clears_in_pass, dispatches, transfers, target_binds, target_merges, hoisted;
     uint64_t splits_dep, splits_feedback, splits_barrier, splits_other, feedback_draws, load_bytes, store_bytes;
+    uint64_t stores_kept, store_kept_bytes;   // attachments loaded and not written: no store (STORE_OP_NONE)
     uint64_t range_merges;
     uint64_t versions, version_draws, version_writebacks, version_bytes, version_grows, version_full;
     uint64_t handle_draws, handle_unknown;   // draws with NVN 2's handles: all read (rule 6), and not all
@@ -257,6 +261,10 @@ struct BuildState {
     // stale; gpu_unknown once compute ran (its writes are not tracked): no CPU bytes are trusted after it
     RangeSet gpu_written;
     int gpu_unknown = 0;
+    // the write state the store actions follow (pass.cpp "Store actions"): channel masks, CG_STATE_DS's fields (ds_known
+    // 0: not seen yet, a draw counts as writing depth and stencil), stencil write masks front, back, raster discard
+    uint32_t chmask = 0xffffffffu, ds[12] = {}, stencil_wmask[2] = {0xff, 0xff};
+    int ds_known = 0, raster_discard = 0;
 };
 // Forms the passes of n recordings run in order as one batch. The schedule's items point into the recordings.
 void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, const size_t *bytes, int n, Schedule *out);

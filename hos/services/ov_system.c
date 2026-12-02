@@ -213,8 +213,9 @@ static void ov_focus_mode(Cpu *c) {
 // walk of the loaded ini entries, and the Game tab's row then takes effect the next time the window is left, without
 // a restart.
 static volatile int32_t focus_state = 1;
-void oe_set_focus(int in_focus) {
-    plat_xchg32(&focus_state, in_focus || atoi(cfg_value("ASSUME_FOCUS")) ? 1 : 2);
+int oe_set_focus(int in_focus) {
+    int32_t now = in_focus || atoi(cfg_value("ASSUME_FOCUS")) ? 1 : 2;
+    return plat_xchg32(&focus_state, now) != now;
 }
 static void ov_focus_state(Cpu *c) { ret_x(c, (uint64_t)focus_state); }
 

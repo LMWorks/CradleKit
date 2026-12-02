@@ -50,7 +50,9 @@ what the settings window changed, and only that) over the settings file next to 
 the library's. The keys
 the library reads: `TRACE` (svc, host, ipc, fs, sched, perf, all), `CONSOLE`, `TIMER_1MS`, `ASSUME_FOCUS`, `MOUSE_CAMERA` (the mouse
 camera's sensitivity, 0 = off: the cursor is never captured), `LANG`,
-`LOCALE`, `OPERATION_MODE`, `GRAPHICS_SCALE` (Switch 2 graphics scale tier, 0 the default), `APP_POOL`, `ASYNC_PREEMPT`, `FREE_CORES`, `STALL_DUMP`, `SPIN`, `SPIN_HANDOFF_US`,
+`LOCALE`, `OPERATION_MODE`, the window's `WINDOW_SIZE` (WxH; a resize by hand saves it), `WINDOW_MODE` (window or
+fullscreen; F11 saves it), `WINDOW_DISPLAY` (the monitor, 0 the system's choice), `MUTE_BACKGROUND` (silent out of
+focus), `PAD_BACKGROUND` (controllers count out of focus; 0 by default, as nxnative), `GRAPHICS_SCALE` (Switch 2 graphics scale tier, 0 the default), `APP_POOL`, `ASYNC_PREEMPT`, `FREE_CORES`, `STALL_DUMP`, `SPIN`, `SPIN_HANDOFF_US`,
 `SCHED_HANDOFF`, `CORE_DIAG`, `CORE_WAITS`, `MUTEX_SPIN`, `HEAP_LAZY`, `FRZ_LAZY`, `REEXEC`, `SVC_SLOW`,
 `HOSTFN_FAST`, `SHARED_FONTS`, `EXEFS`, `ROMFS` (a folder or a `.nup`), `PROFILE_DIR`, `MOVIE_DEVICE` (`own`: io/media picks its devices), `MOVIE_DECODER` (`software`: every video codec in software, for `movie::Decoder` and `nn::codec` alike); the capture's `CAPTURE`, `CAPTURE_AT`, `CAPTURE_FRAMES`,
 `CAPTURE_IMAGE`, `CAPTURE_VERIFY`, `CAPTURE_GPU`, `CAPTURE_SCOPE`, `REPLAY_SERIAL` (`nvn/cap_hos.c`).

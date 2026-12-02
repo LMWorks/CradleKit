@@ -104,6 +104,7 @@ static void start_once(void *arg) {
     // has no mouse, so it stays off (the cursor moves freely in and out of the window) unless the port or the player
     // gives it a sensitivity
     o.mouse_sens = (float)cfg_double("MOUSE_CAMERA");
+    o.pad_background = cfg_bool("PAD_BACKGROUND");   // out of focus a controller's presses go to the other window
     cio_input_set_options(&o);
     const char *n = cfg_get("INPUT_PLAYERS");
     int cap = n ? atoi(n) : 1;

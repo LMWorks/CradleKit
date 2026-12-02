@@ -15,7 +15,9 @@
 #include "fs.h"
 #include "host.h"
 #include "cradlehos/hos.h"
+#include "ov.h"
 #include "platform.h"
+#include "cradleio/cio_audio.h"
 #include "cradleio/cio_window.h"
 
 // nn::init::Start as the SDK's version has it: (thread, arguments, loader_ready, module_inits, module_finis) in newer
@@ -248,15 +250,86 @@ static int window_wanted(void) {
     return !(w && !strcmp(w, "0"));
 }
 
+// ---- the window's settings (cfg.c: WINDOW_SIZE, WINDOW_MODE, WINDOW_DISPLAY), saved in the player's store when F11
+// or a resize by hand changes them
+static int parse_size(const char *s, int *w, int *h) {
+    char *end;
+    long a = s ? strtol(s, &end, 10) : 0;
+    if (!s || (*end != 'x' && *end != 'X')) return 0;
+    long b = strtol(end + 1, &end, 10);
+    if (*end || a < 320 || b < 200 || a > 16384 || b > 16384) return 0;
+    *w = (int)a, *h = (int)b;
+    return 1;
+}
+
+static void window_mode_changed(void *user, int mode) {
+    (void)user;
+    cfg_store_put("WINDOW_MODE", mode ? "fullscreen" : "window");
+}
+
+// A resize by hand comes many times while the player drags: the last size is written when the window loses the focus
+// or closes, and at the exit (hos_on_exit).
+static PlatMutex size_lock = PLAT_MUTEX_INIT;
+static int size_w, size_h;
+static void window_size_flush(void) {
+    plat_mutex_lock(&size_lock);
+    int w = size_w, h = size_h;
+    size_w = size_h = 0;
+    plat_mutex_unlock(&size_lock);
+    if (!w) return;
+    char v[32];
+    snprintf(v, sizeof v, "%dx%d", w, h);
+    cfg_store_put("WINDOW_SIZE", v);
+}
+
+static void window_resized(void *user, int w, int h) {
+    (void)user;
+    if (w < 320 || h < 200) return;
+    plat_mutex_lock(&size_lock);
+    size_w = w, size_h = h;
+    plat_mutex_unlock(&size_lock);
+}
+
+// Focus: io/input releases what the keyboard and mouse held (their key-ups go to the other window) and, with
+// PAD_BACKGROUND=0, ignores the controllers until the focus comes back; audio goes silent with MUTE_BACKGROUND=1. The
+// game's own focus state follows only with ASSUME_FOCUS=0 (services/ov_system.c says why it stays in focus by default),
+// and then it is told through its applet message, as a Switch tells it.
+static void window_focus(void *user, int in) {
+    (void)user;
+    cio_audio_set_background_mute(cfg_bool("MUTE_BACKGROUND"));
+    cio_audio_set_focus(in);
+    if (oe_set_focus(in)) oe_push_message(OE_MSG_FOCUS_STATE_CHANGED);
+    if (!in) window_size_flush();
+}
+
 // The player closed the window (the close button, Cmd-Q): end the process the way ExitProcess does (kernel/svc.c):
 // saves written, the exit hooks run, logs flushed
 static void window_closed(void *user) {
     (void)user;
     rt_log("boot: the window was closed; exiting");
+    window_size_flush();
     fs_save_flush();
     hos_run_exit_hooks();
     fflush(NULL);
     plat_exit(0);
+}
+
+// The window's configuration from the settings
+static void window_config(CioWindowConfig *wc) {
+    memset(wc, 0, sizeof *wc);
+    wc->backend = CIO_WINDOW_SDL, wc->title = hos_game.name ? hos_game.name : plat_config.app_name;
+    wc->width = 1280, wc->height = 720;
+    const char *size = cfg_value("WINDOW_SIZE"), *mode = cfg_value("WINDOW_MODE");
+    if (!parse_size(size, &wc->width, &wc->height) && *size) rt_log("boot: WINDOW_SIZE=%s is not WxH: 1280x720", size);
+    if (!strcmp(mode, "fullscreen")) wc->mode = CIO_MODE_FULLSCREEN;
+    else if (strcmp(mode, "window")) rt_log("boot: WINDOW_MODE=%s is not window or fullscreen: window", mode);
+    wc->display = cfg_int("WINDOW_DISPLAY");
+    wc->on_close = window_closed, wc->on_focus = window_focus, wc->on_mode = window_mode_changed;
+    wc->on_resize = window_resized;
+    cio_audio_set_background_mute(cfg_bool("MUTE_BACKGROUND"));
+    hos_on_exit(window_size_flush);
+    rt_log("boot: window %dx%d, %s%s", wc->width, wc->height, wc->mode ? "fullscreen" : "windowed",
+           wc->display ? ", on the chosen display" : "");
 }
 
 void rt_boot(void) {
@@ -268,9 +341,7 @@ void rt_boot(void) {
     // Elsewhere the library runs a window thread of its own.
     if (window_wanted()) {
         CioWindowConfig wc;
-        memset(&wc, 0, sizeof wc);
-        wc.backend = CIO_WINDOW_SDL, wc.title = plat_config.app_name, wc.width = 1280, wc.height = 720;
-        wc.on_close = window_closed;
+        window_config(&wc);
 #ifdef __APPLE__
         if (cio_window_init(&wc)) {
             if (!plat_thread_spawn(boot_thread, NULL, "game", (size_t)16 << 20)) rt_fatal("boot: cannot start the game thread");

@@ -21,6 +21,7 @@ static uint64_t last_signal;
 int ov_handheld(void) { return handheld; }
 const char *cfg_get(const char *name) { return !strcmp(name, "INPUT_PLAYERS") ? players_cfg : NULL; }
 double cfg_double(const char *name) { (void)name; return 0; }
+int cfg_bool(const char *name) { (void)name; return 0; }
 void rt_log(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);

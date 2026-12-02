@@ -36,6 +36,13 @@ static const CfgMeta metas[] = {
     {"TIMER_1MS", "1", "0|1", RESTART},               // 1 ms timer resolution for timed guest waits
     {"METAL_HUD", "0", "0|1", RESTART},               // macOS: Apple's Metal performance HUD (frame rate, times) on the window
     {"ASSUME_FOCUS", "1", "0|1", LIVE},               // the game keeps running when the window loses the focus
+    {"MUTE_BACKGROUND", "0", "0|1", LIVE},            // boot.c: silent while the window is out of focus
+    {"PAD_BACKGROUND", "0", "0|1", RESTART},          // services/ov_hid.c: controllers count while another window
+                                                      // is in front (0: ignored there, as nxnative does)
+    {"WINDOW_SIZE", "1280x720", NULL, LIVE},          // boot.c: WxH, the windowed window's client area (macOS:
+                                                      // points); a window resized by hand saves it
+    {"WINDOW_MODE", "window", "window|fullscreen", LIVE},   // boot.c: F11 saves it
+    {"WINDOW_DISPLAY", "0", "0..16", RESTART},        // boot.c: the monitor the window opens on, 0 the system's choice
     {"LANG", "", NULL, RESTART},                      // the system language the game reads (default: the host's)
     {"OPERATION_MODE", "docked", "docked|handheld", RESTART},
     {"ASYNC_PREEMPT", "1", "0|1|2", RESTART},         // kernel.c: asynchronous preemption of a core holder

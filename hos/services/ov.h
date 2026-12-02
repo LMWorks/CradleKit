@@ -9,7 +9,7 @@
 // The applet message queue and the focus state (ov_system.c); the window posts focus changes.
 enum { OE_MSG_FOCUS_STATE_CHANGED = 15, OE_MSG_OPERATION_MODE_CHANGED = 30, OE_MSG_PERFORMANCE_MODE_CHANGED = 31 };
 void oe_push_message(uint32_t message);
-void oe_set_focus(int in_focus);
+int oe_set_focus(int in_focus);   // 1 when the state the game reads changed (push OE_MSG_FOCUS_STATE_CHANGED)
 
 // ---- ov_system.c
 int ov_handheld(void);                     // OPERATION_MODE=handheld (default docked); fatal on another value

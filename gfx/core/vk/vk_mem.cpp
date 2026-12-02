@@ -436,7 +436,10 @@ int vk_mem_flush_midbatch(Vk *v) {
         if (!vkGetQueryPoolResults(v->dev, qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] > ts[0]) {
             uint64_t ns = (uint64_t)((double)(ts[1] - ts[0]) * v->props.limits.timestampPeriod);
             v->batch->gpu_ns += ns;
-            v->last_batch_ns = ns;
+            // the throttle reads the whole batch's time: its parts so far (vk_execute adds the last part's)
+            Frame &cf = v->frames[v->cur_frame];
+            cf.part_ns += ns;
+            v->last_batch_ns = cf.part_ns;
         }
     }
     vk_mem_readback_drain(v, UINT64_MAX);   // every GPU copy recorded so far completed; flush staging before reuse

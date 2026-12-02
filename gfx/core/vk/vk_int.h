@@ -157,6 +157,7 @@ struct Frame {   // one batch in flight
     uint64_t staging_start = 0, staging_end = 0;   // the staging ring's bytes it reads: [start, end) of the head count
     VkQueryPool qp = VK_NULL_HANDLE;   // two timestamps: the batch's GPU time
     int timed = 0;                     // qp holds a batch's timestamps not read yet
+    uint64_t part_ns = 0;              // GPU time of the batch's parts a mid-batch flush submitted (vk_mem_flush_midbatch)
     struct RetiredBuf { VkBuffer buf; Alloc a; };
     std::vector<RetiredBuf> retired;   // grown scratch buffers freed once this frame's fence completes
     std::vector<VkDescriptorPool> desc_pools;   // per-frame pools for programs whose set 0 exceeds maxPushDescriptors

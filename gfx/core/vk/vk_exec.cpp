@@ -1766,10 +1766,11 @@ void vk_execute(Vk *v, Batch &b) {
         if (!vkGetQueryPoolResults(v->dev, f.qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] > ts[0]) {
             uint64_t ns = (uint64_t)((double)(ts[1] - ts[0]) * v->props.limits.timestampPeriod);
             b.gpu_ns += ns;
-            v->last_batch_ns = ns;
+            v->last_batch_ns = ns + f.part_ns;   // (the whole batch: its last part and those a mid-batch flush sent)
         }
         f.timed = 0;
     }
+    f.part_ns = 0;
     vkResetCommandPool(v->dev, f.pool, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(f.cb, &bi);

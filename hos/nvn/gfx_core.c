@@ -17,12 +17,13 @@
 // A/B), CORE_MEM_PLACED=0 (import: host-pointer imports only, no placed maps),
 // CORE_LOG_EVERY=<frames> (the core's counter line), CORE_DUMP_FRAME=<n> and CORE_DUMP_DIR=<dir> (the passes of frame
 // n as images, cradlegfx/core.h).
-// The CPU-visible side effects of a batch (gfx_fx.c): the guest-memory copies of its uniform updates, buffer copies
-// and fills (which also run on the GPU in command order), its events and its counter reports happen once the GPU has
-// done the batch: a completion thread waits for each batch's fence, and a guest that waits for a fence or asks whether
-// one is done finds the effects of every batch up to it applied first. Bytes a later batch, submitted already, also
-// writes are left to it (the next upload would take the older bytes over the GPU's newer ones). CORE_GPU_ORDER=0 does
-// every effect at submit (the null back end's way); CORE_FX_SUPERSEDE=0 writes the superseded bytes too (the A/B).
+// The CPU-visible side effects of a batch (gfx_fx.c): its events and its counter reports happen once the GPU has done
+// the batch: a completion thread waits for each batch's fence, and a guest that waits for a fence or asks whether one
+// is done finds the effects of every batch up to it applied first. Its uniform updates, buffer copies and fills reach
+// the guest pages through the core (MIRROR: read back after the fence, newer CPU stores kept; IMPORT: the GPU writes
+// the pages themselves), so gfx_fx copies them only with no GPU (CORE_DEVICE=none, fx_cpu_transfers), the same way:
+// bytes a later batch, submitted already, also writes are left to it. CORE_GPU_ORDER=0 does every effect at submit
+// (the null back end's way); CORE_FX_SUPERSEDE=0 writes the superseded bytes too (the A/B).
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,6 +68,7 @@ static CgCore *core_get(void) {
     if (!core) {
         const char *dev = cfg_get("CORE_DEVICE"), *sync = cfg_get("CORE_SYNC"), *every = cfg_get("CORE_LOG_EVERY");
         device_none = dev && !strcmp(dev, "none");
+        fx_cpu_transfers(device_none);   // (no GPU: the transfers' guest writes are the CPU's to make)
         CgCoreConfig cc = {0};
         cc.device = device_none ? CG_DEVICE_NONE : CG_DEVICE_VULKAN;
         cc.depth_mode_zero = !nvn_depth_minus_w();
@@ -548,18 +550,21 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             const p_update_ub *s = a;
             CgRecUpdate *r = cg_rec_put(&w, CG_REC_UPDATE, sizeof *r + s->size);
             if (r) r->dst = s->dst, r->size = s->size, memcpy(r + 1, s->data, s->size);
+            fx_add(OP_UPDATE_UB, s, sizeof *s, s->data, s->size);   // (kept with no GPU only: fx_cpu_transfers)
             break;
         }
         case OP_COPY_B2B: {
             const p_copy_b2b *s = a;
             CgRecCopyBuf *r = PUT(CG_REC_COPY_BUF, CgRecCopyBuf);
             if (r) *r = (CgRecCopyBuf){s->src, s->dst, s->size};
+            fx_add(OP_COPY_B2B, s, sizeof *s, NULL, 0);
             break;
         }
         case OP_CLEAR_BUF: {
             const p_clear_buf *s = a;
             CgRecFillBuf *r = PUT(CG_REC_FILL_BUF, CgRecFillBuf);
             if (r) r->dst = s->addr, r->size = s->size, r->value = s->value;
+            fx_add(OP_CLEAR_BUF, s, sizeof *s, NULL, 0);
             break;
         }
         case OP_COPY_STRIDE: copy_row_stride = ((const p_copy_stride *)a)->stride; break;

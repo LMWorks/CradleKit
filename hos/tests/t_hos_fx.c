@@ -32,6 +32,7 @@ static void run(int sup) {
     memset(guest, 0, sizeof guest), memset(shadow, 0, sizeof shadow), memset(gpu, 0, sizeof gpu);
     FxHost h = {addr_of, no_report};
     fx_setup(&h, 1, sup);
+    fx_cpu_transfers(1);         // (no GPU: CORE_DEVICE=none, the transfers' guest writes are gfx_fx's)
     fx_reset();
     volatile uint32_t ev = 0;
     p_signal_event e = {&ev, NVN_EVENT_SIGNAL_MODE_WRITE, 7};
@@ -61,8 +62,42 @@ static void run(int sup) {
     }
 }
 
+// With a GPU the core brings a transfer's bytes into the guest pages itself (readbacks, or the pages are the GPU's):
+// gfx_fx drops the transfers (a late copy would overwrite what the CPU stored since) and keeps the signals. With none
+// (CORE_DEVICE=none) it makes them: an update, a copy and a fill reach guest memory once the batch is done.
+static void transfers(int cpu) {
+    memset(guest, 0, sizeof guest);
+    for (int i = 0; i < 8; i++) guest[200 + i] = (uint8_t)(0x10 + i);
+    FxHost h = {addr_of, no_report};
+    fx_setup(&h, 1, 1);
+    fx_cpu_transfers(cpu);
+    fx_reset();
+    volatile uint32_t ev = 0;
+    p_signal_event e = {&ev, NVN_EVENT_SIGNAL_MODE_WRITE, 3};
+    p_update_ub u = {16, 4};
+    const uint8_t data[4] = {1, 2, 3, 4};
+    fx_record(OP_UPDATE_UB, &u, sizeof u, data, 4);
+    p_copy_b2b k = {200, 32, 8};
+    fx_record(OP_COPY_B2B, &k, sizeof k, NULL, 0);
+    p_clear_buf f = {48, 8, 0xa1b2c3d4u, 0};
+    fx_record(OP_CLEAR_BUF, &f, sizeof f, NULL, 0);
+    fx_record(OP_SIGNAL_EVENT, &e, sizeof e, NULL, 0);
+    fx_submitted(10);
+    T_EQ_U64(guest[16], 0);      // (not before the batch is done)
+    fx_drain(10);
+    T_EQ_U64(ev, 3);             // the signal either way
+    T_EQ_U64(guest[16], cpu ? 1 : 0);
+    T_EQ_U64(guest[19], cpu ? 4 : 0);
+    T_EQ_U64(guest[32], cpu ? 0x10 : 0);
+    T_EQ_U64(guest[39], cpu ? 0x17 : 0);
+    T_EQ_U64(guest[48], cpu ? 0xd4 : 0);
+    T_EQ_U64(guest[55], cpu ? 0xa1 : 0);
+}
+
 int main(void) {
     run(0);
     run(1);
+    transfers(0);
+    transfers(1);
     return T_DONE();
 }

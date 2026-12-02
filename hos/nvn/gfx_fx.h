@@ -23,6 +23,11 @@ typedef struct FxStats {
 // the CPU wrote since the last batch, and this batch's older bytes would go up over the newer ones the GPU has (on the
 // route to Somnium's first investigation, 342 of 1082 transfers met a later one); 0 for the A/B and the test.
 void fx_setup(const FxHost *h, int gpu_order, int supersede);
+// cpu: the transfers' guest writes are made here (fx_record keeps them). 0 (the default): fx_record drops them, as
+// the graphics core puts a transfer's GPU write into the guest pages itself (MIRROR: its readbacks; IMPORT: the pages
+// are the GPU's memory); a late CPU copy of the same bytes would only overwrite what the CPU stored since. 1 with no
+// GPU (CORE_DEVICE=none), where nothing else makes them.
+void fx_cpu_transfers(int cpu);
 // The batch being recorded: its effects in command order (op: OP_UPDATE_UB / OP_COPY_B2B / OP_CLEAR_BUF, the
 // transfers; OP_SIGNAL_EVENT / OP_REPORT_COUNTER, the signals); fx_reset starts the recording over
 void fx_record(uint32_t op, const void *payload, size_t n, const void *extra, size_t extra_n);

@@ -16,12 +16,13 @@ typedef struct Done {
 typedef struct { uint8_t *p; size_t used, cap; } Buf;
 
 static FxHost host;
-static int gpu_order = 1, supersede = 1;
+static int gpu_order = 1, supersede = 1, cpu_transfers;
 static Buf sigs;   // the batch being recorded: its effects in command order
 static Done *head, **tail = &head;
 static FxStats stats;
 
 void fx_setup(const FxHost *h, int order, int sup) { host = *h, gpu_order = order, supersede = sup; }
+void fx_cpu_transfers(int cpu) { cpu_transfers = cpu; }
 
 static void put(Buf *b, uint32_t op, const void *payload, size_t n, const void *extra, size_t extra_n) {
     size_t need = (sizeof(FxHdr) + n + extra_n + 7) & ~(size_t)7;
@@ -38,6 +39,7 @@ static void put(Buf *b, uint32_t op, const void *payload, size_t n, const void *
 }
 
 void fx_record(uint32_t op, const void *payload, size_t n, const void *extra, size_t extra_n) {
+    if (!cpu_transfers && (op == OP_UPDATE_UB || op == OP_COPY_B2B || op == OP_CLEAR_BUF)) return;
     put(&sigs, op, payload, n, extra, extra_n);
 }
 void fx_reset(void) { sigs.used = 0; }

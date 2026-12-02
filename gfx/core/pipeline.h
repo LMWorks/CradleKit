@@ -40,7 +40,7 @@ struct PipeDesc {             // all zero but what the key holds (pipe_normalize
     uint32_t chmask;          // 4 bits per attachment
     uint8_t a2c, depth_clamp;
     uint8_t variant;          // which of the program's stage sets: 0 its own, 1 + t the geometry emulation's draw for input
-                              // topology t (CG_SHADER_POINTS...)
+                              // topology t (CG_SHADER_POINTS...), PIPE_VARIANT_MESH its mesh set
     uint8_t standin;          // 1: the stand-in for this key (vertex layout cleared, the vertex stage pulling)
 };
 
@@ -53,6 +53,8 @@ struct DrawKey {
     uint8_t prim;            // NVNdrawPrimitive
     uint8_t store_restart;   // the geometry emulation's storing draw has primitive restart (indexed, restart on)
 };
+// A mesh draw's (CG_REC_DRAW_MESH): DrawKey.prim (no NVN primitive has it) and PipeDesc.variant (its mesh set)
+enum { PIPE_PRIM_MESH = 0x40, PIPE_VARIANT_MESH = 7 };
 enum { PS_ALL_STATIC = PS_VERTEX | PS_BLEND | PS_WRITE_MASK | PS_POLYGON | PS_SAMPLES | PS_A2C | PS_DEPTH_CLAMP };
 
 // Zeroes what the device sets dynamically (static: PS_* of the device) and what cannot matter (attachments the pass

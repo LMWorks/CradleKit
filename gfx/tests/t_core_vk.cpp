@@ -555,6 +555,160 @@ int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws, int st
     return 1;
 }
 
+// ---- NVN 2's mesh draws (CG_REC_DRAW_MESH): task and mesh stages as gfx/tests/t_shader_mesh.cpp makes them
+// ISBEWR [RZ + offset], Rb: region 3 the attributes (.32), 0 the map (.32 or a byte); the output region
+Insn isbewr(uint32_t offset, uint64_t rb, int attr, int is32) {
+    return {0x927 | G7 | RZ << 16 | RZ << 24 | rb << 32 | (uint64_t)offset << 40,
+            (is32 ? 1ull << 11 : 0) | (attr ? 3ull << 12 : 0) | 1ull << 15};
+}
+void mesh_fields(Stage &s, uint32_t threads, uint32_t payload, uint32_t prims, uint32_t verts, int corners) {
+    const uint32_t w58 = threads | payload << 16, w60 = prims | verts << 16;
+    memcpy(s.ctl.data() + 0x58, &w58, 4), memcpy(s.ctl.data() + 0x60, &w60, 4);
+    s.ctl[0x5f] = (uint8_t)corners;
+}
+// One triangle over the target, generic 0 (0, 1, 0, 1) at its vertices; alpha >= 0: generic 1's w per primitive too
+// (the header-only stage's output map names generic 1)
+Stage mesh_stage(float alpha) {
+    Sph h(CG_SHADER_VERTEX);
+    h.vtg_pos_out(), h.vtg_out(0);
+    std::vector<Insn> k = {mov_int(0, 1), isbewr(3, 0, 0, 1)};   // the primitive count
+    for (uint32_t i = 0; i < 3; i++) k.push_back(mov_int(1, i)), k.push_back(isbewr(4 + i, 1, 0, 0));   // its indices
+    const float pos[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}}, col[4] = {0, 1, 0, 1};
+    for (uint32_t v = 0; v < 3; v++)
+        for (uint32_t l = 0; l < 8; l++) k.push_back(mov_imm(2, l < 4 ? pos[v][l] : col[l - 4])), k.push_back(isbewr(0x80 * l + 4 * v, 2, 1, 1));
+    // the primitive lines after the vertex blocks (8 lines of 32 vertices): generic 1's x y z w, w at line 3
+    if (alpha >= 0) k.push_back(mov_imm(3, alpha)), k.push_back(isbewr(0x80 * 8 + 0x80 * 3, 3, 1, 1));
+    Stage s = make_stage(CG_SHADER_MESH, h.b, k);
+    mesh_fields(s, 1, 0, 1, 3, 3);
+    return s;
+}
+Stage task_stage(uint32_t launches) {   // starts `launches` mesh workgroups (the payload's word 1)
+    Sph h(CG_SHADER_VERTEX);
+    Stage s = make_stage(CG_SHADER_TASK, h.b, {mov_int(0, launches), isbewr(4, 0, 1, 1)});
+    mesh_fields(s, 1, 16, 0, 0, 0);
+    return s;
+}
+Stage primitive_stage() {   // the header-only stage: generic 1 per primitive
+    Sph h(CG_SHADER_VERTEX);
+    h.vtg_out(1);
+    Stage s;
+    s.ctl.assign(CG_SHADER_CONTROL_SIZE, 0);
+    s.code.assign(h.b, h.b + 0x80);
+    const uint64_t exit_[2] = {0x94d | G7, 7ull << 23};
+    s.code.insert(s.code.end(), (const uint8_t *)exit_, (const uint8_t *)exit_ + 16);
+    auto put32 = [&](uint32_t at, uint32_t v) { memcpy(s.ctl.data() + at, &v, 4); };
+    put32(0, 0x98761234), put32(4, 0xc9), put32(0x38, 0x90), put32(0x40, 0x90), put32(0x44, 0x90);
+    const uint16_t st = CG_SHADER_FRAGMENT;
+    memcpy(s.ctl.data() + 0x56, &st, 2);
+    return s;
+}
+CgStageCode code_of(uint32_t stage, const Stage &s) {
+    return CgStageCode{stage, s.ctl.data(), s.code.data(), (uint32_t)s.code.size(), (uint32_t)s.ctl.size()};
+}
+
+// One mesh draw into the 64x64 target cleared blue; out: its middle pixel
+void mesh_scene(CgCore *c, uint32_t prog, const CgRecDrawMesh &d, uint8_t out[4]) {
+    r.start();
+    targets();
+    CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    k->slot = 0, k->mask = 0xf, k->c.f[2] = 1.0f, k->c.f[3] = 1.0f;
+    CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+    vp->first = 0, vp->n = 1, vp->v[0][2] = 64, vp->v[0][3] = 64;
+    CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    pr->program = prog, pr->stages = CG_PROGRAM_TASK | CG_PROGRAM_MESH | 2;
+    *r.put<CgRecDrawMesh>(CG_REC_DRAW_MESH) = d;
+    submit(c);
+    static uint8_t px[64 * 256];
+    CgImage i = image();
+    CgView v = whole();
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    memset(px, 0, sizeof px);
+    T_CHECK(cg_core_read_image(c, &i, &v, &rg, px, 256, sizeof px));
+    memcpy(out, px + 32 * 256 + 32 * 4, 4);
+}
+
+int device_mesh;   // the core said it draws mesh draws through VK_EXT_mesh_shader
+void mesh_log(void *user, const char *line) {
+    (void)user;
+    if (strstr(line, "core: mesh draws through")) device_mesh = 1;
+}
+
+// Task and mesh draws, direct, 3D, indirect ({count, first} records converted) and with a draw count; no_mesh: as on
+// a device without VK_EXT_mesh_shader (every one skipped and counted, the target left as cleared), which a device
+// without it is anyway
+void mesh_tests(int pipelines, int no_mesh) {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.pipelines = pipelines, cfg.no_mesh_shaders = no_mesh;
+    CgCoreHost hst = {nullptr, written, mesh_log};
+    const char *why = "";
+    device_mesh = 0;
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (!c) return;
+    if (!no_mesh && !device_mesh) {
+        printf("t_core_vk: %s has no mesh shaders: mesh draws as skipped\n", cg_core_device_name(c));
+        no_mesh = 1;
+    }
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    Sph fh(CG_SHADER_FRAGMENT);
+    fh.b[0x18] = 0x55, fh.b[0x48] |= 0xf;   // generic 0 constant; target 0
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, fh.b, {ipa(0, 0x80), ipa(1, 0x84), ipa(2, 0x88), ipa(3, 0x8c)});
+    Sph ah(CG_SHADER_FRAGMENT);
+    ah.b[0x18] = 0x55, ah.b[0x19] = 0x55, ah.b[0x48] |= 0xf;   // generics 0 and 1; alpha from generic 1's w
+    Stage fa = make_stage(CG_SHADER_FRAGMENT, ah.b, {ipa(0, 0x80), ipa(1, 0x84), ipa(2, 0x88), ipa(3, 0x9c)});
+    Stage ms = mesh_stage(-1), ma = mesh_stage(0.5f), t1 = task_stage(1), t0 = task_stage(0), ph = primitive_stage();
+    CgStageCode p1[3] = {code_of(CG_STAGE_TASK, t1), code_of(CG_STAGE_MESH, ms), code_of(CG_STAGE_FS, fs)};
+    CgStageCode p0[3] = {code_of(CG_STAGE_TASK, t0), code_of(CG_STAGE_MESH, ms), code_of(CG_STAGE_FS, fs)};
+    CgStageCode pm[3] = {code_of(CG_STAGE_MESH, ma), code_of(CG_STAGE_FS, fa), code_of(CG_STAGE_MESH_PRIMITIVES, ph)};
+    const uint32_t task1 = cg_core_program(c, p1, 3), task0 = cg_core_program(c, p0, 3), alone = cg_core_program(c, pm, 3);
+    // indirect records: {1, 0} at R (raw, {x 1, y 0, z ...} would draw nothing), and draw counts 0 and 1
+    const uint64_t R = 3 << 20, N0 = R + 256, N1 = R + 260;
+    const uint32_t rec[2] = {1, 0}, one = 1;
+    memcpy(mem + R, rec, 8), memcpy(mem + N1, &one, 4);
+    dirty = 1;
+    const uint8_t green[4] = {0, 255, 0, 255}, blue[4] = {0, 0, 255, 255};
+    auto same = [](const uint8_t *a, const uint8_t *b, int alpha_tol) {
+        return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && (int)a[3] + alpha_tol >= b[3] && a[3] <= b[3] + alpha_tol;
+    };
+    uint8_t px[4];
+    struct Case { uint32_t prog; CgRecDrawMesh d; int drawn; uint8_t alpha; } cases[] = {
+        {task1, {CG_MESH_DIRECT, 0, 1, 1, 1, 0, 0, 0}, 1, 255},     // DrawMeshTasks(0, 1): the task starts one
+        {task0, {CG_MESH_DIRECT, 0, 1, 1, 1, 0, 0, 0}, 0, 255},     // the task starts none
+        {alone, {CG_MESH_DIRECT_3D, 1, 1, 1, 1, 0, 0, 0}, 1, 128},  // no task stage; alpha per primitive
+        {alone, {CG_MESH_INDIRECT, 0, 0, 0, 1, 0, A(R), 0}, 1, 128},
+        {alone, {CG_MESH_INDIRECT, 0, 0, 0, 4, 8, A(R), A(N0)}, 0, 255},   // a draw count of 0
+        {alone, {CG_MESH_INDIRECT, 0, 0, 0, 4, 8, A(R), A(N1)}, 1, 128},   // and of 1
+        {task1, {CG_MESH_DIRECT, 0, 0, 1, 1, 0, 0, 0}, 0, 255},     // no workgroups
+    };
+    uint64_t drawn = 0, made = 0;
+    for (const Case &k : cases) {
+        mesh_scene(c, k.prog, k.d, px);
+        const uint8_t want[4] = {0, (uint8_t)(k.drawn && !no_mesh ? 255 : 0), (uint8_t)(k.drawn && !no_mesh ? 0 : 255),
+                                 k.drawn && !no_mesh ? k.alpha : (uint8_t)255};
+        const int ok = same(px, want, 2);
+        T_CHECK(ok);
+        if (!ok)
+            fprintf(stderr, "t_core_vk: mesh case %d (kind %d, pipelines %d, no mesh %d): %u %u %u %u\n", (int)(&k - cases),
+                    k.d.kind, pipelines, no_mesh, px[0], px[1], px[2], px[3]);
+        CgCoreFrameStats last;
+        cg_core_stats(c, &last, nullptr);
+        made += last.mesh_draws, drawn += k.d.y || k.d.kind != CG_MESH_DIRECT;
+        if (no_mesh) {
+            T_EQ_U64(last.mesh_skipped, 1);
+            T_EQ_U64(last.mesh_draws, 0);
+        } else {
+            T_EQ_U64(last.mesh_skipped, 0);
+        }
+    }
+    (void)green, (void)blue;
+    if (!no_mesh) T_EQ_U64(made, drawn);
+    printf("t_core_vk: mesh%s: %s\n", pipelines ? " (pipelines)" : "",
+           no_mesh ? "every draw skipped and counted, the target as cleared" : "task, mesh, 3D, indirect and draw-count pictures checked");
+    cg_core_destroy(c);
+}
+
 void geometry_tests(int pipelines) {
     static uint8_t native[64 * 256], emul[64 * 256];
     uint64_t n_native = 0, n_emul = 0;
@@ -2414,6 +2568,9 @@ int main(void) {
     clear_d24s8();
     geometry_tests(0);
     geometry_tests(1);
+    mesh_tests(0, 0);
+    mesh_tests(1, 0);
+    mesh_tests(0, 1);
     geometry_layered_test(0);
     geometry_layered_test(1);
     geometry_limits_test(0);

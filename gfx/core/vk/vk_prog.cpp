@@ -19,6 +19,8 @@ static VkShaderStageFlagBits stage_bit(int s) {
     case CG_STAGE_GS: return VK_SHADER_STAGE_GEOMETRY_BIT;
     case CG_STAGE_TCS: return VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
     case CG_STAGE_TES: return VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+    case CG_STAGE_TASK: return VK_SHADER_STAGE_TASK_BIT_EXT;
+    case CG_STAGE_MESH: return VK_SHADER_STAGE_MESH_BIT_EXT;
     default: return VK_SHADER_STAGE_COMPUTE_BIT;
     }
 }
@@ -133,7 +135,10 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
                      int as_modules) {
     for (int &s : vp->set_of) s = -1;
     for (int s = 0; s < CG_STAGES; s++) vp->bin[s] = bins[s], vp->state_of[s] = state[s];
-    static const int order[] = {CG_STAGE_VS, CG_STAGE_TCS, CG_STAGE_TES, CG_STAGE_GS, CG_STAGE_FS, CG_STAGE_CS};
+    // (pipeline order: a set has the vertex stages or the task and mesh stages, never both; compute alone)
+    static const int order[] = {CG_STAGE_TASK, CG_STAGE_MESH, CG_STAGE_VS,  CG_STAGE_TCS,
+                                CG_STAGE_TES,  CG_STAGE_GS,   CG_STAGE_FS,  CG_STAGE_CS};
+    const int ngraphics = 7;   // order[0 .. 6]
     std::vector<VkDescriptorSetLayout> sets;
     std::vector<VkPushConstantRange> push;
     std::vector<VkDescriptorSetLayoutBinding> bl;
@@ -193,8 +198,8 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
     std::vector<std::vector<uint32_t>> code;
     std::vector<VkShaderCreateInfoEXT> ci;
     std::vector<int> which;
-    code.reserve(6);
-    for (int k = 0; k < 6; k++) {
+    code.reserve(CG_STAGES);
+    for (int k = 0; k < CG_STAGES; k++) {
         int s = order[k];
         if (!bins[s] || !bins[s]->refl) continue;
         const StageBin &b = *bins[s];
@@ -209,13 +214,15 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
             if (FILE *f = fopen(path, "wb")) fwrite(b.code.data(), 1, b.code.size(), f), fclose(f);
         }
         VkShaderStageFlags next = 0;
-        for (int j = k + 1; j < 5; j++)
+        for (int j = k + 1; j < ngraphics; j++)
             if (bins[order[j]] && bins[order[j]]->refl) {
                 next = stage_bit(order[j]);
                 break;
             }
         VkShaderCreateInfoEXT c = {VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT};
         c.flags = nstages > 1 && s != CG_STAGE_CS ? VK_SHADER_CREATE_LINK_STAGE_BIT_EXT : 0;
+        if (s == CG_STAGE_MESH && !(bins[CG_STAGE_TASK] && bins[CG_STAGE_TASK]->refl))   // (drawn with no task stage bound)
+            c.flags |= VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT;
         c.stage = stage_bit(s), c.nextStage = next, c.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
         c.codeSize = code.back().size() * 4, c.pCode = code.back().data(), c.pName = "main";
         c.setLayoutCount = (uint32_t)sets.size(), c.pSetLayouts = sets.data();
@@ -279,6 +286,7 @@ static void release_set(Vk *v, VkProg *vp) {
     for (VkProg *x : vp->topo) release_set(v, x);
     for (VkProg *x : vp->emu_cs) release_set(v, x);
     release_set(v, vp->pull);
+    release_set(v, vp->mesh);
     delete vp;
 }
 
@@ -353,12 +361,28 @@ int vk_program_build(void *self, Program *p) {
         return 0;
     }
     VkProg *vp = new VkProg;
+    for (int &x : vp->set_of) x = -1;   // (no set built yet)
     const StageBin *bins[CG_STAGES] = {};
     int state[CG_STAGES];
     for (int s = 0; s < CG_STAGES; s++) bins[s] = p->st[s].present ? &p->st[s] : nullptr, state[s] = s;
     bins[CG_STAGE_GS] = nullptr;   // (per input topology below)
+    bins[CG_STAGE_TASK] = bins[CG_STAGE_MESH] = nullptr;   // (the mesh set's, below)
     if (p->emulated) bins[CG_STAGE_FS] = nullptr;   // the vertex stage stores, with the rasteriser off
-    int ok = build_set(v, p, bins, state, vp, 0);
+    // The vertex stages' set, unless the program has a mesh stage and no vertex stage (its own set is then the mesh set)
+    const int has_mesh = p->st[CG_STAGE_MESH].present;
+    int ok = has_mesh && !p->st[CG_STAGE_VS].present ? 1 : build_set(v, p, bins, state, vp, 0);
+    if (ok && has_mesh) {   // the mesh set: the task stage (if any), the mesh stage and the pixel stage
+        if (!v->has_mesh || (p->st[CG_STAGE_TASK].present && !v->has_task)) {
+            // (no mesh shaders on the device: no set, its mesh draws are skipped and counted; vk_exec.cpp)
+        } else {
+            const StageBin *mb[CG_STAGES] = {};
+            mb[CG_STAGE_TASK] = p->st[CG_STAGE_TASK].present ? &p->st[CG_STAGE_TASK] : nullptr;
+            mb[CG_STAGE_MESH] = &p->st[CG_STAGE_MESH];
+            mb[CG_STAGE_FS] = p->st[CG_STAGE_FS].present ? &p->st[CG_STAGE_FS] : nullptr;
+            vp->mesh = new VkProg;
+            ok = build_set(v, p, mb, state, vp->mesh, 0);
+        }
+    }
     if (ok && v->standins && (!p->st[CG_STAGE_GS].present || p->emulated)) build_pull(v, p, vp, bins, state);
     for (int t = 0; ok && p->st[CG_STAGE_GS].present && t < 5; t++) {
         if (!p->gs_ds[t].refl || (p->emulated && !p->gs_cs[t].refl)) continue;

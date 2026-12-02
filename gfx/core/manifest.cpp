@@ -267,7 +267,7 @@ void manifest_program(Manifest *m, const Program *p) {
     char b[64];
     snprintf(b, sizeof b, " %d", p->depth_zero ? 1 : 0);
     std::string line = "P " + hex16(p->hash) + b;
-    for (int s = 0; s < CG_STAGES; s++) {
+    for (int s = 0; s < CG_PROG_SLOTS; s++) {
         const StageBin &sb = p->st[s];
         if (!sb.present) continue;
         snprintf(b, sizeof b, " %d:", s);
@@ -311,8 +311,8 @@ static int parse_program(const std::string &line, ManifestProgram *p) {
     p->depth_zero = *s++ == '1';
     while (*s == ' ') {
         int st = s[1] - '0';
-        if (st < 0 || st >= CG_STAGES || s[2] != ':' || !unhex16(s + 3, p->stage_hash[st])) return 0;
-        p->present |= (uint8_t)(1u << st), s += 3 + 32;
+        if (st < 0 || st >= CG_PROG_SLOTS || s[2] != ':' || !unhex16(s + 3, p->stage_hash[st])) return 0;
+        p->present |= (uint16_t)(1u << st), s += 3 + 32;
     }
     return !*s && p->present;
 }
@@ -351,7 +351,7 @@ int manifest_stage_load(const char *manifest_path, const uint8_t hash[16], uint3
     if (!b) return 0;
     uint32_t hdr[4];
     int ok = n >= 32 && !memcmp(b, "CGSTAGE1", 8);
-    if (ok) memcpy(hdr, b + 8, 16), ok = hdr[0] < CG_STAGES && 32ull + hdr[1] + hdr[2] == n;
+    if (ok) memcpy(hdr, b + 8, 16), ok = hdr[0] < CG_PROG_SLOTS && 32ull + hdr[1] + hdr[2] == n;
     if (ok) {
         *stage = hdr[0];
         control->assign(b + 32, b + 32 + hdr[1]);

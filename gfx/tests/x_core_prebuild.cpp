@@ -93,7 +93,7 @@ int list(const char *path) {
     }
     size_t missing = 0;
     for (const cg::ManifestProgram &p : md.programs)
-        for (int s = 0; s < CG_STAGES; s++) {
+        for (int s = 0; s < CG_PROG_SLOTS; s++) {
             uint32_t st;
             std::vector<uint8_t> c, k;
             if (p.present >> s & 1) missing += !cg::manifest_stage_load(path, p.stage_hash[s], &st, &c, &k);

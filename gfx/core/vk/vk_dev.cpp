@@ -445,6 +445,24 @@ int vk_dev_init(Vk *v, const char **why) {
         dext.push_back("VK_KHR_map_memory2"), dext.push_back("VK_EXT_map_memory_placed");
         placedf.pNext = opt, opt = &placedf;
     }
+    // mesh draws (CG_REC_DRAW_MESH): VK_EXT_mesh_shader's mesh and task stages where the device has them and they are
+    // not turned off (CgCoreConfig.no_mesh_shaders; KosmicKrisp and MoltenVK have none: those draws are skipped)
+    VkPhysicalDeviceMeshShaderFeaturesEXT meshf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+    if (!v->cfg->no_mesh_shaders && has_ext(ex, "VK_EXT_mesh_shader")) {
+        VkPhysicalDeviceMeshShaderFeaturesEXT have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+        VkPhysicalDeviceFeatures2 q = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &have};
+        vkGetPhysicalDeviceFeatures2(v->pd, &q);
+        v->has_mesh = have.meshShader, v->has_task = have.meshShader && have.taskShader;
+    }
+    if (v->has_mesh) {
+        meshf.meshShader = VK_TRUE, meshf.taskShader = v->has_task ? VK_TRUE : VK_FALSE;
+        meshf.pNext = opt, opt = &meshf, dext.push_back("VK_EXT_mesh_shader");
+        VkPhysicalDeviceMeshShaderPropertiesEXT mp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &mp};
+        vkGetPhysicalDeviceProperties2(v->pd, &pp);
+        v->mesh_max_task_x = mp.maxTaskWorkGroupCount[0], v->mesh_max_task_total = mp.maxTaskWorkGroupTotalCount;
+        v->mesh_max_mesh_x = mp.maxMeshWorkGroupCount[0], v->mesh_max_mesh_total = mp.maxMeshWorkGroupTotalCount;
+    }
     // the pipeline path's dynamic state: what the device has of EDS3 and dynamic vertex input
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT e3 = e3_have;
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vi = vi_have;
@@ -584,6 +602,10 @@ int vk_dev_init(Vk *v, const char **why) {
     vk_log(v, "core: device %s, video decode queue %s; fragment barycentrics %s, 64-bit shared atomics %s, 64-bit image "
            "atomics %s", v->name, v->vfam != UINT32_MAX ? "yes" : "none", has_bary ? "yes" : "no", has_shared64 ? "yes" : "no",
            has_img64 ? "yes" : "no");
+    vk_log(v, "core: mesh draws %s", v->has_mesh ? (v->has_task ? "through VK_EXT_mesh_shader (task and mesh stages)"
+                                                                 : "through VK_EXT_mesh_shader (mesh stages; no task stages)")
+                                     : v->cfg->no_mesh_shaders ? "skipped (turned off)"
+                                                               : "skipped: the device has no VK_EXT_mesh_shader");
     if (v->emulate_gs || !v->has_geometry)
         vk_log(v, "core: geometry stages %s", v->emulate_gs ? (v->has_geometry ? "through the emulation (asked for)" : "through the emulation (the device has none)")
                                                           : "not drawn: the device has none and no vertex stage stores for the emulation");

@@ -15,6 +15,10 @@
 
 namespace cg {
 
+// The slots a program keeps (Program::st): its stages, then the header-only stage NVN 2 binds with a mesh stage
+// (CG_STAGE_MESH_PRIMITIVES: never translated, its program header read by the mesh stage's translation)
+#define CG_PROG_SLOTS (CG_STAGES + 1)
+
 // ---- formats (format.cpp)
 enum { FMT_COLOR_FLOAT, FMT_COLOR_INT, FMT_DEPTH, FMT_STENCIL, FMT_DEPTH_STENCIL, FMT_COMPRESSED };
 struct FormatInfo {
@@ -254,6 +258,7 @@ struct Batch {
     uint64_t standin_draws;              // draws a stand-in pipeline drew
     uint64_t readbacks_dropped;          // (CgCoreFrameStats)
     uint64_t alloc_retries_skipped;
+    uint64_t mesh_draws, mesh_skipped;   // (CgCoreFrameStats)
     uint64_t gpu_ns;                     // GPU time of batches found done (an earlier batch's, not this one's)
 };
 struct Backend {

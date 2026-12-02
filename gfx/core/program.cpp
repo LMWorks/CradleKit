@@ -86,25 +86,41 @@ static void summarise(StageSummary &ss, const CgShaderReflection *r) {
 
 // Translates every stage, fills the summary and lets the back end build its object. With the geometry emulation a
 // geometry stage is translated per input topology, as the compute program and as the draw stage, and the vertex
-// stage before it as the one that stores its outputs (gfx/shader/README.md, "Geometry emulation")
+// stage before it as the one that stores its outputs (gfx/shader/README.md, "Geometry emulation"). A task stage is
+// translated with its mesh stage's control section, a mesh stage with its task stage's and the program header of the
+// header-only stage bound with it, and the pixel stage after a mesh stage with the generics it writes per primitive
+// (so the mesh stage goes first)
 static void build_one(Programs *ps, Program *p) {
     uint8_t keys[CG_STAGES * CG_SHADER_KEY_SIZE];
     memset(keys, 0, sizeof keys);
     // The pre-rasterisation stages in pipeline order: only the last writes a point size (gfx/shader/README.md, "Drivers'
-    // known defects": on MoltenVK a vertex stage writing one before a control stage that reads none breaks its inputs)
-    static const int raster_rank[CG_STAGES] = {0, -1, 3, 1, 2, -1};   // VS, FS, GS, TCS, TES, CS
+    // known defects": on MoltenVK a vertex stage writing one before a control stage that reads none breaks its inputs).
+    // A mesh stage is the last of its own pipeline: none of these
+    static const int raster_rank[CG_STAGES] = {0, -1, 3, 1, 2, -1, -1, -1};   // VS, FS, GS, TCS, TES, CS, TASK, MESH
+    static const int order[CG_STAGES] = {CG_STAGE_TASK, CG_STAGE_MESH, CG_STAGE_VS, CG_STAGE_FS, CG_STAGE_GS,
+                                         CG_STAGE_TCS,  CG_STAGE_TES,  CG_STAGE_CS};
     int last_rank = -1;
     for (int s = 0; s < CG_STAGES; s++)
         if (p->st[s].present && raster_rank[s] > last_rank) last_rank = raster_rank[s];
     p->emulated = (uint8_t)(ps->cfg.emulate_geometry && p->st[CG_STAGE_GS].present);
     p->sum.emulated = p->emulated;
-    for (int s = 0; s < CG_STAGES; s++) {
+    const StageBin &task = p->st[CG_STAGE_TASK], &mesh = p->st[CG_STAGE_MESH], &prim = p->st[CG_STAGE_MESH_PRIMITIVES];
+    for (int s : order) {
         StageBin &b = p->st[s];
         if (!b.present) continue;
         CgShaderStageInfo info;
         memset(&info, 0, sizeof info);
         info.depth_minus_one_to_one = (uint8_t)!p->depth_zero;
         if (raster_rank[s] >= 0 && raster_rank[s] < last_rank) info.point_size = -1.0f;   // a later stage rasterises
+        if (s == CG_STAGE_TASK) info.mesh_control = mesh.present ? mesh.control.data() : nullptr;
+        if (s == CG_STAGE_MESH) {
+            info.task_control = task.present ? task.control.data() : nullptr;
+            info.primitive_header = prim.present && prim.code.size() >= CG_SHADER_HEADER_SIZE ? prim.code.data() : nullptr;
+        }
+        if (s == CG_STAGE_FS && mesh.present && mesh.refl) {   // (after a mesh stage: its per-primitive generics)
+            info.per_primitive_generics = mesh.refl->mesh_primitive_generics;
+            if (mesh.refl->mesh_topology == 0) info.point_coord_generics = ~mesh.refl->outputs;   // points: the sprite's
+        }
         if (s == CG_STAGE_GS) {   // per input topology (the draw's primitive names it): native or emulated
             int any = 0;
             char why[sizeof p->why] = "";
@@ -147,7 +163,9 @@ static void build_one(Programs *ps, Program *p) {
             info.vertex_pulling = 0;
         }
     }
-    fnv32(p->pair_key, keys, sizeof keys, 0x5049504543474b31ull);   // "PIPECGK1": shaders only
+    // "PIPECGK1": shaders only (the first six stages' keys alone for a program without task or mesh stages: as before)
+    const size_t nkeys = task.present || mesh.present ? sizeof keys : 6 * CG_SHADER_KEY_SIZE;
+    fnv32(p->pair_key, keys, nkeys, 0x5049504543474b31ull);
     if (ps->cfg.build && !ps->cfg.build(ps->cfg.be_self, p)) {
         if (!p->why[0]) snprintf(p->why, sizeof p->why, "the back end could not build it");
         __atomic_store_n(&p->state, PROG_FAILED, __ATOMIC_RELEASE);
@@ -173,6 +191,11 @@ static void finish_one(Programs *ps, Program *p) {
             logf(ps, "core: program %u: a geometry stage, %s, input topologies %s", p->id,
                  p->emulated ? "through the emulation" : "native", tops);
         }
+        if (const CgShaderReflection *m = p->st[CG_STAGE_MESH].refl)   // (few programs have one: each said)
+            logf(ps, "core: program %u: a mesh stage%s, %u threads, at most %u vertices and %u primitives (topology %u)%s",
+                 p->id, p->st[CG_STAGE_TASK].present ? " with a task stage" : "", m->workgroup[0], m->mesh_max_vertices,
+                 m->mesh_max_primitives, m->mesh_topology,
+                 p->st[CG_STAGE_MESH_PRIMITIVES].present ? ", per-primitive outputs" : "");
     }
 }
 
@@ -244,7 +267,7 @@ uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_
     p->depth_zero = depth_zero >= 0 ? depth_zero : __atomic_load_n(&ps->depth_zero, __ATOMIC_RELAXED);
     for (int i = 0; i < n; i++) {
         const CgStageCode &s = stages[i];
-        if (s.stage >= CG_STAGES || !s.control || !s.code) continue;
+        if (s.stage >= CG_PROG_SLOTS || !s.control || !s.code) continue;
         StageBin &b = p->st[s.stage];
         b.present = 1, b.stage = s.stage;
         uint32_t cs = s.control_size ? s.control_size : CG_SHADER_NVN1_CONTROL_SIZE;
@@ -261,10 +284,13 @@ uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_
         }
     }
     // Its identity: each stage's key (SHA-256 of what the translation reads; the bytes themselves when the control
-    // section is not NVN's), then the stages and the depth mode
-    uint8_t ids[CG_STAGES * 16 + 4];
+    // section is not NVN's), then the stages and the depth mode. The first six stages' keys and the depth mode as they
+    // always were; the task and mesh stages and the mesh stage's header-only stage after them, only when there are any
+    // (a program without them keeps its hash, and the manifests and caches that name it)
+    uint8_t ids[6 * 16 + 4 + (CG_PROG_SLOTS - 6) * 16];
     memset(ids, 0, sizeof ids);
-    for (int s = 0; s < CG_STAGES; s++) {
+    int ext = 0;
+    for (int s = 0; s < CG_PROG_SLOTS; s++) {
         StageBin &b = p->st[s];
         if (!b.present) continue;
         uint8_t key[CG_SHADER_KEY_SIZE];
@@ -275,11 +301,12 @@ uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_
             fnv32(key, all.data(), all.size(), 0x5354414745424e31ull);   // "STAGEBN1"
         }
         memcpy(p->stage_hash[s], key, 16);
-        memcpy(ids + 16 * s, key, 16);
+        memcpy(ids + (s < 6 ? 16 * s : 6 * 16 + 4 + 16 * (s - 6)), key, 16);
+        ext |= s >= 6;
     }
-    ids[CG_STAGES * 16] = (uint8_t)p->depth_zero;
+    ids[6 * 16] = (uint8_t)p->depth_zero;
     uint8_t h[32];
-    fnv32(h, ids, sizeof ids, 0x50524f4743474b31ull);   // "PROGCGK1"
+    fnv32(h, ids, ext ? sizeof ids : 6 * 16 + 4, 0x50524f4743474b31ull);   // "PROGCGK1"
     memcpy(p->hash, h, 16);
     const std::string hk((const char *)p->hash, 16);
     plat_mutex_lock(&ps->m);

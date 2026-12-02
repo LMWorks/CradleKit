@@ -26,9 +26,9 @@ struct Program {
     // The program's identity across runs and devices (the manifest's): a hash of its stages' keys (cg_shader_key) and
     // the depth mode it is translated for (taken when it is added: cradlegfx/core.h's cg_core_depth_mode)
     uint8_t hash[16];
-    uint8_t stage_hash[CG_STAGES][16];   // each present stage's key (its first half), the name of its binary
+    uint8_t stage_hash[CG_PROG_SLOTS][16];   // each present stage's key (its first half), the name of its binary
     int depth_zero = 0;
-    StageBin st[CG_STAGES];
+    StageBin st[CG_PROG_SLOTS];         // [CG_STAGE_MESH_PRIMITIVES]: the mesh stage's header-only stage (not translated)
     ProgramSummary sum;
     uint8_t pair_key[32];           // the pipeline key: the stages' keys, nothing else
     volatile int state = PROG_PENDING;

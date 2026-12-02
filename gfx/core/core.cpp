@@ -132,10 +132,10 @@ static int prebuild_run(CgCore *c, const char *path) {
             prebuild_add(c, &CgCorePrebuildStats::programs_faulted);
             continue;
         }
-        std::vector<uint8_t> ctl[CG_STAGES], code[CG_STAGES];
-        CgStageCode sc[CG_STAGES];
+        std::vector<uint8_t> ctl[CG_PROG_SLOTS], code[CG_PROG_SLOTS];
+        CgStageCode sc[CG_PROG_SLOTS];
         int n = 0, missing = 0;
-        for (int s = 0; s < CG_STAGES; s++) {
+        for (int s = 0; s < CG_PROG_SLOTS; s++) {
             if (!(mp.present >> s & 1)) continue;
             uint32_t st = 0;
             if (!manifest_stage_load(path, mp.stage_hash[s], &st, &ctl[s], &code[s]) || st != (uint32_t)s) {
@@ -525,6 +525,7 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *byt
         f.pipeline_waits += b.pipeline_waits, f.pipeline_wait_ns += b.pipeline_wait_ns;
         f.gs_draws += b.gs_draws, f.gs_primitives += b.gs_primitives, f.gs_skipped += b.gs_skipped;
         f.standin_draws += b.standin_draws;
+        f.mesh_draws += b.mesh_draws, f.mesh_skipped += b.mesh_skipped;
         f.readbacks_dropped += b.readbacks_dropped;
         f.alloc_retries_skipped += b.alloc_retries_skipped;
     } else {

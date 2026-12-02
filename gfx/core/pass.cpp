@@ -389,6 +389,7 @@ struct Builder {
             if (sz && *n < max) out[(*n)++] = Read{CgRange{a, sz}, kind, (uint8_t)x, (uint8_t)y};
         };
         uint32_t inputs = ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE) ? ps->st[CG_STAGE_VS].inputs : 0xffff;
+        if (h->op == CG_REC_DRAW_MESH) inputs = 0;   // (no vertex input: the mesh stage makes its vertices)
         uint32_t streams = 0;
         for (int i = 0; i < CG_MAX_VERTEX; i++)
             if ((inputs >> i & 1) && vattr[i].format && vattr[i].stream < CG_MAX_VERTEX) streams |= 1u << vattr[i].stream;
@@ -443,6 +444,12 @@ struct Builder {
         } else if (h->op == CG_REC_DRAW_IDX_IND && nalias) {   // only to keep versions out of what it reads
             const CgRecDrawIdxInd *d = (const CgRecDrawIdxInd *)(h + 1);
             add(d->ibuf, 1), add(d->ind, 20);
+        } else if (h->op == CG_REC_DRAW_MESH && nalias) {   // (the same: its records and count)
+            const CgRecDrawMesh *d = (const CgRecDrawMesh *)(h + 1);
+            if (d->kind == CG_MESH_INDIRECT || d->kind == CG_MESH_INDIRECT_3D) {
+                uint32_t rb = d->kind == CG_MESH_INDIRECT ? 8 : 12, n = d->draws ? d->draws : 1;
+                add(d->ind, (uint64_t)(n - 1) * (d->stride ? d->stride : rb) + rb), add(d->count, d->count ? 4 : 0);
+            }
         }
         for (int st = 0; st < CG_STAGES; st++) {
             if (st == CG_STAGE_CS) continue;
@@ -629,7 +636,7 @@ struct Builder {
         switch (h->op) {
         case CG_REC_TARGETS: targets(h); return;
         case CG_REC_CLEAR_COLOR: case CG_REC_CLEAR_DS: clear(h); return;
-        case CG_REC_DRAW: case CG_REC_DRAW_IDX: case CG_REC_DRAW_IDX_IND: draw(h); return;
+        case CG_REC_DRAW: case CG_REC_DRAW_IDX: case CG_REC_DRAW_IDX_IND: case CG_REC_DRAW_MESH: draw(h); return;
         case CG_REC_BARRIER: barrier(h); return;
         case CG_REC_UPDATE: {
             const CgRecUpdate *u = (const CgRecUpdate *)a;

@@ -468,6 +468,38 @@ build (mean 2.3 against 1.2 of 255 over 231 shots, the difference animation timi
 not drawn on that route (no program with one is made), so the games have not exercised the emulation yet; the tests
 above have.
 
+## Mesh draws (NVN 2's task and mesh stages)
+
+NVN 2 has NVIDIA's task (stage 6, bit 0x40) and mesh (7, 0x80) stages; Mario Kart World and Ocarina of Time draw with
+them, Orbitals does not. A program bound with them keeps them beside its vertex stages (`CG_STAGE_TASK`,
+`CG_STAGE_MESH`); `CG_REC_DRAW_MESH` draws them, every other draw the vertex stages, so NVN's geometry processing mode
+needs nothing. The header-only stage NVN binds with a mesh stage (a program header and no code: its per-primitive
+output map) comes in as `CG_STAGE_MESH_PRIMITIVES`, a slot of the program that is never translated (`Program::st`,
+`CG_PROG_SLOTS`; the manifest keeps it as stage 8). A program without these stages keeps its hash.
+
+- Programs (`program.cpp`): the mesh stage is translated first, with its task stage's control section and the
+  header-only stage's program header; the task stage with its mesh stage's control section; the pixel stage with the
+  generics the mesh stage writes per primitive (`CgShaderReflection.mesh_primitive_generics`) and, for points, the
+  point sprite's generics. The back end builds a second stage set, `VkProg::mesh` (task, mesh, pixel; shader objects
+  linked, the mesh stage with `NO_TASK_SHADER` when there is no task stage), on the pipeline path a pipeline of key
+  variant `PIPE_VARIANT_MESH` (no vertex input or assembly state, no topology or restart dynamic state).
+- Draws (`vk_exec.cpp`, `draw_mesh`): `DrawMeshTasks(first, count)` is `vkCmdDrawMeshTasksEXT(count, 1, 1)` within
+  the device's limits, the first logged (Vulkan has none: drawn from 0, as Grapnel and Eden do); `DrawMeshTasks3D`
+  as given. NVN's indirect records are `{count, first}`: before the pass that draws them (`mesh_convert`, outside the
+  rendering) each one's count goes over a fill of ones in a 4 MiB device-local ring, so Vulkan reads `{count, 1, 1}`;
+  a draw count stays where the game wrote it (`vkCmdDrawMeshTasksIndirectCountEXT`). The 3D records are read as they
+  are. With shader objects every bind names the task and mesh stages too (null for a vertex set, the vertex and
+  geometry stages null for a mesh set).
+- The pass builder takes a mesh draw as a draw with no vertex input (its uniform and texture reads as any draw's).
+- Without `VK_EXT_mesh_shader` (KosmicKrisp, MoltenVK), or with `CgCoreConfig.no_mesh_shaders` (hos `CORE_MESH=0`), a
+  mesh draw is skipped, counted in `draws_skipped` and `mesh_skipped`, and logged once; the programs still build.
+- Counters: `mesh_draws`, `mesh_skipped` (hos's exit line "mesh draws").
+- Not yet: a first workgroup other than 0, the mesh shader fallback for devices without them (Grapnel's compute and
+  vertex emulation), records the GPU writes inside the pass that draws them (they are converted when it begins).
+- Tests: `t_shader_mesh` (the translations without a GPU), `t_core_vk` `mesh_tests` (a task stage that starts one or
+  no mesh workgroup, a mesh stage alone with an alpha per primitive, direct, 3D, indirect and indirect-count draws, shader
+  objects and pipelines, and the fallback).
+
 ## The Vulkan back end
 
 Vulkan 1.3 (dynamic rendering, synchronization2, a timeline semaphore for fences) with `VK_KHR_push_descriptor`; a

@@ -112,11 +112,16 @@ typedef enum CgRecOp {
     CG_REC_COPY_I2B,       // CgRecCopyBufImage: image to buffer
     CG_REC_COPY_I2I,       // CgRecCopyImage
     CG_REC_CLEAR_IMAGE,    // CgRecClearImage
+    CG_REC_DRAW_MESH,      // CgRecDrawMesh: NVN 2's DrawMeshTasks* (the task and mesh stages of the bound program)
     CG_REC_OP_COUNT
 } CgRecOp;
 
-// Stages as NVN numbers them (NVNshaderStage; gfx/shader's CgShaderStage too)
-enum { CG_STAGE_VS = 0, CG_STAGE_FS, CG_STAGE_GS, CG_STAGE_TCS, CG_STAGE_TES, CG_STAGE_CS, CG_STAGES };
+// Stages as NVN numbers them (NVNshaderStage; gfx/shader's CgShaderStage too). Task and mesh are NVN 2's
+enum { CG_STAGE_VS = 0, CG_STAGE_FS, CG_STAGE_GS, CG_STAGE_TCS, CG_STAGE_TES, CG_STAGE_CS, CG_STAGE_TASK, CG_STAGE_MESH,
+       CG_STAGES };
+// cg_core_program: not a stage of its own but the header-only stage NVN 2 binds with a mesh stage (its control section
+// and code area, the program header alone), whose output map names the mesh stage's per-primitive outputs
+#define CG_STAGE_MESH_PRIMITIVES 8u
 #define CG_MAX_COLOR 8
 #define CG_MAX_VERTEX 32
 #define CG_MAX_UBO 18
@@ -139,6 +144,8 @@ typedef struct CgRecDepthRanges { int32_t first, n; float r[16][2]; } CgRecDepth
 // dispatches run, any other the one draws run: binding one leaves the other bound, as NVN's BindProgram does
 typedef struct CgRecProgram { uint32_t program, stages; } CgRecProgram;
 #define CG_PROGRAM_COMPUTE 32u   // NVN_SHADER_STAGE_COMPUTE_BIT
+#define CG_PROGRAM_TASK 64u      // NVN 2's task and mesh stage bits
+#define CG_PROGRAM_MESH 128u
 // One NVN state object, its fields unpacked into v[] (NVN's numbers):
 //   CG_STATE_BLEND   target, src rgb, dst rgb, src alpha, dst alpha, equation rgb, equation alpha (NVNblendFunc/Equation)
 //   CG_STATE_COLOR   blend enable (bit per target), logic op, alpha test function (NVNalphaFunc)
@@ -183,6 +190,20 @@ typedef struct CgRegion { int32_t x, y, z, w, h, d; } CgRegion;
 typedef struct CgRecCopyBufImage { uint64_t buf; int64_t row_stride, img_stride; CgImage img; CgView view; CgRegion r; int32_t flags, pad_; } CgRecCopyBufImage;
 typedef struct CgRecCopyImage { CgImage src, dst; CgView sv, dv; CgRegion sr, dr; int32_t flags, pad_; } CgRecCopyImage;
 typedef struct CgRecClearImage { CgImage img; CgView view; CgRegion r; int32_t mask, is_int; union { float f[4]; uint32_t u[4]; } c; } CgRecClearImage;
+// A mesh draw (NVN 2): the bound program's task stage (if any) and mesh stage, with its pixel stage.
+//   CG_MESH_DIRECT        DrawMeshTasks(first, count): count workgroups (first: NVN's first one; Vulkan has no such
+//                         thing, the draw starts at 0)
+//   CG_MESH_DIRECT_3D     DrawMeshTasks3D(x, y, z)
+//   CG_MESH_INDIRECT      {count, first} records (8 bytes, NVN's DrawMeshTasksIndirect layout) at ind, draws of them
+//                         stride apart; count != 0: as many as the 32-bit value at count says, at most draws
+//   CG_MESH_INDIRECT_3D   {x, y, z} records (12 bytes), the same way
+enum { CG_MESH_DIRECT = 0, CG_MESH_DIRECT_3D, CG_MESH_INDIRECT, CG_MESH_INDIRECT_3D };
+typedef struct CgRecDrawMesh {
+    int32_t kind;
+    uint32_t x, y, z;          // DIRECT: x first, y count; DIRECT_3D: the workgroups
+    uint32_t draws, stride;    // INDIRECT*: records (at least 1) and the bytes from one to the next (0: tightly packed)
+    uint64_t ind, count;       // INDIRECT*: the records' address, the draw count's (0: none)
+} CgRecDrawMesh;
 
 // The writer: records into a caller's buffer. cg_rec_put returns the payload (zeroed), NULL when the buffer is full
 // (the writer then keeps failing and cg_rec_bytes says how much it needed).
@@ -278,6 +299,9 @@ typedef struct CgCoreConfig {
     // The descriptor pools' texture arrays: elements of each (texture ids 0 .. pool_textures - 1; 0: 65536), at most the
     // device's limit. A texture registered past it is never sampled (counted in the log)
     uint32_t pool_textures;
+    // Mesh draws (CG_REC_DRAW_MESH) go through VK_EXT_mesh_shader where the device has it. no_mesh_shaders: as if it had
+    // not (the fallback: mesh draws are skipped and counted, logged once; the A/B and the tests)
+    int no_mesh_shaders;
     // The guest page table (gfx/core/README.md, "Global memory"): non-zero enables the two-level 4 KiB page table
     // covering [0, 1 TiB) of guest GPU addresses, mapping every pool's pages to its device address (NVN 2's storage
     // buffers in graphics stages, pointers compute follows). 0: none (such reads give zeros)
@@ -396,6 +420,8 @@ typedef struct CgCoreFrameStats {
                                                    // the guest pages: no buffer for the pool, no staging bytes
     uint64_t alloc_retries_skipped;                // pool copies and images not tried again: they failed and no memory
                                                    // was freed since
+    uint64_t mesh_draws, mesh_skipped;             // mesh draws (CG_REC_DRAW_MESH) made, and those not made (no mesh
+                                                   // shaders on the device, no mesh stage, ...; in draws_skipped too)
 } CgCoreFrameStats;
 // The counters of the last whole frame (between the last two presents), and the totals since creation
 void cg_core_stats(CgCore *c, CgCoreFrameStats *last, CgCoreFrameStats *total);

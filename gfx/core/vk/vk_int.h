@@ -64,7 +64,8 @@ namespace cg {
     X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets)          \
     X(vkUpdateDescriptorSets)                                                                                          \
     X(vkCmdBindDescriptorSets) X(vkCreateBufferView) X(vkDestroyBufferView) X(vkCmdDispatchIndirect)                \
-    X(vkGetBufferDeviceAddress)
+    X(vkGetBufferDeviceAddress)                                                                                        \
+    X(vkCmdDrawMeshTasksEXT) X(vkCmdDrawMeshTasksIndirectEXT) X(vkCmdDrawMeshTasksIndirectCountEXT)
 
 #define CG_VK_DECL(n) extern PFN_##n n;
 CG_VK_GLOBAL(CG_VK_DECL) CG_VK_INSTANCE(CG_VK_DECL) CG_VK_DEVICE(CG_VK_DECL)
@@ -156,6 +157,10 @@ struct VkProg {
     // The stand-in's set (Program::vs_pull; gfx/core/README.md, "Stand-in pipelines"): the pulling vertex stage with
     // the pixel stage, or with the emulation the pulling storing vertex stage alone. NULL: no stand-in
     VkProg *pull = nullptr;
+    // The mesh set (a program with a mesh stage, the device with VK_EXT_mesh_shader): its task stage (if any), mesh
+    // stage and pixel stage, which CG_REC_DRAW_MESH draws; this set is the vertex stage's (none when it has no vertex
+    // stage). NULL: none
+    VkProg *mesh = nullptr;
 };
 
 struct Frame {   // one batch in flight
@@ -189,6 +194,15 @@ struct Vk {
     char name[256];
     int has_uint8_index = 0, has_geometry = 0, has_anisotropy = 0;
     int has_multi_viewport = 0;          // viewport counts above 1 (multiViewport)
+    // Mesh draws (CG_REC_DRAW_MESH): VK_EXT_mesh_shader's mesh stage (has_mesh) and task stage (has_task), not taken with
+    // CgCoreConfig.no_mesh_shaders; the workgroup limits of a direct draw (x with a task stage, x without, the totals)
+    int has_mesh = 0, has_task = 0;
+    uint32_t mesh_max_task_x = 0, mesh_max_task_total = 0, mesh_max_mesh_x = 0, mesh_max_mesh_total = 0;
+    // NVN 2's indirect mesh records ({count, first}) as Vulkan's {x, y, z}, written before the pass that draws them
+    // (vk_exec.cpp mesh_convert): a device-local ring, taken round
+    VkBuffer mesh_ring = VK_NULL_HANDLE;
+    Alloc mesh_ring_a;
+    uint64_t mesh_ring_head = 0;
     int emulate_gs = 0;                  // geometry stages through the emulation (CgCoreConfig.geometry_emulation)
     // The pipeline path (pipeline.h, vk_pipe.cpp): no shader objects, or CgCoreConfig.pipelines. statics: the PS_* the
     // device cannot set dynamically (they are in the key)

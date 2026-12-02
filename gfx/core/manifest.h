@@ -39,8 +39,8 @@ uint64_t manifest_counts(Manifest *m, uint64_t *draws);   // the programs and dr
 struct ManifestProgram {
     uint8_t hash[16];
     int depth_zero;
-    uint8_t present;                       // stages it has (bit CG_STAGE_*)
-    uint8_t stage_hash[CG_STAGES][16];
+    uint16_t present;                      // stages it has (bit CG_STAGE_*, CG_STAGE_MESH_PRIMITIVES)
+    uint8_t stage_hash[CG_PROG_SLOTS][16];
 };
 struct ManifestDraw {
     uint8_t program[16];

@@ -81,6 +81,9 @@ struct Enc {
     VkSampler dummy_sampler = VK_NULL_HANDLE;
     uint64_t unsupported = 0;
     VkPipeline bound_pipe = VK_NULL_HANDLE;   // the pipeline path's
+    // The open pass's indirect mesh draws (CG_MESH_INDIRECT): their records as Vulkan's {x, y, z} in Vk::mesh_ring at
+    // the offset, written before the pass began (mesh_convert); UINT64_MAX: not converted (the draw is skipped)
+    std::vector<std::pair<const CgRecHdr *, uint64_t>> mesh_conv;
     const VkProg *bound_set = nullptr;        // shader objects: the stage set bound
     // the geometry emulation's buffers B0-B3 for the draw being made (in the staging ring), 0 size: none
     struct EmuBuf { VkBuffer b; VkDeviceSize off, size; } emu[4] = {};
@@ -653,7 +656,7 @@ int must_draw(const Enc &e) { return e.b->sync || (e.pass && e.pass_layers > 1 &
 // writes ViewportIndex and the device has several, else one (D_VIEWPORT made dirty when it changes)
 void viewport_count(Enc &e, const VkProg *vp) {
     uint32_t n = 1;
-    for (int st : {CG_STAGE_VS, CG_STAGE_TES, CG_STAGE_GS})
+    for (int st : {CG_STAGE_VS, CG_STAGE_TES, CG_STAGE_GS, CG_STAGE_MESH})
         if (vp && vp->bin[st] && vp->bin[st]->refl && (vp->bin[st]->refl->builtins & CG_SHADER_BI_VIEWPORT)) n = 16;
     if (n > 1 && !e.v->has_multi_viewport) {
         static int told;
@@ -688,9 +691,14 @@ int bind_program(Enc &e, Program **out) {
 // not); its descriptors pushed again
 void bind_set(Enc &e, const VkProg *set) {
     if (e.v->pipe_mode || set == e.bound_set) return;
-    VkShaderStageFlagBits st[3] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_GEOMETRY_BIT};
-    VkShaderEXT sh[3] = {set->sh[CG_STAGE_VS], set->sh[CG_STAGE_FS], set->sh[CG_STAGE_GS]};
-    vkCmdBindShadersEXT(e.cb, e.v->has_geometry ? 3 : 2, st, sh);
+    // (with mesh shaders on the device the task and mesh stages are named too: null for a vertex set, the vertex and
+    // geometry stages null for a mesh set)
+    VkShaderStageFlagBits st[5] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_GEOMETRY_BIT};
+    VkShaderEXT sh[5] = {set->sh[CG_STAGE_VS], set->sh[CG_STAGE_FS], set->sh[CG_STAGE_GS]};
+    uint32_t n = e.v->has_geometry ? 3 : 2;
+    if (e.v->has_mesh) st[n] = VK_SHADER_STAGE_MESH_BIT_EXT, sh[n++] = set->sh[CG_STAGE_MESH];
+    if (e.v->has_task) st[n] = VK_SHADER_STAGE_TASK_BIT_EXT, sh[n++] = set->sh[CG_STAGE_TASK];
+    vkCmdBindShadersEXT(e.cb, n, st, sh);
     e.bound_set = set;
     for (uint32_t &g : e.pushed_gen) g = 0;
 }
@@ -1397,6 +1405,163 @@ void draw(Enc &e, const CgRecHdr *h) {
     mark_storage_writes(e, vp);
 }
 
+// ---- mesh draws (CG_REC_DRAW_MESH; NVN 2's DrawMeshTasks*)
+
+// Takes n bytes of the mesh ring (16-byte aligned; taken round, the records live a few frames); UINT64_MAX: none
+uint64_t mesh_ring_take(Vk *v, uint64_t n) {
+    const uint64_t RING = 4ull << 20;
+    if (n > RING) return UINT64_MAX;
+    if (!v->mesh_ring) {
+        v->mesh_ring = vk_buffer(v, RING, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &v->mesh_ring_a);
+        if (!v->mesh_ring) return UINT64_MAX;
+    }
+    n = (n + 15) & ~15ull;
+    if (v->mesh_ring_head + n > RING) v->mesh_ring_head = 0;
+    uint64_t at = v->mesh_ring_head;
+    v->mesh_ring_head += n;
+    return at;
+}
+
+// Before a pass begins: its indirect mesh draws' records, NVN's {count, first} (as its direct DrawMeshTasks(first,
+// count)), written as Vulkan's {count, 1, 1} (a fill of ones, then each record's count word over x). Outside the pass:
+// a copy cannot be made inside one. A first other than 0 has no Vulkan counterpart (drawn from 0, as the direct draws)
+void mesh_convert(Enc &e, const std::vector<Item> &items, size_t begin) {
+    e.mesh_conv.clear();
+    if (!e.v->has_mesh) return;
+    struct Job { const CgRecHdr *h; VkBuffer src; VkDeviceSize src_off; uint32_t n, stride; uint64_t at; };
+    std::vector<Job> jobs;
+    const uint32_t pass = items[begin].pass;
+    for (size_t i = begin + 1; i < items.size() && !(items[i].kind == IT_END && items[i].pass == pass); i++) {
+        if (items[i].kind != IT_REC || items[i].rec->op != CG_REC_DRAW_MESH) continue;
+        const CgRecDrawMesh *d = (const CgRecDrawMesh *)(items[i].rec + 1);
+        if (d->kind != CG_MESH_INDIRECT) continue;
+        Job j = {items[i].rec, VK_NULL_HANDLE, 0, d->draws < 1 ? 1u : d->draws > 4096 ? 4096u : d->draws,
+                 d->stride ? d->stride : 8, UINT64_MAX};
+        if (j.stride % 4 == 0 && buf_of(e.v, d->ind, (uint64_t)(j.n - 1) * j.stride + 4, &j.src, &j.src_off))
+            j.at = mesh_ring_take(e.v, 12ull * j.n);
+        else
+            no_pool(e.v, "indirect mesh records", d->ind);
+        e.mesh_conv.push_back({j.h, j.at});
+        if (j.at != UINT64_MAX) jobs.push_back(j);
+    }
+    if (jobs.empty()) return;
+    for (const Job &j : jobs) vkCmdFillBuffer(e.cb, e.v->mesh_ring, j.at, 12ull * j.n, 1);
+    barrier(e);
+    std::vector<VkBufferCopy> c;
+    for (const Job &j : jobs) {
+        c.clear();
+        for (uint32_t k = 0; k < j.n; k++) c.push_back({j.src_off + (uint64_t)k * j.stride, j.at + 12ull * k, 4});
+        vkCmdCopyBuffer(e.cb, j.src, e.v->mesh_ring, (uint32_t)c.size(), c.data());
+    }
+    barrier(e);
+}
+
+// The workgroups of a direct draw within the device's limits (x with or without a task stage, and the total); 0: none
+static uint32_t mesh_groups(const Vk *v, int task, uint32_t x, uint32_t y, uint32_t z, uint32_t out[3]) {
+    const uint32_t mx = task ? v->mesh_max_task_x : v->mesh_max_mesh_x, tot = task ? v->mesh_max_task_total : v->mesh_max_mesh_total;
+    out[0] = x < mx ? x : mx, out[1] = y, out[2] = z;
+    if (!out[0] || !out[1] || !out[2]) return 0;
+    // (y and z: NVN's 3D draws, taken as they are; x is cut to keep the total within the device's)
+    const uint64_t yz = (uint64_t)out[1] * out[2];
+    if ((uint64_t)out[0] * yz > tot) out[0] = (uint32_t)(tot / yz);
+    return out[0] != 0;
+}
+
+void draw_mesh(Enc &e, const CgRecHdr *h) {
+    Vk *v = e.v;
+    const CgRecDrawMesh *d = (const CgRecDrawMesh *)(h + 1);
+    auto skip = [&](const char *why) {
+        static uint64_t told[16];   // (a line for each reason, the first time)
+        int seen = 0, n = 0;
+        for (uint64_t k : told) seen |= k == (uint64_t)(uintptr_t)why, n += k != 0;
+        if (!seen && n < 16) told[n] = (uint64_t)(uintptr_t)why, vk_log(v, "core: mesh draw skipped (program %u): %s (logged once)", e.s.program, why);
+        e.b->draws_skipped++, e.b->mesh_skipped++;
+    };
+    if (!v->has_mesh) return skip(v->cfg->no_mesh_shaders ? "mesh shaders turned off" : "the device has no VK_EXT_mesh_shader");
+    if (!e.in_pass) return skip("outside a pass");
+    Program *p = programs_get(e.b->progs, e.s.program);
+    if (!p || !programs_ready(e.b->progs, e.s.program, must_draw(e)))
+        return skip(p && p->state == PROG_FAILED ? "its program failed" : "its program is not ready");
+    VkProg *vp = p->be ? ((VkProg *)p->be)->mesh : nullptr;
+    if (!p->st[CG_STAGE_MESH].present) return skip("its program has no mesh stage");
+    if (!vp) return skip(p->st[CG_STAGE_TASK].present && !v->has_task ? "the device has no task stages" : "no mesh set");
+    if (e.bound_program != e.s.program) e.bound_program = e.s.program, e.dirty |= D_VERTEX;
+    // the indirect forms' arguments
+    VkBuffer ib = VK_NULL_HANDLE, cbuf = VK_NULL_HANDLE;
+    VkDeviceSize io = 0, co = 0;
+    uint32_t draws = d->draws < 1 ? 1 : d->draws, stride = 12;
+    if (d->kind == CG_MESH_INDIRECT) {
+        uint64_t at = UINT64_MAX;
+        for (const auto &c : e.mesh_conv)
+            if (c.first == h) at = c.second;
+        if (at == UINT64_MAX) return skip("its indirect records were not converted");
+        ib = v->mesh_ring, io = at, draws = draws > 4096 ? 4096 : draws;
+    } else if (d->kind == CG_MESH_INDIRECT_3D) {
+        stride = d->stride ? d->stride : 12;
+        if (stride % 4 || stride < 12) return skip("an indirect stride below 12 bytes");
+        if (!buf_of(v, d->ind, (uint64_t)(draws - 1) * stride + 12, &ib, &io)) return no_pool(v, "indirect mesh records", d->ind), skip("its indirect records are in no pool");
+    } else if (d->kind != CG_MESH_DIRECT && d->kind != CG_MESH_DIRECT_3D) {
+        return skip("an unknown kind");
+    }
+    if ((d->kind == CG_MESH_INDIRECT || d->kind == CG_MESH_INDIRECT_3D) && d->count && !buf_of(v, d->count, 4, &cbuf, &co))
+        return no_pool(v, "a mesh draw count", d->count), skip("its draw count is in no pool");
+    uint32_t g[3] = {0, 0, 0};
+    const int task = p->st[CG_STAGE_TASK].present;
+    if (d->kind == CG_MESH_DIRECT) {
+        static int told;
+        if (d->x && told++ < 4) vk_log(v, "core: DrawMeshTasks with first %u (count %u): drawn from workgroup 0", d->x, d->y);
+        if (!mesh_groups(v, task, d->y, 1, 1, g)) return;   // (no workgroups: nothing to draw)
+        if (g[0] != d->y && told++ < 8) vk_log(v, "core: DrawMeshTasks of %u workgroups: %u, the device's most", d->y, g[0]);
+    } else if (d->kind == CG_MESH_DIRECT_3D && !mesh_groups(v, task, d->x, d->y, d->z, g)) {
+        return;
+    }
+    VkPipeline pl = VK_NULL_HANDLE;
+    if (v->pipe_mode) {
+        const DrawKey k = draw_key(e, p, PIPE_PRIM_MESH, 0);
+        record(e, p, PIPE_PRIM_MESH, 0, &k);
+        pl = pipe_get(e, desc_of(v, p, k, 2, PIPE_VARIANT_MESH, 0, 0));
+        if (!pl) {   // being built (or failed): the draw waits for a later frame
+            e.b->draws_skipped++, e.b->pipeline_waits++;
+            return;
+        }
+    } else {
+        record(e, p, PIPE_PRIM_MESH, 0, nullptr);
+    }
+    if (vp != e.bound_set) for (uint32_t &x : e.pushed_gen) x = 0;   // (another layout)
+    bind_set(e, vp);
+    e.bound_set = vp;
+    if (pl && pl != e.bound_pipe) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl), e.bound_pipe = pl;
+    viewport_count(e, vp);
+    set_dynamic(e);
+    int changed = 0;
+    for (int st = 0; st < CG_STAGES; st++) changed |= vp->set_of[st] >= 0 && e.pushed_gen[st] != e.s.gen[st];
+    if (changed) {
+        static thread_local Writes wr;
+        wr.n = 0, wr.bad = 0;
+        for (int st = 0; st < CG_STAGES; st++)
+            if (vp->set_of[st] >= 0) push_stage(e, p, vp, st, wr), e.pushed_gen[st] = e.s.gen[st];
+        if (!bind_set0(e, vp, VK_PIPELINE_BIND_POINT_GRAPHICS, wr)) {
+            for (uint32_t &x : e.pushed_gen) x = 0;   // (the next draw tries again)
+            e.b->draws_skipped++, e.b->mesh_skipped++;
+            return;
+        }
+        if (e.pools_bound[0] != vp->layout) e.pools_bound[0] = VK_NULL_HANDLE;
+        bind_pools(e, vp->layout, VK_PIPELINE_BIND_POINT_GRAPHICS);
+    }
+    push_consts(e, vp);
+    if (e.b->trace)
+        vk_log(v, "core: draw op DRAW_MESH kind %d prog %u: %u %u %u, indirect %#llx (%u, stride %u) count %#llx", d->kind,
+               e.s.program, d->x, d->y, d->z, (unsigned long long)d->ind, d->draws, d->stride, (unsigned long long)d->count);
+    if (d->kind == CG_MESH_DIRECT || d->kind == CG_MESH_DIRECT_3D) vkCmdDrawMeshTasksEXT(e.cb, g[0], g[1], g[2]);
+    else if (cbuf) vkCmdDrawMeshTasksIndirectCountEXT(e.cb, ib, io, cbuf, co, draws, stride);
+    else vkCmdDrawMeshTasksIndirectEXT(e.cb, ib, io, draws, stride);
+    e.b->mesh_draws++;
+    // (a mesh pipeline has no vertex input, topology or restart state: a vertex draw after it sets them again)
+    e.dirty |= D_VERTEX | D_TOPOLOGY, e.s.prim = -1;
+    mark_storage_writes(e, vp);
+}
+
 // The pass's rendering; load: every attachment loaded (the pass again, after the geometry emulation's dispatch)
 void begin_rendering(Enc &e, const Pass &p, int load) {
     Vk *v = e.v;
@@ -1813,6 +1978,7 @@ void vk_exec_free(Vk *v) {   // (the device idle)
     }
     delete xs;
     v->exec_state = nullptr;
+    if (v->mesh_ring) vkDestroyBuffer(v->dev, v->mesh_ring, nullptr), vk_free(v, &v->mesh_ring_a), v->mesh_ring = VK_NULL_HANDLE;
 }
 
 struct Snap { uint32_t w, h, pass, bpp; VkBuffer buf; Alloc a; };
@@ -1921,6 +2087,7 @@ void vk_execute(Vk *v, Batch &b) {
     for (const Item &it : b.s->items) {
         sync_flush(e);
         if (it.kind == IT_BEGIN) {
+            mesh_convert(e, b.s->items, (size_t)(&it - b.s->items.data()));
             begin_pass(e, b.s->passes[it.pass]);
             continue;
         }
@@ -1985,6 +2152,12 @@ void vk_execute(Vk *v, Batch &b) {
                 sync_flush(e);
                 begin_rendering(e, *cur_pass, 1);
             }
+            break;
+        }
+        case CG_REC_DRAW_MESH: {
+            const uint64_t prev_skip = e.b->draws_skipped;
+            draw_mesh(e, h);
+            if (e.b->draws_skipped == prev_skip) e.part_draws++;
             break;
         }
         case CG_REC_CLEAR_COLOR: case CG_REC_CLEAR_DS:
@@ -2096,12 +2269,14 @@ static void *pipe_build(void *self, const PipeDesc &d, int *cache_hit) {
     Vk *v = (Vk *)self;
     Program *p = v->progs_ref ? programs_get(v->progs_ref, d.program) : nullptr;
     VkProg *vp = p ? (VkProg *)p->be : nullptr;
-    if (vp && d.variant) vp = d.variant <= 5 ? vp->topo[d.variant - 1] : nullptr;   // per input topology (geometry)
+    const int mesh = d.variant == PIPE_VARIANT_MESH;
+    if (vp && mesh) vp = vp->mesh;                                                   // the mesh set
+    else if (vp && d.variant) vp = d.variant <= 5 ? vp->topo[d.variant - 1] : nullptr;   // per input topology (geometry)
     else if (vp && d.standin) vp = vp->pull;                                         // the stand-in's set
-    if (!vp || !vp->mod[CG_STAGE_VS]) return nullptr;
-    VkPipelineShaderStageCreateInfo st[3];
+    if (!vp || !vp->mod[mesh ? CG_STAGE_MESH : CG_STAGE_VS]) return nullptr;
+    VkPipelineShaderStageCreateInfo st[4];
     uint32_t nst = 0;
-    for (int s : {CG_STAGE_VS, CG_STAGE_GS, CG_STAGE_FS})
+    for (int s : {CG_STAGE_TASK, CG_STAGE_MESH, CG_STAGE_VS, CG_STAGE_GS, CG_STAGE_FS})
         if (vp->mod[s]) st[nst++] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, vp->bits[s], vp->mod[s], "main", nullptr};
     // vertex input: the key's, or none when it is dynamic
     VkVertexInputAttributeDescription at[CG_MAX_VERTEX];
@@ -2158,7 +2333,12 @@ static void *pipe_build(void *self, const PipeDesc &d, int *cache_hit) {
                              VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE,
                              VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE})
         dyn[nd++] = x;
-    if (!(v->statics & PS_VERTEX)) dyn[nd++] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
+    if (mesh)   // (no vertex input, topology or restart in a mesh pipeline: those dynamic states are not allowed)
+        for (uint32_t i = 0; i < nd;) {
+            if (dyn[i] == VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY || dyn[i] == VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE) dyn[i] = dyn[--nd];
+            else i++;
+        }
+    if (!(v->statics & PS_VERTEX) && !mesh) dyn[nd++] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
     if (!(v->statics & PS_BLEND)) dyn[nd++] = VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT, dyn[nd++] = VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT;
     if (!(v->statics & PS_WRITE_MASK)) dyn[nd++] = VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT;
     if (!(v->statics & PS_POLYGON)) dyn[nd++] = VK_DYNAMIC_STATE_POLYGON_MODE_EXT;
@@ -2169,13 +2349,14 @@ static void *pipe_build(void *self, const PipeDesc &d, int *cache_hit) {
     VkFormat dfmt = d.depth_fmt ? vk_format_dev(v, d.depth_fmt) : VK_FORMAT_UNDEFINED;
     VkImageAspectFlags da = d.depth_fmt ? vk_aspects(d.depth_fmt) : 0;
     // creation feedback (Vulkan 1.3): whether the driver found the pipeline in its cache
-    VkPipelineCreationFeedback fb = {}, fbs[3] = {};
+    VkPipelineCreationFeedback fb = {}, fbs[4] = {};
     VkPipelineCreationFeedbackCreateInfo fbi = {VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO, nullptr, &fb, nst, fbs};
     VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, &fbi, 0, d.ncolor, cf,
                                         (da & VK_IMAGE_ASPECT_DEPTH_BIT) ? dfmt : VK_FORMAT_UNDEFINED,
                                         (da & VK_IMAGE_ASPECT_STENCIL_BIT) ? dfmt : VK_FORMAT_UNDEFINED};
     VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri, 0, nst, st,
-                                       (v->statics & PS_VERTEX) ? &vi : nullptr, &ia, d.topo_class == 3 ? &ts : nullptr, &vps, &rs,
+                                       (v->statics & PS_VERTEX) && !mesh ? &vi : nullptr, mesh ? nullptr : &ia,
+                                       d.topo_class == 3 && !mesh ? &ts : nullptr, &vps, &rs,
                                        &ms, &ds, &cb, &dy, vp->layout, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1};
     VkPipeline out = VK_NULL_HANDLE;
     if (vkCreateGraphicsPipelines(v->dev, v->pcache, 1, &gi, nullptr, &out)) return nullptr;
@@ -2233,6 +2414,10 @@ void vk_prebuild_draw(void *self, Program *p, const DrawKey &k, int sync) {
     const uint32_t in = p->sum.st[CG_STAGE_VS].inputs;
     const int prim = k.prim, real = !(v->cfg->standin_only && vp->pull);
     auto get = [&](const PipeDesc &d) { pipelines_get(d.standin ? v->standin_pipes : v->pipes, d, sync); };
+    if (prim == PIPE_PRIM_MESH) {   // a mesh draw's (draw_mesh)
+        if (vp->mesh) get(desc_of(v, p, k, 2, PIPE_VARIANT_MESH, 0, 0));
+        return;
+    }
     if (p->st[CG_STAGE_GS].present) {
         int t = gs_input(prim);
         if (t < 0 || !vp->topo[t]) return;

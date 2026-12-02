@@ -351,6 +351,7 @@ struct Vk {
     uint64_t gpages_addr = 0, gpages_mapped = 0;
     std::vector<GPagesSlab> gpages_slabs;
     std::unordered_map<uint32_t, uint64_t *> gpages_l2;   // l1_idx -> CPU pointer to its 8 KiB L2 table
+    const VirtMap *virt = nullptr;   // the core's virtual pools (vk_mem_virt_map): their pages in the table too
     // Block sub-allocator (vk_dev.cpp) and image memory budget / eviction stats (vk_img.cpp)
     struct MemSpan { uint64_t off, size; };
     struct MemBlock {
@@ -433,6 +434,12 @@ void vk_mem_readback_dropped(Vk *v, uint64_t dst, uint64_t size, const char *why
 // IMPORT: the batch's writes made available to the host (the CPU reads the guest pages after the fence)
 void vk_mem_host_barrier(Vk *v, VkCommandBuffer cb);
 void vk_mem_free(Vk *v);   // every pool (the device is idle): placed maps undone
+// The guest page table's entries of virtual pages [vaddr, vaddr + size) as m maps them now: each mapped page the device
+// address of the page it maps (its pool's copy made first unless the virtual pool is texture-only), else 0
+void vk_mem_virt_map(Vk *v, const VirtMap *m, uint64_t vaddr, uint64_t size);
+// An address the GPU found in memory (a storage buffer's in uniform data), in a virtual pool's mapped page: the page it
+// maps, *size (0: unknown) cut to the run; otherwise addr
+uint64_t vk_mem_virt_resolve(Vk *v, uint64_t addr, uint32_t *size);
 
 // vk_img.cpp
 Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment);   // made (and uploaded) on first use; NULL unsupported

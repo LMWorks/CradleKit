@@ -246,6 +246,35 @@ Imported or host-visible memory is read across PCIe every time the GPU reads it:
 memory. With the mirror a page crosses PCIe once per CPU write (the CPU copy into the staging ring: 5.2 ms for 64 MiB;
 into the BAR-mapped device-local heap 7.1 ms). The import is for unified memory, where those numbers turn around.
 
+## Virtual pools
+
+NVN's virtual pools have no memory of their own: `MemoryPoolMapVirtual` maps their 64 KiB pages to pages of physical
+pools, and remaps or unmaps them at run time. Orbitals (Unreal, NVN 2) makes one physical pool of 200 MiB (flags
+0x18c: CPU-visible, GPU_NO_ACCESS, COMPRESSIBLE) and maps it whole into a virtual pool. A virtual pool is added with
+`CG_POOL_VIRTUAL` (the back end never sees it: no memory for it) and its mappings come with `cg_core_pool_map`.
+
+The core keeps the map (`VirtMap`, virt.cpp: runs of virtual pages, neighbours that continue each other merged) and
+resolves every GPU address that reaches it through it before anything else looks at it: the recordings of a submit
+(copied only when they name a virtual address), the texture entries, presents and reads. So the pass builder's
+dependencies, the back end's pools and images, the write tracking, the uploads, the readbacks and the write-backs all
+see the physical pages' addresses, and a texture in a virtual pool is an image over the physical pool's CPU-visible
+pages: the CPU's writes there upload it again, as for any image. Two virtual addresses of one page are one address.
+
+- A bound range (vertex, uniform, storage buffer) is cut to its run; an update, copy or fill over several runs becomes
+  one record per run. An image across runs mapped apart, and any address in pages not mapped, keeps its virtual
+  address: it is in no pool (as on the console, where nothing is there), counted and logged once.
+- A texture entry over a virtual pool is kept as the front end gave it and given to the table again, resolved, when
+  pages under it are mapped again. A bound range carried over batches keeps the address it was resolved to.
+- The guest page table (below) maps each mapped virtual page to the device address of the page it maps, so pointers
+  into a virtual pool that a shader follows reach the physical pool's memory (its copy made at the mapping, unless the
+  virtual pool is texture-only). A pool removed unmaps the virtual pages mapped to it first.
+- `cg_core_pool_resolve` gives a front end the physical address (hos/nvn: the CPU side effects of commands that name
+  virtual addresses). hos/nvn logs the pools, the first MapVirtual requests and the textures registered in virtual
+  pools.
+
+Not done: sparse images whose pages are mapped apart (each image must lie in one run), a capture's record of the
+mappings.
+
 ## Programs and pipelines
 
 `cg_core_program` copies the stages; a build thread translates them (`gfx/shader`, depth mode from

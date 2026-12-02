@@ -42,6 +42,17 @@ struct CgCore {
     volatile int prebuild_quit = 0;
     PlatMutex prebuild_m;
     CgCorePrebuildStats prebuild = {};
+    // virtual pools (virt.cpp): the page map, the recordings resolved through it (copies), the texture entries over
+    // virtual pools as the front end gave them (made again when their pages are mapped again), the counts
+    VirtMap virt;
+    std::vector<std::vector<uint64_t>> virt_bufs;
+    std::vector<const void *> virt_recs;
+    std::vector<size_t> virt_bytes;
+    struct VirtTex { CgImage img; CgView view; int has_view; };
+    std::unordered_map<uint32_t, VirtTex> virt_tex;
+    VirtStats virt_st = {}, virt_told = {};
+    std::unordered_map<uint64_t, uint64_t> pool_size;   // every other pool's size by address (under virt.lock)
+    int virt_on = 0;                                     // a virtual pool was added (cg_core_pool_resolve, any thread)
 };
 static const uint64_t SCRATCH_BASE = 1ull << 56, SCRATCH_SLOT_BYTES = 128ull << 20;
 static const int SCRATCH_SLOTS = 4;
@@ -244,6 +255,9 @@ static void dump_passes(CgCore *c, uint64_t batch) {
         }
 }
 
+const Bindless &cg::core_bindless(CgCore *c) { return c->bt; }
+VirtStats cg::core_virt_stats(CgCore *c) { return c->virt_st; }
+
 extern "C" {
 
 void cg_core_mem_info(CgCore *c, CgCoreMemInfo *out) {
@@ -320,7 +334,77 @@ void cg_core_destroy(CgCore *c) {
     delete c;
 }
 
+// ---- virtual pools (virt.cpp)
+
+// The core's log when resolving met something new: an image over several runs, or a range cut to its run
+static void virt_note(CgCore *c) {
+    VirtStats &s = c->virt_st, &t = c->virt_told;
+    if (s.images_split != t.images_split && t.images_split < 8)
+        core_log(c, "core: virtual pools: %llu images across pages mapped apart (left in no pool)",
+                 (unsigned long long)s.images_split);
+    if (s.ranges_cut != t.ranges_cut && t.ranges_cut < 8)
+        core_log(c, "core: virtual pools: %llu bound ranges cut to their run", (unsigned long long)s.ranges_cut);
+    if (s.unmapped && !t.unmapped)
+        core_log(c, "core: virtual pools: an address in pages not mapped (in no pool)");
+    t = s;
+}
+
+// The texture entries over the virtual pages [lo, hi) given to the table again, resolved through the map as it is now
+static void virt_textures(CgCore *c, uint64_t lo, uint64_t hi) {
+    for (auto &e : c->virt_tex) {
+        const CgImage &o = e.second.img;
+        if (o.addr >= hi || o.addr + (o.size ? o.size : 1) <= lo) continue;
+        CgImage img = o;
+        virt_resolve_image(c->virt, &img, &c->virt_st);
+        const TexEntry *t = c->bt.texture(e.first);
+        if (t && t->img.addr == img.addr) continue;
+        c->bt.set_texture(e.first, &img, e.second.has_view ? &e.second.view : nullptr);
+    }
+}
+
+// The virtual ranges changed: the back end's page table and the texture entries over them
+static void virt_changed(CgCore *c, const std::vector<CgRange> &rs) {
+    plat_mutex_lock_shared(&c->virt.lock);
+    for (const CgRange &r : rs) {
+        if (c->be && c->be->pool_map) c->be->pool_map(c->be->self, &c->virt, r.addr, r.size);
+        virt_textures(c, r.addr, r.addr + r.size);
+    }
+    plat_mutex_unlock_shared(&c->virt.lock);
+    virt_note(c);
+}
+
+int cg_core_pool_map(CgCore *c, const CgPoolMapping *m, int n) {
+    plat_mutex_lock(&c->virt.lock);
+    if (!c->virt.check(m, n)) {
+        plat_mutex_unlock(&c->virt.lock);
+        return 0;
+    }
+    std::vector<CgRange> rs;
+    for (int i = 0; i < n; i++) c->virt.map(m[i]), rs.push_back(CgRange{m[i].vaddr, m[i].size});
+    plat_mutex_unlock(&c->virt.lock);
+    virt_changed(c, rs);
+    return 1;
+}
+
+uint64_t cg_core_pool_resolve(CgCore *c, uint64_t addr, uint64_t size) {
+    if (!__atomic_load_n(&c->virt_on, __ATOMIC_ACQUIRE)) return addr;   // (a game without virtual pools: no lock)
+    plat_mutex_lock_shared(&c->virt.lock);
+    uint64_t r = c->virt.resolve(addr, size);
+    plat_mutex_unlock_shared(&c->virt.lock);
+    return r;
+}
+
 int cg_core_pool_add_flags(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags) {
+    if (flags & CG_POOL_VIRTUAL) {   // no memory of its own: the core's map alone
+        plat_mutex_lock(&c->virt.lock);
+        c->virt.pool_add(addr, size, flags);
+        plat_mutex_unlock(&c->virt.lock);
+        __atomic_store_n(&c->virt_on, 1, __ATOMIC_RELEASE);
+        return 1;
+    }
+    plat_mutex_lock(&c->virt.lock);
+    c->pool_size[addr] = size;
+    plat_mutex_unlock(&c->virt.lock);
     if (c->be) c->be->pool_add(c->be->self, addr, size, flags);
     return 1;
 }
@@ -328,6 +412,24 @@ int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible) {
     return cg_core_pool_add_flags(c, addr, size, cpu_visible ? CG_POOL_CPU_VISIBLE : 0u);
 }
 void cg_core_pool_remove(CgCore *c, uint64_t addr) {
+    std::vector<CgRange> rs;
+    plat_mutex_lock(&c->virt.lock);
+    if (const VirtMap::Pool *v = c->virt.pool_of(addr); v && v->addr == addr) {   // a virtual pool: its pages unmapped
+        rs.push_back(CgRange{v->addr, v->size});
+        c->virt.pool_remove(addr);
+        plat_mutex_unlock(&c->virt.lock);
+        virt_changed(c, rs);
+        return;
+    }
+    // virtual pages mapped to the pool go first (the game unmaps them before; if not, they reach nothing, not freed
+    // memory)
+    auto sz = c->pool_size.find(addr);
+    if (sz != c->pool_size.end()) {
+        if (!c->virt.runs.empty()) c->virt.unmap_target(addr, addr + sz->second, &rs);
+        c->pool_size.erase(sz);
+    }
+    plat_mutex_unlock(&c->virt.lock);
+    if (!rs.empty()) virt_changed(c, rs);
     if (c->be) c->be->pool_remove(c->be->self, addr);
 }
 void cg_core_written(CgCore *c, uint64_t addr, uint64_t size) {
@@ -343,14 +445,44 @@ int cg_core_may_write_back(CgCore *c, uint64_t addr, uint64_t size) {
     return c->be->may_write_back ? c->be->may_write_back(c->be->self, addr, size) : 1;
 }
 
-void cg_core_texture(CgCore *c, uint32_t id, const CgImage *img, const CgView *view) { c->bt.set_texture(id, img, view); }
+void cg_core_texture(CgCore *c, uint32_t id, const CgImage *img, const CgView *view) {
+    if (c->virt.pools.empty()) {
+        c->bt.set_texture(id, img, view);
+        return;
+    }
+    // an entry over a virtual pool: kept as given, and resolved now and whenever its pages are mapped again
+    if (!img || !c->virt.has(img->addr)) {
+        if (!c->virt_tex.empty()) c->virt_tex.erase(id);
+        c->bt.set_texture(id, img, view);
+        return;
+    }
+    CgCore::VirtTex &e = c->virt_tex[id];
+    e.img = *img, e.has_view = view != nullptr;
+    if (view) e.view = *view;
+    CgImage r = *img;
+    plat_mutex_lock_shared(&c->virt.lock);
+    virt_resolve_image(c->virt, &r, &c->virt_st);
+    plat_mutex_unlock_shared(&c->virt.lock);
+    c->bt.set_texture(id, &r, view);
+    virt_note(c);
+}
 void cg_core_sampler(CgCore *c, uint32_t id, const CgSampler *s) { c->bt.set_sampler(id, s); }
 
 uint32_t cg_core_program(CgCore *c, const CgStageCode *stages, int n) { return programs_add(c->progs, stages, n); }
 void cg_core_depth_mode(CgCore *c, int near_is_zero) { programs_depth_mode(c->progs, near_is_zero); }
 void cg_core_program_release(CgCore *c, uint32_t program) { programs_release(c->progs, program); }
 
-uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes, int n) {
+uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *bytes_in, int n) {
+    const void *const *recs = recs_in;
+    const size_t *bytes = bytes_in;
+    if (!c->virt.pools.empty()) {   // the addresses in virtual pools resolved (copies of the recordings that have any)
+        c->virt_recs.assign(recs_in, recs_in + n), c->virt_bytes.assign(bytes_in, bytes_in + n);
+        plat_mutex_lock_shared(&c->virt.lock);
+        virt_resolve_recs(c->virt, c->virt_recs.data(), c->virt_bytes.data(), n, &c->virt_bufs, &c->virt_st);
+        plat_mutex_unlock_shared(&c->virt.lock);
+        recs = c->virt_recs.data(), bytes = c->virt_bytes.data();
+        virt_note(c);
+    }
     size_t nprogs;
     const ProgramSummary *const *sums = programs_summaries(c->progs, &nprogs);
     BuildEnv env = {&c->bt, sums, nprogs, c->cfg.no_target_merge, c->cfg.no_hoist, c->cfg.no_clear_load,
@@ -418,6 +550,14 @@ void cg_core_present_acquire(CgCore *c) {
 }
 
 void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
+    CgImage vimg;
+    if (img && c->virt.has(img->addr)) {
+        vimg = *img;
+        plat_mutex_lock_shared(&c->virt.lock);
+        virt_resolve_image(c->virt, &vimg, nullptr);
+        plat_mutex_unlock_shared(&c->virt.lock);
+        img = &vimg;
+    }
     if (c->be && img) c->be->present(c->be->self, img, crop);
     CgCoreFrameStats &f = c->frame;
     f.frames = 1;
@@ -469,6 +609,14 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
 
 int cg_core_read_image(CgCore *c, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
                        uint64_t row_bytes, uint64_t img_bytes) {
+    CgImage vimg;
+    if (img && c->virt.has(img->addr)) {
+        vimg = *img;
+        plat_mutex_lock_shared(&c->virt.lock);
+        virt_resolve_image(c->virt, &vimg, nullptr);
+        plat_mutex_unlock_shared(&c->virt.lock);
+        img = &vimg;
+    }
     if (c->be && c->be->read_image(c->be->self, img, view, r, dst, row_bytes, img_bytes)) return 1;
     FormatInfo f = img ? format_info(img->format) : FormatInfo{};
     uint64_t bh_div = f.bh ? f.bh : 1;

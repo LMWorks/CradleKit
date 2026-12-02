@@ -298,9 +298,13 @@ void cg_core_destroy(CgCore *c);   // waits for the GPU; everything the core mad
 // Memory pool flags (cg_core_pool_add_flags):
 //   CG_POOL_CPU_VISIBLE  - guest host memory backs [addr, addr + size) and is uploaded when written
 //   CG_POOL_TEXTURE_ONLY - image/render-target-only pool (e.g. NVN COMPRESSIBLE): never eagerly backed as a VkBuffer
+//   CG_POOL_VIRTUAL      - a virtual pool (NVN VIRTUAL): no memory of its own; its pages are other pools' pages, mapped
+//                          into it with cg_core_pool_map (gfx/core/README.md, "Virtual pools"). An address in a page
+//                          not mapped is in no pool (as an address outside every pool)
 enum {
     CG_POOL_CPU_VISIBLE = 1u << 0,
     CG_POOL_TEXTURE_ONLY = 1u << 1,
+    CG_POOL_VIRTUAL = 1u << 2,
 };
 // Memory pools: [addr, addr + size) is GPU memory; cpu_visible: guest memory at the same address the CPU writes
 // (MIRROR: its pages are uploaded when written; IMPORT: the GPU works in those pages, which must stay mapped while the
@@ -310,6 +314,17 @@ int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible);
 int cg_core_pool_add_flags(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags);
 void cg_core_pool_remove(CgCore *c, uint64_t addr);
 void cg_core_written(CgCore *c, uint64_t addr, uint64_t size);   // the host wrote these bytes of a pool
+
+// Virtual pools' page mappings (NVN's MemoryPoolMapVirtual; gfx/core/README.md, "Virtual pools"): from the call on,
+// GPU addresses [vaddr, vaddr + size) of a virtual pool reach [paddr, paddr + size) of another pool (paddr 0: the pages
+// are unmapped), for every command submitted after it, the texture entries registered over them and the guest page
+// table. Addresses and sizes in whole 4 KiB pages (NVN maps 64 KiB ones). Applied in order; 0 when one is not
+// inside a virtual pool or not page-aligned, and then none is applied. Removing a pool unmaps the pages mapped to it.
+typedef struct CgPoolMapping { uint64_t vaddr, paddr, size; } CgPoolMapping;
+int cg_core_pool_map(CgCore *c, const CgPoolMapping *m, int n);
+// The address the GPU reaches for [addr, addr + size): in a virtual pool's mapped pages, the other pool's address when
+// the whole range maps to one contiguous run of it; addr otherwise. Any thread.
+uint64_t cg_core_pool_resolve(CgCore *c, uint64_t addr, uint64_t size);
 
 // The descriptor pools (gfx/core/README.md, "Descriptor pools"): NVN's texture and sampler pools, by id, mirrored into
 // the back end's pool arrays as they are registered (patched per entry). A stage indexes them with the handle it loads

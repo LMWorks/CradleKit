@@ -2087,6 +2087,249 @@ void pool_fail_test() {
 // eviction leaves those alone.
 int64_t handle_2(void *u, const CgShaderResource &res, uint32_t k) { return (void)u, (void)res, (void)k, 2 | (7 << 20); }
 int64_t handle_unknown(void *u, const CgShaderResource &res, uint32_t k) { return (void)u, (void)res, (void)k, -1; }
+// Virtual pools (gfx/core/README.md, "Virtual pools"): a virtual pool's pages are a CPU-visible physical pool's pages,
+// mapped in two runs apart. Through the virtual addresses: a texture's texels (the CPU's, uploaded from the physical
+// pages, and again when the CPU writes them), an image copy, storage reads through the guest page table, a vertex
+// buffer, an update across both runs landing in the physical pages; then a remap and an unmap.
+void virtual_pool_test(CgMemMode mode) {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.guest_pages = 1, cfg.mem_mode = mode;
+    CgCoreHost h = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &h, &why);
+    if (!c) {
+        printf("t_core_vk: virtual_pool: skipped (%s)\n", why);
+        return;
+    }
+    CgCoreMemInfo mi;
+    cg_core_mem_info(c, &mi);
+    if (mi.mode != mode) {
+        printf("t_core_vk: virtual_pool: no %s here: skipped\n", mode == CG_MEM_IMPORT ? "import" : "mirror");
+        cg_core_destroy(c);
+        return;
+    }
+    T_CHECK(cg_core_pool_add(c, A(0), MEM_BYTES, 1));
+    const uint64_t PSZ = 1 << 20, K64 = 64 << 10, K256 = 256 << 10;
+#ifdef _WIN32
+    uint8_t *phys = (uint8_t *)_aligned_malloc(PSZ, 65536);
+#else
+    uint8_t *phys = (uint8_t *)aligned_alloc(65536, PSZ);
+#endif
+    memset(phys, 0, PSZ);
+    const uint64_t PH = (uint64_t)(uintptr_t)phys, VA = 0x8000000000ull;   // (the virtual pool: no CPU address)
+    T_CHECK(cg_core_pool_add_flags(c, PH, PSZ, CG_POOL_CPU_VISIBLE));
+    T_CHECK(cg_core_pool_add_flags(c, VA, PSZ, CG_POOL_VIRTUAL));
+    // [VA, VA + 256 KiB) -> PH; [VA + 256 KiB, VA + 512 KiB) -> PH + 512 KiB
+    CgPoolMapping mp[2] = {{VA, PH, K256}, {VA + K256, PH + 2 * K256, K256}};
+    T_CHECK(cg_core_pool_map(c, mp, 2));
+    T_EQ_U64(cg_core_pool_resolve(c, VA + K256 + 8, 8), PH + 2 * K256 + 8);
+
+    // 1. a texture at VA + 64 KiB: the CPU's texels in the physical pages, then written again
+    CgImage vt = image();
+    vt.addr = VA + K64;
+    CgView vw = whole();
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    auto fill = [&](uint64_t off, uint8_t r0, uint8_t g0, uint8_t b0) {
+        for (size_t k = 0; k < 64u * 64u; k++)
+            phys[off + k * 4] = r0, phys[off + k * 4 + 1] = g0, phys[off + k * 4 + 2] = b0, phys[off + k * 4 + 3] = 255;
+        cg_core_written(c, PH + off, 64 * 64 * 4);
+    };
+    fill(K64, 10, 200, 150);
+    cg_core_texture(c, 4, &vt, &vw);
+    r.start();
+    submit(c);
+    static uint8_t px[64 * 64 * 4];
+    T_CHECK(cg_core_read_image(c, &vt, &vw, &rg, px, 256, sizeof px));
+    T_CHECK(px[0] == 10 && px[1] == 200 && px[2] == 150);
+    fill(K64, 240, 30, 90);
+    r.start();
+    submit(c);
+    T_CHECK(cg_core_read_image(c, &vt, &vw, &rg, px, 256, sizeof px));
+    T_CHECK(px[0] == 240 && px[1] == 30 && px[2] == 90 && px[64 * 64 * 4 - 4] == 240);
+
+    // 2. copied by the GPU from the virtual address into the render target
+    r.start();
+    CgRecCopyImage *ci = r.put<CgRecCopyImage>(CG_REC_COPY_I2I);
+    ci->src = vt, ci->dst = image(), ci->sv = whole(), ci->dv = whole();
+    ci->sr = CgRegion{0, 0, 0, 64, 64, 1}, ci->dr = CgRegion{0, 0, 0, 64, 64, 1};
+    submit(c);
+    CgImage rt = image();
+    T_CHECK(cg_core_read_image(c, &rt, &vw, &rg, px, 256, sizeof px));
+    T_CHECK(px[0] == 240 && px[1] == 30 && px[2] == 90);
+
+    // 3. storage reads through the guest page table: LDC.64 R4, c[3][0x00]; LDG.E.128 R0, [R4.64]
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x48] |= 0xf;
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {
+        {0xb82ull | G7 | 4ull << 16 | RZ << 24 | 0x0ull << 38 | 3ull << 54, 5ull << 9},
+        {0x381ull | G7 | 0ull << 16 | 4ull << 24, 1ull << 8 | 6ull << 9},
+    });
+    CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                         {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+    uint32_t prog = cg_core_program(c, sc, 2);
+    const uint64_t VB = 3 << 20, UBO = VB + 4096;
+    const float vtx[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    memcpy(mem + VB, vtx, sizeof vtx);
+    cg_core_written(c, A(VB), sizeof vtx);
+    const float col_a[4] = {1.0f, 0.25f, 0.5f, 1.0f}, col_b[4] = {0.25f, 0.75f, 1.0f, 1.0f};
+    memcpy(phys + 0x100, col_a, sizeof col_a);
+    memcpy(phys + 2 * K256 + 0x100, col_b, sizeof col_b);
+    memcpy(phys + 3 * K256 + 0x100, col_b, sizeof col_b);
+    cg_core_written(c, PH, PSZ);
+    auto probe = [&](uint64_t ptr, uint8_t out[4]) {
+        uint64_t ubo_words[4] = {ptr, 0, 0, 0};
+        memcpy(mem + UBO, ubo_words, sizeof ubo_words);
+        cg_core_written(c, A(UBO), sizeof ubo_words);
+        r.start();
+        targets();
+        CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+        k->slot = 0, k->mask = 0xf, k->c.f[0] = 0.5f, k->c.f[1] = 0.5f, k->c.f[2] = 0.5f, k->c.f[3] = 1.0f;
+        CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+        vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
+        CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+        va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+        CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+        vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+        CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+        vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+        CgRecBuf *ub = r.put<CgRecBuf>(CG_REC_UBO);
+        ub->stage = CG_STAGE_FS, ub->index = 0, ub->r = CgRange{A(UBO), 256};
+        CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = prog, pr->stages = 1 | 2;
+        draw();
+        submit(c);
+        CgImage im = image();
+        T_CHECK(cg_core_read_image(c, &im, &vw, &rg, px, 256, sizeof px));
+        memcpy(out, px + (32 * 64 + 32) * 4, 4);
+    };
+    auto is_a = [](const uint8_t *p) {
+        return abs((int)p[0] - 255) <= 1 && abs((int)p[1] - 64) <= 1 && abs((int)p[2] - 128) <= 1 && p[3] == 255;
+    };
+    auto is_b = [](const uint8_t *p) {
+        return abs((int)p[0] - 64) <= 1 && abs((int)p[1] - 191) <= 1 && abs((int)p[2] - 255) <= 1 && p[3] == 255;
+    };
+    auto is_0 = [](const uint8_t *p) { return !p[0] && !p[1] && !p[2] && !p[3]; };
+    uint8_t p4[4];
+    probe(VA + 0x100, p4);
+    T_CHECK(is_a(p4));
+    probe(VA + K256 + 0x100, p4);
+    T_CHECK(is_b(p4));
+    probe(VA + 2 * K256 + 0x100, p4);   // (the virtual pool's pages not mapped)
+    T_CHECK(is_0(p4));
+    // the same through a pointer the shader reads from memory (two hops: c3 -> a pointer in the main pool -> the
+    // virtual pool), which only the guest page table resolves. LDC.64 R4, c[3][0x00]; LDG.E.64 R4, [R4.64];
+    // LDG.E.128 R0, [R4.64]
+    Stage fs3 = make_stage(CG_SHADER_FRAGMENT, ph.b, {
+        {0xb82ull | G7 | 4ull << 16 | RZ << 24 | 0x0ull << 38 | 3ull << 54, 5ull << 9},
+        {0x381ull | G7 | 4ull << 16 | 4ull << 24, 1ull << 8 | 5ull << 9},
+        {0x381ull | G7 | 0ull << 16 | 4ull << 24, 1ull << 8 | 6ull << 9},
+    });
+    CgStageCode sc3[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                          {CG_STAGE_FS, fs3.ctl.data(), fs3.code.data(), (uint32_t)fs3.code.size(), (uint32_t)fs3.ctl.size()}};
+    const uint32_t prog_direct = prog, prog_hops = cg_core_program(c, sc3, 2);
+    auto hops = [&](uint64_t vptr, uint8_t out[4]) {
+        const uint64_t PTR = UBO + 1024;
+        memcpy(mem + PTR, &vptr, sizeof vptr);
+        cg_core_written(c, A(PTR), sizeof vptr);
+        prog = prog_hops;
+        probe(A(PTR), out);
+        prog = prog_direct;
+    };
+    hops(VA + 0x100, p4);
+    T_CHECK(is_a(p4));
+    hops(VA + K256 + 0x100, p4);
+    T_CHECK(is_b(p4));
+    hops(VA + 2 * K256 + 0x100, p4);
+    T_CHECK(is_0(p4));
+
+    // 4. a vertex buffer in the virtual pool (VA + 128 KiB -> PH + 128 KiB), colours from it
+    {
+        struct V { float x, y, z, w; uint8_t col[4]; };
+        const V tri[3] = {{-1, -1, 0, 1, {80, 160, 240, 255}}, {3, -1, 0, 1, {80, 160, 240, 255}}, {-1, 3, 0, 1, {80, 160, 240, 255}}};
+        memcpy(phys + 2 * K64, tri, sizeof tri);
+        cg_core_written(c, PH + 2 * K64, sizeof tri);
+        Sph vh2(CG_SHADER_VERTEX);
+        vh2.vtg_in(0), vh2.vtg_in(1), vh2.vtg_pos_out(), vh2.vtg_out(0);
+        Stage vs2 = make_stage(CG_SHADER_VERTEX, vh2.b, {ald(0, 0x80, 4), ald(4, 0x90, 4), ast(0x70, 0, 4), ast(0x80, 4, 4)});
+        Sph ph2(CG_SHADER_FRAGMENT);
+        ph2.b[0x18] = 0x55, ph2.b[0x48] |= 0xf;
+        Stage fs2 = make_stage(CG_SHADER_FRAGMENT, ph2.b, {ipa(0, 0x80), ipa(1, 0x84), ipa(2, 0x88), ipa(3, 0x8c)});
+        CgStageCode sc2[2] = {
+            {CG_STAGE_VS, vs2.ctl.data(), vs2.code.data(), (uint32_t)vs2.code.size(), (uint32_t)vs2.ctl.size()},
+            {CG_STAGE_FS, fs2.ctl.data(), fs2.code.data(), (uint32_t)fs2.code.size(), (uint32_t)fs2.ctl.size()}};
+        uint32_t prog2 = cg_core_program(c, sc2, 2);
+        r.start();
+        targets();
+        CgRecClearColor *cl = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+        cl->slot = 0, cl->mask = 0xf, cl->c.f[3] = 1.0f;
+        CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+        vp->first = 0, vp->n = 1, vp->v[0][2] = 64, vp->v[0][3] = 64;
+        CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+        va->first = 0, va->n = 2, va->a[0] = CgVattr{0x2e, 0, 0}, va->a[1] = CgVattr{0x25, 16, 0};
+        CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+        vst->first = 0, vst->n = 1, vst->stride[0] = sizeof(V);
+        CgRecVbuf *vbr = r.put<CgRecVbuf>(CG_REC_VBUF);
+        vbr->first = 0, vbr->n = 1, vbr->r[0] = CgRange{VA + 2 * K64, sizeof tri};
+        CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = prog2, pr->stages = 1 | 2;
+        draw();
+        submit(c);
+        T_CHECK(cg_core_read_image(c, &rt, &vw, &rg, px, 256, sizeof px));
+        const uint8_t *mid = px + (32 * 64 + 32) * 4;
+        T_CHECK(mid[0] == 80 && mid[1] == 160 && mid[2] == 240 && mid[3] == 255);
+    }
+
+    // 5. an update across both runs: its halves land in the two physical places
+    r.start();
+    CgRecUpdate *u = r.put<CgRecUpdate>(CG_REC_UPDATE, 32);
+    u->dst = VA + K256 - 16, u->size = 32;
+    for (int i = 0; i < 32; i++) ((uint8_t *)(u + 1))[i] = (uint8_t)(0xa0 + i);
+    submit(c);
+    T_EQ_U64(phys[K256 - 16], 0xa0);
+    T_EQ_U64(phys[K256 - 1], 0xaf);
+    T_EQ_U64(phys[2 * K256], 0xb0);
+    T_EQ_U64(phys[2 * K256 + 15], 0xbf);
+    T_EQ_U64(phys[K256], 0);   // (the bytes after the first run's end: not written)
+
+    // 6. remap: [VA, VA + 64 KiB) -> PH + 768 KiB (col_b), the texture's page -> PH + 832 KiB (new texels)
+    fill(13 * K64, 7, 77, 177);
+    CgPoolMapping re[2] = {{VA, PH + 3 * K256, K64}, {VA + K64, PH + 13 * K64, K64}};
+    T_CHECK(cg_core_pool_map(c, re, 2));
+    probe(VA + 0x100, p4);
+    T_CHECK(is_b(p4));
+    hops(VA + 0x100, p4);
+    T_CHECK(is_b(p4));
+    T_CHECK(cg_core_read_image(c, &vt, &vw, &rg, px, 256, sizeof px));
+    T_CHECK(px[0] == 7 && px[1] == 77 && px[2] == 177);
+    // 7. unmap: reads through it give zeros
+    CgPoolMapping un = {VA, 0, K64};
+    T_CHECK(cg_core_pool_map(c, &un, 1));
+    probe(VA + 0x100, p4);
+    T_CHECK(is_0(p4));
+    hops(VA + 0x100, p4);
+    T_CHECK(is_0(p4));
+    // 8. the physical pool goes first: the virtual pages mapped to it reach nothing
+    cg_core_pool_remove(c, PH);
+    probe(VA + K256 + 0x100, p4);
+    T_CHECK(is_0(p4));
+    hops(VA + K256 + 0x100, p4);
+    T_CHECK(is_0(p4));
+    cg_core_pool_remove(c, VA);
+    cg_core_destroy(c);
+#ifdef _WIN32
+    _aligned_free(phys);
+#else
+    free(phys);
+#endif
+    printf("t_core_vk: virtual_pool (%s): ok\n", mode == CG_MEM_IMPORT ? "import" : "mirror");
+}
+
 void storage_writes_test() {
     CgCoreConfig cfg;
     memset(&cfg, 0, sizeof cfg);
@@ -2153,6 +2396,7 @@ void storage_writes_test() {
 }   // namespace
 
 int main(void) {
+    setvbuf(stdout, nullptr, _IONBF, 0);   // (a run that hangs still shows how far it got)
 #ifdef _WIN32   // (MinGW's C runtime has no aligned_alloc)
     mem = (uint8_t *)_aligned_malloc(MEM_BYTES, 65536);
 #else
@@ -2203,6 +2447,8 @@ int main(void) {
     readback_order(CG_MEM_IMPORT);
     pool_fail_test();
     storage_writes_test();
+    virtual_pool_test(CG_MEM_MIRROR);
+    virtual_pool_test(CG_MEM_IMPORT);
     {   // a fresh cache folder per run
         char dir[256];
         snprintf(dir, sizeof dir, "%s/t_core_vk_cache_%d_%llx", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid(),

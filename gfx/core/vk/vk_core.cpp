@@ -36,6 +36,7 @@ static int be_read_image(void *self, const CgImage *img, const CgView *view, con
 }
 static void be_pool_add(void *self, uint64_t addr, uint64_t size, uint32_t flags) { vk_mem_pool_add(V(self), addr, size, flags); }
 static void be_pool_remove(void *self, uint64_t addr) { vk_mem_pool_remove(V(self), addr); }
+static void be_pool_map(void *self, const VirtMap *m, uint64_t vaddr, uint64_t size) { vk_mem_virt_map(V(self), m, vaddr, size); }
 static void be_written(void *self, uint64_t addr, uint64_t size) { V(self)->host_written.push_back(CgRange{addr, size}); }
 static void be_write_back(void *self, uint64_t addr, uint64_t size) { vk_img_write_back(V(self), addr, size); }
 static int be_may_write_back(void *self, uint64_t addr, uint64_t size) { return vk_may_write_back(V(self), addr, size); }
@@ -132,6 +133,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->pipe_stats = vk_pipe_stats, b->device_id = be_device_id, b->set_programs = be_set_programs;
     b->object_stats = v->pipe_mode ? nullptr : be_object_stats;
     b->mem_info = be_mem_info;
+    b->pool_map = be_pool_map;
     v->owner = b;
     return b;
 }

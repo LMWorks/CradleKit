@@ -6,10 +6,12 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <map>
 #include <memory>
 #include <vector>
 
 #include "cradlegfx/core.h"
+#include "platform.h"
 
 namespace cg {
 
@@ -81,6 +83,51 @@ struct Bindless {
 };
 static inline uint32_t handle_tex(uint64_t h) { return (uint32_t)(h & 0xfffff); }
 static inline uint32_t handle_samp(uint64_t h) { return (uint32_t)((h >> 20) & 0xfff); }
+
+// ---- virtual pools (virt.cpp; gfx/core/README.md, "Virtual pools"): which pages of which pool a virtual pool's pages
+// are. The core resolves every GPU address of a submit, a texture entry, a present and a read through it, so that
+// everything below (the pass builder, the back end's pools, images, write tracking and write-backs) sees the pages'
+// own addresses; the back end's guest page table maps the virtual pages too (Backend.pool_map).
+struct VirtMap {
+    struct Pool { uint64_t addr, size; uint32_t flags; };   // CG_POOL_* (CG_POOL_VIRTUAL among them)
+    struct Run { uint64_t vhi, plo; };                      // [vlo, vhi) -> [plo, plo + vhi - vlo)
+    std::vector<Pool> pools;                                // by address
+    std::map<uint64_t, Run> runs;                           // by vlo; neighbours that continue each other are merged
+    uint64_t lo = UINT64_MAX, hi = 0;                       // [lo, hi) holds every virtual pool (a quick no)
+    mutable PlatMutex lock = PLAT_MUTEX_INIT;               // shared: resolves (any thread); exclusive: changes
+    enum { SEG_NONE, SEG_MAPPED, SEG_UNMAPPED };
+    const Pool *pool_of(uint64_t a) const;                  // the virtual pool holding a, or NULL
+    int has(uint64_t a) const { return a - lo < hi - lo && pool_of(a); }
+    // The segment of [a, a + n) that starts at a, up to where its mapping changes: SEG_NONE (a is in no virtual pool:
+    // *pa a, *len n), SEG_MAPPED (*pa the other pool's address, *len up to the run's end) or SEG_UNMAPPED (*pa a, *len
+    // up to the next mapped page or the pool's end)
+    int segment(uint64_t a, uint64_t n, uint64_t *pa, uint64_t *len) const;
+    // [a, a + n) as one range of another pool: its address when the whole range is one mapped run, else a; *how
+    // (optional) the SEG_* of its first segment, SEG_MAPPED with the run shorter than n counted as SEG_UNMAPPED + 8
+    uint64_t resolve(uint64_t a, uint64_t n, int *how = nullptr) const;
+    // (no locking below: the caller holds lock exclusively)
+    void pool_add(uint64_t addr, uint64_t size, uint32_t flags);
+    void pool_remove(uint64_t addr);                        // its pages unmapped
+    int check(const CgPoolMapping *m, int n) const;         // 1: every mapping inside a virtual pool, 4 KiB aligned
+    void map(const CgPoolMapping &m);
+    // Unmaps the virtual pages mapped into [plo, phi) of other pools (a pool removed); the virtual ranges into out
+    void unmap_target(uint64_t plo, uint64_t phi, std::vector<CgRange> *out);
+private:
+    void cut(uint64_t vlo, uint64_t vhi);                   // [vlo, vhi) unmapped
+};
+// What resolving a batch's recordings did (counts, the core's log)
+struct VirtStats { uint64_t resolved, images_split, ranges_cut, unmapped, records_split; };
+// The recordings with every address in a virtual pool resolved: recs and bytes in place, a recording copied into
+// bufs (kept for the next call) only when it has such an address. Writes into several runs (updates, copies, fills)
+// become one record per run; a bound range longer than its run is cut to it; an image across runs, and anything over
+// pages not mapped, keeps its virtual address (in no pool: as on the console, nothing there).
+void virt_resolve_recs(const VirtMap &m, const void **recs, size_t *bytes, int n,
+                       std::vector<std::vector<uint64_t>> *bufs, VirtStats *st);
+// One image's address resolved (0: it stays as it is)
+int virt_resolve_image(const VirtMap &m, CgImage *img, VirtStats *st);
+// (tests: a core's texture table and virtual pool counts)
+const Bindless &core_bindless(CgCore *c);
+VirtStats core_virt_stats(CgCore *c);
 
 // ---- what the core knows of a program's stages once translated (shaders.cpp fills it)
 struct StageSummary {
@@ -244,6 +291,9 @@ struct Backend {
     // shader objects: stages made from the core's kept binaries, compiled (NULL: none)
     void (*object_stats)(void *self, uint64_t *cached, uint64_t *compiled);
     void (*mem_info)(void *self, CgCoreMemInfo *out);   // the memory mode in effect and the pools (cg_core_mem_info)
+    // Virtual pools: [vaddr, vaddr + size) of m (the core's, which outlives the back end's use of it) changed its
+    // mapping; the guest page table follows. NULL: none
+    void (*pool_map)(void *self, const VirtMap *m, uint64_t vaddr, uint64_t size);
 };
 Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why);   // vk/vk_core.cpp
 

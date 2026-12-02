@@ -246,10 +246,12 @@ static int back_imported(Vk *v, PoolBuf &p) {
 
 // Publishes a pool's buffer in the guest page table. Waits for submitted GPU work first: on Metal 4 (KosmicKrisp),
 // in-flight command buffers carry an earlier MTLResidencySet snapshot that excludes new buffers.
+static void virt_refresh(Vk *v, uint64_t plo, uint64_t phi);
 static void pool_publish(Vk *v, PoolBuf &p, int idle) {
     if (v->gpages && v->submitted && !idle) vk_wait(v, v->submitted);
     pages_map(v, p.addr, p.size, p.buf);
     v->pools_backed++;
+    if (v->virt) virt_refresh(v, p.addr, p.addr + p.size);   // (virtual pages mapped to it)
 }
 
 // A copy or an image not made for want of memory: counted, and logged for the first ones
@@ -741,6 +743,75 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
         }
     }
     v->host_written.clear();
+}
+
+// ---- virtual pools in the guest page table (core_int.h VirtMap; gfx/core/README.md, "Virtual pools")
+
+// One run of virtual pages [a, a + n) mapped to [pa, pa + n): their entries the device address of those bytes of the
+// pool holding them (a pool without its copy yet gets it first, unless make is 0), or 0
+static void virt_run(Vk *v, uint64_t a, uint64_t pa, uint64_t n, int make) {
+    while (n) {
+        PoolBuf *p = pa ? pool_locate(v, pa, 1) : nullptr;
+        uint64_t len = n;
+        if (p && pa - p->addr + len > p->size) len = p->size - (pa - p->addr);   // (the rest: the next pool's)
+        if (p && !p->buf && make) materialize_pool(v, *p);
+        if (p && p->buf) {
+            VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, p->buf};
+            const uint64_t dev = vkGetBufferDeviceAddress(v->dev, &ai) + (pa - p->addr);
+            for (uint64_t k = 0; k < len; k += 4096) {
+                const uint64_t va = a + k;
+                if (va >= Vk::GPAGES_LIMIT) break;
+                uint64_t *l2 = gpages_l2_get(v, (uint32_t)(va >> 22), 1);
+                if (!l2) break;
+                uint64_t &e = l2[(va >> 12) & 0x3ffu];
+                if (!e) v->gpages_mapped++;
+                __atomic_store_n(&e, dev + k, __ATOMIC_RELEASE);
+            }
+        } else {
+            for (uint64_t k = 0; k < len; k += 4096) {
+                const uint64_t va = a + k;
+                if (va >= Vk::GPAGES_LIMIT) break;
+                uint64_t *l2 = gpages_l2_get(v, (uint32_t)(va >> 22), 0);
+                if (!l2) { k = ((va >> 22) + 1) * (4ull << 20) - a - 4096; continue; }   // (no table: nothing there)
+                uint64_t &e = l2[(va >> 12) & 0x3ffu];
+                if (e) v->gpages_mapped--;
+                __atomic_store_n(&e, 0, __ATOMIC_RELEASE);
+            }
+        }
+        a += len, pa = pa ? pa + len : 0, n -= len;
+    }
+}
+
+void vk_mem_virt_map(Vk *v, const VirtMap *m, uint64_t vaddr, uint64_t size) {
+    v->virt = m;
+    if (!v->gpages) return;
+    const VirtMap::Pool *vp = m->pool_of(vaddr);
+    const int make = vp && !(vp->flags & CG_POOL_TEXTURE_ONLY);   // (buffers there: the shaders' pointers reach them)
+    for (uint64_t off = 0; off < size;) {
+        uint64_t pa, len;
+        const int k = m->segment(vaddr + off, size - off, &pa, &len);
+        if (!len) break;
+        virt_run(v, vaddr + off, k == VirtMap::SEG_MAPPED ? pa : 0, len, make);
+        off += len;
+    }
+}
+
+uint64_t vk_mem_virt_resolve(Vk *v, uint64_t addr, uint32_t *size) {
+    uint64_t pa, len;
+    if (v->virt->segment(addr, *size ? *size : 1, &pa, &len) != VirtMap::SEG_MAPPED) return addr;
+    if (*size && len < *size) *size = (uint32_t)len;
+    return pa;
+}
+
+// A pool got its copy: the virtual pages mapped to [plo, phi) reach it now
+static void virt_refresh(Vk *v, uint64_t plo, uint64_t phi) {
+    if (!v->gpages) return;
+    for (const auto &r : v->virt->runs) {
+        const uint64_t len = r.second.vhi - r.first, p0 = r.second.plo, p1 = p0 + len;
+        if (p1 <= plo || p0 >= phi) continue;
+        const uint64_t a = p0 > plo ? p0 : plo, b = p1 < phi ? p1 : phi;
+        virt_run(v, r.first + (a - p0), a, b - a, 0);
+    }
 }
 
 }   // namespace cg

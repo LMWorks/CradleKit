@@ -518,6 +518,7 @@ int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDescripto
     } else {
         return 0;
     }
+    if (addr && e.v->virt) addr = vk_mem_virt_resolve(e.v, addr, &size);   // (a pointer into a virtual pool)
     const PoolBuf *pb = addr ? vk_mem_buf(e.v, addr, 1) : nullptr;
     if (!pb) return 0;
     uint64_t align = e.v->props.limits.minStorageBufferOffsetAlignment ? e.v->props.limits.minStorageBufferOffsetAlignment : 16;

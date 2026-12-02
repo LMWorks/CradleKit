@@ -588,14 +588,18 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
             const State::Inline *k = inline_bank(e, ss, bank);
             if (bank == 1 && vp->c1 && sb.c1_size) {
                 b = {vp->c1, vp->c1_off[st], sb.c1_size};
-            } else if (k && k->size) {   // given inline (CG_REC_CONST): its bytes through the staging ring
+            } else if (k && k->size) {   // given inline (CG_REC_CONST): its bytes through the staging ring, those the
+                // stage reads (its reflection's used size: a graphics stage's c0 is mostly tables it never reads)
                 uint64_t ua = align < 16 ? 16 : align, so;
-                uint8_t *m = vk_staging(v, k->size + ua, &so);
+                uint32_t size = k->size;
+                if (bank < 18 && r->constant_buffer_sizes[bank] && r->constant_buffer_sizes[bank] < size)
+                    size = std::min(k->size, (r->constant_buffer_sizes[bank] + 15) & ~15u);
+                uint8_t *m = vk_staging(v, size + ua, &so);
                 if (m) {
                     uint64_t at = (so + ua - 1) / ua * ua;
-                    memcpy(m + (at - so), k->data, k->size);
-                    b = {v->staging, at, k->size};
-                    if (st == CG_STAGE_CS && bank == 0) e.cs_c0_buf = v->staging, e.cs_c0_off = at, e.cs_c0_size = k->size;
+                    memcpy(m + (at - so), k->data, size);
+                    b = {v->staging, at, size};
+                    if (st == CG_STAGE_CS && bank == 0) e.cs_c0_buf = v->staging, e.cs_c0_off = at, e.cs_c0_size = size;
                 }
             } else if (bank >= 3 && bank - 3 < CG_MAX_UBO) {
                 const CgRange &u = e.s.ubo[ss][bank - 3];

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // nvn/gfx_c0.c and nvn2_c0.h: the driver bank c0 the front end gives a stage. NVN 2 compute: the workgroup counts at
 // 0x4, the push blocks each rounded to 16 bytes, the uniform and storage entries, then the texture, separate texture,
-// separate sampler and image handles, where the program's control section lays them out.
+// separate sampler and image handles, where the program's control section lays them out. Graphics: the stage's storage
+// buffer table (vertex 0x110, pixel 0x510, task 0x670, mesh 0x770), the largest point size at 0x610, and the pixel
+// stage's sample position rows (0x620, 0x630): from the centre on NVN 2 (0x00 for one sample), from the corner on
+// NVN 1 (0x88).
 #include <stdio.h>
 #include <string.h>
 
@@ -41,7 +44,7 @@ static void nvn2_compute(void) {
     const uint32_t dispatch[3] = {7, 8, 9};
     static uint8_t bank[GFX_C0_BYTES];
     memset(bank, 0xee, sizeof bank);
-    T_CHECK(gfx_c0_fill(bank, NVN_SHADER_STAGE_COMPUTE, ssbo, ubo, dispatch, 0, &l, &in));
+    T_CHECK(gfx_c0_fill(bank, NVN_SHADER_STAGE_COMPUTE, ssbo, ubo, dispatch, 0, &l, &in, 1, 2));
     T_EQ_U64(u32_at(bank, 0), 0);
     T_EQ_U64(u32_at(bank, 4), 7);   // the workgroup counts
     T_EQ_U64(u32_at(bank, 8), 8);
@@ -72,7 +75,46 @@ static void nvn2_compute(void) {
     T_CHECK(!nvn2_c0_valid(&l, GFX_C0_BYTES));
 }
 
+static void graphics(void) {
+    p_bind_buf ssbo[16], ubo[16];
+    memset(ssbo, 0, sizeof ssbo), memset(ubo, 0, sizeof ubo);
+    ssbo[1].addr = 0x5000, ssbo[1].size = 0x100;
+    const uint32_t none[3] = {0, 0, 0};
+    static uint8_t bank[GFX_C0_BYTES];
+    float f;
+    T_CHECK(gfx_c0_fill(bank, NVN_SHADER_STAGE_VERTEX, ssbo, ubo, none, 3, NULL, NULL, 1, 2));
+    T_EQ_U64(u64_at(bank, 0x120), 0x5000);
+    T_EQ_U64(u32_at(bank, 0x128), 0x100);
+    memcpy(&f, bank + 0x610, 4);
+    T_CHECK(f == 2047.0f);
+    T_EQ_U64(u32_at(bank, 0x644), 3);
+    T_EQ_U64(u32_at(bank, 0x630), 0);   // (no sample rows outside the pixel stage)
+    T_CHECK(gfx_c0_fill(bank, NVN_SHADER_STAGE_FRAGMENT, ssbo, ubo, none, 0, NULL, NULL, 1, 2));
+    T_EQ_U64(u64_at(bank, 0x520), 0x5000);
+    T_EQ_U64(bank[0x620], 0x00);                                   // NVN 2, one sample: the centre
+    T_EQ_U64(u32_at(bank, 0x630), 0);
+    T_EQ_U64(u32_at(bank, 0x634), 0);
+    T_CHECK(gfx_c0_fill(bank, NVN_SHADER_STAGE_FRAGMENT, ssbo, ubo, none, 0, NULL, NULL, 1, 1));
+    T_EQ_U64(bank[0x620], 0x88);                                   // NVN 1: from the corner
+    T_CHECK(gfx_c0_fill(bank, NVN_SHADER_STAGE_FRAGMENT, ssbo, ubo, none, 0, NULL, NULL, 4, 1));
+    T_EQ_U64(bank[0x620], 0x26);
+    T_EQ_U64(bank[0x621], 0x6e);
+    T_EQ_U64(bank[0x622], 0xa2);
+    T_EQ_U64(bank[0x623], 0xea);
+    T_EQ_U64(u32_at(bank, 0x630), 3);
+    T_EQ_U64(u32_at(bank, 0x634), 2);
+    T_CHECK(gfx_c0_fill(bank, NVN_SHADER_STAGE_FRAGMENT, ssbo, ubo, none, 0, NULL, NULL, 4, 2));
+    T_EQ_U64(bank[0x620], 0x26 ^ 0x88);
+    T_CHECK(gfx_c0_fill(bank, GFX_C0_STAGE_TASK, ssbo, ubo, none, 0, NULL, NULL, 1, 2));
+    T_EQ_U64(u64_at(bank, 0x680), 0x5000);
+    T_CHECK(gfx_c0_fill(bank, GFX_C0_STAGE_MESH, ssbo, ubo, none, 0, NULL, NULL, 1, 2));
+    T_EQ_U64(u64_at(bank, 0x780), 0x5000);
+    memcpy(&f, bank + 0x610, 4);
+    T_CHECK(f == 2047.0f);
+}
+
 int main(void) {
     nvn2_compute();
+    graphics();
     return T_DONE();
 }

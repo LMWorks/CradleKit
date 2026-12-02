@@ -43,6 +43,7 @@
 #include "nvn_hmap.h"
 #include "nvn_tex.h"
 #include "nvn2_c0.h"
+#include "gfx_c0.h"
 
 static CgCore *core;
 static PlatMutex core_lock = PLAT_MUTEX_INIT;
@@ -268,6 +269,34 @@ static int put_c0(const int32_t dispatch[3]) {
     nvn2_c0_pack((uint8_t *)(r + 1), r->size, &l, &in);
     return 1;
 }
+// The graphics stages' c0 (gfx_c0_fill: their storage buffer tables, the largest point size, the pixel stage's sample
+// position rows), given inline before a draw to each bound stage whose bank changed since it was last given: a bind of
+// its storage buffers, the pass's sample count (the pixel stage). The core binds it only to a stage that reads c0, and
+// only the bytes the stage reads. The draw parameters at 0x640.. are the translator's (left out); the bank lasts
+// across submits as the core's state does
+// (Called before every kind of draw; the graphics stages are every core stage up to NVN 2's mesh stage but compute: a
+// core with task and mesh stages, CG_STAGE numbers 6 and 7 as gfx_c0_fill's, gets their tables at 0x670 / 0x770)
+#define GFX_GRAPHICS_STAGES ((((1u << (CG_STAGES < GFX_C0_STAGE_MESH + 1 ? CG_STAGES : GFX_C0_STAGE_MESH + 1)) - 1)) & ~(1u << CG_STAGE_CS))
+_Static_assert(GFX_C0_STAGE_TASK == CG_STAGE_TASK && GFX_C0_STAGE_MESH == CG_STAGE_MESH, "task and mesh stage numbers");
+static p_bind_buf gfx_ssbo[CG_STAGES][16];
+static uint32_t gfx_samples = 1, gfx_c0_dirty = GFX_GRAPHICS_STAGES;
+static void put_graphics_c0(void) {
+    static uint8_t bank[GFX_C0_BYTES];
+    static const p_bind_buf none[16];
+    const uint32_t zero[3] = {0, 0, 0};
+    for (int st = 0; st < CG_STAGES; st++) {
+        if (!(GFX_GRAPHICS_STAGES >> st & 1) || !(gfx_c0_dirty >> st & 1) || !bound_stage[st].present) continue;
+        const uint32_t size = st >= GFX_C0_STAGE_TASK ? GFX_C0_BYTES : GFX_C0_GRAPHICS_BYTES;   // (task, mesh: 0x670.. tables)
+        CgRecConst *r = cg_rec_put(&w, CG_REC_CONST, sizeof *r + size);
+        if (!r) return;
+        gfx_c0_dirty &= ~(1u << st);
+        gfx_c0_fill(bank, st, gfx_ssbo[st], none, zero, 0, NULL, NULL, gfx_samples,
+                    hos_game.generation == HOS_SWITCH2 ? 2 : 1);
+        r->stage = st, r->bank = 0, r->size = size;
+        memcpy(r + 1, bank, size);
+    }
+}
+
 static uint8_t *arena;
 static size_t arena_cap;
 static int64_t copy_row_stride, copy_img_stride;   // SetCopyRowStride / SetCopyImageStride, in command order
@@ -370,6 +399,9 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
         case OP_RESET_COUNTER: break;
         case OP_SET_RT: {
             const p_set_rt *s = a;
+            const tex_t *first = s->n > 0 && s->color[0] ? s->color[0] : s->depth;
+            const uint32_t samples = first && first->d.samples > 1 ? (uint32_t)first->d.samples : 1;
+            if (samples != gfx_samples) gfx_samples = samples, gfx_c0_dirty |= 1u << CG_STAGE_FS;
             CgRecTargets *r = PUT(CG_REC_TARGETS, CgRecTargets);
             if (!r) break;
             r->ncolor = s->n > 0 ? (uint32_t)(s->n < CG_MAX_COLOR ? s->n : CG_MAX_COLOR) : 0;
@@ -465,6 +497,9 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             CgRecBuf *r = PUT(h->op == OP_BIND_UBO ? CG_REC_UBO : CG_REC_SSBO, CgRecBuf);
             if (r) r->stage = s->stage, r->index = s->index, r->r = (CgRange){s->addr, s->size};
             if (s->stage == CG_STAGE_CS && (unsigned)s->index < 16) (h->op == OP_BIND_UBO ? cs_ubo : cs_ssbo)[s->index] = *s;
+            if (h->op == OP_BIND_SSBO && (unsigned)s->stage < CG_STAGES && (GFX_GRAPHICS_STAGES >> s->stage & 1) &&
+                (unsigned)s->index < 16)
+                gfx_ssbo[s->stage][s->index] = *s, gfx_c0_dirty |= 1u << s->stage;
             break;
         }
         case OP_BIND_TEX: case OP_BIND_IMG: case OP_BIND_SAMP: {
@@ -531,12 +566,14 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             break;
         }
         case OP_DRAW: {
+            put_graphics_c0();
             const p_draw *s = a;
             CgRecDraw *r = PUT(CG_REC_DRAW, CgRecDraw);
             if (r) *r = (CgRecDraw){s->prim, s->first, s->count, s->base_instance, s->instances ? s->instances : 1, 0};
             break;
         }
         case OP_DRAW_IDX: {
+            put_graphics_c0();
             const p_draw_idx *s = a;
             CgRecDrawIdx *r = PUT(CG_REC_DRAW_IDX, CgRecDrawIdx);
             if (r)
@@ -545,12 +582,14 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             break;
         }
         case OP_DRAW_IDX_IND: {
+            put_graphics_c0();
             const p_draw_idx_ind *s = a;
             CgRecDrawIdxInd *r = PUT(CG_REC_DRAW_IDX_IND, CgRecDrawIdxInd);
             if (r) *r = (CgRecDrawIdxInd){s->prim, s->itype, s->ibuf, s->ind};
             break;
         }
         case OP_DRAW_MESH: {   // (NVN 2: the bound program's task and mesh stages)
+            put_graphics_c0();
             const p_draw_mesh *s = a;
             CgRecDrawMesh *r = PUT(CG_REC_DRAW_MESH, CgRecDrawMesh);
             if (r) *r = (CgRecDrawMesh){s->kind, s->x, s->y, s->z, s->draws, s->stride, s->ind, s->count};

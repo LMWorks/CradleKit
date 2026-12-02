@@ -540,7 +540,7 @@ submitting thread:
   objects. A pipeline layout may hold one push-descriptor set only, so every stage shares set 0, its bindings moved up
   by the stages before it (a rewrite of the translation's Binding decorations); the set is pushed when any stage's
   bindings changed (descriptor generations). Constant bank 1 is the program's own buffer, banks 3 and up the bound
-  uniform ranges in the pool copies, bank 0 zeros.
+  uniform ranges in the pool copies, bank 0 the driver bank the front end gives inline (zeros where none is given).
 - NVN's upper-left window origin keeps clip space's +y up with row 0 on top (as D3D and Metal), so viewports are
   flipped then (`CG_FLAG_ORIGIN_UPPER_LEFT`, which the front end sends with every batch).
 - NVN state lasts across command buffers and submits (Unity sets its viewport once): the pass builder's and the
@@ -624,7 +624,7 @@ There is no per-slot binding of textures, no generation switch in the core and n
   (`bind_pools`), again only when the layout changed (sets of layouts that differ in set 0 disturb each other).
 - **Inline banks** (`CG_REC_CONST`): a stage's bank given as bytes (at most 2,048) instead of a bound uniform buffer,
   two per stage in the encoder's state (it lasts across batches); a stage reading it gets them through the staging
-  ring at each push. A storage buffer whose address and size an inline bank holds (NVN 2 compute's c0 tables) is bound
+  ring at each push, up to the last byte its reflection reads (`constant_buffer_sizes`). A storage buffer whose address and size an inline bank holds (NVN 2 compute's c0 tables) is bound
   from its pool, aligned down to the storage alignment; one whose address is not known gets 64 KiB of zeros of its
   own in the staging ring (counted), never the shared zero buffer.
 - **Compute** (`CG_REC_DISPATCH`): binding a program of the compute stage alone (`CgRecProgram.stages`

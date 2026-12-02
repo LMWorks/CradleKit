@@ -1075,6 +1075,67 @@ void nvn2_c1_test() {
     cg_core_destroy(c);
 }
 
+// A graphics stage's driver bank c0 given inline (hos/nvn gfx_c0_fill: the largest point size at 0x610, the pixel
+// stage's sample position rows at 0x620 / 0x630): a pixel stage reads c0 + 0x600, 0x610, 0x620 and 0x630 as its
+// colour, from the bytes given (the core stages only those up to the last it reads)
+void graphics_c0_test() {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1;
+    CgCoreHost hst = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x48] |= 0xf;
+    auto ldc0 = [](uint64_t rd, uint64_t off) -> Insn { return {0xb82 | G7 | rd << 16 | RZ << 24 | off << 38, 4ull << 9}; };
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {ldc0(0, 0x600), ldc0(1, 0x610), ldc0(2, 0x620), ldc0(3, 0x630)});
+    CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                         {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+    uint32_t prog = cg_core_program(c, sc, 2);
+    const uint64_t VB = 3 << 20;
+    const float vtx[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    memcpy(mem + VB, vtx, sizeof vtx);
+    dirty = 1;
+    r.start();
+    targets();
+    CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    k->slot = 0, k->mask = 0xf;
+    CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+    vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
+    CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+    va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+    CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+    vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+    CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+    vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+    CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    pr->program = prog, pr->stages = 1 | 2;
+    CgRecConst *bank = r.put<CgRecConst>(CG_REC_CONST, 0x800);
+    bank->stage = CG_STAGE_FS, bank->bank = 0, bank->size = 0x800;
+    uint8_t *b = (uint8_t *)(bank + 1);
+    memset(b, 0, 0x800);
+    const float words[4] = {1.0f, 0.25f, 0.5f, 0.75f};
+    for (int i = 0; i < 4; i++) memcpy(b + 0x600 + 0x10 * i, &words[i], 4);
+    draw();
+    submit(c);
+    static uint8_t px[64 * 64 * 4];
+    CgImage im = image();
+    CgView vw = whole();
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    T_CHECK(cg_core_read_image(c, &im, &vw, &rg, px, 256, sizeof px));
+    const uint8_t *p = px + (32 * 64 + 32) * 4;
+    T_CHECK(p[0] == 255 && abs((int)p[1] - 64) <= 1 && abs((int)p[2] - 128) <= 1 && abs((int)p[3] - 191) <= 1);
+    printf("t_core_vk: graphics_c0: %u %u %u %u\n", p[0], p[1], p[2], p[3]);
+    cg_core_destroy(c);
+}
+
 // Two-level 4 KiB guest page table covering [0, 1 TiB): a fragment shader loads a 64-bit guest address from UBO c3 and
 // reads four floats through LDG.E.128 (untraced -> guest_lookup). Verifies a 4 KiB-aligned (non-64 KiB-aligned) pool at
 // a high alias-like offset crossing a 4 MiB L1 boundary, unmapped L2/L1 misses, >= 1 TiB misses, and pool removal.
@@ -2716,6 +2777,7 @@ int main(void) {
     nvn2_c1_test();
     nvn2_dispatch_counts_test();
     bindless_cbuf_test();
+    graphics_c0_test();
     guest_pages_2level_test();
     pool_remove_purges_images_test();
     split_batch_test();

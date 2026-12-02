@@ -54,8 +54,9 @@ the library reads: `TRACE` (svc, host, ipc, fs, sched, perf, all), `CONSOLE`, `T
 ## Not here yet
 
 NVN 2's drawing on the graphics core is partial: textures, samplers and images go through the core's descriptor
-pools (gfx/core/README.md), compute dispatches run with c0 packed per dispatch (`gfx_core.c` `put_c0`), and storage
-buffers in graphics stages through the guest page table. Orbitals (2026-12-01, M4 KosmicKrisp and RTX 4060) draws its
+pools (gfx/core/README.md), compute dispatches run with c0 packed per dispatch (`gfx_core.c` `put_c0`), graphics
+stages get their c0 (`gfx_c0_fill`: storage buffer tables, point size, sample positions) whenever it changes
+(`put_graphics_c0`), and storage buffers in graphics stages go through the guest page table. Orbitals (2026-12-01, M4 KosmicKrisp and RTX 4060) draws its
 interface (the photosensitivity warning, the start prompt, the controller icons) but not the Unreal logo, the title
 logo or the background; NVN 1's image slots and NVN 2's graphics push constants are not given to the core yet.
 From DKB Recomp's runtime, in the order they are needed: the Vulkan back end (with the window on `io/window` and the

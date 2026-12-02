@@ -84,6 +84,7 @@ LZ4 block coder) is written for CradleKit.
 |---|---|---|---|
 | NVN 1 prototypes and struct sizes | `nvn.h` by h1k421, as the runtimes carry it (DKB Recomp `runtime/nvn.h` @ `465a0f1`) | MIT | `gfx/cap/cap_procs.inc` |
 | NVN proc names | nxnative, https://github.com/seedds/nxnative, `names.txt`, Copyright (c) 2026 seedds | MIT | `gfx/cap/cap_procs.inc` |
+| Sparse textures' layout (64 KiB tiles, the tile's block height, tiled levels padded to whole tiles, the mip tail, whole-tile storage) and their tile query (ported) | nxnative, https://github.com/seedds/nxnative @ `fe138ad` (`dm/gfx/nvn/nvn_tex.c`), Copyright (c) 2026 seedds | MIT | `hos/nvn/nvn_tex.c`, `gfx/core/blocklinear.cpp` |
 | NVN 2 procs and their argument classes | Recompia, https://github.com/Dittobyte/Recompia, `runtime/src/gfx/nvn/nvn2_procs.tsv` | GPL-3.0 | `gfx/cap/cap_procs.inc` |
 
 ## The post-process library (`gfx/post/`)

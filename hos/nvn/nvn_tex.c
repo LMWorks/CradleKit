@@ -88,21 +88,50 @@ static void samples_xy(int s, uint32_t *sx, uint32_t *sy) {
     if (s == 2) *sx = 2; else if (s == 4) *sx = *sy = 2; else if (s == 8) { *sx = 4; *sy = 2; }
 }
 
-static uint64_t level_offset(const nvn_texdesc *d, unsigned level, unsigned dpl, uint32_t w, uint32_t h, uint32_t z,
-                             unsigned tileH, unsigned tileD, fmt_t t) {
+// Sparse textures (flag SPARSE 0x20, block-linear) are mapped in 64 KiB tiles: one row of blocks, 128 GOBs / (block
+// height x block depth) wide. A level at least one tile wide, high and deep is laid out with its width padded to whole
+// tiles; the levels from the first smaller one on are the mip tail, packed as usual from there; the storage is whole
+// tiles, 64 KiB aligned. A sparse texture whose level 0 holds a tile takes the block height (2D) or height and depth (3D)
+// of the standard tile shape for its block size: 256x256 / 256x128 / 128x128 / 128x64 / 64x64 blocks for 1 / 2 / 4 / 8 /
+// 16 bytes per block in 2D, 64x32x32 / 32x32x32 / 32x32x16 / 32x16x16 / 16x16x16 in 3D. Ported from nxnative
+// dm/gfx/nvn/nvn_tex.c @ fe138ad (MIT, Copyright (c) 2026 seedds; NOTICE.md), where games' pre-swizzled streamed
+// textures checked it (Monster Hunter Rise, Yoshi's Crafted World, OCTOPATH TRAVELER, Metroid Prime Remastered).
+// The packaged layout's width alignment (byte 1) is not kept here (nvn_texdesc has byte 0 only).
+enum { SPARSE_TILE = 0x10000 };
+static int sparse_of(const nvn_texdesc *d) { return (d->flags & 0x20) && !nvn_tex_is_linear(d) && d->target != 10; }
+static int sparse_tile_h(unsigned bpb) { return bpb == 1 ? 5 : bpb == 2 || bpb == 4 ? 4 : bpb == 8 || bpb == 16 ? 3 : -1; }
+static int sparse_tile_h3(unsigned bpb) { return bpb == 1 || bpb == 2 || bpb == 4 ? 2 : bpb == 8 || bpb == 16 ? 1 : -1; }
+static int sparse_tile_d3(unsigned bpb) { return bpb == 1 || bpb == 2 ? 5 : bpb == 4 || bpb == 8 || bpb == 16 ? 4 : -1; }
+// The block height that shapes the 64 KiB tiles: the standard one for the block size in 2D, else the texture's own
+static unsigned tile_shape_h(const nvn_texdesc *d, unsigned dpl, fmt_t t, unsigned tileH) {
+    return dpl == 2 && !d->pkg_block_h && sparse_tile_h(t.bpb) >= 0 ? (unsigned)sparse_tile_h(t.bpb) : tileH;
+}
+
+// Offset of level `level` from its layer's start, and the GOB columns it is laid out with (*gobs, may be NULL)
+static uint64_t level_walk(const nvn_texdesc *d, unsigned level, unsigned dpl, uint32_t w, uint32_t h, uint32_t z,
+                           unsigned tileH, unsigned tileD, fmt_t t, uint32_t *gobs) {
     uint32_t sx, sy; samples_xy(d->samples, &sx, &sy);
+    unsigned sh = tile_shape_h(d, dpl, t, tileH);
+    uint32_t tw = 128u >> (sh + tileD); if (!tw) tw = 1;   // GOB columns of a 64 KiB tile
+    int tiled = sparse_of(d);   // still in the levels of whole tiles
     uint64_t off = 0;
-    for (unsigned i = 0; i < level; i++) {
+    for (unsigned i = 0;; i++) {
         uint32_t lw = blk(mip(w * sx, i), t.bw);
         uint32_t lh = dpl >= 2 ? blk(mip(h * sy, i), t.bh) : 1;
         uint32_t ld = dpl >= 3 ? mip(z, i) : 1;
         uint32_t lwb = lw * t.bpb;
         unsigned th = adj_tile(tileH, 8, lh), td = adj_tile(tileD, 1, ld);
         uint32_t wg = (lwb + 63) / 64, hg = (lh + 7) / 8;
-        uint32_t wt = wg, ht = (hg + (1u << th) - 1) >> th, dt = (ld + (1u << td) - 1) >> td;
-        off += (uint64_t)wt * ht * dt << (9 + th + td);
+        tiled = tiled && lwb >= tw * 64 && lh >= 8u << sh && ld >= 1u << tileD;
+        if (tiled) wg = (wg + tw - 1) / tw * tw;
+        if (i == level) { if (gobs) *gobs = wg; return off; }
+        uint32_t ht = (hg + (1u << th) - 1) >> th, dt = (ld + (1u << td) - 1) >> td;
+        off += (uint64_t)wg * ht * dt << (9 + th + td);
     }
-    return off;
+}
+static uint64_t level_offset(const nvn_texdesc *d, unsigned level, unsigned dpl, uint32_t w, uint32_t h, uint32_t z,
+                             unsigned tileH, unsigned tileD, fmt_t t) {
+    return level_walk(d, level, dpl, w, h, z, tileH, tileD, t, NULL);
 }
 
 /* NVN v55 sdk+0x4429c8 compares the default footprint against one-GOB tiles
@@ -118,6 +147,7 @@ static int minimal_layout_on(void) {
 static uint64_t layer_bytes(const nvn_texdesc *d, unsigned dpl, int layered,
                             uint32_t w, uint32_t h, uint32_t z, unsigned tileH, unsigned tileD, fmt_t t) {
     uint64_t ls = level_offset(d, d->levels ? d->levels : 1, dpl, w, h, z, tileH, tileD, t);
+    if (sparse_of(d)) ls = (ls + SPARSE_TILE - 1) & ~(uint64_t)(SPARSE_TILE - 1);   // whole tiles
     if (layered) {
         uint32_t hh = blk(h, t.bh); unsigned th = tileH, td = tileD;
         while (th && hh <= (8u << (th - 1))) th--;
@@ -153,17 +183,24 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
         unsigned pl = (unsigned)(d->pkg_block_h - 1) & 0xFF;
         if (dpl >= 2) tileH = pl & 0xF;
         if (dpl == 3) tileD = pl >> 4;
+    } else if (dpl == 2 && sparse_of(d) && sparse_tile_h(t.bpb) >= 0 &&
+               blk(w * sx, t.bw) * t.bpb >= (128u >> sparse_tile_h(t.bpb)) * 64 && blk(h * sy, t.bh) >= 8u << sparse_tile_h(t.bpb)) {
+        tileH = (unsigned)sparse_tile_h(t.bpb);   // level 0 holds a tile: the tile's shape
+    } else if (dpl == 3 && sparse_of(d) && sparse_tile_h3(t.bpb) >= 0 &&
+               blk(w * sx, t.bw) * t.bpb >= (128u >> (sparse_tile_h3(t.bpb) + sparse_tile_d3(t.bpb))) * 64 &&
+               blk(h * sy, t.bh) >= 8u << sparse_tile_h3(t.bpb) && z >= 1u << sparse_tile_d3(t.bpb)) {
+        tileH = (unsigned)sparse_tile_h3(t.bpb), tileD = (unsigned)sparse_tile_d3(t.bpb);
     } else if (dpl == 2) { uint32_t ah = blk(h * sy, t.bh); tileH = pick_tile((ah + ah / 2) / 8); }
     else if (dpl == 3) tileD = pick_tile(z + z / 2);
     uint64_t ls = layer_bytes(d, dpl, layered, w, h, z, tileH, tileD, t);
-    if ((d->flags & 0x200) && !d->pkg_block_h && minimal_layout_on()) {
+    if ((d->flags & 0x200) && !d->pkg_block_h && !sparse_of(d) && minimal_layout_on()) {   // (sparse: the tiles' own)
         uint64_t minimal = layer_bytes(d, dpl, layered, w, h, z, 0, 0, t);
         if (minimal != ls) { tileH = tileD = 0; ls = minimal; }
     }
     o->tileH = tileH; o->tileD = tileD;
     o->layer_size = ls;
     o->size = layered ? ls * z : ls;
-    o->align = 512;
+    o->align = sparse_of(d) ? SPARSE_TILE : 512;
 }
 
 uint64_t nvn_tex_level_offset(const nvn_texdesc *d, unsigned level) {
@@ -173,6 +210,36 @@ uint64_t nvn_tex_level_offset(const nvn_texdesc *d, unsigned level) {
     if (!t.bpb || nvn_tex_is_linear(d) || d->target == 10) return 0;
     nvn_texlayout L; nvn_tex_layout(d, &L);
     return level_offset(d, level, dpl, w, h, z, L.tileH, L.tileD, t);
+}
+
+uint32_t nvn_tex_level_gobs(const nvn_texdesc *d, unsigned level) {
+    fmt_t t = fmt_of(d->format);
+    unsigned dpl; int layered; uint32_t w, h, z, g = 0;
+    shape(d, &dpl, &layered, &w, &h, &z);
+    if (!t.bpb || nvn_tex_is_linear(d) || d->target == 10) return 0;
+    nvn_texlayout L; nvn_tex_layout(d, &L);
+    level_walk(d, level, dpl, w, h, z, L.tileH, L.tileD, t, &g);
+    return g;
+}
+
+int nvn_tex_sparse_tiles(const nvn_texdesc *d, uint32_t *tw, uint32_t *th, uint32_t *td) {
+    fmt_t t = fmt_of(d->format);
+    unsigned dpl; int layered; uint32_t w, h, z;
+    shape(d, &dpl, &layered, &w, &h, &z);
+    *tw = *th = *td = 0;
+    if (!sparse_of(d) || !t.bpb) return 0;
+    uint32_t sx, sy; samples_xy(d->samples, &sx, &sy);
+    nvn_texlayout L; nvn_tex_layout(d, &L);
+    unsigned sh = tile_shape_h(d, dpl, t, L.tileH);
+    uint32_t gw = 128u >> (sh + L.tileD); if (!gw) gw = 1;   // GOB columns of a tile, as level_walk
+    *tw = gw * 64 / t.bpb * t.bw / sx, *th = dpl >= 2 ? (8u << sh) * t.bh / sy : 1, *td = dpl >= 3 ? 1u << L.tileD : 1;
+    unsigned levels = d->levels ? d->levels : 1, n = 0;
+    for (; n < levels; n++) {   // level_walk's test: a level at least one tile wide, high and deep
+        uint32_t lwb = blk(mip(w * sx, n), t.bw) * t.bpb, lh = dpl >= 2 ? blk(mip(h * sy, n), t.bh) : 1;
+        uint32_t ld = dpl >= 3 ? mip(z, n) : 1;
+        if (lwb < gw * 64 || lh < 8u << sh || ld < 1u << L.tileD) break;
+    }
+    return (int)n;
 }
 
 void nvn_tex_level_tiles(const nvn_texdesc *d, unsigned level, unsigned *tileH, unsigned *tileD) {

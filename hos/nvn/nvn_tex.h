@@ -9,6 +9,11 @@
 
 void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o);
 uint64_t nvn_tex_level_offset(const nvn_texdesc *d, unsigned level);
+// GOB columns level `level` is laid out with (a sparse texture's tiled levels are padded to whole 64 KiB tiles)
+uint32_t nvn_tex_level_gobs(const nvn_texdesc *d, unsigned level);
+// A sparse texture's 64 KiB tile in texels (*tw x *th x *td) and the number of levels made of whole tiles (the rest is
+// the mip tail); 0 and zero sizes when the texture is not sparse
+int nvn_tex_sparse_tiles(const nvn_texdesc *d, uint32_t *tw, uint32_t *th, uint32_t *td);
 int nvn_fmt_bpb(int format, int *bw, int *bh);   // Bytes per block (0 = unknown format), block width and height
 // Block height / block depth actually used by level `level` (log2 of the GOB count): the per-level block height shrinks with that level's row count (block rows), and deswizzling uses it level by level
 void nvn_tex_level_tiles(const nvn_texdesc *d, unsigned level, unsigned *tileH, unsigned *tileD);

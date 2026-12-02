@@ -262,6 +262,22 @@ NVN_API(nvnTextureGetWidth) { ret_x(c, CTX(c)->d.width); }
 NVN_API(nvnTextureGetHeight) { ret_x(c, CTX(c)->d.height); }
 NVN_API(nvnTextureGetDepth) { ret_x(c, CTX(c)->d.depth); }
 NVN_API(nvnTextureGetStorageSize) { ret_x(c, CTX(c)->L.size); }
+// NVNtextureSparseTileLayout as the driver writes it (pmocer-latibro runtime/gfx/nvn/procs/nvn2.c, from sdk+0x59c2e0):
+// the levels made of whole 64 KiB tiles, then the tile's width, height and depth in texels (nvn_tex.c, the layout's own
+// tile shape). Asked of a texture without the SPARSE flag, it answers for the same texture made sparse.
+static void sparse_tile_layout(const nvn_texdesc *d, int32_t *out) {
+    nvn_texdesc s = *d;
+    s.flags = (s.flags | 0x20) & ~0x50;   // (SPARSE, not LINEAR / LINEAR_RENDER_TARGET)
+    uint32_t tw, th, td;
+    int n = nvn_tex_sparse_tiles(&s, &tw, &th, &td);
+    out[0] = n, out[1] = (int32_t)tw, out[2] = (int32_t)th, out[3] = (int32_t)td;
+    NVN_LOG("SparseTileLayout: %d levels of tiles %ux%ux%u (format %#x %ux%ux%u)", n, tw, th, td, d->format, d->width,
+            d->height, d->depth);
+}
+// void nvnTextureGetSparseTileLayout(const NVNtexture *t, NVNtextureSparseTileLayout *out)
+NVN_API(nvnTextureGetSparseTileLayout) { sparse_tile_layout(&CTX(c)->d, arg_p(c, 1)); }
+// void nvnTextureBuilderGetSparseTileLayout(const NVNtextureBuilder *b, NVNtextureSparseTileLayout *out)
+NVN_API(nvnTextureBuilderGetSparseTileLayout) { sparse_tile_layout(&TB(c)->d, arg_p(c, 1)); }
 // NVNboolean nvnTextureCompare(const NVNtexture *a, const NVNtexture *b)
 NVN_API(nvnTextureCompare) {
     const tex_t *x = arg_p(c, 0), *y = arg_p(c, 1);

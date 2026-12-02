@@ -35,7 +35,7 @@ static int be_read_image(void *self, const CgImage *img, const CgView *view, con
     return vk_img_read(V(self), img, view, r, dst, row, bytes);
 }
 static void be_pool_add(void *self, uint64_t addr, uint64_t size, uint32_t flags) { vk_mem_pool_add(V(self), addr, size, flags); }
-static void be_pool_remove(void *self, uint64_t addr) { vk_mem_pool_remove(V(self), addr); }
+static void be_pool_remove(void *self, uint64_t addr, uint64_t fence) { vk_mem_pool_remove(V(self), addr, fence); }
 static void be_pool_map(void *self, const VirtMap *m, uint64_t vaddr, uint64_t size) { vk_mem_virt_map(V(self), m, vaddr, size); }
 static void be_written(void *self, uint64_t addr, uint64_t size) { V(self)->host_written.push_back(CgRange{addr, size}); }
 static void be_memory_changing(void *self, uint64_t addr, uint64_t size) {

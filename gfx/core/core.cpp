@@ -429,7 +429,8 @@ int cg_core_pool_add_flags(CgCore *c, uint64_t addr, uint64_t size, uint32_t fla
 int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible) {
     return cg_core_pool_add_flags(c, addr, size, cpu_visible ? CG_POOL_CPU_VISIBLE : 0u);
 }
-void cg_core_pool_remove(CgCore *c, uint64_t addr) {
+void cg_core_pool_remove(CgCore *c, uint64_t addr) { cg_core_pool_remove_after(c, addr, UINT64_MAX); }
+void cg_core_pool_remove_after(CgCore *c, uint64_t addr, uint64_t fence) {
     std::vector<CgRange> rs;
     plat_mutex_lock(&c->virt.lock);
     if (const VirtMap::Pool *v = c->virt.pool_of(addr); v && v->addr == addr) {   // a virtual pool: its pages unmapped
@@ -448,7 +449,7 @@ void cg_core_pool_remove(CgCore *c, uint64_t addr) {
     }
     plat_mutex_unlock(&c->virt.lock);
     if (!rs.empty()) virt_changed(c, rs);
-    if (c->be) c->be->pool_remove(c->be->self, addr);
+    if (c->be) c->be->pool_remove(c->be->self, addr, fence);
 }
 void cg_core_written(CgCore *c, uint64_t addr, uint64_t size) {
     if (c->be) c->be->written(c->be->self, addr, size);

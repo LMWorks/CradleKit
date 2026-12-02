@@ -473,7 +473,7 @@ void vk_present(Vk *v, Img *src, const int crop[4]);
 
 // vk_mem.cpp
 void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags);
-void vk_mem_pool_remove(Vk *v, uint64_t addr);
+void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence);   // fence UINT64_MAX: all work submitted
 const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size);   // metadata lookup only (never allocates VkBuffer)
 const PoolBuf *vk_mem_buf(Vk *v, uint64_t addr, uint64_t size);    // buffer lookup (materializes VkBuffer on first use)
 // staging bytes for this batch, n bytes aligned 16: the mapped pointer and the offset in v->staging

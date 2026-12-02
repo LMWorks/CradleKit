@@ -527,16 +527,21 @@ void vk_mem_host_barrier(Vk *v, VkCommandBuffer cb) {
     vkCmdPipelineBarrier2(cb, &di);
 }
 
-void vk_mem_pool_remove(Vk *v, uint64_t addr) {
+void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
     for (size_t i = 0; i < v->pools.size(); i++)
         if (v->pools[i].addr == addr) {
             const uint64_t p_addr = v->pools[i].addr, p_size = v->pools[i].size;
             static const int diag = getenv("CG_DIAG_POOLS") != nullptr;
             if (diag) vk_log(v, "core: pool %#llx removed", (unsigned long long)p_addr);
-            // The work submitted so far, which may still use the pool, done (the front end waits for it before it
-            // takes its lock, so this rarely waits); the readbacks into the pool land before the game reuses its pages
-            vk_wait_all(v);
-            vk_mem_readback_drain(v, UINT64_MAX);
+            // The work that may still use the pool done: all submitted so far, or up to the front end's fence (none
+            // after it uses the pool); the readbacks of the work done land, the pool's among them, before the game
+            // reuses its pages. (Later batches touch neither the pool nor its images, which go below.)
+            if (fence == UINT64_MAX) {
+                vk_wait_all(v);
+                vk_mem_readback_drain(v, UINT64_MAX);
+            } else {
+                vk_wait(v, fence);   // (its readbacks drained with it)
+            }
             vk_pool_purge_range(v, p_addr, p_size);
             vk_img_purge_range(v, p_addr, p_size);
             if (v->pools[i].buf) {

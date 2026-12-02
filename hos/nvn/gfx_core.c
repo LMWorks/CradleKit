@@ -1209,7 +1209,7 @@ static void core_pool_fini(pool_t *p) {
     const uint64_t before = __atomic_load_n(&last_submit, __ATOMIC_ACQUIRE);
     if (before) cg_core_fence_wait(c, before, UINT64_MAX);
     submit_lock();
-    if (p->mem) cg_core_pool_remove(c, (uint64_t)(uintptr_t)p->mem);
+    if (p->mem) cg_core_pool_remove_after(c, (uint64_t)(uintptr_t)p->mem, before ? before : UINT64_MAX);
     plat_mutex_unlock(&submit_mu);
 }
 // MapVirtual: the virtual pool's pages reach the physical pools' pages (the core resolves the GPU addresses through

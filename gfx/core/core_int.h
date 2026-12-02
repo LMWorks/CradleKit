@@ -303,7 +303,7 @@ struct Backend {
     int (*read_image)(void *self, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
                       uint64_t row_bytes, uint64_t img_bytes);
     void (*pool_add)(void *self, uint64_t addr, uint64_t size, uint32_t flags);
-    void (*pool_remove)(void *self, uint64_t addr);
+    void (*pool_remove)(void *self, uint64_t addr, uint64_t fence);   // fence UINT64_MAX: all work submitted
     void (*written)(void *self, uint64_t addr, uint64_t size);
     void (*memory_changing)(void *self, uint64_t addr, uint64_t size);   // NULL: nothing kept over guest pages
     void (*write_back)(void *self, uint64_t addr, uint64_t size);

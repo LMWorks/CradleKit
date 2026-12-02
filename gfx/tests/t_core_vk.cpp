@@ -2695,6 +2695,7 @@ void spare_pools() {
     plat_setenv("CG_VK_POOL_SPARES", "");
 }
 
+
 // ---- the readbacks' order against the CPU (gfx/core/README.md, "Memory"): newer CPU writes win
 
 uint64_t submit_nowait(CgCore *c) {
@@ -2702,6 +2703,32 @@ uint64_t submit_nowait(CgCore *c) {
     const void *recs[1] = {r.buf};
     size_t n[1] = {r.w.used};
     return cg_core_submit(c, recs, n, 1);
+}
+
+// A pool removed up to a fence (cg_core_pool_remove_after): the GPU's writes of the batches up to it reach the guest
+// pages before the call returns, in both memory modes
+void pool_remove_after_test(CgMemMode mode) {
+    CgCore *c = make_mem(mode, 0, written);
+    T_CHECK(c != nullptr);
+    if (!c) return;
+    CgCoreMemInfo mi;
+    memset(&mi, 0, sizeof mi), cg_core_mem_info(c, &mi);
+    if (mi.mode != mode) {
+        cg_core_destroy(c);
+        return;
+    }
+    memset(mem, 0, 64 << 10);
+    dirty = 1;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    r.start();
+    update(4096, 64, 0x6b);
+    uint64_t f = submit_nowait(c);
+    cg_core_pool_remove_after(c, A(0), f);
+    int ok = 1;
+    for (int i = 0; i < 64; i++) ok &= mem[4096 + i] == 0x6b;
+    T_CHECK(ok);
+    cg_core_destroy(c);
+    printf("t_core_vk: pool_remove_after (%s): the batch's writes landed before it returned\n", mode == CG_MEM_IMPORT ? "import" : "mirror");
 }
 
 // MIRROR: the GPU's update of bytes the CPU stores into after the submit, before the fence: the CPU's bytes stay, the
@@ -3218,6 +3245,8 @@ int main(void) {
     spare_pools();
     readback_order(CG_MEM_MIRROR);
     readback_order(CG_MEM_IMPORT);
+    pool_remove_after_test(CG_MEM_MIRROR);
+    pool_remove_after_test(CG_MEM_IMPORT);
     pool_fail_test();
     storage_writes_test();
     virtual_pool_test(CG_MEM_MIRROR);

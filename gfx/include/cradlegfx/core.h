@@ -379,6 +379,10 @@ enum {
 int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible);
 int cg_core_pool_add_flags(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags);
 void cg_core_pool_remove(CgCore *c, uint64_t addr);
+// The same, for a front end that knows no work submitted after fence (a cg_core_submit value) uses the pool, as NVN
+// requires of a finalized pool: only the work up to fence is waited for, so the removal does not wait for batches
+// submitted while the pool's owner waited for that fence.
+void cg_core_pool_remove_after(CgCore *c, uint64_t addr, uint64_t fence);
 void cg_core_written(CgCore *c, uint64_t addr, uint64_t size);   // the host wrote these bytes of a pool
 // The host is about to commit or decommit the guest pages of [addr, addr + size): what the core still holds over them
 // for a removed pool (a spare's map or import) goes first. Any thread, any lock but the core's.

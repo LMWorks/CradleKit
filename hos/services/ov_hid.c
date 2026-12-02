@@ -159,11 +159,13 @@ static void ov_supported_ids(Cpu *c) {
     supported_ids = m;
     plat_mutex_unlock(&lock);
 }
-// NpadStyleSet GetNpadStyleSet(const NpadIdType &id)
+// NpadStyleSet GetNpadStyleSet(const NpadIdType &id): the connected controller's style, as the hardware reports it.
+// It is not masked with the supported style set: a game whose set lacks the style still reads the controller it has,
+// as before multiple players (a mask would read the only controller as none).
 static void ov_style_set(Cpu *c) {
     uint32_t style = 0;
     int p = id_player(*need_id(c, 0, "GetNpadStyleSet"), &style);
-    ret_x(c, p >= 0 ? (supported_styles & style) : 0);
+    ret_x(c, p >= 0 ? style : 0);
 }
 
 // GetNpadState(<State> *out, const NpadIdType &id) and GetNpadStates(<State> *out, int count, const NpadIdType &id):
@@ -176,7 +178,7 @@ static void npad_state(Cpu *c, uint32_t want, int many) {
     NpadState s = {0};
     uint32_t style = 0;
     int p = want ? id_player(*id, &style) : -1;
-    if (p >= 0 && want == style && (supported_styles & want)) poll(p, style == STYLE_HANDHELD, &s);
+    if (p >= 0 && want == style) poll(p, style == STYLE_HANDHELD, &s);   // the style GetNpadStyleSet reports
     else s.sampling = sampling;
     *out = s;
     if (many) ret_x(c, 1);

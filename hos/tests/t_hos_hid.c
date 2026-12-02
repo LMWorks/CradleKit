@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// services/ov_hid.c (nn::hid on io/input) against a stand-in input system: the test sets which players are connected
+// and what they press, and calls the overrides as the guest would (arguments in x0..x2, host pointers as guest
+// addresses). The kernel's system events, the settings and the logs are stand-ins too.
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "ov_hid.c"
+#include "t.h"
+
+// ---- stand-ins for the HOS library and io/input
+static int handheld;                      // OPERATION_MODE=handheld
+static const char *players_cfg;           // INPUT_PLAYERS
+static uint32_t mask = 1;                 // cio_input_player_mask
+static uint64_t pressed[CIO_MAX_PLAYERS]; // cio_input_poll's buttons per player
+static int started_max;                   // cio_input_start's max_players
+static int signals;                       // kern_signal_system_event calls
+static uint64_t last_signal;
+
+int ov_handheld(void) { return handheld; }
+const char *cfg_get(const char *name) { return !strcmp(name, "INPUT_PLAYERS") ? players_cfg : NULL; }
+void rt_log(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    putchar('\n');
+}
+void rt_fatal(const char *fmt, ...) {
+    (void)fmt;
+    abort();
+}
+void rt_fatal_guest(Cpu *c, const char *fmt, ...) {
+    (void)c, (void)fmt;
+    abort();
+}
+void kern_bind_system_event(Cpu *c, uint64_t ev, int autoclear) { (void)c, (void)ev, (void)autoclear; }
+void kern_signal_system_event(uint64_t ev) { signals++, last_signal = ev; }
+uint64_t frame_step_ticks(void) { return 0; }
+int64_t frame_step_world_us(void) { return -1; }
+
+void cio_set_hooks(const CioHooks *h) { (void)h; }
+int cio_input_start(const CioInputConfig *cfg) { started_max = cfg->max_players; return 1; }
+void cio_input_options_default(CioInputOptions *o) { memset(o, 0, sizeof *o); }
+void cio_input_set_options(const CioInputOptions *o) { (void)o; }
+uint32_t cio_input_player_mask(void) { return mask; }
+void cio_input_poll(int player, int flags, CioPoll *out) {
+    (void)flags;
+    memset(out, 0, sizeof *out);
+    out->connected = (int)(mask >> player & 1);
+    if (out->connected) out->buttons = pressed[player];
+}
+CioMotion *cio_input_motion(int player) { (void)player; return NULL; }
+int cio_motion_read(CioMotion *m, CioSixAxis *out, int max, uint64_t now_ns) { (void)m, (void)out, (void)max, (void)now_ns; return 0; }
+void cio_input_motion_start(void) {}
+int cio_input_rumble(int player, uint16_t low, uint16_t high, uint32_t ms) { (void)player, (void)low, (void)high, (void)ms; return 1; }
+uint16_t cio_rumble_motor(float a, float curve, float strength) { (void)curve, (void)strength; return (uint16_t)(a * 65535); }
+
+// ---- calling the overrides
+static uint64_t call(void (*fn)(Cpu *), uint64_t a0, uint64_t a1, uint64_t a2) {
+    static Cpu c;
+    memset(&c, 0, sizeof c);
+    c.x[0] = a0, c.x[1] = a1, c.x[2] = a2;
+    fn(&c);
+    return c.x[0];
+}
+static uint64_t ptr(const void *p) { return (uint64_t)(uintptr_t)p; }
+static uint64_t style_of(uint32_t id) { return call(ov_style_set, ptr(&id), 0, 0); }
+// GetNpadStates(<State> *, 1, id) of the full-key or handheld overload: the buttons, or ~0 without a state
+static uint64_t buttons_of(uint32_t id, int hh) {
+    NpadState s;
+    memset(&s, 0xff, sizeof s);
+    call(hh ? ov_states_handheld : ov_states_full_key, ptr(&s), 1, ptr(&id));
+    return s.attributes & ATTR_CONNECTED ? s.buttons : ~0ull;
+}
+
+int main(void) {
+    // docked, one controller: full-key on No.1
+    T_EQ_U64(style_of(0), STYLE_FULL_KEY);
+    T_EQ_U64(style_of(1), 0);
+    pressed[0] = 1;
+    T_EQ_U64(buttons_of(0, 0), 1);
+
+    // a supported style set without full-key: the controller still reports its style and its state (as before
+    // multiple players)
+    call(ov_set_styles, STYLE_HANDHELD, 0, 0);
+    T_EQ_U64(style_of(0), STYLE_FULL_KEY);
+    T_EQ_U64(buttons_of(0, 0), 1);
+    call(ov_set_styles, STYLE_FULL_KEY | STYLE_HANDHELD, 0, 0);
+
+    return T_DONE();
+}

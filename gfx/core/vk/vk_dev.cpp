@@ -645,7 +645,7 @@ int vk_dev_init(Vk *v, const char **why) {
 
 void vk_dev_destroy(Vk *v) {
     if (v->dev) {
-        vkDeviceWaitIdle(v->dev);
+        vkDeviceWaitIdle(v->dev);   // (no other thread by now: the build threads are gone; qlock may never have been made)
         if (v->swapchain) vkDestroySwapchainKHR(v->dev, v->swapchain, nullptr);
         for (auto &s : v->sc_acquire) if (s) vkDestroySemaphore(v->dev, s, nullptr);
         for (auto &s : v->sc_release) if (s) vkDestroySemaphore(v->dev, s, nullptr);
@@ -866,6 +866,14 @@ void vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb) {
     vkDestroyCommandPool(v->dev, pool, nullptr);
 }
 
+// vkDeviceWaitIdle is a wait on every queue: Vulkan wants each externally synchronized, and the pipeline build thread
+// (its c1 uploads) and io/media (cg_core_queue_lock) submit to ours from other threads
+void vk_idle(Vk *v) {
+    plat_mutex_lock(&v->qlock);
+    vkDeviceWaitIdle(v->dev);
+    plat_mutex_unlock(&v->qlock);
+}
+
 void vk_wait(Vk *v, uint64_t value) {
     if (!value) return;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->timeline, &value};
@@ -900,9 +908,7 @@ static void image_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, V
 void vk_present_acquire(Vk *v) {
     if (!v->window || v->sc_acquired) return;
     if (cio_window_take_dirty() || !v->swapchain) {
-        plat_mutex_lock(&v->qlock);   // (a wait for the whole device is a use of the queue)
-        vkDeviceWaitIdle(v->dev);
-        plat_mutex_unlock(&v->qlock);
+        vk_idle(v);
         if (!create_swapchain(v)) return;
     }
     vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, UINT64_MAX);

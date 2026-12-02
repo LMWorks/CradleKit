@@ -371,6 +371,7 @@ VkBuffer vk_buffer(Vk *v, uint64_t size, VkBufferUsageFlags usage, VkMemoryPrope
 VkCommandBuffer vk_once_begin(Vk *v, VkCommandPool *pool);
 void vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb);
 void vk_wait(Vk *v, uint64_t value);
+void vk_idle(Vk *v);   // vkDeviceWaitIdle under qlock (external sync of every queue), then the readbacks land
 void vk_barrier_all(VkCommandBuffer cb);   // every earlier command before every later one, memory included
 void vk_present_acquire(Vk *v);   // the present's waits (fence, swapchain image), outside the submit lock
 void vk_present(Vk *v, Img *src, const int crop[4]);

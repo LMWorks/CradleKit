@@ -382,7 +382,7 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr) {
             const uint64_t p_addr = v->pools[i].addr, p_size = v->pools[i].size;
             static const int diag = getenv("CG_DIAG_POOLS") != nullptr;
             if (diag) vk_log(v, "core: pool %#llx removed", (unsigned long long)p_addr);
-            vkDeviceWaitIdle(v->dev);   // rare: a pool goes when the game is done with it
+            vk_idle(v);   // rare: a pool goes when the game is done with it
             vk_mem_readback_drain(v, UINT64_MAX);
             vk_pool_purge_range(v, p_addr, p_size);
             vk_img_purge_range(v, p_addr, p_size);

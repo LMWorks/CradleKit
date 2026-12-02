@@ -225,7 +225,7 @@ static int ensure_buf(Vk *v, VkBuffer *b, Alloc *a, uint64_t *size, uint64_t nee
         if (v->cur_frame >= 0 && v->cur_frame < Vk::NFRAMES) {
             v->frames[v->cur_frame].retired.push_back({old_b, old_a});
         } else {
-            vkDeviceWaitIdle(v->dev);
+            vk_idle(v);
             vkDestroyBuffer(v->dev, old_b, nullptr), vk_free(v, &old_a);
         }
     }

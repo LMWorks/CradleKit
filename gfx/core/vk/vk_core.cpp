@@ -45,7 +45,7 @@ static int be_cpu_visible(void *self, uint64_t addr, uint64_t size) {
 static void be_destroy(void *self) {
     Vk *v = V(self);
     if (v->dev) {
-        vkDeviceWaitIdle(v->dev);
+        vk_idle(v);   // (the pipeline build thread may still submit)
         v->readbacks.clear();
         __atomic_store_n(&v->has_readbacks, 0, __ATOMIC_RELEASE);
         if (!v->sobin_dir.empty())

@@ -106,20 +106,38 @@ static const uint32_t *need_id(Cpu *c, int i, const char *fn) {
     return id;
 }
 
-// The player (0..CIO_MAX_PLAYERS-1) connected on npad id, or -1 if none.
+static void styles_changed(void);
+
+// A button (not a stick) held by player p now: a disconnected controller connects again on a press, as a real one does.
+static int pressing(int p) {
+    CioPoll poll;
+    cio_input_poll(p, 0, &poll);
+    return (poll.buttons & 0xffffu) != 0;   // HidNpadButton A .. Down; bits 16.. are stick directions
+}
+
+// The player (0..CIO_MAX_PLAYERS-1) connected on npad id, or -1 if none. A controller the game disconnected
+// (DisconnectNpad) stays disconnected until its player presses a button.
 static int id_player(uint32_t id, uint32_t *style) {
     start();
     uint32_t mask = cio_input_player_mask();
     plat_mutex_lock(&lock);
     int bit = id_bit(id), hh = on_handheld();
     int slot = hh ? (id == ID_HANDHELD ? 0 : -1) : (id < CIO_MAX_PLAYERS ? (int)id : -1);
-    int p = -1;
-    if (slot >= 0 && bit >= 0 && (supported_ids >> bit & 1) && !(disconnected >> bit & 1)) {
+    int p = -1, off = 0;
+    if (slot >= 0 && bit >= 0 && (supported_ids >> bit & 1)) {
         int cand = assigned[slot];
-        if (cand >= 0 && cand < CIO_MAX_PLAYERS && (mask >> cand & 1)) p = cand;
+        if (cand >= 0 && cand < CIO_MAX_PLAYERS && (mask >> cand & 1)) p = cand, off = disconnected >> bit & 1;
+    }
+    plat_mutex_unlock(&lock);
+    if (off) {
+        if (!pressing(p)) return -1;
+        plat_mutex_lock(&lock);
+        disconnected &= ~(1u << bit);
+        plat_mutex_unlock(&lock);
+        rt_log("hid: controller %#x connected again by a button press", id);
+        styles_changed();
     }
     if (p >= 0 && style) *style = hh ? STYLE_HANDHELD : STYLE_FULL_KEY;
-    plat_mutex_unlock(&lock);
     return p;
 }
 
@@ -228,10 +246,12 @@ static void styles_changed(void) {
         if (ev[i]) kern_signal_system_event(ev[i]);
 }
 
-// void DisconnectNpad(const NpadIdType &)
+// void DisconnectNpad(const NpadIdType &): No.1..No.8 until the player presses a button (id_player) or the controller
+// applet runs; the handheld controller cannot be disconnected (its Joy-Con are on the rails), so that id is ignored.
 static void ov_disconnect(Cpu *c) {
-    int bit = id_bit(*need_id(c, 0, "DisconnectNpad"));
-    if (bit < 0) return;
+    uint32_t id = *need_id(c, 0, "DisconnectNpad");
+    int bit = id_bit(id);
+    if (bit < 0 || id == ID_HANDHELD) return;
     plat_mutex_lock(&lock);
     int changed = !(disconnected >> bit & 1);
     disconnected |= 1u << bit;

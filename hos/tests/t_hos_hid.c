@@ -104,5 +104,31 @@ int main(void) {
     call(ov_controller_support, ptr(res), ptr(arg), 0);   // nothing changes
     T_EQ_U64(signals, 3);
 
+    // DisconnectNpad on No.1: no state until the player presses a button (a stick does not count), then connected
+    // again with an update event
+    call(ov_disconnect, ptr(&id0), 0, 0);
+    T_EQ_U64(signals, 4);
+    pressed[0] = 0;
+    T_EQ_U64(style_of(0), 0);
+    T_EQ_U64(buttons_of(0, 0), ~0ull);
+    pressed[0] = 1ull << CIO_B_SL_UP;
+    T_EQ_U64(style_of(0), 0);
+    pressed[0] = 1ull << CIO_B_B;
+    T_EQ_U64(style_of(0), STYLE_FULL_KEY);
+    T_EQ_U64(signals, 5);
+    T_EQ_U64(buttons_of(0, 0), 1ull << CIO_B_B);
+
+    // handheld: the handheld controller cannot be disconnected
+    handheld = 1;
+    uint32_t idh = ID_HANDHELD;
+    T_EQ_U64(style_of(ID_HANDHELD), STYLE_HANDHELD);
+    call(ov_disconnect, ptr(&idh), 0, 0);
+    T_EQ_U64(signals, 5);
+    pressed[0] = 0;
+    T_EQ_U64(style_of(ID_HANDHELD), STYLE_HANDHELD);
+    T_EQ_U64(buttons_of(ID_HANDHELD, 1), 0);
+    T_EQ_U64(style_of(0), 0);   // No.1 is not connected in handheld mode
+    handheld = 0;
+
     return T_DONE();
 }

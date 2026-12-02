@@ -46,16 +46,27 @@ void deswizzle(const CgImage *img, const LevelLayout &L, const uint8_t *src, uin
 void swizzle(const CgImage *img, const LevelLayout &L, uint8_t *dst, uint32_t z0, uint32_t nz, const uint8_t *src,
              uint64_t row_pitch, uint64_t slice_pitch);
 
-// ---- byte ranges (ranges.cpp): a set of [lo, hi) intervals, sorted and merged, of fixed capacity. When it is full
-// the two closest neighbours merge (over the gap between them: never "everything"); merges counts that.
+// ---- byte ranges (blocklinear.cpp): a set of [lo, hi) intervals, sorted and merged, of fixed capacity. When it is
+// full the two closest neighbours merge (over the gap between them: never "everything"; the first such pair when gaps
+// tie); merges counts that. An add finds its place by binary search; the gaps are kept in a heap once the set first
+// fills, so a full set does not scan for the closest pair.
 struct RangeSet {
     static const int CAP = 1024;
     uint64_t lo[CAP], hi[CAP];
     int n = 0;
     uint64_t merges = 0;
-    void clear() { n = 0; }
+    void clear() { n = 0, last = 0, gaps_live = 0, gaps.clear(); }
     void add(uint64_t a, uint64_t b);
     int overlaps(uint64_t a, uint64_t b) const;
+    struct Gap { uint64_t size, left; };   // the gap after the interval that starts at left
+
+  private:
+    std::vector<Gap> gaps;                 // a min-heap by (size, left); stale entries are dropped when met
+    int gaps_live = 0;                     // gaps holds every current gap (and maybe stale ones)
+    int last = 0;                          // the interval the last add met or made
+    int first_end(uint64_t a) const;       // the first interval that ends at or after a (n: none)
+    void gap_push(int k);                  // the gap after interval k changed or appeared
+    int closest();                         // the first interval of the closest pair
 };
 
 // ---- the descriptor pools' table (blocklinear.cpp): NVN's texture and sampler pools by id, which the back end

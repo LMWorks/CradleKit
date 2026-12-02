@@ -5,6 +5,8 @@
 // rows as the driver's does (the same rule as hos/nvn/nvn_tex.c, written from the layout, not copied).
 #include "core_int.h"
 
+#include <algorithm>
+
 namespace cg {
 
 static uint32_t mip(uint32_t s, uint32_t l) {
@@ -182,12 +184,61 @@ namespace cg {
 
 // ---- byte ranges
 
+int RangeSet::first_end(uint64_t a) const {
+    int l = 0, r = n;
+    while (l < r) {
+        int m = (l + r) / 2;
+        if (hi[m] < a) l = m + 1;
+        else r = m;
+    }
+    return l;
+}
+
+static inline bool gap_after(const RangeSet::Gap &x, const RangeSet::Gap &y) {   // the heap's order: smallest first
+    return x.size > y.size || (x.size == y.size && x.left > y.left);
+}
+
+void RangeSet::gap_push(int k) {
+    if (!gaps_live || k < 0 || k + 1 >= n) return;
+    if (gaps.size() >= (size_t)CAP * 4) {   // mostly stale: built again from the set when next needed
+        gaps_live = 0, gaps.clear();
+        return;
+    }
+    gaps.push_back(Gap{lo[k + 1] - hi[k], lo[k]});
+    std::push_heap(gaps.begin(), gaps.end(), gap_after);
+}
+
+int RangeSet::closest() {
+    if (!gaps_live) {
+        gaps.clear();
+        gaps.reserve((size_t)CAP * 4);
+        for (int k = 0; k + 1 < n; k++) gaps.push_back(Gap{lo[k + 1] - hi[k], lo[k]});
+        std::make_heap(gaps.begin(), gaps.end(), gap_after);
+        gaps_live = 1;
+    }
+    for (;;) {   // (every current gap is in the heap: it is never empty while n >= 2)
+        const Gap g = gaps.front();
+        int l = 0, r = n;   // the interval that starts at g.left
+        while (l < r) {
+            int m = (l + r) / 2;
+            if (lo[m] < g.left) l = m + 1;
+            else r = m;
+        }
+        if (l + 1 < n && lo[l] == g.left && lo[l + 1] - hi[l] == g.size) return l;
+        std::pop_heap(gaps.begin(), gaps.end(), gap_after);
+        gaps.pop_back();
+    }
+}
+
 void RangeSet::add(uint64_t a, uint64_t b) {
     if (a >= b) return;
-    // the first interval that ends at or after a
-    int i = 0;
-    while (i < n && hi[i] < a) i++;
+    if (last < n && lo[last] <= a && b <= hi[last]) return;   // the interval the last add met covers it
+    int i = first_end(a);
     if (i < n && lo[i] <= b) {   // overlaps or touches: merge with every one it reaches
+        if (lo[i] <= a && b <= hi[i]) {   // covered
+            last = i;
+            return;
+        }
         uint64_t nl = lo[i] < a ? lo[i] : a, nh = hi[i] > b ? hi[i] : b;
         int j = i + 1;
         while (j < n && lo[j] <= nh) {
@@ -201,26 +252,48 @@ void RangeSet::add(uint64_t a, uint64_t b) {
             memmove(&hi[i + 1], &hi[j], (size_t)(n - j) * 8);
             n -= gone;
         }
+        last = i;
+        gap_push(i - 1), gap_push(i);
         return;
     }
     if (n == CAP) {   // full: the two closest neighbours become one
-        int best = 0;
-        uint64_t gap = UINT64_MAX;
-        for (int k = 0; k + 1 < n; k++)
-            if (lo[k + 1] - hi[k] < gap) gap = lo[k + 1] - hi[k], best = k;
-        hi[best] = hi[best + 1];
-        memmove(&lo[best + 1], &lo[best + 2], (size_t)(n - best - 2) * 8);
-        memmove(&hi[best + 1], &hi[best + 2], (size_t)(n - best - 2) * 8);
-        n--;
+        // (as the pair's merge and then the add again would leave it, moving only the intervals between the two places:
+        // [a, b) touches no interval, so it is either inside the joined gap, covered, or a new interval at its place)
+        int best = closest();
         merges++;
-        if (best < i) i--;
-        add(a, b);
+        if (best == i - 1) {   // inside the joined gap
+            hi[best] = hi[best + 1];
+            memmove(&lo[best + 1], &lo[best + 2], (size_t)(n - best - 2) * 8);
+            memmove(&hi[best + 1], &hi[best + 2], (size_t)(n - best - 2) * 8);
+            n--;
+            last = best;
+            gap_push(best);
+            return;
+        }
+        if (best < i) {   // the pair below: the ones between move down, the new one at i - 1
+            hi[best] = hi[best + 1];
+            memmove(&lo[best + 1], &lo[best + 2], (size_t)(i - best - 2) * 8);
+            memmove(&hi[best + 1], &hi[best + 2], (size_t)(i - best - 2) * 8);
+            lo[i - 1] = a, hi[i - 1] = b;
+            last = i - 1;
+            gap_push(best), gap_push(i - 2), gap_push(i - 1);
+            return;
+        }
+        uint64_t h = hi[best + 1];   // the pair above: the ones from i move up, the pair ends at best + 1
+        memmove(&lo[i + 1], &lo[i], (size_t)(best - i + 1) * 8);
+        memmove(&hi[i + 1], &hi[i], (size_t)(best - i + 1) * 8);
+        hi[best + 1] = h;
+        lo[i] = a, hi[i] = b;
+        last = i;
+        gap_push(i - 1), gap_push(i), gap_push(best + 1);
         return;
     }
     memmove(&lo[i + 1], &lo[i], (size_t)(n - i) * 8);
     memmove(&hi[i + 1], &hi[i], (size_t)(n - i) * 8);
     lo[i] = a, hi[i] = b;
     n++;
+    last = i;
+    gap_push(i - 1), gap_push(i);
 }
 
 int RangeSet::overlaps(uint64_t a, uint64_t b) const {

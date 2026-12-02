@@ -24,7 +24,7 @@ static void c0_table(uint8_t *at, const p_bind_buf b[16]) {
 // The driver constant bank c0 as GLSLC-compiled shaders read it. Storage-buffer tables {u64 address, u32 size} every
 // 16 bytes at 0x110 (vertex), 0x510 (fragment), 0x310 (compute): Ryujinx's GlobalToStorage fallback loads each
 // candidate base from here and compares the global pointer against it. Compute: dispatch size at 0x200, the uniform
-// buffer table at 0x210 + 16 r. Graphics: the largest point size (Maxwell's limit, GLSLC clamps gl_PointSize to it) at
+// buffer table at 0x210 + 16 r (NVN 2: the dispatch size at 0x4, then the program's own layout, nvn2_c0.h). Graphics: the largest point size (Maxwell's limit, GLSLC clamps gl_PointSize to it) at
 // 0x610, the base instance at 0x644. Other stages: zeros. Unbound slots read zero, since the replay keeps them zero.
 // Layout: nxnative dm/gfx/nvn/nvn_mtl.m (MIT).
 int gfx_c0_fill(uint8_t bank[GFX_C0_BYTES], int stage, const p_bind_buf ssbo[16], const p_bind_buf ubo[16],
@@ -32,6 +32,7 @@ int gfx_c0_fill(uint8_t bank[GFX_C0_BYTES], int stage, const p_bind_buf ssbo[16]
     if (stage == NVN_STAGE_CS && layout) {
         Nvn2C0Input in = nvn2 ? *nvn2 : (Nvn2C0Input){0};
         in.ubo = ubo, in.ssbo = ssbo;
+        memcpy(in.dispatch, dispatch, sizeof in.dispatch);
         return nvn2_c0_pack(bank, GFX_C0_BYTES, layout, &in);
     }
     memset(bank, 0, GFX_C0_BYTES);

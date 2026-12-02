@@ -631,8 +631,10 @@ There is no per-slot binding of textures, no generation switch in the core and n
   `CG_PROGRAM_COMPUTE`, which hos/nvn sends for BindProgram's compute bit) leaves the draws' program bound, and the
   other way round. The back end builds such a program as a compute pipeline; a dispatch, outside any pass (the
   builder ends the pass before it), binds it, pushes its descriptors, dispatches (indirectly from a pool's bytes too)
-  between two full barriers. A dispatch whose stage reads a c0 nobody gave (NVN 1's, which hos/nvn does not lay out)
-  is skipped and counted, as before.
+  between two full barriers. An indirect dispatch with `CgRecDispatch.ind_c0` copies its 12 bytes of workgroup counts
+  from the arguments into the stage's inline bank 0 at that offset on the GPU first (NVN 2 compute reads them at c0 +
+  4; hos/nvn writes a direct dispatch's into the bank itself). A dispatch whose stage reads a c0 nobody gave (NVN 1's,
+  which hos/nvn does not lay out) is skipped and counted, as before.
 - **Checks** (2026-12-01): `t_core_vk` on KosmicKrisp (296 checks), lavapipe (332) and MoltenVK (292), every
   program's layout carrying the pools' set. Raging Loop's route, every texture through the pools: the 17 pictures
   against nxnative's within 0.01-4.76 of 255 on the M4 (KosmicKrisp, pipelines) and 0.01-4.70 on the RTX 4060 (shader

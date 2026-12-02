@@ -460,6 +460,92 @@ struct Sph {   // program headers (Eden's program_header.h)
     void vtg_pos_out() { b[0x35] |= 0xf0; }
 };
 
+// An NVN 2 compute stage (no program header): its c0 layout counts (+0xb2 storage entries, +0xba the layout's end)
+Stage make_compute(std::vector<Insn> insns, uint8_t ssbos) {
+    Stage s;
+    s.ctl.assign(CG_SHADER_CONTROL_SIZE, 0);
+    insns.push_back({0x94d | G7, 7ull << 23});                                // EXIT
+    insns.push_back({0x947 | G7 | 0xfffffffffff0ull << 32, 0x0383ffffull});   // BRA self
+    for (const Insn &i : insns) {
+        uint8_t b[16];
+        memcpy(b, &i.lo, 8), memcpy(b + 8, &i.hi, 8);
+        s.code.insert(s.code.end(), b, b + 16);
+    }
+    auto put32 = [&](uint32_t at, uint32_t v) { memcpy(s.ctl.data() + at, &v, 4); };
+    put32(0, 0x98761234), put32(4, 0xc9);
+    put32(0x38, (uint32_t)s.code.size()), put32(0x40, (uint32_t)s.code.size()), put32(0x44, (uint32_t)s.code.size());
+    const uint16_t st = CG_SHADER_COMPUTE, end = (uint16_t)(0x10 + 16 * ssbos);
+    memcpy(s.ctl.data() + 0x56, &st, 2);
+    put32(0x58, 1), put32(0x5c, 1), put32(0x60, 1);   // workgroup 1 x 1 x 1
+    s.ctl[0xb2] = ssbos;
+    memcpy(s.ctl.data() + 0xba, &end, 2);
+    return s;
+}
+Insn ldc(uint64_t rd, uint64_t bank, uint64_t off, int wide) {
+    return {0xb82 | G7 | rd << 16 | RZ << 24 | off << 38 | bank << 54, (wide ? 5ull : 4ull) << 9};
+}
+Insn stg(uint64_t ra, uint64_t rs, uint64_t off) { return {0x386 | G7 | ra << 24 | rs << 32 | off << 40, 1ull << 8 | 4ull << 9}; }
+
+// NVN 2 compute reads its workgroup counts at c0 + 4 (nxnative shaders.md "NVN2 compute reads its workgroup counts at
+// c0 + 4"): a stage stores c0 + 4, + 8 and + 12 through its storage entry (c0 + 0x10). A direct dispatch's come with the
+// inline bank; an indirect dispatch's are copied there by the GPU from its arguments (CgRecDispatch.ind_c0), which a
+// copy earlier in the same batch wrote
+void nvn2_dispatch_counts_test() {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1;
+    CgCoreHost hst = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    Stage cs = make_compute({ldc(0, 0, 0x4, 0), ldc(1, 0, 0x8, 0), ldc(2, 0, 0xc, 0), ldc(4, 0, 0x10, 1), stg(4, 0, 0),
+                             stg(4, 1, 4), stg(4, 2, 8)},
+                            1);
+    CgStageCode sc = {CG_STAGE_CS, cs.ctl.data(), cs.code.data(), (uint32_t)cs.code.size(), (uint32_t)cs.ctl.size()};
+    const uint32_t prog = cg_core_program(c, &sc, 1);
+    const uint64_t OUT = 3 << 20, IND_SRC = OUT + 4096, IND = OUT + 8192;
+    const uint32_t ind[3] = {2, 3, 4};
+    memcpy(mem + IND_SRC, ind, sizeof ind);
+    dirty = 1;
+    for (int indirect = 0; indirect < 2; indirect++) {
+        memset(mem + OUT, 0xee, 16), memset(mem + OUT + 0x800, 0xee, 16);
+        dirty = 1;
+        cg_core_written(c, A(OUT), 0x810);
+        r.start();
+        CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = prog, pr->stages = CG_PROGRAM_COMPUTE;
+        if (indirect) {   // (the arguments written by the GPU in the same batch)
+            CgRecCopyBuf *cp = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+            cp->src = A(IND_SRC), cp->dst = A(IND), cp->size = sizeof ind;
+        }
+        CgRecConst *k = r.put<CgRecConst>(CG_REC_CONST, 0x20);
+        k->stage = CG_STAGE_CS, k->bank = 0, k->size = 0x20;
+        uint8_t *b = (uint8_t *)(k + 1);
+        memset(b, 0, 0x20);
+        const uint32_t direct[3] = {5, 6, 7};
+        if (!indirect) memcpy(b + 4, direct, 12);
+        const uint64_t out = A(OUT);
+        const uint32_t out_size = 16;
+        memcpy(b + 0x10, &out, 8), memcpy(b + 0x18, &out_size, 4);
+        CgRecDispatch *d = r.put<CgRecDispatch>(CG_REC_DISPATCH);
+        if (indirect) d->ind = A(IND), d->ind_c0 = 4;
+        else d->x = d->y = d->z = 1;
+        CgRecCopyBuf *back = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);   // (a copy's bytes come back in every memory mode)
+        back->src = A(OUT), back->dst = A(OUT + 0x800), back->size = 16;
+        submit(c);
+        uint32_t got[3];
+        memcpy(got, mem + OUT + 0x800, sizeof got);
+        printf("t_core_vk: nvn2_dispatch_counts (%s): %u %u %u\n", indirect ? "indirect" : "direct", got[0], got[1], got[2]);
+        T_EQ_U64(got[0], indirect ? 2 : 5);
+        T_EQ_U64(got[1], indirect ? 3 : 6);
+        T_EQ_U64(got[2], indirect ? 4 : 7);
+    }
+    cg_core_destroy(c);
+}
+
 // Two programs with the same vertex stage (position from attribute 0) and pixel stage (colour: generic 0, flat), each
 // with a geometry stage: a point into a quad over the left half (1, 0.5, 0.25, 1); a triangle passed through (0, 1, 0, 1)
 // drawn as an indexed triangle strip of two triangles over the right half (base vertex 1). out: the 64x64 picture; the
@@ -2576,6 +2662,7 @@ int main(void) {
     geometry_limits_test(0);
     geometry_limits_test(1);
     nvn2_c1_test();
+    nvn2_dispatch_counts_test();
     guest_pages_2level_test();
     pool_remove_purges_images_test();
     split_batch_test();

@@ -180,7 +180,10 @@ typedef struct CgRecPool { uint64_t addr; uint32_t count, pad_; } CgRecPool;   /
 typedef struct CgRecDraw { int32_t prim, first, count, base_instance, instances, pad_; } CgRecDraw;
 typedef struct CgRecDrawIdx { int32_t prim, index_type, count, base_vertex, base_instance, instances; uint64_t ibuf; } CgRecDrawIdx;
 typedef struct CgRecDrawIdxInd { int32_t prim, index_type; uint64_t ibuf, ind; } CgRecDrawIdxInd;
-typedef struct CgRecDispatch { int32_t x, y, z, pad_; uint64_t ind; } CgRecDispatch;   // ind != 0: indirect
+// ind != 0: indirect, its workgroup counts (12 bytes) at that address. ind_c0 (indirect only): the byte offset in the
+// compute stage's bank 0 given inline (CG_REC_CONST) where the GPU copies those counts before the work, as the NVN 2
+// driver writes them at c0 + 4 for the shader (0: none; the inline bytes there stay as given)
+typedef struct CgRecDispatch { int32_t x, y, z, ind_c0; uint64_t ind; } CgRecDispatch;
 typedef struct CgRecBarrier { int32_t bits, pad_; } CgRecBarrier;   // NVNbarrierBits
 typedef struct CgRecUpdate { uint64_t dst, size; } CgRecUpdate;      // followed by size bytes (padded)
 typedef struct CgRecCopyBuf { uint64_t src, dst, size; } CgRecCopyBuf;

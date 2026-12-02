@@ -245,25 +245,28 @@ static void put_bank2(int stage) {
     for (int i = 0; i < CG_MAX_TEX; i++) memcpy((uint8_t *)(r + 1) + 0x20 + 8 * i, &slot_tex[stage][i], 8);
 }
 
-// NVN 2 compute's c0 for the dispatch that follows (nvn2_c0_pack: the program's layout from its control section,
-// cradlegfx/nvn2_layout.h: the push blocks +0xa9.., uniform buffers +0xb1, storage buffers +0xb2, textures +0xb3,
-// separate textures +0xb4, separate samplers +0xb5, images +0xb6; the translator reads the same computation)
-static void put_c0(void) {
+// NVN 2 compute's c0 for the dispatch that follows (nvn2_c0_pack: the workgroup counts at 0x4, an indirect dispatch's
+// copied there by the core, then the program's layout from its control section, cradlegfx/nvn2_layout.h: the push
+// blocks +0xa9.., uniform buffers +0xb1, storage buffers +0xb2, textures +0xb3, separate textures +0xb4, separate
+// samplers +0xb5, images +0xb6; the translator reads the same computation). 1: given
+static int put_c0(const int32_t dispatch[3]) {
     const StageSrc *cs = &bound_stage[CG_STAGE_CS];
-    if (!cs->present || !gfx_shader_is_nvn2(cs->control)) return;
+    if (!cs->present || !gfx_shader_is_nvn2(cs->control)) return 0;
     Nvn2C0Layout l;
     cg_nvn2_c0_layout(cs->control, &l);
     if (!nvn2_c0_valid(&l, CG_CONST_MAX)) {
         unsupported[OP_DISPATCH]++;
-        return;
+        return 0;
     }
     uint32_t size = (l.end + 15) & ~15u;
     CgRecConst *r = cg_rec_put(&w, CG_REC_CONST, sizeof *r + size);
-    if (!r) return;
+    if (!r) return 0;
     r->stage = CG_STAGE_CS, r->bank = 0, r->size = size;
-    Nvn2C0Input in = {(const uint32_t (*)[NVN2_ROOT_WORDS])cs_roots, cs_ubo, cs_ssbo, slot_tex[CG_STAGE_CS], cs_septex,
+    Nvn2C0Input in = {{(uint32_t)dispatch[0], (uint32_t)dispatch[1], (uint32_t)dispatch[2]},
+                      (const uint32_t (*)[NVN2_ROOT_WORDS])cs_roots, cs_ubo, cs_ssbo, slot_tex[CG_STAGE_CS], cs_septex,
                       cs_samp, slot_img[CG_STAGE_CS]};
     nvn2_c0_pack((uint8_t *)(r + 1), r->size, &l, &in);
+    return 1;
 }
 static uint8_t *arena;
 static size_t arena_cap;
@@ -554,14 +557,16 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             break;
         }
         case OP_DISPATCH: case OP_DISPATCH_IND: {
-            put_c0();
+            const p_dispatch *s = h->op == OP_DISPATCH ? a : NULL;
+            const int32_t counts[3] = {s ? s->x : 0, s ? s->y : 0, s ? s->z : 0};
+            const int c0 = put_c0(counts);
             CgRecDispatch *r = PUT(CG_REC_DISPATCH, CgRecDispatch);
             if (!r) break;
-            if (h->op == OP_DISPATCH) {
-                const p_dispatch *s = a;
+            if (s) {
                 r->x = s->x, r->y = s->y, r->z = s->z;
             } else {
                 r->ind = ((const p_dispatch_ind *)a)->ind;
+                r->ind_c0 = c0 ? (int32_t)CG_NVN2_C0_DISPATCH : 0;   // (its counts into c0 by the GPU)
             }
             break;
         }

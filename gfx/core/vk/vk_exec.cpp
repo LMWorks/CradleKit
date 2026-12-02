@@ -105,6 +105,10 @@ struct Enc {
     uint64_t fgen = 0;
     uint32_t part_draws = 0;
     uint64_t dispatches = 0, dispatches_skipped = 0, storage_unresolved = 0;
+    // where the compute stage's inline bank 0 went at its last push (the staging ring), for an indirect dispatch's
+    // counts (CgRecDispatch.ind_c0); VK_NULL_HANDLE: not given inline
+    VkBuffer cs_c0_buf = VK_NULL_HANDLE;
+    VkDeviceSize cs_c0_off = 0, cs_c0_size = 0;
 };
 
 static void sync_flush(Enc &e) {
@@ -587,6 +591,7 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
                     uint64_t at = (so + ua - 1) / ua * ua;
                     memcpy(m + (at - so), k->data, k->size);
                     b = {v->staging, at, k->size};
+                    if (st == CG_STAGE_CS && bank == 0) e.cs_c0_buf = v->staging, e.cs_c0_off = at, e.cs_c0_size = k->size;
                 }
             } else if (bank >= 3 && bank - 3 < CG_MAX_UBO) {
                 const CgRange &u = e.s.ubo[ss][bank - 3];
@@ -1193,9 +1198,17 @@ int dispatch(Enc &e, const CgRecHdr *h) {   // 1: work recorded
     if (!d->ind && (d->x <= 0 || d->y <= 0 || d->z <= 0)) return 0;
     barrier(e);
     // push_set stages inline banks / sinks first (which may flush_midbatch and reset e.cb), so bind the pipeline after.
+    e.cs_c0_buf = VK_NULL_HANDLE;
     if (!push_set(e, p, vp, VK_PIPELINE_BIND_POINT_COMPUTE)) {
         e.dispatches_skipped++;
         return 0;
+    }
+    // an indirect dispatch's counts into the stage's c0 where the shader reads them (NVN 2: c0 + 4), by the GPU: the
+    // arguments are written earlier in the same submission
+    if (d->ind && d->ind_c0 > 0 && e.cs_c0_buf && (uint64_t)d->ind_c0 + 12 <= e.cs_c0_size) {
+        VkBufferCopy cp = {ioff, e.cs_c0_off + (VkDeviceSize)d->ind_c0, 12};
+        vkCmdCopyBuffer(e.cb, ib, e.cs_c0_buf, 1, &cp);
+        barrier(e);
     }
     vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, vp->cs_pipe);
     if (d->ind) vkCmdDispatchIndirect(e.cb, ib, ioff);

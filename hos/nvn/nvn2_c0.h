@@ -26,9 +26,10 @@ static inline int nvn2_c0_valid(const Nvn2C0Layout *l, size_t capacity) {
     return l->end <= capacity;
 }
 
-// What the bank holds: the push blocks' words, the 16 uniform and storage buffer slots and the handle slots (NULL:
-// zeros)
+// What the bank holds: the dispatch's workgroup counts (an indirect dispatch's are copied over them by the GPU), the
+// push blocks' words, the 16 uniform and storage buffer slots and the handle slots (NULL: zeros)
 typedef struct {
+    uint32_t dispatch[3];
     const uint32_t (*blocks)[NVN2_ROOT_WORDS];
     const p_bind_buf *ubo, *ssbo;
     const uint64_t *tex, *septex, *samp;   // NVN2_C0_HANDLES each
@@ -45,6 +46,7 @@ static inline void nvn2_c0_handles(uint8_t *at, const uint64_t *h, unsigned n) {
 static inline int nvn2_c0_pack(uint8_t *bank, size_t capacity, const Nvn2C0Layout *l, const Nvn2C0Input *in) {
     if (!nvn2_c0_valid(l, capacity)) return 0;
     memset(bank, 0, capacity);
+    memcpy(bank + CG_NVN2_C0_DISPATCH, in->dispatch, 12);
     for (unsigned i = 0; i < NVN2_ROOT_TABLES; i++)
         if (in->blocks) memcpy(bank + l->block_at[i], in->blocks[i], 4u * l->block_words[i]);
     for (unsigned k = 0; k < 2; k++) {

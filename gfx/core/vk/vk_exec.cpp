@@ -45,8 +45,24 @@ struct State {
     struct Inline { int32_t bank; uint32_t size; uint8_t data[CG_CONST_MAX]; } cbank[CG_STAGES][2];
 };
 
+// A single-sampled image of a resolve's source format (msaa_to_one): kept for the device's life and grown as needed;
+// an outgrown one goes once the batches that used it (fence) are done
+struct Scratch {
+    VkImage img = VK_NULL_HANDLE;
+    Alloc a;
+    VkFormat fmt = VK_FORMAT_UNDEFINED;
+    uint32_t w = 0, h = 0, layers = 0;
+    uint64_t fence = 0;
+};
+// What the encoder keeps over batches (Vk::exec_state): the bound state and the scratch images
+struct ExecState {
+    State s;
+    std::vector<Scratch> scratch, retired;
+};
+
 struct Enc {
     Vk *v;
+    ExecState *xs = nullptr;
     Batch *b;
     VkCommandBuffer cb;
     State s;
@@ -1358,6 +1374,91 @@ void clear_in_pass(Enc &e, const CgRecHdr *h) {
     vkCmdClearAttachments(e.cb, 1, &ca, 1, &r);
 }
 
+// A scratch image of format fmt holding at least w x h texels and layers layers (in the general layout), for this
+// batch; NULL: none could be made
+Scratch *scratch_image(Enc &e, VkFormat fmt, uint32_t w, uint32_t h, uint32_t layers) {
+    Vk *v = e.v;
+    std::vector<Scratch> &l = e.xs->scratch;
+    size_t at = l.size();
+    for (size_t i = 0; i < l.size(); i++)
+        if (l[i].fmt == fmt) at = i;
+    if (at < l.size() && l[at].w >= w && l[at].h >= h && l[at].layers >= layers) {
+        l[at].fence = e.b->fence;
+        return &l[at];
+    }
+    Scratch t;
+    t.fmt = fmt, t.w = w, t.h = h, t.layers = layers;
+    if (at < l.size()) {   // (grown to the larger of both; the old one retired)
+        t.w = l[at].w > w ? l[at].w : w, t.h = l[at].h > h ? l[at].h : h, t.layers = l[at].layers > layers ? l[at].layers : layers;
+        e.xs->retired.push_back(l[at]);
+        l.erase(l.begin() + (long)at);
+    }
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D, ci.format = fmt, ci.extent = {t.w, t.h, 1}, ci.mipLevels = 1, ci.arrayLayers = t.layers;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(v->dev, &ci, nullptr, &t.img)) return nullptr;
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(v->dev, t.img, &req);
+    if (!vk_alloc(v, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &t.a, 0, 1)) {
+        vkDestroyImage(v->dev, t.img, nullptr);
+        return nullptr;
+    }
+    vkBindImageMemory(v->dev, t.img, t.a.mem, t.a.off);
+    VkImageMemoryBarrier2 ib = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0,
+                                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED,
+                                VK_QUEUE_FAMILY_IGNORED, t.img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS}};
+    VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, 1, &ib};
+    vkCmdPipelineBarrier2(e.cb, &di);
+    t.fence = e.b->fence;
+    l.push_back(t);
+    return &l.back();
+}
+
+// A multisampled colour image into a single-sampled one of another format or size (vkCmdResolveImage wants both
+// alike): resolved into a scratch image of the source's format, then copied as it is into a format of the same texel
+// size (a UNORM image read back through its sRGB twin, the bits unchanged) or blitted (scaled, converted). 0: not
+// possible (integer and float formats mixed, a format the device cannot blit, or no scratch image)
+int msaa_to_one(Enc &e, const CgRecCopyImage *c, Img *s, Img *d, uint32_t s_layer, uint32_t d_layer, uint32_t n) {
+    Vk *v = e.v;
+    const uint32_t sh = (uint32_t)(c->sr.h > 0 ? c->sr.h : 1), dh = (uint32_t)(c->dr.h > 0 ? c->dr.h : 1);
+    const FormatInfo sf = format_info(c->src.format), df = format_info(c->dst.format);
+    const int same_extent = c->sr.w == c->dr.w && sh == dh;
+    const int as_is = same_extent && sf.bw == 1 && df.bw == 1 && sf.bpb == df.bpb;   // (size-compatible formats)
+    const int ints = (sf.kind == FMT_COLOR_INT) + (df.kind == FMT_COLOR_INT);
+    if (!as_is) {
+        if (ints) return 0;   // (a blit converts between float formats or alike integer ones: not taken)
+        VkFormatProperties sp, dp;
+        vkGetPhysicalDeviceFormatProperties(v->pd, s->fmt, &sp), vkGetPhysicalDeviceFormatProperties(v->pd, d->fmt, &dp);
+        if (!(sp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !(dp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT))
+            return 0;
+    }
+    Scratch *t = scratch_image(e, s->fmt, (uint32_t)c->sr.w, sh, n);
+    if (!t) return 0;
+    VkImageResolve rs = {{VK_IMAGE_ASPECT_COLOR_BIT, c->sv.base_level, s_layer, n}, {c->sr.x, c->sr.y, 0},
+                         {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, n}, {0, 0, 0}, {(uint32_t)c->sr.w, sh, 1}};
+    vkCmdResolveImage(e.cb, s->img, VK_IMAGE_LAYOUT_GENERAL, t->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rs);
+    vk_barrier_all(e.cb);
+    if (as_is) {
+        VkImageCopy cp = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, n}, {0, 0, 0},
+                          {VK_IMAGE_ASPECT_COLOR_BIT, c->dv.base_level, d_layer, n}, {c->dr.x, c->dr.y, 0},
+                          {(uint32_t)c->sr.w, sh, 1}};
+        vkCmdCopyImage(e.cb, t->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+    } else {
+        VkFilter flt = VK_FILTER_NEAREST;
+        VkFormatProperties sp;
+        vkGetPhysicalDeviceFormatProperties(v->pd, s->fmt, &sp);
+        if ((c->flags & 1) && (sp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) flt = VK_FILTER_LINEAR;
+        VkImageBlit bl = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, n}, {{0, 0, 0}, {c->sr.w, (int32_t)sh, 1}},
+                          {VK_IMAGE_ASPECT_COLOR_BIT, c->dv.base_level, d_layer, n},
+                          {{c->dr.x, c->dr.y, 0}, {c->dr.x + c->dr.w, c->dr.y + (int32_t)dh, 1}}};
+        vkCmdBlitImage(e.cb, t->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, flt);
+    }
+    d->gpu_written = 1;
+    return 1;
+}
+
 void transfer(Enc &e, const CgRecHdr *h) {
     Vk *v = e.v;
     const void *a = h + 1;
@@ -1504,6 +1605,10 @@ void transfer(Enc &e, const CgRecHdr *h) {
             d->gpu_written = 1;
             break;
         }
+        if (s_samp > 1 && d_samp == 1 && !ds && !s3d && !d3d && !dst_compressed) {   // another format or size
+            if (!msaa_to_one(e, c, s, d, s_layer, d_layer, n)) e.unsupported++;
+            break;
+        }
         if (dst_compressed || s_samp > 1 || d_samp > 1) {
             e.unsupported++;
             break;
@@ -1578,8 +1683,13 @@ void prepare_images(Enc &e, const Schedule &s) {
 
 }   // namespace
 
-void vk_exec_free(Vk *v) {
-    delete (State *)v->exec_state;
+void vk_exec_free(Vk *v) {   // (the device idle)
+    ExecState *xs = (ExecState *)v->exec_state;
+    if (xs) {
+        for (std::vector<Scratch> *l : {&xs->scratch, &xs->retired})
+            for (Scratch &t : *l) vkDestroyImage(v->dev, t.img, nullptr), vk_free(v, &t.a);
+    }
+    delete xs;
     v->exec_state = nullptr;
 }
 
@@ -1623,11 +1733,24 @@ void vk_execute(Vk *v, Batch &b) {
     // NVN's state lasts across command buffers and submits: the bound state carries over batches (the dynamic state
     // is set again in each command buffer: dirty starts full)
     if (!v->exec_state) {
-        State *st = new State;
-        init_state(*st);
-        v->exec_state = st;
+        ExecState *xs = new ExecState;
+        init_state(xs->s);
+        v->exec_state = xs;
     }
-    State &carried = *(State *)v->exec_state;
+    ExecState *xs = (ExecState *)v->exec_state;
+    e.xs = xs;
+    if (!xs->retired.empty()) {   // outgrown scratch images whose batches are done
+        uint64_t done = 0;
+        vkGetSemaphoreCounterValue(v->dev, v->timeline, &done);
+        for (size_t i = 0; i < xs->retired.size();)
+            if (xs->retired[i].fence <= done) {
+                vkDestroyImage(v->dev, xs->retired[i].img, nullptr), vk_free(v, &xs->retired[i].a);
+                xs->retired[i] = xs->retired.back(), xs->retired.pop_back();
+            } else {
+                i++;
+            }
+    }
+    State &carried = xs->s;
     e.s = carried;
     e.s.prim = -1;
     for (uint32_t &g : e.pushed_gen) g = 0;

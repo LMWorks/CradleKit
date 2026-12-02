@@ -1244,6 +1244,51 @@ void copy_3d_layers_test() {
     cg_core_destroy(c);
 }
 
+// A multisampled colour target into single-sampled images of another format or size (the resolve wants both alike):
+// into its sRGB twin (the bits as they are), a larger image (scaled) and a half-float one (converted)
+void msaa_resolve_test() {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCore *c = make(0);
+    CgImage ms;   // in no pool: GPU-only (a multisampled target's texels never come from the CPU)
+    memset(&ms, 0, sizeof ms);
+    ms.addr = 0x7fff00000000ull, ms.width = 16, ms.height = 16, ms.depth = 1, ms.layers = 1, ms.levels = 1;
+    ms.format = 0x25, ms.target = 5, ms.samples = 4, ms.size = 16 * 16 * 4 * 4, ms.layer_size = ms.size;
+    const uint64_t D0 = 2 << 20;
+    CgImage srgb = lin_image(D0, 16, 16, 1, 1, 1, 0x38, 4), big = lin_image(D0 + 0x10000, 32, 32, 1, 1, 1, 0x25, 4);
+    CgImage half = lin_image(D0 + 0x20000, 16, 16, 1, 1, 1, 0x29, 8);
+    r.start();
+    CgRecTargets *t = r.put<CgRecTargets>(CG_REC_TARGETS);
+    t->ncolor = 1, t->has_color[0] = 1, t->color[0] = ms, t->color_view[0] = whole();
+    CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    k->slot = 0, k->mask = 0xf, k->c.f[0] = 0.2f, k->c.f[1] = 0.4f, k->c.f[2] = 0.6f, k->c.f[3] = 1.0f;
+    r.put<CgRecBarrier>(CG_REC_BARRIER)->bits = 0xffffffffu;
+    copy_image(ms, srgb, CgRegion{0, 0, 0, 16, 16, 1}, CgRegion{0, 0, 0, 16, 16, 1});
+    copy_image(ms, big, CgRegion{0, 0, 0, 16, 16, 1}, CgRegion{0, 0, 0, 32, 32, 1}, 1);
+    copy_image(ms, half, CgRegion{0, 0, 0, 16, 16, 1}, CgRegion{0, 0, 0, 16, 16, 1});
+    submit(c);
+    CgView vw = whole();
+    static uint8_t px[32 * 32 * 4];
+    CgRegion r16 = {0, 0, 0, 16, 16, 1}, r32 = {0, 0, 0, 32, 32, 1};
+    const uint8_t want[4] = {51, 102, 153, 255};
+    T_CHECK(cg_core_read_image(c, &srgb, &vw, &r16, px, 64, 1024));
+    int ok = !memcmp(px + (5 * 16 + 7) * 4, want, 4) && !memcmp(px + (15 * 16 + 15) * 4, want, 4);
+    if (!ok) printf("t_core_vk: msaa_resolve: into sRGB %u %u %u %u\n", px[28], px[29], px[30], px[31]);
+    T_CHECK(ok);
+    T_CHECK(cg_core_read_image(c, &big, &vw, &r32, px, 128, 4096));
+    ok = !memcmp(px, want, 4) && !memcmp(px + (20 * 32 + 30) * 4, want, 4) && !memcmp(px + (31 * 32 + 31) * 4, want, 4);
+    if (!ok) printf("t_core_vk: msaa_resolve: scaled %u %u %u %u\n", px[0], px[1], px[2], px[3]);
+    T_CHECK(ok);
+    static uint16_t hx[16 * 16 * 4];
+    T_CHECK(cg_core_read_image(c, &half, &vw, &r16, (uint8_t *)hx, 128, 2048));
+    const uint16_t *q = hx + (8 * 16 + 8) * 4;   // 0.2: 0x3266, 0.4: 0x3666, 0.6: 0x38cd (rounded either way)
+    ok = q[0] >= 0x3265 && q[0] <= 0x3267 && q[1] >= 0x3665 && q[1] <= 0x3667 && q[2] >= 0x38cc && q[2] <= 0x38ce && q[3] == 0x3c00;
+    if (!ok) printf("t_core_vk: msaa_resolve: into half floats %04x %04x %04x %04x\n", q[0], q[1], q[2], q[3]);
+    T_CHECK(ok);
+    printf("t_core_vk: msaa_resolve: 4x into sRGB, a 2x larger image and half floats\n");
+    cg_core_destroy(c);
+}
+
 // Vertex input past the device's limits (CG_VK_MAX_VERTEX_INPUTS stands in for a device with 8 attributes and 8
 // streams, as Metal-based drivers have 31): a draw whose attributes come from stream 9 is skipped (counted), never
 // given to the device; the same draw from stream 1 draws
@@ -1873,6 +1918,7 @@ int main(void) {
     vertex_limits_test(0);
     vertex_limits_test(1);
     copy_3d_layers_test();
+    msaa_resolve_test();
     standin_tests(0);
     standin_tests(1);
     prebuild_tests(0);

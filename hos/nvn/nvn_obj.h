@@ -154,7 +154,7 @@ enum {
     OP_BIND_PROGRAM, OP_BIND_STATE, OP_BIND_VATTR, OP_BIND_VSTREAM, OP_BIND_VBUF,
     OP_BIND_UBO, OP_BIND_SSBO, OP_BIND_TEX, OP_BIND_SAMP,
     OP_STENCIL, OP_POLY_OFFSET, OP_DRAW, OP_DRAW_IDX, OP_DISPATCH, OP_BARRIER,
-    OP_SET_TEX_POOL, OP_SET_SAMP_POOL, OP_COPY_B2T, OP_COPY_STRIDE, OP_BLEND_COLOR, OP_COPY_T2B, OP_BIND_IMG, OP_COPY_T2T, OP_RESET_COUNTER, OP_CLEAR_TEX, OP_DEPTH_CLAMP, OP_RENDER_ENABLE, OP_RASTER_DISCARD, OP_RENDER_COND, OP_PRIM_RESTART, OP_DRAW_IDX_IND, OP_DISPATCH_IND, OP_CLEAR_BUF, OP_PUSH_CONST, OP_WAIT_SYNC, OP_DRAW_MESH, OP_WORK_ENABLE, OP_COUNT_
+    OP_SET_TEX_POOL, OP_SET_SAMP_POOL, OP_COPY_B2T, OP_COPY_STRIDE, OP_BLEND_COLOR, OP_COPY_T2B, OP_BIND_IMG, OP_COPY_T2T, OP_RESET_COUNTER, OP_CLEAR_TEX, OP_DEPTH_CLAMP, OP_RENDER_ENABLE, OP_RASTER_DISCARD, OP_RENDER_COND, OP_PRIM_RESTART, OP_DRAW_IDX_IND, OP_DISPATCH_IND, OP_CLEAR_BUF, OP_PUSH_CONST, OP_WAIT_SYNC, OP_DRAW_MESH, OP_WORK_ENABLE, OP_DLSS, OP_COUNT_
 };
 // Payload (immediately follows op_hdr)
 typedef struct { int32_t n; const tex_t *color[8]; view_t cview[8]; uint8_t has_cview[8]; const tex_t *depth; view_t dview; uint8_t has_dview; } p_set_rt;
@@ -166,7 +166,34 @@ typedef struct { int32_t value; } p_flag;   // TOTK: single boolean render state
 typedef struct { int32_t mode; int32_t pad; uint64_t addr; } p_render_cond;
 // NVN 2's SetComputeEnable / SetCopyEnable and their Conditional forms: copy 0 the dispatches, 1 the copies; mode -1
 // unconditional (value), else NVNconditionalRenderMode over the two counters at addr / addr + 16 (as p_render_cond)
-typedef struct { int32_t copy, mode; uint32_t value, pad; uint64_t addr; } p_work_enable;   // TOTK: SetRenderEnableConditional: mode 0 = render if the two NVNcounterData.counter values at addr / addr+16 are equal, 1 = if not equal
+typedef struct { int32_t copy, mode; uint32_t value, pad; uint64_t addr; } p_work_enable;
+// NVN 2's DLSS (nvn_api_nvn2.c): the builder, the network and the parameters as the host keeps them in the game's
+// memory (its builder is 0x108 bytes of its stack, a network 0x800 bytes; the parameters the 0x80 bytes nxnative keeps
+// there), and an evaluation's record (OP_DLSS: the parameters at the call, textures pinned; gfx_upscale.h)
+enum { DLSS_COLOR, DLSS_DEPTH, DLSS_MOTION, DLSS_OUTPUT, DLSS_BIAS, DLSS_EXPOSURE, DLSS_TEXTURES };
+typedef struct {
+    int32_t w, h, method, preset;   // output resolution; NVN's method (0: input 1/2, 1: 1/3, 2: 1/1) and preset
+    uint32_t flags;
+    int32_t max_entries;
+    const void *dev, *tex_pool;
+    void *storage;
+    uint64_t storage_size;
+} dlss_builder_t;
+typedef struct { dlss_builder_t b; uint64_t serial; } dlss_net_t;
+typedef struct {
+    const NVNtexture *tex[DLSS_TEXTURES];
+    int32_t iw, ih, base[DLSS_TEXTURES][2];
+    float mv[2], jitter[2], pre_exposure;
+    uint32_t reset;
+} dlss_params_t;
+_Static_assert(sizeof(dlss_builder_t) <= 0x108 && sizeof(dlss_net_t) <= 0x800 && sizeof(dlss_params_t) == 0x80, "DLSS objects");
+typedef struct {
+    const tex_t *tex[DLSS_TEXTURES];   // NULL: not given
+    uint64_t net;                      // the network's serial (a new one at each NetworkInitialize)
+    int32_t iw, ih, ow, oh, method, preset, base[DLSS_TEXTURES][2];
+    float mv[2], jitter[2], pre_exposure;
+    uint32_t flags, reset;
+} p_dlss;   // TOTK: SetRenderEnableConditional: mode 0 = render if the two NVNcounterData.counter values at addr / addr+16 are equal, 1 = if not equal
 typedef struct { int32_t enable; uint32_t index; } p_prim_restart;   // SetPrimitiveRestart: indexed strips restart at index
 typedef struct { float n, f; } p_depth_range;
 typedef struct { const prog_t *prog; int32_t stages; } p_bind_program;

@@ -37,6 +37,7 @@
 #include "cradlegfx/shader.h"
 #include "platform.h"
 #include "gfx.h"
+#include "gfx_upscale.h"
 #include "host.h"
 #include "nvn_api.h"
 #include "gfx_fx.h"
@@ -793,6 +794,12 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             r->r = (CgRegion){s->r.xoffset, s->r.yoffset, s->r.zoffset, s->r.width, s->r.height, s->r.depth};
             r->mask = s->mask, r->is_int = s->is_uint;
             memcpy(r->c.u, s->c.u, 16);
+            break;
+        }
+        case OP_DLSS: {   // NVN 2's DLSS: the upscaler that stands in (gfx_upscale.h)
+            GfxUpscaleFrame f;
+            gfx_upscale_frame(a, image_of, &f);
+            if (!gfx_upscale_record(&w, &f)) unsupported[h->op]++;
             break;
         }
         case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: {

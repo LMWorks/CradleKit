@@ -1938,6 +1938,23 @@ NVN_API(nvnCommandBufferSetComputeEnable) { work_enable(c, 0, 0); }
 NVN_API(nvnCommandBufferSetComputeEnableConditional) { work_enable(c, 0, 1); }
 NVN_API(nvnCommandBufferSetCopyEnable) { work_enable(c, 1, 0); }
 NVN_API(nvnCommandBufferSetCopyEnableConditional) { work_enable(c, 1, 1); }
+// void nvnCommandBufferEvaluateDlss(NVNcommandBuffer *cmd, const NVNdlssNetwork *n, const NVNdlssParameters *p): the
+// parameters as they are now (the game sets them again for the next evaluation), each texture pinned
+NVN_API(nvnCommandBufferEvaluateDlss) {
+    const dlss_net_t *n = arg_p(c, 1);
+    const dlss_params_t *p = arg_p(c, 2);
+    if (!n || !p) return;
+    p_dlss *o = REC(cmd_of(c), OP_DLSS, p_dlss);
+    for (int k = 0; k < DLSS_TEXTURES; k++) {
+        const tex_t *t = (const tex_t *)p->tex[k];
+        o->tex[k] = t && t->serial ? tex_pin(p->tex[k]) : NULL;
+        memcpy(o->base[k], p->base[k], sizeof o->base[k]);
+    }
+    o->net = n->serial, o->iw = p->iw, o->ih = p->ih, o->ow = n->b.w, o->oh = n->b.h, o->method = n->b.method;
+    o->preset = n->b.preset, o->flags = n->b.flags;
+    memcpy(o->mv, p->mv, sizeof o->mv), memcpy(o->jitter, p->jitter, sizeof o->jitter);
+    o->pre_exposure = p->pre_exposure, o->reset = p->reset != 0;
+}
 // void nvnCommandBufferBindProgram(NVNcommandBuffer *cmd, const NVNprogram *program, int stages)
 NVN_API(nvnCommandBufferBindProgram) {
     *REC(cmd_of(c), OP_BIND_PROGRAM, p_bind_program) = (p_bind_program){arg_p(c, 1), (int)arg_x(c, 2)};
@@ -2633,7 +2650,7 @@ const char *nvn_op_name(uint32_t op) {
         "COPY_T2B", "BIND_IMG", "COPY_T2T", "RESET_COUNTER", "CLEAR_TEX", "DEPTH_CLAMP", "RENDER_ENABLE",
         "RASTER_DISCARD", "RENDER_COND", "PRIM_RESTART", "DRAW_IDX_IND", "DISPATCH_IND", "CLEAR_BUF", "PUSH_CONST", "WAIT_SYNC",
         "DRAW_MESH",
-        "WORK_ENABLE",
+        "WORK_ENABLE", "DLSS",
     };
     _Static_assert(sizeof names / sizeof *names == OP_COUNT_, "one name per op");
     return op < OP_COUNT_ ? names[op] : "?";

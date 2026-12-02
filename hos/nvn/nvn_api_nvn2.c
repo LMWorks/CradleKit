@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "gfx.h"
+#include "gfx_upscale.h"
 #include "host.h"
 #include "nvn_api.h"
 #include "nvn_mode_trace.h"
@@ -124,74 +125,134 @@ NVN2_NOT_RECORDED(nvnCommandBufferSetConservativeRasterMode)
 NVN2_MODE_HANDLED(nvnCommandBufferSetGeometryProcessingMode, NVN_MODE_GEOMETRY, 1)
 NVN2_NOT_RECORDED(nvnCommandBufferSetRepresentativeFragmentTest)
 
-// DLSS entry points. The back end has no upscaler, so each call is accepted and answers 0 (void, or false from
-// nvnDlssNetworkInitialize, so a game that checks falls back to its own path); the first call of each is logged to
-// show whether the game uses DLSS at all. Keep the list in step with the nvnDlss rows of nvn_procs_nvn2.inc: a row
-// missing here stops the run with "not implemented".
-#define NVN2_DLSS(n)                                                                                                 \
+// ---- DLSS. The host has no DLSS network: the API keeps what the game sets (dlss_*_t in nvn_obj.h, packed in the
+// memory the game gives each object), and an evaluation (nvnCommandBufferEvaluateDlss, nvn_api_cmd.c) goes to the back
+// end's upscaler (gfx_upscale.h): a filtered resample of the input colour onto the output by default. The calls follow
+// nxnative's (dm/gfx/nvn/hle_nvn.c, "NVN2's DLSS"), which Fire Emblem Fortune's Weave, Star Fox, Xenoblade Chronicles 2
+// and Fast Fusion run with. A few getters' argument lists are not known; those answer 0 and are logged once.
+#define NVN2_DLSS_UNKNOWN(n)                                                                                         \
     NVN_API(n) {                                                                                                     \
         static volatile int32_t logged;                                                                              \
-        if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED)) rt_log("nvn2: DLSS call " #n " (accepted, not recorded)"); \
+        if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED)) rt_log("nvn2: DLSS call " #n " (arguments not known): 0"); \
         ret_x(c, 0);                                                                                                 \
     }
-NVN2_DLSS(nvnCommandBufferEvaluateDlss)
-NVN2_DLSS(nvnDlssNetworkBuilderGetDevice)
-NVN2_DLSS(nvnDlssNetworkBuilderGetFlags)
-NVN2_DLSS(nvnDlssNetworkBuilderGetMaxEvaluationEntries)
-NVN2_DLSS(nvnDlssNetworkBuilderGetMemory)
-NVN2_DLSS(nvnDlssNetworkBuilderGetMemorySize)
-NVN2_DLSS(nvnDlssNetworkBuilderGetMethod)
-NVN2_DLSS(nvnDlssNetworkBuilderGetOptimalSettings)
-NVN2_DLSS(nvnDlssNetworkBuilderGetOutputResolution)
-NVN2_DLSS(nvnDlssNetworkBuilderGetPreset)
-NVN2_DLSS(nvnDlssNetworkBuilderGetStorageSize)
-NVN2_DLSS(nvnDlssNetworkBuilderSetDefaults)
-NVN2_DLSS(nvnDlssNetworkBuilderSetDevice)
-NVN2_DLSS(nvnDlssNetworkBuilderSetFlags)
-NVN2_DLSS(nvnDlssNetworkBuilderSetMaxEvaluationEntries)
-NVN2_DLSS(nvnDlssNetworkBuilderSetMethod)
-NVN2_DLSS(nvnDlssNetworkBuilderSetOutputResolution)
-NVN2_DLSS(nvnDlssNetworkBuilderSetPreset)
-NVN2_DLSS(nvnDlssNetworkBuilderSetStorage)
-NVN2_DLSS(nvnDlssNetworkBuilderSetTextureIDs)
-NVN2_DLSS(nvnDlssNetworkFinalize)
-NVN2_DLSS(nvnDlssNetworkInitialize)
-NVN2_DLSS(nvnDlssParametersGetBiasCurrentColorSubrectangleBase)
-NVN2_DLSS(nvnDlssParametersGetDepthSubrectangleBase)
-NVN2_DLSS(nvnDlssParametersGetEvaluationIndex)
-NVN2_DLSS(nvnDlssParametersGetHistoryReset)
-NVN2_DLSS(nvnDlssParametersGetInputColorSubrectangleBase)
-NVN2_DLSS(nvnDlssParametersGetInputSubrectangleSize)
-NVN2_DLSS(nvnDlssParametersGetJitterOffset)
-NVN2_DLSS(nvnDlssParametersGetMotionVectorScale)
-NVN2_DLSS(nvnDlssParametersGetMotionVectorSubrectangleBase)
-NVN2_DLSS(nvnDlssParametersGetOutputSubrectangleBase)
-NVN2_DLSS(nvnDlssParametersGetPreExposure)
-NVN2_DLSS(nvnDlssParametersSetBiasCurrentColorMask)
-NVN2_DLSS(nvnDlssParametersSetBiasCurrentColorSubrectangleBase)
-NVN2_DLSS(nvnDlssParametersSetDefaults)
-NVN2_DLSS(nvnDlssParametersSetDepth)
-NVN2_DLSS(nvnDlssParametersSetDepthSubrectangleBase)
-NVN2_DLSS(nvnDlssParametersSetEvaluationIndex)
-NVN2_DLSS(nvnDlssParametersSetExposureTexture)
-NVN2_DLSS(nvnDlssParametersSetHistoryReset)
-NVN2_DLSS(nvnDlssParametersSetInputColor)
-NVN2_DLSS(nvnDlssParametersSetInputColorSubrectangleBase)
-NVN2_DLSS(nvnDlssParametersSetInputSubrectangleSize)
-NVN2_DLSS(nvnDlssParametersSetJitterOffset)
-NVN2_DLSS(nvnDlssParametersSetMotionVectorScale)
-NVN2_DLSS(nvnDlssParametersSetMotionVectorSubrectangleBase)
-NVN2_DLSS(nvnDlssParametersSetMotionVectors)
-NVN2_DLSS(nvnDlssParametersSetOutputColor)
-NVN2_DLSS(nvnDlssParametersSetOutputSubrectangleBase)
-NVN2_DLSS(nvnDlssParametersSetOverlayDebugLayer)
-NVN2_DLSS(nvnDlssParametersSetOverlayFullScreen)
-NVN2_DLSS(nvnDlssParametersSetOverlayJitterDebug)
-NVN2_DLSS(nvnDlssParametersSetOverlayShowNans)
-NVN2_DLSS(nvnDlssParametersSetPreExposure)
-NVN2_DLSS(nvnDlssNetworkBuilderGetTextureIDs)
-NVN2_DLSS(nvnDlssNetworkBuilderGetTexturePool)
-NVN2_DLSS(nvnDlssNetworkResize)
+static dlss_builder_t *dlss_b(const Cpu *c) { return (dlss_builder_t *)arg_p(c, 0); }
+static dlss_params_t *dlss_p(const Cpu *c) { return (dlss_params_t *)arg_p(c, 0); }
+// The output is this many times the input, by the builder's method (nxnative, from Fire Emblem's choice: an output of
+// twice the input and under is method 0, three times 1, the same size 2)
+static int dlss_factor(int method) { return method == 1 ? 3 : method == 2 ? 1 : 2; }
+static int ceil_div(int v, int d) { return (v + d - 1) / d; }
+// void nvnDlssNetworkBuilderSetDefaults(NVNdlssNetworkBuilder *b), SetDevice(b, NVNdevice *), SetOutputResolution(b,
+// int w, int h), SetMethod(b, int), SetPreset(b, int), SetFlags(b, int), SetMaxEvaluationEntries(b, int),
+// SetTextureIDs(b, const NVNtexturePool *, const int *ids, int n): the network's own textures, which the host has no
+// use for (the pool is kept for its getter), SetStorage(b, void *, size_t)
+NVN_API(nvnDlssNetworkBuilderSetDefaults) { memset(dlss_b(c), 0, sizeof(dlss_builder_t)); }
+NVN_API(nvnDlssNetworkBuilderSetDevice) { dlss_b(c)->dev = arg_p(c, 1); }
+NVN_API(nvnDlssNetworkBuilderSetOutputResolution) { dlss_b(c)->w = (int)arg_x(c, 1), dlss_b(c)->h = (int)arg_x(c, 2); }
+NVN_API(nvnDlssNetworkBuilderSetMethod) { dlss_b(c)->method = (int)arg_x(c, 1); }
+NVN_API(nvnDlssNetworkBuilderSetPreset) { dlss_b(c)->preset = (int)arg_x(c, 1); }
+NVN_API(nvnDlssNetworkBuilderSetFlags) { dlss_b(c)->flags = (uint32_t)arg_x(c, 1); }
+NVN_API(nvnDlssNetworkBuilderSetMaxEvaluationEntries) { dlss_b(c)->max_entries = (int)arg_x(c, 1); }
+NVN_API(nvnDlssNetworkBuilderSetTextureIDs) { dlss_b(c)->tex_pool = arg_p(c, 1); }
+NVN_API(nvnDlssNetworkBuilderSetStorage) { dlss_b(c)->storage = arg_p(c, 1), dlss_b(c)->storage_size = arg_x(c, 2); }
+NVN_API(nvnDlssNetworkBuilderGetDevice) { ret_x(c, (uint64_t)(uintptr_t)dlss_b(c)->dev); }
+NVN_API(nvnDlssNetworkBuilderGetFlags) { ret_x(c, dlss_b(c)->flags); }
+NVN_API(nvnDlssNetworkBuilderGetMaxEvaluationEntries) { ret_x(c, (uint64_t)(int64_t)dlss_b(c)->max_entries); }
+NVN_API(nvnDlssNetworkBuilderGetMethod) { ret_x(c, (uint64_t)(int64_t)dlss_b(c)->method); }
+NVN_API(nvnDlssNetworkBuilderGetPreset) { ret_x(c, (uint64_t)(int64_t)dlss_b(c)->preset); }
+NVN_API(nvnDlssNetworkBuilderGetTexturePool) { ret_x(c, (uint64_t)(uintptr_t)dlss_b(c)->tex_pool); }
+// size_t nvnDlssNetworkBuilderGetStorageSize(const NVNdlssNetworkBuilder *b): the host keeps nothing there; a page, for
+// a game that allocates what it is told (nxnative's answer)
+NVN_API(nvnDlssNetworkBuilderGetStorageSize) { ret_x(c, 0x1000); }
+// NVNboolean nvnDlssNetworkBuilderGetOptimalSettings(const NVNdlssNetworkBuilder *b, int *w, int *h, int *min_w,
+// int *min_h, int *max_w, int *max_h, float *sharpness): the optimal input size, then the smallest and the largest
+// input the network takes (not NGX's order: Xenoblade Chronicles 2 checks min <= input <= max before it evaluates, and
+// answering one size made it skip DLSS and show black frames in nxnative). The range is the host's: a third of the
+// output (ultra performance) up to the output (DLAA); the resample takes any scale in it.
+NVN_API(nvnDlssNetworkBuilderGetOptimalSettings) {
+    const dlss_builder_t *b = dlss_b(c);
+    int f = dlss_factor(b->method);
+    int *o[6] = {arg_p(c, 1), arg_p(c, 2), arg_p(c, 3), arg_p(c, 4), arg_p(c, 5), arg_p(c, 6)};
+    int v[6] = {ceil_div(b->w, f), ceil_div(b->h, f), ceil_div(b->w, 3), ceil_div(b->h, 3), b->w, b->h};
+    for (int i = 0; i < 6; i++)
+        if (o[i]) *o[i] = v[i];
+    float *sharp = arg_p(c, 7);
+    if (sharp) *sharp = 0;
+    ret_x(c, 1);
+}
+// The pair getters' and the memory getters' argument lists are not known (no game seen calls them)
+NVN2_DLSS_UNKNOWN(nvnDlssNetworkBuilderGetOutputResolution)
+NVN2_DLSS_UNKNOWN(nvnDlssNetworkBuilderGetTextureIDs)
+NVN2_DLSS_UNKNOWN(nvnDlssNetworkBuilderGetMemory)
+NVN2_DLSS_UNKNOWN(nvnDlssNetworkBuilderGetMemorySize)
+// NVNboolean nvnDlssNetworkInitialize(NVNdlssNetwork *n, const NVNdlssNetworkBuilder *b): what it was built with and a
+// serial of its own (a network made again in the same memory is another network: a history of its own)
+NVN_API(nvnDlssNetworkInitialize) {
+    dlss_net_t *n = arg_p(c, 0);
+    const dlss_builder_t *b = arg_p(c, 1);
+    n->b = *b, n->serial = nvn_new_serial();
+    rt_log("nvn2: DLSS network %dx%d, method %d (input 1/%d), preset %d, flags %#x: %s stands in", b->w, b->h, b->method,
+           dlss_factor(b->method), b->preset, b->flags, gfx_upscaler_name());
+    ret_x(c, 1);
+}
+NVN_API(nvnDlssNetworkFinalize) { (void)c; }
+// NVNboolean nvnDlssNetworkResize(NVNdlssNetwork *n, int w, int h): Star Fox calls it once with the size of its 3D
+// targets; each evaluation brings its own input size, and the output is the output texture's
+NVN_API(nvnDlssNetworkResize) {
+    static int once;
+    if (!once++) rt_log("nvn2: DLSS network resized to %dx%d (each evaluation's own sizes are used)", (int)arg_x(c, 1), (int)arg_x(c, 2));
+    ret_x(c, 1);
+}
+// void nvnDlssParametersSetDefaults(NVNdlssParameters *p), the texture setters (p, const NVNtexture *, const
+// NVNtextureView *: a view is not kept, the whole texture is used), Set*SubrectangleBase(p, int x, int y),
+// SetInputSubrectangleSize(p, int w, int h), SetMotionVectorScale / SetJitterOffset(p, float x, float y),
+// SetPreExposure(p, float), SetHistoryReset(p, NVNboolean), SetEvaluationIndex(p, int)
+NVN_API(nvnDlssParametersSetDefaults) {
+    dlss_params_t *p = dlss_p(c);
+    memset(p, 0, sizeof *p);
+    p->pre_exposure = 1, p->mv[0] = p->mv[1] = 1;
+}
+static void dlss_tex(const Cpu *c, int k) {
+    dlss_p(c)->tex[k] = arg_p(c, 1);
+    if (arg_p(c, 2)) {
+        static int once;
+        if (!once++) rt_log("nvn2: a DLSS texture given with a view: the whole texture is used");
+    }
+}
+NVN_API(nvnDlssParametersSetInputColor) { dlss_tex(c, DLSS_COLOR); }
+NVN_API(nvnDlssParametersSetDepth) { dlss_tex(c, DLSS_DEPTH); }
+NVN_API(nvnDlssParametersSetMotionVectors) { dlss_tex(c, DLSS_MOTION); }
+NVN_API(nvnDlssParametersSetOutputColor) { dlss_tex(c, DLSS_OUTPUT); }
+NVN_API(nvnDlssParametersSetBiasCurrentColorMask) { dlss_tex(c, DLSS_BIAS); }
+NVN_API(nvnDlssParametersSetExposureTexture) { dlss_tex(c, DLSS_EXPOSURE); }
+static void dlss_base(const Cpu *c, int k) { dlss_p(c)->base[k][0] = (int)arg_x(c, 1), dlss_p(c)->base[k][1] = (int)arg_x(c, 2); }
+NVN_API(nvnDlssParametersSetInputColorSubrectangleBase) { dlss_base(c, DLSS_COLOR); }
+NVN_API(nvnDlssParametersSetDepthSubrectangleBase) { dlss_base(c, DLSS_DEPTH); }
+NVN_API(nvnDlssParametersSetMotionVectorSubrectangleBase) { dlss_base(c, DLSS_MOTION); }
+NVN_API(nvnDlssParametersSetOutputSubrectangleBase) { dlss_base(c, DLSS_OUTPUT); }
+NVN_API(nvnDlssParametersSetBiasCurrentColorSubrectangleBase) { dlss_base(c, DLSS_BIAS); }
+NVN_API(nvnDlssParametersSetInputSubrectangleSize) { dlss_p(c)->iw = (int)arg_x(c, 1), dlss_p(c)->ih = (int)arg_x(c, 2); }
+NVN_API(nvnDlssParametersSetMotionVectorScale) { dlss_p(c)->mv[0] = arg_s(c, 0), dlss_p(c)->mv[1] = arg_s(c, 1); }
+NVN_API(nvnDlssParametersSetJitterOffset) { dlss_p(c)->jitter[0] = arg_s(c, 0), dlss_p(c)->jitter[1] = arg_s(c, 1); }
+NVN_API(nvnDlssParametersSetPreExposure) { dlss_p(c)->pre_exposure = arg_s(c, 0); }
+NVN_API(nvnDlssParametersSetHistoryReset) { dlss_p(c)->reset = (uint32_t)arg_x(c, 1) & 0xff; }   // (an NVNboolean)
+NVN_API(nvnDlssParametersSetEvaluationIndex) { (void)c; }   // (the network's frames in flight: the host runs them in order)
+NVN_API(nvnDlssParametersGetHistoryReset) { ret_x(c, dlss_p(c)->reset); }
+NVN_API(nvnDlssParametersGetPreExposure) { ret_s(c, dlss_p(c)->pre_exposure); }
+NVN_API(nvnDlssParametersGetEvaluationIndex) { ret_x(c, 0); }
+// The debug overlays draw nothing here
+NVN_API(nvnDlssParametersSetOverlayDebugLayer) { (void)c; }
+NVN_API(nvnDlssParametersSetOverlayFullScreen) { (void)c; }
+NVN_API(nvnDlssParametersSetOverlayJitterDebug) { (void)c; }
+NVN_API(nvnDlssParametersSetOverlayShowNans) { (void)c; }
+NVN2_DLSS_UNKNOWN(nvnDlssParametersGetBiasCurrentColorSubrectangleBase)
+NVN2_DLSS_UNKNOWN(nvnDlssParametersGetDepthSubrectangleBase)
+NVN2_DLSS_UNKNOWN(nvnDlssParametersGetInputColorSubrectangleBase)
+NVN2_DLSS_UNKNOWN(nvnDlssParametersGetInputSubrectangleSize)
+NVN2_DLSS_UNKNOWN(nvnDlssParametersGetJitterOffset)
+NVN2_DLSS_UNKNOWN(nvnDlssParametersGetMotionVectorScale)
+NVN2_DLSS_UNKNOWN(nvnDlssParametersGetMotionVectorSubrectangleBase)
+NVN2_DLSS_UNKNOWN(nvnDlssParametersGetOutputSubrectangleBase)
 
 // ---- Getters of builders and descriptor pools (NVN 1 has them too; Switch 2 games call them, NVN 2's front ends of
 // Orbitals and MKW answered them, orbitals-cradle runtime/gfx/nvn/api). Each reads back what its setter stored.

@@ -408,6 +408,9 @@ typedef struct CgShaderReflection {
     uint32_t pooled_count;
     uint32_t pools;
     uint32_t storage_table_cut;   // storage table entries not bound for the cap (CgShaderHost.max_storage_buffers)
+    // mesh: the generics it writes per primitive (bit i: generic i; its primitive header's output map), which the pixel
+    // stage after it reads per primitive (CgShaderStageInfo.per_primitive_generics)
+    uint32_t mesh_primitive_generics;
 } CgShaderReflection;
 
 typedef struct CgShaderResult CgShaderResult;

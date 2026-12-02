@@ -242,6 +242,10 @@ void reflect_program(const Shader::IR::Program& program, CgShaderResult* r) {
     rf.mesh_topology = static_cast<uint8_t>(program.mesh.topology);
     rf.mesh_max_vertices = program.mesh.max_vertices, rf.mesh_max_primitives = program.mesh.max_primitives;
     rf.task_payload_bytes = program.mesh.payload_words * 4;
+    for (const uint32_t line : program.mesh.primitive_lines) {
+        const auto attribute = static_cast<Attribute>(line);
+        if (Shader::IR::IsGeneric(attribute)) rf.mesh_primitive_generics |= 1u << Shader::IR::GenericAttributeIndex(attribute);
+    }
     if (program.stage == Shader::Stage::Geometry) {
         rf.geometry_output = static_cast<uint32_t>(program.output_topology);
         rf.geometry_max_vertices = program.output_vertices, rf.geometry_invocations = program.invocations;

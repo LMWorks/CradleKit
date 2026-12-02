@@ -1730,7 +1730,19 @@ void vk_execute(Vk *v, Batch &b) {
     plat_mutex_lock(&v->qlock);
     VkResult r = vkQueueSubmit2(v->q, 1, &si, VK_NULL_HANDLE);
     plat_mutex_unlock(&v->qlock);
-    if (r) vk_log(v, "core: vkQueueSubmit2 failed (%d)", (int)r);
+    if (r) {
+        // Nothing will signal this batch's value: once the batches before it are done, signal it from the host so the
+        // waits on it (eviction, descriptor overwrites, the throttle, readbacks, the next frame) return instead of
+        // blocking forever under the submit lock. (Its work is lost; on a lost device the waits fail at once.)
+        vk_log(v, "core: vkQueueSubmit2 failed (%d): batch %llu dropped", (int)r, (unsigned long long)b.fence);
+        if (v->submitted) vk_wait(v, v->submitted);
+        uint64_t now = 0;
+        vkGetSemaphoreCounterValue(v->dev, v->timeline, &now);
+        if (now < b.fence) {
+            VkSemaphoreSignalInfo sgi = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, v->timeline, b.fence};
+            vkSignalSemaphore(v->dev, &sgi);
+        }
+    }
     v->submitted = b.fence;
     if (b.trace) {   // diagnosis: what the GPU's copies of the last draw's uniform block and vertices hold now
         vk_wait(v, b.fence);

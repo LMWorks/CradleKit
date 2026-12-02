@@ -771,7 +771,12 @@ void vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb) {
 void vk_wait(Vk *v, uint64_t value) {
     if (!value) return;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->timeline, &value};
-    if (vkWaitSemaphores(v->dev, &wi, UINT64_MAX) == VK_SUCCESS) vk_mem_readback_drain(v, value);
+    VkResult r = vkWaitSemaphores(v->dev, &wi, UINT64_MAX);
+    if (r == VK_SUCCESS) vk_mem_readback_drain(v, value);
+    else {
+        static int told;
+        if (told++ < 4) vk_log(v, "core: waiting for batch %llu failed (%d)", (unsigned long long)value, (int)r);
+    }
 }
 
 void vk_barrier_all(VkCommandBuffer cb) {

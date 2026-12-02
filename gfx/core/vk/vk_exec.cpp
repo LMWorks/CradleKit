@@ -58,6 +58,9 @@ struct Scratch {
 struct ExecState {
     State s;
     std::vector<Scratch> scratch, retired;
+    // Layered targets (by the image key of their first attachment): in how many batches they were drawn, the last
+    struct Layered { uint32_t batches; uint64_t seq; };
+    std::unordered_map<uint64_t, Layered> layered;
 };
 
 struct Enc {
@@ -72,6 +75,8 @@ struct Enc {
     int in_pass = 0;
     const Pass *pass = nullptr;
     uint32_t pass_layers = 1;
+    int pass_oneshot = 0;          // a layered target drawn in few batches yet (must_draw)
+    uint32_t nviewports = 1;       // viewports and scissors set (viewport_count)
     Img *dummy = nullptr;          // 1x1 for unbound texture slots
     VkSampler dummy_sampler = VK_NULL_HANDLE;
     uint64_t unsupported = 0;
@@ -318,20 +323,26 @@ void set_dynamic(Enc &e) {
     State &s = e.s;
     uint32_t d = e.dirty;
     if (d & (D_VIEWPORT | D_SCISSOR)) {
-        VkViewport vp = {s.vp[0][0], s.vp[0][1], s.vp[0][2], s.vp[0][3], s.dr[0][0], s.dr[0][1]};
-        if (vp.width <= 0) vp.width = 1;
-        if (vp.height == 0) vp.height = 1;
-        if (s.flags[CG_FLAG_ORIGIN_UPPER_LEFT]) vp.y += vp.height, vp.height = -vp.height;   // clip +y up, row 0 on top
-        vkCmdSetViewportWithCount(cb, 1, &vp);
-        int64_t x = s.sc[0][0], y = s.sc[0][1], w = s.sc[0][2], h = s.sc[0][3];
-        if (x < 0) w += x, x = 0;
-        if (y < 0) h += y, y = 0;
-        if (w < 0) w = 0;
-        if (h < 0) h = 0;
-        if (x + w > 0x7fffffff) w = 0x7fffffff - x;
-        if (y + h > 0x7fffffff) h = 0x7fffffff - y;
-        VkRect2D sc = {{(int32_t)x, (int32_t)y}, {(uint32_t)w, (uint32_t)h}};
-        vkCmdSetScissorWithCount(cb, 1, &sc);
+        VkViewport vps[16];
+        VkRect2D scs[16];
+        const uint32_t n = e.nviewports <= 16 ? e.nviewports : 16;
+        for (uint32_t i = 0; i < n; i++) {
+            VkViewport &vp = vps[i];
+            vp = {s.vp[i][0], s.vp[i][1], s.vp[i][2], s.vp[i][3], s.dr[i][0], s.dr[i][1]};
+            if (vp.width <= 0) vp.width = 1;
+            if (vp.height == 0) vp.height = 1;
+            if (s.flags[CG_FLAG_ORIGIN_UPPER_LEFT]) vp.y += vp.height, vp.height = -vp.height;   // clip +y up, row 0 on top
+            int64_t x = s.sc[i][0], y = s.sc[i][1], w = s.sc[i][2], h = s.sc[i][3];
+            if (x < 0) w += x, x = 0;
+            if (y < 0) h += y, y = 0;
+            if (w < 0) w = 0;
+            if (h < 0) h = 0;
+            if (x + w > 0x7fffffff) w = 0x7fffffff - x;
+            if (y + h > 0x7fffffff) h = 0x7fffffff - y;
+            scs[i] = {{(int32_t)x, (int32_t)y}, {(uint32_t)w, (uint32_t)h}};
+        }
+        vkCmdSetViewportWithCount(cb, n, vps);
+        vkCmdSetScissorWithCount(cb, n, scs);
     }
     if (d & D_BLEND) {
         VkBool32 en[8];
@@ -618,8 +629,25 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
 }
 
 // Layered / 3D render targets (such as one-shot colour-grading LUTs or volume bakes) may be rendered once and cached
-// for the rest of the run: wait for their program and pipeline instead of skipping the draw in async mode.
-int must_draw(const Enc &e) { return e.b->sync || (e.pass && e.pass_layers > 1); }
+// for the rest of the run: wait for their program and pipeline instead of skipping the draw in async mode. Only while
+// the target is new (drawn in at most 2 batches): one drawn every frame (cube shadow maps, layered G-buffers) misses a
+// frame like any other draw while its pipelines build, instead of a hitch for each
+int must_draw(const Enc &e) { return e.b->sync || (e.pass && e.pass_layers > 1 && e.pass_oneshot); }
+
+// The viewports a draw with stage set vp sets: all the state's (up to the device's) when a stage before the rasteriser
+// writes ViewportIndex and the device has several, else one (D_VIEWPORT made dirty when it changes)
+void viewport_count(Enc &e, const VkProg *vp) {
+    uint32_t n = 1;
+    for (int st : {CG_STAGE_VS, CG_STAGE_TES, CG_STAGE_GS})
+        if (vp && vp->bin[st] && vp->bin[st]->refl && (vp->bin[st]->refl->builtins & CG_SHADER_BI_VIEWPORT)) n = 16;
+    if (n > 1 && !e.v->has_multi_viewport) {
+        static int told;
+        if (!told++) vk_log(e.v, "core: a stage writes ViewportIndex, the device has one viewport: viewport 0 only (logged once)");
+        n = 1;
+    }
+    if (n > e.v->props.limits.maxViewports) n = e.v->props.limits.maxViewports ? e.v->props.limits.maxViewports : 1;
+    if (n != e.nviewports) e.nviewports = n, e.dirty |= D_VIEWPORT | D_SCISSOR;
+}
 
 int bind_program(Enc &e, Program **out) {
     Program *p = programs_get(e.b->progs, e.s.program);
@@ -995,6 +1023,7 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     else bind_set(e, vp);   // (the vertex stage alone: no pixel stage, no geometry stage)
     int ok;
     if (store_prim != e.s.prim) vkCmdSetPrimitiveTopology(e.cb, topology(store_prim, &ok)), e.s.prim = store_prim;
+    viewport_count(e, vp);
     set_dynamic(e);
     vkCmdSetPrimitiveRestartEnable(e.cb, store_restart ? VK_TRUE : VK_FALSE);
     int bound;
@@ -1045,6 +1074,7 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     begin_rendering(e, *e.pass, 1);
     if (v->pipe_mode) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, drawp);
     else bind_set(e, ds);
+    viewport_count(e, ds);
     set_dynamic(e);
     vkCmdSetRasterizerDiscardEnable(e.cb, e.s.flags[CG_FLAG_RASTER_DISCARD] ? VK_TRUE : VK_FALSE);
     vkCmdSetPrimitiveTopology(e.cb, lc == 0 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : lc == 1 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
@@ -1163,6 +1193,7 @@ void draw(Enc &e, const CgRecHdr *h) {
     e.bound_set = vp;
     if (pl && pl != e.bound_pipe) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl), e.bound_pipe = pl;
     if (prim != e.s.prim) vkCmdSetPrimitiveTopology(e.cb, topo), e.s.prim = prim;
+    viewport_count(e, vp);
     set_dynamic(e);
     if (standin) {   // no vertex input: the stage pulls its attributes from the streams as storage buffers
         if (!pull_bind(e, p)) {
@@ -1339,6 +1370,15 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
     }
     if (layers == UINT32_MAX || !layers) layers = 1;
     ri.layerCount = layers;
+    e.pass_oneshot = 0;
+    if (layers > 1) {   // (must_draw: a layered target's batches, counted once a batch)
+        const CgImage *first = nc && p.has_color[0] ? &p.color[0].img : p.has_depth ? &p.depth.img : nullptr;
+        auto &seen = e.xs->layered;
+        if (seen.size() > 4096) seen.clear();
+        ExecState::Layered &l = seen.try_emplace(first ? cg_image_key(first) : 0, ExecState::Layered{0, 0}).first->second;
+        if (l.seq != v->frame_seq) l.seq = v->frame_seq, l.batches++;
+        e.pass_oneshot = l.batches <= 2;
+    }
     barrier(e);
     vkCmdBeginRendering(e.cb, &ri);
     e.in_pass = 1, e.pass = &p, e.pass_layers = layers, e.rec_gen++;

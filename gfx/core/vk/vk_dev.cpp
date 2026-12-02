@@ -444,6 +444,10 @@ int vk_dev_init(Vk *v, const char **why) {
     f2.features.shaderStorageImageReadWithoutFormat = have.features.shaderStorageImageReadWithoutFormat;
     f2.features.shaderStorageImageWriteWithoutFormat = have.features.shaderStorageImageWriteWithoutFormat;
     f2.features.shaderClipDistance = have.features.shaderClipDistance, f2.features.wideLines = have.features.wideLines;
+    // a stage writing ViewportIndex (shaderOutputViewportIndex below; the translation declares MultiViewport for it)
+    // picks one of the state's viewports: the encoder sets them all then (vk_exec.cpp viewport_count)
+    f2.features.multiViewport = have.features.multiViewport;
+    v->has_multi_viewport = have.features.multiViewport;
     v->has_geometry = have.features.geometryShader;
     v->has_anisotropy = have.features.samplerAnisotropy;
     // the geometry emulation's vertex stage stores its outputs (gfx/shader/README.md, "Geometry emulation")

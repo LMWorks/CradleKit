@@ -178,6 +178,7 @@ struct Vk {
     VkPhysicalDeviceMemoryProperties mp;
     char name[256];
     int has_uint8_index = 0, has_geometry = 0, has_anisotropy = 0;
+    int has_multi_viewport = 0;          // viewport counts above 1 (multiViewport)
     int emulate_gs = 0;                  // geometry stages through the emulation (CgCoreConfig.geometry_emulation)
     // The pipeline path (pipeline.h, vk_pipe.cpp): no shader objects, or CgCoreConfig.pipelines. statics: the PS_* the
     // device cannot set dynamically (they are in the key)

@@ -428,6 +428,41 @@ static void state_record(const p_bind_state *s) {
     }
 }
 
+// NVN 2's compute and copy enables (OP_WORK_ENABLE): disabled, the dispatches or the copies after it are left out.
+// NVN's state lasts across command buffers and submits, so these do too. A conditional enable compares the two
+// counters at addr / addr + 16 as the CPU sees them, when nothing the GPU has yet to do can change them: no effect of an
+// earlier batch is waiting to be applied, the GPU has done every earlier batch (their copies are in the guest pages),
+// and this batch writes none of the 32 bytes before the enable. Otherwise the result is not known and the work runs (as
+// nxnative draws when a render condition's operand is not known).
+static int compute_on = 1, copy_on = 1;
+static uint64_t work_skipped[2], work_cond[2], work_cond_unknown[2];   // dispatches / copies
+static uint64_t last_submit;
+#define WALK_WRITES 64
+static CgRange walk_writes[WALK_WRITES];   // what this batch writes in guest memory, in command order so far
+static int n_walk_writes;                  // > WALK_WRITES: too many to tell
+static void walk_wrote(uint64_t addr, uint64_t size) {
+    if (n_walk_writes < WALK_WRITES) walk_writes[n_walk_writes] = (CgRange){addr, size};
+    if (n_walk_writes <= WALK_WRITES) n_walk_writes++;
+}
+static int work_cond_on(CgCore *c, const p_work_enable *s) {
+    const uint64_t *v = cpu_addr(s->addr, 32);
+    int known = v && n_walk_writes <= WALK_WRITES && cg_core_fence_done(c) >= last_submit;
+    for (int i = 0; known && i < n_walk_writes; i++)
+        known = walk_writes[i].addr >= s->addr + 32 || walk_writes[i].addr + walk_writes[i].size <= s->addr;
+    if (known) {
+        plat_mutex_lock(&done_lock);
+        known = !fx_head_fence();
+        plat_mutex_unlock(&done_lock);
+    }
+    work_cond[s->copy != 0]++;
+    if (!known) {
+        work_cond_unknown[s->copy != 0]++;
+        return 1;
+    }
+    uint64_t a = __atomic_load_n(&v[0], __ATOMIC_ACQUIRE), b = __atomic_load_n(&v[2], __ATOMIC_ACQUIRE);
+    return s->mode == 0 ? a == b : a != b;
+}
+
 static void walk(CgCore *c, uint64_t handle, int depth) {
     for (const op_hdr *h = nvn_op_first(handle);; h = nvn_op_next(h)) {
         const void *a = nvn_op_payload(h);
@@ -438,6 +473,13 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             if (depth < 8) walk(c, ((const p_jump *)a)->target, depth + 1);
             break;
         case OP_SIGNAL_EVENT: fx_add(OP_SIGNAL_EVENT, a, sizeof(p_signal_event), NULL, 0); break;
+        case OP_WORK_ENABLE: {
+            const p_work_enable *s = a;
+            int on = s->mode < 0 ? s->value != 0 : work_cond_on(c, s);
+            if (s->copy) copy_on = on;
+            else compute_on = on;
+            break;
+        }
         case OP_REPORT_COUNTER: case OP_RESET_COUNTER: {
             // (both payloads start with the type)
             uint32_t type = h->op == OP_REPORT_COUNTER ? ((const p_report_counter *)a)->type : ((const p_reset_counter *)a)->type;
@@ -447,7 +489,10 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
                 if (r) r->op = h->op == OP_REPORT_COUNTER ? CG_COUNTER_REPORT : CG_COUNTER_RESET;
                 if (h->op == OP_REPORT_COUNTER) nth = samples_reports++;
             }
-            if (h->op == OP_REPORT_COUNTER) fx_add(OP_REPORT_COUNTER, a, sizeof(p_report_counter), &nth, sizeof nth);
+            if (h->op == OP_REPORT_COUNTER) {
+                fx_add(OP_REPORT_COUNTER, a, sizeof(p_report_counter), &nth, sizeof nth);
+                walk_wrote(((const p_report_counter *)a)->addr, sizeof(NVNcounterData));
+            }
             break;
         }
         case OP_SET_RT: {
@@ -657,6 +702,10 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             break;
         }
         case OP_DISPATCH: case OP_DISPATCH_IND: {
+            if (!compute_on) {
+                work_skipped[0]++;
+                break;
+            }
             const p_dispatch *s = h->op == OP_DISPATCH ? a : NULL;
             const int32_t counts[3] = {s ? s->x : 0, s ? s->y : 0, s ? s->z : 0};
             const int c0 = put_c0(counts);
@@ -677,6 +726,7 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
         }
         case OP_UPDATE_UB: {
             const p_update_ub *s = a;
+            walk_wrote(s->dst, s->size);
             CgRecUpdate *r = cg_rec_put(&w, CG_REC_UPDATE, sizeof *r + s->size);
             if (r) r->dst = s->dst, r->size = s->size, memcpy(r + 1, s->data, s->size);
             fx_add(OP_UPDATE_UB, s, sizeof *s, s->data, s->size);   // (kept with no GPU only: fx_cpu_transfers)
@@ -684,6 +734,11 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
         }
         case OP_COPY_B2B: {
             const p_copy_b2b *s = a;
+            if (!copy_on) {
+                work_skipped[1]++;
+                break;
+            }
+            walk_wrote(s->dst, s->size);
             CgRecCopyBuf *r = PUT(CG_REC_COPY_BUF, CgRecCopyBuf);
             if (r) *r = (CgRecCopyBuf){s->src, s->dst, s->size};
             fx_add(OP_COPY_B2B, s, sizeof *s, NULL, 0);
@@ -691,6 +746,7 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
         }
         case OP_CLEAR_BUF: {
             const p_clear_buf *s = a;
+            walk_wrote(s->addr, s->size);
             CgRecFillBuf *r = PUT(CG_REC_FILL_BUF, CgRecFillBuf);
             if (r) r->dst = s->addr, r->size = s->size, r->value = s->value;
             fx_add(OP_CLEAR_BUF, s, sizeof *s, NULL, 0);
@@ -699,6 +755,11 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
         case OP_COPY_STRIDE: copy_row_stride = ((const p_copy_stride *)a)->stride; break;
         case OP_COPY_B2T: case OP_COPY_T2B: {
             const p_copy_b2t *s = a;
+            if (!copy_on) {
+                work_skipped[1]++;
+                break;
+            }
+            if (h->op == OP_COPY_T2B) n_walk_writes = WALK_WRITES + 1;   // (its buffer extent is not worked out here)
             CgRecCopyBufImage *r = PUT(h->op == OP_COPY_B2T ? CG_REC_COPY_B2I : CG_REC_COPY_I2B, CgRecCopyBufImage);
             if (!r || !s->tex) break;
             r->buf = s->src, r->row_stride = copy_row_stride, r->img_stride = copy_img_stride;
@@ -710,6 +771,10 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
         }
         case OP_COPY_T2T: {
             const p_copy_t2t *s = a;
+            if (!copy_on) {
+                work_skipped[1]++;
+                break;
+            }
             CgRecCopyImage *r = PUT(CG_REC_COPY_I2I, CgRecCopyImage);
             if (!r || !s->src || !s->dst) break;
             image_of(s->src, &r->src), image_of(s->dst, &r->dst);
@@ -970,9 +1035,11 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     (void)submitted_ticks;
     plat_mutex_lock(&submit_mu);
     CgCore *c = core_get();
+    const int compute_was = compute_on, copy_was = copy_on;   // (a walk made again starts from the same state)
     for (;;) {
         w = (CgRecWriter){arena, arena_cap, 0, 0};
         fx_reset();
+        compute_on = compute_was, copy_on = copy_was, n_walk_writes = 0;
         samples_reports = 0;
         if (occlusion < 0) occlusion = !setting_off("CORE_OCCLUSION");
         CgRecFlag *o = PUT(CG_REC_FLAG, CgRecFlag);   // the device's window origin, for every batch
@@ -988,6 +1055,7 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     const void *recs[1] = {arena};
     size_t bytes[1] = {w.used};
     uint64_t f = cg_core_submit(c, recs, bytes, 1);
+    last_submit = f;
     carry_walk(arena, w.used);
     fx_submitted_core(c, f);
     plat_mutex_unlock(&submit_mu);
@@ -1185,6 +1253,11 @@ static void core_save(void) {
     for (int i = 0; i < OP_COUNT_; i++) un += unsupported[i];
     for (int i = 0; i < OP_COUNT_; i++)   // (which records, by op)
         if (unsupported[i]) rt_log("core: %llu records of op %d not supported yet", (unsigned long long)unsupported[i], i);
+    if (work_skipped[0] || work_skipped[1] || work_cond[0] || work_cond[1])
+        rt_log("core: NVN 2 enables: %llu dispatches and %llu copies left out; conditional %llu compute (%llu not known: "
+               "run), %llu copy (%llu not known: run)", (unsigned long long)work_skipped[0], (unsigned long long)work_skipped[1],
+               (unsigned long long)work_cond[0], (unsigned long long)work_cond_unknown[0], (unsigned long long)work_cond[1],
+               (unsigned long long)work_cond_unknown[1]);
     FxStats fs = fx_stats();
     rt_log("core: %llu frames, %llu passes, %llu draws (%llu skipped), %llu uploads (%.1f MiB), %llu records not "
            "supported yet; side effects %s: %llu batches waited for, %llu effects, %llu applied by a waiter, %llu bytes left to a later batch", (unsigned long long)t.frames, (unsigned long long)t.passes, (unsigned long long)t.draws,

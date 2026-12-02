@@ -63,7 +63,7 @@ NVN_API(nvnWindowSetHdrContentMetadata) { (void)c; }
 NVN_API(nvnCommandBufferSetComputeOverlapMode) { (void)c; }
 
 // ---- Command buffer calls new in NVN 2. Until the Vulkan back end learns them (ray tracing, DLSS,
-// variable-rate shading, conditional enables, device command buffers), they are accepted and
+// variable-rate shading, device command buffers), they are accepted and
 // recorded nowhere, and the first call of each is logged, so a run lists what the back end still has to do. None of
 // them returns a value.
 #define NVN2_NOT_RECORDED(n)                                                                                         \
@@ -116,10 +116,7 @@ NVN2_NOT_RECORDED(nvnCommandBufferPushDebugGroupGraphics)
 NVN2_NOT_RECORDED(nvnCommandBufferPopDebugGroupCompute)
 NVN2_NOT_RECORDED(nvnCommandBufferPopDebugGroupGraphics)
 // nvnCommandBufferPush{Graphics,Compute}Constants and their Deferred forms are recorded in nvn_api_cmd.c (OP_PUSH_CONST).
-NVN2_NOT_RECORDED(nvnCommandBufferSetComputeEnable)
-NVN2_NOT_RECORDED(nvnCommandBufferSetComputeEnableConditional)
-NVN2_NOT_RECORDED(nvnCommandBufferSetCopyEnable)
-NVN2_NOT_RECORDED(nvnCommandBufferSetCopyEnableConditional)
+// nvnCommandBufferSet{Compute,Copy}Enable[Conditional] are recorded in nvn_api_cmd.c (OP_WORK_ENABLE).
 NVN2_NOT_RECORDED(nvnCommandBufferSetConservativeRasterMode)
 // Geometry processing mode 0 is the traditional vertex pipeline (every capture so far called it with 0), 1 the mesh
 // pipeline: the draws themselves say which one they take (DrawMeshTasks* the bound task and mesh stages, the others

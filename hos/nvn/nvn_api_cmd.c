@@ -1914,6 +1914,30 @@ NVN_API(nvnCommandBufferSetRenderEnableConditional) {
     r->mode = m;
     r->addr = arg_x(c, 2);
 }
+// NVN 2: void nvnCommandBufferSet{Compute,Copy}Enable(NVNcommandBuffer *cmd, NVNboolean enable) and
+// ...Set{Compute,Copy}EnableConditional(NVNcommandBuffer *cmd, NVNconditionalRenderMode mode, NVNbufferAddress counters):
+// whether the dispatches (compute) or the copies after them run. No source shows their arguments; they are taken to be
+// SetRenderEnable's and SetRenderEnableConditional's, whose NVN 2 macro reads the same two counters (eden-nx2 notes).
+static void work_enable(const Cpu *c, int copy, int conditional) {
+    p_work_enable *r = REC(cmd_of(c), OP_WORK_ENABLE, p_work_enable);
+    r->copy = copy;
+    if (conditional) {
+        int m = (int)arg_x(c, 1);
+        if (m != 0 && m != 1) {   // (an unknown mode: the work runs)
+            static int once;
+            if (!once++) rt_log("nvn2: Set%sEnableConditional: unknown mode %d, taken as enabled", copy ? "Copy" : "Compute", m);
+            r->mode = -1, r->value = 1;
+            return;
+        }
+        r->mode = m, r->addr = arg_x(c, 2);
+    } else {
+        r->mode = -1, r->value = nvn_arg_bool(c, 1) != 0;
+    }
+}
+NVN_API(nvnCommandBufferSetComputeEnable) { work_enable(c, 0, 0); }
+NVN_API(nvnCommandBufferSetComputeEnableConditional) { work_enable(c, 0, 1); }
+NVN_API(nvnCommandBufferSetCopyEnable) { work_enable(c, 1, 0); }
+NVN_API(nvnCommandBufferSetCopyEnableConditional) { work_enable(c, 1, 1); }
 // void nvnCommandBufferBindProgram(NVNcommandBuffer *cmd, const NVNprogram *program, int stages)
 NVN_API(nvnCommandBufferBindProgram) {
     *REC(cmd_of(c), OP_BIND_PROGRAM, p_bind_program) = (p_bind_program){arg_p(c, 1), (int)arg_x(c, 2)};
@@ -2609,6 +2633,7 @@ const char *nvn_op_name(uint32_t op) {
         "COPY_T2B", "BIND_IMG", "COPY_T2T", "RESET_COUNTER", "CLEAR_TEX", "DEPTH_CLAMP", "RENDER_ENABLE",
         "RASTER_DISCARD", "RENDER_COND", "PRIM_RESTART", "DRAW_IDX_IND", "DISPATCH_IND", "CLEAR_BUF", "PUSH_CONST", "WAIT_SYNC",
         "DRAW_MESH",
+        "WORK_ENABLE",
     };
     _Static_assert(sizeof names / sizeof *names == OP_COUNT_, "one name per op");
     return op < OP_COUNT_ ? names[op] : "?";

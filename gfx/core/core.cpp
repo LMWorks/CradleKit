@@ -453,6 +453,9 @@ void cg_core_pool_remove(CgCore *c, uint64_t addr) {
 void cg_core_written(CgCore *c, uint64_t addr, uint64_t size) {
     if (c->be) c->be->written(c->be->self, addr, size);
 }
+void cg_core_memory_changing(CgCore *c, uint64_t addr, uint64_t size) {
+    if (c && c->be && c->be->memory_changing) c->be->memory_changing(c->be->self, addr, size);
+}
 
 void cg_core_write_back(CgCore *c, uint64_t addr, uint64_t size) {
     if (c->be && c->be->write_back) c->be->write_back(c->be->self, addr, size);

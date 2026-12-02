@@ -38,6 +38,9 @@ static void be_pool_add(void *self, uint64_t addr, uint64_t size, uint32_t flags
 static void be_pool_remove(void *self, uint64_t addr) { vk_mem_pool_remove(V(self), addr); }
 static void be_pool_map(void *self, const VirtMap *m, uint64_t vaddr, uint64_t size) { vk_mem_virt_map(V(self), m, vaddr, size); }
 static void be_written(void *self, uint64_t addr, uint64_t size) { V(self)->host_written.push_back(CgRange{addr, size}); }
+static void be_memory_changing(void *self, uint64_t addr, uint64_t size) {
+    vk_mem_spares_drop(V(self), addr, size, "the guest's memory under it changes");
+}
 static void be_write_back(void *self, uint64_t addr, uint64_t size) { vk_img_write_back(V(self), addr, size); }
 static int be_may_write_back(void *self, uint64_t addr, uint64_t size) { return vk_may_write_back(V(self), addr, size); }
 static int be_cpu_visible(void *self, uint64_t addr, uint64_t size) {
@@ -81,6 +84,8 @@ static void be_mem_info(void *self, CgCoreMemInfo *o) {
         else if (p.buf) o->pools_copied++;
         else o->pools_unbacked++;
     }
+    o->spares = (uint64_t)__atomic_load_n(&v->spare_n, __ATOMIC_ACQUIRE);
+    o->spare_hits = v->spare_hits, o->spare_dropped = v->spare_dropped;
 }
 static uint32_t be_counter_results(void *self, uint64_t fence, uint64_t *out, uint32_t max) {
     return vk_query_results(V(self), fence, out, max);
@@ -130,6 +135,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->execute = be_execute, b->fence_done = be_fence_done, b->fence_wait = be_fence_wait, b->present = be_present;
     b->present_acquire = be_present_acquire;
     b->read_image = be_read_image, b->pool_add = be_pool_add, b->pool_remove = be_pool_remove, b->written = be_written;
+    b->memory_changing = be_memory_changing;
     b->write_back = be_write_back;
     b->may_write_back = be_may_write_back;
     b->cpu_visible = be_cpu_visible;

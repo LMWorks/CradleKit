@@ -15,8 +15,18 @@
 //   sub-allocator. Nothing is uploaded or read back for buffers; the write tracking still marks the images over
 //   written pages, whose texels (block-linear on the console) are uploaded again. A pool that cannot be backed so
 //   gets a copy, as in MIRROR. GPU-only and texture-only pools are copies in both modes.
-// A removed pool: the device goes idle, the readbacks land, its descriptors and images go, it leaves the page table,
-// a placed map is undone (the pages get the pool's last bytes back), then its buffer and memory are freed.
+// A removed pool: the work submitted before it is done, the readbacks land, its descriptors and images go, it leaves
+// the page table, then a placed map is undone (the pages get the pool's last bytes back) and its buffer and memory are
+// freed, or it is kept as a spare (below).
+// Spare pools: a removed placed or imported pool of up to SPARE_MAX_POOL keeps its buffer and memory, out of the page
+// table and with no descriptor or image over it, so a pool made again over the same storage, size and kind takes them
+// back instead of mapping or importing the pages again (Unreal's Bink planes: three pools made and finalized every movie
+// frame over a few recurring addresses, about 26 a second in Orbitals' cutscenes). A spare stays only while the guest
+// pages under it stay as they are: one goes before the guest's memory is committed or decommitted over it (the host's
+// cg_core_memory_changing), when another pool is made over part of it, after SPARE_MAX_NS unused, past SPARE_MAX_N or
+// SPARE_MAX_BYTES (the oldest first), when device memory runs out, and with the device. Off unless CG_VK_POOL_SPARES=1:
+// Orbitals' Unreal decommits a plane's pages when it frees it and commits them again before the next pool there, so the
+// spare goes before it is taken (12% taken back in its cutscene, 2026-12-03), and dropping a placed one copies its bytes.
 #include <stdlib.h>
 #include <string.h>
 
@@ -256,10 +266,92 @@ static void pool_publish(Vk *v, PoolBuf &p, int idle) {
 
 // A copy or an image not made for want of memory: counted, and logged for the first ones
 static void alloc_failed(Vk *v, const char *what, uint64_t size, uint64_t addr) {
+    vk_mem_spares_drop(v, 0, UINT64_MAX, "device memory ran out");   // (the next try finds their memory)
     static int told;
     if (told++ < 8)
         vk_log(v, "core: memory: no device memory for %s of %.1f MiB at %#llx (not tried again until memory is freed)",
                what, size / 1048576.0, (unsigned long long)addr);
+}
+
+// ---- spare pools (the file's header)
+static const uint64_t SPARE_MAX_POOL = 16ull << 20, SPARE_MAX_BYTES = 128ull << 20, SPARE_MAX_NS = 250000000ull;
+static const size_t SPARE_MAX_N = 32;
+
+static void pool_release(Vk *v, PoolBuf &p);
+
+// Frees spare i (spare_lock held)
+static void spare_free_locked(Vk *v, size_t i) {
+    SparePool &sp = v->spares[i];
+    v->spare_bytes -= sp.p.size;
+    pool_release(v, sp.p);
+    v->spares.erase(v->spares.begin() + (ptrdiff_t)i);
+    __atomic_store_n(&v->spare_n, (int)v->spares.size(), __ATOMIC_RELEASE);
+    __atomic_add_fetch(&v->mem_free_gen, 1, __ATOMIC_RELAXED);   // (a pool or image that did not fit may now)
+    v->spare_dropped++;
+}
+
+void vk_mem_spares_drop(Vk *v, uint64_t addr, uint64_t size, const char *why) {
+    if (!__atomic_load_n(&v->spare_ready, __ATOMIC_ACQUIRE) || !__atomic_load_n(&v->spare_n, __ATOMIC_ACQUIRE)) return;
+    const uint64_t end = size > UINT64_MAX - addr ? UINT64_MAX : addr + size;
+    plat_mutex_lock(&v->spare_lock);
+    for (size_t i = v->spares.size(); i--;) {
+        const PoolBuf &q = v->spares[i].p;
+        if (q.lo < end && addr < q.hi) {   // (the host pages it holds: a placed map's or an import's)
+            static int told;
+            if (told++ < 4) vk_log(v, "core: spare pool %#llx dropped: %s", (unsigned long long)q.addr, why);
+            spare_free_locked(v, i);
+        }
+    }
+    plat_mutex_unlock(&v->spare_lock);
+}
+
+void vk_mem_spares_age(Vk *v) {
+    if (!__atomic_load_n(&v->spare_n, __ATOMIC_ACQUIRE)) return;
+    const uint64_t now = plat_now_ns();
+    plat_mutex_lock(&v->spare_lock);
+    for (size_t i = v->spares.size(); i--;)
+        if (now - v->spares[i].at_ns > SPARE_MAX_NS) spare_free_locked(v, i);
+    plat_mutex_unlock(&v->spare_lock);
+}
+
+// A removed pool kept (1), or not one to keep (0: the caller frees it)
+static int spare_keep(Vk *v, const PoolBuf &p) {
+    if (v->no_spares || p.kind == POOL_COPY || !p.buf || p.size > SPARE_MAX_POOL) return 0;
+    plat_mutex_lock(&v->spare_lock);
+    while (!v->spares.empty() && (v->spares.size() >= SPARE_MAX_N || v->spare_bytes + p.size > SPARE_MAX_BYTES))
+        spare_free_locked(v, 0);   // (the oldest)
+    SparePool sp;
+    sp.p = p, sp.at_ns = plat_now_ns();
+    v->spares.push_back(sp);
+    v->spare_bytes += p.size;
+    v->spare_kept++;
+    __atomic_store_n(&v->spare_n, (int)v->spares.size(), __ATOMIC_RELEASE);
+    plat_mutex_unlock(&v->spare_lock);
+    return 1;
+}
+
+// The spare for a pool made over [addr, addr + size) of this kind, taken (1 and *out), or none (0); spares over part
+// of the range go (the new pool's own map or import would cover their pages)
+static int spare_take(Vk *v, uint64_t addr, uint64_t size, const PoolBuf &want, PoolBuf *out) {
+    if (!__atomic_load_n(&v->spare_n, __ATOMIC_ACQUIRE)) return 0;
+    int got = 0;
+    plat_mutex_lock(&v->spare_lock);
+    for (size_t i = v->spares.size(); i--;) {
+        const PoolBuf &q = v->spares[i].p;
+        if (!got && q.addr == addr && q.size == size && q.cpu_visible == want.cpu_visible &&
+            q.texture_only == want.texture_only) {
+            *out = q;
+            v->spare_bytes -= q.size;
+            v->spares.erase(v->spares.begin() + (ptrdiff_t)i);
+            __atomic_store_n(&v->spare_n, (int)v->spares.size(), __ATOMIC_RELEASE);
+            v->spare_hits++;
+            got = 1;
+        } else if (q.lo < addr + size && addr < q.hi) {
+            spare_free_locked(v, i);
+        }
+    }
+    plat_mutex_unlock(&v->spare_lock);
+    return got;
 }
 
 // The device-local copy of pool p, made on first buffer use (or at pool_add, CG_VK_LAZY_POOLS=0 or the guest page
@@ -338,8 +430,11 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags) {
     p.need_full = p.cpu_visible;
     // IMPORT: a CPU-visible pool backed by its guest pages now, while the game does not use it yet (a placed map
     // copies the bytes, then maps over them). Texture-only pools stay lazy copies.
-    const int backed = p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT &&
-                       (back_placed(v, p) || back_imported(v, p));
+    PoolBuf sp;
+    const int spared = p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT && spare_take(v, addr, size, p, &sp);
+    if (spared) p = sp;   // (its buffer over the same pages: placed or imported as before)
+    const int backed = spared || (p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT &&
+                                  (back_placed(v, p) || back_imported(v, p)));
     if (backed) p.need_full = 0;
     size_t i = 0;
     while (i < v->pools.size() && v->pools[i].addr < addr) i++;
@@ -357,9 +452,10 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags) {
     static const int diag = getenv("CG_DIAG_POOLS") != nullptr;   // (diagnosis: every pool as it comes)
     if (diag) {
         const PoolBuf &q = v->pools[i];
-        vk_log(v, "core: pool %#llx + %.2f MiB %s%s: %s", (unsigned long long)addr, size / 1048576.0,
+        vk_log(v, "core: pool %#llx + %.2f MiB %s%s: %s%s", (unsigned long long)addr, size / 1048576.0,
                q.cpu_visible ? "CPU-visible" : "GPU-only", q.texture_only ? ", texture-only" : "",
-               q.kind == POOL_PLACED ? "placed" : q.kind == POOL_IMPORTED ? "imported" : q.buf ? "copy" : "copy (lazy, not made yet)");
+               q.kind == POOL_PLACED ? "placed" : q.kind == POOL_IMPORTED ? "imported" : q.buf ? "copy" : "copy (lazy, not made yet)",
+               spared ? " (a spare)" : "");
     }
 }
 
@@ -390,6 +486,10 @@ static void pool_release(Vk *v, PoolBuf &p) {
 }
 
 void vk_mem_free(Vk *v) {
+    if (v->spare_kept)
+        vk_log(v, "core: spare pools: %llu kept, %llu taken again, %llu dropped", (unsigned long long)v->spare_kept,
+               (unsigned long long)v->spare_hits, (unsigned long long)v->spare_dropped);
+    vk_mem_spares_drop(v, 0, UINT64_MAX, "the device goes");
     for (PoolBuf &p : v->pools)
         if (p.buf) pool_release(v, p);
     v->pools.clear(), v->pools_backed = 0;
@@ -421,7 +521,7 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr) {
             vk_img_purge_range(v, p_addr, p_size);
             if (v->pools[i].buf) {
                 pages_map(v, p_addr, p_size, VK_NULL_HANDLE);
-                pool_release(v, v->pools[i]);
+                if (!spare_keep(v, v->pools[i])) pool_release(v, v->pools[i]);
                 if (v->pools_backed) v->pools_backed--;
             }
             v->pools.erase(v->pools.begin() + (ptrdiff_t)i);
@@ -803,6 +903,7 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
     uint64_t done = 0;
     vkGetSemaphoreCounterValue(v->dev, v->timeline, &done);
     vk_mem_readback_drain(v, done);
+    vk_mem_spares_age(v);
     for (PoolBuf &p : v->pools) {
         if (!p.cpu_visible) continue;
         uint64_t npages = (p.size + 4095) / 4096;

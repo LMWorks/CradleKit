@@ -88,6 +88,12 @@ static int core_upscale_sizes(int method, uint32_t w, uint32_t h, uint32_t out[6
     return c && cg_core_upscale_sizes(c, method, w, h, out);
 }
 
+// The guest's memory under a removed pool's spare is about to change (kernel/memory.c): the core lets it go first
+static void core_mem_changing(uint64_t a, uint64_t n) {
+    CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
+    if (c) cg_core_memory_changing(c, a, n);
+}
+
 static CgCore *core_get(void) {
     CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
     if (c) return c;
@@ -148,6 +154,7 @@ static CgCore *core_get(void) {
         CgCore *made = cg_core_create(&cc, &h, &why);
         if (!made) rt_fatal("gfx: the graphics core could not start: %s", why);
         __atomic_store_n(&core, made, __ATOMIC_RELEASE);
+        mem_map_hook(core_mem_changing);
         if (cg_core_upscaler(made)) {   // the core's DLSS stands in for NVN 2's DLSS (gfx_upscale.h)
             static const GfxUpscaler up = {"NVIDIA DLSS", NULL, core_upscale};
             gfx_upscale_add(&up);

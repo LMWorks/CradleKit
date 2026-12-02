@@ -106,6 +106,13 @@ struct PoolBuf {
     uint64_t fail_gen = 0;
 };
 
+// A removed pool whose buffer and memory are kept for a pool made again over the same storage (vk_mem.cpp, "Spare
+// pools"): Unreal's Bink planes are pools made and finalized every movie frame over a few recurring addresses
+struct SparePool {
+    PoolBuf p;
+    uint64_t at_ns = 0;   // when it was removed
+};
+
 // An image the core made for a CgImage (vk_img.cpp)
 struct Img {
     CgImage d;
@@ -272,6 +279,12 @@ struct Vk {
     uint64_t flush_gen = 0;        // incremented by flush_midbatch so vk_execute re-binds dynamic/pipeline state
     // memory
     std::vector<PoolBuf> pools;   // by address
+    // spare pools (vk_mem.cpp): under spare_lock, as the guest's mapping changes reach them from any thread;
+    // spare_n read without it. Counted: kept, taken again, dropped
+    PlatMutex spare_lock;
+    std::vector<SparePool> spares;
+    uint64_t spare_bytes = 0, spare_kept = 0, spare_hits = 0, spare_dropped = 0;
+    int spare_n = 0, no_spares = 0, spare_ready = 0;   // (spare_ready: spare_lock made)
     int lazy_pools = 1;           // CG_VK_LAZY_POOLS=0 disables lazy PoolBuf materialization (copies only)
     // The memory mode in effect (vk_dev.cpp mem_mode_pick): CG_MEM_MIRROR or CG_MEM_IMPORT. IMPORT: host-pointer
     // imports (has_host_import, their pointer and size alignment) and placed maps (has_placed, theirs)
@@ -488,6 +501,8 @@ void vk_mem_readback_drain(Vk *v, uint64_t done);
 void vk_mem_readback_dropped(Vk *v, uint64_t dst, uint64_t size, const char *why);
 // IMPORT: the batch's writes made available to the host (the CPU reads the guest pages after the fence)
 void vk_mem_host_barrier(Vk *v, VkCommandBuffer cb);
+void vk_mem_spares_drop(Vk *v, uint64_t addr, uint64_t size, const char *why);   // any thread: those over the range
+void vk_mem_spares_age(Vk *v);   // the ones kept too long
 void vk_mem_free(Vk *v);   // every pool (the device is idle): placed maps undone
 // The guest page table's entries of virtual pages [vaddr, vaddr + size) as m maps them now: each mapped page the device
 // address of the page it maps (its pool's copy made first unless the virtual pool is texture-only), else 0

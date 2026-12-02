@@ -2613,6 +2613,88 @@ void mem_modes() {
     g[101] = 0x45;   // (writable)
 }
 
+// Spare pools (vk_mem.cpp): a removed placed or imported pool is taken back by a pool made again over the same storage,
+// its pages still the game's to use in between; it goes when the guest's memory under it changes, when another pool is
+// made over part of it, and when it is kept too long. The pool taken back works (round_trip), and a placed one undone
+// at the end gives the pages their last bytes.
+void spare_pools() {
+    const uint64_t PN = 2 << 20;
+    uint64_t at = 0;
+    if (!plat_mem_reserve_in(1ull << 39, 1ull << 40, PN, 1 << 16, 1, &at) || !plat_mem_commit(at, PN)) {
+        printf("t_core_vk: spare pools: no watched platform memory: not tried\n");
+        return;
+    }
+    plat_setenv("CG_VK_POOL_SPARES", "1");   // (off by default; the cores below read it when they are made)
+    uint8_t *g = (uint8_t *)(uintptr_t)at;
+    for (int no_placed = 0; no_placed < 2; no_placed++) {
+        memset(g, 0x22, PN);
+        watch_drain(at, PN);
+        CgCore *c = make_mem(CG_MEM_IMPORT, no_placed, watched_written);
+        CgCoreMemInfo mi;
+        memset(&mi, 0, sizeof mi);
+        cg_core_mem_info(c, &mi);
+        if (mi.mode != CG_MEM_IMPORT) {
+            printf("t_core_vk: spare pools: import not taken on this device\n");
+            cg_core_destroy(c);
+            break;
+        }
+        cg_core_pool_add(c, at, PN, 1);
+        memset(&mi, 0, sizeof mi), cg_core_mem_info(c, &mi);
+        if (mi.pools_placed + mi.pools_imported != 1) {
+            printf("t_core_vk: spare pools: the pool was not %s\n", no_placed ? "imported" : "placed");
+            cg_core_destroy(c);
+            continue;
+        }
+        int up = 0;
+        T_EQ_U64(round_trip(c, g, &up), 1);
+        cg_core_pool_remove(c, at);   // kept
+        memset(&mi, 0, sizeof mi), cg_core_mem_info(c, &mi);
+        T_EQ_U64(mi.spares, 1);
+        g[100] = 0x31;   // (the game's pages in between)
+        cg_core_pool_add(c, at, PN, 1);   // taken back
+        memset(&mi, 0, sizeof mi), cg_core_mem_info(c, &mi);
+        T_EQ_U64(mi.spares, 0);
+        T_EQ_U64(mi.spare_hits, 1);
+        T_EQ_U64(mi.pools_placed + mi.pools_imported, 1);
+        T_EQ_U64(g[100], 0x31);
+        T_EQ_U64(round_trip(c, g, &up), 1);   // (the GPU reaches the pages through it, and sees the CPU's bytes)
+        // the guest's memory under it changes: dropped (a placed map undone first: the pages keep their bytes)
+        cg_core_pool_remove(c, at);
+        g[200] = 0x32;
+        cg_core_memory_changing(c, at + 4096, 4096);
+        memset(&mi, 0, sizeof mi), cg_core_mem_info(c, &mi);
+        T_EQ_U64(mi.spares, 0);
+        T_EQ_U64(mi.spare_dropped, 1);
+        T_EQ_U64(g[200], 0x32);
+        g[201] = 0x33;   // (writable)
+        // another pool over part of it: dropped, the new one made as usual
+        cg_core_pool_add(c, at, PN, 1);
+        cg_core_pool_remove(c, at);
+        cg_core_pool_add(c, at, PN / 2, 1);
+        memset(&mi, 0, sizeof mi), cg_core_mem_info(c, &mi);
+        T_EQ_U64(mi.spares, 0);
+        T_EQ_U64(mi.spare_hits, 1);
+        T_EQ_U64(mi.pools_placed + mi.pools_imported, 1);
+        cg_core_pool_remove(c, at);
+        // kept too long: dropped at the next batch
+        plat_sleep_ms(300);
+        r.start();
+        submit(c);
+        memset(&mi, 0, sizeof mi), cg_core_mem_info(c, &mi);
+        T_EQ_U64(mi.spares, 0);
+        // one kept at the end: the core's end lets it go (a placed map undone: the bytes kept)
+        cg_core_pool_add(c, at, PN, 1);
+        cg_core_pool_remove(c, at);
+        g[300] = 0x34;
+        cg_core_destroy(c);
+        T_EQ_U64(g[300], 0x34);
+        g[301] = 0x35;   // (writable)
+        printf("t_core_vk: spare pools (%s): kept, taken back, dropped on a mapping change, an overlap, age and the end\n",
+               no_placed ? "imported" : "placed");
+    }
+    plat_setenv("CG_VK_POOL_SPARES", "");
+}
+
 // ---- the readbacks' order against the CPU (gfx/core/README.md, "Memory"): newer CPU writes win
 
 uint64_t submit_nowait(CgCore *c) {
@@ -3133,6 +3215,7 @@ int main(void) {
     astc();
     gob_order_upload_test();
     mem_modes();
+    spare_pools();
     readback_order(CG_MEM_MIRROR);
     readback_order(CG_MEM_IMPORT);
     pool_fail_test();

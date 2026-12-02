@@ -380,6 +380,9 @@ int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible);
 int cg_core_pool_add_flags(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags);
 void cg_core_pool_remove(CgCore *c, uint64_t addr);
 void cg_core_written(CgCore *c, uint64_t addr, uint64_t size);   // the host wrote these bytes of a pool
+// The host is about to commit or decommit the guest pages of [addr, addr + size): what the core still holds over them
+// for a removed pool (a spare's map or import) goes first. Any thread, any lock but the core's.
+void cg_core_memory_changing(CgCore *c, uint64_t addr, uint64_t size);
 
 // Virtual pools' page mappings (NVN's MemoryPoolMapVirtual; gfx/core/README.md, "Virtual pools"): from the call on,
 // GPU addresses [vaddr, vaddr + size) of a virtual pool reach [paddr, paddr + size) of another pool (paddr 0: the pages
@@ -490,6 +493,8 @@ typedef struct CgCoreMemInfo {
     uint64_t pools_imported;   // CPU-visible pools whose guest pages were imported (VK_EXT_external_memory_host)
     uint64_t pools_placed;     // CPU-visible pools whose guest pages were replaced by a placed map (VK_EXT_map_memory_placed)
     uint64_t pools_unbacked;   // pools with no buffer yet (a lazy copy not used yet, texture-only pools)
+    uint64_t spares;           // removed pools kept for a pool made again over the same storage (IMPORT)
+    uint64_t spare_hits, spare_dropped;   // pools that took one back; spares let go (aged, evicted, their pages changed)
 } CgCoreMemInfo;
 void cg_core_mem_info(CgCore *c, CgCoreMemInfo *out);
 

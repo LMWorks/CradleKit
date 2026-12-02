@@ -143,6 +143,7 @@ static volatile int32_t frz_active;
 static volatile uint8_t frz_never[RT_ADDRESS_LIMIT >> FRZ_SHIFT];
 static void (*thaw_hook)(uint64_t a, uint64_t n);
 static void (*decommit_hook)(uint64_t a, uint64_t n);
+static void (*map_hook)(uint64_t a, uint64_t n);
 
 static int heap_lazy(void);
 
@@ -248,6 +249,14 @@ void mem_thaw_hook(void (*fn)(uint64_t a, uint64_t n)) { thaw_hook = fn; }
 
 void mem_decommit_hook(void (*fn)(uint64_t a, uint64_t n)) {
     __atomic_store_n(&decommit_hook, fn, __ATOMIC_RELEASE);
+}
+
+void mem_map_hook(void (*fn)(uint64_t a, uint64_t n)) { __atomic_store_n(&map_hook, fn, __ATOMIC_RELEASE); }
+
+// The graphics core lets go of what it still holds over the pages (a removed pool's spare) before they change
+static void map_changing(uint64_t a, uint64_t n) {
+    void (*fn)(uint64_t, uint64_t) = __atomic_load_n(&map_hook, __ATOMIC_ACQUIRE);
+    if (n && fn) fn(a, n);
 }
 
 static int prb_mode;
@@ -855,6 +864,7 @@ uint64_t mem_map_generation(void) { return __atomic_load_n(&map_gen, __ATOMIC_AC
 
 // Mapping changes thaw the regions they touch and run under frz_lock, so no freeze sees them half done.
 static void commit(uint64_t a, uint64_t n, const char *what) {
+    map_changing(a, n);
     frz_lock_take();
     thaw_range_locked(a, n, 3);
     __atomic_add_fetch(&map_gen, 1, __ATOMIC_RELEASE);
@@ -865,6 +875,7 @@ static void commit(uint64_t a, uint64_t n, const char *what) {
 
 static void decommit(uint64_t a, uint64_t n, const char *what) {
     if (thaw_hook && never_frozen(a, n)) thaw_hook(a, n);   // sealed pages become ordinary ones before they go
+    map_changing(a, n);
     frz_lock_take();
     thaw_range_locked(a, n, 3);
     __atomic_add_fetch(&map_gen, 1, __ATOMIC_RELEASE);

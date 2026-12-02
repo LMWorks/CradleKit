@@ -305,6 +305,7 @@ struct Backend {
     void (*pool_add)(void *self, uint64_t addr, uint64_t size, uint32_t flags);
     void (*pool_remove)(void *self, uint64_t addr);
     void (*written)(void *self, uint64_t addr, uint64_t size);
+    void (*memory_changing)(void *self, uint64_t addr, uint64_t size);   // NULL: nothing kept over guest pages
     void (*write_back)(void *self, uint64_t addr, uint64_t size);
     int (*may_write_back)(void *self, uint64_t addr, uint64_t size);   // NULL: always 1 (any thread, no lock)
     void (*destroy)(void *self);

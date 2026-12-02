@@ -902,7 +902,7 @@ void pool_remove_purges_images_test() {
     CgRegion rg = {0, 0, 0, 64, 64, 1};
     T_CHECK(cg_core_read_image(c, &im, &vw, &rg, px, 256, sizeof px));
     T_EQ_U64(px[0], 255);
-    T_EQ_U64(px[2], 128);
+    T_CHECK(px[2] == 127 || px[2] == 128);   // (0.5 in UNORM8: 127.5, which devices round either way)
     // Remove the pool (must purge im + reset bindless slot 7 to stand-ins), zero guest RAM, and re-add the pool
     cg_core_pool_remove(c, A(0));
     memset(mem, 0, MEM_BYTES);

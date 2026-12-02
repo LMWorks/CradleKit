@@ -338,6 +338,11 @@ void cg_core_write_back(CgCore *c, uint64_t addr, uint64_t size) {
     if (c->be && c->be->write_back) c->be->write_back(c->be->self, addr, size);
 }
 
+int cg_core_may_write_back(CgCore *c, uint64_t addr, uint64_t size) {
+    if (!c->be || !c->be->write_back) return 0;
+    return c->be->may_write_back ? c->be->may_write_back(c->be->self, addr, size) : 1;
+}
+
 void cg_core_texture(CgCore *c, uint32_t id, const CgImage *img, const CgView *view) { c->bt.set_texture(id, img, view); }
 void cg_core_sampler(CgCore *c, uint32_t id, const CgSampler *s) { c->bt.set_sampler(id, s); }
 

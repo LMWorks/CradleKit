@@ -1406,7 +1406,7 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
         if (!p.has_color[i]) continue;
         Img *im = vk_img_get(v, &p.color[i].img, 1);
         if (!im) continue;
-        im->gpu_written = 1;
+        vk_img_gpu_wrote(e.v, im);
         ca[i].imageView = vk_img_view(v, im, &p.color[i].view, 1);
         ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         ca[i].loadOp = p.load[i] == LOAD_CLEAR && !load ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -1422,7 +1422,7 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
     if (p.has_depth) {
         Img *im = vk_img_get(v, &p.depth.img, 1);
         if (im) {
-            im->gpu_written = 1;
+            vk_img_gpu_wrote(e.v, im);
             da = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             da.imageView = vk_img_view(v, im, &p.depth.view, 1);
             da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1564,7 +1564,7 @@ int msaa_to_one(Enc &e, const CgRecCopyImage *c, Img *s, Img *d, uint32_t s_laye
                           {{c->dr.x, c->dr.y, 0}, {c->dr.x + c->dr.w, c->dr.y + (int32_t)dh, 1}}};
         vkCmdBlitImage(e.cb, t->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, flt);
     }
-    d->gpu_written = 1;
+    vk_img_gpu_wrote(e.v, d);
     return 1;
 }
 
@@ -1680,7 +1680,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
                                {c->r.x, c->r.y, is3d ? c->r.z : 0},
                                {(uint32_t)c->r.w, (uint32_t)(c->r.h > 0 ? c->r.h : 1), is3d ? (uint32_t)c->r.d : 1}};
         vkCmdCopyBufferToImage(e.cb, b, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
-        im->gpu_written = 1;
+        vk_img_gpu_wrote(e.v, im);
         break;
     }
     case CG_REC_COPY_I2I: {
@@ -1715,7 +1715,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
                               {d->aspects, c->dv.base_level, d_layer, d3d ? 1u : n}, {c->dr.x, c->dr.y, d3d ? c->dr.z : 0},
                               {(uint32_t)c->sr.w, sh, (s3d || d3d) ? n : 1u}};
             vkCmdCopyImage(e.cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
-            d->gpu_written = 1;
+            vk_img_gpu_wrote(e.v, d);
             break;
         }
         if (s_samp > 1 && d_samp == 1 && !ds && same_extent && s->fmt == d->fmt && !s3d && !d3d) {
@@ -1723,7 +1723,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
                                  {d->aspects, c->dv.base_level, d_layer, n}, {c->dr.x, c->dr.y, 0},
                                  {(uint32_t)c->sr.w, sh, 1}};
             vkCmdResolveImage(e.cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rs);
-            d->gpu_written = 1;
+            vk_img_gpu_wrote(e.v, d);
             break;
         }
         if (s_samp > 1 && d_samp == 1 && !ds && !s3d && !d3d && !dst_compressed) {   // another format or size
@@ -1749,7 +1749,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
                                   {{c->dr.x, c->dr.y, dz}, {c->dr.x + c->dr.w, c->dr.y + (int32_t)dh, dz + 1}}};
                 vkCmdBlitImage(e.cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, flt);
             }
-            d->gpu_written = 1;
+            vk_img_gpu_wrote(e.v, d);
             break;
         }
         const uint32_t nl = s3d ? 1u : n;   // (both 3D: depth scales; both layered: n layers each)
@@ -1758,7 +1758,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
                           {d->aspects, c->dv.base_level, d_layer, nl},
                           {{c->dr.x, c->dr.y, d3d ? c->dr.z : 0}, {c->dr.x + c->dr.w, c->dr.y + (int32_t)dh, d3d ? c->dr.z + (int32_t)dd : 1}}};
         vkCmdBlitImage(e.cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, flt);
-        d->gpu_written = 1;
+        vk_img_gpu_wrote(e.v, d);
         break;
     }
     case CG_REC_CLEAR_IMAGE: {
@@ -1774,7 +1774,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
         VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, c->view.base_level, 1,
                                       im->d.target == 2 ? 0u : c->view.base_layer, 1};
         vkCmdClearColorImage(e.cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &rg);
-        im->gpu_written = 1;
+        vk_img_gpu_wrote(e.v, im);
         break;
     }
     case CG_REC_BARRIER: break;   // every transfer is followed by a full barrier already
@@ -2022,6 +2022,7 @@ void vk_execute(Vk *v, Batch &b) {
     // Keep at most one heavy batch in flight on the GPU: queuing multiple 100-600 ms command buffers trips Apple
     // Silicon's Metal command queue watchdog (VK_ERROR_DEVICE_LOST) and multiplies in-flight command memory.
     if (v->submitted && (b.s->passes.size() >= 68 || v->last_batch_ns >= 80000000ull)) vk_wait(v, v->submitted);
+    vk_img_write_back_mark(v);   // (before the GPU can write them: a CPU read from then on may need the write-back)
     plat_mutex_lock(&v->qlock);
     VkResult r = vkQueueSubmit2(v->q, 1, &si, VK_NULL_HANDLE);
     plat_mutex_unlock(&v->qlock);

@@ -344,6 +344,9 @@ void cg_core_present_acquire(CgCore *c);
 // capture's start): every image the GPU drew or copied into there is written back into its storage, waiting for the
 // GPU first. Colour images whose layout the core knows; others are left as they are.
 void cg_core_write_back(CgCore *c, uint64_t addr, uint64_t size);
+// Whether cg_core_write_back over [addr, addr + size) may have anything to do (0: certainly nothing). Any thread, no
+// lock, a few loads: a front end calls it before taking the lock that cg_core_write_back needs.
+int cg_core_may_write_back(CgCore *c, uint64_t addr, uint64_t size);
 
 // Reads a region of an image (level 0 of the view's first layer, or the region's layers) back as tightly packed
 // texels of its format, rows of row_bytes, images of img_bytes; waits for the GPU. 0 when the core has no such image

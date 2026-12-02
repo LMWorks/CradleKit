@@ -979,7 +979,16 @@ static void core_guest_written(uint64_t addr, uint64_t size) {
 }
 // The CPU reads pool storage (a capture's start, MemoryPoolInvalidateMappedRange): what the GPU wrote goes there first
 static void core_guest_read(uint64_t addr, uint64_t size) {
-    if (core) plat_mutex_lock(&submit_mu), cg_core_write_back(core, addr, size), plat_mutex_unlock(&submit_mu);
+    // (the check first, without the lock: a submit holds it for the whole of its recording, and every guest memcpy
+    // comes here; only reads of memory a GPU-written image lies in wait for it)
+    // memory a stale GPU-drawn image lies in wait for it, giving the virtual core up meanwhile (the lock, then the batch
+    // that drew the image), as around any blocking host wait, so the game's other threads run on
+    CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
+    if (c && cg_core_may_write_back(c, addr, size)) {
+        int away = kern_core_away();
+        plat_mutex_lock(&submit_mu), cg_core_write_back(c, addr, size), plat_mutex_unlock(&submit_mu);
+        kern_core_back(&away);
+    }
 }
 static void core_cpu_synced(uint64_t fence) { (void)fence; }
 static void core_nothing(void) {}

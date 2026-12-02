@@ -224,6 +224,7 @@ struct Backend {
     void (*pool_remove)(void *self, uint64_t addr);
     void (*written)(void *self, uint64_t addr, uint64_t size);
     void (*write_back)(void *self, uint64_t addr, uint64_t size);
+    int (*may_write_back)(void *self, uint64_t addr, uint64_t size);   // NULL: always 1 (any thread, no lock)
     void (*destroy)(void *self);
     const char *(*device_name)(void *self);
     // on the core's build thread (or the submitting one when it waits): the program's object from its translations

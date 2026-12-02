@@ -551,17 +551,67 @@ int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, 
     return 1;
 }
 
+// The 1 MiB granules [a, a + n) covers, in bits
+static void wb_set(uint64_t *bits, uint64_t a, uint64_t n) {
+    if (!n || a >= Vk::WB_LIMIT) return;
+    const uint64_t e = a + n > Vk::WB_LIMIT || a + n < a ? Vk::WB_LIMIT : a + n;
+    for (uint64_t g = a >> Vk::WB_SHIFT; g <= (e - 1) >> Vk::WB_SHIFT; g++) bits[g / 64] |= 1ull << (g % 64);
+}
+
+// Before a batch is submitted: where a stale image (one this batch or an earlier one drew, not copied back yet) lies.
+// The next map is built aside and stored a word at a time, so a reader never sees a word cleared that stays set.
+void vk_img_write_back_mark(Vk *v) {
+    memset(v->wb_next, 0, sizeof v->wb_next);
+    int any = 0;
+    for (auto &kv : v->imgs) {
+        const Img *im = kv.second;
+        if (!im->wb_stale || im->aspects != VK_IMAGE_ASPECT_COLOR_BIT) continue;
+        const PoolBuf *p = vk_mem_find(v, im->d.addr, im->d.size);
+        if (p && p->cpu_visible) wb_set(v->wb_next, im->d.addr, im->d.size), any = 1;
+    }
+    if (!any && !__atomic_load_n(&v->wb_any, __ATOMIC_RELAXED)) return;
+    for (size_t i = 0; i < sizeof v->wb_bits / sizeof v->wb_bits[0]; i++)
+        if (__atomic_load_n(&v->wb_bits[i], __ATOMIC_RELAXED) != v->wb_next[i])
+            __atomic_store_n(&v->wb_bits[i], v->wb_next[i], __ATOMIC_RELEASE);
+    __atomic_store_n(&v->wb_any, any, __ATOMIC_RELEASE);
+}
+
+int vk_may_write_back(const Vk *v, uint64_t addr, uint64_t size) {
+    if (!size || addr >= Vk::WB_LIMIT || !__atomic_load_n(&v->wb_any, __ATOMIC_ACQUIRE)) return 0;
+    const uint64_t e = addr + size > Vk::WB_LIMIT || addr + size < addr ? Vk::WB_LIMIT : addr + size;
+    for (uint64_t g = addr >> Vk::WB_SHIFT; g <= (e - 1) >> Vk::WB_SHIFT; g++)
+        if (__atomic_load_n(&v->wb_bits[g / 64], __ATOMIC_ACQUIRE) >> (g % 64) & 1) return 1;
+    return 0;
+}
+
+// The CPU reads [addr, addr + size): every stale colour image there is copied into its storage, after the batch that
+// last drew it (not the whole queue), and is not stale any more. An image whose storage the CPU wrote since keeps the
+// CPU's bytes, which are newer (the earlier Orbitals port's vk_be_guest_read: TotK reused a grass map's storage for new
+// data and memcpy'd that on; copying the old image back first handed the copy stale bytes).
 void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size) {
-    std::vector<uint8_t> tmp;
+    std::vector<Img *> todo;
+    uint64_t fence = 0;
     for (auto &kv : v->imgs) {
         Img *im = kv.second;
-        if (!im->gpu_written || im->dirty || im->aspects != VK_IMAGE_ASPECT_COLOR_BIT) continue;
+        if (!im->wb_stale || im->aspects != VK_IMAGE_ASPECT_COLOR_BIT) continue;
         if (!(addr < im->d.addr + im->d.size && im->d.addr < addr + size)) continue;
+        if (im->dirty) {   // (the CPU wrote the storage after the GPU drew: its bytes are the newest)
+            im->wb_stale = 0;
+            continue;
+        }
         const PoolBuf *p = vk_mem_find(v, im->d.addr, im->d.size);
         FormatInfo f = format_info(im->d.format);
         if (!p || !p->cpu_visible || !f.bpb || f.bw != 1) continue;
-        int is3d = im->d.target == 2;
-        for (uint32_t l = 0; l < (im->d.levels ? im->d.levels : 1); l++) {
+        todo.push_back(im);
+        if (im->wb_fence > fence) fence = im->wb_fence;
+    }
+    if (todo.empty()) return;
+    vk_wait(v, fence);   // the newest batch that drew one of them
+    std::vector<uint8_t> tmp;
+    for (Img *im : todo) {
+        FormatInfo f = format_info(im->d.format);
+        int is3d = im->d.target == 2, ok = 1;
+        for (uint32_t l = 0; l < (im->d.levels ? im->d.levels : 1) && ok; l++) {
             LevelLayout L;
             if (!level_layout(&im->d, l, &L)) break;
             uint32_t nz = is3d ? L.d : im->layers;
@@ -571,9 +621,10 @@ void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size) {
             memset(&vw, 0, sizeof vw);
             vw.base_level = (uint16_t)l, vw.target = 0xff;
             CgRegion r = {0, 0, 0, (int)L.w, (int)L.h, (int)nz};
-            if (!vk_img_read(v, &im->d, &vw, &r, tmp.data(), row, slice)) break;
-            cg_image_write_texels((uint8_t *)(uintptr_t)im->d.addr, &im->d, &vw, &r, tmp.data(), row, slice);
+            if (!vk_img_read(v, &im->d, &vw, &r, tmp.data(), row, slice)) ok = 0;
+            else cg_image_write_texels((uint8_t *)(uintptr_t)im->d.addr, &im->d, &vw, &r, tmp.data(), row, slice);
         }
+        if (ok) im->wb_stale = 0;
     }
 }
 
@@ -592,11 +643,11 @@ void vk_img_storage_writes(Vk *v, const CgShaderReflection *r, int64_t (*handle)
                 break;
             }
             const uint32_t id = handle_tex((uint64_t)h);
-            if (id < v->pool_img.size() && v->pool_img[id]) v->pool_img[id]->gpu_written = 1;
+            if (id < v->pool_img.size() && v->pool_img[id]) vk_img_gpu_wrote(v, v->pool_img[id]);
         }
         if (any) {   // the handle is not known on the CPU: every image a storage view of which the pools hold
             for (Img *im : v->pool_img)
-                if (im && im->storage) im->gpu_written = 1;
+                if (im && im->storage) vk_img_gpu_wrote(v, im);
             static int told;
             if (told++ < 4)
                 vk_log(v, "core: a stage stores into a storage image whose handle (c%u+%#x) the CPU does not see: every "

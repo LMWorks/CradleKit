@@ -116,6 +116,10 @@ struct Img {
     uint32_t layers;
     int dirty;           // its storage was written by the CPU: upload before use
     int gpu_written = 0; // drawn into or copied into by the GPU
+    // its storage is older than what the GPU drew (vk_img_write_back's to copy; cleared once copied, or when the CPU
+    // writes the storage, whose bytes are then the newest), and the batch that last drew it
+    uint8_t wb_stale = 0;
+    uint64_t wb_fence = 0;
     uint64_t last_frame = 0;   // Vk::frame_seq when last referenced (for idle eviction)
     uint32_t pool_ref = 0;     // number of descriptor-pool slots currently pointing to this image
     uint8_t astc_bw = 0, astc_bh = 0, astc_srgb = 0;   // ASTC transcoded (the device has no ASTC): the block size
@@ -368,6 +372,14 @@ struct Vk {
     std::unordered_map<uint64_t, uint64_t> img_failed;
     int fail_pool_upload = 0;   // (tests: CG_VK_FAIL_POOL_UPLOAD=1, a copy's first upload buffer cannot be made)
     uint64_t frame_seq = 0;   // incremented each batch for image LRU tracking
+    // Where an image the GPU wrote and the CPU may read back lies (vk_img_write_back's candidates), in 1 MiB granules of
+    // the guest's first TiB, set before each batch is submitted and never cleared: a CPU read outside them needs no
+    // write-back and no lock (vk_may_write_back)
+    static constexpr uint32_t WB_SHIFT = 20;
+    static constexpr uint64_t WB_LIMIT = 1ull << 40;
+    uint64_t wb_bits[(WB_LIMIT >> WB_SHIFT) / 64] = {};
+    uint64_t wb_next[(WB_LIMIT >> WB_SHIFT) / 64] = {};   // (vk_img_write_back_mark builds the next wb_bits here)
+    int wb_any = 0;                                       // a bit of wb_bits is set
     std::set<uint64_t> traced_pages;   // (diagnosis: the pages uploaded at the traced batch's start)
     VkDebugUtilsMessengerEXT dbg_messenger = VK_NULL_HANDLE;
 };
@@ -434,6 +446,14 @@ int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, 
 void vk_img_destroy_all(Vk *v);
 void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size);   // destroy cached images overlapping a removed pool
 uint64_t vk_img_evict(Vk *v, uint64_t target_bytes, int aggressive);   // evict idle mirrored images to reclaim VRAM
+// The GPU draws or copies into im in the batch being recorded: vk_img_write_back copies it into its storage before
+// the CPU reads there (after that batch)
+inline void vk_img_gpu_wrote(Vk *v, Img *im) {
+    im->gpu_written = 1, im->wb_stale = 1;
+    if (v->batch) im->wb_fence = v->batch->fence;
+}
+void vk_img_write_back_mark(Vk *v);                            // the images vk_img_write_back may copy, into wb_bits
+int vk_may_write_back(const Vk *v, uint64_t addr, uint64_t size);   // 0: no such image there (any thread, no lock)
 void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size);   // GPU-written colour images into their storage
 // A stage's stores into storage images through the descriptor pools (r->pooled: CG_SHADER_RES_IMAGE written): those
 // images marked gpu_written (never evicted, never uploaded again over the GPU's texels by the page tracking).

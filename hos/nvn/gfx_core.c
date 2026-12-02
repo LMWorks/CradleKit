@@ -269,19 +269,20 @@ static CgRecWriter w;
 static PlatMutex submit_mu = PLAT_MUTEX_INIT;
 
 // ---- queued operations
-// Texture and sampler entries and the CPU's writes into pools change only what the next submit sees, so the threads
+// Texture and sampler entries, new pools and the CPU's writes into pools change only what the next submit sees (a pool
+// is placed or imported when applied, with the bytes its pages hold then), so the threads
 // that make them do not take submit_mu (held by a submit for its whole recording, a dozen ms in a heavy frame): they
 // queue the operation, and whoever takes submit_mu next applies the queue first, in order (submit_lock). An operation
 // queued before a submit was called, which NVN requires of a texture before the submit that uses it, is applied
 // before that submit records; every other holder of submit_mu (pools, reads, presents) sees them applied too.
-enum { PEND_TEXTURE, PEND_TEXTURE_GONE, PEND_SAMPLER, PEND_WRITTEN };
+enum { PEND_TEXTURE, PEND_TEXTURE_GONE, PEND_SAMPLER, PEND_WRITTEN, PEND_POOL };
 typedef struct {
     uint8_t kind;
     uint32_t id;
     union {
         struct { CgImage img; CgView view; } tex;
         CgSampler samp;
-        struct { uint64_t addr, size; } range;
+        struct { uint64_t addr, size; uint32_t flags; } range;   // (flags: PEND_POOL's)
     } u;
 } PendOp;
 static PlatMutex pend_mu = PLAT_MUTEX_INIT;
@@ -319,6 +320,7 @@ static void pend_apply(void) {
         if (o->kind == PEND_TEXTURE) cg_core_texture(c, o->id, &o->u.tex.img, &o->u.tex.view);
         else if (o->kind == PEND_TEXTURE_GONE) cg_core_texture(c, o->id, NULL, NULL);
         else if (o->kind == PEND_SAMPLER) cg_core_sampler(c, o->id, &o->u.samp);
+        else if (o->kind == PEND_POOL) cg_core_pool_add_flags(c, o->u.range.addr, o->u.range.size, o->u.range.flags);
         else cg_core_written(c, o->u.range.addr, o->u.range.size);
     }
     pend_applied += n;
@@ -1195,9 +1197,27 @@ static int core_pool_init(pool_t *p) {
     if (p->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_PHYSICAL))
         rt_log("gfx: %s pool %#llx + %#llx (flags %#x)", p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL ? "virtual" : "physical",
                (unsigned long long)(uintptr_t)p->mem, (unsigned long long)p->size, p->flags);
-    submit_lock();
-    if (p->mem && p->size) cg_core_pool_add_flags(c, (uint64_t)(uintptr_t)p->mem, p->size, flags);
-    plat_mutex_unlock(&submit_mu);
+    if (!p->mem || !p->size) return 1;
+    // A pool whose storage the core may back with its own pages (CPU-visible, not texture-only: a placed map copies the
+    // pages' bytes, then maps the driver's memory over them) is added now, before the game writes into it: applied
+    // later from the queue, the copy raced the game's first writes, and the bytes written between the copy and the map
+    // were lost. Unreal writes shader code into a pool right after making it; Orbitals' shelter then had programs of
+    // zeros or old texels that failed to translate, and their draws were skipped.
+    if ((flags & CG_POOL_CPU_VISIBLE) && !(flags & CG_POOL_TEXTURE_ONLY)) {
+        submit_lock();
+        cg_core_pool_add_flags(c, (uint64_t)(uintptr_t)p->mem, p->size, flags);
+        plat_mutex_unlock(&submit_mu);
+        return 1;
+    }
+    // The others are queued, as the game's movie threads make pools every frame while a submit holds the lock; its
+    // finalize, the next submit and any other holder of the lock apply it first
+    {
+        PendOp o;
+        memset(&o, 0, sizeof o);
+        o.kind = PEND_POOL;
+        o.u.range.addr = (uint64_t)(uintptr_t)p->mem, o.u.range.size = p->size, o.u.range.flags = flags;
+        pend_push(&o);
+    }
     return 1;
 }
 // The GPU work submitted before the game finalized the pool is waited for here, without the submit lock: the removal

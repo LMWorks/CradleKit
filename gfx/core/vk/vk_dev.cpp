@@ -921,9 +921,11 @@ void vk_wait(Vk *v, uint64_t value) {
 }
 
 void vk_barrier_all(VkCommandBuffer cb) {
+    // The indirect command read named although MEMORY_READ covers it: Intel's Windows driver (31.0.101.4502, Iris Xe)
+    // otherwise lets a later vkCmdDrawIndirect read its arguments before a shader's writes to them land
     VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                           VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
+                           VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT};
     VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &mb, 0, nullptr, 0, nullptr};
     vkCmdPipelineBarrier2(cb, &di);
 }

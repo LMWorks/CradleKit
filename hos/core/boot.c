@@ -16,9 +16,7 @@
 #include "host.h"
 #include "cradlehos/hos.h"
 #include "platform.h"
-#ifdef __APPLE__
 #include "cradleio/cio_window.h"
-#endif
 
 // nn::init::Start as the SDK's version has it: (thread, arguments, loader_ready, module_inits, module_finis) in newer
 // SDKs; (thread, arguments, loader_ready, module_inits) in older ones (SDK 7.3: Raging Loop's sdk), which run the
@@ -240,6 +238,7 @@ static void boot_thread(void *arg) {
     (void)arg;
     boot_main();
 }
+#endif
 
 // Whether this run draws into a window: the graphics core's (hos/nvn/gfx_core.c; CORE_WINDOW=0 draws offscreen), and
 // none without a GPU (GPU=null, CORE_DEVICE=none)
@@ -248,24 +247,39 @@ static int window_wanted(void) {
     if ((gpu && !strcmp(gpu, "null")) || (dev && !strcmp(dev, "none"))) return 0;
     return !(w && !strcmp(w, "0"));
 }
-#endif
+
+// The player closed the window (the close button, Cmd-Q): end the process the way ExitProcess does (kernel/svc.c):
+// saves written, the exit hooks run, logs flushed
+static void window_closed(void *user) {
+    (void)user;
+    rt_log("boot: the window was closed; exiting");
+    fs_save_flush();
+    hos_run_exit_hooks();
+    fflush(NULL);
+    plat_exit(0);
+}
 
 void rt_boot(void) {
-#ifdef __APPLE__
+    // The window library is set up here, before the game's thread exists, so the graphics core finds it ready and the
+    // player's close ends the process (window_closed); the core's own cio_window_init then returns this one's result.
     // macOS runs AppKit, and with it SDL's video and the window's events, on the process's main thread only: the boot
     // and the guest's main thread move to a thread of their own (the main thread's 16 MiB stack) and the main thread
     // runs the window's event loop until the game ends the process (as DKB Recomp and the earlier Orbitals port do).
-    // The window library is set up here, before the game's thread exists, so the graphics core finds it ready.
+    // Elsewhere the library runs a window thread of its own.
     if (window_wanted()) {
         CioWindowConfig wc;
         memset(&wc, 0, sizeof wc);
         wc.backend = CIO_WINDOW_SDL, wc.title = plat_config.app_name, wc.width = 1280, wc.height = 720;
+        wc.on_close = window_closed;
+#ifdef __APPLE__
         if (cio_window_init(&wc)) {
             if (!plat_thread_spawn(boot_thread, NULL, "game", (size_t)16 << 20)) rt_fatal("boot: cannot start the game thread");
             cio_window_main_thread();   // does not return
         }
         rt_log("boot: no window (io/window did not start): the game runs on the main thread and draws offscreen");
-    }
+#else
+        if (!cio_window_init(&wc)) rt_log("boot: no window (io/window did not start): the game draws offscreen");
 #endif
+    }
     boot_main();
 }

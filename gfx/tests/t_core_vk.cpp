@@ -844,7 +844,42 @@ void guest_pages_2level_test() {
     probe(0x7a343ff000ull, p);   // removed pool -> unmapped -> zeros
     T_CHECK(p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0);
 
-    printf("t_core_vk: guest_pages_2level: ok (L1 boundary + L2/L1/>=1TiB misses + unmap)\n");
+    // A CPU-visible pool no command ever names, reached only through a pointer the shader reads from memory (two hops:
+    // c3 -> a pointer in the main pool -> the pool): it must be in the table from cg_core_pool_add on, not only once a
+    // command materializes it. LDC.64 R4, c[3][0x00]; LDG.E.64 R4, [R4.64]; LDG.E.128 R0, [R4.64]
+    {
+        Stage fs2 = make_stage(CG_SHADER_FRAGMENT, ph.b, {
+            {0xb82ull | G7 | 4ull << 16 | RZ << 24 | 0x0ull << 38 | 3ull << 54, 5ull << 9},
+            {0x381ull | G7 | 4ull << 16 | 4ull << 24, 1ull << 8 | 5ull << 9},
+            {0x381ull | G7 | 0ull << 16 | 4ull << 24, 1ull << 8 | 6ull << 9},
+        });
+        CgStageCode sc2[2] = {
+            {CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+            {CG_STAGE_FS, fs2.ctl.data(), fs2.code.data(), (uint32_t)fs2.code.size(), (uint32_t)fs2.ctl.size()}};
+        prog = cg_core_program(c, sc2, 2);
+        const size_t PSZ = 64 * 1024;
+#ifdef _WIN32
+        uint8_t *far_mem = (uint8_t *)_aligned_malloc(PSZ, 65536);
+#else
+        uint8_t *far_mem = (uint8_t *)aligned_alloc(65536, PSZ);
+#endif
+        memset(far_mem, 0, PSZ);
+        memcpy(far_mem + 0x100, col_lo, sizeof col_lo);
+        const uint64_t FAR = (uint64_t)(uintptr_t)far_mem;
+        T_CHECK(cg_core_pool_add_flags(c, FAR, PSZ, CG_POOL_CPU_VISIBLE));
+        const uint64_t PTR = UBO + 1024, far_ptr = FAR + 0x100;
+        memcpy(mem + PTR, &far_ptr, sizeof far_ptr);
+        probe(A(PTR), p);
+        T_CHECK(abs((int)p[0] - 255) <= 1 && abs((int)p[1] - 64) <= 1 && abs((int)p[2] - 128) <= 1 && p[3] == 255);
+        cg_core_pool_remove(c, FAR);
+#ifdef _WIN32
+        _aligned_free(far_mem);
+#else
+        free(far_mem);
+#endif
+    }
+
+    printf("t_core_vk: guest_pages_2level: ok (L1 boundary + L2/L1/>=1TiB misses + unmap + unnamed pool)\n");
     cg_core_destroy(c);
 }
 

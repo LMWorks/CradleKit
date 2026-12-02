@@ -144,8 +144,10 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags) {
     while (i < v->pools.size() && v->pools[i].addr < addr) i++;
     v->pools.insert(v->pools.begin() + (ptrdiff_t)i, p);
     // By default (v->lazy_pools), defer VkBuffer allocation until a buffer/transfer command actually uses the pool,
-    // so texture/render-target pools never duplicate their backing storage on unified-memory GPUs.
-    if (!v->lazy_pools && !v->pools[i].texture_only) materialize_pool(v, v->pools[i]);
+    // so texture/render-target pools never duplicate their backing storage on unified-memory GPUs. Not with the guest
+    // page table: a shader reaches a pool through pointers it reads from memory, without any command naming the pool,
+    // and an unmaterialized pool has no table entries (its reads would give zeros, its writes would be lost).
+    if ((!v->lazy_pools || v->gpages) && !v->pools[i].texture_only) materialize_pool(v, v->pools[i]);
 }
 
 void vk_mem_pool_remove(Vk *v, uint64_t addr) {

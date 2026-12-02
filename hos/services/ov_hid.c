@@ -38,6 +38,7 @@ static uint32_t supported_styles = STYLE_FULL_KEY | STYLE_HANDHELD;
 static uint32_t supported_ids = ~0u, disconnected;   // bits 0..7: npad ids 0..7, bit 8: handheld
 static int multi;                                     // ShowControllerSupport granted two or more players
 static int8_t assigned[CIO_MAX_PLAYERS] = {0, 1, 2, 3, 4, 5, 6, 7};
+static uint64_t style_events[BIT_HANDHELD + 1];       // BindNpadStyleSetUpdateEvent's event per npad id (as id_bit)
 static int32_t hold_type = 1, comm_mode, handheld_mode;   // hold type 1: horizontal (the SDK's default)
 static int64_t sampling = 1;
 
@@ -216,13 +217,26 @@ static void ov_swap(Cpu *c) {
     assigned[a] = assigned[b], assigned[b] = t;
     plat_mutex_unlock(&lock);
 }
+// The connections changed (a controller connected or disconnected, or player 1 moved between the handheld id and
+// No.1): every bound style-set update event is signalled, and the game reads the style sets again.
+static void styles_changed(void) {
+    uint64_t ev[BIT_HANDHELD + 1];
+    plat_mutex_lock(&lock);
+    memcpy(ev, style_events, sizeof ev);
+    plat_mutex_unlock(&lock);
+    for (int i = 0; i <= BIT_HANDHELD; i++)
+        if (ev[i]) kern_signal_system_event(ev[i]);
+}
+
 // void DisconnectNpad(const NpadIdType &)
 static void ov_disconnect(Cpu *c) {
     int bit = id_bit(*need_id(c, 0, "DisconnectNpad"));
     if (bit < 0) return;
     plat_mutex_lock(&lock);
+    int changed = !(disconnected >> bit & 1);
     disconnected |= 1u << bit;
     plat_mutex_unlock(&lock);
+    if (changed) styles_changed();
 }
 // Result GetNpadControllerColor(NpadControllerColor *main[, *sub], const NpadIdType &): a dark grey controller
 static void ov_color(Cpu *c) {
@@ -236,12 +250,18 @@ static void ov_color2(Cpu *c) {
     if (r) r[0] = 0xff323232u, r[1] = 0xff0f0f0fu;
     ret_x(c, 0);
 }
-// void BindNpadStyleSetUpdateEvent(const NpadIdType &, os::SystemEventType *, os::EventClearMode): signalled once,
-// for the connection the game finds at start; the style never changes afterwards
+// void BindNpadStyleSetUpdateEvent(const NpadIdType &, os::SystemEventType *, os::EventClearMode): signalled at once,
+// for the connection the game finds at start, and again whenever the connections change (styles_changed)
 static void ov_bind_style_event(Cpu *c) {
+    int bit = id_bit(*need_id(c, 0, "BindNpadStyleSetUpdateEvent"));
     uint64_t ev = arg_x(c, 1);
     if (!ev) return;
     kern_bind_system_event(c, ev, (int)arg_x(c, 2) == 1);
+    if (bit >= 0) {
+        plat_mutex_lock(&lock);
+        style_events[bit] = ev;
+        plat_mutex_unlock(&lock);
+    }
     kern_signal_system_event(ev);
 }
 
@@ -257,9 +277,14 @@ static void controller_support(Cpu *c, uint8_t *out, const int8_t *arg) {
     while (have < hi && (mask >> have & 1)) have++;
     int players = have >= lo ? have : 0;
     plat_mutex_lock(&lock);
-    if (players) multi = players > 1, disconnected = 0;
+    int changed = 0;
+    if (players) {
+        changed = multi != (players > 1) || disconnected;
+        multi = players > 1, disconnected = 0;
+    }
     uint32_t id = pad_id();
     plat_mutex_unlock(&lock);
+    if (changed) styles_changed();
     rt_log("hid: controller applet asks for %d-%d players, %d connected -> %d players", lo, hi, have, players);
     if (out) {
         memset(out, 0, 8);

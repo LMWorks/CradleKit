@@ -89,5 +89,20 @@ int main(void) {
     T_EQ_U64(buttons_of(0, 0), 1);
     call(ov_set_styles, STYLE_FULL_KEY | STYLE_HANDHELD, 0, 0);
 
+    // the style-set update event: signalled when bound, then on every change of the connections only
+    uint32_t id0 = 0, id1 = 1;
+    call(ov_bind_style_event, ptr(&id0), 0x1234, 1);
+    T_CHECK(signals == 1 && last_signal == 0x1234);
+    call(ov_disconnect, ptr(&id1), 0, 0);
+    T_CHECK(signals == 2 && last_signal == 0x1234);
+    call(ov_disconnect, ptr(&id1), 0, 0);   // already disconnected
+    T_EQ_U64(signals, 2);
+    int8_t arg[8] = {1, 1};
+    uint8_t res[8];
+    call(ov_controller_support, ptr(res), ptr(arg), 0);   // the applet reconnects No.2
+    T_CHECK(res[0] == 1 && signals == 3);
+    call(ov_controller_support, ptr(res), ptr(arg), 0);   // nothing changes
+    T_EQ_U64(signals, 3);
+
     return T_DONE();
 }

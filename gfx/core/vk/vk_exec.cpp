@@ -480,9 +480,11 @@ int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDescripto
 
 // a stage's descriptors from its reflection and the bound state
 struct Writes {
-    VkWriteDescriptorSet w[128];
-    VkDescriptorBufferInfo bi[128];
+    static constexpr uint32_t CAP = 512;
+    VkWriteDescriptorSet w[CAP];
+    VkDescriptorBufferInfo bi[CAP];
     uint32_t n = 0;
+    int bad = 0;   // a binding the shader uses was left unwritten (more than CAP, or nothing to give it)
 };
 
 void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) {
@@ -495,7 +497,11 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
     VkDescriptorBufferInfo *bi = wr.bi;
     uint32_t &n = wr.n;
     uint64_t maxu = v->props.limits.maxUniformBufferRange, align = v->props.limits.minUniformBufferOffsetAlignment;
-    for (uint32_t i = 0; i < r->resource_count && n < 128; i++) {
+    for (uint32_t i = 0; i < r->resource_count; i++) {
+        if (n >= Writes::CAP) {
+            wr.bad = 1;
+            break;
+        }
         const CgShaderResource &res = r->resources[i];
         VkWriteDescriptorSet &x = w[n];
         x = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, vp->binding_base[st] + res.binding, 0, 1};
@@ -554,12 +560,16 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
                                p->id, st, res.bank, res.offset, k ? "inline" : "not inline", k ? k->size : 0,
                                (unsigned long long)addr, size, addr && !vk_mem_find(v, addr, 1) ? " in no pool" : "");
                 }
-                if (!emu_alloc(e, 65536, &sink, 1)) continue;
+                if (!emu_alloc(e, 65536, &sink, 1)) {
+                    if (vp->use_desc_set) wr.bad = 1;   // (a fresh set's binding would stay undefined)
+                    continue;
+                }
                 bi[n] = {sink.b, sink.off, sink.size};
             }
         } else {
             // textures, images and texel buffers come through the descriptor pools (set CG_SHADER_POOL_SET), never here
             e.unsupported++;
+            if (vp->use_desc_set) wr.bad = 1;   // (a fresh set's binding would stay undefined)
             continue;
         }
         n++;
@@ -745,9 +755,15 @@ VkDescriptorSet alloc_set0(Vk *v, VkDescriptorSetLayout layout) {
             if (!vkAllocateDescriptorSets(v->dev, &ai, &ds)) return ds;
             f.desc_pool_cur++;
         }
-        VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096},
-                                      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192}};
-        VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 256, 2, ps};
+        if (attempt) break;   // (a fresh pool that cannot hold the set: give up, never grow without bound)
+        // every type a set 0 layout can carry (vk_prog.cpp desc_type), not only uniform and storage buffers
+        VkDescriptorPoolSize ps[6] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096},
+                                      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192},
+                                      {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1024},
+                                      {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1024},
+                                      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1024},
+                                      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024}};
+        VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 256, 6, ps};
         VkDescriptorPool dp = VK_NULL_HANDLE;
         if (vkCreateDescriptorPool(v->dev, &pi, nullptr, &dp)) return VK_NULL_HANDLE;
         f.desc_pools.push_back(dp);
@@ -755,28 +771,41 @@ VkDescriptorSet alloc_set0(Vk *v, VkDescriptorSetLayout layout) {
     return VK_NULL_HANDLE;
 }
 
-void bind_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, Writes &wr) {
+// 0: set 0 could not be given in full (the caller must not draw or dispatch with it: the shaders would read an unbound
+// or partly undefined set, which a GPU may fault on)
+int bind_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, Writes &wr) {
+    static int told;
+    if (wr.bad) {
+        if (told++ < 8) vk_log(e.v, "core: set 0 left incomplete (%u bindings written): the command is skipped", wr.n);
+        return 0;
+    }
     if (!vp->use_desc_set) {
         if (wr.n) vkCmdPushDescriptorSetKHR(e.cb, at, vp->layout, 0, wr.n, wr.w);
-        return;
+        return 1;
     }
     VkDescriptorSet ds = alloc_set0(e.v, vp->set[0]);
-    if (!ds) return;
+    if (!ds) {
+        if (told++ < 8) vk_log(e.v, "core: no descriptor set 0 for a program (%u bindings): the command is skipped", wr.n);
+        return 0;
+    }
     for (uint32_t i = 0; i < wr.n; i++) wr.w[i].dstSet = ds;
     if (wr.n) vkUpdateDescriptorSets(e.v->dev, wr.n, wr.w, 0, nullptr);
     vkCmdBindDescriptorSets(e.cb, at, vp->layout, 0, 1, &ds, 0, nullptr);
+    return 1;
 }
 
 // One push (or per-frame descriptor set bind) of a stage set's descriptors and its push constants at a bind point
-void push_set(Enc &e, const Program *p, const VkProg *vp, VkPipelineBindPoint at) {
+// 0: its set 0 could not be bound (bind_set0): the caller skips the command
+int push_set(Enc &e, const Program *p, const VkProg *vp, VkPipelineBindPoint at) {
     static thread_local Writes wr;
-    wr.n = 0;
+    wr.n = 0, wr.bad = 0;
     for (int st = 0; st < CG_STAGES; st++)
         if (vp->set_of[st] >= 0) push_stage(e, p, vp, st, wr);
-    bind_set0(e, vp, at, wr);
+    if (!bind_set0(e, vp, at, wr)) return 0;
     e.pools_bound[at == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0] = VK_NULL_HANDLE;   // (a push may have disturbed it)
     bind_pools(e, vp->layout, at);
     push_consts(e, vp);
+    return 1;
 }
 
 // The draw command itself (its index buffer bound); 0: not made (counted as skipped)
@@ -927,17 +956,19 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     if (store_prim != e.s.prim) vkCmdSetPrimitiveTopology(e.cb, topology(store_prim, &ok)), e.s.prim = store_prim;
     set_dynamic(e);
     vkCmdSetPrimitiveRestartEnable(e.cb, store_restart ? VK_TRUE : VK_FALSE);
+    int bound;
     if (standin) {   // (no vertex input: the stage pulls)
         if (!(v->statics & PS_VERTEX)) vkCmdSetVertexInputEXT(e.cb, 0, nullptr, 0, nullptr);
-        push_set(e, p, vp->pull, VK_PIPELINE_BIND_POINT_GRAPHICS);
+        bound = push_set(e, p, vp->pull, VK_PIPELINE_BIND_POINT_GRAPHICS);
         pull_unbind(e);
         e.b->standin_draws++;
     } else {
         set_vertex(e, p);
-        push_set(e, p, vp, VK_PIPELINE_BIND_POINT_GRAPHICS);
+        bound = push_set(e, p, vp, VK_PIPELINE_BIND_POINT_GRAPHICS);
     }
     vkCmdSetRasterizerDiscardEnable(e.cb, VK_TRUE);
-    if (!issue(e, h)) {
+    if (!bound || !issue(e, h)) {
+        if (!bound) e.b->draws_skipped++;
         memset(e.emu, 0, sizeof e.emu);
         e.dirty |= D_ALL, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
         return;
@@ -947,7 +978,7 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     v->cur_in_pass = 0;
     vk_barrier_all(e.cb);
     const uint64_t fg_before = v->flush_gen;
-    push_set(e, p, cs, VK_PIPELINE_BIND_POINT_COMPUTE);
+    bound = push_set(e, p, cs, VK_PIPELINE_BIND_POINT_COMPUTE);
     if (v->flush_gen != fg_before) {
         // A mid-batch flush reset e.cb before push_set recorded compute descriptors; re-emit all graphics state in step 3
         e.fgen = v->flush_gen, e.part_draws = 0;
@@ -955,6 +986,15 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
         e.pools_bound[0] = VK_NULL_HANDLE;
         e.s.prim = -1;
         memset(e.pushed_gen, 0, sizeof e.pushed_gen);
+    }
+    if (!bound) {   // (no compute set: the pass again for the draws after this one, this one skipped)
+        begin_rendering(e, *e.pass, 1);
+        memset(e.emu, 0, sizeof e.emu);
+        e.s.prim = -1, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
+        e.dirty |= D_ALL;
+        for (uint32_t &g : e.pushed_gen) g = 0;
+        e.b->draws_skipped++;
+        return;
     }
     vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cs->cs_pipe);
     vkCmdDispatch(e.cb, groups, I, inst);
@@ -970,8 +1010,8 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
                                                                                     : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     vkCmdSetPrimitiveRestartEnable(e.cb, VK_FALSE);
     if (!(v->statics & PS_VERTEX)) vkCmdSetVertexInputEXT(e.cb, 0, nullptr, 0, nullptr);
-    push_set(e, p, ds, VK_PIPELINE_BIND_POINT_GRAPHICS);
-    vkCmdDrawIndirect(e.cb, e.emu[3].b, e.emu[3].off, 1, 16);
+    if (push_set(e, p, ds, VK_PIPELINE_BIND_POINT_GRAPHICS)) vkCmdDrawIndirect(e.cb, e.emu[3].b, e.emu[3].off, 1, 16);
+    else e.b->draws_skipped++;
     // what the next draw finds bound is none of its own
     memset(e.emu, 0, sizeof e.emu);
     e.s.prim = -1, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
@@ -1011,7 +1051,10 @@ void dispatch(Enc &e, const CgRecHdr *h) {
     if (!d->ind && (d->x <= 0 || d->y <= 0 || d->z <= 0)) return;
     barrier(e);
     // push_set stages inline banks / sinks first (which may flush_midbatch and reset e.cb), so bind the pipeline after.
-    push_set(e, p, vp, VK_PIPELINE_BIND_POINT_COMPUTE);
+    if (!push_set(e, p, vp, VK_PIPELINE_BIND_POINT_COMPUTE)) {
+        e.dispatches_skipped++;
+        return;
+    }
     vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, vp->cs_pipe);
     if (d->ind) vkCmdDispatchIndirect(e.cb, ib, ioff);
     else vkCmdDispatch(e.cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
@@ -1092,7 +1135,7 @@ void draw(Enc &e, const CgRecHdr *h) {
     for (int st = 0; st < CG_STAGES; st++) changed |= vp->set_of[st] >= 0 && e.pushed_gen[st] != e.s.gen[st];
     if (changed) {
         static thread_local Writes wr;
-        wr.n = 0;
+        wr.n = 0, wr.bad = 0;
         for (int st = 0; st < CG_STAGES; st++)
             if (vp->set_of[st] >= 0) {
                 push_stage(e, p, vp, st, wr);
@@ -1106,7 +1149,12 @@ void draw(Enc &e, const CgRecHdr *h) {
                        wr.w[i].pBufferInfo ? (unsigned long long)wr.w[i].pBufferInfo->range : 0ull,
                        wr.w[i].pImageInfo ? (void *)wr.w[i].pImageInfo->imageView : nullptr,
                        wr.w[i].pImageInfo ? (void *)wr.w[i].pImageInfo->sampler : nullptr);
-        bind_set0(e, vp, VK_PIPELINE_BIND_POINT_GRAPHICS, wr);
+        if (!bind_set0(e, vp, VK_PIPELINE_BIND_POINT_GRAPHICS, wr)) {
+            for (uint32_t &g : e.pushed_gen) g = 0;   // (the next draw tries again)
+            if (standin) pull_unbind(e);
+            e.b->draws_skipped++;
+            return;
+        }
         if (e.pools_bound[0] != vp->layout) e.pools_bound[0] = VK_NULL_HANDLE;
         bind_pools(e, vp->layout, VK_PIPELINE_BIND_POINT_GRAPHICS);
         if (standin) {

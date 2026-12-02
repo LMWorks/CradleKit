@@ -41,6 +41,7 @@ As in `gfx/README.md`:
 | `swkbd/` | `swkbd.cpp` the core; `win32/swkbd_win32.cpp` the native dialog |
 | `audio/` | `audren.c` renderer, `audio_mixer.c`, `audio_effects.c`, `audio_reverb.c`, `audio_out.cpp` streams and devices |
 | `media/` | `media.cpp` the core, `bitstream.cpp`, `media_ffmpeg.cpp` (FFmpeg: software, Vulkan Video, D3D11VA, VA-API, VideoToolbox; the demuxer), `media_vpx.cpp` (libvpx), `darwin/media_vt.cpp` (VideoToolbox directly), `win32/media_mf.cpp` (Media Foundation), `win32/d3d11_vk.cpp` (D3D11 frames into Vulkan), `ps5/media_ps5.cpp` (the console's decoders), `deps/build_ffmpeg.sh`, `tests/make_clips.py` |
+| `ui/` | `ui_image.cpp` PNG and JPEG decoding, raw deflate; `ui_vendor.cpp` the vendored Dear ImGui (`imgui/`) and stb_image (`stb/`), unchanged, compiled as one unit (`build.txt`: `imgui/` on the include path) |
 | `third_party/SDL3/` | SDL 3.4.18's public headers (zlib); no SDL code |
 | `tests/` | `t_io_*` tests, `x_ps5_haptics.cpp` (the console probe, never run by the tests), `link_<target>.txt`, `support_<target>.c` (the SDL3 stand-in of the cross targets) |
 

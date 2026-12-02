@@ -1,0 +1,4 @@
+# How tools/build.py builds io/ui (its component_config reads this file). The vendored Dear ImGui and stb_image are
+# compiled through ui_vendor.cpp (one translation unit, so a game's build needs only this folder's top-level files and
+# the include folder below); their own back ends include "imgui.h" by name.
+include: imgui

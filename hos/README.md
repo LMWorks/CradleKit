@@ -35,7 +35,8 @@ A per-generation choice that is not a field yet (NVN 1 or NVN 2, the timestamp u
 | Path | What it is |
 |---|---|
 | `include/cradlehos/hos.h` | The public interface: `HosGame`, `hos_main`, `hos_on_exit`, the per-generation values |
-| `core/` | `hos_main.c` (the entry, logging, ticks, fatal errors, crash reports, `--selftest`), `boot.c` (the nn::init::Start driver, main.npdm), `hostfn.c` (host functions at synthetic guest addresses, `HOST_OVERRIDE` / `HOST_OBSERVER`), `patches.c` (the code patch sets), `cfg.c` (settings), `sha256.c`, `hooks.c` (weak defaults for parts not linked), `host.h` (the internal interface) |
+| `core/` | `hos_main.c` (the entry, logging, ticks, fatal errors, crash reports, `--selftest`), `boot.c` (the nn::init::Start driver, main.npdm), `hostfn.c` (host functions at synthetic guest addresses, `HOST_OVERRIDE` / `HOST_OBSERVER`), `patches.c` (the code patch sets), `cfg.c` (settings), `control.c` (the game's name and icon for the windows: the NACP and icon of the `.nup`, or
+`control.nacp` / `icon.jpg` beside the RomFS or ExeFS), `sha256.c`, `hooks.c` (weak defaults for parts not linked), `host.h` (the internal interface) |
 | `kernel/` | `kernel.c` (threads on virtual cores, preemption, synchronisation objects), `svc.c` (the SVC entry), `memory.c` (the guest address space, heap, alias region, QueryMemory, write watch) |
 | `loader/` | `loader.c`: NSO loading at the layout bases, dynamic linking with the overrides, `--probe-loader` |
 | `ipc/` | `ipc.c`: in-process HIPC/CMIF/TIPC, `sm:`, the service table (`IPC_SERVICE`) |

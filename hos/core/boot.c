@@ -317,7 +317,8 @@ static void window_closed(void *user) {
 // The window's configuration from the settings
 static void window_config(CioWindowConfig *wc) {
     memset(wc, 0, sizeof *wc);
-    wc->backend = CIO_WINDOW_SDL, wc->title = hos_game.name ? hos_game.name : plat_config.app_name;
+    wc->backend = CIO_WINDOW_SDL, wc->title = hos_title();   // the game's name and icon (control.c)
+    wc->icon_rgba = hos_icon(&wc->icon_w, &wc->icon_h);
     wc->width = 1280, wc->height = 720;
     const char *size = cfg_value("WINDOW_SIZE"), *mode = cfg_value("WINDOW_MODE");
     if (!parse_size(size, &wc->width, &wc->height) && *size) rt_log("boot: WINDOW_SIZE=%s is not WxH: 1280x720", size);

@@ -1182,6 +1182,68 @@ static void set_env(const char *name, const char *val) {
 #endif
 }
 
+// A linear image in guest memory at off: w x h texels of bpp bytes, depth slices (target 2) or layers
+CgImage lin_image(uint64_t off, uint32_t w, uint32_t h, uint32_t depth, uint32_t layers, uint32_t target, uint32_t format,
+                  uint32_t bpp, uint32_t samples = 1) {
+    CgImage i;
+    memset(&i, 0, sizeof i);
+    i.addr = A(off), i.width = w, i.height = h, i.depth = depth, i.layers = layers, i.levels = 1;
+    i.format = format, i.target = target, i.samples = samples, i.linear = 1, i.stride = w * bpp;
+    i.layer_size = (uint64_t)w * h * bpp * samples;
+    i.size = i.layer_size * (depth > layers ? depth : layers);
+    return i;
+}
+void copy_image(const CgImage &src, const CgImage &dst, CgRegion sr, CgRegion dr, int flags = 0) {
+    CgRecCopyImage *c = r.put<CgRecCopyImage>(CG_REC_COPY_I2I);
+    c->src = src, c->dst = dst, c->sv = whole(), c->dv = whole(), c->sr = sr, c->dr = dr, c->flags = flags;
+}
+
+// Copies between a 3D image and a 2D array (a LUT baked into layers, and back): each slice is a layer, the layered
+// side's first layer the region's z. The same format copies; another format blits slice by slice
+void copy_3d_layers_test() {
+    memset(mem, 0, MEM_BYTES);
+    const uint64_t VOL = 2 << 20, ARR = VOL + 0x10000, VOL2 = VOL + 0x20000, VOL3 = VOL + 0x30000, ARR16 = VOL + 0x40000;
+    CgImage vol = lin_image(VOL, 8, 8, 4, 1, 2, 0x25, 4), arr = lin_image(ARR, 8, 8, 1, 4, 4, 0x25, 4);
+    CgImage vol2 = lin_image(VOL2, 8, 8, 4, 1, 2, 0x25, 4), vol3 = lin_image(VOL3, 8, 8, 4, 1, 2, 0x25, 4);
+    CgImage arr16 = lin_image(ARR16, 8, 8, 1, 4, 4, 0x29, 8);   // RGBA16F
+    auto texel = [](uint32_t k) { return (uint32_t)(k * 40 + 10) | (uint32_t)(255 - k * 40) << 8 | k << 16 | 255u << 24; };
+    for (uint32_t k = 0; k < 4; k++)
+        for (uint32_t t = 0; t < 64; t++) {
+            uint32_t a = texel(k), b = ((k & 1) ? 0xffu : 0) | ((k & 2) ? 0xff00u : 0) | 0xffff0000u;
+            memcpy(mem + VOL + (k * 64 + t) * 4, &a, 4), memcpy(mem + VOL3 + (k * 64 + t) * 4, &b, 4);
+        }
+    dirty = 1;
+    CgCore *c = make(0);
+    r.start();
+    copy_image(vol, arr, CgRegion{0, 0, 0, 8, 8, 4}, CgRegion{0, 0, 0, 8, 8, 4});      // the 4 slices to 4 layers
+    copy_image(arr, vol2, CgRegion{0, 0, 1, 8, 8, 2}, CgRegion{0, 0, 2, 8, 8, 2});     // layers 1-2 to slices 2-3
+    copy_image(vol3, arr16, CgRegion{0, 0, 0, 8, 8, 4}, CgRegion{0, 0, 0, 8, 8, 4});   // another format: blits
+    submit(c);
+    static uint32_t px[4 * 64];
+    CgView vw = whole();
+    CgRegion all = {0, 0, 0, 8, 8, 4};
+    T_CHECK(cg_core_read_image(c, &arr, &vw, &all, (uint8_t *)px, 32, 256));
+    int ok = 1;
+    for (uint32_t k = 0; k < 4; k++) ok &= px[k * 64 + 9] == texel(k) && px[k * 64 + 63] == texel(k);
+    if (!ok) printf("t_core_vk: copy_3d_layers: 3D -> array layers %08x %08x %08x %08x\n", px[9], px[64 + 9], px[128 + 9], px[192 + 9]);
+    T_CHECK(ok);
+    T_CHECK(cg_core_read_image(c, &vol2, &vw, &all, (uint8_t *)px, 32, 256));
+    ok = px[9] == 0 && px[64 + 9] == 0 && px[128 + 9] == texel(1) && px[192 + 9] == texel(2);
+    if (!ok) printf("t_core_vk: copy_3d_layers: array -> 3D slices %08x %08x %08x %08x\n", px[9], px[64 + 9], px[128 + 9], px[192 + 9]);
+    T_CHECK(ok);
+    static uint16_t h[4 * 64 * 4];
+    T_CHECK(cg_core_read_image(c, &arr16, &vw, &all, (uint8_t *)h, 64, 512));
+    ok = 1;
+    for (uint32_t k = 0; k < 4; k++) {
+        const uint16_t *q = h + (k * 64 + 9) * 4;
+        ok &= q[0] == ((k & 1) ? 0x3c00 : 0) && q[1] == ((k & 2) ? 0x3c00 : 0) && q[2] == 0x3c00 && q[3] == 0x3c00;
+        if (!ok) printf("t_core_vk: copy_3d_layers: blit slice %u: %04x %04x %04x %04x\n", k, q[0], q[1], q[2], q[3]);
+    }
+    T_CHECK(ok);
+    printf("t_core_vk: copy_3d_layers: 3D <-> 2D array copies and blits by slice\n");
+    cg_core_destroy(c);
+}
+
 // Vertex input past the device's limits (CG_VK_MAX_VERTEX_INPUTS stands in for a device with 8 attributes and 8
 // streams, as Metal-based drivers have 31): a draw whose attributes come from stream 9 is skipped (counted), never
 // given to the device; the same draw from stream 1 draws
@@ -1810,6 +1872,7 @@ int main(void) {
     lazy_pool_test();
     vertex_limits_test(0);
     vertex_limits_test(1);
+    copy_3d_layers_test();
     standin_tests(0);
     standin_tests(1);
     prebuild_tests(0);

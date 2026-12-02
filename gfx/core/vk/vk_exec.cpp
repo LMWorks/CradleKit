@@ -1472,26 +1472,33 @@ void transfer(Enc &e, const CgRecHdr *h) {
         uint32_t sh = (uint32_t)(c->sr.h > 0 ? c->sr.h : 1), dh = (uint32_t)(c->dr.h > 0 ? c->dr.h : 1);
         uint32_t sd = (uint32_t)(c->sr.d > 0 ? c->sr.d : 1), dd = (uint32_t)(c->dr.d > 0 ? c->dr.d : 1);
         int s3d = s->d.target == 2, d3d = d->d.target == 2;
-        uint32_t s_layer = s3d ? 0u : c->sv.base_layer, d_layer = d3d ? 0u : c->dv.base_layer;
+        // A layered side's region starts at layer z past its view's (as a buffer copy's), and a copy covers n layers or
+        // slices: with one side 3D, the other's layers are its slices (Vulkan: the 2D side's layer count is the
+        // extent's depth)
+        const uint32_t n = sd < dd ? sd : dd;
+        uint32_t s_layer = s3d ? 0u : c->sv.base_layer + (uint32_t)(c->sr.z > 0 ? c->sr.z : 0);
+        uint32_t d_layer = d3d ? 0u : c->dv.base_layer + (uint32_t)(c->dr.z > 0 ? c->dr.z : 0);
+        if ((!s3d && s_layer + n > s->layers) || (!d3d && d_layer + n > d->layers)) {
+            e.unsupported++;
+            break;
+        }
         uint32_t s_samp = s->d.samples > 1 ? s->d.samples : 1, d_samp = d->d.samples > 1 ? d->d.samples : 1;
-        FormatInfo sf = format_info(c->src.format), df = format_info(c->dst.format);
+        FormatInfo df = format_info(c->dst.format);
         int dst_compressed = df.bw > 1 && (!d->astc_bw || d->astc_bc != 0);
-        int src_compressed = sf.bw > 1 && (!s->astc_bw || s->astc_bc != 0);
         int ds = s->aspects != VK_IMAGE_ASPECT_COLOR_BIT || d->aspects != VK_IMAGE_ASPECT_COLOR_BIT;
         int same_extent = (uint32_t)c->sr.w == (uint32_t)c->dr.w && sh == dh && s->aspects == d->aspects;
-        if ((src_compressed || dst_compressed || ds || (s_samp > 1 && s_samp == d_samp)) && same_extent && s->fmt == d->fmt &&
-            (!s3d || !d3d || sd == dd)) {
-            uint32_t copy_d = (s3d || d3d) ? (sd < dd ? sd : dd) : 1u;
-            VkImageCopy cp = {{s->aspects, c->sv.base_level, s_layer, 1}, {c->sr.x, c->sr.y, s3d ? c->sr.z : 0},
-                              {d->aspects, c->dv.base_level, d_layer, 1}, {c->dr.x, c->dr.y, d3d ? c->dr.z : 0},
-                              {(uint32_t)c->sr.w, sh, copy_d}};
+        // the same format and extent (any format, samples alike) is a copy: texels as they are, layers to slices
+        if (s_samp == d_samp && same_extent && s->fmt == d->fmt && (!s3d || !d3d || sd == dd)) {
+            VkImageCopy cp = {{s->aspects, c->sv.base_level, s_layer, s3d ? 1u : n}, {c->sr.x, c->sr.y, s3d ? c->sr.z : 0},
+                              {d->aspects, c->dv.base_level, d_layer, d3d ? 1u : n}, {c->dr.x, c->dr.y, d3d ? c->dr.z : 0},
+                              {(uint32_t)c->sr.w, sh, (s3d || d3d) ? n : 1u}};
             vkCmdCopyImage(e.cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
             d->gpu_written = 1;
             break;
         }
         if (s_samp > 1 && d_samp == 1 && !ds && same_extent && s->fmt == d->fmt && !s3d && !d3d) {
-            VkImageResolve rs = {{s->aspects, c->sv.base_level, s_layer, 1}, {c->sr.x, c->sr.y, 0},
-                                 {d->aspects, c->dv.base_level, d_layer, 1}, {c->dr.x, c->dr.y, 0},
+            VkImageResolve rs = {{s->aspects, c->sv.base_level, s_layer, n}, {c->sr.x, c->sr.y, 0},
+                                 {d->aspects, c->dv.base_level, d_layer, n}, {c->dr.x, c->dr.y, 0},
                                  {(uint32_t)c->sr.w, sh, 1}};
             vkCmdResolveImage(e.cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rs);
             d->gpu_written = 1;
@@ -1507,9 +1514,22 @@ void transfer(Enc &e, const CgRecHdr *h) {
             vkGetPhysicalDeviceFormatProperties(v->pd, s->fmt, &fp);
             if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) flt = VK_FILTER_LINEAR;
         }
-        VkImageBlit bl = {{s->aspects, c->sv.base_level, s_layer, 1},
+        if (s3d != d3d) {   // a blit between a 3D image and layers: one a slice (both sides' layer counts 1 then)
+            for (uint32_t k = 0; k < n; k++) {
+                const int32_t sz = s3d ? c->sr.z + (int32_t)k : 0, dz = d3d ? c->dr.z + (int32_t)k : 0;
+                VkImageBlit bl = {{s->aspects, c->sv.base_level, s3d ? 0u : s_layer + k, 1},
+                                  {{c->sr.x, c->sr.y, sz}, {c->sr.x + c->sr.w, c->sr.y + (int32_t)sh, sz + 1}},
+                                  {d->aspects, c->dv.base_level, d3d ? 0u : d_layer + k, 1},
+                                  {{c->dr.x, c->dr.y, dz}, {c->dr.x + c->dr.w, c->dr.y + (int32_t)dh, dz + 1}}};
+                vkCmdBlitImage(e.cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, flt);
+            }
+            d->gpu_written = 1;
+            break;
+        }
+        const uint32_t nl = s3d ? 1u : n;   // (both 3D: depth scales; both layered: n layers each)
+        VkImageBlit bl = {{s->aspects, c->sv.base_level, s_layer, nl},
                           {{c->sr.x, c->sr.y, s3d ? c->sr.z : 0}, {c->sr.x + c->sr.w, c->sr.y + (int32_t)sh, s3d ? c->sr.z + (int32_t)sd : 1}},
-                          {d->aspects, c->dv.base_level, d_layer, 1},
+                          {d->aspects, c->dv.base_level, d_layer, nl},
                           {{c->dr.x, c->dr.y, d3d ? c->dr.z : 0}, {c->dr.x + c->dr.w, c->dr.y + (int32_t)dh, d3d ? c->dr.z + (int32_t)dd : 1}}};
         vkCmdBlitImage(e.cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, flt);
         d->gpu_written = 1;

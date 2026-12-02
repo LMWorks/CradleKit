@@ -213,6 +213,7 @@ struct Vk {
     // Mesh draws (CG_REC_DRAW_MESH): VK_EXT_mesh_shader's mesh stage (has_mesh) and task stage (has_task), not taken with
     // CgCoreConfig.no_mesh_shaders; the workgroup limits of a direct draw (x with a task stage, x without, the totals)
     int has_mesh = 0, has_task = 0;
+    int has_load_none = 0;   // VK_KHR/EXT_load_store_op_none: LOAD_OP_NONE
     uint32_t mesh_max_task_x = 0, mesh_max_task_total = 0, mesh_max_mesh_x = 0, mesh_max_mesh_total = 0;
     // NVN 2's indirect mesh records ({count, first}) as Vulkan's {x, y, z}, written before the pass that draws them
     // (vk_exec.cpp mesh_convert): a device-local ring, taken round

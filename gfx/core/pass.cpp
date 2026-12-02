@@ -227,9 +227,12 @@ struct Builder {
         for (uint32_t i = 0; i < p.ncolor && i < 8; i++)
             if (p.has_color[i] && (st.chmask >> (4 * i) & 0xf)) p.wrote[i] = 1;
         if (!p.has_depth) return;
+        if (!st.ds_known || st.ds[0] || st.ds[3]) p.read_ds = 1;
         if (!st.ds_known || (st.ds[0] && st.ds[1])) p.wrote_depth = 1;
         if (!st.ds_known || (st.ds[3] && ((st.stencil_wmask[0] | st.stencil_wmask[1]) & 0xff))) p.wrote_stencil = 1;
     }
+    // (a kept colour attachment is not read either: a channel mask of 0 also leaves its blending out; a kept depth
+    // attachment is not read when no draw tests depth or stencil: then LOAD_OP_NONE, where the device has it)
     // slot CG_MAX_COLOR: depth and stencil
     static int pass_keeps(const Pass &p, uint32_t slot) {
         if (slot < CG_MAX_COLOR) return p.load[slot] == LOAD_LOAD && !p.wrote[slot];

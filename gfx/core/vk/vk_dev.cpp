@@ -383,6 +383,9 @@ int vk_dev_init(Vk *v, const char **why) {
     if (v->window) dext.push_back("VK_KHR_swapchain");
     v->has_uint8_index = has_ext(ex, "VK_EXT_index_type_uint8") || has_ext(ex, "VK_KHR_index_type_uint8");
     if (v->has_uint8_index) dext.push_back(has_ext(ex, "VK_KHR_index_type_uint8") ? "VK_KHR_index_type_uint8" : "VK_EXT_index_type_uint8");
+    // LOAD_OP_NONE for an attachment a pass neither reads nor writes (pass.cpp "Store actions"), where the device has it
+    v->has_load_none = has_ext(ex, "VK_KHR_load_store_op_none") || has_ext(ex, "VK_EXT_load_store_op_none");
+    if (v->has_load_none) dext.push_back(has_ext(ex, "VK_KHR_load_store_op_none") ? "VK_KHR_load_store_op_none" : "VK_EXT_load_store_op_none");
     VkPhysicalDeviceIndexTypeUint8FeaturesEXT u8 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT};
     u8.indexTypeUint8 = VK_TRUE;
     // the rarer instructions' features (CgShaderHost): fragment barycentrics (LDTRAM), 64-bit shared atomics (ATOMS .64,

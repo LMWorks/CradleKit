@@ -1615,7 +1615,8 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
         if (!keep) vk_img_gpu_wrote(e.v, im);   // (one the pass does not write: nothing new to write back)
         ca[i].imageView = vk_img_view(v, im, &p.color[i].view, 1);
         ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        ca[i].loadOp = p.load[i] == LOAD_CLEAR && !load ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        ca[i].loadOp = p.load[i] == LOAD_CLEAR && !load ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                       : keep && v->has_load_none ? VK_ATTACHMENT_LOAD_OP_NONE : VK_ATTACHMENT_LOAD_OP_LOAD;
         ca[i].storeOp = keep ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
         if (format_info(p.color[i].img.format).kind == FMT_COLOR_INT) memcpy(ca[i].clearValue.color.uint32, p.clear[i].u, 16);
         else memcpy(ca[i].clearValue.color.float32, p.clear[i].f, 16);
@@ -1635,9 +1636,11 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
             da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
             da.loadOp = p.load_depth == LOAD_CLEAR && !load ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
             da.storeOp = keep ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
+            if (keep && !p.read_ds && v->has_load_none) da.loadOp = VK_ATTACHMENT_LOAD_OP_NONE;
             da.clearValue.depthStencil = {p.clear_depth, p.clear_stencil};
             sa = da;
-            sa.loadOp = p.load_stencil == LOAD_CLEAR && !load ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+            sa.loadOp = p.load_stencil == LOAD_CLEAR && !load ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                        : keep && !p.read_ds && v->has_load_none ? VK_ATTACHMENT_LOAD_OP_NONE : VK_ATTACHMENT_LOAD_OP_LOAD;
             if (im->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &da;
             if (im->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &sa;
             uint32_t nl = vk_img_view_layers(im, &p.depth.view, 1);

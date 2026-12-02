@@ -197,6 +197,7 @@ struct Pass {
     // Attachments the pass may write (a draw's channel mask, depth or stencil writes, a clear): one loaded and never
     // written is stored with STORE_OP_NONE, its memory left as it was (pass.cpp, "Store actions")
     uint8_t wrote[CG_MAX_COLOR], wrote_depth, wrote_stencil;
+    uint8_t read_ds;          // a draw may test depth or stencil (reads the depth attachment's tiles)
     uint8_t begun_by;        // SPLIT_*: why the pass before it ended (SPLIT_NONE: it is the batch's first)
     // SPLIT_DEP: the work that ended the pass before, the range of it that met that pass, and what it met
     uint16_t split_op;

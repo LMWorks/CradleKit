@@ -1631,10 +1631,16 @@ void standin_tests(int pipelines) {
 // pipelines; a second prebuild from that cache dir finds every pipeline in the driver's cache (nothing compiled, the
 // cache file the same size) and a run drawing from that cache dir draws the same picture
 int64_t size_of(const std::string &path) { return plat_file_size(path.c_str()); }
+// The cache folders' names: the process id alone is reused (often on Windows), and a folder an earlier run left behind
+// would hand this run its caches (the ASTC transcode found where a miss is checked)
+unsigned long long run_id() {
+    static unsigned long long id = plat_now_ns();
+    return id;
+}
 void prebuild_tests(int pipelines) {
     char base[256];
-    snprintf(base, sizeof base, "%s/t_core_vk_prebuild_%d_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid(),
-             pipelines);
+    snprintf(base, sizeof base, "%s/t_core_vk_prebuild_%d_%llx_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp",
+             (int)getpid(), run_id(), pipelines);
     std::string run = std::string(base) + "/run", pre = std::string(base) + "/pre";
     static uint8_t first[64 * 256], last[64 * 256];
     CgCoreFrameStats st;
@@ -2199,7 +2205,8 @@ int main(void) {
     storage_writes_test();
     {   // a fresh cache folder per run
         char dir[256];
-        snprintf(dir, sizeof dir, "%s/t_core_vk_cache_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
+        snprintf(dir, sizeof dir, "%s/t_core_vk_cache_%d_%llx", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid(),
+                 run_id());
         if (!astc_native) astc_bc(0, dir), astc_bc(1, dir);
     }
     return T_DONE();

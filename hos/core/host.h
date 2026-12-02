@@ -215,6 +215,9 @@ uint64_t ldr_symbol(const char *name);                     // exported definitio
 void hos_musl_clock_hooks(const char *when);
 uint64_t ldr_plt_stub(const char *module, const char *name); // PLT stub whose GOT slot holds name, 0 if none
 const char *ldr_describe(uint64_t a, char *buf, int n);    // "main+0x1234 (symbol+0x10)", "host <name>", or the address
+// ---- engine facts (core/engine_ue.c; lift/rt/engine_facts.h, hos/engines/README.md)
+uint64_t engine_fact(const char *name, const char **module);   // guest address of the named fact, 0 if none
+void engine_ue_present(void);                              // every present: Unreal's console variables (UE_FPS, ...)
 uint8_t *ldr_read_verified(const char *dir, const char *file, size_t *len);   // whole file, SHA-256 checked against
                                                            // modules.c (fatal on mismatch); free() it
 

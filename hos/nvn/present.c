@@ -109,6 +109,7 @@ void frame_step_present(uint64_t display_ns, int interval) {
         atomic_store_explicit(&world_us, w + (int64_t)step, memory_order_relaxed);
     }
     if (rt_trace & RT_TRACE_PERF) speed_report(display_ns, interval);
+    engine_ue_present();   // core/engine_ue.c: Unreal's console variables the settings ask for
 }
 
 // ---- --seconds S and shots

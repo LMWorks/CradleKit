@@ -37,7 +37,7 @@ A per-generation choice that is not a field yet (NVN 1 or NVN 2, the timestamp u
 | `include/cradlehos/hos.h` | The public interface: `HosGame`, `hos_main`, `hos_on_exit`, the per-generation values |
 | `core/` | `hos_main.c` (the entry, logging, ticks, fatal errors, crash reports, `--selftest`), `boot.c` (the nn::init::Start driver, main.npdm), `hostfn.c` (host functions at synthetic guest addresses, `HOST_OVERRIDE` / `HOST_OBSERVER`), `patches.c` (the code patch sets), `cfg.c` (settings), `settings.c` (the settings window before the game: its rows from the table, what the player changed into the
 store), `control.c` (the game's name and icon for the windows: the NACP and icon of the `.nup`, or
-`control.nacp` / `icon.jpg` beside the RomFS or ExeFS), `sha256.c`, `hooks.c` (weak defaults for parts not linked), `host.h` (the internal interface) |
+`control.nacp` / `icon.jpg` beside the RomFS or ExeFS), `sha256.c`, `hooks.c` (weak defaults for parts not linked), `engine_ue.c` (the engine facts a lifted module registers, and Unreal's console variables the settings ask for: hos/engines/README.md), `host.h` (the internal interface) |
 | `kernel/` | `kernel.c` (threads on virtual cores, preemption, synchronisation objects), `svc.c` (the SVC entry), `memory.c` (the guest address space, heap, alias region, QueryMemory, write watch) |
 | `loader/` | `loader.c`: NSO loading at the layout bases, dynamic linking with the overrides, `--probe-loader` |
 | `ipc/` | `ipc.c`: in-process HIPC/CMIF/TIPC, `sm:`, the service table (`IPC_SERVICE`) |
@@ -56,7 +56,7 @@ camera's sensitivity, 0 = off: the cursor is never captured), `LANG`,
 fullscreen; F11 saves it), `WINDOW_DISPLAY` (the monitor, 0 the system's choice), `MUTE_BACKGROUND` (silent out of
 focus), `PAD_BACKGROUND` (controllers count out of focus; 0 by default, as nxnative), `GRAPHICS_SCALE` (Switch 2 graphics scale tier, 0 the default), `APP_POOL`, `ASYNC_PREEMPT`, `FREE_CORES`, `STALL_DUMP`, `SPIN`, `SPIN_HANDOFF_US`,
 `SCHED_HANDOFF`, `CORE_DIAG`, `CORE_WAITS`, `MUTEX_SPIN`, `HEAP_LAZY`, `FRZ_LAZY`, `REEXEC`, `SVC_SLOW`,
-`HOSTFN_FAST`, `SHARED_FONTS`, `EXEFS`, `ROMFS` (a folder or a `.nup`), `PROFILE_DIR`, `MOVIE_DEVICE` (`own`: io/media picks its devices), `MOVIE_DECODER` (`software`: every video codec in software, for `movie::Decoder` and `nn::codec` alike); the capture's `CAPTURE`, `CAPTURE_AT`, `CAPTURE_FRAMES`,
+`HOSTFN_FAST`, `SHARED_FONTS`, `EXEFS`, `ROMFS` (a folder or a `.nup`), `PROFILE_DIR`, `MOVIE_DEVICE` (`own`: io/media picks its devices), `MOVIE_DECODER` (`software`: every video codec in software, for `movie::Decoder` and `nn::codec` alike), `UE_FPS`, `UE_TEXTURE_POOL` (Unreal's frame limit and texture pool, `core/engine_ue.c`); the capture's `CAPTURE`, `CAPTURE_AT`, `CAPTURE_FRAMES`,
 `CAPTURE_IMAGE`, `CAPTURE_VERIFY`, `CAPTURE_GPU`, `CAPTURE_SCOPE`, `REPLAY_SERIAL` (`nvn/cap_hos.c`).
 
 ### The settings window

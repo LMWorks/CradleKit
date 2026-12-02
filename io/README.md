@@ -34,6 +34,7 @@ As in `gfx/README.md`:
 | `include/cradleio/cio_input.h` | Ids, bindings, gates, six-axis fusion, HD rumble encoding, scripts, the input system |
 | `include/cradleio/cio_swkbd.h` | `nn::swkbd::ShowKeyboard` |
 | `include/cradleio/cio_audio.h` | Output streams, the audio renderer, IAudioDevice's state |
+| `include/cradleio/cio_ui.h` | The settings window before the game, image decoding |
 | `include/cradleio/cio_media.h` | Video and audio decoding streams, GPU frames, the demuxer, the per-game codec list (`media/README.md`) |
 | `core/` | Version, hooks; `ps5_sce.h` (the console calls the homebrew SDK does not declare, AudioOut2 included) |
 | `window/` | `window.cpp` the core; `window_sdl.cpp`, `ps5/window_ps5.cpp`, `window_fake.cpp` back ends; `win32/window_win32.cpp` the Windows helpers SDL lacks |
@@ -41,7 +42,7 @@ As in `gfx/README.md`:
 | `swkbd/` | `swkbd.cpp` the core; `win32/swkbd_win32.cpp` the native dialog |
 | `audio/` | `audren.c` renderer, `audio_mixer.c`, `audio_effects.c`, `audio_reverb.c`, `audio_out.cpp` streams and devices |
 | `media/` | `media.cpp` the core, `bitstream.cpp`, `media_ffmpeg.cpp` (FFmpeg: software, Vulkan Video, D3D11VA, VA-API, VideoToolbox; the demuxer), `media_vpx.cpp` (libvpx), `darwin/media_vt.cpp` (VideoToolbox directly), `win32/media_mf.cpp` (Media Foundation), `win32/d3d11_vk.cpp` (D3D11 frames into Vulkan), `ps5/media_ps5.cpp` (the console's decoders), `deps/build_ffmpeg.sh`, `tests/make_clips.py` |
-| `ui/` | `ui_image.cpp` PNG and JPEG decoding, raw deflate; `ui_vendor.cpp` the vendored Dear ImGui (`imgui/`) and stb_image (`stb/`), unchanged, compiled as one unit (`build.txt`: `imgui/` on the include path) |
+| `ui/` | `ui_settings.cpp` the settings window before the game (rows handed in, values handed back; Dear ImGui on SDL_Renderer, software-drawn on macOS); `ui_image.cpp` PNG and JPEG decoding, raw deflate; `ui_vendor.cpp` the vendored Dear ImGui (`imgui/`) and stb_image (`stb/`), unchanged, compiled as one unit (`build.txt`: `imgui/` on the include path) |
 | `third_party/SDL3/` | SDL 3.4.18's public headers (zlib); no SDL code |
 | `tests/` | `t_io_*` tests, `x_ps5_haptics.cpp` (the console probe, never run by the tests), `link_<target>.txt`, `support_<target>.c` (the SDL3 stand-in of the cross targets) |
 

@@ -107,7 +107,8 @@ Checked on hand-made stages (`tests/t_shader_api.c`) and on Raging Loop 1.0.0's 
 
 **Decoder.** An instruction is 128 bits (`decode.h`): opcode 0-11 (ALU families by the low 9 bits, the operand form in
 9-11), guard 12-15, Rd 16, Ra 24, the second source by the form at 32 (register, uniform register, 32-bit immediate,
-`c[bank][offset]`, or `cx[UR]` bindless), Rc 64, the modifiers above. Field positions and semantics are nxnative's
+`c[bank][offset]`, or `cx[UR]` bindless: the pair a handle in the hardware's layout, address >> 4 in bits 0-44 and size
+>> 4 above, when a bit at 45 or above is set, else a plain address), Rc 64, the modifiers above. Field positions and semantics are nxnative's
 patched Ryujinx (`DecoderAmpere.cs`, `InstEmitAmpere*.cs`, MIT; after Mesa NAK's `sm70_encode.rs`), where it and Eden
 agree the semantics are Eden's Maxwell ones (rounding and denormal controls, F2I's bounds, the texture forms); each file
 names its sources. The lowering's empirical rules that still apply (bank 24 read as 17, the LDS and LDSM subgroup

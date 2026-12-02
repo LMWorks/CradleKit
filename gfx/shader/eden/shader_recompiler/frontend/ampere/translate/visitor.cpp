@@ -202,10 +202,15 @@ IR::U32 Visitor::BindlessCbuf(u32 ureg, const IR::U32& index, s32 offset) {
     if ((ureg & 63) == URZ) {
         return ir.Imm32(0);
     }
-    // The address, 49 bits: (handle & (2^45 - 1)) << 4
+    // The pair is a handle in the hardware's layout (as NVK's nvk_bindless_cbuf): bits 0-44 the address >> 4, bits
+    // 45-63 the size >> 4, so a handle of any size has a bit at 45 or above; or a plain GPU address, which has none
+    // (the {address, size} entries the front end writes in compute c0). A handle's address is (handle & (2^45 - 1))
+    // << 4, a plain address is itself (nxnative shaders.md "Bindless constant buffer handles in the hardware's layout")
     const IR::U32 lo{UR(ureg)}, hi{UR(ureg + 1)};
+    const IR::U64 plain{ir.PackUint2x32(ir.CompositeConstruct(lo, hi))};
     const IR::U64 handle{ir.PackUint2x32(ir.CompositeConstruct(lo, ir.BitwiseAnd(hi, ir.Imm32(0x1fff))))};
-    const IR::U64 base{ir.ShiftLeftLogical(handle, ir.Imm32(4))};
+    const IR::U1 is_handle{ir.INotEqual(ir.ShiftRightLogical(hi, ir.Imm32(13)), ir.Imm32(0))};
+    const IR::U64 base{ir.Select(is_handle, ir.ShiftLeftLogical(handle, ir.Imm32(4)), plain)};
     const IR::U32 at{ir.IAdd(index, ir.Imm32(offset))};
     const IR::U64 address{ir.IAdd(base, ir.UConvert(64, at))};
     return ir.LoadGlobal32(address);

@@ -2,7 +2,9 @@
 // NVN 2's driver banks on hand-made stages (no game code). The compute c0 layout (cradlegfx/nvn2_layout.h): every push
 // block rounded to 16 bytes, then the uniform and storage entries and the four handle runs (textures, separate
 // textures, separate samplers, images), the end checked against the control section's +0xba; a compute stage whose
-// storage entry lies past a second push block is translated with that entry as its buffer's address.
+// storage entry lies past a second push block is translated with that entry as its buffer's address. A bindless
+// constant buffer read (cx[UR][offset]) takes its pair as a handle in the hardware's layout only when a bit at 45 or
+// above is set, else as a plain address (a run-time choice: OpSelect).
 // From C, so the interface is checked to be C.
 #include <stdlib.h>
 #include <string.h>
@@ -95,8 +97,40 @@ static void storage_entry_test(void) {
     cg_shader_free(r);
 }
 
+static int has_op(const uint32_t *spv, size_t words, uint32_t opcode) {
+    for (size_t at = 5; at < words;) {
+        const uint32_t n = spv[at] >> 16;
+        if ((spv[at] & 0xffff) == opcode) return 1;
+        if (!n) break;
+        at += n;
+    }
+    return 0;
+}
+
+// ULDC.64 UR4, c[0][0x20]; LDC R0, cx[UR4][RZ + 4] (0x582); LDC.64 R2, c[0][0x10]; STG [R2.64], R0; EXIT
+static void bindless_cbuf_test(void) {
+    static const uint32_t prog[6][4] = {
+        INSN(0xab9ull | G7 | 4ull << 16 | 0x20ull << 38, 5ull << 9),
+        INSN(0x582ull | G7 | 0ull << 16 | 4ull << 24 | 4ull << 38, 255ull | 4ull << 9 | 1ull << 27),
+        LDC(2, 0, 0x10, 1), STG(2, 0), EXIT_BRA};
+    uint8_t ctl[CG_SHADER_CONTROL_SIZE], code[sizeof prog];
+    make_compute(ctl, sizeof code);
+    ctl[0xb2] = 1;   // (the storage entry at 0x10)
+    memcpy(code, prog, sizeof code);
+    const CgShaderCode c = {ctl, code, sizeof code, 0};
+    CgShaderResult *r = NULL;
+    const CgShaderStatus st = cg_shader_translate(&c, NULL, NULL, 0, &r);
+    if (st != CG_SHADER_OK) printf("bindless cbuf: %s\n", cg_shader_reason(r));
+    T_EQ_U64(st, CG_SHADER_OK);
+    size_t words = 0;
+    const uint32_t *spv = cg_shader_spirv(r, &words);
+    T_CHECK(spv && has_op(spv, words, 169 /* OpSelect */));
+    cg_shader_free(r);
+}
+
 int main(void) {
     layout_tests();
     storage_entry_test();
+    bindless_cbuf_test();
     return T_DONE();
 }

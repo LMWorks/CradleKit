@@ -546,6 +546,58 @@ void nvn2_dispatch_counts_test() {
     cg_core_destroy(c);
 }
 
+// Bindless constant buffer reads (cx[UR][offset], LDC 0x582) through a plain GPU address (as the front end's c0
+// entries hold) and through a handle in the hardware's layout ((address >> 4) | (size >> 4) << 45, as games build
+// them): both read the buffer. The stage stores what it read through its storage entry
+void bindless_cbuf_test() {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.guest_pages = 1;
+    CgCoreHost hst = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    auto uldc64 = [](uint64_t urd, uint64_t off) -> Insn { return {0xab9 | G7 | urd << 16 | off << 38, 5ull << 9}; };
+    auto ldcx = [](uint64_t rd, uint64_t ur, uint64_t off) -> Insn {
+        return {0x582 | G7 | rd << 16 | ur << 24 | off << 38, RZ | 4ull << 9 | 1ull << 27};
+    };
+    Stage cs = make_compute({uldc64(4, 0x20), ldcx(0, 4, 4), uldc64(6, 0x28), ldcx(1, 6, 8), ldc(4, 0, 0x10, 1),
+                             stg(4, 0, 0), stg(4, 1, 4)},
+                            1);
+    CgStageCode sc = {CG_STAGE_CS, cs.ctl.data(), cs.code.data(), (uint32_t)cs.code.size(), (uint32_t)cs.ctl.size()};
+    const uint32_t prog = cg_core_program(c, &sc, 1);
+    const uint64_t OUT = 3 << 20, SRC = OUT + 4096;
+    const uint32_t src[4] = {0x10, 0x11, 0x12, 0x13};
+    memcpy(mem + SRC, src, sizeof src);
+    memset(mem + OUT, 0xee, 16);
+    dirty = 1;
+    r.start();
+    CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    pr->program = prog, pr->stages = CG_PROGRAM_COMPUTE;
+    CgRecConst *k = r.put<CgRecConst>(CG_REC_CONST, 0x30);
+    k->stage = CG_STAGE_CS, k->bank = 0, k->size = 0x30;
+    uint8_t *b = (uint8_t *)(k + 1);
+    memset(b, 0, 0x30);
+    const uint64_t out = A(OUT), plain = A(SRC), handle = A(SRC) >> 4 | (uint64_t)(sizeof src >> 4) << 45;
+    const uint32_t out_size = 16;
+    memcpy(b + 0x10, &out, 8), memcpy(b + 0x18, &out_size, 4);
+    memcpy(b + 0x20, &plain, 8), memcpy(b + 0x28, &handle, 8);
+    CgRecDispatch *d = r.put<CgRecDispatch>(CG_REC_DISPATCH);
+    d->x = d->y = d->z = 1;
+    CgRecCopyBuf *back = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);   // (a copy's bytes come back in every memory mode)
+    back->src = A(OUT), back->dst = A(OUT + 0x800), back->size = 16;
+    submit(c);
+    uint32_t got[2];
+    memcpy(got, mem + OUT + 0x800, sizeof got);
+    printf("t_core_vk: bindless_cbuf: plain %#x, handle %#x\n", got[0], got[1]);
+    T_EQ_U64(got[0], 0x11);
+    T_EQ_U64(got[1], 0x12);
+    cg_core_destroy(c);
+}
+
 // Two programs with the same vertex stage (position from attribute 0) and pixel stage (colour: generic 0, flat), each
 // with a geometry stage: a point into a quad over the left half (1, 0.5, 0.25, 1); a triangle passed through (0, 1, 0, 1)
 // drawn as an indexed triangle strip of two triangles over the right half (base vertex 1). out: the 64x64 picture; the
@@ -2663,6 +2715,7 @@ int main(void) {
     geometry_limits_test(1);
     nvn2_c1_test();
     nvn2_dispatch_counts_test();
+    bindless_cbuf_test();
     guest_pages_2level_test();
     pool_remove_purges_images_test();
     split_batch_test();

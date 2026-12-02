@@ -525,6 +525,10 @@ int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDescripto
     } else {
         return 0;
     }
+    // a bindless constant buffer handle in the hardware's layout (address >> 4 in bits 0-44, size >> 4 above), which a
+    // game may keep where its shaders read buffer addresses: a handle has a bit at 45 or above, no guest address has
+    // one (nxnative shaders.md "Bindless constant buffer handles in the hardware's layout")
+    if (addr >> 45) size = (uint32_t)((addr >> 45) << 4), addr = (addr & ((1ull << 45) - 1)) << 4;
     if (addr && e.v->virt) addr = vk_mem_virt_resolve(e.v, addr, &size);   // (a pointer into a virtual pool)
     const PoolBuf *pb = addr ? vk_mem_buf(e.v, addr, 1) : nullptr;
     if (!pb) return 0;

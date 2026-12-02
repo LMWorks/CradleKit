@@ -374,6 +374,8 @@ typedef struct CgCoreFrameStats {
     uint64_t gs_draws, gs_primitives, gs_skipped;  // the geometry emulation: draws made through it, their input
                                                    // primitives, and draws it does not make yet (counted as skipped)
     uint64_t standin_draws;                        // the pipeline path: draws a stand-in pipeline drew
+    uint64_t readbacks_dropped;                    // GPU buffer writes into CPU-visible copies (MIRROR) that never reach
+                                                   // the guest pages: no buffer for the pool, no staging bytes
 } CgCoreFrameStats;
 // The counters of the last whole frame (between the last two presents), and the totals since creation
 void cg_core_stats(CgCore *c, CgCoreFrameStats *last, CgCoreFrameStats *total);

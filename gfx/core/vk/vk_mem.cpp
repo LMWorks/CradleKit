@@ -510,27 +510,96 @@ static void copy_run(Vk *v, VkCommandBuffer cb, const PoolBuf &p, uint64_t off, 
     }
 }
 
+// ---- the readbacks (MIRROR): a GPU write into a CPU-visible pool's copy (an update, a buffer copy, a fill) reaches
+// the guest pages once its batch's fence has passed, at the first fence observation at or past it: vk_wait, the core's
+// fence wait and poll (cg_core_fence_wait, cg_core_fence_done, on whatever thread asks), a staging ring allocation,
+// a batch's start, an upload over its pages (drain_overlapping), a pool's removal. Newer CPU writes win: the guest's
+// bytes were taken when the batch was recorded (Readback::snap), and a byte that differs from them now was stored by
+// the CPU since, after the GPU's write in the guest's order (the game wrote without waiting for the batch), and keeps
+// the CPU's value; the others get the GPU's. Each guest word is merged with a compare-and-swap, so a CPU store racing
+// the merge is never lost either. (A CPU store of the very value the batch was recorded with is not seen as one.)
+
+static uint8_t rb_byte(const Vk::Readback &rb, uint64_t k) {
+    return rb.is_fill ? (uint8_t)(rb.fill >> (8 * (k & 3))) : ((const uint8_t *)rb.map)[k];
+}
+
+// rb's bytes into the guest pages, merged; the later readbacks (in GPU order after it) see its bytes as no CPU store
+static void rb_apply(Vk *v, Vk::Readback &rb, size_t i) {
+    const uint64_t lo = rb.dst, hi = rb.dst + rb.size;
+    uint64_t kept = 0;
+    for (uint64_t w = lo & ~7ull; w < hi; w += 8) {
+        uint64_t *word = (uint64_t *)(uintptr_t)w;
+        const uint64_t b0 = w < lo ? lo : w, b1 = w + 8 > hi ? hi : w + 8;
+        uint64_t cur = __atomic_load_n(word, __ATOMIC_RELAXED), next;
+        for (;;) {
+            next = cur;
+            uint64_t k_kept = 0;
+            for (uint64_t b = b0; b < b1; b++) {
+                const unsigned sh = (unsigned)(b - w) * 8;
+                const uint8_t now = (uint8_t)(cur >> sh);
+                if (now == rb.snap[b - lo]) next = (next & ~(0xffull << sh)) | (uint64_t)rb_byte(rb, b - lo) << sh;
+                else k_kept++;
+            }
+            if (next == cur) {   // (nothing to change: no store, so no write fault on a watched page either)
+                kept += k_kept;
+                break;
+            }
+            if (__atomic_compare_exchange_n(word, &cur, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                kept += k_kept;
+                break;
+            }
+        }
+    }
+    v->readback_bytes_kept += kept;
+    if (kept) {
+        static int told;
+        if (told++ < 4)
+            vk_log(v, "core: readback %#llx (%llu bytes): %llu bytes the CPU stored after the batch was recorded kept",
+                   (unsigned long long)rb.dst, (unsigned long long)rb.size, (unsigned long long)kept);
+    }
+    // A later readback recorded when the guest held what this one was recorded with: this one's bytes are not a CPU
+    // store for it (the GPU wrote them before its own, in order)
+    for (size_t j = i + 1; j < v->readbacks.size(); j++) {
+        Vk::Readback &l = v->readbacks[j];
+        const uint64_t a = l.dst > lo ? l.dst : lo, e = l.dst + l.size < hi ? l.dst + l.size : hi;
+        for (uint64_t b = a; b < e; b++)
+            if (l.snap[b - l.dst] == rb.snap[b - lo]) l.snap[b - l.dst] = rb_byte(rb, b - lo);
+    }
+}
+
 void vk_mem_readback_drain(Vk *v, uint64_t done) {
     if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
     plat_mutex_lock(&v->rblock);
-    size_t keep = 0;
-    for (size_t i = 0; i < v->readbacks.size(); i++) {
-        const Vk::Readback &rb = v->readbacks[i];
-        if (rb.fence <= done) {
-            if (rb.is_fill) {
-                uint32_t *d = (uint32_t *)(uintptr_t)rb.dst;
-                for (uint64_t k = 0; k < rb.size / 4; k++) d[k] = rb.fill;
-            } else {
-                memcpy((void *)(uintptr_t)rb.dst, rb.map, rb.size);
-            }
-        } else {
-            if (keep != i) v->readbacks[keep] = rb;
-            keep++;
-        }
-    }
-    v->readbacks.resize(keep);
-    __atomic_store_n(&v->has_readbacks, keep ? 1 : 0, __ATOMIC_RELEASE);
+    size_t n = 0;   // (in record order, so the due ones come first)
+    while (n < v->readbacks.size() && v->readbacks[n].fence <= done) rb_apply(v, v->readbacks[n], n), n++;
+    for (size_t i = 0; i < n; i++)
+        if (v->snap_free.size() < 64) v->readbacks[i].snap.clear(), v->snap_free.push_back(std::move(v->readbacks[i].snap));
+    v->readbacks.erase(v->readbacks.begin(), v->readbacks.begin() + (ptrdiff_t)n);
+    __atomic_store_n(&v->has_readbacks, v->readbacks.empty() ? 0 : 1, __ATOMIC_RELEASE);
     plat_mutex_unlock(&v->rblock);
+}
+
+// A readback queued: the guest's bytes at dst now (the batch is being recorded) kept with it
+static void rb_push(Vk *v, uint64_t dst, uint64_t size, uint64_t fence, void *map, uint32_t fill, int is_fill) {
+    plat_mutex_lock(&v->rblock);
+    Vk::Readback rb{dst, size, fence, map, fill, is_fill, {}};
+    if (!v->snap_free.empty()) rb.snap = std::move(v->snap_free.back()), v->snap_free.pop_back();
+    rb.snap.resize(size);
+    memcpy(rb.snap.data(), (const void *)(uintptr_t)dst, size);
+    v->readbacks.push_back(std::move(rb));
+    __atomic_store_n(&v->has_readbacks, 1, __ATOMIC_RELEASE);
+    plat_mutex_unlock(&v->rblock);
+}
+
+void vk_mem_readback_dropped(Vk *v, uint64_t dst, uint64_t size, const char *why) {
+    v->readbacks_dropped++;
+    if (v->batch) v->batch->readbacks_dropped++;
+    static uint64_t told;
+    if (told < 8 || (v->readbacks_dropped & (v->readbacks_dropped - 1)) == 0) {   // (the first ones, then at powers of 2)
+        told++;
+        vk_log(v, "core: a GPU write into CPU-visible memory at %#llx (%llu bytes) will not reach the guest: %s (%llu so far)",
+               (unsigned long long)dst, (unsigned long long)size, why, (unsigned long long)v->readbacks_dropped);
+    }
 }
 
 void vk_mem_readback_copy(Vk *v, VkCommandBuffer cb, VkBuffer src, uint64_t src_off, uint64_t dst_addr, uint64_t size,
@@ -538,32 +607,26 @@ void vk_mem_readback_copy(Vk *v, VkCommandBuffer cb, VkBuffer src, uint64_t src_
     while (size) {
         uint64_t part = size > (16ull << 20) ? (16ull << 20) : size, so;
         uint8_t *m = vk_staging(v, part, &so);
-        if (!m) return;
+        if (!m) {
+            vk_mem_readback_dropped(v, dst_addr, size, "no staging bytes for its readback");
+            return;
+        }
         VkBufferCopy c = {src_off, so, part};
         vkCmdCopyBuffer(cb, src, v->staging, 1, &c);
-        plat_mutex_lock(&v->rblock);
-        v->readbacks.push_back(Vk::Readback{dst_addr, part, fence, m, 0, 0});
-        __atomic_store_n(&v->has_readbacks, 1, __ATOMIC_RELEASE);
-        plat_mutex_unlock(&v->rblock);
+        rb_push(v, dst_addr, part, fence, m, 0, 0);
         src_off += part, dst_addr += part, size -= part;
     }
 }
 
 void vk_mem_readback_staged(Vk *v, uint64_t dst_addr, void *map, uint64_t size, uint64_t fence) {
     if (!size || !map) return;
-    plat_mutex_lock(&v->rblock);
-    v->readbacks.push_back(Vk::Readback{dst_addr, size, fence, map, 0, 0});
-    __atomic_store_n(&v->has_readbacks, 1, __ATOMIC_RELEASE);
-    plat_mutex_unlock(&v->rblock);
+    rb_push(v, dst_addr, size, fence, map, 0, 0);
 }
 
 void vk_mem_readback_fill(Vk *v, uint64_t dst_addr, uint64_t size, uint32_t val, uint64_t fence) {
     size &= ~3ull;
     if (!size) return;
-    plat_mutex_lock(&v->rblock);
-    v->readbacks.push_back(Vk::Readback{dst_addr, size, fence, nullptr, val, 1});
-    __atomic_store_n(&v->has_readbacks, 1, __ATOMIC_RELEASE);
-    plat_mutex_unlock(&v->rblock);
+    rb_push(v, dst_addr, size, fence, nullptr, val, 1);
 }
 
 // Wait for any in-flight GPU readback overlapping [lo, hi) so uploading those pages from guest RAM does not clobber

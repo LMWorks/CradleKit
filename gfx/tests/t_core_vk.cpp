@@ -1923,6 +1923,86 @@ void mem_modes() {
     g[101] = 0x45;   // (writable)
 }
 
+// ---- the readbacks' order against the CPU (gfx/core/README.md, "Memory"): newer CPU writes win
+
+uint64_t submit_nowait(CgCore *c) {
+    cg_rec_end(&r.w);
+    const void *recs[1] = {r.buf};
+    size_t n[1] = {r.w.used};
+    return cg_core_submit(c, recs, n, 1);
+}
+
+// MIRROR: the GPU's update of bytes the CPU stores into after the submit, before the fence: the CPU's bytes stay, the
+// GPU's others land. Two batches over the same bytes: the later one's. A CPU store on the page of a pending readback
+// before the next batch: the upload there waits for the readback, and the GPU's copy holds both (a later GPU copy of
+// those bytes shows them). IMPORT: the GPU writes the pages themselves (its order against a store after the submit is
+// the GPU's); only the GPU's bytes no CPU store meets are checked.
+void readback_order(CgMemMode mode) {
+    CgCore *c = make_mem(mode, 0, written);
+    T_CHECK(c != nullptr);
+    if (!c) return;
+    CgCoreMemInfo mi;
+    cg_core_mem_info(c, &mi);
+    if (mi.mode != mode) {
+        printf("t_core_vk: readback_order: %s not taken on this device\n", mode == CG_MEM_IMPORT ? "import" : "mirror");
+        cg_core_destroy(c);
+        return;
+    }
+    const int mirror = mode == CG_MEM_MIRROR;
+    memset(mem, 0, 64 << 10);
+    dirty = 1;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    // 1. a store after the submit into some of the bytes the batch updates
+    r.start();
+    update(8192, 16, 0xaa);
+    submit_nowait(c);
+    memset(mem + 8196, 0x55, 4);   // (the batch was recorded with zeros there)
+    cg_core_finish(c);
+    T_EQ_U64(mem[8192], 0xaa);
+    T_EQ_U64(mem[8203], 0xaa);
+    if (mirror) {
+        T_EQ_U64(mem[8196], 0x55);
+        T_EQ_U64(mem[8199], 0x55);
+    }
+    // 2. two batches over the same bytes, neither waited for: the later one's bytes
+    r.start();
+    update(12288, 32, 1);
+    submit_nowait(c);
+    r.start();
+    update(12288, 16, 2);
+    CgRecFillBuf *f = r.put<CgRecFillBuf>(CG_REC_FILL_BUF);
+    f->dst = A(12288 + 24), f->size = 8, f->value = 0x03030303u;
+    submit_nowait(c);
+    cg_core_finish(c);
+    T_EQ_U64(mem[12288], 2);
+    T_EQ_U64(mem[12288 + 15], 2);
+    T_EQ_U64(mem[12288 + 16], 1);
+    T_EQ_U64(mem[12288 + 24], 3);
+    T_EQ_U64(mem[12288 + 31], 3);
+    // 3. a store on the page of a pending readback, then a batch: its upload of the page keeps the GPU's bytes and the
+    // CPU's, and a GPU copy of them (and the store into the updated bytes themselves) shows what the CPU sees
+    r.start();
+    update(16384, 8, 0x77);
+    submit_nowait(c);
+    mem[16384 + 100] = 0x66;
+    mem[16384 + 2] = 0x44;   // (into the update's own bytes: the CPU's store is the newer)
+    dirty = 1;
+    r.start();
+    CgRecCopyBuf *k = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+    k->src = A(16384), k->dst = A(20480), k->size = 128;
+    submit_nowait(c);
+    cg_core_finish(c);
+    T_EQ_U64(mem[20480], 0x77);
+    T_EQ_U64(mem[20480 + 7], 0x77);
+    T_EQ_U64(mem[20480 + 100], 0x66);
+    if (mirror) {
+        T_EQ_U64(mem[16384 + 2], 0x44);
+        T_EQ_U64(mem[20480 + 2], 0x44);
+    }
+    cg_core_destroy(c);
+    printf("t_core_vk: readback_order (%s): ok\n", mirror ? "mirror" : "import");
+}
+
 }   // namespace
 
 int main(void) {
@@ -1969,6 +2049,8 @@ int main(void) {
     narrow_barriers(1);
     astc();
     mem_modes();
+    readback_order(CG_MEM_MIRROR);
+    readback_order(CG_MEM_IMPORT);
     {   // a fresh cache folder per run
         char dir[256];
         snprintf(dir, sizeof dir, "%s/t_core_vk_cache_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());

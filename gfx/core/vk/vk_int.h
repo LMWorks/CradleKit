@@ -203,11 +203,22 @@ struct Vk {
     VkSemaphore timeline = VK_NULL_HANDLE;
     uint64_t submitted = 0;
     uint64_t last_batch_ns = 0;   // GPU duration of the most recent timed batch (adaptive in-flight throttle)
-    PlatMutex qlock;             // the queue: submits, presents and the build thread's c1 uploads
-    struct Readback { uint64_t dst, size, fence; void *map; uint32_t fill; int is_fill; };
+    PlatMutex qlock;             // the queue: submits, presents, device idle waits and the build thread's c1 uploads
+    // A GPU write into a CPU-visible pool's copy (MIRROR) on its way to the guest pages (vk_mem.cpp, "readbacks"): the
+    // bytes (map: the staging ring's, or fill's value), and snap, the guest's bytes when the batch was recorded: a guest
+    // byte that differs from it when the readback lands was stored by the CPU since, and is kept (newer CPU writes win)
+    struct Readback {
+        uint64_t dst, size, fence;
+        void *map;
+        uint32_t fill;
+        int is_fill;
+        std::vector<uint8_t> snap;
+    };
     PlatMutex rblock;
     std::vector<Readback> readbacks;
+    std::vector<std::vector<uint8_t>> snap_free;   // snapshots' buffers for reuse (under rblock)
     volatile int32_t has_readbacks = 0;
+    uint64_t readbacks_dropped = 0, readback_bytes_kept = 0;   // never queued (no buffer, no staging); CPU bytes kept
     // frames in flight
     static const int NFRAMES = 3;
     Frame frames[NFRAMES];
@@ -394,6 +405,9 @@ void vk_mem_readback_copy(Vk *v, VkCommandBuffer cb, VkBuffer src, uint64_t src_
 void vk_mem_readback_staged(Vk *v, uint64_t dst_addr, void *map, uint64_t size, uint64_t fence);
 void vk_mem_readback_fill(Vk *v, uint64_t dst_addr, uint64_t size, uint32_t val, uint64_t fence);
 void vk_mem_readback_drain(Vk *v, uint64_t done);
+// A GPU write into a CPU-visible pool that will not reach the guest pages (no buffer for the pool, no staging bytes):
+// counted (CgCoreFrameStats.readbacks_dropped) and logged
+void vk_mem_readback_dropped(Vk *v, uint64_t dst, uint64_t size, const char *why);
 // IMPORT: the batch's writes made available to the host (the CPU reads the guest pages after the fence)
 void vk_mem_host_barrier(Vk *v, VkCommandBuffer cb);
 void vk_mem_free(Vk *v);   // every pool (the device is idle): placed maps undone

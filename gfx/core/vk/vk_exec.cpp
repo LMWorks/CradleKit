@@ -1513,6 +1513,13 @@ int msaa_to_one(Enc &e, const CgRecCopyImage *c, Img *s, Img *d, uint32_t s_laye
     return 1;
 }
 
+// A buffer write the GPU does not make (or whose bytes cannot come back): when it is into CPU-visible memory the guest
+// never sees it (vk_mem_readback_dropped)
+static void dropped(Vk *v, uint64_t dst, uint64_t size, const char *why) {
+    const PoolBuf *p = vk_mem_find(v, dst, size);
+    if (p && p->cpu_visible && p->kind == POOL_COPY) vk_mem_readback_dropped(v, dst, size, why);
+}
+
 void transfer(Enc &e, const CgRecHdr *h) {
     Vk *v = e.v;
     const void *a = h + 1;
@@ -1536,7 +1543,10 @@ void transfer(Enc &e, const CgRecHdr *h) {
         const PoolBuf *dp = u->size ? vk_mem_buf(v, u->dst, u->size) : nullptr;
         VkDeviceSize so;
         uint8_t *s = dp ? vk_staging(v, u->size, &so) : nullptr;
-        if (!s) break;
+        if (!s) {
+            dropped(v, u->dst, u->size, dp ? "no staging bytes" : "no buffer for its pool");
+            break;
+        }
         memcpy(s, u + 1, u->size);
         if (e.b->trace) {
             const float *g = (const float *)(u + 1);
@@ -1560,6 +1570,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
             if (dp->cpu_visible && dp->kind == POOL_COPY) vk_mem_readback_copy(v, e.cb, sb, so, c->dst, c->size, e.b->fence);
         } else {
             e.unsupported++;
+            if (c->size && !dp) dropped(v, c->dst, c->size, "no buffer for its pool");
         }
         if (e.b->trace)
             vk_log(v, "core: copy %#llx -> %#llx (%llu bytes)%s", (unsigned long long)c->src, (unsigned long long)c->dst,
@@ -1570,6 +1581,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
         const CgRecFillBuf *f = (const CgRecFillBuf *)a;
         const PoolBuf *dp = f->size ? vk_mem_buf(v, f->dst, f->size) : nullptr;
         uint64_t fill_sz = f->size & ~3ull;
+        if (fill_sz && !dp) dropped(v, f->dst, fill_sz, "no buffer for its pool");
         if (fill_sz && dp && !((f->dst - dp->addr) % 4)) {
             vkCmdFillBuffer(e.cb, dp->buf, f->dst - dp->addr, fill_sz, f->value);
             if (dp->cpu_visible && dp->kind == POOL_COPY) vk_mem_readback_fill(v, f->dst, fill_sz, f->value, e.b->fence);

@@ -29,6 +29,7 @@ static void be_present(void *self, const CgImage *img, const int crop[4]) {
     v->last_present = *img, v->has_present = 1;
     vk_present(v, it->second, crop);
 }
+static void be_present_acquire(void *self) { vk_present_acquire(V(self)); }
 static int be_read_image(void *self, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
                          uint64_t row, uint64_t bytes) {
     return vk_img_read(V(self), img, view, r, dst, row, bytes);
@@ -117,6 +118,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     memset(b, 0, sizeof *b);
     b->name = "vulkan", b->self = v;
     b->execute = be_execute, b->fence_done = be_fence_done, b->fence_wait = be_fence_wait, b->present = be_present;
+    b->present_acquire = be_present_acquire;
     b->read_image = be_read_image, b->pool_add = be_pool_add, b->pool_remove = be_pool_remove, b->written = be_written;
     b->write_back = be_write_back;
     b->cpu_visible = be_cpu_visible;

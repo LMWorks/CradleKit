@@ -265,6 +265,8 @@ struct Vk {
     VkCommandPool present_pools[NFRAMES] = {};
     VkCommandBuffer present_cbs[NFRAMES] = {};
     int present_slot = 0;
+    uint32_t sc_index = 0;   // the swapchain image vk_present_acquire took (sc_acquired 1) for the next present
+    int sc_acquired = 0;
     VkFence present_fence = VK_NULL_HANDLE;
     int window = 0;
     // the last present, for reading back
@@ -364,6 +366,7 @@ VkCommandBuffer vk_once_begin(Vk *v, VkCommandPool *pool);
 void vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb);
 void vk_wait(Vk *v, uint64_t value);
 void vk_barrier_all(VkCommandBuffer cb);   // every earlier command before every later one, memory included
+void vk_present_acquire(Vk *v);   // the present's waits (fence, swapchain image), outside the submit lock
 void vk_present(Vk *v, Img *src, const int crop[4]);
 
 // vk_mem.cpp

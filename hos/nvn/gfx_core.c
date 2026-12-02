@@ -213,6 +213,9 @@ static CgRecWriter w;
 // The core is driven by one thread at a time (cradlegfx/core.h): its submits, and the calls guest threads make into it
 // (pools, the pools' table entries, CPU writes and reads of pool storage), all hold this
 static PlatMutex submit_mu = PLAT_MUTEX_INIT;
+// Presents, one at a time: taken before submit_mu (never while holding it). The present's waits for the display run
+// under this alone (cg_core_present_acquire), so submits and the pools' table entries go on meanwhile
+static PlatMutex present_mu = PLAT_MUTEX_INIT;
 static uint64_t unsupported[OP_COUNT_];
 
 // ---- the handles the stages index the descriptor pools with (gfx/core/README.md, "Descriptor pools"). NVN 1: each
@@ -808,10 +811,13 @@ static int core_cap_resource_write(const void *key, uint32_t key_len, const void
     free(copy);
     if (!(copy = malloc(n))) return 0;
     memcpy(copy, p, n);
-    carry_walk(copy, n);
     const void *recs[1] = {copy};
     size_t bytes[1] = {n};
-    cg_core_submit(core_get(), recs, bytes, 1);
+    CgCore *c = core_get();
+    plat_mutex_lock(&submit_mu);   // (the carried state and the core: as every submit)
+    carry_walk(copy, n);
+    cg_core_submit(c, recs, bytes, 1);
+    plat_mutex_unlock(&submit_mu);
     rt_log("replay: the graphics state the capture started with is set again (%llu bytes)", (unsigned long long)n);
     return 1;
 }
@@ -909,9 +915,12 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     CgImage img;
     if (t) image_of(t, &img);
     CgCore *c = core_get();
+    plat_mutex_lock(&present_mu);
+    if (t) cg_core_present_acquire(c);
     plat_mutex_lock(&submit_mu);
     cg_core_present(c, t ? &img : NULL, crop);
     plat_mutex_unlock(&submit_mu);
+    plat_mutex_unlock(&present_mu);
     __atomic_fetch_add(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
 }
 static void core_finish(void) {

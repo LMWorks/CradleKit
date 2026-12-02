@@ -326,6 +326,12 @@ void cg_core_finish(CgCore *c);   // all submitted work done
 
 // Presents crop {x, y, w, h} of an image (a window texture) and ends the frame (the periodic log line counts frames)
 void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]);
+// Optional, before cg_core_present: the waits of the next present (the window's previous present done, its next
+// swapchain image: the display's pace), so that cg_core_present only records and submits. Unlike the other calls it
+// may run while another thread drives the core (a front end makes it outside the lock its submits take, which then
+// do not wait for the display); calls to it and cg_core_present must not overlap one another. Without it
+// cg_core_present makes the waits itself.
+void cg_core_present_acquire(CgCore *c);
 // The CPU is about to read [addr, addr + size) of a CPU-visible pool (NVN's MemoryPoolInvalidateMappedRange, a
 // capture's start): every image the GPU drew or copied into there is written back into its storage, waiting for the
 // GPU first. Colour images whose layout the core knows; others are left as they are.

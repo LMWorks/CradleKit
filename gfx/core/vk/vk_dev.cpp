@@ -879,17 +879,19 @@ static void image_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, V
     vkCmdPipelineBarrier2(cb, &di);
 }
 
-// Presents crop of src scaled into the window, on its own command buffer after the batches before it (the queue keeps
-// their order). FIFO: the swapchain paces at the display's rate.
-void vk_present(Vk *v, Img *src, const int crop[4]) {
-    if (!v->window || !src) return;
+// The waits of a present (the previous present's fence, the next swapchain image: the display's pace), apart from its
+// recording so that a front end can make them outside the lock its submits take. Its image is kept until the present
+// that uses it (a second call before that waits for nothing). Calls to it and vk_present must not overlap.
+void vk_present_acquire(Vk *v) {
+    if (!v->window || v->sc_acquired) return;
     if (cio_window_take_dirty() || !v->swapchain) {
+        plat_mutex_lock(&v->qlock);   // (a wait for the whole device is a use of the queue)
         vkDeviceWaitIdle(v->dev);
+        plat_mutex_unlock(&v->qlock);
         if (!create_swapchain(v)) return;
     }
     vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, UINT64_MAX);
-    v->present_slot = (v->present_slot + 1) % Vk::NFRAMES;
-    int slot = v->present_slot;
+    int slot = (v->present_slot + 1) % Vk::NFRAMES;
     uint32_t idx;
     VkResult r = vkAcquireNextImageKHR(v->dev, v->swapchain, UINT64_MAX, v->sc_acquire[slot], VK_NULL_HANDLE, &idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -897,6 +899,18 @@ void vk_present(Vk *v, Img *src, const int crop[4]) {
         return;
     }
     if (r && r != VK_SUBOPTIMAL_KHR) return;
+    v->present_slot = slot, v->sc_index = idx, v->sc_acquired = 1;
+}
+
+// Presents crop of src scaled into the window, on its own command buffer after the batches before it (the queue keeps
+// their order). FIFO: the swapchain paces at the display's rate (in vk_present_acquire, made here when it was not)
+void vk_present(Vk *v, Img *src, const int crop[4]) {
+    if (!v->window || !src) return;
+    vk_present_acquire(v);
+    if (!v->sc_acquired) return;
+    v->sc_acquired = 0;
+    const int slot = v->present_slot;
+    const uint32_t idx = v->sc_index;
     vkResetFences(v->dev, 1, &v->present_fence);
     VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, v->qfam};
     if (!v->present_pools[slot]) vkCreateCommandPool(v->dev, &pci, nullptr, &v->present_pools[slot]);
@@ -930,7 +944,7 @@ void vk_present(Vk *v, Img *src, const int crop[4]) {
     plat_mutex_lock(&v->qlock);
     vkQueueSubmit2(v->q, 1, &si, v->present_fence);
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &v->sc_release[idx % 8], 1, &v->swapchain, &idx, nullptr};
-    r = vkQueuePresentKHR(v->q, &pi);
+    VkResult r = vkQueuePresentKHR(v->q, &pi);
     plat_mutex_unlock(&v->qlock);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) cio_window_mark_dirty();
     cio_window_presented();

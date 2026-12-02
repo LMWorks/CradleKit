@@ -406,6 +406,10 @@ static void add_stats(CgCoreFrameStats *t, const CgCoreFrameStats &f) {
     for (size_t i = 0; i < sizeof f / 8; i++) a[i] += b[i];
 }
 
+void cg_core_present_acquire(CgCore *c) {
+    if (c && c->be && c->be->present_acquire) c->be->present_acquire(c->be->self);
+}
+
 void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
     if (c->be && img) c->be->present(c->be->self, img, crop);
     CgCoreFrameStats &f = c->frame;

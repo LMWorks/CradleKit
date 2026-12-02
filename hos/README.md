@@ -44,7 +44,10 @@ A per-generation choice that is not a field yet (NVN 1 or NVN 2, the timestamp u
 
 ## Settings
 
-`cfg.c`: `<env_prefix><KEY>` environment variables over the settings file over the rows of `cfg.c`'s table. The keys
+`cfg.c`: `<env_prefix><KEY>` environment variables over `--set` over the player's store (`<profile>/settings.ini`:
+what the settings window changed, and only that) over the settings file next to the executable over the rows of
+`cfg.c`'s table, with the game's own rows (`HosGame.settings`: new keys, or another default for a library key) over
+the library's. The keys
 the library reads: `TRACE` (svc, host, ipc, fs, sched, perf, all), `CONSOLE`, `TIMER_1MS`, `ASSUME_FOCUS`, `MOUSE_CAMERA` (the mouse
 camera's sensitivity, 0 = off: the cursor is never captured), `LANG`,
 `LOCALE`, `OPERATION_MODE`, `GRAPHICS_SCALE` (Switch 2 graphics scale tier, 0 the default), `APP_POOL`, `ASYNC_PREEMPT`, `FREE_CORES`, `STALL_DUMP`, `SPIN`, `SPIN_HANDOFF_US`,

@@ -665,6 +665,20 @@ static void portable_paths(RtConfig *c) {
     c->profile = portable_path(exe, "PROFILE_DIR", "profile", NULL, pp_profile, sizeof pp_profile, c->profile);
 }
 
+// The player's store (cfg.h): <profile>/settings.ini, the profile folder resolved as below (--profile, PROFILE_DIR,
+// the folder next to the exe, the build's), before any setting is read.
+static void store_open(int argc, char **argv) {
+    RtConfig c = {.profile = rt_default_profile};
+    portable_paths(&c);
+    for (int i = 1; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--profile")) c.profile = argv[++i];
+        else if (!strcmp(argv[i], "--set")) i++;
+    if (!c.profile || !*c.profile) return;
+    char path[PLAT_PATH_MAX * 3];
+    snprintf(path, sizeof path, "%s/settings.ini", c.profile);
+    cfg_store_open(path);
+}
+
 // The lifted code is built for an x86-64 level; on a CPU below it the first AVX2 or FMA instruction would fault, so
 // say so and stop.
 static void require_cpu(void) {
@@ -694,6 +708,7 @@ int hos_main(int argc, char **argv) {
             fprintf(stderr, "--set %s: not KEY=VALUE\n", argv[i]);
             return 2;
         }
+    store_open(argc, argv);
 #ifdef __APPLE__
     // METAL_HUD=1: Apple's Metal performance HUD over the window (frame rate, frame and GPU time, memory; top right), as
     // nxnative's DM_METAL_HUD. Metal reads MTL_HUD_ENABLED when the first device is made, so before anything starts.

@@ -26,6 +26,21 @@ typedef struct HosModuleExpect {
     uint32_t imports, to[8], weak, init_off, init_array;
 } HosModuleExpect;
 
+// A settings row of the game's own (HosGame.settings): a new key, or a library key whose default, values or
+// presentation in the settings window the game changes. NULL / 0 fields keep the library's.
+enum { HOS_SETTING_KEEP = 0, HOS_SETTING_BASIC = 1, HOS_SETTING_ADVANCED = 2, HOS_SETTING_HIDDEN = 3 };
+typedef struct HosSetting {
+    const char *key;                // without the environment prefix: "MOUSE_CAMERA"
+    const char *def;                // the default ("" none)
+    const char *values;             // "a|b|c" or "lo..hi" (NULL: any)
+    const char *group;              // the settings window's group ("Display", "Controls", ...)
+    const char *label;              // its name there
+    const char *note;               // one line of explanation
+    const char *choices;            // the values' names: "docked=TV|handheld=Handheld"
+    int level;                      // HOS_SETTING_*: shown first, under Advanced, or not at all
+    int live;                       // a new key: 1 when a change applies while the game runs
+} HosSetting;
+
 typedef struct HosGame {
     const char *name;               // "Raging Loop": logs, the window title, --version
     const char *title_id;           // "010020400E1C2000"
@@ -42,6 +57,8 @@ typedef struct HosGame {
     const HosModuleExpect *modules;
     int module_count;
     const char *settings_file;      // "ragingloop.ini" next to the executable (default <exe_name>.ini)
+    const HosSetting *settings;     // the game's settings rows (above); may be NULL
+    int setting_count;
 } HosGame;
 
 extern const HosGame hos_game;      // defined by the game

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Settings (cfg.h). The file's format: "key = value" lines, '#' or ';' at the start of a line begins a comment,
 // [sections] only group. A key is a setting name, with or without the environment prefix, any case. A value is the
-// rest of the line, trimmed, optionally in double quotes; an empty value counts as unset. The environment wins over
-// the file, the file over the row defaults. Readers take no lock: an entry is complete before n_entries counts it, and
-// value pointers are swapped atomically. From DKB Recomp runtime/cfg.c @ 465a0f1 (which came from TotK Recomp, MIT).
+// rest of the line, trimmed, optionally in double quotes; an empty value counts as unset. Layers, the first that sets a
+// key wins: the environment, --set and cfg_set (this run), the player's store (what the settings window changed, in
+// the profile folder: cfg_store_open), the settings file next to the executable, the row defaults (the library's
+// table below with the game's HosGame.settings over it). Readers take no lock: an entry is complete before n_entries
+// counts it, and value pointers are swapped atomically (an old string is kept). From DKB Recomp runtime/cfg.c @
+// 465a0f1 (which came from TotK Recomp, MIT).
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,13 +18,16 @@
 #include "platform.h"
 
 #define CFG_MAX_KEYS 512
+#define CFG_MAX_METAS 256
 enum { RESTART, LIVE };
+enum { L_FILE, L_STORE, L_ARG, L_N };   // the layers below the environment, lowest first
 
-typedef struct { char *key, *value; } CfgEntry;   // key upper-case, without the prefix
+typedef struct { char *key, *v[L_N]; } CfgEntry;   // key upper-case, without the prefix
 static CfgEntry entries[CFG_MAX_KEYS];
 static int n_entries;
 static unsigned version;
 static PlatMutex set_lock = PLAT_MUTEX_INIT;
+static char store_path[PLAT_PATH_MAX * 3];
 
 // The settings the library reads with a fixed default. Keys read only through cfg_get (a value or nothing) need no
 // row.
@@ -51,6 +57,35 @@ static const CfgMeta metas[] = {
     {"GRAPHICS_SCALE", "0", "0..2", RESTART},         // nn::oe::GetCurrentGraphicsScale (Switch 2): 0 the whole GPU, 1-2 less
 };
 
+// The library's rows with the game's (HosGame.settings) over them: a game row of a library key replaces its default
+// and values where it gives them, a game row of a new key adds a row. Built once, on the first look (cfg_init, on the
+// main thread before any other).
+static CfgMeta merged[CFG_MAX_METAS];
+static int n_merged = -1;
+
+static const CfgMeta *metas_all(int *n) {
+    if (n_merged < 0) {
+        int k = 0;
+        for (size_t i = 0; i < sizeof metas / sizeof *metas && k < CFG_MAX_METAS; i++) merged[k++] = metas[i];
+        for (int g = 0; g < hos_game.setting_count; g++) {
+            const HosSetting *s = &hos_game.settings[g];
+            int at = -1;
+            for (int i = 0; i < k; i++)
+                if (!strcasecmp(merged[i].key, s->key)) at = i;
+            if (at < 0) {
+                if (k == CFG_MAX_METAS) continue;
+                at = k++;
+                merged[at] = (CfgMeta){s->key, "", NULL, s->live};
+            }
+            if (s->def) merged[at].def = s->def;
+            if (s->values) merged[at].values = s->values;
+        }
+        n_merged = k;
+    }
+    *n = n_merged;
+    return merged;
+}
+
 static const char *prefix(void) { return plat_config.env_prefix ? plat_config.env_prefix : ""; }
 
 static char *trim(char *s) {
@@ -67,23 +102,34 @@ static char *norm_key(char *key) {
     return n && !strncasecmp(key, prefix(), n) ? key + n : key;
 }
 
-static void add(char *key, const char *value) {
-    key = norm_key(key);
-    if (!*key || !*value) return;   // "key =" leaves the setting at its default
-    for (int i = 0; i < n_entries; i++)
-        if (!strcmp(entries[i].key, key)) {   // a repeated key: the later one wins (the old string is kept)
-            __atomic_store_n(&entries[i].value, strdup(value), __ATOMIC_RELEASE);
-            return;
-        }
-    if (n_entries == CFG_MAX_KEYS) return;
-    entries[n_entries] = (CfgEntry){strdup(key), strdup(value)};
-    __atomic_store_n(&n_entries, n_entries + 1, __ATOMIC_RELEASE);
+static CfgEntry *find(const char *key) {
+    int n = __atomic_load_n(&n_entries, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++)
+        if (!strcasecmp(entries[i].key, key)) return &entries[i];
+    return NULL;
 }
 
-static void load(const char *path) {
+// Sets key's value in a layer; an empty value clears the layer's (the file's "key =" leaves the setting at its
+// default). Writers hold set_lock or run before any reader thread.
+static void add(int layer, char *key, const char *value) {
+    key = norm_key(key);
+    if (!*key) return;
+    CfgEntry *e = find(key);
+    if (!e) {
+        if (!*value || n_entries == CFG_MAX_KEYS) return;
+        entries[n_entries] = (CfgEntry){strdup(key), {NULL}};
+        e = &entries[n_entries];
+        __atomic_store_n(&e->v[layer], strdup(value), __ATOMIC_RELEASE);
+        __atomic_store_n(&n_entries, n_entries + 1, __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&e->v[layer], *value ? strdup(value) : NULL, __ATOMIC_RELEASE);
+}
+
+static int load(const char *path, int layer) {
     uint64_t size = 0;
     uint8_t *data = plat_file_read(path, &size);
-    if (!data) return;
+    if (!data) return -1;
     char *p = (char *)data;
     if (size >= 3 && !memcmp(p, "\xEF\xBB\xBF", 3)) p += 3;   // editors add a BOM
     int keys = 0;
@@ -98,7 +144,7 @@ static void load(const char *path) {
                 char *v = trim(eq + 1);
                 size_t vl = strlen(v);
                 if (vl >= 2 && v[0] == '"' && v[vl - 1] == '"') v[vl - 1] = 0, v++;
-                add(trim(s), v);
+                add(layer, trim(s), v);
                 keys++;
             }
         }
@@ -106,22 +152,25 @@ static void load(const char *path) {
         p = eol + 1;
     }
     free(data);
-    rt_log("cfg: %s: %d keys", path, keys);
+    return keys;
 }
 
 void cfg_init(void) {
     static int done;
     if (done++) return;
+    int n;
+    metas_all(&n);
     char path[PLAT_PATH_MAX * 3];
-    int n = plat_exe_path(path, sizeof path);
-    char *cut = n ? plat_last_sep(path) : NULL;
+    int len = plat_exe_path(path, sizeof path);
+    char *cut = len ? plat_last_sep(path) : NULL;
     if (!cut) return;
     char name[256];
     if (hos_game.settings_file) snprintf(name, sizeof name, "%s", hos_game.settings_file);
     else snprintf(name, sizeof name, "%s.ini", plat_config.exe_name ? plat_config.exe_name : "hos");
     if ((size_t)(cut - path) + strlen(name) + 2 > sizeof path) return;
     snprintf(cut + 1, sizeof path - (size_t)(cut + 1 - path), "%s", name);
-    load(path);
+    int keys = load(path, L_FILE);
+    if (keys >= 0) rt_log("cfg: %s: %d keys", path, keys);
 }
 
 static const char *env_of(const char *key) {
@@ -130,24 +179,33 @@ static const char *env_of(const char *key) {
     return getenv(var);
 }
 
+static const char *layer_of(const char *name, int layer) {
+    const CfgEntry *e = find(name);
+    return e ? __atomic_load_n(&e->v[layer], __ATOMIC_ACQUIRE) : NULL;
+}
+
 const char *cfg_get(const char *name) {
     const char *e = env_of(name);
     if (e) return e;
-    int n = __atomic_load_n(&n_entries, __ATOMIC_ACQUIRE);
-    for (int i = 0; i < n; i++)
-        if (!strcasecmp(entries[i].key, name)) return __atomic_load_n(&entries[i].value, __ATOMIC_ACQUIRE);
+    const CfgEntry *en = find(name);
+    if (!en) return NULL;
+    for (int l = L_N - 1; l >= 0; l--) {
+        const char *v = __atomic_load_n(&en->v[l], __ATOMIC_ACQUIRE);
+        if (v) return v;
+    }
     return NULL;
 }
 
 int cfg_from_env(const char *name) { return env_of(name) != NULL; }
 int cfg_is_set(const char *name) { return cfg_get(name) != NULL; }
+int cfg_fixed(const char *name) { return env_of(name) != NULL || layer_of(name, L_ARG) != NULL; }
 unsigned cfg_version(void) { return __atomic_load_n(&version, __ATOMIC_ACQUIRE); }
 
 void cfg_set(const char *name, const char *value) {
     char key[96];
     snprintf(key, sizeof key, "%s", name);
     plat_mutex_lock(&set_lock);
-    add(key, value ? value : "");
+    add(L_ARG, key, value ? value : "");
     __atomic_add_fetch(&version, 1, __ATOMIC_ACQ_REL);
     plat_mutex_unlock(&set_lock);
 }
@@ -163,9 +221,17 @@ int cfg_set_arg(const char *arg) {
 }
 
 const CfgMeta *cfg_meta(const char *key) {
-    for (size_t i = 0; i < sizeof metas / sizeof *metas; i++)
-        if (!strcasecmp(metas[i].key, key)) return &metas[i];
+    int n;
+    const CfgMeta *m = metas_all(&n);
+    for (int i = 0; i < n; i++)
+        if (!strcasecmp(m[i].key, key)) return &m[i];
     return NULL;
+}
+
+int cfg_metas(const CfgMeta **out) {
+    int n;
+    *out = metas_all(&n);
+    return n;
 }
 
 const char *cfg_value(const char *name) {
@@ -174,6 +240,61 @@ const char *cfg_value(const char *name) {
     const CfgMeta *m = cfg_meta(name);
     if (!m) rt_fatal("cfg: %s has no row in the settings table", name);
     return m->def;
+}
+
+const char *cfg_base(const char *name) {
+    const char *f = layer_of(name, L_FILE);
+    if (f) return f;
+    const CfgMeta *m = cfg_meta(name);
+    return m ? m->def : "";
+}
+
+// ---- the player's store
+const char *cfg_store_path(void) { return store_path[0] ? store_path : NULL; }
+const char *cfg_store_get(const char *name) { return layer_of(name, L_STORE); }
+
+void cfg_store_open(const char *path) {
+    snprintf(store_path, sizeof store_path, "%s", path);
+    int keys = load(path, L_STORE);
+    if (keys >= 0) rt_log("cfg: %s: %d keys the player changed", path, keys);
+}
+
+// The store's file: every key with a store value, in the order they were first seen. Under set_lock.
+static int store_write(void) {
+    if (!store_path[0]) return 0;
+    size_t cap = 256, len = 0;
+    for (int i = 0; i < n_entries; i++)
+        if (entries[i].v[L_STORE]) cap += strlen(entries[i].key) + strlen(entries[i].v[L_STORE]) + 8;
+    char *buf = malloc(cap);
+    if (!buf) return 0;
+    len += (size_t)snprintf(buf, cap, "# The settings the player changed (the settings window). The environment and --set win "
+                                      "over these.\n");
+    for (int i = 0; i < n_entries; i++)
+        if (entries[i].v[L_STORE]) len += (size_t)snprintf(buf + len, cap - len, "%s = %s\n", entries[i].key, entries[i].v[L_STORE]);
+    char dir[sizeof store_path];
+    snprintf(dir, sizeof dir, "%s", store_path);
+    char *cut = plat_last_sep(dir);
+    if (cut) *cut = 0, plat_file_mkdir_p(dir);
+    int ok = plat_file_write_atomic(store_path, buf, len);
+    free(buf);
+    if (!ok) rt_log("cfg: cannot write %s", store_path);
+    return ok;
+}
+
+int cfg_store_put(const char *name, const char *value) {
+    char key[96];
+    snprintf(key, sizeof key, "%s", name);
+    if (value && !strcmp(value, cfg_base(name))) value = NULL;   // the default again: nothing to remember
+    plat_mutex_lock(&set_lock);
+    const char *old = layer_of(key, L_STORE);
+    int same = (!old && !value) || (old && value && !strcmp(old, value)), ok = 1;
+    if (!same) {
+        add(L_STORE, key, value ? value : "");
+        __atomic_add_fetch(&version, 1, __ATOMIC_ACQ_REL);
+        ok = store_write();
+    }
+    plat_mutex_unlock(&set_lock);
+    return ok;
 }
 
 int cfg_bool(const char *name) { return strcmp(cfg_value(name), "0") != 0; }

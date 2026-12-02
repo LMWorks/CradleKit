@@ -54,9 +54,17 @@ and a schedule (`Item`: pass begin, pass end, record) that the back end encodes 
 7. Nothing is elided across passes: every attachment is stored.
 8. Passes are dynamic rendering (no render pass objects).
 
-6. A draw whose textures' handles come from anywhere else (NVN 2's uniform data: `StageSummary.tex_dynamic`) reads
-   images the builder cannot name; a barrier (the game's own before sampling what it drew) then ends the pass that
-   draw is in (`SPLIT_BARRIER`). A program not translated yet counts as one.
+6. A game barrier inside a pass does not end it by itself; it is pending. The next draw of the pass that may sample
+   what the pass drew ends the pass there (`SPLIT_BARRIER`): one whose reads meet the pass's attachments, or one that
+   reads textures the builder cannot name. A draw's textures through NVN 2's handles (its uniform data:
+   `StageSummary.tex_dynamic`) are named by reading each handle where the translation traced it (`HandleRef`: a user
+   uniform bank's word, or two ORed) from the bound uniform range: a version's bytes when the builder knows them, else
+   CPU bytes no transfer wrote (`BuildEnv.cpu_bytes`; compute is not taken to write handles, which games write on the
+   CPU: nxnative reads them so too). Handles it cannot read (another bank, computed per draw, a
+   written image, bytes the GPU wrote) leave the draw's textures unknown, as does a program not translated yet; after
+   the barrier the next transfer then ends the pass too, as it may write what such a draw read. Counters: draws whose
+   handles were all read and those that were not. nxnative does the same on Metal for its continued passes (its
+   `draw_samples_rt`, which resolves vertex and fragment uniform handles; Orbitals' issue 2806).
 
 ### Versions
 
@@ -91,7 +99,8 @@ indexed draws bounded by their indices.
 ### Switches
 
 Each rule with a switch is on by default; the core's settings turn it off for the A/B (in `hos`: `CORE_TARGET_MERGE=0`,
-`CORE_HOIST=0`, `CORE_CLEAR_LOAD=0`, `CORE_VERSION=0`; the back end's `CORE_NARROW_BARRIERS=0`), and `gfx/tests/t_core_pass.cpp` runs each rule both ways (a check
+`CORE_HOIST=0`, `CORE_CLEAR_LOAD=0`, `CORE_VERSION=0`, `CORE_HANDLES=0` (rule 6 off: no handle is read and the
+barrier ends a pass whose draws have such handles at once); the back end's `CORE_NARROW_BARRIERS=0`), and `gfx/tests/t_core_pass.cpp` runs each rule both ways (a check
 fails when the rule is off). For versions it also runs both schedules on a model of memory and checks that every draw
 read the same bytes and that the real bytes end the same; `t_core_vk` does the same on a GPU, and runs narrow
 barriers both ways.

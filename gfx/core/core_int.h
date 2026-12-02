@@ -147,12 +147,24 @@ const Bindless &core_bindless(CgCore *c);
 VirtStats core_virt_stats(CgCore *c);
 
 // ---- what the core knows of a program's stages once translated (shaders.cpp fills it)
+// A texture handle a stage reads from a user uniform bank at a fixed place (NVN 2's uniform data):
+// word (bank, offset) << shift, ORed with word (bank2, offset2) << shift2 when two; count handles 1 << size_shift apart
+struct HandleRef {
+    uint8_t bank, bank2, shift, shift2, two, size_shift;
+    uint16_t count;
+    uint32_t offset, offset2;
+};
+static const int MAX_HANDLE_REFS = 24;
 struct StageSummary {
     uint8_t present;
     uint32_t ubo_mask;   // user uniform slots read (bit i: NVN uniform slot i = constant bank i + 3)
     uint32_t tex_mask;   // textures read through handles in bank 2's slot words (bit i: the word at 0x20 + 8 i; NVN 1)
-    uint8_t tex_dynamic; // textures read through handles from elsewhere (NVN 2's uniform data): not known before the GPU
-                         // reads them, so a barrier ends the pass of a draw that reads them
+    uint8_t tex_dynamic; // textures read through handles from elsewhere (NVN 2's uniform data): refs, which the builder
+                         // reads from the bound uniform bytes when it knows them (rule 6)
+    uint8_t tex_unknown; // of those, handles it cannot read (not in a user uniform bank, computed per draw, an image the
+                         // stage writes, more than MAX_HANDLE_REFS)
+    uint8_t nrefs;
+    HandleRef refs[MAX_HANDLE_REFS];
     uint32_t inputs;     // vertex stage: attributes read
 };
 struct ProgramSummary {
@@ -207,6 +219,7 @@ struct BuildEnv {
     // gpu_written). NULL: no CPU bytes.
     const uint8_t *(*cpu_bytes)(void *user, uint64_t addr, uint64_t size);
     void *cpu_user;
+    int no_handles;   // rule 6 off: NVN 2's handles are not read, and a barrier ends a pass with a draw that has them
 };
 struct Schedule {
     std::vector<Pass> passes;
@@ -216,6 +229,7 @@ struct Schedule {
     uint64_t splits_dep, splits_feedback, splits_barrier, splits_other, feedback_draws, load_bytes, store_bytes;
     uint64_t range_merges;
     uint64_t versions, version_draws, version_writebacks, version_bytes, version_grows, version_full;
+    uint64_t handle_draws, handle_unknown;   // draws with NVN 2's handles: all read (rule 6), and not all
     uint64_t index_bounds;   // indexed draws whose vertex reads were bounded by their indices   // transfers versioned, draws bound to
                                                                            // versions, extents written back, bytes copied
     uint64_t scratch_used;   // past scratch_lo

@@ -10,6 +10,10 @@
 //   4. A clear is a load action: it waits for the pass that holds its target, and only a clear after a draw of the
 //      same pass, or one that does not cover the attachment, is recorded inside it.
 //   5. A draw that samples an attachment of its own pass is counted (feedback_draws); the pass is not split for it.
+//   6. A game barrier inside a pass does not end it by itself: the next draw of the pass that may sample what the pass
+//      drew (its reads meet the attachments, or it reads textures through handles the builder cannot name) ends it
+//      there, and so does the next transfer when a draw of the pass read such textures. NVN 2's handles are read from
+//      the bound uniform bytes when the builder knows them (a version's, or CPU bytes the GPU did not write).
 //   7. Nothing is elided across passes: every attachment is stored.
 //   8. The back end begins and ends passes with dynamic rendering (no render pass objects).
 // Versions: a uniform update or buffer copy whose bytes earlier draws of the open pass read (Unity writes every
@@ -22,7 +26,7 @@
 // are bound again. What a version cannot express ends the pass as before: a read that crosses an extent's edge,
 // a texture or indirect buffer in an extent, a transfer that reads an extent, a write that meets an attachment or
 // crosses an extent's edge, scratch or the extent table full.
-// The switches (BuildEnv no_*) turn rules 1, 2 and 4 and versions off for the A/B.
+// The switches (BuildEnv no_*) turn rules 1, 2, 4 and 6 and versions off for the A/B.
 #include "core_int.h"
 
 namespace cg {
@@ -33,7 +37,7 @@ void Schedule::reset() {
     splits_dep = splits_feedback = splits_barrier = splits_other = feedback_draws = load_bytes = store_bytes = 0;
     range_merges = 0;
     versions = version_draws = version_writebacks = version_bytes = version_grows = version_full = scratch_used = 0;
-    index_bounds = 0;
+    index_bounds = handle_draws = handle_unknown = 0;
     chunk = 0, chunk_used = 0;
 }
 
@@ -109,7 +113,8 @@ struct Builder {
     int open = -1;             // the pass whose items are being written; -1 none
     size_t open_begin = 0;     // index of its IT_BEGIN in s.items
     int open_has_work = 0;     // a draw or an in-pass clear went into it
-    int open_dynamic_tex = 0;  // a draw in it reads textures through handles only the GPU knows (StageSummary)
+    int open_dynamic_tex = 0;  // a draw in it reads textures through handles the builder could not read (rule 6)
+    int barrier_pending = 0;   // a game barrier came after some of its draws (rule 6)
     int pending_empty = 0;     // an empty binding came after the open pass's targets
     uint8_t next_reason = SPLIT_NONE;
     uint16_t next_op = 0;      // SPLIT_DEP: what met the pass, for the next pass's record
@@ -221,7 +226,7 @@ struct Builder {
                 if (ubo_cur[st][u]) item(IT_REC, 0, mk_ubo(st, u, ubo[st][u])), ubo_cur[st][u] = 0;
         s.range_merges += reads.merges + writes.merges;
         reads.merges = writes.merges = 0;
-        open = -1, open_has_work = 0, open_dynamic_tex = 0, pending_empty = 0;
+        open = -1, open_has_work = 0, open_dynamic_tex = 0, barrier_pending = 0, pending_empty = 0;
         next_reason = why;
     }
 
@@ -265,6 +270,12 @@ struct Builder {
     void transfer(const CgRecHdr *h, const CgRange *rd, int nrd, const CgRange *wr, int nwr) {
         s.transfers++;
         for (int i = 0; i < nwr; i++) st.gpu_written.add(wr[i].addr, wr[i].addr + wr[i].size);
+        if (open >= 0 && barrier_pending && open_dynamic_tex) {   // (rule 6: it may write what those draws read)
+            Targets keep = cur;
+            close(SPLIT_BARRIER);
+            cur = keep;
+            s.splits_barrier++;
+        }
         if (open < 0) {
             item(IT_REC, 0, h);
             return;
@@ -382,8 +393,46 @@ struct Builder {
         return 1;
     }
 
-    // What a draw reads, by the program's summary: unknown programs read every bound range of the stages it has
-    void draw_reads(Read *out, int *n, int max, const CgRecHdr *h) {
+    // A 32-bit word of uniform slot bank - 3 of stage sg as the draw will read it (rule 6): a version's bytes when the
+    // builder knows them, else CPU bytes the GPU did not write; 0: not known
+    int uniform_word(int sg, uint32_t bank, uint64_t off, uint32_t *v) const {
+        const CgRange &u = ubo[sg][bank - 3];
+        if (off + 4 > u.size) return 0;
+        uint64_t a = u.addr + off;
+        int k = nalias ? alias_meeting(a, a + 4) : -1;
+        if (k >= 0) {
+            if (a < alias[k].lo || a + 4 > alias[k].hi || !alias[k].shadow) return 0;
+            memcpy(v, alias[k].shadow + (a - alias[k].lo), 4);
+            return 1;
+        }
+        if (k == -2) return 0;
+        // (CPU bytes no transfer wrote; unlike trusted_cpu, compute is not taken to have written them: the game writes
+        // its handles into uniform data on the CPU, as nxnative's ubo_handle reads them)
+        const uint8_t *p = env.cpu_bytes && !st.gpu_written.overlaps(a, a + 4) ? env.cpu_bytes(env.cpu_user, a, 4) : nullptr;
+        if (!p) return 0;
+        memcpy(v, p, 4);
+        return 1;
+    }
+    // The textures stage sg reads through its handle refs, added as reads; 0: some handle is not known
+    template <class Add> int read_handles(int sg, const StageSummary &ss, Add add) const {
+        if (ss.tex_unknown) return 0;
+        for (int i = 0; i < ss.nrefs; i++) {
+            const HandleRef &r = ss.refs[i];
+            for (uint32_t e = 0; e < r.count; e++) {
+                uint32_t w0 = 0, w1 = 0;
+                if (!uniform_word(sg, r.bank, r.offset + ((uint64_t)e << r.size_shift), &w0)) return 0;
+                if (r.two && !uniform_word(sg, r.bank2, r.offset2, &w1)) return 0;
+                uint64_t hd = (uint64_t)w0 << r.shift | (r.two ? (uint64_t)w1 << r.shift2 : 0);
+                const TexEntry *t = env.bt ? env.bt->texture(handle_tex(hd)) : nullptr;
+                if (t) add(t->img.addr, t->img.size);
+            }
+        }
+        return 1;
+    }
+
+    // What a draw reads, by the program's summary: unknown programs read every bound range of the stages it has.
+    // *unknown: it reads textures through handles the builder could not read (or a program not translated yet)
+    void draw_reads(Read *out, int *n, int max, const CgRecHdr *h, int *unknown) {
         const ProgramSummary *ps = program < env.nprogs ? env.progs[program] : nullptr;
         auto add = [&](uint64_t a, uint64_t sz, uint8_t kind = RD_OTHER, int x = 0, int y = 0) {
             if (sz && *n < max) out[(*n)++] = Read{CgRange{a, sz}, kind, (uint8_t)x, (uint8_t)y};
@@ -464,6 +513,12 @@ struct Builder {
                     const TexEntry *e = env.bt ? env.bt->texture(handle_tex(tex[st][t])) : nullptr;
                     if (e) add(e->img.addr, e->img.size);
                 }
+            if (!ss) *unknown = 1;
+            else if (ss->tex_dynamic) {
+                int had = *n;
+                if (env.no_handles || !read_handles(st, *ss, [&](uint64_t a, uint64_t sz) { add(a, sz); }))
+                    *unknown = 1, *n = had;   // (the reads it did name are dropped with the rest: unknown is all)
+            }
         }
     }
 
@@ -474,9 +529,25 @@ struct Builder {
             close(SPLIT_TARGETS);
             cur = keep;
         }
-        Read rd[CG_MAX_VERTEX + 3 + 5 * (CG_MAX_UBO + CG_MAX_TEX)];
-        int nrd = 0;
-        draw_reads(rd, &nrd, (int)(sizeof rd / sizeof *rd), h);
+        Read rd[CG_MAX_VERTEX + 3 + 5 * (CG_MAX_UBO + CG_MAX_TEX) + 64];
+        int nrd = 0, unknown = 0, has_handles = 0;
+        draw_reads(rd, &nrd, (int)(sizeof rd / sizeof *rd), h, &unknown);
+        {
+            const ProgramSummary *ps = program < env.nprogs ? env.progs[program] : nullptr;
+            if (ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE))
+                for (int sg = 0; sg < CG_STAGES; sg++) has_handles |= ps->st[sg].present && ps->st[sg].tex_dynamic;
+            if (has_handles) unknown ? s.handle_unknown++ : s.handle_draws++;
+        }
+        if (open >= 0 && barrier_pending) {   // rule 6: after a barrier, a draw that may sample what the pass drew
+            int meet = unknown;
+            for (int i = 0; i < nrd && !meet; i++) meet = writes.overlaps(rd[i].r.addr, rd[i].r.addr + rd[i].r.size);
+            if (meet) {
+                Targets keep = cur;
+                close(SPLIT_BARRIER);
+                cur = keep;
+                s.splits_barrier++;
+            }
+        }
         // versions: every read of a versioned extent takes its latest version, or the pass ends (its versions go back)
         uint64_t to[sizeof rd / sizeof *rd];
         int redirected = 0;
@@ -531,11 +602,8 @@ struct Builder {
         item(IT_REC, (uint32_t)open, h);
         p.draws++;
         open_has_work = 1;
-        {   // (textures through handles only the GPU knows: a program not translated yet may have them too)
-            const ProgramSummary *ps = program < env.nprogs ? env.progs[program] : nullptr;
-            int ready = ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE);
-            for (int st = 0; st < CG_STAGES; st++) open_dynamic_tex |= !ready || ps->st[st].tex_dynamic;
-        }
+        open_dynamic_tex |= unknown;   // (textures through handles the builder could not read; a program not
+                                       // translated yet may have them too)
     }
 
     int scissor_covers(uint32_t w, uint32_t h) const {
@@ -622,11 +690,16 @@ struct Builder {
         // counted, rule 5); outside one the back end orders every item anyway. Kept in the schedule outside passes.
         // A pass with a draw that reads textures through handles from uniform data (NVN 2): which images it read is
         // not known here, so the barrier the game put before sampling what the pass drew ends the pass
-        if (open >= 0 && open_dynamic_tex) {
+        // Rule 6: the barrier is pending; the next draw that may sample what the pass drew ends the pass (draw), and so
+        // does the next transfer when a draw of the pass read textures the builder could not name (transfer). Off: it
+        // ends the pass at once when a draw of the pass read such textures
+        if (open >= 0 && env.no_handles && open_dynamic_tex) {
             Targets keep = cur;
             close(SPLIT_BARRIER);
             cur = keep;
             s.splits_barrier++;
+        } else if (open >= 0 && !env.no_handles) {
+            barrier_pending = 1;
         }
         if (open < 0) item(IT_REC, 0, h);
     }

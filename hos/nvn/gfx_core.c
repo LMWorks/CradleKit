@@ -107,6 +107,7 @@ static CgCore *core_get(void) {
         cc.no_hoist = setting_off("CORE_HOIST");
         cc.no_clear_load = setting_off("CORE_CLEAR_LOAD");
         cc.no_version = setting_off("CORE_VERSION");
+        cc.no_handles = setting_off("CORE_HANDLES");
         cc.no_narrow_barriers = setting_off("CORE_NARROW_BARRIERS");
         const char *astc = cfg_get("CORE_ASTC");   // rgba8 | bc3 | bc7 (default: the policy with BC3)
         cc.astc = !astc ? 0 : !strcmp(astc, "rgba8") ? 1 : !strcmp(astc, "bc7") ? 7 : !strcmp(astc, "bc3") ? 3 : 0;

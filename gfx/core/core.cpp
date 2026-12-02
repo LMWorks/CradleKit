@@ -503,7 +503,7 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *byt
     size_t nprogs;
     const ProgramSummary *const *sums = programs_summaries(c->progs, &nprogs);
     BuildEnv env = {&c->bt, sums, nprogs, c->cfg.no_target_merge, c->cfg.no_hoist, c->cfg.no_clear_load,
-                    c->cfg.no_version, 0, 0, c->be ? cpu_bytes : nullptr, c->be};
+                    c->cfg.no_version, 0, 0, c->be ? cpu_bytes : nullptr, c->be, c->cfg.no_handles};
     int slot = c->scratch_slot;
     if (c->scratch) {   // this batch's scratch window, once the batch that had it last is done
         if (c->scratch_fence[slot]) c->be->fence_wait(c->be->self, c->scratch_fence[slot], UINT64_MAX);
@@ -524,7 +524,7 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *byt
     f.store_bytes += s.store_bytes, f.range_merges += s.range_merges;
     f.versions += s.versions, f.version_draws += s.version_draws, f.version_writebacks += s.version_writebacks;
     f.version_bytes += s.version_bytes, f.version_grows += s.version_grows, f.version_full += s.version_full;
-    f.index_bounds += s.index_bounds;
+    f.index_bounds += s.index_bounds, f.handle_draws += s.handle_draws, f.handle_unknown += s.handle_unknown;
     uint64_t v = ++c->fence;
     if (c->scratch && s.scratch_used) c->scratch_fence[slot] = v, c->scratch_slot = (slot + 1) % SCRATCH_SLOTS;
     if (c->be) {
@@ -604,7 +604,7 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
         const CgCoreFrameStats &l = c->last;
         core_log(c,
                  "core: frame %llu: %llu passes, %llu draws (%llu skipped), %llu set-targets (%llu merged), %llu "
-                 "transfers (%llu hoisted), splits %llu dep %llu barrier %llu other, %llu feedback draws, clears %llu as load %llu "
+                 "transfers (%llu hoisted), splits %llu dep %llu barrier %llu other, handles read for %llu draws (%llu not), %llu feedback draws, clears %llu as load %llu "
                  "in pass, versions %llu (%llu draws, %llu grown, %llu back, %.2f MiB, %llu refused: scratch full), %llu draws bounded by their indices, attachments %.2f MiB loaded %.2f MiB stored, barriers %llu (%llu left out), GPU %.3f ms, uploads %.2f MiB (%llu pages, %llu textures "
                  "%.2f MiB, %llu ASTC levels transcoded: %llu as BC, %llu from the cache, %.2f ms), pipelines: %llu draws waited, "
                  "%llu drawn by a stand-in, %.2f ms getting them, geometry emulated: %llu draws (%llu primitives, %llu not made), programs %llu ready %llu pending %llu failed, %llu submits; presents %.2f ms apart on "
@@ -613,6 +613,7 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
                  (unsigned long long)l.draws_skipped, (unsigned long long)l.target_binds,
                  (unsigned long long)l.target_merges, (unsigned long long)l.transfers, (unsigned long long)l.hoisted,
                  (unsigned long long)l.splits_dep, (unsigned long long)l.splits_barrier, (unsigned long long)l.splits_other,
+                 (unsigned long long)l.handle_draws, (unsigned long long)l.handle_unknown,
                  (unsigned long long)l.splits_feedback, (unsigned long long)l.clears_load,
                  (unsigned long long)l.clears_in_pass, (unsigned long long)l.versions,
                  (unsigned long long)l.version_draws, (unsigned long long)l.version_grows,

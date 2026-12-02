@@ -303,6 +303,7 @@ typedef struct CgCoreConfig {
     int no_hoist;             // rule 2: every non-draw operation ends the pass
     int no_clear_load;        // rule 4: clears are recorded in the pass instead of becoming its load action
     int no_version;           // versions: a transfer whose bytes the open pass's draws read ends the pass
+    int no_handles;           // rule 6: NVN 2's texture handles are not read; a barrier ends a pass whose draws have them
     int no_narrow_barriers;   // back end: a full barrier after every transfer, not only between those whose bytes meet
     // ASTC on a device without it (gfx/core/README.md, "ASTC"): 0 Grapnel's policy (large textures re-encoded as BC3,
     // the rest RGBA8), 1 RGBA8 always, 3 or 7 the policy with BC3 or BC7; astc_all: every 2D texture re-encoded, not
@@ -472,6 +473,8 @@ typedef struct CgCoreFrameStats {
                                                    // was freed since
     uint64_t mesh_draws, mesh_skipped;             // mesh draws (CG_REC_DRAW_MESH) made, and those not made (no mesh
                                                    // shaders on the device, no mesh stage, ...; in draws_skipped too)
+    uint64_t handle_draws, handle_unknown;         // draws reading textures through NVN 2's handles: the pass builder
+                                                   // read all of them from the uniform bytes, or not (rule 6)
 } CgCoreFrameStats;
 // The counters of the last whole frame (between the last two presents), and the totals since creation
 void cg_core_stats(CgCore *c, CgCoreFrameStats *last, CgCoreFrameStats *total);

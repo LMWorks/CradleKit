@@ -15,7 +15,10 @@ CgRecWriter w;
 Bindless bt;
 ProgramSummary prog;   // program 1: vertex and fragment, reads uniform slot 0 and texture slot 0
 ProgramSummary prog_v; // program 2: as 1, and its vertex stage reads attribute 0
-const ProgramSummary *progs[3] = {nullptr, &prog, &prog_v};
+ProgramSummary prog_h; // program 3: NVN 2's way: its fragment stage reads a texture whose handle is in uniform slot 0
+                       // (bank 3) at 0, ORed with a sampler word at 8
+ProgramSummary prog_u; // program 4: as 3, with a handle the builder cannot read (computed per draw)
+const ProgramSummary *progs[5] = {nullptr, &prog, &prog_v, &prog_h, &prog_u};
 uint8_t cpu_mem[4096];  // CPU-visible bytes at CPU_AT (index data)
 const uint64_t CPU_AT = 0x6000000;
 const uint8_t *cpu_bytes(void *user, uint64_t a, uint64_t n) {
@@ -93,11 +96,11 @@ void scissor(int x, int y, int ww, int hh) {
 
 const uint64_t SCR = 0x8000000, SCR_BYTES = 1 << 20;
 
-Schedule run(int no_merge = 0, int no_hoist = 0, int no_clear = 0, int versions = 0) {
+Schedule run(int no_merge = 0, int no_hoist = 0, int no_clear = 0, int versions = 0, int no_handles = 0) {
     cg_rec_end(&w);
     T_CHECK(cg_rec_valid(buf, w.used));
-    BuildEnv env = {&bt, progs, 3, no_merge, no_hoist, no_clear, 0, versions ? SCR : 0, versions ? SCR + SCR_BYTES : 0,
-                    cpu_bytes, nullptr};
+    BuildEnv env = {&bt, progs, 5, no_merge, no_hoist, no_clear, 0, versions ? SCR : 0, versions ? SCR + SCR_BYTES : 0,
+                    cpu_bytes, nullptr, no_handles};
     Schedule s;
     BuildState st;   // each program starts from NVN's defaults
     const void *r[1] = {buf};
@@ -259,6 +262,126 @@ void rule5_feedback() {
     draw();
     Schedule s = run();
     T_EQ_U64(s.feedback_draws, 1);
+}
+
+void barrier() { ((CgRecBarrier *)cg_rec_put(&w, CG_REC_BARRIER, sizeof(CgRecBarrier)))->bits = 0xf; }
+// NVN 2's handles: the fragment stage's uniform slot 0 bound to CPU-visible bytes at CPU_AT + 0x100 holding the
+// texture id at 0 and a sampler word (sampler 3 << 20) at 8; block k of them at HUB + 0x100 k
+const uint64_t HUB = CPU_AT + 0x100;
+void handle_ubo(uint32_t id, int k = 0) {
+    uint32_t samp = 3u << 20;
+    memcpy(cpu_mem + 0x100 * (k + 1), &id, 4), memcpy(cpu_mem + 0x100 * (k + 1) + 8, &samp, 4);
+    ubo(HUB + 0x100 * k, 256);
+}
+
+// Rule 6: a barrier between draws that read textures through NVN 2's handles: the builder reads the handles from the
+// uniform bytes. A draw after the barrier that samples neither attachment goes on in the pass; one that samples an
+// attachment, or whose handles cannot be read, ends it there; a transfer after the barrier ends a pass whose draws read
+// unknown textures. Switched off, the barrier ends every pass with a draw of such a program.
+void rule6_barrier() {
+    CgImage a = image(RT, 64, 64), t = image(TEX, 64, 64);
+    CgView v = whole();
+    bt.set_texture(11, &t, &v);
+    bt.set_texture(12, &a, &v);
+    auto two = [&](uint32_t prog2, uint32_t id2) {
+        start();
+        program(3);
+        targets(&a);
+        handle_ubo(11);
+        draw();
+        barrier();
+        program(prog2);
+        if (id2 != 11) handle_ubo(id2, 1);
+        draw();
+    };
+    two(3, 11);   // the same texture again: one pass
+    Schedule s = run();
+    T_EQ_U64(s.passes.size(), 1);
+    T_EQ_U64(s.passes[0].draws, 2);
+    T_EQ_U64(s.splits_barrier, 0);
+    T_EQ_U64(s.handle_draws, 2);
+    T_EQ_U64(s.handle_unknown, 0);
+    Schedule off = run(0, 0, 0, 0, 1);   // the switch off: the barrier ends the pass
+    T_EQ_U64(off.passes.size(), 2);
+    T_EQ_U64(off.passes[1].begun_by, SPLIT_BARRIER);
+    T_EQ_U64(off.splits_barrier, 1);
+    T_EQ_U64(off.handle_draws, 0);
+    // the draw after the barrier samples the attachment (texture 12 is the target): the pass ends before it
+    two(3, 12);
+    s = run();
+    T_EQ_U64(s.passes.size(), 2);
+    T_EQ_U64(s.passes[1].begun_by, SPLIT_BARRIER);
+    T_EQ_U64(s.passes[0].draws, 1);
+    // ... and without a barrier before it, it is a feedback draw of the same pass (rule 5)
+    start();
+    program(3);
+    targets(&a);
+    handle_ubo(12, 1);
+    draw();
+    s = run();
+    T_EQ_U64(s.passes.size(), 1);
+    T_EQ_U64(s.feedback_draws, 1);
+    // a handle the builder cannot read after the barrier: the pass ends
+    two(4, 11);
+    s = run();
+    T_EQ_U64(s.passes.size(), 2);
+    T_EQ_U64(s.handle_unknown, 1);
+    // a dispatch earlier (its writes are not tracked): the handles are still read
+    start();
+    ((CgRecDispatch *)cg_rec_put(&w, CG_REC_DISPATCH, sizeof(CgRecDispatch)))->x = 1;
+    program(3);
+    targets(&a);
+    handle_ubo(11);
+    draw();
+    barrier();
+    draw();
+    s = run();
+    T_EQ_U64(s.passes.size(), 1);
+    T_EQ_U64(s.handle_draws, 2);
+    // a handle in bytes the GPU wrote (an update before the pass): its CPU bytes may be stale, the pass ends
+    start();
+    program(3);
+    targets(&a);
+    handle_ubo(11);
+    update_bytes(HUB, cpu_mem + 0x100, 4);
+    draw();
+    barrier();
+    draw();
+    s = run();
+    T_EQ_U64(s.passes.size(), 2);
+    T_EQ_U64(s.handle_draws, 0);
+    T_EQ_U64(s.handle_unknown, 2);
+    // unknown handles before the barrier, a transfer after it: the transfer may write what they read, so the pass
+    // ends before it instead of the transfer being hoisted
+    start();
+    program(4);
+    targets(&a);
+    handle_ubo(11);
+    draw();
+    barrier();
+    update(UB, 16);
+    program(3);
+    draw();
+    s = run();
+    T_EQ_U64(s.passes.size(), 2);
+    T_EQ_U64(s.hoisted, 0);
+    T_EQ_U64(s.passes[1].begun_by, SPLIT_BARRIER);
+    // known handles before the barrier: the transfer writing the texture they read ends the pass (rule 3), one
+    // writing elsewhere is hoisted
+    start();
+    program(3);
+    targets(&a);
+    handle_ubo(11);
+    draw();
+    barrier();
+    update(UB, 16);
+    update(TEX, 16);
+    draw();
+    s = run();
+    T_EQ_U64(s.passes.size(), 2);
+    T_EQ_U64(s.hoisted, 1);
+    T_EQ_U64(s.passes[1].begun_by, SPLIT_DEP);
+    bt.set_texture(11, nullptr, nullptr), bt.set_texture(12, nullptr, nullptr);
 }
 
 // Runs a schedule on a model of memory (the uniform bytes at UB and scratch): updates and copies in item order, and
@@ -491,12 +614,18 @@ int main(void) {
     prog.st[CG_STAGE_FS].present = 1, prog.st[CG_STAGE_FS].ubo_mask = 1, prog.st[CG_STAGE_FS].tex_mask = 1;
     prog_v = prog;
     prog_v.st[CG_STAGE_VS].inputs = 1;
+    prog_h = prog;
+    prog_h.st[CG_STAGE_FS].tex_mask = 0, prog_h.st[CG_STAGE_FS].tex_dynamic = 1, prog_h.st[CG_STAGE_FS].nrefs = 1;
+    prog_h.st[CG_STAGE_FS].refs[0] = HandleRef{3, 3, 0, 0, 1, 0, 1, 0, 8};
+    prog_u = prog_h;
+    prog_u.st[CG_STAGE_FS].tex_unknown = 1, prog_u.st[CG_STAGE_FS].nrefs = 0;
     rule1_rebind();
     rule1_change();
     rule2_hoist();
     rule3_exact();
     rule4_clear();
     rule5_feedback();
+    rule6_barrier();
     versions();
     index_bounds();
     ranges();

@@ -79,8 +79,18 @@ static void summarise(StageSummary &ss, const CgShaderReflection *r) {
         if (x.kind == CG_SHADER_RES_TEXTURE && x.bank == 2 && x.offset >= 0x20 && (x.offset - 0x20) % 8 == 0 &&
             (x.offset - 0x20) / 8 < CG_MAX_TEX && !(x.flags & CG_SHADER_RES_SECONDARY))
             ss.tex_mask |= 1u << ((x.offset - 0x20) / 8);
-        else
+        else {
             ss.tex_dynamic = 1;
+            const int bank_ok = x.bank >= 3 && x.bank < 3 + CG_MAX_UBO &&
+                                (!(x.flags & CG_SHADER_RES_SECONDARY) || (x.bank2 >= 3 && x.bank2 < 3 + CG_MAX_UBO));
+            if (!bank_ok || (x.flags & CG_SHADER_RES_PER_DRAW) || (x.flags & CG_SHADER_RES_WRITTEN) || !x.count ||
+                x.count > 64 || ((x.flags & CG_SHADER_RES_SECONDARY) && x.count > 1) || ss.nrefs == MAX_HANDLE_REFS) {
+                ss.tex_unknown = 1;
+                continue;
+            }
+            ss.refs[ss.nrefs++] = HandleRef{x.bank, x.bank2, x.shift, x.shift2, (uint8_t)!!(x.flags & CG_SHADER_RES_SECONDARY),
+                                            (uint8_t)x.size_shift, (uint16_t)x.count, x.offset, x.offset2};
+        }
     }
 }
 

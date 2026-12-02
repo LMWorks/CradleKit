@@ -1178,6 +1178,121 @@ void graphics_c0_test() {
     cg_core_destroy(c);
 }
 
+// Rule 6 on the GPU (gfx/core/pass.cpp): NVN 2's handles read from the uniform bytes. A pixel stage that fetches
+// texel (0, 0) of the texture whose handle is c3[0] (TLD, LOD zero), the handles in uniform slot 0. Continue: two
+// draws either side of a barrier, scissored to the left and right halves, fetch another texture (blue): one pass, the
+// target all blue, as with the rule off (two passes). Split: a green draw, a barrier, then the right half fetches the
+// target itself: the pass ends at the barrier, so the fetch reads the green the first draw stored (with the rule off
+// the draws stay in one pass and the fetch is a feedback read the device need not order).
+Insn tld_c3(uint64_t rd) {   // TLD.LZ Rd, RZ (coordinates 0, 0), c[3][0], 2D, all four components
+    return {0xb66 | G7 | rd << 16 | RZ << 24 | RZ << 32 | 0ull << 40 | 3ull << 54 | 1ull << 61,
+            RZ | 0xfull << 8 | 7ull << 17 | 1ull << 23};
+}
+void handles_case(int no_handles, int split, uint8_t *px, uint64_t *passes, uint64_t *splits) {
+    memset(mem, 0, MEM_BYTES);
+    const uint64_t TX = IMG_OFF + (64 << 10), HB = 2 << 20, VB = 3 << 20;
+    for (int i = 0; i < 64 * 64; i++) mem[TX + 4 * i + 2] = 255, mem[TX + 4 * i + 3] = 255;   // blue
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.no_handles = no_handles;
+    CgCoreHost hst = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    CgImage rt = image(), tx = image();
+    tx.addr = A(TX);
+    CgView vw = whole();
+    cg_core_texture(c, 21, &tx, &vw);
+    cg_core_texture(c, 22, &rt, &vw);
+    const uint32_t ids[2] = {21, 22};
+    memcpy(mem + HB, &ids[0], 4), memcpy(mem + HB + 0x100, &ids[1], 4);
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x48] |= 0xf;
+    Stage fs_tld = make_stage(CG_SHADER_FRAGMENT, ph.b, {tld_c3(0)});
+    Stage fs_green = make_stage(CG_SHADER_FRAGMENT, ph.b, {mov_imm(0, 0), mov_imm(1, 1), mov_imm(2, 0), mov_imm(3, 1)});
+    uint32_t prog[2];
+    for (int i = 0; i < 2; i++) {
+        const Stage &f = i ? fs_green : fs_tld;
+        CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                             {CG_STAGE_FS, f.ctl.data(), f.code.data(), (uint32_t)f.code.size(), (uint32_t)f.ctl.size()}};
+        prog[i] = cg_core_program(c, sc, 2);
+    }
+    const float vtx[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    memcpy(mem + VB, vtx, sizeof vtx);
+    dirty = 1;
+    auto use = [&](int p) {
+        CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = prog[p], pr->stages = 1 | 2;
+    };
+    auto handles = [&](int k) {
+        CgRecBuf *b = r.put<CgRecBuf>(CG_REC_UBO);
+        b->stage = CG_STAGE_FS, b->index = 0, b->r = CgRange{A(HB + 0x100 * (uint64_t)k), 256};
+    };
+    auto scissor = [&](int x) {
+        CgRecScissors *k = r.put<CgRecScissors>(CG_REC_SCISSORS);
+        k->first = 0, k->n = 1, k->r[0][0] = x, k->r[0][1] = 0, k->r[0][2] = x ? 32 : 64, k->r[0][3] = 64;
+    };
+    // (twice: the first frame translates the programs, which the builder then knows as ready)
+    for (int frame = 0; frame < 2; frame++) {
+        r.start();
+        targets();
+        CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+        k->slot = 0, k->mask = 0xf, k->c.f[0] = 1.0f, k->c.f[3] = 1.0f;   // red
+        CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+        vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
+        CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+        va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+        CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+        vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+        CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+        vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+        if (!split) {
+            use(0), handles(0), scissor(0), draw();
+            r.put<CgRecBarrier>(CG_REC_BARRIER)->bits = 0xf;
+            scissor(32), draw();
+        } else {
+            use(1), handles(0), scissor(0), draw();
+            r.put<CgRecBarrier>(CG_REC_BARRIER)->bits = 0xf;
+            use(0), handles(1), scissor(32), draw();
+        }
+        submit(c);
+    }
+    CgCoreFrameStats last;
+    cg_core_stats(c, &last, nullptr);
+    *passes = last.passes, *splits = last.splits_barrier;
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    T_CHECK(cg_core_read_image(c, &rt, &vw, &rg, px, 256, 64 * 256));
+    cg_core_destroy(c);
+}
+void handles_test() {
+    static uint8_t on[64 * 64 * 4], off[64 * 64 * 4];
+    uint64_t p_on = 0, p_off = 0, s_on = 0, s_off = 0;
+    handles_case(0, 0, on, &p_on, &s_on);
+    handles_case(1, 0, off, &p_off, &s_off);
+    printf("t_core_vk: handles: continue %llu passes (%llu with the rule off), pixel %u %u %u %u\n", (unsigned long long)p_on,
+           (unsigned long long)p_off, on[0], on[1], on[2], on[3]);
+    T_EQ_U64(p_on, 1);
+    T_EQ_U64(p_off, 2);
+    T_EQ_U64(s_off, 1);
+    int all_blue = 1;
+    for (int i = 0; i < 64 * 64; i++) all_blue &= on[4 * i] == 0 && on[4 * i + 1] == 0 && on[4 * i + 2] == 255 && on[4 * i + 3] == 255;
+    T_CHECK(all_blue);
+    T_CHECK(!memcmp(on, off, sizeof on));
+    handles_case(0, 1, on, &p_on, &s_on);
+    printf("t_core_vk: handles: split %llu passes, %llu after the barrier, right half %u %u %u %u\n", (unsigned long long)p_on,
+           (unsigned long long)s_on, on[4 * 40], on[4 * 40 + 1], on[4 * 40 + 2], on[4 * 40 + 3]);
+    T_EQ_U64(p_on, 2);
+    T_EQ_U64(s_on, 1);
+    int all_green = 1;
+    for (int i = 0; i < 64 * 64; i++) all_green &= on[4 * i] == 0 && on[4 * i + 1] == 255 && on[4 * i + 2] == 0 && on[4 * i + 3] == 255;
+    T_CHECK(all_green);
+}
+
 // The samples-passed counter (CG_REC_COUNTER, vk_query.cpp): a full-target triangle passes 64 x 64 samples. Reports
 // in command order over batches: counts since the last reset, the carry over batches, and the first report past draws
 // that were not counted (a batch's trailing draws, while the game has always reset first) unknown, the later ones not.
@@ -2903,6 +3018,7 @@ int main(void) {
     nvn2_dispatch_counts_test();
     bindless_cbuf_test();
     graphics_c0_test();
+    handles_test();
     occlusion_test();
     guest_pages_2level_test();
     pool_remove_purges_images_test();

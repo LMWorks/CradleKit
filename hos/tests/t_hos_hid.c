@@ -130,5 +130,43 @@ int main(void) {
     T_EQ_U64(style_of(0), 0);   // No.1 is not connected in handheld mode
     handheld = 0;
 
+    // a second gamepad: a single-player game (no applet, INPUT_PLAYERS unset) sees one controller only
+    mask = 3, pressed[1] = 1ull << CIO_B_X;
+    T_EQ_U64(style_of(1), 0);
+    T_EQ_U64(buttons_of(1, 0), ~0ull);
+    // the applet in single mode: one player, and a handheld configuration stays on the handheld id
+    handheld = 1;
+    int8_t single[8] = {1, 4, 0, 0, 0, 1};
+    call(ov_controller_support, ptr(res), ptr(single), 0);
+    T_CHECK(res[0] == 1 && *(uint32_t *)(res + 4) == ID_HANDHELD);
+    T_EQ_U64(style_of(ID_HANDHELD), STYLE_HANDHELD);
+    T_EQ_U64(style_of(1), 0);
+    // the applet for up to four players: two connected, player 1 moves to No.1, an update event
+    int sig = signals;
+    int8_t four[8] = {1, 4};
+    call(ov_controller_support, ptr(res), ptr(four), 0);
+    T_CHECK(res[0] == 2 && *(uint32_t *)(res + 4) == 0 && signals == sig + 1);
+    T_EQ_U64(style_of(ID_HANDHELD), 0);
+    T_EQ_U64(style_of(0), STYLE_FULL_KEY);
+    T_EQ_U64(style_of(1), STYLE_FULL_KEY);
+    T_EQ_U64(buttons_of(1, 0), 1ull << CIO_B_X);
+    // single mode again: back to one player on the handheld id
+    call(ov_controller_support, ptr(res), ptr(single), 0);
+    T_CHECK(res[0] == 1 && *(uint32_t *)(res + 4) == ID_HANDHELD && signals == sig + 2);
+    T_EQ_U64(style_of(1), 0);
+    handheld = 0;
+    T_EQ_U64(style_of(1), 0);
+    // INPUT_PLAYERS=2 shows player 2 without the applet; a value out of range keeps one player
+    players_cfg = "9";
+    start_once(NULL);
+    T_EQ_U64(style_of(1), 0);
+    players_cfg = "2";
+    start_once(NULL);
+    T_CHECK(started_max == CIO_MAX_PLAYERS);
+    T_EQ_U64(style_of(1), STYLE_FULL_KEY);
+    T_EQ_U64(style_of(2), 0);
+    mask = 1;
+    T_EQ_U64(style_of(1), 0);   // its gamepad left
+
     return T_DONE();
 }

@@ -9,10 +9,17 @@
 // (OPERATION_MODE=handheld) as the handheld controller (id 0x20, style bit 1). Its state is cio_input_poll's player 0
 // (gamepad and keyboard). Touch screen, gestures, mouse and keyboard report nothing; the six-axis sensor is the
 // gamepad's fusion when it has one, else at rest lying flat; the two vibration devices play on the gamepad's motors.
+//
+// More players (players_cap): player N (cio_input_poll's player N - 1: its gamepad, remote keyboard or script lines
+// `pN`) is the full-key controller on No.N (id N - 1) only once the game or the settings ask for N players, so a
+// single-player game sees one controller whatever is plugged in, as before multiple players. The ask is the controller
+// applet (ShowControllerSupport: its player_count_max, 1 in single mode) or INPUT_PLAYERS=N (1..8, default 1). When the
+// applet grants two or more players player 1 moves from the handheld id to No.1, as on the console.
 // Configuration calls (hold type, assignment modes, communication mode, fusion parameters) are recorded where a getter
 // reads them back and are otherwise accepted.
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cfg.h"
@@ -37,6 +44,10 @@ static PlatMutex lock = PLAT_MUTEX_INIT;
 static uint32_t supported_styles = STYLE_FULL_KEY | STYLE_HANDHELD;
 static uint32_t supported_ids = ~0u, disconnected;   // bits 0..7: npad ids 0..7, bit 8: handheld
 static int multi;                                     // ShowControllerSupport granted two or more players
+// The npad players the game may see (No.1..No.players_cap): INPUT_PLAYERS (default 1) until the controller applet runs,
+// then the applet's player_count_max (1 in single mode). SetSupportedNpadIdType is no ask: single-player games list
+// every id there as boilerplate.
+static int players_cap = 1;
 static int8_t assigned[CIO_MAX_PLAYERS] = {0, 1, 2, 3, 4, 5, 6, 7};
 static uint64_t style_events[BIT_HANDHELD + 1];       // BindNpadStyleSetUpdateEvent's event per npad id (as id_bit)
 static int32_t hold_type = 1, comm_mode, handheld_mode;   // hold type 1: horizontal (the SDK's default)
@@ -81,7 +92,7 @@ static void start_once(void *arg) {
     (void)arg;
     hos_io_hooks();
     CioInputConfig cfg = {0};
-    cfg.max_players = CIO_MAX_PLAYERS;
+    cfg.max_players = CIO_MAX_PLAYERS;   // the input system keeps every player; players_cap decides what the game sees
     cfg.player1_hot_swap = 1;
     cfg.script_path = cfg_get("INPUT_SCRIPT");
     cfg.clock_ticks = script_ticks, cfg.clock_world_us = script_world_us;   // game time: scripts replay the same
@@ -90,9 +101,17 @@ static void start_once(void *arg) {
     cio_input_options_default(&o);
     o.disabled = cfg_get("INPUT") && !strcmp(cfg_get("INPUT"), "none");
     cio_input_set_options(&o);
-    uint32_t mask = cio_input_player_mask();
-    rt_log("hid: %s, player 1 %s (id %#x), %d players", real ? "gamepads and keyboard" : "keyboard only",
-           ov_handheld() ? "handheld" : "full-key", pad_id(), __builtin_popcount(mask));
+    const char *n = cfg_get("INPUT_PLAYERS");
+    int cap = n ? atoi(n) : 1;
+    if (cap < 1 || cap > CIO_MAX_PLAYERS) {
+        if (n) rt_log("hid: INPUT_PLAYERS=%s is not 1..%d: 1 player", n, CIO_MAX_PLAYERS);
+        cap = 1;
+    }
+    plat_mutex_lock(&lock);
+    players_cap = cap;
+    plat_mutex_unlock(&lock);
+    rt_log("hid: %s, player 1 %s (id %#x), up to %d player%s until the game asks for more", real ? "gamepads and keyboard"
+           : "keyboard only", ov_handheld() ? "handheld" : "full-key", pad_id(), cap, cap > 1 ? "s" : "");
 }
 
 static void start(void) {
@@ -122,7 +141,7 @@ static int id_player(uint32_t id, uint32_t *style) {
     uint32_t mask = cio_input_player_mask();
     plat_mutex_lock(&lock);
     int bit = id_bit(id), hh = on_handheld();
-    int slot = hh ? (id == ID_HANDHELD ? 0 : -1) : (id < CIO_MAX_PLAYERS ? (int)id : -1);
+    int slot = hh ? (id == ID_HANDHELD ? 0 : -1) : (id < (uint32_t)players_cap ? (int)id : -1);
     int p = -1, off = 0;
     if (slot >= 0 && bit >= 0 && (supported_ids >> bit & 1)) {
         int cand = assigned[slot];
@@ -286,12 +305,16 @@ static void ov_bind_style_event(Cpu *c) {
 }
 
 // Result ShowControllerSupport([ControllerSupportResultInfo *out,] const ControllerSupportArg &): the controllers are
-// already connected; the applet returns at once with contiguous connected players up to the arg's maximum.
-// ControllerSupportArg {s8 min, max; ...}; ControllerSupportResultInfo {s8 players; u32 id}.
+// already connected; the applet returns at once with the contiguous connected players up to the arg's maximum, one in
+// single mode (as the console's applet disconnects the controllers past it), and that maximum becomes players_cap.
+// ControllerSupportArgHeader {s8 player_count_min, player_count_max; bool take_over, left_justify, permit_joy_dual,
+// single_mode, identification_color}; ControllerSupportResultInfo {s8 players; u32 id}.
 static void controller_support(Cpu *c, uint8_t *out, const int8_t *arg) {
     start();
+    int single = arg && arg[5];
     int lo = arg && arg[0] >= 1 ? arg[0] : 1;
     int hi = arg && arg[1] >= 1 && arg[1] <= CIO_MAX_PLAYERS ? arg[1] : CIO_MAX_PLAYERS;
+    if (single) lo = hi = 1;
     uint32_t mask = cio_input_player_mask();
     int have = 0;
     while (have < hi && (mask >> have & 1)) have++;
@@ -299,13 +322,16 @@ static void controller_support(Cpu *c, uint8_t *out, const int8_t *arg) {
     plat_mutex_lock(&lock);
     int changed = 0;
     if (players) {
-        changed = multi != (players > 1) || disconnected;
-        multi = players > 1, disconnected = 0;
+        int a = players_cap < hi ? players_cap : hi, b = players_cap < hi ? hi : players_cap;
+        uint32_t shown = mask & ((1u << b) - 1) & ~((1u << a) - 1);   // connected players the new cap shows or hides
+        changed = multi != (players > 1) || disconnected || shown;
+        multi = players > 1, disconnected = 0, players_cap = hi;
     }
     uint32_t id = pad_id();
     plat_mutex_unlock(&lock);
     if (changed) styles_changed();
-    rt_log("hid: controller applet asks for %d-%d players, %d connected -> %d players", lo, hi, have, players);
+    rt_log("hid: controller applet asks for %d-%d players%s, %d connected -> %d players", lo, hi,
+           single ? " (single mode)" : "", have, players);
     if (out) {
         memset(out, 0, 8);
         out[0] = (uint8_t)players;

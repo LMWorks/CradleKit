@@ -329,7 +329,7 @@ void cg_core_destroy(CgCore *c);   // waits for the GPU; everything the core mad
 
 // Memory pool flags (cg_core_pool_add_flags):
 //   CG_POOL_CPU_VISIBLE  - guest host memory backs [addr, addr + size) and is uploaded when written
-//   CG_POOL_TEXTURE_ONLY - image/render-target-only pool (e.g. NVN COMPRESSIBLE): never eagerly backed as a VkBuffer
+//   CG_POOL_TEXTURE_ONLY - image/render-target-only pool (e.g. NVN COMPRESSIBLE + CPU_NO_ACCESS): never eagerly backed as a VkBuffer
 //   CG_POOL_VIRTUAL      - a virtual pool (NVN VIRTUAL): no memory of its own; its pages are other pools' pages, mapped
 //                          into it with cg_core_pool_map (gfx/core/README.md, "Virtual pools"). An address in a page
 //                          not mapped is in no pool (as an address outside every pool)

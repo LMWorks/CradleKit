@@ -970,8 +970,11 @@ static int core_pool_init(pool_t *p) {
     CgCore *c = core_get();
     uint32_t flags = 0;
     if (!nvn_gpu_only((uint64_t)(uintptr_t)p->mem)) flags |= CG_POOL_CPU_VISIBLE;
-    // NVN COMPRESSIBLE pools hold textures and render targets only (never buffers); keep them metadata-only for images.
-    if (p->flags & NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE) flags |= CG_POOL_TEXTURE_ONLY;
+    // COMPRESSIBLE is a memory-compression hint, not a promise that the pool holds images only: a game may keep buffers
+    // and plain CPU-written texels in a compressible CPU-visible pool (SD GUNDAM G GENERATION CROSS RAYS does, per
+    // nxnative). Only a CPU_NO_ACCESS compressible pool is treated as image/render-target storage.
+    if ((p->flags & NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE) && (p->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS))
+        flags |= CG_POOL_TEXTURE_ONLY;
     // a virtual pool has no memory: its pages are physical pools' pages (core_pool_map_virtual). CORE_VPOOLS=0: a
     // GPU-only pool of its own, mappings ignored (the A/B)
     if ((p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && !setting_off("CORE_VPOOLS"))

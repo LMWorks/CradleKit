@@ -2,6 +2,7 @@
 // The core's block-linear layout (gfx/core/blocklinear.cpp): GOB byte order by hand, level offsets against the
 // driver's sizes for a few shapes, and swizzle / deswizzle / texel access round trips.
 #include <stdlib.h>
+#include <string.h>
 
 #include "t.h"
 #include "core/core_int.h"
@@ -89,6 +90,19 @@ int main(void) {
     T_CHECK(cg_rec_valid(rb, w2.used));
     ((CgRecHdr *)rb)->size = 12;
     T_CHECK(!cg_rec_valid(rb, w2.used));
+    // Saved recordings name their layout: this one's taken, an older capture's (16 vertex slots) refused with why
+    const char *why = nullptr;
+    T_CHECK(cg_rec_saved_key_check(CG_REC_SAVED_KEY, (uint32_t)strlen(CG_REC_SAVED_KEY), &why));
+    T_CHECK(!cg_rec_saved_key_check("CGRS1", 5, &why));
+    T_CHECK(why && strstr(why, "layout 1") != nullptr);
+    T_CHECK(!cg_rec_saved_key_check("XYZW", 4, &why));
+    T_CHECK(!cg_rec_saved_key_check(nullptr, 0, nullptr));
+    // ... and a record of the old layout's size (CgRecVstream with 16 streams) does not check
+    static uint8_t old[512] __attribute__((aligned(8)));
+    CgRecWriter w3 = {old, sizeof old, 0, 0};
+    cg_rec_put(&w3, CG_REC_VSTREAM, 8 + 16 * 4 * 2);
+    cg_rec_end(&w3);
+    T_CHECK(!cg_rec_valid(old, w3.used));
     free(lin), free(back), free(st);
     return T_DONE();
 }

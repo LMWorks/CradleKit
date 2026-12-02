@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The recording format's writer, checker and names (cradlegfx/core.h), and the image key.
+#include <stdio.h>
 #include <string.h>
 
 #include "cradlegfx/core.h"
@@ -83,6 +84,20 @@ int cg_rec_valid(const void *rec, size_t bytes) {
         if (h->op == CG_REC_END) return 1;
         p += h->size;
     }
+    return 0;
+}
+
+int cg_rec_saved_key_check(const void *key, uint32_t len, const char **why) {
+    static char b[160];
+    const char *w = "not saved recordings";
+    const uint32_t klen = (uint32_t)(sizeof CG_REC_SAVED_KEY - 1);
+    if (key && len == klen && !memcmp(key, CG_REC_SAVED_KEY, len)) return 1;
+    if (key && len > 4 && len < 16 && !memcmp(key, "CGRS", 4)) {   // (another layout's)
+        snprintf(b, sizeof b, "saved recordings of record layout %.*s (this build reads layout %d: a capture made "
+                 "before the change; capture again)", (int)(len - 4), (const char *)key + 4, CG_REC_LAYOUT);
+        w = b;
+    }
+    if (why) *why = w;
     return 0;
 }
 

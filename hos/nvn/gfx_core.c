@@ -661,7 +661,7 @@ static uint64_t fx_catch_up(CgCore *c) {
 // ---- the state that lasts across submits. NVN's GPU state (viewports, blend states, bindings...) stays as the last
 // command buffer left it; a capture that starts mid-game finds it only on the GPU (Unity sets its viewport once, in a
 // command buffer submitted long before). The last record of each kind is kept here, given to the capture as the back
-// end's GPU-only state (cap_snapshot, key "CGRS1") and submitted again by the replay before its first frame
+// end's GPU-only state (cap_snapshot, key CG_REC_SAVED_KEY) and submitted again by the replay before its first frame
 // (cap_resource_write).
 static struct {
     CgRecViewports vp;
@@ -801,12 +801,21 @@ static void core_cap_snapshot(GfxCapSink *sink) {
     CgRecWriter cw = {buf, sizeof buf, 0, 0};
     carry_write(&cw);
     if (cw.need > sizeof buf) return;
-    sink->res(sink->u, "CGRS1", 5, buf, cw.used);
+    sink->res(sink->u, CG_REC_SAVED_KEY, (uint32_t)(sizeof CG_REC_SAVED_KEY - 1), buf, cw.used);
     sink->res_count++, sink->res_bytes += cw.used;
 }
 
 static int core_cap_resource_write(const void *key, uint32_t key_len, const void *p, uint64_t n) {
-    if (key_len != 5 || memcmp(key, "CGRS1", 5) || n % 8 || !cg_rec_valid(p, n)) return 0;
+    const char *why = NULL;
+    if (!cg_rec_saved_key_check(key, key_len, &why)) {
+        if (key_len > 4 && !memcmp(key, "CGRS", 4)) rt_log("replay: the graphics state the capture started with is not set: %s", why);
+        return 0;
+    }
+    if (n % 8 || !cg_rec_valid(p, n)) {   // (records of another size than this build's: refused whole)
+        rt_log("replay: the graphics state the capture started with is not set: its records do not check (%llu bytes)",
+               (unsigned long long)n);
+        return 0;
+    }
     static uint8_t *copy;   // the core reads it at submit only; kept for the run
     free(copy);
     if (!(copy = malloc(n))) return 0;

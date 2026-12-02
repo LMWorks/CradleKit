@@ -191,6 +191,14 @@ void *cg_rec_put(CgRecWriter *w, uint32_t op, size_t payload);
 void cg_rec_end(CgRecWriter *w);   // CG_REC_END
 // Checks a recording: every size in range and aligned, ops known, END last. 1 when valid.
 int cg_rec_valid(const void *rec, size_t bytes);
+// The records' layout, bumped whenever a record's fields or size change, and the key of a front end's recordings kept
+// across runs (a capture's GPU-only state) that names it. 2: CG_MAX_VERTEX 32 (VATTR, VSTREAM and VBUF twice the size,
+// CgRecVstream.divisor moved); 1: 16
+#define CG_REC_LAYOUT 2
+#define CG_REC_SAVED_KEY "CGRS2"
+// 1 when key (len bytes) names saved recordings of this layout (CG_REC_SAVED_KEY). 0 otherwise, *why (static, may be
+// NULL) saying why: saved recordings of another layout (an older capture), or not such a key at all
+int cg_rec_saved_key_check(const void *key, uint32_t len, const char **why);
 const char *cg_rec_op_name(uint32_t op);
 uint64_t cg_image_key(const CgImage *img);   // FNV-1a over the description
 // CPU texel access to an image's storage in host-addressable memory (base: where its first byte is): a region of the

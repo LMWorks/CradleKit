@@ -267,6 +267,68 @@ static CgRecWriter w;
 // The core is driven by one thread at a time (cradlegfx/core.h): its submits, and the calls guest threads make into it
 // (pools, the pools' table entries, CPU writes and reads of pool storage), all hold this
 static PlatMutex submit_mu = PLAT_MUTEX_INIT;
+
+// ---- queued operations
+// Texture and sampler entries and the CPU's writes into pools change only what the next submit sees, so the threads
+// that make them do not take submit_mu (held by a submit for its whole recording, a dozen ms in a heavy frame): they
+// queue the operation, and whoever takes submit_mu next applies the queue first, in order (submit_lock). An operation
+// queued before a submit was called, which NVN requires of a texture before the submit that uses it, is applied
+// before that submit records; every other holder of submit_mu (pools, reads, presents) sees them applied too.
+enum { PEND_TEXTURE, PEND_TEXTURE_GONE, PEND_SAMPLER, PEND_WRITTEN };
+typedef struct {
+    uint8_t kind;
+    uint32_t id;
+    union {
+        struct { CgImage img; CgView view; } tex;
+        CgSampler samp;
+        struct { uint64_t addr, size; } range;
+    } u;
+} PendOp;
+static PlatMutex pend_mu = PLAT_MUTEX_INIT;
+static PendOp *pend[2];       // the queue (pend[0], under pend_mu) and the one being applied (pend[1], submit_mu)
+static size_t pend_n, pend_cap[2];
+static int pend_any;          // (read without pend_mu: an empty queue costs a submit_mu holder nothing)
+static uint64_t pend_applied;
+
+static void pend_push(const PendOp *op) {
+    plat_mutex_lock(&pend_mu);
+    if (pend_n == pend_cap[0]) {
+        size_t cap = pend_cap[0] ? pend_cap[0] * 2 : 256;
+        PendOp *q = realloc(pend[0], cap * sizeof *q);
+        if (!q) rt_fatal("gfx: out of memory for the queued operations (%zu)", cap);
+        pend[0] = q, pend_cap[0] = cap;
+    }
+    pend[0][pend_n++] = *op;
+    __atomic_store_n(&pend_any, 1, __ATOMIC_RELEASE);
+    plat_mutex_unlock(&pend_mu);
+}
+
+// submit_mu held: the queue applied, in order
+static void pend_apply(void) {
+    if (!__atomic_load_n(&pend_any, __ATOMIC_ACQUIRE)) return;
+    plat_mutex_lock(&pend_mu);
+    PendOp *q = pend[0];
+    size_t n = pend_n, cap = pend_cap[0];
+    pend[0] = pend[1], pend_cap[0] = pend_cap[1], pend_n = 0;   // (the other buffer takes new ones meanwhile)
+    pend[1] = q, pend_cap[1] = cap;
+    __atomic_store_n(&pend_any, 0, __ATOMIC_RELEASE);
+    plat_mutex_unlock(&pend_mu);
+    CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
+    for (size_t i = 0; i < n && c; i++) {
+        const PendOp *o = &q[i];
+        if (o->kind == PEND_TEXTURE) cg_core_texture(c, o->id, &o->u.tex.img, &o->u.tex.view);
+        else if (o->kind == PEND_TEXTURE_GONE) cg_core_texture(c, o->id, NULL, NULL);
+        else if (o->kind == PEND_SAMPLER) cg_core_sampler(c, o->id, &o->u.samp);
+        else cg_core_written(c, o->u.range.addr, o->u.range.size);
+    }
+    pend_applied += n;
+}
+
+// submit_mu taken, the queued operations applied
+static void submit_lock(void) {
+    plat_mutex_lock(&submit_mu);
+    pend_apply();
+}
 // Presents, one at a time: taken before submit_mu (never while holding it). The present's waits for the display run
 // under this alone (cg_core_present_acquire), so submits and the pools' table entries go on meanwhile
 static PlatMutex present_mu = PLAT_MUTEX_INIT;
@@ -1071,7 +1133,7 @@ static int core_cap_resource_write(const void *key, uint32_t key_len, const void
     const void *recs[1] = {copy};
     size_t bytes[1] = {n};
     CgCore *c = core_get();
-    plat_mutex_lock(&submit_mu);   // (the carried state and the core: as every submit)
+    submit_lock();   // (the carried state and the core: as every submit)
     carry_walk(copy, n);
     cg_core_submit(c, recs, bytes, 1);
     plat_mutex_unlock(&submit_mu);
@@ -1082,7 +1144,7 @@ static int core_cap_resource_write(const void *key, uint32_t key_len, const void
 
 static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_ticks) {
     (void)submitted_ticks;
-    plat_mutex_lock(&submit_mu);
+    submit_lock();
     CgCore *c = core_get();
     const int compute_was = compute_on, copy_was = copy_on;   // (a walk made again starts from the same state)
     for (;;) {
@@ -1133,7 +1195,7 @@ static int core_pool_init(pool_t *p) {
     if (p->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_PHYSICAL))
         rt_log("gfx: %s pool %#llx + %#llx (flags %#x)", p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL ? "virtual" : "physical",
                (unsigned long long)(uintptr_t)p->mem, (unsigned long long)p->size, p->flags);
-    plat_mutex_lock(&submit_mu);
+    submit_lock();
     if (p->mem && p->size) cg_core_pool_add_flags(c, (uint64_t)(uintptr_t)p->mem, p->size, flags);
     plat_mutex_unlock(&submit_mu);
     return 1;
@@ -1146,7 +1208,7 @@ static void core_pool_fini(pool_t *p) {
     CgCore *c = core_get();
     const uint64_t before = __atomic_load_n(&last_submit, __ATOMIC_ACQUIRE);
     if (before) cg_core_fence_wait(c, before, UINT64_MAX);
-    plat_mutex_lock(&submit_mu);
+    submit_lock();
     if (p->mem) cg_core_pool_remove(c, (uint64_t)(uintptr_t)p->mem);
     plat_mutex_unlock(&submit_mu);
 }
@@ -1171,7 +1233,7 @@ static int core_pool_map_virtual(pool_t *v, int n, const void *requests) {
                    (unsigned long long)m[i].size, (unsigned long long)m[i].paddr, r[i].storage_class);
     }
     CgCore *c = core_get();
-    plat_mutex_lock(&submit_mu);
+    submit_lock();
     int ok = cg_core_pool_map(c, m, n);
     plat_mutex_unlock(&submit_mu);
     if (m != stack) free(m);
@@ -1187,7 +1249,11 @@ static void core_texture_register(const dpool_ref *pool, int id, const tex_t *t,
     CgImage img;
     CgView view;
     if (!t || t->magic != NVN_TEX_MAGIC) {
-        plat_mutex_lock(&submit_mu), cg_core_texture(core_get(), (uint32_t)id, NULL, NULL), plat_mutex_unlock(&submit_mu);
+        core_get();   // (the core made, so the queue is applied)
+        PendOp o;
+        memset(&o, 0, sizeof o);
+        o.kind = PEND_TEXTURE_GONE, o.id = (uint32_t)id;
+        pend_push(&o);
         return;
     }
     image_of(t, &img);
@@ -1209,14 +1275,24 @@ static void core_texture_register(const dpool_ref *pool, int id, const tex_t *t,
         uint8_t sw[4] = {(uint8_t)t->d.swizzle_r, (uint8_t)t->d.swizzle_g, (uint8_t)t->d.swizzle_b, (uint8_t)t->d.swizzle_a};
         memcpy(view.swizzle, sw, 4);
     }
-    plat_mutex_lock(&submit_mu), cg_core_texture(core_get(), (uint32_t)id, &img, &view), plat_mutex_unlock(&submit_mu);
+    core_get();
+    PendOp o;
+    memset(&o, 0, sizeof o);
+    o.kind = PEND_TEXTURE, o.id = (uint32_t)id;
+    o.u.tex.img = img, o.u.tex.view = view;
+    pend_push(&o);
 }
 static void core_sampler_register(const dpool_ref *pool, int id, const samp_par *s) {
     (void)pool;
     if (id < 0 || !s) return;
     CgSampler o = {s->minf, s->magf, {s->ws, s->wt, s->wr}, s->cmp_mode, s->cmp_func, s->reduction,
                    s->lod_min, s->lod_max, s->lod_bias, s->aniso, {s->border[0], s->border[1], s->border[2], s->border[3]}};
-    plat_mutex_lock(&submit_mu), cg_core_sampler(core_get(), (uint32_t)id, &o), plat_mutex_unlock(&submit_mu);
+    core_get();
+    PendOp q;
+    memset(&q, 0, sizeof q);
+    q.kind = PEND_SAMPLER, q.id = (uint32_t)id;
+    q.u.samp = o;
+    pend_push(&q);
 }
 static void core_texture_release(const tex_t *t) { (void)t; }
 static void core_program_release(const prog_t *p) { (void)p; }   // the core keeps programs: recordings in flight name them
@@ -1234,7 +1310,7 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     CgCore *c = core_get();
     plat_mutex_lock(&present_mu);
     if (t) cg_core_present_acquire(c);
-    plat_mutex_lock(&submit_mu);
+    submit_lock();
     cg_core_present(c, t ? &img : NULL, crop);
     plat_mutex_unlock(&submit_mu);
     plat_mutex_unlock(&present_mu);
@@ -1252,7 +1328,7 @@ static void core_read_texels(const tex_t *t, const view_t *v, const NVNcopyRegio
     view_of(v, v != NULL, &vw);
     CgRegion rg = {r->xoffset, r->yoffset, r->zoffset, r->width, r->height, r->depth};
     CgCore *c = core_get();
-    plat_mutex_lock(&submit_mu);
+    submit_lock();
     int ok = cg_core_read_image(c, &i, &vw, &rg, dst, row, img);
     plat_mutex_unlock(&submit_mu);
     if (ok) return;
@@ -1277,12 +1353,20 @@ static void core_write_texels(const tex_t *t, const view_t *v, const NVNcopyRegi
     if (!cg_image_write_texels(base, &i, &vw, &rg, src, row, img))
         rt_log("gfx: WriteTexels: format %#x region %dx%dx%d at %d,%d,%d not addressable", i.format, rg.w, rg.h, rg.d,
                rg.x, rg.y, rg.z);
-    CgCore *c = core_get();
-    plat_mutex_lock(&submit_mu), cg_core_written(c, i.addr, i.size), plat_mutex_unlock(&submit_mu);
+    core_get();
+    PendOp o;
+    memset(&o, 0, sizeof o);
+    o.kind = PEND_WRITTEN, o.id = 0;
+    o.u.range.addr = i.addr, o.u.range.size = i.size;
+    pend_push(&o);
 }
 static void core_guest_written(uint64_t addr, uint64_t size) {
-    CgCore *c = core_get();
-    plat_mutex_lock(&submit_mu), cg_core_written(c, addr, size), plat_mutex_unlock(&submit_mu);
+    core_get();
+    PendOp o;
+    memset(&o, 0, sizeof o);
+    o.kind = PEND_WRITTEN, o.id = 0;
+    o.u.range.addr = addr, o.u.range.size = size;
+    pend_push(&o);
 }
 // The CPU reads pool storage (a capture's start, MemoryPoolInvalidateMappedRange): what the GPU wrote goes there first
 static void core_guest_read(uint64_t addr, uint64_t size) {
@@ -1293,7 +1377,7 @@ static void core_guest_read(uint64_t addr, uint64_t size) {
     CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
     if (c && cg_core_may_write_back(c, addr, size)) {
         int away = kern_core_away();
-        plat_mutex_lock(&submit_mu), cg_core_write_back(c, addr, size), plat_mutex_unlock(&submit_mu);
+        submit_lock(), cg_core_write_back(c, addr, size), plat_mutex_unlock(&submit_mu);
         kern_core_back(&away);
     }
 }

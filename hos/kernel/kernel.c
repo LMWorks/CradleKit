@@ -3328,6 +3328,16 @@ void kern_signal_system_event(uint64_t ev) {
     kern_event_signal(wh);
 }
 
+// The host side of nn::os::ClearSystemEvent, for an event bound before (any thread); an unbound one is left alone.
+void kern_clear_system_event(uint64_t ev) {
+    uint32_t wh = se_find(ev);
+    if (!wh) return;
+    lock();
+    Event *e = h_peek(wh, O_EVENT_W);
+    if (e) e->signaled = 0;
+    unlock();
+}
+
 // ---- fibers
 // The SDK switches fibers by swapping register context, which breaks "RET = C return". Each guest fiber gets a host
 // fiber (own 256 MiB reserved host stack) and its own Cpu, so a suspended fiber's registers and host frames stay

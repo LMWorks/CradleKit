@@ -219,7 +219,8 @@ static const char *backend_name(CioMediaBackend b) { return cio_media_backend_na
 // decodes on the renderer's GPU and D3D11VA / Media Foundation open on its adapter. Without it a back end makes its own
 // device on the system's first adapter: on rea-msi the Iris Xe, whose Vulkan driver crashed in a flush (igvk64.dll).
 // The frames still come down to the CPU: the game takes NV12 into its own buffers. MOVIE_DEVICE=own leaves the
-// choice to io/media; MOVIE_DECODER=software decodes H.264 in software.
+// choice to io/media; MOVIE_DECODER=software decodes every video codec in software (H.264 and AV1 with libavcodec /
+// dav1d, VP9 with libvpx). Shared with nn::codec's video decoders (ov_codec_video.c): ov_media_configure.
 CgCore *gfx_core_current(void);   // nvn/gfx_core.c
 
 static CgCore *mv_core;
@@ -239,11 +240,14 @@ static void media_configure_once(void *arg) {
     (void)arg;
     hos_io_hooks();
     static CioMediaConfig mc;
-    static CioMediaCodecPolicy pol;
+    static CioMediaCodecPolicy pol, sw[3];
     const char *how = cfg_get("MOVIE_DECODER");
     if (how && !strcmp(how, "software")) {
-        pol.codec = CIO_CODEC_H264, pol.order[0] = CIO_MB_SOFTWARE, pol.n = 1;
-        mc.policies = &pol, mc.n_policies = 1;
+        sw[0].codec = CIO_CODEC_H264, sw[0].order[0] = CIO_MB_SOFTWARE, sw[0].n = 1;
+        sw[1].codec = CIO_CODEC_AV1, sw[1].order[0] = CIO_MB_SOFTWARE, sw[1].n = 1;
+        sw[2].codec = CIO_CODEC_VP9, sw[2].order[0] = CIO_MB_LIBVPX, sw[2].order[1] = CIO_MB_SOFTWARE, sw[2].n = 2;
+        mc.policies = sw, mc.n_policies = 3;
+        rt_log("movie: MOVIE_DECODER=software: video in software");
     }
     const char *dev = cfg_get("MOVIE_DEVICE");
     CgCoreVulkan v;
@@ -254,7 +258,7 @@ static void media_configure_once(void *arg) {
     } else if (!mv_core || !cg_core_vulkan(mv_core, &v) || !v.device || v.video_family == UINT32_MAX) {
         rt_log("movie: the graphics core has no Vulkan device with a video decode queue: H.264 in software");
         pol.codec = CIO_CODEC_H264, pol.order[0] = CIO_MB_SOFTWARE, pol.n = 1;
-        mc.policies = &pol, mc.n_policies = 1;
+        if (!mc.policies) mc.policies = &pol, mc.n_policies = 1;
     } else {
         static CioMediaVulkan mv;
         static const char *ext[16];
@@ -321,7 +325,7 @@ static void media_configure_once(void *arg) {
     int r = cio_media_configure(&mc);
     if (r) rt_log("movie: [RED] cio_media_configure: %s", cio_media_status_name(r));
 }
-static void media_configure(void) {
+void ov_media_configure(void) {
     static PlatOnce once = PLAT_ONCE_INIT;
     plat_once(&once, media_configure_once, NULL);
 }
@@ -329,7 +333,7 @@ static void media_configure(void) {
 // On the decode thread: the stream, from Configure's data, at the first packet
 static void stream_open(Dec *d) {
     if (d->s || d->open_failed) return;
-    media_configure();
+    ov_media_configure();
     CioMediaStreamConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     if (d->audio) {

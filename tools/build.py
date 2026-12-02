@@ -291,6 +291,8 @@ def build_component_lib(args, which):
     if which == 'io':
         media_flags, media_link = media_setup(args)
         t['flags'] = t['flags'] + media_flags
+    elif which == 'hos':   # (its tests of the media services run io/media: its decoders' libraries, --media-deps)
+        media_link = media_setup(args)[1]
     kit = out / 'libcradlekit.a'
     sub = subprocess.run([sys.executable, str(Path(__file__)), '--target', name])
     if sub.returncode:
@@ -338,9 +340,10 @@ def build_component_lib(args, which):
     exes = []
     for src, obj in zip(tests, tobjs[1 + len(support):]):
         exe = out / which / 'tests' / (src.stem + t['exe'])
-        gfxlib = out / COMPONENT_LIBS['gfx']
-        libs = ([str(lib)] if lib.exists() else []) + ([str(gfxlib)] if which == 'io' and gfxlib.exists() else []) \
-            + [str(kit)]
+        gfxlib, iolib = out / COMPONENT_LIBS['gfx'], out / COMPONENT_LIBS['io']
+        # (hos: also the I/O library when it has been built, which brings io/media, and the graphics library)
+        libs = ([str(lib)] if lib.exists() else []) + ([str(iolib)] if which == 'hos' and iolib.exists() else []) \
+            + ([str(gfxlib)] if which in ('io', 'hos') and gfxlib.exists() else []) + [str(kit)]
         ok, msg = run(t['cxx'] + t['flags'] + ['-g', '-o', str(exe), str(obj), str(tobjs[0])] +
                       [str(o) for o in tobjs[1:1 + len(support)]] + libs + media_link + t['link'] + extra)
         if not ok:

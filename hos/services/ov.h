@@ -24,3 +24,7 @@ const OvNvState *ov_nv_state(void);
 
 // The I/O library (CradleKit io/) hooked to the log, once before its first call (ov_hid.c).
 void hos_io_hooks(void);
+
+// ---- ov_movie.c: io/media's configuration (the renderer's Vulkan device, MOVIE_DECODER, MOVIE_DEVICE), once, on a
+// host thread before the first stream opens; shared by movie::Decoder and nn::codec's video decoders.
+void ov_media_configure(void);

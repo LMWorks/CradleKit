@@ -120,13 +120,30 @@ Three modes in the interface (`CgMemMode`, `CgCoreConfig.mem_mode`), chosen per 
   `cg_core_written`) go through a host-visible staging ring and are copied into the copy by the batch's own command
   buffer, so they land in GPU order; images over those pages are uploaded again before use. GPU writes into a
   CPU-visible pool's copy (updates, buffer copies, fills) are also staged back and copied into the guest pages once
-  their batch's fence has passed (the readbacks: drained at each batch start, at waits and before a pool goes).
+  their batch's fence has passed (the readbacks, below).
 - `CG_MEM_IMPORT` (unified memory): a CPU-visible pool's buffer is bound to the guest pages themselves. Nothing is
   uploaded or read back for buffers: the GPU reads what the CPU wrote and the CPU reads what the GPU wrote. The write
   tracking is still asked at each batch, only to mark the images over written pages (their texels are block-linear on
   the console, so the image is a separate object uploaded again). GPU-only and texture-only pools keep device-local
   copies, and a pool that cannot be backed by its pages (below) gets a copy as in MIRROR; the modes mix per pool.
 - `CG_MEM_SHADOW`: declared, not written (taken as MIRROR).
+
+The readbacks (MIRROR, and IMPORT's pools that got a copy): a readback lands at the first observation of a fence at
+or past its batch's: `vk_wait`, `cg_core_fence_wait` and `cg_core_fence_done` (from whichever thread asks: hos's
+completion thread and the guest's waits), a staging ring allocation, a batch's start, an upload of pages it covers
+(which waits for it first, so the page goes up with the GPU's bytes in it) and a pool's removal. Newer CPU writes win:
+the guest's bytes under a readback are kept when it is recorded, and a byte that differs from them when the readback
+lands was stored by the CPU after the batch was recorded (the game wrote it without waiting for the batch, so in its
+order after the GPU's write) and keeps the CPU's value; the other bytes get the GPU's. Each guest word is merged with
+a compare-and-swap, so a CPU store racing the merge is not lost either, and a word the GPU did not change is not
+written (no write fault on a watched page). Readbacks of later batches over the same bytes land in order, each over the
+one before. Limit: a CPU store of the very value the guest held when the batch was recorded cannot be told from no
+store, and the GPU's byte lands. A GPU write that cannot come back (no buffer for the pool, no staging bytes) is
+counted (`CgCoreFrameStats.readbacks_dropped`) and logged. IMPORT's imported and placed pools have no readbacks (the
+GPU writes the guest pages; a CPU store after the submit and the GPU's write meet in the GPU's order, as on the
+console). hos/nvn copies a transfer into guest memory itself only with no GPU (`CORE_DEVICE=none`, gfx_fx.c); with
+one the core's readbacks or the guest pages carry it. A shader's stores into storage buffers in a CPU-visible copy are
+not read back.
 
 Device memory for everything else (copies, images, staging, the page table's slabs) comes from a block
 sub-allocator (`vk_alloc`/`vk_free`, vk_dev.cpp): objects up to half a block come from 16 MiB device-local or 4 MiB
@@ -136,14 +153,23 @@ heap, at most 1 GiB on a heap up to 16 GiB, else 2 GiB; discrete: half, at most 
 overrides, 0 turns it off): at a batch's start, over it (or with the sub-allocator's memory past three times it),
 images over CPU-visible pools that no descriptor holds, the GPU never wrote and no batch used for 60 batches are
 destroyed, oldest first (made again from their storage on next use); an allocation that fails evicts any such image
-idle for a batch and tries again. Pools are never evicted. Imported and placed pools are a dedicated allocation of
+idle for a batch and tries again. A pool copy or an image that still does not fit is remembered (`PoolBuf::fail_gen`,
+`Vk::img_failed`) and not tried again (no wait, no eviction) until memory is freed: an image destroyed, a pool removed,
+a block or dedicated allocation returned (`Vk::mem_free_gen`); its commands are skipped meanwhile and counted
+(`CgCoreFrameStats.alloc_retries_skipped`, the buffer writes into it in `readbacks_dropped`). An image the GPU wrote
+(an attachment, a copy's or a clear's destination, or a storage image a stage stores into through the pools: the
+image its handle names where the CPU sees the handle, every registered storage image where it does not) is never
+evicted, and the write tracking's pages do not upload it again over the GPU's texels (only `cg_core_written` does).
+Pools are never evicted. Imported and placed pools are a dedicated allocation of
 their own, outside the sub-allocator's blocks and counts (and so outside the budget's sum).
 
 When a pool's buffer is made: a copy lazily, on the first command that names the pool's bytes as a buffer (texture-only
 pools, NVN's compressible ones, never need one; `CG_VK_LAZY_POOLS=0` makes every copy at `cg_core_pool_add`), except
 that with the guest page table (below, "Global memory") every pool that is not texture-only is made at
 `cg_core_pool_add`: a shader reaches it through pointers it reads, with no command naming it. A copy of a CPU-visible
-pool gets its bytes at once through a command buffer of its own. IMPORT's pools are always made at `cg_core_pool_add`
+pool gets its bytes at once through a command buffer of its own, before it is published (its buffer set, its pages in
+the guest page table): when the buffer for that upload cannot be had either, the copy is freed and remembered as one
+that does not fit (above), and the pool stays without one, its images still following the CPU's writes. IMPORT's pools are always made at `cg_core_pool_add`
 (a placed map copies the bytes and maps over them, which assumes the game does not use the pool yet). Either way the
 buffer's device address enters the guest page table only after the GPU finished the work submitted before (KosmicKrisp
 gives a command buffer the residency set of its submission time, without buffers made since).
@@ -180,7 +206,8 @@ writes visible to the work it submits). Each IMPORT batch ends with a barrier fr
 `HOST_READ | HOST_WRITE`, so after its fence the CPU reads what the GPU wrote. Unlike MIRROR, a CPU write reaches work
 already submitted that has not run yet: the console's own behaviour, which games order with their syncs.
 
-Release (`cg_core_pool_remove`, both modes): the device goes idle, the readbacks land, the descriptors and buffer
+Release (`cg_core_pool_remove`, both modes): the device goes idle (`vkDeviceWaitIdle` under the queue lock, as the
+pipeline build thread and io/media submit to the same queue), the readbacks land, the descriptors and buffer
 views over the pool are reset to stand-ins and its images destroyed, it leaves the guest page table, a placed map is
 undone (the driver unmaps keeping the range reserved, fresh pages replace it, `plat_mem_replace_anon`, and get the
 pool's last bytes back), then its buffer and memory are freed. When the call returns the guest pages hold the GPU's

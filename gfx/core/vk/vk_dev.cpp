@@ -680,16 +680,8 @@ int vk_dev_init(Vk *v, const char **why) {
     VkSemaphoreTypeCreateInfo st = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
     VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &st};
     vkCreateSemaphore(v->dev, &sci, nullptr, &v->timeline);
-    for (Frame &f : v->frames) {
-        VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, v->qfam};
-        vkCreateCommandPool(v->dev, &pci, nullptr, &f.pool);
-        if (qf[v->qfam].timestampValidBits) {   // the batch's GPU time (CgCoreFrameStats.gpu_ns)
-            VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2, 0};
-            vkCreateQueryPool(v->dev, &qi, nullptr, &f.qp);
-        }
-        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, f.pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-        vkAllocateCommandBuffers(v->dev, &ai, &f.cb);
-    }
+    vkCreateSemaphore(v->dev, &sci, nullptr, &v->seq_tl);   // (the parts' submits: Vk::cmds)
+    v->has_timestamps = qf[v->qfam].timestampValidBits != 0;
     v->staging_size = 256ull << 20;
     // (storage: the ASTC transcoder reads its blocks from here, the geometry emulation keeps its buffers here)
     v->staging = vk_buffer(v, v->staging_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
@@ -740,10 +732,17 @@ void vk_dev_destroy(Vk *v) {
             f.retired.clear();
             for (VkDescriptorPool dp : f.desc_pools) vkDestroyDescriptorPool(v->dev, dp, nullptr);
             f.desc_pools.clear(), f.desc_pool_cur = 0;
-            if (f.pool) vkDestroyCommandPool(v->dev, f.pool, nullptr);
-            if (f.qp) vkDestroyQueryPool(v->dev, f.qp, nullptr);
         }
+        for (Cmd &c : v->cmds) {
+            if (c.pool) vkDestroyCommandPool(v->dev, c.pool, nullptr);
+            if (c.qp) vkDestroyQueryPool(v->dev, c.qp, nullptr);
+        }
+        v->cmds.clear(), v->cur_cmd = -1;
+        if (v->cmd_peak)
+            vk_log(v, "core: parts: at most %llu command buffers in flight, %llu waits for a free one",
+                   (unsigned long long)v->cmd_peak, (unsigned long long)v->cmd_waits);
         if (v->timeline) vkDestroySemaphore(v->dev, v->timeline, nullptr);
+        if (v->seq_tl) vkDestroySemaphore(v->dev, v->seq_tl, nullptr);
         if (v->staging) vkDestroyBuffer(v->dev, v->staging, nullptr), vk_free(v, &v->staging_a);
         if (v->zero) vkDestroyBuffer(v->dev, v->zero, nullptr), vk_free(v, &v->zero_a);
         for (Vk::MemBlock &b : v->mem_blocks)
@@ -1000,6 +999,22 @@ void vk_wait(Vk *v, uint64_t value) {
         static int told;
         if (told++ < 4) vk_log(v, "core: waiting for batch %llu failed (%d)", (unsigned long long)value, (int)r);
     }
+}
+
+void vk_wait_seq(Vk *v, uint64_t seq) {
+    if (!seq || !v->seq_tl) return;
+    VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->seq_tl, &seq};
+    VkResult r = vkWaitSemaphores(v->dev, &wi, UINT64_MAX);
+    if (r == VK_SUCCESS) vk_mem_readback_drain(v, 0);   // (the readbacks of the parts done)
+    else {
+        static int told;
+        if (told++ < 4) vk_log(v, "core: waiting for part %llu failed (%d)", (unsigned long long)seq, (int)r);
+    }
+}
+
+void vk_wait_all(Vk *v) {
+    vk_wait(v, v->submitted);
+    vk_wait_seq(v, v->seq_submitted);
 }
 
 void vk_barrier_all(VkCommandBuffer cb) {

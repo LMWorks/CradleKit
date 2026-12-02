@@ -163,18 +163,26 @@ struct VkProg {
     VkProg *mesh = nullptr;
 };
 
-struct Frame {   // one batch in flight
-    VkCommandPool pool = VK_NULL_HANDLE;
-    VkCommandBuffer cb = VK_NULL_HANDLE;
+struct Frame {   // one batch in flight: what lives until its fence (its command buffers are Vk::cmds')
     uint64_t fence = 0;          // the timeline value it signals
-    uint64_t staging_start = 0, staging_end = 0;   // the staging ring's bytes it reads: [start, end) of the head count
-    VkQueryPool qp = VK_NULL_HANDLE;   // two timestamps: the batch's GPU time
-    int timed = 0;                     // qp holds a batch's timestamps not read yet
-    uint64_t part_ns = 0;              // GPU time of the batch's parts a mid-batch flush submitted (vk_mem_flush_midbatch)
     struct RetiredBuf { VkBuffer buf; Alloc a; };
     std::vector<RetiredBuf> retired;   // grown scratch buffers freed once this frame's fence completes
     std::vector<VkDescriptorPool> desc_pools;   // per-frame pools for programs whose set 0 exceeds maxPushDescriptors
     uint32_t desc_pool_cur = 0;
+};
+
+// A command buffer of a batch's (a part: a batch is split into parts at vk_mem_split) with its own pool and its two
+// timestamps. Every part's submit signals Vk::seq_tl with its seq; it is free again (and its staging bytes) once that
+// value passed. At most Vk::CMD_MAX exist: a new part waits for the oldest only when all are in use.
+struct Cmd {
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkQueryPool qp = VK_NULL_HANDLE;   // two timestamps: the part's GPU time
+    uint64_t seq = 0;                  // the value its submit signals on seq_tl (0: not submitted since begun)
+    uint64_t fence = 0;                // the batch it belongs to
+    uint64_t staging_start = 0, staging_end = 0;   // the staging ring's bytes it reads: [start, end) of the head count
+    uint8_t timed = 0;                 // qp holds its timestamps, not read yet
+    uint8_t last = 0;                  // the batch's last part (it signals the batch's fence)
 };
 
 struct Vk {
@@ -225,6 +233,17 @@ struct Vk {
     char device_id[96] = "";
     VkSemaphore timeline = VK_NULL_HANDLE;
     uint64_t submitted = 0;
+    // The parts (Cmd): seq_tl counts their submits (seq_submitted the last), cmds the command buffers (at most CMD_MAX,
+    // cur_cmd the one being recorded, -1 none); cmd_waits: a part had to wait for the oldest (all in use), cmd_peak:
+    // the most parts in flight seen. gpu_acc: the GPU time of the parts read so far of batch gpu_acc_fence
+    static const int CMD_MAX = 8;
+    VkSemaphore seq_tl = VK_NULL_HANDLE;
+    uint64_t seq_submitted = 0;
+    std::vector<Cmd> cmds;
+    int cur_cmd = -1;
+    int has_timestamps = 0;
+    uint64_t cmd_waits = 0, cmd_peak = 0;
+    uint64_t gpu_acc = 0, gpu_acc_fence = 0;
     uint64_t last_batch_ns = 0;   // GPU duration of the most recent timed batch (adaptive in-flight throttle)
     PlatMutex qlock;             // the queue: submits, presents, device idle waits and the build thread's c1 uploads
     // A GPU write into a CPU-visible pool's copy (MIRROR) on its way to the guest pages (vk_mem.cpp, "readbacks"): the
@@ -232,6 +251,7 @@ struct Vk {
     // byte that differs from it when the readback lands was stored by the CPU since, and is kept (newer CPU writes win)
     struct Readback {
         uint64_t dst, size, fence;
+        uint64_t seq;   // the part (seq_tl value) whose submit carries it (UINT64_MAX: the fence only)
         void *map;
         uint32_t fill;
         int is_fill;
@@ -264,8 +284,7 @@ struct Vk {
     Alloc staging_a;
     uint64_t staging_size = 0, staging_head = 0;   // a ring: head counts up, offset = head % size
     uint64_t batch_start = 0;                      // the head when the batch being encoded began (or last flushed)
-    VkCommandBuffer cur_cb = VK_NULL_HANDLE;       // the batch being encoded
-    VkCommandPool cur_pool = VK_NULL_HANDLE;
+    VkCommandBuffer cur_cb = VK_NULL_HANDLE;       // the batch being encoded (cmds[cur_cmd].cb)
     int cur_in_pass = 0;                           // inside dynamic rendering: no mid-batch flush possible
     std::vector<uint64_t> pages;   // written pages from the host's query
     std::vector<CgRange> host_written;   // cg_core_written since the last batch
@@ -420,6 +439,8 @@ VkBuffer vk_buffer(Vk *v, uint64_t size, VkBufferUsageFlags usage, VkMemoryPrope
 VkCommandBuffer vk_once_begin(Vk *v, VkCommandPool *pool);
 void vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb);
 void vk_wait(Vk *v, uint64_t value);
+void vk_wait_seq(Vk *v, uint64_t seq);   // the parts up to seq (seq_tl) done, then their readbacks land
+void vk_wait_all(Vk *v);                 // every batch and part submitted done
 void vk_idle(Vk *v);   // vkDeviceWaitIdle under qlock (external sync of every queue), then the readbacks land
 void vk_barrier_all(VkCommandBuffer cb);   // every earlier command before every later one, memory included
 void vk_present_acquire(Vk *v);   // the present's waits (fence, swapchain image), outside the submit lock
@@ -432,8 +453,16 @@ const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size);   // metadata l
 const PoolBuf *vk_mem_buf(Vk *v, uint64_t addr, uint64_t size);    // buffer lookup (materializes VkBuffer on first use)
 // staging bytes for this batch, n bytes aligned 16: the mapped pointer and the offset in v->staging
 uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off);
-// Submit what the current command buffer has recorded so far (outside a pass), wait for idle, and restart it
+// Submit what the current command buffer has recorded so far (outside a pass), wait for idle, and restart the same
+// command buffer (callers may hold it): the staging ring's way out when this batch alone fills it
 int vk_mem_flush_midbatch(Vk *v);
+// Submit the part recorded so far (outside a pass) without waiting, and record on in a command buffer of its own
+// (Vk::cur_cb changes: only for vk_execute, which takes it again)
+int vk_mem_split(Vk *v);
+// The parts: a command buffer for the next part begun (cur_cmd, cur_cb), and the current one ended and submitted,
+// signalling seq_tl and, fence non-zero, the batch's fence (the last part)
+void vk_cmd_begin(Vk *v);
+VkResult vk_cmd_submit(Vk *v, uint64_t fence);
 // the pages the CPU wrote go up (start of a batch); the images over them are marked dirty
 void vk_mem_upload(Vk *v, VkCommandBuffer cb);
 // GPU writes into cpu_visible pools copied back to guest RAM once their fence completes

@@ -1338,7 +1338,7 @@ void split_batch_test() {
                   {x1, -1, 0, 1, {}}, {x1, 1, 0, 1, {}}, {x0, 1, 0, 1, {}}};
         for (int k = 0; k < 6; k++) memcpy(q[k].c, cols[s], 4), vtx[s * 6 + k] = q[k];
     }
-    auto run_once = [&](const char *env, uint8_t *out) {
+    auto run_once = [&](const char *env, uint8_t *out, int reps) {
         set_split_env(env);
         memset(mem, 0, MEM_BYTES);
         memcpy(mem + VB, vtx, sizeof vtx);
@@ -1375,10 +1375,11 @@ void split_batch_test() {
         CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
         pr->program = prog, pr->stages = 1 | 2;
         // 5 draws in pass 1 (triggers in-pass split at 2*2=4 draws), barrier splits into pass 2 (1 draw)
-        for (int s = 0; s < 5; s++) {
-            CgRecDraw *d = r.put<CgRecDraw>(CG_REC_DRAW);
-            d->prim = 4, d->first = s * 6, d->count = 6, d->instances = 1;
-        }
+        for (int k = 0; k < reps; k++)   // (reps > 1: the same strips again, many parts)
+            for (int s = 0; s < 5; s++) {
+                CgRecDraw *d = r.put<CgRecDraw>(CG_REC_DRAW);
+                d->prim = 4, d->first = s * 6, d->count = 6, d->instances = 1;
+            }
         r.put<CgRecBarrier>(CG_REC_BARRIER)->bits = 0xffffffffu;
         CgRecDraw *d = r.put<CgRecDraw>(CG_REC_DRAW);
         d->prim = 4, d->first = 5 * 6, d->count = 6, d->instances = 1;
@@ -1389,10 +1390,14 @@ void split_batch_test() {
         T_CHECK(cg_core_read_image(c, &im, &vw, &rg, out, 256, 64 * 64 * 4));
         cg_core_destroy(c);
     };
-    run_once("0", ref);
-    run_once("2", split);
-    set_split_env(nullptr);
+    run_once("0", ref, 1);
+    run_once("2", split, 1);
     T_CHECK(memcmp(ref, split, sizeof ref) == 0);
+    // More parts than command buffers (Vk::CMD_MAX): 40 draws split every 2, parts in flight retired by their value
+    static uint8_t many[64 * 64 * 4];
+    run_once("1", many, 8);
+    set_split_env(nullptr);
+    T_CHECK(memcmp(ref, many, sizeof ref) == 0);
     // Verify all 6 strips drew their exact colours across the in-pass and pass-boundary splits
     for (int s = 0; s < 6; s++) {
         int x = (int)((s + 0.5f) * (64.0f / 6.0f));

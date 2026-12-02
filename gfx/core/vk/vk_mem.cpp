@@ -248,7 +248,7 @@ static int back_imported(Vk *v, PoolBuf &p) {
 // in-flight command buffers carry an earlier MTLResidencySet snapshot that excludes new buffers.
 static void virt_refresh(Vk *v, uint64_t plo, uint64_t phi);
 static void pool_publish(Vk *v, PoolBuf &p, int idle) {
-    if (v->gpages && v->submitted && !idle) vk_wait(v, v->submitted);
+    if (v->gpages && !idle) vk_wait_all(v);
     pages_map(v, p.addr, p.size, p.buf);
     v->pools_backed++;
     if (v->virt) virt_refresh(v, p.addr, p.addr + p.size);   // (virtual pages mapped to it)
@@ -449,42 +449,134 @@ const PoolBuf *vk_mem_buf(Vk *v, uint64_t addr, uint64_t size) {
     return p;
 }
 
-// Submits what the batch has recorded so far and waits for it, so that its staging bytes are free again and oversized
-// frames stay split into bounded GPU submissions. Outside passes only.
-int vk_mem_flush_midbatch(Vk *v) {
-    if (!v->cur_cb || v->cur_in_pass) return 0;
-    VkQueryPool qp = (v->cur_frame >= 0 && v->cur_frame < Vk::NFRAMES) ? v->frames[v->cur_frame].qp : VK_NULL_HANDLE;
-    if (qp) vkCmdWriteTimestamp2(v->cur_cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qp, 1);
-    vkEndCommandBuffer(v->cur_cb);
-    VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, v->cur_cb, 0};
-    VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, 0, nullptr};
+// ---- the parts: a batch's command buffers (Vk::cmds). Each submit signals seq_tl with the next value; a part's command
+// buffer, query pool and staging bytes are free again once its value passed. The batch's last part also signals the
+// batch's fence. (vk_execute splits a long batch into parts between passes, vk_mem_split: no wait, the GPU runs the
+// parts while the next one is recorded.)
+
+static uint64_t seq_done(Vk *v) {
+    uint64_t d = 0;
+    if (v->seq_tl) vkGetSemaphoreCounterValue(v->dev, v->seq_tl, &d);
+    return d;
+}
+
+// The GPU time of the parts done (in submit order): counted with the batch being recorded, and a batch's whole time
+// (its parts') for the throttle once its last part is read
+static void cmd_harvest(Vk *v, uint64_t sdone) {
+    for (;;) {
+        Cmd *c = nullptr;
+        for (Cmd &k : v->cmds)
+            if (k.timed && k.seq && k.seq <= sdone && (!c || k.seq < c->seq)) c = &k;
+        if (!c) return;
+        c->timed = 0;
+        uint64_t ts[2], ns = 0;
+        if (!vkGetQueryPoolResults(v->dev, c->qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] > ts[0])
+            ns = (uint64_t)((double)(ts[1] - ts[0]) * v->props.limits.timestampPeriod);
+        if (v->batch) v->batch->gpu_ns += ns;
+        if (c->fence != v->gpu_acc_fence) v->gpu_acc = 0, v->gpu_acc_fence = c->fence;
+        v->gpu_acc += ns;
+        if (c->last) v->last_batch_ns = v->gpu_acc, v->gpu_acc = 0;
+    }
+}
+
+static void cmd_start(Vk *v, Cmd &c) {
+    vkResetCommandPool(v->dev, c.pool, 0);
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    vkBeginCommandBuffer(c.cb, &bi);
+    if (c.qp) {
+        vkCmdResetQueryPool(c.cb, c.qp, 0, 2);
+        vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c.qp, 0);
+    }
+    c.seq = 0, c.fence = v->batch ? v->batch->fence : 0, c.timed = 0, c.last = 0;
+    c.staging_start = c.staging_end = 0;
+}
+
+void vk_cmd_begin(Vk *v) {
+    uint64_t sd = seq_done(v);
+    cmd_harvest(v, sd);
+    int pick = -1;
+    for (size_t i = 0; i < v->cmds.size() && pick < 0; i++)
+        if (v->cmds[i].seq && v->cmds[i].seq <= sd) pick = (int)i;
+    if (pick < 0 && v->cmds.size() < (size_t)Vk::CMD_MAX) {
+        Cmd c;
+        VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, v->qfam};
+        vkCreateCommandPool(v->dev, &pci, nullptr, &c.pool);
+        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, c.pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        vkAllocateCommandBuffers(v->dev, &ai, &c.cb);
+        if (v->has_timestamps) {   // the parts' GPU time (CgCoreFrameStats.gpu_ns)
+            VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2, 0};
+            vkCreateQueryPool(v->dev, &qi, nullptr, &c.qp);
+        }
+        v->cmds.push_back(c);
+        pick = (int)v->cmds.size() - 1;
+    }
+    if (pick < 0) {   // all in use: the oldest part's
+        for (size_t i = 0; i < v->cmds.size(); i++)
+            if (pick < 0 || v->cmds[i].seq < v->cmds[(size_t)pick].seq) pick = (int)i;
+        v->cmd_waits++;
+        if (v->cmd_waits <= 4 || (v->cmd_waits & (v->cmd_waits - 1)) == 0)
+            vk_log(v, "core: all %d command buffers in flight: waiting for the oldest (%llu waits so far)", Vk::CMD_MAX,
+                   (unsigned long long)v->cmd_waits);
+        vk_wait_seq(v, v->cmds[(size_t)pick].seq);
+        cmd_harvest(v, v->cmds[(size_t)pick].seq);
+    }
+    Cmd &c = v->cmds[(size_t)pick];
+    cmd_start(v, c);
+    v->cur_cmd = pick, v->cur_cb = c.cb;
+}
+
+VkResult vk_cmd_submit(Vk *v, uint64_t fence) {
+    Cmd &c = v->cmds[(size_t)v->cur_cmd];
+    if (c.qp) vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c.qp, 1), c.timed = 1;
+    vkEndCommandBuffer(c.cb);
+    c.seq = ++v->seq_submitted, c.last = fence != 0;
+    if (v->batch) c.fence = v->batch->fence;
+    c.staging_start = v->batch_start, c.staging_end = v->staging_head;
+    v->batch_start = v->staging_head;
+    VkSemaphoreSubmitInfo sig[2] = {
+        {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, v->seq_tl, c.seq, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0},
+        {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, v->timeline, fence, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0}};
+    VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, c.cb, 0};
+    VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, fence ? 2u : 1u, sig};
     plat_mutex_lock(&v->qlock);
     VkResult r = vkQueueSubmit2(v->q, 1, &si, VK_NULL_HANDLE);
-    vkQueueWaitIdle(v->q);
     plat_mutex_unlock(&v->qlock);
-    if (r) vk_log(v, "core: flush_midbatch vkQueueSubmit2 failed (%d)", (int)r);
-    if (qp && v->batch) {
-        uint64_t ts[2];
-        if (!vkGetQueryPoolResults(v->dev, qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] > ts[0]) {
-            uint64_t ns = (uint64_t)((double)(ts[1] - ts[0]) * v->props.limits.timestampPeriod);
-            v->batch->gpu_ns += ns;
-            // the throttle reads the whole batch's time: its parts so far (vk_execute adds the last part's)
-            Frame &cf = v->frames[v->cur_frame];
-            cf.part_ns += ns;
-            v->last_batch_ns = cf.part_ns;
+    if (r) {   // nothing will signal its value: once the parts before it are done, signal it from the host
+        vk_log(v, "core: vkQueueSubmit2 of a part failed (%d)", (int)r);
+        c.timed = 0;
+        if (c.seq > 1) vk_wait_seq(v, c.seq - 1);
+        if (seq_done(v) < c.seq) {
+            VkSemaphoreSignalInfo sgi = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, v->seq_tl, c.seq};
+            vkSignalSemaphore(v->dev, &sgi);
         }
     }
-    vk_mem_readback_drain(v, UINT64_MAX);   // every GPU copy recorded so far completed; flush staging before reuse
-    vkResetCommandPool(v->dev, v->cur_pool, 0);
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    vkBeginCommandBuffer(v->cur_cb, &bi);
-    if (qp) {
-        vkCmdResetQueryPool(v->cur_cb, qp, 0, 2);
-        vkCmdWriteTimestamp2(v->cur_cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qp, 0);
+    uint64_t sd = seq_done(v), live = 0;
+    for (const Cmd &k : v->cmds) live += k.seq > sd;
+    if (live > v->cmd_peak) {   // (a line each new most: at most CMD_MAX)
+        v->cmd_peak = live;
+        vk_log(v, "core: parts: %llu command buffers in flight (the most so far)", (unsigned long long)live);
     }
-    v->batch_start = v->staging_head;
+    v->cur_cmd = -1, v->cur_cb = VK_NULL_HANDLE;
+    return r;
+}
+
+// Submits what the batch has recorded so far and waits for it, so that its staging bytes are free again; recording
+// goes on in the same command buffer (its callers may hold it). Outside passes only: the staging ring's way out when
+// this batch alone fills it.
+int vk_mem_flush_midbatch(Vk *v) {
+    if (!v->cur_cb || v->cur_in_pass || v->cur_cmd < 0) return 0;
+    int k = v->cur_cmd;
+    vk_cmd_submit(v, 0);
+    plat_mutex_lock(&v->qlock);
+    vkQueueWaitIdle(v->q);
+    plat_mutex_unlock(&v->qlock);
+    cmd_harvest(v, v->seq_submitted);
+    vk_mem_readback_drain(v, UINT64_MAX);   // every GPU copy recorded so far completed; flush staging before reuse
+    Cmd &c = v->cmds[(size_t)k];
+    cmd_start(v, c);
+    v->cur_cmd = k, v->cur_cb = c.cb;
+    for (Cmd &o : v->cmds) o.staging_start = o.staging_end = 0;   // (the queue is idle)
     for (Frame &f : v->frames) {
-        f.staging_start = f.staging_end = v->staging_head;   // the queue is idle
         for (auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vk_free(v, &rb.a);
         f.retired.clear();
         for (VkDescriptorPool dp : f.desc_pools) vkResetDescriptorPool(v->dev, dp, 0);
@@ -494,25 +586,36 @@ int vk_mem_flush_midbatch(Vk *v) {
     return 1;
 }
 
+// Submits the part recorded so far without waiting for it and goes on in a command buffer of its own; what the part
+// holds (its command buffer, staging bytes, readbacks) is retired by its seq_tl value. Outside passes only.
+int vk_mem_split(Vk *v) {
+    if (!v->cur_cb || v->cur_in_pass || v->cur_cmd < 0) return 0;
+    vk_cmd_submit(v, 0);
+    vk_cmd_begin(v);
+    v->flush_gen++;
+    return 1;
+}
+
+static void rb_drain(Vk *v, uint64_t done, uint64_t sdone);
+
 uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off) {
     n = (n + 15) & ~15ull;
     if (n > v->staging_size) return nullptr;
     for (;;) {
         uint64_t at = v->staging_head % v->staging_size;
         uint64_t head = at + n > v->staging_size ? v->staging_head + (v->staging_size - at) : v->staging_head;   // after a wrap
-        // the oldest bytes still to be read: the oldest batch in flight's, else this batch's own
-        uint64_t done = 0, live = v->batch_start;
-        const Frame *of = nullptr;
+        // the oldest bytes still to be read: the oldest part in flight's, else this batch's own (since its last part)
+        uint64_t done = 0, sdone = seq_done(v), live = v->batch_start, wait_seq = 0;
         vkGetSemaphoreCounterValue(v->dev, v->timeline, &done);
-        vk_mem_readback_drain(v, done);
-        for (const Frame &f : v->frames)
-            if (f.fence > done && f.staging_end > f.staging_start && f.staging_start < live) live = f.staging_start, of = &f;
+        rb_drain(v, done, sdone);   // (the readbacks of the parts done read their staging bytes first)
+        for (const Cmd &c : v->cmds)
+            if (c.seq > sdone && c.staging_end > c.staging_start && c.staging_start < live) live = c.staging_start, wait_seq = c.seq;
         if (head + n - live <= v->staging_size) {
             v->staging_head = head + n;
             *off = head % v->staging_size;
             return (uint8_t *)v->staging_a.map + *off;
         }
-        if (of) vk_wait(v, of->fence);           // an older batch still reads the bytes: wait for it
+        if (wait_seq) vk_wait_seq(v, wait_seq);   // an older part still reads the bytes: wait for it
         else if (!vk_mem_flush_midbatch(v)) return nullptr;   // this batch alone fills the ring
     }
 }
@@ -599,11 +702,13 @@ static void rb_apply(Vk *v, Vk::Readback &rb, size_t i) {
     }
 }
 
-void vk_mem_readback_drain(Vk *v, uint64_t done) {
+// The readbacks due: their batch's fence passed (done) or the part that carries them did (sdone, seq_tl)
+static void rb_drain(Vk *v, uint64_t done, uint64_t sdone) {
     if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
     plat_mutex_lock(&v->rblock);
-    size_t n = 0;   // (in record order, so the due ones come first)
-    while (n < v->readbacks.size() && v->readbacks[n].fence <= done) rb_apply(v, v->readbacks[n], n), n++;
+    size_t n = 0;   // (in record order, both fence and seq rising, so the due ones come first)
+    while (n < v->readbacks.size() && (v->readbacks[n].fence <= done || v->readbacks[n].seq <= sdone))
+        rb_apply(v, v->readbacks[n], n), n++;
     for (size_t i = 0; i < n; i++)
         if (v->snap_free.size() < 64) v->readbacks[i].snap.clear(), v->snap_free.push_back(std::move(v->readbacks[i].snap));
     v->readbacks.erase(v->readbacks.begin(), v->readbacks.begin() + (ptrdiff_t)n);
@@ -611,10 +716,16 @@ void vk_mem_readback_drain(Vk *v, uint64_t done) {
     plat_mutex_unlock(&v->rblock);
 }
 
+void vk_mem_readback_drain(Vk *v, uint64_t done) {
+    if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
+    rb_drain(v, done, done == UINT64_MAX ? UINT64_MAX : seq_done(v));
+}
+
 // A readback queued: the guest's bytes at dst now (the batch is being recorded) kept with it
 static void rb_push(Vk *v, uint64_t dst, uint64_t size, uint64_t fence, void *map, uint32_t fill, int is_fill) {
     plat_mutex_lock(&v->rblock);
-    Vk::Readback rb{dst, size, fence, map, fill, is_fill, {}};
+    // (recorded into the part being recorded: due when that part is done, the seq_tl value its submit signals)
+    Vk::Readback rb{dst, size, fence, v->cur_cb ? v->seq_submitted + 1 : UINT64_MAX, map, fill, is_fill, {}};
     if (!v->snap_free.empty()) rb.snap = std::move(v->snap_free.back()), v->snap_free.pop_back();
     rb.snap.resize(size);
     memcpy(rb.snap.data(), (const void *)(uintptr_t)dst, size);

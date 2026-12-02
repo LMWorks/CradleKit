@@ -533,7 +533,7 @@ int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, 
                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &a);
     if (!b) b = vk_buffer(v, need, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &a);
     if (!b) return 0;
-    vk_wait(v, v->submitted);
+    vk_wait_all(v);
     VkCommandPool pool;
     VkCommandBuffer cb = vk_once_begin(v, &pool);
     vk_barrier_all(cb);
@@ -706,7 +706,7 @@ uint64_t vk_img_evict(Vk *v, uint64_t target_bytes, int aggressive) {
         cands.push_back(im);
     }
     if (cands.empty()) return 0;
-    if (v->submitted) vk_wait(v, v->submitted);
+    vk_wait_all(v);   // (the parts in flight of the batch being recorded too)
     std::sort(cands.begin(), cands.end(), [](const Img *a, const Img *b) { return a->last_frame < b->last_frame; });
     uint64_t freed = 0, count = 0;
     for (Img *im : cands) {

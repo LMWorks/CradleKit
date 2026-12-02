@@ -377,8 +377,8 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt) {
         }
         tex_ids.push_back(id);
     }
-    if ((live || (v->pool_sync_all && (!samp_ids.empty() || !tex_ids.empty()))) && v->submitted) {
-        vk_wait(v, v->submitted);
+    if ((live || (v->pool_sync_all && (!samp_ids.empty() || !tex_ids.empty()))) && (v->submitted || v->seq_submitted)) {
+        vk_wait_all(v);
     }
     for (size_t i = 0; i < samp_ids.size(); i++) {
         const uint32_t id = samp_ids[i];

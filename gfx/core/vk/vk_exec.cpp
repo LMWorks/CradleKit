@@ -114,6 +114,7 @@ struct Enc {
 static void sync_flush(Enc &e) {
     if (e.v->flush_gen == e.fgen) return;
     e.fgen = e.v->flush_gen;
+    e.cb = e.v->cur_cb;   // (a split goes on in another command buffer)
     e.part_draws = 0;
     e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
     e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;   // (a new command buffer: nothing bound)
@@ -1101,7 +1102,7 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     bound = push_set(e, p, cs, VK_PIPELINE_BIND_POINT_COMPUTE);
     if (v->flush_gen != fg_before) {
         // A mid-batch flush reset e.cb before push_set recorded compute descriptors; re-emit all graphics state in step 3
-        e.fgen = v->flush_gen, e.part_draws = 0;
+        e.fgen = v->flush_gen, e.part_draws = 0, e.cb = v->cur_cb;
         e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
         e.pools_bound[0] = VK_NULL_HANDLE;
         e.s.prim = -1;
@@ -2009,37 +2010,21 @@ void vk_execute(Vk *v, Batch &b) {
     int fi = v->cur;
     Frame &f = v->frames[fi];
     v->cur = (v->cur + 1) % Vk::NFRAMES;
-    vk_wait(v, f.fence);   // the command buffer's last use is done
+    vk_wait(v, f.fence);   // the frame's descriptor pools and retired buffers are free
     for (auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vk_free(v, &rb.a);
     f.retired.clear();
     for (VkDescriptorPool dp : f.desc_pools) vkResetDescriptorPool(v->dev, dp, 0);
     f.desc_pool_cur = 0;
     v->frame_seq++;
     vk_img_astc_poll(v, 0);
-    if (f.timed) {   // its GPU time, counted with this batch (one batch late)
-        uint64_t ts[2];
-        if (!vkGetQueryPoolResults(v->dev, f.qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] > ts[0]) {
-            uint64_t ns = (uint64_t)((double)(ts[1] - ts[0]) * v->props.limits.timestampPeriod);
-            b.gpu_ns += ns;
-            v->last_batch_ns = ns + f.part_ns;   // (the whole batch: its last part and those a mid-batch flush sent)
-        }
-        f.timed = 0;
-    }
-    f.part_ns = 0;
-    vkResetCommandPool(v->dev, f.pool, 0);
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    vkBeginCommandBuffer(f.cb, &bi);
-    if (f.qp) {
-        vkCmdResetQueryPool(f.cb, f.qp, 0, 2);
-        vkCmdWriteTimestamp2(f.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f.qp, 0);
-    }
     v->batch = &b;
     v->progs_ref = b.progs;
     if (v->pipe_mode && !v->pipes) vk_pipe_init(v);
     v->cur_frame = fi;
-    v->cur_cb = f.cb, v->cur_pool = f.pool, v->cur_in_pass = 0, v->batch_start = v->staging_head;
+    v->cur_in_pass = 0, v->batch_start = v->staging_head;
+    vk_cmd_begin(v);   // (the parts done before: their GPU time counted with this batch)
     Enc e;
-    e.v = v, e.b = &b, e.cb = f.cb, e.fgen = v->flush_gen;
+    e.v = v, e.b = &b, e.cb = v->cur_cb, e.fgen = v->flush_gen;
     // NVN's state lasts across command buffers and submits: the bound state carries over batches (the dynamic state
     // is set again in each command buffer: dirty starts full)
     if (!v->exec_state) {
@@ -2076,14 +2061,14 @@ void vk_execute(Vk *v, Batch &b) {
         dummy = vk_img_get(v, &d, 0);
     }
     e.dummy = dummy, e.dummy_sampler = vk_sampler(v, &dummy_s);
-    vk_mem_upload(v, f.cb);
-    vk_barrier_all(f.cb);
+    vk_mem_upload(v, e.cb);
+    vk_barrier_all(e.cb);
     if (v->img_budget && (v->img_bytes > v->img_budget ||
                           (v->mem_allocated > v->img_budget * 3 && v->img_bytes > v->img_budget / 2))) {
         const uint64_t target_keep = v->img_bytes > v->img_budget ? (v->img_budget * 3 / 4) : (v->img_budget / 2);
         vk_img_evict(v, v->img_bytes - target_keep, 0);   // (waits for the GPU only when it has something to evict)
     }
-    vk_pool_sync(v, f.cb, *b.bt);
+    vk_pool_sync(v, e.cb, *b.bt);
     prepare_images(e, *b.s);
     {   // Log GPU memory watermarks in 512 MiB steps so growth and sub-allocator packing are visible
         static uint64_t mem_mark;
@@ -2113,7 +2098,7 @@ void vk_execute(Vk *v, Batch &b) {
             continue;
         }
         if (it.kind == IT_END) {
-            if (e.in_pass) vkCmdEndRendering(f.cb);
+            if (e.in_pass) vkCmdEndRendering(e.cb);
             e.in_pass = 0, e.pass = nullptr;
             v->cur_in_pass = 0;
             barrier(e);
@@ -2127,8 +2112,8 @@ void vk_execute(Vk *v, Batch &b) {
                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &sn.a);
                     if (sn.buf) {
                         VkBufferImageCopy c = {0, 0, 0, {VK_IMAGE_ASPECT_DEPTH_BIT, ps.depth.view.base_level, 0, 1}, {0, 0, 0}, {sn.w, sn.h, 1}};
-                        vkCmdCopyImageToBuffer(f.cb, im->img, VK_IMAGE_LAYOUT_GENERAL, sn.buf, 1, &c);
-                        vk_barrier_all(f.cb);
+                        vkCmdCopyImageToBuffer(e.cb, im->img, VK_IMAGE_LAYOUT_GENERAL, sn.buf, 1, &c);
+                        vk_barrier_all(e.cb);
                         snaps.push_back(sn);
                     }
                 }
@@ -2145,15 +2130,16 @@ void vk_execute(Vk *v, Batch &b) {
                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &sn.a);
                     if (sn.buf) {
                         VkBufferImageCopy c = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, ps.color[0].view.base_level, 0, 1}, {0, 0, 0}, {sn.w, sn.h, 1}};
-                        vkCmdCopyImageToBuffer(f.cb, im->img, VK_IMAGE_LAYOUT_GENERAL, sn.buf, 1, &c);
-                        vk_barrier_all(f.cb);
+                        vkCmdCopyImageToBuffer(e.cb, im->img, VK_IMAGE_LAYOUT_GENERAL, sn.buf, 1, &c);
+                        vk_barrier_all(e.cb);
                         snaps.push_back(sn);
                     }
                 }
             }
-            // Split oversized multi-pass frames between passes so a single Metal 4 command buffer stays bounded
+            // Split oversized multi-pass frames between passes so a single Metal 4 command buffer stays bounded (the
+            // part goes to the GPU at once, recording goes on in another command buffer: no wait)
             if (split_draws && e.part_draws >= split_draws) {
-                vk_mem_flush_midbatch(v);
+                vk_mem_split(v);
                 sync_flush(e);
             }
             continue;
@@ -2167,9 +2153,9 @@ void vk_execute(Vk *v, Batch &b) {
             // Split inside unusually long passes too (LOAD_OP_LOAD preserves every attachment)
             if (e.in_pass && split_draws && e.part_draws >= split_draws * 2) {
                 const Pass *cur_pass = e.pass;
-                vkCmdEndRendering(f.cb);
+                vkCmdEndRendering(e.cb);
                 e.in_pass = 0, v->cur_in_pass = 0;
-                vk_mem_flush_midbatch(v);
+                vk_mem_split(v);
                 sync_flush(e);
                 begin_rendering(e, *cur_pass, 1);
             }
@@ -2195,7 +2181,7 @@ void vk_execute(Vk *v, Batch &b) {
         default: apply(e, h); break;
         }
     }
-    if (e.in_pass) vkCmdEndRendering(f.cb);
+    if (e.in_pass) vkCmdEndRendering(e.cb);
     carried = e.s;
     {   // dispatches skipped and storage buffers whose address was not known: a line for the first batches with any
         static int told;
@@ -2205,22 +2191,15 @@ void vk_execute(Vk *v, Batch &b) {
                    (unsigned long long)e.storage_unresolved);
     }
     if (v->pipes && b.standin_draws) pipelines_standin_draws(v->pipes, b.standin_draws);   // (its log line's count)
-    vk_mem_host_barrier(v, f.cb);   // (IMPORT: the guest pages the GPU wrote, for the CPU after the fence)
-    if (f.qp) vkCmdWriteTimestamp2(f.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f.qp, 1), f.timed = 1;
-    vkEndCommandBuffer(f.cb);
-    f.fence = b.fence, f.staging_start = v->batch_start, f.staging_end = v->staging_head;
-    v->cur_cb = VK_NULL_HANDLE;
+    vk_mem_host_barrier(v, v->cur_cb);   // (IMPORT: the guest pages the GPU wrote, for the CPU after the fence)
+    f.fence = b.fence;
     v->cur_frame = -1;
-    VkSemaphoreSubmitInfo sig = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, v->timeline, b.fence, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
-    VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, f.cb, 0};
-    VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, 1, &sig};
     // Keep at most one heavy batch in flight on the GPU: queuing multiple 100-600 ms command buffers trips Apple
-    // Silicon's Metal command queue watchdog (VK_ERROR_DEVICE_LOST) and multiplies in-flight command memory.
+    // Silicon's Metal command queue watchdog (VK_ERROR_DEVICE_LOST) and multiplies in-flight command memory. (A batch
+    // split into parts sent its earlier parts already; this holds back its last one.)
     if (v->submitted && (b.s->passes.size() >= 68 || v->last_batch_ns >= 80000000ull)) vk_wait(v, v->submitted);
     vk_img_write_back_mark(v);   // (before the GPU can write them: a CPU read from then on may need the write-back)
-    plat_mutex_lock(&v->qlock);
-    VkResult r = vkQueueSubmit2(v->q, 1, &si, VK_NULL_HANDLE);
-    plat_mutex_unlock(&v->qlock);
+    VkResult r = vk_cmd_submit(v, b.fence);
     if (r) {
         // Nothing will signal this batch's value: once the batches before it are done, signal it from the host so the
         // waits on it (eviction, descriptor overwrites, the throttle, readbacks, the next frame) return instead of

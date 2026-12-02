@@ -173,6 +173,7 @@ struct Vk {
     CgCoreHost host;
     void *lib = nullptr;
     VkInstance inst = VK_NULL_HANDLE;
+    int inst_kept = 0;   // inst is the process's kept instance (vk_dev.cpp): never destroyed by this core
     VkPhysicalDevice pd = VK_NULL_HANDLE;
     VkDevice dev = VK_NULL_HANDLE;
     VkQueue q = VK_NULL_HANDLE;

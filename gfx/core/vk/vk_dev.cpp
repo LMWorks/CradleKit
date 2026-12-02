@@ -8,6 +8,8 @@
 #include <unistd.h>
 #endif
 
+#include <string>
+
 #include "cradlegfx/shader.h"
 #include "cradleio/cio_window.h"
 #include "vk_int.h"
@@ -18,6 +20,46 @@ namespace cg {
 CG_VK_GLOBAL(CG_VK_DEF) CG_VK_INSTANCE(CG_VK_DEF) CG_VK_DEVICE(CG_VK_DEF)
 #undef CG_VK_DEF
 static PFN_vkGetInstanceProcAddr gipa;
+
+// The instance is kept for the process and shared by the cores that ask for the same extensions; only the devices
+// come and go. NVIDIA's Windows driver (572.70, nvoglv64.dll 32.0.15.7270, RTX 4060 Laptop, 2026-12-02) starts a thread
+// of its own whose argument is gone when an instance that had a device is destroyed before the thread runs: an access
+// violation in that thread (`callq *0x10(%rbx)`). A raw create-instance/device/destroy loop of 300 went down in 3 of 4
+// runs with every implicit layer off; 1200 devices on one kept instance, or 1200 instances without a device, never.
+static PlatMutex kept_lock = PLAT_MUTEX_INIT;
+static VkInstance kept_inst;
+static std::string kept_key;   // its flags and extensions
+static int kept_users;
+
+static VkResult instance_get(Vk *v, const VkInstanceCreateInfo &ici) {
+    std::string key = std::to_string(ici.flags);
+    for (uint32_t i = 0; i < ici.enabledExtensionCount; i++) key += ' ', key += ici.ppEnabledExtensionNames[i];
+    plat_mutex_lock(&kept_lock);
+    VkResult r = VK_SUCCESS;
+    if (kept_inst && key == kept_key) {
+        v->inst = kept_inst, v->inst_kept = 1, kept_users++;
+    } else if (!kept_inst || !kept_users) {   // (another set of extensions: the unused kept one goes)
+        if (kept_inst) ((PFN_vkDestroyInstance)gipa(kept_inst, "vkDestroyInstance"))(kept_inst, nullptr);
+        kept_inst = VK_NULL_HANDLE;
+        r = vkCreateInstance(&ici, nullptr, &v->inst);
+        if (!r) kept_inst = v->inst, kept_key = key, kept_users = 1, v->inst_kept = 1;
+    } else {
+        r = vkCreateInstance(&ici, nullptr, &v->inst);   // (the kept one is in use with other extensions)
+    }
+    plat_mutex_unlock(&kept_lock);
+    return r;
+}
+
+static void instance_put(Vk *v) {
+    if (!v->inst_kept) {
+        vkDestroyInstance(v->inst, nullptr);
+        return;
+    }
+    plat_mutex_lock(&kept_lock);
+    kept_users--;
+    plat_mutex_unlock(&kept_lock);
+    v->inst_kept = 0;
+}
 
 void vk_log(Vk *v, const char *fmt, ...) {
     char b[1024];
@@ -198,7 +240,7 @@ int vk_dev_init(Vk *v, const char **why) {
     }
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, iflags, &app, 0, nullptr,
                                 (uint32_t)iext.size(), iext.data()};
-    if (vkCreateInstance(&ici, nullptr, &v->inst)) {
+    if (instance_get(v, ici)) {
         *why = "vkCreateInstance failed";
         return 0;
     }
@@ -678,7 +720,7 @@ void vk_dev_destroy(Vk *v) {
     if (v->dbg_messenger && v->inst && vkDestroyDebugUtilsMessengerEXT)
         vkDestroyDebugUtilsMessengerEXT(v->inst, v->dbg_messenger, nullptr), v->dbg_messenger = VK_NULL_HANDLE;
     if (v->surface && v->inst) vkDestroySurfaceKHR(v->inst, v->surface, nullptr), v->surface = VK_NULL_HANDLE;
-    if (v->inst) vkDestroyInstance(v->inst, nullptr), v->inst = VK_NULL_HANDLE;
+    if (v->inst) instance_put(v), v->inst = VK_NULL_HANDLE;
 }
 
 PFN_vkGetInstanceProcAddr vk_gipa(void) { return gipa; }

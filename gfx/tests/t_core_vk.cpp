@@ -1173,6 +1173,79 @@ void desc_set_fallback_test() {
 
 // Lazy pool materialization: a texture-only pool tracks CPU image writes without backing a VkBuffer, and a lazy
 // buffer pool materializes cleanly inside an open render pass on first draw while preserving its initial guest bytes.
+static void set_env(const char *name, const char *val) {
+#ifdef _WIN32
+    _putenv_s(name, val ? val : "");
+#else
+    if (val) setenv(name, val, 1);
+    else unsetenv(name);
+#endif
+}
+
+// Vertex input past the device's limits (CG_VK_MAX_VERTEX_INPUTS stands in for a device with 8 attributes and 8
+// streams, as Metal-based drivers have 31): a draw whose attributes come from stream 9 is skipped (counted), never
+// given to the device; the same draw from stream 1 draws
+void vertex_limits_test(int pipelines) {
+    const uint64_t VB = 3 << 20;
+    struct V { float x, y, z, w; uint8_t c[4]; };
+    const V vtx[3] = {{-1, -1, 0, 1, {0, 255, 0, 255}}, {3, -1, 0, 1, {0, 255, 0, 255}}, {-1, 3, 0, 1, {0, 255, 0, 255}}};
+    memset(mem, 0, MEM_BYTES);
+    memcpy(mem + VB, vtx, sizeof vtx);
+    dirty = 1;
+    set_env("CG_VK_MAX_VERTEX_INPUTS", "8");
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.pipelines = pipelines;
+    CgCoreHost ch = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &ch, &why);
+    set_env("CG_VK_MAX_VERTEX_INPUTS", nullptr);
+    T_CHECK(c != nullptr);
+    if (!c) return;
+    T_CHECK(cg_core_pool_add(c, A(0), MEM_BYTES, 1));
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_in(1), vh.vtg_pos_out(), vh.vtg_out(0);
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ald(4, 0x90, 4), ast(0x70, 0, 4), ast(0x80, 4, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x18] = 0x55, ph.b[0x48] |= 0xf;
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {ipa(0, 0x80), ipa(1, 0x84), ipa(2, 0x88), ipa(3, 0x8c)});
+    CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                         {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+    uint32_t prog = cg_core_program(c, sc, 2);
+    static uint8_t px[64 * 64 * 4];
+    for (uint32_t stream : {9u, 1u}) {
+        r.start();
+        targets();
+        CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+        k->slot = 0, k->mask = 0xf, k->c.f[0] = 1.0f, k->c.f[3] = 1.0f;
+        CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+        vp->first = 0, vp->n = 1, vp->v[0][2] = 64, vp->v[0][3] = 64;
+        CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+        va->first = 0, va->n = 2, va->a[0] = CgVattr{0x2e, 0, stream}, va->a[1] = CgVattr{0x25, 16, stream};
+        CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+        vst->first = 0, vst->n = 10, vst->stride[stream] = sizeof(V);
+        CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+        vb->first = 0, vb->n = 10, vb->r[stream] = CgRange{A(VB), sizeof vtx};
+        CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = prog, pr->stages = 1 | 2;
+        CgRecDraw *d = r.put<CgRecDraw>(CG_REC_DRAW);
+        d->prim = 4, d->count = 3, d->instances = 1;
+        submit(c);
+        CgCoreFrameStats last;
+        cg_core_stats(c, &last, nullptr);
+        T_EQ_U64(last.draws_skipped, stream >= 8 ? 1 : 0);
+        CgImage im = image();
+        CgView vw = whole();
+        CgRegion rg = {0, 0, 0, 64, 64, 1};
+        T_CHECK(cg_core_read_image(c, &im, &vw, &rg, px, 256, sizeof px));
+        const uint8_t *p = px + (32 * 64 + 32) * 4;
+        if (stream >= 8) T_CHECK(p[0] == 255 && p[1] == 0);   // (the clear only)
+        else T_CHECK(p[0] == 0 && p[1] == 255);
+    }
+    printf("t_core_vk: vertex_limits%s: a draw from stream 9 of 8 skipped, from stream 1 drawn\n", pipelines ? " (pipelines)" : "");
+    cg_core_destroy(c);
+}
+
 void lazy_pool_test() {
     memset(mem, 0, MEM_BYTES);
     dirty = 1;
@@ -1735,6 +1808,8 @@ int main(void) {
     suballoc_and_evict_test();
     desc_set_fallback_test();
     lazy_pool_test();
+    vertex_limits_test(0);
+    vertex_limits_test(1);
     standin_tests(0);
     standin_tests(1);
     prebuild_tests(0);

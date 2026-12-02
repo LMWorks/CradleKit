@@ -235,6 +235,12 @@ int vk_dev_init(Vk *v, const char **why) {
     }
     v->pd = pds[(size_t)best];
     vkGetPhysicalDeviceProperties(v->pd, &v->props);
+    if (const char *e = getenv("CG_VK_MAX_VERTEX_INPUTS")) {   // (tests: a device with fewer, as Metal's 31)
+        uint32_t n = (uint32_t)atoi(e);
+        VkPhysicalDeviceLimits &l = v->props.limits;
+        if (n && n < l.maxVertexInputAttributes) l.maxVertexInputAttributes = n;
+        if (n && n < l.maxVertexInputBindings) l.maxVertexInputBindings = n;
+    }
     vkGetPhysicalDeviceMemoryProperties(v->pd, &v->mp);
     snprintf(v->name, sizeof v->name, "%s", v->props.deviceName);
     uint32_t ne = 0;

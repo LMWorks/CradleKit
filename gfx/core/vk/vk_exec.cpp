@@ -383,6 +383,27 @@ void set_dynamic(Enc &e) {
     e.dirty &= ~(uint32_t)(D_VIEWPORT | D_SCISSOR | D_BLEND | D_MASK | D_DS | D_STENCIL | D_POLY | D_MISC | D_TOPOLOGY);
 }
 
+// The vertex input a draw of program p needs fits the device: every attribute location the vertex stage reads below
+// maxVertexInputAttributes, every stream they come from below maxVertexInputBindings (NVN has 32 of each with the
+// core's CG_MAX_VERTEX; Metal-based drivers typically 31). 0: the draw is skipped (an attribute dropped would leave
+// an input the stage reads without a description, which Vulkan leaves undefined)
+int vertex_fits(Enc &e, const Program *p) {
+    const State &s = e.s;
+    const uint32_t inputs = p->sum.st[CG_STAGE_VS].inputs;
+    const uint32_t na = e.v->props.limits.maxVertexInputAttributes, nb = e.v->props.limits.maxVertexInputBindings;
+    for (uint32_t i = 0; i < CG_MAX_VERTEX; i++) {
+        if (!(inputs >> i & 1)) continue;
+        const int bad_loc = i >= na, bad_stream = s.va[i].format && s.va[i].stream < CG_MAX_VERTEX && s.va[i].stream >= nb;
+        if (!bad_loc && !bad_stream) continue;
+        static int told;
+        if (!told++)
+            vk_log(e.v, "core: draw skipped: program %u reads attribute %u (stream %u), the device has %u attributes and %u "
+                   "streams (logged once)", p->id, i, s.va[i].stream, na, nb);
+        return 0;
+    }
+    return 1;
+}
+
 // vertex input for the program's attributes, and their buffers
 int set_vertex(Enc &e, const Program *p) {
     State &s = e.s;
@@ -392,6 +413,10 @@ int set_vertex(Enc &e, const Program *p) {
     uint32_t na = 0, nb = 0, streams = 0;
     for (uint32_t i = 0; i < CG_MAX_VERTEX; i++) {
         if (!(inputs >> i & 1) || !s.va[i].format || s.va[i].stream >= CG_MAX_VERTEX) continue;
+        if (i >= e.v->props.limits.maxVertexInputAttributes || s.va[i].stream >= e.v->props.limits.maxVertexInputBindings) {
+            e.unsupported++;   // (vertex_fits skipped such a draw already)
+            continue;
+        }
         VkFormat f = vk_vertex_format(s.va[i].format);
         if (f == VK_FORMAT_UNDEFINED) {
             e.unsupported++;
@@ -1073,6 +1098,11 @@ void draw(Enc &e, const CgRecHdr *h) {
     int ok;
     VkPrimitiveTopology topo = topology(prim, &ok);
     if (!ok) {
+        e.unsupported++;
+        e.b->draws_skipped++;
+        return;
+    }
+    if (!vertex_fits(e, p)) {
         e.unsupported++;
         e.b->draws_skipped++;
         return;
@@ -1811,8 +1841,10 @@ static void *pipe_build(void *self, const PipeDesc &d, int *cache_hit) {
     VkVertexInputAttributeDescription at[CG_MAX_VERTEX];
     VkVertexInputBindingDescription bd[CG_MAX_VERTEX];
     uint32_t na = 0, nb = 0, streams = 0;
+    const uint32_t max_attr = v->props.limits.maxVertexInputAttributes, max_bind = v->props.limits.maxVertexInputBindings;
     for (uint32_t i = 0; i < CG_MAX_VERTEX; i++)
         if ((d.attr_mask >> i & 1) && d.attr[i].stream < CG_MAX_VERTEX) {
+            if (i >= max_attr || d.attr[i].stream >= max_bind) return nullptr;   // (past the device's: no such pipeline)
             VkFormat vf = vk_vertex_format(d.attr[i].format);
             if (vf == VK_FORMAT_UNDEFINED) continue;
             at[na++] = {i, d.attr[i].stream, vf, d.attr[i].offset};

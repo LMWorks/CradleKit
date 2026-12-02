@@ -232,7 +232,8 @@ static uint64_t unsupported[OP_COUNT_];
 // core inline whenever a bind changes them. NVN 2 compute: the driver bank c0 the program's control section lays out
 // (root tables, uniform and storage buffer tables, texture and image handles), given inline at each dispatch. NVN 2's
 // graphics stages read their handles from the game's own uniform data: nothing to give. The binds last across submits.
-static uint64_t slot_tex[CG_STAGES][32], slot_img[CG_STAGES][32];
+static uint64_t slot_tex[CG_STAGES][NVN2_C0_HANDLES], slot_img[CG_STAGES][NVN2_C0_IMAGES];
+static uint64_t cs_septex[NVN2_C0_HANDLES], cs_samp[NVN2_C0_HANDLES];   // NVN 2 compute's separate handles
 static p_bind_buf cs_ubo[16], cs_ssbo[16];
 static uint32_t cs_roots[NVN2_ROOT_TABLES][NVN2_ROOT_WORDS];
 #define BANK2_BYTES (0x20 + 8 * CG_MAX_TEX)
@@ -245,27 +246,24 @@ static void put_bank2(int stage) {
 }
 
 // NVN 2 compute's c0 for the dispatch that follows (nvn2_c0_pack: the program's layout from its control section,
-// +0xa9.. the root tables' words, +0xb1 uniform buffers, +0xb2 storage buffers, +0xb3 textures, +0xb6 images)
+// cradlegfx/nvn2_layout.h: the push blocks +0xa9.., uniform buffers +0xb1, storage buffers +0xb2, textures +0xb3,
+// separate textures +0xb4, separate samplers +0xb5, images +0xb6; the translator reads the same computation)
 static void put_c0(void) {
     const StageSrc *cs = &bound_stage[CG_STAGE_CS];
     if (!cs->present || !gfx_shader_is_nvn2(cs->control)) return;
-    const uint8_t *ctl = cs->control;
     Nvn2C0Layout l;
-    memset(&l, 0, sizeof l);
-    l.ubos = ctl[0xb1], l.ssbos = ctl[0xb2], l.textures = ctl[0xb3], l.images = ctl[0xb6];
-    for (int i = 0; i < NVN2_ROOT_TABLES; i++) l.roots[i] = ctl[0xa9 + i];
+    cg_nvn2_c0_layout(cs->control, &l);
     if (!nvn2_c0_valid(&l, CG_CONST_MAX)) {
         unsupported[OP_DISPATCH]++;
         return;
     }
-    uint32_t size = (uint32_t)nvn2_c0_part(&l, 5);
-    CgRecConst *r = cg_rec_put(&w, CG_REC_CONST, sizeof *r + ((size + 15) & ~15u));
+    uint32_t size = (l.end + 15) & ~15u;
+    CgRecConst *r = cg_rec_put(&w, CG_REC_CONST, sizeof *r + size);
     if (!r) return;
-    r->stage = CG_STAGE_CS, r->bank = 0, r->size = (size + 15) & ~15u;
-    uint8_t *b = (uint8_t *)(r + 1);
-    nvn2_c0_pack(b, r->size, &l, (const uint32_t (*)[NVN2_ROOT_WORDS])cs_roots, cs_ssbo, cs_ubo);
-    for (unsigned i = 0; i < l.textures && i < 32; i++) memcpy(b + nvn2_c0_part(&l, 3) + 8 * i, &slot_tex[CG_STAGE_CS][i], 8);
-    for (unsigned i = 0; i < l.images && i < 32; i++) memcpy(b + nvn2_c0_part(&l, 4) + 8 * i, &slot_img[CG_STAGE_CS][i], 8);
+    r->stage = CG_STAGE_CS, r->bank = 0, r->size = size;
+    Nvn2C0Input in = {(const uint32_t (*)[NVN2_ROOT_WORDS])cs_roots, cs_ubo, cs_ssbo, slot_tex[CG_STAGE_CS], cs_septex,
+                      cs_samp, slot_img[CG_STAGE_CS]};
+    nvn2_c0_pack((uint8_t *)(r + 1), r->size, &l, &in);
 }
 static uint8_t *arena;
 static size_t arena_cap;
@@ -466,11 +464,21 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             if (s->stage == CG_STAGE_CS && (unsigned)s->index < 16) (h->op == OP_BIND_UBO ? cs_ubo : cs_ssbo)[s->index] = *s;
             break;
         }
-        case OP_BIND_TEX: case OP_BIND_IMG: {
+        case OP_BIND_TEX: case OP_BIND_IMG: case OP_BIND_SAMP: {
             const p_bind_handles *s = a;
             if ((unsigned)s->stage >= CG_STAGES || s->first < 0) break;
-            uint64_t *slots = h->op == OP_BIND_TEX ? slot_tex[s->stage] : slot_img[s->stage];
-            for (int i = 0; i < s->n && s->first + i < 32; i++) slots[s->first + i] = s->h[i];
+            // NVN 2 compute keeps separate textures and separate samplers in tables of their own (put_c0); NVN 1's
+            // separate textures share the texture slots (its bank 2's separate tables are not given yet)
+            const int nvn2 = hos_game.generation == HOS_SWITCH2, cs = s->stage == CG_STAGE_CS;
+            if (h->op == OP_BIND_SAMP && !(nvn2 && cs)) {
+                unsupported[h->op]++;
+                break;
+            }
+            uint64_t *slots = h->op == OP_BIND_IMG ? slot_img[s->stage] : h->op == OP_BIND_SAMP ? cs_samp
+                            : s->separate && nvn2 && cs ? cs_septex : slot_tex[s->stage];
+            const int cap = h->op == OP_BIND_IMG ? NVN2_C0_IMAGES : NVN2_C0_HANDLES;
+            for (int i = 0; i < s->n && s->first + i < cap; i++) slots[s->first + i] = s->h[i];
+            if (h->op == OP_BIND_SAMP) break;
             // NVN 1's texture slots are its stages' bank 2 (NVN 1's images have no bank layout here yet)
             if (hos_game.generation != HOS_SWITCH2) {
                 if (h->op == OP_BIND_TEX) put_bank2(s->stage);
@@ -488,7 +496,6 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             memcpy(&cs_roots[s->table][s->offset / 4], s->w, (size_t)s->bytes / 4 * 4);
             break;
         }
-        case OP_BIND_SAMP: unsupported[h->op]++; break;   // separate samplers: not yet
         case OP_STENCIL: {
             const p_stencil *s = a;
             CgRecStencil *r = PUT(CG_REC_STENCIL, CgRecStencil);

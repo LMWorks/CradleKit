@@ -28,9 +28,12 @@ static void c0_table(uint8_t *at, const p_bind_buf b[16]) {
 // 0x610, the base instance at 0x644. Other stages: zeros. Unbound slots read zero, since the replay keeps them zero.
 // Layout: nxnative dm/gfx/nvn/nvn_mtl.m (MIT).
 int gfx_c0_fill(uint8_t bank[GFX_C0_BYTES], int stage, const p_bind_buf ssbo[16], const p_bind_buf ubo[16],
-                const uint32_t dispatch[3], uint32_t base_instance, const Nvn2C0Layout *layout,
-                const uint32_t (*roots)[NVN2_ROOT_WORDS]) {
-    if (stage == NVN_STAGE_CS && layout) return nvn2_c0_pack(bank, GFX_C0_BYTES, layout, roots, ssbo, ubo);
+                const uint32_t dispatch[3], uint32_t base_instance, const Nvn2C0Layout *layout, const Nvn2C0Input *nvn2) {
+    if (stage == NVN_STAGE_CS && layout) {
+        Nvn2C0Input in = nvn2 ? *nvn2 : (Nvn2C0Input){0};
+        in.ubo = ubo, in.ssbo = ssbo;
+        return nvn2_c0_pack(bank, GFX_C0_BYTES, layout, &in);
+    }
     memset(bank, 0, GFX_C0_BYTES);
     int base =stage == NVN_STAGE_VS ? 0x110 : stage == NVN_STAGE_FS ? 0x510 : stage == NVN_STAGE_CS ? 0x310 :
               stage == NVN_STAGE_GS ? 0x410 : -1;   // geometry (NATIVE_GS): the table ssbo_slot expects

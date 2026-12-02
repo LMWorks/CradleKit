@@ -475,6 +475,15 @@ static int prog_set_shaders(prog_t *o, int n, const NVNshaderData *sd) {
         if (!owned && !(owned = calloc((size_t)n, 0x880))) goto fail;
         memcpy(owned + (size_t)i * 0x880, ctl, length);
         next[i].control = owned + (size_t)i * 0x880;
+        uint16_t stage;
+        memcpy(&stage, ctl + 0x56, 2);
+        if (gfx_shader_is_nvn2(ctl) && stage == NVN_SHADER_STAGE_COMPUTE) {   // (its c0 layout, gfx_core.c put_c0)
+            Nvn2C0Layout l;
+            cg_nvn2_c0_layout(next[i].control, &l);
+            if (!cg_nvn2_c0_layout_agrees(&l))
+                rt_log("nvn: compute program %p: its c0 layout ends at %#x, its control section says %#x", (const void *)code,
+                       l.end, l.control_end);
+        }
     }
     // Prepare first: sd may alias the old stage list or its owned controls.
     // The back end drains replay before the old snapshot is freed.

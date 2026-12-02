@@ -2026,10 +2026,12 @@ NVN_API(nvnCommandBufferPushComputeConstantsDeferred) { push_constants(c, 1, 1);
 // fast paths) keeps the pointer to the game's handle array: the original driver (sdk+0x46cc00 BindTexturesDeferred)
 // reads the handles when the command buffer is submitted, and the game fills its material handle tables after
 // recording and before the submit (nvn_submit_prepare). hw_bytes: the hardware size of the plain variant.
-static void bind_handles(cmd_t *o, uint32_t op, int st, int first, int n, const uint64_t *h, int deferred, size_t hw_bytes) {
+static void bind_handles(cmd_t *o, uint32_t op, int st, int first, int n, const uint64_t *h, int deferred, size_t hw_bytes,
+                         int separate) {
     if (n < 0 || n > 32) { rt_log("nvn: bind of %d handles", n); return; }
     p_bind_handles *r = RECN(o, op, p_bind_handles, h, n);
     r->stage = st;
+    r->separate = separate;
     r->first = first;
     r->n = n;
     r->src = deferred ? (uint64_t)(uintptr_t)h : 0;
@@ -2042,32 +2044,32 @@ static void bind_handles(cmd_t *o, uint32_t op, int st, int first, int n, const 
     }
     hw_fix(o, hw_bytes ? hw_bytes : 16 + 4 * (size_t)n);   // macro 7 + method 0x1a2c + CB_POS + one word per binding
 }
-static void bind_handle_array(const Cpu *c, uint32_t op, int deferred, int wide) {   // (cmd, stage, first, n, handles)
+static void bind_handle_array(const Cpu *c, uint32_t op, int deferred, int wide, int separate) {   // (cmd, stage, first, n, handles)
     int n = (int)arg_x(c, 3);
     bind_handles(cmd_of(c), op, (int)arg_x(c, 1), (int)arg_x(c, 2), n, arg_p(c, 4), deferred,
-                 wide && n >= 0 && n <= 32 ? 16 + 8 * (size_t)n : 0);
+                 wide && n >= 0 && n <= 32 ? 16 + 8 * (size_t)n : 0, separate);
 }
-static void bind_one_handle(const Cpu *c, uint32_t op, size_t hw_bytes) {   // (cmd, stage, index, handle)
+static void bind_one_handle(const Cpu *c, uint32_t op, size_t hw_bytes, int separate) {   // (cmd, stage, index, handle)
     uint64_t v = arg_x(c, 3);
-    bind_handles(cmd_of(c), op, (int)arg_x(c, 1), (int)arg_x(c, 2), 1, &v, 0, hw_bytes);
+    bind_handles(cmd_of(c), op, (int)arg_x(c, 1), (int)arg_x(c, 2), 1, &v, 0, hw_bytes, separate);
 }
 // Combined texture handles share the texture slots with separate textures (sampler id in bits 20 and up). Images
 // (writable textures): handle = texture pool index; the game does not call RegisterImage, images and textures share
 // their registration.
-NVN_API(nvnCommandBufferBindTexture) { bind_one_handle(c, OP_BIND_TEX, 0); }
-NVN_API(nvnCommandBufferBindTextures) { bind_handle_array(c, OP_BIND_TEX, 0, 0); }
-NVN_API(nvnCommandBufferBindImage) { bind_one_handle(c, OP_BIND_IMG, 24); }
-NVN_API(nvnCommandBufferBindImages) { bind_handle_array(c, OP_BIND_IMG, 0, 1); }
-NVN_API(nvnCommandBufferBindSeparateTexture) { bind_one_handle(c, OP_BIND_TEX, 24); }
-NVN_API(nvnCommandBufferBindSeparateTextures) { bind_handle_array(c, OP_BIND_TEX, 0, 1); }
-NVN_API(nvnCommandBufferBindSeparateSampler) { bind_one_handle(c, OP_BIND_SAMP, 24); }
-NVN_API(nvnCommandBufferBindSeparateSamplers) { bind_handle_array(c, OP_BIND_SAMP, 0, 1); }
+NVN_API(nvnCommandBufferBindTexture) { bind_one_handle(c, OP_BIND_TEX, 0, 0); }
+NVN_API(nvnCommandBufferBindTextures) { bind_handle_array(c, OP_BIND_TEX, 0, 0, 0); }
+NVN_API(nvnCommandBufferBindImage) { bind_one_handle(c, OP_BIND_IMG, 24, 0); }
+NVN_API(nvnCommandBufferBindImages) { bind_handle_array(c, OP_BIND_IMG, 0, 1, 0); }
+NVN_API(nvnCommandBufferBindSeparateTexture) { bind_one_handle(c, OP_BIND_TEX, 24, 1); }
+NVN_API(nvnCommandBufferBindSeparateTextures) { bind_handle_array(c, OP_BIND_TEX, 0, 1, 1); }
+NVN_API(nvnCommandBufferBindSeparateSampler) { bind_one_handle(c, OP_BIND_SAMP, 24, 0); }
+NVN_API(nvnCommandBufferBindSeparateSamplers) { bind_handle_array(c, OP_BIND_SAMP, 0, 1, 0); }
 // void nvnCommandBufferBind{Textures,Images,SeparateTextures,SeparateSamplers}Deferred(NVNcommandBuffer *cmd,
 // NVNshaderStage stage, int first, int n, const T *handles) (NVN 55, no prototype in nvn.h)
-NVN_API(nvnCommandBufferBindTexturesDeferred) { bind_handle_array(c, OP_BIND_TEX, 1, 0); }
-NVN_API(nvnCommandBufferBindImagesDeferred) { bind_handle_array(c, OP_BIND_IMG, 1, 1); }
-NVN_API(nvnCommandBufferBindSeparateTexturesDeferred) { bind_handle_array(c, OP_BIND_TEX, 1, 1); }
-NVN_API(nvnCommandBufferBindSeparateSamplersDeferred) { bind_handle_array(c, OP_BIND_SAMP, 1, 1); }
+NVN_API(nvnCommandBufferBindTexturesDeferred) { bind_handle_array(c, OP_BIND_TEX, 1, 0, 0); }
+NVN_API(nvnCommandBufferBindImagesDeferred) { bind_handle_array(c, OP_BIND_IMG, 1, 1, 0); }
+NVN_API(nvnCommandBufferBindSeparateTexturesDeferred) { bind_handle_array(c, OP_BIND_TEX, 1, 1, 1); }
+NVN_API(nvnCommandBufferBindSeparateSamplersDeferred) { bind_handle_array(c, OP_BIND_SAMP, 1, 1, 0); }
 // void nvnCommandBufferBind{Uniform,Storage}BuffersDeferred(NVNcommandBuffer *cmd, NVNshaderStage stage, int first,
 // int n, const NVNbufferRange *ranges): buffer ranges still bind at record time
 NVN_API(nvnCommandBufferBindUniformBuffersDeferred) {

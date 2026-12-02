@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NVN 2's driver banks on hand-made stages (no game code). The compute c0 layout (cradlegfx/nvn2_layout.h): every push
+// block rounded to 16 bytes, then the uniform and storage entries and the four handle runs (textures, separate
+// textures, separate samplers, images), the end checked against the control section's +0xba; a compute stage whose
+// storage entry lies past a second push block is translated with that entry as its buffer's address.
+// From C, so the interface is checked to be C.
+#include <stdlib.h>
+#include <string.h>
+
+#include "t.h"
+#include "cradlegfx/nvn2_layout.h"
+#include "cradlegfx/shader.h"
+
+static void put32(uint8_t *p, uint32_t at, uint32_t v) { memcpy(p + at, &v, 4); }
+static void put16(uint8_t *p, uint32_t at, uint16_t v) { memcpy(p + at, &v, 2); }
+
+// An instruction as four words, low first: lo and hi as Ampere's two 64-bit halves
+#define INSN(lo, hi) {(uint32_t)(lo), (uint32_t)((lo) >> 32), (uint32_t)(hi), (uint32_t)((hi) >> 32)}
+#define G7 (7ull << 12)
+#define EXIT_BRA INSN(0x94dull | G7, 7ull << 23), {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}
+// LDC Rd, c[bank][off] (64: LDC.64)
+#define LDC(rd, bank, off, wide) INSN(0xb82ull | G7 | (uint64_t)(rd) << 16 | 255ull << 24 | (uint64_t)(off) << 38 | (uint64_t)(bank) << 54, (wide ? 5ull : 4ull) << 9)
+// STG.E [Ra.64], Rs
+#define STG(ra, rs) INSN(0x386ull | G7 | (uint64_t)(ra) << 24 | (uint64_t)(rs) << 32, 1ull << 8 | 4ull << 9)
+
+// A compute stage's control section: the code's size, the workgroup 64 x 1 x 1 and the c0 counts
+static void make_compute(uint8_t ctl[CG_SHADER_CONTROL_SIZE], uint32_t code_bytes) {
+    memset(ctl, 0, CG_SHADER_CONTROL_SIZE);
+    put32(ctl, 0, 0x98761234);
+    put32(ctl, 4, 0xc9);
+    put32(ctl, 0x38, code_bytes);
+    put32(ctl, 0x40, code_bytes);
+    put32(ctl, 0x44, code_bytes);
+    put16(ctl, 0x56, CG_SHADER_COMPUTE);
+    put32(ctl, 0x58, 64), put32(ctl, 0x5c, 1), put32(ctl, 0x60, 1);
+}
+
+// Push blocks 0 and 1 of 3 and 5 words (0x10 and 0x20 bytes from 0x10), one uniform entry, two storage entries, then
+// handles: 1 texture, 2 separate textures, 3 separate samplers, 1 image
+static void layout_counts(uint8_t *ctl) {
+    ctl[0xa9] = 3, ctl[0xaa] = 5;
+    ctl[0xb1] = 1, ctl[0xb2] = 2, ctl[0xb3] = 1, ctl[0xb4] = 2, ctl[0xb5] = 3, ctl[0xb6] = 1;
+}
+
+static void layout_tests(void) {
+    uint8_t ctl[CG_SHADER_CONTROL_SIZE];
+    make_compute(ctl, 32);
+    layout_counts(ctl);
+    ctl[0xb0] = 1;   // (block 7: one word, 16 bytes)
+    put16(ctl, 0xba, 0xd8);
+    CgNvn2C0Layout l;
+    cg_nvn2_c0_layout(ctl, &l);
+    T_EQ_U64(l.block_at[0], 0x10);
+    T_EQ_U64(l.block_at[1], 0x20);
+    T_EQ_U64(l.block_at[2], 0x40);
+    T_EQ_U64(l.block_at[7], 0x40);
+    T_EQ_U64(l.ubo_at, 0x50);
+    T_EQ_U64(l.ssbo_at, 0x60);
+    T_EQ_U64(l.tex_at, 0x80);
+    T_EQ_U64(l.septex_at, 0x88);
+    T_EQ_U64(l.samp_at, 0x98);
+    T_EQ_U64(l.img_at, 0xb0);
+    T_EQ_U64(l.end, 0xb8);
+    T_CHECK(!cg_nvn2_c0_layout_agrees(&l));   // (+0xba says 0xd8)
+    put16(ctl, 0xba, 0xb8);
+    cg_nvn2_c0_layout(ctl, &l);
+    T_CHECK(cg_nvn2_c0_layout_agrees(&l));
+    make_compute(ctl, 32);   // nothing in c0: +0xba left zero agrees
+    cg_nvn2_c0_layout(ctl, &l);
+    T_EQ_U64(l.end, CG_NVN2_C0_HEAD);
+    T_CHECK(cg_nvn2_c0_layout_agrees(&l));
+}
+
+// The storage entry 1 (c0 + 0x70: past push block 1 and the uniform entry) is the address of a buffer the stage stores
+// to; with only push block 0 counted it lay past the table and was no buffer
+static void storage_entry_test(void) {
+    static const uint32_t prog[5][4] = {LDC(2, 0, 0x70, 1), LDC(6, 0, 0x10, 0), STG(2, 6), EXIT_BRA};
+    uint8_t ctl[CG_SHADER_CONTROL_SIZE], code[sizeof prog];
+    make_compute(ctl, sizeof code);
+    layout_counts(ctl);
+    memcpy(code, prog, sizeof code);
+    const CgShaderCode c = {ctl, code, sizeof code, 0};
+    CgShaderResult *r = NULL;
+    const CgShaderStatus st = cg_shader_translate(&c, NULL, NULL, 0, &r);
+    if (st != CG_SHADER_OK) printf("storage entry: %s\n", cg_shader_reason(r));
+    T_EQ_U64(st, CG_SHADER_OK);
+    const CgShaderReflection *rf = cg_shader_reflection(r);
+    int found = 0;
+    for (uint32_t i = 0; rf && i < rf->resource_count; i++) {
+        const CgShaderResource *res = &rf->resources[i];
+        if (res->kind == CG_SHADER_RES_STORAGE && res->bank == 0 && res->offset == 0x70) found = 1;
+    }
+    if (!found) printf("storage entry: no storage buffer at c0 + 0x70\n");
+    T_CHECK(found);
+    cg_shader_free(r);
+}
+
+int main(void) {
+    layout_tests();
+    storage_entry_test();
+    return T_DONE();
+}

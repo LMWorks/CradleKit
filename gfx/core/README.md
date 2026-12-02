@@ -595,7 +595,8 @@ update after bind, partially bound), and a stage indexes them with the handle it
 knows it (gfx/shader/README.md, "Descriptor pools"): NVN 1 loads it from its bank-2 slot words (`0x20 + 8 i`), which
 hos/nvn gives the core inline (`CG_REC_CONST` of bank 2 whenever a texture bind changes them), NVN 2 from the stage's
 own uniform data (bindless), or for compute from the driver bank c0, which hos/nvn packs at each dispatch
-(`nvn2_c0_pack`: root tables, uniform and storage buffer tables, texture and image handles; `CG_REC_CONST` of bank 0).
+(`nvn2_c0_pack`: push blocks, uniform and storage buffer tables, texture, separate texture, separate sampler and image
+handles, laid out by `cradlegfx/nvn2_layout.h`, which the translator reads too; `CG_REC_CONST` of bank 0).
 There is no per-slot binding of textures, no generation switch in the core and no fallback.
 
 - **The set** (`vk/vk_pool.cpp`): set `CG_SHADER_POOL_SET` (1) of every pipeline layout, set 0 staying each program's

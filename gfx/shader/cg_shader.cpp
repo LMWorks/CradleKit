@@ -9,6 +9,7 @@
 // the caller's list or by default, and listed in the reflection. Eden's recompiler throws C++ exceptions; they end
 // here, in cg_shader_translate.
 #include "cradlegfx/shader.h"
+#include "cradlegfx/nvn2_layout.h"
 
 #include <algorithm>
 #include <array>
@@ -53,7 +54,7 @@ extern thread_local bool g_nvn2_miss_log_this;
 } // namespace Shader::Optimization
 
 // The translator's version: part of every stamp. Raise it with any change to what a translation gives.
-#define CG_SHADER_TRANSLATOR "cradlekit-shader 17 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
+#define CG_SHADER_TRANSLATOR "cradlekit-shader 18 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
 
 using namespace cg_shader;
 
@@ -279,20 +280,13 @@ uint64_t fnv64(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
     return h;
 }
 
-// NVN 2 compute's c0: the workgroup counts, push constants, then the uniform buffer, storage buffer, texture handle
-// and image handle tables, as many entries as the control section says (Grapnel's vk_bank.cpp CsLayout)
-struct CsLayout {
-    uint32_t ubo = 0, ssbo = 0, tex = 0, img = 0, push = 0;
-    uint32_t ubo_at() const { return 0x10 + push; }
-    uint32_t ssbo_at() const { return ubo_at() + 16 * ubo; }
-    uint32_t tex_at() const { return ssbo_at() + 16 * ssbo; }
-    uint32_t img_at() const { return tex_at() + 8 * tex; }
-    uint32_t end() const { return img_at() + 8 * img; }
-};
+// NVN 2 compute's c0: the workgroup counts, the push blocks, then the uniform buffer, storage buffer and handle tables,
+// as many entries as the control section says (cradlegfx/nvn2_layout.h, the same computation the front end packs the
+// bank with)
+using CsLayout = CgNvn2C0Layout;
 CsLayout cs_layout_of(const uint8_t* ctl) {
     CsLayout l;
-    l.ubo = ctl[0xb1], l.ssbo = ctl[0xb2], l.tex = ctl[0xb3], l.img = ctl[0xb6];
-    l.push = (static_cast<uint32_t>(ctl[0xa9]) * 4 + 15) & ~15u;
+    cg_nvn2_c0_layout(ctl, &l);
     return l;
 }
 
@@ -333,7 +327,7 @@ struct Prepared {
     std::vector<uint8_t> c1;
     uint32_t local[3]{}, shared_memory = 0, local_memory = 0, native_bytes = 0;
     uint8_t sph[sizeof(Shader::ProgramHeader)]{};
-    CsLayout cs;
+    CsLayout cs{};
 };
 
 struct Fail {
@@ -538,7 +532,7 @@ public:
         if (stage == Shader::Stage::Compute && index == 0 && !(offset & 15)) {
             const CsLayout& l = nvn.cs;
             const auto in = [offset](uint32_t at, uint32_t n) { return offset >= at && offset < at + 16 * std::min(n, 16u); };
-            def = in(l.ubo_at(), l.ubo) || in(l.ssbo_at(), l.ssbo);
+            def = in(l.ubo_at, l.ubos) || in(l.ssbo_at, l.ssbos);
         }
         return answers.ask(CG_SHADER_Q_STORAGE_POINTER, index, offset, def ? 1 : 0) != 0;
     }
@@ -856,9 +850,9 @@ CgShaderStatus cg_shader_translate(const CgShaderCode* code, const CgShaderStage
         if (si.vertex_pulling > 1) return done(CG_SHADER_INVALID, "vertex_pulling is 0 or 1");
         Shader::Optimization::g_vertex_pulling = st == CG_SHADER_VERTEX && si.vertex_pulling;
         if (st == CG_SHADER_COMPUTE) {
-            Shader::Optimization::g_nvn2_compute_ssbo_base = p.cs.ssbo ? p.cs.ssbo_at() : 0;
-            Shader::Optimization::g_nvn2_compute_ssbo_count = p.cs.ssbo ? p.cs.ssbo : 16;
-            Shader::Optimization::g_nvn2_compute_layout_end = p.cs.ssbo ? p.cs.end() : 0;
+            Shader::Optimization::g_nvn2_compute_ssbo_base = p.cs.ssbos ? p.cs.ssbo_at : 0;
+            Shader::Optimization::g_nvn2_compute_ssbo_count = p.cs.ssbos ? p.cs.ssbos : 16;
+            Shader::Optimization::g_nvn2_compute_layout_end = p.cs.ssbos ? p.cs.end : 0;
         }
         phase = "decoding";
         Pools pools;

@@ -49,7 +49,7 @@ used (`CgShaderReflection.questions`), so a renderer checks them against the bou
 | `CG_SHADER_Q_TEXTURE_TYPE` (bank, offset of the handle) | a texture size query (TXQ) whose type no sample in the program fixes; a 2D sample that may be a rectangle; a 1D fetch that may be a texel buffer | 2D |
 | `CG_SHADER_Q_TEXTURE_INTEGER` | a storage image or fetch whose result type depends on the bound format | float |
 | `CG_SHADER_Q_TEXTURE_FORMAT` | only on a host without typeless storage image reads (never with this profile) | 0 |
-| `CG_SHADER_Q_STORAGE_POINTER` (bank, offset of 8 bytes) | the storage buffer pass meets a global access through a constant buffer address | compute c0's uniform and storage buffer table entries, as the control section lays them out (+0xa9, +0xb1, +0xb2); nothing else (Grapnel asked the memory pools; its offline seed answered this way) |
+| `CG_SHADER_Q_STORAGE_POINTER` (bank, offset of 8 bytes) | the storage buffer pass meets a global access through a constant buffer address | compute c0's uniform and storage buffer table entries, as the control section lays them out (+0xa9..+0xb0, +0xb1, +0xb2; `cradlegfx/nvn2_layout.h`); nothing else (Grapnel asked the memory pools; its offline seed answered this way) |
 | `CG_SHADER_Q_CBUF_WORD` | a jump table or bound outside c1 | 0 |
 
 Draw-state inputs that are not questions are the stage info's: Grapnel's per-draw ones (vertex attribute types, colour

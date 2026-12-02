@@ -358,6 +358,18 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
     uint64_t g0 = addr & ~(PG - 1), g1 = (addr + n + PG - 1) & ~(PG - 1), got = 0, lo = UINT64_MAX, hi = 0;
     plat_mutex_lock(&vm_lock);
     for (uint64_t g = g0; g < g1 && got < max; g += PG) {
+        // 64 pages at a time while every one is watched and none written: the common case for a pool the CPU left
+        // alone (the graphics core asks for each pool before every submit, 14 times a frame over hundreds of MiB)
+        while (!(g & (64 * PG - 1)) && g1 - g >= 64 * PG) {
+            const uint64_t ones = 0x0101010101010101ull * W_WATCH, dirt = 0x0101010101010101ull * W_DIRTY;
+            uint64_t w8[8];
+            memcpy(w8, wstate + g / PG, sizeof w8);
+            int clean = 1;
+            for (int k = 0; k < 8; k++) clean &= (w8[k] & ones) == ones && !(w8[k] & dirt);
+            if (!clean) break;
+            g += 64 * PG;
+        }
+        if (g >= g1) break;
         uint8_t w = wstate[g / PG];
         if (!(w & W_WATCH)) {
             if (pstate[g / PG] >= PS_NONE) { got = UINT64_MAX; break; }

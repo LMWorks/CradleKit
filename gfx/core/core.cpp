@@ -215,6 +215,23 @@ static const uint8_t *cpu_bytes(void *user, uint64_t addr, uint64_t size) {
 // The frame dump (CgCoreConfig.dump_frame): each pass's 8-bit colour attachments, read back after the batch
 static void dump_passes(CgCore *c, uint64_t batch) {
     const Schedule &s = c->sched;
+    static const char *const why[] = {"batch start", "targets", "dependency", "feedback", "barrier", "other"};
+    for (size_t p = 0; p < s.passes.size(); p++) {   // every pass: why the one before ended, its targets
+        const Pass &q = s.passes[p];
+        char t[512];
+        int n = 0;
+        for (uint32_t k = 0; k < q.ncolor && n < (int)sizeof t - 64; k++)
+            if (q.has_color[k])
+                n += snprintf(t + n, sizeof t - (size_t)n, " c%u %#llx/%u/%u fmt %#x %s", k, (unsigned long long)q.color[k].key,
+                              q.color[k].view.base_level, q.color[k].view.base_layer, q.color[k].view.format ? q.color[k].view.format : q.color[k].img.format,
+                              q.load[k] == LOAD_CLEAR ? "clear" : "load");
+        if (q.has_depth && n < (int)sizeof t - 64)
+            n += snprintf(t + n, sizeof t - (size_t)n, " d %#llx/%u/%u fmt %#x %s", (unsigned long long)q.depth.key, q.depth.view.base_level,
+                          q.depth.view.base_layer, q.depth.view.format ? q.depth.view.format : q.depth.img.format,
+                          q.load_depth == LOAD_CLEAR ? "clear" : "load");
+        core_log(c, "core: dump batch %llu pass %zu begun after %s: %ux%u, %u draws, %u clears in it;%s", (unsigned long long)batch, p,
+                 why[q.begun_by < 6 ? q.begun_by : 0], q.w, q.h, q.draws, q.clears_in_pass, n ? t : " no targets");
+    }
     for (size_t p = 0; p < s.passes.size(); p++)
         if (s.passes[p].begun_by == SPLIT_DEP)
             core_log(c, "core: dump pass %zu begun by op %u meeting %s at %#llx+%#llx", p, s.passes[p].split_op,
@@ -503,7 +520,7 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *byt
     f.passes += s.passes.size(), f.draws += s.draws, f.clears_load += s.clears_load, f.clears_in_pass += s.clears_in_pass;
     f.dispatches += s.dispatches, f.transfers += s.transfers, f.target_binds += s.target_binds;
     f.target_merges += s.target_merges, f.hoisted += s.hoisted, f.splits_dep += s.splits_dep;
-    f.splits_feedback += s.feedback_draws, f.splits_other += s.splits_other, f.load_bytes += s.load_bytes;
+    f.splits_feedback += s.feedback_draws, f.splits_barrier += s.splits_barrier, f.splits_other += s.splits_other, f.load_bytes += s.load_bytes;
     f.store_bytes += s.store_bytes, f.range_merges += s.range_merges;
     f.versions += s.versions, f.version_draws += s.version_draws, f.version_writebacks += s.version_writebacks;
     f.version_bytes += s.version_bytes, f.version_grows += s.version_grows, f.version_full += s.version_full;
@@ -587,7 +604,7 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
         const CgCoreFrameStats &l = c->last;
         core_log(c,
                  "core: frame %llu: %llu passes, %llu draws (%llu skipped), %llu set-targets (%llu merged), %llu "
-                 "transfers (%llu hoisted), splits %llu dep %llu other, %llu feedback draws, clears %llu as load %llu "
+                 "transfers (%llu hoisted), splits %llu dep %llu barrier %llu other, %llu feedback draws, clears %llu as load %llu "
                  "in pass, versions %llu (%llu draws, %llu grown, %llu back, %.2f MiB, %llu refused: scratch full), %llu draws bounded by their indices, attachments %.2f MiB loaded %.2f MiB stored, barriers %llu (%llu left out), GPU %.3f ms, uploads %.2f MiB (%llu pages, %llu textures "
                  "%.2f MiB, %llu ASTC levels transcoded: %llu as BC, %llu from the cache, %.2f ms), pipelines: %llu draws waited, "
                  "%llu drawn by a stand-in, %.2f ms getting them, geometry emulated: %llu draws (%llu primitives, %llu not made), programs %llu ready %llu pending %llu failed, %llu submits; presents %.2f ms apart on "
@@ -595,7 +612,7 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
                  (unsigned long long)c->total.frames, (unsigned long long)l.passes, (unsigned long long)l.draws,
                  (unsigned long long)l.draws_skipped, (unsigned long long)l.target_binds,
                  (unsigned long long)l.target_merges, (unsigned long long)l.transfers, (unsigned long long)l.hoisted,
-                 (unsigned long long)l.splits_dep, (unsigned long long)l.splits_other,
+                 (unsigned long long)l.splits_dep, (unsigned long long)l.splits_barrier, (unsigned long long)l.splits_other,
                  (unsigned long long)l.splits_feedback, (unsigned long long)l.clears_load,
                  (unsigned long long)l.clears_in_pass, (unsigned long long)l.versions,
                  (unsigned long long)l.version_draws, (unsigned long long)l.version_grows,

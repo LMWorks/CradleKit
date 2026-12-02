@@ -149,13 +149,27 @@ void standins(const char *dir) {
     if (lines.find("stand-ins: 1 built") == std::string::npos) printf("%s", lines.c_str());
 }
 
+// Empties the folder: a process id is reused (often on Windows), and a run's folder keeps its cache and fault files
+const char *clear_dir;
+int clear_one(const char *name, void *) {
+    plat_file_delete((std::string(clear_dir) + "/" + name).c_str());
+    return 1;
+}
+void clear(const char *dir) {
+    clear_dir = dir;
+    plat_file_list(dir, "", clear_one, nullptr);
+}
+
 }   // namespace
 
 int main(void) {
     key();
     char dir[256];
     snprintf(dir, sizeof dir, "%s/t_core_pipe_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
+    clear(dir);
     cache_and_faults(dir);
     standins(dir);
+    clear(dir);
+    rmdir(dir);
     return T_DONE();
 }

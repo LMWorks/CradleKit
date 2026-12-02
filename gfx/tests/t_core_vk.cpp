@@ -1449,6 +1449,7 @@ void lazy_pool_test() {
     struct V { float x, y, z, w; uint8_t col[4]; };
     const V tri[3] = {{-1, -1, 0, 1, {80, 160, 240, 255}}, {3, -1, 0, 1, {80, 160, 240, 255}}, {-1, 3, 0, 1, {80, 160, 240, 255}}};
     memcpy(vb_mem, tri, sizeof tri);
+    cg_core_written(c, VA, sizeof tri);   // (eager copies, CG_VK_LAZY_POOLS=0: the copy was made at pool_add)
     Sph vh(CG_SHADER_VERTEX);
     vh.vtg_in(0), vh.vtg_in(1), vh.vtg_pos_out(), vh.vtg_out(0);
     Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ald(4, 0x90, 4), ast(0x70, 0, 4), ast(0x80, 4, 4)});
@@ -2172,6 +2173,9 @@ int main(void) {
     suballoc_and_evict_test();
     desc_set_fallback_test();
     lazy_pool_test();
+    set_env("CG_VK_LAZY_POOLS", "0");   // (the eager copies: made at pool_add)
+    lazy_pool_test();
+    set_env("CG_VK_LAZY_POOLS", nullptr);
     vertex_limits_test(0);
     vertex_limits_test(1);
     copy_3d_layers_test();

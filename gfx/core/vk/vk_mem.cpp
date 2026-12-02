@@ -87,7 +87,6 @@ static int materialize_pool(Vk *v, PoolBuf &p) {
     if (v->has_bda) u |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;   // (the guest page table's entries)
     p.buf = vk_buffer(v, p.size, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &p.a);
     if (!p.buf && !v->cur_in_pass) {
-        if (v->submitted) vk_wait(v, v->submitted);
         vk_img_evict(v, p.size > (128ull << 20) ? p.size : (128ull << 20), 1);
         p.buf = vk_buffer(v, p.size, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &p.a);
     }

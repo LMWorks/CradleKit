@@ -1550,8 +1550,7 @@ void vk_execute(Vk *v, Batch &b) {
     if (v->img_budget && (v->img_bytes > v->img_budget ||
                           (v->mem_allocated > v->img_budget * 3 && v->img_bytes > v->img_budget / 2))) {
         const uint64_t target_keep = v->img_bytes > v->img_budget ? (v->img_budget * 3 / 4) : (v->img_budget / 2);
-        if (v->submitted) vk_wait(v, v->submitted);
-        vk_img_evict(v, v->img_bytes - target_keep, 0);
+        vk_img_evict(v, v->img_bytes - target_keep, 0);   // (waits for the GPU only when it has something to evict)
     }
     vk_pool_sync(v, f.cb, *b.bt);
     prepare_images(e, *b.s);

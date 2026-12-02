@@ -139,10 +139,7 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
     vkGetImageMemoryRequirements(v->dev, im->img, &req);
     if (!vk_alloc(v, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &im->a, 0, 1)) {
         // Out of device memory: when outside a render pass, wait for in-flight work, evict idle images, and retry once
-        if (!v->cur_in_pass) {
-            if (v->submitted) vk_wait(v, v->submitted);
-            vk_img_evict(v, req.size > (128ull << 20) ? req.size : (128ull << 20), 1);
-        }
+        if (!v->cur_in_pass) vk_img_evict(v, req.size > (128ull << 20) ? req.size : (128ull << 20), 1);
         if (!vk_alloc(v, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &im->a, 0, 1)) {
             vkDestroyImage(v->dev, im->img, nullptr);
             delete im;
@@ -595,33 +592,32 @@ void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size) {
 }
 
 // Evict idle CPU-mirrored images (oldest last_frame first) until at least target_bytes are freed.
-// Caller must ensure no in-flight GPU work references evicted images (vk_wait(v, v->submitted) before calling).
-// Pass 1: unreferenced images (pool_ref == 0, not gpu_written).
-// Pass 2 (if still needed): oldest pool-referenced CPU-visible images (detaches their descriptor slots to stand-ins).
+// Only images no descriptor-pool slot points to (pool_ref == 0) and the GPU never wrote: a registered texture is in
+// use for as long as the guest keeps it registered (draws sample it through the pools without touching last_frame),
+// and evicting one would leave its slots on the stand-in for good. Waits for in-flight GPU work only when there is
+// something to evict (the candidates may be attachments or copy sources of submitted batches).
 uint64_t vk_img_evict(Vk *v, uint64_t target_bytes, int aggressive) {
     if (!target_bytes) return 0;
+    const uint64_t min_age = aggressive ? 1 : 60;
+    std::vector<Img *> cands;
+    for (auto &kv : v->imgs) {
+        Img *im = kv.second;
+        if (is_dummy_img(v, im) || im->gpu_written || im->pool_ref > 0) continue;
+        if (v->frame_seq < im->last_frame || v->frame_seq - im->last_frame < min_age) continue;
+        const PoolBuf *pb = vk_mem_find(v, im->d.addr, im->d.size);
+        if (!pb || !pb->cpu_visible) continue;
+        cands.push_back(im);
+    }
+    if (cands.empty()) return 0;
+    if (v->submitted) vk_wait(v, v->submitted);
+    std::sort(cands.begin(), cands.end(), [](const Img *a, const Img *b) { return a->last_frame < b->last_frame; });
     uint64_t freed = 0, count = 0;
-    for (int pass = 0; pass < 2 && freed < target_bytes; pass++) {
-        const uint64_t min_age = pass == 0 ? (aggressive ? 1 : 60) : (aggressive ? 2 : 180);
-        std::vector<Img *> cands;
-        for (auto &kv : v->imgs) {
-            Img *im = kv.second;
-            if (is_dummy_img(v, im) || im->gpu_written) continue;
-            if (v->frame_seq < im->last_frame || v->frame_seq - im->last_frame < min_age) continue;
-            if (pass == 0 && im->pool_ref > 0) continue;
-            const PoolBuf *pb = vk_mem_find(v, im->d.addr, im->d.size);
-            if (!pb || !pb->cpu_visible) continue;
-            cands.push_back(im);
-        }
-        std::sort(cands.begin(), cands.end(), [](const Img *a, const Img *b) { return a->last_frame < b->last_frame; });
-        for (Img *im : cands) {
-            if (freed >= target_bytes) break;
-            if (im->pool_ref) vk_pool_detach_img(v, im);
-            const uint64_t sz = im->a.size;
-            v->imgs.erase(im->key);
-            destroy_img(v, im);
-            freed += sz, count++;
-        }
+    for (Img *im : cands) {
+        if (freed >= target_bytes) break;
+        const uint64_t sz = im->a.size;
+        v->imgs.erase(im->key);
+        destroy_img(v, im);
+        freed += sz, count++;
     }
     if (count) {
         v->img_evicted += count, v->img_evicted_bytes += freed;

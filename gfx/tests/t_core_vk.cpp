@@ -1033,6 +1033,16 @@ void suballoc_and_evict_test() {
     T_EQ_U64(px[0], 5);
     T_EQ_U64(px[1], 250);
     T_EQ_U64(px[2], 0x42);
+    // Still registered after far more than any idle window (draws sample through the pools without touching the
+    // image's last use): registered textures are never evicted, or their slots would stay on the stand-in for good.
+    for (int f = 0; f < 200; f++) {
+        r.start();
+        submit(c);
+    }
+    for (int i = 8; i < N; i++) {
+        T_CHECK(cg_core_read_image(c, &imgs[i], &vw, &rg, px, 256 * 4, sizeof px));
+        T_EQ_U64(px[0], (uint64_t)(i * 20 + 5));
+    }
     printf("t_core_vk: suballoc_and_evict: ok (12x256KiB under 1 MiB budget, evicted + re-uploaded cleanly)\n");
     cg_core_destroy(c);
 }

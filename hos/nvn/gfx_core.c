@@ -72,13 +72,9 @@ static CgCore *core_get(void) {
         CgCoreConfig cc = {0};
         cc.device = device_none ? CG_DEVICE_NONE : CG_DEVICE_VULKAN;
         cc.depth_mode_zero = !nvn_depth_minus_w();
-        // a window (CORE_WINDOW=0: offscreen). macOS: offscreen until the boot runs the game off the main thread, as AppKit
-        // wants the window's events on the main thread (cio_window_main_thread); the shots still see every frame
-#ifdef __APPLE__
-        cc.window = cfg_get("CORE_WINDOW") && !strcmp(cfg_get("CORE_WINDOW"), "1");
-#else
+        // a window (CORE_WINDOW=0: offscreen; the shots see every frame either way). macOS: the boot runs the game off the
+        // main thread, which runs the window's events (boot.c rt_boot, cio_window_main_thread)
         cc.window = !setting_off("CORE_WINDOW");
-#endif
         cc.sync_pipelines = sync && !strcmp(sync, "1");
         cc.no_target_merge = setting_off("CORE_TARGET_MERGE");
         cc.no_hoist = setting_off("CORE_HOIST");

@@ -217,7 +217,11 @@ int vk_dev_init(Vk *v, const char **why) {
         wc.backend = CIO_WINDOW_SDL, wc.title = plat_config.app_name, wc.width = 1280, wc.height = 720;
         wc.fullscreen_exclusive = 0;
         if (cio_window_init(&wc)) {
-            cio_window_main_thread();
+#ifndef __APPLE__
+            cio_window_main_thread();   // (returns at once: the library runs a window thread of its own)
+#endif
+            // (macOS: the application runs cio_window_main_thread on the process's main thread, and the game on
+            // another; called here it would never return)
             const char *e[16];
             int n = cio_window_vk_extensions(e, 16);
             for (int i = 0; i < n; i++) iext.push_back(e[i]);

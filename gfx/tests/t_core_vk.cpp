@@ -2003,6 +2003,75 @@ void readback_order(CgMemMode mode) {
     printf("t_core_vk: readback_order (%s): ok\n", mirror ? "mirror" : "import");
 }
 
+// A copy that cannot be made (here: its first upload's buffer, CG_VK_FAIL_POOL_UPLOAD=1) is not published (no command
+// sees it without its bytes): the update into it is counted as dropped, the next batch does not try again (no memory
+// was freed), its images still follow the CPU's writes; once memory is freed (a pool removed) it is made with the
+// pool's bytes as the CPU has them.
+void pool_fail_test() {
+    set_env("CG_VK_FAIL_POOL_UPLOAD", "1");
+    CgCore *c = make_mem(CG_MEM_MIRROR, 0, written);
+    set_env("CG_VK_FAIL_POOL_UPLOAD", nullptr);
+    T_CHECK(c != nullptr);
+    if (!c) return;
+    memset(mem, 0, MEM_BYTES);
+    cg_core_pool_add(c, A(0), 1 << 20, 1);   // (a lazy copy too: the first one made is P's, which fails)
+    const uint64_t P = A(2 << 20), PN = 1 << 20;
+    for (uint64_t i = 0; i < 256; i++) mem[(2 << 20) + i] = (uint8_t)(i + 1);
+    cg_core_pool_add(c, P, PN, 1);
+    dirty = 1;
+    CgCoreMemInfo mi;
+    cg_core_mem_info(c, &mi);
+    const uint64_t unbacked0 = mi.pools_unbacked;
+    r.start();
+    update(2 << 20, 4, 0x77);
+    submit(c);
+    CgCoreFrameStats last;
+    cg_core_stats(c, &last, nullptr);
+    T_EQ_U64(last.readbacks_dropped, 1);
+    cg_core_mem_info(c, &mi);
+    T_EQ_U64(mi.pools_unbacked, unbacked0);   // (still no buffer: not published)
+    // an image in it, its texels written by the CPU while the pool has no copy
+    CgImage im = image();
+    im.addr = P + (64 << 10);
+    CgView vw = whole();
+    memset(mem + (2 << 20) + (64 << 10), 0x21, 64 * 256);
+    cg_core_texture(c, 5, &im, &vw);
+    r.start();
+    update(2 << 20, 4, 0x77);
+    submit(c);
+    cg_core_stats(c, &last, nullptr);
+    T_CHECK(last.alloc_retries_skipped >= 1);
+    T_EQ_U64(last.readbacks_dropped, 1);
+    static uint8_t px[64 * 64 * 4];
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    T_CHECK(cg_core_read_image(c, &im, &vw, &rg, px, 256, sizeof px));
+    T_EQ_U64(px[0], 0x21);
+    memset(mem + (2 << 20) + (64 << 10), 0x42, 64 * 256);
+    cg_core_written(c, P + (64 << 10), 64 * 256);
+    r.start();
+    submit(c);
+    T_CHECK(cg_core_read_image(c, &im, &vw, &rg, px, 256, sizeof px));
+    T_EQ_U64(px[0], 0x42);
+    // memory freed: made now, with the CPU's bytes, then the update and a copy out of it
+    T_CHECK(cg_core_pool_add(c, 0x7100000000ull, 1 << 20, 0));
+    cg_core_pool_remove(c, 0x7100000000ull);
+    r.start();
+    update(2 << 20, 4, 0x77);
+    CgRecCopyBuf *k = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+    k->src = P, k->dst = A(4096), k->size = 16;
+    submit(c);
+    cg_core_stats(c, &last, nullptr);
+    T_EQ_U64(last.readbacks_dropped, 0);
+    T_EQ_U64(mem[4096], 0x77);
+    T_EQ_U64(mem[4096 + 3], 0x77);
+    T_EQ_U64(mem[4096 + 4], 5);
+    T_EQ_U64(mem[4096 + 15], 16);
+    T_EQ_U64(mem[2 << 20], 0x77);
+    cg_core_texture(c, 5, nullptr, nullptr);
+    cg_core_destroy(c);
+    printf("t_core_vk: pool_fail: ok (not published, not retried until memory is freed, then made with its bytes)\n");
+}
+
 }   // namespace
 
 int main(void) {
@@ -2051,6 +2120,7 @@ int main(void) {
     mem_modes();
     readback_order(CG_MEM_MIRROR);
     readback_order(CG_MEM_IMPORT);
+    pool_fail_test();
     {   // a fresh cache folder per run
         char dir[256];
         snprintf(dir, sizeof dir, "%s/t_core_vk_cache_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());

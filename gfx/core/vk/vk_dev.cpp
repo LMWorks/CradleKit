@@ -576,6 +576,7 @@ int vk_dev_init(Vk *v, const char **why) {
     plat_mutex_init(&v->mem_lock);
     v->mem_lock_init = 1;
     v->lazy_pools = !(getenv("CG_VK_LAZY_POOLS") && !atoi(getenv("CG_VK_LAZY_POOLS")));
+    if (const char *fu = getenv("CG_VK_FAIL_POOL_UPLOAD")) v->fail_pool_upload = atoi(fu);   // (tests)
     {   // Image memory budget for idle texture eviction (CG_VK_IMG_BUDGET_MB overrides; 0 disables budget eviction)
         uint64_t dev_heap = 0;
         for (uint32_t i = 0; i < v->mp.memoryHeapCount; i++)
@@ -818,6 +819,7 @@ void vk_free(Vk *v, Alloc *a) {
         v->mem_allocated -= a->size;
         v->mem_used -= a->size;
         v->mem_allocs--;
+        v->mem_free_gen++;
     } else if ((size_t)a->block >= v->mem_blocks.size() || v->mem_blocks[(size_t)a->block].mem != a->mem) {
         mismatch = 1;   // (not this block's: freeing it there would corrupt another object's span; leaked instead)
     } else {
@@ -844,6 +846,7 @@ void vk_free(Vk *v, Alloc *a) {
                 v->mem_allocs--;
                 b.mem = VK_NULL_HANDLE, b.map = nullptr, b.size = 0;
                 b.free.clear();
+                v->mem_free_gen++;
             }
         }
     }

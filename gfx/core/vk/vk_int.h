@@ -99,6 +99,10 @@ struct PoolBuf {
     int need_full = 0;   // every page goes up once buf is materialized (a copy only)
     int kind = POOL_COPY;     // POOL_*: a copy, or the guest pages (imported, or a placed map over them)
     uint64_t lo = 0, hi = 0;  // imported or placed: the host pages [lo, hi) the memory covers (buf bound at addr - lo)
+    // Its copy could not be made at Vk::mem_free_gen == fail_gen - 1 (0: never failed): not tried again until memory
+    // is freed (an image destroyed, a pool removed, device memory returned), so a pool that does not fit does not
+    // repeat the wait and the eviction at every command that names it
+    uint64_t fail_gen = 0;
 };
 
 // An image the core made for a CgImage (vk_img.cpp)
@@ -357,6 +361,11 @@ struct Vk {
     std::vector<MemBlock> mem_blocks;
     uint64_t mem_allocated = 0, mem_used = 0, mem_allocs = 0, mem_peak_allocs = 0;
     uint64_t img_bytes = 0, img_budget = 0, img_evicted = 0, img_evicted_bytes = 0;
+    // Memory freed so far (an image destroyed, a pool removed, a VkDeviceMemory returned): an allocation that failed
+    // is tried again only once this moved (PoolBuf::fail_gen, img_failed: image key -> mem_free_gen + 1 at failure)
+    uint64_t mem_free_gen = 0, alloc_retries_skipped = 0;
+    std::unordered_map<uint64_t, uint64_t> img_failed;
+    int fail_pool_upload = 0;   // (tests: CG_VK_FAIL_POOL_UPLOAD=1, a copy's first upload buffer cannot be made)
     uint64_t frame_seq = 0;   // incremented each batch for image LRU tracking
     std::set<uint64_t> traced_pages;   // (diagnosis: the pages uploaded at the traced batch's start)
     VkDebugUtilsMessengerEXT dbg_messenger = VK_NULL_HANDLE;

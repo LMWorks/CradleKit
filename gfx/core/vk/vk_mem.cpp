@@ -5,8 +5,10 @@
 //   cg_core_written) are copied into a host-visible staging ring and from there into the copy by the batch's own
 //   command buffer, so they land in GPU order: work submitted before still sees the old bytes. The images whose
 //   storage those pages hold are marked to be uploaded again. GPU writes into a CPU-visible pool's copy are read back
-//   into the guest pages after their fence (vk_mem_readback_*). A copy is made lazily on first buffer use, or at
-//   pool_add when the guest page table needs it (every non-texture pool), from the block sub-allocator (vk_alloc).
+//   into the guest pages after their fence (vk_mem_readback_*), merged so that a byte the CPU stored after the batch
+//   was recorded keeps the CPU's value. A copy is made lazily on first buffer use, or at pool_add when the guest page
+//   table needs it (every non-texture pool), from the block sub-allocator (vk_alloc); one that cannot be made is not
+//   tried again until memory is freed (PoolBuf::fail_gen).
 // - CG_MEM_IMPORT (unified memory): a CPU-visible pool's buffer is bound to the guest pages themselves, through a
 //   placed map (the pool's pages replaced by the driver's memory, mapped at the same address) or a host-pointer import
 //   (the driver wraps the pages as they are), made at pool_add, each a dedicated allocation outside the
@@ -86,8 +88,6 @@ static void pages_map(Vk *v, uint64_t addr, uint64_t size, VkBuffer buf) {
 
 static void copy_run(Vk *v, VkCommandBuffer cb, const PoolBuf &p, uint64_t off, uint64_t n, int mark);
 
-// Allocates device-local VkBuffer backing for pool p on first GPU buffer/transfer use (lazy pool materialization).
-// Uploads initial guest bytes immediately if cpu_visible and maps the pool into the 2-level guest page table.
 static VkBufferUsageFlags pool_usage(const Vk *v) {
     VkBufferUsageFlags u = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -252,16 +252,36 @@ static void pool_publish(Vk *v, PoolBuf &p, int idle) {
     v->pools_backed++;
 }
 
+// A copy or an image not made for want of memory: counted, and logged for the first ones
+static void alloc_failed(Vk *v, const char *what, uint64_t size, uint64_t addr) {
+    static int told;
+    if (told++ < 8)
+        vk_log(v, "core: memory: no device memory for %s of %.1f MiB at %#llx (not tried again until memory is freed)",
+               what, size / 1048576.0, (unsigned long long)addr);
+}
+
+// The device-local copy of pool p, made on first buffer use (or at pool_add, CG_VK_LAZY_POOLS=0 or the guest page
+// table): a CPU-visible pool's bytes go up at once through a command buffer of its own, and only then is the copy
+// published (its buffer set, its pages in the guest page table): no command ever sees it without its bytes. A copy
+// that cannot be made (its buffer, or the buffer its bytes go up through) is remembered: not tried again (no wait, no
+// eviction) until memory is freed (Vk::mem_free_gen)
 static int materialize_pool(Vk *v, PoolBuf &p) {
     if (p.buf) return 1;
-    const VkBufferUsageFlags u = pool_usage(v);
-    p.buf = vk_buffer(v, p.size, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &p.a);
-    if (!p.buf && !v->cur_in_pass) {
-        vk_img_evict(v, p.size > (128ull << 20) ? p.size : (128ull << 20), 1);
-        p.buf = vk_buffer(v, p.size, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &p.a);
+    if (p.fail_gen && p.fail_gen == v->mem_free_gen + 1) {
+        v->alloc_retries_skipped++;
+        if (v->batch) v->batch->alloc_retries_skipped++;
+        return 0;
     }
-    if (!p.buf) {
-        vk_log(v, "core: no device memory for a pool of %.1f MiB at %#llx", p.size / 1048576.0, (unsigned long long)p.addr);
+    const VkBufferUsageFlags u = pool_usage(v);
+    Alloc pa;
+    VkBuffer pb = vk_buffer(v, p.size, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &pa);
+    if (!pb && !v->cur_in_pass) {
+        vk_img_evict(v, p.size > (128ull << 20) ? p.size : (128ull << 20), 1);
+        pb = vk_buffer(v, p.size, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &pa);
+    }
+    if (!pb) {
+        p.fail_gen = v->mem_free_gen + 1;
+        alloc_failed(v, "a pool", p.size, p.addr);
         return 0;
     }
     int uploaded = 0;
@@ -270,29 +290,38 @@ static int materialize_pool(Vk *v, PoolBuf &p) {
         // v->cur_cb or triggers vk_mem_flush_midbatch() while a batch or render pass is mid-record.
         uint64_t chunk = p.size < (16ull << 20) ? p.size : (16ull << 20);
         Alloc ta;
-        VkBuffer tb = vk_buffer(v, chunk, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &ta);
-        if (!tb && chunk > (1ull << 20)) {
-            chunk = 1ull << 20;
+        VkBuffer tb = VK_NULL_HANDLE;
+        if (v->fail_pool_upload > 0) v->fail_pool_upload--;   // (tests: as if no memory for it)
+        else {
             tb = vk_buffer(v, chunk, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &ta);
-        }
-        if (tb) {
-            for (uint64_t off = 0; off < p.size; off += chunk) {
-                const uint64_t part = p.size - off < chunk ? p.size - off : chunk;
-                memcpy(ta.map, (const void *)(uintptr_t)(p.addr + off), part);
-                VkCommandPool pool;
-                VkCommandBuffer cb = vk_once_begin(v, &pool);
-                VkBufferCopy c = {0, off, part};
-                vkCmdCopyBuffer(cb, tb, p.buf, 1, &c);
-                vk_barrier_all(cb);
-                vk_once_end(v, pool, cb);
+            if (!tb && chunk > (1ull << 20)) {
+                chunk = 1ull << 20;
+                tb = vk_buffer(v, chunk, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &ta);
             }
-            vkDestroyBuffer(v->dev, tb, nullptr), vk_free(v, &ta);
-            p.need_full = 0;
-            uploaded = 1;
         }
+        if (!tb) {   // its bytes cannot go up: not published (its contents would be undefined for the batch)
+            vkDestroyBuffer(v->dev, pb, nullptr), vk_free(v, &pa);
+            p.fail_gen = v->mem_free_gen + 1;
+            alloc_failed(v, "a pool's first upload", chunk, p.addr);
+            return 0;
+        }
+        for (uint64_t off = 0; off < p.size; off += chunk) {
+            const uint64_t part = p.size - off < chunk ? p.size - off : chunk;
+            memcpy(ta.map, (const void *)(uintptr_t)(p.addr + off), part);
+            VkCommandPool pool;
+            VkCommandBuffer cb = vk_once_begin(v, &pool);
+            VkBufferCopy c = {0, off, part};
+            vkCmdCopyBuffer(cb, tb, pb, 1, &c);
+            vk_barrier_all(cb);
+            vk_once_end(v, pool, cb);
+        }
+        vkDestroyBuffer(v->dev, tb, nullptr), vk_free(v, &ta);
+        p.need_full = 0;
+        uploaded = 1;
     }
+    p.buf = pb, p.a = pa, p.fail_gen = 0;
     pool_publish(v, p, uploaded);   // (vk_once_end already drained the queue when uploaded != 0)
     return 1;
 }
@@ -392,6 +421,7 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr) {
                 if (v->pools_backed) v->pools_backed--;
             }
             v->pools.erase(v->pools.begin() + (ptrdiff_t)i);
+            v->mem_free_gen++;   // (a pool or image that did not fit may now)
             return;
         }
 }
@@ -641,6 +671,19 @@ static void drain_overlapping(Vk *v, uint64_t lo, uint64_t hi) {
     if (wait_f) vk_wait(v, wait_f);
 }
 
+// The images over the first got pages of the write tracking's answer (v->pages) in pool p: uploaded again
+static void mark_pages(Vk *v, const PoolBuf &p, uint64_t got) {
+    for (uint64_t i = 0; i < got;) {
+        uint64_t a = v->pages[i], e = a + 4096;
+        uint64_t j = i + 1;
+        while (j < got && v->pages[j] == e) e += 4096, j++;
+        if (a < p.addr) a = p.addr;
+        if (e > p.addr + p.size) e = p.addr + p.size;
+        if (e > a) vk_img_mark_written(v, a, e - a, 0);
+        i = j;
+    }
+}
+
 void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
     uint64_t done = 0;
     vkGetSemaphoreCounterValue(v->dev, v->timeline, &done);
@@ -655,19 +698,8 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
         if (!p.buf) {
             // Unbacked lazy pool (e.g. texture-only pool): no VkBuffer mirror exists, so skip staging copies and only
             // mark overlapping images dirty when the CPU modified pages. Keep p.need_full = 1 for future materialization.
-            if (got == UINT64_MAX) {
-                vk_img_mark_written(v, p.addr, p.size, 0);
-            } else {
-                for (uint64_t i = 0; i < got;) {
-                    uint64_t a = v->pages[i], e = a + 4096;
-                    uint64_t j = i + 1;
-                    while (j < got && v->pages[j] == e) e += 4096, j++;
-                    if (a < p.addr) a = p.addr;
-                    if (e > p.addr + p.size) e = p.addr + p.size;
-                    if (e > a) vk_img_mark_written(v, a, e - a, 0);
-                    i = j;
-                }
-            }
+            if (got == UINT64_MAX) vk_img_mark_written(v, p.addr, p.size, 0);
+            else mark_pages(v, p, got);
             continue;
         }
         if (p.need_full || got == UINT64_MAX) {
@@ -680,6 +712,7 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
             p.need_full = 0;
             if (!first && p.kind == POOL_COPY) drain_overlapping(v, p.addr, p.addr + p.size);
             copy_run(v, cb, p, 0, p.size, got == UINT64_MAX && !first ? 1 : 0);
+            if (first && got != UINT64_MAX) mark_pages(v, p, got);   // (the query reset them: their images still)
             continue;
         }
         if (v->batch && v->batch->trace) {   // (diagnosis: which pages went up for the traced batch)

@@ -389,6 +389,7 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes,
         f.gs_draws += b.gs_draws, f.gs_primitives += b.gs_primitives, f.gs_skipped += b.gs_skipped;
         f.standin_draws += b.standin_draws;
         f.readbacks_dropped += b.readbacks_dropped;
+        f.alloc_retries_skipped += b.alloc_retries_skipped;
     } else {
         c->fence_cpu = v;
     }

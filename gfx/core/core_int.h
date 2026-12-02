@@ -206,6 +206,7 @@ struct Batch {
     uint64_t gs_draws, gs_primitives, gs_skipped;   // the geometry emulation (CgCoreFrameStats)
     uint64_t standin_draws;              // draws a stand-in pipeline drew
     uint64_t readbacks_dropped;          // (CgCoreFrameStats)
+    uint64_t alloc_retries_skipped;
     uint64_t gpu_ns;                     // GPU time of batches found done (an earlier batch's, not this one's)
 };
 struct Backend {

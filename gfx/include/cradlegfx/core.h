@@ -376,6 +376,8 @@ typedef struct CgCoreFrameStats {
     uint64_t standin_draws;                        // the pipeline path: draws a stand-in pipeline drew
     uint64_t readbacks_dropped;                    // GPU buffer writes into CPU-visible copies (MIRROR) that never reach
                                                    // the guest pages: no buffer for the pool, no staging bytes
+    uint64_t alloc_retries_skipped;                // pool copies and images not tried again: they failed and no memory
+                                                   // was freed since
 } CgCoreFrameStats;
 // The counters of the last whole frame (between the last two presents), and the totals since creation
 void cg_core_stats(CgCore *c, CgCoreFrameStats *last, CgCoreFrameStats *total);

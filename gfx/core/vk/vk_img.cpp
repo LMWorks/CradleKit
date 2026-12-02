@@ -105,6 +105,17 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
         return nullptr;
     }
     (void)for_attachment;
+    {   // its memory could not be had and none was freed since: not tried again (no wait, no eviction)
+        auto f = v->img_failed.find(key);
+        if (f != v->img_failed.end()) {
+            if (f->second == v->mem_free_gen + 1) {
+                v->alloc_retries_skipped++;
+                if (v->batch) v->batch->alloc_retries_skipped++;
+                return nullptr;
+            }
+            v->img_failed.erase(f);
+        }
+    }
     Img *im = new Img;
     im->d = *d, im->key = key, im->fmt = fmt, im->aspects = vk_aspects(d->format);
     im->storage = (ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && d->samples <= 1 && !astc_bw;
@@ -143,6 +154,12 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
         if (!vk_alloc(v, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &im->a, 0, 1)) {
             vkDestroyImage(v->dev, im->img, nullptr);
             delete im;
+            if (v->img_failed.size() >= 4096) v->img_failed.clear();   // (stale ones: kept only until memory is freed)
+            v->img_failed[key] = v->mem_free_gen + 1;
+            static int told;
+            if (told++ < 8)
+                vk_log(v, "core: memory: no device memory for an image of %.1f MiB (%ux%u format %#x; not tried again until "
+                       "memory is freed)", req.size / 1048576.0, d->width, d->height, d->format);
             return nullptr;
         }
     }
@@ -574,6 +591,7 @@ static void destroy_img(Vk *v, Img *im) {
     else v->img_bytes = 0;
     vk_free(v, &im->a);
     delete im;
+    v->mem_free_gen++;   // (a pool or image that did not fit may now)
 }
 
 void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size) {

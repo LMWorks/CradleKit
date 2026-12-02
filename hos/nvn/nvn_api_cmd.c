@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "cradlehos/hos.h"
 #include "gfx.h"
 #include "host.h"
 #include "nvn_api.h"
@@ -230,6 +231,23 @@ static void hw_fix(cmd_t *o, size_t bytes) {
     o->hw_used += bytes;
     o->hw_used -= o->last_rec;
     o->last_rec = bytes;
+}
+// NVN 2's driver encodes several calls in fewer bytes than NVN 1's Maxwell methods above. Its sizes, measured by
+// nxnative running the NVN 2 driver of Ocarina of Time's and Donkey Kong Bananza's sdk on a command buffer of its own
+// (nxnative docs/reference/memory.md, "Model heaps sized by the host's command record sizes"; dm/gfx/nvn/hle_nvn.c,
+// "Compact records"): DrawArrays 16, instanced 24; DrawElements 24, with base vertex 48-72, instanced 48, indirect
+// 28-36; SetViewports (one) 36; SetScissor 12; SetStencilRef 8; SetPrimitiveRestart 12; SetBlendColor 20; BindTexture
+// 16, BindTextures (two) 28, BindImage 20; BindUniformBuffer and BindStorageBuffer 20 each; BindVertexBuffers (two) 40,
+// one 24; BindVertexAttribState (four) 24, BindVertexStreamState (two) 24 (NVN 1: 68 and 72); color state 12, polygon
+// state 20-24, depth-stencil state 8. Where only one count was measured, the size grows with n from there and never goes
+// below it; where a range was measured, its top is taken. Calls not measured keep the size of their record here, which
+// is at least the driver's for every measured call (records are 8-byte headers and padded payloads).
+static int nvn2_cmd_sizes(void) { return hos_game.generation == HOS_SWITCH2; }
+static size_t at_least(size_t a, size_t b) { return a > b ? a : b; }
+// The last record's size as the NVN 2 driver's (bytes), with NVN 1 keeping nvn1 (0: the record's own size)
+static void hw_gen(cmd_t *o, size_t nvn1, size_t nvn2) {
+    if (nvn2_cmd_sizes()) hw_fix(o, nvn2);
+    else if (nvn1) hw_fix(o, nvn1);
 }
 
 // A zeroed payload of one record.
@@ -1828,6 +1846,7 @@ static void set_viewports(cmd_t *o, int first, int n, const float *v) {
     r->first = first;
     r->n = n;
     for (int i = 0; i < n; i++) memcpy(r->v[i], v + 4 * i, 16);
+    hw_gen(o, 0, 36 * (size_t)(n > 0 ? n : 1));
 }
 // void nvnCommandBufferSetViewports(NVNcommandBuffer *cmd, int first, int n, const float *xywh)
 NVN_API(nvnCommandBufferSetViewports) { set_viewports(cmd_of(c), (int)arg_x(c, 1), (int)arg_x(c, 2), arg_p(c, 3)); }
@@ -1836,7 +1855,10 @@ NVN_API(nvnCommandBufferSetViewport) {
     float v[4] = {(float)(int)arg_x(c, 1), (float)(int)arg_x(c, 2), (float)(int)arg_x(c, 3), (float)(int)arg_x(c, 4)};
     set_viewports(cmd_of(c), 0, 1, v);
 }
-static void set_scissor(cmd_t *o, int x, int y, int w, int h) { *REC(o, OP_SCISSOR, p_scissor) = (p_scissor){x, y, w, h}; }
+static void set_scissor(cmd_t *o, int x, int y, int w, int h) {
+    *REC(o, OP_SCISSOR, p_scissor) = (p_scissor){x, y, w, h};
+    hw_gen(o, 0, 12);
+}
 // void nvnCommandBufferSetScissor(NVNcommandBuffer *cmd, int x, int y, int w, int h)
 NVN_API(nvnCommandBufferSetScissor) {
     set_scissor(cmd_of(c), (int)arg_x(c, 1), (int)arg_x(c, 2), (int)arg_x(c, 3), (int)arg_x(c, 4));
@@ -1877,7 +1899,9 @@ NVN_API(nvnCommandBufferSetRasterizerDiscard) { REC(cmd_of(c), OP_RASTER_DISCARD
 // void nvnCommandBufferSetPrimitiveRestart(NVNcommandBuffer *cmd, NVNboolean enable, int index): TOTK draws its
 // terrain and cliff strips with 16-bit indices and restart at 0xffff; the replay applies it per indexed draw (op_draw_idx)
 NVN_API(nvnCommandBufferSetPrimitiveRestart) {
-    *REC(cmd_of(c), OP_PRIM_RESTART, p_prim_restart) = (p_prim_restart){nvn_arg_bool(c, 1) != 0, (uint32_t)arg_x(c, 2)};
+    cmd_t *o = cmd_of(c);
+    *REC(o, OP_PRIM_RESTART, p_prim_restart) = (p_prim_restart){nvn_arg_bool(c, 1) != 0, (uint32_t)arg_x(c, 2)};
+    hw_gen(o, 0, 12);
 }
 // void nvnCommandBufferSetRenderEnableConditional(NVNcommandBuffer *cmd, NVNconditionalRenderMode mode,
 // NVNbufferAddress counters): rendering is enabled when the two NVNcounterData.counter values at addr / addr+16
@@ -1897,9 +1921,13 @@ NVN_API(nvnCommandBufferBindProgram) {
 // void nvnCommandBufferBind{Blend,Color,ChannelMask,Multisample,Polygon,DepthStencil}State(NVNcommandBuffer *cmd,
 // const NVN*State *state): the state object's bytes are copied (p_bind_state.kind order)
 static void bind_state(const Cpu *c, int kind, size_t n) {
-    p_bind_state *r = REC(cmd_of(c), OP_BIND_STATE, p_bind_state);
+    cmd_t *o = cmd_of(c);
+    p_bind_state *r = REC(o, OP_BIND_STATE, p_bind_state);
     r->kind = kind;
     memcpy(r->bytes, arg_p(c, 1), n);
+    if (kind == 1) hw_gen(o, 0, 12);        // color
+    else if (kind == 4) hw_gen(o, 0, 24);   // polygon
+    else if (kind == 5) hw_gen(o, 0, 8);    // depth-stencil
 }
 NVN_API(nvnCommandBufferBindBlendState) { bind_state(c, 0, sizeof(blend_st)); }
 NVN_API(nvnCommandBufferBindColorState) { bind_state(c, 1, sizeof(color_st)); }
@@ -1930,7 +1958,7 @@ NVN_API(nvnCommandBufferBindVertexAttribState) {
     r->first = 0;
     r->n = n;
     memcpy(r->st, arg_p(c, 2), 4 * (size_t)n);
-    hw_fix(o, 68);   // the driver always writes all 16 attribute formats: 17 words
+    hw_gen(o, 68, at_least(24, 4 * ((size_t)n + 2)));   // NVN 1 always writes all 16 attribute formats: 17 words
 }
 // void nvnCommandBufferBindVertexStreamState(NVNcommandBuffer *cmd, int n, const NVNvertexStreamState *states)
 NVN_API(nvnCommandBufferBindVertexStreamState) {
@@ -1941,7 +1969,7 @@ NVN_API(nvnCommandBufferBindVertexStreamState) {
     r->first = 0;
     r->n = n;
     memcpy(r->st, arg_p(c, 2), 8 * (size_t)n);
-    hw_fix(o, 4 * (16 + (size_t)n));
+    hw_gen(o, 4 * (16 + (size_t)n), at_least(24, 4 * (2 * (size_t)n + 2)));
 }
 static void bind_vertex_buffers(cmd_t *o, int first, int n, const NVNbufferRange *rg) {
     if (first < 0 || n < 0 || first + n > 32) { rt_log("nvn: BindVertexBuffers first %d n %d", first, n); return; }
@@ -1949,7 +1977,7 @@ static void bind_vertex_buffers(cmd_t *o, int first, int n, const NVNbufferRange
     r->first = first;
     r->n = n;
     memcpy(r->r, rg, sizeof *rg * (size_t)n);
-    hw_fix(o, 24 * (size_t)n);
+    hw_gen(o, 24 * (size_t)n, 8 + 16 * (size_t)n);
 }
 // void nvnCommandBufferBindVertexBuffers(NVNcommandBuffer *cmd, int first, int n, const NVNbufferRange *ranges)
 NVN_API(nvnCommandBufferBindVertexBuffers) { bind_vertex_buffers(cmd_of(c), (int)arg_x(c, 1), (int)arg_x(c, 2), arg_p(c, 3)); }
@@ -2043,6 +2071,10 @@ static void bind_handles(cmd_t *o, uint32_t op, int st, int first, int n, const 
         if (tr) tr->deferred = 1;
     }
     hw_fix(o, hw_bytes ? hw_bytes : 16 + 4 * (size_t)n);   // macro 7 + method 0x1a2c + CB_POS + one word per binding
+    // NVN 2: BindTexture 16, BindTextures (two) 28, BindImage 20, grown by 8 a binding from the measured counts (the
+    // separate textures and samplers, not measured, keep the sizes above)
+    if (nvn2_cmd_sizes() && !deferred && (op == OP_BIND_IMG || (op == OP_BIND_TEX && !hw_bytes)))
+        hw_fix(o, op == OP_BIND_TEX && n == 1 ? 16 : 12 + 8 * (size_t)(n > 0 ? n : 1));
 }
 static void bind_handle_array(const Cpu *c, uint32_t op, int deferred, int wide, int separate) {   // (cmd, stage, first, n, handles)
     int n = (int)arg_x(c, 3);
@@ -2090,7 +2122,9 @@ NVN_API(nvnCommandBufferSetStencilMask) {
     *REC(cmd_of(c), OP_STENCIL, p_stencil) = (p_stencil){(int)arg_x(c, 1), 0, (int)arg_x(c, 2), 0, 1};
 }
 NVN_API(nvnCommandBufferSetStencilRef) {
-    *REC(cmd_of(c), OP_STENCIL, p_stencil) = (p_stencil){(int)arg_x(c, 1), 0, 0, (int)arg_x(c, 2), 2};
+    cmd_t *o = cmd_of(c);
+    *REC(o, OP_STENCIL, p_stencil) = (p_stencil){(int)arg_x(c, 1), 0, 0, (int)arg_x(c, 2), 2};
+    hw_gen(o, 0, 8);
 }
 // void nvnCommandBufferSetStencilCullCriteria(NVNcommandBuffer *, NVNstencilFunc, int ref, int mask): a hint for the
 // hardware's stencil culling; the stencil test itself still decides, so the Vulkan replay needs nothing (Bananza)
@@ -2101,28 +2135,32 @@ NVN_API(nvnCommandBufferSetPolygonOffsetClamp) {
 }
 // void nvnCommandBufferDrawArrays(NVNcommandBuffer *cmd, NVNdrawPrimitive prim, int first, int count)
 NVN_API(nvnCommandBufferDrawArrays) {
-    *REC(cmd_of(c), OP_DRAW, p_draw) = (p_draw){(int)arg_x(c, 1), (int)arg_x(c, 2), (int)arg_x(c, 3), 0, 1};
+    cmd_t *o = cmd_of(c);
+    *REC(o, OP_DRAW, p_draw) = (p_draw){(int)arg_x(c, 1), (int)arg_x(c, 2), (int)arg_x(c, 3), 0, 1};
+    hw_gen(o, 0, 16);
 }
 // void nvnCommandBufferDrawArraysInstanced(NVNcommandBuffer *cmd, NVNdrawPrimitive prim, int first, int count,
 // int base_instance, int instances): zero instances draw nothing
 NVN_API(nvnCommandBufferDrawArraysInstanced) {
     int inst = (int)arg_x(c, 5);
     if (inst <= 0) return;
-    *REC(cmd_of(c), OP_DRAW, p_draw) = (p_draw){(int)arg_x(c, 1), (int)arg_x(c, 2), (int)arg_x(c, 3), (int)arg_x(c, 4), inst};
+    cmd_t *o = cmd_of(c);
+    *REC(o, OP_DRAW, p_draw) = (p_draw){(int)arg_x(c, 1), (int)arg_x(c, 2), (int)arg_x(c, 3), (int)arg_x(c, 4), inst};
+    hw_gen(o, 0, 24);
 }
 // void nvnCommandBufferDrawElements(NVNcommandBuffer *cmd, NVNdrawPrimitive prim, NVNindexType type, int count,
 // NVNbufferAddress indices)
 NVN_API(nvnCommandBufferDrawElements) {
     cmd_t *o = cmd_of(c);
     *REC(o, OP_DRAW_IDX, p_draw_idx) = (p_draw_idx){(int)arg_x(c, 1), (int)arg_x(c, 2), (int)arg_x(c, 3), 0, 0, 1, arg_x(c, 4)};
-    hw_fix(o, 48);
+    hw_gen(o, 48, 24);
 }
 // void nvnCommandBufferDrawElementsBaseVertex(..., NVNbufferAddress indices, int base_vertex)
 NVN_API(nvnCommandBufferDrawElementsBaseVertex) {
     cmd_t *o = cmd_of(c);
     *REC(o, OP_DRAW_IDX, p_draw_idx) =
         (p_draw_idx){(int)arg_x(c, 1), (int)arg_x(c, 2), (int)arg_x(c, 3), (int)arg_x(c, 5), 0, 1, arg_x(c, 4)};
-    hw_fix(o, 44);
+    hw_gen(o, 44, 72);
 }
 // void nvnCommandBufferDrawElementsInstanced(..., NVNbufferAddress indices, int base_vertex, int base_instance,
 // int instances): assumed to use the 6-parameter draw macro of the base-vertex form (unverified)
@@ -2130,13 +2168,15 @@ NVN_API(nvnCommandBufferDrawElementsInstanced) {
     cmd_t *o = cmd_of(c);
     *REC(o, OP_DRAW_IDX, p_draw_idx) = (p_draw_idx){(int)arg_x(c, 1), (int)arg_x(c, 2), (int)arg_x(c, 3),
                                                     (int)arg_x(c, 5), (int)arg_x(c, 6), (int)arg_x(c, 7), arg_x(c, 4)};
-    hw_fix(o, 44);
+    hw_gen(o, 44, 48);
 }
 // void nvnCommandBufferDrawElementsIndirect(NVNcommandBuffer *cmd, NVNdrawPrimitive prim, NVNindexType type,
 // NVNbufferAddress indices, NVNbufferAddress indirect): the arguments at indirect are often GPU-written, so the replay
 // draws with vkCmdDrawIndexedIndirect from the pool buffer (nxnative hle_nvn.c, SavageWindRecomp cmdbuf.c)
 NVN_API(nvnCommandBufferDrawElementsIndirect) {
-    *REC(cmd_of(c), OP_DRAW_IDX_IND, p_draw_idx_ind) = (p_draw_idx_ind){(int)arg_x(c, 1), (int)arg_x(c, 2), arg_x(c, 3), arg_x(c, 4)};
+    cmd_t *o = cmd_of(c);
+    *REC(o, OP_DRAW_IDX_IND, p_draw_idx_ind) = (p_draw_idx_ind){(int)arg_x(c, 1), (int)arg_x(c, 2), arg_x(c, 3), arg_x(c, 4)};
+    hw_gen(o, 0, 36);
 }
 // void nvnCommandBufferDispatchCompute(NVNcommandBuffer *cmd, int x, int y, int z): caller = the game's return address
 NVN_API(nvnCommandBufferDispatchCompute) {
@@ -2282,7 +2322,11 @@ NVN_API(nvnCommandBufferDownsample) {
 // void nvnCommandBufferSetCopyRowStride(NVNcommandBuffer *cmd, ptrdiff_t stride)
 NVN_API(nvnCommandBufferSetCopyRowStride) { REC(cmd_of(c), OP_COPY_STRIDE, p_copy_stride)->stride = (int64_t)arg_x(c, 1); }
 // void nvnCommandBufferSetBlendColor(NVNcommandBuffer *cmd, const float *rgba)
-NVN_API(nvnCommandBufferSetBlendColor) { memcpy(REC(cmd_of(c), OP_BLEND_COLOR, p_blend_color)->rgba, arg_p(c, 1), 16); }
+NVN_API(nvnCommandBufferSetBlendColor) {
+    cmd_t *o = cmd_of(c);
+    memcpy(REC(o, OP_BLEND_COLOR, p_blend_color)->rgba, arg_p(c, 1), 16);
+    hw_gen(o, 0, 20);
+}
 
 // void nvnCommandBufferWaitSync(NVNcommandBuffer *cmd, const NVNsync *sync): the SDK retains the pointer at record
 // time and reads the sync's current producer at submit. Preparation fulfils the wait before consumer CPU snapshots.

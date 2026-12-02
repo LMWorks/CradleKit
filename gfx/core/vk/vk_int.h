@@ -85,13 +85,14 @@ struct Alloc {
     int32_t block = -1;   // index into Vk::mem_blocks, or -1 for a dedicated vkAllocateMemory
 };
 
-// A pool's device-local copy (vk_mem.cpp)
+// A pool's device-local copy (vk_mem.cpp): registered on pool_add, VkBuffer allocated lazily on first buffer use
 struct PoolBuf {
-    uint64_t addr, size;
-    int cpu_visible;
-    VkBuffer buf;
+    uint64_t addr = 0, size = 0;
+    int cpu_visible = 0;
+    int texture_only = 0;
+    VkBuffer buf = VK_NULL_HANDLE;
     Alloc a;
-    int need_full;   // every page goes up at the next batch (just made)
+    int need_full = 0;   // every page goes up once buf is materialized
 };
 
 // An image the core made for a CgImage (vk_img.cpp)
@@ -207,6 +208,8 @@ struct Vk {
     uint64_t flush_gen = 0;        // incremented by flush_midbatch so vk_execute re-binds dynamic/pipeline state
     // memory
     std::vector<PoolBuf> pools;   // by address
+    int lazy_pools = 1;           // CG_VK_LAZY_POOLS=0 disables lazy PoolBuf materialization
+    uint64_t pools_backed = 0;    // pools that have a live VkBuffer allocation
     VkBuffer staging = VK_NULL_HANDLE;
     Alloc staging_a;
     uint64_t staging_size = 0, staging_head = 0;   // a ring: head counts up, offset = head % size
@@ -350,9 +353,10 @@ void vk_barrier_all(VkCommandBuffer cb);   // every earlier command before every
 void vk_present(Vk *v, Img *src, const int crop[4]);
 
 // vk_mem.cpp
-void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, int cpu_visible);
+void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags);
 void vk_mem_pool_remove(Vk *v, uint64_t addr);
-const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size);   // the pool holding [addr, addr + size)
+const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size);   // metadata lookup only (never allocates VkBuffer)
+const PoolBuf *vk_mem_buf(Vk *v, uint64_t addr, uint64_t size);    // buffer lookup (materializes VkBuffer on first use)
 // staging bytes for this batch, n bytes aligned 16: the mapped pointer and the offset in v->staging
 uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off);
 // Submit what the current command buffer has recorded so far (outside a pass), wait for idle, and restart it

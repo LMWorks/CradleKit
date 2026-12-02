@@ -107,7 +107,7 @@ static VkBufferView texel_view(Vk *v, const CgImage &img, int storage) {
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(v->pd, fmt, &fp);
     VkBufferView bv = VK_NULL_HANDLE;
-    const PoolBuf *pb = vk_mem_find(v, img.addr, bytes);
+    const PoolBuf *pb = vk_mem_buf(v, img.addr, bytes);
     uint64_t align = v->props.limits.minTexelBufferOffsetAlignment ? v->props.limits.minTexelBufferOffsetAlignment : 16;
     int ok = storage ? (fp.bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT) != 0
                      : (fp.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT) != 0;

@@ -308,9 +308,12 @@ void cg_core_destroy(CgCore *c) {
     delete c;
 }
 
-int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible) {
-    if (c->be) c->be->pool_add(c->be->self, addr, size, cpu_visible);
+int cg_core_pool_add_flags(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags) {
+    if (c->be) c->be->pool_add(c->be->self, addr, size, flags);
     return 1;
+}
+int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible) {
+    return cg_core_pool_add_flags(c, addr, size, cpu_visible ? CG_POOL_CPU_VISIBLE : 0u);
 }
 void cg_core_pool_remove(CgCore *c, uint64_t addr) {
     if (c->be) c->be->pool_remove(c->be->self, addr);

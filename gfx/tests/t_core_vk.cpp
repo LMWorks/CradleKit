@@ -1126,6 +1126,113 @@ void desc_set_fallback_test() {
     printf("t_core_vk: desc_set_fallback: ok (per-frame VkDescriptorSet fallback matches push descriptors byte-for-byte)\n");
 }
 
+// Lazy pool materialization: a texture-only pool tracks CPU image writes without backing a VkBuffer, and a lazy
+// buffer pool materializes cleanly inside an open render pass on first draw while preserving its initial guest bytes.
+void lazy_pool_test() {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1;
+    CgCoreHost ch = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &ch, &why);
+    T_CHECK(c != nullptr);
+    T_CHECK(cg_core_pool_add(c, A(0), MEM_BYTES, 1));
+    const size_t PSZ = 256 * 1024;
+#ifdef _WIN32
+    uint8_t *tex_mem = (uint8_t *)_aligned_malloc(PSZ, 65536);
+    uint8_t *vb_mem = (uint8_t *)_aligned_malloc(PSZ, 65536);
+#else
+    uint8_t *tex_mem = (uint8_t *)aligned_alloc(65536, PSZ);
+    uint8_t *vb_mem = (uint8_t *)aligned_alloc(65536, PSZ);
+#endif
+    memset(tex_mem, 0, PSZ);
+    memset(vb_mem, 0, PSZ);
+    const uint64_t TA = (uint64_t)(uintptr_t)tex_mem;
+    const uint64_t VA = (uint64_t)(uintptr_t)vb_mem;
+    T_CHECK(cg_core_pool_add_flags(c, TA, PSZ, CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY));
+    T_CHECK(cg_core_pool_add_flags(c, VA, PSZ, CG_POOL_CPU_VISIBLE));
+
+    // 1. Texture-only lazy pool: upload initial guest texels, overwrite in CPU RAM, and verify updated texels upload.
+    CgImage tim = {};
+    tim.addr = TA, tim.width = 64, tim.height = 64, tim.depth = 1, tim.levels = 1, tim.layers = 1;
+    tim.format = 0x25, tim.target = 1, tim.linear = 1, tim.stride = 64 * 4, tim.size = 64 * 64 * 4, tim.layer_size = tim.size;
+    CgView vw = whole();
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    for (size_t k = 0; k < 64u * 64u; k++)
+        tex_mem[k * 4 + 0] = 10, tex_mem[k * 4 + 1] = 200, tex_mem[k * 4 + 2] = 150, tex_mem[k * 4 + 3] = 255;
+    cg_core_texture(c, 9, &tim, &vw);
+    r.start();
+    submit(c);
+    static uint8_t px[64 * 64 * 4];
+    T_CHECK(cg_core_read_image(c, &tim, &vw, &rg, px, 256, sizeof px));
+    T_EQ_U64(px[0], 10);
+    T_EQ_U64(px[1], 200);
+    T_EQ_U64(px[2], 150);
+
+    for (size_t k = 0; k < 64u * 64u; k++)
+        tex_mem[k * 4 + 0] = 240, tex_mem[k * 4 + 1] = 30, tex_mem[k * 4 + 2] = 90, tex_mem[k * 4 + 3] = 255;
+    cg_core_written(c, TA, 64 * 64 * 4);
+    r.start();
+    submit(c);
+    T_CHECK(cg_core_read_image(c, &tim, &vw, &rg, px, 256, sizeof px));
+    T_EQ_U64(px[0], 240);
+    T_EQ_U64(px[1], 30);
+    T_EQ_U64(px[2], 90);
+
+    // 2. Lazy buffer pool: vb_mem survived the two batches above unbacked (keeping need_full=1). Populate vertices in it
+    //    and draw inside an open render pass to force in-pass lazy materialization + initial guest upload.
+    struct V { float x, y, z, w; uint8_t col[4]; };
+    const V tri[3] = {{-1, -1, 0, 1, {80, 160, 240, 255}}, {3, -1, 0, 1, {80, 160, 240, 255}}, {-1, 3, 0, 1, {80, 160, 240, 255}}};
+    memcpy(vb_mem, tri, sizeof tri);
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_in(1), vh.vtg_pos_out(), vh.vtg_out(0);
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ald(4, 0x90, 4), ast(0x70, 0, 4), ast(0x80, 4, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x18] = 0x55, ph.b[0x48] |= 0xf;
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {ipa(0, 0x80), ipa(1, 0x84), ipa(2, 0x88), ipa(3, 0x8c)});
+    CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                         {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+    uint32_t prog = cg_core_program(c, sc, 2);
+    r.start();
+    targets();
+    CgRecClearColor *cl = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    cl->slot = 0, cl->mask = 0xf, cl->c.f[3] = 1.0f;
+    CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+    vp->first = 0, vp->n = 1, vp->v[0][2] = 64, vp->v[0][3] = 64;
+    CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+    va->first = 0, va->n = 2, va->a[0] = CgVattr{0x2e, 0, 0}, va->a[1] = CgVattr{0x25, 16, 0};
+    CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+    vst->first = 0, vst->n = 1, vst->stride[0] = sizeof(V);
+    CgRecVbuf *vbr = r.put<CgRecVbuf>(CG_REC_VBUF);
+    vbr->first = 0, vbr->n = 1, vbr->r[0] = CgRange{VA, sizeof tri};
+    CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    pr->program = prog, pr->stages = 1 | 2;
+    draw();
+    submit(c);
+    CgImage rt = image();
+    T_CHECK(cg_core_read_image(c, &rt, &vw, &rg, px, 256, sizeof px));
+    const uint8_t *mid = px + (32 * 64 + 32) * 4;
+    T_EQ_U64(mid[0], 80);
+    T_EQ_U64(mid[1], 160);
+    T_EQ_U64(mid[2], 240);
+    T_EQ_U64(mid[3], 255);
+
+    // 3. Remove both the unbacked texture-only pool and the lazily-backed buffer pool cleanly.
+    cg_core_pool_remove(c, TA);
+    cg_core_pool_remove(c, VA);
+    cg_core_destroy(c);
+#ifdef _WIN32
+    _aligned_free(tex_mem);
+    _aligned_free(vb_mem);
+#else
+    free(tex_mem);
+    free(vb_mem);
+#endif
+    printf("t_core_vk: lazy_pool: ok (texture-only dirty tracking + in-pass buffer materialization)\n");
+}
+
 // ---- stand-in pipelines (gfx/core/README.md, "Stand-in pipelines") and the prebuild ("Offline prebuild")
 
 // A vertex stage reading its position (attribute 0) and colour (attribute 1, out as generic 0) and the flat pixel stage
@@ -1349,6 +1456,7 @@ int main(void) {
     split_batch_test();
     suballoc_and_evict_test();
     desc_set_fallback_test();
+    lazy_pool_test();
     standin_tests(0);
     standin_tests(1);
     prebuild_tests(0);

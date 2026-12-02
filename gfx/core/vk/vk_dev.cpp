@@ -477,13 +477,14 @@ int vk_dev_init(Vk *v, const char **why) {
     plat_mutex_init(&v->rblock);
     plat_mutex_init(&v->mem_lock);
     v->mem_lock_init = 1;
+    v->lazy_pools = !(getenv("CG_VK_LAZY_POOLS") && !atoi(getenv("CG_VK_LAZY_POOLS")));
     {   // Image memory budget for idle texture eviction (CG_VK_IMG_BUDGET_MB overrides; 0 disables budget eviction)
         uint64_t dev_heap = 0;
         for (uint32_t i = 0; i < v->mp.memoryHeapCount; i++)
             if ((v->mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && v->mp.memoryHeaps[i].size > dev_heap)
                 dev_heap = v->mp.memoryHeaps[i].size;
         const int integrated = v->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
-        uint64_t cap = integrated ? (2048ull << 20) : (4096ull << 20);
+        uint64_t cap = integrated ? (dev_heap <= (16384ull << 20) ? (1024ull << 20) : (2048ull << 20)) : (4096ull << 20);
         uint64_t share = integrated ? dev_heap / 4 : dev_heap / 2;
         if (share && share < cap) cap = share;
         if (cap < (256ull << 20)) cap = 256ull << 20;
@@ -492,8 +493,8 @@ int vk_dev_init(Vk *v, const char **why) {
             cap = mb > 0 ? (uint64_t)mb << 20 : 0;
         }
         v->img_budget = cap;
-        vk_log(v, "core: memory sub-allocator on (16 MiB dev / 4 MiB host blocks); image budget %.0f MiB (device heap %.0f MiB)",
-               v->img_budget / 1048576.0, dev_heap / 1048576.0);
+        vk_log(v, "core: memory sub-allocator on (16 MiB dev / 4 MiB host blocks, lazy pools %s); image budget %.0f MiB (device heap %.0f MiB)",
+               v->lazy_pools ? "on" : "off", v->img_budget / 1048576.0, dev_heap / 1048576.0);
     }
     VkSemaphoreTypeCreateInfo st = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
     VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &st};

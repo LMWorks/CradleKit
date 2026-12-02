@@ -176,9 +176,9 @@ void init_state(State &s) {
         for (State::Inline &k : st) k.bank = -1, k.size = 0;
 }
 
-// a buffer range in the pool copies
+// a buffer range in the pool copies (materializes lazy PoolBuf on first buffer use)
 int buf_of(Vk *v, uint64_t addr, uint64_t size, VkBuffer *b, VkDeviceSize *off) {
-    const PoolBuf *p = vk_mem_find(v, addr, size ? size : 1);
+    const PoolBuf *p = vk_mem_buf(v, addr, size ? size : 1);
     if (!p) return 0;
     *b = p->buf, *off = addr - p->addr;
     return 1;
@@ -409,7 +409,7 @@ int set_vertex(Enc &e, const Program *p) {
             VkBuffer b = VK_NULL_HANDLE;
             VkDeviceSize off = 0, size = s.vb[i].size;
             // the bound range, cut at its pool's end (a range past it would let the GPU read past the buffer)
-            const PoolBuf *pb = vk_mem_find(e.v, s.vb[i].addr, 1);
+            const PoolBuf *pb = vk_mem_buf(e.v, s.vb[i].addr, 1);
             if (pb) {
                 b = pb->buf, off = s.vb[i].addr - pb->addr;
                 if (size > pb->size - off) size = pb->size - off;
@@ -454,7 +454,7 @@ int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDescripto
     } else {
         return 0;
     }
-    const PoolBuf *pb = addr ? vk_mem_find(e.v, addr, 1) : nullptr;
+    const PoolBuf *pb = addr ? vk_mem_buf(e.v, addr, 1) : nullptr;
     if (!pb) return 0;
     uint64_t align = e.v->props.limits.minStorageBufferOffsetAlignment ? e.v->props.limits.minStorageBufferOffsetAlignment : 16;
     uint64_t off = addr - pb->addr, base = off / align * align, room = pb->size - base;
@@ -697,7 +697,7 @@ int pull_bind(Enc &e, const Program *p) {
         e.pull_a[k] = Enc::EmuBuf{v->zero, 0, 65536};   // (no attribute, or no stream: zeros, its format word 0)
         if (!va || !va->format || va->stream >= CG_MAX_VERTEX) continue;
         const CgRange &r = s.vb[va->stream];
-        const PoolBuf *pb = r.size ? vk_mem_find(v, r.addr, 1) : nullptr;
+        const PoolBuf *pb = r.size ? vk_mem_buf(v, r.addr, 1) : nullptr;
         uint64_t rem = 0, size = 65536;
         if (pb) {
             uint64_t off = r.addr - pb->addr, base = off / align * align;
@@ -1300,7 +1300,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
     switch (h->op) {
     case CG_REC_UPDATE: {
         const CgRecUpdate *u = (const CgRecUpdate *)a;
-        const PoolBuf *dp = u->size ? vk_mem_find(v, u->dst, u->size) : nullptr;
+        const PoolBuf *dp = u->size ? vk_mem_buf(v, u->dst, u->size) : nullptr;
         VkDeviceSize so;
         uint8_t *s = dp ? vk_staging(v, u->size, &so) : nullptr;
         if (!s) break;
@@ -1319,7 +1319,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
         const CgRecCopyBuf *c = (const CgRecCopyBuf *)a;
         VkBuffer sb;
         VkDeviceSize so;
-        const PoolBuf *dp = c->size ? vk_mem_find(v, c->dst, c->size) : nullptr;
+        const PoolBuf *dp = c->size ? vk_mem_buf(v, c->dst, c->size) : nullptr;
         if (c->size && dp && buf_of(v, c->src, c->size, &sb, &so)) {
             VkDeviceSize dof = c->dst - dp->addr;
             VkBufferCopy r = {so, dof, c->size};
@@ -1335,7 +1335,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
     }
     case CG_REC_FILL_BUF: {
         const CgRecFillBuf *f = (const CgRecFillBuf *)a;
-        const PoolBuf *dp = f->size ? vk_mem_find(v, f->dst, f->size) : nullptr;
+        const PoolBuf *dp = f->size ? vk_mem_buf(v, f->dst, f->size) : nullptr;
         uint64_t fill_sz = f->size & ~3ull;
         if (fill_sz && dp && !((f->dst - dp->addr) % 4)) {
             vkCmdFillBuffer(e.cb, dp->buf, f->dst - dp->addr, fill_sz, f->value);
@@ -1547,9 +1547,11 @@ void vk_execute(Vk *v, Batch &b) {
     e.dummy = dummy, e.dummy_sampler = vk_sampler(v, &dummy_s);
     vk_mem_upload(v, f.cb);
     vk_barrier_all(f.cb);
-    if (v->img_budget && v->img_bytes > v->img_budget) {
+    if (v->img_budget && (v->img_bytes > v->img_budget ||
+                          (v->mem_allocated > v->img_budget * 3 && v->img_bytes > v->img_budget / 2))) {
+        const uint64_t target_keep = v->img_bytes > v->img_budget ? (v->img_budget * 3 / 4) : (v->img_budget / 2);
         if (v->submitted) vk_wait(v, v->submitted);
-        vk_img_evict(v, v->img_bytes - (v->img_budget * 3 / 4), 0);
+        vk_img_evict(v, v->img_bytes - target_keep, 0);
     }
     vk_pool_sync(v, f.cb, *b.bt);
     prepare_images(e, *b.s);
@@ -1557,9 +1559,9 @@ void vk_execute(Vk *v, Batch &b) {
         static uint64_t mem_mark;
         if (v->mem_allocated >= mem_mark + (512ull << 20)) {
             mem_mark = v->mem_allocated;
-            vk_log(v, "core: memory: %.1f MiB allocated (%.1f MiB used, %llu allocs), %.1f MiB images (%zu imgs), %zu pools",
+            vk_log(v, "core: memory: %.1f MiB allocated (%.1f MiB used, %llu allocs), %.1f MiB images (%zu imgs), %llu/%zu pools backed",
                    v->mem_allocated / 1048576.0, v->mem_used / 1048576.0, (unsigned long long)v->mem_allocs,
-                   v->img_bytes / 1048576.0, v->imgs.size(), v->pools.size());
+                   v->img_bytes / 1048576.0, v->imgs.size(), (unsigned long long)v->pools_backed, v->pools.size());
         }
     }
     if (b.trace) {   // the schedule of the dumped frame: passes and the work in them

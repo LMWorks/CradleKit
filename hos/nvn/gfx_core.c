@@ -841,9 +841,17 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
 // ---- the rest of the back-end interface
 
 static int core_pool_init(pool_t *p) {
+    // GPU_NO_ACCESS (non-physical CPU-only staging/command pools) and SHADER_CODE (translated on CPU) are not GPU-read.
+    if (((p->flags & NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS) && !(p->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) ||
+        (p->flags & NVN_MEMORY_POOL_FLAGS_SHADER_CODE))
+        return 1;
     CgCore *c = core_get();
+    uint32_t flags = 0;
+    if (!nvn_gpu_only((uint64_t)(uintptr_t)p->mem)) flags |= CG_POOL_CPU_VISIBLE;
+    // NVN COMPRESSIBLE pools hold textures and render targets only (never buffers); keep them metadata-only for images.
+    if (p->flags & NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE) flags |= CG_POOL_TEXTURE_ONLY;
     plat_mutex_lock(&submit_mu);
-    if (p->mem && p->size) cg_core_pool_add(c, (uint64_t)(uintptr_t)p->mem, p->size, !nvn_gpu_only((uint64_t)(uintptr_t)p->mem));
+    if (p->mem && p->size) cg_core_pool_add_flags(c, (uint64_t)(uintptr_t)p->mem, p->size, flags);
     plat_mutex_unlock(&submit_mu);
     return 1;
 }

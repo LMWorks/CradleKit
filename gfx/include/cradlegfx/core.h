@@ -281,9 +281,17 @@ typedef struct CgCore CgCore;
 CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why);
 void cg_core_destroy(CgCore *c);   // waits for the GPU; everything the core made goes
 
+// Memory pool flags (cg_core_pool_add_flags):
+//   CG_POOL_CPU_VISIBLE  - guest host memory backs [addr, addr + size) and is uploaded when written
+//   CG_POOL_TEXTURE_ONLY - image/render-target-only pool (e.g. NVN COMPRESSIBLE): never eagerly backed as a VkBuffer
+enum {
+    CG_POOL_CPU_VISIBLE = 1u << 0,
+    CG_POOL_TEXTURE_ONLY = 1u << 1,
+};
 // Memory pools: [addr, addr + size) is GPU memory; cpu_visible: guest memory at the same address the CPU writes
 // (its pages are uploaded when written); otherwise GPU-only memory the core keeps device-local. 0 on failure.
 int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible);
+int cg_core_pool_add_flags(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags);
 void cg_core_pool_remove(CgCore *c, uint64_t addr);
 void cg_core_written(CgCore *c, uint64_t addr, uint64_t size);   // the host wrote these bytes of a pool
 

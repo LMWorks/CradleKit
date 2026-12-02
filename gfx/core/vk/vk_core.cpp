@@ -33,7 +33,7 @@ static int be_read_image(void *self, const CgImage *img, const CgView *view, con
                          uint64_t row, uint64_t bytes) {
     return vk_img_read(V(self), img, view, r, dst, row, bytes);
 }
-static void be_pool_add(void *self, uint64_t addr, uint64_t size, int cpu) { vk_mem_pool_add(V(self), addr, size, cpu); }
+static void be_pool_add(void *self, uint64_t addr, uint64_t size, uint32_t flags) { vk_mem_pool_add(V(self), addr, size, flags); }
 static void be_pool_remove(void *self, uint64_t addr) { vk_mem_pool_remove(V(self), addr); }
 static void be_written(void *self, uint64_t addr, uint64_t size) { V(self)->host_written.push_back(CgRange{addr, size}); }
 static void be_write_back(void *self, uint64_t addr, uint64_t size) { vk_img_write_back(V(self), addr, size); }
@@ -57,8 +57,9 @@ static void be_destroy(void *self) {
         vk_img_transcoder_destroy(v);
         vk_pipe_free(v);   // (before the programs go: the pipelines hold their modules)
         vk_exec_free(v);
-        for (PoolBuf &p : v->pools) vkDestroyBuffer(v->dev, p.buf, nullptr), vk_free(v, &p.a);
-        v->pools.clear();
+        for (PoolBuf &p : v->pools)
+            if (p.buf) vkDestroyBuffer(v->dev, p.buf, nullptr), vk_free(v, &p.a);
+        v->pools.clear(), v->pools_backed = 0;
         for (Vk::GPagesSlab &s : v->gpages_slabs) vkDestroyBuffer(v->dev, s.buf, nullptr), vk_free(v, &s.a);
         v->gpages_slabs.clear();
         v->gpages_l2.clear();

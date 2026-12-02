@@ -113,9 +113,22 @@ NVN2_NOT_RECORDED(nvnCommandBufferBindDeviceMessageBuffer)
 NVN2_NOT_RECORDED(nvnCommandBufferBindDeviceMessageBufferDeferred)
 NVN2_NOT_RECORDED(nvnCommandBufferResetDeviceMessageBuffer)
 NVN2_NOT_RECORDED(nvnCommandBufferResetDeviceMessageBufferDeferred)
-NVN2_NOT_RECORDED(nvnCommandBufferBindShadingRateImage)
-NVN2_NOT_RECORDED(nvnCommandBufferSetShadingRatePaletteMode)
-NVN2_NOT_RECORDED(nvnCommandBufferShadingRateImagePalette)
+// Variable-rate shading: BindShadingRateImage(cmd, const NVNtextureView *, const NVNtexture *), SetShadingRatePaletteMode(
+// cmd, int), ShadingRateImagePalette(cmd, int first, int n, const void *entries) (nxnative's argument lists). Every
+// fragment shaded at full rate is always a valid picture (only GPU time is lost), and the palette entries' layout, which
+// maps the image's texels to rates, is not known, so VK_KHR_fragment_shading_rate is not used: the calls are counted,
+// and logged at the 1st, 1,000th and 1,000,000th (Mario Kart World binds them every frame).
+#define NVN2_VRS_IGNORED(n)                                                                                          \
+    NVN_API(n) {                                                                                                     \
+        static volatile uint64_t calls;                                                                              \
+        (void)c;                                                                                                     \
+        uint64_t k = __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED);                                                \
+        if (k == 1 || k == 1000 || k == 1000000)                                                                     \
+            rt_log("nvn2: " #n " ignored (full-rate shading), %llu calls", (unsigned long long)k);                    \
+    }
+NVN2_VRS_IGNORED(nvnCommandBufferBindShadingRateImage)
+NVN2_VRS_IGNORED(nvnCommandBufferSetShadingRatePaletteMode)
+NVN2_VRS_IGNORED(nvnCommandBufferShadingRateImagePalette)
 NVN2_NOT_RECORDED(nvnCommandBufferComputeDirtyTileMap)
 // The DrawMeshTasks* calls are recorded in nvn_api_cmd.c (OP_DRAW_MESH).
 NVN2_NOT_RECORDED(nvnCommandBufferEnableExclusiveScissor)

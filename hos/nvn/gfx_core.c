@@ -135,6 +135,7 @@ static void image_of(const tex_t *t, CgImage *o) {
     o->linear = (uint8_t)nvn_tex_is_linear(&t->d);
     o->stride = o->linear ? nvn_tex_linear_stride(&t->d) : 0;
     o->tile_h = (uint8_t)t->L.tileH, o->tile_d = (uint8_t)t->L.tileD;
+    o->gob_order = t->gob_order;   // (CG_GOB_*: nvnTextureInitialize picks it from the generation and device)
     o->flags = (uint32_t)t->d.flags;
 }
 

@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cradlehos/hos.h"
 #include "gfx.h"
 #include "host.h"
 #include "nvn_api.h"
@@ -197,6 +198,15 @@ static void tex_release(tex_t *o) {
     gfx_backend()->texture_release(o);
 }
 
+// The GOB byte order of a texture's storage: Switch 2 swaps two bits of the Tegra X1's, unless the owning device was
+// made with flag 0x10000, which keeps the X1 order on NVN 2 (Xenoblade 2's Switch 2 Edition passes 0x10400; nxnative
+// dm/gfx/nvn/hle_nvn.c). A builder without a device takes the generation's order.
+static uint8_t tex_gob_order(const NVNdevice *dev) {
+    if (hos_game.generation != HOS_SWITCH2) return 0;
+    const dev_t_ *d = (const dev_t_ *)dev;
+    return d && d->magic == MAGIC('D', 'E', 'V', 0) && (d->flags & 0x10000) ? 0 : 1;
+}
+
 // NVNboolean nvnTextureInitialize(NVNtexture *t, const NVNtextureBuilder *b)
 NVN_API(nvnTextureInitialize) {
     tex_t *o = arg_p(c, 0);
@@ -213,6 +223,7 @@ NVN_API(nvnTextureInitialize) {
     o->off = s->off;
     o->has_layout = s->has_layout;
     memcpy(o->layout, s->layout, 8);
+    o->gob_order = tex_gob_order(s->dev);
     nvn_tex_layout(&o->d, &o->L);
     if (s->pool && s->pool->mem) {
         if (s->off < 0 || (uint64_t)s->off > s->pool->size || o->L.size > s->pool->size - (uint64_t)s->off) {

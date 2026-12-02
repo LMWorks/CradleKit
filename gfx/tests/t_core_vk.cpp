@@ -839,6 +839,7 @@ void guest_pages_2level_test() {
         uint64_t ubo_words[4] = {ptr, 0, 0, 0};
         memcpy(mem + UBO, ubo_words, sizeof ubo_words);
         dirty = 1;
+        cg_core_written(c, A(UBO), sizeof ubo_words);   // (written() reports pages to the first pool it is asked for)
         r.start();
         targets();
         CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
@@ -907,6 +908,7 @@ void guest_pages_2level_test() {
         T_CHECK(cg_core_pool_add_flags(c, FAR, PSZ, CG_POOL_CPU_VISIBLE));
         const uint64_t PTR = UBO + 1024, far_ptr = FAR + 0x100;
         memcpy(mem + PTR, &far_ptr, sizeof far_ptr);
+        cg_core_written(c, A(PTR), sizeof far_ptr);   // (the far pool may be asked for written pages before mem's)
         probe(A(PTR), p);
         T_CHECK(abs((int)p[0] - 255) <= 1 && abs((int)p[1] - 64) <= 1 && abs((int)p[2] - 128) <= 1 && p[3] == 255);
         cg_core_pool_remove(c, FAR);

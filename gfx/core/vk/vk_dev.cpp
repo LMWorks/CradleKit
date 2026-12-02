@@ -113,6 +113,19 @@ static int create_swapchain(Vk *v) {
     int w = 0, h = 0;
     cio_window_size(&w, &h);
     VkExtent2D ext = caps.currentExtent.width != 0xffffffffu ? caps.currentExtent : VkExtent2D{(uint32_t)w, (uint32_t)h};
+    // A surface that reports its size in points (a high-density window on macOS: KosmicKrisp's currentExtent is the
+    // layer's bounds, half the window's pixels at 200%) gets a swapchain of the window's pixels when the surface allows
+    // it: presented at the point size, the picture is first scaled down to it (moire on fine patterns such as screen
+    // tones) and then up again by the compositor.
+    if (w > 0 && h > 0 && ((uint32_t)w > ext.width || (uint32_t)h > ext.height) && (uint32_t)w <= caps.maxImageExtent.width &&
+        (uint32_t)h <= caps.maxImageExtent.height)
+        ext = VkExtent2D{(uint32_t)w, (uint32_t)h};
+    {
+        static int told;
+        if (told++ < 2)
+            vk_log(v, "core: surface %ux%u (allowed up to %ux%u), window %dx%d pixels", caps.currentExtent.width,
+                   caps.currentExtent.height, caps.maxImageExtent.width, caps.maxImageExtent.height, w, h);
+    }
     if (!ext.width || !ext.height) return 0;
     uint32_t count = caps.minImageCount + 1;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
@@ -309,6 +322,7 @@ int vk_dev_init(Vk *v, const char **why) {
             break;
         }
     if (v->window) {
+        cio_window_open();   // (the surface is the window's: there is none before the window exists)
         v->surface = cio_window_surface(v->inst, v->pd, v->qfam);
         VkBool32 ok = VK_FALSE;
         if (v->surface) vkGetPhysicalDeviceSurfaceSupportKHR(v->pd, v->qfam, v->surface, &ok);
@@ -326,7 +340,6 @@ int vk_dev_init(Vk *v, const char **why) {
             break;
         }
     // shader objects where the device has them (and the pipelines are not asked for), else the pipeline path with what
-        cio_window_open();   // (the surface is the window's: there is none before the window exists)
     // dynamic state the device has (pipeline.h: the rest goes into the key)
     v->pipe_mode = !has_ext(ex, "VK_EXT_shader_object") || v->cfg->pipelines;
     std::vector<const char *> dext = {"VK_KHR_push_descriptor"};

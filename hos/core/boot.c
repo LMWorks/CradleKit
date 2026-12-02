@@ -244,7 +244,7 @@ static void boot_thread(void *arg) {
 
 // Whether this run draws into a window: the graphics core's (hos/nvn/gfx_core.c; CORE_WINDOW=0 draws offscreen), and
 // none without a GPU (GPU=null, CORE_DEVICE=none)
-static int window_wanted(void) {
+int rt_window_wanted(void) {
     const char *gpu = rt_config()->gpu, *dev = cfg_get("CORE_DEVICE"), *w = cfg_get("CORE_WINDOW");
     if ((gpu && !strcmp(gpu, "null")) || (dev && !strcmp(dev, "none"))) return 0;
     return !(w && !strcmp(w, "0"));
@@ -340,7 +340,7 @@ void rt_boot(void) {
     // and the guest's main thread move to a thread of their own (the main thread's 16 MiB stack) and the main thread
     // runs the window's event loop until the game ends the process (as DKB Recomp and the earlier Orbitals port do).
     // Elsewhere the library runs a window thread of its own.
-    if (window_wanted()) {
+    if (rt_window_wanted()) {
         CioWindowConfig wc;
         window_config(&wc);
 #ifdef __APPLE__

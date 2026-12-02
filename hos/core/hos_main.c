@@ -7,7 +7,8 @@
 //     --probe-loader    load and relocate the modules, check them against hos_game.modules
 //     --boot            run the game to the first NVN call
 //     --seconds S       run the game until the world clock passed S seconds, then exit 0 at that present
-//     (no mode)         run the game
+//     (no mode)         run the game, after the settings window (core/settings.c; --launcher shows it even when
+//                       unticked, --no-launcher skips it; never with --seconds or INPUT_SCRIPT)
 //
 // Also here: the runtime services the generated code calls besides rt_dispatch and rt_svc (rt_brk, rt_udf,
 // rt_ticks, the function profiler hook), logging, SHA-256, fatal errors and the crash reporter (which names the lifted
@@ -21,6 +22,8 @@
 #include "cfg.h"
 #include "host.h"
 #include "platform.h"
+#include "ov.h"
+#include "settings.h"
 #include "sha256.h"
 #include "cradlehos/hos.h"
 
@@ -627,7 +630,8 @@ static int selftest(void) {
 }
 
 static int usage(const char *argv0) {
-    fprintf(stderr, "usage: %s [--exefs DIR] [--romfs DIR] [--profile DIR] [--set KEY=VALUE ...] [--version] [--help] "
+    fprintf(stderr, "usage: %s [--exefs DIR] [--romfs DIR] [--profile DIR] [--set KEY=VALUE ...] [--launcher | --no-launcher] "
+                    "[--version] [--help] "
                     "[--selftest | --probe-loader | --boot | --seconds S [--shot PNG]]\n"
                     "       %s --replay CAPTURE [replay options] | --cap info|verify|dump|images ...\n", argv0, argv0);
     return 2;
@@ -663,6 +667,15 @@ static void portable_paths(RtConfig *c) {
     c->exefs = portable_path(exe, "EXEFS", "exefs", "main.npdm", pp_exefs, sizeof pp_exefs, c->exefs);
     c->romfs = portable_path(exe, "ROMFS", "romfs", NULL, pp_romfs, sizeof pp_romfs, c->romfs);
     c->profile = portable_path(exe, "PROFILE_DIR", "profile", NULL, pp_profile, sizeof pp_profile, c->profile);
+}
+
+// METAL_HUD=1: Apple's Metal performance HUD over the window (frame rate, frame and GPU time, memory; top right), as
+// nxnative's DM_METAL_HUD. Metal reads MTL_HUD_ENABLED when the first device is made: right before the boot, after the
+// settings window (which draws without Metal, io/ui/ui_settings.cpp) may have changed it.
+static void metal_hud(void) {
+#ifdef __APPLE__
+    if (cfg_bool("METAL_HUD")) setenv("MTL_HUD_ENABLED", "1", 0);
+#endif
 }
 
 // The player's store (cfg.h): <profile>/settings.ini, the profile folder resolved as below (--profile, PROFILE_DIR,
@@ -709,11 +722,6 @@ int hos_main(int argc, char **argv) {
             return 2;
         }
     store_open(argc, argv);
-#ifdef __APPLE__
-    // METAL_HUD=1: Apple's Metal performance HUD over the window (frame rate, frame and GPU time, memory; top right), as
-    // nxnative's DM_METAL_HUD. Metal reads MTL_HUD_ENABLED when the first device is made, so before anything starts.
-    if (cfg_bool("METAL_HUD")) setenv("MTL_HUD_ENABLED", "1", 0);
-#endif
     // --cap info|verify|dump|images ...: the NVN capture tool (nvn/cap_hos.c), no game needed
     if (argc >= 2 && !strcmp(argv[1], "--cap")) return hos_cap_tool(argc - 2, argv + 2);
     // --replay CAPTURE ...: the capture's memory layout for mem_init (MEM_AT)
@@ -736,6 +744,7 @@ int hos_main(int argc, char **argv) {
         return hos_cap_replay(argc - 2, argv + 2);
     }
     const char *mode = NULL;
+    int launcher_ask = 0, launcher_no = 0;
     for (int i = 1; i < argc; i++) {
         const char **path = !strcmp(argv[i], "--exefs") ? &cfg.exefs : !strcmp(argv[i], "--romfs") ? &cfg.romfs
                           : !strcmp(argv[i], "--profile") ? &cfg.profile : NULL;
@@ -756,6 +765,8 @@ int hos_main(int argc, char **argv) {
             return usage(argv[0]), 0;
         } else if (!strcmp(argv[i], "--set")) {
             if (++i == argc) return usage(argv[0]);   // applied at the start
+        } else if (!strcmp(argv[i], "--launcher") || !strcmp(argv[i], "--no-launcher")) {
+            *(argv[i][2] == 'n' ? &launcher_no : &launcher_ask) = 1;   // the settings window: show it / skip it
         } else if (!strcmp(argv[i], "--shot")) {
             if (++i == argc) return usage(argv[0]);
             cfg.shot = argv[i];
@@ -770,6 +781,17 @@ int hos_main(int argc, char **argv) {
     if (cfg.seconds && mode) return usage(argv[0]);
     log_open(!mode || !strcmp(mode, "--boot"));
     if (!mode) {
+        // The settings window (settings.c), on this (the main) thread before the game's: never in a test run
+        if (settings_window_wanted(launcher_ask, launcher_no, cfg.seconds, rt_window_wanted())) {
+            hos_io_hooks();
+            if (!settings_window()) {
+                rt_log("settings: the player quit before the game started");
+                fflush(NULL);
+                return 0;
+            }
+            cfg.gpu = cfg_get("GPU");
+        }
+        metal_hud();
         if (!cfg_bool("CONSOLE")) {
             const char *why = plat_console_hide();
             if (why) rt_log("console: left as is: %s", why);
@@ -784,7 +806,7 @@ int hos_main(int argc, char **argv) {
 #ifdef _WIN32
     if (!strcmp(mode, "--probe-commit-later")) return probe_commit_later();
 #endif
-    if (!strcmp(mode, "--boot")) { cfg.boot = 1; hos_cap_arm(); rt_boot(); return 0; }
+    if (!strcmp(mode, "--boot")) { cfg.boot = 1; metal_hud(); hos_cap_arm(); rt_boot(); return 0; }
     fprintf(stderr, "%s: unknown option '%s'\n", argv[0], mode);
     return usage(argv[0]);
 }

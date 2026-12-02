@@ -51,6 +51,10 @@ static const CfgMeta metas[] = {
     {"SPIN", "1", "0|1", RESTART},                    // kernel.c: spin-wait gate
     {"HEAP_LAZY", "1", "0|1", RESTART},               // memory.c: heap pages committed on first touch
     {"FRZ_LAZY", "1", "0|1", RESTART},                // memory.c: freeze idle 2 MiB regions with lazy holes
+    {"LAUNCHER", "1", "0|1", RESTART},                // settings.c: the settings window before the game
+    {"LAUNCHER_ADVANCED", "0", "0|1", RESTART},       // settings.c: its Advanced part unfolded
+    {"LAUNCHER_TEST", "", NULL, RESTART},             // settings.c: its test commands (cio_ui.h CioUiSettings.test)
+    {"FPS_LIMIT", "60", NULL, LIVE},                  // nvn/present.c: 30..360, display or unlimited
     {"MOUSE_CAMERA", "0", "0..10", RESTART},          // services/ov_hid.c: the mouse turns the camera (right stick) at this
                                                       // sensitivity and the window captures the cursor; 0 off
     {"TRACE", "", NULL, RESTART},                     // svc,host,ipc,fs,gfx,perf,sched,audio,present,codec,all

@@ -35,7 +35,8 @@ A per-generation choice that is not a field yet (NVN 1 or NVN 2, the timestamp u
 | Path | What it is |
 |---|---|
 | `include/cradlehos/hos.h` | The public interface: `HosGame`, `hos_main`, `hos_on_exit`, the per-generation values |
-| `core/` | `hos_main.c` (the entry, logging, ticks, fatal errors, crash reports, `--selftest`), `boot.c` (the nn::init::Start driver, main.npdm), `hostfn.c` (host functions at synthetic guest addresses, `HOST_OVERRIDE` / `HOST_OBSERVER`), `patches.c` (the code patch sets), `cfg.c` (settings), `control.c` (the game's name and icon for the windows: the NACP and icon of the `.nup`, or
+| `core/` | `hos_main.c` (the entry, logging, ticks, fatal errors, crash reports, `--selftest`), `boot.c` (the nn::init::Start driver, main.npdm), `hostfn.c` (host functions at synthetic guest addresses, `HOST_OVERRIDE` / `HOST_OBSERVER`), `patches.c` (the code patch sets), `cfg.c` (settings), `settings.c` (the settings window before the game: its rows from the table, what the player changed into the
+store), `control.c` (the game's name and icon for the windows: the NACP and icon of the `.nup`, or
 `control.nacp` / `icon.jpg` beside the RomFS or ExeFS), `sha256.c`, `hooks.c` (weak defaults for parts not linked), `host.h` (the internal interface) |
 | `kernel/` | `kernel.c` (threads on virtual cores, preemption, synchronisation objects), `svc.c` (the SVC entry), `memory.c` (the guest address space, heap, alias region, QueryMemory, write watch) |
 | `loader/` | `loader.c`: NSO loading at the layout bases, dynamic linking with the overrides, `--probe-loader` |
@@ -57,6 +58,21 @@ focus), `PAD_BACKGROUND` (controllers count out of focus; 0 by default, as nxnat
 `SCHED_HANDOFF`, `CORE_DIAG`, `CORE_WAITS`, `MUTEX_SPIN`, `HEAP_LAZY`, `FRZ_LAZY`, `REEXEC`, `SVC_SLOW`,
 `HOSTFN_FAST`, `SHARED_FONTS`, `EXEFS`, `ROMFS` (a folder or a `.nup`), `PROFILE_DIR`, `MOVIE_DEVICE` (`own`: io/media picks its devices), `MOVIE_DECODER` (`software`: every video codec in software, for `movie::Decoder` and `nn::codec` alike); the capture's `CAPTURE`, `CAPTURE_AT`, `CAPTURE_FRAMES`,
 `CAPTURE_IMAGE`, `CAPTURE_VERIFY`, `CAPTURE_GPU`, `CAPTURE_SCOPE`, `REPLAY_SERIAL` (`nvn/cap_hos.c`).
+
+### The settings window
+
+A game run (no probe mode, a window) starts with the settings window (`core/settings.c` on `io/ui`), on the main thread
+before the game's: the rows `settings.c` names, by group (Display, Game, Controls, Audio, Performance; `METAL_HUD` on
+macOS only), then "Advanced settings" folded (its state kept as `LAUNCHER_ADVANCED`); a row the environment or `--set`
+fixes is greyed with the reason. Play starts the game, Quit or closing the window ends the process; either way only the
+values that differ from their base (the settings file's, else the row's default) are written to
+`<profile>/settings.ini`, and "Reset to defaults" brings every row back to its base. "Show this window at launch" is
+`LAUNCHER`; unticked, holding Option (macOS) or Shift (Windows) at launch or `--launcher` shows it again, and
+`--no-launcher` skips it. It never shows with `--seconds` or `INPUT_SCRIPT` (tests, route scripts) or without a
+window. A game names its own rows, regroups or hides the library's and changes their defaults through
+`HosGame.settings` (`cradlehos/hos.h`). `LAUNCHER_TEST` runs the window's test commands (`cio_ui.h`). A windowed test run that must not take the
+focus from the person at the machine sets SDL's `SDL_WINDOW_ACTIVATE_WHEN_SHOWN=0` and, on macOS, `SDL_MAC_BACKGROUND_APP=1`
+(both windows then open without activating the process).
 
 ## Not here yet
 

@@ -316,6 +316,7 @@ const RtConfig *rt_config(void);
 void rt_write_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);
 void rt_boot_event(const char *what, Cpu *c, const char *detail);   // checkpoint log; "nvn" ends --boot
 void rt_boot(void);                                        // boot.c
+int rt_window_wanted(void);                                // boot.c: this run draws into a window
 // The game's name and icon for the windows (control.c): the NACP's name, else HosGame.name; the icon as RGBA8, NULL
 // without one. Read once, after the paths are known.
 const char *hos_title(void);

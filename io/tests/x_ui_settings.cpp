@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
     rows[3].fixed = "Set by the environment variable ORBITALS_LANG";
     CioUiSettings s;
     memset(&s, 0, sizeof s);
-    s.title = "Orbitals", s.subtitle = "Version 1.0.0  ·  test", s.rows = rows, s.row_count = n, s.show_at_launch = 1;
+    s.title = "Orbitals", s.subtitle = "Game 1.0.0, port test", s.rows = rows, s.row_count = n, s.show_at_launch = 1;
     s.test = argc > 1 ? argv[1] : NULL;
     uint8_t *icon = NULL;
     if (argc > 2) {

@@ -67,6 +67,7 @@ void apply_style(float scale) {
     ImGui::StyleColorsDark(&st);
     st.WindowRounding = 0, st.FrameRounding = 4, st.GrabRounding = 4, st.ChildRounding = 4, st.PopupRounding = 4;
     st.FramePadding = ImVec2(8, 5), st.ItemSpacing = ImVec2(10, 7), st.WindowPadding = ImVec2(16, 14);
+    st.WindowBorderSize = 0, st.ChildBorderSize = 0;   // (the window is the whole SDL window: no frame round it)
     ImVec4 *c = st.Colors;
     c[ImGuiCol_WindowBg] = ImVec4(0.11f, 0.12f, 0.14f, 1);
     c[ImGuiCol_ChildBg] = ImVec4(0.14f, 0.15f, 0.18f, 1);
@@ -246,7 +247,8 @@ void frame(Ui *u) {
 
     // the rows, scrolled above the fixed bottom bar
     float bar = line + ImGui::GetStyle().ItemSpacing.y * 2 + ImGui::GetStyle().WindowPadding.y;
-    ImGui::BeginChild("rows", ImVec2(0, -bar), ImGuiChildFlags_None, ImGuiWindowFlags_None);
+    // (the panel's own padding, so its rows and headings stand off its edges)
+    ImGui::BeginChild("rows", ImVec2(0, -bar), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_None);
     rows_part(u, 0);
     int any_advanced = 0;
     for (int i = 0; i < s->row_count; i++) any_advanced |= s->rows[i].advanced;

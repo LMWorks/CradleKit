@@ -96,6 +96,23 @@ static void pages_map(Vk *v, uint64_t addr, uint64_t size, VkBuffer buf) {
     }
 }
 
+// Whether any whole 4 KiB page of [addr, addr + size) has a guest page table entry (what work in flight may read)
+static int pages_any(Vk *v, uint64_t addr, uint64_t size) {
+    if (!v->gpages || addr >= Vk::GPAGES_LIMIT || !size) return 0;
+    uint64_t hi = size > Vk::GPAGES_LIMIT - addr ? Vk::GPAGES_LIMIT : addr + size;
+    const uint64_t lo = (addr + 4095) & ~4095ull;
+    hi &= ~4095ull;
+    for (uint64_t a = lo; a < hi;) {
+        const uint32_t l1_idx = (uint32_t)(a >> 22);
+        const uint64_t chunk_end = (uint64_t)(l1_idx + 1) << 22, end = hi < chunk_end ? hi : chunk_end;
+        if (const uint64_t *l2 = gpages_l2_get(v, l1_idx, 0))
+            for (; a < end; a += 4096)
+                if (__atomic_load_n(&l2[(a >> 12) & 0x3ffu], __ATOMIC_ACQUIRE)) return 1;
+        a = end;
+    }
+    return 0;
+}
+
 static void copy_run(Vk *v, VkCommandBuffer cb, const PoolBuf &p, uint64_t off, uint64_t n, int mark);
 
 static VkBufferUsageFlags pool_usage(const Vk *v) {
@@ -257,8 +274,11 @@ static int back_imported(Vk *v, PoolBuf &p) {
 // Publishes a pool's buffer in the guest page table. Waits for submitted GPU work first: on Metal 4 (KosmicKrisp),
 // in-flight command buffers carry an earlier MTLResidencySet snapshot that excludes new buffers.
 static void virt_refresh(Vk *v, uint64_t plo, uint64_t phi);
+// A pool's pages into the guest page table. Entries that were empty need no wait: no work in flight can reach them (a
+// pool comes over pages no pool held, or that its removal emptied after the GPU was done with them). Changing a set
+// entry waits for the work submitted so far.
 static void pool_publish(Vk *v, PoolBuf &p, int idle) {
-    if (v->gpages && !idle) vk_wait_all(v);
+    if (v->gpages && !idle && pages_any(v, p.addr, p.size)) vk_wait_all(v);
     pages_map(v, p.addr, p.size, p.buf);
     v->pools_backed++;
     if (v->virt) virt_refresh(v, p.addr, p.addr + p.size);   // (virtual pages mapped to it)

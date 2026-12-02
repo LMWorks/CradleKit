@@ -298,6 +298,11 @@ struct Vk {
     std::vector<uint64_t> pool_texel_size;       // byte size of buffer texture id written
     std::vector<uint8_t> pool_used_tex;          // 1 when texture id holds a live descriptor
     uint8_t pool_used_samp[4096] = {};           // 1 when sampler id holds a live descriptor
+    // What each element holds, so that an entry registered again unchanged is not written again: texture id's entry
+    // (pool_entry_key; 0 the stand-ins), sampler id's VkSampler (NULL the stand-in)
+    std::vector<uint64_t> pool_tex_key;
+    VkSampler pool_samp_cur[4096] = {};
+    int pool_sync_all = 0;   // every change of the table waits for the GPU (KosmicKrisp), not only a live one's
     std::unordered_map<uint64_t, TexelView> texel_views;   // buffer textures' views, by address, size and format
     uint64_t pool_writes = 0, pool_overflow = 0, pool_unsupported = 0;
     // Two-level 4 KiB guest page table (vk_mem.cpp; CgCoreConfig.guest_pages) covering [0, 1 TiB):

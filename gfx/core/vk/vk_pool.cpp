@@ -128,6 +128,8 @@ int vk_pool_init(Vk *v, const char **why) {
     VkPhysicalDeviceVulkan12Properties p12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
     VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p12};
     vkGetPhysicalDeviceProperties2(v->pd, &pp);
+    v->pool_sync_all = p12.driverID == VK_DRIVER_ID_MESA_KOSMICKRISP;   // (vk_pool_sync)
+    if (const char *e = getenv("CG_VK_POOL_SYNC_ALL")) v->pool_sync_all = atoi(e) != 0;
     uint64_t want = v->cfg->pool_textures ? v->cfg->pool_textures : 65536;
     uint64_t lim = want;
     auto cap = [&](uint64_t limit, uint64_t arrays) {
@@ -255,6 +257,7 @@ static void pool_fill(Vk *v, VkCommandBuffer cb, PoolWrites &wr) {
 }
 
 static void pool_reset_slot(Vk *v, uint32_t id, PoolWrites &wr) {
+    if (id < v->pool_tex_key.size()) v->pool_tex_key[id] = 0;
     for (int k = 0; k < CG_SHADER_POOL_VIEWS; k++)
         if (v->pool_dummy[k]) {
             wr.image(v, CG_SHADER_POOL_SAMPLED + k, id, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -268,6 +271,14 @@ static void pool_reset_slot(Vk *v, uint32_t id, PoolWrites &wr) {
         wr.texel(v, CG_SHADER_POOL_STORAGE_TEXEL, id, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, v->pool_dummy_storage_texel);
 }
 
+// A table entry's identity: its image and view (never 0, which stands for the stand-ins)
+static uint64_t pool_entry_key(const TexEntry *t) {
+    uint64_t h = cg_image_key(&t->img) ^ 0x9e3779b97f4a7c15ull;
+    const uint8_t *b = (const uint8_t *)&t->view;
+    for (size_t i = 0; i < offsetof(CgView, pad_); i++) h = (h ^ b[i]) * 0x100000001b3ull;
+    return h ? h : 1;
+}
+
 // Texture id's elements from its table entry (or the stand-ins when it went)
 static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t id, PoolWrites &wr) {
     if (id >= v->pool_n) {
@@ -276,6 +287,7 @@ static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t 
     }
     if (v->pool_img.size() <= id) v->pool_img.resize((size_t)id + 1, nullptr);
     if (v->pool_texel_addr.size() <= id) v->pool_texel_addr.resize((size_t)id + 1, 0), v->pool_texel_size.resize((size_t)id + 1, 0);
+    if (v->pool_tex_key.size() <= id) v->pool_tex_key.resize((size_t)id + 1, 0);
     if (v->pool_img[id]) {
         if (v->pool_img[id]->pool_ref) v->pool_img[id]->pool_ref--;
         v->pool_img[id] = nullptr;
@@ -284,10 +296,10 @@ static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t 
     static const int has_cube_array = 1;
     int views[4];
     ViewOf vo[4];
-    if (!t) {   // gone: the stand-ins again
-        pool_reset_slot(v, id, wr);
-        return;
-    }
+    // the stand-ins first (the writes apply in order): no element keeps a view of what the slot held before, whose
+    // image is no longer counted as pointed to (pool_ref) and may go
+    pool_reset_slot(v, id, wr);
+    if (!t) return;   // gone: the stand-ins again
     if (t->img.target == 10) {   // a buffer texture: its texels as a texel buffer and, where the format can be, a storage one
         FormatInfo f = format_info(t->img.format);
         v->pool_texel_addr[id] = t->img.addr;
@@ -296,6 +308,7 @@ static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t 
         wr.texel(v, CG_SHADER_POOL_TEXEL, id, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, tv ? tv : v->pool_dummy_texel);
         wr.texel(v, CG_SHADER_POOL_STORAGE_TEXEL, id, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, sv ? sv : v->pool_dummy_storage_texel);
         if (!tv) v->pool_unsupported++;
+        v->pool_tex_key[id] = pool_entry_key(t);
         return;
     }
     Img *im = vk_img_get(v, &t->img, 0);
@@ -303,6 +316,7 @@ static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t 
         v->pool_unsupported++;
         return;
     }
+    v->pool_tex_key[id] = pool_entry_key(t);
     v->pool_img[id] = im;
     im->pool_ref++;
     vk_img_prepare(v, cb, im);
@@ -328,30 +342,58 @@ static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t 
 
 void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt) {
     static thread_local PoolWrites wr;
+    static thread_local std::vector<uint32_t> tex_ids, samp_ids;
+    static thread_local std::vector<VkSampler> samp_new;
     if (!v->pool_filled) pool_fill(v, cb, wr);
-    // Never mutate the shared bindless descriptor set while an earlier batch is still executing on the GPU: on
-    // KosmicKrisp (Metal 4), writing newly created MTLTexture/MTLBuffer views into an in-flight argument buffer can
-    // expose non-resident resources to active command buffers.
-    if ((!bt.dirty_samp.empty() || !bt.dirty_tex.empty()) && v->submitted) vk_wait(v, v->submitted);
+    // The entries that changed since they were last written (a game registering the same texture again every frame
+    // writes nothing). Vulkan forbids updating an element an earlier batch still executing may use, update after bind
+    // or not: an element that held a registered texture or sampler (any of the batches in flight may read it) waits for
+    // the GPU first; an element on its stand-in is not used and is written at once (update unused while pending). On
+    // KosmicKrisp (Metal 4) any change waits: writing new MTLTexture/MTLBuffer views into an argument buffer in flight
+    // can expose non-resident resources to the command buffers using it.
+    tex_ids.clear(), samp_ids.clear(), samp_new.clear();
+    int live = 0;
+    CgSampler ds;
+    memset(&ds, 0, sizeof ds);
+    ds.max_anisotropy = 1;
     for (uint32_t id : bt.dirty_samp) {
         if (id < bt.samp.size()) bt.samp[id].queued = 0;
-        const SampEntry *s = bt.sampler(id);
         if (id >= 4096) continue;
-        v->pool_used_samp[id] = s ? 1 : 0;
-        CgSampler ds;
-        memset(&ds, 0, sizeof ds);
-        ds.max_anisotropy = 1;
-        wr.image(v, CG_SHADER_POOL_SAMPLERS, id, VK_DESCRIPTOR_TYPE_SAMPLER, VK_NULL_HANDLE, vk_sampler(v, s ? &s->s : &ds));
+        const SampEntry *s = bt.sampler(id);
+        VkSampler sm = s ? vk_sampler(v, &s->s) : VK_NULL_HANDLE;
+        if (sm == v->pool_samp_cur[id]) continue;   // (unchanged)
+        live |= v->pool_used_samp[id];
+        samp_ids.push_back(id), samp_new.push_back(sm);
     }
     bt.dirty_samp.clear();
     for (uint32_t id : bt.dirty_tex) {
         if (id < bt.tex.size()) bt.tex[id].queued = 0;
         const TexEntry *t = bt.texture(id);
         if (id < v->pool_n) {
-            if (v->pool_used_tex.size() <= id) v->pool_used_tex.resize((size_t)id + 1, 0);
-            v->pool_used_tex[id] = t ? 1 : 0;
+            const uint64_t key = t ? pool_entry_key(t) : 0, cur = id < v->pool_tex_key.size() ? v->pool_tex_key[id] : 0;
+            const int used = id < v->pool_used_tex.size() && v->pool_used_tex[id];
+            if (key == cur && (key || !used)) continue;   // (unchanged; the stand-ins where it was never written)
+            live |= used;
         }
+        tex_ids.push_back(id);
+    }
+    if ((live || (v->pool_sync_all && (!samp_ids.empty() || !tex_ids.empty()))) && v->submitted) {
+        vk_wait(v, v->submitted);
+    }
+    for (size_t i = 0; i < samp_ids.size(); i++) {
+        const uint32_t id = samp_ids[i];
+        v->pool_used_samp[id] = samp_new[i] ? 1 : 0;
+        v->pool_samp_cur[id] = samp_new[i];
+        wr.image(v, CG_SHADER_POOL_SAMPLERS, id, VK_DESCRIPTOR_TYPE_SAMPLER, VK_NULL_HANDLE,
+                 samp_new[i] ? samp_new[i] : vk_sampler(v, &ds));
+    }
+    for (uint32_t id : tex_ids) {
+        const TexEntry *t = bt.texture(id);
         pool_texture(v, cb, t, id, wr);
+        if (id < v->pool_n) {   // (live: what was written is more than the stand-ins)
+            if (v->pool_used_tex.size() <= id) v->pool_used_tex.resize((size_t)id + 1, 0);
+            v->pool_used_tex[id] = v->pool_tex_key[id] != 0;
+        }
     }
     bt.dirty_tex.clear();
     wr.flush(v);
@@ -436,6 +478,8 @@ void vk_pool_free(Vk *v) {
     v->pool_texel_size.clear();
     v->pool_used_tex.clear();
     memset(v->pool_used_samp, 0, sizeof v->pool_used_samp);
+    v->pool_tex_key.clear();
+    memset(v->pool_samp_cur, 0, sizeof v->pool_samp_cur);
     for (Img *&d : v->pool_dummy) d = nullptr;   // (the images themselves go with every other, vk_img_destroy_all)
     v->pool_filled = 0;
 }

@@ -2144,6 +2144,53 @@ NVN_API(nvnCommandBufferDispatchCompute) {
 NVN_API(nvnCommandBufferDispatchComputeIndirect) {
     *REC(cmd_of(c), OP_DISPATCH_IND, p_dispatch_ind) = (p_dispatch_ind){arg_x(c, 1), c->x[30]};
 }
+// ---- NVN 2's mesh draws (OP_DRAW_MESH): the bound program's task and mesh stages. DrawMeshTasks(cmd, int first, int
+// count), DrawMeshTasksIndirect(cmd, NVNbufferAddress indirect) and MultiDrawMeshTasksIndirectCount(cmd, indirect,
+// NVNbufferAddress count, int max draws, int stride) as games call them (Grapnel's host/nvn_native.c draw_mesh; MKW,
+// Ocarina of Time); an indirect record is {count, first}, 8 bytes. The 3D forms and MultiDrawMeshTasksIndirect(cmd,
+// indirect, int draws, int stride) take their arguments the same way by their names, no game seen yet calling them
+// ({x, y, z} records, 12 bytes): the first call of each is logged with its argument registers
+static void draw_mesh(Cpu *c, int kind, uint32_t x, uint32_t y, uint32_t z, uint64_t ind, uint64_t count, int draws,
+                      int stride) {
+    *REC(cmd_of(c), OP_DRAW_MESH, p_draw_mesh) =
+        (p_draw_mesh){kind, x, y, z, draws > 0 ? (uint32_t)draws : 1u, stride > 0 ? (uint32_t)stride : 0u, ind, count};
+}
+static void mesh_unseen(Cpu *c, const char *name, volatile int32_t *told) {
+    if (!__atomic_exchange_n(told, 1, __ATOMIC_RELAXED))
+        rt_log("nvn2: %s (x1 %#llx x2 %#llx x3 %#llx x4 %#llx): recorded by its name's arguments, not seen in a game yet",
+               name, (unsigned long long)arg_x(c, 1), (unsigned long long)arg_x(c, 2), (unsigned long long)arg_x(c, 3),
+               (unsigned long long)arg_x(c, 4));
+}
+NVN_API(nvnCommandBufferDrawMeshTasks) { draw_mesh(c, NVN_MESH_DIRECT, (uint32_t)arg_x(c, 1), (uint32_t)arg_x(c, 2), 1, 0, 0, 1, 0); }
+NVN_API(nvnCommandBufferDrawMeshTasksIndirect) { draw_mesh(c, NVN_MESH_INDIRECT, 0, 0, 0, arg_x(c, 1), 0, 1, 0); }
+NVN_API(nvnCommandBufferMultiDrawMeshTasksIndirectCount) {
+    draw_mesh(c, NVN_MESH_INDIRECT, 0, 0, 0, arg_x(c, 1), arg_x(c, 2), (int)arg_x(c, 3), (int)arg_x(c, 4));
+}
+NVN_API(nvnCommandBufferMultiDrawMeshTasksIndirect) {
+    static volatile int32_t told;
+    mesh_unseen(c, "MultiDrawMeshTasksIndirect", &told);
+    draw_mesh(c, NVN_MESH_INDIRECT, 0, 0, 0, arg_x(c, 1), 0, (int)arg_x(c, 2), (int)arg_x(c, 3));
+}
+NVN_API(nvnCommandBufferDrawMeshTasks3D) {
+    static volatile int32_t told;
+    mesh_unseen(c, "DrawMeshTasks3D", &told);
+    draw_mesh(c, NVN_MESH_DIRECT_3D, (uint32_t)arg_x(c, 1), (uint32_t)arg_x(c, 2), (uint32_t)arg_x(c, 3), 0, 0, 1, 0);
+}
+NVN_API(nvnCommandBufferDrawMeshTasks3DIndirect) {
+    static volatile int32_t told;
+    mesh_unseen(c, "DrawMeshTasks3DIndirect", &told);
+    draw_mesh(c, NVN_MESH_INDIRECT_3D, 0, 0, 0, arg_x(c, 1), 0, 1, 0);
+}
+NVN_API(nvnCommandBufferMultiDrawMeshTasks3DIndirect) {
+    static volatile int32_t told;
+    mesh_unseen(c, "MultiDrawMeshTasks3DIndirect", &told);
+    draw_mesh(c, NVN_MESH_INDIRECT_3D, 0, 0, 0, arg_x(c, 1), 0, (int)arg_x(c, 2), (int)arg_x(c, 3));
+}
+NVN_API(nvnCommandBufferMultiDrawMeshTasks3DIndirectCount) {
+    static volatile int32_t told;
+    mesh_unseen(c, "MultiDrawMeshTasks3DIndirectCount", &told);
+    draw_mesh(c, NVN_MESH_INDIRECT_3D, 0, 0, 0, arg_x(c, 1), arg_x(c, 2), (int)arg_x(c, 3), (int)arg_x(c, 4));
+}
 // void nvnCommandBufferClearBuffer(NVNcommandBuffer *cmd, NVNbufferAddress addr, size_t size, uint32_t value)
 NVN_API(nvnCommandBufferClearBuffer) {
     *REC(cmd_of(c), OP_CLEAR_BUF, p_clear_buf) = (p_clear_buf){arg_x(c, 1), arg_x(c, 2), (uint32_t)arg_x(c, 3), 0};
@@ -2515,6 +2562,7 @@ const char *nvn_op_name(uint32_t op) {
         "DRAW_IDX", "DISPATCH", "BARRIER", "SET_TEX_POOL", "SET_SAMP_POOL", "COPY_B2T", "COPY_STRIDE", "BLEND_COLOR",
         "COPY_T2B", "BIND_IMG", "COPY_T2T", "RESET_COUNTER", "CLEAR_TEX", "DEPTH_CLAMP", "RENDER_ENABLE",
         "RASTER_DISCARD", "RENDER_COND", "PRIM_RESTART", "DRAW_IDX_IND", "DISPATCH_IND", "CLEAR_BUF", "PUSH_CONST", "WAIT_SYNC",
+        "DRAW_MESH",
     };
     _Static_assert(sizeof names / sizeof *names == OP_COUNT_, "one name per op");
     return op < OP_COUNT_ ? names[op] : "?";

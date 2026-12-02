@@ -95,6 +95,11 @@ typedef struct { uint64_t target; } p_jump;                // OP_JUMP / OP_CALL:
 // instance} (VkDrawIndexedIndirectCommand's layout), read by the GPU when the draw runs
 typedef struct { int32_t prim, itype; uint64_t ibuf, ind; } p_draw_idx_ind;
 typedef struct { uint64_t ind, caller; } p_dispatch_ind;   // OP_DISPATCH_IND: ind = GPU address of the 3 group counts
+// OP_DRAW_MESH: NVN 2's DrawMeshTasks* as the core's CgRecDrawMesh has them (kind CG_MESH_*: x first and y count of
+// DrawMeshTasks, x y z of DrawMeshTasks3D; draws records stride apart at ind, as many as the word at count says when
+// count is not 0). The records are often GPU-written: the GPU reads them when the draw runs
+typedef struct { int32_t kind; uint32_t x, y, z, draws, stride; uint64_t ind, count; } p_draw_mesh;
+enum { NVN_MESH_DIRECT = 0, NVN_MESH_DIRECT_3D, NVN_MESH_INDIRECT, NVN_MESH_INDIRECT_3D };   // (CG_MESH_*'s numbers)
 // OP_CLEAR_BUF: size bytes at addr filled with the 32-bit value in GPU order (ClearBuffer; ReportValue is a 4-byte one)
 typedef struct { uint64_t addr, size; uint32_t value, pad; } p_clear_buf;
 // OP_PUSH_CONST: NVN 2 Push{Graphics,Compute}Constants; bytes at byte offset into root table `table` of the graphics

@@ -62,7 +62,7 @@ NVN_API(nvnWindowSetHdrContentMetadata) { (void)c; }
 // retain that conservative ordering. Allowing overlap does not require the host to execute work concurrently.
 NVN_API(nvnCommandBufferSetComputeOverlapMode) { (void)c; }
 
-// ---- Command buffer calls new in NVN 2. Until the Vulkan back end learns them (mesh shaders, ray tracing, DLSS,
+// ---- Command buffer calls new in NVN 2. Until the Vulkan back end learns them (ray tracing, DLSS,
 // variable-rate shading, conditional enables, device command buffers), they are accepted and
 // recorded nowhere, and the first call of each is logged, so a run lists what the back end still has to do. None of
 // them returns a value.
@@ -105,14 +105,7 @@ NVN2_NOT_RECORDED(nvnCommandBufferBindShadingRateImage)
 NVN2_NOT_RECORDED(nvnCommandBufferSetShadingRatePaletteMode)
 NVN2_NOT_RECORDED(nvnCommandBufferShadingRateImagePalette)
 NVN2_NOT_RECORDED(nvnCommandBufferComputeDirtyTileMap)
-NVN2_NOT_RECORDED(nvnCommandBufferDrawMeshTasks)
-NVN2_NOT_RECORDED(nvnCommandBufferDrawMeshTasks3D)
-NVN2_NOT_RECORDED(nvnCommandBufferDrawMeshTasks3DIndirect)
-NVN2_NOT_RECORDED(nvnCommandBufferDrawMeshTasksIndirect)
-NVN2_NOT_RECORDED(nvnCommandBufferMultiDrawMeshTasks3DIndirect)
-NVN2_NOT_RECORDED(nvnCommandBufferMultiDrawMeshTasks3DIndirectCount)
-NVN2_NOT_RECORDED(nvnCommandBufferMultiDrawMeshTasksIndirect)
-NVN2_NOT_RECORDED(nvnCommandBufferMultiDrawMeshTasksIndirectCount)
+// The DrawMeshTasks* calls are recorded in nvn_api_cmd.c (OP_DRAW_MESH).
 NVN2_NOT_RECORDED(nvnCommandBufferEnableExclusiveScissor)
 NVN2_NOT_RECORDED(nvnCommandBufferSetExclusiveScissor)
 NVN2_NOT_RECORDED(nvnCommandBufferSetExclusiveScissors)
@@ -128,9 +121,10 @@ NVN2_NOT_RECORDED(nvnCommandBufferSetComputeEnableConditional)
 NVN2_NOT_RECORDED(nvnCommandBufferSetCopyEnable)
 NVN2_NOT_RECORDED(nvnCommandBufferSetCopyEnableConditional)
 NVN2_NOT_RECORDED(nvnCommandBufferSetConservativeRasterMode)
-// Geometry processing mode 0 is the traditional vertex pipeline, the only one the replay builds (every capture so far
-// called it with 0). A nonzero value selects the mesh pipeline, which has no Vulkan counterpart here yet.
-NVN2_MODE_HANDLED(nvnCommandBufferSetGeometryProcessingMode, NVN_MODE_GEOMETRY, 0)
+// Geometry processing mode 0 is the traditional vertex pipeline (every capture so far called it with 0), 1 the mesh
+// pipeline: the draws themselves say which one they take (DrawMeshTasks* the bound task and mesh stages, the others
+// the vertex stages), so both are handled by doing nothing.
+NVN2_MODE_HANDLED(nvnCommandBufferSetGeometryProcessingMode, NVN_MODE_GEOMETRY, 1)
 NVN2_NOT_RECORDED(nvnCommandBufferSetRepresentativeFragmentTest)
 
 // DLSS entry points. The back end has no upscaler, so each call is accepted and answers 0 (void, or false from

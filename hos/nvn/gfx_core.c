@@ -9,6 +9,7 @@
 // pass builder's rules off, for the A/B), CORE_ASTC=rgba8|bc3|bc7, CORE_ASTC_ALL=1, CORE_ASTC_CACHE=0,
 // CORE_CACHE_DIR=<dir>, CORE_PIPELINES=1 (pipelines where the device has shader objects, for the A/B),
 // CORE_GEOMETRY_EMULATION=1 (geometry stages through the emulation where the device has them, for the A/B),
+// CORE_MESH=0 (NVN 2's mesh draws skipped and counted as on a device without VK_EXT_mesh_shader, for the A/B),
 // CORE_STANDIN=0 (no stand-in pipelines: a draw whose pipeline is being built skips, for the A/B) or only (the real
 // pipelines never asked for: every draw with a stand-in takes it, diagnosis), CORE_MANIFEST=0 (no manifest of the
 // programs and draw states in the cache dir), CORE_PREBUILD=1 (the manifest's programs and pipelines built in the
@@ -45,6 +46,9 @@
 
 static CgCore *core;
 static PlatMutex core_lock = PLAT_MUTEX_INIT;
+_Static_assert(NVN_MESH_DIRECT == CG_MESH_DIRECT && NVN_MESH_DIRECT_3D == CG_MESH_DIRECT_3D &&
+               NVN_MESH_INDIRECT == CG_MESH_INDIRECT && NVN_MESH_INDIRECT_3D == CG_MESH_INDIRECT_3D, "mesh draw kinds");
+_Static_assert(CG_PROGRAM_TASK == 1u << CG_STAGE_TASK && CG_PROGRAM_MESH == 1u << CG_STAGE_MESH, "stage bits");
 static int device_none;
 
 static uint64_t host_written(void *u, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) {
@@ -88,6 +92,7 @@ static CgCore *core_get(void) {
         cc.pipelines = cfg_get("CORE_PIPELINES") && !strcmp(cfg_get("CORE_PIPELINES"), "1");
         cc.geometry_emulation = cfg_get("CORE_GEOMETRY_EMULATION") && !strcmp(cfg_get("CORE_GEOMETRY_EMULATION"), "1");
         cc.no_geometry_emulation = setting_off("CORE_GEOMETRY_EMULATION");
+        cc.no_mesh_shaders = setting_off("CORE_MESH");
         const char *pt = cfg_get("CORE_POOL_TEXTURES");
         if (pt && *pt) cc.pool_textures = (uint32_t)strtoul(pt, NULL, 0);
         cc.cache_dir = cfg_get("CORE_CACHE_DIR") ? cfg_get("CORE_CACHE_DIR") : "cache";
@@ -149,18 +154,21 @@ static void view_of(const view_t *v, int has, CgView *o) {
 // stage copies (keyed by the NVN programs' SetShaders serials per stage); its translation and pipeline key follow the
 // stages, so two combinations of the same stages are one pipeline.
 
+// Slots: the stages (NVNshaderStage: its bit is 1 << stage, NVN 2's task 0x40 and mesh 0x80 too), then the mesh
+// stage's header-only stage (CG_STAGE_MESH_PRIMITIVES: NVN 2's per-primitive output map, a graphics program header and
+// no code), bound and unbound with the mesh stage's bit
+#define PROG_SLOTS (CG_STAGES + 1)
 typedef struct { const uint8_t *control, *code; uint32_t end; int present; } StageSrc;
-static uint64_t bound_serial[CG_STAGES];
-static StageSrc bound_stage[CG_STAGES];
-static nvn_hmap combos = {.klen = 8 * CG_STAGES};   // serials per stage -> core program id + 1
+static uint64_t bound_serial[PROG_SLOTS];
+static StageSrc bound_stage[PROG_SLOTS];
+static nvn_hmap combos = {.klen = 8 * PROG_SLOTS};   // serials per slot -> core program id + 1
 static PlatMutex prog_lock = PLAT_MUTEX_INIT;
 
 // BindProgram: the program's stages among the bits replace the bound ones; a bit whose stage the program lacks unbinds
 // that stage
 static void bind_program(const prog_t *p, uint32_t bits) {
-    for (int st = 0; st < CG_STAGES; st++) {
-        uint32_t bit = st == CG_STAGE_VS ? 1 : st == CG_STAGE_FS ? 2 : st == CG_STAGE_GS ? 4 : st == CG_STAGE_TCS ? 8 : st == CG_STAGE_TES ? 16 : 32;
-        if (!(bits & bit)) continue;
+    for (int st = 0; st < PROG_SLOTS; st++) {
+        if (!(bits & (1u << (st == CG_STAGE_MESH_PRIMITIVES ? CG_STAGE_MESH : st)))) continue;
         bound_serial[st] = 0;
         memset(&bound_stage[st], 0, sizeof bound_stage[st]);
     }
@@ -168,15 +176,18 @@ static void bind_program(const prog_t *p, uint32_t bits) {
     for (uint32_t i = 0; i < p->nstage && i < 6; i++) {
         const uint8_t *ctl = p->sd[i].control, *code = (const uint8_t *)(uintptr_t)p->sd[i].data;
         if (!ctl || !code || nvn_gpu_only((uint64_t)(uintptr_t)code)) continue;
-        uint32_t end;
+        uint32_t end, len = 0;
         memcpy(&end, ctl + (gfx_shader_is_nvn2(ctl) ? 0x44 : 0x704), 4);   // the code area's end (c1 included)
+        if (gfx_shader_is_nvn2(ctl)) memcpy(&len, ctl + 0x38, 4);           // its code's length
         CgShaderCode sc = {ctl, code, end, 0};
         int st = cg_shader_stage(&sc);
         if (st < 0 || st >= CG_STAGES) continue;
-        uint32_t bit = st == CG_STAGE_VS ? 1 : st == CG_STAGE_FS ? 2 : st == CG_STAGE_GS ? 4 : st == CG_STAGE_TCS ? 8 : st == CG_STAGE_TES ? 16 : 32;
-        if (!(bits & bit)) continue;
-        bound_serial[st] = p->serial;
-        bound_stage[st] = (StageSrc){ctl, code, end, 1};
+        // (NVN 2: a graphics stage of a program header alone is the mesh stage's per-primitive output map, whatever
+        // stage its control section names: gfx/shader's CG_SHADER_HEADER_ONLY)
+        int slot = gfx_shader_is_nvn2(ctl) && st != CG_STAGE_CS && len <= CG_SHADER_HEADER_SIZE + 16 ? (int)CG_STAGE_MESH_PRIMITIVES : st;
+        if (!(bits & (1u << (slot == CG_STAGE_MESH_PRIMITIVES ? CG_STAGE_MESH : st)))) continue;
+        bound_serial[slot] = p->serial;
+        bound_stage[slot] = (StageSrc){ctl, code, end, 1};
     }
 }
 
@@ -184,17 +195,17 @@ static void bind_program(const prog_t *p, uint32_t bits) {
 // compute and graphics stages in the same BindProgram calls; the core keeps one program bound for draws and one for
 // dispatches (CgRecProgram)
 static uint32_t bound_program(CgCore *c, int compute) {
-    uint64_t key[CG_STAGES];
+    uint64_t key[PROG_SLOTS];
     memcpy(key, bound_serial, sizeof key);
-    for (int s = 0; s < CG_STAGES; s++)
+    for (int s = 0; s < PROG_SLOTS; s++)
         if ((s == CG_STAGE_CS) != !!compute) key[s] = 0;
     plat_mutex_lock(&prog_lock);
     void *v = nvn_hm_get(&combos, key);
     plat_mutex_unlock(&prog_lock);
     if (v) return (uint32_t)((uintptr_t)v - 1);
-    CgStageCode st[CG_STAGES];
+    CgStageCode st[PROG_SLOTS];
     int n = 0;
-    for (int s = 0; s < CG_STAGES; s++)
+    for (int s = 0; s < PROG_SLOTS; s++)
         if (bound_stage[s].present && (s == CG_STAGE_CS) == !!compute)
             st[n++] = (CgStageCode){(uint32_t)s, bound_stage[s].control, bound_stage[s].code, bound_stage[s].end, 0};
     cg_core_depth_mode(c, !nvn_depth_minus_w());
@@ -413,9 +424,9 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
                 CgRecProgram *r = PUT(CG_REC_PROGRAM, CgRecProgram);
                 if (r) r->program = bound_program(c, 1), r->stages = CG_PROGRAM_COMPUTE;
             }
-            if (s->stages & 31) {   // graphics stages: the program draws run
+            if (s->stages & ~32) {   // graphics stages (with NVN 2's task and mesh stages): the program draws run
                 CgRecProgram *r = PUT(CG_REC_PROGRAM, CgRecProgram);
-                if (r) r->program = bound_program(c, 0), r->stages = (uint32_t)s->stages & 31;
+                if (r) r->program = bound_program(c, 0), r->stages = (uint32_t)s->stages & ~32u;
             }
             break;
         }
@@ -527,6 +538,12 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             const p_draw_idx_ind *s = a;
             CgRecDrawIdxInd *r = PUT(CG_REC_DRAW_IDX_IND, CgRecDrawIdxInd);
             if (r) *r = (CgRecDrawIdxInd){s->prim, s->itype, s->ibuf, s->ind};
+            break;
+        }
+        case OP_DRAW_MESH: {   // (NVN 2: the bound program's task and mesh stages)
+            const p_draw_mesh *s = a;
+            CgRecDrawMesh *r = PUT(CG_REC_DRAW_MESH, CgRecDrawMesh);
+            if (r) *r = (CgRecDrawMesh){s->kind, s->x, s->y, s->z, s->draws, s->stride, s->ind, s->count};
             break;
         }
         case OP_DISPATCH: case OP_DISPATCH_IND: {
@@ -1061,6 +1078,8 @@ static void core_save(void) {
            "them; GPU %.1f ms over the run", (unsigned long long)t.astc_uploads,
            (unsigned long long)t.astc_bc_uploads, (unsigned long long)t.astc_cache_hits,
            (unsigned long long)t.astc_cache_misses, t.astc_upload_ns / 1e6, t.gpu_ns / 1e6);
+    if (t.mesh_draws || t.mesh_skipped)
+        rt_log("core: mesh draws: %llu made, %llu not made", (unsigned long long)t.mesh_draws, (unsigned long long)t.mesh_skipped);
     if (t.gs_draws || t.gs_skipped)
         rt_log("core: geometry emulated: %llu draws, %llu input primitives, %llu draws not made", (unsigned long long)t.gs_draws,
                (unsigned long long)t.gs_primitives, (unsigned long long)t.gs_skipped);

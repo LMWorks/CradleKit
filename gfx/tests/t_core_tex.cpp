@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The core's block-linear layout (gfx/core/blocklinear.cpp): GOB byte order by hand (Tegra X1 and Switch 2), level
 // offsets against the driver's sizes for a few shapes, and swizzle / deswizzle / texel access round trips.
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -121,6 +122,58 @@ int main(void) {
         T_EQ_U64(back[(uint64_t)7 * L.row_bytes + 10 * 4], sub2[2 * 80 + 2 * 4]);
         T_EQ_U64(back[(uint64_t)4 * L.row_bytes + 10 * 4], lin[(uint64_t)4 * L.row_bytes + 10 * 4]);
         free(st2);
+    }
+    // Sparse textures (NVN flag 0x20): the tiled levels padded to whole 64 KiB tiles, the mip tail packed; the level
+    // offsets hos/nvn/nvn_tex.c gives (hos/tests/t_hos_tex.c, after nxnative)
+    {
+        struct { uint32_t w, h, z, fmt, target; uint8_t th, td; uint32_t levels; uint64_t off[12]; uint32_t gx0; } sp[] = {
+            {1024, 1024, 1, 0x25, 1, 4, 0, 11, {0, 0x400000, 0x500000, 0x540000, 0x550000, 0x554000, 0x555000, 0x555400,
+                                               0x555600, 0x555800, 0x555a00}, 64},
+            {1350, 270, 1, 0x25, 1, 4, 0, 1, {0}, 88},
+            {4096, 2048, 1, 0x42, 1, 3, 0, 12, {0, 0x400000, 0x500000, 0x540000, 0x550000, 0x554000, 0x555000, 0x555400,
+                                               0x555600, 0x555800, 0x555a00, 0x555c00}, 128},
+            {512, 512, 1, 0x01, 1, 5, 0, 10, {0, 0x40000, 0x50000, 0x54000, 0x55000, 0x55800, 0x55c00, 0x55e00, 0x56000,
+                                             0x56200}, 8},
+            {300, 200, 1, 0x0d, 1, 4, 0, 9, {0, 0x40000, 0x4a000, 0x4d000, 0x4e000, 0x4e400, 0x4e600, 0x4e800, 0x4ea00}, 16},
+            {100, 100, 1, 0x25, 1, 4, 0, 7, {0, 0xe000, 0x12000, 0x13000, 0x13400, 0x13600, 0x13800}, 7},
+            {256, 256, 64, 0x25, 2, 2, 4, 9, {0, 0x1000000, 0x1200000, 0x1240000, 0x1248000, 0x1249000, 0x1249400,
+                                              0x1249600, 0x1249800}, 16},
+        };
+        for (auto &k : sp) {
+            CgImage t;
+            memset(&t, 0, sizeof t);
+            t.format = k.fmt, t.target = k.target, t.width = k.w, t.height = k.h, t.depth = k.z, t.levels = k.levels;
+            t.layers = 1, t.tile_h = k.th, t.tile_d = k.td, t.flags = 0x20;
+            LevelLayout S;
+            int ok = level_layout(&t, 0, &S) && S.gx == k.gx0;
+            for (uint32_t l = 0; l < k.levels; l++) ok &= level_layout(&t, l, &S) && S.offset == k.off[l];
+            if (!ok) printf("t_core_tex: sparse %ux%ux%u format %#x: level offsets or width differ\n", k.w, k.h, k.z, k.fmt);
+            T_CHECK(ok);
+        }
+        // the 3D volumes' single level: 0x1700000 bytes (BC1 512x256x368, 2-GOB-high, 16-GOB-deep blocks)
+        CgImage v;
+        memset(&v, 0, sizeof v);
+        v.format = 0x42, v.target = 2, v.width = 512, v.height = 256, v.depth = 368, v.levels = 1, v.layers = 1;
+        v.tile_h = 1, v.tile_d = 4, v.flags = 0x20;
+        LevelLayout S;
+        T_CHECK(level_layout(&v, 0, &S));
+        T_EQ_U64(S.size, 0x1700000);
+        // round trip through a padded level: 1350x270 RGBA8 (85 GOBs of texels in 88)
+        CgImage p;
+        memset(&p, 0, sizeof p);
+        p.format = 0x25, p.target = 1, p.width = 1350, p.height = 270, p.depth = 1, p.levels = 1, p.layers = 1;
+        p.tile_h = 4, p.flags = 0x20, p.gob_order = CG_GOB_SWITCH2;
+        T_CHECK(level_layout(&p, 0, &S));
+        T_EQ_U64(S.size, 0x210000);
+        p.size = p.layer_size = S.size;
+        uint64_t pb = (uint64_t)S.row_bytes * S.h;
+        uint8_t *pl = (uint8_t *)malloc(pb), *pk = (uint8_t *)malloc(pb), *ps = (uint8_t *)calloc(1, S.size);
+        for (uint64_t i = 0; i < pb; i++) pl[i] = (uint8_t)(i * 2654435761u >> 11);
+        swizzle(&p, S, ps, 0, 1, pl, S.row_bytes, pb);
+        deswizzle(&p, S, ps, 0, 1, pk, S.row_bytes, pb);
+        T_CHECK(!memcmp(pl, pk, pb));
+        T_EQ_U64(bl_offset(S, 0, 128, 0), 88ull * 16 * 512);   // block row 1 starts after 88 GOB columns of 16-GOB blocks
+        free(pl), free(pk), free(ps);
     }
     // Compressed blocks: BC1 64x64 is 16x16 blocks of 8 bytes
     CgImage c = img2d(64, 64, 0x42, 1);

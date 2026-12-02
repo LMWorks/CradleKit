@@ -38,6 +38,20 @@ static int dims(const CgImage *img, uint32_t *dpl) {   // 1, 2 or 3 dimensions o
     return 1;
 }
 
+// Sparse textures (NVN flag SPARSE 0x20): a level at least one 64 KiB tile wide, high and deep has its width padded to
+// whole tiles (a tile is 128 GOBs / (block height x depth) wide); from the first smaller level on (the mip tail) the
+// levels pack as usual. The tile's block height is the standard one of its block size in 2D (32 / 16 / 16 / 8 / 8 GOBs
+// for 1 / 2 / 4 / 8 / 16 bytes), the image's own in 3D, as hos/nvn/nvn_tex.c lays them out (after nxnative). A packaged
+// sparse 2D layout with another block height than the standard one is not told apart here.
+static uint32_t sparse_shape_h(const CgImage *img, uint32_t dpl, uint32_t bpb) {
+    if (dpl == 2) {
+        if (bpb == 1) return 5;
+        if (bpb == 2 || bpb == 4) return 4;
+        if (bpb == 8 || bpb == 16) return 3;
+    }
+    return img->tile_h;
+}
+
 int level_layout(const CgImage *img, uint32_t level, LevelLayout *o) {
     FormatInfo f = format_info(img->format);
     uint32_t dpl;
@@ -45,6 +59,9 @@ int level_layout(const CgImage *img, uint32_t level, LevelLayout *o) {
     uint32_t sx = img->samples == 2 ? 2 : img->samples == 4 ? 2 : img->samples == 8 ? 4 : 1;
     uint32_t sy = img->samples == 4 ? 2 : img->samples == 8 ? 2 : 1;
     uint64_t off = 0;
+    int tiled = (img->flags & 0x20) && !img->linear;   // still in a sparse texture's levels of whole tiles
+    uint32_t sh = tiled ? sparse_shape_h(img, dpl, f.bpb) : 0, tw = 128u >> (sh + img->tile_d);
+    if (!tw) tw = 1;
     for (uint32_t l = 0;; l++) {
         LevelLayout L;
         L.w = div_up(mip(img->width * sx, l), f.bw);
@@ -54,12 +71,15 @@ int level_layout(const CgImage *img, uint32_t level, LevelLayout *o) {
         L.bpb = f.bpb;
         L.gob = img->gob_order;
         if (img->linear) {
-            L.th = L.td = 0;
+            L.th = L.td = 0, L.gx = div_up(L.row_bytes, 64);
             uint32_t stride = img->stride ? img->stride : L.row_bytes;
             L.offset = 0, L.size = (uint64_t)stride * L.h * L.d;
         } else {
             L.th = level_tile(img->tile_h, 8, L.h), L.td = level_tile(img->tile_d, 1, L.d);
             uint32_t gx = div_up(L.row_bytes, 64), gy = div_up(L.h, 8);
+            tiled = tiled && L.row_bytes >= tw * 64 && L.h >= 8u << sh && L.d >= 1u << img->tile_d;
+            if (tiled) gx = div_up(gx, tw) * tw;
+            L.gx = gx;
             uint32_t by = (gy + (1u << L.th) - 1) >> L.th, bz = (L.d + (1u << L.td) - 1) >> L.td;
             L.offset = off, L.size = (uint64_t)gx * by * bz << (9 + L.th + L.td);
         }
@@ -72,7 +92,7 @@ int level_layout(const CgImage *img, uint32_t level, LevelLayout *o) {
 }
 
 uint64_t bl_offset(const LevelLayout &L, uint32_t x, uint32_t y, uint32_t z) {
-    uint32_t gx = (L.row_bytes + 63) / 64, gy = (L.h + 7) / 8;
+    uint32_t gx = L.gx, gy = (L.h + 7) / 8;
     uint32_t by = (gy + (1u << L.th) - 1) >> L.th;
     uint32_t gob_y = y >> 3, block_y = gob_y >> L.th, block_z = z >> L.td;
     uint64_t block = ((uint64_t)block_z * by + block_y) * gx + (x >> 6);

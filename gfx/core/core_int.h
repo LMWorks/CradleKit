@@ -32,6 +32,7 @@ struct LevelLayout {
     uint64_t offset, size;   // of the level inside one layer
     uint32_t w, h, d;        // in blocks (texels for uncompressed formats); d: 3D slices
     uint32_t row_bytes;      // w * bpb
+    uint32_t gx;             // GOB columns it is laid out with (a sparse texture's tiled levels: whole 64 KiB tiles)
     uint8_t th, td;          // block height and depth (log2 GOBs) the level uses
     uint8_t bpb;
     uint8_t gob;             // the image's gob_order (CG_GOB_*)

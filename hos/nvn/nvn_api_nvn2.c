@@ -16,11 +16,17 @@
 // ---- Queues. The host has one queue model: a queue's primary queue and its ray-tracing memory change nothing.
 // void nvnQueueBuilderSetPrimaryQueue(NVNqueueBuilder *b, NVNqueue *primary)
 NVN_API(nvnQueueBuilderSetPrimaryQueue) { NVN_LOG("QueueBuilderSetPrimaryQueue %p", arg_p(c, 1)); }
-// void nvnQueueBuilderSetRayTracingMemorySize(NVNqueueBuilder *b, size_t n)
-NVN_API(nvnQueueBuilderSetRayTracingMemorySize) { (void)c; }
-// size_t nvnQueueBuilderGetRayTracingMemorySize(const NVNqueueBuilder *b)
-NVN_API(nvnQueueBuilderGetRayTracingMemorySize) { ret_x(c, 0); }
-// size_t nvnQueueGetTotalRayTracingMemoryUsed(const NVNqueue *q)
+// void nvnQueueBuilderSetRayTracingMemorySize(NVNqueueBuilder *b, size_t n): kept for the getter only
+NVN_API(nvnQueueBuilderSetRayTracingMemorySize) { ((queue_builder_t *)arg_p(c, 0))->rt_sz = (uint32_t)arg_x(c, 1); }
+// NVNboolean nvnQueueBuilderGetRayTracingMemorySize(const NVNqueueBuilder *b, int *size): writes the size and says
+// whether it was set (NVN 2's queue-builder getters, nxnative hle_nvn.c qb_get: "str w8, [x1]; ldrb w0, ...")
+NVN_API(nvnQueueBuilderGetRayTracingMemorySize) {
+    const queue_builder_t *b = arg_p(c, 0);
+    int *size = arg_p(c, 1);
+    if (size) *size = (int)b->rt_sz;
+    ret_x(c, b->rt_sz != 0);
+}
+// size_t nvnQueueGetTotalRayTracingMemoryUsed(const NVNqueue *q): the host traces no rays and uses none
 NVN_API(nvnQueueGetTotalRayTracingMemoryUsed) { ret_x(c, 0); }
 
 // ---- Device
@@ -89,6 +95,11 @@ NVN2_MODE_HANDLED(nvnCommandBufferSetRecordingMode, NVN_MODE_RECORDING, 1)
 NVN2_NOT_RECORDED(nvnCommandBufferBeginDeviceCommands)
 NVN2_NOT_RECORDED(nvnCommandBufferEndDeviceCommands)
 NVN2_NOT_RECORDED(nvnCommandBufferSubmitDeviceCommands)
+// Ray tracing: NVN 2 has no query a game asks whether rays are traced (no device-info item is known to say so), so a
+// game that builds acceleration structures and dispatches rays gets no rays traced: its ray-traced result stays as
+// it was (Nintendo Switch 2 Welcome Tour's Balloon Hunt is the only title known to dispatch rays; Donkey Kong Bananza
+// only looks the procs up). A Vulkan implementation (VK_KHR_ray_tracing_pipeline, NVN 2's ray-tracing shader modules
+// translated) is not done.
 NVN2_NOT_RECORDED(nvnCommandBufferBindAccelerationStructure)
 NVN2_NOT_RECORDED(nvnCommandBufferBindAccelerationStructures)
 NVN2_NOT_RECORDED(nvnCommandBufferBindAccelerationStructuresDeferred)

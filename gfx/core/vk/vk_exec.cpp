@@ -976,6 +976,17 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     const GsSizes sz = gs_sizes(P, top, V, I, R, WG, inst);
     const uint32_t groups = sz.groups;
     const uint64_t b0 = sz.b0, b1 = sz.b1, b2 = sz.b2;
+    {   // the dispatch (groups, invocations, instances) within the device's workgroup counts
+        const uint32_t *lim = v->props.limits.maxComputeWorkGroupCount;
+        if (groups > lim[0] || I > lim[1] || inst > lim[2]) {
+            static int told;
+            if (!told++)
+                vk_log(v, "core: geometry emulation: %u x %u x %u workgroups past the device's %u x %u x %u: draw skipped "
+                       "(logged once)", groups, I, inst, lim[0], lim[1], lim[2]);
+            e.unsupported++, e.b->draws_skipped++, e.b->gs_skipped++;
+            return;
+        }
+    }
     // the draw's pipelines first: none ready, nothing is recorded. Step 1 only invokes VS to populate B0 with
     // rasterisation off, so avoid adjacency and triangle-fan topologies (illegal without geometryShader / portability)
     const int store_restart = e.s.restart && h->op == CG_REC_DRAW_IDX && prim != 0;
@@ -1003,8 +1014,10 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
         e.unsupported++, e.b->draws_skipped++, e.b->gs_skipped++;
         return;
     }
+    // (B0 not cleared: the storing vertex stage writes every vertex of vx, of which the primitives' list is made, for
+    // every instance, before the compute program reads any; up to 64 MiB a draw otherwise)
     uint8_t *m1 = emu_alloc(e, b1, &e.emu[1], 1), *m3 = m1 ? emu_alloc(e, 32, &e.emu[3], 1) : nullptr;
-    if (!m3 || !emu_alloc(e, b0, &e.emu[0], 1) || !emu_alloc(e, b2, &e.emu[2], 0)) {
+    if (!m3 || !emu_alloc(e, b0, &e.emu[0], 0) || !emu_alloc(e, b2, &e.emu[2], 0)) {
         memset(e.emu, 0, sizeof e.emu);
         e.b->draws_skipped++;
         return;
@@ -1094,7 +1107,7 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
 // stage's descriptors from the compute stage's bound state (its c0 given inline by the front end), the work, and a full
 // barrier on each side (its reads and writes are not tracked). A program whose stage reads bank 0 without one given
 // inline (NVN 1's, whose c0 the front end does not lay out yet) is skipped and counted
-void dispatch(Enc &e, const CgRecHdr *h) {
+int dispatch(Enc &e, const CgRecHdr *h) {   // 1: work recorded
     Vk *v = e.v;
     const CgRecDispatch *d = (const CgRecDispatch *)(h + 1);
     Program *p = programs_get(e.b->progs, e.s.cprogram);
@@ -1117,19 +1130,20 @@ void dispatch(Enc &e, const CgRecHdr *h) {
         for (uint64_t k : told) seen |= k == key, n += k != 0;
         if (!seen && n < 64) told[n] = key, vk_log(v, "core: dispatch skipped: compute program %u %s", e.s.cprogram, why);
         e.dispatches_skipped++;
-        return;
+        return 0;
     }
-    if (!d->ind && (d->x <= 0 || d->y <= 0 || d->z <= 0)) return;
+    if (!d->ind && (d->x <= 0 || d->y <= 0 || d->z <= 0)) return 0;
     barrier(e);
     // push_set stages inline banks / sinks first (which may flush_midbatch and reset e.cb), so bind the pipeline after.
     if (!push_set(e, p, vp, VK_PIPELINE_BIND_POINT_COMPUTE)) {
         e.dispatches_skipped++;
-        return;
+        return 0;
     }
     vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, vp->cs_pipe);
     if (d->ind) vkCmdDispatchIndirect(e.cb, ib, ioff);
     else vkCmdDispatch(e.cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
     barrier(e);
+    return 1;
 }
 
 void draw(Enc &e, const CgRecHdr *h) {
@@ -1908,8 +1922,7 @@ void vk_execute(Vk *v, Batch &b) {
             if (e.in_pass) clear_in_pass(e, h);
             break;
         case CG_REC_DISPATCH:
-            dispatch(e, h);
-            e.part_draws++;
+            if (dispatch(e, h)) e.part_draws++;   // (one skipped records nothing: no part of the split's count)
             break;
         case CG_REC_UPDATE: case CG_REC_COPY_BUF: case CG_REC_FILL_BUF: case CG_REC_COPY_B2I: case CG_REC_COPY_I2B:
         case CG_REC_COPY_I2I: case CG_REC_CLEAR_IMAGE: case CG_REC_BARRIER:

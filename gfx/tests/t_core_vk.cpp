@@ -54,6 +54,7 @@ uint64_t written(void *user, uint64_t addr, uint64_t size, uint64_t *pages, uint
     return n;
 }
 void quiet(void *user, const char *line) { (void)user, (void)line; }
+static void set_env(const char *name, const char *val);
 
 uint64_t A(uint64_t off) { return (uint64_t)(uintptr_t)mem + off; }
 
@@ -462,7 +463,9 @@ struct Sph {   // program headers (Eden's program_header.h)
 // with a geometry stage: a point into a quad over the left half (1, 0.5, 0.25, 1); a triangle passed through (0, 1, 0, 1)
 // drawn as an indexed triangle strip of two triangles over the right half (base vertex 1). out: the 64x64 picture; the
 // emulation's counters into gs_draws; pipelines: the pipeline path where the device has shader objects. 0: not drawn (the device has neither geometry stages nor vertex stage stores)
-int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws, int standin_only = 0, uint64_t *standins = nullptr) {
+// many: the point drawn many times instead (an indexed draw of that many index 0s), and the draws skipped into skipped
+int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws, int standin_only = 0, uint64_t *standins = nullptr,
+             int many = 0, uint64_t *skipped = nullptr) {
     memset(mem, 0, MEM_BYTES);
     dirty = 1;
     CgCoreConfig cfg;
@@ -509,6 +512,7 @@ int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws, int st
     memcpy(mem + VB, vtx, sizeof vtx);
     const uint16_t idx[4] = {0, 1, 2, 3};
     memcpy(mem + IB, idx, sizeof idx);
+    const uint64_t IB0 = IB + 1024;   // (many index 0s: zeros already)
     dirty = 1;
     r.start();
     targets();
@@ -524,8 +528,13 @@ int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws, int st
     vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
     CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
     pr->program = prog[0], pr->stages = 1 | 2 | 4;
-    CgRecDraw *d = r.put<CgRecDraw>(CG_REC_DRAW);
-    d->prim = 0, d->first = 0, d->count = 1, d->instances = 1;
+    if (many) {
+        CgRecDrawIdx *dm = r.put<CgRecDrawIdx>(CG_REC_DRAW_IDX);
+        dm->prim = 0, dm->index_type = 1, dm->count = many, dm->instances = 1, dm->ibuf = A(IB0);
+    } else {
+        CgRecDraw *d = r.put<CgRecDraw>(CG_REC_DRAW);
+        d->prim = 0, d->first = 0, d->count = 1, d->instances = 1;
+    }
     pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
     pr->program = prog[1], pr->stages = 1 | 2 | 4;
     CgRecDrawIdx *di = r.put<CgRecDrawIdx>(CG_REC_DRAW_IDX);
@@ -535,7 +544,8 @@ int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws, int st
     cg_core_stats(c, &last, nullptr);
     *gs_draws = last.gs_draws;
     if (standins) *standins = last.standin_draws;
-    T_EQ_U64(last.draws_skipped, 0);
+    if (skipped) *skipped = last.draws_skipped;
+    else T_EQ_U64(last.draws_skipped, 0);
     CgImage i = image();
     CgView v = whole();
     CgRegion rg = {0, 0, 0, 64, 64, 1};
@@ -577,6 +587,33 @@ void geometry_tests(int pipelines) {
     } else {
         printf("t_core_vk: geometry: through the emulation only (the device has no geometry stages)\n");
     }
+}
+
+// The emulation's dispatch within the device's workgroup counts (CG_VK_MAX_WORKGROUPS stands in for a device with 1 a
+// dimension): 40 points are 2 workgroups of 32, so that draw is skipped (counted), the strip's 1 drawn; without the
+// limit both draw (the points over the same vertex: B0, not cleared, holds what the storing stage wrote)
+void geometry_limits_test(int pipelines) {
+    static uint8_t px[64 * 256];
+    uint64_t gs = 0, skipped = 0;
+    set_env("CG_VK_MAX_WORKGROUPS", "1");
+    int ok = geometry(1, pipelines, px, &gs, 0, nullptr, 40, &skipped);
+    set_env("CG_VK_MAX_WORKGROUPS", nullptr);
+    if (!ok) return;
+    T_EQ_U64(skipped, 1);
+    T_EQ_U64(gs, 1);
+    const uint8_t clear[4] = {0, 0, 255, 255}, left[4] = {255, 128, 64, 255}, right[4] = {0, 255, 0, 255};
+    auto near = [](const uint8_t *p, const uint8_t *w) {
+        int ok = 1;
+        for (int ch = 0; ch < 4; ch++) ok &= p[ch] == w[ch] || p[ch] + 1 == w[ch];
+        return ok;
+    };
+    T_CHECK(near(px + 32 * 256 + 8 * 4, clear) && near(px + 32 * 256 + 56 * 4, right));
+    T_CHECK(geometry(1, pipelines, px, &gs, 0, nullptr, 40, &skipped));
+    T_EQ_U64(skipped, 0);
+    T_EQ_U64(gs, 2);
+    T_CHECK(near(px + 32 * 256 + 8 * 4, left) && near(px + 32 * 256 + 56 * 4, right));
+    printf("t_core_vk: geometry_limits%s: a dispatch past the workgroup counts skipped, within them drawn\n",
+           pipelines ? " (pipelines)" : "");
 }
 
 // Instanced layered draw into a 16x16x8 3D colour target (Orbitals' 32x32x32 LUT / volumetric fog pattern):
@@ -1908,6 +1945,8 @@ int main(void) {
     geometry_tests(1);
     geometry_layered_test(0);
     geometry_layered_test(1);
+    geometry_limits_test(0);
+    geometry_limits_test(1);
     nvn2_c1_test();
     guest_pages_2level_test();
     pool_remove_purges_images_test();

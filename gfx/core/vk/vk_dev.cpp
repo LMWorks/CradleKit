@@ -241,6 +241,11 @@ int vk_dev_init(Vk *v, const char **why) {
         if (n && n < l.maxVertexInputAttributes) l.maxVertexInputAttributes = n;
         if (n && n < l.maxVertexInputBindings) l.maxVertexInputBindings = n;
     }
+    if (const char *e = getenv("CG_VK_MAX_WORKGROUPS")) {   // (tests: a device with fewer workgroups a dispatch)
+        uint32_t n = (uint32_t)atoi(e);
+        for (uint32_t &g : v->props.limits.maxComputeWorkGroupCount)
+            if (n && n < g) g = n;
+    }
     vkGetPhysicalDeviceMemoryProperties(v->pd, &v->mp);
     snprintf(v->name, sizeof v->name, "%s", v->props.deviceName);
     uint32_t ne = 0;

@@ -394,9 +394,19 @@ with `DKB_COND_WAIT=1` the 631 conditions of a replay are decided the same in tw
 
 ## Not done / limits
 
-- DKB is wired (dkb-cradle); Orbitals and Grapnel are not (their `flush_gpu`, `pool_write` and `resource_write`
-  are the work left: "What only the GPU holds"). DKB's GPU state at a capture's start costs about 200 MiB of physical
-  pool and 165-330 MiB of images, held in memory until the journal is written, and 0.2-1.6 s.
+- DKB is wired (dkb-cradle); so are the HOS library's games on the graphics core (`hos/nvn/cap_hos.c`,
+  `gfx_core.c` `core_cap_snapshot`: the device copies of the pools the CPU cannot see, `cg_core_gpu_pools`, and every
+  image the GPU drew or copied into, `cg_core_gpu_images`, colour, depth and stencil, restored by
+  `cg_core_pool_restore` / `cg_core_restore_image`; Orbitals' first 3D area: 512 MiB of pools and about 590 images,
+  735 MiB, 1.7 s); Grapnel is not. DKB's GPU state at a capture's start costs about 200 MiB of physical pool and
+  165-330 MiB of images, held in memory until the journal is written, and 0.2-1.6 s.
+- Orbitals (HOS, 2026-12-03): a capture of the first 3D area replays its 60 frames, but about 62,000 of the 129,600
+  pixels of each 480x270 picture differ from the recorded ones (mean 7 a channel): the scene's static geometry writes
+  its base colour into the G-buffer but not its normals and custom data (targets 1 and 4 of the base pass), so it is
+  lit black. Programs, draws and memory (also with `CAPTURE_SCOPE=all`) are the recorded run's; what is left differs
+  in the renderer: the graphics stages' storage buffers read through constant bank 3 come out at address 0 by the
+  thousand in a replay's batch (`core: batch: ... storage buffers not found`), where the game's log has a handful (it
+  logs its first batches only).
 - Multisample images are not in DKB's GPU snapshot (`vk_texture_cap_snapshot` counts them as left out): Vulkan has
   no copy between a multisample image and a buffer, so they need a shader pass each way (a compute read of every
   sample, a per-sample fragment write back, depth through `gl_FragDepth`, stencil per bit); not written. None was

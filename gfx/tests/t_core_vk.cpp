@@ -395,6 +395,48 @@ void gob_order_upload_test() {
     cg_core_destroy(c);
 }
 
+// A mip chain whose lower level the GPU wrote and whose top level the CPU then wrote (Unreal's mip streaming: the old
+// mips copied on the GPU, the new top level by the CPU): the CPU's level is uploaded again, the GPU's level stays
+void streamed_mip_test() {
+    memset(mem, 0, MEM_BYTES);
+    CgCore *c = make(0);
+    CgImage t;   // 16x16 RGBA8, 2 levels, block-linear (GOB-high blocks): both levels in one 4 KiB page
+    memset(&t, 0, sizeof t);
+    t.addr = A(2 << 20), t.width = 16, t.height = 16, t.depth = 1, t.levels = 2, t.layers = 1, t.format = 0x25;
+    t.target = 1, t.size = 4096, t.layer_size = 4096;
+    CgImage s = t;   // the level's source: 8x8, one level
+    s.addr = A((2 << 20) + 8192), s.width = 8, s.height = 8, s.levels = 1;
+    memset(mem + (2 << 20), 0x11, 4096);
+    memset(mem + (2 << 20) + 8192, 0x22, 4096);
+    dirty = 1;
+    r.start();
+    CgRecCopyImage *k = r.put<CgRecCopyImage>(CG_REC_COPY_I2I);   // the old mip, on the GPU, into level 1
+    k->src = s, k->dst = t, k->sv = whole(), k->dv = whole(), k->dv.base_level = 1;
+    k->sr = CgRegion{0, 0, 0, 8, 8, 1}, k->dr = CgRegion{0, 0, 0, 8, 8, 1};
+    submit(c);
+    memset(mem + (2 << 20), 0x33, 4096);   // the new top level by the CPU (its page holds level 1's bytes too)
+    dirty = 1;
+    r.start();   // the top level used (copied into the linear image): uploaded first
+    k = r.put<CgRecCopyImage>(CG_REC_COPY_I2I);
+    k->src = t, k->dst = image(), k->sv = whole(), k->dv = whole();
+    k->sr = CgRegion{0, 0, 0, 16, 16, 1}, k->dr = CgRegion{0, 0, 0, 16, 16, 1};
+    submit(c);
+    static uint8_t px[64 * 64 * 4];
+    CgImage li = image();
+    CgView v = whole();
+    CgRegion rg = {0, 0, 0, 16, 16, 1};
+    T_CHECK(cg_core_read_image(c, &li, &v, &rg, px, 64, 16 * 64));
+    T_EQ_U64(px[0], 0x33);
+    T_EQ_U64(px[16 * 64 - 1], 0x33);
+    v.base_level = 1;
+    rg = CgRegion{0, 0, 0, 8, 8, 1};
+    T_CHECK(cg_core_read_image(c, &t, &v, &rg, px, 32, 8 * 32));
+    T_EQ_U64(px[0], 0x22);
+    T_EQ_U64(px[8 * 32 - 1], 0x22);
+    cg_core_destroy(c);
+    memset(mem, 0, MEM_BYTES);
+}
+
 // ASTC re-encoded as BC (the policy's large textures; astc_all lowers the finer blocks' threshold to 2 MB) and the
 // disk cache: a 1024x1024 4x4-block texture of four void-extent quadrants, copied into the RGBA8 image and read back;
 // the second core finds every level in the cache and draws the same.
@@ -3323,6 +3365,7 @@ int main(void) {
     narrow_barriers(1);
     astc();
     gob_order_upload_test();
+    streamed_mip_test();
     mem_modes();
     spare_pools();
     readback_order(CG_MEM_MIRROR);

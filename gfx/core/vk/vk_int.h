@@ -123,7 +123,9 @@ struct Img {
     VkImageAspectFlags aspects;
     uint32_t layers;
     int dirty;           // its storage was written by the CPU: upload before use
+    uint32_t dirty_levels = 0;   // dirty 1: only these levels (bits), 0 every level
     int gpu_written = 0; // drawn into or copied into by the GPU
+    uint32_t gpu_levels = 0;     // the levels the GPU wrote (bits; storage writes: all)
     // its storage is older than what the GPU drew (vk_img_write_back's to copy; cleared once copied, or when the CPU
     // writes the storage, whose bytes are then the newest), and the batch that last drew it
     uint8_t wb_stale = 0;
@@ -518,7 +520,8 @@ VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment);
 uint32_t vk_img_view_layers(const Img *im, const CgView *view, int attachment);
 VkSampler vk_sampler(Vk *v, const CgSampler *s);
 void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im);   // upload when dirty
-// the CPU wrote [addr, addr + size): images there are uploaded again before use; one the GPU wrote only when host
+// the CPU wrote [addr, addr + size): images there are uploaded again before use; of one the GPU wrote, the levels the
+// GPU did not write (every level when host)
 void vk_img_mark_written(Vk *v, uint64_t addr, uint64_t size, int host);
 // The images over [addr, addr + size), through the address index (appended to out)
 void vk_img_in_range(Vk *v, uint64_t addr, uint64_t size, std::vector<Img *> &out);
@@ -526,10 +529,11 @@ int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, 
 void vk_img_destroy_all(Vk *v);
 void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size);   // destroy cached images overlapping a removed pool
 uint64_t vk_img_evict(Vk *v, uint64_t target_bytes, int aggressive);   // evict idle mirrored images to reclaim VRAM
-// The GPU draws or copies into im in the batch being recorded: vk_img_write_back copies it into its storage before
-// the CPU reads there (after that batch)
-inline void vk_img_gpu_wrote(Vk *v, Img *im) {
+// The GPU draws or copies into level of im (-1: any level) in the batch being recorded: vk_img_write_back copies it
+// into its storage before the CPU reads there (after that batch)
+inline void vk_img_gpu_wrote(Vk *v, Img *im, int level = -1) {
     im->gpu_written = 1, im->wb_stale = 1;
+    im->gpu_levels |= level < 0 || level > 31 ? ~0u : 1u << level;
     if (v->batch) im->wb_fence = v->batch->fence;
 }
 void vk_img_write_back_mark(Vk *v);                            // the images vk_img_write_back may copy, into wb_bits

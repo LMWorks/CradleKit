@@ -208,12 +208,43 @@ void vk_img_in_range(Vk *v, uint64_t addr, uint64_t size, std::vector<Img *> &ou
     each_in_range(v, addr, size, [&](Img *im) { out.push_back(im); });
 }
 
+// The levels of im (bits) whose bytes in some layer meet [addr, addr + size)
+static uint32_t levels_in(const Img *im, uint64_t addr, uint64_t size) {
+    const uint32_t levels = im->d.levels ? im->d.levels : 1;
+    const uint32_t nlayer = im->d.target == 2 ? 1 : im->layers;
+    uint32_t bits = 0;
+    for (uint32_t l = 0; l < levels && l < 32; l++) {
+        LevelLayout L;
+        if (!level_layout(&im->d, l, &L)) return bits | ~0u << l;   // (unknown: the rest)
+        for (uint32_t layer = 0; layer < nlayer; layer++) {
+            const uint64_t a = im->d.addr + (uint64_t)layer * im->d.layer_size + L.offset;
+            if (a < addr + size && addr < a + L.size) {
+                bits |= 1u << l;
+                break;
+            }
+        }
+    }
+    return bits;
+}
+
 // The images over [addr, addr + size): uploaded again. Through the address index, not every image: the upload asks
 // this for each run of written pages of every pool before every submit (a scan of all images was 4% of the render
 // thread with a few thousand of them)
 void vk_img_mark_written(Vk *v, uint64_t addr, uint64_t size, int host) {
     each_in_range(v, addr, size, [&](Img *im) {
-        if (!im->dirty && (host || !im->gpu_written)) im->dirty = 1;
+        if (host || !im->gpu_written) {   // (every level)
+            if (im->dirty == 1) im->dirty_levels = 0;
+            else if (!im->dirty) im->dirty = 1, im->dirty_levels = 0;
+            return;
+        }
+        // A GPU-written image: the pages the tracking reports may be the GPU's own bytes copied back (a write-back),
+        // so its GPU levels stay. Its other levels are the storage's: Unreal's mip streaming copies a texture's old
+        // mips into the new one on the GPU and writes the new top level with the CPU, which stayed unseen (Orbitals'
+        // faces and signs drew garbled blocks)
+        const uint32_t cpu = levels_in(im, addr, size) & ~im->gpu_levels;
+        if (!cpu || im->dirty == 2 || (im->dirty == 1 && !im->dirty_levels)) return;
+        if (!im->dirty) im->dirty = 1, im->dirty_levels = 0;
+        im->dirty_levels |= cpu;
     });
 }
 
@@ -420,7 +451,9 @@ void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im) {
     uint32_t levels = im->d.levels ? im->d.levels : 1;
     int is3d = im->d.target == 2;
     uint64_t bytes = 0;
+    const uint32_t only = im->dirty == 1 ? im->dirty_levels : 0;   // (0: every level)
     for (uint32_t l = 0; l < levels; l++) {
+        if (only && (l > 31 || !(only >> l & 1))) continue;
         LevelLayout L;
         if (!level_layout(&im->d, l, &L)) break;
         uint32_t nlayer = is3d ? 1 : im->layers, nz = is3d ? L.d : 1;
@@ -444,7 +477,7 @@ void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im) {
     }
     v->batch->texture_uploads++;
     v->batch->texture_upload_bytes += bytes;
-    im->dirty = 0;
+    im->dirty = 0, im->dirty_levels = 0;
     vk_barrier_all(cb);
 }
 
@@ -627,7 +660,7 @@ void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size) {
         Img *im = kv.second;
         if (!im->wb_stale || im->aspects != VK_IMAGE_ASPECT_COLOR_BIT) continue;
         if (!(addr < im->d.addr + im->d.size && im->d.addr < addr + size)) continue;
-        if (im->dirty) {   // (the CPU wrote the storage after the GPU drew: its bytes are the newest)
+        if (im->dirty && !im->dirty_levels) {   // (the CPU wrote the storage after the GPU drew: its bytes are the newest)
             im->wb_stale = 0;
             continue;
         }
@@ -644,6 +677,7 @@ void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size) {
         FormatInfo f = format_info(im->d.format);
         int is3d = im->d.target == 2, ok = 1;
         for (uint32_t l = 0; l < (im->d.levels ? im->d.levels : 1) && ok; l++) {
+            if (l < 32 && !(im->gpu_levels >> l & 1)) continue;   // (a level the GPU never wrote is the storage's)
             LevelLayout L;
             if (!level_layout(&im->d, l, &L)) break;
             uint32_t nz = is3d ? L.d : im->layers;

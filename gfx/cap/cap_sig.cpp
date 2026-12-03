@@ -152,6 +152,17 @@ uint64_t cap_shader_control_size(uint64_t p) {
     return n;
 }
 
+uint64_t cap_shader_code_size(const uint8_t *ctl, uint64_t n) {
+    uint32_t h[2], end = 0;
+    if (n < 8) return 0;
+    memcpy(h, ctl, 8);
+    if (h[0] != 0x98761234u) return 0;
+    uint64_t at = h[1] == 0xC9u ? 0x44 : 0x704;
+    if (at + 4 > n) return 0;
+    memcpy(&end, ctl + at, 4);
+    return end <= (1u << 20) ? end : 0;
+}
+
 const char *cap_kind_name(uint8_t k) {
     static const char *const n[] = {"void", "val", "bool", "f32", "f64", "obj", "objarr", "in", "out", "str", "ptr",
                                     "gpuaddr", "handle", "callback", "defer"};

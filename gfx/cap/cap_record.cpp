@@ -185,7 +185,10 @@ void read_bufs(const CapSig *s, const CgCapRegs *r, int out, Bufs *b) {
         at += sizes[i];
     }
     // The control sections the stages of a shader list point to (NVNshaderData.control, at 8): read by the call, in
-    // CPU memory no pool holds (CAP_IN_PTRDATA).
+    // CPU memory no pool holds (CAP_IN_PTRDATA). And each stage's code (NVNshaderData.data, at 0, up to the code
+    // area's end its control section gives): it is in a pool, but a capture that starts later finds that memory as it
+    // is then, which need not be the code any more (a renderer's write-back of an image it kept from a texture the game
+    // let go, over memory the game gave to shader code since): the replay's renderer takes the code as the call had it.
     for (int k = 0, nin = b->n; !out && k < nin; k++) {
         int i = b->in[k].arg;
         if (i >= s->p->nargs || s->args[i].kind != CG_CAP_A_IN || s->args[i].type != CG_CAP_E_SHADERDATA) continue;
@@ -200,7 +203,14 @@ void read_bufs(const CapSig *s, const CgCapRegs *r, int out, Bufs *b) {
             b->data.resize(at + n);
             if (!cap_m_read(&b->data[at], ctl, n)) continue;
             b->in[b->n++] = CapInput{(uint8_t)(i | CAP_IN_PTRDATA), (uint32_t)n, ctl, nullptr};
+            uint64_t code, cn = cap_shader_code_size(&b->data[at], n);
             at += n;
+            memcpy(&code, &b->data[off + e], 8);
+            if (!code || !cn || b->n >= CAP_MAX_ARGS) continue;
+            b->data.resize(at + cn);
+            if (!cap_m_read(&b->data[at], code, cn)) continue;
+            b->in[b->n++] = CapInput{(uint8_t)(i | CAP_IN_PTRDATA), (uint32_t)cn, code, nullptr};
+            at += cn;
         }
     }
     at = 0;

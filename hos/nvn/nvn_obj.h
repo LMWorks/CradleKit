@@ -91,6 +91,7 @@ typedef struct {
     NVNshaderData sd[6];
     uint64_t serial;                    // back-end resolved-result key
     uint8_t *owned_control;             // host-tagged portable controls, retained until replay releases this program
+    uint8_t *owned_code;                // a capture replay (nvn_prog_own_code): the stages' code areas, copied
 } prog_t;                                                                                FITS(prog_t, NVNprogram);
 _Static_assert(sizeof(prog_t) <= 0xa0, "NVN2 program allocation stride");
 

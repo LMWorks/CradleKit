@@ -465,7 +465,14 @@ static void prog_release(prog_t *o) {
     o->serial = 0;
     free(o->owned_control);
     o->owned_control = NULL;
+    free(o->owned_code);
+    o->owned_code = NULL;
 }
+// A capture replay (cap_hos.c): each program keeps a copy of its stages' code areas, taken at SetShaders, whose code
+// the capture recorded with the call. The pool memory the code lies in is the capture's start's, where code of a
+// program made long before need not be any more (gfx/cap cap_record.cpp read_bufs); the game itself leaves its code
+// in the pool, so a running game reads it there.
+int nvn_prog_own_code;
 // void nvnProgramFinalize(NVNprogram *p)
 NVN_API(nvnProgramFinalize) {
     prog_t *o = arg_p(c, 0);
@@ -512,12 +519,32 @@ static int prog_set_shaders(prog_t *o, int n, const NVNshaderData *sd) {
                        l.end, l.control_end);
         }
     }
+    uint8_t *code_copy = NULL;
+    if (nvn_prog_own_code) {   // (the end of each stage's code area, as the back end reads it: gfx_core.c bind_program)
+        uint64_t ends[6] = {0}, total = 0;
+        for (int i = 0; i < n; i++) {
+            const uint8_t *ctl = next[i].control;
+            uint32_t end = 0;
+            if (ctl && next[i].data) memcpy(&end, ctl + (gfx_shader_is_nvn2(ctl) ? 0x44 : 0x704), 4);
+            if (end && end <= (1u << 20) && mem_guest_ok(next[i].data, end)) ends[i] = end, total += (end + 15) & ~15u;
+        }
+        if (total && (code_copy = malloc(total))) {
+            uint64_t at = 0;
+            for (int i = 0; i < n; i++) {
+                if (!ends[i]) continue;
+                memcpy(code_copy + at, (const void *)(uintptr_t)next[i].data, ends[i]);
+                next[i].data = (uint64_t)(uintptr_t)(code_copy + at);
+                at += (ends[i] + 15) & ~15u;
+            }
+        }
+    }
     // Prepare first: sd may alias the old stage list or its owned controls.
     // The back end drains replay before the old snapshot is freed.
     prog_release(o);
     o->nstage = (uint32_t)n;
     memcpy(o->sd, next, sizeof next);
     o->owned_control = owned;
+    o->owned_code = code_copy;
     o->serial = nvn_new_serial();
     NVN_LOG("ProgramSetShaders %p n=%d data0=%#llx", (void *)o, n, n ? (unsigned long long)next[0].data : 0ull);
     return 1;

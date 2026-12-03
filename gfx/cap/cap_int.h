@@ -207,6 +207,9 @@ uint64_t cap_track_pool_gen(const CapTrack *t);
 // The bytes of a shader stage's control section at p (an NVN 2 control: its size at +0x30; NVN 1: 0x880, or its own
 // length at +0x20 when shorter), at most 64 KiB; 0 when p is not readable.
 uint64_t cap_shader_control_size(uint64_t p);
+// The bytes of a stage's code area (its code, and NVN 2's c1 after it) from its control section's n bytes: the end
+// at +0x44 (NVN 2) or +0x704 (NVN 1); 0 when the section does not say (at most 1 MiB)
+uint64_t cap_shader_code_size(const uint8_t *ctl, uint64_t n);
 int cap_obj_state_type(uint32_t type);   // 1 for builders and state objects (cap_sig.cpp)
 
 // ---- guest memory helpers (cap_mem.cpp)

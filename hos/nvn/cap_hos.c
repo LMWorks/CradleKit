@@ -587,6 +587,9 @@ int hos_cap_replay(int argc, char **argv) {
     // Programs built when first drawn (gfx_core.c CORE_SYNC): a draw whose pipeline is still being built would be
     // skipped, and which draws are depends on build timing (a replay's first frames came out black)
     if (!cfg_get("CORE_SYNC")) cfg_set("CORE_SYNC", "1");
+    // Each program keeps its code as SetShaders had it (nvn_api_obj.c), which the capture recorded with the call
+    extern int nvn_prog_own_code;
+    nvn_prog_own_code = 1;
     r_argc = argc, r_argv = argv;
 #ifdef __APPLE__
     // AppKit runs the window's events on the process's main thread only (boot.c rt_boot): with a window, the replay

@@ -1237,6 +1237,12 @@ static int core_pool_init(pool_t *p) {
     CgCore *c = core_get();
     uint32_t flags = 0;
     if (!nvn_gpu_only((uint64_t)(uintptr_t)p->mem)) flags |= CG_POOL_CPU_VISIBLE;
+    // CPU_NO_ACCESS: the game does not write the pool once it is made (nvnMemoryPoolMap gives it no pointer), so the
+    // core uploads its bytes once instead of asking for its written pages every batch. CORE_NOACCESS_UNWATCHED=0: asked
+    // as before (the A/B)
+    if ((flags & CG_POOL_CPU_VISIBLE) && (p->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) &&
+        !setting_off("CORE_NOACCESS_UNWATCHED"))
+        flags |= CG_POOL_NO_CPU_WRITE;
     // COMPRESSIBLE is a memory-compression hint, not a promise that the pool holds images only: a game may keep buffers
     // and plain CPU-written texels in a compressible CPU-visible pool (SD GUNDAM G GENERATION CROSS RAYS does, per
     // nxnative). Only a CPU_NO_ACCESS compressible pool is treated as image/render-target storage.

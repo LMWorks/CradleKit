@@ -46,8 +46,10 @@ const uint64_t MEM_BYTES = 4 << 20, IMG_OFF = 1 << 20;
 uint8_t *mem;
 int dirty = 1;   // the test wrote guest memory since the core last asked
 
+uint64_t watch_addr, watch_asks;   // (the queries of the pool at watch_addr: no_cpu_write_test)
 uint64_t written(void *user, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) {
     (void)user;
+    if (watch_addr && addr == watch_addr) watch_asks++;
     if (!dirty) return 0;
     uint64_t n = 0;
     for (uint64_t a = addr & ~4095ull; a < addr + size && n < max; a += 4096) pages[n++] = a;
@@ -1868,6 +1870,41 @@ void handles_test() {
     int all_green = 1;
     for (int i = 0; i < 64 * 64; i++) all_green &= on[4 * i] == 0 && on[4 * i + 1] == 255 && on[4 * i + 2] == 0 && on[4 * i + 3] == 255;
     T_CHECK(all_green);
+}
+
+// CG_POOL_NO_CPU_WRITE (NVN CPU_NO_ACCESS): the pool's bytes go up with the first batch (a copy out of it reads them),
+// and later batches no longer ask for its written pages
+void no_cpu_write_test() {
+    memset(mem, 0, MEM_BYTES);
+    const uint64_t HALF = MEM_BYTES / 2;
+    for (int i = 0; i < 64; i++) mem[HALF + i] = (uint8_t)(0xa0 + i);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN;
+    CgCoreHost hst = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (!c) return;
+    T_CHECK(cg_core_pool_add_flags(c, A(0), HALF, CG_POOL_CPU_VISIBLE));
+    T_CHECK(cg_core_pool_add_flags(c, A(HALF), HALF, CG_POOL_CPU_VISIBLE | CG_POOL_NO_CPU_WRITE));
+    watch_addr = A(HALF), watch_asks = 0;
+    uint64_t asks_first = 0;
+    for (int b = 0; b < 3; b++) {
+        r.start();
+        CgRecCopyBuf *k = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+        k->src = A(HALF), k->dst = A(0x1000 + 0x100 * (uint64_t)b), k->size = 64;
+        submit(c);
+        if (!b) asks_first = watch_asks;
+    }
+    int same = 1;
+    for (int b = 0; b < 3; b++) same &= !memcmp(mem + 0x1000 + 0x100 * b, mem + HALF, 64);
+    printf("t_core_vk: no_cpu_write: copies %s, its pages asked %llu times in the first batch, %llu after\n",
+           same ? "have its bytes" : "WRONG", (unsigned long long)asks_first, (unsigned long long)(watch_asks - asks_first));
+    T_CHECK(same);
+    T_EQ_U64(watch_asks - asks_first, 0);
+    watch_addr = 0;
+    cg_core_destroy(c);
 }
 
 // The pools' copies (vk_pool.cpp): texture id 21 points at another texture before each of seven batches sent without
@@ -4071,6 +4108,7 @@ int main(void) {
     nvn2_dispatch_counts_test();
     dispatch_barrier_test();
     pool_ring_test();
+    no_cpu_write_test();
     bindless_cbuf_test();
     graphics_c0_test();
     integer_targets_test(0);

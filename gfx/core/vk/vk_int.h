@@ -94,6 +94,7 @@ struct PoolBuf {
     uint64_t addr = 0, size = 0;
     int cpu_visible = 0;
     int texture_only = 0;
+    int no_cpu_write = 0;   // CG_POOL_NO_CPU_WRITE: its pages are not asked for after the first upload
     VkBuffer buf = VK_NULL_HANDLE;
     Alloc a;             // a copy: from vk_alloc; imported or placed: a dedicated allocation of its own (a.block -1,
                          // not counted by the sub-allocator: never through vk_free)

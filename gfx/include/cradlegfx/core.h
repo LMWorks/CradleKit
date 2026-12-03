@@ -367,10 +367,15 @@ void cg_core_destroy(CgCore *c);   // waits for the GPU; everything the core mad
 //   CG_POOL_VIRTUAL      - a virtual pool (NVN VIRTUAL): no memory of its own; its pages are other pools' pages, mapped
 //                          into it with cg_core_pool_map (gfx/core/README.md, "Virtual pools"). An address in a page
 //                          not mapped is in no pool (as an address outside every pool)
+//   CG_POOL_NO_CPU_WRITE - with CPU_VISIBLE: the guest does not write the pool after adding it (NVN CPU_NO_ACCESS):
+//                          its bytes go up once, then the back end no longer asks which pages were written
+//                          (MIRROR: a write-watch query of the whole pool every batch, the most of a batch's CPU time on
+//                          Windows); bytes the host itself writes there still reach the GPU through cg_core_written
 enum {
     CG_POOL_CPU_VISIBLE = 1u << 0,
     CG_POOL_TEXTURE_ONLY = 1u << 1,
     CG_POOL_VIRTUAL = 1u << 2,
+    CG_POOL_NO_CPU_WRITE = 1u << 3,
 };
 // Memory pools: [addr, addr + size) is GPU memory; cpu_visible: guest memory at the same address the CPU writes
 // (MIRROR: its pages are uploaded when written; IMPORT: the GPU works in those pages, which must stay mapped while the

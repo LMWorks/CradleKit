@@ -531,6 +531,7 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
                        spare_take(v, addr, size, p, &sp);
     if (spared) p = sp;   // (its buffer over the same pages: placed or imported as before)
     if (prepared) p = *prepared, p.texture_only = (flags & CG_POOL_TEXTURE_ONLY) != 0, delete prepared;
+    p.no_cpu_write = p.cpu_visible && (flags & CG_POOL_NO_CPU_WRITE) != 0;
     const int backed = spared || prepared || (p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT &&
                                               (back_placed(v, p) || back_imported(v, p)));
     if (backed) p.need_full = 0;
@@ -1101,6 +1102,8 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
     vk_mem_spares_age(v);
     for (PoolBuf &p : v->pools) {
         if (!p.cpu_visible) continue;
+        // a pool the guest does not write: its first upload only (an unbacked one: its images upload their own texels)
+        if (p.no_cpu_write && (!p.buf || !p.need_full)) continue;
         uint64_t npages = (p.size + 4095) / 4096;
         if (v->pages.size() < npages) v->pages.resize(npages);
         uint64_t got = v->host.written ? v->host.written(v->host.user, p.addr, p.size, v->pages.data(), npages) : UINT64_MAX;

@@ -1109,7 +1109,40 @@ static void carry_write(CgRecWriter *cw) {
     cg_rec_end(cw);
 }
 
+// The images the GPU drew or copied into, for a capture (gfx/cap README "What only the GPU holds"): render targets a
+// later frame reads (history, exposure, a glyph cache drawn once), textures the game streamed in through GPU copies.
+// Key: "CGIM", version 1, the levels' bits, the CgImage; the bytes: cg_core_gpu_images' texels. Not written back into
+// guest memory: an image the core keeps of a texture the game has let go may lie over memory reused since (Orbitals'
+// shader code), and an image in a pool the CPU cannot see is never taken from its storage anyway.
+#define CAP_IMG_MAGIC "CGIM"
+typedef struct { char magic[4]; uint32_t version, levels, pad; CgImage img; } CapImgKey;
+static void cap_img(void *u, const CgImage *img, uint32_t levels, const uint8_t *texels, uint64_t n) {
+    GfxCapSink *sink = u;
+    CapImgKey k;
+    memset(&k, 0, sizeof k);
+    memcpy(k.magic, CAP_IMG_MAGIC, 4);
+    k.version = 1, k.levels = levels, k.img = *img;
+    sink->res(sink->u, &k, (uint32_t)sizeof k, texels, n);
+    sink->res_count++, sink->res_bytes += n;
+}
+
+// The pools the CPU cannot see: their bytes live on the device only (what GPU copies and compute stores put there:
+// Unreal's scene data, the instances of every static mesh). The pool is named by its storage address here, not by its
+// NVN object (core_cap_pool_write takes the same)
+static void cap_pool(void *u, uint64_t pool, uint64_t offset, const uint8_t *bytes, uint64_t n) {
+    GfxCapSink *sink = u;
+    sink->pool(sink->u, pool, offset, bytes, n);
+    sink->pool_bytes += n;
+}
+
 static void core_cap_snapshot(GfxCapSink *sink) {
+    CgCore *c = core_get();
+    uint64_t skipped = 0;
+    submit_lock();
+    cg_core_gpu_pools(c, cap_pool, sink);
+    cg_core_gpu_images(c, cap_img, sink, &skipped);
+    plat_mutex_unlock(&submit_mu);
+    sink->res_skipped += skipped;
     static uint8_t buf[64 << 10] __attribute__((aligned(8)));
     CgRecWriter cw = {buf, sizeof buf, 0, 0};
     carry_write(&cw);
@@ -1118,7 +1151,25 @@ static void core_cap_snapshot(GfxCapSink *sink) {
     sink->res_count++, sink->res_bytes += cw.used;
 }
 
+static int core_cap_pool_write(uint64_t pool, uint64_t off, const void *p, uint64_t n) {
+    CgCore *c = core_get();
+    submit_lock();
+    int ok = cg_core_pool_restore(c, pool, off, p, n);
+    plat_mutex_unlock(&submit_mu);
+    return ok;
+}
+
 static int core_cap_resource_write(const void *key, uint32_t key_len, const void *p, uint64_t n) {
+    if (key_len == sizeof(CapImgKey) && !memcmp(key, CAP_IMG_MAGIC, 4)) {
+        CapImgKey k;
+        memcpy(&k, key, sizeof k);
+        if (k.version != 1) return 0;
+        CgCore *c = core_get();
+        submit_lock();
+        int ok = cg_core_restore_image(c, &k.img, k.levels, p, n);
+        plat_mutex_unlock(&submit_mu);
+        return ok;
+    }
     const char *why = NULL;
     if (!cg_rec_saved_key_check(key, key_len, &why)) {
         if (key_len > 4 && !memcmp(key, "CGRS", 4)) rt_log("replay: the graphics state the capture started with is not set: %s", why);
@@ -1520,6 +1571,7 @@ const GfxBackend gfx_core_backend = {
     .device_text = core_device_text,
     .dump_request = core_nothing,
     .cap_snapshot = core_cap_snapshot,
+    .cap_pool_write = core_cap_pool_write,
     .cap_resource_write = core_cap_resource_write,
 };
 

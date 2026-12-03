@@ -140,6 +140,76 @@ void clear_readback() {
     cg_core_destroy(c);
 }
 
+// What only the GPU holds, for a capture: a target drawn in a pool the CPU does not see comes out of
+// cg_core_gpu_images with its texels, and cg_core_restore_image puts them into another core's image (a replay's), which
+// then reads back the same and is not taken from the (zero) storage
+std::vector<uint8_t> snap_px;
+uint32_t snap_levels;
+void snap_fn(void *u, const CgImage *img, uint32_t levels, const uint8_t *texels, uint64_t n) {
+    (void)u;
+    if (img->addr != A(IMG_OFF)) return;
+    snap_levels = levels;
+    snap_px.assign(texels, texels + n);
+}
+void gpu_image_snapshot_test() {
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN;
+    CgCoreHost h = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &h, &why);
+    T_CHECK(c && cg_core_pool_add(c, A(0), MEM_BYTES, 0));
+    if (!c) return;
+    r.start();
+    targets();
+    CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    k->slot = 0, k->mask = 0xf, k->c.f[0] = 1.0f, k->c.f[1] = 0.0f, k->c.f[2] = 1.0f, k->c.f[3] = 1.0f;
+    submit(c);
+    uint64_t skipped = 0;
+    T_CHECK(cg_core_gpu_images(c, snap_fn, nullptr, &skipped) >= 1);
+    T_EQ_U64(snap_levels, 1);
+    T_EQ_U64(snap_px.size(), 64 * 64 * 4);
+    const uint8_t want[4] = {255, 0, 255, 255};
+    T_CHECK(snap_px.size() == 64 * 64 * 4 && !memcmp(snap_px.data(), want, 4) && !memcmp(snap_px.data() + 64 * 64 * 4 - 4, want, 4));
+    cg_core_destroy(c);
+    c = cg_core_create(&cfg, &h, &why);
+    T_CHECK(c && cg_core_pool_add(c, A(0), MEM_BYTES, 0));
+    if (!c) return;
+    CgImage i = image();
+    T_CHECK(!cg_core_restore_image(c, &i, 1, snap_px.data(), snap_px.size() - 4));   // (not the size it had)
+    T_CHECK(cg_core_restore_image(c, &i, 1, snap_px.data(), snap_px.size()));
+    static uint8_t px[64 * 64 * 4];
+    CgView v = whole();
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    T_CHECK(cg_core_read_image(c, &i, &v, &rg, px, 256, sizeof px));
+    T_CHECK(!memcmp(px, snap_px.data(), sizeof px));
+    // the pool's own bytes: an update the GPU made there comes out of cg_core_gpu_pools, and goes back into another core
+    r.start();
+    update(0x1000, 256, 0x5a);
+    submit(c);
+    struct P { std::vector<uint8_t> b; } got;
+    auto pool_fn = [](void *u, uint64_t pool, uint64_t off, const uint8_t *bytes, uint64_t n) {
+        P *g = (P *)u;
+        if (pool != A(0)) return;
+        if (g->b.size() < off + n) g->b.resize(off + n);
+        memcpy(g->b.data() + off, bytes, n);
+    };
+    T_EQ_U64(cg_core_gpu_pools(c, pool_fn, &got), MEM_BYTES);
+    T_CHECK(got.b.size() == MEM_BYTES && got.b[0x1000] == 0x5a && got.b[0x10ff] == 0x5a && mem[0x1000] == 0);
+    cg_core_destroy(c);
+    c = cg_core_create(&cfg, &h, &why);
+    T_CHECK(c && cg_core_pool_add(c, A(0), MEM_BYTES, 0));
+    if (!c) return;
+    T_CHECK(cg_core_pool_restore(c, A(0), 0, got.b.data(), got.b.size()));
+    T_CHECK(!cg_core_pool_restore(c, A(0), 16, got.b.data(), got.b.size()));   // (past its end)
+    P again;
+    cg_core_gpu_pools(c, pool_fn, &again);
+    T_CHECK(again.b == got.b);
+    cg_core_destroy(c);
+    printf("t_core_vk: gpu image snapshot: a target in a GPU-only pool read out and put back (%llu left out)\n",
+           (unsigned long long)skipped);
+}
+
 // The same with a D24S8 depth target (Unity's): a device without 24-bit depth attachments (Apple's GPUs) takes D32S8 in its
 // place: the depth image is made (none, before: the pass ran without it and pipelines named a format the device lacks)
 int no_image_lines;
@@ -182,6 +252,39 @@ void clear_d24s8() {
     T_EQ_U64(px[0], 0);
     T_EQ_U64(px[1], 255);
     T_EQ_U64(px[4 * (64 * 64 - 1) + 3], 255);
+    // its depth and stencil for a capture (cg_core_gpu_images): 0.5 and 7 everywhere, and the same after a restore into
+    // another core
+    struct DS { uint64_t addr; std::vector<uint8_t> b; } ds = {d.addr, {}};
+    auto ds_fn = [](void *u, const CgImage *img, uint32_t levels, const uint8_t *texels, uint64_t n) {
+        DS *k = (DS *)u;
+        if (img->addr == k->addr && levels == 1) k->b.assign(texels, texels + n);
+    };
+    cg_core_gpu_images(c, ds_fn, &ds, nullptr);
+    T_EQ_U64(ds.b.size(), 64 * 64 * 5);   // (4 bytes of depth, 1 of stencil)
+    auto ds_check = [](const std::vector<uint8_t> &b) {
+        if (b.size() != 64 * 64 * 5) return 0;
+        for (int i = 0; i < 64 * 64; i++) {
+            uint32_t w;
+            memcpy(&w, &b[(size_t)i * 4], 4);
+            float f;
+            memcpy(&f, &w, 4);
+            // D32 (a device without D24: 0.5f) or D24 in the low bits
+            if (!(f == 0.5f || ((w & 0xffffff) >= 0x7ffff0 && (w & 0xffffff) <= 0x800010))) return 0;
+            if (b[64 * 64 * 4 + (size_t)i] != 7) return 0;
+        }
+        return 1;
+    };
+    T_CHECK(ds_check(ds.b));
+    cg_core_destroy(c);
+    c = cg_core_create(&cfg, &h, &why);
+    T_CHECK(c != nullptr);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    std::vector<uint8_t> saved = ds.b;
+    T_CHECK(cg_core_restore_image(c, &d, 1, saved.data(), saved.size()));
+    ds.b.clear();
+    cg_core_gpu_images(c, ds_fn, &ds, nullptr);
+    T_CHECK(ds.b == saved);
     cg_core_destroy(c);
 }
 
@@ -3381,6 +3484,7 @@ int main(void) {
     printf("t_core_vk: on %s\n", cg_core_device_name(probe));
     cg_core_destroy(probe);
     clear_readback();
+    gpu_image_snapshot_test();
     clear_d24s8();
     geometry_tests(0);
     geometry_tests(1);

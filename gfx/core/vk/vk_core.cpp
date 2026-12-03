@@ -47,6 +47,16 @@ static void be_memory_changing(void *self, uint64_t addr, uint64_t size) {
     vk_mem_spares_drop(V(self), addr, size, "the guest's memory under it changes");
 }
 static void be_write_back(void *self, uint64_t addr, uint64_t size) { vk_img_write_back(V(self), addr, size); }
+static uint64_t be_gpu_images(void *self, CgCoreImageFn fn, void *u, uint64_t *skipped) {
+    return vk_img_gpu_images(V(self), fn, u, skipped);
+}
+static int be_restore_image(void *self, const CgImage *img, uint32_t levels, const uint8_t *texels, uint64_t n) {
+    return vk_img_restore(V(self), img, levels, texels, n);
+}
+static uint64_t be_gpu_pools(void *self, CgCorePoolFn fn, void *u) { return vk_mem_gpu_pools(V(self), fn, u); }
+static int be_pool_restore(void *self, uint64_t pool, uint64_t offset, const uint8_t *bytes, uint64_t n) {
+    return vk_mem_pool_restore(V(self), pool, offset, bytes, n);
+}
 static int be_may_write_back(void *self, uint64_t addr, uint64_t size) { return vk_may_write_back(V(self), addr, size); }
 static int be_cpu_visible(void *self, uint64_t addr, uint64_t size) {
     const PoolBuf *p = vk_mem_find(V(self), addr, size);
@@ -143,6 +153,8 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->memory_changing = be_memory_changing;
     b->pool_prepare = be_pool_prepare;
     b->write_back = be_write_back;
+    b->gpu_images = be_gpu_images, b->restore_image = be_restore_image;
+    b->gpu_pools = be_gpu_pools, b->pool_restore = be_pool_restore;
     b->may_write_back = be_may_write_back;
     b->cpu_visible = be_cpu_visible;
     b->destroy = be_destroy, b->device_name = be_name, b->program_build = vk_program_build;

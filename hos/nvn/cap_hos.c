@@ -275,9 +275,13 @@ static void cap_res(void *u, const void *key, uint32_t key_len, const void *p, u
 
 static void flush_gpu(void *self) {
     (void)self;
-    for (int i = 0; i < nregions; i++)
-        if (regions[i].watched) gfx_backend()->guest_read(regions[i].lo, regions[i].hi - regions[i].lo);
     const char *g = cfg_get("CAPTURE_GPU");
+    // A back end with cap_snapshot hands over what only the GPU holds itself (images and pools, not written into guest
+    // memory): a read of every watched page would write back images it kept of textures the game let go, over memory
+    // the game reused since (Orbitals' shader code)
+    if ((g && !strcmp(g, "0")) || !gfx_backend()->cap_snapshot)
+        for (int i = 0; i < nregions; i++)
+            if (regions[i].watched) gfx_backend()->guest_read(regions[i].lo, regions[i].hi - regions[i].lo);
     if ((g && !strcmp(g, "0")) || !gfx_backend()->cap_snapshot) {
         rt_log("capture: GPU-only state not taken (CAPTURE_GPU=0 or a back end without it)");
         return;
@@ -510,7 +514,7 @@ static void pool_write(void *self, uint64_t pool, uint64_t offset, const void *d
     static volatile int32_t n_bad;
     if (!(gpu_restore_mode() & 1)) return;
     if (gfx_backend()->cap_pool_write && !gfx_backend()->cap_pool_write(pool, offset, data, n) && plat_inc32(&n_bad) <= 8)
-        rt_log("replay: GPU-only pool bytes at pool object %#llx + %#llx not restored (no such physical pool)",
+        rt_log("replay: GPU-only pool bytes at pool %#llx + %#llx not restored (no such pool the CPU cannot see)",
                (unsigned long long)pool, (unsigned long long)offset);
 }
 

@@ -459,6 +459,26 @@ int cg_core_may_write_back(CgCore *c, uint64_t addr, uint64_t size);
 int cg_core_read_image(CgCore *c, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
                        uint64_t row_bytes, uint64_t img_bytes);
 
+// A capture's start (gfx/cap README "What only the GPU holds"): every image the GPU drew or copied into, with the
+// texels of the levels the GPU wrote (bits of levels), read back: fn once per image, levels in order, each level's
+// layers (3D: slices) one after the other as tightly packed block rows. Waits for the GPU. Returns how many fn got;
+// skipped: those left out (depth or stencil, multisample, 1D, ASTC kept transcoded, not read back). The bytes are
+// valid during the call only.
+typedef void (*CgCoreImageFn)(void *u, const CgImage *img, uint32_t levels, const uint8_t *texels, uint64_t n);
+uint64_t cg_core_gpu_images(CgCore *c, CgCoreImageFn fn, void *u, uint64_t *skipped);
+// Its replay: makes the image when it does not exist and puts those texels into those levels; the image then counts
+// as drawn by the GPU there (its storage does not replace them), its other levels come from its storage as usual.
+// 1 when done (0: no device, an image the device cannot make, or n is not the size cg_core_gpu_images gave).
+int cg_core_restore_image(CgCore *c, const CgImage *img, uint32_t levels, const uint8_t *texels, uint64_t n);
+// The same for the pools the CPU cannot see (cg_core_pool_add without CPU visibility): their bytes live in a copy on
+// the device only, which GPU work fills (copies, compute stores) and no CPU write reaches. fn once per piece of at most
+// 16 MiB of each such pool's copy: its storage address, the piece's offset in it, the bytes (valid during the call).
+// Returns the bytes given. cg_core_pool_restore puts bytes back at [pool + offset, + n) of such a pool's copy (made
+// when not yet); 1 when done.
+typedef void (*CgCorePoolFn)(void *u, uint64_t pool, uint64_t offset, const uint8_t *bytes, uint64_t n);
+uint64_t cg_core_gpu_pools(CgCore *c, CgCorePoolFn fn, void *u);
+int cg_core_pool_restore(CgCore *c, uint64_t pool, uint64_t offset, const uint8_t *bytes, uint64_t n);
+
 typedef struct CgCoreFrameStats {
     uint64_t frames, submits, records;
     uint64_t passes, draws, draws_skipped, clears_load, clears_in_pass, dispatches, transfers;

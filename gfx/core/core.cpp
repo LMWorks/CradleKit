@@ -469,6 +469,21 @@ void cg_core_write_back(CgCore *c, uint64_t addr, uint64_t size) {
     if (c->be && c->be->write_back) c->be->write_back(c->be->self, addr, size);
 }
 
+uint64_t cg_core_gpu_images(CgCore *c, CgCoreImageFn fn, void *u, uint64_t *skipped) {
+    if (skipped) *skipped = 0;
+    return c->be && c->be->gpu_images ? c->be->gpu_images(c->be->self, fn, u, skipped) : 0;
+}
+int cg_core_restore_image(CgCore *c, const CgImage *img, uint32_t levels, const uint8_t *texels, uint64_t n) {
+    return c->be && c->be->restore_image ? c->be->restore_image(c->be->self, img, levels, texels, n) : 0;
+}
+
+uint64_t cg_core_gpu_pools(CgCore *c, CgCorePoolFn fn, void *u) {
+    return c->be && c->be->gpu_pools ? c->be->gpu_pools(c->be->self, fn, u) : 0;
+}
+int cg_core_pool_restore(CgCore *c, uint64_t pool, uint64_t offset, const uint8_t *bytes, uint64_t n) {
+    return c->be && c->be->pool_restore ? c->be->pool_restore(c->be->self, pool, offset, bytes, n) : 0;
+}
+
 int cg_core_may_write_back(CgCore *c, uint64_t addr, uint64_t size) {
     if (!c->be || !c->be->write_back) return 0;
     return c->be->may_write_back ? c->be->may_write_back(c->be->self, addr, size) : 1;

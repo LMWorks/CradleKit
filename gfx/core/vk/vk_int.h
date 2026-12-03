@@ -561,6 +561,12 @@ inline void vk_img_gpu_wrote(Vk *v, Img *im, int level = -1) {
 void vk_img_write_back_mark(Vk *v);                            // the images vk_img_write_back may copy, into wb_bits
 int vk_may_write_back(const Vk *v, uint64_t addr, uint64_t size);   // 0: no such image there (any thread, no lock)
 void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size);   // GPU-written colour images into their storage
+// cg_core_gpu_images and cg_core_restore_image
+uint64_t vk_img_gpu_images(Vk *v, CgCoreImageFn fn, void *u, uint64_t *skipped);
+int vk_img_restore(Vk *v, const CgImage *d, uint32_t levels, const uint8_t *texels, uint64_t n);
+// cg_core_gpu_pools and cg_core_pool_restore
+uint64_t vk_mem_gpu_pools(Vk *v, CgCorePoolFn fn, void *u);
+int vk_mem_pool_restore(Vk *v, uint64_t pool, uint64_t offset, const uint8_t *bytes, uint64_t n);
 // A stage's stores into storage images through the descriptor pools (r->pooled: CG_SHADER_RES_IMAGE written): those
 // images marked gpu_written (never evicted, never uploaded again over the GPU's texels by the page tracking).
 // handle(u, res, k): the k-th handle of res (array element k) as the CPU sees it, -1 not known there: then every

@@ -694,6 +694,171 @@ void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size) {
     }
 }
 
+// The levels of an image (bits) whose texels cg_core_gpu_images gives and cg_core_restore_image takes, and their
+// bytes; 0 for an image they leave out
+// Depth and stencil images: each aspect's texels as the device copies them (depth: 2 bytes for D16, 4 for the others;
+// stencil: 1), depth first, level by level
+static uint32_t ds_bytes(const Img *im, VkImageAspectFlagBits a) {
+    if (a == VK_IMAGE_ASPECT_STENCIL_BIT) return 1;
+    return im->fmt == VK_FORMAT_D16_UNORM || im->fmt == VK_FORMAT_D16_UNORM_S8_UINT ? 2 : 4;
+}
+static const VkImageAspectFlagBits DS_ASPECTS[2] = {VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT};
+
+static uint32_t snap_levels(const Img *im, uint32_t want, uint64_t *bytes) {
+    const CgImage &d = im->d;
+    FormatInfo f = format_info(d.format);
+    const int color = im->aspects == VK_IMAGE_ASPECT_COLOR_BIT;
+    *bytes = 0;
+    if (im->astc_bw || d.samples > 1 || (color && !f.bpb) || d.target == 0 || d.target == 3) return 0;
+    uint32_t levels = d.levels ? d.levels : 1, bits = 0;
+    for (uint32_t l = 0; l < levels && l < 32; l++) {
+        if (!(want >> l & 1)) continue;
+        LevelLayout L;
+        if (!level_layout(&d, l, &L)) break;
+        const uint64_t nz = d.target == 2 ? L.d : im->layers;
+        if (color) *bytes += (uint64_t)L.w * f.bpb * L.h * nz;
+        else
+            for (VkImageAspectFlagBits a : DS_ASPECTS)
+                if (im->aspects & a) *bytes += (uint64_t)mip_w(d.width, l) * mip_w(d.height, l) * nz * ds_bytes(im, a);
+        bits |= 1u << l;
+    }
+    return bits;
+}
+
+// The depth and stencil texels of levels (bits) between im and a buffer (to_image: into the image), on a command
+// buffer of their own, the GPU idle before
+static void ds_copy(Vk *v, Img *im, uint32_t levels, VkBuffer b, int to_image) {
+    VkCommandPool pool;
+    VkCommandBuffer cb = vk_once_begin(v, &pool);
+    if (to_image && im->dirty == 2) barrier_img(cb, im, VK_IMAGE_LAYOUT_UNDEFINED);
+    else vk_barrier_all(cb);
+    const int is3d = im->d.target == 2;
+    uint64_t at = 0;
+    for (uint32_t l = 0; l < 32; l++) {
+        if (!(levels >> l & 1)) continue;
+        LevelLayout L;
+        level_layout(&im->d, l, &L);
+        const uint32_t nz = is3d ? L.d : im->layers, w = mip_w(im->d.width, l), h = mip_w(im->d.height, l);
+        for (VkImageAspectFlagBits a : DS_ASPECTS) {
+            if (!(im->aspects & a)) continue;
+            VkBufferImageCopy c = {at, 0, 0, {(VkImageAspectFlags)a, l, 0, is3d ? 1 : nz}, {0, 0, 0}, {w, h, is3d ? nz : 1}};
+            if (to_image) vkCmdCopyBufferToImage(cb, b, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+            else vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, b, 1, &c);
+            at += (uint64_t)w * h * nz * ds_bytes(im, a);
+        }
+    }
+    vk_barrier_all(cb);
+    vk_once_end(v, pool, cb);
+}
+
+static int is_dummy_img(const Vk *v, const Img *im);
+
+uint64_t vk_img_gpu_images(Vk *v, CgCoreImageFn fn, void *u, uint64_t *skipped) {
+    vk_wait_all(v);
+    std::vector<Img *> list;
+    for (auto &kv : v->imgs)
+        if (kv.second->gpu_written && !is_dummy_img(v, kv.second)) list.push_back(kv.second);
+    uint64_t got = 0, skip = 0;
+    std::vector<uint8_t> buf;
+    for (Img *im : list) {
+        uint64_t bytes;
+        const uint32_t bits = snap_levels(im, im->gpu_levels, &bytes);
+        if (!bits || im->dirty == 2) {
+            skip++;
+            continue;
+        }
+        if (im->aspects != VK_IMAGE_ASPECT_COLOR_BIT) {   // depth, stencil: through a host buffer
+            Alloc a;
+            VkBuffer b = vk_buffer(v, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &a);
+            if (!b) {
+                skip++;
+                continue;
+            }
+            ds_copy(v, im, bits, b, 0);
+            fn(u, &im->d, bits, (const uint8_t *)a.map, bytes);
+            vkDestroyBuffer(v->dev, b, nullptr), vk_free(v, &a);
+            got++;
+            continue;
+        }
+        buf.resize(bytes);
+        FormatInfo f = format_info(im->d.format);
+        uint64_t at = 0;
+        int ok = 1;
+        for (uint32_t l = 0; l < 32 && ok; l++) {
+            if (!(bits >> l & 1)) continue;
+            LevelLayout L;
+            level_layout(&im->d, l, &L);
+            const uint32_t nz = im->d.target == 2 ? L.d : im->layers;
+            const uint64_t row = (uint64_t)L.w * f.bpb, slice = row * L.h;
+            CgView vw;
+            memset(&vw, 0, sizeof vw);
+            vw.base_level = (uint16_t)l, vw.target = 0xff;
+            CgRegion r = {0, 0, 0, (int)mip_w(im->d.width, l), (int)mip_w(im->d.height, l), (int)nz};
+            ok = vk_img_read(v, &im->d, &vw, &r, buf.data() + at, row, slice);
+            at += slice * nz;
+        }
+        if (!ok) {
+            skip++;
+            continue;
+        }
+        fn(u, &im->d, bits, buf.data(), bytes);
+        got++;
+    }
+    if (skipped) *skipped = skip;
+    return got;
+}
+
+int vk_img_restore(Vk *v, const CgImage *d, uint32_t levels, const uint8_t *texels, uint64_t n) {
+    Img *im = vk_img_get(v, d, 0);
+    if (!im) return 0;
+    uint64_t bytes;
+    if (snap_levels(im, levels, &bytes) != levels || !levels || bytes != n) return 0;
+    Alloc a;
+    VkBuffer b = vk_buffer(v, n, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &a);
+    if (!b) return 0;
+    memcpy(a.map, texels, n);
+    vk_wait_all(v);
+    if (im->aspects != VK_IMAGE_ASPECT_COLOR_BIT) {
+        ds_copy(v, im, levels, b, 1);
+        vkDestroyBuffer(v->dev, b, nullptr);
+        vk_free(v, &a);
+        im->dirty = 0, im->dirty_levels = 0;   // (depth and stencil are never taken from the storage)
+        im->gpu_written = 1, im->gpu_levels |= levels, im->wb_stale = 0;
+        return 1;
+    }
+    VkCommandPool pool;
+    VkCommandBuffer cb = vk_once_begin(v, &pool);
+    if (im->dirty == 2) barrier_img(cb, im, VK_IMAGE_LAYOUT_UNDEFINED);
+    else vk_barrier_all(cb);
+    FormatInfo f = format_info(d->format);
+    const int is3d = d->target == 2;
+    uint64_t at = 0;
+    for (uint32_t l = 0; l < 32; l++) {
+        if (!(levels >> l & 1)) continue;
+        LevelLayout L;
+        level_layout(d, l, &L);
+        const uint32_t nz = is3d ? L.d : im->layers;
+        VkBufferImageCopy c = {at, L.w * f.bw, L.h * f.bh, {im->aspects, l, 0, is3d ? 1 : nz}, {0, 0, 0},
+                               {mip_w(d->width, l), mip_w(d->height, l), is3d ? L.d : 1}};
+        vkCmdCopyBufferToImage(cb, b, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        at += (uint64_t)L.w * f.bpb * L.h * nz;
+    }
+    vk_barrier_all(cb);
+    vk_once_end(v, pool, cb);
+    vkDestroyBuffer(v->dev, b, nullptr);
+    vk_free(v, &a);
+    // the other levels are the storage's (uploaded before use); the restored ones are the GPU's, and are not written
+    // back over the storage (an image of a texture the game has let go may lie over memory it reused)
+    const uint32_t all = (d->levels ? d->levels : 1) >= 32 ? ~0u : (1u << (d->levels ? d->levels : 1)) - 1;
+    const uint32_t rest = all & ~levels;
+    if (rest) im->dirty = 1, im->dirty_levels = rest;
+    else im->dirty = 0, im->dirty_levels = 0;
+    im->gpu_written = 1, im->gpu_levels |= levels, im->wb_stale = 0;
+    return 1;
+}
+
 void vk_img_storage_writes(Vk *v, const CgShaderReflection *r, int64_t (*handle)(void *u, const CgShaderResource &res, uint32_t k),
                            void *u) {
     if (!r) return;

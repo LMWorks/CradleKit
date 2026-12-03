@@ -453,6 +453,66 @@ PoolBuf *vk_mem_pool_prepare(Vk *v, uint64_t addr, uint64_t size, uint32_t flags
     return nullptr;
 }
 
+// A capture's start and its replay (cradlegfx/core.h cg_core_gpu_pools): the device copies of the pools the CPU cannot
+// see, which only GPU work fills, through a host buffer of 16 MiB
+static const uint64_t GPU_POOL_PIECE = 16ull << 20;
+static VkBuffer host_piece(Vk *v, VkBufferUsageFlags usage, Alloc *a) {
+    VkBuffer b = vk_buffer(v, GPU_POOL_PIECE, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT, a);
+    if (!b) b = vk_buffer(v, GPU_POOL_PIECE, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, a);
+    return b;
+}
+
+uint64_t vk_mem_gpu_pools(Vk *v, CgCorePoolFn fn, void *u) {
+    vk_wait_all(v);
+    Alloc ta;
+    VkBuffer tb = host_piece(v, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &ta);
+    if (!tb) return 0;
+    uint64_t bytes = 0;
+    for (const PoolBuf &p : v->pools) {
+        if (p.cpu_visible || p.kind != POOL_COPY || !p.buf) continue;
+        for (uint64_t off = 0; off < p.size; off += GPU_POOL_PIECE) {
+            const uint64_t part = p.size - off < GPU_POOL_PIECE ? p.size - off : GPU_POOL_PIECE;
+            VkCommandPool pool;
+            VkCommandBuffer cb = vk_once_begin(v, &pool);
+            vk_barrier_all(cb);
+            VkBufferCopy c = {off, 0, part};
+            vkCmdCopyBuffer(cb, p.buf, tb, 1, &c);
+            vk_barrier_all(cb);
+            vk_once_end(v, pool, cb);
+            fn(u, p.addr, off, (const uint8_t *)ta.map, part);
+            bytes += part;
+        }
+    }
+    vkDestroyBuffer(v->dev, tb, nullptr), vk_free(v, &ta);
+    return bytes;
+}
+
+int vk_mem_pool_restore(Vk *v, uint64_t pool, uint64_t offset, const uint8_t *bytes, uint64_t n) {
+    PoolBuf *p = nullptr;
+    for (PoolBuf &q : v->pools)
+        if (q.addr == pool) p = &q;
+    if (!p || p->cpu_visible || p->kind != POOL_COPY || offset > p->size || n > p->size - offset) return 0;
+    if (!p->buf && !materialize_pool(v, *p)) return 0;
+    Alloc ta;
+    VkBuffer tb = host_piece(v, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &ta);
+    if (!tb) return 0;
+    vk_wait_all(v);
+    for (uint64_t at = 0; at < n; at += GPU_POOL_PIECE) {
+        const uint64_t part = n - at < GPU_POOL_PIECE ? n - at : GPU_POOL_PIECE;
+        memcpy(ta.map, bytes + at, part);
+        VkCommandPool cp;
+        VkCommandBuffer cb = vk_once_begin(v, &cp);
+        vk_barrier_all(cb);
+        VkBufferCopy c = {0, offset + at, part};
+        vkCmdCopyBuffer(cb, tb, p->buf, 1, &c);
+        vk_barrier_all(cb);
+        vk_once_end(v, cp, cb);
+    }
+    vkDestroyBuffer(v->dev, tb, nullptr), vk_free(v, &ta);
+    return 1;
+}
+
 void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBuf *prepared) {
     for (const PoolBuf &p : v->pools)
         if (p.addr == addr) {

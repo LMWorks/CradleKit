@@ -1676,9 +1676,14 @@ uint32_t mem_query(uint64_t a, RtMemoryInfo *out) {
 // for the caller to ask the platform. No system call: on Windows plat_mem_readable's VirtualQuery reports the whole
 // run of like pages around a, so a pointer in a long read-write stretch of a committed heap (HEAP_LAZY=0: all
 // 9.8 GiB of it) cost milliseconds, and a GetWriteWatch over the same reservation waited for it (#317).
+// A capture replay (mem_capture_replay): the guest memory is the capture's, which this map (the heap's size, the alias
+// pages mapped) does not describe, as no game set it up: every range is the platform's to answer
+static int capture_replay;
+void mem_capture_replay(void) { capture_replay = 1; }
+
 int mem_guest_readable(uint64_t a, uint64_t n) {
     if (!n) n = 1;
-    if (a + n < a) return -1;
+    if (a + n < a || capture_replay) return -1;
     int r = -1;
     plat_mutex_lock_shared(&lock);
     if (inside(a, n, (RtRange){L.aslr.base, LOW_SIZE}) && !inside(a, n, L.stack))

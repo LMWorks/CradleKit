@@ -161,6 +161,7 @@ int mem_guest_readable(uint64_t a, uint64_t n);            // 1 a read of [a, a+
                                                            // not, -1 not guest heap or alias memory; from memory.c's
                                                            // own map, no system call
 int mem_guest_ok(uint64_t a, uint64_t n);                  // a guest pointer usable: the map, else the platform
+void mem_capture_replay(void);                             // a capture replay: the map knows no range (mem_guest_*)
 uint64_t mem_map_generation(void);                         // bumped on unmap/decommit/prot-none so caches invalidate
 void hostfn_clear_cpu(Cpu *c);                             // drop armed setjmp slots for a dying guest thread
 void mem_touch_stats(uint64_t out[4]);                     // mem_touch totals: calls, 64 KiB chunks the commit map

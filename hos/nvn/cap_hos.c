@@ -587,6 +587,10 @@ int hos_cap_replay(int argc, char **argv) {
     // Programs built when first drawn (gfx_core.c CORE_SYNC): a draw whose pipeline is still being built would be
     // skipped, and which draws are depends on build timing (a replay's first frames came out black)
     if (!cfg_get("CORE_SYNC")) cfg_set("CORE_SYNC", "1");
+    // The guest memory is the capture's: the HOS map, which no game set up here, would call the heap and the alias
+    // pages unreadable, and the NVN front end then read a shader's control section short (its last 0x18 bytes left
+    // zero: every program differed from the recorded run's)
+    mem_capture_replay();
     // Each program keeps its code as SetShaders had it (nvn_api_obj.c), which the capture recorded with the call
     extern int nvn_prog_own_code;
     nvn_prog_own_code = 1;

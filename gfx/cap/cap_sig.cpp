@@ -177,7 +177,9 @@ int cap_obj_state_type(uint32_t type) {
     if (!memo[type]) {
         const CapObjType *t = cap_obj_type(type);
         size_t n = t && t->name ? strlen(t->name) : 0;
-        int yes = t && t->size && ((n > 7 && !strcmp(t->name + n - 7, "Builder")) || (n > 5 && !strcmp(t->name + n - 5, "State")));
+        // (a texture view is one too: a plain struct the game sets with SetDefaults and copies, never initialized)
+        int yes = t && t->size && ((n > 7 && !strcmp(t->name + n - 7, "Builder")) || (n > 5 && !strcmp(t->name + n - 5, "State")) ||
+                                   !strcmp(t->name, "NVNtextureView"));
         memo[type] = yes ? 1 : -1;
     }
     return memo[type] > 0;

@@ -2,6 +2,7 @@
 // The capture's parts on their own: the LZ4 block codec (round trips, damaged input refused within bounds), CRC-32,
 // the page hash, the PNG writer (decoded again by a small inflate here), the image comparison, the signature table,
 // the object tracker and the journal's bounds over long runs.
+#include <string>
 #include <vector>
 
 #include <algorithm>
@@ -474,6 +475,80 @@ void test_ctx_user() {
     plat_file_delete(path);
 }
 
+// What a call reads through the pointers in its arrays goes with it: each shader stage's code (NVNshaderData.data, up
+// to the end its control section gives) with SetShaders, the texture views SetRenderTargets names. A capture keeps the
+// views out of its memory (objects), and the code's pool may hold other bytes by the time a later capture starts.
+void test_pointed_inputs() {
+    CgCapRecHost host;
+    memset(&host, 0, sizeof host);
+    host.cpu = mock_layout, host.call_style = CG_CAP_CALL_CTX_USER, host.make_proc = user_make_proc;
+    T_CHECK(cg_cap_rec_init(&host, nullptr));   // (the recorder test_ctx_user made)
+    uint64_t ss = cg_cap_rec_wrap("nvnProgramSetShaders", 0, (void *)&user_impl, &user_calls);
+    uint64_t rt = cg_cap_rec_wrap("nvnCommandBufferSetRenderTargets", 0, (void *)&user_impl, &user_calls);
+    const uint64_t base = plat_win_base() + 0x360000000ull, size = 1 << 20;
+    T_CHECK(plat_win_reserve(base, size));
+    T_CHECK(plat_win_commit(base, size, PLAT_WIN_RW, PLAT_WIN_EAGER));
+    uint8_t *m = (uint8_t *)(uintptr_t)base;
+    const uint64_t ctl = base + 0x1000, code = base + 0x2000, sd = base + 0x3000, v1 = base + 0x4000, v2 = base + 0x4010,
+                   colors = base + 0x5000, views = base + 0x5010;
+    uint32_t h[32] = {0x98761234u, 0xC9u};
+    h[12] = 0xd8, h[0x44 / 4] = 0x180;   // NVN 2: the section's size; the code area's end
+    memcpy(m + 0x1000, h, sizeof h);
+    for (int i = 0; i < 0x180; i++) m[0x2000 + i] = (uint8_t)(i * 7 + 1);
+    uint64_t sdv[2] = {code, ctl};
+    memcpy(m + 0x3000, sdv, sizeof sdv);
+    memset(m + 0x4000, 0xa1, 16), memset(m + 0x4010, 0xb2, 16);
+    uint64_t arr[4] = {base + 0x6000, base + 0x6100, v1, v2};
+    memcpy(m + 0x5000, arr, sizeof arr);
+    char path[700];
+    snprintf(path, sizeof path, "%s/t_cap_units.p%u.cgcap", tmp_dir(), (unsigned)plat_thread_id());
+    plat_file_delete(path);
+    T_CHECK(cg_cap_rec_start(path, 0, 1));
+    MockCpu c;
+    memset(&c, 0, sizeof c);
+    c.x[0] = base + 0x7000, c.x[1] = 1, c.x[2] = sd;
+    const UserProc *u = (const UserProc *)(uintptr_t)ss;
+    u->fn(&c, u->user);
+    memset(&c, 0, sizeof c);
+    c.x[0] = base + 0x8000, c.x[1] = 2, c.x[2] = colors, c.x[3] = views;
+    u = (const UserProc *)(uintptr_t)rt;
+    u->fn(&c, u->user);
+    T_CHECK(cg_cap_rec_stop());
+    const char *why = nullptr;
+    CapReader *r = cap_r_open(path, 0, &why);
+    T_CHECK(r != nullptr);
+    std::vector<std::string> names;
+    int code_ok = 0, views_ok = 0;
+    CapRec rec;
+    while (r && cap_r_next(r, &rec) > 0) {
+        if (rec.type == CAP_R_PROC) {
+            CapRProc pr;
+            memcpy(&pr, rec.p, sizeof pr);
+            if (pr.id >= names.size()) names.resize(pr.id + 1);
+            names[pr.id] = (const char *)rec.p + sizeof pr;
+        }
+        if (rec.type != CAP_R_CALL) continue;
+        CapRCall k;
+        memcpy(&k, rec.p, sizeof k);
+        const uint8_t *b = rec.p + sizeof k + 8 * k.nx + 16 * k.nv;
+        for (int i = 0; i < k.nin; i++) {
+            CapRBuf bf;
+            memcpy(&bf, b, sizeof bf);
+            const uint8_t *d = b + sizeof bf;
+            if (names[k.proc] == "nvnProgramSetShaders" && bf.arg == (2 | CAP_IN_PTRDATA) && bf.addr == code)
+                code_ok = bf.len == 0x180 && !memcmp(d, m + 0x2000, 0x180);
+            if (names[k.proc] == "nvnCommandBufferSetRenderTargets" && bf.arg == (3 | CAP_IN_OBJSTATE))
+                views_ok += bf.len == 16 && ((bf.addr == v1 && d[0] == 0xa1) || (bf.addr == v2 && d[15] == 0xb2));
+            b += sizeof bf + ((bf.len + 7) & ~7u);
+        }
+    }
+    if (r) cap_r_close(r);
+    T_CHECK(code_ok);
+    T_EQ_U64(views_ok, 2);
+    plat_file_delete(path);
+    T_CHECK(plat_win_decommit(base, size));
+}
+
 }   // namespace
 
 int main(void) {
@@ -490,5 +565,6 @@ int main(void) {
     test_journal_stale_epoch();
     test_journal_builder_named();
     test_ctx_user();
+    test_pointed_inputs();
     return T_DONE();
 }

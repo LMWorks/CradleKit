@@ -184,6 +184,25 @@ void read_bufs(const CapSig *s, const CgCapRegs *r, int out, Bufs *b) {
         b->in[b->n++] = CapInput{arg, (uint32_t)sizes[i], addr, nullptr};
         at += sizes[i];
     }
+    // The builders and state objects an object array names (SetRenderTargets' texture views): each one's bytes, as for
+    // an object argument (CAP_IN_OBJSTATE, at the element's address). Their memory is kept out of the capture like any
+    // object's: without them a replay bound its targets through views of zeros (Orbitals' G-buffer normals were black).
+    for (int k = 0, nin = b->n; !out && k < nin; k++) {
+        int i = b->in[k].arg;
+        if (i >= s->p->nargs || s->args[i].kind != CG_CAP_A_OBJARR || !cap_obj_state_type(s->args[i].type)) continue;
+        uint32_t size = cap_obj_type(s->args[i].type)->size;
+        size_t off = 0;
+        for (int q = 0; q < k; q++) off += b->in[q].len;
+        for (uint32_t e = 0; e + 8 <= b->in[k].len && b->n < CAP_MAX_ARGS; e += 8) {
+            uint64_t el;
+            memcpy(&el, &b->data[off + e], 8);
+            if (!el) continue;
+            b->data.resize(at + size);
+            if (!cap_m_read(&b->data[at], el, size)) continue;
+            b->in[b->n++] = CapInput{(uint8_t)(i | CAP_IN_OBJSTATE), size, el, nullptr};
+            at += size;
+        }
+    }
     // The control sections the stages of a shader list point to (NVNshaderData.control, at 8): read by the call, in
     // CPU memory no pool holds (CAP_IN_PTRDATA). And each stage's code (NVNshaderData.data, at 0, up to the code
     // area's end its control section gives): it is in a pool, but a capture that starts later finds that memory as it

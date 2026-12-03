@@ -2227,7 +2227,6 @@ void transfer(Enc &e, const CgRecHdr *h) {
         transfer(e, &f.h);
         break;
     }
-    case CG_REC_BARRIER: break;   // every transfer is followed by a full barrier already
     default: e.unsupported++; break;   // image-to-buffer copies: not yet
     }
     if (narrow) {
@@ -2444,9 +2443,16 @@ void vk_execute(Vk *v, Batch &b) {
             if (dispatch(e, h)) e.part_draws++;   // (one skipped records nothing: no part of the split's count)
             break;
         case CG_REC_UPDATE: case CG_REC_COPY_BUF: case CG_REC_FILL_BUF: case CG_REC_COPY_B2I: case CG_REC_COPY_I2B:
-        case CG_REC_COPY_I2I: case CG_REC_CLEAR_IMAGE: case CG_REC_BARRIER: case CG_REC_UPSCALE:
+        case CG_REC_COPY_I2I: case CG_REC_CLEAR_IMAGE: case CG_REC_UPSCALE:
             if (e.in_pass) e.unsupported++;   // the builder never leaves one inside a pass
             else transfer(e, h);
+            break;
+        case CG_REC_BARRIER:
+            // One full barrier. After a dispatch it waits for the next work (cs_game: the next dispatch's barrier, or
+            // the loop's flush before anything else), so it is not given twice
+            if (e.in_pass) e.unsupported++;
+            else if (e.cs_open) e.b->barriers_saved++;
+            else barrier(e);
             break;
         default: apply(e, h); break;
         }

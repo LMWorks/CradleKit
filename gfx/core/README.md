@@ -565,7 +565,11 @@ submitting thread:
   CPU; again when the CPU writes their pages (`cg_core_written`, or the write tracking for images the GPU never wrote).
   `cg_core_write_back` puts GPU-written colour images back into their storage (a capture's start).
 - All state is dynamic; a draw sets only what changed since the last one. A program is one set of linked shader
-  objects. A pipeline layout may hold one push-descriptor set only, so every stage shares set 0, its bindings moved up
+  objects. The channel mask a draw writes with (dynamic, or the pipeline key's) is the game's within the components its
+  pixel stage writes (`StageSummary.colors`, the output map): NVN keeps a target's value where the stage has no
+  output, Vulkan leaves it undefined (and KosmicKrisp could not build a pipeline writing a component the stage leaves
+  unwritten); the pass builder counts such a target as not written (no store when nothing else writes it). A pipeline
+  layout may hold one push-descriptor set only, so every stage shares set 0, its bindings moved up
   by the stages before it (a rewrite of the translation's Binding decorations); the set is pushed when any stage's
   bindings changed (descriptor generations). Constant bank 1 is the program's own buffer, banks 3 and up the bound
   uniform ranges in the pool copies, bank 0 the driver bank the front end gives inline (zeros where none is given).

@@ -221,11 +221,13 @@ struct Builder {
     // sd_finish does for an unchanged loaded attachment (dm/gfx/nvn/nvn_mtl.m). Written: a draw with channel mask bits
     // for it (raster discard off), or with depth writes (depth test and write on), or stencil writes (stencil test on and
     // a write mask), an in-pass clear, or the load action's clear. Image stores into an attachment go around the tiles
-    // and are kept the better for it. Unknown depth state (not seen in this run yet) counts as writing.
+    // and are kept the better for it. Unknown depth state (not seen in this run yet) counts as writing. A colour
+    // target the program's pixel stage has no output for is not written (program_colors).
     void mark_writes(Pass &p) {
         if (st.raster_discard) return;
+        const uint32_t chmask = st.chmask & program_colors(program < env.nprogs ? env.progs[program] : nullptr);
         for (uint32_t i = 0; i < p.ncolor && i < 8; i++)
-            if (p.has_color[i] && (st.chmask >> (4 * i) & 0xf)) p.wrote[i] = 1;
+            if (p.has_color[i] && (chmask >> (4 * i) & 0xf)) p.wrote[i] = 1;
         if (!p.has_depth) return;
         if (!st.ds_known || st.ds[0] || st.ds[3]) p.read_ds = 1;
         if (!st.ds_known || (st.ds[0] && st.ds[1])) p.wrote_depth = 1;

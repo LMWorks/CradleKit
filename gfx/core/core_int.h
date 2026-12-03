@@ -169,12 +169,20 @@ struct StageSummary {
     uint8_t nrefs;
     HandleRef refs[MAX_HANDLE_REFS];
     uint32_t inputs;     // vertex stage: attributes read
+    uint32_t colors;     // pixel stage: the colour components it writes, 4 bits a target as a channel mask (its output map)
 };
 struct ProgramSummary {
     uint8_t ready, failed;
     uint8_t emulated;   // its geometry stage runs through the emulation (which reads the indices on the CPU)
     StageSummary st[CG_STAGES];
 };
+// The colour components (4 bits a target, as a channel mask) a draw of the program may write: those its pixel stage
+// writes, none without a pixel stage, all while it is not translated. NVN writes only the output map's components
+// and keeps the target's value elsewhere; Vulkan leaves an attachment component the stage has no output for undefined
+inline uint32_t program_colors(const ProgramSummary *ps) {
+    if (!ps || !__atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE)) return 0xffffffffu;
+    return ps->st[CG_STAGE_FS].present ? ps->st[CG_STAGE_FS].colors : 0;
+}
 
 // ---- the pass builder (pass.cpp): one batch's records to passes and a schedule, pure logic
 enum { LOAD_LOAD = 0, LOAD_CLEAR = 1 };

@@ -18,7 +18,8 @@ ProgramSummary prog_v; // program 2: as 1, and its vertex stage reads attribute 
 ProgramSummary prog_h; // program 3: NVN 2's way: its fragment stage reads a texture whose handle is in uniform slot 0
                        // (bank 3) at 0, ORed with a sampler word at 8
 ProgramSummary prog_u; // program 4: as 3, with a handle the builder cannot read (computed per draw)
-const ProgramSummary *progs[5] = {nullptr, &prog, &prog_v, &prog_h, &prog_u};
+ProgramSummary prog_c; // program 5: as 1, its pixel stage writing colour target 0 only (its output map)
+const ProgramSummary *progs[6] = {nullptr, &prog, &prog_v, &prog_h, &prog_u, &prog_c};
 uint8_t cpu_mem[4096];  // CPU-visible bytes at CPU_AT (index data)
 const uint64_t CPU_AT = 0x6000000;
 const uint8_t *cpu_bytes(void *user, uint64_t a, uint64_t n) {
@@ -99,7 +100,7 @@ const uint64_t SCR = 0x8000000, SCR_BYTES = 1 << 20;
 Schedule run(int no_merge = 0, int no_hoist = 0, int no_clear = 0, int versions = 0, int no_handles = 0, int no_fold = 0) {
     cg_rec_end(&w);
     T_CHECK(cg_rec_valid(buf, w.used));
-    BuildEnv env = {&bt, progs, 5, no_merge, no_hoist, no_clear, 0, versions ? SCR : 0, versions ? SCR + SCR_BYTES : 0,
+    BuildEnv env = {&bt, progs, 6, no_merge, no_hoist, no_clear, 0, versions ? SCR : 0, versions ? SCR + SCR_BYTES : 0,
                     cpu_bytes, nullptr, no_fold, no_handles};
     Schedule s;
     BuildState st;   // each program starts from NVN's defaults
@@ -719,11 +720,32 @@ void store_keep() {
     T_EQ_U64(s.store_kept_bytes, 2 * attach_bytes(s.passes[0].color[0]));
 }
 
+// A colour target the program's pixel stage has no output for is not written by its draws, whatever the channel mask
+// (the console keeps its value; Vulkan would leave it undefined, so the back end masks it too): kept, not stored. A
+// program not translated yet may write every target
+void color_outputs() {
+    CgImage a = image(RT, 64, 64), b = image(RT2, 64, 64);
+    start();
+    program(5);
+    chmask(0xffffffffu);
+    targets(&a, &b), draw();
+    Schedule s = run();
+    T_EQ_U64(s.passes.size(), 1);
+    T_EQ_U64(s.passes[0].wrote[0], 1);
+    T_EQ_U64(s.passes[0].wrote[1], 0);
+    T_EQ_U64(s.stores_kept, 1);
+    prog_c.ready = 0;
+    s = run();
+    T_EQ_U64(s.passes[0].wrote[1], 1);
+    prog_c.ready = 1;
+}
+
 int main(void) {
     memset(&prog, 0, sizeof prog);
     prog.ready = 1;
     prog.st[CG_STAGE_VS].present = 1;
     prog.st[CG_STAGE_FS].present = 1, prog.st[CG_STAGE_FS].ubo_mask = 1, prog.st[CG_STAGE_FS].tex_mask = 1;
+    prog.st[CG_STAGE_FS].colors = 0xffffffffu;   // (every component of every target)
     prog_v = prog;
     prog_v.st[CG_STAGE_VS].inputs = 1;
     prog_h = prog;
@@ -731,6 +753,8 @@ int main(void) {
     prog_h.st[CG_STAGE_FS].refs[0] = HandleRef{3, 3, 0, 0, 1, 0, 1, 0, 8};
     prog_u = prog_h;
     prog_u.st[CG_STAGE_FS].tex_unknown = 1, prog_u.st[CG_STAGE_FS].nrefs = 0;
+    prog_c = prog;
+    prog_c.st[CG_STAGE_FS].colors = 0xf;
     rule1_rebind();
     rule1_change();
     rule2_hoist();
@@ -743,5 +767,6 @@ int main(void) {
     index_bounds();
     ranges();
     store_keep();
+    color_outputs();
     return T_DONE();
 }

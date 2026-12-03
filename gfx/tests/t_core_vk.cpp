@@ -1413,6 +1413,78 @@ void integer_targets_test(int pipelines) {
     cg_core_destroy(c);
 }
 
+// Colour outputs outside the pixel stage's output map are not written (nxnative's rendering.md, "No writes to colour
+// outputs the shader does not write", "No writes to colour components outside the shader's output map"): a stage
+// writing target 0's red, green and blue only, drawn with every channel enabled into two targets. Target 0's alpha and
+// all of target 1 keep their clear value, as on the console (Vulkan leaves them undefined)
+void color_outputs_test(int pipelines) {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.pipelines = pipelines;
+    CgCoreHost hst = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x48] = 0x7;   // (output map: target 0's red, green and blue)
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {mov_imm(0, 1.0f), mov_imm(1, 0.0f), mov_imm(2, 1.0f)});
+    CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                         {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+    const uint32_t prog = cg_core_program(c, sc, 2);
+    const uint64_t VB = 3 << 20;
+    const float vtx[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    memcpy(mem + VB, vtx, sizeof vtx);
+    dirty = 1;
+    CgImage im[2] = {image(), image()};
+    im[1].addr = A(IMG_OFF + 0x10000);
+    r.start();
+    CgRecTargets *t = r.put<CgRecTargets>(CG_REC_TARGETS);
+    t->ncolor = 2;
+    for (int k = 0; k < 2; k++) t->has_color[k] = 1, t->color[k] = im[k], t->color_view[k] = whole();
+    for (int k = 0; k < 2; k++) {
+        CgRecClearColor *cl = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+        cl->slot = k, cl->mask = 0xf;
+        for (int ch = 0; ch < 4; ch++) cl->c.f[ch] = 0.5f;
+    }
+    CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+    vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
+    CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+    va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+    CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+    vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+    CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+    vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+    CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    pr->program = prog, pr->stages = 1 | 2;
+    draw();
+    submit(c);
+    CgCoreFrameStats last;
+    cg_core_stats(c, &last, nullptr);
+    T_EQ_U64(last.draws_skipped, 0);
+    uint8_t got[2][4];
+    for (int k = 0; k < 2; k++) {
+        static uint8_t px[64 * 64 * 4];
+        memset(px, 0xee, sizeof px);
+        CgView vw = whole();
+        CgRegion rg = {0, 0, 0, 64, 64, 1};
+        T_CHECK(cg_core_read_image(c, &im[k], &vw, &rg, px, 256, sizeof px));
+        memcpy(got[k], px + (32 * 64 + 32) * 4, 4);
+    }
+    auto half = [](uint8_t x) { return x == 127 || x == 128; };
+    T_CHECK(got[0][0] == 255 && got[0][1] == 0 && got[0][2] == 255);
+    T_CHECK(half(got[0][3]));   // (no alpha output)
+    T_CHECK(half(got[1][0]) && half(got[1][1]) && half(got[1][2]) && half(got[1][3]));   // (no output for target 1)
+    printf("t_core_vk: color_outputs%s: target 0 %u %u %u %u, target 1 %u %u %u %u\n", pipelines ? " (pipelines)" : "",
+           got[0][0], got[0][1], got[0][2], got[0][3], got[1][0], got[1][1], got[1][2], got[1][3]);
+    cg_core_destroy(c);
+}
+
 // Whether the SPIR-V decorates its BuiltIn Position variable Invariant (OpDecorate 71: BuiltIn 11 Position 0, Invariant 18)
 int position_is_invariant(const uint32_t *spv, size_t words) {
     std::vector<uint32_t> pos, inv;
@@ -3755,6 +3827,8 @@ int main(void) {
     position_invariant_test();
     nan_guard_test(0);
     nan_guard_test(1);
+    color_outputs_test(0);
+    color_outputs_test(1);
     store_keep_test();
     handles_test();
     fold_test();

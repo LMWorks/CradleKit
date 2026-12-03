@@ -413,8 +413,11 @@ void set_dynamic(Enc &e) {
         if (s.alpha_func != 8 && s.alpha_func) e.unsupported++;   // the fixed-function alpha test: not yet
     }
     if (d & D_MASK) {
+        // (within the components the program's pixel stage writes: Vulkan leaves the others undefined, NVN keeps them)
+        const Program *p = programs_get(e.b->progs, e.s.program);
+        const uint32_t chmask = s.chmask & program_colors(p ? &p->sum : nullptr);
         VkColorComponentFlags m[8];
-        for (int i = 0; i < 8; i++) m[i] = s.chmask >> (4 * i) & 0xf;
+        for (int i = 0; i < 8; i++) m[i] = chmask >> (4 * i) & 0xf;
         if (!(v->statics & PS_WRITE_MASK)) vkCmdSetColorWriteMaskEXT(cb, 0, 8, m);
     }
     if (d & D_DS) {
@@ -728,7 +731,7 @@ int bind_program(Enc &e, Program **out) {
     }
     if (e.bound_program != e.s.program) {   // (its stages are bound at the draw: the set depends on the primitive)
         e.bound_program = e.s.program;
-        e.dirty |= D_VERTEX;
+        e.dirty |= D_VERTEX | D_MASK;   // (the write mask: within its pixel stage's outputs)
     }
     *out = p;
     return 1;
@@ -790,7 +793,8 @@ DrawKey draw_key(Enc &e, const Program *p, int prim, int store_restart) {
     memcpy(d.stride, s.stride, sizeof d.stride), memcpy(d.divisor, s.divisor, sizeof d.divisor);
     d.blend_en = s.blend_en;
     for (int i = 0; i < CG_MAX_COLOR; i++) memcpy(d.blend[i], s.blend[i] + 1, sizeof d.blend[i]);
-    d.chmask = s.chmask, d.a2c = (uint8_t)(s.ms[2] != 0), d.depth_clamp = (uint8_t)(s.flags[CG_FLAG_DEPTH_CLAMP] != 0);
+    d.chmask = s.chmask & program_colors(&p->sum), d.a2c = (uint8_t)(s.ms[2] != 0);
+    d.depth_clamp = (uint8_t)(s.flags[CG_FLAG_DEPTH_CLAMP] != 0);
     pipe_normalize(&d, PS_ALL_STATIC, p->sum.st[CG_STAGE_VS].inputs);
     k.prim = (uint8_t)prim, k.store_restart = (uint8_t)store_restart;
     return k;
@@ -1705,7 +1709,7 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
     VkProg *vp = p->be ? ((VkProg *)p->be)->mesh : nullptr;
     if (!p->st[CG_STAGE_MESH].present) return skip("its program has no mesh stage");
     if (!vp) return skip(p->st[CG_STAGE_TASK].present && !v->has_task ? "the device has no task stages" : "no mesh set");
-    if (e.bound_program != e.s.program) e.bound_program = e.s.program, e.dirty |= D_VERTEX;
+    if (e.bound_program != e.s.program) e.bound_program = e.s.program, e.dirty |= D_VERTEX | D_MASK;
     // the indirect forms' arguments
     VkBuffer ib = VK_NULL_HANDLE, cbuf = VK_NULL_HANDLE;
     VkDeviceSize io = 0, co = 0;

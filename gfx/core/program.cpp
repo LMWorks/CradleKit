@@ -87,6 +87,8 @@ CgShaderResult *stage_typed(const StageBin &src, const uint8_t color_types[8], c
 static void summarise(StageSummary &ss, const CgShaderReflection *r) {
     ss.present = 1;
     ss.ubo_mask |= r->constant_buffers >> 3;
+    if (r->stage == CG_SHADER_FRAGMENT)
+        for (int i = 0; i < 8; i++) ss.colors |= (uint32_t)(r->color_components[i] & 0xf) << (4 * i);
     for (uint32_t i = 0; i < r->pooled_count; i++) {
         const CgShaderResource &x = r->pooled[i];
         if (x.kind == CG_SHADER_RES_TEXTURE && x.bank == 2 && x.offset >= 0x20 && (x.offset - 0x20) % 8 == 0 &&

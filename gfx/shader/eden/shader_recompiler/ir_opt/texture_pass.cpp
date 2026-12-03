@@ -1667,6 +1667,22 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
             array_types.try_emplace(u64{texture_inst.cbuf.index} << 32 | texture_inst.cbuf.offset, type);
         }
     }
+    // (cradlekit) And a size query of a handle the program also reads or stores through as a 3D or cube texture or
+    // image (Unreal's RWTexture3D.GetDimensions: TXQ on the image's handle) takes that type: asked, the descriptor with
+    // nothing bound answers 2D, and the query gave a depth of 1 (Orbitals' FMoveWholeIndirectionTextureCS then moved
+    // only slice 0 of the volumetric lightmap's indirection, and the shelter's indirect light went dark)
+    std::unordered_map<u64, TextureType> volume_types;
+    for (const TextureInst& texture_inst : to_replace) {
+        const IR::Opcode opcode{IndexedInstruction(*texture_inst.inst)};
+        const TextureType type{texture_inst.inst->Flags<IR::TextureInstInfo>().type.Value()};
+        if (texture_inst.cbuf.handle_program == ~0U && !texture_inst.cbuf.has_secondary && texture_inst.cbuf.count == 1 &&
+            opcode != IR::Opcode::ImageQueryDimensions && opcode != IR::Opcode::ImageQuerySamples &&
+            opcode != IR::Opcode::ImageQueryLod &&
+            (type == TextureType::Color3D || type == TextureType::ColorCube || type == TextureType::ColorArrayCube ||
+             (IsStorageImageOpcode(opcode) && (type == TextureType::ColorArray1D || type == TextureType::ColorArray2D)))) {
+            volume_types.try_emplace(u64{texture_inst.cbuf.index} << 32 | texture_inst.cbuf.offset, type);
+        }
+    }
     for (TextureInst& texture_inst : to_replace) {
         // TODO: Handle arrays
         IR::Inst* const inst{texture_inst.inst};
@@ -1687,8 +1703,13 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                 flags.type.Assign(ReadTextureTypeCached(env, cbuf));
                 type_asked = cbuf.handle_program == ~0U;   // (a handle program is not asked: ReadTextureTypeCached)
                 if (cbuf.handle_program == ~0U && !cbuf.has_secondary && cbuf.count == 1) {
-                    if (const auto it{array_types.find(u64{cbuf.index} << 32 | cbuf.offset)}; it != array_types.end()) {
+                    const u64 key{u64{cbuf.index} << 32 | cbuf.offset};
+                    if (const auto it{array_types.find(key)}; it != array_types.end()) {
                         flags.type.Assign(it->second);
+                        type_asked = false;
+                    } else if (const auto vt{volume_types.find(key)};
+                               vt != volume_types.end() && inst->GetOpcode() == IR::Opcode::ImageQueryDimensions) {
+                        flags.type.Assign(vt->second);
                         type_asked = false;
                     }
                 }

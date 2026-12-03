@@ -326,6 +326,36 @@ static void ampere_tests(void) {
     translate_stage_has("ldtram", CG_SHADER_FRAGMENT, ldtram, 6, 71 /* OpDecorate */, 5285 /* PerVertexKHR */);
 }
 
+// TXQ of a handle the program also stores through as a 3D image (Unreal's RWTexture3D.GetDimensions in
+// FMoveWholeIndirectionTextureCS): the query reads the descriptor as the 3D image it is, not as the 2D texture an
+// unanswered type question gives (whose depth, 1, made the compute write only slice 0)
+static void txq_of_image_test(void) {
+    // TXQ R0, c[2][0x30] (dimensions, xyz, Rc RZ); SUST.P.3D [R4], R0, c[2][0x30] (RGBA); STS [RZ], R2; EXIT; BRA self
+    static const uint32_t insns[5][4] = {
+        INSN(0xb6full | G7 | 0ull << 16 | 255ull << 24 | (0x30ull / 4) << 40 | 2ull << 54, 0xffull | 7ull << 8),
+        INSN(0xb9bull | G7 | 4ull << 24 | 0ull << 32 | (0x30ull / 4) << 40 | 2ull << 54 | 5ull << 61, 0xfull << 8),
+        INSN(0x388ull | G7 | 255ull << 24 | 2ull << 32, 4ull << 9),
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    uint8_t ctl[CG_SHADER_CONTROL_SIZE], code[256];
+    make_compute(ctl, insns, 5, code);
+    put32(ctl, 0x64, 16);
+    CgShaderCode c = {ctl, code, 5 * 16, 0};
+    CgShaderResult *r = NULL;
+    const CgShaderStatus st = cg_shader_translate(&c, NULL, NULL, 0, &r);
+    if (st != CG_SHADER_OK) printf("txq_of_image: %s\n", cg_shader_reason(r));
+    T_EQ_U64(st, CG_SHADER_OK);
+    const CgShaderReflection *rf = cg_shader_reflection(r);
+    int textures = 0, as_3d = 0;
+    for (uint32_t i = 0; rf && i < rf->resource_count; i++)
+        if (rf->resources[i].kind == CG_SHADER_RES_TEXTURE) textures++, as_3d += rf->resources[i].type == CG_SHADER_TEX_3D;
+    for (uint32_t i = 0; rf && i < rf->pooled_count; i++)
+        if (rf->pooled[i].kind == CG_SHADER_RES_TEXTURE) textures++, as_3d += rf->pooled[i].type == CG_SHADER_TEX_3D;
+    T_CHECK(textures > 0);
+    T_EQ_U64(as_3d, textures);
+    cg_shader_free(r);
+}
+
 int main(void) {
     // The host: every optional feature these translations need (LDTRAM's fragment barycentrics; the 64-bit atomics'
     // are run by t_gpu_ampere_orin on a device that has them)
@@ -404,5 +434,6 @@ int main(void) {
     T_CHECK(!strcmp(cg_shader_status_name(CG_SHADER_TRUNCATED), "truncated"));
     nvn1_tests();
     ampere_tests();
+    txq_of_image_test();
     return T_DONE();
 }

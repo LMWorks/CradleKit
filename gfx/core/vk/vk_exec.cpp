@@ -104,6 +104,9 @@ struct Enc {
     VkPipelineLayout pools_bound[2] = {};
     uint64_t fgen = 0;
     uint32_t part_draws = 0;
+    // Dispatches in a row (vk_exec, "Compute barriers"): cs_open, the last item was a dispatch whose barrier after it is
+    // still to come; cs_game, the game ordered work since (a barrier record) and the next dispatch waits
+    uint8_t cs_open = 0, cs_game = 0;
     uint32_t prof_label = 0, prof_prog = 0;   // the pass profiler's (Vk::prof): the open pass's label, its first program
     uint64_t dispatches = 0, dispatches_skipped = 0, storage_unresolved = 0;
     // where the compute stage's inline bank 0 went at its last push (the staging ring), for an indirect dispatch's
@@ -1213,7 +1216,14 @@ int dispatch(Enc &e, const CgRecHdr *h) {   // 1: work recorded
         return 0;
     }
     if (!d->ind && (d->x <= 0 || d->y <= 0 || d->z <= 0)) return 0;
-    barrier(e);
+    // Compute barriers: a dispatch right after another waits for it only when the game put a barrier between them (NVN
+    // orders dispatches only through nvnCommandBufferBarrier: one with nothing between may overlap on the console too);
+    // the work after the last of a run waits for it (the loop's flush). CG_VK_CS_BARRIERS=1: a full barrier on each
+    // side of every dispatch, as before
+    static const int cs_full = getenv("CG_VK_CS_BARRIERS") && atoi(getenv("CG_VK_CS_BARRIERS"));
+    if (!e.cs_open || e.cs_game || cs_full) barrier(e);
+    else e.b->barriers_saved++;
+    e.cs_open = 0, e.cs_game = 0;
     // push_set stages inline banks / sinks first (which may flush_midbatch and reset e.cb), so bind the pipeline after.
     e.cs_c0_buf = VK_NULL_HANDLE;
     if (!push_set(e, p, vp, VK_PIPELINE_BIND_POINT_COMPUTE)) {
@@ -1230,7 +1240,8 @@ int dispatch(Enc &e, const CgRecHdr *h) {   // 1: work recorded
     vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, vp->cs_pipe);
     if (d->ind) vkCmdDispatchIndirect(e.cb, ib, ioff);
     else vkCmdDispatch(e.cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
-    barrier(e);
+    if (cs_full) barrier(e);
+    else e.cs_open = 1;
     mark_storage_writes(e, vp);
     return 1;
 }
@@ -2158,6 +2169,11 @@ void vk_execute(Vk *v, Batch &b) {
     }
     for (const Item &it : b.s->items) {
         sync_flush(e);
+        if (e.cs_open) {   // (compute barriers: anything but state, another dispatch or the game's barrier waits for them)
+            const uint32_t op = it.kind == IT_REC ? it.rec->op : CG_REC_END;
+            if (op == CG_REC_BARRIER) e.cs_game = 1;
+            else if (op != CG_REC_DISPATCH && !(it.kind == IT_REC && op < CG_REC_DRAW)) barrier(e), e.cs_open = 0;
+        }
         if (it.kind == IT_BEGIN) {
             mesh_convert(e, b.s->items, (size_t)(&it - b.s->items.data()));
             begin_pass(e, b.s->passes[it.pass]);
@@ -2249,6 +2265,7 @@ void vk_execute(Vk *v, Batch &b) {
         }
     }
     if (e.in_pass) vkCmdEndRendering(e.cb);
+    if (e.cs_open) barrier(e), e.cs_open = 0;
     carried = e.s;
     {   // dispatches skipped and storage buffers whose address was not known: a line for the first batches with any
         static int told;

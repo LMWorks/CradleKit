@@ -26,6 +26,9 @@ struct FormatInfo {
     uint8_t kind;          // FMT_*
 };
 FormatInfo format_info(uint32_t nvn_format);
+// What a pixel stage's output is to a colour target of this format, as the translation names it (cradlegfx/shader.h
+// CG_SHADER_TYPE_*): 0 float (every format that is not FMT_COLOR_INT), 1 a signed integer, 2 an unsigned one
+int format_color_type(uint32_t nvn_format);
 
 // ---- the Tegra block-linear layout (blocklinear.cpp)
 struct LevelLayout {

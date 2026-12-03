@@ -48,4 +48,13 @@ FormatInfo format_info(uint32_t f) {
     return r;
 }
 
+int format_color_type(uint32_t f) {
+    if (format_info(f).kind != FMT_COLOR_INT) return 0;
+    // the I suffixes (R8I ... RGBA32I, RGB10A2I, RGBX8I, RGBX16I, RGBX32I); the others are the UI ones
+    static const uint32_t sints[] = {0x04, 0x09, 0x0c, 0x10, 0x15, 0x18, 0x1c, 0x21, 0x24, 0x28, 0x2d, 0x30, 0x6a, 0x70, 0x75, 0x78};
+    for (uint32_t i : sints)
+        if (f == i) return 1;
+    return 2;
+}
+
 }   // namespace cg

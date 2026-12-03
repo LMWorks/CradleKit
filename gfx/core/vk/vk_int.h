@@ -171,6 +171,9 @@ struct VkProg {
     // stage and pixel stage, which CG_REC_DRAW_MESH draws; this set is the vertex stage's (none when it has no vertex
     // stage). NULL: none
     VkProg *mesh = nullptr;
+    // The pixel stage translated for colour targets of other classes than float (vk_fs_typed), by the classes'
+    // key; a null module: that translation failed (not tried again). Under Vk::typed_lock
+    std::vector<std::pair<uint64_t, VkShaderModule>> fs_typed;
 };
 
 struct Frame {   // one batch in flight: what lives until its fence (its command buffers are Vk::cmds')
@@ -299,6 +302,7 @@ struct Vk {
     // spare pools (vk_mem.cpp): under spare_lock, as the guest's mapping changes reach them from any thread;
     // spare_n read without it. Counted: kept, taken again, dropped
     PlatMutex spare_lock;
+    PlatMutex typed_lock;        // every VkProg::fs_typed (pipeline builds run on the build thread and, sync, the drawing one)
     std::vector<SparePool> spares;
     uint64_t spare_bytes = 0, spare_kept = 0, spare_hits = 0, spare_dropped = 0;
     int spare_n = 0, no_spares = 0, spare_ready = 0;   // (spare_ready: spare_lock made)
@@ -591,6 +595,12 @@ const char *vk_dlss_name(Vk *v);                     // cg_core_upscaler
 
 // vk_prog.cpp
 int vk_program_build(void *self, Program *p);
+// The pipeline path: set's pixel stage as a module for a pass whose colour targets have these formats (NVN numbers,
+// 0: none): the set's own when every target is float (or it has no pixel stage), else the stage translated with the
+// integer targets' outputs typed (made on first use, kept with the set). NVN writes a pixel stage's register bits to
+// an integer target whatever the stage computed; a float output into an integer attachment is undefined in Vulkan
+// (KosmicKrisp writes zeros). A translation that fails is logged and draws with the set's own stage
+VkShaderModule vk_fs_typed(Vk *v, Program *p, VkProg *set, const uint32_t color_fmt[CG_MAX_COLOR]);
 void vk_program_release(void *self, Program *p);
 
 // vk_pool.cpp: the descriptor pools

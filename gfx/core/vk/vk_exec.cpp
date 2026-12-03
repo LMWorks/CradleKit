@@ -2539,6 +2539,8 @@ static void *pipe_build(void *self, const PipeDesc &d, int *cache_hit) {
     uint32_t nst = 0;
     for (int s : {CG_STAGE_TASK, CG_STAGE_MESH, CG_STAGE_VS, CG_STAGE_GS, CG_STAGE_FS})
         if (vp->mod[s]) st[nst++] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, vp->bits[s], vp->mod[s], "main", nullptr};
+    // (the pixel stage with its outputs typed as the pass's integer targets are: the key holds their formats)
+    if (nst && vp->mod[CG_STAGE_FS]) st[nst - 1].module = vk_fs_typed(v, p, vp, d.color_fmt);
     // vertex input: the key's, or none when it is dynamic
     VkVertexInputAttributeDescription at[CG_MAX_VERTEX];
     VkVertexInputBindingDescription bd[CG_MAX_VERTEX];

@@ -278,6 +278,8 @@ static void release_set(Vk *v, VkProg *vp) {
         if (s) vkDestroyShaderEXT(v->dev, s, nullptr);
     for (VkShaderModule m : vp->mod)
         if (m) vkDestroyShaderModule(v->dev, m, nullptr);
+    for (auto &t : vp->fs_typed)
+        if (t.second) vkDestroyShaderModule(v->dev, t.second, nullptr);
     for (VkDescriptorSetLayout l : vp->set)
         if (l) vkDestroyDescriptorSetLayout(v->dev, l, nullptr);
     if (vp->layout) vkDestroyPipelineLayout(v->dev, vp->layout, nullptr);
@@ -415,6 +417,45 @@ int vk_program_build(void *self, Program *p) {
     }
     p->be = vp;
     return 1;
+}
+
+VkShaderModule vk_fs_typed(Vk *v, Program *p, VkProg *set, const uint32_t color_fmt[CG_MAX_COLOR]) {
+    const StageBin *fs = set->bin[CG_STAGE_FS];
+    VkShaderModule base = set->mod[CG_STAGE_FS];
+    if (!base || !fs || !fs->refl) return base;
+    uint8_t types[8] = {};
+    uint64_t key = 0;
+    for (int i = 0; i < 8 && i < CG_MAX_COLOR; i++) {
+        types[i] = (uint8_t)format_color_type(color_fmt[i]);
+        key |= (uint64_t)types[i] << (8 * i);
+    }
+    if (!key) return base;   // (every target float: the translation as it is)
+    plat_mutex_lock(&v->typed_lock);
+    for (auto &t : set->fs_typed)
+        if (t.first == key) {
+            VkShaderModule m = t.second;
+            plat_mutex_unlock(&v->typed_lock);
+            return m ? m : base;
+        }
+    // (made under the lock: a few per game, and two builds asking for the same one wait for it)
+    VkShaderModule mod = VK_NULL_HANDLE;
+    char why[200] = "";
+    CgShaderResult *res = stage_typed(*fs, types, why, sizeof why);
+    if (res) {
+        size_t words = 0;
+        const uint32_t *spirv = cg_shader_spirv(res, &words);
+        std::vector<uint32_t> code = with_binding_base(spirv, words, set->binding_base[CG_STAGE_FS]);
+        VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, code.size() * 4, code.data()};
+        VkResult r = vkCreateShaderModule(v->dev, &mi, nullptr, &mod);
+        if (r) snprintf(why, sizeof why, "vkCreateShaderModule failed (%d)", (int)r), mod = VK_NULL_HANDLE;
+        cg_shader_free(res);
+    }
+    if (!mod)
+        vk_log(v, "core: program %u: no pixel stage for integer colour targets (classes %#llx): %s; drawn with float outputs",
+               p->id, (unsigned long long)key, why);
+    set->fs_typed.push_back({key, mod});
+    plat_mutex_unlock(&v->typed_lock);
+    return mod ? mod : base;
 }
 
 void vk_program_release(void *self, Program *p) {

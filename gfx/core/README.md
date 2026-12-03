@@ -318,6 +318,12 @@ plan 2.5 and 2.9), and so does any device with `CgCoreConfig.pipelines` (hos `CO
   never built again on that driver (the draws skip).
 - The log line `core: pipelines (...)` counts the built, failed, faulted and waited-for ones and the build times.
 - Stand-ins (below) draw while a pipeline builds when the device keeps the vertex layout in the key.
+- Integer colour targets: NVN writes a pixel stage's register bits to an integer target whatever the stage computed,
+  and the translation's outputs are float by default, which Vulkan leaves undefined into an integer attachment
+  (KosmicKrisp wrote zeros: Orbitals' lighting channels, an R8UI copy of the stencil, stayed 0 and no deferred light
+  lit anything). A pipeline whose key has integer colour formats takes the pixel stage translated again with those
+  outputs typed (`stage_typed`, `vk_fs_typed`: one module per set of classes, made on first use; `format_color_type`
+  gives a format's class). Not on the shader-object path yet (Not done).
 - `gfx/tests/t_core_pipe.cpp` checks the policy without a GPU: normalisation, the asynchronous and synchronous
   builds, the cache blob, the fault table, the stand-ins' key and their Pipelines.
 - The log line also says how many pipelines the driver found in its cache and how many it compiled (Vulkan 1.3's
@@ -701,5 +707,8 @@ shadow memory mode, the import on the PS5 (its RADV's imports, GPU protection of
 CPU polls: plan 3.12), ASTC kept compressed (BC re-encode), depth and stencil uploads, texture
 arrays, quads and line loops, the fixed-function alpha test, finer barriers and layouts, parallel replay, the
 submission scheduler, the Metal back end; a parallel offline prebuild (it builds one program at a time); stand-ins for
-a native geometry stage. A hoisted (not versioned) index write keeps no copy
+a native geometry stage; typed pixel stages for integer colour targets on the shader-object path (its linked stages
+are made once, with float outputs: an integer target takes what the driver makes of them); integer textures read
+through the stages' float declarations (the bits come through on KosmicKrisp; `CG_SHADER_Q_TEXTURE_INTEGER` is never
+answered). A hoisted (not versioned) index write keeps no copy
 of its bytes, so the first sprite of a pass reads its whole vertex binding.

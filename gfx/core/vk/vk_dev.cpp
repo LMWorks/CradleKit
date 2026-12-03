@@ -672,6 +672,7 @@ int vk_dev_init(Vk *v, const char **why) {
     plat_mutex_init(&v->mem_lock);
     v->mem_lock_init = 1;
     plat_mutex_init(&v->spare_lock);
+    plat_mutex_init(&v->typed_lock);
     v->no_spares = !(getenv("CG_VK_POOL_SPARES") && atoi(getenv("CG_VK_POOL_SPARES")));   // (off unless asked for)
     __atomic_store_n(&v->spare_ready, 1, __ATOMIC_RELEASE);
     v->lazy_pools = !(getenv("CG_VK_LAZY_POOLS") && !atoi(getenv("CG_VK_LAZY_POOLS")));

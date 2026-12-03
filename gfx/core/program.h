@@ -19,6 +19,7 @@ struct StageBin {
     const CgShaderReflection *refl = nullptr;
     uint8_t key[CG_SHADER_KEY_SIZE];
     uint32_t c1_off = 0, c1_size = 0;   // the stage's compiler constants (bank 1) inside code
+    CgShaderStageInfo info{};       // what it was translated with (a typed pixel stage starts from it: stage_typed)
 };
 
 struct Program {
@@ -46,6 +47,13 @@ struct Program {
     char why[160] = "";
     char standin_why[120] = "";
 };
+
+// A pixel stage translated again for colour targets of other classes than float (color_types: CG_SHADER_TYPE_* per
+// target, as format_color_type gives them): the same translation with those outputs typed, so the same bindings as
+// src. NVN's pixel stages write register bits and the target's format says what they are, so the back end asks for one
+// per set of classes a program draws into. Any thread (it reads src only). The caller frees the result
+// (cg_shader_free); NULL with why set when the translation fails
+CgShaderResult *stage_typed(const StageBin &src, const uint8_t color_types[8], char *why, size_t why_size);
 
 // The back end's part of a program build, on the build thread; 0 fails the program
 typedef int (*BuildFn)(void *be_self, Program *p);

@@ -65,8 +65,21 @@ static int translate(StageBin &b, const StageBin &src, const CgShaderStageInfo &
     }
     b.spirv = cg_shader_spirv(b.res, &b.words);
     b.refl = cg_shader_reflection(b.res);
+    b.info = info;
     memcpy(b.key, b.refl->key, CG_SHADER_KEY_SIZE);
     return 1;
+}
+
+CgShaderResult *stage_typed(const StageBin &src, const uint8_t color_types[8], char *why, size_t why_size) {
+    CgShaderStageInfo info = src.info;
+    memcpy(info.color_types, color_types, sizeof info.color_types);
+    CgShaderCode code = {src.control.data(), src.code.data(), (uint32_t)src.code.size(), 0};
+    CgShaderResult *res = nullptr;
+    CgShaderStatus st = cg_shader_translate(&code, &info, nullptr, 0, &res);
+    if (st == CG_SHADER_OK) return res;
+    snprintf(why, why_size, "typed pixel stage: %s: %s", cg_shader_status_name(st), cg_shader_reason(res));
+    if (res) cg_shader_free(res);
+    return nullptr;
 }
 
 // What the pass builder needs of a stage: the uniform banks it reads, and the textures it reads through the pools by

@@ -1338,6 +1338,81 @@ void graphics_c0_test() {
     cg_core_destroy(c);
 }
 
+// Integer colour targets: a pixel stage's outputs are register bits, and the target's format says what they are (the
+// console writes an integer target the bits whatever the stage computed). The stage is translated again with the
+// pass's targets' classes for such a pass: a float output into an integer attachment is undefined in Vulkan (Metal
+// left Orbitals' lighting channels, an R8UI copy of the stencil, at zero, and every deferred light unlit). A stage
+// writing 5, 6, 7, 8 as integers into R8UI, RGBA8UI and R32I targets, then as floats' bits into RGBA8.
+void integer_targets_test(int pipelines) {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.pipelines = pipelines;
+    CgCoreHost hst = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x48] |= 0xf;
+    Stage fi = make_stage(CG_SHADER_FRAGMENT, ph.b, {mov_int(0, 5), mov_int(1, 6), mov_int(2, 7), mov_int(3, 8)});
+    Stage ff = make_stage(CG_SHADER_FRAGMENT, ph.b, {mov_imm(0, 1.0f), mov_imm(1, 0.0f), mov_imm(2, 1.0f), mov_imm(3, 1.0f)});
+    CgStageCode si[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                         {CG_STAGE_FS, fi.ctl.data(), fi.code.data(), (uint32_t)fi.code.size(), (uint32_t)fi.ctl.size()}};
+    CgStageCode sf[2] = {si[0], {CG_STAGE_FS, ff.ctl.data(), ff.code.data(), (uint32_t)ff.code.size(), (uint32_t)ff.ctl.size()}};
+    const uint32_t prog_i = cg_core_program(c, si, 2), prog_f = cg_core_program(c, sf, 2);
+    const uint64_t VB = 3 << 20;
+    const float vtx[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    memcpy(mem + VB, vtx, sizeof vtx);
+    dirty = 1;
+    // (the same program into each format in turn: one translation of the pixel stage per set of classes)
+    static const struct { uint32_t format, bpp, prog_int; } cases[] = {{0x03, 1, 1}, {0x27, 4, 1}, {0x0c, 4, 1}, {0x25, 4, 0}};
+    uint32_t got[4] = {};
+    for (int k = 0; k < 4; k++) {
+        CgImage im = image();
+        im.addr = A(IMG_OFF + (uint64_t)k * 0x10000), im.format = cases[k].format;
+        im.stride = 64 * cases[k].bpp, im.size = 64 * im.stride, im.layer_size = im.size;
+        r.start();
+        CgRecTargets *t = r.put<CgRecTargets>(CG_REC_TARGETS);
+        t->ncolor = 1, t->has_color[0] = 1, t->color[0] = im, t->color_view[0] = whole();
+        CgRecClearColor *cl = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+        cl->slot = 0, cl->mask = 0xf, cl->is_int = cases[k].prog_int;
+        cl->c.u[0] = cl->c.u[1] = cl->c.u[2] = cl->c.u[3] = cases[k].prog_int ? 0x33 : 0;
+        CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+        vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
+        CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+        va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+        CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+        vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+        CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+        vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+        CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = cases[k].prog_int ? prog_i : prog_f, pr->stages = 1 | 2;
+        draw();
+        submit(c);
+        CgCoreFrameStats last;
+        cg_core_stats(c, &last, nullptr);
+        T_EQ_U64(last.draws_skipped, 0);
+        static uint8_t px[64 * 64 * 4];
+        memset(px, 0xee, sizeof px);
+        CgView vw = whole();
+        CgRegion rg = {0, 0, 0, 64, 64, 1};
+        T_CHECK(cg_core_read_image(c, &im, &vw, &rg, px, im.stride, sizeof px));
+        memcpy(&got[k], px + (32 * 64 + 32) * cases[k].bpp, cases[k].bpp);
+    }
+    T_EQ_U64(got[0], 5);            // R8UI: the red register's bits
+    T_EQ_U64(got[1], 0x08070605);   // RGBA8UI: the four registers'
+    T_EQ_U64(got[2], 5);            // R32I
+    T_EQ_U64(got[3], 0xffff00ff);   // RGBA8: floats as before
+    printf("t_core_vk: integer_targets%s: R8UI %u, RGBA8UI %#x, R32I %u, RGBA8 %#x\n", pipelines ? " (pipelines)" : "", got[0],
+           got[1], got[2], got[3]);
+    cg_core_destroy(c);
+}
+
 // Store actions (gfx/core/pass.cpp): a pass that loads the target and never writes it (channel mask 0) is not stored
 // (STORE_OP_NONE), and the target keeps what an earlier pass drew; the next pass that writes it is stored again.
 void store_keep_test() {
@@ -3499,6 +3574,8 @@ int main(void) {
     nvn2_dispatch_counts_test();
     bindless_cbuf_test();
     graphics_c0_test();
+    integer_targets_test(0);
+    integer_targets_test(1);
     store_keep_test();
     handles_test();
     fold_test();

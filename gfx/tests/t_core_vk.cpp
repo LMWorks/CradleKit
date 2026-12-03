@@ -1454,6 +1454,95 @@ void position_invariant_test() {
     printf("t_core_vk: position_invariant: gl_Position %s\n", invariant ? "invariant" : "not invariant");
 }
 
+// A NaN colour under a zero blend weight (nxnative's shaders.md, "A NaN colour under a zero blend weight"): NVN turns
+// on the blender's "zero times anything is zero", so a pixel stage writing NaN with alpha 0 (here a flat generic's, so
+// that no compiler folds it) under SRC_ALPHA / ONE_MINUS_SRC_ALPHA adds nothing; Apple's blender stores the NaN. On
+// Metal devices the translator's NaN guard writes such a float output as 0, and the target keeps its value. An integer
+// target's bits go as they are (its typed outputs are not guarded): a NaN's bits into R32I come out unchanged
+void nan_guard_test(int pipelines) {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.pipelines = pipelines;
+    CgCoreHost hst = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (!c) return;
+    const int apple = strstr(cg_core_device_name(c), "Apple") != nullptr;   // (KosmicKrisp, MoltenVK: the guard)
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_in(1), vh.vtg_pos_out(), vh.vtg_out(0);
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4), ald(4, 0x90, 4), ast(0x80, 4, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x48] |= 0xf;
+    Sph fh = ph;
+    fh.b[0x18] = 0x55;   // generic 0 constant: the colour the vertices carry, NaN red and alpha 0 (known only at run time)
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, fh.b, {ipa(0, 0x80), ipa(1, 0x84), ipa(2, 0x88), ipa(3, 0x8c)});
+    Stage fi = make_stage(CG_SHADER_FRAGMENT, ph.b, {mov_int(0, 0xffc00001u), mov_int(1, 0), mov_int(2, 0), mov_int(3, 0)});
+    CgStageCode sf[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                         {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+    CgStageCode si[2] = {sf[0], {CG_STAGE_FS, fi.ctl.data(), fi.code.data(), (uint32_t)fi.code.size(), (uint32_t)fi.ctl.size()}};
+    const uint32_t prog_f = cg_core_program(c, sf, 2), prog_i = cg_core_program(c, si, 2);
+    const uint64_t VB = 3 << 20;
+    float vtx[3][8] = {{-1, -1, 0, 1, 0, 1, 0.25f, 0}, {3, -1, 0, 1, 0, 1, 0.25f, 0}, {-1, 3, 0, 1, 0, 1, 0.25f, 0}};
+    const uint32_t nan_bits = 0x7fc00000u;
+    for (auto &v : vtx) memcpy(&v[4], &nan_bits, 4);
+    memcpy(mem + VB, vtx, sizeof vtx);
+    dirty = 1;
+    static const struct { uint32_t format, bpp, is_int; } cases[] = {{0x2e, 16, 0}, {0x0c, 4, 1}};   // RGBA32F, R32I
+    uint32_t got[2][4] = {};
+    for (int k = 0; k < 2; k++) {
+        CgImage im = image();
+        im.addr = A(IMG_OFF + (uint64_t)k * 0x40000), im.format = cases[k].format;
+        im.stride = 64 * cases[k].bpp, im.size = 64 * im.stride, im.layer_size = im.size;
+        r.start();
+        CgRecTargets *t = r.put<CgRecTargets>(CG_REC_TARGETS);
+        t->ncolor = 1, t->has_color[0] = 1, t->color[0] = im, t->color_view[0] = whole();
+        CgRecClearColor *cl = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+        cl->slot = 0, cl->mask = 0xf, cl->is_int = cases[k].is_int;
+        for (int ch = 0; ch < 4; ch++) {
+            if (cases[k].is_int) cl->c.u[ch] = 0x33;
+            else cl->c.f[ch] = 0.5f;
+        }
+        CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+        vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
+        CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+        va->first = 0, va->n = 2, va->a[0] = CgVattr{0x2e, 0, 0}, va->a[1] = CgVattr{0x2e, 16, 0};
+        CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+        vst->first = 0, vst->n = 1, vst->stride[0] = 32;
+        CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+        vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+        CgRecState *bl = r.put<CgRecState>(CG_REC_STATE);   // SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ADD for both
+        bl->kind = CG_STATE_BLEND, bl->v[0] = 0, bl->v[1] = 5, bl->v[2] = 6, bl->v[3] = 5, bl->v[4] = 6, bl->v[5] = 1, bl->v[6] = 1;
+        CgRecState *co = r.put<CgRecState>(CG_REC_STATE);
+        co->kind = CG_STATE_COLOR, co->v[0] = 1, co->v[1] = 3, co->v[2] = 8;   // (blending on for target 0)
+        CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = cases[k].is_int ? prog_i : prog_f, pr->stages = 1 | 2;
+        draw();
+        CgRecState *off = r.put<CgRecState>(CG_REC_STATE);
+        off->kind = CG_STATE_COLOR, off->v[0] = 0, off->v[1] = 3, off->v[2] = 8;   // (the next tests' state: no blending)
+        submit(c);
+        CgCoreFrameStats last;
+        cg_core_stats(c, &last, nullptr);
+        T_EQ_U64(last.draws_skipped, 0);
+        static uint8_t px[64 * 64 * 16];
+        memset(px, 0xee, sizeof px);
+        CgView vw = whole();
+        CgRegion rg = {0, 0, 0, 64, 64, 1};
+        T_CHECK(cg_core_read_image(c, &im, &vw, &rg, px, im.stride, sizeof px));
+        memcpy(got[k], px + (32 * 64 + 32) * cases[k].bpp, cases[k].bpp);
+    }
+    float f[4];
+    memcpy(f, got[0], sizeof f);
+    if (apple)   // (other devices' blenders: printed, not checked; they get no guard)
+        for (int ch = 0; ch < 4; ch++) T_CHECK(f[ch] == 0.5f);
+    T_EQ_U64(got[1][0], 0xffc00001u);   // R32I: the register's bits, a NaN's as a float, not guarded
+    printf("t_core_vk: nan_guard%s: RGBA32F %g %g %g %g (0.5 kept: %s), R32I %#x\n", pipelines ? " (pipelines)" : "",
+           f[0], f[1], f[2], f[3], f[0] == 0.5f ? "yes" : "no", got[1][0]);
+    cg_core_destroy(c);
+}
+
 // Store actions (gfx/core/pass.cpp): a pass that loads the target and never writes it (channel mask 0) is not stored
 // (STORE_OP_NONE), and the target keeps what an earlier pass drew; the next pass that writes it is stored again.
 void store_keep_test() {
@@ -3664,6 +3753,8 @@ int main(void) {
     integer_targets_test(0);
     integer_targets_test(1);
     position_invariant_test();
+    nan_guard_test(0);
+    nan_guard_test(1);
     store_keep_test();
     handles_test();
     fold_test();

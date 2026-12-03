@@ -599,6 +599,11 @@ int vk_dev_init(Vk *v, const char **why) {
     // giving the same depth, as Maxwell evaluates it; Metal (KosmicKrisp, MoltenVK) keeps that only for an invariant
     // position, AMD's compiler likewise. Every device but NVIDIA's, whose GPUs evaluate it the same way (Grapnel's rule)
     sh.position_invariant = v->props.vendorID != 0x10de;
+    // Float colour outputs carry no NaN or infinity (NaN as 0, the rest within +-1e30) on Metal devices (nxnative's
+    // shaders.md, "A NaN colour under a zero blend weight"): NVN turns on the blender's "zero times anything is zero",
+    // so a NaN colour under a zero weight adds nothing; Apple's blender stores the NaN. Integer targets' outputs (typed:
+    // vk_fs_typed) are never guarded. Coarser than the console (a NaN written without blending is 0 too)
+    sh.nan_guard = (uint8_t)metal;
     // textures, samplers, storage images and texel buffers through the descriptor pools (vk_pool.cpp)
     sh.texture_pools = 1;
     {   // Storage table candidates per stage: up to the translator's 64 within the device's per-stage SSBO limit.

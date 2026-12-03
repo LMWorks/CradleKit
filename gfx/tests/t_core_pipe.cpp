@@ -65,6 +65,17 @@ void key() {
     T_CHECK(pipe_hash(a) == pipe_hash(b));
     b.attr[0].offset = 4;                            // a read attribute's layout: another pipeline
     T_CHECK(pipe_hash(a) != pipe_hash(b));
+    // an integer attachment never blends (NVN ignores it there, Vulkan forbids it): its enable and equation are dead
+    a = base(), b = base();
+    a.color_fmt[0] = b.color_fmt[0] = 0x03;          // R8UI
+    a.color_fmt[1] = b.color_fmt[1] = 0x09;          // R16I
+    a.blend_en = 0, b.blend_en = 3;
+    pipe_normalize(&a, PS_BLEND | PS_VERTEX, 3), pipe_normalize(&b, PS_BLEND | PS_VERTEX, 3);
+    T_CHECK(b.blend_en == 0);
+    T_CHECK(pipe_hash(a) == pipe_hash(b));
+    b = base(), b.color_fmt[1] = 0x03, b.blend_en = 3;   // mixed: the float attachment 0 keeps its blend
+    pipe_normalize(&b, PS_BLEND | PS_VERTEX, 3);
+    T_CHECK(b.blend_en == 1);
 }
 
 void cache_and_faults(const char *dir) {

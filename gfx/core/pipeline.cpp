@@ -20,11 +20,13 @@ namespace cg {
 
 void pipe_normalize(PipeDesc *d, uint32_t statics, uint32_t vs_inputs) {
     for (uint32_t i = d->ncolor; i < CG_MAX_COLOR; i++) d->color_fmt[i] = 0;
-    uint32_t live = 0;   // attachments the pass has
+    uint32_t live = 0;   // attachments the pass has, and those of them that can blend (integer formats cannot: NVN
+                         // ignores blending there, Vulkan forbids it)
+    uint32_t blendable = 0;
     for (uint32_t i = 0; i < d->ncolor; i++)
-        if (d->color_fmt[i]) live |= 1u << i;
+        if (d->color_fmt[i]) live |= 1u << i, blendable |= format_color_type(d->color_fmt[i]) ? 0 : 1u << i;
     if (statics & PS_BLEND) {
-        d->blend_en &= live;
+        d->blend_en &= blendable;
         for (int i = 0; i < CG_MAX_COLOR; i++)
             if (!(d->blend_en >> i & 1)) memset(d->blend[i], 0, sizeof d->blend[i]);
     } else {

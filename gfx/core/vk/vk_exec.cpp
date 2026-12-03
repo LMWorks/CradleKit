@@ -392,8 +392,15 @@ void set_dynamic(Enc &e) {
     if (d & D_BLEND) {
         VkBool32 en[8];
         VkColorBlendEquationEXT eq[8];
+        uint32_t ints = 0;   // (the pass's integer attachments never blend: pipe_normalize's rule, here for dynamic state)
+        if (e.pass)
+            for (uint32_t i = 0; i < e.pass->ncolor && i < 8; i++)
+                if (e.pass->has_color[i]) {
+                    const Attach &a = e.pass->color[i];
+                    if (format_color_type(a.view.format ? a.view.format : a.img.format)) ints |= 1u << i;
+                }
         for (int i = 0; i < 8; i++) {
-            en[i] = s.blend_en >> i & 1;
+            en[i] = (s.blend_en >> i & 1) && !(ints >> i & 1);
             const uint32_t *b = s.blend[i];
             eq[i] = {blend_factor(b[1]), blend_factor(b[2]), blend_op(b[5]), blend_factor(b[3]), blend_factor(b[4]), blend_op(b[6])};
         }
@@ -1847,7 +1854,7 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
     barrier(e);
     vkCmdBeginRendering(e.cb, &ri);
     e.in_pass = 1, e.pass = &p, e.pass_layers = layers, e.rec_gen++;
-    e.dirty |= D_MISC;   // rasterization samples may differ from the previous pass
+    e.dirty |= D_MISC | D_BLEND;   // rasterization samples may differ from the previous pass, and which attachments blend
     v->cur_in_pass = 1;
 }
 void begin_pass(Enc &e, const Pass &p, const std::vector<Item> &items, size_t begin) {

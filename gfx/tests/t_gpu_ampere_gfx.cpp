@@ -232,6 +232,10 @@ bool open_device(Gh *g, uint32_t i, Dev *d) {
         VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p12};
         p2(g->pd, &pp);
         d->driver = p12.driverID;
+        d->host.no_denorm_flush32 = !p12.shaderDenormFlushToZeroFloat32;
+        d->host.no_denorm_preserve32 = !p12.shaderDenormPreserveFloat32;
+        d->host.no_signed_zero16 = !p12.shaderSignedZeroInfNanPreserveFloat16;
+        d->host.no_signed_zero32 = !p12.shaderSignedZeroInfNanPreserveFloat32;
     }
     d->output_layer = f12.shaderOutputLayer;
     CgShaderHost &h = d->host;
@@ -1502,6 +1506,30 @@ int main() {
                      w[0] = 1, w[1] = 0, w[2] = 0, w[3] = 1;
                      return true;
                  });
+        // FSET / FSETP with .FTZ on subnormal operands (nxnative shaders.md, "Comparisons with .FTZ"): KosmicKrisp
+        // has no DenormFlushToZero mode, so comparisons must flush subnormals explicitly. PIXLD COVMASK = 1 (the
+        // smallest positive subnormal, 1.4e-45f, runtime value so constant propagation cannot fold it); R5 = -subnormal,
+        // R6 = +normal (0x00800001). R0: FSET.NEU.FTZ(R4, 0) = 0; R1: FSET.EQ.FTZ(R5, 0) = 1.0f;
+        // R2: FSET.GT.FTZ(R6, 0) = 1.0f; R3: FSETP.NEU.FTZ(R4, 0) false -> 2 (not 1).
+        {
+            auto iadd3_imm = [](uint64_t rd, uint64_t ra, uint32_t imm) -> Insn {
+                return {0x810 | G7 | rd << 16 | ra << 24 | (uint64_t)imm << 32, RZ | 7ull << 17 | 7ull << 20 | 7ull << 23};
+            };
+            auto fset_ftz = [](uint64_t rd, uint64_t ra, uint64_t cmp) -> Insn {
+                return {0x20a | G7 | rd << 16 | ra << 24 | RZ << 32, cmp << 12 | 1ull << 16 | 7ull << 23};
+            };
+            const Insn fsetp_neu_ftz = {0x20b | G7 | 4ull << 24 | RZ << 32,
+                                        13ull << 12 | 1ull << 16 | 0ull << 17 | 7ull << 20 | 7ull << 23};
+            const Insn mov_p0_1 = {0x802 | 0ull << 12 | 3ull << 16 | 1ull << 32, 0xfull << 8};
+            fragment("fset_ftz", ps_with({}),
+                     {pixld(4, 1), iadd3_imm(5, 4, 0x80000000u), iadd3_imm(6, 4, 0x00800000u),
+                      fset_ftz(0, 4, 13 /* NEU */), fset_ftz(1, 5, 2 /* EQ */), fset_ftz(2, 6, 4 /* GT */),
+                      fsetp_neu_ftz, mov_imm(3, 2), mov_p0_1},
+                     [](uint32_t, uint32_t, int, uint32_t w[4], float *) {
+                         w[0] = 0, w[1] = bits(1.0f), w[2] = bits(1.0f), w[3] = 2;
+                         return true;
+                     });
+        }
         // KILL where generic 0's x < 0 (FSETP.LT P0, R4, 0; @P0 KILL): the left half keeps the clear value; R0-R3 1-4
         fragment("kill", ps_with({{0, 2}}),
                  {ipa(4, 0x80), fsetp_lt0(4), kill_p0(), mov_imm(0, 1), mov_imm(1, 2), mov_imm(2, 3), mov_imm(3, 4)},

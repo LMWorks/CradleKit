@@ -418,6 +418,61 @@ static void early_fragment_tests_test(void) {
     cg_shader_free(r);
 }
 
+// Whether the SPIR-V has an OpConstant of a 32-bit word
+static int has_u32_const(const uint32_t *spv, size_t words, uint32_t v) {
+    for (size_t at = 5; at < words;) {
+        const uint32_t n = spv[at] >> 16;
+        if ((spv[at] & 0xffff) == 43 /* OpConstant */ && n == 4 && spv[at + 3] == v) return 1;
+        if (!n) break;
+        at += n;
+    }
+    return 0;
+}
+
+// .FTZ float comparisons flush subnormals explicitly (exponent mask 0x7f800000), since KosmicKrisp lacks
+// DenormFlushToZero; non-.FTZ comparisons emit no flush (both Ampere and Maxwell).
+static void compare_ftz_test(void) {
+    // Ampere: LDS R4, [RZ]; FSET.NEU[.FTZ] R0, R4, RZ, PT; STS [RZ], R0; EXIT; BRA self
+    for (int ftz = 0; ftz < 2; ftz++) {
+        const uint32_t insns[5][4] = {
+            INSN(0x984ull | G7 | 4ull << 16 | 255ull << 24, 4ull << 9),
+            INSN(0x20aull | G7 | 0ull << 16 | 4ull << 24 | 255ull << 32,
+                 13ull << 12 | ((uint64_t)ftz << 16) | 7ull << 23),
+            INSN(0x388ull | G7 | 255ull << 24 | 0ull << 32, 4ull << 9),
+            INSN(0x94dull | G7, 7ull << 23),
+            {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+        uint8_t ctl[CG_SHADER_CONTROL_SIZE], code[256];
+        make_compute(ctl, insns, 5, code);
+        put32(ctl, 0x64, 16);
+        CgShaderCode c = {ctl, code, 5 * 16, 0};
+        CgShaderResult *r = NULL;
+        T_EQ_U64(cg_shader_translate(&c, NULL, NULL, 0, &r), CG_SHADER_OK);
+        size_t words = 0;
+        const uint32_t *spv = cg_shader_spirv(r, &words);
+        T_CHECK(spv && has_u32_const(spv, words, 0x7f800000u) == ftz);
+        cg_shader_free(r);
+    }
+    // Maxwell (NVN 1 fragment): FSET.NEU[.FTZ] R0, RZ, c[3][0], PT; EXIT; BRA self
+    for (int ftz = 0; ftz < 2; ftz++) {
+        static uint8_t ctl1[CG_SHADER_NVN1_CONTROL_SIZE], area1[0x100];
+        const uint32_t bytes1 = make_nvn1(ctl1, area1, 1, 0x1462);
+        put32(area1, 0x30 + 0x48, 0xf);   // omap: colour target 0
+        // Bundle at 0x80: sched, FSET_cbuf (0x480d | ftz<<7), EXIT, BRA self
+        const uint64_t fset = ((0x480dull | ((uint64_t)ftz << 7)) << 48) | (7ull << 39) | (3ull << 34) |
+                              (7ull << 16) | (255ull << 8);
+        put64(area1, 0x80 + 8, fset);
+        put64(area1, 0x80 + 16, kMaxwellExit[1]);
+        put64(area1, 0x80 + 24, kMaxwellExit[2]);
+        CgShaderCode c1 = {ctl1, area1, bytes1, 0};
+        CgShaderResult *r = NULL;
+        T_EQ_U64(cg_shader_translate(&c1, NULL, NULL, 0, &r), CG_SHADER_OK);
+        size_t words = 0;
+        const uint32_t *spv = cg_shader_spirv(r, &words);
+        T_CHECK(spv && has_u32_const(spv, words, 0x7f800000u) == ftz);
+        cg_shader_free(r);
+    }
+}
+
 int main(void) {
     // The host: every optional feature these translations need (LDTRAM's fragment barycentrics; the 64-bit atomics'
     // are run by t_gpu_ampere_orin on a device that has them)
@@ -498,5 +553,6 @@ int main(void) {
     ampere_tests();
     txq_of_image_test();
     early_fragment_tests_test();
+    compare_ftz_test();
     return T_DONE();
 }

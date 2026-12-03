@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <bit>
+
 #include "shader_recompiler/frontend/maxwell/translate/impl/common_funcs.h"
 
 namespace Shader::Maxwell {
@@ -112,6 +114,19 @@ bool IsCompareOpOrdered(FPCompareOp op) {
     default:
         return true;
     }
+}
+
+// (cradlekit) .FTZ of an F32 operand: a subnormal reads as a zero of its sign. Used by F32
+// comparisons (Ampere FSET/FSETP and Maxwell FSET/FSETP/FCMP) and Ampere FMNMX so .FTZ holds even
+// on hosts without DenormFlushToZero (KosmicKrisp) or in stages that also preserve denorms.
+IR::F32 FlushF32(IR::IREmitter& ir, const IR::F32& value) {
+    if (value.IsImmediate()) {
+        const u32 bits{std::bit_cast<u32>(value.F32())};
+        return (bits & 0x7f800000u) == 0u ? ir.Imm32(std::bit_cast<f32>(bits & 0x80000000u)) : value;
+    }
+    const IR::U32 bits{ir.BitCast<IR::U32>(value)};
+    const IR::U1 sub{ir.IEqual(ir.BitwiseAnd(bits, ir.Imm32(0x7f800000u)), ir.Imm32(0u))};
+    return ir.BitCast<IR::F32>(IR::U32{ir.Select(sub, ir.BitwiseAnd(bits, ir.Imm32(0x80000000u)), bits)});
 }
 
 IR::U1 FloatingPointCompare(IR::IREmitter& ir, const IR::F16F32F64& operand_1,

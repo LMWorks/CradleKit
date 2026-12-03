@@ -10,6 +10,7 @@
 
 #include "shader_recompiler/frontend/ampere/translate.h"
 #include "shader_recompiler/frontend/ampere/translate/visitor.h"
+#include "shader_recompiler/frontend/maxwell/translate/impl/common_funcs.h"
 
 namespace Shader::Ampere {
 namespace {
@@ -108,12 +109,10 @@ IR::F32 SumError(IR::IREmitter& ir, const IR::F32& a, const IR::F32& b, const IR
     return ir.FPAdd(ea, eb, exact);
 }
 
-// .FTZ of an operation the IR's denormal control does not reach (min / max): a subnormal reads as a zero of its sign
+// .FTZ of an operation the IR's denormal control does not reach (min / max, comparisons on hosts without
+// DenormFlushToZero): a subnormal reads as a zero of its sign
 IR::F32 Flush(IR::IREmitter& ir, const IR::F32& v) {
-    const IR::U32 bits{ir.BitCast<IR::U32>(v)};
-    const IR::U1 sub{ir.LogicalAnd(ir.IEqual(ir.BitwiseAnd(bits, ir.Imm32(0x7f800000u)), ir.Imm32(0u)),
-                                   ir.INotEqual(ir.BitwiseAnd(bits, ir.Imm32(0x007fffffu)), ir.Imm32(0u)))};
-    return ir.BitCast<IR::F32>(IR::U32{ir.Select(sub, ir.BitwiseAnd(bits, ir.Imm32(0x80000000u)), bits)});
+    return Maxwell::FlushF32(ir, v);
 }
 
 } // Anonymous namespace
@@ -231,12 +230,21 @@ void Visitor::FloatSet(bool to_predicate) {
     const bool uniform_b{x.Form() == 6 || x.Form() == 7};
     static_cast<void>(uniform_b);
     const auto [a, b]{Second(false)};
+    IR::F32 op_a{GetF(a)}, op_b{GetF(b)};
+    if (x.Bit(80)) {
+        if (!a.IsZero()) {
+            op_a = Flush(ir, op_a);
+        }
+        if (!b.IsZero()) {
+            op_b = Flush(ir, op_b);
+        }
+    }
     const IR::FpControl control{
         .no_contraction = false,
         .rounding = IR::FpRounding::DontCare,
         .fmz_mode = x.Bit(80) ? IR::FmzMode::FTZ : IR::FmzMode::None,
     };
-    const IR::U1 cmp{FloatCompare(ir, GetF(a), GetF(b), x.Bits(76, 4), control)};
+    const IR::U1 cmp{FloatCompare(ir, op_a, op_b, x.Bits(76, 4), control)};
     const IR::U1 p{PredAt(87, 90)};
     const u32 bop{x.Bits(74, 2)};
     if (to_predicate) {

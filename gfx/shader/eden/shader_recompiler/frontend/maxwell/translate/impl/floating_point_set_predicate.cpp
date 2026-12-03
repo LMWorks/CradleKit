@@ -25,8 +25,14 @@ void FSETP(TranslatorVisitor& v, u64 insn, const IR::F32& src_b) {
         BitField<48, 4, FPCompareOp> compare_op;
     } const fsetp{insn};
 
-    const IR::F32 op_a{v.ir.FPAbsNeg(v.F(fsetp.src_a_reg), fsetp.abs_a != 0, fsetp.negate_a != 0)};
-    const IR::F32 op_b = v.ir.FPAbsNeg(src_b, fsetp.abs_b != 0, fsetp.negate_b != 0);
+    IR::F32 op_a{v.ir.FPAbsNeg(v.F(fsetp.src_a_reg), fsetp.abs_a != 0, fsetp.negate_a != 0)};
+    IR::F32 op_b = v.ir.FPAbsNeg(src_b, fsetp.abs_b != 0, fsetp.negate_b != 0);
+    if (fsetp.ftz != 0) {   // (cradlekit)
+        if (fsetp.src_a_reg != IR::Reg::RZ) {
+            op_a = FlushF32(v.ir, op_a);
+        }
+        op_b = FlushF32(v.ir, op_b);
+    }
     const IR::FpControl control{
         .no_contraction = false,
         .rounding = IR::FpRounding::DontCare,

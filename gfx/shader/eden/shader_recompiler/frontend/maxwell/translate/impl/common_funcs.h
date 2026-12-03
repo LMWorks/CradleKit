@@ -23,6 +23,9 @@ namespace Shader::Maxwell {
 // (cradlekit) LOP3.LUT's truth table applied to three words (logic_operation_three_input.cpp)
 [[nodiscard]] IR::U32 ApplyLUT(IR::IREmitter& ir, const IR::U32& a, const IR::U32& b, const IR::U32& c, u64 ttbl);
 
+// (cradlekit) .FTZ of an F32 operand: a subnormal reads as a zero of its sign
+[[nodiscard]] IR::F32 FlushF32(IR::IREmitter& ir, const IR::F32& value);
+
 [[nodiscard]] IR::U1 FloatingPointCompare(IR::IREmitter& ir, const IR::F16F32F64& operand_1,
                                           const IR::F16F32F64& operand_2, FPCompareOp compare_op,
                                           IR::FpControl control = {});

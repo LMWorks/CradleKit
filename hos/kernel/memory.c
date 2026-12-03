@@ -932,8 +932,14 @@ void mem_init(void) {
     const char *fixed = getenv("MEM_AT");
     unsigned long long al = 0, aa = 0, as = 0;
     if (fixed && *fixed) {
-        if (sscanf(fixed, "%llx,%llx,%llx", &al, &aa, &as) != 3 || !reserve_at(al, LOW_SIZE, 1) || !reserve_at(aa, as, 1))
-            rt_fatal("memory: MEM_AT=%s: those ranges are not free here", fixed);
+        if (sscanf(fixed, "%llx,%llx,%llx", &al, &aa, &as) != 3) rt_fatal("memory: MEM_AT=%s: not <low>,<alias>,<size>", fixed);
+        // (the system's own mappings move with each process on macOS: a fresh one may find the ranges free)
+        int low_ok = reserve_at(al, LOW_SIZE, 1), alias_ok = low_ok && reserve_at(aa, as, 1);
+        if (!low_ok || !alias_ok) {
+            rt_log("mem: MEM_AT: the %s range %#llx + %#llx is not free", low_ok ? "alias" : "low",
+                   low_ok ? aa : al, (unsigned long long)(low_ok ? as : LOW_SIZE));
+            reexec_or_fail("MEM_AT's ranges (the capture's layout)");
+        }
         low = al, alias = aa, asize = as;
         alias_page_count = asize / PAGE;
     } else {

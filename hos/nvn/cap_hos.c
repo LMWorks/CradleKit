@@ -390,6 +390,11 @@ int hos_cap_tool(int argc, char **argv) { return cg_cap_tool_main(argc, argv); }
 // Before mem_init: the capture's layout (its META line hos_mem_at) for MEM_AT. 0 when argv is no replay.
 int hos_cap_replay_layout(int argc, char **argv) {
     if (argc < 3 || strcmp(argv[1], "--replay")) return 0;
+    // A process run again for a free address space (memory.c reexec_or_fail) has MEM_AT from the first: it claims the
+    // ranges before anything else is allocated. Reading the capture's start allocates its index and first chunk, whose
+    // freed large blocks macOS's allocator may keep mapped right where the recorded layout lies.
+    const char *again = cfg_get("REEXEC"), *have = getenv("MEM_AT");
+    if (again && atoi(again) > 0 && have && *have) return 1;
     static char meta[4096];
     if (!cg_cap_meta(argv[2], meta, sizeof meta)) {
         fprintf(stderr, "replay: %s is no readable capture\n", argv[2]);

@@ -602,8 +602,11 @@ int vk_dev_init(Vk *v, const char **why) {
     // Float colour outputs carry no NaN or infinity (NaN as 0, the rest within +-1e30) on Metal devices (nxnative's
     // shaders.md, "A NaN colour under a zero blend weight"): NVN turns on the blender's "zero times anything is zero",
     // so a NaN colour under a zero weight adds nothing; Apple's blender stores the NaN. Integer targets' outputs (typed:
-    // vk_fs_typed) are never guarded. Coarser than the console (a NaN written without blending is 0 too)
+    // vk_fs_typed) are never guarded
     sh.nan_guard = (uint8_t)metal;
+    // ... and on the pipeline path only on the float targets a pipeline blends (vk_fs_typed's variants), as the
+    // console: a NaN written without blending stays a NaN there; the G-buffer's 8 unblended targets cost no guard
+    v->nan_guard_blend = metal && v->pipe_mode;
     // textures, samplers, storage images and texel buffers through the descriptor pools (vk_pool.cpp)
     sh.texture_pools = 1;
     {   // Storage table candidates per stage: up to the translator's 64 within the device's per-stage SSBO limit.

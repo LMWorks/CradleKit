@@ -54,7 +54,7 @@ extern thread_local bool g_nvn2_miss_log_this;
 } // namespace Shader::Optimization
 
 // The translator's version: part of every stamp. Raise it with any change to what a translation gives.
-#define CG_SHADER_TRANSLATOR "cradlekit-shader 24 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
+#define CG_SHADER_TRANSLATOR "cradlekit-shader 25 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
 
 using namespace cg_shader;
 
@@ -172,7 +172,7 @@ const Frozen& frozen() {
         z->info = make_host_info(host_desc);
         z->hooks = hooks_set ? hooks : CgShaderHooks{};
         using namespace Shader::Backend::SPIRV;
-        frag_nan_guard = host_desc.nan_guard;
+        frag_nan_guard = false;   // (the guard is the IR pass's alone, GuardFragmentOutputs, per target: not twice)
         position_invariant = host_desc.position_invariant;
         fetch_bounds = host_desc.fetch_bounds;
         fetch_bounds_buffers = host_desc.fetch_bounds_buffers;
@@ -750,6 +750,10 @@ void cg_shader_variant_key(const uint8_t key[CG_SHADER_KEY_SIZE], const CgShader
     s.add(si.primitive_header ? si.primitive_header : &none, si.primitive_header ? CG_SHADER_HEADER_SIZE : 1);
     s.add(&si.local_memory, 4);
     s.add(&si.vertex_pulling, 1);
+    if (si.nan_guard_masked) {   // (keys of stages without it unchanged)
+        const uint8_t g[2] = {si.nan_guard_masked, si.nan_guard_targets};
+        s.add(g, sizeof g);
+    }
     // (the answers in a canonical order)
     std::vector<CgShaderAnswer> a(answers, answers + (answers ? answer_count : 0));
     std::sort(a.begin(), a.end(), [](const CgShaderAnswer& x, const CgShaderAnswer& y) {
@@ -908,7 +912,8 @@ CgShaderStatus cg_shader_translate(const CgShaderCode* code, const CgShaderStage
             uint32_t float_targets = 0;
             for (int i = 0; i < 8; i++)
                 if (si.color_types[i] == CG_SHADER_TYPE_FLOAT) float_targets |= 1u << i;
-            Shader::Optimization::GuardFragmentOutputs(program, float_targets);
+            if (si.nan_guard_masked) float_targets &= si.nan_guard_targets;
+            if (float_targets) Shader::Optimization::GuardFragmentOutputs(program, float_targets);
         }
         phase = "emitting";
         Shader::Backend::Bindings bindings{};

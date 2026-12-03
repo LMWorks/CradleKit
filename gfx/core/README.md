@@ -582,7 +582,10 @@ submitting thread:
 - The translator's host is set from the device (16-bit types, subgroup 32, storage alignment; gl_Position invariant on
   every device but NVIDIA's, for depth-equal passes after a pre-pass with other vertex code; on Metal devices the NaN
   guard on float colour outputs, as Apple's blender stores a NaN colour under a zero blend weight where NVN's adds
-  nothing).
+  nothing). On the pipeline path the guard covers only the float targets a pipeline blends: pixel stages are
+  translated without it (`CgShaderStageInfo.nan_guard_masked`) and `vk_fs_typed` makes a variant per set of blended
+  targets, as it does per set of integer targets; an unblended target stores a NaN as the console does, and the
+  G-buffer's unblended targets pay no guard.
 
 Diagnosis: `CORE_DUMP_FRAME=<n>` with `CORE_DUMP_DIR` (hos) logs every draw of frame n with its state and bindings,
 the schedule, why each pass after a dependency split began (the work and the bytes that met the pass), and leaves the

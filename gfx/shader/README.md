@@ -73,7 +73,8 @@ programs (the HDR tone mapper row) and the meshlet-cull override for listed task
 Grapnel's other per-program policies (the networks left out on AMD, `RX_VK_NETWORK_KEEP`; the Deku web 128-bit load
 inlining on NVIDIA; `RX_VK_REJECT_*`, `RX_VK_LOWER_SKIP`) are the runtime's to apply around the call. What is not game
 specific came over as it is: the storage buffer tables, HMMA as cooperative matrices (`CgShaderHost.cooperative_matrix`),
-the NaN guard (`CgShaderHost.nan_guard`).
+the NaN guard (`CgShaderHost.nan_guard`, on every float target or, with `CgShaderStageInfo.nan_guard_masked`, on
+the targets `nan_guard_targets` names).
 
 **Stack.** The translation recurses as deep as a program's calls nest (each is inlined) and its control flow is
 structured: give the translating threads at least 2 MiB of stack (`shader.h`). Every stage of the four sets below

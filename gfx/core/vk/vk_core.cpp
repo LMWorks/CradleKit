@@ -161,6 +161,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->program_release = vk_program_release, b->vulkan = be_vulkan, b->queue_lock = be_queue_lock;
     b->emulate_geometry = v->emulate_gs;
     b->standins = v->standins;
+    b->fs_guard_by_blend = v->nan_guard_blend;
     b->prebuild_draw = v->pipe_mode ? vk_prebuild_draw : nullptr;
     b->pipe_stats = vk_pipe_stats, b->device_id = be_device_id, b->set_programs = be_set_programs;
     b->object_stats = v->pipe_mode ? nullptr : be_object_stats;

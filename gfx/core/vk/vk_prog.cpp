@@ -419,17 +419,22 @@ int vk_program_build(void *self, Program *p) {
     return 1;
 }
 
-VkShaderModule vk_fs_typed(Vk *v, Program *p, VkProg *set, const uint32_t color_fmt[CG_MAX_COLOR]) {
+VkShaderModule vk_fs_typed(Vk *v, Program *p, VkProg *set, const uint32_t color_fmt[CG_MAX_COLOR], uint32_t blend_en) {
     const StageBin *fs = set->bin[CG_STAGE_FS];
     VkShaderModule base = set->mod[CG_STAGE_FS];
     if (!base || !fs || !fs->refl) return base;
     uint8_t types[8] = {};
     uint64_t key = 0;
+    uint32_t guard = 0;   // (the NaN guard's targets: float ones the pipeline blends; all float ones when blending
+                          // is dynamic and the pipeline does not know)
     for (int i = 0; i < 8 && i < CG_MAX_COLOR; i++) {
         types[i] = (uint8_t)format_color_type(color_fmt[i]);
         key |= (uint64_t)types[i] << (8 * i);
+        if (color_fmt[i] && !types[i] && (!(v->statics & PS_BLEND) || (blend_en >> i & 1))) guard |= 1u << i;
     }
-    if (!key) return base;   // (every target float: the translation as it is)
+    if (!fs->info.nan_guard_masked) guard = 0;   // (the base translation guards as the host says)
+    key |= (uint64_t)guard << 56 | (uint64_t)(guard != 0) << 55;   // (types use bits 0-1 of each byte)
+    if (!key) return base;   // (every target float, none to guard: the translation as it is)
     plat_mutex_lock(&v->typed_lock);
     for (auto &t : set->fs_typed)
         if (t.first == key) {
@@ -440,7 +445,7 @@ VkShaderModule vk_fs_typed(Vk *v, Program *p, VkProg *set, const uint32_t color_
     // (made under the lock: a few per game, and two builds asking for the same one wait for it)
     VkShaderModule mod = VK_NULL_HANDLE;
     char why[200] = "";
-    CgShaderResult *res = stage_typed(*fs, types, why, sizeof why);
+    CgShaderResult *res = stage_typed(*fs, types, (uint8_t)guard, why, sizeof why);
     if (res) {
         size_t words = 0;
         const uint32_t *spirv = cg_shader_spirv(res, &words);
@@ -451,7 +456,7 @@ VkShaderModule vk_fs_typed(Vk *v, Program *p, VkProg *set, const uint32_t color_
         cg_shader_free(res);
     }
     if (!mod)
-        vk_log(v, "core: program %u: no pixel stage for integer colour targets (classes %#llx): %s; drawn with float outputs",
+        vk_log(v, "core: program %u: no pixel stage for its targets' classes and NaN guard (%#llx): %s; drawn with the base one",
                p->id, (unsigned long long)key, why);
     set->fs_typed.push_back({key, mod});
     plat_mutex_unlock(&v->typed_lock);

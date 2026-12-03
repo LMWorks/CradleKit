@@ -233,6 +233,7 @@ struct Vk {
     // The pipeline path (pipeline.h, vk_pipe.cpp): no shader objects, or CgCoreConfig.pipelines. statics: the PS_* the
     // device cannot set dynamically (they are in the key)
     int pipe_mode = 0, has_portability = 0;
+    int nan_guard_blend = 0;   // the NaN guard on the blended float targets only (vk_fs_typed): Metal, pipelines
     uint32_t statics = 0;
     Pipelines *pipes = nullptr;
     PipeFront *pipe_front = nullptr, *standin_front = nullptr;   // the drawing thread's (vk_exec.cpp pipe_get)
@@ -600,7 +601,7 @@ int vk_program_build(void *self, Program *p);
 // integer targets' outputs typed (made on first use, kept with the set). NVN writes a pixel stage's register bits to
 // an integer target whatever the stage computed; a float output into an integer attachment is undefined in Vulkan
 // (KosmicKrisp writes zeros). A translation that fails is logged and draws with the set's own stage
-VkShaderModule vk_fs_typed(Vk *v, Program *p, VkProg *set, const uint32_t color_fmt[CG_MAX_COLOR]);
+VkShaderModule vk_fs_typed(Vk *v, Program *p, VkProg *set, const uint32_t color_fmt[CG_MAX_COLOR], uint32_t blend_en);
 void vk_program_release(void *self, Program *p);
 
 // vk_pool.cpp: the descriptor pools

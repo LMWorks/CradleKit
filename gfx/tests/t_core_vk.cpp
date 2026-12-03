@@ -1530,7 +1530,8 @@ void position_invariant_test() {
 // on the blender's "zero times anything is zero", so a pixel stage writing NaN with alpha 0 (here a flat generic's, so
 // that no compiler folds it) under SRC_ALPHA / ONE_MINUS_SRC_ALPHA adds nothing; Apple's blender stores the NaN. On
 // Metal devices the translator's NaN guard writes such a float output as 0, and the target keeps its value. An integer
-// target's bits go as they are (its typed outputs are not guarded): a NaN's bits into R32I come out unchanged
+// target's bits go as they are (its typed outputs are not guarded): a NaN's bits into R32I come out unchanged. A float
+// target the pipeline does not blend is not guarded either (the console stores the NaN there too): its red is a NaN
 void nan_guard_test(int pipelines) {
     memset(mem, 0, MEM_BYTES);
     dirty = 1;
@@ -1562,9 +1563,10 @@ void nan_guard_test(int pipelines) {
     for (auto &v : vtx) memcpy(&v[4], &nan_bits, 4);
     memcpy(mem + VB, vtx, sizeof vtx);
     dirty = 1;
-    static const struct { uint32_t format, bpp, is_int; } cases[] = {{0x2e, 16, 0}, {0x0c, 4, 1}};   // RGBA32F, R32I
-    uint32_t got[2][4] = {};
-    for (int k = 0; k < 2; k++) {
+    // RGBA32F blended, R32I blended, RGBA32F not blended
+    static const struct { uint32_t format, bpp, is_int, blend; } cases[] = {{0x2e, 16, 0, 1}, {0x0c, 4, 1, 1}, {0x2e, 16, 0, 0}};
+    uint32_t got[3][4] = {};
+    for (int k = 0; k < 3; k++) {
         CgImage im = image();
         im.addr = A(IMG_OFF + (uint64_t)k * 0x40000), im.format = cases[k].format;
         im.stride = 64 * cases[k].bpp, im.size = 64 * im.stride, im.layer_size = im.size;
@@ -1588,7 +1590,7 @@ void nan_guard_test(int pipelines) {
         CgRecState *bl = r.put<CgRecState>(CG_REC_STATE);   // SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ADD for both
         bl->kind = CG_STATE_BLEND, bl->v[0] = 0, bl->v[1] = 5, bl->v[2] = 6, bl->v[3] = 5, bl->v[4] = 6, bl->v[5] = 1, bl->v[6] = 1;
         CgRecState *co = r.put<CgRecState>(CG_REC_STATE);
-        co->kind = CG_STATE_COLOR, co->v[0] = 1, co->v[1] = 3, co->v[2] = 8;   // (blending on for target 0)
+        co->kind = CG_STATE_COLOR, co->v[0] = cases[k].blend, co->v[1] = 3, co->v[2] = 8;   // (blending for target 0)
         CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
         pr->program = cases[k].is_int ? prog_i : prog_f, pr->stages = 1 | 2;
         draw();
@@ -1610,8 +1612,11 @@ void nan_guard_test(int pipelines) {
     if (apple)   // (other devices' blenders: printed, not checked; they get no guard)
         for (int ch = 0; ch < 4; ch++) T_CHECK(f[ch] == 0.5f);
     T_EQ_U64(got[1][0], 0xffc00001u);   // R32I: the register's bits, a NaN's as a float, not guarded
-    printf("t_core_vk: nan_guard%s: RGBA32F %g %g %g %g (0.5 kept: %s), R32I %#x\n", pipelines ? " (pipelines)" : "",
-           f[0], f[1], f[2], f[3], f[0] == 0.5f ? "yes" : "no", got[1][0]);
+    float u[4];
+    memcpy(u, got[2], sizeof u);
+    if (apple) T_CHECK(u[0] != u[0]);   // not blended: the NaN stored (Apple devices draw through pipelines)
+    printf("t_core_vk: nan_guard%s: RGBA32F %g %g %g %g (0.5 kept: %s), R32I %#x, unblended red %g\n",
+           pipelines ? " (pipelines)" : "", f[0], f[1], f[2], f[3], f[0] == 0.5f ? "yes" : "no", got[1][0], u[0]);
     cg_core_destroy(c);
 }
 

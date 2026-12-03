@@ -70,9 +70,11 @@ static int translate(StageBin &b, const StageBin &src, const CgShaderStageInfo &
     return 1;
 }
 
-CgShaderResult *stage_typed(const StageBin &src, const uint8_t color_types[8], char *why, size_t why_size) {
+CgShaderResult *stage_typed(const StageBin &src, const uint8_t color_types[8], uint8_t guard_targets, char *why,
+                            size_t why_size) {
     CgShaderStageInfo info = src.info;
     memcpy(info.color_types, color_types, sizeof info.color_types);
+    if (info.nan_guard_masked) info.nan_guard_targets = guard_targets;
     CgShaderCode code = {src.control.data(), src.code.data(), (uint32_t)src.code.size(), 0};
     CgShaderResult *res = nullptr;
     CgShaderStatus st = cg_shader_translate(&code, &info, nullptr, 0, &res);
@@ -142,6 +144,7 @@ static void build_one(Programs *ps, Program *p) {
             info.task_control = task.present ? task.control.data() : nullptr;
             info.primitive_header = prim.present && prim.code.size() >= CG_SHADER_HEADER_SIZE ? prim.code.data() : nullptr;
         }
+        if (s == CG_STAGE_FS && ps->cfg.fs_guard_by_blend) info.nan_guard_masked = 1;   // (no target: the variants)
         if (s == CG_STAGE_FS && mesh.present && mesh.refl) {   // (after a mesh stage: its per-primitive generics)
             info.per_primitive_generics = mesh.refl->mesh_primitive_generics;
             if (mesh.refl->mesh_topology == 0) info.point_coord_generics = ~mesh.refl->outputs;   // points: the sprite's

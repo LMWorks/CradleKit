@@ -53,7 +53,8 @@ struct Program {
 // src. NVN's pixel stages write register bits and the target's format says what they are, so the back end asks for one
 // per set of classes a program draws into. Any thread (it reads src only). The caller frees the result
 // (cg_shader_free); NULL with why set when the translation fails
-CgShaderResult *stage_typed(const StageBin &src, const uint8_t color_types[8], char *why, size_t why_size);
+CgShaderResult *stage_typed(const StageBin &src, const uint8_t color_types[8], uint8_t guard_targets, char *why,
+                            size_t why_size);
 
 // The back end's part of a program build, on the build thread; 0 fails the program
 typedef int (*BuildFn)(void *be_self, Program *p);
@@ -64,6 +65,9 @@ struct ProgramsConfig {
     int depth_zero, sync;
     int emulate_geometry;    // geometry stages through the emulation (the back end's choice)
     int standins;            // also translate each vertex stage's vertex-pulling form (the back end's stand-ins)
+    // pixel stages translated without the NaN guard (CgShaderStageInfo.nan_guard_masked, no targets): the back end
+    // makes a variant guarding the float targets a pipeline blends (stage_typed)
+    int fs_guard_by_blend;
     BuildFn build;
     ReleaseFn release;
     void *be_self;

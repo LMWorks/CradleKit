@@ -321,7 +321,8 @@ CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const ch
     c->cfg.cache_dir = c->cache_dir.empty() ? nullptr : c->cache_dir.c_str();   // (the caller's string may go)
     if (!cfg->no_manifest) c->manifest = manifest_open(c->cfg.cache_dir, manifest_log);
     ProgramsConfig pc = {cfg->depth_mode_zero, cfg->sync_pipelines, c->be ? c->be->emulate_geometry : 0,
-                         c->be ? c->be->standins : 0, bf, rf, bs, prog_log, c->manifest};
+                         c->be ? c->be->standins : 0, c->be ? c->be->fs_guard_by_blend : 0, bf, rf, bs, prog_log,
+                         c->manifest};
     c->progs = programs_new(pc);
     if (c->be && c->be->set_programs) c->be->set_programs(c->be->self, c->progs);
     core_log(c, "core: made: device %s, memory %s, passes: target merge %s, hoist %s, clear as load %s, versions %s, "

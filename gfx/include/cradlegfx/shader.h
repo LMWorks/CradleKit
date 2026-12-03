@@ -103,6 +103,11 @@ typedef struct CgShaderStageInfo {
     // fragment: the fixed-function alpha test, CompareFunction + 1 as NVN numbers it (0: none), and its reference
     uint8_t alpha_test;
     uint8_t early_fragment_tests;   // fragment: force early depth and stencil tests
+    // fragment on a host with nan_guard: 1 guards only the float targets nan_guard_targets names (bit i: target i;
+    // those a pipeline blends, where NVN's blender drops a NaN under a zero weight and Apple's stores it), 0 every
+    // float target
+    uint8_t nan_guard_masked;
+    uint8_t nan_guard_targets;
     // last pre-rasterisation stage: depth from NVN's -1..1 to Vulkan's 0..1 (the renderer's depth mode)
     uint8_t depth_minus_one_to_one;
     uint8_t input_topology;        // geometry: CG_SHADER_POINTS...

@@ -1476,7 +1476,7 @@ static const GfxExecFrame *core_exec_frame(void) {
     cg_core_stats(core, NULL, &t);
     exec.passes = t.passes, exec.draws_seen = t.draws, exec.draws = t.draws - t.draws_skipped;
     exec.clears = t.clears_load + t.clears_in_pass, exec.copies = t.transfers, exec.dispatches = t.dispatches;
-    exec.submits = t.submits;
+    exec.submits = t.submits, exec.gpu_ns = t.gpu_ns;
     return &exec;
 }
 static int core_device_text(char *buf, size_t n) {

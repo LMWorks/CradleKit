@@ -159,6 +159,7 @@ typedef struct {
     uint64_t fb_draws, fb_barriers, fb_restarts, fb_layouts;   // feedback loops: draws sampling a written target of
                                                                // their pass, in-pass barriers, pass restarts, layout
                                                                // transitions
+    uint64_t gpu_ns;          // GPU time of the submissions found done (0: the back end does not time them)
 } GfxExecFrame;
 
 // NVN capture (cap_dkb.c, CradleKit gfx/cap): what only the GPU holds when a capture starts goes to these callbacks

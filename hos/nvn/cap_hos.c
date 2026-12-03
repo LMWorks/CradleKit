@@ -533,6 +533,7 @@ static void counters(void *self, CgCapCounters *c) {
     GfxExecFrame now = *f;
     c->passes = delta(now.passes, prev.passes), c->draws = delta(now.draws, prev.draws);
     c->dispatches = delta(now.dispatches, prev.dispatches), c->copies = delta(now.copies, prev.copies);
+    c->gpu_ns = delta(now.gpu_ns, prev.gpu_ns);   // after finish: every submission of the frame timed
     extra[0] = delta(now.clears, prev.clears), extra[1] = delta(now.submits, prev.submits);
     c->n_extra = 2, c->extra_names = extra_names, c->extra = extra;
     prev = now;

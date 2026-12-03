@@ -575,7 +575,8 @@ submitting thread:
   encoder's bound state carry over batches, and `hos/nvn/gfx_core.c` hands the last state to captures.
 - The staging ring is 256 MiB; a batch that needs more (the first one sends every pool whole) is submitted in parts.
   Buffer-to-image copies whose source offset is not a multiple of the texel size go through it too.
-- The translator's host is set from the device (16-bit types, subgroup 32, storage alignment).
+- The translator's host is set from the device (16-bit types, subgroup 32, storage alignment; gl_Position invariant on
+  every device but NVIDIA's, for depth-equal passes after a pre-pass with other vertex code).
 
 Diagnosis: `CORE_DUMP_FRAME=<n>` with `CORE_DUMP_DIR` (hos) logs every draw of frame n with its state and bindings,
 the schedule, why each pass after a dependency split began (the work and the bytes that met the pass), and leaves the

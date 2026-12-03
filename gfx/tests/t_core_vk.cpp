@@ -1413,6 +1413,47 @@ void integer_targets_test(int pipelines) {
     cg_core_destroy(c);
 }
 
+// Whether the SPIR-V decorates its BuiltIn Position variable Invariant (OpDecorate 71: BuiltIn 11 Position 0, Invariant 18)
+int position_is_invariant(const uint32_t *spv, size_t words) {
+    std::vector<uint32_t> pos, inv;
+    for (size_t at = 5; spv && at < words;) {
+        const uint32_t len = spv[at] >> 16;
+        if (!len) break;
+        if ((spv[at] & 0xffff) == 71 && len >= 3) {
+            if (spv[at + 2] == 11 && len >= 4 && spv[at + 3] == 0) pos.push_back(spv[at + 1]);
+            if (spv[at + 2] == 18) inv.push_back(spv[at + 1]);
+        }
+        at += len;
+    }
+    for (uint32_t p : pos)
+        for (uint32_t i : inv)
+            if (p == i) return 1;
+    return 0;
+}
+
+// Position invariance (nxnative's shaders.md, "Position invariance across shaders"): a depth pre-pass and a later pass
+// with other vertex code and depth EQUAL rely on the same position math giving the same depth, as on Maxwell; Metal
+// gives it only for a position marked invariant. The core's translator host (from the device) decorates gl_Position
+// Invariant on every device but NVIDIA's, whose GPUs evaluate the same math the same way
+void position_invariant_test() {
+    CgCore *c = make(0);   // (the translator's host is the device's from here on)
+    if (!c) return;
+    const int nvidia = strstr(cg_core_device_name(c), "NVIDIA") != nullptr;
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    CgShaderCode code = {vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), 0};
+    CgShaderResult *res = nullptr;
+    T_EQ_U64(cg_shader_translate(&code, nullptr, nullptr, 0, &res), CG_SHADER_OK);
+    size_t words = 0;
+    const uint32_t *spv = cg_shader_spirv(res, &words);
+    const int invariant = position_is_invariant(spv, words);
+    T_EQ_U64(invariant, !nvidia);
+    cg_shader_free(res);
+    cg_core_destroy(c);
+    printf("t_core_vk: position_invariant: gl_Position %s\n", invariant ? "invariant" : "not invariant");
+}
+
 // Store actions (gfx/core/pass.cpp): a pass that loads the target and never writes it (channel mask 0) is not stored
 // (STORE_OP_NONE), and the target keeps what an earlier pass drew; the next pass that writes it is stored again.
 void store_keep_test() {
@@ -3622,6 +3663,7 @@ int main(void) {
     graphics_c0_test();
     integer_targets_test(0);
     integer_targets_test(1);
+    position_invariant_test();
     store_keep_test();
     handles_test();
     fold_test();

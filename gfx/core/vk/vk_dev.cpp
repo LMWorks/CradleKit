@@ -594,6 +594,11 @@ int vk_dev_init(Vk *v, const char **why) {
     sh.no_signed_zero16 = !p12.shaderSignedZeroInfNanPreserveFloat16;
     sh.no_signed_zero32 = !p12.shaderSignedZeroInfNanPreserveFloat32;
     sh.fetch_bounds = v->props.vendorID != 0x10de;   // NVIDIA's GPUs answer out-of-bounds fetches with zero themselves
+    // gl_Position decorated Invariant (nxnative's shaders.md, "Position invariance across shaders"): a depth pre-pass
+    // and a later pass with other vertex code and depth EQUAL (Unreal's base pass) rely on the same position math
+    // giving the same depth, as Maxwell evaluates it; Metal (KosmicKrisp, MoltenVK) keeps that only for an invariant
+    // position, AMD's compiler likewise. Every device but NVIDIA's, whose GPUs evaluate it the same way (Grapnel's rule)
+    sh.position_invariant = v->props.vendorID != 0x10de;
     // textures, samplers, storage images and texel buffers through the descriptor pools (vk_pool.cpp)
     sh.texture_pools = 1;
     {   // Storage table candidates per stage: up to the translator's 64 within the device's per-stage SSBO limit.

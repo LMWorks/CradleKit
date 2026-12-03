@@ -301,7 +301,7 @@ static int ensure_buf(Vk *v, VkBuffer *b, Alloc *a, uint64_t *size, uint64_t nee
     VkBuffer nb = vk_buffer(v, s, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &na);
     if (!nb) return 0;
     if (old_b) {
-        if (v->cur_frame >= 0 && v->cur_frame < Vk::NFRAMES) {
+        if (v->cur_frame >= 0 && v->cur_frame < Vk::NBATCH) {
             v->frames[v->cur_frame].retired.push_back({old_b, old_a});
         } else {
             vk_idle(v);

@@ -258,11 +258,12 @@ struct Vk {
     // caller set in wait_why (WAIT_*), logged every 60 presents
     enum { WAIT_OTHER, WAIT_POOL, WAIT_RING, WAIT_THROTTLE, WAIT_CMD, WAIT_STAGING, WAIT_READBACK, WAIT_KINDS };
     int wait_stats = 0, wait_why = WAIT_OTHER;
+    int heavy_passes = 0;   // the throttle holds back a batch of many passes too (Metal-backed drivers), not only a long one
     uint64_t wait_n[WAIT_KINDS] = {}, wait_ns[WAIT_KINDS] = {}, wait_presents = 0;
     // The parts (Cmd): seq_tl counts their submits (seq_submitted the last), cmds the command buffers (at most CMD_MAX,
     // cur_cmd the one being recorded, -1 none); cmd_waits: a part had to wait for the oldest (all in use), cmd_peak:
     // the most parts in flight seen. gpu_acc: the GPU time of the parts read so far of batch gpu_acc_fence
-    static const int CMD_MAX = 8;
+    static const int CMD_MAX = 24;   // (above NBATCH: a batch of several parts still finds one free)
     VkSemaphore seq_tl = VK_NULL_HANDLE;
     uint64_t seq_submitted = 0;
     std::vector<Cmd> cmds;
@@ -298,9 +299,11 @@ struct Vk {
     std::vector<std::vector<uint8_t>> snap_free;   // snapshots' buffers for reuse (under rblock)
     volatile int32_t has_readbacks = 0;
     uint64_t readbacks_dropped = 0, readback_bytes_kept = 0;   // never queued (no buffer, no staging); CPU bytes kept
-    // frames in flight
-    static const int NFRAMES = 3;
-    Frame frames[NFRAMES];
+    // NFRAMES: the presents in flight (their semaphores and command buffers). The batches in flight (frames: each one's
+    // descriptor pools and retired buffers, waited for when the ring comes round) are NBATCH: an Unreal frame sends
+    // ~13 batches, and a ring of 3 made the CPU wait for the batch 3 back, before the GPU ran this frame's work
+    static const int NFRAMES = 3, NBATCH = 16;
+    Frame frames[NBATCH];
     int cur = 0;
     int cur_frame = -1;            // frame slot currently being encoded (-1 outside vk_execute)
     uint64_t flush_gen = 0;        // incremented by flush_midbatch so vk_execute re-binds dynamic/pipeline state

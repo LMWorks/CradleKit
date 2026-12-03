@@ -888,7 +888,7 @@ void push_consts(Enc &e, const VkProg *vp) {
 
 // Allocate a per-frame descriptor set for a program whose set 0 exceeds maxPushDescriptors (reset on frame reuse/flush)
 VkDescriptorSet alloc_set0(Vk *v, VkDescriptorSetLayout layout) {
-    if (v->cur_frame < 0 || v->cur_frame >= Vk::NFRAMES || !layout) return VK_NULL_HANDLE;
+    if (v->cur_frame < 0 || v->cur_frame >= Vk::NBATCH || !layout) return VK_NULL_HANDLE;
     Frame &f = v->frames[v->cur_frame];
     for (int attempt = 0; attempt < 2; attempt++) {
         while (f.desc_pool_cur < f.desc_pools.size()) {
@@ -2275,7 +2275,7 @@ static std::vector<Snap> snaps;   // diagnosis only (CORE_DUMP_FRAME): never on 
 void vk_execute(Vk *v, Batch &b) {
     int fi = v->cur;
     Frame &f = v->frames[fi];
-    v->cur = (v->cur + 1) % Vk::NFRAMES;
+    v->cur = (v->cur + 1) % Vk::NBATCH;
     v->wait_why = Vk::WAIT_RING;
     vk_wait(v, f.fence);   // the frame's descriptor pools and retired buffers are free
     v->wait_why = Vk::WAIT_OTHER;

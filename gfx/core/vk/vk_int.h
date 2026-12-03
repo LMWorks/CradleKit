@@ -475,7 +475,9 @@ void vk_present_acquire(Vk *v);   // the present's waits (fence, swapchain image
 void vk_present(Vk *v, Img *src, const int crop[4]);
 
 // vk_mem.cpp
-void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags);
+void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBuf *prepared = nullptr);
+// A CPU-visible pool's guest pages placed or imported ahead of its add (any thread; NULL: nothing to do ahead)
+PoolBuf *vk_mem_pool_prepare(Vk *v, uint64_t addr, uint64_t size, uint32_t flags);
 void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence);   // fence UINT64_MAX: all work submitted
 const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size);   // metadata lookup only (never allocates VkBuffer)
 const PoolBuf *vk_mem_buf(Vk *v, uint64_t addr, uint64_t size);    // buffer lookup (materializes VkBuffer on first use)

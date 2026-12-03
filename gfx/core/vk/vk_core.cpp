@@ -34,7 +34,12 @@ static int be_read_image(void *self, const CgImage *img, const CgView *view, con
                          uint64_t row, uint64_t bytes) {
     return vk_img_read(V(self), img, view, r, dst, row, bytes);
 }
-static void be_pool_add(void *self, uint64_t addr, uint64_t size, uint32_t flags) { vk_mem_pool_add(V(self), addr, size, flags); }
+static void be_pool_add(void *self, uint64_t addr, uint64_t size, uint32_t flags, void *prepared) {
+    vk_mem_pool_add(V(self), addr, size, flags, (PoolBuf *)prepared);
+}
+static void *be_pool_prepare(void *self, uint64_t addr, uint64_t size, uint32_t flags) {
+    return vk_mem_pool_prepare(V(self), addr, size, flags);
+}
 static void be_pool_remove(void *self, uint64_t addr, uint64_t fence) { vk_mem_pool_remove(V(self), addr, fence); }
 static void be_pool_map(void *self, const VirtMap *m, uint64_t vaddr, uint64_t size) { vk_mem_virt_map(V(self), m, vaddr, size); }
 static void be_written(void *self, uint64_t addr, uint64_t size) { V(self)->host_written.push_back(CgRange{addr, size}); }
@@ -136,6 +141,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->present_acquire = be_present_acquire;
     b->read_image = be_read_image, b->pool_add = be_pool_add, b->pool_remove = be_pool_remove, b->written = be_written;
     b->memory_changing = be_memory_changing;
+    b->pool_prepare = be_pool_prepare;
     b->write_back = be_write_back;
     b->may_write_back = be_may_write_back;
     b->cpu_visible = be_cpu_visible;

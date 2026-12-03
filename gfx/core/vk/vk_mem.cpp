@@ -440,9 +440,24 @@ static int materialize_pool(Vk *v, PoolBuf &p) {
     return 1;
 }
 
-void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags) {
+// (no shared state: new objects, the platform's memory calls and Vk's fixed fields; vk_mem_pool_prepare's thread may
+// be any. The told counters are racy logging only)
+PoolBuf *vk_mem_pool_prepare(Vk *v, uint64_t addr, uint64_t size, uint32_t flags) {
+    if (!(flags & CG_POOL_CPU_VISIBLE) || (flags & CG_POOL_TEXTURE_ONLY) || v->mem_mode != CG_MEM_IMPORT || !v->no_spares)
+        return nullptr;   // (spares are taken at the add, under the lock)
+    PoolBuf *p = new PoolBuf();
+    p->addr = addr, p->size = size, p->cpu_visible = 1;
+    if (back_placed(v, *p) || back_imported(v, *p)) return p;
+    delete p;
+    return nullptr;
+}
+
+void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBuf *prepared) {
     for (const PoolBuf &p : v->pools)
-        if (p.addr == addr) return;
+        if (p.addr == addr) {
+            if (prepared) pool_release(v, *prepared), delete prepared;   // (a placed map undone: the bytes kept)
+            return;
+        }
     PoolBuf p{};
     p.addr = addr, p.size = size;
     p.cpu_visible = (flags & CG_POOL_CPU_VISIBLE) != 0;
@@ -451,10 +466,12 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags) {
     // IMPORT: a CPU-visible pool backed by its guest pages now, while the game does not use it yet (a placed map
     // copies the bytes, then maps over them). Texture-only pools stay lazy copies.
     PoolBuf sp;
-    const int spared = p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT && spare_take(v, addr, size, p, &sp);
+    const int spared = !prepared && p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT &&
+                       spare_take(v, addr, size, p, &sp);
     if (spared) p = sp;   // (its buffer over the same pages: placed or imported as before)
-    const int backed = spared || (p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT &&
-                                  (back_placed(v, p) || back_imported(v, p)));
+    if (prepared) p = *prepared, p.texture_only = (flags & CG_POOL_TEXTURE_ONLY) != 0, delete prepared;
+    const int backed = spared || prepared || (p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT &&
+                                              (back_placed(v, p) || back_imported(v, p)));
     if (backed) p.need_full = 0;
     size_t i = 0;
     while (i < v->pools.size() && v->pools[i].addr < addr) i++;

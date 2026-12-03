@@ -282,7 +282,7 @@ typedef struct {
     union {
         struct { CgImage img; CgView view; } tex;
         CgSampler samp;
-        struct { uint64_t addr, size; uint32_t flags; } range;   // (flags: PEND_POOL's)
+        struct { uint64_t addr, size; uint32_t flags; void *prepared; } range;   // (flags, prepared: PEND_POOL's)
     } u;
 } PendOp;
 static PlatMutex pend_mu = PLAT_MUTEX_INIT;
@@ -320,7 +320,8 @@ static void pend_apply(void) {
         if (o->kind == PEND_TEXTURE) cg_core_texture(c, o->id, &o->u.tex.img, &o->u.tex.view);
         else if (o->kind == PEND_TEXTURE_GONE) cg_core_texture(c, o->id, NULL, NULL);
         else if (o->kind == PEND_SAMPLER) cg_core_sampler(c, o->id, &o->u.samp);
-        else if (o->kind == PEND_POOL) cg_core_pool_add_flags(c, o->u.range.addr, o->u.range.size, o->u.range.flags);
+        else if (o->kind == PEND_POOL)
+            cg_core_pool_add_prepared(c, o->u.range.addr, o->u.range.size, o->u.range.flags, o->u.range.prepared);
         else cg_core_written(c, o->u.range.addr, o->u.range.size);
     }
     pend_applied += n;
@@ -1203,21 +1204,34 @@ static int core_pool_init(pool_t *p) {
     // later from the queue, the copy raced the game's first writes, and the bytes written between the copy and the map
     // were lost. Unreal writes shader code into a pool right after making it; Orbitals' shelter then had programs of
     // zeros or old texels that failed to translate, and their draws were skipped.
+    // So the core places or imports the pages here, on the game's thread and without the submit lock
+    // (cg_core_pool_prepare), and only the add is queued. A pool the core would back but cannot prepare ahead (spare
+    // pools on) is added now under the lock. In MIRROR the copy takes the pages' bytes when it is made, later, and
+    // the write watch has every write since: queued as the rest.
+    void *prepared = NULL;
     if ((flags & CG_POOL_CPU_VISIBLE) && !(flags & CG_POOL_TEXTURE_ONLY)) {
-        submit_lock();
-        cg_core_pool_add_flags(c, (uint64_t)(uintptr_t)p->mem, p->size, flags);
-        plat_mutex_unlock(&submit_mu);
-        return 1;
+        static int mode = -1;
+        if (mode < 0) {
+            CgCoreMemInfo mi;
+            memset(&mi, 0, sizeof mi);
+            cg_core_mem_info(c, &mi);
+            mode = (int)mi.mode;
+        }
+        if (mode == CG_MEM_IMPORT && !(prepared = cg_core_pool_prepare(c, (uint64_t)(uintptr_t)p->mem, p->size, flags))) {
+            submit_lock();
+            cg_core_pool_add_flags(c, (uint64_t)(uintptr_t)p->mem, p->size, flags);
+            plat_mutex_unlock(&submit_mu);
+            return 1;
+        }
     }
-    // The others are queued, as the game's movie threads make pools every frame while a submit holds the lock; its
-    // finalize, the next submit and any other holder of the lock apply it first
-    {
-        PendOp o;
-        memset(&o, 0, sizeof o);
-        o.kind = PEND_POOL;
-        o.u.range.addr = (uint64_t)(uintptr_t)p->mem, o.u.range.size = p->size, o.u.range.flags = flags;
-        pend_push(&o);
-    }
+    // Queued, as the game's movie threads make pools every frame while a submit holds the lock; its finalize, the next
+    // submit and any other holder of the lock apply it first
+    PendOp o;
+    memset(&o, 0, sizeof o);
+    o.kind = PEND_POOL;
+    o.u.range.addr = (uint64_t)(uintptr_t)p->mem, o.u.range.size = p->size, o.u.range.flags = flags;
+    o.u.range.prepared = prepared;
+    pend_push(&o);
     return 1;
 }
 // The GPU work submitted before the game finalized the pool is waited for here, without the submit lock: the removal

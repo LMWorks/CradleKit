@@ -378,6 +378,13 @@ enum {
 // submitted before it; when it returns the pool's guest pages hold the GPU's last writes and are the game's again.
 int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible);
 int cg_core_pool_add_flags(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags);
+// The pool's memory made ready now, on the calling thread and without the front end's lock: an IMPORT pool's guest
+// pages placed or imported (a placed map copies the bytes the pages hold now, so the game's next writes land in it).
+// NULL when there is nothing to do ahead (other pools, other modes). Then cg_core_pool_add_prepared adds it, in command
+// order with the rest, under the lock; a preparation the add finds no use for (a pool there already) is released. Only
+// for a new pool's storage: preparing over a live pool's pages replaces its map.
+void *cg_core_pool_prepare(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags);
+int cg_core_pool_add_prepared(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags, void *prepared);
 void cg_core_pool_remove(CgCore *c, uint64_t addr);
 // The same, for a front end that knows no work submitted after fence (a cg_core_submit value) uses the pool, as NVN
 // requires of a finalized pool: only the work up to fence is waited for, so the removal does not wait for batches

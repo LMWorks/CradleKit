@@ -313,7 +313,7 @@ CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const ch
         bf = c->be->program_build, rf = c->be->program_release, bs = c->be->self;
     }
     if (c->be && !cfg->no_version && !cfg->no_hoist) {
-        c->be->pool_add(c->be->self, SCRATCH_BASE, SCRATCH_SLOT_BYTES * SCRATCH_SLOTS, 0);
+        c->be->pool_add(c->be->self, SCRATCH_BASE, SCRATCH_SLOT_BYTES * SCRATCH_SLOTS, 0, nullptr);
         c->scratch = 1;
     }
     plat_mutex_init(&c->prebuild_m);
@@ -413,6 +413,13 @@ uint64_t cg_core_pool_resolve(CgCore *c, uint64_t addr, uint64_t size) {
 }
 
 int cg_core_pool_add_flags(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags) {
+    return cg_core_pool_add_prepared(c, addr, size, flags, nullptr);
+}
+void *cg_core_pool_prepare(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags) {
+    if ((flags & CG_POOL_VIRTUAL) || !c || !c->be || !c->be->pool_prepare) return nullptr;
+    return c->be->pool_prepare(c->be->self, addr, size, flags);
+}
+int cg_core_pool_add_prepared(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags, void *prepared) {
     if (flags & CG_POOL_VIRTUAL) {   // no memory of its own: the core's map alone
         plat_mutex_lock(&c->virt.lock);
         c->virt.pool_add(addr, size, flags);
@@ -423,7 +430,7 @@ int cg_core_pool_add_flags(CgCore *c, uint64_t addr, uint64_t size, uint32_t fla
     plat_mutex_lock(&c->virt.lock);
     c->pool_size[addr] = size;
     plat_mutex_unlock(&c->virt.lock);
-    if (c->be) c->be->pool_add(c->be->self, addr, size, flags);
+    if (c->be) c->be->pool_add(c->be->self, addr, size, flags, prepared);
     return 1;
 }
 int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible) {

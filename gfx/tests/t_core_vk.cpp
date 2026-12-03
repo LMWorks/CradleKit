@@ -2819,6 +2819,49 @@ void spare_pools() {
 }
 
 
+// A pool prepared ahead (cg_core_pool_prepare: its pages placed or imported on the calling thread, no lock), then added
+// from the front end's queue: the game's writes between the two are in it, and the GPU reaches them. (A preparation over a
+// live pool's pages would replace its map: NVN never makes a pool over one, and the front end prepares new pools only.)
+void prepared_pool_test() {
+    const uint64_t PN = 2 << 20;
+    uint64_t at = 0;
+    if (!plat_mem_reserve_in(1ull << 39, 1ull << 40, PN, 1 << 16, 1, &at) || !plat_mem_commit(at, PN)) {
+        printf("t_core_vk: prepared pools: no watched platform memory: not tried\n");
+        return;
+    }
+    uint8_t *g = (uint8_t *)(uintptr_t)at;
+    for (int no_placed = 0; no_placed < 2; no_placed++) {
+        memset(g, 0x22, PN);
+        watch_drain(at, PN);
+        CgCore *c = make_mem(CG_MEM_IMPORT, no_placed, watched_written);
+        CgCoreMemInfo mi;
+        memset(&mi, 0, sizeof mi), cg_core_mem_info(c, &mi);
+        if (mi.mode != CG_MEM_IMPORT) {
+            printf("t_core_vk: prepared pools: import not taken on this device\n");
+            cg_core_destroy(c);
+            break;
+        }
+        void *prep = cg_core_pool_prepare(c, at, PN, CG_POOL_CPU_VISIBLE);
+        if (!prep) {
+            printf("t_core_vk: prepared pools: nothing prepared (%s)\n", no_placed ? "import" : "placed");
+            cg_core_destroy(c);
+            continue;
+        }
+        g[100] = 0x41;   // (the game's write after the preparation, before the add)
+        cg_core_pool_add_prepared(c, at, PN, CG_POOL_CPU_VISIBLE, prep);
+        memset(&mi, 0, sizeof mi), cg_core_mem_info(c, &mi);
+        T_EQ_U64(mi.pools_placed + mi.pools_imported, 1);
+        T_EQ_U64(g[100], 0x41);
+        int up = 0;
+        T_EQ_U64(round_trip(c, g, &up), 1);
+        cg_core_pool_remove(c, at);
+        T_EQ_U64(g[100], 0x41);
+        cg_core_destroy(c);
+        printf("t_core_vk: prepared pools (%s): the writes between preparation and add kept, the GPU reaches them\n",
+               no_placed ? "imported" : "placed");
+    }
+}
+
 // ---- the readbacks' order against the CPU (gfx/core/README.md, "Memory"): newer CPU writes win
 
 uint64_t submit_nowait(CgCore *c) {
@@ -3252,7 +3295,7 @@ void storage_writes_test() {
     T_CHECK(be != nullptr);
     if (!be) return;
     cg::Vk *v = (cg::Vk *)be->self;
-    be->pool_add(be->self, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE);
+    be->pool_add(be->self, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
     cg::Img *im[3];
     for (int i = 0; i < 3; i++) {
         CgImage d = image();
@@ -3368,6 +3411,7 @@ int main(void) {
     streamed_mip_test();
     mem_modes();
     spare_pools();
+    prepared_pool_test();
     readback_order(CG_MEM_MIRROR);
     readback_order(CG_MEM_IMPORT);
     pool_remove_after_test(CG_MEM_MIRROR);

@@ -581,10 +581,16 @@ int hos_cap_replay(int argc, char **argv) {
     image_size();
     r_argc = argc, r_argv = argv;
 #ifdef __APPLE__
-    // AppKit runs the window's events on the process's main thread only (boot.c rt_boot)
-    if (!plat_thread_spawn(replay_thread, NULL, "replay", 0)) rt_fatal("replay: cannot start the replay thread");
-    gfx_window_main_thread();
-    return 0;
+    // AppKit runs the window's events on the process's main thread only (boot.c rt_boot): with a window, the replay
+    // runs on a thread of its own and the main thread runs them (the window library set up first, or its event loop
+    // returns at once and the process ends before the replay starts); without one, on this thread
+    if (rt_window_start()) {
+        if (!plat_thread_spawn(replay_thread, NULL, "replay", 0)) rt_fatal("replay: cannot start the replay thread");
+        gfx_window_main_thread();
+        return 0;
+    }
+    replay_thread(NULL);
+    return r_code;
 #else
     replay_thread(NULL);
     return r_code;

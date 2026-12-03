@@ -333,6 +333,15 @@ static void window_config(CioWindowConfig *wc) {
            wc->display ? ", on the chosen display" : "");
 }
 
+// The window library set up with the run's window settings, when this run draws into one (rt_boot, and the capture
+// replay, whose macOS main thread runs the window's events as the game's does): 1 when it started
+int rt_window_start(void) {
+    if (!rt_window_wanted()) return 0;
+    CioWindowConfig wc;
+    window_config(&wc);
+    return cio_window_init(&wc);
+}
+
 void rt_boot(void) {
     // The window library is set up here, before the game's thread exists, so the graphics core finds it ready and the
     // player's close ends the process (window_closed); the core's own cio_window_init then returns this one's result.
@@ -341,16 +350,14 @@ void rt_boot(void) {
     // runs the window's event loop until the game ends the process (as DKB Recomp and the earlier Orbitals port do).
     // Elsewhere the library runs a window thread of its own.
     if (rt_window_wanted()) {
-        CioWindowConfig wc;
-        window_config(&wc);
 #ifdef __APPLE__
-        if (cio_window_init(&wc)) {
+        if (rt_window_start()) {
             if (!plat_thread_spawn(boot_thread, NULL, "game", (size_t)16 << 20)) rt_fatal("boot: cannot start the game thread");
             cio_window_main_thread();   // does not return
         }
         rt_log("boot: no window (io/window did not start): the game runs on the main thread and draws offscreen");
 #else
-        if (!cio_window_init(&wc)) rt_log("boot: no window (io/window did not start): the game draws offscreen");
+        if (!rt_window_start()) rt_log("boot: no window (io/window did not start): the game draws offscreen");
 #endif
     }
     boot_main();

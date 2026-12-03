@@ -3541,6 +3541,52 @@ void storage_writes_test() {
     printf("t_core_vk: storage_writes: ok\n");
 }
 
+// A new depth or stencil image starts as zero, as the console's freshly mapped memory reads (nxnative's rendering.md,
+// "New textures start as zero": a movie drawn with GEQUAL against a depth target the game never clears). Its depth
+// and stencil read out after its first preparation, white-box: the image is taken as GPU-written so that
+// cg_core_gpu_images's path gives its texels
+void new_depth_zero_test() {
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN;
+    CgCoreHost h = {nullptr, written, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &h, &why);
+    T_CHECK(be != nullptr);
+    if (!be) return;
+    cg::Vk *v = (cg::Vk *)be->self;
+    be->pool_add(be->self, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    struct DS { uint64_t addr; std::vector<uint8_t> b; };
+    auto ds_fn = [](void *u, const CgImage *img, uint32_t levels, const uint8_t *texels, uint64_t n) {
+        DS *k = (DS *)u;
+        if (img->addr == k->addr && levels == 1) k->b.assign(texels, texels + n);
+    };
+    const uint32_t fmts[2] = {0x34, 0x36};   // D32F, D32F_S8
+    for (int f = 0; f < 2; f++) {
+        CgImage d;
+        memset(&d, 0, sizeof d);
+        d.addr = A(IMG_OFF + (uint64_t)f * (128 << 10)), d.width = 64, d.height = 64, d.depth = 1, d.levels = 1;
+        d.layers = 1, d.format = fmts[f], d.target = 1, d.tile_h = 1, d.size = 128 << 10, d.layer_size = d.size;
+        cg::Img *im = cg::vk_img_get(v, &d, 1);
+        T_CHECK(im != nullptr);
+        if (!im) continue;
+        VkCommandPool pool;
+        VkCommandBuffer cb = cg::vk_once_begin(v, &pool);
+        cg::vk_img_prepare(v, cb, im);
+        cg::vk_once_end(v, pool, cb);
+        im->gpu_written = 1, im->gpu_levels = 1;
+        DS ds = {d.addr, {}};
+        cg::vk_img_gpu_images(v, ds_fn, &ds, nullptr);
+        const size_t want = 64 * 64 * (fmts[f] == 0x36 ? 5 : 4);   // (4 bytes of depth, 1 of stencil)
+        T_EQ_U64(ds.b.size(), want);
+        size_t nonzero = 0;
+        for (uint8_t b : ds.b) nonzero += b != 0;
+        T_EQ_U64(nonzero, 0);
+    }
+    be->destroy(be->self);
+    printf("t_core_vk: new_depth_zero: ok\n");
+}
+
 }   // namespace
 
 int main(void) {
@@ -3614,6 +3660,7 @@ int main(void) {
     pool_remove_after_test(CG_MEM_IMPORT);
     pool_fail_test();
     storage_writes_test();
+    new_depth_zero_test();
     virtual_pool_test(CG_MEM_MIRROR);
     virtual_pool_test(CG_MEM_IMPORT);
     {   // a fresh cache folder per run

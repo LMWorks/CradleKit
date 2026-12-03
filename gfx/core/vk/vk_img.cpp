@@ -438,8 +438,9 @@ void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im) {
             VkClearColorValue z = {};
             VkImageSubresourceRange all = {im->aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
             vkCmdClearColorImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &all);
-        } else if (im->dirty == 2) {
-            VkClearDepthStencilValue z = {1.0f, 0};
+        } else if (im->dirty == 2) {   // depth and stencil: zero too, as the console's new memory reads (a GEQUAL
+                                       // test against a depth target the game never clears passes)
+            VkClearDepthStencilValue z = {0.0f, 0};
             VkImageSubresourceRange all = {im->aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
             vkCmdClearDepthStencilImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &all);
         }

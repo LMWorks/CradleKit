@@ -372,13 +372,18 @@ struct Builder {
     void transfer(const CgRecHdr *h, const CgRange *rd, int nrd, const CgRange *wr, int nwr) {
         s.transfers++;
         for (int i = 0; i < nwr; i++) st.gpu_written.add(wr[i].addr, wr[i].addr + wr[i].size);
-        if (!cleared.empty()) {
+        // (rule 9: a waiting clear over its bytes happens where it is; again after the open pass closes here, as a pass
+        // that only clears gives its clears to later passes when it closes)
+        auto touch = [&] {
+            if (cleared.empty()) return;
             for (int i = 0; i < nrd; i++) touch_cleared(rd[i].addr, rd[i].addr + rd[i].size);
             for (int i = 0; i < nwr; i++) touch_cleared(wr[i].addr, wr[i].addr + wr[i].size);
-        }
+        };
+        touch();
         if (open >= 0 && barrier_pending && open_dynamic_tex) {   // (rule 6: it may write what those draws read)
             Targets keep = cur;
             close(SPLIT_BARRIER);
+            touch();
             cur = keep;
             s.splits_barrier++;
         }
@@ -411,6 +416,7 @@ struct Builder {
         uint8_t met = (uint8_t)conflict;
         uint64_t a = next_addr, z = next_size;
         close(env.no_hoist ? SPLIT_OTHER : SPLIT_DEP);
+        touch();
         next_op = h->op, next_met = met, next_addr = a, next_size = z;
         cur = keep;
         item(IT_REC, 0, h);
@@ -891,7 +897,6 @@ struct Builder {
         }
         case CG_REC_DISPATCH:
             st.gpu_unknown = 1;   // its writes are not tracked: no CPU bytes are trusted from now on
-            cleared.clear();      // (nor are its reads and writes: rule 9's waiting clears stay where they are)
             // Compute between draws: not hoisted yet (its bindings would have to travel with it); it ends the pass.
             s.dispatches++;
             if (open >= 0) {
@@ -900,6 +905,8 @@ struct Builder {
                 cur = keep;
                 s.splits_other++;
             }
+            cleared.clear();   // (nor are its reads and writes: rule 9's waiting clears stay before it, those of the
+                               // pass it closed too)
             item(IT_REC, 0, h);
             return;
         // state: tracked here for the rules, executed in place by the back end

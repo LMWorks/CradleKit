@@ -451,6 +451,36 @@ void rule9_fold() {
     s = run();
     T_EQ_U64(begun(s), 3);
     T_EQ_U64(s.clears_folded, 0);
+    // A cleared alone, then a dispatch (it may read or write A), then a draw into A: the clear stays before the
+    // dispatch (the pass that only clears was still open at the dispatch, and became a waiting clear when it closed)
+    start();
+    program();
+    targets(&a), clear_color(0);
+    ((CgRecDispatch *)cg_rec_put(&w, CG_REC_DISPATCH, sizeof(CgRecDispatch)))->x = 1;
+    targets(&a), draw();
+    s = run();
+    T_EQ_U64(begun(s), 2);
+    T_EQ_U64(s.clears_folded, 0);
+    // ... and a transfer writing or reading A in the same place: the clear stays before it
+    start();
+    program();
+    targets(&a), clear_color(0);
+    update(RT + 64, 16);
+    targets(&a), draw();
+    s = run();
+    T_EQ_U64(begun(s), 2);
+    T_EQ_U64(s.clears_folded, 0);
+    start();
+    program();
+    targets(&a), clear_color(0);
+    {
+        CgRecCopyBuf *cp = (CgRecCopyBuf *)cg_rec_put(&w, CG_REC_COPY_BUF, sizeof(CgRecCopyBuf));
+        cp->src = RT + 64, cp->dst = UB, cp->size = 16;
+    }
+    targets(&a), draw();
+    s = run();
+    T_EQ_U64(begun(s), 2);
+    T_EQ_U64(s.clears_folded, 0);
     // a later pass smaller than A (another attachment of 32x32): its clear would not cover A, so it stays
     start();
     program();

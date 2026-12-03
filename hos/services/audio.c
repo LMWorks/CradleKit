@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cfg.h"
 #include "cradleio/cio_audio.h"
 #include "host.h"
 #include "ipc.h"
@@ -33,6 +34,7 @@ static void audio_start_once(void *arg) {
     (void)arg;
     hos_io_hooks();
     CioAudioConfig c = {0};
+    c.prefill_ms = cfg_int("AUDIO_PREFILL_MS");   // 0 resumes after one 5 ms block: gaps under load
     c.trace = (rt_trace & RT_TRACE_AUDIO) != 0;   // TRACE=audio: the output's level line every 5 s
     cio_audio_configure(&c);
 }
@@ -434,14 +436,26 @@ static int os_free(OutStream *o) {   // holding streams_lock
 }
 
 // Signals each started stream's event every 5 ms while it has room: the console signals as blocks play.
+// TRACE=audio: each started stream's underruns and gaps every 5 s, as the renderer's level line gives its own.
 static void streams_main(void *arg) {
     (void)arg;
+    int trace = (rt_trace & RT_TRACE_AUDIO) != 0;
+    uint64_t next_note = plat_now_ns() + 5000000000ull;
     for (;;) {
         plat_sleep_ms(5);
+        int note = trace && plat_now_ns() >= next_note;
+        if (note) next_note += 5000000000ull;
         plat_mutex_lock(&streams_lock);
         for (int i = 0; i < OS_MAX; i++) {
             OutStream *o = streams[i];
             if (o && o->event && o->state == OS_STARTED && os_free(o) > 0) kern_signal_system_event(o->event);
+            if (note && o && o->state == OS_STARTED) {
+                CioAudioStats st;
+                cio_audio_stream_stats(o->stream, &st);
+                rt_log("audio: output stream %d: underruns %llu, missing frames %llu, skipped %llu, queued %d frames", i,
+                       (unsigned long long)st.underruns, (unsigned long long)st.missing_frames,
+                       (unsigned long long)st.skipped_frames, cio_audio_stream_queued(o->stream));
+            }
         }
         plat_mutex_unlock(&streams_lock);
     }

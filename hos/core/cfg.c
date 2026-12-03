@@ -65,6 +65,8 @@ static const CfgMeta metas[] = {
     {"NVN2_MODE_TRACE_START_MS", "0", "0..600000", RESTART},
     {"NVN2_MODE_TRACE_DURATION_MS", "0", "0..600000", RESTART},
     // services/
+    {"AUDIO_PREFILL_MS", "20", "0..500", RESTART},    // services/audio.c: queued audio the output waits for after start or
+                                                      // an underrun
     {"GRAPHICS_SCALE", "0", "0..2", RESTART},         // nn::oe::GetCurrentGraphicsScale (Switch 2): 0 the whole GPU, 1-2 less
 };
 

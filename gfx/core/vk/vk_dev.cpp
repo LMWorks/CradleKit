@@ -716,6 +716,7 @@ int vk_dev_init(Vk *v, const char **why) {
     vkCreateSemaphore(v->dev, &sci, nullptr, &v->seq_tl);   // (the parts' submits: Vk::cmds)
     v->has_timestamps = qf[v->qfam].timestampValidBits != 0;
     if (const char *pp = getenv("CG_VK_PASS_PROF")) v->prof = v->has_timestamps ? atoi(pp) : 0;   // (diagnosis)
+    if (const char *ws = getenv("CG_VK_WAIT_STATS")) v->wait_stats = atoi(ws);   // (diagnosis)
     v->staging_size = 256ull << 20;
     // (storage: the ASTC transcoder reads its blocks from here, the geometry emulation keeps its buffers here)
     v->staging = vk_buffer(v, v->staging_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
@@ -1025,10 +1026,25 @@ void vk_idle(Vk *v) {
     plat_mutex_unlock(&v->qlock);
 }
 
+// CG_VK_WAIT_STATS: a wait that blocks (its value not reached yet) counted and timed under v->wait_why
+static uint64_t wait_begin(Vk *v, VkSemaphore sem, uint64_t value) {
+    if (!v->wait_stats) return 0;
+    uint64_t now = 0;
+    vkGetSemaphoreCounterValue(v->dev, sem, &now);
+    return now >= value ? 0 : plat_now_ns();
+}
+static void wait_end(Vk *v, uint64_t t0) {
+    if (!t0) return;
+    v->wait_n[v->wait_why]++;
+    v->wait_ns[v->wait_why] += plat_now_ns() - t0;
+}
+
 void vk_wait(Vk *v, uint64_t value) {
     if (!value) return;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->timeline, &value};
+    const uint64_t t0 = wait_begin(v, v->timeline, value);
     VkResult r = vkWaitSemaphores(v->dev, &wi, UINT64_MAX);
+    wait_end(v, t0);
     if (r == VK_SUCCESS) vk_mem_readback_drain(v, value);
     else {
         static int told;
@@ -1039,7 +1055,9 @@ void vk_wait(Vk *v, uint64_t value) {
 void vk_wait_seq(Vk *v, uint64_t seq) {
     if (!seq || !v->seq_tl) return;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->seq_tl, &seq};
+    const uint64_t t0 = wait_begin(v, v->seq_tl, seq);
     VkResult r = vkWaitSemaphores(v->dev, &wi, UINT64_MAX);
+    wait_end(v, t0);
     if (r == VK_SUCCESS) vk_mem_readback_drain(v, 0);   // (the readbacks of the parts done)
     else {
         static int told;
@@ -1095,6 +1113,19 @@ void vk_present_acquire(Vk *v) {
 // Presents crop of src scaled into the window, on its own command buffer after the batches before it (the queue keeps
 // their order). FIFO: the swapchain paces at the display's rate (in vk_present_acquire, made here when it was not)
 void vk_present(Vk *v, Img *src, const int crop[4]) {
+    if (v->wait_stats && ++v->wait_presents % 60 == 0) {
+        static const char *const why[Vk::WAIT_KINDS] = {"other", "pool", "ring", "throttle", "cmd", "staging", "readback"};
+        char line[512];
+        size_t at = 0;
+        for (int i = 0; i < Vk::WAIT_KINDS; i++) {
+            int w = snprintf(line + at, sizeof line - at, " %s %llu %.1f ms", why[i], (unsigned long long)v->wait_n[i],
+                             v->wait_ns[i] / 1e6 / 60);
+            if (w > 0 && (size_t)w < sizeof line - at) at += (size_t)w;
+            v->wait_n[i] = v->wait_ns[i] = 0;
+        }
+        vk_log(v, "core: GPU waits over 60 presents (count, ms per present):%s; pool copies switched %llu", line,
+               (unsigned long long)v->pool_switches);
+    }
     if (!v->window || !src) return;
     vk_present_acquire(v);
     if (!v->sc_acquired) return;

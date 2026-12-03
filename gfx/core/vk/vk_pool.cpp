@@ -11,9 +11,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <unordered_set>
+
 #include "vk_int.h"
 
 namespace cg {
+
+void pool_apply(Vk *v, uint32_t s);
 
 namespace {
 
@@ -76,23 +80,69 @@ struct PoolWrites {
         bv.push_back(view);
         w.push_back({binding, element, type, bv.size() - 1});
     }
+    // The writes into the log, then into the current copy of the set (with those it missed before them)
     void flush(Vk *v) {
-        out.clear();
         for (const W &x : w) {
-            VkWriteDescriptorSet o = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, v->pool_set, x.binding, x.element, 1, x.type};
+            Vk::PoolLogW l = {x.binding, x.element, x.type, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
             if (x.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || x.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
-                o.pTexelBufferView = &bv[x.at];
+                l.texel = bv[x.at];
             else
-                o.pImageInfo = &ii[x.at];
-            out.push_back(o);
+                l.view = ii[x.at].imageView, l.sampler = ii[x.at].sampler;
+            v->pool_log.push_back(l);
         }
-        v->pool_writes += out.size();
-        if (!out.empty()) vkUpdateDescriptorSets(v->dev, (uint32_t)out.size(), out.data(), 0, nullptr);
         w.clear(), ii.clear(), bv.clear();
+        if (!v->pool_sets.empty()) pool_apply(v, v->pool_cur);
     }
 };
 
 }   // namespace
+
+// Copy s of the set up to date with the log; then the log's start that every copy has dropped. A copy left behind by
+// more than POOL_LOG_MAX writes is brought up to date at once (after its batches, which it waits for: rare, a copy
+// unused for that long)
+enum { POOL_LOG_MAX = 1 << 18 };
+void pool_apply(Vk *v, uint32_t s) {
+    Vk::PoolSet &ps = v->pool_sets[s];
+    const uint64_t end = v->pool_log_base + v->pool_log.size();
+    if (ps.applied < end) {
+        // Only each element's last write: an earlier one may name a view destroyed since (its image went, and the
+        // write after it put the stand-in back), which the driver must not be given
+        static thread_local std::vector<VkWriteDescriptorSet> out;
+        static thread_local std::vector<VkDescriptorImageInfo> ii;
+        static thread_local std::unordered_set<uint64_t> seen;
+        out.clear(), ii.clear(), seen.clear();
+        ii.reserve(end - ps.applied);
+        for (uint64_t i = end; i-- > ps.applied;) {
+            const Vk::PoolLogW &l = v->pool_log[i - v->pool_log_base];
+            if (!seen.insert((uint64_t)l.binding << 32 | l.element).second) continue;
+            VkWriteDescriptorSet o = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ps.set, l.binding, l.element, 1, l.type};
+            if (l.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || l.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+                o.pTexelBufferView = &l.texel;
+            } else {
+                ii.push_back({l.sampler, l.view, VK_IMAGE_LAYOUT_GENERAL});
+                o.pImageInfo = &ii.back();
+            }
+            out.push_back(o);
+        }
+        v->pool_writes += out.size();
+        vkUpdateDescriptorSets(v->dev, (uint32_t)out.size(), out.data(), 0, nullptr);
+        ps.applied = end;
+    }
+    uint64_t lo = end;
+    for (const Vk::PoolSet &q : v->pool_sets) lo = q.applied < lo ? q.applied : lo;
+    if (v->pool_log.size() - (lo - v->pool_log_base) > (size_t)POOL_LOG_MAX) {   // (lo far behind: catch them all up)
+        for (uint32_t k = 0; k < (uint32_t)v->pool_sets.size(); k++)
+            if (k != s && v->pool_sets[k].applied < end) {
+                vk_wait(v, v->pool_sets[k].fence);
+                pool_apply(v, k);
+            }
+        lo = end;
+    }
+    if (lo > v->pool_log_base) {
+        v->pool_log.erase(v->pool_log.begin(), v->pool_log.begin() + (ptrdiff_t)(lo - v->pool_log_base));
+        v->pool_log_base = lo;
+    }
+}
 
 // The view of a buffer texture's texels (NVN_TEXTURE_TARGET_BUFFER) as a texel buffer (storage: a storage texel
 // buffer, NULL when the format cannot be one); kept for the device's life, by address, size, format and kind
@@ -177,18 +227,35 @@ int vk_pool_init(Vk *v, const char **why) {
         *why = "no descriptor set layout for the pools";
         return 0;
     }
-    VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr,
-                                     VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, 1, 5, ps};
-    if (vkCreateDescriptorPool(v->dev, &pi, nullptr, &v->pool_pool)) {
-        *why = "no descriptor pool for the pools";
-        return 0;
+    // the ring's copies: as many as the pool holds, down to one (which waits for the GPU on a live change, as before)
+    uint32_t copies = 4;
+    if (const char *e = getenv("CG_VK_POOL_SETS")) copies = (uint32_t)atoi(e);
+    if (copies < 1) copies = 1;
+    if (copies > 8) copies = 8;
+    for (; copies >= 1; copies--) {
+        VkDescriptorPoolSize psk[5];
+        for (int i = 0; i < 5; i++) psk[i] = {ps[i].type, ps[i].descriptorCount * copies};
+        VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr,
+                                         VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, copies, 5, psk};
+        if (vkCreateDescriptorPool(v->dev, &pi, nullptr, &v->pool_pool)) continue;
+        v->pool_sets.assign(copies, Vk::PoolSet{});
+        uint32_t got = 0;
+        for (; got < copies; got++) {
+            VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, v->pool_pool, 1,
+                                              &v->pool_layout};
+            if (vkAllocateDescriptorSets(v->dev, &ai, &v->pool_sets[got].set)) break;
+        }
+        if (got == copies) break;
+        vkDestroyDescriptorPool(v->dev, v->pool_pool, nullptr);
+        v->pool_pool = VK_NULL_HANDLE, v->pool_sets.clear();
     }
-    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, v->pool_pool, 1, &v->pool_layout};
-    if (vkAllocateDescriptorSets(v->dev, &ai, &v->pool_set)) {
+    if (!copies) {
         *why = "the pools' descriptor set could not be allocated";
         return 0;
     }
-    vk_log(v, "core: descriptor pools: %u textures (each sampled and storage view type), %u samplers", n, nsamp);
+    v->pool_cur = 0, v->pool_set = v->pool_sets[0].set;
+    vk_log(v, "core: descriptor pools: %u textures (each sampled and storage view type), %u samplers, %u copies", n, nsamp,
+           copies);
     return 1;
 }
 
@@ -231,7 +298,7 @@ static void pool_fill(Vk *v, VkCommandBuffer cb, PoolWrites &wr) {
     bv.reserve(2 * (size_t)v->pool_n);
     for (uint32_t b = 0; b < CG_SHADER_POOL_BINDINGS; b++) {
         uint32_t cnt = b == CG_SHADER_POOL_SAMPLERS ? 4096 : v->pool_n;
-        VkWriteDescriptorSet x = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, v->pool_set, b, 0, cnt};
+        VkWriteDescriptorSet x = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, b, 0, cnt};
         if (b == CG_SHADER_POOL_TEXEL || b == CG_SHADER_POOL_STORAGE_TEXEL) {
             VkBufferView view = b == CG_SHADER_POOL_TEXEL ? v->pool_dummy_texel : v->pool_dummy_storage_texel;
             if (!view) continue;
@@ -251,7 +318,10 @@ static void pool_fill(Vk *v, VkCommandBuffer cb, PoolWrites &wr) {
         }
         w.push_back(x);
     }
-    vkUpdateDescriptorSets(v->dev, (uint32_t)w.size(), w.data(), 0, nullptr);
+    for (const Vk::PoolSet &ps : v->pool_sets) {   // (every copy: the stand-ins, then the log from its start)
+        for (VkWriteDescriptorSet &x : w) x.dstSet = ps.set;
+        vkUpdateDescriptorSets(v->dev, (uint32_t)w.size(), w.data(), 0, nullptr);
+    }
     (void)wr;
     v->pool_filled = 1;
 }
@@ -385,7 +455,16 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt) {
         tex_ids.push_back(id);
     }
     if ((live || (v->pool_sync_all && (!samp_ids.empty() || !tex_ids.empty()))) && (v->submitted || v->seq_submitted)) {
-        vk_wait_all(v);
+        v->wait_why = Vk::WAIT_POOL;
+        if (v->pool_sets.size() > 1) {   // the next copy (after its batches: by then, normally, long done)
+            const uint32_t next = (v->pool_cur + 1) % (uint32_t)v->pool_sets.size();
+            vk_wait(v, v->pool_sets[next].fence);
+            v->pool_cur = next, v->pool_set = v->pool_sets[next].set;
+            v->pool_switches++;
+        } else {
+            vk_wait_all(v);
+        }
+        v->wait_why = Vk::WAIT_OTHER;
     }
     for (size_t i = 0; i < samp_ids.size(); i++) {
         const uint32_t id = samp_ids[i];
@@ -492,6 +571,7 @@ void vk_pool_free(Vk *v) {
     if (v->pool_pool) vkDestroyDescriptorPool(v->dev, v->pool_pool, nullptr);
     if (v->pool_layout) vkDestroyDescriptorSetLayout(v->dev, v->pool_layout, nullptr);
     v->pool_pool = VK_NULL_HANDLE, v->pool_layout = VK_NULL_HANDLE, v->pool_set = VK_NULL_HANDLE;
+    v->pool_sets.clear(), v->pool_cur = 0, v->pool_log.clear(), v->pool_log_base = 0;
     v->pool_img.clear();
     v->pool_texel_addr.clear();
     v->pool_texel_size.clear();

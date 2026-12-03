@@ -803,7 +803,9 @@ void vk_cmd_begin(Vk *v) {
         if (v->cmd_waits <= 4 || (v->cmd_waits & (v->cmd_waits - 1)) == 0)
             vk_log(v, "core: all %d command buffers in flight: waiting for the oldest (%llu waits so far)", Vk::CMD_MAX,
                    (unsigned long long)v->cmd_waits);
+        v->wait_why = Vk::WAIT_CMD;
         vk_wait_seq(v, v->cmds[(size_t)pick].seq);
+        v->wait_why = Vk::WAIT_OTHER;
         cmd_harvest(v, v->cmds[(size_t)pick].seq);
     }
     Cmd &c = v->cmds[(size_t)pick];
@@ -902,7 +904,11 @@ uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off) {
             *off = head % v->staging_size;
             return (uint8_t *)v->staging_a.map + *off;
         }
-        if (wait_seq) vk_wait_seq(v, wait_seq);   // an older part still reads the bytes: wait for it
+        if (wait_seq) {   // an older part still reads the bytes: wait for it
+            v->wait_why = Vk::WAIT_STAGING;
+            vk_wait_seq(v, wait_seq);
+            v->wait_why = Vk::WAIT_OTHER;
+        }
         else if (!vk_mem_flush_midbatch(v)) return nullptr;   // this batch alone fills the ring
     }
 }
@@ -1068,7 +1074,11 @@ static void drain_overlapping(Vk *v, uint64_t lo, uint64_t hi) {
     for (const Vk::Readback &rb : v->readbacks)
         if (rb.dst < hi && rb.dst + rb.size > lo && rb.fence > wait_f) wait_f = rb.fence;
     plat_mutex_unlock(&v->rblock);
-    if (wait_f) vk_wait(v, wait_f);
+    if (wait_f) {
+        v->wait_why = Vk::WAIT_READBACK;
+        vk_wait(v, wait_f);
+        v->wait_why = Vk::WAIT_OTHER;
+    }
 }
 
 // The images over the first got pages of the write tracking's answer (v->pages) in pool p: uploaded again

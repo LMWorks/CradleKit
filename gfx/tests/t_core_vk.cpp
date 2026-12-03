@@ -1870,6 +1870,82 @@ void handles_test() {
     T_CHECK(all_green);
 }
 
+// The pools' copies (vk_pool.cpp): texture id 21 points at another texture before each of seven batches sent without
+// waiting between them, each batch copying texel (0, 0) of id 21 into a target of its own. Each target holds the
+// colour of the texture id 21 named when its batch was sent: a live slot's change goes to another copy of the set, and
+// a copy taken again (the ring has fewer copies than batches) first catches up on the writes it missed
+void pool_ring_test() {
+    memset(mem, 0, MEM_BYTES);
+    const uint64_t TX = IMG_OFF + (512 << 10), HB = 2 << 20, VB = 3 << 20;
+    const uint8_t col[3][4] = {{0, 0, 255, 255}, {0, 255, 0, 255}, {255, 255, 255, 255}};
+    for (int t = 0; t < 3; t++)
+        for (int i = 0; i < 64 * 64; i++) memcpy(mem + TX + (uint64_t)t * (16 << 10) + 4 * i, col[t], 4);
+    const uint32_t id = 21;
+    memcpy(mem + HB, &id, 4);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1;
+    CgCoreHost hst = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x48] |= 0xf;
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {tld_c3(0)});
+    CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                         {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+    const uint32_t prog = cg_core_program(c, sc, 2);
+    const float vtx[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    memcpy(mem + VB, vtx, sizeof vtx);
+    dirty = 1;
+    CgView vw = whole();
+    enum { N = 7 };
+    CgImage rt[N];
+    for (int b = -1; b < N; b++) {   // (b -1: the program translated, the builder then knows it as ready)
+        const int k = b < 0 ? 0 : b;
+        CgImage tx = image();
+        tx.addr = A(TX + (uint64_t)(k % 3) * (16 << 10));
+        cg_core_texture(c, id, &tx, &vw);
+        rt[k] = image();
+        rt[k].addr = A(IMG_OFF + (uint64_t)k * (16 << 10));
+        r.start();
+        CgRecTargets *t = r.put<CgRecTargets>(CG_REC_TARGETS);
+        t->ncolor = 1, t->has_color[0] = 1, t->color[0] = rt[k], t->color_view[0] = vw;
+        CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+        vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
+        CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+        va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+        CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+        vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+        CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+        vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+        CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = prog, pr->stages = 1 | 2;
+        CgRecBuf *ub = r.put<CgRecBuf>(CG_REC_UBO);
+        ub->stage = CG_STAGE_FS, ub->index = 0, ub->r = CgRange{A(HB), 256};
+        draw();
+        submit(c);
+    }
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    static uint8_t px[64 * 64 * 4];
+    int good = 0;
+    for (int k = 0; k < N; k++) {
+        T_CHECK(cg_core_read_image(c, &rt[k], &vw, &rg, px, 256, sizeof px));
+        const uint8_t *p = px + (32 * 64 + 32) * 4;
+        good += !memcmp(p, col[k % 3], 4);
+        if (memcmp(p, col[k % 3], 4))
+            printf("t_core_vk: pool_ring: batch %d read %u %u %u %u, not texture %d\n", k, p[0], p[1], p[2], p[3], k % 3);
+    }
+    printf("t_core_vk: pool_ring: %d of %d batches read the texture of their time\n", good, (int)N);
+    T_EQ_U64(good, N);
+    cg_core_destroy(c);
+}
+
 // Rule 9 on the GPU: target A cleared red in a pass of its own, then a draw into B, then A's left half drawn green:
 // A's clear becomes the last pass's load action (two passes; three with the rule off), and A reads back the same:
 // green on the left, red on the right
@@ -3994,6 +4070,7 @@ int main(void) {
     nvn2_c1_test();
     nvn2_dispatch_counts_test();
     dispatch_barrier_test();
+    pool_ring_test();
     bindless_cbuf_test();
     graphics_c0_test();
     integer_targets_test(0);

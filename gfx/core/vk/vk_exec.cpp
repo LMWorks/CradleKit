@@ -2276,7 +2276,9 @@ void vk_execute(Vk *v, Batch &b) {
     int fi = v->cur;
     Frame &f = v->frames[fi];
     v->cur = (v->cur + 1) % Vk::NFRAMES;
+    v->wait_why = Vk::WAIT_RING;
     vk_wait(v, f.fence);   // the frame's descriptor pools and retired buffers are free
+    v->wait_why = Vk::WAIT_OTHER;
     for (auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vk_free(v, &rb.a);
     f.retired.clear();
     for (VkDescriptorPool dp : f.desc_pools) vkResetDescriptorPool(v->dev, dp, 0);
@@ -2479,7 +2481,11 @@ void vk_execute(Vk *v, Batch &b) {
     // Keep at most one heavy batch in flight on the GPU: queuing multiple 100-600 ms command buffers trips Apple
     // Silicon's Metal command queue watchdog (VK_ERROR_DEVICE_LOST) and multiplies in-flight command memory. (A batch
     // split into parts sent its earlier parts already; this holds back its last one.)
-    if (v->submitted && (b.s->passes.size() >= 68 || v->last_batch_ns >= 80000000ull)) vk_wait(v, v->submitted);
+    if (v->submitted && (b.s->passes.size() >= 68 || v->last_batch_ns >= 80000000ull)) {
+        v->wait_why = Vk::WAIT_THROTTLE;
+        vk_wait(v, v->submitted);
+        v->wait_why = Vk::WAIT_OTHER;
+    }
     vk_img_write_back_mark(v);   // (before the GPU can write them: a CPU read from then on may need the write-back)
     VkResult r = vk_cmd_submit(v, b.fence);
     if (r) {
@@ -2496,6 +2502,7 @@ void vk_execute(Vk *v, Batch &b) {
         }
     }
     v->submitted = b.fence;
+    if (!v->pool_sets.empty()) v->pool_sets[v->pool_cur].fence = b.fence;   // (the pools' copy this batch bound)
     vk_query_batch_end(v, b.fence);
     if (b.trace) {   // diagnosis: what the GPU's copies of the last draw's uniform block and vertices hold now
         vk_wait(v, b.fence);

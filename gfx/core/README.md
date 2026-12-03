@@ -656,6 +656,15 @@ There is no per-slot binding of textures, no generation switch in the core and n
   and uploads its texels when its storage changed (any stage may read any of them). The set is updated after bind and
   `UPDATE_UNUSED_WHILE_PENDING`, as the console's GPU reads its pools when it runs: a game does not rewrite an entry
   the GPU still reads.
+- **A ring of copies of the set** (`CG_VK_POOL_SETS`, default 4, 1 the old way). Vulkan forbids rewriting an element
+  a batch in flight may read, and an Unreal frame re-points live texture ids between its batches (render targets,
+  transient textures), so a single set had to wait for the GPU at each such change: on Windows (RTX 4060) 6-10 waits
+  of ~200 ms every 60 presents in Orbitals' first 3D area, 21-33 ms a present. Now such a change, and on KosmicKrisp
+  any change (a new view in an argument buffer in flight), moves the batch to the next copy, after that copy's last
+  batch (`PoolSet.fence`, long done by then); every write goes into a log (`pool_log`) and into the current copy, and
+  a copy taken again first catches up with each element's last write in the log (an earlier one may name a view
+  destroyed since). Writes to elements on their stand-ins still go to the current copy at once. `t_core_vk`
+  `pool_ring` re-points one id before each of seven batches sent without waiting; each reads the texture of its time.
 - **Samplers are shared by state**: the sampler cache (`vk_sampler`) gives equal states one `VkSampler`, so the
   allocation limits (KosmicKrisp 4,096, NVIDIA 4,000) bound the distinct sampler states, not the pool.
 - **Binding**: after set 0 is pushed with a layout the pools' set is bound with the same layout

@@ -253,6 +253,11 @@ struct Vk {
     char device_id[96] = "";
     VkSemaphore timeline = VK_NULL_HANDLE;
     uint64_t submitted = 0;
+    // CG_VK_WAIT_STATS=1 (diagnosis): the time the recording thread blocked in vk_wait / vk_wait_seq, by the reason the
+    // caller set in wait_why (WAIT_*), logged every 60 presents
+    enum { WAIT_OTHER, WAIT_POOL, WAIT_RING, WAIT_THROTTLE, WAIT_CMD, WAIT_STAGING, WAIT_READBACK, WAIT_KINDS };
+    int wait_stats = 0, wait_why = WAIT_OTHER;
+    uint64_t wait_n[WAIT_KINDS] = {}, wait_ns[WAIT_KINDS] = {}, wait_presents = 0;
     // The parts (Cmd): seq_tl counts their submits (seq_submitted the last), cmds the command buffers (at most CMD_MAX,
     // cur_cmd the one being recorded, -1 none); cmd_waits: a part had to wait for the oldest (all in use), cmd_peak:
     // the most parts in flight seen. gpu_acc: the GPU time of the parts read so far of batch gpu_acc_fence
@@ -382,7 +387,26 @@ struct Vk {
     // element written (stand-ins where nothing is registered); pool_n texture elements an array
     VkDescriptorSetLayout pool_layout = VK_NULL_HANDLE;
     VkDescriptorPool pool_pool = VK_NULL_HANDLE;
-    VkDescriptorSet pool_set = VK_NULL_HANDLE;
+    VkDescriptorSet pool_set = VK_NULL_HANDLE;   // the set the next batch binds: pool_sets[pool_cur]
+    // A ring of copies of the set (CG_VK_POOL_SETS, default 4): a change to an element that a batch in flight may read
+    // goes to the next copy whose batches are done (it catches up on the writes it missed first, from pool_log) instead
+    // of waiting for the GPU; other writes go to the current copy alone. fence: the last batch that bound the copy;
+    // applied: the writes of pool_log (absolute index, pool_log_base the first kept) it has
+    struct PoolSet {
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        uint64_t applied = 0, fence = 0;
+    };
+    struct PoolLogW {
+        uint32_t binding, element;
+        VkDescriptorType type;
+        VkImageView view;
+        VkSampler sampler;
+        VkBufferView texel;
+    };
+    std::vector<PoolSet> pool_sets;
+    uint32_t pool_cur = 0;
+    std::vector<PoolLogW> pool_log;
+    uint64_t pool_log_base = 0, pool_switches = 0;
     uint32_t pool_n = 0;
     int pool_filled = 0;                         // the stand-ins written (the first batch)
     Img *pool_dummy[CG_SHADER_POOL_VIEWS] = {};  // a stand-in image per sampled view type

@@ -1565,9 +1565,13 @@ void draw(Enc &e, const CgRecHdr *h) {
             vk_log(e.v, "core:   vertex 0 (cpu): %g %g %g | %08x | %g %g ; vertex 1: %g %g %g", g[0], g[1], g[2],
                    ((const uint32_t *)g)[3], g[4], g[5], g[6], g[7], g[8]);
         }
-        vk_log(e.v, "core: draw op %s prim %d prog %u: vp %.0f,%.0f %.0fx%.0f depth %.2f..%.2f sc %d,%d %dx%d blend en %#x "
-               "[%u %u %u %u %u %u] chmask %#x ds test %u write %u func %u cull %u%s",
-               cg_rec_op_name(h->op), prim, s.program, s.vp[0][0], s.vp[0][1], s.vp[0][2], s.vp[0][3], s.dr[0][0], s.dr[0][1],
+        auto stage_key = [&](int st) {   // (the start of the stage's key: its file in the cache's stages/)
+            return (uint32_t)p->stage_hash[st][0] << 24 | (uint32_t)p->stage_hash[st][1] << 16 |
+                   (uint32_t)p->stage_hash[st][2] << 8 | p->stage_hash[st][3];
+        };
+        vk_log(e.v, "core: draw op %s prim %d prog %u (fs %08x vs %08x): vp %.0f,%.0f %.0fx%.0f depth %.2f..%.2f sc %d,%d "
+               "%dx%d blend en %#x [%u %u %u %u %u %u] chmask %#x ds test %u write %u func %u cull %u%s",
+               cg_rec_op_name(h->op), prim, s.program, stage_key(CG_STAGE_FS), stage_key(CG_STAGE_VS), s.vp[0][0], s.vp[0][1], s.vp[0][2], s.vp[0][3], s.dr[0][0], s.dr[0][1],
                s.sc[0][0], s.sc[0][1], s.sc[0][2], s.sc[0][3], s.blend_en, s.blend[0][1], s.blend[0][2], s.blend[0][3],
                s.blend[0][4], s.blend[0][5], s.blend[0][6], s.chmask, s.ds[0], s.ds[1], s.ds[2], s.poly[0], vb);
         for (int st = 0; st < CG_STAGES; st++)
@@ -1580,15 +1584,16 @@ void draw(Enc &e, const CgRecHdr *h) {
                         const PoolBuf *pb = res.bank >= 3 ? vk_mem_find(e.v, u.addr, 1) : nullptr;
                         float f[8] = {0};
                         if (pb && pb->cpu_visible && u.size >= 32) memcpy(f, (const void *)(uintptr_t)u.addr, 32);
-                        if (pb && pb->cpu_visible && u.size >= 176) {
-                            char line[1400];
+                        if (pb && pb->cpu_visible && u.size >= 176) {   // (its first 128 floats, labelled by bank)
+                            char line[4096];
                             size_t at = 0;
                             const float *g = (const float *)(uintptr_t)u.addr;
-                            for (int k = 0; k < 44 && at + 1 < sizeof line; k++) {
+                            const int nk = u.size / 4 < 128 ? (int)(u.size / 4) : 128;
+                            for (int k = 0; k < nk && at + 1 < sizeof line; k++) {
                                 int w = snprintf(line + at, sizeof line - at, " %g", g[k]);
                                 if (w > 0) at += (size_t)w < sizeof line - at ? (size_t)w : sizeof line - 1 - at;
                             }
-                            vk_log(e.v, "core:   c3 floats:%s", line);
+                            vk_log(e.v, "core:   c%u floats:%s", res.bank, line);
                         }
                         vk_log(e.v, "core:   stage %d binding %u: c%u (%#llx+%llu)%s cpu %g %g %g %g %g %g %g %g", st, res.binding,
                                res.bank, (unsigned long long)u.addr, (unsigned long long)u.size,

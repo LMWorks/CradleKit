@@ -157,9 +157,12 @@ the calls that built the objects alive now. Calls are grouped in epochs: an obje
 to the next one or its Finalize; a command buffer's recording from BeginRecording to the next. An entry holds a
 reference on the epochs of the other objects it reads (a texture's Initialize its builder, RegisterTexture its texture
 and view, CallCommands other recordings). An epoch goes when it is superseded and nothing alive reads it, or, with
-its readers, at Finalize (and a reader that is an Initialize, or a call on a builder or state object, takes its own
-object with it: a buffer made from a builder whose pool is gone; such an object has no current epoch from then on, and
-its next call starts a new one). A finished recording outlives its command buffer's
+its readers, at Finalize (and a reader that is an Initialize takes its own object with it: a texture made in a pool
+that is gone, a window whose texture is gone; such an object has no current epoch from then on, and its next call
+starts a new one). An Initialize reads, besides its builder, the objects the builder names at that moment (per setter
+proc, its last call that names objects), so a call on a builder that names a finalized object goes alone: Unreal sets
+one texture builder's storage for each of its textures without SetDefaults, and a pool finalized used to end every
+texture made from that builder, in any pool, and the window presenting some of them. A finished recording outlives its command buffer's
 Finalize and stays, however long unused, until control memory starting at or before the one it was made in is added
 again (its handle lives there; DKB records a worker's jobs on a buffer it finalizes after each and calls dormant
 recordings minutes later); a recording whose control memory is unknown goes when its handle was not submitted for

@@ -396,6 +396,37 @@ void test_journal_stale_epoch() {
     T_EQ_U64(c.live("nvnTextureInitialize", X) + c.live("nvnTextureSetDebugLabel", X), 0);
 }
 
+// One texture builder used for every texture without SetDefaults in between (Unreal): a pool finalized ends the
+// textures made in it and the recordings that use them, not the textures the same builder made in other pools.
+void test_journal_builder_named() {
+    uint64_t base = plat_win_base() + 0x350000000ull;
+    const uint64_t P1 = base, P2 = base + 0x1000, B = base + 0x2000, T1 = base + 0x3000, T2 = base + 0x3100,
+                   C = base + 0x4000, WB = base + 0x5000, W = base + 0x6000;
+    JT c;
+    c("nvnCommandBufferInitialize", {C, 0});
+    c("nvnTextureBuilderSetDefaults", {B});
+    c("nvnTextureBuilderSetStorage", {B, P1, 0});
+    c("nvnTextureInitialize", {T1, B}, 1);
+    c("nvnTextureBuilderSetStorage", {B, P2, 0});
+    c("nvnTextureInitialize", {T2, B}, 1);
+    uint64_t wt[1] = {T2};   // a window presenting T2
+    c("nvnWindowBuilderSetDefaults", {WB});
+    c("nvnWindowBuilderSetTextures", {WB, 1, 0x1000}, 0, 2, wt, 8);
+    c("nvnWindowInitialize", {W, WB}, 1);
+    c("nvnCommandBufferBeginRecording", {C});
+    c("nvnCommandBufferSetRenderTargets", {C, 0, 0, 0, T2, 0});   // T2 as the depth target
+    c("nvnCommandBufferEndRecording", {C}, 0x9000);
+    c("nvnMemoryPoolFinalize", {P1});
+    T_EQ_U64(c.live("nvnTextureInitialize", T1), 0);
+    T_EQ_U64(c.live("nvnTextureInitialize", T2), 1);
+    T_EQ_U64(c.live("nvnWindowInitialize", W), 1);
+    T_EQ_U64(c.live("nvnCommandBufferSetRenderTargets", C), 1);
+    c("nvnMemoryPoolFinalize", {P2});   // now T2 goes, and what was made from it or uses it
+    T_EQ_U64(c.live("nvnTextureInitialize", T2), 0);
+    T_EQ_U64(c.live("nvnWindowInitialize", W), 0);
+    T_EQ_U64(c.live("nvnCommandBufferSetRenderTargets", C), 0);
+}
+
 // The fn(ctx, user) calling style (Grapnel's): the recorder's single thunk finds its slot through user.
 struct UserProc {
     void (*fn)(void *ctx, void *user);
@@ -457,6 +488,7 @@ int main(void) {
     test_track();
     test_journal();
     test_journal_stale_epoch();
+    test_journal_builder_named();
     test_ctx_user();
     return T_DONE();
 }

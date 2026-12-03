@@ -21,6 +21,7 @@ struct Epoch {
     uint32_t refs = 0;
     uint8_t kind = EP_OBJ, superseded = 0, dead = 0, open = 0, has_handle = 0;
     std::vector<CapJEntry *> entries, referrers;
+    std::vector<CapJEntry *> named;   // builders and state objects: per proc, its last call that names objects
 };
 uint64_t mix(uint64_t a, uint64_t b) {
     uint64_t h = (a ^ (b + 0x9e3779b97f4a7c15ull + (a << 6) + (a >> 2))) * 0xff51afd7ed558ccdull;
@@ -83,13 +84,15 @@ static void kill_entry(CapJournal *j, CapJEntry *e, std::vector<uint32_t> &work)
     }
 }
 
-// A reader of a finalized object takes its own object with it: the Initialize of an object (it was made from the
-// finalized one), or any call on a builder or state object (its plain state now names something gone).
+// A reader of a finalized object takes its own object with it when it is the Initialize of an object (made from the
+// finalized one: a texture in a pool gone, a window with a texture gone). A call on a builder or state object that
+// names it goes alone: the builder's other calls, and what was initialized from it, may name other objects. An
+// Initialize reads the objects its builder names directly (named, add_named), so it ends with them.
 static int spreads(CapJournal *j, const CapJEntry *e, uint32_t from) {
     const Epoch &of = j->epochs[e->epoch];
     if (!e->epoch || e->epoch == from || of.kind != EP_OBJ || of.dead) return 0;
     const CapSig *s = cap_sig(e->sig);
-    return s && (s->p->cls == CG_CAP_C_INIT || cap_obj_state_type(s->obj0));
+    return s && s->p->cls == CG_CAP_C_INIT;
 }
 
 // Ends epoch first (and those that lose their last reader with it). fini: the entries reading it end too, and so do the
@@ -164,12 +167,13 @@ static void compact(CapJournal *j) {
         if (ep.dead) {
             if (!ep.entries.empty() || !ep.referrers.empty() || ep.obj) {   // a dead epoch: only dead entries name it
                 ep.entries.clear(), ep.entries.shrink_to_fit(), ep.referrers.clear(), ep.referrers.shrink_to_fit();
+                ep.named.clear(), ep.named.shrink_to_fit();
                 ep.obj = 0;
                 j->free_ids.push_back(id);
             }
             continue;
         }
-        alive(ep.entries), alive(ep.referrers);
+        alive(ep.entries), alive(ep.referrers), alive(ep.named);
     }
     for (auto it = j->keys.begin(); it != j->keys.end();)
         if (it->second->dead) it = j->keys.erase(it);
@@ -189,6 +193,30 @@ static void add_ref(CapJournal *j, CapJEntry *e, uint32_t id) {
     e->refs.push_back(id);
     j->epochs[id].refs++;
     j->epochs[id].referrers.push_back(e);
+}
+
+// A call on a builder or state object: the last call of its proc that names objects (refs) is the one its object's
+// state holds now; a call of that proc that names none clears it.
+static void note_named(CapJournal *j, CapJEntry *e) {
+    Epoch &ep = j->epochs[e->epoch];
+    for (size_t i = 0; i < ep.named.size(); i++)
+        if (ep.named[i]->sig == e->sig) {
+            if (e->refs.empty()) ep.named.erase(ep.named.begin() + (ptrdiff_t)i);
+            else ep.named[i] = e;
+            return;
+        }
+    if (!e->refs.empty()) ep.named.push_back(e);
+}
+
+// An Initialize reading builder epoch b: it reads what the builder names now too (the pool of a texture's storage,
+// the textures of a window), so finalizing one of those ends the object made from it, and not the objects made from
+// the same builder when it named others.
+static void add_named(CapJournal *j, CapJEntry *e, uint32_t b) {
+    if (!b) return;
+    std::vector<uint32_t> ids;
+    for (const CapJEntry *n : j->epochs[b].named)
+        if (!n->dead) ids.insert(ids.end(), n->refs.begin(), n->refs.end());
+    for (uint32_t id : ids) add_ref(j, e, id);
 }
 
 static void use_handle(CapJournal *j, CapJEntry *e, uint64_t h) {
@@ -358,7 +386,9 @@ CapJEntry *cap_journal_call(CapJournal *j, uint32_t sig, const CgCapRegs *r, con
             const CapArg *a = &s->args[i];
             uint64_t v = cap_arg_value(s, i, r);
             if (a->kind == CG_CAP_A_OBJ && v) {
-                add_ref(j, e, obj_epoch(j, v));
+                uint32_t b = obj_epoch(j, v);
+                add_ref(j, e, b);
+                if (p->cls == CG_CAP_C_INIT && cap_obj_state_type(a->type)) add_named(j, e, b);
             } else if (a->kind == CG_CAP_A_HANDLE && a->type == CG_CAP_H_CMD) {
                 use_handle(j, e, v);
             } else if (a->kind == CG_CAP_A_OBJARR || (a->kind == CG_CAP_A_IN && a->type == CG_CAP_E_HCMD)) {
@@ -381,6 +411,7 @@ CapJEntry *cap_journal_call(CapJournal *j, uint32_t sig, const CgCapRegs *r, con
             }
         }
         if (j->epochs[epoch].kind == EP_REC && epoch) add_ref(j, e, obj_epoch(j, obj));   // the buffer's memory
+        if (epoch && p->cls != CG_CAP_C_INIT && p->cls != CG_CAP_C_DEFAULTS && cap_obj_state_type(s->obj0)) note_named(j, e);
     }
     if (key) {
         auto it = j->keys.find(key);

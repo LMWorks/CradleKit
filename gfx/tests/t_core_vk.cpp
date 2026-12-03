@@ -687,8 +687,9 @@ void bindless_cbuf_test() {
 // drawn as an indexed triangle strip of two triangles over the right half (base vertex 1). out: the 64x64 picture; the
 // emulation's counters into gs_draws; pipelines: the pipeline path where the device has shader objects. 0: not drawn (the device has neither geometry stages nor vertex stage stores)
 // many: the point drawn many times instead (an indexed draw of that many index 0s), and the draws skipped into skipped
+// batched: the draws made before their pass (CgCoreFrameStats.gs_batched) into it
 int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws, int standin_only = 0, uint64_t *standins = nullptr,
-             int many = 0, uint64_t *skipped = nullptr) {
+             int many = 0, uint64_t *skipped = nullptr, uint64_t *batched = nullptr) {
     memset(mem, 0, MEM_BYTES);
     dirty = 1;
     CgCoreConfig cfg;
@@ -766,6 +767,7 @@ int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws, int st
     CgCoreFrameStats last;
     cg_core_stats(c, &last, nullptr);
     *gs_draws = last.gs_draws;
+    if (batched) *batched = last.gs_batched;
     if (standins) *standins = last.standin_draws;
     if (skipped) *skipped = last.draws_skipped;
     else T_EQ_U64(last.draws_skipped, 0);
@@ -934,12 +936,25 @@ void mesh_tests(int pipelines, int no_mesh) {
 void geometry_tests(int pipelines) {
     static uint8_t native[64 * 256], emul[64 * 256];
     uint64_t n_native = 0, n_emul = 0;
-    int have_native = geometry(0, pipelines, native, &n_native), have_emul = geometry(1, pipelines, emul, &n_emul);
+    uint64_t batched = 0;
+    int have_native = geometry(0, pipelines, native, &n_native),
+        have_emul = geometry(1, pipelines, emul, &n_emul, 0, nullptr, 0, nullptr, &batched);
     if (!have_emul) {
         printf("t_core_vk: geometry: skipped (no device)\n");
         return;
     }
     T_EQ_U64(n_emul, 2);   // both draws through the emulation
+    T_EQ_U64(batched, 2);  // their vertex stores and dispatches made before the pass (one program change between them)
+    {   // CG_VK_GS_BATCH=0: each draw breaks the pass around its dispatch; the same picture
+        static uint8_t single[64 * 256];
+        uint64_t n_single = 0, b_single = 0;
+        set_env("CG_VK_GS_BATCH", "0");
+        T_CHECK(geometry(1, pipelines, single, &n_single, 0, nullptr, 0, nullptr, &b_single));
+        set_env("CG_VK_GS_BATCH", nullptr);
+        T_EQ_U64(n_single, 2);
+        T_EQ_U64(b_single, 0);
+        T_CHECK(memcmp(single, emul, sizeof emul) == 0);
+    }
     const uint8_t left[4] = {255, 128, 64, 255}, right[4] = {0, 255, 0, 255};
     for (int y = 0; y < 64; y += 9)
         for (int x = 0; x < 64; x += 7) {

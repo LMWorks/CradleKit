@@ -482,6 +482,8 @@ typedef struct CgCoreFrameStats {
                                                    // the drawing thread spent getting pipelines (building them, sync)
     uint64_t gs_draws, gs_primitives, gs_skipped;  // the geometry emulation: draws made through it, their input
                                                    // primitives, and draws it does not make yet (counted as skipped)
+    uint64_t gs_batched;                           // of gs_draws: those whose vertex stores and dispatch were made before
+                                                   // their pass began, the pass unbroken (CG_VK_GS_BATCH)
     uint64_t standin_draws;                        // the pipeline path: draws a stand-in pipeline drew
     uint64_t readbacks_dropped;                    // GPU buffer writes into CPU-visible copies (MIRROR) that never reach
                                                    // the guest pages: no buffer for the pool, no staging bytes

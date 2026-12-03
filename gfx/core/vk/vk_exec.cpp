@@ -63,6 +63,20 @@ struct ExecState {
     std::unordered_map<uint64_t, Layered> layered;
 };
 
+// A buffer range in the staging ring (the geometry emulation's, a stand-in's); 0 size: none
+struct StagingRange { VkBuffer b; VkDeviceSize off, size; };
+// The work of one emulated draw: its program's sets and pipelines, its dispatch, its buffers B0-B3 (the staging
+// ring's, for this draw alone)
+struct GsDraw {
+    const CgRecHdr *h = nullptr;   // nullptr: not made before its pass (gs_prestep), drawn the per-draw way
+    Program *p = nullptr;
+    VkProg *vp = nullptr, *ds = nullptr, *cs = nullptr;
+    int prim = 0, lc = 0, standin = 0, store_restart = 0, store_prim = 0;
+    VkPipeline store = VK_NULL_HANDLE, drawp = VK_NULL_HANDLE;
+    uint32_t groups = 0, I = 1, inst = 0, P = 0;
+    StagingRange emu[4] = {};
+};
+
 struct Enc {
     Vk *v;
     ExecState *xs = nullptr;
@@ -86,7 +100,13 @@ struct Enc {
     std::vector<std::pair<const CgRecHdr *, uint64_t>> mesh_conv;
     const VkProg *bound_set = nullptr;        // shader objects: the stage set bound
     // the geometry emulation's buffers B0-B3 for the draw being made (in the staging ring), 0 size: none
-    struct EmuBuf { VkBuffer b; VkDeviceSize off, size; } emu[4] = {};
+    typedef StagingRange EmuBuf;
+    EmuBuf emu[4] = {};
+    // The open pass's emulated draws whose steps 1 and 2 were made before it began (gs_prestep), in order; gs_next: the
+    // first not drawn yet
+    std::vector<GsDraw> gs_pre;
+    size_t gs_next = 0;
+    int no_query = 0;   // draws outside the game's occlusion queries (gs_prestep's storing draws)
     // Narrow barriers (CgCoreConfig.no_narrow_barriers off): buffer transfers between passes wait only for earlier
     // transfers whose bytes they meet. What the transfers since the last barrier wrote (w 1) and read (w 0):
     struct Pend { uint64_t lo, hi; uint8_t w; } pend[64];
@@ -124,6 +144,7 @@ static void sync_flush(Enc &e) {
     e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;   // (a new command buffer: nothing bound)
     e.s.prim = -1;   // (npend kept: a wait for idle is not a memory dependency, its barrier still needed)
     memset(e.pushed_gen, 0, sizeof e.pushed_gen);
+    e.gs_pre.clear(), e.gs_next = 0;   // (their staging ring bytes: no longer this part's)
 }
 
 static void barrier(Enc &e) {
@@ -920,13 +941,18 @@ int push_set(Enc &e, const Program *p, const VkProg *vp, VkPipelineBindPoint at)
 }
 
 // The draw command itself (its index buffer bound); 0: not made (counted as skipped)
+// A draw's occlusion query work (vk_query_draw), but for draws of the encoder's own (Enc::no_query)
+static void query_draw(Enc &e, int end) {
+    if (!e.no_query) vk_query_draw(e.v, e.cb, end);
+}
+
 int issue(Enc &e, const CgRecHdr *h) {
     if (h->op == CG_REC_DRAW) {
         const CgRecDraw *d = (const CgRecDraw *)(h + 1);
         if (d->count <= 0 || d->instances <= 0) return 0;
-        vk_query_draw(e.v, e.cb, 0);
+        query_draw(e, 0);
         vkCmdDraw(e.cb, (uint32_t)d->count, (uint32_t)d->instances, (uint32_t)d->first, (uint32_t)d->base_instance);
-        vk_query_draw(e.v, e.cb, 1);
+        query_draw(e, 1);
         return 1;
     }
     int itype = h->op == CG_REC_DRAW_IDX ? ((const CgRecDrawIdx *)(h + 1))->index_type : ((const CgRecDrawIdxInd *)(h + 1))->index_type;
@@ -951,15 +977,15 @@ int issue(Enc &e, const CgRecHdr *h) {
     vkCmdBindIndexBuffer(e.cb, b, off, it);
     if (h->op == CG_REC_DRAW_IDX) {
         const CgRecDrawIdx *d = (const CgRecDrawIdx *)(h + 1);
-        vk_query_draw(e.v, e.cb, 0);
+        query_draw(e, 0);
         vkCmdDrawIndexed(e.cb, (uint32_t)d->count, (uint32_t)d->instances, 0, d->base_vertex, (uint32_t)d->base_instance);
-        vk_query_draw(e.v, e.cb, 1);
+        query_draw(e, 1);
     } else {
         const CgRecDrawIdxInd *d = (const CgRecDrawIdxInd *)(h + 1);
         VkBuffer ib;
         VkDeviceSize io;
         if (buf_of(e.v, d->ind, 20, &ib, &io))
-            vk_query_draw(e.v, e.cb, 0), vkCmdDrawIndexedIndirect(e.cb, ib, io, 1, 20), vk_query_draw(e.v, e.cb, 1);
+            query_draw(e, 0), vkCmdDrawIndexedIndirect(e.cb, ib, io, 1, 20), query_draw(e, 1);
     }
     return 1;
 }
@@ -981,9 +1007,9 @@ uint8_t *emu_alloc(Enc &e, uint64_t n, Enc::EmuBuf *out, int zero) {
 
 void begin_rendering(Enc &e, const Pass &p, int load);
 
-// A draw of a program whose geometry stage is emulated: the storing vertex stage with the rasteriser off (B0), the
-// compute program over the input primitives (B2, B3), the draw stage and the pixel stage indirectly
-void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
+// The draw's checks, its pipelines and its buffers (into e.emu, B1 and B3 written). 0: not drawn (counted as skipped
+// where it is a skip, nothing recorded)
+int gs_prepare(Enc &e, const CgRecHdr *h, Program *p, int prim, GsDraw &g) {
     Vk *v = e.v;
     VkProg *vp = (VkProg *)p->be;
     int t = gs_input(prim);
@@ -992,33 +1018,33 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
                   : h->op == CG_REC_DRAW_IDX ? ((const CgRecDrawIdx *)(h + 1))->instances : 0;
     if (!ds || !cs || instances <= 0 || (uint32_t)instances > v->props.limits.maxComputeWorkGroupCount[2]) {   // (indirect draws: not yet)
         e.unsupported++, e.b->draws_skipped++, e.b->gs_skipped++;
-        return;
+        return 0;
     }
     const CgShaderReflection *cr = p->gs_cs[t].refl;
     uint32_t V = cr->emulation_input_vertices, I = cr->geometry_invocations ? cr->geometry_invocations : 1;
     uint32_t R = cr->emulation_region_vertices, WG = cr->emulation_workgroup ? cr->emulation_workgroup : 32;
     if (!V) {
         e.unsupported++, e.b->draws_skipped++, e.b->gs_skipped++;
-        return;
+        return 0;
     }
     // the vertices the draw uses, in order, as gl_VertexIndex values, and its input primitives (gfx/core/geometry.cpp)
     static thread_local std::vector<uint32_t> vx, list;
     const void *indices = nullptr;
     if (h->op == CG_REC_DRAW_IDX) {
         const CgRecDrawIdx *d = (const CgRecDrawIdx *)(h + 1);
-        if (d->count <= 0) return;   // (nothing drawn)
+        if (d->count <= 0) return 0;   // (nothing drawn)
         uint32_t size = d->index_type == 2 ? 4 : d->index_type == 1 ? 2 : 1;
         const PoolBuf *pb = vk_mem_find(v, d->ibuf, (uint64_t)d->count * size);
         if (!pb || !pb->cpu_visible) {   // (indices only the GPU has: not yet)
             e.unsupported++, e.b->draws_skipped++, e.b->gs_skipped++;
-            return;
+            return 0;
         }
         indices = (const void *)(uintptr_t)d->ibuf;
     }
     uint32_t top = 0;
     if (!gs_vertices(h, indices, e.s.restart, vx, &top) || !gs_assemble(prim, vx.data(), vx.size(), list, e.s.restart) ||
         list.empty())
-        return;   // (nothing drawn)
+        return 0;   // (nothing drawn)
     uint32_t P = (uint32_t)(list.size() / V);
     uint32_t inst = (uint32_t)instances, vstride = top + 1;
     const GsSizes sz = gs_sizes(P, top, V, I, R, WG, inst);
@@ -1032,7 +1058,7 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
                 vk_log(v, "core: geometry emulation: %u x %u x %u workgroups past the device's %u x %u x %u: draw skipped "
                        "(logged once)", groups, I, inst, lim[0], lim[1], lim[2]);
             e.unsupported++, e.b->draws_skipped++, e.b->gs_skipped++;
-            return;
+            return 0;
         }
     }
     // the draw's pipelines first: none ready, nothing is recorded. Step 1 only invokes VS to populate B0 with
@@ -1053,14 +1079,14 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
         drawp = store ? pipe_get(e, desc_of(v, p, k, lc, 1 + t, 0, 0)) : VK_NULL_HANDLE;
         if (!store || !drawp) {
             e.b->draws_skipped++, e.b->pipeline_waits++;
-            return;
+            return 0;
         }
     } else {
         record(e, p, prim, store_restart, nullptr);
     }
     if (b0 > (64ull << 20) || b1 > (64ull << 20) || b2 > (64ull << 20)) {   // (a far vertex index or a huge draw: not yet)
         e.unsupported++, e.b->draws_skipped++, e.b->gs_skipped++;
-        return;
+        return 0;
     }
     // (B0 not cleared: the storing vertex stage writes every vertex of vx, of which the primitives' list is made, for
     // every instance, before the compute program reads any; up to 64 MiB a draw otherwise)
@@ -1068,48 +1094,107 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     if (!m3 || !emu_alloc(e, b0, &e.emu[0], 0) || !emu_alloc(e, b2, &e.emu[2], 0)) {
         memset(e.emu, 0, sizeof e.emu);
         e.b->draws_skipped++;
-        return;
+        return 0;
     }
     memcpy(m1, list.data(), list.size() * 4);
     memcpy(m3 + 16, &P, 4);
     memcpy(m3 + 20, &vstride, 4);
     memcpy(m3 + 24, &inst, 4);
-    if (standin && !pull_bind(e, p)) {
+    g.h = h, g.p = p, g.vp = vp, g.ds = ds, g.cs = cs, g.prim = prim, g.lc = lc, g.standin = standin;
+    g.store_restart = store_restart, g.store_prim = store_prim, g.store = store, g.drawp = drawp;
+    g.groups = groups, g.I = I, g.inst = inst, g.P = P;
+    memcpy(g.emu, e.emu, sizeof g.emu);
+    return 1;
+}
+
+// 1. Inside a pass: the vertex stage stores every vertex the draw uses (B0, e.emu: the draw's), the rasteriser off.
+// 0: not made (e.emu cleared; what was bound forgotten)
+int gs_store(Enc &e, const GsDraw &g) {
+    Vk *v = e.v;
+    if (g.standin && !pull_bind(e, g.p)) {
         memset(e.emu, 0, sizeof e.emu);
         e.b->draws_skipped++;
-        return;
+        return 0;
     }
-    // 1. the vertex stage stores every vertex the draw uses (B0), the rasteriser off
-    if (v->pipe_mode) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, store);
-    else bind_set(e, vp);   // (the vertex stage alone: no pixel stage, no geometry stage)
+    if (v->pipe_mode) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.store);
+    else bind_set(e, g.vp);   // (the vertex stage alone: no pixel stage, no geometry stage)
     int ok;
-    if (store_prim != e.s.prim) vkCmdSetPrimitiveTopology(e.cb, topology(store_prim, &ok)), e.s.prim = store_prim;
-    viewport_count(e, vp);
+    if (g.store_prim != e.s.prim) vkCmdSetPrimitiveTopology(e.cb, topology(g.store_prim, &ok)), e.s.prim = g.store_prim;
+    viewport_count(e, g.vp);
     set_dynamic(e);
-    vkCmdSetPrimitiveRestartEnable(e.cb, store_restart ? VK_TRUE : VK_FALSE);
+    vkCmdSetPrimitiveRestartEnable(e.cb, g.store_restart ? VK_TRUE : VK_FALSE);
     int bound;
-    if (standin) {   // (no vertex input: the stage pulls)
+    if (g.standin) {   // (no vertex input: the stage pulls)
         if (!(v->statics & PS_VERTEX)) vkCmdSetVertexInputEXT(e.cb, 0, nullptr, 0, nullptr);
-        bound = push_set(e, p, vp->pull, VK_PIPELINE_BIND_POINT_GRAPHICS);
+        bound = push_set(e, g.p, g.vp->pull, VK_PIPELINE_BIND_POINT_GRAPHICS);
         pull_unbind(e);
-        e.b->standin_draws++;
     } else {
-        set_vertex(e, p);
-        bound = push_set(e, p, vp, VK_PIPELINE_BIND_POINT_GRAPHICS);
+        set_vertex(e, g.p);
+        bound = push_set(e, g.p, g.vp, VK_PIPELINE_BIND_POINT_GRAPHICS);
     }
     vkCmdSetRasterizerDiscardEnable(e.cb, VK_TRUE);
-    if (!bound || !issue(e, h)) {
+    if (!bound || !issue(e, g.h)) {
         if (!bound) e.b->draws_skipped++;
         memset(e.emu, 0, sizeof e.emu);
         e.dirty |= D_ALL, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
-        return;
+        return 0;
     }
-    // 2. the compute program: the input primitives' emitted vertices (B2) and the draw's arguments (B3)
+    e.dirty |= D_MISC;   // (the rasteriser discard is the state's again at the next draw)
+    return 1;
+}
+
+// 2. Outside a pass, its descriptors pushed (e.emu: the draw's): the compute program over the input primitives, their
+// emitted vertices (B2) and the draw's arguments (B3)
+void gs_dispatch(Enc &e, const GsDraw &g) {
+    vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.cs->cs_pipe);
+    vkCmdDispatch(e.cb, g.groups, g.I, g.inst);
+}
+
+// 3. Inside the pass (e.emu: the draw's): the draw stage and the pixel stage over B2, drawn indirectly; what the next
+// draw finds bound is none of its own
+void gs_draw(Enc &e, const GsDraw &g) {
+    Vk *v = e.v;
+    if (v->pipe_mode) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.drawp);
+    else bind_set(e, g.ds);
+    viewport_count(e, g.ds);
+    set_dynamic(e);
+    vkCmdSetRasterizerDiscardEnable(e.cb, e.s.flags[CG_FLAG_RASTER_DISCARD] ? VK_TRUE : VK_FALSE);
+    vkCmdSetPrimitiveTopology(e.cb, g.lc == 0 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : g.lc == 1 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+                                                                                        : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    vkCmdSetPrimitiveRestartEnable(e.cb, VK_FALSE);
+    if (!(v->statics & PS_VERTEX)) vkCmdSetVertexInputEXT(e.cb, 0, nullptr, 0, nullptr);
+    if (push_set(e, g.p, g.ds, VK_PIPELINE_BIND_POINT_GRAPHICS))
+        vk_query_draw(v, e.cb, 0), vkCmdDrawIndirect(e.cb, g.emu[3].b, g.emu[3].off, 1, 16), vk_query_draw(v, e.cb, 1);
+    else e.b->draws_skipped++;
+    memset(e.emu, 0, sizeof e.emu);
+    e.s.prim = -1, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
+    e.dirty |= D_VERTEX | D_TOPOLOGY | D_MISC;
+    for (uint32_t &x : e.pushed_gen) x = 0;
+}
+
+// A draw of a program whose geometry stage is emulated: the storing vertex stage with the rasteriser off (B0), the
+// compute program over the input primitives (B2, B3), the draw stage and the pixel stage indirectly. A draw whose
+// first two steps were made before its pass began (gs_prestep) makes only the third
+void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
+    Vk *v = e.v;
+    for (size_t i = e.gs_next; i < e.gs_pre.size(); i++)
+        if (e.gs_pre[i].h == h) {
+            const GsDraw &g = e.gs_pre[i];
+            e.gs_next = i + 1;
+            memcpy(e.emu, g.emu, sizeof e.emu);
+            gs_draw(e, g);
+            e.b->gs_draws++, e.b->gs_batched++, e.b->gs_primitives += (uint64_t)g.P * g.inst;
+            if (g.standin) e.b->standin_draws++;
+            return;
+        }
+    GsDraw g;
+    if (!gs_prepare(e, h, p, prim, g) || !gs_store(e, g)) return;
+    if (g.standin) e.b->standin_draws++;
     vkCmdEndRendering(e.cb);
     v->cur_in_pass = 0;
     vk_barrier_all(e.cb);
     const uint64_t fg_before = v->flush_gen;
-    bound = push_set(e, p, cs, VK_PIPELINE_BIND_POINT_COMPUTE);
+    int bound = push_set(e, p, g.cs, VK_PIPELINE_BIND_POINT_COMPUTE);
     if (v->flush_gen != fg_before) {
         // A mid-batch flush reset e.cb before push_set recorded compute descriptors; re-emit all graphics state in step 3
         e.fgen = v->flush_gen, e.part_draws = 0, e.cb = v->cur_cb;
@@ -1123,33 +1208,119 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
         memset(e.emu, 0, sizeof e.emu);
         e.s.prim = -1, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
         e.dirty |= D_ALL;
-        for (uint32_t &g : e.pushed_gen) g = 0;
+        for (uint32_t &x : e.pushed_gen) x = 0;
         e.b->draws_skipped++;
         return;
     }
-    vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cs->cs_pipe);
-    vkCmdDispatch(e.cb, groups, I, inst);
+    gs_dispatch(e, g);
     vk_barrier_all(e.cb);
-    e.b->barriers += 2, e.b->gs_draws++, e.b->gs_primitives += (uint64_t)P * inst;
-    // 3. the pass again (its attachments loaded), the draw stage and the pixel stage over B2
+    e.b->barriers += 2, e.b->gs_draws++, e.b->gs_primitives += (uint64_t)g.P * g.inst;
+    // the pass again (its attachments loaded) for step 3
     begin_rendering(e, *e.pass, 1);
-    if (v->pipe_mode) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, drawp);
-    else bind_set(e, ds);
-    viewport_count(e, ds);
-    set_dynamic(e);
-    vkCmdSetRasterizerDiscardEnable(e.cb, e.s.flags[CG_FLAG_RASTER_DISCARD] ? VK_TRUE : VK_FALSE);
-    vkCmdSetPrimitiveTopology(e.cb, lc == 0 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : lc == 1 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
-                                                                                    : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-    vkCmdSetPrimitiveRestartEnable(e.cb, VK_FALSE);
-    if (!(v->statics & PS_VERTEX)) vkCmdSetVertexInputEXT(e.cb, 0, nullptr, 0, nullptr);
-    if (push_set(e, p, ds, VK_PIPELINE_BIND_POINT_GRAPHICS))
-        vk_query_draw(v, e.cb, 0), vkCmdDrawIndirect(e.cb, e.emu[3].b, e.emu[3].off, 1, 16), vk_query_draw(v, e.cb, 1);
-    else e.b->draws_skipped++;
-    // what the next draw finds bound is none of its own
-    memset(e.emu, 0, sizeof e.emu);
-    e.s.prim = -1, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
-    e.dirty |= D_VERTEX | D_TOPOLOGY | D_MISC;
-    for (uint32_t &g : e.pushed_gen) g = 0;
+    gs_draw(e, g);
+}
+
+// Before a pass begins: steps 1 and 2 of its emulated draws, so that the pass itself is not broken at each of them
+// (draw_emulated ends and begins it again around each one's dispatch). The pass's records are replayed onto the
+// bound state (no draws but the emulated ones' storing draws, no clears, no counters) in a render pass instance of
+// the pass's attachments, left untouched; each draw's state kept for its dispatch, made after it with a barrier on
+// each side. The bound state is then as it was, nothing bound. A draw not made here is drawn the per-draw way.
+// CG_VK_GS_BATCH=0: none made here (the A/B). 1: the pass profiler's timing began here (the pass's own, still open)
+int gs_prestep(Enc &e, const std::vector<Item> &items, size_t begin, const Pass &pass) {
+    e.gs_pre.clear(), e.gs_next = 0;
+    Vk *v = e.v;
+    const uint32_t pi = items[begin].pass;
+    size_t end = begin + 1;
+    int any = 0;
+    uint32_t prog = e.s.program;   // (the programs drawn with, without the replay: is any emulated)
+    for (; end < items.size() && !(items[end].kind == IT_END && items[end].pass == pi); end++) {
+        if (any || items[end].kind != IT_REC) continue;
+        const CgRecHdr *h = items[end].rec;
+        if (h->op == CG_REC_PROGRAM && ((const CgRecProgram *)(h + 1))->stages != CG_PROGRAM_COMPUTE) {
+            prog = ((const CgRecProgram *)(h + 1))->program;
+        } else if (h->op == CG_REC_DRAW || h->op == CG_REC_DRAW_IDX) {
+            const Program *p = programs_get(e.b->progs, prog);
+            any = p && p->emulated;
+        }
+    }
+    if (!any) return 0;
+    const char *env = getenv("CG_VK_GS_BATCH");   // (read at each such pass: the tests turn it off and on)
+    if (env && !atoi(env)) return 0;
+    static thread_local State s0;
+    static thread_local std::vector<State> at;   // each draw's bound state, for its dispatch
+    s0 = e.s, at.clear();
+    auto forget = [&]() {   // (nothing bound, every dynamic state set again)
+        memset(e.emu, 0, sizeof e.emu);
+        e.dirty = D_ALL, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
+        e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;
+        e.s.prim = -1;
+        memset(e.pushed_gen, 0, sizeof e.pushed_gen);
+    };
+    forget();
+    begin_rendering(e, pass, 2);
+    int timed = 0;
+    if (v->prof) vk_prof_begin(v, e.prof_label), timed = 1;
+    e.no_query = 1;   // (the storing draws: not the game's occlusion queries')
+    for (size_t i = begin + 1; i < end; i++) {
+        if (items[i].kind != IT_REC) continue;
+        const CgRecHdr *h = items[i].rec;
+        if (h->op == CG_REC_COUNTER || h->op == CG_REC_CLEAR_COLOR || h->op == CG_REC_CLEAR_DS || h->op == CG_REC_DRAW_MESH ||
+            h->op == CG_REC_DRAW_IDX_IND)
+            continue;
+        if (h->op != CG_REC_DRAW && h->op != CG_REC_DRAW_IDX) {
+            apply(e, h);
+            continue;
+        }
+        Program *p = programs_get(e.b->progs, e.s.program);
+        if (!p || !p->emulated || !programs_ready(e.b->progs, e.s.program, must_draw(e))) continue;
+        const VkProg *vp = (const VkProg *)p->be;
+        const int prim = h->op == CG_REC_DRAW ? ((const CgRecDraw *)(h + 1))->prim : ((const CgRecDrawIdx *)(h + 1))->prim;
+        int ok;
+        topology(prim, &ok);
+        if (!vp || (!vp->sh[CG_STAGE_VS] && !vp->mod[CG_STAGE_VS]) || !ok || !vertex_fits(e, p)) continue;
+        // (a draw not made here is counted where it is drawn: these counts as they were)
+        const uint64_t c0 = e.b->draws_skipped, c1 = e.b->gs_skipped, c2 = e.b->pipeline_waits, c3 = e.unsupported;
+        GsDraw g;
+        if (gs_prepare(e, h, p, prim, g) && gs_store(e, g)) {
+            e.gs_pre.push_back(g), at.push_back(e.s);
+        } else {
+            e.b->draws_skipped = c0, e.b->gs_skipped = c1, e.b->pipeline_waits = c2, e.unsupported = c3;
+        }
+        memset(e.emu, 0, sizeof e.emu);
+    }
+    e.no_query = 0;
+    vkCmdEndRendering(e.cb);
+    e.in_pass = 0, v->cur_in_pass = 0;
+    if (!e.gs_pre.empty()) {
+        barrier(e);
+        for (size_t k = 0; k < e.gs_pre.size(); k++) {
+            GsDraw &g = e.gs_pre[k];
+            e.s = at[k];
+            memcpy(e.emu, g.emu, sizeof e.emu);
+            const uint64_t fg = v->flush_gen;
+            const int bound = push_set(e, g.p, g.cs, VK_PIPELINE_BIND_POINT_COMPUTE);
+            if (v->flush_gen != fg) {
+                // A mid-batch flush: the staging ring's bytes of these draws are free again (and B2 of those
+                // dispatched not to be read): none of them made here, nothing more recorded with them
+                sync_flush(e);
+                timed = 0;   // (its timestamp in the part sent)
+                break;
+            }
+            if (!bound) {
+                g.h = nullptr;   // (the per-draw way: skipped there)
+                continue;
+            }
+            gs_dispatch(e, g);
+        }
+        if (!e.gs_pre.empty()) barrier(e);
+        size_t n = 0;
+        for (const GsDraw &g : e.gs_pre)
+            if (g.h) e.gs_pre[n++] = g;
+        e.gs_pre.resize(n);
+    }
+    e.s = s0;
+    forget();
+    return timed;
 }
 
 // A compute dispatch (outside any pass: the builder ends the pass before one): the compute program's pipeline, its
@@ -1605,13 +1776,16 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
     mark_storage_writes(e, vp);
 }
 
-// The pass's rendering; load: every attachment loaded (the pass again, after the geometry emulation's dispatch)
+// The pass's rendering; load: 1, every attachment loaded (the pass again, after the geometry emulation's dispatch);
+// 2, every attachment left as it is, neither loaded where the device can leave it nor stored (gs_prestep's storing
+// draws, the rasteriser off)
 void begin_rendering(Enc &e, const Pass &p, int load) {
     Vk *v = e.v;
     // (pass.cpp "Store actions": an attachment loaded and never written in the pass keeps its memory; CG_VK_STORE_KEEP=0
     // stores every attachment, the A/B)
     static const int keep_on = !(getenv("CG_VK_STORE_KEEP") && !atoi(getenv("CG_VK_STORE_KEEP")));
     auto keeps = [&](uint32_t slot) {
+        if (load == 2) return 1;
         if (!keep_on) return 0;
         if (slot < CG_MAX_COLOR) return p.load[slot] == LOAD_LOAD && !p.wrote[slot] ? 1 : 0;
         return p.load_depth == LOAD_LOAD && p.load_stencil == LOAD_LOAD && !p.wrote_depth && !p.wrote_stencil ? 1 : 0;
@@ -1648,11 +1822,11 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
             da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
             da.loadOp = p.load_depth == LOAD_CLEAR && !load ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
             da.storeOp = keep ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
-            if (keep && !p.read_ds && v->has_load_none) da.loadOp = VK_ATTACHMENT_LOAD_OP_NONE;
+            if (keep && (!p.read_ds || load == 2) && v->has_load_none) da.loadOp = VK_ATTACHMENT_LOAD_OP_NONE;
             da.clearValue.depthStencil = {p.clear_depth, p.clear_stencil};
             sa = da;
             sa.loadOp = p.load_stencil == LOAD_CLEAR && !load ? VK_ATTACHMENT_LOAD_OP_CLEAR
-                        : keep && !p.read_ds && v->has_load_none ? VK_ATTACHMENT_LOAD_OP_NONE : VK_ATTACHMENT_LOAD_OP_LOAD;
+                        : keep && (!p.read_ds || load == 2) && v->has_load_none ? VK_ATTACHMENT_LOAD_OP_NONE : VK_ATTACHMENT_LOAD_OP_LOAD;
             if (im->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &da;
             if (im->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &sa;
             uint32_t nl = vk_img_view_layers(im, &p.depth.view, 1);
@@ -1676,10 +1850,11 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
     e.dirty |= D_MISC;   // rasterization samples may differ from the previous pass
     v->cur_in_pass = 1;
 }
-void begin_pass(Enc &e, const Pass &p) {
+void begin_pass(Enc &e, const Pass &p, const std::vector<Item> &items, size_t begin) {
     if (e.v->prof) e.prof_label = vk_prof_label(e.v), e.prof_prog = 0;
+    const int timed = gs_prestep(e, items, begin, p);   // (its time the pass's)
     begin_rendering(e, p, 0);
-    if (e.v->prof) vk_prof_begin(e.v, e.prof_label);
+    if (e.v->prof && !timed) vk_prof_begin(e.v, e.prof_label);
 }
 
 // The pass profiler's description of a program: its fragment (or compute) stage's name, the start of its key
@@ -2175,8 +2350,9 @@ void vk_execute(Vk *v, Batch &b) {
             else if (op != CG_REC_DISPATCH && !(it.kind == IT_REC && op < CG_REC_DRAW)) barrier(e), e.cs_open = 0;
         }
         if (it.kind == IT_BEGIN) {
-            mesh_convert(e, b.s->items, (size_t)(&it - b.s->items.data()));
-            begin_pass(e, b.s->passes[it.pass]);
+            const size_t at = (size_t)(&it - b.s->items.data());
+            mesh_convert(e, b.s->items, at);
+            begin_pass(e, b.s->passes[it.pass], b.s->items, at);
             continue;
         }
         if (it.kind == IT_END) {

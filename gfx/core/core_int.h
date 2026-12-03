@@ -294,6 +294,7 @@ struct Batch {
     uint64_t pipeline_waits, pipeline_wait_ns;   // the pipeline path: draws skipped for a pipeline being built; time looking up
                                                  // (and, sync, building) pipelines
     uint64_t gs_draws, gs_primitives, gs_skipped;   // the geometry emulation (CgCoreFrameStats)
+    uint64_t gs_batched;                 // (CgCoreFrameStats)
     uint64_t standin_draws;              // draws a stand-in pipeline drew
     uint64_t readbacks_dropped;          // (CgCoreFrameStats)
     uint64_t alloc_retries_skipped;

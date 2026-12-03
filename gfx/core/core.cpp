@@ -555,6 +555,7 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *byt
         f.astc_cache_misses += b.astc_cache_misses, f.astc_upload_ns += b.astc_upload_ns;
         f.pipeline_waits += b.pipeline_waits, f.pipeline_wait_ns += b.pipeline_wait_ns;
         f.gs_draws += b.gs_draws, f.gs_primitives += b.gs_primitives, f.gs_skipped += b.gs_skipped;
+        f.gs_batched += b.gs_batched;
         f.standin_draws += b.standin_draws;
         f.mesh_draws += b.mesh_draws, f.mesh_skipped += b.mesh_skipped;
         f.readbacks_dropped += b.readbacks_dropped;

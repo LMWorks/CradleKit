@@ -466,9 +466,15 @@ reports, sets the translator's `no_geometry_stages` and takes the emulation; `Cg
   barrier, the compute program over (ceil(P / 32), invocations, 1) workgroups, a barrier, the rendering begun again with
   every attachment loaded, then the draw stage with the pixel stage, no vertex input, a list of the stage's output
   topology, `vkCmdDrawIndirect` from B3. Its pipelines (pipeline path) come first: none ready, nothing is recorded.
+- A pass's emulated draws batched (`gs_prestep`, before the pass begins; `CG_VK_GS_BATCH=0` turns it off): the pass's
+  records replayed onto the bound state in a render pass instance of its attachments (neither loaded nor stored), each
+  emulated draw's storing draw made with the state at it, then one barrier, every draw's dispatch (with its state),
+  one barrier, and the bound state as it was. The pass then makes only their third step, unbroken; a draw not made
+  there (or after a mid-batch flush or a split, whose staging bytes are no longer the part's) goes the per-draw way.
 - Not yet (counted as skipped draws and `gs_skipped`): instanced and indirect draws, indices only the GPU has (a
   version in scratch), more than 64 MiB of B0 or B2.
-- Counters: `gs_draws`, `gs_primitives`, `gs_skipped` (the log line's "geometry emulated").
+- Counters: `gs_draws`, `gs_primitives`, `gs_skipped` (the log line's "geometry emulated"), `gs_batched` (of
+  `gs_draws`, those made before their pass).
 - Tests: `t_core_geometry` (the neutral half without a GPU: topologies, vertices, strips, fans, restarts, sizes);
   `t_core_vk` draws two programs with geometry stages (a point made into a quad; an indexed strip with a base vertex
   passed through) natively and through the emulation, shader objects and pipelines, the pictures checked and, where the

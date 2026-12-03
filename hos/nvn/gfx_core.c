@@ -1444,8 +1444,9 @@ static void core_save(void) {
     if (t.mesh_draws || t.mesh_skipped)
         rt_log("core: mesh draws: %llu made, %llu not made", (unsigned long long)t.mesh_draws, (unsigned long long)t.mesh_skipped);
     if (t.gs_draws || t.gs_skipped)
-        rt_log("core: geometry emulated: %llu draws, %llu input primitives, %llu draws not made", (unsigned long long)t.gs_draws,
-               (unsigned long long)t.gs_primitives, (unsigned long long)t.gs_skipped);
+        rt_log("core: geometry emulated: %llu draws (%llu made before their pass), %llu input primitives, %llu draws not made",
+               (unsigned long long)t.gs_draws, (unsigned long long)t.gs_batched, (unsigned long long)t.gs_primitives,
+               (unsigned long long)t.gs_skipped);
 }
 static void core_exit_release(void) {
     plat_mutex_lock(&done_lock);

@@ -104,6 +104,7 @@ struct Enc {
     VkPipelineLayout pools_bound[2] = {};
     uint64_t fgen = 0;
     uint32_t part_draws = 0;
+    uint32_t prof_label = 0, prof_prog = 0;   // the pass profiler's (Vk::prof): the open pass's label, its first program
     uint64_t dispatches = 0, dispatches_skipped = 0, storage_unresolved = 0;
     // where the compute stage's inline bank 0 went at its last push (the staging ring), for an indirect dispatch's
     // counts (CgRecDispatch.ind_c0); VK_NULL_HANDLE: not given inline
@@ -1664,7 +1665,32 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
     e.dirty |= D_MISC;   // rasterization samples may differ from the previous pass
     v->cur_in_pass = 1;
 }
-void begin_pass(Enc &e, const Pass &p) { begin_rendering(e, p, 0); }
+void begin_pass(Enc &e, const Pass &p) {
+    if (e.v->prof) e.prof_label = vk_prof_label(e.v), e.prof_prog = 0;
+    begin_rendering(e, p, 0);
+    if (e.v->prof) vk_prof_begin(e.v, e.prof_label);
+}
+
+// The pass profiler's description of a program: its fragment (or compute) stage's name, the start of its key
+static uint32_t prof_stage(Enc &e, uint32_t id, int stage) {
+    const Program *p = id ? programs_get(e.b->progs, id) : nullptr;
+    if (!p) return 0;
+    return (uint32_t)p->stage_hash[stage][0] << 24 | (uint32_t)p->stage_hash[stage][1] << 16 |
+           (uint32_t)p->stage_hash[stage][2] << 8 | p->stage_hash[stage][3];
+}
+static void prof_pass_end(Enc &e, const Pass &p) {
+    if (!e.v->prof) return;
+    vk_prof_end(e.v);
+    char d[160];
+    const uint32_t cf = p.ncolor && p.has_color[0] ? (uint32_t)p.color[0].img.format : 0;
+    const uint32_t df = p.has_depth ? (uint32_t)p.depth.img.format : 0;
+    const Program *pg = e.prof_prog ? programs_get(e.b->progs, e.prof_prog) : nullptr;
+    snprintf(d, sizeof d, "pass %ux%u L%u c%u f%u d%u load %u%u draws %u fs %08x vs %08x%s%s", p.w, p.h, e.pass_layers,
+             p.ncolor, cf, df, p.ncolor ? p.load[0] : 9, p.has_depth ? p.load_depth : 9, p.draws,
+             prof_stage(e, e.prof_prog, CG_STAGE_FS), prof_stage(e, e.prof_prog, CG_STAGE_VS),
+             pg && pg->st[CG_STAGE_GS].present ? " gs" : "", pg && pg->emulated ? " emulated" : "");
+    vk_prof_desc(e.v, e.prof_label, d);
+}
 
 void clear_in_pass(Enc &e, const CgRecHdr *h) {
     const Pass &p = *e.pass;
@@ -2138,7 +2164,7 @@ void vk_execute(Vk *v, Batch &b) {
             continue;
         }
         if (it.kind == IT_END) {
-            if (e.in_pass) vkCmdEndRendering(e.cb);
+            if (e.in_pass) prof_pass_end(e, b.s->passes[it.pass]), vkCmdEndRendering(e.cb);
             e.in_pass = 0, e.pass = nullptr;
             v->cur_in_pass = 0;
             barrier(e);
@@ -2188,6 +2214,7 @@ void vk_execute(Vk *v, Batch &b) {
         switch (h->op) {
         case CG_REC_DRAW: case CG_REC_DRAW_IDX: case CG_REC_DRAW_IDX_IND: {
             const uint64_t prev_skip = e.b->draws_skipped;
+            if (!e.prof_prog) e.prof_prog = e.s.program;
             draw(e, h);
             if (e.b->draws_skipped == prev_skip) e.part_draws++;
             // Split inside unusually long passes too (LOAD_OP_LOAD preserves every attachment)

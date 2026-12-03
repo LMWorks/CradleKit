@@ -193,6 +193,10 @@ struct Cmd {
     uint64_t staging_start = 0, staging_end = 0;   // the staging ring's bytes it reads: [start, end) of the head count
     uint8_t timed = 0;                 // qp holds its timestamps, not read yet
     uint8_t last = 0;                  // the batch's last part (it signals the batch's fence)
+    // The pass profiler's (CG_VK_PASS_PROF): pairs of timestamps round each pass and dispatch, pq_label[i] the pair i's
+    VkQueryPool pq = VK_NULL_HANDLE;
+    std::vector<uint32_t> pq_label;
+    uint8_t pq_half = 0;               // the last pair has its start only
 };
 
 struct Vk {
@@ -257,6 +261,16 @@ struct Vk {
     uint64_t cmd_waits = 0, cmd_peak = 0;
     uint64_t gpu_acc = 0, gpu_acc_fence = 0;
     uint64_t last_batch_ns = 0;   // GPU duration of the most recent timed batch (adaptive in-flight throttle)
+    // The pass profiler (diagnosis, CG_VK_PASS_PROF=<seconds between reports>, 0 off): each pass and dispatch is timed
+    // on the GPU and counted under its place in the frame (prof_ord: the work's ordinal since the last present), the
+    // totals logged per frame, most costly first. prof_open: the label of the interval open (-1 none), opened again
+    // in the next part when a part is submitted with it open
+    struct ProfAcc { uint64_t ns = 0, n = 0, bad = 0; std::string desc; };
+    int prof = 0;
+    uint32_t prof_ord = 0;
+    uint64_t prof_presents = 0, prof_seen = 0, prof_frames = 0, prof_t0 = 0, prof_gpu = 0;
+    int64_t prof_open = -1;
+    std::unordered_map<uint32_t, ProfAcc> prof_acc;
     PlatMutex qlock;             // the queue: submits, presents, device idle waits and the build thread's c1 uploads
     // A GPU write into a CPU-visible pool's copy (MIRROR) on its way to the guest pages (vk_mem.cpp, "readbacks"): the
     // bytes (map: the staging ring's, or fill's value), and snap, the guest's bytes when the batch was recorded: a guest
@@ -489,6 +503,12 @@ int vk_mem_flush_midbatch(Vk *v);
 // Submit the part recorded so far (outside a pass) without waiting, and record on in a command buffer of its own
 // (Vk::cur_cb changes: only for vk_execute, which takes it again)
 int vk_mem_split(Vk *v);
+// The pass profiler (Vk::prof): the label of the work about to be recorded (its ordinal in the frame) and its
+// description, then the interval's start and end in the command buffer being recorded
+uint32_t vk_prof_label(Vk *v);
+void vk_prof_desc(Vk *v, uint32_t label, const char *desc);
+void vk_prof_begin(Vk *v, uint32_t label);
+void vk_prof_end(Vk *v);
 // The parts: a command buffer for the next part begun (cur_cmd, cur_cb), and the current one ended and submitted,
 // signalling seq_tl and, fence non-zero, the batch's fence (the last part)
 void vk_cmd_begin(Vk *v);

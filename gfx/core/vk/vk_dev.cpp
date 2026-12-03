@@ -699,6 +699,7 @@ int vk_dev_init(Vk *v, const char **why) {
     vkCreateSemaphore(v->dev, &sci, nullptr, &v->timeline);
     vkCreateSemaphore(v->dev, &sci, nullptr, &v->seq_tl);   // (the parts' submits: Vk::cmds)
     v->has_timestamps = qf[v->qfam].timestampValidBits != 0;
+    if (const char *pp = getenv("CG_VK_PASS_PROF")) v->prof = v->has_timestamps ? atoi(pp) : 0;   // (diagnosis)
     v->staging_size = 256ull << 20;
     // (storage: the ASTC transcoder reads its blocks from here, the geometry emulation keeps its buffers here)
     v->staging = vk_buffer(v, v->staging_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
@@ -753,6 +754,7 @@ void vk_dev_destroy(Vk *v) {
         for (Cmd &c : v->cmds) {
             if (c.pool) vkDestroyCommandPool(v->dev, c.pool, nullptr);
             if (c.qp) vkDestroyQueryPool(v->dev, c.qp, nullptr);
+            if (c.pq) vkDestroyQueryPool(v->dev, c.pq, nullptr);
         }
         v->cmds.clear(), v->cur_cmd = -1;
         if (v->cmd_peak)
@@ -1117,6 +1119,7 @@ void vk_present(Vk *v, Img *src, const int crop[4]) {
     vkQueueSubmit2(v->q, 1, &si, v->present_fence);
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &v->sc_release[idx % 8], 1, &v->swapchain, &idx, nullptr};
     VkResult r = vkQueuePresentKHR(v->q, &pi);
+    __atomic_add_fetch(&v->prof_presents, 1, __ATOMIC_RELAXED);
     plat_mutex_unlock(&v->qlock);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) cio_window_mark_dirty();
     cio_window_presented();

@@ -28,6 +28,7 @@
 // Orbitals' Unreal decommits a plane's pages when it frees it and commits them again before the next pool there, so the
 // spare goes before it is taken (12% taken back in its cutscene, 2026-12-03), and dropping a placed one copies its bytes.
 #include <stdlib.h>
+#include <algorithm>
 #include <string.h>
 
 #include "vk_int.h"
@@ -604,6 +605,76 @@ static uint64_t seq_done(Vk *v) {
     return d;
 }
 
+// ---- The pass profiler (Vk::prof, diagnosis): a part's pairs of timestamps, read with its two (cmd_harvest), are
+// added to their labels' totals; every prof seconds the costliest are logged per frame and the totals start again
+static const uint32_t PROF_PAIRS = 2048;
+static void prof_harvest(Vk *v, Cmd &c) {
+    const uint32_t n = (uint32_t)c.pq_label.size();
+    if (!c.pq || !n) return;
+    std::vector<uint64_t> ts((size_t)n * 2);
+    if (vkGetQueryPoolResults(v->dev, c.pq, 0, n * 2, ts.size() * 8, ts.data(), 8, VK_QUERY_RESULT_64_BIT)) return;
+    for (uint32_t i = 0; i < n; i++) {
+        Vk::ProfAcc &a = v->prof_acc[c.pq_label[i]];
+        const uint64_t ns = ts[2 * i + 1] > ts[2 * i] ? (uint64_t)((double)(ts[2 * i + 1] - ts[2 * i]) * v->props.limits.timestampPeriod) : 0;
+        if (ns > 100000000ull) { a.bad++; continue; }   // (a start the device did not time: KosmicKrisp's outside encoders)
+        a.ns += ns, a.n++;
+    }
+    c.pq_label.clear();
+    const uint64_t now = plat_now_ns();
+    if (!v->prof_t0) v->prof_t0 = now, v->prof_frames = 0;
+    if (now - v->prof_t0 < (uint64_t)v->prof * 1000000000ull || !v->prof_frames) return;
+    std::vector<std::pair<uint32_t, const Vk::ProfAcc *>> all;
+    uint64_t total = 0;
+    for (const auto &kv : v->prof_acc) all.push_back({kv.first, &kv.second}), total += kv.second.ns;
+    std::sort(all.begin(), all.end(), [](const auto &x, const auto &y) { return x.second->ns > y.second->ns; });
+    const double fr = (double)v->prof_frames;
+    vk_log(v, "core: pass profile: %.0f frames, %.2f ms GPU per frame (the parts'), %.2f ms in its %zu passes", fr,
+           v->prof_gpu / 1e6 / fr, total / 1e6 / fr, all.size());
+    v->prof_gpu = 0;
+    for (size_t i = 0; i < all.size() && i < 25; i++)
+        vk_log(v, "core: pass profile: #%u %.3f ms (x%.2f, %llu untimed) %s", all[i].first, all[i].second->ns / 1e6 / fr,
+               all[i].second->n / fr, (unsigned long long)all[i].second->bad, all[i].second->desc.c_str());
+    v->prof_acc.clear();
+    v->prof_t0 = now, v->prof_frames = 0;
+}
+
+uint32_t vk_prof_label(Vk *v) {
+    const uint64_t pr = __atomic_load_n(&v->prof_presents, __ATOMIC_RELAXED);
+    if (pr != v->prof_seen) v->prof_seen = pr, v->prof_ord = 0, v->prof_frames++;
+    return v->prof_ord++;
+}
+
+void vk_prof_desc(Vk *v, uint32_t label, const char *desc) { v->prof_acc[label].desc = desc; }
+
+static void prof_write(Vk *v, Cmd &c, int end, VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) {
+    if (!c.pq) return;
+    if (!end) {
+        if (c.pq_half || c.pq_label.size() >= PROF_PAIRS) return;
+        vkCmdWriteTimestamp2(c.cb, stage, c.pq, (uint32_t)c.pq_label.size() * 2);
+        c.pq_label.push_back((uint32_t)v->prof_open);
+        c.pq_half = 1;
+    } else if (c.pq_half) {
+        vkCmdWriteTimestamp2(c.cb, stage, c.pq, (uint32_t)c.pq_label.size() * 2 - 1);
+        c.pq_half = 0;
+    }
+}
+
+// Inside a pass (just after its start, just before its end): a device that times at its encoders' stages
+// (KosmicKrisp: Metal 4's timestamps after a render stage) times the pass's own encoder, which timestamps outside
+// passes (in its compute encoders around them) do not
+void vk_prof_begin(Vk *v, uint32_t label) {
+    if (!v->prof || v->cur_cmd < 0) return;
+    if (v->prof_open >= 0) prof_write(v, v->cmds[(size_t)v->cur_cmd], 1);
+    v->prof_open = label;
+    prof_write(v, v->cmds[(size_t)v->cur_cmd], 0, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT);
+}
+
+void vk_prof_end(Vk *v) {
+    if (!v->prof || v->cur_cmd < 0 || v->prof_open < 0) return;
+    prof_write(v, v->cmds[(size_t)v->cur_cmd], 1, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
+    v->prof_open = -1;
+}
+
 // The GPU time of the parts done (in submit order): counted with the batch being recorded, and a batch's whole time
 // (its parts') for the throttle once its last part is read
 static void cmd_harvest(Vk *v, uint64_t sdone) {
@@ -617,9 +688,11 @@ static void cmd_harvest(Vk *v, uint64_t sdone) {
         if (!vkGetQueryPoolResults(v->dev, c->qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] > ts[0])
             ns = (uint64_t)((double)(ts[1] - ts[0]) * v->props.limits.timestampPeriod);
         if (v->batch) v->batch->gpu_ns += ns;
+        v->prof_gpu += ns;
         if (c->fence != v->gpu_acc_fence) v->gpu_acc = 0, v->gpu_acc_fence = c->fence;
         v->gpu_acc += ns;
         if (c->last) v->last_batch_ns = v->gpu_acc, v->gpu_acc = 0;
+        prof_harvest(v, *c);
     }
 }
 
@@ -630,6 +703,11 @@ static void cmd_start(Vk *v, Cmd &c) {
     if (c.qp) {
         vkCmdResetQueryPool(c.cb, c.qp, 0, 2);
         vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c.qp, 0);
+    }
+    if (c.pq) {
+        vkCmdResetQueryPool(c.cb, c.pq, 0, PROF_PAIRS * 2);
+        c.pq_label.clear(), c.pq_half = 0;
+        if (v->prof_open >= 0) prof_write(v, c, 0);   // (the interval a part's submit cut goes on here)
     }
     c.seq = 0, c.fence = v->batch ? v->batch->fence : 0, c.timed = 0, c.last = 0;
     c.staging_start = c.staging_end = 0;
@@ -650,6 +728,10 @@ void vk_cmd_begin(Vk *v) {
         if (v->has_timestamps) {   // the parts' GPU time (CgCoreFrameStats.gpu_ns)
             VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2, 0};
             vkCreateQueryPool(v->dev, &qi, nullptr, &c.qp);
+            if (v->prof) {
+                VkQueryPoolCreateInfo pi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, PROF_PAIRS * 2, 0};
+                vkCreateQueryPool(v->dev, &pi, nullptr, &c.pq);
+            }
         }
         v->cmds.push_back(c);
         pick = (int)v->cmds.size() - 1;
@@ -671,6 +753,7 @@ void vk_cmd_begin(Vk *v) {
 
 VkResult vk_cmd_submit(Vk *v, uint64_t fence) {
     Cmd &c = v->cmds[(size_t)v->cur_cmd];
+    prof_write(v, c, 1);
     if (c.qp) vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c.qp, 1), c.timed = 1;
     vkEndCommandBuffer(c.cb);
     c.seq = ++v->seq_submitted, c.last = fence != 0;

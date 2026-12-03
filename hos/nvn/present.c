@@ -258,6 +258,13 @@ int rt_present_rgba(uint8_t *out, uint32_t w, uint32_t h, uint32_t *fw, uint32_t
 // counted by the back end only.
 void rt_frame_presented(const tex_t *t, uint64_t n) {
     const RtConfig *cfg = rt_config();
+    {   // the kernel's per-present diagnosis: it starts the stall watchdog (STALL_DUMP) after the first frames and feeds
+        // it the last present's time, and closes the frame's core wait counters (CORE_DIAG)
+        static uint64_t last_ns;
+        const uint64_t now = kern_now_ns();
+        kern_core_diag_frame(n, last_ns ? now - last_ns : 0);
+        last_ns = now;
+    }
     last_presented = t;
     series_shot(t, n);
     hos_cap_presented(n);

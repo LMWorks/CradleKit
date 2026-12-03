@@ -265,7 +265,7 @@ extern int kern_host_track;
 static inline int *kern_host_depth(void *thread) { return (int *)thread + 1; }
 void kern_host_left(void *thread);                         // back at depth 0 with a preempt request pending
 int kern_core_diag_on(void);                               // CORE_DIAG
-void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns);   // perf_present, every present (also logs the
+void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns);   // present.c rt_frame_presented, every present (also logs the
                                                            // asynchronous preemption counters)
 // perf_present, every present: closes the frame's core wait counters (kernel.c); log bit 0 logs this frame, bit 1 the
 // window since the previous bit-1 call.

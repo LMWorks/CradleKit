@@ -54,7 +54,7 @@ extern thread_local bool g_nvn2_miss_log_this;
 } // namespace Shader::Optimization
 
 // The translator's version: part of every stamp. Raise it with any change to what a translation gives.
-#define CG_SHADER_TRANSLATOR "cradlekit-shader 20 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
+#define CG_SHADER_TRANSLATOR "cradlekit-shader 21 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
 
 using namespace cg_shader;
 
@@ -206,6 +206,7 @@ struct Control {
     uint32_t size = 0, len = 0, c1o = 0, end = 0;
     uint16_t stage = 0;
     uint8_t generation = 2;   // NVN 1 (Maxwell code) or NVN 2 (Ampere)
+    bool early_fragment_tests = false;   // pixel stage's control byte (NVN 1 +0x718, NVN 2 +0x5b)
 };
 
 uint32_t word_at(const uint8_t* p, uint32_t at) {
@@ -250,6 +251,7 @@ const char* read_control(const CgShaderCode* c, Control* out) {
         std::memcpy(&out->stage, c->control + 0x56, 2);
         if (!out->len || out->end > kMaxArea || out->c1o > out->end || out->len > out->end || out->stage > 7)
             return "control section sizes out of range";
+        out->early_fragment_tests = out->stage == CG_SHADER_FRAGMENT && c->control[0x5b] != 0;
         return nullptr;
     }
     // NVN 1: +0x700 the program's constants (c1) in the code area, +0x704 the code area's length; both from the area's
@@ -270,6 +272,7 @@ const char* read_control(const CgShaderCode* c, Control* out) {
     const int st = nvn1_stage(c->code, std::min(c->code_size, out->end));
     if (st < 0) return "NVN 1 code area: no stage in its program header";
     out->stage = static_cast<uint16_t>(st);
+    out->early_fragment_tests = out->stage == CG_SHADER_FRAGMENT && c->control[0x718] != 0;
     if (out->stage == CG_SHADER_COMPUTE && out->size < 0x758) return "NVN 1 compute control section too short";
     return nullptr;
 }
@@ -593,7 +596,8 @@ bool control_ok(const uint8_t* ctl) {
     return magic == kMagic;
 }
 
-Shader::RuntimeInfo runtime_info(const CgShaderStageInfo& si, CgShaderStage st, const Shader::IR::Program& prog) {
+Shader::RuntimeInfo runtime_info(const CgShaderStageInfo& si, CgShaderStage st, const Shader::IR::Program& prog,
+                                 bool ctl_early_z) {
     Shader::RuntimeInfo rt{};
     rt.previous_stage_stores.mask.set();
     rt.convert_depth_mode = si.depth_minus_one_to_one != 0;
@@ -615,7 +619,10 @@ Shader::RuntimeInfo runtime_info(const CgShaderStageInfo& si, CgShaderStage st, 
             rt.alpha_test_func = static_cast<Shader::CompareFunction>((si.alpha_test - 1) & 7);
             rt.alpha_test_reference = si.alpha_reference;
         }
-        rt.force_early_z = si.early_fragment_tests != 0;
+        // Early fragment tests: the caller's flag or the pixel stage's control byte (NVN 1 +0x718, NVN 2 +0x5b;
+        // nxnative shaders.md, "Early fragment tests from the control section"). Left off when the stage writes depth,
+        // since an early test would not use the computed depth (and SPIR-V forbids EarlyFragmentTests with DepthReplacing)
+        rt.force_early_z = (si.early_fragment_tests != 0 || ctl_early_z) && !prog.info.stores_frag_depth;
         break;
     case CG_SHADER_GEOMETRY: rt.input_topology = static_cast<Shader::InputTopology>(si.input_topology); break;
     case CG_SHADER_TESS_EVAL:
@@ -890,7 +897,8 @@ CgShaderStatus cg_shader_translate(const CgShaderCode* code, const CgShaderStage
             if (!fz.hooks.ir(fz.hooks.user, &hi, &program, &hook_why))
                 return done(CG_SHADER_REFUSED, hook_why ? hook_why : "refused by the game's hook");
         }
-        Shader::RuntimeInfo rt = runtime_info(si, st, program);
+        const bool ctl_early_z = st == CG_SHADER_FRAGMENT && ctl.early_fragment_tests && !env.SPH().ps.omap.depth;
+        Shader::RuntimeInfo rt = runtime_info(si, st, program, ctl_early_z);
         if (emulation == GeometryEmulation::Compute) rt.fixed_state_point_size.reset();   // (no vertex output)
         if (st == CG_SHADER_FRAGMENT && fz.h.nan_guard) {
             uint32_t float_targets = 0;

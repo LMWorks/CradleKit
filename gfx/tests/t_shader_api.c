@@ -356,6 +356,68 @@ static void txq_of_image_test(void) {
     cg_shader_free(r);
 }
 
+// Whether the SPIR-V has OpExecutionMode with the given execution mode
+static int has_exec_mode(const uint32_t *spv, size_t words, uint32_t mode) {
+    for (size_t at = 5; at < words;) {
+        const uint32_t n = spv[at] >> 16;
+        if ((spv[at] & 0xffff) == 16 /* OpExecutionMode */ && n >= 3 && spv[at + 2] == mode) return 1;
+        if (!n) break;
+        at += n;
+    }
+    return 0;
+}
+
+// Early fragment tests from the pixel stage's control byte (NVN 2 +0x5b, NVN 1 +0x718), left off when the stage
+// writes depth (SPH word 19 bit 1, DepthReplacing)
+static void early_fragment_tests_test(void) {
+    static const uint32_t exit_bra[2][4] = {{0x0000794d, 0x00000000, 0x03800000, 0x000fea00},
+                                            {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    uint8_t ctl[CG_SHADER_CONTROL_SIZE], code[0x80 + 64];
+    CgShaderResult *r = NULL;
+    size_t words = 0;
+    const uint32_t *spv;
+    // NVN 2: off, on, and on with SPH depth write
+    uint32_t bytes = make_graphics(ctl, CG_SHADER_FRAGMENT, exit_bra, 2, code);
+    CgShaderCode c = {ctl, code, bytes, 0};
+    T_EQ_U64(cg_shader_translate(&c, NULL, NULL, 0, &r), CG_SHADER_OK);
+    spv = cg_shader_spirv(r, &words);
+    T_CHECK(spv && !has_exec_mode(spv, words, 9 /* EarlyFragmentTests */));
+    cg_shader_free(r);
+
+    ctl[0x5b] = 1;
+    T_EQ_U64(cg_shader_translate(&c, NULL, NULL, 0, &r), CG_SHADER_OK);
+    spv = cg_shader_spirv(r, &words);
+    T_CHECK(spv && has_exec_mode(spv, words, 9));
+    cg_shader_free(r);
+
+    put32(code, 0x4c, 2);   // SPH ps.omap.depth = 1
+    T_EQ_U64(cg_shader_translate(&c, NULL, NULL, 0, &r), CG_SHADER_OK);
+    spv = cg_shader_spirv(r, &words);
+    T_CHECK(spv && has_exec_mode(spv, words, 12 /* DepthReplacing */) && !has_exec_mode(spv, words, 9));
+    cg_shader_free(r);
+
+    // NVN 1: off, on, and on with SPH depth write
+    static uint8_t ctl1[CG_SHADER_NVN1_CONTROL_SIZE], area1[0x100];
+    uint32_t bytes1 = make_nvn1(ctl1, area1, 1, 0x1462);
+    CgShaderCode c1 = {ctl1, area1, bytes1, 0};
+    T_EQ_U64(cg_shader_translate(&c1, NULL, NULL, 0, &r), CG_SHADER_OK);
+    spv = cg_shader_spirv(r, &words);
+    T_CHECK(spv && !has_exec_mode(spv, words, 9));
+    cg_shader_free(r);
+
+    ctl1[0x718] = 1;
+    T_EQ_U64(cg_shader_translate(&c1, NULL, NULL, 0, &r), CG_SHADER_OK);
+    spv = cg_shader_spirv(r, &words);
+    T_CHECK(spv && has_exec_mode(spv, words, 9));
+    cg_shader_free(r);
+
+    put32(area1, 0x30 + 0x4c, 2);   // SPH ps.omap.depth = 1
+    T_EQ_U64(cg_shader_translate(&c1, NULL, NULL, 0, &r), CG_SHADER_OK);
+    spv = cg_shader_spirv(r, &words);
+    T_CHECK(spv && has_exec_mode(spv, words, 12) && !has_exec_mode(spv, words, 9));
+    cg_shader_free(r);
+}
+
 int main(void) {
     // The host: every optional feature these translations need (LDTRAM's fragment barycentrics; the 64-bit atomics'
     // are run by t_gpu_ampere_orin on a device that has them)
@@ -435,5 +497,6 @@ int main(void) {
     nvn1_tests();
     ampere_tests();
     txq_of_image_test();
+    early_fragment_tests_test();
     return T_DONE();
 }

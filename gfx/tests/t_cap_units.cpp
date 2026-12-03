@@ -342,6 +342,60 @@ void test_journal() {
     cap_journal_free(j);
 }
 
+// A journal with a call helper taking up to six x registers and one input (argument arg).
+struct JT {
+    CapJournal *j = cap_journal_new(1, 4);
+    uint64_t seq = 0;
+    ~JT() { cap_journal_free(j); }
+    void operator()(const char *name, std::initializer_list<uint64_t> x, uint64_t ret = 0, int arg = -1,
+                    const void *bytes = nullptr, uint32_t len = 0) {
+        uint32_t sig = cap_sig_find(name);
+        T_CHECK(sig != UINT32_MAX);
+        CgCapRegs r;
+        memset(&r, 0, sizeof r);
+        int i = 0;
+        for (uint64_t v : x) r.x[i++] = v;
+        CapInput in = {(uint8_t)arg, len, 0x1000, (const uint8_t *)bytes};
+        CapJEntry *e = cap_journal_call(j, sig, &r, &in, arg >= 0, ++seq, 1, 0, 0);
+        cap_journal_ret(j, e, sig, &r, ret);
+    }
+    // Live entries of proc name whose x0 is obj (any x0 when obj is 0)
+    uint64_t live(const char *name, uint64_t obj = 0) {
+        struct C { uint32_t sig; uint64_t obj, n; } c = {cap_sig_find(name), obj, 0};
+        cap_journal_each(j, [](void *u, const CapJEntry *e) {
+            C *k = (C *)u;
+            k->n += e->sig == k->sig && (!k->obj || e->regs.x[0] == k->obj);
+        }, &c);
+        return c.n;
+    }
+};
+
+// An object whose epoch ended without a Finalize of its own (its Initialize read a pool finalized since) is no longer
+// the current epoch of that object: the id goes to another object at the next compaction, and a later Initialize of
+// the first object must not supersede (and so end) the second one's.
+void test_journal_stale_epoch() {
+    uint64_t base = plat_win_base() + 0x340000000ull;
+    const uint64_t P = base, B = base + 0x1000, X = base + 0x2000, S = base + 0x3000, Y = base + 0x10000;
+    JT c;
+    c("nvnTextureBuilderSetDefaults", {B});
+    c("nvnTextureBuilderSetStorage", {B, P, 0});
+    c("nvnTextureInitialize", {X, B}, 1);
+    c("nvnMemoryPoolFinalize", {P});
+    T_EQ_U64(c.live("nvnTextureInitialize", X), 0);   // made in the pool gone
+    // Enough dead entries for a compaction, which gives the dead epochs' ids to the next objects.
+    c("nvnChannelMaskStateSetDefaults", {S});
+    for (uint64_t i = 0; i < 5000; i++) c("nvnChannelMaskStateSetChannelMask", {S, i, 1, 1, 1, 1});
+    c("nvnChannelMaskStateSetDefaults", {S});
+    for (uint64_t i = 0; i < 16; i++) c("nvnTextureInitialize", {Y + i * 0x100, 0}, 1);
+    c("nvnTextureInitialize", {X, 0}, 1);   // X made again
+    T_EQ_U64(c.live("nvnTextureInitialize"), 17);
+    T_EQ_U64(c.live("nvnTextureInitialize", X), 1);
+    // A call on X now joins X's new epoch: it ends with X.
+    c("nvnTextureSetDebugLabel", {X, 0});
+    c("nvnTextureFinalize", {X});
+    T_EQ_U64(c.live("nvnTextureInitialize", X) + c.live("nvnTextureSetDebugLabel", X), 0);
+}
+
 // The fn(ctx, user) calling style (Grapnel's): the recorder's single thunk finds its slot through user.
 struct UserProc {
     void (*fn)(void *ctx, void *user);
@@ -402,6 +456,7 @@ int main(void) {
     test_table();
     test_track();
     test_journal();
+    test_journal_stale_epoch();
     test_ctx_user();
     return T_DONE();
 }

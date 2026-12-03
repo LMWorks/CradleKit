@@ -115,6 +115,12 @@ static void kill_epochs(CapJournal *j, uint32_t first, int fini) {
         }
         if (ep.dead) continue;
         ep.dead = 1;
+        // An object or command buffer whose current epoch this is has none now: a later call on it starts a fresh one
+        // instead of joining a dead epoch, whose id compact() gives to another object (the later Initialize would
+        // supersede that object's epoch, and entries added here would outlive their epoch, naming objects gone)
+        auto &cur = ep.kind == EP_REC ? j->cur_rec : j->cur_obj;
+        auto c = cur.find(ep.obj);
+        if (c != cur.end() && c->second == id) cur.erase(c);
         if (ep.has_handle) {   // the handle's value may name a newer recording by now (the renderer reused it)
             auto h = j->handles.find(ep.handle);
             if (h != j->handles.end() && h->second == id) j->handles.erase(h);
@@ -277,12 +283,13 @@ CapJEntry *cap_journal_call(CapJournal *j, uint32_t sig, const CgCapRegs *r, con
             } else {
                 kill_epochs(j, id, 1);
             }
-            j->cur_obj.erase(it);
+            j->cur_obj.erase(obj);   // by key: the kills above may have erased it already
         }
         auto rt = j->cur_rec.find(obj);
         if (rt != j->cur_rec.end()) {
-            supersede(j, rt->second);
+            uint32_t id = rt->second;
             j->cur_rec.erase(rt);
+            supersede(j, id);
         }
         compact(j);
         return nullptr;

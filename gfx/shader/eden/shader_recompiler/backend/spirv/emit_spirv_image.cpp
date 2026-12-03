@@ -409,7 +409,53 @@ Id Emit(MethodPtrType sparse_ptr, MethodPtrType non_sparse_ptr, EmitContext& ctx
     return ctx.OpCompositeExtract(result_type, sample, 1U);
 }
 
-bool IsDynamicPtp(IR::Inst* inst, const IR::Value& offset, const IR::Value& offset2) {
+bool GatherOffsetInRange(const Profile& profile, s32 v) {
+    return v >= profile.min_gather_offset && v <= profile.max_gather_offset;
+}
+
+bool GatherSupportsCoordShift(const IR::TextureInstInfo& info) {
+    return info.type == TextureType::Color2D || info.type == TextureType::ColorArray2D ||
+           info.type == TextureType::Color2DRect;
+}
+
+// (cradlekit) Base texture size as F32[2] for shifting normalized gather coordinates by offset / size
+// (for devices whose gather offset range is narrower than Ampere's -32..31, e.g. Metal's -8..7:
+// nxnative shaders.md, "Runtime per-texel gathers wrap wide offsets on Metal").
+Id GatherSizeF32(EmitContext& ctx, const IR::TextureInstInfo& info, Id image) {
+    switch (info.type) {
+    case TextureType::Color2D: {
+        const Id sz{ctx.OpImageQuerySizeLod(ctx.U32[2], image, ctx.u32_zero_value)};
+        return ctx.OpConvertUToF(ctx.F32[2], sz);
+    }
+    case TextureType::ColorArray2D: {
+        const Id sz{ctx.OpImageQuerySizeLod(ctx.U32[3], image, ctx.u32_zero_value)};
+        const Id sz2{ctx.OpVectorShuffle(ctx.U32[2], sz, sz, 0, 1)};
+        return ctx.OpConvertUToF(ctx.F32[2], sz2);
+    }
+    case TextureType::Color2DRect:
+        return ctx.ConstantComposite(ctx.F32[2], ctx.Const(1.0f), ctx.Const(1.0f));
+    default:
+        return Id{};
+    }
+}
+
+Id ShiftGatherCoords(EmitContext& ctx, const IR::TextureInstInfo& info, Id coords, Id size_f,
+                     Id offset_s32) {
+    const Id delta{ctx.OpFDiv(ctx.F32[2], ctx.OpConvertSToF(ctx.F32[2], offset_s32), size_f)};
+    if (info.type == TextureType::ColorArray2D) {
+        const Id uv{ctx.OpVectorShuffle(ctx.F32[2], coords, coords, 0, 1)};
+        const Id moved{ctx.OpFAdd(ctx.F32[2], uv, delta)};
+        return ctx.OpCompositeConstruct(ctx.F32[3], ctx.OpCompositeExtract(ctx.F32[1], moved, 0),
+                                        ctx.OpCompositeExtract(ctx.F32[1], moved, 1),
+                                        ctx.OpCompositeExtract(ctx.F32[1], coords, 2));
+    }
+    return ctx.OpFAdd(ctx.F32[2], coords, delta);
+}
+
+// True when a per-tap gather (PTP) must be lowered to four per-tap gathers: either its offsets are
+// not constant (ConstOffsets requires constants), or a constant offset exceeds the device's range.
+bool NeedsPerTapGather(const Profile& profile, IR::Inst* inst, const IR::Value& offset,
+                       const IR::Value& offset2) {
     if (offset2.IsEmpty() || offset.IsEmpty() ||
         inst->GetAssociatedPseudoOperation(IR::Opcode::GetSparseFromOp)) {
         return false;
@@ -417,27 +463,79 @@ bool IsDynamicPtp(IR::Inst* inst, const IR::Value& offset, const IR::Value& offs
     const auto constant{[](const IR::Value& value) {
         return value.IsImmediate() || value.InstRecursive()->AreAllArgsImmediates();
     }};
-    return !constant(offset) || !constant(offset2);
+    if (!constant(offset) || !constant(offset2)) {
+        return true;
+    }
+    const std::array values{offset.InstRecursive(), offset2.InstRecursive()};
+    if (values[0]->GetOpcode() != IR::Opcode::CompositeConstructU32x4 ||
+        values[1]->GetOpcode() != IR::Opcode::CompositeConstructU32x4) {
+        return false;
+    }
+    for (const IR::Inst* v : values) {
+        for (u32 i = 0; i < 4; ++i) {
+            if (!GatherOffsetInRange(profile, static_cast<s32>(v->Arg(i).U32()))) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
-// Per-tap offsets the IR could not fold to constants (ConstOffsets must be constant): one gather
-// per tap with a runtime Offset, keeping the i0,j0 texel (w) of each footprint, which is the
-// texel a per-tap gather returns for that tap.
+// Per-tap offsets (runtime, or constant outside the device's gather offset range): one gather per
+// tap, keeping the i0,j0 texel (w) of each footprint, which is the texel a per-tap gather returns.
 template <typename GatherFn>
-Id GatherDynamicPtp(EmitContext& ctx, bool is_integer, Id result_type, const IR::Value& offset,
-                    const IR::Value& offset2, GatherFn&& gather) {
-    const std::array packed{ctx.Def(offset), ctx.Def(offset2)};
+Id GatherPerTap(EmitContext& ctx, bool is_integer, Id result_type, const IR::Value& offset,
+                const IR::Value& offset2, GatherFn&& gather) {
+    const std::array vals{offset, offset2};
     const Id component_type{is_integer ? ctx.U32[1] : ctx.F32[1]};
     std::array<Id, 4> texels;
     for (u32 tap = 0; tap < 4; ++tap) {
-        const Id vector{packed[tap / 2]};
+        const IR::Value& src{vals[tap / 2]};
         const u32 first{(tap % 2) * 2};
-        const Id x{ctx.OpBitcast(ctx.S32[1], ctx.OpCompositeExtract(ctx.U32[1], vector, first))};
-        const Id y{ctx.OpBitcast(ctx.S32[1], ctx.OpCompositeExtract(ctx.U32[1], vector, first + 1))};
-        const Id tap_offset{ctx.OpCompositeConstruct(ctx.S32[2], x, y)};
+        Id tap_offset;
+        IR::Inst* const src_inst{src.IsImmediate() ? nullptr : src.InstRecursive()};
+        if (src_inst && src_inst->AreAllArgsImmediates() &&
+            src_inst->GetOpcode() == IR::Opcode::CompositeConstructU32x4) {
+            tap_offset = ctx.SConst(static_cast<s32>(src_inst->Arg(first).U32()),
+                                    static_cast<s32>(src_inst->Arg(first + 1).U32()));
+        } else {
+            const Id vector{ctx.Def(src)};
+            const Id x{ctx.OpBitcast(ctx.S32[1], ctx.OpCompositeExtract(ctx.U32[1], vector, first))};
+            const Id y{ctx.OpBitcast(ctx.S32[1], ctx.OpCompositeExtract(ctx.U32[1], vector, first + 1))};
+            tap_offset = ctx.OpCompositeConstruct(ctx.S32[2], x, y);
+        }
         texels[tap] = ctx.OpCompositeExtract(component_type, gather(tap_offset), 3U);
     }
     return ctx.OpCompositeConstruct(result_type, std::span<const Id>{texels.data(), texels.size()});
+}
+
+// (cradlekit) Lower a single gather offset (AOFFI) to a coordinate shift when the offset is outside
+// the device's gather offset range, or runtime on a device narrower than Ampere's -32..31.
+bool LowerSingleGatherOffset(EmitContext& ctx, const IR::TextureInstInfo& info,
+                             const IR::Value& index, Id& coords, const IR::Value& offset) {
+    if (offset.IsEmpty() || !GatherSupportsCoordShift(info)) {
+        return false;
+    }
+    const bool narrow{ctx.profile.min_gather_offset > -32 || ctx.profile.max_gather_offset < 31};
+    IR::Inst* const inst{offset.IsImmediate() ? nullptr : offset.InstRecursive()};
+    if (inst && inst->AreAllArgsImmediates() &&
+        inst->GetOpcode() == IR::Opcode::CompositeConstructU32x2) {
+        const s32 ox{static_cast<s32>(inst->Arg(0).U32())};
+        const s32 oy{static_cast<s32>(inst->Arg(1).U32())};
+        if (GatherOffsetInRange(ctx.profile, ox) && GatherOffsetInRange(ctx.profile, oy)) {
+            return false;
+        }
+        const Id size_f{GatherSizeF32(ctx, info, TextureImage(ctx, info, index))};
+        coords = ShiftGatherCoords(ctx, info, coords, size_f, ctx.SConst(ox, oy));
+        return true;
+    }
+    if (!narrow) {
+        return false;
+    }
+    const Id size_f{GatherSizeF32(ctx, info, TextureImage(ctx, info, index))};
+    const Id off_s32{ctx.OpBitcast(ctx.S32[2], ctx.Def(offset))};
+    coords = ShiftGatherCoords(ctx, info, coords, size_f, off_s32);
+    return true;
 }
 
 Id IsScaled(EmitContext& ctx, const IR::Value& index, Id member_index, u32 base_index) {
@@ -781,10 +879,18 @@ Id EmitImageGather(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id 
     if (ctx.profile.need_gather_subpixel_offset) {
         coords = ImageGatherSubpixelOffset(ctx, info, TextureImage(ctx, info, index), coords);
     }
-    if (IsDynamicPtp(inst, offset, offset2)) {
+    if (NeedsPerTapGather(ctx.profile, inst, offset, offset2)) {
         const Id texture{Texture(ctx, info, index)};
         const Id component{ctx.Const(info.gather_component)};
-        const Id color{GatherDynamicPtp(ctx, is_integer, result_type, offset, offset2, [&](Id tap_offset) {
+        const bool shift{
+            (ctx.profile.min_gather_offset > -32 || ctx.profile.max_gather_offset < 31) &&
+            GatherSupportsCoordShift(info)};
+        const Id size_f{shift ? GatherSizeF32(ctx, info, TextureImage(ctx, info, index)) : Id{}};
+        const Id color{GatherPerTap(ctx, is_integer, result_type, offset, offset2, [&](Id tap_offset) {
+            if (shift) {
+                const Id tap_coords{ShiftGatherCoords(ctx, info, coords, size_f, tap_offset)};
+                return Decorate(ctx, inst, ctx.OpImageGather(result_type, texture, tap_coords, component));
+            }
             return Decorate(ctx, inst,
                             ctx.OpImageGather(result_type, texture, coords, component,
                                               spv::ImageOperandsMask::Offset,
@@ -792,7 +898,8 @@ Id EmitImageGather(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id 
         })};
         return is_integer ? ctx.OpBitcast(ctx.F32[4], color) : color;
     }
-    const ImageOperands operands(ctx, offset, offset2);
+    const bool shifted{offset2.IsEmpty() && LowerSingleGatherOffset(ctx, info, index, coords, offset)};
+    const ImageOperands operands(ctx, shifted ? IR::Value{} : offset, offset2);
     const Id color{Emit(&EmitContext::OpImageSparseGather, &EmitContext::OpImageGather, ctx, inst,
                         result_type, Texture(ctx, info, index), coords,
                         ctx.Const(info.gather_component), operands.MaskOptional(),
@@ -808,9 +915,17 @@ Id EmitImageGatherDref(EmitContext& ctx, IR::Inst* inst, const IR::Value& index,
     if (ctx.profile.need_gather_subpixel_offset) {
         coords = ImageGatherSubpixelOffset(ctx, info, TextureImage(ctx, info, index), coords);
     }
-    if (IsDynamicPtp(inst, offset, offset2)) {
+    if (NeedsPerTapGather(ctx.profile, inst, offset, offset2)) {
         const Id texture{Texture(ctx, info, index)};
-        const Id color{GatherDynamicPtp(ctx, is_integer, result_type, offset, offset2, [&](Id tap_offset) {
+        const bool shift{
+            (ctx.profile.min_gather_offset > -32 || ctx.profile.max_gather_offset < 31) &&
+            GatherSupportsCoordShift(info)};
+        const Id size_f{shift ? GatherSizeF32(ctx, info, TextureImage(ctx, info, index)) : Id{}};
+        const Id color{GatherPerTap(ctx, is_integer, result_type, offset, offset2, [&](Id tap_offset) {
+            if (shift) {
+                const Id tap_coords{ShiftGatherCoords(ctx, info, coords, size_f, tap_offset)};
+                return Decorate(ctx, inst, ctx.OpImageDrefGather(result_type, texture, tap_coords, dref));
+            }
             return Decorate(ctx, inst,
                             ctx.OpImageDrefGather(result_type, texture, coords, dref,
                                                   spv::ImageOperandsMask::Offset,
@@ -818,7 +933,8 @@ Id EmitImageGatherDref(EmitContext& ctx, IR::Inst* inst, const IR::Value& index,
         })};
         return is_integer ? ctx.OpBitcast(ctx.F32[4], color) : color;
     }
-    const ImageOperands operands(ctx, offset, offset2);
+    const bool shifted{offset2.IsEmpty() && LowerSingleGatherOffset(ctx, info, index, coords, offset)};
+    const ImageOperands operands(ctx, shifted ? IR::Value{} : offset, offset2);
     const Id color{Emit(&EmitContext::OpImageSparseDrefGather, &EmitContext::OpImageDrefGather,
                         ctx, inst, result_type, Texture(ctx, info, index), coords, dref,
                         operands.MaskOptional(), operands.Span())};

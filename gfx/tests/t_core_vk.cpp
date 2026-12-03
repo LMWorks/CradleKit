@@ -3747,6 +3747,120 @@ void storage_writes_test() {
 // "New textures start as zero": a movie drawn with GEQUAL against a depth target the game never clears). Its depth
 // and stencil read out after its first preparation, white-box: the image is taken as GPU-written so that
 // cg_core_gpu_images's path gives its texels
+// Gather (TLD4) with 6-bit offsets outside Metal's -8..7 range (nxnative shaders.md, "Runtime per-texel gathers wrap
+// wide offsets on Metal"): runtime and constant per-texel offsets (PTP) and single offsets (AOFFI) on a 64x64 R32F
+// ramp texture holding y*64 + x. Without coordinate-shift lowering, Metal wraps runtime offsets to 4 bits (+8 -> -8).
+void gather_offsets_test() {
+    memset(mem, 0, MEM_BYTES);
+    const uint64_t TX = IMG_OFF + (256 << 10), UB = 2 << 20, VB = 3 << 20;
+    float *ramp = (float *)(mem + TX);
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++) ramp[y * 64 + x] = (float)(y * 64 + x);
+    dirty = 1;
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1;
+    CgCoreHost hst = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    CgImage rt = image(), tx;
+    rt.format = 0x2e, rt.linear = 1, rt.stride = 64 * 16, rt.size = 64 * 64 * 16, rt.layer_size = rt.size;
+    memset(&tx, 0, sizeof tx);
+    tx.addr = A(TX), tx.width = 64, tx.height = 64, tx.depth = 1, tx.levels = 1, tx.layers = 1;
+    tx.format = 0x0a, tx.target = 1, tx.linear = 1, tx.stride = 64 * 4, tx.size = 64 * 64 * 4, tx.layer_size = tx.size;
+    CgView vw = whole();
+    cg_core_texture(c, 21, &tx, &vw);
+    CgSampler smp;
+    memset(&smp, 0, sizeof smp);
+    smp.wrap[0] = smp.wrap[1] = smp.wrap[2] = 2, smp.lod_max = 1000.0f;
+    cg_core_sampler(c, 1, &smp);
+
+    auto pack4 = [](int x0, int y0, int x1, int y1) -> uint32_t {
+        return (uint32_t)(x0 & 0x3f) | ((uint32_t)(y0 & 0x3f) << 8) | ((uint32_t)(x1 & 0x3f) << 16) |
+               ((uint32_t)(y1 & 0x3f) << 24);
+    };
+    const uint32_t p0 = pack4(8, 0, -9, 0), p1 = pack4(0, 10, 0, -11), aoffi = pack4(8, -9, 0, 0);
+    const float uv = 32.75f / 64.0f;
+    uint32_t ubo_words[8] = {21u | (1u << 20), 0, 0, 0, p0, p1, aoffi, 0};
+    memcpy(&ubo_words[1], &uv, 4), memcpy(&ubo_words[2], &uv, 4);
+    memcpy(mem + UB, ubo_words, sizeof ubo_words);
+    const float vtx[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    memcpy(mem + VB, vtx, sizeof vtx);
+    dirty = 1;
+
+    auto mov_u32 = [](uint64_t rd, uint32_t imm) -> Insn {
+        return {0x802ull | G7 | rd << 16 | (uint64_t)imm << 32, 0xfull << 8};
+    };
+    auto ldc3 = [](uint64_t rd, uint64_t off) -> Insn {
+        return {0xb82ull | G7 | rd << 16 | RZ << 24 | off << 38 | 3ull << 54, 4ull << 9};
+    };
+    auto tld4_c3 = [](uint64_t off_mode) -> Insn {
+        return {0xb63ull | G7 | 0ull << 16 | 4ull << 24 | 6ull << 32 | 0ull << 40 | 3ull << 54 | 1ull << 61,
+                RZ | 0xfull << 8 | off_mode << 12 | 7ull << 17};
+    };
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x48] |= 0xf;
+    const std::vector<Insn> fscode[4] = {
+        {ldc3(4, 4), ldc3(5, 8), ldc3(6, 16), ldc3(7, 20), tld4_c3(2)},        // runtime PTP
+        {ldc3(4, 4), ldc3(5, 8), mov_u32(6, p0), mov_u32(7, p1), tld4_c3(2)},  // constant PTP
+        {ldc3(4, 4), ldc3(5, 8), ldc3(6, 24), tld4_c3(1)},                     // runtime AOFFI
+        {ldc3(4, 4), ldc3(5, 8), mov_u32(6, aoffi), tld4_c3(1)},               // constant AOFFI
+    };
+    const float want[4][4] = {
+        {32 * 64 + 40, 32 * 64 + 23, 42 * 64 + 32, 21 * 64 + 32},
+        {32 * 64 + 40, 32 * 64 + 23, 42 * 64 + 32, 21 * 64 + 32},
+        {24 * 64 + 40, 24 * 64 + 41, 23 * 64 + 41, 23 * 64 + 40},
+        {24 * 64 + 40, 24 * 64 + 41, 23 * 64 + 41, 23 * 64 + 40},
+    };
+    const char *names[4] = {"runtime_ptp", "const_ptp", "runtime_aoffi", "const_aoffi"};
+    for (int k = 0; k < 4; k++) {
+        Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, fscode[k]);
+        CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                             {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+        uint32_t prog = cg_core_program(c, sc, 2);
+        r.start();
+        CgRecTargets *t = r.put<CgRecTargets>(CG_REC_TARGETS);
+        t->ncolor = 1, t->has_color[0] = 1, t->color[0] = rt, t->color_view[0] = vw;
+        CgRecClearColor *cl = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+        cl->slot = 0, cl->mask = 0xf;
+        CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+        vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
+        CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+        va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+        CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+        vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+        CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+        vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+        CgRecBuf *ub = r.put<CgRecBuf>(CG_REC_UBO);
+        ub->stage = CG_STAGE_FS, ub->index = 0, ub->r = CgRange{A(UB), 256};
+        CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = prog, pr->stages = 1 | 2;
+        draw();
+        submit(c);
+        CgCoreFrameStats last;
+        cg_core_stats(c, &last, nullptr);
+        T_EQ_U64(last.draws_skipped, 0);
+        static float px[64 * 64 * 4];
+        memset(px, 0, sizeof px);
+        CgRegion rg = {0, 0, 0, 64, 64, 1};
+        T_CHECK(cg_core_read_image(c, &rt, &vw, &rg, (uint8_t *)px, rt.stride, sizeof px));
+        const float *got = px + (32 * 64 + 32) * 4;
+        int ok = 1;
+        for (int ch = 0; ch < 4; ch++) ok &= got[ch] == want[k][ch];
+        if (!ok)
+            printf("t_core_vk: gather_offsets %s: got (%g %g %g %g), want (%g %g %g %g)\n", names[k], got[0], got[1],
+                   got[2], got[3], want[k][0], want[k][1], want[k][2], want[k][3]);
+        T_CHECK(ok);
+    }
+    printf("t_core_vk: gather_offsets: ok\n");
+    cg_core_destroy(c);
+}
+
 void new_depth_zero_test() {
     CgCoreConfig cfg;
     memset(&cfg, 0, sizeof cfg);
@@ -3868,6 +3982,7 @@ int main(void) {
     pool_fail_test();
     storage_writes_test();
     new_depth_zero_test();
+    gather_offsets_test();
     virtual_pool_test(CG_MEM_MIRROR);
     virtual_pool_test(CG_MEM_IMPORT);
     {   // a fresh cache folder per run

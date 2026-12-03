@@ -54,7 +54,7 @@ extern thread_local bool g_nvn2_miss_log_this;
 } // namespace Shader::Optimization
 
 // The translator's version: part of every stamp. Raise it with any change to what a translation gives.
-#define CG_SHADER_TRANSLATOR "cradlekit-shader 23 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
+#define CG_SHADER_TRANSLATOR "cradlekit-shader 24 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
 
 using namespace cg_shader;
 
@@ -125,6 +125,10 @@ Shader::Profile make_profile(const CgShaderHost& h, bool pinned) {
     p.max_subgroup_size = p.warp_size_potentially_larger_than_guest ? subgroup_of(h) : 32;
     p.has_broken_spirv_fragment_shuffle = h.broken_fragment_shuffle;
     p.need_gather_subpixel_offset = h.gather_subpixel_offset;
+    if (h.min_gather_offset || h.max_gather_offset) {
+        p.min_gather_offset = h.min_gather_offset;
+        p.max_gather_offset = h.max_gather_offset;
+    }
     p.min_ssbo_alignment = std::max<uint32_t>(h.storage_alignment, 16);
     p.texture_pools = h.texture_pools != 0;
     return p;

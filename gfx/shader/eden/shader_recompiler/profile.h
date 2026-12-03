@@ -87,6 +87,11 @@ struct Profile {
     /// coordinates with the 16.8 format in the ImageGather instruction than the Maxwell
     /// architecture. Applying an offset does fix this mismatching rounding behaviour.
     bool need_gather_subpixel_offset{};
+    /// (cradlekit) Device texel gather offset limits (VkPhysicalDeviceLimits' min/maxTexelGatherOffset).
+    /// Gather offsets outside this range (and any runtime gather offset when narrower than Ampere's -32..31)
+    /// are lowered to coordinate shifts by offset / textureSize(level 0).
+    s32 min_gather_offset{-32};
+    s32 max_gather_offset{31};
 
     /// OpFClamp is broken and OpFMax + OpFMin should be used instead
     bool has_broken_spirv_clamp{};

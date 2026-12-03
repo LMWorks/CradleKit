@@ -207,7 +207,10 @@ typedef struct CgShaderHost {
     // {address, size} entry of a bank table that holds a traced one (16 bytes an entry, up to the bank's used size)
     // as a candidate binding, within this many (CgShaderReflection.storage_table_cut counts those left out)
     uint32_t max_storage_buffers;
-    uint32_t pad3_;
+    // Device texel gather offset range (VkPhysicalDeviceLimits' minTexelGatherOffset / maxTexelGatherOffset).
+    // (0, 0): full 6-bit range -32..31; narrower (Metal: -8..7): runtime and out-of-range gather offsets are
+    // lowered to coordinate shifts by offset / textureSize(level 0)
+    int16_t min_gather_offset, max_gather_offset;
 } CgShaderHost;
 // Where a stage's push constants hold the guest page table's root (L1) device address (a u64; 0 disables lookups, the
 // block's other words are zero). Two-level 4 KiB page table covering [0, 1 TiB): L1 has 262,144 u64 entries (2 MiB,

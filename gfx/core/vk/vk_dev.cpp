@@ -620,6 +620,8 @@ int vk_dev_init(Vk *v, const char **why) {
     sh.storage_image_nonuniform = (uint8_t)f12_have.shaderStorageImageArrayNonUniformIndexing;
     sh.uniform_texel_nonuniform = (uint8_t)f12_have.shaderUniformTexelBufferArrayNonUniformIndexing;
     sh.storage_texel_nonuniform = (uint8_t)f12_have.shaderStorageTexelBufferArrayNonUniformIndexing;
+    sh.min_gather_offset = (int16_t)v->props.limits.minTexelGatherOffset;
+    sh.max_gather_offset = (int16_t)v->props.limits.maxTexelGatherOffset;
     cg_shader_set_host(&sh);
     vkGetDeviceQueue(v->dev, v->qfam, 0, &v->q);
     if (v->vfam != UINT32_MAX) vkGetDeviceQueue(v->dev, v->vfam, 0, &v->vq);

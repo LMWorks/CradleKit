@@ -356,6 +356,64 @@ static void txq_of_image_test(void) {
     cg_shader_free(r);
 }
 
+// TXQ of a 3D texture through a two-word handle (tex | samplerB) whose texture word is sampled as 3D with another
+// sampler (tex | samplerA): the query must still get a 3D descriptor, while a 2D texture sharing samplerA stays 2D.
+static void txq_two_word_test(void) {
+    // ULDC UR4, c[3][0x20] (tex3d); UR5 = c[3][0x10] (sampA); UR6 = c[3][0x14] (sampB); UR7 = c[3][0x24] (tex2d)
+    // ULOP3.LUT UR8 = UR4 | UR5; UR9 = UR4 | UR6; UR10 = UR7 | UR5 (0x292 form 1, lut=0xfc)
+    // TEX.3D.LZ R0, R20, UR8; TEX.2D.LZ R4, R20, UR10
+    // TXQ R12, RZ, UR9 (dimensions, xyz); TXQ R16, RZ, UR10 (dimensions, xy)
+    // STS [RZ], R0; STS [RZ+4], R4; STS [RZ+8], R14; STS [RZ+12], R16; EXIT; BRA self
+    static const uint32_t insns[17][4] = {
+        INSN(0xab9ull | G7 | 4ull << 16 | 0x20ull << 38 | 3ull << 54, 4ull << 9),
+        INSN(0xab9ull | G7 | 5ull << 16 | 0x10ull << 38 | 3ull << 54, 4ull << 9),
+        INSN(0xab9ull | G7 | 6ull << 16 | 0x14ull << 38 | 3ull << 54, 4ull << 9),
+        INSN(0xab9ull | G7 | 7ull << 16 | 0x24ull << 38 | 3ull << 54, 4ull << 9),
+        INSN(0x292ull | G7 | 8ull << 16 | 4ull << 24 | 5ull << 32, 63ull | 0xfcull << 8 | 7ull << 17 | 7ull << 23),
+        INSN(0x292ull | G7 | 9ull << 16 | 4ull << 24 | 6ull << 32, 63ull | 0xfcull << 8 | 7ull << 17 | 7ull << 23),
+        INSN(0x292ull | G7 | 10ull << 16 | 7ull << 24 | 5ull << 32, 63ull | 0xfcull << 8 | 7ull << 17 | 7ull << 23),
+        INSN(0xf60ull | G7 | 0ull << 16 | 20ull << 24 | 8ull << 40 | 2ull << 61, 0xffull | 1ull << 8 | 7ull << 17 | 1ull << 23),
+        INSN(0xf60ull | G7 | 4ull << 16 | 20ull << 24 | 10ull << 40 | 1ull << 61, 0xffull | 1ull << 8 | 7ull << 17 | 1ull << 23),
+        INSN(0xf6full | G7 | 12ull << 16 | 255ull << 24 | 9ull << 40, 0xffull | 7ull << 8),
+        INSN(0xf6full | G7 | 16ull << 16 | 255ull << 24 | 10ull << 40, 0xffull | 3ull << 8),
+        INSN(0x388ull | G7 | 255ull << 24 | 0ull << 32, 4ull << 9),
+        INSN(0x388ull | G7 | 255ull << 24 | 4ull << 32 | 4ull << 40, 4ull << 9),
+        INSN(0x388ull | G7 | 255ull << 24 | 14ull << 32 | 8ull << 40, 4ull << 9),
+        INSN(0x388ull | G7 | 255ull << 24 | 16ull << 32 | 12ull << 40, 4ull << 9),
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    uint8_t ctl[CG_SHADER_CONTROL_SIZE], code[512];
+    make_compute(ctl, insns, 17, code);
+    put32(ctl, 0x64, 16);
+    CgShaderCode c = {ctl, code, 17 * 16, 0};
+    CgShaderResult *r = NULL;
+    const CgShaderStatus st = cg_shader_translate(&c, NULL, NULL, 0, &r);
+    if (st != CG_SHADER_OK) printf("txq_two_word: %s\n", cg_shader_reason(r));
+    T_EQ_U64(st, CG_SHADER_OK);
+    const CgShaderReflection *rf = cg_shader_reflection(r);
+    int n3d_q = 0, n2d_q = 0;
+    for (uint32_t i = 0; rf && i < rf->resource_count; i++) {
+        const CgShaderResource *e = &rf->resources[i];
+        if (e->kind != CG_SHADER_RES_TEXTURE) continue;
+        // UR9 is (0x14, 0x20); UR10 is (0x10, 0x24)
+        const int is_ur9 = (e->offset == 0x14 && (e->flags & CG_SHADER_RES_SECONDARY) && e->offset2 == 0x20) ||
+                           (e->offset == 0x20 && (e->flags & CG_SHADER_RES_SECONDARY) && e->offset2 == 0x14);
+        const int is_ur10 = (e->offset == 0x10 && (e->flags & CG_SHADER_RES_SECONDARY) && e->offset2 == 0x24) ||
+                            (e->offset == 0x24 && (e->flags & CG_SHADER_RES_SECONDARY) && e->offset2 == 0x10);
+        if (is_ur9) {
+            T_EQ_U64(e->type, CG_SHADER_TEX_3D);
+            n3d_q++;
+        }
+        if (is_ur10) {
+            T_EQ_U64(e->type, CG_SHADER_TEX_2D);
+            n2d_q++;
+        }
+    }
+    T_EQ_U64(n3d_q, 1);
+    T_EQ_U64(n2d_q, 1);
+    cg_shader_free(r);
+}
+
 // Whether the SPIR-V has OpExecutionMode with the given execution mode
 static int has_exec_mode(const uint32_t *spv, size_t words, uint32_t mode) {
     for (size_t at = 5; at < words;) {
@@ -552,6 +610,7 @@ int main(void) {
     nvn1_tests();
     ampere_tests();
     txq_of_image_test();
+    txq_two_word_test();
     early_fragment_tests_test();
     compare_ftz_test();
     return T_DONE();

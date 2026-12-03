@@ -1653,34 +1653,58 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                 texture_inst.inst->Flags<IR::TextureInstInfo>().type.Value());
         }
     }
-    // The same for a constant buffer handle sampled as an array: the prepare, with nothing bound, answers 2D, so the
-    // query reported no layers and play translated the program again for the array it binds there
-    std::unordered_map<u64, TextureType> array_types;
-    for (const TextureInst& texture_inst : to_replace) {
-        const IR::Opcode opcode{IndexedInstruction(*texture_inst.inst)};
-        const TextureType type{texture_inst.inst->Flags<IR::TextureInstInfo>().type.Value()};
-        if (texture_inst.cbuf.handle_program == ~0U && !texture_inst.cbuf.has_secondary && texture_inst.cbuf.count == 1 &&
-            opcode != IR::Opcode::ImageQueryDimensions && opcode != IR::Opcode::ImageQuerySamples &&
-            opcode != IR::Opcode::ImageQueryLod && !IsStorageImageOpcode(opcode) &&
-            (type == TextureType::ColorArray1D || type == TextureType::ColorArray2D ||
-             type == TextureType::ColorArrayCube)) {
-            array_types.try_emplace(u64{texture_inst.cbuf.index} << 32 | texture_inst.cbuf.offset, type);
+    // (cradlekit) Candidate texture word(s) of a constant-buffer handle: a word shifted by >= 20 is a
+    // sampler id, never the texture word; when two unshifted words are ORed (separate texture and
+    // pre-shifted sampler handles), either may hold the texture id. Keying inferred types per word
+    // (ignoring words seen with conflicting types, such as a sampler shared across 2D and 3D) lets
+    // a size query whose handle ORs another sampler word take the 3D/cube/array type too (nxnative
+    // shaders.md, "A size query on a 3D texture gets a 2D slot").
+    auto texture_words{[](const ConstBufferAddr& cbuf, u64 out[2]) -> int {
+        if (cbuf.handle_program != ~0U || cbuf.count != 1) {
+            return 0;
         }
-    }
-    // (cradlekit) And a size query of a handle the program also reads or stores through as a 3D or cube texture or
-    // image (Unreal's RWTexture3D.GetDimensions: TXQ on the image's handle) takes that type: asked, the descriptor with
-    // nothing bound answers 2D, and the query gave a depth of 1 (Orbitals' FMoveWholeIndirectionTextureCS then moved
-    // only slice 0 of the volumetric lightmap's indirection, and the shelter's indirect light went dark)
-    std::unordered_map<u64, TextureType> volume_types;
+        int n{0};
+        if (cbuf.shift_left < 20) {
+            out[n++] = u64{cbuf.index} << 32 | cbuf.offset;
+        }
+        if (cbuf.has_secondary && cbuf.secondary_shift_left < 20) {
+            const u64 k{u64{cbuf.secondary_index} << 32 | cbuf.secondary_offset};
+            if (n == 0 || k != out[0]) {
+                out[n++] = k;
+            }
+        }
+        return n;
+    }};
+    // The same for a constant buffer handle sampled as an array, or read/stored through as a 3D or
+    // cube texture or image (Unreal's RWTexture3D.GetDimensions: TXQ on the image's handle,
+    // Orbitals' FMoveWholeIndirectionTextureCS; two-word handles with another sampler word,
+    // Princess Peach: Showtime!).
+    struct SlotType {
+        TextureType type{};
+        bool conflict{false};
+        bool non_storage{false};
+    };
+    std::unordered_map<u64, SlotType> slot_types;
     for (const TextureInst& texture_inst : to_replace) {
         const IR::Opcode opcode{IndexedInstruction(*texture_inst.inst)};
+        if (opcode == IR::Opcode::ImageQueryDimensions || opcode == IR::Opcode::ImageQuerySamples ||
+            opcode == IR::Opcode::ImageQueryLod) {
+            continue;
+        }
         const TextureType type{texture_inst.inst->Flags<IR::TextureInstInfo>().type.Value()};
-        if (texture_inst.cbuf.handle_program == ~0U && !texture_inst.cbuf.has_secondary && texture_inst.cbuf.count == 1 &&
-            opcode != IR::Opcode::ImageQueryDimensions && opcode != IR::Opcode::ImageQuerySamples &&
-            opcode != IR::Opcode::ImageQueryLod &&
-            (type == TextureType::Color3D || type == TextureType::ColorCube || type == TextureType::ColorArrayCube ||
-             (IsStorageImageOpcode(opcode) && (type == TextureType::ColorArray1D || type == TextureType::ColorArray2D)))) {
-            volume_types.try_emplace(u64{texture_inst.cbuf.index} << 32 | texture_inst.cbuf.offset, type);
+        const bool is_storage{IsStorageImageOpcode(opcode)};
+        u64 keys[2];
+        const int n{texture_words(texture_inst.cbuf, keys)};
+        for (int i = 0; i < n; ++i) {
+            auto [it, inserted]{slot_types.try_emplace(keys[i], SlotType{type, false, !is_storage})};
+            if (!inserted) {
+                if (it->second.type != type) {
+                    it->second.conflict = true;
+                }
+                if (!is_storage) {
+                    it->second.non_storage = true;
+                }
+            }
         }
     }
     for (TextureInst& texture_inst : to_replace) {
@@ -1702,16 +1726,37 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                 // (asked all the same: a pipeline state list gives its answers back in order)
                 flags.type.Assign(ReadTextureTypeCached(env, cbuf));
                 type_asked = cbuf.handle_program == ~0U;   // (a handle program is not asked: ReadTextureTypeCached)
-                if (cbuf.handle_program == ~0U && !cbuf.has_secondary && cbuf.count == 1) {
-                    const u64 key{u64{cbuf.index} << 32 | cbuf.offset};
-                    if (const auto it{array_types.find(key)}; it != array_types.end()) {
-                        flags.type.Assign(it->second);
-                        type_asked = false;
-                    } else if (const auto vt{volume_types.find(key)};
-                               vt != volume_types.end() && inst->GetOpcode() == IR::Opcode::ImageQueryDimensions) {
-                        flags.type.Assign(vt->second);
-                        type_asked = false;
+                u64 keys[2];
+                const int n{texture_words(cbuf, keys)};
+                std::optional<TextureType> inferred;
+                bool ambiguous{false};
+                for (int i = 0; i < n; ++i) {
+                    const auto it{slot_types.find(keys[i])};
+                    if (it == slot_types.end() || it->second.conflict) {
+                        continue;
                     }
+                    const TextureType t{it->second.type};
+                    const bool ok_array{it->second.non_storage &&
+                                        (t == TextureType::ColorArray1D || t == TextureType::ColorArray2D ||
+                                         t == TextureType::ColorArrayCube)};
+                    const bool ok_volume{
+                        inst->GetOpcode() == IR::Opcode::ImageQueryDimensions &&
+                        (t == TextureType::Color3D || t == TextureType::ColorCube ||
+                         t == TextureType::ColorArrayCube ||
+                         (!it->second.non_storage &&
+                          (t == TextureType::ColorArray1D || t == TextureType::ColorArray2D)))};
+                    if (!ok_array && !ok_volume) {
+                        continue;
+                    }
+                    if (!inferred) {
+                        inferred = t;
+                    } else if (*inferred != t) {
+                        ambiguous = true;
+                    }
+                }
+                if (inferred && !ambiguous) {
+                    flags.type.Assign(*inferred);
+                    type_asked = false;
                 }
             }
             if (inst->GetOpcode() == IR::Opcode::ImageQuerySamples) {

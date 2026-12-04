@@ -61,6 +61,7 @@ int main(void) {
                            "         3  0x7010  main+0x10\n         2  0x7030  main+0x30"));
     T_CHECK(strstr(report, "workers  total=1"));
     T_CHECK(strstr(report, "0x7040  main+0x40"));
+    T_CHECK(strstr(report, "main+0x30 2 2\nmain+0x10 0 3\nmain+0x40 1 1\n"));
     free(s.ranges);
     return T_DONE();
 }

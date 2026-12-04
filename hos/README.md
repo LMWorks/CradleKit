@@ -141,4 +141,5 @@ The sampler uses x64 PE unwind metadata to attribute PCs. An entry without an un
 entry address itself. Aliased entries, unrecognized lifted spans and out-of-line helpers can contribute to
 runtime/image-unmapped. Inlined SIMD is part of the caller. The report shows mapping coverage, failed samples,
 already-suspended targets and timing totals and a maximum for the suspend/context/unwind/resume attempts. The
-current sampler runs on Windows x64. Mapping and report tests run on macOS as well.
+current sampler runs on Windows x64. Mapping and report tests run on macOS as well. The final report section lists
+every observed lifted entry with its exclusive and inclusive counts summed across roles, for deriving lift profiles.

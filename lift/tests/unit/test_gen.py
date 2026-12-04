@@ -160,6 +160,25 @@ class Gen(unittest.TestCase):
         t = self.text(self.lift('all', 'loop_barrier_scope = "all"\n'))
         self.assertEqual(t.count('__asm__ volatile("" ::: "memory");'), 2)   # callee and poll; spin has its gate
 
+    def test_hot_chunks(self):
+        out = self.lift('hot', '')
+        prof = profile.load(sample.WORK / 'hot.toml')
+        prof.hot_functions = sample.WORK / 'hot-functions.txt'
+        prof.hot_functions.write_text(f'main+{self.syms["callee"] - sample.BASE:#x}\n')
+        self.assertEqual(gen.run(prof, self.exefs, out, jobs=1), 0)
+        mod = out / 'main'
+        manifest = json.loads((mod / 'manifest.json').read_text())
+        hot, = manifest['hot_chunks']
+        callee = f'void f_{self.syms["callee"]:x}(Cpu *c) {{'
+        self.assertIn(callee, (mod / hot).read_text())
+        self.assertNotIn(callee, (mod / 'main_0000.c').read_text())
+        self.assertEqual(manifest['function_count'], 2)
+        self.compile(out)
+        prof.hot_functions = None
+        self.assertEqual(gen.run(prof, self.exefs, out, jobs=1), 0)
+        self.assertFalse((mod / hot).exists())
+        self.assertIn(callee, (mod / 'main_0000.c').read_text())
+
     def test_legacy_dkb_forms(self):
         out = self.lift('dkb', 'stlr = "release"\ncntfrq = "19200000ull"\nloop_barrier = false\nsetjmp = "callsite"\n'
                                'tool_name = "recomp"\n')

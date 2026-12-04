@@ -127,5 +127,17 @@ int hot_report(FILE *out, const HotSample *s, const char *reason) {
         rank(out, s, r, 0);
         rank(out, s, r, 1);
     }
+    fputs("\nObserved lifted functions (module offset, exclusive samples, inclusive samples)\n", out);
+    for (size_t i = 0; i < s->count; i++) {
+        const HotRange *r = &s->ranges[i];
+        uint64_t exclusive = 0, inclusive = 0;
+        for (int role = 0; role < HOT_ROLES; role++) {
+            exclusive += r->exclusive[role];
+            inclusive += r->inclusive[role];
+        }
+        if (inclusive)
+            fprintf(out, "%s+0x%" PRIx64 " %" PRIu64 " %" PRIu64 "\n",
+                    r->mod->name, r->guest - r->mod->base, exclusive, inclusive);
+    }
     return !ferror(out);
 }

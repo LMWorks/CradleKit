@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Build helpers shared by CradleKit and port build scripts."""
 import argparse
+import json
 import os
 import re
 import shlex
@@ -74,6 +75,17 @@ def ninja_arg(value):
 def ninja_compiler(compiler, cache=None):
     """Render a compiler command with an optional cache wrapper."""
     return ' '.join(ninja_arg(word) for word in (cache, compiler) if word is not None)
+
+
+def hot_chunks(gen, modules):
+    """Generated translation units that the game build should compile at -O2."""
+    result = set()
+    for module in modules:
+        directory = gen / module
+        manifest = json.loads((directory / 'manifest.json').read_text(encoding='utf-8'))
+        if isinstance(manifest, dict):
+            result.update(directory / name for name in manifest.get('hot_chunks', ()))
+    return result
 
 
 SCRIPT = Path(__file__).resolve()

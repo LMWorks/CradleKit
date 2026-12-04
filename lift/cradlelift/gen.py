@@ -38,7 +38,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import flags, hostmem, jumptables, nso, patches, regs, unreal
+from . import flags, function_list, hostmem, jumptables, nso, patches, regs, unreal
 from .exefs import ExeFS
 from .layout import layout, write as write_layout
 from .lifter import hx, mark_text
@@ -1409,6 +1409,7 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
     modules: names to emit (default: the profile's list, else every module of the ExeFS). Returns 0, or 1 when files
     could not be written."""
     opt = profile.options
+    hot = function_list.load(profile.hot_functions) if profile.hot_functions is not None else {}
     t0 = time.perf_counter()
     exefs, out = Path(exefs), Path(out)
     fs = ExeFS(exefs)   # a folder or a .nup package, read in place
@@ -1456,13 +1457,29 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
         chunks = partition(est[:n], chunk_fns, chunk_bytes, big_fn)
         moddir = out / name
         moddir.mkdir(parents=True, exist_ok=True)
+        fns = list(zip(abs_starts[:n].tolist(), ends[:n].tolist()))
+        hot_offsets = hot.get(name, ())
+        hot_indices = [i for i, (a, _) in enumerate(fns) if a - base in hot_offsets]
+        hot_set = set(hot_indices)
         for number, (i0, i1) in enumerate(chunks):
-            fns = list(zip(abs_starts[i0:i1].tolist(), ends[i0:i1].tolist()))
-            tasks.append((int(est[i0:i1].sum()), (name, number, str(moddir / f'{name}_{number:04d}.c'), fns)))
+            cold = [fns[i] for i in range(i0, i1) if i not in hot_set]
+            tasks.append((int(est[i0:i1].sum()), (name, number, str(moddir / f'{name}_{number:04d}.c'), cold)))
+        hot_names = []
+        hot_est = est[hot_indices]
+        for i0, i1 in partition(hot_est, chunk_fns, chunk_bytes, big_fn):
+            number = len(chunks) + len(hot_names)
+            filename = f'{name}_{number:04d}.c'
+            hot_names.append(filename)
+            group = [fns[i] for i in hot_indices[i0:i1]]
+            tasks.append((int(hot_est[i0:i1].sum()), (name, number, str(moddir / filename), group)))
+        if hot_offsets:
+            print(f'{name}: {len(hot_indices)}/{len(hot_offsets)} hot functions in {len(hot_names)} chunks',
+                  file=sys.stderr)
         paths[name] = (str(path), base)
         starts_abs[name] = abs_starts
         info[name] = {'base': base, 'lo': mod.lo, 'hi': mod.hi, 'emitted': abs_starts[:n].tolist(),
-                      'chunks': len(chunks), 'discover': dstats, 'discover_seconds': time.perf_counter() - t,
+                      'chunks': len(chunks) + len(hot_names), 'hot_chunks': hot_names,
+                      'discover': dstats, 'discover_seconds': time.perf_counter() - t,
                       'moddir': moddir, 'matched': matched, 'engine': engine}
         print(f'{name}: {dstats["functions"]} functions ({dstats["seeds"]} seeds, {dstats["rounds"]} rounds), '
               f'{len(chunks)} chunks, discovery {time.perf_counter() - t:.1f}s', file=sys.stderr, flush=True)
@@ -1569,6 +1586,8 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
                 'table_s': round(time.perf_counter() - t, 2),
             },
         }
+        if d['hot_chunks']:
+            manifest['hot_chunks'] = d['hot_chunks']
         if d['matched']:   # match rows: each engine rule's sites in this module (patches.py resolve_matches)
             manifest['matches'] = {spec: [f'{off:#x}' for s, m, off, *_ in table.resolved if s == spec and m == name]
                                    if n is not None else None for spec, n in d['matched']}

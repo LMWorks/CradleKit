@@ -56,6 +56,11 @@ it (DKB: `@../tools/check_content.py:GENERATED_MARKER`).
 and the table, and with the ExeFS also checks the build ids and every patched word against the game's code, without
 lifting.
 
+Set `hot_functions = "hot-functions.txt"` in the profile to collect listed entries into separate chunks. The list
+contains one `module+0xoffset` per line, relative to that module's base. Blank lines and `#` comments are allowed.
+The per-module manifest names those translation units in `hot_chunks`. Game builds compile them at `-O2` and use
+their ordinary optimization level for the rest. Omit the list or pass `gen --no-hot-list` to disable the split.
+
 Table rows (`cradlelift/patches.py`, which documents the format): `set`, `site` (replacement words behind a run-time
 switch), `span` (Orbitals: words skipped whole behind a switch), `guard` (DKB: a run-time pointer check that branches
 away), `spin` (spin-wait back-edges through `rt_spin_gate`), `match` (an engine rule's sites, found by function

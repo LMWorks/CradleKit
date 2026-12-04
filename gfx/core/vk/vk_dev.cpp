@@ -357,10 +357,8 @@ int vk_dev_init(Vk *v, const char **why) {
     };
     v->staging_fast = setting("CG_VK_STAGING_FAST", true);
     v->mirror_batch = setting("CG_VK_MIRROR_BATCH", true);
-    v->mirror_order = setting("CG_VK_MIRROR_ORDER", true);
     const bool diagnostics = v->trace_loss = setting("CG_VK_DEVICE_DIAG", false);
     v->trace_draws = diagnostics && atoi(getenv("CG_VK_DEVICE_DIAG")) >= 2;
-    v->pool_retire = setting("CG_VK_POOL_RETIRE_SYNC", true);
     const bool checkpoints = diagnostics && has_ext(ex, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     if (checkpoints) dext.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     VkPhysicalDeviceFaultFeaturesEXT fault = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
@@ -597,8 +595,8 @@ int vk_dev_init(Vk *v, const char **why) {
     if (fault.deviceFault)
         v->fault_info = (PFN_vkGetDeviceFaultInfoEXT)vkGetDeviceProcAddr(v->dev, "vkGetDeviceFaultInfoEXT");
     if (diagnostics)
-        vk_log(v, "core: staging fast %d, mirror batch %d, mirror order %d, pool retire sync %d, checkpoints %d, fault info %d",
-               v->staging_fast, v->mirror_batch, v->mirror_order, v->pool_retire, !!v->checkpoint, !!v->fault_info);
+        vk_log(v, "core: staging fast %d, mirror batch %d, checkpoints %d, fault info %d",
+               v->staging_fast, v->mirror_batch, !!v->checkpoint, !!v->fault_info);
     vk_dlss_device(v);   // (CG_REC_UPSCALE: DLSS where Streamline runs it on this device)
     if (v->has_host_import)
         v->host_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(v->dev, "vkGetMemoryHostPointerPropertiesEXT");

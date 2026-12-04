@@ -221,12 +221,12 @@ struct Vk {
     VkPhysicalDevice pd = VK_NULL_HANDLE;
     VkDevice dev = VK_NULL_HANDLE;
     VkQueue q = VK_NULL_HANDLE;
-    bool staging_fast = true, mirror_batch = true, mirror_order = false, pending_transfers = false;
+    bool staging_fast = true, mirror_batch = true, pending_transfers = false;
     PFN_vkCmdSetCheckpointNV checkpoint = nullptr;
     PFN_vkGetQueueCheckpointDataNV checkpoint_data = nullptr;
     PFN_vkGetDeviceFaultInfoEXT fault_info = nullptr;
     int fault_reported = 0;
-    bool trace_loss = false, trace_draws = false, pool_retire = false;
+    bool trace_loss = false, trace_draws = false;
     PartTrace recording, recent[64];
     unsigned retire_races = 0, slow_parts = 0, slow_passes = 0;
     uint32_t qfam = 0;

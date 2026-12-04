@@ -631,7 +631,9 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
                     }
                 }
                 fence = std::max(fence, std::max(mirror, prepare));
-                if (v->pool_retire) fence = std::max(fence, latest);   // diagnosis: include every submitted use
+                // Every submitted use, not only the recorded ones: a release with only the targeted fences still lost
+                // the device on NVIDIA (2026-12-05), so retirement waits for the latest submission.
+                fence = std::max(fence, latest);
             }
             if (fence == UINT64_MAX) {
                 vk_wait_all(v);
@@ -992,7 +994,7 @@ struct MirrorCopies {
     bool started = false;
     void flush(Vk *v, VkCommandBuffer cb, VkBuffer dst) {
         if (!count) return;
-        if (!started && (v->pending_transfers || v->mirror_order)) {
+        if (!started) {
             // A previous batch can end with pending buffer transfers. The ordinary batch-start barrier follows the upload.
             VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                 VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT};

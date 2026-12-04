@@ -4079,7 +4079,7 @@ void staging_mirror_test(bool fast, bool batch) {
     T_CHECK(pool && pool->buf);
     if (!pool || !pool->buf) { be->destroy(v); return; }
     v->staging_size = 4 * page;
-    v->staging_fast = fast, v->mirror_batch = batch, v->mirror_order = true;
+    v->staging_fast = fast, v->mirror_batch = batch;
     cg::vk_cmd_begin(v);
     for (int i = 0; i < 8; i++) memset(mem + i * page, 0x20 + i, page);
     mirror_commands.clear();
@@ -4188,7 +4188,6 @@ void staging_mirror_test(bool fast, bool batch) {
     staging_wait = cg::vkWaitSemaphores;
     cg::vkWaitSemaphores = observe_wait;
     observed_timeline = v->timeline, observed_wait = 0;
-    v->pool_retire = false;
     be->pool_remove(v, A(0), 1);   // guest released after 1, mirror copy was in 2
     T_EQ_U64(observed_wait, 2);
     observed_wait = 0;
@@ -4204,8 +4203,8 @@ void staging_mirror_test(bool fast, bool batch) {
     T_EQ_U64(observed_wait, 2);
     T_EQ_U64(present_waits, 1);
     observed_wait = 0;
-    be->pool_remove(v, desc.addr + desc.size, 1);   // unrelated later work need not finish
-    T_EQ_U64(observed_wait, 1);
+    be->pool_remove(v, desc.addr + desc.size, 1);   // retirement waits for every submitted batch
+    T_EQ_U64(observed_wait, 2);
     cg::vkWaitSemaphores = staging_wait;
     be->destroy(v);
     printf("t_core_vk: staging ring and sparse mirror copies checked\n");

@@ -121,8 +121,9 @@ static void save(Pipelines *ps, const char *when) {
     size_t n = 0;
     if (ps->no_blob) return;   // (the stand-ins': the real ones' Pipelines saves the shared cache and logs both)
     if (!ps->dir.empty() && ps->be.cache_save) {
-        std::vector<uint8_t> b(64u << 20);
-        n = ps->be.cache_save(ps->be.self, b.data(), b.size());
+        // (sized by the back end: a fixed buffer stopped every save once the blob outgrew it)
+        std::vector<uint8_t> b(ps->be.cache_save(ps->be.self, nullptr, 0));
+        n = b.empty() ? 0 : ps->be.cache_save(ps->be.self, b.data(), b.size());
         std::string bin = ps->dir + "/pipelines-" + ps->id + ".bin", tmp = bin + ".tmp";
         if (n)
             if (FILE *f = fopen(tmp.c_str(), "wb")) {

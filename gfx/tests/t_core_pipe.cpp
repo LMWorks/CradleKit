@@ -27,6 +27,7 @@ void *fake_build(void *, const PipeDesc &d, int *hit) {
 void fake_destroy(void *, void *) {}
 size_t fake_save(void *, void *out, size_t max) {
     const char blob[] = "driver-cache";
+    if (!out) return sizeof blob;   // (its size)
     if (max < sizeof blob) return 0;
     memcpy(out, blob, sizeof blob);
     return sizeof blob;

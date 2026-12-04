@@ -2746,7 +2746,9 @@ static void pipe_destroy(void *self, void *p) { vkDestroyPipeline(((Vk *)self)->
 static size_t pipe_cache_save(void *self, void *out, size_t max) {
     Vk *v = (Vk *)self;
     size_t n = max;
-    if (!v->pcache || vkGetPipelineCacheData(v->dev, v->pcache, &n, out) != VK_SUCCESS) return 0;
+    if (!v->pcache) return 0;
+    if (!out) return vkGetPipelineCacheData(v->dev, v->pcache, &n, nullptr) == VK_SUCCESS ? n : 0;   // (its size)
+    if (vkGetPipelineCacheData(v->dev, v->pcache, &n, out) != VK_SUCCESS) return 0;   // (grown since: next time)
     return n;
 }
 static Vk *pipe_log_v;

@@ -70,7 +70,8 @@ struct PipeBackend {
     // driver found it in its cache (creation feedback), 0 it compiled it, -1 the driver does not say
     void *(*build)(void *self, const PipeDesc &d, int *cache_hit);
     void (*destroy)(void *self, void *pipeline);
-    // the back end's binary cache as bytes (saved at exit), and loaded from them at the start
+    // the back end's binary cache as bytes (saved while running and at exit; out null: its size), and loaded from
+    // them at the start
     size_t (*cache_save)(void *self, void *out, size_t max);
 };
 

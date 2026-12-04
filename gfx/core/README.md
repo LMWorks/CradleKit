@@ -484,23 +484,52 @@ what a prebuild can hand over. A program whose build took a process down is neve
 
 The manifest and guest stage files can come from any host. A bank can share entries across targets that differ only
 in declarations rewritten at load time or in capabilities irrelevant to the stage. The remaining lowering and
-interface choices are keyed by target. Export the target and pass the profile to the same CradleKit translator
-on any supported host:
+interface choices are keyed by the effective host description. Start with a named preset when the target device is
+unavailable:
 
 ```text
-x_core_prebuild export-host target.cgprofile --icd <target-driver.json>
-x_core_prebuild translate <recording>/manifest.txt <work-cache> --host target.cgprofile
+x_core_prebuild presets
+x_core_prebuild translate <recording>/manifest.txt <work-cache> --host steam-deck
 x_core_prebuild export-bank <work-cache> <portable-dir>
 x_core_prebuild import-bank <portable-dir> <target-cache>
 ```
 
-Use `--pipelines` or `--no-standins` at export when the target uses those settings. To capture the game's effective
-configuration directly, set HOS `CORE_TRANSLATION_PROFILE=<file>`. Export needs a Vulkan device or a host-model
-driver. Translation does not load Vulkan. The profile records the target's capabilities, relevant program choices
-and translation switches. The tool applies the recorded switches in its own process and checks the resulting stamp
-before translating. It prepares base stages, geometry and vertex-pulling variants selected by the target, and
-fragment output variants it can derive from recorded pipeline draw states. Variants that depend on live bound
-resources can still translate on demand.
+Preset data and revisions live in `translation_presets.cpp`. Changing a translation field changes the profile stamp
+and the affected stage keys. The preset name and revision identify the published data. Compatible named and live
+profiles share entries through the same keys. Named presets use the translator's default switches. Add `--pipelines`
+or `--no-standins` to `translate` when the target uses those settings.
+
+| Preset | Reference |
+|---|---|
+| `nvidia-ada` | RTX 4060-class proprietary driver on Windows and Linux. The Windows laptop run confirms storage limits, shader objects and optional atomics/barycentrics. The Linux reference is the RTX 4060 [laptop](https://openbenchmarking.org/s/NVIDIA%2BGeForce%2BRTX%2B4060%2BLaptop%2BGPU%2B512MB) and [desktop](https://openbenchmarking.org/s/NVIDIA%2BGeForce%2BRTX%2B4060%2B4GB) Vulkan reports. |
+| `radv-rdna2` | Desktop RDNA2 baseline from the Van Gogh and gfx1013 RADV translation capabilities. A desktop Navi 2x capability dump is still needed. |
+| `radv-rdna3` | Navi 31, RX 7900 XTX with Mesa 26.0.6. [Vulkan capability dump](https://gist.github.com/Patola/27a40d67ab63e2128feb23ce055e0ee3). |
+| `steam-deck` | Van Gogh with Mesa `5c65d4fc31`, the Steam Deck Vulkan capability dump in Hookshot's cross-host bake. |
+| `apple-kosmickrisp` | Apple M4, using the recorded Metal pipeline and pool limits and [Mesa's feature table](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/ae820e242697ab7e8de3d3652cfd7188267a10b4/src/kosmickrisp/vulkan/kk_physical_device.c). |
+| `apple-moltenvk` | Apple M4 with Metal argument buffers, using the recorded limits and [MoltenVK 1.4.2's feature table](https://github.com/KhronosGroup/MoltenVK/blob/v1.4.2/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm). |
+| `intel-anv-dg2` | Intel Arc A770 on ANV Mesa 25.0.2. [Vulkan capability dump](https://bbs.archlinux.org/viewtopic.php?id=304625). |
+| `ps5-radv` | gfx1013 from the macOS RADV host model, Mesa `0f86253f67`. |
+
+`x_core_prebuild query` enumerates Vulkan physical devices, preferring a discrete GPU, and reports the candidate preset
+for the device the core would select. It lists host fields, variant policy and translator switches that differ.
+`query --capabilities` also prints the input fields used by the core. Use `--icd <json>` to choose a driver and
+`--pipelines` or `--no-standins` to match that configuration. For a local bank, `translate --host query` (or `auto`)
+uses the matching preset or the exact queried capabilities when a field differs or no preset exists. Only this
+mode of `translate` loads Vulkan, and it needs no logical device.
+
+For an exact portable profile, export from the target or matching host-model driver and pass the file instead of a
+preset name:
+
+```text
+x_core_prebuild export-host target.cgprofile --icd <target-driver.json>
+x_core_prebuild translate <recording>/manifest.txt <work-cache> --host target.cgprofile
+```
+
+Export uses the selected runtime device path. Use `--pipelines` or `--no-standins` at export when the target uses those
+settings. To capture a title's effective configuration directly, set HOS `CORE_TRANSLATION_PROFILE=<file>`. The tool
+applies the recorded translation switches in its own process and checks the resulting stamp before translating.
+It prepares base stages, geometry and vertex-pulling variants selected by the target, and fragment output variants
+it can derive from recorded pipeline draw states. Variants that depend on live bound resources can translate on demand.
 
 Transfer the portable directory to the target before running `import-bank`. Import and export check entry names
 and checksums, copy complete entries atomically and report rejected files. They transfer translations only. A single
@@ -516,21 +545,26 @@ build ID and cache format as the console build. A normal desktop RADV build is a
 shader-object or pipeline path as the title. For example, for a title using pipelines:
 
 ```text
-x_core_prebuild export-host ps5.cgprofile --driver <host-model-radv.dylib> --ps5 --pipelines
-x_core_prebuild translate <recording>/manifest.txt <work-cache> --host ps5.cgprofile
+x_core_prebuild translate <recording>/manifest.txt <work-cache> --host ps5-radv --pipelines
 x_core_prebuild export-bank <work-cache> <portable-dir>
 x_core_prebuild import-bank <portable-dir> <ps5-cache>
 x_core_prebuild build <recording>/manifest.txt <ps5-cache> --driver <host-model-radv.dylib> --ps5 --pipelines
 ```
 
+For a different RADV model revision or title settings, export the exact profile with
+`export-host ps5.cgprofile --driver <host-model-radv.dylib> --ps5 --pipelines`.
 The translation and bank export can run on another host. Transfer the exported bank back to the Mac for
 import and the driver build. Copy the resulting cache to the title's configured locations, including `mesa-cache/` for
 `MESA_SHADER_CACHE_DIR`, the core's pipeline-cache file or matching shader-object binary directory, and the
 translation directory. Driver binaries are specific to the matching driver and device identity. The workflow
 above prepares files on the Mac and needs no console run.
 
-The C++ graphics suite includes `t_core_prebuild_tool`. Set `VK_DRIVER_FILES` to a usable local Vulkan ICD to
-exercise device-profile export and the Vulkan prebuild in addition to CPU-only bank tests.
+`t_translation_presets` checks the stored descriptions, policy and stamps against the Vulkan backend's derivation
+from the reference capability fixtures. A Windows NVIDIA capability dump, desktop Navi 2x dump and fresh M4
+dumps for both Metal drivers would complete the partial or source-based fixtures. Intel Windows, other Intel
+generations, NVIDIA NVK and other GPU or driver generations use `export-host` until they have reference data.
+Set `VK_DRIVER_FILES` to a usable local Vulkan ICD to exercise `t_core_prebuild_tool`'s device query, profile export,
+and Vulkan prebuild as well as its CPU-only bank tests.
 
 Measured 2026-11-30 on the M4:
 

@@ -9,7 +9,9 @@
 //   x_core_prebuild build <manifest> <out-dir> [--icd <json> | --driver <library>] [--ps5] [--pipelines]
 //                         [--no-standins] [--once]
 //   x_core_prebuild export-host <profile> [--icd <json> | --driver <library>] [--ps5] [--pipelines] [--no-standins]
-//   x_core_prebuild translate <manifest> <out-dir> --host <profile>
+//   x_core_prebuild presets
+//   x_core_prebuild query [--icd <json>] [--pipelines] [--no-standins] [--capabilities]
+//   x_core_prebuild translate <manifest> <out-dir> --host <preset | query | profile>
 //   x_core_prebuild export-bank <cache-dir> <bank-dir>
 //   x_core_prebuild import-bank <bank-dir> <cache-dir>
 //   x_core_prebuild merge <out-dir> <manifest>...     the union of several runs' manifests (their stages copied along)
@@ -35,7 +37,8 @@ extern char **environ;
 #include <vector>
 
 #include "core/manifest.h"
-#include "core/translation_profile.h"
+#include "core/translation_presets.h"
+#include "core/vk/vk_translation.h"
 #include "shader/cg_shader_disk.h"
 #include "shader/cg_shader_cache.h"
 #include "cradlegfx/core.h"
@@ -75,7 +78,10 @@ int usage() {
             "                             [--no-standins] [--no-translation-cache] [--once] [-v]\n"
             "       x_core_prebuild export-host <profile> [--icd <json> | --driver <library>] [--ps5] [--pipelines]\n"
             "                                   [--no-standins] [-v]\n"
-            "       x_core_prebuild translate <manifest> <out-dir> --host <profile>\n"
+            "       x_core_prebuild presets\n"
+            "       x_core_prebuild query [--icd <json>] [--pipelines] [--no-standins] [--capabilities]\n"
+            "       x_core_prebuild translate <manifest> <out-dir> --host <preset | query | profile>\n"
+            "                              [--pipelines] [--no-standins] [--icd <json> for query]\n"
             "       x_core_prebuild export-bank <cache-dir> <bank-dir>\n"
             "       x_core_prebuild import-bank <bank-dir> <cache-dir>\n"
             "       x_core_prebuild merge <out-dir> <manifest>...\n"
@@ -294,11 +300,84 @@ int export_host(int argc, char **argv) {
     return 0;
 }
 
-int translate(int argc, char **argv) {
-    if (argc != 6 || strcmp(argv[4], "--host")) return usage();
+void print_capabilities(const cg::VkTranslationCaps &caps) {
+    printf("driver=%u vendor=%04x device=%04x\n", unsigned(caps.driver), caps.vendor, caps.device);
+#define CAP(field) printf(#field "=%lld\n", static_cast<long long>(caps.field))
+    CAP(storage_alignment); CAP(storage_buffers); CAP(min_gather_offset); CAP(max_gather_offset);
+    CAP(float16); CAP(int8); CAP(int16); CAP(float64);
+    CAP(storage_image_nonuniform); CAP(uniform_texel_nonuniform); CAP(storage_texel_nonuniform);
+    CAP(barycentric); CAP(explicit_workgroup_layout); CAP(shared_int64); CAP(image_int64);
+    CAP(denorm_flush32); CAP(denorm_preserve32); CAP(signed_zero16); CAP(signed_zero32);
+    CAP(geometry); CAP(vertex_stores); CAP(draw_parameters);
+    CAP(shader_objects); CAP(dynamic_vertex); CAP(dynamic_blend);
+#undef CAP
+}
+
+bool profile_options(int first, int argc, char **argv, CgCoreConfig &cfg, std::string *icd, bool *dump) {
+    for (int i = first; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--pipelines") cfg.pipelines = 1;
+        else if (arg == "--no-standins") cfg.no_standins = 1;
+        else if (icd && arg == "--icd" && i + 1 < argc) *icd = absolute(argv[++i]);
+        else if (dump && arg == "--capabilities") *dump = true;
+        else return false;
+    }
+    return true;
+}
+
+bool query_profile(const CgCoreConfig &cfg, const std::string &icd, bool dump, cg::TranslationProfile &profile) {
+    if (!icd.empty() && (!setenv_("VK_DRIVER_FILES", icd.c_str()) || !setenv_("VK_ICD_FILENAMES", icd.c_str()))) {
+        fprintf(stderr, "x_core_prebuild: cannot select the Vulkan ICD\n");
+        return false;
+    }
+    cg::VkTranslationTarget target;
+    const char *why = "";
+    if (!cg::vk_query_translation(cfg, target, &why)) {
+        fprintf(stderr, "x_core_prebuild: cannot query Vulkan target: %s\n", why);
+        return false;
+    }
+    fprintf(stderr, "x_core_prebuild: local device %s (%s)\n", target.name.c_str(), target.driver.c_str());
+    target.profile.switches = cg_shader::read_translation_switches();
+    cg_shader::shader_description_stamp(target.profile.host, target.profile.switches, target.profile.stamp);
+    if (const auto *preset = cg::translation_preset_for(target)) {
+        profile = cg::translation_preset_profile(*preset, cfg);
+        const auto differences = cg::translation_profile_differences(profile, target.profile);
+        fprintf(stderr, "x_core_prebuild: %s v%u %s\n", preset->name, preset->revision,
+                differences.empty() ? "matches" : "differs; using local capabilities");
+        for (const auto &difference : differences) fprintf(stderr, "  %s\n", difference.c_str());
+        if (!differences.empty()) profile = std::move(target.profile);
+    } else {
+        fprintf(stderr, "x_core_prebuild: no named preset; using local capabilities\n");
+        profile = std::move(target.profile);
+    }
+    if (dump) print_capabilities(target.caps);
+    return true;
+}
+
+int query(int argc, char **argv) {
+    CgCoreConfig cfg{};
+    std::string icd;
+    bool dump = false;
+    if (!profile_options(2, argc, argv, cfg, &icd, &dump)) return usage();
     cg::TranslationProfile profile;
-    if (!cg::translation_profile_read(argv[5], profile)) {
-        fprintf(stderr, "x_core_prebuild: cannot read translation profile %s\n", argv[5]);
+    return query_profile(cfg, icd, dump, profile) ? 0 : 2;
+}
+
+int translate(int argc, char **argv) {
+    if (argc < 6 || strcmp(argv[4], "--host")) return usage();
+    cg::TranslationProfile profile;
+    const std::string_view name = argv[5];
+    if (name == "query" || name == "auto") {
+        CgCoreConfig target_cfg{};
+        std::string icd;
+        if (!profile_options(6, argc, argv, target_cfg, &icd, nullptr)) return usage();
+        if (!query_profile(target_cfg, icd, false, profile)) return 2;
+    } else if (const auto *preset = cg::translation_preset(name)) {
+        CgCoreConfig target_cfg{};
+        if (!profile_options(6, argc, argv, target_cfg, nullptr, nullptr)) return usage();
+        profile = cg::translation_preset_profile(*preset, target_cfg);
+    } else if (argc != 6 || !cg::translation_profile_read(argv[5], profile)) {
+        fprintf(stderr, "x_core_prebuild: unknown preset or unreadable profile %s (see presets)\n", argv[5]);
         return 2;
     }
     for (size_t i = 0; i < profile.switches.size(); ++i) {
@@ -353,6 +432,12 @@ int main(int argc, char **argv) {
     std::string cmd = argv[1];
     if (cmd == "build") return build(argc, argv);
     if (cmd == "export-host") return export_host(argc, argv);
+    if (cmd == "presets" && argc == 2) {
+        for (const auto &preset : cg::translation_presets())
+            printf("%s v%u  %s\n", preset.name, preset.revision, preset.reference);
+        return 0;
+    }
+    if (cmd == "query") return query(argc, argv);
     if (cmd == "translate") return translate(argc, argv);
     if (cmd == "export-bank" || cmd == "import-bank") return copy_bank(argc, argv);
     if (cmd == "merge") return merge(argc, argv);

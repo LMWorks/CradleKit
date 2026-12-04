@@ -190,10 +190,23 @@ int main(int argc, char **argv) {
     T_EQ_U64(run(tool, {"import-bank", portable, runtime}), 1);
     T_EQ_U64(entries(runtime), 3);
 
+    const std::string named = root + "/named";
+    T_EQ_U64(run(tool, {"presets"}), 0);
+    T_EQ_U64(run(tool, {"translate", input, named, "--host", "steam-deck"}), 0);
+    T_EQ_U64(entries(named), 1);
+    T_EQ_U64(run(tool, {"translate", input, named, "--host", "ps5-radv", "--pipelines"}), 0);
+    T_EQ_U64(entries(named), 1);
+    T_EQ_U64(run(tool, {"translate", input, named, "--host", "unknown-preset"}), 2);
+
     // If a test ICD is set, also verify export and import through the live Vulkan prebuild path.
     if (getenv("VK_DRIVER_FILES")) {
         const std::string gpu = root + "/gpu-host", gpu_cache = root + "/gpu-cache";
+        T_EQ_U64(run(tool, {"query", "--pipelines", "--capabilities"}), 0);
+        T_EQ_U64(run(tool, {"translate", input, gpu_cache, "--host", "query", "--pipelines"}), 0);
+        T_EQ_U64(entries(gpu_cache), 1);
         T_EQ_U64(run(tool, {"export-host", gpu, "--pipelines"}), 0);
+        T_EQ_U64(run(tool, {"translate", input, gpu_cache, "--host", gpu}), 0);
+        T_EQ_U64(entries(gpu_cache), 1);
         T_EQ_U64(run(tool, {"translate", input, runtime, "--host", gpu}), 0);
         T_EQ_U64(run(tool, {"export-bank", runtime, gpu_cache}), 0);
         const auto before = entries(gpu_cache);

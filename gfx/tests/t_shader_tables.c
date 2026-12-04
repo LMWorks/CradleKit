@@ -93,14 +93,12 @@ static void pooled_texel_test(uint8_t *ctl) {
         if (code == 95) fetches++;     // OpImageFetch
         at += len;
     }
-    const char *setting = getenv("CG_SHADER_TEXEL_TAG");
-    int tagged = !setting || strcmp(setting, "0");
-    T_EQ_U64(buffer, tagged ? 3 : 1);
+    T_EQ_U64(buffer, 3);
     T_EQ_U64(floats, 1);
-    T_EQ_U64(tag, tagged ? 1 : 0);
-    T_CHECK(tagged ? dispatch > 0 : dispatch == 0);
-    T_EQ_U64(fetches, tagged ? 3 : 1);
-    if (tagged) T_CHECK(decorated && shader_nonuniform && texel_nonuniform);
+    T_EQ_U64(tag, 1);
+    T_CHECK(dispatch > 0);
+    T_EQ_U64(fetches, 3);
+    T_CHECK(decorated && shader_nonuniform && texel_nonuniform);
     cg_shader_free(r);
 }
 

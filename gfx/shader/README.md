@@ -68,11 +68,9 @@ stage; `UNREACHABLE` throws instead of being undefined behaviour.
 component is built with `-fexceptions` (RTTI stays off) and `cg_shader_translate` catches everything. The rest of the
 library is unchanged.
 
-CG_SHADER_TEXEL_TAG=0 forces the legacy F32 declaration for pooled sampled texel buffers and omits the binding-17
-class lookup. The switch defaults on and is part of the translator stamp.
-
-CG_SHADER_TEXEL_SPECIALIZE=1 enables per-binding numeric types for pooled sampled buffers. The default uses the runtime
-class tag for buffers whose numeric type cannot be resolved from a known constant-bank value.
+Pooled sampled texel buffers use the runtime class tag at binding 17. `CG_SHADER_TEXEL_SPECIALIZE=1` enables
+an off-by-default optimization that specializes bindings whose numeric type can be resolved from a known constant-bank
+value. Other bindings use the runtime class tag.
 
 **Hooks.** Game-specific IR work runs through `CgShaderHooks.ir`, after the IR is optimised and before the NaN guard
 and SPIR-V. `cg_shader_hooks_grapnel` carries Grapnel's two for Ocarina of Time: PsychoV35 in the scene mapping

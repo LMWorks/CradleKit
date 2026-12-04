@@ -1877,12 +1877,11 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                 const AskingCbuf asking{env, cbuf};
                 // TrackCached also describes computed handles by a contributing bank word.
                 // Only specialize when this very word supplies the entire texture index.
-                u32 type = 0;
+                u32 type = ~0U;
                 if (!host_info.texture_pools) {
                     type = env.TexelBufferType(0);
-                } else if (host_info.pooled_texel_tag) {
-                    type = cbuf.index != POOL_UNKNOWN_BANK && DirectTexelWord(texture_inst.handle, cbuf)
-                               ? env.TexelBufferType(~0U) : ~0U;
+                } else if (cbuf.index != POOL_UNKNOWN_BANK && DirectTexelWord(texture_inst.handle, cbuf)) {
+                    type = env.TexelBufferType(~0U);
                 }
                 index = descriptors.Add(TextureBufferDescriptor{
                     .numeric_type = type,

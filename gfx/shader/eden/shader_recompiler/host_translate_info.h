@@ -47,7 +47,6 @@ struct HostTranslateInfo {
     /// (cradlekit) Descriptor pools (CgShaderHost.texture_pools): every texture instruction takes its handle's value
     /// as its operand, traced to a bank word or not, and the back end indexes the pools with it
     bool texture_pools{};
-    bool pooled_texel_tag{true};  ///< False selects the legacy F32 pooled texel declaration.
     /// (cradlekit) every {address, size} entry of a bank whose entries the storage pass traced is bound as a storage
     /// buffer (translate_program.cpp AddStorageTables), at most max_storage of them in all (0: Info::MAX_SSBOS)
     bool storage_tables{};

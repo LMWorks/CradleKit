@@ -146,8 +146,6 @@ Shader::HostTranslateInfo make_host_info(const CgShaderHost& h) {
     Shader::HostTranslateInfo i{};
     i.support_handle_table_arrays = h.handle_tables && !h.texture_pools;   // (the pools take every handle as it is)
     i.texture_pools = h.texture_pools != 0;
-    const char *tag = getenv("CG_SHADER_TEXEL_TAG");
-    i.pooled_texel_tag = !tag || strcmp(tag, "0") != 0;
     i.storage_tables = h.texture_pools != 0;
     i.max_storage = h.max_storage_buffers;
     i.support_float64 = h.float64;
@@ -198,7 +196,6 @@ const Frozen& frozen() {
         Sha256 s;
         s.add(CG_SHADER_TRANSLATOR, sizeof CG_SHADER_TRANSLATOR);
         if (!specialize_texels()) s.add("runtime-texels", sizeof "runtime-texels");
-        if (!z->info.pooled_texel_tag) s.add("pooled-texels-f32", sizeof "pooled-texels-f32");
         s.add(&host_desc, sizeof host_desc);
         static const char* const knobs[] = {
             "RX_VK_SHARED_NO_LDS_BARRIER", "EDEN_NX2_TENSOR",
@@ -954,7 +951,7 @@ CgShaderStatus cg_shader_translate(const CgShaderCode* code, const CgShaderStage
         r->questions = std::move(ask.asked);
         rf.questions = r->questions.data();
         rf.question_count = static_cast<uint32_t>(r->questions.size());
-        if (fz.info.pooled_texel_tag && specialize_texels() && (pinned ? fz.pinned : fz.profile).texture_pools && !program.info.texture_buffer_descriptors.empty()) {
+        if (specialize_texels() && (pinned ? fz.pinned : fz.profile).texture_pools && !program.info.texture_buffer_descriptors.empty()) {
             unsigned typed = 0, tagged = 0;
             for (const auto& d : program.info.texture_buffer_descriptors) {
                 if (d.numeric_type <= 2) ++typed;

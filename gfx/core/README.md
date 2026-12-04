@@ -177,8 +177,23 @@ count missing pages before merging them, and report racing writes between snapsh
 boundary page is delivered immediately and journaled. Its next independent software query distinguishes a late
 store mark from a confirmed miss. The reconciliation log also reports outstanding journal entries. For timings use
 a separate process without the verification switch. Submit profiling is off by default. `CG_CORE_SUBMIT_PROFILE=1`
-also reports 120-frame totals of OS and software collector calls and range bytes, excluding the two audit-only queries. It samples Windows
-CPU time for the guest main thread and the sum of live guest threads every 120 presents.
+reports per-frame statistics in 120-frame windows. This includes submit phase times, program mutex acquisitions,
+OS and software collector calls and range bytes (excluding the two audit-only queries), vertex layout rebuilds,
+resolved and changed streams, and Vulkan vertex bind calls. It samples Windows CPU time for the guest main thread
+and the sum of live guest threads every 120 presents.
+
+Set-0 statistics count all buffer writes, repeats of the previous payload at the same bind point and layout in the
+current command buffer, and whole pushes or allocated sets that match. Update statistics cover scheduled
+`CG_REC_UPDATE` copies and staged readbacks. A group is eligible when consecutive copies share one destination
+buffer, staging lap and command buffer and no barrier intervenes. The handle counts cover word loads and physical
+pool searches for scheduler and encoder handle reads. A same-pool hit is a search returning the same pool as the
+preceding handle search in that phase of the batch.
+
+Part statistics include recorded work and the largest part's work and encode time in each frame. A work unit is a
+successful draw or dispatch, as used by the split policy. The profiler counts cuts between passes, restarts within
+passes and staging flushes. The 240, 512 and 1,024 estimates replay the split policy at observed legal cut points
+and leave staging flushes in place. First-queue time measures from the start of batch recording to entry into the
+first queue submit. GPU gaps use the existing timestamps for adjacent parts of the same batch where available.
 
 The staging allocation fast path (`CG_VK_STAGING_FAST`) and batched mirror copies (`CG_VK_MIRROR_BATCH`) are on
 by default. Set either to `0` to disable that optimization. `CG_VK_SUBMIT_FAST_PATH` defaults to 1 and

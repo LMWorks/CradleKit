@@ -515,14 +515,20 @@ struct Builder {
         if (k >= 0) {
             if (a < alias[k].lo || a + 4 > alias[k].hi || !alias[k].shadow) return 0;
             memcpy(v, alias[k].shadow + (a - alias[k].lo), 4);
+            if (env.profile) env.profile->value[SM_HANDLE_WORDS]++;
             return 1;
         }
         if (k == -2) return 0;
         // (CPU bytes no transfer wrote; unlike trusted_cpu, compute is not taken to have written them: the game writes
         // its handles into uniform data on the CPU, as nxnative's ubo_handle reads them)
-        const uint8_t *p = env.cpu_bytes && !st.gpu_written.overlaps(a, a + 4) ? env.cpu_bytes(env.cpu_user, a, 4) : nullptr;
+        if (!env.cpu_bytes || st.gpu_written.overlaps(a, a + 4)) return 0;
+        SubmitSample *profile = env.profile;
+        if (profile) profile->handle_search = true;
+        const uint8_t *p = env.cpu_bytes(env.cpu_user, a, 4);
+        if (profile) profile->handle_search = false;
         if (!p) return 0;
         memcpy(v, p, 4);
+        if (profile) profile->value[SM_HANDLE_WORDS]++;
         return 1;
     }
     // The textures stage sg reads through its handle refs, added as reads; 0: some handle is not known

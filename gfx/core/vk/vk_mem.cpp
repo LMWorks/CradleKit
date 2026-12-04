@@ -809,6 +809,14 @@ static PoolBuf *pool_locate(Vk *v, uint64_t addr, uint64_t size) {
 
 const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size) { return pool_locate(v, addr, size); }
 
+const PoolBuf *vk_mem_handle_pool(Vk *v, uint64_t addr, uint64_t size, SubmitSample &profile) {
+    const PoolBuf *p = pool_locate(v, addr, size);
+    profile.value[SM_HANDLE_SEARCHES]++;
+    if (p && p->addr == profile.previous_handle_pool) profile.value[SM_HANDLE_LOCAL]++;
+    profile.previous_handle_pool = p ? p->addr : UINT64_MAX;
+    return p;
+}
+
 const PoolBuf *vk_mem_buf(Vk *v, uint64_t addr, uint64_t size) {
     PoolBuf *p = pool_locate(v, addr, size);
     if (!p) return nullptr;
@@ -913,8 +921,18 @@ static void cmd_harvest(Vk *v, uint64_t sdone) {
         if (!c) return;
         c->timed = 0;
         uint64_t ts[2], ns = 0;
-        if (!vkGetQueryPoolResults(v->dev, c->qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] > ts[0])
-            ns = (uint64_t)((double)(ts[1] - ts[0]) * v->props.limits.timestampPeriod);
+        if (!vkGetQueryPoolResults(v->dev, c->qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] >= ts[0]) {
+            const double period = v->props.limits.timestampPeriod;
+            ns = (uint64_t)((ts[1] - ts[0]) * period);
+            if (submit_profile_enabled) {
+                if (v->prof_part_seq + 1 == c->seq && v->gpu_acc_fence == c->fence) {
+                    if (ts[0] > v->prof_part_end) submit_count(SM_GPU_GAP_NS, (uint64_t)((ts[0] - v->prof_part_end) * period));
+                    submit_count(SM_GPU_GAPS);
+                }
+                v->prof_part_seq = c->seq;
+                v->prof_part_end = ts[1];
+            }
+        }
         if (v->trace_loss && ns >= 250000000) {
             const auto &p = v->recent[c->seq % 64];
             unsigned count = ++v->slow_parts;
@@ -995,6 +1013,16 @@ void vk_cmd_begin(Vk *v) {
 
 VkResult vk_cmd_submit(Vk *v, uint64_t fence) {
     SubmitPhase phase(SM_SUBMIT);
+    SubmitSample *profile = phase.sample;
+    if (profile) {
+        uint64_t *counts = profile->value;
+        counts[SM_PARTS]++;
+        counts[SM_PART_WORK] += profile->part_work;
+        counts[SM_PART_WORK_PEAK] = std::max(counts[SM_PART_WORK_PEAK], (uint64_t)profile->part_work);
+        counts[SM_PART_ENCODE_PEAK] = std::max(counts[SM_PART_ENCODE_PEAK], counts[SM_ENCODE] - profile->part_encode_start);
+        profile->part_work = 0;
+        profile->part_encode_start = counts[SM_ENCODE];
+    }
     Cmd &c = v->cmds[(size_t)v->cur_cmd];
     vk_checkpoint(v, CP_END);
     prof_write(v, c, 1);
@@ -1015,8 +1043,18 @@ VkResult vk_cmd_submit(Vk *v, uint64_t fence) {
         p.seq = c.seq, p.batch = c.fence, p.start = c.staging_start, p.end = c.staging_end, p.pool = v->pool_cur;
         v->recent[c.seq % 64] = p;
     }
+    const uint64_t queue_start = profile ? plat_now_ns() : 0;
     VkResult r = vkQueueSubmit2(v->q, 1, &si, VK_NULL_HANDLE);
+    const uint64_t queue_end = profile ? plat_now_ns() : 0;
     plat_mutex_unlock(&v->qlock);
+    if (profile) {
+        profile->value[SM_QUEUE_NS] += queue_end - queue_start;
+        if (profile->first_queue_start) {
+            profile->value[SM_FIRST_QUEUE_NS] += queue_start - profile->first_queue_start;
+            profile->value[SM_FIRST_QUEUE_COUNT]++;
+            profile->first_queue_start = 0;
+        }
+    }
     if (r) {   // nothing will signal its value: once the parts before it are done, signal it from the host
         vk_device_lost(v, r);
         vk_log(v, "core: vkQueueSubmit2 of a part failed (%d)", (int)r);
@@ -1052,6 +1090,10 @@ int vk_mem_flush_midbatch(Vk *v) {
     if (!v->cur_cb || v->cur_in_pass || v->cur_cmd < 0) return 0;
     int k = v->cur_cmd;
     if (v->trace_loss) v->recording.flushed = true;
+    if (phase.sample) {
+        phase.sample->value[SM_STAGING_CUTS]++;
+        for (uint32_t &work : phase.sample->cut_work) work = 0;
+    }
     vk_cmd_submit(v, 0);
     plat_mutex_lock(&v->qlock);
     vkQueueWaitIdle(v->q);

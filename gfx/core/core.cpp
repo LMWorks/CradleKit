@@ -618,6 +618,7 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *byt
     if (c->submit_window) {
         submit_sample = &c->submit_window->frames[c->submit_window->count];
         submit_sample->since = plat_now_ns();
+        submit_sample->previous_handle_pool = UINT64_MAX;
     }
     const void *const *recs = recs_in;
     const size_t *bytes = bytes_in;
@@ -631,7 +632,7 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *byt
     }
     programs_summaries(c->progs, c->batch_programs);
     BuildEnv env = {&c->bt, c->batch_programs.data(), c->batch_programs.size(), c->cfg.no_target_merge, c->cfg.no_hoist, c->cfg.no_clear_load,
-                    c->cfg.no_version, 0, 0, c->be ? cpu_bytes : nullptr, c->be, c->cfg.no_clear_fold, c->cfg.no_handles};
+                    c->cfg.no_version, 0, 0, c->be ? cpu_bytes : nullptr, c->be, c->cfg.no_clear_fold, c->cfg.no_handles, submit_profiler()};
     int slot = c->scratch_slot;
     if (c->scratch) {   // this batch's scratch window, once the batch that had it last is done
         if (c->scratch_fence[slot]) c->be->fence_wait(c->be->self, c->scratch_fence[slot], UINT64_MAX);
@@ -715,14 +716,24 @@ static void submit_profile_frame(CgCore *c) {
         "pass_ms", "write_watch_ms", "upload_ms", "prepare_ms", "encode_ms", "submit_wait_other_ms",
         "stage_inline", "stage_emu", "stage_update", "stage_realign", "stage_astc", "stage_texture",
         "stage_mirror", "stage_readback", "stage_fast", "timeline_polls", "mirror_runs", "mirror_copy_calls",
-        "mirror_regions", "mirror_bytes", "watch_calls", "watch_MiB", "program_locks"
+        "mirror_regions", "mirror_bytes", "watch_calls", "watch_MiB", "program_locks",
+        "vertex_layout_rebuilds", "vertex_streams_resolved", "vertex_streams_changed", "vertex_bind_calls",
+        "set0_pushes", "set0_push_writes", "set0_push_repeated_writes", "set0_pushes_elidable",
+        "set0_allocated", "set0_allocated_writes", "set0_allocated_repeated_writes", "set0_allocated_identical",
+        "update_copies", "update_bytes", "update_readbacks", "update_groups_eligible", "update_copies_elidable",
+        "handle_word_loads", "handle_pool_searches", "handle_same_pool",
+        "parts", "part_work", "part_work_peak", "part_encode_peak_ms",
+        "part_pass_cuts", "part_in_pass_cuts", "part_staging_cuts", "part_cuts_240", "part_cuts_512", "part_cuts_1024",
+        "queue_call_ms", "first_queue_ms", "first_queue_count", "part_gpu_gap_ms", "part_gpu_gaps"
     };
     static_assert(sizeof names / sizeof *names == SM_COUNT);
     for (int m = 0; m < SM_COUNT; m++) {
         uint64_t samples[SubmitWindow::N], sum = 0;
         for (int i = 0; i < w.count; i++) sum += (samples[i] = w.frames[i].value[m]);
         std::sort(samples, samples + w.count);
-        double unit = m <= SM_SUBMIT ? 1e6 : m == SM_WATCH_BYTES ? 1048576.0 : 1.0;
+        const bool time = m <= SM_SUBMIT || m == SM_PART_ENCODE_PEAK || m == SM_QUEUE_NS ||
+                          m == SM_FIRST_QUEUE_NS || m == SM_GPU_GAP_NS;
+        double unit = time ? 1e6 : m == SM_WATCH_BYTES ? 1048576.0 : 1.0;
         core_log(c, "core: submit profile frames %llu-%llu: %s mean %.3f median %.3f p95 %.3f max %.3f",
                  (unsigned long long)(c->total.frames + 2 - w.count), (unsigned long long)(c->total.frames + 1),
                  names[m], sum / unit / w.count, (samples[59] / unit + samples[60] / unit) / 2,

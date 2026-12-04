@@ -293,6 +293,7 @@ struct Vk {
     int has_timestamps = 0;
     uint64_t cmd_waits = 0, cmd_peak = 0;
     uint64_t gpu_acc = 0, gpu_acc_fence = 0;
+    uint64_t prof_part_seq = 0, prof_part_end = 0;
     uint64_t last_batch_ns = 0;   // GPU duration of the most recent timed batch (adaptive in-flight throttle)
     // The pass profiler (diagnosis, CG_VK_PASS_PROF=<seconds between reports>, 0 off): each pass and dispatch is timed
     // on the GPU and counted under its place in the frame (prof_ord: the work's ordinal since the last present), the
@@ -588,7 +589,8 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
 // A CPU-visible pool's guest pages placed or imported ahead of its add (any thread; NULL: nothing to do ahead)
 PoolBuf *vk_mem_pool_prepare(Vk *v, uint64_t addr, uint64_t size, uint32_t flags);
 void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence);   // fence UINT64_MAX: all work submitted
-const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size);   // metadata lookup only (never allocates VkBuffer)
+const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size);
+const PoolBuf *vk_mem_handle_pool(Vk *v, uint64_t addr, uint64_t size, SubmitSample &profile);   // metadata lookup only (never allocates VkBuffer)
 const PoolBuf *vk_mem_buf(Vk *v, uint64_t addr, uint64_t size);    // buffer lookup (materializes VkBuffer on first use)
 // staging bytes for this batch, n bytes aligned 16: the mapped pointer and the offset in v->staging
 inline VkResult vk_timeline_poll(VkDevice dev, VkSemaphore sem, uint64_t *value) {

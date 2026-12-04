@@ -66,7 +66,9 @@ static int be_pool_restore(void *self, uint64_t pool, uint64_t offset, const uin
 }
 static int be_may_write_back(void *self, uint64_t addr, uint64_t size) { return vk_may_write_back(V(self), addr, size); }
 static int be_cpu_visible(void *self, uint64_t addr, uint64_t size) {
-    const PoolBuf *p = vk_mem_find(V(self), addr, size);
+    SubmitSample *profile = submit_profiler();
+    const PoolBuf *p = profile && profile->handle_search ? vk_mem_handle_pool(V(self), addr, size, *profile)
+                                                         : vk_mem_find(V(self), addr, size);
     return p && p->cpu_visible;
 }
 static void be_destroy(void *self) {

@@ -83,6 +83,7 @@ static const bool vertex_binding_cache = [] {
     return !env || atoi(env) != 0;
 }();
 
+struct Set0History;
 struct Enc {
     Vk *v;
     ExecState *xs = nullptr;
@@ -135,6 +136,13 @@ struct Enc {
     uint64_t fgen = 0;
     uint32_t part_draws = 0;
     uint32_t access_pass = UINT32_MAX;
+    SubmitSample *profile = nullptr;
+    Set0History *set0_history = nullptr;
+    struct {
+        VkBuffer dst = VK_NULL_HANDLE;
+        uint64_t generation = 0, lap = 0, barriers = 0;
+        uint32_t count = 0;
+    } update_group;
     // Dispatches in a row (vk_exec, "Compute barriers"): cs_open, the last item was a dispatch whose barrier after it is
     // still to come; cs_game, the game ordered work since (a barrier record) and the next dispatch waits
     uint8_t cs_open = 0, cs_game = 0;
@@ -148,6 +156,23 @@ struct Enc {
     VkBuffer cs_c0_buf = VK_NULL_HANDLE;
     VkDeviceSize cs_c0_off = 0, cs_c0_size = 0;
 };
+
+static void count_work(Enc &e) {
+    e.part_draws++;
+    if (e.profile) {
+        e.profile->part_work++;
+        for (uint32_t &work : e.profile->cut_work) work++;
+    }
+}
+
+static void count_prospective_cuts(SubmitSample &profile, bool in_pass) {
+    const uint32_t thresholds[] = {240, 512, 1024};
+    for (size_t i = 0; i < 3; i++) {
+        if (profile.cut_work[i] < thresholds[i] * (in_pass ? 2 : 1)) continue;
+        profile.cut_work[i] = 0;
+        profile.value[SM_CUT_240 + i]++;
+    }
+}
 
 static void forget_vertex(Enc &e) {
     e.vertex.valid = 0;
@@ -520,6 +545,7 @@ bool vertex_fits(Enc &e, const Program *p) {
 }
 
 void set_vertex_layout(Enc &e, uint32_t inputs) {
+    submit_count(SM_VERTEX_LAYOUTS);
     const State &s = e.s;
     VkVertexInputAttributeDescription2EXT at[CG_MAX_VERTEX];
     VkVertexInputBindingDescription2EXT bd[CG_MAX_VERTEX];
@@ -563,9 +589,14 @@ void bind_vertex_buffers(Enc &e) {
         const bool needs_bind = e.vertex.update(i, pb ? pb->buf : e.v->zero, off, size);
         if (needs_bind || !vertex_binding_cache) changed |= 1u << i;
     }
+    if (e.profile) {
+        e.profile->value[SM_VERTEX_RESOLVED] += std::popcount(e.vertex_streams);
+        e.profile->value[SM_VERTEX_CHANGED] += std::popcount(changed);
+    }
     e.vertex.bind(changed, vertex_binding_cache, [&](uint32_t first, uint32_t count, const VkBuffer *buffers,
                                                      const VkDeviceSize *offsets, const VkDeviceSize *sizes) {
         vkCmdBindVertexBuffers2(e.cb, first, count, buffers, offsets, sizes, nullptr);
+        if (e.profile) e.profile->value[SM_VERTEX_BINDS]++;
     });
 }
 
@@ -619,6 +650,7 @@ static Program *texel_program(Enc &e, Program *base, const CgRecDispatch *dispat
         if (word) {
             uint32_t id;
             memcpy(&id, word, 4);
+            submit_count(SM_HANDLE_WORDS);
             id &= 0xfffff;
             if (id < e.v->texel_classes.size()) type = e.v->texel_classes[id];
         }
@@ -691,6 +723,57 @@ struct Writes {
     uint32_t n = 0;
     int bad = 0;   // a binding the shader uses was left unwritten (more than CAP, or nothing to give it)
 };
+
+// Set 0 currently contains only single buffer descriptors. Compare the actual emitted payload
+// within one command buffer and bind point, using the same layout.
+struct Set0History {
+    struct Binding {
+        VkDescriptorBufferInfo info;
+        uint32_t binding;
+        VkDescriptorType type;
+
+        bool matches(const Binding &other) const {
+            return binding == other.binding && type == other.type && info.buffer == other.info.buffer &&
+                   info.offset == other.info.offset && info.range == other.info.range;
+        }
+    } writes[Writes::CAP];
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    uint64_t generation = 0;
+    uint32_t count = 0;
+};
+
+void profile_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, const Writes &wr) {
+    Set0History &last = e.set0_history[at == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0];
+    const bool compatible = last.layout == vp->layout && last.generation == e.v->flush_gen;
+    uint32_t repeated = 0;
+    for (uint32_t i = 0; i < wr.n; i++) {
+        const auto &w = wr.w[i];
+        if (!w.pBufferInfo || w.descriptorCount != 1 || w.dstArrayElement) {
+            last.layout = VK_NULL_HANDLE;
+            return;
+        }
+        const Set0History::Binding next = {*w.pBufferInfo, w.dstBinding, w.descriptorType};
+        if (compatible && i < last.count && last.writes[i].matches(next)) repeated++;
+        last.writes[i] = next;
+    }
+    const bool identical = compatible && repeated == wr.n && last.count == wr.n;
+    last.layout = vp->layout;
+    last.generation = e.v->flush_gen;
+    last.count = wr.n;
+    if (!wr.n) return;
+    uint64_t *counts = e.profile->value;
+    if (vp->use_desc_set) {
+        counts[SM_ALLOC_SETS]++;
+        counts[SM_ALLOC_WRITES] += wr.n;
+        counts[SM_ALLOC_REPEATED] += repeated;
+        counts[SM_ALLOC_IDENTICAL] += identical;
+    } else {
+        counts[SM_PUSH_SETS]++;
+        counts[SM_PUSH_WRITES] += wr.n;
+        counts[SM_PUSH_REPEATED] += repeated;
+        counts[SM_PUSH_ELIDABLE] += identical;
+    }
+}
 
 void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) {
     Vk *v = e.v;
@@ -1032,6 +1115,7 @@ int bind_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, Writes &wr) {
     }
     if (!vp->use_desc_set) {
         if (wr.n) vkCmdPushDescriptorSetKHR(e.cb, at, vp->layout, 0, wr.n, wr.w);
+        if (e.set0_history) profile_set0(e, vp, at, wr);
         return 1;
     }
     VkDescriptorSet ds = alloc_set0(e.v, vp->set[0]);
@@ -1042,6 +1126,7 @@ int bind_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, Writes &wr) {
     for (uint32_t i = 0; i < wr.n; i++) wr.w[i].dstSet = ds;
     if (wr.n) vkUpdateDescriptorSets(e.v->dev, wr.n, wr.w, 0, nullptr);
     vkCmdBindDescriptorSets(e.cb, at, vp->layout, 0, 1, &ds, 0, nullptr);
+    if (e.set0_history) profile_set0(e, vp, at, wr);
     return 1;
 }
 
@@ -1463,13 +1548,17 @@ static int64_t handle_word(const HandleOf &h, uint32_t bank, uint64_t off) {
     if (const State::Inline *k = inline_bank(*h.e, h.ss, bank)) {
         if (off + 4 > k->size) return -1;
         memcpy(&w, k->data + off, 4);
+        if (h.e->profile) h.e->profile->value[SM_HANDLE_WORDS]++;
         return w;
     }
     if (bank < 3 || bank - 3 >= CG_MAX_UBO) return -1;
     const CgRange &u = h.e->s.ubo[h.ss][bank - 3];
-    const PoolBuf *pb = u.size >= off + 4 ? vk_mem_find(h.e->v, u.addr + off, 4) : nullptr;
+    if (u.size < off + 4) return -1;
+    const PoolBuf *pb = h.e->profile ? vk_mem_handle_pool(h.e->v, u.addr + off, 4, *h.e->profile)
+                                    : vk_mem_find(h.e->v, u.addr + off, 4);
     if (!pb || !pb->cpu_visible) return -1;
     memcpy(&w, (const void *)(uintptr_t)(u.addr + off), 4);
+    if (h.e->profile) h.e->profile->value[SM_HANDLE_WORDS]++;
     return w;
 }
 static int64_t pooled_handle(void *u, const CgShaderResource &res, uint32_t k) {
@@ -2172,6 +2261,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
         VkDeviceSize so;
         uint8_t *s = dp ? vk_staging(v, u->size, &so, SM_STAGE_UPDATE) : nullptr;
         if (!s) {
+            if (e.profile) e.update_group.count = 0;
             dropped(v, u->dst, u->size, dp ? "no staging bytes" : "no buffer for its pool");
             break;
         }
@@ -2184,7 +2274,25 @@ void transfer(Enc &e, const CgRecHdr *h) {
         VkBufferCopy c = {so, u->dst - dp->addr, u->size};
         vkCmdCopyBuffer(e.cb, v->staging, dp->buf, 1, &c);
         e.known_upload = u;
-        if (dp->cpu_visible && dp->kind == POOL_COPY) vk_mem_readback_staged(v, u->dst, s, u->size, e.b->fence);
+        const bool readback = dp->cpu_visible && dp->kind == POOL_COPY;
+        if (readback) vk_mem_readback_staged(v, u->dst, s, u->size, e.b->fence);
+        if (e.profile) {
+            uint64_t *counts = e.profile->value;
+            counts[SM_UPDATE_COPIES]++;
+            counts[SM_UPDATE_BYTES] += u->size;
+            counts[SM_UPDATE_READBACKS] += readback;
+            auto &group = e.update_group;
+            // Transfer barriers already separate overlapping writes. Keep each group's copies in one
+            // destination buffer, staging lap and command buffer, with no intervening work.
+            if (group.count && group.dst == dp->buf && group.generation == v->flush_gen &&
+                group.lap == v->staging_base && group.barriers == e.b->barriers) {
+                counts[SM_UPDATE_GROUPS] += group.count == 1;
+                counts[SM_UPDATE_ELIDABLE]++;
+                group.count++;
+            } else {
+                group = {dp->buf, v->flush_gen, v->staging_base, e.b->barriers, 1};
+            }
+        }
         break;
     }
     case CG_REC_COPY_BUF: {
@@ -2358,6 +2466,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
         e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
         forget_vertex(e);
         e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;
+        if (e.set0_history) e.set0_history[0].layout = e.set0_history[1].layout = VK_NULL_HANDLE;
         e.s.prim = -1;
         memset(e.pushed_gen, 0, sizeof e.pushed_gen);
         if (evaluated) break;
@@ -2448,6 +2557,15 @@ void vk_execute(Vk *v, Batch &b) {
     vk_cmd_begin(v);   // (the parts done before: their GPU time counted with this batch)
     Enc e;
     e.v = v, e.b = &b, e.cb = v->cur_cb, e.fgen = v->flush_gen;
+    e.profile = submit_profiler();
+    if (e.profile) {
+        static thread_local Set0History history[2];
+        history[0].layout = history[1].layout = VK_NULL_HANDLE;
+        e.set0_history = history;
+        for (uint32_t &work : e.profile->cut_work) work = 0;
+        e.profile->previous_handle_pool = UINT64_MAX;
+        e.profile->first_queue_start = plat_now_ns();
+    }
     // NVN's state lasts across command buffers and submits: the bound state carries over batches (the dynamic state
     // is set again in each command buffer: dirty starts full)
     if (!v->exec_state) {
@@ -2524,6 +2642,7 @@ void vk_execute(Vk *v, Batch &b) {
     }
     for (const Item &it : b.s->items) {
         sync_flush(e);
+        if (e.profile && (it.kind != IT_REC || it.rec->op != CG_REC_UPDATE)) e.update_group.count = 0;
         if (e.cs_open) {   // (compute barriers: anything but state, another dispatch or the game's barrier waits for them)
             const uint32_t op = it.kind == IT_REC ? it.rec->op : CG_REC_END;
             if (op == CG_REC_BARRIER) e.cs_game = 1;
@@ -2580,8 +2699,9 @@ void vk_execute(Vk *v, Batch &b) {
             }
             // Split oversized multi-pass frames between passes so a single Metal 4 command buffer stays bounded (the
             // part goes to the GPU at once, recording goes on in another command buffer: no wait)
+            if (e.profile) count_prospective_cuts(*e.profile, false);
             if (split_draws && e.part_draws >= split_draws) {
-                vk_mem_split(v);
+                if (vk_mem_split(v) && e.profile) e.profile->value[SM_PASS_CUTS]++;
                 sync_flush(e);
             }
             continue;
@@ -2593,13 +2713,14 @@ void vk_execute(Vk *v, Batch &b) {
             if (!e.prof_prog) e.prof_prog = e.s.program;
             draw(e, h);
             e.known_upload = nullptr;
-            if (e.b->draws_skipped == prev_skip) e.part_draws++;
+            if (e.b->draws_skipped == prev_skip) count_work(e);
             // Split inside unusually long passes too (LOAD_OP_LOAD preserves every attachment)
+            if (e.profile && e.in_pass) count_prospective_cuts(*e.profile, true);
             if (e.in_pass && split_draws && e.part_draws >= split_draws * 2) {
                 const Pass *cur_pass = e.pass;
                 vkCmdEndRendering(e.cb);
                 e.in_pass = 0, v->cur_in_pass = 0;
-                vk_mem_split(v);
+                if (vk_mem_split(v) && e.profile) e.profile->value[SM_IN_PASS_CUTS]++;
                 sync_flush(e);
                 begin_rendering(e, *cur_pass, 1);
             }
@@ -2609,7 +2730,7 @@ void vk_execute(Vk *v, Batch &b) {
             const uint64_t prev_skip = e.b->draws_skipped;
             draw_mesh(e, h);
             e.known_upload = nullptr;
-            if (e.b->draws_skipped == prev_skip) e.part_draws++;
+            if (e.b->draws_skipped == prev_skip) count_work(e);
             break;
         }
         case CG_REC_CLEAR_COLOR: case CG_REC_CLEAR_DS:
@@ -2617,7 +2738,7 @@ void vk_execute(Vk *v, Batch &b) {
             break;
         case CG_REC_DISPATCH:
             if (v->trace_loss) v->recording.compute++;
-            if (dispatch(e, h)) e.part_draws++;
+            if (dispatch(e, h)) count_work(e);
             e.known_upload = nullptr;   // (one skipped records nothing: no part of the split's count)
             break;
         case CG_REC_UPDATE: case CG_REC_COPY_BUF: case CG_REC_FILL_BUF: case CG_REC_COPY_B2I: case CG_REC_COPY_I2B:

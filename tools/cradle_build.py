@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Build helpers shared by CradleKit and port build scripts."""
+import argparse
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -71,3 +74,108 @@ def ninja_arg(value):
 def ninja_compiler(compiler, cache=None):
     """Render a compiler command with an optional cache wrapper."""
     return ' '.join(ninja_arg(word) for word in (cache, compiler) if word is not None)
+
+
+SCRIPT = Path(__file__).resolve()
+KIT_ROOT = SCRIPT.parent.parent
+HOSTMARK_SOURCE = SCRIPT.parent / 'softwatch' / 'hostmark.c'
+HOSTMARK_LIFT_FLAGS = ('-DRT_GPU_MARK_BITMAP', '-DPLAT_WIN_SPAN_CONST=PLAT_WIN_DEFAULT_SPAN')
+# Other kit writers may mark explicitly at the point of the write.
+HOSTMARK_GRAPHICS_SOURCES = frozenset({
+    KIT_ROOT / 'gfx/core/blocklinear.cpp',
+    KIT_ROOT / 'gfx/core/vk/vk_img.cpp',
+    KIT_ROOT / 'gfx/core/vk/vk_mem.cpp',
+})
+
+
+@dataclass(frozen=True)
+class HostMarkBuild:
+    clang: Path
+    include: Path
+    dll: Path
+    marker: Path
+    game_sources: frozenset[Path]
+
+    def marks_source(self, source):
+        source = source.resolve()
+        return (source.is_relative_to(KIT_ROOT / 'hos') and source.suffix == '.c'
+                or source in HOSTMARK_GRAPHICS_SOURCES or source in self.game_sources)
+
+    def object_dependencies(self):
+        """Implicit Ninja dependencies for each instrumented object."""
+        return f' | {ninja_path(self.marker)} {ninja_path(SCRIPT)}'
+
+    def ninja_rules(self):
+        clang = ninja_arg(self.clang)
+        command = ' '.join(ninja_arg(word) for word in (Path(sys.executable), SCRIPT, 'mark-object', self.marker))
+        return [
+            'rule hostmark',
+            f'  command = {clang} -O2 -I {ninja_arg(self.include)} -MD -MF $out.d -MQ $out '
+            f'$in {ninja_arg(self.dll)} -o $out',
+            '  deps = gcc',
+            '  depfile = $out.d',
+            '  description = HOSTMARK $out',
+            '',
+            'rule cc_host_marks',
+            f'  command = {command} $in $out {clang} $rtflags',
+            '  deps = gcc',
+            '  depfile = $out.d',
+            '  description = CC+MARK $in',
+            '',
+            f'build {ninja_path(self.marker)}: hostmark {ninja_path(HOSTMARK_SOURCE)} '
+            f'| {ninja_path(self.dll)} {ninja_path(self.clang)}',
+            '',
+        ]
+
+
+def prepare_hostmark(gen, clang, out, *, deps=None, llvm_include=None, env=None, game_sources=()):
+    """Validate a marked Windows lift and find the compiler's LLVM C API for Ninja."""
+    abi = gen / 'rt_abi.h'
+    if not abi.is_file() or not re.search(r'^#define RT_ALL_STORES_MARKED 1\b', abi.read_text(encoding='utf-8'), re.M):
+        raise ValueError('software write watch needs a fully marked lift; regenerate with full dirty marks')
+    version = subprocess.run([str(clang), '-dumpversion'], capture_output=True, text=True, env=env)
+    major = version.stdout.strip().partition('.')[0]
+    if version.returncode or not major.isdigit():
+        raise ValueError(f'cannot determine the LLVM version of {clang}')
+    dll = clang.parent / f'libLLVM-{major}.dll'
+    if not dll.is_file():
+        raise ValueError(f'{dll} not found; hostmark needs the LLVM DLL matching {clang.name}')
+    candidates = [llvm_include.resolve()] if llvm_include else [clang.parent.parent / 'include']
+    if not llvm_include and deps:
+        candidates.append(deps / 'include')
+    headers = ('Core.h', 'BitReader.h', 'BitWriter.h', 'Target.h')
+    for include in candidates:
+        if all((include / 'llvm-c' / name).is_file() for name in headers):
+            return HostMarkBuild(clang, include, dll, out / 'hostmark.exe',
+                                 frozenset(Path(source).resolve() for source in game_sources))
+    raise ValueError(f'LLVM {major} C headers not found; provide the matching LLVM include folder')
+
+
+def compile_marked_object(marker, source, obj, clang, flags):
+    """Compile to bitcode, add native write marks, then emit the object."""
+    raw = Path(obj + '.raw.bc')
+    marked = Path(obj + '.bc')
+    try:
+        subprocess.run([clang, *flags, '-DRT_HOST_STORES_MARKED=1', '-MD', '-MF', obj + '.d',
+                        '-MQ', obj, '-emit-llvm', '-c', source, '-o', str(raw)], check=True)
+        subprocess.run([marker, str(raw), str(marked)], check=True)
+        subprocess.run([clang, '-x', 'ir', '-O2', '-Xclang', '-disable-llvm-passes',
+                        '-c', str(marked), '-o', obj], check=True)
+    finally:
+        raw.unlink(missing_ok=True)
+        marked.unlink(missing_ok=True)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Build one native object with software write marks')
+    parser.add_argument('action', choices=('mark-object',))
+    parser.add_argument('marker')
+    parser.add_argument('source')
+    parser.add_argument('object')
+    parser.add_argument('clang')
+    parser.add_argument('flags', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    try:
+        compile_marked_object(args.marker, args.source, args.object, args.clang, args.flags)
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)

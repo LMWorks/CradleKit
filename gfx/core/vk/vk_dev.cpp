@@ -531,6 +531,8 @@ int vk_dev_init(Vk *v, const char **why) {
     // the samples-passed counter's exact counts (vk_query.cpp); without it a query may give any nonzero number
     f2.features.occlusionQueryPrecise = have.features.occlusionQueryPrecise;
     v->has_precise_occlusion = have.features.occlusionQueryPrecise;
+    f2.features.pipelineStatisticsQuery = have.features.pipelineStatisticsQuery;   // (CG_VK_STATS_FS, diagnosis)
+    v->has_pipe_stats = have.features.pipelineStatisticsQuery;
     // Metal has no geometry stages: MoltenVK and KosmicKrisp take the emulation whatever they report
     const int metal = drv.driverID == VK_DRIVER_ID_MOLTENVK || drv.driverID == VK_DRIVER_ID_MESA_KOSMICKRISP;
     if (metal) have.features.geometryShader = VK_FALSE;
@@ -599,6 +601,14 @@ int vk_dev_init(Vk *v, const char **why) {
     // giving the same depth, as Maxwell evaluates it; Metal (KosmicKrisp, MoltenVK) keeps that only for an invariant
     // position, AMD's compiler likewise. Every device but NVIDIA's, whose GPUs evaluate it the same way (Grapnel's rule)
     sh.position_invariant = v->props.vendorID != 0x10de;
+    // (CG_VK_POSITION_INVARIANT=0/1 and CG_VK_FETCH_BOUNDS=0/1 set them: the A/B)
+    if (const char *pi = getenv("CG_VK_POSITION_INVARIANT")) sh.position_invariant = atoi(pi) != 0;
+    if (const char *fb = getenv("CG_VK_FETCH_BOUNDS")) sh.fetch_bounds = atoi(fb) != 0;
+    // (CG_VK_HOST_ROUNDING=0/1, CG_VK_NO_SIGNED_ZERO32=0/1, CG_VK_NO_DENORM32=0/1: the A/B of the translator's float flags)
+    if (const char *hr = getenv("CG_VK_HOST_ROUNDING")) sh.host_rounding = (uint8_t)atoi(hr);
+    if (const char *ff = getenv("CG_VK_FUSED_FMA")) sh.fused_fma = (uint8_t)atoi(ff);
+    if (const char *sz = getenv("CG_VK_NO_SIGNED_ZERO32")) sh.no_signed_zero32 = (uint8_t)atoi(sz);
+    if (const char *dn = getenv("CG_VK_NO_DENORM32")) sh.no_denorm_flush32 = sh.no_denorm_preserve32 = (uint8_t)atoi(dn);
     // Float colour outputs carry no NaN or infinity (NaN as 0, the rest within +-1e30) on Metal devices (nxnative's
     // shaders.md, "A NaN colour under a zero blend weight"): NVN turns on the blender's "zero times anything is zero",
     // so a NaN colour under a zero weight adds nothing; Apple's blender stores the NaN. Integer targets' outputs (typed:

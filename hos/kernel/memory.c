@@ -1054,6 +1054,14 @@ uint64_t mem_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64
     return written_pages(addr, size, pages, max, 1);
 }
 
+int mem_written_spans_ok(void) {
+#ifdef _WIN32
+    const char *gap = getenv("CG_VK_SPAN_GAP_MB");
+    if (!gap || !strtoull(gap, NULL, 0)) return 0;
+#endif
+    return __atomic_load_n(&mem_cap_merge, __ATOMIC_ACQUIRE) == NULL;
+}
+
 uint64_t mem_written_peek(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) {
     return written_pages(addr, size, pages, max, 0);
 }

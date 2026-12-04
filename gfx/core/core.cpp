@@ -252,6 +252,14 @@ static void dump_passes(CgCore *c, uint64_t batch) {
                 for (uint8_t b : raw) nz += b != 0;
                 core_log(c, "core: dump pass %zu colour %u: format %#x, %ux%u at %#llx, %u draws, %.1f%% of its bytes not zero", p, k,
                          a.img.format, a.w, a.h, (unsigned long long)a.img.addr, s.passes[p].draws, 100.0 * nz / (raw.size() ? raw.size() : 1));
+                char rpath[1024];   // (its texels as they are: width, height, bytes a texel, format, then the rows)
+                snprintf(rpath, sizeof rpath, "%s/f%04llu-b%llu-p%02zu-c%u.texels", c->cfg.dump_dir ? c->cfg.dump_dir : ".",
+                         (unsigned long long)c->total.frames + 1, (unsigned long long)batch, p, k);
+                if (FILE *rf = fopen(rpath, "wb")) {
+                    const uint32_t hdr[4] = {a.w, a.h, fi.bpb, a.img.format};
+                    fwrite(hdr, 4, 4, rf), fwrite(raw.data(), 1, raw.size(), rf);
+                    fclose(rf);
+                }
                 continue;
             }
             std::vector<uint8_t> px((size_t)a.w * a.h * 4);

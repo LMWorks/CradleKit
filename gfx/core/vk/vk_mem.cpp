@@ -551,8 +551,9 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
     static const int diag = getenv("CG_DIAG_POOLS") != nullptr;   // (diagnosis: every pool as it comes)
     if (diag) {
         const PoolBuf &q = v->pools[i];
-        vk_log(v, "core: pool %#llx + %.2f MiB %s%s: %s%s", (unsigned long long)addr, size / 1048576.0,
+        vk_log(v, "core: pool %#llx + %.2f MiB %s%s%s: %s%s", (unsigned long long)addr, size / 1048576.0,
                q.cpu_visible ? "CPU-visible" : "GPU-only", q.texture_only ? ", texture-only" : "",
+               q.no_cpu_write ? ", not written by the CPU" : "",
                q.kind == POOL_PLACED ? "placed" : q.kind == POOL_IMPORTED ? "imported" : q.buf ? "copy" : "copy (lazy, not made yet)",
                spared ? " (a spare)" : "");
     }
@@ -1095,18 +1096,89 @@ static void mark_pages(Vk *v, const PoolBuf &p, uint64_t got) {
     }
 }
 
+// A write-watch query resets whole pages. Keep the pages a later pool can also cover until its turn.
+static uint64_t share_written_pages(Vk *v, size_t pi, uint64_t got, std::set<uint64_t> &shared) {
+    const PoolBuf &p = v->pools[pi];
+    const uint64_t first_page = p.addr & ~4095ull, end = p.addr + p.size;
+    shared.erase(shared.begin(), shared.lower_bound(first_page));
+    const uint64_t next_page = pi + 1 < v->pools.size() ? v->pools[pi + 1].addr & ~4095ull : UINT64_MAX;
+    if (shared.empty() && next_page >= end) return got;
+    if (got == UINT64_MAX) {
+        for (uint64_t page = next_page; page < end; page += 4096) shared.insert(page);
+        return got;
+    }
+    const auto last = shared.lower_bound(end);
+    const size_t n = std::distance(shared.begin(), last);
+    if (n) {
+        if (v->pages.size() < got + n) v->pages.resize(got + n);
+        std::copy(shared.begin(), last, v->pages.begin() + got);
+        std::inplace_merge(v->pages.begin(), v->pages.begin() + got, v->pages.begin() + got + n);
+        got = std::unique(v->pages.begin(), v->pages.begin() + got + n) - v->pages.begin();
+    }
+    if (next_page < end) {
+        const auto stop = v->pages.begin() + got;
+        shared.insert(std::lower_bound(v->pages.begin(), stop, next_page), stop);
+    }
+    return got;
+}
+
 void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
     uint64_t done = 0;
     vkGetSemaphoreCounterValue(v->dev, v->timeline, &done);
     vk_mem_readback_drain(v, done);
     vk_mem_spares_age(v);
-    for (PoolBuf &p : v->pools) {
-        if (!p.cpu_visible) continue;
-        // a pool the guest does not write: its first upload only (an unbacked one: its images upload their own texels)
-        if (p.no_cpu_write && (!p.buf || !p.need_full)) continue;
-        uint64_t npages = (p.size + 4095) / 4096;
+    // a pool the guest does not write: its first upload only (an unbacked one: its images upload their own texels)
+    auto watch = [](const PoolBuf &p) { return p.cpu_visible && !(p.no_cpu_write && (!p.buf || !p.need_full)); };
+    // Neighbouring pools (gaps of at most SPAN_GAP) are asked for in one query where the host allows it: Unreal makes
+    // hundreds of small pools, and a write-watch query costs per call besides per page (Windows GetWriteWatch: 1,024
+    // calls over 2 GiB 4x one call's time; Orbitals' 3D area ~750 pools, half under 1 MiB). CG_VK_SPAN_GAP_MB sets it
+    // (0: a query a pool)
+    static const uint64_t SPAN_GAP = getenv("CG_VK_SPAN_GAP_MB") ? strtoull(getenv("CG_VK_SPAN_GAP_MB"), nullptr, 0) << 20 : 8ull << 20;
+    const int spans = SPAN_GAP && v->host.written && v->host.written_spans && v->host.written_spans(v->host.user);
+    size_t span_end = 0;   // pools [.., span_end) had their pages from the span query (span_pages, span_got)
+    uint64_t span_got = UINT64_MAX, span_at = 0;
+    std::set<uint64_t> shared_pages;
+    uint64_t queried_end = 0;
+    auto query = [&](uint64_t addr, uint64_t end, uint64_t *pages, uint64_t max, bool span) {
+        // Query each page once per upload. A write after that query stays visible to all its pools next time.
+        addr = std::max(addr, queried_end);
+        if (addr >= end) return uint64_t{0};
+        uint64_t got = v->host.written(v->host.user, addr, end - addr, pages, max);
+        if (!span || got != UINT64_MAX) queried_end = (end + 4095) & ~4095ull;
+        return got;
+    };
+    for (size_t pi = 0; pi < v->pools.size(); pi++) {
+        PoolBuf &p = v->pools[pi];
+        if (!watch(p)) continue;
+        uint64_t npages = ((p.addr & 4095) + p.size + 4095) / 4096;
         if (v->pages.size() < npages) v->pages.resize(npages);
-        uint64_t got = v->host.written ? v->host.written(v->host.user, p.addr, p.size, v->pages.data(), npages) : UINT64_MAX;
+        uint64_t got = UINT64_MAX;
+        if (spans && pi >= span_end) {   // a new span from this pool: its neighbours up to the first gap past SPAN_GAP
+            size_t m = pi + 1;
+            uint64_t hi = p.addr + p.size;
+            for (; m < v->pools.size(); m++) {
+                const PoolBuf &q = v->pools[m];
+                if (q.addr < hi || q.addr - hi > SPAN_GAP) break;
+                if (watch(q)) hi = q.addr + q.size;
+            }
+            while (m > pi + 1 && !watch(v->pools[m - 1])) m--;
+            span_got = UINT64_MAX;
+            if (m > pi + 1) {
+                const uint64_t n = (hi - (p.addr & ~4095ull) + 4095) / 4096;
+                if (v->span_pages.size() < n) v->span_pages.resize(n);
+                span_got = query(p.addr, hi, v->span_pages.data(), n, true);
+            }
+            span_end = span_got == UINT64_MAX ? pi : m, span_at = 0;
+        }
+        if (pi < span_end) {   // this pool's pages from the span's (ascending)
+            got = 0;
+            const uint64_t e = p.addr + p.size;
+            while (span_at < span_got && v->span_pages[span_at] < (p.addr & ~4095ull)) span_at++;
+            while (span_at < span_got && v->span_pages[span_at] < e) v->pages[got++] = v->span_pages[span_at++];
+        } else if (v->host.written) {
+            got = query(p.addr, p.addr + p.size, v->pages.data(), npages, false);
+        }
+        got = share_written_pages(v, pi, got, shared_pages);
         static const int all = getenv("CG_DIAG_UPLOAD_ALL") != nullptr;   // (diagnosis: every page every batch)
         if (all) got = UINT64_MAX;
         if (!p.buf) {

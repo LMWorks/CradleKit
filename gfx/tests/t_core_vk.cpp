@@ -1907,6 +1907,82 @@ void no_cpu_write_test() {
     cg_core_destroy(c);
 }
 
+// Resetting the page for the first pool must leave the second pool's mirror up to date.
+void shared_watch_page_test() {
+    constexpr uint64_t half = 2048;
+    for (int spans : {0, 1}) {
+        unsigned asks = 0;
+        CgCoreHost host = {&asks, [](void *user, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) {
+            ++*static_cast<unsigned *>(user);
+            return written(nullptr, addr, size, pages, max);
+        }, quiet, spans ? +[](void *) { return 1; } : nullptr};
+        memset(mem, 0, 4096);
+        CgCoreConfig cfg{};
+        cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
+        const char *why = "";
+        CgCore *c = cg_core_create(&cfg, &host, &why);
+        T_CHECK(c != nullptr);
+        if (!c) return;
+        T_CHECK(cg_core_pool_add_flags(c, A(0), half, CG_POOL_CPU_VISIBLE));
+        T_CHECK(cg_core_pool_add_flags(c, A(half), half, CG_POOL_CPU_VISIBLE));
+        for (int batch = 0; batch < 2; batch++) {
+            if (batch) memset(mem + half, 0x5a, 64);
+            dirty = 1;
+            r.start();
+            for (uint64_t off : {uint64_t{0}, half}) {
+                CgRecCopyBuf *k = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+                k->src = A(off), k->dst = A(off + 256), k->size = 64;
+            }
+            submit(c);
+        }
+        T_EQ_U64(asks, 2);   // one reset per batch, even when using per-pool queries
+        T_CHECK(mem[half + 256] == 0x5a);
+        T_CHECK(!memcmp(mem + half + 256, mem + half, 64));
+        cg_core_destroy(c);
+    }
+}
+
+// CgCoreHost.written_spans: two CPU-visible pools 64 KiB apart are asked for their written pages in one query, and
+// the bytes the CPU wrote into each go up (a copy inside each pool reads them)
+uint64_t span_asks;
+uint64_t written_counted(void *user, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) {
+    span_asks++;
+    uint64_t n = 0;
+    for (uint64_t a = addr & ~4095ull; a < addr + size && n < max; a += 4096) pages[n++] = a;
+    (void)user;
+    return n;
+}
+int spans_yes(void *user) { (void)user; return 1; }
+void span_query_test() {
+    memset(mem, 0, MEM_BYTES);
+    CgCoreConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.device = CG_DEVICE_VULKAN;
+    CgCoreHost hst = {nullptr, written_counted, quiet, spans_yes};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &hst, &why);
+    if (!c) return;
+    const uint64_t P1 = 0, P2 = (1 << 20) + (64 << 10), SZ = 512 << 10;
+    T_CHECK(cg_core_pool_add_flags(c, A(P1), SZ, CG_POOL_CPU_VISIBLE));
+    T_CHECK(cg_core_pool_add_flags(c, A(P2), SZ, CG_POOL_CPU_VISIBLE));
+    for (int b = 0; b < 2; b++) {   // (the first batch: each pool's first upload; the second: the CPU's writes)
+        for (int i = 0; i < 64; i++) mem[P1 + i] = (uint8_t)(0x10 * b + i), mem[P2 + i] = (uint8_t)(0x80 + 0x10 * b + i);
+        span_asks = 0;
+        r.start();
+        CgRecCopyBuf *k = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+        k->src = A(P1), k->dst = A(P1 + 0x10000), k->size = 64;
+        k = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+        k->src = A(P2), k->dst = A(P2 + 0x10000), k->size = 64;
+        submit(c);
+    }
+    const int same = !memcmp(mem + P1 + 0x10000, mem + P1, 64) && !memcmp(mem + P2 + 0x10000, mem + P2, 64);
+    printf("t_core_vk: span_query: %llu queries for two pools, copies %s\n", (unsigned long long)span_asks,
+           same ? "have the CPU's bytes" : "STALE");
+    T_CHECK(same);
+    T_EQ_U64(span_asks, 1);
+    cg_core_destroy(c);
+}
+
 // The pools' copies (vk_pool.cpp): texture id 21 points at another texture before each of seven batches sent without
 // waiting between them, each batch copying texel (0, 0) of id 21 into a target of its own. Each target holds the
 // colour of the texture id 21 named when its batch was sent: a live slot's change goes to another copy of the set, and
@@ -4109,6 +4185,8 @@ int main(void) {
     dispatch_barrier_test();
     pool_ring_test();
     no_cpu_write_test();
+    span_query_test();
+    shared_watch_page_test();
     bindless_cbuf_test();
     graphics_c0_test();
     integer_targets_test(0);

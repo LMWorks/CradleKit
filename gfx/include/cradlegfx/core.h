@@ -286,6 +286,9 @@ typedef struct CgCoreHost {
     // then takes every page as written).
     uint64_t (*written)(void *user, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max);
     void (*log)(void *user, const char *line);   // one line, no newline; NULL: stderr
+    // Nonzero now: written may be asked for a range spanning several pools and the bytes between them (its reset of
+    // pages no pool holds harms nothing), one query instead of one a pool. NULL: never
+    int (*written_spans)(void *user);
 } CgCoreHost;
 
 typedef struct CgCoreConfig {

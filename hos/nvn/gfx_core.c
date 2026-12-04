@@ -57,6 +57,10 @@ static uint64_t host_written(void *u, uint64_t addr, uint64_t size, uint64_t *pa
     (void)u;
     return mem_written_pages(addr, size, pages, max);
 }
+static int host_written_spans(void *u) {
+    (void)u;
+    return mem_written_spans_ok();
+}
 static void host_log(void *u, const char *line) {
     (void)u;
     rt_log("%s", line);
@@ -149,7 +153,7 @@ static CgCore *core_get(void) {
         cc.upscaler = dlss && (!strcmp(dlss, "off") || !strcmp(dlss, "0")) ? CG_UPSCALER_OFF
                       : dlss && (!strcmp(dlss, "on") || !strcmp(dlss, "1")) ? CG_UPSCALER_DLSS : CG_UPSCALER_AUTO;
         cc.upscaler_dir = cfg_get("CORE_DLSS_DIR");
-        CgCoreHost h = {NULL, host_written, host_log};
+        CgCoreHost h = {NULL, host_written, host_log, host_written_spans};
         const char *why = "";
         CgCore *made = cg_core_create(&cc, &h, &why);
         if (!made) rt_fatal("gfx: the graphics core could not start: %s", why);

@@ -54,7 +54,7 @@ extern thread_local bool g_nvn2_miss_log_this;
 } // namespace Shader::Optimization
 
 // The translator's version: part of every stamp. Raise it with any change to what a translation gives.
-#define CG_SHADER_TRANSLATOR "cradlekit-shader 25 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
+#define CG_SHADER_TRANSLATOR "cradlekit-shader 26 (NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
 
 using namespace cg_shader;
 

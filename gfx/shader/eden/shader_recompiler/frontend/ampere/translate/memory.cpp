@@ -19,6 +19,19 @@ bool EnvOn(const char* name) {
     return v && *v && std::strcmp(v, "0") != 0;
 }
 
+// Shared accesses with only an immediate offset have the same address in every lane.
+bool DisjointSharedAccesses(const Instruction& store, const Instruction& load) {
+    if (store.Ra() != RZ || load.Ra() != RZ || (store.Bit(91) && store.Bits(64, 6) != URZ) ||
+        (load.Bit(91) && load.Bits(32, 6) != URZ)) {
+        return false;
+    }
+    constexpr u32 bytes[]{1, 1, 2, 2, 4, 8, 16};
+    const u32 st_size = store.Bits(73, 3), ld_size = load.Bits(73, 3);
+    if (st_size >= 7 || ld_size >= 7) return false;
+    const s64 st = store.SBits(40, 24), ld = load.SBits(40, 24);
+    return st + bytes[st_size] <= ld || ld + bytes[ld_size] <= st;
+}
+
 struct Global {
     IR::U32 lo, hi;
     s64 offset;
@@ -416,7 +429,7 @@ void Visitor::Memory() {
                 if (wop == 0xb1d || (wop == 0x984 && w.Always())) {
                     break;
                 }
-                if (wop == 0x388) {
+                if (wop == 0x388 && !DisjointSharedAccesses(w, x)) {
                     ir.SubgroupBarrier();
                     break;
                 }

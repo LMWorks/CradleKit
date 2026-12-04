@@ -248,16 +248,18 @@ Release (`cg_core_pool_remove`) covers the latest submitted batch, including cor
 preparation. A device copy leaves the live caches immediately. Its buffer, views and images stay on the
 retirement list until the batch timeline passes the fence. A presented image also waits for the separate
 presentation fence. Descriptor replacements go through the normal set rotation or wait before the next
-batch uses them. Shared guest page-table entries are cleared after their readers finish, before another
-batch records or a replacement buffer is published at the same address. Completed readbacks land in order.
+batch uses them. A page-table unmap or virtual remap preserves the old root and any changed tables
+while submitted batches can still read them. Later batches see the new mappings, and the old table
+storage and retired pools are reusable after their completion marker. A failed snapshot allocation
+falls back to waiting for the last already-submitted reader. Completed readbacks land in order.
 Pending readbacks into the removed range are canceled when its guest storage is returned.
 
 Imported buffers and placed maps wait for the fence before returning the guest pages. Undoing a placed map
 restores the pool's last bytes to fresh guest pages. `CG_VK_DEFER_POOL_RETIRE` defaults to 1. Set it to 0 to
 wait at removal for device copies as well. The fence coverage applies in either case. With
 `CG_CORE_SUBMIT_PROFILE=1`, the submit profile includes cumulative blocking retirement waits and their time,
-cumulative deferred retirements, the current and peak retirement list length, and cumulative waits
-during upload for retired GPU page-table mappings.
+cumulative deferred retirements, the current and peak retirement list length, and cumulative
+GPU page-table snapshot fallback and upload retry waits.
 
 Measured (M4, KosmicKrisp, 2026-12-01, a 64 MiB GPU copy, best of 5): from imported pages 1.87 ms, from placed memory
 1.85 ms, from device-local memory into host-visible 1.83 ms: the same memory.

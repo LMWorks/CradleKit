@@ -1020,20 +1020,30 @@ VkCommandBuffer vk_once_begin(Vk *v, VkCommandPool *pool) {
     return cb;
 }
 
-void vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb) {
+VkResult vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb) {
     SubmitPhase phase(SM_SUBMIT);
-    vkEndCommandBuffer(cb);
-    VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    VkFence f;
-    vkCreateFence(v->dev, &fi, nullptr, &f);
-    VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cb, 0};
-    VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, 0, nullptr};
-    plat_mutex_lock(&v->qlock);
-    vkQueueSubmit2(v->q, 1, &si, f);
-    plat_mutex_unlock(&v->qlock);
-    vkWaitForFences(v->dev, 1, &f, VK_TRUE, UINT64_MAX);
-    vkDestroyFence(v->dev, f, nullptr);
+    VkResult r = vkEndCommandBuffer(cb);
+    VkFence f = VK_NULL_HANDLE;
+    if (r == VK_SUCCESS) {
+        VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        r = vkCreateFence(v->dev, &fi, nullptr, &f);
+    }
+    if (r == VK_SUCCESS) {
+        VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cb, 0};
+        VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, 0, nullptr};
+        plat_mutex_lock(&v->qlock);
+        r = vkQueueSubmit2(v->q, 1, &si, f);
+        plat_mutex_unlock(&v->qlock);
+        if (r == VK_SUCCESS) r = vkWaitForFences(v->dev, 1, &f, VK_TRUE, UINT64_MAX);
+    }
+    if (r != VK_SUCCESS) {
+        if (v->trace_loss && !__atomic_load_n(&v->fault_reported, __ATOMIC_RELAXED))
+            vk_log(v, "core: standalone Vulkan work failed (%d)", (int)r);
+        vk_device_lost(v, r);
+    }
+    if (f) vkDestroyFence(v->dev, f, nullptr);
     vkDestroyCommandPool(v->dev, pool, nullptr);
+    return r;
 }
 
 // vkDeviceWaitIdle is a wait on every queue: Vulkan wants each externally synchronized, and the pipeline build thread
@@ -1120,9 +1130,9 @@ void vk_device_lost(Vk *v, VkResult result) {
     }
 }
 
-void vk_wait(Vk *v, uint64_t value, bool retired_mapping) {
+VkResult vk_wait(Vk *v, uint64_t value, bool retired_mapping) {
     SubmitPhase phase(SM_SUBMIT);
-    if (!value) return;
+    if (!value) return VK_SUCCESS;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->timeline, &value};
     const bool profile = retired_mapping && submit_profile_enabled;
     const uint64_t t0 = wait_begin(v, v->timeline, value, profile);
@@ -1138,6 +1148,7 @@ void vk_wait(Vk *v, uint64_t value, bool retired_mapping) {
         static int told;
         if (told++ < 4) vk_log(v, "core: waiting for batch %llu failed (%d)", (unsigned long long)value, (int)r);
     }
+    return r;
 }
 
 void vk_wait_seq(Vk *v, uint64_t seq) {

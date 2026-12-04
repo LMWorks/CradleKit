@@ -493,7 +493,13 @@ struct Vk {
     Alloc gpages_a;
     uint64_t gpages_addr = 0, gpages_mapped = 0;
     std::vector<GPagesSlab> gpages_slabs;
-    std::unordered_map<uint32_t, uint64_t *> gpages_l2;   // l1_idx -> CPU pointer to its 8 KiB L2 table
+    struct GPagesRoot { VkBuffer buf; Alloc a; uint64_t dev, fence; };
+    struct GPagesL2 { uint64_t *cpu; uint64_t dev, generation; };
+    struct GPagesOldL2 { GPagesL2 page; uint64_t fence; };
+    std::vector<GPagesRoot> gpages_old_roots;
+    std::vector<GPagesOldL2> gpages_old_l2;
+    std::unordered_map<uint32_t, GPagesL2> gpages_l2;
+    uint64_t gpages_generation = 0, gpages_old_readers = 0, gpages_done = 0;
     const VirtMap *virt = nullptr;   // the core's virtual pools (vk_mem_virt_map): their pages in the table too
     // Block sub-allocator (vk_dev.cpp) and image memory budget / eviction stats (vk_img.cpp)
     struct MemSpan { uint64_t off, size; };
@@ -547,7 +553,7 @@ void vk_free(Vk *v, Alloc *a);
 VkBuffer vk_buffer(Vk *v, uint64_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags want, Alloc *a);
 // A command buffer of its own, submitted and waited for (uploads off the batch path: c1 constants, readbacks)
 VkCommandBuffer vk_once_begin(Vk *v, VkCommandPool *pool);
-void vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb);
+VkResult vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb);
 enum Checkpoint { CP_PART = 1, CP_MIRROR, CP_POOL, CP_PREPARE, CP_PASS, CP_COMPUTE, CP_TRANSFER, CP_END, CP_DRAW, CP_INDIRECT, CP_MESH, CP_COMPUTE_INDIRECT };
 inline void vk_checkpoint(Vk *v, Checkpoint kind, uint32_t detail = 0) {
     if (!v->checkpoint || !v->batch) return;
@@ -555,7 +561,7 @@ inline void vk_checkpoint(Vk *v, Checkpoint kind, uint32_t detail = 0) {
     v->checkpoint(v->cur_cb, reinterpret_cast<const void *>((uintptr_t)marker));
 }
 void vk_device_lost(Vk *v, VkResult result);
-void vk_wait(Vk *v, uint64_t value, bool retired_mapping = false);
+VkResult vk_wait(Vk *v, uint64_t value, bool retired_mapping = false);
 void vk_wait_seq(Vk *v, uint64_t seq);   // the parts up to seq (seq_tl) done, then their readbacks land
 void vk_wait_all(Vk *v);                 // every batch and part submitted done
 void vk_idle(Vk *v);   // vkDeviceWaitIdle under qlock (external sync of every queue), then the readbacks land

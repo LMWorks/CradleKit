@@ -93,6 +93,11 @@ static void be_destroy(void *self) {
         for (Vk::GPagesSlab &s : v->gpages_slabs) vkDestroyBuffer(v->dev, s.buf, nullptr), vk_free(v, &s.a);
         v->gpages_slabs.clear();
         v->gpages_l2.clear();
+        for (const auto &root : v->gpages_old_roots) {
+            vkDestroyBuffer(v->dev, root.buf, nullptr);
+            Alloc allocation = root.a;
+            vk_free(v, &allocation);
+        }
         if (v->gpages) vkDestroyBuffer(v->dev, v->gpages, nullptr), vk_free(v, &v->gpages_a);
         v->gpages = VK_NULL_HANDLE;
         vk_dev_destroy(v);

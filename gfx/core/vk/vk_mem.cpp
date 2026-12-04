@@ -35,12 +35,18 @@
 
 namespace cg {
 
-// Returns the CPU pointer to the 8 KiB L2 table for l1_idx (each L1 entry covers 4 MiB), allocating from 1 MiB
-// host-visible BDA slabs on demand when create is non-zero.
-static uint64_t *gpages_l2_get(Vk *v, uint32_t l1_idx, int create) {
-    auto it = v->gpages_l2.find(l1_idx);
-    if (it != v->gpages_l2.end()) return it->second;
-    if (!create) return nullptr;
+// Completed tables can be reused. When a root is forked, its untouched L2 tables are shared
+// until an edit replaces one of them or the old readers finish.
+static Vk::GPagesL2 gpages_l2_alloc(Vk *v) {
+    for (size_t i = 0; i < v->gpages_old_l2.size(); i++) {
+        auto &old = v->gpages_old_l2[i];
+        if (old.fence > v->gpages_done) continue;
+        Vk::GPagesL2 page = old.page;
+        old = v->gpages_old_l2.back();
+        v->gpages_old_l2.pop_back();
+        page.generation = v->gpages_generation;
+        return page;
+    }
     if (v->gpages_slabs.empty() || v->gpages_slabs.back().used >= Vk::GPAGES_SLAB_TABLES) {
         Vk::GPagesSlab s{};
         s.buf = vk_buffer(v, Vk::GPAGES_SLAB_BYTES,
@@ -48,48 +54,127 @@ static uint64_t *gpages_l2_get(Vk *v, uint32_t l1_idx, int create) {
                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &s.a);
         if (!s.buf) {
             vk_log(v, "core: no device memory for guest page table L2 slab");
-            return nullptr;
+            return {};
         }
-        memset(s.a.map, 0, Vk::GPAGES_SLAB_BYTES);
         VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, s.buf};
         s.dev = vkGetBufferDeviceAddress(v->dev, &ai);
         v->gpages_slabs.push_back(s);
     }
     Vk::GPagesSlab &s = v->gpages_slabs.back();
     const uint64_t off = (uint64_t)s.used++ * Vk::GPAGES_L2_BYTES;
-    uint64_t *l2_cpu = (uint64_t *)((uint8_t *)s.a.map + off);
-    const uint64_t l2_dev = s.dev + off;
-    v->gpages_l2.emplace(l1_idx, l2_cpu);
-    // Publish L1 pointer after the L2 slab is zeroed so in-flight GPU work never reads uninitialized entries
-    __atomic_store_n((uint64_t *)v->gpages_a.map + l1_idx, l2_dev, __ATOMIC_RELEASE);
-    return l2_cpu;
+    return {(uint64_t *)((uint8_t *)s.a.map + off), s.dev + off, v->gpages_generation};
+}
+
+static bool gpages_wait_readers(Vk *v, uint64_t fence) {
+    const uint64_t start = submit_profile_enabled ? plat_now_ns() : 0;
+    const VkResult result = vk_wait(v, fence);
+    if (start) {
+        v->pool_retire_stats.mapping_waits++;
+        v->pool_retire_stats.mapping_wait_ns += plat_now_ns() - start;
+    }
+    if (result != VK_SUCCESS) return false;
+    v->gpages_done = std::max(v->gpages_done, fence);
+    return true;
+}
+
+// A destructive host edit occurs between batches. The old root stays valid through the
+// latest submitted batch; the next submission pushes the new root.
+static bool gpages_begin_edit(Vk *v) {
+    const uint64_t fence = v->submitted;
+    if (fence <= std::max(v->gpages_old_readers, v->gpages_done)) return true;
+    uint64_t done = 0;
+    const VkResult status = vk_timeline_poll(v->dev, v->timeline, &done);
+    if (status != VK_SUCCESS) {
+        vk_device_lost(v, status);
+        return false;
+    }
+    v->gpages_done = std::max(v->gpages_done, done);
+    if (fence <= v->gpages_done) return true;
+
+    Vk::GPagesRoot root{};
+    for (size_t i = 0; i < v->gpages_old_roots.size(); i++) {
+        auto &old = v->gpages_old_roots[i];
+        if (old.fence > v->gpages_done) continue;
+        root = old;
+        old = v->gpages_old_roots.back();
+        v->gpages_old_roots.pop_back();
+        break;
+    }
+    if (!root.buf) {
+        root.buf = vk_buffer(v, Vk::GPAGES_L1_BYTES,
+                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &root.a);
+        if (!root.buf) return gpages_wait_readers(v, fence);
+        VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, root.buf};
+        root.dev = vkGetBufferDeviceAddress(v->dev, &ai);
+    }
+    memcpy(root.a.map, v->gpages_a.map, Vk::GPAGES_L1_BYTES);
+    v->gpages_old_roots.push_back({v->gpages, v->gpages_a, v->gpages_addr, fence});
+    v->gpages = root.buf;
+    v->gpages_a = root.a;
+    v->gpages_addr = root.dev;
+    v->gpages_old_readers = fence;
+    v->gpages_generation++;
+    if (v->trace_loss)
+        vk_log(v, "core: GPU page table root %#llx replaced with %#llx, old readers through batch %llu",
+               (unsigned long long)v->gpages_old_roots.back().dev, (unsigned long long)v->gpages_addr,
+               (unsigned long long)fence);
+    return true;
+}
+
+static uint64_t *gpages_l2_get(Vk *v, uint32_t l1_idx, bool create, bool edit = false) {
+    auto it = v->gpages_l2.find(l1_idx);
+    if (it != v->gpages_l2.end()) {
+        auto &old = it->second;
+        if (!edit || old.generation == v->gpages_generation || v->gpages_old_readers <= v->gpages_done) return old.cpu;
+        Vk::GPagesL2 page = gpages_l2_alloc(v);
+        if (!page.cpu) return gpages_wait_readers(v, v->gpages_old_readers) ? old.cpu : nullptr;
+        memcpy(page.cpu, old.cpu, Vk::GPAGES_L2_BYTES);
+        v->gpages_old_l2.push_back({old, v->gpages_old_readers});
+        old = page;
+        __atomic_store_n((uint64_t *)v->gpages_a.map + l1_idx, page.dev, __ATOMIC_RELEASE);
+        return page.cpu;
+    }
+    if (!create) return nullptr;
+    Vk::GPagesL2 page = gpages_l2_alloc(v);
+    if (!page.cpu) return nullptr;
+    memset(page.cpu, 0, Vk::GPAGES_L2_BYTES);
+    v->gpages_l2.emplace(l1_idx, page);
+    __atomic_store_n((uint64_t *)v->gpages_a.map + l1_idx, page.dev, __ATOMIC_RELEASE);
+    return page.cpu;
 }
 
 // The two-level guest page table's entries of [addr, addr + size) within [0, 1 TiB): the pool's device address per
 // whole 4 KiB page (buf from base), or 0 when unmapping
-static void pages_map(Vk *v, uint64_t addr, uint64_t size, VkBuffer buf) {
-    if (!v->gpages || addr >= Vk::GPAGES_LIMIT || !size) return;
+static bool pages_map(Vk *v, uint64_t addr, uint64_t size, VkBuffer buf, VkBuffer unmap = VK_NULL_HANDLE,
+                      bool edit = false) {
+    if (!v->gpages || addr >= Vk::GPAGES_LIMIT || !size) return true;
     uint64_t hi = size > Vk::GPAGES_LIMIT - addr ? Vk::GPAGES_LIMIT : addr + size;
     const uint64_t lo = (addr + 4095) & ~4095ull;   // (whole 4 KiB pages of the pool only)
     hi &= ~4095ull;
-    if (lo >= hi) return;
+    if (lo >= hi) return true;
     uint64_t dev = 0;
-    if (buf) {
-        VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf};
+    if (buf || unmap) {
+        VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf ? buf : unmap};
         dev = vkGetBufferDeviceAddress(v->dev, &ai);
     }
     if (v->trace_loss)
         vk_log(v, "core: GPU mapping guest %#llx size %#llx GPU %#llx after batch %llu",
-               (unsigned long long)addr, (unsigned long long)size, (unsigned long long)dev,
+               (unsigned long long)addr, (unsigned long long)size, buf ? (unsigned long long)dev : 0ull,
                (unsigned long long)v->submitted);
     for (uint64_t a = lo; a < hi; ) {
         const uint32_t l1_idx = (uint32_t)(a >> 22);
         const uint64_t chunk_end = (uint64_t)(l1_idx + 1) << 22;
         const uint64_t end = hi < chunk_end ? hi : chunk_end;
         uint64_t *l2 = gpages_l2_get(v, l1_idx, buf != VK_NULL_HANDLE);
+        if (l2 && edit) {
+            l2 = gpages_l2_get(v, l1_idx, false, true);
+            if (!l2) return false;
+        }
         if (l2) {
             for (; a < end; a += 4096) {
                 const uint32_t l2_idx = (uint32_t)((a >> 12) & 0x3ffu);
+                if (unmap && l2[l2_idx] != dev + (a - addr)) continue;
                 const uint64_t val = buf ? dev + (a - addr) : 0;
                 if (val && !l2[l2_idx]) v->gpages_mapped++;
                 else if (!val && l2[l2_idx]) v->gpages_mapped--;
@@ -99,6 +184,7 @@ static void pages_map(Vk *v, uint64_t addr, uint64_t size, VkBuffer buf) {
             a = end;
         }
     }
+    return true;
 }
 
 // Whether any whole 4 KiB page of [addr, addr + size) has a guest page table entry (what work in flight may read)
@@ -276,18 +362,15 @@ static int back_imported(Vk *v, PoolBuf &p) {
 
 // Publishes a pool's buffer in the guest page table. Waits for submitted GPU work first: on Metal 4 (KosmicKrisp),
 // in-flight command buffers carry an earlier MTLResidencySet snapshot that excludes new buffers.
-static void virt_refresh(Vk *v, uint64_t plo, uint64_t phi);
+static void virt_refresh(Vk *v, uint64_t plo, uint64_t phi, bool edit);
 // A pool's pages into the guest page table. Entries that were empty need no wait: no work in flight can reach them (a
 // pool comes over pages no pool held, or that its removal emptied after the GPU was done with them). Changing a set
 // entry waits for the work submitted so far.
-static void pool_publish(Vk *v, PoolBuf &p, int idle) {
-    if (v->gpages && pages_any(v, p.addr, p.size)) {
-        if (!idle) vk_wait_all(v);
-        vk_mem_reclaim_pools(v, v->submitted);
-    }
+static void pool_publish(Vk *v, PoolBuf &p, int idle, bool edit = false) {
+    if (v->gpages && pages_any(v, p.addr, p.size) && !idle) vk_wait_all(v);
     pages_map(v, p.addr, p.size, p.buf);
     v->pools_backed++;
-    if (v->virt) virt_refresh(v, p.addr, p.addr + p.size);   // (virtual pages mapped to it)
+    if (v->virt) virt_refresh(v, p.addr, p.addr + p.size, edit);   // (virtual pages mapped to it)
 }
 
 // A copy or an image not made for want of memory: counted, and logged for the first ones
@@ -385,7 +468,7 @@ static int spare_take(Vk *v, uint64_t addr, uint64_t size, const PoolBuf &want, 
 // published (its buffer set, its pages in the guest page table): no command ever sees it without its bytes. A copy
 // that cannot be made (its buffer, or the buffer its bytes go up through) is remembered: not tried again (no wait, no
 // eviction) until memory is freed (Vk::mem_free_gen)
-static int materialize_pool(Vk *v, PoolBuf &p) {
+static int materialize_pool(Vk *v, PoolBuf &p, bool edit = false) {
     if (p.buf) return 1;
     if (p.fail_gen && p.fail_gen == v->mem_free_gen + 1) {
         v->alloc_retries_skipped++;
@@ -435,14 +518,18 @@ static int materialize_pool(Vk *v, PoolBuf &p) {
             VkBufferCopy c = {0, off, part};
             vkCmdCopyBuffer(cb, tb, pb, 1, &c);
             vk_barrier_all(cb);
-            vk_once_end(v, pool, cb);
+            if (vk_once_end(v, pool, cb) != VK_SUCCESS) {
+                vkDestroyBuffer(v->dev, tb, nullptr), vk_free(v, &ta);
+                vkDestroyBuffer(v->dev, pb, nullptr), vk_free(v, &pa);
+                return 0;
+            }
         }
         vkDestroyBuffer(v->dev, tb, nullptr), vk_free(v, &ta);
         p.need_full = 0;
         uploaded = 1;
     }
     p.buf = pb, p.a = pa, p.fail_gen = 0;
-    pool_publish(v, p, uploaded);   // (vk_once_end already drained the queue when uploaded != 0)
+    pool_publish(v, p, uploaded, edit);   // (vk_once_end already drained the queue when uploaded != 0)
     return 1;
 }
 
@@ -613,11 +700,13 @@ void vk_mem_host_barrier(Vk *v, VkCommandBuffer cb) {
 }
 
 void vk_mem_reclaim_pools(Vk *v, uint64_t done) {
+    v->gpages_done = std::max(v->gpages_done, done);
     auto &retired = v->retired_pools;
     auto released = std::remove_if(retired.begin(), retired.end(), [&](Vk::RetiredPool &r) {
         if (r.fence > done) return false;
         if (r.mapped) {
-            pages_map(v, r.pool.addr, r.pool.size, VK_NULL_HANDLE);
+            if (!gpages_begin_edit(v) || !pages_map(v, r.pool.addr, r.pool.size, VK_NULL_HANDLE, r.pool.buf, true))
+                return false;
             r.mapped = false;
         }
         for (const Img *im : r.images)
@@ -650,14 +739,20 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
     if (diag) vk_log(v, "core: pool %#llx removed", (unsigned long long)addr);
 
     // Core maintenance can use the pool after the guest's last use. Cover every submitted batch.
-    fence = fence == UINT64_MAX ? v->submitted : std::max(fence, v->submitted);
+    if (fence != UINT64_MAX && fence > v->submitted)
+        vk_log(v, "core: pool %#llx removal names unsubmitted batch %llu (latest %llu)",
+               (unsigned long long)addr, (unsigned long long)fence, (unsigned long long)v->submitted);
+    fence = v->submitted;
     uint64_t done = 0;
     const VkResult status = vk_timeline_poll(v->dev, v->timeline, &done);
     if (status != VK_SUCCESS) vk_device_lost(v, status);
+    else v->gpages_done = std::max(v->gpages_done, done);
     if (p.kind == POOL_COPY && v->defer_pool_retire) {
         readbacks_retire(v, addr, p.size, done);
         const bool mapped = p.buf && pages_any(v, addr, p.size);
-        Vk::RetiredPool r{p, fence, mapped, {}, {}};
+        const bool pending_clear = mapped &&
+            (!gpages_begin_edit(v) || !pages_map(v, addr, p.size, VK_NULL_HANDLE, p.buf, true));
+        Vk::RetiredPool r{p, fence, pending_clear, {}, {}};
         vk_pool_purge_range(v, addr, p.size, &r.views);
         vk_img_purge_range(v, addr, p.size, &r.images);
         if (p.buf || !r.views.empty() || !r.images.empty()) {
@@ -680,7 +775,7 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
         vk_pool_purge_range(v, addr, p.size, nullptr);
         vk_img_purge_range(v, addr, p.size, nullptr);
         if (p.buf) {
-            pages_map(v, addr, p.size, VK_NULL_HANDLE);
+            pages_map(v, addr, p.size, VK_NULL_HANDLE, p.buf);
             if (!spare_keep(v, p)) pool_release(v, p);
         }
         v->mem_free_gen++;
@@ -1290,7 +1385,7 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
     MirrorCopies copies;
     uint64_t done = 0;
     vk_timeline_poll(v->dev, v->timeline, &done);
-    // Clear retired mappings before another batch can read the shared page table.
+    // Normally removal already published the new table. Retry an edit that failed at removal.
     uint64_t mapped_fence = done;
     for (const Vk::RetiredPool &r : v->retired_pools)
         if (r.mapped) mapped_fence = std::max(mapped_fence, r.fence);
@@ -1431,19 +1526,19 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
 
 // One run of virtual pages [a, a + n) mapped to [pa, pa + n): their entries the device address of those bytes of the
 // pool holding them (a pool without its copy yet gets it first, unless make is 0), or 0
-static void virt_run(Vk *v, uint64_t a, uint64_t pa, uint64_t n, int make) {
+static void virt_run(Vk *v, uint64_t a, uint64_t pa, uint64_t n, int make, bool edit = false) {
     while (n) {
         PoolBuf *p = pa ? pool_locate(v, pa, 1) : nullptr;
         uint64_t len = n;
         if (p && pa - p->addr + len > p->size) len = p->size - (pa - p->addr);   // (the rest: the next pool's)
-        if (p && !p->buf && make) materialize_pool(v, *p);
+        if (p && !p->buf && make) materialize_pool(v, *p, edit);
         if (p && p->buf) {
             VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, p->buf};
             const uint64_t dev = vkGetBufferDeviceAddress(v->dev, &ai) + (pa - p->addr);
             for (uint64_t k = 0; k < len; k += 4096) {
                 const uint64_t va = a + k;
                 if (va >= Vk::GPAGES_LIMIT) break;
-                uint64_t *l2 = gpages_l2_get(v, (uint32_t)(va >> 22), 1);
+                uint64_t *l2 = gpages_l2_get(v, (uint32_t)(va >> 22), true, edit);
                 if (!l2) break;
                 uint64_t &e = l2[(va >> 12) & 0x3ffu];
                 if (!e) v->gpages_mapped++;
@@ -1453,7 +1548,7 @@ static void virt_run(Vk *v, uint64_t a, uint64_t pa, uint64_t n, int make) {
             for (uint64_t k = 0; k < len; k += 4096) {
                 const uint64_t va = a + k;
                 if (va >= Vk::GPAGES_LIMIT) break;
-                uint64_t *l2 = gpages_l2_get(v, (uint32_t)(va >> 22), 0);
+                uint64_t *l2 = gpages_l2_get(v, (uint32_t)(va >> 22), false, edit);
                 if (!l2) { k = ((va >> 22) + 1) * (4ull << 20) - a - 4096; continue; }   // (no table: nothing there)
                 uint64_t &e = l2[(va >> 12) & 0x3ffu];
                 if (e) v->gpages_mapped--;
@@ -1466,14 +1561,14 @@ static void virt_run(Vk *v, uint64_t a, uint64_t pa, uint64_t n, int make) {
 
 void vk_mem_virt_map(Vk *v, const VirtMap *m, uint64_t vaddr, uint64_t size) {
     v->virt = m;
-    if (!v->gpages) return;
+    if (!v->gpages || !gpages_begin_edit(v)) return;
     const VirtMap::Pool *vp = m->pool_of(vaddr);
     const int make = vp && !(vp->flags & CG_POOL_TEXTURE_ONLY);   // (buffers there: the shaders' pointers reach them)
     for (uint64_t off = 0; off < size;) {
         uint64_t pa, len;
         const int k = m->segment(vaddr + off, size - off, &pa, &len);
         if (!len) break;
-        virt_run(v, vaddr + off, k == VirtMap::SEG_MAPPED ? pa : 0, len, make);
+        virt_run(v, vaddr + off, k == VirtMap::SEG_MAPPED ? pa : 0, len, make, true);
         off += len;
     }
 }
@@ -1486,13 +1581,13 @@ uint64_t vk_mem_virt_resolve(Vk *v, uint64_t addr, uint32_t *size) {
 }
 
 // A pool got its copy: the virtual pages mapped to [plo, phi) reach it now
-static void virt_refresh(Vk *v, uint64_t plo, uint64_t phi) {
+static void virt_refresh(Vk *v, uint64_t plo, uint64_t phi, bool edit) {
     if (!v->gpages) return;
     for (const auto &r : v->virt->runs) {
         const uint64_t len = r.second.vhi - r.first, p0 = r.second.plo, p1 = p0 + len;
         if (p1 <= plo || p0 >= phi) continue;
         const uint64_t a = p0 > plo ? p0 : plo, b = p1 < phi ? p1 : phi;
-        virt_run(v, r.first + (a - p0), a, b - a, 0);
+        virt_run(v, r.first + (a - p0), a, b - a, 0, edit);
     }
 }
 

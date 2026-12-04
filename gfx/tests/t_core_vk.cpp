@@ -4093,6 +4093,79 @@ VKAPI_ATTR VkResult VKAPI_CALL before_batch_two(VkDevice dev, VkSemaphore sem, u
     return VK_SUCCESS;
 }
 
+void page_table_retirement_test() {
+    constexpr uint64_t page = 4096, address = 0x10000000, alias = 0x10400000;
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.mem_mode = CG_MEM_MIRROR;
+    cfg.guest_pages = 1;
+    CgCoreHost host = {nullptr, nullptr, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be != nullptr);
+    if (!be) return;
+    auto *v = (cg::Vk *)be->self;
+    if (!v->gpages) { be->destroy(v); return; }
+    be->pool_add(v, address, 2 * page, 0, nullptr);
+    be->pool_add(v, address + page, page, 0, nullptr);
+    cg::VirtMap virtual_pages{};
+    virtual_pages.pool_add(alias, page, CG_POOL_VIRTUAL);
+    virtual_pages.map({alias, address, page});
+    cg::vk_mem_virt_map(v, &virtual_pages, alias, page);
+
+    auto *old_root = (uint64_t *)v->gpages_a.map;
+    const auto old_phy = v->gpages_l2.at(address >> 22);
+    const auto old_virt = v->gpages_l2.at(alias >> 22);
+    const uint64_t retired = old_phy.cpu[0], neighbor = old_phy.cpu[1];
+    T_CHECK(retired && neighbor);
+    T_EQ_U64(old_virt.cpu[0], retired);
+    cg::vk_cmd_begin(v);
+    T_EQ_U64(cg::vk_cmd_submit(v, 2), VK_SUCCESS);
+    v->submitted = 2;
+    T_EQ_U64(cg::vkQueueWaitIdle(v->q), VK_SUCCESS);
+
+    // Make the recorder see the old batch as pending even though it is idle in the test.
+    observed_timeline = v->timeline;
+    observed_wait = 0;
+    staging_wait = cg::vkWaitSemaphores;
+    saved_poll = cg::vkGetSemaphoreCounterValue;
+    cg::vkWaitSemaphores = observe_wait;
+    cg::vkGetSemaphoreCounterValue = before_batch_two;
+    virtual_pages.map({alias, address + page, page});
+    cg::vk_mem_virt_map(v, &virtual_pages, alias, page);
+    be->pool_remove(v, address, 1);
+
+    auto *new_root = (uint64_t *)v->gpages_a.map;
+    T_CHECK(new_root != old_root);
+    T_EQ_U64(v->gpages_old_roots.size(), 1);
+    T_EQ_U64(v->gpages_old_l2.size(), 2);
+    T_EQ_U64(old_root[address >> 22], old_phy.dev);
+    T_EQ_U64(old_root[alias >> 22], old_virt.dev);
+    T_EQ_U64(old_phy.cpu[0], retired);
+    T_EQ_U64(old_phy.cpu[1], neighbor);
+    T_EQ_U64(old_virt.cpu[0], retired);
+    const auto &new_phy = v->gpages_l2.at(address >> 22);
+    T_EQ_U64(new_phy.cpu[0], 0);
+    T_EQ_U64(new_phy.cpu[1], neighbor);
+    T_EQ_U64(v->gpages_l2.at(alias >> 22).cpu[0], neighbor);
+    T_EQ_U64(v->retired_pools.size(), 1);
+    be->pool_add(v, address, page, 0, nullptr);
+    const uint64_t replacement = new_phy.cpu[0];
+    T_CHECK(replacement && replacement != retired);
+    T_EQ_U64(old_phy.cpu[0], retired);
+
+    cg::vk_cmd_begin(v);
+    cg::vk_mem_upload(v, v->cur_cb);
+    T_EQ_U64(observed_wait, 0);
+    T_EQ_U64(v->retired_pools.size(), 1);
+    T_EQ_U64(cg::vk_cmd_submit(v, 0), VK_SUCCESS);
+    cg::vkGetSemaphoreCounterValue = saved_poll;
+    cg::vkWaitSemaphores = staging_wait;
+    cg::vk_mem_reclaim_pools(v, 2);
+    T_CHECK(v->retired_pools.empty());
+    be->destroy(v);
+}
+
 void staging_mirror_test(bool fast, bool batch) {
     constexpr int page = 4096, bytes = 8 * page;
     CgCoreConfig cfg{};
@@ -4626,6 +4699,7 @@ int main(void) {
     gather_offsets_test();
     virtual_pool_test(CG_MEM_MIRROR);
     virtual_pool_test(CG_MEM_IMPORT);
+    page_table_retirement_test();
     {   // a fresh cache folder per run
         char dir[256];
         snprintf(dir, sizeof dir, "%s/t_core_vk_cache_%d_%llx", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid(),

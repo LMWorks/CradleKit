@@ -728,10 +728,12 @@ static void submit_profile_frame(CgCore *c) {
     if (c->be && c->be->pool_retire_stats) {
         const PoolRetireStats r = c->be->pool_retire_stats(c->be->self);
         core_log(c, "core: submit profile pool retirement through frame %llu: blocking waits %llu (%.3f ms), "
-                    "deferred %llu, pending %zu, peak %zu, upload waits %llu (%.3f ms)",
+                    "deferred %llu, pending %zu, peak %zu, upload waits %llu (%.3f ms), "
+                    "snapshot fallback waits %llu (%.3f ms)",
                  (unsigned long long)(c->total.frames + 1), (unsigned long long)r.waits, r.wait_ns / 1e6,
                  (unsigned long long)r.deferred, r.pending, r.peak,
-                 (unsigned long long)r.upload_waits, r.upload_wait_ns / 1e6);
+                 (unsigned long long)r.upload_waits, r.upload_wait_ns / 1e6,
+                 (unsigned long long)r.mapping_waits, r.mapping_wait_ns / 1e6);
     }
     for (auto &frame : w.frames) frame = {};
     w.count = 0;

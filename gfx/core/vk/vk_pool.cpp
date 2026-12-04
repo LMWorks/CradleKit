@@ -227,11 +227,13 @@ int vk_pool_init(Vk *v, const char **why) {
         *why = "no descriptor set layout for the pools";
         return 0;
     }
-    // the ring's copies: as many as the pool holds, down to one (which waits for the GPU on a live change, as before)
-    uint32_t copies = 4;
+    // the ring's copies: as many as the pool holds, down to one (which waits for the GPU on a live change, as before).
+    // 8 (16 batches in flight: Orbitals' 3D area takes ~3 a frame, and 4 came round onto a batch still running on
+    // Windows); 4 on KosmicKrisp (~40 MiB a copy, and its GPU-bound frames never wait for one)
+    uint32_t copies = v->pool_sync_all ? 4 : 8;
     if (const char *e = getenv("CG_VK_POOL_SETS")) copies = (uint32_t)atoi(e);
     if (copies < 1) copies = 1;
-    if (copies > 8) copies = 8;
+    if (copies > 16) copies = 16;
     for (; copies >= 1; copies--) {
         VkDescriptorPoolSize psk[5];
         for (int i = 0; i < 5; i++) psk[i] = {ps[i].type, ps[i].descriptorCount * copies};

@@ -2481,7 +2481,7 @@ void vk_execute(Vk *v, Batch &b) {
     // Keep at most one heavy batch in flight on the GPU: queuing multiple 100-600 ms command buffers trips Apple
     // Silicon's Metal command queue watchdog (VK_ERROR_DEVICE_LOST) and multiplies in-flight command memory. (A batch
     // split into parts sent its earlier parts already; this holds back its last one.)
-    if (v->submitted && (b.s->passes.size() >= 68 || v->last_batch_ns >= 80000000ull)) {
+    if (v->submitted && ((v->heavy_passes && b.s->passes.size() >= 68) || v->last_batch_ns >= 80000000ull)) {
         v->wait_why = Vk::WAIT_THROTTLE;
         vk_wait(v, v->submitted);
         v->wait_why = Vk::WAIT_OTHER;

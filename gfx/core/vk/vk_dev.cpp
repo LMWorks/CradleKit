@@ -607,6 +607,11 @@ int vk_dev_init(Vk *v, const char **why) {
     // ... and on the pipeline path only on the float targets a pipeline blends (vk_fs_typed's variants), as the
     // console: a NaN written without blending stays a NaN there; the G-buffer's 8 unblended targets cost no guard
     v->nan_guard_blend = metal && v->pipe_mode;
+    // the throttle's pass count (vk_execute): Metal's watchdog only; elsewhere a batch of 68+ passes is an ordinary
+    // Unreal frame's first batch, which it held back on the one before every frame (Windows, RTX 4060: 20-28 ms a
+    // present in Orbitals' 3D area). CG_VK_HEAVY_PASSES=0/1 sets it
+    v->heavy_passes = metal;
+    if (const char *hp = getenv("CG_VK_HEAVY_PASSES")) v->heavy_passes = atoi(hp) != 0;
     // textures, samplers, storage images and texel buffers through the descriptor pools (vk_pool.cpp)
     sh.texture_pools = 1;
     {   // Storage table candidates per stage: up to the translator's 64 within the device's per-stage SSBO limit.

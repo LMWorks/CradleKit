@@ -446,10 +446,11 @@ what a prebuild can hand over. A program whose build took a process down is neve
   driver switches, `MESA_SHADER_CACHE_DIR=<out-dir>/mesa-cache`, the 4 GB limit) and `MESA_DISK_CACHE_DATABASE=1`,
   the console's format. It runs the prebuild in a child process and starts it again when it dies, the fault tables
   naming what it was building. `x_core_prebuild list` says what a manifest holds.
-- At the start (optional, off by default): `CgCoreConfig.prebuild` (hos `CORE_PREBUILD=1`) runs the cache dir's
-  manifest on a thread of its own as the game starts; the game's programs are the same programs (the hash), so their
-  draws find the pipelines made. `CORE_PREBUILD=opening` selects entries first needed strictly before
-  `CORE_PREBUILD_UNTIL_S` (whole seconds, default 120). Programs and draw states share one first-use order, with
+- At startup, the core prebuilds the existing cache manifest on a low-priority background thread. Set
+  `CgCoreConfig.prebuild` to `CG_PREBUILD_OFF` (HOS `CORE_PREBUILD=0`) to disable it.
+  `CORE_PREBUILD=opening` selects entries first needed strictly before
+  `CORE_PREBUILD_UNTIL_S` (required, positive whole seconds). An unset or invalid cutoff disables opening
+  prebuild. Programs and draw states share one first-use order, with
   programs first on ties. Untimed entries stay eligible for full prebuild only. Run the opening once with manifest
   recording enabled to give an existing cache times. The cutoff selects entries from earlier runs and does not
   impose a deadline on this run. The startup worker runs below normal priority on Windows and macOS. The

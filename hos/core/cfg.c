@@ -63,6 +63,8 @@ static const CfgMeta metas[] = {
                                                       // sensitivity and the window captures the cursor; 0 off
     {"TRACE", "", NULL, RESTART},                     // svc,host,ipc,fs,gfx,perf,sched,audio,present,codec,all
     // nvn/
+    {"CORE_PREBUILD", "1", "0|1|opening", RESTART},   // background manifest replay
+    {"CORE_PREBUILD_UNTIL_S", "", NULL, RESTART},   // exclusive cutoff for opening prebuild
     {"CALL_REF", "1", "0|1", RESTART},                // CallCommands of a recording without deferred records records a call
     {"LOD_GUARD", "1", "0|1", RESTART},               // a texture LOD change waits for the GPU that still reads it
     {"NVN2_MODE_TRACE", "0", "0|1", RESTART},         // NVN 2 command buffer mode changes, logged

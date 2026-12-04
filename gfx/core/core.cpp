@@ -331,6 +331,10 @@ static const char *mem_name(CgCore *c) {
 CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why) {
     static const char *none = "";
     if (why) *why = none;
+    if (cfg->prebuild == CG_PREBUILD_OPENING && !cfg->prebuild_until_ms) {
+        if (why) *why = "opening prebuild requires a positive cutoff";
+        return nullptr;
+    }
     CgCore *c = new CgCore;
     if (submit_profile_enabled) c->submit_window.reset(new SubmitWindow);
     c->cfg = *cfg;
@@ -373,8 +377,8 @@ CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const ch
              cfg->no_narrow_barriers ? "off" : "on",
              cfg->sync_pipelines ? ", programs built when first drawn (sync)" : "");
     c->frame_t0 = plat_now_ns();
-    if (cfg->prebuild && !c->cache_dir.empty())
-        start_prebuild(c, (c->cache_dir + "/manifest.txt").c_str(), 0, nullptr, cfg->prebuild == 2);
+    if (cfg->prebuild != CG_PREBUILD_OFF && !c->cache_dir.empty())
+        start_prebuild(c, (c->cache_dir + "/manifest.txt").c_str(), 0, nullptr, cfg->prebuild == CG_PREBUILD_OPENING);
     return c;
 }
 

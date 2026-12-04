@@ -291,6 +291,13 @@ typedef struct CgCoreHost {
     int (*written_spans)(void *user);
 } CgCoreHost;
 
+typedef enum CgPrebuildMode {
+    CG_PREBUILD_DEFAULT = 0,   // full manifest in the background
+    CG_PREBUILD_FULL,
+    CG_PREBUILD_OPENING,
+    CG_PREBUILD_OFF,
+} CgPrebuildMode;
+
 typedef struct CgCoreConfig {
     CgDevice device;
     CgMemMode mem_mode;
@@ -326,9 +333,10 @@ typedef struct CgCoreConfig {
     // standin_only: the real pipelines are never asked for and every such draw takes its stand-in (tests, diagnosis)
     int no_standins, standin_only;
     // The manifest and the offline prebuild (gfx/core/README.md, "Offline prebuild"): every program and draw state is
-    // recorded in <cache_dir>/manifest.txt (no_manifest: not). prebuild: at the start the manifest's programs and
-    // pipelines are built in the background (1: all, 2: the opening before prebuild_until_ms); 0, the default: off
-    int no_manifest, prebuild;
+    // recorded in <cache_dir>/manifest.txt (no_manifest: not). An existing manifest is prebuilt in the background
+    // at startup unless prebuild is CG_PREBUILD_OFF. OPENING limits replay to first uses before prebuild_until_ms.
+    int no_manifest;
+    int prebuild;   // CgPrebuildMode
     // Shader objects' binaries kept in <cache_dir>/shaders-<driver>/ and made again from them (gfx/core/README.md,
     // "Offline prebuild"); no_object_cache: not (the A/B)
     int no_object_cache;
@@ -355,13 +363,13 @@ typedef struct CgCoreConfig {
     // of the DLLs (NULL: upscalers/streamline next to the executable when it has them, else the executable's folder)
     int upscaler;
     const char *upscaler_dir;
-    uint64_t prebuild_until_ms;   // prebuild == 2: include first uses strictly before this time
+    uint64_t prebuild_until_ms;   // required and positive for CG_PREBUILD_OPENING; exclusive cutoff
 } CgCoreConfig;
 enum { CG_UPSCALER_AUTO = 0, CG_UPSCALER_OFF, CG_UPSCALER_DLSS };
 
 typedef struct CgCore CgCore;
 
-// NULL with *why set when the device cannot be made
+// NULL with *why set for an invalid configuration or when the device cannot be made
 CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why);
 void cg_core_destroy(CgCore *c);   // waits for the GPU; everything the core made goes
 

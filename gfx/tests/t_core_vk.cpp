@@ -3053,7 +3053,8 @@ void pull_scene(CgCore *c, uint32_t prog) {
     submit(c);
 }
 
-CgCore *pull_core(int pipelines, int only, int sync, const char *cache, int prebuild = 0, uint64_t until_ms = 0) {
+CgCore *pull_core(int pipelines, int only, int sync, const char *cache,
+                  CgPrebuildMode prebuild = CG_PREBUILD_DEFAULT, uint64_t until_ms = 0) {
     CgCoreConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = sync, cfg.pipelines = pipelines, cfg.standin_only = only;
@@ -3134,6 +3135,13 @@ unsigned long long run_id() {
     return id;
 }
 void prebuild_tests(int pipelines) {
+    CgCoreConfig invalid{};
+    invalid.prebuild = CG_PREBUILD_OPENING;
+    const char *why = nullptr;
+    CgCore *rejected = cg_core_create(&invalid, nullptr, &why);
+    T_CHECK(!rejected && why && strstr(why, "cutoff"));
+    cg_core_destroy(rejected);
+
     char base[256];
     snprintf(base, sizeof base, "%s/t_core_vk_prebuild_%d_%llx_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp",
              (int)getpid(), run_id(), pipelines);
@@ -3149,7 +3157,23 @@ void prebuild_tests(int pipelines) {
     T_EQ_U64(cg::manifest_read((run + "/manifest.txt").c_str(), &md), 1);
     T_EQ_U64(md.programs.size(), 1);
     T_EQ_U64(md.draws.size(), 2);   // the two vertex layouts
-    CgCorePrebuildStats p1, p2;
+    CgCorePrebuildStats p1{}, p2{};
+    auto wait_for_prebuild = [](CgCore *core) {
+        CgCorePrebuildStats stats{};
+        for (int i = 0; i < 10000; i++) {
+            cg_core_prebuild_stats(core, &stats);
+            if (stats.done) break;
+            plat_sleep_ms(1);
+        }
+        return stats;
+    };
+    c = pull_core(pipelines, 0, 1, run.c_str());
+    T_CHECK(c != nullptr);
+    if (c) {
+        const auto stats = wait_for_prebuild(c);
+        T_CHECK(stats.done && stats.programs_built == 1 && stats.draws == 2);
+        cg_core_destroy(c);
+    }
     // Add an untimed legacy state. The background opening replay uses only the two observed layouts.
     if (md.draws.size() == 2 && md.programs.size() == 1) {
         std::string opening = std::string(base) + "/opening", source = run + "/manifest.txt";
@@ -3160,28 +3184,24 @@ void prebuild_tests(int pipelines) {
         cg::Manifest *manifest = cg::manifest_open(opening.c_str(), nullptr);
         cg::manifest_import_draw(manifest, md.programs[0].hash, legacy, UINT64_MAX);
         cg::manifest_close(manifest);
-        c = pull_core(pipelines, 0, 1, opening.c_str(), 2, UINT64_MAX);
+        c = pull_core(pipelines, 0, 1, opening.c_str(), CG_PREBUILD_OPENING, UINT64_MAX);
         T_CHECK(c != nullptr);
         if (c) {
-            for (int i = 0; i < 10000; i++) {
-                cg_core_prebuild_stats(c, &p1);
-                if (p1.done) break;
-                plat_sleep_ms(1);
-            }
-            T_CHECK(p1.done && p1.programs_built == 1 && p1.draws == 2);
+            const auto stats = wait_for_prebuild(c);
+            T_CHECK(stats.done && stats.programs_built == 1 && stats.draws == 2);
             T_CHECK(pull_run(c, last, &st));
             T_CHECK(memcmp(first, last, sizeof first) == 0);
             cg_core_destroy(c);
         }
     }
-    c = pull_core(pipelines, 0, 0, pre.c_str());
+    c = pull_core(pipelines, 0, 0, pre.c_str(), CG_PREBUILD_OFF);
     T_CHECK(cg_core_prebuild(c, (run + "/manifest.txt").c_str(), 1, &p1));
     cg_core_destroy(c);
     T_EQ_U64(p1.programs_built, 1);
     T_EQ_U64(p1.programs_failed + p1.programs_missing + p1.programs_faulted, 0);
     if (p1.skipped == 2) {   // shader objects: no pipelines; their binaries kept, and taken by the second prebuild
         T_CHECK(p1.objects_compiled > 0);
-        c = pull_core(pipelines, 0, 0, pre.c_str());
+        c = pull_core(pipelines, 0, 0, pre.c_str(), CG_PREBUILD_OFF);
         T_CHECK(cg_core_prebuild(c, (pre + "/manifest.txt").c_str(), 1, &p2));
         cg_core_destroy(c);
         T_EQ_U64(p2.objects_compiled, 0);
@@ -3199,7 +3219,7 @@ void prebuild_tests(int pipelines) {
     T_EQ_U64(p1.pipelines_failed, 0);
     std::string bin = pre + "/pipelines-" + id + ".bin";
     int64_t blob = size_of(bin);
-    c = pull_core(pipelines, 0, 0, pre.c_str());
+    c = pull_core(pipelines, 0, 0, pre.c_str(), CG_PREBUILD_OFF);
     T_CHECK(cg_core_prebuild(c, (pre + "/manifest.txt").c_str(), 1, &p2));   // (its own manifest: the same lines)
     cg_core_destroy(c);
     T_EQ_U64(p2.pipelines_built, p1.pipelines_built);

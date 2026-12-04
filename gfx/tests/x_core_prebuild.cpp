@@ -121,6 +121,7 @@ int build_here(const std::string &manifest, const std::string &out, int pipeline
     CgCoreConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.device = CG_DEVICE_VULKAN, cfg.cache_dir = out.c_str(), cfg.pipelines = pipelines, cfg.no_standins = no_standins;
+    cfg.prebuild = CG_PREBUILD_OFF;   // this tool explicitly builds the selected manifest below
     CgCoreHost host = {nullptr, nullptr, log_line};
     const char *why = "";
     CgCore *c = cg_core_create(&cfg, &host, &why);

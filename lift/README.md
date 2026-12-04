@@ -61,6 +61,12 @@ contains one `module+0xoffset` per line, relative to that module's base. Blank l
 The per-module manifest names those translation units in `hot_chunks`. Game builds compile them at `-O2` and use
 their ordinary optimization level for the rest. Omit the list or pass `gen --no-hot-list` to disable the split.
 
+On x86, the SIMD runtime uses packed host instructions for TBL/TBX, unsigned maximum reductions, signed
+saturating narrows to 8 or 16 bits, and floating-point vector conversions from single precision to 32-bit
+integers without a fixed-point scale. Define `RT_SIMD_PORTABLE` when compiling the lifted code to use the
+portable implementations for those instructions. The packed narrow and conversion paths defer to portable
+code when FPSR tracking is enabled.
+
 `played_functions` accepts the same file format. With that list, `reg_locals` applies only to listed entries.
 Registers required by the pinned calling convention still follow that convention. Without a list, or with
 `gen --no-played-list`, the register budget applies to all eligible functions.

@@ -900,6 +900,17 @@ SI uint64_t lop(int op, int sz, uint64_t a, uint64_t b, uint64_t d) {
 // or the constant bimm when m < 0; the accumulator is d's old lane offd+i.
 SI void sl_gen(Cpu *c, int op, int sz, int ne, int d, int szd, int offd, int keep, int n, int szn, int offn, int m,
                int szm, int offm, int bidx, uint64_t bimm) {
+#if defined(__SSE2__) && !defined(RT_FPSR) && !defined(RT_SIMD_PORTABLE)
+    if (op == LOP_SQXTN && sz < 2) {
+        __m128i a = (__m128i)c->v[n];
+        __m128i packed = sz ? _mm_packs_epi32(a, a) : _mm_packs_epi16(a, a);
+        if (keep)
+            c->v[d] = (u128)_mm_unpacklo_epi64((__m128i)c->v[d], packed);
+        else
+            c->v[d] = (uint64_t)(u128)packed & (ne == 1 ? lmask(sz) : UINT64_MAX);
+        return;
+    }
+#endif
     u128 a = c->v[n], b = m >= 0 ? c->v[m] : 0, o = c->v[d], r = keep ? o : 0;
     int q = 0;
     for (int i = 0; i < ne; i++) {
@@ -924,6 +935,16 @@ SI void sl_addlp(Cpu *c, int u, int acc, int Q, int sz, int d, int n) {
 }
 // ADDV, SADDLV/UADDLV, SMAXV/UMAXV, SMINV/UMINV (op 0..3; u = unsigned)
 SI void sl_across(Cpu *c, int op, int u, int Q, int sz, int d, int n) {
+#if defined(__SSE4_1__) && !defined(RT_SIMD_PORTABLE)
+    if (op == 2 && u) {
+        // Zeroed upper lanes cannot change an unsigned maximum.
+        switch (sz) {
+        case 0: c->v[d] = __builtin_reduce_max(VQ(vu8, Q, n)); return;
+        case 1: c->v[d] = __builtin_reduce_max(VQ(vu16, Q, n)); return;
+        case 2: c->v[d] = __builtin_reduce_max(VQ(vu32, Q, n)); return;
+        }
+    }
+#endif
     u128 a = c->v[n];
     int ne = (8 << Q) >> sz;
     int64_t acc = u ? (int64_t)lget(&a, sz, 0) : lsx(lget(&a, sz, 0), sz);
@@ -962,6 +983,37 @@ SI void sv_fred_s(Cpu *c, int op, int d, int n) {
 }
 // lane-wise FP conversions
 SI vu32 vtoint_s(Cpu *c, vf32 v, int rm, int fbits, int uns) {
+#if defined(__SSE4_1__) && !defined(RT_FPSR) && !defined(RT_SIMD_PORTABLE)
+    if (!fbits) {
+        __m128 x = (__m128)v;
+        switch (rm) {
+        case 0: x = _mm_round_ps(x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC); break;
+        case 1: x = _mm_round_ps(x, _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC); break;
+        case 2: x = _mm_round_ps(x, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC); break;
+        case 4: {
+            // Test the discarded fraction so a float just below a half never rounds up.
+            __m128 sign = _mm_set1_ps(-0.0f);
+            __m128 whole = _mm_round_ps(x, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+            __m128 frac = _mm_andnot_ps(sign, _mm_sub_ps(x, whole));
+            __m128 step = _mm_or_ps(_mm_and_ps(sign, x), _mm_set1_ps(1.0f));
+            x = _mm_add_ps(whole, _mm_and_ps(step, _mm_cmpge_ps(frac, _mm_set1_ps(0.5f))));
+            break;
+        }
+        }
+        __m128 bound = _mm_set1_ps(0x1p31f);
+        __m128 above = _mm_cmpge_ps(x, bound);
+        if (uns) {
+            // Convert the upper half of the unsigned range relative to 2^31.
+            __m128i r = _mm_cvttps_epi32(_mm_sub_ps(x, _mm_and_ps(above, bound)));
+            r = _mm_xor_si128(r, _mm_and_si128(_mm_castps_si128(above), _mm_set1_epi32(INT32_MIN)));
+            r = _mm_or_si128(r, _mm_castps_si128(_mm_cmpge_ps(x, _mm_set1_ps(0x1p32f))));
+            return (vu32)_mm_and_si128(r, _mm_castps_si128(_mm_cmpgt_ps(x, _mm_setzero_ps())));
+        }
+        // CVTTPS2DQ returns INT32_MIN on overflow. The positive overflow mask flips it to INT32_MAX.
+        __m128i r = _mm_xor_si128(_mm_cvttps_epi32(x), _mm_castps_si128(above));
+        return (vu32)_mm_and_si128(r, _mm_castps_si128(_mm_cmpord_ps(x, x)));
+    }
+#endif
     vu32 r;
     for (int i = 0; i < 4; i++) r[i] = (uint32_t)toint_s(c, v[i], rm, fbits, 32, uns);
     return r;
@@ -1027,7 +1079,28 @@ SI void sv_fcvtn(Cpu *c, int sz, int part, int odd, int d, int n) {
 }
 
 // TBL / TBX with len+1 table registers
+#if defined(__SSSE3__) && !defined(RT_SIMD_PORTABLE)
+SI __m128i simd_tbl_segment(__m128i table, __m128i idx, int start) {
+    __m128i k = _mm_sub_epi8(idx, _mm_set1_epi8(start));
+    // The saturated add sets PSHUFB's zero bit for every index outside 0..15.
+    return _mm_shuffle_epi8(table, _mm_adds_epu8(k, _mm_set1_epi8(0x70)));
+}
+#endif
+
 SI void sv_tbl(Cpu *c, int Q, int len, int tbx, int d, int n, int m) {
+#if defined(__SSSE3__) && !defined(RT_SIMD_PORTABLE)
+    __m128i idx = (__m128i)c->v[m];
+    __m128i r = simd_tbl_segment((__m128i)c->v[n], idx, 0);
+    if (len >= 1) r = _mm_or_si128(r, simd_tbl_segment((__m128i)c->v[(n + 1) & 31], idx, 16));
+    if (len >= 2) r = _mm_or_si128(r, simd_tbl_segment((__m128i)c->v[(n + 2) & 31], idx, 32));
+    if (len >= 3) r = _mm_or_si128(r, simd_tbl_segment((__m128i)c->v[(n + 3) & 31], idx, 48));
+    if (tbx) {
+        __m128i last = _mm_set1_epi8(16 * (len + 1) - 1);
+        __m128i valid = _mm_cmpeq_epi8(idx, _mm_min_epu8(idx, last));
+        r = _mm_or_si128(r, _mm_andnot_si128(valid, (__m128i)c->v[d]));
+    }
+    c->v[d] = (u128)(Q ? r : _mm_move_epi64(r));
+#else
     uint8_t tab[64];
     for (int i = 0; i <= len; i++) memcpy(tab + 16 * i, &c->v[(n + i) & 31], 16);
     u128 idx = c->v[m], o = c->v[d], r = 0;
@@ -1036,6 +1109,7 @@ SI void sv_tbl(Cpu *c, int Q, int len, int tbx, int d, int n, int m) {
         lset(&r, 0, i, k < 16u * (len + 1) ? tab[k] : tbx ? lget(&o, 0, i) : 0);
     }
     c->v[d] = r;
+#endif
 }
 
 // ---- CRC32 / CRC32C (bytes = 1, 2, 4, 8)

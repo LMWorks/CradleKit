@@ -15,9 +15,8 @@
 //   sub-allocator. Nothing is uploaded or read back for buffers; the write tracking still marks the images over
 //   written pages, whose texels (block-linear on the console) are uploaded again. A pool that cannot be backed so
 //   gets a copy, as in MIRROR. GPU-only and texture-only pools are copies in both modes.
-// A removed pool: the work submitted before it is done, the readbacks land, its descriptors and images go, it leaves
-// the page table, then a placed map is undone (the pages get the pool's last bytes back) and its buffer and memory are
-// freed, or it is kept as a spare (below).
+// A removed copied pool leaves the live mappings. Its old tables and objects remain through the last submitted
+// reader. Imported and placed pools wait for their backing to be returned; placed maps copy the pool's last bytes back.
 // Spare pools: a removed placed or imported pool of up to SPARE_MAX_POOL keeps its buffer and memory, out of the page
 // table and with no descriptor or image over it, so a pool made again over the same storage, size and kind takes them
 // back instead of mapping or importing the pages again (Unreal's Bink planes: three pools made and finalized every movie
@@ -363,9 +362,8 @@ static int back_imported(Vk *v, PoolBuf &p) {
 // Publishes a pool's buffer in the guest page table. Waits for submitted GPU work first: on Metal 4 (KosmicKrisp),
 // in-flight command buffers carry an earlier MTLResidencySet snapshot that excludes new buffers.
 static void virt_refresh(Vk *v, uint64_t plo, uint64_t phi, bool edit);
-// A pool's pages into the guest page table. Entries that were empty need no wait: no work in flight can reach them (a
-// pool comes over pages no pool held, or that its removal emptied after the GPU was done with them). Changing a set
-// entry waits for the work submitted so far.
+// Publish into the current page table. A retired pool was already unmapped in this version. Overlapping a still-live
+// physical registration waits before replacing its entries.
 static void pool_publish(Vk *v, PoolBuf &p, int idle, bool edit = false) {
     if (v->gpages && pages_any(v, p.addr, p.size) && !idle) vk_wait_all(v);
     pages_map(v, p.addr, p.size, p.buf);
@@ -478,6 +476,18 @@ static int materialize_pool(Vk *v, PoolBuf &p, bool edit = false) {
     const VkBufferUsageFlags u = pool_usage(v);
     Alloc pa;
     VkBuffer pb = vk_buffer(v, p.size, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &pa);
+    if (!pb && !v->retired_pools.empty()) {
+        uint64_t done = 0;
+        const VkResult status = vk_timeline_poll(v->dev, v->timeline, &done);
+        if (status == VK_SUCCESS) {
+            const size_t pending = v->retired_pools.size();
+            vk_mem_reclaim_pools(v, done, false);
+            if (v->retired_pools.size() < pending)
+                pb = vk_buffer(v, p.size, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &pa);
+        } else {
+            vk_device_lost(v, status);
+        }
+    }
     if (!pb && !v->cur_in_pass) {
         vk_img_evict(v, p.size > (128ull << 20) ? p.size : (128ull << 20), 1);
         pb = vk_buffer(v, p.size, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &pa);
@@ -699,13 +709,13 @@ void vk_mem_host_barrier(Vk *v, VkCommandBuffer cb) {
     vkCmdPipelineBarrier2(cb, &di);
 }
 
-void vk_mem_reclaim_pools(Vk *v, uint64_t done) {
+void vk_mem_reclaim_pools(Vk *v, uint64_t done, bool edit_pending) {
     v->gpages_done = std::max(v->gpages_done, done);
     auto &retired = v->retired_pools;
     auto released = std::remove_if(retired.begin(), retired.end(), [&](Vk::RetiredPool &r) {
         if (r.fence > done) return false;
         if (r.mapped) {
-            if (!gpages_begin_edit(v) || !pages_map(v, r.pool.addr, r.pool.size, VK_NULL_HANDLE, r.pool.buf, true))
+            if (!edit_pending || !gpages_begin_edit(v) || !pages_map(v, r.pool.addr, r.pool.size, VK_NULL_HANDLE, r.pool.buf, true))
                 return false;
             r.mapped = false;
         }
@@ -713,7 +723,7 @@ void vk_mem_reclaim_pools(Vk *v, uint64_t done) {
             if (im->img == v->present_src && v->present_fence) {
                 const VkResult status = vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, 0);
                 if (status != VK_SUCCESS) {
-                    vk_device_lost(v, status);
+                    if (status == VK_ERROR_DEVICE_LOST) vk_device_lost(v, status);
                     return false;
                 }
                 v->present_src = VK_NULL_HANDLE;
@@ -767,7 +777,8 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
     } else {
         const bool pending = submit_profile_enabled && fence > done;
         const uint64_t start = pending ? plat_now_ns() : 0;
-        vk_wait(v, fence);
+        if (fence > done) vk_wait(v, fence);
+        else vk_mem_readback_drain(v, done);
         if (pending) {
             v->pool_retire_stats.waits++;
             v->pool_retire_stats.wait_ns += plat_now_ns() - start;
@@ -1010,10 +1021,15 @@ VkResult vk_cmd_submit(Vk *v, uint64_t fence) {
         vk_device_lost(v, r);
         vk_log(v, "core: vkQueueSubmit2 of a part failed (%d)", (int)r);
         c.timed = 0;
-        if (c.seq > 1) vk_wait_seq(v, c.seq - 1);
-        if (seq_done(v) < c.seq) {
-            VkSemaphoreSignalInfo sgi = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, v->seq_tl, c.seq};
-            vkSignalSemaphore(v->dev, &sgi);
+        if (r != VK_ERROR_DEVICE_LOST && vk_wait_seq(v, c.seq - 1) == VK_SUCCESS) {
+            VkSemaphoreSignalInfo part_done = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, v->seq_tl, c.seq};
+            const VkResult status = vkSignalSemaphore(v->dev, &part_done);
+            if (status == VK_SUCCESS && fence) {
+                VkSemaphoreSignalInfo batch_done = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, v->timeline, fence};
+                vk_device_lost(v, vkSignalSemaphore(v->dev, &batch_done));
+            } else {
+                vk_device_lost(v, status);
+            }
         }
     }
     uint64_t sd = seq_done(v), live = 0;

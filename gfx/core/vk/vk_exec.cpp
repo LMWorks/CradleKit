@@ -2574,19 +2574,7 @@ void vk_execute(Vk *v, Batch &b) {
     }
     vk_img_write_back_mark(v);   // (before the GPU can write them: a CPU read from then on may need the write-back)
     VkResult r = vk_cmd_submit(v, b.fence);
-    if (r) {
-        // Nothing will signal this batch's value: once the batches before it are done, signal it from the host so the
-        // waits on it (eviction, descriptor overwrites, the throttle, readbacks, the next frame) return instead of
-        // blocking forever under the submit lock. (Its work is lost; on a lost device the waits fail at once.)
-        vk_log(v, "core: vkQueueSubmit2 failed (%d): batch %llu dropped", (int)r, (unsigned long long)b.fence);
-        if (v->submitted) vk_wait(v, v->submitted);
-        uint64_t now = 0;
-        vk_timeline_poll(v->dev, v->timeline, &now);
-        if (now < b.fence) {
-            VkSemaphoreSignalInfo sgi = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, v->timeline, b.fence};
-            vkSignalSemaphore(v->dev, &sgi);
-        }
-    }
+    if (r) vk_log(v, "core: vkQueueSubmit2 failed (%d): batch %llu dropped", (int)r, (unsigned long long)b.fence);
     v->submitted = b.fence;
     if (!v->pool_sets.empty()) v->pool_sets[v->pool_cur].fence = b.fence;   // (the pools' copy this batch bound)
     vk_query_batch_end(v, b.fence);

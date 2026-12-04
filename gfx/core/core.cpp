@@ -531,6 +531,9 @@ int cg_core_pool_add_prepared(CgCore *c, uint64_t addr, uint64_t size, uint32_t 
 int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible) {
     return cg_core_pool_add_flags(c, addr, size, cpu_visible ? CG_POOL_CPU_VISIBLE : 0u);
 }
+uint64_t cg_core_pool_remove_fence(CgCore *c, uint64_t addr) {
+    return c->be && c->be->pool_remove_fence ? c->be->pool_remove_fence(c->be->self, addr) : 0;
+}
 void cg_core_pool_remove(CgCore *c, uint64_t addr) { cg_core_pool_remove_after(c, addr, UINT64_MAX); }
 void cg_core_pool_remove_after(CgCore *c, uint64_t addr, uint64_t fence) {
     std::vector<CgRange> rs;

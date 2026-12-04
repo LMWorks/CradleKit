@@ -562,7 +562,7 @@ inline void vk_checkpoint(Vk *v, Checkpoint kind, uint32_t detail = 0) {
 }
 void vk_device_lost(Vk *v, VkResult result);
 VkResult vk_wait(Vk *v, uint64_t value, bool retired_mapping = false);
-void vk_wait_seq(Vk *v, uint64_t seq);   // the parts up to seq (seq_tl) done, then their readbacks land
+VkResult vk_wait_seq(Vk *v, uint64_t seq);   // the parts up to seq (seq_tl) done, then their readbacks land
 void vk_wait_all(Vk *v);                 // every batch and part submitted done
 void vk_idle(Vk *v);   // vkDeviceWaitIdle under qlock (external sync of every queue), then the readbacks land
 void vk_barrier_all(VkCommandBuffer cb);   // every earlier command before every later one, memory included
@@ -606,7 +606,7 @@ void vk_mem_readback_copy(Vk *v, VkCommandBuffer cb, VkBuffer src, uint64_t src_
 void vk_mem_readback_staged(Vk *v, uint64_t dst_addr, void *map, uint64_t size, uint64_t fence);
 void vk_mem_readback_fill(Vk *v, uint64_t dst_addr, uint64_t size, uint32_t val, uint64_t fence);
 void vk_mem_readback_drain(Vk *v, uint64_t done);
-void vk_mem_reclaim_pools(Vk *v, uint64_t done);
+void vk_mem_reclaim_pools(Vk *v, uint64_t done, bool edit_pending = true);
 // A GPU write into a CPU-visible pool that will not reach the guest pages (no buffer for the pool, no staging bytes):
 // counted (CgCoreFrameStats.readbacks_dropped) and logged
 void vk_mem_readback_dropped(Vk *v, uint64_t dst, uint64_t size, const char *why);
@@ -692,7 +692,6 @@ int vk_pool_init(Vk *v, const char **why);   // the layout and the set (device c
 // registered texture's image made and its texels uploaded when its storage changed
 void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt);
 void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<VkBufferView> *retired);
-void vk_pool_detach_img(Vk *v, Img *im);                         // reset any descriptor-pool slots holding im to stand-ins
 void vk_pool_free(Vk *v);
 
 // vk_exec.cpp

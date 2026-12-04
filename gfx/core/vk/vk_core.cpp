@@ -42,6 +42,11 @@ static void be_pool_add(void *self, uint64_t addr, uint64_t size, uint32_t flags
 static void *be_pool_prepare(void *self, uint64_t addr, uint64_t size, uint32_t flags) {
     return vk_mem_pool_prepare(V(self), addr, size, flags);
 }
+static uint64_t be_pool_remove_fence(void *self, uint64_t addr) {
+    Vk *v = V(self);
+    const PoolBuf *p = vk_mem_find(v, addr, 1);
+    return p && p->addr == addr && (p->kind != POOL_COPY || !v->defer_pool_retire) ? v->submitted : 0;
+}
 static void be_pool_remove(void *self, uint64_t addr, uint64_t fence) { vk_mem_pool_remove(V(self), addr, fence); }
 static void be_pool_map(void *self, const VirtMap *m, uint64_t vaddr, uint64_t size) { vk_mem_virt_map(V(self), m, vaddr, size); }
 static void be_written(void *self, uint64_t addr, uint64_t size) { V(self)->host_written.push_back(CgRange{addr, size}); }
@@ -184,6 +189,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->object_stats = v->pipe_mode ? nullptr : be_object_stats;
     b->mem_info = be_mem_info;
     b->pool_map = be_pool_map;
+    b->pool_remove_fence = be_pool_remove_fence;
     b->counter_results = be_counter_results;
     b->upscaler = be_upscaler, b->upscale_sizes = be_upscale_sizes;
     v->owner = b;

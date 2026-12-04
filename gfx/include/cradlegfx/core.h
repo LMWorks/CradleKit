@@ -405,6 +405,8 @@ int cg_core_pool_add_flags(CgCore *c, uint64_t addr, uint64_t size, uint32_t fla
 // for a new pool's storage: preparing over a live pool's pages replaces its map.
 void *cg_core_pool_prepare(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags);
 int cg_core_pool_add_prepared(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags, void *prepared);
+// Under the submit lock: a submitted fence to wait for before removing this pool, or 0 for deferred removal.
+uint64_t cg_core_pool_remove_fence(CgCore *c, uint64_t addr);
 void cg_core_pool_remove(CgCore *c, uint64_t addr);
 // The same, for a front end that knows no work submitted after fence (a cg_core_submit value) uses the pool, as NVN
 // requires of a finalized pool. The backend also retains resources through its own submissions that can use them.

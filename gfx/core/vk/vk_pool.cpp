@@ -446,8 +446,16 @@ static void pool_wait_update(Vk *v) {
     if (!v->submitted && !v->seq_submitted) return;
     v->wait_why = Vk::WAIT_POOL;
     if (v->pool_sets.size() > 1) {   // the next copy (after its batches: by then, normally, long done)
-        const uint32_t next = (v->pool_cur + 1) % (uint32_t)v->pool_sets.size();
-        vk_wait(v, v->pool_sets[next].fence);
+        const uint32_t copies = (uint32_t)v->pool_sets.size();
+        uint32_t next = (v->pool_cur + 1) % copies;
+        uint64_t done = 0;
+        const VkResult status = vk_timeline_poll(v->dev, v->timeline, &done);
+        if (status != VK_SUCCESS) vk_device_lost(v, status);
+        for (uint32_t i = 2; i < copies && v->pool_sets[next].fence > done; i++) {
+            const uint32_t candidate = (v->pool_cur + i) % copies;
+            if (v->pool_sets[candidate].fence < v->pool_sets[next].fence) next = candidate;
+        }
+        if (v->pool_sets[next].fence > done) vk_wait(v, v->pool_sets[next].fence);
         v->pool_cur = next, v->pool_set = v->pool_sets[next].set;
         v->pool_switches++;
     } else {
@@ -587,19 +595,6 @@ void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<VkBuff
             ++it;
         }
     }
-}
-
-void vk_pool_detach_img(Vk *v, Img *im) {
-    if (!im || !im->pool_ref) return;
-    static thread_local PoolWrites wr;
-    for (uint32_t id = 0; id < (uint32_t)v->pool_img.size(); id++)
-        if (v->pool_img[id] == im) {
-            v->pool_img[id] = nullptr;
-            if (id < v->pool_used_tex.size()) v->pool_used_tex[id] = 0;
-            if (v->pool_filled) pool_reset_slot(v, id, wr);
-        }
-    im->pool_ref = 0;
-    if (v->pool_filled) wr.flush(v);
 }
 
 void vk_pool_free(Vk *v) {

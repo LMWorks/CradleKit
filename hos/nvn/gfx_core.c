@@ -1334,8 +1334,17 @@ static int core_pool_init(pool_t *p) {
 }
 static void core_pool_fini(pool_t *p) {
     CgCore *c = core_get();
+    if (!p->mem) return;
+    const uint64_t addr = (uint64_t)(uintptr_t)p->mem;
     submit_lock();
-    if (p->mem) cg_core_pool_remove(c, (uint64_t)(uintptr_t)p->mem);
+    const uint64_t fence = cg_core_pool_remove_fence(c, addr);
+    if (fence) {
+        // Wait for the submitted backlog outside the lock. Removal checks for submissions that raced the wait.
+        plat_mutex_unlock(&submit_mu);
+        cg_core_fence_wait(c, fence, UINT64_MAX);
+        submit_lock();
+    }
+    cg_core_pool_remove(c, addr);
     plat_mutex_unlock(&submit_mu);
 }
 // MapVirtual: the virtual pool's pages reach the physical pools' pages (the core resolves the GPU addresses through

@@ -1151,9 +1151,9 @@ VkResult vk_wait(Vk *v, uint64_t value, bool retired_mapping) {
     return r;
 }
 
-void vk_wait_seq(Vk *v, uint64_t seq) {
+VkResult vk_wait_seq(Vk *v, uint64_t seq) {
     SubmitPhase phase(SM_SUBMIT);
-    if (!seq || !v->seq_tl) return;
+    if (!seq || !v->seq_tl) return VK_SUCCESS;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->seq_tl, &seq};
     const uint64_t t0 = wait_begin(v, v->seq_tl, seq);
     VkResult r = vkWaitSemaphores(v->dev, &wi, UINT64_MAX);
@@ -1164,6 +1164,7 @@ void vk_wait_seq(Vk *v, uint64_t seq) {
         static int told;
         if (told++ < 4) vk_log(v, "core: waiting for part %llu failed (%d)", (unsigned long long)seq, (int)r);
     }
+    return r;
 }
 
 void vk_wait_all(Vk *v) {

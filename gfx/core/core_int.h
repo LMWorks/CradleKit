@@ -366,6 +366,7 @@ struct Backend {
                       uint64_t row_bytes, uint64_t img_bytes);
     void (*pool_add)(void *self, uint64_t addr, uint64_t size, uint32_t flags, void *prepared);   // prepared: NULL or pool_prepare's
     void *(*pool_prepare)(void *self, uint64_t addr, uint64_t size, uint32_t flags);   // NULL: none
+    uint64_t (*pool_remove_fence)(void *self, uint64_t addr);
     void (*pool_remove)(void *self, uint64_t addr, uint64_t fence);   // fence UINT64_MAX: all work submitted
     PoolRetireStats (*pool_retire_stats)(void *self);   // NULL: none
     void (*written)(void *self, uint64_t addr, uint64_t size);

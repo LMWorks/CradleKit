@@ -441,6 +441,13 @@ Replay preserves the recorded times, including unknown ones. Programs are writte
 draw states by the drawing thread when the bound state changed (a lookup), written at a present at most once a second.
 `no_manifest` (hos `CORE_MANIFEST=0`) turns it off.
 
+The translation cache stores successful SPIR-V and reflection under `<cache_dir>/translations-v1`. Entries are
+keyed by the guest stage, translator version and switches, GPU capabilities, stage options and answers. Corrupt,
+incomplete or missing entries translate again. The core writes at most 16 MiB per entry and keeps all valid entries
+until the directory is removed. It is safe to remove while the game is closed. Set `CORE_TRANSLATION_CACHE=0`
+(HOS) or `CgCoreConfig.no_translation_cache` to bypass reads and writes. Translations with custom IR hooks
+bypass the cache because the hooks can depend on game state.
+
 `cg_core_prebuild` builds a manifest's programs (translated with this device's host answers) and, for each draw state,
 the pipelines and stand-ins this device's draw would ask for (normalised for it: `vk_prebuild_draw`), each on the
 calling thread, so that the caches hold them: the core's `pipelines-<device>.bin`, the driver's disk cache, and on a

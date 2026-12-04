@@ -15,6 +15,7 @@
 #include "pipeline.h"
 #include "platform.h"
 #include "program.h"
+#include "shader/cg_shader_cache.h"
 
 using namespace cg;
 
@@ -51,6 +52,7 @@ struct CgCore {
     uint64_t scratch_fence[4] = {};
     Manifest *manifest = nullptr;
     std::string cache_dir;
+    std::unique_ptr<cg_shader::TranslationCache> translation_cache;
     // the prebuild (cg_core_prebuild): its thread when it runs in the background, its counts
     PlatThread *prebuild_thread = nullptr;
     std::string prebuild_path;
@@ -101,6 +103,7 @@ static void prebuild_add(CgCore *c, uint64_t CgCorePrebuildStats::*f, uint64_t n
 // built again on that driver; the pipelines have their own fault table (pipeline.cpp).
 static int prebuild_run(CgCore *c, const char *path, bool opening) {
     uint64_t t0 = plat_now_ns();
+    const auto cache0 = c->translation_cache ? c->translation_cache->stats() : cg_shader::CacheStats{};
     ManifestData md;
     int r = manifest_read(path, &md);
     if (r <= 0) {
@@ -207,13 +210,19 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
     st.pipelines_compiled = r1.cache_misses - r0.cache_misses;
     st.standins_built = s1.built - s0.built, st.standins_failed = s1.failed - s0.failed;
     st.objects_cached = oc1 - oc0, st.objects_compiled = om1 - om0;
+    if (c->translation_cache) {
+        const auto cache = c->translation_cache->stats();
+        st.translation_hits = cache.hits - cache0.hits;
+        st.translation_misses = cache.misses - cache0.misses;
+        st.translation_writes = cache.writes - cache0.writes;
+    }
     st.ns = plat_now_ns() - t0, st.done = 1;
     CgCorePrebuildStats out = st;
     plat_mutex_unlock(&c->prebuild_m);
     core_log(c, "core: prebuild of %s: %llu programs (%llu built, %llu failed, %llu in the fault table, %llu without their "
              "stages; shader objects: %llu stages from the kept binaries, %llu compiled), %llu draw states (%llu ready, %llu skipped): "
              "%llu pipelines built (%llu from the driver's cache, %llu compiled; %llu failed, %llu in the fault table), %llu "
-             "stand-ins built (%llu failed), %.2f s",
+             "stand-ins built (%llu failed), translation cache %llu hits, %llu misses, %llu writes, %.3f s",
              path, (unsigned long long)out.programs, (unsigned long long)out.programs_built,
              (unsigned long long)out.programs_failed, (unsigned long long)out.programs_faulted,
              (unsigned long long)out.programs_missing, (unsigned long long)out.objects_cached,
@@ -222,7 +231,8 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
              (unsigned long long)out.pipelines_built, (unsigned long long)out.pipelines_cached,
              (unsigned long long)out.pipelines_compiled, (unsigned long long)out.pipelines_failed,
              (unsigned long long)out.pipelines_faulted, (unsigned long long)out.standins_built,
-             (unsigned long long)out.standins_failed, out.ns / 1e9);
+             (unsigned long long)out.standins_failed, (unsigned long long)out.translation_hits,
+             (unsigned long long)out.translation_misses, (unsigned long long)out.translation_writes, out.ns / 1e9);
     return 1;
 }
 
@@ -354,10 +364,12 @@ CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const ch
     plat_mutex_init(&c->prebuild_m);
     c->cache_dir = cfg->cache_dir ? cfg->cache_dir : "";
     c->cfg.cache_dir = c->cache_dir.empty() ? nullptr : c->cache_dir.c_str();   // (the caller's string may go)
+    if (!cfg->no_translation_cache && !c->cache_dir.empty())
+        c->translation_cache = std::make_unique<cg_shader::TranslationCache>(c->cache_dir);
     if (!cfg->no_manifest) c->manifest = manifest_open(c->cfg.cache_dir, manifest_log);
     ProgramsConfig pc = {cfg->depth_mode_zero, cfg->sync_pipelines, c->be ? c->be->emulate_geometry : 0,
                          c->be ? c->be->standins : 0, c->be ? c->be->fs_guard_by_blend : 0, bf, rf, bs, prog_log,
-                         c->manifest};
+                         c->translation_cache.get(), c->manifest};
     c->progs = programs_new(pc);
     if (c->be && c->be->set_programs) c->be->set_programs(c->be->self, c->progs);
     core_log(c, "core: made: device %s, memory %s, passes: target merge %s, hoist %s, clear as load %s, versions %s, "

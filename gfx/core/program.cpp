@@ -13,6 +13,7 @@
 #include "manifest.h"
 #include "platform.h"
 #include "program.h"
+#include "shader/cg_shader_cache.h"
 
 namespace cg {
 
@@ -58,14 +59,17 @@ static void fnv32(uint8_t out[32], const uint8_t *a, size_t n, uint64_t seed) { 
 }
 
 // One translation of a stage's code (from src) into b; 0 with why set when it fails
-static int translate(StageBin &b, const StageBin &src, const CgShaderStageInfo &info, char *why, size_t why_size, int s) {
+static int translate(cg_shader::TranslationCache *cache, StageBin &b, const StageBin &src, const CgShaderStageInfo &info, char *why, size_t why_size, int s) {
     if (&b != &src) {
         b.answers = src.answers;
         b.present = 1, b.stage = src.stage, b.control = src.control, b.code = src.code;
         b.c1_off = src.c1_off, b.c1_size = src.c1_size;
     }
     CgShaderCode code = {b.control.data(), b.code.data(), (uint32_t)b.code.size(), 0};   // 0: the section's own length
-    CgShaderStatus st = cg_shader_translate(&code, &info, b.answers.data(), (uint32_t)b.answers.size(), &b.res);
+    b.cache = cache;
+    const auto count = (uint32_t)b.answers.size();
+    CgShaderStatus st = cache ? cache->translate(&code, &info, b.answers.data(), count, &b.res)
+                             : cg_shader_translate(&code, &info, b.answers.data(), count, &b.res);
     if (st != CG_SHADER_OK) {
         snprintf(why, why_size, "stage %d: %s: %s", s, cg_shader_status_name(st), cg_shader_reason(b.res));
         if (b.res) cg_shader_free(b.res);
@@ -87,7 +91,9 @@ CgShaderResult *stage_typed(const StageBin &src, const uint8_t color_types[8], u
     if (info.nan_guard_masked) info.nan_guard_targets = guard_targets;
     CgShaderCode code = {src.control.data(), src.code.data(), (uint32_t)src.code.size(), 0};
     CgShaderResult *res = nullptr;
-    CgShaderStatus st = cg_shader_translate(&code, &info, src.answers.data(), (uint32_t)src.answers.size(), &res);
+    const auto count = (uint32_t)src.answers.size();
+    CgShaderStatus st = src.cache ? src.cache->translate(&code, &info, src.answers.data(), count, &res)
+                                 : cg_shader_translate(&code, &info, src.answers.data(), count, &res);
     if (st == CG_SHADER_OK) return res;
     snprintf(why, why_size, "typed pixel stage: %s: %s", cg_shader_status_name(st), cg_shader_reason(res));
     if (res) cg_shader_free(res);
@@ -166,10 +172,10 @@ static void build_one(Programs *ps, Program *p) {
                 info.input_topology = (uint8_t)t;
                 if (p->emulated) {
                     info.geometry_emulation = 1;
-                    if (!translate(p->gs_cs[t], b, info, why, sizeof why, s)) continue;
+                    if (!translate(ps->cfg.cache, p->gs_cs[t], b, info, why, sizeof why, s)) continue;
                     info.geometry_emulation = 2;
                 }
-                if (!translate(p->gs_ds[t], b, info, why, sizeof why, s)) {
+                if (!translate(ps->cfg.cache, p->gs_ds[t], b, info, why, sizeof why, s)) {
                     if (p->gs_cs[t].res) cg_shader_free(p->gs_cs[t].res), p->gs_cs[t].res = nullptr, p->gs_cs[t].refl = nullptr;
                     continue;
                 }
@@ -186,7 +192,7 @@ static void build_one(Programs *ps, Program *p) {
             continue;
         }
         if (p->emulated && s == CG_STAGE_VS) info.geometry_emulation = 1;   // stores its outputs for the compute program
-        if (!translate(b, b, info, p->why, sizeof p->why, s)) {
+        if (!translate(ps->cfg.cache, b, b, info, p->why, sizeof p->why, s)) {
             __atomic_store_n(&p->state, PROG_FAILED, __ATOMIC_RELEASE);
             return;
         }
@@ -197,7 +203,7 @@ static void build_one(Programs *ps, Program *p) {
         // not before a native geometry stage: the stand-in set has none). A refusal leaves the program without one.
         if (s == CG_STAGE_VS && ps->cfg.standins && b.refl->inputs && (!p->st[CG_STAGE_GS].present || p->emulated)) {
             info.vertex_pulling = 1;
-            if (!translate(p->vs_pull, b, info, p->standin_why, sizeof p->standin_why, s)) p->vs_pull.refl = nullptr;
+            if (!translate(ps->cfg.cache, p->vs_pull, b, info, p->standin_why, sizeof p->standin_why, s)) p->vs_pull.refl = nullptr;
             info.vertex_pulling = 0;
         }
     }

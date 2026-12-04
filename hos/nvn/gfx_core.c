@@ -149,6 +149,7 @@ static CgCore *core_get(void) {
             } else rt_log("gfx: opening prebuild disabled: set CORE_PREBUILD_UNTIL_S to a positive number of seconds");
         }
         cc.no_object_cache = setting_off("CORE_OBJECT_CACHE");
+        cc.no_translation_cache = setting_off("CORE_TRANSLATION_CACHE");
         const char *mem = cfg_get("CORE_MEM");
         cc.mem_mode = mem && !strcmp(mem, "mirror") ? CG_MEM_MIRROR : mem && !strcmp(mem, "import") ? CG_MEM_IMPORT : CG_MEM_AUTO;
         cc.mem_no_placed = setting_off("CORE_MEM_PLACED");

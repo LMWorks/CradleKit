@@ -365,6 +365,7 @@ typedef struct CgCoreConfig {
     const char *upscaler_dir;
     uint64_t prebuild_until_ms;   // required and positive for CG_PREBUILD_OPENING; exclusive cutoff
     uint64_t written_span_gap_bytes;   // max gap between pools in one write-watch query; 0: per-pool queries
+    int no_translation_cache;   // disable persistent SPIR-V and reflection caching
 } CgCoreConfig;
 enum { CG_UPSCALER_AUTO = 0, CG_UPSCALER_OFF, CG_UPSCALER_DLSS };
 
@@ -567,6 +568,7 @@ typedef struct CgCorePrebuildStats {
     uint64_t skipped;      // draw states of programs that did not build, or a device without pipelines (shader objects)
     uint64_t ns;           // time it took
     int done;
+    uint64_t translation_hits, translation_misses, translation_writes;
 } CgCorePrebuildStats;
 int cg_core_prebuild(CgCore *c, const char *manifest_path, int wait, CgCorePrebuildStats *out);
 void cg_core_prebuild_stats(CgCore *c, CgCorePrebuildStats *out);

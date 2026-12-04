@@ -7,6 +7,8 @@
 #include "core_int.h"
 #include "cradlegfx/shader.h"
 
+namespace cg_shader { class TranslationCache; }
+
 namespace cg {
 
 enum { PROG_PENDING = 0, PROG_READY = 1, PROG_FAILED = 2 };
@@ -17,6 +19,7 @@ struct StageBin {
     std::vector<uint8_t> control, code;   // the copies the translation reads
     std::vector<CgShaderAnswer> answers;
     CgShaderResult *res = nullptr;
+    cg_shader::TranslationCache *cache = nullptr;  // owned by the core, outlives its programs
     const uint32_t *spirv = nullptr;
     size_t words = 0;
     const CgShaderReflection *refl = nullptr;
@@ -80,6 +83,7 @@ struct ProgramsConfig {
     ReleaseFn release;
     void *be_self;
     void (*log)(const char *line);
+    cg_shader::TranslationCache *cache;
     Manifest *manifest;      // each program is recorded there before its build (NULL: none)
 };
 struct Programs;

@@ -25,6 +25,8 @@
 #include <vector>
 
 #include "cg_shader_int.h"
+#include "cg_shader_cache.h"
+#include "cg_shader_disk.h"
 #include "longshot_env.h"
 #include "common/assert.h"
 #include "shader_recompiler/backend/bindings.h"
@@ -57,6 +59,17 @@ extern thread_local bool g_nvn2_miss_log_this;
 #define CG_SHADER_TRANSLATOR "cradlekit-shader 28 (typed texel variants, NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
 
 using namespace cg_shader;
+
+const char *const cg_shader::translation_switches[] = {
+    "RX_VK_SHARED_NO_LDS_BARRIER", "EDEN_NX2_TENSOR",
+    "RX_VK_MMA_NO_LDSM_BARRIER", "RX_VK_TASK_CAP", "RX_VK_MESH_NO_ZERO", "RX_VK_FOLD_PSEUDO",
+    "RX_VK_PTR_SPLIT_FALLBACK", "EDEN_NX2_GM_LEGACY", "EDEN_NX2_GM_SPLIT", "RX_VK_NO_FOLLOW",
+    "RX_VK_FOLLOW_STORES", "RX_VK_NO_CBUF_LOAD_RULE", "EDEN_NX2_UNDEF_ZERO", "RX_VK_MESH_FIRST",
+    "EDEN_NX2_LOCAL_ZERO", "RX_VK_GP_TEST", "RX_VK_FOLLOW_GRAPHICS", "RX_VK_MESH_G3", "RX_VK_MESH_NOINLINE_ABOVE",
+    "EDEN_NX2_GM_INLINE", "RX_VK_MESH_NOINLINE", "RX_VK_MESH_NO_DEFAULTS", "RX_VK_NATIVE_NARROW",
+    "EDEN_NX2_GM_NATIVE", "RX_VK_NO_DRAW_PARAMS", "RX_VK_SHARED_48K", "EDEN_NX2_GM_PORT",
+    "EDEN_NX2_GM_COMPETING", "CG_SHADER_TEXEL_SPECIALIZE",
+    "RX_VK_PTR_DIAG", "RX_VK_MISS_LOG", "RX_VK_BLOCK_PROBE", "RX_VK_LOG_BRX", nullptr};
 
 namespace {
 
@@ -165,6 +178,7 @@ struct Frozen {
     Shader::Profile profile, pinned;
     Shader::HostTranslateInfo info;
     CgShaderHooks hooks;
+    std::vector<std::optional<std::string>> switches;
     uint8_t stamp[32];
 };
 
@@ -195,18 +209,15 @@ const Frozen& frozen() {
         // in this process, as Grapnel's translator_stamp walks them)
         Sha256 s;
         s.add(CG_SHADER_TRANSLATOR, sizeof CG_SHADER_TRANSLATOR);
-        if (!specialize_texels()) s.add("runtime-texels", sizeof "runtime-texels");
-        s.add(&host_desc, sizeof host_desc);
-        static const char* const knobs[] = {
-            "RX_VK_SHARED_NO_LDS_BARRIER", "EDEN_NX2_TENSOR",
-            "RX_VK_MMA_NO_LDSM_BARRIER", "RX_VK_TASK_CAP", "RX_VK_MESH_NO_ZERO", "RX_VK_FOLD_PSEUDO",
-            "RX_VK_PTR_SPLIT_FALLBACK", "EDEN_NX2_GM_LEGACY", "EDEN_NX2_GM_SPLIT", "RX_VK_NO_FOLLOW",
-            "RX_VK_FOLLOW_STORES", "RX_VK_NO_CBUF_LOAD_RULE", "EDEN_NX2_UNDEF_ZERO", "RX_VK_MESH_FIRST",
-            "EDEN_NX2_LOCAL_ZERO", "RX_VK_GP_TEST", "RX_VK_FOLLOW_GRAPHICS", "RX_VK_MESH_G3", "RX_VK_MESH_NOINLINE_ABOVE",
-            "EDEN_NX2_GM_INLINE", "RX_VK_MESH_NOINLINE", "RX_VK_MESH_NO_DEFAULTS", "RX_VK_NATIVE_NARROW",
-            "EDEN_NX2_GM_NATIVE", "RX_VK_NO_DRAW_PARAMS", "RX_VK_SHARED_48K", "EDEN_NX2_GM_PORT"};
-        for (const char* k : knobs)
-            if (const char* v = getenv(k)) s.add(k, strlen(k)), s.add("=", 1), s.add(v, strlen(v) + 1);
+        DiskWriter host;
+        host_fields(host, host_desc);
+        s.add(host.bytes.data(), host.bytes.size());
+        for (auto key = translation_switches; *key; ++key) {
+            if (const char *value = getenv(*key)) {
+                z->switches.emplace_back(value);
+                s.add(*key, strlen(*key)), s.add("=", 1), s.add(value, strlen(value) + 1);
+            } else z->switches.emplace_back();
+        }
         s.finish(z->stamp);
         return z;
     }();
@@ -676,6 +687,14 @@ bool assert_failed(std::string& why) {
 
 // ---- calls
 
+void cg_shader::shader_target(CgShaderHost &host, std::vector<std::optional<std::string>> &switches) {
+    const auto &target = frozen();
+    host = target.h;
+    switches = target.switches;
+}
+
+bool cg_shader::shader_has_hooks() { return frozen().hooks.ir != nullptr; }
+
 extern "C" {
 
 uint32_t cg_shader_vertex_format(uint32_t f) {
@@ -768,8 +787,10 @@ void cg_shader_variant_key(const uint8_t key[CG_SHADER_KEY_SIZE], const CgShader
         s.add(g, sizeof g);
     }
     // (the answers in a canonical order)
-    std::vector<CgShaderAnswer> a(answers, answers + (answers ? answer_count : 0));
-    std::sort(a.begin(), a.end(), [](const CgShaderAnswer& x, const CgShaderAnswer& y) {
+    std::vector<CgShaderAnswer> a;
+    if (answers && answer_count) a.assign(answers, answers + answer_count);
+    // Preserve order within duplicate keys. The translator uses the last answer for a repeated question.
+    std::stable_sort(a.begin(), a.end(), [](const CgShaderAnswer& x, const CgShaderAnswer& y) {
         return std::tie(x.question, x.bank, x.offset) < std::tie(y.question, y.bank, y.offset);
     });
     for (const CgShaderAnswer& e : a) {

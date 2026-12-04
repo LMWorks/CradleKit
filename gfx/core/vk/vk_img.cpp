@@ -632,8 +632,11 @@ void vk_img_write_back_mark(Vk *v) {
     for (auto &kv : v->imgs) {
         const Img *im = kv.second;
         if (!im->wb_stale || im->aspects != VK_IMAGE_ASPECT_COLOR_BIT) continue;
+        // (not in a pool the guest does not access, NVN CPU_NO_ACCESS: no CPU read there needs the GPU's texels, and
+        // marking its 1 MiB granules made every guest memcpy near one, Orbitals' audio threads' too, take the submit
+        // lock and wait out a whole batch's recording)
         const PoolBuf *p = vk_mem_find(v, im->d.addr, im->d.size);
-        if (p && p->cpu_visible) wb_set(v->wb_next, im->d.addr, im->d.size), any = 1;
+        if (p && p->cpu_visible && !p->no_cpu_write) wb_set(v->wb_next, im->d.addr, im->d.size), any = 1;
     }
     if (!any && !__atomic_load_n(&v->wb_any, __ATOMIC_RELAXED)) return;
     for (size_t i = 0; i < sizeof v->wb_bits / sizeof v->wb_bits[0]; i++)
@@ -667,7 +670,7 @@ void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size) {
         }
         const PoolBuf *p = vk_mem_find(v, im->d.addr, im->d.size);
         FormatInfo f = format_info(im->d.format);
-        if (!p || !p->cpu_visible || !f.bpb || f.bw != 1) continue;
+        if (!p || !p->cpu_visible || p->no_cpu_write || !f.bpb || f.bw != 1) continue;
         todo.push_back(im);
         if (im->wb_fence > fence) fence = im->wb_fence;
     }

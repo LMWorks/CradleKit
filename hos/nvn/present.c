@@ -85,6 +85,15 @@ static void speed_report(uint64_t now, int interval) {
     rt_log("fps: %llu frames in %.3f s (%.1f fps); interval 1/2/3+ %llu/%llu/%llu", (unsigned long long)win_frames,
            wall, (double)win_frames / wall, (unsigned long long)win_hist[1], (unsigned long long)win_hist[2],
            (unsigned long long)win_hist[3]);
+    {   // per frame: the submits' lock wait, walk and core time; nvnSyncWait's blocked time
+        extern _Atomic uint64_t nvn_perf_submit_ns, nvn_perf_walk_ns, nvn_perf_lock_ns, nvn_perf_submits, nvn_perf_sync_ns,
+            nvn_perf_syncs;
+        const double fr = (double)win_frames;
+        rt_log("fps: per frame %.1f submits (lock %.2f ms, walk %.2f ms, core %.2f ms), %.1f sync waits %.2f ms",
+               nvn_perf_submits / fr, nvn_perf_lock_ns / 1e6 / fr, nvn_perf_walk_ns / 1e6 / fr,
+               nvn_perf_submit_ns / 1e6 / fr, nvn_perf_syncs / fr, nvn_perf_sync_ns / 1e6 / fr);
+        nvn_perf_submit_ns = nvn_perf_walk_ns = nvn_perf_lock_ns = nvn_perf_submits = nvn_perf_sync_ns = nvn_perf_syncs = 0;
+    }
     win_t0 = now;
     win_frames = 0;
     memset(win_hist, 0, sizeof win_hist);

@@ -508,7 +508,14 @@ NVN_API(nvnQueueFenceSync) {
 NVN_API(nvnQueueWaitSync) { (void)c; }
 // NVNsyncWaitResult nvnSyncWait(const NVNsync *s, uint64_t timeout_ns): a sync never fenced reports a timeout at once;
 // a fenced one is released only after the back end completed that fence value
+_Atomic uint64_t nvn_perf_sync_ns, nvn_perf_syncs;   // TRACE=perf: nvnSyncWait's blocked time and count
+static void sync_wait(Cpu *c);
 NVN_API(nvnSyncWait) {
+    const uint64_t t0 = (rt_trace & RT_TRACE_PERF) ? plat_now_ns() : 0;
+    sync_wait(c);
+    if (t0) nvn_perf_sync_ns += plat_now_ns() - t0, nvn_perf_syncs++;
+}
+static void sync_wait(Cpu *c) {
     const sync_t *s = arg_p(c, 0);
     uint64_t timeout = arg_x(c, 1);
     if (!__atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE)) {

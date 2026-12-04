@@ -1196,9 +1196,14 @@ static int core_cap_resource_write(const void *key, uint32_t key_len, const void
 }
 
 
+// TRACE=perf: the time submits took (the lock taken, the command buffers walked, the core's recording and submit)
+_Atomic uint64_t nvn_perf_submit_ns, nvn_perf_walk_ns, nvn_perf_lock_ns, nvn_perf_submits;
+
 static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_ticks) {
     (void)submitted_ticks;
+    const uint64_t t_lock = (rt_trace & RT_TRACE_PERF) ? plat_now_ns() : 0;
     submit_lock();
+    const uint64_t t_walk = t_lock ? plat_now_ns() : 0;
     CgCore *c = core_get();
     const int compute_was = compute_on, copy_was = copy_on;   // (a walk made again starts from the same state)
     for (;;) {
@@ -1219,7 +1224,13 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     }
     const void *recs[1] = {arena};
     size_t bytes[1] = {w.used};
+    const uint64_t t_core = t_lock ? plat_now_ns() : 0;
     uint64_t f = cg_core_submit(c, recs, bytes, 1);
+    if (t_lock) {
+        const uint64_t t_end = plat_now_ns();
+        nvn_perf_lock_ns += t_walk - t_lock, nvn_perf_walk_ns += t_core - t_walk, nvn_perf_submit_ns += t_end - t_core;
+        nvn_perf_submits++;
+    }
     __atomic_store_n(&last_submit, f, __ATOMIC_RELEASE);   // (core_pool_fini reads it without the lock)
     carry_walk(arena, w.used);
     fx_submitted_core(c, f);

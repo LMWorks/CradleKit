@@ -6,6 +6,7 @@
 #include <stdlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <string>
 #include <unordered_map>
 
@@ -34,6 +35,7 @@ struct CgCore {
     CgCoreHost host;
     Bindless bt;
     Programs *progs = nullptr;
+    std::vector<const ProgramSummary *> batch_programs;
     Schedule sched;
     BuildState bstate;
     Backend *be = nullptr;
@@ -52,7 +54,8 @@ struct CgCore {
     // the prebuild (cg_core_prebuild): its thread when it runs in the background, its counts
     PlatThread *prebuild_thread = nullptr;
     std::string prebuild_path;
-    volatile int prebuild_quit = 0;
+    std::atomic<bool> prebuild_quit{false};
+    bool prebuild_opening = false;
     PlatMutex prebuild_m;
     CgCorePrebuildStats prebuild = {};
     // virtual pools (virt.cpp): the page map, the recordings resolved through it (copies), the texture entries over
@@ -96,7 +99,7 @@ static void prebuild_add(CgCore *c, uint64_t CgCorePrebuildStats::*f, uint64_t n
 // The manifest's programs, then its draw states' pipelines, on this thread. A program whose build took a process down
 // (its hash left in <cache_dir>/prebuild-building-<device>.txt) goes into prebuild-faults-<device>.txt and is never
 // built again on that driver; the pipelines have their own fault table (pipeline.cpp).
-static int prebuild_run(CgCore *c, const char *path) {
+static int prebuild_run(CgCore *c, const char *path, bool opening) {
     uint64_t t0 = plat_now_ns();
     ManifestData md;
     int r = manifest_read(path, &md);
@@ -107,8 +110,10 @@ static int prebuild_run(CgCore *c, const char *path) {
         plat_mutex_unlock(&c->prebuild_m);
         return 0;
     }
+    auto plan = manifest_plan(md, opening, c->cfg.prebuild_until_ms);
+    size_t draws = std::count_if(plan.begin(), plan.end(), [](const ManifestItem &i) { return i.draw; });
     plat_mutex_lock(&c->prebuild_m);
-    c->prebuild.programs = md.programs.size(), c->prebuild.draws = md.draws.size();
+    c->prebuild.programs = plan.size() - draws, c->prebuild.draws = draws;
     plat_mutex_unlock(&c->prebuild_m);
     std::string id = c->be && c->be->device_id ? c->be->device_id(c->be->self) : "none";
     std::string marker, faults;
@@ -138,12 +143,11 @@ static int prebuild_run(CgCore *c, const char *path) {
     uint64_t oc0 = 0, om0 = 0;
     if (c->be && c->be->object_stats) c->be->object_stats(c->be->self, &oc0, &om0);
     std::unordered_map<std::string, uint32_t> ids;
-    for (const ManifestProgram &mp : md.programs) {
-        if (c->prebuild_quit) break;
+    auto build_program = [&](const ManifestProgram &mp) {
         std::string h = hex16(mp.hash);
         if (faulted.count(h)) {
             prebuild_add(c, &CgCorePrebuildStats::programs_faulted);
-            continue;
+            return;
         }
         std::vector<uint8_t> ctl[CG_PROG_SLOTS], code[CG_PROG_SLOTS];
         CgStageCode sc[CG_PROG_SLOTS];
@@ -159,9 +163,9 @@ static int prebuild_run(CgCore *c, const char *path) {
         }
         if (missing) {
             prebuild_add(c, &CgCorePrebuildStats::programs_missing);
-            continue;
+            return;
         }
-        uint32_t pid = programs_add(c->progs, sc, n, mp.depth_zero);
+        uint32_t pid = programs_add(c->progs, sc, n, mp.depth_zero, &mp.first_ms);
         Program *p = programs_get(c->progs, pid);
         if (p && memcmp(p->hash, mp.hash, 16))   // (another translator version keys its stages otherwise: still built)
             core_log(c, "core: prebuild: program %s came back as %s", h.c_str(), hex16(p->hash).c_str());
@@ -171,17 +175,26 @@ static int prebuild_run(CgCore *c, const char *path) {
         if (!marker.empty()) plat_file_delete(marker.c_str());
         prebuild_add(c, ok ? &CgCorePrebuildStats::programs_built : &CgCorePrebuildStats::programs_failed);
         if (ok) ids[h] = pid;
-    }
-    for (const ManifestDraw &d : md.draws) {
-        if (c->prebuild_quit) break;
+    };
+    size_t draws_ready = 0;
+    auto build_draw = [&](const ManifestDraw &d) {
         auto it = ids.find(hex16(d.program));
-        if (it == ids.end() || !c->be || !c->be->prebuild_draw) {
+        if (it == ids.end()) {
             prebuild_add(c, &CgCorePrebuildStats::skipped);
-            continue;
+            return;
         }
         Program *p = programs_get(c->progs, it->second);
-        manifest_draw(c->manifest, p->hash, d.k);   // (this cache dir's manifest holds what it was built from)
-        c->be->prebuild_draw(c->be->self, p, d.k, 1);
+        manifest_import_draw(c->manifest, p->hash, d.k, d.first_ms);   // (this cache dir's manifest holds what it was built from)
+        if (!c->be || !c->be->prebuild_draw) {
+            prebuild_add(c, &CgCorePrebuildStats::skipped);
+            return;
+        }
+        if (c->be->prebuild_draw(c->be->self, p, d.k, 1)) draws_ready++;
+    };
+    for (const ManifestItem &item : plan) {
+        if (c->prebuild_quit) break;
+        if (item.draw) build_draw(md.draws[item.index]);
+        else build_program(md.programs[item.index]);
     }
     PipeStats r1 = {}, s1 = {};
     if (c->be && c->be->pipe_stats) c->be->pipe_stats(c->be->self, &r1, &s1);
@@ -198,13 +211,14 @@ static int prebuild_run(CgCore *c, const char *path) {
     CgCorePrebuildStats out = st;
     plat_mutex_unlock(&c->prebuild_m);
     core_log(c, "core: prebuild of %s: %llu programs (%llu built, %llu failed, %llu in the fault table, %llu without their "
-             "stages; shader objects: %llu stages from the kept binaries, %llu compiled), %llu draw states (%llu skipped): "
+             "stages; shader objects: %llu stages from the kept binaries, %llu compiled), %llu draw states (%llu ready, %llu skipped): "
              "%llu pipelines built (%llu from the driver's cache, %llu compiled; %llu failed, %llu in the fault table), %llu "
              "stand-ins built (%llu failed), %.2f s",
              path, (unsigned long long)out.programs, (unsigned long long)out.programs_built,
              (unsigned long long)out.programs_failed, (unsigned long long)out.programs_faulted,
              (unsigned long long)out.programs_missing, (unsigned long long)out.objects_cached,
-             (unsigned long long)out.objects_compiled, (unsigned long long)out.draws, (unsigned long long)out.skipped,
+             (unsigned long long)out.objects_compiled, (unsigned long long)out.draws, (unsigned long long)draws_ready,
+             (unsigned long long)out.skipped,
              (unsigned long long)out.pipelines_built, (unsigned long long)out.pipelines_cached,
              (unsigned long long)out.pipelines_compiled, (unsigned long long)out.pipelines_failed,
              (unsigned long long)out.pipelines_faulted, (unsigned long long)out.standins_built,
@@ -214,8 +228,11 @@ static int prebuild_run(CgCore *c, const char *path) {
 
 static void prebuild_thread(void *arg) {
     CgCore *c = (CgCore *)arg;
-    prebuild_run(c, c->prebuild_path.c_str());
+    plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
+    prebuild_run(c, c->prebuild_path.c_str(), c->prebuild_opening);
 }
+
+static int start_prebuild(CgCore *c, const char *path, int wait, CgCorePrebuildStats *out, bool opening);
 
 static void manifest_log(const char *line) { core_log(log_core, "%s", line); }
 
@@ -357,7 +374,7 @@ CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const ch
              cfg->sync_pipelines ? ", programs built when first drawn (sync)" : "");
     c->frame_t0 = plat_now_ns();
     if (cfg->prebuild && !c->cache_dir.empty())
-        cg_core_prebuild(c, (c->cache_dir + "/manifest.txt").c_str(), 0, nullptr);
+        start_prebuild(c, (c->cache_dir + "/manifest.txt").c_str(), 0, nullptr, cfg->prebuild == 2);
     return c;
 }
 
@@ -554,9 +571,8 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *byt
         recs = c->virt_recs.data(), bytes = c->virt_bytes.data();
         virt_note(c);
     }
-    size_t nprogs;
-    const ProgramSummary *const *sums = programs_summaries(c->progs, &nprogs);
-    BuildEnv env = {&c->bt, sums, nprogs, c->cfg.no_target_merge, c->cfg.no_hoist, c->cfg.no_clear_load,
+    programs_summaries(c->progs, c->batch_programs);
+    BuildEnv env = {&c->bt, c->batch_programs.data(), c->batch_programs.size(), c->cfg.no_target_merge, c->cfg.no_hoist, c->cfg.no_clear_load,
                     c->cfg.no_version, 0, 0, c->be ? cpu_bytes : nullptr, c->be, c->cfg.no_clear_fold, c->cfg.no_handles};
     int slot = c->scratch_slot;
     if (c->scratch) {   // this batch's scratch window, once the batch that had it last is done
@@ -755,7 +771,7 @@ const char *cg_core_device_name(CgCore *c) { return c->name; }
 
 const char *cg_core_device_id(CgCore *c) { return c->be && c->be->device_id ? c->be->device_id(c->be->self) : ""; }
 
-int cg_core_prebuild(CgCore *c, const char *manifest_path, int wait, CgCorePrebuildStats *out) {
+static int start_prebuild(CgCore *c, const char *manifest_path, int wait, CgCorePrebuildStats *out, bool opening) {
     if (c->prebuild_thread) {   // (one at a time: the last one ends first)
         plat_thread_join(c->prebuild_thread);
         c->prebuild_thread = nullptr;
@@ -767,13 +783,18 @@ int cg_core_prebuild(CgCore *c, const char *manifest_path, int wait, CgCorePrebu
     if (!wait) {
         if (!plat_file_exists(manifest_path)) return 0;
         c->prebuild_path = manifest_path;
+        c->prebuild_opening = opening;
         // (translations recurse deeply: gfx/include/cradlegfx/shader.h asks for 2 MiB at least)
         c->prebuild_thread = plat_thread_new_ex(prebuild_thread, c, "cg-prebuild", 8u << 20);
         return c->prebuild_thread != nullptr;
     }
-    int ok = prebuild_run(c, manifest_path);
+    int ok = prebuild_run(c, manifest_path, opening);
     if (out) cg_core_prebuild_stats(c, out);
     return ok;
+}
+
+int cg_core_prebuild(CgCore *c, const char *manifest_path, int wait, CgCorePrebuildStats *out) {
+    return start_prebuild(c, manifest_path, wait, out, false);
 }
 
 void cg_core_prebuild_stats(CgCore *c, CgCorePrebuildStats *out) {

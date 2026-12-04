@@ -232,7 +232,7 @@ static void build_one(Programs *ps, Program *p) {
 }
 
 static void finish_one(Programs *ps, Program *p) {
-    if (ps->cfg.manifest) manifest_program(ps->cfg.manifest, p);   // (what was asked for, whether it builds or not)
+    if (ps->cfg.manifest) manifest_program(ps->cfg.manifest, p, p->manifest_ms);   // (what was asked for, whether it builds or not)
     build_one(ps, p);
     if (__atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROG_FAILED) {
         __atomic_store_n(&p->sum.failed, 1, __ATOMIC_RELEASE);
@@ -316,7 +316,7 @@ static uint32_t u32_at(const std::vector<uint8_t> &v, size_t off) {
     return x;
 }
 
-uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_zero) {
+uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_zero, const uint64_t *replay_ms) {
     Program *p = new Program;
     memset(&p->sum, 0, sizeof p->sum);
     memset(p->pair_key, 0, sizeof p->pair_key);
@@ -370,16 +370,27 @@ uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_
     auto same = ps->by_hash.find(hk);
     if (same != ps->by_hash.end()) {   // (the same stages again: one program, translated once)
         uint32_t id = same->second;
+        Program *existing = ps->list[id];
+        bool observe = ps->cfg.manifest && (replay_ms || !existing->guest_registered);
+        if (!replay_ms) existing->guest_registered = true;
         plat_mutex_unlock(&ps->m);
+        if (observe) {
+            uint64_t ms = replay_ms ? *replay_ms : manifest_elapsed_ms(ps->cfg.manifest);
+            manifest_program(ps->cfg.manifest, p, ms, false);
+        }
         delete p;
         return id;
     }
+    p->guest_registered = !replay_ms;
+    if (ps->cfg.manifest) p->manifest_ms = replay_ms ? *replay_ms : manifest_elapsed_ms(ps->cfg.manifest);
     p->id = (uint32_t)ps->list.size();
     ps->by_hash[hk] = p->id;
     ps->list.push_back(p);
     ps->sums.push_back(&p->sum);
-    ps->queue.push_back(p->id);
-    plat_cond_signal(&ps->cv);
+    if (!replay_ms) {   // the replay thread builds its own request at its scheduling priority
+        ps->queue.push_back(p->id);
+        plat_cond_signal(&ps->cv);
+    }
     plat_mutex_unlock(&ps->m);
     return p->id;
 }
@@ -426,9 +437,11 @@ void programs_release(Programs *ps, uint32_t id) {
     (void)ps, (void)id;   // kept until the core goes: a recording in flight may still name it
 }
 
-const ProgramSummary *const *programs_summaries(Programs *ps, size_t *n) {
-    *n = ps->sums.size();
-    return ps->sums.data();
+void programs_summaries(Programs *ps, std::vector<const ProgramSummary *> &out) {
+    program_lock(ps);
+    // The prebuild can append programs while this batch uses its snapshot.
+    out.insert(out.end(), ps->sums.begin() + out.size(), ps->sums.end());
+    plat_mutex_unlock(&ps->m);
 }
 
 Program *programs_get(Programs *ps, uint32_t id) {
@@ -475,7 +488,9 @@ uint32_t programs_find(Programs *ps, const uint8_t hash[16]) {
 void programs_counts(Programs *ps, uint64_t *ready, uint64_t *pending, uint64_t *failed) {
     *ready = __atomic_load_n(&ps->ready, __ATOMIC_RELAXED);
     *failed = __atomic_load_n(&ps->failed, __ATOMIC_RELAXED);
+    program_lock(ps);
     size_t total = ps->list.size() - 1;
+    plat_mutex_unlock(&ps->m);
     *pending = total > *ready + *failed ? total - *ready - *failed : 0;
 }
 

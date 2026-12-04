@@ -83,8 +83,8 @@ void write_read(const std::string &dir) {
     Manifest *m = manifest_open(dir.c_str(), quiet);
     T_CHECK(m != nullptr);
     Program *p = program(0x11, 1);
-    manifest_program(m, p);
-    manifest_program(m, p);   // again: one line
+    manifest_program(m, p, 11);
+    manifest_program(m, p, 11);   // again: one line
     DrawKey a = key(0), b = key(1);
     manifest_draw(m, p->hash, a);
     manifest_draw(m, p->hash, a);
@@ -94,10 +94,10 @@ void write_read(const std::string &dir) {
     T_EQ_U64(draws, 2);
     manifest_close(m);
     std::string path = dir + "/manifest.txt", first = file(path);
-    // a second run recording the same writes nothing
+    // A second run with the same or later times keeps the file unchanged.
     m = manifest_open(dir.c_str(), quiet);
-    manifest_program(m, p);
-    manifest_draw(m, p->hash, b);
+    manifest_program(m, p, 11);
+    manifest_import_draw(m, p->hash, b, UINT64_MAX);
     T_EQ_U64(manifest_counts(m, &draws), 1);
     manifest_close(m);
     T_CHECK(file(path) == first);
@@ -147,8 +147,8 @@ void versions(const std::string &dir) {
 void merge(const std::string &a, const std::string &b, const std::string &out) {
     Manifest *m = manifest_open(b.c_str(), quiet);
     Program *p = program(0x22, 0), *q = program(0x11, 1);
-    manifest_program(m, p);
-    manifest_program(m, q);   // (the program the first run had too)
+    manifest_program(m, p, 11);
+    manifest_program(m, q, 3);   // (the program the first run had too)
     manifest_draw(m, p->hash, key(2));
     manifest_draw(m, q->hash, key(0));
     manifest_close(m);
@@ -161,12 +161,57 @@ void merge(const std::string &a, const std::string &b, const std::string &out) {
     T_EQ_U64(manifest_read((out + "/manifest.txt").c_str(), &md), 1);
     T_EQ_U64(md.programs.size(), 2);
     T_EQ_U64(md.draws.size(), 3);
+    T_CHECK(md.programs.size() == 2 && md.programs[0].first_ms == 3 && md.programs[1].first_ms == 11);
     uint32_t st;
     std::vector<uint8_t> ctl, code;
     T_CHECK(manifest_stage_load((out + "/manifest.txt").c_str(), p->stage_hash[CG_STAGE_VS], &st, &ctl, &code));
     T_CHECK(code == p->st[CG_STAGE_VS].code);
     T_CHECK(manifest_stage_load((out + "/manifest.txt").c_str(), q->stage_hash[CG_STAGE_FS], &st, &ctl, &code));
     T_EQ_U64(manifest_merge(out.c_str(), ins, 2, &why), 0);   // again: nothing new
+    delete p;
+    delete q;
+}
+
+void opening(const std::string &dir) {
+    plat_file_mkdir_p(dir.c_str());
+    std::string path = dir + "/manifest.txt";
+    Program *p = program(1, 0);
+    std::string prog = "P " + hex16(p->hash) + " 0 0:" + hex16(p->stage_hash[0]) + " 1:" + hex16(p->stage_hash[1]);
+    std::string draw = "D " + hex16(p->hash) + " " + drawkey_text(key(0));
+    std::string old = "cradlegfx-manifest 1\n" + prog + "\n" + draw + "\n";
+    plat_file_write(path.c_str(), old.data(), old.size());
+    ManifestData legacy;
+    T_CHECK(manifest_read(path.c_str(), &legacy) == 1);
+    T_CHECK(manifest_plan(legacy, true, 120000).empty());
+    T_CHECK(manifest_plan(legacy, false, 0).size() == 2);
+    Manifest *m = manifest_open(dir.c_str(), quiet);
+    manifest_import_draw(m, p->hash, key(0), 250);
+    manifest_import_draw(m, p->hash, key(0), 200);
+    manifest_import_draw(m, p->hash, key(0), 201);
+    manifest_import_draw(m, p->hash, key(1), 301);
+    manifest_program(m, p, 200);
+    Program *q = program(2, 0);
+    manifest_program(m, q, 300);
+    manifest_close(m);
+    ManifestData md;
+    T_CHECK(manifest_read(path.c_str(), &md) == 1 && md.malformed == 0);
+    T_CHECK(md.programs.size() == 2 && md.draws.size() == 2);
+    auto plan = manifest_plan(md, true, 301);
+    T_CHECK(plan.size() == 3);
+    if (plan.size() == 3) {
+        T_CHECK(!plan[0].draw && plan[0].first_ms == 200);
+        T_CHECK(plan[1].draw && plan[1].index == 0 && plan[1].first_ms == 200);
+        T_CHECK(!plan[2].draw && plan[2].first_ms == 300);
+    }
+    T_CHECK(manifest_plan(md, true, 200).empty());
+    // A real draw after replay can still improve its source time.
+    m = manifest_open(dir.c_str(), quiet);
+    manifest_import_draw(m, p->hash, key(2), UINT64_MAX);
+    manifest_draw(m, p->hash, key(2));
+    manifest_close(m);
+    ManifestData observed;
+    T_CHECK(manifest_read(path.c_str(), &observed) == 1);
+    T_CHECK(observed.draws.size() == 3 && observed.draws[2].first_ms < UINT64_MAX);
     delete p;
     delete q;
 }
@@ -179,6 +224,7 @@ int main(void) {
     snprintf(dir, sizeof dir, "%s/t_core_manifest_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
     std::string d(dir);
     write_read(d + "/a");
+    opening(d + "/opening");
     versions(d + "/v");
     merge(d + "/a", d + "/b", d + "/out");
     return T_DONE();

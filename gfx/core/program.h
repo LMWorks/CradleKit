@@ -30,6 +30,8 @@ struct TexelSlot { uint32_t stage, bank, offset; };
 struct Program {
     std::vector<TexelSlot> texel_slots;
     uint32_t id;
+    uint64_t manifest_ms = UINT64_MAX;   // time supplied to the build worker
+    bool guest_registered = false;
     // The program's identity across runs and devices (the manifest's): a hash of its stages' keys (cg_shader_key) and
     // the depth mode it is translated for (taken when it is added: cradlegfx/core.h's cg_core_depth_mode)
     uint8_t hash[16];
@@ -86,10 +88,11 @@ Programs *programs_new(const ProgramsConfig &cfg);
 void programs_free(Programs *ps);
 // A program of these stages: the one already added with the same stages and depth mode (programs are kept until the
 // core goes), else a new one queued for the build thread. depth_zero < 0: the current depth mode
-uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_zero = -1);
+uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_zero = -1,
+                      const uint64_t *replay_ms = nullptr);
 void programs_release(Programs *ps, uint32_t id);
 // The summaries by id for the pass builder (pointers stay valid until programs_free)
-const ProgramSummary *const *programs_summaries(Programs *ps, size_t *n);
+void programs_summaries(Programs *ps, std::vector<const ProgramSummary *> &out);
 Program *programs_get(Programs *ps, uint32_t id);
 // sync: build it now on this thread if it is still pending (replays, shots)
 int programs_ready(Programs *ps, uint32_t id, int sync);

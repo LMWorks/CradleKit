@@ -7,6 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <algorithm>
+#include <charconv>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "manifest.h"
@@ -156,13 +159,16 @@ int drawkey_parse(const char *text, DrawKey *k) {
 
 // ---- writing
 
+using Times = std::unordered_map<std::string, uint64_t>;
+
 struct Manifest {
     std::string dir, path;
     void (*log)(const char *);
     PlatMutex m;
-    std::unordered_set<std::string> lines;   // in the file or pending
+    Times lines;   // in the file or pending
     std::unordered_set<uint64_t> seen;       // draw keys looked up (the drawing thread's fast path)
     std::string pending;
+    uint64_t start_ns = plat_now_ns();
     uint64_t flushed_ns = 0, programs = 0, draws = 0;
 };
 
@@ -195,11 +201,30 @@ template <class F> static int each_line(const char *text, F fn) {
         nl = strchr(s, '\n');
         std::string line(s, nl ? (size_t)(nl - s) : strlen(s));
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (!line.empty() && line[0] != '#') fn(line);
+        if (line.compare(0, 10, "#first-ms ") == 0) {
+            uint64_t ms;
+            const char *end = line.data() + line.size();
+            auto r = std::from_chars(line.data() + 10, end, ms);
+            if (r.ec == std::errc{} && r.ptr < end && *r.ptr == ' ')
+                fn(line.substr(r.ptr + 1 - line.data()), ms);
+        } else if (!line.empty() && line[0] != '#') fn(line, UINT64_MAX);
         s = nl ? nl + 1 : s + strlen(s);
     }
     return 1;
 }
+
+// Append the version-1 line once. Earlier observations only append a comment.
+static bool remember(Times &times, const std::string &line, uint64_t ms, std::string *pending = nullptr) {
+    auto entry = times.emplace(line, UINT64_MAX);
+    if (entry.second && pending) *pending += line + "\n";
+    if (ms < entry.first->second) {
+        entry.first->second = ms;
+        if (pending) *pending += "#first-ms " + std::to_string(ms) + " " + line + "\n";
+    }
+    return entry.second;
+}
+
+uint64_t manifest_elapsed_ms(const Manifest *m) { return (plat_now_ns() - m->start_ns) / 1000000; }
 
 Manifest *manifest_open(const char *cache_dir, void (*log)(const char *line)) {
     if (!cache_dir || !*cache_dir) return nullptr;
@@ -209,8 +234,8 @@ Manifest *manifest_open(const char *cache_dir, void (*log)(const char *line)) {
     plat_file_mkdir_p((m->dir + "/stages").c_str());
     uint64_t n = 0;
     if (uint8_t *t = plat_file_read(m->path.c_str(), &n)) {
-        int ok = each_line((const char *)t, [&](const std::string &line) {
-            m->lines.insert(line);
+        int ok = each_line((const char *)t, [&](const std::string &line, uint64_t ms) {
+            if (!remember(m->lines, line, ms) || line.empty()) return;
             m->programs += line[0] == 'P', m->draws += line[0] == 'D';
         });
         free(t);
@@ -262,7 +287,7 @@ uint64_t manifest_counts(Manifest *m, uint64_t *draws) {
 
 static std::string stage_path(const std::string &dir, const uint8_t h[16]) { return dir + "/stages/" + hex16(h) + ".bin"; }
 
-void manifest_program(Manifest *m, const Program *p) {
+void manifest_program(Manifest *m, const Program *p, uint64_t first_ms, bool write_stages) {
     if (!m) return;
     char b[64];
     snprintf(b, sizeof b, " %d", p->depth_zero ? 1 : 0);
@@ -272,6 +297,7 @@ void manifest_program(Manifest *m, const Program *p) {
         if (!sb.present) continue;
         snprintf(b, sizeof b, " %d:", s);
         line += b + hex16(p->stage_hash[s]);
+        if (!write_stages) continue;
         std::string path = stage_path(m->dir, p->stage_hash[s]);
         if (plat_file_exists(path.c_str())) continue;
         std::vector<uint8_t> f(32);
@@ -284,7 +310,19 @@ void manifest_program(Manifest *m, const Program *p) {
             mlog(m, "core: manifest: could not write %s", path.c_str());
     }
     plat_mutex_lock(&m->m);
-    if (m->lines.insert(line).second) m->pending += line + "\n", m->programs++;
+    m->programs += remember(m->lines, line, first_ms, &m->pending);
+    plat_mutex_unlock(&m->m);
+}
+
+static void record_draw(Manifest *m, const uint8_t program[16], const DrawKey &k, uint64_t ms) {
+    std::string line = "D " + hex16(program) + " " + drawkey_text(k);
+    m->draws += remember(m->lines, line, ms, &m->pending);
+}
+
+void manifest_import_draw(Manifest *m, const uint8_t program[16], const DrawKey &k, uint64_t ms) {
+    if (!m) return;
+    plat_mutex_lock(&m->m);
+    record_draw(m, program, k, ms);
     plat_mutex_unlock(&m->m);
 }
 
@@ -292,10 +330,7 @@ void manifest_draw(Manifest *m, const uint8_t program[16], const DrawKey &k) {
     if (!m) return;
     uint64_t h = fnv(&k, sizeof k, fnv(program, 16));
     plat_mutex_lock(&m->m);
-    if (m->seen.insert(h).second) {
-        std::string line = "D " + hex16(program) + " " + drawkey_text(k);
-        if (m->lines.insert(line).second) m->pending += line + "\n", m->draws++;
-    }
+    if (m->seen.insert(h).second) record_draw(m, program, k, manifest_elapsed_ms(m));
     plat_mutex_unlock(&m->m);
 }
 
@@ -325,17 +360,42 @@ int manifest_read(const char *path, ManifestData *out) {
     uint64_t n = 0;
     uint8_t *t = plat_file_read(path, &n);
     if (!t) return -1;
-    std::unordered_set<std::string> once;
-    int ok = each_line((const char *)t, [&](const std::string &line) {
-        if (!once.insert(line).second) return;
+    std::unordered_map<std::string, ManifestItem> seen;
+    int ok = each_line((const char *)t, [&](const std::string &line, uint64_t ms) {
+        auto found = seen.find(line);
+        if (found != seen.end()) {
+            const auto &i = found->second;
+            uint64_t &first = i.draw ? out->draws[i.index].first_ms : out->programs[i.index].first_ms;
+            first = std::min(first, ms);
+            return;
+        }
         ManifestProgram p;
         ManifestDraw d;
-        if (parse_program(line, &p)) out->programs.push_back(p);
-        else if (parse_draw(line, &d)) out->draws.push_back(d);
-        else out->malformed++;
+        if (parse_program(line, &p)) {
+            seen.emplace(line, ManifestItem{ms, out->programs.size(), false});
+            p.first_ms = ms;
+            out->programs.push_back(p);
+        } else if (parse_draw(line, &d)) {
+            seen.emplace(line, ManifestItem{ms, out->draws.size(), true});
+            d.first_ms = ms;
+            out->draws.push_back(d);
+        } else out->malformed++;
     });
     free(t);
     return ok;
+}
+
+std::vector<ManifestItem> manifest_plan(const ManifestData &data, bool opening, uint64_t until_ms) {
+    std::vector<ManifestItem> items;
+    auto add = [&](uint64_t ms, size_t i, bool draw) {
+        if (!opening || ms < until_ms) items.push_back({ms, i, draw});
+    };
+    for (size_t i = 0; i < data.programs.size(); i++) add(data.programs[i].first_ms, i, false);
+    for (size_t i = 0; i < data.draws.size(); i++) add(data.draws[i].first_ms, i, true);
+    if (opening) std::stable_sort(items.begin(), items.end(), [](const ManifestItem &a, const ManifestItem &b) {
+        return a.first_ms < b.first_ms;
+    });
+    return items;
 }
 
 static std::string dir_of(const char *path) {
@@ -364,10 +424,10 @@ int manifest_stage_load(const char *manifest_path, const uint8_t hash[16], uint3
 long manifest_merge(const char *out_dir, const char *const *in, int n, std::string *why) {
     std::string od(out_dir), op = od + "/manifest.txt";
     plat_file_mkdir_p((od + "/stages").c_str());
-    std::unordered_set<std::string> have;
+    Times have;
     uint64_t sz = 0;
     if (uint8_t *t = plat_file_read(op.c_str(), &sz)) {
-        int ok = each_line((const char *)t, [&](const std::string &line) { have.insert(line); });
+        int ok = each_line((const char *)t, [&](const std::string &line, uint64_t ms) { remember(have, line, ms); });
         free(t);
         if (!ok) {
             if (why) *why = op + " is not a manifest of this version";
@@ -389,7 +449,7 @@ long manifest_merge(const char *out_dir, const char *const *in, int n, std::stri
             continue;
         }
         std::string src = dir_of(in[i]);
-        int ok = each_line((const char *)t, [&](const std::string &line) {
+        int ok = each_line((const char *)t, [&](const std::string &line, uint64_t ms) {
             ManifestProgram mp;
             ManifestDraw md;
             if (!parse_program(line, &mp) && !parse_draw(line, &md)) return;   // (malformed: not carried over)
@@ -406,7 +466,7 @@ long manifest_merge(const char *out_dir, const char *const *in, int n, std::stri
                     }
                 }
             }
-            if (have.insert(line).second) add += line + "\n", added++;
+            added += remember(have, line, ms, &add);
         });
         free(t);
         if (!ok && why) *why += std::string(*why->c_str() ? "; " : "") + in[i] + ": not a manifest of this version";

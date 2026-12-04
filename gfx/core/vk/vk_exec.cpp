@@ -2963,33 +2963,38 @@ void vk_pipe_free(Vk *v) {
 VkPipeline vk_pipe_for(Vk *v, const PipeDesc &d, int sync) { return (VkPipeline)pipelines_get(v->pipes, d, sync); }
 
 // The prebuild (core.cpp): what draw() and draw_emulated() would ask for with this state
-void vk_prebuild_draw(void *self, Program *p, const DrawKey &k, int sync) {
+bool vk_prebuild_draw(void *self, Program *p, const DrawKey &k, int sync) {
     Vk *v = (Vk *)self;
     VkProg *vp = p ? (VkProg *)p->be : nullptr;
-    if (!vp || !v->pipes) return;
+    if (!vp || !v->pipes) return false;
     const uint32_t in = p->sum.st[CG_STAGE_VS].inputs;
     const int prim = k.prim, real = !(v->cfg->standin_only && vp->pull);
-    auto get = [&](const PipeDesc &d) { pipelines_get(d.standin ? v->standin_pipes : v->pipes, d, sync); };
+    bool ready = true, requested = false;
+    auto get = [&](const PipeDesc &d) {
+        requested = true;
+        if (!pipelines_get(d.standin ? v->standin_pipes : v->pipes, d, sync)) ready = false;
+    };
     if (prim == PIPE_PRIM_MESH) {   // a mesh draw's (draw_mesh)
         if (vp->mesh) get(desc_of(v, p, k, 2, PIPE_VARIANT_MESH, 0, 0));
-        return;
+        return requested && ready;
     }
     if (p->st[CG_STAGE_GS].present) {
         int t = gs_input(prim);
-        if (t < 0 || !vp->topo[t]) return;
+        if (t < 0 || !vp->topo[t]) return false;
         if (!p->emulated) {
             get(desc_of(v, p, k, topo_class(prim), 1 + t, in, 0));
-            return;
+            return requested && ready;
         }
         const int store_prim = k.store_restart ? 3 : 0;
         uint32_t topo = p->gs_ds[t].refl ? p->gs_ds[t].refl->emulation_topology : 4;
         if (real) get(desc_of(v, p, k, topo_class(store_prim), 0, in, 0));
         if (v->standins && vp->pull) get(desc_of(v, p, k, topo_class(store_prim), 0, in, 1));
         get(desc_of(v, p, k, topo == 0 ? 0 : topo == 1 ? 1 : 2, 1 + t, 0, 0));
-        return;
+        return requested && ready;
     }
     if (real) get(desc_of(v, p, k, topo_class(prim), 0, in, 0));
     if (v->standins && vp->pull) get(desc_of(v, p, k, topo_class(prim), 0, in, 1));
+    return requested && ready;
 }
 
 void vk_pipe_stats(void *self, PipeStats *real, PipeStats *standins) {

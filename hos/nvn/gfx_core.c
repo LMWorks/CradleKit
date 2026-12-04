@@ -135,7 +135,17 @@ static CgCore *core_get(void) {
         cc.no_standins = standin && !strcmp(standin, "0");
         cc.standin_only = standin && !strcmp(standin, "only");
         cc.no_manifest = setting_off("CORE_MANIFEST");
-        cc.prebuild = cfg_get("CORE_PREBUILD") && !strcmp(cfg_get("CORE_PREBUILD"), "1");
+        const char *prebuild = cfg_get("CORE_PREBUILD");
+        if (prebuild && !strcmp(prebuild, "opening")) {
+            cc.prebuild = 2;
+            cc.prebuild_until_ms = 120000;
+            const char *limit = cfg_get("CORE_PREBUILD_UNTIL_S");
+            if (limit && *limit >= '0' && *limit <= '9') {
+                char *end;
+                uint64_t seconds = strtoull(limit, &end, 10);
+                if (!*end && seconds <= UINT64_MAX / 1000) cc.prebuild_until_ms = seconds * 1000;
+            }
+        } else cc.prebuild = prebuild && !strcmp(prebuild, "1");
         cc.no_object_cache = setting_off("CORE_OBJECT_CACHE");
         const char *mem = cfg_get("CORE_MEM");
         cc.mem_mode = mem && !strcmp(mem, "mirror") ? CG_MEM_MIRROR : mem && !strcmp(mem, "import") ? CG_MEM_IMPORT : CG_MEM_AUTO;

@@ -423,7 +423,10 @@ format: one line a program, its stages by content hash with the binaries in `<ca
 the one translation input that is not the host's; one line a draw state, the pipeline key before the device's
 normalisation: only dead state cleared, with the primitive the stage set and topology class come from). It is
 appended to, never rewritten, deduplicated within and across runs, versioned (`cradlegfx-manifest 1`), and merged by
-taking the union of lines (`manifest_merge`, `x_core_prebuild merge`). Programs are recorded by the build thread,
+taking the union of entries (`manifest_merge`, `x_core_prebuild merge`). A `#first-ms <ms> <entry>` comment
+records milliseconds since the manifest opened, at guest program registration or first draw-state use. Only a new
+minimum is appended. Older readers ignore the comments. Untimed entries acquire times when observed in play.
+Replay preserves the recorded times, including unknown ones. Programs are written by the build thread,
 draw states by the drawing thread when the bound state changed (a lookup), written at a present at most once a second.
 `no_manifest` (hos `CORE_MANIFEST=0`) turns it off.
 
@@ -445,7 +448,13 @@ what a prebuild can hand over. A program whose build took a process down is neve
   naming what it was building. `x_core_prebuild list` says what a manifest holds.
 - At the start (optional, off by default): `CgCoreConfig.prebuild` (hos `CORE_PREBUILD=1`) runs the cache dir's
   manifest on a thread of its own as the game starts; the game's programs are the same programs (the hash), so their
-  draws find the pipelines made.
+  draws find the pipelines made. `CORE_PREBUILD=opening` selects entries first needed strictly before
+  `CORE_PREBUILD_UNTIL_S` (whole seconds, default 120). Programs and draw states share one first-use order, with
+  programs first on ties. Untimed entries stay eligible for full prebuild only. Run the opening once with manifest
+  recording enabled to give an existing cache times. The cutoff selects entries from earlier runs and does not
+  impose a deadline on this run. The startup worker runs below normal priority on Windows and macOS. The
+  `core: prebuild of` line reports selected entries, programs built, draw states ready or skipped, and wall time.
+  Shader-object devices can skip every draw state because the program build already prepares their shaders.
 - Tests: `t_core_manifest` (no GPU: a draw key's text both ways, writing with deduplication within and across runs,
   reading with the stage binaries, another version refused, malformed lines skipped, merging two runs and merging
   again adds nothing); `t_core_vk` records a manifest, prebuilds into a fresh cache dir (1 program, 2 pipelines and a

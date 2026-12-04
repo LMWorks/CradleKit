@@ -514,7 +514,7 @@ void vk_log(Vk *v, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 int vk_pipe_init(Vk *v);
 void vk_pipe_free(Vk *v);
 VkPipeline vk_pipe_for(Vk *v, const PipeDesc &d, int sync);
-void vk_prebuild_draw(void *self, Program *p, const DrawKey &k, int sync);   // Backend.prebuild_draw
+bool vk_prebuild_draw(void *self, Program *p, const DrawKey &k, int sync);   // Backend.prebuild_draw
 void vk_pipe_stats(void *self, PipeStats *real, PipeStats *standins);
 void vk_img_transcoder_destroy(Vk *v);
 void vk_img_astc_poll(Vk *v, int wait);   // the transcoded levels the GPU finished into the disk cache

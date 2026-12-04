@@ -3036,11 +3036,12 @@ void pull_scene(CgCore *c, uint32_t prog) {
     submit(c);
 }
 
-CgCore *pull_core(int pipelines, int only, int sync, const char *cache) {
+CgCore *pull_core(int pipelines, int only, int sync, const char *cache, int prebuild = 0, uint64_t until_ms = 0) {
     CgCoreConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = sync, cfg.pipelines = pipelines, cfg.standin_only = only;
     cfg.cache_dir = cache;
+    cfg.prebuild = prebuild, cfg.prebuild_until_ms = until_ms;
     CgCoreHost hst = {nullptr, written, quiet};
     const char *why = "";
     CgCore *c = cg_core_create(&cfg, &hst, &why);
@@ -3132,6 +3133,30 @@ void prebuild_tests(int pipelines) {
     T_EQ_U64(md.programs.size(), 1);
     T_EQ_U64(md.draws.size(), 2);   // the two vertex layouts
     CgCorePrebuildStats p1, p2;
+    // Add an untimed legacy state. The background opening replay uses only the two observed layouts.
+    if (md.draws.size() == 2 && md.programs.size() == 1) {
+        std::string opening = std::string(base) + "/opening", source = run + "/manifest.txt";
+        const char *input = source.c_str();
+        T_CHECK(cg::manifest_merge(opening.c_str(), &input, 1, nullptr) == 3);
+        cg::DrawKey legacy = md.draws[0].k;
+        legacy.prim = 99;
+        cg::Manifest *manifest = cg::manifest_open(opening.c_str(), nullptr);
+        cg::manifest_import_draw(manifest, md.programs[0].hash, legacy, UINT64_MAX);
+        cg::manifest_close(manifest);
+        c = pull_core(pipelines, 0, 1, opening.c_str(), 2, UINT64_MAX);
+        T_CHECK(c != nullptr);
+        if (c) {
+            for (int i = 0; i < 10000; i++) {
+                cg_core_prebuild_stats(c, &p1);
+                if (p1.done) break;
+                plat_sleep_ms(1);
+            }
+            T_CHECK(p1.done && p1.programs_built == 1 && p1.draws == 2);
+            T_CHECK(pull_run(c, last, &st));
+            T_CHECK(memcmp(first, last, sizeof first) == 0);
+            cg_core_destroy(c);
+        }
+    }
     c = pull_core(pipelines, 0, 0, pre.c_str());
     T_CHECK(cg_core_prebuild(c, (run + "/manifest.txt").c_str(), 1, &p1));
     cg_core_destroy(c);

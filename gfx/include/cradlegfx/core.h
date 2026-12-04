@@ -327,7 +327,7 @@ typedef struct CgCoreConfig {
     int no_standins, standin_only;
     // The manifest and the offline prebuild (gfx/core/README.md, "Offline prebuild"): every program and draw state is
     // recorded in <cache_dir>/manifest.txt (no_manifest: not). prebuild: at the start the manifest's programs and
-    // pipelines are built in the background (cg_core_prebuild without waiting); 0, the default: not
+    // pipelines are built in the background (1: all, 2: the opening before prebuild_until_ms); 0, the default: off
     int no_manifest, prebuild;
     // Shader objects' binaries kept in <cache_dir>/shaders-<driver>/ and made again from them (gfx/core/README.md,
     // "Offline prebuild"); no_object_cache: not (the A/B)
@@ -355,6 +355,7 @@ typedef struct CgCoreConfig {
     // of the DLLs (NULL: upscalers/streamline next to the executable when it has them, else the executable's folder)
     int upscaler;
     const char *upscaler_dir;
+    uint64_t prebuild_until_ms;   // prebuild == 2: include first uses strictly before this time
 } CgCoreConfig;
 enum { CG_UPSCALER_AUTO = 0, CG_UPSCALER_OFF, CG_UPSCALER_DLSS };
 

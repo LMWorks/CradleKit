@@ -382,7 +382,7 @@ struct Backend {
     int fs_guard_by_blend;  // pixel stages' NaN guard only on the targets a pipeline blends (ProgramsConfig)
     // The prebuild (core.cpp): the pipelines (and stand-ins) a draw of program p with state k asks for, built (sync)
     // or queued; counted into the stats. NULL: a back end without pipelines
-    void (*prebuild_draw)(void *self, Program *p, const DrawKey &k, int sync);
+    bool (*prebuild_draw)(void *self, Program *p, const DrawKey &k, int sync);
     void (*pipe_stats)(void *self, PipeStats *real, PipeStats *standins);   // zeros where there are none
     const char *(*device_id)(void *self);   // the device and driver in cache file names
     void (*set_programs)(void *self, Programs *ps);   // the core's programs (the pipeline builds look them up)

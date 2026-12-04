@@ -12,7 +12,8 @@
 //     (numbers in hex; R: the geometry emulation's storing draw restarts, A: alpha to coverage, C: depth clamp)
 //   <cache_dir>/stages/<stage hash>.bin   "CGSTAGE1", stage, control and code sizes (u32 each, 4 words), the bytes
 //
-// Lines are merged across runs and machines by taking the union (manifest_merge).
+// Optional "#first-ms <decimal> <entire P or D line>" comments record the earliest guest request.
+// Lines are merged by union, times by minimum. Untimed entries are eligible for a full prebuild.
 #pragma once
 #include <string>
 #include <vector>
@@ -28,21 +29,26 @@ struct Manifest;
 Manifest *manifest_open(const char *cache_dir, void (*log)(const char *line));
 void manifest_close(Manifest *m);   // writes what is pending
 // Records a program (its stage binaries and its line): the build thread, before its translation
-void manifest_program(Manifest *m, const Program *p);
+uint64_t manifest_elapsed_ms(const Manifest *m);
+void manifest_program(Manifest *m, const Program *p, uint64_t first_ms, bool write_stages = true);
 // Records a draw state of the program with this hash (the drawing thread: a lookup; new lines wait for a flush)
 void manifest_draw(Manifest *m, const uint8_t program[16], const DrawKey &k);
+// Replay carries the source time and leaves the live draw lookup untouched.
+void manifest_import_draw(Manifest *m, const uint8_t program[16], const DrawKey &k, uint64_t first_ms);
 // Appends the pending lines to the file (at most once a second unless now)
 void manifest_flush(Manifest *m, int now);
 uint64_t manifest_counts(Manifest *m, uint64_t *draws);   // the programs and draw states it holds
 
 // ---- reading and merging (the prebuild, the tool)
 struct ManifestProgram {
+    uint64_t first_ms;
     uint8_t hash[16];
     int depth_zero;
     uint16_t present;                      // stages it has (bit CG_STAGE_*, CG_STAGE_MESH_PRIMITIVES)
     uint8_t stage_hash[CG_PROG_SLOTS][16];
 };
 struct ManifestDraw {
+    uint64_t first_ms;
     uint8_t program[16];
     DrawKey k;
 };
@@ -51,6 +57,13 @@ struct ManifestData {
     std::vector<ManifestDraw> draws;
     int malformed = 0;                     // lines it could not read (skipped)
 };
+struct ManifestItem {
+    uint64_t first_ms;
+    size_t index;
+    bool draw;
+};
+// Full replay keeps file order within each kind. Opening replay orders both kinds together.
+std::vector<ManifestItem> manifest_plan(const ManifestData &data, bool opening, uint64_t until_ms);
 // 1 read; 0 not a manifest of this version; -1 not readable
 int manifest_read(const char *path, ManifestData *out);
 // The binary of a stage (from the stages folder beside the manifest at path): 1 when found and whole

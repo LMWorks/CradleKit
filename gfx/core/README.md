@@ -164,21 +164,24 @@ not read back.
 A fully marked Windows HOS build uses `WRITE_WATCH=soft` by default for private physical allocations in the alias
 reservation. The low heap and stack retain Windows write watch. An unmarked build, capture or fixed-layout replay
 falls back to the OS collector. Use `--set WRITE_WATCH=os` to select it explicitly. With software tracking,
-`MARK_BITMAP=1` limits lifted marks to pages covered by GPU mappings and their preceding page. Bits stay set through
+`MARK_BITMAP=1` (the default) limits lifted marks to pages covered by GPU mappings and their preceding page. Bits stay set through
 unmaps. Pool registration publishes them before its first upload, which reads existing contents. Set
 `MARK_BITMAP=0` to mark every lifted store. Native code that writes GPU-visible guest memory must go through
 [hostmark](../../tools/softwatch/README.md) or publish explicit marks. Write-watch queries default to one per pool. Set
-`CgCoreConfig.written_span_gap_bytes` (HOS `CORE_SPAN_GAP_MB`, in MiB) to combine nearby pools when the
-host collector supports span queries. A span query journals pages in pool gaps until a pool consumes them.
+`CgCoreConfig.written_span_gap_bytes` (HOS `CORE_SPAN_GAP_MB`, in MiB, default 0) to combine nearby pools
+when the host collector supports span queries. A span query journals pages in pool gaps until a pool consumes them.
 
-`WATCH_VERIFY_FRAME=N` reserves Windows write watch on the software range as well. The frame before
-N primes the reference. The next 16 frames compare every software pool query against a fresh OS snapshot,
+Verification is off by default. `WATCH_VERIFY_FRAME=N` reserves Windows write watch on the software range as well.
+The frame before N primes the reference. The next 16 frames compare every software pool query against a fresh OS snapshot,
 count missing pages before merging them, and report racing writes between snapshots separately. An OS-only
 boundary page is delivered immediately and journaled. Its next independent software query distinguishes a late
 store mark from a confirmed miss. The reconciliation log also reports outstanding journal entries. For timings use
-a separate process without the verification switch. `CG_CORE_SUBMIT_PROFILE=1` also reports 120-frame totals
-of OS and software collector calls and range bytes, excluding the two audit-only queries. It samples Windows
+a separate process without the verification switch. Submit profiling is off by default. `CG_CORE_SUBMIT_PROFILE=1`
+also reports 120-frame totals of OS and software collector calls and range bytes, excluding the two audit-only queries. It samples Windows
 CPU time for the guest main thread and the sum of live guest threads every 120 presents.
+
+The staging allocation fast path (`CG_VK_STAGING_FAST`) and batched mirror copies (`CG_VK_MIRROR_BATCH`) are on
+by default. Set either to `0` to disable that optimization.
 
 Device memory for everything else (copies, images, staging, the page table's slabs) comes from a block
 sub-allocator (`vk_alloc`/`vk_free`, vk_dev.cpp): objects up to half a block come from 16 MiB device-local or 4 MiB
@@ -621,6 +624,9 @@ the schedule, why each pass after a dependency split began (the work and the byt
 colour attachments; the counter line also gives the host's present-to-present times over its window (average,
 longest, frames over 25 ms, and those in the run); `CG_VK_SNAP_DIR` adds each pass's first attachment as that pass left
 it; `CG_VK_DUMP_SPV=<dir>` keeps every stage's SPIR-V as the device gets it.
+
+`CG_VK_DEVICE_DIAG` is off by default. Set it to `1` to capture recent submissions and collect GPU fault details
+and checkpoints on drivers that support them. Set it to `2` to include shader checkpoints for draws and dispatches.
 
 Raging Loop, 2026-11-29 (rea-msi, RTX 4060 Laptop): the KEMCO and PQube publisher logos and the "Made with Unity"
 splash draw as nxnative's reference frames show them (live run, `--shot`). A capture recorded on this back end

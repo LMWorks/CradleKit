@@ -184,21 +184,6 @@ struct Frozen {
     uint8_t disk_stamps[CG_SHADER_MESH + 1][32];
 };
 
-void stamp_host(const Frozen &target, const CgShaderHost &desc, uint8_t out[32]) {
-    Sha256 hash;
-    hash.add(CG_SHADER_TRANSLATOR, sizeof CG_SHADER_TRANSLATOR);
-    DiskWriter host;
-    host_fields(host, desc);
-    hash.add(host.bytes.data(), host.bytes.size());
-    for (size_t i = 0; i < target.switches.size(); i++) {
-        if (const auto &value = target.switches[i]) {
-            const char *key = translation_switches[i];
-            hash.add(key, strlen(key)), hash.add("=", 1), hash.add(value->c_str(), value->size() + 1);
-        }
-    }
-    hash.finish(out);
-}
-
 CgShaderHost disk_host(CgShaderHost host, int stage) {
     // The bank stores the declarations for all five of these toggles. Loading filters them for the target.
     host.position_invariant = 1;
@@ -232,13 +217,10 @@ const Frozen& frozen() {
         for (size_t e = 0; e < 8; ++e) mma_order_a[e] = host_desc.mma_order_given ? host_desc.mma_order_a[e] : e;
         for (size_t e = 0; e < 4; ++e) mma_order_b[e] = host_desc.mma_order_given ? host_desc.mma_order_b[e] : e;
         for (size_t e = 0; e < 4; ++e) mma_order_c[e] = host_desc.mma_order_given ? host_desc.mma_order_c[e] : e;
-        for (auto key = translation_switches; *key; ++key) {
-            if (const char *value = getenv(*key)) z->switches.emplace_back(value);
-            else z->switches.emplace_back();
-        }
-        stamp_host(*z, host_desc, z->stamp);
+        z->switches = read_translation_switches();
+        shader_description_stamp(host_desc, z->switches, z->stamp);
         for (int stage = 0; stage <= CG_SHADER_MESH; stage++)
-            stamp_host(*z, disk_host(host_desc, stage), z->disk_stamps[stage]);
+            shader_description_stamp(disk_host(host_desc, stage), z->switches, z->disk_stamps[stage]);
         return z;
     }();
     return *f;
@@ -706,6 +688,31 @@ bool assert_failed(std::string& why) {
 } // namespace
 
 // ---- calls
+
+std::vector<std::optional<std::string>> cg_shader::read_translation_switches() {
+    std::vector<std::optional<std::string>> switches;
+    for (auto key = translation_switches; *key; ++key) {
+        if (const char *value = getenv(*key)) switches.emplace_back(value);
+        else switches.emplace_back();
+    }
+    return switches;
+}
+
+void cg_shader::shader_description_stamp(const CgShaderHost &desc, const std::vector<std::optional<std::string>> &switches,
+                                        uint8_t out[CG_SHADER_KEY_SIZE]) {
+    Sha256 hash;
+    hash.add(CG_SHADER_TRANSLATOR, sizeof CG_SHADER_TRANSLATOR);
+    DiskWriter host;
+    host_fields(host, desc);
+    hash.add(host.bytes.data(), host.bytes.size());
+    for (size_t i = 0; i < switches.size(); i++) {
+        if (const auto &value = switches[i]) {
+            const char *key = translation_switches[i];
+            hash.add(key, strlen(key)), hash.add("=", 1), hash.add(value->c_str(), value->size() + 1);
+        }
+    }
+    hash.finish(out);
+}
 
 void cg_shader::shader_target(CgShaderHost &host, std::vector<std::optional<std::string>> &switches) {
     const auto &target = frozen();

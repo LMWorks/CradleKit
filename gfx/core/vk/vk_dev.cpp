@@ -14,6 +14,7 @@
 #include "cradlegfx/shader.h"
 #include "cradleio/cio_window.h"
 #include "vk_int.h"
+#include "vk_translation.h"
 
 namespace cg {
 
@@ -81,7 +82,7 @@ static int has_ext(const std::vector<VkExtensionProperties> &l, const char *n) {
     return 0;
 }
 
-static int load_loader(Vk *v) {
+static int load_loader(Vk *v, bool runtime) {
 #if defined(_WIN32)
     const char *names[] = {"vulkan-1.dll"};
 #elif defined(__APPLE__)
@@ -95,7 +96,9 @@ static int load_loader(Vk *v) {
     gipa = (PFN_vkGetInstanceProcAddr)plat_lib_sym(v->lib, "vkGetInstanceProcAddr");
     if (!gipa) return 0;
     // DLSS wanted: Streamline's entry point instead, so that it sees the instance, the device and the swapchain
-    if (PFN_vkGetInstanceProcAddr sl = vk_dlss_preinit(v, gipa)) gipa = sl;
+    if (runtime) {
+        if (PFN_vkGetInstanceProcAddr sl = vk_dlss_preinit(v, gipa)) gipa = sl;
+    }
 #define G(n) n = (PFN_##n)gipa(nullptr, #n);
     CG_VK_GLOBAL(G)
 #undef G
@@ -224,13 +227,13 @@ static void mem_mode_pick(Vk *v, const std::vector<VkExtensionProperties> &ex, V
                (unsigned long long)(v->has_placed ? v->placed_align : 0));
 }
 
-int vk_dev_init(Vk *v, const char **why) {
-    if (!load_loader(v)) {
+static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
+    if (!load_loader(v, !query)) {
         *why = "no Vulkan loader";
         return 0;
     }
     std::vector<const char *> iext;
-    if (v->cfg->window) {
+    if (!query && v->cfg->window) {
         CioWindowConfig wc;
         memset(&wc, 0, sizeof wc);
         wc.backend = CIO_WINDOW_SDL, wc.title = plat_config.app_name, wc.width = 1280, wc.height = 720;
@@ -373,12 +376,14 @@ int vk_dev_init(Vk *v, const char **why) {
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT e3_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vi_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
     int has_e3 = has_ext(ex, "VK_EXT_extended_dynamic_state3"), has_vi = has_ext(ex, "VK_EXT_vertex_input_dynamic_state");
-    if (v->pipe_mode) {
+    if (v->pipe_mode || query) {
         void *chain = nullptr;
         if (has_e3) e3_have.pNext = chain, chain = &e3_have;
         if (has_vi) vi_have.pNext = chain, chain = &vi_have;
         VkPhysicalDeviceFeatures2 q = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, chain};
         vkGetPhysicalDeviceFeatures2(v->pd, &q);
+    }
+    if (v->pipe_mode) {
         v->statics = (vi_have.vertexInputDynamicState ? 0 : PS_VERTEX) |
                      (e3_have.extendedDynamicState3ColorBlendEnable && e3_have.extendedDynamicState3ColorBlendEquation ? 0 : PS_BLEND) |
                      (e3_have.extendedDynamicState3ColorWriteMask ? 0 : PS_WRITE_MASK) |
@@ -421,6 +426,7 @@ int vk_dev_init(Vk *v, const char **why) {
     VkPhysicalDeviceVulkan11Features f11_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     VkPhysicalDeviceVulkan12Features f12_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan13Features f13_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceFeatures2 have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11_have};
     {
         void *chain = nullptr;
         if (has_ext(ex, "VK_KHR_fragment_shader_barycentric")) bary_have.pNext = chain, chain = &bary_have;
@@ -429,21 +435,46 @@ int vk_dev_init(Vk *v, const char **why) {
         if (has_ext(ex, "VK_EXT_dynamic_rendering_unused_attachments")) unused_have.pNext = chain, chain = &unused_have;
         if (div_ext) div_have.pNext = chain, chain = &div_have;
         f13_have.pNext = chain, f12_have.pNext = &f13_have, f11_have.pNext = &f12_have;
-        VkPhysicalDeviceFeatures2 q = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11_have};
-        vkGetPhysicalDeviceFeatures2(v->pd, &q);
+        vkGetPhysicalDeviceFeatures2(v->pd, &have);
     }
-    // what drivers report and do not do: a correction table (driver id, the feature it cannot run)
-    VkPhysicalDeviceDriverProperties drv = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
-    {
-        VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
-        vkGetPhysicalDeviceProperties2(v->pd, &pp);
+    if (!f12_have.runtimeDescriptorArray || !f12_have.descriptorBindingPartiallyBound ||
+        !f12_have.descriptorBindingSampledImageUpdateAfterBind || !f12_have.shaderSampledImageArrayNonUniformIndexing ||
+        !f12_have.descriptorBindingUpdateUnusedWhilePending) {
+        *why = "the device has no descriptor indexing for the pools (runtime arrays, partially bound, update after bind)";
+        return 0;
     }
-    // MoltenVK (M4): advertises fragment barycentrics, but its SPIR-V to MSL conversion rejects PerVertexKHR, so
-    // pipelines with LDTRAM fail to be made
-    int bary_broken = drv.driverID == VK_DRIVER_ID_MOLTENVK;
-    int has_bary = bary_have.fragmentShaderBarycentric && !bary_broken;
-    int has_shared64 = wg_have.workgroupMemoryExplicitLayout && f12_have.shaderSharedInt64Atomics;
-    int has_img64 = img64_have.shaderImageInt64Atomics;
+    VkPhysicalDeviceVulkan12Properties p12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+    VkPhysicalDeviceProperties2 pp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p12};
+    vkGetPhysicalDeviceProperties2(v->pd, &pp2);
+    const auto &limits = v->props.limits;
+    const VkTranslationCaps caps{
+        .driver = p12.driverID, .vendor = v->props.vendorID, .device = v->props.deviceID,
+        .storage_alignment = (uint32_t)limits.minStorageBufferOffsetAlignment,
+        .storage_buffers = limits.maxPerStageDescriptorStorageBuffers,
+        .min_gather_offset = limits.minTexelGatherOffset, .max_gather_offset = (int32_t)limits.maxTexelGatherOffset,
+        .float16 = !!f12_have.shaderFloat16, .int8 = !!f12_have.shaderInt8,
+        .int16 = !!have.features.shaderInt16, .float64 = !!have.features.shaderFloat64,
+        .storage_image_nonuniform = !!f12_have.shaderStorageImageArrayNonUniformIndexing,
+        .uniform_texel_nonuniform = !!f12_have.shaderUniformTexelBufferArrayNonUniformIndexing,
+        .storage_texel_nonuniform = !!f12_have.shaderStorageTexelBufferArrayNonUniformIndexing,
+        .barycentric = !!bary_have.fragmentShaderBarycentric,
+        .explicit_workgroup_layout = !!wg_have.workgroupMemoryExplicitLayout,
+        .shared_int64 = !!f12_have.shaderSharedInt64Atomics, .image_int64 = !!img64_have.shaderImageInt64Atomics,
+        .denorm_flush32 = !!p12.shaderDenormFlushToZeroFloat32, .denorm_preserve32 = !!p12.shaderDenormPreserveFloat32,
+        .signed_zero16 = !!p12.shaderSignedZeroInfNanPreserveFloat16, .signed_zero32 = !!p12.shaderSignedZeroInfNanPreserveFloat32,
+        .geometry = !!have.features.geometryShader, .vertex_stores = !!have.features.vertexPipelineStoresAndAtomics,
+        .draw_parameters = !!f11_have.shaderDrawParameters, .shader_objects = !!has_ext(ex, "VK_EXT_shader_object"),
+        .dynamic_vertex = !!vi_have.vertexInputDynamicState,
+        .dynamic_blend = e3_have.extendedDynamicState3ColorBlendEnable && e3_have.extendedDynamicState3ColorBlendEquation,
+    };
+    const TranslationProfile translation = vk_translation_profile(caps, *v->cfg);
+    const CgShaderHost &sh = translation.host;
+    // MoltenVK advertises barycentrics, but its SPIR-V to MSL conversion rejects PerVertexKHR.
+    const bool has_bary = sh.fragment_barycentric, has_shared64 = sh.shared_int64_atomics, has_img64 = sh.image_int64_atomics;
+    if (query) {
+        *query = {caps, v->props.deviceName, p12.driverInfo, translation};
+        return 1;
+    }
     VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
     VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
     VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT img64 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
@@ -527,19 +558,11 @@ int vk_dev_init(Vk *v, const char **why) {
     // the guest page table (vk_mem.cpp): buffer device addresses, when the front end asked for it
     v->has_bda = v->cfg->guest_pages && f12_have.bufferDeviceAddress;
     f12.bufferDeviceAddress = v->has_bda ? VK_TRUE : VK_FALSE;
-    if (!f12_have.runtimeDescriptorArray || !f12_have.descriptorBindingPartiallyBound ||
-        !f12_have.descriptorBindingSampledImageUpdateAfterBind || !f12_have.shaderSampledImageArrayNonUniformIndexing ||
-        !f12_have.descriptorBindingUpdateUnusedWhilePending) {
-        *why = "the device has no descriptor indexing for the pools (runtime arrays, partially bound, update after bind)";
-        return 0;
-    }
     VkPhysicalDeviceVulkan11Features f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
     f11.storageBuffer16BitAccess = f11_have.storageBuffer16BitAccess;
     f11.uniformAndStorageBuffer16BitAccess = f11_have.uniformAndStorageBuffer16BitAccess;
     f11.shaderDrawParameters = f11_have.shaderDrawParameters;
     // what the device has of the optional ones the translations may use
-    VkPhysicalDeviceFeatures2 have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    vkGetPhysicalDeviceFeatures2(v->pd, &have);
     VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
     f2.features.depthClamp = have.features.depthClamp, f2.features.samplerAnisotropy = have.features.samplerAnisotropy;
     f2.features.shaderInt16 = have.features.shaderInt16, f2.features.shaderInt64 = have.features.shaderInt64;
@@ -549,8 +572,8 @@ int vk_dev_init(Vk *v, const char **why) {
     f2.features.occlusionQueryPrecise = have.features.occlusionQueryPrecise;
     v->has_precise_occlusion = have.features.occlusionQueryPrecise;
     // Metal has no geometry stages: MoltenVK and KosmicKrisp take the emulation whatever they report
-    const int metal = drv.driverID == VK_DRIVER_ID_MOLTENVK || drv.driverID == VK_DRIVER_ID_MESA_KOSMICKRISP;
-    if (metal) have.features.geometryShader = VK_FALSE;
+    const bool metal = sh.nan_guard;
+    have.features.geometryShader = !sh.no_geometry_stages;
     f2.features.imageCubeArray = have.features.imageCubeArray, f2.features.geometryShader = have.features.geometryShader;
     f2.features.textureCompressionBC = have.features.textureCompressionBC;
     f2.features.shaderImageGatherExtended = have.features.shaderImageGatherExtended;
@@ -565,8 +588,7 @@ int vk_dev_init(Vk *v, const char **why) {
     v->has_anisotropy = have.features.samplerAnisotropy;
     // the geometry emulation's vertex stage stores its outputs (gfx/shader/README.md, "Geometry emulation")
     f2.features.vertexPipelineStoresAndAtomics = have.features.vertexPipelineStoresAndAtomics;
-    v->emulate_gs = !v->cfg->no_geometry_emulation && (!v->has_geometry || v->cfg->geometry_emulation) &&
-                    have.features.vertexPipelineStoresAndAtomics;
+    v->emulate_gs = !!(translation.policy & TRANSLATE_EMULATE_GEOMETRY);
     float prio = 1;
     VkDeviceQueueCreateInfo qi[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, v->qfam, 1, &prio},
                                      {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, v->vfam, 1, &prio}};
@@ -604,62 +626,17 @@ int vk_dev_init(Vk *v, const char **why) {
     }
     v->has_host_import = v->has_host_import && v->host_props;
     v->has_placed = v->has_placed && v->map2 && v->unmap2;
-    // the translator's host: what this device can run (before the first translation; the core translates for one
-    // device per process)
-    CgShaderHost sh;
-    memset(&sh, 0, sizeof sh);
-    sh.subgroup_size = 32;
-    sh.float16 = (uint8_t)f12_have.shaderFloat16, sh.int8 = (uint8_t)f12_have.shaderInt8;
-    sh.int16 = (uint8_t)have.features.shaderInt16, sh.float64 = (uint8_t)have.features.shaderFloat64;
-    sh.storage_alignment = (uint32_t)v->props.limits.minStorageBufferOffsetAlignment;
-    sh.fragment_barycentric = (uint8_t)has_bary, sh.shared_int64_atomics = (uint8_t)has_shared64;
-    sh.image_int64_atomics = (uint8_t)has_img64;
-    sh.no_geometry_stages = (uint8_t)!v->has_geometry;
-    // the float controls the device has (KosmicKrisp: no denorm flush or preserve; its Metal back end cannot write the
-    // fcanonicalize a flushing stage turns into)
-    VkPhysicalDeviceVulkan12Properties p12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
-    VkPhysicalDeviceProperties2 pp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p12};
-    vkGetPhysicalDeviceProperties2(v->pd, &pp2);
-    sh.no_denorm_flush32 = !p12.shaderDenormFlushToZeroFloat32, sh.no_denorm_preserve32 = !p12.shaderDenormPreserveFloat32;
-    sh.no_signed_zero16 = !p12.shaderSignedZeroInfNanPreserveFloat16;
-    sh.no_signed_zero32 = !p12.shaderSignedZeroInfNanPreserveFloat32;
-    sh.fetch_bounds = v->props.vendorID != 0x10de;   // NVIDIA's GPUs answer out-of-bounds fetches with zero themselves
-    // gl_Position decorated Invariant (nxnative's shaders.md, "Position invariance across shaders"): a depth pre-pass
-    // and a later pass with other vertex code and depth EQUAL (Unreal's base pass) rely on the same position math
-    // giving the same depth, as Maxwell evaluates it; Metal (KosmicKrisp, MoltenVK) keeps that only for an invariant
-    // position, AMD's compiler likewise. Every device but NVIDIA's, whose GPUs evaluate it the same way (Grapnel's rule)
-    sh.position_invariant = v->props.vendorID != 0x10de;
-    // Float colour outputs carry no NaN or infinity (NaN as 0, the rest within +-1e30) on Metal devices (nxnative's
-    // shaders.md, "A NaN colour under a zero blend weight"): NVN turns on the blender's "zero times anything is zero",
-    // so a NaN colour under a zero weight adds nothing; Apple's blender stores the NaN. Integer targets' outputs (typed:
-    // vk_fs_typed) are never guarded
-    sh.nan_guard = (uint8_t)metal;
-    // ... and on the pipeline path only on the float targets a pipeline blends (vk_fs_typed's variants), as the
-    // console: a NaN written without blending stays a NaN there; the G-buffer's 8 unblended targets cost no guard
-    v->nan_guard_blend = metal && v->pipe_mode;
+    v->nan_guard_blend = !!(translation.policy & TRANSLATE_MASK_NAN_GUARD);
     // the throttle's pass count (vk_execute): Metal's watchdog only; elsewhere a batch of 68+ passes is an ordinary
     // Unreal frame's first batch, which it held back on the one before every frame (Windows, RTX 4060: 20-28 ms a
     // present in Orbitals' 3D area). CG_VK_HEAVY_PASSES=0/1 sets it
     v->heavy_passes = metal;
     if (const char *hp = getenv("CG_VK_HEAVY_PASSES")) v->heavy_passes = atoi(hp) != 0;
-    // textures, samplers, storage images and texel buffers through the descriptor pools (vk_pool.cpp)
-    sh.texture_pools = 1;
-    {   // Storage table candidates per stage: up to the translator's 64 within the device's per-stage SSBO limit.
-        // Programs whose combined set 0 exceeds maxPushDescriptors fall back to per-frame VkDescriptorSets (vk_prog.cpp),
-        // so push descriptor limits no longer truncate storage buffer tables.
-        VkPhysicalDevicePushDescriptorPropertiesKHR pd = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
-        VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pd};
-        vkGetPhysicalDeviceProperties2(v->pd, &pp);
-        uint32_t cap = v->props.limits.maxPerStageDescriptorStorageBuffers;
-        sh.max_storage_buffers = cap >= 80 ? 64 : (cap > 24 ? cap - 16 : 8);
-        vk_log(v, "core: storage buffers a stage: %u (%u a stage, %u push descriptors a set)", sh.max_storage_buffers,
-               v->props.limits.maxPerStageDescriptorStorageBuffers, pd.maxPushDescriptors);
-    }
-    sh.storage_image_nonuniform = (uint8_t)f12_have.shaderStorageImageArrayNonUniformIndexing;
-    sh.uniform_texel_nonuniform = (uint8_t)f12_have.shaderUniformTexelBufferArrayNonUniformIndexing;
-    sh.storage_texel_nonuniform = (uint8_t)f12_have.shaderStorageTexelBufferArrayNonUniformIndexing;
-    sh.min_gather_offset = (int16_t)v->props.limits.minTexelGatherOffset;
-    sh.max_gather_offset = (int16_t)v->props.limits.maxTexelGatherOffset;
+    VkPhysicalDevicePushDescriptorPropertiesKHR push = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+    VkPhysicalDeviceProperties2 push_props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &push};
+    vkGetPhysicalDeviceProperties2(v->pd, &push_props);
+    vk_log(v, "core: storage buffers a stage: %u (%u a stage, %u push descriptors a set)", sh.max_storage_buffers,
+           limits.maxPerStageDescriptorStorageBuffers, push.maxPushDescriptors);
     cg_shader_set_host(&sh);
     vkGetDeviceQueue(v->dev, v->qfam, 0, &v->q);
     if (v->vfam != UINT32_MAX) vkGetDeviceQueue(v->dev, v->vfam, 0, &v->vq);
@@ -688,13 +665,8 @@ int vk_dev_init(Vk *v, const char **why) {
     // of the geometry emulation still does: v->emulate_gs asks for it). The set's size is checked per program
     // (vk_prog.cpp)
     v->has_draw_params = f11_have.shaderDrawParameters;
-    {
-        VkPhysicalDevicePushDescriptorPropertiesKHR pd = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
-        VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pd};
-        vkGetPhysicalDeviceProperties2(v->pd, &pp);
-        if (pd.maxPushDescriptors) v->max_push_descriptors = pd.maxPushDescriptors;
-        if (const char *np = getenv("CG_VK_NO_PUSH_DESC")) v->force_desc_set = atoi(np) != 0;
-    }
+    if (push.maxPushDescriptors) v->max_push_descriptors = push.maxPushDescriptors;
+    if (const char *np = getenv("CG_VK_NO_PUSH_DESC")) v->force_desc_set = atoi(np) != 0;
     if (!v->pipe_mode && v->cfg->cache_dir && *v->cfg->cache_dir && !v->cfg->no_object_cache) {   // shader objects' binaries (vk_prog.cpp)
         VkPhysicalDeviceShaderObjectPropertiesEXT so = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_PROPERTIES_EXT};
         VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &so};
@@ -704,8 +676,7 @@ int vk_dev_init(Vk *v, const char **why) {
         v->sobin_dir = std::string(v->cfg->cache_dir) + "/shaders-" + d + "-" + std::to_string(so.shaderBinaryVersion);
         plat_file_mkdir_p(v->sobin_dir.c_str());
     }
-    v->standins = v->pipe_mode && v->has_draw_params &&
-                  (v->cfg->standin_only || (!v->cfg->no_standins && (v->statics & PS_VERTEX)));
+    v->standins = !!(translation.policy & TRANSLATE_STANDINS);
     if (v->pipe_mode) {
         vk_log(v, "core: pipelines instead of shader objects (%s); in the key besides the shaders:%s%s%s%s%s%s%s",
                v->cfg->pipelines ? "asked for" : "the device has none", v->statics & PS_VERTEX ? " vertex input" : "",
@@ -787,6 +758,16 @@ int vk_dev_init(Vk *v, const char **why) {
         if (!create_swapchain(v)) vk_log(v, "core: no swapchain yet (window size 0?)");
     }
     return 1;
+}
+
+int vk_dev_init(Vk *v, const char **why) { return dev_init(v, why, nullptr); }
+
+bool vk_query_translation(const CgCoreConfig &cfg, VkTranslationTarget &target, const char **why) {
+    Vk v{};
+    v.cfg = &cfg;
+    const bool ok = dev_init(&v, why, &target);
+    vk_dev_destroy(&v);
+    return ok;
 }
 
 void vk_dev_destroy(Vk *v) {

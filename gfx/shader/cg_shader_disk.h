@@ -51,19 +51,58 @@ struct DiskReader {
     template<class... Ts> void operator()(Ts &...values) { (field(values), ...); }
 };
 
+template<class Field> void named_host_fields(Field field) {
+    field("spirv_version", &CgShaderHost::spirv_version);
+    field("subgroup_size", &CgShaderHost::subgroup_size);
+    field("pinned_stages", &CgShaderHost::pinned_stages);
+    field("storage_alignment", &CgShaderHost::storage_alignment);
+    field("float16", &CgShaderHost::float16);
+    field("int8", &CgShaderHost::int8);
+    field("int16", &CgShaderHost::int16);
+    field("float64", &CgShaderHost::float64);
+    field("float32_atomic_add", &CgShaderHost::float32_atomic_add);
+    field("storage_image_nonuniform", &CgShaderHost::storage_image_nonuniform);
+    field("uniform_texel_nonuniform", &CgShaderHost::uniform_texel_nonuniform);
+    field("storage_texel_nonuniform", &CgShaderHost::storage_texel_nonuniform);
+    field("handle_tables", &CgShaderHost::handle_tables);
+    field("broken_fragment_shuffle", &CgShaderHost::broken_fragment_shuffle);
+    field("gather_subpixel_offset", &CgShaderHost::gather_subpixel_offset);
+    field("cooperative_matrix", &CgShaderHost::cooperative_matrix);
+    field("nan_guard", &CgShaderHost::nan_guard);
+    field("position_invariant", &CgShaderHost::position_invariant);
+    field("fetch_bounds", &CgShaderHost::fetch_bounds);
+    field("fetch_bounds_buffers", &CgShaderHost::fetch_bounds_buffers);
+    field("nan_bits", &CgShaderHost::nan_bits);
+    field("global_table_loop", &CgShaderHost::global_table_loop);
+    field("mma_order_given", &CgShaderHost::mma_order_given);
+    field("mma_order_a", &CgShaderHost::mma_order_a);
+    field("mma_order_b", &CgShaderHost::mma_order_b);
+    field("mma_order_c", &CgShaderHost::mma_order_c);
+    field("fused_fma", &CgShaderHost::fused_fma);
+    field("host_rounding", &CgShaderHost::host_rounding);
+    field("texture_pools", &CgShaderHost::texture_pools);
+    field("fragment_barycentric", &CgShaderHost::fragment_barycentric);
+    field("shared_int64_atomics", &CgShaderHost::shared_int64_atomics);
+    field("image_int64_atomics", &CgShaderHost::image_int64_atomics);
+    field("no_geometry_stages", &CgShaderHost::no_geometry_stages);
+    field("no_denorm_flush32", &CgShaderHost::no_denorm_flush32);
+    field("no_denorm_preserve32", &CgShaderHost::no_denorm_preserve32);
+    field("no_signed_zero16", &CgShaderHost::no_signed_zero16);
+    field("no_signed_zero32", &CgShaderHost::no_signed_zero32);
+    field("max_storage_buffers", &CgShaderHost::max_storage_buffers);
+    field("min_gather_offset", &CgShaderHost::min_gather_offset);
+    field("max_gather_offset", &CgShaderHost::max_gather_offset);
+}
+
 template<class Archive, class Host> void host_fields(Archive &ar, Host &h) {
-    ar(h.spirv_version, h.subgroup_size, h.pinned_stages, h.storage_alignment, h.float16, h.int8, h.int16, h.float64,
-       h.float32_atomic_add, h.storage_image_nonuniform, h.uniform_texel_nonuniform, h.storage_texel_nonuniform,
-       h.handle_tables, h.broken_fragment_shuffle, h.gather_subpixel_offset, h.cooperative_matrix, h.nan_guard,
-       h.position_invariant, h.fetch_bounds, h.fetch_bounds_buffers, h.nan_bits, h.global_table_loop, h.mma_order_given,
-       h.mma_order_a, h.mma_order_b, h.mma_order_c, h.fused_fma, h.host_rounding, h.texture_pools,
-       h.fragment_barycentric, h.shared_int64_atomics, h.image_int64_atomics, h.no_geometry_stages, h.no_denorm_flush32,
-       h.no_denorm_preserve32, h.no_signed_zero16, h.no_signed_zero32, h.max_storage_buffers, h.min_gather_offset,
-       h.max_gather_offset);
+    named_host_fields([&](const char *, auto member) { ar(h.*member); });
 }
 
 // NULL ends the list. The same order is used in a profile and in the translator stamp.
 extern const char *const translation_switches[];
+std::vector<std::optional<std::string>> read_translation_switches();
+void shader_description_stamp(const CgShaderHost &host, const std::vector<std::optional<std::string>> &switches,
+                              uint8_t out[CG_SHADER_KEY_SIZE]);
 void shader_target(CgShaderHost &host, std::vector<std::optional<std::string>> &switches);
 
 } // namespace cg_shader

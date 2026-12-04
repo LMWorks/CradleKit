@@ -535,7 +535,6 @@ int set_vertex(Enc &e, const Program *p) {
 
 uint8_t *emu_alloc(Enc &e, uint64_t n, Enc::EmuBuf *out, int zero);
 std::vector<uint64_t> trace_storage;   // (diagnosis: storage buffers a traced frame's stages read, their GPU bytes logged)
-std::vector<std::pair<uint64_t, uint32_t>> trace_buftex;   // (diagnosis, CG_DIAG_BUFTEX_FS: buffer textures, address and bytes)
 
 // The bytes a stage's bank is given inline (CG_REC_CONST), NULL none
 const State::Inline *inline_bank(const Enc &e, int ss, uint32_t bank) {
@@ -1558,15 +1557,7 @@ void draw(Enc &e, const CgRecHdr *h) {
     if (pl && pl != e.bound_pipe) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl), e.bound_pipe = pl;
     if (prim != e.s.prim) vkCmdSetPrimitiveTopology(e.cb, topo), e.s.prim = prim;
     viewport_count(e, vp);
-    uint32_t noblend_was = UINT32_MAX;   // (CG_DIAG_NOBLEND_FS=<fs key>,...: those draws unblended, to see what they write)
-    if (static const char *nb = getenv("CG_DIAG_NOBLEND_FS"); nb) {
-        char hx[16];
-        snprintf(hx, sizeof hx, "%02x%02x%02x%02x", p->stage_hash[CG_STAGE_FS][0], p->stage_hash[CG_STAGE_FS][1],
-                 p->stage_hash[CG_STAGE_FS][2], p->stage_hash[CG_STAGE_FS][3]);
-        if (strstr(nb, hx)) noblend_was = e.s.blend_en, e.s.blend_en = 0, e.dirty |= D_BLEND;
-    }
     set_dynamic(e);
-    if (noblend_was != UINT32_MAX) e.s.blend_en = noblend_was, e.dirty |= D_BLEND;
     if (standin) {   // no vertex input: the stage pulls its attributes from the streams as storage buffers
         if (!pull_bind(e, p)) {
             e.b->draws_skipped++;
@@ -1656,7 +1647,7 @@ void draw(Enc &e, const CgRecHdr *h) {
                         const PoolBuf *pb = res.bank >= 3 ? vk_mem_find(e.v, u.addr, 1) : nullptr;
                         float f[8] = {0};
                         if (pb && pb->cpu_visible && u.size >= 32) memcpy(f, (const void *)(uintptr_t)u.addr, 32);
-                        if (pb && pb->cpu_visible && u.size > 32) {   // (its first 128 floats, labelled by bank)
+                        if (pb && pb->cpu_visible && u.size >= 176) {   // (its first 128 floats, labelled by bank)
                             char line[4096];
                             size_t at = 0;
                             const float *g = (const float *)(uintptr_t)u.addr;
@@ -1685,22 +1676,13 @@ void draw(Enc &e, const CgRecHdr *h) {
                         if (pb && pb->cpu_visible) memcpy(&hh, (const void *)(uintptr_t)(u.addr + res.offset), 4), k = &s.cbank[0][0];
                     }
                     const TexEntry *t = k ? e.b->bt->texture(handle_tex(hh)) : nullptr;
-                    if (static const char *bf = getenv("CG_DIAG_BUFTEX_FS"); bf && t && t->img.target == 10 && trace_buftex.size() < 16) {
-                        char hx[16];
-                        snprintf(hx, sizeof hx, "%02x%02x%02x%02x", p->stage_hash[CG_STAGE_FS][0], p->stage_hash[CG_STAGE_FS][1],
-                                 p->stage_hash[CG_STAGE_FS][2], p->stage_hash[CG_STAGE_FS][3]);
-                        const FormatInfo bfi = format_info(t->img.format);
-                        if (strstr(bf, hx)) trace_buftex.push_back({t->img.addr, t->img.width * (bfi.bpb ? bfi.bpb : 4)});
-                    }
                     const PoolBuf *tp = t ? vk_mem_find(e.v, t->img.addr, 1) : nullptr;
                     if (t && tp && tp->cpu_visible) {   // (how much of its storage the CPU sees is not zero)
                         uint64_t n = t->img.size < 65536 ? t->img.size : 65536, nz = 0;
                         for (uint64_t q = 0; q < n; q++) nz += ((const uint8_t *)(uintptr_t)t->img.addr)[q] != 0;
                         Img *im = vk_img_get(e.v, &t->img, 0);
-                        vk_log(e.v, "core:     its storage: %llu of the first %llu bytes not zero; image %s gpu_written %d (levels %#x), "
-                               "dirty %d (levels %#x)", (unsigned long long)nz, (unsigned long long)n, im ? "made" : "NONE",
-                               im ? im->gpu_written : -1, im ? (unsigned)im->gpu_levels : 0u, im ? (int)im->dirty : -1,
-                               im ? (unsigned)im->dirty_levels : 0u);
+                        vk_log(e.v, "core:     its storage: %llu of the first %llu bytes not zero; image %s gpu_written %d", (unsigned long long)nz,
+                               (unsigned long long)n, im ? "made" : "NONE", im ? im->gpu_written : -1);
                     }
                     vk_log(e.v, "core:   stage %d pool binding %u: kind %u, handle from c%u+%#x%s%#x -> %s %ux%u fmt %#x target %u at %#llx%s",
                            st, res.binding, res.kind, res.bank, res.offset, k ? " = " : " (in GPU memory) ", hh,
@@ -1710,20 +1692,7 @@ void draw(Enc &e, const CgRecHdr *h) {
                 }
             }
     }
-    int stat = -1;   // (diagnosis: CG_VK_STATS_FS's draws, in the dumped frame)
-    if (e.b->trace && e.v->stats_pool && e.v->stats_n < 64) {
-        static const char *want = getenv("CG_VK_STATS_FS");
-        char hx[16];
-        snprintf(hx, sizeof hx, "%02x%02x%02x%02x", p->stage_hash[CG_STAGE_FS][0], p->stage_hash[CG_STAGE_FS][1],
-                 p->stage_hash[CG_STAGE_FS][2], p->stage_hash[CG_STAGE_FS][3]);
-        if (want && strstr(want, hx)) {
-            stat = (int)e.v->stats_n++;
-            e.v->stats_key[stat] = (uint32_t)strtoul(hx, nullptr, 16);
-            vkCmdBeginQuery(e.cb, e.v->stats_pool, (uint32_t)stat, 0);
-        }
-    }
     issue(e, h);
-    if (stat >= 0) vkCmdEndQuery(e.cb, e.v->stats_pool, (uint32_t)stat);
     mark_storage_writes(e, vp);
 }
 
@@ -2442,20 +2411,6 @@ void vk_execute(Vk *v, Batch &b) {
     vk_checkpoint(v, CP_POOL, v->pool_cur);
     vk_pool_sync(v, e.cb, *b.bt);
     vk_query_batch_begin(v, *b.s, e.cb);
-    v->stats_n = 0;
-    if (b.trace && v->has_pipe_stats && getenv("CG_VK_STATS_FS")) {   // (diagnosis: the queries, reset outside any pass)
-        if (!v->stats_pool) {
-            VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_PIPELINE_STATISTICS, 64,
-                                        VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |
-                                            VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |
-                                            VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
-                                            VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
-                                            VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT |
-                                            VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT};
-            if (vkCreateQueryPool(v->dev, &qi, nullptr, &v->stats_pool)) v->stats_pool = VK_NULL_HANDLE;
-        }
-        if (v->stats_pool) vkCmdResetQueryPool(e.cb, v->stats_pool, 0, 64);
-    }
     vk_checkpoint(v, CP_PREPARE);
     prepare_images(e, *b.s);
     if (submit_profile_enabled && submit_sample) submit_sample->enter(SM_ENCODE);
@@ -2479,10 +2434,6 @@ void vk_execute(Vk *v, Batch &b) {
         int sv = atoi(se);
         split_draws = sv > 0 ? (uint32_t)sv : 0;
     }
-    // CG_DIAG_SNAP_PASS=<n> (diagnosis, the dumped frame): the pass's first colour attachment after each of its draws
-    static const int snap_pass = getenv("CG_DIAG_SNAP_PASS") ? atoi(getenv("CG_DIAG_SNAP_PASS")) : -1;
-    int snap_cur_pass = -1;
-    uint32_t snap_draw = 0;
     for (const Item &it : b.s->items) {
         sync_flush(e);
         if (e.cs_open) {   // (compute barriers: anything but state, another dispatch or the game's barrier waits for them)
@@ -2493,7 +2444,6 @@ void vk_execute(Vk *v, Batch &b) {
         if (it.kind == IT_BEGIN) {
             if (v->trace_loss) v->recording.passes++;
             vk_checkpoint(v, CP_PASS, it.pass);
-            snap_cur_pass = (int)it.pass, snap_draw = 0;
             const size_t at = (size_t)(&it - b.s->items.data());
             mesh_convert(e, b.s->items, at);
             begin_pass(e, b.s->passes[it.pass], b.s->items, at);
@@ -2554,31 +2504,6 @@ void vk_execute(Vk *v, Batch &b) {
             draw(e, h);
             e.known_upload = nullptr;
             if (e.b->draws_skipped == prev_skip) e.part_draws++;
-            if (b.trace && snap_pass >= 0 && snap_cur_pass == snap_pass && e.in_pass && e.pass && e.pass->ncolor &&
-                e.pass->has_color[0] && snaps.size() < 64) {
-                const Pass *cur_pass = e.pass;
-                const FormatInfo fi = format_info(cur_pass->color[0].img.format);
-                Img *im = fi.bw == 1 && (fi.bpb == 4 || fi.bpb == 8) ? vk_img_get(v, &cur_pass->color[0].img, 1) : nullptr;
-                if (im) {
-                    vkCmdEndRendering(e.cb);
-                    e.in_pass = 0, v->cur_in_pass = 0;
-                    vk_barrier_all(e.cb);
-                    Snap sn;
-                    sn.w = cur_pass->w, sn.h = cur_pass->h, sn.pass = 3000 + snap_draw, sn.bpp = fi.bpb;
-                    sn.buf = vk_buffer(v, (uint64_t)sn.w * sn.h * sn.bpp, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &sn.a);
-                    if (sn.buf) {
-                        VkBufferImageCopy c = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, cur_pass->color[0].view.base_level, 0, 1},
-                                               {0, 0, 0}, {sn.w, sn.h, 1}};
-                        vkCmdCopyImageToBuffer(e.cb, im->img, VK_IMAGE_LAYOUT_GENERAL, sn.buf, 1, &c);
-                        snaps.push_back(sn);
-                    }
-                    vk_barrier_all(e.cb);
-                    sync_flush(e);
-                    begin_rendering(e, *cur_pass, 1);
-                }
-                snap_draw++;
-            }
             // Split inside unusually long passes too (LOAD_OP_LOAD preserves every attachment)
             if (e.in_pass && split_draws && e.part_draws >= split_draws * 2) {
                 const Pass *cur_pass = e.pass;
@@ -2667,127 +2592,6 @@ void vk_execute(Vk *v, Batch &b) {
     vk_query_batch_end(v, b.fence);
     if (b.trace) {   // diagnosis: what the GPU's copies of the last draw's uniform block and vertices hold now
         vk_wait(v, b.fence);
-        for (const auto &bt : trace_buftex) {   // (CG_DIAG_BUFTEX_FS: the guest's bytes and the GPU copy's, as words)
-            const PoolBuf *pb = vk_mem_find(v, bt.first, bt.second);
-            const bool cpu_visible = pb && pb->cpu_visible;
-            const uint32_t n = bt.second > 256 ? 256 : bt.second;
-            std::vector<uint8_t> g(n, 0);
-            int got = 0;
-            if (pb && pb->buf) {
-                Alloc ha;
-                VkBuffer hb = vk_buffer(v, n, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &ha);
-                if (hb) {
-                    VkCommandPool cp;
-                    VkCommandBuffer cb = vk_once_begin(v, &cp);
-                    vk_barrier_all(cb);
-                    VkBufferCopy c = {bt.first - pb->addr, 0, n};
-                    vkCmdCopyBuffer(cb, pb->buf, hb, 1, &c);
-                    vk_barrier_all(cb);
-                    vk_once_end(v, cp, cb);
-                    memcpy(g.data(), ha.map, n), got = 1;
-                    vkDestroyBuffer(v->dev, hb, nullptr), vk_free(v, &ha);
-                }
-            }
-            char cl[1200] = "", gl[1200] = "";
-            size_t ca = 0, ga = 0;
-            for (uint32_t o = 0; o + 4 <= n; o += 4) {
-                uint32_t cw, gw;
-                if (cpu_visible) {
-                    memcpy(&cw, (const uint8_t *)(uintptr_t)bt.first + o, 4);
-                    int k = snprintf(cl + ca, sizeof cl - ca, " %08x", cw);
-                    if (k > 0 && (size_t)k < sizeof cl - ca) ca += (size_t)k;
-                }
-                memcpy(&gw, g.data() + o, 4);
-                int k2 = snprintf(gl + ga, sizeof gl - ga, " %08x", gw);
-                if (k2 > 0 && (size_t)k2 < sizeof gl - ga) ga += (size_t)k2;
-            }
-            vk_log(v, "core: buffer texture %#llx (%u bytes, pool %s): cpu%s", (unsigned long long)bt.first, bt.second,
-                   !pb ? "none" : pb->buf ? (pb->kind == POOL_COPY ? "copy" : "imported/placed") : "not made", cpu_visible ? cl : " (unavailable)");
-            vk_log(v, "core: buffer texture %#llx: gpu%s%s", (unsigned long long)bt.first, got ? "" : " (not read)", gl);
-        }
-        trace_buftex.clear();
-        for (uint32_t q = 0; q < v->stats_n; q++) {   // (CG_VK_STATS_FS's draws)
-            uint64_t r[6] = {};
-            VkResult rr = vkGetQueryPoolResults(v->dev, v->stats_pool, q, 1, sizeof r, r, sizeof r, VK_QUERY_RESULT_64_BIT);
-            vk_log(v, "core: stats fs %08x: %s vertices %llu, primitives %llu, vertex invocations %llu, clipping in %llu, out %llu, "
-                   "fragment invocations %llu", v->stats_key[q], rr ? "NOT READ" : "", (unsigned long long)r[0],
-                   (unsigned long long)r[1], (unsigned long long)r[2], (unsigned long long)r[3], (unsigned long long)r[4],
-                   (unsigned long long)r[5]);
-        }
-        {   // (and each level of the registered GPU-written images with mips, as the GPU holds it: bytes not zero)
-            std::vector<Img *> seen;
-            std::vector<uint8_t> px;
-            for (Img *im : v->pool_img) {
-                if (!im || !im->gpu_written || im->d.levels < 2 || seen.size() >= 12) continue;
-                if (std::find(seen.begin(), seen.end(), im) != seen.end()) continue;
-                const FormatInfo f = format_info(im->d.format);
-                if (f.bw != 1 || !f.bpb || im->d.width < 256) continue;
-                seen.push_back(im);
-                char line[512];
-                size_t at = 0;
-                for (uint32_t l = 0; l < im->d.levels && l < 12; l++) {
-                    LevelLayout L;
-                    if (!level_layout(&im->d, l, &L)) break;
-                    px.assign((size_t)L.w * L.h * f.bpb, 0);
-                    CgView vw;
-                    memset(&vw, 0, sizeof vw);
-                    vw.base_level = (uint16_t)l, vw.target = 0xff;
-                    CgRegion r = {0, 0, 0, (int)L.w, (int)L.h, 1};
-                    uint64_t nz = 0;
-                    const int ok = vk_img_read(v, &im->d, &vw, &r, px.data(), (uint64_t)L.w * f.bpb, px.size());
-                    for (uint8_t c : px) nz += c != 0;
-                    int w = snprintf(line + at, sizeof line - at, " L%u %ux%u %s%.0f%%", l, L.w, L.h, ok ? "" : "unread ",
-                                     px.empty() ? 0.0 : 100.0 * nz / px.size());
-                    if (w > 0 && (size_t)w < sizeof line - at) at += (size_t)w;
-                }
-                vk_log(v, "core: GPU levels of %ux%u fmt %#x at %#llx (GPU-written levels %#x):%s", im->d.width, im->d.height,
-                       im->d.format, (unsigned long long)im->d.addr, im->gpu_levels, line);
-            }
-            // (CG_DIAG_CMP_TEX=<width>,...: each registered CPU-owned 4-byte image of those widths, every level on the GPU
-            // against its storage's texels: the share of texels that differ and of texels with alpha, GPU and storage)
-            static const char *cmpw = getenv("CG_DIAG_CMP_TEX");
-            std::vector<Img *> cmp_seen;
-            std::vector<uint8_t> gpu, cpu;
-            for (Img *im : v->pool_img) {
-                if (!cmpw || !im || im->gpu_written || cmp_seen.size() >= 12) continue;
-                char wk[16];
-                snprintf(wk, sizeof wk, "%u", im->d.width);
-                if (!strstr(cmpw, wk)) continue;
-                if (std::find(cmp_seen.begin(), cmp_seen.end(), im) != cmp_seen.end()) continue;
-                const FormatInfo f = format_info(im->d.format);
-                if (f.bw != 1 || f.bpb != 4) continue;
-                const PoolBuf *pb = vk_mem_find(v, im->d.addr, im->d.size);
-                if (!pb || !pb->cpu_visible) continue;
-                cmp_seen.push_back(im);
-                char line[1024];
-                size_t at = 0;
-                int okg = 1, okc = 1;
-                for (uint32_t l = 0; l < im->d.levels && l < 14; l++) {
-                    LevelLayout L;
-                    if (!level_layout(&im->d, l, &L)) break;
-                    const uint32_t w = L.w, h = L.h;
-                    gpu.assign((size_t)w * h * 4, 0), cpu.assign((size_t)w * h * 4, 0);
-                    CgView vw;
-                    memset(&vw, 0, sizeof vw);
-                    vw.target = 0xff, vw.base_level = (uint16_t)l;
-                    CgRegion r = {0, 0, 0, (int)w, (int)h, 1};
-                    okg &= vk_img_read(v, &im->d, &vw, &r, gpu.data(), (uint64_t)w * 4, gpu.size());
-                    okc &= cg_image_read_texels((const uint8_t *)(uintptr_t)im->d.addr, &im->d, &vw, &r, cpu.data(),
-                                                (uint64_t)w * 4, cpu.size());
-                    uint64_t diff = 0, ga = 0, ca = 0;
-                    for (size_t o = 0; o < gpu.size(); o += 4)
-                        diff += memcmp(&gpu[o], &cpu[o], 4) != 0, ga += gpu[o + 3] != 0, ca += cpu[o + 3] != 0;
-                    const double n = (double)w * h;
-                    int k = snprintf(line + at, sizeof line - at, " L%u:%.0f%%/a%.0f/%.0f", l, 100 * diff / n, 100 * ga / n,
-                                     100 * ca / n);
-                    if (k > 0 && (size_t)k < sizeof line - at) at += (size_t)k;
-                }
-                const uint32_t w = im->d.width, h = im->d.height;
-                vk_log(v, "core: compare %ux%u fmt %#x at %#llx, %u levels (gpu %d cpu %d, dirty %d): level: differ%%/alpha GPU/CPU%s",
-                       w, h, im->d.format, (unsigned long long)im->d.addr, im->d.levels, okg, okc, (int)im->dirty, line);
-            }
-        }
         const char *dir = getenv("CG_VK_SNAP_DIR");
         for (Snap &sn : snaps) {
             char path[512];

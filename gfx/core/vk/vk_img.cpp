@@ -239,14 +239,6 @@ static uint32_t levels_in(const Img *im, uint64_t addr, uint64_t size) {
 void vk_img_mark_written(Vk *v, uint64_t addr, uint64_t size, int host) {
     each_in_range(v, addr, size, [&](Img *im) {
         if (host || !im->gpu_written) {   // (every level)
-            static int told;   // (diagnosis: a host write over a GPU-written image uploads its GPU levels from storage too)
-            if (host && im->gpu_written && told < 40) {
-                told++;
-                vk_log(v, "core: host write %#llx+%#llx over GPU-written image %ux%u fmt %#x at %#llx: GPU levels %#x, "
-                       "written levels %#x, dirty %d", (unsigned long long)addr, (unsigned long long)size, im->d.width,
-                       im->d.height, im->d.format, (unsigned long long)im->d.addr, im->gpu_levels, levels_in(im, addr, size),
-                       (int)im->dirty);
-            }
             if (im->dirty == 1) im->dirty_levels = 0;
             else if (!im->dirty) im->dirty = 1, im->dirty_levels = 0;
             return;
@@ -592,18 +584,8 @@ VkSampler vk_sampler(Vk *v, const CgSampler *s) {
     int white = s->border[0] > 0.5f, alpha = s->border[3] > 0.5f;
     ci.borderColor = alpha ? (white ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK)
                            : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-    static const int lod0 = getenv("CG_DIAG_LOD0") != nullptr;   // (diagnosis: level 0 only, every sampler)
-    if (lod0) ci.minLod = 0, ci.maxLod = 0.25f;
     VkSampler out = VK_NULL_HANDLE;
-    const VkResult r = vkCreateSampler(v->dev, &ci, nullptr, &out);
-    static int told;   // (diagnosis: the samplers as made, the first ones)
-    if (v->wait_stats && told < 48) {
-        told++;
-        vk_log(v, "core: sampler %u: min %d mag %d mip %d wrap %d/%d/%d bias %g aniso %d/%g lod %g..%g cmp %d border %d -> %s",
-               (unsigned)v->samplers.size(), ci.minFilter, ci.magFilter, ci.mipmapMode, ci.addressModeU, ci.addressModeV,
-               ci.addressModeW, ci.mipLodBias, ci.anisotropyEnable, ci.maxAnisotropy, ci.minLod, ci.maxLod, ci.compareEnable,
-               ci.borderColor, r ? "FAILED" : "made");
-    }
+    vkCreateSampler(v->dev, &ci, nullptr, &out);
     v->samplers[k] = out;
     return out;
 }

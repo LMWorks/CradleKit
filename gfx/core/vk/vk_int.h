@@ -275,13 +275,7 @@ struct Vk {
     // caller set in wait_why (WAIT_*), logged every 60 presents
     enum { WAIT_OTHER, WAIT_POOL, WAIT_RING, WAIT_THROTTLE, WAIT_CMD, WAIT_STAGING, WAIT_READBACK, WAIT_KINDS };
     int wait_stats = 0, wait_why = WAIT_OTHER;
-    int heavy_passes = 0;
-    // CG_VK_STATS_FS=<fs key>,... (diagnosis, the dumped frame): those draws' pipeline statistics (vertices, primitives,
-    // vertex invocations, clipping in and out, fragment invocations), logged after the batch
-    int has_pipe_stats = 0;
-    VkQueryPool stats_pool = VK_NULL_HANDLE;
-    uint32_t stats_n = 0;
-    uint32_t stats_key[64] = {};   // the throttle holds back a batch of many passes too (Metal-backed drivers), not only a long one
+    int heavy_passes = 0;   // the throttle holds back a batch of many passes too (Metal-backed drivers), not only a long one
     uint64_t wait_n[WAIT_KINDS] = {}, wait_ns[WAIT_KINDS] = {}, wait_presents = 0;
     // The parts (Cmd): seq_tl counts their submits (seq_submitted the last), cmds the command buffers (at most CMD_MAX,
     // cur_cmd the one being recorded, -1 none); cmd_waits: a part had to wait for the oldest (all in use), cmd_peak:

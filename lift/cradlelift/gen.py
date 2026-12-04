@@ -1048,7 +1048,8 @@ class Emitter:
             k = ins.kind
             if a in guards:
                 gk, gt, kind, r, act = guards[a]
-                self.uses_patches = self.uses_guards = True
+                self.uses_patches |= gk is not None
+                self.uses_guards |= kind != 'positive32'
                 self.stats['guards'] += 1
                 st = ''
                 if act:   # ('st32', base register, signed offset, value)
@@ -1057,7 +1058,9 @@ class Emitter:
                     st = f'{{ uint64_t ea = c->x[{b}] + {o:#x}ull; ST32(ea, {v:#x}u);{mk} }} ' if o >= 0 else \
                          f'{{ uint64_t ea = c->x[{b}] - {-o:#x}ull; ST32(ea, {v:#x}u);{mk} }} '
                 arg = f'c->x[{r[0]}] + (c->x[{r[1]}] << {r[2]})' if isinstance(r, tuple) else f'c->x[{r}]'
-                emit(i, f'    if (rt_patch_on[{gk}] && !rt_guard_{kind}({arg})) {{ {st}goto L_{gt:x}; }}')
+                enabled = f'rt_patch_on[{gk}] && ' if gk is not None else ''
+                failed = f'(int32_t)(uint32_t){arg} <= 0' if kind == 'positive32' else f'!rt_guard_{kind}({arg})'
+                emit(i, f'    if ({enabled}{failed}) {{ {st}goto L_{gt:x}; }}')
             if i in ff:   # options.fast_fp: the fast copy, then the exact one as usual
                 head, ff_tail = self.fast_fp_text(insns, entry, i, ff[i][0])   # (not `tail`: the tail-call helper)
                 emit(i, head)

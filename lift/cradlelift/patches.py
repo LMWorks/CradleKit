@@ -30,6 +30,8 @@ Lifted code cannot be byte-patched when the game runs, so a patch is applied whe
                                             at x<b> + <offset> (signed hex) when the st32 action is given;
                                             kind `load` guards an `ldr x<t>, [x<n>, x<m>{, lsl #3}]` at <address>
                                             and checks the 8 bytes it reads, rt_guard_load(x<n> + (x<m> << shift))
+                                            use `-` as the set for an unconditional check; kind `positive32`
+                                            checks the signed low 32 bits inline
 
 <address> is a module offset (hex), <original> the instruction word the module has there (checked; a mismatch stops
 the generator), each <replacement> an instruction word (hex) or `@page:x<n>`, which is `adrp x<n>, <patch page>`
@@ -79,7 +81,7 @@ from pathlib import Path
 
 PAGE = 0x1000
 # DKB's runtime/patches.c rt_guard_ptr, rt_guard_vcall, rt_guard_edge, rt_guard_load
-GUARD_KINDS = ('ptr', 'vcall', 'edge', 'load')
+GUARD_KINDS = ('ptr', 'vcall', 'edge', 'load', 'positive32')
 REG = re.compile(r'x([0-9]|[12][0-9]|30)')
 
 
@@ -195,7 +197,7 @@ def load(path, mods):
             mod[off] = (index[f[1]], words)
             sources[(f[2], off)] = 'table'
         elif f[0] == 'guard' and len(f) in (8, 12):
-            if f[1] not in index:
+            if f[1] != '-' and f[1] not in index:
                 raise PatchError(f'{where}: unknown set {f[1]}')
             if f[2] not in bases:
                 raise PatchError(f'{where}: module {f[2]} not in the layout')
@@ -221,7 +223,7 @@ def load(path, mods):
             mod = guards.setdefault(f[2], {})
             if off in mod:
                 raise PatchError(f'{where}: {f[2]}+{off:#x} guarded twice')
-            mod[off] = (index[f[1]], target, f[5], reg, orig, act)
+            mod[off] = (index.get(f[1]), target, f[5], reg, orig, act)
         elif f[0] == 'hook' and len(f) == 5:
             _, group, module, target, host = f
             if group not in index or module not in bases:

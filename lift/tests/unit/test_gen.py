@@ -99,6 +99,7 @@ class Gen(unittest.TestCase):
             f'site fix main {off["site"]:x} {word(img, syms["site"]):08x} 910010a5',   # add x5, x5, #4
             f'span more main {off["span"]:x} {word(img, syms["span"]):08x} {word(img, syms["span"] + 4):08x}',
             f'guard fix main {off["skip"]:x} {off["out"]:x} ptr x4 {word(img, syms["skip"]):08x}',
+            f'guard - main {off["span"] + 4:x} {off["out"]:x} positive32 x1 {word(img, syms["span"] + 4):08x}',
             f'spin main {off["spin"]:x} {off["spin"] + 4:x}',
         ]) + '\n')
 
@@ -131,6 +132,7 @@ class Gen(unittest.TestCase):
         self.assertIn('rt_spin_gate(c, ', t)
         self.assertIn('if (!rt_patch_on[1]) {', t)
         self.assertIn('if (rt_patch_on[0] && !rt_guard_ptr(', t)
+        self.assertIn(f'if ((int32_t)(uint32_t)x1 <= 0) {{ goto L_{self.syms["out"]:x}; }}', t)
         self.assertIn('if (rt_patch_on[0]) {', t)
         self.assertEqual(t.count('__asm__ volatile("" ::: "memory");'), 1)   # the poll loop only
         self.assertIn('__ATOMIC_SEQ_CST);', t)

@@ -17,6 +17,7 @@ machine load, behind one C interface (`plat_*`) for Windows, Linux, macOS and PS
 | `src/win32/`, `src/linux/`, `src/darwin/`, `src/ps5/` | One backend per OS; each folder's `README.md` lists its files |
 | `tests/` | Game-free tests (`t_*.c`), benchmarks (`b_*.c`), `t.h` (checks), `test_config.c` (the tests' `plat_config`) |
 | `tools/build.py` | Builds the library and the tests |
+| `tools/cradle_build.py` | Shared build helpers for port scripts, including compile jobs, ccache and hostmark Ninja rules |
 | `tools/check_api.py` | Lists names the runtimes use that `platform.h` lacks |
 | `gfx/` | The graphics library, built with `tools/build.py --lib gfx` (`gfx/README.md`) |
 | `io/` | The host input/output library (window, input, keyboard, audio), built with `tools/build.py --lib io` (`io/README.md`) |
@@ -24,6 +25,10 @@ machine load, behind one C interface (`plat_*`) for Windows, Linux, macOS and PS
 | `lift/` | The AArch64-to-C lifter (Python) and the guest model its C compiles against (`lift/rt/`); a game keeps its profile and patch table in its own repository (`lift/README.md`) |
 
 ## Using it
+
+Measured optimizations default on. Their settings document how to turn them off. Games can override kit defaults in
+their own configuration. HOS resolves these defaults through `HosGame.settings`, with the settings file, player
+settings, command-line settings and prefixed environment variables taking precedence.
 
 The application defines the configuration once, as a constant (the backends read it before `main`):
 

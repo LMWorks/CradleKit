@@ -161,17 +161,17 @@ console). hos/nvn copies a transfer into guest memory itself only with no GPU (`
 one the core's readbacks or the guest pages carry it. A shader's stores into storage buffers in a CPU-visible copy are
 not read back.
 
-A fully marked Windows HOS build collects 4 KiB software marks on every submit by default
-(`ORBITALS_WRITE_WATCH=soft` for Orbitals). The default `ORBITALS_MARK_BITMAP=1` limits lifted marks to pages covered by GPU mappings and their preceding
-page. Bits stay set through unmaps. Pool registration publishes them before its first upload, which reads existing
-contents. Use `ORBITALS_MARK_BITMAP=0` to bypass the bitmap and mark every lifted store. Host writers always mark.
-The low heap and stack retain Windows write watch. Private physical
-allocations in the alias reservation use software marks. An unmarked build, capture, fixed-layout replay, or
-`ORBITALS_WRITE_WATCH=os` uses the OS collector. Write-watch queries default to one per pool. Set
+A fully marked Windows HOS build uses `WRITE_WATCH=soft` by default for private physical allocations in the alias
+reservation. The low heap and stack retain Windows write watch. An unmarked build, capture or fixed-layout replay
+falls back to the OS collector. Use `--set WRITE_WATCH=os` to select it explicitly. With software tracking,
+`MARK_BITMAP=1` limits lifted marks to pages covered by GPU mappings and their preceding page. Bits stay set through
+unmaps. Pool registration publishes them before its first upload, which reads existing contents. Set
+`MARK_BITMAP=0` to mark every lifted store. Native code that writes GPU-visible guest memory must go through
+[hostmark](../../tools/softwatch/README.md) or publish explicit marks. Write-watch queries default to one per pool. Set
 `CgCoreConfig.written_span_gap_bytes` (HOS `CORE_SPAN_GAP_MB`, in MiB) to combine nearby pools when the
 host collector supports span queries. A span query journals pages in pool gaps until a pool consumes them.
 
-`ORBITALS_WATCH_VERIFY_FRAME=N` reserves Windows write watch on the software range as well. The frame before
+`WATCH_VERIFY_FRAME=N` reserves Windows write watch on the software range as well. The frame before
 N primes the reference. The next 16 frames compare every software pool query against a fresh OS snapshot,
 count missing pages before merging them, and report racing writes between snapshots separately. An OS-only
 boundary page is delivered immediately and journaled. Its next independent software query distinguishes a late

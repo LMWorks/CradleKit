@@ -90,8 +90,8 @@ transactions) as `hos/tests/`. `engines/README.md` says how engine-wide fixes (U
 
 ### SDK libc imports and game entry hooks
 
-`HLE_LIBC` defaults to `1`. Use `HLE_LIBC = 0` in the settings file, `--set HLE_LIBC=0`, or the game's prefixed
-environment variable (Orbitals uses `ORBITALS_HLE_LIBC=0`) and restart to compare the lifted SDK implementation.
+`HLE_LIBC` defaults to `1`. Set `HLE_LIBC = 0` in the settings file or pass `--set HLE_LIBC=0` to use the lifted SDK
+implementation.
 The loader binds game imports of memcpy, memmove, memset, memcmp, memchr, strlen, strnlen, strcmp, strncmp, strchr
 and strrchr when the SDK supplies the definition. Only PLT calls (JUMP_SLOT relocations) bind to the host-function
 window. GLOB_DAT and ABS64 relocations keep the guest address, so a game's imported function pointer compares equal

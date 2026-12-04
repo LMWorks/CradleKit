@@ -439,6 +439,20 @@ static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t 
     }
 }
 
+static void pool_wait_update(Vk *v) {
+    if (!v->submitted && !v->seq_submitted) return;
+    v->wait_why = Vk::WAIT_POOL;
+    if (v->pool_sets.size() > 1) {   // the next copy (after its batches: by then, normally, long done)
+        const uint32_t next = (v->pool_cur + 1) % (uint32_t)v->pool_sets.size();
+        vk_wait(v, v->pool_sets[next].fence);
+        v->pool_cur = next, v->pool_set = v->pool_sets[next].set;
+        v->pool_switches++;
+    } else {
+        vk_wait_all(v);
+    }
+    v->wait_why = Vk::WAIT_OTHER;
+}
+
 void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt) {
     static thread_local PoolWrites wr;
     static thread_local std::vector<uint32_t> tex_ids, samp_ids;
@@ -476,18 +490,7 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt) {
         }
         tex_ids.push_back(id);
     }
-    if ((live || (v->pool_sync_all && (!samp_ids.empty() || !tex_ids.empty()))) && (v->submitted || v->seq_submitted)) {
-        v->wait_why = Vk::WAIT_POOL;
-        if (v->pool_sets.size() > 1) {   // the next copy (after its batches: by then, normally, long done)
-            const uint32_t next = (v->pool_cur + 1) % (uint32_t)v->pool_sets.size();
-            vk_wait(v, v->pool_sets[next].fence);
-            v->pool_cur = next, v->pool_set = v->pool_sets[next].set;
-            v->pool_switches++;
-        } else {
-            vk_wait_all(v);
-        }
-        v->wait_why = Vk::WAIT_OTHER;
-    }
+    if (live || (v->pool_sync_all && (!samp_ids.empty() || !tex_ids.empty()))) pool_wait_update(v);
     for (size_t i = 0; i < samp_ids.size(); i++) {
         const uint32_t id = samp_ids[i];
         v->pool_used_samp[id] = samp_new[i] ? 1 : 0;
@@ -555,7 +558,11 @@ void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size) {
             }
             if (!v->pool_texel_count) v->pool_texel_lo = UINT64_MAX, v->pool_texel_hi = 0;
         }
-        wr.flush(v);
+        // A later batch can still use this set even after the retired pool's own work finished.
+        if (!wr.w.empty()) {
+            pool_wait_update(v);
+            wr.flush(v);
+        }
     }
     for (auto it = v->texel_views.begin(); it != v->texel_views.end(); ) {
         const Vk::TexelView &tv = it->second;

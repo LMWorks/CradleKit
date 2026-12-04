@@ -611,9 +611,13 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
             const uint64_t p_addr = v->pools[i].addr, p_size = v->pools[i].size;
             static const int diag = getenv("CG_DIAG_POOLS") != nullptr;
             if (diag) vk_log(v, "core: pool %#llx removed", (unsigned long long)p_addr);
-            // The work that may still use the pool done: all submitted so far, or up to the front end's fence (none
-            // after it uses the pool); the readbacks of the work done land, the pool's among them, before the game
-            // reuses its pages. (Later batches touch neither the pool nor its images, which go below.)
+            // Guest commands stop using the pool at fence. Core maintenance for a later batch can still touch it.
+            const uint64_t mirror = v->pools[i].mirror_fence;
+            const uint64_t latest = std::max(v->submitted, mirror);
+            if (fence < latest) {
+                const uint64_t prepare = vk_img_prepare_fence(v, p_addr, p_size);
+                fence = std::max(fence, std::max(mirror, prepare));
+            }
             if (fence == UINT64_MAX) {
                 vk_wait_all(v);
                 vk_mem_readback_drain(v, UINT64_MAX);
@@ -963,7 +967,7 @@ struct MirrorCopies {
 // and not over an image the GPU drew or copied into unless the host said it wrote those bytes (cg_core_written):
 // the page tracking also reports pages whose other bytes the CPU wrote.
 // A pool backed by the guest pages (IMPORT) has nothing to copy: only the marks.
-static void copy_run(Vk *v, VkCommandBuffer cb, const PoolBuf &p, uint64_t off, uint64_t n, int mark, MirrorCopies &copies) {
+static void copy_run(Vk *v, VkCommandBuffer cb, PoolBuf &p, uint64_t off, uint64_t n, int mark, MirrorCopies &copies) {
     if (p.kind != POOL_COPY) {
         if (mark) vk_img_mark_written(v, p.addr + off, n, mark == 2);
         return;
@@ -975,6 +979,7 @@ static void copy_run(Vk *v, VkCommandBuffer cb, const PoolBuf &p, uint64_t off, 
             copies.flush(v, cb, p.buf);
         uint8_t *s = vk_staging(v, part, &so, SM_STAGE_MIRROR);
         if (!s) return;
+        if (v->batch) p.mirror_fence = v->batch->fence;
         memcpy(s, (const void *)(uintptr_t)(p.addr + off), part);
         VkBufferCopy *last = copies.count ? &copies.regions[copies.count - 1] : nullptr;
         if (last && last->srcOffset + last->size == so && last->dstOffset + last->size == off)
@@ -1295,7 +1300,7 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
     VkBuffer explicit_dst = VK_NULL_HANDLE;
     uint64_t explicit_end = 0;
     for (const CgRange &r : v->host_written) {
-        const PoolBuf *p = vk_mem_find(v, r.addr, r.size);
+        PoolBuf *p = pool_locate(v, r.addr, r.size);
         if (p && p->cpu_visible && p->buf) {
             if (p->kind == POOL_COPY && (explicit_dst != p->buf || r.addr < explicit_end)) {
                 copies.flush(v, cb, explicit_dst);

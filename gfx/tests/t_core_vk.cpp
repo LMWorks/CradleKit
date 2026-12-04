@@ -4024,6 +4024,15 @@ VKAPI_ATTR VkResult VKAPI_CALL observe_poll(VkDevice dev, VkSemaphore sem, uint6
     return saved_poll(dev, sem, value);
 }
 
+PFN_vkWaitSemaphores staging_wait;
+VkSemaphore observed_timeline;
+uint64_t observed_wait;
+VKAPI_ATTR VkResult VKAPI_CALL observe_wait(VkDevice device, const VkSemaphoreWaitInfo *info, uint64_t timeout) {
+    for (uint32_t i = 0; i < info->semaphoreCount; i++)
+        if (info->pSemaphores[i] == observed_timeline) observed_wait = std::max(observed_wait, info->pValues[i]);
+    return staging_wait(device, info, timeout);
+}
+
 void staging_mirror_test(bool fast, bool batch) {
     constexpr int page = 4096, bytes = 8 * page;
     CgCoreConfig cfg{};
@@ -4119,6 +4128,9 @@ void staging_mirror_test(bool fast, bool batch) {
         }
     }
     // Fill all 64 slots, then start a new command. Each gap stays outside the copy.
+    cg::Batch upload{};
+    upload.fence = 2;
+    v->batch = &upload;
     for (int i = 0; i < 65; i++) v->host_written.push_back({A(32 * i), 16});
     mirror_commands.clear();
     cg::vkCmdCopyBuffer = observe_copy;
@@ -4133,7 +4145,28 @@ void staging_mirror_test(bool fast, bool batch) {
         }
     }
     T_EQ_U64(nr, 65);
+    CgImage desc = image();
+    be->pool_add(v, desc.addr, desc.size, CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY, nullptr);
+    be->pool_add(v, desc.addr + desc.size, page, CG_POOL_TEXTURE_ONLY, nullptr);
+    cg::Img *im = cg::vk_img_get(v, &desc, 0);
+    T_CHECK(im != nullptr);
+    if (im) cg::vk_img_prepare(v, v->cur_cb, im);
     T_EQ_U64(cg::vk_cmd_submit(v, 2), VK_SUCCESS);
+    v->submitted = 2;
+    v->batch = nullptr;
+    cg::vkQueueWaitIdle(v->q);   // regression checks the wait value without destroying an in-flight buffer
+    staging_wait = cg::vkWaitSemaphores;
+    cg::vkWaitSemaphores = observe_wait;
+    observed_timeline = v->timeline, observed_wait = 0;
+    be->pool_remove(v, A(0), 1);   // guest released after 1, mirror copy was in 2
+    T_EQ_U64(observed_wait, 2);
+    observed_wait = 0;
+    be->pool_remove(v, desc.addr, 1);   // no buffer mirror here, only image preparation in 2
+    T_EQ_U64(observed_wait, 2);
+    observed_wait = 0;
+    be->pool_remove(v, desc.addr + desc.size, 1);   // unrelated later work need not finish
+    T_EQ_U64(observed_wait, 1);
+    cg::vkWaitSemaphores = staging_wait;
     be->destroy(v);
     printf("t_core_vk: staging ring and sparse mirror copies checked\n");
 }

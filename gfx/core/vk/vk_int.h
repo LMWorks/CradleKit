@@ -98,6 +98,7 @@ struct PoolBuf {
     VkBuffer buf = VK_NULL_HANDLE;
     Alloc a;             // a copy: from vk_alloc; imported or placed: a dedicated allocation of its own (a.block -1,
                          // not counted by the sub-allocator: never through vk_free)
+    uint64_t mirror_fence = 0;   // includes uploads from batches with no guest reference to this pool
     int need_full = 0;   // every page goes up once buf is materialized (a copy only)
     int kind = POOL_COPY;     // POOL_*: a copy, or the guest pages (imported, or a placed map over them)
     uint64_t lo = 0, hi = 0;  // imported or placed: the host pages [lo, hi) the memory covers (buf bound at addr - lo)
@@ -131,6 +132,7 @@ struct Img {
     // writes the storage, whose bytes are then the newest), and the batch that last drew it
     uint8_t wb_stale = 0;
     uint64_t wb_fence = 0;
+    uint64_t prepare_fence = 0;   // the last batch preparing this image, including descriptor pool maintenance
     uint64_t last_frame = 0;   // Vk::frame_seq when last referenced (for idle eviction)
     uint32_t pool_ref = 0;     // number of descriptor-pool slots currently pointing to this image
     uint8_t astc_bw = 0, astc_bh = 0, astc_srgb = 0;   // ASTC transcoded (the device has no ASTC): the block size
@@ -592,6 +594,7 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment);   // made (and upl
 VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment);
 uint32_t vk_img_view_layers(const Img *im, const CgView *view, int attachment);
 VkSampler vk_sampler(Vk *v, const CgSampler *s);
+uint64_t vk_img_prepare_fence(Vk *v, uint64_t addr, uint64_t size);
 void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im);   // upload when dirty
 // the CPU wrote [addr, addr + size): images there are uploaded again before use; of one the GPU wrote, the levels the
 // GPU did not write (every level when host)

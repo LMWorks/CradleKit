@@ -208,6 +208,12 @@ void vk_img_in_range(Vk *v, uint64_t addr, uint64_t size, std::vector<Img *> &ou
     each_in_range(v, addr, size, [&](Img *im) { out.push_back(im); });
 }
 
+uint64_t vk_img_prepare_fence(Vk *v, uint64_t addr, uint64_t size) {
+    uint64_t fence = 0;
+    each_in_range(v, addr, size, [&](Img *im) { fence = std::max(fence, im->prepare_fence); });
+    return fence;
+}
+
 // The levels of im (bits) whose bytes in some layer meet [addr, addr + size)
 static uint32_t levels_in(const Img *im, uint64_t addr, uint64_t size) {
     const uint32_t levels = im->d.levels ? im->d.levels : 1;
@@ -438,6 +444,7 @@ static int upload_astc(Vk *v, VkCommandBuffer cb, Img *im, uint32_t level, uint3
 // Outside any pass: a new image gets its layout; a written one its texels from its storage
 void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im) {
     if (!im->dirty) return;
+    if (v->batch) im->prepare_fence = v->batch->fence;
     if (im->dirty == 2) barrier_img(cb, im, VK_IMAGE_LAYOUT_UNDEFINED);
     const PoolBuf *p = vk_mem_find(v, im->d.addr, im->d.size);
     int color = im->aspects == VK_IMAGE_ASPECT_COLOR_BIT;

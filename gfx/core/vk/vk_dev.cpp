@@ -1046,8 +1046,8 @@ void vk_idle(Vk *v) {
 }
 
 // CG_VK_WAIT_STATS: a wait that blocks (its value not reached yet) counted and timed under v->wait_why
-static uint64_t wait_begin(Vk *v, VkSemaphore sem, uint64_t value) {
-    if (!v->wait_stats) return 0;
+static uint64_t wait_begin(Vk *v, VkSemaphore sem, uint64_t value, bool profile = false) {
+    if (!v->wait_stats && !profile) return 0;
     uint64_t now = 0;
     vk_timeline_poll(v->dev, sem, &now);
     return now >= value ? 0 : plat_now_ns();
@@ -1120,13 +1120,18 @@ void vk_device_lost(Vk *v, VkResult result) {
     }
 }
 
-void vk_wait(Vk *v, uint64_t value) {
+void vk_wait(Vk *v, uint64_t value, bool retired_mapping) {
     SubmitPhase phase(SM_SUBMIT);
     if (!value) return;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->timeline, &value};
-    const uint64_t t0 = wait_begin(v, v->timeline, value);
+    const bool profile = retired_mapping && submit_profile_enabled;
+    const uint64_t t0 = wait_begin(v, v->timeline, value, profile);
     VkResult r = vkWaitSemaphores(v->dev, &wi, UINT64_MAX);
-    wait_end(v, t0);
+    if (profile && t0) {
+        v->pool_retire_stats.upload_waits++;
+        v->pool_retire_stats.upload_wait_ns += plat_now_ns() - t0;
+    }
+    if (v->wait_stats) wait_end(v, t0);
     vk_device_lost(v, r);
     if (r == VK_SUCCESS) vk_mem_readback_drain(v, value);
     else {

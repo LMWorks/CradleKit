@@ -256,7 +256,8 @@ Imported buffers and placed maps wait for the fence before returning the guest p
 restores the pool's last bytes to fresh guest pages. `CG_VK_DEFER_POOL_RETIRE` defaults to 1. Set it to 0 to
 wait at removal for device copies as well. The fence coverage applies in either case. With
 `CG_CORE_SUBMIT_PROFILE=1`, the submit profile includes cumulative blocking retirement waits and their time,
-cumulative deferred retirements, and the current and peak retirement list length.
+cumulative deferred retirements, the current and peak retirement list length, and cumulative waits
+during upload for retired GPU page-table mappings.
 
 Measured (M4, KosmicKrisp, 2026-12-01, a 64 MiB GPU copy, best of 5): from imported pages 1.87 ms, from placed memory
 1.85 ms, from device-local memory into host-visible 1.83 ms: the same memory.

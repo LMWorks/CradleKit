@@ -555,7 +555,7 @@ inline void vk_checkpoint(Vk *v, Checkpoint kind, uint32_t detail = 0) {
     v->checkpoint(v->cur_cb, reinterpret_cast<const void *>((uintptr_t)marker));
 }
 void vk_device_lost(Vk *v, VkResult result);
-void vk_wait(Vk *v, uint64_t value);
+void vk_wait(Vk *v, uint64_t value, bool retired_mapping = false);
 void vk_wait_seq(Vk *v, uint64_t seq);   // the parts up to seq (seq_tl) done, then their readbacks land
 void vk_wait_all(Vk *v);                 // every batch and part submitted done
 void vk_idle(Vk *v);   // vkDeviceWaitIdle under qlock (external sync of every queue), then the readbacks land

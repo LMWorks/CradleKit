@@ -348,7 +348,7 @@ struct Batch {
     uint64_t gpu_ns;                     // GPU time of batches found done (an earlier batch's, not this one's)
 };
 struct PoolRetireStats {
-    uint64_t waits, wait_ns, deferred;
+    uint64_t waits, wait_ns, deferred, upload_waits, upload_wait_ns;
     size_t pending, peak;
 };
 

@@ -1295,7 +1295,7 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
     for (const Vk::RetiredPool &r : v->retired_pools)
         if (r.mapped) mapped_fence = std::max(mapped_fence, r.fence);
     if (mapped_fence > done) {
-        vk_wait(v, mapped_fence);
+        vk_wait(v, mapped_fence, true);
         vk_timeline_poll(v->dev, v->timeline, &done);
     }
     vk_mem_readback_drain(v, done);

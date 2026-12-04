@@ -1019,6 +1019,7 @@ VkCommandBuffer vk_once_begin(Vk *v, VkCommandPool *pool) {
 }
 
 void vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb) {
+    SubmitPhase phase(SM_SUBMIT);
     vkEndCommandBuffer(cb);
     VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence f;
@@ -1036,6 +1037,7 @@ void vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb) {
 // vkDeviceWaitIdle is a wait on every queue: Vulkan wants each externally synchronized, and the pipeline build thread
 // (its c1 uploads) and io/media (cg_core_queue_lock) submit to ours from other threads
 void vk_idle(Vk *v) {
+    SubmitPhase phase(SM_SUBMIT);
     plat_mutex_lock(&v->qlock);
     vkDeviceWaitIdle(v->dev);
     plat_mutex_unlock(&v->qlock);
@@ -1045,7 +1047,7 @@ void vk_idle(Vk *v) {
 static uint64_t wait_begin(Vk *v, VkSemaphore sem, uint64_t value) {
     if (!v->wait_stats) return 0;
     uint64_t now = 0;
-    vkGetSemaphoreCounterValue(v->dev, sem, &now);
+    vk_timeline_poll(v->dev, sem, &now);
     return now >= value ? 0 : plat_now_ns();
 }
 static void wait_end(Vk *v, uint64_t t0) {
@@ -1055,6 +1057,7 @@ static void wait_end(Vk *v, uint64_t t0) {
 }
 
 void vk_wait(Vk *v, uint64_t value) {
+    SubmitPhase phase(SM_SUBMIT);
     if (!value) return;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->timeline, &value};
     const uint64_t t0 = wait_begin(v, v->timeline, value);
@@ -1068,6 +1071,7 @@ void vk_wait(Vk *v, uint64_t value) {
 }
 
 void vk_wait_seq(Vk *v, uint64_t seq) {
+    SubmitPhase phase(SM_SUBMIT);
     if (!seq || !v->seq_tl) return;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->seq_tl, &seq};
     const uint64_t t0 = wait_begin(v, v->seq_tl, seq);

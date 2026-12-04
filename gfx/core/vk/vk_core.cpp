@@ -12,7 +12,7 @@ static Vk *V(void *s) { return (Vk *)s; }
 static void be_execute(void *self, Batch &b) { vk_execute(V(self), b); }
 static uint64_t be_fence_done(void *self) {
     uint64_t v = 0;
-    vkGetSemaphoreCounterValue(V(self)->dev, V(self)->timeline, &v);
+    vk_timeline_poll(V(self)->dev, V(self)->timeline, &v);
     vk_mem_readback_drain(V(self), v);
     return v;
 }

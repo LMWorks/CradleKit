@@ -114,8 +114,6 @@ static int pages_any(Vk *v, uint64_t addr, uint64_t size) {
     return 0;
 }
 
-static void copy_run(Vk *v, VkCommandBuffer cb, const PoolBuf &p, uint64_t off, uint64_t n, int mark);
-
 static VkBufferUsageFlags pool_usage(const Vk *v) {
     VkBufferUsageFlags u = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -663,7 +661,7 @@ const PoolBuf *vk_mem_buf(Vk *v, uint64_t addr, uint64_t size) {
 
 static uint64_t seq_done(Vk *v) {
     uint64_t d = 0;
-    if (v->seq_tl) vkGetSemaphoreCounterValue(v->dev, v->seq_tl, &d);
+    if (v->seq_tl) vk_timeline_poll(v->dev, v->seq_tl, &d);
     return d;
 }
 
@@ -776,6 +774,7 @@ static void cmd_start(Vk *v, Cmd &c) {
 }
 
 void vk_cmd_begin(Vk *v) {
+    SubmitPhase phase(SM_SUBMIT);
     uint64_t sd = seq_done(v);
     cmd_harvest(v, sd);
     int pick = -1;
@@ -816,6 +815,7 @@ void vk_cmd_begin(Vk *v) {
 }
 
 VkResult vk_cmd_submit(Vk *v, uint64_t fence) {
+    SubmitPhase phase(SM_SUBMIT);
     Cmd &c = v->cmds[(size_t)v->cur_cmd];
     prof_write(v, c, 1);
     if (c.qp) vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c.qp, 1), c.timed = 1;
@@ -855,6 +855,7 @@ VkResult vk_cmd_submit(Vk *v, uint64_t fence) {
 // goes on in the same command buffer (its callers may hold it). Outside passes only: the staging ring's way out when
 // this batch alone fills it.
 int vk_mem_flush_midbatch(Vk *v) {
+    SubmitPhase phase(SM_SUBMIT);
     if (!v->cur_cb || v->cur_in_pass || v->cur_cmd < 0) return 0;
     int k = v->cur_cmd;
     vk_cmd_submit(v, 0);
@@ -889,21 +890,42 @@ int vk_mem_split(Vk *v) {
 
 static void rb_drain(Vk *v, uint64_t done, uint64_t sdone);
 
-uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off) {
+uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller) {
+    if (!v->staging_size || n > v->staging_size) return nullptr;
     n = (n + 15) & ~15ull;
     if (n > v->staging_size) return nullptr;
+    if (n <= v->staging_limit - v->staging_head) {
+        *off = v->staging_head - v->staging_base;
+        v->staging_head += n;
+        submit_count(caller);
+        submit_count(SM_STAGE_FAST);
+        return (uint8_t *)v->staging_a.map + *off;
+    }
     for (;;) {
-        uint64_t at = v->staging_head % v->staging_size;
-        uint64_t head = at + n > v->staging_size ? v->staging_head + (v->staging_size - at) : v->staging_head;   // after a wrap
-        // the oldest bytes still to be read: the oldest part in flight's, else this batch's own (since its last part)
-        uint64_t done = 0, sdone = seq_done(v), live = v->batch_start, wait_seq = 0;
-        vkGetSemaphoreCounterValue(v->dev, v->timeline, &done);
-        rb_drain(v, done, sdone);   // (the readbacks of the parts done read their staging bytes first)
+        uint64_t head = v->staging_head;
+        uint64_t base = head - head % v->staging_size;
+        if (head - base + n > v->staging_size) {
+            base += v->staging_size;
+            head = base;
+        }
+        uint64_t sdone = seq_done(v), live = v->batch_start, wait_seq = 0;
+        // A completed part's readbacks must consume their bytes before we reclaim them.
+        if (__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) {
+            uint64_t done = 0;
+            vk_timeline_poll(v->dev, v->timeline, &done);
+            rb_drain(v, done, sdone);
+        }
         for (const Cmd &c : v->cmds)
-            if (c.seq > sdone && c.staging_end > c.staging_start && c.staging_start < live) live = c.staging_start, wait_seq = c.seq;
+            if (c.seq > sdone && c.staging_end > c.staging_start && c.staging_start < live)
+                live = c.staging_start, wait_seq = c.seq;
+        // An empty ring can discard the unused end of its previous lap, even for a full-ring request.
+        if (!wait_seq && v->batch_start == v->staging_head) v->batch_start = live = head;
         if (head + n - live <= v->staging_size) {
+            v->staging_base = base;
+            v->staging_limit = std::min(base, live) + v->staging_size;
             v->staging_head = head + n;
-            *off = head % v->staging_size;
+            *off = head - base;
+            submit_count(caller);
             return (uint8_t *)v->staging_a.map + *off;
         }
         if (wait_seq) {   // an older part still reads the bytes: wait for it
@@ -915,22 +937,42 @@ uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off) {
     }
 }
 
+// Sorted dirty runs within one pool. Issue pending reads before an allocation can submit or reuse the ring.
+struct MirrorCopies {
+    VkBufferCopy regions[64];
+    uint32_t count = 0;
+    void flush(Vk *v, VkCommandBuffer cb, VkBuffer dst) {
+        if (!count) return;
+        vkCmdCopyBuffer(cb, v->staging, dst, count, regions);
+        submit_count(SM_COPY_CALLS);
+        submit_count(SM_COPY_REGIONS, count);
+        count = 0;
+    }
+};
+
 // mark: the images over these bytes are uploaded again. Not for a pool's first upload (its images are new anyway),
 // and not over an image the GPU drew or copied into unless the host said it wrote those bytes (cg_core_written):
 // the page tracking also reports pages whose other bytes the CPU wrote.
 // A pool backed by the guest pages (IMPORT) has nothing to copy: only the marks.
-static void copy_run(Vk *v, VkCommandBuffer cb, const PoolBuf &p, uint64_t off, uint64_t n, int mark) {
+static void copy_run(Vk *v, VkCommandBuffer cb, const PoolBuf &p, uint64_t off, uint64_t n, int mark, MirrorCopies &copies) {
     if (p.kind != POOL_COPY) {
         if (mark) vk_img_mark_written(v, p.addr + off, n, mark == 2);
         return;
     }
+    submit_count(SM_UPLOAD_RUNS);
     while (n) {
         uint64_t part = n > (64ull << 20) ? 64ull << 20 : n, so;
-        uint8_t *s = vk_staging(v, part, &so);
+        if (((part + 15) & ~15ull) > v->staging_limit - v->staging_head || copies.count == 64)
+            copies.flush(v, cb, p.buf);
+        uint8_t *s = vk_staging(v, part, &so, SM_STAGE_MIRROR);
         if (!s) return;
         memcpy(s, (const void *)(uintptr_t)(p.addr + off), part);
-        VkBufferCopy c = {so, off, part};
-        vkCmdCopyBuffer(cb, v->staging, p.buf, 1, &c);
+        VkBufferCopy *last = copies.count ? &copies.regions[copies.count - 1] : nullptr;
+        if (last && last->srcOffset + last->size == so && last->dstOffset + last->size == off)
+            last->size += part;
+        else
+            copies.regions[copies.count++] = {so, off, part};
+        submit_count(SM_COPY_BYTES, part);
         if (v->batch) {
             v->batch->upload_bytes += part;
             v->batch->upload_pages += (part + 4095) / 4096;
@@ -1044,7 +1086,7 @@ void vk_mem_readback_copy(Vk *v, VkCommandBuffer cb, VkBuffer src, uint64_t src_
                           uint64_t fence) {
     while (size) {
         uint64_t part = size > (16ull << 20) ? (16ull << 20) : size, so;
-        uint8_t *m = vk_staging(v, part, &so);
+        uint8_t *m = vk_staging(v, part, &so, SM_STAGE_READBACK);
         if (!m) {
             vk_mem_readback_dropped(v, dst_addr, size, "no staging bytes for its readback");
             return;
@@ -1096,6 +1138,13 @@ static void mark_pages(Vk *v, const PoolBuf &p, uint64_t got) {
     }
 }
 
+static uint64_t written(Vk *v, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) {
+    SubmitPhase phase(SM_WATCH);
+    submit_count(SM_WATCH_CALLS);
+    submit_count(SM_WATCH_BYTES, size);
+    return v->host.written(v->host.user, addr, size, pages, max);
+}
+
 // A write-watch query resets whole pages. Keep the pages a later pool can also cover until its turn.
 static uint64_t share_written_pages(Vk *v, size_t pi, uint64_t got, std::set<uint64_t> &shared) {
     const PoolBuf &p = v->pools[pi];
@@ -1123,8 +1172,9 @@ static uint64_t share_written_pages(Vk *v, size_t pi, uint64_t got, std::set<uin
 }
 
 void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
+    MirrorCopies copies;
     uint64_t done = 0;
-    vkGetSemaphoreCounterValue(v->dev, v->timeline, &done);
+    vk_timeline_poll(v->dev, v->timeline, &done);
     vk_mem_readback_drain(v, done);
     vk_mem_spares_age(v);
     // a pool the guest does not write: its first upload only (an unbacked one: its images upload their own texels)
@@ -1143,7 +1193,7 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
         // Query each page once per upload. A write after that query stays visible to all its pools next time.
         addr = std::max(addr, queried_end);
         if (addr >= end) return uint64_t{0};
-        uint64_t got = v->host.written(v->host.user, addr, end - addr, pages, max);
+        uint64_t got = written(v, addr, end - addr, pages, max);
         if (!span || got != UINT64_MAX) queried_end = (end + 4095) & ~4095ull;
         return got;
     };
@@ -1197,7 +1247,8 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
             }
             p.need_full = 0;
             if (!first && p.kind == POOL_COPY) drain_overlapping(v, p.addr, p.addr + p.size);
-            copy_run(v, cb, p, 0, p.size, got == UINT64_MAX && !first ? 1 : 0);
+            copy_run(v, cb, p, 0, p.size, got == UINT64_MAX && !first ? 1 : 0, copies);
+            copies.flush(v, cb, p.buf);
             if (first && got != UINT64_MAX) mark_pages(v, p, got);   // (the query reset them: their images still)
             continue;
         }
@@ -1212,20 +1263,34 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
             if (e > p.addr + p.size) e = p.addr + p.size;
             if (e > a) {
                 drain_overlapping(v, a, e);
-                copy_run(v, cb, p, a - p.addr, e - a, 1);
+                copy_run(v, cb, p, a - p.addr, e - a, 1, copies);
             }
             i = j;
         }
+        copies.flush(v, cb, p.buf);
     }
+    // Explicit writes may repeat a watched range, or each other. Keep increasing ranges of one buffer together.
+    VkBuffer explicit_dst = VK_NULL_HANDLE;
+    uint64_t explicit_end = 0;
     for (const CgRange &r : v->host_written) {
         const PoolBuf *p = vk_mem_find(v, r.addr, r.size);
         if (p && p->cpu_visible && p->buf) {
+            if (p->kind == POOL_COPY && (explicit_dst != p->buf || r.addr < explicit_end)) {
+                copies.flush(v, cb, explicit_dst);
+                VkMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT};
+                VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &barrier};
+                vkCmdPipelineBarrier2(cb, &dep);
+                explicit_dst = p->buf;
+            }
             drain_overlapping(v, r.addr, r.addr + r.size);
-            copy_run(v, cb, *p, r.addr - p->addr, r.size, 2);
+            copy_run(v, cb, *p, r.addr - p->addr, r.size, 2, copies);
+            if (p->kind == POOL_COPY) explicit_end = r.addr + r.size;
         } else {
             vk_img_mark_written(v, r.addr, r.size, 1);
         }
     }
+    copies.flush(v, cb, explicit_dst);
     v->host_written.clear();
 }
 

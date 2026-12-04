@@ -3928,6 +3928,160 @@ void virtual_pool_test(CgMemMode mode) {
     printf("t_core_vk: virtual_pool (%s): ok\n", mode == CG_MEM_IMPORT ? "import" : "mirror");
 }
 
+// The ring has four pages here. Five dirty pages force the last copy into a new part.
+uint64_t sparse_pages(void *, uint64_t addr, uint64_t, uint64_t *pages, uint64_t max) {
+    if (max < 8) return UINT64_MAX;
+    int n = 0;
+    for (int i : {0, 1, 3, 5, 7}) pages[n++] = addr + 4096 * i;
+    return n;
+}
+
+PFN_vkCmdCopyBuffer saved_copy;
+std::vector<std::vector<VkBufferCopy>> mirror_commands;
+VKAPI_ATTR void VKAPI_CALL observe_copy(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t count, const VkBufferCopy *r) {
+    mirror_commands.emplace_back(r, r + count);
+    saved_copy(cb, src, dst, count, r);
+}
+
+PFN_vkGetSemaphoreCounterValue saved_poll;
+int staging_polls;
+VKAPI_ATTR VkResult VKAPI_CALL observe_poll(VkDevice dev, VkSemaphore sem, uint64_t *value) {
+    staging_polls++;
+    return saved_poll(dev, sem, value);
+}
+
+void staging_mirror_test() {
+    constexpr int page = 4096, bytes = 8 * page;
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
+    CgCoreHost host = {nullptr, sparse_pages, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be != nullptr);
+    if (!be) return;
+    cg::Vk *v = (cg::Vk *)be->self;
+    memset(mem, 0x13, bytes);
+    be->pool_add(v, A(0), bytes, CG_POOL_CPU_VISIBLE, nullptr);
+    const cg::PoolBuf *pool = cg::vk_mem_buf(v, A(0), bytes);
+    T_CHECK(pool && pool->buf);
+    if (!pool || !pool->buf) { be->destroy(v); return; }
+    v->staging_size = 4 * page;
+    cg::vk_cmd_begin(v);
+    for (int i = 0; i < 8; i++) memset(mem + i * page, 0x20 + i, page);
+    mirror_commands.clear();
+    saved_copy = cg::vkCmdCopyBuffer;
+    cg::vkCmdCopyBuffer = observe_copy;
+    cg::vk_mem_upload(v, v->cur_cb);
+    cg::vkCmdCopyBuffer = saved_copy;
+    T_EQ_U64(mirror_commands.size(), 2);
+    if (mirror_commands.size() == 2) {
+        T_EQ_U64(mirror_commands[0].size(), 3);
+        T_EQ_U64(mirror_commands[1].size(), 1);
+        const int starts[] = {0, 3, 5, 7}, sources[] = {0, 2, 3, 0};
+        unsigned i = 0;
+        for (const auto &cmd : mirror_commands) for (const VkBufferCopy &r : cmd) {
+            if (i < 4) {
+                T_EQ_U64(r.srcOffset, sources[i] * page);
+                T_EQ_U64(r.dstOffset, starts[i] * page);
+                T_EQ_U64(r.size, (i == 0 ? 2 : 1) * page);
+            }
+            i++;
+        }
+    }
+    cg::vk_barrier_all(v->cur_cb);
+    // Read all eight pages from the actual mirror. The gaps still have the initial upload.
+    for (int i = 0; i < 8; i++)
+        cg::vk_mem_readback_copy(v, v->cur_cb, pool->buf, i * page, A(bytes + i * page), page, 1);
+    T_EQ_U64(cg::vk_cmd_submit(v, 1), VK_SUCCESS);
+    cg::vk_cmd_begin(v);
+    // Finish the GPU part without observing a guest fence. Reuse alone must deliver its last readback.
+    cg::vkQueueWaitIdle(v->q);
+    T_CHECK(v->has_readbacks);
+    uint64_t off = UINT64_MAX;
+    uint8_t *all = cg::vk_staging(v, 4 * page, &off, cg::SM_STAGE_UPDATE);
+    T_CHECK(all != nullptr);
+    T_EQ_U64(off, 0);
+    if (all) memset(all, 0xf1, 4 * page);
+    T_CHECK(!v->has_readbacks);
+    for (int i = 0; i < 8; i++) {
+        int value = i == 2 || i == 4 || i == 6 ? 0x13 : 0x20 + i;
+        const uint8_t *got = mem + bytes + i * page;
+        int ok = 1;
+        for (int j = 0; j < page; j++) ok &= got[j] == value;
+        T_CHECK(ok);
+    }
+    v->cur_in_pass = 1;
+    T_CHECK(!cg::vk_staging(v, 1, &off, cg::SM_STAGE_UPDATE));
+    v->cur_in_pass = 0;
+    T_CHECK(cg::vk_staging(v, 1, &off, cg::SM_STAGE_UPDATE) != nullptr);
+    T_EQ_U64(off, 0);
+    saved_poll = cg::vkGetSemaphoreCounterValue;
+    cg::vkGetSemaphoreCounterValue = observe_poll;
+    staging_polls = 0;
+    T_CHECK(cg::vk_staging(v, 1, &off, cg::SM_STAGE_UPDATE) != nullptr);
+    T_EQ_U64(off, 16);
+    T_EQ_U64(staging_polls, 0);
+    cg::vkGetSemaphoreCounterValue = saved_poll;
+    T_CHECK(!cg::vk_staging(v, v->staging_size + 1, &off, cg::SM_STAGE_UPDATE));
+    // Adjacent explicit writes coalesce, a gap is preserved, and a repeated destination starts a new command.
+    dirty = 0;
+    v->host.written = written;
+    for (int at : {0, 16, 64, 16}) v->host_written.push_back({A(at), 16});
+    mirror_commands.clear();
+    cg::vkCmdCopyBuffer = observe_copy;
+    cg::vk_mem_upload(v, v->cur_cb);
+    cg::vkCmdCopyBuffer = saved_copy;
+    T_EQ_U64(mirror_commands.size(), 2);
+    if (mirror_commands.size() == 2) {
+        T_EQ_U64(mirror_commands[0].size(), 2);
+        T_EQ_U64(mirror_commands[1].size(), 1);
+        if (mirror_commands[0].size() == 2 && mirror_commands[1].size() == 1) {
+            T_EQ_U64(mirror_commands[0][0].size, 32);
+            T_EQ_U64(mirror_commands[0][1].dstOffset, 64);
+            T_EQ_U64(mirror_commands[1][0].dstOffset, 16);
+        }
+    }
+    T_EQ_U64(cg::vk_cmd_submit(v, 2), VK_SUCCESS);
+    be->destroy(v);
+    printf("t_core_vk: staging ring and sparse mirror copies checked\n");
+}
+
+// Two windows: 112 frames with one query and eight with two, then 120 empty presents.
+void submit_profile_test() {
+    struct Log { std::vector<std::string> lines; } log;
+    auto collect = [](void *u, const char *line) {
+        if (strstr(line, "core: submit profile frames")) ((Log *)u)->lines.emplace_back(line);
+    };
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR, cfg.no_version = 1;
+    CgCoreHost h = {&log, written, collect};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &h, &why);
+    T_CHECK(c != nullptr);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), 4096, 1);
+    r.start();
+    cg_rec_end(&r.w);
+    const void *rec = r.buf;
+    size_t bytes = r.w.used;
+    for (int i = 0; i < 240; i++) {
+        if (i < 120) cg_core_submit(c, &rec, &bytes, 1);
+        if (i < 8) cg_core_submit(c, &rec, &bytes, 1);
+        cg_core_present(c, nullptr, nullptr);
+        if (i == 118) T_CHECK(log.lines.empty());
+    }
+    cg_core_destroy(c);
+    T_EQ_U64(log.lines.size(), cg::submit_profile_enabled ? 2 * cg::SM_COUNT : 0);
+    if (cg::submit_profile_enabled) {
+        bool first = false, second = false;
+        for (const auto &line : log.lines) {
+            first |= line.find("1-120: watch_calls mean 1.067 median 1.000 p95 2.000 max 2.000") != std::string::npos;
+            second |= line.find("121-240: watch_calls mean 0.000 median 0.000 p95 0.000 max 0.000") != std::string::npos;
+        }
+        T_CHECK(first && second);
+    }
+}
+
 void storage_writes_test() {
     CgCoreConfig cfg;
     memset(&cfg, 0, sizeof cfg);
@@ -4187,6 +4341,8 @@ int main(void) {
     no_cpu_write_test();
     span_query_test();
     shared_watch_page_test();
+    staging_mirror_test();
+    submit_profile_test();
     bindless_cbuf_test();
     graphics_c0_test();
     integer_targets_test(0);

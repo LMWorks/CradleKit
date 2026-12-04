@@ -152,7 +152,7 @@ void vk_query_batch_begin(Vk *v, const Schedule &s, VkCommandBuffer cb) {
     q->uncounted |= q->tail_unknown;
     plat_mutex_lock(&q->lock);
     uint64_t done = 0;
-    vkGetSemaphoreCounterValue(v->dev, v->timeline, &done);
+    vk_timeline_poll(v->dev, v->timeline, &done);
     resolve(v, q, done);
     if (need) {
         need *= 2;   // (a geometry-emulated draw issues twice)
@@ -210,7 +210,7 @@ uint32_t vk_query_results(Vk *v, uint64_t fence, uint64_t *out, uint32_t max) {
     Queries *q = (Queries *)__atomic_load_n(&v->queries, __ATOMIC_ACQUIRE);
     if (!q) return 0;
     uint64_t done = 0;
-    vkGetSemaphoreCounterValue(v->dev, v->timeline, &done);
+    vk_timeline_poll(v->dev, v->timeline, &done);
     uint32_t n = 0;
     plat_mutex_lock(&q->lock);
     resolve(v, q, done);

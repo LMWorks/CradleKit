@@ -352,7 +352,7 @@ static std::string astc_key(Vk *v, const Img *im, uint32_t level, const LevelLay
 void vk_img_astc_poll(Vk *v, int wait) {
     if (v->astc_writes.empty()) return;
     uint64_t done = 0;
-    vkGetSemaphoreCounterValue(v->dev, v->timeline, &done);
+    vk_timeline_poll(v->dev, v->timeline, &done);
     size_t k = 0;
     for (size_t i = 0; i < v->astc_writes.size(); i++) {
         Vk::AstcWrite &w = v->astc_writes[i];
@@ -390,7 +390,7 @@ static int upload_astc(Vk *v, VkCommandBuffer cb, Img *im, uint32_t level, uint3
         path = astc_key(v, im, level, L, nlayer);
         if (FILE *f = fopen(path.c_str(), "rb")) {   // a hit: the cached bytes through the staging ring
             uint64_t o;
-            uint8_t *dst = vk_staging(v, out, &o);
+            uint8_t *dst = vk_staging(v, out, &o, SM_STAGE_ASTC);
             size_t n = dst ? fread(dst, 1, out, f) : 0;
             int extra = fgetc(f) != EOF;
             fclose(f);
@@ -467,7 +467,7 @@ void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im) {
         if (!level_layout(&im->d, l, &L)) break;
         uint32_t nlayer = is3d ? 1 : im->layers, nz = is3d ? L.d : 1;
         uint64_t slice = (uint64_t)L.row_bytes * L.h, need = slice * nz * nlayer, so;
-        uint8_t *dst = vk_staging(v, need, &so);
+        uint8_t *dst = vk_staging(v, need, &so, SM_STAGE_TEXTURE);
         if (!dst) break;
         for (uint32_t layer = 0; layer < nlayer; layer++)
             deswizzle(&im->d, L, base + (uint64_t)layer * im->d.layer_size + L.offset, 0, nz,

@@ -335,6 +335,7 @@ struct Vk {
     VkBuffer staging = VK_NULL_HANDLE;
     Alloc staging_a;
     uint64_t staging_size = 0, staging_head = 0;   // a ring: head counts up, offset = head % size
+    uint64_t staging_base = 0, staging_limit = 0;   // current lap and proven free contiguous end (absolute)
     uint64_t batch_start = 0;                      // the head when the batch being encoded began (or last flushed)
     VkCommandBuffer cur_cb = VK_NULL_HANDLE;       // the batch being encoded (cmds[cur_cmd].cb)
     int cur_in_pass = 0;                           // inside dynamic rendering: no mid-batch flush possible
@@ -536,7 +537,11 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence);   // fence UINT64
 const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size);   // metadata lookup only (never allocates VkBuffer)
 const PoolBuf *vk_mem_buf(Vk *v, uint64_t addr, uint64_t size);    // buffer lookup (materializes VkBuffer on first use)
 // staging bytes for this batch, n bytes aligned 16: the mapped pointer and the offset in v->staging
-uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off);
+inline VkResult vk_timeline_poll(VkDevice dev, VkSemaphore sem, uint64_t *value) {
+    submit_count(SM_POLLS);
+    return vkGetSemaphoreCounterValue(dev, sem, value);
+}
+uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller);
 // Submit what the current command buffer has recorded so far (outside a pass), wait for idle, and restart the same
 // command buffer (callers may hold it): the staging ring's way out when this batch alone fills it
 int vk_mem_flush_midbatch(Vk *v);

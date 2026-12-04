@@ -30,6 +30,11 @@ struct Programs {
     uint64_t ready = 0, failed = 0;
 };
 
+static void program_lock(Programs *ps) {
+    submit_count(SM_PROGRAM_LOCKS);
+    plat_mutex_lock(&ps->m);
+}
+
 static void logf(Programs *ps, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void logf(Programs *ps, const char *fmt, ...) {
     char b[512];
@@ -230,7 +235,7 @@ static void finish_one(Programs *ps, Program *p) {
 static void worker(void *arg) {
     Programs *ps = (Programs *)arg;
     for (;;) {
-        plat_mutex_lock(&ps->m);
+        program_lock(ps);
         while (!ps->quit && ps->qhead == ps->queue.size()) plat_cond_wait(&ps->cv, &ps->m);
         if (ps->quit) {
             plat_mutex_unlock(&ps->m);
@@ -240,7 +245,7 @@ static void worker(void *arg) {
         plat_mutex_unlock(&ps->m);
         if (p && __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROG_PENDING) {
             // claimed by the worker: a sync waiter takes the lock to build it, so build under it
-            plat_mutex_lock(&ps->m);
+            program_lock(ps);
             int mine = p->state == PROG_PENDING;
             if (mine) p->state = -1;   // building
             plat_mutex_unlock(&ps->m);
@@ -261,7 +266,7 @@ Programs *programs_new(const ProgramsConfig &cfg) {
 }
 
 void programs_free(Programs *ps) {
-    plat_mutex_lock(&ps->m);
+    program_lock(ps);
     ps->quit = 1;
     plat_cond_broadcast(&ps->cv);
     plat_mutex_unlock(&ps->m);
@@ -337,7 +342,7 @@ uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_
     fnv32(h, ids, ext ? sizeof ids : 6 * 16 + 4, 0x50524f4743474b31ull);   // "PROGCGK1"
     memcpy(p->hash, h, 16);
     const std::string hk((const char *)p->hash, 16);
-    plat_mutex_lock(&ps->m);
+    program_lock(ps);
     auto same = ps->by_hash.find(hk);
     if (same != ps->by_hash.end()) {   // (the same stages again: one program, translated once)
         uint32_t id = same->second;
@@ -365,7 +370,7 @@ const ProgramSummary *const *programs_summaries(Programs *ps, size_t *n) {
 }
 
 Program *programs_get(Programs *ps, uint32_t id) {
-    plat_mutex_lock(&ps->m);
+    program_lock(ps);
     Program *p = id < ps->list.size() ? ps->list[id] : nullptr;
     plat_mutex_unlock(&ps->m);
     return p;
@@ -379,7 +384,7 @@ int programs_ready(Programs *ps, uint32_t id, int sync) {
     if (st == PROG_FAILED || !sync) return 0;
     // wait for the worker if it is building this one, else build it here
     for (;;) {
-        plat_mutex_lock(&ps->m);
+        program_lock(ps);
         st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
         int mine = st == PROG_PENDING;
         if (mine) __atomic_store_n(&p->state, -1, __ATOMIC_RELAXED);
@@ -396,7 +401,7 @@ int programs_ready(Programs *ps, uint32_t id, int sync) {
 void programs_depth_mode(Programs *ps, int zero) { __atomic_store_n(&ps->depth_zero, zero, __ATOMIC_RELAXED); }
 
 uint32_t programs_find(Programs *ps, const uint8_t hash[16]) {
-    plat_mutex_lock(&ps->m);
+    program_lock(ps);
     auto it = ps->by_hash.find(std::string((const char *)hash, 16));
     uint32_t id = it == ps->by_hash.end() ? 0 : it->second;
     plat_mutex_unlock(&ps->m);

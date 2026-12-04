@@ -289,6 +289,41 @@ struct Program;
 struct Manifest;
 struct DrawKey;
 struct PipeStats;
+// Submit-thread diagnostics. Nested phases (a wait inside an upload, for example) are exclusive.
+enum SubmitMetric {
+    SM_PASS, SM_WATCH, SM_UPLOAD, SM_PREPARE, SM_ENCODE, SM_SUBMIT,
+    SM_STAGE_INLINE, SM_STAGE_EMU, SM_STAGE_UPDATE, SM_STAGE_REALIGN, SM_STAGE_ASTC, SM_STAGE_TEXTURE,
+    SM_STAGE_MIRROR, SM_STAGE_READBACK, SM_STAGE_FAST, SM_POLLS, SM_UPLOAD_RUNS, SM_COPY_CALLS,
+    SM_COPY_REGIONS, SM_COPY_BYTES, SM_WATCH_CALLS, SM_WATCH_BYTES, SM_PROGRAM_LOCKS, SM_COUNT
+};
+struct SubmitSample {
+    uint64_t value[SM_COUNT] = {};
+    uint64_t since = 0;
+    SubmitMetric phase = SM_SUBMIT;
+    void enter(SubmitMetric next) {
+        uint64_t now = plat_now_ns();
+        value[phase] += now - since;
+        since = now;
+        phase = next;
+    }
+};
+extern const bool submit_profile_enabled;
+extern thread_local SubmitSample *submit_sample;
+inline void submit_count(SubmitMetric metric, uint64_t n = 1) {
+    if (submit_profile_enabled && submit_sample) submit_sample->value[metric] += n;
+}
+struct SubmitPhase {
+    SubmitSample *sample;
+    SubmitMetric previous;
+    explicit SubmitPhase(SubmitMetric phase) : sample(submit_profile_enabled ? submit_sample : nullptr) {
+        if (sample) {
+            previous = sample->phase;
+            sample->enter(phase);
+        }
+    }
+    ~SubmitPhase() { if (sample) sample->enter(previous); }
+};
+
 struct Batch {
     const Schedule *s;
     Bindless *bt;            // the back end takes its changed entries (dirty_tex, dirty_samp) into its pools

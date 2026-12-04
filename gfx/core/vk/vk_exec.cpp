@@ -632,7 +632,7 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
                 uint32_t size = k->size;
                 if (bank < 18 && r->constant_buffer_sizes[bank] && r->constant_buffer_sizes[bank] < size)
                     size = std::min(k->size, (r->constant_buffer_sizes[bank] + 15) & ~15u);
-                uint8_t *m = vk_staging(v, size + ua, &so);
+                uint8_t *m = vk_staging(v, size + ua, &so, SM_STAGE_INLINE);
                 if (m) {
                     uint64_t at = (so + ua - 1) / ua * ua;
                     memcpy(m + (at - so), k->data, size);
@@ -1008,7 +1008,7 @@ int issue(Enc &e, const CgRecHdr *h) {
 uint8_t *emu_alloc(Enc &e, uint64_t n, Enc::EmuBuf *out, int zero) {
     uint64_t align = e.v->props.limits.minStorageBufferOffsetAlignment, off;
     if (align < 16) align = 16;
-    uint8_t *m = vk_staging(e.v, n + align, &off);
+    uint8_t *m = vk_staging(e.v, n + align, &off, SM_STAGE_EMU);
     if (!m) return nullptr;
     uint64_t a = (off + align - 1) / align * align;
     m += a - off;
@@ -2066,7 +2066,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
         const CgRecUpdate *u = (const CgRecUpdate *)a;
         const PoolBuf *dp = u->size ? vk_mem_buf(v, u->dst, u->size) : nullptr;
         VkDeviceSize so;
-        uint8_t *s = dp ? vk_staging(v, u->size, &so) : nullptr;
+        uint8_t *s = dp ? vk_staging(v, u->size, &so, SM_STAGE_UPDATE) : nullptr;
         if (!s) {
             dropped(v, u->dst, u->size, dp ? "no staging bytes" : "no buffer for its pool");
             break;
@@ -2136,7 +2136,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
             uint64_t bytes = c->img_stride > 0 && depth > 1 ? (uint64_t)c->img_stride * (depth - 1) + rb * slice_rows
                                                             : rb * slice_rows * depth;
             VkDeviceSize so;
-            if (!bytes || !vk_staging(v, bytes, &so)) {
+            if (!bytes || !vk_staging(v, bytes, &so, SM_STAGE_REALIGN)) {
                 e.unsupported++;
                 break;
             }
@@ -2335,7 +2335,7 @@ void vk_execute(Vk *v, Batch &b) {
     e.xs = xs;
     if (!xs->retired.empty()) {   // outgrown scratch images whose batches are done
         uint64_t done = 0;
-        vkGetSemaphoreCounterValue(v->dev, v->timeline, &done);
+        vk_timeline_poll(v->dev, v->timeline, &done);
         for (size_t i = 0; i < xs->retired.size();)
             if (xs->retired[i].fence <= done) {
                 vkDestroyImage(v->dev, xs->retired[i].img, nullptr), vk_free(v, &xs->retired[i].a);
@@ -2360,7 +2360,11 @@ void vk_execute(Vk *v, Batch &b) {
         dummy = vk_img_get(v, &d, 0);
     }
     e.dummy = dummy, e.dummy_sampler = vk_sampler(v, &dummy_s);
-    vk_mem_upload(v, e.cb);
+    {
+        SubmitPhase upload(SM_UPLOAD);
+        vk_mem_upload(v, e.cb);
+    }
+    if (submit_profile_enabled && submit_sample) submit_sample->enter(SM_PREPARE);
     vk_barrier_all(e.cb);
     if (v->img_budget && (v->img_bytes > v->img_budget ||
                           (v->mem_allocated > v->img_budget * 3 && v->img_bytes > v->img_budget / 2))) {
@@ -2384,6 +2388,7 @@ void vk_execute(Vk *v, Batch &b) {
         if (v->stats_pool) vkCmdResetQueryPool(e.cb, v->stats_pool, 0, 64);
     }
     prepare_images(e, *b.s);
+    if (submit_profile_enabled && submit_sample) submit_sample->enter(SM_ENCODE);
     {   // Log GPU memory watermarks in 512 MiB steps so growth and sub-allocator packing are visible
         static uint64_t mem_mark;
         if (v->mem_allocated >= mem_mark + (512ull << 20)) {
@@ -2542,6 +2547,7 @@ void vk_execute(Vk *v, Batch &b) {
     if (e.in_pass) vkCmdEndRendering(e.cb);
     if (e.cs_open) barrier(e), e.cs_open = 0;
     carried = e.s;
+    if (submit_profile_enabled && submit_sample) submit_sample->enter(SM_SUBMIT);
     {   // dispatches skipped and storage buffers whose address was not known: a line for the first batches with any
         static int told;
         if ((e.dispatches_skipped || e.storage_unresolved) && told++ < 8)
@@ -2570,7 +2576,7 @@ void vk_execute(Vk *v, Batch &b) {
         vk_log(v, "core: vkQueueSubmit2 failed (%d): batch %llu dropped", (int)r, (unsigned long long)b.fence);
         if (v->submitted) vk_wait(v, v->submitted);
         uint64_t now = 0;
-        vkGetSemaphoreCounterValue(v->dev, v->timeline, &now);
+        vk_timeline_poll(v->dev, v->timeline, &now);
         if (now < b.fence) {
             VkSemaphoreSignalInfo sgi = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, v->timeline, b.fence};
             vkSignalSemaphore(v->dev, &sgi);

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <algorithm>
 #include <string>
 #include <unordered_map>
 
@@ -16,7 +17,19 @@
 
 using namespace cg;
 
+const bool cg::submit_profile_enabled = [] {
+    const char *s = getenv("CG_CORE_SUBMIT_PROFILE");
+    return s && !strcmp(s, "1");
+}();
+thread_local SubmitSample *cg::submit_sample = nullptr;
+struct SubmitWindow {
+    static constexpr int N = 120;
+    SubmitSample frames[N];
+    int count = 0;
+};
+
 struct CgCore {
+    std::unique_ptr<SubmitWindow> submit_window;
     CgCoreConfig cfg;
     CgCoreHost host;
     Bindless bt;
@@ -302,6 +315,7 @@ CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const ch
     static const char *none = "";
     if (why) *why = none;
     CgCore *c = new CgCore;
+    if (submit_profile_enabled) c->submit_window.reset(new SubmitWindow);
     c->cfg = *cfg;
     if (host) c->host = *host;
     else memset(&c->host, 0, sizeof c->host);
@@ -526,6 +540,10 @@ void cg_core_depth_mode(CgCore *c, int near_is_zero) { programs_depth_mode(c->pr
 void cg_core_program_release(CgCore *c, uint32_t program) { programs_release(c->progs, program); }
 
 uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *bytes_in, int n) {
+    if (c->submit_window) {
+        submit_sample = &c->submit_window->frames[c->submit_window->count];
+        submit_sample->since = plat_now_ns();
+    }
     const void *const *recs = recs_in;
     const size_t *bytes = bytes_in;
     if (!c->virt.pools.empty()) {   // the addresses in virtual pools resolved (copies of the recordings that have any)
@@ -548,7 +566,10 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *byt
     } else if (!c->be && !c->cfg.no_version) {   // no device: the schedule is still formed with versions
         env.scratch_lo = SCRATCH_BASE, env.scratch_hi = SCRATCH_BASE + SCRATCH_SLOT_BYTES;
     }
-    build_passes(env, &c->bstate, recs, bytes, n, &c->sched);
+    {
+        SubmitPhase phase(SM_PASS);
+        build_passes(env, &c->bstate, recs, bytes, n, &c->sched);
+    }
     const Schedule &s = c->sched;
     CgCoreFrameStats &f = c->frame;
     f.submits++;
@@ -587,6 +608,10 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *byt
     } else {
         c->fence_cpu = v;
     }
+    if (c->submit_window) {
+        submit_sample->enter(SM_SUBMIT);
+        submit_sample = nullptr;
+    }
     return v;
 }
 
@@ -609,6 +634,30 @@ static void add_stats(CgCoreFrameStats *t, const CgCoreFrameStats &f) {
     for (size_t i = 0; i < sizeof f / 8; i++) a[i] += b[i];
 }
 
+static void submit_profile_frame(CgCore *c) {
+    SubmitWindow &w = *c->submit_window;
+    if (++w.count != SubmitWindow::N) return;
+    static const char *const names[] = {
+        "pass_ms", "write_watch_ms", "upload_ms", "prepare_ms", "encode_ms", "submit_wait_other_ms",
+        "stage_inline", "stage_emu", "stage_update", "stage_realign", "stage_astc", "stage_texture",
+        "stage_mirror", "stage_readback", "stage_fast", "timeline_polls", "mirror_runs", "mirror_copy_calls",
+        "mirror_regions", "mirror_bytes", "watch_calls", "watch_MiB", "program_locks"
+    };
+    static_assert(sizeof names / sizeof *names == SM_COUNT);
+    for (int m = 0; m < SM_COUNT; m++) {
+        uint64_t samples[SubmitWindow::N], sum = 0;
+        for (int i = 0; i < w.count; i++) sum += (samples[i] = w.frames[i].value[m]);
+        std::sort(samples, samples + w.count);
+        double unit = m <= SM_SUBMIT ? 1e6 : m == SM_WATCH_BYTES ? 1048576.0 : 1.0;
+        core_log(c, "core: submit profile frames %llu-%llu: %s mean %.3f median %.3f p95 %.3f max %.3f",
+                 (unsigned long long)(c->total.frames + 2 - w.count), (unsigned long long)(c->total.frames + 1),
+                 names[m], sum / unit / w.count, (samples[59] / unit + samples[60] / unit) / 2,
+                 samples[113] / unit, samples[119] / unit);
+    }
+    for (auto &frame : w.frames) frame = {};
+    w.count = 0;
+}
+
 void cg_core_present_acquire(CgCore *c) {
     if (c && c->be && c->be->present_acquire) c->be->present_acquire(c->be->self);
 }
@@ -624,6 +673,7 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
     }
     if (c->be && img) c->be->present(c->be->self, img, crop);
     CgCoreFrameStats &f = c->frame;
+    if (c->submit_window) submit_profile_frame(c);
     f.frames = 1;
     uint64_t now = plat_now_ns();
     if (c->present_ns) {

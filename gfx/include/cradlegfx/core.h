@@ -568,10 +568,14 @@ typedef struct CgCorePrebuildStats {
     uint64_t skipped;      // draw states of programs that did not build, or a device without pipelines (shader objects)
     uint64_t ns;           // time it took
     int done;
-    uint64_t translation_hits, translation_misses, translation_writes;
+    uint64_t translation_hits, translation_misses, translation_writes, translation_write_failures;
+    uint64_t translation_variants_failed;  // CPU-only draw variants the translator refused
 } CgCorePrebuildStats;
 int cg_core_prebuild(CgCore *c, const char *manifest_path, int wait, CgCorePrebuildStats *out);
 void cg_core_prebuild_stats(CgCore *c, CgCorePrebuildStats *out);
+// Save a Vulkan core's translation target for x_core_prebuild translate. Returns 0 on I/O error, without Vulkan,
+// or when custom IR hooks would make the profile non-reproducible.
+int cg_core_write_translation_profile(CgCore *c, const char *path);
 // The core's cache dir name of this device and driver (the pipeline cache's and the fault tables'), "" with no device
 const char *cg_core_device_id(CgCore *c);
 

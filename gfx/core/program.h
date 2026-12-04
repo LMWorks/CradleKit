@@ -59,6 +59,15 @@ struct Program {
     char standin_why[120] = "";
 };
 
+// The pipeline's fragment-stage specialization, also used by the CPU-only prebuild.
+struct FragmentVariant {
+    uint64_t key = 0;
+    uint8_t types[CG_MAX_COLOR]{};
+    uint8_t guard = 0;
+};
+FragmentVariant fragment_variant(const StageBin &stage, const uint32_t formats[CG_MAX_COLOR],
+                                 uint32_t blend_en, bool static_blend);
+
 // A pixel stage translated again for colour targets of other classes than float (color_types: CG_SHADER_TYPE_* per
 // target, as format_color_type gives them): the same translation with those outputs typed, so the same bindings as
 // src. NVN's pixel stages write register bits and the target's format says what they are, so the back end asks for one

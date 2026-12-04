@@ -173,6 +173,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->emulate_geometry = v->emulate_gs;
     b->standins = v->standins;
     b->fs_guard_by_blend = v->nan_guard_blend;
+    b->static_blend = !!(v->statics & PS_BLEND);
     b->prebuild_draw = v->pipe_mode ? vk_prebuild_draw : nullptr;
     b->pipe_stats = vk_pipe_stats, b->device_id = be_device_id, b->set_programs = be_set_programs;
     b->object_stats = v->pipe_mode ? nullptr : be_object_stats;

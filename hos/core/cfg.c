@@ -63,6 +63,8 @@ static const CfgMeta metas[] = {
                                                       // sensitivity and the window captures the cursor; 0 off
     {"TRACE", "", NULL, RESTART},                     // svc,host,ipc,fs,gfx,perf,sched,audio,present,codec,all
     // nvn/
+    {"CORE_TRANSLATION_CACHE", "1", "0|1", RESTART},   // persistent SPIR-V and reflection
+    {"CORE_TRANSLATION_PROFILE", "", NULL, RESTART},  // export the Vulkan target when set to a path
     {"CORE_PREBUILD", "1", "0|1|opening", RESTART},   // background manifest replay
     {"CORE_PREBUILD_UNTIL_S", "", NULL, RESTART},   // exclusive cutoff for opening prebuild
     {"CORE_SPAN_GAP_MB", "0", NULL, RESTART},        // max gap in MiB for OS write-watch spans

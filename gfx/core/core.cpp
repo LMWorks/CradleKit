@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <set>
 #include <string>
 #include <unordered_map>
 
@@ -16,6 +17,8 @@
 #include "platform.h"
 #include "program.h"
 #include "shader/cg_shader_cache.h"
+#include "shader/cg_shader_disk.h"
+#include "translation_profile.h"
 
 using namespace cg;
 
@@ -53,6 +56,8 @@ struct CgCore {
     Manifest *manifest = nullptr;
     std::string cache_dir;
     std::unique_ptr<cg_shader::TranslationCache> translation_cache;
+    uint32_t translation_policy = 0;
+    bool translate_only = false;
     // the prebuild (cg_core_prebuild): its thread when it runs in the background, its counts
     PlatThread *prebuild_thread = nullptr;
     std::string prebuild_path;
@@ -121,7 +126,7 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
     std::string id = c->be && c->be->device_id ? c->be->device_id(c->be->self) : "none";
     std::string marker, faults;
     std::unordered_map<std::string, int> faulted;
-    if (!c->cache_dir.empty()) {
+    if (c->be && !c->cache_dir.empty()) {
         marker = c->cache_dir + "/prebuild-building-" + id + ".txt", faults = c->cache_dir + "/prebuild-faults-" + id + ".txt";
         uint64_t n = 0;
         if (uint8_t *t = plat_file_read(marker.c_str(), &n)) {   // a program build the last run did not come back from
@@ -180,6 +185,7 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
         if (ok) ids[h] = pid;
     };
     size_t draws_ready = 0;
+    std::set<std::pair<uint32_t, uint64_t>> translated_draws;
     auto build_draw = [&](const ManifestDraw &d) {
         auto it = ids.find(hex16(d.program));
         if (it == ids.end()) {
@@ -188,6 +194,22 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
         }
         Program *p = programs_get(c->progs, it->second);
         manifest_import_draw(c->manifest, p->hash, d.k, d.first_ms);   // (this cache dir's manifest holds what it was built from)
+        if (c->translate_only && (c->translation_policy & TRANSLATE_PIPELINES)) {
+            const StageBin &fs = p->st[CG_STAGE_FS];
+            if (fs.refl) {
+                const auto variant = fragment_variant(fs, d.k.d.color_fmt, d.k.d.blend_en,
+                                                      c->translation_policy & TRANSLATE_STATIC_BLEND);
+                if (variant.key && translated_draws.emplace(p->id, variant.key).second) {
+                    char why[160] = "";
+                    auto *result = stage_typed(fs, variant.types, variant.guard, why, sizeof why);
+                    if (!result) {
+                        core_log(c, "core: %s", why);
+                        prebuild_add(c, &CgCorePrebuildStats::translation_variants_failed);
+                    }
+                    cg_shader_free(result);
+                }
+            }
+        }
         if (!c->be || !c->be->prebuild_draw) {
             prebuild_add(c, &CgCorePrebuildStats::skipped);
             return;
@@ -215,6 +237,7 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
         st.translation_hits = cache.hits - cache0.hits;
         st.translation_misses = cache.misses - cache0.misses;
         st.translation_writes = cache.writes - cache0.writes;
+        st.translation_write_failures = cache.write_failures - cache0.write_failures;
     }
     st.ns = plat_now_ns() - t0, st.done = 1;
     CgCorePrebuildStats out = st;
@@ -222,7 +245,7 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
     core_log(c, "core: prebuild of %s: %llu programs (%llu built, %llu failed, %llu in the fault table, %llu without their "
              "stages; shader objects: %llu stages from the kept binaries, %llu compiled), %llu draw states (%llu ready, %llu skipped): "
              "%llu pipelines built (%llu from the driver's cache, %llu compiled; %llu failed, %llu in the fault table), %llu "
-             "stand-ins built (%llu failed), translation cache %llu hits, %llu misses, %llu writes, %.3f s",
+             "stand-ins built (%llu failed), translation cache %llu hits, %llu misses, %llu writes (%llu failed), %.3f s",
              path, (unsigned long long)out.programs, (unsigned long long)out.programs_built,
              (unsigned long long)out.programs_failed, (unsigned long long)out.programs_faulted,
              (unsigned long long)out.programs_missing, (unsigned long long)out.objects_cached,
@@ -232,7 +255,8 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
              (unsigned long long)out.pipelines_compiled, (unsigned long long)out.pipelines_failed,
              (unsigned long long)out.pipelines_faulted, (unsigned long long)out.standins_built,
              (unsigned long long)out.standins_failed, (unsigned long long)out.translation_hits,
-             (unsigned long long)out.translation_misses, (unsigned long long)out.translation_writes, out.ns / 1e9);
+             (unsigned long long)out.translation_misses, (unsigned long long)out.translation_writes,
+             (unsigned long long)out.translation_write_failures, out.ns / 1e9);
     return 1;
 }
 
@@ -330,7 +354,8 @@ static const char *mem_name(CgCore *c) {
                                    : "mirror (device-local, written pages through a staging ring)";
 }
 
-CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why) {
+static CgCore *core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const TranslationProfile *profile,
+                           const char **why) {
     static const char *none = "";
     if (why) *why = none;
     if (cfg->prebuild == CG_PREBUILD_OPENING && !cfg->prebuild_until_ms) {
@@ -340,6 +365,8 @@ CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const ch
     CgCore *c = new CgCore;
     if (submit_profile_enabled) c->submit_window.reset(new SubmitWindow);
     c->cfg = *cfg;
+    c->translate_only = profile != nullptr;
+    if (profile) c->translation_policy = profile->policy;
     if (host) c->host = *host;
     else memset(&c->host, 0, sizeof c->host);
     memset(&c->frame, 0, sizeof c->frame), memset(&c->last, 0, sizeof c->last), memset(&c->total, 0, sizeof c->total);
@@ -356,6 +383,11 @@ CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const ch
         }
         snprintf(c->name, sizeof c->name, "%s", c->be->device_name(c->be->self));
         bf = c->be->program_build, rf = c->be->program_release, bs = c->be->self;
+        if (c->be->emulate_geometry) c->translation_policy |= TRANSLATE_EMULATE_GEOMETRY;
+        if (c->be->standins) c->translation_policy |= TRANSLATE_STANDINS;
+        if (c->be->fs_guard_by_blend) c->translation_policy |= TRANSLATE_MASK_NAN_GUARD;
+        if (c->be->prebuild_draw) c->translation_policy |= TRANSLATE_PIPELINES;
+        if (c->be->static_blend) c->translation_policy |= TRANSLATE_STATIC_BLEND;
     }
     if (c->be && !cfg->no_version && !cfg->no_hoist) {
         c->be->pool_add(c->be->self, SCRATCH_BASE, SCRATCH_SLOT_BYTES * SCRATCH_SLOTS, 0, nullptr);
@@ -367,8 +399,10 @@ CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const ch
     if (!cfg->no_translation_cache && !c->cache_dir.empty())
         c->translation_cache = std::make_unique<cg_shader::TranslationCache>(c->cache_dir);
     if (!cfg->no_manifest) c->manifest = manifest_open(c->cfg.cache_dir, manifest_log);
-    ProgramsConfig pc = {cfg->depth_mode_zero, cfg->sync_pipelines, c->be ? c->be->emulate_geometry : 0,
-                         c->be ? c->be->standins : 0, c->be ? c->be->fs_guard_by_blend : 0, bf, rf, bs, prog_log,
+    ProgramsConfig pc = {cfg->depth_mode_zero, cfg->sync_pipelines,
+                         !!(c->translation_policy & TRANSLATE_EMULATE_GEOMETRY),
+                         !!(c->translation_policy & TRANSLATE_STANDINS),
+                         !!(c->translation_policy & TRANSLATE_MASK_NAN_GUARD), bf, rf, bs, prog_log,
                          c->translation_cache.get(), c->manifest};
     c->progs = programs_new(pc);
     if (c->be && c->be->set_programs) c->be->set_programs(c->be->self, c->progs);
@@ -384,6 +418,19 @@ CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const ch
     if (cfg->prebuild != CG_PREBUILD_OFF && !c->cache_dir.empty())
         start_prebuild(c, (c->cache_dir + "/manifest.txt").c_str(), 0, nullptr, cfg->prebuild == CG_PREBUILD_OPENING);
     return c;
+}
+
+CgCore *cg_core_create(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why) {
+    return core_create(cfg, host, nullptr, why);
+}
+
+int cg_core_write_translation_profile(CgCore *c, const char *path) {
+    if (!c || !path || !c->be || cg_shader::shader_has_hooks()) return 0;
+    TranslationProfile profile;
+    profile.policy = c->translation_policy;
+    cg_shader::shader_target(profile.host, profile.switches);
+    cg_shader_stamp(profile.stamp);
+    return translation_profile_write(path, profile);
 }
 
 void cg_core_destroy(CgCore *c) {
@@ -831,3 +878,18 @@ void cg_core_queue_unlock(CgCore *c) {
 }
 
 }   // extern "C"
+
+CgCore *cg::core_create_profiled(const CgCoreConfig *cfg, const CgCoreHost *host, const TranslationProfile &profile,
+                                 const char **why) {
+    if (cfg->device != CG_DEVICE_NONE || !cg_shader_set_host(&profile.host)) {
+        if (why) *why = "a translation target needs a fresh process and no graphics device";
+        return nullptr;
+    }
+    uint8_t stamp[CG_SHADER_KEY_SIZE];
+    cg_shader_stamp(stamp);
+    if (memcmp(stamp, profile.stamp, sizeof stamp)) {
+        if (why) *why = "translation profile stamp differs from this translator or its switches";
+        return nullptr;
+    }
+    return core_create(cfg, host, &profile, why);
+}

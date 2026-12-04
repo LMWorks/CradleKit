@@ -102,6 +102,20 @@ static int translate(cg_shader::TranslationCache *cache, StageBin &b, const Stag
     return 1;
 }
 
+FragmentVariant fragment_variant(const StageBin &stage, const uint32_t formats[CG_MAX_COLOR],
+                                 uint32_t blend_en, bool static_blend) {
+    static_assert(CG_MAX_COLOR == 8);
+    FragmentVariant v;
+    for (int i = 0; i < CG_MAX_COLOR; i++) {
+        v.types[i] = (uint8_t)format_color_type(formats[i]);
+        v.key |= uint64_t(v.types[i]) << (8 * i);
+        if (stage.info.nan_guard_masked && formats[i] && !v.types[i] && (!static_blend || (blend_en >> i & 1)))
+            v.guard |= 1u << i;
+    }
+    v.key |= uint64_t(v.guard) << 56 | uint64_t(v.guard != 0) << 55;
+    return v;
+}
+
 CgShaderResult *stage_typed(const StageBin &src, const uint8_t color_types[8], uint8_t guard_targets, char *why,
                             size_t why_size) {
     CgShaderStageInfo info = src.info;

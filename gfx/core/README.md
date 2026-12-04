@@ -480,6 +480,54 @@ what a prebuild can hand over. A program whose build took a process down is neve
   stand-in on KosmicKrisp), prebuilds again from that dir (nothing compiled, the cache file the same size; with shader
   objects on lavapipe: every stage from the kept binaries) and draws from it the same picture.
 
+### Cross-host translation banks
+
+The manifest and guest stage files can come from any host. The translations still depend on the target's GPU
+features, driver workarounds and program configuration. Export the target and give the profile to a build of the
+same CradleKit translator on any supported host:
+
+```text
+x_core_prebuild export-host target.cgprofile --icd <target-driver.json>
+x_core_prebuild translate <recording>/manifest.txt <bank-dir> --host target.cgprofile
+```
+
+Use `--pipelines` or `--no-standins` at export when the target uses those settings. To capture the game's effective
+configuration directly, set HOS `CORE_TRANSLATION_PROFILE=<file>`. Export needs a Vulkan device or a host-model
+driver. Translation does not load Vulkan. The profile records the target's capabilities, relevant program choices
+and translation switches. The tool applies the recorded switches in its own process and checks the resulting stamp
+before translating. It prepares base stages, geometry and vertex-pulling variants selected by the target, and
+fragment output variants it can derive from recorded pipeline draw states. Variants that depend on live bound
+resources can still translate on demand.
+
+Copy `<bank-dir>/translations-v1/` into the game's cache directory on the target. A single directory can contain
+entries for several profiles. The running core looks up only entries that match its current translation inputs.
+Copy the manifest and its `stages/` as well if the target needs a manifest for startup prebuild. Besides the HOS
+switch, `x_core_prebuild build --no-translation-cache` runs the same build with the translation cache disabled.
+
+### Preparing the PS5 driver cache on macOS
+
+Use a macOS host-model build of the target RADV revision with the same effective GPU capabilities, driver preset,
+build ID and cache format as the console build. A normal desktop RADV build is a different target. Use the same
+shader-object or pipeline path as the title. For example, for a title using pipelines:
+
+```text
+x_core_prebuild export-host ps5.cgprofile --driver <host-model-radv.dylib> --ps5 --pipelines
+x_core_prebuild translate <recording>/manifest.txt <ps5-cache> --host ps5.cgprofile
+x_core_prebuild build <recording>/manifest.txt <ps5-cache> --driver <host-model-radv.dylib> --ps5 --pipelines
+```
+
+The CPU translation step can run on another host. Copy its translation directory back before the Mac driver build.
+Copy the resulting cache to the title's configured locations, including `mesa-cache/` for
+`MESA_SHADER_CACHE_DIR`, the core's pipeline-cache file or matching shader-object binary directory, and the
+translation directory. Driver binaries are specific to the matching driver and device identity. The workflow
+above prepares files on the Mac and needs no console run.
+
+After building the graphics tests, run the tool's cross-profile test with a local Vulkan ICD:
+
+```text
+python3 gfx/tests/test_core_prebuild.py build/darwin/gfx/tests/x_core_prebuild <vulkan-icd.json>
+```
+
 Measured 2026-11-30 on the M4:
 
 - Raging Loop (KosmicKrisp): the manifest of a cold run holds 13 programs and 7 draw states (2 KB, 10 stage binaries).

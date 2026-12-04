@@ -385,6 +385,7 @@ struct Backend {
     int (*cpu_visible)(void *self, uint64_t addr, uint64_t size);   // [addr, addr + size) is guest memory the CPU sees
     int emulate_geometry;   // geometry stages through the emulation (programs_new): the device has none, or asked for
     int standins;           // stand-in pipelines: programs also translate the vertex stage's pulling form
+    int static_blend;      // pipeline variants key on the draw's blend enables
     int fs_guard_by_blend;  // pixel stages' NaN guard only on the targets a pipeline blends (ProgramsConfig)
     // The prebuild (core.cpp): the pipelines (and stand-ins) a draw of program p with state k asks for, built (sync)
     // or queued; counted into the stats. NULL: a back end without pipelines

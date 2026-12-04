@@ -149,7 +149,7 @@ static CgCore *core_get(void) {
             } else rt_log("gfx: opening prebuild disabled: set CORE_PREBUILD_UNTIL_S to a positive number of seconds");
         }
         cc.no_object_cache = setting_off("CORE_OBJECT_CACHE");
-        cc.no_translation_cache = setting_off("CORE_TRANSLATION_CACHE");
+        cc.no_translation_cache = !cfg_bool("CORE_TRANSLATION_CACHE");
         const char *mem = cfg_get("CORE_MEM");
         cc.mem_mode = mem && !strcmp(mem, "mirror") ? CG_MEM_MIRROR : mem && !strcmp(mem, "import") ? CG_MEM_IMPORT : CG_MEM_AUTO;
         cc.mem_no_placed = setting_off("CORE_MEM_PLACED");
@@ -176,6 +176,10 @@ static CgCore *core_get(void) {
         const char *why = "";
         CgCore *made = cg_core_create(&cc, &h, &why);
         if (!made) rt_fatal("gfx: the graphics core could not start: %s", why);
+        const char *profile = cfg_value("CORE_TRANSLATION_PROFILE");
+        if (*profile)
+            rt_log("gfx: translation profile %s: %s", profile,
+                   cg_core_write_translation_profile(made, profile) ? "written" : "cannot write");
         __atomic_store_n(&core, made, __ATOMIC_RELEASE);
         mem_map_hook(core_mem_changing);
         if (cg_core_upscaler(made)) {   // the core's DLSS stands in for NVN 2's DLSS (gfx_upscale.h)

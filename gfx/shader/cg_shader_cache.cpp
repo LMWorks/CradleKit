@@ -185,8 +185,9 @@ CgShaderStatus TranslationCache::translate(const CgShaderCode *code, const CgSha
     if (status == CG_SHADER_OK && !path.empty()) {
         try {
             if (save(path, key, **out)) writes.fetch_add(1, std::memory_order_relaxed);
+            else write_failures.fetch_add(1, std::memory_order_relaxed);
         } catch (const std::bad_alloc &) {
-            // The successful translation is still usable.
+            write_failures.fetch_add(1, std::memory_order_relaxed);
         }
     }
     return status;

@@ -427,17 +427,8 @@ VkShaderModule vk_fs_typed(Vk *v, Program *p, VkProg *set, const uint32_t color_
     const StageBin *fs = set->bin[CG_STAGE_FS];
     VkShaderModule base = set->mod[CG_STAGE_FS];
     if (!base || !fs || !fs->refl) return base;
-    uint8_t types[8] = {};
-    uint64_t key = 0;
-    uint32_t guard = 0;   // (the NaN guard's targets: float ones the pipeline blends; all float ones when blending
-                          // is dynamic and the pipeline does not know)
-    for (int i = 0; i < 8 && i < CG_MAX_COLOR; i++) {
-        types[i] = (uint8_t)format_color_type(color_fmt[i]);
-        key |= (uint64_t)types[i] << (8 * i);
-        if (color_fmt[i] && !types[i] && (!(v->statics & PS_BLEND) || (blend_en >> i & 1))) guard |= 1u << i;
-    }
-    if (!fs->info.nan_guard_masked) guard = 0;   // (the base translation guards as the host says)
-    key |= (uint64_t)guard << 56 | (uint64_t)(guard != 0) << 55;   // (types use bits 0-1 of each byte)
+    const auto variant = fragment_variant(*fs, color_fmt, blend_en, !!(v->statics & PS_BLEND));
+    const uint64_t key = variant.key;
     if (!key) return base;   // (every target float, none to guard: the translation as it is)
     plat_mutex_lock(&v->typed_lock);
     for (auto &t : set->fs_typed)
@@ -449,7 +440,7 @@ VkShaderModule vk_fs_typed(Vk *v, Program *p, VkProg *set, const uint32_t color_
     // (made under the lock: a few per game, and two builds asking for the same one wait for it)
     VkShaderModule mod = VK_NULL_HANDLE;
     char why[200] = "";
-    CgShaderResult *res = stage_typed(*fs, types, (uint8_t)guard, why, sizeof why);
+    CgShaderResult *res = stage_typed(*fs, variant.types, variant.guard, why, sizeof why);
     if (res) {
         size_t words = 0;
         const uint32_t *spirv = cg_shader_spirv(res, &words);

@@ -8,6 +8,8 @@
 //
 //   x_core_prebuild build <manifest> <out-dir> [--icd <json> | --driver <library>] [--ps5] [--pipelines]
 //                         [--no-standins] [--once]
+//   x_core_prebuild export-host <profile> [--icd <json> | --driver <library>] [--ps5] [--pipelines] [--no-standins]
+//   x_core_prebuild translate <manifest> <out-dir> --host <profile>
 //   x_core_prebuild merge <out-dir> <manifest>...     the union of several runs' manifests (their stages copied along)
 //   x_core_prebuild list <manifest>                   what a manifest holds
 //
@@ -31,6 +33,8 @@ extern char **environ;
 #include <vector>
 
 #include "core/manifest.h"
+#include "core/translation_profile.h"
+#include "shader/cg_shader_disk.h"
 #include "cradlegfx/core.h"
 #include "cradlegfx/driver.h"
 #include "cradleio/cio_window.h"
@@ -65,7 +69,10 @@ void log_line(void *, const char *line) {
 int usage() {
     fprintf(stderr,
             "usage: x_core_prebuild build <manifest> <out-dir> [--icd <json> | --driver <library>] [--ps5] [--pipelines]\n"
-            "                             [--no-standins] [--once] [-v]\n"
+            "                             [--no-standins] [--no-translation-cache] [--once] [-v]\n"
+            "       x_core_prebuild export-host <profile> [--icd <json> | --driver <library>] [--ps5] [--pipelines]\n"
+            "                                   [--no-standins] [-v]\n"
+            "       x_core_prebuild translate <manifest> <out-dir> --host <profile>\n"
             "       x_core_prebuild merge <out-dir> <manifest>...\n"
             "       x_core_prebuild list <manifest>\n");
     return 2;
@@ -73,9 +80,9 @@ int usage() {
 
 int setenv_(const char *k, const char *v) {
 #ifdef _WIN32
-    return _putenv_s(k, v) == 0;
+    return _putenv_s(k, v ? v : "") == 0;
 #else
-    return setenv(k, v, 1) == 0;
+    return (v ? setenv(k, v, 1) : unsetenv(k)) == 0;
 #endif
 }
 
@@ -117,10 +124,12 @@ int merge(int argc, char **argv) {
 }
 
 // The prebuild itself, in this process
-int build_here(const std::string &manifest, const std::string &out, int pipelines, int no_standins) {
+int build_here(const std::string &manifest, const std::string &out, int pipelines, int no_standins,
+               bool no_translation_cache) {
     CgCoreConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.device = CG_DEVICE_VULKAN, cfg.cache_dir = out.c_str(), cfg.pipelines = pipelines, cfg.no_standins = no_standins;
+    cfg.no_translation_cache = no_translation_cache;
     cfg.prebuild = CG_PREBUILD_OFF;   // this tool explicitly builds the selected manifest below
     CgCoreHost host = {nullptr, nullptr, log_line};
     const char *why = "";
@@ -188,40 +197,135 @@ int build_children(int argc, char **argv) {
     return 2;
 }
 
+struct DriverOptions {
+    std::string icd, driver;
+    bool ps5 = false, pipelines = false, no_standins = false;
+};
+
+bool driver_option(DriverOptions &opts, const std::string &a, int &i, int argc, char **argv) {
+    if (a == "--icd" && i + 1 < argc) opts.icd = absolute(argv[++i]);
+    else if (a == "--driver" && i + 1 < argc) opts.driver = absolute(argv[++i]);
+    else if (a == "--ps5") opts.ps5 = true;
+    else if (a == "--pipelines") opts.pipelines = true;
+    else if (a == "--no-standins") opts.no_standins = true;
+    else if (a == "-v") verbose = 1;
+    else return false;
+    return true;
+}
+
+bool configure_driver(DriverOptions &opts, const std::string &generated_icd, const char *preset_dir) {
+    if (!opts.driver.empty()) {
+        if (!opts.icd.empty()) return false;
+        opts.icd = generated_icd;
+        std::string path;
+        for (char c : opts.driver) {
+            if (c == '\\' || c == '"') path += '\\';
+            path += c;
+        }
+        const std::string json = "{\"file_format_version\": \"1.0.0\", \"ICD\": {\"library_path\": \"" + path +
+                                 "\", \"api_version\": \"1.3.0\"}}\n";
+        if (!plat_file_write(opts.icd.c_str(), json.data(), json.size())) return false;
+    }
+    if (!opts.icd.empty() && (!setenv_("VK_DRIVER_FILES", opts.icd.c_str()) ||
+                              !setenv_("VK_ICD_FILENAMES", opts.icd.c_str()))) return false;
+    if (opts.ps5) {
+        CgApplyReport rep;
+        cg_preset_apply(cg_preset_ps5(), nullptr, preset_dir, &rep);
+        return setenv_("MESA_DISK_CACHE_DATABASE", "1");
+    }
+    return true;
+}
+
 int build(int argc, char **argv) {
     if (argc < 4) return usage();
-    std::string manifest = absolute(argv[2]), out = absolute(argv[3]), icd, driver;
-    int ps5 = 0, pipelines = 0, no_standins = 0, once = 0;
+    const std::string manifest = absolute(argv[2]), out = absolute(argv[3]);
+    DriverOptions opts;
+    bool once = false, no_translation_cache = false;
     for (int i = 4; i < argc; i++) {
-        std::string a = argv[i];
-        if (a == "--icd" && i + 1 < argc) icd = absolute(argv[++i]);
-        else if (a == "--driver" && i + 1 < argc) driver = absolute(argv[++i]);
-        else if (a == "--ps5") ps5 = 1;
-        else if (a == "--pipelines") pipelines = 1;
-        else if (a == "--no-standins") no_standins = 1;
-        else if (a == "--once") once = 1;
-        else if (a == "-v") verbose = 1;
-        else return usage();
+        const std::string a = argv[i];
+        if (a == "--once") once = true;
+        else if (a == "--no-translation-cache") no_translation_cache = true;
+        else if (!driver_option(opts, a, i, argc, argv)) return usage();
     }
     plat_file_mkdir_p(out.c_str());
-    if (!driver.empty()) {   // a driver library: an ICD manifest of its own for the loader
-        icd = out + "/icd.json";
-        std::string j = "{\"file_format_version\": \"1.0.0\", \"ICD\": {\"library_path\": \"" + driver +
-                        "\", \"api_version\": \"1.3.0\"}}\n";
-        if (!plat_file_write(icd.c_str(), j.data(), j.size())) {
-            fprintf(stderr, "x_core_prebuild: cannot write %s\n", icd.c_str());
-            return 2;
-        }
-    }
-    if (!icd.empty()) setenv_("VK_DRIVER_FILES", icd.c_str()), setenv_("VK_ICD_FILENAMES", icd.c_str());
-    if (ps5) {   // the console's driver switches (the environment wins), the cache in its database format
-        CgApplyReport rep;
-        cg_preset_apply(cg_preset_ps5(), nullptr, out.c_str(), &rep);
-        setenv_("MESA_DISK_CACHE_DATABASE", "1");
+    if (!configure_driver(opts, out + "/icd.json", out.c_str())) {
+        fprintf(stderr, "x_core_prebuild: cannot configure the driver\n");
+        return 2;
     }
     if (!getenv("MESA_SHADER_CACHE_DIR")) setenv_("MESA_SHADER_CACHE_DIR", (out + "/mesa-cache").c_str());
     if (!once) return build_children(argc, argv);
-    return build_here(manifest, out, pipelines, no_standins);
+    return build_here(manifest, out, opts.pipelines, opts.no_standins, no_translation_cache);
+}
+
+int export_host(int argc, char **argv) {
+    if (argc < 3) return usage();
+    const std::string path = absolute(argv[2]);
+    DriverOptions opts;
+    for (int i = 3; i < argc; ++i)
+        if (!driver_option(opts, argv[i], i, argc, argv)) return usage();
+    if (!configure_driver(opts, path + ".icd.json", nullptr)) {
+        fprintf(stderr, "x_core_prebuild: cannot configure the driver\n");
+        return 2;
+    }
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.prebuild = CG_PREBUILD_OFF;
+    cfg.pipelines = opts.pipelines;
+    cfg.no_standins = opts.no_standins;
+    CgCoreHost host = {nullptr, nullptr, log_line};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &host, &why);
+    if (!c) {
+        fprintf(stderr, "x_core_prebuild: cannot export the Vulkan target: %s\n", why);
+        return 2;
+    }
+    const bool written = cg_core_write_translation_profile(c, path.c_str()) != 0;
+    cg_core_destroy(c);
+    if (!written) {
+        fprintf(stderr, "x_core_prebuild: cannot write profile %s\n", path.c_str());
+        return 2;
+    }
+    printf("x_core_prebuild: exported %s\n", path.c_str());
+    return 0;
+}
+
+int translate(int argc, char **argv) {
+    if (argc != 6 || strcmp(argv[4], "--host")) return usage();
+    cg::TranslationProfile profile;
+    if (!cg::translation_profile_read(argv[5], profile)) {
+        fprintf(stderr, "x_core_prebuild: cannot read translation profile %s\n", argv[5]);
+        return 2;
+    }
+    for (size_t i = 0; i < profile.switches.size(); ++i) {
+        const auto &value = profile.switches[i];
+        if (!setenv_(cg_shader::translation_switches[i], value ? value->c_str() : nullptr)) {
+            fprintf(stderr, "x_core_prebuild: cannot apply a translation switch from the target profile\n");
+            return 2;
+        }
+    }
+    const std::string manifest = absolute(argv[2]), out = absolute(argv[3]);
+    plat_file_mkdir_p(out.c_str());
+    if (!plat_dir_exists(out.c_str())) {
+        fprintf(stderr, "x_core_prebuild: cannot create %s\n", out.c_str());
+        return 2;
+    }
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_NONE;
+    cfg.cache_dir = out.c_str();
+    cfg.prebuild = CG_PREBUILD_OFF;
+    CgCoreHost host = {nullptr, nullptr, log_line};
+    const char *why = "";
+    CgCore *c = cg::core_create_profiled(&cfg, &host, profile, &why);
+    if (!c) {
+        fprintf(stderr, "x_core_prebuild: %s\n", why);
+        return 2;
+    }
+    CgCorePrebuildStats stats{};
+    const bool built = cg_core_prebuild(c, manifest.c_str(), 1, &stats) != 0;
+    cg_core_destroy(c);
+    if (!built) return 2;
+    return stats.programs_failed || stats.programs_missing || stats.translation_variants_failed ||
+                   stats.translation_write_failures ? 1 : 0;
 }
 
 }   // namespace
@@ -230,6 +334,8 @@ int main(int argc, char **argv) {
     if (argc < 2) return usage();
     std::string cmd = argv[1];
     if (cmd == "build") return build(argc, argv);
+    if (cmd == "export-host") return export_host(argc, argv);
+    if (cmd == "translate") return translate(argc, argv);
     if (cmd == "merge") return merge(argc, argv);
     if (cmd == "list" && argc == 3) return list(argv[2]);
     return usage();

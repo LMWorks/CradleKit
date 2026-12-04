@@ -738,7 +738,11 @@ int cg_core_read_image(CgCore *c, const CgImage *img, const CgView *view, const 
     uint64_t bh_div = f.bh ? f.bh : 1;
     uint64_t h = (uint64_t)(r->h > 0 ? r->h : 1), bh = (h + bh_div - 1) / bh_div;
     int d = r->d > 0 ? r->d : 1;
-    for (int z = 0; z < d; z++) memset(dst + (uint64_t)z * img_bytes, 0, row_bytes * bh);
+    for (int z = 0; z < d; z++) {
+        uint8_t *slice = dst + (uint64_t)z * img_bytes;
+        memset(slice, 0, row_bytes * bh);
+        plat_mark_host_write(slice, row_bytes * bh);
+    }
     return 0;
 }
 

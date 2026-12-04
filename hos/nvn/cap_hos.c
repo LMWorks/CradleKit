@@ -153,7 +153,7 @@ static uint64_t m_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
     const Region *r = region_of(addr, &next);
     if (!r) return UINT64_MAX;
     if (!r->watched) return UINT64_MAX;   // the module window: not watched, hashed
-    uint64_t got = plat_mem_written(addr, n, pages, max, 1);
+    uint64_t got = mem_take_marks(addr, n, pages, max, 1);
     uint64_t *bits = dirty_bits[r - regions];
     if (got != UINT64_MAX && bits)
         for (uint64_t i = 0; i < got; i++) {

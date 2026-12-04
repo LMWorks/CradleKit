@@ -172,6 +172,7 @@ static void ov_decode(Cpu *c) {
     if (capacity > INT_MAX) { release(d); ret_x(c, CODEC_R_INVALID); return; }
     int got = opus_decode(d->dec, in + 8, (opus_int32)n, out, (int)capacity, 0);
     opus_uint32 final = 0;
+    if (got > 0) plat_mark_host_write(out, (uint64_t)got * d->channels * sizeof *out);
     if (got >= 0) opus_decoder_ctl(d->dec, OPUS_GET_FINAL_RANGE(&final));
     release(d);
     if (got < 0) {

@@ -67,6 +67,7 @@ static void renderer_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *r
         IpcBuffer out = pick(rq->b, rq->nb, rq->c, rq->nc, 0), perf = pick(rq->b, rq->nb, rq->c, rq->nc, 1);
         need(in.size && out.size, "RequestUpdate buffers");
         cio_audren_update(g->r, ipc_guest(out.addr, out.size), out.size, perf.size, ipc_guest(in.addr, in.size), in.size);
+        plat_mark_host_write((void *)(uintptr_t)out.addr, out.size);
         for (unsigned i = 0; i < rq->nc && rq->cmd == 10; i++)
             if (rq->c[i].size && (i >= rq->nb || !rq->b[i].size))
                 rs->xout[rs->nxout++] = (IpcBuffer){rq->c[i].addr, rq->c[i].size, i};
@@ -102,6 +103,7 @@ static void device_name_out(const IpcRequest *rq, IpcResponse *rs, int with_coun
         char *o = ipc_guest(b.addr, 0x100);
         memset(o, 0, 0x100);
         snprintf(o, 0x100, "%s", name);
+        plat_mark_host_write(o, 0x100);
         n = 1;
         if (rq->nc && (!rq->nb || !rq->b[0].size)) rs->xout[rs->nxout++] = (IpcBuffer){b.addr, 0x100, 0};
     }
@@ -353,6 +355,7 @@ static void audout_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
             char *o = ipc_guest(b.addr, 0x100);
             memset(o, 0, 0x100);
             strcpy(o, "DeviceOut");
+            plat_mark_host_write(o, sizeof "DeviceOut");
             n = 1;
             if (rq->cmd == 2) rs->xout[rs->nxout++] = (IpcBuffer){b.addr, 0x100, 0};
         }
@@ -388,6 +391,7 @@ static void audout_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
         if (nb.size) {
             char *n = ipc_guest(nb.addr, nb.size);
             snprintf(n, nb.size, "DeviceOut");
+            plat_mark_host_write(n, nb.size < sizeof "DeviceOut" ? nb.size : sizeof "DeviceOut");
             if (rq->cmd == 3) rs->xout[rs->nxout++] = (IpcBuffer){nb.addr, nb.size, 0};
         }
         rs->move[rs->nmove++] = ipc_session_new("IAudioOut", out_handler, o, out_close);

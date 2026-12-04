@@ -161,6 +161,24 @@ console). hos/nvn copies a transfer into guest memory itself only with no GPU (`
 one the core's readbacks or the guest pages carry it. A shader's stores into storage buffers in a CPU-visible copy are
 not read back.
 
+A fully marked Windows HOS build collects 4 KiB software marks on every submit by default
+(`ORBITALS_WRITE_WATCH=soft` for Orbitals). The default `ORBITALS_MARK_BITMAP=1` limits lifted marks to pages covered by GPU mappings and their preceding
+page. Bits stay set through unmaps. Pool registration publishes them before its first upload, which reads existing
+contents. Use `ORBITALS_MARK_BITMAP=0` to bypass the bitmap and mark every lifted store. Host writers always mark.
+The low heap and stack retain Windows write watch. Private physical
+allocations in the alias reservation use software marks. An unmarked build, capture, fixed-layout replay, or
+`ORBITALS_WRITE_WATCH=os` uses the OS collector. Windows HOS defaults to per-pool OS queries (`CG_VK_SPAN_GAP_MB=0`). A positive gap enables spans. A span
+query journals pages in pool gaps until a pool consumes them.
+
+`ORBITALS_WATCH_VERIFY_FRAME=N` reserves Windows write watch on the software range as well. The frame before
+N primes the reference. The next 16 frames compare every software pool query against a fresh OS snapshot,
+count missing pages before merging them, and report racing writes between snapshots separately. An OS-only
+boundary page is delivered immediately and journaled. Its next independent software query distinguishes a late
+store mark from a confirmed miss. The reconciliation log also reports outstanding journal entries. For timings use
+a separate process without the verification switch. `CG_CORE_SUBMIT_PROFILE=1` also reports 120-frame totals
+of OS and software collector calls and range bytes, excluding the two audit-only queries. It samples Windows
+CPU time for the guest main thread and the sum of live guest threads every 120 presents.
+
 Device memory for everything else (copies, images, staging, the page table's slabs) comes from a block
 sub-allocator (`vk_alloc`/`vk_free`, vk_dev.cpp): objects up to half a block come from 16 MiB device-local or 4 MiB
 host-visible blocks per memory type (and buffer-device-address, mapped, optimal-tiling kind), larger ones get a

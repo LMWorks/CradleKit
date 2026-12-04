@@ -49,6 +49,8 @@ static const CfgMeta metas[] = {
     {"FREE_CORES", "0", "0|1", RESTART},              // kernel.c: no virtual cores (experiments)
     {"STALL_DUMP", "5", "0..3600", RESTART},          // kernel.c: seconds a core may be held before the stall dump
     {"SPIN", "1", "0|1", RESTART},                    // kernel.c: spin-wait gate
+    {"WRITE_WATCH", "soft", "soft|os", RESTART},      // Windows: OS fallback for an unmarked build
+    {"MARK_BITMAP", "1", "0|1", RESTART},             // lifted stores test the GPU page bitmap
     {"HEAP_LAZY", "1", "0|1", RESTART},               // memory.c: heap pages committed on first touch
     {"FRZ_LAZY", "1", "0|1", RESTART},                // memory.c: freeze idle 2 MiB regions with lazy holes
     {"LAUNCHER", "1", "0|1", RESTART},                // settings.c: the settings window before the game

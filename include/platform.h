@@ -582,6 +582,22 @@ static inline void plat_win_mark(uint64_t addr, uint64_t size) {
     __atomic_store_n(&t[(addr >> 12) & m], (uint8_t)1, __ATOMIC_RELEASE);
     __atomic_store_n(&t[((addr + size - 1) >> 12) & m], (uint8_t)1, __ATOMIC_RELEASE);
 }
+// Zero-based HOS guest window. Set the bitmap mode before starting guest threads.
+extern const uint8_t *plat_gpu_mark_bitmap;
+void plat_gpu_mark_init(int enabled);
+void plat_gpu_mark_mapping(uint64_t addr, uint64_t size);
+static inline void plat_gpu_mark_store(uint64_t addr, uint64_t size) {
+    uint64_t page = (addr & (PLAT_WIN_DEFAULT_SPAN - 1)) >> 12;
+    const uint8_t *bits = plat_gpu_mark_bitmap;
+    if (!bits || (__atomic_load_n(bits + (page >> 3), __ATOMIC_ACQUIRE) & (1u << (page & 7))))
+        plat_win_mark(addr, size);
+}
+
+// Marks for a zero-based address space backed by the dirty table, without plat_win_init.
+void plat_mark_host_enable(uint64_t span);
+void plat_mark_host_write(const void *dst, uint64_t size);
+void plat_mark_discard(uint64_t addr, uint64_t size);  // decommitted page-aligned range
+uint64_t plat_mark_collect(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max, int reset);
 void plat_win_mark_range(uint64_t addr, uint64_t n);   // every page of [addr, addr + n) written (host bulk writes)
 // Who fills the table for the pages of [addr, addr + n) from now on (committed or not yet): PLAT_WIN_SRC_*. Returns the
 // source in effect (DEFAULT resolves to the platform's, and falls back to PROTECT where the OS watch is unavailable),

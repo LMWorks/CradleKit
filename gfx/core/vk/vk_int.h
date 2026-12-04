@@ -340,6 +340,7 @@ struct Vk {
     VkCommandBuffer cur_cb = VK_NULL_HANDLE;       // the batch being encoded (cmds[cur_cmd].cb)
     int cur_in_pass = 0;                           // inside dynamic rendering: no mid-batch flush possible
     std::vector<uint64_t> pages;   // written pages from the host's query
+    std::set<uint64_t> span_pending;   // reset by a span and not yet delivered to a pool
     std::vector<uint64_t> span_pages;   // a span's written pages (vk_mem_upload: one query for neighbouring pools)
     std::vector<CgRange> host_written;   // cg_core_written since the last batch
     // ASTC on a device without it (vk_img.cpp): gfx/post's transcoder decodes the blocks to RGBA8 in astc_out

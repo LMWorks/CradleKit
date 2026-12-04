@@ -132,7 +132,7 @@ def main():
     t = dict(TARGETS[name])
     t['inc'] = ['-I', str(ROOT / 'include'), '-I', str(ROOT / 'src' / name), '-I', str(ROOT / 'src')]
     out = ROOT / 'build' / name
-    srcs = [ROOT / 'src' / 'common.c', ROOT / 'src' / 'window.c', ROOT / 'src' / 'window_table.c'] + \
+    srcs = [ROOT / 'src' / 'common.c', ROOT / 'src' / 'window.c', ROOT / 'src' / 'window_table.c', ROOT / 'src' / 'soft_watch.c'] + \
         sorted((ROOT / 'src' / name).glob('*.c'))
     objs = [out / 'obj' / s.relative_to(ROOT / 'src').with_suffix('.o') for s in srcs]
     compile_all(list(zip(srcs, objs)), t)

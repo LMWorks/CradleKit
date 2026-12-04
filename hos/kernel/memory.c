@@ -8,7 +8,7 @@
 //
 // Every region is a plain reservation; pages are committed and decommitted at 4 KiB granularity. Decommitted pages
 // come back zeroed, so no stale-page bookkeeping is needed. The stack and heap block and the alias region are
-// reserved write-watched (platform.h plat_mem_reserve): mem_written_pages reports the pages the CPU wrote, which
+// tracked by the platform or by instrumented stores: mem_written_pages reports the pages the CPU wrote, which
 // the Vulkan back end uploads again.
 #include <stdio.h>
 #include <stdlib.h>
@@ -101,6 +101,13 @@ static uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1)
 // queries here (mem_cap_merge).
 // Set by the capture when it is linked; NULL otherwise.
 uint64_t (*mem_cap_merge)(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t got, uint64_t max, int reset);
+
+static int soft_watch, allow_os_spans = 1;
+static uint64_t verify_frame, watch_frame = 1;
+static int profile_watch;
+static uint64_t scan_calls[2], scan_bytes[2];
+static uint64_t *audit_pending, audit_pending_n, audit_pending_cap, audit_late;
+static uint64_t audit_pools, audit_pages, audit_missed, audit_boundary, audit_errors, audit_os;
 
 static int reserve_at(uint64_t at, uint64_t size, int watch) { return plat_mem_reserve(at, size, watch); }
 
@@ -880,6 +887,7 @@ static void decommit(uint64_t a, uint64_t n, const char *what) {
     thaw_range_locked(a, n, 3);
     __atomic_add_fetch(&map_gen, 1, __ATOMIC_RELEASE);
     int ok = !n || plat_mem_decommit(a, n);
+    if (ok && soft_watch) plat_mark_discard(a, n);
     plat_mutex_unlock(&frz_lock);
     if (!ok) rt_fatal("memory: decommit %s %#llx+%#llx failed", what, (unsigned long long)a, (unsigned long long)n);
     void (*fn)(uint64_t, uint64_t) = __atomic_load_n(&decommit_hook, __ATOMIC_ACQUIRE);
@@ -909,6 +917,27 @@ static void reexec_or_fail(const char *what) {
 
 void mem_init(void) {
     if (L.pool) return;
+#ifdef _WIN32
+    const char *gap = getenv("CG_VK_SPAN_GAP_MB");
+    allow_os_spans = gap && strtoull(gap, NULL, 0) != 0;
+    const char *mode = cfg_value("WRITE_WATCH");
+    const char *profile = getenv("CG_CORE_SUBMIT_PROFILE");
+    profile_watch = profile && atoi(profile);
+#if defined(RT_ALL_STORES_MARKED) && defined(RT_HOST_STORES_MARKED)
+    if (plat_win_dirty_table_bytes != (RT_ADDRESS_LIMIT >> 12)) rt_fatal("memory: wrong dirty table size");
+    plat_mark_host_enable(RT_ADDRESS_LIMIT);
+    plat_gpu_mark_init(cfg_bool("MARK_BITMAP"));
+    rt_log("mem: GPU page bitmap %s", plat_gpu_mark_bitmap ? "on" : "off");
+    // The low heap and stacks can be handed to native libraries. Private NVN physical allocations in the alias
+    // reservation have lifted and instrumented HOS writers. Capture/replay retains its independent OS consumer.
+    soft_watch = mode && !strcmp(mode, "soft") && !cfg_get("CAPTURE") && !getenv("MEM_AT");
+    if (soft_watch && cfg_get("WATCH_VERIFY_FRAME"))
+        verify_frame = strtoull(cfg_get("WATCH_VERIFY_FRAME"), NULL, 0);
+#else
+    if (cfg_is_set("WRITE_WATCH") && mode && !strcmp(mode, "soft")) rt_log("mem: software marks unavailable in this build, using Windows write watch");
+#endif
+    rt_log("mem: write tracking: %s", soft_watch ? (verify_frame ? "software with OS audit" : "software") : "OS");
+#endif
     const char *ran = cfg_get("REEXEC");
     if (ran && *ran && atoi(ran)) rt_log("mem: re-ran the process %d time%s for a free address space", atoi(ran),
                                           atoi(ran) == 1 ? "" : "s");
@@ -934,7 +963,7 @@ void mem_init(void) {
     if (fixed && *fixed) {
         if (sscanf(fixed, "%llx,%llx,%llx", &al, &aa, &as) != 3) rt_fatal("memory: MEM_AT=%s: not <low>,<alias>,<size>", fixed);
         // (the system's own mappings move with each process on macOS: a fresh one may find the ranges free)
-        int low_ok = reserve_at(al, LOW_SIZE, 1), alias_ok = low_ok && reserve_at(aa, as, 1);
+        int low_ok = reserve_at(al, LOW_SIZE, 1), alias_ok = low_ok && reserve_at(aa, as, !soft_watch || verify_frame);
         if (!low_ok || !alias_ok) {
             rt_log("mem: MEM_AT: the %s range %#llx + %#llx is not free", low_ok ? "alias" : "low",
                    low_ok ? aa : al, (unsigned long long)(low_ok ? as : LOW_SIZE));
@@ -965,7 +994,7 @@ void mem_init(void) {
         if (reserve_at(at, LOW_SIZE, 1)) low = at;
     if (!low) reexec_or_fail("a 6 GiB stack and heap block below 2^39");
     for (uint64_t at = align_up(low + LOW_SIZE, ALIAS_ALIGN); at + ALIAS_SIZE <= mods_lo && !alias; at += ALIAS_ALIGN)
-        if (reserve_at(at, ALIAS_SIZE, 1)) alias = at;
+        if (reserve_at(at, ALIAS_SIZE, !soft_watch || verify_frame)) alias = at;
     if (!alias) reexec_or_fail("a 64 GiB alias region below 2^39");
 #endif
     }
@@ -1030,12 +1059,128 @@ void mem_commit_report(const char *when) {
            resident / M, gpu);
 }
 
+static int software_range(uint64_t addr, uint64_t size) {
+    return soft_watch && addr >= L.alias.base && size <= L.alias.size && addr - L.alias.base <= L.alias.size - size;
+}
+
+uint64_t mem_take_marks(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max, int reset) {
+    return software_range(addr, size) ? plat_mark_collect(addr, size, pages, max, reset) : plat_mem_written(addr, size, pages, max, reset);
+}
+
+// Called under the core submit lock after present.
+void mem_watch_present(void) {
+    if (!verify_frame && !profile_watch) return;
+    if (profile_watch && watch_frame % 120 == 0) {
+        rt_log("mem: watch totals 120 frames to %llu: OS %llu calls %llu bytes, software %llu calls %llu bytes",
+               (unsigned long long)watch_frame, (unsigned long long)scan_calls[0], (unsigned long long)scan_bytes[0],
+               (unsigned long long)scan_calls[1], (unsigned long long)scan_bytes[1]);
+        memset(scan_calls, 0, sizeof scan_calls);
+        memset(scan_bytes, 0, sizeof scan_bytes);
+    }
+    if ((verify_frame && watch_frame >= verify_frame && watch_frame - verify_frame < 16) || audit_missed) {
+        rt_log("mem: watch audit frame %llu: %llu pools, %llu OS pages, %llu missed, %llu boundary, %llu errors, %llu fallback ranges",
+               (unsigned long long)watch_frame, (unsigned long long)audit_pools, (unsigned long long)audit_pages,
+               (unsigned long long)audit_missed, (unsigned long long)audit_boundary, (unsigned long long)audit_errors, (unsigned long long)audit_os);
+    }
+    if ((verify_frame && watch_frame >= verify_frame && watch_frame - verify_frame <= 16) || audit_late || audit_pending_n)
+        rt_log("mem: watch reconciliation frame %llu: %llu late marks, %llu pending",
+               (unsigned long long)watch_frame, (unsigned long long)audit_late, (unsigned long long)audit_pending_n);
+    audit_late = 0;
+    audit_pools = audit_pages = audit_missed = audit_boundary = audit_errors = audit_os = 0;
+    watch_frame++;
+}
+
+static int page_order(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
 // A range inside one watched reservation (stack and heap block, or alias region) only.
 static uint64_t written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max, int reset) {
     if (!max || !size) return 0;
     if (!watched(addr, size)) return UINT64_MAX;
     uint64_t ph = perf_ph_begin();   // TRACE=perf: a part of the replay (perf.c ph_frame)
-    uint64_t n = plat_mem_written(addr, size, pages, max, reset);
+    static _Thread_local uint64_t *ref;
+    static _Thread_local uint64_t cap;
+    int software = software_range(addr, size);
+    if (profile_watch && reset) { scan_calls[software]++; scan_bytes[software] += size; }
+    int audit = verify_frame && reset && watch_frame >= verify_frame && watch_frame - verify_frame < 16;
+    int prime = verify_frame && reset && watch_frame + 1 == verify_frame;
+    if ((audit || prime) && !software) {
+        if (audit) audit_os++;
+        audit = prime = 0;
+    }
+    uint64_t nref = 0;
+    if (audit || prime) {
+        if (cap < max) {
+            uint64_t *grown = realloc(ref, max * sizeof *ref);
+            if (!grown) rt_fatal("memory: write-watch audit allocation failed");
+            ref = grown, cap = max;
+        }
+        nref = plat_mem_written(addr, size, ref, max, 1);
+    }
+    uint64_t n = mem_take_marks(addr, size, pages, max, reset);
+    if (reset && software && audit_pending_n && n <= max) {
+        uint64_t actual = n;
+        for (uint64_t i = 0; i < audit_pending_n;) {
+            uint64_t page = audit_pending[i];
+            if (page < (addr & ~(PAGE - 1)) || page >= addr + size) { i++; continue; }
+            if (bsearch(&page, pages, actual, sizeof *pages, page_order)) audit_late++;
+            else {
+                if (!audit_missed) rt_log("mem: watch audit missing deferred page %#llx", (unsigned long long)page);
+                audit_missed++;
+                if (n == max) rt_fatal("memory: write-watch journal exceeds range");
+                pages[n++] = page;
+            }
+            audit_pending[i] = audit_pending[--audit_pending_n];
+        }
+        if (n != actual) qsort(pages, n, sizeof *pages, page_order);
+    }
+    if (audit) {
+        audit_pools++;
+        if (nref > max || n > max) audit_errors++;
+        else {
+            uint64_t actual = n;
+            audit_pages += nref;
+            for (uint64_t i = 0, j = 0; i < nref; i++) {
+                while (j < actual && pages[j] < ref[i]) j++;
+                if (j == actual || pages[j] != ref[i]) {
+                    if (!audit_missed) rt_log("mem: watch audit missing page %#llx", (unsigned long long)ref[i]);
+                    audit_missed++;
+                    if (n == max) rt_fatal("memory: write-watch audit exceeds range");
+                    pages[n++] = ref[i];
+                }
+            }
+            if (n != actual) qsort(pages, n, sizeof *pages, page_order);
+        }
+    }
+    // Writes racing the two snapshots are still in the software stream. Start the next OS interval after both.
+    if (audit || prime) {
+        uint64_t boundary = plat_mem_written(addr, size, ref, max, 1);
+        if (boundary > max) audit_errors++;
+        else {
+            audit_boundary += boundary;
+            uint64_t actual = n;
+            for (uint64_t i = 0; i < boundary; i++) {
+                uint64_t page = ref[i], live;
+                if (audit && actual <= max && !bsearch(&page, pages, actual, sizeof *pages, page_order) &&
+                    !plat_mark_collect(page, 1, &live, 1, 0)) {
+                    // The writer can still be between its data and mark. Deliver the OS page now and check the
+                    // independent mark on the next visit. A synthetic mark would invalidate that comparison.
+                    if (audit_pending_n == audit_pending_cap) {
+                        uint64_t cap2 = audit_pending_cap ? audit_pending_cap * 2 : 16;
+                        uint64_t *grown = realloc(audit_pending, cap2 * sizeof *grown);
+                        if (!grown) rt_fatal("memory: write-watch journal allocation failed");
+                        audit_pending = grown, audit_pending_cap = cap2;
+                    }
+                    audit_pending[audit_pending_n++] = page;
+                    if (n == max) rt_fatal("memory: write-watch boundary exceeds range");
+                    pages[n++] = page;
+                } else plat_mark_host_write((void *)(uintptr_t)page, 1);
+            }
+            if (n != actual) qsort(pages, n, sizeof *pages, page_order);
+        }
+    }
     perf_ph_end(PERF_PH_WW, ph);
     // An NVN capture running (the capture host) resets the table too: the pages it took are added
     uint64_t (*merge)(uint64_t, uint64_t, uint64_t *, uint64_t, uint64_t, int) = __atomic_load_n(&mem_cap_merge, __ATOMIC_ACQUIRE);
@@ -1054,13 +1199,7 @@ uint64_t mem_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64
     return written_pages(addr, size, pages, max, 1);
 }
 
-int mem_written_spans_ok(void) {
-#ifdef _WIN32
-    const char *gap = getenv("CG_VK_SPAN_GAP_MB");
-    if (!gap || !strtoull(gap, NULL, 0)) return 0;
-#endif
-    return __atomic_load_n(&mem_cap_merge, __ATOMIC_ACQUIRE) == NULL;
-}
+int mem_written_spans_ok(void) { return allow_os_spans && !soft_watch && __atomic_load_n(&mem_cap_merge, __ATOMIC_ACQUIRE) == NULL; }
 
 uint64_t mem_written_peek(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) {
     return written_pages(addr, size, pages, max, 0);

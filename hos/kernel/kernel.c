@@ -111,7 +111,7 @@ struct RtThread {
     // TRACE=sched accounting (holding G)
     uint32_t tid;              // host thread id
     int st;                    // S_* state since st_since
-    uint64_t st_since, st_ns[S_N], nblk, npre, pre_since, cpu_last;
+    uint64_t st_since, st_ns[S_N], nblk, npre, pre_since, cpu_last, profile_cpu;
     uint64_t wobj;             // what the current wait is on: owner handle, key, address or first handle
     uint32_t waker;            // the thread whose signal ended the last wait (0: a host thread or a timeout)
     uint64_t wake_at, grant_at;   // when a wait was signalled and a core granted, until the thread runs again
@@ -2342,6 +2342,27 @@ static void crit_frame(RtThread *self, uint64_t frame) {
            (unsigned long long)g_crit_hi, g_crit_n >= CRIT_N ? " (buffer full: the last frames are incomplete)" : "");
 }
 
+void kern_guest_cpu_profile(uint64_t frame) {
+    uint64_t total = 0, main = 0;
+    unsigned sampled = 0;
+    lock();
+    for (RtThread *t = g_all; t; t = t->all) {
+        if (!t->tid || t->exited) continue;
+        uint64_t cpu = plat_thread_cpu_ns(t->tid);
+        if (!cpu) continue;
+        if (t->profile_cpu && cpu >= t->profile_cpu) {
+            uint64_t delta = cpu - t->profile_cpu;
+            total += delta;
+            if (t->is_main) main += delta;
+            sampled++;
+        }
+        t->profile_cpu = cpu;
+    }
+    unlock();
+    rt_log("kernel: guest CPU to frame %llu: main %.3f ms/frame, all %.3f ms/frame (%u live threads)",
+           (unsigned long long)frame, main / 120e6, total / 120e6, sampled);
+}
+
 void kern_sched_report(uint64_t frame) {
     static uint64_t last;
     typedef struct {
@@ -2603,10 +2624,11 @@ static PlatIntr *ap_open_self(void) {
 static void thread_main(void *p) {
     RtThread *t = p;
     tcur = t;
-    t->tid = plat_thread_id();
+    uint32_t tid = plat_thread_id();
     plat_op_role(PLAT_OP_GAME);   // TRACE=perf: its host operations count as the game's (perf.c ops_frame_log)
     PlatIntr *self = ap_open_self();
     lock();
+    t->tid = tid;
     t->hthr = self;
 #if defined(__APPLE__)
     t->mport = pthread_mach_thread_np(pthread_self());

@@ -1983,6 +1983,38 @@ void span_query_test() {
     cg_core_destroy(c);
 }
 
+// A reset span can include a written page with no current pool.
+void span_gap_test() {
+    constexpr uint64_t page = 4096;
+    uint64_t pending = A(page);
+    auto take = [](void *user, uint64_t addr, uint64_t size, uint64_t *out, uint64_t max) -> uint64_t {
+        auto &p = *static_cast<uint64_t *>(user);
+        if (!max || !p || p < addr || p - addr >= size) return 0;
+        out[0] = p;
+        p = 0;
+        return 1;
+    };
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
+    CgCoreHost host = {&pending, take, quiet, spans_yes};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be != nullptr);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), page, CG_POOL_CPU_VISIBLE, nullptr);
+    be->pool_add(v, A(2 * page), page, CG_POOL_CPU_VISIBLE, nullptr);
+    cg::vk_cmd_begin(v);
+    cg::vk_mem_upload(v, v->cur_cb);
+    T_EQ_U64(pending, 0);
+    T_EQ_U64(v->span_pending.count(A(page)), 1);
+    be->pool_add(v, A(page), page, CG_POOL_CPU_VISIBLE, nullptr);
+    cg::vk_mem_upload(v, v->cur_cb);
+    T_CHECK(v->span_pending.empty());
+    T_EQ_U64(cg::vk_cmd_submit(v, 1), VK_SUCCESS);
+    be->destroy(v);
+}
+
 // The pools' copies (vk_pool.cpp): texture id 21 points at another texture before each of seven batches sent without
 // waiting between them, each batch copying texel (0, 0) of id 21 into a target of its own. Each target holds the
 // colour of the texture id 21 named when its batch was sent: a live slot's change goes to another copy of the set, and
@@ -4341,6 +4373,7 @@ int main(void) {
     no_cpu_write_test();
     span_query_test();
     shared_watch_page_test();
+    span_gap_test();
     staging_mirror_test();
     submit_profile_test();
     bindless_cbuf_test();

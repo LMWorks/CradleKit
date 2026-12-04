@@ -1271,6 +1271,7 @@ static int core_pool_init(pool_t *p) {
         rt_log("gfx: %s pool %#llx + %#llx (flags %#x)", p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL ? "virtual" : "physical",
                (unsigned long long)(uintptr_t)p->mem, (unsigned long long)p->size, p->flags);
     if (!p->mem || !p->size) return 1;
+    if (!(flags & CG_POOL_VIRTUAL)) plat_gpu_mark_mapping((uintptr_t)p->mem, p->size);
     // A pool whose storage the core may back with its own pages (CPU-visible, not texture-only: a placed map copies the
     // pages' bytes, then maps the driver's memory over them) is added now, before the game writes into it: applied
     // later from the queue, the copy raced the game's first writes, and the bytes written between the copy and the map
@@ -1332,7 +1333,10 @@ static int core_pool_map_virtual(pool_t *v, int n, const void *requests) {
         m[i].vaddr = (uint64_t)(uintptr_t)v->mem + (uint64_t)r[i].virtual_offset;
         m[i].paddr = p ? (uint64_t)(uintptr_t)p->mem + (uint64_t)r[i].physical_offset : 0;
         m[i].size = r[i].size;
-        if (p) mapped += r[i].size;
+        if (p) {
+            plat_gpu_mark_mapping(m[i].paddr, m[i].size);
+            mapped += r[i].size;
+        }
         else unmapped += r[i].size;
         if (calls < 4 && i < 4)
             rt_log("gfx: MapVirtual %#llx + %#llx -> %#llx (storage class %#x)", (unsigned long long)m[i].vaddr,
@@ -1418,9 +1422,18 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     if (t) cg_core_present_acquire(c);
     submit_lock();
     cg_core_present(c, t ? &img : NULL, crop);
+    mem_watch_present();
     plat_mutex_unlock(&submit_mu);
     plat_mutex_unlock(&present_mu);
-    __atomic_fetch_add(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
+    uint64_t frame = __atomic_add_fetch(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
+    if (!(frame % 120)) {
+        static int profile = -1;
+        if (profile < 0) {
+            const char *s = getenv("CG_CORE_SUBMIT_PROFILE");
+            profile = s && !strcmp(s, "1");
+        }
+        if (profile) kern_guest_cpu_profile(frame);
+    }
 }
 static void core_finish(void) {
     cg_core_finish(core_get());

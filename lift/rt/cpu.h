@@ -143,7 +143,11 @@ void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0);
 // RT_DIRTY_MARKS is defined by the generated chunks that use it; a runtime may define RT_MARK itself instead.
 #if defined(RT_DIRTY_MARKS) && !defined(RT_MARK)
 #include "platform.h"
+#ifdef RT_GPU_MARK_BITMAP
+#define RT_MARK(a, n) plat_gpu_mark_store((uint64_t)(a), (uint64_t)(n))
+#else
 #define RT_MARK(a, n) plat_win_mark((uint64_t)(a), (uint64_t)(n))
+#endif
 #endif
 
 #define LD8(a)  (*(const u8a *)RT_HOST(a))

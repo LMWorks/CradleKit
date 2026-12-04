@@ -16,6 +16,7 @@ static void ov_random_bytes(Cpu *c) {
     mem_touch((uint64_t)(uintptr_t)p, n);
     if (!plat_random(p, (size_t)n))
         rt_fatal_guest(c, "crypto: GenerateCryptographicallyRandomBytes(%p, %#llx) failed", p, (unsigned long long)n);
+    plat_mark_host_write(p, n);
 }
 
 HOST_OVERRIDE("_ZN2nn6crypto36GenerateCryptographicallyRandomBytesEPvm", ov_random_bytes);

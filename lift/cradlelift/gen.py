@@ -1204,6 +1204,8 @@ def abi_header(opt):
     """rt_abi.h: the lifted functions' calling convention (options.abi; regs.py "Pinned ABI"). rt/cpu.h includes it when
     the output folder is on the include path, so the runtime's rt/dispatch.c is built for the same convention."""
     out = header('calling convention of the lifted functions', opt) + '#pragma once\n'
+    if opt.dirty_marks and opt.dirty_marks_skip == 'none' and not opt.dirty_marks_group:
+        out += '#define RT_ALL_STORES_MARKED 1\n'
     if opt.abi != 'pinned':
         return out + '#define RT_ABI_PINNED 0   // options.abi = c: void f(Cpu *c)\n'
     pin = regs.PIN_ORDER[:opt.abi_regs]

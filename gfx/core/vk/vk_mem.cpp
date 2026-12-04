@@ -1186,7 +1186,7 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
     static const uint64_t SPAN_GAP = getenv("CG_VK_SPAN_GAP_MB") ? strtoull(getenv("CG_VK_SPAN_GAP_MB"), nullptr, 0) << 20 : 8ull << 20;
     const int spans = SPAN_GAP && v->host.written && v->host.written_spans && v->host.written_spans(v->host.user);
     size_t span_end = 0;   // pools [.., span_end) had their pages from the span query (span_pages, span_got)
-    uint64_t span_got = UINT64_MAX, span_at = 0;
+    uint64_t span_got = UINT64_MAX;
     std::set<uint64_t> shared_pages;
     uint64_t queried_end = 0;
     auto query = [&](uint64_t addr, uint64_t end, uint64_t *pages, uint64_t max, bool span) {
@@ -1218,15 +1218,27 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
                 if (v->span_pages.size() < n) v->span_pages.resize(n);
                 span_got = query(p.addr, hi, v->span_pages.data(), n, true);
             }
-            span_end = span_got == UINT64_MAX ? pi : m, span_at = 0;
+            if (span_got != UINT64_MAX)
+                v->span_pending.insert(v->span_pages.begin(), v->span_pages.begin() + span_got);
+            span_end = span_got == UINT64_MAX ? pi : m;
         }
         if (pi < span_end) {   // this pool's pages from the span's (ascending)
             got = 0;
-            const uint64_t e = p.addr + p.size;
-            while (span_at < span_got && v->span_pages[span_at] < (p.addr & ~4095ull)) span_at++;
-            while (span_at < span_got && v->span_pages[span_at] < e) v->pages[got++] = v->span_pages[span_at++];
         } else if (v->host.written) {
             got = query(p.addr, p.addr + p.size, v->pages.data(), npages, false);
+        }
+        if (!v->span_pending.empty()) {
+            auto first = v->span_pending.lower_bound(p.addr & ~4095ull);
+            auto last = first;
+            while (last != v->span_pending.end() && *last < p.addr + p.size) ++last;
+            if (first != last && got != UINT64_MAX) {
+                size_t n = (size_t)std::distance(first, last);
+                if (v->pages.size() < got + n) v->pages.resize(got + n);
+                std::copy(first, last, v->pages.begin() + got);
+                if (got) std::inplace_merge(v->pages.begin(), v->pages.begin() + got, v->pages.begin() + got + n);
+                got = std::unique(v->pages.begin(), v->pages.begin() + got + n) - v->pages.begin();
+            }
+            v->span_pending.erase(first, last);
         }
         got = share_written_pages(v, pi, got, shared_pages);
         static const int all = getenv("CG_DIAG_UPLOAD_ALL") != nullptr;   // (diagnosis: every page every batch)

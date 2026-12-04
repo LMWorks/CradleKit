@@ -133,6 +133,8 @@ void *mem_kernel_alloc(uint64_t size, uint64_t align);     // zeroed, guest-visi
 uint64_t mem_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max);
 // Nonzero while no NVN capture takes written pages too (mem_cap_merge): a query may then span bytes no pool holds
 int mem_written_spans_ok(void);
+void mem_watch_present(void);
+uint64_t mem_take_marks(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max, int reset);
                                                            // GetWriteWatch(RESET): fills pages[] (4 KiB addresses)
                                                            // with the pages of [addr, addr+size) written since the
                                                            // last call, returns their count (at most max; a page
@@ -274,6 +276,7 @@ void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns);   // present.c 
 void kern_core_waits_frame(uint64_t frame, uint64_t interval_ns, int log);
 void kern_core_waits_exit(void);                           // the run's core wait counters (TRACE=perf, at exit)
 void kern_ap_exit(void);                                   // asynchronous preemption counters at exit
+void kern_guest_cpu_profile(uint64_t frame);              // CPU time in guest threads over 120 presents
 void kern_sched_report(uint64_t frame);                    // TRACE=sched: per-thread time split, on present
 uint32_t kern_handle_new(int kind, void *obj);             // kind: KERN_SESSION or KERN_TMEM (ipc.c)
 void *kern_handle_get(uint32_t h, int kind);

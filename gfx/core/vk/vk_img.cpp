@@ -924,6 +924,11 @@ static int is_dummy_img(const Vk *v, const Img *im) {
 }
 
 static void destroy_img(Vk *v, Img *im) {
+    if (v->present_src == im->img && v->present_fence) {
+        // Presentation reads the source in a separate submit after the guest batch.
+        vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, UINT64_MAX);
+        v->present_src = VK_NULL_HANDLE;
+    }
     for (auto &vv : im->views) vkDestroyImageView(v->dev, vv.second, nullptr);
     vkDestroyImage(v->dev, im->img, nullptr);
     if (v->img_bytes >= im->a.size) v->img_bytes -= im->a.size;

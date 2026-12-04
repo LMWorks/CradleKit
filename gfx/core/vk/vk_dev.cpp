@@ -1124,7 +1124,11 @@ void vk_present_acquire(Vk *v) {
         vk_idle(v);
         if (!create_swapchain(v)) return;
     }
-    vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, UINT64_MAX);
+    if (v->present_pending) {
+        VkResult r = vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, UINT64_MAX);
+        if (r != VK_SUCCESS) return;
+        v->present_pending = 0;
+    }
     int slot = (v->present_slot + 1) % Vk::NFRAMES;
     uint32_t idx;
     VkResult r = vkAcquireNextImageKHR(v->dev, v->swapchain, UINT64_MAX, v->sc_acquire[slot], VK_NULL_HANDLE, &idx);
@@ -1155,10 +1159,9 @@ void vk_present(Vk *v, Img *src, const int crop[4]) {
     if (!v->window || !src) return;
     vk_present_acquire(v);
     if (!v->sc_acquired) return;
-    v->sc_acquired = 0;
+    v->present_src = VK_NULL_HANDLE;   // acquire has waited for the previous source
     const int slot = v->present_slot;
     const uint32_t idx = v->sc_index;
-    vkResetFences(v->dev, 1, &v->present_fence);
     VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, v->qfam};
     if (!v->present_pools[slot]) vkCreateCommandPool(v->dev, &pci, nullptr, &v->present_pools[slot]);
     VkCommandPool pool = v->present_pools[slot];
@@ -1189,9 +1192,18 @@ void vk_present(Vk *v, Img *src, const int crop[4]) {
     VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cb, 0};
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 1, &wait, 1, &cbi, 1, &sig};
     plat_mutex_lock(&v->qlock);
-    vkQueueSubmit2(v->q, 1, &si, v->present_fence);
+    VkResult r = vkResetFences(v->dev, 1, &v->present_fence);
+    if (r == VK_SUCCESS) r = vkQueueSubmit2(v->q, 1, &si, v->present_fence);
+    if (r != VK_SUCCESS) {
+        plat_mutex_unlock(&v->qlock);
+        // The acquire semaphore has not been consumed. Retry with the same image, without waiting on this fence.
+        return;
+    }
+    v->present_src = src->img;
+    v->present_pending = 1;
+    v->sc_acquired = 0;
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &v->sc_release[idx % 8], 1, &v->swapchain, &idx, nullptr};
-    VkResult r = vkQueuePresentKHR(v->q, &pi);
+    r = vkQueuePresentKHR(v->q, &pi);
     __atomic_add_fetch(&v->prof_presents, 1, __ATOMIC_RELAXED);
     plat_mutex_unlock(&v->qlock);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) cio_window_mark_dirty();

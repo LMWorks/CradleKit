@@ -385,7 +385,9 @@ struct Vk {
     int present_slot = 0;
     uint32_t sc_index = 0;   // the swapchain image vk_present_acquire took (sc_acquired 1) for the next present
     int sc_acquired = 0;
+    int present_pending = 0;   // a successful submit owns present_fence (under the same lock as sc_acquired)
     VkFence present_fence = VK_NULL_HANDLE;
+    VkImage present_src = VK_NULL_HANDLE;   // protected by present_fence, independent of the batch timeline
     int window = 0;
     // the last present, for reading back
     CgImage last_present;

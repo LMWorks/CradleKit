@@ -4033,6 +4033,14 @@ VKAPI_ATTR VkResult VKAPI_CALL observe_wait(VkDevice device, const VkSemaphoreWa
     return staging_wait(device, info, timeout);
 }
 
+PFN_vkWaitForFences saved_fence_wait;
+VkFence observed_present;
+unsigned present_waits;
+VKAPI_ATTR VkResult VKAPI_CALL observe_present_wait(VkDevice device, uint32_t count, const VkFence *fences, VkBool32 all, uint64_t ns) {
+    for (uint32_t i = 0; i < count; i++) present_waits += fences[i] == observed_present;
+    return saved_fence_wait(device, count, fences, all, ns);
+}
+
 void staging_mirror_test(bool fast, bool batch) {
     constexpr int page = 4096, bytes = 8 * page;
     CgCoreConfig cfg{};
@@ -4161,8 +4169,17 @@ void staging_mirror_test(bool fast, bool batch) {
     be->pool_remove(v, A(0), 1);   // guest released after 1, mirror copy was in 2
     T_EQ_U64(observed_wait, 2);
     observed_wait = 0;
+    // A completed presentation has its own fence even when the guest batch is done.
+    VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT};
+    T_EQ_U64(cg::vkCreateFence(v->dev, &fi, nullptr, &v->present_fence), VK_SUCCESS);
+    if (im) v->present_src = im->img;
+    observed_present = v->present_fence, present_waits = 0;
+    saved_fence_wait = cg::vkWaitForFences;
+    cg::vkWaitForFences = observe_present_wait;
     be->pool_remove(v, desc.addr, 1);   // no buffer mirror here, only image preparation in 2
+    cg::vkWaitForFences = saved_fence_wait;
     T_EQ_U64(observed_wait, 2);
+    T_EQ_U64(present_waits, 1);
     observed_wait = 0;
     be->pool_remove(v, desc.addr + desc.size, 1);   // unrelated later work need not finish
     T_EQ_U64(observed_wait, 1);

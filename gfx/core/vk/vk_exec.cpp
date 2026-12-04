@@ -8,6 +8,7 @@
 #include <stdlib.h>
 
 #include "vk_int.h"
+#include "vk_vertex.h"
 
 namespace cg {
 
@@ -15,7 +16,7 @@ namespace {
 
 enum {
     D_VIEWPORT = 1 << 0, D_SCISSOR = 1 << 1, D_BLEND = 1 << 2, D_MASK = 1 << 3, D_DS = 1 << 4, D_POLY = 1 << 5,
-    D_STENCIL = 1 << 6, D_VERTEX = 1 << 7, D_TOPOLOGY = 1 << 8, D_MISC = 1 << 9, D_ALL = (1 << 10) - 1
+    D_STENCIL = 1 << 6, D_VERTEX = 1 << 7, D_TOPOLOGY = 1 << 8, D_MISC = 1 << 9, D_VBUF = 1 << 10, D_ALL = (1 << 11) - 1
 };
 
 struct State {
@@ -77,6 +78,11 @@ struct GsDraw {
     StagingRange emu[4] = {};
 };
 
+static const bool vertex_binding_cache = [] {
+    const char *env = getenv("CG_VK_VERTEX_BINDING_CACHE");
+    return !env || atoi(env) != 0;
+}();
+
 struct Enc {
     Vk *v;
     ExecState *xs = nullptr;
@@ -84,6 +90,10 @@ struct Enc {
     VkCommandBuffer cb;
     State s;
     uint32_t dirty = D_ALL;
+    VertexBuffers vertex;
+    uint32_t vertex_inputs = 0, vertex_streams = 0;
+    uint32_t fits_inputs = 0;
+    bool fits_valid = false, fits = false;
     uint32_t bound_program = 0;
     uint32_t pushed_gen[CG_STAGES];
     int in_pass = 0;
@@ -139,12 +149,19 @@ struct Enc {
     VkDeviceSize cs_c0_off = 0, cs_c0_size = 0;
 };
 
+static void forget_vertex(Enc &e) {
+    e.vertex.valid = 0;
+    e.fits_valid = false;
+    e.dirty |= D_VERTEX | D_VBUF;
+}
+
 static void sync_flush(Enc &e) {
     if (e.v->flush_gen == e.fgen) return;
     e.fgen = e.v->flush_gen;
     e.cb = e.v->cur_cb;   // (a split goes on in another command buffer)
     e.part_draws = 0;
     e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
+    forget_vertex(e);
     e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;   // (a new command buffer: nothing bound)
     e.s.prim = -1;   // (npend kept: a wait for idle is not a memory dependency, its barrier still needed)
     memset(e.pushed_gen, 0, sizeof e.pushed_gen);
@@ -304,6 +321,7 @@ void apply(Enc &e, const CgRecHdr *h) {
         const CgRecVattr *r = (const CgRecVattr *)a;
         if (r->first >= 0 && r->n > 0)
             for (int i = 0; i < r->n && i < CG_MAX_VERTEX && r->first + i < CG_MAX_VERTEX; i++) s.va[r->first + i] = r->a[i];
+        e.fits_valid = false;
         e.dirty |= D_VERTEX;
         break;
     }
@@ -319,7 +337,7 @@ void apply(Enc &e, const CgRecHdr *h) {
         const CgRecVbuf *r = (const CgRecVbuf *)a;
         if (r->first >= 0 && r->n > 0)
             for (int i = 0; i < r->n && i < CG_MAX_VERTEX && r->first + i < CG_MAX_VERTEX; i++) s.vb[r->first + i] = r->r[i];
-        e.dirty |= D_VERTEX;
+        e.dirty |= D_VBUF;
         break;
     }
     case CG_REC_STENCIL: {
@@ -473,7 +491,7 @@ void set_dynamic(Enc &e, const Program *p = nullptr) {
 // maxVertexInputAttributes, every stream they come from below maxVertexInputBindings (NVN has 32 of each with the
 // core's CG_MAX_VERTEX; Metal-based drivers typically 31). 0: the draw is skipped (an attribute dropped would leave
 // an input the stage reads without a description, which Vulkan leaves undefined)
-int vertex_fits(Enc &e, const Program *p) {
+bool check_vertex_fits(Enc &e, const Program *p) {
     const State &s = e.s;
     const uint32_t inputs = p->sum.st[CG_STAGE_VS].inputs;
     const uint32_t na = e.v->props.limits.maxVertexInputAttributes, nb = e.v->props.limits.maxVertexInputBindings;
@@ -490,10 +508,19 @@ int vertex_fits(Enc &e, const Program *p) {
     return 1;
 }
 
-// vertex input for the program's attributes, and their buffers
-int set_vertex(Enc &e, const Program *p) {
-    State &s = e.s;
-    uint32_t inputs = p->sum.st[CG_STAGE_VS].inputs;
+bool vertex_fits(Enc &e, const Program *p) {
+    if (!vertex_binding_cache) return check_vertex_fits(e, p);
+    const uint32_t inputs = p->sum.st[CG_STAGE_VS].inputs;
+    if (!e.fits_valid || e.fits_inputs != inputs) {
+        e.fits = check_vertex_fits(e, p);
+        e.fits_inputs = inputs;
+        e.fits_valid = true;
+    }
+    return e.fits;
+}
+
+void set_vertex_layout(Enc &e, uint32_t inputs) {
+    const State &s = e.s;
     VkVertexInputAttributeDescription2EXT at[CG_MAX_VERTEX];
     VkVertexInputBindingDescription2EXT bd[CG_MAX_VERTEX];
     uint32_t na = 0, nb = 0, streams = 0;
@@ -517,21 +544,38 @@ int set_vertex(Enc &e, const Program *p) {
             uint32_t div = s.divisor[i] > 1 && !e.v->has_divisor ? 1 : s.divisor[i] ? s.divisor[i] : 1;
             bd[nb++] = {VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, nullptr, i, s.stride[i],
                         s.divisor[i] ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX, div};
-            VkBuffer b = VK_NULL_HANDLE;
-            VkDeviceSize off = 0, size = s.vb[i].size;
-            // the bound range, cut at its pool's end (a range past it would let the GPU read past the buffer)
-            const PoolBuf *pb = vk_mem_buf(e.v, s.vb[i].addr, 1);
-            if (pb) {
-                b = pb->buf, off = s.vb[i].addr - pb->addr;
-                if (size > pb->size - off) size = pb->size - off;
-            } else {
-                if (s.vb[i].addr) no_pool(e.v, "vertex stream", s.vb[i].addr);
-                b = e.v->zero, off = 0, size = 65536;
-            }
-            vkCmdBindVertexBuffers2(e.cb, i, 1, &b, &off, &size, nullptr);
         }
     if (!(e.v->statics & PS_VERTEX)) vkCmdSetVertexInputEXT(e.cb, nb, bd, na, at);   // (else in the pipeline)
-    return 1;
+    e.vertex_inputs = inputs;
+    e.vertex_streams = streams;
+}
+
+void bind_vertex_buffers(Enc &e) {
+    uint32_t changed = 0;
+    for (uint32_t streams = e.vertex_streams; streams; streams &= streams - 1) {
+        const uint32_t i = std::countr_zero(streams);
+        const CgRange &r = e.s.vb[i];
+        // Cut the range at the end of the backing buffer.
+        const PoolBuf *pb = vk_mem_buf(e.v, r.addr, 1);
+        if (!pb && r.addr) no_pool(e.v, "vertex stream", r.addr);
+        const VkDeviceSize off = pb ? r.addr - pb->addr : 0;
+        const VkDeviceSize size = pb ? std::min(r.size, pb->size - off) : 65536;
+        const bool needs_bind = e.vertex.update(i, pb ? pb->buf : e.v->zero, off, size);
+        if (needs_bind || !vertex_binding_cache) changed |= 1u << i;
+    }
+    e.vertex.bind(changed, vertex_binding_cache, [&](uint32_t first, uint32_t count, const VkBuffer *buffers,
+                                                     const VkDeviceSize *offsets, const VkDeviceSize *sizes) {
+        vkCmdBindVertexBuffers2(e.cb, first, count, buffers, offsets, sizes, nullptr);
+    });
+}
+
+void set_vertex(Enc &e, const Program *p) {
+    const uint32_t inputs = p->sum.st[CG_STAGE_VS].inputs;
+    const bool layout = (e.dirty & D_VERTEX) || e.vertex_inputs != inputs ||
+                        (!vertex_binding_cache && (e.dirty & D_VBUF));
+    if (layout) set_vertex_layout(e, inputs);
+    if (layout || (e.dirty & D_VBUF)) bind_vertex_buffers(e);
+    e.dirty &= ~(uint32_t)(D_VERTEX | D_VBUF);
 }
 
 uint8_t *emu_alloc(Enc &e, uint64_t n, Enc::EmuBuf *out, int zero);
@@ -781,7 +825,7 @@ int bind_program(Enc &e, Program **out) {
     }
     if (e.bound_program != e.s.program) {   // (its stages are bound at the draw: the set depends on the primitive)
         e.bound_program = e.s.program;
-        e.dirty |= D_VERTEX | D_MASK;   // (the write mask: within its pixel stage's outputs)
+        e.dirty |= D_VBUF | D_MASK;   // (the write mask: within its pixel stage's outputs)
     }
     *out = p;
     return 1;
@@ -1201,6 +1245,7 @@ int gs_store(Enc &e, const GsDraw &g) {
     set_dynamic(e);
     vkCmdSetPrimitiveRestartEnable(e.cb, g.store_restart ? VK_TRUE : VK_FALSE);
     int bound;
+    forget_vertex(e);   // (the storing draw has its own vertex state)
     if (g.standin) {   // (no vertex input: the stage pulls)
         if (!(v->statics & PS_VERTEX)) vkCmdSetVertexInputEXT(e.cb, 0, nullptr, 0, nullptr);
         bound = push_set(e, g.p, g.vp->pull, VK_PIPELINE_BIND_POINT_GRAPHICS);
@@ -1214,6 +1259,7 @@ int gs_store(Enc &e, const GsDraw &g) {
         if (!bound) e.b->draws_skipped++;
         memset(e.emu, 0, sizeof e.emu);
         e.dirty |= D_ALL, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
+        forget_vertex(e);
         return 0;
     }
     e.dirty |= D_MISC;   // (the rasteriser discard is the state's again at the next draw)
@@ -1245,7 +1291,8 @@ void gs_draw(Enc &e, const GsDraw &g) {
     else e.b->draws_skipped++;
     memset(e.emu, 0, sizeof e.emu);
     e.s.prim = -1, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
-    e.dirty |= D_VERTEX | D_TOPOLOGY | D_MISC;
+    forget_vertex(e);
+    e.dirty |= D_TOPOLOGY | D_MISC;
     for (uint32_t &x : e.pushed_gen) x = 0;
 }
 
@@ -1276,6 +1323,7 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
         // A mid-batch flush reset e.cb before push_set recorded compute descriptors; re-emit all graphics state in step 3
         e.fgen = v->flush_gen, e.part_draws = 0, e.cb = v->cur_cb;
         e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
+        forget_vertex(e);
         e.pools_bound[0] = VK_NULL_HANDLE;
         e.s.prim = -1;
         memset(e.pushed_gen, 0, sizeof e.pushed_gen);
@@ -1285,6 +1333,7 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
         memset(e.emu, 0, sizeof e.emu);
         e.s.prim = -1, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
         e.dirty |= D_ALL;
+        forget_vertex(e);
         for (uint32_t &x : e.pushed_gen) x = 0;
         e.b->draws_skipped++;
         return;
@@ -1330,6 +1379,7 @@ int gs_prestep(Enc &e, const std::vector<Item> &items, size_t begin, const Pass 
     auto forget = [&]() {   // (nothing bound, every dynamic state set again)
         memset(e.emu, 0, sizeof e.emu);
         e.dirty = D_ALL, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
+        forget_vertex(e);
         e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;
         e.s.prim = -1;
         memset(e.pushed_gen, 0, sizeof e.pushed_gen);
@@ -1581,10 +1631,10 @@ void draw(Enc &e, const CgRecHdr *h) {
             return;
         }
         if (!(e.v->statics & PS_VERTEX)) vkCmdSetVertexInputEXT(e.cb, 0, nullptr, 0, nullptr);
-        e.dirty |= D_VERTEX;   // (the next real draw sets its vertex input again)
+        forget_vertex(e);
         e.b->standin_draws++;
-    } else if (e.dirty & D_VERTEX) {
-        set_vertex(e, p), e.dirty &= ~(uint32_t)D_VERTEX;
+    } else {
+        set_vertex(e, p);
     }
     // one push of every stage's descriptors (one push-descriptor set a layout) when any stage's bindings changed; a
     // stand-in's every draw (its layout block is the draw's)
@@ -1796,7 +1846,7 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
     VkProg *vp = p->be ? ((VkProg *)p->be)->mesh : nullptr;
     if (!p->st[CG_STAGE_MESH].present) return skip("its program has no mesh stage");
     if (!vp) return skip(p->st[CG_STAGE_TASK].present && !v->has_task ? "the device has no task stages" : "no mesh set");
-    if (e.bound_program != e.s.program) e.bound_program = e.s.program, e.dirty |= D_VERTEX | D_MASK;
+    if (e.bound_program != e.s.program) e.bound_program = e.s.program, e.dirty |= D_VBUF | D_MASK;
     // the indirect forms' arguments
     VkBuffer ib = VK_NULL_HANDLE, cbuf = VK_NULL_HANDLE;
     VkDeviceSize io = 0, co = 0;
@@ -1871,7 +1921,8 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
     vk_query_draw(v, e.cb, 1);
     e.b->mesh_draws++;
     // (a mesh pipeline has no vertex input, topology or restart state: a vertex draw after it sets them again)
-    e.dirty |= D_VERTEX | D_TOPOLOGY, e.s.prim = -1;
+    forget_vertex(e);
+    e.dirty |= D_TOPOLOGY, e.s.prim = -1;
     mark_storage_writes(e, vp);
 }
 
@@ -2305,6 +2356,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
         const bool evaluated = vk_dlss_evaluate(v, e.cb, u);
         // Streamline may have recorded commands before reporting a failure.
         e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
+        forget_vertex(e);
         e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;
         e.s.prim = -1;
         memset(e.pushed_gen, 0, sizeof e.pushed_gen);

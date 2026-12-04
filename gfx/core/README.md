@@ -184,7 +184,8 @@ The staging allocation fast path (`CG_VK_STAGING_FAST`) and batched mirror copie
 by default. Set either to `0` to disable that optimization. `CG_VK_SUBMIT_FAST_PATH` defaults to 1 and
 reuses resolved programs during submit and uses masks for uniform buffer alignment. Set it to 0 to
 disable these optimizations. Command-buffer high-water logging runs only with `CG_CORE_SUBMIT_PROFILE`
-or `CG_VK_WAIT_STATS` enabled (both off by default).
+or `CG_VK_WAIT_STATS` enabled (both off by default). `CG_VK_VERTEX_BINDING_CACHE` defaults to 1.
+Set it to 0 to rebuild vertex layout on buffer changes and bind each active stream individually.
 
 Device memory for everything else (copies, images, staging, the page table's slabs) comes from a block
 sub-allocator (`vk_alloc`/`vk_free`, vk_dev.cpp): objects up to half a block come from 16 MiB device-local or 4 MiB

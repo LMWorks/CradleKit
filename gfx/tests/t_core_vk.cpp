@@ -18,6 +18,7 @@
 #include "t.h"
 #include "core/manifest.h"
 #include "core/vk/vk_int.h"   // (storage_writes_test: the back end's images, white-box)
+#include "core/vk/vk_vertex.h"
 #include "cradlegfx/core.h"
 #include "cradlegfx/shader.h"
 #include "cradleio/cio_window.h"
@@ -4673,11 +4674,53 @@ void new_depth_zero_test() {
     printf("t_core_vk: new_depth_zero: ok\n");
 }
 
+void vertex_binding_test() {
+    struct Binding { VkBuffer buffer; VkDeviceSize offset, size; };
+    Binding separate[CG_MAX_VERTEX] = {}, grouped[CG_MAX_VERTEX] = {}, desired[CG_MAX_VERTEX] = {};
+    cg::VertexBuffers cache;
+    const uint32_t masks[] = {0xffffffffu, 0u, 1u, 0x72u, 0x80000001u, 0x55555555u, 0xffffffffu};
+    const bool resets[] = {false, false, false, false, false, false, true};
+    const uint32_t expected_calls[] = {1, 0, 1, 2, 2, 16, 1};
+    for (uint32_t step = 0; step < sizeof masks / sizeof *masks; step++) {
+        if (resets[step]) {
+            cache.valid = 0;
+            memset(grouped, 0, sizeof grouped);
+            memset(separate, 0, sizeof separate);
+        }
+        uint32_t changed = 0;
+        for (uint32_t i = 0; i < CG_MAX_VERTEX; i++) {
+            Binding &b = desired[i];
+            if (!resets[step] && (masks[step] & (1u << i))) {
+                switch (step % 3) {
+                case 0: b.buffer = (VkBuffer)(uintptr_t)(1 + i + step * CG_MAX_VERTEX); break;
+                case 1: b.offset += 4; break;
+                case 2: b.size += 16; break;
+                }
+            }
+            separate[i] = b;
+            if (cache.update(i, b.buffer, b.offset, b.size)) changed |= 1u << i;
+        }
+        uint32_t calls = 0;
+        cache.bind(changed, true, [&](uint32_t first, uint32_t count, const VkBuffer *buffers,
+                                      const VkDeviceSize *offsets, const VkDeviceSize *sizes) {
+            calls++;
+            for (uint32_t i = 0; i < count; i++) grouped[first + i] = {buffers[i], offsets[i], sizes[i]};
+        });
+        T_EQ_U64(calls, expected_calls[step]);
+        for (uint32_t i = 0; i < CG_MAX_VERTEX; i++) {
+            T_EQ_U64((uintptr_t)grouped[i].buffer, (uintptr_t)separate[i].buffer);
+            T_EQ_U64(grouped[i].offset, separate[i].offset);
+            T_EQ_U64(grouped[i].size, separate[i].size);
+        }
+    }
+}
+
 }   // namespace
 
 int main(void) {
     const char *shader_bounds = getenv("CG_VK_SHADER_BOUNDS");
     const bool bounds = shader_bounds && atoi(shader_bounds) != 0;
+    vertex_binding_test();
     setvbuf(stdout, nullptr, _IONBF, 0);   // (a run that hangs still shows how far it got)
 #ifdef _WIN32   // (MinGW's C runtime has no aligned_alloc)
     mem = (uint8_t *)_aligned_malloc(MEM_BYTES, 65536);

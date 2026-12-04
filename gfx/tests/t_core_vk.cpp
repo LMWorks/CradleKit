@@ -98,10 +98,10 @@ void draw() {
     d->prim = 4, d->count = 3, d->instances = 1;
 }
 
-CgCore *make(int no_version, int no_narrow = 0) {
+CgCore *make(int no_version, int no_narrow = 0, CgMemMode mode = CG_MEM_AUTO) {
     CgCoreConfig cfg;
     memset(&cfg, 0, sizeof cfg);
-    cfg.device = CG_DEVICE_VULKAN, cfg.no_version = no_version, cfg.no_narrow_barriers = no_narrow;
+    cfg.device = CG_DEVICE_VULKAN, cfg.no_version = no_version, cfg.no_narrow_barriers = no_narrow, cfg.mem_mode = mode;
     CgCoreHost h = {nullptr, written, quiet};
     const char *why = "";
     CgCore *c = cg_core_create(&cfg, &h, &why);
@@ -374,13 +374,24 @@ void buffer_readback() {
     cg_core_destroy(c);
 }
 
+PFN_vkCmdPipelineBarrier2 saved_barrier;
+unsigned mirror_barriers;
+VKAPI_ATTR void VKAPI_CALL observe_mirror_barrier(VkCommandBuffer cb, const VkDependencyInfo *dep) {
+    for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
+        const auto &m = dep->pMemoryBarriers[i];
+        if (m.srcStageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT && m.dstStageMask == VK_PIPELINE_STAGE_2_COPY_BIT &&
+            m.dstAccessMask == VK_ACCESS_2_TRANSFER_WRITE_BIT) mirror_barriers++;
+    }
+    saved_barrier(cb, dep);
+}
+
 // Narrow barriers: a chain of copies (each reads what the one before wrote) keeps its order, a copy and a fill of
 // other bytes go without a barrier of their own; the bytes are those of the full-barrier schedule.
 void narrow_barriers(int no_narrow) {
     memset(mem, 0, 4096);
     for (int i = 0; i < 16; i++) mem[i] = (uint8_t)(i + 1);
     dirty = 1;
-    CgCore *c = make(0, no_narrow);
+    CgCore *c = make(0, no_narrow, CG_MEM_MIRROR);
     r.start();
     CgRecCopyBuf *k = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
     k->src = A(0), k->dst = A(256), k->size = 16;
@@ -400,7 +411,13 @@ void narrow_barriers(int no_narrow) {
     r.start();
     CgRecCopyBufImage *bi = r.put<CgRecCopyBufImage>(CG_REC_COPY_B2I);
     bi->buf = A(0), bi->row_stride = 256, bi->img = image(), bi->view = whole(), bi->r = CgRegion{0, 0, 0, 64, 5, 1};
+    dirty = 1;   // mirror uploads precede the normal barrier at the next batch's start
+    saved_barrier = cg::vkCmdPipelineBarrier2;
+    cg::vkCmdPipelineBarrier2 = observe_mirror_barrier;
+    mirror_barriers = 0;
     submit(c);
+    cg::vkCmdPipelineBarrier2 = saved_barrier;
+    if (!no_narrow) T_EQ_U64(mirror_barriers, 1);
     static uint8_t px[64 * 64 * 4];
     CgImage i = image();
     CgView v = whole();
@@ -4007,7 +4024,7 @@ VKAPI_ATTR VkResult VKAPI_CALL observe_poll(VkDevice dev, VkSemaphore sem, uint6
     return saved_poll(dev, sem, value);
 }
 
-void staging_mirror_test() {
+void staging_mirror_test(bool fast, bool batch) {
     constexpr int page = 4096, bytes = 8 * page;
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
@@ -4023,6 +4040,7 @@ void staging_mirror_test() {
     T_CHECK(pool && pool->buf);
     if (!pool || !pool->buf) { be->destroy(v); return; }
     v->staging_size = 4 * page;
+    v->staging_fast = fast, v->mirror_batch = batch, v->mirror_order = true;
     cg::vk_cmd_begin(v);
     for (int i = 0; i < 8; i++) memset(mem + i * page, 0x20 + i, page);
     mirror_commands.clear();
@@ -4030,7 +4048,8 @@ void staging_mirror_test() {
     cg::vkCmdCopyBuffer = observe_copy;
     cg::vk_mem_upload(v, v->cur_cb);
     cg::vkCmdCopyBuffer = saved_copy;
-    T_EQ_U64(mirror_commands.size(), 2);
+    T_EQ_U64(mirror_commands.size(), batch ? 2 : 4);
+    if (!batch) for (const auto &cmd : mirror_commands) T_EQ_U64(cmd.size(), 1);
     if (mirror_commands.size() == 2) {
         T_EQ_U64(mirror_commands[0].size(), 3);
         T_EQ_U64(mirror_commands[1].size(), 1);
@@ -4077,7 +4096,7 @@ void staging_mirror_test() {
     staging_polls = 0;
     T_CHECK(cg::vk_staging(v, 1, &off, cg::SM_STAGE_UPDATE) != nullptr);
     T_EQ_U64(off, 16);
-    T_EQ_U64(staging_polls, 0);
+    T_EQ_U64(staging_polls, fast ? 0 : 2);
     cg::vkGetSemaphoreCounterValue = saved_poll;
     T_CHECK(!cg::vk_staging(v, v->staging_size + 1, &off, cg::SM_STAGE_UPDATE));
     // Adjacent explicit writes coalesce, a gap is preserved, and a repeated destination starts a new command.
@@ -4088,7 +4107,8 @@ void staging_mirror_test() {
     cg::vkCmdCopyBuffer = observe_copy;
     cg::vk_mem_upload(v, v->cur_cb);
     cg::vkCmdCopyBuffer = saved_copy;
-    T_EQ_U64(mirror_commands.size(), 2);
+    T_EQ_U64(mirror_commands.size(), batch ? 2 : 4);
+    if (!batch) for (const auto &cmd : mirror_commands) T_EQ_U64(cmd.size(), 1);
     if (mirror_commands.size() == 2) {
         T_EQ_U64(mirror_commands[0].size(), 2);
         T_EQ_U64(mirror_commands[1].size(), 1);
@@ -4098,6 +4118,21 @@ void staging_mirror_test() {
             T_EQ_U64(mirror_commands[1][0].dstOffset, 16);
         }
     }
+    // Fill all 64 slots, then start a new command. Each gap stays outside the copy.
+    for (int i = 0; i < 65; i++) v->host_written.push_back({A(32 * i), 16});
+    mirror_commands.clear();
+    cg::vkCmdCopyBuffer = observe_copy;
+    cg::vk_mem_upload(v, v->cur_cb);
+    cg::vkCmdCopyBuffer = saved_copy;
+    T_EQ_U64(mirror_commands.size(), batch ? 2 : 65);
+    unsigned nr = 0;
+    for (const auto &cmd : mirror_commands) {
+        T_EQ_U64(cmd.size(), batch && nr == 0 ? 64 : 1);
+        for (const auto &r : cmd) {
+            T_CHECK(r.dstOffset == 32 * nr++ && r.size == 16 && r.srcOffset + r.size <= v->staging_size);
+        }
+    }
+    T_EQ_U64(nr, 65);
     T_EQ_U64(cg::vk_cmd_submit(v, 2), VK_SUCCESS);
     be->destroy(v);
     printf("t_core_vk: staging ring and sparse mirror copies checked\n");
@@ -4399,7 +4434,8 @@ int main(void) {
     span_query_test();
     shared_watch_page_test();
     span_gap_test();
-    staging_mirror_test();
+    for (bool fast : {false, true})
+        for (bool batch : {false, true}) staging_mirror_test(fast, batch);
     submit_profile_test();
     bindless_cbuf_test();
     graphics_c0_test();

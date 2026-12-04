@@ -2605,6 +2605,7 @@ void vk_execute(Vk *v, Batch &b) {
     }
     if (e.in_pass) vkCmdEndRendering(e.cb);
     if (e.cs_open) barrier(e), e.cs_open = 0;
+    v->pending_transfers = e.npend != 0;   // order the next batch's first mirror copy after these transfers
     carried = e.s;
     if (submit_profile_enabled && submit_sample) submit_sample->enter(SM_SUBMIT);
     {   // dispatches skipped and storage buffers whose address was not known: a line for the first batches with any

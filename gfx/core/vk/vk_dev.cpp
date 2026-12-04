@@ -350,6 +350,13 @@ int vk_dev_init(Vk *v, const char **why) {
     // dynamic state the device has (pipeline.h: the rest goes into the key)
     v->pipe_mode = !has_ext(ex, "VK_EXT_shader_object") || v->cfg->pipelines;
     std::vector<const char *> dext = {"VK_KHR_push_descriptor"};
+    auto setting = [](const char *name, bool fallback) {
+        const char *value = getenv(name);
+        return value ? atoi(value) != 0 : fallback;
+    };
+    v->staging_fast = setting("CG_VK_STAGING_FAST", true);
+    v->mirror_batch = setting("CG_VK_MIRROR_BATCH", true);
+    v->mirror_order = setting("CG_VK_MIRROR_ORDER", false);
     if (!v->pipe_mode) dext.push_back("VK_EXT_shader_object");
     v->has_portability = has_ext(ex, "VK_KHR_portability_subset");
     if (v->has_portability) dext.push_back("VK_KHR_portability_subset");

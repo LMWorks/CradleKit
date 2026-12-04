@@ -212,6 +212,7 @@ struct Vk {
     VkPhysicalDevice pd = VK_NULL_HANDLE;
     VkDevice dev = VK_NULL_HANDLE;
     VkQueue q = VK_NULL_HANDLE;
+    bool staging_fast = true, mirror_batch = true, mirror_order = false, pending_transfers = false;
     uint32_t qfam = 0;
     VkQueue vq = VK_NULL_HANDLE;   // video decode (io/media), UINT32_MAX family: none
     uint32_t vfam = UINT32_MAX;

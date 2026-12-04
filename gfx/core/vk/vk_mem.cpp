@@ -894,7 +894,7 @@ uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller) {
     if (!v->staging_size || n > v->staging_size) return nullptr;
     n = (n + 15) & ~15ull;
     if (n > v->staging_size) return nullptr;
-    if (n <= v->staging_limit - v->staging_head) {
+    if (v->staging_fast && n <= v->staging_limit - v->staging_head) {
         *off = v->staging_head - v->staging_base;
         v->staging_head += n;
         submit_count(caller);
@@ -910,7 +910,7 @@ uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller) {
         }
         uint64_t sdone = seq_done(v), live = v->batch_start, wait_seq = 0;
         // A completed part's readbacks must consume their bytes before we reclaim them.
-        if (__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) {
+        if (!v->staging_fast || __atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) {
             uint64_t done = 0;
             vk_timeline_poll(v->dev, v->timeline, &done);
             rb_drain(v, done, sdone);
@@ -941,8 +941,17 @@ uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller) {
 struct MirrorCopies {
     VkBufferCopy regions[64];
     uint32_t count = 0;
+    bool started = false;
     void flush(Vk *v, VkCommandBuffer cb, VkBuffer dst) {
         if (!count) return;
+        if (!started && (v->pending_transfers || v->mirror_order)) {
+            // A previous batch can end with pending buffer transfers. The ordinary batch-start barrier follows the upload.
+            VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT};
+            VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &mb};
+            vkCmdPipelineBarrier2(cb, &dep);
+        }
+        started = true;
         vkCmdCopyBuffer(cb, v->staging, dst, count, regions);
         submit_count(SM_COPY_CALLS);
         submit_count(SM_COPY_REGIONS, count);
@@ -972,6 +981,7 @@ static void copy_run(Vk *v, VkCommandBuffer cb, const PoolBuf &p, uint64_t off, 
             last->size += part;
         else
             copies.regions[copies.count++] = {so, off, part};
+        if (!v->mirror_batch) copies.flush(v, cb, p.buf);
         submit_count(SM_COPY_BYTES, part);
         if (v->batch) {
             v->batch->upload_bytes += part;

@@ -1,11 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Leaf implementations for imports bound to the SDK by the loader.
+// Host fast paths at the original lifted SDK entries.
 #if __has_include("layout.h")
 #include "layout.h"
 #endif
 #include "host.h"
 #include "cradlehos/hos.h"
 #include "platform.h"
+#include "sdk_libc.h"
+
+int hos_sdk_libc_enabled;
+static uint64_t guest_base, guest_limit;
+
+void hos_sdk_libc_init(int enabled, uint64_t base, uint64_t limit) {
+    guest_base = base;
+    guest_limit = limit;
+    hos_sdk_libc_enabled = enabled && guest_limit > guest_base;
+}
+
+static int in_guest(uint64_t a, uint64_t n) {
+    return a >= guest_base && a < guest_limit && n <= guest_limit - a;
+}
 
 static void *ptr(uint64_t a) { return (void *)RT_HOST(a); }
 
@@ -13,7 +27,7 @@ static uint64_t guest_ptr(const void *p) {
     return p ? (uint64_t)(uintptr_t)p - RT_MEM_BASE : 0;
 }
 
-// HOS uses OS write watch. Window users also have a software range mark.
+// The platform window and the zero-based HOS address space have separate watch setup.
 void hos_mark_guest_write(uint64_t dst, uint64_t n) {
     plat_win_mark_range(dst, n);
 #ifdef PLAT_HAS_SOFT_WATCH
@@ -22,44 +36,80 @@ void hos_mark_guest_write(uint64_t dst, uint64_t n) {
 #endif
 }
 
-static void h_copy(Cpu *c) {
-    uint64_t dst = c->x[0], n = c->x[2];
-    if (!n) return;
-    memmove(ptr(dst), ptr(c->x[1]), n);
+RT_SDK_LIBC(memmove) {
+    uint64_t dst = c->x[0], src = c->x[1], n = c->x[2];
+    if (!n) return 1;
+    // Leave long writes to the lifted loop, which publishes marks and polls as it goes.
+    if (n > 256 * 1024 || !in_guest(dst, n) || !in_guest(src, n)) return 0;
+    memmove(ptr(dst), ptr(src), n);
     hos_mark_guest_write(dst, n);
+    return 1;
 }
 
-static void h_memset(Cpu *c) {
+RT_SDK_LIBC(memcpy) { return hos_sdk_libc_memmove(c); }
+
+RT_SDK_LIBC(memset) {
     uint64_t dst = c->x[0], n = c->x[2];
-    if (!n) return;
+    if (!n) return 1;
+    if (n > 256 * 1024 || !in_guest(dst, n)) return 0;
     memset(ptr(dst), (unsigned char)c->x[1], n);
     hos_mark_guest_write(dst, n);
+    return 1;
 }
 
-static void h_memcmp(Cpu *c) {
-    c->x[0] = c->x[2] ? (uint32_t)memcmp(ptr(c->x[0]), ptr(c->x[1]), c->x[2]) : 0;
+// Host and SDK comparison routines may use different magnitudes for unequal inputs.
+RT_SDK_LIBC(memcmp) {
+    uint64_t a = c->x[0], b = c->x[1], n = c->x[2];
+    if (n && (!in_guest(a, n) || !in_guest(b, n) || memcmp(ptr(a), ptr(b), n))) return 0;
+    c->x[0] = 0;
+    return 1;
 }
 
-static void h_memchr(Cpu *c) {
-    c->x[0] = c->x[2] ? guest_ptr(memchr(ptr(c->x[0]), (unsigned char)c->x[1], c->x[2])) : 0;
+RT_SDK_LIBC(memchr) {
+    uint64_t a = c->x[0], n = c->x[2];
+    if (n && !in_guest(a, n)) return 0;
+    c->x[0] = n ? guest_ptr(memchr(ptr(a), (unsigned char)c->x[1], n)) : 0;
+    return 1;
 }
 
-static void h_strlen(Cpu *c) { c->x[0] = strlen(ptr(c->x[0])); }
-static void h_strnlen(Cpu *c) { c->x[0] = c->x[1] ? strnlen(ptr(c->x[0]), c->x[1]) : 0; }
-static void h_strcmp(Cpu *c) { c->x[0] = (uint32_t)strcmp(ptr(c->x[0]), ptr(c->x[1])); }
-static void h_strncmp(Cpu *c) {
-    c->x[0] = c->x[2] ? (uint32_t)strncmp(ptr(c->x[0]), ptr(c->x[1]), c->x[2]) : 0;
+RT_SDK_LIBC(strlen) {
+    uint64_t a = c->x[0];
+    if (!in_guest(a, 1)) return 0;
+    c->x[0] = strlen(ptr(a));
+    return 1;
 }
-static void h_strchr(Cpu *c) { c->x[0] = guest_ptr(strchr(ptr(c->x[0]), (unsigned char)c->x[1])); }
-static void h_strrchr(Cpu *c) { c->x[0] = guest_ptr(strrchr(ptr(c->x[0]), (unsigned char)c->x[1])); }
 
-GuestFn hos_libc_import(const char *name) {
-    static const struct { const char *name; GuestFn fn; } entries[] = {
-        {"memcpy", h_copy}, {"memmove", h_copy}, {"memset", h_memset}, {"memcmp", h_memcmp},
-        {"memchr", h_memchr}, {"strlen", h_strlen}, {"strnlen", h_strnlen}, {"strcmp", h_strcmp},
-        {"strncmp", h_strncmp}, {"strchr", h_strchr}, {"strrchr", h_strrchr},
-    };
-    for (size_t i = 0; i < sizeof entries / sizeof *entries; i++)
-        if (!strcmp(name, entries[i].name)) return entries[i].fn;
-    return NULL;
+RT_SDK_LIBC(strnlen) {
+    uint64_t a = c->x[0], n = c->x[1];
+    if (n && !in_guest(a, n)) return 0;
+    c->x[0] = n ? strnlen(ptr(a), n) : 0;
+    return 1;
+}
+
+RT_SDK_LIBC(strcmp) {
+    uint64_t a = c->x[0], b = c->x[1];
+    if (!in_guest(a, 1) || !in_guest(b, 1) || strcmp(ptr(a), ptr(b))) return 0;
+    c->x[0] = 0;
+    return 1;
+}
+
+RT_SDK_LIBC(strncmp) {
+    uint64_t a = c->x[0], b = c->x[1], n = c->x[2];
+    if (n && (!in_guest(a, n) || !in_guest(b, n) || strncmp(ptr(a), ptr(b), n))) return 0;
+    c->x[0] = 0;
+    return 1;
+}
+
+RT_SDK_LIBC(strchr) {
+    uint64_t a = c->x[0];
+    if (!in_guest(a, 1)) return 0;
+    c->x[0] = guest_ptr(strchr(ptr(a), (unsigned char)c->x[1]));
+    return 1;
+}
+
+RT_SDK_LIBC(strrchr) {
+    uint64_t a = c->x[0];
+    if (!in_guest(a, 1)) return 0;
+    c->x[0] = guest_ptr(strrchr(ptr(a), (unsigned char)c->x[1]));
+    return 1;
 }

@@ -59,7 +59,7 @@ static inline void ret_x(Cpu *c, uint64_t v) { c->x[0] = v; }
 static inline void ret_s(Cpu *c, float f) { uint32_t b; memcpy(&b, &f, 4); c->v[0] = b; }
 static inline void ret_d(Cpu *c, double d) { uint64_t b; memcpy(&b, &d, 8); c->v[0] = b; }
 
-GuestFn hos_libc_import(const char *name);   // a pure SDK libc function, or NULL
+void hos_sdk_libc_init(int enabled, uint64_t base, uint64_t limit);
 
 // ---- host functions (hostfn.c)
 // Every host function is a GuestFn at a synthetic address RT_HOSTFN_BASE + 16*i. It runs on the calling guest thread,

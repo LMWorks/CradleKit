@@ -140,6 +140,7 @@ class Emitted(unittest.TestCase):
         from cradlelift.gen import Emitter
 
         class Mod:
+            name = 'main'
             words = [0x1E202800, 0x1E200800, 0x1E203800, 0x1E201800,   # fadd, fmul, fsub, fdiv s0, s0, s0
                      0x1E204800,                                        # fmax: not made fast, so it ends the run
                      0x1E202800, 0x1E202800, 0x1E202800, 0x1E202800, 0xF9400000, 0x1E202800]   # ... ldr x0, [x0]

@@ -45,6 +45,10 @@ from .lifter import hx, mark_text
 from .module import Module
 from .options import Options
 
+# Only SDK definitions are candidates; game definitions and relocations keep their normal behavior.
+SDK_LIBC = frozenset(('memcpy', 'memmove', 'memset', 'memcmp', 'memchr', 'strlen', 'strnlen',
+                      'strcmp', 'strncmp', 'strchr', 'strrchr'))
+
 # A guest memory read or write in an instruction's C: the LD*/ST* accessors (plain, acquire/release, exclusive) and
 # the runtime's exclusive-monitor ones.
 LOAD = re.compile(r'\b(?:LD[A-Z]*\d*|rt_excl_load\w*|excl_load\w*)\(')
@@ -480,6 +484,8 @@ class Emitter:
         self.mod = mod
         self.opt = opt = opt or Options()
         self.hooks = hooks or {}
+        self.sdk_libc = {mod.base + off: name for name, info, section, off, _ in mod.nso.syms
+                         if name in SDK_LIBC and section and info & 0xf == 2} if mod.name == 'sdk' else {}
         self.guards = guards or {}     # {address: (set index, target, kind, register, action)} (patches.py `guard`)
         self.starts = starts
         self.patched = patched or {}   # {address: (set index, [replacement words])} (cradlelift/patches.py)
@@ -909,6 +915,13 @@ class Emitter:
             if pinned:
                 hook.extend(f'        {regs.param(r)} = {regs.cpu(r)};' for r in self.pin)
             hook.append('    }')
+        elif entry in self.sdk_libc:
+            symbol = self.sdk_libc[entry]
+            hook = ['#ifdef RT_HOS_LIBC', '    if (hos_sdk_libc_enabled) {']
+            if pinned:
+                hook.append('        RT_PIN_STORE(c);')
+            hook.append(f'        if (hos_sdk_libc_{symbol}(c)) return' + (' c->x[0];' if pinned else ';'))
+            hook += ['    }', '#endif']
 
         if all_labels:
             # An unresolved computed br re-enters the function through fb_<entry>, which switches on c->pc to any
@@ -1208,6 +1221,8 @@ def chunk_text(name, number, emitter, fns):
     hosts = sorted({emitter.hooks[a][1] for a, _ in fns if a in emitter.hooks})
     if hosts:
         protos += '#include "entry_hook.h"\n' + ''.join(f'RT_ENTRY_HOOK({h});\n' for h in hosts)
+    if any(a in emitter.sdk_libc and a not in emitter.hooks for a, _ in fns):
+        protos += '#ifdef RT_HOS_LIBC\n#include "sdk_libc.h"\n#endif\n'
     if emitter.uses_patches:
         protos += 'extern uint8_t rt_patch_on[];\n'
     if emitter.uses_setjmp:

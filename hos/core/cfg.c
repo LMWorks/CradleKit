@@ -33,7 +33,7 @@ static char store_path[PLAT_PATH_MAX * 3];
 // row.
 static const CfgMeta metas[] = {
     {"HOT_SAMPLE", "0", "0|1", RESTART},             // Windows x64 guest thread sampling
-    {"HLE_LIBC", "1", "0|1", RESTART},              // bind pure SDK libc imports to the host CRT
+    {"HLE_LIBC", "1", "0|1", RESTART},              // fast paths at lifted SDK libc entries
     {"CONSOLE", "1", "0|1", RESTART},                 // keep the console window of a game run
     {"TIMER_1MS", "1", "0|1", RESTART},               // 1 ms timer resolution for timed guest waits
     {"METAL_HUD", "0", "0|1", RESTART},               // macOS: Apple's Metal performance HUD (frame rate, times) on the window

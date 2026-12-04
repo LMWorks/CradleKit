@@ -41,16 +41,12 @@ int main(void) {
     uint64_t sdk = mods[2].pub.base + 64;
     Elf64Rela reloc[] = {{0, (1ull << 32) | R_JUMP_SLOT, 0}, {8, (1ull << 32) | R_GLOB_DAT, 0},
                          {16, (1ull << 32) | R_ABS64, 0}, {24, (1ull << 32) | R_ABS64, 4}};
-    for (hle_libc = 0; hle_libc <= 1; hle_libc++) {
-        memset(plain, 0, sizeof plain);
-        memset(jump, 0, sizeof jump);
-        for (int i = 0; i < nmods; i++) {
-            relocate_table(&mods[i], reloc, sizeof reloc / sizeof reloc[0]);
-            T_EQ_U64(image[i][0], hle_libc && i != 2 ? RT_HOSTFN_BASE : sdk);
-            T_EQ_U64(image[i][1], sdk);
-            T_EQ_U64(image[i][2], sdk);
-            T_EQ_U64(image[i][3], sdk + 4);
-        }
+    for (int i = 0; i < nmods; i++) {
+        relocate_table(&mods[i], reloc, sizeof reloc / sizeof reloc[0]);
+        T_EQ_U64(image[i][0], sdk);
+        T_EQ_U64(image[i][1], sdk);
+        T_EQ_U64(image[i][2], sdk);
+        T_EQ_U64(image[i][3], sdk + 4);
     }
     override = observer = explicit_hook;
     memset(plain, 0, sizeof plain);

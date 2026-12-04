@@ -91,30 +91,32 @@ transactions) as `hos/tests/`. `engines/README.md` says how engine-wide fixes (U
 ### SDK libc imports and game entry hooks
 
 `HLE_LIBC` defaults to `1`. Set `HLE_LIBC = 0` in the settings file or pass `--set HLE_LIBC=0` to use the lifted SDK
-implementation.
-The loader binds game imports of memcpy, memmove, memset, memcmp, memchr, strlen, strnlen, strcmp, strncmp, strchr
-and strrchr when the SDK supplies the definition. Only PLT calls (JUMP_SLOT relocations) bind to the host-function
-window. GLOB_DAT and ABS64 relocations keep the guest address, so a game's imported function pointer compares equal
-to the SDK's. SDK-internal calls and game-provided definitions retain normal resolution. Explicit host overrides
-and PLT observers have precedence.
+implementation. A HOS port regenerates its SDK and compiles its lifted code with `-DRT_HOS_LIBC` to link the hooks.
+The lifter puts the fast paths in the SDK definitions of memcpy, memmove, memset, memcmp, memchr, strlen, strnlen,
+strcmp, strncmp, strchr and strrchr. Calls through the PLT, function pointers and direct calls into those entries
+all reach the same code. The loader writes the original guest address to JUMP_SLOT, GLOB_DAT and ABS64
+relocations. Explicit host overrides, PLT observers and game-defined entry hooks keep precedence.
+
+The hooks can fall through to lifted code. Comparisons that find a difference let the SDK return its exact
+integer result. Explicit byte ranges outside the HOS guest address limits also fall through. Copies and fills over
+256 KiB use the lifted implementation to keep its intermediate write marks and interrupt polls.
 
 The handlers use `RT_HOST` on access and return guest addresses. Copy, move and fill mark the full guest destination
 range after writing through `hos_mark_guest_write(dst, size)` (also available to game hooks in `cradlehos/hos.h`).
-Zero-length operations touch no pages. The OS watches ordinary HOS writes. The software window
-uses `plat_win_mark_range`. When the zero-based HOS soft-watch backend is present,
+Zero-length operations touch no pages. The platform window uses `plat_win_mark_range`. When the zero-based
+HOS soft-watch backend is present,
 `PLAT_HAS_SOFT_WATCH` enables a second mark using the original guest destination. The HOS table indexes guest
 addresses directly, including when `RT_MEM_BASE` is nonzero. Bulk marks cover all pages independently of the
 GPU page filter for short lifted stores.
 
-A game that builds `hos/core/*.c` picks up libc HLE on a runtime rebuild. To supply game or engine replacements,
-add `hook` rows to the game's lifter table, regenerate the selected modules and link the matching
+To supply game or engine replacements, add `hook` rows to the game's lifter table, regenerate the selected modules and link the matching
 `RT_ENTRY_HOOK(name)` definitions from `lift/rt/entry_hook.h`. See the lifter README for the selector syntax and ABI.
 
 The standalone loader relocation fixture links the loader directly. On macOS, after building the kit library:
 
 ```sh
 clang -O1 -Wl,-dead_strip -Ihos/core -Ihos/include -Ilift/rt -Iinclude -Itests \
-    hos/tests/standalone/t_hos_libc_bind.c hos/core/libc_hle.c src/window.c \
+    hos/tests/standalone/t_hos_libc_bind.c \
     build/darwin/libcradlekit.a -framework CoreFoundation -o "$TMPDIR/t_hos_libc_bind"
 "$TMPDIR/t_hos_libc_bind"
 ```

@@ -10,7 +10,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner
 import sample
-from cradlelift import patches
+from cradlelift import gen, patches
+from cradlelift.options import Options
 from cradlelift.module import Module
 from cradlelift.nso import R_AARCH64_JUMP_SLOT
 
@@ -65,6 +66,24 @@ class EntryHook(unittest.TestCase):
                 self.assertEqual(code, 0, msg)
                 chunks = ''.join(p.read_text() for p in (out / 'main').glob('main_0*.c'))
                 self.assertEqual(chunks.count('__atomic_load_n(&rt_patch_on[0]'), 1)
+
+    def test_sdk_entry_has_optional_fast_path(self):
+        img, syms = sample.build(SRC)
+        caller, target = syms['fn_call'], syms['fn_target']
+        path = sample.nso(img, [caller - sample.BASE, target - sample.BASE])
+        for module in ('sdk', 'main'):
+            mod = Module(module, path, sample.BASE)
+            mod.nso.syms = [('memcpy', 0x12, 1, target - sample.BASE, 8)]
+            for abi in ('c', 'pinned'):
+                emitter = gen.Emitter(mod, {caller, target}, opt=Options(abi=abi))
+                text = gen.chunk_text(module, 0, emitter, [(caller, target), (target, target + 8)])
+                self.assertIn(f'f_{target:x}(c', text)
+                if module == 'sdk':
+                    self.assertIn('#include "sdk_libc.h"', text)
+                    result = ' c->x[0]' if abi == 'pinned' else ''
+                    self.assertIn(f'if (hos_sdk_libc_memcpy(c)) return{result};', text)
+                else:
+                    self.assertNotIn('hos_sdk_libc_memcpy', text)
 
 
 class ImportHook(unittest.TestCase):

@@ -42,6 +42,7 @@ def main(argv=None):
     g.add_argument('--mods', type=Path, help='code mods folder (options.code_mods; default: mods/ beside --exefs)')
     g.add_argument('--image', type=Path, help='the enabled code mods\' bytes, JSON (options.code_mods)')
     g.add_argument('--no-hot-list', action='store_true', help='ignore the profile\'s hot_functions list')
+    g.add_argument('--no-played-list', action='store_true', help='apply reg_locals without the played_functions filter')
     g.add_argument('--no-manifest-options', action='store_true',
                    help='leave the profile name and changed options out of manifest.json (as the originals)')
     lo = sub.add_parser('layout', help='print the module bases')
@@ -79,6 +80,8 @@ def main(argv=None):
         return 0
     if a.no_hot_list:
         prof.hot_functions = None
+    if a.no_played_list:
+        prof.played_functions = None
     return gen.run(prof, a.exefs, a.out, jobs=a.jobs, limit=a.limit, chunk_fns=a.chunk_fns,
                    chunk_bytes=a.chunk_bytes, big_fn=a.big_fn,
                    modules=a.modules.split(',') if a.modules else None, mods_dir=a.mods, image_path=a.image,
@@ -94,9 +97,10 @@ def check(prof, exefs):
     from .gen import ExeFS, Module
     print(f'profile {prof.name}: patches {prof.patches or "(none)"}, modules {", ".join(prof.modules) or "(all)"}, '
           f'{len(prof.build_ids)} build ids')
-    if prof.hot_functions is not None:
-        entries = function_list.load(prof.hot_functions)
-        print(f'  hot functions: {sum(map(len, entries.values()))} entries')
+    for label, path in (('hot', prof.hot_functions), ('played', prof.played_functions)):
+        if path is not None:
+            entries = function_list.load(path)
+            print(f'  {label} functions: {sum(map(len, entries.values()))} entries')
     if exefs is None:
         names = prof.modules or ['main', 'subsdk0', 'sdk']
         mods = [(n, prof.window.base + prof.window.module_offset + i * 0x2000_0000, 0x1000_0000)

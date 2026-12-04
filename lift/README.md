@@ -61,6 +61,10 @@ contains one `module+0xoffset` per line, relative to that module's base. Blank l
 The per-module manifest names those translation units in `hot_chunks`. Game builds compile them at `-O2` and use
 their ordinary optimization level for the rest. Omit the list or pass `gen --no-hot-list` to disable the split.
 
+`played_functions` accepts the same file format. With that list, `reg_locals` applies only to listed entries.
+Registers required by the pinned calling convention still follow that convention. Without a list, or with
+`gen --no-played-list`, the register budget applies to all eligible functions.
+
 Table rows (`cradlelift/patches.py`, which documents the format): `set`, `site` (replacement words behind a run-time
 switch), `span` (Orbitals: words skipped whole behind a switch), `guard` (DKB: a run-time pointer check that branches
 away), `spin` (spin-wait back-edges through `rt_spin_gate`), `match` (an engine rule's sites, found by function
@@ -119,7 +123,7 @@ are the fixes; a game's real choices are set in its profile.
 
 | Option | Default | DKB now | Orbitals now | What it is |
 |---|---|---|---|---|
-| `reg_locals` | 10 | 10 | 6 | Registers in C locals; 10 measured faster on Bananza, Orbitals unmeasured at 10 |
+| `reg_locals` | 10 | 10 | Game profile | Register budget for C locals, optionally restricted by a played-function list |
 | `callee_saved_trust` | true | true | true | Trust AAPCS64 across calls (false: debugging) |
 | `stlr` | `seq_cst` | `release` | `seq_cst` | STLR as a seq_cst store (XCHG on x86) so STLR;LDAR stays ordered as on ARM. A fix DKB lacks |
 | `cntfrq` | `rt_tick_hz()` | `19200000ull` | `RT_TICK_HZ` | CNTFRQ_EL0. DKB's constant is Switch 1's rate, wrong for Bananza (31.25 MHz); Bananza 458752 never reads it |

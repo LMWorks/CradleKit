@@ -72,7 +72,7 @@ KEEP_PIN = CALLEE_SAVED | {30}
 # (300 hot TotK functions: fewest instructions and memory operands at 4-6). Bananza's hot job-worker functions are
 # long (1.0.0 main's f_7000004180: 9,000 lines of C) and keep more registers busy: over six alternating 60 s runs of
 # a player's save (tutorial-cave scenario) 10 gave 59.2 fps on average (58.3 to 59.6) against 58.8 at 6 (58.5 to
-# 59.2). TotK and Orbitals are unmeasured at 10; options.reg_locals = 6 gives their output.
+# 59.2). Set options.reg_locals = 6 to reproduce the older six-register profiles.
 LOCALS = 10
 
 

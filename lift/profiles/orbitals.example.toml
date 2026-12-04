@@ -4,7 +4,7 @@ name = "orbitals"
 # patches = "orbitals-v1.patches"
 
 [options]
-reg_locals = 6                      # Orbitals' value; 10 (the default) is unmeasured there
+reg_locals = 6                      # legacy profile budget
 cntfrq = "RT_TICK_HZ"               # Orbitals' runtime: 31.25 MHz, Switch 2
 setjmp = "owner"                    # Orbitals' runtime: sjlj.c, rt_sj_owner / rt_sj_resume
 marker = "ORBITALS_RECOMP_GENERATED_FROM_GAME_CODE"

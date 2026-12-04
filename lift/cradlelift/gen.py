@@ -475,7 +475,8 @@ def setjmp_owners(mod, starts):
 class Emitter:
     """C for the functions of one module. starts is the set of every function start of the module."""
 
-    def __init__(self, mod, starts, patched=None, opt=None, spins=None, guards=None, spanned=None, hooks=None):
+    def __init__(self, mod, starts, patched=None, opt=None, spins=None, guards=None, spanned=None, hooks=None,
+                 played=None):
         self.mod = mod
         self.opt = opt = opt or Options()
         self.hooks = hooks or {}
@@ -485,6 +486,7 @@ class Emitter:
         self.spins = spins or {}       # {spin wait back-edge: its head} (patches.py `spin`)
         self.spanned = spanned or {}   # {span start: (set index, span end)} (skipped whole when the set is on)
         self.reg_locals = opt.reg_locals   # cradlelift/regs.py: registers per function in C locals
+        self.played = played             # module offsets, or None to allow locals in every function
         self.kept = regs.CALLEE_SAVED if opt.callee_saved_trust else frozenset()   # not reloaded after a call
         # options.abi = 'pinned': the registers passed as arguments (regs.py "Pinned ABI"); () for the C convention
         self.pin = tuple(regs.PIN_ORDER[:opt.abi_regs]) if opt.abi == 'pinned' else ()
@@ -838,8 +840,10 @@ class Emitter:
         # An unresolved computed br re-enters the function through fb_<entry>, a C function of its own, which local
         # flags would not survive; such functions keep NZCV in c->nzcv.
         # The same holds for registers in locals (cradlelift/regs.py): fb_<entry> keeps them in the Cpu too.
+        reg_count = self.reg_locals if self.played is None or entry - mod.base in self.played else 0
         local = not all_labels
-        spill, reload, reload_call = (regs.SPILL, regs.RELOAD, regs.RELOAD_CALL) if local else ('', '', '')
+        reg_local = local and bool(reg_count or self.pin)
+        spill, reload, reload_call = (regs.SPILL, regs.RELOAD, regs.RELOAD_CALL) if reg_local else ('', '', '')
         # options.abi = 'pinned' (regs.py "Pinned ABI"): calls and tail calls pass the pinned registers as arguments
         # and spill only the other locals, a return stores the pinned caller-saved ones but X0, which it returns. A
         # function without locals works on the Cpu: it passes the pinned registers from there, and puts the pinned
@@ -1106,7 +1110,7 @@ class Emitter:
                 emit(n, '    ' + jump(end, n))
             else:
                 emit(n, f'    {spill}rt_udf(c, {hx(end)});')
-        if local:
+        if reg_local:
             texts = [''] * (n + 1)
             for i, line in body:
                 if i is not None:
@@ -1117,7 +1121,7 @@ class Emitter:
                      and entry + 4 * i not in self.guards
                      and (ins.kind in ('bl', 'blr') or (ins.kind == 'op' and regs.RELOAD in texts[i]))}
             calls = {i for i in clean if insns[i].kind in ('bl', 'blr')}
-            rp = regs.plan(texts, succ, clean, self.reg_locals, self.kept, self.pin, calls)
+            rp = regs.plan(texts, succ, clean, reg_count, self.kept, self.pin, calls)
             if rp.regs:
                 out.append('    ' + rp.decl())
             self.stats['local_reg_functions'] += bool(rp.regs)
@@ -1308,12 +1312,13 @@ def _retry(fn, *args):
 _W = {}  # worker state: 'mods' {name: (path, base)}, 'starts' {name: sorted array}, 'emitters' {name: Emitter}
 
 
-def _worker_init(mods, starts, table, opt, image=None):
+def _worker_init(mods, starts, table, opt, image=None, played=None):
     _W['mods'] = mods
     _W['starts'] = starts
     _W['patches'] = table
     _W['opt'] = opt
     _W['image'] = image or {}   # {module: [(offset, bytes)]}: enabled code mods (options.code_mods)
+    _W['played'] = played
     _W['emitters'] = {}
 
 
@@ -1322,11 +1327,13 @@ def _emitter(name):
     if e is None:
         path, base = _W['mods'][name]
         mod = Module(name, path, base, 'c', _W['image'].get(name, ()), _W['opt'])
+        played = _W['played']
         e = _W['emitters'][name] = Emitter(mod, set(_W['starts'][name].tolist()),
                                            _W['patches'].for_module(name, base), _W['opt'],
                                            spins=_W['patches'].spins_for(name, base),
                                            guards=_W['patches'].guards_for(name, base),
-                                           spanned=_W['patches'].spans_for(name, base), hooks=_W['patches'].hooks.get(name))
+                                           spanned=_W['patches'].spans_for(name, base), hooks=_W['patches'].hooks.get(name),
+                                           played=None if played is None else played.get(name, ()))
     return e
 
 
@@ -1410,6 +1417,7 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
     could not be written."""
     opt = profile.options
     hot = function_list.load(profile.hot_functions) if profile.hot_functions is not None else {}
+    played = function_list.load(profile.played_functions) if profile.played_functions is not None else None
     t0 = time.perf_counter()
     exefs, out = Path(exefs), Path(out)
     fs = ExeFS(exefs)   # a folder or a .nup package, read in place
@@ -1495,7 +1503,7 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
     ctx = mp.get_context('spawn')
     jobs, why = pick_jobs(jobs)
     print(f'emitting with {jobs} workers ({why})', file=sys.stderr, flush=True)
-    with ctx.Pool(jobs, initializer=_worker_init, initargs=(paths, starts_abs, table, opt, image)) as pool:
+    with ctx.Pool(jobs, initializer=_worker_init, initargs=(paths, starts_abs, table, opt, image, played)) as pool:
         for i, r in enumerate(pool.imap_unordered(_emit_chunk, [t for _, t in tasks], chunksize=1)):
             results[r['module']].append(r)
             if r['error']:

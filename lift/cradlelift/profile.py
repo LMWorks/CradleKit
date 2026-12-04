@@ -33,7 +33,7 @@ from .layout import CURRENT, Window
 from .nso import Nso
 from .options import Options, OptionError
 
-KEYS = {'name', 'patches', 'modules', 'build_ids', 'layout', 'options', 'hot_functions'}
+KEYS = {'name', 'patches', 'modules', 'build_ids', 'layout', 'options', 'hot_functions', 'played_functions'}
 LAYOUT_KEYS = {'base', 'module_offset', 'align', 'limit', 'packing', 'rtld_args'}
 
 
@@ -46,6 +46,7 @@ class Profile:
     window: Window = CURRENT
     options: Options = field(default_factory=Options)
     hot_functions: Path | None = None
+    played_functions: Path | None = None
 
     def check_build_ids(self, fs):
         """Stop when a module named in [build_ids] is missing from the ExeFS or is another build."""
@@ -102,7 +103,8 @@ def load(path):
                 build_ids=dict(d.get('build_ids', {})),
                 window=Window(**lay) if lay else CURRENT,
                 options=Options.from_dict(opts, f'{path} [options]'),
-                hot_functions=(path.parent / d['hot_functions']) if 'hot_functions' in d else None)
+                hot_functions=(path.parent / d['hot_functions']) if 'hot_functions' in d else None,
+                played_functions=(path.parent / d['played_functions']) if 'played_functions' in d else None)
     if p.patches is not None and not p.patches.is_file():
         raise OptionError(f'{path}: patch table {p.patches} not found')
     return p

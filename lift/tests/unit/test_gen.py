@@ -179,6 +179,23 @@ class Gen(unittest.TestCase):
         self.assertFalse((mod / hot).exists())
         self.assertIn(callee, (mod / 'main_0000.c').read_text())
 
+    def test_played_regs(self):
+        out = self.lift('played', '')
+        prof = profile.load(sample.WORK / 'played.toml')
+        before = self.text(out)
+        prof.played_functions = sample.WORK / 'played-functions.txt'
+        prof.played_functions.write_text(f'main+{self.syms["callee"] - sample.BASE:#x}\n')
+        self.assertEqual(gen.run(prof, self.exefs, out, jobs=1), 0)
+        after = self.text(out)
+        callee = f'void f_{self.syms["callee"]:x}(Cpu *c) {{'
+        self.assertEqual(before.split(callee)[1], after.split(callee)[1])
+        self.assertIn('uint64_t x6 = c->x[6]', after)
+        self.assertNotIn('uint64_t x0 = c->x[0]', after)
+        mod = out / 'main'
+        self.assertEqual(json.loads((mod / 'manifest.json').read_text())['stats']['local_flag_functions'],
+                         2)
+        self.compile(out)
+
     def test_legacy_dkb_forms(self):
         out = self.lift('dkb', 'stlr = "release"\ncntfrq = "19200000ull"\nloop_barrier = false\nsetjmp = "callsite"\n'
                                'tool_name = "recomp"\n')

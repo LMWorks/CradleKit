@@ -87,3 +87,33 @@ From DKB Recomp's runtime, in the order they are needed: the Vulkan back end (wi
 shaders through `gfx/shader`),
 the movie decoders beyond H.264 + AAC in CPU output (`services/ov_movie.c`: VP9, the native texture mode; `nn::codec`'s GPU route, `GetDecoderImagePoolNativeImageHandle`, in `services/ov_codec_video.c`), the software keyboard on `io/`, the probes that were game-free (kernel, IPC, the fs save
 transactions) as `hos/tests/`. `engines/README.md` says how engine-wide fixes (Unity) will be found.
+
+### SDK libc imports and game entry hooks
+
+`HLE_LIBC` defaults to `1`. Use `HLE_LIBC = 0` in the settings file, `--set HLE_LIBC=0`, or the game's prefixed
+environment variable (Orbitals uses `ORBITALS_HLE_LIBC=0`) and restart to compare the lifted SDK implementation.
+The loader binds game imports of memcpy, memmove, memset, memcmp, memchr, strlen, strnlen, strcmp, strncmp, strchr
+and strrchr when the SDK supplies the definition. Only PLT calls (JUMP_SLOT relocations) bind to the host-function
+window. GLOB_DAT and ABS64 relocations keep the guest address, so a game's imported function pointer compares equal
+to the SDK's. SDK-internal calls and game-provided definitions retain normal resolution. Explicit host overrides
+and PLT observers have precedence.
+
+The handlers use `RT_HOST` on access and return guest addresses. Copy, move and fill mark the full guest destination
+range after writing through `hos_mark_guest_write(dst, size)` (also available to game hooks in `cradlehos/hos.h`).
+Zero-length operations touch no pages. The OS watches ordinary HOS writes. The software window
+uses `plat_win_mark_range`. When the zero-based HOS soft-watch backend is present,
+`PLAT_HAS_SOFT_WATCH` enables a second mark using the original guest destination. The HOS table indexes guest
+addresses directly, including when `RT_MEM_BASE` is nonzero. Bulk marks cover all pages independently of the
+GPU page filter for short lifted stores.
+
+A game that builds `hos/core/*.c` picks up libc HLE on a runtime rebuild.
+
+
+The standalone loader relocation fixture links the loader directly. On macOS, after building the kit library:
+
+```sh
+clang -O1 -Wl,-dead_strip -Ihos/core -Ihos/include -Ilift/rt -Iinclude -Itests \
+    hos/tests/standalone/t_hos_libc_bind.c hos/core/libc_hle.c src/window.c \
+    build/darwin/libcradlekit.a -framework CoreFoundation -o "$TMPDIR/t_hos_libc_bind"
+"$TMPDIR/t_hos_libc_bind"
+```

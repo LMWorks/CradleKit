@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cfg.h"
 #include "fs.h"
 #include "host.h"
 #include "cradlehos/hos.h"
@@ -33,7 +34,7 @@ typedef struct { uint32_t name; uint8_t info, other; uint16_t shndx; uint64_t va
 typedef struct { uint64_t off, info; int64_t addend; } Elf64Rela;
 
 // How a symbol of a relocation was bound.
-enum { RES_UNSET, RES_GUEST, RES_OVERRIDE, RES_OBSERVER, RES_WEAK, RES_STUB };
+enum { RES_UNSET, RES_GUEST, RES_LIBC, RES_OVERRIDE, RES_OBSERVER, RES_WEAK, RES_STUB };
 typedef struct { uint64_t value; uint8_t kind; } Res;
 
 typedef struct {
@@ -57,8 +58,8 @@ typedef struct {
 } Mod;
 
 static Mod mods[MOD_MAX];
-static int nmods;
-static uint64_t identity_refs, stubs;
+static int nmods, hle_libc;
+static uint64_t identity_refs, stubs, libc_bindings;
 static int *ovr_used, *obs_used;   // per linked table entry, plus probe overrides counted separately
 static PlatMutex plt_lock = PLAT_MUTEX_INIT;
 
@@ -356,7 +357,8 @@ static Res resolve(Mod *m, uint32_t si, int jump) {
     if (cache->kind != RES_UNSET) return *cache;
     const char *name = sym_name(m, si);
     uint64_t own = sym_defined(m, si) ? m->pub.base + m->syms[si].value : 0;
-    uint64_t guest = own && (m->syms[si].info >> 4) == STB_LOCAL ? own : find_symbol(name, NULL);
+    int provider = -1;
+    uint64_t guest = own && (m->syms[si].info >> 4) == STB_LOCAL ? own : find_symbol(name, &provider);
     if (!guest) guest = own;
     GuestFn f;
     Res r;
@@ -366,6 +368,10 @@ static Res resolve(Mod *m, uint32_t si, int jump) {
     } else if ((f = hostfn_override(name))) {
         r = (Res){hostfn_register(name, f), RES_OVERRIDE};
         mark_used(0, name);
+    } else if (jump && hle_libc && !sym_defined(m, si) && provider >= 0 && strcmp(m->pub.name, "rtld") &&
+               strcmp(m->pub.name, "sdk") && !strcmp(mods[provider].pub.name, "sdk") &&
+               (f = hos_libc_import(name))) {
+        r = (Res){hostfn_register(name, f), RES_LIBC};
     } else if (guest) {
         r = (Res){guest, RES_GUEST};
     } else if ((m->syms[si].info >> 4) == STB_WEAK) {
@@ -399,6 +405,7 @@ static void relocate_table(Mod *m, const Elf64Rela *r, uint64_t n) {
             if (sym_defined(m, si)) m->sym_own++;
             else m->sym_import++;
             Res s = resolve(m, si, type == R_JUMP_SLOT);
+            if (s.kind == RES_LIBC) libc_bindings++;
             v = s.kind == RES_WEAK ? 0 : s.value + (type == R_JUMP_SLOT ? 0 : (uint64_t)r[i].addend);
         }
         ST64(base + r[i].off, v);
@@ -479,6 +486,7 @@ void ldr_load(const char *exefs_dir) {
     if (rt_layout_count > MOD_MAX) rt_fatal("loader: %d modules in the layout", rt_layout_count);
     for (int i = 0; i < rt_layout_count; i++) load_module(&mods[i], exefs_dir, &rt_layout[i]);
     nmods = rt_layout_count;
+    hle_libc = cfg_bool("HLE_LIBC");
     ovr_used = calloc(hostfn_table_size(0) + 1, sizeof(int));
     obs_used = calloc(hostfn_table_size(1) + 1, sizeof(int));
     for (int i = 0; i < nmods; i++) {
@@ -490,6 +498,8 @@ void ldr_load(const char *exefs_dir) {
         count_imports(&mods[i]);
         mods[i].pub.ctor_flag = decode_ctor_flag(&mods[i]);
     }
+    rt_log("loader: SDK libc HLE %s (%llu import relocations)", hle_libc ? "enabled" : "disabled",
+           (unsigned long long)libc_bindings);
     verify_identity();
     for (int i = 0; i < nmods; i++) seal(&mods[i]);
     for (int i = 0; i < nmods; i++) {

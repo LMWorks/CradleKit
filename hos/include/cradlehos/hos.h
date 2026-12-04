@@ -68,6 +68,9 @@ uint32_t hos_tick_hz(void);
 int hos_cores(void);
 uint64_t hos_app_pool(void);
 
+// After a host hook writes guest memory, publish its complete guest address range to the write tracker.
+void hos_mark_guest_write(uint64_t dst, uint64_t size);
+
 // The executable's entry: parses the command line, reserves the guest address space, loads the modules and runs the
 // game (or one of the probes). Returns the exit code of a probe; a game run ends the process itself.
 int hos_main(int argc, char **argv);

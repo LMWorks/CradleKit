@@ -594,6 +594,7 @@ static inline void plat_gpu_mark_store(uint64_t addr, uint64_t size) {
 }
 
 // Marks for a zero-based address space backed by the dirty table, without plat_win_init.
+#define PLAT_HAS_SOFT_WATCH 1
 void plat_mark_host_enable(uint64_t span);
 void plat_mark_host_write(const void *dst, uint64_t size);
 void plat_mark_discard(uint64_t addr, uint64_t size);  // decommitted page-aligned range

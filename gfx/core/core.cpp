@@ -179,7 +179,7 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
             core_log(c, "core: prebuild: program %s came back as %s", h.c_str(), hex16(p->hash).c_str());
         if (!marker.empty())
             if (FILE *f = fopen(marker.c_str(), "w")) fprintf(f, "%s\n", h.c_str()), fclose(f);
-        int ok = programs_ready(c->progs, pid, 1);
+        int ok = programs_ready(c->progs, p, 1);
         if (!marker.empty()) plat_file_delete(marker.c_str());
         prebuild_add(c, ok ? &CgCorePrebuildStats::programs_built : &CgCorePrebuildStats::programs_failed);
         if (ok) ids[h] = pid;

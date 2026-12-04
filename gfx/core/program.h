@@ -108,7 +108,8 @@ void programs_release(Programs *ps, uint32_t id);
 void programs_summaries(Programs *ps, std::vector<const ProgramSummary *> &out);
 Program *programs_get(Programs *ps, uint32_t id);
 // sync: build it now on this thread if it is still pending (replays, shots)
-int programs_ready(Programs *ps, uint32_t id, int sync);
+extern const bool submit_fast_path;
+int programs_ready(Programs *ps, Program *p, int sync);
 void programs_depth_mode(Programs *ps, int zero);
 void programs_counts(Programs *ps, uint64_t *ready, uint64_t *pending, uint64_t *failed);
 // The program with this hash (Program::hash), 0: none

@@ -366,7 +366,7 @@ void apply(Enc &e, const CgRecHdr *h) {
     }
 }
 
-void set_dynamic(Enc &e) {
+void set_dynamic(Enc &e, const Program *p = nullptr) {
     Vk *v = e.v;
     VkCommandBuffer cb = e.cb;
     State &s = e.s;
@@ -418,7 +418,7 @@ void set_dynamic(Enc &e) {
     }
     if (d & D_MASK) {
         // (within the components the program's pixel stage writes: Vulkan leaves the others undefined, NVN keeps them)
-        const Program *p = programs_get(e.b->progs, e.s.program);
+        if (!p || !submit_fast_path) p = programs_get(e.b->progs, e.s.program);
         const uint32_t chmask = s.chmask & program_colors(p ? &p->sum : nullptr);
         VkColorComponentFlags m[8];
         for (int i = 0; i < 8; i++) m[i] = chmask >> (4 * i) & 0xf;
@@ -657,6 +657,7 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
     VkWriteDescriptorSet *w = wr.w;
     VkDescriptorBufferInfo *bi = wr.bi;
     uint32_t &n = wr.n;
+    // Vulkan guarantees a power-of-two uniform buffer offset alignment.
     uint64_t maxu = v->props.limits.maxUniformBufferRange, align = v->props.limits.minUniformBufferOffsetAlignment;
     for (uint32_t i = 0; i < r->resource_count; i++) {
         if (n >= Writes::CAP) {
@@ -682,7 +683,7 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
                 uint8_t *m = vk_staging(v, size + ua, &so, SM_STAGE_INLINE);
                 if (!m && !sb.answers.empty()) { wr.bad = 1; return; }
                 if (m) {
-                    uint64_t at = (so + ua - 1) / ua * ua;
+                    uint64_t at = submit_fast_path ? (so + ua - 1) & ~(ua - 1) : (so + ua - 1) / ua * ua;
                     memcpy(m + (at - so), k->data, size);
                     b = {v->staging, at, size};
                     if (st == CG_STAGE_CS && bank == 0) e.cs_c0_buf = v->staging, e.cs_c0_off = at, e.cs_c0_size = size;
@@ -692,7 +693,7 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
                 VkBuffer buf;
                 VkDeviceSize off;
                 if (u.size && buf_of(v, u.addr, u.size, &buf, &off)) {
-                    if (off % align) e.unsupported++;
+                    if (submit_fast_path ? off & (align - 1) : off % align) e.unsupported++;
                     else b = {buf, off, u.size < maxu ? u.size : maxu};
                 } else if (u.size) {
                     no_pool(v, "uniform buffer", u.addr);
@@ -769,7 +770,7 @@ void viewport_count(Enc &e, const VkProg *vp) {
 int bind_program(Enc &e, Program **out) {
     Program *p = programs_get(e.b->progs, e.s.program);
     static int told;
-    if (!p || !programs_ready(e.b->progs, e.s.program, must_draw(e))) {
+    if (!p || !programs_ready(e.b->progs, p, must_draw(e))) {
         if (told++ < 4) vk_log(e.v, "core: draw skipped: program %u %s", e.s.program, p ? (p->state == PROG_FAILED ? p->why : "not ready") : "unknown");
         return 0;
     }
@@ -782,7 +783,7 @@ int bind_program(Enc &e, Program **out) {
         e.bound_program = e.s.program;
         e.dirty |= D_VERTEX | D_MASK;   // (the write mask: within its pixel stage's outputs)
     }
-    *out = texel_program(e, p);
+    *out = p;
     return 1;
 }
 
@@ -1349,7 +1350,7 @@ int gs_prestep(Enc &e, const std::vector<Item> &items, size_t begin, const Pass 
             continue;
         }
         Program *p = programs_get(e.b->progs, e.s.program);
-        if (!p || !p->emulated || !programs_ready(e.b->progs, e.s.program, must_draw(e))) continue;
+        if (!p || !p->emulated || !programs_ready(e.b->progs, p, must_draw(e))) continue;
         const VkProg *vp = (const VkProg *)p->be;
         const int prim = h->op == CG_REC_DRAW ? ((const CgRecDraw *)(h + 1))->prim : ((const CgRecDrawIdx *)(h + 1))->prim;
         int ok;
@@ -1451,7 +1452,7 @@ int dispatch(Enc &e, const CgRecHdr *h) {   // 1: work recorded
     e.dispatches++;
     // Always wait for compute shaders in async mode: compute dispatches populate GPU state and CPU readbacks
     // (culling, indirect args, DistanceField readback counts) that cannot be skipped without leaving stale memory.
-    VkProg *vp = p && p->st[CG_STAGE_CS].present && programs_ready(e.b->progs, e.s.cprogram, 1) ? (VkProg *)p->be : nullptr;
+    VkProg *vp = p && p->st[CG_STAGE_CS].present && programs_ready(e.b->progs, p, 1) ? (VkProg *)p->be : nullptr;
     if (vp) {
         p = texel_program(e, p, d);
         vp = (VkProg *)p->be;
@@ -1506,11 +1507,12 @@ int dispatch(Enc &e, const CgRecHdr *h) {   // 1: work recorded
 }
 
 void draw(Enc &e, const CgRecHdr *h) {
-    Program *p;
-    if (!e.in_pass || !bind_program(e, &p)) {
+    Program *base;
+    if (!e.in_pass || !bind_program(e, &base)) {
         e.b->draws_skipped++;
         return;
     }
+    Program *p = texel_program(e, base);
     VkProg *vp = (VkProg *)p->be;
     int prim = h->op == CG_REC_DRAW ? ((const CgRecDraw *)(h + 1))->prim
              : h->op == CG_REC_DRAW_IDX ? ((const CgRecDrawIdx *)(h + 1))->prim : ((const CgRecDrawIdxInd *)(h + 1))->prim;
@@ -1572,7 +1574,7 @@ void draw(Enc &e, const CgRecHdr *h) {
     if (pl && pl != e.bound_pipe) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl), e.bound_pipe = pl;
     if (prim != e.s.prim) vkCmdSetPrimitiveTopology(e.cb, topo), e.s.prim = prim;
     viewport_count(e, vp);
-    set_dynamic(e);
+    set_dynamic(e, base);
     if (standin) {   // no vertex input: the stage pulls its attributes from the streams as storage buffers
         if (!pull_bind(e, p)) {
             e.b->draws_skipped++;
@@ -1787,8 +1789,9 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
     if (!v->has_mesh) return skip(v->cfg->no_mesh_shaders ? "mesh shaders turned off" : "the device has no VK_EXT_mesh_shader");
     if (!e.in_pass) return skip("outside a pass");
     Program *p = programs_get(e.b->progs, e.s.program);
-    if (!p || !programs_ready(e.b->progs, e.s.program, must_draw(e)))
+    if (!p || !programs_ready(e.b->progs, p, must_draw(e)))
         return skip(p && p->state == PROG_FAILED ? "its program failed" : "its program is not ready");
+    const Program *base = p;
     p = texel_program(e, p);
     VkProg *vp = p->be ? ((VkProg *)p->be)->mesh : nullptr;
     if (!p->st[CG_STAGE_MESH].present) return skip("its program has no mesh stage");
@@ -1840,7 +1843,7 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
     e.bound_set = vp;
     if (pl && pl != e.bound_pipe) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl), e.bound_pipe = pl;
     viewport_count(e, vp);
-    set_dynamic(e);
+    set_dynamic(e, base);
     int changed = 0;
     for (int st = 0; st < CG_STAGES; st++) changed |= vp->set_of[st] >= 0 && e.pushed_gen[st] != e.s.gen[st];
     if (changed) {

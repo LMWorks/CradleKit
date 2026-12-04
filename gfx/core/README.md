@@ -181,7 +181,10 @@ also reports 120-frame totals of OS and software collector calls and range bytes
 CPU time for the guest main thread and the sum of live guest threads every 120 presents.
 
 The staging allocation fast path (`CG_VK_STAGING_FAST`) and batched mirror copies (`CG_VK_MIRROR_BATCH`) are on
-by default. Set either to `0` to disable that optimization.
+by default. Set either to `0` to disable that optimization. `CG_VK_SUBMIT_FAST_PATH` defaults to 1 and
+reuses resolved programs during submit and uses masks for uniform buffer alignment. Set it to 0 to
+disable these optimizations. Command-buffer high-water logging runs only with `CG_CORE_SUBMIT_PROFILE`
+or `CG_VK_WAIT_STATS` enabled (both off by default).
 
 Device memory for everything else (copies, images, staging, the page table's slabs) comes from a block
 sub-allocator (`vk_alloc`/`vk_free`, vk_dev.cpp): objects up to half a block come from 16 MiB device-local or 4 MiB

@@ -1032,11 +1032,13 @@ VkResult vk_cmd_submit(Vk *v, uint64_t fence) {
             }
         }
     }
-    uint64_t sd = seq_done(v), live = 0;
-    for (const Cmd &k : v->cmds) live += k.seq > sd;
-    if (live > v->cmd_peak) {   // (a line each new most: at most CMD_MAX)
-        v->cmd_peak = live;
-        vk_log(v, "core: parts: %llu command buffers in flight (the most so far)", (unsigned long long)live);
+    if ((v->wait_stats || submit_profile_enabled) && v->cmd_peak < Vk::CMD_MAX) {
+        uint64_t sd = seq_done(v), live = 0;
+        for (const Cmd &k : v->cmds) live += k.seq > sd;
+        if (live > v->cmd_peak) {
+            v->cmd_peak = live;
+            vk_log(v, "core: parts: %llu command buffers in flight (the most so far)", (unsigned long long)live);
+        }
     }
     v->cur_cmd = -1, v->cur_cb = VK_NULL_HANDLE;
     return r;

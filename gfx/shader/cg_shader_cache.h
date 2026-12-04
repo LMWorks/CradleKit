@@ -8,6 +8,8 @@
 
 namespace cg_shader {
 
+inline constexpr char translation_bank_dir[] = "translations-v2";
+
 struct CacheStats {
     uint64_t hits, misses, writes, write_failures;
 };
@@ -25,5 +27,10 @@ private:
 };
 
 bool shader_has_hooks();
+void shader_disk_key(const uint8_t *stage_key, CgShaderStage stage, const CgShaderStageInfo *info,
+                     const CgShaderAnswer *answers, uint32_t count, uint8_t *key);
+CgShaderStatus shader_disk_translate(const CgShaderCode *code, const CgShaderStageInfo *info,
+                                     const CgShaderAnswer *answers, uint32_t count, CgShaderResult **out);
+bool shader_materialize(CgShaderResult &result);
 
 } // namespace cg_shader

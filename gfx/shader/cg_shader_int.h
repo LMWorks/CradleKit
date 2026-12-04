@@ -31,6 +31,9 @@ struct CgShaderResult {
 
 namespace cg_shader {
 
+// Applies the target's declaration-only differences to a portable translation.
+bool materialize(std::vector<uint32_t> &spirv, const CgShaderHost &host);
+
 // SHA-256 (FIPS 180-4), streaming
 class Sha256 {
 public:

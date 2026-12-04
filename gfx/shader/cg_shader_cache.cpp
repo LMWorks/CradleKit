@@ -10,7 +10,7 @@
 namespace cg_shader {
 namespace {
 
-constexpr char magic[8] = {'C', 'G', 'T', 'R', 'A', 'N', 'S', '1'};
+constexpr char magic[8] = {'C', 'G', 'T', 'R', 'A', 'N', 'S', '2'};
 constexpr size_t header_size = sizeof magic + 2 * CG_SHADER_KEY_SIZE;
 constexpr size_t max_entry_size = 16u << 20;
 constexpr size_t max_reflection_items = 1u << 16;
@@ -122,21 +122,26 @@ void checksum(const uint8_t *key, const uint8_t *bytes, size_t size, uint8_t *ou
     hash.finish(out);
 }
 
-CgShaderResult *load(const std::string &path, const uint8_t *key, const uint8_t *stage_key) {
+bool read_entry(const std::string &path, const uint8_t *key, std::vector<uint8_t> &buf) {
     std::unique_ptr<PlatFile, decltype(&plat_file_close)> file(plat_file_open(path.c_str()), plat_file_close);
     PlatFileId id{};
-    if (!file || !plat_file_id(file.get(), &id) || id.size < header_size || id.size > max_entry_size) return nullptr;
+    if (!file || !plat_file_id(file.get(), &id) || id.size < header_size || id.size > max_entry_size) return false;
     const size_t n = size_t(id.size);
-    std::vector<uint8_t> buf(n);
+    buf.resize(n);
     if (plat_file_pread(file.get(), buf.data(), uint32_t(n), 0) != int64_t(n) ||
-        std::memcmp(buf.data(), magic, sizeof magic) ||
-        std::memcmp(buf.data() + sizeof magic, key, CG_SHADER_KEY_SIZE)) return nullptr;
-    const uint8_t *data = buf.data() + header_size;
+        std::memcmp(buf.data(), magic, sizeof magic)) return false;
+    const uint8_t *stored = buf.data() + sizeof magic;
+    if (key && std::memcmp(stored, key, CG_SHADER_KEY_SIZE)) return false;
     uint8_t sum[CG_SHADER_KEY_SIZE];
-    checksum(key, data, n - header_size, sum);
-    if (std::memcmp(buf.data() + sizeof magic + CG_SHADER_KEY_SIZE, sum, sizeof sum)) return nullptr;
+    checksum(stored, buf.data() + header_size, n - header_size, sum);
+    return std::memcmp(stored + CG_SHADER_KEY_SIZE, sum, sizeof sum) == 0;
+}
+
+CgShaderResult *load(const std::string &path, const uint8_t *key, const uint8_t *stage_key) {
+    std::vector<uint8_t> buf;
+    if (!read_entry(path, key, buf)) return nullptr;
     auto result = std::make_unique<CgShaderResult>();
-    DiskReader reader{data, size_t(n - header_size)};
+    DiskReader reader{buf.data() + header_size, buf.size() - header_size};
     return restore(reader, *result, stage_key) ? result.release() : nullptr;
 }
 
@@ -156,7 +161,7 @@ bool save(const std::string &path, const uint8_t *key, const CgShaderResult &res
 
 TranslationCache::TranslationCache(const std::string &cache_dir) {
     if (!cache_dir.empty()) {
-        dir = cache_dir + "/translations-v1";
+        dir = cache_dir + "/" + translation_bank_dir;
         plat_file_mkdir_p(dir.c_str());
     }
 }
@@ -167,12 +172,15 @@ CgShaderStatus TranslationCache::translate(const CgShaderCode *code, const CgSha
     std::string path;
     if (out && !dir.empty() && !shader_has_hooks() && cg_shader_key(code, stage_key)) {
         try {
-            cg_shader_variant_key(stage_key, info, answers, count, key);
+            const int stage = cg_shader_stage(code);
+            if (stage < 0 || stage > CG_SHADER_MESH) return cg_shader_translate(code, info, answers, count, out);
+            shader_disk_key(stage_key, static_cast<CgShaderStage>(stage), info, answers, count, key);
             path = dir + "/" + hex(key) + ".bin";
             const uint64_t start = plat_now_ns();
-            if (CgShaderResult *result = load(path, key, stage_key)) {
+            std::unique_ptr<CgShaderResult> result(load(path, key, stage_key));
+            if (result && shader_materialize(*result)) {
                 result->ns = plat_now_ns() - start;
-                *out = result;
+                *out = result.release();
                 hits.fetch_add(1, std::memory_order_relaxed);
                 return CG_SHADER_OK;
             }
@@ -181,13 +189,18 @@ CgShaderStatus TranslationCache::translate(const CgShaderCode *code, const CgSha
             path.clear();   // the cache is optional
         }
     }
-    const CgShaderStatus status = cg_shader_translate(code, info, answers, count, out);
-    if (status == CG_SHADER_OK && !path.empty()) {
+    if (path.empty()) return cg_shader_translate(code, info, answers, count, out);
+    const CgShaderStatus status = shader_disk_translate(code, info, answers, count, out);
+    if (status == CG_SHADER_OK) {
         try {
             if (save(path, key, **out)) writes.fetch_add(1, std::memory_order_relaxed);
             else write_failures.fetch_add(1, std::memory_order_relaxed);
         } catch (const std::bad_alloc &) {
             write_failures.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!shader_materialize(**out)) {
+            cg_shader_free(*out);
+            return cg_shader_translate(code, info, answers, count, out);
         }
     }
     return status;

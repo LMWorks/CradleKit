@@ -5,13 +5,36 @@
 
 #include "platform.h"
 #include "shader/cg_shader_cache.h"
+#include "shader/cg_shader_int.h"
 #include "t.h"
 
+static void test_materialize() {
+    // SPIR-V declarations: DenormPreserve at 16 and 32 bits, DenormFlushToZero at 32,
+    // SignedZeroInfNanPreserve at both widths, plus Invariant on the position output.
+    constexpr uint32_t flush = 4460, preserve = 4459, signed_zero = 4461, invariant = 18;
+    constexpr uint32_t cap_flush = 4465, cap_preserve = 4464, cap_signed_zero = 4466;
+    std::vector<uint32_t> module = {0x07230203, 0x00010600, 0, 3, 0,
+        0x20011, cap_preserve, 0x20011, cap_flush, 0x20011, cap_signed_zero,
+        0x40010, 1, preserve, 16, 0x40010, 1, preserve, 32, 0x40010, 1, flush, 32,
+        0x40010, 1, signed_zero, 16, 0x40010, 1, signed_zero, 32, 0x30047, 2, invariant};
+    const CgShaderHost native{.position_invariant = 1};
+    auto unchanged = module;
+    T_CHECK(cg_shader::materialize(unchanged, native) && unchanged == module);
+    const CgShaderHost limited{.no_denorm_flush32 = 1, .no_denorm_preserve32 = 1, .no_signed_zero16 = 1};
+    const std::vector<uint32_t> expected = {0x07230203, 0x00010600, 0, 3, 0,
+        0x20011, cap_preserve, 0x20011, cap_signed_zero,
+        0x40010, 1, preserve, 16, 0x40010, 1, signed_zero, 32};
+    T_CHECK(cg_shader::materialize(module, limited) && module == expected);
+    module.pop_back();
+    T_CHECK(!cg_shader::materialize(module, limited));
+}
+
 int main() {
+    test_materialize();
     const char *tmp = getenv("TMPDIR");
     const std::string root = std::string(tmp ? tmp : ".") + "/cradle-translation-test-" +
                              std::to_string(plat_process_id()) + "-" + std::to_string(plat_now_ns());
-    std::string entries = root + "/translations-v1";
+    std::string entries = root + "/translations-v2";
     const uint32_t instructions[][4] = {
         {0x0000794d, 0, 0x03800000, 0},   // EXIT
         {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000},

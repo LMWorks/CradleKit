@@ -56,7 +56,7 @@ extern thread_local bool g_nvn2_miss_log_this;
 } // namespace Shader::Optimization
 
 // The translator's version: part of every stamp. Raise it with any change to what a translation gives.
-#define CG_SHADER_TRANSLATOR "cradlekit-shader 28 (typed texel variants, NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
+#define CG_SHADER_TRANSLATOR "cradlekit-shader 29 (typed texel variants, NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
 
 using namespace cg_shader;
 
@@ -152,6 +152,7 @@ Shader::Profile make_profile(const CgShaderHost& h, bool pinned) {
     }
     p.min_ssbo_alignment = std::max<uint32_t>(h.storage_alignment, 16);
     p.texture_pools = h.texture_pools != 0;
+    p.position_invariant = h.position_invariant != 0;
     return p;
 }
 
@@ -180,7 +181,34 @@ struct Frozen {
     CgShaderHooks hooks;
     std::vector<std::optional<std::string>> switches;
     uint8_t stamp[32];
+    uint8_t disk_stamps[CG_SHADER_MESH + 1][32];
 };
+
+void stamp_host(const Frozen &target, const CgShaderHost &desc, uint8_t out[32]) {
+    Sha256 hash;
+    hash.add(CG_SHADER_TRANSLATOR, sizeof CG_SHADER_TRANSLATOR);
+    DiskWriter host;
+    host_fields(host, desc);
+    hash.add(host.bytes.data(), host.bytes.size());
+    for (size_t i = 0; i < target.switches.size(); i++) {
+        if (const auto &value = target.switches[i]) {
+            const char *key = translation_switches[i];
+            hash.add(key, strlen(key)), hash.add("=", 1), hash.add(value->c_str(), value->size() + 1);
+        }
+    }
+    hash.finish(out);
+}
+
+CgShaderHost disk_host(CgShaderHost host, int stage) {
+    // The bank stores the declarations for all five of these toggles. Loading filters them for the target.
+    host.position_invariant = 1;
+    host.no_denorm_flush32 = host.no_denorm_preserve32 = host.no_signed_zero16 = host.no_signed_zero32 = 0;
+    if (stage != CG_SHADER_FRAGMENT) host.nan_guard = host.broken_fragment_shuffle = 0;
+    if (stage != CG_SHADER_GEOMETRY) host.no_geometry_stages = 0;
+    if ((host.pinned_stages >> stage & 1) || subgroup_of(host) <= 32) host.subgroup_size = 32;
+    host.pinned_stages = 0;   // the stage's effective width has already been selected
+    return host;
+}
 
 // The host as the translations see it, frozen at the first one (Eden's back end reads some of it as globals)
 const Frozen& frozen() {
@@ -195,7 +223,6 @@ const Frozen& frozen() {
         z->hooks = hooks_set ? hooks : CgShaderHooks{};
         using namespace Shader::Backend::SPIRV;
         frag_nan_guard = false;   // (the guard is the IR pass's alone, GuardFragmentOutputs, per target: not twice)
-        position_invariant = host_desc.position_invariant;
         fetch_bounds = host_desc.fetch_bounds;
         fetch_bounds_buffers = host_desc.fetch_bounds_buffers;
         nan_bits = host_desc.nan_bits;
@@ -205,20 +232,13 @@ const Frozen& frozen() {
         for (size_t e = 0; e < 8; ++e) mma_order_a[e] = host_desc.mma_order_given ? host_desc.mma_order_a[e] : e;
         for (size_t e = 0; e < 4; ++e) mma_order_b[e] = host_desc.mma_order_given ? host_desc.mma_order_b[e] : e;
         for (size_t e = 0; e < 4; ++e) mma_order_c[e] = host_desc.mma_order_given ? host_desc.mma_order_c[e] : e;
-        // (the stamp: the translator, the host, and every switch of the RX_VK_* / EDEN_NX2_* families the translator reads
-        // in this process, as Grapnel's translator_stamp walks them)
-        Sha256 s;
-        s.add(CG_SHADER_TRANSLATOR, sizeof CG_SHADER_TRANSLATOR);
-        DiskWriter host;
-        host_fields(host, host_desc);
-        s.add(host.bytes.data(), host.bytes.size());
         for (auto key = translation_switches; *key; ++key) {
-            if (const char *value = getenv(*key)) {
-                z->switches.emplace_back(value);
-                s.add(*key, strlen(*key)), s.add("=", 1), s.add(value, strlen(value) + 1);
-            } else z->switches.emplace_back();
+            if (const char *value = getenv(*key)) z->switches.emplace_back(value);
+            else z->switches.emplace_back();
         }
-        s.finish(z->stamp);
+        stamp_host(*z, host_desc, z->stamp);
+        for (int stage = 0; stage <= CG_SHADER_MESH; stage++)
+            stamp_host(*z, disk_host(host_desc, stage), z->disk_stamps[stage]);
         return z;
     }();
     return *f;
@@ -759,11 +779,11 @@ int cg_shader_stage(const CgShaderCode* code) {
 
 void cg_shader_stamp(uint8_t stamp[CG_SHADER_KEY_SIZE]) { std::memcpy(stamp, frozen().stamp, 32); }
 
-void cg_shader_variant_key(const uint8_t key[CG_SHADER_KEY_SIZE], const CgShaderStageInfo* info, const CgShaderAnswer* answers,
-                           uint32_t answer_count, uint8_t out[CG_SHADER_KEY_SIZE]) {
+static void variant_key(const uint8_t *key, const uint8_t *stamp, const CgShaderStageInfo *info,
+                        const CgShaderAnswer *answers, uint32_t answer_count, uint8_t *out) {
     Sha256 s;
     s.add(key, 32);
-    s.add(frozen().stamp, 32);
+    s.add(stamp, 32);
     CgShaderStageInfo z{};
     const CgShaderStageInfo& si = info ? *info : z;
     // (the info's values, not its pointers: the partner control sections and header by content)
@@ -800,8 +820,13 @@ void cg_shader_variant_key(const uint8_t key[CG_SHADER_KEY_SIZE], const CgShader
     s.finish(out);
 }
 
-CgShaderStatus cg_shader_translate(const CgShaderCode* code, const CgShaderStageInfo* info, const CgShaderAnswer* answers,
-                                   uint32_t answer_count, CgShaderResult** out) {
+void cg_shader_variant_key(const uint8_t key[CG_SHADER_KEY_SIZE], const CgShaderStageInfo *info, const CgShaderAnswer *answers,
+                           uint32_t count, uint8_t out[CG_SHADER_KEY_SIZE]) {
+    variant_key(key, frozen().stamp, info, answers, count, out);
+}
+
+static CgShaderStatus translate_stage(const CgShaderCode *code, const CgShaderStageInfo *info, const CgShaderAnswer *answers,
+                                      uint32_t answer_count, CgShaderResult **out, bool portable) {
     auto* r = new (std::nothrow) CgShaderResult{};
     if (!out) {
         delete r;
@@ -952,7 +977,13 @@ CgShaderStatus cg_shader_translate(const CgShaderCode* code, const CgShaderStage
         phase = "emitting";
         Shader::Backend::Bindings bindings{};
         const bool pinned = (fz.h.pinned_stages >> st & 1) != 0;
-        r->spirv = Shader::Backend::SPIRV::EmitSPIRV(pinned ? fz.pinned : fz.profile, rt, program, bindings);
+        Shader::Profile profile = pinned ? fz.pinned : fz.profile;
+        if (portable) {
+            profile.position_invariant = true;
+            profile.support_fp32_denorm_flush = profile.support_fp32_denorm_preserve = true;
+            profile.support_fp16_signed_zero_nan_preserve = profile.support_fp32_signed_zero_nan_preserve = true;
+        }
+        r->spirv = Shader::Backend::SPIRV::EmitSPIRV(profile, rt, program, bindings);
         if (assert_failed(why)) return done(CG_SHADER_EMIT_FAILED, why);
         reflect_program(program, r);
         for (const auto& d : program.info.storage_buffers_descriptors)   // (vertex pulling's attribute buffers)
@@ -995,6 +1026,11 @@ CgShaderStatus cg_shader_translate(const CgShaderCode* code, const CgShaderStage
     }
 }
 
+CgShaderStatus cg_shader_translate(const CgShaderCode *code, const CgShaderStageInfo *info, const CgShaderAnswer *answers,
+                                   uint32_t count, CgShaderResult **out) {
+    return translate_stage(code, info, answers, count, out, false);
+}
+
 CgShaderStatus cg_shader_status(const CgShaderResult* r) { return r ? r->status : CG_SHADER_INVALID; }
 const char* cg_shader_reason(const CgShaderResult* r) { return r ? r->reason.c_str() : "no result"; }
 const uint32_t* cg_shader_spirv(const CgShaderResult* r, size_t* words) {
@@ -1023,3 +1059,18 @@ const char* cg_shader_status_name(CgShaderStatus s) {
 }
 
 } // extern "C"
+
+
+void cg_shader::shader_disk_key(const uint8_t *stage_key, CgShaderStage stage, const CgShaderStageInfo *info,
+                                const CgShaderAnswer *answers, uint32_t count, uint8_t *key) {
+    variant_key(stage_key, frozen().disk_stamps[stage], info, answers, count, key);
+}
+
+CgShaderStatus cg_shader::shader_disk_translate(const CgShaderCode *code, const CgShaderStageInfo *info,
+                                                 const CgShaderAnswer *answers, uint32_t count, CgShaderResult **out) {
+    return translate_stage(code, info, answers, count, out, true);
+}
+
+bool cg_shader::shader_materialize(CgShaderResult &result) {
+    return materialize(result.spirv, frozen().h);
+}

@@ -22,6 +22,35 @@ code) through Eden's own Maxwell front end. Eden's passes and SPIR-V back end, a
 Taken from Grapnel @ `44047b8` (`gpu/vk/eden`, `gpu/vk/sirit`, `gpu/vk/compat`, `gpu/compat`; `cg_shader*.cpp` after
 `gpu/vk/vk_shader.cpp` and `vk_bank.cpp`). Licences: `NOTICE.md`.
 
+## Translation bank compatibility
+
+The target profile records the whole `CgShaderHost`. The disk key uses the subset that can affect the stage's shared
+SPIR-V and reflection. Loading an entry removes declarations the target's direct translation would omit. A stage
+with matching body and interface inputs can therefore share an entry across drivers, even when their complete
+target profiles differ. The shader and pipeline caches made by the Vulkan driver have separate compatibility rules.
+
+| Host fields | Where the differences are handled |
+|---|---|
+| `position_invariant` | Load-time rewrite. Only the Invariant decoration on the position output changes. |
+| `no_denorm_flush32`, `no_denorm_preserve32`, `no_signed_zero16`, `no_signed_zero32` | Load-time rewrite. Remove the unsupported width's execution mode and remove its capability only when no remaining mode uses it. The translator's explicit FTZ operations stay in the body. |
+| `subgroup_size`, `pinned_stages` | Keyed by effective stage width. The long path emits different shuffle and vote algorithms, including width-dependent unrolling. A specialization constant alone cannot switch the paths. |
+| `nan_guard`, `broken_fragment_shuffle` | Keyed only for fragments. The guard changes the IR and the shuffle workaround changes instructions. |
+| `no_geometry_stages` | Keyed only for geometry. Its native, compute and draw forms have different interfaces and reflection. Vertex emulation remains in the stage options. |
+| `storage_alignment` | Keyed. Some emitter masks could use specialization constants, but the storage lowering pass also uses alignment to build the address expression. |
+| `fetch_bounds`, `fetch_bounds_buffers`, `gather_subpixel_offset`, `min_gather_offset`, `max_gather_offset` | Keyed. They affect bounds checks and the choice between native image operands and coordinate arithmetic. Literal-only cases can be specialized if the surrounding lowering is the same. |
+| `fused_fma`, `host_rounding`, `nan_bits`, `global_table_loop` | Keyed. These select alternative arithmetic or control flow. Sharing the selection would require emitting and validating both paths. |
+| `spirv_version` | Keyed. It affects the module version and which encodings or interface declarations the emitter can use. |
+| `float16`, `float64`, `int8`, `int16`, `float32_atomic_add`, `fragment_barycentric`, `shared_int64_atomics`, `image_int64_atomics` | Keyed. Native and fallback operations can have different types, declarations and capabilities. Specialization cannot make unsupported capabilities valid. |
+| `storage_image_nonuniform`, `uniform_texel_nonuniform`, `storage_texel_nonuniform`, `handle_tables`, `texture_pools`, `max_storage_buffers` | Keyed. Descriptor declarations, indexing, binding counts and reflection depend on them. A shared layout would need an interface and binding redesign. |
+| `cooperative_matrix`, `mma_order_given`, `mma_order_a`, `mma_order_b`, `mma_order_c` | Keyed. Native and expanded matrix paths use different instructions, capabilities and fragment ordering. |
+| `pad_` | Excluded from both keys and profiles. It has no translation meaning. |
+
+The Vulkan configuration uses Invariant and explicit fetch bounds on non-NVIDIA drivers, selects the NaN guard for
+Metal drivers such as KosmicKrisp, and queries float controls, descriptor limits and optional features from the
+selected device. For example, missing float modes on KosmicKrisp can now be handled at load time. Its fragment
+guard and gather limits can still require another translation. RADV uses the non-NVIDIA position and fetch policy
+and its own queried capabilities. The backend does not pick a bank entry based on the vendor or operating system name.
+
 ## Design
 
 **One stage, no draw state.** Grapnel translated a program (vertex and fragment together, one descriptor set) with

@@ -17,6 +17,7 @@ struct Profile {
     /// (cradlekit) Descriptor pools (CgShaderHost.texture_pools): textures, samplers, storage images and texel buffers
     /// as elements of runtime arrays in descriptor set 1, indexed by the handle (cradlegfx/shader.h CG_SHADER_POOL_*)
     bool texture_pools{};
+    bool position_invariant{}; // gl_Position decoration
     bool unified_descriptor_binding{};
     bool support_descriptor_aliasing{};
     bool support_int8{};

@@ -17,6 +17,7 @@
 
 #include "cfg.h"
 #include "host.h"
+#include "hot_sample.h"
 #include "kernel.h"
 #include "cradlehos/hos.h"
 #include "platform.h"
@@ -2592,6 +2593,7 @@ static void thr_free(RtThread *t) {   // holding G; t has exited and its handle 
 // The end of every guest thread, on its own host context after the unwind: give the core up, signal the thread
 // object, free it if its handle is already closed. t is not touched after the unlock.
 static void thread_finish(RtThread *t) {
+    hos_hot_thread_leave();
     if (t->base_fiber) plat_fiber_unself();
     t->base_fiber = NULL;
     tcur = NULL;
@@ -2622,6 +2624,7 @@ static PlatIntr *ap_open_self(void) {
 }
 
 static void thread_main(void *p) {
+    hos_hot_thread_enter("guest");
     RtThread *t = p;
     tcur = t;
     uint32_t tid = plat_thread_id();
@@ -2706,6 +2709,7 @@ void kern_main_stack(uint64_t *base, uint64_t *size) {
 }
 
 static void guest_main(void *p) {
+    hos_hot_thread_enter("guest main");
     void (*fn)(Cpu *) = (void (*)(Cpu *))p;
     Cpu *c;
     kern_main_thread(&c);

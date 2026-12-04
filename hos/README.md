@@ -118,3 +118,33 @@ clang -O1 -Wl,-dead_strip -Ihos/core -Ihos/include -Ilift/rt -Iinclude -Itests \
     build/darwin/libcradlekit.a -framework CoreFoundation -o "$TMPDIR/t_hos_libc_bind"
 "$TMPDIR/t_hos_libc_bind"
 ```
+
+
+### Guest thread sampling on Windows x64
+
+The sampler is off by default. Configure it for the Orbitals first 3D area in PowerShell before launching the game.
+
+```powershell
+$env:ORBITALS_HOT_SAMPLE='1'
+$env:ORBITALS_HOT_SAMPLE_FROM='7021'
+$env:ORBITALS_HOT_SAMPLE_SECONDS='20'
+$env:ORBITALS_HOT_SAMPLE_US='500'
+```
+
+`HOT_SAMPLE_FROM` defaults to 0 (start at boot), and `HOT_SAMPLE_SECONDS` defaults to 20. The start frame is a
+threshold on the highest NVN present count seen. Duration is wall time. The default interval is 500 microseconds
+between rounds, subject to timer and scheduler latency. If a round takes that long by itself, the sampler waits
+one interval before starting again. On an orderly exit before the deadline it writes the available samples.
+The filename is the log path plus `.hot-sample.txt`. When stderr goes to a file that path serves as the log, and
+when neither log path is available the file goes beside the executable.
+
+The main guest thread has the game role. A generic guest thread starts as a worker. Its first observed NVN submit
+or HOS audio write assigns the render/submit or audio role. Selected HOS helper threads such as `gfx-done`,
+`audout` and `outstream` use their thread names. Each observation counts in the assigned role at sampling time.
+Known ntdll wait and sleep syscalls count toward the wait share and are omitted from guest rankings.
+
+The sampler uses x64 PE unwind metadata to attribute PCs. An entry without an unwind extent can match at the
+entry address itself. Aliased entries, unrecognized lifted spans and out-of-line helpers can contribute to
+runtime/image-unmapped. Inlined SIMD is part of the caller. The report shows mapping coverage, failed samples,
+already-suspended targets and timing totals and a maximum for the suspend/context/unwind/resume attempts. The
+current sampler runs on Windows x64. Mapping and report tests run on macOS as well.

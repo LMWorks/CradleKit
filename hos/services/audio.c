@@ -15,6 +15,7 @@
 #include "cfg.h"
 #include "cradleio/cio_audio.h"
 #include "host.h"
+#include "hot_sample.h"
 #include "ipc.h"
 #include "ov.h"
 #include "platform.h"
@@ -202,6 +203,7 @@ typedef struct {
 // The player: takes the oldest appended buffer while the device wants frames, converts it to float into the stream,
 // then releases it and signals the event.
 static void out_thread(void *arg) {
+    hos_hot_thread_enter("audout");
     AudioOut *o = arg;
     float *f = NULL;
     size_t fcap = 0;
@@ -246,6 +248,7 @@ static void out_thread(void *arg) {
         kern_event_signal(o->event);
     }
     free(f);
+    hos_hot_thread_leave();
 }
 
 static void out_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
@@ -442,6 +445,7 @@ static int os_free(OutStream *o) {   // holding streams_lock
 // Signals each started stream's event every 5 ms while it has room: the console signals as blocks play.
 // TRACE=audio: each started stream's underruns and gaps every 5 s, as the renderer's level line gives its own.
 static void streams_main(void *arg) {
+    hos_hot_thread_enter("outstream");
     (void)arg;
     int trace = (rt_trace & RT_TRACE_AUDIO) != 0;
     uint64_t next_note = plat_now_ns() + 5000000000ull;
@@ -579,6 +583,7 @@ static void ov_os_filled_frames(Cpu *c) {   // int GetOutputStreamFilledFrameCou
 // int WriteOutputStream(*, const void *data, int frames): the frames taken, at most the free count; converted to the
 // device stream's float frames with the gain (mono goes to both sides, 3-5 channels keep the first two)
 static void ov_os_write(Cpu *c) {
+    hos_hot_role(HOT_AUDIO);
     const void *data = arg_p(c, 1);
     int frames = (int)arg_x(c, 2);
     plat_mutex_lock(&streams_lock);

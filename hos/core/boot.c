@@ -14,6 +14,7 @@
 #include "cfg.h"
 #include "fs.h"
 #include "host.h"
+#include "hot_sample.h"
 #include "cradlehos/hos.h"
 #include "ov.h"
 #include "platform.h"
@@ -229,6 +230,7 @@ static void boot_main(void) {
     cb_addr[1] = hostfn_register("<rtld module_inits>", cb_module_inits);
     cb_addr[2] = hostfn_register("<rtld module_finis>", cb_module_finis);
     hostfn_seal();
+    hos_hot_init();
     rt_log("boot: guest starts %llu ms after process start", (unsigned long long)(plat_process_uptime_ns() / 1000000));
     rt_guest_start_ns = kern_now_ns();
     kern_run_on_guest_main(guest_main);

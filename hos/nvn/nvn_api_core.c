@@ -16,6 +16,7 @@
 #include "cradlehos/hos.h"
 #include "gfx.h"
 #include "host.h"
+#include "hot_sample.h"
 #include "nvn_api.h"
 #include "nvn_pool_index.h"
 #include "platform.h"
@@ -647,6 +648,7 @@ static uint64_t lod_entered, lod_issued, lod_fence[LOD_RING];
 // value is what QueueFenceSync records. With the queue the fence covers replay and GPU, so the LOD guard below waits
 // for both.
 NVN_API(nvnQueueSubmitCommands) {
+    hos_hot_role(HOT_RENDER);
     queue_t *q = arg_p(c, 0);
     uint64_t submitted = rt_ticks();
     int n = (int)arg_x(c, 1);

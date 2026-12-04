@@ -15,6 +15,7 @@
 #include "fs.h"
 #include "gfx.h"
 #include "host.h"
+#include "hot_sample.h"
 #include "nvn_api.h"
 #include "platform.h"
 
@@ -266,6 +267,7 @@ int rt_present_rgba(uint8_t *out, uint32_t w, uint32_t h, uint32_t *fw, uint32_t
 // frame_step_world_us) passed S seconds, so a run covers the same game time at any frame rate; any other frame is
 // counted by the back end only.
 void rt_frame_presented(const tex_t *t, uint64_t n) {
+    hos_hot_frame(n);
     const RtConfig *cfg = rt_config();
     {   // the kernel's per-present diagnosis: it starts the stall watchdog (STALL_DUMP) after the first frames and feeds
         // it the last present's time, and closes the frame's core wait counters (CORE_DIAG)

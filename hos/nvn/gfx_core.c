@@ -39,6 +39,7 @@
 #include "gfx.h"
 #include "gfx_upscale.h"
 #include "host.h"
+#include "hot_sample.h"
 #include "nvn_api.h"
 #include "gfx_fx.h"
 #include "nvn_hmap.h"
@@ -938,6 +939,7 @@ static PlatThread *done_thr;
 static int done_quit;
 
 static void done_main(void *arg) {
+    hos_hot_thread_enter("gfx-done");
     CgCore *c = arg;
     plat_mutex_lock(&done_lock);
     for (;;) {
@@ -950,6 +952,7 @@ static void done_main(void *arg) {
         fx_drain(cg_core_fence_done(c));
     }
     plat_mutex_unlock(&done_lock);
+    hos_hot_thread_leave();
 }
 
 static void *fx_cpu_addr(uint64_t addr, uint64_t size) { return cpu_addr(addr, size); }

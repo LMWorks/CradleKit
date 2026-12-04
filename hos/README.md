@@ -122,14 +122,8 @@ clang -O1 -Wl,-dead_strip -Ihos/core -Ihos/include -Ilift/rt -Iinclude -Itests \
 
 ### Guest thread sampling on Windows x64
 
-The sampler is off by default. Configure it for the Orbitals first 3D area in PowerShell before launching the game.
-
-```powershell
-$env:ORBITALS_HOT_SAMPLE='1'
-$env:ORBITALS_HOT_SAMPLE_FROM='7021'
-$env:ORBITALS_HOT_SAMPLE_SECONDS='20'
-$env:ORBITALS_HOT_SAMPLE_US='500'
-```
+The sampler is off by default. Enable it with `--set HOT_SAMPLE=1`. Choose a start frame and duration with
+`HOT_SAMPLE_FROM` and `HOT_SAMPLE_SECONDS` in the settings file or additional `--set` arguments.
 
 `HOT_SAMPLE_FROM` defaults to 0 (start at boot), and `HOT_SAMPLE_SECONDS` defaults to 20. The start frame is a
 threshold on the highest NVN present count seen. Duration is wall time. The default interval is 500 microseconds
@@ -138,9 +132,9 @@ one interval before starting again. On an orderly exit before the deadline it wr
 The filename is the log path plus `.hot-sample.txt`. When stderr goes to a file that path serves as the log, and
 when neither log path is available the file goes beside the executable.
 
-The main guest thread has the game role. A generic guest thread starts as a worker. Its first observed NVN submit
-or HOS audio write assigns the render/submit or audio role. Selected HOS helper threads such as `gfx-done`,
-`audout` and `outstream` use their thread names. Each observation counts in the assigned role at sampling time.
+The sampler labels the guest main thread as game and other guest threads as workers. HOS assigns roles explicitly
+to its graphics completion and audio output helpers. A game can supply `HosGame.sample_worker_role` to label a
+guest worker from its entry address and initial argument.
 Known ntdll wait and sleep syscalls count toward the wait share and are omitted from guest rankings.
 
 The sampler uses x64 PE unwind metadata to attribute PCs. An entry without an unwind extent can match at the

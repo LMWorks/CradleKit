@@ -36,14 +36,7 @@ static HANDLE stop, timer;
 static PlatThread *sampler;
 static char report_path[PLAT_PATH_MAX * 3];
 
-static int named_role(const char *name) {
-    if (!strcmp(name, "game") || !strcmp(name, "guest main")) return HOT_GAME;
-    if (!strcmp(name, "gfx-done") || !strcmp(name, "replay")) return HOT_RENDER;
-    if (!strcmp(name, "audren") || !strcmp(name, "audout") || !strcmp(name, "outstream")) return HOT_AUDIO;
-    return HOT_WORKER;
-}
-
-void hos_hot_thread_enter(const char *name) {
+void hos_hot_thread_enter(int role) {
     if (self || !__atomic_load_n(&enabled, __ATOMIC_ACQUIRE)) return;
     HANDLE handle = NULL;
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &handle,
@@ -56,7 +49,7 @@ void hos_hot_thread_enter(const char *name) {
         for (int i = 0; i < TARGETS; i++)
             if (!targets[i].handle) {
                 self = &targets[i];
-                *self = (Target){handle, 1, named_role(name)};
+                *self = (Target){handle, 1, role};
                 handle = NULL;
                 break;
             }
@@ -74,12 +67,10 @@ void hos_hot_thread_leave(void) {
     plat_mutex_unlock(&target_lock);
 }
 
-// Only generic HOS "guest" threads need a role hint. The first submit or audio call identifies the thread.
-void hos_hot_role(int role) {
-    if (!self) return;
-    if (__atomic_load_n(&self->role, __ATOMIC_RELAXED) != HOT_WORKER) return;
-    int worker = HOT_WORKER;
-    __atomic_compare_exchange_n(&self->role, &worker, role, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+void hos_hot_worker_enter(uint64_t entry, uint64_t arg) {
+    if (!__atomic_load_n(&enabled, __ATOMIC_ACQUIRE)) return;
+    HosSampleRole hint = hos_game.sample_worker_role ? hos_game.sample_worker_role(entry, arg) : HOS_SAMPLE_WORKER;
+    hos_hot_thread_enter(hint == HOS_SAMPLE_RENDER ? HOT_RENDER : hint == HOS_SAMPLE_AUDIO ? HOT_AUDIO : HOT_WORKER);
 }
 
 void hos_hot_frame(uint64_t n) {
@@ -207,7 +198,7 @@ static size_t gather(Target *out) {
     for (int i = 0; i < TARGETS; i++) {
         Target *t = &targets[i];
         if (!t->handle) continue;
-        if (t->live) out[n++] = (Target){.handle = t->handle, .role = __atomic_load_n(&t->role, __ATOMIC_RELAXED)};
+        if (t->live) out[n++] = (Target){.handle = t->handle, .role = t->role};
         else {
             CloseHandle(t->handle);
             *t = (Target){0};

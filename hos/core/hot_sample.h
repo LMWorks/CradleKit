@@ -33,13 +33,13 @@ int hot_report(FILE *out, const HotSample *s, const char *reason);
 #if defined(_WIN32) && defined(__x86_64__)
 void hos_hot_init(void);
 void hos_hot_frame(uint64_t frame);
-void hos_hot_thread_enter(const char *name);
+void hos_hot_thread_enter(int role);
+void hos_hot_worker_enter(uint64_t entry, uint64_t arg);
 void hos_hot_thread_leave(void);
-void hos_hot_role(int role);
 #else
 static inline void hos_hot_init(void) {}
 static inline void hos_hot_frame(uint64_t frame) { (void)frame; }
-static inline void hos_hot_thread_enter(const char *name) { (void)name; }
+static inline void hos_hot_thread_enter(int role) { (void)role; }
+static inline void hos_hot_worker_enter(uint64_t entry, uint64_t arg) { (void)entry; (void)arg; }
 static inline void hos_hot_thread_leave(void) {}
-static inline void hos_hot_role(int role) { (void)role; }
 #endif

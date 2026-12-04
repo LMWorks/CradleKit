@@ -2624,9 +2624,9 @@ static PlatIntr *ap_open_self(void) {
 }
 
 static void thread_main(void *p) {
-    hos_hot_thread_enter("guest");
     RtThread *t = p;
     tcur = t;
+    hos_hot_worker_enter(t->entry, t->arg);
     uint32_t tid = plat_thread_id();
     plat_op_role(PLAT_OP_GAME);   // TRACE=perf: its host operations count as the game's (perf.c ops_frame_log)
     PlatIntr *self = ap_open_self();
@@ -2709,7 +2709,7 @@ void kern_main_stack(uint64_t *base, uint64_t *size) {
 }
 
 static void guest_main(void *p) {
-    hos_hot_thread_enter("guest main");
+    hos_hot_thread_enter(HOT_GAME);
     void (*fn)(Cpu *) = (void (*)(Cpu *))p;
     Cpu *c;
     kern_main_thread(&c);

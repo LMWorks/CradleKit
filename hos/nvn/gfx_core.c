@@ -946,7 +946,7 @@ static PlatThread *done_thr;
 static int done_quit;
 
 static void done_main(void *arg) {
-    hos_hot_thread_enter("gfx-done");
+    hos_hot_thread_enter(HOT_RENDER);
     CgCore *c = arg;
     plat_mutex_lock(&done_lock);
     for (;;) {

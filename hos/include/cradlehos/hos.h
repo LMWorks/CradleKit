@@ -41,6 +41,12 @@ typedef struct HosSetting {
     int live;                       // a new key: 1 when a change applies while the game runs
 } HosSetting;
 
+typedef enum HosSampleRole {
+    HOS_SAMPLE_WORKER = 0,
+    HOS_SAMPLE_RENDER,
+    HOS_SAMPLE_AUDIO,
+} HosSampleRole;
+
 typedef struct HosGame {
     const char *name;               // "Raging Loop": logs, the window title, --version
     const char *title_id;           // "010020400E1C2000"
@@ -59,6 +65,9 @@ typedef struct HosGame {
     const char *settings_file;      // "ragingloop.ini" next to the executable (default <exe_name>.ini)
     const HosSetting *settings;     // the game's settings rows (above); may be NULL
     int setting_count;
+    // Optional diagnostic hint, called on a new guest worker when stack sampling is enabled.
+    // The arguments are the guest entry address and initial argument. NULL leaves it labeled as a worker.
+    HosSampleRole (*sample_worker_role)(uint64_t entry, uint64_t arg);
 } HosGame;
 
 extern const HosGame hos_game;      // defined by the game

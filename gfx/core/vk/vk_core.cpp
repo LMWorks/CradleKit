@@ -12,13 +12,15 @@ static Vk *V(void *s) { return (Vk *)s; }
 static void be_execute(void *self, Batch &b) { vk_execute(V(self), b); }
 static uint64_t be_fence_done(void *self) {
     uint64_t v = 0;
-    vk_timeline_poll(V(self)->dev, V(self)->timeline, &v);
+    VkResult r = vk_timeline_poll(V(self)->dev, V(self)->timeline, &v);
+    if (r != VK_SUCCESS) { vk_device_lost(V(self), r); return 0; }
     vk_mem_readback_drain(V(self), v);
     return v;
 }
 static int be_fence_wait(void *self, uint64_t value, uint64_t timeout_ns) {
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &V(self)->timeline, &value};
-    if (vkWaitSemaphores(V(self)->dev, &wi, timeout_ns) != VK_SUCCESS) return 0;
+    VkResult r = vkWaitSemaphores(V(self)->dev, &wi, timeout_ns);
+    if (r != VK_SUCCESS) { vk_device_lost(V(self), r); return 0; }
     vk_mem_readback_drain(V(self), value);
     return 1;
 }

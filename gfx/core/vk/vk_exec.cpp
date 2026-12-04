@@ -991,8 +991,10 @@ int bind_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, Writes &wr) {
 int push_set(Enc &e, const Program *p, const VkProg *vp, VkPipelineBindPoint at) {
     static thread_local Writes wr;
     wr.n = 0, wr.bad = 0;
+    uint64_t gen = e.v->flush_gen;
     for (int st = 0; st < CG_STAGES; st++)
         if (vp->set_of[st] >= 0) push_stage(e, p, vp, st, wr);
+    if (e.v->trace_loss && gen != e.v->flush_gen) e.v->recording.descriptor_flushes++;
     if (!bind_set0(e, vp, at, wr)) return 0;
     e.pools_bound[at == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0] = VK_NULL_HANDLE;   // (a push may have disturbed it)
     bind_pools(e, vp->layout, at);
@@ -1422,6 +1424,12 @@ static void mark_storage_writes(Enc &e, const VkProg *vp) {
         }
 }
 
+// Use the manifest hash prefix so a shader can be identified across launches.
+static void shader_checkpoint(Enc &e, const Program *p, Checkpoint kind) {
+    const uint8_t *h = p->hash;
+    vk_checkpoint(e.v, kind, (uint32_t)h[0] << 24 | (uint32_t)h[1] << 16 | (uint32_t)h[2] << 8 | h[3]);
+}
+
 int dispatch(Enc &e, const CgRecHdr *h) {   // 1: work recorded
     Vk *v = e.v;
     const CgRecDispatch *d = (const CgRecDispatch *)(h + 1);
@@ -1474,6 +1482,7 @@ int dispatch(Enc &e, const CgRecHdr *h) {   // 1: work recorded
         barrier(e);
     }
     vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, vp->cs_pipe);
+    if (v->checkpoint) shader_checkpoint(e, p, d->ind ? CP_COMPUTE_INDIRECT : CP_COMPUTE);
     if (d->ind) vkCmdDispatchIndirect(e.cb, ib, ioff);
     else vkCmdDispatch(e.cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
     if (cs_full) barrier(e);
@@ -1503,6 +1512,7 @@ void draw(Enc &e, const CgRecHdr *h) {
         e.b->draws_skipped++;
         return;
     }
+    if (e.v->trace_draws) shader_checkpoint(e, p, h->op == CG_REC_DRAW_IDX_IND ? CP_INDIRECT : CP_DRAW);
     if (p->emulated) {
         draw_emulated(e, h, p, prim);
         for (int t = 0; t < 5; t++)   // (its stages: the storing vertex stage's set, the compute program, the draw stage)
@@ -1867,6 +1877,7 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
         vk_log(v, "core: draw op DRAW_MESH kind %d prog %u: %u %u %u, indirect %#llx (%u, stride %u) count %#llx", d->kind,
                e.s.program, d->x, d->y, d->z, (unsigned long long)d->ind, d->draws, d->stride, (unsigned long long)d->count);
     vk_query_draw(v, e.cb, 0);
+    if (v->trace_draws) shader_checkpoint(e, p, CP_MESH);
     if (d->kind == CG_MESH_DIRECT || d->kind == CG_MESH_DIRECT_3D) vkCmdDrawMeshTasksEXT(e.cb, g[0], g[1], g[2]);
     else if (cbuf) vkCmdDrawMeshTasksIndirectCountEXT(e.cb, ib, io, cbuf, co, draws, stride);
     else vkCmdDrawMeshTasksIndirectEXT(e.cb, ib, io, draws, stride);
@@ -2418,6 +2429,7 @@ void vk_execute(Vk *v, Batch &b) {
     e.dummy = dummy, e.dummy_sampler = vk_sampler(v, &dummy_s);
     {
         SubmitPhase upload(SM_UPLOAD);
+        vk_checkpoint(v, CP_MIRROR);
         vk_mem_upload(v, e.cb);
     }
     if (submit_profile_enabled && submit_sample) submit_sample->enter(SM_PREPARE);
@@ -2427,6 +2439,7 @@ void vk_execute(Vk *v, Batch &b) {
         const uint64_t target_keep = v->img_bytes > v->img_budget ? (v->img_budget * 3 / 4) : (v->img_budget / 2);
         vk_img_evict(v, v->img_bytes - target_keep, 0);   // (waits for the GPU only when it has something to evict)
     }
+    vk_checkpoint(v, CP_POOL, v->pool_cur);
     vk_pool_sync(v, e.cb, *b.bt);
     vk_query_batch_begin(v, *b.s, e.cb);
     v->stats_n = 0;
@@ -2443,6 +2456,7 @@ void vk_execute(Vk *v, Batch &b) {
         }
         if (v->stats_pool) vkCmdResetQueryPool(e.cb, v->stats_pool, 0, 64);
     }
+    vk_checkpoint(v, CP_PREPARE);
     prepare_images(e, *b.s);
     if (submit_profile_enabled && submit_sample) submit_sample->enter(SM_ENCODE);
     {   // Log GPU memory watermarks in 512 MiB steps so growth and sub-allocator packing are visible
@@ -2477,6 +2491,8 @@ void vk_execute(Vk *v, Batch &b) {
             else if (op != CG_REC_DISPATCH && !(it.kind == IT_REC && op < CG_REC_DRAW)) barrier(e), e.cs_open = 0;
         }
         if (it.kind == IT_BEGIN) {
+            if (v->trace_loss) v->recording.passes++;
+            vk_checkpoint(v, CP_PASS, it.pass);
             snap_cur_pass = (int)it.pass, snap_draw = 0;
             const size_t at = (size_t)(&it - b.s->items.data());
             mesh_convert(e, b.s->items, at);
@@ -2585,13 +2601,17 @@ void vk_execute(Vk *v, Batch &b) {
             if (e.in_pass) clear_in_pass(e, h);
             break;
         case CG_REC_DISPATCH:
+            if (v->trace_loss) v->recording.compute++;
             if (dispatch(e, h)) e.part_draws++;
             e.known_upload = nullptr;   // (one skipped records nothing: no part of the split's count)
             break;
         case CG_REC_UPDATE: case CG_REC_COPY_BUF: case CG_REC_FILL_BUF: case CG_REC_COPY_B2I: case CG_REC_COPY_I2B:
         case CG_REC_COPY_I2I: case CG_REC_CLEAR_IMAGE: case CG_REC_UPSCALE:
             if (e.in_pass) e.unsupported++;   // the builder never leaves one inside a pass
-            else transfer(e, h);
+            else {
+                vk_checkpoint(v, CP_TRANSFER, h->op);
+                transfer(e, h);
+            }
             break;
         case CG_REC_BARRIER:
             // One full barrier. After a dispatch it waits for the next work (cs_game: the next dispatch's barrier, or

@@ -4166,6 +4166,7 @@ void staging_mirror_test(bool fast, bool batch) {
     staging_wait = cg::vkWaitSemaphores;
     cg::vkWaitSemaphores = observe_wait;
     observed_timeline = v->timeline, observed_wait = 0;
+    v->pool_retire = false;
     be->pool_remove(v, A(0), 1);   // guest released after 1, mirror copy was in 2
     T_EQ_U64(observed_wait, 2);
     observed_wait = 0;

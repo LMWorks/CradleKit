@@ -78,6 +78,10 @@ static void pages_map(Vk *v, uint64_t addr, uint64_t size, VkBuffer buf) {
         VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf};
         dev = vkGetBufferDeviceAddress(v->dev, &ai);
     }
+    if (v->trace_loss)
+        vk_log(v, "core: GPU mapping guest %#llx size %#llx GPU %#llx after batch %llu",
+               (unsigned long long)addr, (unsigned long long)size, (unsigned long long)dev,
+               (unsigned long long)v->submitted);
     for (uint64_t a = lo; a < hi; ) {
         const uint32_t l1_idx = (uint32_t)(a >> 22);
         const uint64_t chunk_end = (uint64_t)(l1_idx + 1) << 22;
@@ -616,7 +620,18 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
             const uint64_t latest = std::max(v->submitted, mirror);
             if (fence < latest) {
                 const uint64_t prepare = vk_img_prepare_fence(v, p_addr, p_size);
+                if (v->trace_loss) {
+                    uint64_t done = 0;
+                    if (vk_timeline_poll(v->dev, v->timeline, &done) == VK_SUCCESS && done < latest) {
+                        unsigned n = ++v->retire_races;
+                        if (done < std::max(mirror, prepare) || n <= 16 || !(n & (n - 1)))
+                            vk_log(v, "core: live pool retirement pool %#llx fence %llu mirror %llu submitted %llu done %llu count %u image %llu",
+                                   (unsigned long long)p_addr, (unsigned long long)fence, (unsigned long long)mirror,
+                                   (unsigned long long)v->submitted, (unsigned long long)done, n, (unsigned long long)prepare);
+                    }
+                }
                 fence = std::max(fence, std::max(mirror, prepare));
+                if (v->pool_retire) fence = std::max(fence, latest);   // diagnosis: include every submitted use
             }
             if (fence == UINT64_MAX) {
                 vk_wait_all(v);
@@ -680,6 +695,12 @@ static void prof_harvest(Vk *v, Cmd &c) {
     for (uint32_t i = 0; i < n; i++) {
         Vk::ProfAcc &a = v->prof_acc[c.pq_label[i]];
         const uint64_t ns = ts[2 * i + 1] > ts[2 * i] ? (uint64_t)((double)(ts[2 * i + 1] - ts[2 * i]) * v->props.limits.timestampPeriod) : 0;
+        if (v->trace_loss && ns >= 250000000 && v->props.vendorID == 0x10de) {
+            unsigned count = ++v->slow_passes;
+            if (count <= 16 || !(count & (count - 1)))
+                vk_log(v, "core: slow GPU pass batch %llu part %llu label %u %.1f ms %s (count %u)",
+                       (unsigned long long)c.fence, (unsigned long long)c.seq, c.pq_label[i], ns / 1e6, a.desc.c_str(), count);
+        }
         if (ns > 100000000ull) { a.bad++; continue; }   // (a start the device did not time: KosmicKrisp's outside encoders)
         a.ns += ns, a.n++;
     }
@@ -751,6 +772,15 @@ static void cmd_harvest(Vk *v, uint64_t sdone) {
         uint64_t ts[2], ns = 0;
         if (!vkGetQueryPoolResults(v->dev, c->qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] > ts[0])
             ns = (uint64_t)((double)(ts[1] - ts[0]) * v->props.limits.timestampPeriod);
+        if (v->trace_loss && ns >= 250000000) {
+            const auto &p = v->recent[c->seq % 64];
+            unsigned count = ++v->slow_parts;
+            if (p.seq == c->seq && (count <= 16 || !(count & (count - 1))))
+                vk_log(v, "core: slow GPU part batch %llu part %llu %.1f ms mirror %u/%u readbacks %u textures %u "
+                       "compute %u passes %u flush %d refused %u descriptor flush %u (count %u)",
+                       (unsigned long long)c->fence, (unsigned long long)c->seq, ns / 1e6, p.copies, p.regions,
+                       p.readbacks, p.textures, p.compute, p.passes, p.flushed, p.staging_refused, p.descriptor_flushes, count);
+        }
         if (v->batch) v->batch->gpu_ns += ns;
         v->prof_gpu += ns;
         if (c->fence != v->gpu_acc_fence) v->gpu_acc = 0, v->gpu_acc_fence = c->fence;
@@ -773,6 +803,7 @@ static void cmd_start(Vk *v, Cmd &c) {
         c.pq_label.clear(), c.pq_half = 0;
         if (v->prof_open >= 0) prof_write(v, c, 0);   // (the interval a part's submit cut goes on here)
     }
+    if (v->trace_loss) v->recording = {};
     c.seq = 0, c.fence = v->batch ? v->batch->fence : 0, c.timed = 0, c.last = 0;
     c.staging_start = c.staging_end = 0;
 }
@@ -816,11 +847,13 @@ void vk_cmd_begin(Vk *v) {
     Cmd &c = v->cmds[(size_t)pick];
     cmd_start(v, c);
     v->cur_cmd = pick, v->cur_cb = c.cb;
+    vk_checkpoint(v, CP_PART);
 }
 
 VkResult vk_cmd_submit(Vk *v, uint64_t fence) {
     SubmitPhase phase(SM_SUBMIT);
     Cmd &c = v->cmds[(size_t)v->cur_cmd];
+    vk_checkpoint(v, CP_END);
     prof_write(v, c, 1);
     if (c.qp) vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c.qp, 1), c.timed = 1;
     vkEndCommandBuffer(c.cb);
@@ -834,9 +867,15 @@ VkResult vk_cmd_submit(Vk *v, uint64_t fence) {
     VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, c.cb, 0};
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, fence ? 2u : 1u, sig};
     plat_mutex_lock(&v->qlock);
+    if (v->trace_loss) {
+        PartTrace &p = v->recording;
+        p.seq = c.seq, p.batch = c.fence, p.start = c.staging_start, p.end = c.staging_end, p.pool = v->pool_cur;
+        v->recent[c.seq % 64] = p;
+    }
     VkResult r = vkQueueSubmit2(v->q, 1, &si, VK_NULL_HANDLE);
     plat_mutex_unlock(&v->qlock);
     if (r) {   // nothing will signal its value: once the parts before it are done, signal it from the host
+        vk_device_lost(v, r);
         vk_log(v, "core: vkQueueSubmit2 of a part failed (%d)", (int)r);
         c.timed = 0;
         if (c.seq > 1) vk_wait_seq(v, c.seq - 1);
@@ -862,6 +901,7 @@ int vk_mem_flush_midbatch(Vk *v) {
     SubmitPhase phase(SM_SUBMIT);
     if (!v->cur_cb || v->cur_in_pass || v->cur_cmd < 0) return 0;
     int k = v->cur_cmd;
+    if (v->trace_loss) v->recording.flushed = true;
     vk_cmd_submit(v, 0);
     plat_mutex_lock(&v->qlock);
     vkQueueWaitIdle(v->q);
@@ -871,6 +911,7 @@ int vk_mem_flush_midbatch(Vk *v) {
     Cmd &c = v->cmds[(size_t)k];
     cmd_start(v, c);
     v->cur_cmd = k, v->cur_cb = c.cb;
+    vk_checkpoint(v, CP_PART);
     for (Cmd &o : v->cmds) o.staging_start = o.staging_end = 0;   // (the queue is idle)
     for (Frame &f : v->frames) {
         for (auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vk_free(v, &rb.a);
@@ -937,7 +978,10 @@ uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller) {
             vk_wait_seq(v, wait_seq);
             v->wait_why = Vk::WAIT_OTHER;
         }
-        else if (!vk_mem_flush_midbatch(v)) return nullptr;   // this batch alone fills the ring
+        else if (!vk_mem_flush_midbatch(v)) {   // this batch alone fills the ring
+            if (v->trace_loss) v->recording.staging_refused++;
+            return nullptr;
+        }
     }
 }
 
@@ -956,6 +1000,10 @@ struct MirrorCopies {
             vkCmdPipelineBarrier2(cb, &dep);
         }
         started = true;
+        if (v->trace_loss) {
+            v->recording.copies++, v->recording.regions += count;
+            for (uint32_t i = 0; i < count; i++) v->recording.copy_bytes += regions[i].size;
+        }
         vkCmdCopyBuffer(cb, v->staging, dst, count, regions);
         submit_count(SM_COPY_CALLS);
         submit_count(SM_COPY_REGIONS, count);
@@ -1075,6 +1123,7 @@ void vk_mem_readback_drain(Vk *v, uint64_t done) {
 
 // A readback queued: the guest's bytes at dst now (the batch is being recorded) kept with it
 static void rb_push(Vk *v, uint64_t dst, uint64_t size, uint64_t fence, void *map, uint32_t fill, int is_fill) {
+    if (v->trace_loss && v->cur_cb) v->recording.readbacks++;
     plat_mutex_lock(&v->rblock);
     // (recorded into the part being recorded: due when that part is done, the seq_tl value its submit signals)
     Vk::Readback rb{dst, size, fence, v->cur_cb ? v->seq_submitted + 1 : UINT64_MAX, map, fill, is_fill, {}};

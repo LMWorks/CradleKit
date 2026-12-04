@@ -8,6 +8,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <string>
 
 #include "cradlegfx/shader.h"
@@ -357,6 +358,17 @@ int vk_dev_init(Vk *v, const char **why) {
     v->staging_fast = setting("CG_VK_STAGING_FAST", true);
     v->mirror_batch = setting("CG_VK_MIRROR_BATCH", true);
     v->mirror_order = setting("CG_VK_MIRROR_ORDER", false);
+    const bool diagnostics = v->trace_loss = setting("CG_VK_DEVICE_DIAG", false);
+    v->trace_draws = diagnostics && atoi(getenv("CG_VK_DEVICE_DIAG")) >= 2;
+    v->pool_retire = setting("CG_VK_POOL_RETIRE_SYNC", false);
+    const bool checkpoints = diagnostics && has_ext(ex, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+    if (checkpoints) dext.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+    VkPhysicalDeviceFaultFeaturesEXT fault = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    if (diagnostics && has_ext(ex, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 query = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fault};
+        vkGetPhysicalDeviceFeatures2(v->pd, &query);
+        if (fault.deviceFault) dext.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+    }
     if (!v->pipe_mode) dext.push_back("VK_EXT_shader_object");
     v->has_portability = has_ext(ex, "VK_KHR_portability_subset");
     if (v->has_portability) dext.push_back("VK_KHR_portability_subset");
@@ -563,6 +575,10 @@ int vk_dev_init(Vk *v, const char **why) {
     VkDeviceQueueCreateInfo qi[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, v->qfam, 1, &prio},
                                      {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, v->vfam, 1, &prio}};
     uint32_t nqi = v->vfam != UINT32_MAX && v->vfam != v->qfam ? 2 : 1;
+    if (fault.deviceFault) {
+        fault.deviceFaultVendorBinary = VK_FALSE;
+        fault.pNext = f2.pNext, f2.pNext = &fault;
+    }
     VkDeviceCreateInfo di = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2, 0, nqi, qi, 0, nullptr, (uint32_t)dext.size(), dext.data()};
     VkResult r = vkCreateDevice(v->pd, &di, nullptr, &v->dev);
     if (r) {
@@ -574,6 +590,15 @@ int vk_dev_init(Vk *v, const char **why) {
 #define D(n) n = (PFN_##n)vkGetDeviceProcAddr(v->dev, #n);
     CG_VK_DEVICE(D)
 #undef D
+    if (checkpoints) {
+        v->checkpoint = (PFN_vkCmdSetCheckpointNV)vkGetDeviceProcAddr(v->dev, "vkCmdSetCheckpointNV");
+        v->checkpoint_data = (PFN_vkGetQueueCheckpointDataNV)vkGetDeviceProcAddr(v->dev, "vkGetQueueCheckpointDataNV");
+    }
+    if (fault.deviceFault)
+        v->fault_info = (PFN_vkGetDeviceFaultInfoEXT)vkGetDeviceProcAddr(v->dev, "vkGetDeviceFaultInfoEXT");
+    if (diagnostics)
+        vk_log(v, "core: staging fast %d, mirror batch %d, mirror order %d, pool retire sync %d, checkpoints %d, fault info %d",
+               v->staging_fast, v->mirror_batch, v->mirror_order, v->pool_retire, !!v->checkpoint, !!v->fault_info);
     vk_dlss_device(v);   // (CG_REC_UPSCALE: DLSS where Streamline runs it on this device)
     if (v->has_host_import)
         v->host_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(v->dev, "vkGetMemoryHostPointerPropertiesEXT");
@@ -1063,6 +1088,68 @@ static void wait_end(Vk *v, uint64_t t0) {
     v->wait_ns[v->wait_why] += plat_now_ns() - t0;
 }
 
+static void lost_checkpoints(Vk *v) {
+    if (!v->checkpoint_data) return;
+    PartTrace history[64];
+    uint32_t n = 0;
+    plat_mutex_lock(&v->qlock);
+    memcpy(history, v->recent, sizeof history);
+    v->checkpoint_data(v->q, &n, nullptr);
+    std::vector<VkCheckpointDataNV> data(n, {VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV});
+    if (n) v->checkpoint_data(v->q, &n, data.data());
+    plat_mutex_unlock(&v->qlock);
+    const char *names[] = {"unknown", "part", "mirror", "pool", "prepare", "pass", "compute", "transfer", "end",
+                           "draw", "indirect draw", "mesh", "indirect compute"};
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t m = (uintptr_t)data[i].pCheckpointMarker;
+        unsigned kind = (m >> 32) & 15, seq = (unsigned)(m >> 36);
+        uint64_t batch = 0;
+        const auto &p = history[seq % 64];
+        if ((p.seq & 0xfffffff) == seq) batch = p.batch;
+        vk_log(v, "core: GPU checkpoint stage %#x batch %llu part %u %s detail %08x", (unsigned)data[i].stage,
+               (unsigned long long)batch, seq, kind <= CP_COMPUTE_INDIRECT ? names[kind] : names[0], (unsigned)m);
+    }
+}
+
+void vk_device_lost(Vk *v, VkResult result) {
+    if (result != VK_ERROR_DEVICE_LOST || !v->trace_loss ||
+        __atomic_exchange_n(&v->fault_reported, 1, __ATOMIC_RELAXED)) return;
+    // Snapshot under the queue lock: a guest fence observer can report the loss on another thread.
+    PartTrace history[64];
+    plat_mutex_lock(&v->qlock);
+    memcpy(history, v->recent, sizeof history);
+    plat_mutex_unlock(&v->qlock);
+    std::sort(std::begin(history), std::end(history), [](const PartTrace &a, const PartTrace &b) { return a.seq < b.seq; });
+    for (const auto &p : history) if (p.seq)
+        vk_log(v, "core: GPU history batch %llu part %llu ring [%llu,%llu) flush %d mirror %u calls %u regions %llu bytes "
+               "readbacks %u textures %u compute %u passes %u pool %u refused %u descriptor flush %u", (unsigned long long)p.batch, (unsigned long long)p.seq,
+               (unsigned long long)p.start, (unsigned long long)p.end, p.flushed, p.copies, p.regions,
+               (unsigned long long)p.copy_bytes, p.readbacks, p.textures, p.compute, p.passes, p.pool,
+               p.staging_refused, p.descriptor_flushes);
+    lost_checkpoints(v);
+    if (v->fault_info) {
+        VkDeviceFaultCountsEXT counts = {VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+        VkResult r = v->fault_info(v->dev, &counts, nullptr);
+        if (r != VK_SUCCESS) {
+            vk_log(v, "core: GPU fault counts failed (%d)", (int)r);
+            return;
+        }
+        std::vector<VkDeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
+        std::vector<VkDeviceFaultVendorInfoEXT> vendors(counts.vendorInfoCount);
+        VkDeviceFaultInfoEXT fault = {VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT};
+        fault.pAddressInfos = addresses.data(), fault.pVendorInfos = vendors.data();
+        r = v->fault_info(v->dev, &counts, &fault);
+        vk_log(v, "core: GPU fault result %d: %s", (int)r, fault.description);
+        if (r != VK_SUCCESS && r != VK_INCOMPLETE) return;
+        for (const auto &a : addresses)
+            vk_log(v, "core: GPU fault address %#llx precision %llu type %u", (unsigned long long)a.reportedAddress,
+                   (unsigned long long)a.addressPrecision, (unsigned)a.addressType);
+        for (const auto &x : vendors)
+            vk_log(v, "core: GPU vendor fault %s code %#llx data %#llx", x.description,
+                   (unsigned long long)x.vendorFaultCode, (unsigned long long)x.vendorFaultData);
+    }
+}
+
 void vk_wait(Vk *v, uint64_t value) {
     SubmitPhase phase(SM_SUBMIT);
     if (!value) return;
@@ -1070,6 +1157,7 @@ void vk_wait(Vk *v, uint64_t value) {
     const uint64_t t0 = wait_begin(v, v->timeline, value);
     VkResult r = vkWaitSemaphores(v->dev, &wi, UINT64_MAX);
     wait_end(v, t0);
+    vk_device_lost(v, r);
     if (r == VK_SUCCESS) vk_mem_readback_drain(v, value);
     else {
         static int told;
@@ -1084,6 +1172,7 @@ void vk_wait_seq(Vk *v, uint64_t seq) {
     const uint64_t t0 = wait_begin(v, v->seq_tl, seq);
     VkResult r = vkWaitSemaphores(v->dev, &wi, UINT64_MAX);
     wait_end(v, t0);
+    vk_device_lost(v, r);
     if (r == VK_SUCCESS) vk_mem_readback_drain(v, 0);   // (the readbacks of the parts done)
     else {
         static int told;
@@ -1126,7 +1215,10 @@ void vk_present_acquire(Vk *v) {
     }
     if (v->present_pending) {
         VkResult r = vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, UINT64_MAX);
-        if (r != VK_SUCCESS) return;
+        if (r != VK_SUCCESS) {
+            vk_device_lost(v, r);
+            return;
+        }
         v->present_pending = 0;
     }
     int slot = (v->present_slot + 1) % Vk::NFRAMES;
@@ -1196,6 +1288,7 @@ void vk_present(Vk *v, Img *src, const int crop[4]) {
     if (r == VK_SUCCESS) r = vkQueueSubmit2(v->q, 1, &si, v->present_fence);
     if (r != VK_SUCCESS) {
         plat_mutex_unlock(&v->qlock);
+        vk_device_lost(v, r);
         // The acquire semaphore has not been consumed. Retry with the same image, without waiting on this fence.
         return;
     }
@@ -1206,6 +1299,7 @@ void vk_present(Vk *v, Img *src, const int crop[4]) {
     r = vkQueuePresentKHR(v->q, &pi);
     __atomic_add_fetch(&v->prof_presents, 1, __ATOMIC_RELAXED);
     plat_mutex_unlock(&v->qlock);
+    vk_device_lost(v, r);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) cio_window_mark_dirty();
     cio_window_presented();
 }

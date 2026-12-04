@@ -491,6 +491,7 @@ void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im) {
         vkCmdCopyBufferToImage(cb, v->staging, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
         bytes += need;
     }
+    if (v->trace_loss) v->recording.textures++;
     v->batch->texture_uploads++;
     v->batch->texture_upload_bytes += bytes;
     im->dirty = 0, im->dirty_levels = 0;
@@ -926,7 +927,8 @@ static int is_dummy_img(const Vk *v, const Img *im) {
 static void destroy_img(Vk *v, Img *im) {
     if (v->present_src == im->img && v->present_fence) {
         // Presentation reads the source in a separate submit after the guest batch.
-        vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, UINT64_MAX);
+        VkResult r = vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, UINT64_MAX);
+        vk_device_lost(v, r);
         v->present_src = VK_NULL_HANDLE;
     }
     for (auto &vv : im->views) vkDestroyImageView(v->dev, vv.second, nullptr);

@@ -205,6 +205,13 @@ struct Cmd {
     uint8_t pq_half = 0;               // the last pair has its start only
 };
 
+struct PartTrace {
+    uint64_t seq = 0, batch = 0, start = 0, end = 0, copy_bytes = 0;
+    uint32_t copies = 0, regions = 0, readbacks = 0, textures = 0, compute = 0, passes = 0, pool = 0;
+    uint32_t staging_refused = 0, descriptor_flushes = 0;
+    bool flushed = false;
+};
+
 struct Vk {
     const CgCoreConfig *cfg;
     CgCoreHost host;
@@ -215,6 +222,13 @@ struct Vk {
     VkDevice dev = VK_NULL_HANDLE;
     VkQueue q = VK_NULL_HANDLE;
     bool staging_fast = true, mirror_batch = true, mirror_order = false, pending_transfers = false;
+    PFN_vkCmdSetCheckpointNV checkpoint = nullptr;
+    PFN_vkGetQueueCheckpointDataNV checkpoint_data = nullptr;
+    PFN_vkGetDeviceFaultInfoEXT fault_info = nullptr;
+    int fault_reported = 0;
+    bool trace_loss = false, trace_draws = false, pool_retire = false;
+    PartTrace recording, recent[64];
+    unsigned retire_races = 0, slow_parts = 0, slow_passes = 0;
     uint32_t qfam = 0;
     VkQueue vq = VK_NULL_HANDLE;   // video decode (io/media), UINT32_MAX family: none
     uint32_t vfam = UINT32_MAX;
@@ -531,6 +545,13 @@ VkBuffer vk_buffer(Vk *v, uint64_t size, VkBufferUsageFlags usage, VkMemoryPrope
 // A command buffer of its own, submitted and waited for (uploads off the batch path: c1 constants, readbacks)
 VkCommandBuffer vk_once_begin(Vk *v, VkCommandPool *pool);
 void vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb);
+enum Checkpoint { CP_PART = 1, CP_MIRROR, CP_POOL, CP_PREPARE, CP_PASS, CP_COMPUTE, CP_TRANSFER, CP_END, CP_DRAW, CP_INDIRECT, CP_MESH, CP_COMPUTE_INDIRECT };
+inline void vk_checkpoint(Vk *v, Checkpoint kind, uint32_t detail = 0) {
+    if (!v->checkpoint || !v->batch) return;
+    uint64_t marker = (((v->seq_submitted + 1) & 0xfffffff) << 36) | ((uint64_t)kind << 32) | detail;
+    v->checkpoint(v->cur_cb, reinterpret_cast<const void *>((uintptr_t)marker));
+}
+void vk_device_lost(Vk *v, VkResult result);
 void vk_wait(Vk *v, uint64_t value);
 void vk_wait_seq(Vk *v, uint64_t seq);   // the parts up to seq (seq_tl) done, then their readbacks land
 void vk_wait_all(Vk *v);                 // every batch and part submitted done

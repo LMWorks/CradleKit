@@ -103,6 +103,11 @@ void IREmitter::SubgroupBarrier() {
     Inst(Opcode::SubgroupBarrier);
 }
 
+// Mark only the compatibility barrier inferred from a preceding STS.
+void IREmitter::ImplicitSharedLoadBarrier() {
+    Inst(Opcode::SubgroupBarrier, Flags{true});
+}
+
 void IREmitter::WorkgroupMemoryBarrier() {
     Inst(Opcode::WorkgroupMemoryBarrier);
 }

@@ -430,7 +430,7 @@ void Visitor::Memory() {
                     break;
                 }
                 if (wop == 0x388 && !DisjointSharedAccesses(w, x)) {
-                    ir.SubgroupBarrier();
+                    ir.ImplicitSharedLoadBarrier();
                     break;
                 }
             }

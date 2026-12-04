@@ -175,6 +175,7 @@ public:
 
     void Barrier();
     void SubgroupBarrier();   // (longshot: the warp's lanes meet, their shared memory accesses ordered: Ampere LDSM)
+    void ImplicitSharedLoadBarrier();
     void WorkgroupMemoryBarrier();
     void DeviceMemoryBarrier();
 

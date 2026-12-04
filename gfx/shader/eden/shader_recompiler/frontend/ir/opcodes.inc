@@ -24,6 +24,7 @@ OPCODE(EndPrimitive,                                        Void,           U32,
 OPCODE(Barrier,                                             Void,                                                                                           )
 OPCODE(WorkgroupMemoryBarrier,                              Void,                                                                                           )
 OPCODE(SubgroupBarrier,                                     Void,                                                                                           )
+OPCODE(SubgroupSharedMemoryFence,                           Void,                                                                                           )
 OPCODE(DeviceMemoryBarrier,                                 Void,                                                                                           )
 
 // Context getters/setters

@@ -2,6 +2,8 @@
 // Programs: an NVN program's stages, their translations (gfx/shader) and the back end's built object, made on the
 // core's build thread (program.cpp). The submitting thread only reads `state`: a program not ready is a skipped draw.
 #pragma once
+#include <string>
+
 #include "core_int.h"
 #include "cradlegfx/shader.h"
 
@@ -13,6 +15,7 @@ struct StageBin {
     uint8_t present = 0;
     uint32_t stage = 0;             // CG_STAGE_*
     std::vector<uint8_t> control, code;   // the copies the translation reads
+    std::vector<CgShaderAnswer> answers;
     CgShaderResult *res = nullptr;
     const uint32_t *spirv = nullptr;
     size_t words = 0;
@@ -22,7 +25,10 @@ struct StageBin {
     CgShaderStageInfo info{};       // what it was translated with (a typed pixel stage starts from it: stage_typed)
 };
 
+struct TexelSlot { uint32_t stage, bank, offset; };
+
 struct Program {
+    std::vector<TexelSlot> texel_slots;
     uint32_t id;
     // The program's identity across runs and devices (the manifest's): a hash of its stages' keys (cg_shader_key) and
     // the depth mode it is translated for (taken when it is added: cradlegfx/core.h's cg_core_depth_mode)
@@ -75,6 +81,7 @@ struct ProgramsConfig {
     Manifest *manifest;      // each program is recorded there before its build (NULL: none)
 };
 struct Programs;
+Program *programs_texel_variant(Programs *ps, Program *base, const std::string &classes);
 Programs *programs_new(const ProgramsConfig &cfg);
 void programs_free(Programs *ps);
 // A program of these stages: the one already added with the same stages and depth mode (programs are kept until the

@@ -56,12 +56,61 @@ static uint32_t storage_buffers(const CgShaderReflection *rf) {
     return n;
 }
 
+// A pooled 1D TLD becomes a sampled texel fetch. Check the actual declarations and dispatch.
+static void pooled_texel_test(uint8_t *ctl) {
+    static const uint32_t fetch[][4] = {
+        INSN(0xb66ull | G7 | 255ull << 24 | 255ull << 32 | 3ull << 54, 255ull | 1ull << 8 | 7ull << 17 | 1ull << 23),
+        INSN(0x388ull | G7 | 255ull << 24, 4ull << 9),   // STS [RZ], R0
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    put32(ctl, 0x38, sizeof fetch);
+    put32(ctl, 0x40, sizeof fetch);
+    put32(ctl, 0x44, sizeof fetch);
+    CgShaderCode c = {ctl, (const uint8_t *)fetch, sizeof fetch, 0};
+    CgShaderResult *r = NULL;
+    T_EQ_U64(cg_shader_translate(&c, NULL, NULL, 0, &r), CG_SHADER_OK);
+    size_t words = 0;
+    const uint32_t *spv = cg_shader_spirv(r, &words);
+    unsigned tag = 0, buffer = 0, dispatch = 0, floats = 0, fetches = 0;
+    int shader_nonuniform = 0, texel_nonuniform = 0, decorated = 0;
+    uint32_t f32_type = 0;
+    for (size_t at = 5; spv && at < words;) {
+        const uint32_t *op = spv + at;
+        unsigned len = op[0] >> 16, code = op[0] & 0xffff;
+        if (!len || len > words - at) break;
+        if (code == 17 && len == 2) {   // OpCapability
+            shader_nonuniform |= op[1] == 5301;   // ShaderNonUniform
+            texel_nonuniform |= op[1] == 5311;    // UniformTexelBufferArrayNonUniformIndexing
+        }
+        if (code == 71 && len == 3 && op[2] == 5300) decorated = 1;   // NonUniform
+        if (code == 22 && len == 3 && op[2] == 32) f32_type = op[1];   // OpTypeFloat
+        if (code == 25 && len >= 9 && op[3] == 5) {   // OpTypeImage Buffer
+            buffer++;
+            floats += op[2] == f32_type;
+        }
+        if (code == 71 && len == 4 && op[2] == 33 && op[3] == 17) tag++;   // Binding 17
+        if (code == 251) dispatch++;   // OpSwitch
+        if (code == 95) fetches++;     // OpImageFetch
+        at += len;
+    }
+    const char *setting = getenv("CG_SHADER_TEXEL_TAG");
+    int tagged = !setting || strcmp(setting, "0");
+    T_EQ_U64(buffer, tagged ? 3 : 1);
+    T_EQ_U64(floats, 1);
+    T_EQ_U64(tag, tagged ? 1 : 0);
+    T_CHECK(tagged ? dispatch > 0 : dispatch == 0);
+    T_EQ_U64(fetches, tagged ? 3 : 1);
+    if (tagged) T_CHECK(decorated && shader_nonuniform && texel_nonuniform);
+    cg_shader_free(r);
+}
+
 // One host: pools on or off, the cap. Returns the child's checks' result (0: all passed)
 static int run(int pools, uint32_t cap) {
     CgShaderHost host;
     memset(&host, 0, sizeof host);
     host.texture_pools = (uint8_t)pools;
     host.max_storage_buffers = cap;
+    host.uniform_texel_nonuniform = 1;
     cg_shader_set_host(&host);
     uint8_t ctl[CG_SHADER_CONTROL_SIZE], code[N_INSNS * 16];
     memset(ctl, 0, sizeof ctl);
@@ -107,6 +156,7 @@ static int run(int pools, uint32_t cap) {
         T_CHECK(rf && rf->storage_table_cut > 0);
     }
     cg_shader_free(r);
+    if (pools && !cap) pooled_texel_test(ctl);
     return t_report(pools ? "t_shader_tables (pools)" : "t_shader_tables (no pools)");
 }
 

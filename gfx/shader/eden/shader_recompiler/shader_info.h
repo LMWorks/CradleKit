@@ -188,6 +188,7 @@ struct StorageBufferDescriptor {
 };
 
 struct TextureBufferDescriptor {
+    u32 numeric_type{};   // float, signed, unsigned
     bool has_secondary;
     u32 cbuf_index;
     u32 cbuf_offset;

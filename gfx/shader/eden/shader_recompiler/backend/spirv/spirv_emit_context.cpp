@@ -2267,7 +2267,8 @@ void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
 // (cradlekit) descriptor pools (Profile::texture_pools, cradlegfx/shader.h CG_SHADER_POOL_*): a runtime array of
 // element_type at the pool binding, in set 1; one variable per binding and element type (the aliases of a binding)
 namespace {
-constexpr u32 kPoolSet = 1, kPoolSampled = 1, kPoolTexel = 10, kPoolStorage = 11, kPoolStorageTexel = 16;
+constexpr u32 kPoolSet = 1, kPoolSampled = 1, kPoolTexel = 10, kPoolStorage = 11, kPoolStorageTexel = 16,
+              kPoolTexelClass = 17;
 u32 PoolView(TextureType type, bool ms) {   // CG_SHADER_POOL_VIEW_*
     switch (type) {
     case TextureType::Color1D: return 0;
@@ -2312,29 +2313,107 @@ void EmitContext::DefinePoolSamplers() {
     pool_samplers = PoolVariable(0, pool_sampler_type);
 }
 
+// Binding 17 selects the numeric type of the view at the same slot in binding 10.
+enum class TexelOp { Fetch, SparseFetch, Size };
+
+static Id PooledTexelFunction(EmitContext& ctx, TexelOp op) {
+    const bool size = op == TexelOp::Size;
+    const bool sparse = op == TexelOp::SparseFetch;
+    const Id sparse_type = sparse ? ctx.TypeStruct(ctx.U32[1], ctx.F32[4]) : Id{};
+    const Id result = size ? ctx.U32[1] : sparse ? sparse_type : ctx.F32[4];
+    const Id signature = size ? ctx.TypeFunction(result, ctx.U32[1])
+                              : ctx.TypeFunction(result, ctx.U32[1], ctx.U32[1]);
+    const Id fn = ctx.OpFunction(result, spv::FunctionControlMask::MaskNone, signature);
+    const Id handle = ctx.OpFunctionParameter(ctx.U32[1]);
+    const Id coord = size ? Id{} : ctx.OpFunctionParameter(ctx.U32[1]);
+    ctx.AddLabel();
+    const Id index = ctx.OpBitwiseAnd(ctx.U32[1], handle, ctx.Const(0xfffffU));
+    const bool nonuniform = ctx.profile.support_uniform_texel_buffer_array_nonuniform_indexing;
+    const auto decorate = [&](Id id) {
+        ctx.Decorate(id, spv::Decoration::NonUniform);
+        ctx.non_uniform_ids.insert(id.value);
+    };
+    if (nonuniform) {
+        ctx.uses_nonuniform_uniform_texel_buffer = true;
+        decorate(index);
+    }
+    const auto image = [&](u32 binding, Id scalar) {
+        const Id type = ctx.TypeImage(scalar, spv::Dim::Buffer, 0U, false, false, 1, spv::ImageFormat::Unknown);
+        const Id ptr = ctx.OpAccessChain(ctx.TypePointer(spv::StorageClass::UniformConstant, type),
+                                         ctx.PoolVariable(binding, type), index);
+        const Id obj = ctx.OpLoad(type, ptr);
+        if (nonuniform) {
+            decorate(ptr);
+            decorate(obj);
+        }
+        return obj;
+    };
+    const Id tag = ctx.OpImageQuerySize(ctx.U32[1], image(kPoolTexelClass, ctx.U32[1]));
+    const std::array<Sirit::Literal, 2> tags{2U, 3U};
+    const std::array<Id, 2> integer_labels{ctx.OpLabel(), ctx.OpLabel()};
+    const Id floating = ctx.OpLabel(), merge = ctx.OpLabel();
+    ctx.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+    ctx.OpSwitch(tag, floating, tags, integer_labels);
+    for (unsigned k = 0; k < 3; ++k) {
+        ctx.AddLabel(k == 0 ? floating : integer_labels[k - 1]);
+        const auto& types = k == 0 ? ctx.F32 : k == 1 ? ctx.S32 : ctx.U32;
+        const Id obj = image(kPoolTexel, types[1]);
+        if (size) {
+            ctx.OpReturnValue(ctx.OpImageQuerySize(ctx.U32[1], obj));
+            continue;
+        }
+        Id at = coord, valid{};
+        if (fetch_bounds && fetch_bounds_buffers) {
+            valid = ctx.OpULessThan(ctx.U1, coord, ctx.OpImageQuerySize(ctx.U32[1], obj));
+            at = ctx.OpSelect(ctx.U32[1], valid, coord, ctx.u32_zero_value);
+        }
+        Id color, residency;
+        if (sparse) {
+            const Id pair = ctx.OpImageSparseFetch(ctx.TypeStruct(ctx.U32[1], types[4]), obj, at, std::nullopt, {});
+            residency = ctx.OpCompositeExtract(ctx.U32[1], pair, 0U);
+            color = ctx.OpCompositeExtract(types[4], pair, 1U);
+        } else {
+            color = ctx.OpImageFetch(types[4], obj, at);
+        }
+        if (k) color = ctx.OpBitcast(ctx.F32[4], color);
+        if (valid.value) color = ctx.OpSelect(ctx.F32[4], valid, color, ctx.ConstantNull(ctx.F32[4]));
+        ctx.OpReturnValue(sparse ? ctx.OpCompositeConstruct(result, residency, color) : color);
+    }
+    ctx.AddLabel(merge);
+    ctx.OpUnreachable();
+    ctx.OpFunctionEnd();
+    return fn;
+}
+
 void EmitContext::DefineTextureBuffers(const Info& info, u32& binding) {
     if (info.texture_buffer_descriptors.empty()) {
         return;
     }
     const spv::ImageFormat format{spv::ImageFormat::Unknown};
-    image_buffer_type = TypeImage(F32[1], spv::Dim::Buffer, 0U, false, false, 1, format);
-
-    const Id type{TypePointer(spv::StorageClass::UniformConstant, image_buffer_type)};
     texture_buffers.reserve(info.texture_buffer_descriptors.size());
-    if (profile.texture_pools) {
-        const Id id{PoolVariable(kPoolTexel, image_buffer_type)};
-        for (size_t i = 0; i < info.texture_buffer_descriptors.size(); ++i) {
-            texture_buffers.push_back({.id = id, .pointer_type = type, .count = 0, .pooled = true});
-        }
-        return;
+    if (profile.texture_pools && std::any_of(info.texture_buffer_descriptors.begin(), info.texture_buffer_descriptors.end(),
+                                            [](const auto& desc) { return desc.numeric_type > 2; })) {
+        pooled_texel_fetch = PooledTexelFunction(*this, TexelOp::Fetch);
+        pooled_texel_size = PooledTexelFunction(*this, TexelOp::Size);
+        if (info.uses_sparse_residency) pooled_texel_sparse = PooledTexelFunction(*this, TexelOp::SparseFetch);
     }
     for (const TextureBufferDescriptor& desc : info.texture_buffer_descriptors) {
-        const Id desc_type{DescType(*this, image_buffer_type, type, desc.count)};
+        const auto& types = desc.numeric_type == 1 ? S32 : desc.numeric_type == 2 ? U32 : F32;
+        const Id image = TypeImage(types[1], spv::Dim::Buffer, 0U, false, false, 1, format);
+        const Id type = TypePointer(spv::StorageClass::UniformConstant, image);
+        if (profile.texture_pools) {
+            texture_buffers.push_back({.dynamic_type = desc.numeric_type > 2, .image_type = image, .result_type = types[4],
+                                       .id = PoolVariable(kPoolTexel, image), .pointer_type = type, .count = 0, .pooled = true});
+            continue;
+        }
+        const Id desc_type{DescType(*this, image, type, desc.count)};
         const Id id{AddGlobalVariable(desc_type, spv::StorageClass::UniformConstant)};
         Decorate(id, spv::Decoration::Binding, binding);
         Decorate(id, spv::Decoration::DescriptorSet, 0U);
         Name(id, NameOf(stage, desc, "texbuf"));
         texture_buffers.push_back({
+            .image_type = image,
+            .result_type = types[4],
             .id = id,
             .pointer_type = type,
             .count = desc.count,

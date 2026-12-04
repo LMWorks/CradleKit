@@ -424,6 +424,9 @@ struct Vk {
     Img *pool_dummy[CG_SHADER_POOL_VIEWS] = {};  // a stand-in image per sampled view type
     VkBuffer pool_dummy_buf = VK_NULL_HANDLE;    // the texel buffers' stand-in
     Alloc pool_dummy_a;
+    Alloc pool_tag_alloc{};
+    VkBuffer pool_tag_buf = VK_NULL_HANDLE;
+    VkBufferView pool_tags[3]{};
     VkBufferView pool_dummy_texel = VK_NULL_HANDLE, pool_dummy_storage_texel = VK_NULL_HANDLE;
     struct TexelView {
         VkBufferView view = VK_NULL_HANDLE;
@@ -438,6 +441,7 @@ struct Vk {
     uint8_t pool_used_samp[4096] = {};           // 1 when sampler id holds a live descriptor
     // What each element holds, so that an entry registered again unchanged is not written again: texture id's entry
     // (pool_entry_key; 0 the stand-ins), sampler id's VkSampler (NULL the stand-in)
+    std::vector<uint8_t> texel_classes;   // class + 1 of a live sampled buffer view
     std::vector<uint64_t> pool_tex_key;
     VkSampler pool_samp_cur[4096] = {};
     int pool_sync_all = 0;   // every change of the table waits for the GPU (KosmicKrisp), not only a live one's

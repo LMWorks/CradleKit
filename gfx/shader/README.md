@@ -47,6 +47,7 @@ used (`CgShaderReflection.questions`), so a renderer checks them against the bou
 | Question | Asked when | Default (the base variant) |
 |---|---|---|
 | `CG_SHADER_Q_TEXTURE_TYPE` (bank, offset of the handle) | a texture size query (TXQ) whose type no sample in the program fixes; a 2D sample that may be a rectangle; a 1D fetch that may be a texel buffer | 2D |
+| `CG_SHADER_Q_TEXEL_TYPE` | numeric class of a sampled buffer at a direct bank word (float, signed or unsigned) | pooled: runtime class tag; non-pooled: float |
 | `CG_SHADER_Q_TEXTURE_INTEGER` | a storage image or fetch whose result type depends on the bound format | float |
 | `CG_SHADER_Q_TEXTURE_FORMAT` | only on a host without typeless storage image reads (never with this profile) | 0 |
 | `CG_SHADER_Q_STORAGE_POINTER` (bank, offset of 8 bytes) | the storage buffer pass meets a global access through a constant buffer address | compute c0's uniform and storage buffer table entries, as the control section lays them out (+0xa9..+0xb0, +0xb1, +0xb2; `cradlegfx/nvn2_layout.h`); nothing else (Grapnel asked the memory pools; its offline seed answered this way) |
@@ -66,6 +67,12 @@ stage; `UNREACHABLE` throws instead of being undefined behaviour.
 **Exceptions** stay inside: Eden's recompiler and sirit throw (`Shader::Exception`, `std::runtime_error`); the
 component is built with `-fexceptions` (RTTI stays off) and `cg_shader_translate` catches everything. The rest of the
 library is unchanged.
+
+CG_SHADER_TEXEL_TAG=0 forces the legacy F32 declaration for pooled sampled texel buffers and omits the binding-17
+class lookup. The switch defaults on and is part of the translator stamp.
+
+CG_SHADER_TEXEL_SPECIALIZE=1 enables per-binding numeric types for pooled sampled buffers. The default uses the runtime
+class tag for buffers whose numeric type cannot be resolved from a known constant-bank value.
 
 **Hooks.** Game-specific IR work runs through `CgShaderHooks.ir`, after the IR is optimised and before the NaN guard
 and SPIR-V. `cg_shader_hooks_grapnel` carries Grapnel's two for Ocarina of Time: PsychoV35 in the scene mapping

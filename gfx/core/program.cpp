@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <algorithm>
 #include <string>
 #include <unordered_map>
 
@@ -18,6 +19,8 @@ namespace cg {
 struct Programs {
     std::vector<Program *> list;               // by id; [0] unused
     std::vector<const ProgramSummary *> sums;  // by id, for the pass builder
+    std::vector<Program *> variants;   // private ids, outside the pass builder's summaries
+    std::unordered_map<std::string, Program *> variants_by_key;
     std::vector<uint32_t> queue;
     size_t qhead = 0;
     PlatMutex m;
@@ -57,11 +60,12 @@ static void fnv32(uint8_t out[32], const uint8_t *a, size_t n, uint64_t seed) { 
 // One translation of a stage's code (from src) into b; 0 with why set when it fails
 static int translate(StageBin &b, const StageBin &src, const CgShaderStageInfo &info, char *why, size_t why_size, int s) {
     if (&b != &src) {
+        b.answers = src.answers;
         b.present = 1, b.stage = src.stage, b.control = src.control, b.code = src.code;
         b.c1_off = src.c1_off, b.c1_size = src.c1_size;
     }
     CgShaderCode code = {b.control.data(), b.code.data(), (uint32_t)b.code.size(), 0};   // 0: the section's own length
-    CgShaderStatus st = cg_shader_translate(&code, &info, nullptr, 0, &b.res);
+    CgShaderStatus st = cg_shader_translate(&code, &info, b.answers.data(), (uint32_t)b.answers.size(), &b.res);
     if (st != CG_SHADER_OK) {
         snprintf(why, why_size, "stage %d: %s: %s", s, cg_shader_status_name(st), cg_shader_reason(b.res));
         if (b.res) cg_shader_free(b.res);
@@ -71,7 +75,8 @@ static int translate(StageBin &b, const StageBin &src, const CgShaderStageInfo &
     b.spirv = cg_shader_spirv(b.res, &b.words);
     b.refl = cg_shader_reflection(b.res);
     b.info = info;
-    memcpy(b.key, b.refl->key, CG_SHADER_KEY_SIZE);
+    if (b.answers.empty()) memcpy(b.key, b.refl->key, CG_SHADER_KEY_SIZE);
+    else cg_shader_variant_key(b.refl->key, &info, b.answers.data(), (uint32_t)b.answers.size(), b.key);
     return 1;
 }
 
@@ -82,7 +87,7 @@ CgShaderResult *stage_typed(const StageBin &src, const uint8_t color_types[8], u
     if (info.nan_guard_masked) info.nan_guard_targets = guard_targets;
     CgShaderCode code = {src.control.data(), src.code.data(), (uint32_t)src.code.size(), 0};
     CgShaderResult *res = nullptr;
-    CgShaderStatus st = cg_shader_translate(&code, &info, nullptr, 0, &res);
+    CgShaderStatus st = cg_shader_translate(&code, &info, src.answers.data(), (uint32_t)src.answers.size(), &res);
     if (st == CG_SHADER_OK) return res;
     snprintf(why, why_size, "typed pixel stage: %s: %s", cg_shader_status_name(st), cg_shader_reason(res));
     if (res) cg_shader_free(res);
@@ -196,6 +201,24 @@ static void build_one(Programs *ps, Program *p) {
             info.vertex_pulling = 0;
         }
     }
+    const auto collect = [&](int stage, const StageBin &bin) {
+        if (!bin.refl) return;
+        for (uint32_t i = 0; i < bin.refl->question_count; ++i) {
+            const auto &q = bin.refl->questions[i];
+            if (q.question != CG_SHADER_Q_TEXEL_TYPE) continue;
+            const auto same = [&](const TexelSlot &slot) {
+                return slot.stage == (uint32_t)stage && slot.bank == q.bank && slot.offset == q.offset;
+            };
+            if (std::none_of(p->texel_slots.begin(), p->texel_slots.end(), same))
+                p->texel_slots.push_back({(uint32_t)stage, q.bank, q.offset});
+        }
+    };
+    for (int s : order) collect(s, p->st[s]);
+    collect(CG_STAGE_VS, p->vs_pull);
+    for (int t = 0; t < 5; ++t) {
+        collect(CG_STAGE_GS, p->gs_cs[t]);
+        collect(CG_STAGE_GS, p->gs_ds[t]);
+    }
     // "PIPECGK1": shaders only (the first six stages' keys alone for a program without task or mesh stages: as before)
     const size_t nkeys = task.present || mesh.present ? sizeof keys : 6 * CG_SHADER_KEY_SIZE;
     fnv32(p->pair_key, keys, nkeys, 0x5049504543474b31ull);
@@ -271,6 +294,7 @@ void programs_free(Programs *ps) {
     plat_cond_broadcast(&ps->cv);
     plat_mutex_unlock(&ps->m);
     if (ps->thread) plat_thread_join(ps->thread);
+    ps->list.insert(ps->list.end(), ps->variants.begin(), ps->variants.end());
     for (Program *p : ps->list)
         if (p) {
             if (p->be && ps->cfg.release) ps->cfg.release(ps->cfg.be_self, p);
@@ -360,6 +384,44 @@ uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_
     return p->id;
 }
 
+// GPU objects and pipeline keys use the private program id. The manifest keeps the guest identity.
+Program *programs_texel_variant(Programs *ps, Program *base, const std::string &classes) {
+    std::string key(reinterpret_cast<const char *>(&base->id), sizeof(base->id));
+    key += classes;
+    program_lock(ps);
+    auto found = ps->variants_by_key.find(key);
+    if (found != ps->variants_by_key.end()) {
+        Program *p = found->second;
+        plat_mutex_unlock(&ps->m);
+        return __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROG_READY ? p : base;
+    }
+    Program *p = new Program{};
+    p->id = 0x80000000u | (uint32_t)ps->variants.size();
+    ps->variants.push_back(p);
+    ps->variants_by_key.emplace(key, p);
+    plat_mutex_unlock(&ps->m);
+    p->depth_zero = base->depth_zero;
+    memcpy(p->hash, base->hash, sizeof p->hash);
+    memcpy(p->stage_hash, base->stage_hash, sizeof p->stage_hash);
+    for (int s = 0; s < CG_PROG_SLOTS; ++s) {
+        const auto &src = base->st[s];
+        auto &bin = p->st[s];
+        bin.present = src.present;
+        bin.stage = src.stage;
+        bin.control = src.control;
+        bin.code = src.code;
+        bin.c1_off = src.c1_off;
+        bin.c1_size = src.c1_size;
+    }
+    for (size_t i = 0; i < classes.size(); ++i) {
+        const auto &q = base->texel_slots[i];
+        if (classes[i]) p->st[q.stage].answers.push_back({CG_SHADER_Q_TEXEL_TYPE, (uint8_t)q.bank, 0,
+                                                          q.offset, (uint32_t)classes[i] - 1});
+    }
+    build_one(ps, p);
+    return p->state == PROG_READY ? p : base;
+}
+
 void programs_release(Programs *ps, uint32_t id) {
     (void)ps, (void)id;   // kept until the core goes: a recording in flight may still name it
 }
@@ -371,7 +433,9 @@ const ProgramSummary *const *programs_summaries(Programs *ps, size_t *n) {
 
 Program *programs_get(Programs *ps, uint32_t id) {
     program_lock(ps);
-    Program *p = id < ps->list.size() ? ps->list[id] : nullptr;
+    const uint32_t index = id & 0x7fffffffu;
+    const auto &list = id & 0x80000000u ? ps->variants : ps->list;
+    Program *p = index < list.size() ? list[index] : nullptr;
     plat_mutex_unlock(&ps->m);
     return p;
 }

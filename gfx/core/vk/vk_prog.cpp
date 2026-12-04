@@ -265,6 +265,10 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
     if (total) {
         vp->c1 = vk_buffer(v, total, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &vp->c1a);
+        if (!vp->c1) {
+            for (int s = 0; s < CG_STAGES; ++s)
+                if (bins[s] && bins[s]->c1_size && !bins[s]->answers.empty()) return 0;
+        }
         for (int s = 0; vp->c1 && s < CG_STAGES; s++)
             if (bins[s] && bins[s]->refl && bins[s]->c1_size)
                 memcpy((uint8_t *)vp->c1a.map + vp->c1_off[s], bins[s]->code.data() + bins[s]->c1_off, bins[s]->c1_size);

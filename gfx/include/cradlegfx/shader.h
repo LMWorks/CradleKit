@@ -235,7 +235,8 @@ enum {
     CG_SHADER_POOL_TEXEL = 10,           // VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
     CG_SHADER_POOL_STORAGE = 11,         // + CG_SHADER_POOL_VIEW_1D .. _3D: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
     CG_SHADER_POOL_STORAGE_TEXEL = 16,   // VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
-    CG_SHADER_POOL_BINDINGS = 17,
+    CG_SHADER_POOL_TEXEL_CLASS = 17,     // R32_UINT view of 1, 2 or 3 elements
+    CG_SHADER_POOL_BINDINGS = 18,
 };
 enum { CG_SHADER_POOL_VIEW_1D = 0, CG_SHADER_POOL_VIEW_1D_ARRAY, CG_SHADER_POOL_VIEW_2D, CG_SHADER_POOL_VIEW_2D_ARRAY,
        CG_SHADER_POOL_VIEW_3D, CG_SHADER_POOL_VIEW_CUBE, CG_SHADER_POOL_VIEW_CUBE_ARRAY, CG_SHADER_POOL_VIEW_2D_MS,
@@ -252,6 +253,7 @@ typedef enum CgShaderQuestion {
                                      // entry of the compute c0 buffer tables, which the control section lays out; no
                                      // for anything in a graphics stage's banks)
     CG_SHADER_Q_CBUF_WORD,           // the word at (bank, offset), for a jump table outside c1 (default 0)
+    CG_SHADER_Q_TEXEL_TYPE,         // sampled buffer at (bank, offset): CG_SHADER_TYPE_FLOAT, _SINT or _UINT
 } CgShaderQuestion;
 // Texture types (CG_SHADER_Q_TEXTURE_TYPE, CgShaderResource.type)
 enum { CG_SHADER_TEX_1D = 0, CG_SHADER_TEX_1D_ARRAY, CG_SHADER_TEX_2D, CG_SHADER_TEX_2D_ARRAY, CG_SHADER_TEX_3D,

@@ -30,6 +30,21 @@
 
 namespace Shader::Optimization {
 namespace {
+// A mask that preserves the low 20 bits leaves the pool texture index unchanged.
+bool DirectTexelWord(IR::Value handle, const ConstBufferAddr& slot) {
+    if (handle.IsEmpty()) return true;
+    const IR::Inst* word = handle.TryInstRecursive();
+    if (word && word->GetOpcode() == IR::Opcode::BitwiseAnd32) {
+        IR::Value mask = word->Arg(1), source = word->Arg(0);
+        if (!mask.IsImmediate()) std::swap(mask, source);
+        if (!mask.IsImmediate() || (mask.Resolve().U32() & 0xfffffU) != 0xfffffU) return false;
+        word = source.TryInstRecursive();
+    }
+    return word && word->GetOpcode() == IR::Opcode::GetCbufU32 &&
+           word->Arg(0).IsImmediate() && word->Arg(1).IsImmediate() &&
+           word->Arg(0).Resolve().U32() == slot.index && word->Arg(1).Resolve().U32() == slot.offset;
+}
+
 struct TextureInst {
     ConstBufferAddr cbuf;
     IR::Inst* inst;
@@ -1376,7 +1391,7 @@ public:
 
     u32 Add(const TextureBufferDescriptor& desc) {
         return Add(texture_buffer_descriptors, desc, [&desc](const auto& existing) {
-            return desc.cbuf_index == existing.cbuf_index &&
+            return desc.numeric_type == existing.numeric_type && desc.cbuf_index == existing.cbuf_index &&
                    desc.cbuf_offset == existing.cbuf_offset &&
                    desc.shift_left == existing.shift_left &&
                    desc.secondary_cbuf_index == existing.secondary_cbuf_index &&
@@ -1859,7 +1874,18 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         }
         default:
             if (flags.type == TextureType::Buffer) {
+                const AskingCbuf asking{env, cbuf};
+                // TrackCached also describes computed handles by a contributing bank word.
+                // Only specialize when this very word supplies the entire texture index.
+                u32 type = 0;
+                if (!host_info.texture_pools) {
+                    type = env.TexelBufferType(0);
+                } else if (host_info.pooled_texel_tag) {
+                    type = cbuf.index != POOL_UNKNOWN_BANK && DirectTexelWord(texture_inst.handle, cbuf)
+                               ? env.TexelBufferType(~0U) : ~0U;
+                }
                 index = descriptors.Add(TextureBufferDescriptor{
+                    .numeric_type = type,
                     .has_secondary = cbuf.has_secondary,
                     .cbuf_index = cbuf.index,
                     .cbuf_offset = cbuf.offset,

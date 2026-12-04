@@ -727,7 +727,8 @@ CPU polls: plan 3.12), ASTC kept compressed (BC re-encode), depth and stencil up
 arrays, quads and line loops, the fixed-function alpha test, finer barriers and layouts, parallel replay, the
 submission scheduler, the Metal back end; a parallel offline prebuild (it builds one program at a time); stand-ins for
 a native geometry stage; typed pixel stages for integer colour targets on the shader-object path (its linked stages
-are made once, with float outputs: an integer target takes what the driver makes of them); integer textures read
-through the stages' float declarations (the bits come through on KosmicKrisp; `CG_SHADER_Q_TEXTURE_INTEGER` is never
-answered). A hoisted (not versioned) index write keeps no copy
+are made once, with float outputs: an integer target takes what the driver makes of them); integer sampled images and storage images whose type depends on the bound format.
+Pooled sampled texel buffers use the runtime class tag by default. CG_SHADER_TEXEL_SPECIALIZE=1 enables
+specialization on known constant-bank words at draw or dispatch time.
+GPU-computed handles and buffer contents without a known upload use the pool class tag. A hoisted (not versioned) index write keeps no copy
 of its bytes, so the first sprite of a pass reads its whole vertex binding.

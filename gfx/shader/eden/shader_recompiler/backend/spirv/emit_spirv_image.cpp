@@ -289,7 +289,7 @@ Id TextureImage(EmitContext& ctx, IR::TextureInstInfo info, const IR::Value& ind
     if (info.type == TextureType::Buffer) {
         const TextureBufferDefinition& def{ctx.texture_buffers.at(info.descriptor_index)};
         if (def.pooled) {
-            return PoolElement(ctx, def.id, def.pointer_type, ctx.image_buffer_type, index, false,
+            return PoolElement(ctx, def.id, def.pointer_type, def.image_type, index, false,
                                NonUniformKind::UniformTexelBuffer);
         }
         if (def.count > 1) {
@@ -297,14 +297,14 @@ Id TextureImage(EmitContext& ctx, IR::TextureInstInfo info, const IR::Value& ind
             const bool non_uniform{
                 MarkNonUniform(ctx, idx, index, NonUniformKind::UniformTexelBuffer)};
             const Id ptr{ctx.OpAccessChain(def.pointer_type, def.id, idx)};
-            const Id object{ctx.OpLoad(ctx.image_buffer_type, ptr)};
+            const Id object{ctx.OpLoad(def.image_type, ptr)};
             if (non_uniform) {
                 DecorateNonUniform(ctx, ptr);
                 DecorateNonUniform(ctx, object);
             }
             return object;
         }
-        return ctx.OpLoad(ctx.image_buffer_type, def.id);
+        return ctx.OpLoad(def.image_type, def.id);
     } else {
         const TextureDefinition& def{ctx.textures.at(info.descriptor_index)};
         if (def.pooled) {
@@ -944,10 +944,21 @@ Id EmitImageGatherDref(EmitContext& ctx, IR::Inst* inst, const IR::Value& index,
 Id EmitImageFetch(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords, Id offset,
                   Id lod, Id ms) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
-    const bool is_integer{IsTextureInteger(ctx, info)};
-    const Id result_type{is_integer ? ctx.U32[4] : ctx.F32[4]};
+    const Id result_type = info.type == TextureType::Buffer ? ctx.texture_buffers.at(info.descriptor_index).result_type
+                         : IsTextureInteger(ctx, info) ? ctx.U32[4] : ctx.F32[4];
+    const bool is_integer = result_type.value != ctx.F32[4].value;
     AddOffsetToCoordinates(ctx, info, coords, offset);
     if (info.type == TextureType::Buffer) {
+        if (ctx.texture_buffers.at(info.descriptor_index).dynamic_type) {
+            const Id handle = index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index);
+            if (auto* sparse = inst->GetAssociatedPseudoOperation(IR::Opcode::GetSparseFromOp)) {
+                const Id pair = ctx.OpFunctionCall(ctx.TypeStruct(ctx.U32[1], ctx.F32[4]), ctx.pooled_texel_sparse, handle, coords);
+                sparse->SetDefinition(ctx.OpImageSparseTexelsResident(ctx.U1, ctx.OpCompositeExtract(ctx.U32[1], pair, 0U)));
+                sparse->Invalidate();
+                return ctx.OpCompositeExtract(ctx.F32[4], pair, 1U);
+            }
+            return ctx.OpFunctionCall(ctx.F32[4], ctx.pooled_texel_fetch, handle, coords);
+        }
         lod = Id{};
     }
     if (Sirit::ValidId(ms)) {
@@ -975,6 +986,12 @@ Id EmitImageFetch(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id c
 Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id lod,
                             const IR::Value& skip_mips_val) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    if (info.type == TextureType::Buffer && ctx.texture_buffers.at(info.descriptor_index).dynamic_type) {
+        const Id handle = index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index);
+        const Id width = ctx.OpFunctionCall(ctx.U32[1], ctx.pooled_texel_size, handle);
+        return ctx.OpCompositeConstruct(ctx.U32[4], width, ctx.u32_zero_value, ctx.u32_zero_value,
+                                        ctx.Const(skip_mips_val.U1() ? 0U : 1U));
+    }
     const Id image{TextureImage(ctx, info, index)};
     const Id zero{ctx.u32_zero_value};
     const bool skip_mips{skip_mips_val.U1()};
@@ -998,7 +1015,7 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, const IR::Value& i
     case TextureType::ColorArrayCube:
         return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[3]), mips());
     case TextureType::Buffer:
-        return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[1]), zero, zero, mips());
+        return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[1]), zero, zero, ctx.Const(skip_mips ? 0U : 1U));
     }
     throw LogicError("Unspecified image type {}", info.type.Value());
 }

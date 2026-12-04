@@ -131,6 +131,9 @@ struct Enc {
     uint64_t dispatches = 0, dispatches_skipped = 0, storage_unresolved = 0;
     // where the compute stage's inline bank 0 went at its last push (the staging ring), for an indirect dispatch's
     // counts (CgRecDispatch.ind_c0); VK_NULL_HANDLE: not given inline
+    Program *last_texel_base = nullptr, *last_texel_variant = nullptr;
+    std::string last_texel_classes;
+    const CgRecUpdate *known_upload = nullptr;   // last buffer update, until another GPU writer
     VkBuffer cs_c0_buf = VK_NULL_HANDLE;
     VkDeviceSize cs_c0_off = 0, cs_c0_size = 0;
 };
@@ -541,6 +544,50 @@ const State::Inline *inline_bank(const Enc &e, int ss, uint32_t bank) {
     return nullptr;
 }
 
+// Only use bytes known to match the bound GPU data. A CPU-visible mirror can be stale.
+static Program *texel_program(Enc &e, Program *base, const CgRecDispatch *dispatch = nullptr) {
+    if (base->texel_slots.empty()) return base;
+    static thread_local std::string classes;
+    classes.clear();
+    bool resolved = false;
+    for (const TexelSlot &slot : base->texel_slots) {
+        const auto &bin = base->st[slot.stage];
+        const uint64_t end = (uint64_t)slot.offset + 4;
+        const uint8_t *word = nullptr;
+        if (slot.bank == 1 && bin.c1_size) {
+            if (end <= bin.c1_size) word = bin.code.data() + bin.c1_off + slot.offset;
+        } else if (const auto *k = inline_bank(e, slot.stage, slot.bank); k && k->size) {
+            if (end <= k->size) word = k->data + slot.offset;
+            if (dispatch && dispatch->ind && dispatch->ind_c0 > 0 && slot.bank == 0 &&
+                end > (uint32_t)dispatch->ind_c0 && slot.offset < (uint64_t)dispatch->ind_c0 + 12) word = nullptr;
+        } else if (e.known_upload && slot.bank >= 3 && slot.bank - 3 < CG_MAX_UBO) {
+            const auto &range = e.s.ubo[slot.stage][slot.bank - 3];
+            const auto &u = *e.known_upload;
+            const uint64_t addr = range.addr + slot.offset;
+            VkBuffer buf;
+            VkDeviceSize off;
+            if (addr >= range.addr && addr >= u.dst && u.size >= 4 && addr - u.dst <= u.size - 4 &&
+                end <= range.size && end <= e.v->props.limits.maxUniformBufferRange &&
+                buf_of(e.v, range.addr, range.size, &buf, &off) && off % e.v->props.limits.minUniformBufferOffsetAlignment == 0)
+                word = reinterpret_cast<const uint8_t*>(&u + 1) + (addr - u.dst);
+        }
+        uint8_t type = 0;
+        if (word) {
+            uint32_t id;
+            memcpy(&id, word, 4);
+            id &= 0xfffff;
+            if (id < e.v->texel_classes.size()) type = e.v->texel_classes[id];
+        }
+        classes.push_back(static_cast<char>(type));
+        resolved |= type != 0;
+    }
+    if (!resolved) return base;
+    if (e.last_texel_base == base && e.last_texel_classes == classes) return e.last_texel_variant;
+    e.last_texel_base = base;
+    e.last_texel_classes = classes;
+    return e.last_texel_variant = programs_texel_variant(e.b->progs, base, classes);
+}
+
 // A storage buffer whose address and size a stage reads from an inline bank or a bound uniform range in CPU-visible
 // memory ({u64 address, u32 size} at the offset):
 // bound from the storage alignment below the address, as the translation finds the buffer's base (Eden's storage
@@ -633,6 +680,7 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
                 if (bank < 18 && r->constant_buffer_sizes[bank] && r->constant_buffer_sizes[bank] < size)
                     size = std::min(k->size, (r->constant_buffer_sizes[bank] + 15) & ~15u);
                 uint8_t *m = vk_staging(v, size + ua, &so, SM_STAGE_INLINE);
+                if (!m && !sb.answers.empty()) { wr.bad = 1; return; }
                 if (m) {
                     uint64_t at = (so + ua - 1) / ua * ua;
                     memcpy(m + (at - so), k->data, size);
@@ -734,7 +782,7 @@ int bind_program(Enc &e, Program **out) {
         e.bound_program = e.s.program;
         e.dirty |= D_VERTEX | D_MASK;   // (the write mask: within its pixel stage's outputs)
     }
-    *out = p;
+    *out = texel_program(e, p);
     return 1;
 }
 
@@ -1256,6 +1304,7 @@ int gs_prestep(Enc &e, const std::vector<Item> &items, size_t begin, const Pass 
         }
     }
     if (!any) return 0;
+    e.known_upload = nullptr;
     const char *env = getenv("CG_VK_GS_BATCH");   // (read at each such pass: the tests turn it off and on)
     if (env && !atoi(env)) return 0;
     static thread_local State s0;
@@ -1293,7 +1342,7 @@ int gs_prestep(Enc &e, const std::vector<Item> &items, size_t begin, const Pass 
         // (a draw not made here is counted where it is drawn: these counts as they were)
         const uint64_t c0 = e.b->draws_skipped, c1 = e.b->gs_skipped, c2 = e.b->pipeline_waits, c3 = e.unsupported;
         GsDraw g;
-        if (gs_prepare(e, h, p, prim, g) && gs_store(e, g)) {
+        if (gs_prepare(e, h, texel_program(e, p), prim, g) && gs_store(e, g)) {
             e.gs_pre.push_back(g), at.push_back(e.s);
         } else {
             e.b->draws_skipped = c0, e.b->gs_skipped = c1, e.b->pipeline_waits = c2, e.unsupported = c3;
@@ -1381,6 +1430,10 @@ int dispatch(Enc &e, const CgRecHdr *h) {   // 1: work recorded
     // Always wait for compute shaders in async mode: compute dispatches populate GPU state and CPU readbacks
     // (culling, indirect args, DistanceField readback counts) that cannot be skipped without leaving stale memory.
     VkProg *vp = p && p->st[CG_STAGE_CS].present && programs_ready(e.b->progs, e.s.cprogram, 1) ? (VkProg *)p->be : nullptr;
+    if (vp) {
+        p = texel_program(e, p, d);
+        vp = (VkProg *)p->be;
+    }
     const char *why = !p ? "unknown" : !p->st[CG_STAGE_CS].present ? "has no compute stage"
                     : !vp ? (p->state == PROG_FAILED ? p->why : "not ready") : nullptr;
     if (!why && !vp->cs_pipe) why = "has no pipeline";
@@ -1742,6 +1795,7 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
     Program *p = programs_get(e.b->progs, e.s.program);
     if (!p || !programs_ready(e.b->progs, e.s.program, must_draw(e)))
         return skip(p && p->state == PROG_FAILED ? "its program failed" : "its program is not ready");
+    p = texel_program(e, p);
     VkProg *vp = p->be ? ((VkProg *)p->be)->mesh : nullptr;
     if (!p->st[CG_STAGE_MESH].present) return skip("its program has no mesh stage");
     if (!vp) return skip(p->st[CG_STAGE_TASK].present && !v->has_task ? "the device has no task stages" : "no mesh set");
@@ -2045,6 +2099,7 @@ static void dropped(Vk *v, uint64_t dst, uint64_t size, const char *why) {
 }
 
 void transfer(Enc &e, const CgRecHdr *h) {
+    e.known_upload = nullptr;
     Vk *v = e.v;
     const void *a = h + 1;
     // buffer to buffer: ordered only after the earlier transfers it meets (read after write, write after either)
@@ -2079,6 +2134,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
         }
         VkBufferCopy c = {so, u->dst - dp->addr, u->size};
         vkCmdCopyBuffer(e.cb, v->staging, dp->buf, 1, &c);
+        e.known_upload = u;
         if (dp->cpu_visible && dp->kind == POOL_COPY) vk_mem_readback_staged(v, u->dst, s, u->size, e.b->fence);
         break;
     }
@@ -2480,6 +2536,7 @@ void vk_execute(Vk *v, Batch &b) {
             const uint64_t prev_skip = e.b->draws_skipped;
             if (!e.prof_prog) e.prof_prog = e.s.program;
             draw(e, h);
+            e.known_upload = nullptr;
             if (e.b->draws_skipped == prev_skip) e.part_draws++;
             if (b.trace && snap_pass >= 0 && snap_cur_pass == snap_pass && e.in_pass && e.pass && e.pass->ncolor &&
                 e.pass->has_color[0] && snaps.size() < 64) {
@@ -2520,6 +2577,7 @@ void vk_execute(Vk *v, Batch &b) {
         case CG_REC_DRAW_MESH: {
             const uint64_t prev_skip = e.b->draws_skipped;
             draw_mesh(e, h);
+            e.known_upload = nullptr;
             if (e.b->draws_skipped == prev_skip) e.part_draws++;
             break;
         }
@@ -2527,7 +2585,8 @@ void vk_execute(Vk *v, Batch &b) {
             if (e.in_pass) clear_in_pass(e, h);
             break;
         case CG_REC_DISPATCH:
-            if (dispatch(e, h)) e.part_draws++;   // (one skipped records nothing: no part of the split's count)
+            if (dispatch(e, h)) e.part_draws++;
+            e.known_upload = nullptr;   // (one skipped records nothing: no part of the split's count)
             break;
         case CG_REC_UPDATE: case CG_REC_COPY_BUF: case CG_REC_FILL_BUF: case CG_REC_COPY_B2I: case CG_REC_COPY_I2B:
         case CG_REC_COPY_I2I: case CG_REC_CLEAR_IMAGE: case CG_REC_UPSCALE:

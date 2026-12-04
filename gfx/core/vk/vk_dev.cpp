@@ -1047,23 +1047,29 @@ VkCommandBuffer vk_once_begin(Vk *v, VkCommandPool *pool) {
 
 VkResult vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb) {
     SubmitPhase phase(SM_SUBMIT);
+    const char *operation = "vkEndCommandBuffer";
     VkResult r = vkEndCommandBuffer(cb);
     VkFence f = VK_NULL_HANDLE;
     if (r == VK_SUCCESS) {
+        operation = "vkCreateFence";
         VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         r = vkCreateFence(v->dev, &fi, nullptr, &f);
     }
     if (r == VK_SUCCESS) {
+        operation = "vkQueueSubmit2";
         VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cb, 0};
         VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, 0, nullptr};
         plat_mutex_lock(&v->qlock);
         r = vkQueueSubmit2(v->q, 1, &si, f);
         plat_mutex_unlock(&v->qlock);
-        if (r == VK_SUCCESS) r = vkWaitForFences(v->dev, 1, &f, VK_TRUE, UINT64_MAX);
+        if (r == VK_SUCCESS) {
+            operation = "vkWaitForFences";
+            r = vkWaitForFences(v->dev, 1, &f, VK_TRUE, UINT64_MAX);
+        }
     }
     if (r != VK_SUCCESS) {
         if (v->trace_loss && !__atomic_load_n(&v->fault_reported, __ATOMIC_RELAXED))
-            vk_log(v, "core: standalone Vulkan work failed (%d)", (int)r);
+            vk_log(v, "core: standalone Vulkan work failed at %s (%d)", operation, (int)r);
         vk_device_lost(v, r);
     }
     if (f) vkDestroyFence(v->dev, f, nullptr);

@@ -105,16 +105,18 @@ def check(prof, exefs):
         n_guards = sum(len(v) for v in table.guards.values())
         n_spins = sum(len(v) for v in table.spins.values())
         print(f'  table: {len(table.sets)} sets, {n_sites} sites, {n_spans} spans, {n_guards} guards, '
-              f'{n_spins} spin back-edges, {len(table.matches)} match rows')
+              f'{n_spins} spin back-edges, {len(table.matches)} match rows, '
+              f'{sum(map(len, table.hook_rows.values()))} hooks')
         if exefs is not None:
             fs = ExeFS(exefs)
             for name, base, _ in mods:
-                if not any(name in d for d in (table.sites, table.spans, table.guards, table.spins)) and \
+                if not any(name in d for d in (table.sites, table.spans, table.guards, table.spins, table.hook_rows)) and \
                         not any(m[1] == name for m in table.matches):
                     continue
                 mod = Module(name, fs.spec(name), base, 'c', (), prof.options)
-                if any(m[1] == name for m in table.matches):   # the rules are located among the discovered starts
+                if name in table.hook_rows or any(m[1] == name for m in table.matches):
                     starts, _ = gen.discover(mod, prof.options)
+                    patches.resolve_hooks(table, mod, name, mod.lo + starts * 4)
                     for spec, n in patches.resolve_matches(table, mod, name, mod.lo + starts * 4):
                         print(f'  {name}: match {spec}: ' + (f'{n} sites' if n is not None else 'does not apply'))
                 patches.check(table, mod, name)

@@ -475,9 +475,10 @@ def setjmp_owners(mod, starts):
 class Emitter:
     """C for the functions of one module. starts is the set of every function start of the module."""
 
-    def __init__(self, mod, starts, patched=None, opt=None, spins=None, guards=None, spanned=None):
+    def __init__(self, mod, starts, patched=None, opt=None, spins=None, guards=None, spanned=None, hooks=None):
         self.mod = mod
         self.opt = opt = opt or Options()
+        self.hooks = hooks or {}
         self.guards = guards or {}     # {address: (set index, target, kind, register, action)} (patches.py `guard`)
         self.starts = starts
         self.patched = patched or {}   # {address: (set index, [replacement words])} (cradlelift/patches.py)
@@ -892,6 +893,19 @@ class Emitter:
             self.stats['external_branches'] += 1
             return f'{publish(i)}{spill_call}c->pc = {hx(t)}; {tail(dispatch)}'
 
+        hook = []
+        if entry in self.hooks:
+            group, host = self.hooks[entry]
+            self.uses_patches = True
+            hook = [f'    if (__atomic_load_n(&rt_patch_on[{group}], __ATOMIC_RELAXED)) {{']
+            if pinned:
+                hook.append('        RT_PIN_STORE(c);')
+            hook += [f'        c->pc = {hx(entry)};',
+                     f'        if (rt_entry_hook_{host}(c)) return' + (' c->x[0];' if pinned else ';')]
+            if pinned:
+                hook.extend(f'        {regs.param(r)} = {regs.cpu(r)};' for r in self.pin)
+            hook.append('    }')
+
         if all_labels:
             # An unresolved computed br re-enters the function through fb_<entry>, which switches on c->pc to any
             # instruction. A goto to a shared dispatch block inside the body instead turns every instruction into
@@ -902,7 +916,7 @@ class Emitter:
             if not pinned:
                 enter = f'rt_sj_owner(c, {fb}, {hx(entry)}, {hx(end)});' if sj_owner else redispatch
                 out = [f'static void {fb}(Cpu *c);',
-                       f'void {fname(entry)}(Cpu *c) {{', f'    FN_ENTER({hx(entry)});', f'    c->pc = {hx(entry)};',
+                       f'void {fname(entry)}(Cpu *c) {{', f'    FN_ENTER({hx(entry)});', *hook, f'    c->pc = {hx(entry)};',
                        f'    {enter}', '}',
                        f'static void {fb}(Cpu *c) {{', f'    switch (c->pc) {{ {cases} default: break; }}',
                        f'    {MUSTTAIL} rt_dispatch(c);']
@@ -916,7 +930,7 @@ class Emitter:
                 out = [f'static RT_PIN_FN({fb});']
                 if sj_owner:
                     out.append(f'static void {fbc}(Cpu *c) {{ c->x[0] = {fb}(c, RT_PIN_ARGS(c)); }}')
-                out += [f'RT_PIN_FN({fname(entry)}) {{', f'    RT_PIN_FN_ENTER({hx(entry)});', '    RT_PIN_STORE(c);',
+                out += [f'RT_PIN_FN({fname(entry)}) {{', f'    RT_PIN_FN_ENTER({hx(entry)});', *hook, '    RT_PIN_STORE(c);',
                         f'    c->pc = {hx(entry)};', f'    {enter}', '}',
                         f'static RT_PIN_FN({fb}) {{', f'    switch (c->pc) {{ {cases} default: break; }}',
                         f'    {tail(dispatch)}']
@@ -924,6 +938,7 @@ class Emitter:
             redispatch = tail(dispatch)
             out = ([f'RT_PIN_FN({fname(entry)}) {{', f'    RT_PIN_FN_ENTER({hx(entry)});'] if pinned else
                    [f'void {fname(entry)}(Cpu *c) {{', f'    FN_ENTER({hx(entry)});'])
+            out.extend(hook)
             if fp.used:
                 out.append('    ' + fp.decl())
 
@@ -1186,6 +1201,9 @@ def chunk_text(name, number, emitter, fns):
         protos = ''.join(f'RT_PIN_FN({fname(r)});\n' for r in sorted(refs))
     else:
         protos = ''.join(f'void {fname(r)}(Cpu *c);\n' for r in sorted(refs))
+    hosts = sorted({emitter.hooks[a][1] for a, _ in fns if a in emitter.hooks})
+    if hosts:
+        protos += '#include "entry_hook.h"\n' + ''.join(f'RT_ENTRY_HOOK({h});\n' for h in hosts)
     if emitter.uses_patches:
         protos += 'extern uint8_t rt_patch_on[];\n'
     if emitter.uses_setjmp:
@@ -1308,7 +1326,7 @@ def _emitter(name):
                                            _W['patches'].for_module(name, base), _W['opt'],
                                            spins=_W['patches'].spins_for(name, base),
                                            guards=_W['patches'].guards_for(name, base),
-                                           spanned=_W['patches'].spans_for(name, base))
+                                           spanned=_W['patches'].spans_for(name, base), hooks=_W['patches'].hooks.get(name))
     return e
 
 
@@ -1423,6 +1441,7 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
         path = fs.spec(name)
         mod = Module(name, path, base, 'c', image.get(name, ()), opt)
         starts, dstats = discover(mod, opt)
+        patches.resolve_hooks(table, mod, name, mod.lo + starts * 4)
         matched = patches.resolve_matches(table, mod, name, mod.lo + starts * 4)
         for spec, n in matched:
             print(f'{name}: match {spec}: ' + (f'{n} sites' if n is not None else 'does not apply'), file=sys.stderr)

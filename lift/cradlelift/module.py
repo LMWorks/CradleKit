@@ -118,13 +118,14 @@ class Module:
                 starts.add(self.base + add)
         return sorted(a for a in starts if self.in_text(a))
 
-    def import_stubs(self, names):
+    def import_stubs(self, names, *, undefined_only=False):
         """PLT stubs of the imports named in names (absolute addresses): `adrp x16, page; ldr x17, [x16, #off];
         add x16, x16, #off; br x17`, whose GOT slot page + off holds a JUMP_SLOT or GLOB_DAT relocation of one of
         those symbols."""
         n = self.nso
         slots = {self.base + off for off, typ, si, _ in n.relocs
-                 if typ in (R_AARCH64_JUMP_SLOT, R_AARCH64_GLOB_DAT) and si and n.syms[si][0] in names}
+                 if typ in (R_AARCH64_JUMP_SLOT, R_AARCH64_GLOB_DAT) and si and n.syms[si][0] in names
+                 and (not undefined_only or not n.syms[si][2])}
         w = self.words
         adrp = np.flatnonzero(((w[:-3] & 0x9F00001F) == 0x90000010) & ((w[1:-2] & 0xFFC003FF) == 0xF9400211)
                               & (w[3:] == 0xD61F0220))
@@ -133,6 +134,9 @@ class Module:
             a, v = self.lo + 4 * i, int(w[i])
             imm = ((v >> 29) & 3) | (((v >> 5) & 0x7FFFF) << 2)
             page = (a & ~0xFFF) + ((imm - (1 << 21) if imm & (1 << 20) else imm) << 12)
-            if page + ((int(w[i + 1]) >> 10) & 0xFFF) * 8 in slots:
+            offset = ((int(w[i + 1]) >> 10) & 0xFFF) * 8
+            if undefined_only and int(w[i + 2]) != (0x91000210 | (offset << 10)):
+                continue
+            if page + offset in slots:
                 stubs.add(a)
         return stubs

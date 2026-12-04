@@ -311,3 +311,41 @@ made on.
 
 GPL-3.0-or-later (CradleKit's `LICENSE`); CradleKit's `NOTICE.md`, section "The lifter", says what came from where,
 with the MIT notices of LAS Recomp and TotK Recomp.
+
+### Replacing a guest function at entry
+
+A patch table can attach host code to selected function entries. For example, to instrument or replace the caller's
+PLT stub for an imported function, add these rows to the game's patch table and regenerate its lifted C.
+
+```text
+set  scan SCAN_HOOK 0
+hook scan main import:strlen empty_scan
+```
+
+Link a C or C++ definition in the game or engine. The header supplies the same C linkage and signature as the
+generated declaration. For example, this hook returns the length of the empty string itself and delegates all
+other strings to the original function.
+
+```c
+#include "entry_hook.h"
+
+RT_ENTRY_HOOK(empty_scan) {
+    if (LD8(c->x[0])) return 0;
+    c->x[0] = 0;
+    return 1;
+}
+```
+
+The selector may also be a hexadecimal module offset or an engine rule such as `myengine:scan` from
+`lift/engines/myengine.toml`. A hook rule describes one function. Give its discovered size and masked fingerprints
+as produced by `cradlelift fingerprint`. A hook-only rule can omit `cuts`. Both generation and `check --exefs`
+reject missing, ambiguous, interior or duplicate entries. An import selector hooks all discovered PLT stubs for
+that undefined symbol in the specified module. A call through a function pointer that bypasses the stub also
+bypasses its hook.
+
+The enabled hook receives the Cpu before the guest prologue, with the entry in PC and the caller's return address
+in X30. Return zero to execute the original with the updated registers and flags. Return nonzero after writing the
+guest result to return directly to the caller. Observe the original function's calling convention, including its
+callee-saved registers. Use the same address mapping and write tracking as other runtime writes. With the pinned
+ABI, generated code publishes pinned arguments before calling the hook and reloads them on fallthrough. Each
+selected entry tests its existing patch-set byte. Other functions emit their usual code.

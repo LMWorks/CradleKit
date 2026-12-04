@@ -42,6 +42,9 @@ fn_c2:
     ret
     .globl fn_x
 fn_x:""" + BODY.format(data='da', callee='fn_c1').replace('stlr w9', 'str w9') + """
+    .globl fn_end
+fn_end:
+    ret
     .section .rodata
     .p2align 12
 da: .word 1
@@ -57,7 +60,7 @@ class Match(unittest.TestCase):
         img, syms = sample.build(SRC)
         cls.syms = syms
         cls.off = {k: v - sample.BASE for k, v in syms.items()}
-        cls.exefs = sample.exefs(img, [cls.off[k] for k in ('fn_a', 'fn_b', 'fn_x', 'fn_c1', 'fn_c2')])
+        cls.exefs = sample.exefs(img, [cls.off[k] for k in ('fn_a', 'fn_b', 'fn_x', 'fn_c1', 'fn_c2', 'fn_end')])
         cls.mod = Module('main', cls.exefs / 'main', sample.BASE, 'c')
         starts, _ = gen.discover(cls.mod)
         cls.starts = cls.mod.lo + starts * 4
@@ -125,6 +128,17 @@ class Match(unittest.TestCase):
                          ('match zz main eng:r', 'unknown set'), ('match acq main eng:r maybe', 'only flag')):
             with self.assertRaisesRegex(patches.PatchError, err):
                 self.table(row)
+
+    def test_entry_fingerprint(self):
+        rule = self.root / 'eng.toml'
+        def locate(fn):
+            rule.write_text(f'[rules.r]\n[[rules.r.functions]]\nsize = 36\nfingerprints = ["{self.fp(fn)}"]\n')
+            t = self.table('hook acq main eng:r sync')
+            patches.resolve_hooks(t, self.mod, 'main', self.starts)
+            return t.hooks['main']
+        self.assertEqual(locate('fn_x'), {self.syms['fn_x']: (0, 'sync')})
+        with self.assertRaisesRegex(patches.PatchError, '2 matching'):
+            locate('fn_a')
 
     def test_gen_and_check(self):
         self.rule([self.fp('fn_x')])

@@ -84,7 +84,7 @@ int main(int argc, char **argv) {
 """
 
 
-def run(name, src, options, body, hooks='', defines=(), kind='s'):
+def run(name, src, options, body, hooks='', defines=(), kind='s', patches=None):
     """(exit code, stdout) of the driver body run against the sample src lifted with options."""
     img, syms = sample.build(src, kind)
     work = sample.WORK / f'run-{name}'
@@ -93,7 +93,11 @@ def run(name, src, options, body, hooks='', defines=(), kind='s'):
     seeds = [v - sample.BASE for k, v in syms.items() if k.startswith('fn_')]
     exefs = sample.exefs(img, seeds)
     prof = work / 'p.toml'
-    prof.write_text(f'name = "{name}"\n[options]\n{options}')
+    table = ''
+    if patches is not None:
+        (work / 'test.patches').write_text(patches)
+        table = 'patches = "test.patches"\n'
+    prof.write_text(f'name = "{name}"\n{table}[options]\n{options}')
     out = work / 'out'
     if gen.run(profile.load(prof), exefs, out, jobs=1) != 0:
         raise RuntimeError('gen failed')

@@ -106,8 +106,9 @@ uses `plat_win_mark_range`. When the zero-based HOS soft-watch backend is presen
 addresses directly, including when `RT_MEM_BASE` is nonzero. Bulk marks cover all pages independently of the
 GPU page filter for short lifted stores.
 
-A game that builds `hos/core/*.c` picks up libc HLE on a runtime rebuild.
-
+A game that builds `hos/core/*.c` picks up libc HLE on a runtime rebuild. To supply game or engine replacements,
+add `hook` rows to the game's lifter table, regenerate the selected modules and link the matching
+`RT_ENTRY_HOOK(name)` definitions from `lift/rt/entry_hook.h`. See the lifter README for the selector syntax and ABI.
 
 The standalone loader relocation fixture links the loader directly. On macOS, after building the kit library:
 

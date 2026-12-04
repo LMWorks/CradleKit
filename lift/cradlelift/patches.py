@@ -12,6 +12,10 @@ Lifted code cannot be byte-patched when the game runs, so a patch is applied whe
   span <set> <module> <address> <word> [<word> ...]
                                             the original words from <address> on, skipped whole when the set is on
 
+  hook <set> <module> <offset | engine:rule | import:name> <host name>
+                                            a direct RT_ENTRY_HOOK(name) at a discovered entry (lift/rt/entry_hook.h).
+                                            An engine rule selects one function. An import selects its module's PLT stubs.
+
   spin <module> <head> <back-edge> [<back-edge> ...]
 
   match <set> <module> <engine>:<rule> [require]
@@ -104,6 +108,8 @@ class Table:
         self.guards = guards or {}   # {module: {offset: (set index, target offset, kind, register, original, action)}}
         self.sources = {}          # {(module, offset): mod name or "table"}: who patched the site
         self.image = []            # [(module, offset, bytes)]: enabled code mods' bytes, lifted in place (load_image)
+        self.hook_rows = {}        # module -> [(set, selector, host name, where)]
+        self.hooks = {}            # module -> {absolute function entry: (set, host name)}
         self.matches = []          # [(set index, module, rule spec, required, where)]: `match` rows (resolve_matches)
         self.resolved = []         # [(rule spec, module, offset, original, [replacement words], why)]
 
@@ -134,6 +140,7 @@ def load(path, mods):
     """Table from a patch file; mods is layout() output [(name, base, size)]."""
     from . import engines
     sets, index, sites, spins, spans, guards, sources, matches = [], {}, {}, {}, {}, {}, {}, []
+    hook_rows = {}
     bases = {n: (b, s) for n, b, s in mods}
     for no, raw in enumerate(Path(path).read_text().splitlines(), 1):
         f = raw.split('#', 1)[0].split()
@@ -215,6 +222,28 @@ def load(path, mods):
             if off in mod:
                 raise PatchError(f'{where}: {f[2]}+{off:#x} guarded twice')
             mod[off] = (index[f[1]], target, f[5], reg, orig, act)
+        elif f[0] == 'hook' and len(f) == 5:
+            _, group, module, target, host = f
+            if group not in index or module not in bases:
+                raise PatchError(f'{where}: unknown hook set {group} or module {module}')
+            if not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', host):
+                raise PatchError(f'{where}: invalid hook name {host!r}')
+            if target.startswith('import:'):
+                if not target[7:]:
+                    raise PatchError(f'{where}: empty import name')
+            elif ':' in target:
+                try:
+                    engines.load(target, entry=True)
+                except engines.RuleError as e:
+                    raise PatchError(f'{where}: {e}')
+            else:
+                try:
+                    target = int(target, 16)
+                except ValueError:
+                    raise PatchError(f'{where}: invalid hook offset {target!r}')
+                if target % 4 or not 0 <= target < bases[module][1]:
+                    raise PatchError(f'{where}: hook offset {target:#x} outside module or unaligned')
+            hook_rows.setdefault(module, []).append((index[group], target, host, where))
         elif f[0] == 'match' and len(f) in (4, 5):
             if f[1] not in index:
                 raise PatchError(f'{where}: unknown set {f[1]}')
@@ -247,8 +276,36 @@ def load(path, mods):
         raise PatchError(f'no room for the patch page after main ({page:#x})')
     table = Table(sets, sites, page, spins, spans, guards)
     table.sources = sources
+    table.hook_rows = hook_rows
     table.matches = matches
     return table
+
+
+def resolve_hooks(table, mod, name, starts):
+    """Bind each hook row to discovered entries, after enabled code mods have been applied."""
+    from . import engines
+    if name not in table.hook_rows:
+        return
+    entries = set(starts)
+    hooks = {}
+    for group, target, host, where in table.hook_rows[name]:
+        if isinstance(target, int):
+            addresses = [mod.base + target]
+        elif target.startswith('import:'):
+            addresses = mod.import_stubs({target[7:]}, undefined_only=True)
+        else:
+            try:
+                a = engines.resolve(engines.load(target, entry=True), mod, starts, entry=True)
+            except engines.RuleError as e:
+                raise PatchError(f'{where}: {e}')
+            addresses = [] if a is None else [a]
+        if not addresses:
+            raise PatchError(f'{where}: hook target {target} did not match in {name}')
+        for a in addresses:
+            if a not in entries or a in hooks:
+                raise PatchError(f'{where}: {name}+{a - mod.base:#x} is not a unique discovered hook entry')
+            hooks[a] = (group, host)
+    table.hooks[name] = hooks
 
 
 def resolve_matches(table, mod, name, starts):

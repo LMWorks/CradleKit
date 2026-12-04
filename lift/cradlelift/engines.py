@@ -84,7 +84,7 @@ def _word(s, where):
     return v
 
 
-def load(spec, root=None):
+def load(spec, root=None, *, entry=False):
     """The Rule named by spec "<engine file stem>:<rule name>" (e.g. unity2018:threaded_stream_buffer), from root
     (default: ENGINES, lift/engines)."""
     root = ENGINES if root is None else root
@@ -118,9 +118,9 @@ def load(spec, root=None):
                 raise RuleError(f'{w}: size {f.size!r} is not a positive multiple of 4')
             if not f.fingerprints or any(len(h) != 64 or set(h) - set('0123456789abcdef') for h in f.fingerprints):
                 raise RuleError(f'{w}: fingerprints must be SHA-256 hex digests')
-        if not fn.get('cuts'):
+        if not entry and not fn.get('cuts'):
             raise RuleError(f'{w}: no cuts')
-        for c in fn['cuts']:
+        for c in fn.get('cuts', []):
             if set(c) - {'offset', 'original', 'replacement', 'why'} or 'offset' not in c:
                 raise RuleError(f'{w}: a cut is {{offset, original, replacement, why}}: {c}')
             off = c['offset']
@@ -129,6 +129,8 @@ def load(spec, root=None):
             repl = c['replacement'] if isinstance(c['replacement'], list) else [c['replacement']]
             f.cuts.append(Cut(off, _word(c['original'], w), [_word(x, w) for x in repl], c.get('why', '')))
         rule.functions.append(f)
+    if entry and len(rule.functions) != 1:
+        raise RuleError(f'{where}: an entry hook rule must describe exactly one function')
     return rule
 
 
@@ -176,10 +178,11 @@ def fingerprint(words, start=0):
     return hashlib.sha256(struct.pack(f'<{n}I', *out)).hexdigest()
 
 
-def resolve(rule, mod, starts):
+def resolve(rule, mod, starts, *, entry=False):
     """[(module offset, original word, [replacement words], why)] of the rule in mod (cradlelift/module.py) whose
     function starts are starts (absolute addresses), or None when the rule does not apply there; RuleError when it
-    applies only in part (a function found but not all of them, or one found twice)."""
+    applies only in part (a function found but not all of them, or one found twice). With entry=True, return the
+    unique absolute entry of a single-function rule. Its fingerprint must cover the entire discovered function."""
     if rule.versions and not any(v.encode() in mod.image for v in rule.versions):
         return None
     words = mod.words
@@ -194,6 +197,8 @@ def resolve(rule, mod, starts):
         else:
             nw = fn.size // 4
             ok = idx + nw <= len(words)
+            if entry:
+                ok &= np.diff(idx, append=len(words)) == nw
             for c in fn.cuts:   # every cut's original word in place: a cheap filter before the hashes
                 j = np.minimum(idx + c.offset // 4, len(words) - 1)
                 ok &= words[j] == c.original
@@ -204,6 +209,8 @@ def resolve(rule, mod, starts):
                 if not mod.in_text(a + c.offset) or mod.word(a + c.offset) != c.original:
                     raise RuleError(f'{rule.engine} {rule.name}: {label} at {a - mod.base:#x}: the word at '
                                     f'+{c.offset:#x} is not {c.original:08x}')
+        if entry and len(cand) > 1:
+            raise RuleError(f'{rule.engine} {rule.name}: {len(cand)} matching hook entries')
         if len(cand) != 1:
             misses.append(f'{label}: {len(cand)} matching functions (need exactly one)')
             continue
@@ -215,6 +222,8 @@ def resolve(rule, mod, starts):
         return None
     if misses:
         raise RuleError(f'{rule.engine} {rule.name} applies only in part in {mod.name}: ' + '; '.join(misses))
+    if entry:
+        return found[0][0]
     return [(a + c.offset - mod.base, c.original, c.replacement, f'{fn.role}: {c.why}'.strip(': '))
             for a, fn in found for c in fn.cuts]
 

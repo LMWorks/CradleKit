@@ -102,7 +102,7 @@ static uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1)
 // Set by the capture when it is linked; NULL otherwise.
 uint64_t (*mem_cap_merge)(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t got, uint64_t max, int reset);
 
-static int soft_watch, allow_os_spans = 1;
+static int soft_watch;
 static uint64_t verify_frame, watch_frame = 1;
 static int profile_watch;
 static uint64_t scan_calls[2], scan_bytes[2];
@@ -918,8 +918,6 @@ static void reexec_or_fail(const char *what) {
 void mem_init(void) {
     if (L.pool) return;
 #ifdef _WIN32
-    const char *gap = getenv("CG_VK_SPAN_GAP_MB");
-    allow_os_spans = gap && strtoull(gap, NULL, 0) != 0;
     const char *mode = cfg_value("WRITE_WATCH");
     const char *profile = getenv("CG_CORE_SUBMIT_PROFILE");
     profile_watch = profile && atoi(profile);
@@ -1199,7 +1197,7 @@ uint64_t mem_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64
     return written_pages(addr, size, pages, max, 1);
 }
 
-int mem_written_spans_ok(void) { return allow_os_spans && !soft_watch && __atomic_load_n(&mem_cap_merge, __ATOMIC_ACQUIRE) == NULL; }
+int mem_written_spans_ok(void) { return !soft_watch && __atomic_load_n(&mem_cap_merge, __ATOMIC_ACQUIRE) == NULL; }
 
 uint64_t mem_written_peek(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) {
     return written_pages(addr, size, pages, max, 0);

@@ -1970,11 +1970,12 @@ uint64_t written_counted(void *user, uint64_t addr, uint64_t size, uint64_t *pag
     return n;
 }
 int spans_yes(void *user) { (void)user; return 1; }
-void span_query_test() {
+void span_query_test(uint64_t gap) {
     memset(mem, 0, MEM_BYTES);
     CgCoreConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.device = CG_DEVICE_VULKAN;
+    cfg.written_span_gap_bytes = gap;
     CgCoreHost hst = {nullptr, written_counted, quiet, spans_yes};
     const char *why = "";
     CgCore *c = cg_core_create(&cfg, &hst, &why);
@@ -1996,7 +1997,7 @@ void span_query_test() {
     printf("t_core_vk: span_query: %llu queries for two pools, copies %s\n", (unsigned long long)span_asks,
            same ? "have the CPU's bytes" : "STALE");
     T_CHECK(same);
-    T_EQ_U64(span_asks, 1);
+    T_EQ_U64(span_asks, gap ? 1 : 2);
     cg_core_destroy(c);
 }
 
@@ -2013,6 +2014,7 @@ void span_gap_test() {
     };
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
+    cfg.written_span_gap_bytes = page;
     CgCoreHost host = {&pending, take, quiet, spans_yes};
     const char *why = "";
     cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
@@ -4502,7 +4504,8 @@ int main(void) {
     dispatch_barrier_test();
     pool_ring_test();
     no_cpu_write_test();
-    span_query_test();
+    span_query_test(0);
+    span_query_test(1 << 20);
     shared_watch_page_test();
     span_gap_test();
     for (bool fast : {false, true})

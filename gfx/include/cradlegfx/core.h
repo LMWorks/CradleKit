@@ -364,6 +364,7 @@ typedef struct CgCoreConfig {
     int upscaler;
     const char *upscaler_dir;
     uint64_t prebuild_until_ms;   // required and positive for CG_PREBUILD_OPENING; exclusive cutoff
+    uint64_t written_span_gap_bytes;   // max gap between pools in one write-watch query; 0: per-pool queries
 } CgCoreConfig;
 enum { CG_UPSCALER_AUTO = 0, CG_UPSCALER_OFF, CG_UPSCALER_DLSS };
 

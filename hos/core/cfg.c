@@ -65,6 +65,7 @@ static const CfgMeta metas[] = {
     // nvn/
     {"CORE_PREBUILD", "1", "0|1|opening", RESTART},   // background manifest replay
     {"CORE_PREBUILD_UNTIL_S", "", NULL, RESTART},   // exclusive cutoff for opening prebuild
+    {"CORE_SPAN_GAP_MB", "0", NULL, RESTART},        // max gap in MiB for OS write-watch spans
     {"CALL_REF", "1", "0|1", RESTART},                // CallCommands of a recording without deferred records records a call
     {"LOD_GUARD", "1", "0|1", RESTART},               // a texture LOD change waits for the GPU that still reads it
     {"NVN2_MODE_TRACE", "0", "0|1", RESTART},         // NVN 2 command buffer mode changes, logged

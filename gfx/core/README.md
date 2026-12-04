@@ -167,8 +167,9 @@ page. Bits stay set through unmaps. Pool registration publishes them before its 
 contents. Use `ORBITALS_MARK_BITMAP=0` to bypass the bitmap and mark every lifted store. Host writers always mark.
 The low heap and stack retain Windows write watch. Private physical
 allocations in the alias reservation use software marks. An unmarked build, capture, fixed-layout replay, or
-`ORBITALS_WRITE_WATCH=os` uses the OS collector. Windows HOS defaults to per-pool OS queries (`CG_VK_SPAN_GAP_MB=0`). A positive gap enables spans. A span
-query journals pages in pool gaps until a pool consumes them.
+`ORBITALS_WRITE_WATCH=os` uses the OS collector. Write-watch queries default to one per pool. Set
+`CgCoreConfig.written_span_gap_bytes` (HOS `CORE_SPAN_GAP_MB`, in MiB) to combine nearby pools when the
+host collector supports span queries. A span query journals pages in pool gaps until a pool consumes them.
 
 `ORBITALS_WATCH_VERIFY_FRAME=N` reserves Windows write watch on the software range as well. The frame before
 N primes the reference. The next 16 frames compare every software pool query against a fresh OS snapshot,

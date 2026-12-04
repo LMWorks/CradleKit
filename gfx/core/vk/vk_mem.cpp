@@ -1243,12 +1243,9 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
     vk_mem_spares_age(v);
     // a pool the guest does not write: its first upload only (an unbacked one: its images upload their own texels)
     auto watch = [](const PoolBuf &p) { return p.cpu_visible && !(p.no_cpu_write && (!p.buf || !p.need_full)); };
-    // Neighbouring pools (gaps of at most SPAN_GAP) are asked for in one query where the host allows it: Unreal makes
-    // hundreds of small pools, and a write-watch query costs per call besides per page (Windows GetWriteWatch: 1,024
-    // calls over 2 GiB 4x one call's time; Orbitals' 3D area ~750 pools, half under 1 MiB). CG_VK_SPAN_GAP_MB sets it
-    // (0: a query a pool)
-    static const uint64_t SPAN_GAP = getenv("CG_VK_SPAN_GAP_MB") ? strtoull(getenv("CG_VK_SPAN_GAP_MB"), nullptr, 0) << 20 : 8ull << 20;
-    const int spans = SPAN_GAP && v->host.written && v->host.written_spans && v->host.written_spans(v->host.user);
+    // A host that supports resetting across pool boundaries can trade a larger scan for fewer queries.
+    const uint64_t gap = v->cfg->written_span_gap_bytes;
+    const bool spans = gap && v->host.written && v->host.written_spans && v->host.written_spans(v->host.user);
     size_t span_end = 0;   // pools [.., span_end) had their pages from the span query (span_pages, span_got)
     uint64_t span_got = UINT64_MAX;
     std::set<uint64_t> shared_pages;
@@ -1267,12 +1264,12 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
         uint64_t npages = ((p.addr & 4095) + p.size + 4095) / 4096;
         if (v->pages.size() < npages) v->pages.resize(npages);
         uint64_t got = UINT64_MAX;
-        if (spans && pi >= span_end) {   // a new span from this pool: its neighbours up to the first gap past SPAN_GAP
+        if (spans && pi >= span_end) {   // a new span from this pool: include its neighbours up to the first gap past the limit
             size_t m = pi + 1;
             uint64_t hi = p.addr + p.size;
             for (; m < v->pools.size(); m++) {
                 const PoolBuf &q = v->pools[m];
-                if (q.addr < hi || q.addr - hi > SPAN_GAP) break;
+                if (q.addr < hi || q.addr - hi > gap) break;
                 if (watch(q)) hi = q.addr + q.size;
             }
             while (m > pi + 1 && !watch(v->pools[m - 1])) m--;

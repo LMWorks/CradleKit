@@ -152,6 +152,12 @@ static CgCore *core_get(void) {
         const char *mem = cfg_get("CORE_MEM");
         cc.mem_mode = mem && !strcmp(mem, "mirror") ? CG_MEM_MIRROR : mem && !strcmp(mem, "import") ? CG_MEM_IMPORT : CG_MEM_AUTO;
         cc.mem_no_placed = setting_off("CORE_MEM_PLACED");
+        const char *gap = cfg_value("CORE_SPAN_GAP_MB");
+        char *end;
+        uint64_t gap_mb = strtoull(gap, &end, 10);
+        if (*gap >= '0' && *gap <= '9' && !*end && gap_mb <= (UINT64_MAX >> 20))
+            cc.written_span_gap_bytes = gap_mb << 20;
+        else rt_log("gfx: invalid CORE_SPAN_GAP_MB value; using per-pool write-watch queries");
         cc.log_every = every ? atoi(every) : 0;
         // two-level 4 KiB guest page table covering [0, 1 TiB) (heap, alias region, GPU-only pools). CORE_GUEST_PAGES=0: none
         cc.guest_pages = !setting_off("CORE_GUEST_PAGES");

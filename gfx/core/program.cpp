@@ -58,6 +58,24 @@ static void fnv32(uint8_t out[32], const uint8_t *a, size_t n, uint64_t seed) { 
     }
 }
 
+static uint32_t u32_at(const std::vector<uint8_t> &v, size_t off) {
+    uint32_t x = 0;
+    if (off + 4 <= v.size()) memcpy(&x, v.data() + off, 4);
+    return x;
+}
+
+// Keep the recorded upper bound, but ignore padding in legacy manifest records.
+static CgShaderCode shader_code(const StageBin &bin) {
+    uint32_t size = (uint32_t)bin.control.size();
+    if (u32_at(bin.control, 4) == 0xc9) {
+        size = std::min(size, uint32_t(CG_SHADER_CONTROL_SIZE));
+    } else {
+        const uint32_t declared = u32_at(bin.control, 0x20);
+        if (declared >= 0x760 && declared < CG_SHADER_NVN1_CONTROL_SIZE) size = std::min(size, declared);
+    }
+    return {bin.control.data(), bin.code.data(), (uint32_t)bin.code.size(), size};
+}
+
 // One translation of a stage's code (from src) into b; 0 with why set when it fails
 static int translate(cg_shader::TranslationCache *cache, StageBin &b, const StageBin &src, const CgShaderStageInfo &info, char *why, size_t why_size, int s) {
     if (&b != &src) {
@@ -65,7 +83,7 @@ static int translate(cg_shader::TranslationCache *cache, StageBin &b, const Stag
         b.present = 1, b.stage = src.stage, b.control = src.control, b.code = src.code;
         b.c1_off = src.c1_off, b.c1_size = src.c1_size;
     }
-    CgShaderCode code = {b.control.data(), b.code.data(), (uint32_t)b.code.size(), 0};   // 0: the section's own length
+    const CgShaderCode code = shader_code(b);
     b.cache = cache;
     const auto count = (uint32_t)b.answers.size();
     CgShaderStatus st = cache ? cache->translate(&code, &info, b.answers.data(), count, &b.res)
@@ -89,7 +107,7 @@ CgShaderResult *stage_typed(const StageBin &src, const uint8_t color_types[8], u
     CgShaderStageInfo info = src.info;
     memcpy(info.color_types, color_types, sizeof info.color_types);
     if (info.nan_guard_masked) info.nan_guard_targets = guard_targets;
-    CgShaderCode code = {src.control.data(), src.code.data(), (uint32_t)src.code.size(), 0};
+    const CgShaderCode code = shader_code(src);
     CgShaderResult *res = nullptr;
     const auto count = (uint32_t)src.answers.size();
     CgShaderStatus st = src.cache ? src.cache->translate(&code, &info, src.answers.data(), count, &res)
@@ -155,9 +173,9 @@ static void build_one(Programs *ps, Program *p) {
         memset(&info, 0, sizeof info);
         info.depth_minus_one_to_one = (uint8_t)!p->depth_zero;
         if (raster_rank[s] >= 0 && raster_rank[s] < last_rank) info.point_size = -1.0f;   // a later stage rasterises
-        if (s == CG_STAGE_TASK) info.mesh_control = mesh.present ? mesh.control.data() : nullptr;
+        if (s == CG_STAGE_TASK) info.mesh_control = mesh.control.size() >= 0xc0 ? mesh.control.data() : nullptr;
         if (s == CG_STAGE_MESH) {
-            info.task_control = task.present ? task.control.data() : nullptr;
+            info.task_control = task.control.size() >= 0xc0 ? task.control.data() : nullptr;
             info.primitive_header = prim.present && prim.code.size() >= CG_SHADER_HEADER_SIZE ? prim.code.data() : nullptr;
         }
         if (s == CG_STAGE_FS && ps->cfg.fs_guard_by_blend) info.nan_guard_masked = 1;   // (no target: the variants)
@@ -316,11 +334,6 @@ void programs_free(Programs *ps) {
     delete ps;
 }
 
-static uint32_t u32_at(const std::vector<uint8_t> &v, size_t off) {
-    uint32_t x = 0;
-    if (off + 4 <= v.size()) memcpy(&x, v.data() + off, 4);
-    return x;
-}
 
 uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_zero, const uint64_t *replay_ms) {
     Program *p = new Program;

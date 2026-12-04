@@ -10,6 +10,13 @@ namespace cg_shader {
 
 inline constexpr char translation_bank_dir[] = "translations-v2";
 
+struct BankCopyStats {
+    uint64_t copied = 0, existing = 0, rejected = 0, failed = 0;
+};
+
+// Copies matching-format, checksummed entries. Driver binaries and manifests are separate.
+bool copy_translation_bank(const std::string &source, const std::string &destination, BankCopyStats &stats);
+
 struct CacheStats {
     uint64_t hits, misses, writes, write_failures;
 };

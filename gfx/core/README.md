@@ -441,7 +441,7 @@ Replay preserves the recorded times, including unknown ones. Programs are writte
 draw states by the drawing thread when the bound state changed (a lookup), written at a present at most once a second.
 `no_manifest` (hos `CORE_MANIFEST=0`) turns it off.
 
-The translation cache stores successful SPIR-V and reflection under `<cache_dir>/translations-v1`. Entries are
+The translation cache stores successful SPIR-V and reflection under `<cache_dir>/translations-v2`. Entries are
 keyed by the guest stage, translator version and switches, GPU capabilities, stage options and answers. Corrupt,
 incomplete or missing entries translate again. The core writes at most 16 MiB per entry and keeps all valid entries
 until the directory is removed. It is safe to remove while the game is closed. Set `CORE_TRANSLATION_CACHE=0`
@@ -482,13 +482,16 @@ what a prebuild can hand over. A program whose build took a process down is neve
 
 ### Cross-host translation banks
 
-The manifest and guest stage files can come from any host. The translations still depend on the target's GPU
-features, driver workarounds and program configuration. Export the target and give the profile to a build of the
-same CradleKit translator on any supported host:
+The manifest and guest stage files can come from any host. A bank can share entries across targets that differ only
+in declarations rewritten at load time or in capabilities irrelevant to the stage. The remaining lowering and
+interface choices are keyed by target. Export the target and pass the profile to the same CradleKit translator
+on any supported host:
 
 ```text
 x_core_prebuild export-host target.cgprofile --icd <target-driver.json>
-x_core_prebuild translate <recording>/manifest.txt <bank-dir> --host target.cgprofile
+x_core_prebuild translate <recording>/manifest.txt <work-cache> --host target.cgprofile
+x_core_prebuild export-bank <work-cache> <portable-dir>
+x_core_prebuild import-bank <portable-dir> <target-cache>
 ```
 
 Use `--pipelines` or `--no-standins` at export when the target uses those settings. To capture the game's effective
@@ -499,8 +502,10 @@ before translating. It prepares base stages, geometry and vertex-pulling variant
 fragment output variants it can derive from recorded pipeline draw states. Variants that depend on live bound
 resources can still translate on demand.
 
-Copy `<bank-dir>/translations-v1/` into the game's cache directory on the target. A single directory can contain
-entries for several profiles. The running core looks up only entries that match its current translation inputs.
+Transfer the portable directory to the target before running `import-bank`. Import and export check entry names
+and checksums, copy complete entries atomically and report rejected files. They transfer translations only. A single
+bank can contain entries for several profiles. The core looks up compatible entries and applies the target's float
+controls and position decoration. The older `translations-v1/` directory can be removed while the game is closed.
 Copy the manifest and its `stages/` as well if the target needs a manifest for startup prebuild. Besides the HOS
 switch, `x_core_prebuild build --no-translation-cache` runs the same build with the translation cache disabled.
 
@@ -512,21 +517,20 @@ shader-object or pipeline path as the title. For example, for a title using pipe
 
 ```text
 x_core_prebuild export-host ps5.cgprofile --driver <host-model-radv.dylib> --ps5 --pipelines
-x_core_prebuild translate <recording>/manifest.txt <ps5-cache> --host ps5.cgprofile
+x_core_prebuild translate <recording>/manifest.txt <work-cache> --host ps5.cgprofile
+x_core_prebuild export-bank <work-cache> <portable-dir>
+x_core_prebuild import-bank <portable-dir> <ps5-cache>
 x_core_prebuild build <recording>/manifest.txt <ps5-cache> --driver <host-model-radv.dylib> --ps5 --pipelines
 ```
 
-The CPU translation step can run on another host. Copy its translation directory back before the Mac driver build.
-Copy the resulting cache to the title's configured locations, including `mesa-cache/` for
+The translation and bank export can run on another host. Transfer the exported bank back to the Mac for
+import and the driver build. Copy the resulting cache to the title's configured locations, including `mesa-cache/` for
 `MESA_SHADER_CACHE_DIR`, the core's pipeline-cache file or matching shader-object binary directory, and the
 translation directory. Driver binaries are specific to the matching driver and device identity. The workflow
 above prepares files on the Mac and needs no console run.
 
-After building the graphics tests, run the tool's cross-profile test with a local Vulkan ICD:
-
-```text
-python3 gfx/tests/test_core_prebuild.py build/darwin/gfx/tests/x_core_prebuild <vulkan-icd.json>
-```
+The C++ graphics suite includes `t_core_prebuild_tool`. Set `VK_DRIVER_FILES` to a usable local Vulkan ICD to
+exercise device-profile export and the Vulkan prebuild in addition to CPU-only bank tests.
 
 Measured 2026-11-30 on the M4:
 

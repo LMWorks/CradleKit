@@ -159,6 +159,35 @@ bool save(const std::string &path, const uint8_t *key, const CgShaderResult &res
 
 } // namespace
 
+bool copy_translation_bank(const std::string &source, const std::string &destination, BankCopyStats &stats) {
+    struct Copy {
+        std::string source, destination;
+        BankCopyStats &stats;
+    } copy{source + "/" + translation_bank_dir, destination + "/" + translation_bank_dir, stats};
+    if (!plat_dir_exists(copy.source.c_str())) return false;
+    plat_file_mkdir_p(copy.destination.c_str());
+    if (!plat_dir_exists(copy.destination.c_str())) return false;
+    return plat_file_list(copy.source.c_str(), ".bin", [](const char *name, void *context) {
+        auto &c = *static_cast<Copy *>(context);
+        try {
+            std::vector<uint8_t> entry;
+            if (!read_entry(c.source + "/" + name, nullptr, entry) ||
+                hex(entry.data() + sizeof magic) + ".bin" != name) {
+                ++c.stats.rejected;
+                return 1;
+            }
+            const std::string path = c.destination + "/" + name;
+            std::vector<uint8_t> old;
+            if (read_entry(path, entry.data() + sizeof magic, old)) ++c.stats.existing;
+            else if (plat_file_write_cache(path.c_str(), entry.data(), entry.size())) ++c.stats.copied;
+            else ++c.stats.failed;
+        } catch (const std::bad_alloc &) {
+            ++c.stats.failed;
+        }
+        return 1;
+    }, &copy) != 0;
+}
+
 TranslationCache::TranslationCache(const std::string &cache_dir) {
     if (!cache_dir.empty()) {
         dir = cache_dir + "/" + translation_bank_dir;

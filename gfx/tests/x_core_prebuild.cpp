@@ -10,6 +10,8 @@
 //                         [--no-standins] [--once]
 //   x_core_prebuild export-host <profile> [--icd <json> | --driver <library>] [--ps5] [--pipelines] [--no-standins]
 //   x_core_prebuild translate <manifest> <out-dir> --host <profile>
+//   x_core_prebuild export-bank <cache-dir> <bank-dir>
+//   x_core_prebuild import-bank <bank-dir> <cache-dir>
 //   x_core_prebuild merge <out-dir> <manifest>...     the union of several runs' manifests (their stages copied along)
 //   x_core_prebuild list <manifest>                   what a manifest holds
 //
@@ -35,6 +37,7 @@ extern char **environ;
 #include "core/manifest.h"
 #include "core/translation_profile.h"
 #include "shader/cg_shader_disk.h"
+#include "shader/cg_shader_cache.h"
 #include "cradlegfx/core.h"
 #include "cradlegfx/driver.h"
 #include "cradleio/cio_window.h"
@@ -73,6 +76,8 @@ int usage() {
             "       x_core_prebuild export-host <profile> [--icd <json> | --driver <library>] [--ps5] [--pipelines]\n"
             "                                   [--no-standins] [-v]\n"
             "       x_core_prebuild translate <manifest> <out-dir> --host <profile>\n"
+            "       x_core_prebuild export-bank <cache-dir> <bank-dir>\n"
+            "       x_core_prebuild import-bank <bank-dir> <cache-dir>\n"
             "       x_core_prebuild merge <out-dir> <manifest>...\n"
             "       x_core_prebuild list <manifest>\n");
     return 2;
@@ -328,6 +333,19 @@ int translate(int argc, char **argv) {
                    stats.translation_write_failures ? 1 : 0;
 }
 
+int copy_bank(int argc, char **argv) {
+    if (argc != 4) return usage();
+    cg_shader::BankCopyStats stats;
+    if (!cg_shader::copy_translation_bank(absolute(argv[2]), absolute(argv[3]), stats)) {
+        fprintf(stderr, "x_core_prebuild: cannot open translation bank or destination\n");
+        return 2;
+    }
+    printf("x_core_prebuild: bank %llu copied, %llu already present, %llu rejected, %llu failed\n",
+           (unsigned long long)stats.copied, (unsigned long long)stats.existing,
+           (unsigned long long)stats.rejected, (unsigned long long)stats.failed);
+    return stats.rejected || stats.failed ? 1 : 0;
+}
+
 }   // namespace
 
 int main(int argc, char **argv) {
@@ -336,6 +354,7 @@ int main(int argc, char **argv) {
     if (cmd == "build") return build(argc, argv);
     if (cmd == "export-host") return export_host(argc, argv);
     if (cmd == "translate") return translate(argc, argv);
+    if (cmd == "export-bank" || cmd == "import-bank") return copy_bank(argc, argv);
     if (cmd == "merge") return merge(argc, argv);
     if (cmd == "list" && argc == 3) return list(argv[2]);
     return usage();

@@ -281,7 +281,10 @@ static void virt_refresh(Vk *v, uint64_t plo, uint64_t phi);
 // pool comes over pages no pool held, or that its removal emptied after the GPU was done with them). Changing a set
 // entry waits for the work submitted so far.
 static void pool_publish(Vk *v, PoolBuf &p, int idle) {
-    if (v->gpages && !idle && pages_any(v, p.addr, p.size)) vk_wait_all(v);
+    if (v->gpages && pages_any(v, p.addr, p.size)) {
+        if (!idle) vk_wait_all(v);
+        vk_mem_reclaim_pools(v, v->submitted);
+    }
     pages_map(v, p.addr, p.size, p.buf);
     v->pools_backed++;
     if (v->virt) virt_refresh(v, p.addr, p.addr + p.size);   // (virtual pages mapped to it)
@@ -609,49 +612,81 @@ void vk_mem_host_barrier(Vk *v, VkCommandBuffer cb) {
     vkCmdPipelineBarrier2(cb, &di);
 }
 
-void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
-    for (size_t i = 0; i < v->pools.size(); i++)
-        if (v->pools[i].addr == addr) {
-            const uint64_t p_addr = v->pools[i].addr, p_size = v->pools[i].size;
-            static const int diag = getenv("CG_DIAG_POOLS") != nullptr;
-            if (diag) vk_log(v, "core: pool %#llx removed", (unsigned long long)p_addr);
-            // Guest commands stop using the pool at fence. Core maintenance for a later batch can still touch it.
-            const uint64_t mirror = v->pools[i].mirror_fence;
-            const uint64_t latest = std::max(v->submitted, mirror);
-            if (fence < latest) {
-                const uint64_t prepare = vk_img_prepare_fence(v, p_addr, p_size);
-                if (v->trace_loss) {
-                    uint64_t done = 0;
-                    if (vk_timeline_poll(v->dev, v->timeline, &done) == VK_SUCCESS && done < latest) {
-                        unsigned n = ++v->retire_races;
-                        if (done < std::max(mirror, prepare) || n <= 16 || !(n & (n - 1)))
-                            vk_log(v, "core: live pool retirement pool %#llx fence %llu mirror %llu submitted %llu done %llu count %u image %llu",
-                                   (unsigned long long)p_addr, (unsigned long long)fence, (unsigned long long)mirror,
-                                   (unsigned long long)v->submitted, (unsigned long long)done, n, (unsigned long long)prepare);
-                    }
-                }
-                fence = std::max(fence, std::max(mirror, prepare));
-                // Every submitted use, not only the recorded ones: a release with only the targeted fences still lost
-                // the device on NVIDIA (2026-12-05), so retirement waits for the latest submission.
-                fence = std::max(fence, latest);
-            }
-            if (fence == UINT64_MAX) {
-                vk_wait_all(v);
-                vk_mem_readback_drain(v, UINT64_MAX);
-            } else {
-                vk_wait(v, fence);   // (its readbacks drained with it)
-            }
-            vk_pool_purge_range(v, p_addr, p_size);
-            vk_img_purge_range(v, p_addr, p_size);
-            if (v->pools[i].buf) {
-                pages_map(v, p_addr, p_size, VK_NULL_HANDLE);
-                if (!spare_keep(v, v->pools[i])) pool_release(v, v->pools[i]);
-                if (v->pools_backed) v->pools_backed--;
-            }
-            v->pools.erase(v->pools.begin() + (ptrdiff_t)i);
-            v->mem_free_gen++;   // (a pool or image that did not fit may now)
-            return;
+void vk_mem_reclaim_pools(Vk *v, uint64_t done) {
+    auto &retired = v->retired_pools;
+    auto released = std::remove_if(retired.begin(), retired.end(), [&](Vk::RetiredPool &r) {
+        if (r.fence > done) return false;
+        if (r.mapped) {
+            pages_map(v, r.pool.addr, r.pool.size, VK_NULL_HANDLE);
+            r.mapped = false;
         }
+        for (const Img *im : r.images)
+            if (im->img == v->present_src && v->present_fence) {
+                const VkResult status = vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, 0);
+                if (status != VK_SUCCESS) {
+                    vk_device_lost(v, status);
+                    return false;
+                }
+                v->present_src = VK_NULL_HANDLE;
+            }
+        for (VkBufferView view : r.views) vkDestroyBufferView(v->dev, view, nullptr);
+        for (Img *im : r.images) vk_img_destroy(v, im);
+        if (r.pool.buf) pool_release(v, r.pool), v->mem_free_gen++;
+        return true;
+    });
+    retired.erase(released, retired.end());
+    v->pool_retire_stats.pending = retired.size();
+}
+
+static void readbacks_retire(Vk *v, uint64_t addr, uint64_t size, uint64_t done);
+
+void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
+    auto it = std::lower_bound(v->pools.begin(), v->pools.end(), addr,
+                               [](const PoolBuf &p, uint64_t at) { return p.addr < at; });
+    if (it == v->pools.end() || it->addr != addr) return;
+    PoolBuf &p = *it;
+    const bool backed = p.buf != VK_NULL_HANDLE;
+    static const int diag = getenv("CG_DIAG_POOLS") != nullptr;
+    if (diag) vk_log(v, "core: pool %#llx removed", (unsigned long long)addr);
+
+    // Core maintenance can use the pool after the guest's last use. Cover every submitted batch.
+    fence = fence == UINT64_MAX ? v->submitted : std::max(fence, v->submitted);
+    uint64_t done = 0;
+    const VkResult status = vk_timeline_poll(v->dev, v->timeline, &done);
+    if (status != VK_SUCCESS) vk_device_lost(v, status);
+    if (p.kind == POOL_COPY && v->defer_pool_retire) {
+        readbacks_retire(v, addr, p.size, done);
+        const bool mapped = p.buf && pages_any(v, addr, p.size);
+        Vk::RetiredPool r{p, fence, mapped, {}, {}};
+        vk_pool_purge_range(v, addr, p.size, &r.views);
+        vk_img_purge_range(v, addr, p.size, &r.images);
+        if (p.buf || !r.views.empty() || !r.images.empty()) {
+            v->retired_pools.push_back(std::move(r));
+            auto &stats = v->pool_retire_stats;
+            stats.deferred++;
+            stats.pending = v->retired_pools.size();
+            stats.peak = std::max(stats.peak, stats.pending);
+        } else {
+            v->mem_free_gen++;   // a removed registration can unblock a retry even if it never acquired backing
+        }
+    } else {
+        const bool pending = submit_profile_enabled && fence > done;
+        const uint64_t start = pending ? plat_now_ns() : 0;
+        vk_wait(v, fence);
+        if (pending) {
+            v->pool_retire_stats.waits++;
+            v->pool_retire_stats.wait_ns += plat_now_ns() - start;
+        }
+        vk_pool_purge_range(v, addr, p.size, nullptr);
+        vk_img_purge_range(v, addr, p.size, nullptr);
+        if (p.buf) {
+            pages_map(v, addr, p.size, VK_NULL_HANDLE);
+            if (!spare_keep(v, p)) pool_release(v, p);
+        }
+        v->mem_free_gen++;
+    }
+    if (backed && v->pools_backed) v->pools_backed--;
+    v->pools.erase(it);
 }
 
 static PoolBuf *pool_locate(Vk *v, uint64_t addr, uint64_t size) {
@@ -1029,7 +1064,6 @@ static void copy_run(Vk *v, VkCommandBuffer cb, PoolBuf &p, uint64_t off, uint64
             copies.flush(v, cb, p.buf);
         uint8_t *s = vk_staging(v, part, &so, SM_STAGE_MIRROR);
         if (!s) return;
-        if (v->batch) p.mirror_fence = v->batch->fence;
         memcpy(s, (const void *)(uintptr_t)(p.addr + off), part);
         VkBufferCopy *last = copies.count ? &copies.regions[copies.count - 1] : nullptr;
         if (last && last->srcOffset + last->size == so && last->dstOffset + last->size == off)
@@ -1121,6 +1155,21 @@ static void rb_drain(Vk *v, uint64_t done, uint64_t sdone) {
 void vk_mem_readback_drain(Vk *v, uint64_t done) {
     if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
     rb_drain(v, done, done == UINT64_MAX ? UINT64_MAX : seq_done(v));
+}
+
+// Finalize hands the range back to the guest. Deliver completed writes in order, then cancel
+// pending writes to that range before its pages can be released or reused.
+static void readbacks_retire(Vk *v, uint64_t addr, uint64_t size, uint64_t done) {
+    vk_mem_readback_drain(v, done);
+    if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
+    plat_mutex_lock(&v->rblock);
+    auto &rbs = v->readbacks;
+    auto removed = std::remove_if(rbs.begin(), rbs.end(), [&](const Vk::Readback &rb) {
+        return rb.dst >= addr && rb.dst - addr < size;
+    });
+    rbs.erase(removed, rbs.end());
+    __atomic_store_n(&v->has_readbacks, rbs.empty() ? 0 : 1, __ATOMIC_RELEASE);
+    plat_mutex_unlock(&v->rblock);
 }
 
 // A readback queued: the guest's bytes at dst now (the batch is being recorded) kept with it
@@ -1241,7 +1290,16 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
     MirrorCopies copies;
     uint64_t done = 0;
     vk_timeline_poll(v->dev, v->timeline, &done);
+    // Clear retired mappings before another batch can read the shared page table.
+    uint64_t mapped_fence = done;
+    for (const Vk::RetiredPool &r : v->retired_pools)
+        if (r.mapped) mapped_fence = std::max(mapped_fence, r.fence);
+    if (mapped_fence > done) {
+        vk_wait(v, mapped_fence);
+        vk_timeline_poll(v->dev, v->timeline, &done);
+    }
     vk_mem_readback_drain(v, done);
+    vk_mem_reclaim_pools(v, done);
     vk_mem_spares_age(v);
     // a pool the guest does not write: its first upload only (an unbacked one: its images upload their own texels)
     auto watch = [](const PoolBuf &p) { return p.cpu_visible && !(p.no_cpu_write && (!p.buf || !p.need_full)); };

@@ -3610,21 +3610,22 @@ uint64_t submit_nowait(CgCore *c) {
     return cg_core_submit(c, recs, n, 1);
 }
 
-// A pool removed up to a fence (cg_core_pool_remove_after): the GPU's writes of the batches up to it reach the guest
-// pages before the call returns, in both memory modes
-void pool_remove_after_test(CgMemMode mode) {
-    CgCore *c = make_mem(mode, 0, written);
+// A directly backed pool returns its pages only after the GPU's writes reach them.
+void import_pool_remove_after_test() {
+    CgCore *c = make_mem(CG_MEM_IMPORT, 0, written);
     T_CHECK(c != nullptr);
     if (!c) return;
     CgCoreMemInfo mi;
     memset(&mi, 0, sizeof mi), cg_core_mem_info(c, &mi);
-    if (mi.mode != mode) {
+    if (mi.mode != CG_MEM_IMPORT) {
         cg_core_destroy(c);
         return;
     }
     memset(mem, 0, 64 << 10);
     dirty = 1;
     cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    cg_core_mem_info(c, &mi);
+    T_EQ_U64(mi.pools_imported + mi.pools_placed, 1);
     r.start();
     update(4096, 64, 0x6b);
     uint64_t f = submit_nowait(c);
@@ -3632,8 +3633,9 @@ void pool_remove_after_test(CgMemMode mode) {
     int ok = 1;
     for (int i = 0; i < 64; i++) ok &= mem[4096 + i] == 0x6b;
     T_CHECK(ok);
+    T_CHECK(cg_core_fence_done(c) >= f);
     cg_core_destroy(c);
-    printf("t_core_vk: pool_remove_after (%s): the batch's writes landed before it returned\n", mode == CG_MEM_IMPORT ? "import" : "mirror");
+    puts("t_core_vk: IMPORT retirement waited for the GPU writes");
 }
 
 // MIRROR: the GPU's update of bytes the CPU stores into after the submit, before the fence: the CPU's bytes stay, the
@@ -4059,8 +4061,15 @@ PFN_vkWaitForFences saved_fence_wait;
 VkFence observed_present;
 unsigned present_waits;
 VKAPI_ATTR VkResult VKAPI_CALL observe_present_wait(VkDevice device, uint32_t count, const VkFence *fences, VkBool32 all, uint64_t ns) {
-    for (uint32_t i = 0; i < count; i++) present_waits += fences[i] == observed_present;
+    if (ns)
+        for (uint32_t i = 0; i < count; i++) present_waits += fences[i] == observed_present;
     return saved_fence_wait(device, count, fences, all, ns);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL before_batch_two(VkDevice dev, VkSemaphore sem, uint64_t *value) {
+    if (sem != observed_timeline) return saved_poll(dev, sem, value);
+    *value = 1;
+    return VK_SUCCESS;
 }
 
 void staging_mirror_test(bool fast, bool batch) {
@@ -4184,27 +4193,63 @@ void staging_mirror_test(bool fast, bool batch) {
     T_EQ_U64(cg::vk_cmd_submit(v, 2), VK_SUCCESS);
     v->submitted = 2;
     v->batch = nullptr;
-    cg::vkQueueWaitIdle(v->q);   // regression checks the wait value without destroying an in-flight buffer
+    cg::vkQueueWaitIdle(v->q);
+    const VkBuffer old_buf = cg::vk_mem_find(v, A(0), bytes)->buf;
+    const VkImage old_img = im ? im->img : VK_NULL_HANDLE;
+    // Keep the observations at batch 1 while removing a pool with work in batch 2.
     staging_wait = cg::vkWaitSemaphores;
     cg::vkWaitSemaphores = observe_wait;
     observed_timeline = v->timeline, observed_wait = 0;
-    be->pool_remove(v, A(0), 1);   // guest released after 1, mirror copy was in 2
-    T_EQ_U64(observed_wait, 2);
-    observed_wait = 0;
-    // A completed presentation has its own fence even when the guest batch is done.
-    VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT};
+    saved_poll = cg::vkGetSemaphoreCounterValue;
+    cg::vkGetSemaphoreCounterValue = before_batch_two;
+    memset(mem, 0, 16);
+    cg::vk_mem_readback_fill(v, A(0), 4, 0x11111111, 2);
+    cg::vk_mem_readback_fill(v, A(bytes), 4, 0x22222222, 2);
+    cg::vk_mem_readback_fill(v, A(bytes), 4, 0x33333333, 2);
+
+    be->pool_remove(v, A(0), 1);
+    T_CHECK(!cg::vk_mem_find(v, A(0), bytes));
+    T_EQ_U64(v->retired_pools.size(), 1);
+    cg::vk_mem_reclaim_pools(v, 1);
+    T_EQ_U64(v->retired_pools.size(), 1);
+
+    // The presented image also has an independent fence. Poll it during reclamation.
+    VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     T_EQ_U64(cg::vkCreateFence(v->dev, &fi, nullptr, &v->present_fence), VK_SUCCESS);
-    if (im) v->present_src = im->img;
+    v->present_src = old_img;
     observed_present = v->present_fence, present_waits = 0;
     saved_fence_wait = cg::vkWaitForFences;
     cg::vkWaitForFences = observe_present_wait;
-    be->pool_remove(v, desc.addr, 1);   // no buffer mirror here, only image preparation in 2
+    be->pool_remove(v, desc.addr, 1);
+    be->pool_remove(v, desc.addr + desc.size, 1);
+    T_EQ_U64(observed_wait, 0);
+    T_EQ_U64(present_waits, 0);
+    T_CHECK(v->imgs.find(cg_image_key(&desc)) == v->imgs.end());
+
+    be->pool_add(v, A(0), bytes, CG_POOL_CPU_VISIBLE, nullptr);
+    const cg::PoolBuf *replacement = cg::vk_mem_buf(v, A(0), bytes);
+    T_CHECK(replacement && replacement->buf && replacement->buf != old_buf);
+    be->pool_add(v, desc.addr, desc.size, CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY, nullptr);
+    const cg::Img *new_img = cg::vk_img_get(v, &desc, 0);
+    T_CHECK(new_img && new_img->img != old_img);
+    memset(mem, 0x19, 4);
+
+    cg::vk_mem_reclaim_pools(v, 1);
+    T_EQ_U64(v->retired_pools.size(), 2);
+    cg::vkGetSemaphoreCounterValue = saved_poll;
+    T_EQ_U64(be->fence_done(v), 2);
+    T_EQ_U64(mem[0], 0x19);
+    T_EQ_U64(mem[bytes], 0x33);
+    cg::vk_mem_reclaim_pools(v, 2);
+    T_EQ_U64(v->retired_pools.size(), 1);
+    T_EQ_U64(present_waits, 0);
+    T_EQ_U64(cg::vkQueueSubmit2(v->q, 0, nullptr, v->present_fence), VK_SUCCESS);
+    T_EQ_U64(cg::vkQueueWaitIdle(v->q), VK_SUCCESS);
+    cg::vk_mem_reclaim_pools(v, 2);
+    T_CHECK(v->retired_pools.empty());
+    T_CHECK(cg::vk_mem_find(v, A(0), bytes) == replacement);
+    T_CHECK(v->imgs.at(cg_image_key(&desc)) == new_img);
     cg::vkWaitForFences = saved_fence_wait;
-    T_EQ_U64(observed_wait, 2);
-    T_EQ_U64(present_waits, 1);
-    observed_wait = 0;
-    be->pool_remove(v, desc.addr + desc.size, 1);   // retirement waits for every submitted batch
-    T_EQ_U64(observed_wait, 2);
     cg::vkWaitSemaphores = staging_wait;
     be->destroy(v);
     printf("t_core_vk: staging ring and sparse mirror copies checked\n");
@@ -4553,8 +4598,7 @@ int main(void) {
     prepared_pool_test();
     readback_order(CG_MEM_MIRROR);
     readback_order(CG_MEM_IMPORT);
-    pool_remove_after_test(CG_MEM_MIRROR);
-    pool_remove_after_test(CG_MEM_IMPORT);
+    import_pool_remove_after_test();
     pool_fail_test();
     storage_writes_test();
     new_depth_zero_test();

@@ -75,7 +75,15 @@ static void be_destroy(void *self) {
                    "%llu sets' binaries the driver refused)", (unsigned long long)v->sobin_hits, v->sobin_dir.c_str(),
                    (unsigned long long)v->sobin_compiled, (unsigned long long)v->sobin_written,
                    (unsigned long long)v->sobin_refused);
+        if (submit_profile_enabled) {
+            const auto &r = v->pool_retire_stats;
+            vk_log(v, "core: submit profile pool retirement total: blocking waits %llu (%.3f ms), "
+                      "deferred %llu, pending %zu, peak %zu",
+                   (unsigned long long)r.waits, r.wait_ns / 1e6, (unsigned long long)r.deferred, r.pending, r.peak);
+        }
         vk_pool_free(v);
+        v->present_src = VK_NULL_HANDLE;   // vk_idle also completed presentation
+        vk_mem_reclaim_pools(v, UINT64_MAX);
         vk_img_destroy_all(v);
         vk_img_transcoder_destroy(v);
         vk_pipe_free(v);   // (before the programs go: the pipelines hold their modules)
@@ -152,6 +160,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->execute = be_execute, b->fence_done = be_fence_done, b->fence_wait = be_fence_wait, b->present = be_present;
     b->present_acquire = be_present_acquire;
     b->read_image = be_read_image, b->pool_add = be_pool_add, b->pool_remove = be_pool_remove, b->written = be_written;
+    b->pool_retire_stats = [](void *self) { return V(self)->pool_retire_stats; };
     b->memory_changing = be_memory_changing;
     b->pool_prepare = be_pool_prepare;
     b->write_back = be_write_back;

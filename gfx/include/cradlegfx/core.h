@@ -392,8 +392,9 @@ enum {
 };
 // Memory pools: [addr, addr + size) is GPU memory; cpu_visible: guest memory at the same address the CPU writes
 // (MIRROR: its pages are uploaded when written; IMPORT: the GPU works in those pages, which must stay mapped while the
-// pool exists); otherwise GPU-only memory the core keeps device-local. 0 on failure. Removing a pool waits for the work
-// submitted before it; when it returns the pool's guest pages hold the GPU's last writes and are the game's again.
+// pool exists); otherwise GPU-only memory the core keeps device-local. 0 on failure. Removing a directly backed
+// pool waits for submitted work before handing its guest pages back. A device copy can be retired asynchronously;
+// wait on its fence before removal to receive pending writes into its guest pages.
 int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible);
 int cg_core_pool_add_flags(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags);
 // The pool's memory made ready now, on the calling thread and without the front end's lock: an IMPORT pool's guest
@@ -405,7 +406,7 @@ void *cg_core_pool_prepare(CgCore *c, uint64_t addr, uint64_t size, uint32_t fla
 int cg_core_pool_add_prepared(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags, void *prepared);
 void cg_core_pool_remove(CgCore *c, uint64_t addr);
 // The same, for a front end that knows no work submitted after fence (a cg_core_submit value) uses the pool, as NVN
-// requires of a finalized pool. The backend also waits for its own uploads into the pool or its images.
+// requires of a finalized pool. The backend also retains resources through its own submissions that can use them.
 void cg_core_pool_remove_after(CgCore *c, uint64_t addr, uint64_t fence);
 void cg_core_written(CgCore *c, uint64_t addr, uint64_t size);   // the host wrote these bytes of a pool
 // The host is about to commit or decommit the guest pages of [addr, addr + size): what the core still holds over them

@@ -208,12 +208,6 @@ void vk_img_in_range(Vk *v, uint64_t addr, uint64_t size, std::vector<Img *> &ou
     each_in_range(v, addr, size, [&](Img *im) { out.push_back(im); });
 }
 
-uint64_t vk_img_prepare_fence(Vk *v, uint64_t addr, uint64_t size) {
-    uint64_t fence = 0;
-    each_in_range(v, addr, size, [&](Img *im) { fence = std::max(fence, im->prepare_fence); });
-    return fence;
-}
-
 // The levels of im (bits) whose bytes in some layer meet [addr, addr + size)
 static uint32_t levels_in(const Img *im, uint64_t addr, uint64_t size) {
     const uint32_t levels = im->d.levels ? im->d.levels : 1;
@@ -436,7 +430,6 @@ static int upload_astc(Vk *v, VkCommandBuffer cb, Img *im, uint32_t level, uint3
 // Outside any pass: a new image gets its layout; a written one its texels from its storage
 void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im) {
     if (!im->dirty) return;
-    if (v->batch) im->prepare_fence = v->batch->fence;
     if (im->dirty == 2) barrier_img(cb, im, VK_IMAGE_LAYOUT_UNDEFINED);
     const PoolBuf *p = vk_mem_find(v, im->d.addr, im->d.size);
     int color = im->aspects == VK_IMAGE_ASPECT_COLOR_BIT;
@@ -906,7 +899,7 @@ static int is_dummy_img(const Vk *v, const Img *im) {
     return 0;
 }
 
-static void destroy_img(Vk *v, Img *im) {
+void vk_img_destroy(Vk *v, Img *im) {
     if (v->present_src == im->img && v->present_fence) {
         // Presentation reads the source in a separate submit after the guest batch.
         VkResult r = vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, UINT64_MAX);
@@ -922,14 +915,15 @@ static void destroy_img(Vk *v, Img *im) {
     v->mem_free_gen++;   // (a pool or image that did not fit may now)
 }
 
-void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size) {
+void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<Img *> *retired) {
     if (!size) return;
     const uint64_t end = size > UINT64_MAX - addr ? UINT64_MAX : addr + size;
     for (auto it = v->imgs.begin(); it != v->imgs.end(); ) {
         Img *im = it->second;
         const uint64_t iend = im->d.size > UINT64_MAX - im->d.addr ? UINT64_MAX : im->d.addr + im->d.size;
         if (!is_dummy_img(v, im) && im->d.addr < end && addr < iend) {
-            destroy_img(v, im);
+            if (retired) retired->push_back(im);
+            else vk_img_destroy(v, im);
             it = v->imgs.erase(it);
             v->imgs_gen++;
         } else {
@@ -964,7 +958,7 @@ uint64_t vk_img_evict(Vk *v, uint64_t target_bytes, int aggressive) {
         const uint64_t sz = im->a.size;
         v->imgs.erase(im->key);
         v->imgs_gen++;
-        destroy_img(v, im);
+        vk_img_destroy(v, im);
         freed += sz, count++;
     }
     if (count) {
@@ -977,7 +971,7 @@ uint64_t vk_img_evict(Vk *v, uint64_t target_bytes, int aggressive) {
 }
 
 void vk_img_destroy_all(Vk *v) {
-    for (auto &kv : v->imgs) destroy_img(v, kv.second);
+    for (auto &kv : v->imgs) vk_img_destroy(v, kv.second);
     v->imgs.clear();
     v->imgs_gen++;
     v->img_bytes = 0;

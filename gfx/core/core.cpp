@@ -666,6 +666,13 @@ static void submit_profile_frame(CgCore *c) {
                  names[m], sum / unit / w.count, (samples[59] / unit + samples[60] / unit) / 2,
                  samples[113] / unit, samples[119] / unit);
     }
+    if (c->be && c->be->pool_retire_stats) {
+        const PoolRetireStats r = c->be->pool_retire_stats(c->be->self);
+        core_log(c, "core: submit profile pool retirement through frame %llu: blocking waits %llu (%.3f ms), "
+                    "deferred %llu, pending %zu, peak %zu",
+                 (unsigned long long)(c->total.frames + 1), (unsigned long long)r.waits, r.wait_ns / 1e6,
+                 (unsigned long long)r.deferred, r.pending, r.peak);
+    }
     for (auto &frame : w.frames) frame = {};
     w.count = 0;
 }

@@ -347,6 +347,11 @@ struct Batch {
     uint64_t mesh_draws, mesh_skipped;   // (CgCoreFrameStats)
     uint64_t gpu_ns;                     // GPU time of batches found done (an earlier batch's, not this one's)
 };
+struct PoolRetireStats {
+    uint64_t waits, wait_ns, deferred;
+    size_t pending, peak;
+};
+
 struct Backend {
     const char *name;
     void *self;
@@ -361,6 +366,7 @@ struct Backend {
     void (*pool_add)(void *self, uint64_t addr, uint64_t size, uint32_t flags, void *prepared);   // prepared: NULL or pool_prepare's
     void *(*pool_prepare)(void *self, uint64_t addr, uint64_t size, uint32_t flags);   // NULL: none
     void (*pool_remove)(void *self, uint64_t addr, uint64_t fence);   // fence UINT64_MAX: all work submitted
+    PoolRetireStats (*pool_retire_stats)(void *self);   // NULL: none
     void (*written)(void *self, uint64_t addr, uint64_t size);
     void (*memory_changing)(void *self, uint64_t addr, uint64_t size);   // NULL: nothing kept over guest pages
     void (*write_back)(void *self, uint64_t addr, uint64_t size);

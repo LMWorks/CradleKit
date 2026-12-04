@@ -98,7 +98,6 @@ struct PoolBuf {
     VkBuffer buf = VK_NULL_HANDLE;
     Alloc a;             // a copy: from vk_alloc; imported or placed: a dedicated allocation of its own (a.block -1,
                          // not counted by the sub-allocator: never through vk_free)
-    uint64_t mirror_fence = 0;   // includes uploads from batches with no guest reference to this pool
     int need_full = 0;   // every page goes up once buf is materialized (a copy only)
     int kind = POOL_COPY;     // POOL_*: a copy, or the guest pages (imported, or a placed map over them)
     uint64_t lo = 0, hi = 0;  // imported or placed: the host pages [lo, hi) the memory covers (buf bound at addr - lo)
@@ -132,7 +131,6 @@ struct Img {
     // writes the storage, whose bytes are then the newest), and the batch that last drew it
     uint8_t wb_stale = 0;
     uint64_t wb_fence = 0;
-    uint64_t prepare_fence = 0;   // the last batch preparing this image, including descriptor pool maintenance
     uint64_t last_frame = 0;   // Vk::frame_seq when last referenced (for idle eviction)
     uint32_t pool_ref = 0;     // number of descriptor-pool slots currently pointing to this image
     uint8_t astc_bw = 0, astc_bh = 0, astc_srgb = 0;   // ASTC transcoded (the device has no ASTC): the block size
@@ -228,7 +226,7 @@ struct Vk {
     int fault_reported = 0;
     bool trace_loss = false, trace_draws = false;
     PartTrace recording, recent[64];
-    unsigned retire_races = 0, slow_parts = 0, slow_passes = 0;
+    unsigned slow_parts = 0, slow_passes = 0;
     uint32_t qfam = 0;
     VkQueue vq = VK_NULL_HANDLE;   // video decode (io/media), UINT32_MAX family: none
     uint32_t vfam = UINT32_MAX;
@@ -326,6 +324,16 @@ struct Vk {
     uint64_t flush_gen = 0;        // incremented by flush_midbatch so vk_execute re-binds dynamic/pipeline state
     // memory
     std::vector<PoolBuf> pools;   // by address
+    struct RetiredPool {
+        PoolBuf pool;
+        uint64_t fence;
+        bool mapped;
+        std::vector<VkBufferView> views;
+        std::vector<Img *> images;
+    };
+    std::vector<RetiredPool> retired_pools;
+    PoolRetireStats pool_retire_stats{};
+    bool defer_pool_retire = true;
     // spare pools (vk_mem.cpp): under spare_lock, as the guest's mapping changes reach them from any thread;
     // spare_n read without it. Counted: kept, taken again, dropped
     PlatMutex spare_lock;
@@ -432,6 +440,7 @@ struct Vk {
     std::vector<PoolSet> pool_sets;
     uint32_t pool_cur = 0;
     std::vector<PoolLogW> pool_log;
+    bool pool_reset_pending = false;
     uint64_t pool_log_base = 0, pool_switches = 0;
     uint32_t pool_n = 0;
     int pool_filled = 0;                         // the stand-ins written (the first batch)
@@ -591,6 +600,7 @@ void vk_mem_readback_copy(Vk *v, VkCommandBuffer cb, VkBuffer src, uint64_t src_
 void vk_mem_readback_staged(Vk *v, uint64_t dst_addr, void *map, uint64_t size, uint64_t fence);
 void vk_mem_readback_fill(Vk *v, uint64_t dst_addr, uint64_t size, uint32_t val, uint64_t fence);
 void vk_mem_readback_drain(Vk *v, uint64_t done);
+void vk_mem_reclaim_pools(Vk *v, uint64_t done);
 // A GPU write into a CPU-visible pool that will not reach the guest pages (no buffer for the pool, no staging bytes):
 // counted (CgCoreFrameStats.readbacks_dropped) and logged
 void vk_mem_readback_dropped(Vk *v, uint64_t dst, uint64_t size, const char *why);
@@ -611,7 +621,6 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment);   // made (and upl
 VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment);
 uint32_t vk_img_view_layers(const Img *im, const CgView *view, int attachment);
 VkSampler vk_sampler(Vk *v, const CgSampler *s);
-uint64_t vk_img_prepare_fence(Vk *v, uint64_t addr, uint64_t size);
 void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im);   // upload when dirty
 // the CPU wrote [addr, addr + size): images there are uploaded again before use; of one the GPU wrote, the levels the
 // GPU did not write (every level when host)
@@ -620,7 +629,8 @@ void vk_img_mark_written(Vk *v, uint64_t addr, uint64_t size, int host);
 void vk_img_in_range(Vk *v, uint64_t addr, uint64_t size, std::vector<Img *> &out);
 int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, uint8_t *dst, uint64_t row, uint64_t img);
 void vk_img_destroy_all(Vk *v);
-void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size);   // destroy cached images overlapping a removed pool
+void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<Img *> *retired);
+void vk_img_destroy(Vk *v, Img *im);
 uint64_t vk_img_evict(Vk *v, uint64_t target_bytes, int aggressive);   // evict idle mirrored images to reclaim VRAM
 // The GPU draws or copies into level of im (-1: any level) in the batch being recorded: vk_img_write_back copies it
 // into its storage before the CPU reads there (after that batch)
@@ -675,7 +685,7 @@ int vk_pool_init(Vk *v, const char **why);   // the layout and the set (device c
 // At a batch's start, outside any pass: the stand-ins (first batch), the changed entries of the table written, every
 // registered texture's image made and its texels uploaded when its storage changed
 void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt);
-void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size);   // reset descriptors & destroy buffer views in removed pool
+void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<VkBufferView> *retired);
 void vk_pool_detach_img(Vk *v, Img *im);                         // reset any descriptor-pool slots holding im to stand-ins
 void vk_pool_free(Vk *v);
 

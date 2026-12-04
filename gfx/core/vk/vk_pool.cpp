@@ -80,8 +80,7 @@ struct PoolWrites {
         bv.push_back(view);
         w.push_back({binding, element, type, bv.size() - 1});
     }
-    // The writes into the log, then into the current copy of the set (with those it missed before them)
-    void flush(Vk *v) {
+    void enqueue(Vk *v) {
         for (const W &x : w) {
             Vk::PoolLogW l = {x.binding, x.element, x.type, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
             if (x.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || x.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
@@ -91,6 +90,10 @@ struct PoolWrites {
             v->pool_log.push_back(l);
         }
         w.clear(), ii.clear(), bv.clear();
+    }
+    // Apply the log to the current copy of the set, including the writes it missed.
+    void flush(Vk *v) {
+        enqueue(v);
         if (!v->pool_sets.empty()) pool_apply(v, v->pool_cur);
     }
 };
@@ -465,7 +468,8 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt) {
     // KosmicKrisp (Metal 4) any change waits: writing new MTLTexture/MTLBuffer views into an argument buffer in flight
     // can expose non-resident resources to the command buffers using it.
     tex_ids.clear(), samp_ids.clear(), samp_new.clear();
-    int live = 0;
+    int live = v->pool_reset_pending;
+    v->pool_reset_pending = false;
     CgSampler ds;
     memset(&ds, 0, sizeof ds);
     ds.max_anisotropy = 1;
@@ -520,7 +524,7 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt) {
     }
 }
 
-void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size) {
+void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<VkBufferView> *retired) {
     if (!size) return;
     const uint64_t end = size > UINT64_MAX - addr ? UINT64_MAX : addr + size;
     static thread_local PoolWrites wr;
@@ -560,15 +564,24 @@ void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size) {
         }
         // A later batch can still use this set even after the retired pool's own work finished.
         if (!wr.w.empty()) {
-            pool_wait_update(v);
-            wr.flush(v);
+            if (retired) {
+                wr.enqueue(v);
+                v->pool_reset_pending = true;
+            } else {
+                pool_wait_update(v);
+                wr.flush(v);
+                v->pool_reset_pending = false;
+            }
         }
     }
     for (auto it = v->texel_views.begin(); it != v->texel_views.end(); ) {
         const Vk::TexelView &tv = it->second;
         const uint64_t tend = tv.size > UINT64_MAX - tv.addr ? UINT64_MAX : tv.addr + tv.size;
         if (tv.addr < end && addr < tend) {
-            if (tv.view) vkDestroyBufferView(v->dev, tv.view, nullptr);
+            if (tv.view) {
+                if (retired) retired->push_back(tv.view);
+                else vkDestroyBufferView(v->dev, tv.view, nullptr);
+            }
             it = v->texel_views.erase(it);
         } else {
             ++it;

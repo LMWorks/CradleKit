@@ -725,6 +725,7 @@ int vk_dev_init(Vk *v, const char **why) {
     plat_mutex_init(&v->typed_lock);
     v->no_spares = !(getenv("CG_VK_POOL_SPARES") && atoi(getenv("CG_VK_POOL_SPARES")));   // (off unless asked for)
     __atomic_store_n(&v->spare_ready, 1, __ATOMIC_RELEASE);
+    if (const char *s = getenv("CG_VK_DEFER_POOL_RETIRE")) v->defer_pool_retire = atoi(s) != 0;
     v->lazy_pools = !(getenv("CG_VK_LAZY_POOLS") && !atoi(getenv("CG_VK_LAZY_POOLS")));
     if (const char *fu = getenv("CG_VK_FAIL_POOL_UPLOAD")) v->fail_pool_upload = atoi(fu);   // (tests)
     {   // Image memory budget for idle texture eviction (CG_VK_IMG_BUDGET_MB overrides; 0 disables budget eviction)

@@ -244,12 +244,19 @@ writes visible to the work it submits). Each IMPORT batch ends with a barrier fr
 `HOST_READ | HOST_WRITE`, so after its fence the CPU reads what the GPU wrote. Unlike MIRROR, a CPU write reaches work
 already submitted that has not run yet: the console's own behaviour, which games order with their syncs.
 
-Release (`cg_core_pool_remove`, both modes): the device goes idle (`vkDeviceWaitIdle` under the queue lock, as the
-pipeline build thread and io/media submit to the same queue), the readbacks land, the descriptors and buffer
-views over the pool are reset to stand-ins and its images destroyed, it leaves the guest page table, a placed map is
-undone (the driver unmaps keeping the range reserved, fresh pages replace it, `plat_mem_replace_anon`, and get the
-pool's last bytes back), then its buffer and memory are freed. When the call returns the guest pages hold the GPU's
-last writes and the game may use them at once. `cg_core_destroy` undoes the placed maps left.
+Release (`cg_core_pool_remove`) covers the latest submitted batch, including core uploads and descriptor
+preparation. A device copy leaves the live caches immediately. Its buffer, views and images stay on the
+retirement list until the batch timeline passes the fence. A presented image also waits for the separate
+presentation fence. Descriptor replacements go through the normal set rotation or wait before the next
+batch uses them. Shared guest page-table entries are cleared after their readers finish, before another
+batch records or a replacement buffer is published at the same address. Completed readbacks land in order.
+Pending readbacks into the removed range are canceled when its guest storage is returned.
+
+Imported buffers and placed maps wait for the fence before returning the guest pages. Undoing a placed map
+restores the pool's last bytes to fresh guest pages. `CG_VK_DEFER_POOL_RETIRE` defaults to 1. Set it to 0 to
+wait at removal for device copies as well. The fence coverage applies in either case. With
+`CG_CORE_SUBMIT_PROFILE=1`, the submit profile includes cumulative blocking retirement waits and their time,
+cumulative deferred retirements, and the current and peak retirement list length.
 
 Measured (M4, KosmicKrisp, 2026-12-01, a 64 MiB GPU copy, best of 5): from imported pages 1.87 ms, from placed memory
 1.85 ms, from device-local memory into host-visible 1.83 ms: the same memory.

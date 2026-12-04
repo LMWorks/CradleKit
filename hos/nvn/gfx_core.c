@@ -1255,7 +1255,7 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
         nvn_perf_lock_ns += t_walk - t_lock, nvn_perf_walk_ns += t_core - t_walk, nvn_perf_submit_ns += t_end - t_core;
         nvn_perf_submits++;
     }
-    __atomic_store_n(&last_submit, f, __ATOMIC_RELEASE);   // (core_pool_fini reads it without the lock)
+    __atomic_store_n(&last_submit, f, __ATOMIC_RELEASE);
     carry_walk(arena, w.used);
     fx_submitted_core(c, f);
     plat_mutex_unlock(&submit_mu);
@@ -1327,16 +1327,10 @@ static int core_pool_init(pool_t *p) {
     pend_push(&o);
     return 1;
 }
-// The GPU work submitted before the game finalized the pool is waited for here, without the submit lock: the removal
-// then finds it done and holds the lock only for its own work (Orbitals' Unreal makes and finalizes some 26 pools a
-// second in its cutscenes; a wait for the GPU under the lock held the drawing thread up to a batch's GPU time each).
-// Work submitted later cannot use the pool, which the game has finalized.
 static void core_pool_fini(pool_t *p) {
     CgCore *c = core_get();
-    const uint64_t before = __atomic_load_n(&last_submit, __ATOMIC_ACQUIRE);
-    if (before) cg_core_fence_wait(c, before, UINT64_MAX);
     submit_lock();
-    if (p->mem) cg_core_pool_remove_after(c, (uint64_t)(uintptr_t)p->mem, before ? before : UINT64_MAX);
+    if (p->mem) cg_core_pool_remove(c, (uint64_t)(uintptr_t)p->mem);
     plat_mutex_unlock(&submit_mu);
 }
 // MapVirtual: the virtual pool's pages reach the physical pools' pages (the core resolves the GPU addresses through

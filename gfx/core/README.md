@@ -783,7 +783,11 @@ longest, frames over 25 ms, and those in the run); `CG_VK_SNAP_DIR` adds each pa
 it; `CG_VK_DUMP_SPV=<dir>` keeps every stage's SPIR-V as the device gets it.
 
 `CG_VK_DEVICE_DIAG` is off by default. Set it to `1` to capture recent submissions, including shader keys
-for checkpointed passes, and collect GPU faults on drivers that support them. Set it to `2` for per-draw checkpoints.
+for checkpointed passes, and collect GPU faults on drivers that support them. With timestamp query copies,
+the GPU watchdog reports completed render passes and dispatches that took at least 250 ms, and work whose start is
+visible and remains unfinished for 250 ms. Its report includes attachment formats and draw or dispatch arguments.
+Indirect values are snapshots copied from the GPU buffers before the pass or dispatch when the source is available.
+Set the diagnostic to `2` for per-draw checkpoints.
 
 Set `CG_VK_SHADER_BOUNDS=1` before starting the process to enable additional shader storage, descriptor-index and
 guest-address alignment checks. It is off by default. It reserves the last pooled texture slot as a stand-in for out-of-range reads and drops

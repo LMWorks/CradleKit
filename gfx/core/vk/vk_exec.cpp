@@ -1182,6 +1182,24 @@ int push_set(Enc &e, const Program *p, const VkProg *vp, VkPipelineBindPoint at)
     return 1;
 }
 
+static void watch_draw(Enc &e, const CgRecHdr *h, const Program *p) {
+    if (!e.v->watch_thread) return;
+    WatchWork w{p, h->op};
+    if (h->op == CG_REC_DRAW) {
+        const auto &d = *(const CgRecDraw *)(h + 1);
+        w.args[0] = d.count, w.args[1] = d.instances, w.args[2] = d.first, w.args[3] = d.base_instance;
+        w.args[4] = d.prim;
+    } else if (h->op == CG_REC_DRAW_IDX) {
+        const auto &d = *(const CgRecDrawIdx *)(h + 1);
+        w.args[0] = d.count, w.args[1] = d.instances, w.args[2] = d.base_vertex, w.args[3] = d.base_instance;
+        w.args[4] = d.prim, w.args[5] = d.index_type, w.index = d.ibuf;
+    } else {
+        const auto &d = *(const CgRecDrawIdxInd *)(h + 1);
+        w.args[0] = d.prim, w.args[1] = d.index_type, w.address = d.ind, w.index = d.ibuf;
+    }
+    vk_watch_work(e.v, w);
+}
+
 // The draw command itself (its index buffer bound); 0: not made (counted as skipped)
 // A draw's occlusion query work (vk_query_draw), but for draws of the encoder's own (Enc::no_query)
 static void query_draw(Enc &e, int end) {
@@ -1663,8 +1681,14 @@ int dispatch(Enc &e, const CgRecHdr *h) {   // 1: work recorded
     }
     vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, vp->cs_pipe);
     if (v->checkpoint) shader_checkpoint(e, p, d->ind ? CP_COMPUTE_INDIRECT : CP_COMPUTE);
+    if (vk_watch_begin(v, UINT32_MAX)) {
+        if (d->ind) vk_watch_indirect(v, d->ind, ib, ioff, 12);
+        vk_watch_mark(v);
+        vk_watch_work(v, {p, h->op, {(uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z}, d->ind});
+    }
     if (d->ind) vkCmdDispatchIndirect(e.cb, ib, ioff);
     else vkCmdDispatch(e.cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
+    vk_watch_end(v);
     if (cs_full) barrier(e);
     else e.cs_open = 1;
     mark_storage_writes(e, vp);
@@ -1695,6 +1719,7 @@ void draw(Enc &e, const CgRecHdr *h) {
     }
     if (e.v->trace_draws) shader_checkpoint(e, p, h->op == CG_REC_DRAW_IDX_IND ? CP_INDIRECT : CP_DRAW);
     if (p->emulated) {
+        watch_draw(e, h, p);
         draw_emulated(e, h, p, prim);
         for (int t = 0; t < 5; t++)   // (its stages: the storing vertex stage's set, the compute program, the draw stage)
             for (const VkProg *q : {vp->topo[t], vp->emu_cs[t]})
@@ -1874,7 +1899,7 @@ void draw(Enc &e, const CgRecHdr *h) {
                 }
             }
     }
-    issue(e, h);
+    if (issue(e, h)) watch_draw(e, h, p);
     mark_storage_writes(e, vp);
 }
 
@@ -2030,6 +2055,8 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
                e.s.program, d->x, d->y, d->z, (unsigned long long)d->ind, d->draws, d->stride, (unsigned long long)d->count);
     vk_query_draw(v, e.cb, 0);
     if (v->trace_draws) shader_checkpoint(e, p, CP_MESH);
+    if (v->watch_thread)
+        vk_watch_work(v, {p, h->op, {(uint32_t)d->kind, d->x, d->y, d->z, d->draws, d->stride}, d->ind, d->count});
     if (d->kind == CG_MESH_DIRECT || d->kind == CG_MESH_DIRECT_3D) vkCmdDrawMeshTasksEXT(e.cb, g[0], g[1], g[2]);
     else if (cbuf) vkCmdDrawMeshTasksIndirectCountEXT(e.cb, ib, io, cbuf, co, draws, stride);
     else vkCmdDrawMeshTasksIndirectEXT(e.cb, ib, io, draws, stride);
@@ -2115,9 +2142,33 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
     e.dirty |= D_MISC | D_BLEND;   // rasterization samples may differ from the previous pass, and which attachments blend
     v->cur_in_pass = 1;
 }
+static void watch_pass(Enc &e, const Pass &p, const std::vector<Item> &items, size_t first) {
+    Vk *v = e.v;
+    if (!vk_watch_begin(v, e.access_pass, &p)) return;
+    auto copy = [&](uint64_t address, uint32_t bytes) {
+        // Materialized pools have already recorded their uploads. Looking them up here cannot cut the part.
+        const PoolBuf *pool = address ? vk_mem_find(v, address, bytes) : nullptr;
+        if (pool && pool->buf) vk_watch_indirect(v, address, pool->buf, address - pool->addr, bytes);
+    };
+    for (size_t i = first; i < items.size() && items[i].kind == IT_REC; i++) {
+        const CgRecHdr *h = items[i].rec;
+        if (h->op == CG_REC_DRAW_IDX_IND) {
+            copy(((const CgRecDrawIdxInd *)(h + 1))->ind, 20);
+        } else if (h->op == CG_REC_DRAW_MESH) {
+            const auto &d = *(const CgRecDrawMesh *)(h + 1);
+            if (d.kind == CG_MESH_INDIRECT || d.kind == CG_MESH_INDIRECT_3D) {
+                copy(d.count, 4);
+                copy(d.ind, d.kind == CG_MESH_INDIRECT ? 8 : 12);
+            }
+        }
+    }
+    vk_watch_mark(v);
+}
+
 void begin_pass(Enc &e, const Pass &p, const std::vector<Item> &items, size_t begin) {
     if (e.v->prof) e.prof_label = vk_prof_label(e.v), e.prof_prog = 0;
     const int timed = gs_prestep(e, items, begin, p);   // (its time the pass's)
+    watch_pass(e, p, items, begin + 1);
     begin_rendering(e, p, 0);
     if (e.v->prof && !timed) vk_prof_begin(e.v, e.prof_label);
 }
@@ -3089,6 +3140,7 @@ static void encode_batch(Enc &e) {
         if (it.kind == IT_END) {
             e.access_pass = UINT32_MAX;
             if (e.in_pass) prof_pass_end(e, b.s->passes[it.pass]), vkCmdEndRendering(e.cb);
+            vk_watch_end(v);
             e.in_pass = 0, e.pass = nullptr;
             v->cur_in_pass = 0;
             barrier(e);
@@ -3151,6 +3203,7 @@ static void encode_batch(Enc &e) {
                 e.in_pass = 0, v->cur_in_pass = 0;
                 if (vk_mem_split(v) && e.profile) e.profile->value[SM_IN_PASS_CUTS]++;
                 sync_flush(e);
+                watch_pass(e, *cur_pass, b.s->items, (size_t)(&it - b.s->items.data()) + 1);
                 begin_rendering(e, *cur_pass, 1);
             }
             break;
@@ -3189,6 +3242,7 @@ static void encode_batch(Enc &e) {
         }
     }
     if (e.in_pass) vkCmdEndRendering(e.cb);
+    vk_watch_end(v);
     if (e.cs_open) barrier(e), e.cs_open = 0;
     v->pending_transfers = e.npend != 0;   // order the next batch's first mirror copy after these transfers
     e.xs->s = e.s;

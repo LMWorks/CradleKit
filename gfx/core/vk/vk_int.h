@@ -192,6 +192,24 @@ struct Frame {   // one batch in flight: what lives until its fence (its command
 // A command buffer of a batch's (a part: a batch is split into parts at vk_mem_split) with its own pool and its two
 // timestamps. Every part's submit signals Vk::seq_tl with its seq; it is free again (and its staging bytes) once that
 // value passed. At most Vk::CMD_MAX exist: a new part waits for the oldest only when all are in use.
+struct WatchWork {
+    const Program *program;
+    uint32_t op;
+    uint32_t args[8] = {};
+    uint64_t address = 0, index = 0;
+};
+
+struct WatchSpan {
+    struct Target { int slot; uint64_t address; uint32_t format, level, layer, load; };
+    struct Indirect { uint64_t address; uint32_t bytes, offset; };
+    uint32_t pass, width = 0, height = 0;
+    std::vector<Target> targets;
+    std::vector<WatchWork> work;
+    std::vector<Indirect> indirect;
+    uint64_t seen_start = 0;
+    bool reported = false;
+};
+
 struct Cmd {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE;
@@ -206,6 +224,13 @@ struct Cmd {
     // The pass profiler's (CG_VK_PASS_PROF): pairs of timestamps round each pass and dispatch, pq_label[i] the pair i's
     VkQueryPool pq = VK_NULL_HANDLE;
     std::vector<uint32_t> pq_label;
+    VkQueryPool watch_queries = VK_NULL_HANDLE;
+    VkBuffer watch_args = VK_NULL_HANDLE;
+    Alloc watch_alloc;
+    uint32_t watch_bytes = 0;
+    uint64_t watch_submitted = 0;
+    bool watch_open = false, watch_pending_logged = false;
+    std::vector<WatchSpan> watch;
     uint8_t pq_half = 0;               // the last pair has its start only
 };
 
@@ -239,6 +264,12 @@ struct Vk {
     PFN_vkGetDeviceFaultInfoEXT fault_info = nullptr;
     int fault_reported = 0;
     bool trace_loss = false, trace_draws = false;
+    PFN_vkCmdCopyQueryPoolResults copy_watch_queries = nullptr;
+    PlatThread *watch_thread = nullptr;
+    PlatMutex watch_lock{};
+    std::atomic<bool> watch_stop{false};
+    std::vector<Cmd *> watch_pending;
+    uint32_t timestamp_bits = 0;
     PartTrace recording, recent[64];
     unsigned slow_parts = 0, slow_passes = 0;
     uint32_t qfam = 0;
@@ -632,6 +663,16 @@ void vk_prof_end(Vk *v);
 // signalling seq_tl and, fence non-zero, the batch's fence (the last part)
 void vk_cmd_begin(Vk *v);
 VkResult vk_cmd_submit(Vk *v, uint64_t fence, bool inline_part = false);
+void vk_watch_start(Vk *v);
+void vk_watch_stop(Vk *v);
+void vk_watch_idle(Vk *v);
+void vk_watch_submit(Vk *v, Cmd &c);
+void vk_watch_checkpoint(Vk *v, uint64_t seq, uint32_t pass);
+WatchSpan *vk_watch_begin(Vk *v, uint32_t pass, const Pass *p = nullptr);
+void vk_watch_mark(Vk *v);
+void vk_watch_end(Vk *v);
+void vk_watch_indirect(Vk *v, uint64_t address, VkBuffer buf, VkDeviceSize offset, uint32_t bytes);
+void vk_watch_work(Vk *v, const WatchWork &work);
 void vk_submit_start(Vk *v);
 void vk_submit_stop(Vk *v);
 void vk_submit_drain(Vk *v);

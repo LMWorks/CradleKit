@@ -152,6 +152,7 @@ static VkResult issue_part(Vk *v, const SubmitPart &part) {
     VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, part.cb, 0};
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, part.fence ? 2u : 1u, sig};
     if (result == VK_SUCCESS && !dropped) {
+        if (v->watch_thread) vk_watch_submit(v, *part.cmd);
         plat_mutex_lock(&v->qlock);
         if (trace || profile) driver = plat_now_ns();
         result = vkQueueSubmit2(v->q, 1, &si, VK_NULL_HANDLE);

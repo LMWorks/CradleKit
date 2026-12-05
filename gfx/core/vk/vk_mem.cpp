@@ -836,6 +836,220 @@ static uint64_t seq_done(Vk *v) {
     return d;
 }
 
+// The watchdog polls the mapped query results. A driver call made during a stall may return only after the reset.
+struct WatchStamp { uint64_t value, ready; };
+static constexpr uint32_t WATCH_SPANS = 2048, WATCH_BYTES = 128 * 1024;
+static constexpr uint32_t WATCH_STAMPS_BYTES = WATCH_SPANS * 2 * sizeof(WatchStamp);
+static constexpr uint64_t WATCH_NS = 250000000;
+
+static void watch_report(Vk *v, const Cmd &c, const WatchSpan &span, uint32_t ordinal, const char *status,
+                         double ms, bool indirect_ready) {
+    char duration[48] = {};
+    if (ms >= 0) snprintf(duration, sizeof duration, " %.1f ms", ms);
+    vk_log(v, "core: GPU watchdog batch %llu part %llu %s %u ordinal %u %s%s size %ux%u work %zu",
+           (unsigned long long)c.fence, (unsigned long long)c.seq, span.pass == UINT32_MAX ? "dispatch" : "pass",
+           span.pass == UINT32_MAX ? ordinal : span.pass, ordinal, status, duration, span.width, span.height, span.work.size());
+    for (const auto &a : span.targets)
+        vk_log(v, "core: GPU attachment slot %d address %#llx format %u level %u layer %u load %u",
+               a.slot, (unsigned long long)a.address, a.format, a.level, a.layer, a.load);
+    std::vector<const Program *> seen;
+    for (const auto &w : span.work) {
+        if (w.program && std::find(seen.begin(), seen.end(), w.program) == seen.end()) {
+            seen.push_back(w.program);
+            vk_log_shader_program(v, w.program);
+        }
+        vk_log(v, "core: GPU work %s program %u args %u %u %u %u %u %u %u %u indirect %#llx index %#llx",
+               cg_rec_op_name(w.op), w.program ? w.program->id : 0, w.args[0], w.args[1], w.args[2], w.args[3],
+               w.args[4], w.args[5], w.args[6], w.args[7], (unsigned long long)w.address, (unsigned long long)w.index);
+        if (!indirect_ready) continue;
+        for (uint64_t address : {w.address, w.op == CG_REC_DRAW_MESH ? w.index : 0}) {
+            if (!address) continue;
+            auto copy = std::find_if(span.indirect.begin(), span.indirect.end(), [&](const WatchSpan::Indirect &a) {
+                return a.address == address;
+            });
+            if (copy == span.indirect.end()) continue;
+            uint32_t args[5] = {};
+            memcpy(args, (const uint8_t *)c.watch_alloc.map + copy->offset, copy->bytes);
+            vk_log(v, "core: GPU indirect at %#llx before work: %u %u %u %u %u (%u words)",
+                   (unsigned long long)address, args[0], args[1], args[2], args[3], args[4], copy->bytes / 4);
+        }
+    }
+}
+
+static bool watch_poll(Vk *v, Cmd &c, uint64_t now) {
+    if (now - c.watch_submitted < WATCH_NS || c.watch.empty()) return false;
+    const auto *stamps = (const WatchStamp *)c.watch_alloc.map;
+    auto ready = [&](uint32_t i) { return __atomic_load_n(&stamps[i].ready, __ATOMIC_ACQUIRE) != 0; };
+    const uint64_t mask = UINT64_MAX >> (64 - v->timestamp_bits);
+    uint32_t finished = 0;
+    for (uint32_t i = 0; i < c.watch.size(); i++) {
+        auto &span = c.watch[i];
+        const bool end_ready = ready(2 * i + 1), start_ready = ready(2 * i);
+        if (start_ready && end_ready) {
+            if (finished == i) finished++;
+            if (span.reported) continue;
+            const double ns = ((stamps[2 * i + 1].value - stamps[2 * i].value) & mask) * (double)v->props.limits.timestampPeriod;
+            if (ns >= WATCH_NS) watch_report(v, c, span, i, "GPU duration", ns / 1e6, true), span.reported = true;
+        } else if (start_ready && !span.reported) {
+            if (!span.seen_start) span.seen_start = now;
+            // Subsequent start markers can run ahead. Attribute an open interval only after earlier work finishes.
+            if (finished == i && now - span.seen_start >= WATCH_NS)
+                watch_report(v, c, span, i, "still pending after", (now - span.seen_start) / 1e6, true), span.reported = true;
+        }
+    }
+    if (finished < c.watch.size() && !ready(2 * finished) && !c.watch_pending_logged &&
+        now - c.watch_submitted >= 2 * WATCH_NS) {
+        c.watch_pending_logged = true;
+        vk_log(v, "core: GPU watchdog batch %llu part %llu reached %u of %zu work ends, next start unavailable",
+               (unsigned long long)c.fence, (unsigned long long)c.seq, finished, c.watch.size());
+    }
+    return finished == c.watch.size();
+}
+
+static void watch_main(void *arg) {
+    Vk *v = (Vk *)arg;
+    while (!v->watch_stop.load(std::memory_order_acquire) && !v->device_lost.load(std::memory_order_acquire)) {
+        plat_sleep_ms(25);
+        plat_mutex_lock(&v->watch_lock);
+        const uint64_t now = plat_now_ns();
+        for (Cmd *c : v->watch_pending)
+            if (!watch_poll(v, *c, now)) break;
+        plat_mutex_unlock(&v->watch_lock);
+    }
+}
+
+void vk_watch_start(Vk *v) {
+    if (!v->trace_loss) return;
+    if (!v->copy_watch_queries) {
+        vk_log(v, "core: GPU watchdog unavailable (requires timestamp query copies)");
+        return;
+    }
+    plat_mutex_init(&v->watch_lock);
+    v->cmds.reserve(Vk::CMD_MAX);
+    v->watch_pending.reserve(Vk::CMD_MAX);
+    v->watch_thread = plat_thread_new(watch_main, v, "cg-gpu-watch");
+    vk_log(v, "core: GPU watchdog %s", v->watch_thread ? "enabled (250 ms)" : "thread creation failed");
+}
+
+void vk_watch_stop(Vk *v) {
+    if (!v->watch_thread) return;
+    v->watch_stop.store(true, std::memory_order_release);
+    plat_thread_join(v->watch_thread);
+    v->watch_thread = nullptr;
+}
+
+void vk_watch_idle(Vk *v) {
+    if (!v->watch_thread) return;
+    plat_mutex_lock(&v->watch_lock);
+    const uint64_t now = plat_now_ns();
+    for (Cmd *c : v->watch_pending) {
+        watch_poll(v, *c, now);
+        c->watch_submitted = 0;
+    }
+    v->watch_pending.clear();
+    plat_mutex_unlock(&v->watch_lock);
+}
+
+void vk_watch_submit(Vk *v, Cmd &c) {
+    if (c.watch.empty()) return;
+    plat_mutex_lock(&v->watch_lock);
+    c.watch_submitted = plat_now_ns();
+    v->watch_pending.push_back(&c);
+    plat_mutex_unlock(&v->watch_lock);
+}
+
+static void watch_retire(Vk *v, Cmd &c) {
+    if (!v->watch_thread) return;
+    plat_mutex_lock(&v->watch_lock);
+    if (c.watch_submitted) {
+        watch_poll(v, c, plat_now_ns());
+        const auto at = std::find(v->watch_pending.begin(), v->watch_pending.end(), &c);
+        if (at != v->watch_pending.end()) v->watch_pending.erase(at);
+        c.watch_submitted = 0;
+    }
+    plat_mutex_unlock(&v->watch_lock);
+}
+
+void vk_watch_checkpoint(Vk *v, uint64_t seq, uint32_t pass) {
+    if (!v->watch_thread) return;
+    plat_mutex_lock(&v->watch_lock);
+    for (Cmd *c : v->watch_pending) {
+        if (c->seq != seq) continue;
+        for (uint32_t i = 0; i < c->watch.size(); i++) {
+            auto &span = c->watch[i];
+            if (span.pass != pass || span.reported) continue;
+            watch_report(v, *c, span, i, "at device-loss checkpoint", -1, span.seen_start != 0);
+            span.reported = true;
+        }
+    }
+    plat_mutex_unlock(&v->watch_lock);
+}
+
+WatchSpan *vk_watch_begin(Vk *v, uint32_t pass, const Pass *p) {
+    if (!v->watch_thread || v->cur_cmd < 0) return nullptr;
+    Cmd &c = v->cmds[(size_t)v->cur_cmd];
+    if (!c.watch_queries || !c.watch_args || c.watch.size() == WATCH_SPANS) return nullptr;
+    auto &span = c.watch.emplace_back();
+    span.pass = pass;
+    if (p) {
+        span.width = p->w, span.height = p->h;
+        for (uint32_t i = 0; i < p->ncolor; ++i) {
+            const Attach &a = p->color[i];
+            if (p->has_color[i]) span.targets.push_back({(int)i, a.img.addr, a.view.format ? a.view.format : a.img.format,
+                                                        a.view.base_level, a.view.base_layer, p->load[i]});
+        }
+        const Attach &a = p->depth;
+        if (p->has_depth) span.targets.push_back({-1, a.img.addr, a.view.format ? a.view.format : a.img.format,
+                                                  a.view.base_level, a.view.base_layer, p->load_depth});
+    }
+    c.watch_open = true;
+    return &span;
+}
+
+void vk_watch_indirect(Vk *v, uint64_t address, VkBuffer buf, VkDeviceSize offset, uint32_t bytes) {
+    Cmd &c = v->cmds[(size_t)v->cur_cmd];
+    if (!c.watch_open || !c.watch_args || (offset & 3) || c.watch_bytes + bytes > WATCH_BYTES) return;
+    auto &copies = c.watch.back().indirect;
+    if (std::any_of(copies.begin(), copies.end(), [=](const WatchSpan::Indirect &a) { return a.address == address; })) return;
+    VkBufferCopy copy{offset, c.watch_bytes, bytes};
+    if (copies.empty()) {
+        VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                               VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT};
+        VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &mb};
+        vkCmdPipelineBarrier2(c.cb, &di);
+    }
+    vkCmdCopyBuffer(c.cb, buf, c.watch_args, 1, &copy);
+    copies.push_back({address, bytes, c.watch_bytes});
+    c.watch_bytes += bytes;
+}
+
+static void watch_mark(Vk *v, Cmd &c, bool end) {
+    if (!c.watch_open) return;
+    const uint32_t query = (uint32_t)(c.watch.size() - 1) * 2 + end;
+    vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c.watch_queries, query);
+    v->copy_watch_queries(c.cb, c.watch_queries, query, 1, c.watch_args, query * sizeof(WatchStamp),
+                          sizeof(WatchStamp), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
+                                              VK_QUERY_RESULT_WAIT_BIT);
+    VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                           VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT};
+    VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &mb};
+    vkCmdPipelineBarrier2(c.cb, &di);
+    if (end) c.watch_open = false;
+}
+
+void vk_watch_mark(Vk *v) {
+    if (v->watch_thread && v->cur_cmd >= 0) watch_mark(v, v->cmds[(size_t)v->cur_cmd], false);
+}
+
+void vk_watch_end(Vk *v) {
+    if (v->watch_thread && v->cur_cmd >= 0) watch_mark(v, v->cmds[(size_t)v->cur_cmd], true);
+}
+
+void vk_watch_work(Vk *v, const WatchWork &work) {
+    Cmd &c = v->cmds[(size_t)v->cur_cmd];
+    if (c.watch_open) c.watch.back().work.push_back(work);
+}
+
 // ---- The pass profiler (Vk::prof, diagnosis): a part's pairs of timestamps, read with its two (cmd_harvest), are
 // added to their labels' totals; every prof seconds the costliest are logged per frame and the totals start again
 static const uint32_t PROF_PAIRS = 2048;
@@ -921,6 +1135,7 @@ static void cmd_harvest(Vk *v, uint64_t sdone) {
             if (k.timed && k.seq && k.seq <= sdone && (!c || k.seq < c->seq)) c = &k;
         if (!c) return;
         c->timed = 0;
+        watch_retire(v, *c);
         if (vk_submit_part_failed(v, c->fence, c->seq)) continue;
         uint64_t ts[2], ns = 0;
         if (!vkGetQueryPoolResults(v->dev, c->qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] >= ts[0]) {
@@ -954,10 +1169,16 @@ static void cmd_harvest(Vk *v, uint64_t sdone) {
 }
 
 static void cmd_start(Vk *v, Cmd &c) {
+    watch_retire(v, c);
+    c.watch.clear();
+    c.watch_open = c.watch_pending_logged = false;
+    c.watch_bytes = WATCH_STAMPS_BYTES;
+    if (c.watch_args) memset(c.watch_alloc.map, 0, WATCH_STAMPS_BYTES);
     c.initial_layouts.clear();
     vkResetCommandPool(v->dev, c.pool, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(c.cb, &bi);
+    if (c.watch_queries && c.watch_args) vkCmdResetQueryPool(c.cb, c.watch_queries, 0, WATCH_SPANS * 2);
     if (c.qp) {
         vkCmdResetQueryPool(c.cb, c.qp, 0, 2);
         vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c.qp, 0);
@@ -1001,7 +1222,16 @@ void vk_cmd_begin(Vk *v) {
                 vkCreateQueryPool(v->dev, &pi, nullptr, &c.pq);
             }
         }
-        v->cmds.push_back(c);
+        if (v->watch_thread) {
+            VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP,
+                                        WATCH_SPANS * 2, 0};
+            if (vkCreateQueryPool(v->dev, &qi, nullptr, &c.watch_queries) == VK_SUCCESS)
+                c.watch_args = vk_buffer(v, WATCH_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                         &c.watch_alloc);
+            if (!c.watch_args) vk_log(v, "core: GPU watchdog could not allocate timestamp readback");
+        }
+        v->cmds.push_back(std::move(c));
         pick = (int)v->cmds.size() - 1;
     }
     if (pick < 0) {   // all in use: the oldest part's
@@ -1035,6 +1265,7 @@ VkResult vk_cmd_submit(Vk *v, uint64_t fence, bool inline_part) {
         profile->part_encode_start = counts[SM_ENCODE];
     }
     Cmd &c = v->cmds[(size_t)v->cur_cmd];
+    vk_watch_end(v);
     vk_checkpoint(v, CP_END);
     prof_write(v, c, 1);
     if (c.qp) vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c.qp, 1), c.timed = 1;

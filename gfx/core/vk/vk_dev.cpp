@@ -731,7 +731,10 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
     VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &st};
     vkCreateSemaphore(v->dev, &sci, nullptr, &v->timeline);
     vkCreateSemaphore(v->dev, &sci, nullptr, &v->seq_tl);   // (the parts' submits: Vk::cmds)
-    v->has_timestamps = qf[v->qfam].timestampValidBits != 0;
+    v->timestamp_bits = qf[v->qfam].timestampValidBits;
+    v->has_timestamps = v->timestamp_bits != 0;
+    if (diagnostics && v->has_timestamps)
+        v->copy_watch_queries = (PFN_vkCmdCopyQueryPoolResults)vkGetDeviceProcAddr(v->dev, "vkCmdCopyQueryPoolResults");
     if (const char *pp = getenv("CG_VK_PASS_PROF")) v->prof = v->has_timestamps ? atoi(pp) : 0;   // (diagnosis)
     if (const char *ws = getenv("CG_VK_WAIT_STATS")) v->wait_stats = atoi(ws);   // (diagnosis)
     v->staging_size = 256ull << 20;
@@ -815,6 +818,8 @@ void vk_dev_destroy(Vk *v) {
             if (c.pool) vkDestroyCommandPool(v->dev, c.pool, nullptr);
             if (c.qp) vkDestroyQueryPool(v->dev, c.qp, nullptr);
             if (c.pq) vkDestroyQueryPool(v->dev, c.pq, nullptr);
+            if (c.watch_queries) vkDestroyQueryPool(v->dev, c.watch_queries, nullptr);
+            if (c.watch_args) vkDestroyBuffer(v->dev, c.watch_args, nullptr), vk_free(v, &c.watch_alloc);
         }
         v->cmds.clear(), v->cur_cmd = -1;
         if (v->cmd_peak)
@@ -1129,6 +1134,7 @@ static void lost_checkpoints(Vk *v, const PartTrace *history) {
                (unsigned long long)(part != history + 64 ? part->batch : 0), seq,
                kind <= CP_COMPUTE_INDIRECT ? names[kind] : names[0], (unsigned)m);
         if (kind == CP_PASS && part != history + 64) {
+            vk_watch_checkpoint(v, part->seq, (uint32_t)m);
             std::vector<const Program *> seen;
             for (const auto &work : part->work) {
                 if (work.pass != (uint32_t)m || std::find(seen.begin(), seen.end(), work.program) != seen.end()) continue;

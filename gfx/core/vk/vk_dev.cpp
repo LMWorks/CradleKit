@@ -1179,6 +1179,17 @@ void vk_device_lost(Vk *v, VkResult result) {
     }
 }
 
+// Internal waits protect resources. A broken retirement signal needs queue idle before reuse.
+static VkResult wait_retirement(Vk *v, const VkSemaphoreWaitInfo &wi) {
+    while (!vk_submit_terminal(v)) {
+        const VkResult r = vkWaitSemaphores(v->dev, &wi, 10000000);
+        if (r != VK_TIMEOUT) return r;
+    }
+    if (v->device_lost.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
+    vk_idle(v);
+    return v->submit_error.load(std::memory_order_acquire);
+}
+
 VkResult vk_wait(Vk *v, uint64_t value, bool retired_mapping) {
     SubmitPhase phase(SM_SUBMIT);
     if (!value) return VK_SUCCESS;
@@ -1186,7 +1197,7 @@ VkResult vk_wait(Vk *v, uint64_t value, bool retired_mapping) {
     const bool profile = retired_mapping && submit_profile_enabled;
     const bool timed = v->wait_stats || profile;
     const uint64_t t0 = timed ? plat_now_ns() : 0;
-    VkResult r = vkWaitSemaphores(v->dev, &wi, UINT64_MAX);
+    VkResult r = wait_retirement(v, wi);
     const uint64_t elapsed = timed ? plat_now_ns() - t0 : 0;
     if (profile) {
         v->pool_retire_stats.upload_waits++;
@@ -1207,7 +1218,7 @@ VkResult vk_wait_seq(Vk *v, uint64_t seq) {
     if (!seq || !v->seq_tl) return VK_SUCCESS;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->seq_tl, &seq};
     const uint64_t t0 = v->wait_stats ? plat_now_ns() : 0;
-    VkResult r = vkWaitSemaphores(v->dev, &wi, UINT64_MAX);
+    VkResult r = wait_retirement(v, wi);
     if (v->wait_stats) record_wait(v, plat_now_ns() - t0);
     vk_device_lost(v, r);
     if (r == VK_SUCCESS) vk_mem_readback_drain(v, 0);   // (the readbacks of the parts done)
@@ -1246,7 +1257,7 @@ static void image_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, V
 // recording so that a front end can make them outside the lock its submits take. Its image is kept until the present
 // that uses it (a second call before that waits for nothing). Calls to it and vk_present must not overlap.
 void vk_present_acquire(Vk *v) {
-    if (!v->window || v->sc_acquired) return;
+    if (!v->window || v->sc_acquired || vk_submit_terminal(v)) return;
     if (cio_window_take_dirty() || !v->swapchain) {
         vk_idle(v);
         if (!create_swapchain(v)) return;
@@ -1266,7 +1277,7 @@ void vk_present_acquire(Vk *v) {
         cio_window_mark_dirty();
         return;
     }
-    if (r && r != VK_SUBOPTIMAL_KHR) return;
+    if (r && r != VK_SUBOPTIMAL_KHR) { vk_device_lost(v, r); return; }
     v->present_slot = slot, v->sc_index = idx, v->sc_acquired = 1;
 }
 
@@ -1294,7 +1305,7 @@ void vk_present(Vk *v, Img *src, const int crop[4]) {
     }
     if (!v->window || !src) return;
     vk_submit_drain(v);
-    if (v->submit_error.load(std::memory_order_acquire) != VK_SUCCESS || v->device_lost.load(std::memory_order_acquire)) return;
+    if (vk_submit_terminal(v)) return;
     vk_present_acquire(v);
     if (!v->sc_acquired) return;
     v->present_src = VK_NULL_HANDLE;   // acquire has waited for the previous source

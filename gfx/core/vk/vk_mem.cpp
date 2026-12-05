@@ -914,13 +914,13 @@ void vk_prof_end(Vk *v) {
 // The GPU time of the parts done (in submit order): counted with the batch being recorded, and a batch's whole time
 // (its parts') for the throttle once its last part is read
 static void cmd_harvest(Vk *v, uint64_t sdone) {
-    const uint64_t failed = v->failed_part.load(std::memory_order_acquire);
     for (;;) {
         Cmd *c = nullptr;
         for (Cmd &k : v->cmds)
-            if (k.timed && k.seq && k.seq <= sdone && (!failed || k.seq < failed) && (!c || k.seq < c->seq)) c = &k;
+            if (k.timed && k.seq && k.seq <= sdone && (!c || k.seq < c->seq)) c = &k;
         if (!c) return;
         c->timed = 0;
+        if (vk_submit_part_failed(v, c->fence, c->seq)) continue;
         uint64_t ts[2], ns = 0;
         if (!vkGetQueryPoolResults(v->dev, c->qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] >= ts[0]) {
             const double period = v->props.limits.timestampPeriod;
@@ -953,6 +953,7 @@ static void cmd_harvest(Vk *v, uint64_t sdone) {
 }
 
 static void cmd_start(Vk *v, Cmd &c) {
+    c.initial_layouts.clear();
     vkResetCommandPool(v->dev, c.pool, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(c.cb, &bi);
@@ -1029,7 +1030,7 @@ VkResult vk_cmd_submit(Vk *v, uint64_t fence, bool inline_part) {
     prof_write(v, c, 1);
     if (c.qp) vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c.qp, 1), c.timed = 1;
     c.seq = ++v->seq_submitted, c.last = fence != 0;
-    if (v->batch) c.fence = v->batch->fence;
+    c.fence = v->batch ? v->batch->fence : fence;
     c.staging_start = v->batch_start, c.staging_end = v->staging_head;
     v->batch_start = v->staging_head;
     if (v->trace_loss) {
@@ -1039,8 +1040,7 @@ VkResult vk_cmd_submit(Vk *v, uint64_t fence, bool inline_part) {
         v->recent[c.seq % 64] = p;
         plat_mutex_unlock(&v->qlock);
     }
-    VkResult r = vk_submit_part(v, c.cb, c.seq, fence, c.fence ? c.fence : fence,
-                                inline_part || (v->batch && v->batch->trace));
+    VkResult r = vk_submit_part(v, c, fence, inline_part || (v->batch && v->batch->trace));
     if ((v->wait_stats || submit_profile_enabled) && v->cmd_peak < Vk::CMD_MAX) {
         uint64_t sd = seq_done(v), live = 0;
         for (const Cmd &k : v->cmds) live += k.seq > sd;
@@ -1060,6 +1060,7 @@ int vk_mem_flush_midbatch(Vk *v) {
     SubmitPhase phase(SM_SUBMIT);
     if (!v->cur_cb || v->cur_in_pass || v->cur_cmd < 0) return 0;
     int k = v->cur_cmd;
+    if (vk_submit_terminal(v)) return 0;
     if (v->trace_loss) v->recording.flushed = true;
     if (phase.sample) {
         phase.sample->value[SM_STAGING_CUTS]++;
@@ -1110,6 +1111,7 @@ uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller) {
         return (uint8_t *)v->staging_a.map + *off;
     }
     for (;;) {
+        if (vk_submit_terminal(v)) return nullptr;
         uint64_t head = v->staging_head;
         uint64_t base = head - head % v->staging_size;
         if (head - base + n > v->staging_size) {
@@ -1269,9 +1271,8 @@ static void rb_drain(Vk *v, uint64_t done, uint64_t sdone) {
     if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
     plat_mutex_lock(&v->rblock);
     size_t n = 0;   // (in record order, both fence and seq rising, so the due ones come first)
-    const uint64_t failed = v->failed_part.load(std::memory_order_acquire);
     while (n < v->readbacks.size() && (v->readbacks[n].fence <= done || v->readbacks[n].seq <= sdone)) {
-        if (!failed || v->readbacks[n].seq < failed) rb_apply(v, v->readbacks[n], n);
+        if (!vk_submit_part_failed(v, v->readbacks[n].fence, v->readbacks[n].seq)) rb_apply(v, v->readbacks[n], n);
         ++n;
     }
     for (size_t i = 0; i < n; i++)

@@ -248,14 +248,13 @@ void vk_img_mark_written(Vk *v, uint64_t addr, uint64_t size, int host) {
     });
 }
 
-static void barrier_img(VkCommandBuffer cb, Img *im, VkImageLayout from) {
+static void barrier_img(Vk *v, VkCommandBuffer cb, Img *im, VkImageLayout from) {
     VkImageMemoryBarrier2 ib = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, from, VK_IMAGE_LAYOUT_GENERAL,
                                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im->img,
                                 {im->aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
-    VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, 1, &ib};
-    vkCmdPipelineBarrier2(cb, &di);
+    vk_initial_layout(v, cb, ib);
 }
 
 // gfx/post's transcoder on this device, made at the first ASTC upload; NULL when it cannot be
@@ -352,13 +351,15 @@ void vk_img_astc_poll(Vk *v, int wait) {
             v->astc_writes[k++] = w;
             continue;
         }
-        if (w.fence > done) vk_wait(v, w.fence);
-        std::string tmp = w.path + ".tmp";
-        if (FILE *f = fopen(tmp.c_str(), "wb")) {
-            size_t n = fwrite(w.a.map, 1, w.bytes, f);
-            fclose(f);
-            if (n == w.bytes) rename(tmp.c_str(), w.path.c_str());
-            else remove(tmp.c_str());
+        const bool ready = w.fence <= done || vk_wait(v, w.fence) == VK_SUCCESS;
+        if (ready && !vk_submit_part_failed(v, w.fence, w.seq)) {
+            std::string tmp = w.path + ".tmp";
+            if (FILE *f = fopen(tmp.c_str(), "wb")) {
+                size_t n = fwrite(w.a.map, 1, w.bytes, f);
+                fclose(f);
+                if (n == w.bytes) rename(tmp.c_str(), w.path.c_str());
+                else remove(tmp.c_str());
+            }
         }
         vkDestroyBuffer(v->dev, w.buf, nullptr), vk_free(v, &w.a);
     }
@@ -412,7 +413,7 @@ static int upload_astc(Vk *v, VkCommandBuffer cb, Img *im, uint32_t level, uint3
     vk_barrier_all(cb);
     vkCmdCopyBufferToImage(cb, res, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
     if (!path.empty()) {   // the result back to a host buffer, written to the cache once the batch is done
-        Vk::AstcWrite wr = {VK_NULL_HANDLE, {}, out, v->batch->fence, path};
+        Vk::AstcWrite wr = {VK_NULL_HANDLE, {}, out, v->batch->fence, v->seq_submitted + 1, path};
         wr.buf = vk_buffer(v, out, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &wr.a);
         if (wr.buf) {
@@ -430,7 +431,7 @@ static int upload_astc(Vk *v, VkCommandBuffer cb, Img *im, uint32_t level, uint3
 // Outside any pass: a new image gets its layout; a written one its texels from its storage
 void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im) {
     if (!im->dirty) return;
-    if (im->dirty == 2) barrier_img(cb, im, VK_IMAGE_LAYOUT_UNDEFINED);
+    if (im->dirty == 2) barrier_img(v, cb, im, VK_IMAGE_LAYOUT_UNDEFINED);
     const PoolBuf *p = vk_mem_find(v, im->d.addr, im->d.size);
     int color = im->aspects == VK_IMAGE_ASPECT_COLOR_BIT;
     if (!p || !p->cpu_visible || !color) {
@@ -735,7 +736,7 @@ static uint32_t snap_levels(const Img *im, uint32_t want, uint64_t *bytes) {
 static void ds_copy(Vk *v, Img *im, uint32_t levels, VkBuffer b, int to_image) {
     VkCommandPool pool;
     VkCommandBuffer cb = vk_once_begin(v, &pool);
-    if (to_image && im->dirty == 2) barrier_img(cb, im, VK_IMAGE_LAYOUT_UNDEFINED);
+    if (to_image && im->dirty == 2) barrier_img(v, cb, im, VK_IMAGE_LAYOUT_UNDEFINED);
     else vk_barrier_all(cb);
     const int is3d = im->d.target == 2;
     uint64_t at = 0;
@@ -835,7 +836,7 @@ int vk_img_restore(Vk *v, const CgImage *d, uint32_t levels, const uint8_t *texe
     }
     VkCommandPool pool;
     VkCommandBuffer cb = vk_once_begin(v, &pool);
-    if (im->dirty == 2) barrier_img(cb, im, VK_IMAGE_LAYOUT_UNDEFINED);
+    if (im->dirty == 2) barrier_img(v, cb, im, VK_IMAGE_LAYOUT_UNDEFINED);
     else vk_barrier_all(cb);
     FormatInfo f = format_info(d->format);
     const int is3d = d->target == 2;

@@ -64,6 +64,12 @@ void resolve(Vk *v, Queries *q, uint64_t done) {   // (under q->lock)
     std::vector<uint64_t> r;
     while (!q->pending.empty() && q->pending.front().fence <= done) {
         Pending &p = q->pending.front();
+        if (vk_submit_part_failed(v, p.fence, UINT64_MAX)) {
+            if (p.qp) q->free_pools.push_back(FreePool{p.qp, p.cap});
+            q->carry_unknown = 1;
+            q->pending.pop_front();
+            continue;
+        }
         r.assign(p.used, 0);
         int ok = !p.used || (p.qp && vkGetQueryPoolResults(v->dev, p.qp, 0, p.used, r.size() * 8, r.data(), 8,
                                                            VK_QUERY_RESULT_64_BIT) == VK_SUCCESS);
@@ -153,7 +159,7 @@ void vk_query_batch_begin(Vk *v, const Schedule &s, VkCommandBuffer cb) {
     plat_mutex_lock(&q->lock);
     uint64_t done = 0;
     vk_timeline_poll(v->dev, v->timeline, &done);
-    resolve(v, q, vk_submit_limit(v, done));
+    resolve(v, q, done);
     if (need) {
         need *= 2;   // (a geometry-emulated draw issues twice)
         q->cur.qp = pool_get(v, q, need, &q->cur.cap);
@@ -213,7 +219,7 @@ uint32_t vk_query_results(Vk *v, uint64_t fence, uint64_t *out, uint32_t max) {
     vk_timeline_poll(v->dev, v->timeline, &done);
     uint32_t n = 0;
     plat_mutex_lock(&q->lock);
-    resolve(v, q, vk_submit_limit(v, done));
+    resolve(v, q, done);
     // (asked in fence order: the batches before this one are not asked again; this one may be, with a larger out)
     while (!q->resolved.empty() && q->resolved.front().fence < fence) q->resolved.pop_front();
     if (!q->resolved.empty() && q->resolved.front().fence == fence) {

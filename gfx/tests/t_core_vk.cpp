@@ -3670,6 +3670,12 @@ void submit_recorder_handoff_test() {
     recorder_submits.clear();
     recorder_signals.clear();
 
+    cg::Cmd parts[5];
+    for (unsigned i = 0; i < 5; i++) {
+        parts[i].cb = (VkCommandBuffer)(uintptr_t)(i + 1);
+        parts[i].seq = i + 1;
+        parts[i].fence = i < 2 ? 1 : i < 4 ? 2 : i - 1;
+    }
     cg::Vk v{};
     v.mem_mode = CG_MEM_MIRROR;
     plat_mutex_init(&v.qlock);
@@ -3677,20 +3683,32 @@ void submit_recorder_handoff_test() {
     cg::vk_submit_start(&v);
     T_CHECK(v.submit_recorder);
     if (v.submit_recorder) {
-        cg::vk_submit_part(&v, (VkCommandBuffer)1, 1, 0, 1, false);
+        cg::vk_submit_part(&v, parts[0], 0, false);
         for (unsigned i = 0; i < 2000 && !recorder_entered.load(std::memory_order_acquire); ++i) plat_sleep_ms(1);
         T_CHECK(recorder_entered.load(std::memory_order_acquire));
-        cg::vk_submit_part(&v, (VkCommandBuffer)2, 2, 1, 1, false);
+        cg::vk_submit_part(&v, parts[1], 1, false);
         T_CHECK(recorder_submits.empty());   // the blocked end has not called the driver
         recorder_release.store(true, std::memory_order_release);
         cg::vk_submit_drain(&v);
         T_CHECK((recorder_submits == std::vector<uint64_t>{1, 2}));
-        cg::vk_submit_part(&v, (VkCommandBuffer)3, 3, 2, 2, false);
+        cg::vk_submit_part(&v, parts[2], 0, false);
+        cg::vk_submit_part(&v, parts[3], 2, false);
+        cg::vk_submit_part(&v, parts[4], 3, false);
         cg::vk_submit_drain(&v);
-        T_EQ_U64(v.failed_part.load(), 3);
-        T_EQ_U64(v.failed_batch.load(), 2);
-        T_EQ_U64(cg::vk_submit_limit(&v, 2), 1);
-        T_CHECK((recorder_signals == std::vector<uint64_t>{3, 2}));
+        T_CHECK(!cg::vk_submit_failed(&v, 0));
+        T_CHECK(!cg::vk_submit_failed(&v, 1));
+        T_CHECK(cg::vk_submit_failed(&v, 2));
+        T_CHECK(!cg::vk_submit_failed(&v, 3));
+        T_CHECK(cg::vk_submit_part_failed(&v, 2, 3));
+        T_CHECK(cg::vk_submit_part_failed(&v, 2, 4));
+        T_EQ_U64(cg::vk_submit_completed(&v, 2), 1);
+        T_EQ_U64(cg::vk_submit_completed(&v, 3), 3);
+        T_CHECK((recorder_submits == std::vector<uint64_t>{1, 2, 5}));
+        T_CHECK((recorder_signals == std::vector<uint64_t>{3, 4, 2}));
+        cg::vk_device_lost(&v, VK_ERROR_DEVICE_LOST);
+        T_CHECK(cg::vk_submit_failed(&v, 0));
+        T_CHECK(!cg::vk_submit_failed(&v, 3));
+        T_CHECK(cg::vk_submit_failed(&v, 4));
         cg::vk_submit_stop(&v);
     }
     cg::Vk inline_device{};
@@ -3699,7 +3717,8 @@ void submit_recorder_handoff_test() {
     set_env("CG_VK_ASYNC_SUBMIT", "0");
     cg::vk_submit_start(&inline_device);
     T_CHECK(!inline_device.submit_recorder);
-    cg::vk_submit_part(&inline_device, (VkCommandBuffer)2, 1, 1, 1, false);
+    parts[1].seq = 1;
+    cg::vk_submit_part(&inline_device, parts[1], 1, false);
     T_EQ_U64(recorder_submits.back(), 1);
     cg::vkEndCommandBuffer = end;
     cg::vkQueueSubmit2 = submit;
@@ -4205,8 +4224,15 @@ VKAPI_ATTR VkResult VKAPI_CALL before_batch_two(VkDevice dev, VkSemaphore sem, u
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL failed_last_submit(VkQueue, uint32_t, const VkSubmitInfo2 *, VkFence) {
-    return VK_ERROR_OUT_OF_HOST_MEMORY;
+PFN_vkQueueSubmit2 real_queue_submit;
+VkResult forced_submit_error;
+VKAPI_ATTR VkResult VKAPI_CALL fail_ticket_submit(VkQueue queue, uint32_t n, const VkSubmitInfo2 *si, VkFence fence) {
+    if (n == 1 && si->signalSemaphoreInfoCount == 2 && forced_submit_error != VK_SUCCESS) {
+        const VkResult error = forced_submit_error;
+        forced_submit_error = VK_SUCCESS;
+        return error;
+    }
+    return real_queue_submit(queue, n, si, fence);
 }
 
 void failed_batch_submit_test() {
@@ -4221,18 +4247,45 @@ void failed_batch_submit_test() {
     cg::vk_cmd_begin(v);
     T_EQ_U64(cg::vk_cmd_submit(v, 0, true), VK_SUCCESS);
     cg::vk_cmd_begin(v);
+    CgImage desc = image();
+    cg::Img *im = cg::vk_img_get(v, &desc, 0);
+    T_CHECK(im != nullptr);
+    if (im) cg::vk_img_prepare(v, v->cur_cb, im);
+    uint64_t readback = 0;
+    cg::vk_mem_readback_fill(v, (uintptr_t)&readback, sizeof readback, 0xaaaaaaaa, 1);
     observed_timeline = v->seq_tl;
     observed_wait = 0;
     staging_wait = cg::vkWaitSemaphores;
-    auto submit = cg::vkQueueSubmit2;
+    real_queue_submit = cg::vkQueueSubmit2;
     cg::vkWaitSemaphores = observe_wait;
-    cg::vkQueueSubmit2 = failed_last_submit;
-    T_CHECK(cg::vk_cmd_submit(v, 1, true) == VK_ERROR_OUT_OF_HOST_MEMORY);
-    cg::vkQueueSubmit2 = submit;
+    cg::vkQueueSubmit2 = fail_ticket_submit;
+    forced_submit_error = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    T_CHECK(cg::vk_cmd_submit(v, 1, true) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
     cg::vkWaitSemaphores = staging_wait;
-    T_EQ_U64(observed_wait, 1);
+    T_EQ_U64(observed_wait, 0);   // layout repair retires on the GPU
     T_EQ_U64(be->fence_done(v), 0);
+    T_EQ_U64(readback, 0);
     T_CHECK(be->fence_failed(v, 1));
+    T_CHECK(!be->fence_wait(v, 1, 0));
+    T_CHECK(!be->fence_failed(v, 0));
+    cg::vk_cmd_begin(v);
+    forced_submit_error = VK_ERROR_UNKNOWN;
+    T_CHECK(cg::vk_cmd_submit(v, 2, true) == VK_ERROR_UNKNOWN);
+    cg::vkQueueSubmit2 = real_queue_submit;
+
+    cg::vk_cmd_begin(v);
+    if (im) {
+        const VkClearColorValue color = {};
+        const VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        cg::vkCmdClearColorImage(v->cur_cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &color, 1, &all);
+    }
+    cg::vk_mem_readback_fill(v, (uintptr_t)&readback, sizeof readback, 0xbbbbbbbb, 3);
+    T_EQ_U64(cg::vk_cmd_submit(v, 3, true), VK_SUCCESS);
+    T_CHECK(be->fence_wait(v, 3, 1000000000));
+    T_EQ_U64(be->fence_done(v), 3);
+    T_EQ_U64(readback, 0xbbbbbbbbbbbbbbbbull);
+    T_CHECK(be->fence_failed(v, 1));
+    T_CHECK(be->fence_failed(v, 2));
     T_CHECK(!be->fence_wait(v, 1, 0));
     be->destroy(v);
 }

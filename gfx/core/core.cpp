@@ -446,7 +446,6 @@ void cg_core_destroy(CgCore *c) {
         plat_thread_join(c->prebuild_thread);
     }
     cg_core_finish(c);
-    if (cg_core_fence_failed(c, 0) && c->be->quiesce) c->be->quiesce(c->be->self);
     programs_free(c->progs);   // before the back end: it releases the back end's program objects
     manifest_close(c->manifest);
     if (c->be) c->be->destroy(c->be->self);
@@ -731,7 +730,10 @@ void cg_core_submit_returned(CgCore *c, uint64_t value) {
 void cg_core_effects_published(CgCore *c, uint64_t value) {
     if (c->ticket_trace) c->ticket_trace->effects(value);
 }
-void cg_core_finish(CgCore *c) { cg_core_fence_wait(c, c->fence, UINT64_MAX); }
+void cg_core_finish(CgCore *c) {
+    if (c->be && c->be->quiesce) c->be->quiesce(c->be->self);
+    cg_core_fence_done(c);
+}
 uint32_t cg_core_counter_results(CgCore *c, uint64_t fence, uint64_t *out, uint32_t max) {
     return c->be && c->be->counter_results ? c->be->counter_results(c->be->self, fence, out, max) : 0;
 }

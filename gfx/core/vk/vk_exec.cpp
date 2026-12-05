@@ -2186,8 +2186,7 @@ Scratch *scratch_image(Enc &e, VkFormat fmt, uint32_t w, uint32_t h, uint32_t la
                                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED,
                                 VK_QUEUE_FAMILY_IGNORED, t.img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS}};
-    VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, 1, &ib};
-    vkCmdPipelineBarrier2(e.cb, &di);
+    vk_initial_layout(v, e.cb, ib);
     t.fence = e.b->fence;
     l.push_back(t);
     return &l.back();
@@ -2522,13 +2521,15 @@ struct Snap { uint32_t w, h, pass, bpp; VkBuffer buf; Alloc a; };
 static std::vector<Snap> snaps;   // diagnosis only (CORE_DUMP_FRAME): never on a normal batch
 
 void vk_execute(Vk *v, Batch &b) {
-    if (v->submit_error.load(std::memory_order_acquire) != VK_SUCCESS || v->device_lost.load(std::memory_order_acquire)) return;
+    vk_submit_reclaim(v);
+    if (vk_submit_terminal(v)) return;
     int fi = v->cur;
     Frame &f = v->frames[fi];
     v->cur = (v->cur + 1) % Vk::NBATCH;
     v->wait_why = Vk::WAIT_RING;
     const VkResult frame_ready = vk_wait(v, f.fence);   // the frame's descriptors and retired buffers are free
     v->wait_why = Vk::WAIT_OTHER;
+    if (frame_ready != VK_SUCCESS && vk_submit_terminal(v)) return;
     if (v->shader_access_address && frame_ready == VK_SUCCESS) {
         static const char *const kinds[] = {"global read miss", "global write or atomic miss",
                                             "storage buffer bounds", "descriptor index bounds"};

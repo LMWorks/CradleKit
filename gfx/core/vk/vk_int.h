@@ -198,6 +198,8 @@ struct Cmd {
     uint64_t fence = 0;                // the batch it belongs to
     uint64_t staging_start = 0, staging_end = 0;   // the staging ring's bytes it reads: [start, end) of the head count
     uint8_t timed = 0;                 // qp holds its timestamps, not read yet
+    VkCommandBuffer layout_repair = VK_NULL_HANDLE;
+    std::vector<VkImageMemoryBarrier2> initial_layouts;   // transitions needed even if the part is dropped
     uint8_t last = 0;                  // the batch's last part (it signals the batch's fence)
     // The pass profiler's (CG_VK_PASS_PROF): pairs of timestamps round each pass and dispatch, pq_label[i] the pair i's
     VkQueryPool pq = VK_NULL_HANDLE;
@@ -309,7 +311,10 @@ struct Vk {
     std::unordered_map<uint32_t, ProfAcc> prof_acc;
     SubmitRecorder *submit_recorder = nullptr;
     SubmitTrace *submit_trace = nullptr;
-    std::atomic<uint64_t> failed_batch{0}, failed_part{0};
+    PlatMutex submit_fail_lock = PLAT_MUTEX_INIT;
+    std::unordered_map<uint64_t, uint64_t> failed_batches;   // ticket -> first dropped part
+    std::atomic<bool> has_failed_batches{false}, submit_oom{false};
+    std::atomic<uint64_t> completed{0};
     std::atomic<VkResult> submit_error{VK_SUCCESS};
     std::atomic<bool> device_lost{false};
     PlatMutex qlock;             // the queue: submits, presents, device idle waits and the build thread's c1 uploads
@@ -392,7 +397,7 @@ struct Vk {
     uint64_t astc_bytes[2] = {};         // image memory of transcoded ASTC: as RGBA8, as BC
     uint64_t astc_images[2] = {};
     std::string astc_cache;              // <cache_dir>/astc, empty: no disk cache
-    struct AstcWrite { VkBuffer buf; Alloc a; uint64_t bytes, fence; std::string path; };
+    struct AstcWrite { VkBuffer buf; Alloc a; uint64_t bytes, fence, seq; std::string path; };
     std::vector<AstcWrite> astc_writes;  // transcoded levels on their way back to the CPU, then to the cache
     VkBuffer zero = VK_NULL_HANDLE;   // 64 KiB of zeros: unbound uniform banks, c0
     Alloc zero_a;
@@ -624,8 +629,13 @@ VkResult vk_cmd_submit(Vk *v, uint64_t fence, bool inline_part = false);
 void vk_submit_start(Vk *v);
 void vk_submit_stop(Vk *v);
 void vk_submit_drain(Vk *v);
-VkResult vk_submit_part(Vk *v, VkCommandBuffer cb, uint64_t seq, uint64_t fence, uint64_t batch, bool inline_part);
-uint64_t vk_submit_limit(Vk *v, uint64_t done);
+VkResult vk_submit_part(Vk *v, Cmd &cmd, uint64_t fence, bool inline_part);
+void vk_initial_layout(Vk *v, VkCommandBuffer cb, const VkImageMemoryBarrier2 &barrier);
+bool vk_submit_failed(Vk *v, uint64_t batch);
+bool vk_submit_part_failed(Vk *v, uint64_t batch, uint64_t seq);
+uint64_t vk_submit_completed(Vk *v, uint64_t done);
+bool vk_submit_terminal(Vk *v);
+void vk_submit_reclaim(Vk *v);
 // the pages the CPU wrote go up (start of a batch); the images over them are marked dirty
 void vk_mem_upload(Vk *v, VkCommandBuffer cb);
 // GPU writes into cpu_visible pools copied back to guest RAM once their fence completes

@@ -12,31 +12,39 @@ static Vk *V(void *s) { return (Vk *)s; }
 
 static void be_execute(void *self, Batch &b) { vk_execute(V(self), b); }
 static int be_fence_failed(void *self, uint64_t value) {
-    Vk *v = V(self);
-    const uint64_t first = v->failed_batch.load(std::memory_order_acquire);
-    return (first && (!value || value >= first)) || v->device_lost.load(std::memory_order_acquire);
+    return vk_submit_failed(V(self), value);
 }
 static void be_submit_trace(void *self, SubmitTrace *trace) { V(self)->submit_trace = trace; }
 static uint64_t be_fence_done(void *self) {
     Vk *v = V(self);
     uint64_t done = 0;
     VkResult r = vk_timeline_poll(v->dev, v->timeline, &done);
-    if (r != VK_SUCCESS) { vk_device_lost(v, r); return 0; }
-    done = vk_submit_limit(v, done);
+    if (r != VK_SUCCESS) vk_device_lost(v, r), done = 0;
+    done = vk_submit_completed(v, done);
     if (v->submit_trace) v->submit_trace->gpu(done);
     vk_mem_readback_drain(v, done);
     return done;
 }
 static int be_fence_wait(void *self, uint64_t value, uint64_t timeout_ns) {
     Vk *v = V(self);
-    if (be_fence_failed(self, value) && value) return 0;
+    const uint64_t start = timeout_ns == UINT64_MAX ? 0 : plat_now_ns();
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->timeline, &value};
-    VkResult r = vkWaitSemaphores(v->dev, &wi, timeout_ns);
-    if (r != VK_SUCCESS) { vk_device_lost(v, r); return 0; }
-    if (be_fence_failed(self, value) && value) return 0;
-    if (v->submit_trace) v->submit_trace->gpu(value);
-    vk_mem_readback_drain(v, value);
-    return 1;
+    for (;;) {
+        if (value && vk_submit_failed(v, value)) return 0;
+        const uint64_t elapsed = timeout_ns == UINT64_MAX ? 0 : plat_now_ns() - start;
+        const uint64_t remaining = elapsed < timeout_ns ? timeout_ns - elapsed : 0;
+        const uint64_t slice = std::min(remaining, uint64_t{10000000});
+        VkResult r = vkWaitSemaphores(v->dev, &wi, slice);
+        if (r == VK_SUCCESS) {
+            vk_submit_completed(v, value);
+            if (value && vk_submit_failed(v, value)) return 0;
+            if (v->submit_trace) v->submit_trace->gpu(value);
+            vk_mem_readback_drain(v, value);
+            return 1;
+        }
+        if (r != VK_TIMEOUT) { vk_device_lost(v, r); return 0; }
+        if (slice == remaining) return 0;
+    }
 }
 static void be_present(void *self, const CgImage *img, const int crop[4]) {
     Vk *v = V(self);

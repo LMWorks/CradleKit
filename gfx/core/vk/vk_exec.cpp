@@ -92,7 +92,7 @@ struct Enc {
     State s;
     uint32_t dirty = D_ALL;
     VertexBuffers vertex;
-    uint32_t vertex_inputs = 0, vertex_streams = 0;
+    uint32_t vertex_inputs = 0, vertex_streams = 0, vertex_unresolved = 0;
     uint32_t fits_inputs = 0;
     bool fits_valid = false, fits = false;
     uint32_t bound_program = 0;
@@ -580,21 +580,30 @@ void set_vertex_layout(Enc &e, uint32_t inputs) {
     e.vertex_streams = streams;
 }
 
-void bind_vertex_buffers(Enc &e) {
+// An empty NVN range supplies no vertex data, including when its address is nonzero.
+const PoolBuf *vertex_pool(Vk *v, const CgRange &r) {
+    return r.size ? vk_mem_buf(v, r.addr, 1) : nullptr;
+}
+
+void bind_vertex_buffers(Enc &e, uint32_t resolve) {
     uint32_t changed = 0;
-    for (uint32_t streams = e.vertex_streams; streams; streams &= streams - 1) {
+    e.vertex_unresolved &= ~resolve;
+    for (uint32_t streams = resolve; streams; streams &= streams - 1) {
         const uint32_t i = std::countr_zero(streams);
         const CgRange &r = e.s.vb[i];
         // Cut the range at the end of the backing buffer.
-        const PoolBuf *pb = vk_mem_buf(e.v, r.addr, 1);
-        if (!pb && r.addr) no_pool(e.v, "vertex stream", r.addr);
+        const PoolBuf *pb = vertex_pool(e.v, r);
+        if (!pb && r.size) {
+            e.vertex_unresolved |= 1u << i;
+            if (r.addr) no_pool(e.v, "vertex stream", r.addr);
+        }
         const VkDeviceSize off = pb ? r.addr - pb->addr : 0;
         const VkDeviceSize size = pb ? std::min(r.size, pb->size - off) : 65536;
         const bool needs_bind = e.vertex.update(i, pb ? pb->buf : e.v->zero, off, size);
         if (needs_bind || !vertex_binding_cache) changed |= 1u << i;
     }
     if (e.profile) {
-        e.profile->value[SM_VERTEX_RESOLVED] += std::popcount(e.vertex_streams);
+        e.profile->value[SM_VERTEX_RESOLVED] += std::popcount(resolve);
         e.profile->value[SM_VERTEX_CHANGED] += std::popcount(changed);
     }
     e.vertex.bind(changed, vertex_binding_cache, [&](uint32_t first, uint32_t count, const VkBuffer *buffers,
@@ -609,7 +618,10 @@ void set_vertex(Enc &e, const Program *p) {
     const bool layout = (e.dirty & D_VERTEX) || e.vertex_inputs != inputs ||
                         (!vertex_binding_cache && (e.dirty & D_VBUF));
     if (layout) set_vertex_layout(e, inputs);
-    if (layout || (e.dirty & D_VBUF)) bind_vertex_buffers(e);
+    // A failed lookup may become usable on a later draw with the same bindings.
+    e.vertex_unresolved &= e.vertex_streams;
+    const uint32_t resolve = layout || (e.dirty & D_VBUF) ? e.vertex_streams : e.vertex_unresolved;
+    if (resolve) bind_vertex_buffers(e, resolve);
     e.dirty &= ~(uint32_t)(D_VERTEX | D_VBUF);
 }
 
@@ -1031,7 +1043,7 @@ int pull_bind(Enc &e, const Program *p) {
         e.pull_a[k] = Enc::EmuBuf{v->zero, 0, 65536};   // (no attribute, or no stream: zeros, its format word 0)
         if (!va || !va->format || va->stream >= CG_MAX_VERTEX) continue;
         const CgRange &r = s.vb[va->stream];
-        const PoolBuf *pb = r.size ? vk_mem_buf(v, r.addr, 1) : nullptr;
+        const PoolBuf *pb = vertex_pool(v, r);
         uint64_t rem = 0, size = 65536;
         if (pb) {
             uint64_t off = r.addr - pb->addr, base = off / align * align;

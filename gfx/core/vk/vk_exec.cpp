@@ -180,16 +180,20 @@ static void forget_vertex(Enc &e) {
     e.dirty |= D_VERTEX | D_VBUF;
 }
 
+static void reset_bindings(Enc &e) {
+    e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
+    forget_vertex(e);
+    e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;
+    e.s.prim = -1;
+    memset(e.pushed_gen, 0, sizeof e.pushed_gen);
+}
+
 static void sync_flush(Enc &e) {
     if (e.v->flush_gen == e.fgen) return;
     e.fgen = e.v->flush_gen;
     e.cb = e.v->cur_cb;   // (a split goes on in another command buffer)
     e.part_draws = 0;
-    e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
-    forget_vertex(e);
-    e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;   // (a new command buffer: nothing bound)
-    e.s.prim = -1;   // (npend kept: a wait for idle is not a memory dependency, its barrier still needed)
-    memset(e.pushed_gen, 0, sizeof e.pushed_gen);
+    reset_bindings(e);   // (pending memory barriers still apply)
     e.gs_pre.clear(), e.gs_next = 0;   // (their staging ring bytes: no longer this part's)
 }
 
@@ -1343,8 +1347,7 @@ int gs_store(Enc &e, const GsDraw &g) {
     if (!bound || !issue(e, g.h)) {
         if (!bound) e.b->draws_skipped++;
         memset(e.emu, 0, sizeof e.emu);
-        e.dirty |= D_ALL, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
-        forget_vertex(e);
+        reset_bindings(e);
         return 0;
     }
     e.dirty |= D_MISC;   // (the rasteriser discard is the state's again at the next draw)
@@ -1396,39 +1399,37 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
             if (g.standin) e.b->standin_draws++;
             return;
         }
-    GsDraw g;
-    if (!gs_prepare(e, h, p, prim, g) || !gs_store(e, g)) return;
-    if (g.standin) e.b->standin_draws++;
-    vkCmdEndRendering(e.cb);
-    v->cur_in_pass = 0;
-    vk_barrier_all(e.cb);
-    const uint64_t fg_before = v->flush_gen;
-    int bound = push_set(e, p, g.cs, VK_PIPELINE_BIND_POINT_COMPUTE);
-    if (v->flush_gen != fg_before) {
-        // A mid-batch flush reset e.cb before push_set recorded compute descriptors; re-emit all graphics state in step 3
-        e.fgen = v->flush_gen, e.part_draws = 0, e.cb = v->cur_cb;
-        e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
-        forget_vertex(e);
-        e.pools_bound[0] = VK_NULL_HANDLE;
-        e.s.prim = -1;
-        memset(e.pushed_gen, 0, sizeof e.pushed_gen);
-    }
-    if (!bound) {   // (no compute set: the pass again for the draws after this one, this one skipped)
+    for (int attempt = 0; attempt < 2; attempt++) {
+        GsDraw g;
+        if (!gs_prepare(e, h, p, prim, g) || !gs_store(e, g)) return;
+        vkCmdEndRendering(e.cb);
+        e.in_pass = 0, v->cur_in_pass = 0;
+        vk_barrier_all(e.cb);
+        const uint64_t gen = e.fgen;
+        const int bound = push_set(e, p, g.cs, VK_PIPELINE_BIND_POINT_COMPUTE);
+        if (v->flush_gen != gen) {
+            // Descriptor staging retired both the current draw's buffers and the pre-stepped draws.
+            sync_flush(e);
+            memset(e.emu, 0, sizeof e.emu);
+            begin_rendering(e, *e.pass, 1);
+            continue;
+        }
+        if (!bound) {
+            begin_rendering(e, *e.pass, 1);
+            memset(e.emu, 0, sizeof e.emu);
+            reset_bindings(e);
+            e.b->draws_skipped++;
+            return;
+        }
+        if (g.standin) e.b->standin_draws++;
+        gs_dispatch(e, g);
+        vk_barrier_all(e.cb);
+        e.b->barriers += 2, e.b->gs_draws++, e.b->gs_primitives += (uint64_t)g.P * g.inst;
         begin_rendering(e, *e.pass, 1);
-        memset(e.emu, 0, sizeof e.emu);
-        e.s.prim = -1, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
-        e.dirty |= D_ALL;
-        forget_vertex(e);
-        for (uint32_t &x : e.pushed_gen) x = 0;
-        e.b->draws_skipped++;
+        gs_draw(e, g);
         return;
     }
-    gs_dispatch(e, g);
-    vk_barrier_all(e.cb);
-    e.b->barriers += 2, e.b->gs_draws++, e.b->gs_primitives += (uint64_t)g.P * g.inst;
-    // the pass again (its attachments loaded) for step 3
-    begin_rendering(e, *e.pass, 1);
-    gs_draw(e, g);
+    e.b->draws_skipped++;
 }
 
 // Before a pass begins: steps 1 and 2 of its emulated draws, so that the pass itself is not broken at each of them
@@ -1461,15 +1462,7 @@ int gs_prestep(Enc &e, const std::vector<Item> &items, size_t begin, const Pass 
     static thread_local State s0;
     static thread_local std::vector<State> at;   // each draw's bound state, for its dispatch
     s0 = e.s, at.clear();
-    auto forget = [&]() {   // (nothing bound, every dynamic state set again)
-        memset(e.emu, 0, sizeof e.emu);
-        e.dirty = D_ALL, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
-        forget_vertex(e);
-        e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;
-        e.s.prim = -1;
-        memset(e.pushed_gen, 0, sizeof e.pushed_gen);
-    };
-    forget();
+    reset_bindings(e);
     begin_rendering(e, pass, 2);
     int timed = 0;
     if (v->prof) vk_prof_begin(v, e.prof_label), timed = 1;
@@ -1532,7 +1525,8 @@ int gs_prestep(Enc &e, const std::vector<Item> &items, size_t begin, const Pass 
         e.gs_pre.resize(n);
     }
     e.s = s0;
-    forget();
+    memset(e.emu, 0, sizeof e.emu);
+    reset_bindings(e);
     return timed;
 }
 
@@ -2463,12 +2457,8 @@ void transfer(Enc &e, const CgRecHdr *h) {
         const CgRecUpscale *u = (const CgRecUpscale *)a;
         const bool evaluated = vk_dlss_evaluate(v, e.cb, u);
         // Streamline may have recorded commands before reporting a failure.
-        e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
-        forget_vertex(e);
-        e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;
+        reset_bindings(e);
         if (e.set0_history) e.set0_history[0].layout = e.set0_history[1].layout = VK_NULL_HANDLE;
-        e.s.prim = -1;
-        memset(e.pushed_gen, 0, sizeof e.pushed_gen);
         if (evaluated) break;
         struct { CgRecHdr h; CgRecCopyImage c; } f;   // without DLSS: the input's rectangle filtered onto the output's
         memset(&f, 0, sizeof f);

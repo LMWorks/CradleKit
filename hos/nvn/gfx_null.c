@@ -80,6 +80,9 @@ static void null_replay(uint64_t handle) {
         case OP_END: return;
         case OP_CALL: null_replay(((const p_jump *)a)->target); break;   // CALL_REF: the called copy, in place
         case OP_WAIT_SYNC: break;   // fulfilled by submit preparation; never reread its source here
+        case OP_FENCE_SYNC:
+            __atomic_store_n(&((const p_fence_sync *)a)->sync->fenced, SYNC_SIGNALED, __ATOMIC_RELEASE);
+            break;
         case OP_SIGNAL_EVENT: {
             const p_signal_event *e = a;
             if (e->mode == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_fetch_add(e->val, e->value, __ATOMIC_RELEASE);

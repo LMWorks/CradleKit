@@ -527,20 +527,32 @@ static void sync_wait(Cpu *c) {
     uint64_t timeout = arg_x(c, 1);
     const uint64_t t0 = timeout && timeout != UINT64_MAX ? kern_now_ns() : 0;
     const GfxBackend *b = gfx_backend();
-    if (!__atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE)) {
+    uint32_t state = __atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE);
+    if (!state) {
         // A sync a command buffer fences (nvnCommandBufferFenceSync) is set when its batch completes: wait for that,
         // up to the timeout, in 100 us steps; one never fenced times out
         NVN_BLOCKING();
-        while (!__atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE)) {
-            if (b->fence_failed && b->fence_failed(0)) { ret_x(c, NVN_SYNC_WAIT_RESULT_FAILED); return; }
+        while (!(state = __atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE))) {
+            if (b->fence_failed && b->fence_failed(0)) {
+                b->fence_done();   // publish work already known complete before reporting terminal failure
+                state = __atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE);
+                if (state) break;
+                ret_x(c, NVN_SYNC_WAIT_RESULT_FAILED);
+                return;
+            }
             uint64_t elapsed = t0 ? kern_now_ns() - t0 : 0;
             if (elapsed >= timeout) { ret_x(c, NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); return; }
             uint64_t remaining = timeout - elapsed;
             plat_sleep_ns(remaining < 100000 ? remaining : 100000);
         }
     }
-    if (b->fence_done() >= s->fence) { b->cpu_synced(s->fence); ret_x(c, NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED); return; }
-    if (b->fence_failed && b->fence_failed(s->fence)) { ret_x(c, NVN_SYNC_WAIT_RESULT_FAILED); return; }
+    const uint64_t fence = __atomic_load_n(&s->fence, __ATOMIC_RELAXED);
+    const uint64_t done = b->fence_done();
+    if (state == SYNC_FAILED || (fence && b->fence_failed && b->fence_failed(fence))) {
+        ret_x(c, NVN_SYNC_WAIT_RESULT_FAILED);
+        return;
+    }
+    if (done >= fence) { b->cpu_synced(fence); ret_x(c, NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED); return; }
     if (t0) {
         const uint64_t elapsed = kern_now_ns() - t0;
         timeout = elapsed < timeout ? timeout - elapsed : 0;
@@ -549,11 +561,11 @@ static void sync_wait(Cpu *c) {
     int ok;
     {
         NVN_BLOCKING();
-        ok = b->fence_wait(s->fence, timeout);
+        ok = b->fence_wait(fence, timeout);
     }
-    if (ok) b->cpu_synced(s->fence);
+    if (ok) b->cpu_synced(fence);
     ret_x(c, ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED
-                : b->fence_failed && b->fence_failed(s->fence) ? NVN_SYNC_WAIT_RESULT_FAILED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+                : b->fence_failed && b->fence_failed(fence) ? NVN_SYNC_WAIT_RESULT_FAILED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
 }
 // void nvnEventBuilderSetDefaults(NVNeventBuilder *b)
 NVN_API(nvnEventBuilderSetDefaults) { memset(arg_p(c, 0), 0, sizeof(ev_builder_t)); }

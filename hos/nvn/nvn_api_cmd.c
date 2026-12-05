@@ -1767,17 +1767,13 @@ NVN_API(nvnCommandBufferSignalEvent) {
     *REC(cmd_of(c), OP_SIGNAL_EVENT, p_signal_event) = (p_signal_event){e->val, (uint32_t)arg_x(c, 2), (uint32_t)arg_x(c, 5)};
 }
 // void nvnCommandBufferFenceSync(NVNcommandBuffer *cmd, NVNsync *s, NVNsyncCondition, int flags) (NVN 2; Orbitals'
-// Unreal): s is signalled when the work recorded before it has completed. Recorded as an event signal that writes 3
-// into the sync's `fenced` word once the GPU has done the batch (the GPU-ordered side effects, as SignalEvent), with
-// fence 0: nvnSyncWait then finds it signalled, as a window acquire's sync (fenced 3, fence 0). Until then the sync is
-// unfenced (a wait on it waits for the store).
+// Unreal): s is signalled when the batch completes. Until then it remains unfenced.
 NVN_API(nvnCommandBufferFenceSync) {
     sync_t *s = arg_p(c, 1);
     if (!s) rt_fatal("nvn: CommandBufferFenceSync without a sync");
-    __atomic_store_n(&s->fenced, 0, __ATOMIC_RELEASE);
-    s->fence = 0;
-    *REC(cmd_of(c), OP_SIGNAL_EVENT, p_signal_event) =
-        (p_signal_event){(volatile uint32_t *)&s->fenced, NVN_EVENT_SIGNAL_MODE_WRITE, 3};
+    __atomic_store_n(&s->fence, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->fenced, SYNC_UNFENCED, __ATOMIC_RELEASE);
+    REC(cmd_of(c), OP_FENCE_SYNC, p_fence_sync)->sync = s;
 }
 // void nvnCommandBufferResetCounter(NVNcommandBuffer *cmd, NVNcounterType type)
 NVN_API(nvnCommandBufferResetCounter) { REC(cmd_of(c), OP_RESET_COUNTER, p_reset_counter)->type = (uint32_t)arg_x(c, 1); }
@@ -2422,12 +2418,10 @@ static uint64_t wait_target(const uint8_t *p, int depth) {
             if (h.size < 8 + sizeof(p_wait_sync)) rt_fatal("nvn: short WaitSync record at %p", (const void *)p);
             const sync_t *source = ((const p_wait_sync *)(const void *)(p + 8))->sync;
             if (!source) rt_fatal("nvn: CommandBufferWaitSync with a null sync");
-            sync_t snapshot;
-            memcpy(&snapshot, source, sizeof snapshot);   // one value-at-submit read; never reread while waiting
-            if (snapshot.magic != MAGIC('S', 'Y', 'N', 'C') ||
-                (snapshot.fenced != 0 && snapshot.fenced != 1 && snapshot.fenced != 3))
+            const uint32_t state = __atomic_load_n(&source->fenced, __ATOMIC_ACQUIRE);
+            if (source->magic != MAGIC('S', 'Y', 'N', 'C') || state > SYNC_SIGNALED)
                 rt_fatal("nvn: CommandBufferWaitSync with an invalid sync state");
-            if (snapshot.fenced) value = snapshot.fence;   // an unfenced SDK sync emits no GPU wait
+            if (state == SYNC_QUEUED) value = __atomic_load_n(&source->fence, __ATOMIC_RELAXED);
         }
         if (value > target) target = value;
         p += h.size;
@@ -2446,7 +2440,8 @@ static void wait_submission(const uint64_t *handles, int n) {
     // No copy/backend lock is held here. QueueSubmitCommands has given its virtual core up. The async front
     // submit lock does not stop an already-enqueued producer: replay/completion never acquire that lock.
     // fence_done/fence_wait include completion callbacks, unlike the raw Vulkan timeline.
-    if (b->fence_done() < target && !b->fence_wait(target, UINT64_MAX))
+    if (b->fence_done() < target && !b->fence_wait(target, UINT64_MAX) &&
+        !(b->fence_failed && b->fence_failed(target)))
         rt_fatal("nvn: CommandBufferWaitSync could not reach producer fence %llu", (unsigned long long)target);
 }
 
@@ -2650,7 +2645,7 @@ const char *nvn_op_name(uint32_t op) {
         "COPY_T2B", "BIND_IMG", "COPY_T2T", "RESET_COUNTER", "CLEAR_TEX", "DEPTH_CLAMP", "RENDER_ENABLE",
         "RASTER_DISCARD", "RENDER_COND", "PRIM_RESTART", "DRAW_IDX_IND", "DISPATCH_IND", "CLEAR_BUF", "PUSH_CONST", "WAIT_SYNC",
         "DRAW_MESH",
-        "WORK_ENABLE", "DLSS",
+        "WORK_ENABLE", "DLSS", "FENCE_SYNC",
     };
     _Static_assert(sizeof names / sizeof *names == OP_COUNT_, "one name per op");
     return op < OP_COUNT_ ? names[op] : "?";

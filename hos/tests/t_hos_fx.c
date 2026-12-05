@@ -129,26 +129,34 @@ static void failed_effects(void) {
     fx_setup(&h, 1, 0);
     volatile uint32_t event = 0;
     p_signal_event e = {&event, NVN_EVENT_SIGNAL_MODE_WRITE, 1};
+    sync_t failed = {0}, later = {0}, inline_failed = {0};
+    p_fence_sync f = {&failed}, l = {&later}, i = {&inline_failed};
     fx_reset();
+    fx_record(OP_FENCE_SYNC, &i, sizeof i, NULL, 0);
+    fx_fail_recorded();
+    T_EQ_U64(inline_failed.fenced, SYNC_FAILED);
+
     fx_record(OP_SIGNAL_EVENT, &e, sizeof e, NULL, 0);
     T_CHECK(fx_submitted(21));
     e.value = 2;
     fx_record(OP_SIGNAL_EVENT, &e, sizeof e, NULL, 0);
+    fx_record(OP_FENCE_SYNC, &f, sizeof f, NULL, 0);
     T_CHECK(fx_submitted(22));
-    fx_drain(20);
-    T_EQ_U64(event, 0);
-    T_EQ_U64(fx_head_fence(), 21);
-    fx_drain(21);
-    T_EQ_U64(event, 1);
-    fx_discard();
-    T_EQ_U64(fx_head_fence(), 0);
-    fx_drain(22);
-    T_EQ_U64(event, 1);
     e.value = 3;
     fx_record(OP_SIGNAL_EVENT, &e, sizeof e, NULL, 0);
+    fx_record(OP_FENCE_SYNC, &l, sizeof l, NULL, 0);
     T_CHECK(fx_submitted(23));
+
+    fx_drain(21);
+    T_EQ_U64(event, 1);
+    fx_fail_head();
+    T_EQ_U64(failed.fenced, SYNC_FAILED);
+    T_EQ_U64(event, 1);
+    T_EQ_U64(fx_head_fence(), 23);
     fx_drain(23);
     T_EQ_U64(event, 3);
+    T_EQ_U64(later.fenced, SYNC_SIGNALED);
+    T_EQ_U64(fx_head_fence(), 0);
 }
 
 int main(void) {

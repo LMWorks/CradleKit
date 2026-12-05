@@ -49,6 +49,13 @@
 
 static CgCore *core;
 static PlatMutex core_lock = PLAT_MUTEX_INIT;
+static PlatCond core_cond = PLAT_COND_INIT;
+static unsigned core_users;
+static int core_closing, core_closed;
+static CgCore *core_acquire(int create);
+static void core_release(CgCore **c);
+
+#define CORE_REF(name, create) CgCore *name __attribute__((cleanup(core_release))) = core_acquire(create)
 _Static_assert(NVN_MESH_DIRECT == CG_MESH_DIRECT && NVN_MESH_DIRECT_3D == CG_MESH_DIRECT_3D &&
                NVN_MESH_INDIRECT == CG_MESH_INDIRECT && NVN_MESH_INDIRECT_3D == CG_MESH_INDIRECT_3D, "mesh draw kinds");
 _Static_assert(CG_PROGRAM_TASK == 1u << CG_STAGE_TASK && CG_PROGRAM_MESH == 1u << CG_STAGE_MESH, "stage bits");
@@ -89,21 +96,23 @@ static int core_upscale(void *self, CgRecWriter *rw, const GfxUpscaleFrame *f) {
     return 1;
 }
 static int core_upscale_sizes(int method, uint32_t w, uint32_t h, uint32_t out[6]) {
-    CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
+    CORE_REF(c, 0);
     return c && cg_core_upscale_sizes(c, method, w, h, out);
 }
 
 // The guest's memory under a removed pool's spare is about to change (kernel/memory.c): the core lets it go first
 static void core_mem_changing(uint64_t a, uint64_t n) {
-    CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
+    CORE_REF(c, 0);
     if (c) cg_core_memory_changing(c, a, n);
 }
 
-static CgCore *core_get(void) {
-    CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
-    if (c) return c;
+static CgCore *core_acquire(int create) {
     plat_mutex_lock(&core_lock);
-    if (!core) {
+    if (__atomic_load_n(&core_closing, __ATOMIC_ACQUIRE)) {
+        plat_mutex_unlock(&core_lock);
+        return NULL;
+    }
+    if (!core && create) {
         const char *dev = cfg_get("CORE_DEVICE"), *sync = cfg_get("CORE_SYNC"), *every = cfg_get("CORE_LOG_EVERY");
         device_none = dev && !strcmp(dev, "none");
         fx_cpu_transfers(device_none);   // (no GPU: the transfers' guest writes are the CPU's to make)
@@ -189,8 +198,17 @@ static CgCore *core_get(void) {
             gfx_upscale_sizes = core_upscale_sizes;
         }
     }
+    CgCore *c = core;
+    if (c) core_users++;
     plat_mutex_unlock(&core_lock);
-    return core;
+    return c;
+}
+
+static void core_release(CgCore **c) {
+    if (!*c) return;
+    plat_mutex_lock(&core_lock);
+    if (!--core_users && core_closing) plat_cond_broadcast(&core_cond);
+    plat_mutex_unlock(&core_lock);
 }
 
 // ---- resources by value
@@ -471,7 +489,7 @@ static void *cpu_addr(uint64_t addr, uint64_t size) {
 
 // ---- the side effects (see the header): gfx_fx.c keeps them; here the completion thread and its lock
 static PlatMutex done_lock = PLAT_MUTEX_INIT;   // fx_submitted and fx_drain
-static PlatCond done_cond;
+static PlatCond done_cond = PLAT_COND_INIT;
 static int done_thread, gpu_order = -1;
 static uint64_t fx_waits_applied;   // batches whose signals a waiter applied (the save line)
 static void fx_add(uint32_t op, const void *payload, size_t n, const void *extra, size_t extra_n) {
@@ -490,11 +508,12 @@ static uint64_t samples_of(uint64_t fence, uint32_t nth) {
     if (nth == UINT32_MAX || !fence) return 1u << 20;
     if (fence != cached_fence) {
         cached_fence = fence;
-        n = cg_core_counter_results(core_get(), fence, vals, cap);
+        CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
+        n = cg_core_counter_results(c, fence, vals, cap);
         if (n > cap) {
             uint64_t *grown = realloc(vals, (size_t)n * sizeof *vals);
             if (grown) vals = grown, cap = n;
-            n = cg_core_counter_results(core_get(), fence, vals, cap);
+            n = cg_core_counter_results(c, fence, vals, cap);
             if (n > cap) n = cap;
         }
     }
@@ -609,6 +628,7 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
         case OP_CALL:
             if (depth < 8) walk(c, ((const p_jump *)a)->target, depth + 1);
             break;
+        case OP_FENCE_SYNC: fx_add(OP_FENCE_SYNC, a, sizeof(p_fence_sync), NULL, 0); break;
         case OP_SIGNAL_EVENT: fx_add(OP_SIGNAL_EVENT, a, sizeof(p_signal_event), NULL, 0); break;
         case OP_WORK_ENABLE: {
             const p_work_enable *s = a;
@@ -957,13 +977,16 @@ static int done_quit;
 static uint64_t publish_effects(CgCore *c, uint64_t done) {
     const uint64_t ready = __atomic_load_n(&last_submit, __ATOMIC_ACQUIRE);
     if (done > ready) done = ready;
+    uint64_t head;
+    while ((head = fx_head_fence())) {
+        if (cg_core_fence_failed(c, head)) fx_fail_head();
+        else if (head <= done) fx_drain(head);
+        else break;
+    }
     if (done > effects_done) {
-        fx_drain(done);
         effects_done = done;
         cg_core_effects_published(c, done);
     }
-    const uint64_t head = fx_head_fence();
-    if (head && cg_core_fence_failed(c, head)) fx_discard();
     return effects_done;
 }
 
@@ -973,17 +996,13 @@ static void done_main(void *arg) {
     plat_mutex_lock(&done_lock);
     for (;;) {
         while (!done_quit && !fx_head_fence()) plat_cond_wait(&done_cond, &done_lock);
-        if (done_quit && !fx_head_fence()) break;
+        if (done_quit) break;
         uint64_t f = fx_head_fence();
         plat_mutex_unlock(&done_lock);
-        int ok = cg_core_fence_wait(c, f, UINT64_MAX);
+        cg_core_fence_wait(c, f, 10000000);   // recheck shutdown even if a ticket never signals
         uint64_t done = cg_core_fence_done(c);
         plat_mutex_lock(&done_lock);
         publish_effects(c, done);
-        if (!ok && fx_head_fence() == f) {
-            // The device can have stopped while a graphics fence was pending.
-            fx_discard();
-        }
     }
     plat_mutex_unlock(&done_lock);
     hos_hot_thread_leave();
@@ -999,10 +1018,9 @@ static void fx_submitted_core(CgCore *c, uint64_t f) {
         fx_setup(&h, gpu_order, !setting_off("CORE_FX_SUPERSEDE"));
     }
     plat_mutex_lock(&done_lock);
-    if (cg_core_fence_failed(c, f)) fx_reset();
+    if (cg_core_fence_failed(c, f)) fx_fail_recorded();
     if (fx_submitted(f)) {
         if (!done_thread) {
-            plat_cond_init(&done_cond);
             done_quit = 0;
             done_thr = plat_thread_new_ex(done_main, c, "gfx-done", 256 << 10);
             if (!done_thr) rt_fatal("gfx: no completion thread");
@@ -1190,7 +1208,8 @@ static void cap_pool(void *u, uint64_t pool, uint64_t offset, const uint8_t *byt
 }
 
 static void core_cap_snapshot(GfxCapSink *sink) {
-    CgCore *c = core_get();
+    CORE_REF(c, 1);
+    if (!c) return;
     uint64_t skipped = 0;
     submit_lock();
     cg_core_gpu_pools(c, cap_pool, sink);
@@ -1206,7 +1225,8 @@ static void core_cap_snapshot(GfxCapSink *sink) {
 }
 
 static int core_cap_pool_write(uint64_t pool, uint64_t off, const void *p, uint64_t n) {
-    CgCore *c = core_get();
+    CORE_REF(c, 1);
+    if (!c) return 0;
     submit_lock();
     int ok = cg_core_pool_restore(c, pool, off, p, n);
     plat_mutex_unlock(&submit_mu);
@@ -1218,7 +1238,8 @@ static int core_cap_resource_write(const void *key, uint32_t key_len, const void
         CapImgKey k;
         memcpy(&k, key, sizeof k);
         if (k.version != 1) return 0;
-        CgCore *c = core_get();
+        CORE_REF(c, 1);
+        if (!c) return 0;
         submit_lock();
         int ok = cg_core_restore_image(c, &k.img, k.levels, p, n);
         plat_mutex_unlock(&submit_mu);
@@ -1240,8 +1261,13 @@ static int core_cap_resource_write(const void *key, uint32_t key_len, const void
     memcpy(copy, p, n);
     const void *recs[1] = {copy};
     size_t bytes[1] = {n};
-    CgCore *c = core_get();
+    CORE_REF(c, 1);
+    if (!c) return 0;
     submit_lock();   // (the carried state and the core: as every submit)
+    if (__atomic_load_n(&core_closing, __ATOMIC_ACQUIRE)) {
+        plat_mutex_unlock(&submit_mu);
+        return 0;
+    }
     carry_walk(copy, n);
     uint64_t ticket = cg_core_submit(c, recs, bytes, 1);
     plat_mutex_lock(&done_lock);
@@ -1260,9 +1286,14 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     (void)submitted_ticks;
     int profile = cg_core_async_profile_enabled();
     const uint64_t t_lock = ((rt_trace & RT_TRACE_PERF) || profile) ? plat_now_ns() : 0;
+    CORE_REF(c, 1);
+    if (!c) return 0;
     submit_lock();
+    if (__atomic_load_n(&core_closing, __ATOMIC_ACQUIRE)) {
+        plat_mutex_unlock(&submit_mu);
+        return 0;
+    }
     const uint64_t t_walk = t_lock ? plat_now_ns() : 0;
-    CgCore *c = core_get();
     const int compute_was = compute_on, copy_was = copy_on;   // (a walk made again starts from the same state)
     for (;;) {
         w = (CgRecWriter){arena, arena_cap, 0, 0};
@@ -1303,12 +1334,15 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
 
 // ---- the rest of the back-end interface
 
+static int core_wait_ticket(CgCore *c, uint64_t value, uint64_t timeout_ns);
+
 static int core_pool_init(pool_t *p) {
     // GPU_NO_ACCESS (non-physical CPU-only staging/command pools) is never GPU-read. SHADER_CODE only says a pool MAY
     // hold shader code, not that it holds nothing else: Orbitals keeps its vertex, index and uniform data in such pools
     // (flags 0x64), so those are given to the core like any other.
     if ((p->flags & NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS) && !(p->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) return 1;
-    CgCore *c = core_get();
+    CORE_REF(c, 1);
+    if (!c) return 0;
     uint32_t flags = 0;
     if (!nvn_gpu_only((uint64_t)(uintptr_t)p->mem)) flags |= CG_POOL_CPU_VISIBLE;
     // CPU_NO_ACCESS: the game does not write the pool once it is made (nvnMemoryPoolMap gives it no pointer), so the
@@ -1367,7 +1401,8 @@ static int core_pool_init(pool_t *p) {
     return 1;
 }
 static void core_pool_fini(pool_t *p) {
-    CgCore *c = core_get();
+    CORE_REF(c, 1);
+    if (!c) return;
     if (!p->mem) return;
     const uint64_t addr = (uint64_t)(uintptr_t)p->mem;
     submit_lock();
@@ -1375,7 +1410,7 @@ static void core_pool_fini(pool_t *p) {
     if (fence) {
         // Wait for the submitted backlog outside the lock. Removal checks for submissions that raced the wait.
         plat_mutex_unlock(&submit_mu);
-        cg_core_fence_wait(c, fence, UINT64_MAX);
+        if (!core_wait_ticket(c, fence, UINT64_MAX) && __atomic_load_n(&core_closing, __ATOMIC_ACQUIRE)) return;
         submit_lock();
     }
     cg_core_pool_remove(c, addr);
@@ -1404,7 +1439,11 @@ static int core_pool_map_virtual(pool_t *v, int n, const void *requests) {
             rt_log("gfx: MapVirtual %#llx + %#llx -> %#llx (storage class %#x)", (unsigned long long)m[i].vaddr,
                    (unsigned long long)m[i].size, (unsigned long long)m[i].paddr, r[i].storage_class);
     }
-    CgCore *c = core_get();
+    CORE_REF(c, 1);
+    if (!c) {
+        if (m != stack) free(m);
+        return 0;
+    }
     submit_lock();
     int ok = cg_core_pool_map(c, m, n);
     plat_mutex_unlock(&submit_mu);
@@ -1421,7 +1460,8 @@ static void core_texture_register(const dpool_ref *pool, int id, const tex_t *t,
     CgImage img;
     CgView view;
     if (!t || t->magic != NVN_TEX_MAGIC) {
-        core_get();   // (the core made, so the queue is applied)
+        CORE_REF(c, 1);
+        if (!c) return;
         PendOp o;
         memset(&o, 0, sizeof o);
         o.kind = PEND_TEXTURE_GONE, o.id = (uint32_t)id;
@@ -1447,7 +1487,8 @@ static void core_texture_register(const dpool_ref *pool, int id, const tex_t *t,
         uint8_t sw[4] = {(uint8_t)t->d.swizzle_r, (uint8_t)t->d.swizzle_g, (uint8_t)t->d.swizzle_b, (uint8_t)t->d.swizzle_a};
         memcpy(view.swizzle, sw, 4);
     }
-    core_get();
+    CORE_REF(c, 1);
+    if (!c) return;
     PendOp o;
     memset(&o, 0, sizeof o);
     o.kind = PEND_TEXTURE, o.id = (uint32_t)id;
@@ -1459,7 +1500,8 @@ static void core_sampler_register(const dpool_ref *pool, int id, const samp_par 
     if (id < 0 || !s) return;
     CgSampler o = {s->minf, s->magf, {s->ws, s->wt, s->wr}, s->cmp_mode, s->cmp_func, s->reduction,
                    s->lod_min, s->lod_max, s->lod_bias, s->aniso, {s->border[0], s->border[1], s->border[2], s->border[3]}};
-    core_get();
+    CORE_REF(c, 1);
+    if (!c) return;
     PendOp q;
     memset(&q, 0, sizeof q);
     q.kind = PEND_SAMPLER, q.id = (uint32_t)id;
@@ -1468,31 +1510,49 @@ static void core_sampler_register(const dpool_ref *pool, int id, const samp_par 
 }
 static void core_texture_release(const tex_t *t) { (void)t; }
 static void core_program_release(const prog_t *p) { (void)p; }   // the core keeps programs: recordings in flight name them
+static int core_wait_ticket(CgCore *c, uint64_t value, uint64_t timeout_ns) {
+    const uint64_t start = timeout_ns == UINT64_MAX ? 0 : plat_now_ns();
+    while (!__atomic_load_n(&core_closing, __ATOMIC_ACQUIRE)) {
+        const uint64_t elapsed = timeout_ns == UINT64_MAX ? 0 : plat_now_ns() - start;
+        const uint64_t remaining = elapsed < timeout_ns ? timeout_ns - elapsed : 0;
+        const uint64_t slice = remaining < 10000000 ? remaining : 10000000;
+        if (cg_core_fence_wait(c, value, slice)) return 1;
+        if (slice == remaining || cg_core_fence_failed(c, value)) break;
+    }
+    return 0;
+}
+
 static int core_fence_wait(uint64_t value, uint64_t timeout_ns) {
-    CgCore *c = core_get();
-    if (!cg_core_fence_wait(c, value, timeout_ns)) return fx_catch_up(c) >= value;
+    CORE_REF(c, 1);
+    if (!c) return 0;
+    if (!core_wait_ticket(c, value, timeout_ns))
+        return fx_catch_up(c) >= value && !cg_core_fence_failed(c, value);
     plat_mutex_lock(&done_lock);
     const uint64_t done = publish_effects(c, value);
     plat_mutex_unlock(&done_lock);
     return done >= value;
 }
 static int core_fence_failed(uint64_t value) {
-    CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
-    return c && cg_core_fence_failed(c, value);
+    CORE_REF(c, 0);
+    return c ? cg_core_fence_failed(c, value) : __atomic_load_n(&core_closing, __ATOMIC_ACQUIRE);
 }
 static void core_guest_timing(GfxGuestTiming kind, uint64_t ns, uint64_t fence) {
-    CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
+    CORE_REF(c, 0);
     if (!c) return;
     static const CgCoreGuestTiming metrics[] = {CG_GUEST_SUBMIT, CG_GUEST_SYNC, CG_GUEST_ACQUIRE};
     if (kind == GFX_TIME_SUBMIT) cg_core_submit_returned(c, fence);
     cg_core_guest_timing(c, metrics[kind], ns);
 }
-static uint64_t core_fence_done(void) { return fx_catch_up(core_get()); }
+static uint64_t core_fence_done(void) {
+    CORE_REF(c, 1);
+    return c ? fx_catch_up(c) : 0;
+}
 static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     (void)at_ns;
     CgImage img;
     if (t) image_of(t, &img);
-    CgCore *c = core_get();
+    CORE_REF(c, 1);
+    if (!c) return;
     plat_mutex_lock(&present_mu);
     if (t) {
         const uint64_t start = cg_core_async_profile_enabled() ? plat_now_ns() : 0;
@@ -1515,7 +1575,12 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     }
 }
 static void core_finish(void) {
-    core_fence_wait(__atomic_load_n(&last_submit, __ATOMIC_ACQUIRE), UINT64_MAX);
+    CORE_REF(c, 1);
+    if (!c) return;
+    const uint64_t ticket = __atomic_load_n(&last_submit, __ATOMIC_ACQUIRE);
+    if (!core_wait_ticket(c, ticket, UINT64_MAX) && !__atomic_load_n(&core_closing, __ATOMIC_ACQUIRE))
+        cg_core_finish(c);
+    fx_catch_up(c);
 }
 static void core_read_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint8_t *dst, uint64_t row,
                              uint64_t img) {
@@ -1524,7 +1589,8 @@ static void core_read_texels(const tex_t *t, const view_t *v, const NVNcopyRegio
     image_of(t, &i);
     view_of(v, v != NULL, &vw);
     CgRegion rg = {r->xoffset, r->yoffset, r->zoffset, r->width, r->height, r->depth};
-    CgCore *c = core_get();
+    CORE_REF(c, 1);
+    if (!c) return;
     const uint64_t start = cg_core_async_profile_enabled() ? plat_now_ns() : 0;
     submit_lock();
     int ok = cg_core_read_image(c, &i, &vw, &rg, dst, row, img);
@@ -1553,7 +1619,8 @@ static void core_write_texels(const tex_t *t, const view_t *v, const NVNcopyRegi
     if (!cg_image_write_texels(base, &i, &vw, &rg, src, row, img))
         rt_log("gfx: WriteTexels: format %#x region %dx%dx%d at %d,%d,%d not addressable", i.format, rg.w, rg.h, rg.d,
                rg.x, rg.y, rg.z);
-    core_get();
+    CORE_REF(c, 1);
+    if (!c) return;
     PendOp o;
     memset(&o, 0, sizeof o);
     o.kind = PEND_WRITTEN, o.id = 0;
@@ -1561,7 +1628,8 @@ static void core_write_texels(const tex_t *t, const view_t *v, const NVNcopyRegi
     pend_push(&o);
 }
 static void core_guest_written(uint64_t addr, uint64_t size) {
-    core_get();
+    CORE_REF(c, 1);
+    if (!c) return;
     PendOp o;
     memset(&o, 0, sizeof o);
     o.kind = PEND_WRITTEN, o.id = 0;
@@ -1574,7 +1642,7 @@ static void core_guest_read(uint64_t addr, uint64_t size) {
     // comes here; only reads of memory a GPU-written image lies in wait for it)
     // memory a stale GPU-drawn image lies in wait for it, giving the virtual core up meanwhile (the lock, then the batch
     // that drew the image), as around any blocking host wait, so the game's other threads run on
-    CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
+    CORE_REF(c, 0);
     if (c && cg_core_may_write_back(c, addr, size)) {
         const uint64_t start = cg_core_async_profile_enabled() ? plat_now_ns() : 0;
         int away = kern_core_away();
@@ -1587,9 +1655,10 @@ static void core_cpu_synced(uint64_t fence) { (void)fence; }
 static void core_nothing(void) {}
 static int core_zero(void) { return 0; }
 static void core_save(void) {
-    if (!core) return;
+    CORE_REF(c, 0);
+    if (!c) return;
     CgCoreFrameStats t;
-    cg_core_stats(core, NULL, &t);
+    cg_core_stats(c, NULL, &t);
     uint64_t un = 0;
     for (int i = 0; i < OP_COUNT_; i++) un += unsupported[i];
     for (int i = 0; i < OP_COUNT_; i++)   // (which records, by op)
@@ -1617,16 +1686,37 @@ static void core_save(void) {
                (unsigned long long)t.gs_skipped);
 }
 static void core_exit_release(void) {
+    plat_mutex_lock(&core_lock);
+    if (core_closing) {
+        while (!core_closed) plat_cond_wait(&core_cond, &core_lock);
+        plat_mutex_unlock(&core_lock);
+        return;
+    }
+    __atomic_store_n(&core_closing, 1, __ATOMIC_RELEASE);
+    // Drain admitted calls, including fence and memory users, before stopping completion.
+    while (core_users) plat_cond_wait(&core_cond, &core_lock);
+    CgCore *c = core;
+    plat_mutex_unlock(&core_lock);
+
     plat_mutex_lock(&done_lock);
     done_quit = 1;
-    PlatThread *th = done_thr;
-    done_thr = NULL;
-    done_thread = 0;
     plat_cond_broadcast(&done_cond);
     plat_mutex_unlock(&done_lock);
-    if (th) plat_thread_join(th);
-    CgCore *c = __atomic_exchange_n(&core, NULL, __ATOMIC_ACQ_REL);
-    if (c) cg_core_destroy(c);
+    if (done_thr) plat_thread_join(done_thr);
+    if (c) {
+        submit_lock();   // apply pending operations, including ownership of prepared pools
+        cg_core_finish(c);
+        fx_catch_up(c);
+        fx_discard();
+        __atomic_store_n(&core, NULL, __ATOMIC_RELEASE);
+        cg_core_destroy(c);
+        plat_mutex_unlock(&submit_mu);
+    }
+
+    plat_mutex_lock(&core_lock);
+    core_closed = 1;
+    plat_cond_broadcast(&core_cond);
+    plat_mutex_unlock(&core_lock);
 }
 static int core_shader_tool(int tool) {
     (void)tool;
@@ -1639,16 +1729,19 @@ static const char *core_present_mode(void) { return device_none ? "none" : "fifo
 static void core_splash(int when) { (void)when; }
 static GfxExecFrame exec;
 static const GfxExecFrame *core_exec_frame(void) {
-    if (!core) return &exec;
+    CORE_REF(c, 0);
+    if (!c) return &exec;
     CgCoreFrameStats t;
-    cg_core_stats(core, NULL, &t);
+    cg_core_stats(c, NULL, &t);
     exec.passes = t.passes, exec.draws_seen = t.draws, exec.draws = t.draws - t.draws_skipped;
     exec.clears = t.clears_load + t.clears_in_pass, exec.copies = t.transfers, exec.dispatches = t.dispatches;
     exec.submits = t.submits, exec.gpu_ns = t.gpu_ns;
     return &exec;
 }
 static int core_device_text(char *buf, size_t n) {
-    int k = snprintf(buf, n, "GPU: %s (CradleKit graphics core)\n", core && cg_core_device_name(core)[0] ? cg_core_device_name(core) : "none");
+    CORE_REF(c, 0);
+    const char *name = c ? cg_core_device_name(c) : "";
+    int k = snprintf(buf, n, "GPU: %s (CradleKit graphics core)\n", *name ? name : "none");
     return k > 0 && (size_t)k < n;
 }
 
@@ -1699,7 +1792,9 @@ __attribute__((constructor)) static void core_install(void) { gfx_vulkan_backend
 
 // The graphics core once it is made (NULL before the first frame, after the exit): for io/media, which decodes video on
 // the core's device (services/ov_movie.c)
-CgCore *gfx_core_current(void) { return __atomic_load_n(&core, __ATOMIC_ACQUIRE); }
+CgCore *gfx_core_current(void) {
+    return __atomic_load_n(&core_closing, __ATOMIC_ACQUIRE) ? NULL : __atomic_load_n(&core, __ATOMIC_ACQUIRE);
+}
 
 // The replay's main thread on macOS (cap_hos.c): the window's events, for good
 void gfx_window_main_thread(void) { cio_window_main_thread(); }

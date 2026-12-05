@@ -84,6 +84,9 @@ static void apply(const uint8_t *p, size_t bytes, const Done *later, uint64_t fe
         const FxHdr *h = (const FxHdr *)p;
         const void *a = h + 1;
         switch (h->op) {
+        case OP_FENCE_SYNC:
+            __atomic_store_n(&((const p_fence_sync *)a)->sync->fenced, SYNC_SIGNALED, __ATOMIC_RELEASE);
+            break;
         case OP_SIGNAL_EVENT: {
             const p_signal_event *e = a;
             if (e->mode == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_fetch_add(e->val, e->value, __ATOMIC_RELEASE);
@@ -142,23 +145,43 @@ int fx_submitted(uint64_t fence) {
     return 1;
 }
 
+static void pop(void) {
+    Done *d = head;
+    head = d->next;
+    if (!head) tail = &head;
+    free(d);
+}
+
 void fx_drain(uint64_t done) {
     while (head && head->fence <= done) {
-        Done *d = head;
-        apply(d->fx, d->bytes, d->next, d->fence);
-        head = d->next;
-        if (!head) tail = &head;
-        free(d);
+        apply(head->fx, head->bytes, head->next, head->fence);
+        pop();
     }
 }
 
-void fx_discard(void) {
-    while (head) {
-        Done *d = head;
-        head = d->next;
-        free(d);
+static void fail_syncs(const uint8_t *p, size_t bytes) {
+    for (const uint8_t *end = p + bytes; p < end;) {
+        const FxHdr *h = (const FxHdr *)p;
+        if (h->op == OP_FENCE_SYNC) {
+            const p_fence_sync *f = (const void *)(h + 1);
+            __atomic_store_n(&f->sync->fenced, SYNC_FAILED, __ATOMIC_RELEASE);
+        }
+        p += h->bytes;
     }
-    tail = &head;
+}
+
+void fx_fail_recorded(void) {
+    if (sigs.used) fail_syncs(sigs.p, sigs.used);
+    fx_reset();
+}
+
+void fx_fail_head(void) {
+    fail_syncs(head->fx, head->bytes);
+    pop();
+}
+
+void fx_discard(void) {
+    while (head) fx_fail_head();
 }
 
 uint64_t fx_head_fence(void) { return head ? head->fence : 0; }

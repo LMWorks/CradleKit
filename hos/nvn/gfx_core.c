@@ -1571,6 +1571,9 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     }
     submit_lock();
     cg_core_present(c, t ? &img : NULL, crop);
+    CgCoreFrameStats total;   // (the run summary's skipped draws: the core's count, kept current)
+    cg_core_stats(c, NULL, &total);
+    __atomic_store_n(&gfx_counters.draws_skipped, total.draws_skipped, __ATOMIC_RELAXED);
     mem_watch_present();
     plat_mutex_unlock(&submit_mu);
     plat_mutex_unlock(&present_mu);

@@ -102,6 +102,36 @@ static void pooled_texel_test(uint8_t *ctl) {
     cg_shader_free(r);
 }
 
+// A word used only as a scaled index cannot serve as the storage pointer.
+static void scaled_storage_index_test(uint8_t *ctl) {
+    static const uint32_t code[][4] = {
+        INSN(0xb82ull | G7 | 4ull << 16 | 255ull << 24 | 0x28ull << 38 | 3ull << 54, 5ull << 9),  // LDC.64 R4
+        INSN(0xb82ull | G7 | 6ull << 16 | 255ull << 24 | 0x130ull << 38 | 4ull << 54, 4ull << 9), // LDC R6
+        INSN(0x824ull | G7 | 6ull << 16 | 6ull << 24 | 704ull << 32, 255ull),                     // IMAD R6, R6, 704, RZ
+        INSN(0x210ull | G7 | 4ull << 16 | 4ull << 24 | 6ull << 32, 255ull | 7ull << 17 | 7ull << 20), // IADD3
+        INSN(0x386ull | G7 | 4ull << 24 | 255ull << 32, 1ull << 8 | 4ull << 9),                    // STG [R4.64], RZ
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    put32(ctl, 0x38, sizeof code);
+    put32(ctl, 0x40, sizeof code);
+    put32(ctl, 0x44, sizeof code);
+    const CgShaderCode c = {ctl, (const uint8_t *)code, sizeof code, 0};
+    CgShaderResult *r = NULL;
+    const CgShaderStatus st = cg_shader_translate(&c, NULL, NULL, 0, &r);
+    if (st != CG_SHADER_OK) printf("scaled index: %s\n", cg_shader_reason(r));
+    T_EQ_U64(st, CG_SHADER_OK);
+    const CgShaderReflection *rf = cg_shader_reflection(r);
+    T_EQ_U64(storage_buffers(rf), 1);
+    for (uint32_t i = 0; rf && i < rf->resource_count; i++) {
+        const CgShaderResource *res = &rf->resources[i];
+        if (res->kind != CG_SHADER_RES_STORAGE) continue;
+        T_EQ_U64(res->bank, 3);
+        T_EQ_U64(res->offset, 0x28);
+        T_CHECK(res->flags & CG_SHADER_RES_WRITTEN);
+    }
+    cg_shader_free(r);
+}
+
 // One host: pools on or off, the cap. Returns the child's checks' result (0: all passed)
 static int run(int pools, uint32_t cap) {
     CgShaderHost host;
@@ -155,6 +185,7 @@ static int run(int pools, uint32_t cap) {
     }
     cg_shader_free(r);
     if (pools && !cap) pooled_texel_test(ctl);
+    if (!pools) scaled_storage_index_test(ctl);
     return t_report(pools ? "t_shader_tables (pools)" : "t_shader_tables (no pools)");
 }
 

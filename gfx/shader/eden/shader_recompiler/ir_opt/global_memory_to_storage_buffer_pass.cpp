@@ -491,13 +491,20 @@ std::optional<StorageBufferAddr> Track(const IR::Value& value, const Bias* bias,
     }};
     // (longshot, from Lichii) A pointer loaded from memory is a new address, not an offset into the buffer that supplied it: its
     // load is not followed back to that buffer's own constant-buffer descriptor.
-    const auto stop_at_memory = [](IR::Value operand) {
-        if (!operand.IsImmediate() && IsGlobalMemory(*operand.InstRecursive())) {
-            return IR::Value{u32{0}};
+    const auto stop_at_offset = [](IR::Value operand) {
+        if (operand.IsImmediate()) return operand;
+        const IR::Inst& inst{*operand.InstRecursive()};
+        if (IsGlobalMemory(inst)) return IR::Value{u32{0}};
+        // A non-power-of-two stride scales an index, not a constant buffer base address.
+        if (inst.GetOpcode() == IR::Opcode::IMul32) {
+            for (size_t i = 0; i < 2; ++i) {
+                const IR::Value factor{inst.Arg(i)};
+                if (factor.IsImmediate() && std::popcount(factor.U32()) > 1) return IR::Value{u32{0}};
+            }
         }
         return operand;
     };
-    return BreadthFirstSearch(value, pred, stop_at_memory);
+    return BreadthFirstSearch(value, pred, stop_at_offset);
 }
 
 /// (longshot) A low address read from a storage buffer table: GetCbuf(index, x * 16 + base), x a run-time value

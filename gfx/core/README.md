@@ -182,6 +182,26 @@ OS and software collector calls and range bytes (excluding the two audit-only qu
 resolved and changed streams, and Vulkan vertex bind calls. It samples Windows CPU time for the guest main thread
 and the sum of live guest threads every 120 presents.
 
+`submit_wait_other_ms` is the measured default submit phase. It includes explicit waits and CPU work
+between the named phases. `CG_WAIT_PROFILE=1` (default off) adds per-call durations for wait and command
+submission sites, including surface acquire and present. With `CG_CORE_SUBMIT_PROFILE=1` it also emits the
+exclusive submit phase durations and mirror upload costs per frame. Vulkan wait records use the existing
+waits and completion observations, with no additional driver queries.
+
+In `core: wait events`, each record contains the site, phase, nanoseconds, target batch, latest submitted
+batch, last observed completion, and part sequence (or scratch slot for `scratch_slot`). For part waits the
+completion observation is a part sequence. An unavailable field is zero. Phases 0–5 are pass, write watch,
+upload, prepare, encode and submit respectively. The phase outside a core submit is listed separately.
+The upload records list counts and total nanoseconds for each site inside the exclusive upload phase.
+The readback merge can occur within staging allocation, so its time can also appear there.
+
+HOS `nvn: sync detail` wait records (`W`) contain the NVNsync address, start and elapsed time, timeout,
+target, newest and completed tickets, guest thread handle and entry, guest return address, initial and
+final sync states, result, and time to observe publication, observe the fence, wait through the back end,
+and wait for the GPU ticket within the back end. Times are in nanoseconds. Producer records (`A` and
+`C`) identify window-acquire and command-buffer sync publications by object, time, and ticket. Events
+are grouped by the present that drains them, and bounded buffers report any dropped records.
+
 Set-0 statistics count all buffer writes, repeats of the previous payload at the same bind point and layout in the
 current command buffer, and whole pushes or allocated sets that match. Update statistics cover scheduled
 `CG_REC_UPDATE` copies and staged readbacks. A group is eligible when consecutive copies share one destination

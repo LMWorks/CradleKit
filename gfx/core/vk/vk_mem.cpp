@@ -67,7 +67,7 @@ static Vk::GPagesL2 gpages_l2_alloc(Vk *v) {
 
 static bool gpages_wait_readers(Vk *v, uint64_t fence) {
     const uint64_t start = submit_profile_enabled ? plat_now_ns() : 0;
-    const VkResult result = vk_wait(v, fence);
+    const VkResult result = vk_wait(v, fence, "page_table_readers");
     if (start) {
         v->pool_retire_stats.mapping_waits++;
         v->pool_retire_stats.mapping_wait_ns += plat_now_ns() - start;
@@ -366,7 +366,7 @@ static void virt_refresh(Vk *v, uint64_t plo, uint64_t phi, bool edit);
 // Publish into the current page table. A retired pool was already unmapped in this version. Overlapping a still-live
 // physical registration waits before replacing its entries.
 static void pool_publish(Vk *v, PoolBuf &p, int idle, bool edit = false) {
-    if (v->gpages && pages_any(v, p.addr, p.size) && !idle) vk_wait_all(v);
+    if (v->gpages && pages_any(v, p.addr, p.size) && !idle) vk_wait_all(v, "pool_release");
     pages_map(v, p.addr, p.size, p.buf);
     v->pools_backed++;
     if (v->virt) virt_refresh(v, p.addr, p.addr + p.size, edit);   // (virtual pages mapped to it)
@@ -567,7 +567,7 @@ static VkBuffer host_piece(Vk *v, VkBufferUsageFlags usage, Alloc *a) {
 }
 
 uint64_t vk_mem_gpu_pools(Vk *v, CgCorePoolFn fn, void *u) {
-    vk_wait_all(v);
+    vk_wait_all(v, "pool_snapshot");
     Alloc ta;
     VkBuffer tb = host_piece(v, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &ta);
     if (!tb) return 0;
@@ -600,7 +600,7 @@ int vk_mem_pool_restore(Vk *v, uint64_t pool, uint64_t offset, const uint8_t *by
     Alloc ta;
     VkBuffer tb = host_piece(v, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &ta);
     if (!tb) return 0;
-    vk_wait_all(v);
+    vk_wait_all(v, "pool_restore");
     for (uint64_t at = 0; at < n; at += GPU_POOL_PIECE) {
         const uint64_t part = n - at < GPU_POOL_PIECE ? n - at : GPU_POOL_PIECE;
         memcpy(ta.map, bytes + at, part);
@@ -778,7 +778,7 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
     } else {
         const bool pending = submit_profile_enabled && fence > done;
         const uint64_t start = pending ? plat_now_ns() : 0;
-        if (fence > done) vk_wait(v, fence);
+        if (fence > done) vk_wait(v, fence, "pool_retire", done);
         else vk_mem_readback_drain(v, done);
         if (pending) {
             v->pool_retire_stats.waits++;
@@ -1224,8 +1224,13 @@ static void cmd_start(Vk *v, Cmd &c) {
 
 void vk_cmd_begin(Vk *v) {
     SubmitPhase phase(SM_SUBMIT);
+    WaitTiming poll("command_part_poll");
     uint64_t sd = seq_done(v);
-    cmd_harvest(v, sd);
+    poll.stop();
+    {
+        WaitTiming harvest("command_query_harvest");
+        cmd_harvest(v, sd);
+    }
     if ((v->wait_stats || submit_profile_enabled) && v->cmd_peak < Vk::CMD_MAX) {
         uint64_t live = 0;
         for (const Cmd &k : v->cmds) live += k.seq > sd;
@@ -1271,12 +1276,17 @@ void vk_cmd_begin(Vk *v) {
             vk_log(v, "core: all %d command buffers in flight: waiting for the oldest (%llu waits so far)", Vk::CMD_MAX,
                    (unsigned long long)v->cmd_waits);
         v->wait_why = Vk::WAIT_CMD;
-        vk_wait_seq(v, v->cmds[(size_t)pick].seq);
+        const Cmd &oldest = v->cmds[(size_t)pick];
+        vk_wait_seq(v, oldest.seq, "command_slot", oldest.fence, sd);
         v->wait_why = Vk::WAIT_OTHER;
+        WaitTiming harvest("command_query_harvest");
         cmd_harvest(v, v->cmds[(size_t)pick].seq);
     }
     Cmd &c = v->cmds[(size_t)pick];
-    cmd_start(v, c);
+    {
+        WaitTiming timing("command_reset_begin");
+        cmd_start(v, c);
+    }
     v->cur_cmd = pick, v->cur_cb = c.cb;
     vk_checkpoint(v, CP_PART);
 }
@@ -1329,7 +1339,10 @@ int vk_mem_flush_midbatch(Vk *v) {
     }
     vk_cmd_submit(v, 0, true);
     plat_mutex_lock(&v->qlock);
-    vkQueueWaitIdle(v->q);
+    {
+        WaitTiming timing("staging_flush_idle", v->batch ? v->batch->fence : 0, v->submitted, 0, v->seq_submitted);
+        vkQueueWaitIdle(v->q);
+    }
     plat_mutex_unlock(&v->qlock);
     cmd_harvest(v, v->seq_submitted);
     vk_mem_readback_drain(v, UINT64_MAX);   // every GPU copy recorded so far completed; flush staging before reuse
@@ -1379,7 +1392,7 @@ uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller) {
             base += v->staging_size;
             head = base;
         }
-        uint64_t sdone = seq_done(v), live = v->batch_start, wait_seq = 0;
+        uint64_t sdone = seq_done(v), live = v->batch_start, wait_seq = 0, wait_batch = 0;
         // A completed part's readbacks must consume their bytes before we reclaim them.
         if (!v->staging_fast || __atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) {
             uint64_t done = 0;
@@ -1388,7 +1401,7 @@ uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller) {
         }
         for (const Cmd &c : v->cmds)
             if (c.seq > sdone && c.staging_end > c.staging_start && c.staging_start < live)
-                live = c.staging_start, wait_seq = c.seq;
+                live = c.staging_start, wait_seq = c.seq, wait_batch = c.fence;
         // An empty ring can discard the unused end of its previous lap, even for a full-ring request.
         if (!wait_seq && v->batch_start == v->staging_head) v->batch_start = live = head;
         if (head + n - live <= v->staging_size) {
@@ -1401,7 +1414,7 @@ uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller) {
         }
         if (wait_seq) {   // an older part still reads the bytes: wait for it
             v->wait_why = Vk::WAIT_STAGING;
-            vk_wait_seq(v, wait_seq);
+            vk_wait_seq(v, wait_seq, "staging_slot", wait_batch, sdone);
             v->wait_why = Vk::WAIT_OTHER;
         }
         else if (!vk_mem_flush_midbatch(v)) {   // this batch alone fills the ring
@@ -1430,7 +1443,10 @@ struct MirrorCopies {
             v->recording.copies++, v->recording.regions += count;
             for (uint32_t i = 0; i < count; i++) v->recording.copy_bytes += regions[i].size;
         }
-        vkCmdCopyBuffer(cb, v->staging, dst, count, regions);
+        {
+            UploadTiming timing(UD_RECORD);
+            vkCmdCopyBuffer(cb, v->staging, dst, count, regions);
+        }
         submit_count(SM_COPY_CALLS);
         submit_count(SM_COPY_REGIONS, count);
         count = 0;
@@ -1451,9 +1467,16 @@ static void copy_run(Vk *v, VkCommandBuffer cb, PoolBuf &p, uint64_t off, uint64
         uint64_t part = n > (64ull << 20) ? 64ull << 20 : n, so;
         if (((part + 15) & ~15ull) > v->staging_limit - v->staging_head || copies.count == 64)
             copies.flush(v, cb, p.buf);
-        uint8_t *s = vk_staging(v, part, &so, SM_STAGE_MIRROR);
+        uint8_t *s;
+        {
+            UploadTiming timing(UD_STAGE);
+            s = vk_staging(v, part, &so, SM_STAGE_MIRROR);
+        }
         if (!s) return;
-        memcpy(s, (const void *)(uintptr_t)(p.addr + off), part);
+        {
+            UploadTiming timing(UD_COPY);
+            memcpy(s, (const void *)(uintptr_t)(p.addr + off), part);
+        }
         VkBufferCopy *last = copies.count ? &copies.regions[copies.count - 1] : nullptr;
         if (last && last->srcOffset + last->size == so && last->dstOffset + last->size == off)
             last->size += part;
@@ -1537,7 +1560,11 @@ static void rb_apply(Vk *v, Vk::Readback &rb, size_t i) {
 // The readbacks due: their batch's fence passed (done) or the part that carries them did (sdone, seq_tl)
 static void rb_drain(Vk *v, uint64_t done, uint64_t sdone) {
     if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
+    UploadTiming upload(UD_MERGE);
+    WaitTiming lock("readback_lock", done);
     plat_mutex_lock(&v->rblock);
+    lock.stop();
+    WaitTiming timing("readback_merge", done);
     size_t n = 0;   // (in record order, both fence and seq rising, so the due ones come first)
     while (n < v->readbacks.size() && (v->readbacks[n].fence <= done || v->readbacks[n].seq <= sdone)) {
         if (!vk_submit_part_failed(v, v->readbacks[n].fence, v->readbacks[n].seq)) rb_apply(v, v->readbacks[n], n);
@@ -1633,13 +1660,16 @@ void vk_mem_readback_fill(Vk *v, uint64_t dst_addr, uint64_t size, uint32_t val,
 static void drain_overlapping(Vk *v, uint64_t lo, uint64_t hi) {
     if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
     uint64_t wait_f = 0;
-    plat_mutex_lock(&v->rblock);
-    for (const Vk::Readback &rb : v->readbacks)
-        if (rb.dst < hi && rb.dst + rb.size > lo && rb.fence > wait_f) wait_f = rb.fence;
-    plat_mutex_unlock(&v->rblock);
+    {
+        UploadTiming timing(UD_OVERLAP);
+        plat_mutex_lock(&v->rblock);
+        for (const Vk::Readback &rb : v->readbacks)
+            if (rb.dst < hi && rb.dst + rb.size > lo && rb.fence > wait_f) wait_f = rb.fence;
+        plat_mutex_unlock(&v->rblock);
+    }
     if (wait_f) {
         v->wait_why = Vk::WAIT_READBACK;
-        vk_wait(v, wait_f);
+        vk_wait(v, wait_f, "upload_readback_overlap");
         v->wait_why = Vk::WAIT_OTHER;
     }
 }
@@ -1699,12 +1729,18 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
     for (const Vk::RetiredPool &r : v->retired_pools)
         if (r.mapped) mapped_fence = std::max(mapped_fence, r.fence);
     if (mapped_fence > done) {
-        vk_wait(v, mapped_fence, true);
+        vk_wait(v, mapped_fence, "upload_retired_mapping", done, true);
         vk_timeline_poll(v->dev, v->timeline, &done);
     }
     vk_mem_readback_drain(v, done);
-    vk_mem_reclaim_pools(v, done);
-    vk_mem_spares_age(v);
+    {
+        UploadTiming timing(UD_RECLAIM);
+        vk_mem_reclaim_pools(v, done);
+    }
+    {
+        UploadTiming timing(UD_SPARES);
+        vk_mem_spares_age(v);
+    }
     // a pool the guest does not write: its first upload only (an unbacked one: its images upload their own texels)
     auto watch = [](const PoolBuf &p) { return p.cpu_visible && !(p.no_cpu_write && (!p.buf || !p.need_full)); };
     // A host that supports resetting across pool boundaries can trade a larger scan for fewer queries.

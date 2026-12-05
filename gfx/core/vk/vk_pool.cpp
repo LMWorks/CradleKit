@@ -138,7 +138,7 @@ void pool_apply(Vk *v, uint32_t s) {
     if (v->pool_log.size() - (lo - v->pool_log_base) > (size_t)POOL_LOG_MAX) {   // (lo far behind: catch them all up)
         for (uint32_t k = 0; k < (uint32_t)v->pool_sets.size(); k++)
             if (k != s && v->pool_sets[k].applied < end) {
-                vk_wait(v, v->pool_sets[k].fence);
+                vk_wait(v, v->pool_sets[k].fence, "descriptor_log_catchup");
                 pool_apply(v, k);
             }
         lo = end;
@@ -458,11 +458,11 @@ static void pool_wait_update(Vk *v) {
             const uint32_t candidate = (v->pool_cur + i) % copies;
             if (v->pool_sets[candidate].fence < v->pool_sets[next].fence) next = candidate;
         }
-        if (v->pool_sets[next].fence > done) vk_wait(v, v->pool_sets[next].fence);
+        if (v->pool_sets[next].fence > done) vk_wait(v, v->pool_sets[next].fence, "descriptor_rotation", done);
         v->pool_cur = next, v->pool_set = v->pool_sets[next].set;
         v->pool_switches++;
     } else {
-        vk_wait_all(v);
+        vk_wait_all(v, "descriptor_single_copy");
     }
     v->wait_why = Vk::WAIT_OTHER;
 }

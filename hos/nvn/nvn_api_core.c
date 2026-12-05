@@ -9,6 +9,7 @@
 // Objects are stored in place in the NVN object memory the game provides (nvn_obj.h); every argument is read from the
 // AAPCS64 registers (host.h arg_x / arg_p) and every result returned with ret_x.
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -510,24 +511,114 @@ NVN_API(nvnQueueWaitSync) { (void)c; }
 // NVNsyncWaitResult nvnSyncWait(const NVNsync *s, uint64_t timeout_ns): a sync never fenced reports a timeout at once;
 // a fenced one is released only after the back end completed that fence value
 _Atomic uint64_t nvn_perf_sync_ns, nvn_perf_syncs;   // TRACE=perf: nvnSyncWait's blocked time and count
-static void sync_wait(Cpu *c);
+typedef struct {
+    uintptr_t object;
+    uint64_t start, elapsed, timeout, fence, newest, done, entry, caller;
+    uint64_t unfenced, observation, backend, gpu;
+    uint32_t thread, initial, state, result;
+    char kind;
+} SyncSample;
+
+enum { SYNC_SAMPLE_CAP = 1024 };
+static SyncSample sync_samples[2][SYNC_SAMPLE_CAP];
+static size_t sync_count, sync_dropped;
+static unsigned sync_buffer;
+static PlatMutex sync_mu;
+static PlatOnce sync_once = PLAT_ONCE_INIT;
+static int sync_enabled;
+static _Thread_local SyncSample *sync_active;
+
+static void sync_profile_init(void *unused) {
+    (void)unused;
+    const char *s = getenv("CG_WAIT_PROFILE");
+    sync_enabled = s && !strcmp(s, "1");
+    if (sync_enabled) plat_mutex_init(&sync_mu);
+}
+
+int nvn_sync_profile_enabled(void) {
+    plat_once(&sync_once, sync_profile_init, NULL);
+    return sync_enabled;
+}
+
+static void sync_sample_add(const SyncSample *sample) {
+    plat_mutex_lock(&sync_mu);
+    if (sync_count < SYNC_SAMPLE_CAP) sync_samples[sync_buffer][sync_count++] = *sample;
+    else sync_dropped++;
+    plat_mutex_unlock(&sync_mu);
+}
+
+void nvn_sync_profile_signal(const sync_t *s, uint64_t fence, int acquire) {
+    SyncSample sample = {.object = (uintptr_t)s, .start = plat_now_ns(), .fence = fence,
+                         .kind = acquire ? 'A' : 'C'};
+    sync_sample_add(&sample);
+}
+
+uint64_t nvn_sync_gpu_begin(void) { return sync_active ? plat_now_ns() : 0; }
+void nvn_sync_gpu_end(uint64_t start) {
+    if (start) sync_active->gpu += plat_now_ns() - start;
+}
+
+void nvn_sync_profile_frame(uint64_t frame) {
+    plat_mutex_lock(&sync_mu);
+    SyncSample *samples = sync_samples[sync_buffer];
+    size_t count = sync_count, dropped = sync_dropped;
+    sync_buffer ^= 1;
+    sync_count = sync_dropped = 0;
+    plat_mutex_unlock(&sync_mu);
+    if (dropped) rt_log("nvn: sync detail frame %llu dropped %zu", (unsigned long long)frame, dropped);
+    for (size_t i = 0; i < count;) {
+        char line[1400];
+        int used = 0;
+        for (unsigned n = 0; i < count && n < 4; ++n, ++i) {
+            const SyncSample *a = &samples[i];
+            used += snprintf(line + used, sizeof line - used,
+                             " %c,%llx,%llu,%llu,%llu,%llu,%llu,%llu,%x,%llx,%llx,%u,%u,%u,%llu,%llu,%llu,%llu",
+                             a->kind, (unsigned long long)a->object, (unsigned long long)a->start,
+                             (unsigned long long)a->elapsed, (unsigned long long)a->timeout,
+                             (unsigned long long)a->fence, (unsigned long long)a->newest, (unsigned long long)a->done,
+                             a->thread, (unsigned long long)a->entry, (unsigned long long)a->caller,
+                             a->initial, a->state, a->result, (unsigned long long)a->unfenced,
+                             (unsigned long long)a->observation, (unsigned long long)a->backend,
+                             (unsigned long long)a->gpu);
+        }
+        rt_log("nvn: sync detail frame %llu:%s", (unsigned long long)frame, line);
+    }
+}
+
+static void sync_wait(Cpu *c, SyncSample *sample);
 NVN_API(nvnSyncWait) {
     const int profile = cg_core_async_profile_enabled();
-    const uint64_t t0 = ((rt_trace & RT_TRACE_PERF) || profile) ? plat_now_ns() : 0;
-    sync_wait(c);
+    const int detail = nvn_sync_profile_enabled();
+    const uint64_t t0 = ((rt_trace & RT_TRACE_PERF) || profile || detail) ? plat_now_ns() : 0;
+    SyncSample sample;
+    if (detail) {
+        sample = (SyncSample){.kind = 'W', .object = (uintptr_t)arg_p(c, 0), .start = t0,
+                              .timeout = arg_x(c, 1), .newest = nvn_fence_last(), .caller = c->x[30]};
+        sample.thread = kern_thread_identity(&sample.entry);
+        sync_active = &sample;
+    }
+    sync_wait(c, detail ? &sample : NULL);
     if (t0) {
         const uint64_t ns = plat_now_ns() - t0;
         if (rt_trace & RT_TRACE_PERF) nvn_perf_sync_ns += ns, nvn_perf_syncs++;
         const GfxBackend *b = gfx_backend();
         if (profile && b->guest_timing) b->guest_timing(GFX_TIME_SYNC, ns, 0);
+        if (detail) {
+            sync_active = NULL;
+            sample.elapsed = ns;
+            sample.result = (uint32_t)c->x[0];
+            if (!sample.state && !sample.initial) sample.unfenced = ns;
+            sync_sample_add(&sample);
+        }
     }
 }
-static void sync_wait(Cpu *c) {
+static void sync_wait(Cpu *c, SyncSample *sample) {
     const sync_t *s = arg_p(c, 0);
     uint64_t timeout = arg_x(c, 1);
     const uint64_t t0 = timeout && timeout != UINT64_MAX ? kern_now_ns() : 0;
     const GfxBackend *b = gfx_backend();
     uint32_t state = __atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE);
+    if (sample) sample->initial = state;
     if (!state) {
         // A sync a command buffer fences (nvnCommandBufferFenceSync) is set when its batch completes: wait for that,
         // up to the timeout, in 100 us steps; one never fenced times out
@@ -547,7 +638,15 @@ static void sync_wait(Cpu *c) {
         }
     }
     const uint64_t fence = __atomic_load_n(&s->fence, __ATOMIC_RELAXED);
+    const uint64_t observe = sample ? plat_now_ns() : 0;
     const uint64_t done = b->fence_done();
+    if (sample) {
+        sample->state = state;
+        sample->fence = fence;
+        sample->done = done;
+        sample->observation = plat_now_ns() - observe;
+        if (!sample->initial) sample->unfenced = observe - sample->start;
+    }
     if (state == SYNC_FAILED || (fence && b->fence_failed && b->fence_failed(fence))) {
         ret_x(c, NVN_SYNC_WAIT_RESULT_FAILED);
         return;
@@ -561,7 +660,9 @@ static void sync_wait(Cpu *c) {
     int ok;
     {
         NVN_BLOCKING();
+        const uint64_t start = sample ? plat_now_ns() : 0;
         ok = b->fence_wait(fence, timeout);
+        if (sample) sample->backend = plat_now_ns() - start;
     }
     if (ok) b->cpu_synced(fence);
     ret_x(c, ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED

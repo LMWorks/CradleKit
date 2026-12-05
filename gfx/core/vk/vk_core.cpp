@@ -96,14 +96,14 @@ static int be_cpu_visible(void *self, uint64_t addr, uint64_t size) {
 }
 static void be_quiesce(void *self) {
     Vk *v = V(self);
-    vk_idle(v);
+    vk_idle(v, "quiesce");
     vk_watch_idle(v);
 }
 static void be_destroy(void *self) {
     Vk *v = V(self);
     if (v->dev) {
         vk_submit_stop(v);
-        vk_idle(v);   // (the pipeline build thread may still submit)
+        vk_idle(v, "shutdown");   // (the pipeline build thread may still submit)
         vk_watch_stop(v);
         v->readbacks.clear();
         __atomic_store_n(&v->has_readbacks, 0, __ATOMIC_RELEASE);

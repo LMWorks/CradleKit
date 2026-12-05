@@ -73,7 +73,7 @@ void vk_submit_reclaim(Vk *v) {
     if (vk_submit_terminal(v) || !v->submit_oom.exchange(false)) return;
     vk_submit_drain(v);
     if (vk_submit_terminal(v)) return;
-    vk_wait_all(v);
+    vk_wait_all(v, "submit_oom_reclaim");
     uint64_t done = 0;
     VkResult result = vk_timeline_poll(v->dev, v->timeline, &done);
     if (result == VK_SUCCESS) {
@@ -141,7 +141,10 @@ static VkResult issue_part(Vk *v, const SubmitPart &part) {
     if (v->device_lost.load(std::memory_order_acquire)) result = VK_ERROR_DEVICE_LOST;
     const bool terminal = result != VK_SUCCESS;
     const bool dropped = !terminal && vk_submit_part_failed(v, part.batch, part.seq);
-    if (!terminal && !dropped) result = vkEndCommandBuffer(part.cb);
+    if (!terminal && !dropped) {
+        WaitTiming timing("command_end", part.batch, 0, 0, part.seq);
+        result = vkEndCommandBuffer(part.cb);
+    }
     const uint64_t ended = trace ? plat_now_ns() : 0;
     uint64_t driver = 0;
     uint64_t driver_end = 0;
@@ -153,9 +156,14 @@ static VkResult issue_part(Vk *v, const SubmitPart &part) {
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, part.fence ? 2u : 1u, sig};
     if (result == VK_SUCCESS && !dropped) {
         if (v->watch_thread) vk_watch_submit(v, *part.cmd);
+        WaitTiming lock("queue_lock", part.batch, 0, 0, part.seq);
         plat_mutex_lock(&v->qlock);
+        lock.stop();
         if (trace || profile) driver = plat_now_ns();
-        result = vkQueueSubmit2(v->q, 1, &si, VK_NULL_HANDLE);
+        {
+            WaitTiming timing("queue_submit", part.batch, 0, 0, part.seq);
+            result = vkQueueSubmit2(v->q, 1, &si, VK_NULL_HANDLE);
+        }
         if (driver) driver_end = plat_now_ns();
         plat_mutex_unlock(&v->qlock);
         if (profile) {
@@ -255,7 +263,10 @@ void vk_submit_drain(Vk *v) {
     plat_mutex_lock(&r->mutex);
     const uint64_t target = r->posted;
     const uint64_t start = v->submit_trace && r->issued < target ? plat_now_ns() : 0;
-    while (r->issued < target) plat_cond_wait(&r->changed, &r->mutex);
+    if (r->issued < target) {
+        WaitTiming timing("recorder_drain");
+        do plat_cond_wait(&r->changed, &r->mutex); while (r->issued < target);
+    }
     plat_mutex_unlock(&r->mutex);
     if (start) v->submit_trace->sample(SubmitTrace::RECORDER_DRAIN, plat_now_ns() - start);
 }
@@ -278,7 +289,10 @@ static void enqueue(Vk *v, SubmitWork job) {
     SubmitTrace *trace = v->submit_trace;
     plat_mutex_lock(&r->mutex);
     const uint64_t start = trace && r->posted - r->issued == r->CAP ? plat_now_ns() : 0;
-    while (r->posted - r->issued == r->CAP) plat_cond_wait(&r->changed, &r->mutex);
+    if (r->posted - r->issued == r->CAP) {
+        WaitTiming timing("recorder_full", job.part.batch, 0, 0, job.part.seq);
+        do plat_cond_wait(&r->changed, &r->mutex); while (r->posted - r->issued == r->CAP);
+    }
     if (trace) {
         job.queued = plat_now_ns();
         if (start) trace->sample(SubmitTrace::RECORDER_FULL, job.queued - start);

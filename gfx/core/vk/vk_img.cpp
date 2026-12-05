@@ -232,6 +232,7 @@ static uint32_t levels_in(const Img *im, uint64_t addr, uint64_t size) {
 // this for each run of written pages of every pool before every submit (a scan of all images was 4% of the render
 // thread with a few thousand of them)
 void vk_img_mark_written(Vk *v, uint64_t addr, uint64_t size, int host) {
+    UploadTiming timing(UD_MARK);
     each_in_range(v, addr, size, [&](Img *im) {
         if (host || !im->gpu_written) {   // (every level)
             if (im->dirty == 1) im->dirty_levels = 0;
@@ -304,7 +305,7 @@ static int ensure_buf(Vk *v, VkBuffer *b, Alloc *a, uint64_t *size, uint64_t nee
         if (v->cur_frame >= 0 && v->cur_frame < Vk::NBATCH) {
             v->frames[v->cur_frame].retired.push_back({old_b, old_a});
         } else {
-            vk_idle(v);
+            vk_idle(v, "image_destroy_current");
             vkDestroyBuffer(v->dev, old_b, nullptr), vk_free(v, &old_a);
         }
     }
@@ -345,6 +346,7 @@ static std::string astc_key(Vk *v, const Img *im, uint32_t level, const LevelLay
 // Writes the levels whose transcode the GPU has finished into the cache (all of them with wait)
 void vk_img_astc_poll(Vk *v, int wait) {
     if (v->astc_writes.empty()) return;
+    WaitTiming timing("astc_cache_poll");
     uint64_t done = 0;
     vk_timeline_poll(v->dev, v->timeline, &done);
     size_t k = 0;
@@ -354,7 +356,7 @@ void vk_img_astc_poll(Vk *v, int wait) {
             v->astc_writes[k++] = w;
             continue;
         }
-        const bool ready = w.fence <= done || vk_wait(v, w.fence) == VK_SUCCESS;
+        const bool ready = w.fence <= done || vk_wait(v, w.fence, "astc_cache_read", done) == VK_SUCCESS;
         if (ready && !vk_submit_part_failed(v, w.fence, w.seq)) {
             std::string tmp = w.path + ".tmp";
             if (FILE *f = fopen(tmp.c_str(), "wb")) {
@@ -604,7 +606,7 @@ int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, 
                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &a);
     if (!b) b = vk_buffer(v, need, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &a);
     if (!b) return 0;
-    vk_wait_all(v);
+    vk_wait_all(v, "image_readback");
     VkCommandPool pool;
     VkCommandBuffer cb = vk_once_begin(v, &pool);
     vk_barrier_all(cb);
@@ -645,6 +647,7 @@ void vk_img_write_back_hint(Vk *v, const CgImage &img) {
 // Before a batch is submitted: where a stale image (one this batch or an earlier one drew, not copied back yet) lies.
 // The next map is built aside and stored a word at a time, so a reader never sees a word cleared that stays set.
 void vk_img_write_back_mark(Vk *v) {
+    WaitTiming timing("image_writeback_marks");
     memset(v->wb_next, 0, sizeof v->wb_next);
     int any = 0;
     for (auto &kv : v->imgs) {
@@ -693,7 +696,7 @@ void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size) {
         if (im->wb_fence > fence) fence = im->wb_fence;
     }
     if (todo.empty()) return;
-    vk_wait(v, fence);   // the newest batch that drew one of them
+    vk_wait(v, fence, "image_writeback");   // the newest batch that drew one of them
     std::vector<uint8_t> tmp;
     for (Img *im : todo) {
         FormatInfo f = format_info(im->d.format);
@@ -776,7 +779,7 @@ static void ds_copy(Vk *v, Img *im, uint32_t levels, VkBuffer b, int to_image) {
 static int is_dummy_img(const Vk *v, const Img *im);
 
 uint64_t vk_img_gpu_images(Vk *v, CgCoreImageFn fn, void *u, uint64_t *skipped) {
-    vk_wait_all(v);
+    vk_wait_all(v, "image_snapshot");
     std::vector<Img *> list;
     for (auto &kv : v->imgs)
         if (kv.second->gpu_written && !is_dummy_img(v, kv.second)) list.push_back(kv.second);
@@ -841,7 +844,7 @@ int vk_img_restore(Vk *v, const CgImage *d, uint32_t levels, const uint8_t *texe
                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &a);
     if (!b) return 0;
     memcpy(a.map, texels, n);
-    vk_wait_all(v);
+    vk_wait_all(v, "image_restore");
     if (im->aspects != VK_IMAGE_ASPECT_COLOR_BIT) {
         ds_copy(v, im, levels, b, 1);
         vkDestroyBuffer(v->dev, b, nullptr);
@@ -967,7 +970,7 @@ uint64_t vk_img_evict(Vk *v, uint64_t target_bytes, int aggressive) {
         cands.push_back(im);
     }
     if (cands.empty()) return 0;
-    vk_wait_all(v);   // (the parts in flight of the batch being recorded too)
+    vk_wait_all(v, "image_eviction");   // (the parts in flight of the batch being recorded too)
     std::sort(cands.begin(), cands.end(), [](const Img *a, const Img *b) { return a->last_frame < b->last_frame; });
     uint64_t freed = 0, count = 0;
     for (Img *im : cands) {

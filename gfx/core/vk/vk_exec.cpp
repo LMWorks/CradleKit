@@ -3028,7 +3028,7 @@ bool vk_execute(Vk *v, Batch &b) {
     Frame &f = v->frames[fi];
     v->cur = (v->cur + 1) % Vk::NBATCH;
     v->wait_why = Vk::WAIT_RING;
-    const VkResult frame_ready = vk_wait(v, f.fence);   // the frame's descriptors and retired buffers are free
+    const VkResult frame_ready = vk_wait(v, f.fence, "batch_ring");   // the frame's descriptors and retired buffers are free
     v->wait_why = Vk::WAIT_OTHER;
     if (frame_ready != VK_SUCCESS && vk_submit_terminal(v)) return false;
     if (v->shader_access_address && frame_ready == VK_SUCCESS) {
@@ -3049,10 +3049,13 @@ bool vk_execute(Vk *v, Batch &b) {
         }
         memset(records, 0, CG_SHADER_ACCESS_KINDS * sizeof *records);
     }
-    for (auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vk_free(v, &rb.a);
-    f.retired.clear();
-    for (auto &ib : f.indirect) ib.used = 0;
-    for (VkDescriptorPool dp : f.desc_pools) vkResetDescriptorPool(v->dev, dp, 0);
+    {
+        WaitTiming timing("batch_ring_reset");
+        for (auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vk_free(v, &rb.a);
+        f.retired.clear();
+        for (auto &ib : f.indirect) ib.used = 0;
+        for (VkDescriptorPool dp : f.desc_pools) vkResetDescriptorPool(v->dev, dp, 0);
+    }
     f.desc_pool_cur = 0;
     v->frame_seq++;
     vk_img_astc_poll(v, 0);
@@ -3315,7 +3318,7 @@ static void encode_batch(Enc &e) {
     // split into parts sent its earlier parts already; this holds back its last one.)
     if (v->submitted && ((v->heavy_passes && b.s->passes.size() >= 68) || v->last_batch_ns >= 80000000ull)) {
         v->wait_why = Vk::WAIT_THROTTLE;
-        vk_wait(v, v->submitted);
+        vk_wait(v, v->submitted, "heavy_batch_throttle");
         v->wait_why = Vk::WAIT_OTHER;
     }
 #endif
@@ -3326,7 +3329,7 @@ static void encode_batch(Enc &e) {
     if (v->submit_trace) v->submit_trace->recorded(b.fence, plat_now_ns());
     vk_cmd_submit(v, b.fence);
     if (b.trace) {   // diagnosis: what the GPU's copies of the last draw's uniform block and vertices hold now
-        vk_wait(v, b.fence);
+        vk_wait(v, b.fence, "debug_snapshot");
         const char *dir = getenv("CG_VK_SNAP_DIR");
         for (Snap &sn : snaps) {
             char path[512];

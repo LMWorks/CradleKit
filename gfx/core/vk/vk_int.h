@@ -328,6 +328,7 @@ struct Vk {
     // CG_VK_WAIT_STATS=1: time in vk_wait / vk_wait_seq's Vulkan calls, by the caller's wait_why, every 60 presents.
     enum { WAIT_OTHER, WAIT_POOL, WAIT_RING, WAIT_THROTTLE, WAIT_CMD, WAIT_STAGING, WAIT_READBACK, WAIT_KINDS };
     int wait_stats = 0, wait_why = WAIT_OTHER;
+    uint64_t prof_present_batch = 0;
     int heavy_passes = 0;   // the throttle holds back a batch of many passes too (Metal-backed drivers), not only a long one
     uint64_t wait_n[WAIT_KINDS] = {}, wait_ns[WAIT_KINDS] = {}, wait_presents = 0;
     // The parts (Cmd): seq_tl counts their submits (seq_submitted the last), cmds the command buffers (at most CMD_MAX,
@@ -636,10 +637,10 @@ inline void vk_checkpoint(Vk *v, Checkpoint kind, uint32_t detail = 0) {
 }
 void vk_device_lost(Vk *v, VkResult result);
 void vk_log_shader_program(Vk *v, const Program *p);
-VkResult vk_wait(Vk *v, uint64_t value, bool retired_mapping = false);   // true: the upload's poll found it pending
-VkResult vk_wait_seq(Vk *v, uint64_t seq);   // the parts up to seq (seq_tl) done, then their readbacks land
-void vk_wait_all(Vk *v);                 // every batch and part submitted done
-void vk_idle(Vk *v);   // vkDeviceWaitIdle under qlock (external sync of every queue), then the readbacks land
+VkResult vk_wait(Vk *v, uint64_t value, const char *site, uint64_t observed = 0, bool retired_mapping = false);   // true: the upload's poll found it pending
+VkResult vk_wait_seq(Vk *v, uint64_t seq, const char *site, uint64_t batch = 0, uint64_t observed = 0);   // the parts up to seq (seq_tl) done, then their readbacks land
+void vk_wait_all(Vk *v, const char *site);                 // every batch and part submitted done
+void vk_idle(Vk *v, const char *site);   // vkDeviceWaitIdle under qlock (external sync of every queue), then the readbacks land
 void vk_barrier_all(VkCommandBuffer cb);   // every earlier command before every later one, memory included
 void vk_present_acquire(Vk *v);   // the present's waits (fence, swapchain image), outside the submit lock
 void vk_present(Vk *v, Img *src, const int crop[4]);

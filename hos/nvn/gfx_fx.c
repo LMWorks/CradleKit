@@ -84,9 +84,12 @@ static void apply(const uint8_t *p, size_t bytes, const Done *later, uint64_t fe
         const FxHdr *h = (const FxHdr *)p;
         const void *a = h + 1;
         switch (h->op) {
-        case OP_FENCE_SYNC:
-            __atomic_store_n(&((const p_fence_sync *)a)->sync->fenced, SYNC_SIGNALED, __ATOMIC_RELEASE);
+        case OP_FENCE_SYNC: {
+            sync_t *s = ((const p_fence_sync *)a)->sync;
+            if (host.sync_signaled) host.sync_signaled(s, fence);
+            __atomic_store_n(&s->fenced, SYNC_SIGNALED, __ATOMIC_RELEASE);
             break;
+        }
         case OP_SIGNAL_EVENT: {
             const p_signal_event *e = a;
             if (e->mode == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_fetch_add(e->val, e->value, __ATOMIC_RELEASE);

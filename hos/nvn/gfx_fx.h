@@ -11,6 +11,7 @@ typedef struct FxHost {
     // a counter report's write (NVNcounterType) of the batch of fence (0: at submit, not done), nth: the uint32_t
     // recorded after its payload (UINT32_MAX: none)
     void (*report)(uint64_t type, uint64_t addr, uint64_t fence, uint32_t nth);
+    void (*sync_signaled)(const void *sync, uint64_t fence);   // optional completion observer
 } FxHost;
 
 typedef struct FxStats {

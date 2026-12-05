@@ -853,6 +853,7 @@ NVN_API(nvnWindowAcquireTexture) {
     // already satisfied: fenced = 3 with fence 0.
     if (s) {
         __atomic_store_n(&s->fence, 0, __ATOMIC_RELAXED);
+        if (nvn_sync_profile_enabled()) nvn_sync_profile_signal(s, 0, 1);
         __atomic_store_n(&s->fenced, SYNC_SIGNALED, __ATOMIC_RELEASE);
     }
     ret_x(c, NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS);

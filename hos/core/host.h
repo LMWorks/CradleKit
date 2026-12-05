@@ -245,6 +245,7 @@ extern const char rt_port_version[];                       // the port's version
 
 // ---- kernel (kernel.c)
 typedef struct RtThread RtThread;
+uint32_t kern_thread_identity(uint64_t *entry);             // current guest thread's handle and entry
 Cpu *kern_cpu(void);                                       // current guest thread's Cpu, NULL on host threads
 void kern_cores_report(const char *tag);                    // logs each virtual core's owner and where its host
                                                            // thread runs (one sample); from a guest thread, rare

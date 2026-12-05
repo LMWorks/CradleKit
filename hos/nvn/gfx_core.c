@@ -1027,12 +1027,13 @@ static void done_main(void *arg) {
 }
 
 static void *fx_cpu_addr(uint64_t addr, uint64_t size) { return cpu_addr(addr, size); }
+static void fx_sync_signaled(const void *sync, uint64_t fence) { nvn_sync_profile_signal(sync, fence, 0); }
 
 // After the submit of fence f: the batch's effects when the GPU is done with it
 static void fx_submitted_core(CgCore *c, uint64_t f) {
     if (gpu_order < 0) {
         gpu_order = !setting_off("CORE_GPU_ORDER");
-        FxHost h = {fx_cpu_addr, report};
+        FxHost h = {fx_cpu_addr, report, nvn_sync_profile_enabled() ? fx_sync_signaled : NULL};
         fx_setup(&h, gpu_order, !setting_off("CORE_FX_SUPERSEDE"));
     }
     plat_mutex_lock(&done_lock);
@@ -1543,7 +1544,10 @@ static int core_wait_ticket(CgCore *c, uint64_t value, uint64_t timeout_ns) {
 static int core_fence_wait(uint64_t value, uint64_t timeout_ns) {
     CORE_REF(c, 1);
     if (!c) return 0;
-    if (!core_wait_ticket(c, value, timeout_ns))
+    const uint64_t start = nvn_sync_gpu_begin();
+    const int ready = core_wait_ticket(c, value, timeout_ns);
+    nvn_sync_gpu_end(start);
+    if (!ready)
         return fx_catch_up(c) >= value && !cg_core_fence_failed(c, value);
     plat_mutex_lock(&done_lock);
     const uint64_t done = publish_effects(c, value);
@@ -1584,8 +1588,9 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     __atomic_store_n(&gfx_counters.draws_skipped, total.draws_skipped, __ATOMIC_RELAXED);
     mem_watch_present();
     plat_mutex_unlock(&submit_mu);
-    plat_mutex_unlock(&present_mu);
     uint64_t frame = __atomic_add_fetch(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
+    if (nvn_sync_profile_enabled()) nvn_sync_profile_frame(frame);
+    plat_mutex_unlock(&present_mu);
     if (!(frame % 120)) {
         static int profile = -1;
         if (profile < 0) {

@@ -316,9 +316,26 @@ enum SubmitMetric {
     SM_QUEUE_NS, SM_FIRST_QUEUE_NS, SM_FIRST_QUEUE_COUNT, SM_GPU_GAP_NS, SM_GPU_GAPS,
     SM_COUNT
 };
+struct WaitEvent {
+    const char *site;
+    uint64_t ns, target, newest, observed, part;
+    SubmitMetric phase;
+};
+enum UploadDetail { UD_MERGE, UD_RECLAIM, UD_SPARES, UD_OVERLAP, UD_STAGE, UD_COPY, UD_MARK, UD_RECORD, UD_COUNT };
+struct UploadCost { uint64_t count = 0, ns = 0; };
 struct SubmitSample {
     uint64_t value[SM_COUNT] = {};
     uint64_t since = 0;
+    std::vector<WaitEvent> waits;
+    uint64_t dropped_waits = 0;
+    UploadCost upload[UD_COUNT] = {};
+    uint64_t upload_total(uint64_t now) const {
+        return value[SM_UPLOAD] + (phase == SM_UPLOAD ? now - since : 0);
+    }
+    void wait(const WaitEvent &event) {
+        if (waits.size() < 512) waits.push_back(event);
+        else dropped_waits++;
+    }
     // Profile-only state for the sequence of work within a submitted batch.
     uint64_t previous_handle_pool = UINT64_MAX;
     bool handle_search = false;
@@ -351,6 +368,45 @@ struct SubmitPhase {
         }
     }
     ~SubmitPhase() { if (sample) sample->enter(previous); }
+};
+
+extern const bool wait_profile_enabled;
+extern thread_local SubmitSample *present_wait_sample;
+
+// Times an existing call. Ticket and part distances use values already available to the caller.
+struct WaitTiming {
+    SubmitSample *sample;
+    WaitEvent event;
+    uint64_t start;
+    WaitTiming(const char *site, uint64_t target = 0, uint64_t newest = 0,
+               uint64_t observed = 0, uint64_t part = 0)
+        : sample(wait_profile_enabled ? (submit_sample ? submit_sample : present_wait_sample) : nullptr),
+          event{site, 0, target, newest, observed, part, sample && submit_sample ? sample->phase : SM_COUNT},
+          start(sample ? plat_now_ns() : 0) {}
+    void stop() {
+        if (!sample) return;
+        event.ns = plat_now_ns() - start;
+        sample->wait(event);
+        sample = nullptr;
+    }
+    ~WaitTiming() { stop(); }
+};
+
+// Charge only the portion spent in SM_UPLOAD, excluding nested waits and write watch.
+struct UploadTiming {
+    SubmitSample *sample;
+    UploadDetail site;
+    uint64_t start;
+    explicit UploadTiming(UploadDetail site)
+        : sample(wait_profile_enabled && submit_sample && submit_sample->phase == SM_UPLOAD ? submit_sample : nullptr),
+          site(site), start(sample ? sample->upload_total(plat_now_ns()) : 0) {}
+    ~UploadTiming() {
+        if (sample) {
+            auto &cost = sample->upload[site];
+            cost.count++;
+            cost.ns += sample->upload_total(plat_now_ns()) - start;
+        }
+    }
 };
 
 struct SubmitTrace;

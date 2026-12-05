@@ -4474,9 +4474,9 @@ void wait_stats_test() {
     for (int enabled : {0, 1}) {
         v->wait_stats = enabled;
         v->wait_why = cg::Vk::WAIT_RING;
-        T_EQ_U64(cg::vk_wait(v, 1, enabled != 0), VK_SUCCESS);
+        T_EQ_U64(cg::vk_wait(v, 1, "test_retirement", 0, enabled != 0), VK_SUCCESS);
         v->wait_why = cg::Vk::WAIT_CMD;
-        T_EQ_U64(cg::vk_wait_seq(v, v->seq_submitted), VK_SUCCESS);
+        T_EQ_U64(cg::vk_wait_seq(v, v->seq_submitted, "test_retirement_part"), VK_SUCCESS);
     }
     cg::vkGetSemaphoreCounterValue = saved_poll;
     T_EQ_U64(staging_polls, 0);

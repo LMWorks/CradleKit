@@ -1082,6 +1082,7 @@ VkResult vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb) {
         plat_mutex_unlock(&v->qlock);
         if (r == VK_SUCCESS) {
             operation = "vkWaitForFences";
+            WaitTiming timing("standalone_fence");
             r = vkWaitForFences(v->dev, 1, &f, VK_TRUE, UINT64_MAX);
         }
     }
@@ -1097,11 +1098,14 @@ VkResult vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb) {
 
 // vkDeviceWaitIdle is a wait on every queue: Vulkan wants each externally synchronized, and the pipeline build thread
 // (its c1 uploads) and io/media (cg_core_queue_lock) submit to ours from other threads
-void vk_idle(Vk *v) {
+void vk_idle(Vk *v, const char *site) {
     SubmitPhase phase(SM_SUBMIT);
     vk_submit_drain(v);
     plat_mutex_lock(&v->qlock);
-    vkDeviceWaitIdle(v->dev);
+    {
+        WaitTiming timing(site);
+        vkDeviceWaitIdle(v->dev);
+    }
     plat_mutex_unlock(&v->qlock);
 }
 
@@ -1203,19 +1207,23 @@ static VkResult wait_retirement(Vk *v, const VkSemaphoreWaitInfo &wi) {
         if (r != VK_TIMEOUT) return r;
     }
     if (v->device_lost.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
-    vk_idle(v);
+    vk_idle(v, "terminal_idle");
     return v->submit_error.load(std::memory_order_acquire);
 }
 
-VkResult vk_wait(Vk *v, uint64_t value, bool retired_mapping) {
+VkResult vk_wait(Vk *v, uint64_t value, const char *site, uint64_t observed, bool retired_mapping) {
     SubmitPhase phase(SM_SUBMIT);
     if (!value) return VK_SUCCESS;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->timeline, &value};
     const bool profile = retired_mapping && submit_profile_enabled;
     const bool timed = v->wait_stats || profile;
     const uint64_t t0 = timed ? plat_now_ns() : 0;
+    WaitTiming timing(site, value, wait_profile_enabled && submit_sample ? v->submitted : 0,
+                      observed ? observed : wait_profile_enabled && submit_sample
+                          ? v->completed.load(std::memory_order_relaxed) : 0);
     VkResult r = wait_retirement(v, wi);
     const uint64_t elapsed = timed ? plat_now_ns() - t0 : 0;
+    timing.stop();
     if (profile) {
         v->pool_retire_stats.upload_waits++;
         v->pool_retire_stats.upload_wait_ns += elapsed;
@@ -1230,13 +1238,15 @@ VkResult vk_wait(Vk *v, uint64_t value, bool retired_mapping) {
     return r;
 }
 
-VkResult vk_wait_seq(Vk *v, uint64_t seq) {
+VkResult vk_wait_seq(Vk *v, uint64_t seq, const char *site, uint64_t batch, uint64_t observed) {
     SubmitPhase phase(SM_SUBMIT);
     if (!seq || !v->seq_tl) return VK_SUCCESS;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->seq_tl, &seq};
     const uint64_t t0 = v->wait_stats ? plat_now_ns() : 0;
+    WaitTiming timing(site, batch, wait_profile_enabled && submit_sample ? v->submitted : 0, observed, seq);
     VkResult r = wait_retirement(v, wi);
     if (v->wait_stats) record_wait(v, plat_now_ns() - t0);
+    timing.stop();
     vk_device_lost(v, r);
     if (r == VK_SUCCESS) vk_mem_readback_drain(v, 0);   // (the readbacks of the parts done)
     else {
@@ -1246,9 +1256,9 @@ VkResult vk_wait_seq(Vk *v, uint64_t seq) {
     return r;
 }
 
-void vk_wait_all(Vk *v) {
-    vk_wait(v, v->submitted);
-    vk_wait_seq(v, v->seq_submitted);
+void vk_wait_all(Vk *v, const char *site) {
+    vk_wait(v, v->submitted, site);
+    vk_wait_seq(v, v->seq_submitted, site);
 }
 
 void vk_barrier_all(VkCommandBuffer cb) {
@@ -1276,11 +1286,13 @@ static void image_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, V
 void vk_present_acquire(Vk *v) {
     if (!v->window || v->sc_acquired || vk_submit_terminal(v)) return;
     if (cio_window_take_dirty() || !v->swapchain) {
-        vk_idle(v);
+        vk_idle(v, "swapchain_recreate");
         if (!create_swapchain(v)) return;
     }
     if (v->present_pending) {
+        WaitTiming timing("present_fence", v->prof_present_batch);
         VkResult r = vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, UINT64_MAX);
+        timing.stop();
         if (r != VK_SUCCESS) {
             vk_device_lost(v, r);
             return;
@@ -1289,7 +1301,9 @@ void vk_present_acquire(Vk *v) {
     }
     int slot = (v->present_slot + 1) % Vk::NFRAMES;
     uint32_t idx;
+    WaitTiming timing("acquire_image");
     VkResult r = vkAcquireNextImageKHR(v->dev, v->swapchain, UINT64_MAX, v->sc_acquire[slot], VK_NULL_HANDLE, &idx);
+    timing.stop();
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         cio_window_mark_dirty();
         return;
@@ -1359,7 +1373,10 @@ void vk_present(Vk *v, Img *src, const int crop[4]) {
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 1, &wait, 1, &cbi, 1, &sig};
     plat_mutex_lock(&v->qlock);
     VkResult r = vkResetFences(v->dev, 1, &v->present_fence);
-    if (r == VK_SUCCESS) r = vkQueueSubmit2(v->q, 1, &si, v->present_fence);
+    if (r == VK_SUCCESS) {
+        WaitTiming timing("present_queue_submit", v->submitted);
+        r = vkQueueSubmit2(v->q, 1, &si, v->present_fence);
+    }
     if (r != VK_SUCCESS) {
         plat_mutex_unlock(&v->qlock);
         vk_device_lost(v, r);
@@ -1368,9 +1385,13 @@ void vk_present(Vk *v, Img *src, const int crop[4]) {
     }
     v->present_src = src->img;
     v->present_pending = 1;
+    if (wait_profile_enabled) v->prof_present_batch = v->submitted;
     v->sc_acquired = 0;
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &v->sc_release[idx % 8], 1, &v->swapchain, &idx, nullptr};
-    r = vkQueuePresentKHR(v->q, &pi);
+    {
+        WaitTiming timing("queue_present", v->submitted);
+        r = vkQueuePresentKHR(v->q, &pi);
+    }
     __atomic_add_fetch(&v->prof_presents, 1, __ATOMIC_RELAXED);
     plat_mutex_unlock(&v->qlock);
     vk_device_lost(v, r);

@@ -28,6 +28,11 @@ const bool cg::submit_profile_enabled = [] {
     return s && !strcmp(s, "1");
 }();
 thread_local SubmitSample *cg::submit_sample = nullptr;
+const bool cg::wait_profile_enabled = [] {
+    const char *s = getenv("CG_WAIT_PROFILE");
+    return s && !strcmp(s, "1");
+}();
+thread_local SubmitSample *cg::present_wait_sample = nullptr;
 struct SubmitWindow {
     static constexpr int N = 120;
     SubmitSample frames[N];
@@ -36,6 +41,7 @@ struct SubmitWindow {
 
 struct CgCore {
     std::unique_ptr<SubmitWindow> submit_window;
+    SubmitSample present_waits;
     std::unique_ptr<SubmitTrace> ticket_trace;
     CgCoreConfig cfg;
     CgCoreHost host;
@@ -681,6 +687,7 @@ uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *
     const void *const *recs = recs_in;
     const size_t *bytes = bytes_in;
     if (!c->virt.pools.empty()) {   // the addresses in virtual pools resolved (copies of the recordings that have any)
+        WaitTiming timing("virtual_resolve");
         c->virt_recs.assign(recs_in, recs_in + n), c->virt_bytes.assign(bytes_in, bytes_in + n);
         plat_mutex_lock_shared(&c->virt.lock);
         virt_resolve_recs(c->virt, c->virt_recs.data(), c->virt_bytes.data(), n, &c->virt_bufs, &c->virt_st);
@@ -688,12 +695,18 @@ uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *
         recs = c->virt_recs.data(), bytes = c->virt_bytes.data();
         virt_note(c);
     }
-    programs_summaries(c->progs, c->batch_programs);
+    {
+        WaitTiming timing("program_summaries");
+        programs_summaries(c->progs, c->batch_programs);
+    }
     BuildEnv env = {&c->bt, c->batch_programs.data(), c->batch_programs.size(), c->cfg.no_target_merge, c->cfg.no_hoist, c->cfg.no_clear_load,
                     c->cfg.no_version, 0, 0, c->be ? cpu_bytes : nullptr, c->be, c->cfg.no_clear_fold, c->cfg.no_handles, submit_profiler()};
     int slot = c->scratch_slot;
     if (c->scratch) {   // this batch's scratch window, once the batch that had it last is done
-        if (c->scratch_fence[slot]) c->be->fence_wait(c->be->self, c->scratch_fence[slot], UINT64_MAX);
+        if (c->scratch_fence[slot]) {
+            WaitTiming timing("scratch_slot", c->scratch_fence[slot], v - 1, 0, slot);
+            c->be->fence_wait(c->be->self, c->scratch_fence[slot], UINT64_MAX);
+        }
         env.scratch_lo = SCRATCH_BASE + (uint64_t)slot * SCRATCH_SLOT_BYTES;
         env.scratch_hi = env.scratch_lo + SCRATCH_SLOT_BYTES;
     } else if (!c->be && !c->cfg.no_version) {   // no device: the schedule is still formed with versions
@@ -780,8 +793,45 @@ static void add_stats(CgCoreFrameStats *t, const CgCoreFrameStats &f) {
     for (size_t i = 0; i < sizeof f / 8; i++) a[i] += b[i];
 }
 
+static void wait_events(CgCore *c, SubmitSample &sample) {
+    const auto frame = (unsigned long long)(c->total.frames + 1);
+    char line[896];
+    for (size_t i = 0; i < sample.waits.size();) {
+        int used = 0;
+        for (unsigned n = 0; i < sample.waits.size() && n < 6; ++n, ++i) {
+            const auto &e = sample.waits[i];
+            used += snprintf(line + used, sizeof line - used, " %s,%u,%llu,%llu,%llu,%llu,%llu",
+                             e.site, (unsigned)e.phase, (unsigned long long)e.ns, (unsigned long long)e.target,
+                             (unsigned long long)e.newest, (unsigned long long)e.observed, (unsigned long long)e.part);
+        }
+        core_log(c, "core: wait events frame %llu:%s", frame, line);
+    }
+    if (sample.dropped_waits)
+        core_log(c, "core: wait events frame %llu dropped %llu", frame, (unsigned long long)sample.dropped_waits);
+    sample.waits.clear();
+    sample.dropped_waits = 0;
+}
+
 static void submit_profile_frame(CgCore *c) {
     SubmitWindow &w = *c->submit_window;
+    if (wait_profile_enabled) {
+        SubmitSample &f = w.frames[w.count];
+        wait_events(c, f);
+        static const char *const sites[UD_COUNT] = {
+            "readback_merge", "pool_reclaim", "spares", "overlap_scan", "staging", "memcpy", "image_marks", "copy_record"
+        };
+        char line[512];
+        int used = 0;
+        for (unsigned i = 0; i < UD_COUNT; ++i)
+            used += snprintf(line + used, sizeof line - used, " %s,%llu,%llu", sites[i],
+                             (unsigned long long)f.upload[i].count, (unsigned long long)f.upload[i].ns);
+        core_log(c, "core: upload detail frame %llu: phases %llu,%llu,%llu,%llu,%llu,%llu bytes %llu runs %llu%s",
+                 (unsigned long long)(c->total.frames + 1), (unsigned long long)f.value[SM_PASS],
+                 (unsigned long long)f.value[SM_WATCH], (unsigned long long)f.value[SM_UPLOAD],
+                 (unsigned long long)f.value[SM_PREPARE], (unsigned long long)f.value[SM_ENCODE],
+                 (unsigned long long)f.value[SM_SUBMIT], (unsigned long long)f.value[SM_COPY_BYTES],
+                 (unsigned long long)f.value[SM_UPLOAD_RUNS], line);
+    }
     if (++w.count != SubmitWindow::N) return;
     static const char *const names[] = {
         "pass_ms", "write_watch_ms", "upload_ms", "prepare_ms", "encode_ms", "submit_wait_other_ms",
@@ -820,12 +870,20 @@ static void submit_profile_frame(CgCore *c) {
                  (unsigned long long)r.upload_waits, r.upload_wait_ns / 1e6,
                  (unsigned long long)r.mapping_waits, r.mapping_wait_ns / 1e6);
     }
-    for (auto &frame : w.frames) frame = {};
+    for (auto &frame : w.frames) {
+        auto waits = std::move(frame.waits);
+        frame = {};
+        frame.waits = std::move(waits);
+    }
     w.count = 0;
 }
 
 void cg_core_present_acquire(CgCore *c) {
-    if (c && c->be && c->be->present_acquire) c->be->present_acquire(c->be->self);
+    if (c && c->be && c->be->present_acquire) {
+        if (wait_profile_enabled) present_wait_sample = &c->present_waits;
+        c->be->present_acquire(c->be->self);
+        present_wait_sample = nullptr;
+    }
 }
 
 void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
@@ -838,7 +896,12 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
         plat_mutex_unlock_shared(&c->virt.lock);
         img = &vimg;
     }
-    if (c->be && img) c->be->present(c->be->self, img, crop);
+    if (c->be && img) {
+        if (wait_profile_enabled) present_wait_sample = &c->present_waits;
+        c->be->present(c->be->self, img, crop);
+        present_wait_sample = nullptr;
+    }
+    if (wait_profile_enabled) wait_events(c, c->present_waits);
     if (c->ticket_trace)
         c->ticket_trace->present(c->fence, [](void *p, const char *s) { core_log((CgCore *)p, "%s", s); }, c);
     CgCoreFrameStats &f = c->frame;

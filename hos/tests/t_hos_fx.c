@@ -30,7 +30,7 @@ static void update(uint64_t dst, uint8_t v) {   // a batch's uniform update: rec
 
 static void run(int sup) {
     memset(guest, 0, sizeof guest), memset(shadow, 0, sizeof shadow), memset(gpu, 0, sizeof gpu);
-    FxHost h = {addr_of, no_report};
+    FxHost h = {.cpu_addr = addr_of, .report = no_report};
     fx_setup(&h, 1, sup);
     fx_cpu_transfers(1);         // (no GPU: CORE_DEVICE=none, the transfers' guest writes are gfx_fx's)
     fx_reset();
@@ -68,7 +68,7 @@ static void run(int sup) {
 static void transfers(int cpu) {
     memset(guest, 0, sizeof guest);
     for (int i = 0; i < 8; i++) guest[200 + i] = (uint8_t)(0x10 + i);
-    FxHost h = {addr_of, no_report};
+    FxHost h = {.cpu_addr = addr_of, .report = no_report};
     fx_setup(&h, 1, 1);
     fx_cpu_transfers(cpu);
     fx_reset();
@@ -101,7 +101,7 @@ static uint32_t rep_nth;
 static int reps;
 static void take_report(uint64_t t, uint64_t a, uint64_t f, uint32_t nth) { rep_type = t, rep_addr = a, rep_fence = f, rep_nth = nth, reps++; }
 static void reports(void) {
-    FxHost h = {addr_of, take_report};
+    FxHost h = {.cpu_addr = addr_of, .report = take_report};
     p_report_counter r = {NVN_COUNTER_TYPE_SAMPLES_PASSED, 0x40};
     uint32_t nth = 3;
     fx_setup(&h, 1, 1);
@@ -125,7 +125,7 @@ static void reports(void) {
 }
 
 static void failed_effects(void) {
-    FxHost h = {addr_of, no_report};
+    FxHost h = {.cpu_addr = addr_of, .report = no_report};
     fx_setup(&h, 1, 0);
     volatile uint32_t event = 0;
     p_signal_event e = {&event, NVN_EVENT_SIGNAL_MODE_WRITE, 1};

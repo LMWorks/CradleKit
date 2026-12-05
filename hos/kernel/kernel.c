@@ -2662,6 +2662,11 @@ uint64_t kern_threads_created(void) {
     return n;
 }
 
+uint32_t kern_thread_identity(uint64_t *entry) {
+    *entry = tcur ? tcur->entry : 0;
+    return tcur ? tcur->handle : 0;
+}
+
 Cpu *kern_cpu(void) { return tcur ? tcur->cur : NULL; }
 
 uint32_t kern_main_thread(Cpu **cpu) {

@@ -37,8 +37,15 @@ python3 -m cradlelift fingerprint --exefs <x> --module main <off> ...  # engine-
 
 `gen` writes `layout.h`, `layout.json`, `patches.h` and per module `<mod>_NNNN.c`, `<mod>_table.c` and `manifest.json`
 (see `cradlelift/gen.py`). `--modules`, `--limit`, `--chunk-fns`, `--chunk-bytes`, `--big-fn` are the originals'
-switches; `--jobs` defaults to the CPU count capped by free memory (1.5 GiB a worker). Every generated file carries
-the profile's marker so a commit check can refuse it.
+switches. `--jobs` defaults to the CPU count capped by free memory (1.5 GiB a worker). Generated sources and manifests
+carry the profile's marker so a commit check can refuse them.
+
+A successful lift publishes `lift-stamp.json` with the SHA-256 of the lifter source and rules, the profile and its
+active patch and function lists, and the ExeFS modules and optional code mods. It records the effective layout and
+emission options, including module selection. Worker count and local paths do not affect the stamp. Game builders
+use `tools/cradle_build.py`'s `checked_lift` with the expected profile, ExeFS and any generation overrides before
+compiling. The check rejects a missing or mismatched stamp and holds the generated directory stable during the build.
+An interrupted lift leaves no valid stamp.
 
 ## Profiles and patch tables: the game's files, the lifter's formats
 

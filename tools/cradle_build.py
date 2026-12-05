@@ -8,8 +8,51 @@ import shlex
 import shutil
 import subprocess
 import sys
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+
+SCRIPT = Path(__file__).resolve()
+KIT_ROOT = SCRIPT.parent.parent
+
+
+@contextmanager
+def checked_lift(gen, profile, exefs, *, relift, generation=None, modules=None, mods_dir=None, image_path=None):
+    """Validate a completed lift and keep it stable during the build."""
+    # Use this kit's lifter without importing its NumPy-dependent generator.
+    sys.path.insert(0, str(KIT_ROOT / 'lift'))
+    try:
+        from cradlelift import stamp
+        from cradlelift.exefs import ExeFS
+        from cradlelift.profile import Profile, load
+    finally:
+        sys.path.pop(0)
+    gen = Path(gen)
+    path = gen / stamp.STAMP
+    if not gen.is_dir():
+        raise SystemExit(f'{path}: lift stamp missing. Relift with {relift}')
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(stamp.lock_output(gen))
+        except (ValueError, OSError) as error:
+            raise SystemExit(str(error)) from None
+        try:
+            actual = json.loads(path.read_text(encoding='utf-8'))
+            if not isinstance(actual, dict):
+                raise ValueError('expected a JSON object')
+        except (ValueError, OSError) as error:
+            raise SystemExit(f'{path}: lift stamp missing or unreadable ({error}). Relift with {relift}') from None
+        try:
+            expected = stamp.inputs(load(profile) if profile is not None else Profile(), ExeFS(exefs),
+                                    stamp.Generation(**(generation or {})), modules=modules,
+                                    mods_dir=mods_dir, image_path=image_path)
+        except (ValueError, OSError) as error:
+            raise SystemExit(f'{path}: cannot check lift inputs ({error}). Relift with {relift}') from None
+        changed = [name for name in expected if name not in actual or expected[name] != actual[name]]
+        changed += sorted(actual.keys() - expected.keys())
+        if changed:
+            raise SystemExit(f'{path}: stale lift ({", ".join(changed)} changed). Relift with {relift}')
+        yield expected
 
 
 def physical_memory():
@@ -88,8 +131,6 @@ def hot_chunks(gen, modules):
     return result
 
 
-SCRIPT = Path(__file__).resolve()
-KIT_ROOT = SCRIPT.parent.parent
 HOSTMARK_SOURCE = SCRIPT.parent / 'softwatch' / 'hostmark.c'
 HOSTMARK_LIFT_FLAGS = ('-DRT_GPU_MARK_BITMAP', '-DPLAT_WIN_SPAN_CONST=PLAT_WIN_DEFAULT_SPAN')
 # Other kit writers may mark explicitly at the point of the write.

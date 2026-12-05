@@ -23,6 +23,7 @@ from . import gen
 from .layout import layout
 from .options import Options
 from .profile import Profile, load
+from .stamp import Generation
 
 
 def main(argv=None):
@@ -34,10 +35,10 @@ def main(argv=None):
     g.add_argument('--profile', type=Path, help='the game\'s profile (TOML; cradlelift/profile.py)')
     g.add_argument('--modules', default='', help='comma-separated; default: the profile\'s, else every module')
     g.add_argument('--jobs', type=int, default=0, help='emit workers (default: by free memory and CPU count)')
-    g.add_argument('--limit', type=int, default=0, help='emit only the first N functions of each module')
-    g.add_argument('--chunk-fns', type=int, default=3000, help='functions per chunk at most')
-    g.add_argument('--chunk-bytes', type=int, default=3000000, help='estimated bytes of C per chunk')
-    g.add_argument('--big-fn', type=int, default=300000,
+    g.add_argument('--limit', type=int, default=Generation.limit, help='emit only the first N functions of each module')
+    g.add_argument('--chunk-fns', type=int, default=Generation.chunk_fns, help='functions per chunk at most')
+    g.add_argument('--chunk-bytes', type=int, default=Generation.chunk_bytes, help='estimated bytes of C per chunk')
+    g.add_argument('--big-fn', type=int, default=Generation.big_fn,
                    help='estimated bytes of C from which a function gets its own chunk')
     g.add_argument('--mods', type=Path, help='code mods folder (options.code_mods; default: mods/ beside --exefs)')
     g.add_argument('--image', type=Path, help='the enabled code mods\' bytes, JSON (options.code_mods)')
@@ -78,14 +79,14 @@ def main(argv=None):
         for n, b, s in layout(a.exefs, prof.window):
             print(f'{n:8} {b:#x} {s:#x}')
         return 0
-    if a.no_hot_list:
-        prof.hot_functions = None
-    if a.no_played_list:
-        prof.played_functions = None
-    return gen.run(prof, a.exefs, a.out, jobs=a.jobs, limit=a.limit, chunk_fns=a.chunk_fns,
-                   chunk_bytes=a.chunk_bytes, big_fn=a.big_fn,
-                   modules=a.modules.split(',') if a.modules else None, mods_dir=a.mods, image_path=a.image,
-                   manifest_options=not a.no_manifest_options)
+    try:
+        return gen.run(prof, a.exefs, a.out, jobs=a.jobs, limit=a.limit, chunk_fns=a.chunk_fns,
+                       chunk_bytes=a.chunk_bytes, big_fn=a.big_fn,
+                       modules=a.modules.split(',') if a.modules else None, mods_dir=a.mods, image_path=a.image,
+                       manifest_options=not a.no_manifest_options,
+                       no_hot_list=a.no_hot_list, no_played_list=a.no_played_list)
+    except (ValueError, OSError) as error:
+        g.error(str(error))
 
 
 def check(prof, exefs):

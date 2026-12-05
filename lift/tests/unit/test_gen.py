@@ -8,12 +8,13 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import sample  # noqa: E402
-from cradlelift import gen, profile  # noqa: E402
+from cradlelift import gen, profile, stamp  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -125,6 +126,18 @@ class Gen(unittest.TestCase):
 
     def text(self, out):
         return ''.join(p.read_text() for p in sorted(out.glob('main/main_0*.c')))
+
+    def test_failed_regeneration_invalidates_stamp(self):
+        out = self.lift('stamp', '')
+        lift_profile = profile.load(sample.WORK / 'stamp.toml')
+        stamp_path = out / stamp.STAMP
+        data = json.loads(stamp_path.read_text(encoding='utf-8'))
+        self.assertEqual(data['files']['patches'], stamp.file_hash(self.table))
+        self.assertEqual(data['options']['reg_locals'], lift_profile.options.reg_locals)
+        with patch.object(gen, '_run', return_value=1):
+            self.assertEqual(gen.run(lift_profile, self.exefs, out, jobs=1), 1)
+        self.assertFalse(stamp_path.exists())
+        self.assertFalse((out / '.lift-lock').exists())
 
     def test_defaults(self):
         out = self.lift('defaults', '')

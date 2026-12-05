@@ -47,6 +47,7 @@ class Profile:
     options: Options = field(default_factory=Options)
     hot_functions: Path | None = None
     played_functions: Path | None = None
+    source: Path | None = None
 
     def check_build_ids(self, fs):
         """Stop when a module named in [build_ids] is missing from the ExeFS or is another build."""
@@ -97,7 +98,7 @@ def load(path):
         if not val:
             raise OptionError(f'{path}: marker {m}: no {sym} = "..." in {src}')
         opts['marker'] = val
-    p = Profile(name=d.get('name', path.stem),
+    p = Profile(name=d.get('name', path.stem), source=path,
                 patches=(path.parent / d['patches']) if d.get('patches') else None,
                 modules=list(d.get('modules', [])),
                 build_ids=dict(d.get('build_ids', {})),

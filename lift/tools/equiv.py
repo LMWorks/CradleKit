@@ -22,6 +22,7 @@ from pathlib import Path
 
 FN = re.compile(rb'(?:^|\n)(?:static )?void (f_[0-9a-f]+)\(Cpu \*c\) \{')
 VOLATILE = {'timings', 'seconds', 'chunks_written', 'stale_chunks_removed', 'profile', 'options'}
+LIFT_STAMP = Path('lift-stamp.json')
 
 
 def file_hash(p):
@@ -113,7 +114,7 @@ def compare(a, b, show):
     report = {'files': Counter(), 'differing_files': [], 'modules': {}}
     fa = {p.relative_to(a) for p in a.rglob('*') if p.is_file()}
     fb = {p.relative_to(b) for p in b.rglob('*') if p.is_file()}
-    for rel in sorted(fa | fb):
+    for rel in sorted((fa | fb) - {LIFT_STAMP}):
         if rel not in fa or rel not in fb:
             report['files']['only in ' + ('A' if rel in fa else 'B')] += 1
             report['differing_files'].append(str(rel))

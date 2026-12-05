@@ -38,7 +38,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import flags, function_list, hostmem, jumptables, nso, patches, regs, unreal
+from . import flags, function_list, hostmem, jumptables, nso, patches, regs, stamp, unreal
 from .exefs import ExeFS
 from .layout import layout, write as write_layout
 from .lifter import hx, mark_text
@@ -1428,21 +1428,36 @@ def pick_jobs(requested):
     return min(cpus, by_mem), f'{cpus} CPUs, {free / 2**30:.1f} GiB free memory allows {by_mem}'
 
 
-def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=3000000, big_fn=300000, modules=None,
-        mods_dir=None, image_path=None, manifest_options=True):
+def run(profile, exefs, out, jobs=0, limit=stamp.Generation.limit, chunk_fns=stamp.Generation.chunk_fns,
+        chunk_bytes=stamp.Generation.chunk_bytes, big_fn=stamp.Generation.big_fn, modules=None,
+        mods_dir=None, image_path=None, manifest_options=True, no_hot_list=False, no_played_list=False):
     """Lift the ExeFS exefs (a folder or a .nup) into out with the profile's options, layout and patch table.
     modules: names to emit (default: the profile's list, else every module of the ExeFS). Returns 0, or 1 when files
     could not be written."""
-    opt = profile.options
-    hot = function_list.load(profile.hot_functions) if profile.hot_functions is not None else {}
-    played = function_list.load(profile.played_functions) if profile.played_functions is not None else None
-    t0 = time.perf_counter()
-    exefs, out = Path(exefs), Path(out)
+    out = Path(out)
     fs = ExeFS(exefs)   # a folder or a .nup package, read in place
-    profile.check_build_ids(fs)
-    mods = layout(exefs, profile.window)
-    write_layout(mods, out, opt.tool_name, opt.mem_base)
+    settings = stamp.Generation(limit, chunk_fns, chunk_bytes, big_fn, manifest_options, no_hot_list, no_played_list)
     out.mkdir(parents=True, exist_ok=True)
+    with stamp.lock_output(out):
+        (out / stamp.STAMP).unlink(missing_ok=True)
+        sources = stamp.inputs(profile, fs, settings, modules=modules, mods_dir=mods_dir, image_path=image_path)
+        result = _run(profile, fs, out, jobs, settings, modules, mods_dir, image_path)
+        if result == 0:
+            if sources != stamp.inputs(profile, fs, settings, modules=modules, mods_dir=mods_dir, image_path=image_path):
+                raise SystemExit('lift inputs changed during generation; relift with stable inputs')
+            stamp.write(out, sources)
+        return result
+
+
+def _run(profile, fs, out, jobs, settings, modules, mods_dir, image_path):
+    opt = profile.options
+    hot = function_list.load(profile.hot_functions) if profile.hot_functions is not None and not settings.no_hot_list else {}
+    played = (function_list.load(profile.played_functions)
+              if profile.played_functions is not None and not settings.no_played_list else None)
+    t0 = time.perf_counter()
+    profile.check_build_ids(fs)
+    mods = layout(fs.src, profile.window)
+    write_layout(mods, out, opt.tool_name, opt.mem_base)
     write_if_changed(out / 'rt_abi.h', abi_header(opt))
     table = patches.load(profile.patches, mods) if profile.patches else patches.Table()
     bases = {n: b for n, b, _ in mods}
@@ -1458,7 +1473,7 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
     want = modules or profile.modules or [n for n, _, _ in mods if n != 'rtld']   # rtld: placed, not lifted (eden)
     unknown = set(want) - {n for n, _, _ in mods}
     if unknown:
-        raise SystemExit(f'not in {exefs}: {", ".join(sorted(unknown))}')
+        raise SystemExit(f'not in {fs}: {", ".join(sorted(unknown))}')
 
     paths, starts_abs, info, tasks = {}, {}, {}, []
     for name, base, _ in mods:
@@ -1478,9 +1493,9 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
             print(f'{name}: {line}', file=sys.stderr)
         est = estimate_sizes(mod, starts)
         abs_starts = mod.lo + starts * 4
-        n = len(starts) if not limit else min(limit, len(starts))
+        n = min(settings.limit, len(starts)) if settings.limit else len(starts)
         ends = np.append(abs_starts[1:], mod.hi)
-        chunks = partition(est[:n], chunk_fns, chunk_bytes, big_fn)
+        chunks = partition(est[:n], settings.chunk_fns, settings.chunk_bytes, settings.big_fn)
         moddir = out / name
         moddir.mkdir(parents=True, exist_ok=True)
         fns = list(zip(abs_starts[:n].tolist(), ends[:n].tolist()))
@@ -1492,7 +1507,7 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
             tasks.append((int(est[i0:i1].sum()), (name, number, str(moddir / f'{name}_{number:04d}.c'), cold)))
         hot_names = []
         hot_est = est[hot_indices]
-        for i0, i1 in partition(hot_est, chunk_fns, chunk_bytes, big_fn):
+        for i0, i1 in partition(hot_est, settings.chunk_fns, settings.chunk_bytes, settings.big_fn):
             number = len(chunks) + len(hot_names)
             filename = f'{name}_{number:04d}.c'
             hot_names.append(filename)
@@ -1619,7 +1634,7 @@ def run(profile, exefs, out, jobs=0, limit=0, chunk_fns=3000, chunk_bytes=300000
                                    if n is not None else None for spec, n in d['matched']}
         if d['engine']:   # engine facts (cradlelift/unreal.py): the file is among the chunks, so a build compiles it
             manifest['engine_facts'] = {n: f'{a:#x}' for n, a in d['engine']}
-        if manifest_options:
+        if settings.manifest_options:
             manifest['profile'] = profile.name
             manifest['options'] = opt.changed()
         write_if_changed(moddir / 'manifest.json', json.dumps(manifest, indent=1) + '\n')

@@ -544,8 +544,9 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
     f13.dynamicRendering = VK_TRUE, f13.synchronization2 = VK_TRUE, f13.maintenance4 = f13_have.maintenance4;
     f13.shaderDemoteToHelperInvocation = f13_have.shaderDemoteToHelperInvocation;
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
-    // The index count is also the draw predicate, so any uint32_t must be legal as the count-buffer word.
-    f12.drawIndirectCount = f12_have.drawIndirectCount && limits.maxDrawIndirectCount == UINT32_MAX;
+    f12.drawIndirectCount = v->has_draw_indirect_count = f12_have.drawIndirectCount;
+    // A single draw uses its index or vertex count as its predicate, which can be any uint32_t.
+    v->full_indirect_count = f12.drawIndirectCount && limits.maxDrawIndirectCount == UINT32_MAX;
     f12.timelineSemaphore = VK_TRUE, f12.uniformBufferStandardLayout = VK_TRUE, f12.shaderFloat16 = f12_have.shaderFloat16;
     f12.shaderInt8 = f12_have.shaderInt8, f12.scalarBlockLayout = f12_have.scalarBlockLayout;
     f12.storageBuffer8BitAccess = f12_have.storageBuffer8BitAccess;
@@ -576,6 +577,9 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
     // what the device has of the optional ones the translations may use
     VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
     f2.features.depthClamp = have.features.depthClamp, f2.features.samplerAnisotropy = have.features.samplerAnisotropy;
+    f2.features.multiDrawIndirect = have.features.multiDrawIndirect;
+    f2.features.drawIndirectFirstInstance = have.features.drawIndirectFirstInstance;
+    v->multi_draw_indirect = have.features.multiDrawIndirect;
     f2.features.shaderInt16 = have.features.shaderInt16, f2.features.shaderInt64 = have.features.shaderInt64;
     f2.features.shaderFloat64 = have.features.shaderFloat64, f2.features.fillModeNonSolid = have.features.fillModeNonSolid;
     f2.features.independentBlend = have.features.independentBlend, f2.features.dualSrcBlend = have.features.dualSrcBlend;
@@ -620,8 +624,10 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
 #define D(n) n = (PFN_##n)vkGetDeviceProcAddr(v->dev, #n);
     CG_VK_DEVICE(D)
 #undef D
-    if (f12.drawIndirectCount)
+    if (f12.drawIndirectCount) {
         v->draw_indexed_indirect_count = (PFN_vkCmdDrawIndexedIndirectCount)vkGetDeviceProcAddr(v->dev, "vkCmdDrawIndexedIndirectCount");
+        v->draw_indirect_count = (PFN_vkCmdDrawIndirectCount)vkGetDeviceProcAddr(v->dev, "vkCmdDrawIndirectCount");
+    }
     if (checkpoints) {
         v->checkpoint = (PFN_vkCmdSetCheckpointNV)vkGetDeviceProcAddr(v->dev, "vkCmdSetCheckpointNV");
         v->checkpoint_data = (PFN_vkGetQueueCheckpointDataNV)vkGetDeviceProcAddr(v->dev, "vkGetQueueCheckpointDataNV");
@@ -813,6 +819,7 @@ void vk_dev_destroy(Vk *v) {
         for (auto &c : v->present_cbs) c = VK_NULL_HANDLE;
         if (v->present_fence) vkDestroyFence(v->dev, v->present_fence, nullptr);
         for (Frame &f : v->frames) {
+            for (auto &ib : f.indirect) vkDestroyBuffer(v->dev, ib.buf, nullptr), vk_free(v, &ib.allocation);
             for (auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vk_free(v, &rb.a);
             f.retired.clear();
             for (VkDescriptorPool dp : f.desc_pools) vkDestroyDescriptorPool(v->dev, dp, nullptr);

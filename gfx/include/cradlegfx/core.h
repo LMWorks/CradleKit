@@ -120,6 +120,7 @@ typedef enum CgRecOp {
     CG_REC_DRAW_MESH,      // CgRecDrawMesh: NVN 2's DrawMeshTasks* (the task and mesh stages of the bound program)
     CG_REC_COUNTER,        // CgRecCounter: the samples-passed counter (cg_core_counter_results)
     CG_REC_UPSCALE,        // CgRecUpscale: NVN 2's DLSS evaluation (CgCoreConfig.upscaler)
+    CG_REC_DRAW_INDIRECT,  // CgRecDrawIndirect
     CG_REC_OP_COUNT
 } CgRecOp;
 
@@ -187,6 +188,14 @@ typedef struct CgRecPool { uint64_t addr; uint32_t count, pad_; } CgRecPool;   /
 typedef struct CgRecDraw { int32_t prim, first, count, base_instance, instances, pad_; } CgRecDraw;
 typedef struct CgRecDrawIdx { int32_t prim, index_type, count, base_vertex, base_instance, instances; uint64_t ibuf; } CgRecDrawIdx;
 typedef struct CgRecDrawIdxInd { int32_t prim, index_type; uint64_t ibuf, ind; } CgRecDrawIdxInd;
+// index_type -1 is non-indexed. A zero stride is tightly packed (16 or 20 bytes).
+// If count is nonzero, its GPU word limits the number of records to at most draws.
+typedef struct CgRecDrawIndirect {
+    int32_t prim, index_type;
+    uint32_t draws, stride;
+    uint64_t ibuf, ind, count;
+} CgRecDrawIndirect;
+#define CG_BARRIER_ORDER_INDIRECT_DATA 8u
 // ind != 0: indirect, its workgroup counts (12 bytes) at that address. ind_c0 (indirect only): the byte offset in the
 // compute stage's bank 0 given inline (CG_REC_CONST) where the GPU copies those counts before the work, as the NVN 2
 // driver writes them at c0 + 4 for the shader (0: none; the inline bytes there stay as given)

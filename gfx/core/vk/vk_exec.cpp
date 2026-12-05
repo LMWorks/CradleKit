@@ -110,9 +110,8 @@ struct Enc {
     VkSampler dummy_sampler = VK_NULL_HANDLE;
     uint64_t unsupported = 0;
     VkPipeline bound_pipe = VK_NULL_HANDLE;   // the pipeline path's
-    // The open pass's indirect mesh draws (CG_MESH_INDIRECT): their records as Vulkan's {x, y, z} in Vk::mesh_ring at
-    // the offset, written before the pass began (mesh_convert); UINT64_MAX: not converted (the draw is skipped)
-    std::vector<std::pair<const CgRecHdr *, uint64_t>> mesh_conv;
+    // GPU-normalized indirect records for the open pass, kept through any command-buffer cuts.
+    std::vector<std::pair<const CgRecHdr *, IndirectDraws>> indirect;
     const VkProg *bound_set = nullptr;        // shader objects: the stage set bound
     // the geometry emulation's buffers B0-B3 for the draw being made (in the staging ring), 0 size: none
     typedef StagingRange EmuBuf;
@@ -1193,6 +1192,10 @@ static void watch_draw(Enc &e, const CgRecHdr *h, const Program *p) {
         const auto &d = *(const CgRecDrawIdx *)(h + 1);
         w.args[0] = d.count, w.args[1] = d.instances, w.args[2] = d.base_vertex, w.args[3] = d.base_instance;
         w.args[4] = d.prim, w.args[5] = d.index_type, w.index = d.ibuf;
+    } else if (h->op == CG_REC_DRAW_INDIRECT) {
+        const auto &d = *(const CgRecDrawIndirect *)(h + 1);
+        w.args[0] = d.prim, w.args[1] = d.index_type, w.args[2] = d.draws, w.args[3] = d.stride;
+        w.address = d.ind, w.index = d.ibuf, w.count = d.count;
     } else {
         const auto &d = *(const CgRecDrawIdxInd *)(h + 1);
         w.args[0] = d.prim, w.args[1] = d.index_type, w.address = d.ind, w.index = d.ibuf;
@@ -1206,55 +1209,103 @@ static void query_draw(Enc &e, int end) {
     if (!e.no_query) vk_query_draw(e.v, e.cb, end);
 }
 
+static IndirectDraws prepared_indirect(const Enc &e, const CgRecHdr *h) {
+    for (const auto &d : e.indirect)
+        if (d.first == h) return d.second;
+    return {};
+}
+
+static bool single_indirect_count(Vk *v, bool indexed) {
+    return v->full_indirect_count && (indexed ? !!v->draw_indexed_indirect_count : !!v->draw_indirect_count);
+}
+
+static void issue_arrays_indirect(Enc &e, VkBuffer buf, VkDeviceSize off) {
+    constexpr uint32_t stride = sizeof(VkDrawIndirectCommand);
+    query_draw(e, 0);
+    if (single_indirect_count(e.v, false))
+        e.v->draw_indirect_count(e.cb, buf, off, buf, off, 1, stride);
+    else
+        vkCmdDrawIndirect(e.cb, buf, off, 1, stride);
+    query_draw(e, 1);
+}
+
 int issue(Enc &e, const CgRecHdr *h) {
     if (h->op == CG_REC_DRAW) {
-        const CgRecDraw *d = (const CgRecDraw *)(h + 1);
-        if (d->count <= 0 || d->instances <= 0) return 0;
+        const auto &d = *(const CgRecDraw *)(h + 1);
+        if (d.count <= 0 || d.instances <= 0) return 0;
         query_draw(e, 0);
-        vkCmdDraw(e.cb, (uint32_t)d->count, (uint32_t)d->instances, (uint32_t)d->first, (uint32_t)d->base_instance);
+        vkCmdDraw(e.cb, (uint32_t)d.count, (uint32_t)d.instances, (uint32_t)d.first, (uint32_t)d.base_instance);
         query_draw(e, 1);
         return 1;
     }
-    int itype = h->op == CG_REC_DRAW_IDX ? ((const CgRecDrawIdx *)(h + 1))->index_type : ((const CgRecDrawIdxInd *)(h + 1))->index_type;
-    uint64_t ibuf = h->op == CG_REC_DRAW_IDX ? ((const CgRecDrawIdx *)(h + 1))->ibuf : ((const CgRecDrawIdxInd *)(h + 1))->ibuf;
-    if (h->op == CG_REC_DRAW_IDX) {
-        const CgRecDrawIdx *d = (const CgRecDrawIdx *)(h + 1);
-        if (d->count <= 0 || d->instances <= 0) return 0;
+    const auto *direct = h->op == CG_REC_DRAW_IDX ? (const CgRecDrawIdx *)(h + 1) : nullptr;
+    if (direct && (direct->count <= 0 || direct->instances <= 0)) return 0;
+    CgRecDrawIndirect indirect{};
+    if (h->op == CG_REC_DRAW_INDIRECT) {
+        indirect = *(const CgRecDrawIndirect *)(h + 1);
+    } else if (!direct) {
+        const auto &old = *(const CgRecDrawIdxInd *)(h + 1);
+        indirect = {old.prim, old.index_type, 1, 0, old.ibuf, old.ind, 0};
     }
-    VkIndexType it = itype == 2 ? VK_INDEX_TYPE_UINT32 : itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT8_EXT;
-    if (it == VK_INDEX_TYPE_UINT8_EXT && !e.v->has_uint8_index) {
-        e.unsupported++;
-        e.b->draws_skipped++;
-        return 0;
-    }
-    VkBuffer b;
-    VkDeviceSize off;
-    if (!buf_of(e.v, ibuf, 1, &b, &off)) {
-        no_pool(e.v, "index buffer", ibuf);
-        e.b->draws_skipped++;
-        return 0;
-    }
-    vkCmdBindIndexBuffer(e.cb, b, off, it);
-    if (h->op == CG_REC_DRAW_IDX) {
-        const CgRecDrawIdx *d = (const CgRecDrawIdx *)(h + 1);
-        query_draw(e, 0);
-        vkCmdDrawIndexed(e.cb, (uint32_t)d->count, (uint32_t)d->instances, 0, d->base_vertex, (uint32_t)d->base_instance);
-        query_draw(e, 1);
-    } else {
-        const CgRecDrawIdxInd *d = (const CgRecDrawIdxInd *)(h + 1);
-        VkBuffer ib;
-        VkDeviceSize io;
-        constexpr uint32_t stride = sizeof(VkDrawIndexedIndirectCommand);
-        if (buf_of(e.v, d->ind, stride, &ib, &io)) {
-            query_draw(e, 0);
-            // Execute one draw only when indexCount is nonzero. Empty records may retain stale instance counts.
-            if (e.v->draw_indexed_indirect_count)
-                e.v->draw_indexed_indirect_count(e.cb, ib, io, ib, io, 1, stride);
-            else
-                vkCmdDrawIndexedIndirect(e.cb, ib, io, 1, stride);
-            query_draw(e, 1);
+    const int type = direct ? direct->index_type : indirect.index_type;
+    const bool indexed = direct || h->op == CG_REC_DRAW_IDX_IND || type >= 0;
+    if (indexed) {
+        VkIndexType index = type == 2 ? VK_INDEX_TYPE_UINT32 : type == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT8_EXT;
+        if (index == VK_INDEX_TYPE_UINT8_EXT && !e.v->has_uint8_index) {
+            e.unsupported++;
+            e.b->draws_skipped++;
+            return 0;
         }
+        VkBuffer buf;
+        VkDeviceSize off;
+        const uint64_t ibuf = direct ? direct->ibuf : indirect.ibuf;
+        if (!buf_of(e.v, ibuf, 1, &buf, &off)) {
+            no_pool(e.v, "index buffer", ibuf);
+            e.b->draws_skipped++;
+            return 0;
+        }
+        vkCmdBindIndexBuffer(e.cb, buf, off, index);
     }
+    if (direct) {
+        query_draw(e, 0);
+        vkCmdDrawIndexed(e.cb, (uint32_t)direct->count, (uint32_t)direct->instances, 0, direct->base_vertex,
+                         (uint32_t)direct->base_instance);
+        query_draw(e, 1);
+        return 1;
+    }
+    if (!indirect.draws) return 0;
+    const uint32_t bytes = indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
+    const bool fast = indirect.draws == 1 && !indirect.count && single_indirect_count(e.v, indexed);
+    IndirectDraws args = fast ? IndirectDraws{} : prepared_indirect(e, h);
+    if (fast && indirect_span(1, indirect.stride, bytes) &&
+        buf_of(e.v, indirect.ind, bytes, &args.buffer, &args.offset) && !(args.offset & 3)) {
+        if (!indexed) {
+            issue_arrays_indirect(e, args.buffer, args.offset);
+            return 1;
+        }
+        query_draw(e, 0);
+        // Execute one draw only when the first word, indexCount, is nonzero.
+        e.v->draw_indexed_indirect_count(e.cb, args.buffer, args.offset, args.buffer, args.offset, 1, bytes);
+        query_draw(e, 1);
+        return 1;
+    }
+    if (!args.draws) {
+        e.b->draws_skipped++;
+        static uint64_t told = 0;
+        if (!__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED))
+            vk_log(e.v, "core: %s skipped: cannot read or normalize %u indirect records at %#llx",
+                   cg_rec_op_name(h->op), indirect.draws, (unsigned long long)indirect.ind);
+        return 0;
+    }
+    query_draw(e, 0);
+    const VkDeviceSize count_offset = args.counted ? args.offset - sizeof(uint32_t) : 0;
+    if (args.counted && indexed)
+        e.v->draw_indexed_indirect_count(e.cb, args.buffer, args.offset, args.buffer, count_offset, args.draws, args.stride);
+    else if (args.counted)
+        e.v->draw_indirect_count(e.cb, args.buffer, args.offset, args.buffer, count_offset, args.draws, args.stride);
+    else if (indexed) vkCmdDrawIndexedIndirect(e.cb, args.buffer, args.offset, args.draws, args.stride);
+    else vkCmdDrawIndirect(e.cb, args.buffer, args.offset, args.draws, args.stride);
+    query_draw(e, 1);
     return 1;
 }
 
@@ -1433,7 +1484,7 @@ void gs_draw(Enc &e, const GsDraw &g) {
     vkCmdSetPrimitiveRestartEnable(e.cb, VK_FALSE);
     if (!(v->statics & PS_VERTEX)) vkCmdSetVertexInputEXT(e.cb, 0, nullptr, 0, nullptr);
     if (push_set(e, g.p, g.ds, VK_PIPELINE_BIND_POINT_GRAPHICS))
-        vk_query_draw(v, e.cb, 0), vkCmdDrawIndirect(e.cb, g.emu[3].b, g.emu[3].off, 1, 16), vk_query_draw(v, e.cb, 1);
+        issue_arrays_indirect(e, g.emu[3].b, g.emu[3].off);
     else e.b->draws_skipped++;
     memset(e.emu, 0, sizeof e.emu);
     e.s.prim = -1, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
@@ -1529,7 +1580,7 @@ int gs_prestep(Enc &e, const std::vector<Item> &items, size_t begin, const Pass 
         if (items[i].kind != IT_REC) continue;
         const CgRecHdr *h = items[i].rec;
         if (h->op == CG_REC_COUNTER || h->op == CG_REC_CLEAR_COLOR || h->op == CG_REC_CLEAR_DS || h->op == CG_REC_DRAW_MESH ||
-            h->op == CG_REC_DRAW_IDX_IND)
+            h->op == CG_REC_DRAW_IDX_IND || h->op == CG_REC_DRAW_INDIRECT)
             continue;
         if (h->op != CG_REC_DRAW && h->op != CG_REC_DRAW_IDX) {
             apply(e, h);
@@ -1712,7 +1763,9 @@ void draw(Enc &e, const CgRecHdr *h) {
     Program *p = texel_program(e, base);
     VkProg *vp = (VkProg *)p->be;
     int prim = h->op == CG_REC_DRAW ? ((const CgRecDraw *)(h + 1))->prim
-             : h->op == CG_REC_DRAW_IDX ? ((const CgRecDrawIdx *)(h + 1))->prim : ((const CgRecDrawIdxInd *)(h + 1))->prim;
+             : h->op == CG_REC_DRAW_IDX ? ((const CgRecDrawIdx *)(h + 1))->prim
+             : h->op == CG_REC_DRAW_INDIRECT ? ((const CgRecDrawIndirect *)(h + 1))->prim
+             : ((const CgRecDrawIdxInd *)(h + 1))->prim;
     int ok;
     VkPrimitiveTopology topo = topology(prim, &ok);
     if (!ok) {
@@ -1725,7 +1778,7 @@ void draw(Enc &e, const CgRecHdr *h) {
         e.b->draws_skipped++;
         return;
     }
-    if (e.v->trace_draws) shader_checkpoint(e, p, h->op == CG_REC_DRAW_IDX_IND ? CP_INDIRECT : CP_DRAW);
+    if (e.v->trace_draws) shader_checkpoint(e, p, (h->op == CG_REC_DRAW_IDX_IND || h->op == CG_REC_DRAW_INDIRECT) ? CP_INDIRECT : CP_DRAW);
     if (p->emulated) {
         watch_draw(e, h, p);
         draw_emulated(e, h, p, prim);
@@ -1913,54 +1966,36 @@ void draw(Enc &e, const CgRecHdr *h) {
 
 // ---- mesh draws (CG_REC_DRAW_MESH; NVN 2's DrawMeshTasks*)
 
-// Takes n bytes of the mesh ring (16-byte aligned; taken round, the records live a few frames); UINT64_MAX: none
-uint64_t mesh_ring_take(Vk *v, uint64_t n) {
-    const uint64_t RING = 4ull << 20;
-    if (n > RING) return UINT64_MAX;
-    if (!v->mesh_ring) {
-        v->mesh_ring = vk_buffer(v, RING, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
-                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &v->mesh_ring_a);
-        if (!v->mesh_ring) return UINT64_MAX;
+static void prepare_pass_indirect(Enc &e, const Pass &pass, const std::vector<Item> &items, size_t begin) {
+    Vk *v = e.v;
+    e.indirect.clear();
+    if (!(pass.indirect & (PASS_INDIRECT_NORMALIZE |
+                           (single_indirect_count(v, true) ? 0 : PASS_INDIRECT_INDEXED) |
+                           (single_indirect_count(v, false) ? 0 : PASS_INDIRECT_ARRAYS)))) return;
+    for (size_t i = begin + 1; i < items.size() && items[i].kind == IT_REC; ++i) {
+        const CgRecHdr *h = items[i].rec;
+        uint64_t address, count = 0;
+        uint32_t draws = 1, stride = 0, bytes;
+        if (h->op == CG_REC_DRAW_IDX_IND && !single_indirect_count(v, true)) {
+            address = ((const CgRecDrawIdxInd *)(h + 1))->ind;
+            bytes = 20;
+        } else if (h->op == CG_REC_DRAW_INDIRECT) {
+            const auto &d = *(const CgRecDrawIndirect *)(h + 1);
+            const bool indexed = d.index_type >= 0;
+            if (d.draws == 1 && !d.count && single_indirect_count(v, indexed)) continue;
+            address = d.ind, count = d.count, draws = d.draws, stride = d.stride, bytes = indexed ? 20 : 16;
+        } else if (h->op == CG_REC_DRAW_MESH && v->has_mesh) {
+            const auto &d = *(const CgRecDrawMesh *)(h + 1);
+            if (d.kind != CG_MESH_INDIRECT && d.kind != CG_MESH_INDIRECT_3D) continue;
+            address = d.ind, count = d.count, draws = d.draws, stride = d.stride, bytes = d.kind == CG_MESH_INDIRECT ? 8 : 12;
+        } else {
+            continue;
+        }
+        if (e.indirect.empty()) barrier(e);
+        e.indirect.emplace_back(h, vk_normalize_indirect(v, e.cb, address, draws, stride, bytes, count));
+        e.pools_bound[1] = VK_NULL_HANDLE;
     }
-    n = (n + 15) & ~15ull;
-    if (v->mesh_ring_head + n > RING) v->mesh_ring_head = 0;
-    uint64_t at = v->mesh_ring_head;
-    v->mesh_ring_head += n;
-    return at;
-}
-
-// Before a pass begins: its indirect mesh draws' records, NVN's {count, first} (as its direct DrawMeshTasks(first,
-// count)), written as Vulkan's {count, 1, 1} (a fill of ones, then each record's count word over x). Outside the pass:
-// a copy cannot be made inside one. A first other than 0 has no Vulkan counterpart (drawn from 0, as the direct draws)
-void mesh_convert(Enc &e, const std::vector<Item> &items, size_t begin) {
-    e.mesh_conv.clear();
-    if (!e.v->has_mesh) return;
-    struct Job { const CgRecHdr *h; VkBuffer src; VkDeviceSize src_off; uint32_t n, stride; uint64_t at; };
-    std::vector<Job> jobs;
-    const uint32_t pass = items[begin].pass;
-    for (size_t i = begin + 1; i < items.size() && !(items[i].kind == IT_END && items[i].pass == pass); i++) {
-        if (items[i].kind != IT_REC || items[i].rec->op != CG_REC_DRAW_MESH) continue;
-        const CgRecDrawMesh *d = (const CgRecDrawMesh *)(items[i].rec + 1);
-        if (d->kind != CG_MESH_INDIRECT) continue;
-        Job j = {items[i].rec, VK_NULL_HANDLE, 0, d->draws < 1 ? 1u : d->draws > 4096 ? 4096u : d->draws,
-                 d->stride ? d->stride : 8, UINT64_MAX};
-        if (j.stride % 4 == 0 && buf_of(e.v, d->ind, (uint64_t)(j.n - 1) * j.stride + 4, &j.src, &j.src_off))
-            j.at = mesh_ring_take(e.v, 12ull * j.n);
-        else
-            no_pool(e.v, "indirect mesh records", d->ind);
-        e.mesh_conv.push_back({j.h, j.at});
-        if (j.at != UINT64_MAX) jobs.push_back(j);
-    }
-    if (jobs.empty()) return;
-    for (const Job &j : jobs) vkCmdFillBuffer(e.cb, e.v->mesh_ring, j.at, 12ull * j.n, 1);
-    barrier(e);
-    std::vector<VkBufferCopy> c;
-    for (const Job &j : jobs) {
-        c.clear();
-        for (uint32_t k = 0; k < j.n; k++) c.push_back({j.src_off + (uint64_t)k * j.stride, j.at + 12ull * k, 4});
-        vkCmdCopyBuffer(e.cb, j.src, e.v->mesh_ring, (uint32_t)c.size(), c.data());
-    }
-    barrier(e);
+    // begin_rendering orders the compute writes before indirect reads.
 }
 
 // The workgroups of a direct draw within the device's limits (x with or without a task stage, and the total); 0: none
@@ -1995,25 +2030,14 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
     if (!p->st[CG_STAGE_MESH].present) return skip("its program has no mesh stage");
     if (!vp) return skip(p->st[CG_STAGE_TASK].present && !v->has_task ? "the device has no task stages" : "no mesh set");
     if (e.bound_program != e.s.program) e.bound_program = e.s.program, e.dirty |= D_VBUF | D_MASK;
-    // the indirect forms' arguments
-    VkBuffer ib = VK_NULL_HANDLE, cbuf = VK_NULL_HANDLE;
-    VkDeviceSize io = 0, co = 0;
-    uint32_t draws = d->draws < 1 ? 1 : d->draws, stride = 12;
-    if (d->kind == CG_MESH_INDIRECT) {
-        uint64_t at = UINT64_MAX;
-        for (const auto &c : e.mesh_conv)
-            if (c.first == h) at = c.second;
-        if (at == UINT64_MAX) return skip("its indirect records were not converted");
-        ib = v->mesh_ring, io = at, draws = draws > 4096 ? 4096 : draws;
-    } else if (d->kind == CG_MESH_INDIRECT_3D) {
-        stride = d->stride ? d->stride : 12;
-        if (stride % 4 || stride < 12) return skip("an indirect stride below 12 bytes");
-        if (!buf_of(v, d->ind, (uint64_t)(draws - 1) * stride + 12, &ib, &io)) return no_pool(v, "indirect mesh records", d->ind), skip("its indirect records are in no pool");
+    IndirectDraws args;
+    if (d->kind == CG_MESH_INDIRECT || d->kind == CG_MESH_INDIRECT_3D) {
+        if (!d->draws) return;
+        args = prepared_indirect(e, h);
+        if (!args.draws) return skip("its indirect records could not be normalized");
     } else if (d->kind != CG_MESH_DIRECT && d->kind != CG_MESH_DIRECT_3D) {
         return skip("an unknown kind");
     }
-    if ((d->kind == CG_MESH_INDIRECT || d->kind == CG_MESH_INDIRECT_3D) && d->count && !buf_of(v, d->count, 4, &cbuf, &co))
-        return no_pool(v, "a mesh draw count", d->count), skip("its draw count is in no pool");
     uint32_t g[3] = {0, 0, 0};
     const int task = p->st[CG_STAGE_TASK].present;
     if (d->kind == CG_MESH_DIRECT) {
@@ -2064,10 +2088,12 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
     vk_query_draw(v, e.cb, 0);
     if (v->trace_draws) shader_checkpoint(e, p, CP_MESH);
     if (v->watch_thread)
-        vk_watch_work(v, {p, h->op, {(uint32_t)d->kind, d->x, d->y, d->z, d->draws, d->stride}, d->ind, d->count});
+        vk_watch_work(v, {p, h->op, {(uint32_t)d->kind, d->x, d->y, d->z, d->draws, d->stride}, d->ind, 0, d->count});
     if (d->kind == CG_MESH_DIRECT || d->kind == CG_MESH_DIRECT_3D) vkCmdDrawMeshTasksEXT(e.cb, g[0], g[1], g[2]);
-    else if (cbuf) vkCmdDrawMeshTasksIndirectCountEXT(e.cb, ib, io, cbuf, co, draws, stride);
-    else vkCmdDrawMeshTasksIndirectEXT(e.cb, ib, io, draws, stride);
+    else if (args.counted)
+        vkCmdDrawMeshTasksIndirectCountEXT(e.cb, args.buffer, args.offset, args.buffer, args.offset - sizeof(uint32_t),
+                                         args.draws, args.stride);
+    else vkCmdDrawMeshTasksIndirectEXT(e.cb, args.buffer, args.offset, args.draws, args.stride);
     vk_query_draw(v, e.cb, 1);
     e.b->mesh_draws++;
     // (a mesh pipeline has no vertex input, topology or restart state: a vertex draw after it sets them again)
@@ -2162,6 +2188,10 @@ static void watch_pass(Enc &e, const Pass &p, const std::vector<Item> &items, si
         const CgRecHdr *h = items[i].rec;
         if (h->op == CG_REC_DRAW_IDX_IND) {
             copy(((const CgRecDrawIdxInd *)(h + 1))->ind, 20);
+        } else if (h->op == CG_REC_DRAW_INDIRECT) {
+            const auto &d = *(const CgRecDrawIndirect *)(h + 1);
+            copy(d.ind, d.index_type >= 0 ? 20 : 16);
+            copy(d.count, 4);
         } else if (h->op == CG_REC_DRAW_MESH) {
             const auto &d = *(const CgRecDrawMesh *)(h + 1);
             if (d.kind == CG_MESH_INDIRECT || d.kind == CG_MESH_INDIRECT_3D) {
@@ -2810,7 +2840,7 @@ static EncodeAdmission defer_encode(Enc &e) {
         case CG_REC_VBUF: case CG_REC_UBO: case CG_REC_CONST:
             apply_bindings(bindings, &h);
             break;
-        case CG_REC_DRAW: case CG_REC_DRAW_IDX: case CG_REC_DRAW_IDX_IND: case CG_REC_DRAW_MESH: {
+        case CG_REC_DRAW: case CG_REC_DRAW_IDX: case CG_REC_DRAW_IDX_IND: case CG_REC_DRAW_INDIRECT: case CG_REC_DRAW_MESH: {
             if (!graphics) graphics = snapshot_program(job, e.b->progs, bindings.program);
             if (!graphics || !snapshot_bindings(v, job, *graphics, bindings, known_upload)) return EncodeAdmission::Restricted;
             known_upload = nullptr;
@@ -2832,13 +2862,17 @@ static EncodeAdmission defer_encode(Enc &e) {
                 const auto &d = *static_cast<const CgRecDrawIdxInd *>(data);
                 snapshot_buffer(v, job, d.ibuf, 1);
                 snapshot_buffer(v, job, d.ind, 20);
+            } else if (h.op == CG_REC_DRAW_INDIRECT) {
+                const auto &d = *static_cast<const CgRecDrawIndirect *>(data);
+                if (d.index_type >= 0) snapshot_buffer(v, job, d.ibuf, 1);
+                const uint64_t bytes = indirect_span(d.draws, d.stride, d.index_type >= 0 ? 20 : 16);
+                if (bytes) snapshot_buffer(v, job, d.ind, bytes);
+                if (d.count) snapshot_buffer(v, job, d.count, 4);
             } else if (h.op == CG_REC_DRAW_MESH) {
                 const auto &d = *static_cast<const CgRecDrawMesh *>(data);
                 if (d.kind == CG_MESH_INDIRECT || d.kind == CG_MESH_INDIRECT_3D) {
-                    const bool packed = d.kind == CG_MESH_INDIRECT;
-                    const uint32_t draws = packed ? std::clamp(d.draws, 1u, 4096u) : std::max(d.draws, 1u);
-                    const uint32_t stride = d.stride ? d.stride : packed ? 8 : 12;
-                    snapshot_buffer(v, job, d.ind, (uint64_t)(draws - 1) * stride + (packed ? 4 : 12));
+                    const uint64_t bytes = indirect_span(d.draws, d.stride, d.kind == CG_MESH_INDIRECT ? 8 : 12);
+                    if (bytes) snapshot_buffer(v, job, d.ind, bytes);
                     if (d.count) snapshot_buffer(v, job, d.count, 4);
                 }
             }
@@ -2979,7 +3013,9 @@ void vk_exec_free(Vk *v) {   // (the device idle)
     }
     delete xs;
     v->exec_state = nullptr;
-    if (v->mesh_ring) vkDestroyBuffer(v->dev, v->mesh_ring, nullptr), vk_free(v, &v->mesh_ring_a), v->mesh_ring = VK_NULL_HANDLE;
+    if (v->indirect_pipeline) vkDestroyPipeline(v->dev, v->indirect_pipeline, nullptr);
+    if (v->indirect_layout) vkDestroyPipelineLayout(v->dev, v->indirect_layout, nullptr);
+    if (v->indirect_set) vkDestroyDescriptorSetLayout(v->dev, v->indirect_set, nullptr);
 }
 
 struct Snap { uint32_t w, h, pass, bpp; VkBuffer buf; Alloc a; };
@@ -3015,6 +3051,7 @@ bool vk_execute(Vk *v, Batch &b) {
     }
     for (auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vk_free(v, &rb.a);
     f.retired.clear();
+    for (auto &ib : f.indirect) ib.used = 0;
     for (VkDescriptorPool dp : f.desc_pools) vkResetDescriptorPool(v->dev, dp, 0);
     f.desc_pool_cur = 0;
     v->frame_seq++;
@@ -3141,7 +3178,7 @@ static void encode_batch(Enc &e) {
             if (v->trace_loss) v->recording.passes++;
             vk_checkpoint(v, CP_PASS, it.pass);
             const size_t at = (size_t)(&it - b.s->items.data());
-            mesh_convert(e, b.s->items, at);
+            prepare_pass_indirect(e, b.s->passes[it.pass], b.s->items, at);
             begin_pass(e, b.s->passes[it.pass], b.s->items, at);
             continue;
         }
@@ -3197,7 +3234,7 @@ static void encode_batch(Enc &e) {
         }
         const CgRecHdr *h = it.rec;
         switch (h->op) {
-        case CG_REC_DRAW: case CG_REC_DRAW_IDX: case CG_REC_DRAW_IDX_IND: {
+        case CG_REC_DRAW: case CG_REC_DRAW_IDX: case CG_REC_DRAW_IDX_IND: case CG_REC_DRAW_INDIRECT: {
             const uint64_t prev_skip = e.b->draws_skipped;
             if (!e.prof_prog) e.prof_prog = e.s.program;
             draw(e, h);

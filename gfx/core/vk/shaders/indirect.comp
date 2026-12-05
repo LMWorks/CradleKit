@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Source { uint src[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Count { uint count[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Draws { uint dst[]; };
+layout(push_constant) uniform Params {
+    uint src_offset, src_stride, words, max_draws, count_offset, has_count, write_count;
+} p;
+
+void main() {
+    uint active_draws = p.has_count != 0 ? min(count[p.count_offset], p.max_draws) : p.max_draws;
+    if (p.write_count != 0 && gl_GlobalInvocationID.x == 0u) dst[0] = active_draws;
+    uint out_words = max(p.words, 3u);
+    uint slots = p.write_count != 0 ? active_draws : p.max_draws;
+    for (uint i = gl_GlobalInvocationID.x; i < slots; i += gl_NumWorkGroups.x * 64u) {
+        uint input_base = p.src_offset + i * p.src_stride;
+        uint output_base = p.write_count + i * out_words;
+        uint x = i < active_draws ? src[input_base] : 0u;
+        uint y = 0u, z = 0u;
+        if (x != 0) {
+            if (p.words == 2u) { // NVN mesh {count, first}; Vulkan starts at workgroup zero.
+                y = 1u;
+                z = 1u;
+            } else {
+                y = src[input_base + 1u];
+                z = src[input_base + 2u];
+            }
+        }
+        bool empty = x == 0 || y == 0 || (p.words == 3u && z == 0);
+        dst[output_base] = empty ? 0u : x;
+        dst[output_base + 1u] = empty ? 0u : y;
+        dst[output_base + 2u] = empty ? 0u : z;
+        for (uint j = 3u; j < out_words; ++j)
+            dst[output_base + j] = empty ? 0u : src[input_base + j];
+    }
+}

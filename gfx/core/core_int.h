@@ -194,6 +194,7 @@ struct Attach {
     uint32_t w, h;           // of the view's level
 };
 enum { SPLIT_NONE = 0, SPLIT_TARGETS, SPLIT_DEP, SPLIT_FEEDBACK, SPLIT_BARRIER, SPLIT_OTHER };
+enum { PASS_INDIRECT_INDEXED = 1, PASS_INDIRECT_ARRAYS = 2, PASS_INDIRECT_NORMALIZE = 4 };
 struct Pass {
     uint32_t ncolor;
     uint8_t has_color[CG_MAX_COLOR], has_depth;
@@ -204,6 +205,7 @@ struct Pass {
     uint32_t clear_stencil;
     uint32_t w, h;
     uint32_t draws, clears_in_pass;
+    uint8_t indirect;        // PASS_INDIRECT_*
     uint8_t elided;          // rule 9: its clears all went to later passes; not encoded (no IT_BEGIN / IT_END)
     // Attachments the pass may write (a draw's channel mask, depth or stencil writes, a clear): one loaded and never
     // written is stored with STORE_OP_NONE, its memory left as it was (pass.cpp, "Store actions")
@@ -215,6 +217,12 @@ struct Pass {
     uint8_t split_met;       // 1: a draw's reads, 2: the attachments (written), 3: the attachments (read by it)
     uint64_t split_addr, split_size;
 };
+// Spans include any padding between records, through the last record.
+inline uint64_t indirect_span(uint32_t draws, uint32_t stride, uint32_t bytes) {
+    stride = stride ? stride : bytes;
+    return draws && stride >= bytes && !(stride & 3) ? (uint64_t)(draws - 1) * stride + bytes : 0;
+}
+
 enum { IT_BEGIN, IT_END, IT_REC };
 struct Item {
     uint32_t kind;           // IT_*

@@ -95,6 +95,7 @@ typedef struct { uint64_t target; } p_jump;                // OP_JUMP / OP_CALL:
 // OP_DRAW_IDX_IND: DrawElementsIndirect; ind = GPU address of {count, instances, first index, base vertex, base
 // instance} (VkDrawIndexedIndirectCommand's layout), read by the GPU when the draw runs
 typedef struct { int32_t prim, itype; uint64_t ibuf, ind; } p_draw_idx_ind;
+typedef struct { int32_t prim, itype; uint32_t draws, stride; uint64_t ibuf, ind, count; } p_draw_indirect;
 typedef struct { uint64_t ind, caller; } p_dispatch_ind;   // OP_DISPATCH_IND: ind = GPU address of the 3 group counts
 // OP_DRAW_MESH: NVN 2's DrawMeshTasks* as the core's CgRecDrawMesh has them (kind CG_MESH_*: x first and y count of
 // DrawMeshTasks, x y z of DrawMeshTasks3D; draws records stride apart at ind, as many as the word at count says when

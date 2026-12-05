@@ -23,7 +23,7 @@ static const char *const names[CG_REC_OP_COUNT] = {
     "END", "TARGETS", "CLEAR_COLOR", "CLEAR_DS", "VIEWPORTS", "SCISSORS", "DEPTH_RANGES", "PROGRAM", "STATE", "VATTR",
     "VSTREAM", "STENCIL", "POLY_OFFSET", "BLEND_COLOR", "FLAG", "PRIM_RESTART", "VBUF", "UBO", "SSBO", "CONST",
     "TEX_POOL", "SAMP_POOL", "DRAW", "DRAW_IDX", "DRAW_IDX_IND", "DISPATCH", "BARRIER", "UPDATE", "COPY_BUF",
-    "FILL_BUF", "COPY_B2I", "COPY_I2B", "COPY_I2I", "CLEAR_IMAGE", "DRAW_MESH", "COUNTER", "UPSCALE"};
+    "FILL_BUF", "COPY_B2I", "COPY_I2B", "COPY_I2I", "CLEAR_IMAGE", "DRAW_MESH", "COUNTER", "UPSCALE", "DRAW_INDIRECT"};
 
 const char *cg_rec_op_name(uint32_t op) { return op < CG_REC_OP_COUNT ? names[op] : "?"; }
 
@@ -65,6 +65,7 @@ static const size_t min_payload[CG_REC_OP_COUNT] = {
     sizeof(CgRecDrawMesh),      // CG_REC_DRAW_MESH
     sizeof(CgRecCounter),       // CG_REC_COUNTER
     sizeof(CgRecUpscale),       // CG_REC_UPSCALE
+    sizeof(CgRecDrawIndirect),  // CG_REC_DRAW_INDIRECT
 };
 
 int cg_rec_valid(const void *rec, size_t bytes) {

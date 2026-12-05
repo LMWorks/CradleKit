@@ -119,6 +119,7 @@ struct Builder {
     size_t open_begin = 0;     // index of its IT_BEGIN in s.items
     int open_has_work = 0;     // a draw or an in-pass clear went into it
     int open_dynamic_tex = 0;  // a draw in it reads textures through handles the builder could not read (rule 6)
+    bool indirect_barrier = false;
     int barrier_pending = 0;   // a game barrier came after some of its draws (rule 6)
     int pending_empty = 0;     // an empty binding came after the open pass's targets
     uint8_t next_reason = SPLIT_NONE;
@@ -281,6 +282,7 @@ struct Builder {
         s.range_merges += reads.merges + writes.merges;
         reads.merges = writes.merges = 0;
         open = -1, open_has_work = 0, open_dynamic_tex = 0, barrier_pending = 0, pending_empty = 0;
+        indirect_barrier = false;
         next_reason = why;
     }
 
@@ -613,11 +615,16 @@ struct Builder {
             const CgRecDrawIdxInd *d = (const CgRecDrawIdxInd *)(h + 1);
             if (nalias) add(d->ibuf, 1);
             add(d->ind, 20);   // a later write must not be hoisted before this read
+        } else if (h->op == CG_REC_DRAW_INDIRECT) {
+            const auto &d = *(const CgRecDrawIndirect *)(h + 1);
+            if (nalias && d.index_type >= 0) add(d.ibuf, 1);
+            add(d.ind, indirect_span(d.draws, d.stride, d.index_type >= 0 ? 20 : 16));
+            if (d.count) add(d.count, 4);
         } else if (h->op == CG_REC_DRAW_MESH) {
             const CgRecDrawMesh *d = (const CgRecDrawMesh *)(h + 1);
             if (d->kind == CG_MESH_INDIRECT || d->kind == CG_MESH_INDIRECT_3D) {
-                uint32_t rb = d->kind == CG_MESH_INDIRECT ? 8 : 12, n = d->draws ? d->draws : 1;
-                add(d->ind, (uint64_t)(n - 1) * (d->stride ? d->stride : rb) + rb), add(d->count, d->count ? 4 : 0);
+                add(d->ind, indirect_span(d->draws, d->stride, d->kind == CG_MESH_INDIRECT ? 8 : 12));
+                if (d->count) add(d->count, 4);
             }
         }
         for (int st = 0; st < CG_STAGES; st++) {
@@ -663,8 +670,13 @@ struct Builder {
             if (unknown) cleared.clear();
             for (int i = 0; i < nrd && !cleared.empty(); i++) touch_cleared(rd[i].r.addr, rd[i].r.addr + rd[i].r.size);
         }
-        if (open >= 0 && barrier_pending) {   // rule 6: after a barrier, a draw that may sample what the pass drew
-            int meet = unknown;
+        bool indirect = h->op == CG_REC_DRAW_INDIRECT || h->op == CG_REC_DRAW_IDX_IND;
+        if (h->op == CG_REC_DRAW_MESH) {
+            const int kind = ((const CgRecDrawMesh *)(h + 1))->kind;
+            indirect = kind == CG_MESH_INDIRECT || kind == CG_MESH_INDIRECT_3D;
+        }
+        if (open >= 0 && (barrier_pending || (indirect && indirect_barrier))) {   // rule 6: after a barrier, a draw that may sample what the pass drew
+            int meet = unknown || (indirect && indirect_barrier);
             for (int i = 0; i < nrd && !meet; i++) meet = writes.overlaps(rd[i].r.addr, rd[i].r.addr + rd[i].r.size);
             if (meet) {
                 Targets keep = cur;
@@ -699,6 +711,13 @@ struct Builder {
             redirected |= t;
         }
         Pass &p = begin();
+        if (h->op == CG_REC_DRAW_IDX_IND) p.indirect |= PASS_INDIRECT_INDEXED;
+        if (h->op == CG_REC_DRAW_INDIRECT) {
+            const auto &d = *(const CgRecDrawIndirect *)(h + 1);
+            if (d.draws > 1 || d.count) p.indirect |= PASS_INDIRECT_NORMALIZE;
+            else p.indirect |= d.index_type >= 0 ? PASS_INDIRECT_INDEXED : PASS_INDIRECT_ARRAYS;
+        }
+        if (h->op == CG_REC_DRAW_MESH && indirect) p.indirect |= PASS_INDIRECT_NORMALIZE;
         int fb = 0;
         for (int i = 0; i < nrd && !fb; i++) fb = writes.overlaps(rd[i].r.addr, rd[i].r.addr + rd[i].r.size);
         if (fb) s.feedback_draws++;
@@ -826,6 +845,8 @@ struct Builder {
         // Rule 6: the barrier is pending; the next draw that may sample what the pass drew ends the pass (draw), and so
         // does the next transfer when a draw of the pass read textures the builder could not name (transfer). Off: it
         // ends the pass at once when a draw of the pass read such textures
+        if (open >= 0)
+            indirect_barrier |= (((const CgRecBarrier *)(h + 1))->bits & CG_BARRIER_ORDER_INDIRECT_DATA) != 0;
         if (open >= 0 && env.no_handles && open_dynamic_tex) {
             Targets keep = cur;
             close(SPLIT_BARRIER);
@@ -842,7 +863,7 @@ struct Builder {
         switch (h->op) {
         case CG_REC_TARGETS: targets(h); return;
         case CG_REC_CLEAR_COLOR: case CG_REC_CLEAR_DS: clear(h); return;
-        case CG_REC_DRAW: case CG_REC_DRAW_IDX: case CG_REC_DRAW_IDX_IND: case CG_REC_DRAW_MESH: draw(h); return;
+        case CG_REC_DRAW: case CG_REC_DRAW_IDX: case CG_REC_DRAW_IDX_IND: case CG_REC_DRAW_INDIRECT: case CG_REC_DRAW_MESH: draw(h); return;
         case CG_REC_BARRIER: barrier(h); return;
         case CG_REC_UPDATE: {
             const CgRecUpdate *u = (const CgRecUpdate *)a;

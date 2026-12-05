@@ -196,6 +196,15 @@ int touches(const VirtMap &m, const CgRecHdr *h) {
     case CG_REC_TEX_POOL: case CG_REC_SAMP_POOL: return m.has(((const CgRecPool *)a)->addr);
     case CG_REC_DRAW_IDX: return m.has(((const CgRecDrawIdx *)a)->ibuf);
     case CG_REC_DRAW_IDX_IND: return m.has(((const CgRecDrawIdxInd *)a)->ibuf) || m.has(((const CgRecDrawIdxInd *)a)->ind);
+    case CG_REC_DRAW_INDIRECT: {
+        const auto &d = *(const CgRecDrawIndirect *)a;
+        return (d.index_type >= 0 && m.has(d.ibuf)) || m.has(d.ind) || (d.count && m.has(d.count));
+    }
+    case CG_REC_DRAW_MESH: {
+        const auto &d = *(const CgRecDrawMesh *)a;
+        return (d.kind == CG_MESH_INDIRECT || d.kind == CG_MESH_INDIRECT_3D) &&
+               (m.has(d.ind) || (d.count && m.has(d.count)));
+    }
     case CG_REC_DISPATCH: return m.has(((const CgRecDispatch *)a)->ind);
     case CG_REC_UPDATE: return m.has(((const CgRecUpdate *)a)->dst);
     case CG_REC_COPY_BUF: return m.has(((const CgRecCopyBuf *)a)->src) || m.has(((const CgRecCopyBuf *)a)->dst);
@@ -292,6 +301,21 @@ void rewrite(const VirtMap &m, const CgRecHdr *h, Out &o, VirtStats *st) {
     case CG_REC_DRAW_IDX_IND: {
         CgRecDrawIdxInd *x = (CgRecDrawIdxInd *)d;
         addr(m, &x->ibuf, 1, st), addr(m, &x->ind, 20, st);
+        break;
+    }
+    case CG_REC_DRAW_INDIRECT: {
+        auto &x = *(CgRecDrawIndirect *)d;
+        if (x.index_type >= 0) addr(m, &x.ibuf, 1, st);
+        addr(m, &x.ind, indirect_span(x.draws, x.stride, x.index_type >= 0 ? 20 : 16), st);
+        if (x.count) addr(m, &x.count, 4, st);
+        break;
+    }
+    case CG_REC_DRAW_MESH: {
+        auto &x = *(CgRecDrawMesh *)d;
+        if (x.kind == CG_MESH_INDIRECT || x.kind == CG_MESH_INDIRECT_3D) {
+            addr(m, &x.ind, indirect_span(x.draws, x.stride, x.kind == CG_MESH_INDIRECT ? 8 : 12), st);
+            if (x.count) addr(m, &x.count, 4, st);
+        }
         break;
     }
     case CG_REC_DISPATCH: addr(m, &((CgRecDispatch *)d)->ind, 12, st); break;

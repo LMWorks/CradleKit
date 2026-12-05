@@ -2215,6 +2215,20 @@ NVN_API(nvnCommandBufferDrawElementsIndirect) {
     *REC(o, OP_DRAW_IDX_IND, p_draw_idx_ind) = (p_draw_idx_ind){(int)arg_x(c, 1), (int)arg_x(c, 2), arg_x(c, 3), arg_x(c, 4)};
     hw_gen(o, 0, 36);
 }
+static void draw_indirect(Cpu *c, int type, uint64_t indices, uint64_t args, uint64_t count, int draws, int stride) {
+    if (draws <= 0 || stride < 0) return;
+    cmd_t *o = cmd_of(c);
+    *REC(o, OP_DRAW_INDIRECT, p_draw_indirect) = (p_draw_indirect){
+        (int)arg_x(c, 1), type, (uint32_t)draws, (uint32_t)stride, indices, args, count};
+    hw_gen(o, 0, 36);
+}
+NVN_API(nvnCommandBufferDrawArraysIndirect) { draw_indirect(c, -1, 0, arg_x(c, 2), 0, 1, 0); }
+NVN_API(nvnCommandBufferMultiDrawArraysIndirectCount) {
+    draw_indirect(c, -1, 0, arg_x(c, 2), arg_x(c, 3), (int)arg_x(c, 4), (int)arg_x(c, 5));
+}
+NVN_API(nvnCommandBufferMultiDrawElementsIndirectCount) {
+    draw_indirect(c, (int)arg_x(c, 2), arg_x(c, 3), arg_x(c, 4), arg_x(c, 5), (int)arg_x(c, 6), (int)arg_x(c, 7));
+}
 // void nvnCommandBufferDispatchCompute(NVNcommandBuffer *cmd, int x, int y, int z): caller = the game's return address
 NVN_API(nvnCommandBufferDispatchCompute) {
     *REC(cmd_of(c), OP_DISPATCH, p_dispatch) = (p_dispatch){(int)arg_x(c, 1), (int)arg_x(c, 2), (int)arg_x(c, 3), c->x[30]};
@@ -2231,8 +2245,9 @@ NVN_API(nvnCommandBufferDispatchComputeIndirect) {
 // ({x, y, z} records, 12 bytes): the first call of each is logged with its argument registers
 static void draw_mesh(Cpu *c, int kind, uint32_t x, uint32_t y, uint32_t z, uint64_t ind, uint64_t count, int draws,
                       int stride) {
+    if (draws <= 0 || stride < 0) return;
     *REC(cmd_of(c), OP_DRAW_MESH, p_draw_mesh) =
-        (p_draw_mesh){kind, x, y, z, draws > 0 ? (uint32_t)draws : 1u, stride > 0 ? (uint32_t)stride : 0u, ind, count};
+        (p_draw_mesh){kind, x, y, z, (uint32_t)draws, (uint32_t)stride, ind, count};
 }
 static void mesh_unseen(Cpu *c, const char *name, volatile int32_t *told) {
     if (!__atomic_exchange_n(told, 1, __ATOMIC_RELAXED))
@@ -2645,7 +2660,7 @@ const char *nvn_op_name(uint32_t op) {
         "COPY_T2B", "BIND_IMG", "COPY_T2T", "RESET_COUNTER", "CLEAR_TEX", "DEPTH_CLAMP", "RENDER_ENABLE",
         "RASTER_DISCARD", "RENDER_COND", "PRIM_RESTART", "DRAW_IDX_IND", "DISPATCH_IND", "CLEAR_BUF", "PUSH_CONST", "WAIT_SYNC",
         "DRAW_MESH",
-        "WORK_ENABLE", "DLSS", "FENCE_SYNC",
+        "WORK_ENABLE", "DLSS", "FENCE_SYNC", "DRAW_INDIRECT",
     };
     _Static_assert(sizeof names / sizeof *names == OP_COUNT_, "one name per op");
     return op < OP_COUNT_ ? names[op] : "?";

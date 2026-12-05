@@ -860,6 +860,14 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             if (r) *r = (CgRecDrawIdxInd){s->prim, s->itype, s->ibuf, s->ind};
             break;
         }
+        case OP_DRAW_INDIRECT: {
+            put_graphics_c0();
+            put_graphics_push();
+            const p_draw_indirect *s = a;
+            CgRecDrawIndirect *r = PUT(CG_REC_DRAW_INDIRECT, CgRecDrawIndirect);
+            if (r) *r = (CgRecDrawIndirect){s->prim, s->itype, s->draws, s->stride, s->ibuf, s->ind, s->count};
+            break;
+        }
         case OP_DRAW_MESH: {   // (NVN 2: the bound program's task and mesh stages)
             put_graphics_c0();
             put_graphics_push();

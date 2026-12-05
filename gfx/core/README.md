@@ -702,20 +702,27 @@ output map) comes in as `CG_STAGE_MESH_PRIMITIVES`, a slot of the program that i
   variant `PIPE_VARIANT_MESH` (no vertex input or assembly state, no topology or restart dynamic state).
 - Draws (`vk_exec.cpp`, `draw_mesh`): `DrawMeshTasks(first, count)` is `vkCmdDrawMeshTasksEXT(count, 1, 1)` within
   the device's limits, the first logged (Vulkan has none: drawn from 0, as Grapnel and Eden do); `DrawMeshTasks3D`
-  as given. NVN's indirect records are `{count, first}`: before the pass that draws them (`mesh_convert`, outside the
-  rendering) each one's count goes over a fill of ones in a 4 MiB device-local ring, so Vulkan reads `{count, 1, 1}`;
-  a draw count stays where the game wrote it (`vkCmdDrawMeshTasksIndirectCountEXT`). The 3D records are read as they
-  are. With shader objects every bind names the task and mesh stages too (null for a vertex set, the vertex and
-  geometry stages null for a mesh set).
+  as given. The backend converts packed indirect records from `{count, first}` to `{count, 1, 1}`. A 3D record with
+  a zero dimension becomes `{0, 0, 0}` before submission. A shader-object bind clears the stages of the other kind
+  of draw.
 - The pass builder takes a mesh draw as a draw with no vertex input (its uniform and texture reads as any draw's).
 - Without `VK_EXT_mesh_shader` (KosmicKrisp, MoltenVK), or with `CgCoreConfig.no_mesh_shaders` (hos `CORE_MESH=0`), a
   mesh draw is skipped, counted in `draws_skipped` and `mesh_skipped`, and logged once; the programs still build.
 - Counters: `mesh_draws`, `mesh_skipped` (hos's exit line "mesh draws").
-- Not yet: a first workgroup other than 0, the mesh shader fallback for devices without them (Grapnel's compute and
-  vertex emulation), records the GPU writes inside the pass that draws them (they are converted when it begins).
+- Not yet: a first workgroup other than 0 or mesh shader emulation on devices without mesh stages.
 - Tests: `t_shader_mesh` (the translations without a GPU), `t_core_vk` `mesh_tests` (a task stage that starts one or
   no mesh workgroup, a mesh stage alone with an alpha per primitive, direct, 3D, indirect and indirect-count draws, shader
   objects and pipelines, and the fallback).
+
+## Indirect draw arguments
+
+Vulkan reads a single indexed or non-indexed draw's index or vertex count as its draw count where indirect counts
+support the full 32-bit range. A zero word issues zero draws. Direct draws need no argument preparation. For mesh,
+multi-draw, and counted indirect commands, a compute pass reads the arguments in GPU order and zeroes empty records.
+The count word limits which records are active. Devices with indirect-count commands receive the clamped count on the
+GPU. Empty records within that count keep their slots so draw IDs remain the original indices. The pass builder
+splits at an indirect-data barrier when a later draw needs those bytes. Scratch
+arguments live until the batch fence, including draws that resume in another command buffer.
 
 ## The Vulkan back end
 
@@ -787,6 +794,8 @@ for checkpointed passes, and collect GPU faults on drivers that support them. Wi
 the GPU watchdog reports completed render passes and dispatches that took at least 250 ms, and work whose start is
 visible and remains unfinished for 250 ms. Its report includes attachment formats and draw or dispatch arguments.
 Indirect values are snapshots copied from the GPU buffers before the pass or dispatch when the source is available.
+Completed split parts with indirect graphics draws also report their GPU duration and any empty records with
+nonzero instance counts.
 Set the diagnostic to `2` for per-draw checkpoints.
 
 Set `CG_VK_SHADER_BOUNDS=1` before starting the process to enable additional shader storage, descriptor-index and

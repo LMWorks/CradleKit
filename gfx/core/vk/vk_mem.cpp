@@ -862,7 +862,7 @@ static void watch_report(Vk *v, const Cmd &c, const WatchSpan &span, uint32_t or
                cg_rec_op_name(w.op), w.program ? w.program->id : 0, w.args[0], w.args[1], w.args[2], w.args[3],
                w.args[4], w.args[5], w.args[6], w.args[7], (unsigned long long)w.address, (unsigned long long)w.index);
         if (!indirect_ready) continue;
-        for (uint64_t address : {w.address, w.op == CG_REC_DRAW_MESH ? w.index : 0}) {
+        for (uint64_t address : {w.address, w.count}) {
             if (!address) continue;
             auto copy = std::find_if(span.indirect.begin(), span.indirect.end(), [&](const WatchSpan::Indirect &a) {
                 return a.address == address;
@@ -904,6 +904,34 @@ static bool watch_poll(Vk *v, Cmd &c, uint64_t now) {
                (unsigned long long)c.fence, (unsigned long long)c.seq, finished, c.watch.size());
     }
     return finished == c.watch.size();
+}
+
+// Compare a completed split part with a slow occurrence even when it falls below the watchdog threshold.
+static void watch_indirect_part(Vk *v, const Cmd &c, uint64_t ns) {
+    const PartTrace &part = v->recent[c.seq % 64];
+    if (part.seq != c.seq || (c.last && v->gpu_acc_fence != c.fence)) return;
+    uint32_t first = UINT32_MAX, last = 0, empty = 0, max_instances = 0, max_pass = 0;
+    for (const WatchSpan &span : c.watch) {
+        if (span.pass == UINT32_MAX) continue;
+        for (const WatchWork &work : span.work) {
+            if (work.op != CG_REC_DRAW_IDX_IND && work.op != CG_REC_DRAW_INDIRECT) continue;
+            first = std::min(first, span.pass), last = std::max(last, span.pass);
+            for (const auto &copy : span.indirect) {
+                if (copy.address != work.address || copy.bytes < 8) continue;
+                uint32_t args[2];
+                memcpy(args, (const uint8_t *)c.watch_alloc.map + copy.offset, sizeof args);
+                if (args[0] || !args[1]) break;
+                empty++;
+                if (max_instances < args[1]) max_instances = args[1], max_pass = span.pass;
+                break;
+            }
+        }
+    }
+    if (first == UINT32_MAX) return;
+    vk_log(v, "core: GPU indirect part batch %llu part %llu %.3f ms passes %u compute %u readbacks %u "
+           "indirect passes %u..%u empty records %u max empty instances %u at pass %u",
+           (unsigned long long)c.fence, (unsigned long long)c.seq, ns / 1e6, part.passes, part.compute,
+           part.readbacks, first, last, empty, max_instances, max_pass);
 }
 
 static void watch_main(void *arg) {
@@ -1159,6 +1187,7 @@ static void cmd_harvest(Vk *v, uint64_t sdone) {
                        (unsigned long long)c->fence, (unsigned long long)c->seq, ns / 1e6, p.copies, p.regions,
                        p.readbacks, p.textures, p.compute, p.passes, p.flushed, p.staging_refused, p.descriptor_flushes, count);
         }
+        if (!c->watch.empty()) watch_indirect_part(v, *c, ns);
         if (v->batch) v->batch->gpu_ns += ns;
         v->prof_gpu += ns;
         if (c->fence != v->gpu_acc_fence) v->gpu_acc = 0, v->gpu_acc_fence = c->fence;

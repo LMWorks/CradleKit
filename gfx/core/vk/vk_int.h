@@ -187,6 +187,15 @@ struct Frame {   // one batch in flight: what lives until its fence (its command
     std::vector<RetiredBuf> retired;   // grown scratch buffers freed once this frame's fence completes
     std::vector<VkDescriptorPool> desc_pools;   // per-frame pools for programs whose set 0 exceeds maxPushDescriptors
     uint32_t desc_pool_cur = 0;
+    struct IndirectBuffer { VkBuffer buf; Alloc allocation; VkDeviceSize size, used; };
+    std::vector<IndirectBuffer> indirect;
+};
+
+struct IndirectDraws {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    uint32_t draws = 0, stride = 0;
+    bool counted = false;   // the count word precedes the first record
 };
 
 // A command buffer of a batch's (a part: a batch is split into parts at vk_mem_split) with its own pool and its two
@@ -196,7 +205,7 @@ struct WatchWork {
     const Program *program;
     uint32_t op;
     uint32_t args[8] = {};
-    uint64_t address = 0, index = 0;
+    uint64_t address = 0, index = 0, count = 0;
 };
 
 struct WatchSpan {
@@ -266,6 +275,12 @@ struct Vk {
     bool trace_loss = false, trace_draws = false;
     PFN_vkCmdCopyQueryPoolResults copy_watch_queries = nullptr;
     PFN_vkCmdDrawIndexedIndirectCount draw_indexed_indirect_count = nullptr;
+    PFN_vkCmdDrawIndirectCount draw_indirect_count = nullptr;
+    bool multi_draw_indirect = false, has_draw_indirect_count = false, full_indirect_count = false;
+    VkDescriptorSetLayout indirect_set = VK_NULL_HANDLE;
+    VkPipelineLayout indirect_layout = VK_NULL_HANDLE;
+    VkPipeline indirect_pipeline = VK_NULL_HANDLE;
+    bool indirect_init = false;
     PlatThread *watch_thread = nullptr;
     PlatMutex watch_lock{};
     std::atomic<bool> watch_stop{false};
@@ -286,11 +301,6 @@ struct Vk {
     int has_mesh = 0, has_task = 0;
     int has_load_none = 0;   // VK_KHR/EXT_load_store_op_none: LOAD_OP_NONE
     uint32_t mesh_max_task_x = 0, mesh_max_task_total = 0, mesh_max_mesh_x = 0, mesh_max_mesh_total = 0;
-    // NVN 2's indirect mesh records ({count, first}) as Vulkan's {x, y, z}, written before the pass that draws them
-    // (vk_exec.cpp mesh_convert): a device-local ring, taken round
-    VkBuffer mesh_ring = VK_NULL_HANDLE;
-    Alloc mesh_ring_a;
-    uint64_t mesh_ring_head = 0;
     int emulate_gs = 0;                  // geometry stages through the emulation (CgCoreConfig.geometry_emulation)
     // The pipeline path (pipeline.h, vk_pipe.cpp): no shader objects, or CgCoreConfig.pipelines. statics: the PS_* the
     // device cannot set dynamically (they are in the key)
@@ -785,5 +795,7 @@ void vk_pool_free(Vk *v);
 // vk_exec.cpp
 bool vk_execute(Vk *v, Batch &b);
 void vk_exec_free(Vk *v);
+IndirectDraws vk_normalize_indirect(Vk *v, VkCommandBuffer cb, uint64_t args, uint32_t draws, uint32_t stride,
+                                   uint32_t bytes, uint64_t count);
 
 }   // namespace cg

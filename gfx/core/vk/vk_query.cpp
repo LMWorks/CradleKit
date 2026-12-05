@@ -132,7 +132,7 @@ void vk_query_batch_begin(Vk *v, const Schedule &s, VkCommandBuffer cb) {
     for (const Item &it : s.items) {
         if (it.kind != IT_REC) continue;
         if (it.rec->op == CG_REC_DRAW || it.rec->op == CG_REC_DRAW_IDX || it.rec->op == CG_REC_DRAW_IDX_IND ||
-            it.rec->op == CG_REC_DRAW_MESH)
+            it.rec->op == CG_REC_DRAW_MESH || it.rec->op == CG_REC_DRAW_INDIRECT)
             draws.back()++;
         else if (it.rec->op == CG_REC_COUNTER) next.push_back(((const CgRecCounter *)(it.rec + 1))->op), draws.push_back(0);
     }

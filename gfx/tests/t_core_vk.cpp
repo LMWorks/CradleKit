@@ -1066,9 +1066,13 @@ void mesh_tests(int pipelines, int no_mesh) {
     CgStageCode pm[3] = {code_of(CG_STAGE_MESH, ma), code_of(CG_STAGE_FS, fa), code_of(CG_STAGE_MESH_PRIMITIVES, ph)};
     const uint32_t task1 = cg_core_program(c, p1, 3), task0 = cg_core_program(c, p0, 3), alone = cg_core_program(c, pm, 3);
     // indirect records: {1, 0} at R (raw, {x 1, y 0, z ...} would draw nothing), and draw counts 0 and 1
-    const uint64_t R = 3 << 20, N0 = R + 256, N1 = R + 260;
-    const uint32_t rec[2] = {1, 0}, one = 1;
-    memcpy(mem + R, rec, 8), memcpy(mem + N1, &one, 4);
+    const uint64_t R = 3 << 20, N0 = R + 256, N1 = R + 260, N2 = R + 264, M = R + 512;
+    const uint32_t rec[2] = {1, 0}, one = 1, two = 2;
+    memcpy(mem + R, rec, 8), memcpy(mem + N1, &one, 4), memcpy(mem + N2, &two, 4);
+    // A zero in any dimension makes a 3D record empty. Other words may retain old data.
+    const uint32_t mesh_args[][4] = {{0, UINT32_MAX, UINT32_MAX}, {UINT32_MAX, 0, UINT32_MAX},
+                                     {UINT32_MAX, UINT32_MAX, 0}, {1, 1, 1}};
+    memcpy(mem + M, mesh_args, sizeof mesh_args);
     dirty = 1;
     const uint8_t green[4] = {0, 255, 0, 255}, blue[4] = {0, 0, 255, 255};
     auto same = [](const uint8_t *a, const uint8_t *b, int alpha_tol) {
@@ -1083,6 +1087,11 @@ void mesh_tests(int pipelines, int no_mesh) {
         {alone, {CG_MESH_INDIRECT, 0, 0, 0, 4, 8, A(R), A(N0)}, 0, 255},   // a draw count of 0
         {alone, {CG_MESH_INDIRECT, 0, 0, 0, 4, 8, A(R), A(N1)}, 1, 128},   // and of 1
         {task1, {CG_MESH_DIRECT, 0, 0, 1, 1, 0, 0, 0}, 0, 255},     // no workgroups
+        {alone, {CG_MESH_INDIRECT_3D, 0, 0, 0, 1, 0, A(M), 0}, 0, 255},
+        {task1, {CG_MESH_INDIRECT_3D, 0, 0, 0, 1, 0, A(M + 16), 0}, 0, 255},
+        {alone, {CG_MESH_INDIRECT_3D, 0, 0, 0, 1, 0, A(M + 32), 0}, 0, 255},
+        {alone, {CG_MESH_INDIRECT_3D, 0, 0, 0, 4, 16, A(M), A(N2)}, 0, 255},
+        {alone, {CG_MESH_INDIRECT_3D, 0, 0, 0, 4, 16, A(M), 0}, 1, 128},
     };
     uint64_t drawn = 0, made = 0;
     for (const Case &k : cases) {
@@ -3021,7 +3030,8 @@ uint32_t pull_program(CgCore *c) {
 // over each other, whose colour comes from a second stream per instance with divisor 2 and base instance 1: both read
 // element 1 (element 2, a third colour, shows a divisor taken as 1)
 const uint8_t kLeft[2][4] = {{255, 128, 64, 255}, {10, 200, 30, 255}}, kRight[4] = {40, 80, 160, 255};
-void pull_scene(CgCore *c, uint32_t prog, bool indirect = false) {
+enum PullMode { PULL_DIRECT, PULL_INDEXED_INDIRECT, PULL_ARRAYS_INDIRECT, PULL_INDIRECT_COUNT, PULL_ARRAYS_INDIRECT_COUNT };
+void pull_scene(CgCore *c, uint32_t prog, PullMode mode = PULL_DIRECT) {
     const uint64_t VB = 3 << 20, IB = VB + 2048, IN = VB + 1024;
     struct V { float x, y, z; uint8_t c[4]; };
     V vtx[10] = {{-1, -1, 0, {}}, {0, -1, 0, {}}, {-1, 1, 0, {}}, {0, -1, 0, {}}, {0, 1, 0, {}}, {-1, 1, 0, {}},
@@ -3048,11 +3058,26 @@ void pull_scene(CgCore *c, uint32_t prog, bool indirect = false) {
     vst->first = 0, vst->n = 2, vst->stride[0] = 16, vst->stride[1] = 4, vst->divisor[1] = 2;
     CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
     vb->first = 0, vb->n = 2, vb->r[0] = CgRange{A(VB + 4), sizeof vtx}, vb->r[1] = CgRange{A(IN), sizeof inst};
-    CgRecDraw *d = r.put<CgRecDraw>(CG_REC_DRAW);
-    d->prim = 4, d->first = 0, d->count = 6, d->instances = 1;
+    if (mode == PULL_ARRAYS_INDIRECT || mode == PULL_ARRAYS_INDIRECT_COUNT) {
+        const uint64_t args = IB + 256, count = IB + 512;
+        const VkDrawIndirectCommand commands[] = {{0, 1472790528, 0, 0}, {6, 1, 0, 0}, {3, 1, 2, 0}};
+        CgRecUpdate *update = r.put<CgRecUpdate>(CG_REC_UPDATE, sizeof commands);
+        update->dst = A(args), update->size = sizeof commands;
+        memcpy(update + 1, commands, sizeof commands);
+        if (mode == PULL_ARRAYS_INDIRECT_COUNT) {
+            *r.put<CgRecFillBuf>(CG_REC_FILL_BUF) = {A(count), 4, 2, 0};
+            *r.put<CgRecDrawIndirect>(CG_REC_DRAW_INDIRECT) = {4, -1, 3, 0, 0, A(args), A(count)};
+        } else {
+            for (uint32_t i = 0; i < 2; ++i)
+                *r.put<CgRecDrawIndirect>(CG_REC_DRAW_INDIRECT) = {4, -1, 1, 0, 0, A(args + i * sizeof commands[0]), 0};
+        }
+    } else {
+        CgRecDraw *d = r.put<CgRecDraw>(CG_REC_DRAW);
+        d->prim = 4, d->first = 0, d->count = 6, d->instances = 1;
+    }
     va = r.put<CgRecVattr>(CG_REC_VATTR);
     va->first = 1, va->n = 1, va->a[0] = CgVattr{0x25, 0, 1};
-    if (indirect) {
+    if (mode == PULL_INDEXED_INDIRECT) {
         const uint64_t args = IB + 256;
         const VkDrawIndexedIndirectCommand commands[] = {{0, 1472790528, 15, 1048576, 0}, {6, 2, 0, 6, 0}};
         // Base instance zero with the binding advanced one element is the same as the direct draw below.
@@ -3065,6 +3090,18 @@ void pull_scene(CgCore *c, uint32_t prog, bool indirect = false) {
             auto *idx = r.put<CgRecDrawIdxInd>(CG_REC_DRAW_IDX_IND);
             *idx = {4, 1, A(IB), A(args + i * sizeof commands[0])};
         }
+    } else if (mode == PULL_INDIRECT_COUNT) {
+        const uint64_t args = IB + 260, count = IB + 512;
+        struct Padded { VkDrawIndexedIndirectCommand cmd; uint32_t pad[3]; };
+        const Padded commands[] = {{{0, 1472790528, 15, 1048576, 0}, {}}, {{6, 2, 0, 6, 0}, {}},
+                                   {{6, 1, 0, 0, 0}, {}}};
+        CgRecVbuf *instances = r.put<CgRecVbuf>(CG_REC_VBUF);
+        instances->first = 1, instances->n = 1, instances->r[0] = {A(IN + 4), sizeof inst - 4};
+        CgRecUpdate *upload = r.put<CgRecUpdate>(CG_REC_UPDATE, sizeof commands);
+        upload->dst = A(args), upload->size = sizeof commands;
+        memcpy(upload + 1, commands, sizeof commands);
+        *r.put<CgRecFillBuf>(CG_REC_FILL_BUF) = {A(count), 4, 2, 0};
+        *r.put<CgRecDrawIndirect>(CG_REC_DRAW_INDIRECT) = {4, 1, 3, sizeof(Padded), A(IB), A(args), A(count)};
     } else {
         CgRecDrawIdx *di = r.put<CgRecDrawIdx>(CG_REC_DRAW_IDX);
         di->prim = 4, di->index_type = 1, di->count = 6, di->base_vertex = 6, di->base_instance = 1, di->instances = 2;
@@ -3088,10 +3125,10 @@ CgCore *pull_core(int pipelines, int only, int sync, const char *cache,
 }
 
 // The scene through a core; its picture and the frame's counters
-int pull_run(CgCore *c, uint8_t *px, CgCoreFrameStats *st, bool indirect = false) {
+int pull_run(CgCore *c, uint8_t *px, CgCoreFrameStats *st, PullMode mode = PULL_DIRECT) {
     memset(mem, 0, MEM_BYTES);
     dirty = 1;
-    pull_scene(c, pull_program(c), indirect);
+    pull_scene(c, pull_program(c), mode);
     cg_core_stats(c, st, nullptr);
     CgImage i = image();
     CgView v = whole();
@@ -3114,14 +3151,22 @@ void indirect_zero_index_test() {
         VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
         VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12};
         cg::vkGetPhysicalDeviceFeatures2(physical, &f);
+        uint8_t direct[64 * 256], indirect[64 * 256];
+        CgCoreFrameStats st{};
+        T_CHECK(pull_run(c, direct, &st));
+        T_CHECK(pull_run(c, indirect, &st, PULL_ARRAYS_INDIRECT));
+        T_EQ_U64(memcmp(direct, indirect, sizeof direct), 0);
+        if (f.features.multiDrawIndirect)
+            for (PullMode mode : {PULL_INDIRECT_COUNT, PULL_ARRAYS_INDIRECT_COUNT}) {
+                T_CHECK(pull_run(c, indirect, &st, mode));
+                T_EQ_U64(memcmp(direct, indirect, sizeof direct), 0);
+                T_EQ_U64(st.draws_skipped, 0);
+            }
         if (f12.drawIndirectCount && props.limits.maxDrawIndirectCount == UINT32_MAX) {
-            uint8_t direct[64 * 256], indirect[64 * 256];
-            CgCoreFrameStats st{};
-            T_CHECK(pull_run(c, direct, &st));
             const auto draw = cg::vkCmdDrawIndexedIndirect;
             raw_indirect_draws = 0;
             cg::vkCmdDrawIndexedIndirect = observe_raw_indirect;
-            const int ok = pull_run(c, indirect, &st, true);
+            const int ok = pull_run(c, indirect, &st, PULL_INDEXED_INDIRECT);
             cg::vkCmdDrawIndexedIndirect = draw;
             T_CHECK(ok);
             T_EQ_U64(raw_indirect_draws.load(), 0);

@@ -172,6 +172,7 @@ static void summarise(StageSummary &ss, const CgShaderReflection *r) {
         for (int i = 0; i < 8; i++) ss.colors |= (uint32_t)(r->color_components[i] & 0xf) << (4 * i);
     for (uint32_t i = 0; i < r->pooled_count; i++) {
         const CgShaderResource &x = r->pooled[i];
+        ss.writes_images |= x.kind == CG_SHADER_RES_IMAGE && (x.flags & CG_SHADER_RES_WRITTEN);
         if (x.kind == CG_SHADER_RES_TEXTURE && x.bank == 2 && x.offset >= 0x20 && (x.offset - 0x20) % 8 == 0 &&
             (x.offset - 0x20) / 8 < CG_MAX_TEX && !(x.flags & CG_SHADER_RES_SECONDARY))
             ss.tex_mask |= 1u << ((x.offset - 0x20) / 8);

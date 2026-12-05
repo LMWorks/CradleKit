@@ -3762,6 +3762,76 @@ void submit_recorder_test(bool enable) {
     printf("t_core_vk: submit recorder %s: order, fence and retirement\n", enable ? "on" : "off");
 }
 
+PFN_vkCmdFillBuffer encode_fill;
+std::atomic<bool> encode_entered, encode_release;
+std::atomic<uint32_t> encode_thread;
+
+VKAPI_ATTR void VKAPI_CALL hold_encode(VkCommandBuffer cb, VkBuffer dst, VkDeviceSize off, VkDeviceSize bytes, uint32_t word) {
+    if (word == 0x12345678) {
+        encode_thread = plat_thread_id();
+        encode_entered.store(true, std::memory_order_release);
+        for (unsigned i = 0; i < 2000 && !encode_release.load(std::memory_order_acquire); i++) plat_sleep_ms(1);
+    }
+    encode_fill(cb, dst, off, bytes, word);
+}
+
+void encode_snapshot_test(bool enable) {
+    set_env("CG_VK_ASYNC_ENCODE", enable ? "1" : "0");
+    set_env("CG_VK_ASYNC_SUBMIT", "0");
+    CgCore *c = make_mem(CG_MEM_MIRROR, 0, written);
+    T_CHECK(c);
+    if (!c) return;
+    memset(mem, 0, MEM_BYTES);
+    const CgImage source = image();
+    CgImage dest = source;
+    dest.addr += 64 << 10;
+    memset(mem + IMG_OFF, 0x3b, source.size);
+    dirty = 1;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+
+    encode_fill = cg::vkCmdFillBuffer;
+    cg::vkCmdFillBuffer = hold_encode;
+    encode_entered = false;
+    encode_release = !enable;
+    encode_thread = 0;
+    const uint32_t producer = plat_thread_id();
+    r.start();
+    auto *fill = r.put<CgRecFillBuf>(CG_REC_FILL_BUF);
+    fill->dst = A(0), fill->size = 4, fill->value = 0x12345678;
+    update(4096, 64, 0xca);
+    auto *copy = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+    copy->src = A(4096), copy->dst = A(8192), copy->size = 64;
+    auto *texels = r.put<CgRecCopyImage>(CG_REC_COPY_I2I);
+    const CgRegion area = {0, 0, 0, 64, 64, 1};
+    texels->src = source, texels->dst = dest, texels->sv = texels->dv = whole();
+    texels->sr = texels->dr = area;
+    const uint64_t ticket = submit_nowait(c);
+    for (unsigned i = 0; i < 2000 && !encode_entered.load(std::memory_order_acquire); i++) plat_sleep_ms(1);
+    T_CHECK(encode_entered.load(std::memory_order_acquire));
+    T_CHECK((encode_thread.load() != producer) == enable);
+    if (enable) {
+        T_CHECK(!cg_core_fence_wait(c, ticket, 0));
+        T_EQ_U64(cg_core_fence_done(c), 0);
+        // The producer can recycle the input stream and write over a readback destination.
+        T_CHECK(cg_core_may_write_back(c, dest.addr, dest.size));
+        memset(r.buf, 0xdc, r.w.used);
+        memset(mem + 8192, 0x77, 16);
+        memset(mem + IMG_OFF, 0x94, source.size);
+    }
+    encode_release.store(true, std::memory_order_release);
+    T_CHECK(cg_core_fence_wait(c, ticket, 5000000000ull));
+    CgView view = whole();
+    uint8_t pixels[64 * 64 * 4] = {};
+    T_CHECK(cg_core_read_image(c, &dest, &view, &area, pixels, 64 * 4, sizeof pixels));
+    T_EQ_U64(pixels[0], 0x3b);
+    T_EQ_U64(pixels[sizeof pixels - 1], 0x3b);
+    cg_core_pool_remove_after(c, A(0), ticket);   // also joins the CPU encoder and retires its generation
+    cg::vkCmdFillBuffer = encode_fill;
+    for (unsigned b = 0; b < 64; b++) T_EQ_U64(mem[8192 + b], enable && b < 16 ? 0x77 : 0xca);
+    cg_core_destroy(c);
+    printf("t_core_vk: async encode %s: record ownership and readback baseline\n", enable ? "on" : "off");
+}
+
 // A directly backed pool returns its pages only after the GPU's writes reach them.
 void import_pool_remove_after_test() {
     CgCore *c = make_mem(CG_MEM_IMPORT, 0, written);
@@ -4914,9 +4984,16 @@ int main(void) {
     cg_core_destroy(probe);
     const char *async_env = getenv("CG_VK_ASYNC_SUBMIT");
     const std::string saved_async = async_env ? async_env : "";
+    const char *encode_env = getenv("CG_VK_ASYNC_ENCODE");
+    const std::string saved_encode = encode_env ? encode_env : "";
+    set_env("CG_VK_ASYNC_ENCODE", "0");
     submit_recorder_handoff_test();
+    set_env("CG_VK_ASYNC_ENCODE", saved_encode.empty() ? nullptr : saved_encode.c_str());
     submit_recorder_test(false);
     submit_recorder_test(true);
+    encode_snapshot_test(false);
+    encode_snapshot_test(true);
+    set_env("CG_VK_ASYNC_ENCODE", saved_encode.empty() ? nullptr : saved_encode.c_str());
     set_env("CG_VK_ASYNC_SUBMIT", saved_async.empty() ? nullptr : saved_async.c_str());
     memset(mem, 0, MEM_BYTES);
     dirty = 1;

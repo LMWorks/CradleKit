@@ -11,7 +11,7 @@ namespace cg {
 struct SubmitTrace {
     enum Metric {
         HANDOFF, RECORD, RECORDER_DELAY, END_COMMAND, DRIVER_SUBMIT, GPU_OBSERVED, EFFECTS, TO_PRESENT, PRESENT_INTERVAL,
-        GUEST_SUBMIT, GUEST_SYNC, GUEST_READBACK, GUEST_ACQUIRE, SURFACE_ACQUIRE, RECORDER_DRAIN, RECORDER_FULL, METRICS
+        GUEST_SUBMIT, GUEST_SYNC, GUEST_READBACK, GUEST_ACQUIRE, SURFACE_ACQUIRE, RECORDER_DRAIN, RECORDER_FULL, ENCODE_SNAPSHOT, ENCODE_QUEUE, ENCODE_WORK, METRICS
     };
 
     SubmitTrace();
@@ -24,6 +24,7 @@ struct SubmitTrace {
     void effects(uint64_t done);
     void present(uint64_t ticket, void (*log)(void *, const char *), void *user);
     void sample(Metric metric, uint64_t ns);
+    void encode_admission(size_t bytes, bool restricted, bool capacity);
 
 private:
     struct Ticket {
@@ -37,6 +38,8 @@ private:
     uint64_t gpu_done = 0, effects_done = 0, presented = 0, last_present = 0, frames = 0;
     uint64_t posted_parts = 0, inline_parts = 0, failed_parts = 0, early_returns = 0;
     unsigned peak_depth = 0;
+    uint64_t encode_jobs = 0, encode_bytes = 0, encode_fallback = 0;
+    uint64_t encode_restricted = 0, encode_capacity = 0;
 };
 
 }

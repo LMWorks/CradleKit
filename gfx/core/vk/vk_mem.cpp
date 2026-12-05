@@ -31,6 +31,7 @@
 #include <string.h>
 
 #include "vk_int.h"
+#include "vk_snapshot.h"
 
 namespace cg {
 
@@ -522,7 +523,7 @@ static int materialize_pool(Vk *v, PoolBuf &p, bool edit = false) {
         }
         for (uint64_t off = 0; off < p.size; off += chunk) {
             const uint64_t part = p.size - off < chunk ? p.size - off : chunk;
-            memcpy(ta.map, (const void *)(uintptr_t)(p.addr + off), part);
+            memcpy(ta.map, vk_encode_bytes(v, p.addr + off, part), part);
             VkCommandPool pool;
             VkCommandBuffer cb = vk_once_begin(v, &pool);
             VkBufferCopy c = {0, off, part};
@@ -1222,6 +1223,12 @@ static uint8_t rb_byte(const Vk::Readback &rb, uint64_t k) {
     return rb.is_fill ? (uint8_t)(rb.fill >> (8 * (k & 3))) : ((const uint8_t *)rb.map)[k];
 }
 
+static void rb_rebase(const Vk::Readback &rb, uint64_t dst, uint64_t size, uint8_t *snap) {
+    const uint64_t a = std::max(dst, rb.dst), e = std::min(dst + size, rb.dst + rb.size);
+    for (uint64_t b = a; b < e; b++)
+        if (snap[b - dst] == rb.snap[b - rb.dst]) snap[b - dst] = rb_byte(rb, b - rb.dst);
+}
+
 // rb's bytes into the guest pages, merged; the later readbacks (in GPU order after it) see its bytes as no CPU store
 static void rb_apply(Vk *v, Vk::Readback &rb, size_t i) {
     const uint64_t lo = rb.dst, hi = rb.dst + rb.size;
@@ -1260,10 +1267,11 @@ static void rb_apply(Vk *v, Vk::Readback &rb, size_t i) {
     // store for it (the GPU wrote them before its own, in order)
     for (size_t j = i + 1; j < v->readbacks.size(); j++) {
         Vk::Readback &l = v->readbacks[j];
-        const uint64_t a = l.dst > lo ? l.dst : lo, e = l.dst + l.size < hi ? l.dst + l.size : hi;
-        for (uint64_t b = a; b < e; b++)
-            if (l.snap[b - l.dst] == rb.snap[b - lo]) l.snap[b - l.dst] = rb_byte(rb, b - lo);
+        rb_rebase(rb, l.dst, l.size, l.snap.data());
     }
+    if (GuestSnapshot *pending = v->encode_readbacks)
+        for (const auto &s : pending->spans)
+            rb_rebase(rb, s.addr, s.end - s.addr, pending->bytes.data() + s.offset);
 }
 
 // The readbacks due: their batch's fence passed (done) or the part that carries them did (sdone, seq_tl)
@@ -1310,7 +1318,13 @@ static void rb_push(Vk *v, uint64_t dst, uint64_t size, uint64_t fence, void *ma
     Vk::Readback rb{dst, size, fence, v->cur_cb ? v->seq_submitted + 1 : UINT64_MAX, map, fill, is_fill, {}};
     if (!v->snap_free.empty()) rb.snap = std::move(v->snap_free.back()), v->snap_free.pop_back();
     rb.snap.resize(size);
-    memcpy(rb.snap.data(), (const void *)(uintptr_t)dst, size);
+    const uint8_t *before = v->encode_readbacks ? v->encode_readbacks->find(dst, size) : (const uint8_t *)(uintptr_t)dst;
+    if (!before) {
+        vk_log(v, "core: missing encoding readback baseline at %#llx (%llu bytes)",
+               (unsigned long long)dst, (unsigned long long)size);
+        abort();
+    }
+    memcpy(rb.snap.data(), before, size);
     v->readbacks.push_back(std::move(rb));
     __atomic_store_n(&v->has_readbacks, 1, __ATOMIC_RELEASE);
     plat_mutex_unlock(&v->rblock);

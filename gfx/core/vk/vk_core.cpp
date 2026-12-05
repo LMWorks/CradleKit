@@ -10,7 +10,8 @@ namespace cg {
 
 static Vk *V(void *s) { return (Vk *)s; }
 
-static void be_execute(void *self, Batch &b) { vk_execute(V(self), b); }
+static bool be_execute(void *self, Batch &b) { return vk_execute(V(self), b); }
+static void be_drain_encode(void *self) { vk_submit_drain(V(self)); }
 static int be_fence_failed(void *self, uint64_t value) {
     return vk_submit_failed(V(self), value);
 }
@@ -142,6 +143,7 @@ static void be_destroy(void *self) {
 }
 static void be_mem_info(void *self, CgCoreMemInfo *o) {
     Vk *v = V(self);
+    if (v->async_encode) vk_submit_drain(v);
     o->mode = (CgMemMode)v->mem_mode;
     for (const PoolBuf &p : v->pools) {
         if (p.kind == POOL_PLACED) o->pools_placed++;
@@ -202,6 +204,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->name = "vulkan", b->self = v;
     b->execute = be_execute, b->fence_done = be_fence_done, b->fence_wait = be_fence_wait, b->present = be_present;
     b->present_acquire = be_present_acquire;
+    b->drain_encode = be_drain_encode;
     b->fence_failed = be_fence_failed, b->set_submit_trace = be_submit_trace;
     b->read_image = be_read_image, b->pool_add = be_pool_add, b->pool_remove = be_pool_remove, b->written = be_written;
     b->pool_retire_stats = [](void *self) { return V(self)->pool_retire_stats; };

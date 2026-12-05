@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include "vk_int.h"
+#include "vk_snapshot.h"
 #include "vk_astc.h"
 
 namespace cg {
@@ -320,7 +321,7 @@ static std::string astc_key(Vk *v, const Img *im, uint32_t level, const LevelLay
     auto mix = [&](uint64_t x) {
         for (int i = 0; i < 8; i++, x >>= 8) h1 = (h1 ^ (x & 0xff)) * 0x100000001b3ull, h2 = (h2 ^ (x & 0xff)) * 0x1000193ull;
     };
-    const uint8_t *base = (const uint8_t *)(uintptr_t)im->d.addr;
+    const uint8_t *base = vk_encode_bytes(v, im->d.addr, im->d.size);
     for (uint32_t layer = 0; layer < nlayer; layer++) {
         const uint64_t *p = (const uint64_t *)(const void *)(base + (uint64_t)layer * im->d.layer_size + L.offset);
         for (uint64_t k = 0; k < L.size / 8; k++) {
@@ -449,7 +450,7 @@ void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im) {
         vk_barrier_all(cb);
         return;
     }
-    const uint8_t *base = (const uint8_t *)(uintptr_t)im->d.addr;
+    const uint8_t *base = vk_encode_bytes(v, im->d.addr, im->d.size);
     uint32_t levels = im->d.levels ? im->d.levels : 1;
     int is3d = im->d.target == 2;
     uint64_t bytes = 0;
@@ -624,6 +625,19 @@ static void wb_set(uint64_t *bits, uint64_t a, uint64_t n) {
     if (!n || a >= Vk::WB_LIMIT) return;
     const uint64_t e = a + n > Vk::WB_LIMIT || a + n < a ? Vk::WB_LIMIT : a + n;
     for (uint64_t g = a >> Vk::WB_SHIFT; g <= (e - 1) >> Vk::WB_SHIFT; g++) bits[g / 64] |= 1ull << (g % 64);
+}
+
+void vk_img_write_back_hint(Vk *v, const CgImage &img) {
+    if (!img.size || img.addr >= Vk::WB_LIMIT || vk_aspects(img.format) != VK_IMAGE_ASPECT_COLOR_BIT) return;
+    const PoolBuf *p = vk_mem_find(v, img.addr, img.size);
+    if (!p || !p->cpu_visible || p->no_cpu_write) return;
+    const uint64_t end = img.addr + std::min(img.size, Vk::WB_LIMIT - img.addr);
+    for (uint64_t g = img.addr >> Vk::WB_SHIFT; g <= (end - 1) >> Vk::WB_SHIFT; g++) {
+        const uint64_t bit = 1ull << (g % 64);
+        if (!(__atomic_load_n(v->wb_bits + g / 64, __ATOMIC_RELAXED) & bit))
+            __atomic_fetch_or(v->wb_bits + g / 64, bit, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&v->wb_any, 1, __ATOMIC_RELEASE);
 }
 
 // Before a batch is submitted: where a stale image (one this batch or an earlier one drew, not copied back yet) lies.

@@ -95,11 +95,21 @@ void SubmitTrace::sample(Metric metric, uint64_t ns) {
     plat_mutex_unlock(&mutex);
 }
 
+void SubmitTrace::encode_admission(size_t bytes, bool restricted, bool capacity) {
+    plat_mutex_lock(&mutex);
+    encode_jobs += !restricted && !capacity;
+    encode_bytes += bytes;
+    encode_fallback += restricted || capacity;
+    encode_restricted += restricted;
+    encode_capacity += capacity;
+    plat_mutex_unlock(&mutex);
+}
+
 void SubmitTrace::present(uint64_t id, void (*log)(void *, const char *), void *user) {
     static const char *const names[] = {
         "admission_to_owned", "admission_to_recorded", "recorder_queue", "end_command_buffer", "driver_submit",
         "submit_to_gpu_observed", "gpu_observed_to_effects", "admission_to_present", "present_interval",
-        "guest_submit", "guest_sync", "guest_readback", "guest_acquire", "surface_acquire", "recorder_drain", "recorder_full"
+        "guest_submit", "guest_sync", "guest_readback", "guest_acquire", "surface_acquire", "recorder_drain", "recorder_full", "encode_snapshot", "encode_queue", "encode_worker"
     };
     static_assert(sizeof names / sizeof *names == METRICS);
     const uint64_t now = plat_now_ns();
@@ -124,8 +134,18 @@ void SubmitTrace::present(uint64_t id, void (*log)(void *, const char *), void *
              (unsigned long long)(frames - 119), (unsigned long long)frames, (unsigned long long)posted_parts,
              (unsigned long long)inline_parts, (unsigned long long)failed_parts, peak_depth, (unsigned long long)early_returns);
     posted_parts = inline_parts = failed_parts = early_returns = peak_depth = 0;
+    char encode_line[256];
+    const bool have_encode = encode_jobs || encode_fallback;
+    if (have_encode) {
+        snprintf(encode_line, sizeof encode_line,
+                 "core: async encode batches %llu snapshot bytes %llu fallback %llu restricted %llu capacity %llu",
+                 (unsigned long long)encode_jobs, (unsigned long long)encode_bytes, (unsigned long long)encode_fallback,
+                 (unsigned long long)encode_restricted, (unsigned long long)encode_capacity);
+        encode_jobs = encode_bytes = encode_fallback = encode_restricted = encode_capacity = 0;
+    }
     plat_mutex_unlock(&mutex);
     log(user, line);
+    if (have_encode) log(user, encode_line);
     for (size_t i = 0; i < window.size(); ++i) {
         auto &values = window[i];
         if (values.empty()) continue;

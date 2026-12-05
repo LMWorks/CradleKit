@@ -13,13 +13,22 @@ struct SubmitPart {
     Cmd *cmd;
 };
 
+struct SubmitWork {
+    SubmitPart part{};
+    void (*encode)(Vk *, void *) = nullptr;
+    void *job = nullptr;
+    uint64_t queued = 0;
+};
+
+static thread_local Vk *recording_on;
+
 struct SubmitRecorder {
     static constexpr unsigned CAP = 8;
     Vk *v;
     PlatThread *thread = nullptr;
     PlatMutex mutex;
     PlatCond changed;
-    std::array<SubmitPart, CAP> parts{};
+    std::array<SubmitWork, CAP> work{};
     uint64_t posted = 0, issued = 0;
     bool stop = false;
 
@@ -188,13 +197,19 @@ static VkResult issue_part(Vk *v, const SubmitPart &part) {
 
 static void recorder_main(void *arg) {
     SubmitRecorder &r = *(SubmitRecorder *)arg;
+    recording_on = r.v;
     plat_mutex_lock(&r.mutex);
     for (;;) {
         while (r.issued == r.posted && !r.stop) plat_cond_wait(&r.changed, &r.mutex);
         if (r.issued == r.posted && r.stop) break;
-        const SubmitPart part = r.parts[r.issued % r.CAP];
+        const SubmitWork job = r.work[r.issued % r.CAP];
         plat_mutex_unlock(&r.mutex);
-        issue_part(r.v, part);
+        if (job.encode) {
+            if (job.queued) r.v->submit_trace->sample(SubmitTrace::ENCODE_QUEUE, plat_now_ns() - job.queued);
+            job.encode(r.v, job.job);
+        } else {
+            issue_part(r.v, job.part);
+        }
         plat_mutex_lock(&r.mutex);
         ++r.issued;
         plat_cond_broadcast(&r.changed);
@@ -203,8 +218,11 @@ static void recorder_main(void *arg) {
 }
 
 void vk_submit_start(Vk *v) {
-    const char *enabled = getenv("CG_VK_ASYNC_SUBMIT");
-    if (!enabled || strcmp(enabled, "1")) return;
+    const char *parts = getenv("CG_VK_ASYNC_SUBMIT");
+    const char *encode = getenv("CG_VK_ASYNC_ENCODE");
+    const bool async_parts = parts && !strcmp(parts, "1");
+    const bool async_encode = encode && !strcmp(encode, "1");
+    if (!async_parts && !async_encode) return;
     if (v->cfg && v->cfg->no_async_submit) {
         vk_log(v, "core: front end requested inline command submission");
         return;
@@ -214,19 +232,23 @@ void vk_submit_start(Vk *v) {
         return;
     }
     auto *r = new SubmitRecorder(v);
-    r->thread = plat_thread_new_ex(recorder_main, r, "cg-submit", 512 << 10);
+    r->thread = plat_thread_new_ex(recorder_main, r, "cg-submit", async_encode ? 8u << 20 : 512u << 10);
     if (!r->thread) {
         delete r;
         vk_log(v, "core: asynchronous command submission thread could not start");
         return;
     }
     v->submit_recorder = r;
-    vk_log(v, "core: asynchronous command submission enabled (up to %u parts in the CPU queue)", r->CAP);
+    v->async_parts = async_parts, v->async_encode = async_encode;
+    if (async_parts)
+        vk_log(v, "core: asynchronous command submission enabled (up to %u parts in the CPU queue)", r->CAP);
+    if (async_encode)
+        vk_log(v, "core: asynchronous encoding enabled (one prepared batch ahead of the producer)");
 }
 
 void vk_submit_drain(Vk *v) {
     SubmitRecorder *r = v->submit_recorder;
-    if (!r) return;
+    if (!r || recording_on == v) return;
     plat_mutex_lock(&r->mutex);
     const uint64_t target = r->posted;
     const uint64_t start = v->submit_trace && r->issued < target ? plat_now_ns() : 0;
@@ -248,25 +270,36 @@ void vk_submit_stop(Vk *v) {
     delete r;
 }
 
-VkResult vk_submit_part(Vk *v, Cmd &cmd, uint64_t fence, bool inline_part) {
+static void enqueue(Vk *v, SubmitWork job) {
     SubmitRecorder *r = v->submit_recorder;
     SubmitTrace *trace = v->submit_trace;
-    SubmitPart part{cmd.cb, cmd.seq, fence, cmd.fence, 0, &cmd};
-    if (!r || inline_part) {
-        vk_submit_drain(v);
-        return issue_part(v, part);
-    }
     plat_mutex_lock(&r->mutex);
     const uint64_t start = trace && r->posted - r->issued == r->CAP ? plat_now_ns() : 0;
     while (r->posted - r->issued == r->CAP) plat_cond_wait(&r->changed, &r->mutex);
     if (trace) {
-        part.queued = plat_now_ns();
-        if (start) trace->sample(SubmitTrace::RECORDER_FULL, part.queued - start);
-        trace->posted((unsigned)(r->posted - r->issued + 1));
+        job.queued = plat_now_ns();
+        if (start) trace->sample(SubmitTrace::RECORDER_FULL, job.queued - start);
+        if (!job.encode) {
+            job.part.queued = job.queued;
+            trace->posted((unsigned)(r->posted - r->issued + 1));
+        }
     }
-    r->parts[r->posted++ % r->CAP] = part;
+    r->work[r->posted++ % r->CAP] = job;
     plat_cond_broadcast(&r->changed);
     plat_mutex_unlock(&r->mutex);
+}
+
+void vk_submit_encode(Vk *v, void (*run)(Vk *, void *), void *job) {
+    enqueue(v, {{}, run, job, 0});
+}
+
+VkResult vk_submit_part(Vk *v, Cmd &cmd, uint64_t fence, bool inline_part) {
+    SubmitPart part{cmd.cb, cmd.seq, fence, cmd.fence, 0, &cmd};
+    if (!v->async_parts || inline_part || recording_on == v) {
+        vk_submit_drain(v);
+        return issue_part(v, part);
+    }
+    enqueue(v, {part});
     return VK_SUCCESS;
 }
 

@@ -78,6 +78,8 @@ VkFormat vk_vertex_format(uint32_t nvn_format);
 VkImageAspectFlags vk_aspects(uint32_t nvn_format);
 struct Vk;
 struct SubmitRecorder;
+struct GuestSnapshot;
+struct EncodeJob;
 VkFormat vk_format_dev(const Vk *v, uint32_t nvn_format);   // vk_format with the device's stand-ins (no D24 on Apple)
 
 // ---- device memory (sub-allocated from per-kind blocks in vk_dev.cpp, dedicated above threshold)
@@ -310,6 +312,10 @@ struct Vk {
     int64_t prof_open = -1;
     std::unordered_map<uint32_t, ProfAcc> prof_acc;
     SubmitRecorder *submit_recorder = nullptr;
+    bool async_parts = false, async_encode = false;
+    EncodeJob *encode_job = nullptr;
+    const GuestSnapshot *encode_bytes = nullptr;
+    GuestSnapshot *encode_readbacks = nullptr;   // under rblock
     SubmitTrace *submit_trace = nullptr;
     PlatMutex submit_fail_lock = PLAT_MUTEX_INIT;
     std::unordered_map<uint64_t, uint64_t> failed_batches;   // ticket -> first dropped part
@@ -629,6 +635,7 @@ VkResult vk_cmd_submit(Vk *v, uint64_t fence, bool inline_part = false);
 void vk_submit_start(Vk *v);
 void vk_submit_stop(Vk *v);
 void vk_submit_drain(Vk *v);
+void vk_submit_encode(Vk *v, void (*run)(Vk *, void *), void *job);
 VkResult vk_submit_part(Vk *v, Cmd &cmd, uint64_t fence, bool inline_part);
 void vk_initial_layout(Vk *v, VkCommandBuffer cb, const VkImageMemoryBarrier2 &barrier);
 bool vk_submit_failed(Vk *v, uint64_t batch);
@@ -683,6 +690,7 @@ inline void vk_img_gpu_wrote(Vk *v, Img *im, int level = -1) {
     im->gpu_levels |= level < 0 || level > 31 ? ~0u : 1u << level;
     if (v->batch) im->wb_fence = v->batch->fence;
 }
+void vk_img_write_back_hint(Vk *v, const CgImage &img);   // before handing a potential writer to the encoder
 void vk_img_write_back_mark(Vk *v);                            // the images vk_img_write_back may copy, into wb_bits
 int vk_may_write_back(const Vk *v, uint64_t addr, uint64_t size);   // 0: no such image there (any thread, no lock)
 void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size);   // GPU-written colour images into their storage
@@ -733,7 +741,7 @@ void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<VkBuff
 void vk_pool_free(Vk *v);
 
 // vk_exec.cpp
-void vk_execute(Vk *v, Batch &b);
+bool vk_execute(Vk *v, Batch &b);
 void vk_exec_free(Vk *v);
 
 }   // namespace cg

@@ -218,6 +218,18 @@ or draining it. The submit-phase profile attributes driver time and first queue 
 Diagnostic frame dumps, staging flushes that immediately need queue idle, and HOS with `CORE_GPU_ORDER=0`
 use inline submission. The switch defaults to off.
 
+`CG_VK_ASYNC_ENCODE=1` moves encoding of eligible prepared MIRROR batches onto the same ordered worker. It
+defaults to off and can be used independently of `CG_VK_ASYNC_SUBMIT`. The producer still builds passes, captures
+dirty pages into staging, applies descriptors and prepares the initial images. It gives the worker copies of the
+scheduled records, CPU-read bank and index data, any late upload data, and the baseline bytes for merging
+readbacks. The combined snapshot is limited to 16 MiB. Frame dumps, upscaling, ranges with GPU readbacks that
+can change the encoder's inputs, unreadable ranges, and snapshots beyond the budget use inline encoding.
+
+The encoder holds one prepared batch's pool, mapping and descriptor generation. The next core operation that
+needs to change or inspect that state joins the CPU job. GPU work can remain in flight and uses the existing
+retirement markers. Presents join the encoder before submitting the copy. The async profile records snapshot
+cost and bytes, fallback counts, queue age, worker encoding time and drain waits.
+
 Device memory for everything else (copies, images, staging, the page table's slabs) comes from a block
 sub-allocator (`vk_alloc`/`vk_free`, vk_dev.cpp): objects up to half a block come from 16 MiB device-local or 4 MiB
 host-visible blocks per memory type (and buffer-device-address, mapped, optimal-tiling kind), larger ones get a

@@ -43,6 +43,8 @@ struct CgCore {
     Programs *progs = nullptr;
     std::vector<const ProgramSummary *> batch_programs;
     Schedule sched;
+    Batch batch{};
+    bool encoding = false;
     BuildState bstate;
     Backend *be = nullptr;
     std::atomic<uint64_t> fence{0}, fence_cpu{0};   // admitted ticket and null-device completion
@@ -345,6 +347,29 @@ static void dump_passes(CgCore *c, uint64_t batch) {
 const Bindless &cg::core_bindless(CgCore *c) { return c->bt; }
 VirtStats cg::core_virt_stats(CgCore *c) { return c->virt_st; }
 
+static void add_batch_stats(CgCoreFrameStats &f, const Batch &b) {
+    f.draws_skipped += b.draws_skipped, f.upload_bytes += b.upload_bytes, f.upload_pages += b.upload_pages;
+    f.texture_uploads += b.texture_uploads, f.texture_upload_bytes += b.texture_upload_bytes;
+    f.barriers += b.barriers, f.barriers_saved += b.barriers_saved, f.gpu_ns += b.gpu_ns;
+    f.astc_uploads += b.astc_uploads, f.astc_bc_uploads += b.astc_bc_uploads, f.astc_cache_hits += b.astc_cache_hits;
+    f.astc_cache_misses += b.astc_cache_misses, f.astc_upload_ns += b.astc_upload_ns;
+    f.pipeline_waits += b.pipeline_waits, f.pipeline_wait_ns += b.pipeline_wait_ns;
+    f.gs_draws += b.gs_draws, f.gs_primitives += b.gs_primitives, f.gs_skipped += b.gs_skipped;
+    f.gs_batched += b.gs_batched;
+    f.standin_draws += b.standin_draws;
+    f.mesh_draws += b.mesh_draws, f.mesh_skipped += b.mesh_skipped;
+    f.readbacks_dropped += b.readbacks_dropped;
+    f.alloc_retries_skipped += b.alloc_retries_skipped;
+}
+
+// Hand back the schedule, encoder state and its resource generation before editing any of them.
+static void core_drain_encode(CgCore *c) {
+    if (!c->encoding) return;
+    c->be->drain_encode(c->be->self);
+    add_batch_stats(c->frame, c->batch);
+    c->encoding = false;
+}
+
 extern "C" {
 
 void cg_core_mem_info(CgCore *c, CgCoreMemInfo *out) {
@@ -444,6 +469,7 @@ int cg_core_write_translation_profile(CgCore *c, const char *path) {
 
 void cg_core_destroy(CgCore *c) {
     if (!c) return;
+    core_drain_encode(c);
     if (c->prebuild_thread) {   // (a background prebuild stops at its next entry)
         c->prebuild_quit = 1;
         plat_thread_join(c->prebuild_thread);
@@ -496,6 +522,7 @@ static void virt_changed(CgCore *c, const std::vector<CgRange> &rs) {
 }
 
 int cg_core_pool_map(CgCore *c, const CgPoolMapping *m, int n) {
+    core_drain_encode(c);
     plat_mutex_lock(&c->virt.lock);
     if (!c->virt.check(m, n)) {
         plat_mutex_unlock(&c->virt.lock);
@@ -524,6 +551,7 @@ void *cg_core_pool_prepare(CgCore *c, uint64_t addr, uint64_t size, uint32_t fla
     return c->be->pool_prepare(c->be->self, addr, size, flags);
 }
 int cg_core_pool_add_prepared(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags, void *prepared) {
+    core_drain_encode(c);
     if (flags & CG_POOL_VIRTUAL) {   // no memory of its own: the core's map alone
         plat_mutex_lock(&c->virt.lock);
         c->virt.pool_add(addr, size, flags);
@@ -541,10 +569,12 @@ int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible) {
     return cg_core_pool_add_flags(c, addr, size, cpu_visible ? CG_POOL_CPU_VISIBLE : 0u);
 }
 uint64_t cg_core_pool_remove_fence(CgCore *c, uint64_t addr) {
+    core_drain_encode(c);
     return c->be && c->be->pool_remove_fence ? c->be->pool_remove_fence(c->be->self, addr) : 0;
 }
 void cg_core_pool_remove(CgCore *c, uint64_t addr) { cg_core_pool_remove_after(c, addr, UINT64_MAX); }
 void cg_core_pool_remove_after(CgCore *c, uint64_t addr, uint64_t fence) {
+    core_drain_encode(c);
     std::vector<CgRange> rs;
     plat_mutex_lock(&c->virt.lock);
     if (const VirtMap::Pool *v = c->virt.pool_of(addr); v && v->addr == addr) {   // a virtual pool: its pages unmapped
@@ -573,21 +603,26 @@ void cg_core_memory_changing(CgCore *c, uint64_t addr, uint64_t size) {
 }
 
 void cg_core_write_back(CgCore *c, uint64_t addr, uint64_t size) {
+    core_drain_encode(c);
     if (c->be && c->be->write_back) c->be->write_back(c->be->self, addr, size);
 }
 
 uint64_t cg_core_gpu_images(CgCore *c, CgCoreImageFn fn, void *u, uint64_t *skipped) {
+    core_drain_encode(c);
     if (skipped) *skipped = 0;
     return c->be && c->be->gpu_images ? c->be->gpu_images(c->be->self, fn, u, skipped) : 0;
 }
 int cg_core_restore_image(CgCore *c, const CgImage *img, uint32_t levels, const uint8_t *texels, uint64_t n) {
+    core_drain_encode(c);
     return c->be && c->be->restore_image ? c->be->restore_image(c->be->self, img, levels, texels, n) : 0;
 }
 
 uint64_t cg_core_gpu_pools(CgCore *c, CgCorePoolFn fn, void *u) {
+    core_drain_encode(c);
     return c->be && c->be->gpu_pools ? c->be->gpu_pools(c->be->self, fn, u) : 0;
 }
 int cg_core_pool_restore(CgCore *c, uint64_t pool, uint64_t offset, const uint8_t *bytes, uint64_t n) {
+    core_drain_encode(c);
     return c->be && c->be->pool_restore ? c->be->pool_restore(c->be->self, pool, offset, bytes, n) : 0;
 }
 
@@ -597,6 +632,7 @@ int cg_core_may_write_back(CgCore *c, uint64_t addr, uint64_t size) {
 }
 
 void cg_core_texture(CgCore *c, uint32_t id, const CgImage *img, const CgView *view) {
+    core_drain_encode(c);
     if (c->virt.pools.empty()) {
         c->bt.set_texture(id, img, view);
         return;
@@ -617,7 +653,10 @@ void cg_core_texture(CgCore *c, uint32_t id, const CgImage *img, const CgView *v
     c->bt.set_texture(id, &r, view);
     virt_note(c);
 }
-void cg_core_sampler(CgCore *c, uint32_t id, const CgSampler *s) { c->bt.set_sampler(id, s); }
+void cg_core_sampler(CgCore *c, uint32_t id, const CgSampler *s) {
+    core_drain_encode(c);
+    c->bt.set_sampler(id, s);
+}
 
 uint32_t cg_core_program(CgCore *c, const CgStageCode *stages, int n) { return programs_add(c->progs, stages, n); }
 void cg_core_depth_mode(CgCore *c, int near_is_zero) { programs_depth_mode(c->progs, near_is_zero); }
@@ -628,6 +667,7 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes,
 }
 
 uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *bytes_in, int n, uint64_t admission_ns) {
+    core_drain_encode(c);
     const uint64_t v = ++c->fence;
     if (c->ticket_trace) {
         const uint64_t now = plat_now_ns();
@@ -663,7 +703,7 @@ uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *
         SubmitPhase phase(SM_PASS);
         build_passes(env, &c->bstate, recs, bytes, n, &c->sched);
     }
-    const Schedule &s = c->sched;
+    Schedule &s = c->sched;
     CgCoreFrameStats &f = c->frame;
     f.submits++;
     for (int i = 0; i < n; i++) f.records += bytes[i];
@@ -679,24 +719,14 @@ uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *
     f.clears_folded += s.clears_folded;
     if (c->scratch && s.scratch_used) c->scratch_fence[slot] = v, c->scratch_slot = (slot + 1) % SCRATCH_SLOTS;
     if (c->be) {
-        Batch b;
-        memset(&b, 0, sizeof b);
+        Batch &b = c->batch;
+        b = {};
         b.s = &s, b.bt = &c->bt, b.progs = c->progs, b.manifest = c->manifest, b.sync = c->cfg.sync_pipelines, b.fence = v;
+        b.summaries = &c->batch_programs;
         b.trace = c->cfg.dump_frame && c->cfg.dump_frame == c->total.frames + 1;
-        c->be->execute(c->be->self, b);
-        if (c->cfg.dump_frame && c->cfg.dump_frame == c->total.frames + 1) dump_passes(c, f.submits);
-        f.draws_skipped += b.draws_skipped, f.upload_bytes += b.upload_bytes, f.upload_pages += b.upload_pages;
-        f.texture_uploads += b.texture_uploads, f.texture_upload_bytes += b.texture_upload_bytes;
-        f.barriers += b.barriers, f.barriers_saved += b.barriers_saved, f.gpu_ns += b.gpu_ns;
-        f.astc_uploads += b.astc_uploads, f.astc_bc_uploads += b.astc_bc_uploads, f.astc_cache_hits += b.astc_cache_hits;
-        f.astc_cache_misses += b.astc_cache_misses, f.astc_upload_ns += b.astc_upload_ns;
-        f.pipeline_waits += b.pipeline_waits, f.pipeline_wait_ns += b.pipeline_wait_ns;
-        f.gs_draws += b.gs_draws, f.gs_primitives += b.gs_primitives, f.gs_skipped += b.gs_skipped;
-        f.gs_batched += b.gs_batched;
-        f.standin_draws += b.standin_draws;
-        f.mesh_draws += b.mesh_draws, f.mesh_skipped += b.mesh_skipped;
-        f.readbacks_dropped += b.readbacks_dropped;
-        f.alloc_retries_skipped += b.alloc_retries_skipped;
+        c->encoding = c->be->execute(c->be->self, b);
+        if (!c->encoding && c->cfg.dump_frame && c->cfg.dump_frame == c->total.frames + 1) dump_passes(c, f.submits);
+        if (!c->encoding) add_batch_stats(c->frame, b);
     } else {
         if (c->ticket_trace) {
             const uint64_t now = plat_now_ns();
@@ -705,7 +735,7 @@ uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *
         }
         c->fence_cpu = v;
     }
-    if (c->submit_window) {
+    if (submit_sample) {
         submit_sample->enter(SM_SUBMIT);
         submit_sample = nullptr;
     }
@@ -800,6 +830,7 @@ void cg_core_present_acquire(CgCore *c) {
 }
 
 void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
+    core_drain_encode(c);
     CgImage vimg;
     if (img && c->virt.has(img->addr)) {
         vimg = *img;
@@ -864,6 +895,7 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
 
 int cg_core_read_image(CgCore *c, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
                        uint64_t row_bytes, uint64_t img_bytes) {
+    core_drain_encode(c);
     CgImage vimg;
     if (img && c->virt.has(img->addr)) {
         vimg = *img;

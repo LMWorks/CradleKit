@@ -9,6 +9,7 @@
 
 #include "vk_int.h"
 #include "vk_vertex.h"
+#include "vk_snapshot.h"
 #include "../submit_trace.h"
 
 namespace cg {
@@ -698,8 +699,9 @@ int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDescripto
         const CgRange &u = e.s.ubo[ss][res.bank - 3];
         const PoolBuf *pb = u.size >= (uint64_t)res.offset + 12 ? vk_mem_find(e.v, u.addr + res.offset, 12) : nullptr;
         if (!pb || !pb->cpu_visible) return 0;
-        memcpy(&addr, (const void *)(uintptr_t)(u.addr + res.offset), 8);
-        memcpy(&size, (const void *)(uintptr_t)(u.addr + res.offset + 8), 4);
+        const uint8_t *bytes = vk_encode_bytes(e.v, u.addr + res.offset, 12);
+        memcpy(&addr, bytes, 8);
+        memcpy(&size, bytes + 8, 4);
     } else {
         return 0;
     }
@@ -1262,7 +1264,7 @@ int gs_prepare(Enc &e, const CgRecHdr *h, Program *p, int prim, GsDraw &g) {
             e.unsupported++, e.b->draws_skipped++, e.b->gs_skipped++;
             return 0;
         }
-        indices = (const void *)(uintptr_t)d->ibuf;
+        indices = vk_encode_bytes(v, d->ibuf, (uint64_t)d->count * size);
     }
     uint32_t top = 0;
     if (!gs_vertices(h, indices, e.s.restart, vx, &top) || !gs_assemble(prim, vx.data(), vx.size(), list, e.s.restart) ||
@@ -1564,7 +1566,7 @@ static int64_t handle_word(const HandleOf &h, uint32_t bank, uint64_t off) {
     const PoolBuf *pb = h.e->profile ? vk_mem_handle_pool(h.e->v, u.addr + off, 4, *h.e->profile)
                                     : vk_mem_find(h.e->v, u.addr + off, 4);
     if (!pb || !pb->cpu_visible) return -1;
-    memcpy(&w, (const void *)(uintptr_t)(u.addr + off), 4);
+    memcpy(&w, vk_encode_bytes(h.e->v, u.addr + off, 4), 4);
     if (h.e->profile) h.e->profile->value[SM_HANDLE_WORDS]++;
     return w;
 }
@@ -2506,7 +2508,246 @@ void prepare_images(Enc &e, const Schedule &s) {
 
 }   // namespace
 
+struct EncodeJob {
+    Enc encoder;
+    GuestSnapshot guest, readbacks;
+    std::vector<CgRange> input_ranges, banks, readback_ranges;
+    std::vector<const CgImage *> image_writes;
+    std::vector<uint64_t> records;
+};
+
+// Read-only buffers can have individual bank words in different pools.
+static void snapshot_bank(Vk *v, std::vector<CgRange> &out, const CgRange &r) {
+    if (!r.size || r.size > UINT64_MAX - r.addr) return;
+    if (const PoolBuf *p = vk_mem_find(v, r.addr, r.size); p && p->cpu_visible) {
+        out.push_back(r);
+        return;
+    }
+    for (const PoolBuf &p : v->pools) {
+        if (p.addr >= r.addr + r.size) break;
+        const uint64_t lo = std::max(p.addr, r.addr);
+        const uint64_t hi = std::min(p.addr + p.size, r.addr + r.size);
+        if (p.cpu_visible && lo < hi) out.push_back({lo, hi - lo});
+    }
+}
+
+static bool snapshot_texels(Vk *v, EncodeJob &job, const CgImage &img) {
+    const PoolBuf *p = vk_mem_find(v, img.addr, img.size);
+    if (!p || !p->cpu_visible || vk_aspects(img.format) != VK_IMAGE_ASPECT_COLOR_BIT) return true;
+    auto old = v->imgs.find(cg_image_key(&img));
+    if (old != v->imgs.end() && !old->second->dirty) {
+        old->second->last_frame = v->frame_seq;   // keep the clean image through this batch
+        return true;
+    }
+    uint64_t layers = img.target == 2 ? 1 : img.target == 3 ? img.height : img.layers;
+    layers = std::max<uint64_t>(layers, 1);
+    if (img.layer_size && layers - 1 > img.size / img.layer_size) return false;
+    const uint64_t layer = (layers - 1) * img.layer_size;
+    for (uint32_t l = 0; l < std::max<uint32_t>(img.levels, 1); l++) {
+        LevelLayout L;
+        if (!level_layout(&img, l, &L)) break;
+        if (L.offset > img.size - layer || L.size > img.size - layer - L.offset) return false;
+    }
+    job.input_ranges.push_back({img.addr, img.size});
+    return true;
+}
+
+static void snapshot_readback(Vk *v, EncodeJob &job, uint64_t addr, uint64_t size) {
+    const PoolBuf *p = size ? vk_mem_find(v, addr, size) : nullptr;
+    if (p && p->cpu_visible && p->kind == POOL_COPY) job.readback_ranges.push_back({addr, size});
+}
+
+static void encode_batch(Enc &e);
+
+static void run_encode(Vk *v, void *arg) {
+    auto &job = *static_cast<EncodeJob *>(arg);
+    const uint64_t start = v->submit_trace ? plat_now_ns() : 0;
+    submit_sample = job.encoder.profile;
+    const uint64_t previous_encode = submit_sample ? submit_sample->value[SM_ENCODE] : 0;
+    if (submit_sample) {
+        submit_sample->since = plat_now_ns();   // queue delay is separate from recording time
+        submit_sample->phase = SM_ENCODE;
+    }
+    v->encode_bytes = &job.guest;
+    encode_batch(job.encoder);
+    v->encode_bytes = nullptr;
+    plat_mutex_lock(&v->rblock);
+    v->encode_readbacks = nullptr;
+    plat_mutex_unlock(&v->rblock);
+    if (submit_sample) submit_sample->enter(SM_SUBMIT);
+    if (start) v->submit_trace->sample(SubmitTrace::ENCODE_WORK, submit_sample ?
+                                      submit_sample->value[SM_ENCODE] - previous_encode : plat_now_ns() - start);
+    submit_sample = nullptr;
+}
+
+enum class EncodeAdmission { Queued, Restricted, Capacity };
+
+static bool may_store_image(const Batch &b, uint32_t program) {
+    if (!program) return false;
+    if (!b.summaries || program >= b.summaries->size()) return true;
+    const ProgramSummary *p = (*b.summaries)[program];
+    if (!p || !__atomic_load_n(&p->ready, __ATOMIC_ACQUIRE)) return true;
+    for (const StageSummary &stage : p->st)
+        if (stage.writes_images) return true;
+    return false;
+}
+
+static EncodeAdmission defer_encode(Enc &e) {
+    Vk *v = e.v;
+    if (e.b->trace) return EncodeAdmission::Restricted;
+    if (!v->encode_job) v->encode_job = new EncodeJob{};
+    EncodeJob &job = *v->encode_job;
+    auto &inputs = job.input_ranges;
+    inputs.clear();
+    job.banks.clear();
+    job.readback_ranges.clear();
+    job.image_writes.clear();
+    constexpr size_t budget = 16u << 20;
+    size_t record_bytes = 0;
+    bool shader_work = false, image_storage = false;
+    bool draw_stores = may_store_image(*e.b, e.s.program);
+    bool dispatch_stores = may_store_image(*e.b, e.s.cprogram);
+    for (const Item &it : e.b->s->items) {
+        if (it.kind != IT_REC) continue;
+        const CgRecHdr &h = *it.rec;
+        const size_t size = ((size_t)h.size + 7) & ~size_t(7);
+        if (size > budget - record_bytes) return EncodeAdmission::Capacity;
+        record_bytes += size;
+        const void *data = &h + 1;
+        switch (h.op) {
+        case CG_REC_PROGRAM: {
+            const auto &r = *static_cast<const CgRecProgram *>(data);
+            if (r.stages == CG_PROGRAM_COMPUTE) dispatch_stores = may_store_image(*e.b, r.program);
+            else draw_stores = may_store_image(*e.b, r.program);
+            break;
+        }
+        case CG_REC_UBO:
+            job.banks.push_back(static_cast<const CgRecBuf *>(data)->r);
+            break;
+        case CG_REC_DRAW_IDX: {
+            const auto &d = *static_cast<const CgRecDrawIdx *>(data);
+            if (v->emulate_gs && d.count > 0) {
+                const uint64_t size = (uint64_t)d.count * (d.index_type == 2 ? 4 : d.index_type == 1 ? 2 : 1);
+                const PoolBuf *p = vk_mem_find(v, d.ibuf, size);
+                if (p && p->cpu_visible) inputs.push_back({d.ibuf, size});
+            }
+            shader_work = true;
+            image_storage |= draw_stores;
+            break;
+        }
+        case CG_REC_DRAW: case CG_REC_DRAW_IDX_IND: case CG_REC_DRAW_MESH:
+            shader_work = true;
+            image_storage |= draw_stores;
+            break;
+        case CG_REC_DISPATCH:
+            shader_work = true;
+            image_storage |= dispatch_stores;
+            break;
+        case CG_REC_UPDATE: {
+            const auto &r = *static_cast<const CgRecUpdate *>(data);
+            snapshot_readback(v, job, r.dst, r.size);
+            break;
+        }
+        case CG_REC_COPY_BUF: {
+            const auto &r = *static_cast<const CgRecCopyBuf *>(data);
+            snapshot_readback(v, job, r.dst, r.size);
+            break;
+        }
+        case CG_REC_FILL_BUF: {
+            const auto &r = *static_cast<const CgRecFillBuf *>(data);
+            snapshot_readback(v, job, r.dst, r.size);
+            break;
+        }
+        case CG_REC_COPY_B2I: {
+            const auto &r = *static_cast<const CgRecCopyBufImage *>(data);
+            if (!snapshot_texels(v, job, r.img)) return EncodeAdmission::Restricted;
+            job.image_writes.push_back(&r.img);
+            break;
+        }
+        case CG_REC_COPY_I2I: {
+            const auto &r = *static_cast<const CgRecCopyImage *>(data);
+            if (!snapshot_texels(v, job, r.src) || !snapshot_texels(v, job, r.dst)) return EncodeAdmission::Restricted;
+            job.image_writes.push_back(&r.dst);
+            break;
+        }
+        case CG_REC_CLEAR_IMAGE: {
+            const auto &r = *static_cast<const CgRecClearImage *>(data);
+            if (!snapshot_texels(v, job, r.img)) return EncodeAdmission::Restricted;
+            job.image_writes.push_back(&r.img);
+            break;
+        }
+        case CG_REC_UPSCALE:
+            return EncodeAdmission::Restricted;
+        }
+    }
+    if (shader_work) {
+        for (const auto &stage : e.s.ubo)
+            for (const CgRange &range : stage) snapshot_bank(v, inputs, range);
+        for (const CgRange &r : job.banks) snapshot_bank(v, inputs, r);
+    }
+    if (!job.guest.plan(inputs, budget - record_bytes)) return EncodeAdmission::Capacity;
+    // Preserve inline visibility when a GPU write can change bytes the CPU encoder will inspect.
+    for (const CgRange &r : job.readback_ranges)
+        if (job.guest.overlaps(r.addr, r.size)) return EncodeAdmission::Restricted;
+    // Storage addresses can follow a bank word into a lazy pool. Its first GPU write
+    // already needs the backing, so its own readback cannot change that first upload.
+    const size_t inspected = inputs.size();
+    for (const PoolBuf &p : v->pools) {
+        if (!p.cpu_visible || p.buf || !p.need_full) continue;
+        for (const CgRange &r : job.readback_ranges)
+            if (r.addr < p.addr + p.size && p.addr < r.addr + r.size && vk_mem_find(v, r.addr, r.size) != &p)
+                return EncodeAdmission::Restricted;
+        inputs.push_back({p.addr, p.size});
+    }
+    if (inputs.size() != inspected && !job.guest.plan(inputs, budget - record_bytes)) return EncodeAdmission::Capacity;
+    if (!job.readbacks.plan(job.readback_ranges, budget - record_bytes - job.guest.bytes.size())) return EncodeAdmission::Capacity;
+
+    plat_mutex_lock(&v->rblock);
+    for (const Vk::Readback &r : v->readbacks) {
+        if (!job.guest.overlaps(r.dst, r.size)) continue;
+        plat_mutex_unlock(&v->rblock);
+        return EncodeAdmission::Restricted;
+    }
+    if (!job.guest.capture() || !job.readbacks.capture()) {
+        plat_mutex_unlock(&v->rblock);
+        return EncodeAdmission::Restricted;
+    }
+    // The baseline follows earlier GPU writebacks even before this batch has installed its own readbacks.
+    v->encode_readbacks = &job.readbacks;
+    plat_mutex_unlock(&v->rblock);
+
+    // Notify an explicit image reader before the worker has identified the actual writes.
+    for (const auto &p : e.b->s->passes)
+        for (uint32_t i = 0; i < p.ncolor; i++)
+            if (p.has_color[i]) vk_img_write_back_hint(v, p.color[i].img);
+    if (image_storage)
+        for (const Img *im : v->pool_img)
+            if (im) vk_img_write_back_hint(v, im->d);
+    for (const CgImage *im : job.image_writes) vk_img_write_back_hint(v, *im);
+
+    job.records.resize((record_bytes + 7) / 8);
+    auto *next = (uint8_t *)job.records.data();
+    for (Item &it : e.b->s->items) {
+        if (it.kind != IT_REC) continue;
+        const uint32_t size = it.rec->size;
+        memcpy(next, it.rec, size);
+        it.rec = (const CgRecHdr *)next;
+        next += ((size_t)size + 7) & ~size_t(7);
+    }
+    job.encoder = std::move(e);
+    if (submit_sample) {
+        submit_sample->enter(SM_SUBMIT);
+        submit_sample = nullptr;
+    }
+    if (v->submit_trace)
+        v->submit_trace->encode_admission(record_bytes + job.guest.bytes.size() + job.readbacks.bytes.size(), false, false);
+    vk_submit_encode(v, run_encode, &job);
+    return EncodeAdmission::Queued;
+}
+
 void vk_exec_free(Vk *v) {   // (the device idle)
+    delete v->encode_job;
+    v->encode_job = nullptr;
     ExecState *xs = (ExecState *)v->exec_state;
     if (xs) {
         for (std::vector<Scratch> *l : {&xs->scratch, &xs->retired})
@@ -2520,16 +2761,16 @@ void vk_exec_free(Vk *v) {   // (the device idle)
 struct Snap { uint32_t w, h, pass, bpp; VkBuffer buf; Alloc a; };
 static std::vector<Snap> snaps;   // diagnosis only (CORE_DUMP_FRAME): never on a normal batch
 
-void vk_execute(Vk *v, Batch &b) {
+bool vk_execute(Vk *v, Batch &b) {
     vk_submit_reclaim(v);
-    if (vk_submit_terminal(v)) return;
+    if (vk_submit_terminal(v)) return false;
     int fi = v->cur;
     Frame &f = v->frames[fi];
     v->cur = (v->cur + 1) % Vk::NBATCH;
     v->wait_why = Vk::WAIT_RING;
     const VkResult frame_ready = vk_wait(v, f.fence);   // the frame's descriptors and retired buffers are free
     v->wait_why = Vk::WAIT_OTHER;
-    if (frame_ready != VK_SUCCESS && vk_submit_terminal(v)) return;
+    if (frame_ready != VK_SUCCESS && vk_submit_terminal(v)) return false;
     if (v->shader_access_address && frame_ready == VK_SUCCESS) {
         static const char *const kinds[] = {"global read miss", "global write or atomic miss",
                                             "storage buffer bounds", "descriptor index bounds"};
@@ -2564,9 +2805,6 @@ void vk_execute(Vk *v, Batch &b) {
     e.v = v, e.b = &b, e.cb = v->cur_cb, e.fgen = v->flush_gen;
     e.profile = submit_profiler();
     if (e.profile) {
-        static thread_local Set0History history[2];
-        history[0].layout = history[1].layout = VK_NULL_HANDLE;
-        e.set0_history = history;
         for (uint32_t &work : e.profile->cut_work) work = 0;
         e.profile->previous_handle_pool = UINT64_MAX;
         e.profile->first_queue_start = plat_now_ns();
@@ -2624,7 +2862,28 @@ void vk_execute(Vk *v, Batch &b) {
     vk_query_batch_begin(v, *b.s, e.cb);
     vk_checkpoint(v, CP_PREPARE);
     prepare_images(e, *b.s);
-    if (submit_profile_enabled && submit_sample) submit_sample->enter(SM_ENCODE);
+    if (v->async_encode) {
+        const uint64_t start = v->submit_trace ? plat_now_ns() : 0;
+        const auto outcome = defer_encode(e);
+        if (start) v->submit_trace->sample(SubmitTrace::ENCODE_SNAPSHOT, plat_now_ns() - start);
+        if (outcome == EncodeAdmission::Queued) return true;
+        if (v->submit_trace) v->submit_trace->encode_admission(0, outcome == EncodeAdmission::Restricted,
+                                                               outcome == EncodeAdmission::Capacity);
+    }
+    if (submit_sample) submit_sample->enter(SM_ENCODE);
+    encode_batch(e);
+    return false;
+}
+
+static void encode_batch(Enc &e) {
+    Vk *v = e.v;
+    Batch &b = *e.b;
+    Frame &f = v->frames[v->cur_frame];
+    if (e.profile) {
+        static thread_local Set0History history[2];
+        history[0].layout = history[1].layout = VK_NULL_HANDLE;
+        e.set0_history = history;
+    }
     {   // Log GPU memory watermarks in 512 MiB steps so growth and sub-allocator packing are visible
         static uint64_t mem_mark;
         if (v->mem_allocated >= mem_mark + (512ull << 20)) {
@@ -2767,7 +3026,7 @@ void vk_execute(Vk *v, Batch &b) {
     if (e.in_pass) vkCmdEndRendering(e.cb);
     if (e.cs_open) barrier(e), e.cs_open = 0;
     v->pending_transfers = e.npend != 0;   // order the next batch's first mirror copy after these transfers
-    carried = e.s;
+    e.xs->s = e.s;
     if (submit_profile_enabled && submit_sample) submit_sample->enter(SM_SUBMIT);
     {   // dispatches skipped and storage buffers whose address was not known: a line for the first batches with any
         static int told;

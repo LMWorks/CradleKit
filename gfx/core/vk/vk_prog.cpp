@@ -72,6 +72,9 @@ static std::string sobin_path(Vk *v, const std::vector<VkShaderCreateInfoEXT> &c
     return v->sobin_dir + name;
 }
 // "CGSOBIN1", the count, per shader its stage and size, then the bytes; 1 when the shaders were made from it
+// The disk payload is packed; Vulkan requires 16-byte-aligned binary input and output pointers.
+struct alignas(16) ShaderBinaryBlock { uint8_t bytes[16]; };
+
 static int sobin_load(Vk *v, const std::string &path, const std::vector<VkShaderCreateInfoEXT> &ci, VkShaderEXT *out) {
     uint64_t n = 0;
     uint8_t *f = plat_file_read(path.c_str(), &n);
@@ -80,12 +83,16 @@ static int sobin_load(Vk *v, const std::string &path, const std::vector<VkShader
     int ok = n >= 12 && !memcmp(f, "CGSOBIN1", 8);
     if (ok) memcpy(&cnt, f + 8, 4), ok = cnt == ci.size() && n >= 12 + 8ull * cnt;
     std::vector<VkShaderCreateInfoEXT> bi(ci);
+    std::vector<std::vector<ShaderBinaryBlock>> code(ci.size());
     uint64_t at = 12 + 8ull * cnt;
     for (uint32_t i = 0; ok && i < cnt; i++) {
         uint32_t w[2];
         memcpy(w, f + 12 + 8 * i, 8);
-        ok = w[0] == (uint32_t)ci[i].stage && at + w[1] <= n;
-        bi[i].codeType = VK_SHADER_CODE_TYPE_BINARY_EXT, bi[i].codeSize = w[1], bi[i].pCode = f + at;
+        ok = w[0] == (uint32_t)ci[i].stage && w[1] && w[1] <= n - at;
+        if (!ok) break;
+        code[i].resize((uint64_t(w[1]) + 15) / 16);
+        memcpy(code[i].data(), f + at, w[1]);
+        bi[i].codeType = VK_SHADER_CODE_TYPE_BINARY_EXT, bi[i].codeSize = w[1], bi[i].pCode = code[i].data();
         at += w[1];
     }
     VkResult r = ok ? vkCreateShadersEXT(v->dev, cnt, bi.data(), nullptr, out) : VK_ERROR_UNKNOWN;
@@ -104,13 +111,15 @@ static void sobin_store(Vk *v, const std::string &path, const std::vector<VkShad
     memcpy(f.data(), "CGSOBIN1", 8);
     uint32_t cnt = (uint32_t)ci.size();
     memcpy(f.data() + 8, &cnt, 4);
+    std::vector<ShaderBinaryBlock> code;
     for (uint32_t i = 0; i < cnt; i++) {
         size_t n = 0;
-        if (vkGetShaderBinaryDataEXT(v->dev, sh[i], &n, nullptr) != VK_SUCCESS || !n) return;
+        if (vkGetShaderBinaryDataEXT(v->dev, sh[i], &n, nullptr) != VK_SUCCESS || !n || n > UINT32_MAX) return;
+        code.resize((uint64_t(n) + 15) / 16);
+        if (vkGetShaderBinaryDataEXT(v->dev, sh[i], &n, code.data()) != VK_SUCCESS || !n) return;
         size_t at = f.size();
         f.resize(at + n);
-        if (vkGetShaderBinaryDataEXT(v->dev, sh[i], &n, f.data() + at) != VK_SUCCESS) return;
-        f.resize(at + n);
+        memcpy(f.data() + at, code.data(), n);
         uint32_t w[2] = {(uint32_t)ci[i].stage, (uint32_t)n};
         memcpy(f.data() + 12 + 8 * i, w, 8);
     }

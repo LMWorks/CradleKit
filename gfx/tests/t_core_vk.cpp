@@ -3136,6 +3136,21 @@ unsigned long long run_id() {
     static unsigned long long id = plat_now_ns();
     return id;
 }
+
+PFN_vkGetShaderBinaryDataEXT get_shader_binary;
+VKAPI_ATTR VkResult VKAPI_CALL check_shader_binary_output(VkDevice dev, VkShaderEXT shader, size_t *size, void *data) {
+    if (data) T_CHECK((uintptr_t(data) & 15) == 0);
+    return get_shader_binary(dev, shader, size, data);
+}
+
+PFN_vkCreateShadersEXT create_shaders;
+VKAPI_ATTR VkResult VKAPI_CALL check_shader_binary_input(VkDevice dev, uint32_t count, const VkShaderCreateInfoEXT *info,
+                                                        const VkAllocationCallbacks *alloc, VkShaderEXT *shaders) {
+    for (uint32_t i = 0; i < count; i++)
+        if (info[i].codeType == VK_SHADER_CODE_TYPE_BINARY_EXT) T_CHECK((uintptr_t(info[i].pCode) & 15) == 0);
+    return create_shaders(dev, count, info, alloc, shaders);
+}
+
 void prebuild_tests(int pipelines) {
     CgCoreConfig invalid{};
     invalid.prebuild = CG_PREBUILD_OPENING;
@@ -3197,14 +3212,20 @@ void prebuild_tests(int pipelines) {
         }
     }
     c = pull_core(pipelines, 0, 0, pre.c_str(), CG_PREBUILD_OFF);
+    get_shader_binary = cg::vkGetShaderBinaryDataEXT;
+    if (get_shader_binary) cg::vkGetShaderBinaryDataEXT = check_shader_binary_output;
     T_CHECK(cg_core_prebuild(c, (run + "/manifest.txt").c_str(), 1, &p1));
+    cg::vkGetShaderBinaryDataEXT = get_shader_binary;
     cg_core_destroy(c);
     T_EQ_U64(p1.programs_built, 1);
     T_EQ_U64(p1.programs_failed + p1.programs_missing + p1.programs_faulted, 0);
     if (p1.skipped == 2) {   // shader objects: no pipelines; their binaries kept, and taken by the second prebuild
         T_CHECK(p1.objects_compiled > 0);
         c = pull_core(pipelines, 0, 0, pre.c_str(), CG_PREBUILD_OFF);
+        create_shaders = cg::vkCreateShadersEXT;
+        cg::vkCreateShadersEXT = check_shader_binary_input;
         T_CHECK(cg_core_prebuild(c, (pre + "/manifest.txt").c_str(), 1, &p2));
+        cg::vkCreateShadersEXT = create_shaders;
         cg_core_destroy(c);
         T_EQ_U64(p2.objects_compiled, 0);
         T_EQ_U64(p2.objects_cached, p1.objects_compiled);

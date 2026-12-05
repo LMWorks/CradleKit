@@ -231,6 +231,8 @@ void vk_submit_start(Vk *v) {
         vk_log(v, "core: asynchronous command submission unavailable with imported guest memory");
         return;
     }
+    // Recovery of queued parts references the command slot until its completion marker.
+    if (async_parts) v->cmds.reserve(Vk::CMD_MAX);
     auto *r = new SubmitRecorder(v);
     r->thread = plat_thread_new_ex(recorder_main, r, "cg-submit", async_encode ? 8u << 20 : 512u << 10);
     if (!r->thread) {

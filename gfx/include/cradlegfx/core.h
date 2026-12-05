@@ -442,8 +442,19 @@ void cg_core_program_release(CgCore *c, uint32_t program);
 // NVN's depth mode (DeviceSetDepthMode): programs added after the call are translated for it
 void cg_core_depth_mode(CgCore *c, int near_is_zero);
 
-// Submits one or more recordings, in order, as one batch; returns its fence value
+// Consumes the recordings in order as one batch and returns its fence value. The caller can recycle the
+// record bytes on return.
 uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes, int n);
+// Like cg_core_submit, with an optional producer timestamp on the platform's monotonic clock.
+uint64_t cg_core_submit_at(CgCore *c, const void *const *recs, const size_t *bytes, int n, uint64_t admission_ns);
+int cg_core_fence_failed(CgCore *c, uint64_t value);  // value 0 asks about any terminal submission failure
+int cg_core_async_profile_enabled(void);
+typedef enum CgCoreGuestTiming {
+    CG_GUEST_SUBMIT, CG_GUEST_SYNC, CG_GUEST_READBACK, CG_GUEST_ACQUIRE, CG_SURFACE_ACQUIRE
+} CgCoreGuestTiming;
+void cg_core_guest_timing(CgCore *c, CgCoreGuestTiming kind, uint64_t elapsed_ns);
+void cg_core_submit_returned(CgCore *c, uint64_t value);
+void cg_core_effects_published(CgCore *c, uint64_t value);
 uint64_t cg_core_fence_done(CgCore *c);
 int cg_core_fence_wait(CgCore *c, uint64_t value, uint64_t timeout_ns);   // 1 reached
 void cg_core_finish(CgCore *c);   // all submitted work done

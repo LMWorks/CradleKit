@@ -37,6 +37,7 @@ void fx_reset(void);
 // After the batch's submit (its fence): its effects queued for the fence (or applied now without gpu_order). 1 when
 // something was queued.
 int fx_submitted(uint64_t fence);
+void fx_discard(void);       // queued effects lost with a failed submission
 void fx_drain(uint64_t done);   // the queued effects of every batch up to done, in order
 uint64_t fx_head_fence(void);   // the oldest queued batch's fence, 0: none
 FxStats fx_stats(void);

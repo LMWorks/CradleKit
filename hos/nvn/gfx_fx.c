@@ -152,5 +152,14 @@ void fx_drain(uint64_t done) {
     }
 }
 
+void fx_discard(void) {
+    while (head) {
+        Done *d = head;
+        head = d->next;
+        free(d);
+    }
+    tail = &head;
+}
+
 uint64_t fx_head_fence(void) { return head ? head->fence : 0; }
 FxStats fx_stats(void) { return stats; }

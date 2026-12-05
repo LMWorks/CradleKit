@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "cradlehos/hos.h"
+#include "cradlegfx/core.h"
 #include "gfx.h"
 #include "host.h"
 #include "nvn_api.h"
@@ -840,6 +841,7 @@ static void sleep_until(uint64_t deadline) {
 // present, until the image's previous present plus one period has passed (the game often presents with a lock held).
 // That is the time the next frame goes to the display, so the image is free as soon as that time is reached.
 NVN_API(nvnWindowAcquireTexture) {
+    const uint64_t start = cg_core_async_profile_enabled() ? plat_now_ns() : 0;
     win_t *o = arg_p(c, 0);
     sync_t *s = arg_p(c, 1);
     int *out = arg_p(c, 2);
@@ -859,6 +861,10 @@ NVN_API(nvnWindowAcquireTexture) {
         s->fence = 0;
     }
     ret_x(c, NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS);
+    if (start) {
+        const GfxBackend *b = gfx_backend();
+        if (b->guest_timing) b->guest_timing(GFX_TIME_ACQUIRE, plat_now_ns() - start, 0);
+    }
 }
 
 // void nvnQueuePresentTexture(NVNqueue *q, NVNwindow *w, int index): queues the copy and returns at once. The display

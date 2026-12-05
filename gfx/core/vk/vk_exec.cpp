@@ -9,6 +9,7 @@
 
 #include "vk_int.h"
 #include "vk_vertex.h"
+#include "../submit_trace.h"
 
 namespace cg {
 
@@ -2521,6 +2522,7 @@ struct Snap { uint32_t w, h, pass, bpp; VkBuffer buf; Alloc a; };
 static std::vector<Snap> snaps;   // diagnosis only (CORE_DUMP_FRAME): never on a normal batch
 
 void vk_execute(Vk *v, Batch &b) {
+    if (v->submit_error.load(std::memory_order_acquire) != VK_SUCCESS || v->device_lost.load(std::memory_order_acquire)) return;
     int fi = v->cur;
     Frame &f = v->frames[fi];
     v->cur = (v->cur + 1) % Vk::NBATCH;
@@ -2783,6 +2785,7 @@ void vk_execute(Vk *v, Batch &b) {
     vk_mem_host_barrier(v, v->cur_cb);   // (IMPORT: the guest pages the GPU wrote, for the CPU after the fence)
     f.fence = b.fence;
     v->cur_frame = -1;
+#ifndef __PROSPERO__
     // Keep at most one heavy batch in flight on the GPU: queuing multiple 100-600 ms command buffers trips Apple
     // Silicon's Metal command queue watchdog (VK_ERROR_DEVICE_LOST) and multiplies in-flight command memory. (A batch
     // split into parts sent its earlier parts already; this holds back its last one.)
@@ -2791,12 +2794,13 @@ void vk_execute(Vk *v, Batch &b) {
         vk_wait(v, v->submitted);
         v->wait_why = Vk::WAIT_OTHER;
     }
+#endif
     vk_img_write_back_mark(v);   // (before the GPU can write them: a CPU read from then on may need the write-back)
-    VkResult r = vk_cmd_submit(v, b.fence);
-    if (r) vk_log(v, "core: vkQueueSubmit2 failed (%d): batch %llu dropped", (int)r, (unsigned long long)b.fence);
     v->submitted = b.fence;
     if (!v->pool_sets.empty()) v->pool_sets[v->pool_cur].fence = b.fence;   // (the pools' copy this batch bound)
     vk_query_batch_end(v, b.fence);
+    if (v->submit_trace) v->submit_trace->recorded(b.fence, plat_now_ns());
+    vk_cmd_submit(v, b.fence);
     if (b.trace) {   // diagnosis: what the GPU's copies of the last draw's uniform block and vertices hold now
         vk_wait(v, b.fence);
         const char *dir = getenv("CG_VK_SNAP_DIR");

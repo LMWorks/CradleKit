@@ -4121,7 +4121,9 @@ void failed_batch_submit_test() {
     cg::vkQueueSubmit2 = submit;
     cg::vkWaitSemaphores = staging_wait;
     T_EQ_U64(observed_wait, 1);
-    T_EQ_U64(be->fence_done(v), 1);
+    T_EQ_U64(be->fence_done(v), 0);
+    T_CHECK(be->fence_failed(v, 1));
+    T_CHECK(!be->fence_wait(v, 1, 0));
     be->destroy(v);
 }
 
@@ -4412,9 +4414,10 @@ void staging_mirror_test(bool fast, bool batch) {
 
 // Two windows: 112 frames with one query and eight with two, then 120 empty presents.
 void submit_profile_test() {
-    struct Log { std::vector<std::string> lines; } log;
+    struct Log { std::vector<std::string> lines, tickets; } log;
     auto collect = [](void *u, const char *line) {
         if (strstr(line, "core: submit profile frames")) ((Log *)u)->lines.emplace_back(line);
+        if (strstr(line, "core: async ")) ((Log *)u)->tickets.emplace_back(line);
     };
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR, cfg.no_version = 1;
@@ -4432,9 +4435,18 @@ void submit_profile_test() {
         if (i < 120) cg_core_submit(c, &rec, &bytes, 1);
         if (i < 8) cg_core_submit(c, &rec, &bytes, 1);
         cg_core_present(c, nullptr, nullptr);
-        if (i == 118) T_CHECK(log.lines.empty());
+        if (i == 118) T_CHECK(log.lines.empty() && log.tickets.empty());
     }
     cg_core_destroy(c);
+    if (cg_core_async_profile_enabled()) {
+        bool first = false, second = false, admission = false;
+        for (const auto &line : log.tickets) {
+            first |= line.find("core: async frames 1-120:") == 0;
+            second |= line.find("core: async frames 121-240:") == 0;
+            admission |= line.find("core: async admission_to_owned ms: n 128 ") == 0;
+        }
+        T_CHECK(first && second && admission);
+    } else T_CHECK(log.tickets.empty());
     T_EQ_U64(log.lines.size(), cg::submit_profile_enabled ? 2 * cg::SM_COUNT : 0);
     if (cg::submit_profile_enabled) {
         bool first = false, second = false;
@@ -4735,6 +4747,8 @@ int main(void) {
     }
     printf("t_core_vk: on %s\n", cg_core_device_name(probe));
     cg_core_destroy(probe);
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
     clear_readback();
     gpu_image_snapshot_test();
     clear_d24s8();

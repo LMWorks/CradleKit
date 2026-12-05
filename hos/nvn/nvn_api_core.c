@@ -14,6 +14,7 @@
 
 #include "cfg.h"
 #include "cradlehos/hos.h"
+#include "cradlegfx/core.h"
 #include "gfx.h"
 #include "host.h"
 #include "nvn_api.h"
@@ -511,32 +512,48 @@ NVN_API(nvnQueueWaitSync) { (void)c; }
 _Atomic uint64_t nvn_perf_sync_ns, nvn_perf_syncs;   // TRACE=perf: nvnSyncWait's blocked time and count
 static void sync_wait(Cpu *c);
 NVN_API(nvnSyncWait) {
-    const uint64_t t0 = (rt_trace & RT_TRACE_PERF) ? plat_now_ns() : 0;
+    const int profile = cg_core_async_profile_enabled();
+    const uint64_t t0 = ((rt_trace & RT_TRACE_PERF) || profile) ? plat_now_ns() : 0;
     sync_wait(c);
-    if (t0) nvn_perf_sync_ns += plat_now_ns() - t0, nvn_perf_syncs++;
+    if (t0) {
+        const uint64_t ns = plat_now_ns() - t0;
+        if (rt_trace & RT_TRACE_PERF) nvn_perf_sync_ns += ns, nvn_perf_syncs++;
+        const GfxBackend *b = gfx_backend();
+        if (profile && b->guest_timing) b->guest_timing(GFX_TIME_SYNC, ns, 0);
+    }
 }
 static void sync_wait(Cpu *c) {
     const sync_t *s = arg_p(c, 0);
     uint64_t timeout = arg_x(c, 1);
+    const uint64_t t0 = timeout && timeout != UINT64_MAX ? kern_now_ns() : 0;
+    const GfxBackend *b = gfx_backend();
     if (!__atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE)) {
         // A sync a command buffer fences (nvnCommandBufferFenceSync) is set when its batch completes: wait for that,
         // up to the timeout, in 100 us steps; one never fenced times out
-        uint64_t t0 = kern_now_ns();
         NVN_BLOCKING();
         while (!__atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE)) {
-            if (!timeout || kern_now_ns() - t0 >= timeout) { ret_x(c, NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); return; }
-            plat_sleep_ns(100000);
+            if (b->fence_failed && b->fence_failed(0)) { ret_x(c, NVN_SYNC_WAIT_RESULT_FAILED); return; }
+            uint64_t elapsed = t0 ? kern_now_ns() - t0 : 0;
+            if (elapsed >= timeout) { ret_x(c, NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); return; }
+            uint64_t remaining = timeout - elapsed;
+            plat_sleep_ns(remaining < 100000 ? remaining : 100000);
         }
     }
-    const GfxBackend *b = gfx_backend();
     if (b->fence_done() >= s->fence) { b->cpu_synced(s->fence); ret_x(c, NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED); return; }
+    if (b->fence_failed && b->fence_failed(s->fence)) { ret_x(c, NVN_SYNC_WAIT_RESULT_FAILED); return; }
+    if (t0) {
+        const uint64_t elapsed = kern_now_ns() - t0;
+        timeout = elapsed < timeout ? timeout - elapsed : 0;
+    }
+    if (!timeout) { ret_x(c, NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); return; }
     int ok;
     {
         NVN_BLOCKING();
         ok = b->fence_wait(s->fence, timeout);
     }
     if (ok) b->cpu_synced(s->fence);
-    ret_x(c, ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+    ret_x(c, ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED
+                : b->fence_failed && b->fence_failed(s->fence) ? NVN_SYNC_WAIT_RESULT_FAILED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
 }
 // void nvnEventBuilderSetDefaults(NVNeventBuilder *b)
 NVN_API(nvnEventBuilderSetDefaults) { memset(arg_p(c, 0), 0, sizeof(ev_builder_t)); }
@@ -618,7 +635,9 @@ NVN_API(nvnQueueFinalize) { ((queue_t *)arg_p(c, 0))->magic = 0; }
 NVN_API(nvnQueueGetError) {
     NVNqueueErrorInfo *info = arg_p(c, 1);
     if (info) memset(info, 0, sizeof *info);
-    ret_x(c, NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR);
+    const GfxBackend *b = gfx_backend();
+    ret_x(c, b->fence_failed && b->fence_failed(0) ? NVN_QUEUE_GET_ERROR_RESULT_GPU_ERROR_UNKNOWN
+                                                   : NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR);
 }
 // void nvnQueueFlush(NVNqueue *q): submits are already handed to the back end
 NVN_API(nvnQueueFlush) { (void)c; }
@@ -647,6 +666,7 @@ static uint64_t lod_entered, lod_issued, lod_fence[LOD_RING];
 // value is what QueueFenceSync records. With the queue the fence covers replay and GPU, so the LOD guard below waits
 // for both.
 NVN_API(nvnQueueSubmitCommands) {
+    const uint64_t start = cg_core_async_profile_enabled() ? plat_now_ns() : 0;
     queue_t *q = arg_p(c, 0);
     uint64_t submitted = rt_ticks();
     int n = (int)arg_x(c, 1);
@@ -679,6 +699,10 @@ NVN_API(nvnQueueSubmitCommands) {
     while (f > prev && !__atomic_compare_exchange_n(&last_fence, &prev, f, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
     __atomic_store_n(&lod_fence[no % LOD_RING], f, __ATOMIC_RELAXED);
     __atomic_store_n(&lod_issued, no, __ATOMIC_SEQ_CST);
+    if (start) {
+        const GfxBackend *b = gfx_backend();
+        if (b->guest_timing) b->guest_timing(GFX_TIME_SUBMIT, plat_now_ns() - start, f);
+    }
 }
 
 // The producer (1.2.1 main f_70008c6460) releases the read lock on obj+0x538 at lr 0x70008c70c8; when

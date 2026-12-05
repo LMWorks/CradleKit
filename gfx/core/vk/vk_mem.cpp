@@ -914,10 +914,11 @@ void vk_prof_end(Vk *v) {
 // The GPU time of the parts done (in submit order): counted with the batch being recorded, and a batch's whole time
 // (its parts') for the throttle once its last part is read
 static void cmd_harvest(Vk *v, uint64_t sdone) {
+    const uint64_t failed = v->failed_part.load(std::memory_order_acquire);
     for (;;) {
         Cmd *c = nullptr;
         for (Cmd &k : v->cmds)
-            if (k.timed && k.seq && k.seq <= sdone && (!c || k.seq < c->seq)) c = &k;
+            if (k.timed && k.seq && k.seq <= sdone && (!failed || k.seq < failed) && (!c || k.seq < c->seq)) c = &k;
         if (!c) return;
         c->timed = 0;
         uint64_t ts[2], ns = 0;
@@ -1027,49 +1028,18 @@ VkResult vk_cmd_submit(Vk *v, uint64_t fence) {
     vk_checkpoint(v, CP_END);
     prof_write(v, c, 1);
     if (c.qp) vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c.qp, 1), c.timed = 1;
-    vkEndCommandBuffer(c.cb);
     c.seq = ++v->seq_submitted, c.last = fence != 0;
     if (v->batch) c.fence = v->batch->fence;
     c.staging_start = v->batch_start, c.staging_end = v->staging_head;
     v->batch_start = v->staging_head;
-    VkSemaphoreSubmitInfo sig[2] = {
-        {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, v->seq_tl, c.seq, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0},
-        {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, v->timeline, fence, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0}};
-    VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, c.cb, 0};
-    VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, fence ? 2u : 1u, sig};
-    plat_mutex_lock(&v->qlock);
     if (v->trace_loss) {
+        plat_mutex_lock(&v->qlock);
         PartTrace &p = v->recording;
         p.seq = c.seq, p.batch = c.fence, p.start = c.staging_start, p.end = c.staging_end, p.pool = v->pool_cur;
         v->recent[c.seq % 64] = p;
+        plat_mutex_unlock(&v->qlock);
     }
-    const uint64_t queue_start = profile ? plat_now_ns() : 0;
-    VkResult r = vkQueueSubmit2(v->q, 1, &si, VK_NULL_HANDLE);
-    const uint64_t queue_end = profile ? plat_now_ns() : 0;
-    plat_mutex_unlock(&v->qlock);
-    if (profile) {
-        profile->value[SM_QUEUE_NS] += queue_end - queue_start;
-        if (profile->first_queue_start) {
-            profile->value[SM_FIRST_QUEUE_NS] += queue_start - profile->first_queue_start;
-            profile->value[SM_FIRST_QUEUE_COUNT]++;
-            profile->first_queue_start = 0;
-        }
-    }
-    if (r) {   // nothing will signal its value: once the parts before it are done, signal it from the host
-        vk_device_lost(v, r);
-        vk_log(v, "core: vkQueueSubmit2 of a part failed (%d)", (int)r);
-        c.timed = 0;
-        if (r != VK_ERROR_DEVICE_LOST && vk_wait_seq(v, c.seq - 1) == VK_SUCCESS) {
-            VkSemaphoreSignalInfo part_done = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, v->seq_tl, c.seq};
-            const VkResult status = vkSignalSemaphore(v->dev, &part_done);
-            if (status == VK_SUCCESS && fence) {
-                VkSemaphoreSignalInfo batch_done = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, v->timeline, fence};
-                vk_device_lost(v, vkSignalSemaphore(v->dev, &batch_done));
-            } else {
-                vk_device_lost(v, status);
-            }
-        }
-    }
+    VkResult r = vk_submit_part(v, c.cb, c.seq, fence, c.fence ? c.fence : fence);
     if ((v->wait_stats || submit_profile_enabled) && v->cmd_peak < Vk::CMD_MAX) {
         uint64_t sd = seq_done(v), live = 0;
         for (const Cmd &k : v->cmds) live += k.seq > sd;
@@ -1298,8 +1268,11 @@ static void rb_drain(Vk *v, uint64_t done, uint64_t sdone) {
     if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
     plat_mutex_lock(&v->rblock);
     size_t n = 0;   // (in record order, both fence and seq rising, so the due ones come first)
-    while (n < v->readbacks.size() && (v->readbacks[n].fence <= done || v->readbacks[n].seq <= sdone))
-        rb_apply(v, v->readbacks[n], n), n++;
+    const uint64_t failed = v->failed_part.load(std::memory_order_acquire);
+    while (n < v->readbacks.size() && (v->readbacks[n].fence <= done || v->readbacks[n].seq <= sdone)) {
+        if (!failed || v->readbacks[n].seq < failed) rb_apply(v, v->readbacks[n], n);
+        ++n;
+    }
     for (size_t i = 0; i < n; i++)
         if (v->snap_free.size() < 64) v->readbacks[i].snap.clear(), v->snap_free.push_back(std::move(v->readbacks[i].snap));
     v->readbacks.erase(v->readbacks.begin(), v->readbacks.begin() + (ptrdiff_t)n);

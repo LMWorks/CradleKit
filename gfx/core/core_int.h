@@ -344,6 +344,7 @@ struct SubmitPhase {
     ~SubmitPhase() { if (sample) sample->enter(previous); }
 };
 
+struct SubmitTrace;
 struct Batch {
     const Schedule *s;
     Bindless *bt;            // the back end takes its changed entries (dirty_tex, dirty_samp) into its pools
@@ -380,6 +381,8 @@ struct Backend {
     void (*execute)(void *self, Batch &b);
     uint64_t (*fence_done)(void *self);
     int (*fence_wait)(void *self, uint64_t value, uint64_t timeout_ns);
+    int (*fence_failed)(void *self, uint64_t value);
+    void (*set_submit_trace)(void *self, SubmitTrace *trace);
     void (*present)(void *self, const CgImage *img, const int crop[4]);
     void (*present_acquire)(void *self);   // the next present's waits (cg_core_present_acquire); NULL: none
     int (*read_image)(void *self, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
@@ -397,6 +400,7 @@ struct Backend {
     uint64_t (*gpu_pools)(void *self, CgCorePoolFn fn, void *u);   // NULL: none
     int (*pool_restore)(void *self, uint64_t pool, uint64_t offset, const uint8_t *bytes, uint64_t n);
     int (*may_write_back)(void *self, uint64_t addr, uint64_t size);   // NULL: always 1 (any thread, no lock)
+    void (*quiesce)(void *self);   // drain backend work before releasing program objects after a failure
     void (*destroy)(void *self);
     const char *(*device_name)(void *self);
     // on the core's build thread (or the submitting one when it waits): the program's object from its translations

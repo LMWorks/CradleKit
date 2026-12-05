@@ -1138,8 +1138,9 @@ static void lost_checkpoints(Vk *v, const PartTrace *history) {
 }
 
 void vk_device_lost(Vk *v, VkResult result) {
-    if (result != VK_ERROR_DEVICE_LOST || !v->trace_loss ||
-        __atomic_exchange_n(&v->fault_reported, 1, __ATOMIC_RELAXED)) return;
+    if (result != VK_ERROR_DEVICE_LOST) return;
+    v->device_lost.store(true, std::memory_order_release);
+    if (!v->trace_loss || __atomic_exchange_n(&v->fault_reported, 1, __ATOMIC_RELAXED)) return;
     // Snapshot under the queue lock: a guest fence observer can report the loss on another thread.
     PartTrace history[64];
     plat_mutex_lock(&v->qlock);
@@ -1290,6 +1291,7 @@ void vk_present(Vk *v, Img *src, const int crop[4]) {
                (unsigned long long)v->pool_switches);
     }
     if (!v->window || !src) return;
+    if (v->submit_error.load(std::memory_order_acquire) != VK_SUCCESS || v->device_lost.load(std::memory_order_acquire)) return;
     vk_present_acquire(v);
     if (!v->sc_acquired) return;
     v->present_src = VK_NULL_HANDLE;   // acquire has waited for the previous source

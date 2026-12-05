@@ -4,24 +4,38 @@
 // samplers, readback), vk_prog.cpp (shader objects), vk_exec.cpp (the schedule into a command buffer),
 // vk_format.cpp (formats).
 #include "vk_int.h"
+#include "../submit_trace.h"
 
 namespace cg {
 
 static Vk *V(void *s) { return (Vk *)s; }
 
 static void be_execute(void *self, Batch &b) { vk_execute(V(self), b); }
+static int be_fence_failed(void *self, uint64_t value) {
+    Vk *v = V(self);
+    const uint64_t first = v->failed_batch.load(std::memory_order_acquire);
+    return (first && (!value || value >= first)) || v->device_lost.load(std::memory_order_acquire);
+}
+static void be_submit_trace(void *self, SubmitTrace *trace) { V(self)->submit_trace = trace; }
 static uint64_t be_fence_done(void *self) {
-    uint64_t v = 0;
-    VkResult r = vk_timeline_poll(V(self)->dev, V(self)->timeline, &v);
-    if (r != VK_SUCCESS) { vk_device_lost(V(self), r); return 0; }
-    vk_mem_readback_drain(V(self), v);
-    return v;
+    Vk *v = V(self);
+    uint64_t done = 0;
+    VkResult r = vk_timeline_poll(v->dev, v->timeline, &done);
+    if (r != VK_SUCCESS) { vk_device_lost(v, r); return 0; }
+    done = vk_submit_limit(v, done);
+    if (v->submit_trace) v->submit_trace->gpu(done);
+    vk_mem_readback_drain(v, done);
+    return done;
 }
 static int be_fence_wait(void *self, uint64_t value, uint64_t timeout_ns) {
-    VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &V(self)->timeline, &value};
-    VkResult r = vkWaitSemaphores(V(self)->dev, &wi, timeout_ns);
-    if (r != VK_SUCCESS) { vk_device_lost(V(self), r); return 0; }
-    vk_mem_readback_drain(V(self), value);
+    Vk *v = V(self);
+    if (be_fence_failed(self, value) && value) return 0;
+    VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->timeline, &value};
+    VkResult r = vkWaitSemaphores(v->dev, &wi, timeout_ns);
+    if (r != VK_SUCCESS) { vk_device_lost(v, r); return 0; }
+    if (be_fence_failed(self, value) && value) return 0;
+    if (v->submit_trace) v->submit_trace->gpu(value);
+    vk_mem_readback_drain(v, value);
     return 1;
 }
 static void be_present(void *self, const CgImage *img, const int crop[4]) {
@@ -71,6 +85,7 @@ static int be_cpu_visible(void *self, uint64_t addr, uint64_t size) {
                                                          : vk_mem_find(V(self), addr, size);
     return p && p->cpu_visible;
 }
+static void be_quiesce(void *self) { vk_idle(V(self)); }
 static void be_destroy(void *self) {
     Vk *v = V(self);
     if (v->dev) {
@@ -156,8 +171,9 @@ static int be_vulkan(void *self, CgCoreVulkan *o) {
     return 1;
 }
 static void be_queue_lock(void *self, int lock) {
-    if (lock) plat_mutex_lock(&V(self)->qlock);
-    else plat_mutex_unlock(&V(self)->qlock);
+    Vk *v = V(self);
+    if (lock) plat_mutex_lock(&v->qlock);
+    else plat_mutex_unlock(&v->qlock);
 }
 
 Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why) {
@@ -175,6 +191,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->name = "vulkan", b->self = v;
     b->execute = be_execute, b->fence_done = be_fence_done, b->fence_wait = be_fence_wait, b->present = be_present;
     b->present_acquire = be_present_acquire;
+    b->fence_failed = be_fence_failed, b->set_submit_trace = be_submit_trace;
     b->read_image = be_read_image, b->pool_add = be_pool_add, b->pool_remove = be_pool_remove, b->written = be_written;
     b->pool_retire_stats = [](void *self) { return V(self)->pool_retire_stats; };
     b->memory_changing = be_memory_changing;
@@ -184,6 +201,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->gpu_pools = be_gpu_pools, b->pool_restore = be_pool_restore;
     b->may_write_back = be_may_write_back;
     b->cpu_visible = be_cpu_visible;
+    b->quiesce = be_quiesce;
     b->destroy = be_destroy, b->device_name = be_name, b->program_build = vk_program_build;
     b->program_release = vk_program_release, b->vulkan = be_vulkan, b->queue_lock = be_queue_lock;
     b->emulate_geometry = v->emulate_gs;

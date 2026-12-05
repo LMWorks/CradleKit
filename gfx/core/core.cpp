@@ -19,6 +19,7 @@
 #include "shader/cg_shader_cache.h"
 #include "shader/cg_shader_disk.h"
 #include "translation_profile.h"
+#include "submit_trace.h"
 
 using namespace cg;
 
@@ -35,6 +36,7 @@ struct SubmitWindow {
 
 struct CgCore {
     std::unique_ptr<SubmitWindow> submit_window;
+    std::unique_ptr<SubmitTrace> ticket_trace;
     CgCoreConfig cfg;
     CgCoreHost host;
     Bindless bt;
@@ -43,7 +45,7 @@ struct CgCore {
     Schedule sched;
     BuildState bstate;
     Backend *be = nullptr;
-    uint64_t fence = 0, fence_cpu = 0;   // the last submitted; without a device every batch is done at once
+    std::atomic<uint64_t> fence{0}, fence_cpu{0};   // admitted ticket and null-device completion
     CgCoreFrameStats frame, last, total;
     uint64_t frame_t0 = 0;
     // present to present on the host, over the counter line's window: the frame time a player sees, and its hitches
@@ -414,6 +416,10 @@ static CgCore *core_create(const CgCoreConfig *cfg, const CgCoreHost *host, cons
              cfg->no_version || cfg->no_hoist ? "off" : c->be ? "on" : "on (no device: not run)",
              cfg->no_narrow_barriers ? "off" : "on",
              cfg->sync_pipelines ? ", programs built when first drawn (sync)" : "");
+    if (cg_core_async_profile_enabled()) {
+        c->ticket_trace = std::make_unique<SubmitTrace>();
+        if (c->be && c->be->set_submit_trace) c->be->set_submit_trace(c->be->self, c->ticket_trace.get());
+    }
     c->frame_t0 = plat_now_ns();
     if (cfg->prebuild != CG_PREBUILD_OFF && !c->cache_dir.empty())
         start_prebuild(c, (c->cache_dir + "/manifest.txt").c_str(), 0, nullptr, cfg->prebuild == CG_PREBUILD_OPENING);
@@ -440,6 +446,7 @@ void cg_core_destroy(CgCore *c) {
         plat_thread_join(c->prebuild_thread);
     }
     cg_core_finish(c);
+    if (cg_core_fence_failed(c, 0) && c->be->quiesce) c->be->quiesce(c->be->self);
     programs_free(c->progs);   // before the back end: it releases the back end's program objects
     manifest_close(c->manifest);
     if (c->be) c->be->destroy(c->be->self);
@@ -614,7 +621,16 @@ uint32_t cg_core_program(CgCore *c, const CgStageCode *stages, int n) { return p
 void cg_core_depth_mode(CgCore *c, int near_is_zero) { programs_depth_mode(c->progs, near_is_zero); }
 void cg_core_program_release(CgCore *c, uint32_t program) { programs_release(c->progs, program); }
 
-uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *bytes_in, int n) {
+uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes, int n) {
+    return cg_core_submit_at(c, recs, bytes, n, 0);
+}
+
+uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *bytes_in, int n, uint64_t admission_ns) {
+    const uint64_t v = ++c->fence;
+    if (c->ticket_trace) {
+        const uint64_t now = plat_now_ns();
+        c->ticket_trace->admit(v, admission_ns ? admission_ns : now, now);
+    }
     if (c->submit_window) {
         submit_sample = &c->submit_window->frames[c->submit_window->count];
         submit_sample->since = plat_now_ns();
@@ -659,7 +675,6 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *byt
     f.version_bytes += s.version_bytes, f.version_grows += s.version_grows, f.version_full += s.version_full;
     f.index_bounds += s.index_bounds, f.handle_draws += s.handle_draws, f.handle_unknown += s.handle_unknown;
     f.clears_folded += s.clears_folded;
-    uint64_t v = ++c->fence;
     if (c->scratch && s.scratch_used) c->scratch_fence[slot] = v, c->scratch_slot = (slot + 1) % SCRATCH_SLOTS;
     if (c->be) {
         Batch b;
@@ -681,6 +696,11 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *byt
         f.readbacks_dropped += b.readbacks_dropped;
         f.alloc_retries_skipped += b.alloc_retries_skipped;
     } else {
+        if (c->ticket_trace) {
+            const uint64_t now = plat_now_ns();
+            c->ticket_trace->recorded(v, now);
+            c->ticket_trace->issued(v, 0, now, now, 0, now, true);
+        }
         c->fence_cpu = v;
     }
     if (c->submit_window) {
@@ -690,9 +710,26 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs_in, const size_t *byt
     return v;
 }
 
-uint64_t cg_core_fence_done(CgCore *c) { return c->be ? c->be->fence_done(c->be->self) : c->fence_cpu; }
+uint64_t cg_core_fence_done(CgCore *c) {
+    uint64_t done = c->be ? c->be->fence_done(c->be->self) : c->fence_cpu.load();
+    if (c->ticket_trace && !c->be) c->ticket_trace->gpu(done);
+    return done;
+}
 int cg_core_fence_wait(CgCore *c, uint64_t value, uint64_t timeout_ns) {
-    return c->be ? c->be->fence_wait(c->be->self, value, timeout_ns) : value <= c->fence_cpu;
+    return c->be ? c->be->fence_wait(c->be->self, value, timeout_ns) : value <= cg_core_fence_done(c);
+}
+int cg_core_fence_failed(CgCore *c, uint64_t value) {
+    return c->be && c->be->fence_failed && c->be->fence_failed(c->be->self, value);
+}
+void cg_core_guest_timing(CgCore *c, CgCoreGuestTiming kind, uint64_t ns) {
+    if (c->ticket_trace && kind >= CG_GUEST_SUBMIT && kind <= CG_SURFACE_ACQUIRE)
+        c->ticket_trace->sample((SubmitTrace::Metric)((int)SubmitTrace::GUEST_SUBMIT + (int)kind), ns);
+}
+void cg_core_submit_returned(CgCore *c, uint64_t value) {
+    if (c->ticket_trace) c->ticket_trace->returned(value);
+}
+void cg_core_effects_published(CgCore *c, uint64_t value) {
+    if (c->ticket_trace) c->ticket_trace->effects(value);
 }
 void cg_core_finish(CgCore *c) { cg_core_fence_wait(c, c->fence, UINT64_MAX); }
 uint32_t cg_core_counter_results(CgCore *c, uint64_t fence, uint64_t *out, uint32_t max) {
@@ -767,6 +804,8 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
         img = &vimg;
     }
     if (c->be && img) c->be->present(c->be->self, img, crop);
+    if (c->ticket_trace)
+        c->ticket_trace->present(c->fence, [](void *p, const char *s) { core_log((CgCore *)p, "%s", s); }, c);
     CgCoreFrameStats &f = c->frame;
     if (c->submit_window) submit_profile_frame(c);
     f.frames = 1;

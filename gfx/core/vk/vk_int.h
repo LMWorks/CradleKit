@@ -6,6 +6,7 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
+#include <atomic>
 #include <set>
 #include <unordered_map>
 #include <string>
@@ -305,6 +306,10 @@ struct Vk {
     uint64_t prof_presents = 0, prof_seen = 0, prof_frames = 0, prof_t0 = 0, prof_gpu = 0;
     int64_t prof_open = -1;
     std::unordered_map<uint32_t, ProfAcc> prof_acc;
+    SubmitTrace *submit_trace = nullptr;
+    std::atomic<uint64_t> failed_batch{0}, failed_part{0};
+    std::atomic<VkResult> submit_error{VK_SUCCESS};
+    std::atomic<bool> device_lost{false};
     PlatMutex qlock;             // the queue: submits, presents, device idle waits and the build thread's c1 uploads
     // A GPU write into a CPU-visible pool's copy (MIRROR) on its way to the guest pages (vk_mem.cpp, "readbacks"): the
     // bytes (map: the staging ring's, or fill's value), and snap, the guest's bytes when the batch was recorded: a guest
@@ -614,6 +619,8 @@ void vk_prof_end(Vk *v);
 // signalling seq_tl and, fence non-zero, the batch's fence (the last part)
 void vk_cmd_begin(Vk *v);
 VkResult vk_cmd_submit(Vk *v, uint64_t fence);
+VkResult vk_submit_part(Vk *v, VkCommandBuffer cb, uint64_t seq, uint64_t fence, uint64_t batch);
+uint64_t vk_submit_limit(Vk *v, uint64_t done);
 // the pages the CPU wrote go up (start of a batch); the images over them are marked dirty
 void vk_mem_upload(Vk *v, VkCommandBuffer cb);
 // GPU writes into cpu_visible pools copied back to guest RAM once their fence completes

@@ -205,6 +205,10 @@ rebuild the vertex layout, limit checks run on every draw and active streams are
 is needed. Program changes with the same vertex input mask still reuse the current layout when vertex state
 is unchanged.
 
+`CG_CORE_ASYNC_PROFILE=1` reports submission ticket timing and guest submit, sync, readback and acquire
+latencies every 120 presents. It defaults to off. GPU completion is timed at the first CPU observation of the
+timeline. The profile records command-buffer end and driver submit separately.
+
 Device memory for everything else (copies, images, staging, the page table's slabs) comes from a block
 sub-allocator (`vk_alloc`/`vk_free`, vk_dev.cpp): objects up to half a block come from 16 MiB device-local or 4 MiB
 host-visible blocks per memory type (and buffer-device-address, mapped, optimal-tiling kind), larger ones get a

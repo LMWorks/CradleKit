@@ -571,7 +571,8 @@ static void state_record(const p_bind_state *s) {
 // nxnative draws when a render condition's operand is not known).
 static int compute_on = 1, copy_on = 1;
 static uint64_t work_skipped[2], work_cond[2], work_cond_unknown[2];   // dispatches / copies
-static uint64_t last_submit;
+static uint64_t last_submit;   // last ticket whose effects have been registered
+static uint64_t effects_done;  // under done_lock
 #define WALK_WRITES 64
 static CgRange walk_writes[WALK_WRITES];   // what this batch writes in guest memory, in command order so far
 static int n_walk_writes;                  // > WALK_WRITES: too many to tell
@@ -581,7 +582,7 @@ static void walk_wrote(uint64_t addr, uint64_t size) {
 }
 static int work_cond_on(CgCore *c, const p_work_enable *s) {
     const uint64_t *v = cpu_addr(s->addr, 32);
-    int known = v && n_walk_writes <= WALK_WRITES && cg_core_fence_done(c) >= last_submit;
+    int known = v && n_walk_writes <= WALK_WRITES && cg_core_fence_done(c) >= __atomic_load_n(&last_submit, __ATOMIC_ACQUIRE);
     for (int i = 0; known && i < n_walk_writes; i++)
         known = walk_writes[i].addr >= s->addr + 32 || walk_writes[i].addr + walk_writes[i].size <= s->addr;
     if (known) {
@@ -950,6 +951,21 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
 static PlatThread *done_thr;
 static int done_quit;
 
+// Only expose tickets whose completion records are installed, even if the GPU
+// (or the null device) finishes while the producer is publishing them.
+static uint64_t publish_effects(CgCore *c, uint64_t done) {
+    const uint64_t ready = __atomic_load_n(&last_submit, __ATOMIC_ACQUIRE);
+    if (done > ready) done = ready;
+    if (done > effects_done) {
+        fx_drain(done);
+        effects_done = done;
+        cg_core_effects_published(c, done);
+    }
+    const uint64_t head = fx_head_fence();
+    if (head && cg_core_fence_failed(c, head)) fx_discard();
+    return effects_done;
+}
+
 static void done_main(void *arg) {
     hos_hot_thread_enter(HOT_RENDER);
     CgCore *c = arg;
@@ -959,9 +975,14 @@ static void done_main(void *arg) {
         if (done_quit && !fx_head_fence()) break;
         uint64_t f = fx_head_fence();
         plat_mutex_unlock(&done_lock);
-        cg_core_fence_wait(c, f, UINT64_MAX);
+        int ok = cg_core_fence_wait(c, f, UINT64_MAX);
+        uint64_t done = cg_core_fence_done(c);
         plat_mutex_lock(&done_lock);
-        fx_drain(cg_core_fence_done(c));
+        publish_effects(c, done);
+        if (!ok && fx_head_fence() == f) {
+            // The device can have stopped while a graphics fence was pending.
+            fx_discard();
+        }
     }
     plat_mutex_unlock(&done_lock);
     hos_hot_thread_leave();
@@ -977,6 +998,7 @@ static void fx_submitted_core(CgCore *c, uint64_t f) {
         fx_setup(&h, gpu_order, !setting_off("CORE_FX_SUPERSEDE"));
     }
     plat_mutex_lock(&done_lock);
+    if (cg_core_fence_failed(c, f)) fx_reset();
     if (fx_submitted(f)) {
         if (!done_thread) {
             plat_cond_init(&done_cond);
@@ -987,6 +1009,7 @@ static void fx_submitted_core(CgCore *c, uint64_t f) {
         }
         plat_cond_signal(&done_cond);
     }
+    __atomic_store_n(&last_submit, f, __ATOMIC_RELEASE);
     plat_mutex_unlock(&done_lock);
 }
 
@@ -995,7 +1018,8 @@ static uint64_t fx_catch_up(CgCore *c) {
     uint64_t done = cg_core_fence_done(c);
     plat_mutex_lock(&done_lock);
     uint64_t h = fx_head_fence();
-    if (h && h <= done) fx_waits_applied++, fx_drain(done);
+    if (h && h <= done) fx_waits_applied++;
+    done = publish_effects(c, done);
     plat_mutex_unlock(&done_lock);
     return done;
 }
@@ -1218,7 +1242,10 @@ static int core_cap_resource_write(const void *key, uint32_t key_len, const void
     CgCore *c = core_get();
     submit_lock();   // (the carried state and the core: as every submit)
     carry_walk(copy, n);
-    cg_core_submit(c, recs, bytes, 1);
+    uint64_t ticket = cg_core_submit(c, recs, bytes, 1);
+    plat_mutex_lock(&done_lock);
+    __atomic_store_n(&last_submit, ticket, __ATOMIC_RELEASE);   // the restore has no guest effects
+    plat_mutex_unlock(&done_lock);
     plat_mutex_unlock(&submit_mu);
     rt_log("replay: the graphics state the capture started with is set again (%llu bytes)", (unsigned long long)n);
     return 1;
@@ -1230,7 +1257,8 @@ _Atomic uint64_t nvn_perf_submit_ns, nvn_perf_walk_ns, nvn_perf_lock_ns, nvn_per
 
 static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_ticks) {
     (void)submitted_ticks;
-    const uint64_t t_lock = (rt_trace & RT_TRACE_PERF) ? plat_now_ns() : 0;
+    int profile = cg_core_async_profile_enabled();
+    const uint64_t t_lock = ((rt_trace & RT_TRACE_PERF) || profile) ? plat_now_ns() : 0;
     submit_lock();
     const uint64_t t_walk = t_lock ? plat_now_ns() : 0;
     CgCore *c = core_get();
@@ -1251,18 +1279,23 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
         arena = malloc(arena_cap);
         if (!arena) rt_fatal("gfx: out of memory for a recording of %zu bytes", w.need);
     }
-    const void *recs[1] = {arena};
-    size_t bytes[1] = {w.used};
+    // Transfer the flattened recording from the writer to this submission.
+    // The command handles and deferred source pointers end at walk().
+    uint8_t *owned = arena;
+    const void *recs[1] = {owned};
+    const size_t bytes[1] = {w.used};
+    arena = NULL;
+    w = (CgRecWriter){0};
     const uint64_t t_core = t_lock ? plat_now_ns() : 0;
-    uint64_t f = cg_core_submit(c, recs, bytes, 1);
-    if (t_lock) {
+    uint64_t f = cg_core_submit_at(c, recs, bytes, 1, profile ? t_lock : 0);
+    if (rt_trace & RT_TRACE_PERF) {
         const uint64_t t_end = plat_now_ns();
         nvn_perf_lock_ns += t_walk - t_lock, nvn_perf_walk_ns += t_core - t_walk, nvn_perf_submit_ns += t_end - t_core;
         nvn_perf_submits++;
     }
-    __atomic_store_n(&last_submit, f, __ATOMIC_RELEASE);
-    carry_walk(arena, w.used);
+    carry_walk(owned, bytes[0]);
     fx_submitted_core(c, f);
+    arena = owned;   // recycle after the inline consumer has finished with the bytes
     plat_mutex_unlock(&submit_mu);
     return f;
 }
@@ -1436,9 +1469,22 @@ static void core_texture_release(const tex_t *t) { (void)t; }
 static void core_program_release(const prog_t *p) { (void)p; }   // the core keeps programs: recordings in flight name them
 static int core_fence_wait(uint64_t value, uint64_t timeout_ns) {
     CgCore *c = core_get();
-    int r = cg_core_fence_wait(c, value, timeout_ns);
-    fx_catch_up(c);
-    return r;
+    if (!cg_core_fence_wait(c, value, timeout_ns)) return fx_catch_up(c) >= value;
+    plat_mutex_lock(&done_lock);
+    const uint64_t done = publish_effects(c, value);
+    plat_mutex_unlock(&done_lock);
+    return done >= value;
+}
+static int core_fence_failed(uint64_t value) {
+    CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
+    return c && cg_core_fence_failed(c, value);
+}
+static void core_guest_timing(GfxGuestTiming kind, uint64_t ns, uint64_t fence) {
+    CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
+    if (!c) return;
+    static const CgCoreGuestTiming metrics[] = {CG_GUEST_SUBMIT, CG_GUEST_SYNC, CG_GUEST_ACQUIRE};
+    if (kind == GFX_TIME_SUBMIT) cg_core_submit_returned(c, fence);
+    cg_core_guest_timing(c, metrics[kind], ns);
 }
 static uint64_t core_fence_done(void) { return fx_catch_up(core_get()); }
 static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
@@ -1447,7 +1493,11 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     if (t) image_of(t, &img);
     CgCore *c = core_get();
     plat_mutex_lock(&present_mu);
-    if (t) cg_core_present_acquire(c);
+    if (t) {
+        const uint64_t start = cg_core_async_profile_enabled() ? plat_now_ns() : 0;
+        cg_core_present_acquire(c);
+        if (start) cg_core_guest_timing(c, CG_SURFACE_ACQUIRE, plat_now_ns() - start);
+    }
     submit_lock();
     cg_core_present(c, t ? &img : NULL, crop);
     mem_watch_present();
@@ -1464,8 +1514,7 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     }
 }
 static void core_finish(void) {
-    cg_core_finish(core_get());
-    fx_catch_up(core_get());
+    core_fence_wait(__atomic_load_n(&last_submit, __ATOMIC_ACQUIRE), UINT64_MAX);
 }
 static void core_read_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint8_t *dst, uint64_t row,
                              uint64_t img) {
@@ -1475,12 +1524,15 @@ static void core_read_texels(const tex_t *t, const view_t *v, const NVNcopyRegio
     view_of(v, v != NULL, &vw);
     CgRegion rg = {r->xoffset, r->yoffset, r->zoffset, r->width, r->height, r->depth};
     CgCore *c = core_get();
+    const uint64_t start = cg_core_async_profile_enabled() ? plat_now_ns() : 0;
     submit_lock();
     int ok = cg_core_read_image(c, &i, &vw, &rg, dst, row, img);
     plat_mutex_unlock(&submit_mu);
-    if (ok) return;
-    const uint8_t *base = cpu_addr(i.addr, i.size);   // never on the GPU: what its storage holds
-    if (base) cg_image_read_texels(base, &i, &vw, &rg, dst, row, img);
+    if (!ok) {
+        const uint8_t *base = cpu_addr(i.addr, i.size);   // never on the GPU: what its storage holds
+        if (base) cg_image_read_texels(base, &i, &vw, &rg, dst, row, img);
+    }
+    if (start) cg_core_guest_timing(c, CG_GUEST_READBACK, plat_now_ns() - start);
 }
 // WriteTexels: the CPU writes the texels into the texture's storage (block-linear, as the GPU reads it); the core
 // takes those bytes as written and sends them up with the next submit
@@ -1523,9 +1575,11 @@ static void core_guest_read(uint64_t addr, uint64_t size) {
     // that drew the image), as around any blocking host wait, so the game's other threads run on
     CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
     if (c && cg_core_may_write_back(c, addr, size)) {
+        const uint64_t start = cg_core_async_profile_enabled() ? plat_now_ns() : 0;
         int away = kern_core_away();
         submit_lock(), cg_core_write_back(c, addr, size), plat_mutex_unlock(&submit_mu);
         kern_core_back(&away);
+        if (start) cg_core_guest_timing(c, CG_GUEST_READBACK, plat_now_ns() - start);
     }
 }
 static void core_cpu_synced(uint64_t fence) { (void)fence; }
@@ -1609,6 +1663,8 @@ const GfxBackend gfx_core_backend = {
     .submit = core_submit,
     .fence_wait = core_fence_wait,
     .fence_done = core_fence_done,
+    .fence_failed = core_fence_failed,
+    .guest_timing = core_guest_timing,
     .present = core_present,
     .finish = core_finish,
     .read_texels = core_read_texels,

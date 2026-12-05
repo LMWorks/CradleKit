@@ -265,6 +265,7 @@ struct Vk {
     int fault_reported = 0;
     bool trace_loss = false, trace_draws = false;
     PFN_vkCmdCopyQueryPoolResults copy_watch_queries = nullptr;
+    PFN_vkCmdDrawIndexedIndirectCount draw_indexed_indirect_count = nullptr;
     PlatThread *watch_thread = nullptr;
     PlatMutex watch_lock{};
     std::atomic<bool> watch_stop{false};

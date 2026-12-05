@@ -544,6 +544,8 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
     f13.dynamicRendering = VK_TRUE, f13.synchronization2 = VK_TRUE, f13.maintenance4 = f13_have.maintenance4;
     f13.shaderDemoteToHelperInvocation = f13_have.shaderDemoteToHelperInvocation;
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
+    // The index count is also the draw predicate, so any uint32_t must be legal as the count-buffer word.
+    f12.drawIndirectCount = f12_have.drawIndirectCount && limits.maxDrawIndirectCount == UINT32_MAX;
     f12.timelineSemaphore = VK_TRUE, f12.uniformBufferStandardLayout = VK_TRUE, f12.shaderFloat16 = f12_have.shaderFloat16;
     f12.shaderInt8 = f12_have.shaderInt8, f12.scalarBlockLayout = f12_have.scalarBlockLayout;
     f12.storageBuffer8BitAccess = f12_have.storageBuffer8BitAccess;
@@ -618,6 +620,8 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
 #define D(n) n = (PFN_##n)vkGetDeviceProcAddr(v->dev, #n);
     CG_VK_DEVICE(D)
 #undef D
+    if (f12.drawIndirectCount)
+        v->draw_indexed_indirect_count = (PFN_vkCmdDrawIndexedIndirectCount)vkGetDeviceProcAddr(v->dev, "vkCmdDrawIndexedIndirectCount");
     if (checkpoints) {
         v->checkpoint = (PFN_vkCmdSetCheckpointNV)vkGetDeviceProcAddr(v->dev, "vkCmdSetCheckpointNV");
         v->checkpoint_data = (PFN_vkGetQueueCheckpointDataNV)vkGetDeviceProcAddr(v->dev, "vkGetQueueCheckpointDataNV");

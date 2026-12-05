@@ -1244,8 +1244,16 @@ int issue(Enc &e, const CgRecHdr *h) {
         const CgRecDrawIdxInd *d = (const CgRecDrawIdxInd *)(h + 1);
         VkBuffer ib;
         VkDeviceSize io;
-        if (buf_of(e.v, d->ind, 20, &ib, &io))
-            query_draw(e, 0), vkCmdDrawIndexedIndirect(e.cb, ib, io, 1, 20), query_draw(e, 1);
+        constexpr uint32_t stride = sizeof(VkDrawIndexedIndirectCommand);
+        if (buf_of(e.v, d->ind, stride, &ib, &io)) {
+            query_draw(e, 0);
+            // Execute one draw only when indexCount is nonzero. Empty records may retain stale instance counts.
+            if (e.v->draw_indexed_indirect_count)
+                e.v->draw_indexed_indirect_count(e.cb, ib, io, ib, io, 1, stride);
+            else
+                vkCmdDrawIndexedIndirect(e.cb, ib, io, 1, stride);
+            query_draw(e, 1);
+        }
     }
     return 1;
 }

@@ -3021,7 +3021,7 @@ uint32_t pull_program(CgCore *c) {
 // over each other, whose colour comes from a second stream per instance with divisor 2 and base instance 1: both read
 // element 1 (element 2, a third colour, shows a divisor taken as 1)
 const uint8_t kLeft[2][4] = {{255, 128, 64, 255}, {10, 200, 30, 255}}, kRight[4] = {40, 80, 160, 255};
-void pull_scene(CgCore *c, uint32_t prog) {
+void pull_scene(CgCore *c, uint32_t prog, bool indirect = false) {
     const uint64_t VB = 3 << 20, IB = VB + 2048, IN = VB + 1024;
     struct V { float x, y, z; uint8_t c[4]; };
     V vtx[10] = {{-1, -1, 0, {}}, {0, -1, 0, {}}, {-1, 1, 0, {}}, {0, -1, 0, {}}, {0, 1, 0, {}}, {-1, 1, 0, {}},
@@ -3052,9 +3052,24 @@ void pull_scene(CgCore *c, uint32_t prog) {
     d->prim = 4, d->first = 0, d->count = 6, d->instances = 1;
     va = r.put<CgRecVattr>(CG_REC_VATTR);
     va->first = 1, va->n = 1, va->a[0] = CgVattr{0x25, 0, 1};
-    CgRecDrawIdx *di = r.put<CgRecDrawIdx>(CG_REC_DRAW_IDX);
-    di->prim = 4, di->index_type = 1, di->count = 6, di->base_vertex = 6, di->base_instance = 1, di->instances = 2;
-    di->ibuf = A(IB);
+    if (indirect) {
+        const uint64_t args = IB + 256;
+        const VkDrawIndexedIndirectCommand commands[] = {{0, 1472790528, 15, 1048576, 0}, {6, 2, 0, 6, 0}};
+        // Base instance zero with the binding advanced one element is the same as the direct draw below.
+        CgRecVbuf *instances = r.put<CgRecVbuf>(CG_REC_VBUF);
+        instances->first = 1, instances->n = 1, instances->r[0] = {A(IN + 4), sizeof inst - 4};
+        CgRecUpdate *upload = r.put<CgRecUpdate>(CG_REC_UPDATE, sizeof commands);
+        upload->dst = A(args), upload->size = sizeof commands;
+        memcpy(upload + 1, commands, sizeof commands);
+        for (uint32_t i = 0; i < 2; i++) {
+            auto *idx = r.put<CgRecDrawIdxInd>(CG_REC_DRAW_IDX_IND);
+            *idx = {4, 1, A(IB), A(args + i * sizeof commands[0])};
+        }
+    } else {
+        CgRecDrawIdx *di = r.put<CgRecDrawIdx>(CG_REC_DRAW_IDX);
+        di->prim = 4, di->index_type = 1, di->count = 6, di->base_vertex = 6, di->base_instance = 1, di->instances = 2;
+        di->ibuf = A(IB);
+    }
     submit(c);
 }
 
@@ -3073,15 +3088,48 @@ CgCore *pull_core(int pipelines, int only, int sync, const char *cache,
 }
 
 // The scene through a core; its picture and the frame's counters
-int pull_run(CgCore *c, uint8_t *px, CgCoreFrameStats *st) {
+int pull_run(CgCore *c, uint8_t *px, CgCoreFrameStats *st, bool indirect = false) {
     memset(mem, 0, MEM_BYTES);
     dirty = 1;
-    pull_scene(c, pull_program(c));
+    pull_scene(c, pull_program(c), indirect);
     cg_core_stats(c, st, nullptr);
     CgImage i = image();
     CgView v = whole();
     CgRegion rg = {0, 0, 0, 64, 64, 1};
     return cg_core_read_image(c, &i, &v, &rg, px, 256, 64 * 256);
+}
+
+static std::atomic<uint32_t> raw_indirect_draws;
+static VKAPI_ATTR void VKAPI_CALL observe_raw_indirect(VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t) {
+    raw_indirect_draws++;
+}
+void indirect_zero_index_test() {
+    CgCore *c = pull_core(0, 0, 1, nullptr);
+    if (!c) return;
+    CgCoreVulkan backend{};
+    if (cg_core_vulkan(c, &backend)) {
+        const auto physical = (VkPhysicalDevice)backend.physical_device;
+        VkPhysicalDeviceProperties props{};
+        cg::vkGetPhysicalDeviceProperties(physical, &props);
+        VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12};
+        cg::vkGetPhysicalDeviceFeatures2(physical, &f);
+        if (f12.drawIndirectCount && props.limits.maxDrawIndirectCount == UINT32_MAX) {
+            uint8_t direct[64 * 256], indirect[64 * 256];
+            CgCoreFrameStats st{};
+            T_CHECK(pull_run(c, direct, &st));
+            const auto draw = cg::vkCmdDrawIndexedIndirect;
+            raw_indirect_draws = 0;
+            cg::vkCmdDrawIndexedIndirect = observe_raw_indirect;
+            const int ok = pull_run(c, indirect, &st, true);
+            cg::vkCmdDrawIndexedIndirect = draw;
+            T_CHECK(ok);
+            T_EQ_U64(raw_indirect_draws.load(), 0);
+            T_EQ_U64(memcmp(direct, indirect, sizeof direct), 0);
+            printf("t_core_vk: zero-index indirect draw preserves the target with a large instance count\n");
+        }
+    }
+    cg_core_destroy(c);
 }
 
 int near(const uint8_t *a, const uint8_t *b) {   // equal, or 1 apart (unorm conversions: gfx/shader/README.md)
@@ -5053,6 +5101,7 @@ int main(void) {
     msaa_resolve_test();
     standin_tests(0);
     standin_tests(1);
+    indirect_zero_index_test();
     prebuild_tests(0);
     prebuild_tests(1);
     transfers_versions(0);

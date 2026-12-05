@@ -4124,6 +4124,35 @@ void failed_batch_submit_test() {
     be->destroy(v);
 }
 
+void wait_stats_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    CgCoreHost host = {nullptr, nullptr, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be != nullptr);
+    if (!be) return;
+    auto *v = (cg::Vk *)be->self;
+    cg::vk_cmd_begin(v);
+    T_EQ_U64(cg::vk_cmd_submit(v, 1), VK_SUCCESS);
+    saved_poll = cg::vkGetSemaphoreCounterValue;
+    staging_polls = 0;
+    cg::vkGetSemaphoreCounterValue = observe_poll;
+    for (int enabled : {0, 1}) {
+        v->wait_stats = enabled;
+        v->wait_why = cg::Vk::WAIT_RING;
+        T_EQ_U64(cg::vk_wait(v, 1, enabled != 0), VK_SUCCESS);
+        v->wait_why = cg::Vk::WAIT_CMD;
+        T_EQ_U64(cg::vk_wait_seq(v, v->seq_submitted), VK_SUCCESS);
+    }
+    cg::vkGetSemaphoreCounterValue = saved_poll;
+    T_EQ_U64(staging_polls, 0);
+    T_EQ_U64(v->wait_n[cg::Vk::WAIT_RING], 1);
+    T_EQ_U64(v->wait_n[cg::Vk::WAIT_CMD], 1);
+    T_EQ_U64(v->pool_retire_stats.upload_waits, cg::submit_profile_enabled ? 1 : 0);
+    be->destroy(v);
+}
+
 void page_table_retirement_test() {
     constexpr uint64_t page = 4096, address = 0x10000000, alias = 0x10400000;
     CgCoreConfig cfg{};
@@ -4739,6 +4768,7 @@ int main(void) {
     virtual_pool_test(CG_MEM_IMPORT);
     page_table_retirement_test();
     failed_batch_submit_test();
+    wait_stats_test();
     {   // a fresh cache folder per run
         char dir[256];
         snprintf(dir, sizeof dir, "%s/t_core_vk_cache_%d_%llx", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid(),

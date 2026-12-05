@@ -738,6 +738,9 @@ rejected accesses on devices with buffer device addresses and stage atomics. The
 logs the shader, pass and address. Storage samples encode the shader's storage descriptor ordinal and byte offset. Counts are capped per
 batch, and an in-flight batch may be unavailable after a device loss.
 
+`CG_VK_WAIT_STATS=1` reports calls to the recorder's Vulkan timeline wait every 60 presents, with elapsed time by
+reason. The counts include waits whose fences had already completed. The profiler is off by default.
+
 Raging Loop, 2026-11-29 (rea-msi, RTX 4060 Laptop): the KEMCO and PQube publisher logos and the "Made with Unity"
 splash draw as nxnative's reference frames show them (live run, `--shot`). A capture recorded on this back end
 (300 frames from the second present, through the KEMCO logo) replays through it with pixel-identical pictures in all

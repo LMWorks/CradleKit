@@ -1087,17 +1087,10 @@ void vk_idle(Vk *v) {
     plat_mutex_unlock(&v->qlock);
 }
 
-// CG_VK_WAIT_STATS: a wait that blocks (its value not reached yet) counted and timed under v->wait_why
-static uint64_t wait_begin(Vk *v, VkSemaphore sem, uint64_t value, bool profile = false) {
-    if (!v->wait_stats && !profile) return 0;
-    uint64_t now = 0;
-    vk_timeline_poll(v->dev, sem, &now);
-    return now >= value ? 0 : plat_now_ns();
-}
-static void wait_end(Vk *v, uint64_t t0) {
-    if (!t0) return;
+// CG_VK_WAIT_STATS times the existing Vulkan calls without querying the timeline first.
+static void record_wait(Vk *v, uint64_t elapsed) {
     v->wait_n[v->wait_why]++;
-    v->wait_ns[v->wait_why] += plat_now_ns() - t0;
+    v->wait_ns[v->wait_why] += elapsed;
 }
 
 void vk_log_shader_program(Vk *v, const Program *p) {
@@ -1188,13 +1181,15 @@ VkResult vk_wait(Vk *v, uint64_t value, bool retired_mapping) {
     if (!value) return VK_SUCCESS;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->timeline, &value};
     const bool profile = retired_mapping && submit_profile_enabled;
-    const uint64_t t0 = wait_begin(v, v->timeline, value, profile);
+    const bool timed = v->wait_stats || profile;
+    const uint64_t t0 = timed ? plat_now_ns() : 0;
     VkResult r = vkWaitSemaphores(v->dev, &wi, UINT64_MAX);
-    if (profile && t0) {
+    const uint64_t elapsed = timed ? plat_now_ns() - t0 : 0;
+    if (profile) {
         v->pool_retire_stats.upload_waits++;
-        v->pool_retire_stats.upload_wait_ns += plat_now_ns() - t0;
+        v->pool_retire_stats.upload_wait_ns += elapsed;
     }
-    if (v->wait_stats) wait_end(v, t0);
+    if (v->wait_stats) record_wait(v, elapsed);
     vk_device_lost(v, r);
     if (r == VK_SUCCESS) vk_mem_readback_drain(v, value);
     else {
@@ -1208,9 +1203,9 @@ VkResult vk_wait_seq(Vk *v, uint64_t seq) {
     SubmitPhase phase(SM_SUBMIT);
     if (!seq || !v->seq_tl) return VK_SUCCESS;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->seq_tl, &seq};
-    const uint64_t t0 = wait_begin(v, v->seq_tl, seq);
+    const uint64_t t0 = v->wait_stats ? plat_now_ns() : 0;
     VkResult r = vkWaitSemaphores(v->dev, &wi, UINT64_MAX);
-    wait_end(v, t0);
+    if (v->wait_stats) record_wait(v, plat_now_ns() - t0);
     vk_device_lost(v, r);
     if (r == VK_SUCCESS) vk_mem_readback_drain(v, 0);   // (the readbacks of the parts done)
     else {
@@ -1291,7 +1286,7 @@ void vk_present(Vk *v, Img *src, const int crop[4]) {
             if (w > 0 && (size_t)w < sizeof line - at) at += (size_t)w;
             v->wait_n[i] = v->wait_ns[i] = 0;
         }
-        vk_log(v, "core: GPU waits over 60 presents (count, ms per present):%s; pool copies switched %llu", line,
+        vk_log(v, "core: GPU waits over 60 presents (API call count, ms per present):%s; pool copies switched %llu", line,
                (unsigned long long)v->pool_switches);
     }
     if (!v->window || !src) return;

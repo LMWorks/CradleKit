@@ -4391,6 +4391,63 @@ VKAPI_ATTR VkResult VKAPI_CALL before_batch_two(VkDevice dev, VkSemaphore sem, u
     return VK_SUCCESS;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL hide_readback_progress(VkDevice, VkSemaphore, uint64_t *value) {
+    *value = 0;
+    return VK_SUCCESS;
+}
+
+uint64_t write_one_page(void *, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) {
+    const uint64_t page = A(4096);
+    if (!max || page < addr || page - addr >= size) return 0;
+    pages[0] = page;
+    return 1;
+}
+
+void upload_readback_range_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.mem_mode = CG_MEM_MIRROR;
+    CgCoreHost host = {nullptr, write_one_page, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    if (!v->fast_readback) { be->destroy(v); return; }
+    memset(mem, 0, 4 * 4096);
+    be->pool_add(v, A(0), 4 * 4096, CG_POOL_CPU_VISIBLE, nullptr);
+    cg::vk_cmd_begin(v);
+    T_CHECK(cg::vk_mem_buf(v, A(0), 4 * 4096));
+    cg::vk_mem_upload(v, v->cur_cb);
+    cg::vk_mem_readback_fill(v, A(4096 + 3), 20, 0x44332211, 1);
+    T_EQ_U64(cg::vk_cmd_submit(v, 1, true), VK_SUCCESS);
+    cg::vk_cmd_begin(v);
+    cg::vk_mem_readback_fill(v, A(8192), 16, 0x11111111, 2);
+    T_EQ_U64(cg::vk_cmd_submit(v, 2, true), VK_SUCCESS);
+    v->submitted = 2;
+    cg::vk_cmd_begin(v);
+    mem[4096 + 10] = 0xee;
+
+    observed_timeline = v->timeline;
+    observed_wait = 0;
+    staging_wait = cg::vkWaitSemaphores;
+    saved_poll = cg::vkGetSemaphoreCounterValue;
+    cg::vkWaitSemaphores = observe_wait;
+    cg::vkGetSemaphoreCounterValue = hide_readback_progress;
+    cg::vk_mem_upload(v, v->cur_cb);
+    cg::vkGetSemaphoreCounterValue = saved_poll;
+    cg::vkWaitSemaphores = staging_wait;
+    T_EQ_U64(observed_wait, 1);
+    const uint8_t pattern[] = {0x11, 0x22, 0x33, 0x44};
+    for (unsigned i = 0; i < 20; ++i)
+        T_EQ_U64(mem[4096 + 3 + i], i == 7 ? 0xee : pattern[i % 4]);
+    T_EQ_U64(mem[8192], 0);
+    cg::vk_mem_readback_drain(v, 2, cg::ReadbackScope::ThroughBatch);
+    T_EQ_U64(mem[8192], 0x11);
+    T_EQ_U64(cg::vk_cmd_submit(v, 0, true), VK_SUCCESS);
+    be->destroy(v);
+}
+
 PFN_vkQueueSubmit2 real_queue_submit;
 VkResult forced_submit_error;
 VKAPI_ATTR VkResult VKAPI_CALL fail_ticket_submit(VkQueue queue, uint32_t n, const VkSubmitInfo2 *si, VkFence fence) {
@@ -5162,6 +5219,7 @@ int main(void) {
     prepared_pool_test();
     readback_order(CG_MEM_MIRROR);
     readback_order(CG_MEM_IMPORT);
+    upload_readback_range_test();
     import_pool_remove_after_test();
     pool_fail_test();
     storage_writes_test();

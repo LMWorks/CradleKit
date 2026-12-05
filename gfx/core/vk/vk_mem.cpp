@@ -1371,7 +1371,7 @@ int vk_mem_split(Vk *v) {
     return 1;
 }
 
-static void rb_drain(Vk *v, uint64_t done, uint64_t sdone);
+static void rb_drain(Vk *v, uint64_t done, uint64_t sdone, bool try_only = false);
 
 uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller) {
     if (!v->staging_size || n > v->staging_size) return nullptr;
@@ -1506,9 +1506,36 @@ static uint8_t rb_byte(const Vk::Readback &rb, uint64_t k) {
     return rb.is_fill ? (uint8_t)(rb.fill >> (8 * (k & 3))) : ((const uint8_t *)rb.map)[k];
 }
 
-static void rb_rebase(const Vk::Readback &rb, uint64_t dst, uint64_t size, uint8_t *snap) {
+// Expand a per-byte difference to a mask without carrying between bytes.
+static uint64_t rb_keep(uint64_t current, uint64_t baseline) {
+    constexpr uint64_t low = 0x7f7f7f7f7f7f7f7full, high = ~low;
+    const uint64_t diff = current ^ baseline;
+    return (((diff | ((diff & low) + low)) & high) >> 7) * 0xff;
+}
+
+static uint64_t rb_word(const Vk::Readback &rb, uint64_t offset) {
+    uint64_t word;
+    if (!rb.is_fill) memcpy(&word, static_cast<const uint8_t *>(rb.map) + offset, sizeof word);
+    else {
+        const uint32_t shift = (offset & 3) * 8;
+        const uint32_t fill = shift ? (rb.fill >> shift) | (rb.fill << (32 - shift)) : rb.fill;
+        word = ((uint64_t)fill << 32) | fill;
+    }
+    return word;
+}
+
+static void rb_rebase(const Vk::Readback &rb, uint64_t dst, uint64_t size, uint8_t *snap, bool wide) {
     const uint64_t a = std::max(dst, rb.dst), e = std::min(dst + size, rb.dst + rb.size);
-    for (uint64_t b = a; b < e; b++)
+    uint64_t b = a;
+    for (; wide && b < e && e - b >= sizeof(uint64_t); b += sizeof(uint64_t)) {
+        uint64_t current, baseline;
+        memcpy(&current, snap + (b - dst), sizeof current);
+        memcpy(&baseline, rb.snap.data() + (b - rb.dst), sizeof baseline);
+        const uint64_t keep = rb_keep(current, baseline);
+        const uint64_t next = (current & keep) | (rb_word(rb, b - rb.dst) & ~keep);
+        memcpy(snap + (b - dst), &next, sizeof next);
+    }
+    for (; b < e; b++)
         if (snap[b - dst] == rb.snap[b - rb.dst]) snap[b - dst] = rb_byte(rb, b - rb.dst);
 }
 
@@ -1520,6 +1547,20 @@ static void rb_apply(Vk *v, Vk::Readback &rb, size_t i) {
         uint64_t *word = (uint64_t *)(uintptr_t)w;
         const uint64_t b0 = w < lo ? lo : w, b1 = w + 8 > hi ? hi : w + 8;
         uint64_t cur = __atomic_load_n(word, __ATOMIC_RELAXED), next;
+        if (v->fast_readback && b0 == w && b1 - b0 == sizeof cur) {
+            uint64_t baseline;
+            memcpy(&baseline, rb.snap.data() + (w - lo), sizeof baseline);
+            const uint64_t incoming = rb_word(rb, w - lo);
+            for (;;) {
+                const uint64_t keep = rb_keep(cur, baseline);
+                next = (cur & keep) | (incoming & ~keep);
+                if (next == cur || __atomic_compare_exchange_n(word, &cur, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    kept += __builtin_popcountll(keep & 0x0101010101010101ull);
+                    break;
+                }
+            }
+            continue;
+        }
         for (;;) {
             next = cur;
             uint64_t k_kept = 0;
@@ -1550,20 +1591,47 @@ static void rb_apply(Vk *v, Vk::Readback &rb, size_t i) {
     // store for it (the GPU wrote them before its own, in order)
     for (size_t j = i + 1; j < v->readbacks.size(); j++) {
         Vk::Readback &l = v->readbacks[j];
-        rb_rebase(rb, l.dst, l.size, l.snap.data());
+        rb_rebase(rb, l.dst, l.size, l.snap.data(), v->fast_readback);
     }
     if (GuestSnapshot *pending = v->encode_readbacks)
         for (const auto &s : pending->spans)
-            rb_rebase(rb, s.addr, s.end - s.addr, pending->bytes.data() + s.offset);
+            rb_rebase(rb, s.addr, s.end - s.addr, pending->bytes.data() + s.offset, v->fast_readback);
+}
+
+// Publish only immutable metadata. The owner keeps all entries indexed until their bytes are merged.
+static void rb_publish(Vk *v) {
+    if (v->fast_readback) {
+        std::shared_ptr<const Vk::ReadbackIndex> index;
+        if (!v->readbacks.empty()) {
+            auto next = std::make_shared<Vk::ReadbackIndex>();
+            next->first_fence = v->readbacks.front().fence;
+            next->first_seq = v->readbacks.front().seq;
+            next->ranges.reserve(v->readbacks.size());
+            for (const auto &rb : v->readbacks) {
+                next->max_size = std::max(next->max_size, rb.size);
+                next->ranges.push_back({rb.dst, rb.dst + rb.size, rb.fence});
+            }
+            std::sort(next->ranges.begin(), next->ranges.end(),
+                      [](const auto &a, const auto &b) { return a.dst < b.dst; });
+            index = std::move(next);
+        }
+        std::atomic_store_explicit(&v->rb_index, std::move(index), std::memory_order_release);
+    }
+    __atomic_store_n(&v->has_readbacks, !v->readbacks.empty(), __ATOMIC_RELEASE);
 }
 
 // The readbacks due: their batch's fence passed (done) or the part that carries them did (sdone, seq_tl)
-static void rb_drain(Vk *v, uint64_t done, uint64_t sdone) {
+static void rb_drain(Vk *v, uint64_t done, uint64_t sdone, bool try_only) {
     if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
+    if (v->fast_readback) {
+        const auto index = std::atomic_load_explicit(&v->rb_index, std::memory_order_acquire);
+        if (!index || (index->first_fence > done && index->first_seq > sdone)) return;
+    }
     UploadTiming upload(UD_MERGE);
     WaitTiming lock("readback_lock", done);
-    plat_mutex_lock(&v->rblock);
+    ReadbackOwner owner(v, try_only);
     lock.stop();
+    if (!owner) return;
     WaitTiming timing("readback_merge", done);
     size_t n = 0;   // (in record order, both fence and seq rising, so the due ones come first)
     while (n < v->readbacks.size() && (v->readbacks[n].fence <= done || v->readbacks[n].seq <= sdone)) {
@@ -1573,13 +1641,13 @@ static void rb_drain(Vk *v, uint64_t done, uint64_t sdone) {
     for (size_t i = 0; i < n; i++)
         if (v->snap_free.size() < 64) v->readbacks[i].snap.clear(), v->snap_free.push_back(std::move(v->readbacks[i].snap));
     v->readbacks.erase(v->readbacks.begin(), v->readbacks.begin() + (ptrdiff_t)n);
-    __atomic_store_n(&v->has_readbacks, v->readbacks.empty() ? 0 : 1, __ATOMIC_RELEASE);
-    plat_mutex_unlock(&v->rblock);
+    if (n) rb_publish(v);
 }
 
-void vk_mem_readback_drain(Vk *v, uint64_t done) {
+void vk_mem_readback_drain(Vk *v, uint64_t done, ReadbackScope scope) {
     if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
-    rb_drain(v, done, done == UINT64_MAX ? UINT64_MAX : seq_done(v));
+    const uint64_t sdone = scope == ReadbackScope::ThroughBatch ? 0 : done == UINT64_MAX ? UINT64_MAX : seq_done(v);
+    rb_drain(v, done, sdone);
 }
 
 // Finalize hands the range back to the guest. Deliver completed writes in order, then cancel
@@ -1587,20 +1655,19 @@ void vk_mem_readback_drain(Vk *v, uint64_t done) {
 static void readbacks_retire(Vk *v, uint64_t addr, uint64_t size, uint64_t done) {
     vk_mem_readback_drain(v, done);
     if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
-    plat_mutex_lock(&v->rblock);
+    ReadbackOwner owner(v);
     auto &rbs = v->readbacks;
     auto removed = std::remove_if(rbs.begin(), rbs.end(), [&](const Vk::Readback &rb) {
         return rb.dst >= addr && rb.dst - addr < size;
     });
     rbs.erase(removed, rbs.end());
-    __atomic_store_n(&v->has_readbacks, rbs.empty() ? 0 : 1, __ATOMIC_RELEASE);
-    plat_mutex_unlock(&v->rblock);
+    rb_publish(v);
 }
 
 // A readback queued: the guest's bytes at dst now (the batch is being recorded) kept with it
 static void rb_push(Vk *v, uint64_t dst, uint64_t size, uint64_t fence, void *map, uint32_t fill, int is_fill) {
     if (v->trace_loss && v->cur_cb) v->recording.readbacks++;
-    plat_mutex_lock(&v->rblock);
+    ReadbackOwner owner(v);
     // (recorded into the part being recorded: due when that part is done, the seq_tl value its submit signals)
     Vk::Readback rb{dst, size, fence, v->cur_cb ? v->seq_submitted + 1 : UINT64_MAX, map, fill, is_fill, {}};
     if (!v->snap_free.empty()) rb.snap = std::move(v->snap_free.back()), v->snap_free.pop_back();
@@ -1613,8 +1680,7 @@ static void rb_push(Vk *v, uint64_t dst, uint64_t size, uint64_t fence, void *ma
     }
     memcpy(rb.snap.data(), before, size);
     v->readbacks.push_back(std::move(rb));
-    __atomic_store_n(&v->has_readbacks, 1, __ATOMIC_RELEASE);
-    plat_mutex_unlock(&v->rblock);
+    rb_publish(v);
 }
 
 void vk_mem_readback_dropped(Vk *v, uint64_t dst, uint64_t size, const char *why) {
@@ -1657,19 +1723,32 @@ void vk_mem_readback_fill(Vk *v, uint64_t dst_addr, uint64_t size, uint32_t val,
 
 // Wait for any in-flight GPU readback overlapping [lo, hi) so uploading those pages from guest RAM does not clobber
 // pending GPU writes into the mirror.
-static void drain_overlapping(Vk *v, uint64_t lo, uint64_t hi) {
+static void drain_overlapping(Vk *v, uint64_t lo, uint64_t hi, uint64_t done) {
     if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
     uint64_t wait_f = 0;
     {
         UploadTiming timing(UD_OVERLAP);
-        plat_mutex_lock(&v->rblock);
-        for (const Vk::Readback &rb : v->readbacks)
-            if (rb.dst < hi && rb.dst + rb.size > lo && rb.fence > wait_f) wait_f = rb.fence;
-        plat_mutex_unlock(&v->rblock);
+        if (v->fast_readback) {
+            const auto index = std::atomic_load_explicit(&v->rb_index, std::memory_order_acquire);
+            if (!index) return;
+            const uint64_t from = lo > index->max_size ? lo - index->max_size : 0;
+            auto it = std::lower_bound(index->ranges.begin(), index->ranges.end(), from,
+                                       [](const auto &r, uint64_t addr) { return r.dst < addr; });
+            for (; it != index->ranges.end() && it->dst < hi; ++it)
+                if (it->end > lo) wait_f = std::max(wait_f, it->fence);
+        } else {
+            ReadbackOwner owner(v);
+            for (const auto &rb : v->readbacks)
+                if (rb.dst < hi && rb.dst + rb.size > lo) wait_f = std::max(wait_f, rb.fence);
+        }
     }
-    if (wait_f) {
+    if (v->fast_readback && wait_f && wait_f <= done) {
+        SubmitPhase phase(SM_SUBMIT);
+        vk_mem_readback_drain(v, wait_f, ReadbackScope::ThroughBatch);
+    } else if (wait_f) {
         v->wait_why = Vk::WAIT_READBACK;
-        vk_wait(v, wait_f, "upload_readback_overlap");
+        vk_wait(v, wait_f, "upload_readback_overlap", done, false,
+                v->fast_readback ? ReadbackScope::ThroughBatch : ReadbackScope::CompletedParts);
         v->wait_why = Vk::WAIT_OTHER;
     }
 }
@@ -1732,7 +1811,10 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
         vk_wait(v, mapped_fence, "upload_retired_mapping", done, true);
         vk_timeline_poll(v->dev, v->timeline, &done);
     }
-    vk_mem_readback_drain(v, done);
+    if (v->fast_readback && __atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE))
+        rb_drain(v, done, seq_done(v), true);
+    else if (!v->fast_readback)
+        vk_mem_readback_drain(v, done);
     {
         UploadTiming timing(UD_RECLAIM);
         vk_mem_reclaim_pools(v, done);
@@ -1819,7 +1901,7 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
                                     p.kind == POOL_COPY ? "it goes up whole" : "its images are uploaded again");
             }
             p.need_full = 0;
-            if (!first && p.kind == POOL_COPY) drain_overlapping(v, p.addr, p.addr + p.size);
+            if (!first && p.kind == POOL_COPY) drain_overlapping(v, p.addr, p.addr + p.size, done);
             copy_run(v, cb, p, 0, p.size, got == UINT64_MAX && !first ? 1 : 0, copies);
             copies.flush(v, cb, p.buf);
             if (first && got != UINT64_MAX) mark_pages(v, p, got);   // (the query reset them: their images still)
@@ -1835,7 +1917,7 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
             if (a < p.addr) a = p.addr;
             if (e > p.addr + p.size) e = p.addr + p.size;
             if (e > a) {
-                drain_overlapping(v, a, e);
+                drain_overlapping(v, a, e, done);
                 copy_run(v, cb, p, a - p.addr, e - a, 1, copies);
             }
             i = j;
@@ -1856,7 +1938,7 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
                 vkCmdPipelineBarrier2(cb, &dep);
                 explicit_dst = p->buf;
             }
-            drain_overlapping(v, r.addr, r.addr + r.size);
+            drain_overlapping(v, r.addr, r.addr + r.size, done);
             copy_run(v, cb, *p, r.addr - p->addr, r.size, 2, copies);
             if (p->kind == POOL_COPY) explicit_end = r.addr + r.size;
         } else {

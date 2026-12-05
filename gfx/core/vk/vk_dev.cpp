@@ -360,6 +360,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
     };
     v->staging_fast = setting("CG_VK_STAGING_FAST", true);
     v->mirror_batch = setting("CG_VK_MIRROR_BATCH", true);
+    v->fast_readback = setting("CG_VK_READBACK_FAST", true);
     const bool diagnostics = v->trace_loss = setting("CG_VK_DEVICE_DIAG", false);
     v->trace_draws = diagnostics && atoi(getenv("CG_VK_DEVICE_DIAG")) >= 2;
     const bool checkpoints = diagnostics && has_ext(ex, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
@@ -710,6 +711,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
     if (!vk_pool_init(v, why)) return 0;
     plat_mutex_init(&v->qlock);
     plat_mutex_init(&v->rblock);
+    plat_cond_init(&v->rb_changed);
     plat_mutex_init(&v->mem_lock);
     v->mem_lock_init = 1;
     plat_mutex_init(&v->spare_lock);
@@ -1211,7 +1213,7 @@ static VkResult wait_retirement(Vk *v, const VkSemaphoreWaitInfo &wi) {
     return v->submit_error.load(std::memory_order_acquire);
 }
 
-VkResult vk_wait(Vk *v, uint64_t value, const char *site, uint64_t observed, bool retired_mapping) {
+VkResult vk_wait(Vk *v, uint64_t value, const char *site, uint64_t observed, bool retired_mapping, ReadbackScope scope) {
     SubmitPhase phase(SM_SUBMIT);
     if (!value) return VK_SUCCESS;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->timeline, &value};
@@ -1230,7 +1232,7 @@ VkResult vk_wait(Vk *v, uint64_t value, const char *site, uint64_t observed, boo
     }
     if (v->wait_stats) record_wait(v, elapsed);
     vk_device_lost(v, r);
-    if (r == VK_SUCCESS) vk_mem_readback_drain(v, value);
+    if (r == VK_SUCCESS) vk_mem_readback_drain(v, value, scope);
     else {
         static int told;
         if (told++ < 4) vk_log(v, "core: waiting for batch %llu failed (%d)", (unsigned long long)value, (int)r);

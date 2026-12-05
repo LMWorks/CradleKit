@@ -2788,9 +2788,10 @@ static void run_encode(Vk *v, void *arg) {
     v->encode_words = &job.words;
     encode_batch(job.encoder);
     v->encode_bytes = v->encode_words = nullptr;
-    plat_mutex_lock(&v->rblock);
-    v->encode_readbacks = nullptr;
-    plat_mutex_unlock(&v->rblock);
+    {
+        ReadbackOwner owner(v);
+        v->encode_readbacks = nullptr;
+    }
     if (submit_sample) submit_sample->enter(SM_SUBMIT);
     if (start) {
         v->submit_trace->sample(SubmitTrace::ENCODE_WORK, submit_sample ?
@@ -2940,37 +2941,27 @@ static EncodeAdmission defer_encode(Enc &e) {
     // Resolve pointers from the same frozen words the worker will read.
     std::sort(job.storage_words.begin(), job.storage_words.end());
     job.storage_words.erase(std::unique(job.storage_words.begin(), job.storage_words.end()), job.storage_words.end());
-    plat_mutex_lock(&v->rblock);
-    if (!job.words.capture()) {
-        plat_mutex_unlock(&v->rblock);
-        return EncodeAdmission::Restricted;
-    }
+    ReadbackOwner owner(v);
+    if (!job.words.capture()) return EncodeAdmission::Restricted;
     for (uint64_t addr : job.storage_words) snapshot_storage(v, job, job.words.find(addr, 12));
     for (const PoolBuf *p : job.lazy) {
         for (const CgRange &r : job.readback_ranges)
             if (r.addr < p->addr + p->size && p->addr < r.addr + r.size && vk_mem_find(v, r.addr, r.size) != p) {
-                plat_mutex_unlock(&v->rblock);
                 return EncodeAdmission::Restricted;
             }
         inputs.push_back({p->addr, p->size});
     }
     if ((!job.lazy.empty() && !job.guest.plan(inputs, available)) ||
-        !job.readbacks.plan(job.readback_ranges, available - job.guest.bytes.size())) {
-        plat_mutex_unlock(&v->rblock);
+        !job.readbacks.plan(job.readback_ranges, available - job.guest.bytes.size()))
         return EncodeAdmission::Capacity;
-    }
     for (const Vk::Readback &r : v->readbacks) {
         if (!job.guest.overlaps(r.dst, r.size) && !job.words.overlaps(r.dst, r.size)) continue;
-        plat_mutex_unlock(&v->rblock);
         return EncodeAdmission::Restricted;
     }
-    if (!job.guest.capture() || !job.readbacks.capture()) {
-        plat_mutex_unlock(&v->rblock);
-        return EncodeAdmission::Restricted;
-    }
+    if (!job.guest.capture() || !job.readbacks.capture()) return EncodeAdmission::Restricted;
     // The baseline follows earlier GPU writebacks before this batch installs its readbacks.
     v->encode_readbacks = &job.readbacks;
-    plat_mutex_unlock(&v->rblock);
+    owner.release();
 
     // Pin only after admission. A fallback leaves image eviction untouched.
     for (Img *im : job.pin_images) im->last_frame = v->frame_seq;
@@ -3028,7 +3019,8 @@ bool vk_execute(Vk *v, Batch &b) {
     Frame &f = v->frames[fi];
     v->cur = (v->cur + 1) % Vk::NBATCH;
     v->wait_why = Vk::WAIT_RING;
-    const VkResult frame_ready = vk_wait(v, f.fence, "batch_ring");   // the frame's descriptors and retired buffers are free
+    const VkResult frame_ready = vk_wait(v, f.fence, "batch_ring", 0, false,
+                                         v->fast_readback ? ReadbackScope::ThroughBatch : ReadbackScope::CompletedParts);   // the frame's descriptors and retired buffers are free
     v->wait_why = Vk::WAIT_OTHER;
     if (frame_ready != VK_SUCCESS && vk_submit_terminal(v)) return false;
     if (v->shader_access_address && frame_ready == VK_SUCCESS) {

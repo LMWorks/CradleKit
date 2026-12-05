@@ -161,6 +161,12 @@ console). hos/nvn copies a transfer into guest memory itself only with no GPU (`
 one the core's readbacks or the guest pages carry it. A shader's stores into storage buffers in a CPU-visible copy are
 not read back.
 
+`CG_VK_READBACK_FAST` defaults to 1. Uploads look up pending writers by address and wait through the
+newest overlapping batch. The ordered readback owner keeps entries visible in the address index until
+their guest bytes are merged. Fence observers and staging reuse still drain the covered entries before
+publishing completion or releasing their staging bytes. Full words use a byte mask and atomic
+compare-and-swap. Set `CG_VK_READBACK_FAST=0` to use the serialized scan and byte-by-byte merge.
+
 A fully marked Windows HOS build uses `WRITE_WATCH=soft` by default for private physical allocations in the alias
 reservation. The low heap and stack retain Windows write watch. An unmarked build, capture or fixed-layout replay
 falls back to the OS collector. Use `--set WRITE_WATCH=os` to select it explicitly. With software tracking,

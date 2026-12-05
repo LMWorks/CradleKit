@@ -7,6 +7,7 @@
 #include <vulkan/vulkan.h>
 
 #include <atomic>
+#include <memory>
 #include <set>
 #include <unordered_map>
 #include <string>
@@ -358,7 +359,7 @@ struct Vk {
     bool async_parts = false, async_encode = false;
     EncodeJob *encode_job = nullptr;
     const GuestSnapshot *encode_bytes = nullptr, *encode_words = nullptr;
-    GuestSnapshot *encode_readbacks = nullptr;   // under rblock
+    GuestSnapshot *encode_readbacks = nullptr;   // under ReadbackOwner
     SubmitTrace *submit_trace = nullptr;
     PlatMutex submit_fail_lock = PLAT_MUTEX_INIT;
     std::unordered_map<uint64_t, uint64_t> failed_batches;   // ticket -> first dropped part
@@ -378,8 +379,17 @@ struct Vk {
         int is_fill;
         std::vector<uint8_t> snap;
     };
+    struct ReadbackIndex {
+        struct Range { uint64_t dst, end, fence; };
+        std::vector<Range> ranges;
+        uint64_t max_size = 0, first_fence = 0, first_seq = 0;
+    };
+    bool fast_readback = true;
     PlatMutex rblock;
-    std::vector<Readback> readbacks;
+    PlatCond rb_changed;
+    bool rb_owned = false;
+    std::shared_ptr<const ReadbackIndex> rb_index;
+    std::vector<Readback> readbacks;   // ordered by batch and part, under ReadbackOwner
     std::vector<std::vector<uint8_t>> snap_free;   // snapshots' buffers for reuse (under rblock)
     volatile int32_t has_readbacks = 0;
     uint64_t readbacks_dropped = 0, readback_bytes_kept = 0;   // never queued (no buffer, no staging); CPU bytes kept
@@ -626,6 +636,39 @@ int vk_alloc(Vk *v, VkMemoryRequirements req, VkMemoryPropertyFlags want, VkMemo
              int bda = 0, int optimal = 0);
 void vk_free(Vk *v, Alloc *a);
 VkBuffer vk_buffer(Vk *v, uint64_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags want, Alloc *a);
+// The queue and its mutable baselines have one owner. Range readers use published metadata.
+struct ReadbackOwner {
+    Vk *v;
+    explicit ReadbackOwner(Vk *v, bool try_only = false) : v(v) {
+        plat_mutex_lock(&v->rblock);
+        if (!v->fast_readback) return;
+        while (v->rb_owned) {
+            if (try_only) {
+                plat_mutex_unlock(&v->rblock);
+                this->v = nullptr;
+                return;
+            }
+            plat_cond_wait(&v->rb_changed, &v->rblock);
+        }
+        v->rb_owned = true;
+        plat_mutex_unlock(&v->rblock);
+    }
+    ReadbackOwner(const ReadbackOwner &) = delete;
+    ReadbackOwner &operator=(const ReadbackOwner &) = delete;
+    ~ReadbackOwner() { release(); }
+    explicit operator bool() const { return v; }
+    void release() {
+        if (!v) return;
+        if (v->fast_readback) {
+            plat_mutex_lock(&v->rblock);
+            v->rb_owned = false;
+            plat_cond_broadcast(&v->rb_changed);
+        }
+        plat_mutex_unlock(&v->rblock);
+        v = nullptr;
+    }
+};
+
 // A command buffer of its own, submitted and waited for (uploads off the batch path: c1 constants, readbacks)
 VkCommandBuffer vk_once_begin(Vk *v, VkCommandPool *pool);
 VkResult vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb);
@@ -637,7 +680,9 @@ inline void vk_checkpoint(Vk *v, Checkpoint kind, uint32_t detail = 0) {
 }
 void vk_device_lost(Vk *v, VkResult result);
 void vk_log_shader_program(Vk *v, const Program *p);
-VkResult vk_wait(Vk *v, uint64_t value, const char *site, uint64_t observed = 0, bool retired_mapping = false);   // true: the upload's poll found it pending
+enum class ReadbackScope { CompletedParts, ThroughBatch };
+VkResult vk_wait(Vk *v, uint64_t value, const char *site, uint64_t observed = 0, bool retired_mapping = false,
+                 ReadbackScope scope = ReadbackScope::CompletedParts);   // true: the upload's poll found it pending
 VkResult vk_wait_seq(Vk *v, uint64_t seq, const char *site, uint64_t batch = 0, uint64_t observed = 0);   // the parts up to seq (seq_tl) done, then their readbacks land
 void vk_wait_all(Vk *v, const char *site);                 // every batch and part submitted done
 void vk_idle(Vk *v, const char *site);   // vkDeviceWaitIdle under qlock (external sync of every queue), then the readbacks land
@@ -703,7 +748,7 @@ void vk_mem_readback_copy(Vk *v, VkCommandBuffer cb, VkBuffer src, uint64_t src_
                           uint64_t fence);
 void vk_mem_readback_staged(Vk *v, uint64_t dst_addr, void *map, uint64_t size, uint64_t fence);
 void vk_mem_readback_fill(Vk *v, uint64_t dst_addr, uint64_t size, uint32_t val, uint64_t fence);
-void vk_mem_readback_drain(Vk *v, uint64_t done);
+void vk_mem_readback_drain(Vk *v, uint64_t done, ReadbackScope scope = ReadbackScope::CompletedParts);
 void vk_mem_reclaim_pools(Vk *v, uint64_t done, bool edit_pending = true);
 // A GPU write into a CPU-visible pool that will not reach the guest pages (no buffer for the pool, no staging bytes):
 // counted (CgCoreFrameStats.readbacks_dropped) and logged

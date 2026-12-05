@@ -158,9 +158,11 @@ int main(int argc, char **argv) {
 
     FILE *f = fopen(argv[2], "rb"), *o = fopen(argv[3], "wb");
     if (!f || !o) return 1;
-    static struct In in;
-    static struct Out out;
-    static Cpu c;
+    // Keep the register copies aligned for 256-bit AVX moves. Under Rosetta, an unaligned move into this
+    // static storage lost data when it straddled the end of the file-backed part of the data segment.
+    _Alignas(32) static struct In in;
+    _Alignas(32) static struct Out out;
+    _Alignas(32) static Cpu c;
     // --ubsan (common.ubsan_reports): each case's test index on stderr before it runs, so a report names its test
     int mark = getenv("CRADLE_CASE_MARK") != NULL;
     while (fread(&in, sizeof in, 1, f) == 1) {

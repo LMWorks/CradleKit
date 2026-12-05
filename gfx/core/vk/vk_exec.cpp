@@ -2299,13 +2299,13 @@ void transfer(Enc &e, const CgRecHdr *h) {
     }
     case CG_REC_UPSCALE: {
         const CgRecUpscale *u = (const CgRecUpscale *)a;
-        if (vk_dlss_evaluate(v, e.cb, u)) {   // (DLSS's own pipelines and descriptors: everything is bound again)
-            e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
-            e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;
-            e.s.prim = -1;
-            memset(e.pushed_gen, 0, sizeof e.pushed_gen);
-            break;
-        }
+        const bool evaluated = vk_dlss_evaluate(v, e.cb, u);
+        // Streamline may have recorded commands before reporting a failure.
+        e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
+        e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;
+        e.s.prim = -1;
+        memset(e.pushed_gen, 0, sizeof e.pushed_gen);
+        if (evaluated) break;
         struct { CgRecHdr h; CgRecCopyImage c; } f;   // without DLSS: the input's rectangle filtered onto the output's
         memset(&f, 0, sizeof f);
         f.h.op = CG_REC_COPY_I2I, f.h.size = (uint32_t)sizeof f;

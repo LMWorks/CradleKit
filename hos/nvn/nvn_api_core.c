@@ -500,8 +500,8 @@ NVN_API(nvnSyncFinalize) { ((sync_t *)arg_p(c, 0))->magic = 0; }
 // the queue so far has completed"
 NVN_API(nvnQueueFenceSync) {
     sync_t *s = arg_p(c, 1);
-    s->fenced = 1;
-    s->fence = nvn_fence_last();
+    __atomic_store_n(&s->fence, nvn_fence_last(), __ATOMIC_RELAXED);
+    __atomic_store_n(&s->fenced, SYNC_QUEUED, __ATOMIC_RELEASE);
 }
 // void nvnQueueWaitSync(NVNqueue *q, const NVNsync *s): later commands of q wait on the GPU for the sync. Every sync
 // is a fence of the one host queue (QueueFenceSync) or a window acquire, both of work submitted before: the queue

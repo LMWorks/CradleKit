@@ -857,8 +857,8 @@ NVN_API(nvnWindowAcquireTexture) {
     // The sync means "the display no longer reads this image". Presents are copies queued in submit order, so it is
     // already satisfied: fenced = 3 with fence 0.
     if (s) {
-        s->fenced = 3;
-        s->fence = 0;
+        __atomic_store_n(&s->fence, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->fenced, SYNC_SIGNALED, __ATOMIC_RELEASE);
     }
     ret_x(c, NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS);
     if (start) {

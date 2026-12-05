@@ -572,32 +572,121 @@ extern uint64_t plat_win_dirty_mask;
 // first and writing only a clear one cost Grapnel's game threads 1.1 ms a frame more (cache lines moving between cores)
 // and its code 18 MB. A build that defines PLAT_WIN_SPAN_CONST (equal to plat_config's span, PLAT_WIN_DEFAULT_SPAN by
 // default) gets the mask as a constant instead of a load; the table's address is a link-time one either way.
-static inline void plat_win_mark(uint64_t addr, uint64_t size) {
+static inline __attribute__((always_inline)) void plat_win_mark_value(uint64_t addr, uint64_t size, uint8_t value) {
     uint8_t *t = plat_win_dirty_table;
 #if defined(PLAT_WIN_SPAN_CONST)
     const uint64_t m = PLAT_WIN_DIRTY_BYTES(PLAT_WIN_SPAN_CONST) - 1;
 #else
     const uint64_t m = plat_win_dirty_mask;
 #endif
-    __atomic_store_n(&t[(addr >> 12) & m], (uint8_t)1, __ATOMIC_RELEASE);
-    __atomic_store_n(&t[((addr + size - 1) >> 12) & m], (uint8_t)1, __ATOMIC_RELEASE);
+    __atomic_store_n(&t[(addr >> 12) & m], value, __ATOMIC_RELEASE);
+    __atomic_store_n(&t[((addr + size - 1) >> 12) & m], value, __ATOMIC_RELEASE);
 }
+static inline void plat_win_mark(uint64_t addr, uint64_t size) { plat_win_mark_value(addr, size, 1); }
 // Zero-based HOS guest window. Set the bitmap mode before starting guest threads.
 extern const uint8_t *plat_gpu_mark_bitmap;
 void plat_gpu_mark_init(int enabled);
 void plat_gpu_mark_mapping(uint64_t addr, uint64_t size);
-static inline void plat_gpu_mark_store(uint64_t addr, uint64_t size) {
+static inline __attribute__((always_inline)) void plat_gpu_mark_value(uint64_t addr, uint64_t size, uint8_t value) {
     uint64_t page = (addr & (PLAT_WIN_DEFAULT_SPAN - 1)) >> 12;
     const uint8_t *bits = plat_gpu_mark_bitmap;
     if (!bits || (__atomic_load_n(bits + (page >> 3), __ATOMIC_ACQUIRE) & (1u << (page & 7))))
-        plat_win_mark(addr, size);
+        plat_win_mark_value(addr, size, value);
 }
+static inline void plat_gpu_mark_store(uint64_t addr, uint64_t size) { plat_gpu_mark_value(addr, size, 1); }
 
 // Marks for a zero-based address space backed by the dirty table, without plat_win_init.
 #define PLAT_HAS_SOFT_WATCH 1
+extern uint64_t plat_mark_host_limit;   // upper bound for hostmark-instrumented stores
 void plat_mark_host_enable(uint64_t span);
 void plat_mark_host_write(const void *dst, uint64_t size);
+// MIRROR write journal. Only pages a GPU command can write are set.
+enum { PLAT_MIRROR_FAST_MARK = 2 };
+extern const uint8_t *plat_mirror_write_bitmap;
+extern uint8_t plat_mirror_store_fence_required;
+// The kit and lifted code must use the same barrier pairing. A Linux build for a kernel
+// without membarrier can select the local fence for both at build time.
+#ifndef PLAT_MIRROR_LOCAL_FENCE
+#if defined(_WIN32) || (defined(__linux__) && !defined(__PROSPERO__))
+#define PLAT_MIRROR_LOCAL_FENCE 0
+#else
+#define PLAT_MIRROR_LOCAL_FENCE 1
+#endif
+#endif
+void plat_mirror_enable(int enabled);
+void plat_mirror_forget(uint64_t addr, uint64_t size);
+uint64_t plat_mirror_gpu_write(uint64_t addr, uint64_t size);   // newly published pages
+void plat_mirror_publish_barrier(void);
+int plat_mirror_gpu_page(uint64_t addr);
+// Keep registers live across the rare journal calls, including in large lifted functions.
+#if defined(__clang__) && defined(__x86_64__) && __has_attribute(preserve_all)
+#define PLAT_MIRROR_SLOW __attribute__((preserve_all))
+#else
+#define PLAT_MIRROR_SLOW
+#endif
+PLAT_MIRROR_SLOW int plat_mirror_begin(uint64_t addr, uint64_t size);
+PLAT_MIRROR_SLOW void plat_mirror_end(int token, uint64_t addr, uint64_t size);
+PLAT_MIRROR_SLOW void plat_mirror_late(uint64_t addr, uint64_t size);
+PLAT_MIRROR_SLOW void plat_mirror_complete(int token, uint64_t addr, uint64_t size);
+int plat_mirror_touches(const uint8_t *bits, uint64_t addr, uint64_t size);
+static inline __attribute__((always_inline)) int plat_mirror_test_page(const uint8_t *bits, uint64_t page) {
+    return __atomic_load_n(bits + (page >> 3), __ATOMIC_ACQUIRE) & (1u << (page & 7));
+}
+static inline __attribute__((always_inline)) int plat_mirror_test(const uint8_t *bits, uint64_t addr, uint64_t size) {
+    if (!size || addr >= PLAT_WIN_DEFAULT_SPAN || size > PLAT_WIN_DEFAULT_SPAN - addr) return 0;
+    const uint64_t first = addr >> 12, last = (addr + size - 1) >> 12;
+    if (plat_mirror_test_page(bits, first)) return 1;
+    if (first == last) return 0;
+    if (size <= 4096 || last - first == 1) return plat_mirror_test_page(bits, last);
+    return plat_mirror_touches(bits, addr, size);
+}
+static inline __attribute__((always_inline)) void plat_mirror_store_barrier(void) {
+#if PLAT_MIRROR_LOCAL_FENCE
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#else
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+static inline __attribute__((always_inline)) void plat_mirror_finish(const uint8_t *bits, int token, uint64_t addr, uint64_t size) {
+    if (token) plat_mirror_end(token, addr, size);
+    else if (size && addr < PLAT_WIN_DEFAULT_SPAN && size <= PLAT_WIN_DEFAULT_SPAN - addr) {
+        plat_mirror_store_barrier();
+        if (plat_mirror_test(bits, addr, size)) plat_mirror_late(addr, size);
+    }
+}
+typedef struct PlatMirrorSpan { const void *addr; uint64_t size; } PlatMirrorSpan;
+int plat_mirror_native_begin(const void *addr, uint64_t size);
+void plat_mirror_native_end(int token, const void *addr, uint64_t size);
+int plat_mirror_native_begin_many(const PlatMirrorSpan *spans, uint64_t n);
+void plat_mirror_native_end_many(int token, const PlatMirrorSpan *spans, uint64_t n);
+int plat_mirror_writeback_begin(const PlatMirrorSpan *spans, uint64_t n);   // returns with the gate held on success
+void plat_mirror_mark_native(const void *addr, uint64_t size);   // release mark before the writer's ownership recheck
+static inline int plat_mirror_prewrite(const void *addr, uint64_t size) {
+    return __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE) ? plat_mirror_native_begin(addr, size) : 0;
+}
+int plat_mirror_busy(uint64_t addr, uint64_t size);   // under the gate
+int plat_mirror_busy_span(uint64_t addr, uint64_t size, uint64_t *first, uint64_t *last);   // under the gate
+void plat_mirror_wait_idle(uint64_t addr, uint64_t size);   // no journal or readback gate held
+void plat_mirror_record_locked(uint64_t addr, uint64_t size);   // under the gate
+enum { PLAT_MIRROR_WORDS = 64 };
+void plat_mirror_thread_exit(void);   // after the platform thread entry returns
+void plat_mirror_lock(void);
+void plat_mirror_unlock(void);
+int plat_mirror_peek(uint64_t page, uint64_t mask[PLAT_MIRROR_WORDS]);   // under the lock
+void plat_mirror_consume(uint64_t page, const uint64_t mask[PLAT_MIRROR_WORDS]);   // under the lock
+int plat_mirror_take(uint64_t page, uint64_t mask[PLAT_MIRROR_WORDS]);   // under the lock
+int plat_mirror_has_bytes(uint64_t page);   // under the lock
+void plat_mirror_retry(uint64_t page, uint8_t mark);
+uint64_t plat_mirror_keep(uint64_t addr);   // mask of the eight bytes at an aligned address, under the lock
+typedef struct PlatMirrorStats {
+    uint64_t pages, stores, overflows, native_locks;
+    uint64_t heavy_barriers, heavy_barrier_ns, retire_waits;
+    uint64_t thread_ranges, thread_folded, thread_fallbacks;
+    uint64_t exclusive_waits, exclusive_wait_ns;
+} PlatMirrorStats;
+void plat_mirror_measure(PlatMirrorStats *out);
 void plat_mark_discard(uint64_t addr, uint64_t size);  // decommitted page-aligned range
+uint64_t plat_mark_collect_tagged(uint64_t addr, uint64_t size, uint64_t *pages, uint8_t *tags, uint64_t max, int reset);
 uint64_t plat_mark_collect(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max, int reset);
 void plat_win_mark_range(uint64_t addr, uint64_t n);   // every page of [addr, addr + n) written (host bulk writes)
 // Who fills the table for the pages of [addr, addr + n) from now on (committed or not yet): PLAT_WIN_SRC_*. Returns the

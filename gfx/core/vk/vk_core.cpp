@@ -72,7 +72,17 @@ static uint64_t be_pool_remove_fence(void *self, uint64_t addr) {
 }
 static void be_pool_remove(void *self, uint64_t addr, uint64_t fence) { vk_mem_pool_remove(V(self), addr, fence); }
 static void be_pool_map(void *self, const VirtMap *m, uint64_t vaddr, uint64_t size) { vk_mem_virt_map(V(self), m, vaddr, size); }
-static void be_written(void *self, uint64_t addr, uint64_t size) { V(self)->host_written.push_back(CgRange{addr, size}); }
+static void be_written(void *self, uint64_t addr, uint64_t size, bool texels) {
+    auto *v = V(self);
+    if (texels && v->mem_mode == CG_MEM_MIRROR && v->host.written &&
+        __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE)) {
+        if (const PoolBuf *p = vk_mem_find(v, addr, size); p && !p->no_cpu_write) {
+            v->host_texels.push_back({addr, size});
+            return;
+        }
+    }
+    v->host_written.push_back({addr, size});
+}
 static void be_memory_changing(void *self, uint64_t addr, uint64_t size) {
     vk_mem_spares_drop(V(self), addr, size, "the guest's memory under it changes");
 }
@@ -213,6 +223,11 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->drain_encode = be_drain_encode;
     b->fence_failed = be_fence_failed, b->set_submit_trace = be_submit_trace;
     b->read_image = be_read_image, b->pool_add = be_pool_add, b->pool_remove = be_pool_remove, b->written = be_written;
+    b->mirror_stats = [](void *self, uint64_t *ranges, uint64_t *untracked) {
+        *ranges = V(self)->mirror_upload_ranges;
+        *untracked = V(self)->mirror_untracked;
+        vk_mem_mirror_report(V(self));
+    };
     b->pool_retire_stats = [](void *self) { return V(self)->pool_retire_stats; };
     b->memory_changing = be_memory_changing;
     b->pool_prepare = be_pool_prepare;

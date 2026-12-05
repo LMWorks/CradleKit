@@ -38,13 +38,13 @@ BODY = r"""
     CALL(f_@F@);
     uint64_t n = 0;
     for (uint64_t p = 0; p < 8; p++) {
-        int marked = plat_win_dirty_table[(((uint64_t)(uintptr_t)buf >> 12) + p) & plat_win_dirty_mask];
+        int marked = !!plat_win_dirty_table[(((uint64_t)(uintptr_t)buf >> 12) + p) & plat_win_dirty_mask];
         int expect = p == 0 || p == 1 || p == 3 || p == 5;
         if (marked != expect) { printf("buffer page %llu: marked %d\n", (unsigned long long)p, marked); return 1; }
         n += marked;
     }
     uint64_t sp = (uint64_t)(uintptr_t)(stack + (1 << 16)) - 32;
-    printf("stack %d\n", plat_win_dirty_table[(sp >> 12) & plat_win_dirty_mask]);
+    printf("stack %d\n", !!plat_win_dirty_table[(sp >> 12) & plat_win_dirty_mask]);
     return n == 4 ? 0 : 1;
 """
 
@@ -66,7 +66,7 @@ class DirtyMarks(unittest.TestCase):
     def test_variants(self):
         # (stack page marked, marks in the C): the frame and SP stores, then the grouped pair of buffer stores
         self.assertEqual(self.run_with('none', 'dirty_marks_skip = "none"\ndirty_marks_group = false\n'),
-                         ('stack 1', 8))
+                         ('stack 1', 6))
         self.assertEqual(self.run_with('sp', 'dirty_marks_skip = "sp"\ndirty_marks_group = false\n'), ('stack 1', 6))
         self.assertEqual(self.run_with('frame', 'dirty_marks_group = false\n'), ('stack 0', 5))
         self.assertEqual(self.run_with('group', ''), ('stack 0', 3))   # the defaults: frame, grouped
@@ -75,6 +75,100 @@ class DirtyMarks(unittest.TestCase):
         code, out, gen_out = runner.run('off', SRC, '', 'return 0;')
         self.assertEqual(code, 0, out)
         self.assertNotIn('RT_MARK', ''.join(p.read_text() for p in (gen_out / 'main').glob('main_0*.c')))
+
+    def test_prestore_pair(self):
+        src = """
+            .text
+            .globl fn_pair
+        fn_pair:
+            stp x1, x2, [x0]
+            ret
+        """
+        _, syms = sample.build(src)
+        hooks = """
+            static unsigned phase;
+            static uint64_t data[2];
+            static uint8_t bitmap[(PLAT_WIN_DEFAULT_SPAN >> 15) + 1];
+            static int before(uint64_t addr, uint64_t n) {
+                if (phase != 0 || addr != (uintptr_t)data || n != 16 || data[0] || data[1]) abort();
+                phase = 1;
+                return 7;
+            }
+            static void after(int token, uint64_t addr, uint64_t n) {
+                if (phase != 1 || addr != (uintptr_t)data || n != 16 || token != 7 || data[0] != 2 || data[1] != 3)
+                    abort();
+                phase = 2;
+            }
+        """
+        body = f"""
+            uint64_t page = (uintptr_t)data >> 12;
+            bitmap[page >> 3] = 1u << (page & 7);
+            plat_mirror_write_bitmap = bitmap;
+            test_prestore = before;
+            test_poststore = after;
+            c->x[0] = (uintptr_t)data; c->x[1] = 2; c->x[2] = 3;
+            CALL(f_{syms['fn_pair']:x});
+            return phase != 2;
+        """
+        code, out, gen_out = runner.run('prestore-pair', src, 'dirty_marks = true\ndirty_marks_skip = "none"\ndirty_marks_group = false\n',
+                                        body, hooks=hooks)
+        self.assertEqual(code, 0, out)
+        text = ''.join(p.read_text() for p in (gen_out / 'main').glob('main_0*.c'))
+        self.assertIn('RT_PRESTORE(ea, 16, ST64', text)
+
+    def test_prestore_run(self):
+        src = """
+            .text
+            .globl fn_run
+        fn_run:
+            str x1, [x0]
+            str x2, [x0, #8]
+            add x3, x3, #1
+            str x3, [x0, #16]
+            str x4, [x0, #32]
+            ret
+        """
+        hooks = """
+            static uint64_t data[1024] __attribute__((aligned(4096)));
+            static unsigned calls;
+            static uint8_t bitmap[PLAT_WIN_DEFAULT_SPAN >> 15];
+            static int before(uint64_t addr, uint64_t n) {
+                if ((!calls && (addr != (uintptr_t)(data + 510) || n != 24)) ||
+                    (calls && (addr != (uintptr_t)(data + 514) || n != 8))) abort();
+                return ++calls;
+            }
+            static void after(int token, uint64_t addr, uint64_t n) {
+                if (token == 1 && (data[510] != 1 || data[511] != 2 || data[512] != 4 || data[514])) abort();
+                if (token == 2 && data[514] != 4) abort();
+            }
+        """
+        body = """
+            uint64_t second = ((uintptr_t)data >> 12) + 1;
+            test_prestore = before;
+            test_poststore = after;
+            c->x[0] = (uintptr_t)(data + 510);
+            c->x[1] = 1; c->x[2] = 2; c->x[3] = 3; c->x[4] = 4;
+            CALL(f_@F@);
+            if (calls || data[512] != 4) return 1;
+            memset(data, 0, sizeof data);
+            c->x[3] = 3;
+            plat_mirror_write_bitmap = bitmap;
+            CALL(f_@F@);
+            if (calls || data[512] != 4) return 1;
+            memset(data, 0, sizeof data);
+            c->x[3] = 3;
+            bitmap[second >> 3] = 1u << (second & 7);
+            CALL(f_@F@);
+            return calls != 2 || data[513];
+        """
+        _, syms = sample.build(src)
+        code, out, gen_out = runner.run('prestore-run', src,
+            'dirty_marks = true\ndirty_marks_skip = "none"\ndirty_marks_group = false\n',
+            body.replace('@F@', f'{syms["fn_run"]:x}'), hooks=hooks)
+        self.assertEqual(code, 0, out)
+        text = ''.join(p.read_text() for p in (gen_out / 'main').glob('main_0*.c'))
+        self.assertEqual(text.count('RT_PRESTORE('), 2)
+        self.assertEqual(text.count('RT_MARK('), 2)
 
 
 # A function whose last instruction is a call falls through, in the CFG, past its own end: the frame-pointer

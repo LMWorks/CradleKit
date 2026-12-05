@@ -390,8 +390,9 @@ static int six_read(const uint32_t *h, CioSixAxis *out, int max) {
     start();
     int player = h ? id_player((*h >> 8) & 0xff, NULL) : 0;
     CioMotion *m = player >= 0 ? cio_input_motion(player) : NULL;
+    int token = m && max > 0 ? plat_mirror_prewrite(out, (uint64_t)max * sizeof *out) : 0;
     int n = m ? cio_motion_read(m, out, max, plat_now_ns()) : 0;
-    if (n > 0) plat_mark_host_write(out, (uint64_t)n * sizeof *out);
+    plat_mirror_native_end(token, out, n > 0 ? (uint64_t)n * sizeof *out : 0);
     if (n <= 0) {
         six_rest(out);
         out->sampling = sampling;

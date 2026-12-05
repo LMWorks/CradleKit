@@ -65,6 +65,10 @@ static uint64_t host_written(void *u, uint64_t addr, uint64_t size, uint64_t *pa
     (void)u;
     return mem_written_pages(addr, size, pages, max);
 }
+static int host_mirror_tracking(void *u, uint64_t addr, uint64_t size) {
+    (void)u;
+    return mem_mirror_tracking(addr, size);
+}
 static int host_written_spans(void *u) {
     (void)u;
     return mem_written_spans_ok();
@@ -189,10 +193,18 @@ static CgCore *core_acquire(int create) {
         cc.upscaler = dlss && (!strcmp(dlss, "off") || !strcmp(dlss, "0")) ? CG_UPSCALER_OFF
                       : dlss && (!strcmp(dlss, "on") || !strcmp(dlss, "1")) ? CG_UPSCALER_DLSS : CG_UPSCALER_AUTO;
         cc.upscaler_dir = cfg_get("CORE_DLSS_DIR");
-        CgCoreHost h = {NULL, host_written, host_log, host_written_spans};
+        CgCoreHost h = {NULL, host_written, host_log, host_written_spans, host_mirror_tracking};
         const char *why = "";
         CgCore *made = cg_core_create(&cc, &h, &why);
         if (!made) rt_fatal("gfx: the graphics core could not start: %s", why);
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
+        CgCoreMemInfo mirror_info;
+        cg_core_mem_info(made, &mirror_info);
+        if (mirror_info.mode == CG_MEM_MIRROR && cc.device == CG_DEVICE_VULKAN) {
+            if (mem_mirror_ready()) plat_mirror_enable(1);
+            else rt_log("gfx: MIRROR exact writes require full software marks in a zero-based guest arena");
+        }
+#endif
         const char *profile = cfg_value("CORE_TRANSLATION_PROFILE");
         if (*profile)
             rt_log("gfx: translation profile %s: %s", profile,
@@ -331,7 +343,7 @@ static PlatMutex submit_mu = PLAT_MUTEX_INIT;
 // queue the operation, and whoever takes submit_mu next applies the queue first, in order (submit_lock). An operation
 // queued before a submit was called, which NVN requires of a texture before the submit that uses it, is applied
 // before that submit records; every other holder of submit_mu (pools, reads, presents) sees them applied too.
-enum { PEND_TEXTURE, PEND_TEXTURE_GONE, PEND_SAMPLER, PEND_WRITTEN, PEND_POOL };
+enum { PEND_TEXTURE, PEND_TEXTURE_GONE, PEND_SAMPLER, PEND_WRITTEN, PEND_TEXELS_WRITTEN, PEND_POOL };
 typedef struct {
     uint8_t kind;
     uint32_t id;
@@ -378,6 +390,7 @@ static void pend_apply(void) {
         else if (o->kind == PEND_SAMPLER) cg_core_sampler(c, o->id, &o->u.samp);
         else if (o->kind == PEND_POOL)
             cg_core_pool_add_prepared(c, o->u.range.addr, o->u.range.size, o->u.range.flags, o->u.range.prepared);
+        else if (o->kind == PEND_TEXELS_WRITTEN) cg_core_texels_written(c, o->u.range.addr, o->u.range.size);
         else cg_core_written(c, o->u.range.addr, o->u.range.size);
     }
     pend_applied += n;
@@ -1592,6 +1605,26 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     if (nvn_sync_profile_enabled()) nvn_sync_profile_frame(frame);
     plat_mutex_unlock(&present_mu);
     if (!(frame % 120)) {
+        if ((rt_trace & RT_TRACE_PERF) && __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE)) {
+            uint64_t ranges, untracked;
+            PlatMirrorStats journal;
+            plat_mirror_measure(&journal);
+            submit_lock();
+            cg_core_mirror_stats(c, &ranges, &untracked);
+            plat_mutex_unlock(&submit_mu);
+            rt_log("core: MIRROR journal through frame %llu: %llu GPU-written pages, %llu stores, %llu uploaded ranges, "
+                   "%llu sparse masks beyond the cache, %llu untracked pages, %llu process-wide barriers (%.3f ms), "
+                   "%llu native lock acquisitions, %llu retirement waits, "
+                   "%llu thread ranges merged, %llu folded stores, %llu exclusive log fallbacks, "
+                   "%llu contended exclusive acquisitions (%.3f ms)",
+                   (unsigned long long)frame, (unsigned long long)journal.pages, (unsigned long long)journal.stores,
+                   (unsigned long long)ranges, (unsigned long long)journal.overflows,
+                   (unsigned long long)untracked, (unsigned long long)journal.heavy_barriers, journal.heavy_barrier_ns / 1e6,
+                   (unsigned long long)journal.native_locks, (unsigned long long)journal.retire_waits,
+                   (unsigned long long)journal.thread_ranges, (unsigned long long)journal.thread_folded,
+                   (unsigned long long)journal.thread_fallbacks, (unsigned long long)journal.exclusive_waits,
+                   journal.exclusive_wait_ns / 1e6);
+        }
         static int profile = -1;
         if (profile < 0) {
             const char *s = getenv("CG_CORE_SUBMIT_PROFILE");
@@ -1649,7 +1682,7 @@ static void core_write_texels(const tex_t *t, const view_t *v, const NVNcopyRegi
     if (!c) return;
     PendOp o;
     memset(&o, 0, sizeof o);
-    o.kind = PEND_WRITTEN, o.id = 0;
+    o.kind = PEND_TEXELS_WRITTEN, o.id = 0;
     o.u.range.addr = i.addr, o.u.range.size = i.size;
     pend_push(&o);
 }
@@ -1719,6 +1752,7 @@ static void core_exit_release(void) {
         return;
     }
     __atomic_store_n(&core_closing, 1, __ATOMIC_RELEASE);
+    plat_mirror_enable(0);
     // Drain admitted calls, including fence and memory users, before stopping completion.
     while (core_users) plat_cond_wait(&core_cond, &core_lock);
     CgCore *c = core;

@@ -59,6 +59,7 @@ static void *thread_main(void *p) {
     darwin_alt_stack();
     if (t->name[0]) pthread_setname_np(t->name);   // macOS names only the calling thread
     t->fn(t->arg);
+    plat_mirror_thread_exit();
     plat_mutex_lock(&t->done_m);
     t->done = 1;
     plat_cond_broadcast(&t->done_c);

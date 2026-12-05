@@ -11,7 +11,14 @@
 #include "vk_vertex.h"
 #include "vk_snapshot.h"
 #include <algorithm>
+#include <atomic>
+#include <bit>
+#include <memory>
+#include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 #include "../submit_trace.h"
 
 namespace cg {
@@ -62,6 +69,7 @@ struct Scratch {
 // What the encoder keeps over batches (Vk::exec_state): the bound state and the scratch images
 struct ExecState {
     State s;
+    std::unique_ptr<State> mirror_bindings;
     std::vector<Scratch> scratch, retired;
     // Layered targets (by the image key of their first attachment): in how many batches they were drawn, the last
     struct Layered { uint32_t batches; uint64_t seq; };
@@ -102,6 +110,8 @@ struct Enc {
     uint32_t bound_program = 0;
     uint32_t pushed_gen[CG_STAGES];
     int in_pass = 0;
+    bool pass_storage_only = false;
+    std::vector<MirrorPublish> mirror_publications, mirror_uploads;
     const Pass *pass = nullptr;
     uint32_t pass_layers = 1;
     int pass_oneshot = 0;          // a layered target drawn in few batches yet (must_draw)
@@ -650,6 +660,41 @@ const State::Inline *inline_bank(const State &s, int ss, uint32_t bank) {
 const State::Inline *inline_bank(const Enc &e, int ss, uint32_t bank) { return inline_bank(e.s, ss, bank); }
 
 // Only use bytes known to match the bound GPU data. A CPU-visible mirror can be stale.
+static const uint8_t *texel_word(Enc &e, const StageBin &bin, int stage, uint32_t bank, uint32_t offset,
+                                 const CgRecDispatch *dispatch, uint64_t *ubo_word = nullptr, bool allow_updated = true) {
+    const uint64_t end = (uint64_t)offset + 4;
+    if (bank == 1 && bin.c1_size)
+        return end <= bin.c1_size ? bin.code.data() + bin.c1_off + offset : nullptr;
+    if (const auto *k = inline_bank(e, stage, bank); k && k->size) {
+        if (dispatch && dispatch->ind && dispatch->ind_c0 > 0 && stage == CG_STAGE_CS && bank == 0 &&
+            end > (uint32_t)dispatch->ind_c0 && offset < (uint64_t)dispatch->ind_c0 + 12) return nullptr;
+        const uint32_t used = bank < 18 && bin.refl ? bin.refl->constant_buffer_sizes[bank] : 0;
+        return end <= k->size && (!used || end <= ((used + 15) & ~15u)) ? k->data + offset : nullptr;
+    }
+    if ((e.known_upload || ubo_word) && bank >= 3 && bank - 3 < CG_MAX_UBO) {
+        const auto &range = e.s.ubo[stage][bank - 3];
+        if (end > range.size || end > e.v->props.limits.maxUniformBufferRange || offset > UINT64_MAX - range.addr)
+            return nullptr;
+        const uint64_t addr = range.addr + offset;
+        const PoolBuf *pool = vk_mem_find(e.v, range.addr, range.size);
+        if (!pool || !pool->buf || (range.addr - pool->addr) % e.v->props.limits.minUniformBufferOffsetAlignment)
+            return nullptr;
+        if (ubo_word) *ubo_word = addr;
+        if (allow_updated && e.known_upload) {
+            const auto &u = *e.known_upload;
+            if (addr >= u.dst && u.size >= 4 && addr - u.dst <= u.size - 4 && vk_mem_find(e.v, u.dst, u.size) == pool)
+                return reinterpret_cast<const uint8_t*>(&u + 1) + (addr - u.dst);
+        }
+        if (ubo_word) {
+            const uint8_t *word = vk_mem_mirror_uniform_word(e.v, *pool, addr);
+            if (word) ++e.v->mirror_texel_uniform_hits;
+            else ++e.v->mirror_texel_uniform_misses;
+            return word;
+        }
+    }
+    return nullptr;
+}
+
 static Program *texel_program(Enc &e, Program *base, const CgRecDispatch *dispatch = nullptr) {
     if (base->texel_slots.empty()) return base;
     static thread_local std::string classes;
@@ -657,25 +702,7 @@ static Program *texel_program(Enc &e, Program *base, const CgRecDispatch *dispat
     bool resolved = false;
     for (const TexelSlot &slot : base->texel_slots) {
         const auto &bin = base->st[slot.stage];
-        const uint64_t end = (uint64_t)slot.offset + 4;
-        const uint8_t *word = nullptr;
-        if (slot.bank == 1 && bin.c1_size) {
-            if (end <= bin.c1_size) word = bin.code.data() + bin.c1_off + slot.offset;
-        } else if (const auto *k = inline_bank(e, slot.stage, slot.bank); k && k->size) {
-            if (end <= k->size) word = k->data + slot.offset;
-            if (dispatch && dispatch->ind && dispatch->ind_c0 > 0 && slot.bank == 0 &&
-                end > (uint32_t)dispatch->ind_c0 && slot.offset < (uint64_t)dispatch->ind_c0 + 12) word = nullptr;
-        } else if (e.known_upload && slot.bank >= 3 && slot.bank - 3 < CG_MAX_UBO) {
-            const auto &range = e.s.ubo[slot.stage][slot.bank - 3];
-            const auto &u = *e.known_upload;
-            const uint64_t addr = range.addr + slot.offset;
-            VkBuffer buf;
-            VkDeviceSize off;
-            if (addr >= range.addr && addr >= u.dst && u.size >= 4 && addr - u.dst <= u.size - 4 &&
-                end <= range.size && end <= e.v->props.limits.maxUniformBufferRange &&
-                buf_of(e.v, range.addr, range.size, &buf, &off) && off % e.v->props.limits.minUniformBufferOffsetAlignment == 0)
-                word = reinterpret_cast<const uint8_t*>(&u + 1) + (addr - u.dst);
-        }
+        const uint8_t *word = texel_word(e, bin, slot.stage, slot.bank, slot.offset, dispatch);
         uint8_t type = 0;
         if (word) {
             uint32_t id;
@@ -704,39 +731,70 @@ static uint64_t storage_address(Vk *v, const uint8_t *word, uint32_t &size) {
     return addr;
 }
 
-// A storage buffer whose address and size a stage reads from an inline bank or a bound uniform range in CPU-visible
-// memory ({u64 address, u32 size} at the offset):
-// bound from the storage alignment below the address, as the translation finds the buffer's base (Eden's storage
-// buffer pass aligns the address it reads down), to its size or its pool's end. 0: not known there
-int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDescriptorBufferInfo *out, uint32_t program = 0) {
-    const State::Inline *k = inline_bank(e, ss, res.bank);
+// Resolve the storage address and descriptor range from the same banks for planning and binding.
+static const PoolBuf *storage_binding(Vk *v, const State &s, int ss, const CgShaderResource &res,
+                                      VkDescriptorBufferInfo &out, uint64_t &addr, uint32_t &size, bool mirror_plan) {
+    const State::Inline *k = inline_bank(s, ss, res.bank);
     const uint8_t *word;
     if (k && (uint64_t)res.offset + 12 <= k->size) {
         word = k->data + res.offset;
     } else if (!k && res.bank >= 3 && res.bank - 3 < CG_MAX_UBO) {
-        // a bound uniform range (NVN 2 compute's own uniform data holds buffer addresses too): its bytes as the CPU
-        // has them in a CPU-visible pool, which is what the batch uploads before its work (the game writes its uniform
-        // data before it submits)
-        const CgRange &u = e.s.ubo[ss][res.bank - 3];
-        const PoolBuf *pb = u.size >= (uint64_t)res.offset + 12 ? vk_mem_find(e.v, u.addr + res.offset, 12) : nullptr;
-        if (!pb || !pb->cpu_visible) return 0;
-        word = vk_encode_bytes(e.v, u.addr + res.offset, 12);
+        // The bound uniform bank holds the address and size as the CPU supplies them.
+        const CgRange &u = s.ubo[ss][res.bank - 3];
+        const PoolBuf *pb = u.size >= (uint64_t)res.offset + 12 ? vk_mem_find(v, u.addr + res.offset, 12) : nullptr;
+        if (!pb || !pb->cpu_visible) return nullptr;
+        word = vk_encode_bytes(v, u.addr + res.offset, 12);
     } else {
-        return 0;
+        return nullptr;
     }
-    uint32_t size;
-    const uint64_t addr = storage_address(e.v, word, size);
-    const PoolBuf *pb = addr ? vk_mem_buf(e.v, addr, 1) : nullptr;
-    if (!pb) return 0;
-    uint64_t align = e.v->props.limits.minStorageBufferOffsetAlignment ? e.v->props.limits.minStorageBufferOffsetAlignment : 16;
-    uint64_t off = addr - pb->addr, base = off / align * align, room = pb->size - base;
+    addr = storage_address(v, word, size);
+    if (!addr) return nullptr;
+    if (mirror_plan) {
+        const PoolBuf *pb = vk_mem_find(v, addr, 1);
+        if (!pb || !pb->cpu_visible || pb->kind != POOL_COPY || pb->texture_only) return nullptr;
+    }
+    const PoolBuf *pb = vk_mem_buf(v, addr, 1);
+    if (!pb) return nullptr;
+    const uint64_t align = v->props.limits.minStorageBufferOffsetAlignment ? v->props.limits.minStorageBufferOffsetAlignment : 16;
+    const uint64_t off = addr - pb->addr, base = off / align * align, room = pb->size - base;
     uint64_t want = size ? size + (off - base) : room;   // (a size of 0: to the pool's end)
     if (want > room) want = room;
-    if (want > e.v->props.limits.maxStorageBufferRange) want = e.v->props.limits.maxStorageBufferRange / 4 * 4;
-    *out = {pb->buf, base, want};
+    if (want > v->props.limits.maxStorageBufferRange) want = v->props.limits.maxStorageBufferRange / 4 * 4;
+    out = {pb->buf, base, want};
+    return pb;
+}
+
+static void publish_storage(Vk *v, const PoolBuf &pool, const VkDescriptorBufferInfo &bound, uint32_t size,
+                            const CgShaderResource &res, const MirrorStageWrites &stage, int slot,
+                            const Program *program, std::vector<MirrorPublish> &publications) {
+    if (v->mem_mode != CG_MEM_MIRROR) return;
+    const auto write = stage.bindings.find(res.binding);
+    if (write == stage.bindings.end() && (stage.complete || !(res.flags & CG_SHADER_RES_WRITTEN))) return;
+    const uint64_t base = pool.addr + bound.offset;
+    if (stage.complete && !write->second.whole && !write->second.ranges.empty()) {
+        const auto &ranges = write->second.ranges;
+        if (ranges.back().addr + ranges.back().size <= bound.range) {
+            for (const CgRange &range : ranges)
+                vk_mem_gpu_written(v, pool, base + range.addr, range.size, publications,
+                                   {MW_STORAGE_BOUNDED, program, slot, res.binding});
+            return;
+        }
+    }
+    vk_mem_gpu_written(v, pool, base, bound.range, publications,
+                       {size ? MW_STORAGE : MW_STORAGE_END, program, slot, res.binding});
+}
+
+static int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDescriptorBufferInfo *out,
+                               const Program *program, const VkProg *vp, int slot) {
+    uint64_t addr;
+    uint32_t size;
+    const PoolBuf *pb = storage_binding(e.v, e.s, ss, res, *out, addr, size, false);
+    if (!pb) return 0;
+    const uint64_t base = out->offset, want = out->range;
+    publish_storage(e.v, *pb, *out, size, res, vp->mirror_stage[slot], slot, program, e.mirror_publications);
     if (e.v->watch_thread && (res.flags & CG_SHADER_RES_WRITTEN))
         vk_watch_write(e.v, *pb, WatchWriteKind::Shader, base, want, addr, e.access_pass,
-                       ss == CG_STAGE_CS ? (uint32_t)e.dispatches : 0, program, res.binding);
+                       ss == CG_STAGE_CS ? (uint32_t)e.dispatches : 0, program->id, res.binding);
     if (e.b->trace && trace_storage.size() < 16) trace_storage.push_back(addr);
     if (e.b->trace) {
         vk_log(e.v, "core:   storage c%u+%#x: %#llx (%u bytes) -> pool %#llx +%#llx, %llu bytes", res.bank, res.offset,
@@ -846,7 +904,7 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
                 if (bank < 18 && r->constant_buffer_sizes[bank] && r->constant_buffer_sizes[bank] < size)
                     size = std::min(k->size, (r->constant_buffer_sizes[bank] + 15) & ~15u);
                 uint8_t *m = vk_staging(v, size + ua, &so, SM_STAGE_INLINE);
-                if (!m && !sb.answers.empty()) { wr.bad = 1; return; }
+                if (!m && (!sb.answers.empty() || vp->mirror_texel_writes)) { wr.bad = 1; return; }
                 if (m) {
                     uint64_t at = submit_fast_path ? (so + ua - 1) & ~(ua - 1) : (so + ua - 1) / ua * ua;
                     memcpy(m + (at - so), k->data, size);
@@ -881,7 +939,7 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
             // a storage buffer whose address an inline bank holds (NVN 2 compute's c0 tables); otherwise 64 KiB of
             // zeros of its own in the staging ring (never the shared zero buffer: the stage may write it)
             x.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, x.pBufferInfo = &bi[n];
-            if (!storage_from_inline(e, ss, res, &bi[n], p->id)) {
+            if (!storage_from_inline(e, ss, res, &bi[n], p, vp, st)) {
                 Enc::EmuBuf sink;
                 e.storage_unresolved++;
                 {
@@ -1143,6 +1201,99 @@ VkDescriptorSet alloc_set0(Vk *v, VkDescriptorSetLayout layout) {
     return VK_NULL_HANDLE;
 }
 
+void begin_rendering(Enc &e, const Pass &p, int load);
+
+static void publish_mirror_writes(Enc &e) {
+    if (e.mirror_publications.empty()) return;
+    vk_mem_mirror_collect(e.v, e.mirror_publications, e.mirror_uploads);
+    if (e.mirror_uploads.empty()) return;
+    const bool rendering = e.in_pass;
+    const int load = e.pass_storage_only ? 2 : 1;
+    if (rendering) {
+        vkCmdEndRendering(e.cb);
+        e.in_pass = 0, e.v->cur_in_pass = 0;
+    }
+    vk_mem_mirror_publish(e.v, e.cb, e.mirror_uploads);
+    e.npend = 0;
+    if (rendering) begin_rendering(e, *e.pass, load);
+}
+
+struct TexelHandleWords {
+    Enc &e;
+    const StageBin &bin;
+    int stage;
+    const CgRecDispatch *dispatch;
+    bool has_c1, global_writes, storage_writes;
+    std::vector<uint64_t> &uniforms;
+};
+
+static int64_t read_texel_word(void *user, uint32_t bank, uint32_t offset) {
+    const auto &h = *static_cast<TexelHandleWords *>(user);
+    if (bank == CG_SHADER_POOL_UNKNOWN_BANK || (offset & 3) || (bank == 1 && h.bin.c1_size && !h.has_c1)) return -1;
+    uint64_t addr = UINT64_MAX;
+    const uint8_t *word = texel_word(h.e, h.bin, h.stage, bank, offset, h.dispatch, &addr, !h.storage_writes);
+    if (!word || (addr != UINT64_MAX && h.global_writes)) return -1;
+    if (addr != UINT64_MAX) h.uniforms.push_back(addr);
+    uint32_t value;
+    memcpy(&value, word, sizeof value);
+    submit_count(SM_HANDLE_WORDS);
+    return value;
+}
+
+static void queue_texel_writes(Enc &e, const Program *p, const VkProg *vp, const CgRecDispatch *dispatch) {
+    MirrorSource fallback;
+    static thread_local std::vector<uint64_t> uniforms;
+    static thread_local std::vector<std::pair<uint32_t, MirrorSource>> views;
+    uniforms.clear();
+    views.clear();
+    for (const auto &write : vp->mirror_texels) {
+        const auto &res = *write.resource;
+        int64_t handle = -1;
+        if (res.count <= 1) {
+            const auto &bin = *vp->bin[write.stage];
+            TexelHandleWords words{e, bin, vp->state_of[write.stage], dispatch, vp->c1 != VK_NULL_HANDLE,
+                                   vp->mirror_global_writes, vp->mirror_storage_writes, uniforms};
+            handle = res.flags & CG_SHADER_RES_PER_DRAW
+                ? cg_shader_handle_eval(bin.refl, res.handle_program, read_texel_word, &words)
+                : read_texel_word(&words, res.bank, res.offset);
+        }
+        if (handle >= 0)
+            views.push_back({handle_tex((uint64_t)handle), {MW_TEXEL, p, write.stage, res.binding}});
+        else if (fallback.kind == MW_OTHER)
+            fallback = {MW_TEXEL_DYNAMIC, p, write.stage, res.binding};
+    }
+    for (const auto &[id, source] : views) {
+        // A shader might change a handle while other invocations still read it. Check
+        // every selected view against all the UBO words used to resolve this command.
+        if (id < e.v->pool_texel_addr.size() && !uniforms.empty()) {
+            const uint64_t addr = e.v->pool_texel_addr[id], size = e.v->pool_texel_write_size[id];
+            if (size && std::any_of(uniforms.begin(), uniforms.end(),
+                [&](uint64_t word) { return word + 4 > addr && word < addr + size; }))
+                fallback = {MW_TEXEL_DYNAMIC, p, source.stage, source.binding};
+        }
+        vk_mem_mirror_queue_texel(e.v, id, source, e.mirror_publications);
+    }
+    // Credit exact views first even when the same command also writes through an unknown handle.
+    if (fallback.kind == MW_TEXEL_DYNAMIC)
+        vk_mem_mirror_queue_texel(e.v, -1, fallback, e.mirror_publications);
+}
+
+static void publish_mapped_epoch(Enc &e, const Program *p, const VkProg *vp, const CgRecDispatch *dispatch) {
+    if (!__atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE)) return;
+    if (vp->mirror_texel_writes) queue_texel_writes(e, p, vp, dispatch);
+    do {
+        vk_mem_mirror_queue_mapped(e.v, p, vp, e.mirror_publications);
+        publish_mirror_writes(e);
+        // Restarting a rendering scope can itself materialize an attachment's pool.
+    } while (vk_mem_mirror_mapped_pending(e.v, vp));
+}
+
+// Binding generations do not track pools lazily materialized by index or indirect argument lookup,
+// or a storage texel handle supplied through a uniform-buffer update.
+static inline void publish_mapped_writes(Enc &e, const Program *p, const VkProg *vp, const CgRecDispatch *dispatch = nullptr) {
+    if (vp->mirror_texel_writes || vk_mem_mirror_mapped_pending(e.v, vp)) publish_mapped_epoch(e, p, vp, dispatch);
+}
+
 // 0: set 0 could not be given in full (the caller must not draw or dispatch with it: the shaders would read an unbound
 // or partly undefined set, which a GPU may fault on)
 int bind_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, Writes &wr) {
@@ -1151,6 +1302,7 @@ int bind_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, Writes &wr) {
         if (told++ < 8) vk_log(e.v, "core: set 0 left incomplete (%u bindings written): the command is skipped", wr.n);
         return 0;
     }
+    publish_mirror_writes(e);
     if (!vp->use_desc_set) {
         if (wr.n) vkCmdPushDescriptorSetKHR(e.cb, at, vp->layout, 0, wr.n, wr.w);
         if (e.set0_history) profile_set0(e, vp, at, wr);
@@ -1235,10 +1387,11 @@ static void issue_arrays_indirect(Enc &e, VkBuffer buf, VkDeviceSize off) {
     query_draw(e, 1);
 }
 
-int issue(Enc &e, const CgRecHdr *h) {
+int issue(Enc &e, const CgRecHdr *h, const Program *p, const VkProg *vp) {
     if (h->op == CG_REC_DRAW) {
         const auto &d = *(const CgRecDraw *)(h + 1);
         if (d.count <= 0 || d.instances <= 0) return 0;
+        publish_mapped_writes(e, p, vp);
         query_draw(e, 0);
         vkCmdDraw(e.cb, (uint32_t)d.count, (uint32_t)d.instances, (uint32_t)d.first, (uint32_t)d.base_instance);
         query_draw(e, 1);
@@ -1273,6 +1426,7 @@ int issue(Enc &e, const CgRecHdr *h) {
         vkCmdBindIndexBuffer(e.cb, buf, off, index);
     }
     if (direct) {
+        publish_mapped_writes(e, p, vp);
         query_draw(e, 0);
         vkCmdDrawIndexed(e.cb, (uint32_t)direct->count, (uint32_t)direct->instances, 0, direct->base_vertex,
                          (uint32_t)direct->base_instance);
@@ -1285,6 +1439,7 @@ int issue(Enc &e, const CgRecHdr *h) {
     IndirectDraws args = fast ? IndirectDraws{} : prepared_indirect(e, h);
     if (fast && indirect_span(1, indirect.stride, bytes) &&
         buf_of(e.v, indirect.ind, bytes, &args.buffer, &args.offset) && !(args.offset & 3)) {
+        publish_mapped_writes(e, p, vp);
         if (!indexed) {
             issue_arrays_indirect(e, args.buffer, args.offset);
             return 1;
@@ -1303,6 +1458,7 @@ int issue(Enc &e, const CgRecHdr *h) {
                    cg_rec_op_name(h->op), indirect.draws, (unsigned long long)indirect.ind);
         return 0;
     }
+    publish_mapped_writes(e, p, vp);
     query_draw(e, 0);
     const VkDeviceSize count_offset = args.counted ? args.offset - sizeof(uint32_t) : 0;
     if (args.counted && indexed)
@@ -1330,7 +1486,6 @@ uint8_t *emu_alloc(Enc &e, uint64_t n, Enc::EmuBuf *out, int zero) {
     return m;
 }
 
-void begin_rendering(Enc &e, const Pass &p, int load);
 
 // The draw's checks, its pipelines and its buffers (into e.emu, B1 and B3 written). 0: not drawn (counted as skipped
 // where it is a skip, nothing recorded)
@@ -1459,12 +1614,13 @@ int gs_store(Enc &e, const GsDraw &g) {
         bound = push_set(e, g.p, g.vp, VK_PIPELINE_BIND_POINT_GRAPHICS);
     }
     vkCmdSetRasterizerDiscardEnable(e.cb, VK_TRUE);
-    if (!bound || !issue(e, g.h)) {
+    if (!bound || !issue(e, g.h, g.p, g.standin ? g.vp->pull : g.vp)) {
         if (!bound) e.b->draws_skipped++;
         memset(e.emu, 0, sizeof e.emu);
         reset_bindings(e);
         return 0;
     }
+    e.known_upload = nullptr;
     e.dirty |= D_MISC;   // (the rasteriser discard is the state's again at the next draw)
     return 1;
 }
@@ -1472,8 +1628,10 @@ int gs_store(Enc &e, const GsDraw &g) {
 // 2. Outside a pass, its descriptors pushed (e.emu: the draw's): the compute program over the input primitives, their
 // emitted vertices (B2) and the draw's arguments (B3)
 void gs_dispatch(Enc &e, const GsDraw &g) {
+    publish_mapped_writes(e, g.p, g.cs);
     vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.cs->cs_pipe);
     vkCmdDispatch(e.cb, g.groups, g.I, g.inst);
+    e.known_upload = nullptr;
 }
 
 // 3. Inside the pass (e.emu: the draw's): the draw stage and the pixel stage over B2, drawn indirectly; what the next
@@ -1489,9 +1647,10 @@ void gs_draw(Enc &e, const GsDraw &g) {
                                                                                         : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     vkCmdSetPrimitiveRestartEnable(e.cb, VK_FALSE);
     if (!(v->statics & PS_VERTEX)) vkCmdSetVertexInputEXT(e.cb, 0, nullptr, 0, nullptr);
-    if (push_set(e, g.p, g.ds, VK_PIPELINE_BIND_POINT_GRAPHICS))
+    if (push_set(e, g.p, g.ds, VK_PIPELINE_BIND_POINT_GRAPHICS)) {
+        publish_mapped_writes(e, g.p, g.ds);
         issue_arrays_indirect(e, g.emu[3].b, g.emu[3].off);
-    else e.b->draws_skipped++;
+    } else e.b->draws_skipped++;
     memset(e.emu, 0, sizeof e.emu);
     e.s.prim = -1, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
     forget_vertex(e);
@@ -1744,6 +1903,7 @@ int dispatch(Enc &e, const CgRecHdr *h) {   // 1: work recorded
         vkCmdCopyBuffer(e.cb, ib, e.cs_c0_buf, 1, &cp);
         barrier(e);
     }
+    publish_mapped_writes(e, p, vp, d);
     vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_COMPUTE, vp->cs_pipe);
     if (v->checkpoint) shader_checkpoint(e, p, d->ind ? CP_COMPUTE_INDIRECT : CP_COMPUTE);
     if (vk_watch_begin(v, UINT32_MAX)) {
@@ -1966,7 +2126,7 @@ void draw(Enc &e, const CgRecHdr *h) {
                 }
             }
     }
-    if (issue(e, h)) watch_draw(e, h, p);
+    if (issue(e, h, p, vp)) watch_draw(e, h, p);
     mark_storage_writes(e, vp);
 }
 
@@ -2088,6 +2248,7 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
         bind_pools(e, vp->layout, VK_PIPELINE_BIND_POINT_GRAPHICS);
     }
     push_consts(e, vp, p);
+    publish_mapped_writes(e, p, vp);
     if (e.b->trace)
         vk_log(v, "core: draw op DRAW_MESH kind %d prog %u: %u %u %u, indirect %#llx (%u, stride %u) count %#llx", d->kind,
                e.s.program, d->x, d->y, d->z, (unsigned long long)d->ind, d->draws, d->stride, (unsigned long long)d->count);
@@ -2179,6 +2340,7 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
     barrier(e);
     vkCmdBeginRendering(e.cb, &ri);
     e.in_pass = 1, e.pass = &p, e.pass_layers = layers, e.rec_gen++;
+    e.pass_storage_only = load == 2;
     e.dirty |= D_MISC | D_BLEND;   // rasterization samples may differ from the previous pass, and which attachments blend
     v->cur_in_pass = 1;
 }
@@ -2396,6 +2558,8 @@ void transfer(Enc &e, const CgRecHdr *h) {
                    u->size >= 4 ? g[0] : 0.f, u->size >= 8 ? g[1] : 0.f, u->size >= 12 ? g[2] : 0.f, u->size >= 16 ? g[3] : 0.f);
         }
         VkBufferCopy c = {so, u->dst - dp->addr, u->size};
+        vk_mem_gpu_written(v, *dp, u->dst, u->size, e.mirror_publications, {MW_UPDATE});
+        publish_mirror_writes(e);
         vkCmdCopyBuffer(e.cb, v->staging, dp->buf, 1, &c);
         if (v->watch_thread)
             vk_watch_write(v, *dp, WatchWriteKind::Update, c.dstOffset, c.size, 0, e.access_pass,
@@ -2430,6 +2594,8 @@ void transfer(Enc &e, const CgRecHdr *h) {
         if (c->size && dp && buf_of(v, c->src, c->size, &sb, &so)) {
             VkDeviceSize dof = c->dst - dp->addr;
             VkBufferCopy r = {so, dof, c->size};
+            vk_mem_gpu_written(v, *dp, c->dst, c->size, e.mirror_publications, {MW_COPY});
+            publish_mirror_writes(e);
             vkCmdCopyBuffer(e.cb, sb, dp->buf, 1, &r);
             if (v->watch_thread) vk_watch_write(v, *dp, WatchWriteKind::Copy, dof, c->size, c->src, e.access_pass);
             if (dp->cpu_visible && dp->kind == POOL_COPY) vk_mem_readback_copy(v, e.cb, sb, so, c->dst, c->size, e.b->fence);
@@ -2448,6 +2614,8 @@ void transfer(Enc &e, const CgRecHdr *h) {
         uint64_t fill_sz = f->size & ~3ull;
         if (fill_sz && !dp) dropped(v, f->dst, fill_sz, "no buffer for its pool");
         if (fill_sz && dp && !((f->dst - dp->addr) % 4)) {
+            vk_mem_gpu_written(v, *dp, f->dst, fill_sz, e.mirror_publications, {MW_FILL});
+            publish_mirror_writes(e);
             vkCmdFillBuffer(e.cb, dp->buf, f->dst - dp->addr, fill_sz, f->value);
             if (v->watch_thread)
                 vk_watch_write(v, *dp, WatchWriteKind::Fill, f->dst - dp->addr, fill_sz, f->value, e.access_pass);
@@ -2974,7 +3142,11 @@ static EncodeAdmission defer_encode(Enc &e) {
         if (!job.guest.overlaps(r.dst, r.size) && !job.words.overlaps(r.dst, r.size)) continue;
         return EncodeAdmission::Restricted;
     }
-    if (!job.guest.capture() || !job.readbacks.capture()) return EncodeAdmission::Restricted;
+    const bool journal = v->mem_mode == CG_MEM_MIRROR && __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE);
+    if (journal) plat_mirror_lock();
+    const bool captured = job.guest.capture() && job.readbacks.capture();
+    if (journal) plat_mirror_unlock();
+    if (!captured) return EncodeAdmission::Restricted;
     // The baseline follows earlier GPU writebacks before this batch installs its readbacks.
     v->encode_readbacks = &job.readbacks;
     owner.release();
@@ -3045,6 +3217,66 @@ static void watch_batch_inputs(Vk *v, const Schedule &schedule) {
     args.erase(std::unique(args.begin(), args.end()), args.end());
 }
 
+static void watch_texel_uniforms(Enc &e) {
+    Vk *v = e.v;
+    if (!v->mirror_has_uniform_texel.load(std::memory_order_relaxed) || !__atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE)) return;
+    if (v->mirror_uniform_words.size() >= 3072)
+        std::erase_if(v->mirror_uniform_words, [&](const auto &entry) { return entry.second.requested + 1 < v->frame_seq; });
+
+    if (!e.xs->mirror_bindings) e.xs->mirror_bindings = std::make_unique<State>();
+    State &s = *e.xs->mirror_bindings;
+    s.program = e.s.program, s.cprogram = e.s.cprogram;
+    memcpy(s.ubo, e.s.ubo, sizeof s.ubo);
+    bool graphics = true, compute = true;
+    auto watch_set = [&](const VkProg *vp) {
+        if (!vp) return;
+        for (const auto &write : vp->mirror_texels) {
+            const auto &r = *write.resource;
+            if (r.count > 1 || (r.flags & CG_SHADER_RES_PER_DRAW) || r.bank < 3 || r.bank - 3 >= CG_MAX_UBO) continue;
+            const CgRange &u = s.ubo[vp->state_of[write.stage]][r.bank - 3];
+            if ((r.offset & 3) || u.size < uint64_t(r.offset) + 4 || r.offset > UINT64_MAX - u.addr) continue;
+            if (const PoolBuf *pool = vk_mem_find(v, u.addr, u.size); pool && pool->mirror_tracked &&
+                (u.addr - pool->addr) % v->props.limits.minUniformBufferOffsetAlignment == 0)
+                vk_mem_mirror_watch_uniform(v, u.addr + r.offset);
+        }
+    };
+    auto watch = [&](bool &changed, uint32_t id) {
+        if (!changed) return;
+        changed = false;
+        const Program *p = programs_get(e.b->progs, id);
+        if (!p || __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) != PROG_READY || !p->be) return;
+        const auto *vp = static_cast<const VkProg *>(p->be);
+        watch_set(vp);
+        watch_set(vp->mesh);
+        watch_set(vp->pull);
+        for (const auto *alt : vp->topo) watch_set(alt);
+        for (const auto *alt : vp->emu_cs) watch_set(alt);
+    };
+    for (const Item &it : e.b->s->items) {
+        if (it.kind != IT_REC) continue;
+        const CgRecHdr *h = it.rec;
+        switch (h->op) {
+        case CG_REC_PROGRAM:
+            if (((const CgRecProgram *)(h + 1))->stages == CG_PROGRAM_COMPUTE) compute = true;
+            else graphics = true;
+            apply_bindings(s, h);
+            break;
+        case CG_REC_UBO:
+            if (((const CgRecBuf *)(h + 1))->stage == CG_STAGE_CS) compute = true;
+            else graphics = true;
+            apply_bindings(s, h);
+            break;
+        case CG_REC_DISPATCH:
+            watch(compute, s.cprogram);
+            break;
+        case CG_REC_DRAW: case CG_REC_DRAW_IDX: case CG_REC_DRAW_IDX_IND: case CG_REC_DRAW_INDIRECT: case CG_REC_DRAW_MESH:
+            watch(graphics, s.program);
+            break;
+        default: break;
+        }
+    }
+}
+
 bool vk_execute(Vk *v, Batch &b) {
     vk_submit_reclaim(v);
     if (vk_submit_terminal(v)) return false;
@@ -3056,6 +3288,7 @@ bool vk_execute(Vk *v, Batch &b) {
                                          v->fast_readback ? ReadbackScope::ThroughBatch : ReadbackScope::CompletedParts);   // the frame's descriptors and retired buffers are free
     v->wait_why = Vk::WAIT_OTHER;
     if (frame_ready != VK_SUCCESS && vk_submit_terminal(v)) return false;
+    if (!f.mirror_uniform_pending.empty()) vk_mem_mirror_reap_uniforms(v, f, frame_ready == VK_SUCCESS);
     if (v->shader_access_address && frame_ready == VK_SUCCESS) {
         static const char *const kinds[] = {"global read miss", "global write or atomic miss",
                                             "storage buffer bounds", "descriptor index bounds"};
@@ -3141,10 +3374,13 @@ bool vk_execute(Vk *v, Batch &b) {
     {
         SubmitPhase upload(SM_UPLOAD);
         vk_checkpoint(v, CP_MIRROR);
+        watch_texel_uniforms(e);
         vk_mem_upload(v, e.cb);
+        sync_flush(e);
     }
     if (submit_profile_enabled && submit_sample) submit_sample->enter(SM_PREPARE);
     vk_barrier_all(e.cb);
+    if (!v->mirror_uniform_candidates.empty()) vk_mem_mirror_seed_uniforms(v, e.cb, f);
     if (v->watch_thread) vk_watch_mirror(v, true);
     if (v->img_budget && (v->img_bytes > v->img_budget ||
                           (v->mem_allocated > v->img_budget * 3 && v->img_bytes > v->img_budget / 2))) {
@@ -3165,6 +3401,92 @@ bool vk_execute(Vk *v, Batch &b) {
     return false;
 }
 
+// Resolve batch-known write destinations before emitting GPU work. Bindings that become known only while
+// encoding still publish at their first use.
+static void prepare_mirror_publications(Enc &e) {
+    Vk *v = e.v;
+    if (v->mem_mode != CG_MEM_MIRROR || !__atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE)) return;
+    if (!e.xs->mirror_bindings) e.xs->mirror_bindings = std::make_unique<State>();
+    State &s = *e.xs->mirror_bindings;
+    s = e.s;
+    bool graphics = true, compute = true;
+    auto program = [&](const Program *p, const VkProg *vp) {
+        if (!vp) return;
+        if (!vp->mirror_storage_writes) return;
+        for (int st = 0; st < CG_STAGES; ++st) {
+            if (vp->set_of[st] < 0 || !vp->bin[st] || !vp->bin[st]->refl) continue;
+            const auto &r = *vp->bin[st]->refl;
+            for (uint32_t i = 0; i < r.resource_count; ++i) {
+                const auto &res = r.resources[i];
+                if (res.kind != CG_SHADER_RES_STORAGE) continue;
+                const auto &writes = vp->mirror_stage[st];
+                if (!writes.bindings.count(res.binding) && (writes.complete || !(res.flags & CG_SHADER_RES_WRITTEN))) continue;
+                VkDescriptorBufferInfo info;
+                uint64_t addr;
+                uint32_t size;
+                if (const PoolBuf *pool = storage_binding(v, s, vp->state_of[st], res, info, addr, size, true))
+                    publish_storage(v, *pool, info, size, res, writes, st, p, e.mirror_publications);
+            }
+        }
+    };
+    auto shader = [&](bool &changed, uint32_t id) {
+        if (!changed) return;
+        changed = false;
+        Program *p = programs_get(e.b->progs, id);
+        if (!p || __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) != PROG_READY || !p->be) return;
+        const auto *vp = (const VkProg *)p->be;
+        // Alternate stage sets publish when selected, with their actual bindings.
+        if (vp->mesh || vp->pull) return;
+        for (int i = 0; i < 5; ++i)
+            if (vp->topo[i] || vp->emu_cs[i]) return;
+        program(p, vp);
+    };
+    auto transfer_dest = [&](uint64_t addr, uint64_t size, MirrorWriteKind kind) {
+        const PoolBuf *p = size ? vk_mem_find(v, addr, size) : nullptr;
+        if (!p || !p->cpu_visible || p->kind != POOL_COPY || p->texture_only) return;
+        if (const PoolBuf *buffer = vk_mem_buf(v, addr, size))
+            vk_mem_gpu_written(v, *buffer, addr, size, e.mirror_publications, {kind});
+    };
+    for (const Item &it : e.b->s->items) {
+        if (it.kind != IT_REC) continue;
+        const CgRecHdr *h = it.rec;
+        switch (h->op) {
+        case CG_REC_PROGRAM:
+            if (((const CgRecProgram *)(h + 1))->stages == CG_PROGRAM_COMPUTE) compute = true;
+            else graphics = true;
+            apply_bindings(s, h);
+            break;
+        case CG_REC_UBO: case CG_REC_CONST:
+            graphics = compute = true;
+            apply_bindings(s, h);
+            break;
+        case CG_REC_DRAW: case CG_REC_DRAW_IDX: case CG_REC_DRAW_IDX_IND: case CG_REC_DRAW_INDIRECT: case CG_REC_DRAW_MESH:
+            shader(graphics, s.program);
+            break;
+        case CG_REC_DISPATCH:
+            shader(compute, s.cprogram);
+            break;
+        case CG_REC_UPDATE: {
+            const auto &r = *(const CgRecUpdate *)(h + 1);
+            transfer_dest(r.dst, r.size, MW_UPDATE);
+            break;
+        }
+        case CG_REC_COPY_BUF: {
+            const auto &r = *(const CgRecCopyBuf *)(h + 1);
+            transfer_dest(r.dst, r.size, MW_COPY);
+            break;
+        }
+        case CG_REC_FILL_BUF: {
+            const auto &r = *(const CgRecFillBuf *)(h + 1);
+            if (!(r.dst & 3)) transfer_dest(r.dst, r.size & ~3ull, MW_FILL);
+            break;
+        }
+        default: break;
+        }
+    }
+    publish_mirror_writes(e);
+}
+
 static void encode_batch(Enc &e) {
     Vk *v = e.v;
     Batch &b = *e.b;
@@ -3172,6 +3494,7 @@ static void encode_batch(Enc &e) {
     vk_query_batch_begin(v, *b.s, e.cb);
     vk_checkpoint(v, CP_PREPARE);
     prepare_images(e, *b.s);
+    prepare_mirror_publications(e);
     if (submit_sample) submit_sample->enter(SM_ENCODE);
     if (e.profile) {
         static thread_local Set0History history[2];

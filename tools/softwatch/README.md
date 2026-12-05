@@ -15,8 +15,7 @@ steps:
 2. Run `hostmark input.bc marked.bc`.
 3. Compile `marked.bc` to an object with the same target compiler and `-x ir -O2 -Xclang -disable-llvm-passes -c`.
 
-The pass adds post-write calls for stores through pointers, atomic updates and memory intrinsics. A masked vector store or scatter publishes only its active lanes. It skips writes
-to proven local allocations and static objects. A compare-and-swap reports a nonzero length only on success.
+The pass instruments stores through pointers, atomic updates and memory intrinsics. Unowned stores mark their pages inline. Writes to owned pages and late ownership publication use the runtime. A masked vector store or scatter marks only its active lanes. The pass skips writes to proven local allocations and static objects. A compare-and-swap reports a nonzero length only on success.
 It cannot see writes inside a DLL or the kernel. Report borrowed output buffers at completion, after the last write,
 including partial reads. A port that cannot account for a writable reservation must retain its OS watch.
 
@@ -29,6 +28,23 @@ hostmark "$TMPDIR/masked.bc" "$TMPDIR/masked-out.bc"
 clang "$TMPDIR/masked-out.bc" tests/masked.c -o "$TMPDIR/masked-test"
 "$TMPDIR/masked-test"
 ```
+
+The lifted-store regression checks cross-page marking and a first publication between the data store and the mark. With x86-64 clang, run it from the repository root:
+
+```sh
+clang -O1 -fno-strict-aliasing -DPLAT_MIRROR_LOCAL_FENCE=0 -Ilift/rt -Iinclude \
+    tools/softwatch/tests/lifted.c -o "$TMPDIR/lifted-test"
+"$TMPDIR/lifted-test"
+```
+
+The HOS loop regression builds `cfg.c`, `ipc.c`, and `loader.c` through `mark-object`, including the verifier in
+hostmark. From the repository root, run:
+
+```sh
+python3 tools/softwatch/tests/verify_hos.py /path/to/hostmark clang
+```
+
+Pass target and sysroot flags after `clang` to exercise a cross-compiler configuration.
 
 The audit regression substitutes two OS snapshots. A delayed mark confirms the carried page. A permanently
 absent mark counts as a miss. Both deliver the page. From the CradleKit root on macOS, after building the kit library:

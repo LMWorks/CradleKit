@@ -67,6 +67,10 @@ UNTRACKED = re.compile(r'\brt_\w+\(')   # a runtime call inside an instruction: 
 MARK = re.compile(r' RT_MARK\([^;]*\);')
 MARK_EA = re.compile(r' RT_MARK\(ea, (\d+)\);')
 EA_BASE = re.compile(r'uint64_t ea = c->x\[(\d+)\](?: ([+-]) (0x[0-9a-f]+ull|\d+))?;')
+PLAIN_PRESTORE = re.compile(r'\{ uint64_t ea = (c->sp|c->x\[\d+\]) ([+-]) (0x[0-9a-f]+ull|\d+); '
+                            r'RT_PRESTORE\(ea, (\d+), ((?:ST(?:8|16|32|64|128)\([^;]+\); )+)RT_MARK\(ea, \4\);\); \}')
+PLAIN_REG_ASSIGN = re.compile(r'(c->sp|c->x\[\d+\]) = \(uint(?:32|64)_t\)\((.*)\);')
+PLAIN_REG_TOKEN = re.compile(r'c->sp|c->x\[\d+\]|\(uint(?:32|64)_t\)|0x[0-9a-f]+(?:ull|u)?|\d+(?:ull|u)?|[ ()+\-&|^]+')
 FRAME_SET = re.compile(r'^c->x\[29\] = \(uint64_t\)\(c->sp \+ 0x[0-9a-f]+ull\);$')
 # options.fast_fp (fast_fp_regions): the single-precision operations a fast copy makes host instructions, and what an
 # instruction of a region may call: only those and helpers that move bits (no other FP helper: they rely on the
@@ -78,7 +82,7 @@ FF_PURE = frozenset({'fp_op_s', 'op_s', 'fp_fma_s', 'SV_FOP_S', 'VSF32', 'VS32',
                      'FP_SETS', 'VW', 'VQ', 'VREG', 'VHI64', 'fb_s', 'fv_s', 'neg_s', 'vneg_s', 'vsplat_s', 'SHUF',
                      '__builtin_shufflevector', 'LD8', 'LD16', 'LD32', 'LD64', 'LD128', 'ROR32', 'ROR64'})
 FF_BAD = ('c->fpsr', 'c->fpcr', 'c->nzcv', 'c->pc', 'goto', 'return', 'ST8', 'ST16', 'ST32', 'ST64', 'ST128',
-          'RT_MARK', '__atomic', 'c->excl')
+          'RT_MARK', 'RT_PRESTORE', '__atomic', 'c->excl')
 FF_REG = re.compile(r'c->x\[(\d+)\]|c->sp\b')
 MARK_SYNC = re.compile(r'__atomic|\b(?:stl|stx|ldx|lda)\w*\(|\brt_\w+\(|\bexcl_|memset\(')
 V0 = 100
@@ -789,6 +793,48 @@ class Emitter:
         flush()
         return out
 
+    def mirror_store_runs(self, insns, entry, labels, guards):
+        """Reserve and mark a short contiguous run of plain stores with no intervening memory access."""
+        out = {}
+        if not self.opt.dirty_marks or self.opt.dirty_marks_group or self.opt.dirty_marks_skip != 'none':
+            return out
+        run, base, lo, hi = [], '', 0, 0
+
+        def flush():
+            if len(run) > 1:
+                addr = f'{base} {"+" if lo >= 0 else "-"} {abs(lo):#x}ull'
+                for i, text in run:
+                    out[i] = text
+                start, end = run[0][0], run[-1][0]
+                out[start] = f'RT_PRESTORE({addr}, {hi - lo}, {out[start]}'
+                out[end] += f' RT_MARK({addr}, {hi - lo}););'
+            run.clear()
+
+        for i, ins in enumerate(insns):
+            a = entry + 4 * i
+            if a in labels or a in guards or a in self.patched or any(s <= a < end for s, (_, end) in self.spanned.items()):
+                flush()
+                continue
+            match = PLAIN_PRESTORE.fullmatch(ins.code or '') if ins.kind == 'op' else None
+            if not match:
+                assign = PLAIN_REG_ASSIGN.fullmatch(ins.code or '') if ins.kind == 'op' else None
+                if run and i - run[0][0] < 8 and assign and assign[1] != base and not PLAIN_REG_TOKEN.sub('', assign[2]):
+                    continue
+                flush()
+                continue
+            reg, sign, imm, size, stores = match.groups()
+            offset = int(imm.removesuffix('ull'), 0) * (-1 if sign == '-' else 1)
+            end = offset + int(size)
+            if run and (reg != base or i - run[0][0] >= 8 or offset > hi or end < lo or max(end, hi) - min(offset, lo) > 128):
+                flush()
+            if run:
+                lo, hi = min(lo, offset), max(hi, end)
+            else:
+                base, lo, hi = reg, offset, end
+            run.append((i, f'{{ uint64_t ea = {reg} {sign} {imm}; {stores}}}'))
+        flush()
+        return out
+
     def fast_fp_text(self, insns, entry, i0, i1):
         """The fast copy of the region [i0, i1] and the jump over the exact copy after it (fast_fp_regions)."""
         exact = [insns[i].code for i in range(i0, i1 + 1)]
@@ -1022,6 +1068,7 @@ class Emitter:
         loops = Loops(self, insns, entry, end, tables, succ, local)
         barrier_wanted, barrier_why, poll_wanted = loops.barrier_wanted, loops.why, loops.poll_wanted
         marked = self.dirty_marks_plan(insns, entry, end, labels, guards, succ) if opt.dirty_marks else {}
+        marked.update(self.mirror_store_runs(insns, entry, labels, guards))
         ff = self.fast_fp_regions(insns, entry, labels, guards) if opt.fast_fp else {}
         ff_end = {}
 
@@ -1055,8 +1102,11 @@ class Emitter:
                 if act:   # ('st32', base register, signed offset, value)
                     _, b, o, v = act
                     mk = mark_text(opt, 'ea', 4, b)
-                    st = f'{{ uint64_t ea = c->x[{b}] + {o:#x}ull; ST32(ea, {v:#x}u);{mk} }} ' if o >= 0 else \
-                         f'{{ uint64_t ea = c->x[{b}] - {-o:#x}ull; ST32(ea, {v:#x}u);{mk} }} '
+                    store = f'ST32(ea, {v:#x}u);{mk}'
+                    if mk:
+                        store = f'RT_PRESTORE(ea, 4, {store});'
+                    sign = '+' if o >= 0 else '-'
+                    st = f'{{ uint64_t ea = c->x[{b}] {sign} {abs(o):#x}ull; {store} }} '
                 arg = f'c->x[{r[0]}] + (c->x[{r[1]}] << {r[2]})' if isinstance(r, tuple) else f'c->x[{r}]'
                 enabled = f'rt_patch_on[{gk}] && ' if gk is not None else ''
                 failed = f'(int32_t)(uint32_t){arg} <= 0' if kind == 'positive32' else f'!rt_guard_{kind}({arg})'
@@ -1244,7 +1294,7 @@ def abi_header(opt):
     """rt_abi.h: the lifted functions' calling convention (options.abi; regs.py "Pinned ABI"). rt/cpu.h includes it when
     the output folder is on the include path, so the runtime's rt/dispatch.c is built for the same convention."""
     out = header('calling convention of the lifted functions', opt) + '#pragma once\n'
-    if opt.dirty_marks and opt.dirty_marks_skip == 'none' and not opt.dirty_marks_group:
+    if opt.dirty_marks and opt.dirty_marks_skip == 'none' and not opt.dirty_marks_group and not opt.mem_base:
         out += '#define RT_ALL_STORES_MARKED 1\n'
     if opt.abi != 'pinned':
         return out + '#define RT_ABI_PINNED 0   // options.abi = c: void f(Cpu *c)\n'
@@ -1287,6 +1337,8 @@ def prelude(opt):
         out += '#define RT_FPSR 1   // options.fpsr: FPSR cumulative bits and QC in c->fpsr (rt/simd.h)\n'
     if opt.dirty_marks:
         out += '#define RT_DIRTY_MARKS 1   // options.dirty_marks: RT_MARK is platform.h plat_win_mark (rt/cpu.h)\n'
+        if opt.dirty_marks_group or opt.dirty_marks_skip != 'none':
+            out += '#define RT_MIRROR_NO_PRESTORE 1\n'
     if opt.mem_base:
         # options.mem_base: rt/cpu.h adds it to every access; a runtime built with another value stops at compile time
         out += (f'#ifndef RT_MEM_BASE\n#define RT_MEM_BASE {opt.mem_base:#x}ull\n#endif\n'

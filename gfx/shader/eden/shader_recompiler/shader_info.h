@@ -445,10 +445,10 @@ enum class HandleOp : u32 {
 
 /// Runs a handle program; read_cbuf(index, offset) and read_storage(binding, offset) return the
 /// words it reads, and element is the descriptor array element computed (HandleOp::Index).
-/// Returns nothing for a malformed program.
+/// Returns nothing for a malformed program or if the program needs an unavailable element.
 template <typename ReadCbuf, typename ReadStorage>
 std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& read_cbuf,
-                                         ReadStorage&& read_storage, u32 element = 0) {
+                                         ReadStorage&& read_storage, std::optional<u32> element = 0) {
     std::array<u32, 64> stack{};
     std::array<u32, 256> slots{};
     size_t size = 0;
@@ -494,7 +494,8 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
             continue;
         }
         if (op == HandleOp::Index) {
-            push(element);
+            if (!element) return std::nullopt;
+            push(*element);
             continue;
         }
         if (op == HandleOp::Select) {

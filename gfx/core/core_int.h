@@ -50,6 +50,8 @@ void deswizzle(const CgImage *img, const LevelLayout &L, const uint8_t *src, uin
                uint64_t row_pitch, uint64_t slice_pitch);
 void swizzle(const CgImage *img, const LevelLayout &L, uint8_t *dst, uint32_t z0, uint32_t nz, const uint8_t *src,
              uint64_t row_pitch, uint64_t slice_pitch);
+int image_writeback_texels(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r,
+                           uint8_t *src, uint64_t row, uint64_t slice);
 
 // ---- byte ranges (blocklinear.cpp): a set of [lo, hi) intervals, sorted and merged, of fixed capacity. When it is
 // full the two closest neighbours merge (over the gap between them: never "everything"; the first such pair when gaps
@@ -458,7 +460,8 @@ struct Backend {
     uint64_t (*pool_remove_fence)(void *self, uint64_t addr);
     void (*pool_remove)(void *self, uint64_t addr, uint64_t fence);   // fence UINT64_MAX: all work submitted
     PoolRetireStats (*pool_retire_stats)(void *self);   // NULL: none
-    void (*written)(void *self, uint64_t addr, uint64_t size);
+    void (*written)(void *self, uint64_t addr, uint64_t size, bool texels);
+    void (*mirror_stats)(void *self, uint64_t *ranges, uint64_t *untracked);
     void (*memory_changing)(void *self, uint64_t addr, uint64_t size);   // NULL: nothing kept over guest pages
     void (*write_back)(void *self, uint64_t addr, uint64_t size);
     uint64_t (*gpu_images)(void *self, CgCoreImageFn fn, void *u, uint64_t *skipped);   // NULL: none

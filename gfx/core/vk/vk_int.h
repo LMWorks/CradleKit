@@ -12,6 +12,7 @@
 #include <set>
 #include <unordered_map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../core_int.h"   // (relative to this folder: the tests include it as core/vk/vk_int.h)
@@ -79,6 +80,21 @@ VkFormat vk_format(uint32_t nvn_format);              // VK_FORMAT_UNDEFINED: no
 VkFormat vk_vertex_format(uint32_t nvn_format);
 VkImageAspectFlags vk_aspects(uint32_t nvn_format);
 struct Vk;
+
+enum MirrorWriteKind { MW_OTHER, MW_STORAGE, MW_STORAGE_END, MW_STORAGE_BOUNDED, MW_PHYSICAL, MW_TEXEL, MW_TEXEL_DYNAMIC, MW_COPY, MW_FILL, MW_UPDATE, MW_COUNT };
+struct MirrorSource {
+    MirrorWriteKind kind = MW_OTHER;
+    const Program *program = nullptr;
+    int stage = -1;
+    uint32_t binding = 0;
+};
+struct MirrorReport {
+    uint64_t pages = 0, bytes = 0;
+    uint64_t pool = 0, addr = 0, size = 0;
+    int stage = -1;
+    uint32_t binding = 0;
+    uint8_t hash[8] = {};
+};
 struct SubmitRecorder;
 struct GuestSnapshot;
 struct EncodeJob;
@@ -112,6 +128,8 @@ struct PoolBuf {
     // repeat the wait and the eviction at every command that names it
     uint64_t fail_gen = 0;
     uint64_t watch_id = 0;
+    bool mirror_tracked = false;
+    mutable std::vector<CgRange> mirror_gpu_ranges;
 };
 
 // A removed pool whose buffer and memory are kept for a pool made again over the same storage (vk_mem.cpp, "Spare
@@ -147,6 +165,13 @@ struct Img {
     std::unordered_map<uint64_t, VkImageView> views;
 };
 
+struct MirrorBindingWrite { std::vector<CgRange> ranges; bool whole = false; };
+struct MirrorStageWrites {
+    std::unordered_map<uint32_t, MirrorBindingWrite> bindings;
+    bool complete = false, physical = false;
+};
+MirrorStageWrites vk_mirror_stage_writes(const StageBin &stage);
+
 // A built program (vk_prog.cpp)
 struct VkProg {
     VkShaderEXT sh[CG_STAGES] = {};
@@ -155,6 +180,10 @@ struct VkProg {
     VkDescriptorSetLayout set[CG_STAGES] = {};
     int set_of[CG_STAGES];   // 0 for a stage the program has (every stage is in set 0), -1 none
     int use_desc_set = 0;    // 1 when set 0 exceeds maxPushDescriptors and uses per-frame VkDescriptorSet allocation
+    bool mirror_storage_writes = false, mirror_global_writes = false, mirror_texel_writes = false;
+    MirrorStageWrites mirror_stage[CG_STAGES];
+    struct MirrorTexelWrite { const CgShaderResource *resource; int stage; };
+    std::vector<MirrorTexelWrite> mirror_texels;
     uint32_t binding_base[CG_STAGES] = {};   // where the stage's bindings start in set 0
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkBuffer c1 = VK_NULL_HANDLE;   // the stages' compiler constants, one after the other
@@ -188,6 +217,10 @@ struct Frame {   // one batch in flight: what lives until its fence (its command
     uint64_t fence = 0;          // the timeline value it signals
     VkBuffer watch_mirror = VK_NULL_HANDLE;
     Alloc watch_mirror_alloc;
+    VkBuffer mirror_uniform_readback = VK_NULL_HANDLE;
+    Alloc mirror_uniform_alloc;
+    struct UniformSeed { uint64_t addr, revision; };
+    std::vector<UniformSeed> mirror_uniform_pending;
     struct RetiredBuf { VkBuffer buf; Alloc a; };
     std::vector<RetiredBuf> retired;   // grown scratch buffers freed once this frame's fence completes
     std::vector<VkDescriptorPool> desc_pools;   // per-frame pools for programs whose set 0 exceeds maxPushDescriptors
@@ -415,8 +448,10 @@ struct Vk {
         uint32_t fill;
         int is_fill;
         std::vector<uint8_t> snap;
+        std::vector<uint8_t> deferred;   // completed GPU bytes detached from the staging ring
         uint64_t watch_pool_id = 0, watch_offset = 0;
         VkBuffer watch_buffer = VK_NULL_HANDLE;
+        std::vector<CgRange> pending;    // after a partial merge, only these guest bytes remain
     };
     struct ReadbackIndex {
         struct Range { uint64_t dst, end, fence; };
@@ -472,14 +507,35 @@ struct Vk {
     VkBuffer staging = VK_NULL_HANDLE;
     Alloc staging_a;
     uint64_t staging_size = 0, staging_head = 0;   // a ring: head counts up, offset = head % size
+    uint64_t mirror_upload_ranges = 0, mirror_untracked = 0;
+    MirrorReport mirror_published[MW_COUNT];
+    std::set<std::pair<MirrorWriteKind, uint32_t>> mirror_reported;
+    std::map<std::pair<MirrorWriteKind, uint32_t>, MirrorReport> mirror_recent;
+    struct MirrorUniformWord {
+        uint64_t requested, revision;
+        uint32_t value = 0;
+        bool known = false, pending = false;
+    };
+    std::atomic<bool> mirror_has_uniform_texel{false};
+    std::map<uint64_t, MirrorUniformWord> mirror_uniform_words;
+    std::vector<uint64_t> mirror_uniform_candidates;
+    uint64_t mirror_uniform_revision = 0;
+    uint64_t mirror_texel_dynamic_uses = 0, mirror_texel_uniform_hits = 0, mirror_texel_uniform_misses = 0;
+    uint64_t mirror_pool_epoch = 1, mirror_global_epoch = 0, mirror_texel_epoch = 1, mirror_texel_marked = 0;
     uint64_t staging_base = 0, staging_limit = 0;   // current lap and proven free contiguous end (absolute)
     uint64_t batch_start = 0;                      // the head when the batch being encoded began (or last flushed)
     VkCommandBuffer cur_cb = VK_NULL_HANDLE;       // the batch being encoded (cmds[cur_cmd].cb)
     int cur_in_pass = 0;                           // inside dynamic rendering: no mid-batch flush possible
     std::vector<uint64_t> pages;   // written pages from the host's query
+    unsigned fail_mirror_staging = 0;   // tests: reject this many MIRROR staging reservations
+    std::vector<uint8_t> mirror_tags;   // provenance paired with this pool's dirty-page query
+    std::vector<uint8_t> mirror_publish_bytes;   // aligned update chunks captured before a first GPU write
+    VkBuffer mirror_publish_scratch = VK_NULL_HANDLE;   // byte copies around a native writer's unaligned edges
+    Alloc mirror_publish_alloc;
     std::set<uint64_t> span_pending;   // reset by a span and not yet delivered to a pool
     std::vector<uint64_t> span_pages;   // a span's written pages (vk_mem_upload: one query for neighbouring pools)
     std::vector<CgRange> host_written;   // cg_core_written since the last batch
+    std::vector<CgRange> host_texels;    // mark images whose exact writes are tracked separately
     // ASTC on a device without it (vk_img.cpp): gfx/post's transcoder decodes the blocks to RGBA8 in astc_out
     void *transcoder = nullptr;   // AstcTranscoder (vk_astc.h)
     int transcoder_failed = 0;
@@ -577,6 +633,7 @@ struct Vk {
     std::vector<Img *> pool_img;                 // the image of each texture id written (prepared every batch)
     std::vector<uint64_t> pool_texel_addr;       // guest address of buffer texture id written (0 if none)
     std::vector<uint64_t> pool_texel_size;       // byte size of buffer texture id written
+    std::vector<uint64_t> pool_texel_write_size; // actual storage view range, zero when bound to the dummy
     // buffer texture ids written and the range their addresses span (vk_pool_purge_range skips a pool outside it)
     uint64_t pool_texel_count = 0, pool_texel_lo = UINT64_MAX, pool_texel_hi = 0;
     std::vector<uint8_t> pool_used_tex;          // 1 when texture id holds a live descriptor
@@ -791,6 +848,26 @@ bool vk_submit_terminal(Vk *v);
 void vk_submit_reclaim(Vk *v);
 // the pages the CPU wrote go up (start of a batch); the images over them are marked dirty
 void vk_mem_upload(Vk *v, VkCommandBuffer cb);
+struct MirrorPublish {
+    VkBuffer buffer;
+    uint64_t addr, offset, size, watch_id;
+    MirrorSource source{};
+    uint64_t source_addr = 0, source_size = 0;
+};
+void vk_mem_gpu_written(Vk *v, const PoolBuf &p, uint64_t addr, uint64_t size, std::vector<MirrorPublish> &uploads,
+                        MirrorSource source = {});
+inline bool vk_mem_mirror_mapped_pending(const Vk *v, const VkProg *vp) {
+    return vp->mirror_global_writes && v->gpages && v->mirror_global_epoch != v->mirror_pool_epoch;
+}
+void vk_mem_mirror_queue_mapped(Vk *v, const Program *program, const VkProg *vp, std::vector<MirrorPublish> &ranges);
+void vk_mem_mirror_queue_texel(Vk *v, int32_t id, MirrorSource source, std::vector<MirrorPublish> &ranges);
+void vk_mem_mirror_watch_uniform(Vk *v, uint64_t addr);
+void vk_mem_mirror_seed_uniforms(Vk *v, VkCommandBuffer cb, Frame &frame);
+void vk_mem_mirror_reap_uniforms(Vk *v, Frame &frame, bool complete);
+const uint8_t *vk_mem_mirror_uniform_word(Vk *v, const PoolBuf &pool, uint64_t addr);
+void vk_mem_mirror_report(Vk *v);
+void vk_mem_mirror_collect(Vk *v, std::vector<MirrorPublish> &ranges, std::vector<MirrorPublish> &uploads);
+void vk_mem_mirror_publish(Vk *v, VkCommandBuffer cb, std::vector<MirrorPublish> &uploads);
 // GPU writes into cpu_visible pools copied back to guest RAM once their fence completes
 void vk_mem_readback_copy(Vk *v, VkCommandBuffer cb, VkBuffer src, uint64_t src_off, uint64_t dst_addr, uint64_t size,
                           uint64_t fence);

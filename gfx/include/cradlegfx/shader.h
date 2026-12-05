@@ -470,6 +470,9 @@ const char *cg_shader_reason(const CgShaderResult *r);   // "" when OK
 const uint32_t *cg_shader_spirv(const CgShaderResult *r, size_t *words);   // NULL unless OK
 // NULL when the control section could not be read; filled as far as the translation went otherwise
 const CgShaderReflection *cg_shader_reflection(const CgShaderResult *r);
+// Evaluate a per-draw handle using known uniform words. Returns -1 if it needs unknown words, storage, or an array element.
+int64_t cg_shader_handle_eval(const CgShaderReflection *r, int32_t index,
+                              int64_t (*cbuf_word)(void *, uint32_t bank, uint32_t offset), void *user);
 // Nanoseconds the translation took: lowering, IR, emit
 uint64_t cg_shader_time_ns(const CgShaderResult *r);
 void cg_shader_free(CgShaderResult *r);

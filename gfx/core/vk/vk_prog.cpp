@@ -7,6 +7,14 @@
 // (bank 1) go into a small buffer of the program's. Runs on the core's build thread.
 #include <stdio.h>
 #include <stdlib.h>
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include "vk_int.h"
 
@@ -137,6 +145,210 @@ static VkDescriptorType desc_type(uint8_t kind) {
     }
 }
 
+// Offsets are unsigned in the shader's lowered storage accesses. An unknown value
+// has the entire u32 range, which can still be narrowed by a mask, min or shift.
+struct IndexBounds { uint32_t lo = 0, hi = UINT32_MAX; };
+
+static IndexBounds index_bounds(uint32_t id, const std::unordered_map<uint32_t, const uint32_t *> &defs,
+                                const std::unordered_set<uint32_t> &glsl, unsigned &budget) {
+    if (!budget) return {};
+    --budget;
+    const auto it = defs.find(id);
+    if (it == defs.end()) return {};
+    const uint32_t *w = it->second;
+    const uint32_t op = w[0] & 0xffff, count = w[0] >> 16;
+    if (op == 43 && count == 4) return {w[3], w[3]};    // OpConstant
+    if (op == 46 && count == 3) return {0, 0};          // OpConstantNull
+    if (op == 169 && count == 6) {                     // OpSelect
+        const auto a = index_bounds(w[4], defs, glsl, budget), b = index_bounds(w[5], defs, glsl, budget);
+        return {std::min(a.lo, b.lo), std::max(a.hi, b.hi)};
+    }
+    if (op == 12 && count == 7 && glsl.count(w[3]) && w[4] == 38) {   // GLSL.std.450 UMin
+        const auto a = index_bounds(w[5], defs, glsl, budget), b = index_bounds(w[6], defs, glsl, budget);
+        return {std::min(a.lo, b.lo), std::min(a.hi, b.hi)};
+    }
+    if (count != 5) return {};
+    const auto a = index_bounds(w[3], defs, glsl, budget), b = index_bounds(w[4], defs, glsl, budget);
+    switch (op) {
+    case 128:   // OpIAdd
+        if (uint64_t(a.hi) + b.hi <= UINT32_MAX) return {a.lo + b.lo, a.hi + b.hi};
+        break;
+    case 130:   // OpISub
+        if (a.lo >= b.hi) return {a.lo - b.hi, a.hi - b.lo};
+        break;
+    case 132:   // OpIMul
+        if (uint64_t(a.hi) * b.hi <= UINT32_MAX) return {a.lo * b.lo, a.hi * b.hi};
+        break;
+    case 137:   // OpUMod
+        if (b.lo) return {0, std::min(a.hi, b.hi - 1)};
+        break;
+    case 194:   // OpShiftRightLogical
+        if (b.hi < 32) return {a.lo >> b.hi, a.hi >> b.lo};
+        break;
+    case 196:   // OpShiftLeftLogical
+        if (b.hi < 32 && a.hi <= (UINT32_MAX >> b.hi)) return {a.lo << b.lo, a.hi << b.hi};
+        break;
+    case 199:   // OpBitwiseAnd
+        return {0, std::min(a.hi, b.hi)};
+    }
+    return {};
+}
+
+MirrorStageWrites vk_mirror_stage_writes(const StageBin &stage) {
+    enum : uint32_t {
+        entry_point = 15, type_runtime_array = 29, type_struct = 30, type_pointer = 32, constant = 43,
+        function = 54, function_end = 56, function_call = 57, variable = 59, store = 62, copy_memory = 63,
+        copy_memory_sized = 64, access_chain = 65, in_bounds_chain = 66, decorate = 71, member_decorate = 72,
+        atomic_store = 228, atomic_exchange = 229, atomic_xor = 242, atomic_flag_set = 318, atomic_flag_clear = 319,
+        cooperative_matrix_store = 4458, cooperative_matrix_store_nv = 5360, cooperative_matrix_store_tensor = 5368,
+        atomic_float_min = 5614, atomic_float_max = 5615, atomic_float_add = 6035,
+        array_stride = 6, binding = 33, descriptor_set = 34, member_offset = 35,
+        uniform = 2, storage_buffer = 12, physical_storage = 5349,
+    };
+    MirrorStageWrites result;
+    const uint32_t *words = stage.spirv;
+    if (!words || stage.words < 5) {
+        result.physical = stage.refl && (stage.refl->features & CG_SHADER_F_GLOBAL_MEMORY);
+        return result;
+    }
+    struct Target { uint32_t id; bool element; };
+    std::unordered_map<uint32_t, const uint32_t *> types, pointers, index_defs;
+    std::unordered_map<uint32_t, uint32_t> constants, strides, bindings, sets, member_zero;
+    std::unordered_set<uint32_t> glsl;
+    std::unordered_map<uint32_t, std::vector<Target>> targets;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> calls;
+    std::unordered_set<uint32_t> reachable;
+    std::vector<uint32_t> roots;
+    uint32_t fn = 0;
+    for (size_t at = 5; at < stage.words;) {
+        const uint32_t *w = words + at;
+        const uint32_t count = w[0] >> 16, op = w[0] & 0xffff;
+        if (!count || count > stage.words - at) {
+            result.physical = stage.refl && (stage.refl->features & CG_SHADER_F_GLOBAL_MEMORY);
+            return result;
+        }
+        if (op == entry_point && count >= 3) roots.push_back(w[2]);
+        if (op == function && count >= 3) fn = w[2];
+        if (op == function_end) fn = 0;
+        if (op == function_call && count >= 4) calls[fn].push_back(w[3]);
+        if (count >= 2 && op >= 19 && op <= type_pointer) types[w[1]] = w;
+        if (count == 4 && op == constant) constants[w[2]] = w[3];
+        if (op == 11 && count >= 6 && !std::memcmp(w + 2, "GLSL.std.450", sizeof "GLSL.std.450")) glsl.insert(w[1]);
+        if (count >= 3 && (op == constant || op == 46 || op == 12 || op == 128 || op == 130 || op == 132 ||
+                           op == 137 || op == 169 || op == 194 || op == 196 || op == 199)) {
+            // Only scalar 32-bit integer results can bound a storage index.
+            if (auto t = types.find(w[1]); t != types.end() && (t->second[0] & 0xffff) == 21 && t->second[2] == 32)
+                index_defs[w[2]] = w;
+        }
+        if (count == 4 && op == decorate) {
+            if (w[2] == array_stride) strides[w[1]] = w[3];
+            if (w[2] == binding) bindings[w[1]] = w[3];
+            if (w[2] == descriptor_set) sets[w[1]] = w[3];
+        }
+        if (count == 5 && op == member_decorate && !w[2] && w[3] == member_offset) member_zero[w[1]] = w[4];
+        if (count >= 3 && (fn || op == variable)) {
+            if (const auto t = types.find(w[1]); t != types.end() && (t->second[0] & 0xffff) == type_pointer)
+                pointers.try_emplace(w[2], w);
+        }
+        if (count >= 2 && (op == store || op == copy_memory || op == copy_memory_sized || op == atomic_store ||
+                          op == atomic_flag_clear || op == cooperative_matrix_store || op == cooperative_matrix_store_nv ||
+                          op == cooperative_matrix_store_tensor))
+            targets[fn].push_back({w[1], op == store || op == atomic_store || op == atomic_flag_clear});
+        if (count >= 4 && ((op >= atomic_exchange && op <= atomic_xor) || op == atomic_flag_set ||
+                           op == atomic_float_min || op == atomic_float_max || op == atomic_float_add))
+            targets[fn].push_back({w[3], true});
+        at += count;
+    }
+    result.complete = !roots.empty();
+    if (!result.complete) result.physical = stage.refl && (stage.refl->features & CG_SHADER_F_GLOBAL_MEMORY);
+    while (!roots.empty()) {
+        const uint32_t id = roots.back();
+        roots.pop_back();
+        if (!reachable.insert(id).second) continue;
+        if (auto c = calls.find(id); c != calls.end()) roots.insert(roots.end(), c->second.begin(), c->second.end());
+        auto t = targets.find(id);
+        if (t == targets.end()) continue;
+        for (const Target target : t->second) {
+            const auto ptr = pointers.find(target.id);
+            if (ptr == pointers.end()) {
+                result.complete = false;
+                continue;
+            }
+            const uint32_t *op = ptr->second;
+            const uint32_t space = types.at(op[1])[2];
+            if (space == physical_storage) {
+                result.physical |= stage.refl && (stage.refl->features & CG_SHADER_F_GLOBAL_MEMORY);
+                continue;
+            }
+            if (space == uniform) result.complete = false;   // a legacy BufferBlock may also be written
+            if (space != storage_buffer) continue;
+
+            // Walk back to the descriptor. A phi, pointer parameter or any unfamiliar alias
+            // disables narrowing for the stage, since it could write through any binding.
+            const uint32_t *root = op;
+            while ((root[0] & 0xffff) == access_chain || (root[0] & 0xffff) == in_bounds_chain) {
+                auto parent = pointers.find(root[3]);
+                if (parent == pointers.end() || parent->second >= root) break;
+                root = parent->second;
+            }
+            const auto bind = bindings.find(root[2]);
+            const auto set = sets.find(root[2]);
+            if ((root[0] & 0xffff) != variable || bind == bindings.end() || set == sets.end() || set->second) {
+                result.complete = false;
+                continue;
+            }
+            auto &range = result.bindings[bind->second];
+            if (range.whole) continue;
+            // Match a single SSBO variable's member 0 -> array element. Nested aliases
+            // and writes of unknown size stay wide.
+            const uint32_t *block = types.at(types.at(root[1])[3]);
+            const auto offset = member_zero.find(block[1]);
+            uint32_t index = 0;
+            if (op != root && (op[0] >> 16) == 6 && op[3] == root[2]) {
+                const auto member = constants.find(op[4]);
+                if (member != constants.end() && member->second == 0) index = op[5];
+            }
+            if (!target.element || !index || (block[0] & 0xffff) != type_struct ||
+                (block[0] >> 16) != 3 || offset == member_zero.end() || offset->second) {
+                range.whole = true;
+                continue;
+            }
+            const auto stride = strides.find(block[2]);
+            const auto array = types.find(block[2]);
+            if (stride == strides.end() || !stride->second || array == types.end() ||
+                (array->second[0] & 0xffff) != type_runtime_array || types.at(op[1])[3] != array->second[2]) {
+                range.whole = true;
+                continue;
+            }
+            unsigned budget = 32;
+            const auto bounds = index_bounds(index, index_defs, glsl, budget);
+            if (bounds.hi > INT32_MAX) {
+                range.whole = true;
+                continue;
+            }
+            const uint64_t lo = uint64_t(bounds.lo) * stride->second;
+            const uint64_t end = (uint64_t(bounds.hi) + 1) * stride->second;
+            // Ownership is page-granular. Merge close offsets and cap per-binding bookkeeping.
+            auto &spans = range.ranges;
+            auto first = std::lower_bound(spans.begin(), spans.end(), lo, [](const CgRange &r, uint64_t addr) {
+                return r.addr + r.size < addr && addr - (r.addr + r.size) >= 4096;
+            });
+            auto last = first;
+            uint64_t stop = end;
+            while (last != spans.end() && (last->addr <= stop || last->addr - stop < 4096)) {
+                stop = std::max(stop, last->addr + last->size);
+                ++last;
+            }
+            const uint64_t base = first == last ? lo : std::min(lo, first->addr);
+            first = spans.erase(first, last);
+            spans.insert(first, {base, stop - base});
+            if (spans.size() > 64) range.whole = true, spans.clear();
+        }
+    }
+    if (!result.complete && stage.refl && (stage.refl->features & CG_SHADER_F_GLOBAL_MEMORY)) result.physical = true;
+    return result;
+}
+
 // One set of stages (bins by stage slot; state: whose bound state each slot reads) into vp: its push-descriptor set
 // layout, pipeline layout, compiler constants and shader objects, or modules on the pipeline path or with as_modules
 // (a compute set: its pipeline is made from the module). 0 with p->why set when it fails; vp is released by the caller
@@ -156,6 +368,25 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
     for (int s : order) {
         if (!bins[s] || !bins[s]->refl) continue;
         const StageBin &b = *bins[s];
+        const auto &r = *b.refl;
+        const auto resources = std::span(r.resources, r.resource_count);
+        const bool storage = std::any_of(resources.begin(), resources.end(), [](const CgShaderResource &res) {
+            return res.kind == CG_SHADER_RES_STORAGE && (res.flags & CG_SHADER_RES_WRITTEN);
+        });
+        if (v->mem_mode == CG_MEM_MIRROR && (storage || (r.features & CG_SHADER_F_GLOBAL_MEMORY))) {
+            vp->mirror_stage[s] = vk_mirror_stage_writes(b);
+            vp->mirror_global_writes |= vp->mirror_stage[s].physical;
+            vp->mirror_storage_writes |= !vp->mirror_stage[s].bindings.empty();
+        }
+        vp->mirror_storage_writes |= storage;
+        if (v->mem_mode == CG_MEM_MIRROR)
+            for (const auto &res : std::span(r.pooled, r.pooled_count))
+                if (res.kind == CG_SHADER_RES_IMAGE_BUFFER && (res.flags & CG_SHADER_RES_WRITTEN)) {
+                    vp->mirror_texels.push_back({&res, s});
+                    if (res.count <= 1 && !(res.flags & CG_SHADER_RES_PER_DRAW) && res.bank >= 3 && res.bank - 3 < CG_MAX_UBO)
+                        v->mirror_has_uniform_texel.store(true, std::memory_order_relaxed);
+                }
+        vp->mirror_texel_writes = !vp->mirror_texels.empty();
         nstages++;
         vp->binding_base[s] = base;
         uint32_t top = 0;

@@ -83,6 +83,7 @@ static void *thread_main(void *p) {
     __atomic_store_n(&t->tid, (int32_t)pthread_getthreadid_np(), __ATOMIC_RELEASE);
     if (t->name[0]) pthread_set_name_np(pthread_self(), t->name);
     t->fn(t->arg);
+    plat_mirror_thread_exit();
     return NULL;
 }
 

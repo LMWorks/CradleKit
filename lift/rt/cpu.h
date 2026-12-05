@@ -112,6 +112,76 @@ static inline void rt_fpcr_sync(const Cpu *c) {
 #endif
 #endif
 
+#ifdef RT_DIRTY_MARKS
+#include "platform.h"
+enum { rt_dirty_value = 1 };
+#if !defined(RT_MIRROR_NO_PRESTORE) && (!defined(RT_MEM_BASE) || RT_MEM_BASE == 0)
+#define RT_MIRROR_PAGE(a) (((uint64_t)(a) >> 12) & ((PLAT_WIN_DEFAULT_SPAN >> 12) - 1))
+#if defined(__x86_64__) && defined(__clang__) && defined(PLAT_WIN_SPAN_CONST) && PLAT_WIN_SPAN_CONST == PLAT_WIN_DEFAULT_SPAN && !defined(RT_MARK)
+#define RT_MIRROR_PRECISE_X86 1
+#if PLAT_MIRROR_LOCAL_FENCE
+#define RT_MIRROR_ASM_FENCE "mfence;"
+#else
+#define RT_MIRROR_ASM_FENCE ""
+#endif
+typedef const uint8_t rt_dirty_bitmap_operand[PLAT_WIN_DEFAULT_SPAN >> 15];
+typedef const uint8_t rt_mirror_bitmap_operand[(PLAT_WIN_DEFAULT_SPAN >> 15) + 1];
+// One word covers both bits even when adjacent pages straddle a bitmap byte.
+// The runtime rejects unrelated bits before taking a reservation.
+#define RT_MIRROR_WORD(first) ((first) >> 3)
+static const uint8_t *const rt_store_map = NULL;
+// The byte range is only a compiler operand. The precheck must stay before the data store.
+#define RT_MIRROR_PRE(m, f, l, a, n, hit) \
+    __asm__ goto("test %[map], %[map]; jz 1f; cmpw $0, (%[map],%[word]); jnz %l4; 1:" \
+                 :: [map] "r"(m), [word] "r"(RT_MIRROR_WORD(f)), \
+                    "m"(*(const uint8_t (*)[n])(uintptr_t)(a)), "m"(*(rt_mirror_bitmap_operand *)(m)) \
+                 : "cc" : hit)
+#define RT_MIRROR_SKIP_RECHECK(m, t) do { if (t) (m) = NULL; } while (0)
+#define RT_MIRROR_POST(m, f, l, t, hit) do { if (t) goto hit; } while (0)
+#else
+static inline __attribute__((always_inline)) int rt_mirror_written(const uint8_t *map, uint64_t first, uint64_t last) {
+    return plat_mirror_test_page(map, first) || (first != last && plat_mirror_test_page(map, last));
+}
+#define RT_MIRROR_PRE(m, f, l, a, n, hit) do { \
+    if (__builtin_expect((m) && rt_mirror_written(m, f, l), 0)) goto hit; \
+} while (0)
+#define RT_MIRROR_SKIP_RECHECK(m, t) ((void)0)
+#define RT_MIRROR_POST(m, f, l, t, hit) do { \
+    if (t) goto hit; \
+    if (m) { \
+        plat_mirror_store_barrier(); \
+        if (__builtin_expect(rt_mirror_written(m, f, l), 0)) goto hit; \
+    } \
+} while (0)
+#endif
+#define RT_PRESTORE(a, n, ...) do { \
+    __label__ rt_pre, rt_body, rt_post, rt_done; \
+    const uint64_t rt_store_addr = (uint64_t)(a); \
+    const uint8_t *rt_store_map = __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE); \
+    const int rt_store_mirror __attribute__((unused)) = rt_store_map != NULL; \
+    enum { rt_dirty_value = PLAT_MIRROR_FAST_MARK }; \
+    unsigned rt_store_bytes __attribute__((unused)) = (n); \
+    const uint64_t rt_first = RT_MIRROR_PAGE(rt_store_addr), rt_last = RT_MIRROR_PAGE(rt_store_addr + (n) - 1); \
+    int rt_store_token = 0; \
+    RT_MIRROR_PRE(rt_store_map, rt_first, rt_last, rt_store_addr, n, rt_pre); \
+    goto rt_body; \
+    rt_pre: rt_store_token = plat_mirror_begin(rt_store_addr, n); \
+    RT_MIRROR_SKIP_RECHECK(rt_store_map, rt_store_token); \
+    rt_body: __VA_ARGS__; \
+    RT_MIRROR_POST(rt_store_map, rt_first, rt_last, rt_store_token, rt_post); \
+    goto rt_done; \
+    rt_post: plat_mirror_complete(rt_store_token, rt_store_addr, rt_store_bytes); \
+    rt_done:; \
+} while (0)
+#else
+#define RT_PRESTORE(a, n, ...) do { \
+    const int rt_store_mirror __attribute__((unused)) = 0; \
+    unsigned rt_store_bytes __attribute__((unused)) = (n); \
+    __VA_ARGS__; \
+} while (0)
+#endif
+#endif
+
 // ---- memory: host address = guest address + RT_MEM_BASE
 // RT_MEM_BASE (options.mem_base, written by the generator into layout.h and each chunk) is 0 in the games' own builds:
 // guest addresses are host addresses. The Eden-hosted build (shared-platform-plan.md 3.5) sets it to the emulator's
@@ -143,10 +213,65 @@ void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0);
 // RT_DIRTY_MARKS is defined by the generated chunks that use it; a runtime may define RT_MARK itself instead.
 #if defined(RT_DIRTY_MARKS) && !defined(RT_MARK)
 #include "platform.h"
+#ifdef RT_MIRROR_PRECISE_X86
 #ifdef RT_GPU_MARK_BITMAP
-#define RT_MARK(a, n) plat_gpu_mark_store((uint64_t)(a), (uint64_t)(n))
+#define RT_DIRTY_BITMAP_LOCAL const uint8_t *rt_mark_mapped = plat_gpu_mark_bitmap;
+#define RT_DIRTY_GATE "test %[mapped], %[mapped]; jz 1f; btl %k[first], (%[mapped]); jnc 2f; 1:"
+#define RT_DIRTY_GATE_INPUTS , [mapped] "r"(rt_mark_mapped), "m"(*(rt_dirty_bitmap_operand *)rt_mark_mapped)
 #else
-#define RT_MARK(a, n) plat_win_mark((uint64_t)(a), (uint64_t)(n))
+#define RT_DIRTY_BITMAP_LOCAL
+#define RT_DIRTY_GATE ""
+#define RT_DIRTY_GATE_INPUTS
+#endif
+#define RT_DIRTY_MARK "movb %b[value], %[dirty_first]; movb %b[value], %[dirty_last];"
+#define RT_DIRTY_OUTPUTS [dirty_first] "+m"(plat_win_dirty_table[rt_mark_first]), \
+                         [dirty_last] "+m"(plat_win_dirty_table[rt_mark_last])
+#define RT_DIRTY_INPUTS(n) [value] "iq"(rt_dirty_value), [first] "r"(rt_mark_first), \
+    "m"(*(const uint8_t (*)[__builtin_constant_p(n) ? (n) : 4096])(uintptr_t)rt_mark_addr)
+// x86 release stores need no fence here with a process-wide publisher barrier.
+// The data operand pins this store before its marks. Only the dirty bytes are outputs.
+// Mark and probe are one asm, so the compiler cannot move the probe before the marks.
+#define RT_MARK(a, n) do { \
+    __label__ rt_mark_late, rt_mark_done; \
+    const uint64_t rt_mark_addr = (uint64_t)(a); \
+    const unsigned rt_mark_size = (n); \
+    const uint64_t rt_mark_first = RT_MIRROR_PAGE(rt_mark_addr); \
+    const uint64_t rt_mark_last = RT_MIRROR_PAGE(rt_mark_addr + rt_mark_size - 1); \
+    RT_DIRTY_BITMAP_LOCAL \
+    if (rt_dirty_value == 1) { \
+        __asm__ volatile(RT_DIRTY_GATE RT_DIRTY_MARK "2:" \
+            : RT_DIRTY_OUTPUTS : RT_DIRTY_INPUTS(n) RT_DIRTY_GATE_INPUTS : "cc"); \
+    } else { \
+        __asm__ goto(RT_DIRTY_GATE RT_DIRTY_MARK "2: test %[mirror], %[mirror]; jz 3f;" \
+                     RT_MIRROR_ASM_FENCE \
+                     "cmpw $0, (%[mirror],%[word]); jnz %l[rt_mark_late]; 3:" \
+            : RT_DIRTY_OUTPUTS : RT_DIRTY_INPUTS(n) RT_DIRTY_GATE_INPUTS, \
+              [word] "r"(RT_MIRROR_WORD(rt_mark_first)), \
+              [mirror] "r"(rt_store_map), "m"(*(rt_mirror_bitmap_operand *)rt_store_map) \
+            : "cc" : rt_mark_late); \
+    } \
+    goto rt_mark_done; \
+    rt_mark_late: plat_mirror_late(rt_mark_addr, rt_mark_size); \
+    rt_mark_done:; \
+} while (0)
+#elif defined(RT_GPU_MARK_BITMAP)
+#if defined(__x86_64__) && defined(__clang__) && defined(PLAT_WIN_SPAN_CONST) && PLAT_WIN_SPAN_CONST == PLAT_WIN_DEFAULT_SPAN
+static inline __attribute__((always_inline)) void rt_mark_gpu_x86(uint64_t addr, unsigned size, uint8_t value) {
+    const uint64_t mask = (PLAT_WIN_DEFAULT_SPAN >> 12) - 1;
+    const uint64_t first = (addr >> 12) & mask, last = ((addr + size - 1) >> 12) & mask;
+    const uint8_t *map = plat_gpu_mark_bitmap;
+    // Match plat_gpu_mark_value, including the mark of the last page when the store crosses a boundary.
+    __asm__ volatile("test %[map], %[map]; jz 1f; btl %k[first], (%[map]); jnc 2f;"
+                     "1: movb %b[value], (%[dirty],%[first]); movb %b[value], (%[dirty],%[last]); 2:"
+        :: [map] "r"(map), [first] "r"(first), [last] "r"(last), [dirty] "r"(plat_win_dirty_table), [value] "iq"(value)
+        : "cc", "memory");
+}
+#define RT_MARK(a, n) rt_mark_gpu_x86((uint64_t)(a), (unsigned)(n), rt_dirty_value)
+#else
+#define RT_MARK(a, n) plat_gpu_mark_value((uint64_t)(a), (uint64_t)(n), rt_dirty_value)
+#endif
+#else
+#define RT_MARK(a, n) plat_win_mark_value((uint64_t)(a), (uint64_t)(n), rt_dirty_value)
 #endif
 #endif
 

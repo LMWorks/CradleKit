@@ -19,9 +19,10 @@ static void ov_accuracy(Cpu *c) { ret_x(c, 1); }
 static void ov_location(Cpu *c) {
     char *out = arg_p(c, 0);
     if (!out) return;
+    int token = plat_mirror_prewrite(out, 0x24);
     memset(out, 0, 0x24);
     if (!plat_time_zone(out, 0x24)) memcpy(out, "UTC", 3);
-    plat_mark_host_write(out, 0x24);
+    plat_mirror_native_end(token, out, 0x24);
     static int32_t logged;
     if (!plat_xchg32(&logged, 1)) rt_log("time: device location %s", out);
 }

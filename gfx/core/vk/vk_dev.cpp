@@ -823,6 +823,8 @@ void vk_dev_destroy(Vk *v) {
         if (v->present_fence) vkDestroyFence(v->dev, v->present_fence, nullptr);
         for (Frame &f : v->frames) {
             if (f.watch_mirror) vkDestroyBuffer(v->dev, f.watch_mirror, nullptr), vk_free(v, &f.watch_mirror_alloc);
+            if (f.mirror_uniform_readback)
+                vkDestroyBuffer(v->dev, f.mirror_uniform_readback, nullptr), vk_free(v, &f.mirror_uniform_alloc);
             for (auto &ib : f.indirect) vkDestroyBuffer(v->dev, ib.buf, nullptr), vk_free(v, &ib.allocation);
             for (auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vk_free(v, &rb.a);
             f.retired.clear();
@@ -843,6 +845,8 @@ void vk_dev_destroy(Vk *v) {
         if (v->timeline) vkDestroySemaphore(v->dev, v->timeline, nullptr);
         if (v->seq_tl) vkDestroySemaphore(v->dev, v->seq_tl, nullptr);
         if (v->staging) vkDestroyBuffer(v->dev, v->staging, nullptr), vk_free(v, &v->staging_a);
+        if (v->mirror_publish_scratch)
+            vkDestroyBuffer(v->dev, v->mirror_publish_scratch, nullptr), vk_free(v, &v->mirror_publish_alloc);
         if (v->zero) vkDestroyBuffer(v->dev, v->zero, nullptr), vk_free(v, &v->zero_a);
         for (Vk::MemBlock &b : v->mem_blocks)
             if (b.mem) vkFreeMemory(v->dev, b.mem, nullptr), b.mem = VK_NULL_HANDLE, b.map = nullptr;

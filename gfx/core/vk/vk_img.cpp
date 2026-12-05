@@ -618,7 +618,12 @@ int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, 
     vk_once_end(v, pool, cb);
     const uint8_t *s = (const uint8_t *)a.map;
     for (uint32_t z = 0; z < nz; z++)
-        for (uint64_t y = 0; y < bh; y++) memcpy(dst + z * img + y * row, s + (z * bh + y) * tight, tight);
+        for (uint64_t y = 0; y < bh; y++) {
+            uint8_t *out = dst + z * img + y * row;
+            const int token = plat_mirror_prewrite(out, tight);
+            memcpy(out, s + (z * bh + y) * tight, tight);
+            plat_mirror_native_end(token, out, tight);
+        }
     vkDestroyBuffer(v->dev, b, nullptr);
     vk_free(v, &a);
     return 1;
@@ -784,7 +789,7 @@ void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size) {
             vw.base_level = (uint16_t)l, vw.target = 0xff;
             CgRegion r = {0, 0, 0, (int)L.w, (int)L.h, (int)nz};
             if (!vk_img_read(v, &im->d, &vw, &r, tmp.data(), row, slice)) ok = 0;
-            else cg_image_write_texels((uint8_t *)(uintptr_t)im->d.addr, &im->d, &vw, &r, tmp.data(), row, slice);
+            else ok = image_writeback_texels((uint8_t *)(uintptr_t)im->d.addr, &im->d, &vw, &r, tmp.data(), row, slice);
         }
         if (ok) vk_img_write_back_forget(v, im);
     }

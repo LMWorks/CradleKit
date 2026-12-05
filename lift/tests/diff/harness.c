@@ -31,6 +31,13 @@ extern int ntests;
 // as a memory difference). Marks on pages that did not change (a CAS that failed) are allowed.
 #include "platform.h"
 PLAT_WIN_DIRTY_TABLE(1ull << 32);
+const uint8_t *plat_mirror_write_bitmap;
+uint8_t plat_mirror_store_fence_required = 1;
+PLAT_MIRROR_SLOW int plat_mirror_begin(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
+PLAT_MIRROR_SLOW void plat_mirror_end(int token, uint64_t a, uint64_t n) { (void)token; (void)a; (void)n; }
+PLAT_MIRROR_SLOW void plat_mirror_late(uint64_t a, uint64_t n) { (void)a; (void)n; }
+PLAT_MIRROR_SLOW void plat_mirror_complete(int token, uint64_t a, uint64_t n) { (void)token; (void)a; (void)n; }
+int plat_mirror_touches(const uint8_t *bits, uint64_t a, uint64_t n) { (void)bits; (void)a; (void)n; return 0; }
 uint64_t plat_win_dirty_mask = (1ull << 20) - 1;
 #endif
 

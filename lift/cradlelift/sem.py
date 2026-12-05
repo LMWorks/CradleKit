@@ -400,6 +400,14 @@ class Mark(Stmt):
         self.a, self.n = a, n
         self.s = f'RT_MARK({a.s}, {n.s});'
 
+class Prestore(Stmt):
+    """Keep the effective address and the successful store inside one journal reservation."""
+    __slots__ = ('a', 'n', 'body')
+
+    def __init__(self, mark, body):
+        self.a, self.n, self.body = mark.a, mark.n, body
+        self.s = f'RT_PRESTORE({self.a.s}, {self.n.s}, {body.s});'
+
 
 class Do(Stmt):
     """e; a call for its effect (rt_svc, stl32, rt_fpcr_sync, __atomic_store_n, memset, ...)."""

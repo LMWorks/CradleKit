@@ -135,6 +135,8 @@ void *mem_kernel_alloc(uint64_t size, uint64_t align);     // zeroed, guest-visi
 uint64_t mem_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max);
 // Nonzero while no NVN capture takes written pages too (mem_cap_merge): a query may then span bytes no pool holds
 int mem_written_spans_ok(void);
+int mem_mirror_ready(void);
+int mem_mirror_tracking(uint64_t addr, uint64_t size);
 void mem_watch_present(void);
 uint64_t mem_take_marks(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max, int reset);
                                                            // GetWriteWatch(RESET): fills pages[] (4 KiB addresses)

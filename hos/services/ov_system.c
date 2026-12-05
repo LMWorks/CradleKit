@@ -689,10 +689,11 @@ static int local_calendar(int64_t t, CalendarTime *c, CalendarInfo *info) {
 // IANA name of the standard offset: Etc/GMT+5 is UTC-5 (POSIX sign); "UTC" for a zone off whole hours.
 static void location_name(char out[0x24]) {
     long west = plat_tz_west();
+    int token = plat_mirror_prewrite(out, 0x24);
     memset(out, 0, 0x24);
     if (!west || west % 3600) snprintf(out, 0x24, "UTC");
     else snprintf(out, 0x24, "Etc/GMT%+ld", west / 3600);
-    plat_mark_host_write(out, 0x24);
+    plat_mirror_native_end(token, out, 0x24);
 }
 
 static void ov_time_initialize(Cpu *c) {

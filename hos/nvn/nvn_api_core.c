@@ -66,7 +66,11 @@ void nvn_guest_written(uint64_t addr, uint64_t size) {
 static void ov_memcpy(Cpu *c) {
     uint64_t dst = arg_x(c, 0), src = arg_x(c, 1), n = arg_x(c, 2);
     if (n >= 1024) gfx_backend()->guest_read(src, n);
-    memmove((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n);
+    void *out = (void *)(uintptr_t)dst;
+    const int token = plat_mirror_prewrite(out, n);
+    memmove(out, (const void *)(uintptr_t)src, n);
+    if (token || __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE))
+        plat_mirror_native_end(token, out, n);
     ret_x(c, dst);
 }
 HOST_OVERRIDE("memcpy", ov_memcpy);
@@ -362,7 +366,10 @@ NVN_API(nvnMemoryPoolFlushMappedRange) {
     int64_t off = (int64_t)arg_x(c, 1);
     uint64_t size = arg_x(c, 2);
     if (rt_trace & RT_TRACE_PERF) flush_note(0, p, size);
-    if (p && off >= 0 && (uint64_t)off < p->size) nvn_pool_flushed(p, (uint64_t)off, size < p->size - (uint64_t)off ? size : p->size - (uint64_t)off);
+    if (p && off >= 0 && (uint64_t)off < p->size) {
+        uint64_t n = size < p->size - (uint64_t)off ? size : p->size - (uint64_t)off;
+        nvn_pool_flushed(p, (uint64_t)off, n);
+    }
 }
 // NVNmemoryPoolFlags nvnMemoryPoolGetFlags(const NVNmemoryPool *p)
 NVN_API(nvnMemoryPoolGetFlags) { ret_x(c, ((const pool_t *)arg_p(c, 0))->flags); }

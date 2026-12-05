@@ -12,7 +12,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <initializer_list>
 #include <utility>
+#include <thread>
 #include <vector>
 
 #include "t.h"
@@ -4561,6 +4563,900 @@ void failed_batch_submit_test() {
     be->destroy(v);
 }
 
+
+void mirror_journal_test() {
+    constexpr uint64_t page = 4096, overflow_pages = 4097;
+    alignas(4096) static uint32_t guest[overflow_pages * page / 4];
+    const uint64_t addr = (uintptr_t)guest;
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.mem_mode = CG_MEM_MIRROR;
+    plat_mark_host_enable(PLAT_WIN_DEFAULT_SPAN);
+    struct Published {
+        uint64_t first, last, queries;
+        bool checking;
+    } published{addr, addr + sizeof guest - page, 0, false};
+    auto take = [](void *user, uint64_t a, uint64_t n, uint64_t *pages, uint64_t max) {
+        auto &p = *static_cast<Published *>(user);
+        if (p.checking) {
+            T_CHECK(plat_mirror_gpu_page(p.first));
+            T_CHECK(plat_mirror_gpu_page(p.last));
+            PlatMirrorStats journal;
+            plat_mirror_measure(&journal);
+            T_EQ_U64(journal.heavy_barriers, plat_mirror_store_fence_required ? 0 : 1);
+            ++p.queries;
+        }
+        return plat_mark_collect(a, n, pages, max, 1);
+    };
+    const CgCoreHost host = {&published, take, quiet, nullptr, [](void *, uint64_t, uint64_t) { return 1; }};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be != nullptr);
+    if (!be) return;
+    auto *v = (cg::Vk *)be->self;
+    plat_mirror_enable(1);
+    cg::vk_mem_pool_add(v, addr, sizeof guest, CG_POOL_CPU_VISIBLE, nullptr);
+    const cg::PoolBuf *p = cg::vk_mem_buf(v, addr, sizeof guest);
+    T_CHECK(p != nullptr);
+    if (!p) { plat_mirror_enable(0); be->destroy(v); return; }
+    auto store = [](uint32_t *dst, uint32_t value) {
+        int token = plat_mirror_prewrite(dst, sizeof value);
+        T_CHECK(token);
+        *dst = value;
+        plat_mirror_native_end(token, dst, sizeof value);
+    };
+    cg::vk_cmd_begin(v);
+    // First interleaving: the second CPU check finishes before the publisher sets the bit.
+    const uint8_t *bits = plat_mirror_write_bitmap;
+    T_CHECK(!plat_mirror_test(bits, addr, 4));
+    guest[18] = 6;
+    plat_mark_host_write(guest + 18, 4);
+    plat_mirror_finish(bits, 0, addr + 18 * 4, 4);
+    // Second interleaving: the first check is clear and the store completes after the publisher queried.
+    T_CHECK(!plat_mirror_test(bits, addr + 19 * 4, 4));
+    std::vector<cg::MirrorPublish> publications, uploads;
+    cg::vk_mem_gpu_written(v, *p, addr, page, publications);
+    cg::vk_mem_gpu_written(v, *p, addr + page, sizeof guest - page, publications);
+    T_EQ_U64(publications.size(), 2);
+    T_CHECK(!plat_mirror_gpu_page(published.first));
+    T_CHECK(!plat_mirror_gpu_page(published.last));
+    published.checking = true;
+    cg::vk_mem_mirror_collect(v, publications, uploads);
+    published.checking = false;
+    T_CHECK(published.queries > 1);
+    T_EQ_U64(uploads.size(), 1);
+    cg::vk_mem_mirror_publish(v, v->cur_cb, uploads);
+    cg::vkCmdFillBuffer(v->cur_cb, p->buf, 0, 8, 1);
+    cg::vkCmdFillBuffer(v->cur_cb, p->buf, page, sizeof guest - page, 1);
+    T_EQ_U64(cg::vk_cmd_submit(v, 1, true), VK_SUCCESS);
+    guest[19] = 13;
+    plat_win_mark_value(addr + 19 * 4, 4, PLAT_MIRROR_FAST_MARK);
+    // Suspend the writer between its mark and its recheck across another batch's dirty scan.
+    cg::vk_cmd_begin(v);
+    cg::vk_mem_upload(v, v->cur_cb);
+    T_EQ_U64(cg::vk_cmd_submit(v, 2, true), VK_SUCCESS);
+    T_EQ_U64(v->mirror_untracked, 0);
+    plat_mirror_finish(bits, 0, addr + 19 * 4, 4);
+    store(guest + 16, 7);
+    store(guest + 17, 8);
+    be->written(v, addr, 2 * page, true);   // the wider image invalidation must not upload its other pages
+    cg::vk_cmd_begin(v);
+    cg::vk_mem_upload(v, v->cur_cb);
+    T_EQ_U64(cg::vk_cmd_submit(v, 3, true), VK_SUCCESS);
+    T_EQ_U64(v->mirror_upload_ranges, 2);
+    auto check = [&](uint32_t first, uint32_t neighbour, uint32_t second = 1, uint64_t offset = 0, uint32_t late = 13) {
+        cg::Alloc out;
+        VkBuffer buffer = cg::vk_buffer(v, page, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &out);
+        T_CHECK(buffer != VK_NULL_HANDLE);
+        if (!buffer) return;
+        VkCommandPool pool;
+        VkCommandBuffer cb = cg::vk_once_begin(v, &pool);
+        cg::vk_barrier_all(cb);
+        VkBufferCopy copy{offset, 0, page};
+        cg::vkCmdCopyBuffer(cb, p->buf, buffer, 1, &copy);
+        T_EQ_U64(cg::vk_once_end(v, pool, cb), VK_SUCCESS);
+        const auto *words = (const uint32_t *)out.map;
+        T_EQ_U64(words[0], first);
+        T_EQ_U64(words[1], second);
+        T_EQ_U64(words[16], neighbour);
+        T_EQ_U64(words[17], offset ? 1 : 8);
+        T_EQ_U64(words[18], offset ? 1 : 6);
+        T_EQ_U64(words[19], offset ? 1 : late);
+        cg::vkDestroyBuffer(v->dev, buffer, nullptr);
+        cg::vk_free(v, &out);
+    };
+    check(1, 7);   // the neighbour upload leaves the GPU-owned words intact
+    check(1, 1, 1, page);
+    cg::vk_cmd_begin(v);
+    cg::vk_barrier_all(v->cur_cb);
+    cg::vkCmdFillBuffer(v->cur_cb, p->buf, 0, 4, 9);
+    cg::vk_mem_readback_fill(v, addr, 4, 9, 4);
+    store(guest, 0);   // equal to the pre-GPU value
+    T_EQ_U64(cg::vk_cmd_submit(v, 4, true), VK_SUCCESS);
+    T_CHECK(be->fence_wait(v, 4, UINT64_MAX));
+    T_EQ_U64(guest[0], 0);
+    cg::vk_cmd_begin(v);
+    cg::vk_mem_upload(v, v->cur_cb);
+    T_EQ_U64(cg::vk_cmd_submit(v, 5, true), VK_SUCCESS);
+    check(0, 7);
+    // Explicitly flushing clean GPU-written pages must not stage stale guest bytes.
+    be->written(v, addr, sizeof guest, false);
+    const uint64_t staging_before = v->staging_head;
+    cg::vk_cmd_begin(v);
+    cg::vk_mem_upload(v, v->cur_cb);
+    T_EQ_U64(v->staging_head, staging_before);
+    T_EQ_U64(cg::vk_cmd_submit(v, 6, true), VK_SUCCESS);
+    check(1, 1, 1, page);
+
+    // An allocation failure after the dirty query must keep both adjacent pages and the exact provenance.
+    store(guest + 16, 21);
+    store(guest + page / 4 + 16, 23);
+    v->fail_mirror_staging = 1;
+    cg::vk_cmd_begin(v);
+    cg::vk_mem_upload(v, v->cur_cb);
+    T_EQ_U64(cg::vk_cmd_submit(v, 7, true), VK_SUCCESS);
+    check(0, 7);
+    check(1, 1, 1, page);
+    cg::vk_cmd_begin(v);
+    cg::vk_mem_upload(v, v->cur_cb);
+    T_EQ_U64(cg::vk_cmd_submit(v, 8, true), VK_SUCCESS);
+    check(0, 21);
+    check(1, 23, 1, page);
+
+    // The fence exposes stable bytes even inside the same word as an active native writer.
+    auto *unwritten = (uint8_t *)(guest + 24) + 1;
+    const int pending = plat_mirror_prewrite(unwritten, 5);
+    T_CHECK(pending);
+    cg::vk_cmd_begin(v);
+    cg::vkCmdFillBuffer(v->cur_cb, p->buf, 24 * 4, 8, 17);
+    cg::vk_mem_readback_fill(v, addr + 24 * 4, 8, 17, 9);
+    cg::vk_mem_readback_fill(v, addr + 26 * 4, 4, 29, 9);
+    T_EQ_U64(cg::vk_cmd_submit(v, 9, true), VK_SUCCESS);
+    T_CHECK(be->fence_wait(v, 9, UINT64_MAX));
+    T_EQ_U64(guest[24], 17);  // byte 0 is outside the reservation
+    T_EQ_U64(guest[25], 0);
+    T_EQ_U64(guest[26], 29);
+    *unwritten = 19;
+    plat_mirror_native_end(pending, unwritten, 1);
+    cg::vk_mem_readback_drain(v, UINT64_MAX);
+    T_EQ_U64(guest[24], 17 + (19u << 8));
+    T_EQ_U64(guest[25], 17);
+
+    // The old slot limit now grows sparse masks, with no GPU wait or modification to guest memory.
+    // Suspend a first-publication fast store after the data write on the first journaled page.
+    guest[19] = 31;
+    for (uint64_t i = 0; i < overflow_pages; ++i) store(guest + i * page / 4 + 16, 11);
+    PlatMirrorStats journal;
+    plat_mirror_measure(&journal);
+    T_EQ_U64(journal.overflows, 1);
+    T_EQ_U64(guest[19], 31);
+    check(0, 21);
+    plat_win_mark_value(addr + 19 * 4, 4, PLAT_MIRROR_FAST_MARK);
+    plat_mirror_finish(bits, 0, addr + 19 * 4, 4);
+    const int attempt = plat_mirror_prewrite(guest + 1, sizeof guest[1]);
+    T_CHECK(attempt);
+    plat_mirror_native_end(attempt, guest + 1, 0);   // a reservation without a completed store records no bytes
+    guest[1] = 12;
+    // The exact neighbour and page-only update coexist even when the exact marker was written last.
+    plat_mark_host_write(guest + 1, sizeof guest[1]);
+    store(guest + 16, 11);
+    cg::vk_cmd_begin(v);
+    cg::vk_mem_upload(v, v->cur_cb);
+    T_EQ_U64(cg::vk_cmd_submit(v, 10, true), VK_SUCCESS);
+    T_EQ_U64(v->mirror_untracked, 1);
+    check(0, 11, 12, 0, 31);
+    const uint32_t texels[2] = {22, 33};
+    CgImage image{};
+    image.addr = addr, image.size = page, image.width = 2, image.height = image.depth = 1;
+    image.format = 0x25, image.levels = image.layers = 1, image.linear = 1, image.stride = sizeof texels;
+    const CgRegion region{0, 0, 0, 2, 1, 1};
+    store(guest + 1, 12);
+    T_CHECK(cg::image_writeback_texels((uint8_t *)guest, &image, nullptr, &region,
+                                     (uint8_t *)texels, sizeof texels, sizeof texels));
+    T_EQ_U64(guest[0], 22);
+    T_EQ_U64(guest[1], 12);
+    plat_mirror_enable(0);
+    be->destroy(v);
+}
+
+void mirror_spirv_ranges_test() {
+    CgShaderReflection reflection{};
+    reflection.features = CG_SHADER_F_GLOBAL_MEMORY;
+    std::vector<uint32_t> w{0x07230203, 0x00010600, 0, 80, 0};
+    auto emit = [&](uint32_t opcode, std::initializer_list<uint32_t> operands) {
+        w.push_back(((uint32_t)(operands.size() + 1) << 16) | opcode);
+        w.insert(w.end(), operands.begin(), operands.end());
+    };
+    emit(15, {5, 20, 0});             // compute entry point
+    emit(71, {3, 6, 4});              // four bytes per runtime-array element
+    emit(72, {4, 0, 35, 0});          // block member zero at offset zero
+    for (uint32_t id = 10; id < 13; ++id) {
+        emit(71, {id, 33, id - 10});  // bindings 0, 1, 2 in set zero
+        emit(71, {id, 34, 0});
+    }
+    emit(19, {1});                    // void
+    emit(21, {2, 32, 0});             // uint
+    emit(29, {3, 2});
+    emit(30, {4, 3});
+    emit(32, {5, 12, 4});             // storage block pointer
+    emit(32, {6, 12, 2});             // storage element pointer
+    emit(32, {7, 5349, 2});           // physical element pointer
+    emit(43, {2, 8, 0});
+    emit(43, {2, 9, 3072});
+    emit(43, {2, 15, 7});
+    emit(43, {2, 16, 16384});
+    emit(50, {2, 13, 0});             // specialization constant is not a fixed bound
+    emit(33, {14, 1});
+    for (uint32_t id = 10; id < 13; ++id) emit(59, {5, id, 12});
+    emit(54, {1, 20, 0, 14});
+    emit(248, {21});
+    emit(65, {6, 22, 10, 8, 9});
+    emit(62, {22, 8});
+    emit(199, {2, 24, 13, 15});      // unknown index masked to [0, 7]
+    emit(128, {2, 25, 24, 16});      // a second, disjoint range
+    emit(65, {6, 26, 10, 8, 25});
+    emit(62, {26, 8});
+    emit(65, {6, 23, 12, 8, 13});
+    emit(62, {23, 8});
+    const size_t call = w.size();
+    emit(253, {});
+    emit(56, {});
+    emit(54, {1, 30, 0, 14});         // unreachable until called from the entry point
+    emit(248, {31});
+    emit(120, {7, 32, 8});
+    emit(62, {32, 8});
+    emit(253, {});
+    emit(56, {});
+    auto analyze = [&] {
+        cg::StageBin stage{};
+        stage.spirv = w.data(), stage.words = w.size(), stage.refl = &reflection;
+        return cg::vk_mirror_stage_writes(stage);
+    };
+    const auto bounded = analyze();
+    T_CHECK(bounded.complete);
+    T_CHECK(!bounded.physical);
+    T_EQ_U64(bounded.bindings.size(), 2);
+    const auto known = bounded.bindings.find(0);
+    if (known != bounded.bindings.end()) {
+        T_CHECK(!known->second.whole);
+        const auto &ranges = known->second.ranges;
+        T_EQ_U64(ranges.size(), 2);
+        if (ranges.size() == 2) {
+            T_EQ_U64(ranges[0].addr, 12288);
+            T_EQ_U64(ranges[0].size, 4);
+            T_EQ_U64(ranges[1].addr, 65536);
+            T_EQ_U64(ranges[1].size, 32);
+        }
+    } else T_CHECK(false);
+    T_CHECK(!bounded.bindings.count(1));
+    const auto dynamic = bounded.bindings.find(2);
+    T_CHECK(dynamic != bounded.bindings.end() && dynamic->second.whole);
+
+    w.insert(w.begin() + (ptrdiff_t)call, {(4u << 16) | 57u, 1, 33, 30});
+    T_CHECK(analyze().physical);
+}
+
+void mirror_texel_dispatch_test() {
+    constexpr uint64_t page = 4096;
+    alignas(4096) static uint8_t guest[8 * page];
+    const uint64_t addr = (uintptr_t)guest;
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.sync_pipelines = 1;
+    cfg.mem_mode = CG_MEM_MIRROR;
+    plat_mark_host_enable(PLAT_WIN_DEFAULT_SPAN);
+    const CgCoreHost host{nullptr,
+        [](void *, uint64_t a, uint64_t n, uint64_t *pages, uint64_t max) {
+            return plat_mark_collect(a, n, pages, max, 1);
+        }, quiet, nullptr, [](void *, uint64_t, uint64_t) { return 1; }};
+    const char *why = nullptr;
+    CgCore *c = cg_core_create(&cfg, &host, &why);
+    T_CHECK(c);
+    if (!c) return;
+
+    plat_mirror_enable(1);
+    T_CHECK(cg_core_pool_add(c, addr, sizeof guest, CG_POOL_CPU_VISIBLE));
+    const auto view = whole();
+    auto register_view = [&](uint32_t i) {
+        CgImage texel{};
+        texel.addr = addr + i * page, texel.size = 16, texel.format = 0x0b, texel.target = 10;
+        texel.width = 4, texel.height = texel.depth = texel.layers = texel.levels = 1;
+        cg_core_texture(c, i + 21, &texel, &view);
+    };
+    for (uint32_t i = 0; i < 4; ++i) register_view(i);
+    // SUATOM.CAS.1D_BUFFER R0, [RZ], R4, c[0][0x30].
+    Stage cs = make_compute({{0x595ull | G7 | RZ << 24 | 4ull << 32 | (0x30ull / 4) << 40 | 1ull << 61, 7ull << 17}}, 0);
+    const CgStageCode code{CG_STAGE_CS, cs.ctl.data(), cs.code.data(), (uint32_t)cs.code.size(), (uint32_t)cs.ctl.size()};
+    const uint32_t program = cg_core_program(c, &code, 1);
+    T_CHECK(program);
+    // The register form uses an exact expression, c[0][0x30] + 1, as its actual handle.
+    Stage computed = make_compute({ldc(0, 0, 0x30, 0),
+        {0x810ull | G7 | 1ull << 16 | 1ull << 32, RZ | 7ull << 17 | 7ull << 20 | 0xfull << 23},
+        {0x396ull | G7 | RZ << 24 | 4ull << 32 | 1ull << 61, 1ull | 7ull << 17}}, 0);
+    const CgStageCode computed_code{CG_STAGE_CS, computed.ctl.data(), computed.code.data(),
+                                    (uint32_t)computed.code.size(), (uint32_t)computed.ctl.size()};
+    const uint32_t computed_program = cg_core_program(c, &computed_code, 1);
+    T_CHECK(computed_program);
+    const uint32_t counts[3] = {24, 1, 1};
+    memcpy(guest + 4 * page, counts, sizeof counts);
+
+    auto dispatch = [&](uint32_t shader, uint32_t handle, bool indirect, uint32_t second = 0) {
+        r.start();
+        auto *p = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        p->program = shader, p->stages = CG_PROGRAM_COMPUTE;
+        auto *bank = r.put<CgRecConst>(CG_REC_CONST, 0x40);
+        bank->stage = CG_STAGE_CS, bank->bank = 0, bank->size = 0x40;
+        const uint32_t handles[] = {handle, second};
+        memcpy((uint8_t *)(bank + 1) + 0x30, handles, sizeof handles);
+        auto *work = r.put<CgRecDispatch>(CG_REC_DISPATCH);
+        if (indirect) work->ind = addr + 4 * page, work->ind_c0 = 0x30;
+        else work->x = work->y = work->z = 1;
+        submit(c);
+    };
+    dispatch(program, 21, false);
+    T_CHECK(plat_mirror_gpu_page(addr));
+    T_CHECK(!plat_mirror_gpu_page(addr + page));
+    T_CHECK(!plat_mirror_gpu_page(addr + 2 * page));
+
+    dispatch(program, 22, false);
+    T_CHECK(plat_mirror_gpu_page(addr + page));
+    T_CHECK(!plat_mirror_gpu_page(addr + 2 * page));
+
+    dispatch(computed_program, 22, false);
+    T_CHECK(plat_mirror_gpu_page(addr + 2 * page));
+    T_CHECK(!plat_mirror_gpu_page(addr + 3 * page));
+
+    // An indirect dispatch overwrites the inline handle on the GPU. The CPU's inline word is stale.
+    dispatch(program, 21, true);
+    T_CHECK(plat_mirror_gpu_page(addr + 3 * page));
+    const Insn tid_x{0x919ull | G7, 33ull << 8};
+    const Insn atomic{0x396ull | G7 | RZ << 24 | 4ull << 32 | 1ull << 61, 1ull | 7ull << 17};
+    auto two_lanes = [&](Stage &stage) {
+        const uint32_t lanes = 2;
+        memcpy(stage.ctl.data() + 0x58, &lanes, sizeof lanes);
+        const CgStageCode code{CG_STAGE_CS, stage.ctl.data(), stage.code.data(),
+                               (uint32_t)stage.code.size(), (uint32_t)stage.ctl.size()};
+        return cg_core_program(c, &code, 1);
+    };
+
+    // Each branch loads a different handle. The atomic uses their Phi at the merge.
+    Stage phi = make_compute({tid_x,
+        {0x20cull | G7 | RZ << 32, 5ull << 12 | 7ull << 20 | 7ull << 23},   // ISETP.NE P0, R0, RZ
+        {0x947ull | 8ull << 34, 7ull << 23},   // @P0 BRA to the second load
+        ldc(1, 0, 0x30, 0),
+        {0x947ull | G7 | 4ull << 34, 7ull << 23},   // BRA to the merge
+        ldc(1, 0, 0x34, 0), atomic}, 0);
+    const uint32_t phi_program = two_lanes(phi);
+    T_CHECK(phi_program);
+    register_view(5);
+    register_view(6);
+    dispatch(phi_program, 21, false, 26);
+    T_CHECK(plat_mirror_gpu_page(addr + 5 * page));
+    T_CHECK(plat_mirror_gpu_page(addr + 6 * page));   // the unrelated view establishes registry-wide fallback
+
+    // Two lanes index different elements of c[0][0x30 + 4 * tid.x].
+    constexpr Insn double_index{0x210ull | G7, RZ | 7ull << 17 | 7ull << 20};
+    Stage indexed = make_compute({tid_x, double_index, double_index,
+        {0xb82ull | G7 | 1ull << 16 | 0x30ull << 38, 4ull << 9}, atomic}, 0);
+    const uint32_t indexed_program = two_lanes(indexed);
+    T_CHECK(indexed_program);
+    register_view(7);
+    T_CHECK(!plat_mirror_gpu_page(addr + 7 * page));
+    dispatch(indexed_program, 21, false, 28);
+    T_CHECK(plat_mirror_gpu_page(addr + 7 * page));
+
+    cg_core_destroy(c);
+    plat_mirror_enable(0);
+    plat_mark_discard(addr, sizeof guest);
+}
+
+void mirror_texel_uniform_test() {
+    constexpr uint64_t page = 4096;
+    alignas(4096) static uint8_t guest[9 * page];
+    const uint64_t addr = (uintptr_t)guest;
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.sync_pipelines = 1;
+    cfg.mem_mode = CG_MEM_MIRROR;
+    plat_mark_host_enable(PLAT_WIN_DEFAULT_SPAN);
+    const CgCoreHost host{nullptr,
+        [](void *, uint64_t a, uint64_t n, uint64_t *pages, uint64_t max) {
+            return plat_mark_collect(a, n, pages, max, 1);
+        }, quiet, nullptr, [](void *, uint64_t, uint64_t) { return 1; }};
+    const char *why = nullptr;
+    CgCore *c = cg_core_create(&cfg, &host, &why);
+    T_CHECK(c);
+    if (!c) return;
+
+    plat_mirror_enable(1);
+    T_CHECK(cg_core_pool_add(c, addr, sizeof guest, CG_POOL_CPU_VISIBLE));
+    // SUATOM.CAS.1D_BUFFER R0, [RZ], R4, c[3][0].
+    Stage cs = make_compute({{0x595ull | G7 | RZ << 24 | 4ull << 32 | 3ull << 54 | 1ull << 61, 7ull << 17}}, 0);
+    const CgStageCode code{CG_STAGE_CS, cs.ctl.data(), cs.code.data(), (uint32_t)cs.code.size(), (uint32_t)cs.ctl.size()};
+    const uint32_t program = cg_core_program(c, &code, 1);
+    T_CHECK(program);
+    const auto view = whole();
+    auto register_view = [&](uint32_t id, uint64_t dst) {
+        CgImage texel{};
+        texel.addr = dst, texel.size = 16, texel.format = 0x0b, texel.target = 10;
+        texel.width = 4, texel.height = texel.depth = texel.layers = texel.levels = 1;
+        cg_core_texture(c, id, &texel, &view);
+    };
+
+    auto dispatch = [&] {
+        auto *work = r.put<CgRecDispatch>(CG_REC_DISPATCH);
+        work->x = work->y = work->z = 1;
+        submit(c);
+    };
+    auto bind = [&](uint64_t base) {
+        auto *ubo = r.put<CgRecBuf>(CG_REC_UBO);
+        ubo->stage = CG_STAGE_CS, ubo->index = 0, ubo->r = {base, 16};
+    };
+    auto set_word = [&](uint64_t base, uint32_t value, bool dirty_word) {
+        memcpy((void *)(uintptr_t)base, &value, sizeof value);
+        if (dirty_word) plat_win_mark_value(base, sizeof value, 1);
+    };
+
+    // Compile the stage and materialize the pool before the buffer-backed UBO is first used.
+    register_view(21, addr + 3 * page);
+    register_view(22, addr + 4 * page);
+    set_word(addr + page, 23, false);   // included in the initial pool upload, before the cache watches it
+    r.start();
+    auto *p = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    p->program = program, p->stages = CG_PROGRAM_COMPUTE;
+    auto *bank = r.put<CgRecConst>(CG_REC_CONST, 16);
+    bank->stage = CG_STAGE_CS, bank->bank = 3, bank->size = 16;
+    dispatch();
+
+    set_word(addr, 21, true);
+    r.start();
+    bank = r.put<CgRecConst>(CG_REC_CONST);
+    bank->stage = CG_STAGE_CS, bank->bank = 3, bank->size = 0;
+    bind(addr);
+    dispatch();
+    T_CHECK(plat_mirror_gpu_page(addr + 3 * page));
+    T_CHECK(!plat_mirror_gpu_page(addr + 4 * page));
+
+    // Guest RAM can be newer than the actual upload. Only the tracked upload changes the chosen view.
+    set_word(addr, 22, false);
+    r.start();
+    dispatch();
+    T_CHECK(!plat_mirror_gpu_page(addr + 4 * page));
+    plat_win_mark_value(addr, 4, 1);
+    r.start();
+    dispatch();
+    T_CHECK(plat_mirror_gpu_page(addr + 4 * page));
+
+    // The cold word was uploaded before it was watched. Let a batch copy it back asynchronously.
+    set_word(addr + page, 24, false);
+    r.start();
+    bind(addr + page);
+    dispatch();
+    register_view(23, addr + 5 * page);
+    register_view(24, addr + 6 * page);
+    r.start();
+    dispatch();
+    T_CHECK(plat_mirror_gpu_page(addr + 5 * page));
+    T_CHECK(!plat_mirror_gpu_page(addr + 6 * page));
+
+    // A GPU overwrite invalidates the UBO proof. An unrelated new view is published conservatively.
+    register_view(25, addr + 7 * page);
+    set_word(addr + 2 * page, 24, true);
+    r.start();
+    auto *copy = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+    copy->src = addr + 2 * page, copy->dst = addr + page, copy->size = 4;
+    dispatch();
+    T_CHECK(plat_mirror_gpu_page(addr + 6 * page));
+    T_CHECK(plat_mirror_gpu_page(addr + 7 * page));
+
+    // A view that can overwrite the handle for a different invocation is also unresolved.
+    register_view(26, addr);
+    register_view(27, addr + 8 * page);
+    set_word(addr, 26, true);
+    r.start();
+    bind(addr);
+    dispatch();
+    T_CHECK(plat_mirror_gpu_page(addr));
+    T_CHECK(plat_mirror_gpu_page(addr + 8 * page));
+
+    cg_core_destroy(c);
+    plat_mirror_enable(0);
+    plat_mark_discard(addr, sizeof guest);
+}
+
+void mirror_thread_log_test() {
+    constexpr uint64_t page = 4096;
+    alignas(4096) static uint8_t guest[2 * page];
+    const uint64_t addr = (uintptr_t)guest;
+    plat_mark_host_enable(PLAT_WIN_DEFAULT_SPAN);
+    plat_mirror_enable(1);
+    T_EQ_U64(plat_mirror_gpu_write(addr, page), 1);
+    T_EQ_U64(plat_mirror_gpu_write(addr, page), 0);
+    // An unrelated set bit can send a lifted store here without granting a reservation.
+    T_EQ_U64(plat_mirror_begin(addr + page, 1), 0);
+    std::atomic<unsigned> inside{0}, shared{0};
+    std::atomic<bool> release{false};
+    auto writer = [&](unsigned offset) {
+        const int token = plat_mirror_begin(addr + offset, 1);
+        if (token == 2) ++shared;
+        ++inside;
+        while (!release.load(std::memory_order_acquire)) std::this_thread::yield();
+        guest[offset] = 1;
+        plat_win_mark_value(addr + offset, 1, PLAT_MIRROR_FAST_MARK);
+        plat_mirror_end(token, addr + offset, 1);
+        const int next = plat_mirror_begin(addr + offset + 1, 1);
+        guest[offset + 1] = 2;
+        plat_win_mark_value(addr + offset + 1, 1, PLAT_MIRROR_FAST_MARK);
+        plat_mirror_end(next, addr + offset + 1, 1);
+    };
+    std::thread first(writer, 0), second(writer, 8);
+    const uint64_t deadline = plat_now_ns() + 1000000000ull;
+    while (inside.load() != 2 && plat_now_ns() < deadline) std::this_thread::yield();
+    T_EQ_U64(inside.load(), 2);
+    release = true;
+    first.join();
+    second.join();
+    T_EQ_U64(shared.load(), 2);
+    plat_mirror_lock();
+    T_EQ_U64(plat_mirror_keep(addr), 3);
+    T_EQ_U64(plat_mirror_keep(addr + 8), 3);
+    plat_mirror_unlock();
+    PlatMirrorStats stats;
+    plat_mirror_measure(&stats);
+    T_EQ_U64(stats.thread_ranges, 2);
+    T_EQ_U64(stats.thread_folded, 2);
+    for (uint64_t i = 0; i < 130; ++i) {
+        const uint64_t off = 256 + i * 8;
+        const int token = plat_mirror_begin(addr + off, 1);
+        guest[off] = 3;
+        plat_win_mark_value(addr + off, 1, PLAT_MIRROR_FAST_MARK);
+        plat_mirror_end(token, addr + off, 1);
+    }
+    plat_mirror_measure(&stats);
+    T_EQ_U64(stats.thread_fallbacks, 1);
+    plat_mirror_lock();
+    for (uint64_t i = 0; i < 130; ++i) T_EQ_U64(plat_mirror_keep(addr + 256 + i * 8), 1);
+    plat_mirror_unlock();
+    // Runtime thread teardown must merge the exiting thread's entries and return its slot.
+    struct Store { uint8_t *dst; int token; } store;
+    for (unsigned i = 0; i < 300; ++i) {
+        store = {guest + 2048 + i, 0};
+        PlatThread *thread = plat_thread_new([](void *arg) {
+            auto &store = *(Store *)arg;
+            const uint64_t dst = (uintptr_t)store.dst;
+            store.token = plat_mirror_begin(dst, 1);
+            *store.dst = 4;
+            plat_win_mark_value(dst, 1, PLAT_MIRROR_FAST_MARK);
+            plat_mirror_end(store.token, dst, 1);
+        }, &store, "mirror log test");
+        T_CHECK(thread);
+        if (!thread) break;
+        plat_thread_join(thread);
+        T_EQ_U64(store.token, 2);
+    }
+    plat_mirror_measure(&stats);
+    T_EQ_U64(stats.thread_fallbacks, 1);
+    plat_mirror_lock();
+    for (uint64_t off = 2048; off < 2348; ++off)
+        T_CHECK(plat_mirror_keep((addr + off) & ~7ull) & (1ull << (off & 7)));
+    plat_mirror_unlock();
+    plat_mirror_forget(addr, page);
+    plat_mark_discard(addr, page);
+    plat_mirror_enable(0);
+}
+
+void mirror_mapped_epochs_test() {
+    constexpr uint64_t page = 4096;
+    alignas(4096) static uint8_t guest[5 * page];
+    const uint64_t addr = (uintptr_t)guest;
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.mem_mode = CG_MEM_MIRROR;
+    cfg.guest_pages = 1;
+    plat_mark_host_enable(PLAT_WIN_DEFAULT_SPAN);
+    const CgCoreHost host{nullptr,
+        [](void *, uint64_t a, uint64_t n, uint64_t *pages, uint64_t max) {
+            return plat_mark_collect(a, n, pages, max, 1);
+        }, quiet, nullptr, [](void *, uint64_t, uint64_t) { return 1; }};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = (cg::Vk *)be->self;
+    plat_mirror_enable(1);
+    cg::vk_mem_pool_add(v, addr, page, CG_POOL_CPU_VISIBLE, nullptr);
+    v->fail_pool_upload = 1;
+    cg::vk_mem_pool_add(v, addr + page, page, CG_POOL_CPU_VISIBLE, nullptr);
+    cg::vk_mem_pool_add(v, addr + 2 * page, 3 * page, CG_POOL_CPU_VISIBLE, nullptr);
+
+    std::vector<cg::MirrorPublish> ranges, uploads;
+    auto publish = [&](const cg::VkProg &vp) {
+        cg::vk_mem_mirror_queue_mapped(v, nullptr, &vp, ranges);
+        cg::vk_mem_mirror_collect(v, ranges, uploads);
+        cg::vk_mem_mirror_publish(v, v->cur_cb, uploads);
+        T_CHECK(!cg::vk_mem_mirror_mapped_pending(v, &vp));
+    };
+    cg::vk_cmd_begin(v);
+    v->pool_guest_limit = 3;
+    v->pool_texel_addr = {addr + 2 * page, addr + 3 * page};
+    v->pool_texel_write_size = {4, 4};
+    auto texel = [&](int id, cg::MirrorWriteKind kind) {
+        cg::vk_mem_mirror_queue_texel(v, id, {kind}, ranges);
+        cg::vk_mem_mirror_collect(v, ranges, uploads);
+        cg::vk_mem_mirror_publish(v, v->cur_cb, uploads);
+    };
+    texel(0, cg::MW_TEXEL);
+    T_CHECK(plat_mirror_gpu_page(addr + 2 * page));
+    T_CHECK(!plat_mirror_gpu_page(addr + 3 * page));
+    T_EQ_U64(v->mirror_published[cg::MW_TEXEL].pages, 1);
+    texel(-1, cg::MW_TEXEL_DYNAMIC);
+    T_EQ_U64(v->mirror_published[cg::MW_TEXEL_DYNAMIC].pages, 1);
+    T_CHECK(plat_mirror_gpu_page(addr + 3 * page));
+    texel(-1, cg::MW_TEXEL_DYNAMIC);
+    T_EQ_U64(v->mirror_published[cg::MW_TEXEL_DYNAMIC].pages, 1);
+    T_EQ_U64(v->mirror_texel_dynamic_uses, 2);
+
+    v->pool_texel_addr[1] = addr + 4 * page;
+    ++v->mirror_texel_epoch;
+    texel(-1, cg::MW_TEXEL_DYNAMIC);
+    T_EQ_U64(v->mirror_published[cg::MW_TEXEL_DYNAMIC].pages, 2);
+    T_CHECK(plat_mirror_gpu_page(addr + 4 * page));
+
+    if (v->gpages) {
+        cg::VkProg physical{};
+        physical.mirror_global_writes = true;
+        publish(physical);
+        T_CHECK(plat_mirror_gpu_page(addr));
+        T_CHECK(!plat_mirror_gpu_page(addr + page));
+        // A previously unbacked pool becomes available between two issues of the same program.
+        ++v->mem_free_gen;
+        T_CHECK(cg::vk_mem_buf(v, addr + page, page));
+        T_CHECK(cg::vk_mem_mirror_mapped_pending(v, &physical));
+        publish(physical);
+        T_CHECK(plat_mirror_gpu_page(addr + page));
+    } else {
+        printf("t_core_vk: physical MIRROR epoch check skipped (no guest page table)\n");
+    }
+    T_EQ_U64(cg::vk_cmd_submit(v, 1, true), VK_SUCCESS);
+    be->destroy(v);
+    plat_mirror_enable(0);
+    plat_mark_discard(addr, sizeof guest);
+}
+
+void mirror_native_progress_test() {
+    constexpr uint64_t page = 4096;
+    alignas(4096) static uint8_t guest[4 * page];
+    const uint64_t addr = (uintptr_t)guest;
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.mem_mode = CG_MEM_MIRROR;
+    plat_mark_host_enable(PLAT_WIN_DEFAULT_SPAN);
+    const CgCoreHost host{nullptr,
+        [](void *, uint64_t a, uint64_t n, uint64_t *pages, uint64_t max) {
+            return plat_mark_collect(a, n, pages, max, 1);
+        }, quiet, nullptr, [](void *, uint64_t, uint64_t) { return 1; }};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = (cg::Vk *)be->self;
+    plat_mirror_enable(1);
+    cg::vk_mem_pool_add(v, addr, sizeof guest, CG_POOL_CPU_VISIBLE, nullptr);
+    const cg::PoolBuf *p = cg::vk_mem_buf(v, addr, sizeof guest);
+    T_CHECK(p);
+    if (!p) { plat_mirror_enable(0); be->destroy(v); return; }
+
+    std::vector<cg::MirrorPublish> publication, uploads;
+    cg::vk_cmd_begin(v);
+    cg::vk_mem_upload(v, v->cur_cb);
+    cg::vk_mem_gpu_written(v, *p, addr, page, publication, {cg::MW_FILL});
+    cg::vk_mem_gpu_written(v, *p, addr + 3 * page + 16, 4, publication, {cg::MW_STORAGE_END});
+    cg::vk_mem_mirror_collect(v, publication, uploads);
+    T_EQ_U64(v->mirror_published[cg::MW_FILL].pages, 1);
+    T_EQ_U64(v->mirror_published[cg::MW_STORAGE_END].bytes, page);
+    cg::vk_mem_mirror_publish(v, v->cur_cb, uploads);
+    T_EQ_U64(cg::vk_cmd_submit(v, 1, true), VK_SUCCESS);
+
+    auto store = [&](uint64_t offset, uint8_t value, bool owned) {
+        int token = plat_mirror_native_begin(guest + offset, 1);
+        T_EQ_U64(token, owned);
+        guest[offset] = value;
+        plat_mirror_native_end(token, guest + offset, 1);
+    };
+    PlatMirrorStats before, after;
+    plat_mirror_measure(&before);
+    store(page + 1, 41, false);
+    PlatMirrorSpan spans[] = {{guest + 2 * page + 3000, 1}, {guest + 2 * page + 3002, 1}};
+    int unowned = plat_mirror_native_begin_many(spans, 2);
+    T_EQ_U64(unowned, 0);
+    guest[2 * page + 3000] = 43;
+    guest[2 * page + 3002] = 45;
+    plat_mirror_native_end_many(unowned, spans, 2);
+    uint8_t packed[512] = {};
+    packed[0] = 47;
+    CgImage image{};
+    image.size = page, image.width = 16, image.height = 8, image.depth = 1;
+    image.format = 0x25, image.levels = image.layers = image.target = 1;
+    const CgRegion region{0, 0, 0, 16, 8, 1};
+    T_CHECK(cg_image_write_texels(guest + 2 * page, &image, nullptr, &region, packed, 64, sizeof packed));
+    plat_mirror_measure(&after);
+    T_EQ_U64(after.native_locks, before.native_locks);
+    T_CHECK(cg_image_write_texels(guest + 3 * page, &image, nullptr, &region, packed, 64, sizeof packed));
+    plat_mirror_measure(&after);
+    T_EQ_U64(after.native_locks, before.native_locks + 2);
+
+    // Writeback uses the same lock-free path on an unowned tile and one gate on an owned tile.
+    before = after;
+    T_CHECK(cg::image_writeback_texels(guest + 2 * page, &image, nullptr, &region, packed, 64, sizeof packed));
+    plat_mirror_measure(&after);
+    T_EQ_U64(after.native_locks, before.native_locks);
+    store(0, 59, true);
+    packed[1] = 61;
+    plat_mirror_measure(&before);
+    T_CHECK(cg::image_writeback_texels(guest, &image, nullptr, &region, packed, 64, sizeof packed));
+    plat_mirror_measure(&after);
+    T_EQ_U64(after.native_locks, before.native_locks + 1);
+    T_EQ_U64(guest[0], 59);
+    T_EQ_U64(guest[1], 61);
+    const int tile_writer = plat_mirror_prewrite(guest + 16, 1);
+    T_CHECK(tile_writer);
+    packed[1] = 62;
+    T_CHECK(!cg::image_writeback_texels(guest, &image, nullptr, &region, packed, 64, sizeof packed));
+    T_EQ_U64(guest[1], 61);
+    plat_mirror_native_end(tile_writer, guest + 16, 0);
+
+    // The writer covers byte zero of a newly published page but not its already-dirty neighbour.
+    store(3000, 13, true);
+    store(3 * page + 3000, 53, true);
+    const int across = plat_mirror_prewrite(guest + page - 1, 2);
+    T_CHECK(across);
+    cg::vk_cmd_begin(v);
+    cg::vk_mem_gpu_written(v, *p, addr + page, page, publication);
+    cg::vk_mem_mirror_collect(v, publication, uploads);
+    T_EQ_U64(uploads.size(), 1);
+    cg::vk_mem_mirror_publish(v, v->cur_cb, uploads);
+    cg::vk_mem_upload(v, v->cur_cb);
+    T_EQ_U64(cg::vk_cmd_submit(v, 2, true), VK_SUCCESS);
+
+    cg::Alloc out;
+    VkBuffer buffer = cg::vk_buffer(v, sizeof guest, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &out);
+    T_CHECK(buffer);
+    auto download = [&] {
+        VkCommandPool pool;
+        VkCommandBuffer cb = cg::vk_once_begin(v, &pool);
+        cg::vk_barrier_all(cb);
+        VkBufferCopy copy{0, 0, sizeof guest};
+        cg::vkCmdCopyBuffer(cb, p->buf, buffer, 1, &copy);
+        T_EQ_U64(cg::vk_once_end(v, pool, cb), VK_SUCCESS);
+        return (const uint8_t *)out.map;
+    };
+    if (buffer) {
+        const auto *device = download();
+        T_EQ_U64(device[3000], 0);
+        T_EQ_U64(device[page + 1], 41);   // visible in the publication batch, before the native write completes
+        T_EQ_U64(device[2 * page], 47);
+        T_EQ_U64(device[2 * page + 3000], 43);
+        T_EQ_U64(device[3 * page + 3000], 53);
+    }
+    guest[page - 1] = 23;
+    plat_mirror_native_end(across, guest + page - 1, 1);
+    cg::vk_cmd_begin(v);
+    cg::vk_mem_upload(v, v->cur_cb);
+    T_EQ_U64(cg::vk_cmd_submit(v, 3, true), VK_SUCCESS);
+    if (buffer) {
+        const auto *device = download();
+        T_EQ_U64(device[3000], 13);
+        T_EQ_U64(device[page - 1], 23);
+        T_EQ_U64(device[page + 1], 41);
+        cg::vkDestroyBuffer(v->dev, buffer, nullptr);
+        cg::vk_free(v, &out);
+    }
+
+    // Both suffixes contain aligned 64-bit merges, at offsets relative to the original readback.
+    v->fast_readback = true;
+    constexpr uint64_t filled = 256, copied = 512, independent = 768;
+    PlatMirrorSpan held[] = {{guest + filled, 5}, {guest + copied + 6, 5}};
+    const int split_writer = plat_mirror_native_begin_many(held, 2);
+    T_CHECK(split_writer);
+    alignas(4) uint8_t input[32];
+    const uint8_t pattern[] = {0x11, 0x22, 0x33, 0x44};
+    for (unsigned i = 0; i < sizeof input; ++i) input[i] = (uint8_t)(100 + i);
+    cg::vk_cmd_begin(v);
+    cg::vkCmdFillBuffer(v->cur_cb, p->buf, filled, sizeof input, 0x44332211);
+    cg::vkCmdUpdateBuffer(v->cur_cb, p->buf, copied, sizeof input, input);
+    cg::vk_barrier_all(v->cur_cb);
+    cg::vk_mem_readback_fill(v, addr + filled, sizeof input, 0x44332211, 4);
+    cg::vk_mem_readback_copy(v, v->cur_cb, p->buf, copied, addr + copied, sizeof input, 4);
+    cg::vk_mem_readback_fill(v, addr + independent, 8, 0x5a5a5a5a, 4);
+    T_EQ_U64(cg::vk_cmd_submit(v, 4, true), VK_SUCCESS);
+    T_CHECK(be->fence_wait(v, 4, UINT64_MAX));
+    for (unsigned i = 0; i < sizeof input; ++i) {
+        T_EQ_U64(guest[filled + i], i < 5 ? 0 : pattern[i % 4]);
+        T_EQ_U64(guest[copied + i], i >= 6 && i < 11 ? 0 : input[i]);
+    }
+    T_EQ_U64(guest[independent], 0x5a);
+    plat_mirror_native_end_many(split_writer, nullptr, 0);
+    cg::vk_mem_readback_drain(v, UINT64_MAX);
+    for (unsigned i = 0; i < sizeof input; ++i) {
+        T_EQ_U64(guest[filled + i], pattern[i % 4]);
+        T_EQ_U64(guest[copied + i], input[i]);
+    }
+
+    const int reservation = plat_mirror_prewrite(guest + 101, 2);
+    T_CHECK(reservation);
+    uint8_t staging[] = {0x45, 0x46, 0x47, 0x48};
+    cg::vk_cmd_begin(v);
+    cg::vk_mem_readback_fill(v, addr + 100, 4, 0x38373635, 5);
+    cg::vk_mem_readback_staged(v, addr + 100, staging, sizeof staging, 5);
+    T_EQ_U64(cg::vk_cmd_submit(v, 5, true), VK_SUCCESS);
+    T_CHECK(be->fence_wait(v, 5, UINT64_MAX));
+    T_EQ_U64(guest[100], 0x45);
+    T_EQ_U64(guest[101], 0);
+    T_EQ_U64(guest[103], 0x48);
+    memset(staging, 0, sizeof staging);   // completed deferred bytes must survive staging reuse
+    v->defer_pool_retire = true;
+    std::atomic<bool> retired{false};
+    std::thread retire([&] {
+        cg::vk_mem_pool_remove(v, addr, 5);
+        retired.store(true, std::memory_order_release);
+    });
+    const uint64_t until = plat_now_ns() + 1000000000ull;
+    do {
+        plat_mirror_measure(&after);
+        if (after.retire_waits || retired.load(std::memory_order_acquire)) break;
+        std::this_thread::yield();
+    } while (plat_now_ns() < until);
+    T_EQ_U64(after.retire_waits, 1);
+    T_CHECK(!retired.load(std::memory_order_acquire));
+    guest[101] = 61;
+    plat_mirror_native_end(reservation, guest + 101, 1);
+    retire.join();
+    T_EQ_U64(guest[101], 61);
+    T_EQ_U64(guest[102], 0x47);
+    plat_mirror_enable(0);
+    be->destroy(v);
+}
+
+void mirror_publication_batch_test() {
+    constexpr uint64_t page = 4096;
+    alignas(4096) static uint32_t guest[2 * page / 4];
+    const uint64_t addr = (uintptr_t)guest;
+    struct Observed { uint64_t addr, queries; } observed{addr, 0};
+    auto written = [](void *user, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) {
+        auto &o = *static_cast<Observed *>(user);
+        if (plat_mirror_gpu_page(addr)) {
+            T_CHECK(plat_mirror_gpu_page(o.addr));
+            T_CHECK(plat_mirror_gpu_page(o.addr + page));
+            ++o.queries;
+        }
+        return plat_mark_collect(addr, size, pages, max, 1);
+    };
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.mem_mode = CG_MEM_MIRROR;
+    const CgCoreHost host{&observed, written, quiet, nullptr, [](void *, uint64_t, uint64_t) { return 1; }};
+    const char *why = nullptr;
+    CgCore *c = cg_core_create(&cfg, &host, &why);
+    T_CHECK(c);
+    if (!c) return;
+    plat_mirror_enable(1);
+    cg_core_pool_add(c, addr, sizeof guest, 1);
+    r.start();
+    *r.put<CgRecFillBuf>(CG_REC_FILL_BUF) = {addr, 4, 13, 0};
+    *r.put<CgRecFillBuf>(CG_REC_FILL_BUF) = {addr + page, 4, 27, 0};
+    submit(c);
+    T_EQ_U64(guest[0], 13);
+    T_EQ_U64(guest[page / 4], 27);
+    T_CHECK(observed.queries >= 1);
+    PlatMirrorStats journal;
+    plat_mirror_measure(&journal);
+    T_EQ_U64(journal.heavy_barriers, plat_mirror_store_fence_required ? 0 : 1);
+    plat_mirror_enable(0);
+    cg_core_destroy(c);
+}
+
 void wait_stats_test() {
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN;
@@ -5277,6 +6173,14 @@ int main(void) {
     virtual_pool_test(CG_MEM_IMPORT);
     page_table_retirement_test();
     failed_batch_submit_test();
+    mirror_journal_test();
+    mirror_spirv_ranges_test();
+    mirror_texel_dispatch_test();
+    mirror_texel_uniform_test();
+    mirror_thread_log_test();
+    mirror_mapped_epochs_test();
+    mirror_native_progress_test();
+    mirror_publication_batch_test();
     wait_stats_test();
     {   // a fresh cache folder per run
         char dir[256];

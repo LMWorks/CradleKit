@@ -61,6 +61,7 @@ static void *thread_main(void *p) {
     if (__atomic_load_n(&t->has_prio, __ATOMIC_SEQ_CST)) renice(my_tid, __atomic_load_n(&t->pending_prio, __ATOMIC_ACQUIRE));
     if (t->name[0]) pthread_setname_np(pthread_self(), t->name);
     t->fn(t->arg);
+    plat_mirror_thread_exit();
     if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0) free(t);
     return NULL;
 }

@@ -13,7 +13,7 @@ Each instruction is built as a cradlelift/sem.py tree (the IR backend lowers it)
 as text before, byte for byte. Helper calls carry their result types from cradlelift/helpers.py.
 """
 from . import helpers
-from .lifter import (COND_NAMES, EA, REGS, Unsupported, W, X, XS, bits, extend_expr, mark_node, offset, set_reg,
+from .lifter import (COND_NAMES, EA, REGS, Unsupported, W, X, XS, bits, extend_expr, guard_store, mark_node, offset, set_reg,
                      sext)
 from .sem import (CPU, F32, F64, U8, U16, U32, U64, U128, VEC, Assign, Bin, Block, Call, Cast, Cond, Decl, Do, Field,
                   Index, Lane, Lit, Load, Paren, Select, Seq, Store, Sym, TName, Un, Var, VecLit, VFull, dec, hxl)
@@ -1149,7 +1149,7 @@ class SimdC:
             lines += [Assign(VFull(rt), a), Assign(VFull(rt2), b)]
         else:
             v1, v2 = (VFull(rt), VFull(rt2)) if scale == 4 else (V(f'VS{nb}', rt), V(f'VS{nb}', rt2))
-            lines += [Store(nb, EA, v1), Store(nb, Bin('+', EA, dec(sz)), v2), mark_node(self.opt, EA, 2 * sz, rn)]
+            lines += [guard_store(mark_node(self.opt, EA, 2 * sz, rn), Store(nb, EA, v1), Store(nb, Bin('+', EA, dec(sz)), v2))]
         if wb:
             lines.append(Assign(REGS[rn], offset(EA, off) if post else EA))
         return Block(lines)
@@ -1193,7 +1193,7 @@ class SimdC:
         if L:
             parts.append(Assign(VFull(rt), Load(nb, EA)))
         else:
-            parts += [Store(nb, EA, VFull(rt) if scale == 4 else V(f'VS{nb}', rt)), mark_node(self.opt, EA, 1 << scale, rn)]
+            parts += [guard_store(mark_node(self.opt, EA, 1 << scale, rn), Store(nb, EA, VFull(rt) if scale == 4 else V(f'VS{nb}', rt)))]
         if wb:
             parts.append(Assign(REGS[rn], wb))
         return Block(parts)
@@ -1253,7 +1253,7 @@ class SimdC:
                         idx = (Q << 1) | S
                 total = selem << scale
                 acc = Do(H(f'sl_{"lds" if L else "sts"}', CPU, *ints(scale, selem, idx, rt), EA))
-        parts = [Decl('uint64_t', [(EA, base)]), acc, None if L else mark_node(self.opt, EA, total, rn)]
+        parts = [Decl('uint64_t', [(EA, base)]), acc if L else guard_store(mark_node(self.opt, EA, total, rn), acc)]
         if post:
             parts.append(Assign(REGS[rn], Bin('+', EA, dec(total) if rm == 31 else X(rm))))
         return Block(parts)

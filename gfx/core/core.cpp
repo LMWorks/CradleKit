@@ -602,7 +602,16 @@ void cg_core_pool_remove_after(CgCore *c, uint64_t addr, uint64_t fence) {
     if (c->be) c->be->pool_remove(c->be->self, addr, fence);
 }
 void cg_core_written(CgCore *c, uint64_t addr, uint64_t size) {
-    if (c->be) c->be->written(c->be->self, addr, size);
+    if (c->be) c->be->written(c->be->self, addr, size, false);
+}
+
+void cg_core_texels_written(CgCore *c, uint64_t addr, uint64_t size) {
+    if (c->be) c->be->written(c->be->self, addr, size, true);
+}
+void cg_core_mirror_stats(CgCore *c, uint64_t *ranges, uint64_t *untracked) {
+    core_drain_encode(c);
+    *ranges = *untracked = 0;
+    if (c->be && c->be->mirror_stats) c->be->mirror_stats(c->be->self, ranges, untracked);
 }
 void cg_core_memory_changing(CgCore *c, uint64_t addr, uint64_t size) {
     if (c && c->be && c->be->memory_changing) c->be->memory_changing(c->be->self, addr, size);
@@ -973,8 +982,9 @@ int cg_core_read_image(CgCore *c, const CgImage *img, const CgView *view, const 
     int d = r->d > 0 ? r->d : 1;
     for (int z = 0; z < d; z++) {
         uint8_t *slice = dst + (uint64_t)z * img_bytes;
+        const int token = plat_mirror_prewrite(slice, row_bytes * bh);
         memset(slice, 0, row_bytes * bh);
-        plat_mark_host_write(slice, row_bytes * bh);
+        plat_mirror_native_end(token, slice, row_bytes * bh);
     }
     return 0;
 }

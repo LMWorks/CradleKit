@@ -4,6 +4,10 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
 
 #include "cg_shader_int.h"
 #include "shader_recompiler/frontend/ir/program.h"
@@ -363,16 +367,17 @@ void reflect_program(const Shader::IR::Program& program, CgShaderResult* r) {
             }
         };
         const auto add = [&](uint32_t kind, CgShaderResource e, uint32_t binding) {
-            e.kind = static_cast<uint8_t>(kind), e.binding = binding, e.count = 1;
+            e.kind = static_cast<uint8_t>(kind), e.binding = binding;
             r->pooled.push_back(e);
         };
         for (const auto& t : info.texture_buffer_descriptors)
             add(CG_SHADER_RES_TEXEL, res(t.cbuf_index, t.cbuf_offset, 1), CG_SHADER_POOL_TEXEL);
         for (const auto& t : info.image_buffer_descriptors) {
-            CgShaderResource e = res(t.cbuf_index, t.cbuf_offset, 1);
+            CgShaderResource e = res(t.cbuf_index, t.cbuf_offset, t.count);
             e.type = CG_SHADER_TEX_BUFFER, e.format = static_cast<uint8_t>(t.format);
             e.flags = (t.is_written ? CG_SHADER_RES_WRITTEN : 0) | (t.is_read ? CG_SHADER_RES_READ : 0) |
                       (t.is_integer ? CG_SHADER_RES_INTEGER : 0);
+            handle(e, false, 0, 0, 0, 0, t.size_shift, t.handle_program);
             add(CG_SHADER_RES_IMAGE_BUFFER, e, CG_SHADER_POOL_STORAGE_TEXEL);
         }
         for (const auto& t : info.texture_descriptors) {
@@ -423,3 +428,18 @@ void reflect_header(const uint8_t* sph_bytes, CgShaderReflection& rf) {
 }
 
 } // namespace cg_shader
+
+int64_t cg_shader_handle_eval(const CgShaderReflection *r, int32_t index,
+                              int64_t (*cbuf_word)(void *, uint32_t bank, uint32_t offset), void *user) {
+    if (index < 0 || (uint32_t)index >= r->handle_program_count) return -1;
+    bool known = true;
+    const auto value = Shader::EvaluateHandleProgram(
+        std::span(r->handle_programs[index], r->handle_program_sizes[index]),
+        [&](uint32_t bank, uint32_t offset) {
+            const int64_t word = cbuf_word(user, bank, offset);
+            known &= word >= 0;
+            return static_cast<uint32_t>(word);
+        },
+        [&](uint32_t, uint32_t) { known = false; return 0u; }, std::nullopt);
+    return known && value ? *value : -1ll;
+}

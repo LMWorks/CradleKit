@@ -41,8 +41,11 @@ RT_SDK_LIBC(memmove) {
     if (!n) return 1;
     // Leave long writes to the lifted loop, which publishes marks and polls as it goes.
     if (n > 256 * 1024 || !in_guest(dst, n) || !in_guest(src, n)) return 0;
+    int token = plat_mirror_prewrite((const void *)(uintptr_t)dst, n);
     memmove(ptr(dst), ptr(src), n);
-    hos_mark_guest_write(dst, n);
+    if (token || __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE))
+        plat_mirror_native_end(token, (const void *)(uintptr_t)dst, n);
+    else hos_mark_guest_write(dst, n);
     return 1;
 }
 
@@ -52,8 +55,11 @@ RT_SDK_LIBC(memset) {
     uint64_t dst = c->x[0], n = c->x[2];
     if (!n) return 1;
     if (n > 256 * 1024 || !in_guest(dst, n)) return 0;
+    int token = plat_mirror_prewrite((const void *)(uintptr_t)dst, n);
     memset(ptr(dst), (unsigned char)c->x[1], n);
-    hos_mark_guest_write(dst, n);
+    if (token || __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE))
+        plat_mirror_native_end(token, (const void *)(uintptr_t)dst, n);
+    else hos_mark_guest_write(dst, n);
     return 1;
 }
 

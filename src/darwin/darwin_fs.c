@@ -236,6 +236,7 @@ void plat_file_close(PlatFile *f) {
 
 int64_t plat_file_pread(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
     ssize_t k;
+    const int token = plat_mirror_prewrite(buf, n);
     // The write watch's protected pages (darwin_mem.c) are opened first; another thread's plat_mem_written reset can arm
     // one again before the kernel writes it, and the read then fails with EFAULT (the opening film's RomFS read failure,
     // 29/11/2026). A read is idempotent: opened and made again; a buffer that stays read-only (a frozen region) still
@@ -249,7 +250,10 @@ int64_t plat_file_pread(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
         while (k < 0 && errno == EINTR);
         if (k >= 0 || errno != EFAULT || tries == 8) break;
     }
-    return k >= 0 ? k : errno == EFAULT ? -2 : -1;
+    const int64_t result = k >= 0 ? k : errno == EFAULT ? -2 : -1;
+    if (token || __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE))
+        plat_mirror_native_end(token, buf, k > 0 ? (uint64_t)k : 0);
+    return result;
 }
 
 int plat_file_id(PlatFile *f, PlatFileId *out) {

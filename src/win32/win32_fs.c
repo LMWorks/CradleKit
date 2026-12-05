@@ -297,14 +297,16 @@ int64_t plat_file_pread(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
     if (!ev) return -1;
     OVERLAPPED ov = {.Offset = (DWORD)off, .OffsetHigh = (DWORD)(off >> 32), .hEvent = ev};
     DWORD got = 0;
+    int token = plat_mirror_prewrite(buf, n);
     if (!ReadFile((HANDLE)f, buf, n, &got, &ov)) {
         DWORD e = GetLastError();
         if (e != ERROR_IO_PENDING || !GetOverlappedResult((HANDLE)f, &ov, &got, TRUE)) {
             if (e == ERROR_IO_PENDING) e = GetLastError();
+            plat_mirror_native_end(token, buf, got);
             return e == ERROR_HANDLE_EOF ? 0 : e == ERROR_NOACCESS ? -2 : -1;
         }
     }
-    plat_mark_host_write(buf, got);
+    plat_mirror_native_end(token, buf, got);
     return got;
 }
 

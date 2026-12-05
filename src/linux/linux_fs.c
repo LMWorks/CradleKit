@@ -241,9 +241,13 @@ void plat_file_close(PlatFile *f) {
 
 int64_t plat_file_pread(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
     ssize_t k;
+    const int token = plat_mirror_prewrite(buf, n);
     do k = pread(fd_of(f), buf, n, (off_t)off);
     while (k < 0 && errno == EINTR);
-    return k >= 0 ? k : errno == EFAULT ? -2 : -1;
+    const int64_t result = k >= 0 ? k : errno == EFAULT ? -2 : -1;
+    if (token || __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE))
+        plat_mirror_native_end(token, buf, k > 0 ? (uint64_t)k : 0);
+    return result;
 }
 
 int plat_file_id(PlatFile *f, PlatFileId *out) {

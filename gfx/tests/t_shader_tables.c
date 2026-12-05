@@ -102,6 +102,55 @@ static void pooled_texel_test(uint8_t *ctl) {
     cg_shader_free(r);
 }
 
+// A pooled buffer atomic must tell the backend to publish its view as writable.
+static void pooled_texel_atomic_test(uint8_t *ctl) {
+    static const uint32_t atomic[][4] = {
+        // SUATOM.CAS.1D_BUFFER R0, [RZ], R4, c[2][0x30]
+        INSN(0x595ull | G7 | 255ull << 24 | 4ull << 32 | (0x30ull / 4) << 40 | 2ull << 54 | 1ull << 61, 7ull << 17),
+        INSN(0x388ull | G7 | 255ull << 24, 4ull << 9),   // STS [RZ], R0
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    put32(ctl, 0x38, sizeof atomic);
+    put32(ctl, 0x40, sizeof atomic);
+    put32(ctl, 0x44, sizeof atomic);
+    put32(ctl, 0x64, 16);
+    CgShaderCode c = {ctl, (const uint8_t *)atomic, sizeof atomic, 0};
+    CgShaderResult *r = NULL;
+    T_EQ_U64(cg_shader_translate(&c, NULL, NULL, 0, &r), CG_SHADER_OK);
+    size_t words = 0;
+    const uint32_t *spv = cg_shader_spirv(r, &words);
+    int has_pointer = 0;
+    for (size_t at = 5; spv && at < words;) {
+        const uint32_t len = spv[at] >> 16;
+        if (!len) break;
+        has_pointer |= (spv[at] & 0xffff) == 60;   // OpImageTexelPointer
+        at += len;
+    }
+    T_CHECK(has_pointer);
+    const CgShaderReflection *refl = cg_shader_reflection(r);
+    unsigned flags = 0;
+    for (uint32_t i = 0; refl && i < refl->pooled_count; ++i) {
+        const CgShaderResource *res = &refl->pooled[i];
+        if (res->kind == CG_SHADER_RES_IMAGE_BUFFER && res->binding == CG_SHADER_POOL_STORAGE_TEXEL) flags |= res->flags;
+    }
+    T_CHECK(flags & CG_SHADER_RES_WRITTEN);
+    cg_shader_free(r);
+}
+
+// The per-command evaluator has no lane index. A legacy indexed program must not use element zero.
+static void texel_handle_index_test(void) {
+    static const uint32_t direct[] = {0, 21};   // HandleOp::Immediate
+    static const uint32_t indexed[] = {0, 21, 36, 4};   // Immediate, Index, Add
+    const uint32_t *const code[] = {direct, indexed};
+    const uint32_t sizes[] = {sizeof direct / sizeof *direct, sizeof indexed / sizeof *indexed};
+    CgShaderReflection refl = {0};
+    refl.handle_programs = code;
+    refl.handle_program_sizes = sizes;
+    refl.handle_program_count = 2;
+    T_EQ_U64(cg_shader_handle_eval(&refl, 0, NULL, NULL), 21);
+    T_CHECK(cg_shader_handle_eval(&refl, 1, NULL, NULL) == -1);
+}
+
 // Address arithmetic must bind the pointer's bank entry, even when the index is a nearer bank word.
 #define LDC(rd, bank, offset, size) \
     INSN(0xb82ull | G7 | (rd##ull << 16) | 255ull << 24 | (offset##ull << 38) | (bank##ull << 54), size##ull << 9)
@@ -243,7 +292,11 @@ static int run(int pools, uint32_t cap) {
         T_CHECK(rf && rf->storage_table_cut > 0);
     }
     cg_shader_free(r);
-    if (pools && !cap) pooled_texel_test(ctl);
+    if (pools && !cap) {
+        pooled_texel_test(ctl);
+        pooled_texel_atomic_test(ctl);
+        texel_handle_index_test();
+    }
     if (!pools) storage_base_test(ctl);
     return t_report(pools ? "t_shader_tables (pools)" : "t_shader_tables (no pools)");
 }

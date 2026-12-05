@@ -9,6 +9,7 @@
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <bit>
 #include <optional>
@@ -579,6 +580,10 @@ thread_local int g_handle_scaled{};
 bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget,
                      const IR::Block* block);
 
+// Descriptor selection can use heuristics that are unsafe for memory ownership. A MIRROR
+// handle program must describe the actual operand and never choose a likely Phi input.
+thread_local bool exact_handle_program;
+
 bool BuildHandleProgram(const IR::Value& value, std::vector<u32>& code, int& budget,
                         const IR::Block* block) {
     using Op = HandleOp;
@@ -651,6 +656,25 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
         return true;
     }
     const IR::Inst* const inst{value.InstRecursive()};
+    if (exact_handle_program) {
+        switch (inst->GetOpcode()) {
+        case IR::Opcode::Identity:
+        case IR::Opcode::GetCbufU32:
+        case IR::Opcode::IAdd32:
+        case IR::Opcode::ISub32:
+        case IR::Opcode::IMul32:
+        case IR::Opcode::BitwiseAnd32:
+        case IR::Opcode::BitwiseOr32:
+        case IR::Opcode::BitwiseXor32:
+            break;
+        case IR::Opcode::ShiftLeftLogical32:
+        case IR::Opcode::ShiftRightLogical32:
+            if (!inst->Arg(1).IsImmediate() || inst->Arg(1).U32() >= 32) return false;
+            break;
+        default:
+            return false;
+        }
+    }
     const auto build = [&](size_t arg) { return BuildHandleProgram(inst->Arg(arg), code, budget, block); };
     const auto binary = [&](Op op) {
         if (!build(0) || !build(1)) return false;
@@ -979,6 +1003,16 @@ void TrimTrailingTees(std::vector<u32>& code) {
         }
     }
     code.resize(end);
+}
+
+u32 InternHandleProgram(std::vector<u32> code) {
+    auto& programs = *g_handle_programs;
+    auto it = std::ranges::find(programs, code);
+    if (it == programs.end()) {
+        programs.push_back(std::move(code));
+        it = programs.end() - 1;
+    }
+    return static_cast<u32>(it - programs.begin());
 }
 
 // Elements of the descriptor array of a handle read from a table at an index word (see
@@ -1313,12 +1347,6 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
             if (host_info.support_handle_table_arrays) {   // (as before handle tables without them)
                 TrimTrailingTees(code);
             }
-            auto& programs{*g_handle_programs};
-            auto it{std::ranges::find(programs, code)};
-            if (it == programs.end()) {
-                programs.push_back(std::move(code));
-                it = programs.end() - 1;
-            }
             // An index word left here dominates the sample (checked above): an array of the
             // table's first entries.
             const u32 count{index.IsEmpty() ? 1U : HANDLE_TABLE_SIZE};
@@ -1332,7 +1360,7 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
                 .dynamic_offset = count > 1 ? IR::U32{index} : IR::U32{},
                 .count = count,
                 .has_secondary = false,
-                .handle_program = static_cast<u32>(it - programs.begin()),
+                .handle_program = InternHandleProgram(std::move(code)),
             };
         }
     } else {
@@ -1845,16 +1873,35 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                                   flags.image_format == ImageFormat::R32G32B32A32_UINT ||
                                   is_texture_pixel_format_integer(cbuf)};
             if (flags.type == TextureType::Buffer) {
+                // In a pool the actual operand selects the view. Tracking a contributing cbuf
+                // word alone does not prove its value is the operand.
+                u32 bank = cbuf.index, offset = cbuf.offset;
+                const bool pooled_write = host_info.texture_pools && is_written;
+                // Only an exact program may narrow a writable pooled view's ownership.
+                u32 handle_program = pooled_write ? ~0U : cbuf.handle_program;
+                if (pooled_write && !DirectTexelWord(texture_inst.handle, cbuf)) {
+                    bank = POOL_UNKNOWN_BANK;
+                    offset = 0;
+                    std::vector<u32> code;
+                    int budget = 32;   // bound per-issue evaluation, including the evaluation stack
+                    exact_handle_program = true;
+                    SCOPE_EXIT { exact_handle_program = false; };
+                    const bool known = BuildHandleProgram(texture_inst.handle, code, budget, texture_inst.block);
+                    if (known) {
+                        TrimTrailingTees(code);
+                        handle_program = InternHandleProgram(std::move(code));
+                    }
+                }
                 index = descriptors.Add(ImageBufferDescriptor{
                     .format = image_format,
                     .is_written = is_written,
                     .is_read = is_read,
                     .is_integer = is_integer,
-                    .cbuf_index = cbuf.index,
-                    .cbuf_offset = cbuf.offset,
+                    .cbuf_index = bank,
+                    .cbuf_offset = offset,
                     .count = count,
                     .size_shift = size_shift,
-                    .handle_program = cbuf.handle_program,
+                    .handle_program = handle_program,
                 });
             } else {
                 index = descriptors.Add(ImageDescriptor{

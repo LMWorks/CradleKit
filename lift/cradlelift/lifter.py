@@ -14,7 +14,7 @@ Each instruction's C is built as a cradlelift/sem.py tree (Insn.sem), which prin
 sem.Raw.
 """
 from .options import Options
-from .sem import (CPU, INT, REGS, SP, U32, U64, U128, ZERO32, ZERO64, AddrOf, Assign, Bin, Block, Call, Cast, Comment, Cond,
+from .sem import (CPU, INT, REGS, SP, U32, U64, U128, ZERO32, ZERO64, AddrOf, Assign, Bin, Block, Call, Cast, Comment, Cond, Prestore,
                   Decl, Discard, Do, Expr, Field, Host, If, Lit, Load, Mark, Paren, Ptr, RawExpr, Reg, Select, Seq, Stmt,
                   Store, Sym, Un, Var, dec, hxl)
 
@@ -201,6 +201,11 @@ def mark_node(opt, addr, n, rn=None):
     if not opt.dirty_marks or rn == 31 and opt.dirty_marks_skip != 'none':
         return None
     return Mark(addr, dec(n))
+
+
+def guard_store(mark, *body):
+    seq = Seq([*body, mark])
+    return Prestore(mark, seq) if mark else seq
 
 
 ORDER = {k: Sym(k) for k in ('__ATOMIC_RELAXED', '__ATOMIC_RELEASE', '__ATOMIC_ACQUIRE', '__ATOMIC_ACQ_REL',
@@ -420,8 +425,7 @@ class Lifter:
         if op0 == 1:  # SYS
             if not L and op1 == 3 and crn == 7 and crm == 4 and op2 == 1:  # DC ZVA
                 a = Bin('&', X(rt), Un('~', Lit(63, '63ull', U64)))
-                return Insn('op', Seq([Do(Call('memset', [Ptr('void', self.host(a)), dec(0), dec(64)], None)),
-                                       self.mark(a, 64)]))
+                return Insn('op', guard_store(self.mark(a, 64), Do(Call('memset', [Ptr('void', self.host(a)), dec(0), dec(64)], None))))
             return Insn('op', Comment('cache maintenance'))
         key = (op0, op1, crn, crm, op2)
         if L:  # MRS
@@ -510,21 +514,25 @@ class Lifter:
         if L:
             return Insn('op', set_reg(1, rt, Call(f'lda{nbits}', [addr], U64)))
         if self.opt.stlr == 'release':
-            return Insn('op', Seq([Do(Call(f'stl{nbits}', [addr, X(rt)], None)), self.mark(addr, nbits // 8, rn)]))
+            return Insn('op', guard_store(self.mark(addr, nbits // 8, rn), Do(Call(f'stl{nbits}', [addr, X(rt)], None))))
         # STLR: a sequentially consistent store, not a release one. ARM's STLR then LDAR stay in order (RCsc), which
         # C++ seq_cst atomics compiled for AArch64 rely on; x86 lets a release store (a plain mov) pass a later load,
         # so the pair did not order there. A seq_cst store is XCHG and orders it. Suspected of the rare corruption of
         # Unreal's render graph structures (a freed pointer read at 0x104 after the logos, 1 run in 3, with the GPU
         # write-backs, preemption, page freezing and the VRAM mirror each ruled out, Orbitals 17/11/2026).
         t = f'uint{nbits}_t'
-        return Insn('op', Seq([Do(Call('__atomic_store_n', [Ptr(t, self.host(addr)), Cast(t, X(rt)), SEQ], None)),
-                               self.mark(addr, nbits // 8, rn)]))
+        return Insn('op', guard_store(self.mark(addr, nbits // 8, rn),
+                                           Do(Call('__atomic_store_n', [Ptr(t, self.host(addr)), Cast(t, X(rt)), SEQ], None))))
 
     def store_excl(self, st, addr, n, rs, rn):
         """{ uint32_t st = <store exclusive>; [mark when it succeeded] Ws = st; }"""
         v = Var('st', U32)
         mk = self.mark(addr, n, rn)
-        return Block([Decl('uint32_t', [(v, st)]), If(Un('!', v), mk) if mk else None, set_reg(0, rs, v)])
+        if not mk:
+            return Block([Decl('uint32_t', [(v, st)]), set_reg(0, rs, v)])
+        complete = Assign(Var('rt_store_bytes', U32), dec(0))
+        body = Seq([Decl('uint32_t', [(v, st)]), If(Un('!', v), mk, complete), set_reg(0, rs, v)])
+        return Prestore(mk, body)
 
     def excl_pair(self, sz, L, rs, rt2, rt, addr, rn=None):
         """LDXP/LDAXP/STXP/STLXP. Two W registers form one 64-bit exclusive, two X registers one 128-bit."""
@@ -551,8 +559,15 @@ class Lifter:
         mk = self.mark(ma, 1 << size, rn)
         # (Rs may be the base: the mark uses the address before)
         return Insn('op', Block([Decl('uint64_t', [(ma, addr)]) if mk else None, Decl(t, [(e, Cast(t, X(rs)))]),
-                                 self.cmpxchg(t, ma if mk else addr, e, Cast(t, X(rt))), mk,
+                                 self.cas_store(mk, self.cmpxchg(t, ma if mk else addr, e, Cast(t, X(rt)))),
                                  set_reg(size == 3, rs, e)]))
+
+    def cas_store(self, mark, cmp):
+        if not mark:
+            return cmp
+        completed = Assign(Var('rt_store_bytes', U32), Bin('*', cmp.e, mark.n))
+        dirty = Bin('||', Un('!', Var('rt_store_mirror', INT)), Var('rt_store_bytes', U32))
+        return Prestore(mark, Seq([completed, If(dirty, mark)]))
 
     def cmpxchg(self, t, addr, e, v):
         """__atomic_compare_exchange_n((T *)host, &e, v, 0, seq_cst, seq_cst): e receives the old value."""
@@ -578,7 +593,7 @@ class Lifter:
             lo, hi = set_reg(0, rs, ev), set_reg(0, rs + 1, Bin('>>', ev, dec(32)))
         mk = self.mark(ma, 16 if sz else 8, rn)
         return Insn('op', Block([Decl('uint64_t', [(ma, addr)]) if mk else None, Decl(t, [(ev, e)]),
-                                 self.cmpxchg(t, ma if mk else addr, ev, v), mk, lo, hi]))
+                                 self.cas_store(mk, self.cmpxchg(t, ma if mk else addr, ev, v)), lo, hi]))
 
     def atomic(self, w):
         """LSE LD<op>{A}{L}{B,H} and SWP{A}{L}{B,H}: Rt receives the old memory value, Rs is the operand."""
@@ -605,7 +620,7 @@ class Lifter:
             fn = ('smax', 'smin', 'umax', 'umin')[opc - 4]
             expr = Call(f'atomic_{fn}{nbits}', [base, v], tt)
         if mk:
-            return Insn('op', Block([Decl('uint64_t', [(ma, XS(rn))]), set_reg(size == 3, rt, expr), mk]))
+            return Insn('op', Block([Decl('uint64_t', [(ma, XS(rn))]), guard_store(mk, set_reg(size == 3, rt, expr))]))
         return Insn('op', set_reg(size == 3, rt, expr))
 
     def ldst_pair(self, w):
@@ -629,9 +644,9 @@ class Lifter:
             lines.append(Decl('uint64_t', [(a, la), (b, lb)]))
         else:
             if opc == 2:
-                lines += [Store(64, ea, X(rt)), Store(64, Bin('+', ea, dec(8)), X(rt2)), self.mark(ea, 16, rn)]
+                lines += [guard_store(self.mark(ea, 16, rn), Store(64, ea, X(rt)), Store(64, Bin('+', ea, dec(8)), X(rt2)))]
             else:
-                lines += [Store(32, ea, W(rt)), Store(32, Bin('+', ea, dec(4)), W(rt2)), self.mark(ea, 8, rn)]
+                lines += [guard_store(self.mark(ea, 8, rn), Store(32, ea, W(rt)), Store(32, Bin('+', ea, dec(4)), W(rt2)))]
         if wb:
             lines.append(Assign(Reg(rn), offset(ea, off) if post else ea))
         if L:
@@ -669,7 +684,7 @@ class Lifter:
         nbits = 8 << size
         v = Var('v', U64)
         if opc == 0:
-            parts = [Store(nbits, EA, X(rt) if size == 3 else W(rt)), self.mark(EA, nbits // 8, rn)]
+            parts = [guard_store(self.mark(EA, nbits // 8, rn), Store(nbits, EA, X(rt) if size == 3 else W(rt)))]
             load = None
         elif opc == 1:
             parts = [Decl('uint64_t', [(v, Load(nbits, EA))])]

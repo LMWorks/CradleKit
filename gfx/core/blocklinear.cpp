@@ -147,10 +147,24 @@ void swizzle(const CgImage *img, const LevelLayout &L, uint8_t *dst, uint32_t z0
     walk<0>(img, L, dst, z0, nz, (uint8_t *)src, row_pitch, slice_pitch);
 }
 
-// A region of one level, texel blocks between storage and packed rows
-template <int TO_STORAGE>
-static int texels(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *lin,
-                  uint64_t row_bytes, uint64_t img_bytes) {
+// The caller holds the journal gate across the keep-mask check and copy.
+static void merge_texel_span(uint8_t *dst, const uint8_t *src, size_t bytes) {
+    for (size_t i = 0; i < bytes;) {
+        const uintptr_t at = (uintptr_t)(dst + i);
+        const size_t n = std::min(bytes - i, 8 - (at & 7));
+        const uint64_t keep = plat_mirror_keep(at & ~uintptr_t{7}) >> (at & 7);
+        if (!keep) memcpy(dst + i, src + i, n);
+        else
+            for (size_t k = 0; k < n; ++k)
+                if (!(keep & (1u << k))) dst[i + k] = src[i + k];
+        i += n;
+    }
+}
+
+// Transfer a region of one level between storage and packed rows.
+template <int TO_STORAGE, typename Transfer>
+static int texel_spans(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *lin,
+                      uint64_t row_bytes, uint64_t img_bytes, const Transfer &transfer) {
     uint32_t level = view ? view->base_level : 0, layer0 = view ? view->base_layer : 0;
     LevelLayout L;
     if (!level_layout(img, level, &L)) return 0;
@@ -160,38 +174,99 @@ static int texels(uint8_t *base, const CgImage *img, const CgView *view, const C
     uint32_t bw = ((uint32_t)r->w + f.bw - 1) / f.bw, bh = ((uint32_t)(r->h > 0 ? r->h : 1) + f.bh - 1) / f.bh;
     uint32_t nz = (uint32_t)(r->d > 0 ? r->d : 1);
     int is3d = img->target == 2;
-    if (bx0 + bw > L.w || by0 + bh > L.h || (is3d && (uint32_t)r->z + nz > L.d)) return 0;
+    if (bx0 + bw > L.w || by0 + bh > L.h || (is3d && (uint64_t)r->z + nz > L.d)) return 0;
     uint32_t layers = img->layers ? img->layers : 1;
+    const uint64_t last_layer = is3d ? layer0 : (uint64_t)layer0 + (uint32_t)r->z + nz - 1;
+    if (last_layer >= layers) return 0;
+    if (img->size && (L.offset > img->size || L.size > img->size - L.offset ||
+        (img->layer_size && last_layer > (img->size - L.offset - L.size) / img->layer_size))) return 0;
     for (uint32_t z = 0; z < nz; z++) {
         uint32_t slice = is3d ? (uint32_t)r->z + z : 0, layer = is3d ? layer0 : layer0 + (uint32_t)r->z + z;
-        if (layer >= layers) return 0;
         uint64_t lvl_off = (uint64_t)layer * img->layer_size + L.offset;
-        if (img->size && (lvl_off > img->size || L.size > img->size - lvl_off)) return 0;
         uint8_t *lvl = base + lvl_off;
         for (uint32_t y = 0; y < bh; y++) {
             uint8_t *l = lin + z * img_bytes + y * row_bytes;
             if (img->linear) {
                 uint32_t stride = img->stride ? img->stride : L.row_bytes;
                 uint8_t *b = lvl + ((uint64_t)slice * L.h + by0 + y) * stride + (uint64_t)bx0 * f.bpb;
-                if (TO_STORAGE) memcpy(b, l, (size_t)bw * f.bpb);
-                else memcpy(l, b, (size_t)bw * f.bpb);
+                if (!transfer(TO_STORAGE ? b : l, TO_STORAGE ? l : b, (size_t)bw * f.bpb)) return 0;
                 continue;
             }
-            for (uint32_t x = 0; x < bw; x++) {
-                uint32_t xoff = (bx0 + x) * f.bpb, rem = f.bpb;
-                uint8_t *lp = l + (size_t)x * f.bpb;
-                while (rem) {
-                    uint32_t chunk = 16 - (xoff & 15);
-                    if (chunk > rem) chunk = rem;
-                    uint8_t *b = lvl + bl_offset(L, xoff, by0 + y, slice);
-                    if (TO_STORAGE) memcpy(b, lp, chunk);
-                    else memcpy(lp, b, chunk);
-                    xoff += chunk, lp += chunk, rem -= chunk;
-                }
+            uint32_t xoff = bx0 * f.bpb, rem = bw * f.bpb;
+            while (rem) {
+                const uint32_t chunk = std::min(rem, 16 - (xoff & 15));
+                uint8_t *b = lvl + bl_offset(L, xoff, by0 + y, slice);
+                if (!transfer(TO_STORAGE ? b : l, TO_STORAGE ? l : b, chunk)) return 0;
+                xoff += chunk, l += chunk, rem -= chunk;
             }
         }
     }
     return 1;
+}
+
+template <int TO_STORAGE>
+static int texels(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *lin,
+                  uint64_t row_bytes, uint64_t img_bytes, bool writeback = false) {
+    const uint8_t *bits = __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE);
+    if (!bits)
+        return texel_spans<TO_STORAGE>(base, img, view, r, lin, row_bytes, img_bytes,
+            [](uint8_t *dst, const uint8_t *src, size_t bytes) {
+                memcpy(dst, src, bytes);
+                plat_mark_host_write(dst, bytes);
+                return true;
+            });
+
+    bool copied = false;
+    if (TO_STORAGE && img->size && !plat_mirror_test(bits, (uintptr_t)base, img->size)) {
+        const int ok = texel_spans<TO_STORAGE>(base, img, view, r, lin, row_bytes, img_bytes,
+            [](uint8_t *dst, const uint8_t *src, size_t bytes) {
+                memcpy(dst, src, bytes);
+                plat_mirror_mark_native(dst, bytes);
+                return true;
+            });
+        plat_mirror_store_barrier();
+        if (!plat_mirror_test(bits, (uintptr_t)base, img->size)) return ok;
+        copied = true;   // first publication raced the copy; send its exact spans through the late path
+    }
+
+    std::vector<PlatMirrorSpan> spans;
+    if (!texel_spans<TO_STORAGE>(base, img, view, r, lin, row_bytes, img_bytes,
+        [&](uint8_t *dst, const uint8_t *, size_t bytes) {
+            if (!spans.empty() && (uintptr_t)spans.back().addr + spans.back().size == (uintptr_t)dst)
+                spans.back().size += bytes;
+            else spans.push_back({dst, bytes});
+            return true;
+        })) return 0;
+    std::sort(spans.begin(), spans.end(), [](const auto &a, const auto &b) { return (uintptr_t)a.addr < (uintptr_t)b.addr; });
+    size_t count = 0;
+    for (const auto span : spans) {
+        const uintptr_t addr = (uintptr_t)span.addr;
+        if (count && addr <= (uintptr_t)spans[count - 1].addr + spans[count - 1].size) {
+            auto &last = spans[count - 1];
+            last.size = std::max(last.size, addr + span.size - (uintptr_t)last.addr);
+        } else spans[count++] = span;
+    }
+    if (writeback && !copied &&
+        std::any_of(spans.begin(), spans.begin() + count,
+            [&](const auto &span) { return plat_mirror_test(bits, (uintptr_t)span.addr, span.size); })) {
+        // Writeback must keep CPU bytes journaled before the merge. Keep the gate until the merged ranges are marked.
+        if (!plat_mirror_writeback_begin(spans.data(), count)) return 0;
+        const int ok = texel_spans<TO_STORAGE>(base, img, view, r, lin, row_bytes, img_bytes,
+            [](uint8_t *dst, const uint8_t *src, size_t bytes) { merge_texel_span(dst, src, bytes); return true; });
+        for (size_t i = 0; i < count; ++i) plat_mirror_record_locked((uintptr_t)spans[i].addr, spans[i].size);
+        plat_mirror_unlock();
+        return ok;
+    }
+    const int token = copied ? 0 : plat_mirror_native_begin_many(spans.data(), count);
+    const int ok = copied || texel_spans<TO_STORAGE>(base, img, view, r, lin, row_bytes, img_bytes,
+        [](uint8_t *dst, const uint8_t *src, size_t bytes) { memcpy(dst, src, bytes); return true; });
+    plat_mirror_native_end_many(token, spans.data(), count);
+    return ok;
+}
+
+int image_writeback_texels(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r,
+                           uint8_t *src, uint64_t row, uint64_t slice) {
+    return texels<1>(base, img, view, r, src, row, slice, true);
 }
 
 }   // namespace cg

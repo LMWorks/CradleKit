@@ -32,6 +32,18 @@ DRIVER = r"""
 #include "platform.h"
 PLAT_WIN_DIRTY_TABLE(1ull << 32);   // options.dirty_marks: 1 MiB of marks, guest addresses masked into 2^20 pages
 uint64_t plat_win_dirty_mask = (1ull << 20) - 1;
+const uint8_t *plat_mirror_write_bitmap;
+uint8_t plat_mirror_store_fence_required = 1;
+static int (*test_prestore)(uint64_t, uint64_t) __attribute__((unused));
+static void (*test_poststore)(int, uint64_t, uint64_t) __attribute__((unused));
+PLAT_MIRROR_SLOW int plat_mirror_begin(uint64_t a, uint64_t n) { return test_prestore ? test_prestore(a, n) : 0; }
+PLAT_MIRROR_SLOW void plat_mirror_end(int token, uint64_t a, uint64_t n) { if (test_poststore) test_poststore(token, a, n); }
+PLAT_MIRROR_SLOW void plat_mirror_late(uint64_t a, uint64_t n) { (void)a; (void)n; }
+PLAT_MIRROR_SLOW void plat_mirror_complete(int token, uint64_t a, uint64_t n) {
+    if (token) plat_mirror_end(token, a, n);
+    else if (n) plat_mirror_late(a, n);
+}
+int plat_mirror_touches(const uint8_t *bits, uint64_t a, uint64_t n) { (void)bits; (void)a; (void)n; return 0; }
 volatile int g_fnprof;
 uint8_t rt_patch_on[64];
 void fnprof_hit(uint64_t a, uint64_t lr, uint64_t x0) { (void)a; (void)lr; (void)x0; }

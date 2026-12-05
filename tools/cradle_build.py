@@ -133,14 +133,6 @@ def hot_chunks(gen, modules):
 
 HOSTMARK_SOURCE = SCRIPT.parent / 'softwatch' / 'hostmark.c'
 HOSTMARK_LIFT_FLAGS = ('-DRT_GPU_MARK_BITMAP', '-DPLAT_WIN_SPAN_CONST=PLAT_WIN_DEFAULT_SPAN')
-# Other kit writers may mark explicitly at the point of the write.
-HOSTMARK_GRAPHICS_SOURCES = frozenset({
-    KIT_ROOT / 'gfx/core/blocklinear.cpp',
-    KIT_ROOT / 'gfx/core/vk/vk_img.cpp',
-    KIT_ROOT / 'gfx/core/vk/vk_mem.cpp',
-})
-
-
 @dataclass(frozen=True)
 class HostMarkBuild:
     clang: Path
@@ -152,7 +144,7 @@ class HostMarkBuild:
     def marks_source(self, source):
         source = source.resolve()
         return (source.is_relative_to(KIT_ROOT / 'hos') and source.suffix == '.c'
-                or source in HOSTMARK_GRAPHICS_SOURCES or source in self.game_sources)
+                or source in self.game_sources)
 
     def object_dependencies(self):
         """Implicit Ninja dependencies for each instrumented object."""
@@ -208,11 +200,17 @@ def compile_marked_object(marker, source, obj, clang, flags):
     """Compile to bitcode, add native write marks, then emit the object."""
     raw = Path(obj + '.raw.bc')
     marked = Path(obj + '.bc')
+    target_flags = []
+    for i, flag in enumerate(flags):
+        if flag.startswith(('--target=', '-target=')):
+            target_flags.append(flag)
+        elif flag in ('--target', '-target', '-arch'):
+            target_flags.extend(flags[i:i + 2])
     try:
         subprocess.run([clang, *flags, '-DRT_HOST_STORES_MARKED=1', '-MD', '-MF', obj + '.d',
                         '-MQ', obj, '-emit-llvm', '-c', source, '-o', str(raw)], check=True)
         subprocess.run([marker, str(raw), str(marked)], check=True)
-        subprocess.run([clang, '-x', 'ir', '-O2', '-Xclang', '-disable-llvm-passes',
+        subprocess.run([clang, *target_flags, '-x', 'ir', '-O2', '-Xclang', '-disable-llvm-passes',
                         '-c', str(marked), '-o', obj], check=True)
     finally:
         raw.unlink(missing_ok=True)

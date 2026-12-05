@@ -67,8 +67,10 @@ static void renderer_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *r
         IpcBuffer in = pick(rq->a, rq->na, rq->x, rq->nx, 0);
         IpcBuffer out = pick(rq->b, rq->nb, rq->c, rq->nc, 0), perf = pick(rq->b, rq->nb, rq->c, rq->nc, 1);
         need(in.size && out.size, "RequestUpdate buffers");
-        cio_audren_update(g->r, ipc_guest(out.addr, out.size), out.size, perf.size, ipc_guest(in.addr, in.size), in.size);
-        plat_mark_host_write((void *)(uintptr_t)out.addr, out.size);
+        void *dst = ipc_guest(out.addr, out.size);
+        int token = plat_mirror_prewrite(dst, out.size);
+        cio_audren_update(g->r, dst, out.size, perf.size, ipc_guest(in.addr, in.size), in.size);
+        plat_mirror_native_end(token, dst, out.size);
         for (unsigned i = 0; i < rq->nc && rq->cmd == 10; i++)
             if (rq->c[i].size && (i >= rq->nb || !rq->b[i].size))
                 rs->xout[rs->nxout++] = (IpcBuffer){rq->c[i].addr, rq->c[i].size, i};
@@ -102,9 +104,10 @@ static void device_name_out(const IpcRequest *rq, IpcResponse *rs, int with_coun
     int32_t n = 0;
     if (b.size >= 0x100) {
         char *o = ipc_guest(b.addr, 0x100);
+        int token = plat_mirror_prewrite(o, 0x100);
         memset(o, 0, 0x100);
         snprintf(o, 0x100, "%s", name);
-        plat_mark_host_write(o, 0x100);
+        plat_mirror_native_end(token, o, 0x100);
         n = 1;
         if (rq->nc && (!rq->nb || !rq->b[0].size)) rs->xout[rs->nxout++] = (IpcBuffer){b.addr, 0x100, 0};
     }
@@ -356,9 +359,10 @@ static void audout_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
         uint32_t n = 0;
         if (b.size >= 0x100) {
             char *o = ipc_guest(b.addr, 0x100);
+            int token = plat_mirror_prewrite(o, 0x100);
             memset(o, 0, 0x100);
             strcpy(o, "DeviceOut");
-            plat_mark_host_write(o, sizeof "DeviceOut");
+            plat_mirror_native_end(token, o, 0x100);
             n = 1;
             if (rq->cmd == 2) rs->xout[rs->nxout++] = (IpcBuffer){b.addr, 0x100, 0};
         }
@@ -393,8 +397,10 @@ static void audout_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
         IpcBuffer nb = pick(rq->b, rq->nb, rq->c, rq->nc, 0);
         if (nb.size) {
             char *n = ipc_guest(nb.addr, nb.size);
+            uint64_t bytes = nb.size < sizeof "DeviceOut" ? nb.size : sizeof "DeviceOut";
+            int token = plat_mirror_prewrite(n, bytes);
             snprintf(n, nb.size, "DeviceOut");
-            plat_mark_host_write(n, nb.size < sizeof "DeviceOut" ? nb.size : sizeof "DeviceOut");
+            plat_mirror_native_end(token, n, bytes);
             if (rq->cmd == 3) rs->xout[rs->nxout++] = (IpcBuffer){nb.addr, nb.size, 0};
         }
         rs->move[rs->nmove++] = ipc_session_new("IAudioOut", out_handler, o, out_close);

@@ -101,7 +101,7 @@ typedef enum CgRecOp {
     // A stage's constant bank given inline: the bank reads these bytes from here on instead of a bound uniform buffer.
     // NVN 1's bank 2 (the texture handles of its slots at 0x20 + 8 i, which the stages load and index the descriptor
     // pools with), NVN 2 compute's driver bank c0 (laid out from the bound buffers, the roots and the dispatch size)
-    CG_REC_CONST,          // CgRecConst, followed by size bytes (padded)
+    CG_REC_CONST,          // CgRecConst, followed by size bytes from bank offset zero (padded)
     CG_REC_TEX_POOL,       // CgRecPool
     CG_REC_SAMP_POOL,      // CgRecPool
     // work
@@ -298,6 +298,8 @@ typedef struct CgCoreHost {
     // Nonzero now: written may be asked for a range spanning several pools and the bytes between them (its reset of
     // pages no pool holds harms nothing), one query instead of one a pool. NULL: never
     int (*written_spans)(void *user);
+    // Nonzero only for ranges with exact, zero-based software write marks.
+    int (*mirror_tracking)(void *user, uint64_t addr, uint64_t size);
 } CgCoreHost;
 
 typedef enum CgPrebuildMode {
@@ -423,6 +425,7 @@ void cg_core_pool_remove(CgCore *c, uint64_t addr);
 // requires of a finalized pool. The backend also retains resources through its own submissions that can use them.
 void cg_core_pool_remove_after(CgCore *c, uint64_t addr, uint64_t fence);
 void cg_core_written(CgCore *c, uint64_t addr, uint64_t size);   // the host wrote these bytes of a pool
+void cg_core_texels_written(CgCore *c, uint64_t addr, uint64_t size);   // texel stores already carry exact dirty marks
 // The host is about to commit or decommit the guest pages of [addr, addr + size): what the core still holds over them
 // for a removed pool (a spare's map or import) goes first. Any thread, any lock but the core's.
 void cg_core_memory_changing(CgCore *c, uint64_t addr, uint64_t size);
@@ -576,6 +579,7 @@ typedef struct CgCoreMemInfo {
     uint64_t spare_hits, spare_dropped;   // pools that took one back; spares let go (aged, evicted, their pages changed)
 } CgCoreMemInfo;
 void cg_core_mem_info(CgCore *c, CgCoreMemInfo *out);
+void cg_core_mirror_stats(CgCore *c, uint64_t *ranges, uint64_t *untracked);
 
 // The prebuild (gfx/core/README.md, "Offline prebuild"): every program of a manifest (its stages from the stages folder
 // beside it) translated for this core's device and built, then every draw state's pipelines (and stand-ins) as this

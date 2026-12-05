@@ -170,9 +170,10 @@ static void ov_decode(Cpu *c) {
     Decoder *d = acquire(guest, "DecodeOpusInterleavedWithHardware");
     size_t capacity = out_size / (sizeof(int16_t) * (size_t)d->channels);
     if (capacity > INT_MAX) { release(d); ret_x(c, CODEC_R_INVALID); return; }
+    int token = plat_mirror_prewrite(out, capacity * d->channels * sizeof *out);
     int got = opus_decode(d->dec, in + 8, (opus_int32)n, out, (int)capacity, 0);
     opus_uint32 final = 0;
-    if (got > 0) plat_mark_host_write(out, (uint64_t)got * d->channels * sizeof *out);
+    plat_mirror_native_end(token, out, got > 0 ? (uint64_t)got * d->channels * sizeof *out : 0);
     if (got >= 0) opus_decoder_ctl(d->dec, OPUS_GET_FINAL_RANGE(&final));
     release(d);
     if (got < 0) {

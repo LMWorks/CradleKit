@@ -26,6 +26,7 @@ struct PlatThread {
 static DWORD WINAPI thread_main(LPVOID p) {
     PlatThread *t = p;
     t->fn(t->arg);
+    plat_mirror_thread_exit();
     if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0) free(t);
     return 0;
 }

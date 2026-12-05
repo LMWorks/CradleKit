@@ -28,6 +28,14 @@
 // spare goes before it is taken (12% taken back in its cutscene, 2026-12-03), and dropping a placed one copies its bytes.
 #include <stdlib.h>
 #include <algorithm>
+#include <atomic>
+#include <bit>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <set>
+#include <utility>
+#include <vector>
 #include <string.h>
 
 #include "vk_int.h"
@@ -462,6 +470,96 @@ static int spare_take(Vk *v, uint64_t addr, uint64_t size, const PoolBuf &want, 
     return got;
 }
 
+// Record only requested words, from the bytes staged for the device. Guest RAM may
+// already contain later CPU stores by the time the command that uses the word is encoded.
+static void mirror_capture_uniform(Vk *v, const PoolBuf &p, uint64_t offset, const uint8_t *bytes, uint64_t size) {
+    if (v->mirror_uniform_words.empty() || !p.mirror_tracked) return;
+    const uint64_t addr = p.addr + offset, end = addr + size;
+    for (auto it = v->mirror_uniform_words.lower_bound(addr >= 3 ? addr - 3 : 0);
+         it != v->mirror_uniform_words.end() && it->first < end; ++it) {
+        if (vk_mem_find(v, it->first, 4) != &p) continue;
+        auto &word = it->second;
+        const uint64_t first = std::max(it->first, addr), last = std::min(it->first + 4, end);
+        word.revision = ++v->mirror_uniform_revision;
+        word.pending = false;
+        if (last - first == 4) word.known = true;
+        if (word.known)
+            memcpy(reinterpret_cast<uint8_t *>(&word.value) + (first - it->first), bytes + (first - addr), last - first);
+    }
+}
+
+static constexpr size_t MIRROR_UNIFORM_SEEDS = 64;
+
+void vk_mem_mirror_watch_uniform(Vk *v, uint64_t addr) {
+    auto it = v->mirror_uniform_words.find(addr);
+    if (it != v->mirror_uniform_words.end()) {
+        if (it->second.requested == v->frame_seq) return;
+        it->second.requested = v->frame_seq;
+    } else {
+        if (v->mirror_uniform_words.size() >= 4096) return;
+        it = v->mirror_uniform_words.emplace(addr, Vk::MirrorUniformWord{v->frame_seq, ++v->mirror_uniform_revision}).first;
+    }
+    if (!it->second.known && !it->second.pending && v->mirror_uniform_candidates.size() < MIRROR_UNIFORM_SEEDS)
+        v->mirror_uniform_candidates.push_back(addr);
+}
+
+static bool mirror_uniform_readable(const PoolBuf &pool, uint64_t addr) {
+    if (!pool.mirror_tracked || !pool.buf || pool.need_full) return false;
+    const auto &owned = pool.mirror_gpu_ranges;
+    const auto range = std::lower_bound(owned.begin(), owned.end(), addr,
+        [](const CgRange &r, uint64_t a) { return r.addr + r.size <= a; });
+    return range == owned.end() || range->addr >= addr + 4;
+}
+
+const uint8_t *vk_mem_mirror_uniform_word(Vk *v, const PoolBuf &pool, uint64_t addr) {
+    if (!mirror_uniform_readable(pool, addr)) return nullptr;
+    auto it = v->mirror_uniform_words.find(addr);
+    if (it == v->mirror_uniform_words.end() || !it->second.known) return nullptr;
+    it->second.requested = v->frame_seq;
+    return reinterpret_cast<const uint8_t *>(&it->second.value);
+}
+
+void vk_mem_mirror_seed_uniforms(Vk *v, VkCommandBuffer cb, Frame &frame) {
+    for (uint64_t addr : v->mirror_uniform_candidates) {
+        auto it = v->mirror_uniform_words.find(addr);
+        if (it == v->mirror_uniform_words.end() || it->second.known || it->second.pending) continue;
+        const PoolBuf *p = vk_mem_find(v, addr, 4);
+        if (!p || !mirror_uniform_readable(*p, addr)) continue;
+        if (!frame.mirror_uniform_readback) {
+            frame.mirror_uniform_readback = vk_buffer(v, MIRROR_UNIFORM_SEEDS * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &frame.mirror_uniform_alloc);
+            if (!frame.mirror_uniform_readback) break;
+        }
+        const VkBufferCopy copy{addr - p->addr, frame.mirror_uniform_pending.size() * 4, 4};
+        vkCmdCopyBuffer(cb, p->buf, frame.mirror_uniform_readback, 1, &copy);
+        frame.mirror_uniform_pending.push_back({addr, it->second.revision});
+        it->second.pending = true;
+    }
+    v->mirror_uniform_candidates.clear();
+    if (frame.mirror_uniform_pending.empty()) return;
+    VkMemoryBarrier2 visible{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_COPY_BIT,
+        VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+        VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT};
+    VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &visible};
+    vkCmdPipelineBarrier2(cb, &dependency);
+}
+
+void vk_mem_mirror_reap_uniforms(Vk *v, Frame &frame, bool complete) {
+    const auto *bytes = (const uint8_t *)frame.mirror_uniform_alloc.map;
+    for (size_t i = 0; i < frame.mirror_uniform_pending.size(); ++i) {
+        const auto &seed = frame.mirror_uniform_pending[i];
+        auto it = v->mirror_uniform_words.find(seed.addr);
+        if (it == v->mirror_uniform_words.end() || it->second.revision != seed.revision) continue;
+        it->second.pending = false;
+        if (complete) {
+            memcpy(&it->second.value, bytes + i * 4, sizeof it->second.value);
+            it->second.known = true;
+        }
+    }
+    frame.mirror_uniform_pending.clear();
+}
+
 // The device-local copy of pool p, made on first buffer use (or at pool_add, CG_VK_LAZY_POOLS=0 or the guest page
 // table): a CPU-visible pool's bytes go up at once through a command buffer of its own, and only then is the copy
 // published (its buffer set, its pages in the guest page table): no command ever sees it without its bytes. A copy
@@ -534,6 +632,7 @@ static int materialize_pool(Vk *v, PoolBuf &p, bool edit = false) {
                 vkDestroyBuffer(v->dev, pb, nullptr), vk_free(v, &pa);
                 return 0;
             }
+            mirror_capture_uniform(v, p, off, (const uint8_t *)ta.map, part);
             if (v->watch_thread) {
                 PoolBuf backing = p;
                 backing.buf = pb;
@@ -547,6 +646,7 @@ static int materialize_pool(Vk *v, PoolBuf &p, bool edit = false) {
         uploaded = 1;
     }
     p.buf = pb, p.a = pa, p.fail_gen = 0;
+    ++v->mirror_pool_epoch;
     pool_publish(v, p, uploaded, edit);   // (vk_once_end already drained the queue when uploaded != 0)
     return 1;
 }
@@ -653,6 +753,22 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
     if (backed) p.need_full = 0;
     size_t i = 0;
     while (i < v->pools.size() && v->pools[i].addr < addr) i++;
+    p.mirror_tracked = v->mem_mode == CG_MEM_MIRROR && p.cpu_visible && !p.texture_only && !p.no_cpu_write &&
+                       !((addr | size) & 4095) && addr < PLAT_WIN_DEFAULT_SPAN && size <= PLAT_WIN_DEFAULT_SPAN - addr &&
+                       __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE) && v->host.mirror_tracking &&
+                       v->host.mirror_tracking(v->host.user, addr, size);
+    if (v->mem_mode == CG_MEM_MIRROR && p.cpu_visible) {
+        for (PoolBuf &other : v->pools) {
+            if (other.addr >= addr + size) break;
+            if (!other.cpu_visible || other.addr + other.size <= addr) continue;
+            // One journal cannot represent two distinct VkBuffers covering the same guest page.
+            if (other.mirror_tracked) {
+                for (const CgRange &r : other.mirror_gpu_ranges) plat_mirror_forget(r.addr, r.size);
+                other.mirror_tracked = false;
+            }
+            p.mirror_tracked = false;
+        }
+    }
     v->pools.insert(v->pools.begin() + (ptrdiff_t)i, p);
     vk_img_write_back_pools_changed(v, addr, i + 1 < v->pools.size() ? v->pools[i + 1].addr : UINT64_MAX);
     if (backed) pool_publish(v, v->pools[i], 0);
@@ -792,7 +908,8 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
     } else {
         const bool pending = submit_profile_enabled && fence > done;
         const uint64_t start = pending ? plat_now_ns() : 0;
-        if (fence > done) vk_wait(v, fence, "pool_retire", done);
+        if (fence > done && vk_wait(v, fence, "pool_retire", done) == VK_SUCCESS) done = fence;
+        if (p.kind == POOL_COPY) readbacks_retire(v, addr, p.size, done);
         else vk_mem_readback_drain(v, done);
         if (pending) {
             v->pool_retire_stats.waits++;
@@ -807,6 +924,10 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
         v->mem_free_gen++;
     }
     if (backed && v->pools_backed) v->pools_backed--;
+    auto &words = v->mirror_uniform_words;
+    if (!words.empty()) words.erase(words.lower_bound(addr), words.lower_bound(addr + p.size));
+    if (p.mirror_tracked)
+        for (const CgRange &r : p.mirror_gpu_ranges) plat_mirror_forget(r.addr, r.size);
     if (v->watch_thread) {
         plat_mutex_lock(&v->watch_history_lock);
         v->watch_history.erase(it->watch_id);
@@ -830,6 +951,233 @@ static PoolBuf *pool_locate(Vk *v, uint64_t addr, uint64_t size) {
 }
 
 const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size) { return pool_locate(v, addr, size); }
+
+static const char *mirror_source_name(MirrorWriteKind kind) {
+    constexpr const char *names[] = {"other", "storage", "storage-to-end", "storage-bounded", "physical-pointer", "texel-view", "texel-dynamic", "copy", "fill", "update"};
+    static_assert(std::size(names) == MW_COUNT);
+    return names[kind];
+}
+
+static void mirror_source_log(Vk *v, const char *scope, MirrorWriteKind kind, uint32_t program, const MirrorReport &r) {
+    vk_log(v, "core: MIRROR publication %s %s program=%u hash=%02x%02x%02x%02x%02x%02x%02x%02x "
+              "new_pages=%llu new_bytes=%llu sample_pool=%#llx sample_range=%#llx+%#llx stage=%d binding=%u",
+           scope, mirror_source_name(kind), program, r.hash[0], r.hash[1], r.hash[2], r.hash[3], r.hash[4], r.hash[5],
+           r.hash[6], r.hash[7], (unsigned long long)r.pages, (unsigned long long)r.bytes, (unsigned long long)r.pool,
+           (unsigned long long)r.addr, (unsigned long long)r.size, r.stage, r.binding);
+}
+
+void vk_mem_mirror_report(Vk *v) {
+    std::pair<uint32_t, const MirrorReport *> largest[MW_COUNT]{};
+    for (const auto &[key, report] : v->mirror_recent) {
+        auto &[program, best] = largest[key.first];
+        if (!best || best->pages < report.pages) program = key.second, best = &report;
+    }
+    for (unsigned k = 0; k < MW_COUNT; ++k) {
+        const auto kind = static_cast<MirrorWriteKind>(k);
+        const auto &total = v->mirror_published[k];
+        if (!total.pages) continue;
+        vk_log(v, "core: MIRROR publication total %s new_pages=%llu new_bytes=%llu", mirror_source_name(kind),
+               (unsigned long long)total.pages, (unsigned long long)total.bytes);
+        if (largest[k].second) mirror_source_log(v, "interval-top", kind, largest[k].first, *largest[k].second);
+    }
+    if (v->mirror_texel_dynamic_uses)
+        vk_log(v, "core: MIRROR texel-dynamic commands=%llu", (unsigned long long)v->mirror_texel_dynamic_uses);
+    if (v->mirror_texel_uniform_hits || v->mirror_texel_uniform_misses)
+        vk_log(v, "core: MIRROR texel uniform words resolved=%llu unavailable=%llu watched=%zu",
+               (unsigned long long)v->mirror_texel_uniform_hits, (unsigned long long)v->mirror_texel_uniform_misses,
+               v->mirror_uniform_words.size());
+    v->mirror_recent.clear();
+}
+
+void vk_mem_mirror_queue_mapped(Vk *v, const Program *program, const VkProg *vp, std::vector<MirrorPublish> &ranges) {
+    if (vp->mirror_global_writes && v->gpages && v->mirror_global_epoch != v->mirror_pool_epoch) {
+        for (const auto &pool : v->pools)
+            if (pool.buf) vk_mem_gpu_written(v, pool, pool.addr, pool.size, ranges, {MW_PHYSICAL, program});
+        v->mirror_global_epoch = v->mirror_pool_epoch;
+    }
+}
+
+void vk_mem_mirror_queue_texel(Vk *v, int32_t id, MirrorSource source, std::vector<MirrorPublish> &ranges) {
+    auto publish = [&](size_t slot) {
+        const uint64_t addr = v->pool_texel_addr[slot], size = v->pool_texel_write_size[slot];
+        if (addr && size)
+            if (const PoolBuf *pool = vk_mem_find(v, addr, size))
+                vk_mem_gpu_written(v, *pool, addr, size, ranges, source);
+    };
+    if (id >= 0) {
+        if ((uint32_t)id < v->pool_guest_limit && (size_t)id < v->pool_texel_addr.size()) publish(id);
+    } else {
+        ++v->mirror_texel_dynamic_uses;
+        if (v->mirror_texel_marked == v->mirror_texel_epoch) return;
+        for (size_t slot = 0; slot < v->pool_texel_addr.size(); ++slot) publish(slot);
+        v->mirror_texel_marked = v->mirror_texel_epoch;
+    }
+}
+
+void vk_mem_mirror_collect(Vk *v, std::vector<MirrorPublish> &ranges, std::vector<MirrorPublish> &uploads) {
+    if (ranges.empty()) return;
+    std::map<std::pair<MirrorWriteKind, uint32_t>, MirrorReport> batch;
+    for (const MirrorPublish &r : ranges) {
+        const uint64_t pages = plat_mirror_gpu_write(r.addr, r.size);
+        if (!pages) continue;
+        auto &total = v->mirror_published[r.source.kind];
+        total.pages += pages;
+        total.bytes += pages * 4096;
+        if (!v->trace_loss) continue;
+        const Program *p = r.source.program;
+        auto &report = batch[{r.source.kind, p ? p->id : 0}];
+        if (!report.pages) {
+            report.pool = r.addr - r.offset, report.addr = r.source_addr, report.size = r.source_size;
+            report.stage = r.source.stage, report.binding = r.source.binding;
+            if (p) memcpy(report.hash, p->hash, sizeof report.hash);
+        }
+        report.pages += pages;
+        report.bytes += pages * 4096;
+    }
+    plat_mirror_publish_barrier();
+    for (const auto &[key, report] : batch) {
+        if (v->mirror_reported.insert(key).second) mirror_source_log(v, "first", key.first, key.second, report);
+        auto [recent, fresh] = v->mirror_recent.try_emplace(key, report);
+        if (!fresh) {
+            recent->second.pages += report.pages;
+            recent->second.bytes += report.bytes;
+        }
+    }
+
+    uint64_t pages[256];
+    for (const MirrorPublish &r : ranges) {
+        auto add = [&](uint64_t addr, uint64_t size) {
+            if (!uploads.empty() && uploads.back().buffer == r.buffer && uploads.back().addr + uploads.back().size == addr)
+                uploads.back().size += size;
+            else uploads.push_back({r.buffer, addr, r.offset + (addr - r.addr), size, r.watch_id});
+        };
+        const uint64_t end = r.addr + r.size;
+        for (uint64_t addr = r.addr; addr < end;) {
+            const uint64_t size = std::min(end - addr, (uint64_t)256 * 4096);
+            const uint64_t got = v->host.written ? v->host.written(v->host.user, addr, size, pages, size / 4096) : UINT64_MAX;
+            if (got == UINT64_MAX) add(addr, size);
+            else for (uint64_t i = 0; i < got; ++i) add(pages[i], 4096);
+            addr += size;
+        }
+    }
+    ranges.clear();
+}
+
+void vk_mem_gpu_written(Vk *v, const PoolBuf &p, uint64_t addr, uint64_t size, std::vector<MirrorPublish> &publications,
+                        MirrorSource source) {
+    if (v->mem_mode != CG_MEM_MIRROR || !p.cpu_visible || p.kind != POOL_COPY || !p.buf || !size ||
+        !__atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE))
+        return;
+    uint64_t lo = addr & ~4095ull, hi = (addr + size + 4095) & ~4095ull;
+    const bool track = p.mirror_tracked;
+    auto &ranges = p.mirror_gpu_ranges;
+    auto it = std::lower_bound(ranges.begin(), ranges.end(), lo,
+                               [](const CgRange &r, uint64_t a) { return r.addr + r.size < a; });
+    if (it != ranges.end() && it->addr <= lo && hi <= it->addr + it->size) return;
+    uint64_t next = lo;
+    auto publish = [&](uint64_t start, uint64_t end) {
+        publications.push_back({p.buf, start, start - p.addr, end - start, p.watch_id, source, addr, size});
+    };
+    auto end = it;
+    for (; end != ranges.end() && end->addr <= hi; ++end) {
+        if (track && next < end->addr) publish(next, end->addr);
+        next = std::max(next, end->addr + end->size);
+        lo = std::min(lo, end->addr);
+        hi = std::max(hi, end->addr + end->size);
+    }
+    if (track && next < hi) publish(next, hi);
+    const auto pos = ranges.erase(it, end);
+    ranges.insert(pos, {lo, hi - lo});
+}
+
+void vk_mem_mirror_publish(Vk *v, VkCommandBuffer cb, std::vector<MirrorPublish> &uploads) {
+    if (uploads.empty()) return;
+    vk_barrier_all(cb);
+    constexpr uint64_t chunk = 65536;
+    if (v->mirror_publish_bytes.empty()) v->mirror_publish_bytes.resize(chunk);
+    auto *bytes = v->mirror_publish_bytes.data();
+    for (const MirrorPublish &r : uploads) {
+        auto stats = [&](uint64_t off, uint64_t size) {
+            if (v->watch_thread) {
+                PoolBuf pool;
+                pool.addr = r.addr - r.offset;
+                pool.watch_id = r.watch_id, pool.buf = r.buffer;
+                vk_watch_write(v, pool, WatchWriteKind::Dirty, r.offset + off, size, 0, UINT32_MAX, 0, 0, 0, 0, 0,
+                               bytes + off % chunk);
+            }
+            submit_count(SM_COPY_REGIONS);
+            submit_count(SM_COPY_BYTES, size);
+            if (v->batch) v->batch->upload_bytes += size, v->batch->upload_pages += (size + 4095) / 4096;
+        };
+        auto update = [&](uint64_t off, uint64_t size) {
+            // Captured by the command itself, so this cannot cut or allocate from the active staging ring.
+            vkCmdUpdateBuffer(cb, r.buffer, r.offset + off, size, bytes + off % chunk);
+            stats(off, size);
+        };
+        for (uint64_t off = 0; off < r.size; off += chunk) {
+            const uint64_t size = std::min(r.size - off, chunk), addr = r.addr + off;
+            plat_mirror_lock();
+            const bool busy = plat_mirror_busy(addr, size);
+            std::vector<CgRange> ready;
+            bool unaligned = false;
+            if (!busy) memcpy(bytes, (const void *)(uintptr_t)addr, size);
+            else {
+                for (uint64_t at = addr, end = addr + size; at < end;) {
+                    uint64_t first, last;
+                    plat_mirror_busy_span(at, end - at, &first, &last);
+                    if (at < first) {
+                        ready.push_back({at - addr, first - at});
+                        memcpy(bytes + at - addr, (const void *)(uintptr_t)at, first - at);
+                        unaligned |= ((at | first) & 3) != 0;
+                    }
+                    at = last;
+                }
+            }
+            // A completed store may have lost its dirty mark to the initial query.
+            for (uint64_t page = addr; page < addr + size; page += 4096)
+                if (plat_mirror_has_bytes(page)) plat_mirror_retry(page, PLAT_MIRROR_FAST_MARK);
+            plat_mirror_unlock();
+            if (!busy) {
+                update(off, size);
+                continue;
+            }
+            if (unaligned && !v->mirror_publish_scratch)
+                v->mirror_publish_scratch = vk_buffer(v, chunk, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &v->mirror_publish_alloc);
+            if (unaligned && v->mirror_publish_scratch) {
+                // All publication command buffers submit in order on v->q. The barriers cover scratch
+                // reuse across command buffers as well as the update and copy within this one.
+                const VkBuffer scratch = v->mirror_publish_scratch;
+                vkCmdUpdateBuffer(cb, scratch, 0, size, bytes);
+                vk_barrier_all(cb);
+                std::vector<VkBufferCopy> copies;
+                copies.reserve(ready.size());
+                for (const CgRange &span : ready) {
+                    copies.push_back({span.addr, r.offset + off + span.addr, span.size});
+                    stats(off + span.addr, span.size);
+                }
+                vkCmdCopyBuffer(cb, scratch, r.buffer, (uint32_t)copies.size(), copies.data());
+                vk_barrier_all(cb);   // scratch reads complete before a later update
+                continue;
+            }
+            for (const CgRange &span : ready) {
+                const uint64_t end = span.addr + span.size;
+                const uint64_t lo = std::min<uint64_t>(end, (span.addr + 3) & ~3ull);
+                const uint64_t hi = std::max<uint64_t>(lo, end & ~3ull);
+                if (lo < hi) update(off + lo, hi - lo);
+                // If scratch allocation failed, retain the stable bytes that cannot go in an aligned update.
+                if (span.addr < lo || hi < end) {
+                    plat_mirror_lock();
+                    if (span.addr < lo) plat_mirror_record_locked(addr + span.addr, lo - span.addr);
+                    if (hi < end) plat_mirror_record_locked(addr + hi, end - hi);
+                    plat_mirror_unlock();
+                }
+            }
+        }
+    }
+    vk_barrier_all(cb);
+    uploads.clear();
+}
 
 const PoolBuf *vk_mem_handle_pool(Vk *v, uint64_t addr, uint64_t size, SubmitSample &profile) {
     const PoolBuf *p = pool_locate(v, addr, size);
@@ -1581,6 +1929,7 @@ int vk_mem_split(Vk *v) {
 static void rb_drain(Vk *v, uint64_t done, uint64_t sdone, bool try_only = false);
 
 uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller) {
+    if (caller == SM_STAGE_MIRROR && v->fail_mirror_staging) { --v->fail_mirror_staging; return nullptr; }
     if (!v->staging_size || n > v->staging_size) return nullptr;
     n = (n + 15) & ~15ull;
     if (n > v->staging_size) return nullptr;
@@ -1658,16 +2007,27 @@ struct MirrorCopies {
         submit_count(SM_COPY_REGIONS, count);
         count = 0;
     }
+    void add(Vk *v, VkCommandBuffer cb, VkBuffer dst, uint64_t src, uint64_t off, uint64_t size) {
+        if (count == 64) flush(v, cb, dst);
+        VkBufferCopy *last = count ? &regions[count - 1] : nullptr;
+        if (last && last->srcOffset + last->size == src && last->dstOffset + last->size == off)
+            last->size += size;
+        else
+            regions[count++] = {src, off, size};
+        if (!v->mirror_batch) flush(v, cb, dst);
+        submit_count(SM_COPY_BYTES, size);
+        if (v->batch) v->batch->upload_bytes += size;
+    }
 };
 
 // mark: the images over these bytes are uploaded again. Not for a pool's first upload (its images are new anyway),
 // and not over an image the GPU drew or copied into unless the host said it wrote those bytes (cg_core_written):
 // the page tracking also reports pages whose other bytes the CPU wrote.
 // A pool backed by the guest pages (IMPORT) has nothing to copy: only the marks.
-static void copy_run(Vk *v, VkCommandBuffer cb, PoolBuf &p, uint64_t off, uint64_t n, int mark, MirrorCopies &copies) {
+static bool copy_run(Vk *v, VkCommandBuffer &cb, PoolBuf &p, uint64_t off, uint64_t n, int mark, MirrorCopies &copies) {
     if (p.kind != POOL_COPY) {
         if (mark) vk_img_mark_written(v, p.addr + off, n, mark == 2);
-        return;
+        return true;
     }
     submit_count(SM_UPLOAD_RUNS);
     while (n) {
@@ -1677,30 +2037,113 @@ static void copy_run(Vk *v, VkCommandBuffer cb, PoolBuf &p, uint64_t off, uint64
         uint8_t *s;
         {
             UploadTiming timing(UD_STAGE);
+            const bool current = cb == v->cur_cb;
             s = vk_staging(v, part, &so, SM_STAGE_MIRROR);
+            if (s && current) cb = v->cur_cb;
         }
-        if (!s) return;
+        if (!s) return false;
         {
             UploadTiming timing(UD_COPY);
             memcpy(s, (const void *)(uintptr_t)(p.addr + off), part);
         }
+        mirror_capture_uniform(v, p, off, s, part);
         if (v->watch_thread)
             vk_watch_write(v, p, mark == 2 ? WatchWriteKind::Explicit : mark == 1 ? WatchWriteKind::Dirty : WatchWriteKind::Initial,
                            off, part, 0, UINT32_MAX, 0, 0, 0, 0, 0, s);
-        VkBufferCopy *last = copies.count ? &copies.regions[copies.count - 1] : nullptr;
-        if (last && last->srcOffset + last->size == so && last->dstOffset + last->size == off)
-            last->size += part;
-        else
-            copies.regions[copies.count++] = {so, off, part};
-        if (!v->mirror_batch) copies.flush(v, cb, p.buf);
-        submit_count(SM_COPY_BYTES, part);
-        if (v->batch) {
-            v->batch->upload_bytes += part;
-            v->batch->upload_pages += (part + 4095) / 4096;
-        }
+        copies.add(v, cb, p.buf, so, off, part);
+        if (v->batch) v->batch->upload_pages += (part + 4095) / 4096;
         if (mark) vk_img_mark_written(v, p.addr + off, part, mark == 2);
         off += part, n -= part;
     }
+    return true;
+}
+
+static void mirror_untracked(Vk *v, const PoolBuf &p, uint64_t page, uint64_t count = 1) {
+    if (!v->mirror_untracked)
+        vk_log(v, "core: MIRROR dirty page %#llx in pool %#llx has no exact CPU write ranges; uploading the page",
+               (unsigned long long)page, (unsigned long long)p.addr);
+    v->mirror_untracked += count;
+}
+
+// Enumerate word runs, joining adjacent runs even across a mask-word boundary.
+static void mirror_spans(const uint64_t mask[PLAT_MIRROR_WORDS], const auto &span) {
+    unsigned start = 0, end = 0;
+    for (unsigned w = 0; w < PLAT_MIRROR_WORDS; ++w) {
+        uint64_t bits = mask[w];
+        while (bits) {
+            const unsigned first = std::countr_zero(bits);
+            const unsigned length = std::countr_one(bits >> first);
+            const unsigned lo = 64 * w + first, hi = lo + length;
+            if (lo != end) {
+                if (end != start) span(start, end - start);
+                start = lo;
+            }
+            end = hi;
+            bits = first + length == 64 ? 0 : bits & (UINT64_MAX << (first + length));
+        }
+    }
+    if (end != start) span(start, end - start);
+}
+
+enum class MirrorDirty { Done, Busy, NoStaging };
+
+static MirrorDirty mirror_dirty(Vk *v, VkCommandBuffer &cb, PoolBuf &p, uint64_t page, uint8_t tag, MirrorCopies &copies) {
+    uint64_t mask[PLAT_MIRROR_WORDS];
+    const bool unknown = tag != PLAT_MIRROR_FAST_MARK;
+    unsigned count = 4096;
+    plat_mirror_lock();
+    const bool busy = plat_mirror_busy(page, 4096);
+    const bool exact = !unknown && !busy && plat_mirror_peek(page, mask);
+    plat_mirror_unlock();
+    if (busy) return MirrorDirty::Busy;
+    if (!unknown) {
+        // The publisher may have taken this mark before its recheck. Its late completion will re-mark it.
+        if (!exact) return MirrorDirty::Done;
+        count = 0;
+        for (uint64_t word : mask) count += std::popcount(word);
+    }
+    if (((count + 15) & ~15u) > v->staging_limit - v->staging_head) copies.flush(v, cb, p.buf);
+    uint64_t offset;
+    const bool current = cb == v->cur_cb;
+    uint8_t *staging = vk_staging(v, count, &offset, SM_STAGE_MIRROR);
+    if (!staging) return MirrorDirty::NoStaging;
+    if (current) cb = v->cur_cb;
+    plat_mirror_lock();
+    if (plat_mirror_busy(page, 4096)) {
+        plat_mirror_unlock();
+        return MirrorDirty::Busy;
+    }
+    if (unknown) {
+        memcpy(staging, (const void *)(uintptr_t)page, 4096);
+        plat_mirror_take(page, nullptr);
+    } else {
+        unsigned at = 0;
+        mirror_spans(mask, [&](unsigned from, unsigned size) {
+            memcpy(staging + at, (const void *)(uintptr_t)(page + from), size);
+            at += size;
+        });
+        // New stores outside this reservation keep their ranges and post-store dirty marks.
+        plat_mirror_consume(page, mask);
+    }
+    plat_mirror_unlock();
+    unsigned next = 0;
+    auto stage = [&](unsigned from, unsigned size) {
+        uint64_t dst = page - p.addr + from;
+        if (v->watch_thread)
+            vk_watch_write(v, p, WatchWriteKind::Dirty, dst, size, 0, UINT32_MAX, 0, 0, 0, 0, 0, staging + next);
+        copies.add(v, cb, p.buf, offset + next, dst, size);
+        next += size;
+    };
+    if (unknown) {
+        mirror_untracked(v, p, page);
+        stage(0, 4096);
+    } else {
+        mirror_spans(mask, [&](unsigned from, unsigned size) { stage(from, size); ++v->mirror_upload_ranges; });
+    }
+    if (v->batch) ++v->batch->upload_pages;
+    submit_count(SM_UPLOAD_RUNS);
+    vk_img_mark_written(v, page, 4096, 0);
+    return MirrorDirty::Done;
 }
 
 // ---- the readbacks (MIRROR): a GPU write into a CPU-visible pool's copy (an update, a buffer copy, a fill) reaches
@@ -1710,7 +2153,7 @@ static void copy_run(Vk *v, VkCommandBuffer cb, PoolBuf &p, uint64_t off, uint64
 // bytes were taken when the batch was recorded (Readback::snap), and a byte that differs from them now was stored by
 // the CPU since, after the GPU's write in the guest's order (the game wrote without waiting for the batch), and keeps
 // the CPU's value; the others get the GPU's. Each guest word is merged with a compare-and-swap, so a CPU store racing
-// the merge is never lost either. (A CPU store of the very value the batch was recorded with is not seen as one.)
+// the merge is never lost either. Exact journal entries also preserve same-value stores that the snapshot cannot see.
 
 static uint8_t rb_byte(const Vk::Readback &rb, uint64_t k) {
     return rb.is_fill ? (uint8_t)(rb.fill >> (8 * (k & 3))) : ((const uint8_t *)rb.map)[k];
@@ -1734,8 +2177,8 @@ static uint64_t rb_word(const Vk::Readback &rb, uint64_t offset) {
     return word;
 }
 
-static void rb_rebase(const Vk::Readback &rb, uint64_t dst, uint64_t size, uint8_t *snap, bool wide) {
-    const uint64_t a = std::max(dst, rb.dst), e = std::min(dst + size, rb.dst + rb.size);
+static void rb_rebase(const Vk::Readback &rb, CgRange merged, uint64_t dst, uint64_t size, uint8_t *snap, bool wide) {
+    const uint64_t a = std::max(dst, merged.addr), e = std::min(dst + size, merged.addr + merged.size);
     uint64_t b = a;
     for (; wide && b < e && e - b >= sizeof(uint64_t); b += sizeof(uint64_t)) {
         uint64_t current, baseline;
@@ -1749,22 +2192,39 @@ static void rb_rebase(const Vk::Readback &rb, uint64_t dst, uint64_t size, uint8
         if (snap[b - dst] == rb.snap[b - rb.dst]) snap[b - dst] = rb_byte(rb, b - rb.dst);
 }
 
-// rb's bytes into the guest pages, merged; the later readbacks (in GPU order after it) see its bytes as no CPU store
-static void rb_apply(Vk *v, Vk::Readback &rb, size_t i) {
-    const uint64_t lo = rb.dst, hi = rb.dst + rb.size;
+// Merge only this slice of the readback. The byte mask also guards the edges of a reservation.
+static uint64_t rb_merge_range(Vk *v, const Vk::Readback &rb, CgRange range, bool journal) {
+    const uint64_t lo = range.addr, hi = lo + range.size;
     uint64_t kept = 0;
     for (uint64_t w = lo & ~7ull; w < hi; w += 8) {
         uint64_t *word = (uint64_t *)(uintptr_t)w;
         const uint64_t b0 = w < lo ? lo : w, b1 = w + 8 > hi ? hi : w + 8;
+        const uint64_t bytes = journal ? plat_mirror_keep(w) : 0;
+        if (journal && (b0 != w || b1 - b0 != 8)) {
+            // A neighbouring byte of this word may still belong to a native producer.
+            for (uint64_t b = b0; b < b1; ++b) {
+                auto *dst = (uint8_t *)(uintptr_t)b;
+                uint8_t baseline = rb.snap[b - rb.dst], incoming = rb_byte(rb, b - rb.dst);
+                if (bytes & (1u << (b - w))) ++kept;
+                else if (incoming == baseline) kept += __atomic_load_n(dst, __ATOMIC_RELAXED) != baseline;
+                else kept += !__atomic_compare_exchange_n(dst, &baseline, incoming, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+            }
+            continue;
+        }
         uint64_t cur = __atomic_load_n(word, __ATOMIC_RELAXED), next;
         if (v->fast_readback && b0 == w && b1 - b0 == sizeof cur) {
             uint64_t baseline;
-            memcpy(&baseline, rb.snap.data() + (w - lo), sizeof baseline);
-            const uint64_t incoming = rb_word(rb, w - lo);
+            memcpy(&baseline, rb.snap.data() + (w - rb.dst), sizeof baseline);
+            const uint64_t incoming = rb_word(rb, w - rb.dst);
             for (;;) {
-                const uint64_t keep = rb_keep(cur, baseline);
+                const uint64_t keep = rb_keep(cur, baseline) | ((bytes & 1) * 0xff) |
+                    (((bytes >> 1) & 1) * 0xff00) | (((bytes >> 2) & 1) * 0xff0000) |
+                    (((bytes >> 3) & 1) * 0xff000000) | (((bytes >> 4) & 1) * 0xff00000000ull) |
+                    (((bytes >> 5) & 1) * 0xff0000000000ull) | (((bytes >> 6) & 1) * 0xff000000000000ull) |
+                    (((bytes >> 7) & 1) * 0xff00000000000000ull);
                 next = (cur & keep) | (incoming & ~keep);
                 if (next == cur || __atomic_compare_exchange_n(word, &cur, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    if (!journal && next != cur) plat_mark_host_write((const void *)(uintptr_t)b0, b1 - b0);
                     kept += __builtin_popcountll(keep & 0x0101010101010101ull);
                     break;
                 }
@@ -1777,7 +2237,8 @@ static void rb_apply(Vk *v, Vk::Readback &rb, size_t i) {
             for (uint64_t b = b0; b < b1; b++) {
                 const unsigned sh = (unsigned)(b - w) * 8;
                 const uint8_t now = (uint8_t)(cur >> sh);
-                if (now == rb.snap[b - lo]) next = (next & ~(0xffull << sh)) | (uint64_t)rb_byte(rb, b - lo) << sh;
+                if (!(bytes & (1u << (b - w))) && now == rb.snap[b - rb.dst])
+                    next = (next & ~(0xffull << sh)) | (uint64_t)rb_byte(rb, b - rb.dst) << sh;
                 else k_kept++;
             }
             if (next == cur) {   // (nothing to change: no store, so no write fault on a watched page either)
@@ -1785,11 +2246,81 @@ static void rb_apply(Vk *v, Vk::Readback &rb, size_t i) {
                 break;
             }
             if (__atomic_compare_exchange_n(word, &cur, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                if (!journal) plat_mark_host_write((const void *)(uintptr_t)b0, b1 - b0);
                 kept += k_kept;
                 break;
             }
         }
     }
+    return kept;
+}
+
+// The union of bytes retained by earlier readbacks in this drain, keyed by start address.
+using ReadbackBlocked = std::map<uint64_t, uint64_t>;
+
+static CgRange rb_first_blocked(const ReadbackBlocked &blocked, uint64_t addr, uint64_t end) {
+    auto next = blocked.upper_bound(addr);
+    if (next != blocked.begin()) {
+        const auto prev = std::prev(next);
+        if (prev->second > addr) return {addr, std::min(end, prev->second) - addr};
+    }
+    if (next == blocked.end() || next->first >= end) return {};
+    return {next->first, std::min(end, next->second) - next->first};
+}
+
+static void rb_block(ReadbackBlocked &blocked, CgRange range) {
+    uint64_t lo = range.addr, hi = lo + range.size;
+    auto next = blocked.lower_bound(lo);
+    if (next != blocked.begin() && std::prev(next)->second >= lo) --next;
+    while (next != blocked.end() && next->first <= hi) {
+        lo = std::min(lo, next->first);
+        hi = std::max(hi, next->second);
+        next = blocked.erase(next);
+    }
+    blocked.emplace_hint(next, lo, hi);
+}
+
+// Available slices merge in GPU order. Only bytes a native writer still owns are retained.
+static bool rb_apply(Vk *v, Vk::Readback &rb, size_t i, const ReadbackBlocked &blocked) {
+    const bool journal = v->mem_mode == CG_MEM_MIRROR && __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE);
+    if (journal) plat_mirror_lock();
+    const CgRange whole{rb.dst, rb.size};
+    const bool sliced = !rb.pending.empty() || rb_first_blocked(blocked, rb.dst, rb.dst + rb.size).size ||
+                        (journal && plat_mirror_busy(whole.addr, whole.size));
+    std::vector<CgRange> ready, waiting;
+    uint64_t kept = 0, applied = 0;
+    auto merge = [&](CgRange r) {
+        kept += rb_merge_range(v, rb, r, journal);
+        applied += r.size;
+    };
+    auto split = [&](CgRange range) {
+        const uint64_t end = range.addr + range.size;
+        for (uint64_t at = range.addr; at < end;) {
+            uint64_t first = end, last = end;
+            if (journal) plat_mirror_busy_span(at, end - at, &first, &last);
+            if (const CgRange earlier = rb_first_blocked(blocked, at, end); earlier.size) {
+                const uint64_t hi = earlier.addr + earlier.size;
+                if (earlier.addr < first) first = earlier.addr, last = hi;
+                else if (earlier.addr == first) last = std::max(last, hi);
+            }
+            if (at < first) {
+                ready.push_back({at, first - at});
+                merge(ready.back());
+            }
+            if (first < last) {
+                if (!waiting.empty() && waiting.back().addr + waiting.back().size == first)
+                    waiting.back().size += last - first;
+                else waiting.push_back({first, last - first});
+            }
+            at = last;
+        }
+    };
+    if (!sliced) merge(whole);
+    else if (rb.pending.empty()) split(whole);
+    else for (const CgRange &range : rb.pending) split(range);
+    if (journal) plat_mirror_unlock();
+    rb.pending = std::move(waiting);
+    if (!applied) return false;
     v->readback_bytes_kept += kept;
     if (rb.watch_pool_id) {
         PoolBuf pool;
@@ -1803,15 +2334,19 @@ static void rb_apply(Vk *v, Vk::Readback &rb, size_t i) {
             vk_log(v, "core: readback %#llx (%llu bytes): %llu bytes the CPU stored after the batch was recorded kept",
                    (unsigned long long)rb.dst, (unsigned long long)rb.size, (unsigned long long)kept);
     }
-    // A later readback recorded when the guest held what this one was recorded with: this one's bytes are not a CPU
-    // store for it (the GPU wrote them before its own, in order)
-    for (size_t j = i + 1; j < v->readbacks.size(); j++) {
-        Vk::Readback &l = v->readbacks[j];
-        rb_rebase(rb, l.dst, l.size, l.snap.data(), v->fast_readback);
-    }
-    if (GuestSnapshot *pending = v->encode_readbacks)
-        for (const auto &s : pending->spans)
-            rb_rebase(rb, s.addr, s.end - s.addr, pending->bytes.data() + s.offset, v->fast_readback);
+    // A later readback must treat only the GPU bytes merged now as its new baseline.
+    auto rebase = [&](CgRange merged) {
+        for (size_t j = i + 1; j < v->readbacks.size(); j++) {
+            Vk::Readback &l = v->readbacks[j];
+            rb_rebase(rb, merged, l.dst, l.size, l.snap.data(), v->fast_readback);
+        }
+        if (GuestSnapshot *pending = v->encode_readbacks)
+            for (const auto &s : pending->spans)
+                rb_rebase(rb, merged, s.addr, s.end - s.addr, pending->bytes.data() + s.offset, v->fast_readback);
+    };
+    if (!sliced) rebase(whole);
+    else for (CgRange range : ready) rebase(range);
+    return rb.pending.empty();
 }
 
 // Publish only immutable metadata. The owner keeps all entries indexed until their bytes are merged.
@@ -1849,15 +2384,31 @@ static void rb_drain(Vk *v, uint64_t done, uint64_t sdone, bool try_only) {
     lock.stop();
     if (!owner) return;
     WaitTiming timing("readback_merge", done);
-    size_t n = 0;   // (in record order, both fence and seq rising, so the due ones come first)
-    while (n < v->readbacks.size() && (v->readbacks[n].fence <= done || v->readbacks[n].seq <= sdone)) {
-        if (!vk_submit_part_failed(v, v->readbacks[n].fence, v->readbacks[n].seq)) rb_apply(v, v->readbacks[n], n);
-        ++n;
+    size_t n = 0, pending = 0;
+    ReadbackBlocked blocked;
+    for (; n < v->readbacks.size(); ++n) {
+        auto &rb = v->readbacks[n];
+        if (rb.fence > done && rb.seq > sdone) break;
+        const bool failed = vk_submit_part_failed(v, rb.fence, rb.seq);
+        if (!failed && !rb_apply(v, rb, n, blocked)) {
+            for (const CgRange &range : rb.pending) rb_block(blocked, range);
+            // The staging ring can be reused while the native producer is still outstanding.
+            if (!rb.is_fill && rb.deferred.empty()) {
+                const auto *data = (const uint8_t *)rb.map;
+                rb.deferred.assign(data, data + rb.size);
+                rb.map = rb.deferred.data();
+            }
+            if (pending != n) v->readbacks[pending] = std::move(rb);
+            ++pending;
+        } else if (v->snap_free.size() < 64) {
+            rb.snap.clear();
+            v->snap_free.push_back(std::move(rb.snap));
+        }
     }
-    for (size_t i = 0; i < n; i++)
-        if (v->snap_free.size() < 64) v->readbacks[i].snap.clear(), v->snap_free.push_back(std::move(v->readbacks[i].snap));
-    v->readbacks.erase(v->readbacks.begin(), v->readbacks.begin() + (ptrdiff_t)n);
-    if (n) rb_publish(v);
+    if (pending != n) {
+        v->readbacks.erase(v->readbacks.begin() + (ptrdiff_t)pending, v->readbacks.begin() + (ptrdiff_t)n);
+        rb_publish(v);
+    }
 }
 
 void vk_mem_readback_drain(Vk *v, uint64_t done, ReadbackScope scope) {
@@ -1869,15 +2420,28 @@ void vk_mem_readback_drain(Vk *v, uint64_t done, ReadbackScope scope) {
 // Finalize hands the range back to the guest. Deliver completed writes in order, then cancel
 // pending writes to that range before its pages can be released or reused.
 static void readbacks_retire(Vk *v, uint64_t addr, uint64_t size, uint64_t done) {
-    vk_mem_readback_drain(v, done);
     if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
-    ReadbackOwner owner(v);
-    auto &rbs = v->readbacks;
-    auto removed = std::remove_if(rbs.begin(), rbs.end(), [&](const Vk::Readback &rb) {
-        return rb.dst >= addr && rb.dst - addr < size;
-    });
-    rbs.erase(removed, rbs.end());
-    rb_publish(v);
+    const uint64_t sdone = seq_done(v);
+    for (;;) {
+        rb_drain(v, done, sdone, false);
+        if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
+        CgRange blocked{};
+        {
+            ReadbackOwner owner(v);
+            auto &rbs = v->readbacks;
+            auto in_pool = [&](const Vk::Readback &rb) { return rb.dst >= addr && rb.dst - addr < size; };
+            const auto completed = std::find_if(rbs.begin(), rbs.end(), [&](const Vk::Readback &rb) {
+                return in_pool(rb) && (rb.fence <= done || rb.seq <= sdone);
+            });
+            if (completed == rbs.end()) {
+                rbs.erase(std::remove_if(rbs.begin(), rbs.end(), in_pool), rbs.end());
+                rb_publish(v);
+                return;
+            }
+            if (!completed->pending.empty()) blocked = completed->pending.front();
+        }
+        if (blocked.size) plat_mirror_wait_idle(blocked.addr, blocked.size);
+    }
 }
 
 // A readback queued: the guest's bytes at dst now (the batch is being recorded) kept with it
@@ -1885,7 +2449,7 @@ static void rb_push(Vk *v, uint64_t dst, uint64_t size, uint64_t fence, void *ma
     if (v->trace_loss && v->cur_cb) v->recording.readbacks++;
     ReadbackOwner owner(v);
     // (recorded into the part being recorded: due when that part is done, the seq_tl value its submit signals)
-    Vk::Readback rb{dst, size, fence, v->cur_cb ? v->seq_submitted + 1 : UINT64_MAX, map, fill, is_fill, {}};
+    Vk::Readback rb{dst, size, fence, v->cur_cb ? v->seq_submitted + 1 : UINT64_MAX, map, fill, is_fill, {}, {}};
     if (v->watch_thread)
         if (const PoolBuf *pool = vk_mem_find(v, dst, size)) {
             rb.watch_pool_id = pool->watch_id, rb.watch_offset = dst - pool->addr, rb.watch_buffer = pool->buf;
@@ -2023,6 +2587,9 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
     MirrorCopies copies;
     uint64_t done = 0;
     vk_timeline_poll(v->dev, v->timeline, &done);
+    for (Frame &frame : v->frames)
+        if (!frame.mirror_uniform_pending.empty() && frame.fence <= done)
+            vk_mem_mirror_reap_uniforms(v, frame, true);
     // Normally removal already published the new table. Retry an edit that failed at removal.
     uint64_t mapped_fence = done;
     for (const Vk::RetiredPool &r : v->retired_pools)
@@ -2047,7 +2614,7 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
     auto watch = [](const PoolBuf &p) { return p.cpu_visible && !(p.no_cpu_write && (!p.buf || !p.need_full)); };
     // A host that supports resetting across pool boundaries can trade a larger scan for fewer queries.
     const uint64_t gap = v->cfg->written_span_gap_bytes;
-    const bool spans = gap && v->host.written && v->host.written_spans && v->host.written_spans(v->host.user);
+    const bool spans = gap && !__atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE) && v->host.written && v->host.written_spans && v->host.written_spans(v->host.user);
     size_t span_end = 0;   // pools [.., span_end) had their pages from the span query (span_pages, span_got)
     uint64_t span_got = UINT64_MAX;
     std::set<uint64_t> shared_pages;
@@ -2065,6 +2632,40 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
         if (!watch(p)) continue;
         uint64_t npages = ((p.addr & 4095) + p.size + 4095) / 4096;
         if (v->pages.size() < npages) v->pages.resize(npages);
+        if (p.mirror_tracked && p.buf && !p.need_full && !p.mirror_gpu_ranges.empty()) {
+            if (v->mirror_tags.size() < npages) v->mirror_tags.resize(npages);
+            const uint64_t tagged = plat_mark_collect_tagged(p.addr, p.size, v->pages.data(), v->mirror_tags.data(), npages, 1);
+            if (tagged != UINT64_MAX) {
+                auto range = p.mirror_gpu_ranges.begin();
+                for (uint64_t i = 0; i < tagged;) {
+                    const uint64_t a = v->pages[i];
+                    range = std::lower_bound(range, p.mirror_gpu_ranges.end(), a,
+                        [](const CgRange &r, uint64_t addr) { return r.addr + r.size <= addr; });
+                    const bool owned = range != p.mirror_gpu_ranges.end() && range->addr <= a;
+                    uint64_t j = i + 1;
+                    bool ok;
+                    if (owned) {
+                        // Exact staging does not need pending GPU bytes in guest memory.
+                        if (v->mirror_tags[i] != PLAT_MIRROR_FAST_MARK) drain_overlapping(v, a, a + 4096, done);
+                        const auto result = mirror_dirty(v, cb, p, a, v->mirror_tags[i], copies);
+                        if (result == MirrorDirty::Busy) plat_mirror_retry(a, v->mirror_tags[i]);
+                        ok = result != MirrorDirty::NoStaging;
+                    } else {
+                        const uint64_t limit = range == p.mirror_gpu_ranges.end() ? p.addr + p.size : range->addr;
+                        while (j < tagged && v->pages[j] < limit && v->pages[j] == a + (j - i) * 4096) ++j;
+                        ok = copy_run(v, cb, p, a - p.addr, (j - i) * 4096, 1, copies);
+                    }
+                    if (!ok) {
+                        for (; i < tagged; ++i) plat_mirror_retry(v->pages[i], v->mirror_tags[i]);
+                        break;
+                    }
+                    i = j;
+                }
+                copies.flush(v, cb, p.buf);
+                queried_end = p.addr + p.size;
+                continue;
+            }
+        }
         uint64_t got = UINT64_MAX;
         if (spans && pi >= span_end) {   // a new span from this pool: include its neighbours up to the first gap past the limit
             size_t m = pi + 1;
@@ -2122,6 +2723,11 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
             }
             p.need_full = 0;
             if (!first && p.kind == POOL_COPY) drain_overlapping(v, p.addr, p.addr + p.size, done);
+            if (got == UINT64_MAX && !p.mirror_gpu_ranges.empty()) {
+                uint64_t pages = 0;
+                for (const auto &range : p.mirror_gpu_ranges) pages += range.size / 4096;
+                mirror_untracked(v, p, p.mirror_gpu_ranges.front().addr, pages);
+            }
             copy_run(v, cb, p, 0, p.size, got == UINT64_MAX && !first ? 1 : 0, copies);
             copies.flush(v, cb, p.buf);
             if (first && got != UINT64_MAX) mark_pages(v, p, got);   // (the query reset them: their images still)
@@ -2138,6 +2744,13 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
             if (e > p.addr + p.size) e = p.addr + p.size;
             if (e > a) {
                 drain_overlapping(v, a, e, done);
+                if (!p.mirror_gpu_ranges.empty()) {
+                    auto range = std::lower_bound(p.mirror_gpu_ranges.begin(), p.mirror_gpu_ranges.end(), a,
+                        [](const CgRange &r, uint64_t addr) { return r.addr + r.size <= addr; });
+                    for (; range != p.mirror_gpu_ranges.end() && range->addr < e; ++range)
+                        mirror_untracked(v, p, std::max(a, range->addr),
+                                         (std::min(e, range->addr + range->size) - std::max(a, range->addr) + 4095) / 4096);
+                }
                 copy_run(v, cb, p, a - p.addr, e - a, 1, copies);
             }
             i = j;
@@ -2149,6 +2762,10 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
     uint64_t explicit_end = 0;
     for (const CgRange &r : v->host_written) {
         PoolBuf *p = pool_locate(v, r.addr, r.size);
+        if (p && p->mirror_tracked) {
+            // A flush advertises a range, not a write. Dirty pages and explicit texels have their own notifications.
+            continue;
+        }
         if (p && p->cpu_visible && p->buf) {
             if (p->kind == POOL_COPY && (explicit_dst != p->buf || r.addr < explicit_end)) {
                 copies.flush(v, cb, explicit_dst);
@@ -2167,6 +2784,8 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
     }
     copies.flush(v, cb, explicit_dst);
     v->host_written.clear();
+    for (const CgRange &r : v->host_texels) vk_img_mark_written(v, r.addr, r.size, 1);
+    v->host_texels.clear();
 }
 
 // ---- virtual pools in the guest page table (core_int.h VirtMap; gfx/core/README.md, "Virtual pools")

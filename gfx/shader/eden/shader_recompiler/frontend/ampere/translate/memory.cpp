@@ -91,8 +91,8 @@ void Visitor::Memory() {
     const u32 op{x.Opcode()};
     switch (op) {
     case 0x381:
-    case 0x981: {   // LDG Rd, [Ra + UR + offset]: size 73-75 (U8 S8 U16 S16 32 64 128); the uniform form loads only
-                    // where its predicate (64-66 as 7 - P, 67 inverts) holds and is zero elsewhere
+    case 0x981: {   // LDG Rd, [Ra + UR + offset]: size 73-75 (U8 S8 U16 S16 32 64 128); both forms load only
+                    // where their predicate (64-66 as 7 - P, 67 inverts) holds and are zero elsewhere
         const u32 size{x.Bits(73, 3)};
         if (size > 6) {
             Fail("LDG size");
@@ -375,12 +375,9 @@ void Visitor::Memory() {
     const u32 reg{load ? x.Rd() : x.Rb()};
     if (local) {
         const IR::U32 word_offset{ir.ShiftRightLogical(offset, ir.Imm32(2u))};
-        const IR::U32 local_size{ir.Imm32(env.LocalMemorySize())};
         if (load) {
-            const auto read = [&](const IR::U32& wo, const IR::U32& o) {
-                return IR::U32{ir.Select(ir.ILessThan(o, local_size, false), ir.LoadLocal(wo), ir.Imm32(0u))};
-            };
-            const IR::U32 word{read(word_offset, offset)};
+            const u32 local_size{env.LocalMemorySize()};
+            const IR::U32 word{ir.LoadLocalBounded(word_offset, offset, local_size)};
             if (size < 4) {
                 const u32 bits{size < 2 ? 8u : 16u};
                 const IR::U32 bit{ir.BitwiseAnd(ir.ShiftLeftLogical(offset, ir.Imm32(3u)), ir.Imm32(bits == 8 ? 24u : 16u))};
@@ -389,7 +386,7 @@ void Visitor::Memory() {
             }
             SetR(reg, word);
             for (u32 i = 1; i < words && reg != RZ; ++i) {
-                SetR(reg + i, read(ir.IAdd(word_offset, ir.Imm32(i)), ir.IAdd(offset, ir.Imm32(i * 4))));
+                SetR(reg + i, ir.LoadLocalBounded(word_offset, offset, local_size, i));
             }
             return;
         }

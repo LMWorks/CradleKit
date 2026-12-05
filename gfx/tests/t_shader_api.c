@@ -101,15 +101,28 @@ static void nvn1_tests(void) {
 #define INSN(lo, hi) {(uint32_t)(lo), (uint32_t)((lo) >> 32), (uint32_t)(hi), (uint32_t)((hi) >> 32)}
 #define G7 (7ull << 12)
 
-// Whether the SPIR-V has an instruction of the opcode
-static int has_op(const uint32_t *spv, size_t words, uint32_t opcode) {
+static unsigned count_op(const uint32_t *spv, size_t words, uint32_t opcode) {
+    unsigned count = 0;
     for (size_t at = 5; at < words;) {
         const uint32_t n = spv[at] >> 16;
-        if ((spv[at] & 0xffff) == opcode) return 1;
+        if ((spv[at] & 0xffff) == opcode) ++count;
         if (!n) break;
         at += n;
     }
-    return 0;
+    return count;
+}
+
+static void dump_spv(const char *name, const uint32_t *spv, size_t words) {
+    const char *dir = getenv("CG_TEST_SPV_DIR");
+    if (dir && spv) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/%s.spv", dir, name);
+        FILE *f = fopen(path, "wb");
+        if (f) {
+            fwrite(spv, 4, words, f);
+            fclose(f);
+        }
+    }
 }
 
 // Translates a compute stage of n instructions (16 bytes of shared memory) and checks that it gives SPIR-V with the
@@ -125,19 +138,10 @@ static int translate_has(const char *what, const uint32_t (*insns)[4], uint32_t 
     T_EQ_U64(st, CG_SHADER_OK);
     size_t words = 0;
     const uint32_t *spv = cg_shader_spirv(r, &words);
-    const int found = spv && has_op(spv, words, opcode);
+    const int found = spv && count_op(spv, words, opcode) != 0;
     if (!found) printf("%s: no SPIR-V opcode %u\n", what, opcode);
     T_CHECK(found);
-    const char *dir = getenv("CG_TEST_SPV_DIR");   // (for spirv-val, as translate_stage_has)
-    if (dir && spv) {
-        char path[512];
-        snprintf(path, sizeof path, "%s/%s.spv", dir, what);
-        FILE *f = fopen(path, "wb");
-        if (f) {
-            fwrite(spv, 4, words, f);
-            fclose(f);
-        }
-    }
+    dump_spv(what, spv, words);
     int flags = -1;
     const CgShaderReflection *rf = cg_shader_reflection(r);
     for (uint32_t i = 0; rf && i < rf->resource_count && flags < 0; i++)
@@ -146,6 +150,139 @@ static int translate_has(const char *what, const uint32_t (*insns)[4], uint32_t 
     cg_shader_free(r);
     return flags;
 }
+
+static void check_compute_op(const char *name, const CgShaderCode *code, const CgShaderStageInfo *info,
+                             uint32_t opcode, unsigned expected) {
+    CgShaderResult *r = NULL;
+    const CgShaderStatus status = cg_shader_translate(code, info, NULL, 0, &r);
+    if (status != CG_SHADER_OK) printf("%s: %s\n", name, cg_shader_reason(r));
+    T_EQ_U64(status, CG_SHADER_OK);
+    size_t words = 0;
+    const uint32_t *spv = cg_shader_spirv(r, &words);
+    const unsigned actual = spv ? count_op(spv, words, opcode) : 0;
+    if (actual != expected) printf("%s: expected %u of SPIR-V opcode %u, got %u\n", name, expected, opcode, actual);
+    T_EQ_U64(actual, expected);
+    dump_spv(name, spv, words);
+    cg_shader_free(r);
+}
+
+static void check_guard_rewrite(const char *name, const uint32_t (*insns)[4], uint32_t n) {
+    uint8_t ctl[CG_SHADER_CONTROL_SIZE], code[256];
+    make_compute(ctl, insns, n, code);
+    put32(ctl, 0x64, 16);
+    const CgShaderCode input = {ctl, code, n * 16, 0};
+    check_compute_op(name, &input, NULL, 250 /* OpBranchConditional */, 2);
+}
+
+#define SASS_EXIT INSN(0x94dull | G7, 7ull << 23)
+#define SASS_END {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}
+#define SASS_TID INSN(0x919ull | G7, 33ull << 8)
+#define SASS_PNE(p, r) INSN(0x20cull | G7 | (r) << 24 | 255ull << 32, \
+                            5ull << 12 | (p) << 17 | 7ull << 20 | 7ull << 23)
+#define SASS_STS(guard, data, offset) INSN(0x388ull | (guard) << 12 | 255ull << 24 | (data) << 32 | (offset) << 40, 4ull << 9)
+
+static void control_predicate_tests(void) {
+    // P0 and P1 depend on different inputs. A returning CALL executes its store only with both predicates true.
+    static const uint32_t call[][4] = {
+        SASS_TID, SASS_PNE(0ull, 0ull),
+        INSN(0x919ull | G7 | 1ull << 16, 37ull << 8), SASS_PNE(1ull, 1ull),
+        INSN(0x944ull | 32ull << 32, 1ull << 23 | 1ull << 22),
+        SASS_STS(7ull, 0ull, 0ull), SASS_EXIT,
+        SASS_STS(7ull, 0ull, 4ull), INSN(0x950ull | G7, 7ull << 23), SASS_END,
+    };
+    translate_has("call_guard_and_condition", call, sizeof call / sizeof call[0], 167 /* OpLogicalAnd */);
+
+    // BRX and BRXU have a fallthrough store and a separate jump table target. Both require P0 && P1.
+    static const uint32_t brx[][4] = {
+        SASS_TID, SASS_PNE(0ull, 0ull),
+        INSN(0x919ull | G7 | 1ull << 16, 37ull << 8), SASS_PNE(1ull, 1ull),
+        INSN(0xb82ull | G7 | 2ull << 16 | 255ull << 24 | 1ull << 54, 4ull << 9),
+        INSN(0x949ull | 2ull << 24, 1ull << 23),
+        SASS_STS(7ull, 0ull, 0ull), SASS_EXIT, SASS_STS(7ull, 0ull, 4ull), SASS_EXIT, SASS_END,
+    };
+    uint8_t ctl[CG_SHADER_CONTROL_SIZE], code[sizeof brx + 4];
+    CgShaderCode input = {ctl, code, sizeof code, 0};
+    make_compute(ctl, brx, sizeof brx / sizeof brx[0], code);
+    put32(ctl, 0x44, sizeof code);
+    put32(ctl, 0x64, 16);
+    put32(code, sizeof brx, 32);
+    check_compute_op("brx_guard_and_condition", &input, NULL, 167 /* OpLogicalAnd */, 1);
+    static const uint32_t uldc[] = INSN(0xabbull | G7 | 2ull << 16 | 63ull << 24 | 1ull << 54, 4ull << 9);
+    static const uint32_t brxu[] = INSN(0x958ull | 2ull << 24, 1ull << 23 | 1ull << 27);
+    memcpy(code + 4 * 16, uldc, sizeof uldc);
+    memcpy(code + 5 * 16, brxu, sizeof brxu);
+    check_compute_op("brxu_guard_and_condition", &input, NULL, 167 /* OpLogicalAnd */, 1);
+}
+
+static void predicate_rewrite_tests(void) {
+    // P1 is live at the first guarded instruction. The transfer may clear it, so the store needs a fresh test.
+    static const uint32_t lane_cbuf[][4] = {
+        SASS_TID, SASS_PNE(1ull, 0ull),
+        INSN(0xa04ull | 1ull << 12 | 255ull << 24, 0ull),
+        SASS_STS(1ull, 0ull, 0ull), SASS_EXIT, SASS_END,
+    };
+    check_guard_rewrite("r2p_cbuf_rewrites_guard", lane_cbuf, sizeof lane_cbuf / sizeof lane_cbuf[0]);
+    static const uint32_t lane_ureg[][4] = {
+        INSN(0x882ull | G7 | 2ull << 32, 0ull), SASS_TID, SASS_PNE(1ull, 0ull),
+        INSN(0xc04ull | 1ull << 12 | 255ull << 24, 0ull),
+        SASS_STS(1ull, 0ull, 0ull), SASS_EXIT, SASS_END,
+    };
+    check_guard_rewrite("r2p_ureg_rewrites_guard", lane_ureg, sizeof lane_ureg / sizeof lane_ureg[0]);
+
+    // Set UP1 from the workgroup ID. Clearing it must skip the following @UP1 UMOV.
+    uint32_t uniform[][4] = {
+        INSN(0x9c3ull | G7 | 1ull << 16, 37ull << 8),
+        INSN(0x882ull | G7 | 3ull << 16 | 2ull << 32, 0ull),
+        INSN(0x884ull | G7 | 1ull << 24 | 2ull << 32, 0ull),
+        INSN(0x884ull | 1ull << 12 | 63ull << 24 | 2ull << 32, 0ull),
+        INSN(0x882ull | 1ull << 12 | 2ull << 16 | 1ull << 32, 0ull),
+        INSN(0xc02ull | G7 | 2ull << 32, 0ull),
+        SASS_STS(7ull, 0ull, 0ull), SASS_EXIT, SASS_END,
+    };
+    check_guard_rewrite("ur2up_imm_rewrites_guard", uniform, sizeof uniform / sizeof uniform[0]);
+    static const uint32_t ur2up_reg[] = INSN(0xc84ull | 1ull << 12 | 63ull << 24 | 3ull << 32, 0ull);
+    memcpy(uniform[3], ur2up_reg, sizeof ur2up_reg);
+    check_guard_rewrite("ur2up_reg_rewrites_guard", uniform, sizeof uniform / sizeof uniform[0]);
+}
+
+static void local_load_tests(void) {
+    // Runtime byte offset, with a window of only one word for a two-word load.
+    static const uint32_t ldl[][4] = {
+        SASS_TID, INSN(0x983ull | G7 | 2ull << 16, 5ull << 9),
+        SASS_STS(7ull, 2ull, 0ull), SASS_STS(7ull, 3ull, 4ull), SASS_EXIT, SASS_END,
+    };
+    uint8_t ctl[CG_SHADER_CONTROL_SIZE], code[sizeof ldl];
+    make_compute(ctl, ldl, sizeof ldl / sizeof ldl[0], code);
+    put32(ctl, 0x50, 4 * 32);
+    put32(ctl, 0x64, 16);
+    put32(ctl, 0x68, 4);
+    CgShaderCode input = {ctl, code, sizeof code, 0};
+    check_compute_op("ampere_ldl_bounds", &input, NULL, 245 /* OpPhi */, 1);
+
+    // Maxwell S2R R0, SR_TID.X; LDL.32 R2, [R0]; STS.32 [RZ], R2; EXIT.
+    uint8_t old_ctl[CG_SHADER_NVN1_CONTROL_SIZE], area[64];
+    make_nvn1(old_ctl, area, 0, 0);
+    put32(old_ctl, 0x700, sizeof area);
+    put32(old_ctl, 0x704, sizeof area);
+    put32(old_ctl, 0x754, 16);
+    put64(area, 8, 0xf0c8000002170000ull);
+    put64(area, 16, 0xef44000000070002ull);
+    put64(area, 24, 0xef5c00000007ff02ull);
+    put64(area, 32, kMaxwellExit[0]);
+    put64(area, 40, kMaxwellExit[1]);
+    put64(area, 48, kMaxwellExit[2]);
+    put64(area, 56, kMaxwellExit[3]);
+    CgShaderCode old_input = {old_ctl, area, sizeof area, 0};
+    CgShaderStageInfo old_info = {0};
+    old_info.local_memory = 4;
+    check_compute_op("maxwell_ldl_bounds", &old_input, &old_info, 245 /* OpPhi */, 1);
+}
+
+#undef SASS_EXIT
+#undef SASS_END
+#undef SASS_TID
+#undef SASS_PNE
+#undef SASS_STS
 
 // A graphics stage: its control section and code area (the 0x80-byte program header, then the instructions). The
 // header: VTG or PS (sph_type 1 / 2), the shader type, and for a pixel stage generic 0 read perspective (and w),
@@ -203,16 +340,7 @@ static void translate_stage_has(const char *what, CgShaderStage stage, const uin
     }
     if (!found) printf("%s: no SPIR-V opcode %u (%u)\n", what, opcode, ext);
     T_CHECK(found);
-    const char *dir = getenv("CG_TEST_SPV_DIR");
-    if (dir && spv) {
-        char path[512];
-        snprintf(path, sizeof path, "%s/%s.spv", dir, what);
-        FILE *f = fopen(path, "wb");
-        if (f) {
-            fwrite(spv, 4, words, f);
-            fclose(f);
-        }
-    }
+    dump_spv(what, spv, words);
     cg_shader_free(r);
 }
 
@@ -285,6 +413,12 @@ static void ampere_tests(void) {
         INSN(0x94dull | G7, 7ull << 23),
         {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
     translate_has("predicated_ldg", predicated_ldg, 6, 245 /* OpPhi */);
+    uint32_t predicated_ldg_register[6][4];
+    memcpy(predicated_ldg_register, predicated_ldg, sizeof predicated_ldg_register);
+    predicated_ldg_register[2][0] = (predicated_ldg_register[2][0] & ~0xfffu) | 0x381;
+    predicated_ldg_register[2][1] = 0;
+    predicated_ldg_register[2][2] |= 7u << 17;  // PT as the predicate destination
+    translate_has("predicated_ldg_register", predicated_ldg_register, 6, 245 /* OpPhi */);
 
 
     // IPA.PASS.OFFSET R0, a[0x80], R4 (generic 0's x at the offset R4: 76-77 = 2), the same with an immediate offset
@@ -620,6 +754,9 @@ int main(void) {
     T_CHECK(!strcmp(cg_shader_status_name(CG_SHADER_TRUNCATED), "truncated"));
     nvn1_tests();
     ampere_tests();
+    control_predicate_tests();
+    predicate_rewrite_tests();
+    local_load_tests();
     txq_of_image_test();
     txq_two_word_test();
     early_fragment_tests_test();

@@ -70,7 +70,7 @@ IR::Condition GuardOf(const Instruction& insn) {
     return Test(insn.Guard(), insn.GuardNegated(), IsUniformDatapath(insn.Opcode()));
 }
 
-// BRA, EXIT and KILL: the condition predicate at 87-90 (BRA's is uniform with bit 91)
+// The flow condition predicate at 87-90 (BRA's is uniform with bit 91)
 IR::Condition FlowConditionOf(const Instruction& insn) {
     return Test(insn.Bits(87, 3), insn.Bit(90), insn.Opcode() == Op::BRA && insn.Bit(91));
 }
@@ -78,6 +78,15 @@ IR::Condition FlowConditionOf(const Instruction& insn) {
 bool IsFalse(IR::Condition cond) {
     const auto [pred, negated]{cond.GetPred()};
     return pred == IR::Pred::PT && negated && !cond.HasSecond();
+}
+
+IR::Condition ControlConditionOf(const Instruction& insn) {
+    const IR::Condition condition{FlowConditionOf(insn)};
+    return IsFalse(condition) ? condition : GuardOf(insn).And(condition);
+}
+
+bool IsIndirectBranch(u32 opcode) {
+    return opcode == Op::BRX || opcode == Op::BRXU;
 }
 
 void Split(Block* old_block, Block* new_block, Location pc) {
@@ -151,9 +160,12 @@ public:
         // at the code area's first word, is refused
         entry_nop_pc = ~0u;
         u32 entry{start};
-        if (const Instruction first{Read(env, start)}; !first.Never() && !IsPerThreadNop(first) &&
-                                                       !first.HasLdgPredicate() &&
-                                                       (GuardOf(first) != IR::Condition{true} || first.Opcode() == Op::KILL)) {
+        const Instruction first{Read(env, start)};
+        const u32 first_op{first.Opcode()};
+        const IR::Condition first_guard{first_op == Op::CALL || IsIndirectBranch(first_op)
+                                            ? ControlConditionOf(first) : GuardOf(first)};
+        if (!first.Never() && !IsPerThreadNop(first) && !first.HasLdgPredicate() &&
+            ((!IsFalse(first_guard) && first_guard != IR::Condition{true}) || first_op == Op::KILL)) {
             if (start < INST_SIZE) {
                 throw NotImplementedException("the program starts with a guarded instruction or a KILL ({:03x})",
                                               first.Opcode());
@@ -365,16 +377,26 @@ private:
             return State::Branch;
         }
         case Op::BRX:
-        case Op::BRXU:
-            return AnalyzeBrx(block, function_id, pc, insn, guard);
+        case Op::BRXU: {
+            const IR::Condition cond{ControlConditionOf(insn)};
+            if (IsFalse(cond)) {
+                return State::Continue;
+            }
+            return AnalyzeBrx(block, function_id, pc, cond);
+        }
         case Op::CALL: {
+            const IR::Condition cond{ControlConditionOf(insn)};
+            if (IsFalse(cond)) {
+                return State::Continue;
+            }
+            const bool conditional{cond != IR::Condition{true}};
             const u32 target{Target(pc, insn)};
             if (!Returns(target)) {   // (a jump into code that never returns: a branch)
-                return AnalyzeBranch(block, function_id, pc, guard, target);
+                return AnalyzeBranch(block, function_id, pc, cond, target);
             }
             Block* call_block{block};
-            if (guarded) {
-                call_block = CondInst(block, function_id, pc, EndClass::Call, guard);
+            if (conditional) {
+                call_block = CondInst(block, function_id, pc, EndClass::Call, cond);
                 if (!call_block) {
                     return State::Branch;
                 }
@@ -390,7 +412,7 @@ private:
             call_block->end_class = EndClass::Call;
             call_block->function_call = call_id;
             call_block->return_block = after;
-            call_block->end = guarded ? Next(pc) : pc;
+            call_block->end = conditional ? Next(pc) : pc;
             return State::Branch;
         }
         case Op::RET: {
@@ -428,8 +450,8 @@ private:
         const bool uniform{IsUniformDatapath(first.Opcode())};
         const auto writes_guard = [&](const Instruction& w) {
             const u32 op{w.Opcode()};
-            return op == 0x204 || op == 0x804 || w.Bits(81, 3) == index || w.Bits(84, 3) == index ||
-                   (w.Bits(16, 3) == index && (op == 0x81c || op == 0x89c));
+            return (w.PredicateTransferMask() & (1u << index)) != 0 || w.Bits(81, 3) == index ||
+                   w.Bits(84, 3) == index || (w.Bits(16, 3) == index && (op == 0x81c || op == 0x89c));
         };
         Function& function{functions[function_id]};
         u32 end{pc.Offset() + INST_SIZE};
@@ -509,15 +531,14 @@ private:
         return State::Branch;
     }
 
-    State AnalyzeBrx(Block* block, FunctionId function_id, Location pc, const Instruction& insn,
-                     IR::Condition guard) {
+    State AnalyzeBrx(Block* block, FunctionId function_id, Location pc, IR::Condition cond) {
         const auto table{tables.find(pc.Offset())};
         if (table == tables.end() || table->second.targets.empty()) {
             throw NotImplementedException("BRX at {:#x}: no jump table found for its register", pc.Offset());
         }
         Block* brx_block{block};
-        if (guard != IR::Condition{true}) {
-            brx_block = CondInst(block, function_id, pc, EndClass::IndirectBranch, guard);
+        if (cond != IR::Condition{true}) {
+            brx_block = CondInst(block, function_id, pc, EndClass::IndirectBranch, cond);
             if (!brx_block) {
                 return State::Branch;
             }
@@ -555,18 +576,23 @@ private:
                     pc += INST_SIZE;
                     continue;
                 }
-                const bool always{insn.Always() && insn.Bits(87, 4) == PT};
-                if (op == Op::RET) {
+                const u32 condition{insn.Bits(87, 4)};
+                const bool always{insn.Always() && condition == PT};
+                const bool never{condition == (PT | 8)};
+                if (op == Op::RET && !never) {
                     found = true;
                     break;
                 }
-                if (op == Op::BRX || op == Op::BRXU) {   // (its jump table's targets)
+                if (IsIndirectBranch(op) && !never) {   // (its jump table's targets)
                     if (const auto it{tables.find(pc)}; it != tables.end()) {
                         pending.insert(pending.end(), it->second.targets.begin(), it->second.targets.end());
                     }
-                    break;
+                    if (always) {
+                        break;
+                    }
+                    // A conditional indirect jump can reach a RET through fallthrough.
                 }
-                if (op == Op::BRA || (op == Op::CALL && !insn.Always())) {
+                if (!never && (op == Op::BRA || (op == Op::CALL && !always))) {
                     pending.push_back(Target(At(pc), insn));
                     if (always && op == Op::BRA) {
                         break;

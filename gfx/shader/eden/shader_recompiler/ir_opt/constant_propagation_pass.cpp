@@ -1099,6 +1099,14 @@ void ConstantPropagation(Environment& env, IR::Block& block, IR::Inst& inst) {
         return FoldInverseFunc(inst, IR::Opcode::UnpackFloat2x16);
     case IR::Opcode::UnpackFloat2x16:
         return FoldInverseFunc(inst, IR::Opcode::PackFloat2x16);
+    case IR::Opcode::LoadLocalConditional: {
+        const IR::Value condition{inst.Arg(1)};
+        if (condition.IsImmediate()) {
+            IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
+            inst.ReplaceUsesWith(condition.U1() ? ir.LoadLocal(IR::U32{inst.Arg(0)}) : ir.Imm32(0));
+        }
+        return;
+    }
     case IR::Opcode::SelectU1:
     case IR::Opcode::SelectU8:
     case IR::Opcode::SelectU16:

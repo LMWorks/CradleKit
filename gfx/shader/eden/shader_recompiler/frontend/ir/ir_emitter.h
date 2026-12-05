@@ -151,6 +151,8 @@ public:
     void WriteGlobal128(const U64& address, const IR::Value& vector);
 
     [[nodiscard]] U32 LoadLocal(const U32& word_offset);
+    [[nodiscard]] U32 LoadLocalBounded(const U32& word_offset, const U32& byte_offset,
+                                       u32 local_size, u32 word = 0);
     void WriteLocal(const U32& word_offset, const U32& value);
 
     [[nodiscard]] Value LoadShared(int bit_size, bool is_signed, const U32& offset);

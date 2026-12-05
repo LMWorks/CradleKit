@@ -72,8 +72,19 @@ struct Instruction {
     [[nodiscard]] constexpr bool Always() const noexcept {
         return Bits(12, 4) == 7;
     }
+    // Both SM86 LDG forms use the same Pnz field, with zero encoding PT.
     [[nodiscard]] constexpr bool HasLdgPredicate() const noexcept {
-        return Opcode() == 0x981 && Bits(64, 4) != 0;
+        return (Opcode() == 0x381 || Opcode() == 0x981) && Bits(64, 4) != 0;
+    }
+    // An immediate transfer names its destinations in the mask. A runtime mask can name any of them.
+    [[nodiscard]] constexpr u32 PredicateTransferMask() const noexcept {
+        switch (Opcode()) {
+        case 0x204: case 0x804: case 0xa04: case 0xc04:   // R2P
+        case 0x884: case 0xc84:                          // UR2UP
+            return Form() == 4 ? Imm32() & 0x7f : 0x7f;
+        default:
+            return 0;
+        }
     }
     [[nodiscard]] constexpr u32 LdgResultWords() const noexcept {
         const u32 size{Bits(73, 3)};

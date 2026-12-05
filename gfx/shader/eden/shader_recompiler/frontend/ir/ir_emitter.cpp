@@ -553,6 +553,24 @@ U32 IREmitter::LoadLocal(const IR::U32& word_offset) {
     return Inst<U32>(Opcode::LoadLocal, word_offset);
 }
 
+U32 IREmitter::LoadLocalBounded(const U32& word_offset, const U32& byte_offset,
+                                u32 local_size, u32 word) {
+    // Compare the base byte offset against a reduced limit so a later word cannot wrap into bounds.
+    const u32 displacement{word * 4};
+    if (word != 0 && displacement >= local_size) {
+        return Imm32(0);
+    }
+    const u32 limit{local_size - displacement};
+    if (byte_offset.IsImmediate() && byte_offset.U32() >= limit) {
+        return Imm32(0);
+    }
+    const U32 index{word == 0 ? word_offset : U32{IAdd(word_offset, Imm32(word))}};
+    if (byte_offset.IsImmediate()) {
+        return LoadLocal(index);
+    }
+    return Inst<U32>(Opcode::LoadLocalConditional, index, ILessThan(byte_offset, Imm32(limit), false));
+}
+
 void IREmitter::WriteLocal(const IR::U32& word_offset, const IR::U32& value) {
     Inst(Opcode::WriteLocal, word_offset, value);
 }

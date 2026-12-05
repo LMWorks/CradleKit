@@ -87,17 +87,12 @@ IR::U32 ByteOffset(IR::IREmitter& ir, const IR::U32& offset) {
 IR::U32 ShortOffset(IR::IREmitter& ir, const IR::U32& offset) {
     return ir.BitwiseAnd(ir.ShiftLeftLogical(offset, ir.Imm32(3)), ir.Imm32(16));
 }
-
-IR::U32 LoadLocal(TranslatorVisitor& v, const IR::U32& word_offset, const IR::U32& offset) {
-    const IR::U32 local_memory_size{v.ir.Imm32(v.env.LocalMemorySize())};
-    const IR::U1 in_bounds{v.ir.ILessThan(offset, local_memory_size, false)};
-    return IR::U32{v.ir.Select(in_bounds, v.ir.LoadLocal(word_offset), v.ir.Imm32(0))};
-}
 } // Anonymous namespace
 
 void TranslatorVisitor::LDL(u64 insn) {
     const auto [word_offset, offset]{WordOffset(*this, insn)};
-    const IR::U32 word{LoadLocal(*this, word_offset, offset)};
+    const u32 local_size{env.LocalMemorySize()};
+    const IR::U32 word{ir.LoadLocalBounded(word_offset, offset, local_size)};
     const IR::Reg dest{Reg(insn)};
     const auto [bit_size, is_signed]{GetSize(insn)};
     switch (bit_size) {
@@ -119,9 +114,7 @@ void TranslatorVisitor::LDL(u64 insn) {
         }
         X(dest, word);
         for (int i = 1; i < bit_size / 32; ++i) {
-            const IR::U32 sub_word_offset{ir.IAdd(word_offset, ir.Imm32(i))};
-            const IR::U32 sub_offset{ir.IAdd(offset, ir.Imm32(i * 4))};
-            X(dest + i, LoadLocal(*this, sub_word_offset, sub_offset));
+            X(dest + i, ir.LoadLocalBounded(word_offset, offset, local_size, static_cast<u32>(i)));
         }
         break;
     }

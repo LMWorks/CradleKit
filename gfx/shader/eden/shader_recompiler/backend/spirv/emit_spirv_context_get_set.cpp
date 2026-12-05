@@ -734,6 +734,23 @@ Id EmitLoadLocal(EmitContext& ctx, Id word_offset) {
     return ctx.OpLoad(ctx.U32[1], pointer);
 }
 
+Id EmitLoadLocalConditional(EmitContext& ctx, Id word_offset, Id in_bounds) {
+    if (!ctx.local_memory.value) {
+        return ctx.u32_zero_value;
+    }
+    const Id hit{ctx.OpLabel()}, miss{ctx.OpLabel()}, merge{ctx.OpLabel()};
+    ctx.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+    ctx.OpBranchConditional(in_bounds, hit, miss);
+    ctx.AddLabel(hit);
+    const Id value{EmitLoadLocal(ctx, word_offset)};
+    ctx.OpBranch(merge);
+    ctx.AddLabel(miss);
+    ctx.OpBranch(merge);
+    ctx.AddLabel(merge);
+    ctx.block_exit_labels[ctx.current_block_label.value] = merge;
+    return ctx.OpPhi(ctx.U32[1], value, hit, ctx.u32_zero_value, miss);
+}
+
 void EmitWriteLocal(EmitContext& ctx, Id word_offset, Id value) {
     const Id pointer{
         ctx.OpAccessChain(ctx.private_u32, ctx.local_memory, word_offset, ctx.Const(0U))};

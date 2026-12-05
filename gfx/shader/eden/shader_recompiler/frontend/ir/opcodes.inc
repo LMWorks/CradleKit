@@ -126,6 +126,7 @@ OPCODE(WriteStorage128,                                     Void,           U32,
 
 // Local memory operations
 OPCODE(LoadLocal,                                           U32,            U32,                                                                            )
+OPCODE(LoadLocalConditional,                                U32,            U32,            U1,                                                            )
 OPCODE(WriteLocal,                                          Void,           U32,            U32,                                                            )
 
 // Shared memory operations

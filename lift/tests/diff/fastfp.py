@@ -41,16 +41,6 @@ def ops(r):
     return q | (0x0E20D400, 0x0EA0D400, 0x2E20DC00)[k - 9] | m << 16 | n << 5 | d           # fadd/fsub/fmul .2s/.4s
 
 
-class _Mod:
-    """What Emitter's region methods read of a module: its words."""
-
-    def __init__(self, words):
-        self.words = words
-
-    def word(self, a):
-        return self.words[(a - CODE) // 4]
-
-
 def rand_reg(r):
     """A V register of four lanes: mostly ordinary floats, sometimes the edge cases."""
     lanes = []
@@ -84,7 +74,7 @@ def main():
         entry = CODE + 4 * len(words)
         words += run
         spans.append((entry, len(run)))
-    mod = _Mod(words)
+    mod = be.module(CODE, words, opt)
     e = Emitter(mod, set(), opt=opt)
     regions = 0
     for entry, n in spans:

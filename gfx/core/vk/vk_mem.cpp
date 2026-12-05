@@ -976,6 +976,14 @@ void vk_cmd_begin(Vk *v) {
     SubmitPhase phase(SM_SUBMIT);
     uint64_t sd = seq_done(v);
     cmd_harvest(v, sd);
+    if ((v->wait_stats || submit_profile_enabled) && v->cmd_peak < Vk::CMD_MAX) {
+        uint64_t live = 0;
+        for (const Cmd &k : v->cmds) live += k.seq > sd;
+        if (live > v->cmd_peak) {
+            v->cmd_peak = live;
+            vk_log(v, "core: parts: %llu command buffers pending at reuse (the most so far)", (unsigned long long)live);
+        }
+    }
     int pick = -1;
     for (size_t i = 0; i < v->cmds.size() && pick < 0; i++)
         if (v->cmds[i].seq && v->cmds[i].seq <= sd) pick = (int)i;
@@ -1042,14 +1050,6 @@ VkResult vk_cmd_submit(Vk *v, uint64_t fence, bool inline_part) {
         plat_mutex_unlock(&v->qlock);
     }
     VkResult r = vk_submit_part(v, c, fence, inline_part || (v->batch && v->batch->trace));
-    if ((v->wait_stats || submit_profile_enabled) && v->cmd_peak < Vk::CMD_MAX) {
-        uint64_t sd = seq_done(v), live = 0;
-        for (const Cmd &k : v->cmds) live += k.seq > sd;
-        if (live > v->cmd_peak) {
-            v->cmd_peak = live;
-            vk_log(v, "core: parts: %llu command buffers in flight (the most so far)", (unsigned long long)live);
-        }
-    }
     v->cur_cmd = -1, v->cur_cb = VK_NULL_HANDLE;
     return r;
 }

@@ -198,7 +198,7 @@ first queue submit. GPU gaps use the existing timestamps for adjacent parts of t
 The staging allocation fast path (`CG_VK_STAGING_FAST`) and batched mirror copies (`CG_VK_MIRROR_BATCH`) are on
 by default. Set either to `0` to disable that optimization. Both `CG_VK_SUBMIT_FAST_PATH` and
 `CG_VK_VERTEX_BINDING_CACHE` default to 0. Set `CG_VK_SUBMIT_FAST_PATH=1` to reuse resolved programs during
-submit and use masks for uniform buffer alignment. Command-buffer high-water logging runs only with
+submit and use masks for uniform buffer alignment. Command-buffer high-water logging uses the reuse poll with
 `CG_CORE_SUBMIT_PROFILE` or `CG_VK_WAIT_STATS` enabled (both off by default). Set `CG_VK_VERTEX_BINDING_CACHE=1`
 to group adjacent changed stream bindings and cache vertex input limit checks. With it off, buffer changes
 rebuild the vertex layout, limit checks run on every draw and active streams are bound individually when binding

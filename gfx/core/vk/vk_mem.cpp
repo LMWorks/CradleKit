@@ -534,6 +534,13 @@ static int materialize_pool(Vk *v, PoolBuf &p, bool edit = false) {
                 vkDestroyBuffer(v->dev, pb, nullptr), vk_free(v, &pa);
                 return 0;
             }
+            if (v->watch_thread) {
+                PoolBuf backing = p;
+                backing.buf = pb;
+                vk_watch_write(v, backing, WatchWriteKind::Initial, off, part,
+                               v->encode_bytes && v->encode_bytes->find(p.addr + off, part) ? 1 : 0,
+                               UINT32_MAX, 0, 0, 0, 0, 0, (const uint8_t *)ta.map);
+            }
         }
         vkDestroyBuffer(v->dev, tb, nullptr), vk_free(v, &ta);
         p.need_full = 0;
@@ -635,6 +642,12 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
     if (spared) p = sp;   // (its buffer over the same pages: placed or imported as before)
     if (prepared) p = *prepared, p.texture_only = (flags & CG_POOL_TEXTURE_ONLY) != 0, delete prepared;
     p.no_cpu_write = p.cpu_visible && (flags & CG_POOL_NO_CPU_WRITE) != 0;
+    if (v->trace_loss) p.watch_id = ++v->watch_pool_id;
+    if (v->watch_thread) {
+        plat_mutex_lock(&v->watch_history_lock);
+        v->watch_pool_ranges[addr] = size;
+        plat_mutex_unlock(&v->watch_history_lock);
+    }
     const int backed = spared || prepared || (p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT &&
                                               (back_placed(v, p) || back_imported(v, p)));
     if (backed) p.need_full = 0;
@@ -794,6 +807,12 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
         v->mem_free_gen++;
     }
     if (backed && v->pools_backed) v->pools_backed--;
+    if (v->watch_thread) {
+        plat_mutex_lock(&v->watch_history_lock);
+        v->watch_history.erase(it->watch_id);
+        v->watch_pool_ranges.erase(it->addr);
+        plat_mutex_unlock(&v->watch_history_lock);
+    }
     auto next = v->pools.erase(it);
     vk_img_write_back_pools_changed(v, addr, next != v->pools.end() ? next->addr : UINT64_MAX);
 }
@@ -844,6 +863,138 @@ static constexpr uint32_t WATCH_SPANS = 2048, WATCH_BYTES = 128 * 1024;
 static constexpr uint32_t WATCH_STAMPS_BYTES = WATCH_SPANS * 2 * sizeof(WatchStamp);
 static constexpr uint64_t WATCH_NS = 250000000;
 
+void vk_watch_write(Vk *v, const PoolBuf &pool, WatchWriteKind kind, uint64_t offset, uint64_t size,
+                    uint64_t source, uint32_t pass, uint32_t dispatch, uint32_t program, uint32_t binding,
+                    uint64_t batch, uint64_t part, const uint8_t *upload) {
+    if (!v->watch_thread || !pool.watch_id || !size) return;
+    plat_mutex_lock(&v->watch_history_lock);
+    auto &history = v->watch_history[pool.watch_id];
+    if (!batch && v->cur_cmd >= 0) batch = v->cmds[(size_t)v->cur_cmd].fence, part = v->seq_submitted + 1;
+    const WatchWrite entry{++v->watch_order, batch, part, offset, size, source, pass, dispatch, program, binding, kind, pool.buf};
+    constexpr size_t limit = 1024;
+    if (history.writes.size() < limit) history.writes.push_back(entry);
+    else history.writes[history.next] = entry, history.next = (history.next + 1) % limit;
+    if (upload && size >= 20) {
+        const uint64_t start = pool.addr + offset;
+        auto end = v->watch_index_args.end();
+        auto it = std::lower_bound(v->watch_index_args.begin(), end, start);
+        for (; it != end && *it - start <= size - 20; ++it) {
+            if (history.uploads.size() >= limit && !history.uploads.count(*it)) history.uploads.clear();
+            auto &sample = history.uploads[*it];
+            sample.order = entry.order;
+            memcpy(sample.words, upload + (*it - start), sizeof sample.words);
+        }
+    }
+    plat_mutex_unlock(&v->watch_history_lock);
+}
+
+static void watch_writes(Vk *v, WatchSpan::Indirect &copy) {
+    plat_mutex_lock(&v->watch_history_lock);
+    copy.order = ++v->watch_order;
+    auto found = v->watch_history.find(copy.pool_id);
+    if (found != v->watch_history.end()) {
+        const auto &history = found->second;
+        auto sample = history.uploads.find(copy.address);
+        if (sample != history.uploads.end()) copy.upload = sample->second;
+        const size_t n = history.writes.size();
+        uint32_t seen = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const auto &write = history.writes[(history.next + n - i - 1) % n];
+            if (write.offset >= copy.buffer_offset + copy.bytes || copy.buffer_offset >= write.offset + write.size)
+                continue;
+            const uint32_t bit = 1u << (unsigned)write.kind;
+            if (seen & bit) continue;
+            copy.writes.push_back(write);
+            seen |= bit;
+        }
+    }
+    plat_mutex_unlock(&v->watch_history_lock);
+}
+
+static uint64_t watch_pointer_pool(Vk *v, uint64_t address) {
+    plat_mutex_lock(&v->watch_history_lock);
+    const auto &ranges = v->watch_pool_ranges;
+    auto it = ranges.upper_bound(address);
+    uint64_t base = 0;
+    if (it != ranges.begin()) {
+        --it;
+        if (address - it->first < it->second) base = it->first;
+    }
+    plat_mutex_unlock(&v->watch_history_lock);
+    return base;
+}
+
+static void watch_bad_index(Vk *v, Cmd &c, WatchSpan &span) {
+    if (span.checked_indirect || (v->watch_bad_indirect && v->watch_pointer_indirect)) return;
+    span.checked_indirect = true;
+    for (const auto &work : span.work) {
+        if (!work.index_limit) continue;
+        uint32_t draws = work.op == CG_REC_DRAW_IDX_IND ? 1 : work.args[2];
+        const uint32_t stride = work.args[3] ? work.args[3] : sizeof(VkDrawIndexedIndirectCommand);
+        if (work.count) {
+            auto count = std::find_if(span.indirect.begin(), span.indirect.end(), [&](const WatchSpan::Indirect &a) {
+                return a.address == work.count && a.bytes == 4;
+            });
+            uint32_t active = 0;
+            if (count != span.indirect.end()) memcpy(&active, (const uint8_t *)c.watch_alloc.map + count->offset, 4);
+            draws = std::min(draws, active);
+        }
+        for (const auto &copy : span.indirect) {
+            if (copy.address < work.address || copy.bytes != sizeof(VkDrawIndexedIndirectCommand)) continue;
+            const uint64_t delta = copy.address - work.address;
+            if (delta % stride || delta / stride >= draws) continue;
+            const auto *arg = &copy;
+            uint32_t gpu[5];
+            memcpy(gpu, (const uint8_t *)c.watch_alloc.map + arg->offset, sizeof gpu);
+            const uint64_t pointer = (uint64_t)gpu[2] << 32 | gpu[1];
+            const uint64_t pointer_pool = !gpu[0] && !v->watch_pointer_indirect ? watch_pointer_pool(v, pointer) : 0;
+            const bool bounds = !v->watch_bad_indirect && gpu[0] && gpu[1] && (uint64_t)gpu[0] + gpu[2] > work.index_limit;
+            if (!bounds && !pointer_pool) continue;
+            v->watch_bad_indirect |= bounds;
+            v->watch_pointer_indirect |= pointer_pool != 0;
+            vk_log(v, "core: first indirect %s: batch %llu part %llu pass %u draw %zu program %u "
+                      "args %#llx index %#llx capacity %llu GPU words %08x %08x %08x %08x %08x",
+                   bounds ? "index range violation" : "empty record with guest pointer", (unsigned long long)c.fence,
+                   (unsigned long long)c.seq, span.pass, (size_t)(&work - span.work.data()),
+                   work.program ? work.program->id : 0, (unsigned long long)arg->address, (unsigned long long)work.index,
+                   (unsigned long long)work.index_limit, gpu[0], gpu[1], gpu[2], gpu[3], gpu[4]);
+            if (pointer_pool)
+                vk_log(v, "core: indirect provenance: unused instance/firstIndex words form %#llx in current pool %#llx",
+                       (unsigned long long)pointer, (unsigned long long)pointer_pool);
+            vk_log(v, "core: indirect provenance: order %llu pool %llu [%#llx,+%#llx) buffer %#llx offset %#llx "
+                      "kind %u table %u guest %s %08x %08x %08x %08x %08x snapshot %s %08x %08x %08x %08x %08x",
+                   (unsigned long long)arg->order, (unsigned long long)arg->pool_id, (unsigned long long)arg->pool,
+                   (unsigned long long)arg->size, (unsigned long long)(uintptr_t)arg->buffer,
+                   (unsigned long long)arg->buffer_offset, arg->kind, arg->table, arg->guest_valid ? "live" : "unavailable",
+                   arg->guest[0], arg->guest[1], arg->guest[2], arg->guest[3], arg->guest[4],
+                   arg->frozen_valid ? "captured" : "absent", arg->frozen[0], arg->frozen[1], arg->frozen[2], arg->frozen[3], arg->frozen[4]);
+            static const char *const names[] = {"initial CPU upload", "dirty-page CPU upload", "explicit CPU upload",
+                "inline update", "buffer copy", "fill", "image copy", "shader writable binding (candidate)", "guest readback merge"};
+            for (const auto &write : arg->writes)
+                vk_log(v, "core: indirect provenance: last %s order %llu batch %llu part %llu pass %u dispatch %u "
+                          "program %u binding %u buffer %#llx offset %#llx bytes %#llx source %#llx",
+                       names[(unsigned)write.kind], (unsigned long long)write.order, (unsigned long long)write.batch,
+                       (unsigned long long)write.part, write.pass, write.dispatch, write.program, write.binding,
+                       (unsigned long long)(uintptr_t)write.buffer, (unsigned long long)write.offset,
+                       (unsigned long long)write.size, (unsigned long long)write.source);
+            if (arg->writes.empty()) vk_log(v, "core: indirect provenance: no recorded overlapping writes");
+            if (arg->upload.order) {
+                const auto &w = arg->upload.words;
+                vk_log(v, "core: indirect provenance: sampled CPU upload order %llu words %08x %08x %08x %08x %08x",
+                       (unsigned long long)arg->upload.order, w[0], w[1], w[2], w[3], w[4]);
+            }
+            if (arg->mirror) {
+                uint32_t words[10];
+                memcpy(words, arg->mirror, sizeof words);
+                vk_log(v, "core: indirect provenance: GPU before mirror %08x %08x %08x %08x %08x "
+                          "after mirror %08x %08x %08x %08x %08x",
+                       words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], words[8], words[9]);
+            }
+            if (v->watch_bad_indirect && v->watch_pointer_indirect) return;
+        }
+    }
+}
+
 static void watch_report(Vk *v, const Cmd &c, const WatchSpan &span, uint32_t ordinal, const char *status,
                          double ms, bool indirect_ready) {
     char duration[48] = {};
@@ -879,7 +1030,8 @@ static void watch_report(Vk *v, const Cmd &c, const WatchSpan &span, uint32_t or
 }
 
 static bool watch_poll(Vk *v, Cmd &c, uint64_t now) {
-    if (now - c.watch_submitted < WATCH_NS || c.watch.empty()) return false;
+    if (c.watch.empty()) return true;
+    const bool old = now - c.watch_submitted >= WATCH_NS;
     const auto *stamps = (const WatchStamp *)c.watch_alloc.map;
     auto ready = [&](uint32_t i) { return __atomic_load_n(&stamps[i].ready, __ATOMIC_ACQUIRE) != 0; };
     const uint64_t mask = UINT64_MAX >> (64 - v->timestamp_bits);
@@ -887,12 +1039,13 @@ static bool watch_poll(Vk *v, Cmd &c, uint64_t now) {
     for (uint32_t i = 0; i < c.watch.size(); i++) {
         auto &span = c.watch[i];
         const bool end_ready = ready(2 * i + 1), start_ready = ready(2 * i);
+        if (start_ready && finished == i) watch_bad_index(v, c, span);
         if (start_ready && end_ready) {
             if (finished == i) finished++;
-            if (span.reported) continue;
+            if (span.reported || !old) continue;
             const double ns = ((stamps[2 * i + 1].value - stamps[2 * i].value) & mask) * (double)v->props.limits.timestampPeriod;
             if (ns >= WATCH_NS) watch_report(v, c, span, i, "GPU duration", ns / 1e6, true), span.reported = true;
-        } else if (start_ready && !span.reported) {
+        } else if (start_ready && !span.reported && old) {
             if (!span.seen_start) span.seen_start = now;
             // Subsequent start markers can run ahead. Attribute an open interval only after earlier work finishes.
             if (finished == i && now - span.seen_start >= WATCH_NS)
@@ -955,6 +1108,7 @@ void vk_watch_start(Vk *v) {
         return;
     }
     plat_mutex_init(&v->watch_lock);
+    plat_mutex_init(&v->watch_history_lock);
     v->cmds.reserve(Vk::CMD_MAX);
     v->watch_pending.reserve(Vk::CMD_MAX);
     v->watch_thread = plat_thread_new(watch_main, v, "cg-gpu-watch");
@@ -1036,6 +1190,43 @@ WatchSpan *vk_watch_begin(Vk *v, uint32_t pass, const Pass *p) {
     return &span;
 }
 
+void vk_watch_mirror(Vk *v, bool after) {
+    // This storage lives through the batch, even if mirror upload or graphics encoding splits the commands.
+    constexpr uint32_t max_records = 1024, record_bytes = sizeof(VkDrawIndexedIndirectCommand);
+    auto &inputs = v->watch_mirror_inputs;
+    if (!after) inputs.clear();
+    if (v->mem_mode != CG_MEM_MIRROR || v->watch_index_args.empty()) return;
+    Frame &frame = v->frames[v->cur_frame];
+    if (!frame.watch_mirror)
+        frame.watch_mirror = vk_buffer(v, 2 * max_records * record_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                      &frame.watch_mirror_alloc);
+    if (!frame.watch_mirror) return;
+    if (!after) {
+        for (const uint64_t address : v->watch_index_args) {
+            const PoolBuf *pool = vk_mem_find(v, address, record_bytes);
+            if (!pool || !pool->buf || !pool->cpu_visible || pool->kind != POOL_COPY || (address - pool->addr) % 4)
+                continue;
+            const uint32_t offset = (uint32_t)inputs.size() * (2 * record_bytes);
+            inputs.emplace(address, std::make_pair(pool->buf, offset));
+            if (inputs.size() == max_records) break;
+        }
+        if (!inputs.empty()) vk_barrier_all(v->cur_cb);
+    }
+    for (auto it = inputs.begin(); it != inputs.end();) {
+        const PoolBuf *pool = vk_mem_find(v, it->first, record_bytes);
+        const auto [buffer, offset] = it->second;
+        if (!pool || pool->buf != buffer) {
+            it = inputs.erase(it);
+            continue;
+        }
+        const VkBufferCopy region{it->first - pool->addr, offset + (after ? record_bytes : 0), record_bytes};
+        vkCmdCopyBuffer(v->cur_cb, buffer, frame.watch_mirror, 1, &region);
+        ++it;
+    }
+    if (after && !inputs.empty()) vk_barrier_all(v->cur_cb);
+}
+
 void vk_watch_indirect(Vk *v, uint64_t address, VkBuffer buf, VkDeviceSize offset, uint32_t bytes) {
     Cmd &c = v->cmds[(size_t)v->cur_cmd];
     if (!c.watch_open || !c.watch_args || (offset & 3) || c.watch_bytes + bytes > WATCH_BYTES) return;
@@ -1049,7 +1240,21 @@ void vk_watch_indirect(Vk *v, uint64_t address, VkBuffer buf, VkDeviceSize offse
         vkCmdPipelineBarrier2(c.cb, &di);
     }
     vkCmdCopyBuffer(c.cb, buf, c.watch_args, 1, &copy);
-    copies.push_back({address, bytes, c.watch_bytes});
+    WatchSpan::Indirect &arg = copies.emplace_back();
+    arg.address = address, arg.bytes = bytes, arg.offset = c.watch_bytes, arg.buffer = buf, arg.buffer_offset = offset;
+    if (const PoolBuf *pool = vk_mem_find(v, address, bytes); pool && pool->buf == buf) {
+        arg.pool = pool->addr, arg.size = pool->size, arg.pool_id = pool->watch_id, arg.kind = pool->kind, arg.table = v->pool_cur;
+        if (pool->cpu_visible) {
+            memcpy(arg.guest, (const void *)(uintptr_t)address, bytes);
+            arg.guest_valid = true;
+            if (const uint8_t *frozen = v->encode_bytes ? v->encode_bytes->find(address, bytes) : nullptr)
+                memcpy(arg.frozen, frozen, bytes), arg.frozen_valid = true;
+        }
+        auto mirror = v->watch_mirror_inputs.find(address);
+        if (mirror != v->watch_mirror_inputs.end() && mirror->second.first == buf)
+            arg.mirror = (const uint32_t *)((const uint8_t *)v->frames[v->cur_frame].watch_mirror_alloc.map + mirror->second.second);
+        watch_writes(v, arg);
+    }
     c.watch_bytes += bytes;
 }
 
@@ -1479,6 +1684,9 @@ static void copy_run(Vk *v, VkCommandBuffer cb, PoolBuf &p, uint64_t off, uint64
             UploadTiming timing(UD_COPY);
             memcpy(s, (const void *)(uintptr_t)(p.addr + off), part);
         }
+        if (v->watch_thread)
+            vk_watch_write(v, p, mark == 2 ? WatchWriteKind::Explicit : mark == 1 ? WatchWriteKind::Dirty : WatchWriteKind::Initial,
+                           off, part, 0, UINT32_MAX, 0, 0, 0, 0, 0, s);
         VkBufferCopy *last = copies.count ? &copies.regions[copies.count - 1] : nullptr;
         if (last && last->srcOffset + last->size == so && last->dstOffset + last->size == off)
             last->size += part;
@@ -1583,6 +1791,12 @@ static void rb_apply(Vk *v, Vk::Readback &rb, size_t i) {
         }
     }
     v->readback_bytes_kept += kept;
+    if (rb.watch_pool_id) {
+        PoolBuf pool;
+        pool.watch_id = rb.watch_pool_id, pool.buf = rb.watch_buffer;
+        vk_watch_write(v, pool, WatchWriteKind::Readback, rb.watch_offset, rb.size, kept,
+                       UINT32_MAX, 0, 0, 0, rb.fence, rb.seq);
+    }
     if (kept) {
         static int told;
         if (told++ < 4)
@@ -1672,6 +1886,10 @@ static void rb_push(Vk *v, uint64_t dst, uint64_t size, uint64_t fence, void *ma
     ReadbackOwner owner(v);
     // (recorded into the part being recorded: due when that part is done, the seq_tl value its submit signals)
     Vk::Readback rb{dst, size, fence, v->cur_cb ? v->seq_submitted + 1 : UINT64_MAX, map, fill, is_fill, {}};
+    if (v->watch_thread)
+        if (const PoolBuf *pool = vk_mem_find(v, dst, size)) {
+            rb.watch_pool_id = pool->watch_id, rb.watch_offset = dst - pool->addr, rb.watch_buffer = pool->buf;
+        }
     if (!v->snap_free.empty()) rb.snap = std::move(v->snap_free.back()), v->snap_free.pop_back();
     rb.snap.resize(size);
     const uint8_t *before = v->encode_readbacks ? v->encode_readbacks->find(dst, size) : (const uint8_t *)(uintptr_t)dst;

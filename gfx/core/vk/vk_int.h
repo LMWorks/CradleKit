@@ -111,6 +111,7 @@ struct PoolBuf {
     // is freed (an image destroyed, a pool removed, device memory returned), so a pool that does not fit does not
     // repeat the wait and the eviction at every command that names it
     uint64_t fail_gen = 0;
+    uint64_t watch_id = 0;
 };
 
 // A removed pool whose buffer and memory are kept for a pool made again over the same storage (vk_mem.cpp, "Spare
@@ -185,6 +186,8 @@ struct VkProg {
 
 struct Frame {   // one batch in flight: what lives until its fence (its command buffers are Vk::cmds')
     uint64_t fence = 0;          // the timeline value it signals
+    VkBuffer watch_mirror = VK_NULL_HANDLE;
+    Alloc watch_mirror_alloc;
     struct RetiredBuf { VkBuffer buf; Alloc a; };
     std::vector<RetiredBuf> retired;   // grown scratch buffers freed once this frame's fence completes
     std::vector<VkDescriptorPool> desc_pools;   // per-frame pools for programs whose set 0 exceeds maxPushDescriptors
@@ -208,17 +211,43 @@ struct WatchWork {
     uint32_t op;
     uint32_t args[8] = {};
     uint64_t address = 0, index = 0, count = 0;
+    uint64_t index_limit = 0;
+};
+
+enum class WatchWriteKind : uint8_t { Initial, Dirty, Explicit, Update, Copy, Fill, ImageCopy, Shader, Readback, Count };
+struct WatchWrite {
+    uint64_t order = 0, batch = 0, part = 0, offset = 0, size = 0, source = 0;
+    uint32_t pass = UINT32_MAX, dispatch = 0, program = 0, binding = 0;
+    WatchWriteKind kind{};
+    VkBuffer buffer = VK_NULL_HANDLE;
+};
+
+struct WatchHistory {
+    struct Upload { uint64_t order; uint32_t words[5]; };
+    std::vector<WatchWrite> writes;
+    std::unordered_map<uint64_t, Upload> uploads;
+    size_t next = 0;
 };
 
 struct WatchSpan {
     struct Target { int slot; uint64_t address; uint32_t format, level, layer, load; };
-    struct Indirect { uint64_t address; uint32_t bytes, offset; };
+    struct Indirect {
+        uint64_t address, pool, size, pool_id, buffer_offset, order;
+        VkBuffer buffer;
+        uint32_t bytes, offset, kind, table;
+        bool guest_valid, frozen_valid;
+        const uint32_t *mirror = nullptr;
+        WatchHistory::Upload upload{};
+        uint32_t guest[5] = {}, frozen[5] = {};
+        std::vector<WatchWrite> writes;
+    };
     uint32_t pass, width = 0, height = 0;
     std::vector<Target> targets;
     std::vector<WatchWork> work;
     std::vector<Indirect> indirect;
     uint64_t seen_start = 0;
     bool reported = false;
+    bool checked_indirect = false;
 };
 
 struct Cmd {
@@ -285,6 +314,13 @@ struct Vk {
     bool indirect_init = false;
     PlatThread *watch_thread = nullptr;
     PlatMutex watch_lock{};
+    PlatMutex watch_history_lock{};
+    uint64_t watch_order = 0, watch_pool_id = 0;
+    bool watch_bad_indirect = false, watch_pointer_indirect = false;
+    std::unordered_map<uint64_t, WatchHistory> watch_history;
+    std::map<uint64_t, uint64_t> watch_pool_ranges;
+    std::vector<uint64_t> watch_index_args;
+    std::unordered_map<uint64_t, std::pair<VkBuffer, uint32_t>> watch_mirror_inputs;
     std::atomic<bool> watch_stop{false};
     std::vector<Cmd *> watch_pending;
     uint32_t timestamp_bits = 0;
@@ -379,6 +415,8 @@ struct Vk {
         uint32_t fill;
         int is_fill;
         std::vector<uint8_t> snap;
+        uint64_t watch_pool_id = 0, watch_offset = 0;
+        VkBuffer watch_buffer = VK_NULL_HANDLE;
     };
     struct ReadbackIndex {
         struct Range { uint64_t dst, end, fence; };
@@ -734,7 +772,12 @@ WatchSpan *vk_watch_begin(Vk *v, uint32_t pass, const Pass *p = nullptr);
 void vk_watch_mark(Vk *v);
 void vk_watch_end(Vk *v);
 void vk_watch_indirect(Vk *v, uint64_t address, VkBuffer buf, VkDeviceSize offset, uint32_t bytes);
+void vk_watch_mirror(Vk *v, bool after);
 void vk_watch_work(Vk *v, const WatchWork &work);
+void vk_watch_write(Vk *v, const PoolBuf &pool, WatchWriteKind kind, uint64_t offset, uint64_t size,
+                    uint64_t source = 0, uint32_t pass = UINT32_MAX, uint32_t dispatch = 0,
+                    uint32_t program = 0, uint32_t binding = 0, uint64_t batch = 0, uint64_t part = 0,
+                    const uint8_t *upload = nullptr);
 void vk_submit_start(Vk *v);
 void vk_submit_stop(Vk *v);
 void vk_submit_drain(Vk *v);

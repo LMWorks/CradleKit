@@ -822,6 +822,7 @@ void vk_dev_destroy(Vk *v) {
         for (auto &c : v->present_cbs) c = VK_NULL_HANDLE;
         if (v->present_fence) vkDestroyFence(v->dev, v->present_fence, nullptr);
         for (Frame &f : v->frames) {
+            if (f.watch_mirror) vkDestroyBuffer(v->dev, f.watch_mirror, nullptr), vk_free(v, &f.watch_mirror_alloc);
             for (auto &ib : f.indirect) vkDestroyBuffer(v->dev, ib.buf, nullptr), vk_free(v, &ib.allocation);
             for (auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vk_free(v, &rb.a);
             f.retired.clear();

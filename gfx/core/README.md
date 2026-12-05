@@ -825,6 +825,9 @@ for checkpointed passes, and collect GPU faults on drivers that support them. Wi
 the GPU watchdog reports completed render passes and dispatches that took at least 250 ms, and work whose start is
 visible and remains unfinished for 250 ms. Its report includes attachment formats and draw or dispatch arguments.
 Indirect values are snapshots copied from the GPU buffers before the pass or dispatch when the source is available.
+The first indexed indirect draw beyond the bound index range logs the argument pool, the guest and GPU words,
+and recent overlapping uploads, transfers and readbacks. Writable shader bindings identify candidate writers.
+With MIRROR memory, sampled records include the GPU words on each side of the batch's host uploads.
 Completed split parts with indirect graphics draws also report their GPU duration and any empty records with
 nonzero instance counts.
 Set the diagnostic to `2` for per-draw checkpoints.

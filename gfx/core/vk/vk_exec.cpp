@@ -708,7 +708,7 @@ static uint64_t storage_address(Vk *v, const uint8_t *word, uint32_t &size) {
 // memory ({u64 address, u32 size} at the offset):
 // bound from the storage alignment below the address, as the translation finds the buffer's base (Eden's storage
 // buffer pass aligns the address it reads down), to its size or its pool's end. 0: not known there
-int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDescriptorBufferInfo *out) {
+int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDescriptorBufferInfo *out, uint32_t program = 0) {
     const State::Inline *k = inline_bank(e, ss, res.bank);
     const uint8_t *word;
     if (k && (uint64_t)res.offset + 12 <= k->size) {
@@ -734,6 +734,9 @@ int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDescripto
     if (want > room) want = room;
     if (want > e.v->props.limits.maxStorageBufferRange) want = e.v->props.limits.maxStorageBufferRange / 4 * 4;
     *out = {pb->buf, base, want};
+    if (e.v->watch_thread && (res.flags & CG_SHADER_RES_WRITTEN))
+        vk_watch_write(e.v, *pb, WatchWriteKind::Shader, base, want, addr, e.access_pass,
+                       ss == CG_STAGE_CS ? (uint32_t)e.dispatches : 0, program, res.binding);
     if (e.b->trace && trace_storage.size() < 16) trace_storage.push_back(addr);
     if (e.b->trace) {
         vk_log(e.v, "core:   storage c%u+%#x: %#llx (%u bytes) -> pool %#llx +%#llx, %llu bytes", res.bank, res.offset,
@@ -878,7 +881,7 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
             // a storage buffer whose address an inline bank holds (NVN 2 compute's c0 tables); otherwise 64 KiB of
             // zeros of its own in the staging ring (never the shared zero buffer: the stage may write it)
             x.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, x.pBufferInfo = &bi[n];
-            if (!storage_from_inline(e, ss, res, &bi[n])) {
+            if (!storage_from_inline(e, ss, res, &bi[n], p->id)) {
                 Enc::EmuBuf sink;
                 e.storage_unresolved++;
                 {
@@ -1200,6 +1203,9 @@ static void watch_draw(Enc &e, const CgRecHdr *h, const Program *p) {
         const auto &d = *(const CgRecDrawIdxInd *)(h + 1);
         w.args[0] = d.prim, w.args[1] = d.index_type, w.address = d.ind, w.index = d.ibuf;
     }
+    if (w.index && (h->op == CG_REC_DRAW_IDX_IND || h->op == CG_REC_DRAW_INDIRECT))
+        if (const PoolBuf *pool = vk_mem_find(e.v, w.index, 1))
+            w.index_limit = (pool->size - (w.index - pool->addr)) >> std::min(w.args[1], 2u);
     vk_watch_work(e.v, w);
 }
 
@@ -2190,8 +2196,12 @@ static void watch_pass(Enc &e, const Pass &p, const std::vector<Item> &items, si
             copy(((const CgRecDrawIdxInd *)(h + 1))->ind, 20);
         } else if (h->op == CG_REC_DRAW_INDIRECT) {
             const auto &d = *(const CgRecDrawIndirect *)(h + 1);
-            copy(d.ind, d.index_type >= 0 ? 20 : 16);
             copy(d.count, 4);
+            if (d.index_type < 0) copy(d.ind, 16);
+            else if (indirect_span(d.draws, d.stride, 20)) {
+                const uint32_t stride = d.stride ? d.stride : 20;
+                for (uint32_t j = 0; j < std::min(d.draws, 1024u); ++j) copy(d.ind + (uint64_t)j * stride, 20);
+            }
         } else if (h->op == CG_REC_DRAW_MESH) {
             const auto &d = *(const CgRecDrawMesh *)(h + 1);
             if (d.kind == CG_MESH_INDIRECT || d.kind == CG_MESH_INDIRECT_3D) {
@@ -2387,6 +2397,9 @@ void transfer(Enc &e, const CgRecHdr *h) {
         }
         VkBufferCopy c = {so, u->dst - dp->addr, u->size};
         vkCmdCopyBuffer(e.cb, v->staging, dp->buf, 1, &c);
+        if (v->watch_thread)
+            vk_watch_write(v, *dp, WatchWriteKind::Update, c.dstOffset, c.size, 0, e.access_pass,
+                           0, 0, 0, 0, 0, s);
         e.known_upload = u;
         const bool readback = dp->cpu_visible && dp->kind == POOL_COPY;
         if (readback) vk_mem_readback_staged(v, u->dst, s, u->size, e.b->fence);
@@ -2418,6 +2431,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
             VkDeviceSize dof = c->dst - dp->addr;
             VkBufferCopy r = {so, dof, c->size};
             vkCmdCopyBuffer(e.cb, sb, dp->buf, 1, &r);
+            if (v->watch_thread) vk_watch_write(v, *dp, WatchWriteKind::Copy, dof, c->size, c->src, e.access_pass);
             if (dp->cpu_visible && dp->kind == POOL_COPY) vk_mem_readback_copy(v, e.cb, sb, so, c->dst, c->size, e.b->fence);
         } else {
             e.unsupported++;
@@ -2435,6 +2449,8 @@ void transfer(Enc &e, const CgRecHdr *h) {
         if (fill_sz && !dp) dropped(v, f->dst, fill_sz, "no buffer for its pool");
         if (fill_sz && dp && !((f->dst - dp->addr) % 4)) {
             vkCmdFillBuffer(e.cb, dp->buf, f->dst - dp->addr, fill_sz, f->value);
+            if (v->watch_thread)
+                vk_watch_write(v, *dp, WatchWriteKind::Fill, f->dst - dp->addr, fill_sz, f->value, e.access_pass);
             if (dp->cpu_visible && dp->kind == POOL_COPY) vk_mem_readback_fill(v, f->dst, fill_sz, f->value, e.b->fence);
         }
         break;
@@ -3012,6 +3028,23 @@ void vk_exec_free(Vk *v) {   // (the device idle)
 struct Snap { uint32_t w, h, pass, bpp; VkBuffer buf; Alloc a; };
 static std::vector<Snap> snaps;   // diagnosis only (CORE_DUMP_FRAME): never on a normal batch
 
+static void watch_batch_inputs(Vk *v, const Schedule &schedule) {
+    auto &args = v->watch_index_args;
+    args.clear();
+    for (const Item &item : schedule.items) {
+        if (item.kind != IT_REC) continue;
+        const CgRecHdr *h = item.rec;
+        if (h->op == CG_REC_DRAW_IDX_IND) args.push_back(((const CgRecDrawIdxInd *)(h + 1))->ind);
+        if (h->op != CG_REC_DRAW_INDIRECT) continue;
+        const auto &d = *(const CgRecDrawIndirect *)(h + 1);
+        if (d.index_type < 0 || !indirect_span(d.draws, d.stride, 20)) continue;
+        const uint32_t stride = d.stride ? d.stride : 20;
+        for (uint32_t i = 0; i < std::min(d.draws, 1024u); ++i) args.push_back(d.ind + (uint64_t)i * stride);
+    }
+    std::sort(args.begin(), args.end());
+    args.erase(std::unique(args.begin(), args.end()), args.end());
+}
+
 bool vk_execute(Vk *v, Batch &b) {
     vk_submit_reclaim(v);
     if (vk_submit_terminal(v)) return false;
@@ -3101,6 +3134,10 @@ bool vk_execute(Vk *v, Batch &b) {
         dummy = vk_img_get(v, &d, 0);
     }
     e.dummy = dummy, e.dummy_sampler = vk_sampler(v, &dummy_s);
+    if (v->watch_thread) {
+        watch_batch_inputs(v, *b.s);
+        vk_watch_mirror(v, false);
+    }
     {
         SubmitPhase upload(SM_UPLOAD);
         vk_checkpoint(v, CP_MIRROR);
@@ -3108,6 +3145,7 @@ bool vk_execute(Vk *v, Batch &b) {
     }
     if (submit_profile_enabled && submit_sample) submit_sample->enter(SM_PREPARE);
     vk_barrier_all(e.cb);
+    if (v->watch_thread) vk_watch_mirror(v, true);
     if (v->img_budget && (v->img_bytes > v->img_budget ||
                           (v->mem_allocated > v->img_budget * 3 && v->img_bytes > v->img_budget / 2))) {
         const uint64_t target_keep = v->img_bytes > v->img_budget ? (v->img_budget * 3 / 4) : (v->img_budget / 2);

@@ -210,6 +210,36 @@ void rule3_exact() {
     T_EQ_U64(s.hoisted, 1);
 }
 
+// Later writes to GPU-read commands must stay after the draw, even with no current versions.
+void indirect_arguments() {
+    CgImage a = image(RT, 64, 64);
+    const uint64_t args = UB + 0x1000, draw_count = UB + 0x2000, indices = UB + 0x3000;
+    for (int kind = 0; kind < 3; kind++) {
+        auto draw_indirect = [&] {
+            if (kind == 0) {
+                auto *d = (CgRecDrawIdxInd *)cg_rec_put(&w, CG_REC_DRAW_IDX_IND, sizeof(CgRecDrawIdxInd));
+                *d = {4, 1, indices, args};
+            } else {
+                auto *d = (CgRecDrawMesh *)cg_rec_put(&w, CG_REC_DRAW_MESH, sizeof(CgRecDrawMesh));
+                *d = {CG_MESH_INDIRECT_3D, 0, 0, 0, 2, 16, args, draw_count};
+            }
+        };
+        const uint64_t overwritten = kind == 2 ? draw_count : args + 16;
+        for (int versions = 0; versions <= 1; versions++) {
+            start();
+            program();
+            targets(&a);
+            draw_indirect();
+            update(overwritten, 4, 1);
+            draw_indirect();
+            Schedule s = run(0, 0, 0, versions);
+            T_EQ_U64(s.hoisted, 0);
+            T_EQ_U64(s.passes.size(), 2);
+            T_EQ_U64(s.versions, (uint64_t)versions);
+        }
+    }
+}
+
 // Rule 4: a clear before any draw is the pass's load action; after a draw, or scissored, it is recorded in the pass.
 void rule4_clear() {
     CgImage a = image(RT, 64, 64);
@@ -789,6 +819,7 @@ int main(void) {
     rule1_change();
     rule2_hoist();
     rule3_exact();
+    indirect_arguments();
     rule4_clear();
     rule5_feedback();
     rule6_barrier();

@@ -609,10 +609,11 @@ struct Builder {
             int has_gs = ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE) && ps->st[CG_STAGE_GS].present &&
                          ps->emulated;
             add(d->ibuf, (uint64_t)(d->count > 0 ? d->count : 0) * isz, has_gs ? RD_OTHER : RD_IBUF);
-        } else if (h->op == CG_REC_DRAW_IDX_IND && nalias) {   // only to keep versions out of what it reads
+        } else if (h->op == CG_REC_DRAW_IDX_IND) {
             const CgRecDrawIdxInd *d = (const CgRecDrawIdxInd *)(h + 1);
-            add(d->ibuf, 1), add(d->ind, 20);
-        } else if (h->op == CG_REC_DRAW_MESH && nalias) {   // (the same: its records and count)
+            if (nalias) add(d->ibuf, 1);
+            add(d->ind, 20);   // a later write must not be hoisted before this read
+        } else if (h->op == CG_REC_DRAW_MESH) {
             const CgRecDrawMesh *d = (const CgRecDrawMesh *)(h + 1);
             if (d->kind == CG_MESH_INDIRECT || d->kind == CG_MESH_INDIRECT_3D) {
                 uint32_t rb = d->kind == CG_MESH_INDIRECT ? 8 : 12, n = d->draws ? d->draws : 1;

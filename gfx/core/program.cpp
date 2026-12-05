@@ -488,7 +488,7 @@ Program *programs_get(Programs *ps, uint32_t id) {
 
 const bool submit_fast_path = [] {
     const char *env = getenv("CG_VK_SUBMIT_FAST_PATH");
-    return !env || atoi(env) != 0;
+    return env && atoi(env) != 0;
 }();
 
 int programs_ready(Programs *ps, Program *p, int sync) {

@@ -80,7 +80,7 @@ struct GsDraw {
 
 static const bool vertex_binding_cache = [] {
     const char *env = getenv("CG_VK_VERTEX_BINDING_CACHE");
-    return !env || atoi(env) != 0;
+    return env && atoi(env) != 0;
 }();
 
 struct Set0History;

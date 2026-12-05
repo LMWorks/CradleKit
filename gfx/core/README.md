@@ -196,13 +196,14 @@ and leave staging flushes in place. First-queue time measures from the start of 
 first queue submit. GPU gaps use the existing timestamps for adjacent parts of the same batch where available.
 
 The staging allocation fast path (`CG_VK_STAGING_FAST`) and batched mirror copies (`CG_VK_MIRROR_BATCH`) are on
-by default. Set either to `0` to disable that optimization. `CG_VK_SUBMIT_FAST_PATH` defaults to 1 and
-reuses resolved programs during submit and uses masks for uniform buffer alignment. Set it to 0 to
-disable these optimizations. Command-buffer high-water logging runs only with `CG_CORE_SUBMIT_PROFILE`
-or `CG_VK_WAIT_STATS` enabled (both off by default). `CG_VK_VERTEX_BINDING_CACHE` defaults to 1.
-Set it to 0 to rebuild vertex layout on buffer changes, check vertex input limits on every draw and bind each
-active stream individually when binding is needed. Program changes with the same vertex input mask still reuse
-the current vertex layout when vertex state is unchanged.
+by default. Set either to `0` to disable that optimization. Both `CG_VK_SUBMIT_FAST_PATH` and
+`CG_VK_VERTEX_BINDING_CACHE` default to 0. Set `CG_VK_SUBMIT_FAST_PATH=1` to reuse resolved programs during
+submit and use masks for uniform buffer alignment. Command-buffer high-water logging runs only with
+`CG_CORE_SUBMIT_PROFILE` or `CG_VK_WAIT_STATS` enabled (both off by default). Set `CG_VK_VERTEX_BINDING_CACHE=1`
+to group adjacent changed stream bindings and cache vertex input limit checks. With it off, buffer changes
+rebuild the vertex layout, limit checks run on every draw and active streams are bound individually when binding
+is needed. Program changes with the same vertex input mask still reuse the current layout when vertex state
+is unchanged.
 
 Device memory for everything else (copies, images, staging, the page table's slabs) comes from a block
 sub-allocator (`vk_alloc`/`vk_free`, vk_dev.cpp): objects up to half a block come from 16 MiB device-local or 4 MiB

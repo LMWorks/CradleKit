@@ -15,6 +15,7 @@
 
 #include "cradlehos/hos.h"
 #include "cradlegfx/core.h"
+#include "cradlegfx/shader.h"
 #include "gfx.h"
 #include "host.h"
 #include "nvn_api.h"
@@ -461,19 +462,18 @@ NVN_API(nvnProgramInitialize) {
     o->magic = NVN_PROG_MAGIC;
     ret_x(c, 1);
 }
+void nvn_program_storage_retain(ProgShaderStorage *storage) {
+    if (storage) __atomic_add_fetch(&storage->refs, 1, __ATOMIC_RELAXED);
+}
+void nvn_program_storage_release(ProgShaderStorage *storage) {
+    if (storage && !__atomic_sub_fetch(&storage->refs, 1, __ATOMIC_ACQ_REL)) free(storage);
+}
 static void prog_release(prog_t *o) {
     if (o->serial) gfx_backend()->program_release(o);
     o->serial = 0;
-    free(o->owned_control);
-    o->owned_control = NULL;
-    free(o->owned_code);
-    o->owned_code = NULL;
+    nvn_program_storage_release(o->shaders);
+    o->shaders = NULL;
 }
-// A capture replay (cap_hos.c): each program keeps a copy of its stages' code areas, taken at SetShaders, whose code
-// the capture recorded with the call. The pool memory the code lies in is the capture's start's, where code of a
-// program made long before need not be any more (gfx/cap cap_record.cpp read_bufs); the game itself leaves its code
-// in the pool, so a running game reads it there.
-int nvn_prog_own_code;
 // void nvnProgramFinalize(NVNprogram *p)
 NVN_API(nvnProgramFinalize) {
     prog_t *o = arg_p(c, 0);
@@ -486,72 +486,67 @@ static int prog_set_shaders(prog_t *o, int n, const NVNshaderData *sd) {
         return 0;
     }
     NVNshaderData next[6] = {0};
-    uint8_t *owned = NULL;
+    uint32_t lengths[6] = {0}, ends[6] = {0};
+    size_t total = (size_t)n * CG_SHADER_NVN1_CONTROL_SIZE;
     if (n) memcpy(next, sd, (size_t)n * sizeof *sd);
-    for (int i = 0; i < n; i++) {   // both generations' sections go to the translator as they are (gfx/shader reads both)
+    for (int i = 0; i < n; i++) {
         const uint8_t *ctl = next[i].control, *code = (const uint8_t *)(uintptr_t)next[i].data;
-        // The program keeps its own copy of each control section. Unity (NVN 1) and Unreal (Orbitals, NVN 2) free the
-        // shader data right after SetShaders, so a stage translated later (or replayed) would read freed memory: the
-        // graphics core's copy at submit faulted on an unmapped page in Orbitals. An NVN 1 section's length is at
-        // +0x20 (0x880; SDK 10's 0x850); a tagged geometry control (TKGSMETA) is checked first, as DKB Recomp did. An
-        // NVN 2 section is 0xd8 bytes at most (CG_SHADER_CONTROL_SIZE).
-        if (!ctl || !code) continue;
-        uint32_t length = 0x880;
-        if (gfx_shader_is_nvn2(ctl)) {   // the smaller form (0xc0) where the larger would run past readable memory
-            length = mem_guest_ok((uint64_t)(uintptr_t)ctl, 0xd8) ? 0xd8 : 0xc0;
-        } else if (!memcmp(ctl + NVN_GEOMETRY_CONTROL_OFFSET, "TKGSMETA", 8)) {
-            uint32_t glen = nvn_geometry_control_u32(ctl + 0x704);
-            if (nvn_geometry_control_get(ctl, 0x880, code, glen, NULL) != 1) goto fail;
-        } else {
+        if (!ctl || !code || nvn_gpu_only(next[i].data)) continue;
+        const int nvn2 = gfx_shader_is_nvn2(ctl);
+        uint32_t length = CG_SHADER_NVN1_CONTROL_SIZE;
+        if (nvn2) {
+            length = mem_guest_ok((uint64_t)(uintptr_t)ctl, CG_SHADER_CONTROL_SIZE) ? CG_SHADER_CONTROL_SIZE : 0xc0;
+        } else if (memcmp(ctl + NVN_GEOMETRY_CONTROL_OFFSET, "TKGSMETA", 8)) {
             uint32_t field;
             memcpy(&field, ctl + 0x20, 4);
-            if (field >= 0x100 && field <= 0x880) length = field;
+            if (field >= 0x100 && field <= CG_SHADER_NVN1_CONTROL_SIZE) length = field;
         }
-        if (!owned && !(owned = calloc((size_t)n, 0x880))) goto fail;
-        memcpy(owned + (size_t)i * 0x880, ctl, length);
-        next[i].control = owned + (size_t)i * 0x880;
-        uint16_t stage;
-        memcpy(&stage, ctl + 0x56, 2);
-        if (gfx_shader_is_nvn2(ctl) && stage == NVN_SHADER_STAGE_COMPUTE) {   // (its c0 layout, gfx_core.c put_c0)
-            Nvn2C0Layout l;
-            cg_nvn2_c0_layout(next[i].control, &l);
-            if (!cg_nvn2_c0_layout_agrees(&l))
-                rt_log("nvn: compute program %p: its c0 layout ends at %#x, its control section says %#x", (const void *)code,
-                       l.end, l.control_end);
+        uint32_t end = 0;
+        memcpy(&end, ctl + (nvn2 ? 0x44 : 0x704), 4);
+        if (!end || end > (16u << 20) || !mem_guest_ok(next[i].data, end)) {
+            rt_log("nvn: ProgramSetShaders stage %d: unreadable shader code at %p (%#x bytes)", i,
+                   (const void *)code, end);
+            return 0;
         }
+        if (!nvn2 && !memcmp(ctl + NVN_GEOMETRY_CONTROL_OFFSET, "TKGSMETA", 8) &&
+            nvn_geometry_control_get(ctl, length, code, end, NULL) != 1) return 0;
+        lengths[i] = length;
+        ends[i] = end;
+        total += (end + 15) & ~15u;
     }
-    uint8_t *code_copy = NULL;
-    if (nvn_prog_own_code) {   // (the end of each stage's code area, as the back end reads it: gfx_core.c bind_program)
-        uint64_t ends[6] = {0}, total = 0;
+    // Guest code and controls can both be reused before the first bind reaches the renderer.
+    ProgShaderStorage *storage = n ? calloc(1, sizeof *storage + total) : NULL;
+    if (n && !storage) return 0;
+    if (storage) {
+        storage->refs = 1;
+        uint8_t *at = storage->bytes + (size_t)n * CG_SHADER_NVN1_CONTROL_SIZE;
         for (int i = 0; i < n; i++) {
-            const uint8_t *ctl = next[i].control;
-            uint32_t end = 0;
-            if (ctl && next[i].data) memcpy(&end, ctl + (gfx_shader_is_nvn2(ctl) ? 0x44 : 0x704), 4);
-            if (end && end <= (1u << 20) && mem_guest_ok(next[i].data, end)) ends[i] = end, total += (end + 15) & ~15u;
-        }
-        if (total && (code_copy = malloc(total))) {
-            uint64_t at = 0;
-            for (int i = 0; i < n; i++) {
-                if (!ends[i]) continue;
-                memcpy(code_copy + at, (const void *)(uintptr_t)next[i].data, ends[i]);
-                next[i].data = (uint64_t)(uintptr_t)(code_copy + at);
-                at += (ends[i] + 15) & ~15u;
+            if (!ends[i]) continue;
+            uint8_t *ctl = storage->bytes + (size_t)i * CG_SHADER_NVN1_CONTROL_SIZE;
+            memcpy(ctl, next[i].control, lengths[i]);
+            memcpy(at, (const void *)(uintptr_t)next[i].data, ends[i]);
+            next[i].control = ctl;
+            next[i].data = (uint64_t)(uintptr_t)at;
+            at += (ends[i] + 15) & ~15u;
+            uint16_t stage;
+            memcpy(&stage, ctl + 0x56, 2);
+            if (gfx_shader_is_nvn2(ctl) && stage == NVN_SHADER_STAGE_COMPUTE) {
+                Nvn2C0Layout l;
+                cg_nvn2_c0_layout(ctl, &l);
+                if (!cg_nvn2_c0_layout_agrees(&l))
+                    rt_log("nvn: compute program %p: its c0 layout ends at %#x, its control section says %#x",
+                           (const void *)(uintptr_t)sd[i].data, l.end, l.control_end);
             }
         }
     }
     // Prepare first: sd may alias the old stage list or its owned controls.
-    // The back end drains replay before the old snapshot is freed.
     prog_release(o);
     o->nstage = (uint32_t)n;
     memcpy(o->sd, next, sizeof next);
-    o->owned_control = owned;
-    o->owned_code = code_copy;
+    o->shaders = storage;
     o->serial = nvn_new_serial();
     NVN_LOG("ProgramSetShaders %p n=%d data0=%#llx", (void *)o, n, n ? (unsigned long long)next[0].data : 0ull);
     return 1;
-fail:
-    free(owned);
-    return 0;
 }
 // NVNboolean nvnProgramSetShaders(NVNprogram *p, int n, const NVNshaderData *sd)
 NVN_API(nvnProgramSetShaders) {

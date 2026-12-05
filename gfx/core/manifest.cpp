@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -287,27 +288,58 @@ uint64_t manifest_counts(Manifest *m, uint64_t *draws) {
 
 static std::string stage_path(const std::string &dir, const uint8_t h[16]) { return dir + "/stages/" + hex16(h) + ".bin"; }
 
-void manifest_program(Manifest *m, const Program *p, uint64_t first_ms, bool write_stages) {
+static const char *read_stage(const std::string &path, const uint8_t hash[16], StageBin &stage) {
+    uint64_t n = 0;
+    std::unique_ptr<uint8_t, decltype(&free)> bytes(plat_file_read(path.c_str(), &n), free);
+    if (!bytes) return "cannot read stage";
+    const uint8_t *b = bytes.get();
+    uint32_t hdr[3];
+    if (n < 32 || memcmp(b, "CGSTAGE1", 8)) return "invalid stage header";
+    memcpy(hdr, b + 8, sizeof hdr);
+    if (hdr[0] >= CG_PROG_SLOTS || 32ull + hdr[1] + hdr[2] != n) return "invalid stage slot or size";
+    stage.stage = hdr[0];
+    stage.control.assign(b + 32, b + 32 + hdr[1]);
+    stage.code.assign(b + 32 + hdr[1], b + n);
+    return stage_record_matches(stage, hash) ? nullptr : "stage bytes do not match key";
+}
+
+static bool write_stage(const std::string &path, const uint8_t hash[16], const StageBin &stage, void (*log)(const char *)) {
+    const auto report = [&](const char *why) {
+        const std::string line = "core: manifest: " + std::string(why) + " (" + path + ")";
+        if (log) log(line.c_str());
+        else fprintf(stderr, "%s\n", line.c_str());
+    };
+    if (!stage_record_matches(stage, hash)) {
+        report("refusing to write stage bytes that do not match key");
+        return false;
+    }
+    if (plat_file_exists(path.c_str())) {
+        StageBin existing;
+        const char *why = read_stage(path, hash, existing);
+        if (!why && existing.stage == stage.stage) return true;
+        report(why ? why : "stage slot does not match");
+        if (!why) return false;
+    }
+    std::vector<uint8_t> f(32);
+    const uint32_t hdr[] = {stage.stage, (uint32_t)stage.control.size(), (uint32_t)stage.code.size()};
+    memcpy(f.data(), "CGSTAGE1", 8);
+    memcpy(f.data() + 8, hdr, sizeof hdr);
+    f.insert(f.end(), stage.control.begin(), stage.control.end());
+    f.insert(f.end(), stage.code.begin(), stage.code.end());
+    if (plat_file_write_cache(path.c_str(), f.data(), f.size())) return true;
+    report("could not write stage");
+    return false;
+}
+
+void manifest_program(Manifest *m, const Program *p, uint64_t first_ms) {
     if (!m) return;
-    char b[64];
-    snprintf(b, sizeof b, " %d", p->depth_zero ? 1 : 0);
-    std::string line = "P " + hex16(p->hash) + b;
+    std::string line = "P " + hex16(p->hash) + (p->depth_zero ? " 1" : " 0");
     for (int s = 0; s < CG_PROG_SLOTS; s++) {
         const StageBin &sb = p->st[s];
         if (!sb.present) continue;
-        snprintf(b, sizeof b, " %d:", s);
-        line += b + hex16(p->stage_hash[s]);
-        if (!write_stages) continue;
-        std::string path = stage_path(m->dir, p->stage_hash[s]);
-        if (plat_file_exists(path.c_str())) continue;
-        std::vector<uint8_t> f(32);
-        const uint32_t hdr[4] = {(uint32_t)s, (uint32_t)sb.control.size(), (uint32_t)sb.code.size(), 0};
-        memcpy(f.data(), "CGSTAGE1", 8), memcpy(f.data() + 8, hdr, 16);
-        f.resize(8 + 16 + 8);   // (the header: magic, the four words, 8 bytes of zeros)
-        f.insert(f.end(), sb.control.begin(), sb.control.end());
-        f.insert(f.end(), sb.code.begin(), sb.code.end());
-        if (!plat_file_write_cache(path.c_str(), f.data(), f.size()))
-            mlog(m, "core: manifest: could not write %s", path.c_str());
+        const auto *hash = p->stage_hash[s];
+        if (!write_stage(stage_path(m->dir, hash), hash, sb, m->log)) return;
+        line += " " + std::to_string(s) + ":" + hex16(hash);
     }
     plat_mutex_lock(&m->m);
     m->programs += remember(m->lines, line, first_ms, &m->pending);
@@ -405,20 +437,89 @@ static std::string dir_of(const char *path) {
 }
 
 int manifest_stage_load(const char *manifest_path, const uint8_t hash[16], uint32_t *stage, std::vector<uint8_t> *control,
-                        std::vector<uint8_t> *code) {
-    uint64_t n = 0;
-    uint8_t *b = plat_file_read(stage_path(dir_of(manifest_path), hash).c_str(), &n);
-    if (!b) return 0;
-    uint32_t hdr[4];
-    int ok = n >= 32 && !memcmp(b, "CGSTAGE1", 8);
-    if (ok) memcpy(hdr, b + 8, 16), ok = hdr[0] < CG_PROG_SLOTS && 32ull + hdr[1] + hdr[2] == n;
-    if (ok) {
-        *stage = hdr[0];
-        control->assign(b + 32, b + 32 + hdr[1]);
-        code->assign(b + 32 + hdr[1], b + n);
+                        std::vector<uint8_t> *code, const char **why) {
+    const std::string path = stage_path(dir_of(manifest_path), hash);
+    StageBin bin;
+    if (const char *error = read_stage(path, hash, bin)) {
+        if (why) *why = error;
+        else fprintf(stderr, "core: manifest: %s (%s)\n", error, path.c_str());
+        return 0;
     }
-    free(b);
-    return ok;
+    *stage = bin.stage;
+    *control = std::move(bin.control);
+    *code = std::move(bin.code);
+    return 1;
+}
+
+enum class StageCopy { ok, rejected, write_failed };
+
+static StageCopy copy_program_stages(const std::string &from, const std::string &to, const ManifestProgram &mp,
+                                     const std::unordered_set<std::string> &excluded) {
+    StageBin stages[CG_PROG_SLOTS];
+    for (int s = 0; s < CG_PROG_SLOTS; ++s) {
+        if (!(mp.present >> s & 1)) continue;
+        const auto *hash = mp.stage_hash[s];
+        if (excluded.count(hex16(hash))) {
+            fprintf(stderr, "core: manifest: excluded stage %s in program %s\n", hex16(hash).c_str(), hex16(mp.hash).c_str());
+            return StageCopy::rejected;
+        }
+        const std::string source = stage_path(from, hash);
+        const char *why = read_stage(source, hash, stages[s]);
+        if (why || stages[s].stage != (uint32_t)s) {
+            fprintf(stderr, "core: manifest: %s (%s)\n", why ? why : "stage slot does not match", source.c_str());
+            return StageCopy::rejected;
+        }
+    }
+    for (int s = 0; s < CG_PROG_SLOTS; ++s) {
+        if (!(mp.present >> s & 1)) continue;
+        const auto *hash = mp.stage_hash[s];
+        if (!write_stage(stage_path(to, hash), hash, stages[s], nullptr)) return StageCopy::write_failed;
+    }
+    return StageCopy::ok;
+}
+
+bool manifest_sanitize(const char *path, const char *out_dir, const std::vector<std::string> &excluded,
+                       size_t &programs, size_t &draws, std::string &why) {
+    const std::string dest(out_dir), output = dest + "/manifest.txt";
+    if (plat_file_exists(output.c_str())) {
+        why = output + " already exists";
+        return false;
+    }
+    ManifestData data;
+    if (manifest_read(path, &data) != 1) {
+        why = std::string(path) + " is not a readable manifest of this version";
+        return false;
+    }
+    plat_file_mkdir_p((dest + "/stages").c_str());
+    const std::string source = dir_of(path);
+    const std::unordered_set<std::string> denied(excluded.begin(), excluded.end());
+    std::unordered_set<std::string> kept;
+    Times lines;
+    std::string text = std::string(kHeader) + "\n";
+    for (const auto &p : data.programs) {
+        const auto copied = copy_program_stages(source, dest, p, denied);
+        if (copied == StageCopy::rejected) continue;
+        if (copied == StageCopy::write_failed) {
+            why = "cannot write stages in " + dest;
+            return false;
+        }
+        std::string program = hex16(p.hash);
+        kept.insert(program);
+        std::string line = "P " + program + (p.depth_zero ? " 1" : " 0");
+        for (int s = 0; s < CG_PROG_SLOTS; ++s)
+            if (p.present >> s & 1) line += " " + std::to_string(s) + ":" + hex16(p.stage_hash[s]);
+        remember(lines, line, p.first_ms, &text);
+    }
+    for (const auto &d : data.draws) {
+        const std::string program = hex16(d.program);
+        if (!kept.count(program)) continue;
+        remember(lines, "D " + program + " " + drawkey_text(d.k), d.first_ms, &text);
+        ++draws;
+    }
+    programs = kept.size();
+    if (plat_file_write_cache(output.c_str(), text.data(), text.size())) return true;
+    why = "cannot write " + output;
+    return false;
 }
 
 long manifest_merge(const char *out_dir, const char *const *in, int n, std::string *why) {
@@ -441,7 +542,7 @@ long manifest_merge(const char *out_dir, const char *const *in, int n, std::stri
         }
     }
     std::string add;
-    long added = 0;
+    long added = 0, rejected = 0;
     for (int i = 0; i < n; i++) {
         uint8_t *t = plat_file_read(in[i], &sz);
         if (!t) {
@@ -453,18 +554,9 @@ long manifest_merge(const char *out_dir, const char *const *in, int n, std::stri
             ManifestProgram mp;
             ManifestDraw md;
             if (!parse_program(line, &mp) && !parse_draw(line, &md)) return;   // (malformed: not carried over)
-            if (line[0] == 'P') {   // its stages' binaries along
-                for (size_t at = line.find(':'); at != std::string::npos; at = line.find(':', at + 1)) {
-                    uint8_t h[16];
-                    if (!unhex16(line.c_str() + at + 1, h)) continue;
-                    std::string to = stage_path(od, h);
-                    if (plat_file_exists(to.c_str())) continue;
-                    uint64_t bn = 0;
-                    if (uint8_t *b = plat_file_read(stage_path(src, h).c_str(), &bn)) {
-                        plat_file_write_cache(to.c_str(), b, bn);
-                        free(b);
-                    }
-                }
+            if (line[0] == 'P' && copy_program_stages(src, od, mp, {}) != StageCopy::ok) {
+                ++rejected;
+                return;
             }
             added += remember(have, line, ms, &add);
         });
@@ -480,6 +572,7 @@ long manifest_merge(const char *out_dir, const char *const *in, int n, std::stri
         }
         fclose(f);
     }
+    if (why && rejected) *why += (why->empty() ? "" : "; ") + std::to_string(rejected) + " programs rejected";
     return added;
 }
 

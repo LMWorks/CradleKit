@@ -15,6 +15,7 @@
 //   x_core_prebuild export-bank <cache-dir> <bank-dir>
 //   x_core_prebuild import-bank <bank-dir> <cache-dir>
 //   x_core_prebuild merge <out-dir> <manifest>...     the union of several runs' manifests (their stages copied along)
+//   x_core_prebuild sanitize <manifest> <out-dir> [<stage-hash>...]
 //   x_core_prebuild list <manifest>                   what a manifest holds
 //
 // build runs the prebuild in a child process of itself and starts it again when it dies (a driver crash on one
@@ -43,24 +44,9 @@ extern char **environ;
 #include "shader/cg_shader_cache.h"
 #include "cradlegfx/core.h"
 #include "cradlegfx/driver.h"
-#include "cradleio/cio_window.h"
 #include "platform.h"
+#include "core_window_stubs.h"
 
-// The core draws offscreen here; io/ is not linked (tools/build.py): these stand in for io/window's entry points
-extern "C" {
-__attribute__((weak)) int cio_window_init(const CioWindowConfig *cfg) { (void)cfg; return 0; }
-__attribute__((weak)) int cio_window_main_thread(void) { return 0; }
-__attribute__((weak)) int cio_window_vk_extensions(const char **out, int max) { (void)out, (void)max; return 0; }
-__attribute__((weak)) int cio_window_open(void) { return 0; }
-__attribute__((weak)) VkSurfaceKHR cio_window_surface(VkInstance i, VkPhysicalDevice p, uint32_t f) {
-    (void)i, (void)p, (void)f;
-    return VK_NULL_HANDLE;
-}
-__attribute__((weak)) void cio_window_size(int *w, int *h) { *w = 0, *h = 0; }
-__attribute__((weak)) void cio_window_mark_dirty(void) {}
-__attribute__((weak)) int cio_window_take_dirty(void) { return 0; }
-__attribute__((weak)) void cio_window_presented(void) {}
-}
 
 namespace {
 
@@ -85,6 +71,7 @@ int usage() {
             "       x_core_prebuild export-bank <cache-dir> <bank-dir>\n"
             "       x_core_prebuild import-bank <bank-dir> <cache-dir>\n"
             "       x_core_prebuild merge <out-dir> <manifest>...\n"
+            "       x_core_prebuild sanitize <manifest> <out-dir> [<stage-hash>...]\n"
             "       x_core_prebuild list <manifest>\n");
     return 2;
 }
@@ -114,9 +101,9 @@ int list(const char *path) {
         for (int s = 0; s < CG_PROG_SLOTS; s++) {
             uint32_t st;
             std::vector<uint8_t> c, k;
-            if (p.present >> s & 1) missing += !cg::manifest_stage_load(path, p.stage_hash[s], &st, &c, &k);
+            if (p.present >> s & 1) missing += !cg::manifest_stage_load(path, p.stage_hash[s], &st, &c, &k) || st != (uint32_t)s;
         }
-    printf("%s: %zu programs (%zu stage binaries missing), %zu draw states, %d malformed lines\n", path, md.programs.size(),
+    printf("%s: %zu programs (%zu stage binaries missing or invalid), %zu draw states, %d malformed lines\n", path, md.programs.size(),
            missing, md.draws.size(), md.malformed);
     return 0;
 }
@@ -132,6 +119,24 @@ int merge(int argc, char **argv) {
     }
     printf("x_core_prebuild: %ld lines added to %s/manifest.txt%s%s\n", n, argv[2], why.empty() ? "" : "; ", why.c_str());
     return why.empty() ? 0 : 1;
+}
+
+int sanitize(int argc, char **argv) {
+    if (argc < 4) return usage();
+    std::vector<std::string> excluded;
+    for (int i = 4; i < argc; ++i) {
+        uint8_t hash[16];
+        if (strlen(argv[i]) != 32 || !cg::unhex16(argv[i], hash)) return usage();
+        excluded.push_back(cg::hex16(hash));
+    }
+    size_t programs = 0, draws = 0;
+    std::string why;
+    if (!cg::manifest_sanitize(argv[2], argv[3], excluded, programs, draws, why)) {
+        fprintf(stderr, "x_core_prebuild: %s\n", why.c_str());
+        return 2;
+    }
+    printf("x_core_prebuild: kept %zu programs and %zu draw states in %s/manifest.txt\n", programs, draws, argv[3]);
+    return 0;
 }
 
 // The prebuild itself, in this process
@@ -440,6 +445,7 @@ int main(int argc, char **argv) {
     if (cmd == "query") return query(argc, argv);
     if (cmd == "translate") return translate(argc, argv);
     if (cmd == "export-bank" || cmd == "import-bank") return copy_bank(argc, argv);
+    if (cmd == "sanitize") return sanitize(argc, argv);
     if (cmd == "merge") return merge(argc, argv);
     if (cmd == "list" && argc == 3) return list(argv[2]);
     return usage();

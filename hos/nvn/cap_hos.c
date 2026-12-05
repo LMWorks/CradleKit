@@ -591,9 +591,6 @@ int hos_cap_replay(int argc, char **argv) {
     // pages unreadable, and the NVN front end then read a shader's control section short (its last 0x18 bytes left
     // zero: every program differed from the recorded run's)
     mem_capture_replay();
-    // Each program keeps its code as SetShaders had it (nvn_api_obj.c), which the capture recorded with the call
-    extern int nvn_prog_own_code;
-    nvn_prog_own_code = 1;
     r_argc = argc, r_argv = argv;
 #ifdef __APPLE__
     // AppKit runs the window's events on the process's main thread only (boot.c rt_boot): with a window, the replay

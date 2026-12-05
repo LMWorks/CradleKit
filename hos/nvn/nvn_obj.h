@@ -86,12 +86,15 @@ typedef struct { NVNdevice *dev; samp_par p; } samp_builder_t;                  
 typedef struct { uint32_t magic; samp_par p; } samp_t;                                        FITS(samp_t, NVNsampler);
 _Static_assert(sizeof(samp_par) == 44, "TOTK sampler parameters");
 
+typedef struct { uint32_t refs; _Alignas(16) uint8_t bytes[]; } ProgShaderStorage;
+void nvn_program_storage_retain(ProgShaderStorage *storage);
+void nvn_program_storage_release(ProgShaderStorage *storage);
+
 typedef struct {
     uint32_t magic, nstage;
     NVNshaderData sd[6];
     uint64_t serial;                    // back-end resolved-result key
-    uint8_t *owned_control;             // host-tagged portable controls, retained until replay releases this program
-    uint8_t *owned_code;                // a capture replay (nvn_prog_own_code): the stages' code areas, copied
+    ProgShaderStorage *shaders;        // immutable control and code, shared with bound slots
 } prog_t;                                                                                FITS(prog_t, NVNprogram);
 _Static_assert(sizeof(prog_t) <= 0xa0, "NVN2 program allocation stride");
 

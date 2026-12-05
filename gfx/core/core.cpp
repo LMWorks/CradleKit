@@ -165,7 +165,10 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
         for (int s = 0; s < CG_PROG_SLOTS; s++) {
             if (!(mp.present >> s & 1)) continue;
             uint32_t st = 0;
-            if (!manifest_stage_load(path, mp.stage_hash[s], &st, &ctl[s], &code[s]) || st != (uint32_t)s) {
+            const char *why = nullptr;
+            if (!manifest_stage_load(path, mp.stage_hash[s], &st, &ctl[s], &code[s], &why) || st != (uint32_t)s) {
+                core_log(c, "core: prebuild: rejected program %s stage %d (%s): %s", h.c_str(), s,
+                         hex16(mp.stage_hash[s]).c_str(), why ? why : "stage slot does not match");
                 missing = 1;
                 break;
             }

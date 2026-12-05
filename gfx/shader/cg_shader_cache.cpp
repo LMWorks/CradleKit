@@ -4,6 +4,7 @@
 #include "cg_shader_int.h"
 #include "platform.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 
@@ -122,8 +123,9 @@ void checksum(const uint8_t *key, const uint8_t *bytes, size_t size, uint8_t *ou
     hash.finish(out);
 }
 
-bool read_entry(const std::string &path, const uint8_t *key, std::vector<uint8_t> &buf) {
+bool read_entry(const std::string &path, const uint8_t *key, std::vector<uint8_t> &buf, bool *found = nullptr) {
     std::unique_ptr<PlatFile, decltype(&plat_file_close)> file(plat_file_open(path.c_str()), plat_file_close);
+    if (found) *found = bool(file);
     PlatFileId id{};
     if (!file || !plat_file_id(file.get(), &id) || id.size < header_size || id.size > max_entry_size) return false;
     const size_t n = size_t(id.size);
@@ -139,13 +141,22 @@ bool read_entry(const std::string &path, const uint8_t *key, std::vector<uint8_t
 
 CgShaderResult *load(const std::string &path, const uint8_t *key, const uint8_t *stage_key) {
     std::vector<uint8_t> buf;
-    if (!read_entry(path, key, buf)) return nullptr;
-    auto result = std::make_unique<CgShaderResult>();
-    DiskReader reader{buf.data() + header_size, buf.size() - header_size};
-    return restore(reader, *result, stage_key) ? result.release() : nullptr;
+    bool found = false;
+    if (read_entry(path, key, buf, &found)) {
+        auto result = std::make_unique<CgShaderResult>();
+        DiskReader reader{buf.data() + header_size, buf.size() - header_size};
+        if (restore(reader, *result, stage_key)) return result.release();
+    }
+    if (found) fprintf(stderr, "core: translation bank: rejected invalid entry %s\n", path.c_str());
+    return nullptr;
 }
 
-bool save(const std::string &path, const uint8_t *key, const CgShaderResult &result) {
+bool save(const std::string &path, const uint8_t *key, const uint8_t *stage_key, const CgShaderResult &result) {
+    if (std::memcmp(result.refl.key, stage_key, CG_SHADER_KEY_SIZE)) {
+        fprintf(stderr, "core: translation bank: refusing to write a result whose inputs do not match its key (%s)\n",
+                path.c_str());
+        return false;
+    }
     if (result.spirv.size() > max_entry_size / sizeof(uint32_t)) return false;
     DiskWriter ar;
     ar.raw(magic, sizeof magic);
@@ -173,6 +184,7 @@ bool copy_translation_bank(const std::string &source, const std::string &destina
             std::vector<uint8_t> entry;
             if (!read_entry(c.source + "/" + name, nullptr, entry) ||
                 hex(entry.data() + sizeof magic) + ".bin" != name) {
+                fprintf(stderr, "core: translation bank: rejected invalid entry %s/%s\n", c.source.c_str(), name);
                 ++c.stats.rejected;
                 return 1;
             }
@@ -222,7 +234,7 @@ CgShaderStatus TranslationCache::translate(const CgShaderCode *code, const CgSha
     const CgShaderStatus status = shader_disk_translate(code, info, answers, count, out);
     if (status == CG_SHADER_OK) {
         try {
-            if (save(path, key, **out)) writes.fetch_add(1, std::memory_order_relaxed);
+            if (save(path, key, stage_key, **out)) writes.fetch_add(1, std::memory_order_relaxed);
             else write_failures.fetch_add(1, std::memory_order_relaxed);
         } catch (const std::bad_alloc &) {
             write_failures.fetch_add(1, std::memory_order_relaxed);

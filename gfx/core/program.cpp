@@ -64,7 +64,7 @@ static uint32_t u32_at(const std::vector<uint8_t> &v, size_t off) {
     return x;
 }
 
-// Keep the recorded upper bound, but ignore padding in legacy manifest records.
+// Ignore control padding supplied by older callers or manifests.
 static CgShaderCode shader_code(const StageBin &bin) {
     uint32_t size = (uint32_t)bin.control.size();
     if (u32_at(bin.control, 4) == 0xc9) {
@@ -74,6 +74,37 @@ static CgShaderCode shader_code(const StageBin &bin) {
         if (declared >= 0x760 && declared < CG_SHADER_NVN1_CONTROL_SIZE) size = std::min(size, declared);
     }
     return {bin.control.data(), bin.code.data(), (uint32_t)bin.code.size(), size};
+}
+
+static uint32_t shader_end(const StageBin &bin) {
+    return u32_at(bin.control, u32_at(bin.control, 4) == 0xc9 ? 0x44 : 0x704);
+}
+
+// CGSTAGE1 used the raw payload hash for padded controls the shader API did not recognize.
+void stage_record_key(const StageBin &bin, uint8_t hash[16]) {
+    const CgShaderCode code = {bin.control.data(), bin.code.data(), (uint32_t)bin.code.size(),
+                               (uint32_t)bin.control.size()};
+    uint8_t key[CG_SHADER_KEY_SIZE];
+    if (bin.control.empty() || shader_end(bin) != code.code_size || !cg_shader_key(&code, key)) {
+        std::vector<uint8_t> bytes(bin.control);
+        bytes.insert(bytes.end(), bin.code.begin(), bin.code.end());
+        fnv32(key, bytes.data(), bytes.size(), 0x5354414745424e31ull);   // "STAGEBN1"
+    }
+    memcpy(hash, key, 16);
+}
+
+bool stage_record_matches(const StageBin &bin, const uint8_t hash[16]) {
+    uint8_t actual[16];
+    stage_record_key(bin, actual);
+    if (!memcmp(actual, hash, 16)) return true;
+
+    // Some legacy records used the translator key and stored a zero-padded control.
+    const CgShaderCode code = shader_code(bin);
+    if (code.control_size == bin.control.size() ||
+        std::any_of(bin.control.begin() + code.control_size, bin.control.end(), [](uint8_t b) { return b != 0; }))
+        return false;
+    uint8_t key[CG_SHADER_KEY_SIZE];
+    return shader_end(bin) == code.code_size && cg_shader_key(&code, key) && !memcmp(key, hash, 16);
 }
 
 // One translation of a stage's code (from src) into b; 0 with why set when it fails
@@ -363,15 +394,12 @@ uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_
         uint32_t cs = s.control_size ? s.control_size : CG_SHADER_NVN1_CONTROL_SIZE;
         b.control.assign(s.control, s.control + cs);
         b.code.assign(s.code, s.code + s.code_size);
-        if (u32_at(b.control, 4) == 0xc9) {   // NVN 2: c1 from +0x40 to +0x44
-            b.c1_off = u32_at(b.control, 0x40);
-            uint32_t end = u32_at(b.control, 0x44);
-            b.c1_size = end > b.c1_off && end <= s.code_size ? end - b.c1_off : 0;
-        } else {   // NVN 1: c1 from +0x700 to +0x704
-            b.c1_off = u32_at(b.control, 0x700);
-            uint32_t end = u32_at(b.control, 0x704);
-            b.c1_size = end > b.c1_off && end <= s.code_size ? end - b.c1_off : 0;
-        }
+        const CgShaderCode input = shader_code(b);
+        b.control.resize(input.control_size);
+        const uint32_t end = shader_end(b);
+        if (end && end < b.code.size()) b.code.resize(end);
+        b.c1_off = u32_at(b.control, u32_at(b.control, 4) == 0xc9 ? 0x40 : 0x700);
+        b.c1_size = end > b.c1_off && end <= b.code.size() ? end - b.c1_off : 0;
     }
     // Its identity: each stage's key (SHA-256 of what the translation reads; the bytes themselves when the control
     // section is not NVN's), then the stages and the depth mode. The first six stages' keys and the depth mode as they
@@ -383,15 +411,8 @@ uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_
     for (int s = 0; s < CG_PROG_SLOTS; s++) {
         StageBin &b = p->st[s];
         if (!b.present) continue;
-        uint8_t key[CG_SHADER_KEY_SIZE];
-        CgShaderCode code = {b.control.data(), b.code.data(), (uint32_t)b.code.size(), (uint32_t)b.control.size()};
-        if (!cg_shader_key(&code, key)) {
-            std::vector<uint8_t> all(b.control);
-            all.insert(all.end(), b.code.begin(), b.code.end());
-            fnv32(key, all.data(), all.size(), 0x5354414745424e31ull);   // "STAGEBN1"
-        }
-        memcpy(p->stage_hash[s], key, 16);
-        memcpy(ids + (s < 6 ? 16 * s : 6 * 16 + 4 + 16 * (s - 6)), key, 16);
+        stage_record_key(b, p->stage_hash[s]);
+        memcpy(ids + (s < 6 ? 16 * s : 6 * 16 + 4 + 16 * (s - 6)), p->stage_hash[s], 16);
         ext |= s >= 6;
     }
     ids[6 * 16] = (uint8_t)p->depth_zero;
@@ -409,7 +430,7 @@ uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_
         plat_mutex_unlock(&ps->m);
         if (observe) {
             uint64_t ms = replay_ms ? *replay_ms : manifest_elapsed_ms(ps->cfg.manifest);
-            manifest_program(ps->cfg.manifest, p, ms, false);
+            manifest_program(ps->cfg.manifest, p, ms);
         }
         delete p;
         return id;

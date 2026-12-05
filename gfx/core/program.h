@@ -28,6 +28,9 @@ struct StageBin {
     CgShaderStageInfo info{};       // what it was translated with (a typed pixel stage starts from it: stage_typed)
 };
 
+void stage_record_key(const StageBin &bin, uint8_t hash[16]);
+bool stage_record_matches(const StageBin &bin, const uint8_t hash[16]);
+
 struct TexelSlot { uint32_t stage, bank, offset; };
 
 struct Program {

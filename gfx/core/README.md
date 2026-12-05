@@ -502,6 +502,11 @@ what a prebuild can hand over. A program whose build took a process down is neve
   driver switches, `MESA_SHADER_CACHE_DIR=<out-dir>/mesa-cache`, the 4 GB limit) and `MESA_DISK_CACHE_DATABASE=1`,
   the console's format. It runs the prebuild in a child process and starts it again when it dies, the fault tables
   naming what it was building. `x_core_prebuild list` says what a manifest holds.
+- Stage files are checked against their keys when recorded, copied, and loaded. To make a clean copy of a
+  recording, run `x_core_prebuild sanitize <manifest> <out-dir> [<stage-hash>...]`. It drops programs with
+  missing or mismatching stages, programs referring to any explicitly listed stage hashes, and their draws.
+  Use explicit hashes for bad code from older recordings that was already corrupt when it was hashed.
+
 - At startup, the core prebuilds the existing cache manifest on a low-priority background thread. Set
   `CgCoreConfig.prebuild` to `CG_PREBUILD_OFF` (HOS `CORE_PREBUILD=0`) to disable it.
   `CORE_PREBUILD=opening` selects entries first needed strictly before

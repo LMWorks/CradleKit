@@ -13,6 +13,7 @@
 #include "core/manifest.h"
 #include "core/program.h"
 #include "platform.h"
+#include "core_window_stubs.h"
 
 using namespace cg;
 
@@ -66,7 +67,7 @@ Program *program(uint8_t seed, int depth) {
         b.present = 1, b.stage = (uint32_t)s;
         b.control.assign(0x40 + s, (uint8_t)(seed + s));
         b.code.assign(0x100 + 3 * s, (uint8_t)(seed ^ 0x5a));
-        memset(p->stage_hash[s], seed + 1 + s, 16);
+        stage_record_key(b, p->stage_hash[s]);
     }
     return p;
 }
@@ -128,6 +129,39 @@ void write_read(const std::string &dir) {
     T_EQ_U64(manifest_read(path.c_str(), &md2), 1);
     T_EQ_U64(md2.malformed, 3);
     T_EQ_U64(md2.draws.size(), 2);
+}
+
+void mismatched_stage(const std::string &dir) {
+    Program *p = program(0x33, 1);
+    auto &stage = p->st[CG_STAGE_VS];
+    auto *hash = p->stage_hash[CG_STAGE_VS];
+    Manifest *m = manifest_open(dir.c_str(), quiet);
+    stage.code[0] ^= 1;
+    manifest_program(m, p, 1);
+    T_EQ_U64(manifest_counts(m, nullptr), 0);
+    const std::string binary = dir + "/stages/" + hex16(hash) + ".bin";
+    T_CHECK(!plat_file_exists(binary.c_str()));
+    stage.code[0] ^= 1;
+    manifest_program(m, p, 1);
+    T_EQ_U64(manifest_counts(m, nullptr), 1);
+
+    auto bytes = file(binary);
+    T_CHECK(!bytes.empty());
+    if (!bytes.empty()) {
+        bytes.back() ^= 1;
+        T_CHECK(plat_file_write(binary.c_str(), bytes.data(), bytes.size()));
+        const std::string path = dir + "/manifest.txt";
+        uint32_t slot;
+        std::vector<uint8_t> ctl, code;
+        const char *why = nullptr;
+        T_CHECK(!manifest_stage_load(path.c_str(), hash, &slot, &ctl, &code, &why));
+        T_CHECK(why && strstr(why, "do not match key"));
+        manifest_program(m, p, 1);
+        T_CHECK(manifest_stage_load(path.c_str(), hash, &slot, &ctl, &code));
+        T_CHECK(code == stage.code);
+    }
+    manifest_close(m);
+    delete p;
 }
 
 void versions(const std::string &dir) {
@@ -226,6 +260,7 @@ int main(void) {
     write_read(d + "/a");
     opening(d + "/opening");
     versions(d + "/v");
+    mismatched_stage(d + "/mismatch");
     merge(d + "/a", d + "/b", d + "/out");
     return T_DONE();
 }

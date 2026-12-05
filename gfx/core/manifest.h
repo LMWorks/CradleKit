@@ -30,7 +30,7 @@ Manifest *manifest_open(const char *cache_dir, void (*log)(const char *line));
 void manifest_close(Manifest *m);   // writes what is pending
 // Records a program (its stage binaries and its line): the build thread, before its translation
 uint64_t manifest_elapsed_ms(const Manifest *m);
-void manifest_program(Manifest *m, const Program *p, uint64_t first_ms, bool write_stages = true);
+void manifest_program(Manifest *m, const Program *p, uint64_t first_ms);
 // Records a draw state of the program with this hash (the drawing thread: a lookup; new lines wait for a flush)
 void manifest_draw(Manifest *m, const uint8_t program[16], const DrawKey &k);
 // Replay carries the source time and leaves the live draw lookup untouched.
@@ -66,12 +66,16 @@ struct ManifestItem {
 std::vector<ManifestItem> manifest_plan(const ManifestData &data, bool opening, uint64_t until_ms);
 // 1 read; 0 not a manifest of this version; -1 not readable
 int manifest_read(const char *path, ManifestData *out);
-// The binary of a stage (from the stages folder beside the manifest at path): 1 when found and whole
+// The binary of a stage (from the stages folder beside the manifest at path): 1 when verified against its key
 int manifest_stage_load(const char *manifest_path, const uint8_t hash[16], uint32_t *stage, std::vector<uint8_t> *control,
-                        std::vector<uint8_t> *code);
+                        std::vector<uint8_t> *code, const char **why = nullptr);
 // The union of the manifests at in[0..n) into out_dir's (made when missing), their stage binaries copied; the lines
 // added, -1 when out_dir's cannot be written
 long manifest_merge(const char *out_dir, const char *const *in, int n, std::string *why);
+
+// Write a filtered copy, retaining only programs with verified, non-excluded stages and their draw states.
+bool manifest_sanitize(const char *path, const char *out_dir, const std::vector<std::string> &excluded,
+                       size_t &programs, size_t &draws, std::string &why);
 
 // The draw key's line text (after "D <program> ") and back; 0 when the text is not one
 std::string drawkey_text(const DrawKey &k);

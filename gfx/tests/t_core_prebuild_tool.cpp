@@ -15,8 +15,11 @@
 extern char **environ;
 #endif
 
+#include "core/manifest.h"
+#include "core/program.h"
 #include "core/translation_profile.h"
 #include "platform.h"
+#include "core_window_stubs.h"
 #include "shader/cg_shader_cache.h"
 #include "shader/cg_shader_disk.h"
 #include "t.h"
@@ -125,11 +128,11 @@ int profile(const char *path, const char *kind) {
 }
 
 // Compare the shared entry materialized on this target with a translation made directly for it.
-int check_hit(const char *dir, const char *kind) {
+int check_hit(const char *dir, const char *kind, uint32_t size) {
     const auto caps = host(kind);
     if (!cg_shader_set_host(&caps)) return 1;
     TranslationCache cache(dir);
-    const auto ctl = control(0xc0);
+    const auto ctl = control(size);
     const auto code = stage(ctl);
     const CgShaderStageInfo info{};
     CgShaderResult *cached = nullptr, *direct = nullptr;
@@ -153,11 +156,91 @@ size_t entries(const std::string &dir) {
     return count;
 }
 
+std::string record_after_guest_overwrite(const std::string &dir) {
+    auto guest_control = control(CG_SHADER_CONTROL_SIZE);
+    const auto original_control = guest_control;
+    uint32_t guest_code[sizeof instructions / sizeof *instructions];
+    memcpy(guest_code, instructions, sizeof guest_code);
+    const CgStageCode input{slot, guest_control.data(), reinterpret_cast<const uint8_t *>(guest_code),
+                            sizeof guest_code, uint32_t(guest_control.size())};
+
+    auto *manifest = cg::manifest_open(dir.c_str(), nullptr);
+    TranslationCache cache(dir);
+    cg::ProgramsConfig cfg{};
+    cfg.depth_zero = 1;
+    cfg.manifest = manifest;
+    cfg.cache = &cache;
+    auto *programs = cg::programs_new(cfg);
+    const uint64_t first_ms = 10;   // Hold the build until the simulated guest overwrites both ranges.
+    auto *p = cg::programs_get(programs, cg::programs_add(programs, &input, 1, 1, &first_ms));
+    memset(guest_code, 0x10, sizeof guest_code);
+    memset(guest_control.data(), 0, guest_control.size());
+    T_CHECK(cg::programs_ready(programs, p, 1));
+    T_EQ_U64(cache.stats().writes, 1);
+    cg::programs_free(programs);
+    cg::manifest_close(manifest);
+
+    const std::string path = dir + "/manifest.txt";
+    cg::ManifestData md;
+    T_CHECK(cg::manifest_read(path.c_str(), &md) == 1 && md.programs.size() == 1);
+    if (md.programs.size() != 1) return {};
+    uint32_t actual_slot = UINT32_MAX;
+    std::vector<uint8_t> ctl, bytes;
+    T_CHECK(cg::manifest_stage_load(path.c_str(), md.programs[0].stage_hash[slot], &actual_slot, &ctl, &bytes));
+    T_CHECK(actual_slot == slot && ctl == original_control);
+    T_CHECK(bytes.size() == sizeof instructions && !memcmp(bytes.data(), instructions, sizeof instructions));
+    return path;
+}
+
+void reject_invalid_stage(const std::string &tool, const std::string &root, const std::string &manifest,
+                          const std::string &profile) {
+    cg::ManifestData md;
+    if (cg::manifest_read(manifest.c_str(), &md) != 1 || md.programs.size() != 1) {
+        T_CHECK(false);
+        return;
+    }
+    const std::string hash = cg::hex16(md.programs[0].stage_hash[slot]);
+    cg::DrawKey draw{};
+    auto *recording = cg::manifest_open(fs::path(manifest).parent_path().string().c_str(), nullptr);
+    cg::manifest_import_draw(recording, md.programs[0].hash, draw, 25);
+    cg::manifest_close(recording);
+
+    const std::string clean = root + "/clean";
+    T_EQ_U64(run(tool, {"sanitize", manifest, clean}), 0);
+    cg::ManifestData kept;
+    T_CHECK(cg::manifest_read((clean + "/manifest.txt").c_str(), &kept) == 1);
+    T_CHECK(kept.draws.size() == 1 && kept.draws[0].first_ms == 25);
+    T_EQ_U64(run(tool, {"translate", clean + "/manifest.txt", root + "/clean-bank", "--host", profile}), 0);
+    T_EQ_U64(entries(root + "/clean-bank"), 1);
+    const std::string path = (fs::path(manifest).parent_path() / "stages" / (hash + ".bin")).string();
+    uint64_t size = 0;
+    uint8_t *bytes = plat_file_read(path.c_str(), &size);
+    if (!bytes || !size) {
+        free(bytes);
+        T_CHECK(false);
+        return;
+    }
+    bytes[size - 1] ^= 1;
+    T_CHECK(plat_file_write(path.c_str(), bytes, size));
+    free(bytes);
+    const std::string bad = root + "/rejected";
+    T_EQ_U64(run(tool, {"translate", manifest, bad, "--host", profile}), 1);
+    T_EQ_U64(entries(bad), 0);
+    for (const auto &dir : {root + "/filtered", root + "/excluded"}) {
+        if (dir == root + "/excluded") T_EQ_U64(run(tool, {"sanitize", clean + "/manifest.txt", dir, hash}), 0);
+        else T_EQ_U64(run(tool, {"sanitize", manifest, dir}), 0);
+        cg::ManifestData filtered;
+        T_CHECK(cg::manifest_read((dir + "/manifest.txt").c_str(), &filtered) == 1 &&
+                filtered.programs.empty() && filtered.draws.empty());
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "profile")) return profile(argv[2], argv[3]);
-    if (argc == 4 && !strcmp(argv[1], "check-hit")) return check_hit(argv[2], argv[3]);
+    if ((argc == 4 || argc == 5) && !strcmp(argv[1], "check-hit"))
+        return check_hit(argv[2], argv[3], argc == 5 ? CG_SHADER_CONTROL_SIZE : 0xc0);
 
     const auto exe = fs::absolute(argv[0]);
     const std::string tool = (exe.parent_path() / ("x_core_prebuild" + exe.extension().string())).string();
@@ -189,6 +272,12 @@ int main(int argc, char **argv) {
     T_CHECK(plat_file_write((portable + "/" + translation_bank_dir + "/broken.bin").c_str(), "torn", 4));
     T_EQ_U64(run(tool, {"import-bank", portable, runtime}), 1);
     T_EQ_U64(entries(runtime), 3);
+
+    reject_invalid_stage(tool, root, fixture(root + "/tampered", 0xc0), a);
+    const std::string recorded = root + "/recorded", exported = root + "/exported";
+    T_CHECK(!record_after_guest_overwrite(recorded).empty());
+    T_EQ_U64(run(tool, {"export-bank", recorded, exported}), 0);
+    T_EQ_U64(run(exe.string(), {"check-hit", exported, "a", "full-control"}), 0);
 
     const std::string named = root + "/named";
     T_EQ_U64(run(tool, {"presets"}), 0);

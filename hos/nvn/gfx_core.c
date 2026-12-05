@@ -249,7 +249,7 @@ static void view_of(const view_t *v, int has, CgView *o) {
 // stage's header-only stage (CG_STAGE_MESH_PRIMITIVES: NVN 2's per-primitive output map, a graphics program header and
 // no code), bound and unbound with the mesh stage's bit
 #define PROG_SLOTS (CG_STAGES + 1)
-typedef struct { const uint8_t *control, *code; uint32_t end; int present; } StageSrc;
+typedef struct { const uint8_t *control, *code; uint32_t end; int present; ProgShaderStorage *storage; } StageSrc;
 static uint64_t bound_serial[PROG_SLOTS];
 static StageSrc bound_stage[PROG_SLOTS];
 static nvn_hmap combos = {.klen = 8 * PROG_SLOTS};   // serials per slot -> core program id + 1
@@ -261,6 +261,7 @@ static void bind_program(const prog_t *p, uint32_t bits) {
     for (int st = 0; st < PROG_SLOTS; st++) {
         if (!(bits & (1u << (st == CG_STAGE_MESH_PRIMITIVES ? CG_STAGE_MESH : st)))) continue;
         bound_serial[st] = 0;
+        nvn_program_storage_release(bound_stage[st].storage);
         memset(&bound_stage[st], 0, sizeof bound_stage[st]);
     }
     if (!p || !p->serial) return;
@@ -278,7 +279,9 @@ static void bind_program(const prog_t *p, uint32_t bits) {
         int slot = gfx_shader_is_nvn2(ctl) && st != CG_STAGE_CS && len <= CG_SHADER_HEADER_SIZE + 16 ? (int)CG_STAGE_MESH_PRIMITIVES : st;
         if (!(bits & (1u << (slot == CG_STAGE_MESH_PRIMITIVES ? CG_STAGE_MESH : st)))) continue;
         bound_serial[slot] = p->serial;
-        bound_stage[slot] = (StageSrc){ctl, code, end, 1};
+        nvn_program_storage_retain(p->shaders);
+        nvn_program_storage_release(bound_stage[slot].storage);
+        bound_stage[slot] = (StageSrc){ctl, code, end, 1, p->shaders};
     }
 }
 

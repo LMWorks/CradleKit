@@ -10,6 +10,8 @@
 #include "vk_int.h"
 #include "vk_vertex.h"
 #include "vk_snapshot.h"
+#include <algorithm>
+#include <unordered_set>
 #include "../submit_trace.h"
 
 namespace cg {
@@ -301,6 +303,39 @@ int buf_of(Vk *v, uint64_t addr, uint64_t size, VkBuffer *b, VkDeviceSize *off) 
     return 1;
 }
 
+// The binding state replayed by both the snapshot planner and the encoder.
+void apply_bindings(State &s, const CgRecHdr *h) {
+    const void *a = h + 1;
+    switch (h->op) {
+    case CG_REC_PROGRAM:   // (a compute program's binding leaves the draws' bound, and the other way round)
+        if (((const CgRecProgram *)a)->stages == CG_PROGRAM_COMPUTE) s.cprogram = ((const CgRecProgram *)a)->program;
+        else s.program = ((const CgRecProgram *)a)->program;
+        break;
+    case CG_REC_VBUF: {
+        const CgRecVbuf *r = (const CgRecVbuf *)a;
+        if (r->first >= 0 && r->n > 0)
+            for (int i = 0; i < r->n && i < CG_MAX_VERTEX && r->first + i < CG_MAX_VERTEX; i++) s.vb[r->first + i] = r->r[i];
+        break;
+    }
+    case CG_REC_UBO: {
+        const CgRecBuf *r = (const CgRecBuf *)a;
+        if ((unsigned)r->stage < CG_STAGES && (unsigned)r->index < CG_MAX_UBO) s.ubo[r->stage][r->index] = r->r, s.gen[r->stage]++;
+        break;
+    }
+    case CG_REC_CONST: {
+        const CgRecConst *k = (const CgRecConst *)a;
+        if ((unsigned)k->stage >= CG_STAGES || k->size > CG_CONST_MAX) break;
+        State::Inline *slot = &s.cbank[k->stage][0];
+        if (slot->bank != k->bank) slot = s.cbank[k->stage][1].bank == k->bank || slot->bank >= 0 ? &s.cbank[k->stage][1] : slot;
+        slot->bank = k->bank, slot->size = k->size;
+        memcpy(slot->data, k + 1, k->size);
+        s.gen[k->stage]++;
+        break;
+    }
+    default: break;
+    }
+}
+
 void apply(Enc &e, const CgRecHdr *h) {
     State &s = e.s;
     const void *a = h + 1;
@@ -331,10 +366,6 @@ void apply(Enc &e, const CgRecHdr *h) {
         e.dirty |= D_VIEWPORT;
         break;
     }
-    case CG_REC_PROGRAM:   // (a compute program's binding leaves the draws' bound, and the other way round)
-        if (((const CgRecProgram *)a)->stages == CG_PROGRAM_COMPUTE) s.cprogram = ((const CgRecProgram *)a)->program;
-        else s.program = ((const CgRecProgram *)a)->program;
-        break;
     case CG_REC_STATE: {
         const CgRecState *r = (const CgRecState *)a;
         switch (r->kind) {
@@ -364,13 +395,7 @@ void apply(Enc &e, const CgRecHdr *h) {
         e.dirty |= D_VERTEX;
         break;
     }
-    case CG_REC_VBUF: {
-        const CgRecVbuf *r = (const CgRecVbuf *)a;
-        if (r->first >= 0 && r->n > 0)
-            for (int i = 0; i < r->n && i < CG_MAX_VERTEX && r->first + i < CG_MAX_VERTEX; i++) s.vb[r->first + i] = r->r[i];
-        e.dirty |= D_VBUF;
-        break;
-    }
+    case CG_REC_VBUF: apply_bindings(s, h); e.dirty |= D_VBUF; break;
     case CG_REC_STENCIL: {
         const CgRecStencil *r = (const CgRecStencil *)a;
         for (int f = 0; f < 2; f++)
@@ -396,21 +421,7 @@ void apply(Enc &e, const CgRecHdr *h) {
         break;
     }
     case CG_REC_PRIM_RESTART: s.restart = ((const CgRecPrimRestart *)a)->enable; e.dirty |= D_TOPOLOGY; break;
-    case CG_REC_UBO: {
-        const CgRecBuf *r = (const CgRecBuf *)a;
-        if ((unsigned)r->stage < CG_STAGES && (unsigned)r->index < CG_MAX_UBO) s.ubo[r->stage][r->index] = r->r, s.gen[r->stage]++;
-        break;
-    }
-    case CG_REC_CONST: {
-        const CgRecConst *k = (const CgRecConst *)a;
-        if ((unsigned)k->stage >= CG_STAGES || k->size > CG_CONST_MAX) break;
-        State::Inline *slot = &s.cbank[k->stage][0];
-        if (slot->bank != k->bank) slot = s.cbank[k->stage][1].bank == k->bank || slot->bank >= 0 ? &s.cbank[k->stage][1] : slot;
-        slot->bank = k->bank, slot->size = k->size;
-        memcpy(slot->data, k + 1, k->size);
-        s.gen[k->stage]++;
-        break;
-    }
+    case CG_REC_PROGRAM: case CG_REC_UBO: case CG_REC_CONST: apply_bindings(s, h); break;
     default: break;
     }
 }
@@ -631,11 +642,13 @@ uint8_t *emu_alloc(Enc &e, uint64_t n, Enc::EmuBuf *out, int zero);
 std::vector<uint64_t> trace_storage;   // (diagnosis: storage buffers a traced frame's stages read, their GPU bytes logged)
 
 // The bytes a stage's bank is given inline (CG_REC_CONST), NULL none
-const State::Inline *inline_bank(const Enc &e, int ss, uint32_t bank) {
-    for (const State::Inline &k : e.s.cbank[ss])
+const State::Inline *inline_bank(const State &s, int ss, uint32_t bank) {
+    for (const State::Inline &k : s.cbank[ss])
         if (k.bank >= 0 && (uint32_t)k.bank == bank) return &k;
     return nullptr;
 }
+
+const State::Inline *inline_bank(const Enc &e, int ss, uint32_t bank) { return inline_bank(e.s, ss, bank); }
 
 // Only use bytes known to match the bound GPU data. A CPU-visible mirror can be stale.
 static Program *texel_program(Enc &e, Program *base, const CgRecDispatch *dispatch = nullptr) {
@@ -682,16 +695,25 @@ static Program *texel_program(Enc &e, Program *base, const CgRecDispatch *dispat
     return e.last_texel_variant = programs_texel_variant(e.b->progs, base, classes);
 }
 
+// Both the encoder and the snapshot planner follow the same storage handle and virtual mapping.
+static uint64_t storage_address(Vk *v, const uint8_t *word, uint32_t &size) {
+    uint64_t addr;
+    memcpy(&addr, word, 8);
+    memcpy(&size, word + 8, 4);
+    if (addr >> 45) size = (uint32_t)((addr >> 45) << 4), addr = (addr & ((1ull << 45) - 1)) << 4;
+    if (addr && v->virt) addr = vk_mem_virt_resolve(v, addr, &size);
+    return addr;
+}
+
 // A storage buffer whose address and size a stage reads from an inline bank or a bound uniform range in CPU-visible
 // memory ({u64 address, u32 size} at the offset):
 // bound from the storage alignment below the address, as the translation finds the buffer's base (Eden's storage
 // buffer pass aligns the address it reads down), to its size or its pool's end. 0: not known there
 int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDescriptorBufferInfo *out) {
     const State::Inline *k = inline_bank(e, ss, res.bank);
-    uint64_t addr;
-    uint32_t size;
+    const uint8_t *word;
     if (k && (uint64_t)res.offset + 12 <= k->size) {
-        memcpy(&addr, k->data + res.offset, 8), memcpy(&size, k->data + res.offset + 8, 4);
+        word = k->data + res.offset;
     } else if (!k && res.bank >= 3 && res.bank - 3 < CG_MAX_UBO) {
         // a bound uniform range (NVN 2 compute's own uniform data holds buffer addresses too): its bytes as the CPU
         // has them in a CPU-visible pool, which is what the batch uploads before its work (the game writes its uniform
@@ -699,17 +721,12 @@ int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDescripto
         const CgRange &u = e.s.ubo[ss][res.bank - 3];
         const PoolBuf *pb = u.size >= (uint64_t)res.offset + 12 ? vk_mem_find(e.v, u.addr + res.offset, 12) : nullptr;
         if (!pb || !pb->cpu_visible) return 0;
-        const uint8_t *bytes = vk_encode_bytes(e.v, u.addr + res.offset, 12);
-        memcpy(&addr, bytes, 8);
-        memcpy(&size, bytes + 8, 4);
+        word = vk_encode_bytes(e.v, u.addr + res.offset, 12);
     } else {
         return 0;
     }
-    // a bindless constant buffer handle in the hardware's layout (address >> 4 in bits 0-44, size >> 4 above), which a
-    // game may keep where its shaders read buffer addresses: a handle has a bit at 45 or above, no guest address has
-    // one (nxnative shaders.md "Bindless constant buffer handles in the hardware's layout")
-    if (addr >> 45) size = (uint32_t)((addr >> 45) << 4), addr = (addr & ((1ull << 45) - 1)) << 4;
-    if (addr && e.v->virt) addr = vk_mem_virt_resolve(e.v, addr, &size);   // (a pointer into a virtual pool)
+    uint32_t size;
+    const uint64_t addr = storage_address(e.v, word, size);
     const PoolBuf *pb = addr ? vk_mem_buf(e.v, addr, 1) : nullptr;
     if (!pb) return 0;
     uint64_t align = e.v->props.limits.minStorageBufferOffsetAlignment ? e.v->props.limits.minStorageBufferOffsetAlignment : 16;
@@ -2508,27 +2525,136 @@ void prepare_images(Enc &e, const Schedule &s) {
 
 }   // namespace
 
-struct EncodeJob {
-    Enc encoder;
-    GuestSnapshot guest, readbacks;
-    std::vector<CgRange> input_ranges, banks, readback_ranges;
-    std::vector<const CgImage *> image_writes;
-    std::vector<uint64_t> records;
+struct SnapshotProgram {
+    struct Word {
+        int stage;
+        uint32_t bank;
+        uint64_t offset;
+        bool storage;
+    };
+    uint32_t uniforms[CG_STAGES] = {};
+    std::vector<Word> words;
+    const Program *program = nullptr;
+    bool writes_images = false;
 };
 
-// Read-only buffers can have individual bank words in different pools.
-static void snapshot_bank(Vk *v, std::vector<CgRange> &out, const CgRange &r) {
-    if (!r.size || r.size > UINT64_MAX - r.addr) return;
-    if (const PoolBuf *p = vk_mem_find(v, r.addr, r.size); p && p->cpu_visible) {
-        out.push_back(r);
-        return;
+static void snapshot_program_set(SnapshotProgram &plan, const VkProg *p) {
+    if (!p) return;
+    for (int slot = 0; slot < CG_STAGES; slot++) {
+        if (p->set_of[slot] < 0 || !p->bin[slot] || !p->bin[slot]->refl) continue;
+        const int stage = p->state_of[slot];
+        const CgShaderReflection &r = *p->bin[slot]->refl;
+        for (uint32_t i = 0; i < r.resource_count; i++) {
+            const auto &res = r.resources[i];
+            if (res.bank < 3 || res.bank >= 3 + CG_MAX_UBO) continue;
+            if (res.kind == CG_SHADER_RES_UNIFORM) plan.uniforms[stage] |= 1u << (res.bank - 3);
+            if (res.kind == CG_SHADER_RES_STORAGE) plan.words.push_back({stage, res.bank, res.offset, true});
+        }
+        for (uint32_t i = 0; i < r.pooled_count; i++) {
+            const auto &res = r.pooled[i];
+            if (res.kind != CG_SHADER_RES_IMAGE || !(res.flags & CG_SHADER_RES_WRITTEN)) continue;
+            plan.writes_images = true;
+            const uint32_t count = res.count ? res.count : 1;
+            if (count > 64 || (res.flags & CG_SHADER_RES_PER_DRAW)) continue;
+            for (uint32_t k = 0; k < count; k++) {
+                const uint64_t step = (uint64_t)k << res.size_shift;
+                if (res.bank >= 3 && res.bank < 3 + CG_MAX_UBO)
+                    plan.words.push_back({stage, res.bank, res.offset + step, false});
+                if ((res.flags & CG_SHADER_RES_SECONDARY) && res.bank2 >= 3 && res.bank2 < 3 + CG_MAX_UBO)
+                    plan.words.push_back({stage, res.bank2, res.offset2 + step, false});
+            }
+        }
     }
-    for (const PoolBuf &p : v->pools) {
-        if (p.addr >= r.addr + r.size) break;
-        const uint64_t lo = std::max(p.addr, r.addr);
-        const uint64_t hi = std::min(p.addr + p.size, r.addr + r.size);
-        if (p.cpu_visible && lo < hi) out.push_back({lo, hi - lo});
+}
+
+struct EncodeJob {
+    Enc encoder;
+    GuestSnapshot guest, words, readbacks;
+    std::vector<CgRange> input_ranges, word_ranges, readback_ranges;
+    std::vector<uint64_t> storage_words;
+    std::unordered_set<const PoolBuf *> lazy;
+    std::vector<const CgImage *> image_writes;
+    std::vector<Img *> pin_images;
+    std::vector<uint64_t> records;
+    std::unordered_map<uint32_t, SnapshotProgram> programs;
+};
+
+static const SnapshotProgram *snapshot_program(EncodeJob &job, Programs *progs, uint32_t id) {
+    auto old = job.programs.find(id);
+    if (old != job.programs.end()) return &old->second;
+    Program *p = programs_get(progs, id);
+    if (id && !p) return nullptr;
+    const int state = p ? __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) : PROG_FAILED;
+    if (state != PROG_READY && state != PROG_FAILED) return nullptr;
+    auto &plan = job.programs[id];
+    if (state != PROG_READY) return &plan;
+    plan.program = p;
+    auto *vp = (const VkProg *)p->be;
+    snapshot_program_set(plan, vp);
+    if (vp) {
+        snapshot_program_set(plan, vp->pull);
+        snapshot_program_set(plan, vp->mesh);
+        for (int t = 0; t < 5; t++) {
+            snapshot_program_set(plan, vp->topo[t]);
+            snapshot_program_set(plan, vp->emu_cs[t]);
+        }
     }
+    return &plan;
+}
+
+static const PoolBuf *snapshot_buffer(Vk *v, EncodeJob &job, uint64_t addr, uint64_t size) {
+    const PoolBuf *p = size ? vk_mem_find(v, addr, size) : nullptr;
+    if (p && p->cpu_visible && !p->buf && p->need_full) job.lazy.insert(p);
+    return p;
+}
+
+static void snapshot_storage(Vk *v, EncodeJob &job, const uint8_t *word) {
+    uint32_t size;
+    const uint64_t addr = storage_address(v, word, size);
+    if (addr) snapshot_buffer(v, job, addr, 1);
+}
+
+static bool snapshot_bindings(Vk *v, EncodeJob &job, const SnapshotProgram &plan, const State &s,
+                              const CgRecUpdate *update) {
+    if (!plan.program) return true;
+    // A texel specialization can select a different backend program. Leave its
+    // translation inline unless the existing draw cannot resolve its type.
+    for (const TexelSlot &slot : plan.program->texel_slots) {
+        const uint64_t end = (uint64_t)slot.offset + 4;
+        const StageBin &bin = plan.program->st[slot.stage];
+        if (slot.bank == 1 && bin.c1_size) {
+            if (end <= bin.c1_size) return false;
+        } else if (const auto *k = inline_bank(s, slot.stage, slot.bank); k && k->size) {
+            if (end <= k->size) return false;
+        } else if (update && slot.bank >= 3 && slot.bank < 3 + CG_MAX_UBO) {
+            const CgRange &u = s.ubo[slot.stage][slot.bank - 3];
+            const uint64_t addr = u.addr + slot.offset;
+            if (end <= u.size && addr >= update->dst && update->size >= 4 && addr - update->dst <= update->size - 4)
+                return false;
+        }
+    }
+    for (int stage = 0; stage < CG_STAGES; stage++)
+        for (uint32_t slots = plan.uniforms[stage]; slots; slots &= slots - 1) {
+            const uint32_t i = std::countr_zero(slots);
+            const auto *k = inline_bank(s, stage, i + 3);
+            const CgRange &r = s.ubo[stage][i];
+            if (!k || !k->size) snapshot_buffer(v, job, r.addr, r.size);
+        }
+    for (const auto &w : plan.words) {
+        const uint64_t size = w.storage ? 12 : 4;
+        if (const auto *k = inline_bank(s, w.stage, w.bank)) {
+            if (w.storage && w.offset + size <= k->size) snapshot_storage(v, job, k->data + w.offset);
+        } else {
+            const CgRange &u = s.ubo[w.stage][w.bank - 3];
+            if (w.offset + size > u.size || w.offset > UINT64_MAX - u.addr) continue;
+            const uint64_t addr = u.addr + w.offset;
+            const PoolBuf *p = vk_mem_find(v, addr, size);
+            if (!p || !p->cpu_visible) continue;
+            job.word_ranges.push_back({addr, size});
+            if (w.storage) job.storage_words.push_back(addr);
+        }
+    }
+    return true;
 }
 
 static bool snapshot_texels(Vk *v, EncodeJob &job, const CgImage &img) {
@@ -2536,7 +2662,7 @@ static bool snapshot_texels(Vk *v, EncodeJob &job, const CgImage &img) {
     if (!p || !p->cpu_visible || vk_aspects(img.format) != VK_IMAGE_ASPECT_COLOR_BIT) return true;
     auto old = v->imgs.find(cg_image_key(&img));
     if (old != v->imgs.end() && !old->second->dirty) {
-        old->second->last_frame = v->frame_seq;   // keep the clean image through this batch
+        job.pin_images.push_back(old->second);
         return true;
     }
     uint64_t layers = img.target == 2 ? 1 : img.target == 3 ? img.height : img.layers;
@@ -2553,7 +2679,7 @@ static bool snapshot_texels(Vk *v, EncodeJob &job, const CgImage &img) {
 }
 
 static void snapshot_readback(Vk *v, EncodeJob &job, uint64_t addr, uint64_t size) {
-    const PoolBuf *p = size ? vk_mem_find(v, addr, size) : nullptr;
+    const PoolBuf *p = snapshot_buffer(v, job, addr, size);
     if (p && p->cpu_visible && p->kind == POOL_COPY) job.readback_ranges.push_back({addr, size});
 }
 
@@ -2564,33 +2690,28 @@ static void run_encode(Vk *v, void *arg) {
     const uint64_t start = v->submit_trace ? plat_now_ns() : 0;
     submit_sample = job.encoder.profile;
     const uint64_t previous_encode = submit_sample ? submit_sample->value[SM_ENCODE] : 0;
+    const uint64_t previous_prepare = submit_sample ? submit_sample->value[SM_PREPARE] : 0;
     if (submit_sample) {
         submit_sample->since = plat_now_ns();   // queue delay is separate from recording time
-        submit_sample->phase = SM_ENCODE;
+        submit_sample->phase = SM_PREPARE;
     }
     v->encode_bytes = &job.guest;
+    v->encode_words = &job.words;
     encode_batch(job.encoder);
-    v->encode_bytes = nullptr;
+    v->encode_bytes = v->encode_words = nullptr;
     plat_mutex_lock(&v->rblock);
     v->encode_readbacks = nullptr;
     plat_mutex_unlock(&v->rblock);
     if (submit_sample) submit_sample->enter(SM_SUBMIT);
-    if (start) v->submit_trace->sample(SubmitTrace::ENCODE_WORK, submit_sample ?
-                                      submit_sample->value[SM_ENCODE] - previous_encode : plat_now_ns() - start);
+    if (start) {
+        v->submit_trace->sample(SubmitTrace::ENCODE_WORK, submit_sample ?
+                                submit_sample->value[SM_ENCODE] - previous_encode : plat_now_ns() - start);
+        if (submit_sample) v->submit_trace->sample(SubmitTrace::ENCODE_PREPARE, submit_sample->value[SM_PREPARE] - previous_prepare);
+    }
     submit_sample = nullptr;
 }
 
 enum class EncodeAdmission { Queued, Restricted, Capacity };
-
-static bool may_store_image(const Batch &b, uint32_t program) {
-    if (!program) return false;
-    if (!b.summaries || program >= b.summaries->size()) return true;
-    const ProgramSummary *p = (*b.summaries)[program];
-    if (!p || !__atomic_load_n(&p->ready, __ATOMIC_ACQUIRE)) return true;
-    for (const StageSummary &stage : p->st)
-        if (stage.writes_images) return true;
-    return false;
-}
 
 static EncodeAdmission defer_encode(Enc &e) {
     Vk *v = e.v;
@@ -2599,14 +2720,21 @@ static EncodeAdmission defer_encode(Enc &e) {
     EncodeJob &job = *v->encode_job;
     auto &inputs = job.input_ranges;
     inputs.clear();
-    job.banks.clear();
+    job.word_ranges.clear();
+    job.storage_words.clear();
     job.readback_ranges.clear();
     job.image_writes.clear();
-    constexpr size_t budget = 16u << 20;
+    job.pin_images.clear();
+    job.lazy.clear();
+    constexpr size_t default_budget = 16u << 20;
+    const size_t budget = v->cfg->async_snapshot_bytes ?
+                          (size_t)std::min<uint64_t>(v->cfg->async_snapshot_bytes, SIZE_MAX) : default_budget;
     size_t record_bytes = 0;
-    bool shader_work = false, image_storage = false;
-    bool draw_stores = may_store_image(*e.b, e.s.program);
-    bool dispatch_stores = may_store_image(*e.b, e.s.cprogram);
+    bool image_storage = false;
+    State &bindings = job.encoder.s;
+    bindings = e.s;
+    const SnapshotProgram *graphics = nullptr, *compute = nullptr;
+    const CgRecUpdate *known_upload = nullptr;
     for (const Item &it : e.b->s->items) {
         if (it.kind != IT_REC) continue;
         const CgRecHdr &h = *it.rec;
@@ -2614,42 +2742,67 @@ static EncodeAdmission defer_encode(Enc &e) {
         if (size > budget - record_bytes) return EncodeAdmission::Capacity;
         record_bytes += size;
         const void *data = &h + 1;
+        if (h.op >= CG_REC_UPDATE && h.op <= CG_REC_CLEAR_IMAGE) known_upload = nullptr;
         switch (h.op) {
-        case CG_REC_PROGRAM: {
-            const auto &r = *static_cast<const CgRecProgram *>(data);
-            if (r.stages == CG_PROGRAM_COMPUTE) dispatch_stores = may_store_image(*e.b, r.program);
-            else draw_stores = may_store_image(*e.b, r.program);
+        case CG_REC_PROGRAM:
+            if (static_cast<const CgRecProgram *>(data)->stages == CG_PROGRAM_COMPUTE) compute = nullptr;
+            else graphics = nullptr;
+            [[fallthrough]];
+        case CG_REC_VBUF: case CG_REC_UBO: case CG_REC_CONST:
+            apply_bindings(bindings, &h);
             break;
-        }
-        case CG_REC_UBO:
-            job.banks.push_back(static_cast<const CgRecBuf *>(data)->r);
-            break;
-        case CG_REC_DRAW_IDX: {
-            const auto &d = *static_cast<const CgRecDrawIdx *>(data);
-            if (v->emulate_gs && d.count > 0) {
-                const uint64_t size = (uint64_t)d.count * (d.index_type == 2 ? 4 : d.index_type == 1 ? 2 : 1);
-                const PoolBuf *p = vk_mem_find(v, d.ibuf, size);
-                if (p && p->cpu_visible) inputs.push_back({d.ibuf, size});
+        case CG_REC_DRAW: case CG_REC_DRAW_IDX: case CG_REC_DRAW_IDX_IND: case CG_REC_DRAW_MESH: {
+            if (!graphics) graphics = snapshot_program(job, e.b->progs, bindings.program);
+            if (!graphics || !snapshot_bindings(v, job, *graphics, bindings, known_upload)) return EncodeAdmission::Restricted;
+            known_upload = nullptr;
+            image_storage |= graphics->writes_images;
+            if (h.op != CG_REC_DRAW_MESH)
+                for (uint32_t streams = it.vertex_streams; streams; streams &= streams - 1) {
+                    const CgRange &r = bindings.vb[std::countr_zero(streams)];
+                    if (r.size) snapshot_buffer(v, job, r.addr, 1);
+                }
+            if (h.op == CG_REC_DRAW_IDX) {
+                const auto &d = *static_cast<const CgRecDrawIdx *>(data);
+                snapshot_buffer(v, job, d.ibuf, 1);
+                if (graphics->program && graphics->program->emulated && d.count > 0) {
+                    const uint64_t bytes = (uint64_t)d.count * (d.index_type == 2 ? 4 : d.index_type == 1 ? 2 : 1);
+                    const PoolBuf *p = vk_mem_find(v, d.ibuf, bytes);
+                    if (p && p->cpu_visible) inputs.push_back({d.ibuf, bytes});
+                }
+            } else if (h.op == CG_REC_DRAW_IDX_IND) {
+                const auto &d = *static_cast<const CgRecDrawIdxInd *>(data);
+                snapshot_buffer(v, job, d.ibuf, 1);
+                snapshot_buffer(v, job, d.ind, 20);
+            } else if (h.op == CG_REC_DRAW_MESH) {
+                const auto &d = *static_cast<const CgRecDrawMesh *>(data);
+                if (d.kind == CG_MESH_INDIRECT || d.kind == CG_MESH_INDIRECT_3D) {
+                    const bool packed = d.kind == CG_MESH_INDIRECT;
+                    const uint32_t draws = packed ? std::clamp(d.draws, 1u, 4096u) : std::max(d.draws, 1u);
+                    const uint32_t stride = d.stride ? d.stride : packed ? 8 : 12;
+                    snapshot_buffer(v, job, d.ind, (uint64_t)(draws - 1) * stride + (packed ? 4 : 12));
+                    if (d.count) snapshot_buffer(v, job, d.count, 4);
+                }
             }
-            shader_work = true;
-            image_storage |= draw_stores;
             break;
         }
-        case CG_REC_DRAW: case CG_REC_DRAW_IDX_IND: case CG_REC_DRAW_MESH:
-            shader_work = true;
-            image_storage |= draw_stores;
+        case CG_REC_DISPATCH: {
+            if (!compute) compute = snapshot_program(job, e.b->progs, bindings.cprogram);
+            if (!compute || !snapshot_bindings(v, job, *compute, bindings, known_upload)) return EncodeAdmission::Restricted;
+            known_upload = nullptr;
+            image_storage |= compute->writes_images;
+            const auto &r = *static_cast<const CgRecDispatch *>(data);
+            if (r.ind) snapshot_buffer(v, job, r.ind, 12);
             break;
-        case CG_REC_DISPATCH:
-            shader_work = true;
-            image_storage |= dispatch_stores;
-            break;
+        }
         case CG_REC_UPDATE: {
             const auto &r = *static_cast<const CgRecUpdate *>(data);
             snapshot_readback(v, job, r.dst, r.size);
+            known_upload = &r;
             break;
         }
         case CG_REC_COPY_BUF: {
             const auto &r = *static_cast<const CgRecCopyBuf *>(data);
+            snapshot_buffer(v, job, r.src, r.size);
             snapshot_readback(v, job, r.dst, r.size);
             break;
         }
@@ -2661,6 +2814,7 @@ static EncodeAdmission defer_encode(Enc &e) {
         case CG_REC_COPY_B2I: {
             const auto &r = *static_cast<const CgRecCopyBufImage *>(data);
             if (!snapshot_texels(v, job, r.img)) return EncodeAdmission::Restricted;
+            snapshot_buffer(v, job, r.buf, 1);
             job.image_writes.push_back(&r.img);
             break;
         }
@@ -2680,31 +2834,40 @@ static EncodeAdmission defer_encode(Enc &e) {
             return EncodeAdmission::Restricted;
         }
     }
-    if (shader_work) {
-        for (const auto &stage : e.s.ubo)
-            for (const CgRange &range : stage) snapshot_bank(v, inputs, range);
-        for (const CgRange &r : job.banks) snapshot_bank(v, inputs, r);
-    }
-    if (!job.guest.plan(inputs, budget - record_bytes)) return EncodeAdmission::Capacity;
-    // Preserve inline visibility when a GPU write can change bytes the CPU encoder will inspect.
+    for (const Pass &p : e.b->s->passes)
+        for (uint32_t i = 0; i < p.ncolor; i++)
+            if (p.has_color[i] && !snapshot_texels(v, job, p.color[i].img)) return EncodeAdmission::Restricted;
+    if (e.dummy && !snapshot_texels(v, job, e.dummy->d)) return EncodeAdmission::Restricted;
+    if (!job.words.plan(job.word_ranges, budget - record_bytes)) return EncodeAdmission::Capacity;
+    const size_t available = budget - record_bytes - job.words.bytes.size();
+    if (!job.guest.plan(inputs, available)) return EncodeAdmission::Capacity;
     for (const CgRange &r : job.readback_ranges)
-        if (job.guest.overlaps(r.addr, r.size)) return EncodeAdmission::Restricted;
-    // Storage addresses can follow a bank word into a lazy pool. Its first GPU write
-    // already needs the backing, so its own readback cannot change that first upload.
-    const size_t inspected = inputs.size();
-    for (const PoolBuf &p : v->pools) {
-        if (!p.cpu_visible || p.buf || !p.need_full) continue;
-        for (const CgRange &r : job.readback_ranges)
-            if (r.addr < p.addr + p.size && p.addr < r.addr + r.size && vk_mem_find(v, r.addr, r.size) != &p)
-                return EncodeAdmission::Restricted;
-        inputs.push_back({p.addr, p.size});
-    }
-    if (inputs.size() != inspected && !job.guest.plan(inputs, budget - record_bytes)) return EncodeAdmission::Capacity;
-    if (!job.readbacks.plan(job.readback_ranges, budget - record_bytes - job.guest.bytes.size())) return EncodeAdmission::Capacity;
+        if (job.guest.overlaps(r.addr, r.size) || job.words.overlaps(r.addr, r.size)) return EncodeAdmission::Restricted;
 
+    // Resolve pointers from the same frozen words the worker will read.
+    std::sort(job.storage_words.begin(), job.storage_words.end());
+    job.storage_words.erase(std::unique(job.storage_words.begin(), job.storage_words.end()), job.storage_words.end());
     plat_mutex_lock(&v->rblock);
+    if (!job.words.capture()) {
+        plat_mutex_unlock(&v->rblock);
+        return EncodeAdmission::Restricted;
+    }
+    for (uint64_t addr : job.storage_words) snapshot_storage(v, job, job.words.find(addr, 12));
+    for (const PoolBuf *p : job.lazy) {
+        for (const CgRange &r : job.readback_ranges)
+            if (r.addr < p->addr + p->size && p->addr < r.addr + r.size && vk_mem_find(v, r.addr, r.size) != p) {
+                plat_mutex_unlock(&v->rblock);
+                return EncodeAdmission::Restricted;
+            }
+        inputs.push_back({p->addr, p->size});
+    }
+    if ((!job.lazy.empty() && !job.guest.plan(inputs, available)) ||
+        !job.readbacks.plan(job.readback_ranges, available - job.guest.bytes.size())) {
+        plat_mutex_unlock(&v->rblock);
+        return EncodeAdmission::Capacity;
+    }
     for (const Vk::Readback &r : v->readbacks) {
-        if (!job.guest.overlaps(r.dst, r.size)) continue;
+        if (!job.guest.overlaps(r.dst, r.size) && !job.words.overlaps(r.dst, r.size)) continue;
         plat_mutex_unlock(&v->rblock);
         return EncodeAdmission::Restricted;
     }
@@ -2712,10 +2875,12 @@ static EncodeAdmission defer_encode(Enc &e) {
         plat_mutex_unlock(&v->rblock);
         return EncodeAdmission::Restricted;
     }
-    // The baseline follows earlier GPU writebacks even before this batch has installed its own readbacks.
+    // The baseline follows earlier GPU writebacks before this batch installs its readbacks.
     v->encode_readbacks = &job.readbacks;
     plat_mutex_unlock(&v->rblock);
 
+    // Pin only after admission. A fallback leaves image eviction untouched.
+    for (Img *im : job.pin_images) im->last_frame = v->frame_seq;
     // Notify an explicit image reader before the worker has identified the actual writes.
     for (const auto &p : e.b->s->passes)
         for (uint32_t i = 0; i < p.ncolor; i++)
@@ -2740,7 +2905,7 @@ static EncodeAdmission defer_encode(Enc &e) {
         submit_sample = nullptr;
     }
     if (v->submit_trace)
-        v->submit_trace->encode_admission(record_bytes + job.guest.bytes.size() + job.readbacks.bytes.size(), false, false);
+        v->submit_trace->encode_admission(record_bytes + job.words.bytes.size() + job.guest.bytes.size() + job.readbacks.bytes.size(), false, false);
     vk_submit_encode(v, run_encode, &job);
     return EncodeAdmission::Queued;
 }
@@ -2859,9 +3024,6 @@ bool vk_execute(Vk *v, Batch &b) {
     }
     vk_checkpoint(v, CP_POOL, v->pool_cur);
     vk_pool_sync(v, e.cb, *b.bt);
-    vk_query_batch_begin(v, *b.s, e.cb);
-    vk_checkpoint(v, CP_PREPARE);
-    prepare_images(e, *b.s);
     if (v->async_encode) {
         const uint64_t start = v->submit_trace ? plat_now_ns() : 0;
         const auto outcome = defer_encode(e);
@@ -2870,7 +3032,6 @@ bool vk_execute(Vk *v, Batch &b) {
         if (v->submit_trace) v->submit_trace->encode_admission(0, outcome == EncodeAdmission::Restricted,
                                                                outcome == EncodeAdmission::Capacity);
     }
-    if (submit_sample) submit_sample->enter(SM_ENCODE);
     encode_batch(e);
     return false;
 }
@@ -2879,6 +3040,10 @@ static void encode_batch(Enc &e) {
     Vk *v = e.v;
     Batch &b = *e.b;
     Frame &f = v->frames[v->cur_frame];
+    vk_query_batch_begin(v, *b.s, e.cb);
+    vk_checkpoint(v, CP_PREPARE);
+    prepare_images(e, *b.s);
+    if (submit_sample) submit_sample->enter(SM_ENCODE);
     if (e.profile) {
         static thread_local Set0History history[2];
         history[0].layout = history[1].layout = VK_NULL_HANDLE;

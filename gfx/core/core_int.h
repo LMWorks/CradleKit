@@ -167,7 +167,6 @@ struct StageSummary {
     uint8_t tex_unknown; // of those, handles it cannot read (not in a user uniform bank, computed per draw, an image the
                          // stage writes, more than MAX_HANDLE_REFS)
     uint8_t nrefs;
-    uint8_t writes_images;
     HandleRef refs[MAX_HANDLE_REFS];
     uint32_t inputs;     // vertex stage: attributes read
     uint32_t colors;     // pixel stage: the colour components it writes, 4 bits a target as a channel mask (its output map)
@@ -221,6 +220,7 @@ struct Item {
     uint32_t kind;           // IT_*
     uint32_t pass;           // IT_BEGIN / IT_END: the pass
     const CgRecHdr *rec;     // IT_REC
+    uint32_t vertex_streams = 0;   // the draw bindings used, or all bits if its program was pending
 };
 struct SubmitSample;
 struct BuildEnv {
@@ -350,7 +350,6 @@ struct Batch {
     Schedule *s;
     Bindless *bt;            // the back end takes its changed entries (dirty_tex, dirty_samp) into its pools
     Programs *progs;
-    const std::vector<const ProgramSummary *> *summaries;
     Manifest *manifest;      // the draws' states are recorded there (NULL: none)
     int sync;                // build programs not ready on this thread instead of skipping their draws
     int trace;               // log every draw's state (the frame dump's frame)

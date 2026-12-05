@@ -722,7 +722,6 @@ uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *
         Batch &b = c->batch;
         b = {};
         b.s = &s, b.bt = &c->bt, b.progs = c->progs, b.manifest = c->manifest, b.sync = c->cfg.sync_pipelines, b.fence = v;
-        b.summaries = &c->batch_programs;
         b.trace = c->cfg.dump_frame && c->cfg.dump_frame == c->total.frames + 1;
         c->encoding = c->be->execute(c->be->self, b);
         if (!c->encoding && c->cfg.dump_frame && c->cfg.dump_frame == c->total.frames + 1) dump_passes(c, f.submits);

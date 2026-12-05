@@ -550,12 +550,13 @@ struct Builder {
 
     // What a draw reads, by the program's summary: unknown programs read every bound range of the stages it has.
     // *unknown: it reads textures through handles the builder could not read (or a program not translated yet)
-    void draw_reads(Read *out, int *n, int max, const CgRecHdr *h, int *unknown) {
+    void draw_reads(Read *out, int *n, int max, const CgRecHdr *h, int *unknown, bool *vertex_known) {
         const ProgramSummary *ps = program < env.nprogs ? env.progs[program] : nullptr;
         auto add = [&](uint64_t a, uint64_t sz, uint8_t kind = RD_OTHER, int x = 0, int y = 0) {
             if (sz && *n < max) out[(*n)++] = Read{CgRange{a, sz}, kind, (uint8_t)x, (uint8_t)y};
         };
-        uint32_t inputs = ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE) ? ps->st[CG_STAGE_VS].inputs : 0xffff;
+        *vertex_known = ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE);
+        uint32_t inputs = *vertex_known ? ps->st[CG_STAGE_VS].inputs : 0xffff;
         if (h->op == CG_REC_DRAW_MESH) inputs = 0;   // (no vertex input: the mesh stage makes its vertices)
         uint32_t streams = 0;
         for (int i = 0; i < CG_MAX_VERTEX; i++)
@@ -649,7 +650,8 @@ struct Builder {
         }
         Read rd[CG_MAX_VERTEX + 3 + 5 * (CG_MAX_UBO + CG_MAX_TEX) + 64];
         int nrd = 0, unknown = 0, has_handles = 0;
-        draw_reads(rd, &nrd, (int)(sizeof rd / sizeof *rd), h, &unknown);
+        bool vertex_known;
+        draw_reads(rd, &nrd, (int)(sizeof rd / sizeof *rd), h, &unknown, &vertex_known);
         {
             const ProgramSummary *ps = program < env.nprogs ? env.progs[program] : nullptr;
             if (ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE))
@@ -704,11 +706,11 @@ struct Builder {
             reads.add(a, a + rd[i].r.size);
         }
         // bind what the draw reads: versions, or the real ranges again where a version was bound before
-        uint8_t vb_done[CG_MAX_VERTEX] = {};
+        uint32_t vertex_streams = 0;
         for (int i = 0; i < nrd; i++)
-            if (rd[i].kind == RD_VB && !vb_done[rd[i].a]) {
+            if (rd[i].kind == RD_VB && !(vertex_streams >> rd[i].a & 1)) {
                 int sl = rd[i].a;
-                vb_done[sl] = 1;
+                vertex_streams |= 1u << sl;
                 uint64_t base = to[i] ? to[i] - (rd[i].r.addr - vbuf[sl].addr) : 0;   // the binding's start, mapped
                 if (vb_cur[sl] != base)
                     item(IT_REC, (uint32_t)open, mk_vbuf(sl, base ? CgRange{base, vbuf[sl].size} : vbuf[sl])), vb_cur[sl] = base;
@@ -721,7 +723,8 @@ struct Builder {
                 h = mk_patched(h, offsetof(CgRecDrawIdx, ibuf), to[i]);
             }
         if (redirected) s.version_draws++;
-        item(IT_REC, (uint32_t)open, h);
+        if (!vertex_known) vertex_streams = UINT32_MAX;
+        s.items.push_back({IT_REC, (uint32_t)open, h, vertex_streams});
         p.draws++;
         open_has_work = 1;
         mark_writes(p);

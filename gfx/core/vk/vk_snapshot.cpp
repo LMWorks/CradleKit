@@ -48,6 +48,7 @@ bool GuestSnapshot::overlaps(uint64_t addr, uint64_t size) const {
 
 const uint8_t *vk_encode_bytes(Vk *v, uint64_t addr, uint64_t size) {
     if (!v->encode_bytes) return (const uint8_t *)(uintptr_t)addr;
+    if (const uint8_t *p = v->encode_words->find(addr, size)) return p;
     if (const uint8_t *p = v->encode_bytes->find(addr, size)) return p;
     vk_log(v, "core: missing encode snapshot at %#llx (%llu bytes)", (unsigned long long)addr, (unsigned long long)size);
     std::abort();

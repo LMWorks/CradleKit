@@ -11,7 +11,7 @@ namespace cg {
 struct SubmitTrace {
     enum Metric {
         HANDOFF, RECORD, RECORDER_DELAY, END_COMMAND, DRIVER_SUBMIT, GPU_OBSERVED, EFFECTS, TO_PRESENT, PRESENT_INTERVAL,
-        GUEST_SUBMIT, GUEST_SYNC, GUEST_READBACK, GUEST_ACQUIRE, SURFACE_ACQUIRE, RECORDER_DRAIN, RECORDER_FULL, ENCODE_SNAPSHOT, ENCODE_QUEUE, ENCODE_WORK, METRICS
+        GUEST_SUBMIT, GUEST_SYNC, GUEST_READBACK, GUEST_ACQUIRE, SURFACE_ACQUIRE, RECORDER_DRAIN, RECORDER_FULL, ENCODE_SNAPSHOT, ENCODE_QUEUE, ENCODE_WORK, ENCODE_PREPARE, METRICS
     };
 
     SubmitTrace();
@@ -39,6 +39,7 @@ private:
     uint64_t posted_parts = 0, inline_parts = 0, failed_parts = 0, early_returns = 0;
     unsigned peak_depth = 0;
     uint64_t encode_jobs = 0, encode_bytes = 0, encode_fallback = 0;
+    std::vector<size_t> encode_sizes;
     uint64_t encode_restricted = 0, encode_capacity = 0;
 };
 

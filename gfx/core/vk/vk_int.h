@@ -314,7 +314,7 @@ struct Vk {
     SubmitRecorder *submit_recorder = nullptr;
     bool async_parts = false, async_encode = false;
     EncodeJob *encode_job = nullptr;
-    const GuestSnapshot *encode_bytes = nullptr;
+    const GuestSnapshot *encode_bytes = nullptr, *encode_words = nullptr;
     GuestSnapshot *encode_readbacks = nullptr;   // under rblock
     SubmitTrace *submit_trace = nullptr;
     PlatMutex submit_fail_lock = PLAT_MUTEX_INIT;

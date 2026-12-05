@@ -99,6 +99,7 @@ void SubmitTrace::encode_admission(size_t bytes, bool restricted, bool capacity)
     plat_mutex_lock(&mutex);
     encode_jobs += !restricted && !capacity;
     encode_bytes += bytes;
+    if (!restricted && !capacity) encode_sizes.push_back(bytes);
     encode_fallback += restricted || capacity;
     encode_restricted += restricted;
     encode_capacity += capacity;
@@ -109,7 +110,7 @@ void SubmitTrace::present(uint64_t id, void (*log)(void *, const char *), void *
     static const char *const names[] = {
         "admission_to_owned", "admission_to_recorded", "recorder_queue", "end_command_buffer", "driver_submit",
         "submit_to_gpu_observed", "gpu_observed_to_effects", "admission_to_present", "present_interval",
-        "guest_submit", "guest_sync", "guest_readback", "guest_acquire", "surface_acquire", "recorder_drain", "recorder_full", "encode_snapshot", "encode_queue", "encode_worker"
+        "guest_submit", "guest_sync", "guest_readback", "guest_acquire", "surface_acquire", "recorder_drain", "recorder_full", "encode_snapshot", "encode_queue", "encode_worker", "encode_prepare"
     };
     static_assert(sizeof names / sizeof *names == METRICS);
     const uint64_t now = plat_now_ns();
@@ -135,6 +136,8 @@ void SubmitTrace::present(uint64_t id, void (*log)(void *, const char *), void *
              (unsigned long long)inline_parts, (unsigned long long)failed_parts, peak_depth, (unsigned long long)early_returns);
     posted_parts = inline_parts = failed_parts = early_returns = peak_depth = 0;
     char encode_line[256];
+    std::vector<size_t> sizes;
+    sizes.swap(encode_sizes);
     const bool have_encode = encode_jobs || encode_fallback;
     if (have_encode) {
         snprintf(encode_line, sizeof encode_line,
@@ -146,6 +149,13 @@ void SubmitTrace::present(uint64_t id, void (*log)(void *, const char *), void *
     plat_mutex_unlock(&mutex);
     log(user, line);
     if (have_encode) log(user, encode_line);
+    if (!sizes.empty()) {
+        std::sort(sizes.begin(), sizes.end());
+        const size_t last = sizes.size() - 1;
+        snprintf(line, sizeof line, "core: async encode snapshot bytes: n %zu p50 %zu p95 %zu max %zu",
+                 sizes.size(), sizes[last / 2], sizes[last * 95 / 100], sizes.back());
+        log(user, line);
+    }
     for (size_t i = 0; i < window.size(); ++i) {
         auto &values = window[i];
         if (values.empty()) continue;

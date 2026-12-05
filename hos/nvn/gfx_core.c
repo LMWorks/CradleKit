@@ -169,6 +169,13 @@ static CgCore *core_acquire(int create) {
         if (*gap >= '0' && *gap <= '9' && !*end && gap_mb <= (UINT64_MAX >> 20))
             cc.written_span_gap_bytes = gap_mb << 20;
         else rt_log("gfx: invalid CORE_SPAN_GAP_MB value; using per-pool write-watch queries");
+        const char *snapshot = cfg_get("CORE_ASYNC_SNAPSHOT_MB");
+        if (snapshot) {
+            uint64_t mb = strtoull(snapshot, &end, 10);
+            if (*snapshot >= '0' && *snapshot <= '9' && !*end && mb <= (UINT64_MAX >> 20))
+                cc.async_snapshot_bytes = mb << 20;
+            else rt_log("gfx: invalid CORE_ASYNC_SNAPSHOT_MB value; using the kit snapshot budget");
+        }
         cc.log_every = every ? atoi(every) : 0;
         // two-level 4 KiB guest page table covering [0, 1 TiB) (heap, alias region, GPU-only pools). CORE_GUEST_PAGES=0: none
         cc.guest_pages = !setting_off("CORE_GUEST_PAGES");

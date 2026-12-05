@@ -3788,6 +3788,10 @@ void encode_snapshot_test(bool enable) {
     memset(mem + IMG_OFF, 0x3b, source.size);
     dirty = 1;
     cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    // A registered texture-only pool may exceed the entire handoff budget.
+    // The batch uses neither its texels nor a buffer backed by it.
+    cg_core_pool_add_flags(c, A(MEM_BYTES + 65536), 64ull << 20,
+                           CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY | CG_POOL_NO_CPU_WRITE);
 
     encode_fill = cg::vkCmdFillBuffer;
     cg::vkCmdFillBuffer = hold_encode;

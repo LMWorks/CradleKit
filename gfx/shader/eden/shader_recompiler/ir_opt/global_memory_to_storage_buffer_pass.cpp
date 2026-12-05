@@ -851,10 +851,13 @@ struct TrackingConditions {
     }
 };
 
-/// Visits the constant buffer words summed into a value, nearest first, looking through phis
+/// Visits the terms summed into a value, nearest first, looking through phis and selects.
 template <typename Func>
-void ForEachSummedWord(const IR::Value& value, Func&& func,
+void ForEachSummedTerm(const IR::Value& value, Func&& func,
                        const TrackingConditions* conditions = nullptr) {
+    if (value.IsImmediate()) {
+        return;
+    }
     std::deque<std::tuple<IR::Value, u32, bool>> queue{{value, 0, true}};
     std::array<std::unordered_set<const IR::Inst*>, 2> visited;
     while (!queue.empty()) {
@@ -867,14 +870,10 @@ void ForEachSummedWord(const IR::Value& value, Func&& func,
         if (!visited[same_iteration].insert(inst).second) {
             continue;
         }
-        if (const auto word{CbufWord(inst)}) {
-            func(*word, depth);
-            continue;
-        }
         if (inst->GetOpcode() == IR::Opcode::IAdd32 || inst->GetOpcode() == IR::Opcode::Phi ||
             inst->GetOpcode() == IR::Opcode::SelectU32) {
-            for (size_t arg = inst->GetOpcode() == IR::Opcode::SelectU32 ? 1 : 0;
-                 arg < inst->NumArgs(); ++arg) {
+            const size_t first_arg{inst->GetOpcode() == IR::Opcode::SelectU32 ? 1U : 0U};
+            for (size_t arg = inst->NumArgs(); arg-- > first_arg;) {
                 if (inst->GetOpcode() == IR::Opcode::Phi && conditions && same_iteration &&
                     !conditions->AllowsPhi(inst, arg)) {
                     continue;
@@ -884,8 +883,64 @@ void ForEachSummedWord(const IR::Value& value, Func&& func,
                                         conditions->IsBackEdge(inst, arg));
                 queue.emplace_back(inst->Arg(arg), depth + 1, next_iteration);
             }
+        } else {
+            func(inst, depth);
         }
     }
+}
+
+template <typename Func>
+void ForEachSummedWord(const IR::Value& value, Func&& func,
+                       const TrackingConditions* conditions = nullptr) {
+    ForEachSummedTerm(value, [&](const IR::Inst* inst, u32 depth) {
+        if (const auto word{CbufWord(inst)}) {
+            func(*word, depth);
+        }
+    }, conditions);
+}
+
+struct AddressBase {
+    std::optional<StorageBufferAddr> pointer;
+    bool loaded{};
+};
+
+/// A base contributes adjacent constant buffer words to the two halves of the address.
+/// Only follow additions and merges, so a word used inside an index calculation cannot pair.
+AddressBase TrackAddressBase(const LowAddrInfo& addr, const Bias& bias) {
+    AddressBase base;
+    StorageBufferSet high_words;
+    ForEachSummedTerm(addr.high, [&](const IR::Inst* inst, u32) {
+        if (const auto word{CbufWord(inst)}) {
+            high_words.insert(*word);
+        } else if (inst->GetOpcode() == IR::Opcode::LoadGlobal32) {
+            base.loaded = true;
+        } else if ((inst->GetOpcode() == IR::Opcode::CompositeExtractU32x2 ||
+                    inst->GetOpcode() == IR::Opcode::CompositeExtractU32x4) &&
+                   !inst->Arg(0).IsImmediate()) {
+            const auto op{inst->Arg(0).InstRecursive()->GetOpcode()};
+            base.loaded |= op == IR::Opcode::LoadGlobal64 || op == IR::Opcode::LoadGlobal128;
+        }
+    });
+    if (high_words.empty()) {
+        return base;
+    }
+    std::optional<StorageBufferAddr> biased;
+    ForEachSummedWord(addr.value, [&](StorageBufferAddr word, u32) {
+        if (!Common::IsAligned(word.offset, 8) ||
+            !high_words.contains({.index = word.index, .offset = word.offset + 4})) {
+            return;
+        }
+        if (!base.pointer) {
+            base.pointer = word;
+        }
+        if (!biased && Common::IsAligned(word.offset, bias.alignment) && MeetsBias(word, bias)) {
+            biased = word;
+        }
+    });
+    if (biased) {
+        base.pointer = biased;
+    }
+    return base;
 }
 
 struct WordSum {
@@ -1481,11 +1536,20 @@ void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
         if (!storage_buffer) {
             storage_buffer = not_c1(TrackPointerAddend(*low_addr_info, info.iterator_words, conditions, true));
         }
-        if (!storage_buffer) {
+    }
+    if (!storage_buffer) {
+        const AddressBase base{TrackAddressBase(*low_addr_info, *bias)};
+        storage_buffer = not_c1(base.pointer);
+        // A loaded pointer's index can be the only constant word in the low half.
+        if (!storage_buffer && base.loaded) {
+            leave_global();
+            return;
+        }
+        if (!storage_buffer && info.pairing) {
             storage_buffer = not_c1(TrackAddend(low_addr));
         }
     }
-    // First try to find storage buffers in the NVN address
+    // Fall back to the low-word search, biased toward NVN slots.
     if (!storage_buffer) {
         storage_buffer = cached_track(bias, info.biased_tracks);
     }

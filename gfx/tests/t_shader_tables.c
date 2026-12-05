@@ -102,35 +102,94 @@ static void pooled_texel_test(uint8_t *ctl) {
     cg_shader_free(r);
 }
 
-// A word used only as a scaled index cannot serve as the storage pointer.
-static void scaled_storage_index_test(uint8_t *ctl) {
-    static const uint32_t code[][4] = {
-        INSN(0xb82ull | G7 | 4ull << 16 | 255ull << 24 | 0x28ull << 38 | 3ull << 54, 5ull << 9),  // LDC.64 R4
-        INSN(0xb82ull | G7 | 6ull << 16 | 255ull << 24 | 0x130ull << 38 | 4ull << 54, 4ull << 9), // LDC R6
-        INSN(0x824ull | G7 | 6ull << 16 | 6ull << 24 | 704ull << 32, 255ull),                     // IMAD R6, R6, 704, RZ
-        INSN(0x210ull | G7 | 4ull << 16 | 4ull << 24 | 6ull << 32, 255ull | 7ull << 17 | 7ull << 20), // IADD3
-        INSN(0x386ull | G7 | 4ull << 24 | 255ull << 32, 1ull << 8 | 4ull << 9),                    // STG [R4.64], RZ
-        INSN(0x94dull | G7, 7ull << 23),
-        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
-    put32(ctl, 0x38, sizeof code);
-    put32(ctl, 0x40, sizeof code);
-    put32(ctl, 0x44, sizeof code);
-    const CgShaderCode c = {ctl, (const uint8_t *)code, sizeof code, 0};
-    CgShaderResult *r = NULL;
-    const CgShaderStatus st = cg_shader_translate(&c, NULL, NULL, 0, &r);
-    if (st != CG_SHADER_OK) printf("scaled index: %s\n", cg_shader_reason(r));
-    T_EQ_U64(st, CG_SHADER_OK);
-    const CgShaderReflection *rf = cg_shader_reflection(r);
-    T_EQ_U64(storage_buffers(rf), 1);
-    for (uint32_t i = 0; rf && i < rf->resource_count; i++) {
-        const CgShaderResource *res = &rf->resources[i];
-        if (res->kind != CG_SHADER_RES_STORAGE) continue;
-        T_EQ_U64(res->bank, 3);
-        T_EQ_U64(res->offset, 0x28);
-        T_CHECK(res->flags & CG_SHADER_RES_WRITTEN);
+// Address arithmetic must bind the pointer's bank entry, even when the index is a nearer bank word.
+#define LDC(rd, bank, offset, size) \
+    INSN(0xb82ull | G7 | (rd##ull << 16) | 255ull << 24 | (offset##ull << 38) | (bank##ull << 54), size##ull << 9)
+#define ADD_INDEX \
+    INSN(0x210ull | G7 | 4ull << 16 | 4ull << 24 | 6ull << 32, 255ull | 7ull << 17 | 7ull << 20)
+#define SCALE_INDEX(stride, addend) \
+    INSN(0x824ull | G7 | 6ull << 16 | 6ull << 24 | (stride##ull << 32), addend##ull)
+#define STORE_AND_EXIT \
+    INSN(0x386ull | G7 | 4ull << 24 | 255ull << 32, 1ull << 8 | 4ull << 9), \
+    INSN(0x94dull | G7, 7ull << 23), \
+    {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}
+
+static void storage_base_test(uint8_t *ctl) {
+    static const struct {
+        const char *name;
+        uint32_t binding_count;
+        uint32_t code[8][4];
+    } cases[] = {
+        {"stride 704", 1, {
+            LDC(4, 3, 0x28, 5), LDC(6, 4, 0x130, 4),
+            SCALE_INDEX(704, 255), ADD_INDEX, STORE_AND_EXIT,
+        }},
+        {"stride 16", 1, {
+            LDC(4, 3, 0x28, 5), LDC(6, 4, 0x130, 4),
+            SCALE_INDEX(16, 255), ADD_INDEX, STORE_AND_EXIT,
+        }},
+        {"plain addend", 1, {
+            LDC(4, 3, 0x28, 5), LDC(6, 4, 0x130, 4), ADD_INDEX, STORE_AND_EXIT,
+        }},
+        {"plain addend in an NVN slot", 1, {
+            LDC(4, 3, 0x28, 5), LDC(6, 0, 0x100, 4), ADD_INDEX, STORE_AND_EXIT,
+        }},
+        {"bank-word stride", 1, {
+            LDC(4, 3, 0x28, 5), LDC(6, 4, 0x130, 4), LDC(7, 4, 0x140, 4),
+            INSN(0x224ull | G7 | 6ull << 16 | 6ull << 24 | 7ull << 32, 255ull), // IMAD R6, R6, R7, RZ
+            ADD_INDEX, STORE_AND_EXIT,
+        }},
+        {"IMAD with a bank-word addend", 1, {
+            LDC(4, 3, 0x28, 5), LDC(6, 4, 0x130, 4), LDC(7, 4, 0x140, 4),
+            SCALE_INDEX(704, 7), ADD_INDEX, STORE_AND_EXIT,
+        }},
+        {"IMAD.WIDE", 1, {
+            LDC(4, 3, 0x28, 5), LDC(6, 4, 0x130, 4),
+            INSN(0x825ull | G7 | 4ull << 16 | 6ull << 24 | 704ull << 32, 4ull | 7ull << 17),
+            STORE_AND_EXIT,
+        }},
+        {"separate pointer halves", 1, {
+            LDC(4, 3, 0x28, 4), LDC(5, 3, 0x2c, 4), LDC(6, 4, 0x130, 4),
+            ADD_INDEX, STORE_AND_EXIT,
+        }},
+        {"global pointer load", 0, {
+            INSN(0x381ull | G7 | 4ull << 16 | 255ull << 24 | 0x100ull << 40, 5ull << 9), // LDG.64 R4, [0x100]
+            LDC(6, 4, 0x130, 4), ADD_INDEX, STORE_AND_EXIT,
+        }},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const int failed_before = t_failed;
+        const uint32_t bytes = sizeof cases[i].code;
+        put32(ctl, 0x38, bytes);
+        put32(ctl, 0x40, bytes);
+        put32(ctl, 0x44, bytes);
+        const CgShaderCode c = {ctl, (const uint8_t *)cases[i].code, bytes, 0};
+        CgShaderResult *r = NULL;
+        const CgShaderStatus st = cg_shader_translate(&c, NULL, NULL, 0, &r);
+        T_EQ_U64(st, CG_SHADER_OK);
+        if (st != CG_SHADER_OK) printf("%s: %s\n", cases[i].name, cg_shader_reason(r));
+        const CgShaderReflection *rf = cg_shader_reflection(r);
+        T_CHECK(rf != NULL);
+        T_EQ_U64(storage_buffers(rf), cases[i].binding_count);
+        if (rf) {
+            T_EQ_U64(!!(rf->features & CG_SHADER_F_GLOBAL_MEMORY), cases[i].binding_count == 0);
+            for (uint32_t j = 0; j < rf->resource_count; j++) {
+                const CgShaderResource *res = &rf->resources[j];
+                if (res->kind != CG_SHADER_RES_STORAGE) continue;
+                T_EQ_U64(res->bank, 3);
+                T_EQ_U64(res->offset, 0x28);
+                T_CHECK(res->flags & CG_SHADER_RES_WRITTEN);
+            }
+        }
+        cg_shader_free(r);
+        if (t_failed != failed_before) fprintf(stderr, "storage base case: %s\n", cases[i].name);
     }
-    cg_shader_free(r);
 }
+
+#undef LDC
+#undef ADD_INDEX
+#undef SCALE_INDEX
+#undef STORE_AND_EXIT
 
 // One host: pools on or off, the cap. Returns the child's checks' result (0: all passed)
 static int run(int pools, uint32_t cap) {
@@ -185,7 +244,7 @@ static int run(int pools, uint32_t cap) {
     }
     cg_shader_free(r);
     if (pools && !cap) pooled_texel_test(ctl);
-    if (!pools) scaled_storage_index_test(ctl);
+    if (!pools) storage_base_test(ctl);
     return t_report(pools ? "t_shader_tables (pools)" : "t_shader_tables (no pools)");
 }
 

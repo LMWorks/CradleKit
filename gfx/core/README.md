@@ -728,8 +728,15 @@ colour attachments; the counter line also gives the host's present-to-present ti
 longest, frames over 25 ms, and those in the run); `CG_VK_SNAP_DIR` adds each pass's first attachment as that pass left
 it; `CG_VK_DUMP_SPV=<dir>` keeps every stage's SPIR-V as the device gets it.
 
-`CG_VK_DEVICE_DIAG` is off by default. Set it to `1` to capture recent submissions and collect GPU fault details
-and checkpoints on drivers that support them. Set it to `2` to include shader checkpoints for draws and dispatches.
+`CG_VK_DEVICE_DIAG` is off by default. Set it to `1` to capture recent submissions, including shader keys
+for checkpointed passes, and collect GPU faults on drivers that support them. Set it to `2` for per-draw checkpoints.
+
+Set `CG_VK_SHADER_BOUNDS=1` before starting the process to enable additional shader storage, descriptor-index and
+guest-address alignment checks. It is off by default. It reserves the last pooled texture slot as a stand-in for out-of-range reads and drops
+out-of-range writes. With the checks enabled, `CG_VK_DEVICE_DIAG=1` or `CG_CORE_SUBMIT_PROFILE=1` also samples
+rejected accesses on devices with buffer device addresses and stage atomics. The first completed sample per class
+logs the shader, pass and address. Storage samples encode the shader's storage descriptor ordinal and byte offset. Counts are capped per
+batch, and an in-flight batch may be unavailable after a device loss.
 
 Raging Loop, 2026-11-29 (rea-msi, RTX 4060 Laptop): the KEMCO and PQube publisher logos and the "Made with Unity"
 splash draw as nxnative's reference frames show them (live run, `--shot`). A capture recorded on this back end

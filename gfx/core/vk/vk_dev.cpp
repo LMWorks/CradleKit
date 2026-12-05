@@ -467,8 +467,17 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
         .dynamic_vertex = !!vi_have.vertexInputDynamicState,
         .dynamic_blend = e3_have.extendedDynamicState3ColorBlendEnable && e3_have.extendedDynamicState3ColorBlendEquation,
     };
-    const TranslationProfile translation = vk_translation_profile(caps, *v->cfg);
-    const CgShaderHost &sh = translation.host;
+    TranslationProfile translation = vk_translation_profile(caps, *v->cfg);
+    CgShaderHost &sh = translation.host;
+    const bool shader_bda = f12_have.bufferDeviceAddress && have.features.shaderInt64;
+    const bool guest_bda = v->cfg->guest_pages && shader_bda;
+    sh.no_guest_pages = !shader_bda;
+    // The translator freezes its host profile at its first translation.
+    static const bool shader_bounds = setting("CG_VK_SHADER_BOUNDS", false);
+    sh.access_bounds = v->shader_bounds = shader_bounds;
+    if (sh.access_bounds && shader_bda && (diagnostics || submit_profile_enabled))
+        sh.access_diagnostics = 1u | (have.features.fragmentStoresAndAtomics ? 2u : 0u) |
+                                (have.features.vertexPipelineStoresAndAtomics ? 4u : 0u);
     // MoltenVK advertises barycentrics, but its SPIR-V to MSL conversion rejects PerVertexKHR.
     const bool has_bary = sh.fragment_barycentric, has_shared64 = sh.shared_int64_atomics, has_img64 = sh.image_int64_atomics;
     if (query) {
@@ -556,8 +565,8 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
     f12.shaderUniformTexelBufferArrayNonUniformIndexing = f12_have.shaderUniformTexelBufferArrayNonUniformIndexing;
     f12.shaderStorageTexelBufferArrayNonUniformIndexing = f12_have.shaderStorageTexelBufferArrayNonUniformIndexing;
     // the guest page table (vk_mem.cpp): buffer device addresses, when the front end asked for it
-    v->has_bda = v->cfg->guest_pages && f12_have.bufferDeviceAddress;
-    f12.bufferDeviceAddress = v->has_bda ? VK_TRUE : VK_FALSE;
+    v->has_bda = guest_bda;
+    f12.bufferDeviceAddress = shader_bda ? VK_TRUE : VK_FALSE;
     VkPhysicalDeviceVulkan11Features f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
     f11.storageBuffer16BitAccess = f11_have.storageBuffer16BitAccess;
     f11.uniformAndStorageBuffer16BitAccess = f11_have.uniformAndStorageBuffer16BitAccess;
@@ -588,6 +597,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
     v->has_anisotropy = have.features.samplerAnisotropy;
     // the geometry emulation's vertex stage stores its outputs (gfx/shader/README.md, "Geometry emulation")
     f2.features.vertexPipelineStoresAndAtomics = have.features.vertexPipelineStoresAndAtomics;
+    f2.features.fragmentStoresAndAtomics = have.features.fragmentStoresAndAtomics;
     v->emulate_gs = !!(translation.policy & TRANSLATE_EMULATE_GEOMETRY);
     float prio = 1;
     VkDeviceQueueCreateInfo qi[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, v->qfam, 1, &prio},
@@ -737,6 +747,21 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
         return 0;
     }
     memset(v->zero_a.map, 0, 65536);
+    if (diagnostics || submit_profile_enabled)
+        vk_log(v, "core: shader access bounds: %s", v->shader_bounds ? "on" : "off");
+    if (sh.access_diagnostics) {
+        const uint64_t bytes = sizeof(ShaderAccessRecord) * CG_SHADER_ACCESS_KINDS * Vk::NBATCH;
+        v->shader_access = vk_buffer(v, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                    &v->shader_access_alloc);
+        if (v->shader_access) {
+            memset(v->shader_access_alloc.map, 0, bytes);
+            VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, v->shader_access};
+            v->shader_access_address = vkGetBufferDeviceAddress(v->dev, &ai);
+        }
+        vk_log(v, "core: shader access diagnostics: %s (stage families %#x)",
+               v->shader_access_address ? "enabled" : "no buffer", sh.access_diagnostics);
+    }
     if (v->has_bda) {   // two-level 4 KiB guest page table: L1 root (2 MiB, covers [0, 1 TiB)), L2 tables on demand
         v->gpages = vk_buffer(v, Vk::GPAGES_L1_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &v->gpages_a);
@@ -1068,12 +1093,24 @@ static void wait_end(Vk *v, uint64_t t0) {
     v->wait_ns[v->wait_why] += plat_now_ns() - t0;
 }
 
-static void lost_checkpoints(Vk *v) {
+void vk_log_shader_program(Vk *v, const Program *p) {
+    if (!p) return;
+    for (uint32_t i = 0; i < CG_PROG_SLOTS; i++) {
+        if (!p->st[i].present || !p->st[i].refl) continue;
+        char key[CG_SHADER_KEY_SIZE * 2 + 1];
+        for (unsigned k = 0; k < CG_SHADER_KEY_SIZE; k++) snprintf(key + k * 2, 3, "%02x", p->st[i].key[k]);
+        const auto &r = *p->st[i].refl;
+        unsigned storage = 0;
+        for (uint32_t k = 0; k < r.resource_count; k++) storage += r.resources[k].kind == CG_SHADER_RES_STORAGE;
+        vk_log(v, "core: GPU program %u stage %u shader %s global %u storage bindings %u", p->id, i, key,
+               !!(r.features & CG_SHADER_F_GLOBAL_MEMORY), storage);
+    }
+}
+
+static void lost_checkpoints(Vk *v, const PartTrace *history) {
     if (!v->checkpoint_data) return;
-    PartTrace history[64];
     uint32_t n = 0;
     plat_mutex_lock(&v->qlock);
-    memcpy(history, v->recent, sizeof history);
     v->checkpoint_data(v->q, &n, nullptr);
     std::vector<VkCheckpointDataNV> data(n, {VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV});
     if (n) v->checkpoint_data(v->q, &n, data.data());
@@ -1083,11 +1120,20 @@ static void lost_checkpoints(Vk *v) {
     for (uint32_t i = 0; i < n; i++) {
         uint64_t m = (uintptr_t)data[i].pCheckpointMarker;
         unsigned kind = (m >> 32) & 15, seq = (unsigned)(m >> 36);
-        uint64_t batch = 0;
-        const auto &p = history[seq % 64];
-        if ((p.seq & 0xfffffff) == seq) batch = p.batch;
+        const PartTrace *part = std::find_if(history, history + 64, [=](const PartTrace &p) {
+            return p.seq && (p.seq & 0xfffffff) == seq;
+        });
         vk_log(v, "core: GPU checkpoint stage %#x batch %llu part %u %s detail %08x", (unsigned)data[i].stage,
-               (unsigned long long)batch, seq, kind <= CP_COMPUTE_INDIRECT ? names[kind] : names[0], (unsigned)m);
+               (unsigned long long)(part != history + 64 ? part->batch : 0), seq,
+               kind <= CP_COMPUTE_INDIRECT ? names[kind] : names[0], (unsigned)m);
+        if (kind == CP_PASS && part != history + 64) {
+            std::vector<const Program *> seen;
+            for (const auto &work : part->work) {
+                if (work.pass != (uint32_t)m || std::find(seen.begin(), seen.end(), work.program) != seen.end()) continue;
+                seen.push_back(work.program);
+                vk_log_shader_program(v, work.program);
+            }
+        }
     }
 }
 
@@ -1097,7 +1143,7 @@ void vk_device_lost(Vk *v, VkResult result) {
     // Snapshot under the queue lock: a guest fence observer can report the loss on another thread.
     PartTrace history[64];
     plat_mutex_lock(&v->qlock);
-    memcpy(history, v->recent, sizeof history);
+    std::copy(v->recent, v->recent + 64, history);
     plat_mutex_unlock(&v->qlock);
     std::sort(std::begin(history), std::end(history), [](const PartTrace &a, const PartTrace &b) { return a.seq < b.seq; });
     for (const auto &p : history) if (p.seq)
@@ -1106,7 +1152,7 @@ void vk_device_lost(Vk *v, VkResult result) {
                (unsigned long long)p.start, (unsigned long long)p.end, p.flushed, p.copies, p.regions,
                (unsigned long long)p.copy_bytes, p.readbacks, p.textures, p.compute, p.passes, p.pool,
                p.staging_refused, p.descriptor_flushes);
-    lost_checkpoints(v);
+    lost_checkpoints(v, history);
     if (v->fault_info) {
         VkDeviceFaultCountsEXT counts = {VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
         VkResult r = v->fault_info(v->dev, &counts, nullptr);
@@ -1222,6 +1268,12 @@ void vk_present_acquire(Vk *v) {
 // Presents crop of src scaled into the window, on its own command buffer after the batches before it (the queue keeps
 // their order). FIFO: the swapchain paces at the display's rate (in vk_present_acquire, made here when it was not)
 void vk_present(Vk *v, Img *src, const int crop[4]) {
+    if (v->shader_access_address && ++v->shader_access_presents % 120 == 0) {
+        const auto &n = v->shader_access_counts;
+        vk_log(v, "core: shader access samples through present %u: global read %llu, global write or atomic %llu, "
+                  "storage bounds %llu, descriptor index %llu", v->shader_access_presents,
+               (unsigned long long)n[0], (unsigned long long)n[1], (unsigned long long)n[2], (unsigned long long)n[3]);
+    }
     if (v->wait_stats && ++v->wait_presents % 60 == 0) {
         static const char *const why[Vk::WAIT_KINDS] = {"other", "pool", "ring", "throttle", "cmd", "staging", "readback"};
         char line[512];

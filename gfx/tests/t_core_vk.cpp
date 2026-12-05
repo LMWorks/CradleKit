@@ -696,7 +696,7 @@ Insn stg(uint64_t ra, uint64_t rs, uint64_t off) { return {0x386 | G7 | ra << 24
 // c0 + 4"): a stage stores c0 + 4, + 8 and + 12 through its storage entry (c0 + 0x10). A direct dispatch's come with the
 // inline bank; an indirect dispatch's are copied there by the GPU from its arguments (CgRecDispatch.ind_c0), which a
 // copy earlier in the same batch wrote
-void nvn2_dispatch_counts_test() {
+void nvn2_dispatch_counts_test(bool bounds) {
     memset(mem, 0, MEM_BYTES);
     dirty = 1;
     CgCoreConfig cfg;
@@ -716,7 +716,8 @@ void nvn2_dispatch_counts_test() {
     const uint32_t ind[3] = {2, 3, 4};
     memcpy(mem + IND_SRC, ind, sizeof ind);
     dirty = 1;
-    for (int indirect = 0; indirect < 2; indirect++) {
+    for (int mode = 0; mode < (bounds ? 3 : 2); mode++) {
+        const bool indirect = mode == 1, short_range = mode == 2;
         memset(mem + OUT, 0xee, 16), memset(mem + OUT + 0x800, 0xee, 16);
         dirty = 1;
         cg_core_written(c, A(OUT), 0x810);
@@ -734,7 +735,7 @@ void nvn2_dispatch_counts_test() {
         const uint32_t direct[3] = {5, 6, 7};
         if (!indirect) memcpy(b + 4, direct, 12);
         const uint64_t out = A(OUT);
-        const uint32_t out_size = 16;
+        const uint32_t out_size = short_range ? 8 : 16;
         memcpy(b + 0x10, &out, 8), memcpy(b + 0x18, &out_size, 4);
         CgRecDispatch *d = r.put<CgRecDispatch>(CG_REC_DISPATCH);
         if (indirect) d->ind = A(IND), d->ind_c0 = 4;
@@ -744,10 +745,10 @@ void nvn2_dispatch_counts_test() {
         submit(c);
         uint32_t got[3];
         memcpy(got, mem + OUT + 0x800, sizeof got);
-        printf("t_core_vk: nvn2_dispatch_counts (%s): %u %u %u\n", indirect ? "indirect" : "direct", got[0], got[1], got[2]);
+        printf("t_core_vk: nvn2_dispatch_counts (%s): %u %u %u\n", indirect ? "indirect" : short_range ? "short storage range" : "direct", got[0], got[1], got[2]);
         T_EQ_U64(got[0], indirect ? 2 : 5);
         T_EQ_U64(got[1], indirect ? 3 : 6);
-        T_EQ_U64(got[2], indirect ? 4 : 7);
+        T_EQ_U64(got[2], indirect ? 4 : short_range ? 0xeeeeeeeeu : 7);
     }
     cg_core_destroy(c);
 }
@@ -4093,6 +4094,36 @@ VKAPI_ATTR VkResult VKAPI_CALL before_batch_two(VkDevice dev, VkSemaphore sem, u
     return VK_SUCCESS;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL failed_last_submit(VkQueue, uint32_t, const VkSubmitInfo2 *, VkFence) {
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+void failed_batch_submit_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    const char *why = "";
+    CgCoreHost host = {nullptr, nullptr, quiet};
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be != nullptr);
+    if (!be) return;
+    auto *v = (cg::Vk *)be->self;
+    cg::vk_cmd_begin(v);
+    T_EQ_U64(cg::vk_cmd_submit(v, 0), VK_SUCCESS);
+    cg::vk_cmd_begin(v);
+    observed_timeline = v->seq_tl;
+    observed_wait = 0;
+    staging_wait = cg::vkWaitSemaphores;
+    auto submit = cg::vkQueueSubmit2;
+    cg::vkWaitSemaphores = observe_wait;
+    cg::vkQueueSubmit2 = failed_last_submit;
+    T_CHECK(cg::vk_cmd_submit(v, 1) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    cg::vkQueueSubmit2 = submit;
+    cg::vkWaitSemaphores = staging_wait;
+    T_EQ_U64(observed_wait, 1);
+    T_EQ_U64(be->fence_done(v), 1);
+    be->destroy(v);
+}
+
 void page_table_retirement_test() {
     constexpr uint64_t page = 4096, address = 0x10000000, alias = 0x10400000;
     CgCoreConfig cfg{};
@@ -4455,7 +4486,7 @@ void storage_writes_test() {
 // Gather (TLD4) with 6-bit offsets outside Metal's -8..7 range (nxnative shaders.md, "Runtime per-texel gathers wrap
 // wide offsets on Metal"): runtime and constant per-texel offsets (PTP) and single offsets (AOFFI) on a 64x64 R32F
 // ramp texture holding y*64 + x. Without coordinate-shift lowering, Metal wraps runtime offsets to 4 bits (+8 -> -8).
-void gather_offsets_test() {
+void gather_offsets_test(bool bounds) {
     memset(mem, 0, MEM_BYTES);
     const uint64_t TX = IMG_OFF + (256 << 10), UB = 2 << 20, VB = 3 << 20;
     float *ramp = (float *)(mem + TX);
@@ -4516,15 +4547,20 @@ void gather_offsets_test() {
         {ldc3(4, 4), ldc3(5, 8), ldc3(6, 24), tld4_c3(1)},                     // runtime AOFFI
         {ldc3(4, 4), ldc3(5, 8), mov_u32(6, aoffi), tld4_c3(1)},               // constant AOFFI
     };
-    const float want[4][4] = {
+    const float want[5][4] = {
         {32 * 64 + 40, 32 * 64 + 23, 42 * 64 + 32, 21 * 64 + 32},
         {32 * 64 + 40, 32 * 64 + 23, 42 * 64 + 32, 21 * 64 + 32},
         {24 * 64 + 40, 24 * 64 + 41, 23 * 64 + 41, 23 * 64 + 40},
         {24 * 64 + 40, 24 * 64 + 41, 23 * 64 + 41, 23 * 64 + 40},
     };
-    const char *names[4] = {"runtime_ptp", "const_ptp", "runtime_aoffi", "const_aoffi"};
-    for (int k = 0; k < 4; k++) {
-        Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, fscode[k]);
+    const char *names[5] = {"runtime_ptp", "const_ptp", "runtime_aoffi", "const_aoffi", "invalid texture id"};
+    for (int k = 0; k < (bounds ? 5 : 4); k++) {
+        if (k == 4) {
+            const uint32_t bad_handle = 0xfffff | (1u << 20);
+            memcpy(mem + UB, &bad_handle, sizeof bad_handle);
+            cg_core_written(c, A(UB), sizeof bad_handle);
+        }
+        Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, fscode[k == 4 ? 0 : k]);
         CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
                              {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
         uint32_t prog = cg_core_program(c, sc, 2);
@@ -4611,6 +4647,8 @@ void new_depth_zero_test() {
 }   // namespace
 
 int main(void) {
+    const char *shader_bounds = getenv("CG_VK_SHADER_BOUNDS");
+    const bool bounds = shader_bounds && atoi(shader_bounds) != 0;
     setvbuf(stdout, nullptr, _IONBF, 0);   // (a run that hangs still shows how far it got)
 #ifdef _WIN32   // (MinGW's C runtime has no aligned_alloc)
     mem = (uint8_t *)_aligned_malloc(MEM_BYTES, 65536);
@@ -4638,7 +4676,7 @@ int main(void) {
     geometry_limits_test(0);
     geometry_limits_test(1);
     nvn2_c1_test();
-    nvn2_dispatch_counts_test();
+    nvn2_dispatch_counts_test(bounds);
     dispatch_barrier_test();
     pool_ring_test();
     no_cpu_write_test();
@@ -4696,10 +4734,11 @@ int main(void) {
     pool_fail_test();
     storage_writes_test();
     new_depth_zero_test();
-    gather_offsets_test();
+    gather_offsets_test(bounds);
     virtual_pool_test(CG_MEM_MIRROR);
     virtual_pool_test(CG_MEM_IMPORT);
     page_table_retirement_test();
+    failed_batch_submit_test();
     {   // a fresh cache folder per run
         char dir[256];
         snprintf(dir, sizeof dir, "%s/t_core_vk_cache_%d_%llx", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid(),

@@ -56,7 +56,7 @@ extern thread_local bool g_nvn2_miss_log_this;
 } // namespace Shader::Optimization
 
 // The translator's version: part of every stamp. Raise it with any change to what a translation gives.
-#define CG_SHADER_TRANSLATOR "cradlekit-shader 29 (typed texel variants, NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
+#define CG_SHADER_TRANSLATOR "cradlekit-shader 31 (typed texel variants, NVN 1 Maxwell and native NVN 2 Ampere front ends, Eden via Grapnel 44047b8)"
 
 using namespace cg_shader;
 
@@ -152,6 +152,9 @@ Shader::Profile make_profile(const CgShaderHost& h, bool pinned) {
     }
     p.min_ssbo_alignment = std::max<uint32_t>(h.storage_alignment, 16);
     p.texture_pools = h.texture_pools != 0;
+    p.access_diagnostics = h.access_diagnostics;
+    p.access_bounds = h.access_bounds != 0;
+    p.no_guest_pages = h.no_guest_pages != 0;
     p.position_invariant = h.position_invariant != 0;
     return p;
 }

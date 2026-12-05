@@ -27,6 +27,9 @@ struct Profile {
     bool support_uniform_and_storage_buffer_16bit{};
     bool support_storage_buffer_16bit{};
     bool support_int64{};
+    u8 access_diagnostics{};
+    bool access_bounds{};
+    bool no_guest_pages{};
     bool support_vertex_instance_id{};
     bool support_float_controls{};
     bool support_separate_denorm_behavior{};

@@ -30,23 +30,25 @@ Id StorageIndex(EmitContext& ctx, const IR::Value& offset, size_t element_size,
     return index;
 }
 
-Id StoragePointer(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
-                  const StorageTypeDefinition& type_def, size_t element_size,
-                  Id StorageDefinitions::*member_ptr, u32 index_offset = 0) {
+template <class F>
+Id WithStorage(EmitContext& ctx, Id result, const IR::Value& binding, const IR::Value& offset,
+               const StorageTypeDefinition& type_def, u32 size,
+               Id StorageDefinitions::*member_ptr, u32 index_offset, F emit) {
     if (!binding.IsImmediate()) {
         throw NotImplementedException("Dynamic storage buffer indexing");
     }
     const Id ssbo{ctx.ssbos[binding.U32()].*member_ptr};
-    const Id index{StorageIndex(ctx, offset, element_size, index_offset)};
-    return ctx.OpAccessChain(type_def.element, ssbo, ctx.u32_zero_value, index);
+    const Id index{StorageIndex(ctx, offset, size, index_offset)};
+    return ctx.GuardStorage(result, ssbo, index, binding.U32(), size, [&] {
+        return emit(ctx.OpAccessChain(type_def.element, ssbo, ctx.u32_zero_value, index));
+    });
 }
 
 Id LoadStorage(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset, Id result_type,
                const StorageTypeDefinition& type_def, size_t element_size,
                Id StorageDefinitions::*member_ptr, u32 index_offset = 0) {
-    const Id pointer{
-        StoragePointer(ctx, binding, offset, type_def, element_size, member_ptr, index_offset)};
-    return ctx.OpLoad(result_type, pointer);
+    return WithStorage(ctx, result_type, binding, offset, type_def, element_size, member_ptr,
+                       index_offset, [&](Id pointer) { return ctx.OpLoad(result_type, pointer); });
 }
 
 Id LoadStorage32(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
@@ -58,9 +60,8 @@ Id LoadStorage32(EmitContext& ctx, const IR::Value& binding, const IR::Value& of
 void WriteStorage(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset, Id value,
                   const StorageTypeDefinition& type_def, size_t element_size,
                   Id StorageDefinitions::*member_ptr, u32 index_offset = 0) {
-    const Id pointer{
-        StoragePointer(ctx, binding, offset, type_def, element_size, member_ptr, index_offset)};
-    ctx.OpStore(pointer, value);
+    WithStorage(ctx, {}, binding, offset, type_def, element_size, member_ptr, index_offset,
+                [&](Id pointer) { ctx.OpStore(pointer, value); return Id{}; });
 }
 
 void WriteStorage32(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset, Id value,
@@ -71,10 +72,12 @@ void WriteStorage32(EmitContext& ctx, const IR::Value& binding, const IR::Value&
 
 void WriteStorageByCasLoop(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                            Id value, Id bit_offset, Id bit_count) {
-    const Id pointer{StoragePointer(ctx, binding, offset, ctx.storage_types.U32, sizeof(u32),
-                                    &StorageDefinitions::U32)};
-    ctx.OpFunctionCall(ctx.TypeVoid(), ctx.write_storage_cas_loop_func, pointer, value, bit_offset,
-                       bit_count);
+    WithStorage(ctx, {}, binding, offset, ctx.storage_types.U32, sizeof(u32), &StorageDefinitions::U32, 0,
+                [&](Id pointer) {
+                    ctx.OpFunctionCall(ctx.TypeVoid(), ctx.write_storage_cas_loop_func, pointer, value,
+                                       bit_offset, bit_count);
+                    return Id{};
+                });
 }
 } // Anonymous namespace
 

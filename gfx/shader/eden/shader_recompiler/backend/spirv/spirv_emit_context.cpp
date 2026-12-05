@@ -21,6 +21,7 @@
 #include "shader_recompiler/backend/spirv/global_helper_policy.h"
 #include "shader_recompiler/backend/spirv/mma_layout.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
+#include "shader_recompiler/backend/spirv/guest_access.h"
 #ifndef LONGSHOT_ENV_H   // (env_on: the switches' one rule)
 #include "longshot_env.h"
 #endif
@@ -543,6 +544,22 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
     DefineCommonTypes(program.info);
     DefineCommonConstants();
     DefineInterfaces(program);
+    wants_pool_limit = profile.access_bounds && profile.texture_pools && (!program.info.texture_descriptors.empty() ||
+        !program.info.texture_buffer_descriptors.empty() || !program.info.image_descriptors.empty() ||
+        !program.info.image_buffer_descriptors.empty());
+    const u8 access_stage{stage == Stage::Compute ? u8{1} : stage == Stage::Fragment ? u8{2} : u8{4}};
+    wants_access_log = profile.access_bounds && (profile.access_diagnostics & access_stage) &&
+        (wants_pool_limit || program.info.uses_global_memory || !program.info.storage_buffers_descriptors.empty());
+    wants_guest_pages = program.info.uses_global_memory && profile.support_int64 && !profile.no_guest_pages;
+    if (wants_access_log) {
+        if (!Sirit::ValidId(U64)) {
+            AddCapability(spv::Capability::Int64);
+            U64 = Name(TypeInt(64, false), "u64");
+        }
+        AddCapability(spv::Capability::PhysicalStorageBufferAddresses);
+        AddExtension("SPV_KHR_physical_storage_buffer");
+        SetMemoryModel(spv::AddressingModel::PhysicalStorageBuffer64, spv::MemoryModel::GLSL450);
+    }
     // (RX_VK_MESH_FIRST=1, with RX_VK_MESH_ARGS=1: off, one task program with it hung or ended the game at its first draw)
     if (stage == Stage::Task && !runtime_info.mesh_fallback && env_on("RX_VK_MESH_FIRST") &&
         profile.unified_descriptor_binding && profile.support_int64) {
@@ -568,7 +585,6 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
         wants_mesh_first = stage == Stage::Task;
         // (the push block is made below, before DefineGlobalMemoryFunctions can ask for the page table: a fallback stage
         // that follows pointers needs its member now, or the block would be made without it)
-        wants_guest_pages = program.info.uses_global_memory && profile.support_int64;
         if (!Sirit::ValidId(U64)) {
             AddCapability(spv::Capability::Int64);
             U64 = Name(TypeInt(64, false), "u64");
@@ -589,6 +605,8 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
         mesh_info = program.mesh;
         DefineRescalingInputPushConstant();
     }
+    if (wants_pool_limit || wants_access_log) DefineRescalingInputPushConstant();
+    if (wants_access_log) DefineAccessLog();
     DefineMesh(program);
     DefineLocalMemory(program);
     DefineSharedMemory(program);
@@ -1083,6 +1101,91 @@ void EmitContext::DefineWriteStorageCasLoopFunction(const Info& info) {
     write_storage_cas_loop_func = func;
 }
 
+void EmitContext::RecordAccess(Id address, u32 kind, u32 width) {
+    if (record_access_func.value)
+        OpFunctionCall(void_id, record_access_func, address, Const(kind), Const(width << 8 | static_cast<u32>(stage)));
+}
+
+void EmitContext::RecordStorageBounds(Id index, u32 binding, u32 width) {
+    if (!record_access_func.value) return;
+    const Id descriptor{Constant(U64, static_cast<u64>(binding) << 32)};
+    const Id offset{OpIMul(U32[1], index, Const(width))};
+    RecordAccess(OpBitwiseOr(U64, descriptor, OpUConvert(U64, offset)), 2, width);
+}
+
+Id EmitContext::PoolLimit() {
+    const Id pointer{TypePointer(spv::StorageClass::PushConstant, U32[1])};
+    return OpLoad(U32[1], OpAccessChain(pointer, rescaling_push_constants, Const(pool_limit_member)));
+}
+
+Id EmitContext::CheckedPoolIndex(Id index) {
+    if (!wants_pool_limit || pool_index_guarded) return index;
+    const Id limit{PoolLimit()};
+    const Id valid{OpULessThan(U1, index, limit)};
+    if (record_access_func.value) {
+        const Id miss{OpLabel()}, end{OpLabel()};
+        OpSelectionMerge(end, spv::SelectionControlMask::MaskNone);
+        OpBranchConditional(valid, end, miss);
+        AddLabel(miss);
+        RecordAccess(OpUConvert(U64, index), 3, 0);
+        OpBranch(end);
+        AddLabel(end);
+        if (current_block_label.value) block_exit_labels[current_block_label.value] = end;
+    }
+    return OpSelect(U32[1], valid, index, limit);
+}
+
+// A dedicated host-coherent record per batch and access class. Only misses use atomics.
+void EmitContext::DefineAccessLog() {
+    const Id signature{TypeFunction(void_id, U64, U32[1], U32[1])};
+    const Id fn{OpFunction(void_id, spv::FunctionControlMask::DontInline, signature)};
+    const Id address{OpFunctionParameter(U64)}, kind{OpFunctionParameter(U32[1])}, info{OpFunctionParameter(U32[1])};
+    AddLabel();
+    const Id push64{TypePointer(spv::StorageClass::PushConstant, U64)};
+    const Id push32{TypePointer(spv::StorageClass::PushConstant, U32[1])};
+    const Id base{OpLoad(U64, OpAccessChain(push64, rescaling_push_constants, Const(access_log_member)))};
+    const Id enabled{OpINotEqual(U1, base, Constant(U64, u64{0}))};
+    const Id active{OpLabel()}, end{OpLabel()};
+    OpSelectionMerge(end, spv::SelectionControlMask::MaskNone);
+    OpBranchConditional(enabled, active, end);
+    AddLabel(active);
+    const Id block{TypeStruct(U32[1], U32[1], U32[1], U32[1], U64)};
+    Decorate(block, spv::Decoration::Block);
+    for (u32 i = 0; i < 5; i++) MemberDecorate(block, i, spv::Decoration::Offset, i * 4);
+    const Id entry{OpIAdd(U64, base, OpUConvert(U64, OpIMul(U32[1], kind, Const(GuestAccess::RecordBytes))))};
+    const auto space = spv::StorageClass::PhysicalStorageBuffer;
+    const Id physical{OpConvertUToPtr(TypePointer(space, block), entry)};
+    const auto word = [&](u32 member) { return OpAccessChain(TypePointer(space, U32[1]), physical, Const(member)); };
+    const Id scope{Const(static_cast<u32>(spv::Scope::Device))};
+    const Id counter{word(0)};
+    const Id below_cap{OpULessThan(U1, OpAtomicLoad(U32[1], counter, scope, u32_zero_value), Const(GuestAccess::CountCap))};
+    const Id count{OpLabel()}, done{OpLabel()};
+    OpSelectionMerge(done, spv::SelectionControlMask::MaskNone);
+    OpBranchConditional(below_cap, count, done);
+    AddLabel(count);
+    const Id old{OpAtomicIAdd(U32[1], counter, scope, u32_zero_value, Const(1U))};
+    const Id first{OpIEqual(U1, old, u32_zero_value)};
+    const Id store{OpLabel()}, stored{OpLabel()};
+    OpSelectionMerge(stored, spv::SelectionControlMask::MaskNone);
+    OpBranchConditional(first, store, stored);
+    AddLabel(store);
+    OpStore(word(1), info, spv::MemoryAccessMask::Aligned, 4U);
+    OpStore(word(2), OpLoad(U32[1], OpAccessChain(push32, rescaling_push_constants, Const(access_program_member))),
+            spv::MemoryAccessMask::Aligned, 4U);
+    OpStore(word(3), OpLoad(U32[1], OpAccessChain(push32, rescaling_push_constants, Const(access_pass_member))),
+            spv::MemoryAccessMask::Aligned, 4U);
+    OpStore(OpAccessChain(TypePointer(space, U64), physical, Const(4U)), address, spv::MemoryAccessMask::Aligned, 8U);
+    OpBranch(stored);
+    AddLabel(stored);
+    OpBranch(done);
+    AddLabel(done);
+    OpBranch(end);
+    AddLabel(end);
+    OpReturn();
+    OpFunctionEnd();
+    record_access_func = fn;
+}
+
 // Two-level 4 KiB guest page table covering [0, 1 TiB) (40-bit guest address space):
 // L1: 262,144 u64 entries (2 MiB, indexed by addr >> 22) -> L2 device address or 0.
 // L2: 1,024 u64 entries (8 KiB, indexed by (addr >> 12) & 0x3ff) -> 4 KiB page device address or 0.
@@ -1106,7 +1209,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
     // RX_VK_FOLLOW_GRAPHICS=0: off)
     static const bool graphics{!getenv("RX_VK_FOLLOW_GRAPHICS") || atoi(getenv("RX_VK_FOLLOW_GRAPHICS")) != 0};
     const bool graphics_stage{stage == Stage::VertexB || stage == Stage::Fragment};
-    const bool follow_pointers{(stage == Stage::Compute || (graphics && graphics_stage && !info.uses_render_area)) && !no_follow};
+    const bool follow_pointers{(stage == Stage::Compute || (graphics && graphics_stage && !info.uses_render_area)) && !no_follow && !profile.no_guest_pages};
     Id ptr_u64{};
     if (follow_pointers) {
         wants_guest_pages = true;
@@ -1157,7 +1260,12 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
                            : Constant(U64, u64{0})};   // (pushed: L1 root table's device address, 0 for none)
         const Id in_range{OpULessThan(U1, addr, Constant(U64, kGuestPagesLimit))};
         const Id fits{OpULessThanEqual(U1, OpBitwiseAnd(U64, addr, Constant(U64, u64{0xfff})), Constant(U64, u64{0x1000 - size}))};
-        const Id inside{OpLogicalAnd(U1, OpLogicalAnd(U1, in_range, OpINotEqual(U1, table, Constant(U64, u64{0}))), fits)};
+        const auto alignment = std::min(size, 4U);
+        Id inside{OpLogicalAnd(U1, OpLogicalAnd(U1, in_range, OpINotEqual(U1, table, Constant(U64, u64{0}))), fits)};
+        if (profile.access_bounds) {
+            const Id aligned{OpIEqual(U1, OpBitwiseAnd(U64, addr, Constant(U64, u64{alignment - 1})), Constant(U64, u64{0}))};
+            inside = OpLogicalAnd(U1, inside, aligned);
+        }
         const Id l1_label{OpLabel()};
         const Id else_label{OpLabel()};
         OpSelectionMerge(else_label, spv::SelectionControlMask::MaskNone);
@@ -1174,13 +1282,19 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
         const Id l2_idx{OpBitwiseAnd(U64, OpShiftRightLogical(U64, addr, Const(12U)), Constant(U64, u64{0x3ff}))};
         const Id l2_slot{OpIAdd(U64, l2, OpShiftLeftLogical(U64, l2_idx, Const(3U)))};
         const Id page{psb_load(U64, l2_slot, 8U)};
-        const Id mapped{OpINotEqual(U1, page, Constant(U64, u64{0}))};
+        const Id target{OpIAdd(U64, page, OpBitwiseAnd(U64, addr, Constant(U64, u64{0xfff})))};
+        Id mapped{OpINotEqual(U1, page, Constant(U64, u64{0}))};
+        if (profile.access_bounds) {
+            const Id target_aligned{OpIEqual(U1, OpBitwiseAnd(U64, target, Constant(U64, u64{alignment - 1})),
+                                             Constant(U64, u64{0}))};
+            mapped = OpLogicalAnd(U1, mapped, target_aligned);
+        }
         const Id hit_label{OpLabel()};
         const Id miss_l2_label{OpLabel()};
         OpSelectionMerge(miss_l2_label, spv::SelectionControlMask::MaskNone);
         OpBranchConditional(mapped, hit_label, miss_l2_label);
         AddLabel(hit_label);
-        hit(OpIAdd(U64, page, OpBitwiseAnd(U64, addr, Constant(U64, u64{0xfff}))));
+        hit(target);
         AddLabel(miss_l2_label);
         OpBranch(miss_l1_label);
         AddLabel(miss_l1_label);
@@ -1562,6 +1676,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
             if (gp_level >= 3) OpReturnValue(psb_load(type, target, 4U));
             else OpReturnValue(ConstantNull(type));
         });
+        RecordAccess(addr, 0, 1U << shift);
         OpReturnValue(ConstantNull(type));
         OpFunctionEnd();
         return func_id;
@@ -1579,6 +1694,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
             if (gp_level >= 3) OpStore(psb_member(type, target), data, spv::MemoryAccessMask::Aligned, 4U);
             OpReturn();
         });
+        RecordAccess(addr, 1, 1U << shift);
         OpReturn();
         OpFunctionEnd();
         return func_id;
@@ -1618,6 +1734,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
                 if (gp_level >= 3) OpReturnValue((this->*atomics[i])(U32[1], psb_member(U32[1], target), scope, u32_zero_value, value));
                 else OpReturnValue(u32_zero_value);
             });
+            RecordAccess(addr, 1, 4);
             OpReturnValue(u32_zero_value);
             OpFunctionEnd();
             atomic_global_func_u32[i] = func_id;
@@ -1638,6 +1755,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
             if (gp_level >= 3) OpReturnValue(cas(psb_member(U32[1], target)));
             else OpReturnValue(u32_zero_value);
         });
+        RecordAccess(addr, 1, 4);
         OpReturnValue(u32_zero_value);
         OpFunctionEnd();
         atomic_global_cas_func_u32 = func_id;
@@ -1694,6 +1812,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
                 OpReturn();
             }
         });
+        RecordAccess(addr, 1, 4);
         OpReturn();
         OpFunctionEnd();
         write_global_cas_loop_func = func;
@@ -1730,6 +1849,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
                 }
                 OpReturn();
             });
+            RecordAccess(addr, 1, bits / 8);
             OpReturn();
             OpFunctionEnd();
             return func;
@@ -1827,6 +1947,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
             else if (native_f32_add) native_add(psb_member(F32[1], target));
             else cas_loop(psb_member(U32[1], target));
         });
+        RecordAccess(addr, 1, 4);
         OpReturnValue(ConstantNull(F32[1]));
         OpFunctionEnd();
         atomic_global_add_f32_func = func;
@@ -1891,6 +2012,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
                 if (gp_level < 3) OpReturnValue(ConstantNull(value_type));
                 else cas_loop(psb_member(U32[1], target));
             });
+            RecordAccess(addr, 1, 4);
             OpReturnValue(ConstantNull(value_type));
             OpFunctionEnd();
             atomic_global_float_pair_func[i] = func;
@@ -1913,7 +2035,7 @@ void EmitContext::DefineRescalingInputPushConstant() {
     if (Sirit::ValidId(rescaling_push_constants)) {
         return;   // (the page table's call and the fallback's: one block)
     }
-    boost::container::static_vector<Id, 12> members{};
+    boost::container::static_vector<Id, 16> members{};
     u32 member_index{0};
 
     rescaling_textures_type = TypeArray(U32[1], Const(4u));
@@ -1947,6 +2069,18 @@ void EmitContext::DefineRescalingInputPushConstant() {
             members.push_back(U64);
             mesh_fallback_indirect_input_member_index = member_index++;
         }
+    }
+    if (wants_pool_limit) {
+        members.push_back(U32[1]);
+        pool_limit_member = member_index++;
+    }
+    if (wants_access_log) {
+        members.push_back(U64);
+        access_log_member = member_index++;
+        members.push_back(U32[1]);
+        access_program_member = member_index++;
+        members.push_back(U32[1]);
+        access_pass_member = member_index++;
     }
     const Id push_constant_struct{TypeStruct(std::span(members.data(), members.size()))};
     Decorate(push_constant_struct, spv::Decoration::Block);
@@ -1986,6 +2120,12 @@ void EmitContext::DefineRescalingInputPushConstant() {
                            MESH_FALLBACK_INDIRECT_INPUT_PUSH_OFFSET);
         }
     }
+    if (wants_pool_limit) MemberDecorate(push_constant_struct, pool_limit_member, spv::Decoration::Offset, GuestAccess::PoolLimit);
+    if (wants_access_log) {
+        MemberDecorate(push_constant_struct, access_log_member, spv::Decoration::Offset, GuestAccess::Log);
+        MemberDecorate(push_constant_struct, access_program_member, spv::Decoration::Offset, GuestAccess::Log + 8);
+        MemberDecorate(push_constant_struct, access_pass_member, spv::Decoration::Offset, GuestAccess::Log + 12);
+    }
     const Id pointer_type{TypePointer(spv::StorageClass::PushConstant, push_constant_struct)};
     rescaling_push_constants = AddGlobalVariable(pointer_type, spv::StorageClass::PushConstant);
     Name(rescaling_push_constants, "rescaling_push_constants");
@@ -2023,6 +2163,7 @@ void EmitContext::DefineRenderArea(const Info& info) {
     }
 
     if (profile.unified_descriptor_binding) {
+        if (Sirit::ValidId(rescaling_push_constants)) return;
         boost::container::static_vector<Id, 1> members{};
         u32 member_index{0};
 
@@ -2327,7 +2468,7 @@ static Id PooledTexelFunction(EmitContext& ctx, TexelOp op) {
     const Id handle = ctx.OpFunctionParameter(ctx.U32[1]);
     const Id coord = size ? Id{} : ctx.OpFunctionParameter(ctx.U32[1]);
     ctx.AddLabel();
-    const Id index = ctx.OpBitwiseAnd(ctx.U32[1], handle, ctx.Const(0xfffffU));
+    const Id index = ctx.CheckedPoolIndex(ctx.OpBitwiseAnd(ctx.U32[1], handle, ctx.Const(0xfffffU)));
     const bool nonuniform = ctx.profile.support_uniform_texel_buffer_array_nonuniform_indexing;
     const auto decorate = [&](Id id) {
         ctx.Decorate(id, spv::Decoration::NonUniform);

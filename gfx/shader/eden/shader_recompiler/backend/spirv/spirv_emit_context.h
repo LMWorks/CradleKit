@@ -17,6 +17,8 @@
 
 #include "shader_recompiler/backend/bindings.h"
 #include "shader_recompiler/frontend/ir/program.h"
+#include "shader_recompiler/frontend/ir/modifiers.h"
+
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
 #include "shader_recompiler/shader_info.h"
@@ -323,7 +325,62 @@ public:
     u32 rescaling_images_member_index{};
     u32 rescaling_downfactor_member_index{};
     u32 guest_pages_member_index{};   // (longshot: GUEST_PAGES_PUSH_OFFSET's member, compute only)
-    bool wants_guest_pages{};
+    bool wants_guest_pages{}, wants_pool_limit{}, wants_access_log{};
+    u32 pool_limit_member{}, access_log_member{}, access_program_member{}, access_pass_member{};
+    Id record_access_func{};
+    bool pool_index_guarded{};
+    Id PoolLimit();
+    Id CheckedPoolIndex(Id index);
+    bool PooledImage(IR::TextureInstInfo info) const {
+        return info.type == TextureType::Buffer ? image_buffers.at(info.descriptor_index).pooled
+                                                : images.at(info.descriptor_index).pooled;
+    }
+
+    template <class F>
+    Id GuardPoolAccess(Id type, IR::TextureInstInfo info, const IR::Value& index, F emit) {
+        if (!wants_pool_limit || !PooledImage(info)) return emit();
+        const Id value{index.IsImmediate() ? Const(index.U32()) : Def(index)};
+        const Id slot{OpBitwiseAnd(U32[1], value, Const(0xfffffU))};
+        const Id valid{OpULessThan(U1, slot, PoolLimit())};
+        const Id hit{OpLabel()}, miss{OpLabel()}, merge{OpLabel()};
+        OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+        OpBranchConditional(valid, hit, miss);
+        AddLabel(hit);
+        pool_index_guarded = true;
+        const Id result{emit()};
+        pool_index_guarded = false;
+        const Id hit_exit{OpLabel()};
+        OpBranch(hit_exit);
+        AddLabel(hit_exit);
+        OpBranch(merge);
+        AddLabel(miss);
+        if (record_access_func.value) RecordAccess(OpUConvert(U64, slot), 3, 0);
+        OpBranch(merge);
+        AddLabel(merge);
+        block_exit_labels[current_block_label.value] = merge;
+        return type.value ? OpPhi(type, result, hit_exit, ConstantNull(type), miss) : Id{};
+    }
+    void RecordAccess(Id address, u32 kind, u32 width);
+    void RecordStorageBounds(Id index, u32 binding, u32 width);
+    void DefineAccessLog();
+
+    template <class F>
+    Id GuardStorage(Id type, Id buffer, Id index, u32 binding, u32 width, F emit) {
+        if (!profile.access_bounds) return emit();
+        const Id valid{OpULessThan(U1, index, OpArrayLength(U32[1], buffer, 0U))};
+        const Id hit{OpLabel()}, miss{OpLabel()}, merge{OpLabel()};
+        OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+        OpBranchConditional(valid, hit, miss);
+        AddLabel(hit);
+        const Id value{emit()};
+        OpBranch(merge);
+        AddLabel(miss);
+        RecordStorageBounds(index, binding, width);
+        OpBranch(merge);
+        AddLabel(merge);
+        block_exit_labels[current_block_label.value] = merge;
+        return type.value ? OpPhi(type, value, hit, ConstantNull(type), miss) : Id{};
+    }
     Id probe_log{};   // (EvilOOT, RX_VK_BLOCK_PROBE: the miss log's U32 storage buffer, per-block entry counters at word 128+)
     u32 mesh_first_member_index{};    // (longshot: MESH_FIRST_PUSH_OFFSET's member, task programs)
     bool wants_mesh_first{};

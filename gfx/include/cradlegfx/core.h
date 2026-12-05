@@ -340,8 +340,8 @@ typedef struct CgCoreConfig {
     // Shader objects' binaries kept in <cache_dir>/shaders-<driver>/ and made again from them (gfx/core/README.md,
     // "Offline prebuild"); no_object_cache: not (the A/B)
     int no_object_cache;
-    // The descriptor pools' texture arrays: elements of each (texture ids 0 .. pool_textures - 1; 0: 65536), at most the
-    // device's limit. A texture registered past it is never sampled (counted in the log)
+    // The descriptor pools' texture arrays: elements of each (0: 65536), at most the device's limit.
+    // CG_VK_SHADER_BOUNDS reserves the last slot for its stand-in. Registrations past the guest limit are logged.
     uint32_t pool_textures;
     // Mesh draws (CG_REC_DRAW_MESH) go through VK_EXT_mesh_shader where the device has it. no_mesh_shaders: as if it had
     // not (the fallback: mesh draws are skipped and counted, logged once; the A/B and the tests)

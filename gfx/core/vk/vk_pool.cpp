@@ -183,7 +183,7 @@ int vk_pool_init(Vk *v, const char **why) {
     vkGetPhysicalDeviceProperties2(v->pd, &pp);
     v->pool_sync_all = p12.driverID == VK_DRIVER_ID_MESA_KOSMICKRISP;   // (vk_pool_sync)
     if (const char *e = getenv("CG_VK_POOL_SYNC_ALL")) v->pool_sync_all = atoi(e) != 0;
-    uint64_t want = v->cfg->pool_textures ? v->cfg->pool_textures : 65536;
+    const uint64_t want = v->cfg->pool_textures ? v->cfg->pool_textures : 65536;
     uint64_t lim = want;
     auto cap = [&](uint64_t limit, uint64_t arrays) {
         if (limit / arrays < lim) lim = limit / arrays;
@@ -205,6 +205,7 @@ int vk_pool_init(Vk *v, const char **why) {
         return 0;
     }
     v->pool_n = n;
+    v->pool_guest_limit = n - (v->shader_bounds ? 1u : 0u);
     VkDescriptorSetLayoutBinding bl[CG_SHADER_POOL_BINDINGS];
     VkDescriptorBindingFlags bf[CG_SHADER_POOL_BINDINGS];
     VkDescriptorPoolSize ps[5] = {{VK_DESCRIPTOR_TYPE_SAMPLER, nsamp},
@@ -370,7 +371,7 @@ static uint64_t pool_entry_key(const TexEntry *t) {
 
 // Texture id's elements from its table entry (or the stand-ins when it went)
 static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t id, PoolWrites &wr) {
-    if (id >= v->pool_n) {
+    if (id >= v->pool_guest_limit) {
         if (t) v->pool_overflow++;
         return;
     }
@@ -494,7 +495,7 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt) {
     for (uint32_t id : bt.dirty_tex) {
         if (id < bt.tex.size()) bt.tex[id].queued = 0;
         const TexEntry *t = bt.texture(id);
-        if (id < v->pool_n) {
+        if (id < v->pool_guest_limit) {
             const uint64_t key = t ? pool_entry_key(t) : 0, cur = id < v->pool_tex_key.size() ? v->pool_tex_key[id] : 0;
             const int used = id < v->pool_used_tex.size() && v->pool_used_tex[id];
             if (key == cur && (key || !used)) continue;   // (unchanged; the stand-ins where it was never written)
@@ -513,7 +514,7 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt) {
     for (uint32_t id : tex_ids) {
         const TexEntry *t = bt.texture(id);
         pool_texture(v, cb, t, id, wr);
-        if (id < v->pool_n) {   // (live: what was written is more than the stand-ins)
+        if (id < v->pool_guest_limit) {   // (live: what was written is more than the stand-ins)
             if (v->pool_used_tex.size() <= id) v->pool_used_tex.resize((size_t)id + 1, 0);
             v->pool_used_tex[id] = v->pool_tex_key[id] != 0;
         }
@@ -528,7 +529,7 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt) {
     if (v->pool_overflow > told_overflow) {
         told_overflow = v->pool_overflow;
         vk_log(v, "core: descriptor pools: %llu textures registered past the %u the arrays hold (not sampled)",
-               (unsigned long long)v->pool_overflow, v->pool_n);
+               (unsigned long long)v->pool_overflow, v->pool_guest_limit);
     }
 }
 

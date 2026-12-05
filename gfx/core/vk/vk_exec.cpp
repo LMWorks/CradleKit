@@ -124,6 +124,7 @@ struct Enc {
     VkPipelineLayout pools_bound[2] = {};
     uint64_t fgen = 0;
     uint32_t part_draws = 0;
+    uint32_t access_pass = UINT32_MAX;
     // Dispatches in a row (vk_exec, "Compute barriers"): cs_open, the last item was a dispatch whose barrier after it is
     // still to come; cs_game, the game ordered work since (a barrier record) and the next dispatch waits
     uint8_t cs_open = 0, cs_game = 0;
@@ -926,11 +927,25 @@ void bind_pools(Enc &e, VkPipelineLayout layout, VkPipelineBindPoint at) {
 
 // A stage set's push constants: zeros, the guest page table's address at CG_SHADER_PUSH_GUEST_PAGES where the block
 // reaches it (the stages' rescaling and render area words stay zero)
-void push_consts(Enc &e, const VkProg *vp) {
+void push_consts(Enc &e, const VkProg *vp, const Program *program) {
+    if (e.v->trace_loss) {
+        auto &work = e.v->recording.work;
+        if (work.empty() || work.back().pass != e.access_pass || work.back().program != program)
+            work.push_back({e.access_pass, program});
+    }
     if (!vp->push_bytes || !vp->push_stages) return;
     uint8_t b[256] = {};
     uint32_t n = vp->push_bytes < 256 ? vp->push_bytes : 256;
     if (n >= CG_SHADER_PUSH_GUEST_PAGES + 8) memcpy(b + CG_SHADER_PUSH_GUEST_PAGES, &e.v->gpages_addr, 8);
+    if (e.v->shader_bounds && n >= CG_SHADER_PUSH_POOL_LIMIT + 4)
+        memcpy(b + CG_SHADER_PUSH_POOL_LIMIT, &e.v->pool_guest_limit, 4);
+    if (n >= CG_SHADER_PUSH_ACCESS_LOG + 16 && e.v->shader_access_address && e.v->cur_frame >= 0) {
+        const uint64_t address = e.v->shader_access_address +
+            sizeof(ShaderAccessRecord) * CG_SHADER_ACCESS_KINDS * e.v->cur_frame;
+        memcpy(b + CG_SHADER_PUSH_ACCESS_LOG, &address, 8);
+        memcpy(b + CG_SHADER_PUSH_ACCESS_LOG + 8, &program->id, 4);
+        memcpy(b + CG_SHADER_PUSH_ACCESS_LOG + 12, &e.access_pass, 4);
+    }
     vkCmdPushConstants(e.cb, vp->layout, vp->push_stages, 0, n, b);
 }
 
@@ -997,7 +1012,7 @@ int push_set(Enc &e, const Program *p, const VkProg *vp, VkPipelineBindPoint at)
     if (!bind_set0(e, vp, at, wr)) return 0;
     e.pools_bound[at == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0] = VK_NULL_HANDLE;   // (a push may have disturbed it)
     bind_pools(e, vp->layout, at);
-    push_consts(e, vp);
+    push_consts(e, vp, p);
     return 1;
 }
 
@@ -1602,7 +1617,7 @@ void draw(Enc &e, const CgRecHdr *h) {
             for (uint32_t &g : e.pushed_gen) g = 0;   // (the next draw pushes its own)
         }
     }
-    push_consts(e, vp);
+    push_consts(e, vp, p);
     if (e.b->trace) {
         State &s = e.s;
         char vb[256] = "";
@@ -1841,7 +1856,7 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
         if (e.pools_bound[0] != vp->layout) e.pools_bound[0] = VK_NULL_HANDLE;
         bind_pools(e, vp->layout, VK_PIPELINE_BIND_POINT_GRAPHICS);
     }
-    push_consts(e, vp);
+    push_consts(e, vp, p);
     if (e.b->trace)
         vk_log(v, "core: draw op DRAW_MESH kind %d prog %u: %u %u %u, indirect %#llx (%u, stride %u) count %#llx", d->kind,
                e.s.program, d->x, d->y, d->z, (unsigned long long)d->ind, d->draws, d->stride, (unsigned long long)d->count);
@@ -2344,8 +2359,26 @@ void vk_execute(Vk *v, Batch &b) {
     Frame &f = v->frames[fi];
     v->cur = (v->cur + 1) % Vk::NBATCH;
     v->wait_why = Vk::WAIT_RING;
-    vk_wait(v, f.fence);   // the frame's descriptor pools and retired buffers are free
+    const VkResult frame_ready = vk_wait(v, f.fence);   // the frame's descriptors and retired buffers are free
     v->wait_why = Vk::WAIT_OTHER;
+    if (v->shader_access_address && frame_ready == VK_SUCCESS) {
+        static const char *const kinds[] = {"global read miss", "global write or atomic miss",
+                                            "storage buffer bounds", "descriptor index bounds"};
+        auto *records = (ShaderAccessRecord *)v->shader_access_alloc.map + fi * CG_SHADER_ACCESS_KINDS;
+        for (uint32_t i = 0; i < CG_SHADER_ACCESS_KINDS; i++) {
+            const auto &record = records[i];
+            if (!record.count) continue;
+            v->shader_access_counts[i] += record.count;
+            if (!(v->shader_access_seen & (1U << i))) {
+                v->shader_access_seen |= 1U << i;
+                vk_log(v, "core: shader access first %s: batch %llu pass %u program %u stage %u width %u address %#llx (%u samples)",
+                       kinds[i], (unsigned long long)f.fence, record.pass, record.program, record.stage_width & 255,
+                       record.stage_width >> 8, (unsigned long long)record.address, record.count);
+                if (v->progs_ref) vk_log_shader_program(v, programs_get(v->progs_ref, record.program));
+            }
+        }
+        memset(records, 0, CG_SHADER_ACCESS_KINDS * sizeof *records);
+    }
     for (auto &rb : f.retired) vkDestroyBuffer(v->dev, rb.buf, nullptr), vk_free(v, &rb.a);
     f.retired.clear();
     for (VkDescriptorPool dp : f.desc_pools) vkResetDescriptorPool(v->dev, dp, 0);
@@ -2442,6 +2475,7 @@ void vk_execute(Vk *v, Batch &b) {
             else if (op != CG_REC_DISPATCH && !(it.kind == IT_REC && op < CG_REC_DRAW)) barrier(e), e.cs_open = 0;
         }
         if (it.kind == IT_BEGIN) {
+            e.access_pass = it.pass;
             if (v->trace_loss) v->recording.passes++;
             vk_checkpoint(v, CP_PASS, it.pass);
             const size_t at = (size_t)(&it - b.s->items.data());
@@ -2450,6 +2484,7 @@ void vk_execute(Vk *v, Batch &b) {
             continue;
         }
         if (it.kind == IT_END) {
+            e.access_pass = UINT32_MAX;
             if (e.in_pass) prof_pass_end(e, b.s->passes[it.pass]), vkCmdEndRendering(e.cb);
             e.in_pass = 0, e.pass = nullptr;
             v->cur_in_pass = 0;
@@ -2561,6 +2596,12 @@ void vk_execute(Vk *v, Batch &b) {
                    (unsigned long long)e.storage_unresolved);
     }
     if (v->pipes && b.standin_draws) pipelines_standin_draws(v->pipes, b.standin_draws);   // (its log line's count)
+    if (v->shader_access_address) {
+        VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                               VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT};
+        VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &mb};
+        vkCmdPipelineBarrier2(v->cur_cb, &di);
+    }
     vk_mem_host_barrier(v, v->cur_cb);   // (IMPORT: the guest pages the GPU wrote, for the CPU after the fence)
     f.fence = b.fence;
     v->cur_frame = -1;

@@ -246,7 +246,7 @@ Id PoolElement(EmitContext& ctx, Id array, Id pointer_type, Id type, const IR::V
                NonUniformKind kind) {
     const Id h{handle.IsImmediate() ? ctx.Const(handle.U32()) : ctx.Def(handle)};
     const Id id{sampler ? ctx.OpShiftRightLogical(ctx.U32[1], h, ctx.Const(20U))
-                        : ctx.OpBitwiseAnd(ctx.U32[1], h, ctx.Const(0xfffffU))};
+                        : ctx.CheckedPoolIndex(ctx.OpBitwiseAnd(ctx.U32[1], h, ctx.Const(0xfffffU)))};
     const bool non_uniform{MarkNonUniform(ctx, id, handle, kind)};
     const Id pointer{ctx.OpAccessChain(pointer_type, array, id)};
     const Id object{ctx.OpLoad(type, pointer)};
@@ -1072,11 +1072,11 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id co
 
 void EmitImageWrite(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords, Id color) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
-    const auto [image, is_integer] = Image(ctx, index, info);
-    if (!is_integer) {
-        color = ctx.OpBitcast(ctx.F32[4], color);
-    }
-    ctx.OpImageWrite(image, coords, color);
+    ctx.GuardPoolAccess({}, info, index, [&] {
+        const auto [image, is_integer] = Image(ctx, index, info);
+        ctx.OpImageWrite(image, coords, is_integer ? color : ctx.OpBitcast(ctx.F32[4], color));
+        return Id{};
+    });
 }
 
 Id EmitIsTextureScaled(EmitContext& ctx, const IR::Value& index) {

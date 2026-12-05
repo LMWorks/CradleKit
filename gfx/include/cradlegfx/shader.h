@@ -172,7 +172,9 @@ typedef struct CgShaderHost {
     uint8_t fetch_bounds_buffers;  // and texel buffers' (without robustBufferAccess2)
     uint8_t nan_bits;              // isnan on the bits (AMD's older Windows compiler)
     uint8_t global_table_loop;     // storage buffer tables searched in a loop (Intel's Mesa compiler)
-    uint8_t pad_[2];
+    uint8_t access_diagnostics;    // Enabled stage families: compute 1, fragment 2, other graphics 4.
+    uint8_t access_bounds;         // Emit optional storage, descriptor and address checks.
+    uint8_t no_guest_pages;       // The Vulkan device does not have shader buffer device addresses.
     // Where the console's HMMA.16816.F16 fragment elements are in the host's cooperative matrices (16x16 A, 16x8 B,
     // 16x8 accumulator of f16 on the subgroup): element e of the console's fragment (two a register, low half first,
     // PTX mma.m16n8k16's layout) is the host's element mma_order_x[e] of the same lane. Only read when
@@ -222,6 +224,10 @@ typedef struct CgShaderHost {
 // indexed by addr >> 22), each a device address of an L2 table of 1,024 u64 entries (8 KiB, indexed by (addr >> 12) &
 // 0x3ff) holding each mapped 4 KiB page's device address (0: unmapped, read as zeros)
 #define CG_SHADER_PUSH_GUEST_PAGES 48u
+#define CG_SHADER_PUSH_POOL_LIMIT 88u       // Exclusive guest index limit; the slot at the limit is a stand-in.
+#define CG_SHADER_PUSH_ACCESS_LOG 96u       // Buffer address, program id, pass index (16 bytes).
+#define CG_SHADER_ACCESS_KINDS 4u
+#define CG_SHADER_ACCESS_CAP 4096u          // The per-batch miss counter stops sampling above this threshold.
 
 // The pools' descriptor set (CgShaderHost.texture_pools): one runtime array per binding, every element written by the
 // renderer (a stand-in where nothing is registered). Sampled images and storage images have a binding per view type,

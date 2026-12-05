@@ -34,7 +34,7 @@ Id Image(EmitContext& ctx, IR::TextureInstInfo info, const IR::Value& index, boo
     non_uniform = false;
     if (pooled) {   // (cradlekit) descriptor pools: the element the handle's texture id names
         const Id h{index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index)};
-        const Id idx{ctx.OpBitwiseAnd(ctx.U32[1], h, ctx.Const(0xfffffU))};
+        const Id idx{ctx.CheckedPoolIndex(ctx.OpBitwiseAnd(ctx.U32[1], h, ctx.Const(0xfffffU)))};
         const Id element{ctx.OpAccessChain(pointer_type, id, idx)};
         non_uniform = !index.IsImmediate() && (buffer ? ctx.profile.support_storage_texel_buffer_array_nonuniform_indexing
                                                       : ctx.profile.support_storage_image_array_nonuniform_indexing);
@@ -72,14 +72,16 @@ std::pair<Id, Id> AtomicArgs(EmitContext& ctx) {
 Id ImageAtomicU32(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords, Id value,
                   Id (Sirit::Module::*atomic_func)(Id, Id, Id, Id, Id)) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
-    bool non_uniform{};
-    const Id image{Image(ctx, info, index, non_uniform)};
-    const Id pointer{ctx.OpImageTexelPointer(ctx.image_u32, image, coords, ctx.Const(0U))};
-    if (non_uniform) {
-        DecorateNonUniform(ctx, pointer);
-    }
-    const auto [scope, semantics]{AtomicArgs(ctx)};
-    return (ctx.*atomic_func)(ctx.U32[1], pointer, scope, semantics, value);
+    return ctx.GuardPoolAccess(ctx.U32[1], info, index, [&] {
+        bool non_uniform{};
+        const Id image{Image(ctx, info, index, non_uniform)};
+        const Id pointer{ctx.OpImageTexelPointer(ctx.image_u32, image, coords, ctx.Const(0U))};
+        if (non_uniform) {
+            DecorateNonUniform(ctx, pointer);
+        }
+        const auto [scope, semantics]{AtomicArgs(ctx)};
+        return (ctx.*atomic_func)(ctx.U32[1], pointer, scope, semantics, value);
+    });
 }
 } // Anonymous namespace
 
@@ -113,20 +115,22 @@ namespace {
 template <typename Wrap>
 Id ImageAtomicWrap(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords, Id value, Wrap&& wrap) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
-    bool non_uniform{};
-    const Id image{Image(ctx, info, index, non_uniform)};
-    const Id pointer{ctx.OpImageTexelPointer(ctx.image_u32, image, coords, ctx.Const(0U))};
-    if (non_uniform) {
-        DecorateNonUniform(ctx, pointer);
-    }
-    const auto [scope, semantics]{AtomicArgs(ctx)};
-    const Id initial{ctx.OpAtomicLoad(ctx.U32[1], pointer, scope, semantics)};
-    return InlineCasLoop(
-        ctx, initial,
-        [&](Id expected, Id desired) {
-            return ctx.OpAtomicCompareExchange(ctx.U32[1], pointer, scope, semantics, semantics, desired, expected);
-        },
-        [&](Id old) { return wrap(ctx, old, value); });
+    return ctx.GuardPoolAccess(ctx.U32[1], info, index, [&] {
+        bool non_uniform{};
+        const Id image{Image(ctx, info, index, non_uniform)};
+        const Id pointer{ctx.OpImageTexelPointer(ctx.image_u32, image, coords, ctx.Const(0U))};
+        if (non_uniform) {
+            DecorateNonUniform(ctx, pointer);
+        }
+        const auto [scope, semantics]{AtomicArgs(ctx)};
+        const Id initial{ctx.OpAtomicLoad(ctx.U32[1], pointer, scope, semantics)};
+        return InlineCasLoop(
+            ctx, initial,
+            [&](Id expected, Id desired) {
+                return ctx.OpAtomicCompareExchange(ctx.U32[1], pointer, scope, semantics, semantics, desired, expected);
+            },
+            [&](Id old) { return wrap(ctx, old, value); });
+    });
 }
 } // Anonymous namespace
 
@@ -161,14 +165,16 @@ Id EmitImageAtomicExchange32(EmitContext& ctx, IR::Inst* inst, const IR::Value& 
 Id EmitImageAtomicCompareExchange32(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
                                     Id comparator, Id value) {   // (cradlekit) SUATOM.CAS
     const auto info{inst->Flags<IR::TextureInstInfo>()};
-    bool non_uniform{};
-    const Id image{Image(ctx, info, index, non_uniform)};
-    const Id pointer{ctx.OpImageTexelPointer(ctx.image_u32, image, coords, ctx.Const(0U))};
-    if (non_uniform) {
-        DecorateNonUniform(ctx, pointer);
-    }
-    const auto [scope, semantics]{AtomicArgs(ctx)};
-    return ctx.OpAtomicCompareExchange(ctx.U32[1], pointer, scope, semantics, semantics, value, comparator);
+    return ctx.GuardPoolAccess(ctx.U32[1], info, index, [&] {
+        bool non_uniform{};
+        const Id image{Image(ctx, info, index, non_uniform)};
+        const Id pointer{ctx.OpImageTexelPointer(ctx.image_u32, image, coords, ctx.Const(0U))};
+        if (non_uniform) {
+            DecorateNonUniform(ctx, pointer);
+        }
+        const auto [scope, semantics]{AtomicArgs(ctx)};
+        return ctx.OpAtomicCompareExchange(ctx.U32[1], pointer, scope, semantics, semantics, value, comparator);
+    });
 }
 
 Id EmitBindlessImageAtomic64(EmitContext&) {
@@ -188,28 +194,30 @@ Id EmitImageAtomic64(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, I
                                       "(CgShaderHost.image_int64_atomics)");
     }
     const auto info{inst->Flags<IR::TextureInstInfo>()};
-    bool non_uniform{};
-    const Id image{Image(ctx, info, index, non_uniform)};
-    const Id pointer{ctx.OpImageTexelPointer(ctx.TypePointer(spv::StorageClass::Image, ctx.U64), image, coords,
-                                             ctx.Const(0U))};
-    if (non_uniform) {
-        DecorateNonUniform(ctx, pointer);
-    }
-    const auto [scope, semantics]{AtomicArgs(ctx)};
-    switch (static_cast<IR::Atomic64Op>(op.U32())) {
-    case IR::Atomic64Op::IAdd: return ctx.OpAtomicIAdd(ctx.U64, pointer, scope, semantics, value);
-    case IR::Atomic64Op::SMin: return ctx.OpAtomicSMin(ctx.U64, pointer, scope, semantics, value);
-    case IR::Atomic64Op::UMin: return ctx.OpAtomicUMin(ctx.U64, pointer, scope, semantics, value);
-    case IR::Atomic64Op::SMax: return ctx.OpAtomicSMax(ctx.U64, pointer, scope, semantics, value);
-    case IR::Atomic64Op::UMax: return ctx.OpAtomicUMax(ctx.U64, pointer, scope, semantics, value);
-    case IR::Atomic64Op::And: return ctx.OpAtomicAnd(ctx.U64, pointer, scope, semantics, value);
-    case IR::Atomic64Op::Or: return ctx.OpAtomicOr(ctx.U64, pointer, scope, semantics, value);
-    case IR::Atomic64Op::Xor: return ctx.OpAtomicXor(ctx.U64, pointer, scope, semantics, value);
-    case IR::Atomic64Op::Exchange: return ctx.OpAtomicExchange(ctx.U64, pointer, scope, semantics, value);
-    case IR::Atomic64Op::CompareExchange:
-        return ctx.OpAtomicCompareExchange(ctx.U64, pointer, scope, semantics, semantics, value, comparator);
-    }
-    throw LogicError("Invalid 64-bit atomic operation");
+    return ctx.GuardPoolAccess(ctx.U64, info, index, [&] {
+        bool non_uniform{};
+        const Id image{Image(ctx, info, index, non_uniform)};
+        const Id pointer{ctx.OpImageTexelPointer(ctx.TypePointer(spv::StorageClass::Image, ctx.U64), image, coords,
+                                                 ctx.Const(0U))};
+        if (non_uniform) {
+            DecorateNonUniform(ctx, pointer);
+        }
+        const auto [scope, semantics]{AtomicArgs(ctx)};
+        switch (static_cast<IR::Atomic64Op>(op.U32())) {
+        case IR::Atomic64Op::IAdd: return ctx.OpAtomicIAdd(ctx.U64, pointer, scope, semantics, value);
+        case IR::Atomic64Op::SMin: return ctx.OpAtomicSMin(ctx.U64, pointer, scope, semantics, value);
+        case IR::Atomic64Op::UMin: return ctx.OpAtomicUMin(ctx.U64, pointer, scope, semantics, value);
+        case IR::Atomic64Op::SMax: return ctx.OpAtomicSMax(ctx.U64, pointer, scope, semantics, value);
+        case IR::Atomic64Op::UMax: return ctx.OpAtomicUMax(ctx.U64, pointer, scope, semantics, value);
+        case IR::Atomic64Op::And: return ctx.OpAtomicAnd(ctx.U64, pointer, scope, semantics, value);
+        case IR::Atomic64Op::Or: return ctx.OpAtomicOr(ctx.U64, pointer, scope, semantics, value);
+        case IR::Atomic64Op::Xor: return ctx.OpAtomicXor(ctx.U64, pointer, scope, semantics, value);
+        case IR::Atomic64Op::Exchange: return ctx.OpAtomicExchange(ctx.U64, pointer, scope, semantics, value);
+        case IR::Atomic64Op::CompareExchange:
+            return ctx.OpAtomicCompareExchange(ctx.U64, pointer, scope, semantics, semantics, value, comparator);
+        }
+        throw LogicError("Invalid 64-bit atomic operation");
+    });
 }
 
 Id EmitBindlessImageAtomicCompareExchange32(EmitContext&) {

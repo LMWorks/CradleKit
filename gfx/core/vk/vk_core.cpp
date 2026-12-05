@@ -86,6 +86,10 @@ static void be_destroy(void *self) {
                       "deferred %llu, pending %zu, peak %zu",
                    (unsigned long long)r.waits, r.wait_ns / 1e6, (unsigned long long)r.deferred, r.pending, r.peak);
         }
+        if (v->shader_access) {
+            vkDestroyBuffer(v->dev, v->shader_access, nullptr);
+            vk_free(v, &v->shader_access_alloc);
+        }
         vk_pool_free(v);
         v->present_src = VK_NULL_HANDLE;   // vk_idle also completed presentation
         vk_mem_reclaim_pools(v, UINT64_MAX);

@@ -40,15 +40,25 @@ Id StorageIndex(EmitContext& ctx, const IR::Value& offset, size_t element_size) 
     return ctx.OpShiftRightLogical(ctx.U32[1], index, shift_id);
 }
 
-Id StoragePointer(EmitContext& ctx, const StorageTypeDefinition& type_def,
-                  Id StorageDefinitions::*member_ptr, const IR::Value& binding,
-                  const IR::Value& offset, size_t element_size) {
+template <class F>
+Id WithStorageAtomic(EmitContext& ctx, Id result, const StorageTypeDefinition& type_def,
+                     Id StorageDefinitions::*member_ptr, const IR::Value& binding,
+                     const IR::Value& offset, u32 size, F emit) {
     if (!binding.IsImmediate()) {
         throw NotImplementedException("Dynamic storage buffer indexing");
     }
     const Id ssbo{ctx.ssbos[binding.U32()].*member_ptr};
-    const Id index{StorageIndex(ctx, offset, element_size)};
-    return ctx.OpAccessChain(type_def.element, ssbo, ctx.u32_zero_value, index);
+    const Id index{StorageIndex(ctx, offset, size)};
+    return ctx.GuardStorage(result, ssbo, index, binding.U32(), size, [&] {
+        return emit(ctx.OpAccessChain(type_def.element, ssbo, ctx.u32_zero_value, index));
+    });
+}
+
+Id StorageCas(EmitContext& ctx, Id type, Id fn, const IR::Value& binding, const IR::Value& offset, Id value) {
+    const Id ssbo{ctx.ssbos[binding.U32()].U32};
+    const Id index{StorageIndex(ctx, offset, sizeof(u32))};
+    return ctx.GuardStorage(type, ssbo, index, binding.U32(), sizeof(u32),
+                            [&] { return ctx.OpFunctionCall(type, fn, index, value, ssbo); });
 }
 
 std::pair<Id, Id> AtomicArgs(EmitContext& ctx) {
@@ -66,10 +76,11 @@ Id SharedAtomicU32(EmitContext& ctx, Id offset, Id value,
 
 Id StorageAtomicU32(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset, Id value,
                     Id (Sirit::Module::*atomic_func)(Id, Id, Id, Id, Id)) {
-    const Id pointer{StoragePointer(ctx, ctx.storage_types.U32, &StorageDefinitions::U32, binding,
-                                    offset, sizeof(u32))};
-    const auto [scope, semantics]{AtomicArgs(ctx)};
-    return (ctx.*atomic_func)(ctx.U32[1], pointer, scope, semantics, value);
+    return WithStorageAtomic(ctx, ctx.U32[1], ctx.storage_types.U32, &StorageDefinitions::U32, binding, offset, sizeof(u32),
+                             [&](Id pointer) {
+        const auto [scope, semantics]{AtomicArgs(ctx)};
+        return (ctx.*atomic_func)(ctx.U32[1], pointer, scope, semantics, value);
+    });
 }
 
 Id StorageAtomicU64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset, Id value,
@@ -81,18 +92,20 @@ Id StorageAtomicU64(EmitContext& ctx, const IR::Value& binding, const IR::Value&
     }
 
     if (ctx.profile.support_int64_atomics) {
-        const Id pointer{StoragePointer(ctx, ctx.storage_types.U64, &StorageDefinitions::U64,
-                                        binding, offset, sizeof(u64))};
-        const auto [scope, semantics]{AtomicArgs(ctx)};
-        return (ctx.*atomic_func)(ctx.U64, pointer, scope, semantics, value);
+        return WithStorageAtomic(ctx, ctx.U64, ctx.storage_types.U64, &StorageDefinitions::U64, binding, offset, sizeof(u64),
+                                 [&](Id pointer) {
+            const auto [scope, semantics]{AtomicArgs(ctx)};
+            return (ctx.*atomic_func)(ctx.U64, pointer, scope, semantics, value);
+        });
     }
     LOG_WARNING(Shader_SPIRV, "Int64 atomics not supported, fallback to non-atomic");
-    const Id pointer{StoragePointer(ctx, ctx.storage_types.U32x2, &StorageDefinitions::U32x2,
-                                    binding, offset, sizeof(u32[2]))};
-    const Id original_value{ctx.OpBitcast(ctx.U64, ctx.OpLoad(ctx.U32[2], pointer))};
-    const Id result{(ctx.*non_atomic_func)(ctx.U64, value, original_value)};
-    ctx.OpStore(pointer, ctx.OpBitcast(ctx.U32[2], result));
-    return original_value;
+    return WithStorageAtomic(ctx, ctx.U64, ctx.storage_types.U32x2, &StorageDefinitions::U32x2, binding, offset, sizeof(u32[2]),
+                             [&](Id pointer) {
+        const Id original_value{ctx.OpBitcast(ctx.U64, ctx.OpLoad(ctx.U32[2], pointer))};
+        const Id result{(ctx.*non_atomic_func)(ctx.U64, value, original_value)};
+        ctx.OpStore(pointer, ctx.OpBitcast(ctx.U32[2], result));
+        return original_value;
+    });
 }
 
 Id StorageAtomicU32x2(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset, Id value,
@@ -103,12 +116,13 @@ Id StorageAtomicU32x2(EmitContext& ctx, const IR::Value& binding, const IR::Valu
     }
 
     LOG_WARNING(Shader_SPIRV, "Int64 atomics not supported, fallback to non-atomic");
-    const Id pointer{StoragePointer(ctx, ctx.storage_types.U32x2, &StorageDefinitions::U32x2,
-                                    binding, offset, sizeof(u32[2]))};
-    const Id original_value{ctx.OpLoad(ctx.U32[2], pointer)};
-    const Id result{(ctx.*non_atomic_func)(ctx.U32[2], value, original_value)};
-    ctx.OpStore(pointer, result);
-    return original_value;
+    return WithStorageAtomic(ctx, ctx.U32[2], ctx.storage_types.U32x2, &StorageDefinitions::U32x2, binding, offset, sizeof(u32[2]),
+                             [&](Id pointer) {
+        const Id original_value{ctx.OpLoad(ctx.U32[2], pointer)};
+        const Id result{(ctx.*non_atomic_func)(ctx.U32[2], value, original_value)};
+        ctx.OpStore(pointer, result);
+        return original_value;
+    });
 }
 } // Anonymous namespace
 
@@ -253,16 +267,12 @@ Id EmitStorageAtomicUMax32(EmitContext& ctx, const IR::Value& binding, const IR:
 
 Id EmitStorageAtomicInc32(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                           Id value) {
-    const Id ssbo{ctx.ssbos[binding.U32()].U32};
-    const Id base_index{StorageIndex(ctx, offset, sizeof(u32))};
-    return ctx.OpFunctionCall(ctx.U32[1], ctx.increment_cas_ssbo, base_index, value, ssbo);
+    return StorageCas(ctx, ctx.U32[1], ctx.increment_cas_ssbo, binding, offset, value);
 }
 
 Id EmitStorageAtomicDec32(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                           Id value) {
-    const Id ssbo{ctx.ssbos[binding.U32()].U32};
-    const Id base_index{StorageIndex(ctx, offset, sizeof(u32))};
-    return ctx.OpFunctionCall(ctx.U32[1], ctx.decrement_cas_ssbo, base_index, value, ssbo);
+    return StorageCas(ctx, ctx.U32[1], ctx.decrement_cas_ssbo, binding, offset, value);
 }
 
 Id EmitStorageAtomicAnd32(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
@@ -287,10 +297,11 @@ Id EmitStorageAtomicExchange32(EmitContext& ctx, const IR::Value& binding, const
 
 Id EmitStorageAtomicCompareExchange32(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                                       Id comparator, Id value) {   // (longshot: ATOMG.CAS)
-    const Id pointer{StoragePointer(ctx, ctx.storage_types.U32, &StorageDefinitions::U32, binding,
-                                    offset, sizeof(u32))};
-    const auto [scope, semantics]{AtomicArgs(ctx)};
-    return ctx.OpAtomicCompareExchange(ctx.U32[1], pointer, scope, semantics, semantics, value, comparator);
+    return WithStorageAtomic(ctx, ctx.U32[1], ctx.storage_types.U32, &StorageDefinitions::U32, binding, offset, sizeof(u32),
+                             [&](Id pointer) {
+        const auto [scope, semantics]{AtomicArgs(ctx)};
+        return ctx.OpAtomicCompareExchange(ctx.U32[1], pointer, scope, semantics, semantics, value, comparator);
+    });
 }
 
 Id EmitStorageAtomicIAdd64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
@@ -344,17 +355,19 @@ Id EmitStorageAtomicXor64(EmitContext& ctx, const IR::Value& binding, const IR::
 Id EmitStorageAtomicExchange64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                                Id value) {
     if (ctx.profile.support_int64_atomics) {
-        const Id pointer{StoragePointer(ctx, ctx.storage_types.U64, &StorageDefinitions::U64,
-                                        binding, offset, sizeof(u64))};
-        const auto [scope, semantics]{AtomicArgs(ctx)};
-        return ctx.OpAtomicExchange(ctx.U64, pointer, scope, semantics, value);
+        return WithStorageAtomic(ctx, ctx.U64, ctx.storage_types.U64, &StorageDefinitions::U64, binding, offset, sizeof(u64),
+                                 [&](Id pointer) {
+            const auto [scope, semantics]{AtomicArgs(ctx)};
+            return ctx.OpAtomicExchange(ctx.U64, pointer, scope, semantics, value);
+        });
     }
     LOG_WARNING(Shader_SPIRV, "Int64 atomics not supported, fallback to non-atomic");
-    const Id pointer{StoragePointer(ctx, ctx.storage_types.U32x2, &StorageDefinitions::U32x2,
-                                    binding, offset, sizeof(u32[2]))};
-    const Id original{ctx.OpBitcast(ctx.U64, ctx.OpLoad(ctx.U32[2], pointer))};
-    ctx.OpStore(pointer, value);
-    return original;
+    return WithStorageAtomic(ctx, ctx.U64, ctx.storage_types.U32x2, &StorageDefinitions::U32x2, binding, offset, sizeof(u32[2]),
+                             [&](Id pointer) {
+        const Id original{ctx.OpBitcast(ctx.U64, ctx.OpLoad(ctx.U32[2], pointer))};
+        ctx.OpStore(pointer, value);
+        return original;
+    });
 }
 
 Id EmitStorageAtomicIAdd32x2(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
@@ -400,71 +413,59 @@ Id EmitStorageAtomicXor32x2(EmitContext& ctx, const IR::Value& binding, const IR
 Id EmitStorageAtomicExchange32x2(EmitContext& ctx, const IR::Value& binding,
                                  const IR::Value& offset, Id value) {
     LOG_WARNING(Shader_SPIRV, "Int64 atomics not supported, fallback to non-atomic");
-    const Id pointer{StoragePointer(ctx, ctx.storage_types.U32x2, &StorageDefinitions::U32x2,
-                                    binding, offset, sizeof(u32[2]))};
-    const Id original{ctx.OpLoad(ctx.U32[2], pointer)};
-    ctx.OpStore(pointer, value);
-    return original;
+    return WithStorageAtomic(ctx, ctx.U32[2], ctx.storage_types.U32x2, &StorageDefinitions::U32x2, binding, offset, sizeof(u32[2]),
+                             [&](Id pointer) {
+        const Id original{ctx.OpLoad(ctx.U32[2], pointer)};
+        ctx.OpStore(pointer, value);
+        return original;
+    });
 }
 
 Id EmitStorageAtomicAddF32(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                            Id value) {
     if (ctx.native_f32_add) {   // (longshot) the GPU's own float add: one atomic, never given up (DefineStorageBuffers)
-        const Id pointer{StoragePointer(ctx, ctx.storage_types.F32, &StorageDefinitions::F32, binding, offset,
-                                        sizeof(f32))};
-        const auto [scope, semantics]{AtomicArgs(ctx)};
-        return ctx.OpAtomicFAddEXT(ctx.F32[1], pointer, scope, semantics, value);
+        return WithStorageAtomic(ctx, ctx.F32[1], ctx.storage_types.F32, &StorageDefinitions::F32, binding, offset, sizeof(f32),
+                                 [&](Id pointer) {
+            const auto [scope, semantics]{AtomicArgs(ctx)};
+            return ctx.OpAtomicFAddEXT(ctx.F32[1], pointer, scope, semantics, value);
+        });
     }
-    const Id ssbo{ctx.ssbos[binding.U32()].U32};
-    const Id base_index{StorageIndex(ctx, offset, sizeof(u32))};
-    return ctx.OpFunctionCall(ctx.F32[1], ctx.f32_add_cas, base_index, value, ssbo);
+    return StorageCas(ctx, ctx.F32[1], ctx.f32_add_cas, binding, offset, value);
 }
 
 Id EmitStorageAtomicAddF16x2(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                              Id value) {
-    const Id ssbo{ctx.ssbos[binding.U32()].U32};
-    const Id base_index{StorageIndex(ctx, offset, sizeof(u32))};
-    const Id result{ctx.OpFunctionCall(ctx.F16[2], ctx.f16x2_add_cas, base_index, value, ssbo)};
+    const Id result{StorageCas(ctx, ctx.F16[2], ctx.f16x2_add_cas, binding, offset, value)};
     return ctx.OpBitcast(ctx.U32[1], result);
 }
 
 Id EmitStorageAtomicAddF32x2(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                              Id value) {
-    const Id ssbo{ctx.ssbos[binding.U32()].U32};
-    const Id base_index{StorageIndex(ctx, offset, sizeof(u32))};
-    const Id result{ctx.OpFunctionCall(ctx.F32[2], ctx.f32x2_add_cas, base_index, value, ssbo)};
+    const Id result{StorageCas(ctx, ctx.F32[2], ctx.f32x2_add_cas, binding, offset, value)};
     return ctx.OpPackHalf2x16(ctx.U32[1], result);
 }
 
 Id EmitStorageAtomicMinF16x2(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                              Id value) {
-    const Id ssbo{ctx.ssbos[binding.U32()].U32};
-    const Id base_index{StorageIndex(ctx, offset, sizeof(u32))};
-    const Id result{ctx.OpFunctionCall(ctx.F16[2], ctx.f16x2_min_cas, base_index, value, ssbo)};
+    const Id result{StorageCas(ctx, ctx.F16[2], ctx.f16x2_min_cas, binding, offset, value)};
     return ctx.OpBitcast(ctx.U32[1], result);
 }
 
 Id EmitStorageAtomicMinF32x2(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                              Id value) {
-    const Id ssbo{ctx.ssbos[binding.U32()].U32};
-    const Id base_index{StorageIndex(ctx, offset, sizeof(u32))};
-    const Id result{ctx.OpFunctionCall(ctx.F32[2], ctx.f32x2_min_cas, base_index, value, ssbo)};
+    const Id result{StorageCas(ctx, ctx.F32[2], ctx.f32x2_min_cas, binding, offset, value)};
     return ctx.OpPackHalf2x16(ctx.U32[1], result);
 }
 
 Id EmitStorageAtomicMaxF16x2(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                              Id value) {
-    const Id ssbo{ctx.ssbos[binding.U32()].U32};
-    const Id base_index{StorageIndex(ctx, offset, sizeof(u32))};
-    const Id result{ctx.OpFunctionCall(ctx.F16[2], ctx.f16x2_max_cas, base_index, value, ssbo)};
+    const Id result{StorageCas(ctx, ctx.F16[2], ctx.f16x2_max_cas, binding, offset, value)};
     return ctx.OpBitcast(ctx.U32[1], result);
 }
 
 Id EmitStorageAtomicMaxF32x2(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                              Id value) {
-    const Id ssbo{ctx.ssbos[binding.U32()].U32};
-    const Id base_index{StorageIndex(ctx, offset, sizeof(u32))};
-    const Id result{ctx.OpFunctionCall(ctx.F32[2], ctx.f32x2_max_cas, base_index, value, ssbo)};
+    const Id result{StorageCas(ctx, ctx.F32[2], ctx.f32x2_max_cas, binding, offset, value)};
     return ctx.OpPackHalf2x16(ctx.U32[1], result);
 }
 

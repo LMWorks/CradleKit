@@ -711,6 +711,14 @@ Id EmitResolutionDownFactor(EmitContext& ctx) {
 
 Id EmitRenderArea(EmitContext& ctx) {
     if (ctx.profile.unified_descriptor_binding) {
+        if (!ctx.render_area_push_constant.value) {
+            const Id ptr_type{ctx.TypePointer(spv::StorageClass::PushConstant, ctx.U32[1])};
+            std::array<Id, 4> words{};
+            for (u32 i = 0; i < words.size(); i++)
+                words[i] = ctx.OpLoad(ctx.U32[1], ctx.OpAccessChain(ptr_type, ctx.rescaling_push_constants,
+                    ctx.Const(ctx.rescaling_textures_member_index), ctx.Const(i)));
+            return ctx.OpBitcast(ctx.F32[4], ctx.OpCompositeConstruct(ctx.U32[4], words));
+        }
         const Id pointer_type{ctx.TypePointer(spv::StorageClass::PushConstant, ctx.F32[4])};
         const Id index{ctx.Const(ctx.render_are_member_index)};
         const Id pointer{ctx.OpAccessChain(pointer_type, ctx.render_area_push_constant, index)};

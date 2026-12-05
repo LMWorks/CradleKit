@@ -203,7 +203,15 @@ struct Cmd {
     uint8_t pq_half = 0;               // the last pair has its start only
 };
 
+struct ShaderAccessRecord {
+    uint32_t count, stage_width, program, pass;
+    uint64_t address, reserved;
+};
+static_assert(sizeof(ShaderAccessRecord) == 32);
+
 struct PartTrace {
+    struct Work { uint32_t pass; const Program *program; };
+    std::vector<Work> work;
     uint64_t seq = 0, batch = 0, start = 0, end = 0, copy_bytes = 0;
     uint32_t copies = 0, regions = 0, readbacks = 0, textures = 0, compute = 0, passes = 0, pool = 0;
     uint32_t staging_refused = 0, descriptor_flushes = 0;
@@ -442,7 +450,8 @@ struct Vk {
     std::vector<PoolLogW> pool_log;
     bool pool_reset_pending = false;
     uint64_t pool_log_base = 0, pool_switches = 0;
-    uint32_t pool_n = 0;
+    uint32_t pool_n = 0, pool_guest_limit = 0;
+    bool shader_bounds = false;
     int pool_filled = 0;                         // the stand-ins written (the first batch)
     Img *pool_dummy[CG_SHADER_POOL_VIEWS] = {};  // a stand-in image per sampled view type
     VkBuffer pool_dummy_buf = VK_NULL_HANDLE;    // the texel buffers' stand-in
@@ -492,6 +501,11 @@ struct Vk {
     VkBuffer gpages = VK_NULL_HANDLE;   // L1 root table (2 MiB)
     Alloc gpages_a;
     uint64_t gpages_addr = 0, gpages_mapped = 0;
+    VkBuffer shader_access = VK_NULL_HANDLE;
+    Alloc shader_access_alloc;
+    uint64_t shader_access_address = 0;
+    uint32_t shader_access_seen = 0, shader_access_presents = 0;
+    uint64_t shader_access_counts[CG_SHADER_ACCESS_KINDS] = {};
     std::vector<GPagesSlab> gpages_slabs;
     struct GPagesRoot { VkBuffer buf; Alloc a; uint64_t dev, fence; };
     struct GPagesL2 { uint64_t *cpu; uint64_t dev, generation; };
@@ -561,6 +575,7 @@ inline void vk_checkpoint(Vk *v, Checkpoint kind, uint32_t detail = 0) {
     v->checkpoint(v->cur_cb, reinterpret_cast<const void *>((uintptr_t)marker));
 }
 void vk_device_lost(Vk *v, VkResult result);
+void vk_log_shader_program(Vk *v, const Program *p);
 VkResult vk_wait(Vk *v, uint64_t value, bool retired_mapping = false);
 VkResult vk_wait_seq(Vk *v, uint64_t seq);   // the parts up to seq (seq_tl) done, then their readbacks land
 void vk_wait_all(Vk *v);                 // every batch and part submitted done

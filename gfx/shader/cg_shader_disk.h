@@ -81,6 +81,9 @@ template<class Field> void named_host_fields(Field field) {
     field("fused_fma", &CgShaderHost::fused_fma);
     field("host_rounding", &CgShaderHost::host_rounding);
     field("texture_pools", &CgShaderHost::texture_pools);
+    field("access_diagnostics", &CgShaderHost::access_diagnostics);
+    field("access_bounds", &CgShaderHost::access_bounds);
+    field("no_guest_pages", &CgShaderHost::no_guest_pages);
     field("fragment_barycentric", &CgShaderHost::fragment_barycentric);
     field("shared_int64_atomics", &CgShaderHost::shared_int64_atomics);
     field("image_int64_atomics", &CgShaderHost::image_int64_atomics);

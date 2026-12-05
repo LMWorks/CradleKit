@@ -152,6 +152,7 @@ public:
         entry_nop_pc = ~0u;
         u32 entry{start};
         if (const Instruction first{Read(env, start)}; !first.Never() && !IsPerThreadNop(first) &&
+                                                       !first.HasLdgPredicate() &&
                                                        (GuardOf(first) != IR::Condition{true} || first.Opcode() == Op::KILL)) {
             if (start < INST_SIZE) {
                 throw NotImplementedException("the program starts with a guarded instruction or a KILL ({:03x})",
@@ -304,6 +305,41 @@ private:
         return conditional_block;
     }
 
+    State AnalyzeLdg(Block* block, FunctionId function_id, Location pc, const Instruction& insn, IR::Condition guard) {
+        block->end = pc;
+        block->end_class = EndClass::Branch;
+        if (block->begin != pc) {
+            block->cond = IR::Condition{true};
+            block->branch_true = AddLabel(block, block->stack, pc, function_id);
+            return State::Branch;
+        }
+
+        Block* const after{AddLabel(block, block->stack, Next(pc), function_id)};
+        const auto make_block = [&](u32 offset, bool has_code) {
+            Block* const part{block_pool.Create()};
+            part->begin = At(pc.Offset() + offset);
+            part->end = At(part->begin.Offset() + has_code);
+            part->end_class = EndClass::Branch;
+            part->stack = block->stack;
+            part->cond = IR::Condition{true};
+            part->branch_true = after;
+            functions[function_id].blocks.insert(*part);
+            return part;
+        };
+        // A false instruction guard leaves Rd alone. A false load predicate writes zero without reading memory.
+        Block* test{block};
+        if (guard != IR::Condition{true}) {
+            test = make_block(LDG_PREDICATE_BLOCK, false);
+            block->cond = guard;
+            block->branch_true = test;
+            block->branch_false = after;
+        }
+        test->cond = Test(7 - insn.Bits(64, 3), insn.Bit(67), false);
+        test->branch_true = make_block(LDG_READ_BLOCK, true);
+        test->branch_false = make_block(LDG_ZERO_BLOCK, true);
+        return State::Branch;
+    }
+
     State AnalyzeInst(Block* block, FunctionId function_id, Location pc) {
         const Instruction insn{Read(env, pc.Offset())};
         const u32 op{insn.Opcode()};
@@ -312,6 +348,9 @@ private:
         }
         const IR::Condition guard{GuardOf(insn)};
         const bool guarded{guard != IR::Condition{true}};
+        if (insn.HasLdgPredicate()) {
+            return AnalyzeLdg(block, function_id, pc, insn, guard);
+        }
         switch (op) {
         case Op::BRA:
             return AnalyzeBranch(block, function_id, pc, guard.And(FlowConditionOf(insn)), Target(pc, insn));
@@ -404,6 +443,7 @@ private:
             }
             const u32 op{next.Opcode()};
             if (next.Bits(12, 4) != guard_bits || IsUniformDatapath(op) != uniform || IsPerThreadNop(next) ||
+                next.HasLdgPredicate() ||
                 op == Op::BRA || op == Op::BRX || op == Op::BRXU || op == Op::EXIT || op == Op::KILL ||
                 op == Op::CALL || op == Op::RET || targets.contains(end) ||
                 function.blocks.find(At(end), Compare{}) != function.blocks.end() ||

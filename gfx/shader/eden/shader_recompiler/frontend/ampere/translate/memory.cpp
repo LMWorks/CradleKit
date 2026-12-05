@@ -79,6 +79,14 @@ Global GlobalAddress(Visitor& v, u32 ra_pair_bit, u32 ur_lo, u32 desc_bit) {
 
 } // Anonymous namespace
 
+void Visitor::ZeroLdg() {
+    if (x.Bits(73, 3) > 6) Fail("LDG size");
+    const u32 rd{x.Rd()};
+    for (u32 i = 0; i < x.LdgResultWords() && rd != RZ; ++i) {
+        SetR(rd + i, ir.Imm32(0u));
+    }
+}
+
 void Visitor::Memory() {
     const u32 op{x.Opcode()};
     switch (op) {
@@ -92,19 +100,12 @@ void Visitor::Memory() {
         const Global g{GlobalAddress(*this, 90, 32, 76)};
         const IR::U64 address{Address(ir, g)};
         const bool strong{op == 0x981 && x.Bit(78)};
-        // (the load's own predicate: the words where it holds, zero elsewhere; all of them read before any is written,
-        // the destination may be the address register)
-        const bool predicated{op == 0x981 && (7 - x.Bits(64, 3) != PT || x.Bit(67))};
-        const IR::U1 load_pred{predicated ? P(7 - x.Bits(64, 3), x.Bit(67)) : ir.Imm1(true)};
-        const auto keep = [&](const IR::U32& v) {
-            return predicated ? IR::U32{ir.Select(load_pred, v, ir.Imm32(0u))} : v;
-        };
         if (strong) {
             ir.DeviceMemoryBarrier();
         }
         const u32 rd{x.Rd()};
         IR::U32 words[4];
-        u32 count{1};
+        const u32 count{x.LdgResultWords()};
         switch (size) {
         case 0: words[0] = ir.LoadGlobalU8(address); break;
         case 1: words[0] = ir.LoadGlobalS8(address); break;
@@ -113,19 +114,17 @@ void Visitor::Memory() {
         case 4: words[0] = ir.LoadGlobal32(address); break;
         case 5: {
             const IR::Value vector{ir.LoadGlobal64(address)};
-            count = 2;
             for (u32 i = 0; i < 2; ++i) words[i] = IR::U32{ir.CompositeExtract(vector, i)};
             break;
         }
         default: {
             const IR::Value vector{ir.LoadGlobal128(address)};
-            count = 4;
             for (u32 i = 0; i < 4; ++i) words[i] = IR::U32{ir.CompositeExtract(vector, i)};
             break;
         }
         }
         for (u32 i = 0; i < count && rd != RZ; ++i) {
-            SetR(rd + i, keep(words[i]));
+            SetR(rd + i, words[i]);
         }
         if (strong) {
             ir.DeviceMemoryBarrier();

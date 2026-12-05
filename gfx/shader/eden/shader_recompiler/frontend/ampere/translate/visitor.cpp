@@ -427,6 +427,15 @@ void Visitor::Translate() {
 }
 
 void Translate(Environment& env, IR::Block* block, u32 location_begin, u32 location_end) {
+    const u32 slot{location_begin % INST_SIZE};
+    if (location_begin < location_end && (slot == LDG_READ_BLOCK || slot == LDG_ZERO_BLOCK)) {
+        const u32 pc{location_begin - slot};
+        const Instruction insn{env.ReadInstruction(pc), env.ReadInstruction(pc + 8)};
+        Visitor visitor{env, *block, pc, insn};
+        if (slot == LDG_READ_BLOCK) visitor.Memory();
+        else visitor.ZeroLdg();
+        return;
+    }
     for (u32 pc = location_begin; pc < location_end; pc += INST_SIZE) {
         const Instruction insn{env.ReadInstruction(pc), env.ReadInstruction(pc + 8)};
         if (insn.Never() || pc == entry_nop_pc) {   // (the entry NOP: control_flow.cpp)

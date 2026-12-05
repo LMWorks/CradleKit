@@ -13,6 +13,8 @@
 namespace Shader::Ampere {
 
 constexpr u32 INST_SIZE = 16;
+// Synthetic blocks within an LDG instruction's slot, in control-flow order.
+constexpr u32 LDG_PREDICATE_BLOCK = 4, LDG_READ_BLOCK = 8, LDG_ZERO_BLOCK = 12;
 constexpr u32 RZ = 255;    // the zero GPR
 constexpr u32 URZ = 63;    // the zero uniform register
 constexpr u32 PT = 7;      // the true predicate (and UPT)
@@ -69,6 +71,13 @@ struct Instruction {
     }
     [[nodiscard]] constexpr bool Always() const noexcept {
         return Bits(12, 4) == 7;
+    }
+    [[nodiscard]] constexpr bool HasLdgPredicate() const noexcept {
+        return Opcode() == 0x981 && Bits(64, 4) != 0;
+    }
+    [[nodiscard]] constexpr u32 LdgResultWords() const noexcept {
+        const u32 size{Bits(73, 3)};
+        return size == 6 ? 4 : size == 5 ? 2 : 1;
     }
     [[nodiscard]] constexpr u32 Rd() const noexcept {
         return Bits(16, 8);

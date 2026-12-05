@@ -275,6 +275,17 @@ static void ampere_tests(void) {
         INSN(0x94dull | G7, 7ull << 23),
         {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
     translate_has("atomic_wrap_loops", wrap, 10, 246 /* OpLoopMerge */);
+    // S2R R0, SR_TID.X; ISETP.NE P0, R0, RZ; LDG.32 R2, [RZ], !P0; STS [RZ], R2; EXIT.
+    // The merge takes zero or the loaded word. A select after an unconditional load has no phi.
+    static const uint32_t predicated_ldg[6][4] = {
+        INSN(0x919ull | G7, 33ull << 8),
+        INSN(0x20cull | G7 | 255ull << 32, 5ull << 12 | 7ull << 20 | 7ull << 23),
+        INSN(0x981ull | G7 | 2ull << 16 | 255ull << 24 | 63ull << 32, 15ull | 4ull << 9),
+        INSN(0x388ull | G7 | 255ull << 24 | 2ull << 32, 4ull << 9),
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    translate_has("predicated_ldg", predicated_ldg, 6, 245 /* OpPhi */);
+
 
     // IPA.PASS.OFFSET R0, a[0x80], R4 (generic 0's x at the offset R4: 76-77 = 2), the same with an immediate offset
     // (0x926), then EXIT: R0 is colour target 0's red, GLSL's InterpolateAtOffset (78) of the generic

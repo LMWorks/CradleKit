@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The geometry emulation's backend-neutral half (gfx/shader/README.md, "Geometry emulation"): the input topology a
 // draw's primitive gives the geometry stage, and the draw's input primitives assembled into B1's list.
+#include <cstring>
+
 #include "core_int.h"
 
 #include "cradlegfx/shader.h"
@@ -33,7 +35,17 @@ int gs_vertices(const CgRecHdr *h, const void *indices, int restart, std::vector
         uint32_t size = d->index_type == 2 ? 4 : d->index_type == 1 ? 2 : 1;
         uint32_t cut = size == 4 ? 0xffffffffu : size == 2 ? 0xffffu : 0xffu;   // (Vulkan's restart index, as drawn)
         for (int32_t i = 0; i < d->count; i++) {
-            uint32_t x = size == 4 ? ((const uint32_t *)ib)[i] : size == 2 ? ((const uint16_t *)ib)[i] : ib[i];
+            const uint8_t *index = ib + (size_t)i * size;
+            uint32_t x;
+            if (size == 4) {
+                std::memcpy(&x, index, sizeof x);
+            } else if (size == 2) {
+                uint16_t value;
+                std::memcpy(&value, index, sizeof value);
+                x = value;
+            } else {
+                x = *index;
+            }
             if (restart && x == cut) {
                 vx.push_back(~0u);
                 continue;

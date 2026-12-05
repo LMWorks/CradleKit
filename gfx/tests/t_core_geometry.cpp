@@ -83,6 +83,13 @@ int main(void) {
     const uint32_t i32[] = {5, 0xffffffffu, 6};
     di.d.index_type = 2;
     T_CHECK(gs_vertices(&di.h, i32, 1, vx, &top) && same(vx, {5, ~0u, 6}) && top == 6);
+    // Packed snapshot spans can start at any byte offset.
+    alignas(uint32_t) uint8_t packed[1 + sizeof i32];
+    memcpy(packed + 1, i32, sizeof i32);
+    T_CHECK(gs_vertices(&di.h, packed + 1, 1, vx, &top) && same(vx, {5, ~0u, 6}) && top == 6);
+    di.d.index_type = 1;
+    memcpy(packed + 1, idx + 3, 3 * sizeof idx[0]);
+    T_CHECK(gs_vertices(&di.h, packed + 1, 1, vx, &top) && same(vx, {3, ~0u, 7}) && top == 7);
     // an indexed draw without its indices, an indirect one: not taken
     T_CHECK(!gs_vertices(&di.h, nullptr, 1, vx, &top));
     Rec<CgRecDrawIdxInd> ind;

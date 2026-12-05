@@ -323,10 +323,12 @@ static std::string astc_key(Vk *v, const Img *im, uint32_t level, const LevelLay
     };
     const uint8_t *base = vk_encode_bytes(v, im->d.addr, im->d.size);
     for (uint32_t layer = 0; layer < nlayer; layer++) {
-        const uint64_t *p = (const uint64_t *)(const void *)(base + (uint64_t)layer * im->d.layer_size + L.offset);
+        const uint8_t *p = base + (uint64_t)layer * im->d.layer_size + L.offset;
         for (uint64_t k = 0; k < L.size / 8; k++) {
-            h1 = (h1 ^ p[k]) * 0x100000001b3ull;
-            h2 = (h2 ^ (p[k] >> 7)) * 0x9e3779b97f4a7c15ull;
+            uint64_t block;
+            memcpy(&block, p + k * sizeof block, sizeof block);
+            h1 = (h1 ^ block) * 0x100000001b3ull;
+            h2 = (h2 ^ (block >> 7)) * 0x9e3779b97f4a7c15ull;
         }
     }
     mix(im->d.format), mix(im->d.width), mix(im->d.height), mix(level), mix(nlayer), mix(im->d.tile_h);

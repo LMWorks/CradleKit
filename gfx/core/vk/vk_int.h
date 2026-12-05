@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <memory>
+#include <map>
 #include <set>
 #include <unordered_map>
 #include <string>
@@ -134,7 +135,7 @@ struct Img {
     uint32_t gpu_levels = 0;     // the levels the GPU wrote (bits; storage writes: all)
     // its storage is older than what the GPU drew (vk_img_write_back's to copy; cleared once copied, or when the CPU
     // writes the storage, whose bytes are then the newest), and the batch that last drew it
-    uint8_t wb_stale = 0;
+    uint8_t wb_stale = 0, wb_indexed = 0;
     uint64_t wb_fence = 0;
     uint64_t last_frame = 0;   // Vk::frame_seq when last referenced (for idle eviction)
     uint32_t pool_ref = 0;     // number of descriptor-pool slots currently pointing to this image
@@ -614,6 +615,10 @@ struct Vk {
     static constexpr uint64_t WB_LIMIT = 1ull << 40;
     uint64_t wb_bits[(WB_LIMIT >> WB_SHIFT) / 64] = {};
     uint64_t wb_next[(WB_LIMIT >> WB_SHIFT) / 64] = {};   // (vk_img_write_back_mark builds the next wb_bits here)
+    bool incremental_writeback = true;
+    std::multimap<uint64_t, Img *> wb_stale_images;
+    std::unordered_map<uint64_t, size_t> wb_refs;
+    std::set<uint64_t> wb_hints;
     int wb_any = 0;                                       // a bit of wb_bits is set
     std::set<uint64_t> traced_pages;   // (diagnosis: the pages uploaded at the traced batch's start)
     VkDebugUtilsMessengerEXT dbg_messenger = VK_NULL_HANDLE;
@@ -783,8 +788,12 @@ void vk_img_destroy(Vk *v, Img *im);
 uint64_t vk_img_evict(Vk *v, uint64_t target_bytes, int aggressive);   // evict idle mirrored images to reclaim VRAM
 // The GPU draws or copies into level of im (-1: any level) in the batch being recorded: vk_img_write_back copies it
 // into its storage before the CPU reads there (after that batch)
+void vk_img_write_back_add(Vk *v, Img *im);
+void vk_img_write_back_forget(Vk *v, Img *im);
+void vk_img_write_back_pools_changed(Vk *v, uint64_t lo, uint64_t hi);
 inline void vk_img_gpu_wrote(Vk *v, Img *im, int level = -1) {
-    im->gpu_written = 1, im->wb_stale = 1;
+    im->gpu_written = 1;
+    if (!im->wb_stale) vk_img_write_back_add(v, im);
     im->gpu_levels |= level < 0 || level > 31 ? ~0u : 1u << level;
     if (v->batch) im->wb_fence = v->batch->fence;
 }

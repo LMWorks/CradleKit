@@ -4448,6 +4448,53 @@ void upload_readback_range_test() {
     be->destroy(v);
 }
 
+void writeback_granules_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    CgCoreHost host = {nullptr, nullptr, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    if (!v->incremental_writeback) { be->destroy(v); return; }
+    const uint64_t base = 0x20000000, granule = 1ull << cg::Vk::WB_SHIFT;
+    cg::PoolBuf pool{};
+    pool.addr = base, pool.size = 3 * granule, pool.cpu_visible = true;
+    v->pools.push_back(pool);
+    cg::Img a{}, b{};
+    a.aspects = b.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+    a.d = b.d = image();
+    a.d.addr = base + granule / 2, a.d.size = granule;
+    b.d.addr = base + granule, b.d.size = 4096;
+    cg::vk_img_write_back_hint(v, a.d);
+    T_CHECK(cg::vk_may_write_back(v, base, 1));
+    cg::vk_img_write_back_mark(v);
+    T_CHECK(!cg::vk_may_write_back(v, base, 1));
+
+    cg::vk_img_gpu_wrote(v, &a);
+    cg::vk_img_gpu_wrote(v, &b);
+    cg::vk_img_gpu_wrote(v, &b);
+    cg::vk_img_write_back_mark(v);
+    T_CHECK(cg::vk_may_write_back(v, base, 1));
+    cg::vk_img_write_back_forget(v, &a);
+    T_CHECK(!cg::vk_may_write_back(v, base, 1));
+    T_CHECK(cg::vk_may_write_back(v, b.d.addr, 1));
+
+    cg::PoolBuf shadow = pool;
+    shadow.addr = b.d.addr, shadow.size = 4096, shadow.no_cpu_write = true;
+    v->pools.push_back(shadow);
+    cg::vk_img_write_back_pools_changed(v, shadow.addr, UINT64_MAX);
+    T_CHECK(!cg::vk_may_write_back(v, b.d.addr, 1));
+    v->pools.pop_back();
+    cg::vk_img_write_back_pools_changed(v, shadow.addr, UINT64_MAX);
+    T_CHECK(cg::vk_may_write_back(v, b.d.addr, 1));
+    cg::vk_img_write_back_forget(v, &b);
+    T_CHECK(!cg::vk_may_write_back(v, b.d.addr, 1));
+    v->pools.clear();
+    be->destroy(v);
+}
+
 PFN_vkQueueSubmit2 real_queue_submit;
 VkResult forced_submit_error;
 VKAPI_ATTR VkResult VKAPI_CALL fail_ticket_submit(VkQueue queue, uint32_t n, const VkSubmitInfo2 *si, VkFence fence) {
@@ -5220,6 +5267,7 @@ int main(void) {
     readback_order(CG_MEM_MIRROR);
     readback_order(CG_MEM_IMPORT);
     upload_readback_range_test();
+    writeback_granules_test();
     import_pool_remove_after_test();
     pool_fail_test();
     storage_writes_test();

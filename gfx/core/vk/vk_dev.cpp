@@ -360,6 +360,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
     };
     v->staging_fast = setting("CG_VK_STAGING_FAST", true);
     v->mirror_batch = setting("CG_VK_MIRROR_BATCH", true);
+    v->incremental_writeback = setting("CG_VK_WRITEBACK_INCREMENTAL", true);
     v->fast_readback = setting("CG_VK_READBACK_FAST", true);
     const bool diagnostics = v->trace_loss = setting("CG_VK_DEVICE_DIAG", false);
     v->trace_draws = diagnostics && atoi(getenv("CG_VK_DEVICE_DIAG")) >= 2;

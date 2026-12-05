@@ -167,6 +167,11 @@ their guest bytes are merged. Fence observers and staging reuse still drain the 
 publishing completion or releasing their staging bytes. Full words use a byte mask and atomic
 compare-and-swap. Set `CG_VK_READBACK_FAST=0` to use the serialized scan and byte-by-byte merge.
 
+`CG_VK_WRITEBACK_INCREMENTAL` defaults to 1. Stale color images in CPU-readable pools contribute to
+the write-back bitmap until write-back, restore, or removal. Pool edits recheck the affected images,
+and temporary encoder hints cover potential writes until the batch records its actual writes. Set
+`CG_VK_WRITEBACK_INCREMENTAL=0` to rebuild the bitmap from the live images at every submit.
+
 A fully marked Windows HOS build uses `WRITE_WATCH=soft` by default for private physical allocations in the alias
 reservation. The low heap and stack retain Windows write watch. An unmarked build, capture or fixed-layout replay
 falls back to the OS collector. Use `--set WRITE_WATCH=os` to select it explicitly. With software tracking,

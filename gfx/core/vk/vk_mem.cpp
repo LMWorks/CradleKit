@@ -641,6 +641,7 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
     size_t i = 0;
     while (i < v->pools.size() && v->pools[i].addr < addr) i++;
     v->pools.insert(v->pools.begin() + (ptrdiff_t)i, p);
+    vk_img_write_back_pools_changed(v, addr, i + 1 < v->pools.size() ? v->pools[i + 1].addr : UINT64_MAX);
     if (backed) pool_publish(v, v->pools[i], 0);
     else if (p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT) {
         static int told;
@@ -793,7 +794,8 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
         v->mem_free_gen++;
     }
     if (backed && v->pools_backed) v->pools_backed--;
-    v->pools.erase(it);
+    auto next = v->pools.erase(it);
+    vk_img_write_back_pools_changed(v, addr, next != v->pools.end() ? next->addr : UINT64_MAX);
 }
 
 static PoolBuf *pool_locate(Vk *v, uint64_t addr, uint64_t size) {

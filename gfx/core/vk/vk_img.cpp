@@ -631,15 +631,78 @@ static void wb_set(uint64_t *bits, uint64_t a, uint64_t n) {
     for (uint64_t g = a >> Vk::WB_SHIFT; g <= (e - 1) >> Vk::WB_SHIFT; g++) bits[g / 64] |= 1ull << (g % 64);
 }
 
-void vk_img_write_back_hint(Vk *v, const CgImage &img) {
-    if (!img.size || img.addr >= Vk::WB_LIMIT || vk_aspects(img.format) != VK_IMAGE_ASPECT_COLOR_BIT) return;
+static bool wb_eligible(Vk *v, const CgImage &img) {
+    if (!img.size || img.addr >= Vk::WB_LIMIT) return false;
     const PoolBuf *p = vk_mem_find(v, img.addr, img.size);
-    if (!p || !p->cpu_visible || p->no_cpu_write) return;
+    return p && p->cpu_visible && !p->no_cpu_write;
+}
+
+static void wb_bit_set(Vk *v, uint64_t g) {
+    const uint64_t bit = 1ull << (g % 64);
+    if (!(__atomic_load_n(v->wb_bits + g / 64, __ATOMIC_RELAXED) & bit))
+        __atomic_fetch_or(v->wb_bits + g / 64, bit, __ATOMIC_RELEASE);
+}
+
+static void wb_bit_clear(Vk *v, uint64_t g) {
+    __atomic_fetch_and(v->wb_bits + g / 64, ~(1ull << (g % 64)), __ATOMIC_RELEASE);
+}
+
+static void wb_refresh_any(Vk *v) {
+    __atomic_store_n(&v->wb_any, !v->wb_refs.empty() || !v->wb_hints.empty(), __ATOMIC_RELEASE);
+}
+
+static void wb_ref_image(Vk *v, Img *im, bool mark) {
+    if (im->wb_indexed == mark) return;
+    const uint64_t end = im->d.addr + std::min(im->d.size, Vk::WB_LIMIT - im->d.addr);
+    for (uint64_t g = im->d.addr >> Vk::WB_SHIFT; g <= (end - 1) >> Vk::WB_SHIFT; ++g) {
+        if (mark) {
+            if (++v->wb_refs[g] == 1) wb_bit_set(v, g);
+        } else {
+            auto it = v->wb_refs.find(g);
+            if (--it->second == 0) {
+                v->wb_refs.erase(it);
+                if (!v->wb_hints.count(g)) wb_bit_clear(v, g);
+            }
+        }
+    }
+    im->wb_indexed = mark;
+    wb_refresh_any(v);
+}
+
+void vk_img_write_back_add(Vk *v, Img *im) {
+    im->wb_stale = 1;
+    if (!v->incremental_writeback || im->aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
+        !im->d.size || im->d.addr >= Vk::WB_LIMIT) return;
+    v->wb_stale_images.emplace(im->d.addr, im);
+    wb_ref_image(v, im, wb_eligible(v, im->d));
+}
+
+void vk_img_write_back_forget(Vk *v, Img *im) {
+    if (v->incremental_writeback && im->wb_stale && im->aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
+        wb_ref_image(v, im, false);
+        const auto [first, last] = v->wb_stale_images.equal_range(im->d.addr);
+        for (auto it = first; it != last; ++it) {
+            if (it->second == im) {
+                v->wb_stale_images.erase(it);
+                break;
+            }
+        }
+    }
+    im->wb_stale = 0;
+}
+
+void vk_img_write_back_pools_changed(Vk *v, uint64_t lo, uint64_t hi) {
+    if (!v->incremental_writeback) return;
+    for (auto it = v->wb_stale_images.lower_bound(lo); it != v->wb_stale_images.end() && it->first < hi; ++it)
+        wb_ref_image(v, it->second, wb_eligible(v, it->second->d));
+}
+
+void vk_img_write_back_hint(Vk *v, const CgImage &img) {
+    if (vk_aspects(img.format) != VK_IMAGE_ASPECT_COLOR_BIT || !wb_eligible(v, img)) return;
     const uint64_t end = img.addr + std::min(img.size, Vk::WB_LIMIT - img.addr);
     for (uint64_t g = img.addr >> Vk::WB_SHIFT; g <= (end - 1) >> Vk::WB_SHIFT; g++) {
-        const uint64_t bit = 1ull << (g % 64);
-        if (!(__atomic_load_n(v->wb_bits + g / 64, __ATOMIC_RELAXED) & bit))
-            __atomic_fetch_or(v->wb_bits + g / 64, bit, __ATOMIC_RELEASE);
+        if (v->incremental_writeback) v->wb_hints.insert(g);
+        wb_bit_set(v, g);
     }
     __atomic_store_n(&v->wb_any, 1, __ATOMIC_RELEASE);
 }
@@ -648,6 +711,14 @@ void vk_img_write_back_hint(Vk *v, const CgImage &img) {
 // The next map is built aside and stored a word at a time, so a reader never sees a word cleared that stays set.
 void vk_img_write_back_mark(Vk *v) {
     WaitTiming timing("image_writeback_marks");
+    if (v->incremental_writeback) {
+        if (v->wb_hints.empty()) return;
+        for (uint64_t g : v->wb_hints)
+            if (!v->wb_refs.count(g)) wb_bit_clear(v, g);
+        v->wb_hints.clear();
+        wb_refresh_any(v);
+        return;
+    }
     memset(v->wb_next, 0, sizeof v->wb_next);
     int any = 0;
     for (auto &kv : v->imgs) {
@@ -686,7 +757,7 @@ void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size) {
         if (!im->wb_stale || im->aspects != VK_IMAGE_ASPECT_COLOR_BIT) continue;
         if (!(addr < im->d.addr + im->d.size && im->d.addr < addr + size)) continue;
         if (im->dirty && !im->dirty_levels) {   // (the CPU wrote the storage after the GPU drew: its bytes are the newest)
-            im->wb_stale = 0;
+            vk_img_write_back_forget(v, im);
             continue;
         }
         const PoolBuf *p = vk_mem_find(v, im->d.addr, im->d.size);
@@ -715,7 +786,7 @@ void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size) {
             if (!vk_img_read(v, &im->d, &vw, &r, tmp.data(), row, slice)) ok = 0;
             else cg_image_write_texels((uint8_t *)(uintptr_t)im->d.addr, &im->d, &vw, &r, tmp.data(), row, slice);
         }
-        if (ok) im->wb_stale = 0;
+        if (ok) vk_img_write_back_forget(v, im);
     }
 }
 
@@ -850,7 +921,8 @@ int vk_img_restore(Vk *v, const CgImage *d, uint32_t levels, const uint8_t *texe
         vkDestroyBuffer(v->dev, b, nullptr);
         vk_free(v, &a);
         im->dirty = 0, im->dirty_levels = 0;   // (depth and stencil are never taken from the storage)
-        im->gpu_written = 1, im->gpu_levels |= levels, im->wb_stale = 0;
+        im->gpu_written = 1, im->gpu_levels |= levels;
+        vk_img_write_back_forget(v, im);
         return 1;
     }
     VkCommandPool pool;
@@ -880,7 +952,8 @@ int vk_img_restore(Vk *v, const CgImage *d, uint32_t levels, const uint8_t *texe
     const uint32_t rest = all & ~levels;
     if (rest) im->dirty = 1, im->dirty_levels = rest;
     else im->dirty = 0, im->dirty_levels = 0;
-    im->gpu_written = 1, im->gpu_levels |= levels, im->wb_stale = 0;
+    im->gpu_written = 1, im->gpu_levels |= levels;
+    vk_img_write_back_forget(v, im);
     return 1;
 }
 
@@ -920,6 +993,7 @@ static int is_dummy_img(const Vk *v, const Img *im) {
 }
 
 void vk_img_destroy(Vk *v, Img *im) {
+    vk_img_write_back_forget(v, im);
     if (v->present_src == im->img && v->present_fence) {
         // Presentation reads the source in a separate submit after the guest batch.
         VkResult r = vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, UINT64_MAX);
@@ -942,8 +1016,10 @@ void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<Img *> 
         Img *im = it->second;
         const uint64_t iend = im->d.size > UINT64_MAX - im->d.addr ? UINT64_MAX : im->d.addr + im->d.size;
         if (!is_dummy_img(v, im) && im->d.addr < end && addr < iend) {
-            if (retired) retired->push_back(im);
-            else vk_img_destroy(v, im);
+            if (retired) {
+                vk_img_write_back_forget(v, im);
+                retired->push_back(im);
+            } else vk_img_destroy(v, im);
             it = v->imgs.erase(it);
             v->imgs_gen++;
         } else {

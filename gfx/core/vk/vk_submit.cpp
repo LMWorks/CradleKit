@@ -1,12 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vk_int.h"
 #include "../submit_trace.h"
+#include <array>
+#include <cstdlib>
+#include <cstring>
 
 namespace cg {
 
 struct SubmitPart {
     VkCommandBuffer cb;
-    uint64_t seq, fence, batch;
+    uint64_t seq, fence, batch, queued;
+};
+
+struct SubmitRecorder {
+    static constexpr unsigned CAP = 8;
+    Vk *v;
+    PlatThread *thread = nullptr;
+    PlatMutex mutex;
+    PlatCond changed;
+    std::array<SubmitPart, CAP> parts{};
+    uint64_t posted = 0, issued = 0;
+    bool stop = false;
+
+    explicit SubmitRecorder(Vk *owner) : v(owner) {
+        plat_mutex_init(&mutex);
+        plat_cond_init(&changed);
+    }
 };
 
 uint64_t vk_submit_limit(Vk *v, uint64_t done) {
@@ -73,12 +92,92 @@ static VkResult issue_part(Vk *v, const SubmitPart &part) {
         }
         if (result != VK_ERROR_DEVICE_LOST) retire_failed_part(v, part);
     }
-    if (trace) trace->issued(part.fence, 0, start, ended, driver, driver_end ? driver_end : end, result == VK_SUCCESS);
+    if (trace) trace->issued(part.fence, part.queued, start, ended, driver, driver_end ? driver_end : end, result == VK_SUCCESS);
     return result;
 }
 
-VkResult vk_submit_part(Vk *v, VkCommandBuffer cb, uint64_t seq, uint64_t fence, uint64_t batch) {
-    return issue_part(v, {cb, seq, fence, batch});
+static void recorder_main(void *arg) {
+    SubmitRecorder &r = *(SubmitRecorder *)arg;
+    plat_mutex_lock(&r.mutex);
+    for (;;) {
+        while (r.issued == r.posted && !r.stop) plat_cond_wait(&r.changed, &r.mutex);
+        if (r.issued == r.posted && r.stop) break;
+        const SubmitPart part = r.parts[r.issued % r.CAP];
+        plat_mutex_unlock(&r.mutex);
+        issue_part(r.v, part);
+        plat_mutex_lock(&r.mutex);
+        ++r.issued;
+        plat_cond_broadcast(&r.changed);
+    }
+    plat_mutex_unlock(&r.mutex);
+}
+
+void vk_submit_start(Vk *v) {
+    const char *enabled = getenv("CG_VK_ASYNC_SUBMIT");
+    if (!enabled || strcmp(enabled, "1")) return;
+    if (v->cfg && v->cfg->no_async_submit) {
+        vk_log(v, "core: front end requested inline command submission");
+        return;
+    }
+    if (v->mem_mode != CG_MEM_MIRROR) {
+        vk_log(v, "core: asynchronous command submission unavailable with imported guest memory");
+        return;
+    }
+    auto *r = new SubmitRecorder(v);
+    r->thread = plat_thread_new_ex(recorder_main, r, "cg-submit", 512 << 10);
+    if (!r->thread) {
+        delete r;
+        vk_log(v, "core: asynchronous command submission thread could not start");
+        return;
+    }
+    v->submit_recorder = r;
+    vk_log(v, "core: asynchronous command submission enabled (up to %u parts in the CPU queue)", r->CAP);
+}
+
+void vk_submit_drain(Vk *v) {
+    SubmitRecorder *r = v->submit_recorder;
+    if (!r) return;
+    plat_mutex_lock(&r->mutex);
+    const uint64_t target = r->posted;
+    const uint64_t start = v->submit_trace && r->issued < target ? plat_now_ns() : 0;
+    while (r->issued < target) plat_cond_wait(&r->changed, &r->mutex);
+    plat_mutex_unlock(&r->mutex);
+    if (start) v->submit_trace->sample(SubmitTrace::RECORDER_DRAIN, plat_now_ns() - start);
+}
+
+void vk_submit_stop(Vk *v) {
+    SubmitRecorder *r = v->submit_recorder;
+    if (!r) return;
+    vk_submit_drain(v);
+    plat_mutex_lock(&r->mutex);
+    r->stop = true;
+    plat_cond_broadcast(&r->changed);
+    plat_mutex_unlock(&r->mutex);
+    plat_thread_join(r->thread);
+    v->submit_recorder = nullptr;
+    delete r;
+}
+
+VkResult vk_submit_part(Vk *v, VkCommandBuffer cb, uint64_t seq, uint64_t fence, uint64_t batch, bool inline_part) {
+    SubmitRecorder *r = v->submit_recorder;
+    SubmitTrace *trace = v->submit_trace;
+    SubmitPart part{cb, seq, fence, batch, 0};
+    if (!r || inline_part) {
+        vk_submit_drain(v);
+        return issue_part(v, part);
+    }
+    plat_mutex_lock(&r->mutex);
+    const uint64_t start = trace && r->posted - r->issued == r->CAP ? plat_now_ns() : 0;
+    while (r->posted - r->issued == r->CAP) plat_cond_wait(&r->changed, &r->mutex);
+    if (trace) {
+        part.queued = plat_now_ns();
+        if (start) trace->sample(SubmitTrace::RECORDER_FULL, part.queued - start);
+        trace->posted((unsigned)(r->posted - r->issued + 1));
+    }
+    r->parts[r->posted++ % r->CAP] = part;
+    plat_cond_broadcast(&r->changed);
+    plat_mutex_unlock(&r->mutex);
+    return VK_SUCCESS;
 }
 
 }

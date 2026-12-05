@@ -209,6 +209,15 @@ is unchanged.
 latencies every 120 presents. It defaults to off. GPU completion is timed at the first CPU observation of the
 timeline. The profile records command-buffer end and driver submit separately.
 
+`CG_VK_ASYNC_SUBMIT=1` moves command-buffer end and queue submission onto one FIFO worker in MIRROR mode.
+NVN translation, guest-memory reads, uploads and Vulkan command encoding still run on the submitting thread.
+Presents and direct queue users wait until the earlier commands have been submitted. The FIFO bounds CPU
+handoff to eight pending parts. Command and staging retirement use GPU completion markers, as do batch descriptor
+pools and versioned guest mappings. The async profile reports age at worker pickup and time waiting for a full FIFO
+or draining it. The submit-phase profile attributes driver time and first queue entry for inline parts only.
+Diagnostic frame dumps, staging flushes that immediately need queue idle, and HOS with `CORE_GPU_ORDER=0`
+use inline submission. The switch defaults to off.
+
 Device memory for everything else (copies, images, staging, the page table's slabs) comes from a block
 sub-allocator (`vk_alloc`/`vk_free`, vk_dev.cpp): objects up to half a block come from 16 MiB device-local or 4 MiB
 host-visible blocks per memory type (and buffer-device-address, mapped, optimal-tiling kind), larger ones get a

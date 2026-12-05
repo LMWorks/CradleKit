@@ -1060,6 +1060,7 @@ VkResult vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb) {
         operation = "vkQueueSubmit2";
         VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cb, 0};
         VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, 0, nullptr};
+        vk_submit_drain(v);
         plat_mutex_lock(&v->qlock);
         r = vkQueueSubmit2(v->q, 1, &si, f);
         plat_mutex_unlock(&v->qlock);
@@ -1082,6 +1083,7 @@ VkResult vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb) {
 // (its c1 uploads) and io/media (cg_core_queue_lock) submit to ours from other threads
 void vk_idle(Vk *v) {
     SubmitPhase phase(SM_SUBMIT);
+    vk_submit_drain(v);
     plat_mutex_lock(&v->qlock);
     vkDeviceWaitIdle(v->dev);
     plat_mutex_unlock(&v->qlock);
@@ -1291,6 +1293,7 @@ void vk_present(Vk *v, Img *src, const int crop[4]) {
                (unsigned long long)v->pool_switches);
     }
     if (!v->window || !src) return;
+    vk_submit_drain(v);
     if (v->submit_error.load(std::memory_order_acquire) != VK_SUCCESS || v->device_lost.load(std::memory_order_acquire)) return;
     vk_present_acquire(v);
     if (!v->sc_acquired) return;

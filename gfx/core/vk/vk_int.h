@@ -77,6 +77,7 @@ VkFormat vk_format(uint32_t nvn_format);              // VK_FORMAT_UNDEFINED: no
 VkFormat vk_vertex_format(uint32_t nvn_format);
 VkImageAspectFlags vk_aspects(uint32_t nvn_format);
 struct Vk;
+struct SubmitRecorder;
 VkFormat vk_format_dev(const Vk *v, uint32_t nvn_format);   // vk_format with the device's stand-ins (no D24 on Apple)
 
 // ---- device memory (sub-allocated from per-kind blocks in vk_dev.cpp, dedicated above threshold)
@@ -306,6 +307,7 @@ struct Vk {
     uint64_t prof_presents = 0, prof_seen = 0, prof_frames = 0, prof_t0 = 0, prof_gpu = 0;
     int64_t prof_open = -1;
     std::unordered_map<uint32_t, ProfAcc> prof_acc;
+    SubmitRecorder *submit_recorder = nullptr;
     SubmitTrace *submit_trace = nullptr;
     std::atomic<uint64_t> failed_batch{0}, failed_part{0};
     std::atomic<VkResult> submit_error{VK_SUCCESS};
@@ -618,8 +620,11 @@ void vk_prof_end(Vk *v);
 // The parts: a command buffer for the next part begun (cur_cmd, cur_cb), and the current one ended and submitted,
 // signalling seq_tl and, fence non-zero, the batch's fence (the last part)
 void vk_cmd_begin(Vk *v);
-VkResult vk_cmd_submit(Vk *v, uint64_t fence);
-VkResult vk_submit_part(Vk *v, VkCommandBuffer cb, uint64_t seq, uint64_t fence, uint64_t batch);
+VkResult vk_cmd_submit(Vk *v, uint64_t fence, bool inline_part = false);
+void vk_submit_start(Vk *v);
+void vk_submit_stop(Vk *v);
+void vk_submit_drain(Vk *v);
+VkResult vk_submit_part(Vk *v, VkCommandBuffer cb, uint64_t seq, uint64_t fence, uint64_t batch, bool inline_part);
 uint64_t vk_submit_limit(Vk *v, uint64_t done);
 // the pages the CPU wrote go up (start of a batch); the images over them are marked dirty
 void vk_mem_upload(Vk *v, VkCommandBuffer cb);

@@ -2032,7 +2032,8 @@ void span_gap_test() {
     be->pool_add(v, A(page), page, CG_POOL_CPU_VISIBLE, nullptr);
     cg::vk_mem_upload(v, v->cur_cb);
     T_CHECK(v->span_pending.empty());
-    T_EQ_U64(cg::vk_cmd_submit(v, 1), VK_SUCCESS);
+    cg::vk_cmd_submit(v, 1, true);
+    T_EQ_U64(v->submit_error.load(), VK_SUCCESS);
     be->destroy(v);
 }
 
@@ -3633,6 +3634,115 @@ uint64_t submit_nowait(CgCore *c) {
     return cg_core_submit(c, recs, n, 1);
 }
 
+std::atomic<bool> recorder_release, recorder_entered;
+std::vector<uint64_t> recorder_submits;
+std::vector<uint64_t> recorder_signals;
+bool recorder_fail;
+
+VKAPI_ATTR VkResult VKAPI_CALL recorder_end(VkCommandBuffer cb) {
+    if ((uintptr_t)cb == 1) {
+        recorder_entered.store(true, std::memory_order_release);
+        while (!recorder_release.load(std::memory_order_acquire)) plat_sleep_ns(100000);
+    }
+    return recorder_fail && (uintptr_t)cb == 3 ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL recorder_submit(VkQueue, uint32_t n, const VkSubmitInfo2 *si, VkFence) {
+    if (n == 1) recorder_submits.push_back(si->pSignalSemaphoreInfos[0].value);
+    return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL recorder_wait(VkDevice, const VkSemaphoreWaitInfo *, uint64_t) { return VK_SUCCESS; }
+VKAPI_ATTR VkResult VKAPI_CALL recorder_signal(VkDevice, const VkSemaphoreSignalInfo *info) {
+    recorder_signals.push_back(info->value);
+    return VK_SUCCESS;
+}
+
+void submit_recorder_handoff_test() {
+    auto end = cg::vkEndCommandBuffer;
+    auto submit = cg::vkQueueSubmit2;
+    auto wait = cg::vkWaitSemaphores;
+    auto signal = cg::vkSignalSemaphore;
+    cg::vkEndCommandBuffer = recorder_end;
+    cg::vkQueueSubmit2 = recorder_submit;
+    cg::vkWaitSemaphores = recorder_wait;
+    cg::vkSignalSemaphore = recorder_signal;
+    recorder_release = false, recorder_entered = false;
+    recorder_fail = true;
+    recorder_submits.clear();
+    recorder_signals.clear();
+
+    cg::Vk v{};
+    v.mem_mode = CG_MEM_MIRROR;
+    plat_mutex_init(&v.qlock);
+    set_env("CG_VK_ASYNC_SUBMIT", "1");
+    cg::vk_submit_start(&v);
+    T_CHECK(v.submit_recorder);
+    if (v.submit_recorder) {
+        cg::vk_submit_part(&v, (VkCommandBuffer)1, 1, 0, 1, false);
+        for (unsigned i = 0; i < 2000 && !recorder_entered.load(std::memory_order_acquire); ++i) plat_sleep_ms(1);
+        T_CHECK(recorder_entered.load(std::memory_order_acquire));
+        cg::vk_submit_part(&v, (VkCommandBuffer)2, 2, 1, 1, false);
+        T_CHECK(recorder_submits.empty());   // the blocked end has not called the driver
+        recorder_release.store(true, std::memory_order_release);
+        cg::vk_submit_drain(&v);
+        T_CHECK((recorder_submits == std::vector<uint64_t>{1, 2}));
+        cg::vk_submit_part(&v, (VkCommandBuffer)3, 3, 2, 2, false);
+        cg::vk_submit_drain(&v);
+        T_EQ_U64(v.failed_part.load(), 3);
+        T_EQ_U64(v.failed_batch.load(), 2);
+        T_EQ_U64(cg::vk_submit_limit(&v, 2), 1);
+        T_CHECK((recorder_signals == std::vector<uint64_t>{3, 2}));
+        cg::vk_submit_stop(&v);
+    }
+    cg::Vk inline_device{};
+    inline_device.mem_mode = CG_MEM_MIRROR;
+    plat_mutex_init(&inline_device.qlock);
+    set_env("CG_VK_ASYNC_SUBMIT", "0");
+    cg::vk_submit_start(&inline_device);
+    T_CHECK(!inline_device.submit_recorder);
+    cg::vk_submit_part(&inline_device, (VkCommandBuffer)2, 1, 1, 1, false);
+    T_EQ_U64(recorder_submits.back(), 1);
+    cg::vkEndCommandBuffer = end;
+    cg::vkQueueSubmit2 = submit;
+    cg::vkWaitSemaphores = wait;
+    cg::vkSignalSemaphore = signal;
+}
+
+// Reuse the input buffer immediately and put more batches through than there
+// are command and descriptor rings. A later copy observes the earlier update.
+void submit_recorder_test(bool enable) {
+    set_env("CG_VK_ASYNC_SUBMIT", enable ? "1" : "0");
+    CgCore *c = make_mem(CG_MEM_MIRROR, 0, written);
+    T_CHECK(c != nullptr);
+    if (!c) return;
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    T_EQ_U64(cg_core_fence_done(c), 0);
+    T_CHECK(!cg_core_fence_wait(c, 1, 0));
+    uint64_t ticket = 0;
+    for (unsigned i = 1; i <= 48; ++i) {
+        r.start();
+        update(0, 64, (uint8_t)i);
+        auto *copy = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+        copy->src = A(0), copy->dst = A(4096 * i), copy->size = 64;
+        const uint64_t next = submit_nowait(c);
+        T_EQ_U64(next, ticket + 1);
+        ticket = next;
+        memset(r.buf, 0xcd, r.w.used);
+        T_CHECK(cg_core_fence_done(c) <= ticket);
+    }
+    T_CHECK(cg_core_fence_wait(c, 1, 5000000000ull));
+    T_CHECK(cg_core_fence_wait(c, ticket, 5000000000ull));
+    T_EQ_U64(cg_core_fence_done(c), ticket);
+    T_CHECK(!cg_core_fence_wait(c, ticket + 1, 0));
+    T_CHECK(!cg_core_fence_failed(c, ticket));
+    cg_core_pool_remove_after(c, A(0), ticket);
+    for (unsigned i = 1; i <= 48; ++i)
+        for (unsigned b = 0; b < 64; ++b) T_EQ_U64(mem[4096 * i + b], i);
+    cg_core_destroy(c);
+    printf("t_core_vk: submit recorder %s: order, fence and retirement\n", enable ? "on" : "off");
+}
+
 // A directly backed pool returns its pages only after the GPU's writes reach them.
 void import_pool_remove_after_test() {
     CgCore *c = make_mem(CG_MEM_IMPORT, 0, written);
@@ -4109,7 +4219,7 @@ void failed_batch_submit_test() {
     if (!be) return;
     auto *v = (cg::Vk *)be->self;
     cg::vk_cmd_begin(v);
-    T_EQ_U64(cg::vk_cmd_submit(v, 0), VK_SUCCESS);
+    T_EQ_U64(cg::vk_cmd_submit(v, 0, true), VK_SUCCESS);
     cg::vk_cmd_begin(v);
     observed_timeline = v->seq_tl;
     observed_wait = 0;
@@ -4117,7 +4227,7 @@ void failed_batch_submit_test() {
     auto submit = cg::vkQueueSubmit2;
     cg::vkWaitSemaphores = observe_wait;
     cg::vkQueueSubmit2 = failed_last_submit;
-    T_CHECK(cg::vk_cmd_submit(v, 1) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    T_CHECK(cg::vk_cmd_submit(v, 1, true) == VK_ERROR_OUT_OF_HOST_MEMORY);
     cg::vkQueueSubmit2 = submit;
     cg::vkWaitSemaphores = staging_wait;
     T_EQ_U64(observed_wait, 1);
@@ -4137,7 +4247,7 @@ void wait_stats_test() {
     if (!be) return;
     auto *v = (cg::Vk *)be->self;
     cg::vk_cmd_begin(v);
-    T_EQ_U64(cg::vk_cmd_submit(v, 1), VK_SUCCESS);
+    T_EQ_U64(cg::vk_cmd_submit(v, 1, true), VK_SUCCESS);
     saved_poll = cg::vkGetSemaphoreCounterValue;
     staging_polls = 0;
     cg::vkGetSemaphoreCounterValue = observe_poll;
@@ -4183,7 +4293,7 @@ void page_table_retirement_test() {
     T_CHECK(retired && neighbor);
     T_EQ_U64(old_virt.cpu[0], retired);
     cg::vk_cmd_begin(v);
-    T_EQ_U64(cg::vk_cmd_submit(v, 2), VK_SUCCESS);
+    T_EQ_U64(cg::vk_cmd_submit(v, 2, true), VK_SUCCESS);
     v->submitted = 2;
     T_EQ_U64(cg::vkQueueWaitIdle(v->q), VK_SUCCESS);
 
@@ -4221,7 +4331,7 @@ void page_table_retirement_test() {
     cg::vk_mem_upload(v, v->cur_cb);
     T_EQ_U64(observed_wait, 0);
     T_EQ_U64(v->retired_pools.size(), 1);
-    T_EQ_U64(cg::vk_cmd_submit(v, 0), VK_SUCCESS);
+    T_EQ_U64(cg::vk_cmd_submit(v, 0, true), VK_SUCCESS);
     cg::vkGetSemaphoreCounterValue = saved_poll;
     cg::vkWaitSemaphores = staging_wait;
     cg::vk_mem_reclaim_pools(v, 2);
@@ -4273,7 +4383,8 @@ void staging_mirror_test(bool fast, bool batch) {
     // Read all eight pages from the actual mirror. The gaps still have the initial upload.
     for (int i = 0; i < 8; i++)
         cg::vk_mem_readback_copy(v, v->cur_cb, pool->buf, i * page, A(bytes + i * page), page, 1);
-    T_EQ_U64(cg::vk_cmd_submit(v, 1), VK_SUCCESS);
+    cg::vk_cmd_submit(v, 1, true);
+    T_EQ_U64(v->submit_error.load(), VK_SUCCESS);
     cg::vk_cmd_begin(v);
     // Finish the GPU part without observing a guest fence. Reuse alone must deliver its last readback.
     cg::vkQueueWaitIdle(v->q);
@@ -4347,7 +4458,8 @@ void staging_mirror_test(bool fast, bool batch) {
     cg::Img *im = cg::vk_img_get(v, &desc, 0);
     T_CHECK(im != nullptr);
     if (im) cg::vk_img_prepare(v, v->cur_cb, im);
-    T_EQ_U64(cg::vk_cmd_submit(v, 2), VK_SUCCESS);
+    cg::vk_cmd_submit(v, 2, true);
+    T_EQ_U64(v->submit_error.load(), VK_SUCCESS);
     v->submitted = 2;
     v->batch = nullptr;
     cg::vkQueueWaitIdle(v->q);
@@ -4747,6 +4859,12 @@ int main(void) {
     }
     printf("t_core_vk: on %s\n", cg_core_device_name(probe));
     cg_core_destroy(probe);
+    const char *async_env = getenv("CG_VK_ASYNC_SUBMIT");
+    const std::string saved_async = async_env ? async_env : "";
+    submit_recorder_handoff_test();
+    submit_recorder_test(false);
+    submit_recorder_test(true);
+    set_env("CG_VK_ASYNC_SUBMIT", saved_async.empty() ? nullptr : saved_async.c_str());
     memset(mem, 0, MEM_BYTES);
     dirty = 1;
     clear_readback();

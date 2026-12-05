@@ -114,6 +114,7 @@ static CgCore *core_get(void) {
         // main thread, which runs the window's events (boot.c rt_boot, cio_window_main_thread)
         cc.window = !setting_off("CORE_WINDOW");
         cc.sync_pipelines = sync && !strcmp(sync, "1");
+        cc.no_async_submit = setting_off("CORE_GPU_ORDER");
         cc.no_target_merge = setting_off("CORE_TARGET_MERGE");
         cc.no_hoist = setting_off("CORE_HOIST");
         cc.no_clear_load = setting_off("CORE_CLEAR_LOAD");

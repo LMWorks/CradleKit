@@ -108,6 +108,8 @@ void pool_apply(Vk *v, uint32_t s) {
     Vk::PoolSet &ps = v->pool_sets[s];
     const uint64_t end = v->pool_log_base + v->pool_log.size();
     if (ps.applied < end) {
+        // Keep the driver-side update after any queued command-buffer ends that can name this set.
+        vk_submit_drain(v);
         // Only each element's last write: an earlier one may name a view destroyed since (its image went, and the
         // write after it put the stand-in back), which the driver must not be given
         static thread_local std::vector<VkWriteDescriptorSet> out;

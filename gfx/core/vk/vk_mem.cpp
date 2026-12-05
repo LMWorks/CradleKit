@@ -1012,7 +1012,7 @@ void vk_cmd_begin(Vk *v) {
     vk_checkpoint(v, CP_PART);
 }
 
-VkResult vk_cmd_submit(Vk *v, uint64_t fence) {
+VkResult vk_cmd_submit(Vk *v, uint64_t fence, bool inline_part) {
     SubmitPhase phase(SM_SUBMIT);
     SubmitSample *profile = phase.sample;
     if (profile) {
@@ -1039,7 +1039,8 @@ VkResult vk_cmd_submit(Vk *v, uint64_t fence) {
         v->recent[c.seq % 64] = p;
         plat_mutex_unlock(&v->qlock);
     }
-    VkResult r = vk_submit_part(v, c.cb, c.seq, fence, c.fence ? c.fence : fence);
+    VkResult r = vk_submit_part(v, c.cb, c.seq, fence, c.fence ? c.fence : fence,
+                                inline_part || (v->batch && v->batch->trace));
     if ((v->wait_stats || submit_profile_enabled) && v->cmd_peak < Vk::CMD_MAX) {
         uint64_t sd = seq_done(v), live = 0;
         for (const Cmd &k : v->cmds) live += k.seq > sd;
@@ -1064,7 +1065,7 @@ int vk_mem_flush_midbatch(Vk *v) {
         phase.sample->value[SM_STAGING_CUTS]++;
         for (uint32_t &work : phase.sample->cut_work) work = 0;
     }
-    vk_cmd_submit(v, 0);
+    vk_cmd_submit(v, 0, true);
     plat_mutex_lock(&v->qlock);
     vkQueueWaitIdle(v->q);
     plat_mutex_unlock(&v->qlock);

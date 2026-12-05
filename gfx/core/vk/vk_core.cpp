@@ -89,6 +89,7 @@ static void be_quiesce(void *self) { vk_idle(V(self)); }
 static void be_destroy(void *self) {
     Vk *v = V(self);
     if (v->dev) {
+        vk_submit_stop(v);
         vk_idle(v);   // (the pipeline build thread may still submit)
         v->readbacks.clear();
         __atomic_store_n(&v->has_readbacks, 0, __ATOMIC_RELEASE);
@@ -172,8 +173,10 @@ static int be_vulkan(void *self, CgCoreVulkan *o) {
 }
 static void be_queue_lock(void *self, int lock) {
     Vk *v = V(self);
-    if (lock) plat_mutex_lock(&v->qlock);
-    else plat_mutex_unlock(&v->qlock);
+    if (lock) {
+        vk_submit_drain(v);
+        plat_mutex_lock(&v->qlock);
+    } else plat_mutex_unlock(&v->qlock);
 }
 
 Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const char **why) {
@@ -217,6 +220,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->counter_results = be_counter_results;
     b->upscaler = be_upscaler, b->upscale_sizes = be_upscale_sizes;
     v->owner = b;
+    vk_submit_start(v);
     return b;
 }
 

@@ -366,6 +366,7 @@ typedef struct CgCoreConfig {
     uint64_t prebuild_until_ms;   // required and positive for CG_PREBUILD_OPENING; exclusive cutoff
     uint64_t written_span_gap_bytes;   // max gap between pools in one write-watch query; 0: per-pool queries
     int no_translation_cache;   // disable persistent SPIR-V and reflection caching
+    int no_async_submit;         // this front end needs Vulkan submission before cg_core_submit returns
 } CgCoreConfig;
 enum { CG_UPSCALER_AUTO = 0, CG_UPSCALER_OFF, CG_UPSCALER_DLSS };
 
@@ -443,7 +444,7 @@ void cg_core_program_release(CgCore *c, uint32_t program);
 void cg_core_depth_mode(CgCore *c, int near_is_zero);
 
 // Consumes the recordings in order as one batch and returns its fence value. The caller can recycle the
-// record bytes on return.
+// record bytes on return, even when issuing the encoded GPU commands is deferred.
 uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes, int n);
 // Like cg_core_submit, with an optional producer timestamp on the platform's monotonic clock.
 uint64_t cg_core_submit_at(CgCore *c, const void *const *recs, const size_t *bytes, int n, uint64_t admission_ns);

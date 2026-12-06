@@ -2466,6 +2466,46 @@ void pool_remove_purges_images_test() {
     cg_core_destroy(c);
 }
 
+void texel_view_cache_identity_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
+    CgCoreHost host = {nullptr, written, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = (cg::Vk *)be->self;
+    if (!v->pool_guest_limit || v->props.limits.minTexelBufferOffsetAlignment > 256) {
+        be->destroy(v);
+        return;
+    }
+    constexpr uint64_t pool_size = 16384, first_size = 8192, second_size = 256, distance = 256;
+    static_assert(first_size == distance * 31 + second_size);
+    memset(mem, 0, pool_size);
+    be->pool_add(v, A(0), pool_size, CG_POOL_CPU_VISIBLE, nullptr);
+    T_CHECK(cg::vk_mem_buf(v, A(0), pool_size));
+
+    // The former arithmetic key gave these views the same identity, even though
+    // they start at different bytes and have different element counts.
+    CgImage a{};
+    a.addr = A(0), a.format = 0x0b, a.target = 10;
+    a.height = a.depth = a.layers = a.levels = 1;
+    a.size = first_size, a.width = first_size / 4;
+    CgImage b = a;
+    b.addr += distance, b.size = second_size, b.width = second_size / 4;
+    cg::Bindless bindings;
+    const CgView view = whole();
+    bindings.set_texture(7, &a, &view);
+    bindings.set_texture(8, &b, &view);
+    VkCommandPool commands;
+    VkCommandBuffer cb = cg::vk_once_begin(v, &commands);
+    cg::vk_pool_sync(v, cb, bindings);
+    T_EQ_U64(cg::vk_once_end(v, commands, cb), VK_SUCCESS);
+    T_EQ_U64(v->pool_unsupported, 0);
+    T_EQ_U64(v->texel_views.size(), 4);
+    be->destroy(v);
+}
+
 static void set_split_env(const char *val) {
 #ifdef _WIN32
     _putenv_s("CG_VK_SPLIT_DRAWS", val ? val : "");
@@ -6220,6 +6260,7 @@ int main(void) {
     occlusion_test();
     guest_pages_2level_test();
     pool_remove_purges_images_test();
+    texel_view_cache_identity_test();
     split_batch_test();
     suballoc_and_evict_test();
     desc_set_fallback_test();

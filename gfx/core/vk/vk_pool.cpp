@@ -156,9 +156,9 @@ static VkBufferView texel_view(Vk *v, const CgImage &img, int storage) {
     VkFormat fmt = vk_format(img.format);
     uint64_t bytes = (uint64_t)img.width * (f.bpb ? f.bpb : 4);
     if (fmt == VK_FORMAT_UNDEFINED || !bytes) return VK_NULL_HANDLE;
-    uint64_t key = (img.addr * 31 + bytes) * 1031 + img.format * 2 + (storage ? 1 : 0);
+    const Vk::TexelViewKey key{img.addr, bytes, img.format, storage != 0};
     auto it = v->texel_views.find(key);
-    if (it != v->texel_views.end()) return it->second.view;
+    if (it != v->texel_views.end()) return it->second;
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(v->pd, fmt, &fp);
     VkBufferView bv = VK_NULL_HANDLE;
@@ -172,7 +172,7 @@ static VkBufferView texel_view(Vk *v, const CgImage &img, int storage) {
                                      bytes < maxb ? bytes : maxb};
         if (vkCreateBufferView(v->dev, &ci, nullptr, &bv)) bv = VK_NULL_HANDLE;
     }
-    v->texel_views[key] = {bv, img.addr, bytes};
+    v->texel_views.emplace(key, bv);
     return bv;
 }
 
@@ -604,12 +604,12 @@ void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<VkBuff
         }
     }
     for (auto it = v->texel_views.begin(); it != v->texel_views.end(); ) {
-        const Vk::TexelView &tv = it->second;
-        const uint64_t tend = tv.size > UINT64_MAX - tv.addr ? UINT64_MAX : tv.addr + tv.size;
-        if (tv.addr < end && addr < tend) {
-            if (tv.view) {
-                if (retired) retired->push_back(tv.view);
-                else vkDestroyBufferView(v->dev, tv.view, nullptr);
+        const auto &[key, view] = *it;
+        const uint64_t tend = key.size > UINT64_MAX - key.addr ? UINT64_MAX : key.addr + key.size;
+        if (key.addr < end && addr < tend) {
+            if (view) {
+                if (retired) retired->push_back(view);
+                else vkDestroyBufferView(v->dev, view, nullptr);
             }
             it = v->texel_views.erase(it);
         } else {
@@ -619,8 +619,8 @@ void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<VkBuff
 }
 
 void vk_pool_free(Vk *v) {
-    for (auto &kv : v->texel_views)
-        if (kv.second.view) vkDestroyBufferView(v->dev, kv.second.view, nullptr);
+    for (const auto &[key, view] : v->texel_views)
+        if (view) vkDestroyBufferView(v->dev, view, nullptr);
     v->texel_views.clear();
     for (auto &tag : v->pool_tags) {
         if (tag) vkDestroyBufferView(v->dev, tag, nullptr);

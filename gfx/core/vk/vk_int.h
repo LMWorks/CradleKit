@@ -636,9 +636,19 @@ struct Vk {
     VkBuffer pool_tag_buf = VK_NULL_HANDLE;
     VkBufferView pool_tags[3]{};
     VkBufferView pool_dummy_texel = VK_NULL_HANDLE, pool_dummy_storage_texel = VK_NULL_HANDLE;
-    struct TexelView {
-        VkBufferView view = VK_NULL_HANDLE;
-        uint64_t addr = 0, size = 0;
+    struct TexelViewKey {
+        uint64_t addr, size;
+        uint32_t format;
+        bool storage;
+        bool operator==(const TexelViewKey &) const = default;
+    };
+    struct TexelViewHash {
+        size_t operator()(const TexelViewKey &key) const {
+            uint64_t h = key.addr ^ (key.size * 0x9e3779b97f4a7c15ull);
+            h ^= (uint64_t)key.format * 0xbf58476d1ce4e5b9ull;
+            if (key.storage) h ^= 0x94d049bb133111ebull;
+            return (size_t)(h ^ (h >> 32));
+        }
     };
     std::vector<Img *> pool_img;                 // the image of each texture id written (prepared every batch)
     std::vector<uint64_t> pool_texel_addr;       // guest address of buffer texture id written (0 if none)
@@ -654,7 +664,7 @@ struct Vk {
     std::vector<uint64_t> pool_tex_key;
     VkSampler pool_samp_cur[4096] = {};
     int pool_sync_all = 0;   // every change of the table waits for the GPU (KosmicKrisp), not only a live one's
-    std::unordered_map<uint64_t, TexelView> texel_views;   // buffer textures' views, by address, size and format
+    std::unordered_map<TexelViewKey, VkBufferView, TexelViewHash> texel_views;
     uint64_t pool_writes = 0, pool_overflow = 0, pool_unsupported = 0;
     // Two-level 4 KiB guest page table (vk_mem.cpp; CgCoreConfig.guest_pages) covering [0, 1 TiB):
     // L1: 262,144 u64 entries (2 MiB, indexed by addr >> 22) -> device address of an 8 KiB L2 table, or 0.

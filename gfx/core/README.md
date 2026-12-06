@@ -257,6 +257,9 @@ readback baselines. Pass-builder vertex streams and the backend programs' bindin
 The combined per-batch budget is `CgCoreConfig.async_snapshot_bytes` (0 uses the kit default of 16 MiB).
 HOS uses `CORE_ASYNC_SNAPSHOT_MB` to override it. Oversized or unreadable snapshots, unresolved program variants,
 GPU readbacks that can change the encoder's inputs, frame dumps and upscaling use inline encoding.
+An active exact-write MIRROR journal also requires inline encoding. Some GPU write ranges only become known
+during encoding, and their publication rechecks live CPU dirty marks and copies guest bytes. Inline encoding
+keeps that recheck before submit returns. Part submission can still use the FIFO after publication and recording.
 
 The worker holds the prepared batch's pool, mapping and descriptor generation. A later operation that changes or
 inspects that state joins the CPU job, and GPU work retires through the existing markers. Presents join the

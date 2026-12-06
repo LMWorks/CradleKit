@@ -2990,6 +2990,11 @@ enum class EncodeAdmission { Queued, Restricted, Capacity };
 static EncodeAdmission defer_encode(Enc &e) {
     Vk *v = e.v;
     if (e.b->trace) return EncodeAdmission::Restricted;
+    // Publication must catch pre-submit dirty bytes before the producer can write again.
+    // Some destinations only become known while encoding, and publication then reads
+    // live write-watch state and guest bytes outside the deferred snapshot.
+    if (__atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE))
+        return EncodeAdmission::Restricted;
     if (!v->encode_job) v->encode_job = new EncodeJob{};
     EncodeJob &job = *v->encode_job;
     auto &inputs = job.input_ranges;
@@ -3142,11 +3147,7 @@ static EncodeAdmission defer_encode(Enc &e) {
         if (!job.guest.overlaps(r.dst, r.size) && !job.words.overlaps(r.dst, r.size)) continue;
         return EncodeAdmission::Restricted;
     }
-    const bool journal = v->mem_mode == CG_MEM_MIRROR && __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE);
-    if (journal) plat_mirror_lock();
-    const bool captured = job.guest.capture() && job.readbacks.capture();
-    if (journal) plat_mirror_unlock();
-    if (!captured) return EncodeAdmission::Restricted;
+    if (!job.guest.capture() || !job.readbacks.capture()) return EncodeAdmission::Restricted;
     // The baseline follows earlier GPU writebacks before this batch installs its readbacks.
     v->encode_readbacks = &job.readbacks;
     owner.release();

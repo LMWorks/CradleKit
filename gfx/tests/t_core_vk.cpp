@@ -3401,11 +3401,13 @@ int auto_expect_import(CgCore *c) {
     return unified && can;
 }
 
-CgCore *make_mem(CgMemMode mode, int no_placed, uint64_t (*wr)(void *, uint64_t, uint64_t, uint64_t *, uint64_t)) {
+CgCore *make_mem(CgMemMode mode, int no_placed, uint64_t (*wr)(void *, uint64_t, uint64_t, uint64_t *, uint64_t),
+                 bool journal = false) {
     CgCoreConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = mode, cfg.mem_no_placed = no_placed;
     CgCoreHost h = {nullptr, wr, quiet};
+    if (journal) h.mirror_tracking = [](void *, uint64_t, uint64_t) { return 1; };
     const char *why = "";
     return cg_core_create(&cfg, &h, &why);
 }
@@ -3870,12 +3872,24 @@ VKAPI_ATTR void VKAPI_CALL hold_encode(VkCommandBuffer cb, VkBuffer dst, VkDevic
     encode_fill(cb, dst, off, bytes, word);
 }
 
-void encode_snapshot_test(bool enable) {
+void encode_snapshot_test(bool enable, bool journal = false) {
+    const bool deferred = enable && !journal;
     set_env("CG_VK_ASYNC_ENCODE", enable ? "1" : "0");
-    set_env("CG_VK_ASYNC_SUBMIT", "0");
-    CgCore *c = make_mem(CG_MEM_MIRROR, 0, written);
+    set_env("CG_VK_ASYNC_SUBMIT", journal ? "1" : "0");
+    alignas(65536) static uint8_t journal_mem[MEM_BYTES];
+    uint8_t *const saved_mem = mem;
+    if (journal) {
+        mem = journal_mem;
+        plat_mark_host_enable(PLAT_WIN_DEFAULT_SPAN);
+        plat_mirror_enable(1);
+    }
+    CgCore *c = make_mem(CG_MEM_MIRROR, 0, written, journal);
     T_CHECK(c);
-    if (!c) return;
+    if (!c) {
+        if (journal) plat_mirror_enable(0);
+        mem = saved_mem;
+        return;
+    }
     memset(mem, 0, MEM_BYTES);
     const CgImage source = image();
     CgImage dest = source;
@@ -3891,7 +3905,7 @@ void encode_snapshot_test(bool enable) {
     encode_fill = cg::vkCmdFillBuffer;
     cg::vkCmdFillBuffer = hold_encode;
     encode_entered = false;
-    encode_release = !enable;
+    encode_release = !deferred;
     encode_thread = 0;
     const uint32_t producer = plat_thread_id();
     r.start();
@@ -3905,10 +3919,17 @@ void encode_snapshot_test(bool enable) {
     texels->src = source, texels->dst = dest, texels->sv = texels->dv = whole();
     texels->sr = texels->dr = area;
     const uint64_t ticket = submit_nowait(c);
+    if (journal) {
+        T_CHECK(plat_mirror_gpu_page(A(0)));
+        const int token = plat_mirror_prewrite(mem, 4);
+        T_CHECK(token);
+        memset(mem, 0, 4);   // A same-value CPU write after submit must survive the readback.
+        plat_mirror_native_end(token, mem, 4);
+    }
     for (unsigned i = 0; i < 2000 && !encode_entered.load(std::memory_order_acquire); i++) plat_sleep_ms(1);
     T_CHECK(encode_entered.load(std::memory_order_acquire));
-    T_CHECK((encode_thread.load() != producer) == enable);
-    if (enable) {
+    T_CHECK((encode_thread.load() != producer) == deferred);
+    if (deferred) {
         T_CHECK(!cg_core_fence_wait(c, ticket, 0));
         T_EQ_U64(cg_core_fence_done(c), 0);
         // The producer can recycle the input stream and write over a readback destination.
@@ -3926,9 +3947,14 @@ void encode_snapshot_test(bool enable) {
     T_EQ_U64(pixels[sizeof pixels - 1], 0x3b);
     cg_core_pool_remove_after(c, A(0), ticket);   // also joins the CPU encoder and retires its generation
     cg::vkCmdFillBuffer = encode_fill;
-    for (unsigned b = 0; b < 64; b++) T_EQ_U64(mem[8192 + b], enable && b < 16 ? 0x77 : 0xca);
+    for (unsigned b = 0; b < 64; b++) T_EQ_U64(mem[8192 + b], deferred && b < 16 ? 0x77 : 0xca);
+    if (journal)
+        for (unsigned b = 0; b < 4; ++b) T_EQ_U64(mem[b], 0);
     cg_core_destroy(c);
-    printf("t_core_vk: async encode %s: record ownership and readback baseline\n", enable ? "on" : "off");
+    if (journal) plat_mirror_enable(0);
+    mem = saved_mem;
+    printf("t_core_vk: async encode %s: record ownership and readback baseline\n",
+           journal ? "with exact MIRROR writes" : enable ? "on" : "off");
 }
 
 // A directly backed pool returns its pages only after the GPU's writes reach them.
@@ -6090,6 +6116,7 @@ int main(void) {
     submit_recorder_test(true);
     encode_snapshot_test(false);
     encode_snapshot_test(true);
+    encode_snapshot_test(true, true);
     set_env("CG_VK_ASYNC_ENCODE", saved_encode.empty() ? nullptr : saved_encode.c_str());
     set_env("CG_VK_ASYNC_SUBMIT", saved_async.empty() ? nullptr : saved_async.c_str());
     memset(mem, 0, MEM_BYTES);

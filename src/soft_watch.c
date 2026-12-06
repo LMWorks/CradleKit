@@ -5,6 +5,7 @@
 #endif
 #include "platform.h"
 #include "outline_count.h"
+#include "mark_scan.h"
 #if defined(_WIN32)
 #include "win32/win32_int.h"
 #elif defined(__linux__) && !defined(__PROSPERO__)
@@ -17,6 +18,13 @@
 #include <string.h>
 
 uint64_t plat_mark_host_limit;
+static int mark_scan_profile;
+static PlatMarkScanStats mark_scan;
+
+PlatMarkScanStats plat_mark_scan_stats(void) {
+    return (PlatMarkScanStats){__atomic_load_n(&mark_scan.word_loads, __ATOMIC_RELAXED),
+                               __atomic_load_n(&mark_scan.clean_pages, __ATOMIC_RELAXED)};
+}
 static uint8_t gpu_bits[PLAT_WIN_DEFAULT_SPAN >> 15];
 const uint8_t *plat_gpu_mark_bitmap;
 
@@ -40,6 +48,8 @@ void plat_gpu_mark_mapping(uint64_t addr, uint64_t size) {
 void plat_mark_host_enable(uint64_t span) {
     if ((span >> 12) == plat_win_dirty_table_bytes) {
         plat_win_dirty_mask = plat_win_dirty_table_bytes - 1;
+        const char *profile = getenv("CG_CORE_SUBMIT_PROFILE");
+        __atomic_store_n(&mark_scan_profile, profile && !strcmp(profile, "1"), __ATOMIC_RELAXED);
         __atomic_store_n(&plat_mark_host_limit, span, __ATOMIC_RELEASE);
     }
 }
@@ -807,13 +817,22 @@ uint64_t plat_mark_collect_tagged(uint64_t a, uint64_t size, uint64_t *pages, ui
     uint64_t end = __atomic_load_n(&plat_mark_host_limit, __ATOMIC_ACQUIRE);
     if (a >= end || size > end - a) return UINT64_MAX;
     uint64_t p = a >> 12, hi = ((a + size - 1) >> 12) + 1, got = 0;
+    uint64_t words_loaded = 0, clean_pages = 0;
+    const int profile = __atomic_load_n(&mark_scan_profile, __ATOMIC_RELAXED);
     while (p < hi && got < max) {
         // The clean test never clears a neighbouring byte. Only a single-byte exchange consumes a store.
         if (!(p & 7) && hi - p >= 8) {
             uint64_t n = !(p & 255) && hi - p >= 256 ? 256 : 8, bits = 0;
-            for (uint64_t i = 0; i < n; i += 8)
-                bits |= __atomic_load_n((MarkWord *)(plat_win_dirty_table + p + i), __ATOMIC_RELAXED);
-            if (!bits) { p += n; continue; }
+            // PLAT_WIN_DIRTY_TABLE page-aligns the base, and this block starts at a word boundary.
+            const MarkWord *words = __builtin_assume_aligned(plat_win_dirty_table + p, sizeof(MarkWord));
+            for (uint64_t i = 0; i < n / sizeof *words; i++)
+                bits |= __atomic_load_n(words + i, __ATOMIC_RELAXED);
+            if (profile) words_loaded += n / sizeof *words;
+            if (!bits) {
+                if (profile) clean_pages += n;
+                p += n;
+                continue;
+            }
         }
         uint8_t *slot = plat_win_dirty_table + p;
         uint8_t mark = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
@@ -828,6 +847,10 @@ uint64_t plat_mark_collect_tagged(uint64_t a, uint64_t size, uint64_t *pages, ui
             pages[got++] = p << 12;
         }
         p++;
+    }
+    if (words_loaded) {
+        __atomic_fetch_add(&mark_scan.word_loads, words_loaded, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&mark_scan.clean_pages, clean_pages, __ATOMIC_RELAXED);
     }
     return got;
 }

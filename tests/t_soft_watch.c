@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "platform.h"
+#include "mark_scan.h"
+#include <stdlib.h>
 #include "t.h"
 
 #ifdef PLAT_MIRROR_LIFT_OUTLINE
@@ -57,6 +59,13 @@ int main(void) {
     const uint64_t pg = 4096, base = 0x100000000ull;
     uint64_t pages[8];
     plat_mark_host_enable(PLAT_WIN_DEFAULT_SPAN);
+    const char *profile = getenv("CG_CORE_SUBMIT_PROFILE");
+    const PlatMarkScanStats before = plat_mark_scan_stats();
+    T_EQ_U64(plat_mark_collect(base, 256 * pg, pages, 8, 0), 0);
+    const PlatMarkScanStats after = plat_mark_scan_stats();
+    const int measuring = profile && profile[0] == '1' && !profile[1];
+    T_EQ_U64(after.word_loads - before.word_loads, measuring ? 32 : 0);
+    T_EQ_U64(after.clean_pages - before.clean_pages, measuring ? 256 : 0);
     plat_mark_host_write((const void *)(uintptr_t)(base + 255 * pg + pg - 1), 2);
     plat_win_mark(base + 513 * pg, 4);
     T_EQ_U64(plat_mark_collect(base + 7, 514 * pg - 7, pages, 8, 0), 3);

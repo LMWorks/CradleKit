@@ -45,6 +45,7 @@
 #include "gfx_fx.h"
 #include "nvn_hmap.h"
 #include "nvn_tex.h"
+#include "mark_scan.h"
 #include "nvn2_c0.h"
 #include "gfx_c0.h"
 
@@ -1659,7 +1660,15 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
             const char *s = getenv("CG_CORE_SUBMIT_PROFILE");
             profile = s && !strcmp(s, "1");
         }
-        if (profile) kern_guest_cpu_profile(frame);
+        if (profile) {
+            static PlatMarkScanStats previous;
+            const PlatMarkScanStats scan = plat_mark_scan_stats();
+            rt_log("core: software mark scan through frame %llu: %llu word loads, %llu clean pages skipped",
+                   (unsigned long long)frame, (unsigned long long)(scan.word_loads - previous.word_loads),
+                   (unsigned long long)(scan.clean_pages - previous.clean_pages));
+            previous = scan;
+            kern_guest_cpu_profile(frame);
+        }
     }
     if (perf) {
         const uint64_t times[NV_PERF_COLUMNS] = {acquire - start, lock - acquire, pending - lock, present - pending,

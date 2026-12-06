@@ -38,6 +38,7 @@
 #include "platform.h"
 #include "gfx.h"
 #include "gfx_upscale.h"
+#include "hitch_trace.h"
 #include "host.h"
 #include "hot_sample.h"
 #include "native_sample.h"
@@ -381,6 +382,16 @@ static inline void carry_emitted(const void *p) {
 // (pools, the pools' table entries, CPU writes and reads of pool storage), all hold this
 static PlatMutex submit_mu = PLAT_MUTEX_INIT;
 
+static void submit_take(const char *site) {
+    HITCH("submit_wait", site, 0, 0);
+    plat_mutex_lock(&submit_mu);
+    HITCH("submit_owner", site, 0, 0);
+}
+static void submit_release(const char *site) {
+    HITCH("submit_release", site, 0, 0);
+    plat_mutex_unlock(&submit_mu);
+}
+
 // ---- queued operations
 // Texture and sampler entries, new pools and the CPU's writes into pools change only what the next submit sees (a pool
 // is placed or imported when applied, with the bytes its pages hold then), so the threads
@@ -430,6 +441,13 @@ static void pend_apply(void) {
     CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
     for (size_t i = 0; i < n && c; i++) {
         const PendOp *o = &q[i];
+        const uint64_t bytes = !hos_hitch_enabled ? 0 : o->kind == PEND_TEXTURE ? o->u.tex.img.size
+                               : o->kind >= PEND_WRITTEN ? o->u.range.size : 0;
+        static const char *const kinds[] = {
+            [PEND_TEXTURE] = "texture", [PEND_TEXTURE_GONE] = "texture_remove", [PEND_SAMPLER] = "sampler",
+            [PEND_WRITTEN] = "buffer_write", [PEND_TEXELS_WRITTEN] = "texel_write", [PEND_POOL] = "prepared_pool",
+        };
+        HITCH("pending_begin", kinds[o->kind], bytes, o->id);
         if (o->kind == PEND_TEXTURE) cg_core_texture(c, o->id, &o->u.tex.img, &o->u.tex.view);
         else if (o->kind == PEND_TEXTURE_GONE) cg_core_texture(c, o->id, NULL, NULL);
         else if (o->kind == PEND_SAMPLER) cg_core_sampler(c, o->id, &o->u.samp);
@@ -437,13 +455,14 @@ static void pend_apply(void) {
             cg_core_pool_add_prepared(c, o->u.range.addr, o->u.range.size, o->u.range.flags, o->u.range.prepared);
         else if (o->kind == PEND_TEXELS_WRITTEN) cg_core_texels_written(c, o->u.range.addr, o->u.range.size);
         else cg_core_written(c, o->u.range.addr, o->u.range.size);
+        HITCH("pending_end", kinds[o->kind], bytes, o->id);
     }
     pend_applied += n;
 }
 
 // submit_mu taken, the queued operations applied
-static void submit_lock(void) {
-    plat_mutex_lock(&submit_mu);
+static void submit_lock(const char *site) {
+    submit_take(site);
     pend_apply();
 }
 // Presents, one at a time: taken before submit_mu (never while holding it). The present's waits for the display run
@@ -1316,11 +1335,11 @@ static void core_cap_snapshot(GfxCapSink *sink) {
     uint8_t *buf = malloc(cap);
     CgRecWriter cw = {buf, cap, 0, 0};
     uint64_t skipped = 0;
-    submit_lock();
+    submit_lock(__func__);
     cg_core_gpu_pools(c, cap_pool, sink);
     cg_core_gpu_images(c, cap_img, sink, &skipped);
     if (buf) carry_write(&cw);
-    plat_mutex_unlock(&submit_mu);
+    submit_release(__func__);
     sink->res_skipped += skipped;
     if (buf && cw.need <= cw.cap) {
         sink->res(sink->u, CG_REC_SAVED_KEY, (uint32_t)(sizeof CG_REC_SAVED_KEY - 1), buf, cw.used);
@@ -1332,9 +1351,9 @@ static void core_cap_snapshot(GfxCapSink *sink) {
 static int core_cap_pool_write(uint64_t pool, uint64_t off, const void *p, uint64_t n) {
     CORE_REF(c, 1);
     if (!c) return 0;
-    submit_lock();
+    submit_lock(__func__);
     int ok = cg_core_pool_restore(c, pool, off, p, n);
-    plat_mutex_unlock(&submit_mu);
+    submit_release(__func__);
     return ok;
 }
 
@@ -1345,9 +1364,9 @@ static int core_cap_resource_write(const void *key, uint32_t key_len, const void
         if (k.version != 1) return 0;
         CORE_REF(c, 1);
         if (!c) return 0;
-        submit_lock();
+        submit_lock(__func__);
         int ok = cg_core_restore_image(c, &k.img, k.levels, p, n);
-        plat_mutex_unlock(&submit_mu);
+        submit_release(__func__);
         return ok;
     }
     const char *why = NULL;
@@ -1368,9 +1387,9 @@ static int core_cap_resource_write(const void *key, uint32_t key_len, const void
     size_t bytes[1] = {n};
     CORE_REF(c, 1);
     if (!c) return 0;
-    submit_lock();   // (the carried state and the core: as every submit)
+    submit_lock(__func__);   // (the carried state and the core: as every submit)
     if (__atomic_load_n(&core_closing, __ATOMIC_ACQUIRE)) {
-        plat_mutex_unlock(&submit_mu);
+        submit_release(__func__);
         return 0;
     }
     carry_walk(copy, n, walk_profile_enabled() ? &walk_counts.restored : NULL);
@@ -1378,7 +1397,7 @@ static int core_cap_resource_write(const void *key, uint32_t key_len, const void
     plat_mutex_lock(&done_lock);
     __atomic_store_n(&last_submit, ticket, __ATOMIC_RELEASE);   // the restore has no guest effects
     plat_mutex_unlock(&done_lock);
-    plat_mutex_unlock(&submit_mu);
+    submit_release(__func__);
     rt_log("replay: the graphics state the capture started with is set again (%llu bytes)", (unsigned long long)n);
     return 1;
 }
@@ -1394,13 +1413,14 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     const uint64_t t_lock = (perf || profile) ? plat_now_ns() : 0;
     CORE_REF(c, 1);
     if (!c) return 0;
-    plat_mutex_lock(&submit_mu);
+    submit_take(__func__);
     const uint64_t t_pending = perf ? plat_now_ns() : 0;
     pend_apply();
     if (__atomic_load_n(&core_closing, __ATOMIC_ACQUIRE)) {
-        plat_mutex_unlock(&submit_mu);
+        submit_release(__func__);
         return 0;
     }
+    HITCH("walk_begin", __func__, n, 0);
     const uint64_t t_walk = t_lock ? plat_now_ns() : 0;
     const int compute_was = compute_on, copy_was = copy_on;   // (a walk made again starts from the same state)
     static int track_carry = -1;
@@ -1439,8 +1459,10 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     const size_t bytes[1] = {w.used};
     arena = NULL;
     w = (CgRecWriter){0};
+    HITCH("encode_begin", __func__, bytes[0], 0);
     const uint64_t t_core = t_lock ? plat_now_ns() : 0;
     uint64_t f = cg_core_submit_at(c, recs, bytes, 1, profile ? t_lock : 0);
+    HITCH("encode_end", __func__, bytes[0], f);
     const uint64_t t_end = perf ? plat_now_ns() : 0;
     // Publish exactly the state of the successful translation, after the core has consumed it.
     if (attempt) carry = attempt;
@@ -1454,7 +1476,7 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     }
     fx_submitted_core(c, f);
     arena = owned;   // recycle after the inline consumer has finished with the bytes
-    plat_mutex_unlock(&submit_mu);
+    submit_release(__func__);
     if (perf) {
         const uint64_t tail = plat_now_ns() - t_end;
         nvn_perf_lock_ns += t_walk - t_lock, nvn_perf_walk_ns += t_core - t_walk, nvn_perf_submit_ns += t_end - t_core;
@@ -1528,9 +1550,9 @@ static int core_pool_init(pool_t *p) {
             mode = (int)mi.mode;
         }
         if (mode == CG_MEM_IMPORT && !(prepared = cg_core_pool_prepare(c, (uint64_t)(uintptr_t)p->mem, p->size, flags))) {
-            submit_lock();
+            submit_lock(__func__);
             cg_core_pool_add_flags(c, (uint64_t)(uintptr_t)p->mem, p->size, flags);
-            plat_mutex_unlock(&submit_mu);
+            submit_release(__func__);
             return 1;
         }
     }
@@ -1549,16 +1571,16 @@ static void core_pool_fini(pool_t *p) {
     if (!c) return;
     if (!p->mem) return;
     const uint64_t addr = (uint64_t)(uintptr_t)p->mem;
-    submit_lock();
+    submit_lock(__func__);
     const uint64_t fence = cg_core_pool_remove_fence(c, addr);
     if (fence) {
         // Wait for the submitted backlog outside the lock. Removal checks for submissions that raced the wait.
-        plat_mutex_unlock(&submit_mu);
+        submit_release(__func__);
         if (!core_wait_ticket(c, fence, UINT64_MAX) && __atomic_load_n(&core_closing, __ATOMIC_ACQUIRE)) return;
-        submit_lock();
+        submit_lock(__func__);
     }
     cg_core_pool_remove(c, addr);
-    plat_mutex_unlock(&submit_mu);
+    submit_release(__func__);
 }
 // MapVirtual: the virtual pool's pages reach the physical pools' pages (the core resolves the GPU addresses through
 // its map; the requests were checked in nvn_api_core.c). A physical pool's GPU address is its mem: the game's storage
@@ -1588,9 +1610,9 @@ static int core_pool_map_virtual(pool_t *v, int n, const void *requests) {
         if (m != stack) free(m);
         return 0;
     }
-    submit_lock();
+    submit_lock(__func__);
     int ok = cg_core_pool_map(c, m, n);
-    plat_mutex_unlock(&submit_mu);
+    submit_release(__func__);
     if (m != stack) free(m);
     calls++;
     if (!(calls & (calls - 1)))
@@ -1710,6 +1732,7 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     const uint64_t start = perf ? plat_now_ns() : 0;
     CgCorePresentTiming timing = {0};
     plat_mutex_lock(&present_mu);
+    HITCH("present_lock_owner", __func__, 0, 0);
     const uint64_t acquire = perf ? plat_now_ns() : 0;
     if (t) {
         const int profile = cg_core_async_profile_enabled();
@@ -1718,7 +1741,7 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
         if (profile) cg_core_guest_timing(c, CG_SURFACE_ACQUIRE, plat_now_ns() - t0);
     }
     const uint64_t lock = perf ? plat_now_ns() : 0;
-    plat_mutex_lock(&submit_mu);
+    submit_take(__func__);
     const uint64_t pending = perf ? plat_now_ns() : 0;
     pend_apply();
     const uint64_t present = perf ? plat_now_ns() : 0;
@@ -1736,7 +1759,7 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
         counts = walk_counts;
         memset(&walk_counts, 0, sizeof walk_counts);
     }
-    plat_mutex_unlock(&submit_mu);
+    submit_release(__func__);
     uint64_t frame = __atomic_add_fetch(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
     if (nvn_sync_profile_enabled()) nvn_sync_profile_frame(frame);
     plat_mutex_unlock(&present_mu);
@@ -1760,9 +1783,9 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
             uint64_t ranges, untracked;
             PlatMirrorStats journal;
             plat_mirror_measure(&journal);
-            submit_lock();
+            submit_lock(__func__);
             cg_core_mirror_stats(c, &ranges, &untracked);
-            plat_mutex_unlock(&submit_mu);
+            submit_release(__func__);
             rt_log("core: MIRROR journal through frame %llu: %llu GPU-written pages, %llu stores, %llu uploaded ranges, "
                    "%llu sparse masks beyond the cache, %llu untracked pages, %llu process-wide barriers (%.3f ms), "
                    "%llu native lock acquisitions, %llu retirement waits, "
@@ -1817,9 +1840,11 @@ static void core_read_texels(const tex_t *t, const view_t *v, const NVNcopyRegio
     CORE_REF(c, 1);
     if (!c) return;
     const uint64_t start = cg_core_async_profile_enabled() ? plat_now_ns() : 0;
-    submit_lock();
+    submit_lock(__func__);
+    HITCH("readback_begin", __func__, i.addr, i.size);
     int ok = cg_core_read_image(c, &i, &vw, &rg, dst, row, img);
-    plat_mutex_unlock(&submit_mu);
+    HITCH("readback_end", __func__, i.addr, i.size);
+    submit_release(__func__);
     if (!ok) {
         const uint8_t *base = cpu_addr(i.addr, i.size);   // never on the GPU: what its storage holds
         if (base) cg_image_read_texels(base, &i, &vw, &rg, dst, row, img);
@@ -1861,20 +1886,22 @@ static void core_guest_written(uint64_t addr, uint64_t size) {
     o.u.range.addr = addr, o.u.range.size = size;
     pend_push(&o);
 }
-static void core_write_back_range(CgCore *c, uint64_t addr, uint64_t size) {
+static void core_write_back_range(CgCore *c, uint64_t addr, uint64_t size, const char *site) {
     const uint64_t start = cg_core_async_profile_enabled() ? plat_now_ns() : 0;
+    HITCH("readback_begin", site, addr, size);
     int away = kern_core_away();
-    submit_lock();
+    submit_lock(site);
     cg_core_write_back(c, addr, size);
-    plat_mutex_unlock(&submit_mu);
+    submit_release(site);
     kern_core_back(&away);
+    HITCH("readback_end", site, addr, size);
     if (start) cg_core_guest_timing(c, CG_GUEST_READBACK, plat_now_ns() - start);
 }
 
 // Implicit reads, including guest memcpy, take the submit lock only for a possible stale image.
 static void core_guest_read(uint64_t addr, uint64_t size) {
     CORE_REF(c, 0);
-    if (c && cg_core_may_write_back(c, addr, size)) core_write_back_range(c, addr, size);
+    if (c && cg_core_may_write_back(c, addr, size)) core_write_back_range(c, addr, size, __func__);
 }
 
 // Explicit invalidation also covers buffer transfers an encoder has yet to publish.
@@ -1884,8 +1911,10 @@ static void core_guest_invalidate(uint64_t addr, uint64_t size) {
     do {
         if (refs & INVALIDATE_CLOSING) return;
     } while (!__atomic_compare_exchange_n(&invalidate_refs, &refs, refs + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+    HITCH("invalidate_begin", __func__, addr, size);
     CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
-    if (c && cg_core_may_invalidate(c, addr, size)) core_write_back_range(c, addr, size);
+    if (c && cg_core_may_invalidate(c, addr, size)) core_write_back_range(c, addr, size, __func__);
+    HITCH("invalidate_end", __func__, addr, size);
     if (__atomic_sub_fetch(&invalidate_refs, 1, __ATOMIC_ACQ_REL) == INVALIDATE_CLOSING) {
         plat_mutex_lock(&core_lock);
         plat_cond_broadcast(&core_cond);
@@ -1948,13 +1977,13 @@ static void core_exit_release(void) {
     plat_mutex_unlock(&done_lock);
     if (done_thr) plat_thread_join(done_thr);
     if (c) {
-        submit_lock();   // apply pending operations, including ownership of prepared pools
+        submit_lock(__func__);   // apply pending operations, including ownership of prepared pools
         cg_core_finish(c);
         fx_catch_up(c);
         fx_discard();
         __atomic_store_n(&core, NULL, __ATOMIC_RELEASE);
         cg_core_destroy(c);
-        plat_mutex_unlock(&submit_mu);
+        submit_release(__func__);
     }
 
     plat_mutex_lock(&core_lock);

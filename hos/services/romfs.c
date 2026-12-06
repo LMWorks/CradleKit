@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "fs.h"
+#include "hitch_trace.h"
 #include "host.h"
 #include "platform.h"
 #include "romfs_path.h"
@@ -322,12 +323,16 @@ uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uin
         return FS_R_INVALID;
     }
     uint64_t n = size < fsize - (uint64_t)offset ? size : fsize - (uint64_t)offset, done = 0;
+    HITCH("romfs_read_begin", __func__, h, n);
     uint64_t t0 = plat_now_ns();
     while (done < n) {
         uint32_t chunk = n - done > READ_CHUNK ? READ_CHUNK : (uint32_t)(n - done);
         mem_thaw((uintptr_t)buffer + done, chunk);    // thaw frozen pages before the kernel writes them
         mem_touch((uintptr_t)buffer + done, chunk);   // the kernel's write fails on a lazily uncommitted heap page
-        int64_t r = plat_file_pread(f, (uint8_t *)buffer + done, chunk, base + (uint64_t)offset + done);
+        const uint64_t at = base + (uint64_t)offset + done;
+        HITCH("file_read_begin", __func__, at, chunk);
+        int64_t r = plat_file_pread(f, (uint8_t *)buffer + done, chunk, at);
+        HITCH("file_read_end", __func__, at, (uint64_t)r);
         if (r <= 0) rt_fatal("RomFS read failure at %#llx of %s", (unsigned long long)(offset + done), name ? name : "?");
         done += (uint64_t)r;
     }
@@ -337,6 +342,7 @@ uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uin
                dt / 1e6);
     handle_release(h);
     *out = done;
+    HITCH("romfs_read_end", __func__, h, done);
     return 0;
 }
 

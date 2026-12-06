@@ -17,6 +17,7 @@
 #include "cradlehos/hos.h"
 #include "cradlegfx/core.h"
 #include "gfx.h"
+#include "hitch_trace.h"
 #include "host.h"
 #include "nvn_api.h"
 #include "nvn_pool_index.h"
@@ -608,7 +609,9 @@ NVN_API(nvnSyncWait) {
                               .timeout = arg_x(c, 1), .newest = nvn_fence_last(), .caller = c->x[30]};
         sample.thread = kern_thread_identity(&sample.entry);
     }
+    HITCH("sync_begin", __func__, c->x[30], arg_x(c, 1));
     sync_wait(c, detail || perf ? &sample : NULL);
+    HITCH("sync_end", __func__, c->x[30], c->x[0]);
     sync_active = NULL;
     if (t0) {
         const uint64_t ns = plat_now_ns() - t0;
@@ -800,6 +803,7 @@ NVN_API(nvnQueueSubmitCommands) {
     int n = (int)arg_x(c, 1);
     const uint64_t *h = arg_p(c, 2);
     if (n < 0 || (n && !h)) rt_fatal("nvn: QueueSubmitCommands with %d handles at %p", n, (const void *)h);
+    HITCH("guest_submit_begin", __func__, c->x[30], n);
     NVN_BLOCKING();
     uint64_t no = __atomic_add_fetch(&lod_entered, 1, __ATOMIC_SEQ_CST);
     q->submits++;
@@ -827,6 +831,7 @@ NVN_API(nvnQueueSubmitCommands) {
     while (f > prev && !__atomic_compare_exchange_n(&last_fence, &prev, f, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
     __atomic_store_n(&lod_fence[no % LOD_RING], f, __ATOMIC_RELAXED);
     __atomic_store_n(&lod_issued, no, __ATOMIC_SEQ_CST);
+    HITCH("guest_submit_end", __func__, c->x[30], f);
     if (start) {
         const GfxBackend *b = gfx_backend();
         if (b->guest_timing) b->guest_timing(GFX_TIME_SUBMIT, plat_now_ns() - start, f);

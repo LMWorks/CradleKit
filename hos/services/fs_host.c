@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "fs.h"
+#include "hitch_trace.h"
 #include "host.h"
 #include "platform.h"
 #include "romfs_path.h"
@@ -97,7 +98,8 @@ static char *join(const char *dir, const char *name) {
 // (TotK writes a slot's files back to back and then commits; between the files nothing is open for a moment).
 static volatile int32_t save_writers, save_dirty;
 static volatile int64_t save_changed_ns;
-static void save_wait_commit(void);
+static void wait_commit(const char *site);
+#define save_wait_commit() wait_commit(__func__)
 static void save_touched(void) {
     save_wait_commit();   // every change to save data comes here first: none lands in a commit's snapshot
     plat_xchg64(&save_changed_ns, (int64_t)plat_now_ns());
@@ -218,7 +220,9 @@ static int copy_file(const char *src, const char *dst, int durable, uint64_t *by
     need(buf != NULL, "copy buffer");
     int ok = 1;
     for (uint64_t at = 0;;) {
+        HITCH("file_read_begin", __func__, at, COPY_CHUNK);
         int64_t got = plat_file_pread(in, buf, COPY_CHUNK, at);
+        HITCH("file_read_end", __func__, at, (uint64_t)got);
         if (got < 0) ok = 0;
         if (!ok || !got) break;
         if (plat_file_pwrite(out, buf, (uint32_t)got, at) != got) ok = 0;
@@ -241,7 +245,12 @@ static int same_file(const char *a, const char *b) {
     uint8_t *buf = same ? malloc(2 * (size_t)COPY_CHUNK) : NULL;
     if (same) need(buf != NULL, "compare buffer");
     for (uint64_t at = 0; same;) {
-        int64_t ga = plat_file_pread(h[0], buf, COPY_CHUNK, at), gb = plat_file_pread(h[1], buf + COPY_CHUNK, COPY_CHUNK, at);
+        HITCH("file_read_begin", __func__, at, COPY_CHUNK);
+        int64_t ga = plat_file_pread(h[0], buf, COPY_CHUNK, at);
+        HITCH("file_read_end", __func__, at, (uint64_t)ga);
+        HITCH("file_read_begin", __func__, at, COPY_CHUNK);
+        int64_t gb = plat_file_pread(h[1], buf + COPY_CHUNK, COPY_CHUNK, at);
+        HITCH("file_read_end", __func__, at, (uint64_t)gb);
         if (ga < 0 || ga != gb || memcmp(buf, buf + COPY_CHUNK, (size_t)ga)) same = 0;
         else if (!ga) break;
         at += (uint64_t)ga;
@@ -519,16 +528,19 @@ static PlatMutex pend_lock = PLAT_MUTEX_INIT;
 static PlatCond pend_cv = PLAT_COND_INIT;
 static volatile int32_t commit_pending;
 
-static void save_wait_commit(void) {
+static void wait_commit(const char *site) {
     if (!plat_cas32(&commit_pending, 0, 0)) return;
+    HITCH("save_join_begin", site, 0, 0);
     plat_mutex_lock(&pend_lock);
     while (commit_pending) plat_cond_wait(&pend_cv, &pend_lock);
     plat_mutex_unlock(&pend_lock);
+    HITCH("save_join_end", site, 0, 0);
 }
 
 void fs_save_flush(void) { save_wait_commit(); }
 
 static uint32_t commit_run(void) {
+    HITCH("save_worker_begin", __func__, 0, 0);
     plat_mutex_lock(&tx_lock);
     uint32_t r = save_commit_locked();
     plat_dec32(&save_writers);
@@ -537,6 +549,7 @@ static uint32_t commit_run(void) {
     commit_pending = 0;
     plat_mutex_unlock(&pend_lock);
     plat_cond_broadcast(&pend_cv);
+    HITCH("save_worker_end", __func__, r, 0);
     return r;
 }
 
@@ -549,12 +562,14 @@ static void commit_main(void *arg) {
 static PlatMutex commit_lock = PLAT_MUTEX_INIT;
 
 static uint32_t save_commit(void) {
+    HITCH("save_commit_begin", __func__, 0, 0);
     plat_mutex_lock(&commit_lock);
     save_wait_commit();   // the previous Commit
     static int quiet;
     if (!plat_cas32(&save_dirty, 0, 0)) {
         if (!quiet++) rt_log("fs commit save: nothing changed (logged once)");
         plat_mutex_unlock(&commit_lock);
+        HITCH("save_commit_end", __func__, 0, 0);
         return 0;
     }
     plat_inc32(&save_writers);   // fs_save_busy until the thread is done
@@ -563,11 +578,13 @@ static uint32_t save_commit(void) {
     plat_mutex_unlock(&pend_lock);
     if (plat_thread_spawn(commit_main, NULL, "save commit", 0)) {
         plat_mutex_unlock(&commit_lock);
+        HITCH("save_commit_end", __func__, 0, 0);
         return 0;
     }
     rt_log("fs: cannot start the save commit thread; committing on the game thread");
     uint32_t r = commit_run();
     plat_mutex_unlock(&commit_lock);
+    HITCH("save_commit_end", __func__, r, 0);
     return r;
 }
 
@@ -722,12 +739,14 @@ static int my_uid(const uint64_t *uid) {
 static uint32_t mount_save(const char *name, const uint64_t *uid) {
     ready();
     if (!my_uid(uid)) return FS_R_TARGET_NOT_FOUND;
+    HITCH("save_mount_begin", __func__, 0, 0);
     plat_mutex_lock(&tx_lock);
     if (!save_mounts) work_create();
     uint32_t r = mount_add(name, M_SAVE, work_root);
     if (!r) save_mounts++;
     else if (!save_mounts) remove_tree(work_root);
     plat_mutex_unlock(&tx_lock);
+    HITCH("save_mount_end", __func__, r, 0);
     return r;
 }
 
@@ -739,7 +758,10 @@ static uint8_t save_exists(uint64_t application, const uint64_t *uid) {
 // Other titles' save data (data-link bonuses) is not present on this host.
 static uint32_t mount_save_ro(const char *name, uint64_t application, const uint64_t *uid) {
     if (!save_exists(application, uid)) return FS_R_TARGET_NOT_FOUND;
-    return mount_add(name, M_SAVE_RO, save_root);
+    HITCH("save_mount_begin", __func__, 0, 0);
+    const uint32_t r = mount_add(name, M_SAVE_RO, save_root);
+    HITCH("save_mount_end", __func__, r, 0);
+    return r;
 }
 
 static uint32_t mount_temp(const char *name) {
@@ -835,6 +857,7 @@ static void close_cache_list(uint64_t h) {
 }
 
 static void unmount(const char *name) {
+    HITCH("unmount_begin", __func__, 0, 0);
     save_wait_commit();   // else the working copy could go before a Commit queued just now has copied it
     plat_mutex_lock(&tx_lock);
     plat_mutex_lock(&lock);
@@ -845,11 +868,13 @@ static void unmount(const char *name) {
             plat_mutex_unlock(&lock);
             if (save && !--save_mounts) work_discard();
             plat_mutex_unlock(&tx_lock);
+            HITCH("unmount_end", __func__, save, 1);
             rt_log("fs unmount %s", name);
             return;
         }
     plat_mutex_unlock(&lock);
     plat_mutex_unlock(&tx_lock);
+    HITCH("unmount_end", __func__, 0, 0);
     size_t n = name ? strlen(name) : 0;
     char probe[40];
     if (!n || n >= 32 || (snprintf(probe, sizeof probe, "%s:", name), !romfs_owns(probe)))
@@ -912,8 +937,10 @@ static void file_release(uint64_t h) {
 static int64_t host_read_at(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
     mem_touch((uintptr_t)buf, n);  // a lazily committed page fails the kernel's write too
     mem_thaw((uintptr_t)buf, n);   // the kernel's write would fail on a frozen page instead of faulting
+    HITCH("file_read_begin", __func__, off, n);
     int op = plat_op_begin(PLAT_OP_FILE_READ, (uintptr_t)buf, n);
     int64_t got = plat_file_pread(f, buf, n, off);
+    HITCH("file_read_end", __func__, off, (uint64_t)got);
     plat_op_end(op, 0);
     if (got == -2)   // a read-only page in the buffer: a frozen region missed its thaw
         rt_log("fs: read of %u bytes into %p refused: the buffer is not writable", n, buf);

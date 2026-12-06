@@ -168,6 +168,36 @@ clang -O1 -Wl,-dead_strip -Ihos/core -Ihos/include -Ilift/rt -Iinclude -Itests \
 ```
 
 
+### Hitch trace
+
+Set `HOS_HITCH_MS=75` to dump an event window when the interval between guest
+presents exceeds 75 ms. The default `0` disables tracing. The timed interval is
+measured after each guest present returns from the graphics backend. A bounded
+32,768-event ring keeps timestamps without writing during ordinary frames. A
+background thread dumps the long frame, 50 ms of lead-in and 30 ms of follow-up.
+The header gives the time of the oldest retained event and the writer reports
+dropped windows if its 16-window queue fills.
+
+Each event is `ns,host_tid,guest_tid,event,site,a,b`. Timestamps are host
+monotonic nanoseconds and Windows uses QPC. Sort by timestamp when correlating
+overlapping threads. The payloads are hexadecimal:
+
+- Guest acquire, present, sync and submit entry events carry the lifted return
+  address in `a`. Acquire deadline and wake carry the deadline in `a` and the
+  image index in `b`. Acquire end follows re-entry to the guest core.
+- Match `submit_wait`, `submit_owner` and `submit_release` by host TID and
+  site. Pending operation pairs carry bytes and resource ID. Encode end
+  carries recording bytes and submit ticket. Readback and invalidation carry
+  backing address and bytes.
+- Save mount, commit, worker, unmount and join spans identify the request,
+  worker and waiting thread. File read pairs give offset and byte count
+  requested or returned. Negative results appear as two's-complement values.
+  RomFS request spans carry the logical handle and byte count.
+
+For gaps between recorded calls on Windows, use the host TIDs and timestamps
+with a scheduling, sampled-stack, file I/O and hard-fault ETW recording.
+Map lifted PCs with the game's symbol tools.
+
 ### Guest thread sampling on Windows x64
 
 The sampler is off by default. Enable it with `--set HOT_SAMPLE=1`. Choose a start frame and duration with

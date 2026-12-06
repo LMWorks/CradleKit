@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "hitch_trace.h"
 #include "host.h"
 #include "platform.h"
 #include "ov.h"
@@ -780,6 +781,7 @@ int hos_main(int argc, char **argv) {
     if (cfg.shot && !cfg.seconds) return usage(argv[0]);
     if (cfg.seconds && mode) return usage(argv[0]);
     log_open(!mode || !strcmp(mode, "--boot"));
+    if (!mode || !strcmp(mode, "--boot")) hos_hitch_init();
     if (!mode) {
         // The settings window (settings.c), on this (the main) thread before the game's: never in a test run
         if (settings_window_wanted(launcher_ask, launcher_no, cfg.seconds, rt_window_wanted())) {

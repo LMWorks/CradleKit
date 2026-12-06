@@ -17,6 +17,7 @@
 #include "cradlegfx/core.h"
 #include "cradlegfx/shader.h"
 #include "gfx.h"
+#include "hitch_trace.h"
 #include "host.h"
 #include "nvn_api.h"
 #include "nvn_hmap.h"
@@ -844,12 +845,14 @@ NVN_API(nvnWindowAcquireTexture) {
     const uint64_t start = (perf || profile) ? plat_now_ns() : 0;
     win_t *o = arg_p(c, 0);
     sync_t *s = arg_p(c, 1);
+    HITCH("acquire_begin", __func__, c->x[30], 0);
     int *out = arg_p(c, 2);
     NVN_BLOCKING();
     int idx = o->active ? o->next++ % o->active : 0;
     *out = idx;
     uint64_t at = idx < 4 ? o->avail[idx] : 0;
     uint64_t pace_ns = 0;
+    HITCH("acquire_deadline", __func__, at, idx);
     if (at) {
         const uint64_t t0 = perf ? plat_now_ns() : 0;
         uint64_t p0 = perf_begin();
@@ -857,6 +860,7 @@ NVN_API(nvnWindowAcquireTexture) {
         perf_end(PERF_PACE, p0);
         if (perf) pace_ns = plat_now_ns() - t0;
     }
+    HITCH("acquire_wake", __func__, at, idx);
     // The sync means "the display no longer reads this image". Presents are copies queued in submit order, so it is
     // already satisfied: fenced = 3 with fence 0.
     if (s) {
@@ -877,6 +881,10 @@ NVN_API(nvnWindowAcquireTexture) {
         const GfxBackend *b = gfx_backend();
         if (b->guest_timing) b->guest_timing(GFX_TIME_ACQUIRE, plat_now_ns() - start, 0);
     }
+    if (hos_hitch_enabled) {
+        kern_core_back(&nvn_away_);
+        hos_hitch_event("acquire_end", __func__, c->x[30], idx);
+    }
 }
 
 // void nvnQueuePresentTexture(NVNqueue *q, NVNwindow *w, int index): queues the copy and returns at once. The display
@@ -887,6 +895,7 @@ NVN_API(nvnQueuePresentTexture) {
     int idx = (int)arg_x(c, 2);
     const int perf = (rt_trace & RT_TRACE_PERF) != 0;
     const uint64_t movie = perf ? plat_now_ns() : 0;
+    HITCH("present_begin", __func__, c->x[30], idx);
     movie_tick(c);   // ov_movie.c: hand over decoded movie frames that are due; needs the core, so before the wait
     const uint64_t movie_ns = perf ? plat_now_ns() - movie : 0;
     NVN_BLOCKING();
@@ -903,6 +912,7 @@ NVN_API(nvnQueuePresentTexture) {
         const uint64_t times[NV_PERF_COLUMNS] = {movie_ns, slot - now};
         nvn_perf_record(NV_PERF_PACE, times, movie, 0);
     }
+    hos_hitch_frame(o->presents);
     frame_step_present(slot, o->interval);   // frame_rate.c: the real-time step follows the display times
     vi_history_present(slot);   // ov_gfx.c: nn::vi's frame history (Switch 2 games read it)
     rt_present_crop(o->crop);

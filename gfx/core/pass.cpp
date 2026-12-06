@@ -31,6 +31,8 @@
 // a texture or indirect buffer in an extent, a transfer that reads an extent, a write that meets an attachment or
 // crosses an extent's edge, scratch or the extent table full.
 // The switches (BuildEnv no_*) turn rules 1, 2, 4, 6 and 9 and versions off for the A/B.
+#include <cstdlib>
+
 #include "core_int.h"
 
 namespace cg {
@@ -111,6 +113,17 @@ static const uint64_t SHADOW_MAX = 64 << 10;   // extents up to this keep a CPU 
 static const int MAX_ALIAS = 64;
 static const uint64_t VERSION_MAX = 4ull << 20;   // a bound range larger than this is not taken as an extent
 
+// Keep this list in sync with the Builder::run cases that call transfer().
+bool writes_transfer(uint32_t op) {
+    switch (op) {
+    case CG_REC_UPDATE: case CG_REC_COPY_BUF: case CG_REC_FILL_BUF: case CG_REC_COPY_B2I:
+    case CG_REC_COPY_I2B: case CG_REC_COPY_I2I: case CG_REC_CLEAR_IMAGE: case CG_REC_UPSCALE:
+        return true;
+    default:
+        return false;
+    }
+}
+
 struct Builder {
     const BuildEnv &env;
     Schedule &s;
@@ -126,6 +139,7 @@ struct Builder {
     uint16_t next_op = 0;      // SPLIT_DEP: what met the pass, for the next pass's record
     uint8_t next_met = 0;
     uint64_t next_addr = 0, next_size = 0;
+    bool collect_draw_reads = true;
     RangeSet reads, writes;    // of the open pass: what its draws read, its attachments
     // rule 9: attachments that clear-only passes cleared, waiting for a later pass to take the clear
     struct Cleared {
@@ -279,6 +293,10 @@ struct Builder {
         for (int st = 0; st < CG_STAGES; st++)
             for (int u = 0; u < CG_MAX_UBO; u++)
                 if (ubo_cur[st][u]) item(IT_REC, 0, mk_ubo(st, u, ubo[st][u])), ubo_cur[st][u] = 0;
+        if (env.profile) {
+            env.profile->value[SM_READSET_CLOSEST] += reads.merges;
+            env.profile->value[SM_WRITESET_CLOSEST] += writes.merges;
+        }
         s.range_merges += reads.merges + writes.merges;
         reads.merges = writes.merges = 0;
         open = -1, open_has_work = 0, open_dynamic_tex = 0, barrier_pending = 0, pending_empty = 0;
@@ -318,6 +336,11 @@ struct Builder {
         for (uint32_t i = 0; i < cur.ncolor; i++)
             if (cur.has_color[i]) writes.add(cur.color[i].lo, cur.color[i].hi);
         if (cur.has_depth) writes.add(cur.depth.lo, cur.depth.hi);
+        if (env.profile) {
+            env.profile->value[SM_WRITESET_ADDS] += cur.has_depth;
+            for (uint32_t i = 0; i < cur.ncolor; i++)
+                env.profile->value[SM_WRITESET_ADDS] += cur.has_color[i];
+        }
         if (!cleared.empty()) take_clears(s.passes[(size_t)open]);
         return s.passes[(size_t)open];
     }
@@ -381,6 +404,7 @@ struct Builder {
             for (int i = 0; i < nrd; i++) touch_cleared(rd[i].addr, rd[i].addr + rd[i].size);
             for (int i = 0; i < nwr; i++) touch_cleared(wr[i].addr, wr[i].addr + wr[i].size);
         };
+        if (env.profile) env.profile->value[SM_GPU_WRITESET_ADDS] += nwr;
         touch();
         if (open >= 0 && barrier_pending && open_dynamic_tex) {   // (rule 6: it may write what those draws read)
             Targets keep = cur;
@@ -721,10 +745,15 @@ struct Builder {
         int fb = 0;
         for (int i = 0; i < nrd && !fb; i++) fb = writes.overlaps(rd[i].r.addr, rd[i].r.addr + rd[i].r.size);
         if (fb) s.feedback_draws++;
-        for (int i = 0; i < nrd; i++) {
-            uint64_t a = to[i] ? to[i] : rd[i].r.addr;
-            reads.add(a, a + rd[i].r.size);
+        if (env.profile) {
+            env.profile->value[collect_draw_reads ? SM_READSET_ADDS : SM_READSET_SKIPPED] += nrd;
+            if (!collect_draw_reads) env.profile->value[SM_READSET_ELIGIBLE]++;
         }
+        if (collect_draw_reads)
+            for (int i = 0; i < nrd; i++) {
+                uint64_t a = to[i] ? to[i] : rd[i].r.addr;
+                reads.add(a, a + rd[i].r.size);
+            }
         // bind what the draw reads: versions, or the real ranges again where a version was bound before
         uint32_t vertex_streams = 0;
         for (int i = 0; i < nrd; i++)
@@ -1020,16 +1049,37 @@ struct Builder {
 void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, const size_t *bytes, int n, Schedule *out) {
     out->reset();
     Builder b(env, *st, *out);
+    static const bool skip_dead_reads = [] {
+        const char *setting = std::getenv("CG_CORE_SKIP_DEAD_READS");
+        return !setting || std::atoi(setting);
+    }();
+    int last_recording = -1;
+    const CgRecHdr *last_transfer = nullptr;
+    // Scan headers from the last recording back. A transfer in a later input can still query an earlier draw's reads.
+    if (skip_dead_reads)
+        for (int r = n; r-- > 0 && !last_transfer;) {
+            const uint8_t *p = (const uint8_t *)recs[r], *end = p + bytes[r];
+            while (p + sizeof(CgRecHdr) <= end) {
+                const CgRecHdr *h = (const CgRecHdr *)p;
+                if (h->op == CG_REC_END || h->size < sizeof *h) break;
+                if (writes_transfer(h->op)) last_transfer = h, last_recording = r;
+                p += h->size;
+            }
+        }
+    b.collect_draw_reads = !skip_dead_reads || last_transfer != nullptr;
+    const uint64_t gpu_merges = st->gpu_written.merges;
     for (int r = 0; r < n; r++) {
         const uint8_t *p = (const uint8_t *)recs[r], *end = p + bytes[r];
         while (p + sizeof(CgRecHdr) <= end) {
             const CgRecHdr *h = (const CgRecHdr *)p;
             if (h->op == CG_REC_END || h->size < sizeof *h) break;
             b.run(h);
+            if (r == last_recording && h == last_transfer) b.collect_draw_reads = false;
             p += h->size;
         }
     }
     b.close(SPLIT_NONE);
+    if (env.profile) env.profile->value[SM_GPU_WRITESET_CLOSEST] += st->gpu_written.merges - gpu_merges;
     if (out->passes_elided) {   // rule 9: the passes whose clears all went elsewhere are not begun
         size_t k = 0;
         for (const Item &it : out->items)

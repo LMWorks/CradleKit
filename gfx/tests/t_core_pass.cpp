@@ -112,6 +112,33 @@ Schedule run(int no_merge = 0, int no_hoist = 0, int no_clear = 0, int versions 
 
 const uint64_t RT = 0x1000000, RT2 = 0x2000000, UB = 0x3000000, TEX = 0x4000000;
 
+// A transfer in a second recording can still query reads accumulated by the first recording's open pass.
+void late_transfer() {
+    CgImage a = image(RT, 64, 64);
+    start();
+    targets(&a);
+    program();
+    ubo(UB, 256);
+    draw();
+    cg_rec_end(&w);
+    const size_t split = w.used;
+    update(UB, 16);
+    cg_rec_end(&w);
+    const void *recs[] = {buf, buf + split};
+    const size_t sizes[] = {split, w.used - split};
+    T_CHECK(cg_rec_valid(recs[0], sizes[0]) && cg_rec_valid(recs[1], sizes[1]));
+    for (bool versions : {false, true}) {
+        BuildEnv env = {&bt, progs, 6, 0, 0, 0, 0, versions ? SCR : 0, versions ? SCR + SCR_BYTES : 0,
+                        cpu_bytes, nullptr, 0, 0};
+        Schedule s;
+        BuildState st;
+        build_passes(env, &st, recs, sizes, 2, &s);
+        T_EQ_U64(s.splits_dep, !versions);
+        T_EQ_U64(s.versions, versions);
+        T_EQ_U64(s.version_writebacks, versions);
+    }
+}
+
 // Rule 1: binding the same targets again, with a trailing empty slot, or after an empty binding, keeps the pass.
 void rule1_rebind() {
     CgImage a = image(RT, 64, 64);
@@ -832,6 +859,7 @@ int main(void) {
     prog_c.st[CG_STAGE_FS].colors = 0xf;
     rule1_rebind();
     rule1_change();
+    late_transfer();
     rule2_hoist();
     rule3_exact();
     indirect_arguments();

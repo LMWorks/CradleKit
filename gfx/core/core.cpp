@@ -905,6 +905,8 @@ static void submit_profile_frame(CgCore *c) {
         "manifest_draw_key_checks", "manifest_draw_collection_disabled",
         "handle_word_loads", "handle_pool_searches", "handle_same_pool",
         "parts", "part_work", "part_work_peak", "part_encode_peak_ms",
+        "pass_readset_eligible_draws", "pass_readset_skipped", "pass_readset_adds", "pass_writeset_adds", "gpu_writeset_adds",
+        "pass_readset_closest", "pass_writeset_closest", "gpu_writeset_closest",
         "part_pass_cuts", "part_in_pass_cuts", "part_staging_cuts", "part_cuts_240", "part_cuts_512", "part_cuts_1024",
         "queue_call_ms", "first_queue_ms", "first_queue_count", "part_gpu_gap_ms", "part_gpu_gaps", "batch_gpu_gap_ms", "batch_gpu_gaps",
         "program_lookup_bind", "program_lookup_ready", "program_lookup_dynamic", "program_lookup_gs_scan",

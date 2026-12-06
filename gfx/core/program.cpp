@@ -34,8 +34,11 @@ struct Programs {
     uint64_t ready = 0, failed = 0;
 };
 
-static void program_lock(Programs *ps) {
-    submit_count(SM_PROGRAM_LOCKS);
+static void program_lock(Programs *ps, SubmitMetric caller = SM_LOCK_OTHER) {
+    if (auto *profile = submit_profiler()) {
+        profile->value[SM_PROGRAM_LOCKS]++;
+        profile->value[caller]++;
+    }
     plat_mutex_lock(&ps->m);
 }
 
@@ -492,14 +495,14 @@ void programs_release(Programs *ps, uint32_t id) {
 }
 
 void programs_summaries(Programs *ps, std::vector<const ProgramSummary *> &out) {
-    program_lock(ps);
+    program_lock(ps, SM_LOCK_SUMMARIES);
     // The prebuild can append programs while this batch uses its snapshot.
     out.insert(out.end(), ps->sums.begin() + out.size(), ps->sums.end());
     plat_mutex_unlock(&ps->m);
 }
 
-Program *programs_get(Programs *ps, uint32_t id) {
-    program_lock(ps);
+Program *programs_get(Programs *ps, uint32_t id, SubmitMetric caller) {
+    program_lock(ps, caller);
     const uint32_t index = id & 0x7fffffffu;
     const auto &list = id & 0x80000000u ? ps->variants : ps->list;
     Program *p = index < list.size() ? list[index] : nullptr;
@@ -514,13 +517,13 @@ const bool submit_fast_path = [] {
 
 int programs_ready(Programs *ps, Program *p, int sync) {
     if (!p) return 0;
-    if (!submit_fast_path) p = programs_get(ps, p->id);
+    if (!submit_fast_path) p = programs_get(ps, p->id, SM_LOOKUP_READY);
     int st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
     if (st == PROG_READY) return 1;
     if (st == PROG_FAILED || !sync) return 0;
     // wait for the worker if it is building this one, else build it here
     for (;;) {
-        program_lock(ps);
+        program_lock(ps, SM_LOCK_BUILD_WAIT);
         st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
         int mine = st == PROG_PENDING;
         if (mine) __atomic_store_n(&p->state, -1, __ATOMIC_RELAXED);

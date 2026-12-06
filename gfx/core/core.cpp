@@ -802,6 +802,19 @@ static void add_stats(CgCoreFrameStats *t, const CgCoreFrameStats &f) {
     for (size_t i = 0; i < sizeof f / 8; i++) a[i] += b[i];
 }
 
+static void pool_scan_profile(CgCore *c, const SubmitWindow &w) {
+    std::vector<size_t> lengths;
+    for (const auto &frame : w.frames)
+        lengths.insert(lengths.end(), frame.pool_scan_lengths.begin(), frame.pool_scan_lengths.end());
+    if (lengths.empty()) return;
+    std::sort(lengths.begin(), lengths.end());
+    const size_t n = lengths.size();
+    const double median = (lengths[(n - 1) / 2] + lengths[n / 2]) / 2.0;
+    core_log(c, "core: pool image slots per submit frames %llu-%llu: %zu submits min %zu median %.1f p95 %zu max %zu",
+             (unsigned long long)(c->total.frames + 2 - w.count), (unsigned long long)(c->total.frames + 1),
+             n, lengths.front(), median, lengths[(n * 95 + 99) / 100 - 1], lengths.back());
+}
+
 static void wait_events(CgCore *c, SubmitSample &sample) {
     const auto frame = (unsigned long long)(c->total.frames + 1);
     char line[896];
@@ -883,7 +896,18 @@ static void submit_profile_frame(CgCore *c) {
         "handle_word_loads", "handle_pool_searches", "handle_same_pool",
         "parts", "part_work", "part_work_peak", "part_encode_peak_ms",
         "part_pass_cuts", "part_in_pass_cuts", "part_staging_cuts", "part_cuts_240", "part_cuts_512", "part_cuts_1024",
-        "queue_call_ms", "first_queue_ms", "first_queue_count", "part_gpu_gap_ms", "part_gpu_gaps", "batch_gpu_gap_ms", "batch_gpu_gaps"
+        "queue_call_ms", "first_queue_ms", "first_queue_count", "part_gpu_gap_ms", "part_gpu_gaps", "batch_gpu_gap_ms", "batch_gpu_gaps",
+        "program_lookup_bind", "program_lookup_ready", "program_lookup_dynamic", "program_lookup_gs_scan",
+        "program_lookup_gs_draw", "program_lookup_dispatch", "program_lookup_mesh", "program_lookup_pass_profile",
+        "program_lookup_snapshot", "program_lookup_watch", "program_lookup_mirror_prepare",
+        "program_lookup_shader_access", "program_lookup_pipeline_build", "program_lookup_other",
+        "program_lock_summaries", "program_lock_build_wait", "program_lock_other", "vertex_vattr_same",
+        "vertex_vattr_changed", "vertex_vstream_same", "vertex_vstream_changed", "vertex_layout_reset",
+        "vertex_layout_inputs", "vertex_layout_changed", "vertex_layout_identical", "vertex_layout_vbuf_only",
+        "pool_img_scan_submits", "pool_img_scan_slots", "pool_img_scan_peak_per_submit", "pool_img_scan_dirty",
+        "prepare_image_get", "prepare_image_repeat", "prepare_image_elided", "begin_image_get",
+        "begin_image_prepared", "begin_image_repeat", "begin_view_get", "begin_view_repeat",
+        "encode_mirror_scratch_buffers_grown", "encode_attachment_scratch_buffers_grown", "readback_scratch_buffers_grown",
     };
     static_assert(sizeof names / sizeof *names == SM_COUNT);
     for (int m = 0; m < SM_COUNT; m++) {
@@ -898,6 +922,7 @@ static void submit_profile_frame(CgCore *c) {
                  names[m], sum / unit / w.count, (samples[59] / unit + samples[60] / unit) / 2,
                  samples[113] / unit, samples[119] / unit);
     }
+    pool_scan_profile(c, w);
     if (c->be && c->be->pool_retire_stats) {
         const PoolRetireStats r = c->be->pool_retire_stats(c->be->self);
         core_log(c, "core: submit profile pool retirement through frame %llu: blocking waits %llu (%.3f ms), "
@@ -910,8 +935,11 @@ static void submit_profile_frame(CgCore *c) {
     }
     for (auto &frame : w.frames) {
         auto waits = std::move(frame.waits);
+        auto scan_lengths = std::move(frame.pool_scan_lengths);
         frame = {};
         frame.waits = std::move(waits);
+        scan_lengths.clear();
+        frame.pool_scan_lengths = std::move(scan_lengths);
     }
     w.count = 0;
 }

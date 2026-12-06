@@ -473,6 +473,7 @@ struct Vk {
     bool rb_owned = false;
     std::shared_ptr<const ReadbackIndex> rb_index;
     std::vector<Readback> readbacks;   // ordered by batch and part, under ReadbackOwner
+    std::vector<CgRange> rb_ready_scratch, rb_waiting_scratch;   // under ReadbackOwner
     std::vector<std::vector<uint8_t>> snap_free;   // snapshots' buffers for reuse (under rblock)
     volatile int32_t has_readbacks = 0;
     uint64_t readbacks_dropped = 0, readback_bytes_kept = 0;   // never queued (no buffer, no staging); CPU bytes kept

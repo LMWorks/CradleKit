@@ -66,11 +66,18 @@ struct Scratch {
     uint32_t w = 0, h = 0, layers = 0;
     uint64_t fence = 0;
 };
-// What the encoder keeps over batches (Vk::exec_state): the bound state and the scratch images
+struct AttachmentLookups {
+    std::vector<uint64_t> prepared, begun;
+    std::vector<VkImageView> views;
+};
+
+// What the encoder keeps over batches (Vk::exec_state).
 struct ExecState {
     State s;
     std::unique_ptr<State> mirror_bindings;
     std::vector<Scratch> scratch, retired;
+    std::vector<MirrorPublish> mirror_publications, mirror_uploads;
+    AttachmentLookups attachment_lookups;
     // Layered targets (by the image key of their first attachment): in how many batches they were drawn, the last
     struct Layered { uint32_t batches; uint64_t seq; };
     std::unordered_map<uint64_t, Layered> layered;
@@ -133,6 +140,7 @@ struct Enc {
     uint32_t vertex_inputs = 0, vertex_streams = 0, vertex_unresolved = 0;
     uint32_t fits_inputs = 0;
     bool fits_valid = false, fits = false;
+    bool profile_layout_reset = true, profile_layout_changed = false;
     uint32_t bound_program = 0;
     uint32_t pushed_gen[CG_STAGES];
     int in_pass = 0;
@@ -214,6 +222,7 @@ static void count_prospective_cuts(SubmitSample &profile, bool in_pass) {
 }
 
 static void forget_vertex(Enc &e) {
+    if (e.profile) e.profile_layout_reset = true;
     e.vertex.valid = 0;
     e.fits_valid = false;
     e.dirty |= D_VERTEX | D_VBUF;
@@ -417,17 +426,35 @@ void apply(Enc &e, const CgRecHdr *h) {
     }
     case CG_REC_VATTR: {
         const CgRecVattr *r = (const CgRecVattr *)a;
+        bool changed = false;
         if (r->first >= 0 && r->n > 0)
-            for (int i = 0; i < r->n && i < CG_MAX_VERTEX && r->first + i < CG_MAX_VERTEX; i++) s.va[r->first + i] = r->a[i];
+            for (int i = 0; i < r->n && i < CG_MAX_VERTEX && r->first + i < CG_MAX_VERTEX; i++) {
+                CgVattr &attr = s.va[r->first + i];
+                if (e.profile) changed |= attr.format != r->a[i].format ||
+                                          attr.offset != r->a[i].offset || attr.stream != r->a[i].stream;
+                attr = r->a[i];
+            }
+        if (e.profile) {
+            e.profile->value[changed ? SM_VATTR_CHANGED : SM_VATTR_SAME]++;
+            e.profile_layout_changed |= changed;
+        }
         e.fits_valid = false;
         e.dirty |= D_VERTEX;
         break;
     }
     case CG_REC_VSTREAM: {
         const CgRecVstream *r = (const CgRecVstream *)a;
+        bool changed = false;
         if (r->first >= 0 && r->n > 0)
-            for (int i = 0; i < r->n && i < CG_MAX_VERTEX && r->first + i < CG_MAX_VERTEX; i++)
-                s.stride[r->first + i] = r->stride[i], s.divisor[r->first + i] = r->divisor[i];
+            for (int i = 0; i < r->n && i < CG_MAX_VERTEX && r->first + i < CG_MAX_VERTEX; i++) {
+                const int at = r->first + i;
+                if (e.profile) changed |= s.stride[at] != r->stride[i] || s.divisor[at] != r->divisor[i];
+                s.stride[at] = r->stride[i], s.divisor[at] = r->divisor[i];
+            }
+        if (e.profile) {
+            e.profile->value[changed ? SM_VSTREAM_CHANGED : SM_VSTREAM_SAME]++;
+            e.profile_layout_changed |= changed;
+        }
         e.dirty |= D_VERTEX;
         break;
     }
@@ -514,7 +541,7 @@ void set_dynamic(Enc &e, const Program *p = nullptr) {
     }
     if (d & D_MASK) {
         // (within the components the program's pixel stage writes: Vulkan leaves the others undefined, NVN keeps them)
-        if (!p || !submit_fast_path) p = programs_get(e.b->progs, e.s.program);
+        if (!p || !submit_fast_path) p = programs_get(e.b->progs, e.s.program, SM_LOOKUP_DYNAMIC);
         const uint32_t chmask = s.chmask & program_colors(p ? &p->sum : nullptr);
         VkColorComponentFlags m[8];
         for (int i = 0; i < 8; i++) m[i] = chmask >> (4 * i) & 0xf;
@@ -666,7 +693,17 @@ void set_vertex(Enc &e, const Program *p) {
     const uint32_t inputs = p->sum.st[CG_STAGE_VS].inputs;
     const bool layout = (e.dirty & D_VERTEX) || e.vertex_inputs != inputs ||
                         (!vertex_binding_cache && (e.dirty & D_VBUF));
-    if (layout) set_vertex_layout(e, inputs);
+    if (layout) {
+        if (e.profile) {
+            const SubmitMetric cause = e.profile_layout_reset ? SM_LAYOUT_RESET
+                : e.vertex_inputs != inputs ? SM_LAYOUT_INPUTS
+                : e.profile_layout_changed ? SM_LAYOUT_CHANGED
+                : (e.dirty & D_VERTEX) ? SM_LAYOUT_IDENTICAL : SM_LAYOUT_VBUF_ONLY;
+            e.profile->value[cause]++;
+            e.profile_layout_reset = e.profile_layout_changed = false;
+        }
+        set_vertex_layout(e, inputs);
+    }
     // A failed lookup may become usable on a later draw with the same bindings.
     e.vertex_unresolved &= e.vertex_streams;
     const uint32_t resolve = layout || (e.dirty & D_VBUF) ? e.vertex_streams : e.vertex_unresolved;
@@ -1036,7 +1073,7 @@ void viewport_count(Enc &e, const VkProg *vp) {
 }
 
 int bind_program(Enc &e, Program **out) {
-    Program *p = programs_get(e.b->progs, e.s.program);
+    Program *p = programs_get(e.b->progs, e.s.program, SM_LOOKUP_BIND);
     static int told;
     if (!p || !programs_ready(e.b->progs, p, must_draw(e))) {
         if (told++ < 4) vk_log(e.v, "core: draw skipped: program %u %s", e.s.program, p ? (p->state == PROG_FAILED ? p->why : "not ready") : "unknown");
@@ -1787,7 +1824,7 @@ int gs_prestep(Enc &e, const std::vector<Item> &items, size_t begin, const Pass 
         if (h->op == CG_REC_PROGRAM && ((const CgRecProgram *)(h + 1))->stages != CG_PROGRAM_COMPUTE) {
             prog = ((const CgRecProgram *)(h + 1))->program;
         } else if (h->op == CG_REC_DRAW || h->op == CG_REC_DRAW_IDX) {
-            const Program *p = programs_get(e.b->progs, prog);
+            const Program *p = programs_get(e.b->progs, prog, SM_LOOKUP_GS_SCAN);
             any = p && p->emulated;
         }
     }
@@ -1813,7 +1850,7 @@ int gs_prestep(Enc &e, const std::vector<Item> &items, size_t begin, const Pass 
             apply(e, h);
             continue;
         }
-        Program *p = programs_get(e.b->progs, e.s.program);
+        Program *p = programs_get(e.b->progs, e.s.program, SM_LOOKUP_GS_DRAW);
         if (!p || !p->emulated || !programs_ready(e.b->progs, p, must_draw(e))) continue;
         const VkProg *vp = (const VkProg *)p->be;
         const int prim = h->op == CG_REC_DRAW ? ((const CgRecDraw *)(h + 1))->prim : ((const CgRecDrawIdx *)(h + 1))->prim;
@@ -1917,7 +1954,7 @@ static void shader_checkpoint(Enc &e, const Program *p, Checkpoint kind) {
 int dispatch(Enc &e, const CgRecHdr *h) {   // 1: work recorded
     Vk *v = e.v;
     const CgRecDispatch *d = (const CgRecDispatch *)(h + 1);
-    Program *p = programs_get(e.b->progs, e.s.cprogram);
+    Program *p = programs_get(e.b->progs, e.s.cprogram, SM_LOOKUP_DISPATCH);
     e.dispatches++;
     // Always wait for compute shaders in async mode: compute dispatches populate GPU state and CPU readbacks
     // (culling, indirect args, DistanceField readback counts) that cannot be skipped without leaving stale memory.
@@ -2249,7 +2286,7 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
     };
     if (!v->has_mesh) return skip(v->cfg->no_mesh_shaders ? "mesh shaders turned off" : "the device has no VK_EXT_mesh_shader");
     if (!e.in_pass) return skip("outside a pass");
-    Program *p = programs_get(e.b->progs, e.s.program);
+    Program *p = programs_get(e.b->progs, e.s.program, SM_LOOKUP_MESH);
     if (!p || !programs_ready(e.b->progs, p, must_draw(e)))
         return skip(p && p->state == PROG_FAILED ? "its program failed" : "its program is not ready");
     const Program *base = p;
@@ -2334,6 +2371,23 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
 // The pass's rendering; load: 1, every attachment loaded (the pass again, after the geometry emulation's dispatch);
 // 2, every attachment left as it is, neither loaded where the device can leave it nor stored (gs_prestep's storing
 // draws, the rasteriser off)
+static Img *begin_image(Enc &e, const Attach &att) {
+    if (e.profile) {
+        e.profile->value[SM_BEGIN_IMG_GET]++;
+        e.xs->attachment_lookups.begun.push_back(att.key);
+    }
+    return vk_img_get(e.v, &att.img, 1);
+}
+
+static VkImageView begin_view(Enc &e, Img *im, const CgView &view) {
+    const auto handle = vk_img_view(e.v, im, &view, 1);
+    if (e.profile) {
+        e.profile->value[SM_BEGIN_VIEW_GET]++;
+        if (handle) e.xs->attachment_lookups.views.push_back(handle);
+    }
+    return handle;
+}
+
 void begin_rendering(Enc &e, const Pass &p, int load) {
     Vk *v = e.v;
     // (pass.cpp "Store actions": an attachment loaded and never written in the pass keeps its memory; CG_VK_STORE_KEEP=0
@@ -2350,11 +2404,11 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
     for (uint32_t i = 0; i < nc; i++) {
         ca[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         if (!p.has_color[i]) continue;
-        Img *im = vk_img_get(v, &p.color[i].img, 1);
+        Img *im = begin_image(e, p.color[i]);
         if (!im) continue;
         const int keep = keeps(i);
         if (!keep) vk_img_gpu_wrote(e.v, im, p.color[i].view.base_level);   // (one the pass does not write: nothing new to write back)
-        ca[i].imageView = vk_img_view(v, im, &p.color[i].view, 1);
+        ca[i].imageView = begin_view(e, im, p.color[i].view);
         ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         ca[i].loadOp = p.load[i] == LOAD_CLEAR && !load ? VK_ATTACHMENT_LOAD_OP_CLEAR
                        : keep && v->has_load_none ? VK_ATTACHMENT_LOAD_OP_NONE : VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -2368,12 +2422,12 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
     ri.renderArea = {{0, 0}, {p.w ? p.w : 1, p.h ? p.h : 1}};
     ri.colorAttachmentCount = nc, ri.pColorAttachments = ca;
     if (p.has_depth) {
-        Img *im = vk_img_get(v, &p.depth.img, 1);
+        Img *im = begin_image(e, p.depth);
         if (im) {
             const int keep = keeps(CG_MAX_COLOR);
             if (!keep) vk_img_gpu_wrote(e.v, im, p.depth.view.base_level);
             da = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-            da.imageView = vk_img_view(v, im, &p.depth.view, 1);
+            da.imageView = begin_view(e, im, p.depth.view);
             da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
             da.loadOp = p.load_depth == LOAD_CLEAR && !load ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
             da.storeOp = keep ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
@@ -2447,7 +2501,7 @@ void begin_pass(Enc &e, const Pass &p, const std::vector<Item> &items, size_t be
 
 // The pass profiler's description of a program: its fragment (or compute) stage's name, the start of its key
 static uint32_t prof_stage(Enc &e, uint32_t id, int stage) {
-    const Program *p = id ? programs_get(e.b->progs, id) : nullptr;
+    const Program *p = id ? programs_get(e.b->progs, id, SM_LOOKUP_PASS_PROFILE) : nullptr;
     if (!p) return 0;
     return (uint32_t)p->stage_hash[stage][0] << 24 | (uint32_t)p->stage_hash[stage][1] << 16 |
            (uint32_t)p->stage_hash[stage][2] << 8 | p->stage_hash[stage][3];
@@ -2458,7 +2512,7 @@ static void prof_pass_end(Enc &e, const Pass &p) {
     char d[160];
     const uint32_t cf = p.ncolor && p.has_color[0] ? (uint32_t)p.color[0].img.format : 0;
     const uint32_t df = p.has_depth ? (uint32_t)p.depth.img.format : 0;
-    const Program *pg = e.prof_prog ? programs_get(e.b->progs, e.prof_prog) : nullptr;
+    const Program *pg = e.prof_prog ? programs_get(e.b->progs, e.prof_prog, SM_LOOKUP_PASS_PROFILE) : nullptr;
     snprintf(d, sizeof d, "pass %ux%u L%u c%u f%u d%u load %u%u draws %u fs %08x vs %08x%s%s", p.w, p.h, e.pass_layers,
              p.ncolor, cf, df, p.ncolor ? p.load[0] : 9, p.has_depth ? p.load_depth : 9, p.draws,
              prof_stage(e, e.prof_prog, CG_STAGE_FS), prof_stage(e, e.prof_prog, CG_STAGE_VS),
@@ -2847,12 +2901,18 @@ void transfer(Enc &e, const CgRecHdr *h) {
 // inside a pass); the textures, which any stage may read through the pools, are vk_pool_sync's
 void prepare_images(Enc &e, const Schedule &s) {
     Vk *v = e.v;
+    auto prepare = [&](const Attach &att, bool elided) {
+        if (e.profile) {
+            e.profile->value[SM_PREP_IMG_GET]++;
+            e.profile->value[SM_PREP_IMG_ELIDED] += elided;
+            e.xs->attachment_lookups.prepared.push_back(att.key);
+        }
+        if (Img *im = vk_img_get(v, &att.img, 1)) vk_img_prepare(v, e.cb, im);
+    };
     for (const Pass &p : s.passes) {
         for (uint32_t i = 0; i < p.ncolor; i++)
-            if (p.has_color[i])
-                if (Img *im = vk_img_get(v, &p.color[i].img, 1)) vk_img_prepare(v, e.cb, im);
-        if (p.has_depth)
-            if (Img *im = vk_img_get(v, &p.depth.img, 1)) vk_img_prepare(v, e.cb, im);
+            if (p.has_color[i]) prepare(p.color[i], p.elided);
+        if (p.has_depth) prepare(p.depth, p.elided);
     }
     vk_img_prepare(v, e.cb, e.dummy);
 }
@@ -2916,7 +2976,7 @@ struct EncodeJob {
 static const SnapshotProgram *snapshot_program(EncodeJob &job, Programs *progs, uint32_t id) {
     auto old = job.programs.find(id);
     if (old != job.programs.end()) return &old->second;
-    Program *p = programs_get(progs, id);
+    Program *p = programs_get(progs, id, SM_LOOKUP_SNAPSHOT);
     if (id && !p) return nullptr;
     const int state = p ? __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) : PROG_FAILED;
     if (state != PROG_READY && state != PROG_FAILED) return nullptr;
@@ -3305,7 +3365,7 @@ static void watch_texel_uniforms(Enc &e) {
     auto watch = [&](bool &changed, uint32_t id) {
         if (!changed) return;
         changed = false;
-        const Program *p = programs_get(e.b->progs, id);
+        const Program *p = programs_get(e.b->progs, id, SM_LOOKUP_WATCH);
         if (!p || __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) != PROG_READY || !p->be) return;
         const auto *vp = static_cast<const VkProg *>(p->be);
         watch_set(vp);
@@ -3364,7 +3424,7 @@ bool vk_execute(Vk *v, Batch &b) {
                 vk_log(v, "core: shader access first %s: batch %llu pass %u program %u stage %u width %u address %#llx (%u samples)",
                        kinds[i], (unsigned long long)f.fence, record.pass, record.program, record.stage_width & 255,
                        record.stage_width >> 8, (unsigned long long)record.address, record.count);
-                if (v->progs_ref) vk_log_shader_program(v, programs_get(v->progs_ref, record.program));
+                if (v->progs_ref) vk_log_shader_program(v, programs_get(v->progs_ref, record.program, SM_LOOKUP_SHADER_ACCESS));
             }
         }
         memset(records, 0, CG_SHADER_ACCESS_KINDS * sizeof *records);
@@ -3494,7 +3554,7 @@ static void prepare_mirror_publications(Enc &e) {
     auto shader = [&](bool &changed, uint32_t id) {
         if (!changed) return;
         changed = false;
-        Program *p = programs_get(e.b->progs, id);
+        Program *p = programs_get(e.b->progs, id, SM_LOOKUP_MIRROR_PREPARE);
         if (!p || __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) != PROG_READY || !p->be) return;
         const auto *vp = (const VkProg *)p->be;
         // Alternate stage sets publish when selected, with their actual bindings.
@@ -3549,10 +3609,55 @@ static void prepare_mirror_publications(Enc &e) {
     publish_mirror_writes(e);
 }
 
+static void summarize_attachment_lookups(Enc &e) {
+    auto &lookup = e.xs->attachment_lookups;
+    auto &value = e.profile->value;
+    auto duplicates = [](auto &keys) {
+        std::sort(keys.begin(), keys.end());
+        const auto distinct = std::unique(keys.begin(), keys.end());
+        const size_t count = (size_t)(keys.end() - distinct);
+        keys.erase(distinct, keys.end());
+        return count;
+    };
+    value[SM_PREP_IMG_REPEAT] += duplicates(lookup.prepared);
+    value[SM_BEGIN_VIEW_REPEAT] += duplicates(lookup.views);
+    std::sort(lookup.begun.begin(), lookup.begun.end());
+    for (size_t i = 0, j = 0; i < lookup.begun.size();) {
+        const size_t first = i++;
+        const uint64_t key = lookup.begun[first];
+        while (i < lookup.begun.size() && lookup.begun[i] == key) i++;
+        while (j < lookup.prepared.size() && lookup.prepared[j] < key) j++;
+        if (j < lookup.prepared.size() && lookup.prepared[j] == key)
+            value[SM_BEGIN_IMG_PREPARED] += i - first;
+        value[SM_BEGIN_IMG_REPEAT] += i - first - 1;
+    }
+}
+
 static void encode_batch(Enc &e) {
     Vk *v = e.v;
     Batch &b = *e.b;
     Frame &f = v->frames[v->cur_frame];
+    static const bool reuse_scratch = [] {
+        const char *env = getenv("CG_VK_REUSE_ENCODE_SCRATCH");
+        return !env || strcmp(env, "0");
+    }();
+    // core_drain_encode serializes batches, including a deferred encoder job.
+    auto &publications = e.mirror_publications;
+    auto &uploads = e.mirror_uploads;
+    auto &lookups = e.xs->attachment_lookups;
+    if (reuse_scratch) {
+        publications.swap(e.xs->mirror_publications);
+        uploads.swap(e.xs->mirror_uploads);
+    } else {
+        lookups = {};
+    }
+    if (e.profile) {
+        lookups.prepared.clear();
+        lookups.begun.clear();
+        lookups.views.clear();
+    }
+    const auto publication_cap = publications.capacity(), upload_cap = uploads.capacity();
+    const auto prepared_cap = lookups.prepared.capacity(), begun_cap = lookups.begun.capacity(), view_cap = lookups.views.capacity();
     vk_query_batch_begin(v, *b.s, e.cb);
     vk_checkpoint(v, CP_PREPARE);
     prepare_images(e, *b.s);
@@ -3710,6 +3815,20 @@ static void encode_batch(Enc &e) {
     v->pending_transfers = e.npend != 0;   // order the next batch's first mirror copy after these transfers
     e.xs->s = e.s;
     if (submit_profile_enabled && submit_sample) submit_sample->enter(SM_SUBMIT);
+    if (e.profile) {
+        e.profile->value[SM_ENCODER_MIRROR_SCRATCH_GROWTHS] +=
+            (publications.capacity() > publication_cap) + (uploads.capacity() > upload_cap);
+        e.profile->value[SM_ENCODER_ATTACHMENT_SCRATCH_GROWTHS] +=
+            (lookups.prepared.capacity() > prepared_cap) + (lookups.begun.capacity() > begun_cap) +
+            (lookups.views.capacity() > view_cap);
+        summarize_attachment_lookups(e);
+    }
+    if (reuse_scratch) {
+        publications.clear();
+        uploads.clear();
+        publications.swap(e.xs->mirror_publications);
+        uploads.swap(e.xs->mirror_uploads);
+    }
     {   // dispatches skipped and storage buffers whose address was not known: a line for the first batches with any
         static int told;
         if ((e.dispatches_skipped || e.storage_unresolved) && told++ < 8)
@@ -3796,7 +3915,7 @@ static void encode_batch(Enc &e) {
 
 static void *pipe_build(void *self, const PipeDesc &d, int *cache_hit) {
     Vk *v = (Vk *)self;
-    Program *p = v->progs_ref ? programs_get(v->progs_ref, d.program) : nullptr;
+    Program *p = v->progs_ref ? programs_get(v->progs_ref, d.program, SM_LOOKUP_PIPE_BUILD) : nullptr;
     VkProg *vp = p ? (VkProg *)p->be : nullptr;
     const int mesh = d.variant == PIPE_VARIANT_MESH;
     if (vp && mesh) vp = vp->mesh;                                                   // the mesh set

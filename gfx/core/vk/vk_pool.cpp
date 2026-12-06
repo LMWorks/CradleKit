@@ -532,8 +532,18 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt) {
     wr.flush(v);
     // every registered texture's texels as its storage has them now (the CPU wrote its pages since): any stage may
     // read any of them
+    auto *profile = submit_profiler();
+    if (profile) {
+        profile->pool_scan_lengths.push_back(v->pool_img.size());
+        profile->value[SM_POOL_SCAN_SUBMITS]++;
+        profile->value[SM_POOL_SCAN_SLOTS] += v->pool_img.size();
+        profile->value[SM_POOL_SCAN_PEAK] = std::max<uint64_t>(profile->value[SM_POOL_SCAN_PEAK], v->pool_img.size());
+    }
     for (Img *im : v->pool_img)
-        if (im && im->dirty) vk_img_prepare(v, cb, im);
+        if (im && im->dirty) {
+            if (profile) profile->value[SM_POOL_SCAN_DIRTY]++;
+            vk_img_prepare(v, cb, im);
+        }
     static uint64_t told_overflow;
     if (v->pool_overflow > told_overflow) {
         told_overflow = v->pool_overflow;

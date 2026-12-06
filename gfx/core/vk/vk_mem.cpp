@@ -2290,7 +2290,11 @@ static bool rb_apply(Vk *v, Vk::Readback &rb, size_t i, const ReadbackBlocked &b
     const CgRange whole{rb.dst, rb.size};
     const bool sliced = !rb.pending.empty() || rb_first_blocked(blocked, rb.dst, rb.dst + rb.size).size ||
                         (journal && plat_mirror_busy(whole.addr, whole.size));
-    std::vector<CgRange> ready, waiting;
+    auto &ready = v->rb_ready_scratch;
+    auto &waiting = v->rb_waiting_scratch;
+    ready.clear();
+    waiting.clear();
+    const auto ready_cap = ready.capacity(), waiting_cap = waiting.capacity();
     uint64_t kept = 0, applied = 0;
     auto merge = [&](CgRange r) {
         kept += rb_merge_range(v, rb, r, journal);
@@ -2322,7 +2326,10 @@ static bool rb_apply(Vk *v, Vk::Readback &rb, size_t i, const ReadbackBlocked &b
     else if (rb.pending.empty()) split(whole);
     else for (const CgRange &range : rb.pending) split(range);
     if (journal) plat_mirror_unlock();
-    rb.pending = std::move(waiting);
+    if (ready.capacity() > ready_cap || waiting.capacity() > waiting_cap)
+        submit_count(SM_READBACK_SCRATCH_GROWTHS, (ready.capacity() > ready_cap) + (waiting.capacity() > waiting_cap));
+    if (waiting.empty()) rb.pending.clear();
+    else rb.pending.swap(waiting);
     if (!applied) return false;
     v->readback_bytes_kept += kept;
     if (rb.watch_pool_id) {

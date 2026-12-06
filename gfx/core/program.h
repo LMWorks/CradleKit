@@ -109,7 +109,7 @@ uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_
 void programs_release(Programs *ps, uint32_t id);
 // The summaries by id for the pass builder (pointers stay valid until programs_free)
 void programs_summaries(Programs *ps, std::vector<const ProgramSummary *> &out);
-Program *programs_get(Programs *ps, uint32_t id);
+Program *programs_get(Programs *ps, uint32_t id, SubmitMetric caller = SM_LOOKUP_OTHER);
 // sync: build it now on this thread if it is still pending (replays, shots)
 extern const bool submit_fast_path;
 int programs_ready(Programs *ps, Program *p, int sync);

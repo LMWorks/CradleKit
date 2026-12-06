@@ -193,6 +193,18 @@ OS and software collector calls and range bytes (excluding the two audit-only qu
 resolved and changed streams, and Vulkan vertex bind calls. It samples Windows CPU time for the guest main thread
 and the sum of live guest threads every 120 presents.
 
+The submit profile attributes program mutex acquisitions to their lookup or lock site. Layout rebuild causes
+are exclusive in precedence order: reset, shader input mask, changed vertex state, identical state record,
+then vertex-buffer-only. The vertex record counters compare attributes, strides and divisors as records are applied.
+Pool image scan counters give the number of submits, aggregate slot visits, peak slots per submit and dirty
+preparations. The window also reports the distribution across individual submits. Attachment lookup counters count
+repeated image keys and view handles within a batch, including
+rendering restarts. `begin_image_prepared` counts begin lookups whose image key was already seen in preparation.
+
+The encoder retains its MIRROR publication vectors and attachment-profile scratch across batches.
+`CG_VK_REUSE_ENCODE_SCRATCH=0` discards that capacity between batches. The submit profile counts
+encoder scratch buffers that grew within a batch and readback scratch buffers that grew while merging.
+
 `submit_wait_other_ms` is the measured default submit phase. It includes explicit waits and CPU work
 between the named phases. `CG_WAIT_PROFILE=1` (default off) adds per-call durations for wait and command
 submission sites, including surface acquire and present. With `CG_CORE_SUBMIT_PROFILE=1` it also emits the

@@ -311,6 +311,7 @@ struct Builder {
         if (open >= 0) return s.passes[(size_t)open];
         Pass p;
         memset(&p, 0, sizeof p);
+        p.gs_scan_unneeded = 1;
         p.ncolor = cur.ncolor;
         memcpy(p.has_color, cur.has_color, sizeof p.has_color);
         p.has_depth = cur.has_depth;
@@ -698,12 +699,15 @@ struct Builder {
         }
         Read rd[CG_MAX_VERTEX + 3 + 5 * (CG_MAX_UBO + CG_MAX_TEX) + 64];
         int nrd = 0, unknown = 0, has_handles = 0;
+        bool program_non_emulated = false;
         bool vertex_known;
         draw_reads(rd, &nrd, (int)(sizeof rd / sizeof *rd), h, &unknown, &vertex_known);
         {
             const ProgramSummary *ps = program < env.nprogs ? env.progs[program] : nullptr;
-            if (ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE))
+            if (ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE)) {
+                program_non_emulated = !ps->emulated;
                 for (int sg = 0; sg < CG_STAGES; sg++) has_handles |= ps->st[sg].present && ps->st[sg].tex_dynamic;
+            }
             if (has_handles) unknown ? s.handle_unknown++ : s.handle_draws++;
         }
         if (!cleared.empty()) {   // (rule 9: what the draw reads, or anything when it reads unknown textures)
@@ -751,6 +755,7 @@ struct Builder {
             redirected |= t;
         }
         Pass &p = begin();
+        if (!program_non_emulated && (h->op == CG_REC_DRAW || h->op == CG_REC_DRAW_IDX)) p.gs_scan_unneeded = 0;
         if (h->op == CG_REC_DRAW_IDX_IND) p.indirect |= PASS_INDIRECT_INDEXED;
         if (h->op == CG_REC_DRAW_INDIRECT) {
             const auto &d = *(const CgRecDrawIndirect *)(h + 1);

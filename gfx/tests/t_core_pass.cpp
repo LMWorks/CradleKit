@@ -856,6 +856,28 @@ void color_outputs() {
     prog_c.ready = 1;
 }
 
+// Ready emulated and unresolved direct draws still require a prestep scan.
+void gs_prestep_hint() {
+    CgImage a = image(RT, 64, 64);
+    auto scan_unneeded = [&](uint32_t id) {
+        start();
+        targets(&a);
+        program(1);
+        draw();
+        program(id);
+        draw_idx(CPU_AT, 3);
+        return run().passes[0].gs_scan_unneeded;
+    };
+    T_CHECK(scan_unneeded(1));
+    T_CHECK(!scan_unneeded(0));
+    prog_v.ready = 0;
+    T_CHECK(!scan_unneeded(2));
+    prog_v.ready = 1;
+    prog_v.emulated = 1;
+    T_CHECK(!scan_unneeded(2));
+    prog_v.emulated = 0;
+}
+
 int main(void) {
     memset(&prog, 0, sizeof prog);
     prog.ready = 1;
@@ -879,6 +901,7 @@ int main(void) {
     indirect_arguments();
     rule4_clear();
     rule5_feedback();
+    gs_prestep_hint();
     rule6_barrier();
     rule9_fold();
     versions();

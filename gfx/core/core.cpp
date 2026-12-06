@@ -922,6 +922,7 @@ static void submit_profile_frame(CgCore *c) {
         "pool_img_scan_submits", "pool_img_scan_slots", "pool_img_scan_peak_per_submit", "pool_img_scan_dirty",
         "prepare_image_get", "prepare_image_repeat", "prepare_image_elided", "begin_image_get",
         "begin_image_prepared", "begin_image_repeat", "begin_view_get", "begin_view_repeat",
+        "gs_prestep_passes_scanned", "gs_prestep_passes_skipped", "gs_prestep_passes_with_emulation",
         "encode_mirror_scratch_buffers_grown", "encode_attachment_scratch_buffers_grown", "readback_scratch_buffers_grown",
     };
     static_assert(sizeof names / sizeof *names == SM_COUNT);

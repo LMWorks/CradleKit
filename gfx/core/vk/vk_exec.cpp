@@ -1818,6 +1818,15 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
 // CG_VK_GS_BATCH=0: none made here (the A/B). 1: the pass profiler's timing began here (the pass's own, still open)
 int gs_prestep(Enc &e, const std::vector<Item> &items, size_t begin, const Pass &pass) {
     e.gs_pre.clear(), e.gs_next = 0;
+    static const bool use_hint = [] {
+        const char *setting = getenv("CG_VK_GS_PRESTEP_HINT");
+        return !setting || atoi(setting);
+    }();
+    if (use_hint && pass.gs_scan_unneeded) {
+        submit_count(SM_GS_PRESTEP_SKIPPED);
+        return 0;
+    }
+    submit_count(SM_GS_PRESTEP_SCANNED);
     Vk *v = e.v;
     const uint32_t pi = items[begin].pass;
     size_t end = begin + 1;
@@ -1834,6 +1843,7 @@ int gs_prestep(Enc &e, const std::vector<Item> &items, size_t begin, const Pass 
         }
     }
     if (!any) return 0;
+    submit_count(SM_GS_PRESTEP_CANDIDATE);
     e.known_upload = nullptr;
     const char *env = getenv("CG_VK_GS_BATCH");   // (read at each such pass: the tests turn it off and on)
     if (env && !atoi(env)) return 0;

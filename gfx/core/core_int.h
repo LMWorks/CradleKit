@@ -210,6 +210,7 @@ struct Pass {
     uint32_t w, h;
     uint32_t draws, clears_in_pass;
     uint8_t indirect;        // PASS_INDIRECT_*
+    uint8_t gs_scan_unneeded; // every direct draw has a known non-emulated program
     uint8_t elided;          // rule 9: its clears all went to later passes; not encoded (no IT_BEGIN / IT_END)
     // Attachments the pass may write (a draw's channel mask, depth or stencil writes, a clear): one loaded and never
     // written is stored with STORE_OP_NONE, its memory left as it was (pass.cpp, "Store actions")
@@ -334,6 +335,7 @@ enum SubmitMetric {
     SM_POOL_SCAN_SLOTS, SM_POOL_SCAN_PEAK, SM_POOL_SCAN_DIRTY, SM_PREP_IMG_GET, SM_PREP_IMG_REPEAT,
     SM_PREP_IMG_ELIDED, SM_BEGIN_IMG_GET, SM_BEGIN_IMG_PREPARED, SM_BEGIN_IMG_REPEAT, SM_BEGIN_VIEW_GET,
     SM_BEGIN_VIEW_REPEAT,
+    SM_GS_PRESTEP_SCANNED, SM_GS_PRESTEP_SKIPPED, SM_GS_PRESTEP_CANDIDATE,
     SM_ENCODER_MIRROR_SCRATCH_GROWTHS, SM_ENCODER_ATTACHMENT_SCRATCH_GROWTHS, SM_READBACK_SCRATCH_GROWTHS,
     SM_COUNT
 };

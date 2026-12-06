@@ -85,6 +85,7 @@ struct alignas(16) ShaderBinaryBlock { uint8_t bytes[16]; };
 
 static int sobin_load(Vk *v, const std::string &path, const std::vector<VkShaderCreateInfoEXT> &ci, VkShaderEXT *out) {
     uint64_t n = 0;
+    const uint64_t start = v->residency_report ? plat_now_ns() : 0;
     uint8_t *f = plat_file_read(path.c_str(), &n);
     if (!f) return 0;
     uint32_t cnt = 0;
@@ -107,6 +108,13 @@ static int sobin_load(Vk *v, const std::string &path, const std::vector<VkShader
     free(f);
     if (ok && r == VK_SUCCESS) {
         __atomic_fetch_add(&v->sobin_hits, cnt, __ATOMIC_RELAXED);
+        if (start) {
+            const uint64_t ns = plat_now_ns() - start;
+            v->sobin_load_ns.fetch_add(ns, std::memory_order_relaxed);
+            v->sobin_load_sets.fetch_add(1, std::memory_order_relaxed);
+            uint64_t top = v->sobin_load_max_ns.load(std::memory_order_relaxed);
+            while (top < ns && !v->sobin_load_max_ns.compare_exchange_weak(top, ns, std::memory_order_relaxed)) {}
+        }
         return 1;
     }
     for (uint32_t i = 0; i < cnt && i < ci.size(); i++)
@@ -604,7 +612,7 @@ int vk_program_build(void *self, Program *p) {
             ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
                         vp->mod[CG_STAGE_CS], "main", nullptr};
             ci.layout = vp->layout;
-            VkResult r = vkCreateComputePipelines(v->dev, v->pcache, 1, &ci, nullptr, &vp->cs_pipe);
+            VkResult r = vk_create_cached_pipeline(v, p, ci, 0, &vp->cs_pipe);
             if (r) snprintf(p->why, sizeof p->why, "vkCreateComputePipelines failed (%d)", (int)r), ok = 0;
         }
         if (!ok) {
@@ -663,7 +671,7 @@ int vk_program_build(void *self, Program *p) {
             ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
                         vp->emu_cs[t]->mod[CG_STAGE_CS], "main", nullptr};
             ci.layout = vp->emu_cs[t]->layout;
-            VkResult r = vkCreateComputePipelines(v->dev, v->pcache, 1, &ci, nullptr, &vp->emu_cs[t]->cs_pipe);
+            VkResult r = vk_create_cached_pipeline(v, p, ci, 1 + t, &vp->emu_cs[t]->cs_pipe);
             if (r) snprintf(p->why, sizeof p->why, "geometry emulation: vkCreateComputePipelines failed (%d)", (int)r), ok = 0;
         }
     }
@@ -714,7 +722,6 @@ void vk_program_release(void *self, Program *p) {
     Vk *v = (Vk *)self;
     VkProg *vp = (VkProg *)p->be;
     if (!vp) return;
-    if (v->pipes) vk_pipe_free(v);   // (the core is going: its pipelines and their builds go before the modules)
     release_set(v, vp);
     p->be = nullptr;
 }

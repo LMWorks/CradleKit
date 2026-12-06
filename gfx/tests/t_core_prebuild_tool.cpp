@@ -170,6 +170,7 @@ std::string record_after_guest_overwrite(const std::string &dir) {
     cfg.depth_zero = 1;
     cfg.manifest = manifest;
     cfg.cache = &cache;
+    cfg.residency_dir = dir.c_str();
     auto *programs = cg::programs_new(cfg);
     const uint64_t first_ms = 10;   // Hold the build until the simulated guest overwrites both ranges.
     auto *p = cg::programs_get(programs, cg::programs_add(programs, &input, 1, 1, &first_ms));
@@ -190,6 +191,46 @@ std::string record_after_guest_overwrite(const std::string &dir) {
     T_CHECK(actual_slot == slot && ctl == original_control);
     T_CHECK(bytes.size() == sizeof instructions && !memcmp(bytes.data(), instructions, sizeof instructions));
     return path;
+}
+
+void first_use_residency(const std::string &dir) {
+    const auto ctl = control(CG_SHADER_CONTROL_SIZE);
+    const auto code = stage(ctl);
+    const CgStageCode input{slot, ctl.data(), code.code, code.code_size, code.control_size};
+    TranslationCache cache(dir);
+    cg::ProgramsConfig cfg{};
+    cfg.cache = &cache;
+    cfg.residency_dir = dir.c_str();
+    auto *programs = cg::programs_new(cfg);
+    auto *cold = cg::programs_prebuild(programs, &input, 1, 1, 0, true);
+    const uint32_t cold_id = cold->id;
+    cg::programs_end_prebuild(programs, cold);
+    T_CHECK(!cg::programs_get(programs, cold_id));
+    const uint32_t live_id = cg::programs_add(programs, &input, 1, 1);
+    auto *live = cg::programs_get(programs, live_id);
+    T_CHECK(cg::programs_ready(programs, live, 0));
+    T_CHECK(cg::programs_ready(programs, live, 0));
+    T_CHECK(cg::programs_prebuild(programs, &input, 1, 1, 0, true) == live);
+    cg::programs_end_prebuild(programs, live);
+    T_CHECK(cg::programs_get(programs, live_id) == live);
+    cg::programs_stop(programs);
+    T_EQ_U64(cg::programs_restored(programs), 1);
+    cg::programs_free(programs);
+
+    programs = cg::programs_new(cfg);
+    auto *adopted = cg::programs_prebuild(programs, &input, 1, 1, 0, true);
+    std::vector<const cg::ProgramSummary *> summaries;
+    uint64_t revision = 0;
+    cg::programs_summaries(programs, summaries, revision);
+    T_CHECK(!summaries[adopted->id]);
+    T_EQ_U64(cg::programs_add(programs, &input, 1, 1), adopted->id);
+    cg::programs_summaries(programs, summaries, revision);
+    T_CHECK(summaries[adopted->id] == &adopted->sum);
+    cg::programs_end_prebuild(programs, adopted);
+    T_CHECK(cg::programs_ready(programs, adopted, 0));
+    T_CHECK(!adopted->restore);
+    T_EQ_U64(cg::programs_restored(programs), 0);
+    cg::programs_free(programs);
 }
 
 void reject_invalid_stage(const std::string &tool, const std::string &root, const std::string &manifest,
@@ -275,6 +316,7 @@ int main(int argc, char **argv) {
 
     reject_invalid_stage(tool, root, fixture(root + "/tampered", 0xc0), a);
     const std::string recorded = root + "/recorded", exported = root + "/exported";
+    first_use_residency(root + "/first-use");
     T_CHECK(!record_after_guest_overwrite(recorded).empty());
     T_EQ_U64(run(tool, {"export-bank", recorded, exported}), 0);
     T_EQ_U64(run(exe.string(), {"check-hit", exported, "a", "full-control"}), 0);

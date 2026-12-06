@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "manifest.h"
 #include "platform.h"
@@ -25,13 +26,14 @@ struct Programs {
     std::vector<uint32_t> queue;
     size_t qhead = 0;
     PlatMutex m;
-    PlatCond cv;
+    PlatCond cv, built;
     PlatThread *thread = nullptr;
     volatile int quit = 0;
     ProgramsConfig cfg;
     int depth_zero;                                      // the current depth mode (programs added take it)
     std::unordered_map<std::string, uint32_t> by_hash;   // Program::hash -> id
-    uint64_t ready = 0, failed = 0;
+    std::unordered_set<std::string> warmed;
+    uint64_t ready = 0, failed = 0, registered = 0, deferred = 0, summary_revision = 0, restored = 0;
 };
 
 static void program_lock(Programs *ps, SubmitMetric caller = SM_LOCK_OTHER) {
@@ -303,15 +305,32 @@ static void build_one(Programs *ps, Program *p) {
     __atomic_store_n(&p->state, PROG_READY, __ATOMIC_RELEASE);
 }
 
+// Called with the program lock, after a private build publishes its result or is adopted.
+static void count_prebuild(Programs *ps, Program *p) {
+    if (!p->guest_registered || p->counted) return;
+    const int state = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
+    if (state == PROG_READY || state == PROG_FAILED) {
+        p->counted = true;
+        __atomic_fetch_add(state == PROG_READY ? &ps->ready : &ps->failed, 1, __ATOMIC_RELAXED);
+    }
+}
+
 static void finish_one(Programs *ps, Program *p) {
-    if (ps->cfg.manifest) manifest_program(ps->cfg.manifest, p, p->manifest_ms);   // (what was asked for, whether it builds or not)
+    if (!(p->id & 0x80000000u)) {
+        if (ps->cfg.manifest) manifest_program(ps->cfg.manifest, p, p->manifest_ms);
+        if (ps->cfg.residency_dir && !p->archived)
+            p->archived = manifest_store_stages(ps->cfg.residency_dir, p, ps->cfg.log);
+    }   // (what was asked for, whether it builds or not)
     build_one(ps, p);
+    if (!p->preload && p->restore &&
+        __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROG_READY)
+        __atomic_fetch_add(&ps->restored, 1, __ATOMIC_RELAXED);
     if (__atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROG_FAILED) {
         __atomic_store_n(&p->sum.failed, 1, __ATOMIC_RELEASE);
-        __atomic_fetch_add(&ps->failed, 1, __ATOMIC_RELAXED);
+        if (!(p->id & 0x80000000u)) __atomic_fetch_add(&ps->failed, 1, __ATOMIC_RELAXED);
         logf(ps, "core: program %u failed: %s", p->id, p->why);
     } else {
-        __atomic_fetch_add(&ps->ready, 1, __ATOMIC_RELAXED);
+        if (!(p->id & 0x80000000u)) __atomic_fetch_add(&ps->ready, 1, __ATOMIC_RELAXED);
         if (p->st[CG_STAGE_GS].present) {   // (few programs have one: each said)
             char tops[8] = "";
             for (int t = 0, n = 0; t < 5; t++)
@@ -325,6 +344,10 @@ static void finish_one(Programs *ps, Program *p) {
                  m->mesh_max_primitives, m->mesh_topology,
                  p->st[CG_STAGE_MESH_PRIMITIVES].present ? ", per-primitive outputs" : "");
     }
+
+    program_lock(ps);
+    plat_cond_broadcast(&ps->built);
+    plat_mutex_unlock(&ps->m);
 }
 
 static void worker(void *arg) {
@@ -336,7 +359,9 @@ static void worker(void *arg) {
             plat_mutex_unlock(&ps->m);
             return;
         }
-        Program *p = ps->list[ps->queue[ps->qhead++]];
+        const uint32_t id = ps->queue[ps->qhead++];
+        Program *p = id & 0x80000000u ? ps->variants[id & 0x7fffffffu] : ps->list[id];
+        if (ps->qhead == ps->queue.size()) ps->queue.clear(), ps->qhead = 0;
         plat_mutex_unlock(&ps->m);
         if (p && __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROG_PENDING) {
             // claimed by the worker: a sync waiter takes the lock to build it, so build under it
@@ -353,37 +378,42 @@ Programs *programs_new(const ProgramsConfig &cfg) {
     Programs *ps = new Programs;
     plat_mutex_init(&ps->m);
     plat_cond_init(&ps->cv);
+    plat_cond_init(&ps->built);
     ps->cfg = cfg, ps->depth_zero = cfg.depth_zero;
+    if (cfg.residency_dir) plat_file_mkdir_p((std::string(cfg.residency_dir) + "/stages").c_str());
     ps->list.push_back(nullptr);
     ps->sums.push_back(nullptr);
     ps->thread = plat_thread_new(worker, ps, "cg-build");
     return ps;
 }
 
-void programs_free(Programs *ps) {
+void programs_stop(Programs *ps) {
     program_lock(ps);
     ps->quit = 1;
     plat_cond_broadcast(&ps->cv);
     plat_mutex_unlock(&ps->m);
     if (ps->thread) plat_thread_join(ps->thread);
-    ps->list.insert(ps->list.end(), ps->variants.begin(), ps->variants.end());
-    for (Program *p : ps->list)
-        if (p) {
-            if (p->be && ps->cfg.release) ps->cfg.release(ps->cfg.be_self, p);
-            for (StageBin &b : p->st)
-                if (b.res) cg_shader_free(b.res);
-            if (p->vs_pull.res) cg_shader_free(p->vs_pull.res);
-            for (int t = 0; t < 5; t++) {
-                if (p->gs_cs[t].res) cg_shader_free(p->gs_cs[t].res);
-                if (p->gs_ds[t].res) cg_shader_free(p->gs_ds[t].res);
-            }
-            delete p;
-        }
+    ps->thread = nullptr;
+}
+
+static void free_program(Programs *ps, Program *p) {
+    if (!p) return;
+    if (p->be && ps->cfg.release) ps->cfg.release(ps->cfg.be_self, p);
+    for (auto &b : p->st) cg_shader_free(b.res);
+    for (auto &b : p->gs_cs) cg_shader_free(b.res);
+    for (auto &b : p->gs_ds) cg_shader_free(b.res);
+    cg_shader_free(p->vs_pull.res);
+    delete p;
+}
+
+void programs_free(Programs *ps) {
+    programs_stop(ps);
+    for (Program *p : ps->list) free_program(ps, p);
+    for (Program *p : ps->variants) free_program(ps, p);
     delete ps;
 }
 
-
-uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_zero, const uint64_t *replay_ms) {
+static Program *make_program(Programs *ps, const CgStageCode *stages, int n, int depth_zero) {
     Program *p = new Program;
     memset(&p->sum, 0, sizeof p->sum);
     memset(p->pair_key, 0, sizeof p->pair_key);
@@ -422,6 +452,73 @@ uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_
     uint8_t h[32];
     fnv32(h, ids, ext ? sizeof ids : 6 * 16 + 4, 0x50524f4743474b31ull);   // "PROGCGK1"
     memcpy(p->hash, h, 16);
+    return p;
+}
+
+Program *programs_prebuild(Programs *ps, const CgStageCode *stages, int n, int depth_zero, uint64_t first_ms,
+                           bool speculative, bool *already_warmed) {
+    if (!speculative) {
+        Program *p = programs_get(ps, programs_add(ps, stages, n, depth_zero, &first_ms));
+        programs_ready(ps, p, 1);
+        return p;
+    }
+
+    Program *p = make_program(ps, stages, n, depth_zero);
+    const std::string key(reinterpret_cast<const char *>(p->hash), 16);
+    program_lock(ps);
+    if (auto found = ps->by_hash.find(key); found != ps->by_hash.end()) {
+        Program *live = ps->list[found->second];
+        plat_mutex_unlock(&ps->m);
+        delete p;
+        programs_ready(ps, live, 1);
+        return live;
+    }
+    if (already_warmed && ps->warmed.count(key)) {
+        *already_warmed = true;
+        plat_mutex_unlock(&ps->m);
+        delete p;
+        return nullptr;
+    }
+    p->id = uint32_t(ps->list.size());
+    p->temporary = true;
+    p->state = -1;   // the prebuild thread owns creation; a racing draw waits for this same object
+    ps->list.push_back(p);
+    ps->sums.push_back(nullptr);
+    ps->by_hash.emplace(key, p->id);
+    plat_mutex_unlock(&ps->m);
+
+    if (ps->cfg.manifest) manifest_program(ps->cfg.manifest, p, first_ms);
+    if (ps->cfg.residency_dir)
+        p->archived = manifest_store_stages(ps->cfg.residency_dir, p, ps->cfg.log);
+    build_one(ps, p);
+    if (__atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROG_FAILED)
+        __atomic_store_n(&p->sum.failed, 1, __ATOMIC_RELEASE);
+    program_lock(ps);
+    count_prebuild(ps, p);
+    plat_cond_broadcast(&ps->built);
+    plat_mutex_unlock(&ps->m);
+    return p;
+}
+
+void programs_end_prebuild(Programs *ps, Program *p) {
+    if (!p || !p->temporary) return;
+    program_lock(ps);
+    // A registered ID is already visible to the pass builder and can be used at any time.
+    const bool release = !p->guest_registered;
+    if (release) {
+        const std::string key(reinterpret_cast<const char *>(p->hash), 16);
+        if (p->state == PROG_READY) ps->warmed.insert(key);
+        ps->by_hash.erase(key);
+        ps->list[p->id] = nullptr;   // no summary was exposed for this slot
+    }
+    plat_mutex_unlock(&ps->m);
+    if (release) free_program(ps, p);
+}
+
+uint64_t programs_restored(Programs *ps) { return __atomic_load_n(&ps->restored, __ATOMIC_RELAXED); }
+
+uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_zero, const uint64_t *replay_ms) {
+    Program *p = make_program(ps, stages, n, depth_zero);
     const std::string hk((const char *)p->hash, 16);
     program_lock(ps);
     auto same = ps->by_hash.find(hk);
@@ -429,7 +526,15 @@ uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_
         uint32_t id = same->second;
         Program *existing = ps->list[id];
         bool observe = ps->cfg.manifest && (replay_ms || !existing->guest_registered);
-        if (!replay_ms) existing->guest_registered = true;
+        if (!replay_ms && !existing->guest_registered) {
+            existing->guest_registered = true;
+            if (existing->temporary) {
+                ps->registered++;
+                ps->sums[id] = &existing->sum;
+                ps->summary_revision++;
+                count_prebuild(ps, existing);
+            }
+        }
         plat_mutex_unlock(&ps->m);
         if (observe) {
             uint64_t ms = replay_ms ? *replay_ms : manifest_elapsed_ms(ps->cfg.manifest);
@@ -439,14 +544,22 @@ uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_
         return id;
     }
     p->guest_registered = !replay_ms;
+    p->preload = replay_ms != nullptr;
     if (ps->cfg.manifest) p->manifest_ms = replay_ms ? *replay_ms : manifest_elapsed_ms(ps->cfg.manifest);
     p->id = (uint32_t)ps->list.size();
+    p->restore = ps->warmed.count(hk) != 0;
+    ps->registered++;
     ps->by_hash[hk] = p->id;
     ps->list.push_back(p);
     ps->sums.push_back(&p->sum);
-    if (!replay_ms) {   // the replay thread builds its own request at its scheduling priority
-        ps->queue.push_back(p->id);
-        plat_cond_signal(&ps->cv);
+    if (!replay_ms) {
+        if (p->restore && !p->st[CG_STAGE_CS].present) {
+            p->state = PROG_DEFERRED;
+            ps->deferred++;
+        } else {
+            ps->queue.push_back(p->id);
+            plat_cond_signal(&ps->cv);
+        }
     }
     plat_mutex_unlock(&ps->m);
     return p->id;
@@ -469,6 +582,7 @@ Program *programs_texel_variant(Programs *ps, Program *base, const std::string &
     ps->variants_by_key.emplace(key, p);
     plat_mutex_unlock(&ps->m);
     p->depth_zero = base->depth_zero;
+    p->archived = base->archived;
     memcpy(p->hash, base->hash, sizeof p->hash);
     memcpy(p->stage_hash, base->stage_hash, sizeof p->stage_hash);
     for (int s = 0; s < CG_PROG_SLOTS; ++s) {
@@ -487,6 +601,7 @@ Program *programs_texel_variant(Programs *ps, Program *base, const std::string &
                                                           q.offset, (uint32_t)classes[i] - 1});
     }
     build_one(ps, p);
+
     return p->state == PROG_READY ? p : base;
 }
 
@@ -494,10 +609,15 @@ void programs_release(Programs *ps, uint32_t id) {
     (void)ps, (void)id;   // kept until the core goes: a recording in flight may still name it
 }
 
-void programs_summaries(Programs *ps, std::vector<const ProgramSummary *> &out) {
+void programs_summaries(Programs *ps, std::vector<const ProgramSummary *> &out, uint64_t &revision) {
     program_lock(ps, SM_LOCK_SUMMARIES);
-    // The prebuild can append programs while this batch uses its snapshot.
-    out.insert(out.end(), ps->sums.begin() + out.size(), ps->sums.end());
+    // A guest registration can publish a summary in a previously invisible prebuild slot.
+    if (revision != ps->summary_revision) {
+        out = ps->sums;
+        revision = ps->summary_revision;
+    } else {
+        out.insert(out.end(), ps->sums.begin() + out.size(), ps->sums.end());
+    }
     plat_mutex_unlock(&ps->m);
 }
 
@@ -520,21 +640,19 @@ int programs_ready(Programs *ps, Program *p, int sync) {
     if (!submit_fast_path) p = programs_get(ps, p->id, SM_LOOKUP_READY);
     int st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
     if (st == PROG_READY) return 1;
-    if (st == PROG_FAILED || !sync) return 0;
-    // wait for the worker if it is building this one, else build it here
-    for (;;) {
-        program_lock(ps, SM_LOCK_BUILD_WAIT);
-        st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
-        int mine = st == PROG_PENDING;
-        if (mine) __atomic_store_n(&p->state, -1, __ATOMIC_RELAXED);
+    if (st == PROG_FAILED || (!sync && !p->temporary && !p->restore)) return 0;
+    program_lock(ps, SM_LOCK_BUILD_WAIT);
+    while ((st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE)) == -1)
+        plat_cond_wait(&ps->built, &ps->m);
+    if (st == PROG_PENDING || st == PROG_DEFERRED) {
+        if (st == PROG_DEFERRED) ps->deferred--;
+        __atomic_store_n(&p->state, -1, __ATOMIC_RELAXED);
         plat_mutex_unlock(&ps->m);
-        if (mine) {
-            finish_one(ps, p);
-            return __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROG_READY;
-        }
-        if (st == PROG_READY || st == PROG_FAILED) return st == PROG_READY;
-        plat_sleep_ms(1);
+        finish_one(ps, p);
+        return __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROG_READY;
     }
+    plat_mutex_unlock(&ps->m);
+    return st == PROG_READY;
 }
 
 void programs_depth_mode(Programs *ps, int zero) { __atomic_store_n(&ps->depth_zero, zero, __ATOMIC_RELAXED); }
@@ -542,7 +660,11 @@ void programs_depth_mode(Programs *ps, int zero) { __atomic_store_n(&ps->depth_z
 uint32_t programs_find(Programs *ps, const uint8_t hash[16]) {
     program_lock(ps);
     auto it = ps->by_hash.find(std::string((const char *)hash, 16));
-    uint32_t id = it == ps->by_hash.end() ? 0 : it->second;
+    uint32_t id = 0;
+    if (it != ps->by_hash.end()) {
+        const auto *p = ps->list[it->second];
+        if (!p->temporary || p->guest_registered) id = p->id;
+    }
     plat_mutex_unlock(&ps->m);
     return id;
 }
@@ -551,7 +673,7 @@ void programs_counts(Programs *ps, uint64_t *ready, uint64_t *pending, uint64_t 
     *ready = __atomic_load_n(&ps->ready, __ATOMIC_RELAXED);
     *failed = __atomic_load_n(&ps->failed, __ATOMIC_RELAXED);
     program_lock(ps);
-    size_t total = ps->list.size() - 1;
+    const uint64_t total = ps->registered - ps->deferred;
     plat_mutex_unlock(&ps->m);
     *pending = total > *ready + *failed ? total - *ready - *failed : 0;
 }

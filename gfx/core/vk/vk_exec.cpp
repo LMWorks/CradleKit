@@ -21,6 +21,10 @@
 #include <vector>
 #include "../submit_trace.h"
 
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#endif
+
 namespace cg {
 
 namespace {
@@ -174,7 +178,9 @@ struct Enc {
     EmuBuf pull_layout = {}, pull_a[32] = {};
     // The manifest (manifest.h): the bound state's generation, bumped by every record a pipeline key reads, and the
     // last draw state recorded (a draw records only when one of them changed)
-    uint64_t rec_gen = 1, recorded_gen = 0;
+    uint64_t rec_gen = 1, recorded_gen = 0, used_gen = 0;
+    uint32_t used_program = 0;
+    int used_prim = -1, used_restart = 0;
     uint32_t recorded_prog = 0;
     int recorded_prim = -1;
     // The descriptor pools' set (CG_SHADER_POOL_SET) as bound at each bind point (graphics, compute), by the layout it
@@ -782,7 +788,8 @@ static Program *texel_program(Enc &e, Program *base, const CgRecDispatch *dispat
     if (e.last_texel_base == base && e.last_texel_classes == classes) return e.last_texel_variant;
     e.last_texel_base = base;
     e.last_texel_classes = classes;
-    return e.last_texel_variant = programs_texel_variant(e.b->progs, base, classes);
+    e.last_texel_variant = programs_texel_variant(e.b->progs, base, classes);
+    return e.last_texel_variant;
 }
 
 // Both the encoder and the snapshot planner follow the same storage handle and virtual mapping.
@@ -1155,6 +1162,81 @@ DrawKey draw_key(Enc &e, const Program *p, int prim, int store_restart) {
     return k;
 }
 
+static constexpr char usage_header[] = "cradlegfx-manifest 1\n";
+static constexpr size_t usage_limit = 8u << 20, usage_keys = 16384;
+
+static void remember_usage_line(Vk *v, std::string line) {
+    if (auto it = v->pipeline_history.find(line); it != v->pipeline_history.end()) {
+        if (std::next(it->second) == v->pipeline_usage.end()) return;
+        v->pipeline_usage.splice(v->pipeline_usage.end(), v->pipeline_usage, it->second);
+    } else {
+        v->pipeline_usage_bytes += line.size() + 1;
+        auto entry = v->pipeline_usage.insert(v->pipeline_usage.end(), std::move(line));
+        v->pipeline_history.emplace(*entry, entry);
+        while (v->pipeline_usage_bytes + sizeof(usage_header) - 1 > usage_limit ||
+               v->pipeline_usage.size() > usage_keys) {
+            const std::string &old = v->pipeline_usage.front();
+            v->pipeline_usage_bytes -= old.size() + 1;
+            v->pipeline_history.erase(old);
+            v->pipeline_usage.pop_front();
+        }
+    }
+    v->pipeline_usage_dirty = true;
+}
+
+static void load_usage(Vk *v) {
+    const std::string path = residency_usage_path(*v->cfg, v->device_id);
+    if (FILE *file = fopen(path.c_str(), "r")) {
+        char line[4096];
+        if (fgets(line, sizeof(line), file) && !strcmp(line, usage_header)) {
+            while (fgets(line, sizeof(line), file)) {
+                const size_t n = strcspn(line, "\r\n");
+                if (n == sizeof(line) - 1) break;
+                if (n >= 34 && line[1] == ' ' && (line[0] == 'P' || line[0] == 'D'))
+                    remember_usage_line(v, std::string(line, n));
+            }
+        }
+        fclose(file);
+    }
+    v->pipeline_usage_dirty = false;
+}
+
+// Sample each key once per checkpoint interval to keep history work off repeated draws.
+static bool sample_usage(Vk *v, uint64_t hash) {
+    if (v->pipeline_usage_seen.size() >= usage_keys) v->pipeline_usage_seen.clear();
+    return v->pipeline_usage_seen.insert(hash).second;
+}
+
+static void remember_program(Vk *v, Program *p) {
+    remember_usage_line(v, p->archived ? manifest_program_text(p) : "P " + hex16(p->hash));
+}
+
+static void remember_draw(Enc &e, Program *p, int prim, int store_restart) {
+    Vk *v = e.v;
+    if (!v->residency) return;
+    if (e.used_gen == e.rec_gen && e.used_program == p->id && e.used_prim == prim && e.used_restart == store_restart) return;
+    e.used_gen = e.rec_gen, e.used_program = p->id, e.used_prim = prim, e.used_restart = store_restart;
+    DrawKey key = draw_key(e, p, prim, store_restart);
+    key.d.program = p->id;
+    const uint64_t hash = pipe_hash(key.d) ^ ((uint64_t(prim) | (uint64_t(store_restart) << 8)) * 0x9e3779b97f4a7c15ull);
+    key.d.program = 0;
+    if (sample_usage(v, hash)) {
+        remember_usage_line(v, "D " + hex16(p->hash) + " " + drawkey_text(key));
+        remember_program(v, p);   // the program stays in history as long as its draws do
+    }
+}
+
+static void save_usage(Vk *v) {
+    if (!v->residency) return;
+    v->pipeline_usage_seen.clear();
+    if (!v->pipeline_usage_dirty) return;
+    std::string text = usage_header;
+    text.reserve(text.size() + v->pipeline_usage_bytes);
+    for (const auto &line : v->pipeline_usage) text.append(line).push_back('\n');
+    const std::string path = residency_usage_path(*v->cfg, v->device_id);
+    if (plat_file_write_cache(path.c_str(), text.data(), text.size())) v->pipeline_usage_dirty = false;
+}
+
 // The manifest's line for this draw's state when the state changed since the last one recorded (k: the key when the
 // draw made it already)
 void record(Enc &e, const Program *p, int prim, int store_restart, const DrawKey *k) {
@@ -1170,16 +1252,21 @@ void record(Enc &e, const Program *p, int prim, int store_restart, const DrawKey
 }
 
 // The pipeline for a key (its time counted); NULL: being built or failed
-VkPipeline pipe_get(Enc &e, const PipeDesc &d) {
+VkPipeline pipe_get(Enc &e, const Program *p, const PipeDesc &d) {
     uint64_t t0 = plat_now_ns();
-    VkPipeline pl = (VkPipeline)pipelines_get_front(e.v->pipes, e.v->pipe_front, d, must_draw(e));
+    const bool wait = must_draw(e) || p->restore;
+    VkPipeline pl = (VkPipeline)pipelines_get_front(e.v->pipes, e.v->pipe_front, d, wait,
+                                                    e.v->residency ? p->pair_key : nullptr);
     e.b->pipeline_wait_ns += plat_now_ns() - t0;
     return pl;
 }
 // The stand-in for a key; NULL: being built or failed
-VkPipeline standin_get(Enc &e, const PipeDesc &d) {
+VkPipeline standin_get(Enc &e, const Program *p, const PipeDesc &d) {
     uint64_t t0 = plat_now_ns();
-    VkPipeline pl = (VkPipeline)pipelines_get_front(e.v->standin_pipes, e.v->standin_front, d, e.b->sync || e.v->cfg->standin_only);
+    VkPipeline pl = (VkPipeline)pipelines_get_front(e.v->standin_pipes, e.v->standin_front, d,
+                                                    e.b->sync || e.v->cfg->standin_only ||
+                                                        p->restore,
+                                                    e.v->residency ? p->pair_key : nullptr);
     e.b->pipeline_wait_ns += plat_now_ns() - t0;
     return pl;
 }
@@ -1657,10 +1744,10 @@ int gs_prepare(Enc &e, const CgRecHdr *h, Program *p, int prim, GsDraw &g) {
         const DrawKey k = draw_key(e, p, prim, store_restart);
         record(e, p, prim, store_restart, &k);
         const uint32_t in = p->sum.st[CG_STAGE_VS].inputs;
-        store = want_real(e, p) ? pipe_get(e, desc_of(v, p, k, topo_class(store_prim), 0, in, 0)) : VK_NULL_HANDLE;
+        store = want_real(e, p) ? pipe_get(e, p, desc_of(v, p, k, topo_class(store_prim), 0, in, 0)) : VK_NULL_HANDLE;
         if (!store && v->standins && vp->pull)
-            store = standin_get(e, desc_of(v, p, k, topo_class(store_prim), 0, in, 1)), standin = store != VK_NULL_HANDLE;
-        drawp = store ? pipe_get(e, desc_of(v, p, k, lc, 1 + t, 0, 0)) : VK_NULL_HANDLE;
+            store = standin_get(e, p, desc_of(v, p, k, topo_class(store_prim), 0, in, 1)), standin = store != VK_NULL_HANDLE;
+        drawp = store ? pipe_get(e, p, desc_of(v, p, k, lc, 1 + t, 0, 0)) : VK_NULL_HANDLE;
         if (!store || !drawp) {
             e.b->draws_skipped++, e.b->pipeline_waits++;
             return 0;
@@ -1754,6 +1841,7 @@ void gs_draw(Enc &e, const GsDraw &g) {
     if (push_set(e, g.p, g.ds, VK_PIPELINE_BIND_POINT_GRAPHICS)) {
         publish_mapped_writes(e, g.p, g.ds);
         issue_arrays_indirect(e, g.emu[3].b, g.emu[3].off);
+        remember_draw(e, g.p, g.prim, g.store_restart);
     } else e.b->draws_skipped++;
     memset(e.emu, 0, sizeof e.emu);
     e.s.prim = -1, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
@@ -2027,6 +2115,7 @@ int dispatch(Enc &e, const CgRecHdr *h) {   // 1: work recorded
     }
     if (d->ind) vkCmdDispatchIndirect(e.cb, ib, ioff);
     else vkCmdDispatch(e.cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
+    if (v->residency && sample_usage(v, (uint64_t(p->id) << 32) | p->id)) remember_program(v, p);
     vk_watch_end(v);
     if (cs_full) barrier(e);
     else e.cs_open = 1;
@@ -2086,10 +2175,10 @@ void draw(Enc &e, const CgRecHdr *h) {
         const DrawKey k = draw_key(e, p, prim, store_restart);
         record(e, p, prim, store_restart, &k);
         const uint32_t in = p->sum.st[CG_STAGE_VS].inputs;
-        pl = want_real(e, p) ? pipe_get(e, desc_of(e.v, p, k, topo_class(prim), variant, in, 0)) : VK_NULL_HANDLE;
+        pl = want_real(e, p) ? pipe_get(e, p, desc_of(e.v, p, k, topo_class(prim), variant, in, 0)) : VK_NULL_HANDLE;
         VkProg *pull = ((VkProg *)p->be)->pull;
         if (!pl && !variant && e.v->standins && pull) {   // the real one being built: its stand-in while it is
-            pl = standin_get(e, desc_of(e.v, p, k, topo_class(prim), 0, in, 1));
+            pl = standin_get(e, p, desc_of(e.v, p, k, topo_class(prim), 0, in, 1));
             if (pl) standin = 1, vp = pull;
         }
         if (!pl) {   // being built (or failed): the draw waits for a later frame
@@ -2240,7 +2329,10 @@ void draw(Enc &e, const CgRecHdr *h) {
                 }
             }
     }
-    if (issue(e, h, p, vp)) watch_draw(e, h, p);
+    if (issue(e, h, p, vp)) {
+        watch_draw(e, h, p);
+        remember_draw(e, p, prim, store_restart);
+    }
     mark_storage_writes(e, vp);
 }
 
@@ -2332,7 +2424,7 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
     if (v->pipe_mode) {
         const DrawKey k = draw_key(e, p, PIPE_PRIM_MESH, 0);
         record(e, p, PIPE_PRIM_MESH, 0, &k);
-        pl = pipe_get(e, desc_of(v, p, k, 2, PIPE_VARIANT_MESH, 0, 0));
+        pl = pipe_get(e, p, desc_of(v, p, k, 2, PIPE_VARIANT_MESH, 0, 0));
         if (!pl) {   // being built (or failed): the draw waits for a later frame
             e.b->draws_skipped++, e.b->pipeline_waits++;
             return;
@@ -2376,6 +2468,7 @@ void draw_mesh(Enc &e, const CgRecHdr *h) {
                                          args.draws, args.stride);
     else vkCmdDrawMeshTasksIndirectEXT(e.cb, args.buffer, args.offset, args.draws, args.stride);
     vk_query_draw(v, e.cb, 1);
+    remember_draw(e, p, PIPE_PRIM_MESH, 0);
     e.b->mesh_draws++;
     // (a mesh pipeline has no vertex input, topology or restart state: a vertex draw after it sets them again)
     forget_vertex(e);
@@ -2933,6 +3026,9 @@ void prepare_images(Enc &e, const Schedule &s) {
 }
 
 }   // namespace
+
+void vk_pipeline_usage_load(Vk *v) { load_usage(v); }
+void vk_pipeline_usage_save(Vk *v) { save_usage(v); }
 
 struct SnapshotProgram {
     struct Word {
@@ -3928,9 +4024,8 @@ static void encode_batch(Enc &e) {
 
 // ---- the pipeline path (pipeline.h): Vulkan graphics pipelines from a PipeDesc, on the build thread
 
-static void *pipe_build(void *self, const PipeDesc &d, int *cache_hit) {
+static void *pipe_build_for(void *self, const PipeDesc &d, int *cache_hit, Program *p) {
     Vk *v = (Vk *)self;
-    Program *p = v->progs_ref ? programs_get(v->progs_ref, d.program, SM_LOOKUP_PIPE_BUILD) : nullptr;
     VkProg *vp = p ? (VkProg *)p->be : nullptr;
     const int mesh = d.variant == PIPE_VARIANT_MESH;
     if (vp && mesh) vp = vp->mesh;                                                   // the mesh set
@@ -4014,7 +4109,7 @@ static void *pipe_build(void *self, const PipeDesc &d, int *cache_hit) {
     VkFormat dfmt = d.depth_fmt ? vk_format_dev(v, d.depth_fmt) : VK_FORMAT_UNDEFINED;
     VkImageAspectFlags da = d.depth_fmt ? vk_aspects(d.depth_fmt) : 0;
     // creation feedback (Vulkan 1.3): whether the driver found the pipeline in its cache
-    VkPipelineCreationFeedback fb = {}, fbs[4] = {};
+    VkPipelineCreationFeedback fb = {}, fbs[CG_STAGES] = {};
     VkPipelineCreationFeedbackCreateInfo fbi = {VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO, nullptr, &fb, nst, fbs};
     VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, &fbi, 0, d.ncolor, cf,
                                         (da & VK_IMAGE_ASPECT_DEPTH_BIT) ? dfmt : VK_FORMAT_UNDEFINED,
@@ -4024,11 +4119,17 @@ static void *pipe_build(void *self, const PipeDesc &d, int *cache_hit) {
                                        d.topo_class == 3 && !mesh ? &ts : nullptr, &vps, &rs,
                                        &ms, &ds, &cb, &dy, vp->layout, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1};
     VkPipeline out = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(v->dev, v->pcache, 1, &gi, nullptr, &out)) return nullptr;
-    if (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT)
+    if (vk_create_cached_pipeline(v, p, gi, d, &out, cache_hit)) return nullptr;
+    if (*cache_hit < 0 && (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT))
         *cache_hit = (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) ? 1 : 0;
     return (void *)out;
 }
+static void *pipe_build(void *self, const PipeDesc &d, int *cache_hit) {
+    Vk *v = static_cast<Vk *>(self);
+    Program *p = v->progs_ref ? programs_get(v->progs_ref, d.program, SM_LOOKUP_PIPE_BUILD) : nullptr;
+    return pipe_build_for(self, d, cache_hit, p);
+}
+
 static void pipe_destroy(void *self, void *p) { vkDestroyPipeline(((Vk *)self)->dev, (VkPipeline)p, nullptr); }
 static size_t pipe_cache_save(void *self, void *out, size_t max) {
     Vk *v = (Vk *)self;
@@ -4045,13 +4146,14 @@ int vk_pipe_init(Vk *v) {
     if (!v->pipe_mode || v->pipes) return 1;
     pipe_log_v = v;
     PipeBackend be = {v, pipe_build, pipe_destroy, pipe_cache_save};
-    v->pipes = pipelines_new(be, v->cfg->cache_dir, v->device_id, pipe_log);
+    v->pipes = pipelines_new(be, v->cfg->cache_dir, v->device_id, pipe_log, v->residency);
     v->pipe_front = pipe_front_new(), v->standin_front = pipe_front_new();
     if (v->standins) {   // (their own thread and fault table; the driver's cache object is shared, saved by the above)
         std::string id = std::string(v->device_id) + "-standins";
-        v->standin_pipes = pipelines_new(be, v->cfg->cache_dir, id.c_str(), pipe_log, 1);
+        v->standin_pipes = pipelines_new(be, v->cfg->cache_dir, id.c_str(), pipe_log, 1, false);
         pipelines_set_standins(v->pipes, v->standin_pipes);
     }
+    if (v->residency) return 1;
     size_t n = 0;
     const void *data = pipelines_cache_data(v->pipes, &n);
     VkPipelineCacheCreateInfo pc = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, nullptr, 0, n, data};
@@ -4059,6 +4161,7 @@ int vk_pipe_init(Vk *v) {
         pc.initialDataSize = 0, pc.pInitialData = nullptr;
         vkCreatePipelineCache(v->dev, &pc, nullptr, &v->pcache);
     }
+    pipelines_cache_consumed(v->pipes);
     return 1;
 }
 
@@ -4077,16 +4180,51 @@ void vk_pipe_free(Vk *v) {
 VkPipeline vk_pipe_for(Vk *v, const PipeDesc &d, int sync) { return (VkPipeline)pipelines_get(v->pipes, d, sync); }
 
 // The prebuild (core.cpp): what draw() and draw_emulated() would ask for with this state
-bool vk_prebuild_draw(void *self, Program *p, const DrawKey &k, int sync) {
+bool vk_prebuild_draw(void *self, Program *p, const DrawKey &k, int sync, bool cold) {
     Vk *v = (Vk *)self;
     VkProg *vp = p ? (VkProg *)p->be : nullptr;
     if (!vp || !v->pipes) return false;
     const uint32_t in = p->sum.st[CG_STAGE_VS].inputs;
     const int prim = k.prim, real = !(v->cfg->standin_only && vp->pull);
+    const bool prebuild_standin = v->standins && vp->pull && (!v->residency || !real);
     bool ready = true, requested = false;
     auto get = [&](const PipeDesc &d) {
         requested = true;
-        if (!pipelines_get(d.standin ? v->standin_pipes : v->pipes, d, sync)) ready = false;
+        Pipelines *pipes = d.standin ? v->standin_pipes : v->pipes;
+        if (cold) {
+            const PipelineKey key = pipeline_key(d, p->pair_key);
+            const auto status = pipelines_cold_begin(pipes, key, d);
+            if (status != PrebuildPipeline::Build) {
+                if (status == PrebuildPipeline::Faulted) ready = false;
+                return;
+            }
+#ifdef __APPLE__
+            const bool sample = v->residency_report && v->cold_report_samples++ < 8;
+            malloc_statistics_t before{}, live{}, after{};
+            if (sample) malloc_zone_statistics(nullptr, &before);
+#endif
+            const uint64_t start = plat_now_ns();
+            int hit = -1;
+            void *pipeline = pipe_build_for(v, d, &hit, p);
+            const uint64_t ns = plat_now_ns() - start;
+#ifdef __APPLE__
+            if (sample) malloc_zone_statistics(nullptr, &live);
+#endif
+            const bool released = pipelines_cold_result(pipes, key, pipeline, hit, ns);
+            if (!pipeline) ready = false;
+#ifdef __APPLE__
+            if (sample) {
+                malloc_zone_statistics(nullptr, &after);
+                vk_log(v, "core: residency cold pipeline %s %.3f ms cache_hit=%d outcome=%s "
+                          "malloc before/live/after %zu/%zu/%zu KiB",
+                       d.standin ? "stand-in" : "graphics", ns / 1e6, hit,
+                       !pipeline ? "failed" : released ? "released" : "adopted",
+                       before.size_in_use / 1024, live.size_in_use / 1024, after.size_in_use / 1024);
+            }
+#else
+            (void)released;
+#endif
+        } else if (!pipelines_get(pipes, d, sync, v->residency ? p->pair_key : nullptr)) ready = false;
     };
     if (prim == PIPE_PRIM_MESH) {   // a mesh draw's (draw_mesh)
         if (vp->mesh) get(desc_of(v, p, k, 2, PIPE_VARIANT_MESH, 0, 0));
@@ -4102,12 +4240,12 @@ bool vk_prebuild_draw(void *self, Program *p, const DrawKey &k, int sync) {
         const int store_prim = k.store_restart ? 3 : 0;
         uint32_t topo = p->gs_ds[t].refl ? p->gs_ds[t].refl->emulation_topology : 4;
         if (real) get(desc_of(v, p, k, topo_class(store_prim), 0, in, 0));
-        if (v->standins && vp->pull) get(desc_of(v, p, k, topo_class(store_prim), 0, in, 1));
+        if (prebuild_standin) get(desc_of(v, p, k, topo_class(store_prim), 0, in, 1));
         get(desc_of(v, p, k, topo == 0 ? 0 : topo == 1 ? 1 : 2, 1 + t, 0, 0));
         return requested && ready;
     }
     if (real) get(desc_of(v, p, k, topo_class(prim), 0, in, 0));
-    if (v->standins && vp->pull) get(desc_of(v, p, k, topo_class(prim), 0, in, 1));
+    if (prebuild_standin) get(desc_of(v, p, k, topo_class(prim), 0, in, 1));
     return requested && ready;
 }
 

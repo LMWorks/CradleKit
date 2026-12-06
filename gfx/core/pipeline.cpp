@@ -9,12 +9,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "pipeline.h"
 #include "platform.h"
+#include "platform_file_map.h"
 
 namespace cg {
 
@@ -72,30 +74,48 @@ uint64_t pipe_hash(const PipeDesc &d) {
 }
 
 namespace {
-enum { P_QUEUED = 1, P_READY = 2, P_FAILED = 3 };
+enum { P_QUEUED = 1, P_READY = 2, P_FAILED = 3, P_PREBUILD = 4, P_RETRY = 5 };
 struct Entry {
     PipeDesc d;
     void *pipe = nullptr;
     volatile int state = 0;
+    bool restore = false;
+    uint64_t stable_fault = 0;
+};
+struct Prebuilt {
+    Entry *live = nullptr;
+    bool building = false;
+    bool released = false;
 };
 }   // namespace
+
+PipelineKey pipeline_key(const PipeDesc &d, const uint8_t shader_key[32]) {
+    PipeDesc key = d;
+    key.program = 0;
+    PipelineKey out{};
+    memcpy(out.data(), shader_key, 32);
+    out.back() = pipe_hash(key);
+    return out;
+}
 
 struct Pipelines {
     PipeBackend be;
     std::string dir, id;
     void (*log)(const char *);
     PlatMutex m;
-    PlatCond cv;
+    PlatCond cv, prebuild_done;
     PlatThread *thread = nullptr;
     volatile int quit = 0;
     std::unordered_map<uint64_t, Entry *> map;
+    std::map<PipelineKey, Prebuilt> prebuilt;
     std::vector<uint64_t> queue;
     size_t qhead = 0;
-    std::unordered_set<uint64_t> faults;
+    std::unordered_set<uint64_t> faults, cold_faults;
     std::vector<uint8_t> cache;
     PipeStats st = {};
     uint64_t saved_built = 0, saved_ns = 0;   // the blob was last written with this many built, at this time
     int no_blob = 0;
+    bool log_stats = true;
     Pipelines *standins = nullptr;            // (its counters in this one's log line)
     uint32_t gen = 1;                         // moves when pipelines are destroyed (PipeFront entries go)
 };
@@ -113,26 +133,70 @@ static void plog(Pipelines *ps, const char *fmt, ...) {
 
 static std::string path_of(Pipelines *ps, const char *what) { return ps->dir + "/" + what + "-" + ps->id + ".txt"; }
 
+static uint64_t stable_fault_key(const PipelineKey &key) {
+    const uint64_t hash = key[0] ^ key.back();
+    return hash ? hash : 1;
+}
+
+static bool faulted(Pipelines *ps, uint64_t live, uint64_t stable) {
+    return ps->faults.count(live) || (stable && ps->cold_faults.count(stable));
+}
+
+static bool compact_cache_io() {
+    static const bool enabled = [] {
+        const char *value = getenv("CG_VK_COMPACT_CACHE_IO");
+        return !value || strcmp(value, "0");
+    }();
+    return enabled;
+}
+
+// Vulkan serializes into a single span. On hosts, use the temporary cache file as that span.
+static size_t save_blob(Pipelines *ps, const std::string &bin) {
+    const size_t capacity = ps->be.cache_save(ps->be.self, nullptr, 0);
+    if (!capacity) return 0;
+#ifndef __PROSPERO__
+    if (compact_cache_io()) {
+        const std::string tmp = bin + "." + std::to_string(plat_process_id()) + "." +
+                                std::to_string(plat_thread_id()) + ".tmp";
+        int err = PLAT_FS_OK;
+        PlatFile *created = plat_fs_create(tmp.c_str(), &err);
+        // This name belongs to the calling process and thread.
+        if (!created && err == PLAT_FS_EXISTS && plat_fs_unlink(tmp.c_str()) == PLAT_FS_OK)
+            created = plat_fs_create(tmp.c_str(), nullptr);
+        if (created) {
+            plat_file_close(created);
+            size_t n = 0;
+            if (PlatFile *file = plat_fs_open(tmp.c_str(), 1, nullptr)) {
+                if (plat_file_set_size(file, capacity) == PLAT_FS_OK) {
+                    if (void *mapped = plat_file_map_write(file, capacity)) {
+                        n = ps->be.cache_save(ps->be.self, mapped, capacity);
+                        plat_file_unmap_write(mapped, capacity);
+                        if (n > capacity || (n && n != capacity && plat_file_set_size(file, n) != PLAT_FS_OK))
+                            n = 0;
+                    }
+                }
+                plat_file_close(file);
+            }
+            if (n && plat_file_replace_cache(tmp.c_str(), bin.c_str())) return n;
+            plat_file_delete(tmp.c_str());
+        }
+    }
+#endif
+    // Fall back to a scoped save buffer when the file mapping path fails.
+    std::vector<uint8_t> bytes(capacity);
+    const size_t n = ps->be.cache_save(ps->be.self, bytes.data(), capacity);
+    return n && n <= capacity && plat_file_write_cache(bin.c_str(), bytes.data(), n) ? n : 0;
+}
+
 // The driver's blob to <dir>/pipelines-<device>.bin (through a temporary file) and the counters to the log
 static void save(Pipelines *ps, const char *when) {
     plat_mutex_lock(&ps->m);
     PipeStats st = ps->st;
     plat_mutex_unlock(&ps->m);
     size_t n = 0;
-    if (ps->no_blob) return;   // (the stand-ins': the real ones' Pipelines saves the shared cache and logs both)
-    if (!ps->dir.empty() && ps->be.cache_save) {
-        // (sized by the back end: a fixed buffer stopped every save once the blob outgrew it)
-        std::vector<uint8_t> b(ps->be.cache_save(ps->be.self, nullptr, 0));
-        n = b.empty() ? 0 : ps->be.cache_save(ps->be.self, b.data(), b.size());
-        std::string bin = ps->dir + "/pipelines-" + ps->id + ".bin", tmp = bin + ".tmp";
-        if (n)
-            if (FILE *f = fopen(tmp.c_str(), "wb")) {
-                size_t w = fwrite(b.data(), 1, n, f);
-                fclose(f);
-                if (w == n) rename(tmp.c_str(), bin.c_str());
-                else remove(tmp.c_str());
-            }
-    }
+    if (!ps->log_stats) return;   // the main Pipelines logs both sets of counters
+    if (!ps->no_blob && !ps->dir.empty() && ps->be.cache_save)
+        n = save_blob(ps, ps->dir + "/pipelines-" + ps->id + ".bin");
     plat_mutex_lock(&ps->m);
     ps->saved_built = st.built, ps->saved_ns = plat_now_ns();
     plat_mutex_unlock(&ps->m);
@@ -150,8 +214,14 @@ static void save(Pipelines *ps, const char *when) {
 // Builds one (any thread), with the fault table's marker around it
 static void build(Pipelines *ps, uint64_t key, Entry *e, int sync) {
     std::string marker = ps->dir.empty() ? "" : path_of(ps, "pipeline-building");
-    if (!marker.empty())
-        if (FILE *f = fopen(marker.c_str(), "w")) fprintf(f, "%016llx\n", (unsigned long long)key), fclose(f);
+    if (!marker.empty()) {
+        if (FILE *f = fopen(marker.c_str(), "w")) {
+            fprintf(f, "%016llx", (unsigned long long)key);
+            if (e->stable_fault) fprintf(f, " %016llx", (unsigned long long)e->stable_fault);
+            fputc('\n', f);
+            fclose(f);
+        }
+    }
     uint64_t t0 = plat_now_ns();
     int hit = -1;
     void *p = ps->be.build(ps->be.self, e->d, &hit);
@@ -164,6 +234,12 @@ static void build(Pipelines *ps, uint64_t key, Entry *e, int sync) {
     else ps->st.failed++;
     ps->st.build_ns += dt;
     if (dt > ps->st.build_max_ns) ps->st.build_max_ns = dt;
+    if (p && e->restore) ps->st.restored++;
+    if (p && hit == 1) {
+        ps->st.cached_build_ns += dt;
+        ps->st.cached_builds++;
+        ps->st.cached_build_max_ns = std::max(ps->st.cached_build_max_ns, dt);
+    }
     if (sync) ps->st.sync_builds++, plat_cond_signal(&ps->cv);   // (the worker writes the blob)
     plat_mutex_unlock(&ps->m);
     if (!p) plog(ps, "core: pipeline %016llx of program %u could not be made", (unsigned long long)key, e->d.program);
@@ -177,7 +253,7 @@ static void worker(void *arg) {
     plat_mutex_lock(&ps->m);
     for (;;) {
         while (!ps->quit && ps->qhead == ps->queue.size()) {
-            if (ps->st.built == ps->saved_built || ps->no_blob) {
+            if (ps->st.built == ps->saved_built || !ps->log_stats) {
                 plat_cond_wait(&ps->cv, &ps->m);
                 continue;
             }
@@ -192,6 +268,7 @@ static void worker(void *arg) {
         }
         if (ps->quit) break;
         uint64_t key = ps->queue[ps->qhead++];
+        if (ps->qhead == ps->queue.size()) ps->queue.clear(), ps->qhead = 0;
         auto it = ps->map.find(key);
         if (it == ps->map.end()) continue;
         Entry *e = it->second;
@@ -205,32 +282,57 @@ static void worker(void *arg) {
 }
 
 Pipelines *pipelines_new(const PipeBackend &be, const char *cache_dir, const char *device_id, void (*log)(const char *),
-                         int no_blob) {
+                         int no_blob, bool log_stats) {
     Pipelines *ps = new Pipelines;
-    ps->be = be, ps->log = log, ps->no_blob = no_blob;
+    ps->be = be, ps->log = log, ps->no_blob = no_blob, ps->log_stats = log_stats;
     ps->dir = cache_dir && *cache_dir ? cache_dir : "";
     ps->id = device_id ? device_id : "device";
     plat_mutex_init(&ps->m);
     plat_cond_init(&ps->cv);
+    plat_cond_init(&ps->prebuild_done);
     ps->saved_ns = plat_now_ns();
     if (!ps->dir.empty()) {
         plat_file_mkdir_p(ps->dir.c_str());
         std::string faults = path_of(ps, "pipeline-faults"), marker = path_of(ps, "pipeline-building");
+        const std::string cold_faults = path_of(ps, "pipeline-cold-faults");
         if (FILE *f = fopen(marker.c_str(), "r")) {   // a build the last run did not come back from
-            unsigned long long k = 0;
-            int ok = fscanf(f, "%llx", &k) == 1;
+            unsigned long long k = 0, stable = 0;
+            const int fields = fscanf(f, "%llx %llx", &k, &stable);
             fclose(f);
             remove(marker.c_str());
-            if (ok)
-                if (FILE *o = fopen(faults.c_str(), "a")) fprintf(o, "%016llx\n", k), fclose(o);
-            if (ok) plog(ps, "core: pipeline %016llx brought the last run down while it was built: never again on this driver", k);
+            if (fields >= 1) {
+                // Program IDs can move between runs. Prefer the stable shader and pipeline key when available.
+                const bool keyed = fields == 2 && stable;
+                if (keyed) ps->cold_faults.insert(stable);
+                else ps->faults.insert(k);
+                if (FILE *o = fopen(keyed ? cold_faults.c_str() : faults.c_str(), "a"))
+                    fprintf(o, "%016llx\n", keyed ? stable : k), fclose(o);
+                plog(ps, "core: pipeline %016llx brought the last run down while it was built: never again on this driver", k);
+            }
         }
         if (FILE *f = fopen(faults.c_str(), "r")) {
             unsigned long long k;
             while (fscanf(f, "%llx", &k) == 1) ps->faults.insert(k);
             fclose(f);
         }
+        const std::string cold_marker = path_of(ps, "pipeline-cold-building");
+        if (FILE *f = fopen(cold_marker.c_str(), "r")) {
+            unsigned long long key = 0;
+            const bool read = fscanf(f, "%llx", &key) == 1;
+            fclose(f);
+            plat_file_delete(cold_marker.c_str());
+            if (read) {
+                ps->cold_faults.insert(key);
+                if (FILE *out = fopen(cold_faults.c_str(), "a")) fprintf(out, "%016llx\n", key), fclose(out);
+            }
+        }
+        if (FILE *f = fopen(cold_faults.c_str(), "r")) {
+            unsigned long long key;
+            while (fscanf(f, "%llx", &key) == 1) ps->cold_faults.insert(key);
+            fclose(f);
+        }
         std::string bin = ps->dir + "/pipelines-" + ps->id + ".bin";
+        if (log_stats) plat_file_atomic_cleanup(bin.c_str());
         if (FILE *f = no_blob ? nullptr : fopen(bin.c_str(), "rb")) {
             fseek(f, 0, SEEK_END);
             long n = ftell(f);
@@ -241,7 +343,7 @@ Pipelines *pipelines_new(const PipeBackend &be, const char *cache_dir, const cha
             }
             fclose(f);
         }
-        if (!no_blob)
+        if (log_stats)
             plog(ps, "core: pipelines: %zu cached bytes, %zu in the fault table (%s)", ps->cache.size(), ps->faults.size(),
                  ps->id.c_str());
     }
@@ -252,6 +354,10 @@ Pipelines *pipelines_new(const PipeBackend &be, const char *cache_dir, const cha
 const void *pipelines_cache_data(Pipelines *ps, size_t *size) {
     *size = ps->cache.size();
     return ps->cache.empty() ? nullptr : ps->cache.data();
+}
+
+void pipelines_cache_consumed(Pipelines *ps) {
+    if (compact_cache_io()) std::vector<uint8_t>().swap(ps->cache);
 }
 
 void pipelines_stop(Pipelines *ps) {
@@ -265,6 +371,50 @@ void pipelines_stop(Pipelines *ps) {
 }
 
 void pipelines_set_standins(Pipelines *ps, Pipelines *standins) { ps->standins = standins; }
+
+PrebuildPipeline pipelines_cold_begin(Pipelines *ps, const PipelineKey &key, const PipeDesc &d) {
+    const uint64_t marker_key = stable_fault_key(key);
+    plat_mutex_lock(&ps->m);
+    if (faulted(ps, pipe_hash(d), marker_key)) {
+        ps->st.faulted++;
+        plat_mutex_unlock(&ps->m);
+        return PrebuildPipeline::Faulted;
+    }
+    Prebuilt &p = ps->prebuilt[key];
+    if (p.live || p.released || p.building) {
+        plat_mutex_unlock(&ps->m);
+        return PrebuildPipeline::AlreadyRequested;
+    }
+    p.building = true;
+    plat_mutex_unlock(&ps->m);
+    if (!ps->dir.empty())
+        if (FILE *f = fopen(path_of(ps, "pipeline-cold-building").c_str(), "w"))
+            fprintf(f, "%016llx\n", (unsigned long long)marker_key), fclose(f);
+    return PrebuildPipeline::Build;
+}
+
+bool pipelines_cold_result(Pipelines *ps, const PipelineKey &key, void *pipeline, int hit, uint64_t ns) {
+    if (!ps->dir.empty()) plat_file_delete(path_of(ps, "pipeline-cold-building").c_str());
+    plat_mutex_lock(&ps->m);
+    Prebuilt &p = ps->prebuilt.at(key);
+    p.building = false;
+    if (pipeline) ps->st.built++, ps->st.cache_hits += hit == 1, ps->st.cache_misses += hit == 0;
+    else ps->st.failed++;
+    ps->st.build_ns += ns;
+    if (ns > ps->st.build_max_ns) ps->st.build_max_ns = ns;
+    if (p.live && p.live->state == P_PREBUILD) {
+        // The draw requested this variant during prebuild. Hand it the pipeline that was just created.
+        p.live->pipe = pipeline;
+        __atomic_store_n(&p.live->state, pipeline ? P_READY : P_RETRY, __ATOMIC_RELEASE);
+        plat_cond_broadcast(&ps->prebuild_done);
+        pipeline = nullptr;
+    } else if (!p.live) {
+        p.released = pipeline != nullptr;
+    }
+    plat_mutex_unlock(&ps->m);
+    if (pipeline) ps->be.destroy(ps->be.self, pipeline);
+    return pipeline != nullptr;
+}
 
 void pipelines_standin_draws(Pipelines *ps, uint64_t n) {
     plat_mutex_lock(&ps->m);
@@ -283,7 +433,7 @@ void pipelines_free(Pipelines *ps) {
     delete ps;
 }
 
-void *pipelines_get(Pipelines *ps, const PipeDesc &d, int sync) {
+static Entry *get(Pipelines *ps, const PipeDesc &d, int sync, const uint8_t *shader_key) {
     uint64_t key = pipe_hash(d);
     plat_mutex_lock(&ps->m);
     Entry *&e = ps->map[key];
@@ -291,8 +441,23 @@ void *pipelines_get(Pipelines *ps, const PipeDesc &d, int sync) {
     if (!e) {
         e = new Entry;
         e->d = d;
-        if (ps->faults.count(key)) {
+        if (shader_key) {
+            const auto stable_key = pipeline_key(d, shader_key);
+            e->stable_fault = stable_fault_key(stable_key);
+            Prebuilt *warm = &ps->prebuilt[stable_key];
+            // Only a request concurrent with the private build can consume its object.
+            if (warm->building && !warm->live) {
+                e->state = P_PREBUILD;
+                ps->st.prebuild_waits++;
+            }
+            e->restore = warm->released;
+            if (!warm->live) warm->live = e;
+            sync |= e->restore;
+        }
+        if (faulted(ps, key, e->stable_fault)) {
             e->state = P_FAILED, ps->st.faulted++;
+        } else if (e->state == P_PREBUILD) {
+            // The prebuild completes this entry, or asks the drawing thread to retry it.
         } else if (sync) {
             e->state = 0, mine = 1;   // never queued: the worker could otherwise claim it before this thread does
         } else {
@@ -302,15 +467,21 @@ void *pipelines_get(Pipelines *ps, const PipeDesc &d, int sync) {
         }
     }
     Entry *x = e;
+    while (x->state == P_PREBUILD) plat_cond_wait(&ps->prebuild_done, &ps->m);
     int state = x->state;
+    if (state == P_RETRY) {
+        if (faulted(ps, key, x->stable_fault)) x->state = state = P_FAILED, ps->st.faulted++;
+        else x->state = state = 0, mine = 1, sync = 1;
+    }
+    sync |= x->restore;
     if (state == P_READY) __atomic_add_fetch(&ps->st.hits, 1, __ATOMIC_RELAXED);   // (PipeFront adds without the lock)
     if (state == P_QUEUED && sync) x->state = 0, mine = 1;   // taken: the worker skips it
     plat_mutex_unlock(&ps->m);
-    if (state == P_READY) return x->pipe;
+    if (state == P_READY) return x;
     if ((state == P_QUEUED || state == 0) && sync) {   // built here (a sync core: replays, shots), or wait if worker holds it
         if (mine) build(ps, key, x, 1);
         while (__atomic_load_n(&x->state, __ATOMIC_ACQUIRE) == 0) plat_sleep_ns(100000);
-        if (__atomic_load_n(&x->state, __ATOMIC_ACQUIRE) == P_READY) return x->pipe;
+        if (__atomic_load_n(&x->state, __ATOMIC_ACQUIRE) == P_READY) return x;
     }
     plat_mutex_lock(&ps->m);
     ps->st.waits++;
@@ -318,12 +489,17 @@ void *pipelines_get(Pipelines *ps, const PipeDesc &d, int sync) {
     return nullptr;
 }
 
+void *pipelines_get(Pipelines *ps, const PipeDesc &d, int sync, const uint8_t *shader_key) {
+    Entry *entry = get(ps, d, sync, shader_key);
+    return entry ? entry->pipe : nullptr;
+}
+
 struct PipeFront {
     enum { N = 512 };   // direct-mapped (a frame of Orbitals' cutscene uses a few hundred keys)
     struct Slot {
         uint64_t h;
         uint32_t gen;
-        void *pipe;   // nullptr: empty
+        Entry *entry;   // nullptr: empty
         PipeDesc d;
     } s[N];
 };
@@ -356,25 +532,30 @@ static uint64_t front_hash(const PipeDesc &d) {
     return h;
 }
 
-void *pipelines_get_front(Pipelines *ps, PipeFront *f, const PipeDesc &d, int sync) {
-    if (!f) return pipelines_get(ps, d, sync);
+void *pipelines_get_front(Pipelines *ps, PipeFront *f, const PipeDesc &d, int sync, const uint8_t *shader_key) {
+    if (!f) {
+        Entry *entry = get(ps, d, sync, shader_key);
+        return entry ? entry->pipe : nullptr;
+    }
     uint64_t h = front_hash(d);
     uint32_t gen = __atomic_load_n(&ps->gen, __ATOMIC_ACQUIRE);
     PipeFront::Slot &s = f->s[h % PipeFront::N];
-    if (s.pipe && s.h == h && s.gen == gen && !memcmp(&s.d, &d, sizeof d)) {
+    if (s.entry && s.h == h && s.gen == gen && !memcmp(&s.d, &d, sizeof d)) {
         __atomic_add_fetch(&ps->st.hits, 1, __ATOMIC_RELAXED);
-        return s.pipe;
+        return s.entry->pipe;
     }
-    void *pipe = pipelines_get(ps, d, sync);
-    if (pipe) s.h = h, s.gen = gen, s.pipe = pipe, s.d = d;
-    return pipe;
+    Entry *entry = get(ps, d, sync, shader_key);
+    if (entry) s.h = h, s.gen = gen, s.entry = entry, s.d = d;
+    return entry ? entry->pipe : nullptr;
 }
 
 void pipelines_drop_program(Pipelines *ps, uint32_t program) {
     plat_mutex_lock(&ps->m);
     for (auto it = ps->map.begin(); it != ps->map.end();) {
         Entry *e = it->second;
-        if (e->d.program == program && e->state != P_QUEUED && e->state != 0) {
+        if (e->d.program == program && e->state != P_QUEUED && e->state != P_PREBUILD && e->state != 0) {
+            for (auto &kv : ps->prebuilt)
+                if (kv.second.live == e) kv.second.live = nullptr;
             __atomic_add_fetch(&ps->gen, 1, __ATOMIC_RELEASE);
             if (e->pipe) ps->be.destroy(ps->be.self, e->pipe);
             delete e;

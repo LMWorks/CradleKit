@@ -89,6 +89,9 @@ in scratch memory instead and hoisted like any other:
   before it still read the real bytes.
 - A read or a write across an extent's edge grows the extent (a new version: the real bytes around, the last
   version over them), within the 4 MiB.
+- The Vulkan scratch slots get backing on first use, one 128 MiB slot at a time. A slot waits for its previous
+  submission only when a new version uses it. If backing fails, the pass builder takes its ordinary split path.
+  `CG_VK_LAZY_VERSION_SCRATCH=0` restores the eager 512 MiB reservation.
 - When the pass ends every extent's last version is copied back to the real bytes and the real bindings are bound.
 - What a version cannot express ends the pass as before: a texture or indirect buffer over an extent, a transfer
   that reads an extent, a write that meets an attachment, an extent past 4 MiB, scratch full (`version_full`).
@@ -403,6 +406,33 @@ copied by the GPU into device-local memory, best of 5):
 Imported or host-visible memory is read across PCIe every time the GPU reads it: 9.3 times the cost of device-local
 memory. With the mirror a page crosses PCIe once per CPU write (the CPU copy into the staging ring: 5.2 ms for 64 MiB;
 into the BAR-mapped device-local heap 7.1 ms). The import is for unified memory, where those numbers turn around.
+
+`CG_VK_COMPACT_CACHE_IO=0` restores the old in-memory pipeline-cache input buffer and heap-backed cache saves.
+By default the kit releases the input after Vulkan consumes it. Where writable file mappings are available, Vulkan
+serializes directly into a temporary cache file, which replaces the previous file after a complete save.
+
+### Keep-on-use prebuild
+
+The policy is on by default for a configured cache directory when guest memory is imported (CG_MEM_IMPORT: unified-memory hosts such as macOS and PS5) and off for MIRROR, whose hosts keep the GPU copies in separate memory. `CG_VK_PREBUILD_RESIDENCY=1` or `=0` forces it either way.
+Prebuild always retains compute programs. It warms graphics programs and pipelines drawn in previous
+runs while there is memory headroom. Other graphics builds populate the cache and release their unpublished objects.
+If the guest registers a program during prebuild, it adopts that program. A draw waiting for a concurrent prebuild
+takes the pipeline it creates. A completed speculative build that already released its object is restored on first
+demand, and the draw waits. Once the guest registers a program or requests a pipeline, it stays resident through
+shutdown. Stand-ins still cover ordinary asynchronous requests for unseen graphics work.
+
+`CG_VK_HISTORY_HEADROOM_MB` sets the floor for retaining more previously used graphics during prebuild.
+It defaults to 4096 MiB of commit headroom on Windows and 2048 MiB of available memory on Mac and Linux.
+Mac also stops when the system reports warning or critical pressure. Zero bypasses the check. The guard samples
+every 32 history candidates and stops additional retention for that prebuild. Already retained objects, new
+requests and compute programs continue as usual.
+
+The use manifest keeps up to 8 MiB and 16,384 entries, evicting the least recently observed entries first.
+It is saved periodically and at shutdown. On devices with `VK_KHR_pipeline_binary` the shader and pipeline identities key captured binaries. Otherwise each
+graphics or compute pipeline file seeds a short-lived `VkPipelineCache`. Shader objects use the shader binary bank.
+A pipeline file holds up to 16 MiB of checksummed data. A failed check or cache read is a cache miss.
+Inactive pipeline-store directories are removed after 30 days without use.
+`CG_VK_RESIDENCY_REPORT=1` adds distinct restore counts, cache-hit timings and macOS prebuild heap samples.
 
 ## Virtual pools
 

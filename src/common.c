@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "platform.h"
+#include "platform_file_map.h"
 
 // ---- recursive mutex: owner is the holder's thread id (0 when free); only the holder writes depth.
 
@@ -119,30 +120,42 @@ int plat_event_wait_ns(PlatEvent *e, uint64_t ns) {
 
 // ---- torn atomic writes (platform.h plat_file_atomic_cleanup)
 
-typedef struct { char dir[PLAT_PATH_MAX * 2]; const char *base; size_t base_len; int n; } Stale;
+typedef struct { const char *dir, *base; size_t base_len; int n; } Stale;
 
 static int stale_tmp(const char *name, void *ctx) {
     Stale *s = ctx;
+    const char *tmp = strrchr(name, '.');
+    if (!tmp || strcmp(tmp, ".tmp")) return 1;
+    const char *suffix = tmp;
+    for (int i = 0; i < 2; i++) {
+        const char *end = suffix;
+        while (suffix > name && suffix[-1] >= '0' && suffix[-1] <= '9') --suffix;
+        if (suffix == end || suffix <= name + 1 || *--suffix != '.') return 1;
+    }
+    if (s->base && ((size_t)(suffix - name) != s->base_len || strncmp(name, s->base, s->base_len))) return 1;
     unsigned pid, tid;
-    char end;
-    if (strncmp(name, s->base, s->base_len) || name[s->base_len] != '.') return 1;
-    if (sscanf(name + s->base_len, ".%u.%u.tm%c", &pid, &tid, &end) != 3 || end != 'p') return 1;
-    if (pid == plat_process_id() || plat_process_alive(pid)) return 1;
+    if (sscanf(suffix, ".%u.%u.tmp", &pid, &tid) != 2 || pid == plat_process_id() || plat_process_alive(pid))
+        return 1;
     char path[PLAT_PATH_MAX * 3];
-    snprintf(path, sizeof path, "%s/%s", s->dir, name);
-    plat_file_delete(path);
-    s->n++;
+    if (snprintf(path, sizeof path, "%s/%s", s->dir, name) < (int)sizeof path &&
+        plat_fs_unlink(path) == PLAT_FS_OK) s->n++;
     return 1;
 }
 
 int plat_file_atomic_cleanup(const char *path) {
-    Stale s = {0};
+    char dir[PLAT_PATH_MAX * 2];
     const char *cut = plat_last_sep(path);
-    if (cut) snprintf(s.dir, sizeof s.dir, "%.*s", (int)(cut - path), path);
-    else snprintf(s.dir, sizeof s.dir, ".");
-    s.base = cut ? cut + 1 : path;
-    s.base_len = strlen(s.base);
-    plat_file_list(s.dir, ".tmp", stale_tmp, &s);
+    if (cut) snprintf(dir, sizeof dir, "%.*s", (int)(cut - path), path);
+    else snprintf(dir, sizeof dir, ".");
+    const char *base = cut ? cut + 1 : path;
+    Stale s = {dir, base, strlen(base), 0};
+    plat_file_list(dir, ".tmp", stale_tmp, &s);
+    return s.n;
+}
+
+int plat_file_atomic_cleanup_dir(const char *dir) {
+    Stale s = {dir, NULL, 0, 0};
+    plat_file_list(dir, ".tmp", stale_tmp, &s);
     return s.n;
 }
 

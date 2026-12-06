@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "platform.h"
+#include "platform_file_map.h"
 #include "darwin_int.h"
 #include "window_os.h"
 
@@ -271,6 +272,15 @@ const void *plat_file_map(PlatFile *f) {
     void *v = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd_of(f), 0);
     return v == MAP_FAILED ? NULL : v;
 }
+
+void *plat_file_map_write(PlatFile *f, size_t n) {
+    fstore_t store = {F_ALLOCATEALL, F_PEOFPOSMODE, 0, (off_t)n, 0};
+    if (fcntl(fd_of(f), F_PREALLOCATE, &store) == -1) return NULL;
+    void *v = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd_of(f), 0);
+    return v == MAP_FAILED ? NULL : v;
+}
+
+void plat_file_unmap_write(void *data, size_t n) { munmap(data, n); }
 
 int plat_fs_os_error(void) { return errno; }
 

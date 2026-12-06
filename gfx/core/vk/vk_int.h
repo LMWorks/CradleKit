@@ -9,9 +9,12 @@
 #include <atomic>
 #include <memory>
 #include <map>
+#include <list>
 #include <set>
 #include <unordered_map>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -64,6 +67,8 @@ namespace cg {
     X(vkQueuePresentKHR) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences)                       \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkGetQueryPoolResults) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp2) X(vkCmdBeginQuery) X(vkCmdEndQuery) \
     X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateGraphicsPipelines) X(vkDestroyPipeline)                \
+    X(vkCreatePipelineBinariesKHR) X(vkDestroyPipelineBinaryKHR) X(vkGetPipelineBinaryDataKHR) X(vkGetPipelineKeyKHR) \
+    X(vkReleaseCapturedPipelineDataKHR)                                                                                 \
     X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) X(vkCmdBindPipeline)                \
     X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets)          \
     X(vkUpdateDescriptorSets)                                                                                          \
@@ -403,8 +408,19 @@ struct Vk {
     // Shader objects' binaries (vk_prog.cpp): <cache_dir>/shaders-<shaderBinaryUUID>-<version>/, the driver's own
     // compiled code, made again from it on the next start (or on the device a prebuild was for); "" none
     std::string sobin_dir;
+    std::atomic<uint64_t> sobin_load_ns{0}, sobin_load_max_ns{0}, sobin_load_sets{0};
     uint64_t sobin_hits = 0, sobin_compiled = 0, sobin_written = 0, sobin_refused = 0;   // (the build threads: atomics)
     VkPipelineCache pcache = VK_NULL_HANDLE;
+    bool residency = false;
+    std::string pipeline_store, pipeline_binary_key;
+    bool pipeline_binary = false, residency_report = false;
+    std::list<std::string> pipeline_usage;   // oldest observation first
+    std::unordered_map<std::string_view, std::list<std::string>::iterator> pipeline_history;
+    std::unordered_set<uint64_t> pipeline_usage_seen;
+    size_t pipeline_usage_bytes = 0;
+    bool pipeline_usage_dirty = false;
+    uint64_t pipeline_usage_saved_at = 0;
+    unsigned cold_report_samples = 0;
     char device_id[96] = "";
     VkSemaphore timeline = VK_NULL_HANDLE;
     uint64_t submitted = 0;
@@ -784,8 +800,15 @@ void vk_log(Vk *v, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 // The pipeline path (vk_pipe.cpp)
 int vk_pipe_init(Vk *v);
 void vk_pipe_free(Vk *v);
+void vk_pipeline_store_init(Vk *v);
+void vk_pipeline_usage_load(Vk *v);
+void vk_pipeline_usage_save(Vk *v);
+VkResult vk_create_cached_pipeline(Vk *v, const Program *p, const VkGraphicsPipelineCreateInfo &ci,
+                                   const PipeDesc &desc, VkPipeline *out, int *hit);
+VkResult vk_create_cached_pipeline(Vk *v, const Program *p, const VkComputePipelineCreateInfo &ci,
+                                   unsigned variant, VkPipeline *out);
 VkPipeline vk_pipe_for(Vk *v, const PipeDesc &d, int sync);
-bool vk_prebuild_draw(void *self, Program *p, const DrawKey &k, int sync);   // Backend.prebuild_draw
+bool vk_prebuild_draw(void *self, Program *p, const DrawKey &k, int sync, bool cold);   // Backend.prebuild_draw
 void vk_pipe_stats(void *self, PipeStats *real, PipeStats *standins);
 void vk_img_transcoder_destroy(Vk *v);
 void vk_img_astc_poll(Vk *v, int wait);   // the transcoded levels the GPU finished into the disk cache

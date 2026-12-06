@@ -10,6 +10,13 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#include <dispatch/dispatch.h>
+#include <sys/sysctl.h>
+#endif
 
 #include "core_int.h"
 #include "manifest.h"
@@ -48,6 +55,7 @@ struct CgCore {
     Bindless bt;
     Programs *progs = nullptr;
     std::vector<const ProgramSummary *> batch_programs;
+    uint64_t summary_revision = 0;
     Schedule sched;
     Batch batch{};
     std::atomic<bool> encoding{false};
@@ -62,6 +70,7 @@ struct CgCore {
     // scratch memory for versions (pass.cpp): SCRATCH_SLOTS windows taken in turn, one a batch, each free again
     // when the batch that used it is done
     int scratch = 0, scratch_slot = 0;
+    bool lazy_scratch = false;
     uint64_t scratch_fence[4] = {};
     Manifest *manifest = nullptr;
     std::string cache_dir;
@@ -72,6 +81,7 @@ struct CgCore {
     PlatThread *prebuild_thread = nullptr;
     std::string prebuild_path;
     std::atomic<bool> prebuild_quit{false};
+    bool residency = false;
     bool prebuild_opening = false;
     PlatMutex prebuild_m;
     CgCorePrebuildStats prebuild = {};
@@ -105,6 +115,92 @@ static void core_log(CgCore *c, const char *fmt, ...) {
 
 static void prog_log(const char *line) { core_log(log_core, "%s", line); }
 
+// Default on where the guest's memory is the host's (IMPORT: unified-memory hosts, where every resident byte is
+// memory the game cannot use) and off for MIRROR, whose hosts keep the GPU copies apart; CG_VK_PREBUILD_RESIDENCY=0/1
+// overrides either way.
+bool cg::residency_enabled(const CgCoreConfig &cfg, CgMemMode mode) {
+    if (!cfg.cache_dir || !*cfg.cache_dir) return false;
+    const char *value = getenv("CG_VK_PREBUILD_RESIDENCY");
+    if (value && *value) return strcmp(value, "0") != 0;
+    return mode != CG_MEM_MIRROR;
+}
+
+static unsigned history_headroom_mb() {
+    if (const char *raw = getenv("CG_VK_HISTORY_HEADROOM_MB")) {
+        char *end = nullptr;
+        const unsigned long value = strtoul(raw, &end, 10);
+        if (end != raw && !*end && value < UINT32_MAX) return unsigned(value);
+    }
+#ifdef _WIN32
+    return 4096;
+#else
+    return 2048;
+#endif
+}
+
+static double history_headroom(bool &pressure) {
+    pressure = false;
+#ifdef _WIN32
+    double process, used, limit;
+    plat_commit_info(&process, &used, &limit);
+    return limit >= 0 && used >= 0 ? std::max(0.0, limit - used) : -1;
+#elif defined(__APPLE__)
+    uint32_t level = 0;
+    size_t size = sizeof(level);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nullptr, 0) == 0)
+        pressure = (level & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL)) != 0;
+    float used, total, process;
+    plat_mem_info(&used, &total, &process);
+    return used >= 0 && total >= 0 ? std::max(0.0, double(total) - used) : -1;
+#else
+    uint64_t available, swap, total;
+    int has_swap;
+    return plat_mem_avail(&available, &swap, &total, &has_swap) ? available / 1048576.0 : -1;
+#endif
+}
+
+static size_t prebuild_heap_bytes() {
+#ifdef __APPLE__
+    malloc_statistics_t stats{};
+    malloc_zone_statistics(nullptr, &stats);
+    return stats.size_in_use;
+#else
+    return 0;
+#endif
+}
+
+std::string cg::residency_usage_path(const CgCoreConfig &cfg, const char *device) {
+    return std::string(cfg.cache_dir) + "/pipeline-use-v1-" + device + ".txt";
+}
+
+struct PreviousUse {
+    std::unordered_map<std::string, size_t> rank;
+    std::unordered_set<std::string> draws;
+    ManifestData data;
+};
+
+static PreviousUse previous_use(const std::string &path) {
+    PreviousUse out;
+    manifest_read(path.c_str(), &out.data);
+    if (FILE *f = fopen(path.c_str(), "r")) {
+        char line[4096];
+        size_t order = 0;
+        while (fgets(line, sizeof line, f)) {
+            const size_t len = strcspn(line, "\r\n");
+            if (len == sizeof line - 1) break;
+            if (len < 34 || line[1] != ' ') continue;
+            const std::string hash(line + 2, 32);
+            if (line[0] == 'P') out.rank[hash] = SIZE_MAX - ++order;
+            if (line[0] == 'D' && len > 35 && line[34] == ' ') {
+                out.rank[hash] = SIZE_MAX - ++order;
+                out.draws.emplace(line + 2, len - 2);
+            }
+        }
+        fclose(f);
+    }
+    return out;
+}
+
 // ---- the prebuild (cradlegfx/core.h cg_core_prebuild; gfx/core/README.md, "Offline prebuild")
 
 static void prebuild_add(CgCore *c, uint64_t CgCorePrebuildStats::*f, uint64_t n = 1) {
@@ -117,11 +213,18 @@ static void prebuild_add(CgCore *c, uint64_t CgCorePrebuildStats::*f, uint64_t n
 // (its hash left in <cache_dir>/prebuild-building-<device>.txt) goes into prebuild-faults-<device>.txt and is never
 // built again on that driver; the pipelines have their own fault table (pipeline.cpp).
 static int prebuild_run(CgCore *c, const char *path, bool opening) {
+    const char *mem_report = getenv("CG_VK_RESIDENCY_REPORT");
+    const size_t heap_begin = mem_report && !strcmp(mem_report, "1") ? prebuild_heap_bytes() : 0;
     uint64_t t0 = plat_now_ns();
     const auto cache0 = c->translation_cache ? c->translation_cache->stats() : cg_shader::CacheStats{};
+    const bool residency = c->residency;
+    const std::string id = c->be && c->be->device_id ? c->be->device_id(c->be->self) : "none";
+    const std::string history = residency ? residency_usage_path(c->cfg, id.c_str()) : "";
+    PreviousUse used;
+    if (residency) used = previous_use(history);
     ManifestData md;
     int r = manifest_read(path, &md);
-    if (r <= 0) {
+    if (r <= 0 && (opening || used.data.programs.empty())) {
         core_log(c, "core: prebuild: %s %s", path, r < 0 ? "cannot be read" : "is not a manifest of this version");
         plat_mutex_lock(&c->prebuild_m);
         c->prebuild.done = 1;
@@ -133,7 +236,6 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
     plat_mutex_lock(&c->prebuild_m);
     c->prebuild.programs = plan.size() - draws, c->prebuild.draws = draws;
     plat_mutex_unlock(&c->prebuild_m);
-    std::string id = c->be && c->be->device_id ? c->be->device_id(c->be->self) : "none";
     std::string marker, faults;
     std::unordered_map<std::string, int> faulted;
     if (c->be && !c->cache_dir.empty()) {
@@ -161,11 +263,11 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
     uint64_t oc0 = 0, om0 = 0;
     if (c->be && c->be->object_stats) c->be->object_stats(c->be->self, &oc0, &om0);
     std::unordered_map<std::string, uint32_t> ids;
-    auto build_program = [&](const ManifestProgram &mp) {
+    auto build_program = [&](const ManifestProgram &mp, bool cold, const char *source, bool has_draws) -> Program * {
         std::string h = hex16(mp.hash);
         if (faulted.count(h)) {
             prebuild_add(c, &CgCorePrebuildStats::programs_faulted);
-            return;
+            return nullptr;
         }
         std::vector<uint8_t> ctl[CG_PROG_SLOTS], code[CG_PROG_SLOTS];
         CgStageCode sc[CG_PROG_SLOTS];
@@ -174,7 +276,7 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
             if (!(mp.present >> s & 1)) continue;
             uint32_t st = 0;
             const char *why = nullptr;
-            if (!manifest_stage_load(path, mp.stage_hash[s], &st, &ctl[s], &code[s], &why) || st != (uint32_t)s) {
+            if (!manifest_stage_load(source, mp.stage_hash[s], &st, &ctl[s], &code[s], &why) || st != (uint32_t)s) {
                 core_log(c, "core: prebuild: rejected program %s stage %d (%s): %s", h.c_str(), s,
                          hex16(mp.stage_hash[s]).c_str(), why ? why : "stage slot does not match");
                 missing = 1;
@@ -184,35 +286,35 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
         }
         if (missing) {
             prebuild_add(c, &CgCorePrebuildStats::programs_missing);
-            return;
+            return nullptr;
         }
-        uint32_t pid = programs_add(c->progs, sc, n, mp.depth_zero, &mp.first_ms);
-        Program *p = programs_get(c->progs, pid);
-        if (p && memcmp(p->hash, mp.hash, 16))   // (another translator version keys its stages otherwise: still built)
-            core_log(c, "core: prebuild: program %s came back as %s", h.c_str(), hex16(p->hash).c_str());
         if (!marker.empty())
             if (FILE *f = fopen(marker.c_str(), "w")) fprintf(f, "%s\n", h.c_str()), fclose(f);
-        int ok = programs_ready(c->progs, p, 1);
+        bool already_warmed = false;
+        Program *p = programs_prebuild(c->progs, sc, n, mp.depth_zero, mp.first_ms, cold,
+                                       has_draws ? nullptr : &already_warmed);
         if (!marker.empty()) plat_file_delete(marker.c_str());
-        prebuild_add(c, ok ? &CgCorePrebuildStats::programs_built : &CgCorePrebuildStats::programs_failed);
-        if (ok) ids[h] = pid;
+        if (p && memcmp(p->hash, mp.hash, 16))   // (another translator version keys its stages otherwise)
+            core_log(c, "core: prebuild: program %s came back as %s", h.c_str(), hex16(p->hash).c_str());
+        const bool ok = p && __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROG_READY;
+        prebuild_add(c, ok || already_warmed ? &CgCorePrebuildStats::programs_built : &CgCorePrebuildStats::programs_failed);
+        if (!ok) programs_end_prebuild(c->progs, p);
+        return ok ? p : nullptr;
     };
     size_t draws_ready = 0;
     std::set<std::pair<uint32_t, uint64_t>> translated_draws;
-    auto build_draw = [&](const ManifestDraw &d) {
-        auto it = ids.find(hex16(d.program));
-        if (it == ids.end()) {
+    auto build_draw = [&](Program *p, const ManifestDraw &d, bool cold) {
+        if (!p) {
             prebuild_add(c, &CgCorePrebuildStats::skipped);
             return;
         }
-        Program *p = programs_get(c->progs, it->second);
         manifest_import_draw(c->manifest, p->hash, d.k, d.first_ms);   // (this cache dir's manifest holds what it was built from)
         if (c->translate_only && (c->translation_policy & TRANSLATE_PIPELINES)) {
             const StageBin &fs = p->st[CG_STAGE_FS];
             if (fs.refl) {
                 const auto variant = fragment_variant(fs, d.k.d.color_fmt, d.k.d.blend_en,
                                                       c->translation_policy & TRANSLATE_STATIC_BLEND);
-                if (variant.key && translated_draws.emplace(p->id, variant.key).second) {
+                if (variant.key && (p->temporary || translated_draws.emplace(p->id, variant.key).second)) {
                     char why[160] = "";
                     auto *result = stage_typed(fs, variant.types, variant.guard, why, sizeof why);
                     if (!result) {
@@ -227,12 +329,92 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
             prebuild_add(c, &CgCorePrebuildStats::skipped);
             return;
         }
-        if (c->be->prebuild_draw(c->be->self, p, d.k, 1)) draws_ready++;
+        if (c->be->prebuild_draw(c->be->self, p, d.k, 1, cold)) draws_ready++;
     };
-    for (const ManifestItem &item : plan) {
-        if (c->prebuild_quit) break;
-        if (item.draw) build_draw(md.draws[item.index]);
-        else build_program(md.programs[item.index]);
+    if (!residency) {
+        for (const ManifestItem &item : plan) {
+            if (c->prebuild_quit) break;
+            if (item.draw) {
+                const auto &d = md.draws[item.index];
+                auto it = ids.find(hex16(d.program));
+                build_draw(it == ids.end() ? nullptr : programs_get(c->progs, it->second), d, false);
+            } else {
+                const auto &mp = md.programs[item.index];
+                if (Program *p = build_program(mp, false, path, true)) ids[hex16(mp.hash)] = p->id;
+            }
+        }
+    } else {
+        // The history goes first. Later speculative objects survive only if the guest registers them.
+        std::unordered_map<std::string, std::vector<const ManifestDraw *>> draws_by_program;
+        struct Candidate { const ManifestProgram *program; const char *source; };
+        std::vector<Candidate> group;
+        std::unordered_set<std::string> have_programs, have_draws;
+        for (const auto &item : plan) {
+            if (item.draw) {
+                const auto &d = md.draws[item.index];
+                const std::string hash = hex16(d.program);
+                if (have_draws.emplace(hash + " " + drawkey_text(d.k)).second) draws_by_program[hash].push_back(&d);
+            } else {
+                const auto &p = md.programs[item.index];
+                have_programs.insert(hex16(p.hash));
+                group.push_back({&p, path});
+            }
+        }
+        if (!opening) {
+            for (const auto &p : used.data.programs)
+                if (have_programs.insert(hex16(p.hash)).second) group.push_back({&p, history.c_str()});
+            for (const auto &d : used.data.draws) {
+                const std::string hash = hex16(d.program);
+                if (have_draws.emplace(hash + " " + drawkey_text(d.k)).second) draws_by_program[hash].push_back(&d);
+            }
+            plat_mutex_lock(&c->prebuild_m);
+            c->prebuild.programs = group.size();
+            c->prebuild.draws = have_draws.size();
+            plat_mutex_unlock(&c->prebuild_m);
+        }
+        const auto rank = [&](const Candidate &candidate) {
+            auto it = used.rank.find(hex16(candidate.program->hash));
+            const bool graphics = !(candidate.program->present & (1u << CG_STAGE_CS));
+            return std::pair{graphics, it == used.rank.end() ? SIZE_MAX : it->second};
+        };
+        std::stable_sort(group.begin(), group.end(), [&](const auto &a, const auto &b) { return rank(a) < rank(b); });
+        const unsigned headroom_floor = history_headroom_mb();
+        unsigned history_candidates = 0;
+        bool retain_history = true;
+        auto allow_history = [&]() {
+            if (retain_history && headroom_floor && (history_candidates++ % 32 == 0)) {
+                bool pressure = false;
+                const double headroom = history_headroom(pressure);
+                if (pressure || (headroom >= 0 && headroom < headroom_floor)) {
+                    retain_history = false;
+                    core_log(c, "core: residency stopped warming history (headroom %.0f MiB, floor %u MiB, pressure %d)",
+                             headroom, headroom_floor, pressure);
+                }
+            }
+            return retain_history;
+        };
+        for (const auto &candidate : group) {
+            const ManifestProgram *mp = candidate.program;
+            if (c->prebuild_quit) break;
+            const std::string hash = hex16(mp->hash);
+            const bool historical = used.rank.count(hash) && allow_history();
+            const bool compute = mp->present & (1u << CG_STAGE_CS);
+            const bool cold = !compute && !historical;
+            auto it = draws_by_program.find(hash);
+            Program *p = build_program(*mp, cold, candidate.source, it != draws_by_program.end());
+            if (it != draws_by_program.end()) {
+                for (const ManifestDraw *d : it->second) {
+                    if (c->prebuild_quit) break;
+                    const bool cold_draw = cold || !used.draws.count(hash + " " + drawkey_text(d->k)) ||
+                                           !allow_history();
+                    build_draw(p, *d, cold_draw);
+                }
+                draws_by_program.erase(it);
+            }
+            if (cold) programs_end_prebuild(c->progs, p);
+        }
+        for (const auto &entry : draws_by_program)
+            prebuild_add(c, &CgCorePrebuildStats::skipped, entry.second.size());
     }
     PipeStats r1 = {}, s1 = {};
     if (c->be && c->be->pipe_stats) c->be->pipe_stats(c->be->self, &r1, &s1);
@@ -270,6 +452,13 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
              (unsigned long long)out.standins_failed, (unsigned long long)out.translation_hits,
              (unsigned long long)out.translation_misses, (unsigned long long)out.translation_writes,
              (unsigned long long)out.translation_write_failures, out.ns / 1e9);
+    if (heap_begin) {
+        uint64_t ready, pending, failed;
+        programs_counts(c->progs, &ready, &pending, &failed);
+        core_log(c, "core: residency prebuild malloc before %.2f after %.2f MiB (policy %s, %llu ready programs)",
+                 heap_begin / 1048576.0, prebuild_heap_bytes() / 1048576.0,
+                 residency ? "keep on use" : "resident", (unsigned long long)ready);
+    }
     return 1;
 }
 
@@ -426,11 +615,17 @@ static CgCore *core_create(const CgCoreConfig *cfg, const CgCoreHost *host, cons
         if (c->be->static_blend) c->translation_policy |= TRANSLATE_STATIC_BLEND;
     }
     if (c->be && !cfg->no_version && !cfg->no_hoist) {
-        c->be->pool_add(c->be->self, SCRATCH_BASE, SCRATCH_SLOT_BYTES * SCRATCH_SLOTS, 0, nullptr);
+        const char *lazy = getenv("CG_VK_LAZY_VERSION_SCRATCH");
+        c->lazy_scratch = c->be->scratch_prepare && (!lazy || strcmp(lazy, "0"));
+        if (!c->lazy_scratch)
+            c->be->pool_add(c->be->self, SCRATCH_BASE, SCRATCH_SLOT_BYTES * SCRATCH_SLOTS, 0, nullptr);
         c->scratch = 1;
     }
     plat_mutex_init(&c->prebuild_m);
     c->cache_dir = cfg->cache_dir ? cfg->cache_dir : "";
+    CgCoreMemInfo mem{};
+    if (c->be && c->be->mem_info) c->be->mem_info(c->be->self, &mem);
+    c->residency = residency_enabled(c->cfg, mem.mode);
     c->cfg.cache_dir = c->cache_dir.empty() ? nullptr : c->cache_dir.c_str();   // (the caller's string may go)
     if (!cfg->no_translation_cache && !c->cache_dir.empty())
         c->translation_cache = std::make_unique<cg_shader::TranslationCache>(c->cache_dir);
@@ -439,7 +634,7 @@ static CgCore *core_create(const CgCoreConfig *cfg, const CgCoreHost *host, cons
                          !!(c->translation_policy & TRANSLATE_EMULATE_GEOMETRY),
                          !!(c->translation_policy & TRANSLATE_STANDINS),
                          !!(c->translation_policy & TRANSLATE_MASK_NAN_GUARD), bf, rf, bs, prog_log,
-                         c->translation_cache.get(), c->manifest};
+                         c->translation_cache.get(), c->manifest, c->residency ? c->cfg.cache_dir : nullptr};
     c->progs = programs_new(pc);
     if (c->be && c->be->set_programs) c->be->set_programs(c->be->self, c->progs);
     core_log(c, "core: made: device %s, memory %s, passes: target merge %s, hoist %s, clear as load %s, versions %s, "
@@ -480,7 +675,9 @@ void cg_core_destroy(CgCore *c) {
         c->prebuild_quit = 1;
         plat_thread_join(c->prebuild_thread);
     }
+    programs_stop(c->progs);
     cg_core_finish(c);
+    if (c->be && c->be->stop_programs) c->be->stop_programs(c->be->self);
     programs_free(c->progs);   // before the back end: it releases the back end's program objects
     manifest_close(c->manifest);
     if (c->be) c->be->destroy(c->be->self);
@@ -699,6 +896,8 @@ uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *
         submit_sample->since = plat_now_ns();
         submit_sample->previous_handle_pool = UINT64_MAX;
     }
+    if (c->residency && c->be && c->be->checkpoint_usage && v % 128 == 0)
+        c->be->checkpoint_usage(c->be->self);
     const void *const *recs = recs_in;
     const size_t *bytes = bytes_in;
     if (!c->virt.pools.empty()) {   // the addresses in virtual pools resolved (copies of the recordings that have any)
@@ -712,18 +911,37 @@ uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *
     }
     {
         WaitTiming timing("program_summaries");
-        programs_summaries(c->progs, c->batch_programs);
+        programs_summaries(c->progs, c->batch_programs, c->summary_revision);
     }
     BuildEnv env = {&c->bt, c->batch_programs.data(), c->batch_programs.size(), c->cfg.no_target_merge, c->cfg.no_hoist, c->cfg.no_clear_load,
                     c->cfg.no_version, 0, 0, c->be ? cpu_bytes : nullptr, c->be, c->cfg.no_clear_fold, c->cfg.no_handles, submit_profiler()};
     int slot = c->scratch_slot;
     if (c->scratch) {   // this batch's scratch window, once the batch that had it last is done
-        if (c->scratch_fence[slot]) {
+        if (!c->lazy_scratch && c->scratch_fence[slot]) {
             WaitTiming timing("scratch_slot", c->scratch_fence[slot], v - 1, 0, slot);
             c->be->fence_wait(c->be->self, c->scratch_fence[slot], UINT64_MAX);
         }
         env.scratch_lo = SCRATCH_BASE + (uint64_t)slot * SCRATCH_SLOT_BYTES;
         env.scratch_hi = env.scratch_lo + SCRATCH_SLOT_BYTES;
+        if (c->lazy_scratch) {
+            env.scratch_user = c;
+            env.prepare_scratch = [](void *user) {
+                auto *core = static_cast<CgCore *>(user);
+                const int slot = core->scratch_slot;
+                const uint64_t last = core->scratch_fence[slot];
+                if (last) {
+                    WaitTiming timing("scratch_slot", last, core->fence.load(std::memory_order_relaxed) - 1, 0, slot);
+                    if (core->be->fence_wait(core->be->self, last, UINT64_MAX) <= 0 &&
+                        core->be->fence_done(core->be->self) < last) {
+                        // Earlier parts of a failed batch can still be using this slot.
+                        core->scratch_slot = (slot + 1) % SCRATCH_SLOTS;
+                        return false;
+                    }
+                }
+                return core->be->scratch_prepare(core->be->self, SCRATCH_BASE + slot * SCRATCH_SLOT_BYTES,
+                                                 SCRATCH_SLOT_BYTES);
+            };
+        }
     } else if (!c->be && !c->cfg.no_version) {   // no device: the schedule is still formed with versions
         env.scratch_lo = SCRATCH_BASE, env.scratch_hi = SCRATCH_BASE + SCRATCH_SLOT_BYTES;
     }

@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "platform.h"
+#include "platform_file_map.h"
 #include "ps5_int.h"
 
 #define FILE_MODE 0666
@@ -351,6 +352,17 @@ int plat_file_id(PlatFile *f, PlatFileId *out) {
 const void *plat_file_map(PlatFile *f) {
     (void)f;
     return NULL;
+}
+
+void *plat_file_map_write(PlatFile *f, size_t n) {
+    (void)f;
+    (void)n;
+    return NULL;
+}
+
+void plat_file_unmap_write(void *data, size_t n) {
+    (void)data;
+    (void)n;
 }
 
 // ---- the host file system under the game's save data

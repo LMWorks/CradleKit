@@ -115,6 +115,22 @@ static void be_quiesce(void *self) {
     vk_idle(v, "quiesce");
     vk_watch_idle(v);
 }
+static void report_residency_builds(Vk *v) {
+    if (!v->residency_report) return;
+    PipeStats real{}, standin{};
+    vk_pipe_stats(v, &real, &standin);
+    const uint64_t graphics = real.cached_builds + standin.cached_builds;
+    const uint64_t shader_sets = v->sobin_load_sets.load(std::memory_order_relaxed);
+    vk_log(v, "core: residency distinct_restores programs=%llu graphics=%llu; cache hits graphics=%llu avg=%.3f max=%.3f ms "
+              "shader_sets=%llu avg=%.3f max=%.3f ms",
+           (unsigned long long)programs_restored(v->progs_ref),
+           (unsigned long long)(real.restored + standin.restored), (unsigned long long)graphics, graphics ? (real.cached_build_ns + standin.cached_build_ns) / 1e6 / graphics : 0.0,
+           std::max(real.cached_build_max_ns, standin.cached_build_max_ns) / 1e6,
+           (unsigned long long)shader_sets,
+           shader_sets ? v->sobin_load_ns.load(std::memory_order_relaxed) / 1e6 / shader_sets : 0.0,
+           v->sobin_load_max_ns.load(std::memory_order_relaxed) / 1e6);
+}
+
 static void be_destroy(void *self) {
     Vk *v = V(self);
     if (v->dev) {
@@ -191,6 +207,17 @@ static void be_object_stats(void *self, uint64_t *cached, uint64_t *compiled) {
 static void be_set_programs(void *self, Programs *ps) {
     Vk *v = V(self);
     v->progs_ref = ps;
+    v->residency = residency_enabled(*v->cfg, CgMemMode(v->mem_mode));
+    const char *report = getenv("CG_VK_RESIDENCY_REPORT");
+    v->residency_report = report && !strcmp(report, "1");
+    if (v->cfg->cache_dir && *v->cfg->cache_dir) {
+        const std::string path = residency_usage_path(*v->cfg, v->device_id);
+        plat_file_atomic_cleanup(path.c_str());
+    }
+    if (v->residency) {
+        vk_pipeline_store_init(v);
+        vk_pipeline_usage_load(v);
+    }
     if (v->pipe_mode) vk_pipe_init(v);   // (before a prebuild asks for pipelines ahead of the first batch)
 }
 static int be_vulkan(void *self, CgCoreVulkan *o) {
@@ -237,6 +264,11 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     };
     b->pool_retire_stats = [](void *self) { return V(self)->pool_retire_stats; };
     b->memory_changing = be_memory_changing;
+    b->scratch_prepare = [](void *self, uint64_t address, uint64_t size) {
+        Vk *v = V(self);
+        if (!vk_mem_find(v, address, size)) vk_mem_pool_add(v, address, size, 0);
+        return vk_mem_buf(v, address, size) != nullptr;
+    };
     b->pool_prepare = be_pool_prepare;
     b->write_back = be_write_back;
     b->gpu_images = be_gpu_images, b->restore_image = be_restore_image;
@@ -254,6 +286,21 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->prebuild_draw = v->pipe_mode ? vk_prebuild_draw : nullptr;
     b->pipe_stats = vk_pipe_stats, b->device_id = be_device_id, b->set_programs = be_set_programs;
     b->object_stats = v->pipe_mode ? nullptr : be_object_stats;
+    b->stop_programs = [](void *self) {
+        Vk *v = V(self);
+        vk_pipeline_usage_save(v);
+        report_residency_builds(v);
+        vk_pipe_free(v);
+    };
+    b->checkpoint_usage = [](void *self) {
+        Vk *v = V(self);
+        const uint64_t now = plat_now_ns();
+        if (now >= v->pipeline_usage_saved_at + 10000000000ull) {
+            v->pipeline_usage_saved_at = now;
+            vk_pipeline_usage_save(v);
+            report_residency_builds(v);
+        }
+    };
     b->mem_info = be_mem_info;
     b->pool_map = be_pool_map;
     b->pool_remove_fence = be_pool_remove_fence;

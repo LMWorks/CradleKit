@@ -11,6 +11,7 @@
 // Pipelines of its own thread builds, per program and key without the vertex layout, a pipeline whose vertex stage
 // pulls its attributes from storage buffers; a draw uses it only while its real pipeline is not ready.
 #pragma once
+#include <array>
 #include "core_int.h"
 
 namespace cg {
@@ -77,10 +78,10 @@ struct PipeBackend {
 
 struct Pipelines;
 // cache_dir: where the binary cache and the fault table live (NULL: nowhere); device_id: the device and driver, part
-// of their file names. no_blob: this one neither reads nor writes the binary cache file (the stand-ins' Pipelines:
-// they share the driver's cache object with the real ones, whose Pipelines saves it)
+// of their file names. no_blob disables the shared binary cache file. Stand-ins set log_stats to false because
+// the main Pipelines includes their counters in its log.
 Pipelines *pipelines_new(const PipeBackend &be, const char *cache_dir, const char *device_id, void (*log)(const char *),
-                         int no_blob = 0);
+                         int no_blob = 0, bool log_stats = true);
 void pipelines_stop(Pipelines *ps);   // the build thread ends (a queued build is not made); idempotent
 void pipelines_free(Pipelines *ps);   // after the device is idle: stops, destroys every pipeline, saves the cache
 // The stand-ins' Pipelines: its counters go into this one's log line (set once, before the first build)
@@ -88,7 +89,7 @@ void pipelines_set_standins(Pipelines *ps, Pipelines *standins);
 void pipelines_standin_draws(Pipelines *ps, uint64_t n);   // draws a stand-in drew (counted in the log line)
 // The pipeline for d (normalised), or NULL: then it is being built (or failed, or in the fault table) and the draw is
 // skipped. sync: built here and now when it is missing.
-void *pipelines_get(Pipelines *ps, const PipeDesc &d, int sync);
+void *pipelines_get(Pipelines *ps, const PipeDesc &d, int sync, const uint8_t *shader_key = nullptr);
 // One thread's cache in front of pipelines_get for the drawing path: a key it found ready before is found again by a
 // word-wise hash and a compare of the whole key, without pipe_hash's byte-wise FNV (about 1 us for this ~900-byte key,
 // 10% of the render thread at 13k draws a frame) or the set's lock. Entries go when the set's generation moves
@@ -96,19 +97,28 @@ void *pipelines_get(Pipelines *ps, const PipeDesc &d, int sync);
 struct PipeFront;
 PipeFront *pipe_front_new(void);
 void pipe_front_free(PipeFront *f);
-void *pipelines_get_front(Pipelines *ps, PipeFront *f, const PipeDesc &d, int sync);
+using PipelineKey = std::array<uint64_t, 5>;
+PipelineKey pipeline_key(const PipeDesc &d, const uint8_t shader_key[32]);
+void *pipelines_get_front(Pipelines *ps, PipeFront *f, const PipeDesc &d, int sync,
+                          const uint8_t *shader_key = nullptr);
 // A program's pipelines go (it is released)
 void pipelines_drop_program(Pipelines *ps, uint32_t program);
 // The cache bytes a previous run saved (NULL, 0: none); the back end makes its cache from them before the first build
 const void *pipelines_cache_data(Pipelines *ps, size_t *size);
+void pipelines_cache_consumed(Pipelines *ps);
 struct PipeStats {
     uint64_t built, failed, faulted, waits, hits;   // made; failed; refused by the fault table; draws that waited; found
     uint64_t build_ns, build_max_ns;                // time building them, the longest
     uint64_t sync_builds;                           // built on the drawing thread (sync)
     uint64_t cache_hits, cache_misses;              // of those built: found in the driver's cache, compiled (creation
                                                     // feedback; neither: the driver does not say)
+    uint64_t restored, prebuild_waits;   // distinct released restores and requests that waited for prebuild
+    uint64_t cached_build_ns, cached_build_max_ns, cached_builds;  // live table creations from disk/cache
     uint64_t standin_draws;                         // draws a stand-in drew (pipelines_standin_draws)
 };
 PipeStats pipelines_stats(Pipelines *ps);
+enum class PrebuildPipeline { Build, AlreadyRequested, Faulted };
+PrebuildPipeline pipelines_cold_begin(Pipelines *ps, const PipelineKey &key, const PipeDesc &d);
+bool pipelines_cold_result(Pipelines *ps, const PipelineKey &key, void *pipeline, int hit, uint64_t ns);
 
 }   // namespace cg

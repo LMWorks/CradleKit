@@ -565,6 +565,21 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
         e3.pNext = opt, opt = &e3;
     }
     if (v->pipe_mode && vi_have.vertexInputDynamicState) vi.pNext = opt, opt = &vi;
+    VkPhysicalDevicePipelineBinaryFeaturesKHR binaries{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR};
+    VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    if (residency_enabled(*v->cfg, CgMemMode(v->mem_mode)) && has_ext(ex, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) &&
+        has_ext(ex, VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
+        binaries.pNext = &maintenance5;
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &binaries};
+        vkGetPhysicalDeviceFeatures2(v->pd, &q);
+        if (binaries.pipelineBinaries && maintenance5.maintenance5) {
+            maintenance5.pNext = opt;
+            opt = &binaries;
+            dext.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+            dext.push_back(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+            v->pipeline_binary = true;
+        }
+    }
     VkPhysicalDeviceShaderObjectFeaturesEXT so = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT, opt};
     so.shaderObject = VK_TRUE;
     VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, v->pipe_mode ? opt : (void *)&so};

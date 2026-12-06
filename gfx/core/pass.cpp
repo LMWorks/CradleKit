@@ -181,6 +181,7 @@ struct Builder {
         return h ? (uint8_t *)(h + 1) : nullptr;
     }
 
+    bool scratch_failed = false;
     int versions_on() const { return !env.no_version && !env.no_hoist && env.scratch_hi > env.scratch_lo; }
     // the alias [a, b) meets: -1 none; -2 more than one
     int alias_meeting(uint64_t a, uint64_t b) const {
@@ -490,6 +491,10 @@ struct Builder {
         }
         uint64_t size = hi - lo, at = ((scr + 255) & ~255ull) + (lo & 255);   // the extent's alignment mod 256 kept
         if (at + size > env.scratch_hi) return s.version_full++, 0;
+        if (!s.scratch_used && env.prepare_scratch) {
+            if (!scratch_failed) scratch_failed = !env.prepare_scratch(env.scratch_user);
+            if (scratch_failed) return s.version_full++, 0;
+        }
         const CgRecHdr *w = mk_patched(h, dst_off, at + (a - lo));
         if (!w) return 0;
         scr = at + size;

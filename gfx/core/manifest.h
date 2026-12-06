@@ -31,6 +31,8 @@ void manifest_close(Manifest *m);   // writes what is pending
 // Records a program (its stage binaries and its line): the build thread, before its translation
 uint64_t manifest_elapsed_ms(const Manifest *m);
 void manifest_program(Manifest *m, const Program *p, uint64_t first_ms);
+bool manifest_store_stages(const char *dir, const Program *p, void (*log)(const char *));
+std::string manifest_program_text(const Program *p);
 // Records a draw state of the program with this hash (the drawing thread: a lookup; new lines wait for a flush)
 void manifest_draw(Manifest *m, const uint8_t program[16], const DrawKey &k);
 // Replay carries the source time and leaves the live draw lookup untouched.

@@ -127,15 +127,24 @@ void late_transfer() {
     const void *recs[] = {buf, buf + split};
     const size_t sizes[] = {split, w.used - split};
     T_CHECK(cg_rec_valid(recs[0], sizes[0]) && cg_rec_valid(recs[1], sizes[1]));
-    for (bool versions : {false, true}) {
+    for (int mode : {0, 1, 2}) {
+        const bool versions = mode != 0, usable = mode == 1;
         BuildEnv env = {&bt, progs, 6, 0, 0, 0, 0, versions ? SCR : 0, versions ? SCR + SCR_BYTES : 0,
                         cpu_bytes, nullptr, 0, 0};
         Schedule s;
         BuildState st;
+        struct Scratch { bool usable; unsigned calls = 0; } scratch{usable};
+        env.scratch_user = &scratch;
+        env.prepare_scratch = [](void *user) {
+            auto &scratch = *static_cast<Scratch *>(user);
+            scratch.calls++;
+            return scratch.usable;
+        };
         build_passes(env, &st, recs, sizes, 2, &s);
-        T_EQ_U64(s.splits_dep, !versions);
-        T_EQ_U64(s.versions, versions);
-        T_EQ_U64(s.version_writebacks, versions);
+        T_EQ_U64(s.splits_dep, !usable);
+        T_EQ_U64(s.versions, usable);
+        T_EQ_U64(s.version_writebacks, usable);
+        T_EQ_U64(scratch.calls, versions);
     }
 }
 

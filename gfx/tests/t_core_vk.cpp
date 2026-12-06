@@ -3537,6 +3537,90 @@ void prebuild_tests(int pipelines) {
            (long long)blob);
 }
 
+// The residency default follows the memory mode: on for IMPORT (unified memory), off for MIRROR; the variable forces it.
+static void residency_default_test() {
+    CgCoreConfig cfg{};
+    cfg.cache_dir = "/nonexistent-cache";
+    plat_setenv("CG_VK_PREBUILD_RESIDENCY", "");
+    T_CHECK(cg::residency_enabled(cfg, CG_MEM_IMPORT));
+    T_CHECK(!cg::residency_enabled(cfg, CG_MEM_MIRROR));
+    plat_setenv("CG_VK_PREBUILD_RESIDENCY", "1");
+    T_CHECK(cg::residency_enabled(cfg, CG_MEM_MIRROR));
+    plat_setenv("CG_VK_PREBUILD_RESIDENCY", "0");
+    T_CHECK(!cg::residency_enabled(cfg, CG_MEM_IMPORT));
+    plat_setenv("CG_VK_PREBUILD_RESIDENCY", "");
+    cfg.cache_dir = nullptr;
+    T_CHECK(!cg::residency_enabled(cfg, CG_MEM_IMPORT));
+}
+
+void residency_tests(int pipelines) {
+    residency_default_test();
+    char path[256];
+    snprintf(path, sizeof path, "%s/t_core_vk_residency_%d_%llx_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp",
+             (int)getpid(), run_id(), pipelines);
+    const std::string source = std::string(path) + "/source", cache = std::string(path) + "/cache";
+    static uint8_t expected[64 * 256], recreated[64 * 256];
+    CgCoreFrameStats frame{};
+    plat_setenv("CG_VK_PREBUILD_RESIDENCY", "0");
+    CgCore *c = pull_core(pipelines, 0, 1, source.c_str(), CG_PREBUILD_OFF);
+    if (!c) {
+        plat_setenv("CG_VK_PREBUILD_RESIDENCY", "1");
+        return;
+    }
+    T_CHECK(pull_run(c, expected, &frame));
+    const std::string device = cg_core_device_id(c);
+    cg_core_destroy(c);
+
+    plat_setenv("CG_VK_PREBUILD_RESIDENCY", "1");
+    plat_setenv("CG_VK_HISTORY_HEADROOM_MB", "0");
+    c = pull_core(pipelines, 0, 0, cache.c_str(), CG_PREBUILD_OFF, 0, false);
+    T_CHECK(c != nullptr);
+    if (c) {
+        CgCorePrebuildStats cold{};
+        T_CHECK(cg_core_prebuild(c, (source + "/manifest.txt").c_str(), 1, &cold));
+        T_EQ_U64(cold.programs_built, 1);
+        T_EQ_U64(cold.pipelines_failed + cold.programs_failed, 0);
+        cg_core_present(c, nullptr, nullptr);
+        cg_core_stats(c, &frame, nullptr);
+        T_EQ_U64(frame.pipelines_ready, 0);
+        T_CHECK(pull_run(c, recreated, &frame));
+        T_CHECK(memcmp(expected, recreated, sizeof expected) == 0);
+        cg_core_destroy(c);
+    }
+    cg::ManifestData observed;
+    const std::string used = cache + "/pipeline-use-v1-" + device + ".txt";
+    T_EQ_U64(cg::manifest_read(used.c_str(), &observed), 1);
+    T_EQ_U64(observed.programs.size(), 1);
+    T_EQ_U64(observed.draws.size(), 2);
+    c = pull_core(pipelines, 0, 1, cache.c_str(), CG_PREBUILD_OFF, 0, false);
+    T_CHECK(c != nullptr);
+    if (c) {
+        CgCorePrebuildStats warm{};
+        T_CHECK(cg_core_prebuild(c, (cache + "/manifest.txt").c_str(), 1, &warm));   // only the usage manifest exists
+        T_EQ_U64(warm.programs_built, 1);
+        cg_core_present(c, nullptr, nullptr);
+        cg_core_stats(c, &frame, nullptr);
+        T_EQ_U64(frame.pipelines_ready, 1);
+        T_CHECK(pull_run(c, recreated, &frame));
+        T_CHECK(memcmp(expected, recreated, sizeof expected) == 0);
+        cg_core_destroy(c);
+    }
+    plat_setenv("CG_VK_HISTORY_HEADROOM_MB", "4294967294");
+    c = pull_core(pipelines, 0, 0, cache.c_str(), CG_PREBUILD_OFF, 0, false);
+    T_CHECK(c != nullptr);
+    if (c) {
+        T_CHECK(cg_core_prebuild(c, (cache + "/manifest.txt").c_str(), 1, nullptr));
+        cg_core_present(c, nullptr, nullptr);
+        cg_core_stats(c, &frame, nullptr);
+        T_EQ_U64(frame.pipelines_ready, 0);
+        T_CHECK(pull_run(c, recreated, &frame));
+        T_CHECK(memcmp(expected, recreated, sizeof expected) == 0);
+        cg_core_destroy(c);
+    }
+    plat_setenv("CG_VK_PREBUILD_RESIDENCY", "");
+    plat_setenv("CG_VK_HISTORY_HEADROOM_MB", "");
+}
+
 // ---- memory modes (gfx/core/README.md, "Memory")
 
 // The AUTO rule as the README states it, from the device the core made: unified memory (an integrated GPU, or a single
@@ -6460,8 +6544,11 @@ int main(void) {
     standin_tests(0);
     standin_tests(1);
     indirect_zero_index_test();
+    plat_setenv("CG_VK_PREBUILD_RESIDENCY", "0");   // exercise the shared driver cache
     prebuild_tests(0);
     prebuild_tests(1);
+    residency_tests(0);
+    residency_tests(1);
     transfers_versions(0);
     transfers_versions(1);
     buffer_readback();

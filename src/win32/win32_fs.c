@@ -2,6 +2,7 @@
 // From Orbitals runtime/platform/win32_fs.c, win32_sys.c and DKB Recomp runtime/platform/win32.c (see NOTICE.md).
 // Windows implementation of platform.h, files and the file system (the parts: win32_int.h).
 #include "win32_int.h"
+#include "platform_file_map.h"
 
 #include <io.h>
 #include <restartmanager.h>
@@ -324,6 +325,18 @@ const void *plat_file_map(PlatFile *f) {
     const void *v = map ? MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) : NULL;
     if (map) CloseHandle(map);   // the view keeps the mapping alive
     return v;
+}
+
+void *plat_file_map_write(PlatFile *f, size_t n) {
+    HANDLE map = CreateFileMappingW((HANDLE)f, NULL, PAGE_READWRITE, 0, 0, NULL);
+    void *v = map ? MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, n) : NULL;
+    if (map) CloseHandle(map);
+    return v;
+}
+
+void plat_file_unmap_write(void *data, size_t n) {
+    (void)n;
+    UnmapViewOfFile(data);
 }
 
 // ---- the host file system under the game's save data

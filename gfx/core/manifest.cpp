@@ -331,16 +331,24 @@ static bool write_stage(const std::string &path, const uint8_t hash[16], const S
     return false;
 }
 
-void manifest_program(Manifest *m, const Program *p, uint64_t first_ms) {
-    if (!m) return;
+bool manifest_store_stages(const char *dir, const Program *p, void (*log)(const char *)) {
+    if (!dir || !*dir) return false;
+    for (int s = 0; s < CG_PROG_SLOTS; s++)
+        if (p->st[s].present && !write_stage(stage_path(dir, p->stage_hash[s]), p->stage_hash[s], p->st[s], log))
+            return false;
+    return true;
+}
+
+std::string manifest_program_text(const Program *p) {
     std::string line = "P " + hex16(p->hash) + (p->depth_zero ? " 1" : " 0");
-    for (int s = 0; s < CG_PROG_SLOTS; s++) {
-        const StageBin &sb = p->st[s];
-        if (!sb.present) continue;
-        const auto *hash = p->stage_hash[s];
-        if (!write_stage(stage_path(m->dir, hash), hash, sb, m->log)) return;
-        line += " " + std::to_string(s) + ":" + hex16(hash);
-    }
+    for (int s = 0; s < CG_PROG_SLOTS; s++)
+        if (p->st[s].present) line += " " + std::to_string(s) + ":" + hex16(p->stage_hash[s]);
+    return line;
+}
+
+void manifest_program(Manifest *m, const Program *p, uint64_t first_ms) {
+    if (!m || !manifest_store_stages(m->dir.c_str(), p, m->log)) return;
+    std::string line = manifest_program_text(p);
     plat_mutex_lock(&m->m);
     m->programs += remember(m->lines, line, first_ms, &m->pending);
     plat_mutex_unlock(&m->m);

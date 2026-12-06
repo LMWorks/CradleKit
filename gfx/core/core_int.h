@@ -8,6 +8,7 @@
 
 #include <map>
 #include <memory>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -253,6 +254,8 @@ struct BuildEnv {
     int no_clear_fold;   // rule 9 off: a pass that only clears is kept
     int no_handles;   // rule 6 off: NVN 2's handles are not read, and a barrier ends a pass with a draw that has them
     SubmitSample *profile = nullptr;
+    bool (*prepare_scratch)(void *user) = nullptr;
+    void *scratch_user = nullptr;
 };
 struct Schedule {
     std::vector<Pass> passes;
@@ -479,6 +482,9 @@ struct PoolRetireStats {
     size_t pending, peak;
 };
 
+bool residency_enabled(const CgCoreConfig &cfg, CgMemMode mode);
+std::string residency_usage_path(const CgCoreConfig &cfg, const char *device);
+
 struct Backend {
     const char *name;
     void *self;
@@ -495,6 +501,7 @@ struct Backend {
     int (*read_image)(void *self, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
                       uint64_t row_bytes, uint64_t img_bytes);
     void (*pool_add)(void *self, uint64_t addr, uint64_t size, uint32_t flags, void *prepared);   // prepared: NULL or pool_prepare's
+    bool (*scratch_prepare)(void *self, uint64_t address, uint64_t size);
     void *(*pool_prepare)(void *self, uint64_t addr, uint64_t size, uint32_t flags);   // NULL: none
     uint64_t (*pool_remove_fence)(void *self, uint64_t addr);
     void (*pool_remove)(void *self, uint64_t addr, uint64_t fence);   // fence UINT64_MAX: all work submitted
@@ -524,12 +531,14 @@ struct Backend {
     int fs_guard_by_blend;  // pixel stages' NaN guard only on the targets a pipeline blends (ProgramsConfig)
     // The prebuild (core.cpp): the pipelines (and stand-ins) a draw of program p with state k asks for, built (sync)
     // or queued; counted into the stats. NULL: a back end without pipelines
-    bool (*prebuild_draw)(void *self, Program *p, const DrawKey &k, int sync);
+    bool (*prebuild_draw)(void *self, Program *p, const DrawKey &k, int sync, bool cold);
     void (*pipe_stats)(void *self, PipeStats *real, PipeStats *standins);   // zeros where there are none
     const char *(*device_id)(void *self);   // the device and driver in cache file names
     void (*set_programs)(void *self, Programs *ps);   // the core's programs (the pipeline builds look them up)
     // shader objects: stages made from the core's kept binaries, compiled (NULL: none)
     void (*object_stats)(void *self, uint64_t *cached, uint64_t *compiled);
+    void (*stop_programs)(void *self);
+    void (*checkpoint_usage)(void *self);
     void (*mem_info)(void *self, CgCoreMemInfo *out);   // the memory mode in effect and the pools (cg_core_mem_info)
     // Virtual pools: [vaddr, vaddr + size) of m (the core's, which outlives the back end's use of it) changed its
     // mapping; the guest page table follows. NULL: none

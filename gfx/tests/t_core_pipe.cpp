@@ -99,7 +99,12 @@ void cache_and_faults(const char *dir) {
     T_EQ_U64(st.cache_misses, 1);
     T_EQ_U64(st.sync_builds, 1);
     T_CHECK(st.waits >= 1);
+    // A stale file with this writer's temporary name must not block the cache save.
+    const std::string tmp = std::string(dir) + "/pipelines-test-driver.bin." + std::to_string(plat_process_id()) +
+                            "." + std::to_string(plat_thread_id()) + ".tmp";
+    T_CHECK(plat_file_write(tmp.c_str(), "stale", 5));
     pipelines_free(ps);
+    T_CHECK(!plat_file_exists(tmp.c_str()));
     // a run that went down while it built program 11's pipeline (its marker left behind)
     PipeDesc c = a;
     c.program = 11;
@@ -112,12 +117,26 @@ void cache_and_faults(const char *dir) {
     ps = pipelines_new(be, dir, "test-driver", quiet);
     T_CHECK(pipelines_cache_data(ps, &n) != nullptr && n == 13);   // the last run's cache bytes
     T_CHECK(pipelines_get(ps, c, 1) == nullptr);                   // never built again
+    uint8_t stages[32] = {};
+    T_CHECK(pipelines_cold_begin(ps, pipeline_key(c, stages), c) == PrebuildPipeline::Faulted);
     st = pipelines_stats(ps);
-    T_EQ_U64(st.faulted, 1);
+    T_EQ_U64(st.faulted, 2);
     T_EQ_U64(builds, 0);
     T_CHECK(pipelines_get(ps, a, 1) != nullptr);
     pipelines_free(ps);
     T_CHECK(access(marker, F_OK) != 0);
+
+    // A live residency build writes a stable marker, so changing program IDs cannot hide its fault.
+    const auto stable = pipeline_key(c, stages);
+    f = fopen(marker, "w");
+    fprintf(f, "%016llx %016llx\n", (unsigned long long)pipe_hash(c),
+            (unsigned long long)(stable[0] ^ stable.back()));
+    fclose(f);
+    c.program++;
+    ps = pipelines_new(be, dir, "test-driver", quiet, 1);
+    T_CHECK(pipelines_cold_begin(ps, pipeline_key(c, stages), c) == PrebuildPipeline::Faulted);
+    T_CHECK(pipelines_get(ps, c, 1, stages) == nullptr);
+    pipelines_free(ps);
 }
 
 // Stand-ins: every vertex layout of a key has one stand-in, which is not the real pipeline of any layout; their
@@ -141,7 +160,7 @@ void standins(const char *dir) {
     PipeBackend be = {nullptr, fake_build, fake_destroy, fake_save};
     lines.clear();
     Pipelines *real = pipelines_new(be, dir, "test-standins", keep);
-    Pipelines *st = pipelines_new(be, dir, "test-standins-standins", keep, 1);
+    Pipelines *st = pipelines_new(be, dir, "test-standins-standins", keep, 1, false);
     pipelines_set_standins(real, st);
     T_CHECK(pipelines_get(st, sa, 1) != nullptr);     // (with sync: built here)
     T_CHECK(pipelines_get(st, sb, 1) == pipelines_get(st, sa, 1));
@@ -193,6 +212,43 @@ void front(const char *dir) {
     pipelines_drop_program(ps, 21);
     T_CHECK(pipelines_get_front(ps, f, a, 1) == (void *)(uintptr_t)0x1015);
     T_CHECK(builds == 3);                                            // dropped: built again, the old one not reused
+    uint8_t stages[32] = {};
+    PipeDesc cold = a;
+    cold.program = 23;
+    const auto warmed = pipeline_key(cold, stages);
+    T_CHECK(pipelines_cold_begin(ps, warmed, cold) == PrebuildPipeline::Build);
+    pipelines_cold_result(ps, warmed, (void *)(uintptr_t)0x1017, 0, 1);
+    T_CHECK(pipelines_get_front(ps, f, cold, 0, stages) == (void *)(uintptr_t)0x1017);
+    T_CHECK(pipelines_get_front(ps, f, cold, 0, stages) == (void *)(uintptr_t)0x1017);
+    T_EQ_U64(builds, 4);
+    T_EQ_U64(pipelines_stats(ps).restored, 1);
+    T_CHECK(pipelines_cold_begin(ps, warmed, cold) == PrebuildPipeline::AlreadyRequested);
+
+    struct Request {
+        Pipelines *ps;
+        PipeDesc desc;
+        const uint8_t *stages;
+        void *result = nullptr;
+    } request{ps, cold, stages};
+    request.desc.program = 24;
+    const auto racing = pipeline_key(request.desc, stages);
+    // Make this a distinct normalized state even though the shader key is reused.
+    request.desc.stride[0]++;
+    const auto separate = pipeline_key(request.desc, stages);
+    T_CHECK(racing != separate);
+    T_CHECK(pipelines_cold_begin(ps, separate, request.desc) == PrebuildPipeline::Build);
+    PlatThread *thread = plat_thread_new([](void *user) {
+        auto &r = *static_cast<Request *>(user);
+        r.result = pipelines_get(r.ps, r.desc, 0, r.stages);
+    }, &request, "prebuild-request");
+    T_CHECK(thread);
+    for (int n = 0; thread && !pipelines_stats(ps).prebuild_waits && n < 1000; n++) plat_sleep_ms(1);
+    T_EQ_U64(pipelines_stats(ps).prebuild_waits, 1);
+    void *handed_off = (void *)(uintptr_t)0x2099;
+    pipelines_cold_result(ps, separate, handed_off, 0, 1);
+    if (thread) plat_thread_join(thread);
+    T_CHECK(request.result == handed_off);
+    T_EQ_U64(builds, 4);
     PipeDesc c = a;
     c.program = 22;
     for (int i = 0; i < 2000; i++) {                                 // many keys through the same slots

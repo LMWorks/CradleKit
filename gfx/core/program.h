@@ -11,7 +11,7 @@ namespace cg_shader { class TranslationCache; }
 
 namespace cg {
 
-enum { PROG_PENDING = 0, PROG_READY = 1, PROG_FAILED = 2 };
+enum { PROG_PENDING = 0, PROG_READY = 1, PROG_FAILED = 2, PROG_DEFERRED = 3 };
 
 struct StageBin {
     uint8_t present = 0;
@@ -38,6 +38,11 @@ struct Program {
     uint32_t id;
     uint64_t manifest_ms = UINT64_MAX;   // time supplied to the build worker
     bool guest_registered = false;
+    bool temporary = false;
+    bool restore = false;          // the first request must restore a released program
+    bool preload = false;          // registered by startup warmup instead of the guest
+    bool counted = false;          // speculative builds enter the frame counters only after adoption
+    bool archived = false;
     // The program's identity across runs and devices (the manifest's): a hash of its stages' keys (cg_shader_key) and
     // the depth mode it is translated for (taken when it is added: cradlegfx/core.h's cg_core_depth_mode)
     uint8_t hash[16];
@@ -97,18 +102,24 @@ struct ProgramsConfig {
     void (*log)(const char *line);
     cg_shader::TranslationCache *cache;
     Manifest *manifest;      // each program is recorded there before its build (NULL: none)
+    const char *residency_dir = nullptr;
 };
 struct Programs;
 Program *programs_texel_variant(Programs *ps, Program *base, const std::string &classes);
 Programs *programs_new(const ProgramsConfig &cfg);
+void programs_stop(Programs *ps);
 void programs_free(Programs *ps);
+Program *programs_prebuild(Programs *ps, const CgStageCode *stages, int n, int depth_zero, uint64_t first_ms,
+                           bool speculative, bool *already_warmed = nullptr);
+void programs_end_prebuild(Programs *ps, Program *p);
+uint64_t programs_restored(Programs *ps);
 // A program of these stages: the one already added with the same stages and depth mode (programs are kept until the
 // core goes), else a new one queued for the build thread. depth_zero < 0: the current depth mode
 uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_zero = -1,
                       const uint64_t *replay_ms = nullptr);
 void programs_release(Programs *ps, uint32_t id);
 // The summaries by id for the pass builder (pointers stay valid until programs_free)
-void programs_summaries(Programs *ps, std::vector<const ProgramSummary *> &out);
+void programs_summaries(Programs *ps, std::vector<const ProgramSummary *> &out, uint64_t &revision);
 Program *programs_get(Programs *ps, uint32_t id, SubmitMetric caller = SM_LOOKUP_OTHER);
 // sync: build it now on this thread if it is still pending (replays, shots)
 extern const bool submit_fast_path;

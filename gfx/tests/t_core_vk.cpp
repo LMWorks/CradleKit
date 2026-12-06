@@ -3155,11 +3155,12 @@ void pull_scene(CgCore *c, uint32_t prog, PullMode mode = PULL_DIRECT) {
 }
 
 CgCore *pull_core(int pipelines, int only, int sync, const char *cache,
-                  CgPrebuildMode prebuild = CG_PREBUILD_DEFAULT, uint64_t until_ms = 0) {
+                  CgPrebuildMode prebuild = CG_PREBUILD_DEFAULT, uint64_t until_ms = 0, bool collect_manifest = true) {
     CgCoreConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = sync, cfg.pipelines = pipelines, cfg.standin_only = only;
     cfg.cache_dir = cache;
+    cfg.no_manifest = !collect_manifest;
     cfg.prebuild = prebuild, cfg.prebuild_until_ms = until_ms;
     CgCoreHost hst = {nullptr, written, quiet};
     const char *why = "";
@@ -3324,7 +3325,7 @@ void prebuild_tests(int pipelines) {
         }
         return stats;
     };
-    c = pull_core(pipelines, 0, 1, run.c_str());
+    c = pull_core(pipelines, 0, 1, run.c_str(), CG_PREBUILD_DEFAULT, 0, false);
     T_CHECK(c != nullptr);
     if (c) {
         const auto stats = wait_for_prebuild(c);

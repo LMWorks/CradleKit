@@ -893,6 +893,7 @@ static void submit_profile_frame(CgCore *c) {
         "set0_pushes_emitted", "set0_push_writes_emitted",
         "set0_allocated", "set0_allocated_writes", "set0_allocated_repeated_writes", "set0_allocated_identical",
         "update_copies", "update_bytes", "update_readbacks", "update_groups_eligible", "update_copies_elidable",
+        "manifest_draw_key_checks", "manifest_draw_collection_disabled",
         "handle_word_loads", "handle_pool_searches", "handle_same_pool",
         "parts", "part_work", "part_work_peak", "part_encode_peak_ms",
         "part_pass_cuts", "part_in_pass_cuts", "part_staging_cuts", "part_cuts_240", "part_cuts_512", "part_cuts_1024",

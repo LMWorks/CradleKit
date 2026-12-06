@@ -1158,7 +1158,12 @@ DrawKey draw_key(Enc &e, const Program *p, int prim, int store_restart) {
 // The manifest's line for this draw's state when the state changed since the last one recorded (k: the key when the
 // draw made it already)
 void record(Enc &e, const Program *p, int prim, int store_restart, const DrawKey *k) {
-    if (!e.b->manifest || (e.recorded_gen == e.rec_gen && e.recorded_prog == p->id && e.recorded_prim == prim)) return;
+    if (!e.b->manifest) {
+        if (e.profile) e.profile->value[SM_MANIFEST_DRAW_DISABLED]++;
+        return;
+    }
+    if (e.recorded_gen == e.rec_gen && e.recorded_prog == p->id && e.recorded_prim == prim) return;
+    if (e.profile) e.profile->value[SM_MANIFEST_DRAW_CHECKS]++;
     e.recorded_gen = e.rec_gen, e.recorded_prog = p->id, e.recorded_prim = prim;
     if (k) manifest_draw(e.b->manifest, p->hash, *k);
     else manifest_draw(e.b->manifest, p->hash, draw_key(e, p, prim, store_restart));

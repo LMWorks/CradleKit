@@ -551,7 +551,8 @@ records milliseconds since the manifest opened, at guest program registration or
 minimum is appended. Older readers ignore the comments. Untimed entries acquire times when observed in play.
 Replay preserves the recorded times, including unknown ones. Programs are written by the build thread,
 draw states by the drawing thread when the bound state changed (a lookup), written at a present at most once a second.
-`no_manifest` (hos `CORE_MANIFEST=0`) turns it off.
+`CgCoreConfig.no_manifest` disables collection for a direct core caller. HOS collects by default. Set `CORE_MANIFEST=0` to disable collection.
+Prebuild can still read an existing manifest. The translation and shader object caches operate independently. The submit profile counts draw-key checks and draw sites with collection disabled.
 
 The translation cache stores successful SPIR-V and reflection under `<cache_dir>/translations-v2`. Entries are
 keyed by the guest stage, translator version and switches, GPU capabilities, stage options and answers. Corrupt,

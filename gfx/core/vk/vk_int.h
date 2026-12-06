@@ -634,7 +634,7 @@ struct Vk {
     Alloc pool_dummy_a;
     Alloc pool_tag_alloc{};
     VkBuffer pool_tag_buf = VK_NULL_HANDLE;
-    VkBufferView pool_tags[3]{};
+    VkBufferView pool_tags[CG_SHADER_TEXEL_CLASS_VIEWS]{};
     VkBufferView pool_dummy_texel = VK_NULL_HANDLE, pool_dummy_storage_texel = VK_NULL_HANDLE;
     struct TexelViewKey {
         uint64_t addr, size;

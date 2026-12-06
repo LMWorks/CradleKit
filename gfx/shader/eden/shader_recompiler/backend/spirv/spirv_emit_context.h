@@ -60,6 +60,7 @@ struct TextureBufferDefinition {
 };
 
 struct ImageBufferDefinition {
+    bool dynamic_type{};
     Id id;
     Id image_type;
     Id pointer_type;
@@ -264,6 +265,7 @@ public:
     Id output_u32{};
 
     Id pooled_texel_fetch{}, pooled_texel_sparse{}, pooled_texel_size{};
+    Id pooled_texel_read{}, pooled_texel_sparse_read{}, pooled_texel_write{};
     // (cradlekit) descriptor pools (Profile::texture_pools): the samplers' runtime array and its element pointer type,
     // and each pool variable by binding and element type (aliases of one binding with different image types)
     Id pool_samplers{};

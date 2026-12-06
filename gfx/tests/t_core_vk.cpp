@@ -4963,6 +4963,65 @@ void mirror_spirv_ranges_test() {
     T_CHECK(analyze().physical);
 }
 
+void typeless_storage_texels_test() {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1;
+    const CgCoreHost host{nullptr, written, quiet};
+    const char *why = nullptr;
+    CgCore *c = cg_core_create(&cfg, &host, &why);
+    T_CHECK(c);
+    if (!c) return;
+    T_CHECK(cg_core_pool_add(c, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE));
+    constexpr uint32_t formats[] = {0xa, 0xb, 0xc};   // R32F, R32UI, R32I
+    constexpr uint32_t values[] = {0x3fc00000, 0xfedcba98, 0xf1234567};
+    constexpr uint64_t base = 3 << 20, stride = 256;
+    for (uint32_t i = 0; i < std::size(formats); ++i) {
+        memcpy(mem + base + 2 * i * stride, &values[i], sizeof values[i]);
+        for (unsigned dst = 0; dst < 2; ++dst) {
+            CgImage texel{};
+            texel.addr = A(base + (2 * i + dst) * stride);
+            texel.size = 16, texel.format = formats[i], texel.target = 10;
+            texel.width = 4, texel.height = texel.depth = texel.layers = texel.levels = 1;
+            const auto view = whole();
+            cg_core_texture(c, 16 + 2 * i + dst, &texel, &view);
+        }
+    }
+    // SULD.P.1D_BUFFER.R R0, [RZ], c[0][0x30]; SUST.P.1D_BUFFER.R [RZ], R0, c[0][0x34].
+    Stage cs = make_compute({
+        {0xb97ull | G7 | RZ << 24 | (0x30ull / 4) << 40 | 1ull << 61, 1ull << 8 | 7ull << 17},
+        {0xb9bull | G7 | RZ << 24 | (0x34ull / 4) << 40 | 1ull << 61, 1ull << 8},
+    }, 0);
+    const uint32_t one = 1;
+    memcpy(cs.ctl.data() + 0x58, &one, sizeof one);
+    const CgStageCode code{CG_STAGE_CS, cs.ctl.data(), cs.code.data(), (uint32_t)cs.code.size(), (uint32_t)cs.ctl.size()};
+    const uint32_t program = cg_core_program(c, &code, 1);
+    T_CHECK(program);
+    r.start();
+    auto *p = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    p->program = program, p->stages = CG_PROGRAM_COMPUTE;
+    for (uint32_t i = 0; i < std::size(formats); ++i) {
+        auto *bank = r.put<CgRecConst>(CG_REC_CONST, 0x40);
+        bank->stage = CG_STAGE_CS, bank->bank = 0, bank->size = 0x40;
+        const uint32_t handles[] = {16 + 2 * i, 17 + 2 * i};
+        memcpy((uint8_t *)(bank + 1) + 0x30, handles, sizeof handles);
+        auto *d = r.put<CgRecDispatch>(CG_REC_DISPATCH);
+        d->x = d->y = d->z = 1;
+        auto *copy = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+        copy->src = A(base + (2 * i + 1) * stride);
+        copy->dst = A(base + 6 * stride + i * sizeof(uint32_t));
+        copy->size = sizeof(uint32_t);
+    }
+    submit(c);
+    for (uint32_t i = 0; i < std::size(formats); ++i) {
+        uint32_t actual;
+        memcpy(&actual, mem + base + 6 * stride + i * sizeof actual, sizeof actual);
+        T_EQ_U64(actual, values[i]);
+    }
+    cg_core_destroy(c);
+}
+
 void mirror_texel_dispatch_test() {
     constexpr uint64_t page = 4096;
     alignas(4096) static uint8_t guest[8 * page];
@@ -6303,6 +6362,7 @@ int main(void) {
     failed_batch_submit_test();
     mirror_journal_test();
     mirror_spirv_ranges_test();
+    typeless_storage_texels_test();
     mirror_texel_dispatch_test();
     mirror_texel_uniform_test();
     mirror_thread_log_test();

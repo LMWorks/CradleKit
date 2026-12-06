@@ -241,9 +241,13 @@ enum {
     CG_SHADER_POOL_TEXEL = 10,           // VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
     CG_SHADER_POOL_STORAGE = 11,         // + CG_SHADER_POOL_VIEW_1D .. _3D: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
     CG_SHADER_POOL_STORAGE_TEXEL = 16,   // VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
-    CG_SHADER_POOL_TEXEL_CLASS = 17,     // R32_UINT view of 1, 2 or 3 elements
+    CG_SHADER_POOL_TEXEL_CLASS = 17,     // R32_UINT view whose size encodes the sampled and storage classes
     CG_SHADER_POOL_BINDINGS = 18,
 };
+// The texel class view has one element more than the tag. The low two bits hold the sampled class
+// (0 float, 1 signed, 2 unsigned). The next two hold the storage class (0 unbound, otherwise 1 + sampled class).
+enum { CG_SHADER_TEXEL_CLASS_SHIFT = 2, CG_SHADER_TEXEL_CLASS_VIEWS = 16 };
+
 enum { CG_SHADER_POOL_VIEW_1D = 0, CG_SHADER_POOL_VIEW_1D_ARRAY, CG_SHADER_POOL_VIEW_2D, CG_SHADER_POOL_VIEW_2D_ARRAY,
        CG_SHADER_POOL_VIEW_3D, CG_SHADER_POOL_VIEW_CUBE, CG_SHADER_POOL_VIEW_CUBE_ARRAY, CG_SHADER_POOL_VIEW_2D_MS,
        CG_SHADER_POOL_VIEW_2D_MS_ARRAY, CG_SHADER_POOL_VIEWS };

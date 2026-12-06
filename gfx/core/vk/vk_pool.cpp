@@ -261,11 +261,11 @@ int vk_pool_init(Vk *v, const char **why) {
         *why = "the pools' descriptor set could not be allocated";
         return 0;
     }
-    // The tag view's element count encodes float (1), signed (2), or unsigned (3).
-    v->pool_tag_buf = vk_buffer(v, 12, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
+    // The tag view carries both numeric classes and the presence of a real storage view.
+    v->pool_tag_buf = vk_buffer(v, sizeof(uint32_t) * std::size(v->pool_tags), VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &v->pool_tag_alloc);
     if (!v->pool_tag_buf) { *why = "no texel class buffer"; return 0; }
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < std::size(v->pool_tags); ++i) {
         VkBufferViewCreateInfo ci = {VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, nullptr, 0,
                                      v->pool_tag_buf, VK_FORMAT_R32_UINT, 0, 4ull * (i + 1)};
         if (vkCreateBufferView(v->dev, &ci, nullptr, &v->pool_tags[i])) {
@@ -413,11 +413,12 @@ static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t 
         }
         wr.texel(v, CG_SHADER_POOL_TEXEL, id, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, tv ? tv : v->pool_dummy_texel);
         wr.texel(v, CG_SHADER_POOL_STORAGE_TEXEL, id, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, sv ? sv : v->pool_dummy_storage_texel);
+        const uint32_t type = vk_format(t->img.format) == VK_FORMAT_S8_UINT ? 2 : format_color_type(t->img.format);
+        const uint32_t tag = (tv ? type : 0) | (sv ? (type + 1) << CG_SHADER_TEXEL_CLASS_SHIFT : 0);
+        if (tag) wr.texel(v, CG_SHADER_POOL_TEXEL_CLASS, id, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, v->pool_tags[tag]);
         if (tv) {
-            const int type = vk_format(t->img.format) == VK_FORMAT_S8_UINT ? 2 : format_color_type(t->img.format);
             if (id >= v->texel_classes.size()) v->texel_classes.resize(id + 1);
             v->texel_classes[id] = (uint8_t)(1 + type);
-            if (type) wr.texel(v, CG_SHADER_POOL_TEXEL_CLASS, id, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, v->pool_tags[type]);
         }
         if (!tv) v->pool_unsupported++;
         v->pool_tex_key[id] = pool_entry_key(t);

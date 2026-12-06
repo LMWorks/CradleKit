@@ -1060,6 +1060,16 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id co
         LOG_WARNING(Shader_SPIRV, "Typeless image read not supported by host");
         return ctx.ConstantNull(ctx.U32[4]);
     }
+    if (info.type == TextureType::Buffer && ctx.image_buffers.at(info.descriptor_index).dynamic_type) {
+        const Id handle = index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index);
+        if (auto* sparse = inst->GetAssociatedPseudoOperation(IR::Opcode::GetSparseFromOp)) {
+            const Id pair = ctx.OpFunctionCall(ctx.TypeStruct(ctx.U1, ctx.U32[4]), ctx.pooled_texel_sparse_read, handle, coords);
+            sparse->SetDefinition(ctx.OpCompositeExtract(ctx.U1, pair, 0U));
+            sparse->Invalidate();
+            return ctx.OpCompositeExtract(ctx.U32[4], pair, 1U);
+        }
+        return ctx.OpFunctionCall(ctx.U32[4], ctx.pooled_texel_read, handle, coords);
+    }
     const auto [image, is_integer] = Image(ctx, index, info);
     const Id result_type{is_integer ? ctx.U32[4] : ctx.F32[4]};
     Id color{Emit(&EmitContext::OpImageSparseRead, &EmitContext::OpImageRead, ctx, inst,
@@ -1072,6 +1082,14 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id co
 
 void EmitImageWrite(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords, Id color) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    if (info.type == TextureType::Buffer && ctx.image_buffers.at(info.descriptor_index).dynamic_type) {
+        const Id handle = index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index);
+        ctx.GuardPoolAccess({}, info, index, [&] {
+            ctx.OpFunctionCall(ctx.void_id, ctx.pooled_texel_write, handle, coords, color);
+            return Id{};
+        });
+        return;
+    }
     ctx.GuardPoolAccess({}, info, index, [&] {
         const auto [image, is_integer] = Image(ctx, index, info);
         ctx.OpImageWrite(image, coords, is_integer ? color : ctx.OpBitcast(ctx.F32[4], color));

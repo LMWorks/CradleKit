@@ -14,6 +14,11 @@
 extern "C" {
 #endif
 
+// The arena must still own the freed span exclusively. Discard preserves its guest address and protections.
+void hos_mem_discard(uint64_t addr, uint64_t size);
+// Call before returning a span from the same arena for allocation, including splits and in-place growth.
+void hos_mem_discard_reuse(uint64_t addr, uint64_t size);
+
 enum { HOS_SWITCH = 1, HOS_SWITCH2 = 2 };
 
 // What --probe-loader expects of one module after relocation (measured once on the game's own files): relocation counts

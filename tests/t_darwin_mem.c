@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "platform.h"
+#include "platform_discard.h"
 #include "t.h"
 
 #define KB 1024ull
@@ -109,6 +110,43 @@ static void decommit(void) {
     T_CHECK(all_zero(a, n));
     T_EQ_U64(state(a, a + n, &end), (uint64_t)PLAT_PROT_RW);
     T_EQ_U64(end, a + n);
+    T_CHECK(plat_mem_decommit(a, n));
+}
+
+static void discard(void) {
+    uint64_t a = R1 + 2 * MB, n = 12 * HPG, calls, bytes, end;
+    T_CHECK(plat_mem_commit(a, n));
+    memset((void *)(uintptr_t)a, 0x5a, n);
+    T_CHECK(plat_mem_decommit(a + 7 * HPG, HPG));
+    T_CHECK(plat_mem_protect(a + 9 * HPG + PG, PG, PLAT_PROT_READ));
+    PlatDiscardPin *first = plat_mem_discard_pin(a + 4 * HPG - 1, 2);
+    PlatDiscardPin *second = plat_mem_discard_pin(a + 4 * HPG + 1, HPG);
+    T_CHECK(first && second);
+    // Three runs: pages 2, 6 and 8. Page 9 is partly read-only. Pages 0/11 are
+    // partial edges and pages 1/10 are the allocator margins.
+    plat_mem_discard(a + PG, n - 2 * PG, &calls, &bytes);
+    T_EQ_U64(calls, 3);
+    T_EQ_U64(bytes, 3 * HPG);
+    T_CHECK(at(a + HPG)[0] == 0x5a && at(a + 10 * HPG)[0] == 0x5a);
+    T_CHECK(at(a + 3 * HPG)[0] == 0x5a && at(a + 5 * HPG)[0] == 0x5a);
+    T_EQ_U64(state(a + 7 * HPG, a + 8 * HPG, &end), (uint64_t)PLAT_MEM_RESERVED);
+    T_EQ_U64(state(a + 9 * HPG + PG, a + 10 * HPG, &end), PLAT_PROT_READ);
+    plat_mem_discard_unpin(first);
+    // The overlapping pin still excludes pages 4 and 5.
+    plat_mem_discard(a + 2 * HPG, 5 * HPG, &calls, &bytes);
+    T_EQ_U64(calls, 1);
+    T_EQ_U64(bytes, HPG);
+    plat_mem_discard_unpin(second);
+    plat_mem_discard(a + 2 * HPG, 5 * HPG, &calls, &bytes);
+    T_EQ_U64(calls, 1);
+    T_EQ_U64(bytes, 3 * HPG);
+    plat_mem_discard_reuse(a + 3 * HPG + PG, 3 * HPG - PG);
+    T_CHECK(at(a + 4 * HPG)[0] == 0x5a || !at(a + 4 * HPG)[0]);
+    at(a + 4 * HPG)[0] = 0x11;
+    T_CHECK(at(a + 4 * HPG)[0] == 0x11);
+    plat_mem_discard(UINT64_MAX - HPG, n, &calls, &bytes);
+    T_EQ_U64(calls, 0);
+    T_EQ_U64(bytes, 0);
     T_CHECK(plat_mem_decommit(a, n));
 }
 
@@ -315,6 +353,7 @@ int main(void) {
     reserve();
     guest_pages();
     decommit();
+    discard();
     write_watch();
     reserve_in();
     hooks_retry();

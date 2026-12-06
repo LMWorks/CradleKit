@@ -25,6 +25,7 @@
 
 #include "platform.h"
 #include "linux_int.h"
+#include "mem_discard.h"
 
 // The write-watch ABI of Linux 6.7 (uapi linux/fs.h and linux/userfaultfd.h), for headers older than it: the release
 // builds against the Steam Runtime's 5.10 headers and runs on newer kernels. The kernel refuses what it lacks at run time.
@@ -214,6 +215,19 @@ int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end) {
     while ((i + 1) * PG < lim && pstate[i + 1] == v) i++;
     *end = (i + 1) * PG < lim ? (i + 1) * PG : lim;
     return v == PS_FREE ? PLAT_MEM_FREE : v == PS_RESERVED ? PLAT_MEM_RESERVED : v - PS_NONE;
+}
+
+// The HOS caller holds its mapping lock throughout the scan and advice.
+void plat_mem_discard_anon(uint64_t lo, uint64_t hi, uint64_t page, uint64_t *calls, uint64_t *bytes) {
+    for (uint64_t end; lo < hi; lo = end) {
+        int state = plat_mem_state(lo, hi, &end);
+        uint64_t start = (lo + page - 1) & ~(page - 1), finish = end & ~(page - 1);
+        if (state == PLAT_PROT_RW && start < finish &&
+            !madvise((void *)(uintptr_t)start, (size_t)(finish - start), MADV_DONTNEED)) {
+            ++*calls;
+            *bytes += finish - start;
+        }
+    }
 }
 
 // The kernel's own writes into watched pages clear their write protection like ours (platform.h): nothing to do.

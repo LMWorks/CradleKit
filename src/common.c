@@ -3,10 +3,16 @@
 // initialisation, events, the clean-up of torn atomic writes, the clipboard hook and the operations-in-flight recorder.
 // Every OS shares them.
 #include <stdio.h>
+#include <stdlib.h>
+#if defined(__APPLE__) || defined(__linux__)
+#include <unistd.h>
+#endif
 #include <string.h>
 
 #include "platform.h"
 #include "platform_file_map.h"
+#include "platform_discard.h"
+#include "mem_discard.h"
 
 // ---- recursive mutex: owner is the holder's thread id (0 when free); only the holder writes depth.
 
@@ -369,4 +375,87 @@ void plat_op_totals(PlatOpTotal out[PLAT_OP_ROLES][PLAT_OP_N]) {
             out[r][k].ns = (uint64_t)__atomic_exchange_n(&op_tot[r][k][1], 0, __ATOMIC_RELAXED);
             out[r][k].max_ns = (uint64_t)__atomic_exchange_n(&op_tot[r][k][2], 0, __ATOMIC_RELAXED);
         }
+}
+
+// Guest discard and GPU ownership. Registration and advice share a lock; no GPU or HOS call runs under it.
+#if defined(__APPLE__) || defined(__linux__)
+struct PlatDiscardPin {
+    uint64_t lo, hi;
+    PlatDiscardPin *next;
+};
+static PlatMutex discard_lock = PLAT_MUTEX_INIT;
+static PlatDiscardPin *discard_pins;   // sorted by start
+static int discard_pin_failed;         // fail closed if a GPU owner could not be recorded
+
+static uint64_t discard_page(void) { return (uint64_t)getpagesize(); }
+#endif
+
+void plat_mem_discard_reuse(uint64_t addr, uint64_t size) {
+#ifdef __APPLE__
+    uint64_t mask = discard_page() - 1;
+    if (size && size <= UINT64_MAX - addr && addr + size <= UINT64_MAX - mask)
+        plat_mem_reuse_anon(addr & ~mask, (addr + size + mask) & ~mask);
+#else
+    (void)addr; (void)size;
+#endif
+}
+
+PlatDiscardPin *plat_mem_discard_pin(uint64_t addr, uint64_t size) {
+#if defined(__APPLE__) || defined(__linux__)
+    uint64_t mask = discard_page() - 1;
+    if (!addr || !size || size > UINT64_MAX - addr || addr + size > UINT64_MAX - mask) return NULL;
+    PlatDiscardPin *pin = malloc(sizeof *pin);
+    plat_mutex_lock(&discard_lock);
+    if (pin) {
+        pin->lo = addr & ~mask;
+        pin->hi = (addr + size + mask) & ~mask;
+        PlatDiscardPin **at = &discard_pins;
+        while (*at && (*at)->lo < pin->lo) at = &(*at)->next;
+        pin->next = *at;
+        *at = pin;
+    } else discard_pin_failed = 1;
+    plat_mem_discard_reuse(addr, size);
+    plat_mutex_unlock(&discard_lock);
+    return pin;
+#else
+    (void)addr; (void)size;
+    return NULL;
+#endif
+}
+
+void plat_mem_discard_unpin(PlatDiscardPin *pin) {
+#if defined(__APPLE__) || defined(__linux__)
+    if (!pin) return;
+    plat_mutex_lock(&discard_lock);
+    PlatDiscardPin **at = &discard_pins;
+    while (*at != pin) at = &(*at)->next;
+    *at = pin->next;
+    plat_mutex_unlock(&discard_lock);
+    free(pin);
+#else
+    (void)pin;
+#endif
+}
+
+void plat_mem_discard(uint64_t addr, uint64_t size, uint64_t *calls, uint64_t *bytes) {
+    *calls = *bytes = 0;
+#if defined(__APPLE__) || defined(__linux__)
+    uint64_t page = discard_page(), mask = page - 1;
+    if (size < 3 * page || size > UINT64_MAX - addr) return;
+    uint64_t lo = ((addr + mask) & ~mask) + page;
+    uint64_t hi = ((addr + size) & ~mask) - page;
+    if (lo >= hi) return;
+    plat_mutex_lock(&discard_lock);
+    if (!discard_pin_failed) {
+        for (PlatDiscardPin *p = discard_pins; p && lo < hi && p->lo < hi; p = p->next) {
+            if (p->hi <= lo) continue;
+            if (lo < p->lo) plat_mem_discard_anon(lo, p->lo, page, calls, bytes);
+            lo = p->hi;
+        }
+        if (lo < hi) plat_mem_discard_anon(lo, hi, page, calls, bytes);
+    }
+    plat_mutex_unlock(&discard_lock);
+#else
+    (void)addr; (void)size;
+#endif
 }

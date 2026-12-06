@@ -4,6 +4,7 @@
 // Everything above the schedule is the core's (core_int.h).
 #pragma once
 #define VK_NO_PROTOTYPES
+#include "platform_discard.h"
 #include <vulkan/vulkan.h>
 
 #include <atomic>
@@ -127,6 +128,7 @@ struct PoolBuf {
                          // not counted by the sub-allocator: never through vk_free)
     int need_full = 0;   // every page goes up once buf is materialized (a copy only)
     int kind = POOL_COPY;     // POOL_*: a copy, or the guest pages (imported, or a placed map over them)
+    PlatDiscardPin *discard_pin = nullptr;  // held through retirement and spare caching
     uint64_t lo = 0, hi = 0;  // imported or placed: the host pages [lo, hi) the memory covers (buf bound at addr - lo)
     // Its copy could not be made at Vk::mem_free_gen == fail_gen - 1 (0: never failed): not tried again until memory
     // is freed (an image destroyed, a pool removed, device memory returned), so a pool that does not fit does not

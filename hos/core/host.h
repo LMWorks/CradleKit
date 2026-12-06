@@ -205,6 +205,7 @@ void mem_commit_later(uint64_t a, uint64_t n);             // mem_touch_keep ove
                                                            // 2 s later (a staged pool, never imported); no-op without
                                                            // HEAP_LAZY
 void mem_commit_later_stats(uint64_t out[4]);              // since the last call: ranges, bytes, ns, ranges dropped
+void hos_mem_discard_stats(uint64_t *calls, uint64_t *bytes);
 void mem_commit_report(const char *when);                  // logs where the process's commit goes (MEM_REPORT)
 void mem_freeze_stats(uint64_t *frozen, uint64_t *freezes, uint64_t *fault_thaws, uint64_t *other_thaws);
                                                            // regions frozen now; freezes and thaws since the last call

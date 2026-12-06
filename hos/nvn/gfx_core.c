@@ -1779,6 +1779,11 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
                        (unsigned long long)counts.bytes[op]);
     }
     if (!(frame % 120)) {
+        uint64_t discard_calls, discard_bytes;
+        hos_mem_discard_stats(&discard_calls, &discard_bytes);
+        if (discard_calls)
+            rt_log("core: guest discard through frame %llu: %llu bytes in %llu calls",
+                   (unsigned long long)frame, (unsigned long long)discard_bytes, (unsigned long long)discard_calls);
         if (perf && __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE)) {
             uint64_t ranges, untracked;
             PlatMirrorStats journal;

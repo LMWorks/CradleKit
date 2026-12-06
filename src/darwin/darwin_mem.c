@@ -28,6 +28,7 @@
 
 #include "platform.h"
 #include "darwin_int.h"
+#include "mem_discard.h"
 
 // ---- virtual memory. Reservations are fixed-address Mach allocations made inaccessible; commit and protect change
 // pstate and the host protection. Decommit gives whole host pages back (a fresh allocation over them reads zero) and
@@ -47,8 +48,9 @@ static PlatMutex vm_lock = PLAT_MUTEX_INIT;
 // watch, so its next write faults (ww_fault). Why: without it plat_mem_written said "untracked" and the back end hashed
 // every texture's storage at each submission and copied whole shadow pools (62 GB per 600 frames at the title); in the
 // first 3D area that read back the gigabytes of GPU pool storage macOS had swapped out, 4 fps (28/11/2026).
-enum { W_WATCH = 1, W_DIRTY = 2, W_ARMED = 4 };
+enum { W_WATCH = 1, W_DIRTY = 2, W_ARMED = 4, W_REUSABLE = 8 };
 static uint8_t *wstate;
+static int advised_reusable;
 static void fault_install(void);   // below: the handler must be in place before a page is armed
 
 static int vm_init(void) {   // vm_lock held
@@ -257,6 +259,7 @@ static int zero_range(uint64_t addr, uint64_t n) {
         if (mach_vm_allocate(mach_task_self(), &a, h1 - h0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE) != KERN_SUCCESS ||
             a != h0)
             return 0;
+        for (uint64_t h = h0; h < h1; h += HPG) wstate[h / PG] &= (uint8_t)~W_REUSABLE;
     }
     if (addr >= h0 && end <= h1) return 1;
     // The edge host pages: writable for the memset, ps_apply sets their protection back afterwards.
@@ -328,10 +331,9 @@ int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end) {
 
 // The armed host pages of watched reservations that [p, p + n) touches: their guest pages counted written and the
 // host pages made writable, as their first write would. vm_lock taken here.
-static void ww_disarm(uint64_t addr, uint64_t n) {
+static void ww_disarm_locked(uint64_t addr, uint64_t n) {
     if (!wstate || !n || addr >= PS_LIMIT || n > PS_LIMIT - addr) return;
     uint64_t h0 = addr & ~(HPG - 1), h1 = (addr + n + HPG - 1) & ~(HPG - 1), lo = UINT64_MAX, hi = 0;
-    plat_mutex_lock(&vm_lock);
     for (uint64_t h = h0; h < h1; h += HPG) {
         if ((wstate[h / PG] & (W_WATCH | W_ARMED)) != (W_WATCH | W_ARMED)) continue;
         wstate[h / PG] &= (uint8_t)~W_ARMED;
@@ -341,8 +343,57 @@ static void ww_disarm(uint64_t addr, uint64_t n) {
         hi = h + HPG;
     }
     if (lo < hi) hp_apply(lo, hi);
+}
+
+static void ww_disarm(uint64_t addr, uint64_t n) {
+    plat_mutex_lock(&vm_lock);
+    ww_disarm_locked(addr, n);
     plat_mutex_unlock(&vm_lock);
 }
+
+static int discardable(uint64_t h) {
+    for (uint64_t g = h; g < h + HPG; g += PG)
+        if (pstate[g / PG] != PS_RW) return 0;
+    return 1;
+}
+
+void plat_mem_discard_anon(uint64_t lo, uint64_t hi, uint64_t page, uint64_t *calls, uint64_t *bytes) {
+    if (page != HPG || hi > PS_LIMIT) return;
+    plat_mutex_lock(&vm_lock);
+    if (pstate) {
+        while (lo < hi) {
+            if (!discardable(lo)) { lo += HPG; continue; }
+            uint64_t end = lo + HPG;
+            while (end < hi && discardable(end)) end += HPG;
+            // XNU requires writable mappings. Disarming preserves the write watch's dirty state.
+            ww_disarm_locked(lo, end - lo);
+            // XNU may apply advice to an initial portion before returning an error.
+            for (uint64_t h = lo; h < end; h += HPG) wstate[h / PG] |= W_REUSABLE;
+            __atomic_store_n(&advised_reusable, 1, __ATOMIC_RELEASE);
+            if (!madvise((void *)(uintptr_t)lo, (size_t)(end - lo), MADV_FREE_REUSABLE)) {
+                ++*calls;
+                *bytes += end - lo;
+            }
+            lo = end;
+        }
+    }
+    plat_mutex_unlock(&vm_lock);
+}
+
+void plat_mem_reuse_anon(uint64_t lo, uint64_t hi) {
+    if (hi > PS_LIMIT || !__atomic_load_n(&advised_reusable, __ATOMIC_ACQUIRE)) return;
+    plat_mutex_lock(&vm_lock);
+    while (lo < hi) {
+        if (!(wstate[lo / PG] & W_REUSABLE)) { lo += HPG; continue; }
+        uint64_t end = lo + HPG;
+        while (end < hi && (wstate[end / PG] & W_REUSABLE)) end += HPG;
+        if (!madvise((void *)(uintptr_t)lo, (size_t)(end - lo), MADV_FREE_REUSE))
+            for (uint64_t h = lo; h < end; h += HPG) wstate[h / PG] &= (uint8_t)~W_REUSABLE;
+        lo = end;
+    }
+    plat_mutex_unlock(&vm_lock);
+}
+
 
 void plat_mem_kernel_write(const void *p, size_t n) { ww_disarm((uint64_t)(uintptr_t)p, n); }
 

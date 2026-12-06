@@ -274,6 +274,7 @@ static int back_placed(Vk *v, PoolBuf &p) {
     else if (vkBindBufferMemory(v->dev, b, mem, 0)) why = "bind failed";
     else if (vkMapMemory(v->dev, mem, 0, VK_WHOLE_SIZE, 0, &m) || !m) why = "map failed";
     if (!why) {
+        p.discard_pin = plat_mem_discard_pin(p.addr, p.size);
         memcpy(m, (const void *)(uintptr_t)p.addr, p.size);
         vkUnmapMemory(v->dev, mem);
         VkMemoryMapPlacedInfoEXT pl = {VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT, nullptr, (void *)(uintptr_t)p.addr};
@@ -302,6 +303,8 @@ static int back_placed(Vk *v, PoolBuf &p) {
         if (told++ < 4) vk_log(v, "core: pool %#llx (%.1f MiB) not placed: %s", (unsigned long long)p.addr, p.size / 1048576.0, why);
         if (mem) vkFreeMemory(v->dev, mem, nullptr);
         vkDestroyBuffer(v->dev, b, nullptr);
+        plat_mem_discard_unpin(p.discard_pin);
+        p.discard_pin = nullptr;
         return 0;
     }
     // The write watch over the driver's pages, which are writable: its state made to match (armed host pages taken
@@ -331,6 +334,7 @@ static int back_imported(Vk *v, PoolBuf &p) {
                                (unsigned long long)p.addr, p.size / 1048576.0);
         return 0;
     }
+    PlatDiscardPin *pin = plat_mem_discard_pin(lo, hi - lo);
     plat_mem_prewrite(lo, hi - lo);
     VkExternalMemoryBufferCreateInfo eb = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr,
                                            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
@@ -362,8 +366,10 @@ static int back_imported(Vk *v, PoolBuf &p) {
         if (told++ < 4) vk_log(v, "core: pool %#llx (%.1f MiB) not imported: %s", (unsigned long long)p.addr, p.size / 1048576.0, why);
         if (mem) vkFreeMemory(v->dev, mem, nullptr);
         if (b) vkDestroyBuffer(v->dev, b, nullptr);
+        plat_mem_discard_unpin(pin);
         return 0;
     }
+    p.discard_pin = pin;
     p.buf = b, p.a.mem = mem, p.a.map = (void *)(uintptr_t)lo, p.kind = POOL_IMPORTED, p.lo = lo, p.hi = hi;
     return 1;
 }
@@ -815,6 +821,8 @@ static void pool_release(Vk *v, PoolBuf &p) {
     vkDestroyBuffer(v->dev, p.buf, nullptr);
     if (p.kind == POOL_COPY) vk_free(v, &p.a);
     else vkFreeMemory(v->dev, p.a.mem, nullptr), p.a = {};
+    plat_mem_discard_unpin(p.discard_pin);
+    p.discard_pin = nullptr;
     p.buf = VK_NULL_HANDLE;
 }
 

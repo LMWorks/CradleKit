@@ -318,6 +318,9 @@ NVN_API(nvnMemoryPoolInitialize) {
                (unsigned long long)o->size);
         ok = 0;
     }
+    // Cover preparation, the pending add, and every guest read or write-back through finalization.
+    if (ok && !nvn_gpu_only((uintptr_t)o->mem))
+        o->discard_pin = plat_mem_discard_pin((uintptr_t)o->mem, o->size);
     if (ok && !gfx_backend()->pool_init(o)) {
         rt_log("nvn: MemoryPoolInitialize: the %s back end refused pool %p (flags %#x, size %#llx)", gfx_backend()->name,
                (void *)o->mem, o->flags, (unsigned long long)o->size);
@@ -325,6 +328,7 @@ NVN_API(nvnMemoryPoolInitialize) {
     }
     if (ok && pool_gpu_visible(o)) index_add(o);
     if (!ok) {
+        plat_mem_discard_unpin(o->discard_pin);
         if (nvn_gpu_only((uintptr_t)o->mem)) gva_free((uintptr_t)o->mem);
         o->magic = 0;
     }
@@ -339,6 +343,7 @@ NVN_API(nvnMemoryPoolFinalize) {
     if (o->magic != NVN_POOL_MAGIC) return;
     if (pool_gpu_visible(o)) index_del(o);
     gfx_backend()->pool_fini(o);
+    plat_mem_discard_unpin(o->discard_pin);
     if (nvn_gpu_only((uintptr_t)o->mem)) gva_free((uintptr_t)o->mem);
     o->mem = o->game_mem;
     o->span = 0;

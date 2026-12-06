@@ -243,3 +243,13 @@ self and inclusive counts, top leaf-to-root stacks, known wait counts and suspen
 GNU-mode LLD builds provide local PE/COFF function names. DbgHelp can use available local symbols or exports.
 An unresolved frame retains the DLL name and RVA where available. Counts describe observed user-mode contexts.
 Suspending a thread cannot identify every descheduled thread, so the non-wait percentages estimate CPU activity.
+
+An arena can call `hos_mem_discard(addr, size)` while it exclusively owns a released block.
+It advises writable anonymous pages in the heap and alias regions, keeping a full host page at
+each end and excluding pages held by GPU mappings. `<env_prefix>MEM_DISCARD=0` disables the
+feature (on by default on macOS; Linux needs `<env_prefix>MEM_DISCARD=1`, since `MADV_DONTNEED` interacts with the
+OS write watch and is unmeasured there). `<env_prefix>MEM_DISCARD_MIN` sets the minimum block size in bytes (default 1048576).
+Call `hos_mem_discard_reuse(addr, size)` before reissuing storage so macOS can restore its normal
+accounting. Initial contents can be old bytes or zeros. Linux discards with `MADV_DONTNEED`.
+Windows and other hosts leave the memory alone. The periodic core log reports cumulative bytes
+advised and successful advice calls.

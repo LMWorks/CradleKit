@@ -18,6 +18,7 @@
 #include "host.h"
 #include "cradlehos/hos.h"
 #include "platform.h"
+#include "platform_discard.h"
 
 #define MOD_MAX 8   // modules in a layout (loader.c)
 #define PAGE 0x1000ull
@@ -89,6 +90,10 @@ static RtGuestLayout L;
 static uint64_t mods_lo, mods_hi;   // fixed module window
 static PlatMutex lock = PLAT_MUTEX_INIT;
 static uint64_t heap_size, alias_bytes;
+#if defined(__APPLE__) || defined(__linux__)
+static uint64_t discard_min;
+#endif
+static uint64_t discard_calls, discard_bytes;
 static uint8_t *alias_pages;        // 1 per mapped 4 KiB page of the alias region
 typedef struct { uint64_t dst, src, size; } StackMap;
 static StackMap stack_maps[MAX_STACK_MAPS];
@@ -1005,6 +1010,23 @@ void mem_init(void) {
     // reads it here for a caller that did not. The pool size below depends on APP_POOL and on the resolution settings
     // (resolution.c decides them once, on this first call).
     cfg_init();
+#if defined(__APPLE__) || defined(__linux__)
+    const char *discard = cfg_get("MEM_DISCARD"), *minimum = cfg_get("MEM_DISCARD_MIN");
+    // On by default on macOS (measured: ~0.6 GB less footprint in Orbitals' ship transition). Linux needs MEM_DISCARD=1:
+    // MADV_DONTNEED drops the PTEs that a userfaultfd/soft-dirty write watch relies on, unmeasured there.
+#ifdef __APPLE__
+    if (!discard || strcmp(discard, "0")) {
+#else
+    if (discard && !strcmp(discard, "1")) {
+#endif
+        discard_min = 1ull << 20;
+        if (minimum && *minimum >= '0' && *minimum <= '9') {
+            char *end;
+            uint64_t value = strtoull(minimum, &end, 0);
+            if (!*end && value) discard_min = value;
+        }
+    }
+#endif
     const char *pool = cfg_get("APP_POOL");
     L = (RtGuestLayout){
         .aslr = {low, RT_ADDRESS_LIMIT - low},
@@ -1220,6 +1242,37 @@ static uint64_t image_bytes(void) {
 
 static int overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m) { return a < b + m && b < a + n; }
 static int inside(uint64_t a, uint64_t n, RtRange r) { return a >= r.base && n <= r.size && a - r.base <= r.size - n; }
+
+void hos_mem_discard(uint64_t addr, uint64_t size) {
+#if defined(__APPLE__) || defined(__linux__)
+    if (!discard_min || size < discard_min) return;
+    plat_mutex_lock_shared(&lock);
+    if (inside(addr, size, (RtRange){L.heap.base, heap_size}) || inside(addr, size, L.alias)) {
+        uint64_t calls, bytes;
+        frz_lock_take();
+        plat_mem_discard(addr, size, &calls, &bytes);
+        plat_mutex_unlock(&frz_lock);
+        __atomic_fetch_add(&discard_calls, calls, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&discard_bytes, bytes, __ATOMIC_RELAXED);
+    }
+    plat_mutex_unlock_shared(&lock);
+#else
+    (void)addr; (void)size;
+#endif
+}
+
+void hos_mem_discard_reuse(uint64_t addr, uint64_t size) {
+#ifdef __APPLE__
+    if (discard_min) plat_mem_discard_reuse(addr, size);
+#else
+    (void)addr; (void)size;
+#endif
+}
+
+void hos_mem_discard_stats(uint64_t *calls, uint64_t *bytes) {
+    *calls = __atomic_load_n(&discard_calls, __ATOMIC_RELAXED);
+    *bytes = __atomic_load_n(&discard_bytes, __ATOMIC_RELAXED);
+}
 
 // ---- 0x01 SetHeapSize
 // HEAP_LAZY=1 (Windows only, ignored elsewhere): the heap stays reserved and its pages are committed when touched,

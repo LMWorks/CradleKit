@@ -62,6 +62,21 @@ int main(void) {
     T_CHECK(strstr(report, "workers  total=1"));
     T_CHECK(strstr(report, "0x7040  main+0x40"));
     T_CHECK(strstr(report, "main+0x30 2 2\nmain+0x10 0 3\nmain+0x40 1 1\n"));
+    const uint64_t calls[] = {UINT64_MAX, 0, 0, 23, 19, 7};
+    const char *ids[] = {"0000000000000000000000000000000000000000000000000000000000000001",
+                         "0000000000000000000000000000000000000000000000000000000000000002"};
+    size_t size, functions;
+    char *coverage = hot_coverage_text(mods, ids, 2, calls, 5, &size, &functions);
+    T_CHECK(coverage);
+    if (coverage) {
+        T_EQ_U64(functions, 3);
+        T_EQ_U64(size, strlen(coverage));
+        T_CHECK(!strcmp(coverage, "# CradleKit MIRROR coverage v2\n# unmapped=7 dropped=5\n"
+                                  "# build-id main 0000000000000000000000000000000000000000000000000000000000000001\n"
+                                  "# build-id sdk 0000000000000000000000000000000000000000000000000000000000000002\n"
+                                  "main+0x10 18446744073709551615\nmain+0x80 23\nsdk+0x40 19\n"));
+        free(coverage);
+    }
     free(s.ranges);
     return T_DONE();
 }

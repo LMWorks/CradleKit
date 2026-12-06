@@ -217,6 +217,7 @@ void mem_kernel_free(void *p, uint64_t size);              // TLR/TLS reuse afte
 typedef struct {
     const char *name; uint64_t base, size, text_end, data_off;   // text_end, data_off: offsets from base
     uint64_t init, init_array, init_array_size, ctor_flag;  // absolute guest addresses; init_array_size in bytes
+    char build_id[65];    // full NSO build ID as hex, including trailing zero bytes
 } RtLoaded;
 void ldr_load(const char *exefs_dir);                      // load, relocate (overrides applied), seal; once
 int ldr_count(void);

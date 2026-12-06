@@ -33,7 +33,8 @@ from .layout import CURRENT, Window
 from .nso import Nso
 from .options import Options, OptionError
 
-KEYS = {'name', 'patches', 'modules', 'build_ids', 'layout', 'options', 'hot_functions', 'played_functions'}
+KEYS = {'name', 'patches', 'modules', 'build_ids', 'layout', 'options', 'hot_functions', 'played_functions',
+        'outline_coverage'}
 LAYOUT_KEYS = {'base', 'module_offset', 'align', 'limit', 'packing', 'rtld_args'}
 
 
@@ -47,6 +48,7 @@ class Profile:
     options: Options = field(default_factory=Options)
     hot_functions: Path | None = None
     played_functions: Path | None = None
+    outline_coverage: Path | None = None
     source: Path | None = None
 
     def check_build_ids(self, fs):
@@ -105,7 +107,10 @@ def load(path):
                 window=Window(**lay) if lay else CURRENT,
                 options=Options.from_dict(opts, f'{path} [options]'),
                 hot_functions=(path.parent / d['hot_functions']) if 'hot_functions' in d else None,
-                played_functions=(path.parent / d['played_functions']) if 'played_functions' in d else None)
+                played_functions=(path.parent / d['played_functions']) if 'played_functions' in d else None,
+                outline_coverage=(path.parent / d['outline_coverage']) if 'outline_coverage' in d else None)
     if p.patches is not None and not p.patches.is_file():
         raise OptionError(f'{path}: patch table {p.patches} not found')
+    if p.outline_coverage is not None and not p.outline_coverage.is_file():
+        raise OptionError(f'{path}: outline_coverage file {p.outline_coverage} not found')
     return p

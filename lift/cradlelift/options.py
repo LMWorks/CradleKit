@@ -140,6 +140,10 @@ class Options:
     # most 4 KiB, keep their data stores and share one mark of the span after the last of them. The pages marked are
     # the same. Off: a mark per store (A64_MARK_EACH).
     dirty_marks_group: bool = True
+    # With a played-functions profile, outline MIRROR tracking for unobserved functions outside hot chunks.
+    outline_unplayed_stores: bool = True
+    # Calls in the coverage file required to keep a function's MIRROR checks inline.
+    outline_min_calls: int = 1
     # FPSR's cumulative exception bits (IOC, DZC, OFC, UFC, IXC, IDC) and QC accumulated in c->fpsr as the ARM
     # pseudocode raises them (Grapnel's lifter keeps them always): MRS FPSR then reads what the guest's FP code raised.
     # rt/simd.h does it under RT_FPSR, which the chunks define: each helper checks from its result that nothing but IXC,
@@ -203,6 +207,8 @@ class Options:
             raise OptionError(f'fast_fp_min = {self.fast_fp_min}: 1 or more')
         if self.dirty_marks_skip not in ('none', 'sp', 'frame'):
             raise OptionError(f"dirty_marks_skip = {self.dirty_marks_skip!r}: 'none', 'sp' or 'frame'")
+        if type(self.outline_min_calls) is not int or not 1 <= self.outline_min_calls < 1 << 64:
+            raise OptionError(f'outline_min_calls = {self.outline_min_calls!r}: positive 64-bit call count required')
         if self.loop_poll_scope not in ('all', 'call_free', 'barrier'):
             raise OptionError(f"loop_poll_scope = {self.loop_poll_scope!r}: 'all', 'call_free' or 'barrier'")
         if self.loop_poll and self.loop_poll_scope == 'barrier' and not self.loop_barrier:

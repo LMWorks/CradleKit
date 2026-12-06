@@ -11,6 +11,7 @@
 #include "cfg.h"
 #include "cradlehos/hos.h"
 #include "host.h"
+#include "outline_count.h"
 #include "platform.h"
 
 enum { TARGETS = 512 };
@@ -101,6 +102,84 @@ static uintptr_t lifted_end(uintptr_t begin) {
     PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(begin, &base, NULL);
     return f && begin == base + f->BeginAddress ? base + f->EndAddress : 0;
 }
+
+#ifdef PLAT_MIRROR_LIFT_OUTLINE
+static const char *coverage_ids[sizeof modules / sizeof *modules];
+static size_t coverage_offsets[1 + sizeof modules / sizeof *modules];
+static int coverage_modules;
+static const char *coverage_path;
+
+static size_t coverage_slot(uint64_t guest) {
+    for (int i = 0; i < coverage_modules; i++) {
+        const RtModule *m = &modules[i];
+        if (guest < m->base || guest - m->base >= m->size) continue;
+        size_t lo = 0, hi = m->count;
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            if (m->addrs[mid] < guest) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < m->count && m->addrs[lo] == guest) return coverage_offsets[i] + lo;
+        break;
+    }
+    return coverage_offsets[coverage_modules];
+}
+
+static void coverage_write(void *unused) {
+    (void)unused;
+    const size_t unknown = coverage_offsets[coverage_modules];
+    const size_t slots = unknown + 1;
+    uint64_t *counts = calloc(slots, sizeof *counts);
+    if (!counts) {
+        rt_log("MIRROR coverage: cannot allocate final counters");
+        return;
+    }
+    uint64_t dropped;
+    if (!plat_outline_count_finish(counts, &dropped)) {
+        free(counts);
+        return;
+    }
+    size_t size, functions;
+    char *text = hot_coverage_text(modules, coverage_ids, coverage_modules, counts, dropped, &size, &functions);
+    if (text && plat_file_write_atomic(coverage_path, text, size))
+        rt_log("MIRROR coverage: wrote %zu functions to %s (unmapped=%" PRIu64 ", dropped=%" PRIu64 ")",
+               functions, coverage_path, counts[unknown], dropped);
+    else rt_log("MIRROR coverage: cannot write %s", coverage_path);
+    free(text);
+    free(counts);
+}
+
+static void coverage_finish(void) {
+    static PlatOnce once = {0};
+    plat_once(&once, coverage_write, NULL);
+}
+
+static void coverage_init(const char *path, int count) {
+    if (count <= 0) {
+        rt_log("MIRROR coverage: no lifted function table");
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        for (int j = 0; j < ldr_count(); j++) {
+            const RtLoaded *m = ldr_module(j);
+            if (!strcmp(m->name, modules[i].name)) {
+                coverage_ids[i] = m->build_id;
+                break;
+            }
+        }
+        if (!coverage_ids[i] || !*coverage_ids[i]) {
+            rt_log("MIRROR coverage: no loaded build ID for %s", modules[i].name);
+            return;
+        }
+        coverage_offsets[i + 1] = coverage_offsets[i] + modules[i].count;
+    }
+    coverage_modules = count;
+    coverage_path = path;
+    plat_outline_count_start(coverage_offsets[count] + 1, coverage_slot);
+    hos_on_exit(coverage_finish);
+    rt_log("MIRROR coverage: recording to %s (%zu lifted entries)", path, coverage_offsets[count]);
+}
+#endif
 
 // Static PE tables are sorted by RVA. Look them up directly while suspended to avoid the loader and dynamic
 // function-table locks. The only images touched here are the executable and two process-lifetime system DLLs.
@@ -310,16 +389,26 @@ static uint64_t setting(const char *key, uint64_t fallback, uint64_t min, uint64
 }
 
 void hos_hot_init(void) {
-    if (!cfg_bool("HOT_SAMPLE")) return;
+    const int want_sample = cfg_bool("HOT_SAMPLE");
+    int want_outline = 0;
+#ifdef PLAT_MIRROR_LIFT_OUTLINE
+    const char *path = cfg_get("MIRROR_COVERAGE");
+    want_outline = path && *path;
+#endif
+    if (!want_sample && !want_outline) return;
+    int count = rt_linked_modules(modules, 16);
+#ifdef PLAT_MIRROR_LIFT_OUTLINE
+    if (want_outline) coverage_init(path, count);
+#endif
+    if (!want_sample) return;
+    images[0] = image(GetModuleHandleW(NULL));
     sample.from_frame = setting("HOT_SAMPLE_FROM", 0, 0, UINT64_MAX - 1);
     sample.seconds = setting("HOT_SAMPLE_SECONDS", 20, 1, 3600);
     sample.interval_us = setting("HOT_SAMPLE_US", 500, 50, 1000000);
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    images[0] = image(GetModuleHandleW(NULL));
     images[1] = image(ntdll);
     images[2] = image(GetModuleHandleW(L"KernelBase.dll"));
     if (ntdll) find_waits(ntdll);
-    int count = rt_linked_modules(modules, 16);
     if (!hot_map_init(&sample, modules, count, lifted_end)) {
         rt_log("hot sample: no lifted function map");
         return;

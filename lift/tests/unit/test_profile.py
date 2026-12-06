@@ -8,6 +8,8 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 from cradlelift.__main__ import main
+from cradlelift.exefs import ExeFS
+from cradlelift.function_list import load_coverage
 from cradlelift.options import OptionError
 from cradlelift.profile import load
 
@@ -63,6 +65,37 @@ class ProfileInGameRepo(unittest.TestCase):
         with self.assertRaises(SystemExit):
             with redirect_stdout(io.StringIO()):
                 main(['check', '--profile', str(self.profile('X'))])
+
+    def test_outline_coverage_format(self):
+        path = self.root / 'lift' / 'coverage.txt'
+        header = '\ufeff# CradleKit MIRROR coverage v2\r\n'
+        first, second = 'a0' * 31 + '00', 'f5' * 32
+        metadata = header + f'# build-id main {first}\r\n# build-id sdk {second}\r\n'
+        path.write_text(metadata + 'main+0x10 10\r\nmain+0x20 9 # below\r\nsdk+0x8 1\r\n', encoding='utf-8')
+        report = load_coverage(path, 10)
+        self.assertEqual(report.entries, {'main': {0x10}, 'sdk': set()})
+        self.assertEqual(report.build_ids, {'main': first, 'sdk': second})
+        for name, build_id in report.build_ids.items():
+            (self.root / name).write_bytes(b'NSO0' + bytes(0x3c) + bytes.fromhex(build_id))
+        report.check_build_ids(ExeFS(self.root))
+        (self.root / 'sdk').write_bytes(b'NSO0' + bytes(0x5c))
+        with self.assertRaisesRegex(OptionError, 'coverage build ID for sdk'):
+            report.check_build_ids(ExeFS(self.root))
+        for bad in ('main+0x20', 'main+0x20 0', 'main+0x20 18446744073709551616',
+                    'main+0x20 9\nmain+0x020 10', 'subsdk0+0x20 10'):
+            with self.subTest(bad=bad):
+                path.write_text(metadata + bad)
+                with self.assertRaises(OptionError):
+                    load_coverage(path, 1)
+        path.write_text('# CradleKit MIRROR coverage v1\nmain+0x10 10\n')
+        with self.assertRaisesRegex(OptionError, 'recapture'):
+            load_coverage(path, 1)
+
+    def test_outline_coverage_missing(self):
+        path = self.root / 'lift' / 'coverage.toml'
+        path.write_text('outline_coverage = "missing.txt"\n')
+        with self.assertRaisesRegex(OptionError, 'outline_coverage file .*missing.txt not found'):
+            load(path)
 
 
 if __name__ == '__main__':

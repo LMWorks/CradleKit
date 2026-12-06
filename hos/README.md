@@ -59,6 +59,15 @@ focus), `PAD_BACKGROUND` (controllers count out of focus; 0 by default, as nxnat
 `HOSTFN_FAST`, `SHARED_FONTS`, `EXEFS`, `ROMFS` (a folder or a `.nup`), `PROFILE_DIR`, `MOVIE_DEVICE` (`own`: io/media picks its devices), `MOVIE_DECODER` (`software`: every video codec in software, for `movie::Decoder` and `nn::codec` alike), `UE_FPS`, `UE_TEXTURE_POOL` (Unreal's frame limit and texture pool, `core/engine_ue.c`), `GAME_ARGS` (the game's arguments, split at spaces, in place before nninitStartup: Unreal's `-NVNTempMemoryPageSize=` and other memory options); the capture's `CAPTURE`, `CAPTURE_AT`, `CAPTURE_FRAMES`,
 `CAPTURE_IMAGE`, `CAPTURE_VERIFY`, `CAPTURE_GPU`, `CAPTURE_SCOPE`, `REPLAY_SERIAL` (`nvn/cap_hos.c`).
 
+`<env_prefix>MIRROR_COVERAGE` names an output file for outlined MIRROR helper counts on Windows x86-64. Compile
+the lifted chunks with `-DRT_MIRROR_COVERAGE` for the collection build. This selects separate counting helpers
+and passes the original guest function entry through inlining and tail calls. Ordinary lifted builds use the
+production helpers with no coverage probe. Start with an outlined lift, set the output path, run the workload,
+and exit normally. The runtime writes every nonzero mapped count as `module+0xoffset calls` with NSO build IDs
+in the v2 header and separate unmapped and dropped totals. The exit snapshot can exclude helper calls still
+in flight. Already-inline stores make no outlined calls, so collect from the same starting lift when comparing
+runs. Use the report with the lifter profile’s [`outline_coverage`](../lift/README.md) key.
+
 ### The settings window
 
 A game run (no probe mode, a window) starts with the settings window (`core/settings.c` on `io/ui`), on the main thread

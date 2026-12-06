@@ -316,6 +316,7 @@ static void load_module(Mod *m, const char *dir, const RtLayoutEntry *lay) {
         m->seg_off[i] = seg[i].mem_off;
         m->seg_size[i] = seg[i].size;
     }
+    hex32(raw + 0x40, m->pub.build_id);
     free(raw);
     m->pub.name = lay->name;
     m->pub.base = lay->base;

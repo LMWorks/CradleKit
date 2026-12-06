@@ -77,6 +77,20 @@ code when FPSR tracking is enabled.
 `played_functions` accepts the same file format. With that list, `reg_locals` applies only to listed entries.
 Registers required by the pinned calling convention still follow that convention. Without a list, or with
 `gen --no-played-list`, the register budget applies to all eligible functions.
+With full per-store dirty marking, the lifter outlines MIRROR tracking for unobserved functions in profiled modules.
+Hot chunks and played functions use inline tracking. Set `outline_coverage = "mirror-coverage.txt"` at the top of the
+profile to also keep functions with at least `[options]` `outline_min_calls` calls inline. Each row is
+`module+0xoffset calls`, with a decimal call count. Blank lines and `#` comments are allowed. The v2 header records
+the full NSO build ID for each module and the lifter checks it against the ExeFS. HOS can write this file on exit
+using [`MIRROR_COVERAGE`](../hos/README.md). Coverage changes the inline set without affecting register locals or hot
+chunks. `--no-played-list` disables outlining even when a coverage file is present. The lifter records the effective
+coverage file in the lift stamp, so changing the data or threshold requires a relift.
+
+Clang x86-64 Windows and Darwin builds use the helpers with the default constant guest span and built-in software
+marks. The helper symbols require the
+`preserve_all` ABI. ELF builds use inline tracking because lazy PLT binding can clobber preserved registers. A NULL
+ownership bitmap uses inline dirty marking with no helper calls. Set `outline_unplayed_stores = false` in `[options]`
+to keep tracking inline throughout.
 
 Table rows (`cradlelift/patches.py`, which documents the format): `set`, `site` (replacement words behind a run-time
 switch), `span` (Orbitals: words skipped whole behind a switch), `guard` (DKB: a run-time pointer check that branches
@@ -157,6 +171,8 @@ are the fixes; a game's real choices are set in its profile.
 | `dirty_marks` | false | | | Software dirty marks (the PS5's write-tracking source, `PLAT_WIN_SRC_MARKS`; Grapnel's `A64_MARK`): each guest store also marks its first and last byte's page in CradleKit's `plat_win_dirty_table` (rt/cpu.h `RT_MARK` = platform.h `plat_win_mark`), after the data: plain, pair, FP/SIMD and structure stores, STLR, store exclusives that succeed, CAS/CASP and LSE atomics, DC ZVA, guard stores. Needs CradleKit's `include/` |
 | `dirty_marks_skip` | `frame` | | | Stores left unmarked: `none`; `sp` (the guest stack, Grapnel's `A64_MARK_STACK`); `frame`: also X29 stores in a function where X29 is only ever the frame (`A64_MARK_FRAME`). Counted as `dirty_marks_frame` |
 | `dirty_marks_group` | true | | | Grapnel's `mark_groups`: in a straight run, two or more stores through one base register plus constants within 4 KiB share one mark after the last (`dirty_mark_groups`, `dirty_marks_grouped`); false: a mark per store |
+| `outline_unplayed_stores` | true | | | Outline MIRROR checks outside the inline set in profiled modules and regular chunks. Applies with full per-store dirty marking on Clang x86-64 Windows and Darwin |
+| `outline_min_calls` | 1 | | | Minimum calls in `outline_coverage` required to add a function to the inline set |
 | `fpsr` | false | | | FPSR's cumulative bits (IOC, DZC, OFC, UFC, IXC, IDC) and QC accumulated in `c->fpsr` as the ARM pseudocode raises them, as Grapnel's lifter keeps them: `MRS FPSR` reads what the guest's FP code raised. rt/simd.h under `RT_FPSR` (the chunks define it): each helper checks from its result that nothing but IXC, already set, can have been raised; otherwise a cold function decides (operands for IOC/DZC/IDC, the host's flags around the operation without flushing for OFC/IXC, tininess before rounding for UFC, FZ's flush raising UFC alone). Text changes: FCMPE/FCCMPE (`cmpe_*`, packed flags), vector FRECPE/FRSQRTE and SCVTF/UCVTF (the Q lanes), vector SQADD/UQADD/SQSUB/UQSUB (lane by lane for QC) |
 | `fast_fp` | false | | | Grapnel's fast float regions (nx2/fastfp.py): a straight run of at least `fast_fp_min` (8) single-precision FADD/FSUB/FMUL/FDIV/FSQRT/FMADD family and vector FADD/FSUB/FMUL, with no store, call, branch, flag or other FP helper, is lifted twice: a fast copy of single host instructions (inline asm) whose exception flags are read once, and the exact copy. x86-64: the exact copy runs on an invalid, denormal or underflow flag (NaN results and ARM-only tininess cases raise invalid on purpose), with FPCR.RMode nearest; AArch64 hosts run the guest's FPCR and harvest its FPSR, so the fast copy is always exact. Needs `fpsr`. Counted as `fast_fp_regions`, `fast_fp_ops` |
 | `barriers` | `seq_cst` | | | `typed`: DMB/DSB LD an acquire fence, DMB/DSB ST a release fence (compiler barriers only on x86-64), ISB a compiler barrier; full barriers stay seq_cst. `seq_cst` keeps every barrier an MFENCE / DMB ISH (the originals) |

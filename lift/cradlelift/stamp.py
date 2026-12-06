@@ -41,6 +41,7 @@ def inputs(profile, fs, settings=Generation(), *, modules=None, mods_dir=None, i
     paths = {'profile': profile.source, 'patches': profile.patches,
              'hot_functions': None if settings.no_hot_list else profile.hot_functions,
              'played_functions': None if settings.no_played_list else profile.played_functions,
+             'outline_coverage': None if settings.no_played_list else profile.outline_coverage,
              'image': image_path}
     mod_hashes = {}
     if profile.options.code_mods:

@@ -484,7 +484,7 @@ class Emitter:
     """C for the functions of one module. starts is the set of every function start of the module."""
 
     def __init__(self, mod, starts, patched=None, opt=None, spins=None, guards=None, spanned=None, hooks=None,
-                 played=None):
+                 played=None, inline_keep=None):
         self.mod = mod
         self.opt = opt = opt or Options()
         self.hooks = hooks or {}
@@ -497,6 +497,7 @@ class Emitter:
         self.spanned = spanned or {}   # {span start: (set index, span end)} (skipped whole when the set is on)
         self.reg_locals = opt.reg_locals   # cradlelift/regs.py: registers per function in C locals
         self.played = played             # module offsets, or None to allow locals in every function
+        self.inline_keep = inline_keep   # module offsets, or None for a module without observations
         self.kept = regs.CALLEE_SAVED if opt.callee_saved_trust else frozenset()   # not reloaded after a call
         # options.abi = 'pinned': the registers passed as arguments (regs.py "Pinned ABI"); () for the C convention
         self.pin = tuple(regs.PIN_ORDER[:opt.abi_regs]) if opt.abi == 'pinned' else ()
@@ -1258,13 +1259,22 @@ class Loops:
         return scope == 'call_free' or bool(self.why(i, ins))
 
 
-def chunk_text(name, number, emitter, fns):
+def chunk_text(name, number, emitter, fns, *, hot=False):
     """C text of one chunk. fns: [(entry, end)]."""
     body, refs = [], set()
+    opt = emitter.opt
+    outline = (opt.outline_unplayed_stores and opt.dirty_marks and not opt.mem_base
+               and opt.dirty_marks_skip == 'none' and not opt.dirty_marks_group and emitter.inline_keep is not None
+               and not hot)
     emitter.uses_patches = emitter.uses_guards = emitter.uses_setjmp = False
     for entry, end in fns:
         lines, r = emitter.function(entry, end)
-        body.append('\n'.join(lines))
+        text = '\n'.join(lines)
+        if outline and entry - emitter.mod.base not in emitter.inline_keep:
+            # In this mode every mark is inside its reservation, including those for coalesced stores.
+            text = text.replace('RT_PRESTORE(', f'RT_PRESTORE_OUTLINED_AT({hx(entry)}, ')
+            text = text.replace('RT_MARK(', 'RT_MARK_OUTLINED(')
+        body.append(text)
         refs |= r
     # Every referenced function gets a prototype, including ones defined later in this chunk.
     if emitter.pin:   # options.abi = 'pinned': rt_abi.h declares the convention
@@ -1382,13 +1392,14 @@ def _retry(fn, *args):
 _W = {}  # worker state: 'mods' {name: (path, base)}, 'starts' {name: sorted array}, 'emitters' {name: Emitter}
 
 
-def _worker_init(mods, starts, table, opt, image=None, played=None):
+def _worker_init(mods, starts, table, opt, image=None, played=None, inline_keep=None):
     _W['mods'] = mods
     _W['starts'] = starts
     _W['patches'] = table
     _W['opt'] = opt
     _W['image'] = image or {}   # {module: [(offset, bytes)]}: enabled code mods (options.code_mods)
     _W['played'] = played
+    _W['inline_keep'] = inline_keep or {}
     _W['emitters'] = {}
 
 
@@ -1403,18 +1414,19 @@ def _emitter(name):
                                            spins=_W['patches'].spins_for(name, base),
                                            guards=_W['patches'].guards_for(name, base),
                                            spanned=_W['patches'].spans_for(name, base), hooks=_W['patches'].hooks.get(name),
-                                           played=None if played is None else played.get(name, ()))
+                                           played=None if played is None else played.get(name, ()),
+                                           inline_keep=_W['inline_keep'].get(name))
     return e
 
 
 def _emit_chunk(task):
     """Worker: write one chunk. Returns its statistics."""
-    name, number, path, fns = task
+    name, number, path, fns, hot = task
     t0 = time.perf_counter()
     e = _emitter(name)
     e.stats.clear()
     e.unsupported.clear()
-    text = chunk_text(name, number, e, fns)
+    text = chunk_text(name, number, e, fns, hot=hot)
     error = None
     try:
         written = write_if_changed(Path(path), text)
@@ -1506,6 +1518,12 @@ def _run(profile, fs, out, jobs, settings, modules, mods_dir, image_path):
     hot = function_list.load(profile.hot_functions) if profile.hot_functions is not None and not settings.no_hot_list else {}
     played = (function_list.load(profile.played_functions)
               if profile.played_functions is not None and not settings.no_played_list else None)
+    inline_keep = {name: set(offsets) for name, offsets in (played or {}).items()}
+    if profile.outline_coverage is not None and not settings.no_played_list:
+        coverage = function_list.load_coverage(profile.outline_coverage, opt.outline_min_calls)
+        coverage.check_build_ids(fs)
+        for name, offsets in coverage.entries.items():
+            inline_keep.setdefault(name, set()).update(offsets)
     t0 = time.perf_counter()
     profile.check_build_ids(fs)
     mods = layout(fs.src, profile.window)
@@ -1556,7 +1574,7 @@ def _run(profile, fs, out, jobs, settings, modules, mods_dir, image_path):
         hot_set = set(hot_indices)
         for number, (i0, i1) in enumerate(chunks):
             cold = [fns[i] for i in range(i0, i1) if i not in hot_set]
-            tasks.append((int(est[i0:i1].sum()), (name, number, str(moddir / f'{name}_{number:04d}.c'), cold)))
+            tasks.append((int(est[i0:i1].sum()), (name, number, str(moddir / f'{name}_{number:04d}.c'), cold, False)))
         hot_names = []
         hot_est = est[hot_indices]
         for i0, i1 in partition(hot_est, settings.chunk_fns, settings.chunk_bytes, settings.big_fn):
@@ -1564,7 +1582,7 @@ def _run(profile, fs, out, jobs, settings, modules, mods_dir, image_path):
             filename = f'{name}_{number:04d}.c'
             hot_names.append(filename)
             group = [fns[i] for i in hot_indices[i0:i1]]
-            tasks.append((int(hot_est[i0:i1].sum()), (name, number, str(moddir / filename), group)))
+            tasks.append((int(hot_est[i0:i1].sum()), (name, number, str(moddir / filename), group, True)))
         if hot_offsets:
             print(f'{name}: {len(hot_indices)}/{len(hot_offsets)} hot functions in {len(hot_names)} chunks',
                   file=sys.stderr)
@@ -1588,7 +1606,8 @@ def _run(profile, fs, out, jobs, settings, modules, mods_dir, image_path):
     ctx = mp.get_context('spawn')
     jobs, why = pick_jobs(jobs)
     print(f'emitting with {jobs} workers ({why})', file=sys.stderr, flush=True)
-    with ctx.Pool(jobs, initializer=_worker_init, initargs=(paths, starts_abs, table, opt, image, played)) as pool:
+    with ctx.Pool(jobs, initializer=_worker_init,
+                  initargs=(paths, starts_abs, table, opt, image, played, inline_keep)) as pool:
         for i, r in enumerate(pool.imap_unordered(_emit_chunk, [t for _, t in tasks], chunksize=1)):
             results[r['module']].append(r)
             if r['error']:

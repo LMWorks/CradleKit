@@ -4,6 +4,7 @@
 
 #include <inttypes.h>
 #include <stdlib.h>
+#include <string.h>
 
 static int by_host(const void *lhs, const void *rhs) {
     uintptr_t a = ((const HotRange *)lhs)->begin, b = ((const HotRange *)rhs)->begin;
@@ -40,7 +41,7 @@ int hot_map_init(HotSample *s, const RtModule *mods, int count, uintptr_t (*end_
     return 1;
 }
 
-static HotRange *lookup(HotSample *s, uintptr_t pc) {
+static HotRange *lookup(const HotSample *s, uintptr_t pc) {
     size_t lo = 0, hi = s->count;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
@@ -140,4 +141,33 @@ int hot_report(FILE *out, const HotSample *s, const char *reason) {
                     r->mod->name, r->guest - r->mod->base, exclusive, inclusive);
     }
     return !ferror(out);
+}
+
+char *hot_coverage_text(const RtModule *mods, const char *const *build_ids, int nmods, const uint64_t *counts,
+                        uint64_t dropped, size_t *size, size_t *functions) {
+    size_t cap = 128, slot = 0;
+    *functions = 0;
+    for (int i = 0; i < nmods; i++) {
+        const size_t name = strlen(mods[i].name);
+        cap += name + 78;   // build ID header, name and 64 hex digits
+        for (uint64_t j = 0; j < mods[i].count; j++, slot++) {
+            if (!counts[slot]) continue;
+            if (name + 41 > SIZE_MAX - cap) return NULL;
+            cap += name + 41;   // +0x, offset, space, count, newline
+            (*functions)++;
+        }
+    }
+    char *out = malloc(cap);
+    if (!out) return NULL;
+    *size = snprintf(out, cap, "# CradleKit MIRROR coverage v2\n# unmapped=%" PRIu64 " dropped=%" PRIu64 "\n",
+                     counts[slot], dropped);
+    for (int i = 0; i < nmods; i++)
+        *size += snprintf(out + *size, cap - *size, "# build-id %s %s\n", mods[i].name, build_ids[i]);
+    slot = 0;
+    for (int i = 0; i < nmods; i++)
+        for (uint64_t j = 0; j < mods[i].count; j++, slot++)
+            if (counts[slot])
+                *size += snprintf(out + *size, cap - *size, "%s+0x%" PRIx64 " %" PRIu64 "\n",
+                                  mods[i].name, mods[i].addrs[j] - mods[i].base, counts[slot]);
+    return out;
 }

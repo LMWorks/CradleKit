@@ -628,6 +628,14 @@ PLAT_MIRROR_SLOW int plat_mirror_begin(uint64_t addr, uint64_t size);
 PLAT_MIRROR_SLOW void plat_mirror_end(int token, uint64_t addr, uint64_t size);
 PLAT_MIRROR_SLOW void plat_mirror_late(uint64_t addr, uint64_t size);
 PLAT_MIRROR_SLOW void plat_mirror_complete(int token, uint64_t addr, uint64_t size);
+// ELF lazy PLT binding need not preserve the extra registers required by preserve_all.
+// The ABI is part of the symbol names, and only matching runtimes define them.
+#if defined(__clang__) && defined(__x86_64__) && __has_attribute(preserve_all) && (defined(_WIN32) || defined(__APPLE__))
+#define PLAT_MIRROR_LIFT_OUTLINE 1
+PLAT_MIRROR_SLOW int plat_mirror_lift_begin_preserve_all(uint64_t addr, unsigned size, const uint8_t *bits);
+PLAT_MIRROR_SLOW void plat_mirror_lift_mark_preserve_all(uint64_t addr, unsigned size, const uint8_t *bits,
+                                                       int token, int filter);
+#endif
 int plat_mirror_touches(const uint8_t *bits, uint64_t addr, uint64_t size);
 static inline __attribute__((always_inline)) int plat_mirror_test_page(const uint8_t *bits, uint64_t page) {
     return __atomic_load_n(bits + (page >> 3), __ATOMIC_ACQUIRE) & (1u << (page & 7));

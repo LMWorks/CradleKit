@@ -29,6 +29,9 @@ typedef struct {
 int hot_map_init(HotSample *s, const RtModule *mods, int count, uintptr_t (*end_of)(uintptr_t));
 void hot_record(HotSample *s, int role, const uintptr_t *pcs, size_t n, int category);
 int hot_report(FILE *out, const HotSample *s, const char *reason);
+// Return an allocated coverage file. Counts follow the module tables, then one unresolved slot.
+char *hot_coverage_text(const RtModule *mods, const char *const *build_ids, int nmods, const uint64_t *counts,
+                        uint64_t dropped, size_t *size, size_t *functions);
 
 #if defined(_WIN32) && defined(__x86_64__)
 void hos_hot_init(void);

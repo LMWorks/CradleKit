@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #endif
 #include "platform.h"
+#include "outline_count.h"
 #if defined(_WIN32)
 #include "win32/win32_int.h"
 #elif defined(__linux__) && !defined(__PROSPERO__)
@@ -521,6 +522,127 @@ PLAT_MIRROR_SLOW __attribute__((noinline)) void plat_mirror_complete(int token, 
     if (token) plat_mirror_end(token, addr, size);
     else if (size) plat_mirror_late(addr, size);
 }
+
+#ifdef PLAT_MIRROR_LIFT_OUTLINE
+PLAT_MIRROR_SLOW __attribute__((noinline))
+int plat_mirror_lift_begin_preserve_all(uint64_t addr, unsigned size, const uint8_t *bits) {
+    int token = plat_mirror_test(bits, addr, size) ? plat_mirror_begin(addr, size) : 0;
+    // Keep the caller's data store after the ownership probe under LTO.
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    return token;
+}
+
+PLAT_MIRROR_SLOW __attribute__((noinline))
+void plat_mirror_lift_mark_preserve_all(uint64_t addr, unsigned size, const uint8_t *bits, int token, int filter) {
+    const uint64_t mask = PLAT_WIN_DIRTY_BYTES(PLAT_WIN_DEFAULT_SPAN) - 1;
+    const uint64_t first = (addr >> 12) & mask;
+    const uint8_t *mapped = filter ? plat_gpu_mark_bitmap : NULL;
+    if (!mapped || plat_mirror_test_page(mapped, first)) {
+        __atomic_store_n(&plat_win_dirty_table[first], PLAT_MIRROR_FAST_MARK, __ATOMIC_RELEASE);
+        __atomic_store_n(&plat_win_dirty_table[((addr + size - 1) >> 12) & mask], PLAT_MIRROR_FAST_MARK, __ATOMIC_RELEASE);
+    }
+    // Even if the dirty filter rejected this page, a concurrent publication may need the exact bytes.
+    plat_mirror_finish(bits, token, addr, size);
+}
+
+enum { OUTLINE_CACHE = 128, OUTLINE_PAGE = 256 };
+typedef struct OutlinePage {
+    struct OutlinePage *next;
+    size_t first;
+    uint64_t counts[OUTLINE_PAGE];
+} OutlinePage;
+typedef struct {
+    uint64_t guest;
+    uint64_t *count;
+} OutlineCache;
+typedef struct OutlineThread {
+    struct OutlineThread *next;
+    OutlinePage *used;
+    OutlineCache cache[OUTLINE_CACHE];
+    OutlinePage *pages[];
+} OutlineThread;
+
+static OutlineThread *outline_threads;
+static _Thread_local OutlineThread *outline_self;
+static size_t outline_slots, outline_pages;
+static size_t (*outline_resolve)(uint64_t);
+static uint64_t outline_dropped;
+static int outline_on;
+
+void plat_outline_count_start(size_t slots, size_t (*resolve)(uint64_t)) {
+    outline_slots = slots;
+    outline_pages = (slots + OUTLINE_PAGE - 1) / OUTLINE_PAGE;
+    outline_resolve = resolve;
+    __atomic_store_n(&outline_on, 1, __ATOMIC_RELEASE);
+}
+
+int plat_outline_count_finish(uint64_t *counts, uint64_t *dropped) {
+    if (!__atomic_exchange_n(&outline_on, 0, __ATOMIC_ACQ_REL)) return 0;
+    // Records stay alive so the next report includes threads which have already exited.
+    for (OutlineThread *t = __atomic_load_n(&outline_threads, __ATOMIC_ACQUIRE); t; t = t->next) {
+        for (OutlinePage *p = __atomic_load_n(&t->used, __ATOMIC_ACQUIRE); p; p = p->next) {
+            size_t n = outline_slots - p->first;
+            if (n > OUTLINE_PAGE) n = OUTLINE_PAGE;
+            for (size_t i = 0; i < n; i++)
+                counts[p->first + i] += __atomic_load_n(&p->counts[i], __ATOMIC_RELAXED);
+        }
+    }
+    *dropped = __atomic_load_n(&outline_dropped, __ATOMIC_RELAXED);
+    return 1;
+}
+
+// Keep vector-register spills in the profiling miss, off the journal helper's normal path.
+static PLAT_MIRROR_SLOW __attribute__((noinline))
+uint64_t *outline_count_miss(uint64_t guest, unsigned key, OutlineThread *t) {
+    if (!t) {
+        t = calloc(1, sizeof *t + outline_pages * sizeof *t->pages);
+        if (!t) return NULL;
+        t->next = __atomic_load_n(&outline_threads, __ATOMIC_ACQUIRE);
+        while (!__atomic_compare_exchange_n(&outline_threads, &t->next, t, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        outline_self = t;
+    }
+    const size_t slot = outline_resolve(guest);
+    const size_t page = slot / OUTLINE_PAGE;
+    OutlinePage *p = t->pages[page];
+    if (!p) {
+        p = calloc(1, sizeof *p);
+        if (!p) return NULL;
+        p->first = page * OUTLINE_PAGE;
+        p->next = __atomic_load_n(&t->used, __ATOMIC_RELAXED);
+        t->pages[page] = p;
+        __atomic_store_n(&t->used, p, __ATOMIC_RELEASE);
+    }
+    uint64_t *count = &p->counts[slot % OUTLINE_PAGE];
+    t->cache[key] = (OutlineCache){guest, count};
+    return count;
+}
+
+static inline __attribute__((always_inline)) void outline_count_hit(uint64_t guest) {
+    OutlineThread *t = outline_self;
+    const unsigned key = ((guest >> 2) ^ (guest >> 9)) & (OUTLINE_CACHE - 1);
+    uint64_t *count = t && t->cache[key].guest == guest ? t->cache[key].count : NULL;
+    if (!count) count = outline_count_miss(guest, key, t);
+    if (count) {
+        // One writer per counter. The reporter only reads.
+        __atomic_store_n(count, __atomic_load_n(count, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+    } else {
+        __atomic_add_fetch(&outline_dropped, 1, __ATOMIC_RELAXED);
+    }
+}
+
+PLAT_MIRROR_SLOW __attribute__((noinline))
+int plat_mirror_lift_begin_counted_preserve_all(uint64_t guest, uint64_t addr, unsigned size, const uint8_t *bits) {
+    if (__atomic_load_n(&outline_on, __ATOMIC_ACQUIRE)) outline_count_hit(guest);
+    return plat_mirror_lift_begin_preserve_all(addr, size, bits);
+}
+
+PLAT_MIRROR_SLOW __attribute__((noinline))
+void plat_mirror_lift_mark_counted_preserve_all(uint64_t guest, uint64_t addr, unsigned size,
+                                               const uint8_t *bits, int token, int filter) {
+    plat_mirror_lift_mark_preserve_all(addr, size, bits, token, filter);
+    if (__atomic_load_n(&outline_on, __ATOMIC_ACQUIRE)) outline_count_hit(guest);
+}
+#endif
 
 int plat_mirror_busy_span(uint64_t addr, uint64_t size, uint64_t *first, uint64_t *last) {
     uint64_t lo = addr + size, hi = lo;

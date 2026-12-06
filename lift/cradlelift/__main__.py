@@ -63,9 +63,12 @@ def main(argv=None):
         for f in fields(Options):
             print(f'{f.name} = {f.default!r}')
         return 0
-    prof = load(a.profile) if a.profile else Profile()
-    if a.cmd == 'check':
-        return check(prof, a.exefs)
+    try:
+        prof = load(a.profile) if a.profile else Profile()
+        if a.cmd == 'check':
+            return check(prof, a.exefs)
+    except (ValueError, OSError) as error:
+        ap.error(str(error))
     if a.cmd == 'fingerprint':
         from . import engines
         from .exefs import ExeFS
@@ -102,6 +105,11 @@ def check(prof, exefs):
         if path is not None:
             entries = function_list.load(path)
             print(f'  {label} functions: {sum(map(len, entries.values()))} entries')
+    coverage = (function_list.load_coverage(prof.outline_coverage, prof.options.outline_min_calls)
+                if prof.outline_coverage is not None else None)
+    if coverage is not None:
+        entries = coverage.entries
+        print(f'  MIRROR coverage: {sum(map(len, entries.values()))} entries kept inline across {len(entries)} modules')
     if exefs is None:
         names = prof.modules or ['main', 'subsdk0', 'sdk']
         mods = [(n, prof.window.base + prof.window.module_offset + i * 0x2000_0000, 0x1000_0000)
@@ -109,6 +117,8 @@ def check(prof, exefs):
     else:
         fs = ExeFS(exefs)
         prof.check_build_ids(fs)
+        if coverage is not None:
+            coverage.check_build_ids(fs)
         mods = layout(exefs, prof.window)
     try:
         table = patches.load(prof.patches, mods) if prof.patches else patches.Table()

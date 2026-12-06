@@ -275,6 +275,72 @@ static inline __attribute__((always_inline)) void rt_mark_gpu_x86(uint64_t addr,
 #endif
 #endif
 
+// Generated for unobserved functions. Leave the store itself in place, including atomic and coalesced stores.
+// An unsuccessful conditional store can skip the mark but must still release any reservation.
+#if defined(RT_MIRROR_PRECISE_X86) && defined(PLAT_MIRROR_LIFT_OUTLINE)
+#ifdef RT_GPU_MARK_BITMAP
+#define RT_OUTLINED_MARK_FILTER 1
+#else
+#define RT_OUTLINED_MARK_FILTER 0
+#endif
+// With no journal, a regular dirty mark safely requests a whole-page copy. Keep the page
+// arithmetic in the asm so each unobserved store needs fewer compiler operands.
+// The memory clobber keeps the data store before these x86 release marks.
+static inline __attribute__((always_inline)) void rt_outline_plain_mark(uint64_t addr, unsigned size) {
+    uint64_t first, last;
+    RT_DIRTY_BITMAP_LOCAL
+    __asm__ volatile(
+        "movq %[addr], %[first]; shrq $12, %[first]; andl $%c[mask], %k[first];"
+        RT_DIRTY_GATE
+        "movq %[addr], %[last]; addq %[tail], %[last];"
+        "shrq $12, %[last]; andl $%c[mask], %k[last];"
+        "movb $1, (%[dirty],%[first]); movb $1, (%[dirty],%[last]); 2:"
+        : [first] "=&r"(first), [last] "=&r"(last)
+        : [addr] "r"(addr), [tail] "ri"((uint64_t)size - 1), [mask] "i"((PLAT_WIN_DEFAULT_SPAN >> 12) - 1),
+          [dirty] "r"(plat_win_dirty_table)
+#ifdef RT_GPU_MARK_BITMAP
+          , [mapped] "r"(rt_mark_mapped)
+#endif
+        : "cc", "memory");
+}
+#ifdef RT_MIRROR_COVERAGE
+#include "outline_count.h"
+#define RT_OUTLINE_SITE(guest) const uint64_t rt_outline_guest = (guest);
+#define RT_OUTLINE_BEGIN(a, n, map) plat_mirror_lift_begin_counted_preserve_all(rt_outline_guest, a, n, map)
+#define RT_OUTLINE_MARK(a, n, map, token) \
+    plat_mirror_lift_mark_counted_preserve_all(rt_outline_guest, a, n, map, token, RT_OUTLINED_MARK_FILTER)
+#define RT_PRESTORE_OUTLINED(a, n, ...) _Static_assert(0, "MIRROR coverage needs a lift with guest store IDs")
+#else
+#define RT_OUTLINE_SITE(guest)
+#define RT_OUTLINE_BEGIN(a, n, map) plat_mirror_lift_begin_preserve_all(a, n, map)
+#define RT_OUTLINE_MARK(a, n, map, token) \
+    plat_mirror_lift_mark_preserve_all(a, n, map, token, RT_OUTLINED_MARK_FILTER)
+#define RT_PRESTORE_OUTLINED(a, n, ...) RT_PRESTORE_OUTLINED_AT(0, a, n, __VA_ARGS__)
+#endif
+#define RT_PRESTORE_OUTLINED_AT(guest, a, n, ...) do { \
+    RT_OUTLINE_SITE(guest) \
+    const uint64_t rt_store_addr = (uint64_t)(a); \
+    const uint8_t *rt_outline_map = __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE); \
+    const int rt_store_mirror __attribute__((unused)) = rt_outline_map != NULL; \
+    unsigned rt_store_bytes = (n); \
+    int rt_outline_token = rt_outline_map ? RT_OUTLINE_BEGIN(rt_store_addr, n, rt_outline_map) : 0; \
+    __VA_ARGS__; \
+    if (rt_outline_token) plat_mirror_complete(rt_outline_token, rt_store_addr, rt_store_bytes); \
+} while (0)
+#define RT_MARK_OUTLINED(a, n) do { \
+    if (rt_outline_map) { \
+        RT_OUTLINE_MARK((uint64_t)(a), (n), rt_outline_map, rt_outline_token); \
+    } else { \
+        rt_outline_plain_mark((a), (n)); \
+    } \
+    rt_outline_token = 0; \
+} while (0)
+#else
+#define RT_PRESTORE_OUTLINED_AT(guest, a, n, ...) RT_PRESTORE(a, n, __VA_ARGS__)
+#define RT_PRESTORE_OUTLINED RT_PRESTORE
+#define RT_MARK_OUTLINED RT_MARK
+#endif
+
 #define LD8(a)  (*(const u8a *)RT_HOST(a))
 #define LD16(a) (*(const u16u *)RT_HOST(a))
 #define LD32(a) (*(const u32u *)RT_HOST(a))

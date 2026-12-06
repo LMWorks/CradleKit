@@ -2,6 +2,57 @@
 #include "platform.h"
 #include "t.h"
 
+#ifdef PLAT_MIRROR_LIFT_OUTLINE
+#define RT_DIRTY_MARKS 1
+#define RT_GPU_MARK_BITMAP 1
+#define PLAT_WIN_SPAN_CONST PLAT_WIN_DEFAULT_SPAN
+#include "../lift/rt/cpu.h"
+
+static void lifted_outlined(uint64_t base, uint64_t pg) {
+    const uint64_t boundary = base + 8 * pg, addr = boundary - 2;
+    uint64_t pages[2];
+    uint8_t tags[2] = {0};
+    plat_gpu_mark_init(1);
+    RT_PRESTORE_OUTLINED(addr, 4, RT_MARK_OUTLINED(addr, 4););
+    T_EQ_U64(plat_mark_collect_tagged(addr, 4, pages, tags, 2, 1), 0);
+    plat_gpu_mark_mapping(boundary, pg);
+    RT_PRESTORE_OUTLINED(addr, 4, RT_MARK_OUTLINED(addr, 4););
+    T_EQ_U64(plat_mark_collect_tagged(addr, 4, pages, tags, 2, 1), 2);
+    T_EQ_U64(tags[0], 1);
+    T_EQ_U64(tags[1], 1);
+
+    plat_mirror_enable(1);
+    const uint8_t *bits = __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE);
+
+    // First publication after the precheck: mark both pages and journal the owned bytes.
+    T_EQ_U64(plat_mirror_lift_begin_preserve_all(addr, 4, bits), 0);
+    T_EQ_U64(plat_mirror_gpu_write(boundary, pg), 1);
+    plat_mirror_lift_mark_preserve_all(addr, 4, bits, 0, 1);
+    T_EQ_U64(plat_mark_collect_tagged(addr, 4, pages, tags, 2, 1), 2);
+    T_EQ_U64(tags[0], PLAT_MIRROR_FAST_MARK);
+    T_EQ_U64(tags[1], PLAT_MIRROR_FAST_MARK);
+
+    // A failed conditional store completes the reservation with zero bytes.
+    int token = plat_mirror_lift_begin_preserve_all(boundary + 8, 4, bits);
+    T_CHECK(token);
+    plat_mirror_complete(token, boundary + 8, 0);
+    T_EQ_U64(plat_mark_collect_tagged(boundary, pg, pages, tags, 2, 1), 0);
+
+    token = plat_mirror_lift_begin_preserve_all(boundary + 18, 4, bits);
+    T_CHECK(token);
+    plat_mirror_lift_mark_preserve_all(boundary + 18, 4, bits, token, 1);
+    plat_mirror_lock();
+    T_EQ_U64(plat_mirror_keep(boundary - 8), 0);
+    T_EQ_U64(plat_mirror_keep(boundary), 3);
+    T_EQ_U64(plat_mirror_keep(boundary + 8), 0);
+    T_EQ_U64(plat_mirror_keep(boundary + 16), 0x3c);
+    plat_mirror_unlock();
+    plat_mirror_enable(0);
+    plat_mark_discard(base, 9 * pg);
+    plat_gpu_mark_init(0);
+}
+#endif
+
 int main(void) {
     const uint64_t pg = 4096, base = 0x100000000ull;
     uint64_t pages[8];
@@ -39,5 +90,8 @@ int main(void) {
     plat_gpu_mark_init(0);
     plat_gpu_mark_store(base, 8);
     T_EQ_U64(plat_mark_collect(base, pg, pages, 8, 1), 1);
+#ifdef PLAT_MIRROR_LIFT_OUTLINE
+    lifted_outlined(base + 2560 * pg, pg);
+#endif
     return T_DONE();
 }

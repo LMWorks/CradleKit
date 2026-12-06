@@ -15,6 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import sample  # noqa: E402
 from cradlelift import gen, profile, stamp  # noqa: E402
+from cradlelift.__main__ import main  # noqa: E402
+from cradlelift.lifter import hx  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -210,6 +212,57 @@ class Gen(unittest.TestCase):
         self.assertEqual(json.loads((mod / 'manifest.json').read_text())['stats']['local_flag_functions'],
                          2)
         self.compile(out)
+
+    def test_outline_unplayed_stores(self):
+        names = ('hot_store', 'played_store', 'covered_store', 'unplayed_store')
+        src = '.text\n' + ''.join(f'.globl {name}\n{name}:\n    str x1, [x0]\n    ret\n' for name in names)
+        img, syms = sample.build(src)
+        exefs = sample.exefs(img, [syms[name] - sample.BASE for name in names])
+        work = sample.WORK / 'outline-unplayed-stores'
+        work.mkdir(exist_ok=True)
+        for list_name, name in zip(('hot', 'played'), names):
+            (work / f'{list_name}.txt').write_text(f'main+{syms[name] - sample.BASE:#x}\n')
+        prof = work / 'profile.toml'
+        out = work / 'out'
+        coverage = work / 'coverage.txt'
+        build_id = (exefs / 'main').read_bytes()[0x40:0x60].hex()
+        coverage.write_text(f'# CradleKit MIRROR coverage v2\n# build-id main {build_id}\n'
+                            f'main+{syms["covered_store"] - sample.BASE:#x} 10\n'
+                            f'main+{syms["unplayed_store"] - sample.BASE:#x} 9\n')
+        original = None
+        for group, skip, cli, use_coverage, outlined in (
+            (False, 'none', [], False, {'covered_store', 'unplayed_store'}),
+            (False, 'none', [], True, {'unplayed_store'}),
+            (True, 'none', [], True, set()),
+            (False, 'sp', [], True, set()),
+            (False, 'none', ['--no-played-list'], False, set()),
+            (False, 'none', ['--no-played-list'], True, set()),
+        ):
+            with self.subTest(group=group, skip=skip, cli=cli, coverage=use_coverage):
+                prof.write_text('name = "outline"\nhot_functions = "hot.txt"\nplayed_functions = "played.txt"\n'
+                                + ('outline_coverage = "coverage.txt"\n' if use_coverage else '') +
+                                f'[options]\ndirty_marks = true\ndirty_marks_group = {str(group).lower()}\n'
+                                f'dirty_marks_skip = "{skip}"\noutline_min_calls = 10\n')
+                args = ['gen', '--profile', str(prof), '--exefs', str(exefs), '--out', str(out), '--jobs', '1']
+                self.assertEqual(main(args + cli), 0)
+                if use_coverage:
+                    recorded = json.loads((out / stamp.STAMP).read_text())
+                    self.assertEqual(recorded['files']['outline_coverage'], None if cli else stamp.file_hash(coverage))
+                mod = out / 'main'
+                hot, = json.loads((mod / 'manifest.json').read_text())['hot_chunks']
+                regular = ''.join(p.read_text() for p in mod.glob('main_0*.c') if p.name != hot)
+                for name in names:
+                    text = (mod / hot).read_text() if name == 'hot_store' else regular
+                    body = text.split(f'void f_{syms[name]:x}(Cpu *c) {{', 1)[1].split('\n}', 1)[0]
+                    suffix = '_OUTLINED' if name in outlined else ''
+                    tagged = f'RT_PRESTORE_OUTLINED_AT({hx(syms[name])}, '
+                    self.assertIn(tagged if name in outlined else 'RT_PRESTORE(', body)
+                    self.assertIn(f'RT_MARK{suffix}(', body)
+                    if name == 'covered_store' and not group and skip == 'none' and not cli:
+                        if not use_coverage:
+                            original = body.replace(tagged, 'RT_PRESTORE(').replace('RT_MARK_OUTLINED(', 'RT_MARK(')
+                        else:
+                            self.assertEqual(body, original)
 
     def test_legacy_dkb_forms(self):
         out = self.lift('dkb', 'stlr = "release"\ncntfrq = "19200000ull"\nloop_barrier = false\nsetjmp = "callsite"\n'

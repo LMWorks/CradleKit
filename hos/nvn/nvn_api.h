@@ -140,8 +140,7 @@ int nvn_ubo_lists_on(void);
 size_t nvn_ubo_list_build(nvn_range *r, size_t n);
 const nvn_range_list *nvn_handle_ubo_list(uint64_t handle);
 uint64_t nvn_ubo_lists_live(void);                         // lists held by copies and released copies not yet freed
-// MemoryPoolInvalidateMappedRange: the CPU is about to read pool storage the GPU wrote. Weak no-op in nvn_ext.c; a back
-// end that renders into host-side copies defines it and writes them back.
+// Mapped-range invalidation: the CPU is about to read pool storage the GPU wrote into host-side copies.
 void nvn_pool_invalidate(const pool_t *p, uint64_t off, uint64_t size);
 // MemoryPoolFlushMappedRange: the CPU wrote [mem + off, mem + off + size). Weak no-op in nvn_ext.c; a back end that keeps
 // device-side copies of pool memory (vk_memory.c's VRAM mirror) defines it and copies the range again.

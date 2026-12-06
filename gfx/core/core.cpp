@@ -50,7 +50,7 @@ struct CgCore {
     std::vector<const ProgramSummary *> batch_programs;
     Schedule sched;
     Batch batch{};
-    bool encoding = false;
+    std::atomic<bool> encoding{false};
     BuildState bstate;
     Backend *be = nullptr;
     std::atomic<uint64_t> fence{0}, fence_cpu{0};   // admitted ticket and null-device completion
@@ -370,10 +370,10 @@ static void add_batch_stats(CgCoreFrameStats &f, const Batch &b) {
 
 // Hand back the schedule, encoder state and its resource generation before editing any of them.
 static void core_drain_encode(CgCore *c) {
-    if (!c->encoding) return;
+    if (!c->encoding.load(std::memory_order_acquire)) return;
     c->be->drain_encode(c->be->self);
     add_batch_stats(c->frame, c->batch);
-    c->encoding = false;
+    c->encoding.store(false, std::memory_order_release);
 }
 
 extern "C" {
@@ -646,6 +646,12 @@ int cg_core_may_write_back(CgCore *c, uint64_t addr, uint64_t size) {
     return c->be->may_write_back ? c->be->may_write_back(c->be->self, addr, size) : 1;
 }
 
+int cg_core_may_invalidate(CgCore *c, uint64_t addr, uint64_t size) {
+    if (!c->be || !c->be->write_back || !size || size > UINT64_MAX - addr) return 0;
+    return c->encoding.load(std::memory_order_acquire) || cg_core_may_write_back(c, addr, size) ||
+           (c->be->may_readback && c->be->may_readback(c->be->self, addr, size));
+}
+
 void cg_core_texture(CgCore *c, uint32_t id, const CgImage *img, const CgView *view) {
     core_drain_encode(c);
     if (c->virt.pools.empty()) {
@@ -745,9 +751,12 @@ uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *
         b = {};
         b.s = &s, b.bt = &c->bt, b.progs = c->progs, b.manifest = c->manifest, b.sync = c->cfg.sync_pipelines, b.fence = v;
         b.trace = c->cfg.dump_frame && c->cfg.dump_frame == c->total.frames + 1;
-        c->encoding = c->be->execute(c->be->self, b);
-        if (!c->encoding && c->cfg.dump_frame && c->cfg.dump_frame == c->total.frames + 1) dump_passes(c, f.submits);
-        if (!c->encoding) add_batch_stats(c->frame, b);
+        c->encoding.store(true, std::memory_order_release);
+        if (!c->be->execute(c->be->self, b)) {
+            if (b.trace) dump_passes(c, f.submits);
+            add_batch_stats(c->frame, b);
+            c->encoding.store(false, std::memory_order_release);
+        }
     } else {
         if (c->ticket_trace) {
             const uint64_t now = plat_now_ns();

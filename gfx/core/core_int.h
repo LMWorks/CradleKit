@@ -495,6 +495,7 @@ struct Backend {
     uint64_t (*gpu_pools)(void *self, CgCorePoolFn fn, void *u);   // NULL: none
     int (*pool_restore)(void *self, uint64_t pool, uint64_t offset, const uint8_t *bytes, uint64_t n);
     int (*may_write_back)(void *self, uint64_t addr, uint64_t size);   // NULL: always 1 (any thread, no lock)
+    bool (*may_readback)(void *self, uint64_t addr, uint64_t size);    // published buffer readbacks (any thread)
     void (*quiesce)(void *self);   // drain backend work before releasing program objects after a failure
     void (*destroy)(void *self);
     const char *(*device_name)(void *self);

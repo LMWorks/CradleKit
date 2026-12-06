@@ -502,12 +502,13 @@ typedef struct {
 void cg_core_present_acquire_timed(CgCore *c, CgCorePresentTiming *timing);
 void cg_core_present_timed(CgCore *c, const CgImage *img, const int crop[4], CgCorePresentTiming *timing);
 // The CPU is about to read [addr, addr + size) of a CPU-visible pool (NVN's MemoryPoolInvalidateMappedRange, a
-// capture's start): every image the GPU drew or copied into there is written back into its storage, waiting for the
-// GPU first. Colour images whose layout the core knows; others are left as they are.
+// capture's start): merge pending buffer transfers and write back GPU-written colour images of known layout,
+// waiting for the applicable GPU work first.
 void cg_core_write_back(CgCore *c, uint64_t addr, uint64_t size);
-// Whether cg_core_write_back over [addr, addr + size) may have anything to do (0: certainly nothing). Any thread, no
-// lock, a few loads: a front end calls it before taking the lock that cg_core_write_back needs.
+// Whether the range may have an image write-back. Used before an implicit CPU read, on any thread.
 int cg_core_may_write_back(CgCore *c, uint64_t addr, uint64_t size);
+// Whether explicit invalidation may need a write-back or readback, including work still being encoded. Any thread.
+int cg_core_may_invalidate(CgCore *c, uint64_t addr, uint64_t size);
 
 // Reads a region of an image (level 0 of the view's first layer, or the region's layers) back as tightly packed
 // texels of its format, rows of row_bytes, images of img_bytes; waits for the GPU. 0 when the core has no such image

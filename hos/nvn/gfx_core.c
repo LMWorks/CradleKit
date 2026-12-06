@@ -53,6 +53,8 @@ static CgCore *core;
 static PlatMutex core_lock = PLAT_MUTEX_INIT;
 static PlatCond core_cond = PLAT_COND_INIT;
 static unsigned core_users;
+#define INVALIDATE_CLOSING (1u << 31)
+static unsigned invalidate_refs;   // low bits count explicit invalidators; high bit closes admission
 static int core_closing, core_closed;
 static CgCore *core_acquire(int create);
 static void core_release(CgCore **c);
@@ -1740,19 +1742,35 @@ static void core_guest_written(uint64_t addr, uint64_t size) {
     o.u.range.addr = addr, o.u.range.size = size;
     pend_push(&o);
 }
-// The CPU reads pool storage (a capture's start, MemoryPoolInvalidateMappedRange): what the GPU wrote goes there first
+static void core_write_back_range(CgCore *c, uint64_t addr, uint64_t size) {
+    const uint64_t start = cg_core_async_profile_enabled() ? plat_now_ns() : 0;
+    int away = kern_core_away();
+    submit_lock();
+    cg_core_write_back(c, addr, size);
+    plat_mutex_unlock(&submit_mu);
+    kern_core_back(&away);
+    if (start) cg_core_guest_timing(c, CG_GUEST_READBACK, plat_now_ns() - start);
+}
+
+// Implicit reads, including guest memcpy, take the submit lock only for a possible stale image.
 static void core_guest_read(uint64_t addr, uint64_t size) {
-    // (the check first, without the lock: a submit holds it for the whole of its recording, and every guest memcpy
-    // comes here; only reads of memory a GPU-written image lies in wait for it)
-    // memory a stale GPU-drawn image lies in wait for it, giving the virtual core up meanwhile (the lock, then the batch
-    // that drew the image), as around any blocking host wait, so the game's other threads run on
     CORE_REF(c, 0);
-    if (c && cg_core_may_write_back(c, addr, size)) {
-        const uint64_t start = cg_core_async_profile_enabled() ? plat_now_ns() : 0;
-        int away = kern_core_away();
-        submit_lock(), cg_core_write_back(c, addr, size), plat_mutex_unlock(&submit_mu);
-        kern_core_back(&away);
-        if (start) cg_core_guest_timing(c, CG_GUEST_READBACK, plat_now_ns() - start);
+    if (c && cg_core_may_write_back(c, addr, size)) core_write_back_range(c, addr, size);
+}
+
+// Explicit invalidation also covers buffer transfers an encoder has yet to publish.
+static void core_guest_invalidate(uint64_t addr, uint64_t size) {
+    // Pin the core through the precheck without taking its lifetime mutex.
+    unsigned refs = __atomic_load_n(&invalidate_refs, __ATOMIC_RELAXED);
+    do {
+        if (refs & INVALIDATE_CLOSING) return;
+    } while (!__atomic_compare_exchange_n(&invalidate_refs, &refs, refs + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+    CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
+    if (c && cg_core_may_invalidate(c, addr, size)) core_write_back_range(c, addr, size);
+    if (__atomic_sub_fetch(&invalidate_refs, 1, __ATOMIC_ACQ_REL) == INVALIDATE_CLOSING) {
+        plat_mutex_lock(&core_lock);
+        plat_cond_broadcast(&core_cond);
+        plat_mutex_unlock(&core_lock);
     }
 }
 static void core_cpu_synced(uint64_t fence) { (void)fence; }
@@ -1797,9 +1815,11 @@ static void core_exit_release(void) {
         return;
     }
     __atomic_store_n(&core_closing, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&invalidate_refs, INVALIDATE_CLOSING, __ATOMIC_ACQ_REL);
     plat_mirror_enable(0);
     // Drain admitted calls, including fence and memory users, before stopping completion.
-    while (core_users) plat_cond_wait(&core_cond, &core_lock);
+    while (core_users || __atomic_load_n(&invalidate_refs, __ATOMIC_ACQUIRE) != INVALIDATE_CLOSING)
+        plat_cond_wait(&core_cond, &core_lock);
     CgCore *c = core;
     plat_mutex_unlock(&core_lock);
 
@@ -1870,6 +1890,7 @@ const GfxBackend gfx_core_backend = {
     .write_texels = core_write_texels,
     .guest_written = core_guest_written,
     .guest_read = core_guest_read,
+    .guest_invalidate = core_guest_invalidate,
     .cpu_synced = core_cpu_synced,
     .window_start = core_nothing,
     .window_resize = core_nothing,

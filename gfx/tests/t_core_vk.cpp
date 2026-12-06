@@ -349,7 +349,7 @@ void buffer_readback() {
     memset(mem, 0, 4096);
     for (int i = 0; i < 16; i++) mem[i] = (uint8_t)(0x40 + i);
     dirty = 1;
-    CgCore *c = make(0);
+    CgCore *c = make(0, 0, CG_MEM_MIRROR);
     r.start();
     // 1. COPY_BUF from [0, 16) -> [256, 272)
     CgRecCopyBuf *cp = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
@@ -364,7 +364,13 @@ void buffer_readback() {
     fl->dst = A(512), fl->size = 16, fl->value = 0xdeadbeefu;
     cp = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
     cp->src = A(512), cp->dst = A(768), cp->size = 8;
-    submit(c);
+    cg_rec_end(&r.w);
+    const void *recs[] = {r.buf};
+    const size_t sizes[] = {r.w.used};
+    T_CHECK(!cg_core_may_invalidate(c, A(256), 16));
+    cg_core_submit(c, recs, sizes, 1);
+    T_CHECK(cg_core_may_invalidate(c, A(256), 16));
+    cg_core_write_back(c, A(256), 16);   // explicit invalidation before a fence poll or a present
     uint32_t w0 = 0, w1 = 0, w2 = 0;
     memcpy(&w0, mem + 256, 4);
     memcpy(&w1, mem + 512, 4);
@@ -2497,12 +2503,23 @@ void texel_view_cache_identity_test() {
     const CgView view = whole();
     bindings.set_texture(7, &a, &view);
     bindings.set_texture(8, &b, &view);
+    const auto &alignment = v->texel_alignment;
+    const bool single_texel = alignment.uniformTexelBufferOffsetSingleTexelAlignment &&
+                              alignment.storageTexelBufferOffsetSingleTexelAlignment;
+    if (single_texel) {
+        // Exercise a real R32 view at an offset a legacy 16-byte check would reject.
+        v->props.limits.minTexelBufferOffsetAlignment = 16;
+        CgImage unaligned = b;
+        unaligned.addr += 4;
+        bindings.set_texture(9, &unaligned, &view);
+    }
     VkCommandPool commands;
     VkCommandBuffer cb = cg::vk_once_begin(v, &commands);
     cg::vk_pool_sync(v, cb, bindings);
     T_EQ_U64(cg::vk_once_end(v, commands, cb), VK_SUCCESS);
     T_EQ_U64(v->pool_unsupported, 0);
-    T_EQ_U64(v->texel_views.size(), 4);
+    T_EQ_U64(v->texel_views.size(), single_texel ? 6 : 4);
+    if (single_texel) T_EQ_U64(v->texel_classes[9], 3);
     be->destroy(v);
 }
 
@@ -4559,6 +4576,38 @@ void upload_readback_range_test() {
     be->destroy(v);
 }
 
+void invalidate_readback_part_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
+    CgCoreHost host = {nullptr, written, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    memset(mem, 0, 4096);
+    be->pool_add(v, A(0), 4096, CG_POOL_CPU_VISIBLE, nullptr);
+    cg::vk_cmd_begin(v);
+    cg::vk_mem_readback_fill(v, A(256), 16, 0x11223344, 1);
+    T_EQ_U64(cg::vk_cmd_submit(v, 0, true), VK_SUCCESS);   // first part, batch fence stays unsignaled
+    T_CHECK(be->may_readback(v, A(256), 16));
+    T_CHECK(!be->may_readback(v, A(256) ^ (1ull << 20), 16));
+    cg::vk_cmd_begin(v);
+    T_EQ_U64(cg::vk_cmd_submit(v, 1, true), VK_SUCCESS);
+
+    observed_timeline = v->seq_tl;
+    observed_wait = 0;
+    staging_wait = cg::vkWaitSemaphores;
+    cg::vkWaitSemaphores = observe_wait;
+    be->write_back(v, A(256), 16);
+    cg::vkWaitSemaphores = staging_wait;
+    T_EQ_U64(observed_wait, 1);
+    T_EQ_U64(mem[256], 0x44);
+    T_CHECK(!be->may_readback(v, A(256), 16));
+    v->submitted = 1;
+    be->destroy(v);
+}
+
 void writeback_granules_test() {
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN;
@@ -6350,6 +6399,7 @@ int main(void) {
     readback_order(CG_MEM_MIRROR);
     readback_order(CG_MEM_IMPORT);
     upload_readback_range_test();
+    invalidate_readback_part_test();
     writeback_granules_test();
     import_pool_remove_after_test();
     pool_fail_test();

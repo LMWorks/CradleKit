@@ -86,7 +86,11 @@ static void be_written(void *self, uint64_t addr, uint64_t size, bool texels) {
 static void be_memory_changing(void *self, uint64_t addr, uint64_t size) {
     vk_mem_spares_drop(V(self), addr, size, "the guest's memory under it changes");
 }
-static void be_write_back(void *self, uint64_t addr, uint64_t size) { vk_img_write_back(V(self), addr, size); }
+static void be_write_back(void *self, uint64_t addr, uint64_t size) {
+    Vk *v = V(self);
+    vk_mem_readback_invalidate(v, addr, size);
+    vk_img_write_back(v, addr, size);
+}
 static uint64_t be_gpu_images(void *self, CgCoreImageFn fn, void *u, uint64_t *skipped) {
     return vk_img_gpu_images(V(self), fn, u, skipped);
 }
@@ -98,6 +102,7 @@ static int be_pool_restore(void *self, uint64_t pool, uint64_t offset, const uin
     return vk_mem_pool_restore(V(self), pool, offset, bytes, n);
 }
 static int be_may_write_back(void *self, uint64_t addr, uint64_t size) { return vk_may_write_back(V(self), addr, size); }
+static bool be_may_readback(void *self, uint64_t addr, uint64_t size) { return vk_mem_may_readback(V(self), addr, size); }
 static int be_cpu_visible(void *self, uint64_t addr, uint64_t size) {
     SubmitSample *profile = submit_profiler();
     const PoolBuf *p = profile && profile->handle_search ? vk_mem_handle_pool(V(self), addr, size, *profile)
@@ -235,6 +240,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->gpu_images = be_gpu_images, b->restore_image = be_restore_image;
     b->gpu_pools = be_gpu_pools, b->pool_restore = be_pool_restore;
     b->may_write_back = be_may_write_back;
+    b->may_readback = be_may_readback;
     b->cpu_visible = be_cpu_visible;
     b->quiesce = be_quiesce;
     b->destroy = be_destroy, b->device_name = be_name, b->program_build = vk_program_build;

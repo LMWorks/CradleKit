@@ -2359,8 +2359,18 @@ static bool rb_apply(Vk *v, Vk::Readback &rb, size_t i, const ReadbackBlocked &b
     return rb.pending.empty();
 }
 
+// One bit per MiB, repeating every 64 MiB. Collisions can only make invalidation take the submit lock.
+static uint64_t rb_invalidate_mask(uint64_t addr, uint64_t size) {
+    const uint64_t first = addr >> 20, last = (addr + size - 1) >> 20;
+    const uint64_t count = last - first + 1;
+    return count >= 64 ? UINT64_MAX : std::rotl((1ull << count) - 1, (int)(first % 64));
+}
+
 // Publish only immutable metadata. The owner keeps all entries indexed until their bytes are merged.
 static void rb_publish(Vk *v) {
+    uint64_t mask = 0;
+    for (const auto &rb : v->readbacks) mask |= rb_invalidate_mask(rb.dst, rb.size);
+    v->rb_invalidate_mask.store(mask, std::memory_order_release);
     if (v->fast_readback) {
         std::shared_ptr<const Vk::ReadbackIndex> index;
         if (!v->readbacks.empty()) {
@@ -2425,6 +2435,57 @@ void vk_mem_readback_drain(Vk *v, uint64_t done, ReadbackScope scope) {
     if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
     const uint64_t sdone = scope == ReadbackScope::ThroughBatch ? 0 : done == UINT64_MAX ? UINT64_MAX : seq_done(v);
     rb_drain(v, done, sdone);
+}
+
+bool vk_mem_may_readback(Vk *v, uint64_t addr, uint64_t size) {
+    if (!size || size > UINT64_MAX - addr) return false;
+    const uint64_t mask = v->rb_invalidate_mask.load(std::memory_order_acquire);
+    return mask && (mask & rb_invalidate_mask(addr, size));
+}
+
+static CgRange rb_overlap(CgRange range, uint64_t addr, uint64_t end) {
+    const uint64_t lo = std::max(range.addr, addr), hi = std::min(range.addr + range.size, end);
+    return {lo, hi > lo ? hi - lo : 0};
+}
+
+static CgRange rb_pending_overlap(const Vk::Readback &rb, uint64_t addr, uint64_t end) {
+    if (rb.pending.empty()) return rb_overlap({rb.dst, rb.size}, addr, end);
+    for (CgRange range : rb.pending)
+        if (auto overlap = rb_overlap(range, addr, end); overlap.size) return overlap;
+    return {};
+}
+
+void vk_mem_readback_invalidate(Vk *v, uint64_t addr, uint64_t size) {
+    if (!vk_mem_may_readback(v, addr, size)) return;
+    const uint64_t end = addr + size;
+    uint64_t fence = 0, part = 0, part_batch = 0;
+    {
+        ReadbackOwner owner(v);
+        for (const auto &rb : v->readbacks) {
+            if (!rb_pending_overlap(rb, addr, end).size) continue;
+            if (!v->seq_tl || rb.seq == UINT64_MAX) {
+                fence = std::max(fence, rb.fence);
+            } else if (rb.seq > part) {
+                part = rb.seq, part_batch = rb.fence;
+            }
+        }
+    }
+    if (!fence && !part) return;
+    if (fence && vk_wait(v, fence, "buffer_writeback", 0, false, ReadbackScope::ThroughBatch) != VK_SUCCESS) return;
+    if (part && (!fence || part_batch > fence) &&
+        vk_wait_seq(v, part, "buffer_writeback", part_batch) != VK_SUCCESS) return;
+    // Retry slices deferred by an in-progress native store, using the completion values already waited for.
+    for (;;) {
+        rb_drain(v, fence, part);
+        CgRange blocked{};
+        {
+            ReadbackOwner owner(v);
+            for (const auto &rb : v->readbacks)
+                if ((rb.fence <= fence || rb.seq <= part) && (blocked = rb_pending_overlap(rb, addr, end)).size) break;
+        }
+        if (!blocked.size) return;
+        plat_mirror_wait_idle(blocked.addr, blocked.size);
+    }
 }
 
 // Finalize hands the range back to the guest. Deliver completed writes in order, then cancel

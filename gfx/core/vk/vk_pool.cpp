@@ -163,14 +163,27 @@ static VkBufferView texel_view(Vk *v, const CgImage &img, int storage) {
     vkGetPhysicalDeviceFormatProperties(v->pd, fmt, &fp);
     VkBufferView bv = VK_NULL_HANDLE;
     const PoolBuf *pb = vk_mem_buf(v, img.addr, bytes);
-    uint64_t align = v->props.limits.minTexelBufferOffsetAlignment ? v->props.limits.minTexelBufferOffsetAlignment : 16;
+    // Vulkan 1.3 permits format-dependent offsets. The backing pool buffer carries both texel usage bits,
+    // so creating either view must satisfy both effective alignments.
+    const auto &a = v->texel_alignment;
+    uint64_t align = v->props.limits.minTexelBufferOffsetAlignment;
+    if (a.uniformTexelBufferOffsetAlignmentBytes && a.storageTexelBufferOffsetAlignmentBytes && f.bpb) {
+        const uint64_t texel = f.bpb % 3 == 0 ? f.bpb / 3 : f.bpb;
+        const uint64_t uniform = a.uniformTexelBufferOffsetSingleTexelAlignment
+            ? std::min(texel, a.uniformTexelBufferOffsetAlignmentBytes) : a.uniformTexelBufferOffsetAlignmentBytes;
+        const uint64_t storage_align = a.storageTexelBufferOffsetSingleTexelAlignment
+            ? std::min(texel, a.storageTexelBufferOffsetAlignmentBytes) : a.storageTexelBufferOffsetAlignmentBytes;
+        align = std::max(uniform, storage_align);
+    }
+    if (!align) align = 16;
     int ok = storage ? (fp.bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT) != 0
                      : (fp.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT) != 0;
-    if (ok && pb && (img.addr - pb->addr) % align == 0) {
+    const uint64_t offset = pb ? img.addr - pb->addr : 0;
+    if (ok && pb && offset % align == 0) {
         uint64_t maxb = (uint64_t)v->props.limits.maxTexelBufferElements * (f.bpb ? f.bpb : 4);
-        VkBufferViewCreateInfo ci = {VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, nullptr, 0, pb->buf, fmt, img.addr - pb->addr,
+        VkBufferViewCreateInfo ci = {VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, nullptr, 0, pb->buf, fmt, offset,
                                      bytes < maxb ? bytes : maxb};
-        if (vkCreateBufferView(v->dev, &ci, nullptr, &bv)) bv = VK_NULL_HANDLE;
+        if (vkCreateBufferView(v->dev, &ci, nullptr, &bv) != VK_SUCCESS) bv = VK_NULL_HANDLE;
     }
     v->texel_views.emplace(key, bv);
     return bv;
@@ -181,6 +194,7 @@ int vk_pool_init(Vk *v, const char **why) {
     // stage and one set (nine sampled view types and the texel buffers count as sampled images; five storage view
     // types and the storage texel buffers as storage images), a power of two
     VkPhysicalDeviceVulkan12Properties p12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+    p12.pNext = &v->texel_alignment;
     VkPhysicalDeviceProperties2 pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p12};
     vkGetPhysicalDeviceProperties2(v->pd, &pp);
     v->pool_sync_all = p12.driverID == VK_DRIVER_ID_MESA_KOSMICKRISP;   // (vk_pool_sync)

@@ -17,9 +17,13 @@
 // back end's images) back first. TotK invalidates its 260x260 R16 grass maps and 1x1 pick targets this way. A
 // CPU-invisible pool has no storage to read.
 void nvn_pool_invalidate(const pool_t *p, uint64_t off, uint64_t size) {
-    if (!p->mem || nvn_gpu_only((uintptr_t)p->mem) || off >= p->size || !size) return;
+    if (!p || !p->mem || (p->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) ||
+        nvn_gpu_only((uintptr_t)p->mem) || off >= p->size || !size) return;
     if (size > p->size - off) size = p->size - off;
-    gfx_backend()->guest_read((uintptr_t)p->mem + off, size);
+    const GfxBackend *b = gfx_backend();
+    if (!b) return;
+    if (b->guest_invalidate) b->guest_invalidate((uintptr_t)p->mem + off, size);
+    else if (b->guest_read) b->guest_read((uintptr_t)p->mem + off, size);
 }
 
 __attribute__((weak)) void nvn_pool_flushed(const pool_t *p, uint64_t off, uint64_t size) { (void)p, (void)off, (void)size; }
@@ -72,9 +76,15 @@ NVN_API(nvnMemoryPoolInvalidateMappedRange) {
     int64_t off = (int64_t)arg_x(c, 1);
     if (off >= 0) nvn_pool_invalidate(arg_p(c, 0), (uint64_t)off, arg_x(c, 2));
 }
-// void nvnBufferInvalidateMappedRange(const NVNbuffer *b, ptrdiff_t offset, size_t size): buffers are pool storage,
-// which the GPU writes directly
-NVN_API(nvnBufferInvalidateMappedRange) { (void)c; }
+// The buffer's range is relative to its slice of pool storage.
+NVN_API(nvnBufferInvalidateMappedRange) {
+    const buf_t *b = arg_p(c, 0);
+    int64_t off = (int64_t)arg_x(c, 1);
+    uint64_t size = arg_x(c, 2);
+    if (!b || !b->pool || off < 0 || (uint64_t)off >= b->size) return;
+    if (size > b->size - (uint64_t)off) size = b->size - (uint64_t)off;
+    nvn_pool_invalidate(b->pool, (uint64_t)b->off + (uint64_t)off, size);
+}
 
 // ---------- texture builder and texture queries
 static const tex_builder_t *tb_of(const Cpu *c) { return arg_p(c, 0); }

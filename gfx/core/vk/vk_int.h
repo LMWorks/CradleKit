@@ -371,6 +371,8 @@ struct Vk {
     VkQueue vq = VK_NULL_HANDLE;   // video decode (io/media), UINT32_MAX family: none
     uint32_t vfam = UINT32_MAX;
     VkPhysicalDeviceProperties props;
+    VkPhysicalDeviceTexelBufferAlignmentProperties texel_alignment{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES};
     VkPhysicalDeviceMemoryProperties mp;
     char name[256];
     int has_uint8_index = 0, has_geometry = 0, has_anisotropy = 0;
@@ -472,6 +474,7 @@ struct Vk {
     PlatCond rb_changed;
     bool rb_owned = false;
     std::shared_ptr<const ReadbackIndex> rb_index;
+    std::atomic<uint64_t> rb_invalidate_mask{0};   // coarse overlapping-address precheck without taking ownership
     std::vector<Readback> readbacks;   // ordered by batch and part, under ReadbackOwner
     std::vector<CgRange> rb_ready_scratch, rb_waiting_scratch;   // under ReadbackOwner
     std::vector<std::vector<uint8_t>> snap_free;   // snapshots' buffers for reuse (under rblock)
@@ -894,6 +897,8 @@ void vk_mem_readback_copy(Vk *v, VkCommandBuffer cb, VkBuffer src, uint64_t src_
 void vk_mem_readback_staged(Vk *v, uint64_t dst_addr, void *map, uint64_t size, uint64_t fence);
 void vk_mem_readback_fill(Vk *v, uint64_t dst_addr, uint64_t size, uint32_t val, uint64_t fence);
 void vk_mem_readback_drain(Vk *v, uint64_t done, ReadbackScope scope = ReadbackScope::CompletedParts);
+bool vk_mem_may_readback(Vk *v, uint64_t addr, uint64_t size);
+void vk_mem_readback_invalidate(Vk *v, uint64_t addr, uint64_t size);
 void vk_mem_reclaim_pools(Vk *v, uint64_t done, bool edit_pending = true);
 // A GPU write into a CPU-visible pool that will not reach the guest pages (no buffer for the pool, no staging bytes):
 // counted (CgCoreFrameStats.readbacks_dropped) and logged

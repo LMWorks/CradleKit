@@ -424,6 +424,20 @@ void rule6_barrier() {
     T_EQ_U64(s.passes.size(), 2);
     T_EQ_U64(s.handle_draws, 0);
     T_EQ_U64(s.handle_unknown, 2);
+    // A transfer invalidates the clean gap established by the first draw, even within this batch.
+    start();
+    program(3);
+    targets(&a);
+    handle_ubo(11);
+    draw();
+    update_bytes(HUB, cpu_mem + 0x100, 4);
+    draw();
+    barrier();
+    draw();
+    s = run();
+    T_EQ_U64(s.handle_draws, 1);
+    T_EQ_U64(s.handle_unknown, 2);
+    T_EQ_U64(s.splits_barrier, 1);
     // unknown handles before the barrier, a transfer after it: the transfer may write what they read, so the pass
     // ends before it instead of the transfer being hoisted
     start();

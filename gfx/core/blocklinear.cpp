@@ -3,11 +3,18 @@
 // 2^th GOBs high and 2^td GOBs deep, blocks are stored row-major, and inside a GOB the bytes follow the
 // 32 / 16-byte, 2 / 1-row interleave below (Switch 2's GOB swaps two of its bits: CgImage.gob_order). Levels follow each other in a layer; a level's block height shrinks with its
 // rows as the driver's does (the same rule as hos/nvn/nvn_tex.c, written from the layout, not copied).
+#include <stdlib.h>
+
 #include "core_int.h"
 
 #include <algorithm>
 
 namespace cg {
+
+const bool uniform_gap_cache_enabled = [] {
+    const char *setting = getenv("CG_CORE_UNIFORM_GAP_CACHE");
+    return !setting || atoi(setting);
+}();
 
 static uint32_t mip(uint32_t s, uint32_t l) {
     s >>= l;
@@ -405,6 +412,16 @@ int RangeSet::overlaps(uint64_t a, uint64_t b) const {
         else r = m;
     }
     return l < n && lo[l] < b;
+}
+
+bool RangeSet::clean_gap(uint64_t a, uint64_t b, uint64_t &begin, uint64_t &end) const {
+    if (a >= b) return true;   // matches overlaps for an empty interval, with no gap to cache
+    int i = first_end(a);
+    if (i < n && hi[i] == a) i++;
+    if (i < n && lo[i] < b) return false;
+    begin = i ? hi[i - 1] : 0;
+    end = i < n ? lo[i] : UINT64_MAX;
+    return true;
 }
 
 // ---- the bindless table

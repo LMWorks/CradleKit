@@ -66,6 +66,7 @@ struct RangeSet {
     void clear() { n = 0, last = 0, gaps_live = 0, gaps.clear(); }
     void add(uint64_t a, uint64_t b);
     int overlaps(uint64_t a, uint64_t b) const;
+    bool clean_gap(uint64_t a, uint64_t b, uint64_t &begin, uint64_t &end) const;
     struct Gap { uint64_t size, left; };   // the gap after the interval that starts at left
 
   private:
@@ -316,6 +317,7 @@ enum SubmitMetric {
     SM_ALLOC_SETS, SM_ALLOC_WRITES, SM_ALLOC_REPEATED, SM_ALLOC_IDENTICAL,
     SM_UPDATE_COPIES, SM_UPDATE_BYTES, SM_UPDATE_READBACKS, SM_UPDATE_GROUPS, SM_UPDATE_ELIDABLE,
     SM_MANIFEST_DRAW_CHECKS, SM_MANIFEST_DRAW_DISABLED,
+    SM_UNIFORM_GAP_HIT, SM_UNIFORM_OVERLAP_SEARCH, SM_UNIFORM_GAP_INVALIDATED,
     SM_HANDLE_WORDS, SM_HANDLE_SEARCHES, SM_HANDLE_LOCAL,
     SM_PARTS, SM_PART_WORK, SM_PART_WORK_PEAK, SM_PART_ENCODE_PEAK,
     SM_READSET_ELIGIBLE, SM_READSET_SKIPPED, SM_READSET_ADDS, SM_WRITESET_ADDS, SM_GPU_WRITESET_ADDS,
@@ -380,6 +382,7 @@ struct SubmitSample {
         phase = next;
     }
 };
+extern const bool uniform_gap_cache_enabled;
 extern const bool submit_profile_enabled;
 extern thread_local SubmitSample *submit_sample;
 inline void submit_count(SubmitMetric metric, uint64_t n = 1) {

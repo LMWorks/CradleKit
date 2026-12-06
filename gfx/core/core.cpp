@@ -903,6 +903,7 @@ static void submit_profile_frame(CgCore *c) {
         "set0_allocated", "set0_allocated_writes", "set0_allocated_repeated_writes", "set0_allocated_identical",
         "update_copies", "update_bytes", "update_readbacks", "update_groups_eligible", "update_copies_elidable",
         "manifest_draw_key_checks", "manifest_draw_collection_disabled",
+        "uniform_gap_hits", "uniform_overlap_searches", "uniform_gap_invalidations",
         "handle_word_loads", "handle_pool_searches", "handle_same_pool",
         "parts", "part_work", "part_work_peak", "part_encode_peak_ms",
         "pass_readset_eligible_draws", "pass_readset_skipped", "pass_readset_adds", "pass_writeset_adds", "gpu_writeset_adds",

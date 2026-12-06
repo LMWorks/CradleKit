@@ -168,6 +168,19 @@ void random_vs_ref(uint64_t span, uint64_t maxlen, int adds, int clears) {
 }   // namespace
 
 int main(void) {
+    RangeSet gap;
+    gap.add(10, 20);
+    gap.add(30, 40);
+    uint64_t lo = 0, hi = 0;
+    T_CHECK(gap.clean_gap(20, 24, lo, hi));
+    T_EQ_U64(lo, 20);
+    T_EQ_U64(hi, 30);
+    T_CHECK(gap.clean_gap(26, 30, lo, hi));
+    T_CHECK(!gap.clean_gap(19, 23, lo, hi));
+    T_CHECK(!gap.clean_gap(27, 31, lo, hi));
+    T_CHECK(gap.clean_gap(40, 44, lo, hi));
+    T_EQ_U64(lo, 40);
+    T_EQ_U64(hi, UINT64_MAX);
     merges();
     capacity();
     random_vs_ref(1 << 16, 64, 20000, 0);          // sparse and dense: merges and splits, never full

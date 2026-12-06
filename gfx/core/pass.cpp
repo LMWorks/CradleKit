@@ -160,6 +160,8 @@ struct Builder {
         const uint8_t *shadow;   // the version's bytes as the GPU will have them, when the builder knows them
     } alias[MAX_ALIAS];
     BuildState &st;
+    // Only Builder::transfer mutates gpu_written during this build. A new builder starts with no cached gap.
+    uint64_t uniform_gap_begin = 0, uniform_gap_end = 0;
     int nalias = 0;
     uint64_t scr;                                  // next free scratch byte
     uint64_t vb_cur[CG_MAX_VERTEX] = {};           // what the back end has bound: 0 the real range, else a version
@@ -396,6 +398,10 @@ struct Builder {
     // ends before it. reads_r / writes_r: its ranges.
     void transfer(const CgRecHdr *h, const CgRange *rd, int nrd, const CgRange *wr, int nwr) {
         s.transfers++;
+        if (nwr && uniform_gap_end) {
+            uniform_gap_end = 0;
+            if (env.profile) env.profile->value[SM_UNIFORM_GAP_INVALIDATED]++;
+        }
         for (int i = 0; i < nwr; i++) st.gpu_written.add(wr[i].addr, wr[i].addr + wr[i].size);
         // (rule 9: a waiting clear over its bytes happens where it is; again after the open pass closes here, as a pass
         // that only clears gives its clears to later passes when it closes)
@@ -533,7 +539,7 @@ struct Builder {
 
     // A 32-bit word of uniform slot bank - 3 of stage sg as the draw will read it (rule 6): a version's bytes when the
     // builder knows them, else CPU bytes the GPU did not write; 0: not known
-    int uniform_word(int sg, uint32_t bank, uint64_t off, uint32_t *v) const {
+    int uniform_word(int sg, uint32_t bank, uint64_t off, uint32_t *v) {
         const CgRange &u = ubo[sg][bank - 3];
         if (off + 4 > u.size) return 0;
         uint64_t a = u.addr + off;
@@ -547,8 +553,18 @@ struct Builder {
         if (k == -2) return 0;
         // (CPU bytes no transfer wrote; unlike trusted_cpu, compute is not taken to have written them: the game writes
         // its handles into uniform data on the CPU, as nxnative's ubo_handle reads them)
-        if (!env.cpu_bytes || st.gpu_written.overlaps(a, a + 4)) return 0;
+        if (!env.cpu_bytes) return 0;
         SubmitSample *profile = env.profile;
+        const uint64_t end = a + 4;
+        if (uniform_gap_cache_enabled && uniform_gap_end && a >= uniform_gap_begin && end <= uniform_gap_end && end > a) {
+            if (profile) profile->value[SM_UNIFORM_GAP_HIT]++;
+        } else {
+            if (profile) profile->value[SM_UNIFORM_OVERLAP_SEARCH]++;
+            const bool clean = uniform_gap_cache_enabled
+                ? st.gpu_written.clean_gap(a, end, uniform_gap_begin, uniform_gap_end)
+                : !st.gpu_written.overlaps(a, end);
+            if (!clean) return 0;
+        }
         if (profile) profile->handle_search = true;
         const uint8_t *p = env.cpu_bytes(env.cpu_user, a, 4);
         if (profile) profile->handle_search = false;
@@ -558,7 +574,7 @@ struct Builder {
         return 1;
     }
     // The textures stage sg reads through its handle refs, added as reads; 0: some handle is not known
-    template <class Add> int read_handles(int sg, const StageSummary &ss, Add add) const {
+    template <class Add> int read_handles(int sg, const StageSummary &ss, Add add) {
         if (ss.tex_unknown) return 0;
         for (int i = 0; i < ss.nrefs; i++) {
             const HandleRef &r = ss.refs[i];

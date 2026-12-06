@@ -226,6 +226,12 @@ passes and staging flushes. The 240, 512 and 1,024 estimates replay the split po
 and leave staging flushes in place. First-queue time measures from the start of batch recording to entry into the
 first queue submit. GPU gaps use the existing timestamps for adjacent parts of the same batch where available.
 
+`CG_VK_PUSH_SET0_DELTA` defaults to 1. For graphics push descriptors, set 0 updates keep
+matching single-buffer bindings within a command buffer and pipeline layout. The encoder still
+resolves descriptors and stages their data before comparing payloads. The submit profile reports the
+original push count and write count alongside `set0_pushes_emitted` and `set0_push_writes_emitted`.
+Set the switch to 0 to record full updates.
+
 The staging allocation fast path (`CG_VK_STAGING_FAST`) and batched mirror copies (`CG_VK_MIRROR_BATCH`) are on
 by default. Set either to `0` to disable that optimization. Both `CG_VK_SUBMIT_FAST_PATH` and
 `CG_VK_VERTEX_BINDING_CACHE` default to 0. Set `CG_VK_SUBMIT_FAST_PATH=1` to reuse resolved programs during

@@ -359,6 +359,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
         return value ? atoi(value) != 0 : fallback;
     };
     v->staging_fast = setting("CG_VK_STAGING_FAST", true);
+    v->push_set0_delta = setting("CG_VK_PUSH_SET0_DELTA", true);
     v->mirror_batch = setting("CG_VK_MIRROR_BATCH", true);
     v->incremental_writeback = setting("CG_VK_WRITEBACK_INCREMENTAL", true);
     v->fast_readback = setting("CG_VK_READBACK_FAST", true);

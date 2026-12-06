@@ -849,6 +849,7 @@ static void submit_profile_frame(CgCore *c) {
         "mirror_regions", "mirror_bytes", "watch_calls", "watch_MiB", "program_locks",
         "vertex_layout_rebuilds", "vertex_streams_resolved", "vertex_streams_changed", "vertex_bind_calls",
         "set0_pushes", "set0_push_writes", "set0_push_repeated_writes", "set0_pushes_elidable",
+        "set0_pushes_emitted", "set0_push_writes_emitted",
         "set0_allocated", "set0_allocated_writes", "set0_allocated_repeated_writes", "set0_allocated_identical",
         "update_copies", "update_bytes", "update_readbacks", "update_groups_eligible", "update_copies_elidable",
         "handle_word_loads", "handle_pool_searches", "handle_same_pool",

@@ -2642,45 +2642,69 @@ static void set_nopush_env(const char *val) {
 #endif
 }
 
-// Per-frame descriptor-set fallback for set 0 (used when a program exceeds maxPushDescriptors or CG_VK_NO_PUSH_DESC=1):
-// draw a 6-strip batch with mid-batch splitting under both push descriptors and per-frame VkDescriptorSets and verify
-// byte-for-byte identical output.
+PFN_vkCmdPushDescriptorSetKHR original_push_set;
+std::vector<uint32_t> graphics_push_sizes;
+
+VKAPI_ATTR void VKAPI_CALL track_graphics_push(VkCommandBuffer cb, VkPipelineBindPoint point, VkPipelineLayout layout,
+                                               uint32_t set, uint32_t count, const VkWriteDescriptorSet *writes) {
+    if (point == VK_PIPELINE_BIND_POINT_GRAPHICS && set == 0) graphics_push_sizes.push_back(count);
+    original_push_set(cb, point, layout, set, count, writes);
+}
+
+// Compare full, changed-only, and allocated set 0 updates across layout changes and command-buffer splits.
 void desc_set_fallback_test() {
-    static uint8_t ref[64 * 64 * 4], dset[64 * 64 * 4];
-    const uint64_t VB = 3 << 20;
-    struct V { float x, y, z, w; uint8_t c[4]; };
+    static uint8_t ref[64 * 64 * 4], delta[64 * 64 * 4], dset[64 * 64 * 4];
+    constexpr uint64_t VB = 3 << 20, UBO = 2 << 20, BANK = 4096;
     static const uint8_t cols[6][4] = {{220, 40, 40, 255}, {40, 220, 40, 255}, {40, 40, 220, 255},
                                        {220, 220, 40, 255}, {220, 40, 220, 255}, {40, 220, 220, 255}};
-    V vtx[6 * 6];
+    float vtx[6 * 6][4];
     for (int s = 0; s < 6; s++) {
         float x0 = -1.0f + s * (2.0f / 6.0f), x1 = -1.0f + (s + 1) * (2.0f / 6.0f);
-        V q[6] = {{x0, -1, 0, 1, {}}, {x1, -1, 0, 1, {}}, {x0, 1, 0, 1, {}},
-                  {x1, -1, 0, 1, {}}, {x1, 1, 0, 1, {}}, {x0, 1, 0, 1, {}}};
-        for (int k = 0; k < 6; k++) memcpy(q[k].c, cols[s], 4), vtx[s * 6 + k] = q[k];
+        const float q[6][4] = {{x0, -1, 0, 1}, {x1, -1, 0, 1}, {x0, 1, 0, 1},
+                               {x1, -1, 0, 1}, {x1, 1, 0, 1}, {x0, 1, 0, 1}};
+        memcpy(vtx + s * 6, q, sizeof q);
     }
-    auto run_once = [&](const char *nopush, uint8_t *out) {
+    const char *initial_delta = getenv("CG_VK_PUSH_SET0_DELTA");
+    const std::string saved = initial_delta ? initial_delta : "";
+    auto run_once = [&](const char *nopush, const char *changed_only, uint8_t *out) {
         set_nopush_env(nopush);
+        set_env("CG_VK_PUSH_SET0_DELTA", changed_only);
         set_split_env("2");
         memset(mem, 0, MEM_BYTES);
         memcpy(mem + VB, vtx, sizeof vtx);
+        for (int s = 0; s < 6; s++) {
+            const float rgb[] = {cols[s][0] / 255.0f, cols[s][1] / 255.0f, cols[s][2] / 255.0f};
+            memcpy(mem + UBO + BANK * s, rgb, sizeof rgb);
+        }
+        const float alpha = 1, alternate_blue = cols[3][2] / 255.0f;
+        memcpy(mem + UBO + BANK * 6, &alpha, sizeof alpha);
+        memcpy(mem + UBO + BANK * 7, &alternate_blue, sizeof alternate_blue);
         dirty = 1;
-        CgCoreConfig cfg;
-        memset(&cfg, 0, sizeof cfg);
+        CgCoreConfig cfg{};
         cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1;
         CgCoreHost ch = {nullptr, written, quiet};
         const char *why = "";
         CgCore *c = cg_core_create(&cfg, &ch, &why);
         T_CHECK(c != nullptr);
+        if (!c) return std::vector<uint32_t>{};
         T_CHECK(cg_core_pool_add(c, A(0), MEM_BYTES, 1));
         Sph vh(CG_SHADER_VERTEX);
-        vh.vtg_in(0), vh.vtg_in(1), vh.vtg_pos_out(), vh.vtg_out(0);
-        Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ald(4, 0x90, 4), ast(0x70, 0, 4), ast(0x80, 4, 4)});
+        vh.vtg_in(0), vh.vtg_pos_out();
+        Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
         Sph ph(CG_SHADER_FRAGMENT);
         ph.b[0x18] = 0x55, ph.b[0x48] |= 0xf;
-        Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {ipa(0, 0x80), ipa(1, 0x84), ipa(2, 0x88), ipa(3, 0x8c)});
-        CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
-                             {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
-        uint32_t prog = cg_core_program(c, sc, 2);
+        const Stage fs[] = {
+            make_stage(CG_SHADER_FRAGMENT, ph.b, {ldc(0, 3, 0, 0), ldc(1, 3, 4, 0), ldc(2, 3, 8, 0), ldc(3, 4, 0, 0)}),
+            make_stage(CG_SHADER_FRAGMENT, ph.b, {ldc(0, 3, 0, 0), ldc(1, 3, 4, 0), ldc(2, 5, 0, 0), ldc(3, 4, 0, 0)})
+        };
+        uint32_t prog[2];
+        for (unsigned i = 0; i < 2; i++) {
+            CgStageCode sc[2] = {
+                {CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                {CG_STAGE_FS, fs[i].ctl.data(), fs[i].code.data(), (uint32_t)fs[i].code.size(), (uint32_t)fs[i].ctl.size()}
+            };
+            prog[i] = cg_core_program(c, sc, 2);
+        }
         r.start();
         targets();
         CgRecClearColor *cl = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
@@ -2688,38 +2712,56 @@ void desc_set_fallback_test() {
         CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
         vp->first = 0, vp->n = 1, vp->v[0][2] = 64, vp->v[0][3] = 64;
         CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
-        va->first = 0, va->n = 2, va->a[0] = CgVattr{0x2e, 0, 0}, va->a[1] = CgVattr{0x25, 16, 0};
+        va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
         CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
-        vst->first = 0, vst->n = 1, vst->stride[0] = sizeof(V);
+        vst->first = 0, vst->n = 1, vst->stride[0] = sizeof vtx[0];
         CgRecVbuf *vbr = r.put<CgRecVbuf>(CG_REC_VBUF);
         vbr->first = 0, vbr->n = 1, vbr->r[0] = CgRange{A(VB), sizeof vtx};
-        CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
-        pr->program = prog, pr->stages = 1 | 2;
-        for (int s = 0; s < 6; s++) {
+        auto uniform = [&](int bank, int slot) {
+            CgRecBuf *u = r.put<CgRecBuf>(CG_REC_UBO);
+            u->stage = CG_STAGE_FS, u->index = bank - 3, u->r = CgRange{A(UBO + BANK * slot), 16};
+        };
+        uniform(4, 6);
+        uniform(5, 7);
+        for (int s : {0, 0, 1, 2, 2, 3, 4, 5}) {
+            CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+            pr->program = prog[s == 3], pr->stages = 1 | 2;
+            uniform(3, s);
             CgRecDraw *d = r.put<CgRecDraw>(CG_REC_DRAW);
             d->prim = 4, d->first = s * 6, d->count = 6, d->instances = 1;
         }
+        graphics_push_sizes.clear();
+        original_push_set = cg::vkCmdPushDescriptorSetKHR;
+        cg::vkCmdPushDescriptorSetKHR = track_graphics_push;
         submit(c);
+        cg::vkCmdPushDescriptorSetKHR = original_push_set;
+        auto sizes = graphics_push_sizes;
         CgImage im = image();
         CgView vw = whole();
         CgRegion rg = {0, 0, 0, 64, 64, 1};
         T_CHECK(cg_core_read_image(c, &im, &vw, &rg, out, 256, 64 * 64 * 4));
         cg_core_destroy(c);
+        return sizes;
     };
-    run_once("0", ref);
-    run_once("1", dset);
+    const auto full_sizes = run_once("0", "0", ref);
+    const auto delta_sizes = run_once("0", "1", delta);
+    const auto allocated_sizes = run_once("1", "1", dset);
+    set_env("CG_VK_PUSH_SET0_DELTA", saved.empty() ? nullptr : saved.c_str());
     set_nopush_env(nullptr);
     set_split_env(nullptr);
+    if (!full_sizes.empty()) {
+        T_CHECK(full_sizes == std::vector<uint32_t>({2, 2, 2, 2, 2, 3, 2, 2}));
+        T_CHECK(delta_sizes == std::vector<uint32_t>({2, 1, 1, 2, 3, 2, 1}));
+    }
+    T_CHECK(allocated_sizes.empty());
+    T_CHECK(memcmp(ref, delta, sizeof ref) == 0);
     T_CHECK(memcmp(ref, dset, sizeof ref) == 0);
     for (int s = 0; s < 6; s++) {
         int x = (int)((s + 0.5f) * (64.0f / 6.0f));
         const uint8_t *px = dset + (32 * 64 + x) * 4;
-        T_EQ_U64(px[0], cols[s][0]);
-        T_EQ_U64(px[1], cols[s][1]);
-        T_EQ_U64(px[2], cols[s][2]);
-        T_EQ_U64(px[3], cols[s][3]);
+        for (int ch = 0; ch < 4; ch++) T_EQ_U64(px[ch], cols[s][ch]);
     }
-    printf("t_core_vk: desc_set_fallback: ok (per-frame VkDescriptorSet fallback matches push descriptors byte-for-byte)\n");
+    printf("t_core_vk: set 0 full pushes, deltas and allocated sets match\n");
 }
 
 // Lazy pool materialization: a texture-only pool tracks CPU image writes without backing a VkBuffer, and a lazy

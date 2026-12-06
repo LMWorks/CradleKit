@@ -95,7 +95,33 @@ static const bool vertex_binding_cache = [] {
     return env && atoi(env) != 0;
 }();
 
-struct Set0History;
+// a stage's descriptors from its reflection and the bound state
+struct Writes {
+    static constexpr uint32_t CAP = 512;
+    VkWriteDescriptorSet w[CAP];
+    VkDescriptorBufferInfo bi[CAP];
+    uint32_t n = 0;
+    int bad = 0;   // a binding the shader uses was left unwritten (more than CAP, or nothing to give it)
+};
+
+// Set 0 currently contains only single buffer descriptors. Compare the actual emitted payload
+// within one command buffer and bind point, using the same layout.
+struct Set0History {
+    struct Binding {
+        VkDescriptorBufferInfo info;
+        uint32_t binding;
+        VkDescriptorType type;
+
+        bool matches(const Binding &other) const {
+            return binding == other.binding && type == other.type && info.buffer == other.info.buffer &&
+                   info.offset == other.info.offset && info.range == other.info.range;
+        }
+    } writes[Writes::CAP];
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    uint64_t generation = 0;
+    uint32_t count = 0;
+};
+
 struct Enc {
     Vk *v;
     ExecState *xs = nullptr;
@@ -197,6 +223,7 @@ static void reset_bindings(Enc &e) {
     e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
     forget_vertex(e);
     e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;
+    if (e.set0_history) e.set0_history[0].layout = e.set0_history[1].layout = VK_NULL_HANDLE;
     e.s.prim = -1;
     memset(e.pushed_gen, 0, sizeof e.pushed_gen);
 }
@@ -811,64 +838,49 @@ static int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDe
     return 1;
 }
 
-// a stage's descriptors from its reflection and the bound state
-struct Writes {
-    static constexpr uint32_t CAP = 512;
-    VkWriteDescriptorSet w[CAP];
-    VkDescriptorBufferInfo bi[CAP];
-    uint32_t n = 0;
-    int bad = 0;   // a binding the shader uses was left unwritten (more than CAP, or nothing to give it)
-};
-
-// Set 0 currently contains only single buffer descriptors. Compare the actual emitted payload
-// within one command buffer and bind point, using the same layout.
-struct Set0History {
-    struct Binding {
-        VkDescriptorBufferInfo info;
-        uint32_t binding;
-        VkDescriptorType type;
-
-        bool matches(const Binding &other) const {
-            return binding == other.binding && type == other.type && info.buffer == other.info.buffer &&
-                   info.offset == other.info.offset && info.range == other.info.range;
-        }
-    } writes[Writes::CAP];
-    VkPipelineLayout layout = VK_NULL_HANDLE;
-    uint64_t generation = 0;
-    uint32_t count = 0;
-};
-
-void profile_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, const Writes &wr) {
+// Collect the changed writes while retaining the full list for a cold or unsupported layout.
+static uint32_t record_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, const Writes &wr,
+                            VkWriteDescriptorSet *delta = nullptr) {
     Set0History &last = e.set0_history[at == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0];
     const bool compatible = last.layout == vp->layout && last.generation == e.v->flush_gen;
-    uint32_t repeated = 0;
+    bool filter = delta && compatible && last.count == wr.n;
+    uint32_t repeated = 0, changed = 0;
     for (uint32_t i = 0; i < wr.n; i++) {
         const auto &w = wr.w[i];
         if (!w.pBufferInfo || w.descriptorCount != 1 || w.dstArrayElement) {
             last.layout = VK_NULL_HANDLE;
-            return;
+            return wr.n;
         }
         const Set0History::Binding next = {*w.pBufferInfo, w.dstBinding, w.descriptorType};
-        if (compatible && i < last.count && last.writes[i].matches(next)) repeated++;
+        if (compatible && i < last.count && last.writes[i].matches(next)) {
+            ++repeated;
+            continue;
+        }
+        if (filter) {
+            filter = last.writes[i].binding == next.binding && last.writes[i].type == next.type;
+            if (filter) delta[changed++] = w;
+        }
         last.writes[i] = next;
     }
     const bool identical = compatible && repeated == wr.n && last.count == wr.n;
-    last.layout = vp->layout;
+    last.layout = wr.n ? vp->layout : VK_NULL_HANDLE;
     last.generation = e.v->flush_gen;
     last.count = wr.n;
-    if (!wr.n) return;
-    uint64_t *counts = e.profile->value;
-    if (vp->use_desc_set) {
-        counts[SM_ALLOC_SETS]++;
-        counts[SM_ALLOC_WRITES] += wr.n;
-        counts[SM_ALLOC_REPEATED] += repeated;
-        counts[SM_ALLOC_IDENTICAL] += identical;
-    } else {
-        counts[SM_PUSH_SETS]++;
-        counts[SM_PUSH_WRITES] += wr.n;
-        counts[SM_PUSH_REPEATED] += repeated;
-        counts[SM_PUSH_ELIDABLE] += identical;
+    if (e.profile && wr.n) {
+        uint64_t *counts = e.profile->value;
+        if (vp->use_desc_set) {
+            counts[SM_ALLOC_SETS]++;
+            counts[SM_ALLOC_WRITES] += wr.n;
+            counts[SM_ALLOC_REPEATED] += repeated;
+            counts[SM_ALLOC_IDENTICAL] += identical;
+        } else {
+            counts[SM_PUSH_SETS]++;
+            counts[SM_PUSH_WRITES] += wr.n;
+            counts[SM_PUSH_REPEATED] += repeated;
+            counts[SM_PUSH_ELIDABLE] += identical;
+        }
     }
+    return filter ? changed : wr.n;
 }
 
 void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) {
@@ -1143,8 +1155,11 @@ void pull_unbind(Enc &e) {
 
 // The descriptor pools' set, bound with this layout after its set 0 was pushed (a push with another layout disturbs it)
 void bind_pools(Enc &e, VkPipelineLayout layout, VkPipelineBindPoint at) {
-    VkPipelineLayout &bound = e.pools_bound[at == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0];
+    const int point = at == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0;
+    VkPipelineLayout &bound = e.pools_bound[point];
     if (bound == layout) return;
+    if (e.set0_history && e.set0_history[point].layout != layout)
+        e.set0_history[point].layout = VK_NULL_HANDLE;
     vkCmdBindDescriptorSets(e.cb, at, layout, CG_SHADER_POOL_SET, 1, &e.v->pool_set, 0, nullptr);
     bound = layout;
 }
@@ -1304,8 +1319,21 @@ int bind_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, Writes &wr) {
     }
     publish_mirror_writes(e);
     if (!vp->use_desc_set) {
-        if (wr.n) vkCmdPushDescriptorSetKHR(e.cb, at, vp->layout, 0, wr.n, wr.w);
-        if (e.set0_history) profile_set0(e, vp, at, wr);
+        uint32_t count = wr.n;
+        const VkWriteDescriptorSet *writes = wr.w;
+        const bool filter = e.v->push_set0_delta && at == VK_PIPELINE_BIND_POINT_GRAPHICS && !e.b->trace;
+        if (filter) {
+            static thread_local VkWriteDescriptorSet delta[Writes::CAP];
+            count = record_set0(e, vp, at, wr, delta);
+            if (count != wr.n) writes = delta;
+        } else if (e.profile) {
+            record_set0(e, vp, at, wr);
+        }
+        if (count) vkCmdPushDescriptorSetKHR(e.cb, at, vp->layout, 0, count, writes);
+        if (e.profile) {
+            e.profile->value[SM_PUSH_EMITTED] += count != 0;
+            e.profile->value[SM_PUSH_EMITTED_WRITES] += count;
+        }
         return 1;
     }
     VkDescriptorSet ds = alloc_set0(e.v, vp->set[0]);
@@ -1316,7 +1344,8 @@ int bind_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, Writes &wr) {
     for (uint32_t i = 0; i < wr.n; i++) wr.w[i].dstSet = ds;
     if (wr.n) vkUpdateDescriptorSets(e.v->dev, wr.n, wr.w, 0, nullptr);
     vkCmdBindDescriptorSets(e.cb, at, vp->layout, 0, 1, &ds, 0, nullptr);
-    if (e.set0_history) profile_set0(e, vp, at, wr);
+    if (e.profile) record_set0(e, vp, at, wr);
+    else if (e.set0_history) e.set0_history[at == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0].layout = VK_NULL_HANDLE;
     return 1;
 }
 
@@ -2762,7 +2791,6 @@ void transfer(Enc &e, const CgRecHdr *h) {
         const bool evaluated = vk_dlss_evaluate(v, e.cb, u);
         // Streamline may have recorded commands before reporting a failure.
         reset_bindings(e);
-        if (e.set0_history) e.set0_history[0].layout = e.set0_history[1].layout = VK_NULL_HANDLE;
         if (evaluated) break;
         struct { CgRecHdr h; CgRecCopyImage c; } f;   // without DLSS: the input's rectangle filtered onto the output's
         memset(&f, 0, sizeof f);
@@ -3497,7 +3525,7 @@ static void encode_batch(Enc &e) {
     prepare_images(e, *b.s);
     prepare_mirror_publications(e);
     if (submit_sample) submit_sample->enter(SM_ENCODE);
-    if (e.profile) {
+    if (e.profile || (v->push_set0_delta && !b.trace)) {
         static thread_local Set0History history[2];
         history[0].layout = history[1].layout = VK_NULL_HANDLE;
         e.set0_history = history;

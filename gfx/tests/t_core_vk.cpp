@@ -816,6 +816,82 @@ void dispatch_barrier_test() {
     cg_core_destroy(c);
 }
 
+// Replay into two fake set copies. A driver callback observes the grouped writes and the final contents.
+struct PoolReplayProbe {
+    uint64_t values[2][CG_SHADER_POOL_BINDINGS][4] = {};
+    unsigned writes = 0, elements = 0;
+};
+PoolReplayProbe *pool_probe;
+
+VKAPI_ATTR void VKAPI_CALL pool_replay_update(VkDevice, uint32_t n, const VkWriteDescriptorSet *w,
+                                             uint32_t, const VkCopyDescriptorSet *) {
+    pool_probe->writes += n;
+    for (uint32_t k = 0; k < n; k++) {
+        const auto &x = w[k];
+        const size_t copy = (uintptr_t)x.dstSet - 1;
+        pool_probe->elements += x.descriptorCount;
+        for (uint32_t j = 0; j < x.descriptorCount; j++) {
+            auto &value = pool_probe->values[copy][x.dstBinding][x.dstArrayElement + j];
+            value = x.pTexelBufferView ? (uintptr_t)x.pTexelBufferView[j] : (uintptr_t)x.pImageInfo[j].imageView;
+        }
+    }
+}
+
+void pool_replay_test() {
+    const char *switch_value = getenv("CG_VK_POOL_REPLAY_DELTA");
+    const bool delta = !switch_value || atoi(switch_value);
+    const uint32_t image = CG_SHADER_POOL_SAMPLED, texel = CG_SHADER_POOL_TEXEL;
+    auto v = std::make_unique<cg::Vk>();
+    v->pool_sets.resize(2);
+    PoolReplayProbe probe;
+    for (unsigned i = 0; i < 2; i++) {
+        v->pool_sets[i].set = (VkDescriptorSet)(uintptr_t)(i + 1);
+        for (unsigned slot = 0; slot < 4; slot++) {
+            probe.values[i][image][slot] = 11;
+            probe.values[i][texel][slot] = 21;
+        }
+    }
+    v->pool_defaults[image] = {11, 0};
+    v->pool_defaults[texel] = {21, 0};
+    pool_probe = &probe;
+    const auto saved_update = cg::vkUpdateDescriptorSets;
+    cg::vkUpdateDescriptorSets = pool_replay_update;
+    auto img = [&](unsigned slot, uintptr_t handle, uint64_t serial) {
+        v->pool_log.push_back({image, slot, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                               (VkImageView)handle, VK_NULL_HANDLE, VK_NULL_HANDLE, serial});
+    };
+    auto buf = [&](unsigned slot, uintptr_t handle, uint64_t serial) {
+        v->pool_log.push_back({texel, slot, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+                               VK_NULL_HANDLE, VK_NULL_HANDLE, (VkBufferView)handle, serial});
+    };
+    img(1, 12, 1), img(2, 13, 2), img(3, 11, 0);
+    cg::pool_apply(v.get(), 0);
+    T_EQ_U64(probe.writes, delta ? 1 : 3);
+    T_EQ_U64(probe.elements, delta ? 2 : 3);
+    T_EQ_U64(probe.values[0][image][1], 12);
+    T_EQ_U64(probe.values[0][image][2], 13);
+    T_EQ_U64(probe.values[1][image][1], 11);
+
+    probe.writes = probe.elements = 0;
+    img(1, 11, 0), img(2, 11, 0);   // unregister both images
+    img(1, 12, 3);                 // re-register with a recycled handle
+    buf(2, 22, 4);                 // the second slot switches to a buffer texture
+    cg::pool_apply(v.get(), 0);
+    T_EQ_U64(probe.elements, 3);
+    T_EQ_U64(probe.values[0][image][2], 11);
+    T_EQ_U64(probe.values[0][texel][2], 22);
+
+    probe.writes = probe.elements = 0;
+    cg::pool_apply(v.get(), 1);     // missed both applications and must ignore the superseded views
+    T_EQ_U64(probe.elements, delta ? 2 : 4);
+    T_EQ_U64(probe.values[1][image][1], 12);
+    T_EQ_U64(probe.values[1][image][2], 11);
+    T_EQ_U64(probe.values[1][texel][2], 22);
+    T_CHECK(v->pool_log.empty());
+    cg::vkUpdateDescriptorSets = saved_update;
+    pool_probe = nullptr;
+}
+
 // Bindless constant buffer reads (cx[UR][offset], LDC 0x582) through a plain GPU address (as the front end's c0
 // entries hold) and through a handle in the hardware's layout ((address >> 4) | (size >> 4) << 45, as games build
 // them): both read the buffer. The stage stores what it read through its storage entry
@@ -6299,6 +6375,7 @@ int main(void) {
     const char *shader_bounds = getenv("CG_VK_SHADER_BOUNDS");
     const bool bounds = shader_bounds && atoi(shader_bounds) != 0;
     vertex_binding_test();
+    pool_replay_test();
     setvbuf(stdout, nullptr, _IONBF, 0);   // (a run that hangs still shows how far it got)
 #ifdef _WIN32   // (MinGW's C runtime has no aligned_alloc)
     mem = (uint8_t *)_aligned_malloc(MEM_BYTES, 65536);

@@ -900,6 +900,8 @@ static void submit_profile_frame(CgCore *c) {
         "vertex_layout_rebuilds", "vertex_streams_resolved", "vertex_streams_changed", "vertex_bind_calls",
         "set0_pushes", "set0_push_writes", "set0_push_repeated_writes", "set0_pushes_elidable",
         "set0_pushes_emitted", "set0_push_writes_emitted",
+        "pool_log_appended", "pool_log_replayed", "pool_replay_unique", "pool_replay_default_skips",
+        "pool_replay_same", "pool_replay_elements", "pool_replay_writes", "pool_set_rotations", "pool_driver_update_ms",
         "set0_allocated", "set0_allocated_writes", "set0_allocated_repeated_writes", "set0_allocated_identical",
         "update_copies", "update_bytes", "update_readbacks", "update_groups_eligible", "update_copies_elidable",
         "manifest_draw_key_checks", "manifest_draw_collection_disabled",
@@ -928,7 +930,7 @@ static void submit_profile_frame(CgCore *c) {
         for (int i = 0; i < w.count; i++) sum += (samples[i] = w.frames[i].value[m]);
         std::sort(samples, samples + w.count);
         const bool time = m <= SM_SUBMIT || m == SM_PART_ENCODE_PEAK || m == SM_QUEUE_NS ||
-                          m == SM_FIRST_QUEUE_NS || m == SM_GPU_GAP_NS || m == SM_GPU_BATCH_GAP_NS;
+                          m == SM_FIRST_QUEUE_NS || m == SM_GPU_GAP_NS || m == SM_GPU_BATCH_GAP_NS || m == SM_POOL_UPDATE_NS;
         double unit = time ? 1e6 : m == SM_WATCH_BYTES ? 1048576.0 : 1.0;
         core_log(c, "core: submit profile frames %llu-%llu: %s mean %.3f median %.3f p95 %.3f max %.3f",
                  (unsigned long long)(c->total.frames + 2 - w.count), (unsigned long long)(c->total.frames + 1),
@@ -936,6 +938,14 @@ static void submit_profile_frame(CgCore *c) {
                  samples[113] / unit, samples[119] / unit);
     }
     pool_scan_profile(c, w);
+    for (unsigned copy = 0; copy < POOL_SET_LIMIT; copy++) {
+        uint64_t replayed = 0;
+        for (int i = 0; i < w.count; i++) replayed += w.frames[i].pool_replayed_by_copy[copy];
+        if (replayed)
+            core_log(c, "core: submit profile frames %llu-%llu: pool copy %u replayed %llu log entries",
+                     (unsigned long long)(c->total.frames + 2 - w.count), (unsigned long long)(c->total.frames + 1),
+                     copy, (unsigned long long)replayed);
+    }
     if (c->be && c->be->pool_retire_stats) {
         const PoolRetireStats r = c->be->pool_retire_stats(c->be->self);
         core_log(c, "core: submit profile pool retirement through frame %llu: blocking waits %llu (%.3f ms), "

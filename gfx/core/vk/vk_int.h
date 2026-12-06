@@ -157,6 +157,7 @@ struct Img {
     uint8_t wb_stale = 0, wb_indexed = 0;
     uint64_t wb_fence = 0;
     uint64_t last_frame = 0;   // Vk::frame_seq when last referenced (for idle eviction)
+    uint64_t pool_view_serial = 0;  // identity of this image's Vulkan views, assigned on first pool registration
     uint32_t pool_ref = 0;     // number of descriptor-pool slots currently pointing to this image
     uint8_t astc_bw = 0, astc_bh = 0, astc_srgb = 0;   // ASTC transcoded (the device has no ASTC): the block size
     uint8_t astc_bc = 0;                               // ... kept as BC3 (3) or BC7 (7); 0: as RGBA8
@@ -613,9 +614,17 @@ struct Vk {
     // goes to the next copy whose batches are done (it catches up on the writes it missed first, from pool_log) instead
     // of waiting for the GPU; other writes go to the current copy alone. fence: the last batch that bound the copy;
     // applied: the writes of pool_log (absolute index, pool_log_base the first kept) it has
+    // Binding fixes descriptor type and layout. The serial also distinguishes handles recycled by the driver.
+    struct PoolValue {
+        uint64_t handle = 0, serial = 0;
+        bool operator==(const PoolValue &rhs) const { return handle == rhs.handle && serial == rhs.serial; }
+    };
+    static constexpr unsigned POOL_VALUE_PAGE = 64;
     struct PoolSet {
         VkDescriptorSet set = VK_NULL_HANDLE;
         uint64_t applied = 0, fence = 0;
+        // An untouched page, or a zero entry in a page, holds that binding's initial stand-in.
+        std::vector<std::unique_ptr<PoolValue[]>> values[CG_SHADER_POOL_BINDINGS];
     };
     struct PoolLogW {
         uint32_t binding, element;
@@ -623,12 +632,26 @@ struct Vk {
         VkImageView view;
         VkSampler sampler;
         VkBufferView texel;
+        uint64_t serial;
+        uint64_t key() const { return (uint64_t)binding << 32 | element; }
+        bool is_texel() const {
+            return type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        }
+        PoolValue value() const {
+            return {texel ? (uint64_t)texel : view ? (uint64_t)view : (uint64_t)sampler, serial};
+        }
     };
+    PoolValue pool_defaults[CG_SHADER_POOL_BINDINGS];
+    uint64_t pool_view_serial = 0;
     std::vector<PoolSet> pool_sets;
     uint32_t pool_cur = 0;
     std::vector<PoolLogW> pool_log;
     bool pool_reset_pending = false;
     uint64_t pool_log_base = 0, pool_switches = 0;
+    // Purges may append and replay outside a profiled submission. Carry those counts into the next pool sync.
+    struct PoolReplayProfile {
+        uint64_t appended, replayed[POOL_SET_LIMIT], unique, same, default_skips, elements, writes, rotations, ns;
+    } pool_replay_profile = {};
     uint32_t pool_n = 0, pool_guest_limit = 0;
     bool shader_bounds = false;
     int pool_filled = 0;                         // the stand-ins written (the first batch)
@@ -667,7 +690,11 @@ struct Vk {
     std::vector<uint64_t> pool_tex_key;
     VkSampler pool_samp_cur[4096] = {};
     int pool_sync_all = 0;   // every change of the table waits for the GPU (KosmicKrisp), not only a live one's
-    std::unordered_map<TexelViewKey, VkBufferView, TexelViewHash> texel_views;
+    struct TexelView {
+        VkBufferView view = VK_NULL_HANDLE;
+        uint64_t serial = 0;   // the lifetime of this view, distinct even if Vulkan recycles the handle
+    };
+    std::unordered_map<TexelViewKey, TexelView, TexelViewHash> texel_views;
     uint64_t pool_writes = 0, pool_overflow = 0, pool_unsupported = 0;
     // Two-level 4 KiB guest page table (vk_mem.cpp; CgCoreConfig.guest_pages) covering [0, 1 TiB):
     // L1: 262,144 u64 entries (2 MiB, indexed by addr >> 22) -> device address of an 8 KiB L2 table, or 0.
@@ -991,6 +1018,7 @@ int vk_pool_init(Vk *v, const char **why);   // the layout and the set (device c
 void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt);
 void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<VkBufferView> *retired);
 void vk_pool_free(Vk *v);
+void pool_apply(Vk *v, uint32_t s);
 
 // vk_exec.cpp
 bool vk_execute(Vk *v, Batch &b);

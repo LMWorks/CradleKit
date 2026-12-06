@@ -11,13 +11,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <algorithm>
 #include <unordered_set>
 
 #include "vk_int.h"
 
 namespace cg {
-
-void pool_apply(Vk *v, uint32_t s);
 
 namespace {
 
@@ -66,24 +65,25 @@ CgImage dummy_desc(int view) {
 
 // One batch's writes into the pool set (the infos kept by index until the vectors stop growing)
 struct PoolWrites {
-    struct W { uint32_t binding, element; VkDescriptorType type; size_t at; };
+    struct W { uint32_t binding, element; VkDescriptorType type; size_t at; uint64_t serial; };
     std::vector<W> w;
     std::vector<VkDescriptorImageInfo> ii;
     std::vector<VkBufferView> bv;
-    std::vector<VkWriteDescriptorSet> out;
-    void image(Vk *, uint32_t binding, uint32_t element, VkDescriptorType type, VkImageView view, VkSampler s) {
+    void image(Vk *, uint32_t binding, uint32_t element, VkDescriptorType type, VkImageView view, VkSampler s,
+               uint64_t serial = 0) {
         ii.push_back({s, view, VK_IMAGE_LAYOUT_GENERAL});
-        w.push_back({binding, element, type, ii.size() - 1});
+        w.push_back({binding, element, type, ii.size() - 1, serial});
     }
-    void texel(Vk *, uint32_t binding, uint32_t element, VkDescriptorType type, VkBufferView view) {
+    void texel(Vk *, uint32_t binding, uint32_t element, VkDescriptorType type, VkBufferView view, uint64_t serial = 0) {
         if (!view) return;
         bv.push_back(view);
-        w.push_back({binding, element, type, bv.size() - 1});
+        w.push_back({binding, element, type, bv.size() - 1, serial});
     }
     void enqueue(Vk *v) {
+        if (submit_profile_enabled) v->pool_replay_profile.appended += w.size();
         for (const W &x : w) {
-            Vk::PoolLogW l = {x.binding, x.element, x.type, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
-            if (x.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || x.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
+            Vk::PoolLogW l = {x.binding, x.element, x.type, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, x.serial};
+            if (l.is_texel())
                 l.texel = bv[x.at];
             else
                 l.view = ii[x.at].imageView, l.sampler = ii[x.at].sampler;
@@ -100,6 +100,33 @@ struct PoolWrites {
 
 }   // namespace
 
+// Record what this copy will hold after the write. An absent entry represents pool_fill's initial value.
+static bool pool_value_changed(Vk *v, Vk::PoolSet &ps, const Vk::PoolLogW &l, bool &standin) {
+    auto &pages = ps.values[l.binding];
+    const uint32_t page = l.element / Vk::POOL_VALUE_PAGE, slot = l.element % Vk::POOL_VALUE_PAGE;
+    Vk::PoolValue *values = page < pages.size() ? pages[page].get() : nullptr;
+    const auto fallback = v->pool_defaults[l.binding];
+    const auto applied = values && values[slot].handle ? values[slot] : fallback;
+    const auto value = l.value();
+    standin = value == fallback;
+    if (value == applied) return false;
+    if (!values) {
+        if (page >= pages.size()) pages.resize(page + 1);
+        pages[page] = std::make_unique<Vk::PoolValue[]>(Vk::POOL_VALUE_PAGE);
+        values = pages[page].get();
+    }
+    values[slot] = standin ? Vk::PoolValue{} : value;
+    return true;
+}
+
+static bool pool_replay_delta() {
+    static const bool enabled = [] {
+        const char *setting = getenv("CG_VK_POOL_REPLAY_DELTA");
+        return !setting || atoi(setting);
+    }();
+    return enabled;
+}
+
 // Copy s of the set up to date with the log; then the log's start that every copy has dropped. A copy left behind by
 // more than POOL_LOG_MAX writes is brought up to date at once (after its batches, which it waits for: rare, a copy
 // unused for that long)
@@ -114,23 +141,75 @@ void pool_apply(Vk *v, uint32_t s) {
         // write after it put the stand-in back), which the driver must not be given
         static thread_local std::vector<VkWriteDescriptorSet> out;
         static thread_local std::vector<VkDescriptorImageInfo> ii;
+        static thread_local std::vector<VkBufferView> bv;
+        static thread_local std::vector<const Vk::PoolLogW *> pending;
         static thread_local std::unordered_set<uint64_t> seen;
-        out.clear(), ii.clear(), seen.clear();
-        ii.reserve(end - ps.applied);
-        for (uint64_t i = end; i-- > ps.applied;) {
-            const Vk::PoolLogW &l = v->pool_log[i - v->pool_log_base];
-            if (!seen.insert((uint64_t)l.binding << 32 | l.element).second) continue;
-            VkWriteDescriptorSet o = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ps.set, l.binding, l.element, 1, l.type};
-            if (l.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || l.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
-                o.pTexelBufferView = &l.texel;
-            } else {
-                ii.push_back({l.sampler, l.view, VK_IMAGE_LAYOUT_GENERAL});
-                o.pImageInfo = &ii.back();
+        out.clear(), ii.clear(), bv.clear(), pending.clear();
+        const bool delta = pool_replay_delta();
+        const size_t count = end - ps.applied;
+        uint64_t unique = 0, same = 0, default_skips = 0;
+        ii.reserve(count);
+        auto emit = [&](const Vk::PoolLogW &l, bool adjacent) {
+            const bool texel = l.is_texel();
+            if (texel && delta) bv.push_back(l.texel);
+            if (!texel) ii.push_back({l.sampler, l.view, VK_IMAGE_LAYOUT_GENERAL});
+            if (adjacent) {
+                out.back().descriptorCount++;
+                return;
             }
+            VkWriteDescriptorSet o = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ps.set, l.binding, l.element, 1, l.type};
+            if (texel) o.pTexelBufferView = delta ? &bv.back() : &l.texel;
+            else o.pImageInfo = &ii.back();
             out.push_back(o);
+        };
+        if (delta) {
+            pending.reserve(count);
+            for (uint64_t i = ps.applied; i < end; i++) pending.push_back(&v->pool_log[i - v->pool_log_base]);
+            std::sort(pending.begin(), pending.end(), [](const auto *a, const auto *b) {
+                return a->key() != b->key() ? a->key() < b->key() : a > b;  // newest first at each element
+            });
+            bv.reserve(count);
+            uint64_t last = UINT64_MAX;
+            for (const auto *entry : pending) {
+                const auto &l = *entry;
+                if (l.key() == last) continue;
+                last = l.key();
+                unique++;
+                bool standin;
+                if (!pool_value_changed(v, ps, l, standin)) {
+                    same++;
+                    default_skips += standin;
+                    continue;
+                }
+                const bool adjacent = !out.empty() && out.back().dstBinding == l.binding &&
+                    out.back().descriptorType == l.type && out.back().dstArrayElement + out.back().descriptorCount == l.element;
+                emit(l, adjacent);
+            }
+        } else {
+            seen.clear();
+            for (uint64_t i = end; i-- > ps.applied;) {
+                const auto &l = v->pool_log[i - v->pool_log_base];
+                if (!seen.insert(l.key()).second) continue;
+                unique++;
+                emit(l, false);
+            }
         }
-        v->pool_writes += out.size();
-        vkUpdateDescriptorSets(v->dev, (uint32_t)out.size(), out.data(), 0, nullptr);
+        const uint64_t emitted = unique - same;
+        v->pool_writes += emitted;
+        if (submit_profile_enabled) {
+            auto &profile = v->pool_replay_profile;
+            profile.replayed[s] += count;
+            profile.unique += unique;
+            profile.default_skips += default_skips;
+            profile.same += same;
+            profile.elements += emitted;
+            profile.writes += out.size();
+        }
+        if (!out.empty()) {
+            const uint64_t start = submit_profile_enabled ? plat_now_ns() : 0;
+            vkUpdateDescriptorSets(v->dev, (uint32_t)out.size(), out.data(), 0, nullptr);
+            if (submit_profile_enabled) v->pool_replay_profile.ns += plat_now_ns() - start;
+        }
         ps.applied = end;
     }
     uint64_t lo = end;
@@ -151,11 +230,11 @@ void pool_apply(Vk *v, uint32_t s) {
 
 // The view of a buffer texture's texels (NVN_TEXTURE_TARGET_BUFFER) as a texel buffer (storage: a storage texel
 // buffer, NULL when the format cannot be one); kept for the device's life, by address, size, format and kind
-static VkBufferView texel_view(Vk *v, const CgImage &img, int storage) {
+static Vk::TexelView texel_view(Vk *v, const CgImage &img, int storage) {
     FormatInfo f = format_info(img.format);
     VkFormat fmt = vk_format(img.format);
     uint64_t bytes = (uint64_t)img.width * (f.bpb ? f.bpb : 4);
-    if (fmt == VK_FORMAT_UNDEFINED || !bytes) return VK_NULL_HANDLE;
+    if (fmt == VK_FORMAT_UNDEFINED || !bytes) return {};
     const Vk::TexelViewKey key{img.addr, bytes, img.format, storage != 0};
     auto it = v->texel_views.find(key);
     if (it != v->texel_views.end()) return it->second;
@@ -185,8 +264,9 @@ static VkBufferView texel_view(Vk *v, const CgImage &img, int storage) {
                                      bytes < maxb ? bytes : maxb};
         if (vkCreateBufferView(v->dev, &ci, nullptr, &bv) != VK_SUCCESS) bv = VK_NULL_HANDLE;
     }
-    v->texel_views.emplace(key, bv);
-    return bv;
+    const Vk::TexelView view{bv, bv ? ++v->pool_view_serial : 0};
+    v->texel_views.emplace(key, view);
+    return view;
 }
 
 int vk_pool_init(Vk *v, const char **why) {
@@ -253,14 +333,14 @@ int vk_pool_init(Vk *v, const char **why) {
     uint32_t copies = v->pool_sync_all ? 4 : 8;
     if (const char *e = getenv("CG_VK_POOL_SETS")) copies = (uint32_t)atoi(e);
     if (copies < 1) copies = 1;
-    if (copies > 16) copies = 16;
+    if (copies > POOL_SET_LIMIT) copies = POOL_SET_LIMIT;
     for (; copies >= 1; copies--) {
         VkDescriptorPoolSize psk[5];
         for (int i = 0; i < 5; i++) psk[i] = {ps[i].type, ps[i].descriptorCount * copies};
         VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr,
                                          VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, copies, 5, psk};
         if (vkCreateDescriptorPool(v->dev, &pi, nullptr, &v->pool_pool)) continue;
-        v->pool_sets.assign(copies, Vk::PoolSet{});
+        v->pool_sets.resize(copies);
         uint32_t got = 0;
         for (; got < copies; got++) {
             VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, v->pool_pool, 1,
@@ -350,6 +430,11 @@ static void pool_fill(Vk *v, VkCommandBuffer cb, PoolWrites &wr) {
             ii.insert(ii.end(), cnt, info);
             x.pImageInfo = &ii[at];
         }
+        if (x.pTexelBufferView) v->pool_defaults[b] = {(uint64_t)*x.pTexelBufferView, 0};
+        else {
+            const auto &info = *x.pImageInfo;
+            v->pool_defaults[b] = {info.imageView ? (uint64_t)info.imageView : (uint64_t)info.sampler, 0};
+        }
         w.push_back(x);
     }
     for (const Vk::PoolSet &ps : v->pool_sets) {   // (every copy: the stand-ins, then the log from its start)
@@ -413,11 +498,11 @@ static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t 
     if (!t) return;   // gone: the stand-ins again
     if (t->img.target == 10) {   // a buffer texture: its texels as a texel buffer and, where the format can be, a storage one
         FormatInfo f = format_info(t->img.format);
-        VkBufferView tv = texel_view(v, t->img, 0), sv = texel_view(v, t->img, 1);
+        const auto tv = texel_view(v, t->img, 0), sv = texel_view(v, t->img, 1);
         const uint64_t bpb = f.bpb ? f.bpb : 4;
         v->pool_texel_addr[id] = t->img.addr;
         v->pool_texel_size[id] = t->img.width * bpb;
-        if (sv) v->pool_texel_write_size[id] = std::min(t->img.width, v->props.limits.maxTexelBufferElements) * bpb;
+        if (sv.view) v->pool_texel_write_size[id] = std::min(t->img.width, v->props.limits.maxTexelBufferElements) * bpb;
         if (t->img.addr) {
             v->pool_texel_count++;
             ++v->mirror_texel_epoch;
@@ -425,16 +510,18 @@ static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t 
             const uint64_t te = t->img.addr + v->pool_texel_size[id];
             if (te > v->pool_texel_hi) v->pool_texel_hi = te;
         }
-        wr.texel(v, CG_SHADER_POOL_TEXEL, id, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, tv ? tv : v->pool_dummy_texel);
-        wr.texel(v, CG_SHADER_POOL_STORAGE_TEXEL, id, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, sv ? sv : v->pool_dummy_storage_texel);
+        wr.texel(v, CG_SHADER_POOL_TEXEL, id, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+                 tv.view ? tv.view : v->pool_dummy_texel, tv.serial);
+        wr.texel(v, CG_SHADER_POOL_STORAGE_TEXEL, id, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+                 sv.view ? sv.view : v->pool_dummy_storage_texel, sv.serial);
         const uint32_t type = vk_format(t->img.format) == VK_FORMAT_S8_UINT ? 2 : format_color_type(t->img.format);
-        const uint32_t tag = (tv ? type : 0) | (sv ? (type + 1) << CG_SHADER_TEXEL_CLASS_SHIFT : 0);
+        const uint32_t tag = (tv.view ? type : 0) | (sv.view ? (type + 1) << CG_SHADER_TEXEL_CLASS_SHIFT : 0);
         if (tag) wr.texel(v, CG_SHADER_POOL_TEXEL_CLASS, id, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, v->pool_tags[tag]);
-        if (tv) {
+        if (tv.view) {
             if (id >= v->texel_classes.size()) v->texel_classes.resize(id + 1);
             v->texel_classes[id] = (uint8_t)(1 + type);
         }
-        if (!tv) v->pool_unsupported++;
+        if (!tv.view) v->pool_unsupported++;
         v->pool_tex_key[id] = pool_entry_key(t);
         return;
     }
@@ -446,6 +533,7 @@ static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t 
     v->pool_tex_key[id] = pool_entry_key(t);
     v->pool_img[id] = im;
     im->pool_ref++;
+    if (!im->pool_view_serial) im->pool_view_serial = ++v->pool_view_serial;
     vk_img_prepare(v, cb, im);
     uint32_t layers = t->view.layers ? t->view.layers : im->layers;
     uint32_t target = t->view.target != 0xff ? t->view.target : t->img.target;
@@ -456,13 +544,15 @@ static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint32_t 
         if (vo[i].layers) cv.layers = vo[i].layers;
         if ((vo[i].target == 8 || vo[i].target == 9) && im->layers % 6) continue;   // (not cube compatible)
         VkImageView view = vk_img_view(v, im, &cv, 0);
-        if (view) wr.image(v, CG_SHADER_POOL_SAMPLED + views[i], id, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, view, VK_NULL_HANDLE);
+        if (view) wr.image(v, CG_SHADER_POOL_SAMPLED + views[i], id, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                           view, VK_NULL_HANDLE, im->pool_view_serial);
         // the storage view types (1D, 1D array, 2D, 2D array, 3D) the same, without swizzle, the first level
         if (views[i] <= CG_SHADER_POOL_VIEW_3D && im->storage) {
             CgView sv = cv;
             memset(sv.swizzle, 0, sizeof sv.swizzle);
             VkImageView s = vk_img_view(v, im, &sv, 2);
-            if (s) wr.image(v, CG_SHADER_POOL_STORAGE + views[i], id, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, s, VK_NULL_HANDLE);
+            if (s) wr.image(v, CG_SHADER_POOL_STORAGE + views[i], id, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                            s, VK_NULL_HANDLE, im->pool_view_serial);
         }
     }
 }
@@ -483,6 +573,7 @@ static void pool_wait_update(Vk *v) {
         if (v->pool_sets[next].fence > done) vk_wait(v, v->pool_sets[next].fence, "descriptor_rotation", done);
         v->pool_cur = next, v->pool_set = v->pool_sets[next].set;
         v->pool_switches++;
+        if (submit_profile_enabled) v->pool_replay_profile.rotations++;
     } else {
         vk_wait_all(v, "descriptor_single_copy");
     }
@@ -549,6 +640,20 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt) {
     // read any of them
     auto *profile = submit_profiler();
     if (profile) {
+        auto &counts = v->pool_replay_profile;
+        profile->value[SM_POOL_LOG_APPENDED] += counts.appended;
+        for (uint32_t copy = 0; copy < v->pool_sets.size(); copy++) {
+            profile->value[SM_POOL_LOG_REPLAYED] += counts.replayed[copy];
+            profile->pool_replayed_by_copy[copy] += counts.replayed[copy];
+        }
+        profile->value[SM_POOL_REPLAY_UNIQUE] += counts.unique;
+        profile->value[SM_POOL_REPLAY_DEFAULT_SKIPS] += counts.default_skips;
+        profile->value[SM_POOL_REPLAY_SAME] += counts.same;
+        profile->value[SM_POOL_REPLAY_ELEMENTS] += counts.elements;
+        profile->value[SM_POOL_REPLAY_WRITES] += counts.writes;
+        profile->value[SM_POOL_ROTATIONS] += counts.rotations;
+        profile->value[SM_POOL_UPDATE_NS] += counts.ns;
+        counts = {};
         profile->pool_scan_lengths.push_back(v->pool_img.size());
         profile->value[SM_POOL_SCAN_SUBMITS]++;
         profile->value[SM_POOL_SCAN_SLOTS] += v->pool_img.size();
@@ -619,12 +724,12 @@ void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<VkBuff
         }
     }
     for (auto it = v->texel_views.begin(); it != v->texel_views.end(); ) {
-        const auto &[key, view] = *it;
+        const auto &[key, texel] = *it;
         const uint64_t tend = key.size > UINT64_MAX - key.addr ? UINT64_MAX : key.addr + key.size;
         if (key.addr < end && addr < tend) {
-            if (view) {
-                if (retired) retired->push_back(view);
-                else vkDestroyBufferView(v->dev, view, nullptr);
+            if (texel.view) {
+                if (retired) retired->push_back(texel.view);
+                else vkDestroyBufferView(v->dev, texel.view, nullptr);
             }
             it = v->texel_views.erase(it);
         } else {
@@ -634,8 +739,8 @@ void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<VkBuff
 }
 
 void vk_pool_free(Vk *v) {
-    for (const auto &[key, view] : v->texel_views)
-        if (view) vkDestroyBufferView(v->dev, view, nullptr);
+    for (const auto &[key, texel] : v->texel_views)
+        if (texel.view) vkDestroyBufferView(v->dev, texel.view, nullptr);
     v->texel_views.clear();
     for (auto &tag : v->pool_tags) {
         if (tag) vkDestroyBufferView(v->dev, tag, nullptr);
@@ -651,6 +756,8 @@ void vk_pool_free(Vk *v) {
     if (v->pool_layout) vkDestroyDescriptorSetLayout(v->dev, v->pool_layout, nullptr);
     v->pool_pool = VK_NULL_HANDLE, v->pool_layout = VK_NULL_HANDLE, v->pool_set = VK_NULL_HANDLE;
     v->pool_sets.clear(), v->pool_cur = 0, v->pool_log.clear(), v->pool_log_base = 0;
+    for (auto &value : v->pool_defaults) value = {};
+    v->pool_replay_profile = {};
     v->pool_img.clear();
     v->pool_texel_addr.clear();
     v->pool_texel_size.clear();

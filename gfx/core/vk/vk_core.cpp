@@ -47,12 +47,13 @@ static int be_fence_wait(void *self, uint64_t value, uint64_t timeout_ns) {
         if (slice == remaining) return 0;
     }
 }
-static void be_present(void *self, const CgImage *img, const int crop[4], CgCorePresentTiming *timing) {
+static void be_present(void *self, const CgImage *img, const int crop[4], const CgCorePresentRequest *request,
+                       CgCorePresentTiming *timing) {
     Vk *v = V(self);
     auto it = v->imgs.find(cg_image_key(img));
     if (it == v->imgs.end()) return;   // never drawn: nothing to show
     v->last_present = *img, v->has_present = 1;
-    vk_present(v, it->second, crop, timing);
+    vk_present(v, it->second, crop, request, timing);
 }
 static void be_present_acquire(void *self, CgCorePresentTiming *timing) { vk_present_acquire(V(self), timing); }
 static int be_read_image(void *self, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
@@ -225,6 +226,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->name = "vulkan", b->self = v;
     b->execute = be_execute, b->fence_done = be_fence_done, b->fence_wait = be_fence_wait, b->present = be_present;
     b->present_acquire = be_present_acquire;
+    if (v->wait_present || v->past_timing) b->present_feedback = [](void *self) { vk_present_feedback(V(self)); };
     b->drain_encode = be_drain_encode;
     b->fence_failed = be_fence_failed, b->set_submit_trace = be_submit_trace;
     b->read_image = be_read_image, b->pool_add = be_pool_add, b->pool_remove = be_pool_remove, b->written = be_written;

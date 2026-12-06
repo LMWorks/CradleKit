@@ -489,7 +489,8 @@ struct Backend {
     int (*fence_wait)(void *self, uint64_t value, uint64_t timeout_ns);
     int (*fence_failed)(void *self, uint64_t value);
     void (*set_submit_trace)(void *self, SubmitTrace *trace);
-    void (*present)(void *self, const CgImage *img, const int crop[4], CgCorePresentTiming *timing);
+    void (*present)(void *self, const CgImage *img, const int crop[4], const CgCorePresentRequest *request, CgCorePresentTiming *timing);
+    void (*present_feedback)(void *self);
     void (*present_acquire)(void *self, CgCorePresentTiming *timing);   // the next present's waits (cg_core_present_acquire); NULL: none
     int (*read_image)(void *self, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
                       uint64_t row_bytes, uint64_t img_bytes);

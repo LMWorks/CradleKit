@@ -864,6 +864,10 @@ NVN_API(nvnWindowAcquireTexture) {
         if (nvn_sync_profile_enabled()) nvn_sync_profile_signal(s, 0, 1);
         __atomic_store_n(&s->fenced, SYNC_SIGNALED, __ATOMIC_RELEASE);
     }
+    if (perf) {
+        const GfxBackend *b = gfx_backend();
+        if (b->present_feedback) b->present_feedback();
+    }
     ret_x(c, NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS);
     if (perf) {
         const uint64_t times[NV_PERF_COLUMNS] = {plat_now_ns() - start, pace_ns};
@@ -876,9 +880,8 @@ NVN_API(nvnWindowAcquireTexture) {
 }
 
 // void nvnQueuePresentTexture(NVNqueue *q, NVNwindow *w, int index): queues the copy and returns at once. The display
-// time comes from the pacer: the back end's present thread holds the host present until then (back-edge pacing, as the
-// Switch's display flips at vblank), so the present cadence does not follow the replay time; one period later the
-// image is free for the next acquire. Added latency: the slack of the frame (period minus its work), as on the Switch.
+// target comes from the software pacer. The backend traces the requested slot, and guest acquire uses it to
+// compute the image's next software deadline.
 NVN_API(nvnQueuePresentTexture) {
     win_t *o = arg_p(c, 1);
     int idx = (int)arg_x(c, 2);

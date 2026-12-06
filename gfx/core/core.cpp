@@ -984,7 +984,16 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
     cg_core_present_timed(c, img, crop, nullptr);
 }
 
+void cg_core_present_feedback(CgCore *c) {
+    if (c && c->be && c->be->present_feedback) c->be->present_feedback(c->be->self);
+}
+
 void cg_core_present_timed(CgCore *c, const CgImage *img, const int crop[4], CgCorePresentTiming *timing) {
+    cg_core_present_requested(c, img, crop, nullptr, timing);
+}
+
+void cg_core_present_requested(CgCore *c, const CgImage *img, const int crop[4],
+                               const CgCorePresentRequest *request, CgCorePresentTiming *timing) {
     core_drain_encode(c);
     CgImage vimg;
     if (img && c->virt.has(img->addr)) {
@@ -996,7 +1005,7 @@ void cg_core_present_timed(CgCore *c, const CgImage *img, const int crop[4], CgC
     }
     if (c->be && img) {
         if (wait_profile_enabled) present_wait_sample = &c->present_waits;
-        c->be->present(c->be->self, img, crop, timing);
+        c->be->present(c->be->self, img, crop, request, timing);
         present_wait_sample = nullptr;
     }
     if (wait_profile_enabled) wait_events(c, c->present_waits);

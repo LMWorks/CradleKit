@@ -130,6 +130,7 @@ static CgCore *core_acquire(int create) {
         // a window (CORE_WINDOW=0: offscreen; the shots see every frame either way). macOS: the boot runs the game off the
         // main thread, which runs the window's events (boot.c rt_boot, cio_window_main_thread)
         cc.window = !setting_off("CORE_WINDOW");
+        cc.display_trace = (rt_trace & RT_TRACE_PERF) != 0;
         cc.sync_pipelines = sync && !strcmp(sync, "1");
         cc.no_async_submit = setting_off("CORE_GPU_ORDER");
         cc.no_target_merge = setting_off("CORE_TARGET_MERGE");
@@ -1693,8 +1694,14 @@ static uint64_t core_fence_done(void) {
     CORE_REF(c, 1);
     return c ? fx_catch_up(c) : 0;
 }
+static void core_present_feedback(void) {
+    CORE_REF(c, 0);
+    if (c && plat_mutex_trylock(&present_mu)) {
+        cg_core_present_feedback(c);
+        plat_mutex_unlock(&present_mu);
+    }
+}
 static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
-    (void)at_ns;
     CgImage img;
     if (t) image_of(t, &img);
     CORE_REF(c, 1);
@@ -1715,7 +1722,8 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     const uint64_t pending = perf ? plat_now_ns() : 0;
     pend_apply();
     const uint64_t present = perf ? plat_now_ns() : 0;
-    cg_core_present_timed(c, t ? &img : NULL, crop, perf ? &timing : NULL);
+    const CgCorePresentRequest request = {at_ns, __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1};
+    cg_core_present_requested(c, t ? &img : NULL, crop, &request, perf ? &timing : NULL);
     const uint64_t bookkeeping = perf ? plat_now_ns() : 0;
     CgCoreFrameStats total;   // (the run summary's skipped draws: the core's count, kept current)
     cg_core_stats(c, NULL, &total);
@@ -1732,6 +1740,10 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     uint64_t frame = __atomic_add_fetch(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
     if (nvn_sync_profile_enabled()) nvn_sync_profile_frame(frame);
     plat_mutex_unlock(&present_mu);
+    if (perf && timing.present_id)
+        rt_log("display: queue frame %llu swapchain %u id %llu target_ns %llu queue_ns %llu",
+               (unsigned long long)frame, timing.swapchain_generation, (unsigned long long)timing.present_id,
+               (unsigned long long)request.target_ns, (unsigned long long)timing.queue_ns);
     if (log_walk) {
         rt_log("core: NVN walk through frame %llu: %llu retries, %llu carry updates during walk, "
                "%llu records scanned after submit, %llu restored records scanned",
@@ -1991,6 +2003,7 @@ const GfxBackend gfx_core_backend = {
     .fence_done = core_fence_done,
     .fence_failed = core_fence_failed,
     .guest_timing = core_guest_timing,
+    .present_feedback = core_present_feedback,
     .present = core_present,
     .finish = core_finish,
     .read_texels = core_read_texels,

@@ -9,6 +9,7 @@
 #endif
 
 #include <algorithm>
+#include <iterator>
 #include <string>
 
 #include "cradlegfx/shader.h"
@@ -146,8 +147,16 @@ static int create_swapchain(Vk *v) {
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, ci.presentMode = VK_PRESENT_MODE_FIFO_KHR, ci.clipped = VK_TRUE;
     ci.oldSwapchain = v->swapchain;
     VkSwapchainKHR sc;
-    if (vkCreateSwapchainKHR(v->dev, &ci, nullptr, &sc)) return 0;
+    VkResult result = vkCreateSwapchainKHR(v->dev, &ci, nullptr, &sc);
     if (v->swapchain) vkDestroySwapchainKHR(v->dev, v->swapchain, nullptr);
+    v->swapchain = VK_NULL_HANDLE;   // oldSwapchain is retired even if creation fails
+    v->previous_id = v->last_id = v->observed_id = 0;
+    v->displayed_id = v->displayed_ns = v->refresh_ns = 0;
+    if (result != VK_SUCCESS) return 0;
+    ++v->sc_generation;
+    VkRefreshCycleDurationGOOGLE refresh;
+    if (v->refresh_cycle && v->refresh_cycle(v->dev, sc, &refresh) == VK_SUCCESS)
+        v->refresh_ns = refresh.refreshDuration;
     v->swapchain = sc, v->sc_format = f.format, v->sc_extent = ext;
     vkGetSwapchainImagesKHR(v->dev, sc, &n, nullptr);
     v->sc_images.resize(n);
@@ -493,6 +502,21 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
     VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT unused = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT};
     void *opt = v->has_uint8_index ? (void *)&u8 : nullptr;
+    VkPhysicalDevicePresentIdFeaturesKHR present_id = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
+    VkPhysicalDevicePresentWaitFeaturesKHR present_wait = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
+    const bool feedback = v->window && v->cfg->display_trace && setting("CG_VK_DISPLAY_FEEDBACK", true);
+    const bool display_timing = feedback && has_ext(ex, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+    if (display_timing) dext.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+    if (feedback && has_ext(ex, VK_KHR_PRESENT_ID_EXTENSION_NAME) && has_ext(ex, VK_KHR_PRESENT_WAIT_EXTENSION_NAME)) {
+        present_wait.pNext = &present_id;
+        VkPhysicalDeviceFeatures2 q = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &present_wait};
+        vkGetPhysicalDeviceFeatures2(v->pd, &q);
+        if (present_id.presentId && present_wait.presentWait) {
+            present_id.pNext = opt, opt = &present_wait;
+            dext.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+            dext.push_back(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+        }
+    }
     if (has_bary) bary.fragmentShaderBarycentric = VK_TRUE, bary.pNext = opt, opt = &bary, dext.push_back("VK_KHR_fragment_shader_barycentric");
     if (has_shared64) {
         wg.workgroupMemoryExplicitLayout = VK_TRUE, wg.workgroupMemoryExplicitLayout8BitAccess = wg_have.workgroupMemoryExplicitLayout8BitAccess;
@@ -627,6 +651,15 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
 #define D(n) n = (PFN_##n)vkGetDeviceProcAddr(v->dev, #n);
     CG_VK_DEVICE(D)
 #undef D
+    if (present_id.presentId && present_wait.presentWait)
+        v->wait_present = (PFN_vkWaitForPresentKHR)vkGetDeviceProcAddr(v->dev, "vkWaitForPresentKHR");
+    if (display_timing) {
+        v->refresh_cycle = (PFN_vkGetRefreshCycleDurationGOOGLE)vkGetDeviceProcAddr(v->dev, "vkGetRefreshCycleDurationGOOGLE");
+        v->past_timing = (PFN_vkGetPastPresentationTimingGOOGLE)vkGetDeviceProcAddr(v->dev, "vkGetPastPresentationTimingGOOGLE");
+    }
+    if (v->window && v->cfg->display_trace)
+        vk_log(v, "core: display trace, KHR completion %s, GOOGLE timing %s",
+               v->wait_present ? "available" : "unavailable", v->past_timing ? "available" : "unavailable");
     if (f12.drawIndirectCount) {
         v->draw_indexed_indirect_count = (PFN_vkCmdDrawIndexedIndirectCount)vkGetDeviceProcAddr(v->dev, "vkCmdDrawIndexedIndirectCount");
         v->draw_indirect_count = (PFN_vkCmdDrawIndirectCount)vkGetDeviceProcAddr(v->dev, "vkCmdDrawIndirectCount");
@@ -1325,9 +1358,55 @@ void vk_present_acquire(Vk *v, CgCorePresentTiming *perf) {
     v->present_slot = slot, v->sc_index = idx, v->sc_acquired = 1;
 }
 
+static const Vk::PresentSample &present_sample(const Vk *v, uint64_t id) {
+    return v->present_samples[id % std::size(v->present_samples)];
+}
+
+static void display_actual(Vk *v) {
+    VkPastPresentationTimingGOOGLE timings[32];
+    uint32_t n = std::size(timings);
+    VkResult r = v->past_timing(v->dev, v->swapchain, &n, timings);
+    if (r != VK_SUCCESS && r != VK_INCOMPLETE) return;
+    std::sort(timings, timings + n, [](const auto &a, const auto &b) { return a.actualPresentTime < b.actualPresentTime; });
+    const uint64_t observed = n ? plat_now_ns() : 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto &t = timings[i];
+        const auto &sample = present_sample(v, t.presentID);
+        if (uint32_t(sample.id) != t.presentID || !sample.id || sample.id > v->last_id || sample.id <= v->displayed_id ||
+            t.actualPresentTime <= v->displayed_ns) continue;
+        // A missing timing record makes the hold length of the previous image unknown.
+        const uint64_t gap = v->displayed_id && sample.id == v->displayed_id + 1 ? t.actualPresentTime - v->displayed_ns : 0;
+        const uint64_t holds = v->refresh_ns && gap ? (gap + v->refresh_ns / 2) / v->refresh_ns : 0;
+        const uint64_t age = sample.queued_ns <= t.actualPresentTime && t.actualPresentTime <= observed
+                             ? t.actualPresentTime - sample.queued_ns : 0;
+        vk_log(v, "display: actual frame %llu swapchain %u id %llu actual_ns %llu interval_ns %llu previous_holds %llu "
+                  "refresh_ns %llu queue_age_ns %llu margin_ns %llu",
+               (unsigned long long)sample.frame, v->sc_generation, (unsigned long long)sample.id,
+               (unsigned long long)t.actualPresentTime, (unsigned long long)gap, (unsigned long long)holds,
+               (unsigned long long)v->refresh_ns, (unsigned long long)age, (unsigned long long)t.presentMargin);
+        v->displayed_id = sample.id, v->displayed_ns = t.actualPresentTime;
+    }
+}
+
+// Opportunistic feedback from guest acquire. A missed poll leaves FIFO submission and swapchain state alone.
+void vk_present_feedback(Vk *v) {
+    if (!v->swapchain || !v->last_id || vk_submit_terminal(v)) return;
+    if (v->wait_present) {
+        const uint64_t id = v->previous_id > v->observed_id ? v->previous_id : v->last_id;
+        if (id > v->observed_id && v->wait_present(v->dev, v->swapchain, id, 0) == VK_SUCCESS) {
+            v->observed_id = id;
+            const auto &sample = present_sample(v, id);
+            vk_log(v, "display: completion frame %llu swapchain %u id %llu observed_ns %llu",
+                   (unsigned long long)sample.frame, v->sc_generation, (unsigned long long)id,
+                   (unsigned long long)plat_now_ns());
+        }
+    }
+    if (v->past_timing) display_actual(v);
+}
+
 // Presents crop of src scaled into the window, on its own command buffer after the batches before it (the queue keeps
 // their order). FIFO: the swapchain paces at the display's rate (in vk_present_acquire, made here when it was not)
-void vk_present(Vk *v, Img *src, const int crop[4], CgCorePresentTiming *perf) {
+void vk_present(Vk *v, Img *src, const int crop[4], const CgCorePresentRequest *request, CgCorePresentTiming *perf) {
     if (v->shader_access_address && ++v->shader_access_presents % 120 == 0) {
         const auto &n = v->shader_access_counts;
         vk_log(v, "core: shader access samples through present %u: global read %llu, global write or atomic %llu, "
@@ -1400,12 +1479,25 @@ void vk_present(Vk *v, Img *src, const int crop[4], CgCorePresentTiming *perf) {
     v->present_pending = 1;
     if (wait_profile_enabled) v->prof_present_batch = v->submitted;
     v->sc_acquired = 0;
-    VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &v->sc_release[idx % 8], 1, &v->swapchain, &idx, nullptr};
+    const uint64_t id = perf && request ? ++v->present_id : 0;
+    VkPresentIdKHR present_id = {VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &id};
+    VkPresentTimeGOOGLE when = {uint32_t(id), 0};
+    VkPresentTimesInfoGOOGLE times = {VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE,
+                                     v->wait_present ? &present_id : nullptr, 1, &when};
+    const void *chain = nullptr;
+    if (id) chain = v->past_timing ? static_cast<const void *>(&times) : v->wait_present ? &present_id : nullptr;
+    VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, chain, 1, &v->sc_release[idx % 8], 1, &v->swapchain, &idx, nullptr};
+    const uint64_t queued = perf ? plat_now_ns() : 0;
     {
         WaitTiming timing("queue_present", v->submitted);
-        const uint64_t start = perf ? plat_now_ns() : 0;
         r = vkQueuePresentKHR(v->q, &pi);
-        if (perf) perf->queue_present_ns += plat_now_ns() - start;
+        if (perf) perf->queue_present_ns += plat_now_ns() - queued;
+    }
+    if (id && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) {
+        v->previous_id = v->last_id, v->last_id = id;
+        v->present_samples[id % std::size(v->present_samples)] = {id, request->frame, queued};
+        perf->present_id = id, perf->queue_ns = queued;
+        perf->swapchain_generation = v->sc_generation;
     }
     __atomic_add_fetch(&v->prof_presents, 1, __ATOMIC_RELAXED);
     plat_mutex_unlock(&v->qlock);

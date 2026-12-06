@@ -118,6 +118,22 @@ shaders through `gfx/shader`),
 the movie decoders beyond H.264 + AAC in CPU output (`services/ov_movie.c`: VP9, the native texture mode; `nn::codec`'s GPU route, `GetDecoderImagePoolNativeImageHandle`, in `services/ov_codec_video.c`), the software keyboard on `io/`, the probes that were game-free (kernel, IPC, the fs save
 transactions) as `hos/tests/`. `engines/README.md` says how engine-wide fixes (Unity) will be found.
 
+### Display measurements
+
+`TRACE=perf` adds `display: queue` with the core frame, swapchain generation,
+present ID, requested software target and host queue timestamp. Vulkan keeps its
+normal FIFO depth and acquires the swapchain image at present.
+
+On supported drivers, guest acquire opportunistically polls GOOGLE timing and
+KHR completion after the software deadline. KHR polls use timeout zero. Missing
+feedback never gates a frame. Set `CG_VK_DISPLAY_FEEDBACK=0` to keep only the
+host queue markers. It defaults to `1` under `TRACE=perf`.
+
+- `display: actual` reports driver display time, the adjacent interval and
+  previous image's refresh count. Missing adjacency gives zero interval and hold.
+- `display: completion` is when the host observed completion of a recent
+  present ID. Use displayed-present ETW on Windows without GOOGLE timing.
+
 ### SDK libc imports and game entry hooks
 
 `HLE_LIBC` defaults to `1`. Set `HLE_LIBC = 0` in the settings file or pass `--set HLE_LIBC=0` to use the lifted SDK

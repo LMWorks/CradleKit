@@ -586,6 +586,14 @@ struct Vk {
     VkSemaphore sc_acquire[NFRAMES] = {}, sc_release[8] = {};
     VkCommandPool present_pools[NFRAMES] = {};
     VkCommandBuffer present_cbs[NFRAMES] = {};
+    PFN_vkWaitForPresentKHR wait_present = nullptr;
+    PFN_vkGetRefreshCycleDurationGOOGLE refresh_cycle = nullptr;
+    PFN_vkGetPastPresentationTimingGOOGLE past_timing = nullptr;
+    uint32_t sc_generation = 0;
+    uint64_t present_id = 0, previous_id = 0, last_id = 0, observed_id = 0;
+    uint64_t refresh_ns = 0, displayed_id = 0, displayed_ns = 0;
+    struct PresentSample { uint64_t id, frame, queued_ns; };
+    PresentSample present_samples[32] = {};
     int present_slot = 0;
     uint32_t sc_index = 0;   // the swapchain image vk_present_acquire took (sc_acquired 1) for the next present
     int sc_acquired = 0;
@@ -838,7 +846,8 @@ void vk_wait_all(Vk *v, const char *site);                 // every batch and pa
 void vk_idle(Vk *v, const char *site);   // vkDeviceWaitIdle under qlock (external sync of every queue), then the readbacks land
 void vk_barrier_all(VkCommandBuffer cb);   // every earlier command before every later one, memory included
 void vk_present_acquire(Vk *v, CgCorePresentTiming *timing = nullptr);   // the present's waits (fence, swapchain image), outside the submit lock
-void vk_present(Vk *v, Img *src, const int crop[4], CgCorePresentTiming *timing = nullptr);
+void vk_present_feedback(Vk *v);
+void vk_present(Vk *v, Img *src, const int crop[4], const CgCorePresentRequest *request, CgCorePresentTiming *timing);
 
 // vk_mem.cpp
 void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBuf *prepared = nullptr);

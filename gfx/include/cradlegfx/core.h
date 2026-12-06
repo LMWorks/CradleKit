@@ -319,6 +319,7 @@ typedef struct CgCoreConfig {
     int mem_no_placed;
     int depth_mode_zero;      // the game asked for NVN's 0..1 depth (DeviceSetDepthMode NEAR_IS_ZERO); else -1..1
     int window;               // present into io/window's window (cradleio/cio_window.h); 0: offscreen only
+    int display_trace;        // opt into driver presentation feedback on a window
     int sync_pipelines;       // translate and build on the submitting thread instead of skipping draws (replays, shots)
     const char *cache_dir;    // shader and pipeline caches; NULL: none
     // Switches of the pass builder (gfx/core/README.md "Switches"); 0 keeps a rule on
@@ -498,9 +499,19 @@ void cg_core_present_acquire(CgCore *c);
 // Optional wall-clock breakdown, in ns. Start with zeroes and pass the same accumulator to both calls.
 typedef struct {
     uint64_t prior_blit_ns, acquire_image_ns, queue_present_ns;
+    uint64_t present_id, queue_ns;
+    uint32_t swapchain_generation;
 } CgCorePresentTiming;
 void cg_core_present_acquire_timed(CgCore *c, CgCorePresentTiming *timing);
 void cg_core_present_timed(CgCore *c, const CgImage *img, const int crop[4], CgCorePresentTiming *timing);
+// Host monotonic target and front-end frame number for display tracing.
+typedef struct {
+    uint64_t target_ns, frame;
+} CgCorePresentRequest;
+void cg_core_present_requested(CgCore *c, const CgImage *img, const int crop[4],
+                               const CgCorePresentRequest *request, CgCorePresentTiming *timing);
+// Poll optional display feedback. Serialize with swapchain acquire, present and teardown.
+void cg_core_present_feedback(CgCore *c);
 // The CPU is about to read [addr, addr + size) of a CPU-visible pool (NVN's MemoryPoolInvalidateMappedRange, a
 // capture's start): merge pending buffer transfers and write back GPU-written colour images of known layout,
 // waiting for the applicable GPU work first.

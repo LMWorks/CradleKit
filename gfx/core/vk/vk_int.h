@@ -171,6 +171,13 @@ struct MirrorStageWrites {
     bool complete = false, physical = false;
 };
 MirrorStageWrites vk_mirror_stage_writes(const StageBin &stage);
+inline bool storage_readonly_reflection(const CgShaderResource &res) {
+    return res.kind == CG_SHADER_RES_STORAGE && res.count == 1 &&
+           (res.flags & CG_SHADER_RES_READ) && !(res.flags & CG_SHADER_RES_WRITTEN);
+}
+inline bool vk_storage_readonly(const CgShaderResource &res, const MirrorStageWrites &writes) {
+    return storage_readonly_reflection(res) && writes.complete && !writes.bindings.count(res.binding);
+}
 
 // A built program (vk_prog.cpp)
 struct VkProg {
@@ -182,6 +189,7 @@ struct VkProg {
     int use_desc_set = 0;    // 1 when set 0 exceeds maxPushDescriptors and uses per-frame VkDescriptorSet allocation
     bool mirror_storage_writes = false, mirror_global_writes = false, mirror_texel_writes = false;
     MirrorStageWrites mirror_stage[CG_STAGES];
+    std::vector<uint32_t> readonly_storage[CG_STAGES];
     struct MirrorTexelWrite { const CgShaderResource *resource; int stage; };
     std::vector<MirrorTexelWrite> mirror_texels;
     uint32_t binding_base[CG_STAGES] = {};   // where the stage's bindings start in set 0

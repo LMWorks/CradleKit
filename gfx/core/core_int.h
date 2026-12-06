@@ -8,6 +8,7 @@
 
 #include <map>
 #include <memory>
+#include <tuple>
 #include <vector>
 
 #include "cradlegfx/core.h"
@@ -305,7 +306,9 @@ struct PipeStats;
 // Submit-thread diagnostics. Nested phases (a wait inside an upload, for example) are exclusive.
 enum SubmitMetric {
     SM_PASS, SM_WATCH, SM_UPLOAD, SM_PREPARE, SM_ENCODE, SM_SUBMIT,
-    SM_STAGE_INLINE, SM_STAGE_EMU, SM_STAGE_UPDATE, SM_STAGE_REALIGN, SM_STAGE_ASTC, SM_STAGE_TEXTURE,
+    SM_STAGE_INLINE, SM_STAGE_EMU, SM_STAGE_EMU_SINK, SM_STAGE_EMU_PULL, SM_STAGE_EMU_GS,
+    SM_SINK_READ_ONLY, SM_SINK_POSSIBLY_WRITABLE, SM_SINK_SHARED, SM_SINK_SHARED_UNRESOLVED, SM_SINK_ZERO_BYTES,
+    SM_STAGE_UPDATE, SM_STAGE_REALIGN, SM_STAGE_ASTC, SM_STAGE_TEXTURE,
     SM_STAGE_MIRROR, SM_STAGE_READBACK, SM_STAGE_FAST, SM_POLLS, SM_UPLOAD_RUNS, SM_COPY_CALLS,
     SM_COPY_REGIONS, SM_COPY_BYTES, SM_WATCH_CALLS, SM_WATCH_BYTES, SM_PROGRAM_LOCKS,
     SM_VERTEX_LAYOUTS, SM_VERTEX_RESOLVED, SM_VERTEX_CHANGED, SM_VERTEX_BINDS,
@@ -325,7 +328,19 @@ struct WaitEvent {
 };
 enum UploadDetail { UD_MERGE, UD_RECLAIM, UD_SPARES, UD_OVERLAP, UD_STAGE, UD_COPY, UD_MARK, UD_RECORD, UD_COUNT };
 struct UploadCost { uint64_t count = 0, ns = 0; };
+enum class StorageMiss {
+    MissingBank, ShortBank, UnreadableBank, UnsupportedBank, NullAddress, VirtualUnmapped, NoBuffer
+};
+inline const char *storage_miss_name(StorageMiss miss) {
+    static const char *const names[] = {"missing-bank", "short-bank", "unreadable-bank", "unsupported-bank",
+                                        "null-address", "virtual-unmapped", "no-buffer"};
+    return names[static_cast<unsigned>(miss)];
+}
+using SinkSite = std::tuple<uint32_t, int, uint32_t, uint32_t, StorageMiss, bool>;
+struct SinkHit { uint64_t count = 0, address = 0; };
+
 struct SubmitSample {
+    std::map<SinkSite, SinkHit> sink_sites;
     uint64_t value[SM_COUNT] = {};
     uint64_t since = 0;
     std::vector<WaitEvent> waits;

@@ -4898,6 +4898,23 @@ void mirror_spirv_ranges_test() {
         }
     } else T_CHECK(false);
     T_CHECK(!bounded.bindings.count(1));
+    CgShaderResource sink{};
+    sink.kind = CG_SHADER_RES_STORAGE;
+    sink.count = 1;
+    sink.binding = 1;
+    sink.flags = CG_SHADER_RES_READ;
+    T_CHECK(cg::vk_storage_readonly(sink, bounded));
+    T_CHECK(!cg::vk_storage_readonly(sink, {}));     // incomplete analysis
+    sink.flags |= CG_SHADER_RES_WRITTEN;
+    T_CHECK(!cg::vk_storage_readonly(sink, bounded)); // reflection says it may write
+    sink.flags = CG_SHADER_RES_READ;
+    sink.count = 2;
+    T_CHECK(!cg::vk_storage_readonly(sink, bounded));
+    sink.count = 1;
+    sink.binding = 0;
+    T_CHECK(!cg::vk_storage_readonly(sink, bounded)); // actual store despite the reflection
+    sink.binding = 2;
+    T_CHECK(!cg::vk_storage_readonly(sink, bounded)); // unbounded actual store
     const auto dynamic = bounded.bindings.find(2);
     T_CHECK(dynamic != bounded.bindings.end() && dynamic->second.whole);
 

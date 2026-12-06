@@ -370,13 +370,25 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
         const StageBin &b = *bins[s];
         const auto &r = *b.refl;
         const auto resources = std::span(r.resources, r.resource_count);
+        const bool has_readonly = std::any_of(resources.begin(), resources.end(), storage_readonly_reflection);
         const bool storage = std::any_of(resources.begin(), resources.end(), [](const CgShaderResource &res) {
             return res.kind == CG_SHADER_RES_STORAGE && (res.flags & CG_SHADER_RES_WRITTEN);
         });
-        if (v->mem_mode == CG_MEM_MIRROR && (storage || (r.features & CG_SHADER_F_GLOBAL_MEMORY))) {
-            vp->mirror_stage[s] = vk_mirror_stage_writes(b);
-            vp->mirror_global_writes |= vp->mirror_stage[s].physical;
-            vp->mirror_storage_writes |= !vp->mirror_stage[s].bindings.empty();
+        const bool analyze_mirror = v->mem_mode == CG_MEM_MIRROR && (storage || (r.features & CG_SHADER_F_GLOBAL_MEMORY));
+        if (analyze_mirror || has_readonly) {
+            auto writes = vk_mirror_stage_writes(b);
+            // Require both reflection and complete analysis of the actual selected SPIR-V stage.
+            if (has_readonly && writes.complete) {
+                auto &readonly = vp->readonly_storage[s];
+                for (const auto &res : resources)
+                    if (vk_storage_readonly(res, writes)) readonly.push_back(res.binding);
+                std::sort(readonly.begin(), readonly.end());
+            }
+            if (analyze_mirror) {
+                vp->mirror_global_writes |= writes.physical;
+                vp->mirror_storage_writes |= !writes.bindings.empty();
+                vp->mirror_stage[s] = std::move(writes);
+            }
         }
         vp->mirror_storage_writes |= storage;
         if (v->mem_mode == CG_MEM_MIRROR)

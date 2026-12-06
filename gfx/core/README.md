@@ -232,6 +232,14 @@ resolves descriptors and stages their data before comparing payloads. The submit
 original push count and write count alongside `set0_pushes_emitted` and `set0_push_writes_emitted`.
 Set the switch to 0 to record full updates.
 
+Unresolved storage bindings with a single, proven read-only descriptor use the shared 64 KiB zero buffer.
+The encoder checks both reflection and storage writes in the selected SPIR-V variant. Possibly writable
+bindings get isolated zero-initialized staging. The unresolved subset counts shared fallbacks for failures
+beyond missing banks and explicit null addresses. Set `CG_VK_SHARED_STORAGE_ZERO=0`
+to use isolated staging for every storage fallback. With submit profiling, `stage_emu_sink`, `stage_emu_pull`
+and `stage_emu_gs` divide successful temporary allocations by caller. The profile also reports fallback
+classification, shared bindings, actual zeroed bytes and the top misses by program, stage, bank and offset.
+
 The staging allocation fast path (`CG_VK_STAGING_FAST`) and batched mirror copies (`CG_VK_MIRROR_BATCH`) are on
 by default. Set either to `0` to disable that optimization. Both `CG_VK_SUBMIT_FAST_PATH` and
 `CG_VK_VERTEX_BINDING_CACHE` default to 0. Set `CG_VK_SUBMIT_FAST_PATH=1` to reuse resolved programs during

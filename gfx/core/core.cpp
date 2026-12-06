@@ -821,6 +821,30 @@ static void wait_events(CgCore *c, SubmitSample &sample) {
     sample.dropped_waits = 0;
 }
 
+static void sink_profile(CgCore *c, const SubmitWindow &w) {
+    std::map<SinkSite, SinkHit> totals;
+    for (const auto &frame : w.frames)
+        for (const auto &[site, hit] : frame.sink_sites) {
+            auto &sum = totals[site];
+            sum.count += hit.count;
+            if (!sum.address) sum.address = hit.address;
+        }
+    std::vector<decltype(totals)::const_iterator> top;
+    for (auto it = totals.cbegin(); it != totals.cend(); ++it) top.push_back(it);
+    const auto end = top.begin() + std::min<size_t>(top.size(), 12);
+    std::partial_sort(top.begin(), end, top.end(), [](auto a, auto b) {
+        return a->second.count != b->second.count ? a->second.count > b->second.count : a->first < b->first;
+    });
+    for (auto it = top.begin(); it != end; ++it) {
+        const auto &[site, hit] = **it;
+        const auto &[program, stage, bank, offset, miss, readonly] = site;
+        core_log(c, "core: storage sinks frames %llu-%llu: %llu program %u stage %d c%u+%#x %s %s guest_addr_sample=%#llx",
+                 (unsigned long long)(c->total.frames + 2 - w.count), (unsigned long long)(c->total.frames + 1),
+                 (unsigned long long)hit.count, program, stage, bank, offset, storage_miss_name(miss),
+                 readonly ? "read-only" : "possibly-writable", (unsigned long long)hit.address);
+    }
+}
+
 static void submit_profile_frame(CgCore *c) {
     SubmitWindow &w = *c->submit_window;
     if (wait_profile_enabled) {
@@ -842,9 +866,13 @@ static void submit_profile_frame(CgCore *c) {
                  (unsigned long long)f.value[SM_UPLOAD_RUNS], line);
     }
     if (++w.count != SubmitWindow::N) return;
+    sink_profile(c, w);
     static const char *const names[] = {
         "pass_ms", "write_watch_ms", "upload_ms", "prepare_ms", "encode_ms", "submit_wait_other_ms",
-        "stage_inline", "stage_emu", "stage_update", "stage_realign", "stage_astc", "stage_texture",
+        "stage_inline", "stage_emu", "stage_emu_sink", "stage_emu_pull", "stage_emu_gs",
+        "storage_sink_read_only", "storage_sink_possibly_writable", "storage_sink_shared", "storage_sink_shared_unresolved",
+        "storage_sink_zero_bytes",
+        "stage_update", "stage_realign", "stage_astc", "stage_texture",
         "stage_mirror", "stage_readback", "stage_fast", "timeline_polls", "mirror_runs", "mirror_copy_calls",
         "mirror_regions", "mirror_bytes", "watch_calls", "watch_MiB", "program_locks",
         "vertex_layout_rebuilds", "vertex_streams_resolved", "vertex_streams_changed", "vertex_bind_calls",

@@ -674,7 +674,7 @@ void set_vertex(Enc &e, const Program *p) {
     e.dirty &= ~(uint32_t)(D_VERTEX | D_VBUF);
 }
 
-uint8_t *emu_alloc(Enc &e, uint64_t n, Enc::EmuBuf *out, int zero);
+uint8_t *emu_alloc(Enc &e, uint64_t n, Enc::EmuBuf *out, int zero, SubmitMetric caller);
 std::vector<uint64_t> trace_storage;   // (diagnosis: storage buffers a traced frame's stages read, their GPU bytes logged)
 
 // The bytes a stage's bank is given inline (CG_REC_CONST), NULL none
@@ -749,39 +749,51 @@ static Program *texel_program(Enc &e, Program *base, const CgRecDispatch *dispat
 }
 
 // Both the encoder and the snapshot planner follow the same storage handle and virtual mapping.
-static uint64_t storage_address(Vk *v, const uint8_t *word, uint32_t &size) {
+static uint64_t storage_address(Vk *v, const uint8_t *word, uint32_t &size, uint64_t *guest_addr = nullptr) {
     uint64_t addr;
     memcpy(&addr, word, 8);
     memcpy(&size, word + 8, 4);
     if (addr >> 45) size = (uint32_t)((addr >> 45) << 4), addr = (addr & ((1ull << 45) - 1)) << 4;
+    if (guest_addr) *guest_addr = addr;
     if (addr && v->virt) addr = vk_mem_virt_resolve(v, addr, &size);
     return addr;
 }
 
 // Resolve the storage address and descriptor range from the same banks for planning and binding.
 static const PoolBuf *storage_binding(Vk *v, const State &s, int ss, const CgShaderResource &res,
-                                      VkDescriptorBufferInfo &out, uint64_t &addr, uint32_t &size, bool mirror_plan) {
+                                      VkDescriptorBufferInfo &out, uint64_t &addr, uint32_t &size, bool mirror_plan,
+                                      StorageMiss *miss = nullptr, uint64_t *guest_addr = nullptr) {
     const State::Inline *k = inline_bank(s, ss, res.bank);
     const uint8_t *word;
-    if (k && (uint64_t)res.offset + 12 <= k->size) {
+    const uint64_t need = (uint64_t)res.offset + 12;
+    auto missing = [&](StorageMiss reason) -> const PoolBuf * {
+        if (miss) *miss = reason;
+        return nullptr;
+    };
+    if (k) {
+        if (need > k->size) return missing(StorageMiss::ShortBank);
         word = k->data + res.offset;
-    } else if (!k && res.bank >= 3 && res.bank - 3 < CG_MAX_UBO) {
+    } else if (res.bank >= 3 && res.bank - 3 < CG_MAX_UBO) {
         // The bound uniform bank holds the address and size as the CPU supplies them.
         const CgRange &u = s.ubo[ss][res.bank - 3];
-        const PoolBuf *pb = u.size >= (uint64_t)res.offset + 12 ? vk_mem_find(v, u.addr + res.offset, 12) : nullptr;
-        if (!pb || !pb->cpu_visible) return nullptr;
+        if (!u.size) return missing(StorageMiss::MissingBank);
+        if (need > u.size) return missing(StorageMiss::ShortBank);
+        const PoolBuf *pb = vk_mem_find(v, u.addr + res.offset, 12);
+        if (!pb || !pb->cpu_visible) return missing(StorageMiss::UnreadableBank);
         word = vk_encode_bytes(v, u.addr + res.offset, 12);
     } else {
-        return nullptr;
+        return missing(StorageMiss::UnsupportedBank);
     }
-    addr = storage_address(v, word, size);
-    if (!addr) return nullptr;
+    uint64_t guest;
+    addr = storage_address(v, word, size, &guest);
+    if (guest_addr) *guest_addr = guest;
+    if (!addr) return missing(guest ? StorageMiss::VirtualUnmapped : StorageMiss::NullAddress);
     if (mirror_plan) {
         const PoolBuf *pb = vk_mem_find(v, addr, 1);
         if (!pb || !pb->cpu_visible || pb->kind != POOL_COPY || pb->texture_only) return nullptr;
     }
     const PoolBuf *pb = vk_mem_buf(v, addr, 1);
-    if (!pb) return nullptr;
+    if (!pb) return missing(StorageMiss::NoBuffer);
     const uint64_t align = v->props.limits.minStorageBufferOffsetAlignment ? v->props.limits.minStorageBufferOffsetAlignment : 16;
     const uint64_t off = addr - pb->addr, base = off / align * align, room = pb->size - base;
     uint64_t want = size ? size + (off - base) : room;   // (a size of 0: to the pool's end)
@@ -812,10 +824,10 @@ static void publish_storage(Vk *v, const PoolBuf &pool, const VkDescriptorBuffer
 }
 
 static int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDescriptorBufferInfo *out,
-                               const Program *program, const VkProg *vp, int slot) {
+                               const Program *program, const VkProg *vp, int slot, StorageMiss &miss, uint64_t &guest_addr) {
     uint64_t addr;
     uint32_t size;
-    const PoolBuf *pb = storage_binding(e.v, e.s, ss, res, *out, addr, size, false);
+    const PoolBuf *pb = storage_binding(e.v, e.s, ss, res, *out, addr, size, false, &miss, &guest_addr);
     if (!pb) return 0;
     const uint64_t base = out->offset, want = out->range;
     publish_storage(e.v, *pb, *out, size, res, vp->mirror_stage[slot], slot, program, e.mirror_publications);
@@ -948,28 +960,49 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) 
             bi[n] = {eb.b, eb.off, eb.size};
             x.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, x.pBufferInfo = &bi[n];
         } else if (res.kind == CG_SHADER_RES_STORAGE) {
-            // a storage buffer whose address an inline bank holds (NVN 2 compute's c0 tables); otherwise 64 KiB of
-            // zeros of its own in the staging ring (never the shared zero buffer: the stage may write it)
+            // A storage descriptor whose address is in the stage's constant bank.
             x.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, x.pBufferInfo = &bi[n];
-            if (!storage_from_inline(e, ss, res, &bi[n], p, vp, st)) {
-                Enc::EmuBuf sink;
+            StorageMiss miss = StorageMiss::UnsupportedBank;
+            uint64_t guest_addr = 0;
+            if (!storage_from_inline(e, ss, res, &bi[n], p, vp, st, miss, guest_addr)) {
+                constexpr uint64_t sink_size = 65536;
+                static const bool shared_zero = [] {
+                    const char *env = getenv("CG_VK_SHARED_STORAGE_ZERO");
+                    return !env || strcmp(env, "0");
+                }();
+                const auto &bindings = vp->readonly_storage[st];
+                const bool readonly = storage_readonly_reflection(res) &&
+                                      std::binary_search(bindings.begin(), bindings.end(), res.binding);
                 e.storage_unresolved++;
-                {
-                    static int told;
-                    const State::Inline *k = inline_bank(e, ss, res.bank);
-                    uint64_t addr = 0;
-                    uint32_t size = 0;
-                    if (k && (uint64_t)res.offset + 12 <= k->size) memcpy(&addr, k->data + res.offset, 8), memcpy(&size, k->data + res.offset + 8, 4);
-                    if (told++ < 40)
-                        vk_log(v, "core: storage buffer not found: program %u stage %d c%u+%#x (%s, %u bytes inline) address %#llx size %u%s",
-                               p->id, st, res.bank, res.offset, k ? "inline" : "not inline", k ? k->size : 0,
-                               (unsigned long long)addr, size, addr && !vk_mem_find(v, addr, 1) ? " in no pool" : "");
+                if (e.profile) {
+                    e.profile->value[readonly ? SM_SINK_READ_ONLY : SM_SINK_POSSIBLY_WRITABLE]++;
+                    auto &hit = e.profile->sink_sites[{p->id, st, res.bank, res.offset, miss, readonly}];
+                    hit.count++;
+                    if (!hit.address) hit.address = guest_addr;
                 }
-                if (!emu_alloc(e, 65536, &sink, 1)) {
-                    if (vp->use_desc_set) wr.bad = 1;   // (a fresh set's binding would stay undefined)
-                    continue;
+                static int told;
+                if (told < 40) {
+                    told++;
+                    vk_log(v, "core: storage buffer not found: program %u stage %d c%u+%#x (%s), guest address %#llx",
+                           p->id, st, res.bank, res.offset, storage_miss_name(miss), (unsigned long long)guest_addr);
                 }
-                bi[n] = {sink.b, sink.off, sink.size};
+                // Resolution failed. Both zero buffers give the same reads for this binding.
+                if (shared_zero && readonly) {
+                    bi[n] = {v->zero, 0, sink_size};
+                    if (e.profile) {
+                        e.profile->value[SM_SINK_SHARED]++;
+                        if (miss != StorageMiss::MissingBank && miss != StorageMiss::NullAddress)
+                            e.profile->value[SM_SINK_SHARED_UNRESOLVED]++;
+                    }
+                } else {
+                    Enc::EmuBuf sink;
+                    if (!emu_alloc(e, sink_size, &sink, 1, SM_STAGE_EMU_SINK)) {
+                        if (vp->use_desc_set) wr.bad = 1;   // (a fresh set's binding would stay undefined)
+                        continue;
+                    }
+                    submit_count(SM_SINK_ZERO_BYTES, sink_size);
+                    bi[n] = {sink.b, sink.off, sink.size};
+                }
             }
         } else {
             // textures, images and texel buffers come through the descriptor pools (set CG_SHADER_POOL_SET), never here
@@ -1112,7 +1145,6 @@ VkPipeline standin_get(Enc &e, const PipeDesc &d) {
 // The real pipeline is asked for unless only stand-ins are (CgCoreConfig.standin_only) and the program has one
 int want_real(const Enc &e, const Program *p) { return !(e.v->cfg->standin_only && ((const VkProg *)p->be)->pull); }
 
-uint8_t *emu_alloc(Enc &e, uint64_t n, Enc::EmuBuf *out, int zero);
 
 // A stand-in draw's storage buffers from the bound vertex state (gfx/shader/README.md, "Vertex pulling"): the layout
 // block in the staging ring, each pulled attribute's stream bound from the storage alignment below its start (the rest
@@ -1124,7 +1156,7 @@ int pull_bind(Enc &e, const Program *p) {
     uint32_t top = 0;
     for (uint32_t k = 0; k < 32; k++)
         if (mask >> k & 1) top = k + 1;
-    uint32_t *w = (uint32_t *)emu_alloc(e, 32ull * (top ? top : 1), &e.pull_layout, 1);
+    uint32_t *w = (uint32_t *)emu_alloc(e, 32ull * (top ? top : 1), &e.pull_layout, 1, SM_STAGE_EMU_PULL);
     if (!w) return 0;
     uint64_t align = v->props.limits.minStorageBufferOffsetAlignment, maxr = v->props.limits.maxStorageBufferRange;
     if (!align) align = 1;
@@ -1503,14 +1535,15 @@ int issue(Enc &e, const CgRecHdr *h, const Program *p, const VkProg *vp) {
 // ---- the geometry emulation (gfx/shader/README.md, "Geometry emulation")
 
 // n bytes of the staging ring at the device's storage buffer alignment (zeroed with zero), for the emulation's buffers
-uint8_t *emu_alloc(Enc &e, uint64_t n, Enc::EmuBuf *out, int zero) {
+uint8_t *emu_alloc(Enc &e, uint64_t n, Enc::EmuBuf *out, int zero, SubmitMetric caller) {
     uint64_t align = e.v->props.limits.minStorageBufferOffsetAlignment, off;
     if (align < 16) align = 16;
-    uint8_t *m = vk_staging(e.v, n + align, &off, SM_STAGE_EMU);
+    uint8_t *m = vk_staging(e.v, n + align, &off, caller);
     if (!m) return nullptr;
     uint64_t a = (off + align - 1) / align * align;
     m += a - off;
     if (zero) memset(m, 0, n);
+    submit_count(SM_STAGE_EMU);
     *out = Enc::EmuBuf{e.v->staging, a, n};
     return m;
 }
@@ -1599,8 +1632,8 @@ int gs_prepare(Enc &e, const CgRecHdr *h, Program *p, int prim, GsDraw &g) {
     }
     // (B0 not cleared: the storing vertex stage writes every vertex of vx, of which the primitives' list is made, for
     // every instance, before the compute program reads any; up to 64 MiB a draw otherwise)
-    uint8_t *m1 = emu_alloc(e, b1, &e.emu[1], 1), *m3 = m1 ? emu_alloc(e, 32, &e.emu[3], 1) : nullptr;
-    if (!m3 || !emu_alloc(e, b0, &e.emu[0], 0) || !emu_alloc(e, b2, &e.emu[2], 0)) {
+    uint8_t *m1 = emu_alloc(e, b1, &e.emu[1], 1, SM_STAGE_EMU_GS), *m3 = m1 ? emu_alloc(e, 32, &e.emu[3], 1, SM_STAGE_EMU_GS) : nullptr;
+    if (!m3 || !emu_alloc(e, b0, &e.emu[0], 0, SM_STAGE_EMU_GS) || !emu_alloc(e, b2, &e.emu[2], 0, SM_STAGE_EMU_GS)) {
         memset(e.emu, 0, sizeof e.emu);
         e.b->draws_skipped++;
         return 0;

@@ -231,15 +231,15 @@ static void recorder_main(void *arg) {
 void vk_submit_start(Vk *v) {
     const char *parts = getenv("CG_VK_ASYNC_SUBMIT");
     const char *encode = getenv("CG_VK_ASYNC_ENCODE");
-    const bool async_parts = parts && !strcmp(parts, "1");
+    const bool async_parts = !parts || !strcmp(parts, "1");
     const bool async_encode = encode && !strcmp(encode, "1");
     if (!async_parts && !async_encode) return;
     if (v->cfg && v->cfg->no_async_submit) {
-        vk_log(v, "core: front end requested inline command submission");
+        if (parts || async_encode) vk_log(v, "core: front end requested inline command submission");
         return;
     }
     if (v->mem_mode != CG_MEM_MIRROR) {
-        vk_log(v, "core: asynchronous command submission unavailable with imported guest memory");
+        if (parts || async_encode) vk_log(v, "core: asynchronous command submission unavailable with imported guest memory");
         return;
     }
     // Recovery of queued parts references the command slot until its completion marker.

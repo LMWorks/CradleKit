@@ -3952,7 +3952,7 @@ void submit_recorder_handoff_test() {
     cg::Vk v{};
     v.mem_mode = CG_MEM_MIRROR;
     plat_mutex_init(&v.qlock);
-    set_env("CG_VK_ASYNC_SUBMIT", "1");
+    set_env("CG_VK_ASYNC_SUBMIT", nullptr);
     cg::vk_submit_start(&v);
     T_CHECK(v.submit_recorder);
     if (v.submit_recorder) {

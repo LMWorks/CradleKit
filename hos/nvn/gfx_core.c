@@ -40,6 +40,7 @@
 #include "gfx_upscale.h"
 #include "host.h"
 #include "hot_sample.h"
+#include "native_sample.h"
 #include "nvn_api.h"
 #include "gfx_fx.h"
 #include "nvn_hmap.h"
@@ -193,7 +194,8 @@ static CgCore *core_acquire(int create) {
         cc.upscaler = dlss && (!strcmp(dlss, "off") || !strcmp(dlss, "0")) ? CG_UPSCALER_OFF
                       : dlss && (!strcmp(dlss, "on") || !strcmp(dlss, "1")) ? CG_UPSCALER_DLSS : CG_UPSCALER_AUTO;
         cc.upscaler_dir = cfg_get("CORE_DLSS_DIR");
-        CgCoreHost h = {NULL, host_written, host_log, host_written_spans, host_mirror_tracking};
+        CgCoreHost h = {NULL, host_written, host_log, host_written_spans, host_mirror_tracking,
+                        hos_native_sampling() ? hos_native_recorder : NULL};
         const char *why = "";
         CgCore *made = cg_core_create(&cc, &h, &why);
         if (!made) rt_fatal("gfx: the graphics core could not start: %s", why);
@@ -1371,6 +1373,16 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     return f;
 }
 
+#if defined(_WIN32) && defined(__x86_64__)
+static uint64_t core_submit_sampled(const uint64_t *handles, int n, uint64_t submitted_ticks) {
+    if (!hos_native_sampling()) return core_submit(handles, n, submitted_ticks);
+    hos_native_core(1);
+    uint64_t fence = core_submit(handles, n, submitted_ticks);
+    hos_native_core(0);
+    return fence;
+}
+#endif
+
 // ---- the rest of the back-end interface
 
 static int core_wait_ticket(CgCore *c, uint64_t value, uint64_t timeout_ns);
@@ -1872,7 +1884,21 @@ const GfxBackend gfx_core_backend = {
 };
 
 // The back end GPU=vulkan (and no GPU setting) chooses (gfx_null.c gfx_backend)
-__attribute__((constructor)) static void core_install(void) { gfx_vulkan_backend_ptr = &gfx_core_backend; }
+#if defined(_WIN32) && defined(__x86_64__)
+static void core_native_sample_enable(void) {
+    static GfxBackend sampled;
+    sampled = gfx_core_backend;
+    sampled.submit = core_submit_sampled;
+    gfx_vulkan_backend_ptr = &sampled;
+}
+#endif
+
+__attribute__((constructor)) static void core_install(void) {
+    gfx_vulkan_backend_ptr = &gfx_core_backend;
+#if defined(_WIN32) && defined(__x86_64__)
+    gfx_vulkan_native_sample_enable = core_native_sample_enable;
+#endif
+}
 
 // The graphics core once it is made (NULL before the first frame, after the exit): for io/media, which decodes video on
 // the core's device (services/ov_movie.c)

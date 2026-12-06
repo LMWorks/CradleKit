@@ -175,3 +175,25 @@ runtime/image-unmapped. Inlined SIMD is part of the caller. The report shows map
 already-suspended targets and timing totals and a maximum for the suspend/context/unwind/resume attempts. The
 current sampler runs on Windows x64. Mapping and report tests run on macOS as well. The final report section lists
 every observed lifted entry with its exclusive and inclusive counts summed across roles, for deriving lift profiles.
+
+### Native CPU sampling on Windows x64
+
+Set the game's environment prefix plus `NATIVE_SAMPLE=1` before launch. The default is off. Native sampling
+can run alongside `HOT_SAMPLE` and `MIRROR_COVERAGE`. The two samplers keep independent windows and reports and
+serialize thread suspension when both run. Native sampling covers the NVN submit caller during flattening, render-core execution and state carry, and the Vulkan recorder
+thread when present. `NATIVE_SAMPLE_PRESENT=1` also samples the presenting guest thread outside the submit scope.
+Sampling guards each PE unwind step and leaves the loader's DLL reference counts alone. Unwinding past a
+third-party DLL frame requires usable metadata and the bounded `RtlVirtualUnwind2` API on Windows 11.
+On older Windows versions the frame is still counted as the last frame of its stack.
+
+- `NATIVE_SAMPLE_FROM` defaults to 1. `NATIVE_SAMPLE_THROUGH` is inclusive and defaults to 0 (no frame limit).
+  Frame N is the interval after present N−1, based on the cumulative NVN present count shared with the render timing log.
+- `NATIVE_SAMPLE_SECONDS` is a safety limit after the start frame, default 60. `NATIVE_SAMPLE_US` sets the mean
+  interval, default 750 microseconds. Scheduling and suspend costs can lower the achieved rate.
+- `NATIVE_SAMPLE_WINDOW` defaults to 120 frames. Use 0 for only the whole-capture tables.
+
+At orderly game exit the sampler writes `.native-sample.txt` beside the log with
+self and inclusive counts, top leaf-to-root stacks, known wait counts and suspension diagnostics. Unstripped
+GNU-mode LLD builds provide local PE/COFF function names. DbgHelp can use available local symbols or exports.
+An unresolved frame retains the DLL name and RVA where available. Counts describe observed user-mode contexts.
+Suspending a thread cannot identify every descheduled thread, so the non-wait percentages estimate CPU activity.

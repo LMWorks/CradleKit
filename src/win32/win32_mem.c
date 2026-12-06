@@ -368,7 +368,12 @@ static LONG fault_continue(EXCEPTION_POINTERS *ep) {
 // Before all of them, the guest window (win32_window.c window_fault: its tables' commit on touch, the core's own faults,
 // then the application's access hook), as platform.h orders the faults. It rewrites Rip itself through the window's
 // resume hook, so a fault it takes does not also go through fault_continue (the old interface's fault-return hook).
+// The sampler has a local SEH scope. Leave its read faults to that scope while its target is suspended.
+static _Thread_local int sampling_unwind;
+void plat_win32_sampling_unwind(int active) { sampling_unwind = active; }
+
 static LONG CALLBACK fault_veh(EXCEPTION_POINTERS *ep) {
+    if (sampling_unwind) return EXCEPTION_CONTINUE_SEARCH;
     const EXCEPTION_RECORD *er = ep->ExceptionRecord;
     if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
     if (window_fault(ep)) return EXCEPTION_CONTINUE_EXECUTION;
@@ -654,6 +659,7 @@ static LONG WINAPI crash_unhandled(EXCEPTION_POINTERS *ep) {
 // reported at once. Faults in other modules (drivers) are left to the handler that expects them, with a line to the
 // foreign-fault hook; one nobody handles reaches crash_unhandled.
 static LONG CALLBACK crash_veh(EXCEPTION_POINTERS *ep) {
+    if (sampling_unwind) return EXCEPTION_CONTINUE_SEARCH;
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     const char *what = exception_name(code);
     if (!what) return EXCEPTION_CONTINUE_SEARCH;

@@ -206,6 +206,7 @@ static VkResult issue_part(Vk *v, const SubmitPart &part) {
 
 static void recorder_main(void *arg) {
     SubmitRecorder &r = *(SubmitRecorder *)arg;
+    if (r.v->host.recorder_thread) r.v->host.recorder_thread(r.v->host.user, 1);
     recording_on = r.v;
     plat_mutex_lock(&r.mutex);
     for (;;) {
@@ -224,6 +225,7 @@ static void recorder_main(void *arg) {
         plat_cond_broadcast(&r.changed);
     }
     plat_mutex_unlock(&r.mutex);
+    if (r.v->host.recorder_thread) r.v->host.recorder_thread(r.v->host.user, 0);
 }
 
 void vk_submit_start(Vk *v) {

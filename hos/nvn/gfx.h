@@ -237,6 +237,9 @@ typedef struct {
     int  (*cap_resource_write)(const void *key, uint32_t key_len, const void *p, uint64_t n);
 } GfxBackend;
 extern const GfxBackend gfx_null_backend;
+#if defined(_WIN32) && defined(__x86_64__)
+extern void (*gfx_vulkan_native_sample_enable)(void);
+#endif
 extern const GfxBackend *gfx_vulkan_backend_ptr;   // set by the Vulkan back end when linked (gfx_null.c)
 const GfxBackend *gfx_backend(void);                       // GPU=null|vulkan (default vulkan)
 int gfx_shader_tool(int tool);                             // the chosen back end's shader_tool; main.c's --*-shaders modes

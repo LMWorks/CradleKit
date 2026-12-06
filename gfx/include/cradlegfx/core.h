@@ -300,6 +300,8 @@ typedef struct CgCoreHost {
     int (*written_spans)(void *user);
     // Nonzero only for ranges with exact, zero-based software write marks.
     int (*mirror_tracking)(void *user, uint64_t addr, uint64_t size);
+    // Optional notification from the Vulkan recorder thread at entry (1) and exit (0).
+    void (*recorder_thread)(void *user, int enter);
 } CgCoreHost;
 
 typedef enum CgPrebuildMode {

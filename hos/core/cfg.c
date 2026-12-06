@@ -32,6 +32,8 @@ static char store_path[PLAT_PATH_MAX * 3];
 // The settings the library reads with a fixed default. Keys read only through cfg_get (a value or nothing) need no
 // row.
 static const CfgMeta metas[] = {
+    {"NATIVE_SAMPLE", "0", "0|1", RESTART},          // Windows x64 native CPU sampling
+    {"NATIVE_SAMPLE_PRESENT", "0", "0|1", RESTART},
     {"HOT_SAMPLE", "0", "0|1", RESTART},             // Windows x64 guest thread sampling
     {"HLE_LIBC", "1", "0|1", RESTART},              // fast paths at lifted SDK libc entries
     {"CONSOLE", "1", "0|1", RESTART},                 // keep the console window of a game run

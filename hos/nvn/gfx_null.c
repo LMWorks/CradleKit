@@ -29,6 +29,9 @@ GfxStats gfx_stats(void) {
 
 // The Vulkan back end, when it is linked, sets this from a constructor.
 const GfxBackend *gfx_vulkan_backend_ptr;
+#if defined(_WIN32) && defined(__x86_64__)
+void (*gfx_vulkan_native_sample_enable)(void);
+#endif
 
 // GPU=null|vulkan, default vulkan when a Vulkan back end is linked (rt_config); chosen once.
 const GfxBackend *gfx_backend(void) {

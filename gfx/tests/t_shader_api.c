@@ -181,6 +181,27 @@ static void check_guard_rewrite(const char *name, const uint32_t (*insns)[4], ui
                             5ull << 12 | (p) << 17 | 7ull << 20 | 7ull << 23)
 #define SASS_STS(guard, data, offset) INSN(0x388ull | (guard) << 12 | 255ull << 24 | (data) << 32 | (offset) << 40, 4ull << 9)
 
+static void shared_load_barrier_tests(void) {
+    for (unsigned neighbor = 0; neighbor < 2; ++neighbor) {
+        // Address each lane's own word, or the next lane's word for the dependent case.
+        const uint32_t insns[][4] = {
+            SASS_TID,
+            INSN(0x210ull | G7, 255ull | 7ull << 17 | 7ull << 20),
+            INSN(0x210ull | G7, 255ull | 7ull << 17 | 7ull << 20),
+            INSN(0x388ull | G7, 4ull << 9),
+            INSN(0x984ull | G7 | 2ull << 16 | (4ull * neighbor) << 40, 4ull << 9),
+            INSN(0x388ull | G7 | 2ull << 32 | 256ull << 40, 4ull << 9),
+            SASS_EXIT, SASS_END,
+        };
+        uint8_t ctl[CG_SHADER_CONTROL_SIZE], code[sizeof insns];
+        make_compute(ctl, insns, sizeof insns / sizeof insns[0], code);
+        put32(ctl, 0x64, 512);
+        const CgShaderCode input = {ctl, code, sizeof code, 0};
+        check_compute_op(neighbor ? "shared_cross_lane" : "shared_lane_private", &input, NULL,
+                         224 /* OpControlBarrier */, neighbor);
+    }
+}
+
 static void control_predicate_tests(void) {
     // P0 and P1 depend on different inputs. A returning CALL executes its store only with both predicates true.
     static const uint32_t call[][4] = {
@@ -755,6 +776,7 @@ int main(void) {
     nvn1_tests();
     ampere_tests();
     control_predicate_tests();
+    shared_load_barrier_tests();
     predicate_rewrite_tests();
     local_load_tests();
     txq_of_image_test();

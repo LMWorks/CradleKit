@@ -557,7 +557,7 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     Optimization::SsaRewritePass(program);
 
     Optimization::ConstantPropagationPass(env, program);
-    Optimization::LowerSingletonLoadBarriers(program);
+    Optimization::LowerInferredSharedLoadBarriers(program);
 
     Optimization::PositionPass(env, program);
     Optimization::BlitConstantsPass(env, program);

@@ -47,14 +47,14 @@ static int be_fence_wait(void *self, uint64_t value, uint64_t timeout_ns) {
         if (slice == remaining) return 0;
     }
 }
-static void be_present(void *self, const CgImage *img, const int crop[4]) {
+static void be_present(void *self, const CgImage *img, const int crop[4], CgCorePresentTiming *timing) {
     Vk *v = V(self);
     auto it = v->imgs.find(cg_image_key(img));
     if (it == v->imgs.end()) return;   // never drawn: nothing to show
     v->last_present = *img, v->has_present = 1;
-    vk_present(v, it->second, crop);
+    vk_present(v, it->second, crop, timing);
 }
-static void be_present_acquire(void *self) { vk_present_acquire(V(self)); }
+static void be_present_acquire(void *self, CgCorePresentTiming *timing) { vk_present_acquire(V(self), timing); }
 static int be_read_image(void *self, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
                          uint64_t row, uint64_t bytes) {
     return vk_img_read(V(self), img, view, r, dst, row, bytes);

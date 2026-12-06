@@ -1317,10 +1317,13 @@ _Atomic uint64_t nvn_perf_submit_ns, nvn_perf_walk_ns, nvn_perf_lock_ns, nvn_per
 static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_ticks) {
     (void)submitted_ticks;
     int profile = cg_core_async_profile_enabled();
-    const uint64_t t_lock = ((rt_trace & RT_TRACE_PERF) || profile) ? plat_now_ns() : 0;
+    const int perf = (rt_trace & RT_TRACE_PERF) != 0;
+    const uint64_t t_lock = (perf || profile) ? plat_now_ns() : 0;
     CORE_REF(c, 1);
     if (!c) return 0;
-    submit_lock();
+    plat_mutex_lock(&submit_mu);
+    const uint64_t t_pending = perf ? plat_now_ns() : 0;
+    pend_apply();
     if (__atomic_load_n(&core_closing, __ATOMIC_ACQUIRE)) {
         plat_mutex_unlock(&submit_mu);
         return 0;
@@ -1352,15 +1355,19 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     w = (CgRecWriter){0};
     const uint64_t t_core = t_lock ? plat_now_ns() : 0;
     uint64_t f = cg_core_submit_at(c, recs, bytes, 1, profile ? t_lock : 0);
-    if (rt_trace & RT_TRACE_PERF) {
-        const uint64_t t_end = plat_now_ns();
-        nvn_perf_lock_ns += t_walk - t_lock, nvn_perf_walk_ns += t_core - t_walk, nvn_perf_submit_ns += t_end - t_core;
-        nvn_perf_submits++;
-    }
+    const uint64_t t_end = perf ? plat_now_ns() : 0;
     carry_walk(owned, bytes[0]);
     fx_submitted_core(c, f);
     arena = owned;   // recycle after the inline consumer has finished with the bytes
     plat_mutex_unlock(&submit_mu);
+    if (perf) {
+        const uint64_t tail = plat_now_ns() - t_end;
+        nvn_perf_lock_ns += t_walk - t_lock, nvn_perf_walk_ns += t_core - t_walk, nvn_perf_submit_ns += t_end - t_core;
+        nvn_perf_submits++;
+        const uint64_t times[NV_PERF_COLUMNS] = {t_pending - t_lock, t_walk - t_pending, t_core - t_walk,
+                                               t_end - t_core, tail, 0};
+        nvn_perf_record(NV_PERF_SUBMIT, times, t_core, f);
+    }
     return f;
 }
 
@@ -1588,14 +1595,24 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     if (t) image_of(t, &img);
     CORE_REF(c, 1);
     if (!c) return;
+    const int perf = (rt_trace & RT_TRACE_PERF) != 0;
+    const uint64_t start = perf ? plat_now_ns() : 0;
+    CgCorePresentTiming timing = {0};
     plat_mutex_lock(&present_mu);
+    const uint64_t acquire = perf ? plat_now_ns() : 0;
     if (t) {
-        const uint64_t start = cg_core_async_profile_enabled() ? plat_now_ns() : 0;
-        cg_core_present_acquire(c);
-        if (start) cg_core_guest_timing(c, CG_SURFACE_ACQUIRE, plat_now_ns() - start);
+        const int profile = cg_core_async_profile_enabled();
+        const uint64_t t0 = profile ? plat_now_ns() : 0;
+        cg_core_present_acquire_timed(c, perf ? &timing : NULL);
+        if (profile) cg_core_guest_timing(c, CG_SURFACE_ACQUIRE, plat_now_ns() - t0);
     }
-    submit_lock();
-    cg_core_present(c, t ? &img : NULL, crop);
+    const uint64_t lock = perf ? plat_now_ns() : 0;
+    plat_mutex_lock(&submit_mu);
+    const uint64_t pending = perf ? plat_now_ns() : 0;
+    pend_apply();
+    const uint64_t present = perf ? plat_now_ns() : 0;
+    cg_core_present_timed(c, t ? &img : NULL, crop, perf ? &timing : NULL);
+    const uint64_t bookkeeping = perf ? plat_now_ns() : 0;
     CgCoreFrameStats total;   // (the run summary's skipped draws: the core's count, kept current)
     cg_core_stats(c, NULL, &total);
     __atomic_store_n(&gfx_counters.draws_skipped, total.draws_skipped, __ATOMIC_RELAXED);
@@ -1605,7 +1622,7 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     if (nvn_sync_profile_enabled()) nvn_sync_profile_frame(frame);
     plat_mutex_unlock(&present_mu);
     if (!(frame % 120)) {
-        if ((rt_trace & RT_TRACE_PERF) && __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE)) {
+        if (perf && __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE)) {
             uint64_t ranges, untracked;
             PlatMirrorStats journal;
             plat_mirror_measure(&journal);
@@ -1631,6 +1648,13 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
             profile = s && !strcmp(s, "1");
         }
         if (profile) kern_guest_cpu_profile(frame);
+    }
+    if (perf) {
+        const uint64_t times[NV_PERF_COLUMNS] = {acquire - start, lock - acquire, pending - lock, present - pending,
+                                               bookkeeping - present, plat_now_ns() - bookkeeping};
+        const uint64_t wsi[NV_PERF_COLUMNS] = {timing.prior_blit_ns, timing.acquire_image_ns, timing.queue_present_ns};
+        nvn_perf_record(NV_PERF_PRESENT, times, 0, 0);
+        nvn_perf_record(NV_PERF_WSI, wsi, 0, 0);
     }
 }
 static void core_finish(void) {

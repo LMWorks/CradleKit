@@ -596,25 +596,33 @@ static void sync_wait(Cpu *c, SyncSample *sample);
 NVN_API(nvnSyncWait) {
     const int profile = cg_core_async_profile_enabled();
     const int detail = nvn_sync_profile_enabled();
-    const uint64_t t0 = ((rt_trace & RT_TRACE_PERF) || profile || detail) ? plat_now_ns() : 0;
+    const int perf = (rt_trace & RT_TRACE_PERF) != 0;
+    const uint64_t t0 = (perf || profile || detail) ? plat_now_ns() : 0;
     SyncSample sample;
+    if (detail || perf) {
+        sample = (SyncSample){.start = t0};
+        sync_active = &sample;
+    }
     if (detail) {
         sample = (SyncSample){.kind = 'W', .object = (uintptr_t)arg_p(c, 0), .start = t0,
                               .timeout = arg_x(c, 1), .newest = nvn_fence_last(), .caller = c->x[30]};
         sample.thread = kern_thread_identity(&sample.entry);
-        sync_active = &sample;
     }
-    sync_wait(c, detail ? &sample : NULL);
+    sync_wait(c, detail || perf ? &sample : NULL);
+    sync_active = NULL;
     if (t0) {
         const uint64_t ns = plat_now_ns() - t0;
-        if (rt_trace & RT_TRACE_PERF) nvn_perf_sync_ns += ns, nvn_perf_syncs++;
+        if ((perf || detail) && !sample.state && !sample.initial) sample.unfenced = ns;
+        if (perf) {
+            nvn_perf_sync_ns += ns, nvn_perf_syncs++;
+            const uint64_t times[NV_PERF_COLUMNS] = {ns, sample.unfenced, sample.observation, sample.backend, sample.gpu};
+            nvn_perf_record(NV_PERF_SYNC, times, t0, sample.fence);
+        }
         const GfxBackend *b = gfx_backend();
         if (profile && b->guest_timing) b->guest_timing(GFX_TIME_SYNC, ns, 0);
         if (detail) {
-            sync_active = NULL;
             sample.elapsed = ns;
             sample.result = (uint32_t)c->x[0];
-            if (!sample.state && !sample.initial) sample.unfenced = ns;
             sync_sample_add(&sample);
         }
     }

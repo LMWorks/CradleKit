@@ -260,6 +260,9 @@ double frame_step_limit_hz(void);
 int64_t frame_step_world_us(void);                         // game time since the first present, -1 before
 uint64_t frame_step_ticks(void);                           // the same in 60 Hz ticks
 void frame_step_present(uint64_t display_ns, int interval);
+enum { NV_PERF_SUBMIT, NV_PERF_SYNC, NV_PERF_ACQUIRE, NV_PERF_PRESENT, NV_PERF_WSI, NV_PERF_PACE, NV_PERF_GROUPS };
+enum { NV_PERF_COLUMNS = 6 };
+void nvn_perf_record(unsigned group, const uint64_t ns[NV_PERF_COLUMNS], uint64_t start, uint64_t ticket);
 void vi_history_present(uint64_t display_ns);              // ov_gfx.c: a present queued, shown at display_ns
 void movie_tick(Cpu *c);                                   // movie decoders: hand frames over at a present (weak)
 // TRACE=perf timing of the render thread's waits (weak defaults in core/hooks.c)

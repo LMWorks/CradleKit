@@ -1725,9 +1725,12 @@ static void cmd_harvest(Vk *v, uint64_t sdone) {
             const double period = v->props.limits.timestampPeriod;
             ns = (uint64_t)((ts[1] - ts[0]) * period);
             if (submit_profile_enabled) {
-                if (v->prof_part_seq + 1 == c->seq && v->gpu_acc_fence == c->fence) {
-                    if (ts[0] > v->prof_part_end) submit_count(SM_GPU_GAP_NS, (uint64_t)((ts[0] - v->prof_part_end) * period));
-                    submit_count(SM_GPU_GAPS);
+                if (v->prof_part_seq && v->prof_part_seq + 1 == c->seq) {
+                    const bool same_batch = v->gpu_acc_fence == c->fence;
+                    if (ts[0] > v->prof_part_end)
+                        submit_count(same_batch ? SM_GPU_GAP_NS : SM_GPU_BATCH_GAP_NS,
+                                     (uint64_t)((ts[0] - v->prof_part_end) * period));
+                    submit_count(same_batch ? SM_GPU_GAPS : SM_GPU_BATCH_GAPS);
                 }
                 v->prof_part_seq = c->seq;
                 v->prof_part_end = ts[1];

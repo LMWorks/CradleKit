@@ -1291,7 +1291,7 @@ static void image_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, V
 // The waits of a present (the previous present's fence, the next swapchain image: the display's pace), apart from its
 // recording so that a front end can make them outside the lock its submits take. Its image is kept until the present
 // that uses it (a second call before that waits for nothing). Calls to it and vk_present must not overlap.
-void vk_present_acquire(Vk *v) {
+void vk_present_acquire(Vk *v, CgCorePresentTiming *perf) {
     if (!v->window || v->sc_acquired || vk_submit_terminal(v)) return;
     if (cio_window_take_dirty() || !v->swapchain) {
         vk_idle(v, "swapchain_recreate");
@@ -1299,7 +1299,9 @@ void vk_present_acquire(Vk *v) {
     }
     if (v->present_pending) {
         WaitTiming timing("present_fence", v->prof_present_batch);
+        const uint64_t start = perf ? plat_now_ns() : 0;
         VkResult r = vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, UINT64_MAX);
+        if (perf) perf->prior_blit_ns += plat_now_ns() - start;
         timing.stop();
         if (r != VK_SUCCESS) {
             vk_device_lost(v, r);
@@ -1310,7 +1312,9 @@ void vk_present_acquire(Vk *v) {
     int slot = (v->present_slot + 1) % Vk::NFRAMES;
     uint32_t idx;
     WaitTiming timing("acquire_image");
+    const uint64_t start = perf ? plat_now_ns() : 0;
     VkResult r = vkAcquireNextImageKHR(v->dev, v->swapchain, UINT64_MAX, v->sc_acquire[slot], VK_NULL_HANDLE, &idx);
+    if (perf) perf->acquire_image_ns += plat_now_ns() - start;
     timing.stop();
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         cio_window_mark_dirty();
@@ -1322,7 +1326,7 @@ void vk_present_acquire(Vk *v) {
 
 // Presents crop of src scaled into the window, on its own command buffer after the batches before it (the queue keeps
 // their order). FIFO: the swapchain paces at the display's rate (in vk_present_acquire, made here when it was not)
-void vk_present(Vk *v, Img *src, const int crop[4]) {
+void vk_present(Vk *v, Img *src, const int crop[4], CgCorePresentTiming *perf) {
     if (v->shader_access_address && ++v->shader_access_presents % 120 == 0) {
         const auto &n = v->shader_access_counts;
         vk_log(v, "core: shader access samples through present %u: global read %llu, global write or atomic %llu, "
@@ -1345,7 +1349,7 @@ void vk_present(Vk *v, Img *src, const int crop[4]) {
     if (!v->window || !src) return;
     vk_submit_drain(v);
     if (vk_submit_terminal(v)) return;
-    vk_present_acquire(v);
+    vk_present_acquire(v, perf);
     if (!v->sc_acquired) return;
     v->present_src = VK_NULL_HANDLE;   // acquire has waited for the previous source
     const int slot = v->present_slot;
@@ -1398,7 +1402,9 @@ void vk_present(Vk *v, Img *src, const int crop[4]) {
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &v->sc_release[idx % 8], 1, &v->swapchain, &idx, nullptr};
     {
         WaitTiming timing("queue_present", v->submitted);
+        const uint64_t start = perf ? plat_now_ns() : 0;
         r = vkQueuePresentKHR(v->q, &pi);
+        if (perf) perf->queue_present_ns += plat_now_ns() - start;
     }
     __atomic_add_fetch(&v->prof_presents, 1, __ATOMIC_RELAXED);
     plat_mutex_unlock(&v->qlock);

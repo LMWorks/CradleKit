@@ -74,6 +74,27 @@ window. A game names its own rows, regroups or hides the library's and changes t
 focus from the person at the machine sets SDL's `SDL_WINDOW_ACTIVATE_WHEN_SHOWN=0` and, on macOS, `SDL_MAC_BACKGROUND_APP=1`
 (both windows then open without activating the process).
 
+With `TRACE=perf`, `nvn: perf frame` reports the presenting guest thread, requested interval, wall time
+between present returns, and time between requested display slots. The activity records contain the group,
+guest thread handle, guest entry address, call count, and six durations in milliseconds. Calls are charged
+to the interval in which they finish. Threads can overlap. The overflow row groups activity beyond 16 threads.
+Timeline entries contain the group, thread, signed start offset from the frame timestamp in microseconds,
+duration in microseconds, and submit or sync ticket (0 if unknown). Submit spans cover the core call, and
+pace spans cover the movie tick. The timeline holds up to 128 spans per interval and reports any drops.
+
+| Group | Durations in order (unused columns are zero) |
+|---|---|
+| `submit` | Lock entry and acquisition, pending operations, NVN walk, core submit, submit tail |
+| `sync` | Total call, waiting for the sync to be signalled, completion observation, backend wait, ticket wait including readbacks (inside backend wait) |
+| `acquire` | Total guest acquire, pacing inside acquire |
+| `present` | Present lock, surface acquire, submit lock, pending operations, core present, bookkeeping and periodic reports |
+| `wsi` | Prior blit fence, swapchain image acquire, queue present (subsets of the present timings) |
+| `pace` | Movie tick, requested slot lead (deadline slack) |
+
+The Vulkan submit profile also reports GPU timestamp intervals between consecutive recorded batches in
+`batch_gpu_gap_ms`. Timestamp pairs are attributed when harvested. The interval can include present
+copies and other queue work outside those batches.
+
 ## Not here yet
 
 NVN 2's drawing on the graphics core is partial: textures, samplers and images go through the core's descriptor

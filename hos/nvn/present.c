@@ -74,6 +74,106 @@ double frame_step_limit_hz(void) {
 // ---- TRACE=perf lines
 static uint64_t win_t0, win_frames, win_hist[4];   // win_hist: frames by present interval 1, 2, 3+ ([0] unused)
 
+// Charge completed calls to the current present interval, by guest thread.
+typedef struct {
+    uint64_t sum[NV_PERF_GROUPS][NV_PERF_COLUMNS];
+    unsigned calls[NV_PERF_GROUPS];
+    uint32_t thread;
+    uint64_t entry;
+} NvPerfRow;
+
+typedef struct {
+    uint64_t start, ns, ticket;
+    uint32_t thread;
+    unsigned group;
+} NvPerfSpan;
+
+enum { NV_PERF_THREADS = 16, NV_PERF_SPANS = 128 };
+static PlatMutex nv_perf_mu = PLAT_MUTEX_INIT;
+static NvPerfRow nv_perf_rows[NV_PERF_THREADS + 1];
+static NvPerfSpan nv_perf_spans[NV_PERF_SPANS];
+static unsigned nv_perf_used, nv_perf_count, nv_perf_dropped;
+
+void nvn_perf_record(unsigned group, const uint64_t ns[NV_PERF_COLUMNS], uint64_t start, uint64_t ticket) {
+    uint64_t entry;
+    uint32_t thread = kern_thread_identity(&entry);
+    plat_mutex_lock(&nv_perf_mu);
+    unsigned i = 0;
+    while (i < nv_perf_used && nv_perf_rows[i].thread != thread) ++i;
+    NvPerfRow *row = &nv_perf_rows[i];
+    if (i == nv_perf_used && i < NV_PERF_THREADS) {
+        row->thread = thread, row->entry = entry;
+        ++nv_perf_used;
+    }
+    ++row->calls[group];
+    for (unsigned k = 0; k < NV_PERF_COLUMNS; ++k) row->sum[group][k] += ns[k];
+    if (start) {
+        const uint64_t duration = group == NV_PERF_SUBMIT ? ns[3] : ns[0];
+        if (nv_perf_count < NV_PERF_SPANS) nv_perf_spans[nv_perf_count++] = (NvPerfSpan){start, duration, ticket, thread, group};
+        else ++nv_perf_dropped;
+    }
+    plat_mutex_unlock(&nv_perf_mu);
+}
+
+static void nvn_perf_frame(uint64_t slot, int interval) {
+    static uint64_t frame, previous, previous_slot;
+    NvPerfRow rows[NV_PERF_THREADS + 1];
+    NvPerfSpan spans[NV_PERF_SPANS];
+    const uint64_t now = plat_now_ns();
+    uint64_t entry;
+    const uint32_t presenter = kern_thread_identity(&entry);
+    plat_mutex_lock(&nv_perf_mu);
+    unsigned count = nv_perf_used;
+    memcpy(rows, nv_perf_rows, count * sizeof *rows);
+    memset(nv_perf_rows, 0, count * sizeof *rows);
+    if (count == NV_PERF_THREADS) {
+        rows[count] = nv_perf_rows[count];
+        memset(&nv_perf_rows[count++], 0, sizeof *rows);
+    }
+    const unsigned n = nv_perf_count, dropped = nv_perf_dropped;
+    memcpy(spans, nv_perf_spans, n * sizeof *spans);
+    nv_perf_used = nv_perf_count = nv_perf_dropped = 0;
+    plat_mutex_unlock(&nv_perf_mu);
+
+    ++frame;
+    rt_log("nvn: perf frame %llu: presenter %#x entry %#llx interval %d wall %.3f ms slot %.3f ms",
+           (unsigned long long)frame, presenter, (unsigned long long)entry, interval, previous ? (now - previous) / 1e6 : 0,
+           previous_slot && slot >= previous_slot ? (slot - previous_slot) / 1e6 : 0);
+    previous = now, previous_slot = slot;
+    static const char *const groups[] = {"submit", "sync", "acquire", "present", "wsi", "pace"};
+    char line[1536];
+    size_t used = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        for (unsigned g = 0; g < NV_PERF_GROUPS; ++g) {
+            if (!rows[i].calls[g]) continue;
+            if (sizeof line - used < 200) {
+                rt_log("nvn: perf frame %llu activity%s", (unsigned long long)frame, line);
+                used = 0;
+            }
+            const uint64_t *v = rows[i].sum[g];
+            used += (size_t)snprintf(line + used, sizeof line - used, " %s,%s%#x,%#llx,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f",
+                                     groups[g], i == NV_PERF_THREADS ? "overflow:" : "", rows[i].thread,
+                                     (unsigned long long)rows[i].entry, rows[i].calls[g],
+                                     v[0] / 1e6, v[1] / 1e6, v[2] / 1e6, v[3] / 1e6, v[4] / 1e6, v[5] / 1e6);
+        }
+    }
+    if (used) rt_log("nvn: perf frame %llu activity%s", (unsigned long long)frame, line);
+    used = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        if (sizeof line - used < 120) {
+            rt_log("nvn: perf frame %llu timeline%s", (unsigned long long)frame, line);
+            used = 0;
+        }
+        const NvPerfSpan *span = &spans[i];
+        const int64_t from = span->start >= now ? (int64_t)(span->start - now) : -(int64_t)(now - span->start);
+        used += (size_t)snprintf(line + used, sizeof line - used, " %s,%#x,%lld,%llu,%llu", groups[span->group],
+                                 span->thread, (long long)(from / 1000), (unsigned long long)(span->ns / 1000),
+                                 (unsigned long long)span->ticket);
+    }
+    if (used) rt_log("nvn: perf frame %llu timeline%s", (unsigned long long)frame, line);
+    if (dropped) rt_log("nvn: perf frame %llu timeline dropped %u", (unsigned long long)frame, dropped);
+}
+
 static void speed_report(uint64_t now, int interval) {
     if (!win_t0) {
         win_t0 = now;
@@ -91,9 +191,12 @@ static void speed_report(uint64_t now, int interval) {
             nvn_perf_syncs;
         const double fr = (double)win_frames;
         rt_log("fps: per frame %.1f submits (lock %.2f ms, walk %.2f ms, core %.2f ms), %.1f sync waits %.2f ms",
-               nvn_perf_submits / fr, nvn_perf_lock_ns / 1e6 / fr, nvn_perf_walk_ns / 1e6 / fr,
-               nvn_perf_submit_ns / 1e6 / fr, nvn_perf_syncs / fr, nvn_perf_sync_ns / 1e6 / fr);
-        nvn_perf_submit_ns = nvn_perf_walk_ns = nvn_perf_lock_ns = nvn_perf_submits = nvn_perf_sync_ns = nvn_perf_syncs = 0;
+               atomic_exchange_explicit(&nvn_perf_submits, 0, memory_order_relaxed) / fr,
+               atomic_exchange_explicit(&nvn_perf_lock_ns, 0, memory_order_relaxed) / 1e6 / fr,
+               atomic_exchange_explicit(&nvn_perf_walk_ns, 0, memory_order_relaxed) / 1e6 / fr,
+               atomic_exchange_explicit(&nvn_perf_submit_ns, 0, memory_order_relaxed) / 1e6 / fr,
+               atomic_exchange_explicit(&nvn_perf_syncs, 0, memory_order_relaxed) / fr,
+               atomic_exchange_explicit(&nvn_perf_sync_ns, 0, memory_order_relaxed) / 1e6 / fr);
     }
     win_t0 = now;
     win_frames = 0;
@@ -118,7 +221,10 @@ void frame_step_present(uint64_t display_ns, int interval) {
     } else {
         atomic_store_explicit(&world_us, w + (int64_t)step, memory_order_relaxed);
     }
-    if (rt_trace & RT_TRACE_PERF) speed_report(display_ns, interval);
+    if (rt_trace & RT_TRACE_PERF) {
+        nvn_perf_frame(display_ns, interval);
+        speed_report(display_ns, interval);
+    }
     engine_ue_present();   // core/engine_ue.c: Unreal's console variables the settings ask for
 }
 

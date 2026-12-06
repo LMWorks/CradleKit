@@ -787,8 +787,8 @@ VkResult vk_wait_seq(Vk *v, uint64_t seq, const char *site, uint64_t batch = 0, 
 void vk_wait_all(Vk *v, const char *site);                 // every batch and part submitted done
 void vk_idle(Vk *v, const char *site);   // vkDeviceWaitIdle under qlock (external sync of every queue), then the readbacks land
 void vk_barrier_all(VkCommandBuffer cb);   // every earlier command before every later one, memory included
-void vk_present_acquire(Vk *v);   // the present's waits (fence, swapchain image), outside the submit lock
-void vk_present(Vk *v, Img *src, const int crop[4]);
+void vk_present_acquire(Vk *v, CgCorePresentTiming *timing = nullptr);   // the present's waits (fence, swapchain image), outside the submit lock
+void vk_present(Vk *v, Img *src, const int crop[4], CgCorePresentTiming *timing = nullptr);
 
 // vk_mem.cpp
 void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBuf *prepared = nullptr);

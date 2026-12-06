@@ -315,7 +315,7 @@ enum SubmitMetric {
     SM_HANDLE_WORDS, SM_HANDLE_SEARCHES, SM_HANDLE_LOCAL,
     SM_PARTS, SM_PART_WORK, SM_PART_WORK_PEAK, SM_PART_ENCODE_PEAK,
     SM_PASS_CUTS, SM_IN_PASS_CUTS, SM_STAGING_CUTS, SM_CUT_240, SM_CUT_512, SM_CUT_1024,
-    SM_QUEUE_NS, SM_FIRST_QUEUE_NS, SM_FIRST_QUEUE_COUNT, SM_GPU_GAP_NS, SM_GPU_GAPS,
+    SM_QUEUE_NS, SM_FIRST_QUEUE_NS, SM_FIRST_QUEUE_COUNT, SM_GPU_GAP_NS, SM_GPU_GAPS, SM_GPU_BATCH_GAP_NS, SM_GPU_BATCH_GAPS,
     SM_COUNT
 };
 struct WaitEvent {
@@ -451,8 +451,8 @@ struct Backend {
     int (*fence_wait)(void *self, uint64_t value, uint64_t timeout_ns);
     int (*fence_failed)(void *self, uint64_t value);
     void (*set_submit_trace)(void *self, SubmitTrace *trace);
-    void (*present)(void *self, const CgImage *img, const int crop[4]);
-    void (*present_acquire)(void *self);   // the next present's waits (cg_core_present_acquire); NULL: none
+    void (*present)(void *self, const CgImage *img, const int crop[4], CgCorePresentTiming *timing);
+    void (*present_acquire)(void *self, CgCorePresentTiming *timing);   // the next present's waits (cg_core_present_acquire); NULL: none
     int (*read_image)(void *self, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
                       uint64_t row_bytes, uint64_t img_bytes);
     void (*pool_add)(void *self, uint64_t addr, uint64_t size, uint32_t flags, void *prepared);   // prepared: NULL or pool_prepare's

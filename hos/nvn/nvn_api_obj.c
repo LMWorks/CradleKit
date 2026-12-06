@@ -839,7 +839,9 @@ static void sleep_until(uint64_t deadline) {
 // present, until the image's previous present plus one period has passed (the game often presents with a lock held).
 // That is the time the next frame goes to the display, so the image is free as soon as that time is reached.
 NVN_API(nvnWindowAcquireTexture) {
-    const uint64_t start = cg_core_async_profile_enabled() ? plat_now_ns() : 0;
+    const int profile = cg_core_async_profile_enabled();
+    const int perf = (rt_trace & RT_TRACE_PERF) != 0;
+    const uint64_t start = (perf || profile) ? plat_now_ns() : 0;
     win_t *o = arg_p(c, 0);
     sync_t *s = arg_p(c, 1);
     int *out = arg_p(c, 2);
@@ -847,10 +849,13 @@ NVN_API(nvnWindowAcquireTexture) {
     int idx = o->active ? o->next++ % o->active : 0;
     *out = idx;
     uint64_t at = idx < 4 ? o->avail[idx] : 0;
+    uint64_t pace_ns = 0;
     if (at) {
+        const uint64_t t0 = perf ? plat_now_ns() : 0;
         uint64_t p0 = perf_begin();
         sleep_until(at);
         perf_end(PERF_PACE, p0);
+        if (perf) pace_ns = plat_now_ns() - t0;
     }
     // The sync means "the display no longer reads this image". Presents are copies queued in submit order, so it is
     // already satisfied: fenced = 3 with fence 0.
@@ -860,7 +865,11 @@ NVN_API(nvnWindowAcquireTexture) {
         __atomic_store_n(&s->fenced, SYNC_SIGNALED, __ATOMIC_RELEASE);
     }
     ret_x(c, NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS);
-    if (start) {
+    if (perf) {
+        const uint64_t times[NV_PERF_COLUMNS] = {plat_now_ns() - start, pace_ns};
+        nvn_perf_record(NV_PERF_ACQUIRE, times, start, 0);
+    }
+    if (profile) {
         const GfxBackend *b = gfx_backend();
         if (b->guest_timing) b->guest_timing(GFX_TIME_ACQUIRE, plat_now_ns() - start, 0);
     }
@@ -873,7 +882,10 @@ NVN_API(nvnWindowAcquireTexture) {
 NVN_API(nvnQueuePresentTexture) {
     win_t *o = arg_p(c, 1);
     int idx = (int)arg_x(c, 2);
+    const int perf = (rt_trace & RT_TRACE_PERF) != 0;
+    const uint64_t movie = perf ? plat_now_ns() : 0;
     movie_tick(c);   // ov_movie.c: hand over decoded movie frames that are due; needs the core, so before the wait
+    const uint64_t movie_ns = perf ? plat_now_ns() - movie : 0;
     NVN_BLOCKING();
     if (o->magic != NVN_WIN_MAGIC || idx < 0 || idx >= o->ntex || idx >= 4 || !o->tex[idx])
         rt_fatal("nvn: QueuePresentTexture of image %d on window %p", idx, (void *)o);
@@ -884,6 +896,10 @@ NVN_API(nvnQueuePresentTexture) {
     gfx_backend()->present(t, o->crop, slot);
     o->ticket[idx] = o->presents;
     o->avail[idx] = slot + period;
+    if (perf) {
+        const uint64_t times[NV_PERF_COLUMNS] = {movie_ns, slot - now};
+        nvn_perf_record(NV_PERF_PACE, times, movie, 0);
+    }
     frame_step_present(slot, o->interval);   // frame_rate.c: the real-time step follows the display times
     vi_history_present(slot);   // ov_gfx.c: nn::vi's frame history (Switch 2 games read it)
     rt_present_crop(o->crop);

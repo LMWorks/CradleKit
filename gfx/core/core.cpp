@@ -854,7 +854,7 @@ static void submit_profile_frame(CgCore *c) {
         "handle_word_loads", "handle_pool_searches", "handle_same_pool",
         "parts", "part_work", "part_work_peak", "part_encode_peak_ms",
         "part_pass_cuts", "part_in_pass_cuts", "part_staging_cuts", "part_cuts_240", "part_cuts_512", "part_cuts_1024",
-        "queue_call_ms", "first_queue_ms", "first_queue_count", "part_gpu_gap_ms", "part_gpu_gaps"
+        "queue_call_ms", "first_queue_ms", "first_queue_count", "part_gpu_gap_ms", "part_gpu_gaps", "batch_gpu_gap_ms", "batch_gpu_gaps"
     };
     static_assert(sizeof names / sizeof *names == SM_COUNT);
     for (int m = 0; m < SM_COUNT; m++) {
@@ -862,7 +862,7 @@ static void submit_profile_frame(CgCore *c) {
         for (int i = 0; i < w.count; i++) sum += (samples[i] = w.frames[i].value[m]);
         std::sort(samples, samples + w.count);
         const bool time = m <= SM_SUBMIT || m == SM_PART_ENCODE_PEAK || m == SM_QUEUE_NS ||
-                          m == SM_FIRST_QUEUE_NS || m == SM_GPU_GAP_NS;
+                          m == SM_FIRST_QUEUE_NS || m == SM_GPU_GAP_NS || m == SM_GPU_BATCH_GAP_NS;
         double unit = time ? 1e6 : m == SM_WATCH_BYTES ? 1048576.0 : 1.0;
         core_log(c, "core: submit profile frames %llu-%llu: %s mean %.3f median %.3f p95 %.3f max %.3f",
                  (unsigned long long)(c->total.frames + 2 - w.count), (unsigned long long)(c->total.frames + 1),
@@ -888,14 +888,22 @@ static void submit_profile_frame(CgCore *c) {
 }
 
 void cg_core_present_acquire(CgCore *c) {
+    cg_core_present_acquire_timed(c, nullptr);
+}
+
+void cg_core_present_acquire_timed(CgCore *c, CgCorePresentTiming *timing) {
     if (c && c->be && c->be->present_acquire) {
         if (wait_profile_enabled) present_wait_sample = &c->present_waits;
-        c->be->present_acquire(c->be->self);
+        c->be->present_acquire(c->be->self, timing);
         present_wait_sample = nullptr;
     }
 }
 
 void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
+    cg_core_present_timed(c, img, crop, nullptr);
+}
+
+void cg_core_present_timed(CgCore *c, const CgImage *img, const int crop[4], CgCorePresentTiming *timing) {
     core_drain_encode(c);
     CgImage vimg;
     if (img && c->virt.has(img->addr)) {
@@ -907,7 +915,7 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]) {
     }
     if (c->be && img) {
         if (wait_profile_enabled) present_wait_sample = &c->present_waits;
-        c->be->present(c->be->self, img, crop);
+        c->be->present(c->be->self, img, crop, timing);
         present_wait_sample = nullptr;
     }
     if (wait_profile_enabled) wait_events(c, c->present_waits);

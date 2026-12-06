@@ -493,6 +493,12 @@ void cg_core_present(CgCore *c, const CgImage *img, const int crop[4]);
 // do not wait for the display); calls to it and cg_core_present must not overlap one another. Without it
 // cg_core_present makes the waits itself.
 void cg_core_present_acquire(CgCore *c);
+// Optional wall-clock breakdown, in ns. Start with zeroes and pass the same accumulator to both calls.
+typedef struct {
+    uint64_t prior_blit_ns, acquire_image_ns, queue_present_ns;
+} CgCorePresentTiming;
+void cg_core_present_acquire_timed(CgCore *c, CgCorePresentTiming *timing);
+void cg_core_present_timed(CgCore *c, const CgImage *img, const int crop[4], CgCorePresentTiming *timing);
 // The CPU is about to read [addr, addr + size) of a CPU-visible pool (NVN's MemoryPoolInvalidateMappedRange, a
 // capture's start): every image the GPU drew or copied into there is written back into its storage, waiting for the
 // GPU first. Colour images whose layout the core knows; others are left as they are.

@@ -56,7 +56,10 @@ MINGW_SYSROOT = Path(os.environ.get('MINGW_SYSROOT', '/opt/homebrew/opt/mingw-w6
 # The PS5 flags of the runtimes' build (dkb-ps5 tools/build_game.py PS5_FLAGS): -fno-plt lets lld relax calls into the
 # one PIE, -femulated-tls is the console's TLS model, Zen 2 is x86-64-v3 and more.
 PS5_FLAGS = ['--target=x86_64-sie-ps5', '-isysroot', str(PS5_SDK), '-isystem', str(PS5_SDK / 'target' / 'include'),
-             '-fno-plt', '-femulated-tls', '-fno-stack-protector', '-march=znver2', '-fdenormal-fp-math=dynamic']
+             # Upstream clang advertises preserve_all on Prospero but rejects it when applied (platform.h's
+             # PLAT_MIRROR_SLOW): the plain C convention instead.
+             '-Dpreserve_all=unused', '-fno-plt', '-femulated-tls', '-fno-stack-protector', '-march=znver2',
+             '-fdenormal-fp-math=dynamic']
 
 TARGETS = {
     'darwin': dict(cc=['clang'], cxx=['clang++'], ar=['ar', 'rcs'], flags=[], link=['-lpthread'], exe='', link_tests=True),

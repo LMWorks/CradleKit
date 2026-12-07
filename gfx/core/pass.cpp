@@ -275,7 +275,7 @@ struct Builder {
             if (pass_keeps(p, CG_MAX_COLOR)) s.stores_kept++, s.store_kept_bytes += b;
             else s.store_bytes += b;
         }
-        item(IT_END, (uint32_t)open, nullptr);
+        s.items.push_back({IT_END, (uint32_t)open, nullptr, 0, why});
         if (!env.no_clear_fold && !p.draws && !p.clears_in_pass) {   // rule 9: its clears may go to a later pass
             auto whole = [&](const Attach &a) {
                 return a.w == p.w && a.h == p.h && a.img.depth <= 1 && (a.img.layers <= 1 || a.view.layers == 1);

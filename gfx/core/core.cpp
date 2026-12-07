@@ -1226,6 +1226,7 @@ void cg_core_present_requested(CgCore *c, const CgImage *img, const int crop[4],
         c->be->present(c->be->self, img, crop, request, timing);
         present_wait_sample = nullptr;
     }
+    if (c->be && c->be->frame_stats) c->be->frame_stats(c->be->self, c->total.frames + 1);
     if (wait_profile_enabled) wait_events(c, c->present_waits);
     if (c->ticket_trace)
         c->ticket_trace->present(c->fence, [](void *p, const char *s) { core_log((CgCore *)p, "%s", s); }, c);

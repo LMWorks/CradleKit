@@ -452,6 +452,7 @@ struct Vk {
     struct ProfAcc { uint64_t ns = 0, n = 0, bad = 0; std::string desc; };
     int prof = 0;
     uint32_t prof_ord = 0;
+    uint32_t pass_causes_every = 0, upscale_paths_seen = 0;
     uint64_t prof_presents = 0, prof_seen = 0, prof_frames = 0, prof_t0 = 0, prof_gpu = 0;
     int64_t prof_open = -1;
     std::unordered_map<uint32_t, ProfAcc> prof_acc;
@@ -1057,6 +1058,7 @@ void pool_apply(Vk *v, uint32_t s);
 // vk_exec.cpp
 bool vk_execute(Vk *v, Batch &b);
 void vk_exec_free(Vk *v);
+void vk_exec_pass_frame(void *self, uint64_t frame);
 IndirectDraws vk_normalize_indirect(Vk *v, VkCommandBuffer cb, uint64_t args, uint32_t draws, uint32_t stride,
                                    uint32_t bytes, uint64_t count);
 

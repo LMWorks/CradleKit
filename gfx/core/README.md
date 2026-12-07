@@ -1042,3 +1042,14 @@ Pooled sampled texel buffers use the runtime class tag. `CG_SHADER_TEXEL_SPECIAL
 specialization on known constant-bank words at draw or dispatch time.
 GPU-computed handles and buffer contents without a known upload use the pool class tag. A hoisted (not versioned) index write keeps no copy
 of its bytes, so the first sprite of a pass reads its whole vertex binding.
+
+### Vulkan render-pass cause counters
+
+`CG_VK_PASS_CAUSES=1` enables counters at the Vulkan dynamic-rendering end and same-pass
+restart sites. `CG_VK_PASS_CAUSES_EVERY` sets the summary interval in presents (default 120).
+Each reason reports exact recorded ends and restarts, with up to 12 attachment rows ranked by
+attachment pixels times layers, samples, and the applicable STORE or restart LOAD count. Rows show the guest attachment identity, mip/layers,
+extent, VkFormat, sample count, and the submitted Vulkan load/store enums. The window retains at
+most 1,024 keys per reason and counts attachment events that exceeded this limit separately.
+The counters measure Vulkan command recording. Metal encoder transitions internal to the driver and
+physical memory traffic require a driver capture.

@@ -235,6 +235,7 @@ struct Item {
     uint32_t pass;           // IT_BEGIN / IT_END: the pass
     const CgRecHdr *rec;     // IT_REC
     uint32_t vertex_streams = 0;   // the draw bindings used, or all bits if its program was pending
+    uint8_t end_reason = SPLIT_NONE;   // IT_END: what closed the scheduled pass
 };
 struct SubmitSample;
 struct BuildEnv {
@@ -497,6 +498,7 @@ struct Backend {
     void (*set_submit_trace)(void *self, SubmitTrace *trace);
     void (*present)(void *self, const CgImage *img, const int crop[4], const CgCorePresentRequest *request, CgCorePresentTiming *timing);
     void (*present_feedback)(void *self);
+    void (*frame_stats)(void *self, uint64_t frame);   // optional, after draining encoding
     void (*present_acquire)(void *self, CgCorePresentTiming *timing);   // the next present's waits (cg_core_present_acquire); NULL: none
     int (*read_image)(void *self, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
                       uint64_t row_bytes, uint64_t img_bytes);

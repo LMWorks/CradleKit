@@ -75,6 +75,47 @@ struct AttachmentLookups {
     std::vector<VkImageView> views;
 };
 
+enum PassEnd {
+    PASS_BATCH_END = SPLIT_NONE, PASS_TARGETS = SPLIT_TARGETS, PASS_DEP = SPLIT_DEP,
+    PASS_FEEDBACK = SPLIT_FEEDBACK, PASS_BARRIER = SPLIT_BARRIER, PASS_OTHER = SPLIT_OTHER,
+    PASS_MIRROR, PASS_GS_DRAW, PASS_GS_PRESTEP, PASS_PART_CUT, PASS_BATCH_CLEANUP, PASS_END_COUNT
+};
+static const char *const pass_end_names[PASS_END_COUNT] = {
+    "batch-end", "targets", "dependency", "feedback", "barrier", "other",
+    "mirror-publish", "geometry-draw", "geometry-prestep", "command-buffer-cut", "batch-cleanup"
+};
+
+struct PassCauseAttachment {
+    uint64_t addr, key;
+    uint32_t w, h, level, layer, layers, format, samples, slot;
+    VkAttachmentLoadOp load;
+    VkAttachmentStoreOp store;
+    bool operator==(const PassCauseAttachment &) const = default;
+};
+struct PassCauseHash {
+    size_t operator()(const PassCauseAttachment &a) const {
+        uint64_t h = a.key;
+        for (uint32_t x : {a.slot, a.level, a.layer, a.layers, a.format, (uint32_t)a.load, (uint32_t)a.store})
+            h = (h ^ x) * 0x100000001b3ull;
+        return (size_t)h;
+    }
+};
+
+struct PassCauseCounts {
+    uint64_t ends = 0, restarts = 0, omitted = 0;
+    struct Row {
+        uint64_t ends = 0, restarts = 0, batch = 0;
+        uint32_t pass = 0;
+    };
+    std::unordered_map<PassCauseAttachment, Row, PassCauseHash> rows;
+};
+struct PassCauses {
+    PassCauseCounts count[PASS_END_COUNT];
+    PassCauseAttachment active[CG_MAX_COLOR + 2];
+    uint32_t nactive = 0;
+    PassEnd pending = PASS_END_COUNT;
+};
+
 // What the encoder keeps over batches (Vk::exec_state).
 struct ExecState {
     State s;
@@ -82,6 +123,7 @@ struct ExecState {
     std::vector<Scratch> scratch, retired;
     std::vector<MirrorPublish> mirror_publications, mirror_uploads;
     AttachmentLookups attachment_lookups;
+    std::unique_ptr<PassCauses> pass_causes;
     // Layered targets (by the image key of their first attachment): in how many batches they were drawn, the last
     struct Layered { uint32_t batches; uint64_t seq; };
     std::unordered_map<uint64_t, Layered> layered;
@@ -136,6 +178,7 @@ struct Set0History {
 struct Enc {
     Vk *v;
     ExecState *xs = nullptr;
+    PassCauses *causes = nullptr;
     Batch *b;
     VkCommandBuffer cb;
     State s;
@@ -209,6 +252,49 @@ struct Enc {
     VkBuffer cs_c0_buf = VK_NULL_HANDLE;
     VkDeviceSize cs_c0_off = 0, cs_c0_size = 0;
 };
+
+static void pass_cause_event(Enc &e, PassEnd reason, bool restart) {
+    auto &counts = e.causes->count[reason];
+    if (restart) counts.restarts++;
+    else counts.ends++;
+    for (uint32_t i = 0; i < e.causes->nactive; i++) {
+        const auto &a = e.causes->active[i];
+        auto it = counts.rows.find(a);
+        if (it == counts.rows.end()) {
+            if (counts.rows.size() == 1024) {
+                counts.omitted++;
+                continue;
+            }
+            it = counts.rows.try_emplace(a).first;
+            it->second.batch = e.b->fence;
+            it->second.pass = e.access_pass;
+        }
+        if (restart) it->second.restarts++;
+        else it->second.ends++;
+    }
+}
+
+static inline void end_rendering(Enc &e, PassEnd reason) {
+    vkCmdEndRendering(e.cb);
+    if (e.causes) {
+        pass_cause_event(e, reason, false);
+        e.causes->pending = reason >= PASS_MIRROR && reason <= PASS_PART_CUT ? reason : PASS_END_COUNT;
+    }
+}
+
+static void pass_cause_attachment(Enc &e, uint32_t slot, const Attach &a, const VkRenderingAttachmentInfo &info,
+                                  uint32_t layers) {
+    if (!info.imageView) return;
+    const auto im = e.v->imgs.find(a.key);
+    if (im == e.v->imgs.end()) return;
+    const Img &img = *im->second;
+    VkFormat fmt = a.view.format ? vk_format_dev(e.v, a.view.format) : img.fmt;
+    if (fmt == VK_FORMAT_UNDEFINED || img.astc_bw) fmt = img.fmt;
+    e.causes->active[e.causes->nactive++] = {
+        a.img.addr, a.key, a.w, a.h, a.view.base_level, a.view.base_layer, layers,
+        (uint32_t)fmt, std::max(a.img.samples, 1u), slot, info.loadOp, info.storeOp
+    };
+}
 
 static void count_work(Enc &e) {
     e.part_draws++;
@@ -1386,7 +1472,7 @@ static void publish_mirror_writes(Enc &e) {
     const bool rendering = e.in_pass;
     const int load = e.pass_storage_only ? 2 : 1;
     if (rendering) {
-        vkCmdEndRendering(e.cb);
+        end_rendering(e, PASS_MIRROR);
         e.in_pass = 0, e.v->cur_in_pass = 0;
     }
     vk_mem_mirror_publish(e.v, e.cb, e.mirror_uploads);
@@ -1868,7 +1954,7 @@ void draw_emulated(Enc &e, const CgRecHdr *h, Program *p, int prim) {
     for (int attempt = 0; attempt < 2; attempt++) {
         GsDraw g;
         if (!gs_prepare(e, h, p, prim, g) || !gs_store(e, g)) return;
-        vkCmdEndRendering(e.cb);
+        end_rendering(e, PASS_GS_DRAW);
         e.in_pass = 0, v->cur_in_pass = 0;
         vk_barrier_all(e.cb);
         const uint64_t gen = e.fgen;
@@ -1971,7 +2057,7 @@ int gs_prestep(Enc &e, const std::vector<Item> &items, size_t begin, const Pass 
         memset(e.emu, 0, sizeof e.emu);
     }
     e.no_query = 0;
-    vkCmdEndRendering(e.cb);
+    end_rendering(e, PASS_GS_PRESTEP);
     e.in_pass = 0, v->cur_in_pass = 0;
     if (!e.gs_pre.empty()) {
         barrier(e);
@@ -2563,6 +2649,17 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
     }
     barrier(e);
     vkCmdBeginRendering(e.cb, &ri);
+    if (e.causes) {
+        e.causes->nactive = 0;
+        for (uint32_t i = 0; i < nc; i++)
+            if (p.has_color[i]) pass_cause_attachment(e, i, p.color[i], ca[i], layers);
+        if (ri.pDepthAttachment) pass_cause_attachment(e, CG_MAX_COLOR, p.depth, da, layers);
+        if (ri.pStencilAttachment) pass_cause_attachment(e, CG_MAX_COLOR + 1, p.depth, sa, layers);
+        if (e.causes->pending != PASS_END_COUNT) {
+            pass_cause_event(e, e.causes->pending, true);
+            e.causes->pending = PASS_END_COUNT;
+        }
+    }
     e.in_pass = 1, e.pass = &p, e.pass_layers = layers, e.rec_gen++;
     e.pass_storage_only = load == 2;
     e.dirty |= D_MISC | D_BLEND;   // rasterization samples may differ from the previous pass, and which attachments blend
@@ -2984,6 +3081,12 @@ void transfer(Enc &e, const CgRecHdr *h) {
     case CG_REC_UPSCALE: {
         const CgRecUpscale *u = (const CgRecUpscale *)a;
         const bool evaluated = vk_dlss_evaluate(v, e.cb, u);
+        const uint32_t path = evaluated ? 1u : 2u;
+        if (v->cfg->display_trace && !(v->upscale_paths_seen & path)) {
+            v->upscale_paths_seen |= path;
+            vk_log(v, "core: NVN2 upscale executed via %s (first occurrence)",
+                   evaluated ? "DLSS" : "filtered copy fallback");
+        }
         // Streamline may have recorded commands before reporting a failure.
         reset_bindings(e);
         if (evaluated) break;
@@ -3415,6 +3518,46 @@ static EncodeAdmission defer_encode(Enc &e) {
     return EncodeAdmission::Queued;
 }
 
+void vk_exec_pass_frame(void *self, uint64_t frame) {
+    Vk *v = static_cast<Vk *>(self);
+    if (frame % v->pass_causes_every || !v->exec_state) return;
+    auto &causes = *static_cast<ExecState *>(v->exec_state)->pass_causes;
+    for (unsigned reason = 0; reason < PASS_END_COUNT; reason++) {
+        auto &c = causes.count[reason];
+        if (!c.ends && !c.restarts) continue;
+        const char *name = pass_end_names[reason];
+        vk_log(v, "core: pass causes frames %llu-%llu %s: ends=%llu restarts=%llu attachment-rows=%zu overflow=%llu",
+               (unsigned long long)(frame - v->pass_causes_every + 1), (unsigned long long)frame, name,
+               (unsigned long long)c.ends, (unsigned long long)c.restarts, c.rows.size(), (unsigned long long)c.omitted);
+        using Entry = decltype(c.rows)::value_type;
+        std::vector<const Entry *> rows;
+        for (const auto &row : c.rows) rows.push_back(&row);
+        const size_t top = std::min(rows.size(), size_t{12});
+        auto weight = [](const Entry *row) {
+            const auto &[a, n] = *row;
+            return double(a.w) * a.h * a.layers * a.samples *
+                   (n.ends * (a.store == VK_ATTACHMENT_STORE_OP_STORE) +
+                    n.restarts * (a.load == VK_ATTACHMENT_LOAD_OP_LOAD));
+        };
+        std::partial_sort(rows.begin(), rows.begin() + top, rows.end(), [&](const Entry *a, const Entry *b) {
+            if (weight(a) != weight(b)) return weight(a) > weight(b);
+            return a->second.ends + a->second.restarts > b->second.ends + b->second.restarts;
+        });
+        for (size_t i = 0; i < top; i++) {
+            const auto &[a, n] = *rows[i];
+            const char *aspect = a.slot < CG_MAX_COLOR ? "color" : a.slot == CG_MAX_COLOR ? "depth" : "stencil";
+            vk_log(v, "core: pass causes frame %llu %s attachment=%#llx key=%#llx %s slot=%u %ux%u mip=%u layer=%u+%u "
+                   "VkFormat=%u samples=%u loadOp=%u storeOp=%u ends=%llu restarts=%llu example-batch=%llu pass=%u",
+                   (unsigned long long)frame, name, (unsigned long long)a.addr, (unsigned long long)a.key,
+                   aspect, a.slot < CG_MAX_COLOR ? a.slot : 0, a.w, a.h, a.level, a.layer, a.layers, a.format, a.samples,
+                   (unsigned)a.load, (unsigned)a.store, (unsigned long long)n.ends, (unsigned long long)n.restarts,
+                   (unsigned long long)n.batch, n.pass);
+        }
+        c.ends = c.restarts = c.omitted = 0;
+        c.rows.clear();
+    }
+}
+
 void vk_exec_free(Vk *v) {   // (the device idle)
     delete v->encode_job;
     v->encode_job = nullptr;
@@ -3569,10 +3712,12 @@ bool vk_execute(Vk *v, Batch &b) {
     if (!v->exec_state) {
         ExecState *xs = new ExecState;
         init_state(xs->s);
+        if (v->pass_causes_every) xs->pass_causes = std::make_unique<PassCauses>();
         v->exec_state = xs;
     }
     ExecState *xs = (ExecState *)v->exec_state;
     e.xs = xs;
+    e.causes = xs->pass_causes.get();
     if (!xs->retired.empty()) {   // outgrown scratch images whose batches are done
         uint64_t done = 0;
         vk_timeline_poll(v->dev, v->timeline, &done);
@@ -3817,8 +3962,11 @@ static void encode_batch(Enc &e) {
             continue;
         }
         if (it.kind == IT_END) {
+            if (e.in_pass) {
+                prof_pass_end(e, b.s->passes[it.pass]);
+                end_rendering(e, (PassEnd)it.end_reason);
+            }
             e.access_pass = UINT32_MAX;
-            if (e.in_pass) prof_pass_end(e, b.s->passes[it.pass]), vkCmdEndRendering(e.cb);
             vk_watch_end(v);
             e.in_pass = 0, e.pass = nullptr;
             v->cur_in_pass = 0;
@@ -3878,7 +4026,7 @@ static void encode_batch(Enc &e) {
             if (e.profile && e.in_pass) count_prospective_cuts(*e.profile, true);
             if (e.in_pass && split_draws && e.part_draws >= split_draws * 2) {
                 const Pass *cur_pass = e.pass;
-                vkCmdEndRendering(e.cb);
+                end_rendering(e, PASS_PART_CUT);
                 e.in_pass = 0, v->cur_in_pass = 0;
                 if (vk_mem_split(v) && e.profile) e.profile->value[SM_IN_PASS_CUTS]++;
                 sync_flush(e);
@@ -3920,7 +4068,7 @@ static void encode_batch(Enc &e) {
         default: apply(e, h); break;
         }
     }
-    if (e.in_pass) vkCmdEndRendering(e.cb);
+    if (e.in_pass) end_rendering(e, PASS_BATCH_CLEANUP);
     vk_watch_end(v);
     if (e.cs_open) barrier(e), e.cs_open = 0;
     v->pending_transfers = e.npend != 0;   // order the next batch's first mirror copy after these transfers

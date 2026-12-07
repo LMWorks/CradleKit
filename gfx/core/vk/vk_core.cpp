@@ -253,6 +253,14 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->name = "vulkan", b->self = v;
     b->execute = be_execute, b->fence_done = be_fence_done, b->fence_wait = be_fence_wait, b->present = be_present;
     b->present_acquire = be_present_acquire;
+    const char *causes = getenv("CG_VK_PASS_CAUSES");
+    if (causes && !strcmp(causes, "1")) {
+        const char *every = getenv("CG_VK_PASS_CAUSES_EVERY");
+        char *end;
+        const unsigned long n = every ? strtoul(every, &end, 10) : 0;
+        v->pass_causes_every = n && !*end && n <= UINT32_MAX ? (uint32_t)n : 120;
+        b->frame_stats = vk_exec_pass_frame;
+    }
     if (v->wait_present || v->past_timing) b->present_feedback = [](void *self) { vk_present_feedback(V(self)); };
     b->drain_encode = be_drain_encode;
     b->fence_failed = be_fence_failed, b->set_submit_trace = be_submit_trace;

@@ -231,6 +231,7 @@ uint64_t ldr_plt_stub(const char *module, const char *name); // PLT stub whose G
 const char *ldr_describe(uint64_t a, char *buf, int n);    // "main+0x1234 (symbol+0x10)", "host <name>", or the address
 // ---- engine facts (core/engine_ue.c; lift/rt/engine_facts.h, hos/engines/README.md)
 uint64_t engine_fact(const char *name, const char **module);   // guest address of the named fact, 0 if none
+void engine_ue_startup(void);                              // after guest module constructors
 void engine_ue_present(void);                              // every present: Unreal's console variables (UE_FPS, ...)
 // ---- game arguments (core/game_args.c): GAME_ARGS to nn::os right before nninitStartup (services/ov_system.c)
 int game_args_layout(const char *line, uint8_t *mem, uint64_t guest, uint64_t n);   // argv in mem; argc or 0

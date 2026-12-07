@@ -61,8 +61,16 @@ table at start-up, logs each fact on the first present, and on every present wri
 | Setting | Writes | Why |
 |---|---|---|
 | `UE_FPS=30` or `60` | `t.MaxFPS` (float) to the value, `rhi.SyncInterval` (int, or `nvn.SyncInterval`) to 60 / value, both threads' copies, whenever the game sets another | Unreal sleeps out its own frame limit and asks for its present interval (Orbitals: 30 and 2); the pacer follows the interval it asks for. Off by default: the game's own rate |
+| `UE_CVARS="name=value,name=value"` | Assigns int32 or float values by registered name, using the fact’s type. Applied after module constructors and kept on presents. Logs each applied value once | Blank by default. Explicit assignments override game defaults and take precedence for the assigned variables |
 | `UE_TEXTURE_POOL=<MB>` | `r.Streaming.PoolSize` raised to it whenever the game sets a smaller one; a larger one or -1 stays | The texture streamer drops the top mips past its pool; the engine reads the variable again when it changes. Off by default |
 
 The variables hold at +0x10 the pointer to their value: the game thread's copy, then the render thread's (nxnative
 `dm/host/hle_fpslock.c`, `hle_uecvar.c`, MIT, Copyright (c) 2026 seedds).
 
+
+`UE_CVARS` uses the port's settings prefix in the environment and the bare key in its settings file or
+`--set`. The lifter emits typed facts for known numeric `TAutoConsoleVariable` registrations, including
+primary and secondary screen percentage, dynamic-resolution controls, and temporal upsampling. UE CVar
+names are matched case insensitively. Assignments write the two value copies directly. Settings that need
+a sink, a change callback, or a resource rebuild still need the port to invoke the corresponding engine path.
+Removing an assignment leaves the game free to write the value again.

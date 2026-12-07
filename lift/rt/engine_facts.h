@@ -8,9 +8,12 @@
 
 // name: "<engine>.<kind>:<what>", e.g. "unreal.cvar:t.MaxFPS" (the TAutoConsoleVariable object); addr: its guest
 // address (the module's base included, as the generated code's addresses).
+enum { RT_FACT_UNTYPED, RT_FACT_CVAR_INT, RT_FACT_CVAR_FLOAT };
+
 typedef struct {
     const char *name;
     uint64_t addr;
+    int type;
 } RtEngineFact;
 
 // Called before main, once per module with facts; the table stays valid for the process (it is static data).

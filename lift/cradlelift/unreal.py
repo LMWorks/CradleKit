@@ -26,9 +26,46 @@ r.Streaming.PoolSize, the objects nxnative's ue_cvar.py names.
 import re
 import struct
 
-# The variables the runtime may write: the engine's frame limit, its present interval (rhi., or nvn. in UE 4.18's
-# Switch RHI) and the texture streaming pool (hos/core/engine_ue.c says what it does with each).
-CVARS = ('t.MaxFPS', 'rhi.SyncInterval', 'nvn.SyncInterval', 'r.Streaming.PoolSize')
+# Numeric TAutoConsoleVariables whose registration types are known. A matching string alone is not a fact.
+CVAR_TYPES = {
+    't.MaxFPS': 'FLOAT',
+    'rhi.SyncInterval': 'INT',
+    'nvn.SyncInterval': 'INT',
+    'r.Streaming.PoolSize': 'INT',
+    'r.ScreenPercentage': 'FLOAT',
+    'r.ScreenPercentage.Default': 'FLOAT',
+    'r.ScreenPercentage.Default.Desktop.Mode': 'INT',
+    'r.ScreenPercentage.Default.Mobile.Mode': 'INT',
+    'r.ScreenPercentage.Default.PathTracer.Mode': 'INT',
+    'r.ScreenPercentage.Default.VR.Mode': 'INT',
+    'r.ScreenPercentage.Auto.PixelCountMultiplier': 'FLOAT',
+    'r.ScreenPercentage.MinResolution': 'FLOAT',
+    'r.ScreenPercentage.MaxResolution': 'FLOAT',
+    'r.SecondaryScreenPercentage.GameViewport': 'FLOAT',
+    'r.DynamicRes.OperationMode': 'INT',
+    'r.DynamicRes.MinScreenPercentage': 'FLOAT',
+    'r.DynamicRes.MaxScreenPercentage': 'FLOAT',
+    'r.DynamicRes.ThrottlingMaxScreenPercentage': 'FLOAT',
+    'r.DynamicRes.FrameTimeBudget': 'FLOAT',
+    'r.DynamicRes.UseGameThreadCriticalPath': 'INT',
+    'r.DynamicRes.TargetedGPUHeadRoomPercentage': 'FLOAT',
+    'r.DynamicRes.OverBudgetGPUHeadRoomPercentage': 'FLOAT',
+    'r.DynamicRes.HistorySize': 'INT',
+    'r.DynamicRes.FrameWeightExponent': 'FLOAT',
+    'r.DynamicRes.MinResolutionChangePeriod': 'INT',
+    'r.DynamicRes.IncreaseAmortizationBlendFactor': 'FLOAT',
+    'r.DynamicRes.ChangePercentageThreshold': 'FLOAT',
+    'r.DynamicRes.MaxConsecutiveOverBudgetGPUFrameCount': 'INT',
+    'r.DynamicRes.UpperBoundQuantization': 'INT',
+    'r.DynamicRes.UseCPUTimeLogic': 'INT',
+    'r.AntiAliasingMethod': 'INT',
+    'r.TemporalAA.Upsampling': 'INT',
+    'r.TemporalAA.Upscaler': 'INT',
+    'r.Upscale.Quality': 'INT',
+    'r.Upscale.Softness': 'FLOAT',
+    'sg.ResolutionQuality': 'FLOAT',
+}
+CVARS = tuple(CVAR_TYPES)
 RET = 0xD65F03C0
 
 
@@ -267,6 +304,10 @@ def engine_c(module, items, header=''):
     """The text of <module>_engine.c: the facts as a table the runtime takes at start-up (rt/engine_facts.h). header:
     the generator's first line (gen.py header)."""
     lines = [header.rstrip('\n'), '#include "engine_facts.h"', '', 'static const RtEngineFact facts[] = {']
-    lines += [f'    {{"{name}", {addr:#x}ull}},' for name, addr in items]
+    for name, addr in items:
+        prefix = 'unreal.cvar:'
+        kind = CVAR_TYPES.get(name[len(prefix):]) if name.startswith(prefix) else None
+        typed = f', RT_FACT_CVAR_{kind}' if kind else ''
+        lines.append(f'    {{"{name}", {addr:#x}ull{typed}}},')
     lines += ['};', '', f'RT_ENGINE_FACTS_REGISTER("{module}", facts, {len(items)})', '']
     return '\n'.join(lines if header else lines[1:])

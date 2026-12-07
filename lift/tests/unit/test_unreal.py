@@ -193,7 +193,7 @@ class Gen(unittest.TestCase):
         self.assertIn('main_engine.c', man['chunks'])
         self.assertEqual(man['engine_facts'], {'unreal.cvar:t.MaxFPS': f'{syms["cvar_maxfps"]:#x}'})
         text = (out / 'main' / 'main_engine.c').read_text()
-        self.assertIn(f'{{"unreal.cvar:t.MaxFPS", {syms["cvar_maxfps"]:#x}ull}}', text)
+        self.assertIn(f'{{"unreal.cvar:t.MaxFPS", {syms["cvar_maxfps"]:#x}ull, RT_FACT_CVAR_FLOAT}}', text)
         self.assertIn('RT_ENGINE_FACTS_REGISTER("main", facts, 1)', text)
         r = subprocess.run([sample.CLANG, '-fsyntax-only', '-Wall', '-Werror', '-I', str(Path(sample.ROOT) / 'rt'),
                             str(out / 'main' / 'main_engine.c')], capture_output=True, text=True)

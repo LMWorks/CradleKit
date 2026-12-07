@@ -10,13 +10,18 @@
 //                          (no pool size), stays. Unreal's streaming manager reads the variable again when it changes.
 // A TAutoConsoleVariable holds at +0x10 the pointer to its value: the game thread's copy, then the render thread's.
 // After nxnative dm/host/hle_fpslock.c (its Unreal rows) and hle_uecvar.c @ fe138ad5 (MIT, Copyright (c) 2026 seedds).
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "cfg.h"
+#include "cradlehos/hos.h"
 #include "engine_facts.h"
 #include "host.h"
+#include "platform.h"
 
 #define UE_TABLES 8
 typedef struct {
@@ -56,11 +61,12 @@ static struct {
 } cv[CV_COUNT];
 static int started, fps_target, pool_target, nlog;
 static unsigned cfg_seen;
+static PlatMutex settings_lock = PLAT_MUTEX_INIT;
 
 // The value pointer of variable k, or NULL before the game has made it (or the object is not readable).
-static uint32_t *value_of(int k) {
-    if (!cv[k].obj || !mem_guest_ok(cv[k].obj + 0x10, 8)) return NULL;
-    uint64_t v = LD64(cv[k].obj + 0x10);
+static uint32_t *value_of(uint64_t obj) {
+    if (!obj || !mem_guest_ok(obj + 0x10, 8)) return NULL;
+    uint64_t v = LD64(obj + 0x10);
     return v && !(v & 3) && mem_guest_ok(v, 8) ? (uint32_t *)(uintptr_t)v : NULL;
 }
 
@@ -101,8 +107,146 @@ static void store(int k, int copy, uint32_t *p, uint32_t want) {
     }
 }
 
+typedef struct {
+    const char *name;
+    uint64_t obj;
+    uint32_t bits;
+    int type, logged;
+} Override;
+
+static Override *overrides;
+static size_t override_count;
+static const char *game_cvars, *explicit_cvars;
+
+static Override resolve_cvar(const char *name) {
+    const char prefix[] = "unreal.cvar:";
+    Override found = {0};
+    for (int t = 0; t < ntables; t++)
+        for (int i = 0; i < tables[t].count; i++) {
+            const RtEngineFact *f = &tables[t].facts[i];
+            if (strncmp(f->name, prefix, sizeof prefix - 1) ||
+                strcasecmp(f->name + sizeof prefix - 1, name)) continue;
+            if (found.obj && found.obj != f->addr) return (Override){0};
+            found = (Override){.name = f->name + sizeof prefix - 1, .obj = f->addr, .type = f->type};
+        }
+    // The four original facts were emitted without types.
+    if (found.name && found.type == RT_FACT_UNTYPED)
+        for (int k = 0; k < CV_COUNT; k++)
+            if (!strcasecmp(found.name, cvars[k].fact + sizeof prefix - 1))
+                found.type = cvars[k].is_float ? RT_FACT_CVAR_FLOAT : RT_FACT_CVAR_INT;
+    return found;
+}
+
+static char *trim_cvar(char *s) {
+    while (isspace((unsigned char)*s)) s++;
+    size_t n = strlen(s);
+    while (n && isspace((unsigned char)s[n - 1])) s[--n] = 0;
+    return s;
+}
+
+static int parse_value(Override *cv, const char *s) {
+    char *end;
+    errno = 0;
+    if (cv->type == RT_FACT_CVAR_FLOAT) {
+        float value = strtof(s, &end);
+        if ((errno == ERANGE && value == 0) || end == s || *end || !isfinite(value)) return 0;
+        memcpy(&cv->bits, &value, sizeof value);
+        return 1;
+    }
+    long value = strtol(s, &end, 10);
+    if (errno || end == s || *end || value < INT32_MIN || value > INT32_MAX) return 0;
+    cv->bits = (uint32_t)value;
+    return 1;
+}
+
+static void parse_overrides(const char *assignments) {
+    if (!assignments || !*assignments) return;
+    char *list = strdup(assignments);
+    if (!list) return;
+    char *next = list;
+    while (next) {
+        char *row = next;
+        next = strchr(row, ',');
+        if (next) *next++ = 0;
+        row = trim_cvar(row);
+        char *eq = strchr(row, '=');
+        if (!eq) {
+            if (*row) rt_log("[RED] unreal: expected a UE_CVARS name=value assignment: %s", row);
+            continue;
+        }
+        *eq++ = 0;
+        const char *name = trim_cvar(row);
+        Override item = resolve_cvar(name);
+        if (item.type != RT_FACT_CVAR_INT && item.type != RT_FACT_CVAR_FLOAT) {
+            rt_log("[RED] unreal: UE_CVARS %s has no unique typed console-variable fact", name);
+            continue;
+        }
+        if (!parse_value(&item, trim_cvar(eq))) {
+            rt_log("[RED] unreal: invalid UE_CVARS value for %s: %s", name, eq);
+            continue;
+        }
+        size_t i = 0;
+        while (i < override_count && overrides[i].obj != item.obj) i++;
+        if (i == override_count) {
+            Override *more = realloc(overrides, (i + 1) * sizeof *more);
+            if (!more) break;
+            overrides = more, override_count++;
+        }
+        overrides[i] = item;
+    }
+    free(list);
+}
+
+static void overrides_read(const char *value) {
+    Override *previous = overrides;
+    const size_t count = override_count;
+    overrides = NULL, override_count = 0;
+    parse_overrides(game_cvars);
+    parse_overrides(value);
+    for (size_t i = 0; i < override_count; i++)
+        for (size_t j = 0; j < count; j++)
+            if (overrides[i].obj == previous[j].obj && overrides[i].bits == previous[j].bits)
+                overrides[i].logged = previous[j].logged;
+    free(previous);
+}
+
+static int overridden(uint64_t obj) {
+    for (size_t i = 0; i < override_count; i++)
+        if (overrides[i].obj == obj) return 1;
+    return 0;
+}
+
+static void overrides_apply(void) {
+    for (size_t i = 0; i < override_count; i++) {
+        Override *o = &overrides[i];
+        uint32_t *p = value_of(o->obj);
+        if (!p) continue;
+        for (int c = 0; c < 2; c++)
+            if (__atomic_load_n(p + c, __ATOMIC_RELAXED) != o->bits)
+                __atomic_store_n(p + c, o->bits, __ATOMIC_RELAXED);
+        if (!o->logged) {
+            float number;
+            memcpy(&number, &o->bits, sizeof number);
+            rt_log("unreal: UE_CVARS %s=%g (game and render copies)", o->name,
+                   o->type == RT_FACT_CVAR_FLOAT ? (double)number : (double)(int32_t)o->bits);
+            o->logged = 1;
+        }
+    }
+}
+
+// Apply after static construction, before game startup can query the renderer policy.
+void engine_ue_startup(void) {
+    plat_mutex_lock(&settings_lock);
+    game_cvars = hos_game.ue_cvars ? hos_game.ue_cvars() : NULL;
+    explicit_cvars = cfg_get("UE_CVARS");
+    overrides_read(explicit_cvars);
+    overrides_apply();
+    plat_mutex_unlock(&settings_lock);
+}
+
 // Every present (nvn/present.c frame_step_present).
 void engine_ue_present(void) {
+    plat_mutex_lock(&settings_lock);
     if (!started) {
         started = 1;
         for (int k = 0; k < CV_COUNT; k++) {
@@ -121,9 +265,14 @@ void engine_ue_present(void) {
     if (started == 1 || v != cfg_seen) {
         started = 2, cfg_seen = v;
         settings_read();
+        const char *value = cfg_get("UE_CVARS");
+        if (value != explicit_cvars && (!value || !explicit_cvars || strcmp(value, explicit_cvars))) {
+            explicit_cvars = value;
+            overrides_read(value);
+        }
     }
     for (int k = 0; k < CV_COUNT; k++) {
-        uint32_t *p = cv[k].seen ? NULL : value_of(k);
+        uint32_t *p = cv[k].seen ? NULL : value_of(cv[k].obj);
         if (p) {
             cv[k].seen = 1;
             rt_log("unreal: %s = %g (game thread), %g (render thread)", cvars[k].fact + 12, as_double(k, p[0]),
@@ -131,20 +280,22 @@ void engine_ue_present(void) {
         }
     }
     if (fps_target) {
-        uint32_t *p = value_of(CV_FPS);
+        uint32_t *p = overridden(cv[CV_FPS].obj) ? NULL : value_of(cv[CV_FPS].obj);
         float f = (float)fps_target;
         uint32_t bits;
         memcpy(&bits, &f, 4);
         for (int c = 0; p && c < 2; c++) store(CV_FPS, c, p + c, bits);
         for (int k = CV_SYNC; k <= CV_SYNC_NVN; k++)
-            if ((p = value_of(k)))
+            if (!overridden(cv[k].obj) && (p = value_of(cv[k].obj)))
                 for (int c = 0; c < 2; c++) store(k, c, p + c, (uint32_t)(60 / fps_target));
     }
-    if (pool_target > 0) {
-        uint32_t *p = value_of(CV_POOL);
+    if (pool_target > 0 && !overridden(cv[CV_POOL].obj)) {
+        uint32_t *p = value_of(cv[CV_POOL].obj);
         for (int c = 0; p && c < 2; c++) {
             int32_t cur = (int32_t)__atomic_load_n(p + c, __ATOMIC_RELAXED);
             if (cur > 0 && cur < pool_target) store(CV_POOL, c, p + c, (uint32_t)pool_target);
         }
     }
+    overrides_apply();
+    plat_mutex_unlock(&settings_lock);
 }

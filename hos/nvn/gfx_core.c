@@ -708,6 +708,69 @@ static int work_cond_on(CgCore *c, const p_work_enable *s) {
     return s->mode == 0 ? a == b : a != b;
 }
 
+// Sample one frame at a time. NVN viewport slots/rectangles have no guest player IDs.
+#define RESOLUTION_SAMPLE_PERIOD 120
+static uint64_t resolution_frame;
+static unsigned resolution_dropped, resolution_evals;
+static char resolution_rows[96][224];
+static unsigned resolution_count;
+
+static void resolution_note(const char *row) {
+    for (unsigned i = 0; i < resolution_count; i++)
+        if (!strcmp(resolution_rows[i], row)) return;
+    if (resolution_count == sizeof resolution_rows / sizeof *resolution_rows) {
+        resolution_dropped++;
+        return;
+    }
+    snprintf(resolution_rows[resolution_count++], sizeof resolution_rows[0], "%s", row);
+}
+
+static void resolution_eval(const GfxUpscaleFrame *f, const char *path) {
+    const CgImage *color = &f->img[DLSS_COLOR], *depth = &f->img[DLSS_DEPTH];
+    const CgImage *motion = &f->img[DLSS_MOTION], *out = &f->img[DLSS_OUTPUT];
+    char row[sizeof resolution_rows[0]];
+    snprintf(row, sizeof row,
+             "NVN2 evaluate %s scene=%ux%u input=(%d,%d %dx%d) depth=%ux%u motion=%ux%u output=%ux%u dst=(%d,%d %dx%d)",
+             path, color->width, color->height, f->in.x, f->in.y, f->in.w, f->in.h,
+             depth->width, depth->height, motion->width, motion->height, out->width, out->height,
+             f->out.x, f->out.y, f->out.w, f->out.h);
+    resolution_note(row);
+    resolution_evals++;
+}
+
+static void resolution_scan(const void *data, size_t bytes) {
+    const CgRecTargets *targets = NULL;
+    for (size_t at = 0; at < bytes;) {
+        const CgRecHdr *h = (const CgRecHdr *)((const char *)data + at);
+        at += h->size;
+        char row[sizeof resolution_rows[0]];
+        if (h->op == CG_REC_TARGETS) {
+            targets = (const CgRecTargets *)(h + 1);
+            for (uint32_t i = 0; i <= targets->ncolor; i++) {
+                const int ds = i == targets->ncolor;
+                if (ds ? !targets->has_depth : !targets->has_color[i]) continue;
+                const CgImage *img = ds ? &targets->depth : &targets->color[i];
+                const CgView *view = ds ? &targets->depth_view : &targets->color_view[i];
+                snprintf(row, sizeof row, "target %s slot=%u texture=%ux%u format=%u mip=%u layer=%u",
+                         ds ? "depth" : "color", ds ? 0 : i, img->width, img->height,
+                         view->format ? view->format : img->format, view->base_level, view->base_layer);
+                resolution_note(row);
+            }
+        } else if (h->op == CG_REC_VIEWPORTS) {
+            const CgRecViewports *vp = (const CgRecViewports *)(h + 1);
+            for (int i = 0; i < vp->n; i++) {
+                const float *r = vp->v[i];
+                const CgImage *color = targets && targets->ncolor && targets->has_color[0] ? &targets->color[0] : NULL;
+                const CgImage *depth = targets && targets->has_depth ? &targets->depth : NULL;
+                snprintf(row, sizeof row, "viewport slot=%d rect=(%g,%g %gx%g) bound-color0=%ux%u bound-depth=%ux%u",
+                         vp->first + i, r[0], r[1], r[2], r[3], color ? color->width : 0, color ? color->height : 0,
+                         depth ? depth->width : 0, depth ? depth->height : 0);
+                resolution_note(row);
+            }
+        }
+    }
+}
+
 static void walk(CgCore *c, uint64_t handle, int depth) {
     for (const op_hdr *h = nvn_op_first(handle);; h = nvn_op_next(h)) {
         const void *a = nvn_op_payload(h);
@@ -1065,7 +1128,13 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             GfxUpscaleFrame f;
             gfx_upscale_frame(a, image_of, &f);
             const size_t start = w.used;
-            if (!gfx_upscale_record(&w, &f)) unsupported[h->op]++;
+            const int recorded = gfx_upscale_record(&w, &f);
+            if (!recorded) unsupported[h->op]++;
+            if (resolution_frame) {
+                const CgRecHdr *record = w.used > start ? (const CgRecHdr *)(w.buf + start) : NULL;
+                resolution_eval(&f, record ? (record->op == CG_REC_UPSCALE ? "DLSS requested" : "filtered copy")
+                                           : "no record");
+            }
             // The upscaler can emit its own upscaler or copy records through the same writer.
             if (walk_profile > 0)
                 for (size_t at = start; at < w.used;) {
@@ -1429,6 +1498,9 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
         track_carry = !setting || atoi(setting);
     }
     const int profile_walk = walk_profile_enabled();
+    const uint64_t frame = perf ? __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1 : 0;
+    resolution_frame = frame % RESOLUTION_SAMPLE_PERIOD == 0 ? frame : 0;
+    const unsigned before_rows = resolution_count, before_dropped = resolution_dropped, before_evals = resolution_evals;
     CarryState *attempt = track_carry ? &carry_buffers[carry == &carry_buffers[0]] : NULL;
     for (;;) {
         if (attempt) *attempt = *carry;
@@ -1447,6 +1519,8 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
         walk_carry = NULL;
         if (w.need <= arena_cap) break;
         if (profile_walk) walk_counts.retries++;
+        if (resolution_frame)
+            resolution_count = before_rows, resolution_dropped = before_dropped, resolution_evals = before_evals;
         free(arena);
         arena_cap = (w.need + (1u << 20)) * 2;
         arena = malloc(arena_cap);
@@ -1464,6 +1538,7 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     uint64_t f = cg_core_submit_at(c, recs, bytes, 1, profile ? t_lock : 0);
     HITCH("encode_end", __func__, bytes[0], f);
     const uint64_t t_end = perf ? plat_now_ns() : 0;
+    if (resolution_frame) resolution_scan(owned, bytes[0]);
     // Publish exactly the state of the successful translation, after the core has consumed it.
     if (attempt) carry = attempt;
     else carry_walk(owned, bytes[0], profile_walk ? &walk_counts.scanned : NULL);
@@ -1759,8 +1834,17 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
         counts = walk_counts;
         memset(&walk_counts, 0, sizeof walk_counts);
     }
-    submit_release(__func__);
+    if (perf && next_frame % RESOLUTION_SAMPLE_PERIOD == 0) {
+        rt_log("nvn: resolution frame %llu: output=%ux%u crop=(%d,%d %dx%d) NVN2 evaluates=%u dropped=%u",
+               (unsigned long long)next_frame, t ? img.width : 0, t ? img.height : 0,
+               crop ? crop[0] : 0, crop ? crop[1] : 0, crop ? crop[2] : 0, crop ? crop[3] : 0,
+               resolution_evals, resolution_dropped);
+        for (unsigned i = 0; i < resolution_count; i++)
+            rt_log("nvn: resolution frame %llu: %s", (unsigned long long)next_frame, resolution_rows[i]);
+        resolution_count = resolution_dropped = resolution_evals = 0;
+    }
     uint64_t frame = __atomic_add_fetch(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
+    submit_release(__func__);
     if (nvn_sync_profile_enabled()) nvn_sync_profile_frame(frame);
     plat_mutex_unlock(&present_mu);
     if (perf && timing.present_id)

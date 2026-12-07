@@ -253,3 +253,10 @@ Call `hos_mem_discard_reuse(addr, size)` before reissuing storage so macOS can r
 accounting. Initial contents can be old bytes or zeros. Linux discards with `MADV_DONTNEED`.
 Windows and other hosts leave the memory alone. The periodic core log reports cumulative bytes
 advised and successful advice calls.
+
+With `TRACE=perf`, the NVN core logs sampled resolution data every 120 presents. Rows show
+the output texture and crop, bound render-target extents and formats, and viewport slots and
+rectangles. For NVN2 evaluate calls they also show the scene color, depth, motion, output and
+input/output rectangles with the selected upscale path. On a guest shader-based upscale path,
+NVN exposes the render targets and viewport state; it has no player or motion-vector labels for
+those shader resources.

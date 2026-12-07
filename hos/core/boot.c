@@ -102,6 +102,7 @@ static void cb_module_inits(Cpu *c) {
             rt_fatal("boot: %s has %llu init_array entries, this game version has %llu", m->name, (unsigned long long)entries,
                      (unsigned long long)want);
     }
+    engine_ue_startup();
     plat_xchg32(&inits_done, 1);
 }
 

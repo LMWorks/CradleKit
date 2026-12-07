@@ -73,6 +73,8 @@ typedef struct HosGame {
     // Optional diagnostic hint, called on a new guest worker when stack sampling is enabled.
     // The arguments are the guest entry address and initial argument. NULL leaves it labeled as a worker.
     HosSampleRole (*sample_worker_role)(uint64_t entry, uint64_t arg);
+    // Optional startup CVar assignments (static storage), overridden by UE_CVARS. Called after guest constructors.
+    const char *(*ue_cvars)(void);
 } HosGame;
 
 extern const HosGame hos_game;      // defined by the game

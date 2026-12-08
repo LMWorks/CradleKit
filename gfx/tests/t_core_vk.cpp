@@ -5557,6 +5557,93 @@ VKAPI_ATTR VkResult VKAPI_CALL stalled_import_submit(VkQueue, uint32_t, const Vk
     return import_issue_result;
 }
 
+void import_async_failure_test() {
+    const auto end = cg::vkEndCommandBuffer;
+    const auto submit = cg::vkQueueSubmit2;
+    cg::vkEndCommandBuffer = import_recorder_end;
+    cg::vkQueueSubmit2 = stalled_import_submit;
+    plat_event_init(&import_issue_entered, 1, 0);
+    plat_event_init(&import_issue_release, 1, 0);
+    set_env("CG_VK_ASYNC_IMPORT_PARTS", "1");
+    const char *env_depth = getenv("CG_VK_ASYNC_SUBMIT_DEPTH");
+    const std::string old_depth = env_depth ? env_depth : "";
+    set_env("CG_VK_ASYNC_SUBMIT_DEPTH", "1");
+
+    // Three calls reach the same terminal state: FIFO full, present draining
+    // issue, and a driver's returned error while a producer is draining.
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        cg::Vk v{};
+        v.mem_mode = CG_MEM_IMPORT, v.strict_import = true;
+        v.retire_timeout_ns = 50000000;
+        v.pool_sets.resize(1);
+        plat_mutex_init(&v.qlock);
+        cg::Cmd first{}, next{};
+        first.seq = first.fence = 1, first.pool_bindings = 1;
+        next.seq = next.fence = 2;
+        cg::PoolBuf pool{};
+        pool.addr = 4096, pool.size = 4096, pool.kind = cg::POOL_IMPORTED;
+        pool.buf = (VkBuffer)(uintptr_t)1;
+        pool.discard_pin = (PlatDiscardPin *)(uintptr_t)1;
+        v.pools.push_back(pool);
+        v.retired_pools.push_back({pool, 1, false, {}, {}});
+        plat_event_reset(&import_issue_entered);
+        plat_event_reset(&import_issue_release);
+        import_issue_entries = 0;
+        import_issue_result = mode == 2 ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS;
+        cg::vk_submit_start(&v);
+        T_CHECK(v.async_parts);
+        if (!v.async_parts) continue;
+        T_EQ_U64(cg::vk_submit_part(&v, first, 1, false), VK_SUCCESS);
+        T_CHECK(plat_event_wait_ns(&import_issue_entered, 1000000000));
+        T_EQ_U64(v.pool_sets[0].recorder_use, 1);
+        T_EQ_U64(cg::vk_submit_wait_issue(&v, 1, true, 0), VK_NOT_READY);
+        T_CHECK(!cg::vk_fence_wait(&v, 1, 0));
+        const uint64_t start = plat_now_ns();
+        if (!mode) {
+            T_EQ_U64(cg::vk_submit_part(&v, next, 2, false), VK_TIMEOUT);
+        } else if (mode == 1) {
+            cg::Img im{};
+            v.window = true;
+            cg::vk_present(&v, &im, nullptr, nullptr, nullptr);
+            T_EQ_U64(v.submit_error.load(), VK_TIMEOUT);
+        } else {
+            PlatThread *release = plat_thread_new([](void *) {
+                plat_sleep_ms(5);
+                plat_event_set(&import_issue_release);
+            }, nullptr, "submit error");
+            T_EQ_U64(cg::vk_submit_drain_pool(&v, v.pool_sets[0]), VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            if (release) plat_thread_join(release);
+        }
+        const uint64_t elapsed = plat_now_ns() - start;
+        printf("t_core_vk: strict IMPORT %s failed after %.2f ms\n",
+               mode == 0 ? "FIFO full" : mode == 1 ? "present issue drain" : "driver error", elapsed / 1e6);
+        T_CHECK(elapsed < 1000000000);
+        T_EQ_U64(v.issued_part.load(), 0);
+        T_EQ_U64(v.issued_fence.load(), 0);
+        T_CHECK(cg::vk_submit_failed(&v, first.fence));
+        T_CHECK(!cg::vk_fence_wait(&v, first.fence, UINT64_MAX));
+        cg::vk_mem_pool_remove(&v, pool.addr, 1);
+        cg::vk_mem_reclaim_pools(&v, 1);
+        T_EQ_U64(v.pools.size(), 1);
+        T_EQ_U64(v.retired_pools.size(), 1);
+        T_CHECK(v.pools[0].discard_pin == pool.discard_pin);
+        T_EQ_U64(v.pool_sets[0].recorder_use, 1);
+        cg::vk_submit_stop(&v);
+        T_CHECK(v.quarantine);
+        if (mode < 2) T_CHECK(v.submit_recorder);
+        plat_event_set(&import_issue_release);
+        for (unsigned i = 0; v.submit_recorder && i < 1000; ++i) {
+            plat_sleep_ms(1);
+            cg::vk_submit_stop(&v);
+        }
+        T_CHECK(!v.submit_recorder);
+        T_EQ_U64(import_issue_entries, 1);
+    }
+    set_env("CG_VK_ASYNC_IMPORT_PARTS", nullptr);
+    set_env("CG_VK_ASYNC_SUBMIT_DEPTH", old_depth.empty() ? nullptr : old_depth.c_str());
+    cg::vkEndCommandBuffer = end;
+    cg::vkQueueSubmit2 = submit;
+}
 #endif
 
 static PFN_vkQueueSubmit2 import_real_submit;
@@ -5573,6 +5660,109 @@ VKAPI_ATTR VkResult VKAPI_CALL gated_import_submit(VkQueue queue, uint32_t count
     return import_real_submit(queue, count, &blocked, fence);
 }
 
+void import_async_order_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED) {
+        puts("t_core_vk: strict IMPORT async order skipped (no host import)");
+        be->destroy(v);
+        return;
+    }
+    v->strict_import = true;
+    set_env("CG_VK_ASYNC_IMPORT_PARTS", "1");
+    cg::vk_submit_start(v);
+    set_env("CG_VK_ASYNC_IMPORT_PARTS", nullptr);
+    T_CHECK(v->async_parts);
+    cg::vk_mem_import_drain_cpu(v);   // the fixture enabled strict import after pool registration
+
+    const auto &pool = v->pools[0];
+    cg::Batch batch{};
+    batch.fence = 1;
+    v->batch = &batch;
+    cg::vk_cmd_begin(v);
+    const uint64_t addr = A(0x4000);
+    cg::vkCmdFillBuffer(v->cur_cb, pool.buf, addr - pool.addr, 4, 0x31313131);
+    cg::vk_mem_import_written(v, &pool, addr, 4);
+    const uint64_t writer = v->seq_submitted + 1;
+    T_EQ_U64(cg::vk_mem_import_writer(v, addr, 4), writer);
+    T_EQ_U64(cg::vk_mem_import_writer(v, addr + 4, 4), 0);
+    T_CHECK(cg::vk_mem_import_cpu_access(v, addr, 4, false));
+    T_EQ_U64(v->seq_submitted, writer);
+    T_EQ_U64(v->issued_part.load(), writer);
+    T_EQ_U64(v->import_cpu_done, writer);
+    T_EQ_U64(mem[0x4000], 0x31);
+    T_CHECK(!be->fence_wait(v, batch.fence, 0));
+    const auto part = std::find_if(v->cmds.begin(), v->cmds.end(), [writer](const cg::Cmd &c) { return c.seq == writer; });
+    if (part != v->cmds.end()) {
+        T_EQ_U64(part->import_writes.size(), 1);
+        if (!part->import_writes.empty()) T_EQ_U64(part->import_writes[0].addr, addr);
+    }
+
+    CgImage d = image();
+    memset(mem + IMG_OFF, 0, d.size);
+    auto *im = cg::vk_img_get(v, &d, 0);
+    T_CHECK(im);
+    if (im) {
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im));
+        const VkClearColorValue clear = {{0.0f, 1.0f, 0.0f, 1.0f}};
+        const VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        cg::vkCmdClearColorImage(v->cur_cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &all);
+        cg::vk_img_gpu_wrote(v, im, 0);
+    }
+    v->submitted = batch.fence;
+    const VkSemaphoreTypeCreateInfo timeline = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr,
+                                                  VK_SEMAPHORE_TYPE_TIMELINE, 0};
+    const VkSemaphoreCreateInfo sem = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &timeline};
+    T_EQ_U64(cg::vkCreateSemaphore(v->dev, &sem, nullptr, &import_gate), VK_SUCCESS);
+    import_real_submit = cg::vkQueueSubmit2;
+    import_batch_marker = v->timeline;
+    if (import_gate) cg::vkQueueSubmit2 = gated_import_submit;
+    if (!v->pool_sets.empty()) {
+        v->cmds[v->cur_cmd].pool_bindings = 1;
+        v->pool_sets[0].fence = batch.fence;
+    }
+    T_EQ_U64(cg::vk_cmd_submit(v, batch.fence), VK_SUCCESS);
+    if (!v->pool_sets.empty()) T_EQ_U64(cg::vk_submit_drain_pool(v, v->pool_sets[0]), VK_SUCCESS);
+    T_EQ_U64(cg::vk_submit_wait_issue(v, batch.fence, true), VK_SUCCESS);
+    cg::vkQueueSubmit2 = import_real_submit;
+    if (import_gate) {
+        T_CHECK(!be->fence_wait(v, batch.fence, 0));
+        T_EQ_U64(be->fence_done(v), 0);
+        if (!v->pool_sets.empty()) {
+            T_EQ_U64(v->pool_sets[0].fence, batch.fence);
+            T_CHECK(v->pool_sets[0].recorder_use);
+        }
+        T_CHECK(!v->pools.empty() && v->pools[0].buf == pool.buf);
+        const VkSemaphoreSignalInfo ready = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, import_gate, 1};
+        T_EQ_U64(cg::vkSignalSemaphore(v->dev, &ready), VK_SUCCESS);
+    }
+    v->batch = nullptr;
+    if (im) {
+        CgRange owned{};
+        cg::vk_mem_readback_invalidate(v, d.addr + 4, 4);
+        cg::vk_img_write_back(v, d.addr + 4, 4, &owned);
+        T_EQ_U64(owned.addr, d.addr);
+        T_EQ_U64(owned.size, d.size);
+        T_EQ_U64(mem[IMG_OFF + 1], 255);
+        T_CHECK(!im->wb_stale);
+    }
+    T_CHECK(be->fence_wait(v, batch.fence, 1000000000));
+    T_EQ_U64(v->issued_fence.load(), batch.fence);
+    if (import_gate) cg::vkDestroySemaphore(v->dev, import_gate, nullptr);
+    import_gate = VK_NULL_HANDLE;
+    be->pool_remove(v, A(0), batch.fence);
+    T_CHECK(v->pools.empty());
+    puts("t_core_vk: strict IMPORT async writer, owner readback, fence and pool retirement ordered");
+    be->destroy(v);
+}
 
 void submit_recorder_test(bool enable) {
     set_env("CG_VK_ASYNC_SUBMIT", enable ? "1" : "0");
@@ -5771,6 +5961,66 @@ void import_image_mark_fanout_test() {
     T_CHECK(right.dirty && left.dirty);
 }
 
+void import_standin_descriptor_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.mem_mode = CG_MEM_MIRROR;
+    CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    if (v->pool_sets.size() < 2) { be->destroy(v); return; }
+    v->strict_import = true;
+    v->pool_sync_all = false;
+    cg::Bindless bt;
+    cg::vk_cmd_begin(v);
+    cg::vk_pool_sync(v, v->cur_cb, bt);
+    const uint32_t first = v->pool_cur;
+    v->pool_sets[first].fence = 1;
+    T_EQ_U64(cg::vk_cmd_submit(v, 1, true), VK_SUCCESS);
+
+    // Slot 3 is still the stand-in in the first descriptor copy.
+    T_CHECK(!v->pool_used_samp[3]);
+    CgSampler s{};
+    s.max_anisotropy = 2;
+    bt.set_sampler(3, &s);
+    cg::vk_cmd_begin(v);
+    static PFN_vkUpdateDescriptorSets update;
+    static VkDescriptorSet old;
+    static bool rewrote_old;
+    update = cg::vkUpdateDescriptorSets;
+    old = v->pool_sets[first].set;
+    rewrote_old = false;
+    cg::vkUpdateDescriptorSets = +[](VkDevice dev, uint32_t n, const VkWriteDescriptorSet *w,
+                                     uint32_t copies, const VkCopyDescriptorSet *cp) {
+        for (uint32_t i = 0; i < n; ++i) rewrote_old |= w[i].dstSet == old;
+        update(dev, n, w, copies, cp);
+    };
+    cg::vk_pool_sync(v, v->cur_cb, bt);
+    cg::vkUpdateDescriptorSets = update;
+    T_CHECK(v->pool_cur != first && v->pool_used_samp[3]);
+    T_CHECK(!rewrote_old);
+    T_EQ_U64(v->pool_sets[first].fence, 1);
+
+    // Exhaust the copies during one recording, as several late descriptor recoveries can do.
+    cg::Batch batch{};
+    batch.fence = 2;
+    v->batch = &batch;
+    for (auto &copy : v->pool_sets) {
+        copy.fence = batch.fence;
+        v->cmds[(size_t)v->cur_cmd].pool_bindings |= 1u << (&copy - v->pool_sets.data());
+    }
+    const uint64_t seq = v->seq_submitted;
+    bt.set_sampler(4, &s);
+    cg::vk_pool_sync(v, v->cur_cb, bt);
+    T_CHECK(v->seq_submitted > seq && v->pool_used_samp[4]);
+    for (const auto &copy : v->pool_sets) T_EQ_U64(copy.fence, 0);
+    T_EQ_U64(cg::vk_cmd_submit(v, batch.fence, true), VK_SUCCESS);
+    v->batch = nullptr;
+    be->destroy(v);
+}
 
 static void import_copy_coverage_test() {
     cg::WritebackPages pages;
@@ -8674,9 +8924,12 @@ int main(int argc, char **argv) {
         }
         set_env("CG_VK_ASYNC_ENCODE", "0");
 #ifndef __PROSPERO__
+        import_async_failure_test();
 #endif
+        import_async_order_test();
         writeback_granules_test();
         import_image_mark_fanout_test();
+        import_standin_descriptor_test();
         import_copy_coverage_test();
         import_texture_consumer_test();
         import_descriptor_coverage_test();
@@ -8710,7 +8963,9 @@ int main(int argc, char **argv) {
     set_env("CG_VK_ASYNC_ENCODE", "0");
     submit_recorder_handoff_test();
 #ifndef __PROSPERO__
+    import_async_failure_test();
 #endif
+    import_async_order_test();
     set_env("CG_VK_ASYNC_ENCODE", saved_encode.empty() ? nullptr : saved_encode.c_str());
     submit_recorder_test(false);
     submit_recorder_test(true);
@@ -8817,6 +9072,7 @@ int main(int argc, char **argv) {
     invalidate_readback_part_test();
     writeback_granules_test();
     import_image_mark_fanout_test();
+    import_standin_descriptor_test();
     import_copy_coverage_test();
     import_texture_consumer_test();
     import_descriptor_coverage_test();

@@ -285,7 +285,13 @@ static void recorder_main(void *arg) {
 void vk_submit_start(Vk *v) {
     const char *parts = getenv("CG_VK_ASYNC_SUBMIT");
     const char *encode = getenv("CG_VK_ASYNC_ENCODE");
-    const bool strict_parts = false;
+    const char *import = getenv("CG_VK_ASYNC_IMPORT_PARTS");
+#ifdef __PROSPERO__
+    const bool import_issue = !import || !strcmp(import, "1");
+#else
+    const bool import_issue = import && !strcmp(import, "1");
+#endif
+    const bool strict_parts = v->strict_import && v->mem_mode == CG_MEM_IMPORT && import_issue;
     const bool async_parts = strict_parts || (v->mem_mode == CG_MEM_MIRROR && (!parts || !strcmp(parts, "1")));
     const bool async_encode = v->mem_mode == CG_MEM_MIRROR && encode && !strcmp(encode, "1");
     if (!async_parts && !async_encode) {

@@ -596,6 +596,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     mem_mode_pick(v, ex, &placedf);
     if (v->strict_import) retirement_timeout(v);
 #ifdef __PROSPERO__
+    v->readback_gpu_order = v->pool_targeted_drain = v->strict_import;
 #endif
     if (v->has_host_import) dext.push_back("VK_EXT_external_memory_host");
     if (v->has_placed) {

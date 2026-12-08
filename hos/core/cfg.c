@@ -64,6 +64,10 @@ static const CfgMeta metas[] = {
     {"MOUSE_CAMERA", "0", "0..10", RESTART},          // services/ov_hid.c: the mouse turns the camera (right stick) at this
                                                       // sensitivity and the window captures the cursor; 0 off
     {"TRACE", "", NULL, RESTART},                     // svc,host,ipc,fs,gfx,perf,sched,audio,present,codec,all
+#ifdef __PROSPERO__
+    {"PS5_FIRST_FLIP_TIMEOUT_S", "0", "0..4294967295", RESTART},   // hos_main to the first displayed flip; 0 disables
+    {"PS5_EXIT_TIMEOUT_S", "0", "0..4294967295", RESTART},  // first capped flip or scripted exit to process exit
+#endif
     // nvn/
     {"CORE_TRANSLATION_CACHE", "1", "0|1", RESTART},   // persistent SPIR-V and reflection
     {"CORE_TRANSLATION_PROFILE", "", NULL, RESTART},  // export the Vulkan target when set to a path

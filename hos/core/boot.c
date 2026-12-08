@@ -13,6 +13,7 @@
 
 #include "cfg.h"
 #include "fs.h"
+#include "gfx.h"
 #include "host.h"
 #include "hot_sample.h"
 #include "cradlehos/hos.h"
@@ -138,9 +139,10 @@ void rt_boot_event(const char *what, Cpu *c, const char *detail) {
         if (rt_trace & RT_TRACE_HOSTCALL) hostfn_report();
         rt_stats_line();
         hos_run_exit_hooks();
+        gfx_exit_release();
         fflush(stdout);
         fflush(stderr);
-        plat_exit(0);   // other guest threads are still running; nothing of theirs needs an orderly end
+        plat_exit(0);
     }
     rt_fatal("boot: unknown boot event %s (%s) from %s", what, detail ? detail : "", at);
 }
@@ -313,6 +315,7 @@ static void window_closed(void *user) {
     window_size_flush();
     fs_save_flush();
     hos_run_exit_hooks();
+    gfx_exit_release();
     fflush(NULL);
     plat_exit(0);
 }
@@ -320,13 +323,17 @@ static void window_closed(void *user) {
 // The window's configuration from the settings
 static void window_config(CioWindowConfig *wc) {
     memset(wc, 0, sizeof *wc);
-    wc->backend = CIO_WINDOW_SDL, wc->title = hos_title();   // the game's name and icon (control.c)
+    wc->title = hos_title();   // the game's name and icon (control.c)
     wc->icon_rgba = hos_icon(&wc->icon_w, &wc->icon_h);
     wc->width = 1280, wc->height = 720;
     const char *size = cfg_value("WINDOW_SIZE"), *mode = cfg_value("WINDOW_MODE");
     if (!parse_size(size, &wc->width, &wc->height) && *size) rt_log("boot: WINDOW_SIZE=%s is not WxH: 1280x720", size);
     if (!strcmp(mode, "fullscreen")) wc->mode = CIO_MODE_FULLSCREEN;
     else if (strcmp(mode, "window")) rt_log("boot: WINDOW_MODE=%s is not window or fullscreen: window", mode);
+#ifdef __PROSPERO__
+    wc->ps5_width = wc->width;
+    wc->ps5_height = wc->height;
+#endif
     wc->display = cfg_int("WINDOW_DISPLAY");
     wc->on_close = window_closed, wc->on_focus = window_focus, wc->on_mode = window_mode_changed;
     wc->on_resize = window_resized;

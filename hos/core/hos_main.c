@@ -5,6 +5,7 @@
 //   <exe> [--exefs DIR] [--romfs DIR] [--profile DIR] [--set KEY=VALUE ...] <mode>
 //     --selftest        layout, dispatch table and host-function registry; needs no game files
 //     --probe-loader    load and relocate the modules, check them against hos_game.modules
+//     --ps5-graphics-selftest    run one offscreen GPU clear and readback, then exit on PS5
 //     --boot            run the game to the first NVN call
 //     --seconds S       run the game until the world clock passed S seconds, then exit 0 at that present
 //     (no mode)         run the game, after the settings window (core/settings.c; --launcher shows it even when
@@ -13,6 +14,10 @@
 // Also here: the runtime services the generated code calls besides rt_dispatch and rt_svc (rt_brk, rt_udf,
 // rt_ticks, the function profiler hook), logging, SHA-256, fatal errors and the crash reporter (which names the lifted
 // function, the guest registers and the guest frame-pointer chain).
+#ifdef __PROSPERO__
+#include "cradlegfx/diagnostics_ps5.h"
+#endif
+
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -23,6 +28,7 @@
 #include "hitch_trace.h"
 #include "host.h"
 #include "platform.h"
+#include "ps5_stage_watch.h"
 #include "ov.h"
 #include "settings.h"
 #include "sha256.h"
@@ -714,6 +720,9 @@ static void require_cpu(void) {
 
 int hos_main(int argc, char **argv) {
     require_cpu();
+#ifdef __PROSPERO__
+    const uint64_t started_at = plat_now_ns();
+#endif
     // Load the settings file first so CLI --set overrides take precedence over it.
     cfg_init();
     // --set KEY=VALUE first: mem_init and the lines below already read settings.
@@ -722,6 +731,12 @@ int hos_main(int argc, char **argv) {
             fprintf(stderr, "--set %s: not KEY=VALUE\n", argv[i]);
             return 2;
         }
+#ifdef __PROSPERO__
+    if (!ps5_stage_watch_start(started_at)) {
+        rt_log("[RED] PS5 stage watchdog: could not start");
+        return EXIT_FAILURE;
+    }
+#endif
     store_open(argc, argv);
     // --cap info|verify|dump|images ...: the NVN capture tool (nvn/cap_hos.c), no game needed
     if (argc >= 2 && !strcmp(argv[1], "--cap")) return hos_cap_tool(argc - 2, argv + 2);
@@ -729,7 +744,9 @@ int hos_main(int argc, char **argv) {
     int replay = hos_cap_replay_layout(argc, argv);
     mem_init();   // first: claim the guest address space before anything else can land there; reads the settings
     setvbuf(stdout, NULL, _IONBF, 0);
+#ifndef __PROSPERO__
     setvbuf(stderr, NULL, _IONBF, 0);
+#endif
     plat_crash_hook(crash_handler);
     // Build the host-to-guest function table now, not in the crash handler: its malloc there faults again after heap
     // damage, and the report then stops before the lifted function and the guest frames.

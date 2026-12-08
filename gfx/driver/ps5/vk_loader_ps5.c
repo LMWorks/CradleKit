@@ -6,7 +6,7 @@
 // The Vulkan entry points of a PS5 title. The console has no Vulkan loader: RADV is linked into the title whole and
 // exports only the ICD interface (vk_icdGetInstanceProcAddr). Runtimes call vkCreateBuffer and the like by name, as
 // they do against the loader elsewhere, so each command of vulkan_core.h is a one-instruction trampoline through
-// cg_vk_slot (vk_trampolines_ps5.inc, written by tools/gen_vk_loader.py): the global commands are resolved before main,
+// cg_vk_slot (vk_trampolines_ps5.inc, written by tools/gen_vk_loader.py): the global commands look up their ICD entry on demand,
 // the rest when vkCreateInstance returns (Mesa answers every instance, physical-device and device command for an
 // instance, the device ones through its dispatching trampolines). Until then, and for a command the driver lacks, the
 // entry is a stub that stops the title with the command's name, where DKB's and Orbitals' tables jumped to 0.
@@ -45,7 +45,28 @@ static int resolve(VkInstance instance) {
     return got;
 }
 
-__attribute__((constructor)) static void cg_vk_globals(void) { resolve(VK_NULL_HANDLE); }
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(
+    const char *layer, uint32_t *count, VkExtensionProperties *properties) {
+    PFN_vkEnumerateInstanceExtensionProperties enumerate =
+        (PFN_vkEnumerateInstanceExtensionProperties)vk_icdGetInstanceProcAddr(NULL, "vkEnumerateInstanceExtensionProperties");
+    return enumerate ? enumerate(layer, count, properties) : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceLayerProperties(uint32_t *count, VkLayerProperties *properties) {
+    PFN_vkEnumerateInstanceLayerProperties enumerate =
+        (PFN_vkEnumerateInstanceLayerProperties)vk_icdGetInstanceProcAddr(NULL, "vkEnumerateInstanceLayerProperties");
+    if (enumerate) return enumerate(count, properties);
+    *count = 0;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceVersion(uint32_t *version) {
+    PFN_vkEnumerateInstanceVersion enumerate =
+        (PFN_vkEnumerateInstanceVersion)vk_icdGetInstanceProcAddr(NULL, "vkEnumerateInstanceVersion");
+    if (enumerate) return enumerate(version);
+    *version = VK_API_VERSION_1_0;
+    return VK_SUCCESS;
+}
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char *name) {
     return vk_icdGetInstanceProcAddr(instance, name);

@@ -270,17 +270,29 @@ static void split(const char *s, std::vector<std::string> &out) {
     }
 }
 
-static std::string merge_list(const char *have, const char *want) {
-    std::vector<std::string> h, w;
+// When applying the PS5 preset, "-x" removes its x without passing "-x" to the driver.
+static std::string merge_list(const char *have, const char *want, std::string *dropped = nullptr) {
+    std::vector<std::string> h, w, keep;
     split(have, h);
     split(want, w);
+    auto removed = [&](const std::string &i) {
+        for (const std::string &j : h)
+            if (j.size() > 1 && j[0] == '-' && j.compare(1, std::string::npos, i) == 0) return true;
+        return false;
+    };
+    for (const std::string &j : h)
+        if (!dropped || j[0] != '-') keep.push_back(j);
     for (const std::string &i : w) {
+        if (dropped && removed(i)) {
+            *dropped += (dropped->empty() ? "" : ",") + i;
+            continue;
+        }
         bool there = false;
-        for (const std::string &j : h) there |= i == j;
-        if (!there) h.push_back(i);
+        for (const std::string &j : keep) there |= i == j;
+        if (!there) keep.push_back(i);
     }
     std::string r;
-    for (size_t i = 0; i < h.size(); i++) r += (i ? "," : "") + h[i];
+    for (size_t i = 0; i < keep.size(); i++) r += (i ? "," : "") + keep[i];
     return r;
 }
 
@@ -297,6 +309,7 @@ extern "C" int cg_preset_apply(const CgPreset *p, const CgEnvOps *ops, const cha
     CgApplyReport r = {};
     CgEnvOps def = {env_get, env_set, nullptr};
     if (!ops) ops = &def;
+    const bool ps5 = p && p == cg_preset_ps5();
     for (int i = 0; p && i < cg_preset_count(p); i++) {
         const CgSwitch &s = *cg_preset_at(p, i);
         if (strcmp(s.layer, "driver") || !strcmp(s.value, "-")) continue;
@@ -312,7 +325,13 @@ extern "C" int cg_preset_apply(const CgPreset *p, const CgEnvOps *ops, const cha
             continue;
         }
         if (!strcmp(s.merge, "list")) {
-            std::string m = merge_list(have, want.c_str());
+            std::string dropped;
+            std::string m = merge_list(have, want.c_str(), ps5 ? &dropped : nullptr);
+            if (!dropped.empty() && cg_switch_hang(&s)) {
+                r.hang_overridden++;
+                cg_drv_log("driver: WARNING: %s drops the preset's %s, which keeps the GPU from hanging on the console "
+                           "(gfx/driver/preset_ps5.txt)", s.name, dropped.c_str());
+            }
             if (m == have) continue;
             std::string was = have;   // (have may point into the environment the set below changes)
             if (ops->set(ops->ctx, s.name, m.c_str())) {

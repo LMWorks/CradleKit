@@ -1,0 +1,126 @@
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 8482fcd3c45..1f98a8c3db6 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -452,24 +452,36 @@ radv_ps5_queue_retire(struct radv_ps5_queue *queue)
+    }
+ }
+ 
++/* One retirement budget for the submit's tessellation and ring waits. */
++#define RADV_PS5_SUBMIT_WAIT_NS UINT64_C(2000000000)
++
++static bool
++radv_ps5_wait_before_submit(struct radv_ps5_queue *queue, uint64_t seq, uint64_t deadline, const char *site)
++{
++   if (radv_ps5_queue_wait_seq(queue, seq, deadline))
++      return true;
++   fprintf(stderr, "radv/ps5: %s timed out waiting for submission %" PRIu64 " (completed %" PRIu64 ")\n",
++           site, seq, p_atomic_read(&queue->completed_seq));
++   return false;
++}
++
+ /* Words for a submission of count words: a ring range the GPU no longer reads,
+  * or a buffer of its own for one too large for the ring. Called with the submit
+  * lock held; records the claim for seq. */
+ static uint32_t *
+-radv_ps5_queue_claim(struct radv_ps5_queue *queue, uint32_t count, uint64_t seq)
++radv_ps5_queue_claim(struct radv_ps5_queue *queue, uint32_t count, uint64_t seq, uint64_t deadline)
+ {
+    radv_ps5_queue_retire(queue);
+    while (queue->in_flight_count == RADV_PS5_MAX_IN_FLIGHT) {
+       const uint64_t oldest = queue->in_flight[queue->in_flight_first].seq;
+-      if (!radv_ps5_queue_wait_seq(queue, oldest, OS_TIMEOUT_INFINITE))
++      if (!radv_ps5_wait_before_submit(queue, oldest, deadline, "in-flight record limit"))
+          return NULL;
+       radv_ps5_queue_retire(queue);
+    }
+-   struct radv_ps5_in_flight *const claim =
+-      &queue->in_flight[(queue->in_flight_first + queue->in_flight_count) % RADV_PS5_MAX_IN_FLIGHT];
+-   *claim = (struct radv_ps5_in_flight){.seq = seq, .dedicated = {.physical = -1}};
+-
+    if (count > RADV_PS5_RING_WORDS / 2) {
++      struct radv_ps5_in_flight *const claim =
++         &queue->in_flight[(queue->in_flight_first + queue->in_flight_count) % RADV_PS5_MAX_IN_FLIGHT];
++      *claim = (struct radv_ps5_in_flight){.seq = seq, .dedicated = {.physical = -1}};
+       if (!radv_ps5_memory_alloc((uint64_t)count * 4, RADV_PS5_LARGE_BYTES, true, &claim->dedicated))
+          return NULL;
+       queue->in_flight_count++;
+@@ -481,20 +493,18 @@ radv_ps5_queue_claim(struct radv_ps5_queue *queue, uint32_t count, uint64_t seq)
+    if (start + count > RADV_PS5_RING_WORDS)
+       start = 0;
+    const uint32_t end = start + count;
+-   /* Wait for every earlier stream still in the range to be run. */
++   /* The last overlapping stream's marker covers every earlier stream. */
++   uint64_t overlap_seq = 0;
+    for (uint32_t i = 0; i < queue->in_flight_count; i++) {
+       const struct radv_ps5_in_flight *const record =
+          &queue->in_flight[(queue->in_flight_first + i) % RADV_PS5_MAX_IN_FLIGHT];
+       if (record->dedicated.cpu || record->end <= start || end <= record->start)
+          continue;
+-      if (!radv_ps5_queue_wait_seq(queue, record->seq, OS_TIMEOUT_INFINITE))
+-         return NULL;
++      overlap_seq = record->seq;
+    }
++   if (overlap_seq && !radv_ps5_wait_before_submit(queue, overlap_seq, deadline, "command ring space"))
++      return NULL;
+    radv_ps5_queue_retire(queue);
+-   claim->start = start;
+-   claim->end = end;
+-   /* The claim is recorded after the retire, which may have moved the first
+-    * record; rebuild it in place at the end of the list. */
+    struct radv_ps5_in_flight *const slot =
+       &queue->in_flight[(queue->in_flight_first + queue->in_flight_count) % RADV_PS5_MAX_IN_FLIGHT];
+    *slot = (struct radv_ps5_in_flight){.seq = seq, .start = start, .end = end, .dedicated = {.physical = -1}};
+@@ -587,7 +597,7 @@ radv_ps5_note_submission(uint32_t words, uint64_t claim_ns, uint64_t copy_ns)
+ 
+ /* Called with the submit lock held. */
+ static VkResult
+-radv_ps5_prepare_tess(struct radv_ps5_ctx *ctx, struct radv_ps5_queue *queue)
++radv_ps5_prepare_tess(struct radv_ps5_ctx *ctx, struct radv_ps5_queue *queue, uint64_t deadline)
+ {
+    /* AGC owns the tessellation factor ring's registers: the ring is handed to
+     * it, after the GPU has finished with the one it held. */
+@@ -597,7 +607,7 @@ radv_ps5_prepare_tess(struct radv_ps5_ctx *ctx, struct radv_ps5_queue *queue)
+    const bool update_ring = ctx->tess_factor_ring_va != queue->tess_factor_ring_va ||
+                             ctx->tess_factor_ring_size != queue->tess_factor_ring_size;
+    if ((update_ring || !queue->hs_offchip_param_set) &&
+-       !radv_ps5_queue_wait_seq(queue, p_atomic_read(&queue->submitted_seq), OS_TIMEOUT_INFINITE))
++       !radv_ps5_wait_before_submit(queue, p_atomic_read(&queue->submitted_seq), deadline, "tessellation drain"))
+       return VK_ERROR_DEVICE_LOST;
+ 
+    if (update_ring) {
+@@ -646,11 +656,6 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+       return result;
+ 
+    simple_mtx_lock(&queue->submit_lock);
+-   result = radv_ps5_prepare_tess(ctx, queue);
+-   if (result != VK_SUCCESS) {
+-      simple_mtx_unlock(&queue->submit_lock);
+-      return result;
+-   }
+    if (submit->cs_count == 0) {
+       /* Nothing for the GPU: the signals follow what was submitted before. */
+       const uint64_t last = queue->submitted_seq;
+@@ -659,6 +664,13 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+       return VK_SUCCESS;
+    }
+ 
++   const uint64_t deadline = os_time_get_nano() + RADV_PS5_SUBMIT_WAIT_NS;
++   result = radv_ps5_prepare_tess(ctx, queue, deadline);
++   if (result != VK_SUCCESS) {
++      simple_mtx_unlock(&queue->submit_lock);
++      return result;
++   }
++
+    /* The initial preambles (every submission starts from the state they set,
+     * as each amdgpu submission does), the streams, the postambles, then the
+     * completion. The streams and postambles are cut into units; units go
+@@ -706,7 +718,7 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+ 
+    const uint64_t seq = queue->submitted_seq + 1;
+    const uint64_t claim_start = os_time_get_nano();
+-   uint32_t *const words = too_large ? NULL : radv_ps5_queue_claim(queue, count, seq);
++   uint32_t *const words = too_large ? NULL : radv_ps5_queue_claim(queue, count, seq, deadline);
+    const uint64_t copy_start = os_time_get_nano();
+    if (!words) {
+       simple_mtx_unlock(&queue->submit_lock);

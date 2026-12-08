@@ -1,0 +1,31 @@
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index a5338f0ea4d..cf73c3884b5 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -59,16 +59,21 @@ radv_ps5_queue_get(void)
+ uint64_t
+ radv_ps5_queue_poll(struct radv_ps5_queue *queue)
+ {
+-   const uint64_t submitted = p_atomic_read(&queue->submitted_seq);
++   uint64_t known = p_atomic_read(&queue->completed_seq);
+    /* The marker holds the low 32 bits of the newest sequence the GPU has run.
+     * Its CPU cache line may hold an older value, so it is evicted before the
+     * read, as ps5vk's marker poll does. */
+    radv_ps5_cpu_flush((const void *)queue->marker, sizeof(*queue->marker));
+    const uint32_t marker = *queue->marker;
+-   /* The GPU never lags the CPU by 2^32 submissions, so the newest sequence
+-    * with these low bits that is not past the submitted one is the one. */
+-   const uint64_t completed = submitted - (uint32_t)((uint32_t)submitted - marker);
+-   uint64_t known = p_atomic_read(&queue->completed_seq);
++   const uint64_t submitted = p_atomic_read(&queue->submitted_seq);
++
++   /* Sample the lower bound before the marker and the upper bound after it.
++    * A poll suspended for a whole marker epoch cannot identify its sample. */
++   const uint32_t delta = marker - (uint32_t)known;
++   if (submitted - known > UINT32_MAX || delta > submitted - known)
++      return p_atomic_read(&queue->completed_seq);
++
++   const uint64_t completed = known + delta;
+    while (completed > known) {
+       const uint64_t seen = p_atomic_cmpxchg(&queue->completed_seq, known, completed);
+       if (seen == known) {

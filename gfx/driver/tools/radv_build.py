@@ -16,8 +16,8 @@ driver is ever copied into git. gfx/driver/README.md says why each piece is ther
                                                plus mesa-patches/host, same build id, so the shader cache it fills
                                                (offline preparation) is the console's
 
-Common options: --out DIR (the build folder), --region BASE|old-window|stock (default old-window: 0x80_0000_0000,
-the layout DKB and Orbitals run today; stock: 0x40_0000_0000, Grapnel's, for a title whose only window is plat_win's).
+Common options: --out DIR (the build folder), --region BASE|stock (default: 0x80_0000_0000; stock: 0x40_0000_0000).
+Choose a region that does not overlap the title's guest window.
 The region step writes OUT/libvulkan_radeon.ps5.a with:
   - the region moved (patch_region below; the immediates of radv_ps5_platform.c's object),
   - Mesa's vk_sync_finish renamed mesa_vk_sync_finish (both runtimes define a vk_sync_finish of their own),
@@ -48,13 +48,13 @@ LLVM = Path(os.environ.get('LLVM_BIN', '/opt/homebrew/opt/llvm@21/bin'))
 # ---- the recipe (gfx/driver/README.md "Driver source recipe")
 UPSTREAM = 'https://github.com/mihawk-99/PS5_Mesa.git'
 BASE_REV = '0f86253f674c425052948eb3cb116c81e646a734'   # PS5_Mesa main, 2026-11-10
-# The tree the eleven console patches give on BASE_REV (2026-11-30): 0001-0005 plus the six GPU-hang fixes 0006-0011
-# (README "Driver source recipe"). None of 0006-0011 changes a compiled shader or compiler_info, so the build id stays.
-TREE = '0616fc605598d026408477803e923eb20064d03a'
-HOST_TREE = 'b657fa538e00addead595c30507f0e1cd82b6e2e'   # the console tree plus mesa-patches/host
-PATCH_COUNT = 11
+# The current console tree extends the eleven-patch tree (0616fc60) with GPU safety fixes.
+TREE = 'e12dca2bce832531f87120f47825a692ed8177d0'
+HOST_TREE = '5df2e95fef04a119aa4be952fa1c30362268bb9b'   # the console tree plus mesa-patches/host
+PATCH_COUNT = 17
 HOST_PATCH_COUNT = 6
 BUILD_ID = 'b6df0e3830fbc17704a845c47cfeda643d2e75e0'   # the shader cache key; the host model builds use the same
+RELOCATED_ARCHIVE_SHA256 = 'bb9b2e56dfb9894820bd066741a9f0e6d6b5f9a2269bdde01d350bb1cd524647'
 # The prebuilt archive `fetch` takes: the previous recipe's (2026-11-28, ten patches, tree ARCHIVE_TREE), the one DKB
 # and Orbitals ran on the console. It does NOT yet contain 0006-0011; run `radv_build.py build` to produce an archive
 # with the GPU-hang fixes until one built from TREE has been verified on the console.
@@ -75,7 +75,7 @@ HOST_MESON_OPTIONS = [o for o in MESON_OPTIONS if o not in ('-Dzlib=enabled', '-
 
 # ---- the region (patch-radv-region.py of DKB @ 465a0f1 and patch_radv_region.py of Orbitals, one script)
 STOCK = 0x4000000000
-OLD_WINDOW = 0x8000000000
+DEFAULT_REGION = 0x8000000000
 REGION_SIZE = 0x4000000000
 GRANULE = 0x200000
 MAP_END = 0xFC00000000
@@ -193,7 +193,7 @@ def verify(archive):
         name = region_member(archive)
         run([tool('llvm-ar'), 'x', Path(archive).resolve(), name], cwd=d)
         obj = Path(d) / name
-        found = {b: count_base(obj, b) for b in (STOCK, OLD_WINDOW, 0x1100000000)}
+        found = {b: count_base(obj, b) for b in (STOCK, DEFAULT_REGION, 0x1100000000)}
     for b, n in found.items():
         print(f'  base {b:#014x}: {n} immediates')
     best = max(found, key=found.get)
@@ -234,7 +234,7 @@ def provenance(out, archive, src_desc, region, built):
 
 
 def parse_region(s):
-    return {'old-window': OLD_WINDOW, 'stock': STOCK}.get(s) or int(s, 0)
+    return STOCK if s == 'stock' else int(s, 0)
 
 
 def shared_clone(mesa, dst, checkout):
@@ -345,7 +345,7 @@ def main():
     ap.add_argument('cmd', choices=('recipe', 'check-tree', 'build', 'host', 'fetch', 'patch-region', 'verify'))
     ap.add_argument('args', nargs='*')
     ap.add_argument('--out', type=Path, default=ROOT / 'build' / 'ps5' / 'radv')
-    ap.add_argument('--region', type=parse_region, default=OLD_WINDOW)
+    ap.add_argument('--region', type=parse_region, default=DEFAULT_REGION)
     ap.add_argument('--mesa', type=Path, default=NX / 'ps5' / 'PS5_Mesa', help='a PS5_Mesa clone that has BASE_REV')
     ap.add_argument('--archive', type=Path, default=ARCHIVE_DEFAULT)
     ap.add_argument('--any-archive', action='store_true', help='fetch: accept an archive of another SHA-256')
@@ -361,7 +361,7 @@ def main():
         for p in patches(host=True):
             print(f'  + {p.relative_to(PATCHES)}')
         print(f'tree {TREE}\nhost tree {HOST_TREE}\nbuild id {BUILD_ID}\nmeson {" ".join(MESON_OPTIONS)}\nprebuilt {ARCHIVE_DEFAULT} '
-              f'sha256 {ARCHIVE_SHA256}')
+              f'sha256 {ARCHIVE_SHA256}\ncurrent tree archive at {DEFAULT_REGION:#x} sha256 {RELOCATED_ARCHIVE_SHA256}')
         return
     if a.cmd == 'verify':
         sys.exit(0 if verify(a.args[0] if a.args else a.archive) else 1)
@@ -377,6 +377,7 @@ def main():
         sys.exit(0 if cmd_host(a, out) else 1)
     if a.cmd == 'build':
         archive, desc = cmd_build(a, out), f'built from {a.mesa} into {out / "build"}'
+        desc += f" (pre-region sha256 {sha256(archive)})"
     else:
         archive = a.archive.resolve()
         digest = sha256(archive)

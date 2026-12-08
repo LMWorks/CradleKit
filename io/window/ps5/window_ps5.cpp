@@ -17,12 +17,14 @@
 #include "core/cio_internal.h"
 #include "core/ps5_sce.h"
 #include "window/window_int.h"
+#include "cradleio/cio_window_ps5.h"
 
 using namespace cio::window;
 
 namespace {
 
 enum { DEFAULT_W = 3840, DEFAULT_H = 2160, DEFAULT_REFRESH_MHZ = 59940 };
+uint64_t g_presents;
 volatile int32_t g_w, g_h;   // the chosen mode's size; 0 before the surface
 
 int p_init(const CioWindowConfig *) { return 1; }
@@ -170,11 +172,14 @@ const Backend backend_ps5 = {p_init, NULL, p_ext, p_presentable, p_open, p_surfa
 // The system's launch screen (sce_sys/pic1) covers the display until the title takes it away: without this the game
 // runs behind it (Hookshot's PS5 port, host/ps5/ps5_splash.c). The first present that succeeded takes it away.
 extern "C" void cio_window_presented(void) {
-    static volatile int done;
-    if (__atomic_load_n(&done, __ATOMIC_RELAXED) || __atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
+    if (__atomic_fetch_add(&g_presents, 1, __ATOMIC_RELAXED)) return;
     int r = sceSystemServiceHideSplashScreen();
     char line[96];
     snprintf(line, sizeof line, "window: launch screen hidden at the first present (%#x)\n", (unsigned)r);
     sceKernelDebugOutText(0, line);
     cio::log("%.*s", (int)strlen(line) - 1, line);
+}
+
+extern "C" uint64_t cio_window_ps5_presents(void) {
+    return __atomic_load_n(&g_presents, __ATOMIC_RELAXED);
 }

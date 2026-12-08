@@ -1,0 +1,73 @@
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 1f98a8c3db6..b32894a9f86 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -651,7 +651,10 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+ 
+    /* Waits need only their signals submitted: this queue runs in order. */
+    uint64_t depends = 0;
+-   VkResult result = radv_ps5_sync_wait_submitted(wait_count, waits, &depends);
++   VkResult result = radv_ps5_sync_wait_submitted(wait_count, waits, &depends,
++                                                  os_time_get_absolute_timeout(RADV_PS5_SUBMIT_WAIT_NS));
++   if (result == VK_TIMEOUT)
++      return VK_ERROR_DEVICE_LOST;
+    if (result != VK_SUCCESS)
+       return result;
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+index d7f485676b0..78f757bdf3b 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+@@ -146,6 +146,13 @@ radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const str
+          mtx_unlock(&queue->sync_lock);
+          return VK_TIMEOUT;
+       }
++      if ((flags & VK_SYNC_WAIT_PENDING) && abs_timeout_ns != OS_TIMEOUT_INFINITE) {
++         mtx_unlock(&queue->sync_lock);
++         const uint64_t wait_ns = MIN2(abs_timeout_ns - now, UINT64_C(1000000));
++         radv_ps5_sleep_us((wait_ns + 999) / 1000);
++         mtx_lock(&queue->sync_lock);
++         continue;
++      }
+       if (all_pending && need != 0) {
+          /* Everything waited for is submitted: the rest is the GPU's. */
+          mtx_unlock(&queue->sync_lock);
+@@ -193,12 +200,13 @@ const struct vk_sync_type radv_ps5_sync_type = {
+ };
+ 
+ VkResult
+-radv_ps5_sync_wait_submitted(uint32_t wait_count, const struct vk_sync_wait *waits, uint64_t *seq)
++radv_ps5_sync_wait_submitted(uint32_t wait_count, const struct vk_sync_wait *waits, uint64_t *seq,
++                             uint64_t abs_timeout_ns)
+ {
+    *seq = 0;
+    if (wait_count == 0)
+       return VK_SUCCESS;
+-   const VkResult result = radv_ps5_sync_wait_many(NULL, wait_count, waits, VK_SYNC_WAIT_PENDING, OS_TIMEOUT_INFINITE);
++   const VkResult result = radv_ps5_sync_wait_many(NULL, wait_count, waits, VK_SYNC_WAIT_PENDING, abs_timeout_ns);
+    if (result != VK_SUCCESS)
+       return result;
+    struct radv_ps5_queue *const queue = radv_ps5_sync_queue();
+@@ -231,7 +239,7 @@ radv_ps5_sync_copy_payloads(struct vk_device *device, uint32_t wait_count, const
+ {
+    (void)device;
+    uint64_t seq = 0;
+-   const VkResult result = radv_ps5_sync_wait_submitted(wait_count, waits, &seq);
++   const VkResult result = radv_ps5_sync_wait_submitted(wait_count, waits, &seq, OS_TIMEOUT_INFINITE);
+    if (result != VK_SUCCESS)
+       return result;
+    radv_ps5_sync_signal_seq(signal_count, signals, seq);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index fa7ecd2be1f..c079efc2c81 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -172,7 +172,8 @@ bool radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_
+ extern const struct vk_sync_type radv_ps5_sync_type;
+ /* Waits until every sync in waits has been submitted for signalling (or
+  * signalled by the host), then returns the latest sequence they depend on. */
+-VkResult radv_ps5_sync_wait_submitted(uint32_t wait_count, const struct vk_sync_wait *waits, uint64_t *seq);
++VkResult radv_ps5_sync_wait_submitted(uint32_t wait_count, const struct vk_sync_wait *waits, uint64_t *seq,
++                                      uint64_t abs_timeout_ns);
+ /* Marks signals as signalled once the GPU has run seq. */
+ void radv_ps5_sync_signal_seq(uint32_t signal_count, const struct vk_sync_signal *signals, uint64_t seq);
+ VkResult radv_ps5_sync_copy_payloads(struct vk_device *device, uint32_t wait_count, const struct vk_sync_wait *waits,

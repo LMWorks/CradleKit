@@ -1,0 +1,207 @@
+diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
+index 323ee69261c..0785e5ad99f 100644
+--- a/src/vulkan/wsi/wsi_common_videoout.c
++++ b/src/vulkan/wsi/wsi_common_videoout.c
+@@ -277,6 +277,9 @@ struct wsi_videoout_output {
+    struct wsi_videoout_swapchain *current;
+
+    /* The flip thread and its queue. */
++   VkResult status;
++   bool stopping;
++   uint32_t swapchain_count;
+    bool thread_started;
+    thrd_t thread;
+    struct wsi_videoout_present queue[VIDEOOUT_BUFFERS * 2];
+@@ -512,12 +515,21 @@ videoout_register_locked(const struct wsi_videoout_size *size, const struct wsi_
+    return VK_SUCCESS;
+ }
+
++static void
++videoout_fail_locked(struct wsi_videoout_output *out, VkResult result)
++{
++   if (out->status == VK_SUCCESS)
++      out->status = result;
++   cnd_broadcast(&out->changed);
++}
++
+ static int64_t
+ videoout_shown_argument_locked(void)
+ {
++   struct wsi_videoout_output *out = &videoout_output;
+    uint64_t status[PS5_VIDEO_OUT_FLIP_STATUS_WORDS] = {0};
+-   if (videoout_output.flip_argument == 0 || sceVideoOutGetFlipStatus(videoout_output.handle, status) != 0)
+-      return 0;
++   if (out->flip_argument && sceVideoOutGetFlipStatus(out->handle, status) != 0)
++      videoout_fail_locked(out, VK_ERROR_SURFACE_LOST_KHR);
+    return (int64_t)status[PS5_VIDEO_OUT_FLIP_STATUS_SHOWN_ARGUMENT];
+ }
+
+@@ -528,25 +540,32 @@ videoout_flip_thread(void *data)
+    struct wsi_videoout_output *out = &videoout_output;
+    mtx_lock(&out->lock);
+    for (;;) {
+-      while (out->queue_count == 0)
++      while (out->queue_count == 0 && !out->stopping)
+          cnd_wait(&out->changed, &out->lock);
++      if (out->queue_count == 0)
++         break;
+       const struct wsi_videoout_present present = out->queue[out->queue_head];
+       mtx_unlock(&out->lock);
+
+       struct wsi_videoout_swapchain *chain = present.chain;
+       const struct wsi_device *wsi = chain->base.wsi;
+-      wsi->WaitForFences(chain->base.device, 1, &present.fence, VK_TRUE, UINT64_MAX);
++      const VkResult waited = wsi->WaitForFences(chain->base.device, 1, &present.fence, VK_TRUE, UINT64_MAX);
+
+       mtx_lock(&out->lock);
+-      const int64_t argument = out->flip_argument + 1;
+-      const int result = sceVideoOutSubmitFlip(out->handle, (int32_t)present.buffer, PS5_VIDEO_OUT_FLIP_VSYNC,
+-                                               argument);
+-      if (result == 0) {
+-         out->flip_argument = argument;
+-         out->buffer[present.buffer].argument = argument;
+-      } else {
+-         fprintf(stderr, "wsi/videoout: sceVideoOutSubmitFlip(%u) failed: 0x%08x\n", present.buffer,
+-                 (unsigned)result);
++      if (waited != VK_SUCCESS)
++         videoout_fail_locked(out, waited < 0 ? waited : VK_ERROR_DEVICE_LOST);
++      if (out->status == VK_SUCCESS) {
++         const int64_t argument = out->flip_argument + 1;
++         const int result = sceVideoOutSubmitFlip(out->handle, (int32_t)present.buffer, PS5_VIDEO_OUT_FLIP_VSYNC,
++                                                  argument);
++         if (result == 0) {
++            out->flip_argument = argument;
++            out->buffer[present.buffer].argument = argument;
++         } else {
++            fprintf(stderr, "wsi/videoout: sceVideoOutSubmitFlip(%u) failed: 0x%08x\n", present.buffer,
++                    (unsigned)result);
++            videoout_fail_locked(out, VK_ERROR_SURFACE_LOST_KHR);
++         }
+       }
+       out->buffer[present.buffer].pending = false;
+       out->queue_head = (out->queue_head + 1) % ARRAY_SIZE(out->queue);
+@@ -554,6 +573,7 @@ videoout_flip_thread(void *data)
+       chain->in_flight--;
+       cnd_broadcast(&out->changed);
+    }
++   mtx_unlock(&out->lock);
+    return 0;
+ }
+
+@@ -1008,12 +1028,19 @@ videoout_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain, const VkA
+
+    mtx_lock(&out->lock);
+    for (;;) {
++      if (out->status != VK_SUCCESS) {
++         const VkResult result = out->status;
++         mtx_unlock(&out->lock);
++         return result;
++      }
+       if (chain->retired) {
+          mtx_unlock(&out->lock);
+          return VK_ERROR_OUT_OF_DATE_KHR;
+       }
+       bool vblank;
+       const uint32_t index = videoout_free_buffer_locked(chain->first, chain->base.image_count, &vblank);
++      if (out->status != VK_SUCCESS)
++         continue;
+       if (index != UINT32_MAX) {
+          out->buffer[index].held = true;
+          mtx_unlock(&out->lock);
+@@ -1032,14 +1059,21 @@ videoout_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain, const VkA
+          /* A flip still to show frees one at a vblank. */
+          const int handle = out->handle;
+          mtx_unlock(&out->lock);
+-         sceVideoOutWaitVblank(handle);
++         const int result = sceVideoOutWaitVblank(handle);
+          mtx_lock(&out->lock);
++         if (result != 0)
++            videoout_fail_locked(out, VK_ERROR_SURFACE_LOST_KHR);
+       } else {
+          /* A flip waiting for its frame, or an image held: wait for either. */
++         const uint64_t now = os_time_get_nano();
++         if (now >= deadline)
++            continue;
++         const uint64_t sleep_ns = MIN2(deadline - now, UINT64_C(20000000));
+          struct timespec until;
+-         const uint64_t wake = MIN2(deadline, os_time_get_nano() + UINT64_C(20000000));
+-         until.tv_sec = wake / 1000000000;
+-         until.tv_nsec = wake % 1000000000;
++         timespec_get(&until, TIME_UTC);
++         const uint64_t ns = until.tv_nsec + sleep_ns;
++         until.tv_sec += ns / UINT64_C(1000000000);
++         until.tv_nsec = ns % UINT64_C(1000000000);
+          cnd_timedwait(&out->changed, &out->lock, &until);
+       }
+    }
+@@ -1072,6 +1106,11 @@ videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image
+    const uint32_t buffer = chain->first + image_index;
+    mtx_lock(&out->lock);
+    out->buffer[buffer].held = false;
++   if (out->status != VK_SUCCESS) {
++      const VkResult result = out->status;
++      mtx_unlock(&out->lock);
++      return result;
++   }
+    if (chain->retired) {
+       cnd_broadcast(&out->changed);
+       mtx_unlock(&out->lock);
+@@ -1104,7 +1143,17 @@ videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image
+ static VkResult
+ videoout_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain, uint64_t present_id, uint64_t timeout)
+ {
+-   return wsi_swapchain_wait_for_present_semaphore(wsi_chain, present_id, timeout);
++   struct wsi_videoout_output *out = &videoout_output;
++   mtx_lock(&out->lock);
++   VkResult status = out->status;
++   mtx_unlock(&out->lock);
++   if (status != VK_SUCCESS)
++      return status;
++   VkResult result = wsi_swapchain_wait_for_present_semaphore(wsi_chain, present_id, timeout);
++   mtx_lock(&out->lock);
++   status = out->status;
++   mtx_unlock(&out->lock);
++   return status == VK_SUCCESS ? result : status;
+ }
+
+ static VkResult
+@@ -1122,6 +1171,25 @@ videoout_swapchain_destroy(struct wsi_swapchain *wsi_chain, const VkAllocationCa
+          out->buffer[chain->first + i].held = false;
+    if (out->current == chain)
+       out->current = NULL;
++   if (--out->swapchain_count == 0 && out->thread_started) {
++      out->stopping = true;
++      cnd_broadcast(&out->changed);
++      mtx_unlock(&out->lock);
++      thrd_join(out->thread, NULL);
++      mtx_lock(&out->lock);
++      out->thread_started = false;
++
++      /* The scanout storage is process-owned. Drain accepted flips before
++       * leaving the last swapchain, even if a later flip failed. */
++      const uint64_t deadline = os_time_get_nano() + UINT64_C(2000000000);
++      while (videoout_shown_argument_locked() < out->flip_argument) {
++         if (os_time_get_nano() >= deadline || sceVideoOutWaitVblank(out->handle) != 0) {
++            videoout_fail_locked(out, VK_ERROR_SURFACE_LOST_KHR);
++            break;
++         }
++      }
++      out->stopping = false;
++   }
+    cnd_broadcast(&out->changed);
+    mtx_unlock(&out->lock);
+
+@@ -1205,9 +1273,13 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
+
+    /* The old swapchain is retired: its acquires and presents are out of date. */
+    mtx_lock(&out->lock);
++   while (out->stopping)
++      cnd_wait(&out->changed, &out->lock);
++   out->swapchain_count++;
+    if (out->current)
+       out->current->retired = true;
+    out->current = chain;
++   cnd_broadcast(&out->changed);
+    mtx_unlock(&out->lock);
+
+    *swapchain_out = &chain->base;

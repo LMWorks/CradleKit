@@ -220,17 +220,6 @@ grapnel = RX_VK_ZERO_UPLOAD=0 (ps5/hookshot_env.default.txt:46)
 what = A texture nothing wrote is uploaded as zeros, not cleared on the GPU.
 evidence = Grapnel: the GPU clear stopped the GPU.
 
-[cg.write_watch_on_imports]
-layer = platform
-class = hang
-value = 0
-dkb = never protects imported units
-orbitals = the PS5 write watch disarms imports before they are made (runtime/platform/ps5_mem.c)
-grapnel = no protection-based watch
-conflict = None now; CradleKit's plat_win refuses PROTECT on PS5 unless <env_prefix>WIN_PROTECT=1.
-what = No protection change on guest memory the GPU was given: on the console a protection change rewrites the GPU's mapping too.
-evidence = Orbitals, 2026-11-29 01:22: the console powered off right after a kill of a build that armed GPU-imported units (memory note pmocer-ps5-port). A suspect, not a proven cause.
-
 [cg.pipeline_cache_file]
 layer = renderer
 class = safety

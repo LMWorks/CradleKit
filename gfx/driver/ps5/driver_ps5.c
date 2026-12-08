@@ -9,6 +9,7 @@
 #include <ps5platform/memory.h>
 
 #include "cradlegfx/driver_ps5.h"
+#include "cradlegfx/diagnostics_ps5.h"
 #include "../driver_int.h"
 
 // ---- the switches
@@ -76,4 +77,16 @@ int cg_ps5_memory(CgPs5Memory *m) {
     if (!plat_mem_avail(&avail, &swap_free, &total, &has_swap)) return 0;
     m->total = total, m->free = m->largest = avail;
     return 1;
+}
+
+// These entry points fill the status gap in Vulkan's void swapchain destruction.
+extern VkResult wsi_videoout_wait_displayed(uint64_t target, uint64_t *shown);
+extern VkResult wsi_videoout_finish(int final);
+
+VkResult cg_ps5_wait_displayed(uint64_t target, uint64_t *shown) {
+    return wsi_videoout_wait_displayed(target, shown);
+}
+
+VkResult cg_ps5_finish_display(int final) {
+    return wsi_videoout_finish(final);
 }

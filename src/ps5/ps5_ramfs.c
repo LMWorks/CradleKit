@@ -399,7 +399,7 @@ void ps5_ram_close(void *h) {
 
 int64_t ps5_ram_pread(void *h, void *buf, uint32_t n, uint64_t off) {
     RamFile *f = h;
-    ps5_back_for_syscall(buf, n);
+    if (!ps5_back_for_syscall(buf, n, 1)) return errno = EFAULT, -1;
     pthread_mutex_lock(&mu);
     uint64_t size = f->n->size;
     uint64_t k = off >= size ? 0 : size - off < n ? size - off : n;
@@ -412,7 +412,7 @@ int64_t ps5_ram_pwrite(void *h, const void *buf, uint32_t n, uint64_t off) {
     RamFile *f = h;
     if (!f->write) return errno = EBADF, -1;
     if (n > UINT64_MAX - off) return errno = EFBIG, -1;
-    ps5_back_for_syscall(buf, n);
+    if (!ps5_back_for_syscall(buf, n, 0)) return errno = EFAULT, -1;
     pthread_mutex_lock(&mu);
     int ok = off + n <= f->n->size || set_size(f->n, off + n);
     if (ok && n) memcpy(f->n->data + off, buf, n), f->n->mtime = now_ns();

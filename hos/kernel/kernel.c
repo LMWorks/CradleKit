@@ -21,6 +21,7 @@
 #include "kernel.h"
 #include "cradlehos/hos.h"
 #include "platform.h"
+#include "ps5_cpu_profile.h"
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <pthread.h>
@@ -40,7 +41,11 @@
 
 #define MAX_H 4096
 #define NCORE_MAX 8                      // the most virtual cores a generation has (Switch 2: 6)
-#define HOST_STACK (256ull << 20)        // reserved, committed on demand
+#ifdef __PROSPERO__
+#define HOST_STACK PLAT_STACK_DEFAULT   // native call stack, separate from the HOS stack described by NPDM
+#else
+#define HOST_STACK (256ull << 20)
+#endif
 #define TLR_SIZE 0x200
 #define THREAD_OBJ_SIZE 0x400            // "current thread object" at TLR+0x1F8 (d2r-mobile thread.c)
 #define TLS_SIZE 0x2000
@@ -2170,6 +2175,7 @@ static uint32_t get_thread_context(uint64_t out, uint32_t h) {
         mem_thaw(out, sizeof snap);
         mem_touch(out, sizeof snap);
         memcpy(k, &snap, sizeof snap);
+        hos_mark_output(k, sizeof snap);
     }
     kern_core_back(&away);
     return r;
@@ -2208,6 +2214,7 @@ void kern_checkpoint(void) {
 uint64_t kern_ap_rip(void) { __atomic_fetch_add(&tcur->ap_stub_n, 1, __ATOMIC_RELAXED); return tcur->ap_rip; }
 
 void kern_ap_yield(void) {
+    const unsigned previous = ps5_cpu_enter(PS5_CPU_HOST);
     RtThread *t = tcur;
     lock();
     t->ap_pending = 0;
@@ -2227,6 +2234,7 @@ void kern_ap_yield(void) {
     }
     t->ap_ret_ns = kern_now_ns();
     unlock();
+    ps5_cpu_leave(previous);
 }
 
 #if defined(_WIN32) && defined(__x86_64__)
@@ -2651,6 +2659,7 @@ static void thread_main(void *p) {
         rt_fatal("guest thread %#x: entry %s returned (Horizon threads end with ExitThread)", t->handle,
                  ldr_describe(t->entry, d, sizeof d));
     }
+    ps5_cpu_enter(PS5_CPU_HOST);
     thread_finish(tcur);
     return;
 }
@@ -2725,6 +2734,7 @@ static void guest_main(void *p) {
 #endif
         fn(c);
     }
+    ps5_cpu_enter(PS5_CPU_HOST);
     thread_finish(tcur);
     return;
 }
@@ -3371,7 +3381,7 @@ void kern_clear_system_event(uint64_t ev) {
 
 // ---- fibers
 // The SDK switches fibers by swapping register context, which breaks "RET = C return". Each guest fiber gets a host
-// fiber (own 256 MiB reserved host stack) and its own Cpu, so a suspended fiber's registers and host frames stay
+// fiber (own reserved native stack) and its own Cpu, so a suspended fiber's registers and host frames stay
 // untouched while others run, and a fiber may resume on another thread. A switch carries the thread state (TLR, TLS
 // pointer, FPCR/FPSR) over to the target's Cpu and clears the exclusive monitor.
 enum { F_NEW, F_STARTED, F_DONE };

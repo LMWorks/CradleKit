@@ -8,8 +8,7 @@
 // - Threads start as SCHED_RR: a title's threads are SCHED_FIFO, which never time-slices threads of one priority, and
 //   the runtime's guest threads spin and hand cores over among themselves (kernel.c, kernel_cores.c), which needs them
 //   sliced.
-// - Stacks come from ps5_mem.c (the guest window above the modules, backed as touched; libkernel takes a stack above
-//   2 MiB from the flexible pool, which the title's own image and heap fill).
+// - Native stacks grow through their own direct-memory fault path outside the guest window.
 // - CPU affinity goes through the platform's 8-byte cpuset (libkernel answers ERANGE to FreeBSD's 32-byte one).
 // - Preemption: linux.c's signal handshake (SIGUSR2) with FreeBSD's machine context (mc_rip, mc_rsp).
 // - Fibers: the System V x86-64 stack switch of linux.c.
@@ -30,6 +29,7 @@
 
 #include "platform.h"
 #include "ps5_int.h"
+#include "ps5_cpu_profile.h"
 
 // ---- threads
 
@@ -39,20 +39,88 @@ struct PlatThread {
     void *arg;
     volatile int32_t tid;
     void *stack;
+    void *signal_stack;
     size_t stack_size;
+    PlatThread *reap_next;
+    int detached, finished;
     char name[32];
 };
 
-// A signal stack for the calling thread, so the fault and crash handlers still run when its own stack is exhausted.
-// From the C heap (64 KiB): never freed, as in linux.c.
+enum { SIGNAL_STACK_BYTES = 64 << 10 };
+static int set_alt_stack(void *p) {
+    stack_t ss = {.ss_sp = p, .ss_size = SIGNAL_STACK_BYTES};
+    return !sigaltstack(&ss, NULL);
+}
+
+// The main thread keeps its alternate stack for the life of the process.
 void ps5_alt_stack(void) {
     stack_t cur;
     if (!sigaltstack(NULL, &cur) && !(cur.ss_flags & SS_DISABLE)) return;
-    size_t size = 64 << 10;
-    void *p = malloc(size);
-    if (!p) return;
-    stack_t ss = {.ss_sp = p, .ss_size = size};
-    sigaltstack(&ss, NULL);
+    void *p = malloc(SIGNAL_STACK_BYTES);
+    if (!p || !set_alt_stack(p)) {
+        free(p);
+        fputs("FATAL: PS5 could not install the main alternate signal stack\n", stderr);
+        abort();
+    }
+}
+
+static PlatOnce reap_once = PLAT_ONCE_INIT;
+static PlatMutex reap_lock = PLAT_MUTEX_INIT;
+static PlatCond reap_cv;
+static PlatThread *reap_head, *reap_poisoned;
+static int reap_ready;
+
+static void thread_free(PlatThread *t) {
+    ps5_stack_free(t->stack, t->stack_size);
+    free(t->signal_stack);
+    free(t);
+}
+
+static void *reap_main(void *unused) {
+    (void)unused;
+    for (;;) {
+        plat_mutex_lock(&reap_lock);
+        while (!reap_head) plat_cond_wait(&reap_cv, &reap_lock);
+        PlatThread *t = reap_head;
+        reap_head = t->reap_next;
+        plat_mutex_unlock(&reap_lock);
+        const int err = pthread_join(t->t, NULL);
+        if (!err) thread_free(t);
+        else {
+            // No reclamation is safe without a successful join.
+            t->reap_next = reap_poisoned;
+            reap_poisoned = t;
+            fprintf(stderr, "PS5: could not join detached thread '%s' (%d); entry poisoned\n", t->name, err);
+        }
+    }
+}
+
+static void reap_init(void *unused) {
+    (void)unused;
+    plat_cond_init(&reap_cv);
+    pthread_attr_t attr;
+    pthread_t t;
+    if (pthread_attr_init(&attr)) return;
+    if (!pthread_attr_setstacksize(&attr, 256 << 10) && !pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED))
+        reap_ready = !pthread_create(&t, &attr, reap_main, NULL);
+    pthread_attr_destroy(&attr);
+}
+
+static void reap_enqueue(PlatThread *t) {
+    t->reap_next = reap_head;
+    reap_head = t;
+    plat_cond_signal(&reap_cv);
+}
+
+static void thread_finished(void *p) {
+    PlatThread *t = p;
+    ps5_fault_retry_clear((uint32_t)t->tid);
+    plat_mirror_thread_exit();
+    if (ps5_cpu_profile_frames) ps5_cpu_thread_finish();
+    plat_mutex_lock(&reap_lock);
+    t->finished = 1;
+    if (t->detached) reap_enqueue(t);
+    plat_mutex_unlock(&reap_lock);
 }
 
 // A title's threads are SCHED_FIFO: FreeBSD's ULE then runs one until it blocks or yields, and threads of one priority
@@ -78,12 +146,17 @@ static void sched_rr(void) {
 
 static void *thread_main(void *p) {
     PlatThread *t = p;
-    ps5_alt_stack();
+    if (!set_alt_stack(t->signal_stack)) {
+        fputs("FATAL: PS5 could not install a native thread's alternate signal stack\n", stderr);
+        abort();
+    }
     sched_rr();
     __atomic_store_n(&t->tid, (int32_t)pthread_getthreadid_np(), __ATOMIC_RELEASE);
     if (t->name[0]) pthread_set_name_np(pthread_self(), t->name);
+    if (ps5_cpu_profile_frames) ps5_cpu_thread_start(t->name);
+    pthread_cleanup_push(thread_finished, t);
     t->fn(t->arg);
-    plat_mirror_thread_exit();
+    pthread_cleanup_pop(1);
     return NULL;
 }
 
@@ -92,6 +165,7 @@ PlatThread *plat_thread_new(PlatThreadFn fn, void *arg, const char *name) {
 }
 
 PlatThread *plat_thread_new_ex(PlatThreadFn fn, void *arg, const char *name, size_t stack) {
+    if (stack > SIZE_MAX - PS5_UNIT) return NULL;
     PlatThread *t = calloc(1, sizeof *t);
     if (!t) return NULL;
     t->fn = fn;
@@ -103,29 +177,39 @@ PlatThread *plat_thread_new_ex(PlatThreadFn fn, void *arg, const char *name, siz
         free(t);
         return NULL;
     }
+    t->signal_stack = malloc(SIGNAL_STACK_BYTES);
+    if (!t->signal_stack) {
+        thread_free(t);
+        return NULL;
+    }
     pthread_attr_t a;
-    pthread_attr_init(&a);
-    pthread_attr_setstack(&a, t->stack, t->stack_size);
-    int e = pthread_create(&t->t, &a, thread_main, t);
-    pthread_attr_destroy(&a);
+    int e = pthread_attr_init(&a);
+    if (!e) {
+        e = pthread_attr_setstack(&a, (char *)t->stack + PS5_UNIT, t->stack_size - PS5_UNIT);
+        if (!e) e = pthread_create(&t->t, &a, thread_main, t);
+        pthread_attr_destroy(&a);
+    }
     if (e) {
-        ps5_stack_free(t->stack, t->stack_size);
-        free(t);
+        thread_free(t);
         return NULL;
     }
     return t;
 }
 
 int plat_thread_spawn(PlatThreadFn fn, void *arg, const char *name, size_t stack) {
+    plat_once(&reap_once, reap_init, NULL);
+    if (!reap_ready) return 0;
     PlatThread *t = plat_thread_new_ex(fn, arg, name, stack);
     if (t) plat_thread_detach(t);
     return t != NULL;
 }
 
 void plat_thread_join(PlatThread *t) {
-    pthread_join(t->t, NULL);
-    ps5_stack_free(t->stack, t->stack_size);
-    free(t);
+    const unsigned previous = ps5_cpu_enter(PS5_CPU_WAIT);
+    const int result = pthread_join(t->t, NULL);
+    ps5_cpu_leave(previous);
+    if (!result) thread_free(t);
+    else fprintf(stderr, "PS5: could not join thread '%s' (%d)\n", t->name, result);
 }
 
 int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
@@ -134,14 +218,26 @@ int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
     uint64_t now = (uint64_t)at.tv_sec * 1000000000u + (uint64_t)at.tv_nsec;
     uint64_t end = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
     at.tv_sec = (time_t)(end / 1000000000u), at.tv_nsec = (long)(end % 1000000000u);
-    if (pthread_timedjoin_np(t->t, NULL, &at)) return 0;
-    ps5_stack_free(t->stack, t->stack_size);
-    free(t);
+    const unsigned previous = ps5_cpu_enter(PS5_CPU_WAIT);
+    const int result = pthread_timedjoin_np(t->t, NULL, &at);
+    ps5_cpu_leave(previous);
+    if (result) return 0;
+    thread_free(t);
     return 1;
 }
 
-// The thread keeps using t (and its stack): both stay, as in linux.c.
-void plat_thread_detach(PlatThread *t) { pthread_detach(t->t); }
+// Keep the pthread joinable so the reaper can prove it no longer executes on our stack.
+void plat_thread_detach(PlatThread *t) {
+    plat_once(&reap_once, reap_init, NULL);
+    if (!reap_ready) {
+        fputs("FATAL: PS5 could not start the detached-thread reaper\n", stderr);
+        abort();
+    }
+    plat_mutex_lock(&reap_lock);
+    t->detached = 1;
+    if (t->finished) reap_enqueue(t);
+    plat_mutex_unlock(&reap_lock);
+}
 
 // ---- processors. The console's CPU: eight Zen 2 cores with two threads each; a title may run on 13 of the 16
 // (0x1fff). Logical processors 2k and 2k + 1 share core k.
@@ -359,6 +455,7 @@ PlatFiber *plat_fiber_self(void) {
 void plat_fiber_unself(void) { fiber_cur = NULL; }
 
 PlatFiber *plat_fiber_new(size_t stack, void (*fn)(void *arg), void *arg) {
+    if (stack > SIZE_MAX - PS5_UNIT) return NULL;
     PlatFiber *f = calloc(1, sizeof *f);
     if (!f) return NULL;
     stack = (stack + PS5_UNIT - 1) & ~(size_t)(PS5_UNIT - 1);

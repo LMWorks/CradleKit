@@ -43,12 +43,12 @@ int main(void) {
     int nf = cg_ps5_fixed_ranges(fixed, 8);
     T_EQ_U64(nf, 2);
 
-    // DKB and Orbitals today: the old plat_mem window [0x24_0000_0000, 0x80_0000_0000); RADV moved to 0x80_0000_0000.
+    // A shared window at [0x40_0000_0000, 0x80_0000_0000) leaves room for relocated RADV.
     CgRange dkb[8];
     memcpy(dkb, fixed, sizeof fixed);
-    int nd = with_fixed(dkb, nf, (CgRange){CG_PS5_OLD_WINDOW_BASE, CG_PS5_OLD_WINDOW_END - CG_PS5_OLD_WINDOW_BASE, "old"});
+    int nd = with_fixed(dkb, nf, cg_ps5_win_range(0x4000000000ull, 0x4000000000ull, 0));
     T_CHECK(cg_ps5_region_fits(0x8000000000ull, dkb, nd, why, sizeof why));
-    T_CHECK(!cg_ps5_region_fits(CG_PS5_RADV_REGION_STOCK, dkb, nd, why, sizeof why) && strstr(why, "overlaps old"));
+    T_CHECK(!cg_ps5_region_fits(CG_PS5_RADV_REGION_STOCK, dkb, nd, why, sizeof why) && strstr(why, "overlaps plat_win"));
     T_EQ_U64(cg_ps5_region_place(dkb, nd, 0), 0x8000000000ull);
 
     // Grapnel: its window [0x80_0000_0000, 0xFC_0000_0000) (496 GiB), RADV where PS5_Mesa puts it.
@@ -75,19 +75,6 @@ int main(void) {
     T_CHECK(cg_ps5_region_fits(CG_PS5_RADV_REGION_STOCK, win, nw2, why, sizeof why));
     T_EQ_U64(cg_ps5_region_place(win, nw2, 0), CG_PS5_RADV_REGION_STOCK);
     T_CHECK(!cg_ps5_region_fits(0x8000000000ull, win, nw2, why, sizeof why) && strstr(why, "plat_win's window"));
-    // Beside the old window: no base fits (it overlaps the stock region), which is why a PS5 title uses one interface
-    // or the other and ps5_window.c refuses while the old window is reserved.
-    CgRange both[8];
-    memcpy(both, dkb, sizeof dkb);
-    int nb = with_fixed(both, nd, pw);
-    T_EQ_U64(cg_ps5_region_place(both, nb, 0), 0);
-    // The old placement (the table right below the window, [0x7F_F800_0000, 0x80_0000_0000)) took the stock region's
-    // top 128 MiB: nothing fitted.
-    const uint64_t table = 0x8000000000ull / 4096;
-    CgRange old[8];
-    memcpy(old, fixed, sizeof fixed);
-    int no = with_fixed(old, nf, (CgRange){0x8000000000ull - table, 496 * GIB + table, "the old table and window"});
-    T_EQ_U64(cg_ps5_region_place(old, no, 0), 0);
     // Grapnel's window matches plat_win's to the byte.
     T_EQ_U64(grap[nf].base, pw.base);
     T_EQ_U64(grap[nf].size, pw.size);

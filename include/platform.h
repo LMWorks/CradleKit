@@ -29,10 +29,8 @@ extern "C" {
 // .preinit_array (ps5_gametext.c maps the game's code before any constructor runs), where no init call could have run.
 typedef struct PlatConfig {
     // Prefix of every environment switch the backends read: env_prefix "DKB_" makes them DKB_LOCK_PROF, DKB_MEM_HOLES,
-    // DKB_PS5_ROOT, DKB_PS5_READONLY, DKB_PS5_LOG, DKB_PS5_SCHED, DKB_PS5_INTR, DKB_PS5_CLOCK, DKB_PS5_FAULT_KB,
-    // DKB_PS5_EAGER_KB, DKB_PS5_WRITE_WATCH, DKB_PS5_RAM_DIR and DKB_PS5_LANGUAGE, and the guest window's DKB_WIN_DIRTY,
-    // DKB_WIN_EAGER_KB, DKB_WIN_CHUNK_KB and DKB_WIN_PROTECT (PS5). Upper case with the trailing '_'.
-    // <env_prefix>PS5_WRITE_WATCH=1 turns the PS5 write watch on: it is off by default (src/ps5/ps5_mem.c says why).
+    // DKB_PS5_ROOT, DKB_PS5_READONLY, DKB_PS5_LOG, DKB_PS5_SCHED, DKB_PS5_INTR, DKB_PS5_CLOCK,
+    // DKB_PS5_RAM_DIR, DKB_PS5_LANGUAGE, DKB_WIN_DIRTY, DKB_WIN_EAGER_KB and DKB_WIN_CHUNK_KB.
     const char *env_prefix;
     // Short lower-case name that starts the lines the backends write themselves ("dkb: kernel log too slow ..."), where
     // the runtime's own log is not set up yet or not reachable (PS5's kernel log, the boot log of ps5_gametext.c).
@@ -389,33 +387,8 @@ uint32_t plat_mem_lazy_failure(uint64_t *addr);   // error and address of the la
 #else
 _Noreturn void plat_reexec(void);
 #endif
-#ifdef __PROSPERO__
-// PS5 only (src/ps5/ps5_mem.c): before the GPU is given a guest range (an import as host memory), every 64 KiB unit of
-// it is backed and kept for good, its GPU access surviving later protection changes. 0 when it could not be backed.
-int plat_mem_gpu_pin(uint64_t addr, uint64_t n);
-// 1 when a unit of [addr, addr + n) was given to the GPU: memory.c freezes no such region, since a protection change
-// there also rewrites the GPU's mapping of pages it may be reading.
-int plat_mem_gpu_pinned_any(uint64_t addr, uint64_t n);
-// A frame was presented: the write watch hashes a page of memory given to the GPU at most once a frame.
-void plat_mem_watch_frame(void);
-// [addr, addr + n) is the storage of a pool the CPU has no access to (on=1 at its initialize, 0 at its finalize): the
-// write watch reports none of its whole pages written and hashes none of them.
-void plat_mem_watch_cpu_none(uint64_t addr, uint64_t n, int on);
-// A line of the window's and the write watch's counters since the last call: faults, protection calls, their time.
-void plat_ps5_watch_stats(char *out, size_t cap);
-// What the guest window holds: units backed now and at most, pinned for the GPU, faults answered and refused, the
-// last kernel error and its address.
-void plat_ps5_window_stats(uint64_t *backed, uint64_t *peak, uint64_t *pinned, uint64_t *faults, uint64_t *fault_fail,
-                           int32_t *error, uint64_t *error_addr);
-#endif
-
 // ---- the guest window: the unified memory model (plat_win_*; src/window.c is the OS-independent core, the backends
-// provide the primitives of src/window_os.h). The plat_mem_* group above stays until every runtime has moved over; the
-// two coexist in one process on macOS, Linux and Windows (the old one reserving outside the window), but NOT on the PS5:
-// there a title uses either the old interface (the old window [0x24_0000_0000, 0x80_0000_0000) reserved at load, RADV's
-// region moved to 0x80_0000_0000: DKB and Orbitals today) or this one (PLAT_WIN_CFG_PS5_NO_OLD_WINDOW, RADV's region
-// at its stock 0x40_0000_0000), never both: the old window overlaps the stock region, and plat_win_init refuses,
-// saying so, while it is reserved.
+// provide the primitives of src/window_os.h). On PS5, plat_mem_* guest allocations use this same window.
 //
 // ONE window per process, guest address == host address, the same layout on every OS (set by what the PS5 allows, so
 // guest addresses, lifted code and captures are the same everywhere):
@@ -467,10 +440,10 @@ void plat_ps5_window_stats(uint64_t *backed, uint64_t *peak, uint64_t *pinned, u
 //     written guest pages and makes it writable; the query write-protects again what it reports. On 16 KiB hosts a write
 //     marks every writable guest page of its host page (the fault cannot say which 4 KiB were written).
 // Default per OS (plat_config.win_dirty_source, then <env_prefix>WIN_DIRTY=marks|oswatch|protect): Windows and Linux
-// OSWATCH (Linux falls back to PROTECT on kernels older than 6.7), macOS PROTECT, PS5 MARKS. On PS5 PROTECT is refused
-// unless <env_prefix>WIN_PROTECT=1: on 2026-11-29 the console powered off right after a title with the protection watch
-// armed on GPU-pinned units was killed, and the cause is not established. Which source is fastest per game is not
-// measured yet. Costs measured over 2 GiB with 2048 pages written, per frame (tests/b_window.c reproduces them):
+// OSWATCH (Linux falls back to PROTECT on kernels older than 6.7), macOS PROTECT, PS5 MARKS.
+// PS5 uses software marks for all guest ranges.
+// The following costs were measured per frame over 2 GiB with 2048 pages written
+// (tests/b_window.c reproduces them):
 //                       macOS            Linux             Windows
 //   MARKS (scan+clear)  0.03 ms          0.05 ms           0.05 ms
 //   OSWATCH             -                1.4 + 0.5 ms      1.7 + 4.7 ms   (first writes + query)
@@ -496,10 +469,7 @@ enum { PLAT_WIN_PEEK = 1 };                          // plat_win_written flags: 
 // plat_config.win_flags. LINUX_MEMFD: back the window by one memfd (offset = address - base) mapped shared, so that
 // ranges of guest memory can be exported as dma-bufs (udmabuf, Grapnel's vk_memory.cpp); plat_win_memfd returns it.
 // Linux only (also <env_prefix>WIN_MEMFD=1); plat_win_init fails with the reason when the memfd cannot be made.
-// PS5_NO_OLD_WINDOW: the title uses this interface and not plat_mem_*: the old window is not reserved at load (its
-// plat_mem_* calls then fail, its stacks come from direct memory outside it). Without it plat_win_init fails on the PS5.
-// Ignored elsewhere.
-enum { PLAT_WIN_CFG_LINUX_MEMFD = 1, PLAT_WIN_CFG_PS5_NO_OLD_WINDOW = 2 };
+enum { PLAT_WIN_CFG_LINUX_MEMFD = 1 };
 
 #define PLAT_WIN_DEFAULT_BASE 0x8000000000ull    // 512 GiB
 #define PLAT_WIN_DEFAULT_SPAN 0x8000000000ull    // 512 GiB
@@ -583,12 +553,19 @@ static inline __attribute__((always_inline)) void plat_win_mark_value(uint64_t a
     __atomic_store_n(&t[((addr + size - 1) >> 12) & m], value, __ATOMIC_RELEASE);
 }
 static inline void plat_win_mark(uint64_t addr, uint64_t size) { plat_win_mark_value(addr, size, 1); }
-// Zero-based HOS guest window. Set the bitmap mode before starting guest threads.
+// Set the GPU mark bitmap mode before starting guest threads.
 extern const uint8_t *plat_gpu_mark_bitmap;
 void plat_gpu_mark_init(int enabled);
 void plat_gpu_mark_mapping(uint64_t addr, uint64_t size);
 static inline __attribute__((always_inline)) void plat_gpu_mark_value(uint64_t addr, uint64_t size, uint8_t value) {
-    uint64_t page = (addr & (PLAT_WIN_DEFAULT_SPAN - 1)) >> 12;
+#if defined(__PROSPERO__) && defined(PLAT_WIN_SPAN_CONST)
+    const uint64_t mask = PLAT_WIN_DIRTY_BYTES(PLAT_WIN_SPAN_CONST) - 1;
+#elif defined(__PROSPERO__)
+    const uint64_t mask = plat_win_dirty_mask;
+#else
+    const uint64_t mask = PLAT_WIN_DIRTY_BYTES(PLAT_WIN_DEFAULT_SPAN) - 1;
+#endif
+    uint64_t page = (addr >> 12) & mask;
     const uint8_t *bits = plat_gpu_mark_bitmap;
     if (!bits || (__atomic_load_n(bits + (page >> 3), __ATOMIC_ACQUIRE) & (1u << (page & 7))))
         plat_win_mark_value(addr, size, value);
@@ -699,8 +676,8 @@ uint64_t plat_mark_collect(uint64_t addr, uint64_t size, uint64_t *pages, uint64
 void plat_win_mark_range(uint64_t addr, uint64_t n);   // every page of [addr, addr + n) written (host bulk writes)
 // Who fills the table for the pages of [addr, addr + n) from now on (committed or not yet): PLAT_WIN_SRC_*. Returns the
 // source in effect (DEFAULT resolves to the platform's, and falls back to PROTECT where the OS watch is unavailable),
-// or -1 when the source is not available here (OSWATCH on macOS and PS5, PROTECT on PS5 without the switch). Pages
-// already marked stay marked.
+// or -1 when the source is unavailable. PS5 accepts MARKS and DEFAULT. macOS does not have OSWATCH.
+// Pages already marked stay marked.
 int plat_win_watch(uint64_t addr, uint64_t n, int source);
 // The pages of [addr, addr + n) written since the last query, up to max page addresses into pages, in address order;
 // cleared unless flags has PLAT_WIN_PEEK (a page beyond max stays marked: query again from after the last one).
@@ -730,7 +707,7 @@ void plat_win_resume_hook(void (*fn)(uint64_t *pc));
 // write() or an import from it (write 0). A kernel access to a page that is not backed yet fails (EFAULT) instead of
 // faulting, so first-touch pages are committed now (PS5: their units backed); for a write, PROTECT-armed host pages are
 // made writable and every page of the range is marked written (whatever its source: the kernel does not run marked
-// code). Also the way for the host's own bulk writes to skip a fault per host page. 1 when every page is committed with
+// code). PS5 writers publish their completed range separately. Also supports host bulk writes. 1 when every page is committed with
 // the access allowed, 0 otherwise (nothing is promised for the range then).
 int plat_win_kernel_access(uint64_t addr, uint64_t n, int write);
 // Reads guest memory from any thread without faulting: 0 when a page of the range is not committed readable (or
@@ -738,10 +715,10 @@ int plat_win_kernel_access(uint64_t addr, uint64_t n, int write);
 int plat_win_read(void *dst, uint64_t addr, size_t n);
 int plat_win_readable(uint64_t addr, uint64_t n);   // every page of the range committed with PLAT_WIN_R
 // Before the GPU is given [addr, addr + n) (an import of guest memory as host memory): every page of it backed now and
-// kept: no decommit gives its memory back (decommit zeroes it in place), no write watch protects it, and on PS5 its GPU
-// access survives every later protection change. Rounded out to the pin grain (PS5: 64 KiB units, never unpinned). 0
-// when a page is not committed or could not be backed.
+// kept: decommit zeroes it in place and no write watch protects it. Returns 0 if backing fails.
+#if !defined(__PROSPERO__)
 int plat_win_gpu_pin(uint64_t addr, uint64_t n);
+#endif
 int plat_win_gpu_pinned_any(uint64_t addr, uint64_t n);   // 1 when a page of the range is pinned
 
 typedef struct {

@@ -20,13 +20,15 @@
 #include "platform.h"
 #include "platform_discard.h"
 
+#ifdef __PROSPERO__
+#include "ps5_fault_sync.h"
+#endif
+
 #define MOD_MAX 8   // modules in a layout (loader.c)
 #define PAGE 0x1000ull
 #define GiB (1ull << 30)
 #ifdef __PROSPERO__
-// The PS5's guest window starts here (CradleKit src/ps5/ps5_mem.c WIN_LO): below it are the platform's heap and
-// RADV's 32-bit window.
-#define LOW_SEARCH_FROM 0x2400000000ull
+#define LOW_SEARCH_FROM plat_win_base()
 #else
 #define LOW_SEARCH_FROM 0x100000000ull
 #endif
@@ -300,6 +302,9 @@ static int prb_all_own(uint64_t a, uint64_t b);
 // lands between the query and the protection change here.
 // *why (when 0 is returned): the FRZ_NO_ reason, for mem_freeze's counts.
 static int freeze_locked(uint64_t r, int *why) {
+#ifdef __PROSPERO__
+    return *why = FRZ_NO_GUARD, 0;
+#endif
     uint64_t a = r << FRZ_SHIFT, end = a + FRZ_SIZE, run[256][2];
     int n = 0;
     int held = prb_held(a, FRZ_SIZE);
@@ -859,12 +864,21 @@ static void lazy_commit_thaw(uint64_t a, uint64_t n, int post) {
 // The platform's write-fault hook (plat_mem_fault_hook): 1 retries the write.
 static int thaw_fault(uint64_t a) {
     if (a >= RT_ADDRESS_LIMIT || !watched(a, 1)) return 0;
+#ifdef __PROSPERO__
+    // A PS5 signal handler cannot enter the TLS-backed lock or operation profilers.
+    ps5_fault_mutex_lock(&frz_lock);
+#else
     int op = plat_op_begin(PLAT_OP_FAULT_THAW, a & ~(FRZ_SIZE - 1), FRZ_SIZE);
     frz_lock_take();
+#endif
     int was = frz[a >> FRZ_SHIFT];
     thaw_locked(a >> FRZ_SHIFT, 1, 0);
+#ifdef __PROSPERO__
+    ps5_fault_mutex_unlock(&frz_lock);
+#else
     plat_mutex_unlock(&frz_lock);
     plat_op_end(op, 0);
+#endif
     if (was == FRZ_WHOLE || was == FRZ_HOLES) return 1;
     uint64_t end;
     return plat_mem_state(a & ~(PAGE - 1), (a & ~(PAGE - 1)) + PAGE, &end) == PLAT_PROT_RW;
@@ -886,8 +900,8 @@ static void commit(uint64_t a, uint64_t n, const char *what) {
 }
 
 static void decommit(uint64_t a, uint64_t n, const char *what) {
-    if (thaw_hook && never_frozen(a, n)) thaw_hook(a, n);   // sealed pages become ordinary ones before they go
     map_changing(a, n);
+    if (thaw_hook && never_frozen(a, n)) thaw_hook(a, n);   // sealed pages become ordinary ones before they go
     frz_lock_take();
     thaw_range_locked(a, n, 3);
     __atomic_add_fetch(&map_gen, 1, __ATOMIC_RELEASE);
@@ -922,6 +936,15 @@ static void reexec_or_fail(const char *what) {
 
 void mem_init(void) {
     if (L.pool) return;
+#ifdef __PROSPERO__
+#if !defined(RT_ALL_STORES_MARKED) || RT_MEM_BASE != 0
+    rt_fatal("memory: PS5 HOS requires a zero-based lift with store marks");
+#endif
+    const char *why;
+    if (!plat_win_init(&why)) rt_fatal("memory: cannot initialize the PS5 window: %s", why);
+    plat_gpu_mark_init(cfg_bool("MARK_BITMAP"));
+    rt_log("mem: software marks, GPU page bitmap %s", plat_gpu_mark_bitmap ? "on" : "off");
+#endif
 #ifdef _WIN32
     const char *mode = cfg_value("WRITE_WATCH");
     const char *profile = getenv("CG_CORE_SUBMIT_PROFILE");
@@ -1080,11 +1103,19 @@ void mem_commit_report(const char *when) {
 }
 
 static int software_range(uint64_t addr, uint64_t size) {
+#ifdef __PROSPERO__
+    return addr >= plat_win_base() && addr < plat_win_limit() && size <= plat_win_limit() - addr;
+#else
     return soft_watch && addr >= L.alias.base && size <= L.alias.size && addr - L.alias.base <= L.alias.size - size;
+#endif
 }
 
 uint64_t mem_take_marks(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max, int reset) {
+#ifdef __PROSPERO__
+    return plat_win_written(addr, size, pages, max, reset ? 0 : PLAT_WIN_PEEK);
+#else
     return software_range(addr, size) ? plat_mark_collect(addr, size, pages, max, reset) : plat_mem_written(addr, size, pages, max, reset);
+#endif
 }
 
 // Called under the core submit lock after present.
@@ -1118,7 +1149,7 @@ static int page_order(const void *a, const void *b) {
 // A range inside one watched reservation (stack and heap block, or alias region) only.
 static uint64_t written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max, int reset) {
     if (!max || !size) return 0;
-    if (!watched(addr, size)) return UINT64_MAX;
+    if (!watched(addr, size) && !software_range(addr, size)) return UINT64_MAX;
     uint64_t ph = perf_ph_begin();   // TRACE=perf: a part of the replay (perf.c ph_frame)
     static _Thread_local uint64_t *ref;
     static _Thread_local uint64_t cap;
@@ -1678,6 +1709,7 @@ static uint32_t stack_move(int unmap, uint64_t dst, uint64_t src, uint64_t n) {
         }
         protect(src, n, PLAT_PROT_RW, "moved stack source");
         memcpy((void *)(uintptr_t)src, (const void *)(uintptr_t)dst, n);
+        hos_mark_output((void *)(uintptr_t)src, n);
         decommit(dst, n, "moved stack");
         stack_maps[found] = stack_maps[--nstack_maps];
     } else {
@@ -1693,6 +1725,7 @@ static uint32_t stack_move(int unmap, uint64_t dst, uint64_t src, uint64_t n) {
             }
         commit(dst, n, "moved stack");
         memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n);
+        hos_mark_output((void *)(uintptr_t)dst, n);
         protect(src, n, PLAT_PROT_NONE, "moved stack source");
         __atomic_add_fetch(&map_gen, 1, __ATOMIC_RELEASE);
         stack_maps[nstack_maps++] = (StackMap){dst, src, n};

@@ -36,8 +36,6 @@ extern "C" {
 #define CG_PS5_PLATFORM_HEAP_SIZE 0x400000000ull
 // CradleKit's old plat_mem_* window (src/ps5/ps5_mem.c), which DKB's and Orbitals' ports reserve at load. A title uses
 // it (RADV's region moved to 0x80_0000_0000) or plat_win_* (stock region), never both (platform.h).
-#define CG_PS5_OLD_WINDOW_BASE 0x2400000000ull
-#define CG_PS5_OLD_WINDOW_END 0x8000000000ull
 
 typedef struct CgRange {
     uint64_t base, size;
@@ -69,7 +67,7 @@ uint64_t cg_ps5_radv_region_linked(void);
 // ranges, the old window when old_window is 1, and plat_win's window once plat_win_init has made it
 // (cg_ps5_win_range). 1 when it fits;
 // 0 with an error line in the log (the runtime should stop: RADV would map device memory over guest memory).
-int cg_ps5_region_check(int old_window);
+int cg_ps5_region_check(void);
 
 // ---- the Vulkan entry points without a loader (PS5 only)
 

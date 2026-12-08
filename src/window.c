@@ -23,11 +23,30 @@
 
 #include "platform.h"
 #include "window_os.h"
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+#include <stdlib.h>
+#include "ps5/ps5_int.h"
+#include "ps5_import.h"
+#endif
 
 #define PG 4096ull
 enum { S_MASK = 3, P_SHIFT = 2, P_PENDING = 1 << 5, SRC_SHIFT = 6 };
 enum { SRC_NONE, SRC_MARKS, SRC_OSWATCH, SRC_PROTECT };   // the 2-bit field: PLAT_WIN_SRC_* - 1
 enum { H_BACKED = 1, H_ARMED = 2, H_PINNED = 4, H_NEW = 8 };
+
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+typedef struct ImportPayload {
+    uint64_t first, end;
+    struct ImportPayload *next;
+} ImportPayload;
+static ImportPayload *imports;   // protected by W.lock
+
+static int imported_guest_pages(uint64_t first, uint64_t end) {
+    for (const ImportPayload *p = imports; p; p = p->next)
+        if (first < p->end && p->first < end) return 1;
+    return 0;
+}
+#endif
 
 uint64_t plat_win_dirty_mask;
 
@@ -82,7 +101,12 @@ static void page_set(uint64_t i, int st, int prot, int pending) {
         if (st == PLAT_WIN_RESERVED) count(&W.n_reserved, 1);
         if (st == PLAT_WIN_COMMITTED) count(&W.n_committed, 1);
     }
-    uint8_t v = (uint8_t)((o & (3u << SRC_SHIFT)) | st | (prot << P_SHIFT) | (pending ? P_PENDING : 0));
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+    const unsigned source = SRC_MARKS << SRC_SHIFT;
+#else
+    const unsigned source = o & (3u << SRC_SHIFT);
+#endif
+    uint8_t v = (uint8_t)(source | st | (prot << P_SHIFT) | (pending ? P_PENDING : 0));
     __atomic_store_n(&W.ps[i], v, __ATOMIC_RELAXED);
 }
 static void hs_set(uint64_t h, uint8_t set, uint8_t clear) {
@@ -99,7 +123,9 @@ static int want(uint64_t h) {
         uint8_t b = ps_get(i);
         if (st_of(b) == PLAT_WIN_COMMITTED) p |= prot_of(b) & (CK_R | CK_W);
     }
+#if !defined(__PROSPERO__) && !defined(CK_PS5_WINDOW_HOST)
     if (hs_get(h) & H_ARMED) p &= ~CK_W;
+#endif
     return p;
 }
 static int any_committed(uint64_t h) {
@@ -130,13 +156,21 @@ static int apply(uint64_t h0, uint64_t h1, uint8_t only) {
     int ok = 1;
     for (uint64_t h = h0; h < h1;) {
         uint8_t f = hs_get(h);
-        if (!(f & H_BACKED) || (only && !(f & only))) {
+        if (!(f & H_BACKED) || (only && !(f & only))
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+            || (f & H_PINNED)
+#endif
+        ) {
             h++;
             continue;
         }
         int p = want(h);
         uint64_t e = h + 1;
-        while (e < h1 && (hs_get(e) & H_BACKED) && (!only || (hs_get(e) & only)) && want(e) == p) e++;
+        while (e < h1 && (hs_get(e) & H_BACKED) && (!only || (hs_get(e) & only)) && want(e) == p
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+               && !(hs_get(e) & H_PINNED)
+#endif
+        ) e++;
         if (!ck_os_protect(haddr(h), (e - h) << W.hshift, p)) ok = 0;
         h = e;
     }
@@ -147,11 +181,17 @@ static int apply(uint64_t h0, uint64_t h1, uint8_t only) {
 // fresh_only, have no memory yet (newly backed pages start unwritten; a backed one that is not armed was written, and
 // stays disarmed until the query that reports it).
 static void arm(uint64_t h0, uint64_t h1, int fresh_only) {
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+    (void)h0;
+    (void)h1;
+    (void)fresh_only;
+#else
     for (uint64_t h = h0; h < h1; h++) {
         uint8_t f = hs_get(h);
         if (f & (H_PINNED | H_ARMED) || (fresh_only && (f & H_BACKED))) continue;
         if (protect_w(h)) hs_set(h, H_ARMED, 0);
     }
+#endif
 }
 
 // The PROTECT-tracked writable pages of host page h written: what a write to the host page may have touched.
@@ -228,8 +268,12 @@ static int env_source(int otherwise) {
 static int pow2(uint64_t x) { return x && !(x & (x - 1)); }
 
 static int supported(int src) {
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+    return src == PLAT_WIN_SRC_MARKS;
+#else
     return src == PLAT_WIN_SRC_NONE || src == PLAT_WIN_SRC_MARKS || (src > 0 && src <= PLAT_WIN_SRC_PROTECT &&
                                                                       (W.os.sources & (1u << src)));
+#endif
 }
 
 void plat_win_commit_policy(uint64_t eager_max, uint64_t chunk) {
@@ -315,6 +359,9 @@ int plat_win_reserve(uint64_t addr, uint64_t n) {
     if (!range(addr, n, &i0, &i1)) return 0;
     lock();
     int ok = 1;
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+    ok = !ps5_win_poisoned(addr, n);
+#endif
     for (uint64_t i = i0; i < i1 && ok; i++) ok = st_of(W.ps[i]) == PLAT_WIN_FREE;
     if (ok) {
         for (uint64_t i = i0; i < i1; i++) page_set(i, PLAT_WIN_RESERVED, 0, 0);
@@ -329,6 +376,10 @@ int plat_win_reserve(uint64_t addr, uint64_t n) {
 // host page made writable for it (and disarmed: its tracked pages count as written, since the watch was off meanwhile).
 // Lock held.
 static int decommit_locked(uint64_t i0, uint64_t i1, int st) {
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+    if (ps5_win_poisoned(W.base + i0 * PG, (i1 - i0) * PG)) return 0;
+    if (imported_guest_pages(i0, i1)) return 0;
+#endif
     int ok = 1;
     for (uint64_t i = i0; i < i1; i++) {
         int s = st_of(W.ps[i]);
@@ -342,11 +393,31 @@ static int decommit_locked(uint64_t i0, uint64_t i1, int st) {
             h++;
             continue;
         }
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+        if (f & H_PINNED) {
+            // The imported payload keeps this page RW. Zero only the released padding,
+            // keeping the physical mapping and GPU access for its live neighbor.
+            const uint64_t g0 = h * W.gph, g1 = g0 + W.gph;
+            const uint64_t a = g0 < i0 ? i0 : g0, e = g1 > i1 ? i1 : g1;
+            memset((void *)(uintptr_t)(W.base + a * PG), 0, (size_t)((e - a) * PG));
+            ++h;
+            continue;
+        }
+#endif
         if (!(f & H_PINNED) && !any_committed(h)) {   // a run of host pages to give back
             uint64_t e = h + 1;
-            while (e < h1 && (hs_get(e) & (H_BACKED | H_PINNED)) == H_BACKED && !any_committed(e)) e++;
-            if (!ck_os_decommit(haddr(h), (e - h) << W.hshift)) ok = 0;
-            for (uint64_t x = h; x < e; x++) hs_set(x, 0, H_BACKED | H_ARMED);
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+            const uint64_t end = h1 < (h | 3u) + 1 ? h1 : (h | 3u) + 1;
+#else
+            const uint64_t end = h1;
+#endif
+            while (e < end && (hs_get(e) & (H_BACKED | H_PINNED)) == H_BACKED && !any_committed(e)) e++;
+            const int released = ck_os_decommit(haddr(h), (e - h) << W.hshift);
+            if (!released) ok = 0;
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+            if (released)
+#endif
+                for (uint64_t x = h; x < e; x++) hs_set(x, 0, H_BACKED | H_ARMED);
             h = e;
             continue;
         }
@@ -422,7 +493,17 @@ int plat_win_commit(uint64_t addr, uint64_t n, int prot, int flags) {
     if (!range(addr, n, &i0, &i1) || prot & ~7) return 0;
     lock();
     int ok = 1;
-    for (uint64_t i = i0; i < i1 && ok; i++) ok = st_of(W.ps[i]) != PLAT_WIN_FREE;
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+    ok = !ps5_win_poisoned(addr, n);
+#endif
+    for (uint64_t i = i0; i < i1 && ok; i++) {
+        const uint8_t page = W.ps[i];
+        ok = st_of(page) != PLAT_WIN_FREE;
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+        if ((st_of(page) != PLAT_WIN_COMMITTED || prot_of(page) != prot) &&
+            (hs_get(h_of(i)) & H_PINNED) && imported_guest_pages(i, i + 1)) ok = 0;
+#endif
+    }
     if (ok) {
         int eager = flags & PLAT_WIN_EAGER ? 1 : flags & PLAT_WIN_ON_TOUCH ? 0 : (i1 - i0) * PG <= W.eager_max;
         for (uint64_t i = i0; i < i1; i++) {
@@ -448,7 +529,13 @@ int plat_win_protect(uint64_t addr, uint64_t n, int prot) {
     if (!range(addr, n, &i0, &i1) || prot & ~7) return 0;
     lock();
     int ok = 1;
-    for (uint64_t i = i0; i < i1 && ok; i++) ok = st_of(W.ps[i]) == PLAT_WIN_COMMITTED;
+    for (uint64_t i = i0; i < i1 && ok; i++) {
+        const uint8_t page = W.ps[i];
+        ok = st_of(page) == PLAT_WIN_COMMITTED;
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+        if (prot_of(page) != prot && (hs_get(h_of(i)) & H_PINNED) && imported_guest_pages(i, i + 1)) ok = 0;
+#endif
+    }
     if (ok) {
         for (uint64_t i = i0; i < i1; i++) page_set(i, PLAT_WIN_COMMITTED, prot, (W.ps[i] & P_PENDING) != 0);
         uint64_t h0 = h_of(i0), h1 = h_of(i1 - 1) + 1;
@@ -522,6 +609,9 @@ int plat_win_watch(uint64_t addr, uint64_t n, int source) {
     int dflt = source == PLAT_WIN_SRC_DEFAULT;
     if (dflt) source = W.default_source;
     if (!supported(source)) return -1;
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+    return source;
+#endif
     lock();
     int had_os = 0, all_os = 1;
     for (uint64_t i = i0; i < i1; i++) {
@@ -569,6 +659,7 @@ int plat_win_watch(uint64_t addr, uint64_t n, int source) {
     return source;
 }
 
+#if !defined(__PROSPERO__) && !defined(CK_PS5_WINDOW_HOST)
 // SWAR over 8 guest-page bytes: a 0x01 in each byte for which the test holds.
 #define ONES 0x0101010101010101ull
 static uint64_t committed8(uint64_t w) { return (w >> 1) & ~w & ONES; }   // state bits == 2
@@ -577,11 +668,29 @@ static uint64_t src8(uint64_t w, int s) {
     return (s & 2 ? hi : ~hi & ONES) & (s & 1 ? lo : ~lo & ONES);
 }
 
+#endif
+
 uint64_t plat_win_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int flags) {
     uint64_t i0, i1;
     if (!max || !n) return 0;
     if (!range(addr, n, &i0, &i1)) return UINT64_MAX;
     uint64_t t0 = plat_now_ns(), got = 0;
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+    typedef uint64_t MarkWord __attribute__((may_alias));
+    for (uint64_t i = i0; i < i1 && got < max;) {
+        if (!(i & 7) && i + 8 <= i1 &&
+            !__atomic_load_n((const MarkWord *)(W.dirty + i), __ATOMIC_RELAXED)) {
+            i += 8;
+            continue;
+        }
+        uint8_t *mark = W.dirty + i;
+        if (__atomic_load_n(mark, __ATOMIC_RELAXED) &&
+            ((flags & PLAT_WIN_PEEK) ? __atomic_load_n(mark, __ATOMIC_ACQUIRE)
+                                    : __atomic_exchange_n(mark, 0, __ATOMIC_ACQUIRE)))
+            pages[got++] = W.base + i * PG;
+        ++i;
+    }
+#else
     int peek = flags & PLAT_WIN_PEEK, any_protect = 0;
     int pinned = __atomic_load_n(&W.n_pinned, __ATOMIC_RELAXED) != 0;
     lock();
@@ -689,6 +798,7 @@ uint64_t plat_win_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
         }
     }
     unlock();
+#endif
     count(&W.queries, 1);
     count(&W.query_ns, (int64_t)(plat_now_ns() - t0));
     return got;
@@ -704,11 +814,18 @@ static int touch_commit(uint64_t addr) {
     uint64_t lo = addr & ~(W.chunk - 1), hi = lo + W.chunk;
     if (lo < W.base) lo = W.base;
     if (hi > W.end) hi = W.end;
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+    if (!ps5_win_touch_tables(lo, hi)) return 0;
+#endif
     uint64_t h0 = hidx(lo), h1 = hidx(hi - 1) + 1;
     arm(h0, h1, 1);
     host_commit(h0, h1);
     // Pages of the chunk that host_commit could not back stay pending; the faulting one decides
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+    return (hs_get(hidx(addr)) & H_BACKED) != 0;
+#else
     return (hs_get(hidx(addr)) & H_BACKED) != 0 && apply(h0, h1, 0);
+#endif
 }
 
 // The library's own faults: 1 when the access may run again.
@@ -721,7 +838,15 @@ static int own_fault(const CkFault *f) {
     if (!(p & (write ? PLAT_WIN_W : PLAT_WIN_R))) return 0;   // the guest's protection forbids it: a real fault
     if (!(hs_get(h) & H_BACKED)) {
         lock();
-        int ok = (hs_get(h) & H_BACKED) || ((ps_get(i) & P_PENDING) && touch_commit(f->addr));
+        int ok;
+        if (hs_get(h) & H_BACKED) {
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+            const uint8_t now = ps_get(i);
+            ok = st_of(now) == PLAT_WIN_COMMITTED && (prot_of(now) & (write ? PLAT_WIN_W : PLAT_WIN_R)) ? 2 : 0;
+#else
+            ok = 1;
+#endif
+        } else ok = (ps_get(i) & P_PENDING) && touch_commit(f->addr);
         unlock();
         count(ok ? &W.touch_faults : &W.touch_fail, 1);
         return ok;
@@ -740,11 +865,15 @@ static int own_fault(const CkFault *f) {
     }
     // The host page allows it by now: another thread made it valid between the fault and here
     int want_now = want(h);
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+    return (want_now & (write ? CK_W : CK_R)) ? 2 : 0;
+#else
     return (want_now & (write ? CK_W : CK_R)) != 0;
+#endif
 }
 
 int ck_win_fault(CkFault *f) {
-    int ok = W.state > 0 && own_fault(f);
+    int ok = W.state > 0 ? own_fault(f) : 0;
     if (!ok) {
         int (*hook)(const PlatWinFault *) = W.access_hook;
         if (!hook) return 0;
@@ -755,7 +884,11 @@ int ck_win_fault(CkFault *f) {
     }
     void (*rh)(uint64_t *) = W.resume_hook;
     if (rh && f->resume) rh(f->resume);
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+    return ok ? ok : 2;
+#else
     return 1;
+#endif
 }
 
 void ck_win_resumed(uint64_t *pc) {
@@ -773,6 +906,9 @@ int plat_win_kernel_access(uint64_t addr, uint64_t n, int write) {
     for (uint64_t i = i0; i < i1 && ok; i++) ok = st_of(W.ps[i]) == PLAT_WIN_COMMITTED && (prot_of(W.ps[i]) & need);
     if (ok) {
         uint64_t h0 = h_of(i0), h1 = h_of(i1 - 1) + 1;
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+        ok = host_commit(h0, h1);
+#else
         if (!write) arm(h0, h1, 1);
         ok = host_commit(h0, h1);
         if (write) {
@@ -784,6 +920,7 @@ int plat_win_kernel_access(uint64_t addr, uint64_t n, int write) {
             for (uint64_t i = i0; i < i1; i++) __atomic_store_n(&W.dirty[i], (uint8_t)1, __ATOMIC_RELEASE);
         }
         if (!apply(h0, h1, 0)) ok = 0;
+#endif
     }
     unlock();
     return ok;
@@ -811,10 +948,75 @@ int plat_win_read(void *dst, uint64_t addr, size_t n) {
         while (e < end && ((hs_get(hidx(e)) & H_BACKED) != 0) == backed) e += PG;
         if (e > end) e = end;
         if (!backed) memset(out, 0, (size_t)(e - a));
+#ifdef __PROSPERO__
+        else if (!ps5_read_backed(a, out, (size_t)(e - a))) return 0;
+#else
         else if (!plat_mem_read(a, out, (size_t)(e - a))) return 0;
+#endif
         out += e - a;
         a = e;
     }
+    return 1;
+}
+
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+static const char *import_check(uint64_t addr, uint64_t n, uint64_t payload, uint64_t bytes) {
+    uint64_t first, end;
+    if ((addr | n) & (W.hpg - 1) || !range(addr, n, &first, &end)) return "invalid-host-span";
+    if (payload < addr || payload - addr >= n || !bytes || bytes > n - (payload - addr))
+        return "invalid-payload";
+    const uint64_t lo = gidx(payload), hi = gidx(payload + bytes - 1) + 1;
+    if (h_of(lo) != h_of(first) || h_of(hi - 1) != h_of(end - 1))
+        return "padding-has-unused-host-pages";
+    for (uint64_t i = first; i < end; i++) {
+        const uint8_t page = W.ps[i];
+        if (i >= lo && i < hi) {
+            if (st_of(page) != PLAT_WIN_COMMITTED || (prot_of(page) & PLAT_WIN_RW) != PLAT_WIN_RW)
+                return "payload-not-committed-rw";
+        }
+    }
+    return NULL;
+}
+
+const char *plat_win_import_hold(uint64_t addr, uint64_t n, uint64_t payload, uint64_t bytes, int probe) {
+    lock();
+    const char *why = import_check(addr, n, payload, bytes);
+    if (!why && !probe) {
+        const uint64_t h0 = hidx(addr), h1 = hidx(addr + n - 1) + 1;
+        ImportPayload *record = malloc(sizeof *record);
+        if (!record) why = "payload-reference-allocation-failed";
+        else if (!host_commit(h0, h1)) why = "direct-backing-failed";
+        else if (!ck_os_pin(addr, n)) why = "backing-reference-failed";
+        else {
+            *record = (ImportPayload){gidx(payload), gidx(payload + bytes - 1) + 1, imports};
+            imports = record;
+            for (uint64_t h = h0; h < h1; h++) hs_set(h, H_PINNED, 0);
+        }
+        if (why) free(record);
+    }
+    unlock();
+    return why;
+}
+
+void plat_win_import_release(uint64_t addr, uint64_t n, uint64_t payload, uint64_t bytes) {
+    lock();
+    const uint64_t first = gidx(payload), end = gidx(payload + bytes - 1) + 1;
+    ImportPayload **at = &imports;
+    while (*at && ((*at)->first != first || (*at)->end != end)) at = &(*at)->next;
+    if (!*at) abort();
+    ImportPayload *record = *at;
+    *at = record->next;
+    free(record);
+    ck_os_unpin(addr, n);
+    for (uint64_t h = hidx(addr), end = hidx(addr + n - 1) + 1; h < end; h++)
+        if (!ck_os_pinned(haddr(h))) hs_set(h, 0, H_PINNED);
+    unlock();
+}
+
+#else
+static int pin_pages_ok(uint64_t i0, uint64_t i1) {
+    for (uint64_t i = i0; i < i1; i++)
+        if (st_of(W.ps[i]) != PLAT_WIN_COMMITTED) return 0;
     return 1;
 }
 
@@ -822,8 +1024,7 @@ int plat_win_gpu_pin(uint64_t addr, uint64_t n) {
     uint64_t i0, i1;
     if (!range(addr, n, &i0, &i1)) return 0;
     lock();
-    int ok = 1;
-    for (uint64_t i = i0; i < i1 && ok; i++) ok = st_of(W.ps[i]) == PLAT_WIN_COMMITTED;
+    int ok = pin_pages_ok(i0, i1);
     if (ok) {
         uint64_t g = W.os.pin_grain, a0 = (W.base + i0 * PG) & ~(g - 1), a1 = ((W.base + i1 * PG) + g - 1) & ~(g - 1);
         if (a0 < W.base) a0 = W.base;
@@ -847,6 +1048,8 @@ int plat_win_gpu_pin(uint64_t addr, uint64_t n) {
     unlock();
     return ok;
 }
+
+#endif
 
 int plat_win_gpu_pinned_any(uint64_t addr, uint64_t n) {
     uint64_t i0, i1;

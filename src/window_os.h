@@ -45,7 +45,7 @@ int ck_os_commit(uint64_t h, uint64_t n, int prot);
 // Host pages [h, h + n): memory given back, inaccessible; they must read zero when committed again. A backend whose
 // memory comes in bigger pieces (PS5's units) may zero and keep a piece that is only partly inside.
 int ck_os_decommit(uint64_t h, uint64_t n);
-// Host pages [h, h + n), all committed: protection prot (PS5 keeps the GPU bits of pinned units on top).
+// Host pages [h, h + n), all committed: protection prot. The PS5 caller excludes held pages.
 int ck_os_protect(uint64_t h, uint64_t n, int prot);
 // Installs the process's access-fault handler, which hands every access fault to ck_win_fault (below) before anything
 // else of the backend, and goes on to the old interface's hooks and the crash hook when ck_win_fault returns 0.
@@ -56,10 +56,13 @@ int ck_os_watch(uint64_t addr, uint64_t n, int on);
 // OSWATCH: sets dirty[i] = 1 for every page i (from addr) of [addr, addr + n) the OS saw written since the last call,
 // and resets the OS's state for them. dirty is the dirty table's byte for addr.
 int ck_os_watch_collect(uint64_t addr, uint64_t n, uint8_t *dirty);
-// The GPU is about to be given [addr, addr + n) (pin_grain aligned, every host page committed): keep it for good (PS5:
-// mark the units pinned, so their GPU access survives protection changes and decommit zeroes them in place). Nothing
-// to do on the other hosts.
+// The GPU is about to be given [addr, addr + n) (pin_grain aligned, every host page backed). PS5 keeps the unit
+// and its GPU access until all its import references retire. The other hosts need no extra OS operation.
 int ck_os_pin(uint64_t addr, uint64_t n);
+#if defined(__PROSPERO__) || defined(CK_PS5_WINDOW_HOST)
+void ck_os_unpin(uint64_t addr, uint64_t n);
+int ck_os_pinned(uint64_t addr);
+#endif
 // Bytes of [addr, addr + n) resident; UINT64_MAX when unknown.
 uint64_t ck_os_resident(uint64_t addr, uint64_t n);
 // The memfd behind the window, -1 when none.

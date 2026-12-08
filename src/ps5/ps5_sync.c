@@ -17,7 +17,9 @@
 #include <ps5platform/kernel.h>
 
 #include "platform.h"
+#include "ps5_fault_sync.h"
 #include "ps5_int.h"
+#include "ps5_cpu_profile.h"
 
 int _umtx_op(void *obj, int op, u_long val, void *uaddr, void *uaddr2);
 
@@ -81,19 +83,25 @@ void plat_sleep_ns(uint64_t ns) {
         // absolute CLOCK_MONOTONIC time computed from this clock, which drifts from it by the counter's rate error)
         uint64_t rel = ns - PLAT_SPIN_NS;
         struct timespec ts = {(time_t)(rel / 1000000000u), (long)(rel % 1000000000u)};
+        const unsigned previous = ps5_cpu_enter(PS5_CPU_WAIT);
         while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+        ps5_cpu_leave(previous);
     }
     while (plat_now_ns() < end) sched_yield();
 }
 
 void plat_wait_ns(uint64_t ns) {
     struct timespec ts = {(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)};
+    const unsigned previous = ps5_cpu_enter(PS5_CPU_WAIT);
     while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+    ps5_cpu_leave(previous);
 }
 
 void plat_sleep_ms(uint32_t ms) {
     struct timespec ts = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000};
+    const unsigned previous = ps5_cpu_enter(PS5_CPU_WAIT);
     while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+    ps5_cpu_leave(previous);
 }
 
 // ---- locks: a reader-writer lock in one 32-bit word, zero when free (darwin_sync.c's).
@@ -105,8 +113,20 @@ void plat_sleep_ms(uint32_t ms) {
 #define LK_SPINS 64
 
 // FreeBSD's futex: sleeps while the 4 bytes at w equal value (process-private). 0 when woken or the word had changed.
+static inline int umtx_wait_raw(volatile uint32_t *w, uint32_t value, const struct timespec *ts) {
+    return _umtx_op((void *)w, UMTX_OP_WAIT_UINT_PRIVATE, value,
+                    ts ? (void *)(uintptr_t)sizeof *ts : NULL, (void *)ts);
+}
+
 static int umtx_wait(volatile uint32_t *w, uint32_t value, const struct timespec *ts) {
-    return _umtx_op((void *)w, UMTX_OP_WAIT_UINT_PRIVATE, value, ts ? (void *)(uintptr_t)sizeof *ts : NULL, (void *)ts);
+    const unsigned previous = ps5_cpu_enter(PS5_CPU_WAIT);
+    const int result = umtx_wait_raw(w, value, ts);
+    if (previous) {
+        const int saved_errno = errno;
+        ps5_cpu_leave(previous);
+        errno = saved_errno;
+    }
+    return result;
 }
 
 static void sync_wait(volatile uint32_t *w, uint32_t value) { umtx_wait(w, value, NULL); }
@@ -124,9 +144,10 @@ static void sync_wake_one(volatile uint32_t *w) { _umtx_op((void *)w, UMTX_OP_WA
 static inline volatile uint32_t *lk(PlatMutex *m) { return (volatile uint32_t *)&m->p; }
 
 // Sets the sleeper bit on s and sleeps while the word still equals the result.
-static void lk_sleep(volatile uint32_t *w, uint32_t s) {
+static inline __attribute__((always_inline)) void lk_sleep(volatile uint32_t *w, uint32_t s, int profile) {
     if (!(s & LK_S) && !__atomic_compare_exchange_n(w, &s, s | LK_S, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
-    sync_wait(w, s | LK_S);
+    if (profile) sync_wait(w, s | LK_S);
+    else umtx_wait_raw(w, s | LK_S, NULL);
 }
 
 static void lk_wake(volatile uint32_t *w) {
@@ -211,34 +232,38 @@ int plat_lock_report(int holds, char *buf, int size) {
     return k;
 }
 
-static inline __attribute__((always_inline)) void lock_at(PlatMutex *m, uintptr_t ra) {
+static inline __attribute__((always_inline)) void lock_at(PlatMutex *m, uintptr_t ra, int profile) {
     volatile uint32_t *w = lk(m);
     uint64_t t0 = 0;
     for (int spin = 0;; spin++) {
         uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED);
         if (!(s & (LK_W | LK_R))) {
             if (__atomic_compare_exchange_n(w, &s, s | LK_W, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-                if (t0) lp_add(lp, m, t0, ra);
-                if (lp_on > 0) lh_push(m, ra);
+                if (profile && t0) lp_add(lp, m, t0, ra);
+                if (profile && lp_on > 0) lh_push(m, ra);
                 return;
             }
             continue;
         }
-        if (!spin) t0 = lp_begin();
+        if (profile && !spin) t0 = lp_begin();
         if (spin < LK_SPINS) plat_pause();
-        else lk_sleep(w, s);
+        else lk_sleep(w, s, profile);
     }
 }
 
-void plat_mutex_lock(PlatMutex *m) { lock_at(m, (uintptr_t)__builtin_return_address(0)); }
-void plat_mutex_lock_from(PlatMutex *m, uintptr_t ra) { lock_at(m, ra); }
+void plat_mutex_lock(PlatMutex *m) { lock_at(m, (uintptr_t)__builtin_return_address(0), 1); }
+void plat_mutex_lock_from(PlatMutex *m, uintptr_t ra) { lock_at(m, ra, 1); }
+void ps5_fault_mutex_lock(PlatMutex *m) { lock_at(m, 0, 0); }
 
-void plat_mutex_unlock(PlatMutex *m) {
+static inline __attribute__((always_inline)) void unlock(PlatMutex *m, int profile) {
     volatile uint32_t *w = lk(m);
     uint32_t s = __atomic_fetch_and(w, ~LK_W, __ATOMIC_RELEASE);
-    if (lp_on > 0) lh_pop(m, (s & LK_S) != 0);
+    if (profile && lp_on > 0) lh_pop(m, (s & LK_S) != 0);
     if (s & LK_S) lk_wake(w);
 }
+
+void plat_mutex_unlock(PlatMutex *m) { unlock(m, 1); }
+void ps5_fault_mutex_unlock(PlatMutex *m) { unlock(m, 0); }
 
 int plat_mutex_trylock_shared(PlatMutex *m) {
     volatile uint32_t *w = lk(m);
@@ -262,7 +287,7 @@ void plat_mutex_lock_shared(PlatMutex *m) {
         }
         if (!spin) t0 = lp_begin();
         if (spin < LK_SPINS) plat_pause();
-        else lk_sleep(w, s);
+        else lk_sleep(w, s, 1);
     }
 }
 

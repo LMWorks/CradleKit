@@ -74,7 +74,12 @@ static const char *ram_dir_env;
 
 const char *ps5_root(void) { return root_dir; }
 int ps5_readonly(void) { return 1; }
-void ps5_back_for_syscall(const void *buf, size_t n) { (void)buf, (void)n; }
+static int syscall_writes;
+void ps5_back_for_syscall(const void *buf, size_t n, int write) {
+    (void)buf;
+    (void)n;
+    syscall_writes = write;
+}
 const char *ps5_getenv(const char *suffix) { return strcmp(suffix, "PS5_RAM_DIR") ? NULL : ram_dir_env; }
 const char *ps5_app(void) { return "cradlekit-test"; }
 
@@ -196,9 +201,12 @@ static void open_files(void) {
     T_CHECK(ps5_ram_create("profile/f.bin", &err) == NULL);
     T_EQ_U64(err, PLAT_FS_EXISTS);
     if (!f) return;
+    syscall_writes = -1;
     T_EQ_U64(ps5_ram_pwrite(f, "0123456789", 10, 100), 10);   // a hole before it reads zero
+    T_EQ_U64(syscall_writes, 0);
     char buf[16] = {0};
     T_EQ_U64(ps5_ram_pread(f, buf, 4, 98), 4);
+    T_EQ_U64(syscall_writes, 1);
     T_CHECK(!memcmp(buf, "\0\0" "01", 4));
     T_EQ_U64(ps5_ram_pread(f, buf, 16, 110), 0);   // at the end
     T_EQ_U64(ps5_ram_set_size(f, 104), PLAT_FS_OK);

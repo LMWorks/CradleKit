@@ -120,8 +120,7 @@ extern "C" uint32_t cg_display_pick(const CgDisplayMode *modes, uint32_t n, uint
 // ---- off the console
 
 extern "C" uint64_t cg_ps5_radv_region_linked(void) { return 0; }
-extern "C" int cg_ps5_region_check(int old_window) {
-    (void)old_window;
+extern "C" int cg_ps5_region_check(void) {
     return 1;
 }
 extern "C" int cg_ps5_driver_env_apply(CgApplyReport *report) {

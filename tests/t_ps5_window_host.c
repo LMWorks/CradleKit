@@ -1,24 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // New for CradleKit.
 // The PS5 guest window's primitives (src/ps5/ps5_window.c) under the window's core (src/window.c), run on macOS over a
-// stand-in of the console's calls: direct memory is a shared memory object (allocated in 64 KiB blocks, filled with
+// stand-in of the console's calls: direct memory is an unlinked temporary file (allocated in 64 KiB blocks, filled with
 // 0xa5 at each allocation as the console hands back what the memory last held), sceKernelMapDirectMemory maps it,
 // sceKernelReserveVirtualRange and ps5_vrange_* are PROT_NONE mappings, sceKernelMprotect is mprotect (its GPU bits kept
 // in a table for the checks). Both files are included with their exported names changed, so the host's own backend
 // (src/darwin, linked in) is not involved; a SIGSEGV/SIGBUS handler hands faults to ps5_win_fault as ps5_mem.c's does.
-// What it covers: the layout (the window up to 0xFC_0000_0000, the refusal while the old plat_mem_* window is reserved
-// or while the image's dirty table is outside .lazybss), the tables backed by faults (the image's dirty table, left
-// reserved by ps5_gametext.c, included; a mark above the limit too), units
-// zeroed before they are placed, eager and first-touch commits, decommit reading zero (whole units given back, partial
-// ones zeroed in place), protection per 16 KiB host page, GPU pins keeping their bits and their memory, kernel access
-// before read(), the MARKS and PROTECT sources, residency. Not the console's kernel: that is tests/t_ps5_window.c.
-// Elsewhere (the console, Linux, Windows) main returns 0.
+// Covers reservation and lazy table backing, mixed 4 KiB guest permissions, overlapping imports,
+// rollback, syscall backing, and mark consumption. The checks model the kernel calls.
+
 #if defined(__APPLE__) && !defined(__PROSPERO__)
 #define _DARWIN_C_SOURCE
+#define CK_PS5_WINDOW_HOST
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -52,7 +50,8 @@
 #define plat_win_kernel_access t5_plat_win_kernel_access
 #define plat_win_read t5_plat_win_read
 #define plat_win_readable t5_plat_win_readable
-#define plat_win_gpu_pin t5_plat_win_gpu_pin
+#define plat_win_import_hold t5_plat_win_import_hold
+#define plat_win_import_release t5_plat_win_import_release
 #define plat_win_gpu_pinned_any t5_plat_win_gpu_pinned_any
 #define plat_win_stats t5_plat_win_stats
 #define plat_win_resident t5_plat_win_resident
@@ -71,6 +70,8 @@
 #define ck_os_watch t5_ck_os_watch
 #define ck_os_watch_collect t5_ck_os_watch_collect
 #define ck_os_pin t5_ck_os_pin
+#define ck_os_pinned t5_ck_os_pinned
+#define ck_os_unpin t5_ck_os_unpin
 #define ck_os_resident t5_ck_os_resident
 #define ck_os_memfd t5_ck_os_memfd
 
@@ -123,15 +124,21 @@ static int32_t sceKernelAllocateDirectMemory(int64_t lo, int64_t hi, size_t len,
     }
     return -1;
 }
+static int64_t fail_release_start = -1;
 static int32_t sceKernelReleaseDirectMemory(int64_t start, size_t len) {
+    if (start == fail_release_start) return -1;
     uint64_t i = (uint64_t)start / BLK, n = (len + BLK - 1) / BLK;
     memset(blk_used + i, 0, (size_t)n);
     blocks_live -= (int64_t)n;
     return 0;
 }
+static uint64_t fail_map_at;
+static uint64_t fail_restore_at;
+static uint64_t fail_unmap_at;
 static int32_t sceKernelMapDirectMemory(void **addr, size_t len, int prot, int flags, int64_t start, size_t align) {
     (void)align;
     int fixed = flags & PS5_KERNEL_MAP_FIXED;
+    if (fixed && fail_map_at && (uintptr_t)*addr == fail_map_at) return -1;
     void *p = mmap(fixed ? *addr : NULL, len, host_prot(prot), MAP_SHARED | (fixed ? MAP_FIXED : 0), dm_fd, start);
     if (p == MAP_FAILED) return -1;
     if (fixed) maps_fixed++, track((uint64_t)(uintptr_t)p, len, prot);
@@ -139,10 +146,13 @@ static int32_t sceKernelMapDirectMemory(void **addr, size_t len, int prot, int f
     *addr = p;
     return 0;
 }
-static int32_t sceKernelMunmap(void *a, size_t len) { return munmap(a, len) ? -1 : 0; }
+static int32_t sceKernelMunmap(void *a, size_t len) {
+    return (uintptr_t)a == fail_unmap_at || munmap(a, len) ? -1 : 0;
+}
+static int ps5_vrange_reserve(size_t bytes, void *hint, size_t alignment, void **base);
 static int32_t sceKernelReserveVirtualRange(void **addr, size_t len, int flags, size_t align) {
-    (void)align;
-    if (!(flags & PS5_KERNEL_MAP_FIXED)) return -1;
+    if (!(flags & PS5_KERNEL_MAP_FIXED)) return ps5_vrange_reserve(len, *addr, align, addr);
+    if ((uintptr_t)*addr == fail_restore_at) return -1;
     void *p = mmap(*addr, len, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
     if (p == MAP_FAILED) return -1;
     track((uint64_t)(uintptr_t)p, len, 0);
@@ -161,7 +171,9 @@ static int vm_fixed(uint64_t at, uint64_t len) {   // PROT_NONE at exactly at, r
     mach_vm_protect(mach_task_self(), a, len, FALSE, VM_PROT_NONE);
     return 0;
 }
-static int ps5_vrange_reserve_at(void *address, size_t bytes) { return vm_fixed((uint64_t)(uintptr_t)address, bytes); }
+static int ps5_vrange_reserve_at(void *address, size_t bytes) {
+    return (uintptr_t)address == fail_restore_at ? PS5_SHM_NO_PLACE : vm_fixed((uint64_t)(uintptr_t)address, bytes);
+}
 static int ps5_vrange_reserve(size_t bytes, void *hint, size_t alignment, void **base) {
     (void)hint;
     uint8_t *p = mmap(NULL, bytes + alignment, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -175,10 +187,6 @@ static int ps5_vrange_reserve(size_t bytes, void *hint, size_t alignment, void *
 static int ps5_vrange_release(void *base, size_t bytes) { return munmap(base, bytes); }
 
 // ---- the rest of the backend, stood in for
-static int env_protect = 1;
-static int old_window;   // ps5_mem.c's old window reserved (a title without PLAT_WIN_CFG_PS5_NO_OLD_WINDOW)
-const char *ps5_getenv(const char *suffix) { return !strcmp(suffix, "WIN_PROTECT") && env_protect ? "1" : NULL; }
-int ps5_window_reserved(void) { return old_window; }
 // ps5_gametext.c's part: the image's dirty table (defined below) left reserved in .lazybss; lazy_state -1 stands for a
 // table linked in .bss
 static int lazy_state = 1, lazy_reserved;
@@ -188,6 +196,7 @@ void ps5_fault_install(void) { fault_install_here(); }
 
 #include "../src/window.c"
 #include "../src/ps5/ps5_window.c"
+#include "../src/ps5/ps5_stack.c"
 
 // The image's table, as a title's plat_config.c or src/window_table.c defines it (Mach-O zerofill here)
 PLAT_WIN_DIRTY_TABLE(PLAT_WIN_DEFAULT_SPAN);
@@ -203,6 +212,22 @@ int ps5_lazy_table(uint64_t *lo, uint64_t *hi) {
 // ---- faults: ps5_mem.c's order, reduced to the new window; a probe that faults for good jumps back
 static sigjmp_buf probe_jb;
 static volatile int probing, faults_seen;
+static Ps5FaultRetry retries[PS5_FAULT_RETRY_SLOTS];
+typedef struct {
+    uint32_t tid;
+    uint64_t addr;
+    int succeeded;
+} RetryContender;
+static unsigned retry_start;
+
+static void *claim_retry_slot(void *arg) {
+    RetryContender *test = arg;
+    while (!__atomic_load_n(&retry_start, __ATOMIC_ACQUIRE)) sched_yield();
+    test->succeeded = ps5_fault_retry(retries, test->tid, test->addr, 0);
+    return NULL;
+}
+
+static volatile uintptr_t injected_addr;
 static void handler(int sig, siginfo_t *si, void *uc) {
     ucontext_t *u = uc;
     int access = 0;
@@ -210,19 +235,40 @@ static void handler(int sig, siginfo_t *si, void *uc) {
     uint64_t esr = (uint64_t)u->uc_mcontext->__es.__esr, ec = (esr >> 26) & 0x3f;
     access = (ec == 0x20 || ec == 0x21) ? 8 : ((ec == 0x24 || ec == 0x25) && (esr & (1u << 6))) ? 1 : 0;
     uint64_t pc = (uint64_t)__darwin_arm_thread_state64_get_pc(u->uc_mcontext->__ss);
+    uint64_t sp = (uint64_t)__darwin_arm_thread_state64_get_sp(u->uc_mcontext->__ss);
 #else
     access = (u->uc_mcontext->__es.__err & 2) ? 1 : 0;
     uint64_t pc = (uint64_t)u->uc_mcontext->__ss.__rip;
+    uint64_t sp = (uint64_t)u->uc_mcontext->__ss.__rsp;
 #endif
     uint64_t resume = pc;
     faults_seen++;
-    if (ps5_win_fault((uint64_t)(uintptr_t)si->si_addr, access, pc, 0, &resume)) return;
+    uint64_t addr = (uintptr_t)si->si_addr;
+    if (sig == SIGSEGV && injected_addr) {
+        addr = injected_addr;
+        injected_addr = 0;
+        access = 1;
+    }
+    uint64_t tid;
+    pthread_threadid_np(NULL, &tid);
+    int handled = ps5_stack_fault(addr, access, (uint32_t)tid);
+    if (!handled) {
+        uint64_t ret = 0;
+        mach_vm_size_t got;
+        if (addr - sp >= sizeof ret)
+            mach_vm_read_overwrite(mach_task_self(), sp, sizeof ret, (uintptr_t)&ret, &got);
+        handled = ps5_win_fault(addr, access, pc, ret, &resume);
+    }
+    if (handled && ps5_fault_retry(retries, (uint32_t)tid, addr, handled == 1)) return;
     if (probing) siglongjmp(probe_jb, 1);
     signal(sig, SIG_DFL);
 }
 static void fault_install_here(void) {
-    struct sigaction sa = {.sa_sigaction = handler, .sa_flags = SA_SIGINFO | SA_NODEFER};
-    sigemptyset(&sa.sa_mask);
+    static uint8_t alt[64 * 1024];
+    stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt};
+    sigaltstack(&ss, NULL);
+    struct sigaction sa = {.sa_sigaction = handler, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    sigfillset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
 }
@@ -248,6 +294,34 @@ static int try_read(uint64_t a, uint8_t *v) {
     return 1;
 }
 
+// A Mesa-style pthread inherits this mask and never installs an alternate stack.
+static void *foreign_store(void *p) {
+    sigset_t mask;
+    sigfillset(&mask);
+    sigdelset(&mask, SIGSEGV);
+    sigdelset(&mask, SIGSYS);
+    if (pthread_sigmask(SIG_SETMASK, &mask, NULL)) return p;
+    stack_t alt;
+    if (sigaltstack(NULL, &alt) || !(alt.ss_flags & SS_DISABLE)) return p;
+    lock();
+    // Darwin uses SIGBUS for these VM mappings. Inject the PS5-style SIGSEGV first
+    // with Mesa's exact mask, then exercise a real Darwin access fault on the next unit.
+    injected_addr = (uintptr_t)p;
+    if (raise(SIGSEGV) || injected_addr) {
+        unlock();
+        return p;
+    }
+    *(volatile uint8_t *)p = 0x37;
+    sigdelset(&mask, SIGBUS);
+    if (pthread_sigmask(SIG_SETMASK, &mask, NULL)) {
+        unlock();
+        return p;
+    }
+    *((volatile uint8_t *)p + BLK) = 0x38;
+    unlock();
+    return NULL;
+}
+
 #define KB 1024ull
 #define MB (1024 * KB)
 #define GB (1024 * MB)
@@ -261,17 +335,19 @@ static int all_zero(uint64_t a, uint64_t n) {
         if (((volatile uint8_t *)(uintptr_t)a)[i]) return 0;
     return 1;
 }
-static int unit_backed(uint64_t a) { return (upeek(a & ~(UNIT - 1)) & U_BACKED) != 0; }
+static int unit_backed(uint64_t a) { return (ustate(upeek(a & ~(UNIT - 1))) & U_BACKED) != 0; }
 
 int main(void) {
-    char name[] = "/ck-ps5w-XXXXXX";
-    snprintf(name + 9, 7, "%06d", (int)(getpid() % 1000000));
-    dm_fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    char name[1024];
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp) tmp = "/tmp";
+    if (snprintf(name, sizeof name, "%s/ck-ps5w-XXXXXX", tmp) >= (int)sizeof name) return 1;
+    dm_fd = mkstemp(name);
     if (dm_fd < 0) {
-        perror("shm_open");
+        perror("mkstemp");
         return 1;
     }
-    shm_unlink(name);
+    unlink(name);
     if (ftruncate(dm_fd, (off_t)FAKE_DM)) {
         perror("ftruncate");
         return 1;
@@ -281,10 +357,6 @@ int main(void) {
 
     // 0. refused: with the old plat_mem_* window reserved (never both on the console), and a window past 0xFC_0000_0000
     const char *why = NULL;
-    old_window = 1;
-    T_CHECK(!ck_os_reserve(PLAT_WIN_DEFAULT_BASE, 496 * GB, &why) && strstr(why, "never both") &&
-            strstr(why, "PLAT_WIN_CFG_PS5_NO_OLD_WINDOW"));
-    old_window = 0;
     T_CHECK(!ck_os_reserve(PLAT_WIN_DEFAULT_BASE, 512 * GB, &why) && strstr(why, "0xFC_0000_0000"));
     lazy_state = -1;   // a title whose linker script left the table in .bss
     T_CHECK(!ck_os_reserve(PLAT_WIN_DEFAULT_BASE, 496 * GB, &why) && strstr(why, ".lazybss"));
@@ -317,12 +389,9 @@ int main(void) {
     T_CHECK(P.t[1].shift == 12 && P.t[2].shift == 12 && P.t[3].shift == 14 && P.t[0].shift == 16);
     T_EQ_U64(P.parts, 0);                         // nothing backed until touched
     CkOsInfo o;
-    env_protect = 0;
     ck_os_info(&o);
     T_CHECK(!(o.sources & CK_SRC_PROTECT) && o.default_source == PLAT_WIN_SRC_MARKS && o.pin_grain == 65536);
-    env_protect = 1;
     ck_os_info(&o);
-    T_CHECK(o.sources & CK_SRC_PROTECT);
     T_CHECK(!ck_os_reserve(B, plat_win_limit() - B, &why));   // once only
 
     // 2. eager commit: one unit, zeroed before it was placed (the allocation was filled with 0xa5)
@@ -413,25 +482,67 @@ int main(void) {
     T_CHECK(plat_win_protect(hb - PG, PG, PLAT_WIN_R));
     T_EQ_U64(kp(hb - 16 * KB), PS5_KERNEL_PROT_CPU_READ);
 
-    // 8. GPU pins: the unit keeps the GPU's bits through protection changes and its memory through a decommit
-    uint64_t g0 = r + 24 * MB;
-    T_CHECK(plat_win_commit(g0, 128 * KB, PLAT_WIN_RW, PLAT_WIN_EAGER));
-    memset((void *)(uintptr_t)g0, 0x22, 128 * KB);
-    T_CHECK(plat_win_gpu_pin(g0 + 4 * KB, 8 * KB));   // rounded out to its unit
-    T_EQ_U64(P.pinned, 1);
-    T_CHECK(plat_win_gpu_pinned_any(g0, PG) && !plat_win_gpu_pinned_any(g0 + 64 * KB, PG));
-    for (int k = 0; k < 4; k++) T_EQ_U64(kp(g0 + k * 16 * KB), CRW | GRW);
-    T_EQ_U64(kp(g0 + 64 * KB), CRW);
-    T_CHECK(plat_win_protect(g0, 16 * KB, PLAT_WIN_R));
-    T_EQ_U64(kp(g0), PS5_KERNEL_PROT_CPU_READ | GRW);
-    units = P.units;
-    T_CHECK(plat_win_decommit(g0, 128 * KB));
-    T_EQ_U64(P.units, units - 1);      // the second unit given back, the pinned one kept
-    T_CHECK(unit_backed(g0) && !unit_backed(g0 + 64 * KB));
-    for (int k = 0; k < 4; k++) T_EQ_U64(kp(g0 + k * 16 * KB), GRW);
-    T_CHECK(plat_win_commit(g0, 64 * KB, PLAT_WIN_RW, 0));
-    T_EQ_U64(kp(g0), CRW | GRW);
-    T_CHECK(all_zero(g0, 64 * KB));
+    // Import a lazy range spanning two units and a second payload sharing the first host page.
+    const uint64_t g0 = r + 24 * MB;
+    const uint64_t page = 16 * KB;
+    T_CHECK(plat_win_commit(g0 + PG, 128 * KB - PG, PLAT_WIN_RW, PLAT_WIN_ON_TOUCH));
+    T_EQ_U64(plat_win_resident(g0, 128 * KB), 0);
+    T_CHECK(plat_win_import_hold(g0, page * 2, g0 + PG, PG, 1) != NULL);
+    fail_map_at = g0 + 64 * KB;
+    T_CHECK(plat_win_import_hold(g0, 128 * KB, g0 + PG, 128 * KB - PG, 0) != NULL);
+    T_EQ_U64(P.pinned, 0);
+    T_EQ_U64(plat_win_resident(g0, 128 * KB), 0);
+    fail_map_at = 0;
+    T_CHECK(!plat_win_import_hold(g0, 128 * KB, g0 + PG, 128 * KB - PG, 0));
+    T_EQ_U64(P.pinned, 2);
+    T_EQ_U64(plat_win_resident(g0, 128 * KB), 128 * KB);
+    T_EQ_U64(plat_win_state(g0, NULL, NULL), PLAT_WIN_RESERVED);
+    *(uint8_t *)(uintptr_t)(g0 + PG) = 0x22;
+
+    T_CHECK(!sceKernelMprotect((void *)(uintptr_t)g0, page, CRW | PS5_KERNEL_PROT_GPU_READ));
+    const uint64_t calls = P.prot_calls;
+    T_CHECK(!plat_win_import_hold(g0, page, g0 + PG, PG, 0));
+    T_CHECK(plat_win_commit(g0, PG, PLAT_WIN_RW, PLAT_WIN_EAGER));
+    T_CHECK(!plat_win_protect(g0 + 2 * PG, PG, PLAT_WIN_R));
+    T_CHECK(!plat_win_decommit(g0 + 2 * PG, PG));
+    T_EQ_U64(kp(g0), CRW | PS5_KERNEL_PROT_GPU_READ);
+    T_EQ_U64(P.prot_calls, calls);
+    plat_win_import_release(g0, 128 * KB, g0 + PG, 128 * KB - PG);
+    uint64_t rounded_lo, rounded_hi;
+    T_EQ_U64(ps5_protect_span(B - PG, 2 * PG, B, plat_win_limit(), &rounded_lo, &rounded_hi), (uint64_t)-1);
+    T_EQ_U64(ps5_protect_span(plat_win_limit() - PG, 2 * PG, B, plat_win_limit(), &rounded_lo, &rounded_hi),
+             (uint64_t)-1);
+    T_EQ_U64(ps5_protect_span(UINT64_MAX - 15, 4, B, plat_win_limit(), &rounded_lo, &rounded_hi), (uint64_t)-1);
+    T_EQ_U64(ps5_protect_span(g0 + PG, PG, B, plat_win_limit(), &rounded_lo, &rounded_hi), 1);
+    T_EQ_U64(rounded_hi - rounded_lo, page);
+    T_CHECK(plat_win_protect(g0 + page, PG, PLAT_WIN_R));
+    T_CHECK(plat_win_decommit(g0 + page, page));
+    T_CHECK(plat_win_commit(g0 + page, page, PLAT_WIN_RW, PLAT_WIN_EAGER));
+    T_CHECK(all_zero(g0 + page, page));
+    T_EQ_U64(kp(g0), CRW | PS5_KERNEL_PROT_GPU_READ);
+    T_EQ_U64(plat_ps5_import_units(), 1);
+    *(uint8_t *)(uintptr_t)g0 = 0x35;
+    T_CHECK(plat_win_protect(g0, PG, PLAT_WIN_R));
+    T_CHECK(plat_win_decommit(g0, PG));
+    T_CHECK(plat_win_commit(g0, PG, PLAT_WIN_RW, PLAT_WIN_EAGER));
+    T_CHECK(all_zero(g0, PG));
+    T_CHECK(plat_win_release(g0, PG));
+    T_CHECK(!plat_win_release(g0 + PG, PG));
+    T_EQ_U64(kp(g0), CRW | PS5_KERNEL_PROT_GPU_READ);
+    T_EQ_U64(*(uint8_t *)(uintptr_t)(g0 + PG), 0x22);
+    plat_win_import_release(g0, page, g0 + PG, PG);
+    T_EQ_U64(P.pinned, 0);
+    T_CHECK(plat_win_protect(g0 + PG, PG, PLAT_WIN_R));
+    T_CHECK(plat_win_decommit(g0 + PG, PG));
+
+    T_CHECK(plat_win_commit(g0 + PG, PG, PLAT_WIN_RW, PLAT_WIN_EAGER));
+    T_CHECK(!plat_win_import_hold(g0, 128 * KB, g0 + PG, 128 * KB - PG, 0));
+    T_CHECK(!plat_win_import_hold(g0, page, g0 + PG, PG, 0));
+    plat_win_import_release(g0, page, g0 + PG, PG);
+    T_CHECK(!plat_win_release(g0 + PG, PG));
+    plat_win_import_release(g0, 128 * KB, g0 + PG, 128 * KB - PG);
+    T_CHECK(plat_win_decommit(g0 + PG, PG));
+    T_EQ_U64(P.pinned, 0);
 
     // 9. kernel access before read(): a first-touch page is EFAULT to the kernel until it is backed
     uint64_t k0 = r + 28 * MB;
@@ -444,14 +555,20 @@ int main(void) {
     T_CHECK(write(fds[1], msg, sizeof msg) == (ssize_t)sizeof msg);
     errno = 0;
     T_CHECK(read(fds[0], (void *)(uintptr_t)(k0 + 8 * KB), sizeof msg) < 0 && errno == EFAULT);
-    T_CHECK(ps5_win_syscall((void *)(uintptr_t)(k0 + 8 * KB), sizeof msg));
-    T_CHECK(read(fds[0], (void *)(uintptr_t)(k0 + 8 * KB), sizeof msg) == (ssize_t)sizeof msg);
+    T_CHECK(plat_win_kernel_access(k0 + 8 * KB, sizeof msg, 1));
+    const ssize_t got = read(fds[0], (void *)(uintptr_t)(k0 + 8 * KB), sizeof msg);
+    T_CHECK(got == (ssize_t)sizeof msg);
+    if (got > 0) plat_win_mark_range(k0 + 8 * KB, (uint64_t)got);
     T_CHECK(!memcmp((void *)(uintptr_t)(k0 + 8 * KB), msg, sizeof msg));
     uint64_t pages[16];
     T_EQ_U64(plat_win_written(k0, 256 * KB, pages, 16, 0), 1);   // the kernel's write marked
     T_EQ_U64(pages[0], k0 + 8 * KB);
+    void *source = (void *)(uintptr_t)(k0 + 128 * KB);
+    T_CHECK(plat_win_kernel_access((uintptr_t)source, sizeof msg, 0));
+    T_CHECK(write(fds[1], source, sizeof msg) == (ssize_t)sizeof msg);
+    T_EQ_U64(plat_win_written(k0, 256 * KB, pages, 16, 0), 0);
     close(fds[0]), close(fds[1]);
-    T_CHECK(!ps5_win_syscall(&msg, sizeof msg));   // not the window's
+    T_CHECK(!plat_win_kernel_access((uintptr_t)&msg, sizeof msg, 0));   // not the window's
 
     // 10. MARKS (the default): lifted code's stores into the table, which is backed by its first faults
     uint64_t m0 = B + 5 * GB;   // a GiB of its own: new parts of the tables
@@ -472,19 +589,8 @@ int main(void) {
     T_CHECK(faults_seen > f0 && P.parts == parts + 1);
     T_EQ_U64(plat_win_dirty_table[(d0 >> 12) & plat_win_dirty_mask], 1);
 
-    // 11. PROTECT (on here: WIN_PROTECT=1): the host page write-protected, its first write marks, the query arms again
-    T_EQ_U64(plat_win_watch(m0, MB, PLAT_WIN_SRC_PROTECT), PLAT_WIN_SRC_PROTECT);
-    uint64_t w0 = r + 4 * MB;   // the unit committed again in 5., in the tracked range
-    T_EQ_U64(plat_win_watch(w0, 64 * KB, PLAT_WIN_SRC_PROTECT), PLAT_WIN_SRC_PROTECT);
-    T_EQ_U64(kp(w0), PS5_KERNEL_PROT_CPU_READ);
-    T_CHECK(try_write(w0 + 16 * KB + 8, 9));
-    T_EQ_U64(kp(w0 + 16 * KB), CRW);
-    T_EQ_U64(kp(w0), PS5_KERNEL_PROT_CPU_READ);
-    T_EQ_U64(plat_win_written(w0, 64 * KB, pages, 16, 0), 4);   // every guest page of the host page
-    T_EQ_U64(kp(w0 + 16 * KB), PS5_KERNEL_PROT_CPU_READ);
-
     // 12. residency: the backed units of a range
-    T_EQ_U64(plat_win_resident(g0, 128 * KB), 64 * KB);
+    T_EQ_U64(plat_win_resident(g0, 128 * KB), 128 * KB);
     T_EQ_U64(plat_win_resident(B + 100 * GB, 4 * GB), 0);
     T_EQ_U64(plat_win_resident(B, plat_win_limit() - B), P.units * 64 * KB);
 
@@ -498,10 +604,111 @@ int main(void) {
 
     // 14. a fault outside the window and its tables: not the library's
     T_CHECK(!try_write(plat_win_limit() + 64 * KB, 1));
+    // An actual protection fault in logically readable, backed memory cannot spin indefinitely.
+    T_CHECK(!mprotect((void *)(uintptr_t)g0, page, PROT_NONE));
+    f0 = faults_seen;
+    T_CHECK(!try_read(g0 + 2 * PG, &v));
+    T_EQ_U64(faults_seen - f0, PS5_FAULT_RETRY_LIMIT + 1);
+    T_CHECK(!mprotect((void *)(uintptr_t)g0, page, PROT_READ | PROT_WRITE));
+
+    const uint32_t tid = 991, other = tid + PS5_FAULT_RETRY_SLOTS;
+    for (unsigned i = 0; i < PS5_FAULT_RETRY_LIMIT; ++i)
+        T_CHECK(ps5_fault_retry(retries, tid, g0, 0));
+    T_CHECK(!ps5_fault_retry(retries, tid, g0, 0));
+    T_CHECK(ps5_fault_retry(retries, other, g0, 0));
+    T_CHECK(ps5_fault_retry(retries, tid, g0 + PG, 0));
+    T_CHECK(ps5_fault_retry(retries, tid, g0 + PG, 1));
+    T_CHECK(ps5_fault_retry(retries, tid, g0 + PG, 0));
+
+    // All claims hash to the same slot. Earlier short probe chains and CAS losers failed here.
+    RetryContender contenders[24];
+    pthread_t claimers[24];
+    unsigned started = 0;
+    for (unsigned i = 0; i < sizeof claimers / sizeof claimers[0]; ++i) {
+        contenders[i] = (RetryContender){tid + (i + 2) * PS5_FAULT_RETRY_SLOTS, g0, 0};
+        if (pthread_create(&claimers[i], NULL, claim_retry_slot, &contenders[i])) break;
+        ++started;
+    }
+    T_EQ_U64(started, sizeof claimers / sizeof claimers[0]);
+    __atomic_store_n(&retry_start, 1, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < started; ++i) {
+        T_CHECK(!pthread_join(claimers[i], NULL));
+        T_CHECK(contenders[i].succeeded);
+    }
+    T_CHECK(ps5_fault_retry(retries, tid, g0, 1));   // a hole before the last claimant
+    if (started) {
+        const uint32_t tail = contenders[started - 1].tid;
+        for (unsigned count = 1; count < PS5_FAULT_RETRY_LIMIT; ++count)
+            T_CHECK(ps5_fault_retry(retries, tail, g0, 0));
+        T_CHECK(!ps5_fault_retry(retries, tail, g0, 0));
+    }
+
+    const uint64_t stack_bytes = ps5_stack_backed_bytes();
+    const uint64_t stack = (uintptr_t)ps5_stack_new(2 * MB);
+    T_CHECK(stack);
+    if (stack) {
+        T_EQ_U64(ps5_stack_backed_bytes(), stack_bytes + BLK);
+        T_CHECK(!try_read(stack, &v));
+        T_CHECK(!ps5_stack_preback(stack, 1, tid));
+        void *dest = (void *)(uintptr_t)(stack + 2 * BLK - PG);
+        T_CHECK(ps5_stack_preback((uintptr_t)dest, 2 * PG, tid));
+        T_EQ_U64(pread(dm_fd, dest, 2 * PG, 0), 2 * PG);
+        pthread_t worker;
+        void *status = dest;
+        volatile uint8_t *remote = (volatile uint8_t *)(uintptr_t)(stack + 3 * BLK);
+        const int started = !pthread_create(&worker, NULL, foreign_store, (void *)remote);
+        T_CHECK(started);
+        if (started) {
+            T_CHECK(!pthread_join(worker, &status) && !status);
+            T_EQ_U64(*remote, 0x37);
+            T_EQ_U64(remote[BLK], 0x38);
+            T_EQ_U64(ps5_stack_backed_bytes(), stack_bytes + 5 * BLK);
+        }
+        ps5_stack_free((void *)(uintptr_t)stack, 2 * MB);
+        T_EQ_U64(ps5_stack_backed_bytes(), stack_bytes);
+    }
+    const uint64_t poisoned = (uintptr_t)ps5_stack_new(2 * BLK);
+    T_CHECK(poisoned);
+    if (poisoned) {
+        NativeStack *entry = NULL;
+        for (unsigned i = 0; i < stack_limit; ++i)
+            if (stacks[i].base == poisoned && stacks[i].users == 0) entry = &stacks[i];
+        T_CHECK(entry);
+        if (entry) {
+            fail_release_start = entry->direct[1];
+            ps5_stack_free((void *)(uintptr_t)poisoned, 2 * BLK);
+            T_CHECK(entry->users & STACK_CLOSED);
+            T_EQ_U64(entry->direct[1], fail_release_start);
+            T_EQ_U64(ps5_stack_backed_bytes(), stack_bytes + BLK);
+            fail_release_start = -1;
+        }
+    }
+
+    // Once reservation restoration fails, retain ownership and reject later commits and fixed maps.
+    const uint64_t broken = r + 32 * MB;
+    T_CHECK(plat_win_reserve(broken, BLK));
+    T_CHECK(plat_win_commit(broken, BLK, PLAT_WIN_RW, PLAT_WIN_EAGER));
+    const int64_t before_poison = blocks_live;
+    fail_restore_at = broken;
+    T_CHECK(!plat_win_release(broken, BLK));
+    fail_restore_at = 0;
+    T_CHECK(ps5_win_poisoned(broken, BLK));
+    T_EQ_U64(blocks_live, before_poison);
+    T_CHECK(!plat_win_reserve(broken, BLK));
+    T_CHECK(!plat_win_commit(broken, BLK, PLAT_WIN_RW, PLAT_WIN_EAGER));
+    const uint64_t unmap = broken + BLK;
+    T_CHECK(plat_win_reserve(unmap, BLK));
+    T_CHECK(plat_win_commit(unmap, BLK, PLAT_WIN_RW, PLAT_WIN_EAGER));
+    fail_restore_at = fail_unmap_at = unmap;
+    T_CHECK(!plat_win_release(unmap, BLK));
+    fail_restore_at = fail_unmap_at = 0;
+    T_CHECK(ps5_win_poisoned(unmap, BLK));
+    T_CHECK(!plat_win_reserve(unmap, BLK));
+    T_CHECK(!plat_win_commit(unmap, BLK, PLAT_WIN_RW, PLAT_WIN_EAGER));
     char line[300];
     ps5_win_report(line, sizeof line);
     printf("%s\n", line);
-    T_EQ_U64(P.failures, 0);
+    T_EQ_U64(P.failures, 3);
     return T_DONE();
 }
 

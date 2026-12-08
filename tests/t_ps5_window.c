@@ -1,21 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// New for CradleKit.
-// The guest window on the console (src/ps5/ps5_window.c under src/window.c), through platform.h: what a title runs once
-// before it relies on the window. Compiled, not linked (tools/build.py); elsewhere main returns 0 (the primitives' logic
-// runs on macOS in tests/t_ps5_window_host.c).
-// - init: the window at its default place [0x80_0000_0000, 0xFC_0000_0000), the dirty table in the image's .lazybss
-//   (the title's linker script must put .bss.plat_win_dirty_table there) backed by a mark's fault, no old plat_mem_*
-//   window (a title uses one interface or the other: link this test with tests/test_config.c compiled with
-//   -DCRADLEKIT_TEST_WIN_FLAGS=PLAT_WIN_CFG_PS5_NO_OLD_WINDOW; without it the test checks that plat_win_init refuses
-//   and fails);
-// - commits: eager (backed at once), on first touch (the 1 MiB chunk backed by the fault), decommit reading zero;
-// - protection per 16 KiB host page, a write to a read-only page reaching the access hook;
-// - GPU pins: the unit kept through a decommit, zeroed in place;
-// - kernel access before read();
-// - the MARKS source, PROTECT refused without <env_prefix>WIN_PROTECT=1, OSWATCH refused.
-// Every check prints its line to stderr (the kernel log) before it runs, so a title that stops shows where. It never
-// pins and then changes a unit's protection under a write watch (the 2026-11-29 power-off), and never arms PROTECT.
+// PS5 window checks for a title link that leaves the dirty table in .lazybss.
+// Covers eager and demand backing, host-page permissions, import lifetime, syscall backing and software marks.
 #include "platform.h"
+#include "ps5_import.h"
 #include "t.h"
 
 #if defined(__PROSPERO__)
@@ -24,7 +11,6 @@
 #include <unistd.h>
 
 void ps5_win_report(char *out, size_t cap);   // src/ps5/ps5_int.h
-int ps5_window_reserved(void);
 
 #define KB 1024ull
 #define MB (1024 * KB)
@@ -55,12 +41,6 @@ int main(void) {
     STEP("init");
     const char *why = NULL;
     int up = plat_win_init(&why);
-    if (ps5_window_reserved()) {   // linked without PLAT_WIN_CFG_PS5_NO_OLD_WINDOW: refused, with the reason
-        T_CHECK(!up && why && strstr(why, "never both"));
-        T_CHECK(!"the old window is reserved: link with -DCRADLEKIT_TEST_WIN_FLAGS=PLAT_WIN_CFG_PS5_NO_OLD_WINDOW");
-        fprintf(stderr, "t_ps5_window: plat_win_init: %s\n", why ? why : "?");
-        return T_DONE();
-    }
     T_CHECK(up);
     if (!up) {
         fprintf(stderr, "t_ps5_window: plat_win_init: %s\n", why ? why : "?");
@@ -125,10 +105,13 @@ int main(void) {
     uint64_t g0 = r + 40 * MB;
     T_CHECK(plat_win_commit(g0, 128 * KB, PLAT_WIN_RW, PLAT_WIN_EAGER));
     memset((void *)(uintptr_t)g0, 0x22, 128 * KB);
-    T_CHECK(plat_win_gpu_pin(g0, 64 * KB));
+    T_CHECK(!plat_win_import_hold(g0, 64 * KB, g0, 64 * KB, 0));
     T_CHECK(plat_win_gpu_pinned_any(g0, PG) && !plat_win_gpu_pinned_any(g0 + 64 * KB, PG));
+    T_CHECK(!plat_win_decommit(g0, 128 * KB));
+    T_EQ_U64(*(uint8_t *)(uintptr_t)g0, 0x22);
+    plat_win_import_release(g0, 64 * KB, g0, 64 * KB);
     T_CHECK(plat_win_decommit(g0, 128 * KB));
-    T_EQ_U64(plat_win_resident(g0, 128 * KB), 64 * KB);   // the pinned unit kept, the other given back
+    T_EQ_U64(plat_win_resident(g0, 128 * KB), 0);
     T_CHECK(plat_win_commit(g0, 64 * KB, PLAT_WIN_RW, 0));
     T_CHECK(all_zero(g0, 64 * KB));
 
@@ -149,10 +132,7 @@ int main(void) {
     uint64_t pages[8];
     T_EQ_U64(plat_win_watch(r, 64 * MB, PLAT_WIN_SRC_DEFAULT), PLAT_WIN_SRC_MARKS);
     T_EQ_U64(plat_win_watch(r, 64 * MB, PLAT_WIN_SRC_OSWATCH), (uint64_t)-1);
-    char name[96], val[8] = "";
-    snprintf(name, sizeof name, "%sWIN_PROTECT", plat_config.env_prefix);
-    if (!plat_getenv(name, val, sizeof val) || strcmp(val, "1")) T_EQ_U64(plat_win_watch(r, 64 * MB, PLAT_WIN_SRC_PROTECT), (uint64_t)-1);
-    (void)plat_win_written(r, 64 * MB, pages, 8, 0);   // clear what the kernel access marked
+    T_EQ_U64(plat_win_watch(r, 64 * MB, PLAT_WIN_SRC_PROTECT), (uint64_t)-1);
     *(volatile uint8_t *)(uintptr_t)(r + 3 * PG) = 3;
     plat_win_mark(r + 3 * PG, 1);
     T_EQ_U64(plat_win_written(r, 64 * MB, pages, 8, 0), 1);

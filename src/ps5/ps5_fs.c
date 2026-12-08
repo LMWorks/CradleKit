@@ -13,7 +13,7 @@
 //   exception: in a read-only run it is a copy in memory that takes writes and is dropped at exit (ps5_ramfs.c).
 // - Files are 0666 and folders 0777, as Grapnel found it needs (a storage helper running as another identity may write
 //   them too). No file mappings (a mapping would come out of the flexible pool) and no advisory locks.
-// - Guest buffers are backed before a read or write names them (ps5_back_for_syscall: an unbacked page is EFAULT).
+// - Guest and registered native stack buffers are backed before a read or write names them (ps5_back_for_syscall: an unbacked page is EFAULT).
 #define _BSD_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -29,6 +29,12 @@
 #include "platform.h"
 #include "platform_file_map.h"
 #include "ps5_int.h"
+
+// A title has no terminal descriptors. FFmpeg uses this to choose coloured logging.
+int __wrap_isatty(int fd) {
+    if (fcntl(fd, F_GETFD) >= 0) errno = ENOTTY;
+    return 0;
+}
 
 #define FILE_MODE 0666
 #define DIR_MODE 0777
@@ -106,7 +112,7 @@ void plat_file_mkdir_p(const char *path) {
 
 static int write_all(int fd, const void *data, size_t n) {
     const uint8_t *p = data;
-    ps5_back_for_syscall(data, n);
+    if (!ps5_back_for_syscall(data, n, 0)) return errno = EFAULT, 0;
     while (n) {
         ssize_t k = write(fd, p, n);
         if (k < 0 && errno == EINTR) continue;
@@ -170,6 +176,7 @@ int plat_append_write(PlatAppend *f, const void *data, size_t n) {
         return 1;
     }
     if (ps5_ram_handle(f)) return ps5_ram_append_write(f, data, n);
+    if (!ps5_back_for_syscall(data, n, 0)) return errno = EFAULT, 0;
     int fd = (int)(intptr_t)f - 1;
     ssize_t k;
     do k = write(fd, data, n);
@@ -323,18 +330,16 @@ void plat_file_close(PlatFile *f) {
 }
 
 int64_t plat_file_pread(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
-    if (ps5_ram_handle(f)) return ps5_ram_pread(f, buf, n, off);
-    // The write watch can arm a page of buf again between its disarm here and the kernel's write (another thread's
-    // plat_mem_written reset): the read then fails with EFAULT instead of faulting. A read is idempotent, so it is
-    // disarmed and made again; a buffer that stays read-only (a frozen region) still answers -2. On the Mac the same
-    // race stopped the game in the opening film (RomFS read failure, 29/11/2026).
-    ssize_t k;
-    for (int tries = 0;; tries++) {
-        ps5_back_for_syscall(buf, n);
-        do k = pread(fd_of(f), buf, n, (off_t)off);
-        while (k < 0 && errno == EINTR);
-        if (k >= 0 || errno != EFAULT || tries == 8) break;
+    if (ps5_ram_handle(f)) {
+        const int64_t got = ps5_ram_pread(f, buf, n, off);
+        if (got > 0) plat_win_mark_range((uintptr_t)buf, (uint64_t)got);
+        return got;
     }
+    if (!ps5_back_for_syscall(buf, n, 1)) return errno = EFAULT, -1;
+    ssize_t k;
+    do k = pread(fd_of(f), buf, n, (off_t)off);
+    while (k < 0 && errno == EINTR);
+    if (k > 0) plat_win_mark_range((uintptr_t)buf, (uint64_t)k);
     return k >= 0 ? k : errno == EFAULT ? -2 : -1;
 }
 
@@ -518,7 +523,7 @@ PlatFile *plat_fs_create(const char *path, int *err) {
 int64_t plat_file_pwrite(PlatFile *f, const void *buf, uint32_t n, uint64_t off) {
     if (ps5_ram_handle(f)) return ps5_ram_pwrite(f, buf, n, off);
     RO_FAIL(-1);
-    ps5_back_for_syscall(buf, n);
+    if (!ps5_back_for_syscall(buf, n, 0)) return errno = EFAULT, -1;
     ssize_t k;
     do k = pwrite(fd_of(f), buf, n, (off_t)off);
     while (k < 0 && errno == EINTR);

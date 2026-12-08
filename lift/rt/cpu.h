@@ -255,9 +255,10 @@ void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0);
     rt_mark_done:; \
 } while (0)
 #elif defined(RT_GPU_MARK_BITMAP)
-#if defined(__x86_64__) && defined(__clang__) && defined(PLAT_WIN_SPAN_CONST) && PLAT_WIN_SPAN_CONST == PLAT_WIN_DEFAULT_SPAN
+#if defined(__x86_64__) && defined(__clang__) && defined(PLAT_WIN_SPAN_CONST) && \
+    (PLAT_WIN_SPAN_CONST == PLAT_WIN_DEFAULT_SPAN || (defined(__PROSPERO__) && PLAT_WIN_SPAN_CONST < PLAT_WIN_DEFAULT_SPAN))
 static inline __attribute__((always_inline)) void rt_mark_gpu_x86(uint64_t addr, unsigned size, uint8_t value) {
-    const uint64_t mask = (PLAT_WIN_DEFAULT_SPAN >> 12) - 1;
+    const uint64_t mask = (PLAT_WIN_SPAN_CONST >> 12) - 1;
     const uint64_t first = (addr >> 12) & mask, last = ((addr + size - 1) >> 12) & mask;
     const uint8_t *map = plat_gpu_mark_bitmap;
     // Match plat_gpu_mark_value, including the mark of the last page when the store crosses a boundary.

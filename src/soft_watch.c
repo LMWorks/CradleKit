@@ -6,6 +6,7 @@
 #include "platform.h"
 #include "outline_count.h"
 #include "mark_scan.h"
+#include "mirror_watch.h"
 #if defined(_WIN32)
 #include "win32/win32_int.h"
 #elif defined(__linux__) && !defined(__PROSPERO__)
@@ -25,13 +26,33 @@ PlatMarkScanStats plat_mark_scan_stats(void) {
     return (PlatMarkScanStats){__atomic_load_n(&mark_scan.word_loads, __ATOMIC_RELAXED),
                                __atomic_load_n(&mark_scan.clean_pages, __ATOMIC_RELAXED)};
 }
-static uint8_t gpu_bits[PLAT_WIN_DEFAULT_SPAN >> 15];
+#if defined(__PROSPERO__) && defined(PLAT_WIN_SPAN_CONST)
+#define GPU_MARK_SPAN PLAT_WIN_SPAN_CONST
+#else
+#define GPU_MARK_SPAN PLAT_WIN_DEFAULT_SPAN
+#endif
+#ifdef __PROSPERO__
+__attribute__((section(".bss.plat_gpu_bits"), aligned(16384)))
+#endif
+static uint8_t gpu_bits[GPU_MARK_SPAN >> 15];
 const uint8_t *plat_gpu_mark_bitmap;
 
-void plat_gpu_mark_init(int enabled) { plat_gpu_mark_bitmap = enabled ? gpu_bits : NULL; }
+void plat_gpu_mark_init(int enabled) {
+#ifdef __PROSPERO__
+    if (enabled && plat_win_span() > GPU_MARK_SPAN) abort();
+#endif
+    plat_gpu_mark_bitmap = enabled ? gpu_bits : NULL;
+}
 
 void plat_gpu_mark_mapping(uint64_t addr, uint64_t size) {
-    if (!plat_gpu_mark_bitmap || !size || addr >= PLAT_WIN_DEFAULT_SPAN || size > PLAT_WIN_DEFAULT_SPAN - addr) return;
+    if (!plat_gpu_mark_bitmap || !size) return;
+#ifdef __PROSPERO__
+    const uint64_t base = plat_win_base(), limit = plat_win_limit();
+    if (addr < base || addr >= limit || size > limit - addr) return;
+    addr -= base;
+#else
+    if (addr >= PLAT_WIN_DEFAULT_SPAN || size > PLAT_WIN_DEFAULT_SPAN - addr) return;
+#endif
     uint64_t first = addr >> 12, last = (addr + size - 1) >> 12;
     if (first) first--;   // a lifted store can cross into the mapping from the preceding page
     uint64_t lo = first >> 3, hi = last >> 3;
@@ -55,10 +76,14 @@ void plat_mark_host_enable(uint64_t span) {
 }
 
 static void mark_range(uint64_t a, uint64_t size, uint8_t value) {
+#ifdef __PROSPERO__
+    if (value) plat_win_mark_range(a, size);
+#else
     uint64_t end = __atomic_load_n(&plat_mark_host_limit, __ATOMIC_ACQUIRE);
     if (!size || a >= end || size > end - a) return;
     uint64_t last = (a + size - 1) >> 12;
     for (uint64_t i = a >> 12; i <= last; i++) __atomic_store_n(plat_win_dirty_table + i, value, __ATOMIC_RELEASE);
+#endif
 }
 
 static void mirror_note_untracked(uint64_t addr, uint64_t size, int on);
@@ -151,8 +176,7 @@ static void mirror_lock_exclusive(void) {
     mirror_stats.exclusive_wait_ns += plat_now_ns() - start;
 }
 
-void plat_mirror_lock(void) {
-    mirror_lock_exclusive();
+static void mirror_drain_logs(void) {
     // The exclusive gate waits for each shared store to finish its data write and log entry.
     MirrorLog *log = __atomic_load_n(&mirror_pending_logs, __ATOMIC_RELAXED);
     if (log) __atomic_store_n(&mirror_pending_logs, NULL, __ATOMIC_RELAXED);
@@ -164,6 +188,10 @@ void plat_mirror_lock(void) {
         log->count = log->folded = 0;
         log = log->next;
     }
+}
+void plat_mirror_lock(void) {
+    mirror_lock_exclusive();
+    mirror_drain_logs();
 }
 void plat_mirror_unlock(void) { plat_mutex_unlock(&mirror_lock); }
 
@@ -243,9 +271,7 @@ int plat_mirror_has_bytes(uint64_t addr) {
     return mirror_bit(mirror_full, page) || *mirror_slot(page);
 }
 
-void plat_mirror_enable(int enabled) {
-    if (!enabled && !__atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE)) return;
-    plat_mirror_lock();
+static void mirror_enable_locked(int enabled) {
     if (!enabled) __atomic_store_n(&plat_mirror_write_bitmap, NULL, __ATOMIC_RELEASE);
     else {
         if (!mirror_gpu) {
@@ -270,7 +296,22 @@ void plat_mirror_enable(int enabled) {
     }
     for (size_t i = 0; i < MIRROR_BUCKETS; ++i)
         while (mirror_buckets[i]) mirror_release(&mirror_buckets[i]);
+}
+
+void plat_mirror_enable(int enabled) {
+    if (!enabled && !__atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE)) return;
+    plat_mirror_lock();
+    mirror_enable_locked(enabled);
     plat_mirror_unlock();
+}
+
+int plat_mirror_try_disable(void) {
+    if (!__atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE)) return 1;
+    if (!plat_mutex_trylock(&mirror_lock)) return 0;
+    mirror_drain_logs();
+    mirror_enable_locked(0);
+    plat_mirror_unlock();
+    return 1;
 }
 
 static void mirror_set_bytes(uint64_t *bits, unsigned first, unsigned end) {

@@ -47,16 +47,15 @@ off, in none of 1,399.
 ## Memory model
 
 Guest memory lives in one window per process, guest address == host address, reserved once by `plat_win_init`
-(`plat_win_*` in `platform.h`; the older `plat_mem_*` group stays until the runtimes have moved, and both work in one
-process except on the PS5, below). Guest pages are 4 KiB everywhere; each has a state (free, reserved, committed) and
+(`plat_win_*` in `platform.h`). On PS5 the platform memory entry points use this same window. Guest pages are 4 KiB everywhere; each has a state (free, reserved, committed) and
 a protection, and a host page (16 KiB on macOS and PS5) gets the strongest protection of its guest pages. Pages are
 committed eagerly or on first touch, through the library's own fault path. Write tracking is one dirty table (a byte
 per guest page of the span, an array in the program's image) and one query, `plat_win_written`; per range the table is
 filled by the application's lifted code (`plat_win_mark`), the OS's write watch (Windows, Linux) or write protection and faults. Faults go to the library first,
 then to the application's access hook, then to the crash hook. `src/window.c` holds all of that; a backend
 (`src/<os>/<os>_window.c`) only reserves, commits, decommits and protects host pages, installs the handler and runs the
-OS write watch (`src/window_os.h`). All four backends implement it; the PS5 one has only been compiled and run against a
-host-side stand-in of the console's calls (`tests/t_ps5_window_host.c`), never on a console.
+selected tracking method (`src/window_os.h`). PS5 uses software marks. The native VM stand-in
+tests reservation, backing, faults, and import lifetime on macOS (`tests/t_ps5_window_host.c`).
 
 The layout is ONE for all four OSes, set by what the PS5 allows, so guest addresses, lifted code and captures are the
 same everywhere:
@@ -81,12 +80,9 @@ The library defines the table for the default span in its own archive member (`s
 with another `win_span` writes `PLAT_WIN_DIRTY_TABLE(span);` once in its `plat_config.c`; that definition is then the
 only one linked, and `plat_win_init` refuses a table whose size does not match the span.
 
-On the PS5, RADV's device-memory region stays at its stock `[0x40_0000_0000, 0x80_0000_0000)`, right below the
-window. The old `plat_mem_*` window `[0x24_0000_0000, 0x80_0000_0000)` overlaps that region, so a PS5 title uses either the old interface (old window, RADV's region moved to `0x80_0000_0000`: DKB and Orbitals today)
-or the new one (`PLAT_WIN_CFG_PS5_NO_OLD_WINDOW`: the old window is not reserved at load; stock region), never both;
-`plat_win_init` refuses, saying so, while the old window is reserved. Measured free in fresh processes: the window in
-600/600 (macOS), 4,000/4,000 (Linux), 1,399/1,399 (Windows without high-entropy ASLR); `plat_win_init` with the
-defaults (`CRADLEKIT_TEST_WIN_CHILD=init tests/t_window`) in 500/500 on Linux and 300/300 on Windows.
+On PS5, the shared guest window and RADV's device-memory region must be disjoint. The stock RADV
+region occupies `[0x40_0000_0000, 0x80_0000_0000)`. Titles with an identity-mapped guest ABI
+below 512 GiB can configure a lower window and link RADV above it.
 
 Build-time parameters, fields of the application's `plat_config` (0 takes the default):
 
@@ -98,10 +94,10 @@ Build-time parameters, fields of the application's `plat_config` (0 takes the de
 | `win_dirty_source` | per OS: Windows, Linux OS watch; macOS protection; PS5 marks | What fills the dirty table where a range asks for the default |
 | `win_eager_max` | everything (PS5: 1 MiB) | Commits up to this size get memory at once, larger ones at first touch |
 | `win_commit_chunk` | 64 KiB (PS5: 1 MiB) | What a first-touch fault commits around its address |
-| `win_flags` | 0 | `PLAT_WIN_CFG_LINUX_MEMFD`: back the window by a memfd for dma-buf export (Linux; also `<env_prefix>WIN_MEMFD=1`). `PLAT_WIN_CFG_PS5_NO_OLD_WINDOW`: the PS5 title uses `plat_win_*` only, the old window is not reserved at load (required for `plat_win_init` there) |
+| `win_flags` | 0 | `PLAT_WIN_CFG_LINUX_MEMFD`: back the window by a memfd for dma-buf export (Linux; also `<env_prefix>WIN_MEMFD=1`). |
 
 At run time `<env_prefix>WIN_DIRTY` (`marks`, `oswatch`, `protect`), `<env_prefix>WIN_EAGER_KB` and
-`<env_prefix>WIN_CHUNK_KB` override them; on PS5 the protection source stays refused unless `<env_prefix>WIN_PROTECT=1`.
+`<env_prefix>WIN_CHUNK_KB` override them. PS5 uses `marks`.
 A lifter that knows the span at build time defines `PLAT_WIN_SPAN_CONST`, and `plat_win_mark` then uses a constant
 mask; the table's address is a link-time one (PC-relative) either way.
 

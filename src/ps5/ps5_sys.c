@@ -246,7 +246,9 @@ __attribute__((constructor(104))) static void ps5_start(void) {
     // asked before env.txt was read (its own fopen passes __wrap_fopen): asked again now
     log_mode = -1;
     ps5_settings_reread();
-    ps5_mem_settings();
+    const char *clk = ps5_getenv("PS5_CLOCK");
+    if (clk && !strcmp(clk, "syscall")) ps5_clock_syscall();
+    ps5_cpu_profile_init();
     if (ps5_log_klog()) {   // stderr to the kernel log, line by line
         int pp[2] = {-1, -1}, step = 0;
         FILE *k = NULL;
@@ -264,16 +266,10 @@ __attribute__((constructor(104))) static void ps5_start(void) {
         if (freopen(p, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 1 << 14);
     }
     char msg[256];
-    snprintf(msg, sizeof msg, "%s: started, data root %s%s, %d variables from env.txt, guest window %s (%#x)\n",
-             ps5_app(), ps5_root(), ps5_readonly() ? " (read-only)" : "", n,
-             ps5_window_reserved()                                  ? "reserved"
-             : plat_config.win_flags & PLAT_WIN_CFG_PS5_NO_OLD_WINDOW ? "not used (plat_win_* title)"
-                                                                     : "REFUSED",
-             (unsigned)ps5_window_error());
+    snprintf(msg, sizeof msg, "%s: started, data root %s%s, %d variables from env.txt\n",
+             ps5_app(), ps5_root(), ps5_readonly() ? " (read-only)" : "", n);
     sceKernelDebugOutText(0, msg);
     fputs(msg, stderr);
-    const char *clk = ps5_getenv("PS5_CLOCK");
-    if (clk && !strcmp(clk, "syscall")) ps5_clock_syscall();
     snprintf(msg, sizeof msg, "%s: clock: %s (tsc %llu Hz)\n", ps5_app(),
              ps5_clock_tsc() ? "time-stamp counter" : "clock_gettime (PS5_CLOCK=syscall or no rate)",
              (unsigned long long)sceKernelGetTscFrequency());

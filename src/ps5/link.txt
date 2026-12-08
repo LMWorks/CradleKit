@@ -7,6 +7,7 @@
 -Wl,--wrap=_Exit
 -Wl,--wrap=_exit
 -Wl,--wrap=fopen
+-Wl,--wrap=isatty
 -Wl,--wrap=printf
 -Wl,--wrap=vprintf
 -Wl,--wrap=puts

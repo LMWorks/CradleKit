@@ -821,6 +821,7 @@ static uint32_t open_cache_list(uint64_t *out) {
         if (!cache_lists[i]) {
             cache_lists[i] = l;
             *out = CACHE_BASE + (uint64_t)i;
+            hos_mark_output(out, sizeof *out);
             plat_mutex_unlock(&lock);
             return 0;
         }
@@ -844,6 +845,8 @@ static uint32_t read_cache_list(int *count, CacheStorageInfo *out, uint64_t h, i
     }
     plat_mutex_unlock(&lock);
     *count = n;
+    hos_mark_output(count, sizeof *count);
+    hos_mark_output(out, (size_t)n * sizeof *out);
     return 0;
 }
 
@@ -966,6 +969,7 @@ static uint32_t open_file(uint64_t *out, const char *path, int mode) {
         if (!files[i].h) {
             files[i] = (File){f, mode, save_writer, 1, 0};
             *out = FILE_BASE + (uint64_t)i;
+            hos_mark_output(out, sizeof *out);
             plat_mutex_unlock(&lock);
             if (save_writer) {
                 plat_inc32(&save_writers);
@@ -996,6 +1000,7 @@ static uint32_t read_file(uint64_t *out, uint64_t h, int64_t offset, void *buffe
     }
     file_release(h);
     *out = done;
+    hos_mark_output(out, sizeof *out);
     return 0;
 }
 
@@ -1045,6 +1050,7 @@ static uint32_t file_size(int64_t *out, uint64_t h) {
     file_release(h);
     if (!ok) return FS_R_INVALID_ARGUMENT;
     *out = (int64_t)id.size;
+    hos_mark_output(out, sizeof *out);
     return 0;
 }
 
@@ -1127,6 +1133,7 @@ static uint32_t entry_type(int *out, const char *path) {
     int kind = plat_fs_kind(p);
     if (kind == PLAT_FS_MISSING) return FS_R_PATH_NOT_FOUND;
     *out = kind == PLAT_FS_DIR ? FS_ENTRY_DIRECTORY : FS_ENTRY_FILE;
+    hos_mark_output(out, sizeof *out);
     return 0;
 }
 
@@ -1173,6 +1180,7 @@ static uint32_t open_directory(uint64_t *out, const char *path, int mode) {
         if (!dirs[i].used) {
             dirs[i] = (Dir){l.e, l.n, 0, mode, 1};
             *out = DIR_BASE + (uint64_t)i;
+            hos_mark_output(out, sizeof *out);
             plat_mutex_unlock(&lock);
             return 0;
         }
@@ -1203,6 +1211,8 @@ static uint32_t read_directory(int64_t *count, DirectoryEntry *out, uint64_t h, 
     }
     plat_mutex_unlock(&lock);
     *count = n;
+    hos_mark_output(count, sizeof *count);
+    hos_mark_output(out, (size_t)n * sizeof *out);
     return 0;
 }
 
@@ -1223,6 +1233,7 @@ static uint32_t directory_entry_count(int64_t *count, uint64_t h) {
     }
     plat_mutex_unlock(&lock);
     *count = n;
+    hos_mark_output(count, sizeof *count);
     return 0;
 }
 
@@ -1380,6 +1391,7 @@ static void ov_unmount_aoc(Cpu *c) { ret_x(c, FS_R_TARGET_NOT_FOUND); }
 static void ov_query_aoc_cache(Cpu *c) {
     uint64_t *out = arg_p(c, 0);
     if (out) *out = 0;
+    hos_mark_output(out, sizeof *out);
     ret_x(c, out ? 0 : FS_R_INVALID);
 }
 HOST_OVERRIDE("_ZN2nn2fs17MountAddOnContentEPKciPvm", ov_mount_aoc);
@@ -1404,6 +1416,7 @@ static void ov_mount_cache0(Cpu *c) { ret_x(c, mount_cache(arg_p(c, 0), 0)); }
 static void ov_free_space(Cpu *c) {
     int64_t *out = arg_p(c, 0);
     if (out) *out = (int64_t)1 << 30;
+    hos_mark_output(out, sizeof *out);
     ret_x(c, out ? 0 : FS_R_INVALID);
 }
 // Result GetSaveDataSize(int64_t *data, int64_t *journal, const Uid &) / GetCacheStorageSize(data, journal, int index):
@@ -1413,6 +1426,8 @@ static void ov_storage_size(Cpu *c) {
     int64_t *data = arg_p(c, 0), *journal = arg_p(c, 1);
     if (data) *data = (int64_t)1 << 30;
     if (journal) *journal = 0;
+    hos_mark_output(data, sizeof *data);
+    hos_mark_output(journal, sizeof *journal);
     ret_x(c, data ? 0 : FS_R_INVALID);
 }
 static void ov_extend_save(Cpu *c) { ret_x(c, 0); }

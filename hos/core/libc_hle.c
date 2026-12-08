@@ -30,7 +30,7 @@ static uint64_t guest_ptr(const void *p) {
 // The platform window and the zero-based HOS address space have separate watch setup.
 void hos_mark_guest_write(uint64_t dst, uint64_t n) {
     plat_win_mark_range(dst, n);
-#ifdef PLAT_HAS_SOFT_WATCH
+#if defined(PLAT_HAS_SOFT_WATCH) && !defined(__PROSPERO__)
     // The zero-based HOS bitmap is indexed by guest address, including in a rebased arena.
     plat_mark_host_write((const void *)(uintptr_t)dst, n);
 #endif

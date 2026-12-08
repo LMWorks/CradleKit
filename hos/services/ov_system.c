@@ -165,10 +165,11 @@ static void ov_display_version(Cpu *c) {
     memset(out, 0, 16);
     if (*rt_game_display && strlen(rt_game_display) < 16) {
         memcpy(out, rt_game_display, strlen(rt_game_display));
-        return;
+    } else {
+        memcpy(out, "unknown", sizeof "unknown");
+        rt_log("oe: display version unavailable (no control metadata)");
     }
-    memcpy(out, "unknown", sizeof "unknown");
-    rt_log("oe: display version unavailable (no control metadata)");
+    hos_mark_output(out, 16);
 }
 
 // void SetPerformanceConfiguration(PerformanceMode mode, int config)
@@ -248,6 +249,8 @@ static void ov_get_balance(Cpu *c) {
     plat_mutex_lock_shared(&lock);
     if (l) *l = balance[0];
     if (r) *r = balance[1];
+    hos_mark_output(l, sizeof *l);
+    hos_mark_output(r, sizeof *r);
     plat_mutex_unlock_shared(&lock);
 }
 
@@ -277,6 +280,7 @@ static void ov_finish_logo(Cpu *c) { (void)c; rt_log("oe: the game finished its 
 static void ov_launch_parameter(Cpu *c) {
     uint64_t *size = arg_p(c, 0);
     if (size) *size = 0;
+    hos_mark_output(size, sizeof *size);
     ret_x(c, 0);
 }
 
@@ -288,6 +292,7 @@ static void ov_try_pop(Cpu *c) {
     if (ok) {
         uint32_t m = messages[head++ % 32];
         if (out) *out = m;
+        hos_mark_output(out, sizeof *out);
     }
     plat_mutex_unlock(&lock);
     ret_x(c, (uint64_t)ok);
@@ -327,6 +332,7 @@ static void ov_nfp_state(Cpu *c) { ret_x(c, (uint64_t)nfp_state); }
 static void ov_nfp_list(Cpu *c) {
     int32_t *count = arg_p(c, 1);
     if (count) *count = 0;
+    hos_mark_output(count, sizeof *count);
     ret_x(c, NFP_R_DEVICE_NOT_FOUND);
 }
 // Result AttachAvailabilityChangeEvent(os::SystemEventType *event)
@@ -463,6 +469,7 @@ static void ov_open_user(Cpu *c) {
         if (!tokens[i]) {
             tokens[i] = next_token++;
             *out = (UserHandle){local, tokens[i]};
+            hos_mark_output(out, sizeof *out);
             ok = 1;
         }
     plat_mutex_unlock(&account_lock);
@@ -485,6 +492,7 @@ static void ov_user_id(Cpu *c) {
     plat_mutex_lock_shared(&account_lock);
     int ok = out && valid_handle(arg_p(c, 1));
     if (ok) *out = local;
+    if (ok) hos_mark_output(out, sizeof *out);
     plat_mutex_unlock_shared(&account_lock);
     ret_x(c, ok ? 0 : ACCOUNT_R_INVALID);
 }
@@ -506,6 +514,7 @@ static void ov_last_opened_user(Cpu *c) {
     load_uid();
     *out = local;
     plat_mutex_unlock(&account_lock);
+    hos_mark_output(out, sizeof *out);
     ret_x(c, 0);
 }
 
@@ -519,6 +528,7 @@ static void ov_open_user_result(Cpu *c) {
 static void ov_user_count(Cpu *c) {
     int32_t *out = arg_p(c, 0);
     if (out) *out = 1;
+    hos_mark_output(out, sizeof *out);
     ret_x(c, 0);
 }
 static void ov_list_users(Cpu *c) {
@@ -530,9 +540,11 @@ static void ov_list_users(Cpu *c) {
         plat_mutex_lock(&account_lock);
         load_uid();
         out[0] = local;
+        hos_mark_output(out, sizeof *out);
         plat_mutex_unlock(&account_lock);
     }
     if (count) *count = n;
+    hos_mark_output(count, sizeof *count);
     ret_x(c, 0);
 }
 // Result ShowUserSelector(Uid *out, const UserSelectionSettings &): the local user, at once
@@ -543,6 +555,7 @@ static void ov_user_selector(Cpu *c) {
         load_uid();
         *out = local;
         plat_mutex_unlock(&account_lock);
+        hos_mark_output(out, sizeof *out);
     }
     ret_x(c, 0);
 }
@@ -550,6 +563,7 @@ static void ov_user_selector(Cpu *c) {
 static void ov_nsa_available(Cpu *c) {
     uint8_t *out = arg_p(c, 0);
     if (out) *out = 0;
+    hos_mark_output(out, sizeof *out);
     ret_x(c, 0);
 }
 // The network service account and its tokens, the user creator, profile images: not on an offline host
@@ -563,6 +577,7 @@ static void ov_user_existence(Cpu *c) {
     plat_mutex_lock(&account_lock);
     load_uid();
     *out = (uint8_t)same_uid(u);
+    hos_mark_output(out, sizeof *out);
     plat_mutex_unlock(&account_lock);
     ret_x(c, 0);
 }
@@ -577,6 +592,7 @@ static void ov_nickname(Cpu *c) {
     if (ok) {
         memset(out, 0, 33);
         memcpy(out, "Local", 5);
+        hos_mark_output(out, 33);
     }
     ret_x(c, ok ? 0 : ACCOUNT_R_INVALID);
 }
@@ -709,6 +725,7 @@ static void ov_current_time(Cpu *c) {
     int64_t *out = arg_p(c, 0);
     if (!out) { ret_x(c, TIME_R_INVALID); return; }
     *out = posix_now();
+    hos_mark_output(out, sizeof *out);
     ret_x(c, 0);
 }
 
@@ -727,6 +744,8 @@ static void ov_to_calendar(Cpu *c) {
     if (!local_calendar(*t, &ct, &ci)) { ret_x(c, TIME_R_INVALID); return; }
     *out = ct;
     if (info) *info = ci;
+    hos_mark_output(out, sizeof *out);
+    hos_mark_output(info, sizeof *info);
     ret_x(c, 0);
 }
 
@@ -762,6 +781,7 @@ static void ov_to_posix_utc(Cpu *c) {
 static void ov_snapshot_init(Cpu *c) {
     ClockSnapshot *s = arg_p(c, 0);
     if (s) memset(s, 0, sizeof *s);
+    hos_mark_output(s, sizeof *s);
 }
 
 // static Result ClockSnapshot::CreateWithStandardSystemClock(ClockSnapshot *out)
@@ -781,6 +801,7 @@ static void ov_snapshot_create(Cpu *c) {
     location_name(n.location);
     n.automatic_correction = 1;
     *s = n;
+    hos_mark_output(s, sizeof *s);
     ret_x(c, 0);
 }
 
@@ -791,6 +812,7 @@ static void ov_span_between(Cpu *c) {
     if (!out || !a || !b) { ret_x(c, TIME_R_INVALID); return; }
     if (memcmp(a->steady.source, b->steady.source, 16)) { ret_x(c, TIME_R_SOURCE_MISMATCH); return; }
     *out = (b->steady.value - a->steady.value) * 1000000000ll;
+    hos_mark_output(out, sizeof *out);
     ret_x(c, 0);
 }
 
@@ -983,6 +1005,7 @@ static void ov_capture_switch(Cpu *c) { (void)c; }
 static void ov_pseudo_device_id(Cpu *c) {
     uint64_t *out = arg_p(c, 0);
     if (out) account_uid(out);
+    hos_mark_output(out, 2 * sizeof *out);
 }
 // void aoc::GetAddOnContentListChangedEvent(os::SystemEvent *): a real event the game can wait on (Orbitals does, on
 // its own thread from main+0xd91c), never signalled: the host's list does not change. nn::os::SystemEvent holds its
@@ -1007,10 +1030,12 @@ static void ov_pop_open_users(Cpu *c) {
         if (!tokens[i]) {
             tokens[i] = next_token++;
             out[0] = (UserHandle){local, tokens[i]};
+            hos_mark_output(out, sizeof *out);
             n = 1;
         }
     plat_mutex_unlock(&account_lock);
     if (count) *count = n;
+    hos_mark_output(count, sizeof *count);
 }
 
 HOST_OBSERVER("nnosInitialize", obs_os_initialize);

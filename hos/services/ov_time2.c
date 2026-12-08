@@ -66,17 +66,20 @@ static void ov_clock_gettime(Cpu *c) {
     if (!ts) { ret_x(c, (uint64_t)-1); return; }
     uint64_t ns = (int32_t)arg_x(c, 0) == 0 ? plat_unix_time_ns() : plat_now_ns();
     ts[0] = (int64_t)(ns / 1000000000u), ts[1] = (int64_t)(ns % 1000000000u);
+    hos_mark_output(ts, 2 * sizeof *ts);
     ret_x(c, 0);
 }
 static void ov_gettimeofday(Cpu *c) {   // int gettimeofday(struct timeval *, void *tz)
     int64_t *tv = arg_p(c, 0);
     uint64_t ns = plat_unix_time_ns();
     if (tv) tv[0] = (int64_t)(ns / 1000000000u), tv[1] = (int64_t)(ns % 1000000000u / 1000u);
+    hos_mark_output(tv, 2 * sizeof *tv);
     ret_x(c, 0);
 }
 static void ov_time(Cpu *c) {   // time_t time(time_t *)
     int64_t *t = arg_p(c, 0), s = (int64_t)(plat_unix_time_ns() / 1000000000u);
     if (t) *t = s;
+    hos_mark_output(t, sizeof *t);
     ret_x(c, (uint64_t)s);
 }
 // steady_clock::time_point steady_clock::now(): nanoseconds; system_clock::now(): microseconds since 1970 (libc++'s
@@ -105,12 +108,14 @@ static void ov_musl_realtime(Cpu *c) {
     int64_t *ts = arg_p(c, 0);
     uint64_t ns = plat_unix_time_ns();
     if (ts) ts[0] = (int64_t)(ns / 1000000000u), ts[1] = (int64_t)(ns % 1000000000u);
+    hos_mark_output(ts, 2 * sizeof *ts);
     ret_x(c, ts ? 0 : 22);
 }
 static void ov_musl_monotonic(Cpu *c) {
     int64_t *ts = arg_p(c, 0);
     uint64_t ns = plat_now_ns();
     if (ts) ts[0] = (int64_t)(ns / 1000000000u), ts[1] = (int64_t)(ns % 1000000000u);
+    hos_mark_output(ts, 2 * sizeof *ts);
     ret_x(c, ts ? 0 : 22);
 }
 static uint64_t musl_clock[2];   // the host functions' synthetic addresses, registered before hostfn_seal
@@ -180,5 +185,6 @@ void hos_musl_clock_hooks(const char *when) {
                ldr_describe(slot[i], d, sizeof d), ldr_describe(was, b, sizeof b));
         mem_thaw(slot[i], 8);
         __atomic_store_n(p, musl_clock[i], __ATOMIC_RELEASE);
+        hos_mark_output(p, sizeof *p);
     }
 }

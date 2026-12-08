@@ -481,6 +481,7 @@ static void ov_default_vdev(Cpu *c) {
     if (!name) return;
     memset(name, 0, VDEV_NAME);
     memcpy(name, VDEV_OUT, sizeof VDEV_OUT);
+    hos_mark_output(name, VDEV_NAME);
 }
 // Result GetVirtualOutputDeviceProperties(VirtualDeviceProperties *, const AudioDeviceName &): 0x110 bytes, the
 // name at +0, the shortest stream in ns at +0x100 (OutputStreamImpl::Open refuses a capacity below it), 0 at +0x108
@@ -492,6 +493,7 @@ static void ov_vdev_props(Cpu *c) {
     memcpy(p, name, sizeof VDEV_OUT);
     int64_t min_ns = OS_MIN_NS;
     memcpy(p + 0x100, &min_ns, 8);
+    hos_mark_output(p, 0x110);
     ret_x(c, 0);
 }
 
@@ -628,7 +630,10 @@ static void ov_os_gain(Cpu *c) {
 // a glitch to the game, so none are reported
 static void ov_os_stats(Cpu *c) {
     void *out = (void *)(uintptr_t)c->x[8];
-    if (out) memset(out, 0, 24);
+    if (out) {
+        memset(out, 0, 24);
+        hos_mark_output(out, 24);
+    }
 }
 
 HOST_OVERRIDE("_ZN2nn5audio29GetDefaultVirtualOutputDeviceEPNS0_15AudioDeviceNameE", ov_default_vdev);

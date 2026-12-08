@@ -16,6 +16,19 @@
 
 #include "cpu.h"
 #include "dispatch.h"
+#ifdef __PROSPERO__
+#include "platform.h"
+#endif
+
+// PS5 reports native outputs to its software marks after the writer returns.
+static inline void hos_mark_output(const void *dst, size_t n) {
+#ifdef __PROSPERO__
+    if (dst) plat_win_mark_range((uintptr_t)dst, n);
+#else
+    (void)dst;
+    (void)n;
+#endif
+}
 
 // ---- logging and results
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   // "[host] <msg>\n" to the log, one write

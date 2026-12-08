@@ -277,6 +277,7 @@ static void sparse_tile_layout(const nvn_texdesc *d, int32_t *out) {
     uint32_t tw, th, td;
     int n = nvn_tex_sparse_tiles(&s, &tw, &th, &td);
     out[0] = n, out[1] = (int32_t)tw, out[2] = (int32_t)th, out[3] = (int32_t)td;
+    hos_mark_output(out, 4 * sizeof *out);
     NVN_LOG("SparseTileLayout: %d levels of tiles %ux%ux%u (format %#x %ux%ux%u)", n, tw, th, td, d->format, d->width,
             d->height, d->depth);
 }
@@ -332,6 +333,8 @@ NVN_API(nvnTextureViewGetLayers) {
     const view_t *v = arg_p(c, 0);
     *(int *)arg_p(c, 1) = v->min_layer;
     *(int *)arg_p(c, 2) = v->nlayers;
+    hos_mark_output(arg_p(c, 1), sizeof(int));
+    hos_mark_output(arg_p(c, 2), sizeof(int));
     ret_x(c, v->set_layers);
 }
 
@@ -434,6 +437,8 @@ NVN_API(nvnSamplerBuilderGetMinMagFilter) {
     const samp_par *p = SB(c);
     *(uint32_t *)arg_p(c, 1) = p->minf;
     *(uint32_t *)arg_p(c, 2) = p->magf;
+    hos_mark_output(arg_p(c, 1), sizeof(uint32_t));
+    hos_mark_output(arg_p(c, 2), sizeof(uint32_t));
 }
 // void nvnSamplerBuilderGetWrapMode(const NVNsamplerBuilder *b, NVNwrapMode *s, NVNwrapMode *t, NVNwrapMode *r)
 NVN_API(nvnSamplerBuilderGetWrapMode) {
@@ -441,6 +446,9 @@ NVN_API(nvnSamplerBuilderGetWrapMode) {
     *(uint32_t *)arg_p(c, 1) = p->ws;
     *(uint32_t *)arg_p(c, 2) = p->wt;
     *(uint32_t *)arg_p(c, 3) = p->wr;
+    hos_mark_output(arg_p(c, 1), sizeof(uint32_t));
+    hos_mark_output(arg_p(c, 2), sizeof(uint32_t));
+    hos_mark_output(arg_p(c, 3), sizeof(uint32_t));
 }
 NVN_API(nvnSamplerBuilderSetReductionFilter) {
     uint32_t r = (uint32_t)arg_x(c, 1);
@@ -850,6 +858,7 @@ NVN_API(nvnWindowAcquireTexture) {
     NVN_BLOCKING();
     int idx = o->active ? o->next++ % o->active : 0;
     *out = idx;
+    hos_mark_output(out, sizeof *out);
     uint64_t at = idx < 4 ? o->avail[idx] : 0;
     uint64_t pace_ns = 0;
     HITCH("acquire_deadline", __func__, at, idx);
@@ -867,6 +876,7 @@ NVN_API(nvnWindowAcquireTexture) {
         __atomic_store_n(&s->fence, 0, __ATOMIC_RELAXED);
         if (nvn_sync_profile_enabled()) nvn_sync_profile_signal(s, 0, 1);
         __atomic_store_n(&s->fenced, SYNC_SIGNALED, __ATOMIC_RELEASE);
+        hos_mark_output(s, sizeof *s);
     }
     if (perf) {
         const GfxBackend *b = gfx_backend();

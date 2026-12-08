@@ -271,6 +271,7 @@ uint32_t romfs_open(uint64_t *out, const char *path, int mode) {
             refs[j] = 1;
             closing[j] = 0;
             *out = ROMFS_HANDLE_BASE + j;
+            hos_mark_output(out, sizeof *out);
             plat_mutex_unlock(&lock);
             return 0;
         }
@@ -342,6 +343,7 @@ uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uin
                dt / 1e6);
     handle_release(h);
     *out = done;
+    hos_mark_output(out, sizeof *out);
     HITCH("romfs_read_end", __func__, h, done);
     return 0;
 }
@@ -351,6 +353,7 @@ uint32_t romfs_size(int64_t *out, uint64_t h) {
     if (!out || !handle_acquire(h, &size, NULL, NULL)) return FS_R_INVALID;
     handle_release(h);
     *out = (int64_t)size;
+    hos_mark_output(out, sizeof *out);
     return 0;
 }
 
@@ -385,6 +388,7 @@ uint32_t romfs_entry_type(int *out, const char *path) {
         if (*p && nup_find(p)) *out = FS_ENTRY_FILE;
         else if (nup_is_dir(p)) *out = FS_ENTRY_DIRECTORY;
         else return FS_R_PATH_NOT_FOUND;
+        hos_mark_output(out, sizeof *out);
         return 0;
     }
     char hp[PLAT_PATH_MAX * 3];
@@ -392,6 +396,7 @@ uint32_t romfs_entry_type(int *out, const char *path) {
     if (plat_file_exists(hp)) *out = FS_ENTRY_FILE;
     else if (plat_dir_exists(hp)) *out = FS_ENTRY_DIRECTORY;
     else return FS_R_PATH_NOT_FOUND;
+    hos_mark_output(out, sizeof *out);
     return 0;
 }
 
@@ -442,6 +447,7 @@ static void ov_mount_rom(Cpu *c) { ret_x(c, romfs_mount(arg_p(c, 0))); }
 static void ov_query_cache(Cpu *c) {
     uint64_t *out = arg_p(c, 0);
     if (out) *out = 0;
+    hos_mark_output(out, sizeof *out);
     ret_x(c, out ? 0 : FS_R_INVALID);
 }
 // void nn::fs::InitializeForApplication(): SDK-internal; no fs service session is needed

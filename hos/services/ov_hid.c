@@ -224,6 +224,7 @@ static void npad_state(Cpu *c, uint32_t want, int many) {
     if (p >= 0 && want == style) poll(p, style == STYLE_HANDHELD, &s);   // the style GetNpadStyleSet reports
     else s.sampling = sampling;
     *out = s;
+    hos_mark_output(out, sizeof *out);
     if (many) ret_x(c, 1);
 }
 static void ov_state_full_key(Cpu *c) { npad_state(c, STYLE_FULL_KEY, 0); }
@@ -288,12 +289,15 @@ static void ov_disconnect(Cpu *c) {
 static void ov_color(Cpu *c) {
     uint32_t *m = arg_p(c, 0);
     if (m) m[0] = 0xff323232u, m[1] = 0xff0f0f0fu;
+    hos_mark_output(m, 2 * sizeof *m);
     ret_x(c, 0);
 }
 static void ov_color2(Cpu *c) {
     uint32_t *l = arg_p(c, 0), *r = arg_p(c, 1);
     if (l) l[0] = 0xff323232u, l[1] = 0xff0f0f0fu;
     if (r) r[0] = 0xff323232u, r[1] = 0xff0f0f0fu;
+    hos_mark_output(l, 2 * sizeof *l);
+    hos_mark_output(r, 2 * sizeof *r);
     ret_x(c, 0);
 }
 // void BindNpadStyleSetUpdateEvent(const NpadIdType &, os::SystemEventType *, os::EventClearMode): signalled at once,
@@ -343,6 +347,7 @@ static void controller_support(Cpu *c, uint8_t *out, const int8_t *arg) {
         memset(out, 0, 8);
         out[0] = (uint8_t)players;
         memcpy(out + 4, &id, 4);
+        hos_mark_output(out, 8);
     }
     ret_x(c, 0);
 }
@@ -356,6 +361,7 @@ static void touch_header(void *p) {
     if (!p) return;
     int64_t h[2] = {sampling, 0};
     memcpy(p, h, sizeof h);
+    hos_mark_output(p, sizeof h);
 }
 static void ov_touch_state(Cpu *c) { touch_header(arg_p(c, 0)); }
 static void ov_touch_states(Cpu *c) {
@@ -375,6 +381,7 @@ static void ov_six_handles(Cpu *c) {
     uint32_t id = *need_id(c, 2, "GetSixAxisSensorHandles");
     if (!out || count <= 0 || id_player(id, NULL) < 0) { ret_x(c, 0); return; }
     out[0] = handle_of(id, 2);
+    hos_mark_output(out, sizeof *out);
     ret_x(c, 1);
 }
 
@@ -396,6 +403,7 @@ static int six_read(const uint32_t *h, CioSixAxis *out, int max) {
     if (n <= 0) {
         six_rest(out);
         out->sampling = sampling;
+        hos_mark_output(out, sizeof *out);
         n = 1;
     }
     return n;
@@ -419,6 +427,8 @@ static void ov_fusion_params(Cpu *c) {
     float *p = arg_p(c, 0), *r = arg_p(c, 1);
     if (p) *p = 0.03f;
     if (r) *r = 0.4f;
+    hos_mark_output(p, sizeof *p);
+    hos_mark_output(r, sizeof *r);
 }
 static void ov_zero_drift(Cpu *c) { ret_x(c, 1); }   // GyroscopeZeroDriftMode: standard
 
@@ -431,12 +441,14 @@ static void ov_vib_handles(Cpu *c) {
     if (!out || count <= 0 || id_player(id, NULL) < 0) { ret_x(c, 0); return; }
     int n = count < 2 ? count : 2;
     for (int i = 0; i < n; i++) out[i] = handle_of(id, (uint32_t)i);
+    hos_mark_output(out, (size_t)n * sizeof *out);
     ret_x(c, (uint64_t)n);
 }
 static void ov_vib_info(Cpu *c) {
     VibrationDeviceInfo *out = arg_p(c, 0);
     const uint32_t *h = arg_p(c, 1);
     if (out) out->type = 1, out->position = h ? (*h >> 16 & 1) : 0;
+    hos_mark_output(out, sizeof *out);
 }
 
 static VibrationValue vib_last[CIO_MAX_PLAYERS][2];
@@ -471,6 +483,7 @@ static void ov_vib_actual(Cpu *c) {
     VibrationValue v = vib_last[player][h ? (*h >> 16 & 1) : 0];
     plat_mutex_unlock(&lock);
     *out = v.freq_low || v.freq_high ? v : (VibrationValue){0, 160, 0, 320};
+    hos_mark_output(out, sizeof *out);
 }
 
 #define HID(sym, fn) HOST_OVERRIDE("_ZN2nn3hid" sym, fn)
@@ -552,12 +565,14 @@ static void ov_mouse_state(Cpu *c) {
     if (!st) return;
     memset(st, 0, 0x28);
     *(int64_t *)st = __atomic_add_fetch(&mouse_sample, 1, __ATOMIC_RELAXED);
+    hos_mark_output(st, 0x28);
 }
 static void ov_keyboard_state(Cpu *c) {
     uint8_t *st = arg_p(c, 0);
     if (!st) return;
     memset(st, 0, 0x30);
     *(int64_t *)st = __atomic_add_fetch(&kb_sample, 1, __ATOMIC_RELAXED);
+    hos_mark_output(st, 0x30);
 }
 static void ov_zero(Cpu *c) { ret_x(c, 0); }
 // JcmsHandle GetJcmsHandle(const NpadId &, const JcmsType &): a u32, id << 8 | type
@@ -570,12 +585,14 @@ static void ov_jcms_handle(Cpu *c) {
 static void ov_nmouse_states(Cpu *c) {
     int32_t *count = arg_p(c, 0);
     if (count) *count = 0;
+    hos_mark_output(count, sizeof *count);
     ret_x(c, 0);
 }
 // void GetNmouseTypeSet(BitFlagSet<32, NmouseType> *, NmouseHandle): no type
 static void ov_nmouse_types(Cpu *c) {
     uint32_t *set = arg_p(c, 0);
     if (set) *set = 0;
+    hos_mark_output(set, sizeof *set);
 }
 HID("15InitializeMouseEv", ov_void);
 HID("18InitializeKeyboardEv", ov_void);

@@ -10,10 +10,12 @@
 
 #include "cfg.h"
 #include "fs.h"
+#include "gfx.h"
 #include "host.h"
 #include "kernel.h"
 #include "cradlehos/hos.h"
 #include "platform.h"
+#include "ps5_cpu_profile.h"
 
 #define R_OK 0u
 #define ST_FREE 0u
@@ -152,38 +154,47 @@ static int svc_slow_on(void) {
     return on;
 }
 
-static void svc_slow_note(uint32_t imm, uint64_t pc, uint64_t t0) {
-    uint64_t dt = kern_now_ns() - t0;
+static void svc_slow_note(uint32_t imm, uint64_t pc, uint64_t t0, const uint64_t args[4], uint64_t result) {
+    const uint64_t now = kern_now_ns();
+    const uint64_t dt = now - t0;
     if (dt < 100000000ull) return;
     char at[160];
-    rt_log("svc: %#x blocked for %.1f ms at %.1f s tid %u, called from %s", imm, dt / 1e6, (kern_now_ns() - rt_guest_start_ns) / 1e9, (unsigned)plat_thread_id(), ldr_describe(pc, at, sizeof at));
+    uint64_t entry;
+    rt_log("svc: %#x took %.1f ms start_ns %llu end_ns %llu tid %u guest %#x at %s "
+           "args %#llx %#llx %#llx %#llx out_x0 %#llx",
+           imm, dt / 1e6, (unsigned long long)t0, (unsigned long long)now, (unsigned)plat_thread_id(),
+           kern_thread_identity(&entry), ldr_describe(pc, at, sizeof at), (unsigned long long)args[0],
+           (unsigned long long)args[1], (unsigned long long)args[2], (unsigned long long)args[3],
+           (unsigned long long)result);
 }
 
 static void svc_body(Cpu *c, uint32_t imm, uint64_t pc);
 
 void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
+    const unsigned previous = ps5_cpu_enter(PS5_CPU_HOST);
+    const int tm = svc_slow_on();
+    const uint64_t t0 = tm ? kern_now_ns() : 0;
+    uint64_t args[4];
+    if (tm) memcpy(args, c->x, sizeof args);
     kern_checkpoint();
-    int tm = svc_slow_on();
-    uint64_t t0 = tm ? kern_now_ns() : 0;
     if (__builtin_expect(!kern_host_track || !c->thread, 1)) {
         kern_act_svc(1, pc);   // a safe point while it runs: SetThreadActivity's reader may read the Cpu
         svc_body(c, imm, pc);
         kern_act_svc(-1, pc);
-        if (__atomic_load_n(&kern_sched_handoff, __ATOMIC_RELAXED)) kern_svc_return();
-        if (tm) svc_slow_note(imm, pc, t0);
-        return;
+    } else {
+        void *t = c->thread;   // kern_host_track: the SVC counted in the thread's host depth (hostfn.c hostfn_tracked)
+        int *d = kern_host_depth(t);
+        __atomic_store_n(d, *d + 1, __ATOMIC_RELAXED);
+        kern_act_svc(1, pc);
+        svc_body(c, imm, pc);
+        kern_act_svc(-1, pc);
+        const int n = *d - 1;
+        __atomic_store_n(d, n, __ATOMIC_RELAXED);
+        if (!n && kern_preempt_pending(t)) kern_host_left(t);
     }
-    void *t = c->thread;   // kern_host_track: the SVC counted in the thread's host depth (hostfn.c hostfn_tracked)
-    int *d = kern_host_depth(t);
-    __atomic_store_n(d, *d + 1, __ATOMIC_RELAXED);
-    kern_act_svc(1, pc);
-    svc_body(c, imm, pc);
-    kern_act_svc(-1, pc);
-    int n = *d - 1;
-    __atomic_store_n(d, n, __ATOMIC_RELAXED);
-    if (!n && kern_preempt_pending(t)) kern_host_left(t);
     if (__atomic_load_n(&kern_sched_handoff, __ATOMIC_RELAXED)) kern_svc_return();
-    if (tm) svc_slow_note(imm, pc, t0);
+    if (tm) svc_slow_note(imm, pc, t0, args, c->x[0]);
+    ps5_cpu_leave(previous);
 }
 
 static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
@@ -226,6 +237,7 @@ static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
             mem_thaw(x[0], sizeof mi);
             mem_touch(x[0], sizeof mi);
             memcpy((void *)(uintptr_t)x[0], &mi, sizeof mi);
+            hos_mark_output((void *)(uintptr_t)x[0], sizeof mi);
         }
         x[0] = r;
         x[1] = 0;
@@ -267,6 +279,7 @@ static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
         hos_run_exit_hooks();
         fflush(NULL);
         if (svc_test_exit_hook) return svc_test_exit_hook(0);
+        gfx_exit_release();
         plat_exit(0);
     }
     }

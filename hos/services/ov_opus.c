@@ -185,6 +185,8 @@ static void ov_decode(Cpu *c) {
         rt_log("nn::codec: Opus final range %#x != stream %#x (logged once)", (unsigned)final, (unsigned)range);
     *consumed = 8 + n;
     *samples = got;
+    hos_mark_output(consumed, sizeof *consumed);
+    hos_mark_output(samples, sizeof *samples);
     ret_x(c, 0);
 }
 
@@ -396,6 +398,7 @@ static void ov_q_dequeue(Cpu *c) {
         size_t need = sizeof(int16_t) * (size_t)r.samples * (size_t)d->channels;
         if (out && need <= out_size) {
             memcpy(out, r.pcm, need);
+            hos_mark_output(out, need);
             got = r.samples;
         } else ok = 0;
         if (ok) {
@@ -405,7 +408,10 @@ static void ov_q_dequeue(Cpu *c) {
         }
     }
     release(d);
-    if (samples) *samples = got;
+    if (samples) {
+        *samples = got;
+        hos_mark_output(samples, sizeof *samples);
+    }
     QTRACE(4, "nn::codec: dequeue on %#llx: %d samples%s", (unsigned long long)guest, got, ok ? "" : " (output too small)");
     ret_x(c, ok ? 0 : CODEC_R_INVALID);
 }

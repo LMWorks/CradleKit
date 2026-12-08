@@ -812,6 +812,8 @@ static void ov_acquire_input(Cpu *c) {
     }
     plat_mutex_unlock(&d->mu);
     if (!r) MV_TRACE(6, "AcquireInputBufferIndex (%s) -> %d, %d left", d->audio ? "AAC" : "H.264", *idx, *left);
+    hos_mark_output(idx, sizeof *idx);
+    hos_mark_output(left, sizeof *left);
     ret_x(c, (uint64_t)r);
 }
 
@@ -920,7 +922,11 @@ static void ov_acquire_output(Cpu *c) {
         r = 0;
     }
     plat_mutex_unlock(&d->mu);
+    hos_mark_output(idx, sizeof *idx);
+    hos_mark_output(left, sizeof *left);
     if (!r) {
+        hos_mark_output(pts, sizeof *pts);
+        hos_mark_output(flags, sizeof *flags);
         MV_TRACE(8, "AcquireOutputBufferIndex (%s) -> %d time %lld us flags %#x, %d left", d->audio ? "AAC" : "H.264",
                  *idx, (long long)*pts, *flags, *left);
         if (*left) signal_event(c, d, 1);   // a client taking one output per event still needs a wake for the rest
@@ -1005,6 +1011,8 @@ static void ov_output_size(Cpu *c) {
         *size = w * h * 3 / 2;
     }
     *mode = d->mode;
+    hos_mark_output(size, sizeof *size);
+    hos_mark_output(mode, sizeof *mode);
     MV_TRACE(11, "GetOutputBufferSize (%s) -> %d", d->audio ? "AAC" : "H.264", *size);
     ret_x(c, 0);
 }
@@ -1040,6 +1048,7 @@ static int get_output(Cpu *c, Dec *d, int i, uint64_t buf) {
             memset(p + y, 128, need - y);
         }
         plat_mutex_unlock(&d->mu);
+        hos_mark_output(p, need);
     }
     GCALL(c, G.set_range, buf, 0, (uint64_t)(uint32_t)need, 0, 0, 0);
     MV_TRACE(12, "GetOutputBuffer (%s) index %d -> %zu bytes%s", d->audio ? "AAC" : "H.264", i, need,

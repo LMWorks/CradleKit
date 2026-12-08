@@ -42,6 +42,7 @@ static void ov_gai_strerror(Cpu *c) {
         static const char msg[] = "the host is offline";
         char *p = mem_kernel_alloc(sizeof msg, 16);
         memcpy(p, msg, sizeof msg);
+        hos_mark_output(p, sizeof msg);
         text = p;
     }
     ret_x(c, (uint64_t)(uintptr_t)text);
@@ -83,6 +84,7 @@ static void ov_nothing(Cpu *c) { (void)c; }
 static void ov_gai_typed(Cpu *c) {
     void **out = arg_p(c, 3);
     if (out) *out = NULL;
+    hos_mark_output(out, sizeof *out);
     ret_x(c, NX_EAI_FAIL);
 }
 HOST_OVERRIDE("_ZN2nn6socket8internal10InitializeEi", ov_initialize);

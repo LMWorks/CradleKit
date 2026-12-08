@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "host.h"
+#include "cradlehos/hos.h"
 #include "ipc.h"
 #include "platform.h"
 
@@ -211,6 +212,9 @@ static void respond(uint32_t *m, int tipc, const IpcResponse *rs) {
     out[0] = (rs->nxout & 0xf) << 16;
     out[1] = (nwords & 0x3ff) | (special ? 1u << 31 : 0);
     memcpy(m, out, IPC_MSG_BYTES);
+#ifdef __PROSPERO__
+    hos_mark_guest_write((uintptr_t)m, IPC_MSG_BYTES);
+#endif
 }
 
 // CMIF control requests. Domains are not implemented: MNG boots 1.2.1 without them.
@@ -264,6 +268,12 @@ static void dispatch(IpcSession *s, uint32_t *m) {
     }
     if (rq.type == T_CONTROL || rq.type == T_CONTROL_CTX) control(s, &rq, &rs);
     else s->handler(s, &rq, &rs);
+#ifdef __PROSPERO__
+    // IPC map and exchange descriptors can be written in place by a native service.
+    for (unsigned i = 0; i < rq.nb; i++) hos_mark_guest_write(rq.b[i].addr, rq.b[i].size);
+    for (unsigned i = 0; i < rq.nw; i++) hos_mark_guest_write(rq.w[i].addr, rq.w[i].size);
+    for (unsigned i = 0; i < rs.nxout; i++) hos_mark_guest_write(rs.xout[i].addr, rs.xout[i].size);
+#endif
     if (rt_trace & RT_TRACE_IPC) {
         char d[160];
         rt_log("ipc: %s %s %u -> %#x (copy %u move %u) from %s", s->name,

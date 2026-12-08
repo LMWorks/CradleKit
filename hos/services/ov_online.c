@@ -27,12 +27,14 @@ HOST_OVERRIDE("_ZN2nn4nifm22GetCurrentIpConfigInfoEP7in_addrS2_S2_S2_S2_", ov_no
 static void ov_friend_list_available(Cpu *c) {
     uint8_t *out = arg_p(c, 0);
     if (out) *out = 0;
+    hos_mark_output(out, sizeof *out);
     ret_x(c, 0);
 }
 // Result GetFriendList(int *count, Friend *out, const Uid &, int offset, int max, const FriendFilter &)
 static void ov_friend_list(Cpu *c) {
     int32_t *count = arg_p(c, 0);
     if (count) *count = 0;
+    hos_mark_output(count, sizeof *count);
     ret_x(c, 0);
 }
 static void ov_friends_unavailable(Cpu *c) { ret_x(c, FRIENDS_R_UNAVAILABLE); }
@@ -43,6 +45,7 @@ static void ov_friends_unavailable(Cpu *c) { ret_x(c, FRIENDS_R_UNAVAILABLE); }
 static void ov_no_invitation(Cpu *c) {
     uint64_t *size = arg_p(c, 1);
     if (size) *size = 0;
+    hos_mark_output(size, sizeof *size);
     static int logged;
     if (!logged++) rt_log("friends: TryPopFriendInvitationNotificationInfo: no invitation (offline)");
     ret_x(c, 0);

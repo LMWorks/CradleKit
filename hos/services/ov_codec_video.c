@@ -654,6 +654,7 @@ static void dec_submit(Cpu *c, uint64_t *out, uint64_t t, const uint8_t *data, u
         copy = NULL;
         if (out) *out = ++d->submits;
         else d->submits++;
+        hos_mark_output(out, sizeof *out);
         TRACE("%s decoder %u: packet %llu, %llu bytes at %lld ns%s", k_name[d->codec], d->id,
               (unsigned long long)d->submits, (unsigned long long)size, (long long)ts, eos ? ", end" : "");
         ready(d, 0, 1);
@@ -676,6 +677,8 @@ static void dec_acquire(Cpu *c, uint32_t *idx, Sync *sync, uint64_t t) {
         d->fhead = (d->fhead + 1) % CV_FIFO, d->fcount--;
         if (idx) *idx = i;
         if (sync) *sync = (Sync){CV_SYNC, d->id, i, d->buf[i].gen};
+        hos_mark_output(idx, sizeof *idx);
+        hos_mark_output(sync, sizeof *sync);
         TRACE("%s decoder %u: acquire buffer %u (generation %u, %s)", k_name[d->codec], d->id, i, d->buf[i].gen,
               d->buf[i].filled ? "filled" : "waits for its picture");
     }
@@ -717,9 +720,16 @@ static void dec_props(Cpu *c, uint16_t *w, uint16_t *h, uint16_t *cw, uint16_t *
         if (ch) *ch = d->buf[i].h;
         if (ts) *ts = d->buf[i].ts;
         if (eos) *eos = (uint8_t)(d->buf[i].eos != 0);
+        hos_mark_output(w, sizeof *w);
+        hos_mark_output(h, sizeof *h);
+        hos_mark_output(cw, sizeof *cw);
+        hos_mark_output(ch, sizeof *ch);
+        hos_mark_output(ts, sizeof *ts);
+        hos_mark_output(eos, sizeof *eos);
     }
     plat_mutex_unlock(&g_mu);
     if (cs) *cs = 0;   // no player reads it (nxnative); the pictures carry their matrix for the RGBA read
+    hos_mark_output(cs, sizeof *cs);
     ret_x(c, r);
 }
 static void dec_encrypted(Cpu *c) {
@@ -734,6 +744,8 @@ static void ov_calc_size(Cpu *c) {
     uint64_t *size = arg_p(c, 0), *align = arg_p(c, 1);
     if (size) *size = 0x1000;
     if (align) *align = 0x1000;
+    hos_mark_output(size, sizeof *size);
+    hos_mark_output(align, sizeof *align);
     ret_x(c, 0);
 }
 
@@ -747,6 +759,7 @@ static void ov_make_pref(Cpu *c) {
     uint32_t magic = CV_PREF, fmt = (uint32_t)arg_x(c, 2), mode = (uint32_t)arg_x(c, 3);
     if (!p) return;
     memcpy(p, &magic, 4), memcpy(p + 4, &fmt, 4), memcpy(p + 8, &w, 2), memcpy(p + 10, &h, 2), memcpy(p + 12, &mode, 4);
+    hos_mark_output(p, 16);
 }
 // Result InitializeDecoderImagePool(pool, void *mem, size_t, const VideoDecoderImagePreference &, u32 count
 // [, CodecMode])
@@ -848,6 +861,8 @@ static void ov_read_nv12(Cpu *c) {
     size_t yp = arg_x(c, 7), ys = arg_x(c, 8), uvp = arg_x(c, 10), uvs = arg_x(c, 11);
     Pic *s = pool_pic(t, i);
     nv12_region(s, x0, y0, w, h, ly, yp, ys, luv, uvp, uvs);
+    hos_mark_output(ly, ys);
+    hos_mark_output(luv, uvs);
     LOG_ONCE("codec: first NV12 read %ux%u (%s)", w, h, s ? "a decoded picture" : "no picture yet: black");
     TRACE("read NV12 of pool %#llx image %u: %s", (unsigned long long)t, i, s ? "a picture" : "black");
     pic_free(s);
@@ -909,6 +924,7 @@ static void ov_read_rgba(Cpu *c) {
     size_t stride = arg_x(c, 7), size = arg_x(c, 8);
     Pic *s = pool_pic(t, i);
     rgba_region(s, x0, y0, w, h, dst, stride, size);
+    hos_mark_output(dst, size);
     LOG_ONCE("codec: first RGBA read %ux%u (%s)", w, h, s ? "a decoded picture" : "no picture yet: transparent");
     pic_free(s);
     ret_x(c, 0);
@@ -919,6 +935,7 @@ static void ov_read_rgba_hdr(Cpu *c) {
     size_t size = arg_x(c, 8);
     LOG_ONCE("codec: [RED] ReadDecoderOutputImageRgbaHdr: HDR pictures are not served, black");
     if (dst) memset(dst, 0, size);
+    hos_mark_output(dst, size);
     ret_x(c, 0);
 }
 
@@ -1050,6 +1067,7 @@ static void ov_gs_trywait(Cpu *c) { try_wait(c, "_ZN2nn2gs17TryWaitNativeSyncERK
     static void ov_##tag##_ev(Cpu *c) {                                                                                 \
         uint64_t *out = arg_p(c, 0), ev = dec_event(arg_x(c, 1));                                                       \
         if (out) *out = ev;                                                                                             \
+        hos_mark_output(out, sizeof *out);                                                                             \
         ret_x(c, ev ? 0 : CV_BAD);                                                                                      \
     }                                                                                                                   \
     static void ov_##tag##_ev22(Cpu *c) { ret_x(c, dec_event(arg_x(c, 0))); }                                          \

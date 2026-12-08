@@ -3,9 +3,11 @@
 #include "platform_file_map.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
+#ifndef __PROSPERO__
+#include <chrono>
 #include <filesystem>
+#endif
 
 namespace cg {
 namespace {
@@ -139,8 +141,19 @@ void save_binaries(Vk *v, VkPipeline pipeline, const std::string &path) {
 }
 
 template <class Info, class Create>
-VkResult create_cached(Vk *v, const Info &info, Create create, const std::string &stem, VkPipeline *out, int *hit) {
-    if (v->pipeline_binary && !v->pipeline_binary_key.empty()) {
+VkResult create_pipeline(Vk *v, const Info &info, Create create, VkPipelineCache cache, VkPipeline *out) {
+    auto ci = info;
+    if (v->cache_only) ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+    const VkResult result = create(v->dev, cache, 1, &ci, nullptr, out);
+    if (v->cache_only && result == VK_PIPELINE_COMPILE_REQUIRED)
+        vk_log(v, "core: pipeline cache miss (compilation disabled)");
+    return result;
+}
+
+template <class Info, class Create>
+VkResult create_cached(Vk *v, const Info &info, Create create, const std::string &stem, VkPipeline *out, int *hit,
+                       bool use_pipeline_binary = true) {
+    if (use_pipeline_binary && !v->cache_only && v->pipeline_binary && !v->pipeline_binary_key.empty()) {
         auto query = info;
         VkPipelineCreateInfoKHR wrap{VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR, &query};
         VkPipelineBinaryKeyKHR key{VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
@@ -191,7 +204,8 @@ VkResult create_cached(Vk *v, const Info &info, Create create, const std::string
             vkCreatePipelineCache(v->dev, &ci, nullptr, &cache);
         }
     }
-    const VkResult result = create(v->dev, cache, 1, &info, nullptr, out);
+
+    const VkResult result = create_pipeline(v, info, create, cache, out);
     if (!cache) return result;
     bool cache_hit = false;
     for (auto *p = static_cast<const VkBaseInStructure *>(info.pNext); p; p = p->pNext) {
@@ -200,7 +214,7 @@ VkResult create_cached(Vk *v, const Info &info, Create create, const std::string
         if (feedback.pPipelineCreationFeedback)
             cache_hit = feedback.pPipelineCreationFeedback->flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
     }
-    if (!result && (!seeded || !cache_hit)) {
+    if (!v->cache_only && !result && (!seeded || !cache_hit)) {
         if (hit && *hit < 0 && !seeded) *hit = 0;
         size_t size = 0;
         if (!vkGetPipelineCacheData(v->dev, cache, &size, nullptr) && size > 32 && size <= MAX_BYTES) {
@@ -221,6 +235,7 @@ std::string program_stem(const Vk *v, const Program *p) {
 
 constexpr std::string_view STORE_PREFIX = "pipeline-objects-v1-";
 
+#ifndef __PROSPERO__
 bool pipeline_store_name(std::string_view name) {
     if (!name.starts_with(STORE_PREFIX)) return false;
     name.remove_prefix(STORE_PREFIX.size());
@@ -246,6 +261,8 @@ void prune_pipeline_stores(const std::string &dir, const std::string &active) {
     }
 }
 
+#endif
+
 }   // namespace
 
 void vk_pipeline_store_init(Vk *v) {
@@ -255,9 +272,13 @@ void vk_pipeline_store_init(Vk *v) {
     v->pipeline_store = std::string(v->cfg->cache_dir) + "/" + name;
     plat_file_mkdir_p(v->pipeline_store.c_str());
     plat_file_atomic_cleanup_dir(v->pipeline_store.c_str());
-    // Refresh the directory even if all this run's pipeline creates hit the cache.
-    plat_file_write_cache((v->pipeline_store + "/last-used").c_str(), "1", 1);
-    prune_pipeline_stores(v->cfg->cache_dir, name);
+    if (!v->cache_only) {
+        // Refresh the directory even if all this run's pipeline creates hit the cache.
+        plat_file_write_cache((v->pipeline_store + "/last-used").c_str(), "1", 1);
+#ifndef __PROSPERO__
+        prune_pipeline_stores(v->cfg->cache_dir, name);
+#endif
+    }
 
 
     if (!v->pipeline_binary) return;
@@ -272,7 +293,7 @@ void vk_pipeline_store_init(Vk *v) {
 
 VkResult vk_create_cached_pipeline(Vk *v, const Program *p, const VkGraphicsPipelineCreateInfo &ci,
                                    const PipeDesc &desc, VkPipeline *out, int *hit) {
-    if (!v->residency) return vkCreateGraphicsPipelines(v->dev, v->pcache, 1, &ci, nullptr, out);
+    if (!v->residency) return create_pipeline(v, ci, vkCreateGraphicsPipelines, v->pcache, out);
     PipeDesc stable = desc;
     stable.program = 0;
     char suffix[24];
@@ -282,8 +303,18 @@ VkResult vk_create_cached_pipeline(Vk *v, const Program *p, const VkGraphicsPipe
 
 VkResult vk_create_cached_pipeline(Vk *v, const Program *p, const VkComputePipelineCreateInfo &ci,
                                    unsigned variant, VkPipeline *out) {
-    if (!v->residency) return vkCreateComputePipelines(v->dev, v->pcache, 1, &ci, nullptr, out);
+    if (!v->residency) return create_pipeline(v, ci, vkCreateComputePipelines, v->pcache, out);
     return create_cached(v, ci, vkCreateComputePipelines, program_stem(v, p) + "-c" + std::to_string(variant), out, nullptr);
+}
+
+VkResult vk_create_builtin_pipeline(Vk *v, const char *name, const VkComputePipelineCreateInfo &info,
+                                    VkPipeline *out) {
+    auto ci = info;
+    if (v->cache_only) ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+    // Cache-only creation uses the same Vulkan pipeline cache blob as the offline build.
+    if (v->residency)
+        return create_cached(v, ci, vkCreateComputePipelines, v->pipeline_store + "/builtin-" + name, out, nullptr, false);
+    return vkCreateComputePipelines(v->dev, v->pcache, 1, &ci, nullptr, out);
 }
 
 }   // namespace cg

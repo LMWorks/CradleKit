@@ -1570,6 +1570,10 @@ static int start_prebuild(CgCore *c, const char *manifest_path, int wait, CgCore
     return ok;
 }
 
+int cg_core_prebuild_builtins(CgCore *c) {
+    return c && c->be && c->be->prebuild_builtins && c->be->prebuild_builtins(c->be->self);
+}
+
 int cg_core_prebuild(CgCore *c, const char *manifest_path, int wait, CgCorePrebuildStats *out) {
     return start_prebuild(c, manifest_path, wait, out, false);
 }

@@ -7,7 +7,7 @@
 // driver does; --ps5 applies the console's driver preset (gfx/driver/preset_ps5.txt) and the database cache format.
 //
 //   x_core_prebuild build <manifest> <out-dir> [--icd <json> | --driver <library>] [--ps5] [--pipelines]
-//                         [--no-standins] [--once]
+//                         [--no-standins] [--builtins-only] [--once]
 //   x_core_prebuild export-host <profile> [--icd <json> | --driver <library>] [--ps5] [--pipelines] [--no-standins]
 //   x_core_prebuild presets
 //   x_core_prebuild query [--icd <json>] [--pipelines] [--no-standins] [--capabilities]
@@ -61,7 +61,7 @@ void log_line(void *, const char *line) {
 int usage() {
     fprintf(stderr,
             "usage: x_core_prebuild build <manifest> <out-dir> [--icd <json> | --driver <library>] [--ps5] [--pipelines]\n"
-            "                             [--no-standins] [--no-translation-cache] [--once] [-v]\n"
+            "                             [--no-standins] [--no-translation-cache] [--builtins-only] [--once] [-v]\n"
             "       x_core_prebuild export-host <profile> [--icd <json> | --driver <library>] [--ps5] [--pipelines]\n"
             "                                   [--no-standins] [-v]\n"
             "       x_core_prebuild presets\n"
@@ -141,11 +141,12 @@ int sanitize(int argc, char **argv) {
 
 // The prebuild itself, in this process
 int build_here(const std::string &manifest, const std::string &out, int pipelines, int no_standins,
-               bool no_translation_cache) {
+               bool no_translation_cache, bool builtins_only, bool ps5) {
     CgCoreConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.device = CG_DEVICE_VULKAN, cfg.cache_dir = out.c_str(), cfg.pipelines = pipelines, cfg.no_standins = no_standins;
     cfg.no_translation_cache = no_translation_cache;
+    cfg.no_manifest = builtins_only;
     cfg.prebuild = CG_PREBUILD_OFF;   // this tool explicitly builds the selected manifest below
     CgCoreHost host = {nullptr, nullptr, log_line};
     const char *why = "";
@@ -155,6 +156,16 @@ int build_here(const std::string &manifest, const std::string &out, int pipeline
         return 2;
     }
     printf("x_core_prebuild: device %s (%s)\n", cg_core_device_name(c), cg_core_device_id(c));
+    if (pipelines && (ps5 || builtins_only) && !cg_core_prebuild_builtins(c)) {
+        fprintf(stderr, "x_core_prebuild: built-in pipeline creation failed\n");
+        cg_core_destroy(c);
+        return 2;
+    }
+    if (builtins_only) {
+        cg_core_destroy(c);
+        puts("x_core_prebuild: indirect and IMPORT detile pipelines ready");
+        return 0;
+    }
     CgCorePrebuildStats st;
     int ok = cg_core_prebuild(c, manifest.c_str(), 1, &st);
     std::string id = cg_core_device_id(c);
@@ -256,13 +267,15 @@ int build(int argc, char **argv) {
     if (argc < 4) return usage();
     const std::string manifest = absolute(argv[2]), out = absolute(argv[3]);
     DriverOptions opts;
-    bool once = false, no_translation_cache = false;
+    bool once = false, no_translation_cache = false, builtins_only = false;
     for (int i = 4; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "--once") once = true;
         else if (a == "--no-translation-cache") no_translation_cache = true;
+        else if (a == "--builtins-only") builtins_only = true;
         else if (!driver_option(opts, a, i, argc, argv)) return usage();
     }
+    if (builtins_only && !opts.pipelines) return usage();
     plat_file_mkdir_p(out.c_str());
     if (!configure_driver(opts, out + "/icd.json", out.c_str())) {
         fprintf(stderr, "x_core_prebuild: cannot configure the driver\n");
@@ -270,7 +283,12 @@ int build(int argc, char **argv) {
     }
     if (!getenv("MESA_SHADER_CACHE_DIR")) setenv_("MESA_SHADER_CACHE_DIR", (out + "/mesa-cache").c_str());
     if (!once) return build_children(argc, argv);
-    return build_here(manifest, out, opts.pipelines, opts.no_standins, no_translation_cache);
+#ifdef __PROSPERO__
+    constexpr bool ps5 = true;
+#else
+    const bool ps5 = opts.ps5;
+#endif
+    return build_here(manifest, out, opts.pipelines, opts.no_standins, no_translation_cache, builtins_only, ps5);
 }
 
 int export_host(int argc, char **argv) {

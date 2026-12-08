@@ -658,6 +658,8 @@ typedef struct CgCorePrebuildStats {
     uint64_t translation_hits, translation_misses, translation_writes, translation_write_failures;
     uint64_t translation_variants_failed;  // CPU-only draw variants the translator refused
 } CgCorePrebuildStats;
+// Offline tool, before any submissions. Creates the bundled helper pipelines in the configured cache.
+int cg_core_prebuild_builtins(CgCore *c);
 int cg_core_prebuild(CgCore *c, const char *manifest_path, int wait, CgCorePrebuildStats *out);
 void cg_core_prebuild_stats(CgCore *c, CgCorePrebuildStats *out);
 // Save a Vulkan core's translation target for x_core_prebuild translate. Returns 0 on I/O error, without Vulkan,

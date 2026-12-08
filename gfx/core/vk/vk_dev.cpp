@@ -648,6 +648,12 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     so.shaderObject = VK_TRUE;
     VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, v->pipe_mode ? opt : (void *)&so};
     f13.dynamicRendering = VK_TRUE, f13.synchronization2 = VK_TRUE, f13.maintenance4 = f13_have.maintenance4;
+    v->cache_only = setting("CG_VK_CACHE_ONLY", false);
+    if (v->cache_only && (!v->pipe_mode || !f13_have.pipelineCreationCacheControl)) {
+        *why = "CG_VK_CACHE_ONLY needs the pipeline path and pipelineCreationCacheControl";
+        return 0;
+    }
+    f13.pipelineCreationCacheControl = v->cache_only;
     f13.shaderDemoteToHelperInvocation = f13_have.shaderDemoteToHelperInvocation;
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
     f12.drawIndirectCount = v->has_draw_indirect_count = f12_have.drawIndirectCount;

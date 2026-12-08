@@ -382,6 +382,12 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->standins = v->standins;
     b->fs_guard_by_blend = v->nan_guard_blend;
     b->static_blend = !!(v->statics & PS_BLEND);
+    if (v->pipe_mode) b->prebuild_builtins = [](void *self) {
+        Vk *v = V(self);
+        const bool indirect = vk_indirect_init(v);
+        const bool detile = vk_import_detile_init(v, true);
+        return indirect && detile;
+    };
     b->prebuild_draw = v->pipe_mode ? vk_prebuild_draw : nullptr;
     b->pipe_stats = vk_pipe_stats, b->device_id = be_device_id, b->set_programs = be_set_programs;
     b->object_stats = v->pipe_mode ? nullptr : be_object_stats;

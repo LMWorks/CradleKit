@@ -862,7 +862,7 @@ struct DetileParams {
     uint32_t source_word, row_bytes, rows, columns, block_height, switch2;
 };
 
-bool vk_import_detile_init(Vk *v, bool) {
+bool vk_import_detile_init(Vk *v, bool prebuild) {
     if (v->import_detile_init) return v->import_detile_pipeline != VK_NULL_HANDLE;
     v->import_detile_init = true;
     const VkDescriptorSetLayoutBinding bindings[] = {
@@ -887,7 +887,8 @@ bool vk_import_detile_init(Vk *v, bool) {
 #ifdef __PROSPERO__
     prebuild = true;
 #endif
-    const VkResult result = vkCreateComputePipelines(v->dev, v->pcache, 1, &pipe, nullptr, &v->import_detile_pipeline);
+    const VkResult result = prebuild ? vk_create_builtin_pipeline(v, "import-detile", pipe, &v->import_detile_pipeline)
+        : vkCreateComputePipelines(v->dev, v->pcache, 1, &pipe, nullptr, &v->import_detile_pipeline);
     vkDestroyShaderModule(v->dev, mod, nullptr);
     if (result != VK_SUCCESS) vk_log(v, "core: IMPORT detile pipeline creation failed (%d)", (int)result);
     return result == VK_SUCCESS;

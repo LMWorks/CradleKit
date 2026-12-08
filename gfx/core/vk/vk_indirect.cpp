@@ -30,7 +30,9 @@ bool vk_indirect_init(Vk *v) {
     VkPipelineShaderStageCreateInfo stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
                                               VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr};
     VkComputePipelineCreateInfo pipeline = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0, stage, v->indirect_layout};
-    const VkResult result = vkCreateComputePipelines(v->dev, v->pcache, 1, &pipeline, nullptr, &v->indirect_pipeline);
+    const VkResult result = vk_create_builtin_pipeline(v, "indirect", pipeline, &v->indirect_pipeline);
+    if (v->cache_only && result == VK_PIPELINE_COMPILE_REQUIRED)
+        vk_log(v, "core: indirect pipeline cache miss (run the offline built-ins prebuild for this driver)");
     vkDestroyShaderModule(v->dev, mod, nullptr);
     return result == VK_SUCCESS;
 }

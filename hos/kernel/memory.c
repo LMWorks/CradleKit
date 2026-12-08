@@ -937,8 +937,8 @@ static void reexec_or_fail(const char *what) {
 void mem_init(void) {
     if (L.pool) return;
 #ifdef __PROSPERO__
-#if !defined(RT_ALL_STORES_MARKED) || RT_MEM_BASE != 0
-    rt_fatal("memory: PS5 HOS requires a zero-based lift with store marks");
+#if !defined(RT_SOFT_WATCH_MARKS) || RT_MEM_BASE != 0
+    rt_fatal("memory: PS5 HOS requires a zero-based lift with soft-watch marks");
 #endif
     const char *why;
     if (!plat_win_init(&why)) rt_fatal("memory: cannot initialize the PS5 window: %s", why);

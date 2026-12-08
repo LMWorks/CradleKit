@@ -6047,7 +6047,160 @@ static void import_copy_coverage_test() {
 
 
 
+void import_ordered_image_copy_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    CgCoreHost host{nullptr, written, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED) {
+        puts("t_core_vk: ordered image copy skipped (no host import)");
+        be->destroy(v);
+        return;
+    }
+    v->strict_import = true;
+    CgImage d = image();
+    d.stride += 32;
+    d.size = d.layer_size = (uint64_t)d.stride * d.height;
+    auto *im = cg::vk_img_get(v, &d, 0);
+    T_CHECK(im);
+    if (im) {
+        cg::Batch batch{};
+        batch.profile_import = true;
+        v->batch = &batch;
+        const auto &pool = v->pools[0];
+        cg::vk_cmd_begin(v);
+        const uint64_t submitted = v->seq_submitted;
+        cg::vkCmdFillBuffer(v->cur_cb, pool.buf, d.addr - pool.addr, d.size, 0x34343434);
+        cg::vk_barrier_all(v->cur_cb);
+        cg::vkCmdFillBuffer(v->cur_cb, pool.buf, d.addr - pool.addr + d.stride, 4, 0x68686868);
+        cg::vk_mem_import_written(v, &pool, d.addr, d.size);
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im));
+        T_EQ_U64(v->seq_submitted, submitted);
+        T_EQ_U64(batch.import_frame[cg::IF_GPU_IMAGE_COPIES], 1);
+        T_EQ_U64(batch.import_frame[cg::IF_IMAGE_CUTS], 0);
+        T_EQ_U64(cg::vk_cmd_submit(v, 1, true), VK_SUCCESS);
+        v->batch = nullptr;
+        CgView view = whole();
+        CgRegion region = {0, 0, 0, 64, 64, 1};
+        uint8_t pixels[16384];
+        T_CHECK(be->read_image(v, &d, &view, &region, pixels, 256, sizeof pixels));
+        T_EQ_U64(pixels[0], 0x34);
+        T_EQ_U64(pixels[256], 0x68);
+        T_EQ_U64(pixels[260], 0x34);
+    }
+    be->destroy(v);
+}
 
+void import_tiled_image_refresh_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    cfg.log_every = 1;
+    CgCoreHost host{nullptr, written, [](void *, const char *line) {
+        if (strstr(line, "import reasons frame=")) puts(line);
+    }};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED) {
+        puts("t_core_vk: tiled image refresh skipped (no host import)");
+        be->destroy(v);
+        return;
+    }
+    v->strict_import = v->import_stats = true;
+    v->cur_frame = 0;
+    const auto &pool = v->pools[0];
+
+    uint64_t fence = 1;
+    for (uint32_t format : {0x45u, 0x4eu, 0x01u}) {
+        CgImage d = image();
+        d.addr += format == 0x45 ? 12 : 256 * 1024 + 12;
+        d.format = format;
+        d.linear = 0;
+        d.width = d.height = format == 0x45 ? 256 : 128;
+        d.levels = format == 0x45 ? 2 : format == 0x01 ? 8 : 1;
+        d.tile_h = 3;
+        d.gob_order = format == 0x45 ? CG_GOB_SWITCH2 : CG_GOB_TX1;
+        cg::LevelLayout layout[8];
+        std::vector<uint8_t> expected[8];
+        d.size = 0;
+        for (unsigned l = 0; l < d.levels; ++l) {
+            T_CHECK(cg::level_layout(&d, l, &layout[l]));
+            const auto &L = layout[l];
+            d.size += L.size;
+            auto &want = expected[l];
+            want.resize((size_t)L.row_bytes * L.h);
+            for (size_t i = 0; i < want.size(); i++) want[i] = (uint8_t)((i * 73 + (i >> 7) + l * 19) % 251);
+            cg::swizzle(&d, L, reinterpret_cast<uint8_t *>(uintptr_t(d.addr + L.offset)), 0, 1,
+                        want.data(), L.row_bytes, want.size());
+        }
+        d.layer_size = d.size;
+        auto *im = cg::vk_img_get(v, &d, 0);
+        T_CHECK(im);
+        if (!im) continue;
+        cg::vk_cmd_begin(v);
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im));
+        T_EQ_U64(cg::vk_cmd_submit(v, fence++, true), VK_SUCCESS);
+        T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+
+        // Exercise the same bytes first through the CPU hash path, then the ordered GPU refresh.
+        for (unsigned mode = 0; mode < 3; ++mode) {
+            v->import_gpu_detile = mode != 0;
+            cg::Batch batch{};
+            batch.profile_import = mode != 2;
+            v->batch = &batch;
+            cg::vk_cmd_begin(v);
+            const uint64_t start = v->seq_submitted;
+            for (unsigned l = 0; l < d.levels; ++l) {
+                const auto &L = layout[l];
+                const uint32_t x = std::min(mode == 1 ? 40u : 20u, (L.row_bytes - 1) & ~3u);
+                const uint32_t y = std::min(11u, L.h - 1);
+                const uint8_t value = 0xa0 + 8 * mode + l;
+                const uint64_t off = L.offset + cg::bl_offset(L, x, y, 0);
+                cg::vkCmdFillBuffer(v->cur_cb, pool.buf, d.addr - pool.addr + off, 4, 0x01010101u * value);
+                memset(expected[l].data() + y * L.row_bytes + x, value, std::min(4u, L.row_bytes - x));
+            }
+            cg::vk_mem_import_written(v, &pool, d.addr, d.size, true);
+            if (mode == 2) cg::vk_img_mark_storage(v, d.addr, layout[0].size, cg::TEX_CPU_MARK);
+            T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im));
+            T_EQ_U64(v->seq_submitted - start, mode == 0);
+            if (batch.profile_import) T_EQ_U64(batch.import_frame[cg::IF_HASH_MIPS], mode == 0 ? d.levels : 0);
+            T_EQ_U64(v->import_detile_mips, mode == 0 ? 0 : d.levels);
+            T_EQ_U64(v->import_detile_padded, mode != 0 && format == 0x01 ? 2 : 0);
+            T_EQ_U64(v->import_detile_exact, mode == 2);
+            T_EQ_U64(v->import_cpu_frame[cg::IMPORT_WAIT_IMAGE_SHADER].cuts, mode == 0);
+            T_EQ_U64(v->import_cpu_frame[cg::IMPORT_WAIT_IMAGE_EXACT].cuts, 0);
+            if (mode != 0) {
+                T_EQ_U64(v->import_cpu_frame[cg::IMPORT_WAIT_IMAGE_SHADER].calls, 0);
+                T_EQ_U64(v->import_cpu_frame[cg::IMPORT_WAIT_IMAGE_EXACT].calls, 0);
+            }
+            const uint64_t frame = fence;
+            T_EQ_U64(cg::vk_cmd_submit(v, fence++, true), VK_SUCCESS);
+            v->batch = nullptr;
+            cg::vk_mem_import_stats_present(v, frame);
+            for (unsigned l = 0; l < d.levels; ++l) {
+                const auto &L = layout[l];
+                CgView view = whole();
+                view.base_level = l;
+                CgRegion region = {0, 0, 0, int(d.width >> l), int(d.height >> l), 1};
+                std::vector<uint8_t> actual(expected[l].size());
+                T_CHECK(cg::vk_img_read(v, &d, &view, &region, actual.data(), L.row_bytes, actual.size(), false));
+                T_CHECK(actual == expected[l]);
+            }
+        }
+    }
+    v->cur_frame = -1;
+    be->destroy(v);
+}
 
 void import_texture_consumer_test() {
     CgCoreConfig cfg{};
@@ -8931,6 +9084,8 @@ int main(int argc, char **argv) {
         import_image_mark_fanout_test();
         import_standin_descriptor_test();
         import_copy_coverage_test();
+        import_ordered_image_copy_test();
+        import_tiled_image_refresh_test();
         import_texture_consumer_test();
         import_descriptor_coverage_test();
         import_handle_readback_test();
@@ -9074,6 +9229,8 @@ int main(int argc, char **argv) {
     import_image_mark_fanout_test();
     import_standin_descriptor_test();
     import_copy_coverage_test();
+    import_ordered_image_copy_test();
+    import_tiled_image_refresh_test();
     import_texture_consumer_test();
     import_descriptor_coverage_test();
     import_handle_readback_test();

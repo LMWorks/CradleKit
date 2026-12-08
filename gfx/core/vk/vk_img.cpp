@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Images, views and samplers of the Vulkan back end. An image is made the first time a batch uses a CgImage (by its
 // key) and kept in GENERAL layout for its life (attachments, sampling and transfers alike; finer layouts are a later
-// optimisation). Guest block-linear storage goes through CPU staging. Depth and stencil
-// images are not uploaded. Images in GPU-only memory start cleared.
+// optimisation). Guest block-linear storage usually goes through CPU staging. Strict IMPORT can detile a pending
+// GPU writer's storage directly into a transfer buffer, in queue order. Depth and stencil
+// images are not uploaded (their packed console layouts are not decoded yet); images in GPU-only memory start cleared.
 #include <algorithm>
 #include <bit>
 
@@ -10,6 +11,7 @@
 #include "vk_snapshot.h"
 #include "vk_mirror_hash.h"
 #include "vk_astc.h"
+#include "shaders/import_detile_spv.h"
 
 namespace cg {
 
@@ -520,6 +522,11 @@ void vk_img_transcoder_destroy(Vk *v) {
         vk_log(v, "core: ASTC images: %llu as RGBA8 (%.1f MB), %llu as BC (%.1f MB)", (unsigned long long)v->astc_images[0],
                v->astc_bytes[0] / 1048576.0, (unsigned long long)v->astc_images[1], v->astc_bytes[1] / 1048576.0);
     vk_astc_destroy((AstcTranscoder *)v->transcoder);
+    if (v->import_detile_pipeline) vkDestroyPipeline(v->dev, v->import_detile_pipeline, nullptr);
+    if (v->import_detile_layout) vkDestroyPipelineLayout(v->dev, v->import_detile_layout, nullptr);
+    if (v->import_detile_set) vkDestroyDescriptorSetLayout(v->dev, v->import_detile_set, nullptr);
+    if (v->import_detile_buf)
+        vkDestroyBuffer(v->dev, v->import_detile_buf, nullptr), vk_free(v, &v->import_detile_a);
     if (v->astc_bc) vkDestroyBuffer(v->dev, v->astc_bc, nullptr), vk_free(v, &v->astc_bc_a);
     v->astc_bc = VK_NULL_HANDLE, v->astc_bc_size = 0;
     if (v->astc_out) vkDestroyBuffer(v->dev, v->astc_out, nullptr), vk_free(v, &v->astc_out_a);
@@ -824,6 +831,126 @@ static bool hash_guest_level(const Img *im, const uint8_t *base, uint32_t l, uin
     });
 }
 
+// With the writer in this part, a plain pitch image can consume the import directly in queue order.
+static uint64_t copy_import_image(Vk *v, VkCommandBuffer cb, Img *im) {
+    const CgImage &d = im->d;
+    if (d.target != 1 || !d.linear || d.levels > 1 || im->layers != 1 || d.samples > 1 ||
+        im->runs || im->astc_bw || (im->owned && !im->owned->empty()))
+        return 0;
+    const FormatInfo f = format_info(d.format);
+    if (f.bw != 1 || f.bh != 1) return 0;
+    LevelLayout l;
+    if (!level_layout(&d, 0, &l) || l.w != d.width || l.h != d.height || !l.bpb ||
+        !l.size || l.size > d.size) return 0;
+    const uint32_t stride = d.stride ? d.stride : l.row_bytes;
+    if (stride < l.row_bytes || stride % l.bpb) return 0;
+    const PoolBuf *pool = vk_mem_find(v, d.addr, l.size);
+    if (!pool || pool->kind != POOL_IMPORTED || !pool->cpu_visible || !pool->buf) return 0;
+    const uint64_t offset = d.addr - pool->addr;
+    if (offset % 4 || offset % l.bpb) return 0;
+    if (im->dirty == 2) barrier_img(v, cb, im, VK_IMAGE_LAYOUT_UNDEFINED);
+    else vk_barrier_all(cb);
+    const VkBufferImageCopy copy = {offset, stride / l.bpb, 0, {im->aspects, 0, 0, 1},
+                                   {0, 0, 0}, {d.width, d.height, 1}};
+    vkCmdCopyBufferToImage(cb, pool->buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+    im->raw_hash_valid = 0;
+    if (v->batch) v->batch->import_count(IF_GPU_IMAGE_COPIES);
+    return (uint64_t)l.row_bytes * l.h;
+}
+
+struct DetileParams {
+    uint32_t source_word, row_bytes, rows, columns, block_height, switch2;
+};
+
+bool vk_import_detile_init(Vk *v, bool) {
+    if (v->import_detile_init) return v->import_detile_pipeline != VK_NULL_HANDLE;
+    v->import_detile_init = true;
+    const VkDescriptorSetLayoutBinding bindings[] = {
+        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+    };
+    const VkDescriptorSetLayoutCreateInfo set = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
+        VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, 2, bindings};
+    if (vkCreateDescriptorSetLayout(v->dev, &set, nullptr, &v->import_detile_set) != VK_SUCCESS) return false;
+    const VkPushConstantRange push = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(DetileParams)};
+    const VkPipelineLayoutCreateInfo layout = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1,
+                                               &v->import_detile_set, 1, &push};
+    if (vkCreatePipelineLayout(v->dev, &layout, nullptr, &v->import_detile_layout) != VK_SUCCESS) return false;
+    const VkShaderModuleCreateInfo shader = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
+                                            sizeof(import_detile_spv), import_detile_spv};
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(v->dev, &shader, nullptr, &mod) != VK_SUCCESS) return false;
+    const VkPipelineShaderStageCreateInfo stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                                                   VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr};
+    const VkComputePipelineCreateInfo pipe = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
+                                             stage, v->import_detile_layout};
+#ifdef __PROSPERO__
+    prebuild = true;
+#endif
+    const VkResult result = vkCreateComputePipelines(v->dev, v->pcache, 1, &pipe, nullptr, &v->import_detile_pipeline);
+    vkDestroyShaderModule(v->dev, mod, nullptr);
+    if (result != VK_SUCCESS) vk_log(v, "core: IMPORT detile pipeline creation failed (%d)", (int)result);
+    return result == VK_SUCCESS;
+}
+
+struct DetileSource { VkDescriptorBufferInfo desc; uint32_t word, row_bytes, row_length; };
+
+static bool plan_import_detile(Vk *v, const Img *im, const LevelLayout &l, DetileSource &src) {
+    const auto &limits = v->props.limits;
+    // Each shader lane loads a word. A short mip row may use only part of its
+    // last word; the rest is in the same GOB and Vulkan skips the padding.
+    const uint64_t pitch = (l.row_bytes + 3ull) & ~3ull;
+    const uint64_t bytes = pitch * l.h;
+    if (!bytes || !l.bpb || pitch % l.bpb || l.td || l.offset > im->d.size || l.size > im->d.size - l.offset ||
+        bytes > limits.maxStorageBufferRange || bytes > UINT32_MAX ||
+        (l.row_bytes + 63ull) / 64 > limits.maxComputeWorkGroupCount[0] ||
+        (l.h + 3ull) / 4 > limits.maxComputeWorkGroupCount[1]) return false;
+    const uint64_t addr = im->d.addr + l.offset;
+    const PoolBuf *pool = vk_mem_find(v, addr, l.size);
+    if (!pool || pool->kind != POOL_IMPORTED || !pool->buf) return false;
+    const uint64_t offset = addr - pool->addr, alignment = limits.minStorageBufferOffsetAlignment;
+    const uint64_t start = offset & ~(alignment - 1), prefix = offset - start;
+    if ((offset & 3) || prefix + l.size > limits.maxStorageBufferRange || prefix + l.size > UINT32_MAX) return false;
+    if (!vk_import_detile_init(v, false) ||
+        !ensure_buf(v, &v->import_detile_buf, &v->import_detile_a, &v->import_detile_size, bytes,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 64ull << 10)) return false;
+    const uint32_t row_length = pitch == l.row_bytes ? 0 : (uint32_t)(pitch / l.bpb) * format_info(im->d.format).bw;
+    src = {{pool->buf, start, prefix + l.size}, (uint32_t)(prefix / 4), (uint32_t)pitch, row_length};
+    return true;
+}
+
+static uint64_t record_import_detile(Vk *v, VkCommandBuffer cb, Img *im, uint32_t level,
+                                     const LevelLayout &l, const DetileSource &src, bool speculative) {
+    const uint64_t bytes = (uint64_t)src.row_bytes * l.h;
+    const DetileParams push = {src.word, src.row_bytes, l.h, l.gx, l.th, l.gob == CG_GOB_SWITCH2};
+    const VkDescriptorBufferInfo dst = {v->import_detile_buf, 0, bytes};
+    const VkWriteDescriptorSet writes[] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1,
+         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &src.desc},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1,
+         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dst},
+    };
+    const bool profile = v->prof && v->prof_open < 0;
+    if (profile) vk_prof_begin(v, VK_PROF_IMPORT_DETILE, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+    vk_barrier_all(cb);   // imported writes and any earlier transfer reading the scratch
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, v->import_detile_pipeline);
+    vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_COMPUTE, v->import_detile_layout, 0, 2, writes);
+    vkCmdPushConstants(cb, v->import_detile_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+    vkCmdDispatch(cb, (src.row_bytes + 63) / 64, (l.h + 3) / 4, 1);
+    vk_barrier_all(cb);
+    const VkBufferImageCopy copy = {0, src.row_length, 0, {im->aspects, level, 0, 1}, {0, 0, 0},
+                                   {mip_w(im->d.width, level), mip_w(im->d.height, level), 1}};
+    vkCmdCopyBufferToImage(cb, dst.buffer, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+    if (profile) vk_prof_end(v, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+    if (v->import_stats) {
+        ++v->import_detile_mips;
+        v->import_detile_bytes += bytes;
+        v->import_detile_padded += src.row_length != 0;
+        v->import_detile_exact += !speculative;
+    }
+    return bytes;
+}
+
 // Outside any pass: a new image gets its layout; a written one its texels from its storage
 static bool prepare_image(Vk *v, VkCommandBuffer cb, Img *im, bool present) {
     if (v->import_merge_pending && !vk_img_merge_pending(v)) return false;
@@ -845,9 +972,16 @@ static bool prepare_image(Vk *v, VkCommandBuffer cb, Img *im, bool present) {
     const bool is3d = im->d.target == 2;
     const uint32_t only = im->dirty == 1 ? im->dirty_levels : 0;   // (0: every level)
     const uint32_t nlayer = is3d ? 1 : im->layers;
+    uint64_t direct_bytes = 0;
+    uint32_t detile = 0;
+    DetileSource sources[32];
     if (v->strict_import && guest && color && v->import_write_seq > v->import_cpu_done) {
         uint64_t writer = 0;
         unsigned wait_kinds = 0;
+        const bool record_copy = !present && !v->cur_in_pass && v->cur_cb == cb;
+        const bool tiled_copy = record_copy && v->cur_frame >= 0 && v->import_gpu_detile &&
+                                im->d.target == 1 && !im->d.linear && im->d.samples <= 1 &&
+                                nlayer == 1 && !im->runs && !im->astc_bw;
         for (uint32_t l = 0; l < levels; ++l) {
             if (only && (l > 31 || !(only >> l & 1))) continue;
             LevelLayout L;
@@ -866,19 +1000,25 @@ static bool prepare_image(Vk *v, VkCommandBuffer cb, Img *im, bool present) {
             if (mip_writer <= v->import_cpu_done) continue;
             const uint32_t bit = l < 32 ? 1u << l : 0;
             const bool speculative = (im->uncertain_levels & bit) != 0;
+            if (tiled_copy && bit && plan_import_detile(v, im, L, sources[l])) {
+                detile |= bit;
+                continue;
+            }
             // Attribute the blocking marker, including ties among mips that share it.
             if (mip_writer > writer) wait_kinds = 0;
             if (mip_writer >= writer) wait_kinds |= speculative ? 1 : 2;
             writer = std::max(writer, mip_writer);
         }
-        {
+        if (writer > v->seq_submitted && record_copy)
+            direct_bytes = copy_import_image(v, cb, im);
+        if (!direct_bytes) {
             if (writer > v->seq_submitted && v->batch && v->batch->profile_import &&
                 !v->batch->import_frame[IF_IMAGE_CUTS])
                 vk_log(v, "core: import image upload cut addr=%#llx format=%u target=%u linear=%u split=%u "
-                          "extent=%ux%u layers=%u dirty=%#x speculative=%#x writer-part=%llu",
+                          "extent=%ux%u layers=%u detiled=%#x dirty=%#x speculative=%#x writer-part=%llu",
                        (unsigned long long)im->d.addr, (unsigned)im->d.format, (unsigned)im->d.target,
                        (unsigned)im->d.linear, (unsigned)(im->runs != nullptr), im->d.width, im->d.height,
-                       nlayer, only, im->uncertain_levels, (unsigned long long)writer);
+                       nlayer, detile, only, im->uncertain_levels, (unsigned long long)writer);
             const ImportWaitSite site = wait_kinds == 1 ? IMPORT_WAIT_IMAGE_SHADER :
                                         wait_kinds == 2 ? IMPORT_WAIT_IMAGE_EXACT : IMPORT_WAIT_IMAGE_MIXED;
             if (!vk_mem_wait_image_writer(v, writer, site)) return false;
@@ -913,7 +1053,7 @@ static bool prepare_image(Vk *v, VkCommandBuffer cb, Img *im, bool present) {
             v->present_staging = buf, v->present_staging_alloc = alloc, v->present_staging_size = size;
         }
     }
-    const bool new_layout = im->dirty == 2;
+    const bool new_layout = im->dirty == 2 && !direct_bytes;
     if (new_layout) barrier_img(v, cb, im, VK_IMAGE_LAYOUT_UNDEFINED);
     if (!guest || !color) {
         if (im->dirty == 2 && color) {   // GPU-only storage: no texels to take; start cleared
@@ -939,11 +1079,11 @@ static bool prepare_image(Vk *v, VkCommandBuffer cb, Img *im, bool present) {
     if (!im->runs && !base) return false;
     uint32_t remaining = only ? only : levels >= 32 ? UINT32_MAX : (1u << levels) - 1;
     bool ok = true;
-    uint64_t bytes = 0, present_head = 0;
+    uint64_t bytes = direct_bytes, present_head = 0;
     bool changed = false;
     if (v->diag_watch_ranges && im->diag_level_hash.size() != levels) im->diag_level_hash.resize(levels);
     VkBuffer staging = present ? v->present_staging : v->staging;
-    for (uint32_t l = 0; l < levels; l++) {
+    for (uint32_t l = 0; !direct_bytes && l < levels; l++) {
         if (only && (l > 31 || !(only >> l & 1))) continue;
         LevelLayout L;
         if (!level_layout(&im->d, l, &L)) {
@@ -951,6 +1091,12 @@ static bool prepare_image(Vk *v, VkCommandBuffer cb, Img *im, bool present) {
             break;
         }
         const uint32_t bit = l < 32 ? 1u << l : 0;
+        if (detile & bit) {
+            bytes += record_import_detile(v, cb, im, l, L, sources[l], im->uncertain_levels & bit);
+            im->raw_hash_valid &= ~bit;
+            remaining &= ~bit;
+            continue;
+        }
         uint64_t input_hash = 0;
         bool hashed = false;
         if (v->strict_import && bit) {

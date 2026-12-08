@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+
+// One word per lane, from a 2D Tegra GOB into tight Vulkan buffer-copy rows.
+layout(local_size_x = 16, local_size_y = 4) in;
+layout(set = 0, binding = 0, std430) readonly buffer Source { uint src[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Target { uint dst[]; };
+layout(push_constant) uniform Params {
+    uint source_word, row_bytes, rows, columns, block_height, switch2;
+} p;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x * 4;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= p.row_bytes || y >= p.rows) return;
+    uint gob_y = y >> 3;
+    uint gob = (((gob_y >> p.block_height) * p.columns + (x >> 6)) << p.block_height)
+               + (gob_y & ((1u << p.block_height) - 1));
+    uint xi = x & 63, yi = y & 7;
+    uint within = ((xi & 32) << 3) | ((yi & 1) << 4) | (xi & 15);
+    within |= p.switch2 != 0
+        ? ((yi & 4) << 5) | ((xi & 16) << 2) | ((yi & 2) << 4)
+        : ((yi & 6) << 5) | ((xi & 16) << 1);
+    dst[(y * p.row_bytes + x) >> 2] = src[p.source_word + (gob << 7) + (within >> 2)];
+}

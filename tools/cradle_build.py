@@ -176,7 +176,7 @@ class HostMarkBuild:
 def prepare_hostmark(gen, clang, out, *, deps=None, llvm_include=None, env=None, game_sources=()):
     """Validate a marked Windows lift and find the compiler's LLVM C API for Ninja."""
     abi = gen / 'rt_abi.h'
-    if not abi.is_file() or not re.search(r'^#define (?:RT_SOFT_WATCH_PAGE_MARKS|RT_ALL_STORES_MARKED) 1\b',
+    if not abi.is_file() or not re.search(r'^#define RT_SOFT_WATCH_MARKS 1\b',
                                          abi.read_text(encoding='utf-8'), re.M):
         raise ValueError('software write watch needs a compatible lift; regenerate with dirty_marks = true, '
                          'dirty_marks_group = false and dirty_marks_skip = "none" or "frame"')

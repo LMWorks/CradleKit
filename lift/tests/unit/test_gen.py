@@ -235,7 +235,6 @@ class Gen(unittest.TestCase):
             (False, 'none', [], True, {'unplayed_store'}),
             (False, 'frame', [], True, {'unplayed_store'}),
             (True, 'none', [], True, set()),
-            (False, 'sp', [], True, set()),
             (False, 'none', ['--no-played-list'], False, set()),
             (False, 'none', ['--no-played-list'], True, set()),
         ):

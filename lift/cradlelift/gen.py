@@ -809,7 +809,7 @@ class Emitter:
     def mirror_store_runs(self, insns, entry, labels, guards, marked):
         """Reserve and mark a short contiguous run of plain stores with no intervening memory access."""
         out = {}
-        if not self.opt.dirty_marks or self.opt.dirty_marks_group or self.opt.dirty_marks_skip == 'sp':
+        if not self.opt.dirty_marks or self.opt.dirty_marks_group:
             return out
         run, base, lo, hi = [], '', 0, 0
 
@@ -1277,7 +1277,7 @@ def chunk_text(name, number, emitter, fns, *, hot=False):
     body, refs = [], set()
     opt = emitter.opt
     outline = (opt.outline_unplayed_stores and opt.dirty_marks and not opt.mem_base
-               and opt.dirty_marks_skip != 'sp' and not opt.dirty_marks_group and emitter.inline_keep is not None
+               and not opt.dirty_marks_group and emitter.inline_keep is not None
                and not hot)
     emitter.uses_patches = emitter.uses_guards = emitter.uses_setjmp = False
     for entry, end in fns:
@@ -1317,10 +1317,8 @@ def abi_header(opt):
     """rt_abi.h: the lifted functions' calling convention (options.abi; regs.py "Pinned ABI"). rt/cpu.h includes it when
     the output folder is on the include path, so the runtime's rt/dispatch.c is built for the same convention."""
     out = header('calling convention of the lifted functions', opt) + '#pragma once\n'
-    if opt.dirty_marks and opt.dirty_marks_skip != 'sp' and not opt.dirty_marks_group and not opt.mem_base:
-        out += '#define RT_SOFT_WATCH_PAGE_MARKS 1\n#define RT_MIRROR_EXACT_WRITES 1\n'
-        if opt.dirty_marks_skip == 'none':
-            out += '#define RT_ALL_STORES_MARKED 1\n'
+    if opt.dirty_marks and not opt.dirty_marks_group and not opt.mem_base:
+        out += '#define RT_SOFT_WATCH_MARKS 1\n'   # every store that can reach GPU memory marked, with exact writes
     if opt.abi != 'pinned':
         return out + '#define RT_ABI_PINNED 0   // options.abi = c: void f(Cpu *c)\n'
     pin = regs.PIN_ORDER[:opt.abi_regs]
@@ -1362,7 +1360,7 @@ def prelude(opt):
         out += '#define RT_FPSR 1   // options.fpsr: FPSR cumulative bits and QC in c->fpsr (rt/simd.h)\n'
     if opt.dirty_marks:
         out += '#define RT_DIRTY_MARKS 1   // options.dirty_marks: RT_MARK is platform.h plat_win_mark (rt/cpu.h)\n'
-        if opt.dirty_marks_group or opt.dirty_marks_skip == 'sp':
+        if opt.dirty_marks_group:
             out += '#define RT_MIRROR_NO_PRESTORE 1\n'
     if opt.mem_base:
         # options.mem_base: rt/cpu.h adds it to every access; a runtime built with another value stops at compile time

@@ -130,9 +130,8 @@ class Options:
     # change, which is only more work for the renderer), DC ZVA, and the patch table's guard stores. The lifted code
     # then needs CradleKit's include/ (platform.h).
     dirty_marks: bool = False
-    # Stores left unmarked: 'none'; 'sp': constant-offset stores through SP; 'frame' (default): also
-    # constant-offset stores through X29 where control flow proves it was set from SP. Both skip modes
-    # assume the GPU never reads or writes the guest stack.
+    # Stores left unmarked: 'none'; 'frame' (default): constant-offset stores through SP, and through X29 where
+    # control flow proves it was set from SP. 'frame' assumes the GPU never reads or writes the guest stack.
     dirty_marks_skip: str = 'frame'
     # Marks shared by a group (Grapnel's mark_groups): in a straight run of a function (no label, call, branch or
     # synchronising access between), two or more marked stores through one base register plus constants, spanning at
@@ -204,8 +203,8 @@ class Options:
             raise OptionError('fast_fp needs fpsr (it replaces the per-operation FPSR work)')
         if self.fast_fp_min < 1:
             raise OptionError(f'fast_fp_min = {self.fast_fp_min}: 1 or more')
-        if self.dirty_marks_skip not in ('none', 'sp', 'frame'):
-            raise OptionError(f"dirty_marks_skip = {self.dirty_marks_skip!r}: 'none', 'sp' or 'frame'")
+        if self.dirty_marks_skip not in ('none', 'frame'):
+            raise OptionError(f"dirty_marks_skip = {self.dirty_marks_skip!r}: 'none' or 'frame'")
         if type(self.outline_min_calls) is not int or not 1 <= self.outline_min_calls < 1 << 64:
             raise OptionError(f'outline_min_calls = {self.outline_min_calls!r}: positive 64-bit call count required')
         if self.loop_poll_scope not in ('all', 'call_free', 'barrier'):

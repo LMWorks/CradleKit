@@ -114,7 +114,6 @@ class DirtyMarks(unittest.TestCase):
         # (stack page marked, marks in the C): the frame and SP stores, then the grouped pair of buffer stores
         self.assertEqual(self.run_with('none', 'dirty_marks_skip = "none"\ndirty_marks_group = false\n'),
                          ('stack 1', 6))
-        self.assertEqual(self.run_with('sp', 'dirty_marks_skip = "sp"\ndirty_marks_group = false\n'), ('stack 1', 6))
         self.assertEqual(self.run_with('frame', 'dirty_marks_group = false\n'), ('stack 0', 3))
         self.assertEqual(self.run_with('group', ''), ('stack 0', 3))   # the defaults: frame, grouped
 

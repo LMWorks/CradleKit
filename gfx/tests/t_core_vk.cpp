@@ -6817,6 +6817,45 @@ void import_split_image_test() {
 }
 
 // A directly backed pool returns its pages only after the GPU's writes reach them.
+void import_idle_eviction_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    v->strict_import = v->img_evict_batching = true;
+    auto d = image();
+    auto *im = cg::vk_img_get(v, &d, 0);
+    T_CHECK(im && im->a.size && im->a.size < (1u << 20));
+    if (im && im->a.size && im->a.size < (1u << 20)) {
+        cg::Batch batch{};
+        batch.profile_import = true;
+        v->batch = &batch;
+        v->frame_seq += 60;
+        const uint64_t size = im->a.size;
+        const uint64_t key = im->key;
+        T_EQ_U64(cg::vk_img_evict(v, 1u << 20, 0), 0);
+        T_EQ_U64(batch.import_frame[cg::IF_EVICT_SCANS], 1);
+        T_EQ_U64(batch.import_frame[cg::IF_EVICT_CANDIDATE_BYTES], size);
+        ++v->frame_seq;
+        T_EQ_U64(cg::vk_img_evict(v, 1u << 20, 0), 0);
+        T_EQ_U64(batch.import_frame[cg::IF_EVICT_SCANS], 1);
+        T_EQ_U64(batch.import_frame[cg::IF_EVICT_DRAINS], 0);
+        T_EQ_U64(v->imgs.count(key), 1);
+        T_EQ_U64(cg::vk_img_evict(v, 1u << 20, 1), size);
+        T_EQ_U64(batch.import_frame[cg::IF_EVICT_SCANS], 2);
+        T_EQ_U64(batch.import_frame[cg::IF_EVICT_DRAINS], 1);
+        T_EQ_U64(v->imgs.count(key), 0);
+        printf("t_core_vk: IMPORT idle eviction held %llu bytes across normal scans and reclaimed on pressure\n",
+               (unsigned long long)size);
+        v->batch = nullptr;
+    }
+    be->destroy(v);
+}
 
 void import_pool_remove_after_test() {
     CgCore *c = make_mem(CG_MEM_IMPORT, 0, written);
@@ -9434,6 +9473,7 @@ int main(int argc, char **argv) {
         import_descriptor_coverage_test();
         import_handle_readback_test();
         import_split_image_test();
+        import_idle_eviction_test();
         import_pool_remove_after_test();
         import_texel_refresh_test();
         return T_DONE();
@@ -9582,6 +9622,7 @@ int main(int argc, char **argv) {
     import_descriptor_coverage_test();
     import_handle_readback_test();
     import_split_image_test();
+    import_idle_eviction_test();
     import_pool_remove_after_test();
     pool_fail_test();
     storage_writes_test();

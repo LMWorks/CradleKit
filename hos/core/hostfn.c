@@ -15,6 +15,7 @@
 #include "cfg.h"
 #include "host.h"
 #include "platform.h"
+#include "ps5_cpu_profile.h"
 
 #define MAX_HOSTFN 4096   // dispatch.c holds HOST_CAP / 2 host functions
 #define MAX_ADDED 64
@@ -156,13 +157,19 @@ __attribute__((noinline, noreturn, cold)) static void bad_entry(Cpu *c) {
              ldr_describe(c->x[30], lr, sizeof lr));
 }
 
+static inline void hostfn_invoke(Cpu *c, GuestFn fn) {
+    const unsigned previous = ps5_cpu_enter(PS5_CPU_HOST);
+    fn(c);
+    ps5_cpu_leave(previous);
+}
+
 // kern_host_track: the call counted in the thread's host depth. Not a tail call, so the host stack holds this frame
 // while fn runs; longjmp out of fn (ExitThread) leaves the depth raised on a thread that ends.
 __attribute__((noinline)) static void hostfn_tracked(Cpu *c, GuestFn fn) {
     void *t = c->thread;
     int *d = kern_host_depth(t);
     __atomic_store_n(d, *d + 1, __ATOMIC_RELAXED);
-    fn(c);
+    hostfn_invoke(c, fn);
     int n = *d - 1;
     __atomic_store_n(d, n, __ATOMIC_RELAXED);
     if (!n && kern_preempt_pending(t)) kern_host_left(t);
@@ -174,7 +181,7 @@ __attribute__((noinline)) static void hostfn_tracked(Cpu *c, GuestFn fn) {
 __attribute__((noinline)) static void hostfn_blocking(Cpu *c, GuestFn fn) {
     int away = kern_core_away();
     if (kern_host_track && c->thread) hostfn_tracked(c, fn);
-    else fn(c);
+    else hostfn_invoke(c, fn);
     kern_core_back(&away);
 }
 
@@ -195,6 +202,9 @@ static void hostfn_entry(Cpu *c) {
         hostfn_tracked(c, s->fn);
         return;
     }
+#ifdef __PROSPERO__
+    if (__builtin_expect(ps5_cpu_profile_frames != 0, 0)) return hostfn_invoke(c, s->fn);
+#endif
     __attribute__((musttail)) return s->fn(c);
 }
 
@@ -240,12 +250,15 @@ static void hostfn_entry_fast(Cpu *c) {
     if (__builtin_expect(kern_host_track && t != NULL, 1)) {
         int *d = kern_host_depth(t);
         __atomic_store_n(d, *d + 1, __ATOMIC_RELAXED);
-        s.fn(c);
+        hostfn_invoke(c, s.fn);
         int n = *d - 1;
         __atomic_store_n(d, n, __ATOMIC_RELAXED);
         if (__builtin_expect(!n && kern_preempt_pending(t), 0)) kern_host_left(t);
         return;
     }
+#ifdef __PROSPERO__
+    if (__builtin_expect(ps5_cpu_profile_frames != 0, 0)) return hostfn_invoke(c, s.fn);
+#endif
     __attribute__((musttail)) return s.fn(c);
 }
 
@@ -318,8 +331,16 @@ uint64_t rt_call(Cpu *c, uint64_t fn, int n, ...) {
     uint64_t lr = c->x[30], pc = c->pc;
     c->x[30] = RT_RET_HOST;
     c->pc = fn;
+#ifdef __PROSPERO__
+    if (__builtin_expect(ps5_cpu_profile_frames != 0, 0)) {
+        uint64_t entry;
+        ps5_cpu_guest(kern_thread_identity(&entry));
+    }
+#endif
     rt_fpcr_sync(c);   // guest code may start here on a host thread or fiber that has not run it
+    const unsigned previous = ps5_cpu_enter(PS5_CPU_GUEST);
     rt_dispatch(c);
+    ps5_cpu_leave(previous);
     c->x[30] = lr;
     c->pc = pc;
     return c->x[0];
@@ -332,7 +353,9 @@ uint64_t rt_original(Cpu *c) {
     uint64_t lr = c->x[30], pc = c->pc;
     c->x[30] = RT_RET_HOST;
     c->pc = slots[i].original;
+    const unsigned previous = ps5_cpu_enter(PS5_CPU_GUEST);
     rt_dispatch(c);
+    ps5_cpu_leave(previous);
     c->x[30] = lr;
     c->pc = pc;
     return c->x[0];
@@ -429,6 +452,7 @@ static void ov_longjmp(Cpu *c) {
         __atomic_store_n(d, depth, __ATOMIC_RELAXED);   // what hostfn_tracked's return would have done
         if (!depth && kern_preempt_pending(c->thread)) kern_host_left(c->thread);
     }
+    ps5_cpu_enter(PS5_CPU_GUEST);
     RT_LONGJMP(*(jmp_buf *)jb, 1);
 }
 HOST_OVERRIDE("longjmp", ov_longjmp);

@@ -2284,16 +2284,42 @@ void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<Img *> 
 // something to evict (the candidates may be attachments or copy sources of submitted batches).
 uint64_t vk_img_evict(Vk *v, uint64_t target_bytes, int aggressive) {
     if (!target_bytes) return 0;
+    const bool batch_reclaims = v->img_evict_batching && !aggressive;
+    if (batch_reclaims) {
+        if (v->frame_seq < v->img_next_evict) return 0;
+        v->img_next_evict = v->frame_seq + 8;
+    }
     const uint64_t min_age = aggressive ? 1 : 60;
     std::vector<Img *> cands;
-    for (auto &kv : v->imgs) {
-        Img *im = kv.second;
-        if (is_dummy_img(v, im) || im->gpu_written || im->pool_ref > 0) continue;
-        if (v->frame_seq < im->last_frame || v->frame_seq - im->last_frame < min_age) continue;
-        if ((!im->runs || !im->runs->empty()) && !image_guest_storage(v, im)) continue;
-        cands.push_back(im);
+    uint64_t candidate_bytes = 0;
+    {
+        ImportDetailScope timing(v->batch, IF_EVICT_SCAN);
+        const bool profile = v->batch && v->batch->profile_import;
+        if (profile) {
+            v->batch->import_count(IF_EVICT_SCANS);
+            v->batch->import_count(IF_EVICT_VISITED, v->imgs.size());
+        }
+        for (auto &kv : v->imgs) {
+            Img *im = kv.second;
+            if (is_dummy_img(v, im) || im->gpu_written || im->pool_ref > 0) continue;
+            if (v->frame_seq < im->last_frame || v->frame_seq - im->last_frame < min_age) continue;
+            if ((!im->runs || !im->runs->empty()) && !image_guest_storage(v, im)) continue;
+            cands.push_back(im);
+            candidate_bytes += im->a.size;
+        }
+        if (profile) {
+            v->batch->import_count(IF_EVICT_CANDIDATES, cands.size());
+            v->batch->import_count(IF_EVICT_CANDIDATE_BYTES, candidate_bytes);
+        }
     }
-    if (cands.empty() || vk_wait_all(v, "image_eviction") != VK_SUCCESS) return 0;
+    // Collect small reclaims together so sub-MiB returns do not drain the queue.
+    // Allocation pressure still scans and reclaims immediately.
+    if (cands.empty() || (batch_reclaims && candidate_bytes < (1u << 20))) return 0;
+    {
+        ImportDetailScope timing(v->batch, IF_EVICT_DRAIN);
+        if (v->batch) v->batch->import_count(IF_EVICT_DRAINS);
+        if (vk_wait_all(v, "image_eviction") != VK_SUCCESS) return 0;
+    }
     std::sort(cands.begin(), cands.end(), [](const Img *a, const Img *b) { return a->last_frame < b->last_frame; });
     uint64_t freed = 0, count = 0;
     for (Img *im : cands) {

@@ -1459,6 +1459,28 @@ void cg_core_present_requested(CgCore *c, const CgImage *img, const int crop[4],
                      (unsigned long long)m[IF_RECORDS], m[IF_DRAW_RECORD] / 1e6,
                      m[IF_FETCH_RECORD] / 1e6, m[IF_CMD_END] / 1e6, m[IF_QUEUE_LOCK] / 1e6, m[IF_QUEUE_ISSUE] / 1e6,
                      m[IF_RETIRE] / 1e6, m[IF_MARK_DETAIL] / 1e6, m[IF_DIAGNOSTICS] / 1e6, m[IF_IMAGE_DETAIL] / 1e6);
+            const double scale = m[IF_SAMPLED_RECORDS] ? double(m[IF_RECORDS]) / m[IF_SAMPLED_RECORDS] : 0;
+            const double state = m[IF_STATE_SAMPLES]
+                ? double(m[IF_STATE_APPLY]) * m[IF_STATE_RECORDS] / m[IF_STATE_SAMPLES] : 0;
+            const double sampled = scale * (m[IF_DRAW_RECORD] + m[IF_FETCH_RECORD] + m[IF_OWNER_CHECK]) + state;
+            // Writer/index samples overlap recording. Child timings such as image scan and hash overlap image-sync.
+            const uint64_t exact = m[IF_CMD_END] + m[IF_QUEUE_LOCK] + m[IF_QUEUE_ISSUE] + m[IF_RETIRE] +
+                m[IF_MARK_DETAIL] + m[IF_DIAGNOSTICS] + m[IF_IMAGE_DETAIL] + m[IF_INTERVAL_SORT] +
+                m[IF_INDIRECT_NORMALIZE] + m[IF_EVICT_SCAN] + m[IF_EVICT_DRAIN] + m[IF_ATTACH_PREP] +
+                m[IF_PASS_EDGES] + m[IF_CMD_BEGIN] + m[IF_POOL_VERSION] + m[IF_POOL_DESCRIPTORS];
+            core_log(c, "core: import frame timing frame=%llu interval=%.3f ms core-front=%.3f ms "
+                        "build-passes=%.3f ms (handle-words=%llu draws=%llu unknown=%llu) attach-prepare=%.3f ms "
+                        "pass-edges=%.3f state-est=%.3f cmd-begin=%.3f pool-version=%.3f pool-descriptors=%.3f ms "
+                        "evict-scan=%.3f ms/%llu (visited=%llu candidates=%llu bytes=%llu) "
+                        "evict-drain=%.3f ms/%llu encode-unattributed-est=%.3f ms",
+                     (unsigned long long)c->total.frames, c->gap_current / 1e6, m[IF_SUBMIT_FRONT] / 1e6,
+                     m[IF_BUILD_PASSES] / 1e6, (unsigned long long)m[IF_PASS_HANDLE_WORDS],
+                     (unsigned long long)l.handle_draws, (unsigned long long)l.handle_unknown,
+                     m[IF_ATTACH_PREP] / 1e6, m[IF_PASS_EDGES] / 1e6, state / 1e6, m[IF_CMD_BEGIN] / 1e6,
+                     m[IF_POOL_VERSION] / 1e6, m[IF_POOL_DESCRIPTORS] / 1e6, m[IF_EVICT_SCAN] / 1e6, (unsigned long long)m[IF_EVICT_SCANS],
+                     (unsigned long long)m[IF_EVICT_VISITED], (unsigned long long)m[IF_EVICT_CANDIDATES],
+                     (unsigned long long)m[IF_EVICT_CANDIDATE_BYTES], m[IF_EVICT_DRAIN] / 1e6,
+                     (unsigned long long)m[IF_EVICT_DRAINS], (double(m[IF_ENCODE]) - exact - sampled) / 1e6);
             core_log(c, "core: import draw preflight frame %llu: ownership-sample %.3f ms, buffer probes=%llu, "
                         "texel owner spans=%llu, indirect normalization %.3f ms/%llu calls",
                      (unsigned long long)c->total.frames, m[IF_OWNER_CHECK] / 1e6,

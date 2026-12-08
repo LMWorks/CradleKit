@@ -5,6 +5,10 @@
 // latter from MacNativeGames games/totk/runtime/game_patches.c @ ebe621d (MIT, Copyright (c) 2026 MacNativeGames
 // contributors); TotK's and Bananza's frame-rate patch sets are not carried: the game paces itself, the pacer follows
 // the interval it asks for, FRAME_LIMIT (FPS_LIMIT) caps it at 60 or below.
+#ifdef __PROSPERO__
+#include "cradlegfx/diagnostics_ps5.h"
+#endif
+
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -14,10 +18,12 @@
 #include "cfg.h"
 #include "fs.h"
 #include "gfx.h"
+#include "hitch_trace.h"
 #include "host.h"
 #include "hot_sample.h"
 #include "nvn_api.h"
 #include "platform.h"
+#include "ps5_stage_watch.h"
 
 #define LIMIT_MIN_HZ 30
 #define LIMIT_MAX_HZ 360
@@ -369,10 +375,31 @@ int rt_present_rgba(uint8_t *out, uint32_t w, uint32_t h, uint32_t *fw, uint32_t
 }
 
 
+#ifdef __PROSPERO__
+static VkResult stage_wait_displayed(uint64_t target, uint64_t *shown) {
+    HITCH("flip_wait_begin", "stage_wait_displayed", target, 0);
+    const VkResult result = cg_ps5_wait_displayed(target, shown);
+    HITCH("flip_wait_end", "stage_wait_displayed", *shown, (uint32_t)result);
+    return result;
+}
+#endif
+
 // A --seconds run ends at the first present after the world clock (game time since the save's first frame,
 // frame_step_world_us) passed S seconds, so a run covers the same game time at any frame rate; any other frame is
 // counted by the back end only.
 void rt_frame_presented(const tex_t *t, uint64_t n) {
+#ifdef __PROSPERO__
+    const uint64_t target = ps5_stage_present_cap();
+    uint64_t displayed = 0;
+    if (ps5_stage_need_first_flip()) {
+        const VkResult result = stage_wait_displayed(1, &displayed);
+        if (result != VK_SUCCESS) {
+            rt_log("[RED] boot: VideoOut failed before the first flip was confirmed (%d)", (int)result);
+            plat_exit(EXIT_FAILURE);
+        }
+        ps5_stage_displayed(displayed);
+    }
+#endif
     hos_hot_frame(n);
     const RtConfig *cfg = rt_config();
     {   // the kernel's per-present diagnosis: it starts the stall watchdog (STALL_DUMP) after the first frames and feeds
@@ -386,7 +413,30 @@ void rt_frame_presented(const tex_t *t, uint64_t n) {
     series_shot(t, n);
     hos_cap_presented(n);
     int64_t w = cfg->seconds ? frame_step_world_us() : -1;
-    if (w < 0 || (double)w < cfg->seconds * 1e6) return;
+    int stop = w >= 0 && (double)w >= cfg->seconds * 1e6;
+#ifdef __PROSPERO__
+    if (displayed < target) {
+        const VkResult result = stage_wait_displayed(target, &displayed);
+        if (result != VK_SUCCESS) {
+            rt_log("[RED] boot: VideoOut failed before flip %llu was confirmed (%d)",
+                   (unsigned long long)target, (int)result);
+            plat_exit(EXIT_FAILURE);
+        }
+        ps5_stage_displayed(displayed);
+    }
+    stop |= target && displayed >= target;
+    if (stop) ps5_stage_exit_started();
+    if (stop && target) {
+        const VkResult result = cg_ps5_finish_display(1);
+        if (result != VK_SUCCESS || displayed < target) {
+            rt_log("[RED] boot: final VideoOut verdict failed (displayed %llu, target %llu, status %d)",
+                   (unsigned long long)displayed, (unsigned long long)target, (int)result);
+            plat_exit(EXIT_FAILURE);
+        }
+        rt_log("boot: final VideoOut drain passed");
+    }
+#endif
+    if (!stop) return;
     if (cfg->shot) save_shot(t, cfg->shot);
     GfxStats g = gfx_stats();
     rt_logf("boot: frames %llu presented (nvn calls %llu, distinct %llu, unimplemented %llu, validation errors %llu, "
@@ -403,6 +453,11 @@ void rt_frame_presented(const tex_t *t, uint64_t n) {
     hos_run_exit_hooks();
     fflush(stderr);
     gfx_exit_release();
+#ifdef __PROSPERO__
+    if (target)
+        rt_log("boot: scripted exit after %llu displayed presents (flip %llu)",
+               (unsigned long long)target, (unsigned long long)displayed);
+#endif
     plat_exit(0);
 }
 

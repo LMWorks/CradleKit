@@ -598,6 +598,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     v->coarse_ledger = v->strict_import && setting("CG_VK_COARSE_LEDGER", true);
 #ifdef __PROSPERO__
     v->readback_gpu_order = v->pool_targeted_drain = v->strict_import;
+    v->img_evict_batching = v->strict_import && setting("CG_VK_IMPORT_EVICT_BATCHING", true);
     assert(v->strict_import && v->coarse_ledger == setting("CG_VK_COARSE_LEDGER", true));
     vk_log(v, "core: strict IMPORT writer ledger: %s", v->coarse_ledger ? "coarse (3 MiB cap)" : "exact");
 #endif

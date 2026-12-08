@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0, std430) buffer Destination { uint words[]; } dst;
+layout(push_constant) uniform Pattern { uint first_word; uint seed; } pattern;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    dst.words[pattern.first_word + 2u * lane] = pattern.seed ^ (lane * 0x9e3779b9u);
+}

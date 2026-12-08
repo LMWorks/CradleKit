@@ -240,7 +240,7 @@ class Lifter:
 
     def mark(self, addr, n, rn=None):
         """options.dirty_marks: a statement marking the guest pages of an n-byte store at addr written (rt/cpu.h
-        RT_MARK), placed after the store; None without marks, and for a store through SP unless dirty_marks_skip is
+        RT_MARK), placed after the store; None without marks, and for a constant-offset store through SP unless dirty_marks_skip is
         'none' (the guest stack: Grapnel's stack_stores, a quarter of the store sites). gen.py groups and drops marks
         further."""
         return mark_node(self.opt, addr, n, rn)
@@ -658,6 +658,7 @@ class Lifter:
         size, opc, rn, rt = bits(w, 30, 2), bits(w, 22, 2), bits(w, 5, 5), bits(w, 0, 5)
         base = XS(rn)
         wb = None
+        indexed = False
         if bits(w, 24, 2) == 1:
             ea = Bin('+', base, hxl(bits(w, 10, 12) << size))
         else:
@@ -670,6 +671,7 @@ class Lifter:
                 rm, option, S = bits(w, 16, 5), bits(w, 13, 3), bits(w, 12, 1)
                 if option not in (2, 3, 6, 7):
                     raise Unsupported('ldst reg option')
+                indexed = True
                 ea = Bin('+', base, extend_expr(rm, option, size if S else 0))
             else:
                 imm9 = sext(bits(w, 12, 9), 9)
@@ -684,7 +686,8 @@ class Lifter:
         nbits = 8 << size
         v = Var('v', U64)
         if opc == 0:
-            parts = [guard_store(self.mark(EA, nbits // 8, rn), Store(nbits, EA, X(rt) if size == 3 else W(rt)))]
+            mark = self.mark(EA, nbits // 8, None if indexed else rn)
+            parts = [guard_store(mark, Store(nbits, EA, X(rt) if size == 3 else W(rt)))]
             load = None
         elif opc == 1:
             parts = [Decl('uint64_t', [(v, Load(nbits, EA))])]

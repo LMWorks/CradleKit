@@ -130,10 +130,9 @@ class Options:
     # change, which is only more work for the renderer), DC ZVA, and the patch table's guard stores. The lifted code
     # then needs CradleKit's include/ (platform.h).
     dirty_marks: bool = False
-    # Stores left unmarked (Grapnel's choices, each measured there): 'none'; 'sp': stores through SP, the guest stack,
-    # which the GPU never reads (a quarter of TotK's store sites; A64_MARK_STACK); 'frame' (default): also stores
-    # through X29 in a function whose every write of X29 is the frame set-up from SP or its restore by a load
-    # (A64_MARK_FRAME; Grapnel: 88k TotK sites, 66.9 -> 67.4 fps, within noise, 2 MB less code).
+    # Stores left unmarked: 'none'; 'sp': constant-offset stores through SP; 'frame' (default): also
+    # constant-offset stores through X29 where control flow proves it was set from SP. Both skip modes
+    # assume the GPU never reads or writes the guest stack.
     dirty_marks_skip: str = 'frame'
     # Marks shared by a group (Grapnel's mark_groups): in a straight run of a function (no label, call, branch or
     # synchronising access between), two or more marked stores through one base register plus constants, spanning at

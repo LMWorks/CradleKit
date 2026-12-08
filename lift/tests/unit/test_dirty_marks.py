@@ -33,6 +33,32 @@ class GroupBoundaries(unittest.TestCase):
                 self.assertFalse(emit.dirty_marks_plan([first, barrier, last], 0, 12, set(), {}))
 
 
+class FrameMarks(unittest.TestCase):
+    def test_constant_offsets_and_guard_edge(self):
+        opt = Options(dirty_marks=True, dirty_marks_skip='frame', dirty_marks_group=False, setjmp='none')
+        emit = Emitter(type('Module', (), {'name': 'main'})(), set(), opt=opt)
+        lift = Lifter(0, simd='c', options=opt)
+        setup = lift.lift(0x910003fd, 0)  # mov x29, sp
+        stores = [lift.lift(w, i * 4) for i, w in enumerate((
+            0xf90007e0,  # str x0, [sp, #8]
+            0xf8216be0,  # str x0, [sp, x1]
+            0x3ca16be0,  # str q0, [sp, x1]
+            0xf90007a0,  # str x0, [x29, #8]
+            0xf8216ba0,  # str x0, [x29, x1]
+            0xf90007a0,  # str x0, [x29, #8], also reached via the guard
+        ), 1)]
+        self.assertNotIn('RT_PRESTORE', stores[0].code)
+        for store in stores[1:]:
+            self.assertIn('RT_PRESTORE', store.code)
+        plan = emit.dirty_marks_plan([setup, *stores], 0, 28, set(),
+                                     {0: (None, 24, 'positive32', 0, None)},
+                                     [[1, 6], [2], [3], [4], [5], [6], []])
+        self.assertEqual(set(plan), {4})
+        self.assertIn('ST64(ea,', plan[4])
+        self.assertNotIn('RT_PRESTORE', plan[4])
+        self.assertNotIn('RT_MARK', plan[4])
+
+
 SRC = r"""
     .text
     .p2align 2
@@ -89,7 +115,7 @@ class DirtyMarks(unittest.TestCase):
         self.assertEqual(self.run_with('none', 'dirty_marks_skip = "none"\ndirty_marks_group = false\n'),
                          ('stack 1', 6))
         self.assertEqual(self.run_with('sp', 'dirty_marks_skip = "sp"\ndirty_marks_group = false\n'), ('stack 1', 6))
-        self.assertEqual(self.run_with('frame', 'dirty_marks_group = false\n'), ('stack 0', 5))
+        self.assertEqual(self.run_with('frame', 'dirty_marks_group = false\n'), ('stack 0', 3))
         self.assertEqual(self.run_with('group', ''), ('stack 0', 3))   # the defaults: frame, grouped
 
     def test_off(self):
@@ -142,6 +168,9 @@ class DirtyMarks(unittest.TestCase):
             .text
             .globl fn_run
         fn_run:
+            mov x29, sp
+            str x1, [x29, #-8]
+            str x1, [sp, #-16]
             str x1, [x0]
             str x2, [x0, #8]
             add x3, x3, #1
@@ -184,7 +213,7 @@ class DirtyMarks(unittest.TestCase):
         """
         _, syms = sample.build(src)
         code, out, gen_out = runner.run('prestore-run', src,
-            'dirty_marks = true\ndirty_marks_skip = "none"\ndirty_marks_group = false\n',
+            'dirty_marks = true\ndirty_marks_skip = "frame"\ndirty_marks_group = false\n',
             body.replace('@F@', f'{syms["fn_run"]:x}'), hooks=hooks)
         self.assertEqual(code, 0, out)
         text = ''.join(p.read_text() for p in (gen_out / 'main').glob('main_0*.c'))

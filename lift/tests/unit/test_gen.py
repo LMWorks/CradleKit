@@ -233,6 +233,7 @@ class Gen(unittest.TestCase):
         for group, skip, cli, use_coverage, outlined in (
             (False, 'none', [], False, {'covered_store', 'unplayed_store'}),
             (False, 'none', [], True, {'unplayed_store'}),
+            (False, 'frame', [], True, {'unplayed_store'}),
             (True, 'none', [], True, set()),
             (False, 'sp', [], True, set()),
             (False, 'none', ['--no-played-list'], False, set()),

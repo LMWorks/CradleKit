@@ -1165,6 +1165,7 @@ class SimdC:
         L = opc & 1
         base = XS(rn)
         wb = None
+        indexed = False
         if bits(w, 24, 2) == 1:
             ea = Bin('+', base, hxl(bits(w, 10, 12) << scale))
         elif bits(w, 24, 2) == 0:
@@ -1175,6 +1176,7 @@ class SimdC:
                 rm, option, S = bits(w, 16, 5), bits(w, 13, 3), bits(w, 12, 1)
                 if option not in (2, 3, 6, 7):
                     raise Unsupported('ldst simd reg option')
+                indexed = True
                 ea = Bin('+', base, extend_expr(rm, option, scale if S else 0))
             else:
                 imm9 = sext(bits(w, 12, 9), 9)
@@ -1193,7 +1195,8 @@ class SimdC:
         if L:
             parts.append(Assign(VFull(rt), Load(nb, EA)))
         else:
-            parts += [guard_store(mark_node(self.opt, EA, 1 << scale, rn), Store(nb, EA, VFull(rt) if scale == 4 else V(f'VS{nb}', rt)))]
+            mark = mark_node(self.opt, EA, 1 << scale, None if indexed else rn)
+            parts.append(guard_store(mark, Store(nb, EA, VFull(rt) if scale == 4 else V(f'VS{nb}', rt))))
         if wb:
             parts.append(Assign(REGS[rn], wb))
         return Block(parts)

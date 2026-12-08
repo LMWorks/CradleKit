@@ -926,7 +926,7 @@ void mem_init(void) {
     const char *mode = cfg_value("WRITE_WATCH");
     const char *profile = getenv("CG_CORE_SUBMIT_PROFILE");
     profile_watch = profile && atoi(profile);
-#if defined(RT_ALL_STORES_MARKED) && defined(RT_HOST_STORES_MARKED) && RT_MEM_BASE == 0
+#if (defined(RT_SOFT_WATCH_PAGE_MARKS) || defined(RT_ALL_STORES_MARKED)) && defined(RT_HOST_STORES_MARKED) && RT_MEM_BASE == 0
     if (plat_win_dirty_table_bytes != (RT_ADDRESS_LIMIT >> 12)) rt_fatal("memory: wrong dirty table size");
     plat_mark_host_enable(RT_ADDRESS_LIMIT);
     plat_gpu_mark_init(cfg_bool("MARK_BITMAP"));
@@ -1220,8 +1220,12 @@ uint64_t mem_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64
 }
 
 int mem_mirror_ready(void) {
+#if defined(RT_MIRROR_EXACT_WRITES) || defined(RT_ALL_STORES_MARKED)
     // Validation uses a second independent collector and may synthesize ordinary marks.
     return soft_watch && !verify_frame;
+#else
+    return 0;
+#endif
 }
 
 int mem_mirror_tracking(uint64_t addr, uint64_t size) {

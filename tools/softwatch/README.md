@@ -1,8 +1,11 @@
 # Native store marks for Windows HOS
 
-A game build that uses software write tracking needs a fully marked lift and matching native writers.
-Generate with `dirty_marks = true`, `dirty_marks_skip = "none"` and `dirty_marks_group = false`.
-The generated `rt_abi.h` advertises that combination to HOS.
+A game build that uses software write tracking needs instrumented native writers and a compatible lifted ABI.
+Generate with `dirty_marks = true`, `dirty_marks_group = false`, a zero memory base, and
+`dirty_marks_skip = "none"` or `"frame"`. Use `"frame"` only when the GPU never accesses the guest stack.
+It omits marks on constant-offset SP and proven frame-pointer stores. Indexed stores retain their marks.
+Both modes advertise `RT_SOFT_WATCH_PAGE_MARKS` and `RT_MIRROR_EXACT_WRITES` in `rt_abi.h`.
+Only the full lift advertises `RT_ALL_STORES_MARKED`.
 
 Build `hostmark.c` against the LLVM C headers and library matching the compiler that emits the bitcode. A Ninja
 port can import `prepare_hostmark` from `tools/cradle_build.py` to validate the lifted ABI, find LLVM, and get the

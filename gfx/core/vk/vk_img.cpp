@@ -439,9 +439,71 @@ static void remember_storage_write(Img::Owned &own, uint64_t addr, uint64_t size
     }
 }
 
+// A flat segment tree over the sorted spans. A subtree whose maximum end is
+// before the query contributes to the gap boundary without visiting its spans.
+template <class Span, class Address, class Size>
+static void shader_image_index(const std::vector<Span> &spans, std::vector<uint64_t> &ends, Address address, Size size) {
+    if (spans.empty()) {
+        ends.clear();
+        return;
+    }
+    const size_t base = std::bit_ceil(spans.size());
+    ends.resize(base * 2);
+    for (size_t i = 0; i < spans.size(); ++i) {
+        const uint64_t start = address(spans[i]), bytes = size(spans[i]);
+        ends[base + i] = bytes ? start + std::min(bytes, UINT64_MAX - start) : 0;
+    }
+    std::fill(ends.begin() + base + spans.size(), ends.end(), 0);
+    for (size_t i = base; --i;) ends[i] = std::max(ends[i * 2], ends[i * 2 + 1]);
+}
+
+template <class Span, class Address, class Visit>
+static bool shader_image_search(const std::vector<Span> &spans, const std::vector<uint64_t> &ends,
+                                uint64_t addr, uint64_t end, uint64_t &lo, uint64_t &hi,
+                                uint64_t &candidates, uint64_t &nodes, Address address, Visit visit) {
+    if (spans.empty()) return false;
+    const auto last = std::lower_bound(spans.begin(), spans.end(), end,
+                                       [&](const Span &span, uint64_t a) { return address(span) < a; });
+    const size_t limit = last - spans.begin(), base = ends.size() / 2;
+    if (last != spans.end()) hi = std::min(hi, address(*last));
+    bool hit = false;
+    auto walk = [&](auto &self, size_t node, size_t start, size_t length) -> void {
+        if (start >= limit) return;
+        ++nodes;
+        const uint64_t max_end = ends[node];
+        if (max_end <= addr) {
+            lo = std::max(lo, max_end);
+            return;
+        }
+        if (node >= base) {
+            const uint64_t a = std::max(addr, address(spans[start]));
+            const uint64_t b = std::min(end, max_end);
+            if (a < b) {
+                ++candidates;
+                hit = true;
+                visit(spans[start], a, b);
+            }
+            return;
+        }
+        const size_t half = length / 2;
+        self(self, node * 2, start, half);
+        self(self, node * 2 + 1, start + half, half);
+    };
+    walk(walk, 1, 0, base);
+    return hit;
+}
+
 bool vk_img_mark_storage(Vk *v, uint64_t addr, uint64_t size, TextureRefreshCause cause, const Img *skip) {
     if (!size || size > UINT64_MAX - addr) return false;
     const uint64_t end = addr + size;
+    const bool shader = v->strict_import && cause == TEX_SHADER;
+    if (shader && v->img_gap_gen == v->imgs_gen) {
+        for (const CgRange &gap : v->img_gaps) {
+            if (addr < gap.addr || end > gap.addr + gap.size) continue;
+            if (v->batch) v->batch->import_count(IF_IMAGE_GAP_HITS);
+            return false;
+        }
+    }
     bool sampled = false;
     auto mark = [&](Img *im, uint64_t a, uint64_t n, uint64_t physical) {
         if (im == skip) return;
@@ -472,8 +534,55 @@ bool vk_img_mark_storage(Vk *v, uint64_t addr, uint64_t size, TextureRefreshCaus
         } else if (im->dirty_levels) im->dirty_levels |= levels;
         if (im->pool_ref && clean) vk_pool_queue_dirty(v, im);
     };
-    each_in_range(v, addr, size, [&](Img *im) { mark(im, addr, size, addr); });
-    each_run_in_range(v, addr, end, mark);
+    if (shader) {
+        Batch *batch = v->batch;
+        const bool timed = batch && batch->import_scope && batch->import_scope->metric == IF_WRITE_RECORD;
+        if (timed) batch->import_count(IF_INDEX_SAMPLES);
+        ImportDetailScope timing(timed ? batch : nullptr, IF_INDEX_TIME);
+        spans_sync(v);
+        const auto span_address = [](const Vk::ImgSpan &s) { return s.addr; };
+        const auto run_address = [](const Vk::ImgRunSpan &s) { return s.run->addr; };
+        if (v->img_shader_index_gen != v->imgs_gen) {
+            const size_t capacity = v->img_span_ends.capacity() + v->img_run_ends.capacity();
+            shader_image_index(v->img_spans, v->img_span_ends, span_address,
+                               [](const Vk::ImgSpan &s) { return s.im->d.size; });
+            shader_image_index(v->img_run_spans, v->img_run_ends, run_address,
+                               [](const Vk::ImgRunSpan &s) { return s.run->size; });
+            v->img_shader_index_gen = v->imgs_gen;
+            if (batch) {
+                batch->import_count(IF_INDEX_REBUILDS);
+                if (v->img_span_ends.capacity() + v->img_run_ends.capacity() > capacity)
+                    batch->import_count(IF_INDEX_GROWTH);
+            }
+        }
+        uint64_t lo = 0, hi = UINT64_MAX, candidates = 0, nodes = 0;
+        const bool direct = shader_image_search(v->img_spans, v->img_span_ends, addr, end, lo, hi, candidates, nodes,
+            span_address, [&](const Vk::ImgSpan &s, uint64_t a, uint64_t b) { mark(s.im, a, b - a, a); });
+        const bool split = shader_image_search(v->img_run_spans, v->img_run_ends, addr, end, lo, hi, candidates, nodes,
+            run_address, [&](const Vk::ImgRunSpan &s, uint64_t a, uint64_t b) {
+                mark(s.im, s.im->d.addr + s.run->offset + a - s.run->addr, b - a, a);
+            });
+        if (!direct && !split) {
+            if (v->img_gap_gen != v->imgs_gen) {
+                v->img_gap_gen = v->imgs_gen;
+                std::fill(std::begin(v->img_gaps), std::end(v->img_gaps), CgRange{});
+                v->img_gap_next = 0;
+            }
+            v->img_gaps[v->img_gap_next++ % std::size(v->img_gaps)] = {lo, hi - lo};
+        }
+        if (v->batch) {
+            v->batch->import_count(IF_IMAGE_SEARCHES);
+            v->batch->import_count(IF_IMAGE_CANDIDATES, candidates);
+            v->batch->import_count(IF_INDEX_NODES, nodes);
+            if (v->batch->profile_import) {
+                auto &peak = v->batch->import_frame[IF_INDEX_BYTES];
+                peak = std::max<uint64_t>(peak, (v->img_span_ends.capacity() + v->img_run_ends.capacity()) * sizeof(uint64_t));
+            }
+        }
+    } else {
+        each_in_range(v, addr, size, [&](Img *im) { mark(im, addr, size, addr); });
+        each_run_in_range(v, addr, end, mark);
+    }
     return sampled;
 }
 

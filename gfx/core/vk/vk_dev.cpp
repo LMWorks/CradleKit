@@ -595,8 +595,11 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placedf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
     mem_mode_pick(v, ex, &placedf);
     if (v->strict_import) retirement_timeout(v);
+    v->coarse_ledger = v->strict_import && setting("CG_VK_COARSE_LEDGER", true);
 #ifdef __PROSPERO__
     v->readback_gpu_order = v->pool_targeted_drain = v->strict_import;
+    assert(v->strict_import && v->coarse_ledger == setting("CG_VK_COARSE_LEDGER", true));
+    vk_log(v, "core: strict IMPORT writer ledger: %s", v->coarse_ledger ? "coarse (3 MiB cap)" : "exact");
 #endif
     if (v->has_host_import) dext.push_back("VK_EXT_external_memory_host");
     if (v->has_placed) {

@@ -6044,8 +6044,349 @@ static void import_copy_coverage_test() {
     T_CHECK(pages.hits(collide, second + 4096, second + 4097));
 }
 
+static void import_coarse_ledger_test() {
+    auto holder = std::make_unique<cg::Vk>();
+    auto *v = holder.get();
+    v->strict_import = v->coarse_ledger = v->import_stats = true;
+    v->mem_mode = CG_MEM_IMPORT;
+    v->pools.resize(2);
+    auto &p = v->pools[0], &alias = v->pools[1];
+    p.addr = A(0x20000), p.size = 0x20000, p.kind = cg::POOL_IMPORTED, p.cpu_visible = true;
+    alias.addr = A(0x30000), alias.size = 0x20000, alias.kind = cg::POOL_IMPORTED, alias.cpu_visible = true;
+    v->seq_submitted = 63;
+    cg::vk_mem_import_written(v, &p, p.addr, 4, false);
+    T_EQ_U64(v->import_write_ranges.size(), 0);
+    T_EQ_U64(cg::vk_mem_import_writer(v, p.addr + 8, 4, &p), 64);
+    v->seq_submitted = 64;
+    cg::vk_mem_import_written(v, &p, p.addr, 4, false);
+    T_EQ_U64(cg::vk_mem_import_writer(v, p.addr + 8, 4, &p), 65);
+    T_EQ_U64(v->import_ledger_stats.promotions, 1);
+    T_EQ_U64(v->import_ledger_stats.possible_extra_cuts, 1);
+    v->seq_submitted = v->import_cpu_done = 65;
+    cg::vk_mem_import_written(v, &p, p.addr, 4, false);
+    T_EQ_U64(cg::vk_mem_import_writer(v, p.addr + 8, 4, &p), 65);
+    T_EQ_U64(cg::vk_mem_import_writer(v, p.addr, 4, &p), 66);
+    v->import_direct_overlap = true;
+    cg::vk_mem_import_written(v, &alias, alias.addr, 4, false);
+    T_EQ_U64(cg::vk_mem_import_writer(v, alias.addr, 4, &p), 66);
+    v->import_ledger_cap = v->import_ledger_stats.peak + sizeof(CgRange) * 2;
+    for (uint64_t i = 1; i < 32; ++i) cg::vk_mem_import_written(v, &p, p.addr + i * 16, 4, false);
+    T_EQ_U64(v->import_global_coarse_seq, 66);
+    T_EQ_U64(v->import_write_ranges.size(), 0);
+    T_CHECK(v->import_ledger_stats.cap_hits);
+    T_CHECK(v->import_ledger_stats.peak <= v->import_ledger_cap);
+    T_EQ_U64(cg::vk_mem_import_writer(v, alias.addr + alias.size - 4, 4, &alias), 66);
+    v->seq_submitted = v->import_cpu_done = 66;
+    T_CHECK(cg::vk_mem_import_word_ready(v, alias, alias.addr));
+}
 
+void import_scaled_writer_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    CgCoreHost host{nullptr, written, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED) {
+        puts("t_core_vk: scaled writer skipped (no host import)");
+        be->destroy(v);
+        return;
+    }
+    v->strict_import = true;
+    CgImage small = image();
+    small.width = small.height = 32;
+    small.stride = 128;
+    small.size = small.layer_size = 4096;
+    for (uint64_t i = 0; i < 128; ++i) {
+        small.addr = A(i * 4096);
+        T_CHECK(cg::vk_img_get(v, &small, 0));
+    }
+    small.addr = A(IMG_OFF);
+    T_CHECK(cg::vk_img_get(v, &small, 0));
+    CgImage large = image();
+    large.addr = A(2 * IMG_OFF);
+    large.width = 1024, large.height = 512;
+    large.stride = 4096;
+    large.size = large.layer_size = 2 * IMG_OFF;
+    T_CHECK(cg::vk_img_get(v, &large, 0));
 
+    cg::Batch batch{};
+    batch.profile_import = true;
+    batch.fence = 1;
+    v->batch = &batch;
+    cg::vk_cmd_begin(v);
+    constexpr uint64_t count = 8193, a = 0xc0000, b = 0x140000;
+    const auto &pool = v->pools[0];
+    const uint64_t seq = v->seq_submitted + 1;
+    for (uint64_t i = count; i--;) {
+        cg::vk_mem_import_written(v, &pool, A(a + i * 16), 4, true);
+        cg::vk_mem_import_written(v, &pool, A(b + i * 16), 4, true);
+    }
+    // Query both a sorted run and the pending tail before sealing. The four-byte
+    // writes deliberately leave neighbouring bytes and pages in the same import.
+    T_EQ_U64(cg::vk_mem_import_writer(v, A(a + (count - 1) * 16), 4), seq);
+    T_EQ_U64(cg::vk_mem_import_writer(v, A(b), 4), seq);
+    T_CHECK(!cg::vk_mem_import_word_ready(v, pool, A(b + 1)));
+    T_CHECK(cg::vk_mem_import_word_ready(v, pool, A(b + 4)));
+    T_EQ_U64(cg::vk_mem_import_writer(v, A(b + 4), 12), 0);
+    T_EQ_U64(cg::vk_mem_import_writer(v, A(b + 4), 13), seq);
+    T_EQ_U64(cg::vk_cmd_submit(v, batch.fence, true), VK_SUCCESS);
+    T_EQ_U64(cg::vk_mem_import_writer(v, A(b), 4), seq);
+    T_EQ_U64(cg::vk_mem_import_writer(v, A(b + 4), 4), 0);
+    v->batch = nullptr;
+    const auto &m = batch.import_frame;
+    printf("t_core_vk: IMPORT scaled writer: %llu searches, %llu candidates, %llu intervals moved, %llu sealed\n",
+           (unsigned long long)m[cg::IF_IMAGE_SEARCHES], (unsigned long long)m[cg::IF_IMAGE_CANDIDATES],
+           (unsigned long long)m[cg::IF_INTERVAL_MOVED], (unsigned long long)m[cg::IF_INTERVAL_SEALED]);
+    T_EQ_U64(m[cg::IF_INTERVAL_SEALED], count * 2);
+    T_EQ_U64(m[cg::IF_IMAGE_SEARCHES], 2);
+    T_EQ_U64(m[cg::IF_IMAGE_CANDIDATES], 0);
+    T_CHECK(m[cg::IF_INTERVAL_MOVED] <= 32768);
+    printf("t_core_vk: IMPORT scaled writer: %llu tree nodes, %llu interval bytes, %llu index bytes, "
+           "%llu sort entries, %llu scratch bytes, %.3f ms sort/merge\n",
+           (unsigned long long)m[cg::IF_INDEX_NODES], (unsigned long long)m[cg::IF_INTERVAL_BYTES],
+           (unsigned long long)m[cg::IF_INDEX_BYTES], (unsigned long long)m[cg::IF_SORT_ENTRIES],
+           (unsigned long long)m[cg::IF_LEDGER_SCRATCH], m[cg::IF_INTERVAL_SORT] / 1e6);
+    T_CHECK(m[cg::IF_LEDGER_SCRATCH] <= (cg::Vk::IMPORT_WRITE_RUNS - 1) * cg::Vk::IMPORT_WRITE_RUN * sizeof(CgRange));
+    T_EQ_U64(m[cg::IF_INDEX_GROWTH], 1);
+
+    cg::Batch visibility{};
+    visibility.profile_import = true;
+    v->batch = &visibility;
+    T_CHECK(cg::vk_mem_import_cpu(v, seq, cg::IMPORT_WAIT_SNAPSHOT));
+    cg::vk_cmd_begin(v);
+    // Put the word across a page boundary outside the earlier recording's ranges.
+    const uint64_t word = A(0x17fffe);
+    T_CHECK(cg::vk_mem_import_word_ready(v, pool, word));
+    T_EQ_U64(visibility.import_frame[cg::IF_WORD_CACHE_MISS], 0);   // the completed-part fast path skips the cache
+    cg::vk_mem_import_written(v, &pool, word + 4, 4);
+    T_CHECK(cg::vk_mem_import_word_ready(v, pool, word));   // prime the cache while this part has a writer
+    cg::vk_mem_import_written(v, &pool, word + 12, 4);
+    for (unsigned i = 0; i < 1000; ++i) T_CHECK(cg::vk_mem_import_word_ready(v, pool, word));
+    cg::vk_mem_import_written(v, &pool, word + 3, 1);
+    T_CHECK(!cg::vk_mem_import_word_ready(v, pool, word));
+    T_CHECK(cg::vk_mem_import_word_ready(v, pool, word + 16));
+    cg::vk_mem_import_written(v, nullptr);
+    T_CHECK(!cg::vk_mem_import_word_ready(v, pool, word + 16));
+    T_EQ_U64(cg::vk_cmd_submit(v, 2, true), VK_SUCCESS);
+    T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_SNAPSHOT));
+    T_CHECK(cg::vk_mem_import_word_ready(v, pool, word));
+    T_EQ_U64(visibility.import_frame[cg::IF_WORD_CACHE_HIT], 1000);
+    T_EQ_U64(visibility.import_frame[cg::IF_WORD_CACHE_MISS], 4);
+    T_EQ_U64(visibility.import_frame[cg::IF_INDEX_GROWTH], 0);
+    printf("t_core_vk: IMPORT word visibility: %llu hits, %llu misses\n",
+           (unsigned long long)visibility.import_frame[cg::IF_WORD_CACHE_HIT],
+           (unsigned long long)visibility.import_frame[cg::IF_WORD_CACHE_MISS]);
+    v->batch = nullptr;
+    // Stable bindings alternate between four nonadjacent address ranges in one part.
+    constexpr unsigned publications = 4096;
+    for (bool use_memo : {false, true}) {
+        cg::Batch repeated{};
+        repeated.profile_import = true;
+        const uint64_t fence = use_memo ? 4 : 3;
+        v->batch = &repeated;
+        cg::vk_cmd_begin(v);
+        const uint64_t begin = plat_now_ns();
+        for (unsigned i = 0; i < publications; ++i) {
+            if (!use_memo) v->import_memo_part = 0;
+            cg::vk_mem_import_written(v, &pool, A(0x190000 + (i & 3) * 64), 4, true);
+        }
+        const double ms = (plat_now_ns() - begin) / 1e6;
+        T_EQ_U64(cg::vk_mem_import_writer(v, A(0x190000 + 2 * 64), 4), v->seq_submitted + 1);
+        T_EQ_U64(cg::vk_mem_import_writer(v, A(0x190004), 4), v->import_cpu_done);
+        T_EQ_U64(cg::vk_cmd_submit(v, fence, true), VK_SUCCESS);
+        T_EQ_U64(repeated.import_frame[cg::IF_INTERVAL_SEALED], 4);
+        const uint64_t repeats = repeated.import_frame[cg::IF_SHADER_REPEAT];
+        T_EQ_U64(repeats, use_memo ? publications - 4 : 0);
+        printf("t_core_vk: strict IMPORT stable bindings %s: %llu publications, 4 sealed, %.3f ms\n",
+               use_memo ? "cached" : "control", (unsigned long long)(publications - repeats), ms);
+        v->batch = nullptr;
+    }
+    // Overlapping ranges and gaps from dynamically indexed writable texel slots.
+    constexpr unsigned slots = 8192, groups = 64;
+    constexpr uint64_t texel_base = 0x1a0000, texel_step = 128, span = 32;
+    v->pool_texel_addr.resize(slots);
+    v->pool_texel_write_size.resize(slots, span / 2);
+    v->pool_texel_write_buffer.resize(slots, pool.buf);
+    v->pool_writable_texels.resize(slots / 64, UINT64_MAX);
+    for (unsigned slot = 0; slot < slots; ++slot)
+        v->pool_texel_addr[slot] = A(texel_base + (slot % groups) * texel_step + ((slot / groups) & 1) * (span / 2));
+    for (unsigned trial = 0; trial < 3; ++trial) {
+        const bool grouped = trial != 0;
+        const uint64_t fence = 5 + trial;
+        cg::Batch sweep{};
+        sweep.profile_import = true;
+        v->batch = &sweep;
+        cg::vk_cmd_begin(v);
+        const uint64_t start = plat_now_ns();
+        if (grouped) cg::vk_mem_import_texel_written(v, -1);
+        else for (unsigned slot = 0; slot < slots; ++slot) cg::vk_mem_import_texel_written(v, slot);
+        const double ms = (plat_now_ns() - start) / 1e6;
+        uint64_t writer = v->seq_submitted + 1;
+        T_EQ_U64(cg::vk_mem_import_writer(v, A(texel_base + span - 1), 1, &pool), writer);
+        T_EQ_U64(cg::vk_mem_import_writer(v, A(texel_base + span), 1, &pool), v->import_cpu_done);
+        T_CHECK(cg::vk_mem_import_pending(v, &pool));
+        cg::PoolBuf independent{};
+        T_CHECK(!cg::vk_mem_import_pending(v, &independent));
+        v->import_direct_overlap = true;
+        T_CHECK(cg::vk_mem_import_pending(v, &independent));
+        v->import_direct_overlap = false;
+        T_EQ_U64(cg::vk_cmd_submit(v, fence, true), VK_SUCCESS);
+        T_EQ_U64(sweep.import_frame[cg::IF_INTERVAL_SEALED], groups);
+        T_EQ_U64(sweep.import_frame[cg::IF_SHADER_RANGES], grouped ? groups : slots);
+        printf("t_core_vk: strict IMPORT dynamic texels %s: %llu publications, %u sealed, %.3f ms\n",
+               trial == 0 ? "control" : trial == 1 ? "cold cache" : "warm cache", (unsigned long long)sweep.import_frame[cg::IF_SHADER_RANGES], groups, ms);
+        // A batch wait observes completion without an import_cpu wait. The normal
+        // command harvest must then advance CPU visibility independently of readbacks.
+        T_EQ_U64(cg::vk_wait(v, fence, "dynamic_texel_fixture"), VK_SUCCESS);
+        cg::vk_cmd_begin(v);
+        T_CHECK(v->import_cpu_done >= writer);
+        T_CHECK(!cg::vk_mem_import_pending(v, &pool));
+        T_EQ_U64(cg::vk_cmd_submit(v, 0, true), VK_SUCCESS);
+        v->batch = nullptr;
+    }
+    v->pool_writable_texels.front() = 0;
+    v->pool_writable_texels[1] = 0;
+    ++v->mirror_texel_epoch;
+    T_EQ_U64(cg::vk_mem_import_texel_ranges(v).size(), groups);
+    v->pool_writable_texels.resize(1);
+    v->pool_writable_texels.front() = 1;
+    ++v->mirror_texel_epoch;
+    auto remaining = cg::vk_mem_import_texel_ranges(v);
+    T_EQ_U64(remaining.size(), 1);
+    if (!remaining.empty()) T_EQ_U64(remaining.front().physical.size, span / 2);
+    // C65 checked each possible writable span on a descriptor rebind. Compare
+    // that control with checking the actual owned footprints once instead.
+    small.addr = A(texel_base);
+    cg::Img *owner = cg::vk_img_get(v, &small, 0);
+    T_CHECK(owner);
+    if (owner) {
+        cg::vk_img_gpu_wrote(v, owner, 0);
+        for (unsigned slot = 0; slot < slots; ++slot)
+            v->pool_texel_addr[slot] = A(texel_base + slot * 32);
+        v->pool_writable_texels.assign(slots / 64, UINT64_MAX);
+        ++v->mirror_texel_epoch;
+        const auto occupied = cg::vk_mem_import_texel_ranges(v);
+        T_EQ_U64(occupied.size(), slots);
+        constexpr unsigned rebinds = 256;
+        uint64_t old_hits = 0, new_hits = 0;
+        const auto start = plat_now_ns();
+        for (unsigned i = 0; i < rebinds; ++i)
+            for (const auto &range : occupied)
+                old_hits += cg::vk_img_import_has_owner(v, range.physical.addr, range.physical.size);
+        const auto middle = plat_now_ns();
+        std::vector<CgRange> hits;
+        for (unsigned i = 0; i < rebinds; ++i) {
+            hits.clear();
+            cg::vk_img_import_texel_owners(v, hits);
+            new_hits += hits.size();
+        }
+        const auto end = plat_now_ns();
+        T_CHECK(old_hits > rebinds);
+        T_EQ_U64(new_hits, rebinds);
+        printf("t_core_vk: texel ownership over %u binds: C65 %.3f ms, reverse %.3f ms\n",
+               rebinds, (middle - start) / 1e6, (end - middle) / 1e6);
+    }
+    be->destroy(v);
+}
+
+void import_shader_image_gap_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    CgCoreHost host{nullptr, written, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), 262144, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED) {
+        puts("t_core_vk: shader image gap skipped (no host import)");
+        be->destroy(v);
+        return;
+    }
+    v->strict_import = true;
+    const auto *pool = &v->pools[0];
+    auto write = [&](uint64_t addr) { cg::vk_mem_import_written(v, pool, addr, 4, true); };
+    auto *first = [&] {
+        CgImage d = image();
+        d.addr = A(0);
+        return cg::vk_img_get(v, &d, 0);
+    }();
+    T_CHECK(first);
+    CgImage distant = image();
+    distant.addr = A(131072);
+    distant.width = distant.height = 128;
+    distant.stride = 512;
+    distant.size = distant.layer_size = 65536;
+    T_CHECK(cg::vk_img_get(v, &distant, 0));
+
+    cg::Batch cold{}, warm{};
+    cold.profile_import = warm.profile_import = true;
+    v->batch = &cold;
+    for (unsigned i = 0; i < 256; ++i) {
+        v->img_gap_gen = 0;
+        write(A(32768 + i * 16));
+    }
+    v->img_gap_gen = 0;
+    v->import_memo_part = 0;
+    v->batch = &warm;
+    for (unsigned i = 0; i < 256; ++i) write(A(32768 + i * 16));
+    T_EQ_U64(cold.import_frame[cg::IF_IMAGE_SEARCHES], 256);
+    T_EQ_U64(warm.import_frame[cg::IF_IMAGE_SEARCHES], 1);
+    T_EQ_U64(warm.import_frame[cg::IF_IMAGE_GAP_HITS], 255);
+    T_EQ_U64(cold.import_frame[cg::IF_IMAGE_CANDIDATES], 0);
+    T_EQ_U64(warm.import_frame[cg::IF_IMAGE_CANDIDATES], 0);
+    T_EQ_U64(cg::vk_mem_import_writer(v, A(32768), 4), v->seq_submitted + 1);
+    T_EQ_U64(cg::vk_mem_import_writer(v, A(32768 + 4), 4), 0);
+    printf("t_core_vk: IMPORT image gap: %llu -> %llu searches, %llu -> %llu candidates for 256 writes (%llu gap hits)\n",
+           (unsigned long long)cold.import_frame[cg::IF_IMAGE_SEARCHES], (unsigned long long)warm.import_frame[cg::IF_IMAGE_SEARCHES],
+           (unsigned long long)cold.import_frame[cg::IF_IMAGE_CANDIDATES],
+           (unsigned long long)warm.import_frame[cg::IF_IMAGE_CANDIDATES],
+           (unsigned long long)warm.import_frame[cg::IF_IMAGE_GAP_HITS]);
+
+    CgImage d = image();
+    d.addr = A(32768);
+    auto *added = cg::vk_img_get(v, &d, 0);
+    T_CHECK(added);
+    if (added) {
+        cg::vk_img_retire_upload(v, added, 0);  // model the pending upload consumed by an overwrite
+        write(d.addr);
+        T_EQ_U64(added->dirty_levels, 1);
+        cg::vk_img_retire_upload(v, added, 0);
+        T_CHECK(!added->dirty);
+        write(d.addr);                         // same bytes and same recording part
+        T_EQ_U64(added->dirty_levels, 1);
+    }
+
+    const uint64_t va = 0x6f00000000ull;
+    cg::VirtMap map;
+    map.pool_add(va, 65536, CG_POOL_VIRTUAL);
+    map.map({va, A(65536), 8192});
+    map.map({va + 8192, A(81920), 8192});
+    be->pool_map(v, &map, va, 16384);
+    d.addr = va;
+    auto *split = cg::vk_img_get(v, &d, 0);
+    T_CHECK(split && split->runs && split->runs->size() == 2);
+    if (split && split->runs && split->runs->size() == 2) {
+        write(A(98304));                        // caches a gap beyond the current split runs
+        T_CHECK(v->img_gap_gen == v->imgs_gen && std::any_of(std::begin(v->img_gaps), std::end(v->img_gaps), [](const CgRange &g) {
+            return A(98304) >= g.addr && A(98304) + 4 <= g.addr + g.size;
+        }));
+        map.map({va + 8192, A(98304), 8192});
+        be->pool_map(v, &map, va + 8192, 8192);
+        cg::vk_img_retire_upload(v, split, 0);
+        write(A(98304));
+        T_EQ_U64(split->dirty_levels, 1);
+    }
+    v->batch = nullptr;
+    be->destroy(v);
+}
 
 void import_ordered_image_copy_test() {
     CgCoreConfig cfg{};
@@ -9084,6 +9425,9 @@ int main(int argc, char **argv) {
         import_image_mark_fanout_test();
         import_standin_descriptor_test();
         import_copy_coverage_test();
+        import_coarse_ledger_test();
+        import_scaled_writer_test();
+        import_shader_image_gap_test();
         import_ordered_image_copy_test();
         import_tiled_image_refresh_test();
         import_texture_consumer_test();
@@ -9229,6 +9573,9 @@ int main(int argc, char **argv) {
     import_image_mark_fanout_test();
     import_standin_descriptor_test();
     import_copy_coverage_test();
+    import_coarse_ledger_test();
+    import_scaled_writer_test();
+    import_shader_image_gap_test();
     import_ordered_image_copy_test();
     import_tiled_image_refresh_test();
     import_texture_consumer_test();

@@ -2,6 +2,7 @@
 // The Vulkan device of the core's back end: the loader opened at run time, the instance, one device and queue with
 // what the back end needs (Vulkan 1.3 with dynamic rendering and synchronization2, shader objects with all state
 // dynamic, push descriptors, a timeline semaphore), memory helpers, and the window's swapchain on io/window.
+#include <cassert>
 #include <stdarg.h>
 #include <stdio.h>
 #ifndef _WIN32
@@ -14,8 +15,16 @@
 
 #include "cradlegfx/shader.h"
 #include "cradleio/cio_window.h"
+#ifdef __PROSPERO__
+#include "cradlegfx/diagnostics_ps5.h"
+#endif
 #include "vk_int.h"
 #include "vk_translation.h"
+
+#ifdef __PROSPERO__
+extern "C" PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance, const char *);
+extern "C" VkResult vkCreateInstance(const VkInstanceCreateInfo *, const VkAllocationCallbacks *, VkInstance *);
+#endif
 
 namespace cg {
 
@@ -84,6 +93,11 @@ static int has_ext(const std::vector<VkExtensionProperties> &l, const char *n) {
 }
 
 static int load_loader(Vk *v, bool runtime) {
+#if defined(__PROSPERO__)
+    (void)v;
+    (void)runtime;
+    gipa = ::vkGetInstanceProcAddr;
+#else
 #if defined(_WIN32)
     const char *names[] = {"vulkan-1.dll"};
 #elif defined(__APPLE__)
@@ -100,9 +114,14 @@ static int load_loader(Vk *v, bool runtime) {
     if (runtime) {
         if (PFN_vkGetInstanceProcAddr sl = vk_dlss_preinit(v, gipa)) gipa = sl;
     }
+#endif
 #define G(n) n = (PFN_##n)gipa(nullptr, #n);
     CG_VK_GLOBAL(G)
 #undef G
+#ifdef __PROSPERO__
+    // The wrapper also resolves the entry points used by io/window and io/media.
+    vkCreateInstance = ::vkCreateInstance;
+#endif
     return vkCreateInstance != nullptr;
 }
 
@@ -148,7 +167,13 @@ static int create_swapchain(Vk *v) {
     ci.oldSwapchain = v->swapchain;
     VkSwapchainKHR sc;
     VkResult result = vkCreateSwapchainKHR(v->dev, &ci, nullptr, &sc);
-    if (v->swapchain) vkDestroySwapchainKHR(v->dev, v->swapchain, nullptr);
+    if (v->swapchain) {
+        vkDestroySwapchainKHR(v->dev, v->swapchain, nullptr);
+#ifdef __PROSPERO__
+        uint64_t shown;
+        vk_sync_failed(v, cg_ps5_wait_displayed(0, &shown), "retire swapchain");
+#endif
+    }
     v->swapchain = VK_NULL_HANDLE;   // oldSwapchain is retired even if creation fails
     v->previous_id = v->last_id = v->observed_id = 0;
     v->displayed_id = v->displayed_ns = v->refresh_ns = 0;
@@ -191,11 +216,15 @@ static int unified_memory(const Vk *v) {
 // written: taken as MIRROR. Before the device is made: the extensions IMPORT needs are enabled then.
 static void mem_mode_pick(Vk *v, const std::vector<VkExtensionProperties> &ex, VkPhysicalDeviceMapMemoryPlacedFeaturesEXT *pf) {
     int want = v->cfg->mem_mode;
+    const char *diag = getenv("CG_DIAG_POOLS");
+    v->diag_pools = diag && *diag && strcmp(diag, "0");
+    const char *watch_diag = getenv("CG_DIAG_WATCH_RANGES");
+    v->diag_watch_ranges = watch_diag && !strcmp(watch_diag, "1");
     const char *why = want == CG_MEM_IMPORT ? "asked for" : want == CG_MEM_MIRROR ? "asked for"
                       : want == CG_MEM_SHADOW ? "shadow asked for, not written" : nullptr;
     v->has_host_import = has_ext(ex, "VK_EXT_external_memory_host");
-    VkPhysicalDeviceMapMemoryPlacedFeaturesEXT pl = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
 #ifdef __APPLE__
+    VkPhysicalDeviceMapMemoryPlacedFeaturesEXT pl = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
     if (!v->cfg->mem_no_placed && has_ext(ex, "VK_EXT_map_memory_placed") && has_ext(ex, "VK_KHR_map_memory2")) {
         VkPhysicalDeviceFeatures2 q = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &pl};
         vkGetPhysicalDeviceFeatures2(v->pd, &q);
@@ -208,10 +237,21 @@ static void mem_mode_pick(Vk *v, const std::vector<VkExtensionProperties> &ex, V
         why = want == CG_MEM_IMPORT ? "unified memory" : unified ? "unified memory, but no import or placed maps"
                                                                  : "not unified memory";
     }
+#ifdef __PROSPERO__
+    want = CG_MEM_IMPORT;
+    v->strict_import = true;
+    v->incremental_writeback = true;
+    why = "PS5 guest backing";
+#else
     if (want == CG_MEM_IMPORT && !can) want = CG_MEM_MIRROR, why = "import asked for: the device has no import or placed maps";
-    if (want != CG_MEM_IMPORT) want = CG_MEM_MIRROR, v->has_host_import = v->has_placed = 0;
+#endif
+    if (want != CG_MEM_IMPORT) {
+        want = CG_MEM_MIRROR;
+        v->has_placed = 0;
+        if (!v->diag_pools) v->has_host_import = 0;
+    }
     v->mem_mode = want;
-    if (want == CG_MEM_IMPORT) {
+    if (v->has_host_import || v->has_placed) {
         VkPhysicalDeviceMapMemoryPlacedPropertiesEXT pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT};
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
         void *chain = nullptr;
@@ -228,15 +268,26 @@ static void mem_mode_pick(Vk *v, const std::vector<VkExtensionProperties> &ex, V
         v->placed_align = pp.minPlacedMemoryMapAlignment > page ? pp.minPlacedMemoryMapAlignment : page;
         if (v->has_placed) pf->memoryMapPlaced = VK_TRUE, pf->memoryUnmapReserve = VK_TRUE;
     }
+    const char *import_stats = getenv("CG_VK_IMPORT_STATS");
+    v->import_stats = import_stats && !strcmp(import_stats, "1");
     vk_log(v, "core: memory: %s (%s)%s%s", want == CG_MEM_IMPORT ? "import" : "mirror", why,
            v->has_placed ? "; placed maps over whole host pages" : "",
-           v->has_host_import ? (v->has_placed ? ", else host-pointer imports" : "; host-pointer imports") : "");
+           v->has_host_import ? (v->has_placed ? ", else host-pointer imports" :
+                                 want == CG_MEM_IMPORT ? "; host-pointer imports" : "; host-import eligibility checks") : "");
     if (want == CG_MEM_IMPORT)
         vk_log(v, "core: memory: import alignment %llu, placed map alignment %llu", (unsigned long long)v->import_align,
                (unsigned long long)(v->has_placed ? v->placed_align : 0));
 }
 
-static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
+static void retirement_timeout(Vk *v) {
+    const char *env = getenv("CG_VK_RETIRE_TIMEOUT_MS");
+    if (!env || *env < '1' || *env > '9') return;
+    char *end;
+    const unsigned long long ms = strtoull(env, &end, 10);
+    if (!*end && ms <= UINT32_MAX) v->retire_timeout_ns = ms * UINT64_C(1000000);
+}
+
+static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool selftest = false) {
     if (!load_loader(v, !query)) {
         *why = "no Vulkan loader";
         return 0;
@@ -245,7 +296,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
     if (!query && v->cfg->window) {
         CioWindowConfig wc;
         memset(&wc, 0, sizeof wc);
-        wc.backend = CIO_WINDOW_SDL, wc.title = plat_config.app_name, wc.width = 1280, wc.height = 720;
+        wc.title = plat_config.app_name, wc.width = 1280, wc.height = 720;
         wc.fullscreen_exclusive = 0;
         if (cio_window_init(&wc)) {
 #ifndef __APPLE__
@@ -485,9 +536,18 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
     const bool guest_bda = v->cfg->guest_pages && shader_bda;
     sh.no_guest_pages = !shader_bda;
     // The translator freezes its host profile at its first translation.
+#ifdef __PROSPERO__
+    const bool shader_bounds = true;
+#else
     static const bool shader_bounds = setting("CG_VK_SHADER_BOUNDS", false);
+#endif
     sh.access_bounds = v->shader_bounds = shader_bounds;
-    if (sh.access_bounds && shader_bda && (diagnostics || submit_profile_enabled))
+#ifdef __PROSPERO__
+    const bool access_diagnostics = setting("CG_VK_SHADER_ACCESS_DIAG", false);
+#else
+    const bool access_diagnostics = diagnostics || submit_profile_enabled;
+#endif
+    if (sh.access_bounds && shader_bda && access_diagnostics)
         sh.access_diagnostics = 1u | (have.features.fragmentStoresAndAtomics ? 2u : 0u) |
                                 (have.features.vertexPipelineStoresAndAtomics ? 4u : 0u);
     // MoltenVK advertises barycentrics, but its SPIR-V to MSL conversion rejects PerVertexKHR.
@@ -534,6 +594,9 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
     // the memory mode (vk_mem.cpp): IMPORT's extensions
     VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placedf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
     mem_mode_pick(v, ex, &placedf);
+    if (v->strict_import) retirement_timeout(v);
+#ifdef __PROSPERO__
+#endif
     if (v->has_host_import) dext.push_back("VK_EXT_external_memory_host");
     if (v->has_placed) {
         dext.push_back("VK_KHR_map_memory2"), dext.push_back("VK_EXT_map_memory_placed");
@@ -696,6 +759,12 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
         v->unmap2 = (PFN_vkUnmapMemory2KHR)vkGetDeviceProcAddr(v->dev, "vkUnmapMemory2KHR");
     }
     v->has_host_import = v->has_host_import && v->host_props;
+#ifdef __PROSPERO__
+    if (!v->has_host_import) {
+        vk_log(v, "core: PS5 requires VK_EXT_external_memory_host");
+        return 0;
+    }
+#endif
     v->has_placed = v->has_placed && v->map2 && v->unmap2;
     v->nan_guard_blend = !!(translation.policy & TRANSLATE_MASK_NAN_GUARD);
     // the throttle's pass count (vk_execute): Metal's watchdog only; elsewhere a batch of 68+ passes is an ordinary
@@ -714,6 +783,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
     vk_log(v, "core: device %s, video decode queue %s; fragment barycentrics %s, 64-bit shared atomics %s, 64-bit image "
            "atomics %s", v->name, v->vfam != UINT32_MAX ? "yes" : "none", has_bary ? "yes" : "no", has_shared64 ? "yes" : "no",
            has_img64 ? "yes" : "no");
+    if (selftest) return 1;
     vk_log(v, "core: mesh draws %s", v->has_mesh ? (v->has_task ? "through VK_EXT_mesh_shader (task and mesh stages)"
                                                                  : "through VK_EXT_mesh_shader (mesh stages; no task stages)")
                                      : v->cfg->no_mesh_shaders ? "skipped (turned off)"
@@ -766,7 +836,11 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query) {
     v->mem_lock_init = 1;
     plat_mutex_init(&v->spare_lock);
     plat_mutex_init(&v->typed_lock);
+#ifdef __PROSPERO__
+    v->no_spares = 1;
+#else
     v->no_spares = !(getenv("CG_VK_POOL_SPARES") && atoi(getenv("CG_VK_POOL_SPARES")));   // (off unless asked for)
+#endif
     __atomic_store_n(&v->spare_ready, 1, __ATOMIC_RELEASE);
     if (const char *s = getenv("CG_VK_DEFER_POOL_RETIRE")) v->defer_pool_retire = atoi(s) != 0;
     v->lazy_pools = !(getenv("CG_VK_LAZY_POOLS") && !atoi(getenv("CG_VK_LAZY_POOLS")));
@@ -861,15 +935,35 @@ bool vk_query_translation(const CgCoreConfig &cfg, VkTranslationTarget &target, 
     return ok;
 }
 
-void vk_dev_destroy(Vk *v) {
+void vk_dev_destroy(Vk *v, bool idle) {
     if (v->dev) {
-        vkDeviceWaitIdle(v->dev);   // (no other thread by now: the build threads are gone; qlock may never have been made)
-        if (v->swapchain) vkDestroySwapchainKHR(v->dev, v->swapchain, nullptr);
+#ifdef __PROSPERO__
+        if (v->swapchain) vk_sync_failed(v, cg_ps5_finish_display(0), "destroy swapchain");
+        if (!idle && v->q) {
+            VkResult result = vk_queue_idle(v, v->q);
+            if (result == VK_SUCCESS && v->vq && v->vq != v->q) result = vk_queue_idle(v, v->vq);
+            vk_sync_failed(v, result, "destroy device");
+        }
+#else
+        if (!idle && vkDeviceWaitIdle(v->dev) != VK_SUCCESS) {
+            vk_log(v, "core: device idle failed during teardown; retaining Vulkan resources");
+            return;
+        }
+#endif
+        if (v->swapchain) {
+            vkDestroySwapchainKHR(v->dev, v->swapchain, nullptr);
+#ifdef __PROSPERO__
+            uint64_t shown;
+            vk_sync_failed(v, cg_ps5_wait_displayed(0, &shown), "destroy swapchain");
+#endif
+        }
         for (auto &s : v->sc_acquire) if (s) vkDestroySemaphore(v->dev, s, nullptr);
         for (auto &s : v->sc_release) if (s) vkDestroySemaphore(v->dev, s, nullptr);
         for (auto &p : v->present_pools) if (p) vkDestroyCommandPool(v->dev, p, nullptr), p = VK_NULL_HANDLE;
         for (auto &c : v->present_cbs) c = VK_NULL_HANDLE;
         if (v->present_fence) vkDestroyFence(v->dev, v->present_fence, nullptr);
+        if (v->present_staging)
+            vkDestroyBuffer(v->dev, v->present_staging, nullptr), vk_free(v, &v->present_staging_alloc);
         for (Frame &f : v->frames) {
             if (f.watch_mirror) vkDestroyBuffer(v->dev, f.watch_mirror, nullptr), vk_free(v, &f.watch_mirror_alloc);
             if (f.mirror_uniform_readback)
@@ -1119,10 +1213,13 @@ VkCommandBuffer vk_once_begin(Vk *v, VkCommandPool *pool) {
     return cb;
 }
 
-VkResult vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb) {
+VkResult vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb, ImportWaitSite site) {
     SubmitPhase phase(SM_SUBMIT);
     const char *operation = "vkEndCommandBuffer";
-    VkResult r = vkEndCommandBuffer(cb);
+    VkResult r = [&] {
+        ImportDetailScope timing(v->strict_import ? v->batch : nullptr, IF_CMD_END);
+        return vkEndCommandBuffer(cb);
+    }();
     VkFence f = VK_NULL_HANDLE;
     if (r == VK_SUCCESS) {
         operation = "vkCreateFence";
@@ -1133,37 +1230,75 @@ VkResult vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb) {
         operation = "vkQueueSubmit2";
         VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cb, 0};
         VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &cbi, 0, nullptr};
-        vk_submit_drain(v);
-        plat_mutex_lock(&v->qlock);
-        r = vkQueueSubmit2(v->q, 1, &si, f);
-        plat_mutex_unlock(&v->qlock);
+        r = vk_submit_drain(v);
+        if (r == VK_SUCCESS) {
+            {
+                ImportDetailScope timing(v->strict_import ? v->batch : nullptr, IF_QUEUE_LOCK);
+                plat_mutex_lock(&v->qlock);
+            }
+            {
+                ImportDetailScope timing(v->strict_import ? v->batch : nullptr, IF_QUEUE_ISSUE);
+                r = vk_submit_terminal(v) ? VK_ERROR_DEVICE_LOST : vkQueueSubmit2(v->q, 1, &si, f);
+            }
+            plat_mutex_unlock(&v->qlock);
+        }
         if (r == VK_SUCCESS) {
             operation = "vkWaitForFences";
-            WaitTiming timing("standalone_fence");
-            r = vkWaitForFences(v->dev, 1, &f, VK_TRUE, UINT64_MAX);
+            WaitTiming timing("standalone_fence", 0, 0, 0, 0, true);
+            ImportDetailScope retire(v->strict_import ? v->batch : nullptr, IF_RETIRE);
+            const bool measure = site != IMPORT_WAIT_COUNT && v->import_stats;
+            const uint64_t start = measure ? plat_now_ns() : 0;
+            r = vkWaitForFences(v->dev, 1, &f, VK_TRUE, v->strict_import ? v->retire_timeout_ns : UINT64_MAX);
+            if (measure) vk_mem_import_record_wait(v, site, plat_now_ns() - start);
         }
     }
     if (r != VK_SUCCESS) {
         if (v->trace_loss && !__atomic_load_n(&v->fault_reported, __ATOMIC_RELAXED))
             vk_log(v, "core: standalone Vulkan work failed at %s (%d)", operation, (int)r);
-        vk_device_lost(v, r);
+        vk_sync_failed(v, r, operation);
+        return r;
     }
     if (f) vkDestroyFence(v->dev, f, nullptr);
     vkDestroyCommandPool(v->dev, pool, nullptr);
     return r;
 }
 
-// vkDeviceWaitIdle is a wait on every queue: Vulkan wants each externally synchronized, and the pipeline build thread
-// (its c1 uploads) and io/media (cg_core_queue_lock) submit to ours from other threads
-void vk_idle(Vk *v, const char *site) {
+VkResult vk_queue_idle(Vk *v, VkQueue queue) {
+#ifdef __PROSPERO__
+    // A fence on an empty submit covers earlier work, including WSI and media submits.
+    if (vk_submit_terminal(v)) return VK_ERROR_DEVICE_LOST;
+    VkFence fence = VK_NULL_HANDLE;
+    VkFenceCreateInfo info = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkResult result = vkCreateFence(v->dev, &info, nullptr, &fence);
+    const VkSubmitInfo2 submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    if (result == VK_SUCCESS) result = vkQueueSubmit2(queue, 1, &submit, fence);
+    if (result == VK_SUCCESS) result = vkWaitForFences(v->dev, 1, &fence, VK_TRUE, v->retire_timeout_ns);
+    if (result == VK_SUCCESS) vkDestroyFence(v->dev, fence, nullptr);
+    return result;
+#else
+    (void)v;
+    return vkQueueWaitIdle(queue);
+#endif
+}
+
+// Wait under qlock: media and pipeline uploads can submit from other threads.
+VkResult vk_idle(Vk *v, const char *site) {
     SubmitPhase phase(SM_SUBMIT);
-    vk_submit_drain(v);
+    VkResult result = vk_submit_drain(v);
+    if (result != VK_SUCCESS) return result;
     plat_mutex_lock(&v->qlock);
     {
-        WaitTiming timing(site);
-        vkDeviceWaitIdle(v->dev);
+        WaitTiming timing(site, 0, 0, 0, 0, true);
+#ifdef __PROSPERO__
+        result = vk_queue_idle(v, v->q);
+        if (result == VK_SUCCESS && v->vq && v->vq != v->q) result = vk_queue_idle(v, v->vq);
+#else
+        result = vkDeviceWaitIdle(v->dev);
+#endif
     }
     plat_mutex_unlock(&v->qlock);
+    vk_sync_failed(v, result, site);
+    return result;
 }
 
 // CG_VK_WAIT_STATS times the existing Vulkan calls without querying the timeline first.
@@ -1220,12 +1355,13 @@ static void lost_checkpoints(Vk *v, const PartTrace *history) {
 void vk_device_lost(Vk *v, VkResult result) {
     if (result != VK_ERROR_DEVICE_LOST) return;
     v->device_lost.store(true, std::memory_order_release);
-    if (!v->trace_loss || __atomic_exchange_n(&v->fault_reported, 1, __ATOMIC_RELAXED)) return;
-    // Snapshot under the queue lock: a guest fence observer can report the loss on another thread.
+    if ((v->strict_import && v->async_parts) ||
+        !v->trace_loss || __atomic_exchange_n(&v->fault_reported, 1, __ATOMIC_RELAXED)) return;
+    // A guest fence observer can report loss while the producer records a new part.
     PartTrace history[64];
-    plat_mutex_lock(&v->qlock);
+    plat_mutex_lock(&v->history_lock);
     std::copy(v->recent, v->recent + 64, history);
-    plat_mutex_unlock(&v->qlock);
+    plat_mutex_unlock(&v->history_lock);
     std::sort(std::begin(history), std::end(history), [](const PartTrace &a, const PartTrace &b) { return a.seq < b.seq; });
     for (const auto &p : history) if (p.seq)
         vk_log(v, "core: GPU history batch %llu part %llu ring [%llu,%llu) flush %d mirror %u calls %u regions %llu bytes "
@@ -1257,28 +1393,78 @@ void vk_device_lost(Vk *v, VkResult result) {
     }
 }
 
-// Internal waits protect resources. A broken retirement signal needs queue idle before reuse.
-static VkResult wait_retirement(Vk *v, const VkSemaphoreWaitInfo &wi) {
+bool vk_sync_failed(Vk *v, VkResult result, const char *site) {
+    if (result == VK_SUCCESS) return false;
+    VkResult expected = VK_SUCCESS;
+    const bool first = v->submit_error.compare_exchange_strong(expected, result, std::memory_order_acq_rel);
+    if (first)
+        vk_log(v, "[RED] core: GPU synchronization failed at %s (%d); retaining unproven storage", site, (int)result);
+#ifdef __PROSPERO__
+    // Teardown may itself need the stopped GPU or a worker still using its allocations.
+    v->device_lost.store(true, std::memory_order_release);
+    plat_exit(EXIT_FAILURE);
+#else
+    vk_device_lost(v, result);
+    return true;
+#endif
+}
+
+// A terminal failure leaves the retirement signal unproven.
+VkResult vk_wait_retirement(Vk *v, const VkSemaphoreWaitInfo &wi) {
+    if (!v->strict_import) {
+        while (!vk_submit_terminal(v)) {
+            const VkResult result = vkWaitSemaphores(v->dev, &wi, 10000000);
+            if (result != VK_TIMEOUT) return result;
+        }
+        if (v->device_lost.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
+        vk_idle(v, "terminal_idle");
+        return v->submit_error.load(std::memory_order_acquire);
+    }
+    const uint64_t timeout_ns = v->retire_timeout_ns;
+    uint64_t progress_at = plat_now_ns();
+    uint64_t marker = 0;
+    bool sampled = false;
     while (!vk_submit_terminal(v)) {
-        const VkResult r = vkWaitSemaphores(v->dev, &wi, 10000000);
-        if (r != VK_TIMEOUT) return r;
+        const uint64_t elapsed = plat_now_ns() - progress_at;
+        if (elapsed >= timeout_ns) {
+            vk_log(v, "core: completion marker stalled at %llu waiting for %llu (%llu ms without progress)",
+                   (unsigned long long)marker, (unsigned long long)*wi.pValues,
+                   (unsigned long long)(timeout_ns / 1000000));
+            return VK_TIMEOUT;
+        }
+        const VkResult waited = vkWaitSemaphores(v->dev, &wi, std::min(timeout_ns - elapsed, UINT64_C(10000000)));
+        if (waited != VK_TIMEOUT) {
+            if (waited != VK_SUCCESS || !vk_submit_terminal(v)) return waited;
+            break;
+        }
+        uint64_t observed = 0;
+        const VkResult polled = vk_timeline_poll(v->dev, *wi.pSemaphores, &observed);
+        if (polled != VK_SUCCESS) return polled;
+        if (sampled && observed > marker) progress_at = plat_now_ns();
+        marker = std::max(marker, observed);
+        sampled = true;
     }
     if (v->device_lost.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
-    vk_idle(v, "terminal_idle");
-    return v->submit_error.load(std::memory_order_acquire);
+    const VkResult terminal = v->submit_error.load(std::memory_order_acquire);
+    return terminal != VK_SUCCESS ? terminal : VK_ERROR_DEVICE_LOST;
 }
 
 VkResult vk_wait(Vk *v, uint64_t value, const char *site, uint64_t observed, bool retired_mapping, ReadbackScope scope) {
     SubmitPhase phase(SM_SUBMIT);
     if (!value) return VK_SUCCESS;
+    const VkResult issued = vk_submit_wait_issue(v, value, true);
+    if (vk_sync_failed(v, issued, site)) return issued;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->timeline, &value};
     const bool profile = retired_mapping && submit_profile_enabled;
     const bool timed = v->wait_stats || profile;
     const uint64_t t0 = timed ? plat_now_ns() : 0;
     WaitTiming timing(site, value, wait_profile_enabled && submit_sample ? v->submitted : 0,
                       observed ? observed : wait_profile_enabled && submit_sample
-                          ? v->completed.load(std::memory_order_relaxed) : 0);
-    VkResult r = wait_retirement(v, wi);
+                          ? v->completed.load(std::memory_order_relaxed) : 0, 0, true);
+    VkResult r = [&] {
+        ImportDetailScope retire(v->strict_import ? v->batch : nullptr, IF_RETIRE);
+        return vk_wait_retirement(v, wi);
+    }();
     const uint64_t elapsed = timed ? plat_now_ns() - t0 : 0;
     timing.stop();
     if (profile) {
@@ -1286,36 +1472,34 @@ VkResult vk_wait(Vk *v, uint64_t value, const char *site, uint64_t observed, boo
         v->pool_retire_stats.upload_wait_ns += elapsed;
     }
     if (v->wait_stats) record_wait(v, elapsed);
-    vk_device_lost(v, r);
-    if (r == VK_SUCCESS) vk_mem_readback_drain(v, value, scope);
-    else {
-        static int told;
-        if (told++ < 4) vk_log(v, "core: waiting for batch %llu failed (%d)", (unsigned long long)value, (int)r);
-    }
+    if (!vk_sync_failed(v, r, site)) vk_mem_readback_drain(v, value, scope);
     return r;
 }
 
-VkResult vk_wait_seq(Vk *v, uint64_t seq, const char *site, uint64_t batch, uint64_t observed) {
+VkResult vk_wait_seq(Vk *v, uint64_t seq, const char *site, uint64_t batch, uint64_t observed, bool through_part) {
     SubmitPhase phase(SM_SUBMIT);
     if (!seq || !v->seq_tl) return VK_SUCCESS;
+    const VkResult issued = vk_submit_wait_issue(v, seq, false);
+    if (vk_sync_failed(v, issued, site)) return issued;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->seq_tl, &seq};
     const uint64_t t0 = v->wait_stats ? plat_now_ns() : 0;
-    WaitTiming timing(site, batch, wait_profile_enabled && submit_sample ? v->submitted : 0, observed, seq);
-    VkResult r = wait_retirement(v, wi);
+    WaitTiming timing(site, batch, wait_profile_enabled && submit_sample ? v->submitted : 0, observed, seq, true);
+    VkResult r = [&] {
+        ImportDetailScope retire(v->strict_import ? v->batch : nullptr, IF_RETIRE);
+        return vk_wait_retirement(v, wi);
+    }();
     if (v->wait_stats) record_wait(v, plat_now_ns() - t0);
     timing.stop();
-    vk_device_lost(v, r);
-    if (r == VK_SUCCESS) vk_mem_readback_drain(v, 0);   // (the readbacks of the parts done)
-    else {
-        static int told;
-        if (told++ < 4) vk_log(v, "core: waiting for part %llu failed (%d)", (unsigned long long)seq, (int)r);
+    if (!vk_sync_failed(v, r, site)) {
+        if (through_part) vk_mem_readback_drain_part(v, seq);
+        else vk_mem_readback_drain(v, 0);
     }
     return r;
 }
 
-void vk_wait_all(Vk *v, const char *site) {
-    vk_wait(v, v->submitted, site);
-    vk_wait_seq(v, v->seq_submitted, site);
+VkResult vk_wait_all(Vk *v, const char *site) {
+    const VkResult batch = vk_wait(v, v->submitted, site);
+    return batch == VK_SUCCESS ? vk_wait_seq(v, v->seq_submitted, site) : batch;
 }
 
 void vk_barrier_all(VkCommandBuffer cb) {
@@ -1337,39 +1521,153 @@ static void image_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, V
     vkCmdPipelineBarrier2(cb, &di);
 }
 
+#ifdef __PROSPERO__
+// Run before enabling guest rendering, media, or the window.
+extern "C" [[noreturn]] void cg_ps5_gpu_selftest(void) {
+    const CgCoreConfig config{.device = CG_DEVICE_VULKAN, .mem_mode = CG_MEM_MIRROR};
+    Vk v{};
+    v.cfg = &config;
+    const char *why = nullptr;
+    vk_log(&v, "core: GPU selftest: starting offscreen clear and readback");
+    if (!dev_init(&v, &why, nullptr, true)) {
+        vk_log(&v, "[RED] core: GPU selftest: failed to initialize (%s)", why ? why : "unknown");
+        plat_exit(EXIT_FAILURE);
+    }
+
+    // Keep the callback owner and submitted resources alive through the failure exit.
+    const auto fail = [&](const char *site, VkResult result) {
+        vk_log(&v, "[RED] core: GPU selftest: %s failed (%d)", site, int(result));
+        plat_exit(EXIT_FAILURE);
+    };
+#define CHECK_SELFTEST(call) do { const VkResult r = (call); if (r != VK_SUCCESS) fail(#call, r); } while (0)
+    const auto allocate = [&](VkMemoryRequirements req, VkMemoryPropertyFlags flags, VkDeviceMemory *memory) {
+        for (uint32_t i = 0; i < v.mp.memoryTypeCount; i++) {
+            if ((req.memoryTypeBits & (1u << i)) && (v.mp.memoryTypes[i].propertyFlags & flags) == flags) {
+                VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, i};
+                return vkAllocateMemory(v.dev, &ai, nullptr, memory);
+            }
+        }
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    };
+
+    constexpr uint32_t side = 8, bytes = side * side * 4;
+    VkImage image;
+    const VkImageCreateInfo image_info = {
+        VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+        {side, side, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE,
+        0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED
+    };
+    CHECK_SELFTEST(vkCreateImage(v.dev, &image_info, nullptr, &image));
+    VkMemoryRequirements req;
+    VkDeviceMemory image_memory;
+    vkGetImageMemoryRequirements(v.dev, image, &req);
+    CHECK_SELFTEST(allocate(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &image_memory));
+    CHECK_SELFTEST(vkBindImageMemory(v.dev, image, image_memory, 0));
+
+    VkBuffer buffer;
+    const VkBufferCreateInfo buffer_info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bytes,
+                                          VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
+    CHECK_SELFTEST(vkCreateBuffer(v.dev, &buffer_info, nullptr, &buffer));
+    VkDeviceMemory buffer_memory;
+    vkGetBufferMemoryRequirements(v.dev, buffer, &req);
+    CHECK_SELFTEST(allocate(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &buffer_memory));
+    CHECK_SELFTEST(vkBindBufferMemory(v.dev, buffer, buffer_memory, 0));
+    void *map;
+    CHECK_SELFTEST(vkMapMemory(v.dev, buffer_memory, 0, bytes, 0, &map));
+    memset(map, 0x5a, bytes);
+
+    VkCommandPool pool;
+    const VkCommandPoolCreateInfo pool_info = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, v.qfam};
+    CHECK_SELFTEST(vkCreateCommandPool(v.dev, &pool_info, nullptr, &pool));
+    VkCommandBuffer cb;
+    const VkCommandBufferAllocateInfo cb_info = {
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1
+    };
+    CHECK_SELFTEST(vkAllocateCommandBuffers(v.dev, &cb_info, &cb));
+    const VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                            VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    CHECK_SELFTEST(vkBeginCommandBuffer(cb, &begin));
+    const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    const VkClearColorValue color = {{1.0f, 0.0f, 1.0f, 1.0f}};
+    image_barrier(cb, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, range.aspectMask);
+    vkCmdClearColorImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
+    image_barrier(cb, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, range.aspectMask);
+    const VkBufferImageCopy copy = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {side, side, 1}};
+    vkCmdCopyImageToBuffer(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+    const VkMemoryBarrier2 host_read = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                       VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT};
+    const VkDependencyInfo dependency = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &host_read};
+    vkCmdPipelineBarrier2(cb, &dependency);
+    CHECK_SELFTEST(vkEndCommandBuffer(cb));
+
+    VkFence fence;
+    const VkFenceCreateInfo fence_info = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    CHECK_SELFTEST(vkCreateFence(v.dev, &fence_info, nullptr, &fence));
+    const VkCommandBufferSubmitInfo command = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cb, 0};
+    const VkSubmitInfo2 submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &command};
+    CHECK_SELFTEST(vkQueueSubmit2(v.q, 1, &submit, fence));
+    CHECK_SELFTEST(vkWaitForFences(v.dev, 1, &fence, VK_TRUE, v.retire_timeout_ns));
+#undef CHECK_SELFTEST
+
+    constexpr uint8_t pixel[] = {255, 0, 255, 255};
+    for (uint32_t offset = 0; offset < bytes; offset += sizeof pixel) {
+        const auto *sample = static_cast<const uint8_t *>(map) + offset;
+        if (memcmp(sample, pixel, sizeof pixel)) {
+            vk_log(&v, "[RED] core: GPU selftest: readback mismatch at pixel %u (%u %u %u %u)",
+                   offset / 4, sample[0], sample[1], sample[2], sample[3]);
+            plat_exit(EXIT_FAILURE);
+        }
+    }
+    vkDestroyFence(v.dev, fence, nullptr);
+    vkDestroyCommandPool(v.dev, pool, nullptr);
+    vkDestroyImage(v.dev, image, nullptr);
+    vkFreeMemory(v.dev, image_memory, nullptr);
+    vkUnmapMemory(v.dev, buffer_memory);
+    vkDestroyBuffer(v.dev, buffer, nullptr);
+    vkFreeMemory(v.dev, buffer_memory, nullptr);
+    vk_dev_destroy(&v, true);
+    vk_log(&v, "core: GPU selftest: PASS (256 bytes verified after fence completion)");
+    plat_exit(EXIT_SUCCESS);
+}
+#endif
+
+
 // The waits of a present (the previous present's fence, the next swapchain image: the display's pace), apart from its
 // recording so that a front end can make them outside the lock its submits take. Its image is kept until the present
 // that uses it (a second call before that waits for nothing). Calls to it and vk_present must not overlap.
 void vk_present_acquire(Vk *v, CgCorePresentTiming *perf) {
     if (!v->window || v->sc_acquired || vk_submit_terminal(v)) return;
     if (cio_window_take_dirty() || !v->swapchain) {
-        vk_idle(v, "swapchain_recreate");
+        if (vk_idle(v, "swapchain_recreate") != VK_SUCCESS) return;
         if (!create_swapchain(v)) return;
     }
     if (v->present_pending) {
-        WaitTiming timing("present_fence", v->prof_present_batch);
+        WaitTiming timing("present_fence", v->prof_present_batch, 0, 0, 0, true);
         const uint64_t start = perf ? plat_now_ns() : 0;
-        VkResult r = vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, UINT64_MAX);
+        VkResult r = vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE,
+                                     v->strict_import ? v->retire_timeout_ns : UINT64_MAX);
         if (perf) perf->prior_blit_ns += plat_now_ns() - start;
         timing.stop();
-        if (r != VK_SUCCESS) {
-            vk_device_lost(v, r);
-            return;
-        }
+        if (vk_sync_failed(v, r, "present fence")) return;
         v->present_pending = 0;
     }
     int slot = (v->present_slot + 1) % Vk::NFRAMES;
     uint32_t idx;
-    WaitTiming timing("acquire_image");
+    WaitTiming timing("acquire_image", 0, 0, 0, 0, true);
     const uint64_t start = perf ? plat_now_ns() : 0;
-    VkResult r = vkAcquireNextImageKHR(v->dev, v->swapchain, UINT64_MAX, v->sc_acquire[slot], VK_NULL_HANDLE, &idx);
+    uint64_t acquire_timeout = UINT64_MAX;
+#ifdef __PROSPERO__
+    acquire_timeout = v->retire_timeout_ns;
+#endif
+    VkResult r = vkAcquireNextImageKHR(v->dev, v->swapchain, acquire_timeout, v->sc_acquire[slot], VK_NULL_HANDLE, &idx);
     if (perf) perf->acquire_image_ns += plat_now_ns() - start;
     timing.stop();
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         cio_window_mark_dirty();
         return;
     }
-    if (r && r != VK_SUBOPTIMAL_KHR) { vk_device_lost(v, r); return; }
+    if (r && r != VK_SUBOPTIMAL_KHR) { vk_sync_failed(v, r, "acquire display image"); return; }
     v->present_slot = slot, v->sc_index = idx, v->sc_acquired = 1;
 }
 
@@ -1442,8 +1740,10 @@ void vk_present(Vk *v, Img *src, const int crop[4], const CgCorePresentRequest *
                (unsigned long long)v->pool_switches);
     }
     if (!v->window || !src) return;
-    vk_submit_drain(v);
-    if (vk_submit_terminal(v)) return;
+    const uint64_t drain_start = perf ? plat_now_ns() : 0;
+    const VkResult drained = vk_submit_drain(v);
+    if (perf) perf->submit_drain_ns += plat_now_ns() - drain_start;
+    if (vk_sync_failed(v, drained, "present issue order") || vk_submit_terminal(v)) return;
     vk_present_acquire(v, perf);
     if (!v->sc_acquired) return;
     v->present_src = VK_NULL_HANDLE;   // acquire has waited for the previous source
@@ -1458,20 +1758,23 @@ void vk_present(Vk *v, Img *src, const int crop[4], const CgCorePresentRequest *
     VkCommandBuffer cb = v->present_cbs[slot];
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(cb, &bi);
+    const bool source_ready = vk_img_prepare_present(v, cb, src);
     VkImage dst = v->sc_images[idx];
     image_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
     VkClearColorValue black = {};
     VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
-    vk_barrier_all(cb);
-    int cx = crop ? crop[0] : 0, cy = crop ? crop[1] : 0;
-    int cw = crop && crop[2] > 0 ? crop[2] : (int)src->d.width, ch = crop && crop[3] > 0 ? crop[3] : (int)src->d.height;
-    // fit the picture into the window, keeping its aspect
-    double sx = (double)v->sc_extent.width / cw, sy = (double)v->sc_extent.height / ch, s = sx < sy ? sx : sy;
-    int dw = (int)(cw * s), dh = (int)(ch * s), dx = ((int)v->sc_extent.width - dw) / 2, dy = ((int)v->sc_extent.height - dh) / 2;
-    VkImageBlit b = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{cx, cy, 0}, {cx + cw, cy + ch, 1}},
-                     {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{dx, dy, 0}, {dx + dw, dy + dh, 1}}};
-    vkCmdBlitImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
+    if (source_ready) {
+        vk_barrier_all(cb);
+        int cx = crop ? crop[0] : 0, cy = crop ? crop[1] : 0;
+        int cw = crop && crop[2] > 0 ? crop[2] : (int)src->d.width, ch = crop && crop[3] > 0 ? crop[3] : (int)src->d.height;
+        // fit the picture into the window, keeping its aspect
+        double sx = (double)v->sc_extent.width / cw, sy = (double)v->sc_extent.height / ch, s = sx < sy ? sx : sy;
+        int dw = (int)(cw * s), dh = (int)(ch * s), dx = ((int)v->sc_extent.width - dw) / 2, dy = ((int)v->sc_extent.height - dh) / 2;
+        VkImageBlit b = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{cx, cy, 0}, {cx + cw, cy + ch, 1}},
+                         {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{dx, dy, 0}, {dx + dw, dy + dh, 1}}};
+        vkCmdBlitImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
+    }
     image_barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_ASPECT_COLOR_BIT);
     vkEndCommandBuffer(cb);
     VkSemaphoreSubmitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, v->sc_acquire[slot], 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
@@ -1479,22 +1782,22 @@ void vk_present(Vk *v, Img *src, const int crop[4], const CgCorePresentRequest *
     VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cb, 0};
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 1, &wait, 1, &cbi, 1, &sig};
     plat_mutex_lock(&v->qlock);
-    VkResult r = vkResetFences(v->dev, 1, &v->present_fence);
+    VkResult r = vk_submit_terminal(v) ? VK_ERROR_DEVICE_LOST : vkResetFences(v->dev, 1, &v->present_fence);
     if (r == VK_SUCCESS) {
+        Ps5CpuScope cpu(PS5_CPU_SUBMIT);
         WaitTiming timing("present_queue_submit", v->submitted);
         r = vkQueueSubmit2(v->q, 1, &si, v->present_fence);
     }
     if (r != VK_SUCCESS) {
         plat_mutex_unlock(&v->qlock);
-        vk_device_lost(v, r);
-        // The acquire semaphore has not been consumed. Retry with the same image, without waiting on this fence.
+        vk_sync_failed(v, r, "present queue submit");
         return;
     }
     v->present_src = src->img;
     v->present_pending = 1;
     if (wait_profile_enabled) v->prof_present_batch = v->submitted;
     v->sc_acquired = 0;
-    const uint64_t id = perf && request ? ++v->present_id : 0;
+    const uint64_t id = perf && !perf->timings_only && request ? ++v->present_id : 0;
     VkPresentIdKHR present_id = {VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &id};
     VkPresentTimeGOOGLE when = {uint32_t(id), 0};
     VkPresentTimesInfoGOOGLE times = {VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE,
@@ -1516,9 +1819,9 @@ void vk_present(Vk *v, Img *src, const int crop[4], const CgCorePresentRequest *
     }
     __atomic_add_fetch(&v->prof_presents, 1, __ATOMIC_RELAXED);
     plat_mutex_unlock(&v->qlock);
-    vk_device_lost(v, r);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) cio_window_mark_dirty();
-    cio_window_presented();
+    else vk_sync_failed(v, r, "queue present");
+    if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) cio_window_presented();
 }
 
 }   // namespace cg

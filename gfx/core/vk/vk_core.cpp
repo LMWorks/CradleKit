@@ -5,12 +5,20 @@
 // vk_format.cpp (formats).
 #include "vk_int.h"
 #include "../submit_trace.h"
+#ifdef __PROSPERO__
+#include "cradlegfx/diagnostics_ps5.h"
+#endif
 
 namespace cg {
 
 static Vk *V(void *s) { return (Vk *)s; }
 
-static bool be_execute(void *self, Batch &b) { return vk_execute(V(self), b); }
+static bool be_execute(void *self, Batch &b) {
+    Vk *v = V(self);
+    const bool ok = vk_execute(v, b);
+    if (v->diag_pools && ++v->diag_pool_batches % 120 == 0) vk_mem_pool_diag(v);
+    return ok;
+}
 static void be_drain_encode(void *self) { vk_submit_drain(V(self)); }
 static int be_fence_failed(void *self, uint64_t value) {
     return vk_submit_failed(V(self), value);
@@ -18,32 +26,48 @@ static int be_fence_failed(void *self, uint64_t value) {
 static void be_submit_trace(void *self, SubmitTrace *trace) { V(self)->submit_trace = trace; }
 static uint64_t be_fence_done(void *self) {
     Vk *v = V(self);
+    if (v->strict_import && vk_submit_terminal(v)) return v->completed.load(std::memory_order_acquire);
     uint64_t done = 0;
     VkResult r = vk_timeline_poll(v->dev, v->timeline, &done);
-    if (r != VK_SUCCESS) vk_device_lost(v, r), done = 0;
+    if (vk_sync_failed(v, r, "poll batch completion")) return 0;
+    if (v->strict_import && v->async_parts) done = std::min(done, v->issued_fence.load(std::memory_order_acquire));
     done = vk_submit_completed(v, done);
     if (v->submit_trace) v->submit_trace->gpu(done);
     vk_mem_readback_drain(v, done);
     return done;
 }
-static int be_fence_wait(void *self, uint64_t value, uint64_t timeout_ns) {
-    Vk *v = V(self);
-    const uint64_t start = timeout_ns == UINT64_MAX ? 0 : plat_now_ns();
+int vk_fence_wait(Vk *v, uint64_t value, uint64_t timeout_ns) {
+    if (v->strict_import && value && vk_submit_failed(v, value)) return 0;
+    const uint64_t start = timeout_ns != UINT64_MAX ? plat_now_ns() : 0;
+    if (v->strict_import && v->async_parts && value > v->completed.load(std::memory_order_acquire)) {
+        const VkResult issued = vk_submit_wait_issue(v, value, true, timeout_ns);
+        if (issued == VK_NOT_READY || vk_sync_failed(v, issued, "wait for batch issue")) return 0;
+    }
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->timeline, &value};
+    if (timeout_ns == UINT64_MAX) {
+        if (vk_submit_failed(v, value)) return 0;
+        VkResult r = vk_wait_retirement(v, wi);
+        if (vk_sync_failed(v, r, "wait for batch fence") || vk_submit_failed(v, value)) return 0;
+        vk_submit_completed(v, value);
+        if (v->submit_trace) v->submit_trace->gpu(value);
+        vk_mem_readback_drain(v, value);
+        return 1;
+    }
     for (;;) {
         if (value && vk_submit_failed(v, value)) return 0;
-        const uint64_t elapsed = timeout_ns == UINT64_MAX ? 0 : plat_now_ns() - start;
+        const uint64_t elapsed = plat_now_ns() - start;
         const uint64_t remaining = elapsed < timeout_ns ? timeout_ns - elapsed : 0;
         const uint64_t slice = std::min(remaining, uint64_t{10000000});
         VkResult r = vkWaitSemaphores(v->dev, &wi, slice);
         if (r == VK_SUCCESS) {
+            if (v->strict_import && value && vk_submit_failed(v, value)) return 0;
             vk_submit_completed(v, value);
             if (value && vk_submit_failed(v, value)) return 0;
             if (v->submit_trace) v->submit_trace->gpu(value);
             vk_mem_readback_drain(v, value);
             return 1;
         }
-        if (r != VK_TIMEOUT) { vk_device_lost(v, r); return 0; }
+        if (r != VK_TIMEOUT) { vk_sync_failed(v, r, "wait for batch fence"); return 0; }
         if (slice == remaining) return 0;
     }
 }
@@ -58,7 +82,7 @@ static void be_present(void *self, const CgImage *img, const int crop[4], const 
 static void be_present_acquire(void *self, CgCorePresentTiming *timing) { vk_present_acquire(V(self), timing); }
 static int be_read_image(void *self, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
                          uint64_t row, uint64_t bytes) {
-    return vk_img_read(V(self), img, view, r, dst, row, bytes);
+    return vk_img_read(V(self), img, view, r, dst, row, bytes, true);
 }
 static void be_pool_add(void *self, uint64_t addr, uint64_t size, uint32_t flags, void *prepared) {
     vk_mem_pool_add(V(self), addr, size, flags, (PoolBuf *)prepared);
@@ -72,12 +96,21 @@ static uint64_t be_pool_remove_fence(void *self, uint64_t addr) {
     return p && p->addr == addr && (p->kind != POOL_COPY || !v->defer_pool_retire) ? v->submitted : 0;
 }
 static void be_pool_remove(void *self, uint64_t addr, uint64_t fence) { vk_mem_pool_remove(V(self), addr, fence); }
-static void be_pool_map(void *self, const VirtMap *m, uint64_t vaddr, uint64_t size) { vk_mem_virt_map(V(self), m, vaddr, size); }
+static void be_pool_map(void *self, const VirtMap *m, uint64_t vaddr, uint64_t size) {
+    Vk *v = V(self);
+    if (!vk_mem_virt_map(v, m, vaddr, size) && v->strict_import) {
+        vk_log(v, "core: virtual pool [%#llx,+%#llx) could not publish its mapping",
+               (unsigned long long)vaddr, (unsigned long long)size);
+        vk_sync_failed(v, VK_ERROR_OUT_OF_DEVICE_MEMORY, "virtual pool import publication");
+    }
+    if (v->strict_import && !vk_img_remap(v, vaddr, size))
+        vk_sync_failed(v, VK_ERROR_INITIALIZATION_FAILED, "virtual image writeback before remap");
+}
 static void be_written(void *self, uint64_t addr, uint64_t size, bool texels) {
     auto *v = V(self);
-    if (texels && v->mem_mode == CG_MEM_MIRROR && v->host.written &&
+    if (texels && v->host.written &&
         __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE)) {
-        if (const PoolBuf *p = vk_mem_find(v, addr, size); p && !p->no_cpu_write) {
+        if (const PoolBuf *p = vk_mem_find(v, addr, size); p && p->kind == POOL_COPY && !p->no_cpu_write) {
             v->host_texels.push_back({addr, size});
             return;
         }
@@ -92,6 +125,25 @@ static void be_write_back(void *self, uint64_t addr, uint64_t size) {
     vk_mem_readback_invalidate(v, addr, size);
     vk_img_write_back(v, addr, size);
 }
+static void be_write_back_import(void *self, uint64_t addr, uint64_t size) {
+    if (vk_mem_import_cpu_access(V(self), addr, size, false, IMPORT_WAIT_CPU_INVALIDATE))
+        be_write_back(self, addr, size);
+}
+static void be_import_copy_write_back(void *self, uint64_t addr, uint64_t size, CgRange *owned) {
+    Vk *v = V(self);
+    if (vk_submit_terminal(v)) return;
+    vk_mem_readback_invalidate(v, addr, size);
+    if (!vk_submit_terminal(v)) {
+        if (v->observe_images) vk_img_observe(v, 1u << IMG_OBS_CPU, addr, size);
+        vk_img_write_back(v, addr, size, owned);
+    }
+}
+static bool be_may_access_import(void *self, uint64_t addr, uint64_t size) {
+    return vk_mem_may_access_import(V(self), addr, size);
+}
+static bool be_import_cpu_access(void *self, uint64_t addr, uint64_t size, bool write) {
+    return vk_mem_import_cpu_access(V(self), addr, size, write);
+}
 static uint64_t be_gpu_images(void *self, CgCoreImageFn fn, void *u, uint64_t *skipped) {
     return vk_img_gpu_images(V(self), fn, u, skipped);
 }
@@ -103,17 +155,37 @@ static int be_pool_restore(void *self, uint64_t pool, uint64_t offset, const uin
     return vk_mem_pool_restore(V(self), pool, offset, bytes, n);
 }
 static int be_may_write_back(void *self, uint64_t addr, uint64_t size) { return vk_may_write_back(V(self), addr, size); }
+static int be_may_write_back_import(void *self, uint64_t addr, uint64_t size) {
+    return be_may_access_import(self, addr, size) || be_may_write_back(self, addr, size);
+}
 static bool be_may_readback(void *self, uint64_t addr, uint64_t size) { return vk_mem_may_readback(V(self), addr, size); }
 static int be_cpu_visible(void *self, uint64_t addr, uint64_t size) {
-    SubmitSample *profile = submit_profiler();
-    const PoolBuf *p = profile && profile->handle_search ? vk_mem_handle_pool(V(self), addr, size, *profile)
-                                                         : vk_mem_find(V(self), addr, size);
-    return p && p->cpu_visible;
-}
-static void be_quiesce(void *self) {
     Vk *v = V(self);
-    vk_idle(v, "quiesce");
+    SubmitSample *profile = submit_profiler();
+    const PoolBuf *p = profile && profile->handle_search
+        ? vk_mem_handle_pool(v, addr, size, profile) : vk_mem_find(v, addr, size);
+    return p && p->cpu_visible && vk_mem_import_cpu(v, vk_mem_import_writer(v, addr, size, p), IMPORT_WAIT_VISIBILITY) && vk_mem_readback_cpu(v, addr, size);
+}
+static bool be_cpu_handle_range(void *self, uint64_t addr, uint64_t size, CgRange &range) {
+    Vk *v = V(self);
+    range = {};
+    const PoolBuf *p = vk_mem_handle_pool(v, addr, size, submit_profiler(), &range);
+    if (p && p->cpu_visible) {
+        if (v->strict_import ? vk_mem_import_pending(v, p) : v->import_write_seq > v->import_cpu_done) {
+            // A cached range must cover no outstanding writer beyond the word just fetched.
+            if (range.size) range = {addr, size};
+            if (!vk_mem_import_cpu(v, vk_mem_import_writer(v, addr, size, p), IMPORT_WAIT_HANDLE)) return false;
+        }
+        if (vk_mem_readback_cpu(v, addr, size, &range)) return true;
+    }
+    range = {};
+    return false;
+}
+static bool be_quiesce(void *self) {
+    Vk *v = V(self);
+    if (!v->shutdown_idle && vk_idle(v, "quiesce") != VK_SUCCESS) return false;
     vk_watch_idle(v);
+    return true;
 }
 static void report_residency_builds(Vk *v) {
     if (!v->residency_report) return;
@@ -135,8 +207,13 @@ static void be_destroy(void *self) {
     Vk *v = V(self);
     if (v->dev) {
         vk_submit_stop(v);
-        vk_idle(v, "shutdown");   // (the pipeline build thread may still submit)
+        if (v->strict_import && v->quarantine) return;
         vk_watch_stop(v);
+        vk_mem_pool_diag(v);
+        if (v->quarantine || (!v->shutdown_idle && vk_idle(v, "shutdown") != VK_SUCCESS)) {
+            vk_log(v, "core: GPU retirement unproven; retaining Vulkan resources");
+            return;
+        }
         v->readbacks.clear();
         __atomic_store_n(&v->has_readbacks, 0, __ATOMIC_RELEASE);
         if (!v->sobin_dir.empty())
@@ -173,7 +250,7 @@ static void be_destroy(void *self) {
         }
         if (v->gpages) vkDestroyBuffer(v->dev, v->gpages, nullptr), vk_free(v, &v->gpages_a);
         v->gpages = VK_NULL_HANDLE;
-        vk_dev_destroy(v);
+        vk_dev_destroy(v, true);
     }
     delete v->owner;
     delete v;
@@ -223,7 +300,11 @@ static void be_set_programs(void *self, Programs *ps) {
 static int be_vulkan(void *self, CgCoreVulkan *o) {
     Vk *v = V(self);
     o->instance = v->inst, o->physical_device = v->pd, o->device = v->dev;
+#ifdef __PROSPERO__
+    o->get_instance_proc_addr = (void *)vk_gipa();
+#else
     o->get_instance_proc_addr = (void *)plat_lib_sym(v->lib, "vkGetInstanceProcAddr");
+#endif
     o->graphics_queue = v->q, o->graphics_family = v->qfam;
     o->video_queue = v->vq, o->video_family = v->vfam;
     o->api_version = v->props.apiVersion;
@@ -232,7 +313,8 @@ static int be_vulkan(void *self, CgCoreVulkan *o) {
 static void be_queue_lock(void *self, int lock) {
     Vk *v = V(self);
     if (lock) {
-        vk_submit_drain(v);
+        // Direct queue callers cannot report a lock failure.
+        if (vk_submit_drain(v) != VK_SUCCESS) plat_exit(EXIT_FAILURE);
         plat_mutex_lock(&v->qlock);
     } else plat_mutex_unlock(&v->qlock);
 }
@@ -251,7 +333,10 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     Backend *b = new Backend;
     memset(b, 0, sizeof *b);
     b->name = "vulkan", b->self = v;
-    b->execute = be_execute, b->fence_done = be_fence_done, b->fence_wait = be_fence_wait, b->present = be_present;
+    b->execute = be_execute, b->fence_done = be_fence_done, b->present = be_present;
+    b->fence_wait = [](void *self, uint64_t value, uint64_t timeout_ns) {
+        return vk_fence_wait(V(self), value, timeout_ns);
+    };
     b->present_acquire = be_present_acquire;
     const char *causes = getenv("CG_VK_PASS_CAUSES");
     if (causes && !strcmp(causes, "1")) {
@@ -261,6 +346,11 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
         v->pass_causes_every = n && !*end && n <= UINT32_MAX ? (uint32_t)n : 120;
         b->frame_stats = vk_exec_pass_frame;
     }
+    if (v->diag_watch_ranges || v->import_stats) b->frame_stats = [](void *self, uint64_t present) {
+        if (V(self)->pass_causes_every) vk_exec_pass_frame(self, present);
+        if (V(self)->diag_watch_ranges) vk_watch_diag_present(V(self), present);
+        if (V(self)->import_stats) vk_mem_import_stats_present(V(self), present);
+    };
     if (v->wait_present || v->past_timing) b->present_feedback = [](void *self) { vk_present_feedback(V(self)); };
     b->drain_encode = be_drain_encode;
     b->fence_failed = be_fence_failed, b->set_submit_trace = be_submit_trace;
@@ -284,6 +374,7 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->may_write_back = be_may_write_back;
     b->may_readback = be_may_readback;
     b->cpu_visible = be_cpu_visible;
+    b->cpu_handle_range = be_cpu_handle_range;
     b->quiesce = be_quiesce;
     b->destroy = be_destroy, b->device_name = be_name, b->program_build = vk_program_build;
     b->program_release = vk_program_release, b->vulkan = be_vulkan, b->queue_lock = be_queue_lock;
@@ -296,6 +387,16 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->object_stats = v->pipe_mode ? nullptr : be_object_stats;
     b->stop_programs = [](void *self) {
         Vk *v = V(self);
+        pipelines_stop(v->standin_pipes);
+        pipelines_stop(v->pipes);
+        vk_submit_stop(v);
+        if (v->strict_import && v->quarantine) return;
+#ifdef __PROSPERO__
+        if (v->swapchain) vk_sync_failed(v, cg_ps5_finish_display(0), "final VideoOut drain");
+#endif
+        v->shutdown_idle = vk_idle(v, "shutdown") == VK_SUCCESS;
+        v->quarantine = !v->shutdown_idle;
+        if (v->quarantine) return;
         vk_pipeline_usage_save(v);
         report_residency_builds(v);
         vk_pipe_free(v);
@@ -316,6 +417,25 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
     b->upscaler = be_upscaler, b->upscale_sizes = be_upscale_sizes;
     v->owner = b;
     vk_submit_start(v);
+    if (v->strict_import) {
+        b->write_virtual_image = [](void *self, const CgImage *d, const CgView *view, const CgRegion *r,
+                                    const uint8_t *src, uint64_t row, uint64_t slice) {
+            return vk_img_virtual_texels(V(self), d, view, r, const_cast<uint8_t *>(src), row, slice, true);
+        };
+        b->may_access_import = be_may_access_import;
+        b->import_cpu_access = be_import_cpu_access;
+        b->import_begin = [](void *self) { return vk_mem_import_begin(V(self)); };
+        b->import_end = [](void *self, uint64_t epoch) { vk_mem_import_end(V(self), epoch); };
+        b->import_probe = [](void *self, uint64_t epoch, uint64_t addr, uint64_t size) {
+            return vk_mem_import_probe(V(self), epoch, addr, size);
+        };
+        b->import_copy_hazard = [](void *self, uint64_t addr, uint64_t size) {
+            return vk_img_native_copy_hazard(V(self), addr, size) || vk_mem_may_readback(V(self), addr, size);
+        };
+        b->write_back = be_write_back_import;
+        b->import_copy_write_back = be_import_copy_write_back;
+        b->may_write_back = be_may_write_back_import;
+    }
     return b;
 }
 

@@ -7,6 +7,7 @@ layout(set = 0, binding = 1, std430) readonly buffer Count { uint count[]; };
 layout(set = 0, binding = 2, std430) writeonly buffer Draws { uint dst[]; };
 layout(push_constant) uniform Params {
     uint src_offset, src_stride, words, max_draws, count_offset, has_count, write_count;
+    uint check_index, index_limit, dispatch_x, dispatch_y, dispatch_z;
 } p;
 
 void main() {
@@ -29,6 +30,10 @@ void main() {
             }
         }
         bool empty = x == 0 || y == 0 || (p.words == 3u && z == 0);
+        if (!empty && p.check_index != 0u)
+            empty = z > p.index_limit || x > p.index_limit - z;
+        if (!empty && p.dispatch_x != 0u)
+            empty = x > p.dispatch_x || y > p.dispatch_y || z > p.dispatch_z;
         dst[output_base] = empty ? 0u : x;
         dst[output_base + 1u] = empty ? 0u : y;
         dst[output_base + 2u] = empty ? 0u : z;

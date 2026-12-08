@@ -41,3 +41,18 @@ builds the OS layer, then the graphics library and its tests, and runs them. Tes
 they open the system's loader at run time (on this Mac Homebrew's, with MoltenVK, KosmicKrisp and lavapipe; `VK_DRIVER_FILES`
 picks one, `CG_TEST_VK_DEVICE` filters by name), run on every device it offers and skip, passing, where there is none. Vulkan's headers come from
 `VULKAN_INC` (default: Homebrew's `vulkan-headers` keg), for every target.
+
+
+### PS5 IMPORT development checks
+
+On a Mac with a Vulkan ICD that supports host memory imports, run
+`python3 tools/check_ps5_import.py` from the kit root. The check runs the
+focused IMPORT, writer ledger and texture ownership cases in `t_core_vk`
+and cross-builds the PS5 OS, graphics and HOS libraries. It keeps objects
+whose compiler arguments and header dependencies are unchanged. The first
+run builds the libraries in full.
+
+Use `python3 tools/check_ps5_import.py --full` for the merge gate. This
+rebuilds the libraries, runs all host graphics tests and cross-builds the
+Linux and Windows OS, graphics and HOS libraries. Set `VK_DRIVER_FILES`
+to select an explicit ICD if the system default lacks host memory imports.

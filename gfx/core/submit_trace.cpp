@@ -92,6 +92,7 @@ void SubmitTrace::effects(uint64_t done) {
 void SubmitTrace::sample(Metric metric, uint64_t ns) {
     plat_mutex_lock(&mutex);
     samples[metric].push_back(ns);
+    if (metric == RECORDER_FULL || metric == RECORDER_DRAIN) recorder_block_ns += ns;
     plat_mutex_unlock(&mutex);
 }
 
@@ -135,6 +136,8 @@ void SubmitTrace::present(uint64_t id, void (*log)(void *, const char *), void *
              (unsigned long long)(frames - 119), (unsigned long long)frames, (unsigned long long)posted_parts,
              (unsigned long long)inline_parts, (unsigned long long)failed_parts, peak_depth, (unsigned long long)early_returns);
     posted_parts = inline_parts = failed_parts = early_returns = peak_depth = 0;
+    const uint64_t blocked = recorder_block_ns;
+    recorder_block_ns = 0;
     char encode_line[256];
     std::vector<size_t> sizes;
     sizes.swap(encode_sizes);
@@ -147,6 +150,9 @@ void SubmitTrace::present(uint64_t id, void (*log)(void *, const char *), void *
         encode_jobs = encode_bytes = encode_fallback = encode_restricted = encode_capacity = 0;
     }
     plat_mutex_unlock(&mutex);
+    log(user, line);
+    snprintf(line, sizeof line, "core: async submit producer blocked ms: total %.3f per present %.3f",
+             blocked / 1e6, blocked / 120e6);
     log(user, line);
     if (have_encode) log(user, encode_line);
     if (!sizes.empty()) {

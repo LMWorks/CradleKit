@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <initializer_list>
+#include <set>
 #include <utility>
 #include <thread>
 #include <vector>
@@ -20,28 +21,17 @@
 #include "t.h"
 #include "core/manifest.h"
 #include "core/vk/vk_int.h"   // (storage_writes_test: the back end's images, white-box)
+#include "core/vk/vk_wb_pages.h"
 #include "core/vk/vk_vertex.h"
+#include "core/vk/vk_mirror_hash.h"
+#include "core/vk/vk_snapshot.h"
+#include "core/vk/vk_translation.h"
 #include "cradlegfx/core.h"
 #include "cradlegfx/shader.h"
 #include "cradleio/cio_window.h"
 #include "platform.h"
 
-// The gfx tests are not linked with io/ (tools/build.py): the core draws offscreen here (CgCoreConfig.window 0), and
-// these weak stand-ins for io/window satisfy the link; when io/ is linked its own definitions win.
-extern "C" {
-__attribute__((weak)) int cio_window_init(const CioWindowConfig *cfg) { (void)cfg; return 0; }
-__attribute__((weak)) int cio_window_main_thread(void) { return 0; }
-__attribute__((weak)) int cio_window_vk_extensions(const char **out, int max) { (void)out, (void)max; return 0; }
-__attribute__((weak)) int cio_window_open(void) { return 0; }
-__attribute__((weak)) VkSurfaceKHR cio_window_surface(VkInstance i, VkPhysicalDevice p, uint32_t f) {
-    (void)i, (void)p, (void)f;
-    return VK_NULL_HANDLE;
-}
-__attribute__((weak)) void cio_window_size(int *w, int *h) { *w = 0, *h = 0; }
-__attribute__((weak)) void cio_window_mark_dirty(void) {}
-__attribute__((weak)) int cio_window_take_dirty(void) { return 0; }
-__attribute__((weak)) void cio_window_presented(void) {}
-}
+#include "core_window_stubs.h"
 
 namespace {
 
@@ -63,6 +53,24 @@ void quiet(void *user, const char *line) { (void)user, (void)line; }
 static void set_env(const char *name, const char *val);
 
 uint64_t A(uint64_t off) { return (uint64_t)(uintptr_t)mem + off; }
+
+// The exact MIRROR journal indexes absolute guest addresses below PLAT_WIN_DEFAULT_SPAN.
+// An executable's static data can land above it under ASLR. Reuse a bounded guest reservation.
+static void *mirror_guest_memory(size_t size) {
+    constexpr uint64_t alignment = 64 << 10;
+    constexpr uint64_t capacity = (16 << 20) + alignment;
+    static uint64_t addr;
+    if (!addr && !plat_mem_reserve_in(1ull << 36, PLAT_WIN_DEFAULT_SPAN, capacity, alignment, 0, &addr)) {
+        T_CHECK(addr != 0);
+        return nullptr;
+    }
+    const size_t bytes = (size + alignment - 1) & ~(alignment - 1);
+    const bool ready = bytes <= capacity && plat_mem_commit(addr, bytes);
+    T_CHECK(ready);
+    if (!ready) return nullptr;
+    plat_mark_discard(addr, size);
+    return memset(reinterpret_cast<void *>(addr), 0, size);
+}
 
 CgImage image() {
     CgImage i;
@@ -119,6 +127,42 @@ void submit(CgCore *c) {
     cg_core_submit(c, recs, n, 1);
     cg_core_finish(c);
     cg_core_present(c, nullptr, nullptr);   // ends the frame: its counters
+}
+
+void skip_window_test() {
+    std::vector<std::string> lines;
+    const CgCoreHost host{&lines, written, [](void *user, const char *line) {
+        if (strstr(line, "core: last 600 frames:"))
+            static_cast<std::vector<std::string> *>(user)->push_back(line);
+    }};
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &host, &why);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE);
+    for (unsigned i = 0; i < 2; ++i) {
+        r.start();
+        if (i == 0) {
+            targets();
+            draw();
+        }
+        auto *work = r.put<CgRecDispatch>(CG_REC_DISPATCH);
+        work->x = work->y = work->z = 1;
+        cg_rec_end(&r.w);
+        const void *recs[] = {r.buf};
+        const size_t sizes[] = {r.w.used};
+        cg_core_submit(c, recs, sizes, 1);
+    }
+    for (unsigned i = 0; i < 599; ++i) cg_core_present(c, nullptr, nullptr);
+    T_CHECK(lines.empty());
+    cg_core_present(c, nullptr, nullptr);
+    T_EQ_U64(lines.size(), 1);
+    if (!lines.empty()) T_CHECK(lines[0] == "core: last 600 frames: 1 draws skipped, 2 dispatches skipped");
+    for (unsigned i = 0; i < 600; ++i) cg_core_present(c, nullptr, nullptr);
+    T_EQ_U64(lines.size(), 2);
+    if (lines.size() == 2) T_CHECK(lines[1] == "core: last 600 frames: 0 draws skipped, 0 dispatches skipped");
+    cg_core_destroy(c);
 }
 
 // a clear before any draw is the pass's load action; the picture reads back
@@ -892,6 +936,139 @@ void pool_replay_test() {
     pool_probe = nullptr;
 }
 
+void shader_written_storage_descriptor_test() {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.mem_mode = CG_MEM_MIRROR;
+    CgCoreHost host = {nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &host, &why);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    const uint64_t descriptors[] = {4096, 8192}, outputs[] = {12288, 16384}, readback = 20480, redirected = 24576;
+    const uint32_t value = 0x234567;
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint64_t addr = A(outputs[i]);
+        const uint32_t size = 4;
+        memcpy(mem + descriptors[i], &addr, 8);
+        memcpy(mem + descriptors[i] + 8, &size, 4);
+    }
+    auto program = [&](uint32_t bank, uint32_t offset, uint32_t word) {
+        Stage cs = make_compute({mov_int(0, word), ldc(4, bank, offset, 1), stg(4, 0, 0)}, bank == 0);
+        CgStageCode code = {CG_STAGE_CS, cs.ctl.data(), cs.code.data(), (uint32_t)cs.code.size(), (uint32_t)cs.ctl.size()};
+        return cg_core_program(c, &code, 1);
+    };
+    const uint64_t target = A(redirected);
+    Stage cs = make_compute({ldc(4, 0, 0x10, 1), mov_int(0, (uint32_t)target), stg(4, 0, 0),
+                             mov_int(0, (uint32_t)(target >> 32)), stg(4, 0, 4)}, 1);
+    const CgStageCode code{CG_STAGE_CS, cs.ctl.data(), cs.code.data(), (uint32_t)cs.code.size(), (uint32_t)cs.ctl.size()};
+    const uint32_t producer = cg_core_program(c, &code, 1), consumer = program(3, 0, value);
+    auto bind = [&](uint32_t id) {
+        auto *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = id, pr->stages = CG_PROGRAM_COMPUTE;
+    };
+    auto dispatch = [&] {
+        auto *d = r.put<CgRecDispatch>(CG_REC_DISPATCH);
+        d->x = d->y = d->z = 1;
+    };
+    r.start();
+    bind(producer);
+    auto *k = r.put<CgRecConst>(CG_REC_CONST, 0x20);
+    k->stage = CG_STAGE_CS, k->bank = 0, k->size = 0x20;
+    auto *bank = (uint8_t *)(k + 1);
+    memset(bank, 0, 0x20);
+    const uint64_t dst = A(descriptors[0]);
+    const uint32_t size = 4;
+    memcpy(bank + 0x10, &dst, 8), memcpy(bank + 0x18, &size, 4);
+    dispatch();
+    bind(consumer);
+    for (uint64_t descriptor : descriptors) {
+        auto *ubo = r.put<CgRecBuf>(CG_REC_UBO);
+        ubo->stage = CG_STAGE_CS, ubo->index = 0, ubo->r = {A(descriptor), 16};
+        dispatch();
+    }
+    const uint64_t sources[] = {redirected, outputs[0], outputs[1]};
+    for (unsigned i = 0; i < 3; ++i) {
+        auto *copy = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+        copy->src = A(sources[i]), copy->dst = A(readback + 4 * i), copy->size = 4;
+    }
+    submit(c);
+    uint32_t got[3];
+    memcpy(got, mem + readback, sizeof got);
+    T_EQ_U64(got[0], value);   // The consumer used the descriptor written by the GPU.
+    T_EQ_U64(got[1], 0);       // The stale guest descriptor's target was untouched.
+    T_EQ_U64(got[2], value);   // The disjoint descriptor still worked.
+    cg_core_destroy(c);
+}
+
+// The first draw changes a storage descriptor without changing the program or UBO bindings.
+void mirror_draw_descriptor_overwrite_test() {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.mem_mode = CG_MEM_MIRROR;
+    cfg.no_hoist = 1;
+    const CgCoreHost host{nullptr, written, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &host, &why);
+    T_CHECK(c);
+    if (!c) return;
+    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    constexpr uint64_t desc = 4096, writer = 8192, first = 12288, second = 16384, result = 20480;
+    constexpr uint32_t value = 0xabc123;
+    const uint64_t guest_first = A(first), guest_desc = A(desc), guest_second = A(second);
+    constexpr uint32_t size = 8;
+    memcpy(mem + desc, &guest_first, 8);
+    memcpy(mem + desc + 8, &size, 4);
+    memcpy(mem + writer, &guest_desc, 8);
+    memcpy(mem + writer + 8, &size, 4);
+    Sph vh(CG_SHADER_VERTEX), fh(CG_SHADER_FRAGMENT);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    fh.b[0x48] |= 0xf;
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, fh.b,
+        {mov_int(0, value), ldc(4, 3, 0, 1), stg(4, 0, 0), ldc(6, 4, 0, 1),
+         mov_int(0, uint32_t(guest_second)), stg(6, 0, 0), mov_int(0, uint32_t(guest_second >> 32)), stg(6, 0, 4)});
+    const CgStageCode code[] = {
+        {CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+        {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()},
+    };
+    const uint32_t prog = cg_core_program(c, code, 2);
+    const float verts[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    memcpy(mem, verts, sizeof verts);
+    r.start();
+    targets();
+    auto *viewport = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+    viewport->first = 0, viewport->n = 1, viewport->v[0][2] = viewport->v[0][3] = 8;
+    auto *scissor = r.put<CgRecScissors>(CG_REC_SCISSORS);
+    scissor->first = 0, scissor->n = 1, scissor->r[0][2] = scissor->r[0][3] = 1;
+    auto *va = r.put<CgRecVattr>(CG_REC_VATTR);
+    va->first = 0, va->n = 1, va->a[0] = {0x2e, 0, 0};
+    auto *stream = r.put<CgRecVstream>(CG_REC_VSTREAM);
+    stream->first = 0, stream->n = 1, stream->stride[0] = 16;
+    auto *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+    vb->first = 0, vb->n = 1, vb->r[0] = {A(0), sizeof verts};
+    auto *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    pr->program = prog, pr->stages = 1 | 2;
+    for (uint32_t i = 0; i < 2; ++i) {
+        auto *ubo = r.put<CgRecBuf>(CG_REC_UBO);
+        ubo->stage = CG_STAGE_FS, ubo->index = i, ubo->r = {A(i ? writer : desc), 16};
+    }
+    draw();
+    draw();
+    for (uint32_t i = 0; i < 2; ++i) {
+        auto *copy = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+        copy->src = A(i ? second : first), copy->dst = A(result + 4 * i), copy->size = 4;
+    }
+    submit(c);
+    uint32_t got[2];
+    memcpy(got, mem + result, sizeof got);
+    T_EQ_U64(got[0], value);
+    T_EQ_U64(got[1], value);
+    cg_core_destroy(c);
+}
+
 // Bindless constant buffer reads (cx[UR][offset], LDC 0x582) through a plain GPU address (as the front end's c0
 // entries hold) and through a handle in the hardware's layout ((address >> 4) | (size >> 4) << 45, as games build
 // them): both read the buffer. The stage stores what it read through its storage entry
@@ -950,19 +1127,88 @@ void bindless_cbuf_test() {
 // emulation's counters into gs_draws; pipelines: the pipeline path where the device has shader objects. 0: not drawn (the device has neither geometry stages nor vertex stage stores)
 // many: the point drawn many times instead (an indexed draw of that many index 0s), and the draws skipped into skipped
 // batched: the draws made before their pass (CgCoreFrameStats.gs_batched) into it
+uint64_t submit_nowait(CgCore *c);
+
+uint64_t execute_records(cg::Backend *be, cg::Bindless &bindless, uint64_t fence, cg::Programs *programs = nullptr,
+                         cg::Batch *stats = nullptr, bool profile_import = false,
+                         VkResult expected = VK_SUCCESS);
+
+enum class GeometryFailure { None, DescriptorStaging, IndexRecovery };
+
+struct GeometryReopen {
+    cg::Vk *device;
+    GeometryFailure failure;
+    PFN_vkCmdEndRendering end = cg::vkCmdEndRendering;
+    PFN_vkBeginCommandBuffer begin = cg::vkBeginCommandBuffer;
+    PFN_vkCmdBeginRendering render = cg::vkCmdBeginRendering;
+    PFN_vkCmdPipelineBarrier2 barrier = cg::vkCmdPipelineBarrier2;
+    PFN_vkCmdDraw draw = cg::vkCmdDraw;
+    PFN_vkCmdCopyBuffer copy = cg::vkCmdCopyBuffer;
+    bool armed = false, failed = false;
+    unsigned draws = 0, recovery_copies = 0, recorded_after_failure = 0;
+};
+static GeometryReopen *geometry_reopen;
+
 int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws, int standin_only = 0, uint64_t *standins = nullptr,
-             int many = 0, uint64_t *skipped = nullptr, uint64_t *batched = nullptr) {
+             int many = 0, uint64_t *skipped = nullptr, uint64_t *batched = nullptr, int import_indices = 0,
+             GeometryFailure failure = GeometryFailure::None, bool cold_mirror = false) {
+    const bool fail_reopen = failure != GeometryFailure::None;
+    const bool fail_staging = failure == GeometryFailure::DescriptorStaging;
     memset(mem, 0, MEM_BYTES);
     dirty = 1;
     CgCoreConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.geometry_emulation = emulate, cfg.pipelines = pipelines;
     cfg.standin_only = standin_only;
+    const bool shader_indices = import_indices == 4;
+    const bool dropped_readback = import_indices == 5, texel_indices = import_indices == 6;
+    const bool direct_backend = dropped_readback || texel_indices || fail_reopen || cold_mirror;
+    const bool copy_indices = import_indices >= 3;
+    if (import_indices || direct_backend)
+        cfg.mem_mode = shader_indices || direct_backend ? CG_MEM_MIRROR : CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    const uint64_t VB = 3 << 20, IB = VB + (import_indices ? 65536 : 4096);
     CgCoreHost hst = {nullptr, written, quiet};
     const char *why = "";
-    CgCore *c = cg_core_create(&cfg, &hst, &why);
-    if (!c) return 0;
-    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    CgCore *c = direct_backend ? nullptr : cg_core_create(&cfg, &hst, &why);
+    cg::Backend *be = direct_backend ? cg::vk_backend_new(&cfg, &hst, &why) : nullptr;
+    if (!c && !be) return 0;
+    auto *vk = be ? static_cast<cg::Vk *>(be->self) : nullptr;
+    cg::Programs *programs = nullptr;
+    cg::Bindless bindless;
+    uint64_t fence = 0;
+    if (be) {
+        cg::ProgramsConfig pc{};
+        pc.sync = pc.emulate_geometry = 1;
+        pc.build = be->program_build, pc.release = be->program_release, pc.be_self = vk;
+        programs = cg::programs_new(pc);
+        if (cold_mirror) cg::programs_stop(programs);   // Require the synchronous batch to build the programs.
+        be->set_programs(vk, programs);
+    }
+    auto add_pool = [&](uint64_t addr, uint64_t size, uint32_t flags) {
+        if (be) be->pool_add(vk, addr, size, flags, nullptr);
+        else cg_core_pool_add_flags(c, addr, size, flags);
+    };
+    auto add_program = [&](const CgStageCode *code, int count) {
+        if (!be) return cg_core_program(c, code, count);
+        const uint32_t id = cg::programs_add(programs, code, count);
+        T_CHECK(cg::programs_ready(programs, cg::programs_get(programs, id), !cold_mirror) == !cold_mirror);
+        return id;
+    };
+    if (import_indices) {
+        add_pool(A(0), VB, CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY);
+        add_pool(A(VB), IB - VB, CG_POOL_CPU_VISIBLE);
+        add_pool(A(IB), 65536, CG_POOL_CPU_VISIBLE | (copy_indices ? CG_POOL_TEXTURE_ONLY : 0));
+        if (!copy_indices) {
+            CgCoreMemInfo memory{};
+            cg_core_mem_info(c, &memory);
+            if (memory.pools_imported != 2) {
+                cg_core_destroy(c);
+                return 0;
+            }
+        }
+    } else {
+        add_pool(A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE);
+    }
     Sph vh(CG_SHADER_VERTEX);
     vh.vtg_in(0), vh.vtg_pos_out();
     Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
@@ -975,6 +1221,7 @@ int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws, int st
     Sph g1(CG_SHADER_GEOMETRY);
     g1.vtg_pos_in(), g1.vtg_out(0), g1.vtg_pos_out(), g1.word(3, 7u << 24), g1.word(4, 4);   // a triangle strip, 4 at most
     std::vector<Insn> k1 = {mov_imm(24, 1), mov_imm(25, 0.5f), mov_imm(26, 0.25f), mov_imm(27, 1)};
+    if (fail_staging) k1.push_back(ldc(27, 0, 0, 0));
     for (auto q : {std::pair<float, float>{-1, -1}, {0, -1}, {-1, 1}, {0, 1}}) emit(k1, q.first, q.second);
     k1.push_back(out(2));
     Sph g2(CG_SHADER_GEOMETRY);
@@ -990,17 +1237,77 @@ int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws, int st
         CgStageCode sc[3] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
                              {CG_STAGE_GS, g.ctl.data(), g.code.data(), (uint32_t)g.code.size(), (uint32_t)g.ctl.size()},
                              {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
-        prog[i] = cg_core_program(c, sc, 3);
+        prog[i] = add_program(sc, 3);
     }
     // vertex 0: the point; 1-4: the strip over the right half; indices 0-3 (u16) with base vertex 1
-    const uint64_t VB = 3 << 20, IB = VB + 4096;
     const float vtx[5][4] = {{0, 0, 0, 1}, {0, -1, 0, 1}, {1, -1, 0, 1}, {0, 1, 0, 1}, {1, 1, 0, 1}};
     memcpy(mem + VB, vtx, sizeof vtx);
     const uint16_t idx[4] = {0, 1, 2, 3};
-    memcpy(mem + IB, idx, sizeof idx);
+    if (!import_indices) memcpy(mem + IB, idx, sizeof idx);
+    const uint64_t index = IB + (texel_indices ? 4096 : 0);
+    if (shader_indices || texel_indices) memcpy(mem + index + 4, idx + 2, 4);
+    if (dropped_readback) memcpy(mem + IB + 4096, idx, sizeof idx);
     const uint64_t IB0 = IB + 1024;   // (many index 0s: zeros already)
     dirty = 1;
     r.start();
+    if (shader_indices) {
+        Stage cs = make_compute({mov_int(0, 0x00010000), ldc(4, 0, 0x10, 1), stg(4, 0, 0)}, 1);
+        CgStageCode sc = {CG_STAGE_CS, cs.ctl.data(), cs.code.data(), (uint32_t)cs.code.size(), (uint32_t)cs.ctl.size()};
+        auto *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = add_program(&sc, 1), pr->stages = CG_PROGRAM_COMPUTE;
+        auto *k = r.put<CgRecConst>(CG_REC_CONST, 0x20);
+        k->stage = CG_STAGE_CS, k->bank = 0, k->size = 0x20;
+        auto *b = (uint8_t *)(k + 1);
+        memset(b, 0, 0x20);
+        const uint64_t dst = A(IB);
+        const uint32_t size = 4;
+        memcpy(b + 0x10, &dst, 8), memcpy(b + 0x18, &size, 4);
+        auto *dispatch = r.put<CgRecDispatch>(CG_REC_DISPATCH);
+        dispatch->x = dispatch->y = dispatch->z = 1;
+    } else if (dropped_readback) {
+        vk->fail_readback_staging = 1;
+        auto *copy = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+        copy->src = A(IB + 4096), copy->dst = A(index), copy->size = sizeof idx;
+    } else if (texel_indices) {
+        constexpr uint32_t slot = 21;
+        CgImage texel{};
+        texel.addr = A(index), texel.size = 16, texel.format = 0x0b, texel.target = 10;
+        texel.width = 4, texel.height = texel.depth = texel.layers = texel.levels = 1;
+        const auto view = whole();
+        bindless.set_texture(slot, &texel, &view);
+        execute_records(be, bindless, ++fence, programs);
+        const VkBuffer backing = cg::vk_mem_find(vk, A(index), 16)->buf;
+        T_CHECK(backing && vk->pool_texel_write_buffer.size() > slot &&
+                vk->pool_texel_write_buffer[slot] == backing);
+        add_pool(A(index), 4096, CG_POOL_CPU_VISIBLE);
+        const auto *overlay = cg::vk_mem_buf(vk, A(index), 16);
+        T_CHECK(overlay && overlay->buf && overlay->buf != backing);
+        Stage cs = make_compute({mov_int(4, 0), mov_int(5, 0x00010000),
+            {0x595ull | G7 | RZ << 24 | 4ull << 32 | (0x30ull / 4) << 40 | 1ull << 61, 7ull << 17}}, 0);
+        const CgStageCode sc{CG_STAGE_CS, cs.ctl.data(), cs.code.data(), (uint32_t)cs.code.size(), (uint32_t)cs.ctl.size()};
+        r.start();
+        auto *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = add_program(&sc, 1), pr->stages = CG_PROGRAM_COMPUTE;
+        auto *bank = r.put<CgRecConst>(CG_REC_CONST, 0x40);
+        bank->stage = CG_STAGE_CS, bank->bank = 0, bank->size = 0x40;
+        memcpy((uint8_t *)(bank + 1) + 0x30, &slot, sizeof slot);
+        auto *work = r.put<CgRecDispatch>(CG_REC_DISPATCH);
+        work->x = work->y = work->z = 1;
+        execute_records(be, bindless, ++fence, programs);
+        T_CHECK(!cg::vk_mem_copy_cpu_stale(vk, A(index), 4));
+        be->pool_remove(vk, A(index), UINT64_MAX);
+        T_CHECK(cg::vk_mem_copy_cpu_stale(vk, A(index), 4));
+        T_CHECK(!cg::vk_mem_copy_cpu_stale(vk, A(IB0), 2));
+        r.start();
+    } else if (import_indices) {
+        auto *update = r.put<CgRecUpdate>(CG_REC_UPDATE, sizeof idx);
+        update->dst = A(IB), update->size = sizeof idx;
+        memcpy(update + 1, idx, sizeof idx);
+        if (import_indices == 2) {
+            T_CHECK(submit_nowait(c));
+            r.start();
+        }
+    }
     targets();
     CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
     k->slot = 0, k->mask = 0xf, k->c.f[2] = 1.0f, k->c.f[3] = 1.0f;
@@ -1014,6 +1321,12 @@ int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws, int st
     vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
     CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
     pr->program = prog[0], pr->stages = 1 | 2 | 4;
+    if (fail_staging) {
+        auto *ubo = r.put<CgRecConst>(CG_REC_CONST, 16);
+        ubo->stage = CG_STAGE_GS, ubo->bank = 0, ubo->size = 16;
+        const float alpha[4] = {1.f, 0.f, 0.f, 0.f};
+        memcpy(ubo + 1, alpha, sizeof alpha);
+    }
     if (many) {
         CgRecDrawIdx *dm = r.put<CgRecDrawIdx>(CG_REC_DRAW_IDX);
         dm->prim = 0, dm->index_type = 1, dm->count = many, dm->instances = 1, dm->ibuf = A(IB0);
@@ -1024,20 +1337,115 @@ int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws, int st
     pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
     pr->program = prog[1], pr->stages = 1 | 2 | 4;
     CgRecDrawIdx *di = r.put<CgRecDrawIdx>(CG_REC_DRAW_IDX);
-    di->prim = 5, di->index_type = 1, di->count = 4, di->base_vertex = 1, di->instances = 1, di->ibuf = A(IB);
-    submit(c);
-    CgCoreFrameStats last;
-    cg_core_stats(c, &last, nullptr);
-    *gs_draws = last.gs_draws;
-    if (batched) *batched = last.gs_batched;
-    if (standins) *standins = last.standin_draws;
-    if (skipped) *skipped = last.draws_skipped;
-    else T_EQ_U64(last.draws_skipped, 0);
+    di->prim = 5, di->index_type = 1, di->count = 4, di->base_vertex = 1, di->instances = 1, di->ibuf = A(index);
+    if (shader_indices) {
+        auto *back = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+        back->src = A(IB), back->dst = A(IB + 2048), back->size = 4;
+    }
+    cg::Batch batch{};
+    if (fail_reopen) {
+        GeometryReopen probe{vk, failure};
+        geometry_reopen = &probe;
+        cg::vkCmdEndRendering = +[](VkCommandBuffer cb) {
+            auto &p = *geometry_reopen;
+            p.end(cb);
+            // Force the geometry compute stage's inline descriptor to exhaust this part's staging.
+            if (p.armed) return;
+            p.armed = true;
+            if (p.failure == GeometryFailure::DescriptorStaging) {
+                p.device->staging_head = p.device->batch_start + p.device->staging_size;
+                p.device->staging_limit = p.device->staging_head;
+            }
+        };
+        cg::vkCmdDraw = +[](VkCommandBuffer cb, uint32_t count, uint32_t instances, uint32_t first, uint32_t base) {
+            auto &p = *geometry_reopen;
+            if (p.failed) ++p.recorded_after_failure;
+            else ++p.draws, p.draw(cb, count, instances, first, base);
+        };
+        cg::vkCmdCopyBuffer = +[](VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t n, const VkBufferCopy *copies) {
+            auto &p = *geometry_reopen;
+            if (p.failed) ++p.recorded_after_failure;
+            else {
+                if (p.armed && dst == p.device->staging && n == 1 && copies[0].size == 8) ++p.recovery_copies;
+                p.copy(cb, src, dst, n, copies);
+            }
+        };
+        cg::vkBeginCommandBuffer = +[](VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi) {
+            auto &p = *geometry_reopen;
+            if (!p.armed) return p.begin(cb, bi);
+            p.failed = true;
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        cg::vkCmdBeginRendering = +[](VkCommandBuffer cb, const VkRenderingInfo *info) {
+            auto &p = *geometry_reopen;
+            if (p.failed) ++p.recorded_after_failure;
+            else p.render(cb, info);
+        };
+        cg::vkCmdPipelineBarrier2 = +[](VkCommandBuffer cb, const VkDependencyInfo *info) {
+            auto &p = *geometry_reopen;
+            if (p.failed) ++p.recorded_after_failure;
+            else p.barrier(cb, info);
+        };
+        execute_records(be, bindless, ++fence, programs, &batch, false, VK_ERROR_OUT_OF_HOST_MEMORY);
+        cg::vkCmdEndRendering = probe.end;
+        cg::vkBeginCommandBuffer = probe.begin;
+        cg::vkCmdBeginRendering = probe.render;
+        cg::vkCmdPipelineBarrier2 = probe.barrier;
+        cg::vkCmdDraw = probe.draw;
+        cg::vkCmdCopyBuffer = probe.copy;
+        geometry_reopen = nullptr;
+        T_CHECK(probe.failed && cg::vk_submit_terminal(vk));
+        T_EQ_U64(probe.recorded_after_failure, 0);
+        if (failure == GeometryFailure::IndexRecovery) {
+            T_EQ_U64(probe.draws, 1);
+            T_EQ_U64(probe.recovery_copies, 1);
+        }
+        T_EQ_U64(batch.draws_skipped, 1);
+        cg::programs_stop(programs);
+        cg::programs_free(programs);
+        be->destroy(vk);
+        return 1;
+    }
+    if (be) execute_records(be, bindless, ++fence, programs, &batch);
+    else submit(c);
+    if (shader_indices) {
+        uint32_t gpu_indices;
+        memcpy(&gpu_indices, mem + IB + 2048, sizeof gpu_indices);
+        T_EQ_U64(gpu_indices, 0x00010000);
+        T_EQ_U64(mem[IB + 2], 0);
+    }
+    CgCoreFrameStats last{};
+    if (c) cg_core_stats(c, &last, nullptr);
+    *gs_draws = be ? batch.gs_draws : last.gs_draws;
+    if (batched) *batched = be ? batch.gs_batched : last.gs_batched;
+    if (standins) *standins = be ? batch.standin_draws : last.standin_draws;
+    const uint64_t draws_skipped = be ? batch.draws_skipped : last.draws_skipped;
+    if (skipped) *skipped = draws_skipped;
+    else T_EQ_U64(draws_skipped, 0);
     CgImage i = image();
     CgView v = whole();
     CgRegion rg = {0, 0, 0, 64, 64, 1};
-    T_CHECK(cg_core_read_image(c, &i, &v, &rg, px, 256, 64 * 256));
-    cg_core_destroy(c);
+    if (be) {
+        T_CHECK(be->read_image(vk, &i, &v, &rg, px, 256, 64 * 256));
+        if (import_indices) T_EQ_U64(mem[index + 2], 0);
+        if (dropped_readback) {
+            T_EQ_U64(batch.readbacks_dropped, 1);
+            T_CHECK(cg::vk_mem_copy_cpu_stale(vk, A(index), sizeof idx));
+            memcpy(mem + index + 2, idx + 1, 2);
+            be->written(vk, A(index + 2), 2, false);
+            r.start();
+            execute_records(be, bindless, ++fence, programs);
+            T_CHECK(cg::vk_mem_copy_cpu_stale(vk, A(index), 2));
+            T_CHECK(!cg::vk_mem_copy_cpu_stale(vk, A(index + 2), 2));
+            T_CHECK(cg::vk_mem_copy_cpu_stale(vk, A(index + 4), 4));
+        }
+        cg::programs_stop(programs);
+        cg::programs_free(programs);
+        be->destroy(vk);
+    } else {
+        T_CHECK(cg_core_read_image(c, &i, &v, &rg, px, 256, 64 * 256));
+        cg_core_destroy(c);
+    }
     return 1;
 }
 
@@ -1216,6 +1624,14 @@ void geometry_tests(int pipelines) {
     }
     T_EQ_U64(n_emul, 2);   // both draws through the emulation
     T_EQ_U64(batched, 2);  // their vertex stores and dispatches made before the pass (one program change between them)
+    if (!pipelines) {
+        static uint8_t cold[64 * 256];
+        uint64_t draws = 0, prepared = 0;
+        T_CHECK(geometry(1, pipelines, cold, &draws, 0, nullptr, 0, nullptr, &prepared, 0, GeometryFailure::None, true));
+        T_EQ_U64(draws, 2);
+        T_EQ_U64(prepared, 2);
+        T_CHECK(memcmp(cold, emul, sizeof cold) == 0);
+    }
     {   // CG_VK_GS_BATCH=0: each draw breaks the pass around its dispatch; the same picture
         static uint8_t single[64 * 256];
         uint64_t n_single = 0, b_single = 0;
@@ -1225,6 +1641,38 @@ void geometry_tests(int pipelines) {
         T_EQ_U64(n_single, 2);
         T_EQ_U64(b_single, 0);
         T_CHECK(memcmp(single, emul, sizeof emul) == 0);
+    }
+    for (int producer : {1, 2}) {
+        static uint8_t imported[64 * 256];
+        uint64_t draws = 0, prep = 0;
+        if (!geometry(1, pipelines, imported, &draws, 0, nullptr, 0, nullptr, &prep, producer)) {
+            printf("t_core_vk: geometry imported indices: skipped (no host imports)\n");
+            break;
+        }
+        T_EQ_U64(draws, 2);
+        T_EQ_U64(prep, 0);
+        T_CHECK(memcmp(imported, emul, sizeof imported) == 0);
+    }
+    {
+        static uint8_t mirrored[64 * 256];
+        uint64_t draws = 0, prep = 0;
+        T_CHECK(geometry(1, pipelines, mirrored, &draws, 0, nullptr, 0, nullptr, &prep, 3));
+        T_EQ_U64(draws, 2);
+        T_EQ_U64(prep, 0);
+        T_CHECK(memcmp(mirrored, emul, sizeof emul) == 0);
+    }
+    {
+        static uint8_t mirrored[64 * 256];
+        uint64_t draws = 0, skipped = 0;
+        // The first indexed draw reads a disjoint range of the same copy.
+        for (int source : {4, 5, 6}) {
+            T_CHECK(geometry(1, pipelines, mirrored, &draws, 0, nullptr, 1, &skipped, nullptr, source));
+            if (draws != 2 || skipped || memcmp(mirrored, emul, sizeof emul) != 0)
+                fprintf(stderr, "t_core_vk: geometry index recovery case %d (pipelines %d)\n", source, pipelines);
+            T_EQ_U64(draws, 2);
+            T_EQ_U64(skipped, 0);
+            T_CHECK(memcmp(mirrored, emul, sizeof emul) == 0);
+        }
     }
     const uint8_t left[4] = {255, 128, 64, 255}, right[4] = {0, 255, 0, 255};
     for (int y = 0; y < 64; y += 9)
@@ -1879,7 +2327,8 @@ Insn tld_c3(uint64_t rd) {   // TLD.LZ Rd, RZ (coordinates 0, 0), c[3][0], 2D, a
     return {0xb66 | G7 | rd << 16 | RZ << 24 | RZ << 32 | 0ull << 40 | 3ull << 54 | 1ull << 61,
             RZ | 0xfull << 8 | 7ull << 17 | 1ull << 23};
 }
-void handles_case(int no_handles, int split, uint8_t *px, uint64_t *passes, uint64_t *splits) {
+void handles_case(int no_handles, int split, uint8_t *px, uint64_t *passes, uint64_t *splits,
+                  bool import_change = false) {
     memset(mem, 0, MEM_BYTES);
     const uint64_t TX = IMG_OFF + (64 << 10), HB = 2 << 20, VB = 3 << 20;
     for (int i = 0; i < 64 * 64; i++) mem[TX + 4 * i + 2] = 255, mem[TX + 4 * i + 3] = 255;   // blue
@@ -1889,29 +2338,61 @@ void handles_case(int no_handles, int split, uint8_t *px, uint64_t *passes, uint
     cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.no_handles = no_handles;
     CgCoreHost hst = {nullptr, written, quiet};
     const char *why = "";
-    CgCore *c = cg_core_create(&cfg, &hst, &why);
-    if (!c) return;
-    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    if (import_change) cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1, cfg.guest_pages = 1;
+    CgCore *c = import_change ? nullptr : cg_core_create(&cfg, &hst, &why);
+    cg::Backend *be = import_change ? cg::vk_backend_new(&cfg, &hst, &why) : nullptr;
+    if (!c && !be) return;
+    cg::Vk *vk = be ? static_cast<cg::Vk *>(be->self) : nullptr;
+    cg::Bindless bt;
+    cg::Programs *programs = nullptr;
+    if (be) {
+        be->pool_add(vk, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+        if (!vk->gpages || vk->pools.empty() || vk->pools[0].kind != cg::POOL_IMPORTED) {
+            puts("t_core_vk: in-pass refresh skipped (no host import with guest addresses)");
+            be->destroy(vk);
+            return;
+        }
+        vk->strict_import = true;
+        cg::ProgramsConfig pc{};
+        pc.sync = 1;
+        pc.build = be->program_build, pc.release = be->program_release, pc.be_self = vk;
+        programs = cg::programs_new(pc);
+        be->set_programs(vk, programs);
+    } else cg_core_pool_add(c, A(0), MEM_BYTES, 1);
     CgImage rt = image(), tx = image();
     tx.addr = A(TX);
     CgView vw = whole();
-    cg_core_texture(c, 21, &tx, &vw);
-    cg_core_texture(c, 22, &rt, &vw);
+    if (be) {
+        bt.set_texture(21, &tx, &vw);
+        CgImage cold = tx;
+        cold.addr = A(TX + 65536);
+        bt.set_texture(23, &cold, &vw);
+    }
+    else {
+        cg_core_texture(c, 21, &tx, &vw);
+        cg_core_texture(c, 22, &rt, &vw);
+    }
     const uint32_t ids[2] = {21, 22};
     memcpy(mem + HB, &ids[0], 4), memcpy(mem + HB + 0x100, &ids[1], 4);
+    const uint64_t store = A(TX);
+    if (be) memcpy(mem + HB + 8, &store, sizeof store);
     Sph vh(CG_SHADER_VERTEX);
     vh.vtg_in(0), vh.vtg_pos_out();
     Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
     Sph ph(CG_SHADER_FRAGMENT);
     ph.b[0x48] |= 0xf;
     Stage fs_tld = make_stage(CG_SHADER_FRAGMENT, ph.b, {tld_c3(0)});
-    Stage fs_green = make_stage(CG_SHADER_FRAGMENT, ph.b, {mov_imm(0, 0), mov_imm(1, 1), mov_imm(2, 0), mov_imm(3, 1)});
+    Stage fs_green = be
+        ? make_stage(CG_SHADER_FRAGMENT, ph.b, {ldc(4, 3, 8, 1), mov_int(0, 0xff00ff00), stg(4, 0, 0),
+                                               mov_imm(0, 1), mov_imm(1, 0), mov_imm(2, 0), mov_imm(3, 1)})
+        : make_stage(CG_SHADER_FRAGMENT, ph.b, {mov_imm(0, 0), mov_imm(1, 1), mov_imm(2, 0), mov_imm(3, 1)});
     uint32_t prog[2];
     for (int i = 0; i < 2; i++) {
         const Stage &f = i ? fs_green : fs_tld;
         CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
                              {CG_STAGE_FS, f.ctl.data(), f.code.data(), (uint32_t)f.code.size(), (uint32_t)f.ctl.size()}};
-        prog[i] = cg_core_program(c, sc, 2);
+        prog[i] = be ? cg::programs_add(programs, sc, 2) : cg_core_program(c, sc, 2);
+        if (be) T_CHECK(cg::programs_ready(programs, cg::programs_get(programs, prog[i]), 1));
     }
     const float vtx[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
     memcpy(mem + VB, vtx, sizeof vtx);
@@ -1928,8 +2409,19 @@ void handles_case(int no_handles, int split, uint8_t *px, uint64_t *passes, uint
         CgRecScissors *k = r.put<CgRecScissors>(CG_REC_SCISSORS);
         k->first = 0, k->n = 1, k->r[0][0] = x, k->r[0][1] = 0, k->r[0][2] = x ? 32 : 64, k->r[0][3] = 64;
     };
+    // Fresh images upload on admission. The synthetic host callback must not claim the rendered target was CPU-written.
+    if (be) dirty = 0;
     // (twice: the first frame translates the programs, which the builder then knows as ready)
-    for (int frame = 0; frame < 2; frame++) {
+    for (int frame = 0; frame < (be ? 3 : 2); frame++) {
+        // The second shader store is in the same imported pool, but outside the sampled image.
+        if (be && frame) {
+            const uint64_t unrelated = A(TX + 65536);
+            memcpy(mem + HB + 8, &unrelated, sizeof unrelated);
+            if (frame == 2) {
+                const uint32_t cold = 23;
+                memcpy(mem + HB, &cold, sizeof cold);
+            }
+        }
         r.start();
         targets();
         CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
@@ -1942,7 +2434,10 @@ void handles_case(int no_handles, int split, uint8_t *px, uint64_t *passes, uint
         vst->first = 0, vst->n = 1, vst->stride[0] = 16;
         CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
         vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
-        if (!split) {
+        if (be) {
+            use(1), handles(0), scissor(0), draw();
+            use(0), scissor(32), draw();
+        } else if (!split) {
             use(0), handles(0), scissor(0), draw();
             r.put<CgRecBarrier>(CG_REC_BARRIER)->bits = 0xf;
             scissor(32), draw();
@@ -1951,12 +2446,37 @@ void handles_case(int no_handles, int split, uint8_t *px, uint64_t *passes, uint
             r.put<CgRecBarrier>(CG_REC_BARRIER)->bits = 0xf;
             use(0), handles(1), scissor(32), draw();
         }
-        submit(c);
+        if (be) {
+            cg::Batch batch{};
+            T_EQ_U64(execute_records(be, bt, frame + 1, programs, &batch), 0);
+            T_CHECK(vk->import_write_seq && vk->seq_submitted > 1);
+            if (frame == 1) {
+                printf("t_core_vk: unchanged imported texture after unrelated shader store: %llu uploads, %llu bytes, %llu validated mips\n",
+                       (unsigned long long)batch.texture_uploads, (unsigned long long)batch.texture_upload_bytes,
+                       (unsigned long long)batch.texture_unchanged);
+                T_EQ_U64(batch.texture_upload_bytes, 0);
+                T_CHECK(batch.texture_unchanged <= 1);
+                T_CHECK(vk->pool_img.size() > 23 && vk->pool_img[23] && vk->pool_img[23]->dirty);
+            } else {
+                T_EQ_U64(batch.texture_refresh[cg::TEX_SHADER].bytes, tx.size);
+            }
+        } else submit(c);
+    }
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    if (be) {
+        T_EQ_U64(mem[TX + 1], 255);
+        T_EQ_U64(mem[TX + 65536 + 1], 255);
+        T_CHECK(be->read_image(vk, &rt, &vw, &rg, px, 256, 64 * 256));
+        T_CHECK(px[0] == 255 && px[1] == 0 && px[2] == 0);
+        T_CHECK(px[32 * 4] == 0 && px[32 * 4 + 1] == 255 && px[32 * 4 + 2] == 0);
+        cg::programs_stop(programs);
+        cg::programs_free(programs);
+        be->destroy(vk);
+        return;
     }
     CgCoreFrameStats last;
     cg_core_stats(c, &last, nullptr);
     *passes = last.passes, *splits = last.splits_barrier;
-    CgRegion rg = {0, 0, 0, 64, 64, 1};
     T_CHECK(cg_core_read_image(c, &rt, &vw, &rg, px, 256, 64 * 256));
     cg_core_destroy(c);
 }
@@ -1982,6 +2502,7 @@ void handles_test() {
     int all_green = 1;
     for (int i = 0; i < 64 * 64; i++) all_green &= on[4 * i] == 0 && on[4 * i + 1] == 255 && on[4 * i + 2] == 0 && on[4 * i + 3] == 255;
     T_CHECK(all_green);
+    handles_case(0, 0, on, &p_on, &s_on, true);
 }
 
 // CG_POOL_NO_CPU_WRITE (NVN CPU_NO_ACCESS): the pool's bytes go up with the first batch (a copy out of it reads them),
@@ -2065,17 +2586,18 @@ uint64_t written_counted(void *user, uint64_t addr, uint64_t size, uint64_t *pag
     return n;
 }
 int spans_yes(void *user) { (void)user; return 1; }
-void span_query_test(uint64_t gap) {
+void span_query_test(uint64_t gap, bool adjacent = false, uint64_t page_gap = 0) {
     memset(mem, 0, MEM_BYTES);
     CgCoreConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.device = CG_DEVICE_VULKAN;
+    if (adjacent) cfg.mem_mode = CG_MEM_MIRROR;
     cfg.written_span_gap_bytes = gap;
     CgCoreHost hst = {nullptr, written_counted, quiet, spans_yes};
     const char *why = "";
     CgCore *c = cg_core_create(&cfg, &hst, &why);
     if (!c) return;
-    const uint64_t P1 = 0, P2 = (1 << 20) + (64 << 10), SZ = 512 << 10;
+    const uint64_t SZ = 512 << 10, P1 = 0, P2 = adjacent ? SZ + page_gap : (1 << 20) + (64 << 10);
     T_CHECK(cg_core_pool_add_flags(c, A(P1), SZ, CG_POOL_CPU_VISIBLE));
     T_CHECK(cg_core_pool_add_flags(c, A(P2), SZ, CG_POOL_CPU_VISIBLE));
     for (int b = 0; b < 2; b++) {   // (the first batch: each pool's first upload; the second: the CPU's writes)
@@ -2093,6 +2615,450 @@ void span_query_test(uint64_t gap) {
            same ? "have the CPU's bytes" : "STALE");
     T_CHECK(same);
     T_EQ_U64(span_asks, gap ? 1 : 2);
+    cg_core_destroy(c);
+}
+
+void shared_watch_attribution_test() {
+    if (!cg::submit_profile_enabled) return;
+    constexpr uint64_t half = 2048;
+    uint64_t result = 0;
+    CgCoreHost host{&result, [](void *u, uint64_t addr, uint64_t, uint64_t *pages, uint64_t) -> uint64_t {
+        const auto got = *static_cast<uint64_t *>(u);
+        if (got == 1) pages[0] = addr & ~4095ull;
+        return got;
+    }, quiet};
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    for (uint64_t off : {uint64_t{0}, half}) {
+        be->pool_add(v, A(off), half, CG_POOL_CPU_VISIBLE, nullptr);
+        T_CHECK(cg::vk_mem_buf(v, A(off), half));
+    }
+    cg::vk_cmd_begin(v);
+    for (uint64_t got : {uint64_t{0}, uint64_t{1}, UINT64_MAX}) {
+        result = got;
+        cg::SubmitSample sample{};
+        auto *previous = cg::submit_sample;
+        cg::submit_sample = &sample;
+        cg::vk_mem_upload(v, v->cur_cb);
+        cg::submit_sample = previous;
+        T_EQ_U64(sample.value[cg::SM_WATCH_CALLS], 1);
+        T_EQ_U64(sample.watch_upload_pools, got == UINT64_MAX ? 1 : 2);
+        T_EQ_U64(sample.watch_upload_bytes, got == 1 ? 4096 : 0);
+    }
+    cg::vk_cmd_submit(v, 1, true);
+    be->destroy(v);
+}
+
+uint64_t execute_records(cg::Backend *be, cg::Bindless &bindless, uint64_t fence, cg::Programs *programs, cg::Batch *stats, bool profile_import, VkResult expected) {
+    cg_rec_end(&r.w);
+    const void *recs[] = {r.buf};
+    const size_t sizes[] = {r.w.used};
+    cg::BuildEnv env{};
+    env.bt = &bindless, env.no_hoist = 1, env.no_clear_fold = 1;
+    std::vector<const cg::ProgramSummary *> summaries;
+    uint64_t revision = 0;
+    if (programs) {
+        cg::programs_summaries(programs, summaries, revision);
+        env.progs = summaries.data(), env.nprogs = summaries.size();
+    }
+    cg::BuildState state;
+    cg::Schedule schedule;
+    cg::build_passes(env, &state, recs, sizes, 1, &schedule);
+    cg::Batch batch{};
+    batch.s = &schedule, batch.bt = &bindless, batch.fence = fence, batch.progs = programs;
+    batch.sync = stats != nullptr, batch.profile_import = profile_import;
+    if (be->execute(be->self, batch)) be->drain_encode(be->self);
+    T_EQ_U64(cg::vk_wait(static_cast<cg::Vk *>(be->self), fence, "test_records"), expected);
+    if (stats) *stats = batch;
+    return batch.draws_skipped;
+}
+
+void copy_image_slice_pitch_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
+    CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &host, &why);
+    T_CHECK(c);
+    if (!c) return;
+    CgImage d = image();
+    d.width = 24, d.height = 1, d.depth = 2, d.layers = 2, d.target = 4;
+    d.stride = 96, d.layer_size = 96, d.size = 192;
+    CgView view = whole();
+    const CgRegion region{0, 0, 0, 24, 1, 2};
+    T_CHECK(cg_core_pool_add(c, A(0), 8192, CG_POOL_CPU_VISIBLE));
+    T_CHECK(cg_core_pool_add(c, d.addr, 4096, 0));
+    for (uint64_t stride : {4096, 4097}) {
+        memset(mem, 0, 8192);
+        memset(mem, 0x21, 96);
+        memset(mem + stride, 0x93, 96);
+        cg_core_written(c, A(0), 8192);
+        r.start();
+        auto *copy = r.put<CgRecCopyBufImage>(CG_REC_COPY_B2I);
+        copy->img = d, copy->view = view, copy->r = region;
+        copy->buf = A(0), copy->row_stride = 96, copy->img_stride = stride;
+        submit(c);
+        uint8_t pixels[192]{};
+        T_CHECK(cg_core_read_image(c, &d, &view, &region, pixels, 96, 96));
+        for (unsigned i = 0; i < sizeof pixels; ++i)
+            T_EQ_U64(pixels[i], i < 96 ? 0x21 : 0x93);
+    }
+    cg_core_destroy(c);
+}
+
+void attachment_retry_test() {
+    CgCoreHost host{nullptr, nullptr, quiet};
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    const CgImage color = image();
+    CgImage depth = color;
+    depth.addr += 65536, depth.format = 0x34, depth.linear = 0;
+    auto *im = cg::vk_img_get(v, &color, 1);
+    T_CHECK(im);
+    if (!im) {
+        be->destroy(v);
+        return;
+    }
+    static PFN_vkCreateImage create_image;
+    static PFN_vkCreateImageView create_view;
+    static unsigned failures;
+    create_image = cg::vkCreateImage;
+    create_view = cg::vkCreateImageView;
+    cg::Bindless bindless;
+    for (uint64_t fence = 1; fence <= 3; ++fence) {
+        failures = 0;
+        if (fence == 1) cg::vkCreateImage = +[](VkDevice dev, const VkImageCreateInfo *info,
+                                               const VkAllocationCallbacks *alloc, VkImage *out) {
+            if (info->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+                ++failures;
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+            return create_image(dev, info, alloc, out);
+        };
+        if (fence == 2) cg::vkCreateImageView = +[](VkDevice dev, const VkImageViewCreateInfo *info,
+                                                   const VkAllocationCallbacks *alloc, VkImageView *out) {
+            if (info->subresourceRange.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
+                ++failures;
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+            return create_view(dev, info, alloc, out);
+        };
+        r.start();
+        auto *t = r.put<CgRecTargets>(CG_REC_TARGETS);
+        t->ncolor = t->has_color[0] = t->has_depth = 1;
+        t->color[0] = color, t->depth = depth, t->color_view[0] = t->depth_view = whole();
+        auto *clear = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+        clear->slot = 0, clear->mask = 0xf, clear->c.f[0] = clear->c.f[3] = 1;
+        execute_records(be, bindless, fence);
+        cg::vkCreateImage = create_image;
+        cg::vkCreateImageView = create_view;
+        T_EQ_U64(!!failures, fence != 3);
+        T_EQ_U64(im->gpu_written, fence == 3);
+        const CgView view = whole();
+        const CgRegion region{0, 0, 0, 1, 1, 1};
+        uint8_t pixel[4]{};
+        T_CHECK(cg::vk_img_read(v, &color, &view, &region, pixel, 4, 4));
+        T_EQ_U64(pixel[0], fence == 3 ? 255 : 0);
+    }
+    be->destroy(v);
+}
+
+void pool_image_retry_alias_test() {
+    CgCoreHost host{nullptr, nullptr, quiet};
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    const CgImage d = image();
+    const CgView view = whole();
+    constexpr uint32_t first = 63, alias = 1023;
+    if (alias >= v->pool_guest_limit) {
+        be->destroy(v);
+        return;
+    }
+    memset(mem + IMG_OFF, 0x7a, d.size);
+    be->pool_add(v, d.addr, d.size, CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY, nullptr);
+    cg::Bindless bt;
+    bt.set_texture(first, &d, &view);
+    bt.set_texture(alias, &d, &view);
+    auto submit_empty = [&](uint64_t fence) {
+        r.start();
+        r.put<CgRecBarrier>(CG_REC_BARRIER);
+        execute_records(be, bt, fence);
+    };
+    submit_empty(1);
+    auto *im = v->pool_img[first];
+    T_CHECK(im && v->pool_img[alias] == im && !im->dirty);
+    if (!im) {
+        be->destroy(v);
+        return;
+    }
+
+    const uint64_t staging_size = v->staging_size;
+    v->staging_size = 0;
+    memset(mem + IMG_OFF, 0x9b, d.size);
+    cg::vk_img_mark_written(v, d.addr, d.size, 0);
+    submit_empty(2);
+    T_CHECK(im->dirty && v->pool_unready.count(first) && v->pool_unready.count(alias));
+
+    v->staging_size = staging_size;
+    bt.set_texture(first, nullptr, nullptr);
+    submit_empty(3);
+    T_CHECK(!im->dirty && !v->pool_img[first] && v->pool_img[alias] == im && v->pool_unready.empty());
+    const CgRegion region{0, 0, 0, 1, 1, 1};
+    uint8_t pixel[4]{};
+    T_CHECK(cg::vk_img_read(v, &d, &view, &region, pixel, 4, 4));
+    T_EQ_U64(pixel[0], 0x9b);
+    be->destroy(v);
+}
+
+void clear_after_failed_upload_test(bool attachment) {
+    CgCoreHost host{nullptr, nullptr, quiet};
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    const CgImage d = image();
+    memset(mem + IMG_OFF, 0x73, d.size);
+    be->pool_add(v, d.addr, d.size, CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY, nullptr);
+    auto *im = cg::vk_img_get(v, &d, 0);
+    T_CHECK(im);
+    if (!im) {
+        be->destroy(v);
+        return;
+    }
+    const uint64_t staging_size = v->staging_size;
+    VkCommandPool pool;
+    auto cb = cg::vk_once_begin(v, &pool);
+    T_CHECK(cg::vk_img_prepare(v, cb, im));
+    T_EQ_U64(cg::vk_once_end(v, pool, cb), VK_SUCCESS);
+    v->staging_size = 0;
+    memset(mem + IMG_OFF, 0xa6, d.size);
+    cg::vk_img_mark_written(v, d.addr, d.size, 0);
+    cb = cg::vk_once_begin(v, &pool);
+    T_CHECK(!cg::vk_img_prepare(v, cb, im));
+    T_EQ_U64(cg::vk_once_end(v, pool, cb), VK_SUCCESS);
+    const CgView view = whole();
+    const CgRegion region{0, 0, 0, 1, 1, 1};
+    uint8_t pixel[4]{};
+    T_CHECK(be->read_image(v, &d, &view, &region, pixel, 4, 4));
+    T_EQ_U64(pixel[0], 0xa6);
+
+    r.start();
+    if (attachment) {
+        targets();
+        auto *clear = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+        clear->slot = 0, clear->mask = 0xf, clear->c.f[0] = clear->c.f[3] = 1;
+    } else {
+        auto *clear = r.put<CgRecClearImage>(CG_REC_CLEAR_IMAGE);
+        clear->img = d, clear->view = whole(), clear->c.f[0] = clear->c.f[3] = 1;
+    }
+    cg::Bindless bindless;
+    execute_records(be, bindless, 1);
+    v->staging_size = staging_size;
+
+    cb = cg::vk_once_begin(v, &pool);
+    T_CHECK(cg::vk_img_prepare_present(v, cb, im));
+    T_EQ_U64(cg::vk_once_end(v, pool, cb), VK_SUCCESS);
+    T_EQ_U64(im->dirty, 0);
+    T_CHECK(cg::vk_img_read(v, &d, &view, &region, pixel, sizeof pixel, sizeof pixel));
+    T_CHECK(pixel[0] == 255 && pixel[1] == 0 && pixel[2] == 0 && pixel[3] == 255);
+    be->destroy(v);
+}
+
+void astc_creation_retry_test(bool volume) {
+    CgCoreHost host{nullptr, nullptr, quiet};
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR, cfg.astc = 1;
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    CgImage d{};
+    d.addr = A(0), d.size = d.layer_size = 512, d.format = 0x79, d.target = 1;
+    d.width = d.height = 4, d.depth = volume ? 2 : 1, d.levels = d.layers = 1;
+    if (volume) d.target = 2, d.size = d.layer_size = 1024;
+    const uint64_t pixel_bytes = 64 * d.depth;
+    const uint8_t blocks[] = {
+        0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0xff, 0xff,
+        0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff,
+    };
+    const CgView view = whole();
+    const CgRegion region{0, 0, 0, 4, 4, (int32_t)d.depth};
+    memset(mem, 0, 4096);
+    T_CHECK(cg_image_write_texels(mem, &d, &view, &region, blocks, 16, 16));
+    be->pool_add(v, A(0), 4096, CG_POOL_CPU_VISIBLE, nullptr);
+
+    // Force the software ASTC path on devices with native ASTC as well.
+    static PFN_vkGetPhysicalDeviceFormatProperties format_properties;
+    format_properties = cg::vkGetPhysicalDeviceFormatProperties;
+    cg::vkGetPhysicalDeviceFormatProperties = +[](VkPhysicalDevice pd, VkFormat format, VkFormatProperties *props) {
+        format_properties(pd, format, props);
+        if (format == VK_FORMAT_ASTC_4x4_UNORM_BLOCK) props->optimalTilingFeatures = 0;
+    };
+    auto *im = cg::vk_img_get(v, &d, 0);
+    cg::vkGetPhysicalDeviceFormatProperties = format_properties;
+    T_CHECK(im && im->astc_bw == 4 && im->fmt == VK_FORMAT_R8G8B8A8_UNORM);
+    if (!im || !im->astc_bw) {
+        be->destroy(v);
+        return;
+    }
+
+    static PFN_vkGetDeviceProcAddr device_proc;
+    static bool failed;
+    device_proc = cg::vkGetDeviceProcAddr;
+    failed = false;
+    cg::vkGetDeviceProcAddr = +[](VkDevice dev, const char *name) -> PFN_vkVoidFunction {
+        if (strcmp(name, "vkCreateDescriptorSetLayout")) return device_proc(dev, name);
+        return (PFN_vkVoidFunction)+[](VkDevice dev, const VkDescriptorSetLayoutCreateInfo *info,
+                                     const VkAllocationCallbacks *alloc, VkDescriptorSetLayout *layout) {
+            if (!failed) {
+                failed = true;
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+            return ((PFN_vkCreateDescriptorSetLayout)device_proc(dev, "vkCreateDescriptorSetLayout"))(dev, info, alloc, layout);
+        };
+    };
+    VkCommandPool pool;
+    auto cb = cg::vk_once_begin(v, &pool);
+    cg::Bindless bindless;
+    constexpr uint32_t slot = 3;
+    bindless.set_texture(slot, &d, &view);
+    cg::Batch batch{};
+    v->batch = &batch;
+    cg::vk_pool_sync(v, cb, bindless);
+    v->batch = nullptr;
+    cg::vkGetDeviceProcAddr = device_proc;
+    T_CHECK(failed && im->dirty && !v->transcoder && !v->transcoder_unsupported);
+    T_EQ_U64(v->pool_unready.count(slot), 1);
+    T_EQ_U64(cg::vk_once_end(v, pool, cb), VK_SUCCESS);
+
+    cg::Alloc readback{};
+    VkBuffer buffer = cg::vk_buffer(v, pixel_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &readback);
+    T_CHECK(buffer);
+    cb = cg::vk_once_begin(v, &pool);
+    T_CHECK(cg::vk_img_prepare_present(v, cb, im));
+    T_CHECK(v->transcoder && !im->dirty);
+    cg::vk_pool_sync(v, cb, bindless);
+    T_EQ_U64(v->pool_unready.count(slot), 0);
+    if (buffer && !im->dirty) {
+        VkBufferImageCopy copy = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {4, 4, d.depth}};
+        cg::vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &copy);
+        cg::vk_barrier_all(cb);
+    }
+    T_EQ_U64(cg::vk_once_end(v, pool, cb), VK_SUCCESS);
+    if (buffer) {
+        const auto *pixels = static_cast<const uint8_t *>(readback.map);
+        for (unsigned i = 0; i < pixel_bytes; i += 4)
+            T_CHECK(pixels[i] == (i < 64 ? 255 : 0) && pixels[i + 1] == (i < 64 ? 0 : 255) &&
+                    pixels[i + 2] == 0 && pixels[i + 3] == 255);
+        cg::vkDestroyBuffer(v->dev, buffer, nullptr);
+        cg::vk_free(v, &readback);
+    }
+    be->destroy(v);
+}
+
+// The reflected bank-2 word is 7, but the instruction evaluates 7 + 1.
+void computed_pooled_refresh_test() {
+    constexpr uint64_t bank = 0x20, vertex = 0, rt_off = IMG_OFF, tex_a = 2 << 20, tex_b = 3 << 20;
+    constexpr uint64_t unrelated = 512 << 10, size = 64 << 10, texel = unrelated + size;
+    struct Track {
+        uint64_t pending = 0;
+        unsigned queries = 0;
+    } track;
+    CgCoreHost host{&track, [](void *u, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t) -> uint64_t {
+        auto &t = *static_cast<Track *>(u);
+        ++t.queries;
+        if (!t.pending || t.pending < addr || t.pending >= addr + size) return 0;
+        pages[0] = t.pending;
+        t.pending = 0;
+        return 1;
+    }, quiet};
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR, cfg.sync_pipelines = 1;
+    cfg.written_span_gap_bytes = 0;
+    const char *why = "";
+    CgCore *c = cg_core_create(&cfg, &host, &why);
+    T_CHECK(c);
+    if (!c) return;
+    memset(mem, 0, MEM_BYTES);
+    const float vtx[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    memcpy(mem + vertex, vtx, sizeof vtx);
+    for (uint64_t off : {vertex, rt_off, tex_a, tex_b, texel, unrelated})
+        T_CHECK(cg_core_pool_add(c, A(off), size, CG_POOL_CPU_VISIBLE));
+    CgImage a = image(), b = image();
+    a.addr = A(tex_a), b.addr = A(tex_b);
+    CgView view = whole();
+    cg_core_texture(c, 7, &a, &view);
+    cg_core_texture(c, 8, &b, &view);
+    CgImage buffer{};
+    buffer.addr = A(texel), buffer.size = 16, buffer.format = 0x0b, buffer.target = 10;
+    buffer.width = 4, buffer.height = buffer.depth = buffer.layers = buffer.levels = 1;
+    cg_core_texture(c, 9, &buffer, &view);
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x48] |= 0xf;
+    // TLD.B.LZ fetches texel (0,0), with the handle in R5.
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {ldc(4, 2, bank, 0),
+        {0x810ull | G7 | 5ull << 16 | 4ull << 24 | 1ull << 32, RZ | 7ull << 17 | 7ull << 20 | 0xfull << 23},
+        {0x367ull | G7 | RZ << 24 | 5ull << 32 | 1ull << 61, RZ | 0xfull << 8 | 7ull << 17 | 1ull << 23}});
+    CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                         {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+    const uint32_t prog = cg_core_program(c, sc, 2);
+    for (int i = 0; i < 2; ++i) {
+        if (i) {
+            memset(mem + tex_b, 0x6d, 4096);
+            track.pending = A(tex_b);
+        }
+        r.start();
+        targets();
+        auto *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+        vp->first = 0, vp->n = 1, vp->v[0][2] = vp->v[0][3] = 64;
+        auto *va = r.put<CgRecVattr>(CG_REC_VATTR);
+        va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+        auto *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+        vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+        auto *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+        vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(vertex), sizeof vtx};
+        auto *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = prog, pr->stages = 1 | 2;
+        auto *words = r.put<CgRecConst>(CG_REC_CONST, bank + 4);
+        words->stage = CG_STAGE_FS, words->bank = 2, words->size = bank + 4;
+        const uint32_t id = 7;
+        memcpy(reinterpret_cast<uint8_t *>(words + 1) + bank, &id, sizeof id);
+        draw();
+        track.queries = 0;
+        submit(c);
+    }
+    printf("t_core_vk: computed pooled refresh queried %u of 6 pools\n", track.queries);
+    T_EQ_U64(track.queries, 6);
+    T_EQ_U64(track.pending, 0);
+    // Change the test RAM without reporting another write so this checks the Vulkan copy.
+    memset(mem + tex_b, 0xbc, 4);
+    const CgRegion region{0, 0, 0, 1, 1, 1};
+    uint8_t pixel[4]{};
+    T_CHECK(cg_core_read_image(c, &b, &view, &region, pixel, sizeof pixel, sizeof pixel));
+    T_EQ_U64(pixel[0], 0x6d);
     cg_core_destroy(c);
 }
 
@@ -2127,6 +3093,79 @@ void span_gap_test() {
     T_CHECK(v->span_pending.empty());
     cg::vk_cmd_submit(v, 1, true);
     T_EQ_U64(v->submit_error.load(), VK_SUCCESS);
+    be->destroy(v);
+}
+
+void span_staging_retry_test(bool whole_pool) {
+    constexpr uint64_t page = 4096;
+    struct Track {
+        cg::Vk *v = nullptr;
+        uint64_t pending = 0;
+        bool whole_pool;
+    } track{nullptr, 0, whole_pool};
+    CgCoreHost host{&track, [](void *user, uint64_t addr, uint64_t size, uint64_t *out, uint64_t max) -> uint64_t {
+        auto &t = *static_cast<Track *>(user);
+        if (!max || !t.pending || t.pending < addr || t.pending - addr >= size) return 0;
+        if (t.whole_pool) {
+            T_EQ_U64(addr, A(page));
+            T_EQ_U64(size, page);
+            t.pending = 0;
+            t.v->fail_mirror_staging = 1;
+            return UINT64_MAX;
+        }
+        // The span resets both pools. Only the second has a dirty page to stage.
+        T_EQ_U64(addr, A(0));
+        T_EQ_U64(size, 2 * page);
+        out[0] = t.pending;
+        t.pending = 0;
+        t.v->fail_mirror_staging = 1;
+        return 1;
+    }, quiet, spans_yes};
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
+    cfg.written_span_gap_bytes = whole_pool ? 0 : page;
+    if (whole_pool) host.written_spans = nullptr;
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = track.v = static_cast<cg::Vk *>(be->self);
+    memset(mem, 0, 3 * page);
+    for (uint64_t off : {uint64_t{0}, page}) {
+        be->pool_add(v, A(off), page, CG_POOL_CPU_VISIBLE, nullptr);
+        T_CHECK(cg::vk_mem_buf(v, A(off), page));
+    }
+    cg::vk_cmd_begin(v);
+    T_CHECK(cg::vk_mem_upload(v, v->cur_cb));
+    T_EQ_U64(cg::vk_cmd_submit(v, 1, true), VK_SUCCESS);
+
+    CgImage d = image();
+    d.addr = A(page), d.height = 1, d.size = d.layer_size = d.stride;
+    auto *im = cg::vk_img_get(v, &d, 0);
+    T_CHECK(im);
+    VkCommandPool pool;
+    auto cb = cg::vk_once_begin(v, &pool);
+    if (im) T_CHECK(cg::vk_img_prepare(v, cb, im));
+    T_EQ_U64(cg::vk_once_end(v, pool, cb), VK_SUCCESS);
+
+    memset(mem + page, 0x6d, page);
+    track.pending = A(page);
+    cg::vk_cmd_begin(v);
+    T_CHECK(!cg::vk_mem_upload(v, v->cur_cb));
+    T_EQ_U64(track.pending, 0);
+    if (!whole_pool) T_EQ_U64(v->span_pending.count(A(page)), 1);
+    T_CHECK(cg::vk_mem_upload(v, v->cur_cb));
+    T_CHECK(v->span_pending.empty());
+    if (im) T_CHECK(cg::vk_img_upload_pending(im, 0));
+    const cg::PoolBuf *p = cg::vk_mem_find(v, A(page), page);
+    T_CHECK(p && p->buf);
+    if (p && p->buf) {
+        cg::vk_barrier_all(v->cur_cb);
+        cg::vk_mem_readback_copy(v, p->buf, 0, A(2 * page), page, 2);
+    }
+    T_EQ_U64(cg::vk_cmd_submit(v, 2, true), VK_SUCCESS);
+    T_CHECK(be->fence_wait(v, 2, UINT64_MAX));
+    T_CHECK(!memcmp(mem + page, mem + 2 * page, page));
     be->destroy(v);
 }
 
@@ -2204,6 +3243,257 @@ void pool_ring_test() {
     printf("t_core_vk: pool_ring: %d of %d batches read the texture of their time\n", good, (int)N);
     T_EQ_U64(good, N);
     cg_core_destroy(c);
+}
+
+void import_descriptor_coverage_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    const CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED) {
+        puts("t_core_vk: IMPORT descriptor coverage skipped (no host import)");
+        be->destroy(v);
+        return;
+    }
+    v->strict_import = true;
+    cg::ProgramsConfig pc{};
+    pc.sync = 1, pc.build = be->program_build, pc.release = be->program_release, pc.be_self = v;
+    auto *programs = cg::programs_new(pc);
+    be->set_programs(v, programs);
+    constexpr uint32_t value = 0x234567;
+    Stage cs = make_compute({mov_int(0, value), ldc(4, 3, 0, 1), stg(4, 0, 0)}, false);
+    const CgStageCode code{CG_STAGE_CS, cs.ctl.data(), cs.code.data(), (uint32_t)cs.code.size(), (uint32_t)cs.ctl.size()};
+    const uint32_t prog = cg::programs_add(programs, &code, 1);
+    T_CHECK(cg::programs_ready(programs, cg::programs_get(programs, prog), 1));
+    cg::Bindless bt;
+    constexpr uint64_t desc = 4096, first = 8192, second = 12288, unrelated = 16384;
+    for (uint64_t frame = 1; frame <= 2; ++frame) {
+        if (frame == 2) {
+            v->coarse_ledger = true;
+            auto &pool = v->pools[0];
+            const uint64_t a = pool.addr;
+            auto &promos = v->import_promotions;
+            promos[((a >> 12) ^ (a >> 20) ^ (a >> 26)) % std::size(promos)] = {a, v->seq_submitted, pool.buf};
+            T_CHECK(v->seq_submitted && (v->seq_submitted + 1) % 64 != 1);
+        }
+        memset(mem, 0, 32768);
+        const uint64_t initial = A(first), replacement = A(second);
+        const uint32_t size = 4;
+        memcpy(mem + desc, &initial, 8);
+        memcpy(mem + desc + 8, &size, 4);
+        r.start();
+        auto *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = prog, pr->stages = CG_PROGRAM_COMPUTE;
+        auto *ubo = r.put<CgRecBuf>(CG_REC_UBO);
+        ubo->stage = CG_STAGE_CS, ubo->index = 0, ubo->r = {A(desc), 16};
+        auto dispatch = [&] {
+            auto *d = r.put<CgRecDispatch>(CG_REC_DISPATCH);
+            d->x = d->y = d->z = 1;
+        };
+        update(unrelated, 4, 0xa5);
+        dispatch();
+        auto *u = r.put<CgRecUpdate>(CG_REC_UPDATE, sizeof replacement);
+        u->dst = A(desc), u->size = sizeof replacement;
+        memcpy(u + 1, &replacement, sizeof replacement);
+        dispatch();
+        cg::Batch stats{};
+        T_EQ_U64(execute_records(be, bt, frame, programs, &stats, true), 0);
+        T_EQ_U64(stats.dispatches_skipped, 0);
+        uint32_t result[2];
+        memcpy(&result[0], mem + first, 4);
+        memcpy(&result[1], mem + second, 4);
+        T_EQ_U64(result[0], value);
+        T_EQ_U64(result[1], value);
+    }
+    cg::programs_free(programs);
+    be->destroy(v);
+}
+
+void import_handle_readback_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    const CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED) {
+        puts("t_core_vk: IMPORT handle readback skipped (no host import)");
+        be->destroy(v);
+        return;
+    }
+    v->strict_import = v->coarse_ledger = v->import_stats = true;
+    cg::ProgramsConfig pc{};
+    pc.sync = 1, pc.build = be->program_build, pc.release = be->program_release, pc.be_self = v;
+    auto *programs = cg::programs_new(pc);
+    be->set_programs(v, programs);
+    Sph vh(CG_SHADER_VERTEX), ph(CG_SHADER_FRAGMENT);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    ph.b[0x48] |= 0xf;
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {tld_c3(0)});
+    const CgStageCode codes[] = {code_of(CG_STAGE_VS, vs), code_of(CG_STAGE_FS, fs)};
+    const uint32_t prog = cg::programs_add(programs, codes, 2);
+    T_CHECK(cg::programs_ready(programs, cg::programs_get(programs, prog), 1));
+    const CgView view = whole();
+    CgImage before = image(), after = image(), first = image(), second = image();
+    after.addr += 65536, first.addr += 2 * 65536, second.addr += 3 * 65536;
+    cg::Bindless bt;
+    constexpr uint32_t slot = 21;
+    bt.set_texture(slot, &first, &view);
+    bt.set_texture(slot + 1, &second, &view);
+    memset(reinterpret_cast<void *>(first.addr), 0x41, first.size);
+    memset(reinterpret_cast<void *>(second.addr), 0x82, second.size);
+    const float verts[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    memcpy(mem, verts, sizeof verts);
+    memcpy(mem + 256, &slot, sizeof slot);
+    r.start();
+    auto *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+    vp->first = 0, vp->n = 1, vp->v[0][2] = vp->v[0][3] = 64;
+    auto *va = r.put<CgRecVattr>(CG_REC_VATTR);
+    va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+    auto *vsb = r.put<CgRecVstream>(CG_REC_VSTREAM);
+    vsb->first = 0, vsb->n = 1, vsb->stride[0] = 16;
+    auto *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+    vb->first = 0, vb->n = 1, vb->r[0] = {A(0), sizeof verts};
+    auto *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    pr->program = prog, pr->stages = 1 | 2;
+    auto *ub = r.put<CgRecBuf>(CG_REC_UBO);
+    ub->stage = CG_STAGE_FS, ub->index = 0, ub->r = {A(256), 256};
+    auto targets = [&](const CgImage &d) {
+        auto *t = r.put<CgRecTargets>(CG_REC_TARGETS);
+        t->ncolor = 1, t->has_color[0] = 1, t->color[0] = d, t->color_view[0] = view;
+    };
+    targets(before);
+    draw();
+    targets(after);
+    draw();
+
+    // Publish a copied readback only after the first draw is recorded. This
+    // destination is imported and has no entry in the direct writer ledger.
+    static cg::Vk *device;
+    static PFN_vkCmdDraw real_draw;
+    static bool queued;
+    device = v, queued = false;
+    real_draw = cg::vkCmdDraw;
+    cg::vkCmdDraw = +[](VkCommandBuffer cb, uint32_t vertices, uint32_t instances,
+                        uint32_t first, uint32_t first_instance) {
+        real_draw(cb, vertices, instances, first, first_instance);
+        if (!queued) {
+            queued = true;
+            cg::vk_mem_readback_fill(device, A(256), 4, slot + 1, device->batch->fence);
+        }
+    };
+    cg::Batch stats{};
+    const uint64_t skipped = execute_records(be, bt, 1, programs, &stats, true);
+    cg::vkCmdDraw = real_draw;
+    T_CHECK(queued);
+    T_EQ_U64(skipped, 0);
+    T_EQ_U64(stats.import_frame[cg::IF_VIEW_CHECKS], 2);
+    T_EQ_U64(stats.import_frame[cg::IF_VIEW_UNKNOWN], 1);
+    T_EQ_U64(stats.import_frame[cg::IF_VIEW_DIRTY], 1);
+    T_EQ_U64(stats.import_frame[cg::IF_IMAGE_CUTS], 1);
+    const CgRegion pixel{32, 32, 0, 1, 1, 1};
+    uint8_t rgba[4]{};
+    T_CHECK(cg::vk_img_read(v, &before, &view, &pixel, rgba, 4, 4));
+    T_EQ_U64(rgba[0], 0x41);
+    T_CHECK(cg::vk_img_read(v, &after, &view, &pixel, rgba, 4, 4));
+    T_EQ_U64(rgba[0], 0x82);
+    cg::programs_stop(programs);
+    cg::programs_free(programs);
+    be->destroy(v);
+}
+
+void pool_restore_after_clear_test() {
+    CgCoreHost host{nullptr, nullptr, quiet};
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR, cfg.sync_pipelines = 1;
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    cg::ProgramsConfig pc{};
+    pc.sync = 1, pc.build = be->program_build, pc.release = be->program_release, pc.be_self = v;
+    auto *programs = cg::programs_new(pc);
+    be->set_programs(v, programs);
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x48] |= 0xf;
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {tld_c3(0)});
+    CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                         {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+    const uint32_t prog = cg::programs_add(programs, sc, 2);
+    T_CHECK(cg::programs_ready(programs, cg::programs_get(programs, prog), 1));
+
+    CgImage tx = image(), before = image(), after = image();
+    tx.addr = A(2 << 20), after.addr += 65536;
+    tx.levels = 2, tx.linear = 0, tx.size = tx.layer_size = 20 << 10;
+    const CgView view = whole();
+    CgView top_level = view;
+    top_level.levels = 1;
+    cg::Bindless bindless;
+    constexpr uint32_t id = 21;
+    bindless.set_texture(id, &tx, &top_level);
+    memset(mem + (2 << 20), 0x83, tx.size);
+    be->pool_add(v, tx.addr, tx.size, CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY, nullptr);
+    be->pool_add(v, A(0), 4096, 0, nullptr);
+
+    // Allow small buffer updates while refusing both texture mips.
+    const uint64_t staging_size = v->staging_size;
+    v->staging_size = 1024;
+    r.start();
+    const float verts[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    auto *u = r.put<CgRecUpdate>(CG_REC_UPDATE, sizeof verts);
+    u->dst = A(0), u->size = sizeof verts;
+    memcpy(u + 1, verts, sizeof verts);
+    u = r.put<CgRecUpdate>(CG_REC_UPDATE, 8);
+    u->dst = A(256), u->size = sizeof id;
+    memcpy(u + 1, &id, sizeof id);
+    auto *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+    vp->first = 0, vp->n = 1, vp->v[0][2] = vp->v[0][3] = 64;
+    auto *va = r.put<CgRecVattr>(CG_REC_VATTR);
+    va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+    auto *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+    vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+    auto *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+    vb->first = 0, vb->n = 1, vb->r[0] = {A(0), sizeof verts};
+    auto *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    pr->program = prog, pr->stages = 1 | 2;
+    auto *ub = r.put<CgRecBuf>(CG_REC_UBO);
+    ub->stage = CG_STAGE_FS, ub->index = 0, ub->r = {A(256), 256};
+    auto draw_to = [&](const CgImage &d) {
+        auto *t = r.put<CgRecTargets>(CG_REC_TARGETS);
+        t->ncolor = t->has_color[0] = 1, t->color[0] = d, t->color_view[0] = view;
+        draw();
+    };
+    draw_to(before);
+    auto *clear = r.put<CgRecClearImage>(CG_REC_CLEAR_IMAGE);
+    clear->img = tx, clear->view = view, clear->c.f[1] = clear->c.f[3] = 1;
+    draw_to(after);
+    T_EQ_U64(execute_records(be, bindless, 1, programs), 0);
+    v->staging_size = staging_size;
+    T_EQ_U64(v->pool_unready.count(id), 0);
+    auto *texture = cg::vk_img_get(v, &tx, 0);
+    T_CHECK(texture && cg::vk_img_upload_pending(texture, 1));
+    const CgRegion region{32, 32, 0, 1, 1, 1};
+    uint8_t first[4]{}, second[4]{};
+    T_CHECK(cg::vk_img_read(v, &before, &view, &region, first, 4, 4));
+    T_CHECK(cg::vk_img_read(v, &after, &view, &region, second, 4, 4));
+    T_CHECK(first[1] == 0);
+    T_CHECK(second[0] == 0 && second[1] == 255 && second[2] == 0 && second[3] == 255);
+    cg::programs_stop(programs);
+    cg::programs_free(programs);
+    be->destroy(v);
 }
 
 // Rule 9 on the GPU: target A cleared red in a pass of its own, then a draw into B, then A's left half drawn green:
@@ -3991,15 +5281,19 @@ uint64_t submit_nowait(CgCore *c) {
     return cg_core_submit(c, recs, n, 1);
 }
 
-std::atomic<bool> recorder_release, recorder_entered;
+std::atomic<bool> recorder_release, recorder_entered, recorder_tail_release;
 std::vector<uint64_t> recorder_submits;
 std::vector<uint64_t> recorder_signals;
 bool recorder_fail;
+unsigned recorder_unbounded_waits;
 
 VKAPI_ATTR VkResult VKAPI_CALL recorder_end(VkCommandBuffer cb) {
-    if ((uintptr_t)cb == 1) {
-        recorder_entered.store(true, std::memory_order_release);
-        while (!recorder_release.load(std::memory_order_acquire)) plat_sleep_ns(100000);
+    const uintptr_t id = (uintptr_t)cb;
+    if (id <= 2) {
+        if (id == 1) recorder_entered.store(true, std::memory_order_release);
+        const auto &release = id == 1 ? recorder_release : recorder_tail_release;
+        const uint64_t deadline = plat_now_ns() + 2000000000ull;
+        while (!release.load(std::memory_order_acquire) && plat_now_ns() < deadline) plat_sleep_ns(100000);
     }
     return recorder_fail && (uintptr_t)cb == 3 ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
 }
@@ -4007,11 +5301,145 @@ VKAPI_ATTR VkResult VKAPI_CALL recorder_submit(VkQueue, uint32_t n, const VkSubm
     if (n == 1) recorder_submits.push_back(si->pSignalSemaphoreInfos[0].value);
     return VK_SUCCESS;
 }
-VKAPI_ATTR VkResult VKAPI_CALL recorder_wait(VkDevice, const VkSemaphoreWaitInfo *, uint64_t) { return VK_SUCCESS; }
+VKAPI_ATTR VkResult VKAPI_CALL recorder_wait(VkDevice, const VkSemaphoreWaitInfo *, uint64_t ns) {
+    if (ns == UINT64_MAX) {
+        ++recorder_unbounded_waits;
+        plat_sleep_ms(5);
+    }
+    return VK_SUCCESS;
+}
 VKAPI_ATTR VkResult VKAPI_CALL recorder_signal(VkDevice, const VkSemaphoreSignalInfo *info) {
     recorder_signals.push_back(info->value);
     return VK_SUCCESS;
 }
+
+#ifndef __PROSPERO__
+static VkResult retirement_wait_result;
+static unsigned retirement_waits;
+
+VKAPI_ATTR VkResult VKAPI_CALL retirement_poll(VkDevice, VkSemaphore, uint64_t *value) {
+    *value = 0;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL retirement_wait(VkDevice, const VkSemaphoreWaitInfo *, uint64_t ns) {
+    retirement_waits++;
+    if (retirement_wait_result == VK_TIMEOUT) plat_sleep_ns(ns);
+    return retirement_wait_result;
+}
+
+void command_slot_failure_test() {
+    const auto create = cg::vkCreateCommandPool;
+    const auto allocate = cg::vkAllocateCommandBuffers;
+    const auto reset = cg::vkResetCommandPool;
+    const auto begin = cg::vkBeginCommandBuffer;
+    const auto destroy = cg::vkDestroyCommandPool;
+    const auto poll = cg::vkGetSemaphoreCounterValue;
+    static unsigned fail, calls, destroyed;
+    cg::vkCreateCommandPool = +[](VkDevice, const VkCommandPoolCreateInfo *, const VkAllocationCallbacks *,
+                                  VkCommandPool *pool) -> VkResult {
+        T_EQ_U64(++calls, 1);
+        if (fail == 1) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        *pool = (VkCommandPool)(uintptr_t)1;
+        return VK_SUCCESS;
+    };
+    cg::vkAllocateCommandBuffers = +[](VkDevice, const VkCommandBufferAllocateInfo *info, VkCommandBuffer *cb) -> VkResult {
+        T_EQ_U64(++calls, 2);
+        T_CHECK(info->commandPool);
+        if (fail == 2) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        *cb = (VkCommandBuffer)(uintptr_t)1;
+        return VK_SUCCESS;
+    };
+    cg::vkResetCommandPool = +[](VkDevice, VkCommandPool pool, VkCommandPoolResetFlags) -> VkResult {
+        T_EQ_U64(++calls, 3);
+        T_CHECK(pool);
+        return fail == 3 ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
+    };
+    cg::vkBeginCommandBuffer = +[](VkCommandBuffer cb, const VkCommandBufferBeginInfo *) -> VkResult {
+        T_EQ_U64(++calls, 4);
+        T_CHECK(cb);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    };
+    cg::vkDestroyCommandPool = +[](VkDevice, VkCommandPool pool, const VkAllocationCallbacks *) {
+        T_CHECK(pool);
+        ++destroyed;
+    };
+    cg::vkGetSemaphoreCounterValue = +[](VkDevice, VkSemaphore, uint64_t *value) -> VkResult {
+        *value = 1;
+        return VK_SUCCESS;
+    };
+    const CgCoreConfig cfg{};
+    for (bool reuse : {false, true}) {
+        for (fail = reuse ? 3 : 1; fail <= 4; ++fail) {
+            cg::Vk v{};
+            v.cfg = &cfg;
+            v.strict_import = true;
+            v.host.log = quiet;
+            calls = reuse ? 2 : 0;
+            destroyed = 0;
+            if (reuse) {
+                v.seq_tl = (VkSemaphore)(uintptr_t)1;
+                auto &cmd = v.cmds.emplace_back();
+                cmd.seq = 1;
+                cmd.pool = (VkCommandPool)(uintptr_t)1;
+                cmd.cb = (VkCommandBuffer)(uintptr_t)1;
+            }
+            cg::vk_cmd_begin(&v);
+            T_EQ_U64(calls, fail);
+            T_EQ_U64(destroyed, !reuse && fail > 1);
+            T_EQ_U64(v.cmds.size(), reuse);
+            T_CHECK(!v.cur_cb && v.cur_cmd == -1);
+            T_CHECK(v.submit_error.load() == VK_ERROR_OUT_OF_HOST_MEMORY);
+            T_CHECK(cg::vk_submit_terminal(&v));
+        }
+    }
+    cg::vkCreateCommandPool = create;
+    cg::vkAllocateCommandBuffers = allocate;
+    cg::vkResetCommandPool = reset;
+    cg::vkBeginCommandBuffer = begin;
+    cg::vkDestroyCommandPool = destroy;
+    cg::vkGetSemaphoreCounterValue = poll;
+}
+
+void retirement_failure_test() {
+    const auto poll = cg::vkGetSemaphoreCounterValue;
+    const auto wait = cg::vkWaitSemaphores;
+    cg::vkGetSemaphoreCounterValue = retirement_poll;
+    cg::vkWaitSemaphores = retirement_wait;
+    for (VkResult result : {VK_TIMEOUT, VK_ERROR_OUT_OF_HOST_MEMORY}) {
+        cg::Vk v{};
+        v.submitted = 1;
+        v.strict_import = true;
+        v.retire_timeout_ns = UINT64_C(25000000);
+        const uint64_t free_gen = v.mem_free_gen;
+        cg::PoolBuf pool{};
+        pool.addr = 4096, pool.size = 4096, pool.kind = cg::POOL_IMPORTED;
+        pool.buf = (VkBuffer)(uintptr_t)1;
+        pool.discard_pin = (PlatDiscardPin *)(uintptr_t)1;
+        v.pools.push_back(pool);
+        v.retired_pools.push_back({pool, 1, false, {}, {}});
+        v.cur_cb = (VkCommandBuffer)(uintptr_t)1;
+        v.cur_cmd = 0;
+        retirement_wait_result = result;
+        retirement_waits = 0;
+        const uint64_t start = plat_now_ns();
+        cg::vk_mem_pool_remove(&v, pool.addr, 1);
+        T_CHECK(plat_now_ns() - start < UINT64_C(1000000000));
+        T_CHECK(retirement_waits >= 1);
+        if (result != VK_TIMEOUT) T_EQ_U64(retirement_waits, 1);
+        T_CHECK(cg::vk_submit_terminal(&v));
+        T_CHECK(v.submit_error.load() == result);
+        T_EQ_U64(cg::vk_mem_flush_midbatch(&v), 0);
+        cg::vk_mem_reclaim_pools(&v, 1);
+        T_EQ_U64(v.pools.size(), 1);
+        T_EQ_U64(v.retired_pools.size(), 1);
+        T_CHECK(v.pools.front().buf == pool.buf && v.pools.front().discard_pin == pool.discard_pin);
+        T_EQ_U64(v.mem_free_gen, free_gen);
+    }
+    cg::vkGetSemaphoreCounterValue = poll;
+    cg::vkWaitSemaphores = wait;
+}
+#endif
 
 void submit_recorder_handoff_test() {
     auto end = cg::vkEndCommandBuffer;
@@ -4022,10 +5450,11 @@ void submit_recorder_handoff_test() {
     cg::vkQueueSubmit2 = recorder_submit;
     cg::vkWaitSemaphores = recorder_wait;
     cg::vkSignalSemaphore = recorder_signal;
-    recorder_release = false, recorder_entered = false;
+    recorder_release = false, recorder_entered = false, recorder_tail_release = false;
     recorder_fail = true;
     recorder_submits.clear();
     recorder_signals.clear();
+    recorder_unbounded_waits = 0;
 
     cg::Cmd parts[5];
     for (unsigned i = 0; i < 5; i++) {
@@ -4035,18 +5464,33 @@ void submit_recorder_handoff_test() {
     }
     cg::Vk v{};
     v.mem_mode = CG_MEM_MIRROR;
+    v.pool_sets.resize(3);
+    v.pool_targeted_drain = true;
+    v.retire_timeout_ns = 1000000;
+    parts[0].pool_bindings = 1;
+    parts[1].pool_bindings = 2;
     plat_mutex_init(&v.qlock);
     set_env("CG_VK_ASYNC_SUBMIT", nullptr);
+    const char *depth_env = getenv("CG_VK_ASYNC_SUBMIT_DEPTH");
+    const std::string saved_depth = depth_env ? depth_env : "";
+    set_env("CG_VK_ASYNC_SUBMIT_DEPTH", "2");
     cg::vk_submit_start(&v);
+    set_env("CG_VK_ASYNC_SUBMIT_DEPTH", saved_depth.empty() ? nullptr : saved_depth.c_str());
     T_CHECK(v.submit_recorder);
     if (v.submit_recorder) {
         cg::vk_submit_part(&v, parts[0], 0, false);
         for (unsigned i = 0; i < 2000 && !recorder_entered.load(std::memory_order_acquire); ++i) plat_sleep_ms(1);
         T_CHECK(recorder_entered.load(std::memory_order_acquire));
         cg::vk_submit_part(&v, parts[1], 1, false);
-        T_CHECK(recorder_submits.empty());   // the blocked end has not called the driver
+        T_EQ_U64(v.pool_sets[0].recorder_use, 1);
+        T_EQ_U64(v.pool_sets[1].recorder_use, 2);
+        cg::vk_submit_drain_pool(&v, v.pool_sets[2]);
+        T_EQ_U64(v.issued_part.load(), 0);
         recorder_release.store(true, std::memory_order_release);
-        cg::vk_submit_drain(&v);
+        cg::vk_submit_drain_pool(&v, v.pool_sets[0]);
+        T_EQ_U64(v.issued_part.load(), 1);
+        recorder_tail_release.store(true, std::memory_order_release);
+        cg::vk_submit_drain_pool(&v, v.pool_sets[1]);
         T_CHECK((recorder_submits == std::vector<uint64_t>{1, 2}));
         cg::vk_submit_part(&v, parts[2], 0, false);
         cg::vk_submit_part(&v, parts[3], 2, false);
@@ -4062,6 +5506,7 @@ void submit_recorder_handoff_test() {
         T_EQ_U64(cg::vk_submit_completed(&v, 3), 3);
         T_CHECK((recorder_submits == std::vector<uint64_t>{1, 2, 5}));
         T_CHECK((recorder_signals == std::vector<uint64_t>{3, 4, 2}));
+        T_EQ_U64(recorder_unbounded_waits, 2);
         cg::vk_device_lost(&v, VK_ERROR_DEVICE_LOST);
         T_CHECK(cg::vk_submit_failed(&v, 0));
         T_CHECK(!cg::vk_submit_failed(&v, 3));
@@ -4077,6 +5522,19 @@ void submit_recorder_handoff_test() {
     parts[1].seq = 1;
     cg::vk_submit_part(&inline_device, parts[1], 1, false);
     T_EQ_U64(recorder_submits.back(), 1);
+
+    cg::Vk imported{};
+    imported.mem_mode = CG_MEM_IMPORT;
+    imported.strict_import = true;
+    plat_mutex_init(&imported.qlock);
+    set_env("CG_VK_ASYNC_SUBMIT", "1");
+    set_env("CG_VK_ASYNC_IMPORT_PARTS", nullptr);
+    cg::vk_submit_start(&imported);
+    T_CHECK(!imported.submit_recorder);
+    parts[1].seq = 1;
+    cg::vk_submit_part(&imported, parts[1], 1, false);
+    T_EQ_U64(imported.issued_part.load(), 1);
+    set_env("CG_VK_ASYNC_SUBMIT", "0");
     cg::vkEndCommandBuffer = end;
     cg::vkQueueSubmit2 = submit;
     cg::vkWaitSemaphores = wait;
@@ -4085,6 +5543,37 @@ void submit_recorder_handoff_test() {
 
 // Reuse the input buffer immediately and put more batches through than there
 // are command and descriptor rings. A later copy observes the earlier update.
+#ifndef __PROSPERO__
+static PlatEvent import_issue_entered, import_issue_release;
+static VkResult import_issue_result;
+static unsigned import_issue_entries;
+
+VKAPI_ATTR VkResult VKAPI_CALL import_recorder_end(VkCommandBuffer) { return VK_SUCCESS; }
+
+VKAPI_ATTR VkResult VKAPI_CALL stalled_import_submit(VkQueue, uint32_t, const VkSubmitInfo2 *, VkFence) {
+    ++import_issue_entries;
+    plat_event_set(&import_issue_entered);
+    plat_event_wait_ns(&import_issue_release, 2000000000);
+    return import_issue_result;
+}
+
+#endif
+
+static PFN_vkQueueSubmit2 import_real_submit;
+static VkSemaphore import_gate, import_batch_marker;
+VKAPI_ATTR VkResult VKAPI_CALL gated_import_submit(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence) {
+    if (count != 1 || submits->waitSemaphoreInfoCount || submits->signalSemaphoreInfoCount != 2 ||
+        submits->pSignalSemaphoreInfos[1].semaphore != import_batch_marker)
+        return import_real_submit(queue, count, submits, fence);
+    const VkSemaphoreSubmitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, import_gate, 1,
+                                        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+    VkSubmitInfo2 blocked = *submits;
+    blocked.waitSemaphoreInfoCount = 1;
+    blocked.pWaitSemaphoreInfos = &wait;
+    return import_real_submit(queue, count, &blocked, fence);
+}
+
+
 void submit_recorder_test(bool enable) {
     set_env("CG_VK_ASYNC_SUBMIT", enable ? "1" : "0");
     CgCore *c = make_mem(CG_MEM_MIRROR, 0, written);
@@ -4134,15 +5623,16 @@ VKAPI_ATTR void VKAPI_CALL hold_encode(VkCommandBuffer cb, VkBuffer dst, VkDevic
 
 void encode_snapshot_test(bool enable, bool journal = false) {
     const bool deferred = enable && !journal;
-    set_env("CG_VK_ASYNC_ENCODE", enable ? "1" : "0");
-    set_env("CG_VK_ASYNC_SUBMIT", journal ? "1" : "0");
-    alignas(65536) static uint8_t journal_mem[MEM_BYTES];
     uint8_t *const saved_mem = mem;
     if (journal) {
-        mem = journal_mem;
+        auto *guest = static_cast<uint8_t *>(mirror_guest_memory(MEM_BYTES));
+        if (!guest) return;
+        mem = guest;
         plat_mark_host_enable(PLAT_WIN_DEFAULT_SPAN);
         plat_mirror_enable(1);
     }
+    set_env("CG_VK_ASYNC_ENCODE", enable ? "1" : "0");
+    set_env("CG_VK_ASYNC_SUBMIT", journal ? "1" : "0");
     CgCore *c = make_mem(CG_MEM_MIRROR, 0, written, journal);
     T_CHECK(c);
     if (!c) {
@@ -4217,7 +5707,373 @@ void encode_snapshot_test(bool enable, bool journal = false) {
            journal ? "with exact MIRROR writes" : enable ? "on" : "off");
 }
 
+// A page mark reaches its overlapping guest views without giving up rendered subresources.
+void import_image_mark_fanout_test() {
+    cg::Vk v{};
+    v.mem_mode = CG_MEM_IMPORT;
+    v.strict_import = true;
+    cg::PoolBuf pool{};
+    pool.addr = 0x10000;
+    pool.size = 65536;
+    pool.cpu_visible = 1;
+    pool.kind = cg::POOL_IMPORTED;
+    v.pools.push_back(pool);
+    cg::Img left{}, right{};
+    left.d = image();
+    left.d.addr = pool.addr;
+    left.d.size = 32768;
+    left.d.linear = 0;
+    left.d.levels = 2;
+    left.layers = 1;
+    left.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+    left.gpu_written = 1;
+    left.gpu_levels = 3;
+    left.owned = std::make_unique<std::vector<cg::Img::Owned>>();
+    left.owned->push_back({0, 0, 1, 0, nullptr});
+    left.owned->push_back({1, 0, 2, 0, nullptr});
+    right.d.addr = pool.addr + 4080, right.d.size = 32;
+    v.imgs.emplace(1, &left);
+    v.imgs.emplace(2, &right);
+    struct Marks { uint64_t page; int polls; } marks{pool.addr, 0};
+    v.host.user = &marks;
+    v.host.written = [](void *user, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) -> uint64_t {
+        auto &m = *static_cast<Marks *>(user);
+        ++m.polls;
+        if (!max || m.page < addr || m.page >= addr + size) return 0;
+        pages[0] = m.page;
+        m.page = 0;
+        return 1;
+    };
+    cg::vk_img_collect_marks(&v);
+    T_EQ_U64(marks.polls, 1);
+    T_CHECK(left.dirty && right.dirty && !marks.page);
+    T_CHECK((*left.owned)[0].changed && !(*left.owned)[1].changed);
+    T_EQ_U64(left.gpu_levels, 3);
+    left.dirty = right.dirty = 0;
+    cg::vk_img_collect_marks(&v);
+    T_CHECK(!left.dirty && !right.dirty && marks.polls == 2);
+
+    // A renderer writeback invalidates other views of storage without overruling an image's GPU-owned level.
+    cg::LevelLayout mip;
+    T_CHECK(cg::level_layout(&left.d, 1, &mip));
+    cg::vk_img_mark_storage(&v, left.d.addr + mip.offset, mip.size, cg::TEX_WRITEBACK, &right);
+    T_CHECK(!left.dirty && left.gpu_levels == 3);
+
+    // A precise fill and a later shader write to the whole pool share one part marker.
+    cg::vk_mem_import_written(&v, &v.pools[0], pool.addr, 16);
+    T_EQ_U64(left.gpu_levels, 3);
+    T_CHECK(!right.dirty);
+    cg::vk_mem_import_written(&v, &v.pools[0]);
+    T_EQ_U64(v.import_write_epoch, 1);
+    T_CHECK(right.dirty && left.dirty && left.gpu_levels == 3 && !(*left.owned)[1].changed);
+    right.dirty = 0;
+    cg::vk_mem_import_written(&v, &v.pools[0], right.d.addr, 1);
+    T_CHECK(right.dirty && left.dirty);
+}
+
+
+static void import_copy_coverage_test() {
+    cg::WritebackPages pages;
+    const uint64_t first = 53, base = first << cg::WritebackPages::shift;
+    uint64_t collide = first + 1;
+    while (pages.bucket(first) != pages.bucket(collide)) ++collide;
+    const uint64_t second = collide << cg::WritebackPages::shift;
+    pages.add(first, base + 4095, base + 4097, false);
+    T_CHECK(pages.hits(first, base, base + 1));
+    T_CHECK(pages.hits(first, base + 4096, base + 4097));
+    T_CHECK(!pages.hits(first, base + 8192, base + 8193));
+    pages.add(collide, second, second + 1, false);
+    T_CHECK(pages.hits(collide, second + 8192, second + 8193));
+    pages.clear(first);
+    // A colliding granule cannot publish incomplete coverage after its slot becomes free.
+    pages.add(collide, second + 4096, second + 4097, true);
+    T_CHECK(pages.hits(collide, second, second + 1));
+    pages.clear(collide);
+    pages.add(collide, second + 4096, second + 4097, false);
+    T_CHECK(!pages.hits(collide, second, second + 1));
+    T_CHECK(pages.hits(collide, second + 4096, second + 4097));
+}
+
+
+
+
+
+
+void import_texture_consumer_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED || v->pool_sets.empty()) {
+        puts("t_core_vk: IMPORT texture consumer skipped (no imported bindless pools)");
+        be->destroy(v);
+        return;
+    }
+    v->strict_import = v->incremental_writeback = true;
+    auto d = image(), unused = d;
+    unused.addr += 65536;
+    memset(mem + IMG_OFF, 0x17, d.size);
+    memset(mem + IMG_OFF + 65536, 0xb3, unused.size);
+    CgView view = whole();
+    cg::Bindless bt;
+    bt.set_texture(12, &d, &view);
+    bt.set_texture(13, &unused, &view);
+    cg::Batch batch{};
+    batch.fence = 1;
+    v->batch = &batch;
+    cg::vk_cmd_begin(v);
+    const std::vector<uint32_t> none, selected = {12};
+    cg::vk_pool_sync(v, v->cur_cb, bt, &none);
+    auto *im = v->pool_img[12], *other = v->pool_img[13];
+    T_CHECK(im && other);
+    if (im && other) {
+        T_CHECK(im->dirty == 2 && other->dirty == 2);
+        T_CHECK(v->pool_unready.empty());
+        T_CHECK(v->import_geometry_pending());  // no unretired GPU writer is needed to defer the pre-step
+        memset(mem + IMG_OFF + 65536, 0x72, unused.size / 2);
+        cg::vk_mem_readback_fill(v, d.addr, 4, 0x42424242, batch.fence);
+        cg::vk_pool_sync(v, v->cur_cb, bt, &selected);
+        T_CHECK(!im->dirty && other->dirty == 2);
+        T_EQ_U64(v->seq_submitted, 1);  // finish the readback in the part that produced it
+    }
+    T_EQ_U64(cg::vk_cmd_submit(v, batch.fence, true), VK_SUCCESS);
+    v->batch = nullptr;
+    if (im && other) {
+        CgRegion region = {0, 0, 0, 64, 64, 1};
+        std::vector<uint8_t> pixels(d.size);
+        T_CHECK(cg::vk_img_read(v, &d, &view, &region, pixels.data(), 256, d.size, false));
+        T_EQ_U64(pixels[0], 0x42);
+        T_EQ_U64(pixels[4], 0x17);
+
+        // A possible writer may touch as few as four bytes. Seed only the intersecting owner.
+        std::fill(pixels.begin(), pixels.end(), 0x65);
+        T_CHECK(cg::vk_img_restore(v, &d, 1, pixels.data(), d.size));
+        T_CHECK(cg::vk_img_restore(v, &unused, 1, pixels.data(), unused.size));
+        cg::vk_img_gpu_wrote(v, im, 0);
+        cg::vk_img_gpu_wrote(v, other, 0);
+        T_CHECK(cg::vk_img_import_seed(v, {{d.addr + 8, 4}}));
+        T_CHECK(!cg::vk_img_import_has_owner(v, d.addr, d.size));
+        T_CHECK(cg::vk_img_import_has_owner(v, unused.addr, unused.size));
+        cg::vk_cmd_begin(v);
+        const auto &pool = v->pools[0];
+        cg::vkCmdFillBuffer(v->cur_cb, pool.buf, d.addr - pool.addr + 8, 4, 0x36363636);
+        cg::vk_mem_import_written(v, &pool, d.addr, d.size, true);
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im));
+        T_EQ_U64(cg::vk_cmd_submit(v, 3, true), VK_SUCCESS);
+        T_CHECK(cg::vk_img_read(v, &d, &view, &region, pixels.data(), 256, d.size, false));
+        T_EQ_U64(pixels[4], 0x65);
+        T_EQ_U64(pixels[8], 0x36);
+        T_EQ_U64(pixels[12], 0x65);
+    }
+    be->destroy(v);
+}
+
+void import_split_image_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    cfg.astc = 1;
+    uint64_t mark = 0;
+    CgCoreHost host{&mark, [](void *u, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) -> uint64_t {
+        auto &page = *static_cast<uint64_t *>(u);
+        if (!max || page < addr || page - addr >= size) return 0;
+        pages[0] = page;
+        page = 0;
+        return 1;
+    }, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), 65536, CG_POOL_CPU_VISIBLE, nullptr);
+    v->strict_import = true;
+    const uint64_t va = 0x6f00000000ull;
+    cg::VirtMap map;
+    map.pool_add(va, 65536, CG_POOL_VIRTUAL);
+    map.map({va, A(0), 8192});
+    map.map({va + 8192, A(16384), 8192});
+    be->pool_map(v, &map, va, 16384);
+    memset(mem, 0x31, 8192);
+    memset(mem + 16384, 0x52, 8192);
+    memset(mem + 32768, 0x73, 8192);
+    CgImage d = image();
+    d.addr = va;
+    CgView vw = whole();
+    CgRegion region = {0, 0, 0, 64, 64, 1};
+    auto *im = cg::vk_img_get(v, &d, 0);
+    T_CHECK(im && im->runs && im->runs->size() == 2);
+    if (im) {
+        uint8_t px[16384];
+        auto check = [&](uint64_t fence, uint8_t top, uint8_t bottom) {
+            cg::vk_cmd_begin(v);
+            T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im));
+            T_EQ_U64(cg::vk_cmd_submit(v, fence, true), VK_SUCCESS);
+            T_CHECK(be->read_image(v, &d, &vw, &region, px, 256, sizeof px));
+            T_CHECK(std::all_of(px, px + 8192, [top](uint8_t b) { return b == top; }));
+            T_CHECK(std::all_of(px + 8192, px + sizeof px, [bottom](uint8_t b) { return b == bottom; }));
+        };
+        check(1, 0x31, 0x52);
+        // A contiguous alias over an unchanged run must retire before the newer split image.
+        CgImage alias = image();
+        alias.addr = A(0), alias.width = alias.height = 16, alias.stride = 64, alias.size = alias.layer_size = 1024;
+        if (auto *older = cg::vk_img_get(v, &alias, 0)) {
+            memset(px, 0x44, 1024);
+            T_CHECK(cg::vk_img_restore(v, &alias, 1, px, 1024));
+            cg::vk_img_gpu_wrote(v, older, 0);
+        } else T_CHECK(false);
+        memset(px, 0x65, sizeof px);
+        T_CHECK(cg::vk_img_restore(v, &d, 1, px, sizeof px));
+        cg::vk_img_gpu_wrote(v, im, 0);
+        map.map({va + 8192, A(32768), 8192});
+        be->pool_map(v, &map, va + 8192, 8192);
+        check(2, 0x65, 0x73);
+        cg::vk_img_write_back(v, A(0), 1);
+        T_EQ_U64(mem[0], 0x65);
+        memset(px, 0xb5, sizeof px);
+        T_CHECK(cg::vk_img_restore(v, &d, 1, px, sizeof px));
+        cg::vk_img_gpu_wrote(v, im, 0);
+        memset(mem + 32768, 0x94, 4096);
+        mark = A(32768);
+        cg::vk_img_collect_marks(v);
+        T_CHECK(im->dirty && !mark);
+        cg::vk_cmd_begin(v);
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im));
+        T_EQ_U64(cg::vk_cmd_submit(v, 3, true), VK_SUCCESS);
+        T_CHECK(be->read_image(v, &d, &vw, &region, px, 256, sizeof px));
+        T_EQ_U64(px[0], 0xb5);
+        T_EQ_U64(px[8192], 0x94);
+        T_EQ_U64(px[12288], 0xb5);
+        T_CHECK(!im->wb_stale);
+
+        memset(px, 0xb5, sizeof px);
+        T_CHECK(cg::vk_img_restore(v, &d, 1, px, sizeof px));
+        cg::vk_img_gpu_wrote(v, im, 0);
+        cg::vk_img_write_back(v, A(32768), 1);
+        T_CHECK(!im->wb_stale);
+        T_EQ_U64(mem[0], 0xb5);
+        T_EQ_U64(mem[32768], 0xb5);
+        T_EQ_U64(mem[16384], 0x65);
+
+        if (!v->pools.empty() && v->pools[0].kind == cg::POOL_IMPORTED) {
+            T_CHECK(cg::vk_img_restore(v, &d, 1, px, sizeof px));
+            cg::Batch batch{};
+            batch.fence = 4;
+            v->batch = &batch;
+            cg::vk_cmd_begin(v);
+            cg::vk_img_gpu_wrote(v, im, 0);
+            const auto &pool = v->pools[0];
+            cg::vkCmdFillBuffer(v->cur_cb, pool.buf, A(0) - pool.lo, 4, 0xdededede);
+            cg::vk_mem_import_written(v, &pool, A(0), 4);
+            T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im));
+            T_EQ_U64(cg::vk_cmd_submit(v, batch.fence, true), VK_SUCCESS);
+            v->batch = nullptr;
+            T_CHECK(be->read_image(v, &d, &vw, &region, px, 256, sizeof px));
+            T_EQ_U64(px[0], 0xde);
+            T_EQ_U64(px[4], 0xb5);
+            T_EQ_U64(px[12288], 0xb5);
+        } else puts("t_core_vk: exact fill merge skipped (no host import)");
+
+        CgRegion edge = {0, 31, 0, 64, 2, 1};
+        memset(px, 0xc6, 256);
+        memset(px + 256, 0xd7, 256);
+        T_CHECK(cg::vk_img_virtual_texels(v, &d, &vw, &edge, px, 256, 512, true));
+        T_EQ_U64(mem[8192 - 1], 0xc6);
+        T_EQ_U64(mem[32768], 0xd7);
+        T_CHECK(be->read_image(v, &d, &vw, &edge, px, 256, 512));
+        T_EQ_U64(px[0], 0xc6);
+        T_EQ_U64(px[256], 0xd7);
+
+        // Admit the native edit, then validate a possibly written split image with identical backing.
+        uint64_t fence = v->submitted + 1;
+        cg::vk_cmd_begin(v);
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im));
+        T_EQ_U64(cg::vk_cmd_submit(v, fence, true), VK_SUCCESS);
+        cg::vk_img_mark_storage(v, A(32768), 4, cg::TEX_SHADER);
+        cg::Batch verify{};
+        verify.fence = ++fence;
+        v->batch = &verify;
+        cg::vk_cmd_begin(v);
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im));
+        T_EQ_U64(verify.texture_upload_bytes, 0);
+        T_EQ_U64(verify.texture_unchanged, 1);
+        T_EQ_U64(cg::vk_cmd_submit(v, fence, true), VK_SUCCESS);
+        v->batch = nullptr;
+    }
+
+    CgImage astc{};
+    astc.addr = va + 8192 - 512;
+    astc.size = astc.layer_size = 1024;
+    astc.width = astc.height = 4, astc.depth = 2;
+    astc.layers = astc.levels = 1;
+    astc.format = 0x79, astc.target = 2;
+    const CgRegion blocks{0, 0, 0, 4, 4, 2};
+    uint8_t raw[32], got[32];
+    memset(raw, 0x41, 16);
+    memset(raw + 16, 0x92, 16);
+    T_CHECK(cg::vk_img_virtual_texels(v, &astc, &vw, &blocks, raw, 16, 16, true));
+    static PFN_vkGetPhysicalDeviceFormatProperties format_properties;
+    format_properties = cg::vkGetPhysicalDeviceFormatProperties;
+    cg::vkGetPhysicalDeviceFormatProperties = +[](VkPhysicalDevice pd, VkFormat format, VkFormatProperties *props) {
+        format_properties(pd, format, props);
+        if (format == VK_FORMAT_ASTC_4x4_UNORM_BLOCK) props->optimalTilingFeatures = 0;
+    };
+    auto *cached = cg::vk_img_get(v, &astc, 0);
+    cg::vkGetPhysicalDeviceFormatProperties = format_properties;
+    T_CHECK(cached && cached->astc_bw && cached->runs && cached->runs->size() == 2);
+    T_CHECK(be->read_image(v, &astc, &vw, &blocks, got, 16, 16));
+    T_CHECK(!memcmp(raw, got, sizeof raw));
+    const size_t count = v->imgs.size();
+    v->frame_seq += 2;
+    T_CHECK(cg::vk_img_evict(v, UINT64_MAX, 1));
+    T_CHECK(v->imgs.size() < count);
+
+    // A's last write is newer than B, but its first mip must reach their shared backing first.
+    CgImage a = image();
+    a.addr = A(49152), a.width = 16, a.height = 8, a.linear = 0, a.levels = 2;
+    a.size = a.layer_size = 1024;
+    CgImage b = a;
+    b.width = 8, b.levels = 1, b.linear = 1, b.stride = 32, b.size = b.layer_size = 256;
+    auto *ai = cg::vk_img_get(v, &a, 0);
+    auto *bi = cg::vk_img_get(v, &b, 0);
+    T_CHECK(ai && bi && ai != bi);
+    if (ai && bi) {
+        uint8_t contents[512];
+        memset(contents, 0x11, sizeof contents);
+        T_CHECK(cg::vk_img_restore(v, &a, 1, contents, sizeof contents));
+        cg::vk_img_gpu_wrote(v, ai, 0);
+        memset(contents, 0x22, sizeof contents);
+        T_CHECK(cg::vk_img_restore(v, &b, 1, contents, 256));
+        cg::vk_img_gpu_wrote(v, bi, 0);
+        memset(contents, 0x33, sizeof contents);
+        T_CHECK(cg::vk_img_restore(v, &a, 2, contents, 128));
+        cg::vk_img_gpu_wrote(v, ai, 1);
+        cg::vk_img_write_back(v, a.addr, a.size);
+        T_EQ_U64(mem[49152], 0x22);
+        T_EQ_U64(mem[49152 + 512], 0x33);
+
+        memset(contents, 0x44, sizeof contents);
+        T_CHECK(cg::vk_img_restore(v, &b, 1, contents, 256));
+        cg::vk_img_gpu_wrote(v, bi, 0);
+        memset(contents, 0x55, sizeof contents);
+        T_CHECK(cg::vk_img_restore(v, &a, 1, contents, sizeof contents));
+        cg::vk_img_gpu_wrote(v, ai, 0);
+        cg::vk_img_write_back(v, a.addr + 384, 1);
+        T_EQ_U64(mem[49152], 0x55);
+        cg::vk_img_write_back(v, a.addr, 1);
+        T_EQ_U64(mem[49152], 0x55);
+    }
+    be->destroy(v);
+}
+
 // A directly backed pool returns its pages only after the GPU's writes reach them.
+
 void import_pool_remove_after_test() {
     CgCore *c = make_mem(CG_MEM_IMPORT, 0, written);
     T_CHECK(c != nullptr);
@@ -4716,7 +6572,7 @@ void upload_readback_range_test() {
     cg::vk_cmd_begin(v);
     mem[4096 + 10] = 0xee;
 
-    observed_timeline = v->timeline;
+    observed_timeline = v->seq_tl;
     observed_wait = 0;
     staging_wait = cg::vkWaitSemaphores;
     saved_poll = cg::vkGetSemaphoreCounterValue;
@@ -4732,6 +6588,150 @@ void upload_readback_range_test() {
     T_EQ_U64(mem[8192], 0);
     cg::vk_mem_readback_drain(v, 2, cg::ReadbackScope::ThroughBatch);
     T_EQ_U64(mem[8192], 0x11);
+    T_EQ_U64(cg::vk_cmd_submit(v, 0, true), VK_SUCCESS);
+    be->destroy(v);
+}
+
+uint64_t *readback_store;
+constexpr uint64_t readback_store_value = 0xf1e2d3c4b5a69788ull;
+
+VKAPI_ATTR VkResult VKAPI_CALL store_during_readback_wait(VkDevice device, const VkSemaphoreWaitInfo *info,
+                                                        uint64_t timeout) {
+    if (readback_store) {
+        __atomic_store_n(readback_store, readback_store_value, __ATOMIC_RELAXED);
+        readback_store = nullptr;
+    }
+    return observe_wait(device, info, timeout);
+}
+
+void upload_readback_gpu_order_test(bool mixed) {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
+    std::string overlap_event;
+    const auto clean = +[](void *, uint64_t, uint64_t, uint64_t *, uint64_t) { return uint64_t{0}; };
+    CgCoreHost host = {&overlap_event, mixed ? write_one_page : clean, [](void *user, const char *line) {
+        if (strstr(line, "pool upload-readback-wait")) *static_cast<std::string *>(user) = line;
+    }};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    if (!v->seq_tl) { be->destroy(v); return; }
+    v->readback_gpu_order = true;
+    v->diag_pools = true;
+    constexpr uint64_t offset = 4096 + 64;
+    memset(mem, 0, 8192);
+    be->pool_add(v, A(0), 8192, CG_POOL_CPU_VISIBLE, nullptr);
+    cg::vk_cmd_begin(v);
+    const cg::PoolBuf *p = cg::vk_mem_buf(v, A(0), 8192);
+    T_CHECK(p && p->buf);
+    if (!p || !p->buf) { be->destroy(v); return; }
+    const uint64_t size = mixed ? 4 : 16;
+    cg::vk_barrier_all(v->cur_cb);
+    cg::vkCmdFillBuffer(v->cur_cb, p->buf, offset, size, 0x44444444);
+    cg::vk_mem_readback_fill(v, A(offset), size, 0x44444444, 1, p->buf);
+    T_EQ_U64(cg::vk_cmd_submit(v, 1, true), VK_SUCCESS);
+    v->submitted = 1;
+    cg::vk_cmd_begin(v);
+    be->written(v, A(offset), mixed ? 8 : size, false);
+
+    observed_timeline = v->seq_tl;
+    observed_wait = 0;
+    staging_wait = cg::vkWaitSemaphores;
+    saved_poll = cg::vkGetSemaphoreCounterValue;
+    if (mixed) readback_store = reinterpret_cast<uint64_t *>(mem + offset);
+    cg::vkWaitSemaphores = store_during_readback_wait;
+    cg::vkGetSemaphoreCounterValue = hide_readback_progress;
+    T_CHECK(cg::vk_mem_upload(v, v->cur_cb));
+    T_EQ_U64(observed_wait, mixed ? 1 : 0);
+    T_EQ_U64(p->diag_initial_bytes, 8192);
+    T_EQ_U64(p->diag_waits, mixed ? 1 : 0);
+    if (mixed) {
+        T_CHECK(!readback_store);
+        readback_store = nullptr;
+        T_EQ_U64(p->diag_mirror_bytes, 4096 + 8);
+        T_CHECK(overlap_event.find("overlap=") != std::string::npos);
+    } else {
+        T_CHECK(overlap_event.empty());
+        T_EQ_U64(p->diag_mirror_bytes, 0);
+        T_EQ_U64(mem[offset], 0);
+        T_CHECK(cg::vk_mem_readback_cpu(v, A(offset), 4));
+        T_EQ_U64(observed_wait, 1);
+        T_EQ_U64(mem[offset], 0x44);
+    }
+    cg::vkGetSemaphoreCounterValue = saved_poll;
+    cg::vkWaitSemaphores = staging_wait;
+
+    cg::Alloc read;
+    const VkBuffer dst = cg::vk_buffer(v, 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &read);
+    T_CHECK(dst);
+    if (dst) {
+        cg::vk_barrier_all(v->cur_cb);
+        const VkBufferCopy copy{offset, 0, 16};
+        cg::vkCmdCopyBuffer(v->cur_cb, p->buf, dst, 1, &copy);
+    }
+    T_EQ_U64(cg::vk_cmd_submit(v, 2, true), VK_SUCCESS);
+    v->submitted = 2;
+    T_EQ_U64(cg::vk_wait(v, 2, "test_gpu_order"), VK_SUCCESS);
+    if (dst) {
+        uint64_t word;
+        memcpy(&word, read.map, sizeof word);
+        T_EQ_U64(word, mixed ? readback_store_value : 0x4444444444444444ull);
+        cg::vkDestroyBuffer(v->dev, dst, nullptr), cg::vk_free(v, &read);
+    }
+    be->destroy(v);
+}
+
+void cpu_readback_newest_writer_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
+    CgCoreHost host = {nullptr, [](void *, uint64_t, uint64_t, uint64_t *, uint64_t) { return uint64_t{0}; }, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    if (!v->seq_tl) { be->destroy(v); return; }
+    v->readback_gpu_order = true;
+    memset(mem, 0, 8192);
+    be->pool_add(v, A(0), 8192, CG_POOL_CPU_VISIBLE, nullptr);
+    const cg::PoolBuf *p = cg::vk_mem_buf(v, A(0), 8192);
+    T_CHECK(p && p->buf);
+    if (!p || !p->buf) { be->destroy(v); return; }
+    for (uint64_t fence = 1; fence <= 2; ++fence) {
+        cg::vk_cmd_begin(v);
+        const uint32_t value = fence == 1 ? 0x11111111 : 0x22222222;
+        const uint64_t offset = fence == 1 ? 4088 : 4096, size = fence == 1 ? 16 : 4;
+        cg::vk_barrier_all(v->cur_cb);
+        cg::vkCmdFillBuffer(v->cur_cb, p->buf, offset, size, value);
+        cg::vk_mem_readback_fill(v, A(offset), size, value, fence, p->buf);
+        T_EQ_U64(cg::vk_cmd_submit(v, fence, true), VK_SUCCESS);
+        v->submitted = fence;
+    }
+    cg::vk_cmd_begin(v);
+    be->written(v, A(4088), 8, false);
+    observed_timeline = v->seq_tl;
+    observed_wait = 0;
+    staging_wait = cg::vkWaitSemaphores;
+    saved_poll = cg::vkGetSemaphoreCounterValue;
+    cg::vkWaitSemaphores = observe_wait;
+    cg::vkGetSemaphoreCounterValue = hide_readback_progress;
+    T_CHECK(cg::vk_mem_upload(v, v->cur_cb));
+    T_EQ_U64(observed_wait, 0);
+    T_EQ_U64(v->readbacks.size(), 2);
+    T_EQ_U64(cg::vk_wait_seq(v, 1, "test_intervening_drain", 1, 0, true), VK_SUCCESS);
+    T_EQ_U64(v->readbacks.size(), 1);
+    T_EQ_U64(mem[4096], 0x11);
+    observed_wait = 0;
+    CgRange reusable{};
+    T_CHECK(be->cpu_handle_range(v, A(4096), 4, reusable));
+    T_EQ_U64(observed_wait, 2);
+    T_EQ_U64(mem[4096], 0x22);
+    T_EQ_U64(reusable.size, 0);
+    cg::vkGetSemaphoreCounterValue = saved_poll;
+    cg::vkWaitSemaphores = staging_wait;
     T_EQ_U64(cg::vk_cmd_submit(v, 0, true), VK_SUCCESS);
     be->destroy(v);
 }
@@ -4779,9 +6779,8 @@ void writeback_granules_test() {
     auto *v = static_cast<cg::Vk *>(be->self);
     if (!v->incremental_writeback) { be->destroy(v); return; }
     const uint64_t base = 0x20000000, granule = 1ull << cg::Vk::WB_SHIFT;
-    cg::PoolBuf pool{};
-    pool.addr = base, pool.size = 3 * granule, pool.cpu_visible = true;
-    v->pools.push_back(pool);
+    constexpr uint32_t flags = CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY;
+    be->pool_add(v, base, 3 * granule, flags, nullptr);
     cg::Img a{}, b{};
     a.aspects = b.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
     a.d = b.d = image();
@@ -4801,17 +6800,13 @@ void writeback_granules_test() {
     T_CHECK(!cg::vk_may_write_back(v, base, 1));
     T_CHECK(cg::vk_may_write_back(v, b.d.addr, 1));
 
-    cg::PoolBuf shadow = pool;
-    shadow.addr = b.d.addr, shadow.size = 4096, shadow.no_cpu_write = true;
-    v->pools.push_back(shadow);
-    cg::vk_img_write_back_pools_changed(v, shadow.addr, UINT64_MAX);
+    be->pool_add(v, b.d.addr, 4096, flags | CG_POOL_NO_CPU_WRITE, nullptr);
     T_CHECK(!cg::vk_may_write_back(v, b.d.addr, 1));
-    v->pools.pop_back();
-    cg::vk_img_write_back_pools_changed(v, shadow.addr, UINT64_MAX);
+    T_CHECK(!cg::vk_mem_find(v, b.d.addr + 4096, 1));
+    be->pool_remove(v, b.d.addr, 0);
     T_CHECK(cg::vk_may_write_back(v, b.d.addr, 1));
     cg::vk_img_write_back_forget(v, &b);
     T_CHECK(!cg::vk_may_write_back(v, b.d.addr, 1));
-    v->pools.clear();
     be->destroy(v);
 }
 
@@ -4884,7 +6879,10 @@ void failed_batch_submit_test() {
 
 void mirror_journal_test() {
     constexpr uint64_t page = 4096, overflow_pages = 4097;
-    alignas(4096) static uint32_t guest[overflow_pages * page / 4];
+    using Guest = uint32_t[overflow_pages * page / 4];
+    auto *storage = static_cast<Guest *>(mirror_guest_memory(sizeof(Guest)));
+    if (!storage) return;
+    auto &guest = *storage;
     const uint64_t addr = (uintptr_t)guest;
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN;
@@ -5035,9 +7033,23 @@ void mirror_journal_test() {
     T_EQ_U64(guest[24], 17);  // byte 0 is outside the reservation
     T_EQ_U64(guest[25], 0);
     T_EQ_U64(guest[26], 29);
+    std::atomic<bool> fetching{false}, fetched{false};
+    uint32_t fetched_word = 0;
+    v->submitted = 9;
+    std::thread fetch([&] {
+        fetching.store(true, std::memory_order_release);
+        const uint8_t *bytes = cg::vk_encode_bytes(v, addr + 25 * 4, 4);
+        T_CHECK(bytes);
+        if (bytes) memcpy(&fetched_word, bytes, 4);
+        fetched.store(true, std::memory_order_release);
+    });
+    while (!fetching.load(std::memory_order_acquire)) plat_sleep_ms(1);
+    plat_sleep_ms(20);
+    T_CHECK(!fetched.load(std::memory_order_acquire));
     *unwritten = 19;
     plat_mirror_native_end(pending, unwritten, 1);
-    cg::vk_mem_readback_drain(v, UINT64_MAX);
+    fetch.join();
+    T_EQ_U64(fetched_word, 17);
     T_EQ_U64(guest[24], 17 + (19u << 8));
     T_EQ_U64(guest[25], 17);
 
@@ -5231,9 +7243,117 @@ void typeless_storage_texels_test() {
     cg_core_destroy(c);
 }
 
+void import_texel_refresh_test() {
+    constexpr uint32_t count = 32, target = 17;
+    constexpr uint64_t bytes = 65536, base = 65536;
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    const CgCoreHost host{nullptr, written, quiet};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED) {
+        puts("t_core_vk: texel refresh skipped (no host import)");
+        be->destroy(v);
+        return;
+    }
+    v->strict_import = true;
+    cg::ProgramsConfig pc{};
+    pc.sync = 1, pc.build = be->program_build, pc.release = be->program_release, pc.be_self = v;
+    auto *programs = cg::programs_new(pc);
+    be->set_programs(v, programs);
+    cg::Bindless bt;
+    const auto view = whole();
+    memset(mem, 0, MEM_BYTES);
+    dirty = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        CgImage d = image();
+        d.addr = A(base + i * bytes);
+        bt.set_texture(i + 32, &d, &view);
+    }
+    CgImage texel{};
+    texel.addr = A(base), texel.size = 16, texel.format = 0xb, texel.target = 10;
+    texel.width = 4, texel.height = texel.depth = texel.layers = texel.levels = 1;
+    bt.set_texture(target, &texel, &view);
+    texel.addr = A(base + bytes);
+    bt.set_texture(target + 1, &texel, &view);
+    memcpy(mem, &target, sizeof target);
+    // SUST.P.1D_BUFFER.R [RZ], R0, c[3][0].
+    constexpr uint32_t value = 0xaabbccdd;
+    Stage cs = make_compute({mov_int(0, value),
+        {0xb9bull | G7 | RZ << 24 | 3ull << 54 | 1ull << 61, 1ull << 8}}, 0);
+    const uint32_t one = 1;
+    memcpy(cs.ctl.data() + 0x58, &one, sizeof one);
+    const CgStageCode code{CG_STAGE_CS, cs.ctl.data(), cs.code.data(), (uint32_t)cs.code.size(), (uint32_t)cs.ctl.size()};
+    const uint32_t prog = cg::programs_add(programs, &code, 1);
+    T_CHECK(cg::programs_ready(programs, cg::programs_get(programs, prog), 1));
+
+    uint64_t fence = 0;
+    for (uint32_t frame = 1; frame <= 3; ++frame) {
+        if (frame == 3) {
+            CgImage rendered = image();
+            rendered.addr = A(base + bytes);
+            std::vector<uint8_t> pixels(rendered.size, 0x71);
+            T_CHECK(cg::vk_img_restore(v, &rendered, 1, pixels.data(), pixels.size()));
+            auto *im = cg::vk_img_get(v, &rendered, 0);
+            T_CHECK(im);
+            if (im) cg::vk_img_gpu_wrote(v, im, 0);
+        }
+        r.start();
+        auto *p = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        p->program = prog, p->stages = CG_PROGRAM_COMPUTE;
+        auto *ubo = r.put<CgRecBuf>(CG_REC_UBO);
+        ubo->stage = CG_STAGE_CS, ubo->index = 0, ubo->r = {A(0), 16};
+        if (frame == 3) {
+            // A preceding GPU write makes the uniform handle unavailable to the CPU. The
+            // fallback covers both writable views and none of the sampled-only views.
+            auto *fill = r.put<CgRecFillBuf>(CG_REC_FILL_BUF);
+            fill->dst = A(0), fill->size = 4, fill->value = target + 1;
+        }
+        for (unsigned i = 0; i < 8; ++i) {
+            auto *d = r.put<CgRecDispatch>(CG_REC_DISPATCH);
+            d->x = d->y = d->z = 1;
+        }
+        cg::Batch work{};
+        T_EQ_U64(execute_records(be, bt, ++fence, programs, &work), 0);
+        T_EQ_U64(work.dispatches_skipped, 0);
+        T_EQ_U64(work.texture_uploads, 0);   // this shader writes a texel buffer; it samples none of the images
+        T_EQ_U64(cg::vk_mem_import_writer(v, A(base + 10 * bytes), 4), v->import_cpu_done);
+        if (frame < 3)
+            T_CHECK(cg::vk_mem_import_writer(v, A(base), 4) > v->import_cpu_done);
+
+        // Model a consumer whose sampled texture handle cannot be resolved on the CPU.
+        cg::Batch check{};
+        check.fence = ++fence;
+        v->batch = &check;
+        cg::vk_cmd_begin(v);
+        cg::vk_pool_sync(v, v->cur_cb, bt);
+        T_EQ_U64(cg::vk_cmd_submit(v, fence, true), VK_SUCCESS);
+        v->batch = nullptr;
+        T_EQ_U64(cg::vk_wait(v, fence, "texel_refresh"), VK_SUCCESS);
+        printf("t_core_vk: strict IMPORT texel frame %u: %llu unchanged mips, %llu uploads (%llu bytes)\n",
+               frame, (unsigned long long)check.texture_unchanged, (unsigned long long)check.texture_uploads,
+               (unsigned long long)check.texture_upload_bytes);
+        T_EQ_U64(check.texture_unchanged, frame == 1 ? 0 : 1);
+        T_EQ_U64(check.texture_uploads, frame == 1 ? count : frame == 2 ? 0 : 1);
+        uint32_t written_value;
+        memcpy(&written_value, mem + base + (frame == 3 ? bytes : 0), sizeof written_value);
+        T_EQ_U64(written_value, value);
+        if (frame == 3) T_EQ_U64(mem[base + bytes + 4], 0x71);
+    }
+    cg::programs_stop(programs);
+    cg::programs_free(programs);
+    be->destroy(v);
+}
+
 void mirror_texel_dispatch_test() {
     constexpr uint64_t page = 4096;
-    alignas(4096) static uint8_t guest[8 * page];
+    using Guest = uint8_t[8 * page];
+    auto *storage = static_cast<Guest *>(mirror_guest_memory(sizeof(Guest)));
+    if (!storage) return;
+    auto &guest = *storage;
     const uint64_t addr = (uintptr_t)guest;
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN;
@@ -5347,7 +7467,10 @@ void mirror_texel_dispatch_test() {
 
 void mirror_texel_uniform_test() {
     constexpr uint64_t page = 4096;
-    alignas(4096) static uint8_t guest[9 * page];
+    using Guest = uint8_t[9 * page];
+    auto *storage = static_cast<Guest *>(mirror_guest_memory(sizeof(Guest)));
+    if (!storage) return;
+    auto &guest = *storage;
     const uint64_t addr = (uintptr_t)guest;
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN;
@@ -5461,7 +7584,10 @@ void mirror_texel_uniform_test() {
 
 void mirror_thread_log_test() {
     constexpr uint64_t page = 4096;
-    alignas(4096) static uint8_t guest[2 * page];
+    using Guest = uint8_t[2 * page];
+    auto *storage = static_cast<Guest *>(mirror_guest_memory(sizeof(Guest)));
+    if (!storage) return;
+    auto &guest = *storage;
     const uint64_t addr = (uintptr_t)guest;
     plat_mark_host_enable(PLAT_WIN_DEFAULT_SPAN);
     plat_mirror_enable(1);
@@ -5542,7 +7668,10 @@ void mirror_thread_log_test() {
 
 void mirror_mapped_epochs_test() {
     constexpr uint64_t page = 4096;
-    alignas(4096) static uint8_t guest[5 * page];
+    using Guest = uint8_t[5 * page];
+    auto *storage = static_cast<Guest *>(mirror_guest_memory(sizeof(Guest)));
+    if (!storage) return;
+    auto &guest = *storage;
     const uint64_t addr = (uintptr_t)guest;
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN;
@@ -5574,6 +7703,9 @@ void mirror_mapped_epochs_test() {
     cg::vk_cmd_begin(v);
     v->pool_guest_limit = 3;
     v->pool_texel_addr = {addr + 2 * page, addr + 3 * page};
+    const auto *texel_pool = cg::vk_mem_buf(v, addr + 2 * page, 3 * page);
+    T_CHECK(texel_pool);
+    v->pool_texel_write_buffer = {texel_pool->buf, texel_pool->buf};
     v->pool_texel_write_size = {4, 4};
     auto texel = [&](int id, cg::MirrorWriteKind kind) {
         cg::vk_mem_mirror_queue_texel(v, id, {kind}, ranges);
@@ -5620,7 +7752,10 @@ void mirror_mapped_epochs_test() {
 
 void mirror_native_progress_test() {
     constexpr uint64_t page = 4096;
-    alignas(4096) static uint8_t guest[4 * page];
+    using Guest = uint8_t[4 * page];
+    auto *storage = static_cast<Guest *>(mirror_guest_memory(sizeof(Guest)));
+    if (!storage) return;
+    auto &guest = *storage;
     const uint64_t addr = (uintptr_t)guest;
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN;
@@ -5762,7 +7897,7 @@ void mirror_native_progress_test() {
     cg::vkCmdUpdateBuffer(v->cur_cb, p->buf, copied, sizeof input, input);
     cg::vk_barrier_all(v->cur_cb);
     cg::vk_mem_readback_fill(v, addr + filled, sizeof input, 0x44332211, 4);
-    cg::vk_mem_readback_copy(v, v->cur_cb, p->buf, copied, addr + copied, sizeof input, 4);
+    cg::vk_mem_readback_copy(v, p->buf, copied, addr + copied, sizeof input, 4);
     cg::vk_mem_readback_fill(v, addr + independent, 8, 0x5a5a5a5a, 4);
     T_EQ_U64(cg::vk_cmd_submit(v, 4, true), VK_SUCCESS);
     T_CHECK(be->fence_wait(v, 4, UINT64_MAX));
@@ -5782,8 +7917,8 @@ void mirror_native_progress_test() {
     T_CHECK(reservation);
     uint8_t staging[] = {0x45, 0x46, 0x47, 0x48};
     cg::vk_cmd_begin(v);
-    cg::vk_mem_readback_fill(v, addr + 100, 4, 0x38373635, 5);
-    cg::vk_mem_readback_staged(v, addr + 100, staging, sizeof staging, 5);
+    cg::vk_mem_readback_fill(v, addr + 100, 4, 0x38373635, 5, p->buf);
+    cg::vk_mem_readback_staged(v, addr + 100, staging, sizeof staging, 5, p->buf);
     T_EQ_U64(cg::vk_cmd_submit(v, 5, true), VK_SUCCESS);
     T_CHECK(be->fence_wait(v, 5, UINT64_MAX));
     T_EQ_U64(guest[100], 0x45);
@@ -5815,7 +7950,10 @@ void mirror_native_progress_test() {
 
 void mirror_publication_batch_test() {
     constexpr uint64_t page = 4096;
-    alignas(4096) static uint32_t guest[2 * page / 4];
+    using Guest = uint32_t[2 * page / 4];
+    auto *storage = static_cast<Guest *>(mirror_guest_memory(sizeof(Guest)));
+    if (!storage) return;
+    auto &guest = *storage;
     const uint64_t addr = (uintptr_t)guest;
     struct Observed { uint64_t addr, queries; } observed{addr, 0};
     auto written = [](void *user, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) {
@@ -5996,7 +8134,7 @@ void staging_mirror_test(bool fast, bool batch) {
     cg::vk_barrier_all(v->cur_cb);
     // Read all eight pages from the actual mirror. The gaps still have the initial upload.
     for (int i = 0; i < 8; i++)
-        cg::vk_mem_readback_copy(v, v->cur_cb, pool->buf, i * page, A(bytes + i * page), page, 1);
+        cg::vk_mem_readback_copy(v, pool->buf, i * page, A(bytes + i * page), page, 1);
     cg::vk_cmd_submit(v, 1, true);
     T_EQ_U64(v->submit_error.load(), VK_SUCCESS);
     cg::vk_cmd_begin(v);
@@ -6086,7 +8224,7 @@ void staging_mirror_test(bool fast, bool batch) {
     saved_poll = cg::vkGetSemaphoreCounterValue;
     cg::vkGetSemaphoreCounterValue = before_batch_two;
     memset(mem, 0, 16);
-    cg::vk_mem_readback_fill(v, A(0), 4, 0x11111111, 2);
+    cg::vk_mem_readback_fill(v, A(0), 4, 0x11111111, 2, old_buf);
     cg::vk_mem_readback_fill(v, A(bytes), 4, 0x22222222, 2);
     cg::vk_mem_readback_fill(v, A(bytes), 4, 0x33333333, 2);
 
@@ -6140,10 +8278,12 @@ void staging_mirror_test(bool fast, bool batch) {
 
 // Two windows: 112 frames with one query and eight with two, then 120 empty presents.
 void submit_profile_test() {
-    struct Log { std::vector<std::string> lines, tickets; } log;
+    struct Log { std::vector<std::string> lines, tickets, waits; } log;
     auto collect = [](void *u, const char *line) {
         if (strstr(line, "core: submit profile frames")) ((Log *)u)->lines.emplace_back(line);
         if (strstr(line, "core: async ")) ((Log *)u)->tickets.emplace_back(line);
+        if (strstr(line, "core: descriptor waits through frame") || strstr(line, "core: readback overlap through frame"))
+            ((Log *)u)->waits.emplace_back(line);
     };
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR, cfg.no_version = 1;
@@ -6154,6 +8294,8 @@ void submit_profile_test() {
     if (!c) return;
     cg_core_pool_add(c, A(0), 4096, 1);
     r.start();
+    auto *copy = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+    copy->src = A(0), copy->dst = A(4), copy->size = 4;
     cg_rec_end(&r.w);
     const void *rec = r.buf;
     size_t bytes = r.w.used;
@@ -6161,7 +8303,7 @@ void submit_profile_test() {
         if (i < 120) cg_core_submit(c, &rec, &bytes, 1);
         if (i < 8) cg_core_submit(c, &rec, &bytes, 1);
         cg_core_present(c, nullptr, nullptr);
-        if (i == 118) T_CHECK(log.lines.empty() && log.tickets.empty());
+        if (i == 118) T_CHECK(log.lines.empty() && log.tickets.empty() && log.waits.empty());
     }
     cg_core_destroy(c);
     if (cg_core_async_profile_enabled()) {
@@ -6173,7 +8315,14 @@ void submit_profile_test() {
         }
         T_CHECK(first && second && admission);
     } else T_CHECK(log.tickets.empty());
-    T_EQ_U64(log.lines.size(), cg::submit_profile_enabled ? 2 * cg::SM_COUNT : 0);
+    T_EQ_U64(log.lines.size(), cg::submit_profile_enabled ? 2 * cg::SM_POOL_RECORDER_READY : 0);
+    T_EQ_U64(log.waits.size(), cg::submit_profile_enabled ? 4 : 0);
+    if (log.waits.size() == 4) {
+        T_CHECK(log.waits[0].find("descriptor waits through frame 120") != std::string::npos);
+        T_CHECK(log.waits[1].find("readback overlap through frame 120") != std::string::npos);
+        T_CHECK(log.waits[2].find("descriptor waits through frame 240") != std::string::npos);
+        T_CHECK(log.waits[3].find("readback overlap through frame 240") != std::string::npos);
+    }
     if (cg::submit_profile_enabled) {
         bool first = false, second = false;
         for (const auto &line : log.lines) {
@@ -6412,6 +8561,30 @@ void new_depth_zero_test() {
     printf("t_core_vk: new_depth_zero: ok\n");
 }
 
+void watch_range_report_test() {
+    const char *diag = getenv("CG_DIAG_WATCH_RANGES");
+    if (!diag || strcmp(diag, "1")) return;
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    unsigned reports = 0;
+    CgCoreHost host{};
+    host.user = &reports;
+    host.log = [](void *user, const char *line) {
+        if (strstr(line, "core: watch ranges present=")) ++*static_cast<unsigned *>(user);
+    };
+    const char *why = "";
+    CgCore *core = cg_core_create(&cfg, &host, &why);
+    T_CHECK(core != nullptr);
+    if (!core) return;
+    for (unsigned i = 0; i < 119; ++i) cg_core_present(core, nullptr, nullptr);
+    T_EQ_U64(reports, 0);
+    cg_core_present(core, nullptr, nullptr);
+    T_EQ_U64(reports, 1);
+    for (unsigned i = 0; i < 120; ++i) cg_core_present(core, nullptr, nullptr);
+    T_EQ_U64(reports, 2);
+    cg_core_destroy(core);
+}
+
 void vertex_binding_test() {
     struct Binding { VkBuffer buffer; VkDeviceSize offset, size; };
     Binding separate[CG_MAX_VERTEX] = {}, grouped[CG_MAX_VERTEX] = {}, desired[CG_MAX_VERTEX] = {};
@@ -6455,11 +8628,18 @@ void vertex_binding_test() {
 
 }   // namespace
 
-int main(void) {
+int main(int argc, char **argv) {
+    const bool import_only = argc == 2 && !strcmp(argv[1], "--ps5-import-only");
+#ifndef __PROSPERO__
+    command_slot_failure_test();
+    if (!import_only) retirement_failure_test();
+#endif
     const char *shader_bounds = getenv("CG_VK_SHADER_BOUNDS");
     const bool bounds = shader_bounds && atoi(shader_bounds) != 0;
-    vertex_binding_test();
-    pool_replay_test();
+    if (!import_only) {
+        vertex_binding_test();
+        pool_replay_test();
+    }
     setvbuf(stdout, nullptr, _IONBF, 0);   // (a run that hangs still shows how far it got)
 #ifdef _WIN32   // (MinGW's C runtime has no aligned_alloc)
     mem = (uint8_t *)_aligned_malloc(MEM_BYTES, 65536);
@@ -6467,19 +8647,70 @@ int main(void) {
     mem = (uint8_t *)aligned_alloc(65536, MEM_BYTES);
 #endif
     memset(mem, 0, MEM_BYTES);
-    CgCore *probe = make(0);
+    CgCore *probe = make(0, 0, import_only ? CG_MEM_IMPORT : CG_MEM_AUTO);
     if (!probe) {
+        if (import_only) {
+            fputs("t_core_vk: PS5 import check requires a working Vulkan device\n", stderr);
+            return 1;
+        }
         printf("t_core_vk: no Vulkan device for the core: skipped\n");
-        return 0;
+        return T_DONE();
     }
+#ifndef __PROSPERO__
+    set_env("CG_VK_GS_BATCH", "0");
+    T_CHECK(geometry(1, 1, nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr, 0, GeometryFailure::DescriptorStaging));
+    set_env("CG_VK_GS_BATCH", "1");
+    T_CHECK(geometry(1, 1, nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr, 5, GeometryFailure::IndexRecovery));
+    set_env("CG_VK_GS_BATCH", nullptr);
+#endif
     printf("t_core_vk: on %s\n", cg_core_device_name(probe));
+    if (import_only) {
+        CgCoreMemInfo info{};
+        cg_core_mem_info(probe, &info);
+        cg_core_destroy(probe);
+        if (!info.pools_imported) {
+            fputs("t_core_vk: PS5 import check requires VK_EXT_external_memory_host backing\n", stderr);
+            return 1;
+        }
+        set_env("CG_VK_ASYNC_ENCODE", "0");
+#ifndef __PROSPERO__
+#endif
+        writeback_granules_test();
+        import_image_mark_fanout_test();
+        import_copy_coverage_test();
+        import_texture_consumer_test();
+        import_descriptor_coverage_test();
+        import_handle_readback_test();
+        import_split_image_test();
+        import_pool_remove_after_test();
+        import_texel_refresh_test();
+        return T_DONE();
+    }
     cg_core_destroy(probe);
+    watch_range_report_test();
+    if (argc == 2 && !strcmp(argv[1], "--readback-order-only")) {
+        upload_readback_gpu_order_test(false);
+        upload_readback_gpu_order_test(true);
+        cpu_readback_newest_writer_test();
+        return T_DONE();
+    }
+    if (const char *access = getenv("CG_VK_SHADER_ACCESS_DIAG");
+        (!access || atoi(access) == 0) && !cg::submit_profile_enabled && !getenv("CG_VK_DEVICE_DIAG")) {
+        CgCoreConfig cfg{};
+        cfg.device = CG_DEVICE_VULKAN;
+        cg::VkTranslationTarget target{};
+        const char *why = "";
+        T_CHECK(cg::vk_query_translation(cfg, target, &why));
+        T_EQ_U64(target.profile.host.access_diagnostics, 0);
+    }
     const char *async_env = getenv("CG_VK_ASYNC_SUBMIT");
     const std::string saved_async = async_env ? async_env : "";
     const char *encode_env = getenv("CG_VK_ASYNC_ENCODE");
     const std::string saved_encode = encode_env ? encode_env : "";
     set_env("CG_VK_ASYNC_ENCODE", "0");
     submit_recorder_handoff_test();
+#ifndef __PROSPERO__
+#endif
     set_env("CG_VK_ASYNC_ENCODE", saved_encode.empty() ? nullptr : saved_encode.c_str());
     submit_recorder_test(false);
     submit_recorder_test(true);
@@ -6504,13 +8735,30 @@ int main(void) {
     geometry_limits_test(1);
     nvn2_c1_test();
     nvn2_dispatch_counts_test(bounds);
+    shader_written_storage_descriptor_test();
+    mirror_draw_descriptor_overwrite_test();
+    skip_window_test();
     dispatch_barrier_test();
     pool_ring_test();
+    pool_restore_after_clear_test();
     no_cpu_write_test();
     span_query_test(0);
     span_query_test(1 << 20);
+    span_query_test(0, true);
+    span_query_test(0, true, 256);
     shared_watch_page_test();
     span_gap_test();
+    span_staging_retry_test(false);
+    span_staging_retry_test(true);
+    shared_watch_attribution_test();
+    pool_image_retry_alias_test();
+    clear_after_failed_upload_test(false);
+    clear_after_failed_upload_test(true);
+    attachment_retry_test();
+    copy_image_slice_pitch_test();
+    astc_creation_retry_test(false);
+    astc_creation_retry_test(true);
+    computed_pooled_refresh_test();
     for (bool fast : {false, true})
         for (bool batch : {false, true}) staging_mirror_test(fast, batch);
     submit_profile_test();
@@ -6563,8 +8811,17 @@ int main(void) {
     readback_order(CG_MEM_MIRROR);
     readback_order(CG_MEM_IMPORT);
     upload_readback_range_test();
+    upload_readback_gpu_order_test(false);
+    upload_readback_gpu_order_test(true);
+    cpu_readback_newest_writer_test();
     invalidate_readback_part_test();
     writeback_granules_test();
+    import_image_mark_fanout_test();
+    import_copy_coverage_test();
+    import_texture_consumer_test();
+    import_descriptor_coverage_test();
+    import_handle_readback_test();
+    import_split_image_test();
     import_pool_remove_after_test();
     pool_fail_test();
     storage_writes_test();
@@ -6577,6 +8834,7 @@ int main(void) {
     mirror_journal_test();
     mirror_spirv_ranges_test();
     typeless_storage_texels_test();
+    import_texel_refresh_test();
     mirror_texel_dispatch_test();
     mirror_texel_uniform_test();
     mirror_thread_log_test();

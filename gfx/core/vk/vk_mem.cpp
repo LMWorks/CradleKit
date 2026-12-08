@@ -30,15 +30,21 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <set>
+#include <span>
 #include <utility>
 #include <vector>
 #include <string.h>
 
 #include "vk_int.h"
+#include "vk_host_import.h"
+#ifdef __PROSPERO__
+#include "ps5_import.h"
+#endif
 #include "vk_snapshot.h"
 
 namespace cg {
@@ -161,20 +167,26 @@ static bool pages_map(Vk *v, uint64_t addr, uint64_t size, VkBuffer buf, VkBuffe
     const uint64_t lo = (addr + 4095) & ~4095ull;   // (whole 4 KiB pages of the pool only)
     hi &= ~4095ull;
     if (lo >= hi) return true;
-    uint64_t dev = 0;
-    if (buf || unmap) {
-        VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf ? buf : unmap};
-        dev = vkGetBufferDeviceAddress(v->dev, &ai);
-    }
+    auto device_address = [v](VkBuffer buffer) {
+        VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buffer};
+        return vkGetBufferDeviceAddress(v->dev, &ai);
+    };
+    const uint64_t dev = buf ? device_address(buf) : 0;
+    const uint64_t old_dev = unmap ? device_address(unmap) : 0;
+    if ((buf && !dev) || (unmap && !old_dev)) return false;
     if (v->trace_loss)
         vk_log(v, "core: GPU mapping guest %#llx size %#llx GPU %#llx after batch %llu",
                (unsigned long long)addr, (unsigned long long)size, buf ? (unsigned long long)dev : 0ull,
                (unsigned long long)v->submitted);
+    // Allocate all touched tables before replacing any mappings.
+    if (buf && (!unmap || edit))
+        for (uint64_t a = lo; a < hi; a = ((a >> 22) + 1) << 22)
+            if (!gpages_l2_get(v, (uint32_t)(a >> 22), true, edit)) return false;
     for (uint64_t a = lo; a < hi; ) {
         const uint32_t l1_idx = (uint32_t)(a >> 22);
         const uint64_t chunk_end = (uint64_t)(l1_idx + 1) << 22;
         const uint64_t end = hi < chunk_end ? hi : chunk_end;
-        uint64_t *l2 = gpages_l2_get(v, l1_idx, buf != VK_NULL_HANDLE);
+        uint64_t *l2 = gpages_l2_get(v, l1_idx, buf && !unmap);
         if (l2 && edit) {
             l2 = gpages_l2_get(v, l1_idx, false, true);
             if (!l2) return false;
@@ -182,7 +194,7 @@ static bool pages_map(Vk *v, uint64_t addr, uint64_t size, VkBuffer buf, VkBuffe
         if (l2) {
             for (; a < end; a += 4096) {
                 const uint32_t l2_idx = (uint32_t)((a >> 12) & 0x3ffu);
-                if (unmap && l2[l2_idx] != dev + (a - addr)) continue;
+                if (unmap && l2[l2_idx] != old_dev + (a - addr)) continue;
                 const uint64_t val = buf ? dev + (a - addr) : 0;
                 if (val && !l2[l2_idx]) v->gpages_mapped++;
                 else if (!val && l2[l2_idx]) v->gpages_mapped--;
@@ -223,20 +235,6 @@ static VkBufferUsageFlags pool_usage(const Vk *v) {
     return u;
 }
 
-// A memory type among bits the host sees coherently: device-local and cached preferred. UINT32_MAX: none
-static uint32_t host_type(const Vk *v, uint32_t bits) {
-    const VkMemoryPropertyFlags need = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    uint32_t best = UINT32_MAX;
-    int best_score = -1;
-    for (uint32_t i = 0; i < v->mp.memoryTypeCount; i++) {
-        VkMemoryPropertyFlags f = v->mp.memoryTypes[i].propertyFlags;
-        if (!(bits >> i & 1) || (f & need) != need) continue;
-        int score = (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? 2 : 0) + (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT ? 1 : 0);
-        if (score > best_score) best = i, best_score = score;
-    }
-    return best;
-}
-
 static VkResult alloc_mem(Vk *v, uint64_t n, uint32_t type, const void *chain, VkDeviceMemory *mem) {
     // (buffer device addresses: the guest page table's entries)
     VkMemoryAllocateFlagsInfo fl = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, chain, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
@@ -251,6 +249,18 @@ static int guest_rw(uint64_t a, uint64_t n) {
     return 1;
 }
 
+static void pool_dedicated_add(Vk *v) {
+    if (!v->diag_pools) return;
+    const uint64_t live = v->pool_dedicated.fetch_add(1, std::memory_order_relaxed) + 1;
+    uint64_t peak = v->pool_dedicated_peak.load(std::memory_order_relaxed);
+    while (peak < live && !v->pool_dedicated_peak.compare_exchange_weak(peak, live, std::memory_order_relaxed)) {}
+}
+
+static void pool_dedicated_drop(Vk *v, VkDeviceMemory mem) {
+    vkFreeMemory(v->dev, mem, nullptr);
+    if (v->diag_pools) v->pool_dedicated.fetch_sub(1, std::memory_order_relaxed);
+}
+
 // A placed map (VK_EXT_map_memory_placed): an allocation of the pool's size filled with its bytes, then mapped by the
 // driver over the pool's pages, which it replaces: the game's pages ARE the buffer's memory. Only a pool of whole
 // host pages (placed_align), so that no neighbour's bytes move (another thread could write them in between); a write
@@ -258,21 +268,29 @@ static int guest_rw(uint64_t a, uint64_t n) {
 // registering). The platform's write watch (page protection on macOS) is told the pages are written: the next query
 // re-arms them over the new mapping.
 static int back_placed(Vk *v, PoolBuf &p) {
-    if (!v->has_placed || p.addr % v->placed_align || p.size % v->placed_align || !guest_rw(p.addr, p.size)) return 0;
+    if (!v->has_placed) return 0;
+    if (p.addr % v->placed_align || p.size % v->placed_align || !guest_rw(p.addr, p.size)) {
+        p.placed_rejection = "range-not-whole-rw-host-pages";
+        return 0;
+    }
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, p.size, pool_usage(v), VK_SHARING_MODE_EXCLUSIVE};
     VkBuffer b = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     const char *why = nullptr;
-    if (vkCreateBuffer(v->dev, &bi, nullptr, &b)) return 0;
+    if (vkCreateBuffer(v->dev, &bi, nullptr, &b)) {
+        p.placed_rejection = "buffer-create-failed";
+        return 0;
+    }
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(v->dev, b, &req);
-    uint32_t type = host_type(v, req.memoryTypeBits);
+    uint32_t type = vk_coherent_host_type(v->mp, req.memoryTypeBits);
     void *m = nullptr;
     if (type == UINT32_MAX) why = "no host-visible coherent memory type";
     else if (req.size > p.size) why = "the buffer needs more than the pool's bytes";
     else if (alloc_mem(v, p.size, type, nullptr, &mem)) why = "no memory", mem = VK_NULL_HANDLE;
     else if (vkBindBufferMemory(v->dev, b, mem, 0)) why = "bind failed";
     else if (vkMapMemory(v->dev, mem, 0, VK_WHOLE_SIZE, 0, &m) || !m) why = "map failed";
+    if (mem) pool_dedicated_add(v);
     if (!why) {
         p.discard_pin = plat_mem_discard_pin(p.addr, p.size);
         memcpy(m, (const void *)(uintptr_t)p.addr, p.size);
@@ -301,8 +319,9 @@ static int back_placed(Vk *v, PoolBuf &p) {
     if (why) {
         static int told;
         if (told++ < 4) vk_log(v, "core: pool %#llx (%.1f MiB) not placed: %s", (unsigned long long)p.addr, p.size / 1048576.0, why);
-        if (mem) vkFreeMemory(v->dev, mem, nullptr);
+        p.placed_rejection = why;
         vkDestroyBuffer(v->dev, b, nullptr);
+        if (mem) pool_dedicated_drop(v, mem);
         plat_mem_discard_unpin(p.discard_pin);
         p.discard_pin = nullptr;
         return 0;
@@ -315,75 +334,79 @@ static int back_placed(Vk *v, PoolBuf &p) {
     return 1;
 }
 
-// A host-pointer import (VK_EXT_external_memory_host) of the host pages the pool touches ([lo, hi), import_align: a
-// pool of 4 KiB guest pages shares its edge pages with its neighbours, which an import leaves as they are; two
-// imports may cover the same page). The buffer is the pool's size, bound at the pool's offset in the import. The
-// pages must be writable when they are imported: KosmicKrisp (Metal) imports a read-only page, such as one the write
-// watch armed, as one whose GPU writes never reach the CPU (2026-12-01, M4). Protection changed after the import is
-// fine (the watch arms and disarms them as before), so the watch is disarmed over them first: they count as written
-// once, and the next query arms them again.
-static int back_imported(Vk *v, PoolBuf &p) {
-    if (!v->has_host_import) return 0;
-    uint64_t al = v->import_align, lo = p.addr & ~(al - 1), hi = (p.addr + p.size + al - 1) & ~(al - 1), off = p.addr - lo;
-    VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
-    const char *why = nullptr;
-    uint64_t e;
-    if (plat_mem_state(p.addr, p.addr + p.size, &e) != PLAT_MEM_FREE && !guest_rw(p.addr, p.size)) {
-        static int told;
-        if (told++ < 4) vk_log(v, "core: pool %#llx (%.1f MiB) not imported: its guest pages are not all read-write",
-                               (unsigned long long)p.addr, p.size / 1048576.0);
-        return 0;
-    }
-    PlatDiscardPin *pin = plat_mem_discard_pin(lo, hi - lo);
-    plat_mem_prewrite(lo, hi - lo);
-    VkExternalMemoryBufferCreateInfo eb = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr,
-                                           VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
-    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &eb, 0, p.size, pool_usage(v), VK_SHARING_MODE_EXCLUSIVE};
+static const char *try_host_import(Vk *v, PoolBuf &p, bool probe) {
+    if (!v->has_host_import) return "external-host-memory-unavailable";
+    if (vk_submit_terminal(v)) return "device-terminal";
+    VkHostImport import{};
+    if (!vk_host_import_span(p.addr, p.size, v->import_align, import)) return "invalid-host-span";
+    const uint64_t lo = import.lo, hi = lo + import.size;
+    if (v->diag_pools) p.diag_import_lo = lo, p.diag_import_size = hi - lo;
+#ifdef __PROSPERO__
+    // RADV grants its host span GPU access as part of import. An older import can share those pages.
+    if (!probe && plat_win_gpu_pinned_any(lo, import.size) && vk_wait_all(v, "shared import backing") != VK_SUCCESS)
+        return "shared-backing-retirement-failed";
+    if (const char *why = plat_win_import_hold(lo, import.size, p.addr, p.size, probe)) return why;
+#else
+    uint64_t end;
+    if (plat_mem_state(p.addr, p.addr + p.size, &end) != PLAT_MEM_FREE && !guest_rw(p.addr, p.size))
+        return "pages-not-committed-rw";
+#endif
+    PlatDiscardPin *pin = probe ? nullptr : plat_mem_discard_pin(lo, import.size);
+#ifndef __PROSPERO__
+    if (!probe) plat_mem_prewrite(lo, import.size);
+#endif
+
     VkBuffer b = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
-    VkMemoryRequirements req = {};
-    uint32_t type = UINT32_MAX;
-    if (v->host_props(v->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)(uintptr_t)lo, &hp) ||
-        !hp.memoryTypeBits)
-        why = "the pages cannot be imported";
-    else if (vkCreateBuffer(v->dev, &bi, nullptr, &b))
-        why = "no buffer", b = VK_NULL_HANDLE;
-    if (!why) {
-        vkGetBufferMemoryRequirements(v->dev, b, &req);
-        type = host_type(v, req.memoryTypeBits & hp.memoryTypeBits);
-        if (type == UINT32_MAX) why = "no host-visible coherent memory type for the import";
-        else if (off % (req.alignment ? req.alignment : 1)) why = "the pool's offset in its host page breaks the buffer's alignment";
-        else if (req.size > hi - lo - off) why = "the buffer needs more than the import holds";
+    const char *why = vk_host_import_buffer(v->dev, v->mp, p.size, pool_usage(v), import, b, v->host_props,
+                                            vkCreateBuffer, vkGetBufferMemoryRequirements);
+    if (!probe && !why) {
+        why = vk_host_import_memory(v->dev, v->has_bda, import, b, mem, vkAllocateMemory, vkBindBufferMemory);
+        if (mem) pool_dedicated_add(v);
     }
-    if (!why) {
-        VkImportMemoryHostPointerInfoEXT im = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, nullptr,
-                                               VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)(uintptr_t)lo};
-        if (alloc_mem(v, hi - lo, type, &im, &mem)) why = "the import failed", mem = VK_NULL_HANDLE;
-        else if (vkBindBufferMemory(v->dev, b, mem, off)) why = "bind failed";
-    }
-    if (why) {
-        static int told;
-        if (told++ < 4) vk_log(v, "core: pool %#llx (%.1f MiB) not imported: %s", (unsigned long long)p.addr, p.size / 1048576.0, why);
-        if (mem) vkFreeMemory(v->dev, mem, nullptr);
+    if (probe || why) {
         if (b) vkDestroyBuffer(v->dev, b, nullptr);
+        if (mem) pool_dedicated_drop(v, mem);
         plat_mem_discard_unpin(pin);
-        return 0;
+#ifdef __PROSPERO__
+        if (!probe) plat_win_import_release(lo, import.size, p.addr, p.size);
+#endif
+        return why;
     }
     p.discard_pin = pin;
+#ifdef __PROSPERO__
+    p.gpu_unpin = plat_win_import_release;
+#endif
     p.buf = b, p.a.mem = mem, p.a.map = (void *)(uintptr_t)lo, p.kind = POOL_IMPORTED, p.lo = lo, p.hi = hi;
-    return 1;
+    if (v->diag_pools) {
+        v->pool_imported_bytes.fetch_add(p.size, std::memory_order_relaxed);
+        v->pool_imported_span.fetch_add(hi - lo, std::memory_order_relaxed);
+    }
+    return nullptr;
+}
+
+static int back_imported(Vk *v, PoolBuf &p) {
+    p.import_rejection = try_host_import(v, p, false);
+    return !p.import_rejection;
 }
 
 // Publishes a pool's buffer in the guest page table. Waits for submitted GPU work first: on Metal 4 (KosmicKrisp),
 // in-flight command buffers carry an earlier MTLResidencySet snapshot that excludes new buffers.
-static void virt_refresh(Vk *v, uint64_t plo, uint64_t phi, bool edit);
+static bool virt_refresh(Vk *v, uint64_t plo, uint64_t phi, bool edit);
 // Publish into the current page table. A retired pool was already unmapped in this version. Overlapping a still-live
 // physical registration waits before replacing its entries.
-static void pool_publish(Vk *v, PoolBuf &p, int idle, bool edit = false) {
-    if (v->gpages && pages_any(v, p.addr, p.size) && !idle) vk_wait_all(v, "pool_release");
-    pages_map(v, p.addr, p.size, p.buf);
+static bool pool_publish(Vk *v, PoolBuf &p, int idle, bool edit = false) {
+    const bool imported = p.kind == POOL_IMPORTED;
+    if (v->strict_import && v->gpages && imported && !idle) {
+        if (!edit && !gpages_begin_edit(v)) return false;
+        edit = true;
+    } else if (v->gpages && !idle && pages_any(v, p.addr, p.size)) {
+        if (vk_wait_all(v, "pool_publish") != VK_SUCCESS) return false;
+    }
+    if (!pages_map(v, p.addr, p.size, p.buf, VK_NULL_HANDLE, edit)) return false;
+    if (v->virt && !virt_refresh(v, p.addr, p.addr + p.size, edit)) return false;
     v->pools_backed++;
-    if (v->virt) virt_refresh(v, p.addr, p.addr + p.size, edit);   // (virtual pages mapped to it)
+    return true;
 }
 
 // A copy or an image not made for want of memory: counted, and logged for the first ones
@@ -400,6 +423,7 @@ static const uint64_t SPARE_MAX_POOL = 16ull << 20, SPARE_MAX_BYTES = 128ull << 
 static const size_t SPARE_MAX_N = 32;
 
 static void pool_release(Vk *v, PoolBuf &p);
+static void import_access_publish(Vk *v);
 
 // Frees spare i (spare_lock held)
 static void spare_free_locked(Vk *v, size_t i) {
@@ -571,8 +595,30 @@ void vk_mem_mirror_reap_uniforms(Vk *v, Frame &frame, bool complete) {
 // published (its buffer set, its pages in the guest page table): no command ever sees it without its bytes. A copy
 // that cannot be made (its buffer, or the buffer its bytes go up through) is remembered: not tried again (no wait, no
 // eviction) until memory is freed (Vk::mem_free_gen)
-static int materialize_pool(Vk *v, PoolBuf &p, bool edit = false) {
+static int materialize_pool(Vk *v, PoolBuf &p, bool edit = false, bool publish = true) {
     if (p.buf) return 1;
+    if (v->strict_import && p.cpu_visible) {
+        if (!back_imported(v, p) || (publish && !pool_publish(v, p, false, edit))) {
+            vk_log(v, "core: buffer use of pool [%#llx,+%#llx) could not import backing: %s",
+                   (unsigned long long)p.addr, (unsigned long long)p.size,
+                   p.import_rejection ? p.import_rejection : "GPU address publication");
+            vk_sync_failed(v, VK_ERROR_INITIALIZATION_FAILED, "pool import");
+            return 0;
+        }
+        p.need_full = 0;
+        if (v->import_stats) p.import_saved_per_batch = p.size;
+        if (!v->import_direct_overlap) {
+            for (const PoolBuf &other : v->pools) {
+                if (other.addr >= p.addr + p.size) break;
+                if (&other != &p && other.cpu_visible && other.addr + other.size > p.addr) {
+                    v->import_direct_overlap = true;
+                    break;
+                }
+            }
+        }
+        import_access_publish(v);
+        return 1;
+    }
     if (p.fail_gen && p.fail_gen == v->mem_free_gen + 1) {
         v->alloc_retries_skipped++;
         if (v->batch) v->batch->alloc_retries_skipped++;
@@ -627,17 +673,24 @@ static int materialize_pool(Vk *v, PoolBuf &p, bool edit = false) {
         }
         for (uint64_t off = 0; off < p.size; off += chunk) {
             const uint64_t part = p.size - off < chunk ? p.size - off : chunk;
-            memcpy(ta.map, vk_encode_bytes(v, p.addr + off, part), part);
+            const uint8_t *bytes = vk_encode_bytes(v, p.addr + off, part);
+            if (!bytes) {
+                vkDestroyBuffer(v->dev, tb, nullptr), vk_free(v, &ta);
+                vkDestroyBuffer(v->dev, pb, nullptr), vk_free(v, &pa);
+                return 0;
+            }
+            memcpy(ta.map, bytes, part);
             VkCommandPool pool;
             VkCommandBuffer cb = vk_once_begin(v, &pool);
             VkBufferCopy c = {0, off, part};
             vkCmdCopyBuffer(cb, tb, pb, 1, &c);
             vk_barrier_all(cb);
             if (vk_once_end(v, pool, cb) != VK_SUCCESS) {
-                vkDestroyBuffer(v->dev, tb, nullptr), vk_free(v, &ta);
-                vkDestroyBuffer(v->dev, pb, nullptr), vk_free(v, &pa);
                 return 0;
             }
+            if (v->diag_watch_ranges)
+                vk_watch_account(v, p.addr + off, part, WATCH_MIRROR_UPLOAD_BYTES, part);
+            if (v->diag_pools) p.diag_initial_bytes += part;
             mirror_capture_uniform(v, p, off, (const uint8_t *)ta.map, part);
             if (v->watch_thread) {
                 PoolBuf backing = p;
@@ -652,15 +705,24 @@ static int materialize_pool(Vk *v, PoolBuf &p, bool edit = false) {
         uploaded = 1;
     }
     p.buf = pb, p.a = pa, p.fail_gen = 0;
+    if (v->diag_pools) p.diag_changed = true;
+    if (!publish) return 1;
+    if (!pool_publish(v, p, uploaded, edit)) {
+        if (!vk_submit_terminal(v)) {
+            pool_release(v, p);
+            p.need_full = p.cpu_visible;
+        }
+        return 0;
+    }
     ++v->mirror_pool_epoch;
-    pool_publish(v, p, uploaded, edit);   // (vk_once_end already drained the queue when uploaded != 0)
     return 1;
 }
 
 // (no shared state: new objects, the platform's memory calls and Vk's fixed fields; vk_mem_pool_prepare's thread may
 // be any. The told counters are racy logging only)
 PoolBuf *vk_mem_pool_prepare(Vk *v, uint64_t addr, uint64_t size, uint32_t flags) {
-    if (!(flags & CG_POOL_CPU_VISIBLE) || (flags & CG_POOL_TEXTURE_ONLY) || v->mem_mode != CG_MEM_IMPORT || !v->no_spares)
+    if (v->strict_import || !(flags & CG_POOL_CPU_VISIBLE) || (flags & CG_POOL_TEXTURE_ONLY) || v->mem_mode != CG_MEM_IMPORT ||
+        !v->no_spares)
         return nullptr;   // (spares are taken at the add, under the lock)
     PoolBuf *p = new PoolBuf();
     p->addr = addr, p->size = size, p->cpu_visible = 1;
@@ -680,7 +742,7 @@ static VkBuffer host_piece(Vk *v, VkBufferUsageFlags usage, Alloc *a) {
 }
 
 uint64_t vk_mem_gpu_pools(Vk *v, CgCorePoolFn fn, void *u) {
-    vk_wait_all(v, "pool_snapshot");
+    if (vk_wait_all(v, "pool_snapshot") != VK_SUCCESS) return 0;
     Alloc ta;
     VkBuffer tb = host_piece(v, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &ta);
     if (!tb) return 0;
@@ -695,7 +757,7 @@ uint64_t vk_mem_gpu_pools(Vk *v, CgCorePoolFn fn, void *u) {
             VkBufferCopy c = {off, 0, part};
             vkCmdCopyBuffer(cb, p.buf, tb, 1, &c);
             vk_barrier_all(cb);
-            vk_once_end(v, pool, cb);
+            if (vk_once_end(v, pool, cb) != VK_SUCCESS) return bytes;
             fn(u, p.addr, off, (const uint8_t *)ta.map, part);
             bytes += part;
         }
@@ -705,6 +767,7 @@ uint64_t vk_mem_gpu_pools(Vk *v, CgCorePoolFn fn, void *u) {
 }
 
 int vk_mem_pool_restore(Vk *v, uint64_t pool, uint64_t offset, const uint8_t *bytes, uint64_t n) {
+    if (vk_wait_all(v, "pool_restore") != VK_SUCCESS) return 0;
     PoolBuf *p = nullptr;
     for (PoolBuf &q : v->pools)
         if (q.addr == pool) p = &q;
@@ -713,7 +776,6 @@ int vk_mem_pool_restore(Vk *v, uint64_t pool, uint64_t offset, const uint8_t *by
     Alloc ta;
     VkBuffer tb = host_piece(v, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &ta);
     if (!tb) return 0;
-    vk_wait_all(v, "pool_restore");
     for (uint64_t at = 0; at < n; at += GPU_POOL_PIECE) {
         const uint64_t part = n - at < GPU_POOL_PIECE ? n - at : GPU_POOL_PIECE;
         memcpy(ta.map, bytes + at, part);
@@ -723,10 +785,70 @@ int vk_mem_pool_restore(Vk *v, uint64_t pool, uint64_t offset, const uint8_t *by
         VkBufferCopy c = {0, offset + at, part};
         vkCmdCopyBuffer(cb, tb, p->buf, 1, &c);
         vk_barrier_all(cb);
-        vk_once_end(v, cp, cb);
+        if (vk_once_end(v, cp, cb) != VK_SUCCESS) return 0;
     }
     vkDestroyBuffer(v->dev, tb, nullptr), vk_free(v, &ta);
     return 1;
+}
+
+static const char *mem_mode_name(int mode) {
+    switch (mode) {
+    case CG_MEM_AUTO: return "auto";
+    case CG_MEM_IMPORT: return "import";
+    case CG_MEM_SHADOW: return "shadow";
+    default: return "mirror";
+    }
+}
+
+static void pool_diag(Vk *v, const PoolBuf &p, const char *event) {
+    const char *backing = p.kind == POOL_IMPORTED ? "imported" : p.kind == POOL_PLACED ? "placed" :
+                          p.buf ? "copy" : "lazy-copy";
+    const char *import = p.kind == POOL_IMPORTED ? "bound" : p.kind == POOL_PLACED ? "placed-selected" :
+                         p.texture_only ? "texture-only" : !p.cpu_visible ? "gpu-only" :
+                         p.import_rejection ? p.import_rejection : "candidate";
+    vk_log(v, "core: pool %s [%#llx,+%#llx) requested=%s mode=%s backing=%s host-import=%s "
+              "placed-rejection=%s "
+              "imported-bytes=%llu import-span=[%#llx,+%#llx) initial-copy-bytes=%llu mirror-bytes=%llu "
+              "overlap-waits=%llu overlap-wait-ns=%llu",
+           event, (unsigned long long)p.addr, (unsigned long long)p.size, mem_mode_name(v->cfg->mem_mode),
+           mem_mode_name(v->mem_mode), backing, import,
+           p.placed_rejection ? p.placed_rejection : "-",
+           (unsigned long long)(p.kind == POOL_IMPORTED ? p.size : 0), (unsigned long long)p.diag_import_lo,
+           (unsigned long long)p.diag_import_size,
+           (unsigned long long)p.diag_initial_bytes, (unsigned long long)p.diag_mirror_bytes,
+           (unsigned long long)p.diag_waits, (unsigned long long)p.diag_wait_ns);
+}
+
+void vk_mem_pool_diag(Vk *v) {
+    if (!v->diag_pools) return;
+    std::vector<PoolBuf *> top;
+    for (PoolBuf &p : v->pools) {
+        if (p.diag_changed) top.push_back(&p);
+    }
+    const size_t count = std::min<size_t>(8, top.size());
+    std::partial_sort(top.begin(), top.begin() + count, top.end(), [](const PoolBuf *a, const PoolBuf *b) {
+        const auto score = [](const PoolBuf *p) {
+            return std::pair{p->diag_last_wait_ns != p->diag_wait_ns, p->diag_mirror_bytes - p->diag_last_mirror_bytes};
+        };
+        return score(a) > score(b);
+    });
+    for (size_t i = 0; i < count; ++i) pool_diag(v, *top[i], "traffic");
+    for (PoolBuf *p : top) {
+        p->diag_last_mirror_bytes = p->diag_mirror_bytes;
+        p->diag_last_wait_ns = p->diag_wait_ns;
+        p->diag_changed = false;
+    }
+    v->diag_pool_wait_lines = 0;
+    unsigned long long pinned_units = 0;
+#ifdef __PROSPERO__
+    pinned_units = plat_ps5_import_units();
+#endif
+    vk_log(v, "core: pool totals imported-bytes=%llu imported-span-bytes=%llu allocator-pinned-units=%llu "
+              "dedicated-allocations=%llu peak-dedicated-allocations=%llu",
+           (unsigned long long)v->pool_imported_bytes.load(std::memory_order_relaxed),
+           (unsigned long long)v->pool_imported_span.load(std::memory_order_relaxed), pinned_units,
+           (unsigned long long)v->pool_dedicated.load(std::memory_order_relaxed),
+           (unsigned long long)v->pool_dedicated_peak.load(std::memory_order_relaxed));
 }
 
 void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBuf *prepared) {
@@ -745,7 +867,12 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
     PoolBuf sp;
     const int spared = !prepared && p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT &&
                        spare_take(v, addr, size, p, &sp);
-    if (spared) p = sp;   // (its buffer over the same pages: placed or imported as before)
+    if (spared) {
+        p = sp;
+        p.diag_initial_bytes = p.diag_mirror_bytes = p.diag_wait_ns = p.diag_waits = 0;
+        p.diag_last_mirror_bytes = p.diag_last_wait_ns = 0;
+    }
+    const bool was_prepared = prepared != nullptr;
     if (prepared) p = *prepared, p.texture_only = (flags & CG_POOL_TEXTURE_ONLY) != 0, delete prepared;
     p.no_cpu_write = p.cpu_visible && (flags & CG_POOL_NO_CPU_WRITE) != 0;
     if (v->trace_loss) p.watch_id = ++v->watch_pool_id;
@@ -754,16 +881,33 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
         v->watch_pool_ranges[addr] = size;
         plat_mutex_unlock(&v->watch_history_lock);
     }
-    const int backed = spared || prepared || (p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT &&
-                                              (back_placed(v, p) || back_imported(v, p)));
+    const bool eligible = p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT;
+    bool backed = p.buf || (!was_prepared && eligible && (back_placed(v, p) || back_imported(v, p)));
+#ifdef __PROSPERO__
+    if (eligible && !backed) {
+        vk_log(v, "core: import pool [%#llx,+%#llx) failed: %s", (unsigned long long)addr,
+               (unsigned long long)size, p.import_rejection ? p.import_rejection : "missing backing");
+        vk_sync_failed(v, VK_ERROR_INITIALIZATION_FAILED, "pool import");
+        return;
+    }
+#endif
     if (backed) p.need_full = 0;
     size_t i = 0;
     while (i < v->pools.size() && v->pools[i].addr < addr) i++;
-    p.mirror_tracked = v->mem_mode == CG_MEM_MIRROR && p.cpu_visible && !p.texture_only && !p.no_cpu_write &&
+    p.mirror_tracked = p.kind == POOL_COPY && p.cpu_visible && !p.texture_only && !p.no_cpu_write &&
                        !((addr | size) & 4095) && addr < PLAT_WIN_DEFAULT_SPAN && size <= PLAT_WIN_DEFAULT_SPAN - addr &&
                        __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE) && v->host.mirror_tracking &&
                        v->host.mirror_tracking(v->host.user, addr, size);
-    if (v->mem_mode == CG_MEM_MIRROR && p.cpu_visible) {
+    if (!v->import_direct_overlap && p.cpu_visible && v->mem_mode == CG_MEM_IMPORT)
+        for (const PoolBuf &other : v->pools) {
+            if (other.addr >= addr + size) break;
+            if (other.cpu_visible && other.addr + other.size > addr &&
+                (p.kind != POOL_COPY || other.kind != POOL_COPY)) {
+                v->import_direct_overlap = true;
+                break;
+            }
+        }
+    if (p.kind == POOL_COPY && p.cpu_visible) {
         for (PoolBuf &other : v->pools) {
             if (other.addr >= addr + size) break;
             if (!other.cpu_visible || other.addr + other.size <= addr) continue;
@@ -776,9 +920,35 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
         }
     }
     v->pools.insert(v->pools.begin() + (ptrdiff_t)i, p);
+    ++v->pool_generation;
     vk_img_write_back_pools_changed(v, addr, i + 1 < v->pools.size() ? v->pools[i + 1].addr : UINT64_MAX);
-    if (backed) pool_publish(v, v->pools[i], 0);
-    else if (p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT) {
+    if (backed && !pool_publish(v, v->pools[i], 0)) {
+        PoolBuf &q = v->pools[i];
+#ifdef __PROSPERO__
+        vk_log(v, "core: import pool [%#llx,+%#llx) could not publish its GPU address",
+               (unsigned long long)addr, (unsigned long long)size);
+        if (!vk_submit_terminal(v)) {
+            pool_release(v, q);
+            v->pools.erase(v->pools.begin() + i);
+        }
+        vk_sync_failed(v, VK_ERROR_INITIALIZATION_FAILED, "pool import publication");
+        return;
+#else
+        if (vk_submit_terminal(v)) return;
+        pool_release(v, q);
+        q.kind = POOL_COPY;
+        q.need_full = q.cpu_visible;
+        q.gpu_unpin = nullptr;
+        q.lo = q.hi = 0;
+        q.import_rejection = "page-table-allocation";
+        backed = 0;
+#endif
+    }
+    if (backed && p.kind == POOL_IMPORTED) {
+        if (v->import_stats) v->pools[i].import_saved_per_batch = p.size;
+        import_access_publish(v);
+    }
+    if (!backed && p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT) {
         static int told;
         if (told++ < 4) vk_log(v, "core: pool %#llx (%.1f MiB): a device-local copy instead", (unsigned long long)addr, size / 1048576.0);
     }
@@ -787,14 +957,12 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
     // page table: a shader reaches a pool through pointers it reads from memory, without any command naming the pool,
     // and an unmaterialized pool has no table entries (its reads would give zeros, its writes would be lost).
     if (!backed && (!v->lazy_pools || v->gpages) && !v->pools[i].texture_only) materialize_pool(v, v->pools[i]);
-    static const int diag = getenv("CG_DIAG_POOLS") != nullptr;   // (diagnosis: every pool as it comes)
-    if (diag) {
-        const PoolBuf &q = v->pools[i];
-        vk_log(v, "core: pool %#llx + %.2f MiB %s%s%s: %s%s", (unsigned long long)addr, size / 1048576.0,
-               q.cpu_visible ? "CPU-visible" : "GPU-only", q.texture_only ? ", texture-only" : "",
-               q.no_cpu_write ? ", not written by the CPU" : "",
-               q.kind == POOL_PLACED ? "placed" : q.kind == POOL_IMPORTED ? "imported" : q.buf ? "copy" : "copy (lazy, not made yet)",
-               spared ? " (a spare)" : "");
+    if (v->diag_pools) {
+        PoolBuf &q = v->pools[i];
+        if (v->mem_mode == CG_MEM_MIRROR && q.cpu_visible && !q.texture_only)
+            q.import_rejection = try_host_import(v, q, true);
+        pool_diag(v, q, "add");
+        q.diag_changed = false;
     }
 }
 
@@ -820,9 +988,17 @@ static void pool_release(Vk *v, PoolBuf &p) {
     if (p.kind == POOL_PLACED) placed_undo(v, p);
     vkDestroyBuffer(v->dev, p.buf, nullptr);
     if (p.kind == POOL_COPY) vk_free(v, &p.a);
-    else vkFreeMemory(v->dev, p.a.mem, nullptr), p.a = {};
+    else {
+        pool_dedicated_drop(v, p.a.mem);
+        p.a = {};
+        if (p.kind == POOL_IMPORTED && v->diag_pools) {
+            v->pool_imported_bytes.fetch_sub(p.size, std::memory_order_relaxed);
+            v->pool_imported_span.fetch_sub(p.hi - p.lo, std::memory_order_relaxed);
+        }
+    }
     plat_mem_discard_unpin(p.discard_pin);
     p.discard_pin = nullptr;
+    if (p.gpu_unpin) p.gpu_unpin(p.lo, p.hi - p.lo, p.addr, p.size);
     p.buf = VK_NULL_HANDLE;
 }
 
@@ -831,16 +1007,15 @@ void vk_mem_free(Vk *v) {
         vk_log(v, "core: spare pools: %llu kept, %llu taken again, %llu dropped", (unsigned long long)v->spare_kept,
                (unsigned long long)v->spare_hits, (unsigned long long)v->spare_dropped);
     vk_mem_spares_drop(v, 0, UINT64_MAX, "the device goes");
-    for (PoolBuf &p : v->pools)
+    for (PoolBuf &p : v->pools) {
         if (p.buf) pool_release(v, p);
+    }
     v->pools.clear(), v->pools_backed = 0;
+    ++v->pool_generation;
 }
 
 void vk_mem_host_barrier(Vk *v, VkCommandBuffer cb) {
-    if (v->mem_mode != CG_MEM_IMPORT) return;
-    // The batch's writes into the guest pages made available to the host: the CPU reads them after the fence (the
-    // memory is host-coherent: no invalidate). The host's own writes before the submit need no barrier: a queue
-    // submission makes them visible to the work it submits.
+    // Direct guest writes and staging readbacks become visible before the CPU observes completion.
     VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                            VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
                            VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT};
@@ -849,6 +1024,7 @@ void vk_mem_host_barrier(Vk *v, VkCommandBuffer cb) {
 }
 
 void vk_mem_reclaim_pools(Vk *v, uint64_t done, bool edit_pending) {
+    if (vk_submit_terminal(v)) return;
     v->gpages_done = std::max(v->gpages_done, done);
     auto &retired = v->retired_pools;
     auto released = std::remove_if(retired.begin(), retired.end(), [&](Vk::RetiredPool &r) {
@@ -862,7 +1038,7 @@ void vk_mem_reclaim_pools(Vk *v, uint64_t done, bool edit_pending) {
             if (im->img == v->present_src && v->present_fence) {
                 const VkResult status = vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, 0);
                 if (status != VK_SUCCESS) {
-                    if (status == VK_ERROR_DEVICE_LOST) vk_device_lost(v, status);
+                    if (status != VK_TIMEOUT) vk_sync_failed(v, status, "check retired present source");
                     return false;
                 }
                 v->present_src = VK_NULL_HANDLE;
@@ -876,7 +1052,7 @@ void vk_mem_reclaim_pools(Vk *v, uint64_t done, bool edit_pending) {
     v->pool_retire_stats.pending = retired.size();
 }
 
-static void readbacks_retire(Vk *v, uint64_t addr, uint64_t size, uint64_t done);
+static void readbacks_retire(Vk *v, VkBuffer buffer, uint64_t done);
 
 void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
     auto it = std::lower_bound(v->pools.begin(), v->pools.end(), addr,
@@ -884,8 +1060,8 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
     if (it == v->pools.end() || it->addr != addr) return;
     PoolBuf &p = *it;
     const bool backed = p.buf != VK_NULL_HANDLE;
-    static const int diag = getenv("CG_DIAG_POOLS") != nullptr;
-    if (diag) vk_log(v, "core: pool %#llx removed", (unsigned long long)addr);
+    if (vk_submit_terminal(v)) return;
+    if (v->diag_pools) pool_diag(v, p, "remove-request");
 
     // Core maintenance can use the pool after the guest's last use. Cover every submitted batch.
     if (fence != UINT64_MAX && fence > v->submitted)
@@ -894,10 +1070,11 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
     fence = v->submitted;
     uint64_t done = 0;
     const VkResult status = vk_timeline_poll(v->dev, v->timeline, &done);
-    if (status != VK_SUCCESS) vk_device_lost(v, status);
-    else v->gpages_done = std::max(v->gpages_done, done);
+    if (vk_sync_failed(v, status)) return;
+    v->gpages_done = std::max(v->gpages_done, done);
+    // A retired buffer cannot be sampled by the upload path again.
     if (p.kind == POOL_COPY && v->defer_pool_retire) {
-        readbacks_retire(v, addr, p.size, done);
+        readbacks_retire(v, p.buf, done);
         const bool mapped = p.buf && pages_any(v, addr, p.size);
         const bool pending_clear = mapped &&
             (!gpages_begin_edit(v) || !pages_map(v, addr, p.size, VK_NULL_HANDLE, p.buf, true));
@@ -916,17 +1093,25 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
     } else {
         const bool pending = submit_profile_enabled && fence > done;
         const uint64_t start = pending ? plat_now_ns() : 0;
-        if (fence > done && vk_wait(v, fence, "pool_retire", done) == VK_SUCCESS) done = fence;
-        if (p.kind == POOL_COPY) readbacks_retire(v, addr, p.size, done);
+        if (fence > done) {
+            if (vk_wait(v, fence, "pool_retire", done) != VK_SUCCESS) return;
+            done = fence;
+        }
+        if (p.kind != POOL_COPY && vk_wait_seq(v, v->seq_submitted, "pool_retire_parts") != VK_SUCCESS) return;
+        if (p.kind == POOL_COPY) readbacks_retire(v, p.buf, done);
         else vk_mem_readback_drain(v, done);
         if (pending) {
             v->pool_retire_stats.waits++;
             v->pool_retire_stats.wait_ns += plat_now_ns() - start;
         }
         vk_pool_purge_range(v, addr, p.size, nullptr);
+        if (vk_submit_terminal(v)) return;
         vk_img_purge_range(v, addr, p.size, nullptr);
         if (p.buf) {
-            pages_map(v, addr, p.size, VK_NULL_HANDLE, p.buf);
+            if (!pages_map(v, addr, p.size, VK_NULL_HANDLE, p.buf) && v->strict_import) {
+                vk_sync_failed(v, VK_ERROR_OUT_OF_DEVICE_MEMORY, "retire imported GPU addresses");
+                return;
+            }
             if (!spare_keep(v, p)) pool_release(v, p);
         }
         v->mem_free_gen++;
@@ -942,23 +1127,111 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
         v->watch_pool_ranges.erase(it->addr);
         plat_mutex_unlock(&v->watch_history_lock);
     }
+    const bool imported = p.kind == POOL_IMPORTED;
     auto next = v->pools.erase(it);
+    ++v->pool_generation;
+    if (imported) import_access_publish(v);
     vk_img_write_back_pools_changed(v, addr, next != v->pools.end() ? next->addr : UINT64_MAX);
 }
 
-static PoolBuf *pool_locate(Vk *v, uint64_t addr, uint64_t size) {
-    size_t l = 0, r = v->pools.size();   // the last pool starting at or below addr
+static PoolBuf *pool_locate(Vk *v, uint64_t addr, uint64_t size, SubmitSample *profile = nullptr,
+                            bool handle = false, CgRange *range = nullptr) {
+    auto contains = [addr, size](PoolBuf &p) -> PoolBuf * {
+        const uint64_t offset = addr - p.addr;
+        return offset < p.size && size <= p.size - offset ? &p : nullptr;
+    };
+    Vk::PoolHint *hint = v->strict_import ? &v->pool_hints[handle] : nullptr;
+    if (hint && hint->generation == v->pool_generation && addr >= hint->begin && addr < hint->end) {
+        if (handle && v->strict_import && v->batch) v->batch->import_count(IF_HANDLE_CACHE_HITS);
+        if (range) *range = {hint->begin, std::min(hint->pool->size, hint->end - hint->begin)};
+        return contains(*hint->pool);
+    }
+
+    if (profile) profile->value[SM_HANDLE_SEARCHES]++;
+    auto &pools = v->pools;
+    size_t l = 0, r = pools.size();   // the last pool starting at or below addr
     while (l < r) {
         size_t m = (l + r) / 2;
-        if (v->pools[m].addr <= addr) l = m + 1;
+        if (pools[m].addr <= addr) l = m + 1;
         else r = m;
     }
     if (!l) return nullptr;
-    PoolBuf &p = v->pools[l - 1];
-    return addr - p.addr < p.size && size <= p.size - (addr - p.addr) ? &p : nullptr;
+    PoolBuf &pool = pools[l - 1];
+    // A later registration shadows this one starting at its base, even if it is smaller.
+    const uint64_t end = l == pools.size() ? UINT64_MAX : pools[l].addr;
+    if (hint) *hint = {&pool, v->pool_generation, pool.addr, end};
+    if (range && hint) *range = {pool.addr, std::min(pool.size, end - pool.addr)};
+    return contains(pool);
 }
 
 const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size) { return pool_locate(v, addr, size); }
+
+// Force the next desktop descriptor push only when a writer can change the observed bytes.
+static void invalidate_desktop_inputs(Vk *v, uint64_t addr, uint64_t size) {
+    if constexpr (ps5_submit_optimizations) return;
+    if (!v->desktop_pushed_gen) return;
+    const CgRange watched = v->import_inputs_watch;
+    if (!watched.size || (size && (addr >= watched.addr + watched.size ||
+                                   (addr <= watched.addr && size <= watched.addr - addr)))) return;
+    memset(v->desktop_pushed_gen, 0, CG_STAGES * sizeof(uint32_t));
+    v->desktop_rebind_inputs = true;
+    v->import_inputs_watch = {};
+    ++v->import_write_epoch;
+}
+
+// These bytes cannot be decoded from guest RAM while this copy is live.
+void vk_mem_copy_gpu_written(Vk *v, const PoolBuf &p, uint64_t addr, uint64_t size) {
+    if (p.kind != POOL_COPY || !p.cpu_visible || !p.buf || !size) return;
+    invalidate_desktop_inputs(v, addr, size);
+    auto &ranges = p.copy_gpu_writes;
+    uint64_t end = addr + size;
+    auto first = std::lower_bound(ranges.begin(), ranges.end(), addr,
+                                  [](const CgRange &r, uint64_t lo) { return r.addr + r.size < lo; });
+    if (first != ranges.end() && first->addr <= addr && end <= first->addr + first->size) return;
+    auto last = first;
+    for (; last != ranges.end() && last->addr <= end; ++last) {
+        addr = std::min(addr, last->addr);
+        end = std::max(end, last->addr + last->size);
+    }
+    ranges.insert(ranges.erase(first, last), {addr, end - addr});
+    ++v->copy_gpu_write_epoch;
+}
+
+void vk_mem_copy_global_written(Vk *v) {
+    invalidate_desktop_inputs(v, 0, 0);
+    if (v->copy_global_marked == v->mirror_pool_epoch) return;
+    for (const PoolBuf &p : v->pools) vk_mem_copy_gpu_written(v, p, p.addr, p.size);
+    v->copy_global_marked = v->mirror_pool_epoch;
+}
+
+bool vk_mem_copy_cpu_stale(const PoolBuf &p, uint64_t addr, uint64_t size) {
+    const auto &ranges = p.copy_gpu_writes;
+    const auto first = std::lower_bound(ranges.begin(), ranges.end(), addr,
+                                       [](const CgRange &r, uint64_t lo) { return r.addr + r.size <= lo; });
+    return first != ranges.end() && first->addr < addr + size;
+}
+
+bool vk_mem_copy_cpu_stale(Vk *v, uint64_t addr, uint64_t size) {
+    const PoolBuf *p = pool_locate(v, addr, size);
+    return p && vk_mem_copy_cpu_stale(*p, addr, size);
+}
+
+// A recorded CPU upload reestablishes the mirror over just the bytes it overwrote.
+static void copy_cpu_uploaded(Vk *v, const PoolBuf &p, uint64_t addr, uint64_t size) {
+    auto &ranges = p.copy_gpu_writes;
+    const uint64_t end = addr + size;
+    auto first = std::lower_bound(ranges.begin(), ranges.end(), addr,
+                                  [](const CgRange &r, uint64_t lo) { return r.addr + r.size <= lo; });
+    if (first == ranges.end() || first->addr >= end) return;
+    auto last = first;
+    for (; last != ranges.end() && last->addr < end; ++last) {}
+    const uint64_t lo = first->addr, hi = (last - 1)->addr + (last - 1)->size;
+    auto pos = ranges.erase(first, last);
+    if (hi > end) pos = ranges.insert(pos, {end, hi - end});
+    if (lo < addr) ranges.insert(pos, {lo, addr - lo});
+    v->copy_global_marked = v->copy_texel_marked = 0;
+    ++v->copy_gpu_write_epoch;
+}
 
 static const char *mirror_source_name(MirrorWriteKind kind) {
     constexpr const char *names[] = {"other", "storage", "storage-to-end", "storage-bounded", "physical-pointer", "texel-view", "texel-dynamic", "copy", "fill", "update"};
@@ -1005,20 +1278,33 @@ void vk_mem_mirror_queue_mapped(Vk *v, const Program *program, const VkProg *vp,
     }
 }
 
-void vk_mem_mirror_queue_texel(Vk *v, int32_t id, MirrorSource source, std::vector<MirrorPublish> &ranges) {
-    auto publish = [&](size_t slot) {
+void vk_mem_mirror_queue_texel(Vk *v, int32_t id, MirrorSource source, std::vector<MirrorPublish> &ranges, bool recording) {
+    auto mark = [&](size_t slot, bool publish, bool track_copy) {
+        const VkBuffer backing = v->pool_texel_write_buffer[slot];
+        if (!backing) return;
         const uint64_t addr = v->pool_texel_addr[slot], size = v->pool_texel_write_size[slot];
-        if (addr && size)
-            if (const PoolBuf *pool = vk_mem_find(v, addr, size))
-                vk_mem_gpu_written(v, *pool, addr, size, ranges, source);
+        const PoolBuf *pool = pool_locate(v, addr, size);
+        if (!pool || pool->buf != backing) {
+            const auto it = std::find_if(v->pools.begin(), v->pools.end(), [backing](const PoolBuf &p) { return p.buf == backing; });
+            if (it == v->pools.end()) return;
+            pool = &*it;
+        }
+        if (publish) vk_mem_gpu_written(v, *pool, addr, size, ranges, source);
+        if (track_copy) vk_mem_copy_gpu_written(v, *pool, addr, size);
     };
     if (id >= 0) {
-        if ((uint32_t)id < v->pool_guest_limit && (size_t)id < v->pool_texel_addr.size()) publish(id);
+        if ((uint32_t)id < v->pool_guest_limit && (size_t)id < v->pool_texel_addr.size()) mark(id, true, recording);
     } else {
         ++v->mirror_texel_dynamic_uses;
-        if (v->mirror_texel_marked == v->mirror_texel_epoch) return;
-        for (size_t slot = 0; slot < v->pool_texel_addr.size(); ++slot) publish(slot);
-        v->mirror_texel_marked = v->mirror_texel_epoch;
+        const bool publish = v->mirror_texel_marked != v->mirror_texel_epoch;
+        const bool track_copy = recording && v->copy_texel_marked != v->mirror_texel_epoch;
+        if (!publish && !track_copy) {
+            if (recording) invalidate_desktop_inputs(v, 0, 0);
+            return;
+        }
+        for (size_t slot = 0; slot < v->pool_texel_addr.size(); ++slot) mark(slot, publish, track_copy);
+        if (publish) v->mirror_texel_marked = v->mirror_texel_epoch;
+        if (track_copy) v->copy_texel_marked = v->mirror_texel_epoch;
     }
 }
 
@@ -1073,9 +1359,8 @@ void vk_mem_mirror_collect(Vk *v, std::vector<MirrorPublish> &ranges, std::vecto
 
 void vk_mem_gpu_written(Vk *v, const PoolBuf &p, uint64_t addr, uint64_t size, std::vector<MirrorPublish> &publications,
                         MirrorSource source) {
-    if (v->mem_mode != CG_MEM_MIRROR || !p.cpu_visible || p.kind != POOL_COPY || !p.buf || !size ||
-        !__atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE))
-        return;
+    if (!p.cpu_visible || p.kind != POOL_COPY || !p.buf || !size) return;
+    if (!__atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE)) return;
     uint64_t lo = addr & ~4095ull, hi = (addr + size + 4095) & ~4095ull;
     const bool track = p.mirror_tracked;
     auto &ranges = p.mirror_gpu_ranges;
@@ -1105,6 +1390,13 @@ void vk_mem_mirror_publish(Vk *v, VkCommandBuffer cb, std::vector<MirrorPublish>
     if (v->mirror_publish_bytes.empty()) v->mirror_publish_bytes.resize(chunk);
     auto *bytes = v->mirror_publish_bytes.data();
     for (const MirrorPublish &r : uploads) {
+        PoolBuf *owner = nullptr;
+        if (v->diag_pools) {
+            const uint64_t base = r.addr - r.offset;
+            auto it = std::lower_bound(v->pools.begin(), v->pools.end(), base,
+                                       [](const PoolBuf &p, uint64_t addr) { return p.addr < addr; });
+            if (it != v->pools.end() && it->addr == base && it->buf == r.buffer) owner = &*it;
+        }
         auto stats = [&](uint64_t off, uint64_t size) {
             if (v->watch_thread) {
                 PoolBuf pool;
@@ -1112,6 +1404,10 @@ void vk_mem_mirror_publish(Vk *v, VkCommandBuffer cb, std::vector<MirrorPublish>
                 pool.watch_id = r.watch_id, pool.buf = r.buffer;
                 vk_watch_write(v, pool, WatchWriteKind::Dirty, r.offset + off, size, 0, UINT32_MAX, 0, 0, 0, 0, 0,
                                bytes + off % chunk);
+            }
+            if (owner) {
+                owner->diag_mirror_bytes += size;
+                owner->diag_changed = true;
             }
             submit_count(SM_COPY_REGIONS);
             submit_count(SM_COPY_BYTES, size);
@@ -1187,11 +1483,12 @@ void vk_mem_mirror_publish(Vk *v, VkCommandBuffer cb, std::vector<MirrorPublish>
     uploads.clear();
 }
 
-const PoolBuf *vk_mem_handle_pool(Vk *v, uint64_t addr, uint64_t size, SubmitSample &profile) {
-    const PoolBuf *p = pool_locate(v, addr, size);
-    profile.value[SM_HANDLE_SEARCHES]++;
-    if (p && p->addr == profile.previous_handle_pool) profile.value[SM_HANDLE_LOCAL]++;
-    profile.previous_handle_pool = p ? p->addr : UINT64_MAX;
+const PoolBuf *vk_mem_handle_pool(Vk *v, uint64_t addr, uint64_t size, SubmitSample *profile, CgRange *range) {
+    const PoolBuf *p = pool_locate(v, addr, size, profile, true, range);
+    if (profile) {
+        if (p && p->addr == profile->previous_handle_pool) profile->value[SM_HANDLE_LOCAL]++;
+        profile->previous_handle_pool = p ? p->addr : UINT64_MAX;
+    }
     return p;
 }
 
@@ -1209,7 +1506,9 @@ const PoolBuf *vk_mem_buf(Vk *v, uint64_t addr, uint64_t size) {
 
 static uint64_t seq_done(Vk *v) {
     uint64_t d = 0;
-    if (v->seq_tl) vk_timeline_poll(v->dev, v->seq_tl, &d);
+    if (vk_submit_terminal(v)) return 0;
+    if (v->seq_tl && vk_sync_failed(v, vk_timeline_poll(v->dev, v->seq_tl, &d))) return 0;
+    if (v->strict_import && v->async_parts) d = std::min(d, v->issued_part.load(std::memory_order_acquire));
     return d;
 }
 
@@ -1650,7 +1949,9 @@ static void prof_harvest(Vk *v, Cmd &c) {
     std::vector<uint64_t> ts((size_t)n * 2);
     if (vkGetQueryPoolResults(v->dev, c.pq, 0, n * 2, ts.size() * 8, ts.data(), 8, VK_QUERY_RESULT_64_BIT)) return;
     for (uint32_t i = 0; i < n; i++) {
-        Vk::ProfAcc &a = v->prof_acc[c.pq_label[i]];
+        const uint32_t label = c.pq_label[i];
+        Vk::ProfAcc &a = v->prof_acc[label];
+        if (label == VK_PROF_IMPORT_DETILE && a.desc.empty()) a.desc = "IMPORT detile and transfer";
         const uint64_t ns = ts[2 * i + 1] > ts[2 * i] ? (uint64_t)((double)(ts[2 * i + 1] - ts[2 * i]) * v->props.limits.timestampPeriod) : 0;
         if (v->trace_loss && ns >= 250000000 && v->props.vendorID == 0x10de) {
             unsigned count = ++v->slow_passes;
@@ -1704,22 +2005,24 @@ static void prof_write(Vk *v, Cmd &c, int end, VkPipelineStageFlags2 stage = VK_
 // Inside a pass (just after its start, just before its end): a device that times at its encoders' stages
 // (KosmicKrisp: Metal 4's timestamps after a render stage) times the pass's own encoder, which timestamps outside
 // passes (in its compute encoders around them) do not
-void vk_prof_begin(Vk *v, uint32_t label) {
+void vk_prof_begin(Vk *v, uint32_t label, VkPipelineStageFlags2 stage) {
     if (!v->prof || v->cur_cmd < 0) return;
     if (v->prof_open >= 0) prof_write(v, v->cmds[(size_t)v->cur_cmd], 1);
     v->prof_open = label;
-    prof_write(v, v->cmds[(size_t)v->cur_cmd], 0, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT);
+    prof_write(v, v->cmds[(size_t)v->cur_cmd], 0, stage);
 }
 
-void vk_prof_end(Vk *v) {
+void vk_prof_end(Vk *v, VkPipelineStageFlags2 stage) {
     if (!v->prof || v->cur_cmd < 0 || v->prof_open < 0) return;
-    prof_write(v, v->cmds[(size_t)v->cur_cmd], 1, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
+    prof_write(v, v->cmds[(size_t)v->cur_cmd], 1, stage);
     v->prof_open = -1;
 }
 
 // The GPU time of the parts done (in submit order): counted with the batch being recorded, and a batch's whole time
 // (its parts') for the throttle once its last part is read
 static void cmd_harvest(Vk *v, uint64_t sdone) {
+    // Part completion makes direct writes visible. Copied readbacks have a separate drain.
+    if (v->strict_import) v->import_cpu_done = std::max(v->import_cpu_done, sdone);
     for (;;) {
         Cmd *c = nullptr;
         for (Cmd &k : v->cmds)
@@ -1754,13 +2057,44 @@ static void cmd_harvest(Vk *v, uint64_t sdone) {
                        p.readbacks, p.textures, p.compute, p.passes, p.flushed, p.staging_refused, p.descriptor_flushes, count);
         }
         if (!c->watch.empty()) watch_indirect_part(v, *c, ns);
-        if (v->batch) v->batch->gpu_ns += ns;
+        if (v->batch) {
+            v->batch->gpu_ns += ns;
+            if (ns) {
+                v->batch->import_count(IF_GPU_HARVEST_PARTS);
+                if (c->fence != v->batch->fence) v->batch->import_count(IF_GPU_HARVEST_EARLIER);
+            }
+        }
         v->prof_gpu += ns;
         if (c->fence != v->gpu_acc_fence) v->gpu_acc = 0, v->gpu_acc_fence = c->fence;
         v->gpu_acc += ns;
         if (c->last) v->last_batch_ns = v->gpu_acc, v->gpu_acc = 0;
         prof_harvest(v, *c);
     }
+}
+
+static bool cmd_open(Vk *v, const Cmd &c, bool fresh) {
+    const VkResult reset = vkResetCommandPool(v->dev, c.pool, 0);
+    if (reset != VK_SUCCESS) {
+        if (fresh) vkDestroyCommandPool(v->dev, c.pool, nullptr);
+        vk_sync_failed(v, reset, "reset command pool");
+        return false;
+    }
+    const VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                         VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    const VkResult begin = vkBeginCommandBuffer(c.cb, &bi);
+    if (begin != VK_SUCCESS) {
+        if (fresh) vkDestroyCommandPool(v->dev, c.pool, nullptr);
+        vk_sync_failed(v, begin, "begin command buffer");
+        return false;
+    }
+    return true;
+}
+
+static VkQueryPool cmd_queries(Vk *v, uint32_t count) {
+    const VkQueryPoolCreateInfo info = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0,
+                                        VK_QUERY_TYPE_TIMESTAMP, count, 0};
+    VkQueryPool pool = VK_NULL_HANDLE;
+    return vkCreateQueryPool(v->dev, &info, nullptr, &pool) == VK_SUCCESS ? pool : VK_NULL_HANDLE;
 }
 
 static void cmd_start(Vk *v, Cmd &c) {
@@ -1770,9 +2104,6 @@ static void cmd_start(Vk *v, Cmd &c) {
     c.watch_bytes = WATCH_STAMPS_BYTES;
     if (c.watch_args) memset(c.watch_alloc.map, 0, WATCH_STAMPS_BYTES);
     c.initial_layouts.clear();
-    vkResetCommandPool(v->dev, c.pool, 0);
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    vkBeginCommandBuffer(c.cb, &bi);
     if (c.watch_queries && c.watch_args) vkCmdResetQueryPool(c.cb, c.watch_queries, 0, WATCH_SPANS * 2);
     if (c.qp) {
         vkCmdResetQueryPool(c.cb, c.qp, 0, 2);
@@ -1785,14 +2116,17 @@ static void cmd_start(Vk *v, Cmd &c) {
     }
     if (v->trace_loss) v->recording = {};
     c.seq = 0, c.fence = v->batch ? v->batch->fence : 0, c.timed = 0, c.last = 0;
+    c.pool_bindings = 0;
     c.staging_start = c.staging_end = 0;
 }
 
 void vk_cmd_begin(Vk *v) {
+    if (vk_submit_terminal(v)) return;
     SubmitPhase phase(SM_SUBMIT);
     WaitTiming poll("command_part_poll");
     uint64_t sd = seq_done(v);
     poll.stop();
+    if (vk_submit_terminal(v)) return;
     {
         WaitTiming harvest("command_query_harvest");
         cmd_harvest(v, sd);
@@ -1810,29 +2144,39 @@ void vk_cmd_begin(Vk *v) {
         if (v->cmds[i].seq && v->cmds[i].seq <= sd) pick = (int)i;
     if (pick < 0 && v->cmds.size() < (size_t)Vk::CMD_MAX) {
         Cmd c;
-        VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, v->qfam};
-        vkCreateCommandPool(v->dev, &pci, nullptr, &c.pool);
-        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, c.pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-        vkAllocateCommandBuffers(v->dev, &ai, &c.cb);
-        if (v->has_timestamps) {   // the parts' GPU time (CgCoreFrameStats.gpu_ns)
-            VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2, 0};
-            vkCreateQueryPool(v->dev, &qi, nullptr, &c.qp);
-            if (v->prof) {
-                VkQueryPoolCreateInfo pi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, PROF_PAIRS * 2, 0};
-                vkCreateQueryPool(v->dev, &pi, nullptr, &c.pq);
-            }
+        const VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                             VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, v->qfam};
+        VkResult result = vkCreateCommandPool(v->dev, &pci, nullptr, &c.pool);
+        if (result != VK_SUCCESS || !c.pool) {
+            vk_sync_failed(v, result == VK_SUCCESS ? VK_ERROR_INITIALIZATION_FAILED : result, "create command pool");
+            return;
+        }
+        const VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, c.pool,
+                                                 VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        result = vkAllocateCommandBuffers(v->dev, &ai, &c.cb);
+        if (result != VK_SUCCESS || !c.cb) {
+            vkDestroyCommandPool(v->dev, c.pool, nullptr);
+            vk_sync_failed(v, result == VK_SUCCESS ? VK_ERROR_INITIALIZATION_FAILED : result, "allocate command buffer");
+            return;
+        }
+        if (!cmd_open(v, c, true)) return;
+        if (v->has_timestamps) {
+            c.qp = cmd_queries(v, 2);
+            if (v->prof) c.pq = cmd_queries(v, PROF_PAIRS * 2);
         }
         if (v->watch_thread) {
-            VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP,
-                                        WATCH_SPANS * 2, 0};
-            if (vkCreateQueryPool(v->dev, &qi, nullptr, &c.watch_queries) == VK_SUCCESS)
+            c.watch_queries = cmd_queries(v, WATCH_SPANS * 2);
+            if (c.watch_queries)
                 c.watch_args = vk_buffer(v, WATCH_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                                          &c.watch_alloc);
             if (!c.watch_args) vk_log(v, "core: GPU watchdog could not allocate timestamp readback");
         }
+        cmd_start(v, c);
         v->cmds.push_back(std::move(c));
-        pick = (int)v->cmds.size() - 1;
+        v->cur_cmd = (int)v->cmds.size() - 1, v->cur_cb = v->cmds.back().cb;
+        vk_checkpoint(v, CP_PART);
+        return;
     }
     if (pick < 0) {   // all in use: the oldest part's
         for (size_t i = 0; i < v->cmds.size(); i++)
@@ -1843,21 +2187,118 @@ void vk_cmd_begin(Vk *v) {
                    (unsigned long long)v->cmd_waits);
         v->wait_why = Vk::WAIT_CMD;
         const Cmd &oldest = v->cmds[(size_t)pick];
-        vk_wait_seq(v, oldest.seq, "command_slot", oldest.fence, sd);
+        const VkResult ready = vk_wait_seq(v, oldest.seq, "command_slot", oldest.fence, sd);
         v->wait_why = Vk::WAIT_OTHER;
+        if (ready != VK_SUCCESS || vk_submit_terminal(v)) return;
         WaitTiming harvest("command_query_harvest");
         cmd_harvest(v, v->cmds[(size_t)pick].seq);
     }
     Cmd &c = v->cmds[(size_t)pick];
     {
         WaitTiming timing("command_reset_begin");
+        if (!cmd_open(v, c, false)) return;
         cmd_start(v, c);
     }
     v->cur_cmd = pick, v->cur_cb = c.cb;
     vk_checkpoint(v, CP_PART);
 }
 
+static size_t import_ledger_fixed(const Vk *v) {
+    return sizeof v->import_promotions + sizeof v->import_ready_words + sizeof v->import_write_memo +
+           sizeof v->import_run_ends + (Vk::CMD_MAX + 2) * sizeof(ImportRanges) + sizeof(ImportLedgerStats);
+}
+
+static bool import_reserve(Vk *v, ImportRanges &ranges, size_t count) {
+    if (count <= ranges.capacity()) return true;
+    const size_t capacity = std::max(count, 2 * ranges.capacity());
+    const size_t fixed = import_ledger_fixed(v);
+    const size_t growth = capacity * sizeof(CgRange);
+    std::unique_ptr<CgRange[]> data(new (std::nothrow) CgRange[capacity]);
+    if (!data) std::abort();
+    if (v->import_stats)
+        v->import_ledger_stats.peak = std::max(v->import_ledger_stats.peak, fixed + v->import_ledger_bytes + capacity * sizeof(CgRange));
+    if (!ranges.empty()) std::copy_n(ranges.begin(), ranges.size(), data.get());
+    ranges.data = std::move(data);
+    v->import_ledger_bytes += (capacity - ranges.capacity()) * sizeof(CgRange);
+    ranges.reserved = capacity;
+    return true;
+}
+
+static void import_coalesce(ImportRanges &ranges, size_t begin) {
+    if (begin == ranges.size()) return;
+    auto first = ranges.begin() + begin;
+    auto out = first;
+    for (auto it = first + 1; it != ranges.end(); ++it) {
+        const uint64_t end = out->addr + out->size;
+        if (it->addr <= end) out->size = std::max(end, it->addr + it->size) - out->addr;
+        else *++out = *it;
+    }
+    ranges.count = out + 1 - ranges.begin();
+}
+
+static bool import_range_less(const CgRange &a, const CgRange &b) {
+    return a.addr < b.addr;
+}
+
+static void import_sort_writes(Vk *v, size_t begin) {
+    auto &ranges = v->import_write_ranges;
+    if (ranges.size() - begin < 2) return;
+    if (v->batch) v->batch->import_count(IF_SORT_ENTRIES, ranges.size() - begin);
+    std::sort(ranges.begin() + begin, ranges.end(), import_range_less);
+    import_coalesce(ranges, begin);
+}
+
+static void import_merge_writes(Vk *v) {
+    auto &ranges = v->import_write_ranges;
+    const size_t prefix = v->import_run_count ? v->import_run_ends[0] : 0;
+    if (!prefix) {
+        import_sort_writes(v, 0);
+        return;
+    }
+    if (prefix == ranges.size()) return;
+    // Keep the large sorted prefix in place. Only the bounded suffix needs scratch.
+    import_sort_writes(v, prefix);
+    auto &tail = v->import_merge_scratch;
+    const size_t suffix = ranges.size() - prefix;
+    if (!import_reserve(v, tail, suffix)) {
+        import_sort_writes(v, 0);
+        return;
+    }
+    std::copy(ranges.begin() + prefix, ranges.end(), tail.begin());
+    size_t i = prefix, j = suffix, out = ranges.size();
+    while (j) {
+        if (!i || ranges.data[i - 1].addr <= tail[j - 1].addr) ranges.data[--out] = tail.data[--j];
+        else ranges.data[--out] = ranges.data[--i];
+    }
+    import_coalesce(ranges, 0);
+}
+
+static void import_seal_writes(Vk *v, Cmd &c) {
+    c.import_writes.clear();
+    if (v->import_range_seq == c.seq) {
+        ImportFrameTimer measured(v->import_stats ? &v->import_ledger_stats.sort_ns : nullptr);
+        ImportDetailScope timing(v->batch, IF_INTERVAL_SORT);
+        import_merge_writes(v);
+        std::swap(c.import_writes, v->import_write_ranges);
+    }
+    if (v->import_stats) v->import_ledger_stats.sealed += c.import_writes.size();
+    if (v->batch && v->batch->profile_import) {
+        v->batch->import_count(IF_INTERVAL_SEALED, c.import_writes.size());
+        auto &scratch = v->batch->import_frame[IF_LEDGER_SCRATCH];
+        scratch = std::max<uint64_t>(scratch, v->import_merge_scratch.capacity() * sizeof(CgRange));
+        size_t entries = v->import_write_ranges.capacity();
+        for (const Cmd &part : v->cmds) entries += part.import_writes.capacity();
+        auto &peak = v->batch->import_frame[IF_INTERVAL_BYTES];
+        peak = std::max<uint64_t>(peak, entries * sizeof(CgRange) + sizeof v->import_run_ends + sizeof v->import_tail_begin + sizeof v->import_tail_end);
+    }
+}
+
 VkResult vk_cmd_submit(Vk *v, uint64_t fence, bool inline_part) {
+    if (v->cur_cmd < 0 || !v->cur_cb) {
+        const VkResult error = v->submit_error.load(std::memory_order_acquire);
+        return error != VK_SUCCESS ? error : VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (v->batch) v->batch->import_count(IF_PARTS);
     SubmitPhase phase(SM_SUBMIT);
     SubmitSample *profile = phase.sample;
     if (profile) {
@@ -1872,21 +2313,29 @@ VkResult vk_cmd_submit(Vk *v, uint64_t fence, bool inline_part) {
     Cmd &c = v->cmds[(size_t)v->cur_cmd];
     vk_watch_end(v);
     vk_checkpoint(v, CP_END);
+    if ((v->mem_mode == CG_MEM_IMPORT && (fence || v->import_write_seq > v->seq_submitted)) ||
+        v->readback_recording_seq > v->seq_submitted) vk_mem_host_barrier(v, c.cb);
     prof_write(v, c, 1);
     if (c.qp) vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c.qp, 1), c.timed = 1;
     c.seq = ++v->seq_submitted, c.last = fence != 0;
+    if (v->strict_import) {
+        import_seal_writes(v, c);
+        // An unbounded address can also reach a registration whose backing is retiring.
+        c.import_global_write = v->import_global_broad_seq == c.seq;
+    }
     c.fence = v->batch ? v->batch->fence : fence;
     c.staging_start = v->batch_start, c.staging_end = v->staging_head;
     v->batch_start = v->staging_head;
     if (v->trace_loss) {
-        plat_mutex_lock(&v->qlock);
+        plat_mutex_lock(&v->history_lock);
         PartTrace &p = v->recording;
         p.seq = c.seq, p.batch = c.fence, p.start = c.staging_start, p.end = c.staging_end, p.pool = v->pool_cur;
         v->recent[c.seq % 64] = p;
-        plat_mutex_unlock(&v->qlock);
+        plat_mutex_unlock(&v->history_lock);
     }
     VkResult r = vk_submit_part(v, c, fence, inline_part || (v->batch && v->batch->trace));
     v->cur_cmd = -1, v->cur_cb = VK_NULL_HANDLE;
+    ++v->flush_gen;
     return r;
 }
 
@@ -1903,16 +2352,19 @@ int vk_mem_flush_midbatch(Vk *v) {
         phase.sample->value[SM_STAGING_CUTS]++;
         for (uint32_t &work : phase.sample->cut_work) work = 0;
     }
-    vk_cmd_submit(v, 0, true);
+    if (vk_sync_failed(v, vk_cmd_submit(v, 0, true))) return 0;
+    VkResult idle;
     plat_mutex_lock(&v->qlock);
     {
         WaitTiming timing("staging_flush_idle", v->batch ? v->batch->fence : 0, v->submitted, 0, v->seq_submitted);
-        vkQueueWaitIdle(v->q);
+        idle = vk_queue_idle(v, v->q);
     }
     plat_mutex_unlock(&v->qlock);
+    if (vk_sync_failed(v, idle)) return 0;
     cmd_harvest(v, v->seq_submitted);
     vk_mem_readback_drain(v, UINT64_MAX);   // every GPU copy recorded so far completed; flush staging before reuse
     Cmd &c = v->cmds[(size_t)k];
+    if (!cmd_open(v, c, false)) return 0;
     cmd_start(v, c);
     v->cur_cmd = k, v->cur_cb = c.cb;
     vk_checkpoint(v, CP_PART);
@@ -1923,25 +2375,357 @@ int vk_mem_flush_midbatch(Vk *v) {
         for (VkDescriptorPool dp : f.desc_pools) vkResetDescriptorPool(v->dev, dp, 0);
         f.desc_pool_cur = 0;
     }
-    v->flush_gen++;
     return 1;
 }
 
 // Submits the part recorded so far without waiting for it and goes on in a command buffer of its own; what the part
 // holds (its command buffer, staging bytes, readbacks) is retired by its seq_tl value. Outside passes only.
-int vk_mem_split(Vk *v) {
+int vk_mem_split(Vk *v, bool keep_staging) {
     if (!v->cur_cb || v->cur_in_pass || v->cur_cmd < 0) return 0;
-    vk_cmd_submit(v, 0);
+    const uint64_t start = v->batch_start;
+    if (vk_sync_failed(v, vk_cmd_submit(v, 0))) return 0;
+    if (keep_staging) v->batch_start = start;
     vk_cmd_begin(v);
-    v->flush_gen++;
+    if (!v->cur_cb) return 0;
     return 1;
+}
+
+static void import_invalidate_words(Vk *v, uint64_t addr, uint64_t size) {
+    if (!v->import_word_pages) return;
+    // An unaligned word can start up to three bytes before this write.
+    const uint64_t first = (addr >= 3 ? addr - 3 : 0) >> 12;
+    const uint64_t count = ((addr + size - 1) >> 12) - first + 1;
+    uint64_t pages = v->import_word_pages;
+    if (count < 64) pages &= std::rotl((1ull << count) - 1, (int)(first & 63));
+    while (pages) {
+        const unsigned i = std::countr_zero(pages);
+        bool used = false;
+        for (uint64_t &word : v->import_ready_words[i]) {
+            if (word < addr + size && addr < word + 4) word = 0;
+            used |= word != 0;
+        }
+        if (!used) v->import_word_pages &= ~(1ull << i);
+        pages &= pages - 1;
+    }
+}
+
+// Visibility coverage and image freshness have different lifetimes. A clear,
+// remap or writeback can retire image dirtiness within the same command part.
+static void import_write_range(Vk *v, uint64_t seq, uint64_t addr, uint64_t size, bool possible) {
+    if (!size || size > UINT64_MAX - addr) return;
+    const CgRange observed = v->import_inputs_watch;
+    if (observed.size && addr < observed.addr + observed.size && observed.addr < addr + size) {
+        ++v->import_write_epoch;
+        v->import_inputs_watch = {};
+    }
+    if (possible) {
+        if (v->batch) v->batch->import_count(IF_SHADER_RANGES);
+        if (v->import_memo_part != seq || v->import_memo_images != v->imgs_gen ||
+            v->import_memo_refresh != v->img_refresh_gen) {
+            v->import_memo_part = seq;
+            v->import_memo_images = v->imgs_gen;
+            v->import_memo_refresh = v->img_refresh_gen;
+            ++v->import_memo_stamp;
+        }
+        const uint64_t index = (addr >> 4) ^ (addr >> 12) ^ (addr >> 24) ^ (size >> 2);
+        auto &memo = v->import_write_memo[index & (std::size(v->import_write_memo) - 1)];
+        if (memo.stamp == v->import_memo_stamp && memo.range.addr == addr && memo.range.size == size) {
+            if (v->batch) v->batch->import_count(IF_SHADER_REPEAT);
+            return;
+        }
+        memo = {v->import_memo_stamp, {addr, size}};
+        v->import_images_pending |= vk_img_mark_storage(v, addr, size, TEX_SHADER);
+    }
+    import_invalidate_words(v, addr, size);
+    auto &ranges = v->import_write_ranges;
+    if (v->import_range_seq != seq) {
+        v->import_range_seq = seq;
+        v->import_run_count = 0;
+        v->import_tail_begin = UINT64_MAX, v->import_tail_end = 0;
+        ranges.clear();
+    }
+    v->import_tail_begin = std::min(v->import_tail_begin, addr);
+    v->import_tail_end = std::max(v->import_tail_end, addr + size);
+    const size_t begin = v->import_run_count ? v->import_run_ends[v->import_run_count - 1] : 0;
+    // Consecutive identical or overlapping writes are common with stable bindings.
+    // Only merge into the unsorted tail, which has no search index to update.
+    if (ranges.size() > begin) {
+        CgRange &last = ranges.back();
+        if (addr >= last.addr && addr <= last.addr + last.size) {
+            last.size = std::max(last.size, addr + size - last.addr);
+            return;
+        }
+    }
+    if (v->batch && ranges.size() == ranges.capacity())
+        v->batch->import_count(IF_INTERVAL_MOVED, ranges.size());
+    import_reserve(v, ranges, ranges.size() + 1);
+    ranges.data[ranges.count++] = {addr, size};
+    if (ranges.size() - begin == Vk::IMPORT_WRITE_RUN) {
+        ImportFrameTimer measured(v->import_stats ? &v->import_ledger_stats.sort_ns : nullptr);
+        ImportDetailScope timing(v->batch, IF_INTERVAL_SORT);
+        if (v->import_run_count + 1 == Vk::IMPORT_WRITE_RUNS) {
+            // Bound the number of binary searches a CPU input may require.
+            import_merge_writes(v);
+            v->import_run_count = 0;
+        } else import_sort_writes(v, begin);
+        v->import_run_ends[v->import_run_count++] = ranges.size();
+        v->import_tail_begin = UINT64_MAX, v->import_tail_end = 0;
+    }
+}
+
+// Imported writes need the part marker even when no copy-backed readback was recorded.
+void vk_mem_import_written(Vk *v, const PoolBuf *p, uint64_t addr, uint64_t size, bool possible) {
+    if (v->mem_mode != CG_MEM_IMPORT || (p && p->kind == POOL_COPY)) return;
+    Batch *batch = v->strict_import ? v->batch : nullptr;
+    const bool sample = batch && batch->profile_import &&
+        (uint32_t(batch->import_frame[IF_WRITES]++) * 0x9e3779b9u < (1u << 26));
+    if (sample) batch->import_count(IF_WRITES_SAMPLED);
+    ImportDetailScope timing(sample ? batch : nullptr, IF_WRITE_RECORD);
+    const uint64_t seq = v->seq_submitted + 1;
+    v->import_write_seq = seq;
+    uint64_t &writer = p ? p->import_write_seq : v->import_global_write_seq;
+    if (writer != seq) {
+        ++v->import_write_epoch;
+    }
+    writer = seq;
+    if (!v->strict_import) {
+        invalidate_desktop_inputs(v, size || !p ? addr : p->addr, size || !p ? size : p->size);
+        return;
+    }
+    if (p && !p->cpu_visible) return;
+    if (!p && !size && v->import_inputs_watch.size) {
+        ++v->import_write_epoch;
+        v->import_inputs_watch = {};
+    }
+    if (size && !possible) {
+        v->import_images_pending |= vk_img_mark_storage(v, addr, size, TEX_GPU_WRITE);
+        import_write_range(v, seq, addr, size, false);
+    } else if (p) {
+        import_write_range(v, seq, size ? addr : p->addr, size ? size : p->size, true);
+    } else if (size) {
+        import_write_range(v, seq, addr, size, true);
+    } else if (v->import_global_broad_seq != seq || v->import_global_images_gen != v->imgs_gen ||
+               v->import_global_refresh_gen != v->img_refresh_gen) {
+        if (v->import_global_broad_seq != seq && v->batch) v->batch->import_count(IF_GLOBAL_PARTS);
+        v->import_global_broad_seq = seq;
+        v->import_word_pages = 0;
+        v->import_global_images_gen = v->imgs_gen;
+        v->import_global_refresh_gen = v->img_refresh_gen;
+        for (const PoolBuf &pool : v->pools)
+            if (pool.kind == POOL_IMPORTED)
+                import_write_range(v, seq, pool.addr, pool.size, true);
+    }
+}
+
+std::span<const Vk::WritableTexelRange> vk_mem_import_texel_ranges(Vk *v) {
+    auto &ranges = v->import_writable_texels;
+    if (v->import_writable_texel_epoch == v->mirror_texel_epoch) return ranges;
+    v->import_writable_texel_epoch = v->mirror_texel_epoch;
+    ranges.clear();
+    for (size_t i = 0; i < v->pool_writable_texels.size(); ++i)
+        for (uint64_t bits = v->pool_writable_texels[i]; bits; bits &= bits - 1) {
+            const size_t slot = i * 64 + std::countr_zero(bits);
+            const uint64_t addr = v->pool_texel_addr[slot], size = v->pool_texel_write_size[slot];
+            if (size && size <= UINT64_MAX - addr)
+                ranges.push_back({{addr, size}, v->pool_texel_write_buffer[slot]});
+        }
+    // Keep the covering buffer so an unrelated pool's CPU reads retain their fast path.
+    std::sort(ranges.begin(), ranges.end(), [](const auto &a, const auto &b) {
+        return a.buffer == b.buffer ? a.physical.addr < b.physical.addr : std::less<VkBuffer>{}(a.buffer, b.buffer);
+    });
+    size_t count = 0;
+    for (const auto &range : ranges) {
+        const auto [addr, size] = range.physical;
+        if (count && ranges[count - 1].buffer == range.buffer) {
+            CgRange &last = ranges[count - 1].physical;
+            if (addr <= last.addr + last.size) {
+                last.size = std::max(last.addr + last.size, addr + size) - last.addr;
+                continue;
+            }
+        }
+        ranges[count++] = range;
+    }
+    ranges.resize(count);
+    if (!std::is_sorted(ranges.begin(), ranges.end(), [](const auto &a, const auto &b) { return a.physical.addr < b.physical.addr; }))
+        std::sort(ranges.begin(), ranges.end(), [](const auto &a, const auto &b) { return a.physical.addr < b.physical.addr; });
+    uint64_t max_end = 0;
+    for (auto &r : ranges) r.max_end = max_end = std::max(max_end, r.physical.addr + r.physical.size);
+    return ranges;
+}
+
+void vk_mem_import_texel_written(Vk *v, int32_t id) {
+    auto record = [&](uint64_t addr, uint64_t size, VkBuffer backing) {
+        if (!backing) return;
+        const PoolBuf *p = pool_locate(v, addr, size);
+        if (!p || p->buf != backing) {
+            const auto found = std::find_if(v->pools.begin(), v->pools.end(),
+                                           [backing](const PoolBuf &pool) { return pool.buf == backing; });
+            if (found == v->pools.end()) {
+                // An older descriptor can still reach a retiring import.
+                vk_mem_import_written(v, nullptr, addr, size, true);
+                return;
+            }
+            p = &*found;
+        }
+        vk_mem_import_written(v, p, addr, size, true);
+    };
+    if (id >= 0) {
+        if ((size_t)id < v->pool_texel_write_buffer.size())
+            record(v->pool_texel_addr[id], v->pool_texel_write_size[id], v->pool_texel_write_buffer[id]);
+        return;
+    }
+    const uint64_t seq = v->seq_submitted + 1;
+    if (v->import_texel_seq == seq && v->import_texel_epoch == v->mirror_texel_epoch &&
+        v->import_texel_images_gen == v->imgs_gen && v->import_texel_refresh_gen == v->img_refresh_gen) return;
+    if (v->import_texel_seq != seq && v->batch) v->batch->import_count(IF_DYNAMIC_TEXEL_PARTS);
+    v->import_texel_seq = seq;
+    v->import_texel_epoch = v->mirror_texel_epoch;
+    v->import_texel_images_gen = v->imgs_gen;
+    v->import_texel_refresh_gen = v->img_refresh_gen;
+    for (const auto &r : vk_mem_import_texel_ranges(v))
+        record(r.physical.addr, r.physical.size, r.buffer);
+}
+
+static bool import_range_hits(std::span<const CgRange> ranges, uint64_t addr, uint64_t size) {
+    const auto range = std::lower_bound(ranges.begin(), ranges.end(), addr,
+                                        [](const CgRange &r, uint64_t a) { return r.addr + r.size <= a; });
+    return range != ranges.end() && range->addr < addr + size;
+}
+
+static bool import_recording_hits(const Vk *v, uint64_t addr, uint64_t size) {
+    const std::span<const CgRange> ranges(v->import_write_ranges);
+    size_t begin = 0;
+    for (size_t i = 0; i < v->import_run_count; ++i) {
+        const size_t end = v->import_run_ends[i];
+        const auto run = ranges.subspan(begin, end - begin);
+        if (run.front().addr < addr + size && addr < run.back().addr + run.back().size &&
+            import_range_hits(run, addr, size)) return true;
+        begin = end;
+    }
+    if (addr >= v->import_tail_end || addr + size <= v->import_tail_begin) return false;
+    for (const CgRange &r : ranges.subspan(begin))
+        if (r.addr < addr + size && addr < r.addr + r.size) return true;
+    return false;
+}
+
+static uint64_t import_exact_writer(Vk *v, uint64_t addr, uint64_t size, uint64_t writer) {
+    const uint64_t recording = v->seq_submitted + 1;
+    if (v->import_global_broad_seq == recording ||
+        (v->import_range_seq == recording && import_recording_hits(v, addr, size)))
+        return recording;
+    for (const Cmd &cmd : v->cmds)
+        if (cmd.seq > writer && (cmd.import_global_write || import_range_hits(cmd.import_writes, addr, size)))
+            writer = cmd.seq;
+    return writer;
+}
+
+uint64_t vk_mem_import_writer(Vk *v, uint64_t addr, uint64_t size, const PoolBuf *p) {
+    if (!v->import_write_seq || !size || size > UINT64_MAX - addr) return 0;
+    if (v->strict_import) {
+        uint64_t writer = v->import_cpu_done;
+        if (vk_mem_import_pending(v, p)) writer = import_exact_writer(v, addr, size, writer);
+        if (v->import_stats) {
+            if (writer <= v->import_cpu_done) ++v->import_ledger_stats.ready;
+            else ++v->import_ledger_stats.pending;
+        }
+        return writer;
+    }
+    if (!v->import_direct_overlap) {
+        const PoolBuf *p = pool_locate(v, addr, size);
+        return p && p->kind != POOL_COPY ? std::max(p->import_write_seq, v->import_global_write_seq) : 0;
+    }
+    // A transfer through an earlier registration can write into a later one's guest bytes.
+    uint64_t writer = 0;
+    for (const PoolBuf &p : v->pools) {
+        if (p.addr >= addr + size) break;
+        if (p.kind != POOL_COPY && p.addr + p.size > addr)
+            writer = std::max({writer, p.import_write_seq, v->import_global_write_seq});
+    }
+    return writer;
+}
+
+bool vk_mem_import_word_ready(Vk *v, const PoolBuf &p, uint64_t addr) {
+    if (p.import_write_seq <= v->import_cpu_done && v->import_global_write_seq <= v->import_cpu_done &&
+        !v->import_direct_overlap) {
+        if (v->strict_import && v->import_stats) ++v->import_ledger_stats.ready;
+        return true;
+    }
+    if (!v->strict_import) return vk_mem_import_writer(v, addr, 4) <= v->import_cpu_done;
+    if (v->import_word_seq != v->seq_submitted || v->import_word_pool_gen != v->pool_generation) {
+        v->import_word_seq = v->seq_submitted;
+        v->import_word_pool_gen = v->pool_generation;
+        v->import_word_pages = 0;
+    }
+    const unsigned i = (addr >> 12) & 63;
+    const uint64_t bit = 1ull << i;
+    auto &page = v->import_ready_words[i];
+    auto &word = page[((addr >> 2) ^ (addr >> 5)) & 3];
+    if ((v->import_word_pages & bit) && word == addr) {
+        if (v->batch) v->batch->import_count(IF_WORD_CACHE_HIT);
+        if (v->import_stats) ++v->import_ledger_stats.ready;
+        return true;
+    }
+    if (v->batch) v->batch->import_count(IF_WORD_CACHE_MISS);
+    if (vk_mem_import_writer(v, addr, 4) > v->import_cpu_done) return false;
+    if (!(v->import_word_pages & bit)) std::fill(std::begin(page), std::end(page), 0);
+    word = addr;
+    v->import_word_pages |= bit;
+    return true;
+}
+
+bool vk_mem_wait_image_writer(Vk *v, uint64_t writer, ImportWaitSite site) {
+    if (writer <= v->seq_submitted) return vk_mem_import_cpu(v, writer, site);
+    if (!v->cur_cb || v->cur_in_pass || v->cur_cmd < 0) return false;
+    const int index = v->cur_cmd;
+    if (v->batch) v->batch->import_count(IF_IMAGE_CUTS);
+    if (v->import_stats) ++v->import_cpu_frame[site].cuts, ++v->import_ledger_stats.cuts;
+    if (vk_sync_failed(v, vk_cmd_submit(v, 0, true)) || !vk_mem_import_cpu(v, writer, site))
+        return false;
+    cmd_harvest(v, writer);
+    Cmd &cmd = v->cmds[index];
+    if (!cmd_open(v, cmd, false)) return false;
+    cmd_start(v, cmd);
+    v->cur_cmd = index;
+    v->cur_cb = cmd.cb;
+    vk_barrier_all(cmd.cb);
+    return true;
+}
+
+void vk_mem_import_record_wait(Vk *v, ImportWaitSite site, uint64_t elapsed) {
+    ++v->import_cpu_stats[site].calls;
+    v->import_cpu_stats[site].ns += elapsed;
+    ++v->import_cpu_frame[site].calls;
+    v->import_cpu_frame[site].ns += elapsed;
+    if (v->batch && site != IMPORT_WAIT_CPU_READ && site != IMPORT_WAIT_CPU_WRITE && site != IMPORT_WAIT_CPU_INVALIDATE)
+        v->batch->import_count(IF_WRITER_WAIT, elapsed);
+}
+
+bool vk_mem_import_cpu(Vk *v, uint64_t writer, ImportWaitSite site) {
+    if (!writer) return true;
+    if (vk_submit_terminal(v) || !v->seq_tl) return false;
+    if (writer <= v->import_cpu_done) return true;
+    if (writer > v->seq_submitted) {
+        if (!vk_mem_split(v, true)) return false;
+        if (v->import_stats) ++v->import_cpu_frame[site].cuts, ++v->import_ledger_stats.cuts;
+        vk_barrier_all(v->cur_cb);
+    }
+    const uint64_t observed = v->import_stats ? seq_done(v) : 0;
+    // The part wait drains readbacks, so the fetch may no longer see their destination.
+    const bool measure = v->import_stats && writer > observed;
+    if (measure) ++v->import_ledger_stats.waits;
+    const uint64_t start = measure ? plat_now_ns() : 0;
+    const VkResult result = vk_wait_seq(v, writer, "import_cpu", v->batch ? v->batch->fence : v->submitted, observed, true);
+    if (measure) vk_mem_import_record_wait(v, site, plat_now_ns() - start);
+    if (result != VK_SUCCESS) return false;
+    v->import_cpu_done = writer;
+    return true;
 }
 
 static void rb_drain(Vk *v, uint64_t done, uint64_t sdone, bool try_only = false);
 
-uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller) {
+uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller, bool allow_flush) {
     if (caller == SM_STAGE_MIRROR && v->fail_mirror_staging) { --v->fail_mirror_staging; return nullptr; }
-    if (!v->staging_size || n > v->staging_size) return nullptr;
+    if (vk_submit_terminal(v) || !v->staging_size || n > v->staging_size) return nullptr;
     n = (n + 15) & ~15ull;
     if (n > v->staging_size) return nullptr;
     if (v->staging_fast && n <= v->staging_limit - v->staging_head) {
@@ -1960,10 +2744,11 @@ uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller) {
             head = base;
         }
         uint64_t sdone = seq_done(v), live = v->batch_start, wait_seq = 0, wait_batch = 0;
+        if (vk_submit_terminal(v)) return nullptr;
         // A completed part's readbacks must consume their bytes before we reclaim them.
         if (!v->staging_fast || __atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) {
             uint64_t done = 0;
-            vk_timeline_poll(v->dev, v->timeline, &done);
+            if (vk_sync_failed(v, vk_timeline_poll(v->dev, v->timeline, &done))) return nullptr;
             rb_drain(v, done, sdone);
         }
         for (const Cmd &c : v->cmds)
@@ -1984,7 +2769,7 @@ uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller) {
             vk_wait_seq(v, wait_seq, "staging_slot", wait_batch, sdone);
             v->wait_why = Vk::WAIT_OTHER;
         }
-        else if (!vk_mem_flush_midbatch(v)) {   // this batch alone fills the ring
+        else if (!allow_flush || !vk_mem_flush_midbatch(v)) {   // this batch alone fills the ring
             if (v->trace_loss) v->recording.staging_refused++;
             return nullptr;
         }
@@ -2035,9 +2820,11 @@ struct MirrorCopies {
 // and not over an image the GPU drew or copied into unless the host said it wrote those bytes (cg_core_written):
 // the page tracking also reports pages whose other bytes the CPU wrote.
 // A pool backed by the guest pages (IMPORT) has nothing to copy: only the marks.
-static bool copy_run(Vk *v, VkCommandBuffer &cb, PoolBuf &p, uint64_t off, uint64_t n, int mark, MirrorCopies &copies) {
+static bool copy_run(Vk *v, VkCommandBuffer &cb, PoolBuf &p, uint64_t off, uint64_t n, int mark, MirrorCopies &copies,
+                     uint64_t *watch_bytes = nullptr,
+                     const std::set<uint64_t> *fallback_pages = nullptr, bool mark_images = true) {
     if (p.kind != POOL_COPY) {
-        if (mark) vk_img_mark_written(v, p.addr + off, n, mark == 2);
+        if (mark && mark_images) vk_img_mark_written(v, p.addr + off, n, mark == 2);
         return true;
     }
     submit_count(SM_UPLOAD_RUNS);
@@ -2062,8 +2849,22 @@ static bool copy_run(Vk *v, VkCommandBuffer &cb, PoolBuf &p, uint64_t off, uint6
             vk_watch_write(v, p, mark == 2 ? WatchWriteKind::Explicit : mark == 1 ? WatchWriteKind::Dirty : WatchWriteKind::Initial,
                            off, part, 0, UINT32_MAX, 0, 0, 0, 0, 0, s);
         copies.add(v, cb, p.buf, so, off, part);
+        copy_cpu_uploaded(v, p, p.addr + off, part);
+        if (v->diag_watch_ranges) vk_watch_account(v, p.addr + off, part, WATCH_MIRROR_UPLOAD_BYTES, part);
+        if (v->diag_pools) {
+            p.diag_mirror_bytes += part;
+            p.diag_changed = true;
+        }
+        if (watch_bytes) {
+            const uint64_t a = p.addr + off, e = a + part;
+            uint64_t counted = part;
+            if (fallback_pages)
+                for (auto it = fallback_pages->lower_bound(a & ~4095ull); it != fallback_pages->end() && *it < e; ++it)
+                    counted -= std::min(e, *it + 4096) - std::max(a, *it);
+            *watch_bytes += counted;
+        }
         if (v->batch) v->batch->upload_pages += (part + 4095) / 4096;
-        if (mark) vk_img_mark_written(v, p.addr + off, part, mark == 2);
+        if (mark && mark_images) vk_img_mark_written(v, p.addr + off, part, mark == 2);
         off += part, n -= part;
     }
     return true;
@@ -2098,7 +2899,8 @@ static void mirror_spans(const uint64_t mask[PLAT_MIRROR_WORDS], const auto &spa
 
 enum class MirrorDirty { Done, Busy, NoStaging };
 
-static MirrorDirty mirror_dirty(Vk *v, VkCommandBuffer &cb, PoolBuf &p, uint64_t page, uint8_t tag, MirrorCopies &copies) {
+static MirrorDirty mirror_dirty(Vk *v, VkCommandBuffer &cb, PoolBuf &p, uint64_t page, uint8_t tag, MirrorCopies &copies,
+                                uint64_t *watch_bytes) {
     uint64_t mask[PLAT_MIRROR_WORDS];
     const bool unknown = tag != PLAT_MIRROR_FAST_MARK;
     unsigned count = 4096;
@@ -2143,6 +2945,7 @@ static MirrorDirty mirror_dirty(Vk *v, VkCommandBuffer &cb, PoolBuf &p, uint64_t
         if (v->watch_thread)
             vk_watch_write(v, p, WatchWriteKind::Dirty, dst, size, 0, UINT32_MAX, 0, 0, 0, 0, 0, staging + next);
         copies.add(v, cb, p.buf, offset + next, dst, size);
+        copy_cpu_uploaded(v, p, p.addr + dst, size);
         next += size;
     };
     if (unknown) {
@@ -2151,6 +2954,11 @@ static MirrorDirty mirror_dirty(Vk *v, VkCommandBuffer &cb, PoolBuf &p, uint64_t
     } else {
         mirror_spans(mask, [&](unsigned from, unsigned size) { stage(from, size); ++v->mirror_upload_ranges; });
     }
+    if (v->diag_pools) {
+        p.diag_mirror_bytes += next;
+        p.diag_changed = true;
+    }
+    if (watch_bytes) *watch_bytes += count;
     if (v->batch) ++v->batch->upload_pages;
     submit_count(SM_UPLOAD_RUNS);
     vk_img_mark_written(v, page, 4096, 0);
@@ -2160,7 +2968,7 @@ static MirrorDirty mirror_dirty(Vk *v, VkCommandBuffer &cb, PoolBuf &p, uint64_t
 // ---- the readbacks (MIRROR): a GPU write into a CPU-visible pool's copy (an update, a buffer copy, a fill) reaches
 // the guest pages once its batch's fence has passed, at the first fence observation at or past it: vk_wait, the core's
 // fence wait and poll (cg_core_fence_wait, cg_core_fence_done, on whatever thread asks), a staging ring allocation,
-// a batch's start, an upload over its pages (drain_overlapping), a pool's removal. Newer CPU writes win: the guest's
+// a batch's start, an upload that needs the guest bytes, or a pool's removal. Newer CPU writes win: the guest's
 // bytes were taken when the batch was recorded (Readback::snap), and a byte that differs from them now was stored by
 // the CPU since, after the GPU's write in the guest's order (the game wrote without waiting for the batch), and keeps
 // the CPU's value; the others get the GPU's. Each guest word is merged with a compare-and-swap, so a CPU store racing
@@ -2293,7 +3101,7 @@ static void rb_block(ReadbackBlocked &blocked, CgRange range) {
 
 // Available slices merge in GPU order. Only bytes a native writer still owns are retained.
 static bool rb_apply(Vk *v, Vk::Readback &rb, size_t i, const ReadbackBlocked &blocked) {
-    const bool journal = v->mem_mode == CG_MEM_MIRROR && __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE);
+    const bool journal = __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE);
     if (journal) plat_mirror_lock();
     const CgRange whole{rb.dst, rb.size};
     const bool sliced = !rb.pending.empty() || rb_first_blocked(blocked, rb.dst, rb.dst + rb.size).size ||
@@ -2367,17 +3175,83 @@ static bool rb_apply(Vk *v, Vk::Readback &rb, size_t i, const ReadbackBlocked &b
     return rb.pending.empty();
 }
 
-// One bit per MiB, repeating every 64 MiB. Collisions can only make invalidation take the submit lock.
-static uint64_t rb_invalidate_mask(uint64_t addr, uint64_t size) {
+// One bit per MiB, repeating every 64 MiB. Collisions can only make a caller take the submit lock.
+static uint64_t range_mask(uint64_t addr, uint64_t size) {
     const uint64_t first = addr >> 20, last = (addr + size - 1) >> 20;
     const uint64_t count = last - first + 1;
     return count >= 64 ? UINT64_MAX : std::rotl((1ull << count) - 1, (int)(first % 64));
 }
 
+static void import_access_publish(Vk *v) {
+    if (!v->strict_import) return;
+    const uint64_t old = v->import_epoch.load(std::memory_order_relaxed);
+    auto &next = v->import_access[(old + 1) % 2];
+    next.mask = 0;
+    next.ranges.clear();
+    for (const PoolBuf &p : v->pools) {
+        if (p.kind != POOL_IMPORTED) continue;
+        next.mask |= range_mask(p.addr, p.size);
+        if (!next.ranges.empty() && p.addr <= next.ranges.back().addr + next.ranges.back().size) {
+            CgRange &tail = next.ranges.back();
+            tail.size = std::max(tail.size, p.addr - tail.addr + p.size);
+        } else {
+            next.ranges.push_back({p.addr, p.size});
+        }
+    }
+    // A reader that validated the old epoch can still touch guest memory. Drain it before
+    // the new mapping reaches the GPU. Readers validating the new epoch see the new ranges.
+    v->import_epoch.store(old + 1);
+    while (v->import_access[old % 2].readers.load()) plat_yield();
+}
+
+uint64_t vk_mem_import_begin(Vk *v) {
+    for (;;) {
+        const uint64_t epoch = v->import_epoch.load();
+        ++v->import_access[epoch % 2].readers;
+        // Sequential consistency orders registration and validation against publication and drain.
+        if (v->import_epoch.load() == epoch) return epoch;
+        vk_mem_import_end(v, epoch);
+    }
+}
+
+void vk_mem_import_end(Vk *v, uint64_t epoch) {
+    --v->import_access[epoch % 2].readers;
+}
+
+int vk_mem_import_probe(const Vk *v, uint64_t epoch, uint64_t addr, uint64_t size) {
+    const auto &access = v->import_access[epoch % 2];
+    if (!size || size > UINT64_MAX - addr || !(access.mask & range_mask(addr, size))) return 0;
+    const auto it = std::lower_bound(access.ranges.begin(), access.ranges.end(), addr,
+        [](const CgRange &r, uint64_t a) { return r.addr + r.size <= a; });
+    return CG_IMPORT_MASK_HIT | (it != access.ranges.end() && it->addr < addr + size ? CG_IMPORT_OVERLAP : 0);
+}
+
+bool vk_mem_may_access_import(Vk *v, uint64_t addr, uint64_t size) {
+    if (!v->strict_import) return false;
+    const uint64_t epoch = vk_mem_import_begin(v);
+    const bool overlap = vk_mem_import_probe(v, epoch, addr, size) & CG_IMPORT_OVERLAP;
+    vk_mem_import_end(v, epoch);
+    return overlap;
+}
+
+// A writeback publishes its image hazard before consuming marks. Finish any copies that
+// entered before the publication. New copies see the hazard and take submit ordering.
+void vk_mem_import_drain_cpu(Vk *v) {
+    import_access_publish(v);
+}
+
+bool vk_mem_import_cpu_access(Vk *v, uint64_t addr, uint64_t size, bool write, ImportWaitSite read_site) {
+    if (!v->strict_import ||
+        !(vk_mem_import_probe(v, v->import_epoch.load(std::memory_order_relaxed), addr, size) & CG_IMPORT_OVERLAP)) return true;
+    if (!write && v->observe_images) vk_img_observe(v, 1u << IMG_OBS_CPU, addr, size);
+    return write ? vk_mem_import_cpu(v, v->seq_submitted, IMPORT_WAIT_CPU_WRITE)
+                 : vk_mem_import_cpu(v, vk_mem_import_writer(v, addr, size), read_site);
+}
+
 // Publish only immutable metadata. The owner keeps all entries indexed until their bytes are merged.
 static void rb_publish(Vk *v) {
     uint64_t mask = 0;
-    for (const auto &rb : v->readbacks) mask |= rb_invalidate_mask(rb.dst, rb.size);
+    for (const auto &rb : v->readbacks) mask |= range_mask(rb.dst, rb.size);
     v->rb_invalidate_mask.store(mask, std::memory_order_release);
     if (v->fast_readback) {
         std::shared_ptr<const Vk::ReadbackIndex> index;
@@ -2388,7 +3262,7 @@ static void rb_publish(Vk *v) {
             next->ranges.reserve(v->readbacks.size());
             for (const auto &rb : v->readbacks) {
                 next->max_size = std::max(next->max_size, rb.size);
-                next->ranges.push_back({rb.dst, rb.dst + rb.size, rb.fence});
+                next->ranges.push_back({rb.dst, rb.dst + rb.size});
             }
             std::sort(next->ranges.begin(), next->ranges.end(),
                       [](const auto &a, const auto &b) { return a.dst < b.dst; });
@@ -2445,10 +3319,14 @@ void vk_mem_readback_drain(Vk *v, uint64_t done, ReadbackScope scope) {
     rb_drain(v, done, sdone);
 }
 
+void vk_mem_readback_drain_part(Vk *v, uint64_t seq) {
+    rb_drain(v, 0, seq);
+}
+
 bool vk_mem_may_readback(Vk *v, uint64_t addr, uint64_t size) {
     if (!size || size > UINT64_MAX - addr) return false;
     const uint64_t mask = v->rb_invalidate_mask.load(std::memory_order_acquire);
-    return mask && (mask & rb_invalidate_mask(addr, size));
+    return mask && (mask & range_mask(addr, size));
 }
 
 static CgRange rb_overlap(CgRange range, uint64_t addr, uint64_t end) {
@@ -2463,26 +3341,8 @@ static CgRange rb_pending_overlap(const Vk::Readback &rb, uint64_t addr, uint64_
     return {};
 }
 
-void vk_mem_readback_invalidate(Vk *v, uint64_t addr, uint64_t size) {
-    if (!vk_mem_may_readback(v, addr, size)) return;
-    const uint64_t end = addr + size;
-    uint64_t fence = 0, part = 0, part_batch = 0;
-    {
-        ReadbackOwner owner(v);
-        for (const auto &rb : v->readbacks) {
-            if (!rb_pending_overlap(rb, addr, end).size) continue;
-            if (!v->seq_tl || rb.seq == UINT64_MAX) {
-                fence = std::max(fence, rb.fence);
-            } else if (rb.seq > part) {
-                part = rb.seq, part_batch = rb.fence;
-            }
-        }
-    }
-    if (!fence && !part) return;
-    if (fence && vk_wait(v, fence, "buffer_writeback", 0, false, ReadbackScope::ThroughBatch) != VK_SUCCESS) return;
-    if (part && (!fence || part_batch > fence) &&
-        vk_wait_seq(v, part, "buffer_writeback", part_batch) != VK_SUCCESS) return;
-    // Retry slices deferred by an in-progress native store, using the completion values already waited for.
+// Publish overlapping slices deferred by a native writer after the GPU markers pass.
+static void rb_finish_overlap(Vk *v, uint64_t addr, uint64_t end, uint64_t fence, uint64_t part) {
     for (;;) {
         rb_drain(v, fence, part);
         CgRange blocked{};
@@ -2496,10 +3356,34 @@ void vk_mem_readback_invalidate(Vk *v, uint64_t addr, uint64_t size) {
     }
 }
 
-// Finalize hands the range back to the guest. Deliver completed writes in order, then cancel
-// pending writes to that range before its pages can be released or reused.
-static void readbacks_retire(Vk *v, uint64_t addr, uint64_t size, uint64_t done) {
-    if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
+bool vk_mem_readback_invalidate(Vk *v, uint64_t addr, uint64_t size) {
+    if (!vk_mem_may_readback(v, addr, size)) return true;
+    const uint64_t end = addr + size;
+    uint64_t fence = 0, part = 0, part_batch = 0;
+    {
+        ReadbackOwner owner(v);
+        for (const auto &rb : v->readbacks) {
+            if (!rb_pending_overlap(rb, addr, end).size) continue;
+            if (!v->seq_tl || rb.seq == UINT64_MAX) {
+                fence = std::max(fence, rb.fence);
+            } else if (rb.seq > part) {
+                part = rb.seq, part_batch = rb.fence;
+            }
+        }
+    }
+    if (!fence && !part) return true;
+    if (v->strict_import && part > v->seq_submitted &&
+        !vk_mem_wait_image_writer(v, part, IMPORT_WAIT_IMAGE_EXACT)) return false;
+    if (fence && vk_wait(v, fence, "buffer_writeback", 0, false, ReadbackScope::ThroughBatch) != VK_SUCCESS) return false;
+    if (part && (!fence || part_batch > fence) &&
+        vk_wait_seq(v, part, "buffer_writeback", part_batch) != VK_SUCCESS) return false;
+    rb_finish_overlap(v, addr, end, fence, part);
+    return true;
+}
+
+// Deliver completed writes in order, then cancel unfinished writes to the retiring backing.
+static void readbacks_retire(Vk *v, VkBuffer buffer, uint64_t done) {
+    if (!buffer || !__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
     const uint64_t sdone = seq_done(v);
     for (;;) {
         rb_drain(v, done, sdone, false);
@@ -2508,7 +3392,7 @@ static void readbacks_retire(Vk *v, uint64_t addr, uint64_t size, uint64_t done)
         {
             ReadbackOwner owner(v);
             auto &rbs = v->readbacks;
-            auto in_pool = [&](const Vk::Readback &rb) { return rb.dst >= addr && rb.dst - addr < size; };
+            auto in_pool = [&](const Vk::Readback &rb) { return rb.dst_buffer == buffer; };
             const auto completed = std::find_if(rbs.begin(), rbs.end(), [&](const Vk::Readback &rb) {
                 return in_pool(rb) && (rb.fence <= done || rb.seq <= sdone);
             });
@@ -2524,11 +3408,16 @@ static void readbacks_retire(Vk *v, uint64_t addr, uint64_t size, uint64_t done)
 }
 
 // A readback queued: the guest's bytes at dst now (the batch is being recorded) kept with it
-static void rb_push(Vk *v, uint64_t dst, uint64_t size, uint64_t fence, void *map, uint32_t fill, int is_fill) {
+static void rb_push(Vk *v, uint64_t dst, uint64_t size, uint64_t fence, void *map, uint32_t fill, int is_fill,
+                    VkBuffer dst_buffer) {
     if (v->trace_loss && v->cur_cb) v->recording.readbacks++;
     ReadbackOwner owner(v);
     // (recorded into the part being recorded: due when that part is done, the seq_tl value its submit signals)
     Vk::Readback rb{dst, size, fence, v->cur_cb ? v->seq_submitted + 1 : UINT64_MAX, map, fill, is_fill, {}, {}};
+    rb.dst_buffer = dst_buffer;
+    ++v->readback_write_epoch;
+    invalidate_desktop_inputs(v, dst, size);
+    if (v->cur_cb) v->readback_recording_seq = rb.seq;
     if (v->watch_thread)
         if (const PoolBuf *pool = vk_mem_find(v, dst, size)) {
             rb.watch_pool_id = pool->watch_id, rb.watch_offset = dst - pool->addr, rb.watch_buffer = pool->buf;
@@ -2546,7 +3435,8 @@ static void rb_push(Vk *v, uint64_t dst, uint64_t size, uint64_t fence, void *ma
     rb_publish(v);
 }
 
-void vk_mem_readback_dropped(Vk *v, uint64_t dst, uint64_t size, const char *why) {
+void vk_mem_readback_dropped(Vk *v, uint64_t dst, uint64_t size, const char *why, const PoolBuf *recorded) {
+    if (recorded) vk_mem_copy_gpu_written(v, *recorded, dst, size);
     v->readbacks_dropped++;
     if (v->batch) v->batch->readbacks_dropped++;
     static uint64_t told;
@@ -2557,63 +3447,223 @@ void vk_mem_readback_dropped(Vk *v, uint64_t dst, uint64_t size, const char *why
     }
 }
 
-void vk_mem_readback_copy(Vk *v, VkCommandBuffer cb, VkBuffer src, uint64_t src_off, uint64_t dst_addr, uint64_t size,
-                          uint64_t fence) {
+void vk_mem_readback_copy(Vk *v, VkBuffer src, uint64_t src_off, uint64_t addr, uint64_t size, uint64_t fence,
+                          const PoolBuf *recorded) {
     while (size) {
-        uint64_t part = size > (16ull << 20) ? (16ull << 20) : size, so;
-        uint8_t *m = vk_staging(v, part, &so, SM_STAGE_READBACK);
+        uint64_t part = std::min<uint64_t>(size, 16ull << 20), so;
+        const uint64_t gen = v->flush_gen;
+        uint8_t *m = nullptr;
+        if (v->fail_readback_staging) --v->fail_readback_staging;
+        else m = vk_staging(v, part, &so, SM_STAGE_READBACK);
         if (!m) {
-            vk_mem_readback_dropped(v, dst_addr, size, "no staging bytes for its readback");
+            vk_mem_readback_dropped(v, addr, size, "no staging bytes for its readback", recorded);
             return;
         }
+        if (v->flush_gen != gen) vk_barrier_all(v->cur_cb);
         VkBufferCopy c = {src_off, so, part};
-        vkCmdCopyBuffer(cb, src, v->staging, 1, &c);
-        rb_push(v, dst_addr, part, fence, m, 0, 0);
-        src_off += part, dst_addr += part, size -= part;
+        vkCmdCopyBuffer(v->cur_cb, src, v->staging, 1, &c);
+        rb_push(v, addr, part, fence, m, 0, 0, recorded ? recorded->buf : VK_NULL_HANDLE);
+        src_off += part, addr += part, size -= part;
     }
 }
 
-void vk_mem_readback_staged(Vk *v, uint64_t dst_addr, void *map, uint64_t size, uint64_t fence) {
+void vk_mem_readback_staged(Vk *v, uint64_t dst_addr, void *map, uint64_t size, uint64_t fence, VkBuffer dst_buffer) {
     if (!size || !map) return;
-    rb_push(v, dst_addr, size, fence, map, 0, 0);
+    rb_push(v, dst_addr, size, fence, map, 0, 0, dst_buffer);
 }
 
-void vk_mem_readback_fill(Vk *v, uint64_t dst_addr, uint64_t size, uint32_t val, uint64_t fence) {
+void vk_mem_readback_fill(Vk *v, uint64_t dst_addr, uint64_t size, uint32_t val, uint64_t fence, VkBuffer dst_buffer) {
     size &= ~3ull;
     if (!size) return;
-    rb_push(v, dst_addr, size, fence, nullptr, val, 1);
+    rb_push(v, dst_addr, size, fence, nullptr, val, 1, dst_buffer);
 }
 
-// Wait for any in-flight GPU readback overlapping [lo, hi) so uploading those pages from guest RAM does not clobber
-// pending GPU writes into the mirror.
-static void drain_overlapping(Vk *v, uint64_t lo, uint64_t hi, uint64_t done) {
-    if (!__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) return;
-    uint64_t wait_f = 0;
-    {
-        UploadTiming timing(UD_OVERLAP);
-        if (v->fast_readback) {
-            const auto index = std::atomic_load_explicit(&v->rb_index, std::memory_order_acquire);
-            if (!index) return;
-            const uint64_t from = lo > index->max_size ? lo - index->max_size : 0;
-            auto it = std::lower_bound(index->ranges.begin(), index->ranges.end(), from,
-                                       [](const auto &r, uint64_t addr) { return r.dst < addr; });
-            for (; it != index->ranges.end() && it->dst < hi; ++it)
-                if (it->end > lo) wait_f = std::max(wait_f, it->fence);
-        } else {
-            ReadbackOwner owner(v);
-            for (const auto &rb : v->readbacks)
-                if (rb.dst < hi && rb.dst + rb.size > lo) wait_f = std::max(wait_f, rb.fence);
+struct ReadbackTarget {
+    uint64_t fence = 0, part = 0, part_batch = 0;
+    CgRange fence_range{}, part_range{};
+
+    void add(const Vk *v, const Vk::Readback &rb, CgRange overlap) {
+        if (!v->seq_tl || rb.seq == UINT64_MAX) {
+            if (rb.fence > fence) fence = rb.fence, fence_range = overlap;
+        } else if (rb.seq > part) {
+            part = rb.seq, part_batch = rb.fence, part_range = overlap;
         }
     }
-    if (v->fast_readback && wait_f && wait_f <= done) {
-        SubmitPhase phase(SM_SUBMIT);
-        vk_mem_readback_drain(v, wait_f, ReadbackScope::ThroughBatch);
-    } else if (wait_f) {
-        v->wait_why = Vk::WAIT_READBACK;
-        vk_wait(v, wait_f, "upload_readback_overlap", done, false,
-                v->fast_readback ? ReadbackScope::ThroughBatch : ReadbackScope::CompletedParts);
-        v->wait_why = Vk::WAIT_OTHER;
+};
+
+static bool rb_may_overlap(Vk *v, uint64_t lo, uint64_t hi) {
+    if (!vk_mem_may_readback(v, lo, hi - lo)) return false;
+    if (!v->fast_readback) return true;
+    const auto index = std::atomic_load_explicit(&v->rb_index, std::memory_order_acquire);
+    if (!index) return false;
+    const uint64_t from = lo > index->max_size ? lo - index->max_size : 0;
+    auto it = std::lower_bound(index->ranges.begin(), index->ranges.end(), from,
+                               [](const auto &r, uint64_t addr) { return r.dst < addr; });
+    for (; it != index->ranges.end() && it->dst < hi; ++it)
+        if (it->end > lo) return true;
+    return false;
+}
+
+bool vk_mem_readback_pending(Vk *v, uint64_t addr, uint64_t size) {
+    return size && size <= UINT64_MAX - addr && rb_may_overlap(v, addr, addr + size);
+}
+
+uint64_t vk_mem_readback_recording(Vk *v, uint64_t addr, uint64_t size) {
+    if (v->readback_recording_seq <= v->seq_submitted || !size || size > UINT64_MAX - addr ||
+        !rb_may_overlap(v, addr, addr + size)) return 0;
+    ReadbackOwner owner(v);
+    uint64_t seq = 0;
+    for (const auto &rb : v->readbacks) {
+        if (rb.seq != v->readback_recording_seq || !rb_pending_overlap(rb, addr, addr + size).size) continue;
+        seq = rb.seq;
+        break;
     }
+    return seq;
+}
+
+static bool rb_wait_target(Vk *v, const ReadbackTarget &target, uint64_t done, const char *site, bool cpu,
+                           PoolBuf *upload_pool = nullptr) {
+    if (!target.fence && !target.part) return true;
+    auto count_wait = [&](SubmitMetric metric, CgRange range, uint64_t batch, uint64_t part) {
+        if (SubmitSample *profile = submit_profiler()) {
+            ++profile->value[cpu ? SM_RB_CPU_WAIT : metric];
+            if (!profile->readback_wait_range.size) {
+                profile->readback_wait_range = range;
+                profile->readback_wait_batch = batch, profile->readback_wait_part = part;
+            }
+        }
+    };
+    auto report_wait = [&](CgRange range, uint64_t start, VkResult status) {
+        const uint64_t elapsed = plat_now_ns() - start;
+        ++upload_pool->diag_waits;
+        upload_pool->diag_wait_ns += elapsed;
+        upload_pool->diag_changed = true;
+        if (v->diag_pool_wait_lines++ < 8)
+            vk_log(v, "core: pool upload-readback-wait [%#llx,+%#llx) overlap=[%#llx,+%#llx) wait-ns=%llu result=%d",
+               (unsigned long long)upload_pool->addr, (unsigned long long)upload_pool->size,
+               (unsigned long long)range.addr, (unsigned long long)range.size, (unsigned long long)elapsed, (int)status);
+    };
+    const bool measure = upload_pool && v->diag_pools;
+    SubmitPhase phase(SM_SUBMIT);
+    v->wait_why = Vk::WAIT_READBACK;
+    VkResult result = VK_SUCCESS;
+    if (target.fence > done) {
+        count_wait(SM_RB_BATCH_WAIT, target.fence_range, target.fence, 0);
+        const uint64_t start = measure ? plat_now_ns() : 0;
+        result = vk_wait(v, target.fence, site, done, false, ReadbackScope::ThroughBatch);
+        if (measure) report_wait(target.fence_range, start, result);
+    } else if (target.fence) {
+        rb_drain(v, target.fence, 0);
+    }
+    if (result == VK_SUCCESS && target.part && target.part_batch > std::max(target.fence, done)) {
+        const uint64_t observed = seq_done(v);
+        if (target.part > observed) {
+            count_wait(SM_RB_PART_WAIT, target.part_range, target.part_batch, target.part);
+            const uint64_t start = measure ? plat_now_ns() : 0;
+            result = vk_wait_seq(v, target.part, site, target.part_batch, observed, true);
+            if (measure) report_wait(target.part_range, start, result);
+        } else {
+            rb_drain(v, 0, target.part);
+        }
+    } else if (result == VK_SUCCESS && target.part) {
+        rb_drain(v, target.part_batch, 0);
+    }
+    v->wait_why = Vk::WAIT_OTHER;
+    return result == VK_SUCCESS;
+}
+
+static bool drain_overlapping(Vk *v, uint64_t lo, uint64_t hi, uint64_t done, PoolBuf *pool) {
+    const bool image = !pool;
+    ReadbackTarget target;
+    {
+        UploadTiming timing(UD_OVERLAP);
+        if (!rb_may_overlap(v, lo, hi)) return true;
+        ReadbackOwner owner(v);
+        for (const auto &rb : v->readbacks)
+            if (const CgRange overlap = rb_pending_overlap(rb, lo, hi); overlap.size) target.add(v, rb, overlap);
+    }
+    if (!image && (target.part || target.fence)) submit_count(SM_RB_COARSE);
+    return rb_wait_target(v, target, done, image ? "image_watch_readback" : "upload_readback_overlap", image, pool);
+}
+
+// CPU fetches need the newest submitted writer even after an older overlapping readback was merged.
+bool vk_mem_readback_cpu(Vk *v, uint64_t addr, uint64_t size, CgRange *readable) {
+    if (!size || size > UINT64_MAX - addr) return true;
+    const uint64_t end = addr + size;
+    const bool reusable = readable && readable->size;
+    uint64_t lo = reusable ? readable->addr : addr, hi = reusable ? lo + readable->size : end;
+    if (!rb_may_overlap(v, lo, hi)) return true;
+    ReadbackTarget target;
+    {
+        ReadbackOwner owner(v);
+        for (const auto &rb : v->readbacks) {
+            const bool submitted = rb.seq == UINT64_MAX ? rb.fence <= v->submitted : rb.seq <= v->seq_submitted;
+            if (!submitted) continue;
+            if (const CgRange overlap = rb_pending_overlap(rb, addr, end); overlap.size) target.add(v, rb, overlap);
+            if (rb.dst + rb.size <= addr) lo = std::max(lo, rb.dst + rb.size);
+            else if (rb.dst >= end) hi = std::min(hi, rb.dst);
+            else lo = addr, hi = end;
+        }
+    }
+    if (reusable) *readable = {lo, hi - lo};
+    if (!rb_wait_target(v, target, 0, "cpu_readback", true)) return false;
+    if (target.fence || target.part) rb_finish_overlap(v, addr, end, target.fence, target.part);
+    return true;
+}
+
+// Keep GPU bytes only if the whole upload can be omitted. A partial upload could
+// otherwise stage one half of a CPU store that arrived after the baseline comparison.
+static bool copy_refresh_run(Vk *v, VkCommandBuffer &cb, PoolBuf &p, uint64_t lo, uint64_t hi, uint64_t done,
+                             MirrorCopies &copies, int mark, uint64_t *watch_bytes = nullptr,
+                             const std::set<uint64_t> *fallback_pages = nullptr) {
+    auto copy = [&] {
+        return copy_run(v, cb, p, lo - p.addr, hi - lo, mark, copies, watch_bytes, fallback_pages);
+    };
+    if (!rb_may_overlap(v, lo, hi)) return copy();
+    if (v->readback_gpu_order && !((lo | hi) & (sizeof(uint64_t) - 1)) &&
+        p.kind == POOL_COPY &&
+        !(v->batch && v->batch->trace) && !__atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE)) {
+        struct Overlap { CgRange range; Vk::Readback *rb; };
+        static thread_local std::vector<Overlap> overlaps;
+        overlaps.clear();
+        UploadTiming timing(UD_OVERLAP);
+        ReadbackOwner owner(v);
+        for (auto &rb : v->readbacks) {
+            auto collect = [&](CgRange range) {
+                if (const CgRange overlap = rb_overlap(range, lo, hi); overlap.size) overlaps.push_back({overlap, &rb});
+            };
+            if (rb.pending.empty()) collect({rb.dst, rb.size});
+            else for (const CgRange range : rb.pending) collect(range);
+        }
+        std::sort(overlaps.begin(), overlaps.end(), [](const auto &a, const auto &b) { return a.range.addr < b.range.addr; });
+        const uint64_t issued = v->issued_part.load(std::memory_order_acquire);
+        uint64_t covered = lo;
+        for (const auto &[range, writer] : overlaps) {
+            const auto &rb = *writer;
+            if (range.addr > covered) break;
+            if (rb.dst_buffer != p.buf || rb.seq > issued || rb.fence <= done || vk_submit_part_failed(v, rb.fence, rb.seq)) {
+                submit_count(SM_RB_UNORDERED);
+                covered = lo;
+                break;
+            }
+            if (memcmp((const void *)(uintptr_t)range.addr, rb.snap.data() + range.addr - rb.dst, range.size)) {
+                submit_count(SM_RB_CHANGED);
+                covered = lo;
+                break;
+            }
+            covered = std::max(covered, range.addr + range.size);
+        }
+        if (covered == hi) {
+            owner.release();
+            vk_img_mark_written(v, lo, hi - lo, mark == 2);
+            submit_count(SM_RB_GPU_RUNS);
+            submit_count(SM_RB_GPU_BYTES, hi - lo);
+            if (SubmitSample *profile = submit_profiler(); profile && !profile->readback_gpu_range.size)
+                profile->readback_gpu_range = {lo, hi - lo};
+            return true;
+        }
+    }
+    return drain_overlapping(v, lo, hi, done, &p) && copy();
 }
 
 // The images over the first got pages of the write tracking's answer (v->pages) in pool p: uploaded again
@@ -2633,22 +3683,39 @@ static uint64_t written(Vk *v, uint64_t addr, uint64_t size, uint64_t *pages, ui
     SubmitPhase phase(SM_WATCH);
     submit_count(SM_WATCH_CALLS);
     submit_count(SM_WATCH_BYTES, size);
+    if (v->diag_watch_ranges) {
+#ifdef __PROSPERO__
+        if (plat_win_base())
+#endif
+            vk_watch_account(v, addr, size, WATCH_QUERY, 1);
+        vk_watch_account(v, addr, size, WATCH_QUERY_BYTES, size);
+    }
     return v->host.written(v->host.user, addr, size, pages, max);
 }
 
 // A write-watch query resets whole pages. Keep the pages a later pool can also cover until its turn.
-static uint64_t share_written_pages(Vk *v, size_t pi, uint64_t got, std::set<uint64_t> &shared) {
+static uint64_t share_written_pages(Vk *v, size_t pi, uint64_t got, std::set<uint64_t> &shared,
+                                    std::set<uint64_t> *fallback_pages, bool &queried_pool) {
     const PoolBuf &p = v->pools[pi];
     const uint64_t first_page = p.addr & ~4095ull, end = p.addr + p.size;
     shared.erase(shared.begin(), shared.lower_bound(first_page));
+    if (fallback_pages) fallback_pages->erase(fallback_pages->begin(), fallback_pages->lower_bound(first_page));
     const uint64_t next_page = pi + 1 < v->pools.size() ? v->pools[pi + 1].addr & ~4095ull : UINT64_MAX;
     if (shared.empty() && next_page >= end) return got;
     if (got == UINT64_MAX) {
-        for (uint64_t page = next_page; page < end; page += 4096) shared.insert(page);
+        for (uint64_t page = next_page; page < end; page += 4096)
+            if (shared.insert(page).second && fallback_pages) fallback_pages->insert(page);
         return got;
     }
     const auto last = shared.lower_bound(end);
     const size_t n = std::distance(shared.begin(), last);
+    if (fallback_pages) {
+        // A real report takes precedence over synthetic fallback evidence for the same page.
+        if (!fallback_pages->empty())
+            for (uint64_t i = 0; i < got; ++i) fallback_pages->erase(v->pages[i]);
+        if (!queried_pool)
+            queried_pool = std::any_of(shared.begin(), last, [&](uint64_t page) { return !fallback_pages->count(page); });
+    }
     if (n) {
         if (v->pages.size() < got + n) v->pages.resize(got + n);
         std::copy(shared.begin(), last, v->pages.begin() + got);
@@ -2662,10 +3729,131 @@ static uint64_t share_written_pages(Vk *v, size_t pi, uint64_t got, std::set<uin
     return got;
 }
 
-void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
-    MirrorCopies copies;
+void vk_mem_import_batch_usage(Vk *v, const std::vector<uint8_t> *used) {
+    if (used && used->size() != v->pools.size()) used = nullptr;
+    for (size_t i = 0; i < v->pools.size(); ++i) {
+        PoolBuf &p = v->pools[i];
+        if (p.kind != POOL_IMPORTED || (used && !(*used)[i])) continue;
+        ++p.import_used;
+        if (v->import_stats) p.import_saved_bytes += p.import_saved_per_batch;
+    }
+}
+
+void vk_mem_import_stats_present(Vk *v, uint64_t present) {
+    static const char *const sites[IMPORT_WAIT_COUNT] = {
+        "cpu-read", "cpu-write", "encode", "encode-span", "visibility", "handle", "snapshot",
+        "image-shader", "image-exact", "image-mixed", "image-owner", "cpu-invalidate",
+    };
+    char summary[1024];
+    if (v->strict_import) {
+        v->observe_images = present % 240 == 239;
+        const unsigned every = v->cfg->log_every ? v->cfg->log_every : 60;
+        const uint64_t parts = v->async_parts ? v->import_issue_count.exchange(0, std::memory_order_relaxed) : 0;
+        const uint64_t issue_ns = v->async_parts ? v->import_issue_ns.exchange(0, std::memory_order_relaxed) : 0;
+        if (every == 1 || present % every == 1) {
+            size_t pos = 0;
+            for (unsigned i = 0; i < IMPORT_WAIT_COUNT; ++i) {
+                const ImportTiming &t = v->import_cpu_frame[i];
+                if (!t.cuts && !t.calls) continue;
+                pos += snprintf(summary + pos, sizeof summary - pos, " %s=%llu/%llu/%llu", sites[i],
+                                (unsigned long long)t.cuts, (unsigned long long)t.calls, (unsigned long long)t.ns);
+            }
+            vk_log(v, "core: import reasons frame=%llu cuts/waits/ns%s tiled-mips=%llu tiled-bytes=%llu scratch=%llu "
+                      "tiled-padded=%llu tiled-exact=%llu worker-parts=%llu worker-ns=%llu",
+                   (unsigned long long)present, pos ? summary : "", (unsigned long long)v->import_detile_mips,
+                   (unsigned long long)v->import_detile_bytes, (unsigned long long)v->import_detile_size,
+                   (unsigned long long)v->import_detile_padded, (unsigned long long)v->import_detile_exact,
+                   (unsigned long long)parts, (unsigned long long)issue_ns);
+        }
+        if (present % 240 == 0) {
+            static const char *const observers[] = {"fence-poll-wait", "command-event", "report", "explicit-read", "gpu-alias"};
+            for (unsigned i = 0; i < IMG_OBS_COUNT; ++i) {
+                auto &o = v->image_observations[i];
+                vk_log(v, "core: eager observe frame=%llu point=%s points=%llu truncated=%llu "
+                          "jobs/bytes direct=%llu/%llu tiled=%llu/%llu cpu=%llu/%llu",
+                       (unsigned long long)present, observers[i], (unsigned long long)o.points, (unsigned long long)o.truncated,
+                       (unsigned long long)o.jobs[0], (unsigned long long)o.bytes[0],
+                       (unsigned long long)o.jobs[1], (unsigned long long)o.bytes[1],
+                       (unsigned long long)o.jobs[2], (unsigned long long)o.bytes[2]);
+                o = {};
+            }
+            const auto &s = v->import_ledger_stats;
+            vk_log(v, "core: import ledger frame=%llu coarse=%u sealed=%llu sort-ms=%.3f ready=%llu pending=%llu "
+                      "probe-comparisons=%llu broader=%llu possible-extra-cuts=%llu waits=%llu cuts=%llu "
+                      "bytes=%llu peak=%llu cap=%llu promote=%llu demote=%llu cap-hits=%llu",
+                   (unsigned long long)present, v->coarse_ledger, (unsigned long long)s.sealed, s.sort_ns / 1e6,
+                   (unsigned long long)s.ready, (unsigned long long)s.pending, (unsigned long long)s.comparisons,
+                   (unsigned long long)s.broader, (unsigned long long)s.possible_extra_cuts,
+                   (unsigned long long)s.waits, (unsigned long long)s.cuts,
+                   (unsigned long long)(v->import_ledger_bytes + import_ledger_fixed(v)), (unsigned long long)s.peak,
+                   (unsigned long long)(v->coarse_ledger ? v->import_ledger_cap : 0), (unsigned long long)s.promotions,
+                   (unsigned long long)s.demotions, (unsigned long long)s.cap_hits);
+            v->import_ledger_stats = {};
+            v->import_ledger_stats.peak = v->import_ledger_bytes + import_ledger_fixed(v);
+        }
+        std::fill(std::begin(v->import_cpu_frame), std::end(v->import_cpu_frame), ImportTiming{});
+        v->import_detile_mips = v->import_detile_bytes = v->import_detile_padded = v->import_detile_exact = 0;
+    }
+    if (present % 600) return;
+    size_t at = 0;
+    for (unsigned i = 0; i < IMPORT_WAIT_COUNT; ++i) {
+        const ImportTiming t = v->import_cpu_stats[i];
+        at += snprintf(summary + at, sizeof summary - at, " %s=%llu/%llu", sites[i],
+                       (unsigned long long)t.calls, (unsigned long long)t.ns);
+        v->import_cpu_stats[i] = {};
+    }
+    vk_log(v, "core: import stats frame=%llu import_cpu waits/ns%s", (unsigned long long)present, summary);
+    size_t imported = 0, texture_only = 0, gpu_only = 0, guest_copies = 0;
+    for (PoolBuf &p : v->pools) {
+        if (p.kind != POOL_IMPORTED) {
+            if (!p.cpu_visible) ++gpu_only;
+            else if (p.texture_only && !p.buf) ++texture_only;
+            else if (p.kind == POOL_COPY) ++guest_copies;
+            continue;
+        }
+        ++imported;
+        if (!v->strict_import || submit_profile_enabled)
+            vk_log(v, "core: import stats frame=%llu pool [%#llx,+%#llx) upload-bytes-saved-estimate=%llu",
+                   (unsigned long long)present, (unsigned long long)p.addr, (unsigned long long)p.size,
+                   (unsigned long long)p.import_saved_bytes);
+        p.import_saved_bytes = 0;
+    }
+    vk_log(v, "core: import stats frame=%llu imported=%llu texture-only=%llu gpu-only=%llu guest-copies=%llu",
+           (unsigned long long)present, (unsigned long long)imported, (unsigned long long)texture_only,
+           (unsigned long long)gpu_only, (unsigned long long)guest_copies);
+}
+
+void vk_mem_collect_image_marks(Vk *v, uint64_t addr, uint64_t size) {
+    uint64_t pages[512];
+    const uint64_t end = addr + size;
+    for (uint64_t lo = addr & ~4095ull; lo < end;) {
+        const uint64_t hi = std::min<uint64_t>((end + 4095) & ~4095ull, lo + std::size(pages) * 4096);
+        const uint64_t got = v->host.written ? written(v, lo, hi - lo, pages, std::size(pages)) : UINT64_MAX;
+        if (got == UINT64_MAX) {
+            vk_img_mark_storage(v, lo, hi - lo, TEX_OTHER);
+        } else {
+            for (uint64_t i = 0; i < got;) {
+                uint64_t first = pages[i++], last = first + 4096;
+                while (i < got && pages[i] == last) ++i, last += 4096;
+                vk_img_mark_storage(v, first, last - first, TEX_CPU_MARK);
+            }
+        }
+        lo = hi;
+    }
+}
+
+ImageWatch vk_mem_refresh_image_watch(Vk *v, const CgImage &img) {
+    const PoolBuf *p = vk_mem_find(v, img.addr, img.size);
+    if (!p || !p->cpu_visible || p->no_cpu_write || !img.size) return ImageWatch::Unneeded;
+    // A present can follow queue submission without waiting for the corresponding readbacks.
+    if (!drain_overlapping(v, img.addr, img.addr + img.size, 0, nullptr)) return ImageWatch::Failed;
+    vk_mem_collect_image_marks(v, img.addr, img.size);
+    return ImageWatch::Refreshed;
+}
+
+bool vk_mem_upload(Vk *v, VkCommandBuffer cb) {
     uint64_t done = 0;
-    vk_timeline_poll(v->dev, v->timeline, &done);
+    if (vk_sync_failed(v, vk_timeline_poll(v->dev, v->timeline, &done))) return false;
     for (Frame &frame : v->frames)
         if (!frame.mirror_uniform_pending.empty() && frame.fence <= done)
             vk_mem_mirror_reap_uniforms(v, frame, true);
@@ -2674,8 +3862,8 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
     for (const Vk::RetiredPool &r : v->retired_pools)
         if (r.mapped) mapped_fence = std::max(mapped_fence, r.fence);
     if (mapped_fence > done) {
-        vk_wait(v, mapped_fence, "upload_retired_mapping", done, true);
-        vk_timeline_poll(v->dev, v->timeline, &done);
+        if (vk_wait(v, mapped_fence, "upload_retired_mapping", done, true) != VK_SUCCESS) return false;
+        done = mapped_fence;
     }
     if (v->fast_readback && __atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE))
         rb_drain(v, done, seq_done(v), true);
@@ -2689,32 +3877,61 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
         UploadTiming timing(UD_SPARES);
         vk_mem_spares_age(v);
     }
+    if (v->strict_import) {
+        vk_img_collect_marks(v);
+        for (const CgRange &r : v->host_written) {
+            PoolBuf *p = pool_locate(v, r.addr, r.size);
+            const uint64_t end = r.addr + r.size;
+            if (p && p->cpu_visible && p->buf && rb_may_overlap(v, r.addr, end) &&
+                !drain_overlapping(v, r.addr, end, done, p)) return false;
+            vk_img_mark_storage(v, r.addr, r.size, TEX_OTHER);
+        }
+        v->host_written.clear();
+        for (const CgRange &r : v->host_texels) vk_img_mark_storage(v, r.addr, r.size, TEX_OTHER);
+        v->host_texels.clear();
+        return vk_img_merge_pending(v);
+    }
+    MirrorCopies copies;
     // a pool the guest does not write: its first upload only (an unbacked one: its images upload their own texels)
-    auto watch = [](const PoolBuf &p) { return p.cpu_visible && !(p.no_cpu_write && (!p.buf || !p.need_full)); };
+    auto watch = [](const PoolBuf &p) {
+        return p.cpu_visible && (!p.no_cpu_write || p.watch_full_pending || (p.buf && p.need_full));
+    };
     // A host that supports resetting across pool boundaries can trade a larger scan for fewer queries.
     const uint64_t gap = v->cfg->written_span_gap_bytes;
-    const bool spans = gap && !__atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE) && v->host.written && v->host.written_spans && v->host.written_spans(v->host.user);
-    size_t span_end = 0;   // pools [.., span_end) had their pages from the span query (span_pages, span_got)
+    const bool spans = gap && !__atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE) &&
+                       v->host.written && v->host.written_spans && v->host.written_spans(v->host.user);
+    size_t span_end = 0;   // after the last attempted span, including a failed one
     uint64_t span_got = UINT64_MAX;
-    std::set<uint64_t> shared_pages;
-    uint64_t queried_end = 0;
+    std::set<uint64_t> shared_pages, fallback_pages;
+    uint64_t queried_end = 0, covered_end = 0;
+    SubmitSample *const profile = submit_profiler();
+    uint64_t *const watch_bytes = profile ? &profile->watch_upload_bytes : nullptr;
+    if (profile) ++profile->watch_upload_batches;
+    bool queried_pool = false;
     auto query = [&](uint64_t addr, uint64_t end, uint64_t *pages, uint64_t max, bool span) {
         // Query each page once per upload. A write after that query stays visible to all its pools next time.
         addr = std::max(addr, queried_end);
         if (addr >= end) return uint64_t{0};
-        uint64_t got = written(v, addr, end - addr, pages, max);
-        if (!span || got != UINT64_MAX) queried_end = (end + 4095) & ~4095ull;
+        queried_pool = true;
+        const uint64_t got = written(v, addr, end - addr, pages, max);
+        if (!span || got != UINT64_MAX) {
+            queried_end = (end + 4095) & ~4095ull;
+            if (profile) covered_end = got != UINT64_MAX ? queried_end : 0;
+        }
         return got;
     };
     for (size_t pi = 0; pi < v->pools.size(); pi++) {
         PoolBuf &p = v->pools[pi];
         if (!watch(p)) continue;
+        queried_pool = (p.addr & ~4095ull) < covered_end;
         uint64_t npages = ((p.addr & 4095) + p.size + 4095) / 4096;
         if (v->pages.size() < npages) v->pages.resize(npages);
-        if (p.mirror_tracked && p.buf && !p.need_full && !p.mirror_gpu_ranges.empty()) {
+        if (p.mirror_tracked && p.buf && !p.need_full && !p.watch_full_pending && !p.mirror_gpu_ranges.empty()) {
             if (v->mirror_tags.size() < npages) v->mirror_tags.resize(npages);
+            queried_pool = true;
             const uint64_t tagged = plat_mark_collect_tagged(p.addr, p.size, v->pages.data(), v->mirror_tags.data(), npages, 1);
             if (tagged != UINT64_MAX) {
+                if (profile) ++profile->watch_upload_pools;
                 auto range = p.mirror_gpu_ranges.begin();
                 for (uint64_t i = 0; i < tagged;) {
                     const uint64_t a = v->pages[i];
@@ -2725,23 +3942,29 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
                     bool ok;
                     if (owned) {
                         // Exact staging does not need pending GPU bytes in guest memory.
-                        if (v->mirror_tags[i] != PLAT_MIRROR_FAST_MARK) drain_overlapping(v, a, a + 4096, done);
-                        const auto result = mirror_dirty(v, cb, p, a, v->mirror_tags[i], copies);
-                        if (result == MirrorDirty::Busy) plat_mirror_retry(a, v->mirror_tags[i]);
-                        ok = result != MirrorDirty::NoStaging;
+                        ok = v->mirror_tags[i] == PLAT_MIRROR_FAST_MARK || drain_overlapping(v, a, a + 4096, done, &p);
+                        if (ok) {
+                            const auto result = mirror_dirty(v, cb, p, a, v->mirror_tags[i], copies, watch_bytes);
+                            if (profile && result == MirrorDirty::Done && v->mirror_tags[i] == PLAT_MIRROR_FAST_MARK &&
+                                rb_may_overlap(v, a, a + 4096)) ++profile->value[SM_RB_EXACT_PAGES];
+                            if (result == MirrorDirty::Busy) plat_mirror_retry(a, v->mirror_tags[i]);
+                            ok = result != MirrorDirty::NoStaging;
+                        }
                     } else {
                         const uint64_t limit = range == p.mirror_gpu_ranges.end() ? p.addr + p.size : range->addr;
                         while (j < tagged && v->pages[j] < limit && v->pages[j] == a + (j - i) * 4096) ++j;
-                        ok = copy_run(v, cb, p, a - p.addr, (j - i) * 4096, 1, copies);
+                        ok = copy_run(v, cb, p, a - p.addr, (j - i) * 4096, 1, copies, watch_bytes);
                     }
                     if (!ok) {
                         for (; i < tagged; ++i) plat_mirror_retry(v->pages[i], v->mirror_tags[i]);
-                        break;
+                        copies.flush(v, cb, p.buf);
+                        return false;
                     }
                     i = j;
                 }
                 copies.flush(v, cb, p.buf);
                 queried_end = p.addr + p.size;
+                covered_end = 0;
                 continue;
             }
         }
@@ -2761,29 +3984,42 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
                 if (v->span_pages.size() < n) v->span_pages.resize(n);
                 span_got = query(p.addr, hi, v->span_pages.data(), n, true);
             }
-            if (span_got != UINT64_MAX)
+            if (span_got != UINT64_MAX) {
                 v->span_pending.insert(v->span_pages.begin(), v->span_pages.begin() + span_got);
-            span_end = span_got == UINT64_MAX ? pi : m;
+            }
+            span_end = m;
         }
-        if (pi < span_end) {   // this pool's pages from the span's (ascending)
+        if (pi < span_end && span_got != UINT64_MAX) {   // this pool's pages came from the span
+            queried_pool = true;
             got = 0;
         } else if (v->host.written) {
             got = query(p.addr, p.addr + p.size, v->pages.data(), npages, false);
         }
+        auto pending_first = v->span_pending.end(), pending_last = pending_first;
         if (!v->span_pending.empty()) {
-            auto first = v->span_pending.lower_bound(p.addr & ~4095ull);
-            auto last = first;
-            while (last != v->span_pending.end() && *last < p.addr + p.size) ++last;
-            if (first != last && got != UINT64_MAX) {
-                size_t n = (size_t)std::distance(first, last);
-                if (v->pages.size() < got + n) v->pages.resize(got + n);
-                std::copy(first, last, v->pages.begin() + got);
-                if (got) std::inplace_merge(v->pages.begin(), v->pages.begin() + got, v->pages.begin() + got + n);
-                got = std::unique(v->pages.begin(), v->pages.begin() + got + n) - v->pages.begin();
-            }
-            v->span_pending.erase(first, last);
+            pending_first = v->span_pending.lower_bound(p.addr & ~4095ull);
+            pending_last = v->span_pending.lower_bound(p.addr + p.size);
         }
-        got = share_written_pages(v, pi, got, shared_pages);
+        const bool pending = pending_first != pending_last;
+        if (pending && got != UINT64_MAX) {
+            queried_pool = true;
+            const size_t n = std::distance(pending_first, pending_last);
+            if (v->pages.size() < got + n) v->pages.resize(got + n);
+            std::copy(pending_first, pending_last, v->pages.begin() + got);
+            if (got) std::inplace_merge(v->pages.begin(), v->pages.begin() + got, v->pages.begin() + got + n);
+            got = std::unique(v->pages.begin(), v->pages.begin() + got + n) - v->pages.begin();
+        }
+        if (p.watch_full_pending) got = UINT64_MAX;
+        got = share_written_pages(v, pi, got, shared_pages, profile ? &fallback_pages : nullptr, queried_pool);
+        auto fail_pool = [&] {
+            // The host has already reset these marks, including those shared with later pools.
+            if (got == UINT64_MAX) p.watch_full_pending = true;
+            else v->span_pending.insert(v->pages.begin(), v->pages.begin() + got);
+            v->span_pending.insert(shared_pages.begin(), shared_pages.end());
+            copies.flush(v, cb, p.buf);
+            return false;
+        };
+        if (profile && queried_pool) ++profile->watch_upload_pools;
         static const int all = getenv("CG_DIAG_UPLOAD_ALL") != nullptr;   // (diagnosis: every page every batch)
         if (all) got = UINT64_MAX;
         if (!p.buf) {
@@ -2791,6 +4027,8 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
             // mark overlapping images dirty when the CPU modified pages. Keep p.need_full = 1 for future materialization.
             if (got == UINT64_MAX) vk_img_mark_written(v, p.addr, p.size, 0);
             else mark_pages(v, p, got);
+            p.watch_full_pending = false;
+            if (pending) v->span_pending.erase(pending_first, pending_last);
             continue;
         }
         if (p.need_full || got == UINT64_MAX) {
@@ -2800,16 +4038,19 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
                 if (!told++) vk_log(v, "core: a pool without write tracking (%#llx): %s every batch", (unsigned long long)p.addr,
                                     p.kind == POOL_COPY ? "it goes up whole" : "its images are uploaded again");
             }
-            p.need_full = 0;
-            if (!first && p.kind == POOL_COPY) drain_overlapping(v, p.addr, p.addr + p.size, done);
+            if (!first && p.kind == POOL_COPY && !drain_overlapping(v, p.addr, p.addr + p.size, done, &p)) return fail_pool();
             if (got == UINT64_MAX && !p.mirror_gpu_ranges.empty()) {
                 uint64_t pages = 0;
                 for (const auto &range : p.mirror_gpu_ranges) pages += range.size / 4096;
                 mirror_untracked(v, p, p.mirror_gpu_ranges.front().addr, pages);
             }
-            copy_run(v, cb, p, 0, p.size, got == UINT64_MAX && !first ? 1 : 0, copies);
+            const int mark = got == UINT64_MAX && (!first || pending || p.watch_full_pending);
+            if (!copy_run(v, cb, p, 0, p.size, mark, copies)) return fail_pool();
             copies.flush(v, cb, p.buf);
+            p.need_full = 0;
+            p.watch_full_pending = false;
             if (first && got != UINT64_MAX) mark_pages(v, p, got);   // (the query reset them: their images still)
+            if (pending) v->span_pending.erase(pending_first, pending_last);
             continue;
         }
         if (v->batch && v->batch->trace) {   // (diagnosis: which pages went up for the traced batch)
@@ -2822,7 +4063,6 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
             if (a < p.addr) a = p.addr;
             if (e > p.addr + p.size) e = p.addr + p.size;
             if (e > a) {
-                drain_overlapping(v, a, e, done);
                 if (!p.mirror_gpu_ranges.empty()) {
                     auto range = std::lower_bound(p.mirror_gpu_ranges.begin(), p.mirror_gpu_ranges.end(), a,
                         [](const CgRange &r, uint64_t addr) { return r.addr + r.size <= addr; });
@@ -2830,11 +4070,13 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
                         mirror_untracked(v, p, std::max(a, range->addr),
                                          (std::min(e, range->addr + range->size) - std::max(a, range->addr) + 4095) / 4096);
                 }
-                copy_run(v, cb, p, a - p.addr, e - a, 1, copies);
+                if (!copy_refresh_run(v, cb, p, a, e, done, copies, 1, watch_bytes, &fallback_pages))
+                    return fail_pool();
             }
             i = j;
         }
         copies.flush(v, cb, p.buf);
+        if (pending) v->span_pending.erase(pending_first, pending_last);
     }
     // Explicit writes may repeat a watched range, or each other. Keep increasing ranges of one buffer together.
     VkBuffer explicit_dst = VK_NULL_HANDLE;
@@ -2854,8 +4096,10 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
                 vkCmdPipelineBarrier2(cb, &dep);
                 explicit_dst = p->buf;
             }
-            drain_overlapping(v, r.addr, r.addr + r.size, done);
-            copy_run(v, cb, *p, r.addr - p->addr, r.size, 2, copies);
+            if (!copy_refresh_run(v, cb, *p, r.addr, r.addr + r.size, done, copies, 2)) {
+                copies.flush(v, cb, explicit_dst);
+                return false;
+            }
             if (p->kind == POOL_COPY) explicit_end = r.addr + r.size;
         } else {
             vk_img_mark_written(v, r.addr, r.size, 1);
@@ -2865,18 +4109,19 @@ void vk_mem_upload(Vk *v, VkCommandBuffer cb) {
     v->host_written.clear();
     for (const CgRange &r : v->host_texels) vk_img_mark_written(v, r.addr, r.size, 1);
     v->host_texels.clear();
+    return true;
 }
 
 // ---- virtual pools in the guest page table (core_int.h VirtMap; gfx/core/README.md, "Virtual pools")
 
 // One run of virtual pages [a, a + n) mapped to [pa, pa + n): their entries the device address of those bytes of the
 // pool holding them (a pool without its copy yet gets it first, unless make is 0), or 0
-static void virt_run(Vk *v, uint64_t a, uint64_t pa, uint64_t n, int make, bool edit = false) {
+static bool virt_run(Vk *v, uint64_t a, uint64_t pa, uint64_t n, int make, bool edit = false) {
     while (n) {
         PoolBuf *p = pa ? pool_locate(v, pa, 1) : nullptr;
         uint64_t len = n;
         if (p && pa - p->addr + len > p->size) len = p->size - (pa - p->addr);   // (the rest: the next pool's)
-        if (p && !p->buf && make) materialize_pool(v, *p, edit);
+        if (p && !p->buf && make && !materialize_pool(v, *p, edit)) return false;
         if (p && p->buf) {
             VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, p->buf};
             const uint64_t dev = vkGetBufferDeviceAddress(v->dev, &ai) + (pa - p->addr);
@@ -2884,7 +4129,7 @@ static void virt_run(Vk *v, uint64_t a, uint64_t pa, uint64_t n, int make, bool 
                 const uint64_t va = a + k;
                 if (va >= Vk::GPAGES_LIMIT) break;
                 uint64_t *l2 = gpages_l2_get(v, (uint32_t)(va >> 22), true, edit);
-                if (!l2) break;
+                if (!l2) return false;
                 uint64_t &e = l2[(va >> 12) & 0x3ffu];
                 if (!e) v->gpages_mapped++;
                 __atomic_store_n(&e, dev + k, __ATOMIC_RELEASE);
@@ -2894,7 +4139,11 @@ static void virt_run(Vk *v, uint64_t a, uint64_t pa, uint64_t n, int make, bool 
                 const uint64_t va = a + k;
                 if (va >= Vk::GPAGES_LIMIT) break;
                 uint64_t *l2 = gpages_l2_get(v, (uint32_t)(va >> 22), false, edit);
-                if (!l2) { k = ((va >> 22) + 1) * (4ull << 20) - a - 4096; continue; }   // (no table: nothing there)
+                if (!l2) {
+                    if (v->gpages_l2.count((uint32_t)(va >> 22))) return false;
+                    k = ((va >> 22) + 1) * (4ull << 20) - a - 4096;
+                    continue;
+                }
                 uint64_t &e = l2[(va >> 12) & 0x3ffu];
                 if (e) v->gpages_mapped--;
                 __atomic_store_n(&e, 0, __ATOMIC_RELEASE);
@@ -2902,20 +4151,27 @@ static void virt_run(Vk *v, uint64_t a, uint64_t pa, uint64_t n, int make, bool 
         }
         a += len, pa = pa ? pa + len : 0, n -= len;
     }
+    return true;
 }
 
-void vk_mem_virt_map(Vk *v, const VirtMap *m, uint64_t vaddr, uint64_t size) {
-    v->virt = m;
-    if (!v->gpages || !gpages_begin_edit(v)) return;
+static bool virt_map_apply(Vk *v, const VirtMap *m, uint64_t vaddr, uint64_t size) {
+    if (!v->gpages) return true;
+    if (!gpages_begin_edit(v)) return false;
     const VirtMap::Pool *vp = m->pool_of(vaddr);
     const int make = vp && !(vp->flags & CG_POOL_TEXTURE_ONLY);   // (buffers there: the shaders' pointers reach them)
     for (uint64_t off = 0; off < size;) {
         uint64_t pa, len;
         const int k = m->segment(vaddr + off, size - off, &pa, &len);
         if (!len) break;
-        virt_run(v, vaddr + off, k == VirtMap::SEG_MAPPED ? pa : 0, len, make, true);
+        if (!virt_run(v, vaddr + off, k == VirtMap::SEG_MAPPED ? pa : 0, len, make, true)) return false;
         off += len;
     }
+    return true;
+}
+
+bool vk_mem_virt_map(Vk *v, const VirtMap *m, uint64_t vaddr, uint64_t size) {
+    v->virt = m;
+    return virt_map_apply(v, m, vaddr, size);
 }
 
 uint64_t vk_mem_virt_resolve(Vk *v, uint64_t addr, uint32_t *size) {
@@ -2926,14 +4182,15 @@ uint64_t vk_mem_virt_resolve(Vk *v, uint64_t addr, uint32_t *size) {
 }
 
 // A pool got its copy: the virtual pages mapped to [plo, phi) reach it now
-static void virt_refresh(Vk *v, uint64_t plo, uint64_t phi, bool edit) {
-    if (!v->gpages) return;
+static bool virt_refresh(Vk *v, uint64_t plo, uint64_t phi, bool edit) {
+    if (!v->gpages) return true;
     for (const auto &r : v->virt->runs) {
         const uint64_t len = r.second.vhi - r.first, p0 = r.second.plo, p1 = p0 + len;
         if (p1 <= plo || p0 >= phi) continue;
         const uint64_t a = p0 > plo ? p0 : plo, b = p1 < phi ? p1 : phi;
-        virt_run(v, r.first + (a - p0), a, b - a, 0, edit);
+        if (!virt_run(v, r.first + (a - p0), a, b - a, 0, edit) && v->strict_import) return false;
     }
+    return true;
 }
 
 }   // namespace cg

@@ -382,7 +382,7 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
         const bool storage = std::any_of(resources.begin(), resources.end(), [](const CgShaderResource &res) {
             return res.kind == CG_SHADER_RES_STORAGE && (res.flags & CG_SHADER_RES_WRITTEN);
         });
-        const bool analyze_mirror = v->mem_mode == CG_MEM_MIRROR && (storage || (r.features & CG_SHADER_F_GLOBAL_MEMORY));
+        const bool analyze_mirror = storage || (r.features & CG_SHADER_F_GLOBAL_MEMORY);
         if (analyze_mirror || has_readonly) {
             auto writes = vk_mirror_stage_writes(b);
             // Require both reflection and complete analysis of the actual selected SPIR-V stage.
@@ -399,19 +399,25 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
             }
         }
         vp->mirror_storage_writes |= storage;
-        if (v->mem_mode == CG_MEM_MIRROR)
-            for (const auto &res : std::span(r.pooled, r.pooled_count))
-                if (res.kind == CG_SHADER_RES_IMAGE_BUFFER && (res.flags & CG_SHADER_RES_WRITTEN)) {
-                    vp->mirror_texels.push_back({&res, s});
-                    if (res.count <= 1 && !(res.flags & CG_SHADER_RES_PER_DRAW) && res.bank >= 3 && res.bank - 3 < CG_MAX_UBO)
-                        v->mirror_has_uniform_texel.store(true, std::memory_order_relaxed);
-                }
+        auto buffer_bank = [](uint32_t bank) { return bank >= 3 && bank - 3 < CG_MAX_UBO; };
+        for (const auto &res : std::span(r.pooled, r.pooled_count)) {
+            if (res.kind == CG_SHADER_RES_IMAGE && (res.flags & CG_SHADER_RES_WRITTEN) &&
+                !(res.flags & CG_SHADER_RES_PER_DRAW) && res.count <= 64)
+                vp->cpu_buffer_inputs |= buffer_bank(res.bank) ||
+                                         ((res.flags & CG_SHADER_RES_SECONDARY) && buffer_bank(res.bank2));
+            if (res.kind == CG_SHADER_RES_IMAGE_BUFFER && (res.flags & CG_SHADER_RES_WRITTEN)) {
+                vp->mirror_texels.push_back({&res, s});
+                if (res.count <= 1 && !(res.flags & CG_SHADER_RES_PER_DRAW) && res.bank >= 3 && res.bank - 3 < CG_MAX_UBO)
+                    v->mirror_has_uniform_texel.store(true, std::memory_order_relaxed);
+            }
+        }
         vp->mirror_texel_writes = !vp->mirror_texels.empty();
         nstages++;
         vp->binding_base[s] = base;
         uint32_t top = 0;
         for (uint32_t i = 0; i < b.refl->resource_count; i++) {
             const CgShaderResource &r = b.refl->resources[i];
+            vp->cpu_buffer_inputs |= r.kind == CG_SHADER_RES_STORAGE && buffer_bank(r.bank);
             uint32_t cnt = r.count ? r.count : 1;
             bl.push_back({base + r.binding, desc_type(r.kind), cnt, (VkShaderStageFlags)stage_bit(s), nullptr});
             if (r.binding + cnt > top) top = r.binding + cnt;
@@ -720,6 +726,7 @@ VkShaderModule vk_fs_typed(Vk *v, Program *p, VkProg *set, const uint32_t color_
 
 void vk_program_release(void *self, Program *p) {
     Vk *v = (Vk *)self;
+    if (v->quarantine) return;
     VkProg *vp = (VkProg *)p->be;
     if (!vp) return;
     release_set(v, vp);

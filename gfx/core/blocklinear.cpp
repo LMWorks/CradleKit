@@ -168,12 +168,15 @@ static void merge_texel_span(uint8_t *dst, const uint8_t *src, size_t bytes) {
     }
 }
 
-// Transfer a region of one level between storage and packed rows.
-template <int TO_STORAGE, typename Transfer>
-static int texel_spans(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *lin,
-                      uint64_t row_bytes, uint64_t img_bytes, const Transfer &transfer) {
+struct TexelRegion {
+    LevelLayout level;
+    uint32_t x, x_end, y, rows, z, slices, layer;
+    bool is3d;
+};
+
+static bool texel_region(const CgImage *img, const CgView *view, const CgRegion *r, TexelRegion &region) {
     uint32_t level = view ? view->base_level : 0, layer0 = view ? view->base_layer : 0;
-    LevelLayout L;
+    LevelLayout &L = region.level;
     if (!level_layout(img, level, &L)) return 0;
     FormatInfo f = format_info(img->format);
     if (r->x < 0 || r->y < 0 || r->z < 0 || r->w <= 0 || r->x % f.bw || r->y % f.bh) return 0;
@@ -187,31 +190,61 @@ static int texel_spans(uint8_t *base, const CgImage *img, const CgView *view, co
     if (last_layer >= layers) return 0;
     if (img->size && (L.offset > img->size || L.size > img->size - L.offset ||
         (img->layer_size && last_layer > (img->size - L.offset - L.size) / img->layer_size))) return 0;
-    for (uint32_t z = 0; z < nz; z++) {
-        uint32_t slice = is3d ? (uint32_t)r->z + z : 0, layer = is3d ? layer0 : layer0 + (uint32_t)r->z + z;
-        uint64_t lvl_off = (uint64_t)layer * img->layer_size + L.offset;
-        uint8_t *lvl = base + lvl_off;
-        for (uint32_t y = 0; y < bh; y++) {
+    region.x = bx0 * f.bpb, region.x_end = (bx0 + bw) * f.bpb;
+    region.y = by0, region.rows = bh, region.slices = nz;
+    region.z = is3d ? (uint32_t)r->z : 0;
+    region.layer = is3d ? layer0 : layer0 + (uint32_t)r->z;
+    region.is3d = is3d;
+    return true;
+}
+
+static uint64_t texel_offset(const CgImage *img, const LevelLayout &L, uint32_t x, uint32_t y, uint32_t z) {
+    if (!img->linear) return bl_offset(L, x, y, z);
+    const uint32_t stride = img->stride ? img->stride : L.row_bytes;
+    return ((uint64_t)z * L.h + y) * stride + x;
+}
+
+// Transfer a region of one level between storage and packed rows.
+template <typename Transfer>
+static int texel_offsets(const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *lin,
+                        uint64_t row_bytes, uint64_t img_bytes, const Transfer &transfer) {
+    TexelRegion region;
+    if (!texel_region(img, view, r, region)) return 0;
+    const LevelLayout &L = region.level;
+    for (uint32_t z = 0; z < region.slices; z++) {
+        const uint32_t slice = region.is3d ? region.z + z : 0;
+        const uint32_t layer = region.is3d ? region.layer : region.layer + z;
+        const uint64_t lvl = (uint64_t)layer * img->layer_size + L.offset;
+        for (uint32_t y = 0; y < region.rows; y++) {
             uint8_t *l = lin + z * img_bytes + y * row_bytes;
-            if (img->linear) {
-                uint32_t stride = img->stride ? img->stride : L.row_bytes;
-                uint8_t *b = lvl + ((uint64_t)slice * L.h + by0 + y) * stride + (uint64_t)bx0 * f.bpb;
-                if (!transfer(TO_STORAGE ? b : l, TO_STORAGE ? l : b, (size_t)bw * f.bpb)) return 0;
-                continue;
-            }
-            uint32_t xoff = bx0 * f.bpb, rem = bw * f.bpb;
-            while (rem) {
-                const uint32_t chunk = std::min(rem, 16 - (xoff & 15));
-                uint8_t *b = lvl + bl_offset(L, xoff, by0 + y, slice);
-                if (!transfer(TO_STORAGE ? b : l, TO_STORAGE ? l : b, chunk)) return 0;
-                xoff += chunk, l += chunk, rem -= chunk;
+            for (uint32_t x = region.x; x < region.x_end;) {
+                const uint32_t remain = region.x_end - x;
+                const uint32_t chunk = img->linear ? remain : std::min(remain, 16 - (x & 15));
+                if (!transfer(lvl + texel_offset(img, L, x, region.y + y, slice), l, chunk)) return 0;
+                x += chunk, l += chunk;
             }
         }
     }
     return 1;
 }
 
-template <int TO_STORAGE>
+template <int TO_STORAGE, typename Transfer>
+static int texel_spans(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *lin,
+                      uint64_t row_bytes, uint64_t img_bytes, const Transfer &transfer) {
+    return texel_offsets(img, view, r, lin, row_bytes, img_bytes, [&](uint64_t at, uint8_t *l, size_t bytes) {
+        uint8_t *b = base + at;
+        return transfer(TO_STORAGE ? b : l, TO_STORAGE ? l : b, bytes);
+    });
+}
+
+int image_visit_texels(const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *lin,
+                       uint64_t row, uint64_t slice, CgTexelSpanFn visit, void *user) {
+    return texel_offsets(img, view, r, lin, row, slice, [&](uint64_t at, uint8_t *l, size_t bytes) {
+        return visit(user, at, (uintptr_t)l, bytes);
+    });
+}
+
+template <int TO_STORAGE, bool MARKS = true>
 static int texels(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *lin,
                   uint64_t row_bytes, uint64_t img_bytes, bool writeback = false) {
     const uint8_t *bits = __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE);
@@ -219,7 +252,7 @@ static int texels(uint8_t *base, const CgImage *img, const CgView *view, const C
         return texel_spans<TO_STORAGE>(base, img, view, r, lin, row_bytes, img_bytes,
             [](uint8_t *dst, const uint8_t *src, size_t bytes) {
                 memcpy(dst, src, bytes);
-                plat_mark_host_write(dst, bytes);
+                if constexpr (MARKS) plat_mark_host_write(dst, bytes);
                 return true;
             });
 
@@ -272,11 +305,37 @@ static int texels(uint8_t *base, const CgImage *img, const CgView *view, const C
 }
 
 int image_writeback_texels(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r,
-                           uint8_t *src, uint64_t row, uint64_t slice) {
-    return texels<1>(base, img, view, r, src, row, slice, true);
+                           uint8_t *src, uint64_t row, uint64_t slice, bool marks) {
+    return marks ? texels<1>(base, img, view, r, src, row, slice, true)
+                 : texels<1, false>(base, img, view, r, src, row, slice, true);
 }
 
 }   // namespace cg
+
+extern "C" int cg_image_texel_storage_span(const CgImage *img, const CgView *view, const CgRegion *r, CgRange *span) {
+    cg::TexelRegion area;
+    if (!cg::texel_region(img, view, r, area)) return 0;
+    const auto &L = area.level;
+    // Both layouts increase in each coordinate. The corners bound all touched bytes.
+    const uint64_t base = (uint64_t)area.layer * img->layer_size + L.offset;
+    const uint64_t lo = base + cg::texel_offset(img, L, area.x, area.y, area.z);
+    const uint64_t last_layer = area.is3d ? 0 : area.slices - 1;
+    const uint32_t last_z = area.is3d ? area.z + area.slices - 1 : 0;
+    const uint64_t hi = base + last_layer * img->layer_size +
+                        cg::texel_offset(img, L, area.x_end - 1, area.y + area.rows - 1, last_z) + 1;
+    if (hi <= lo || hi > img->size) return 0;
+    *span = {lo, hi - lo};
+    return 1;
+}
+
+extern "C" int cg_image_visit_write_spans(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r,
+                                           const uint8_t *src, uint64_t row, uint64_t slice,
+                                           CgTexelSpanFn visit, void *user) {
+    return cg::texel_spans<1>(base, img, view, r, (uint8_t *)src, row, slice,
+        [&](uint8_t *dst, const uint8_t *in, size_t bytes) {
+            return visit(user, (uintptr_t)dst, (uintptr_t)in, bytes);
+        });
+}
 
 extern "C" int cg_image_write_texels(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r,
                                      const uint8_t *src, uint64_t row_bytes, uint64_t img_bytes) {
@@ -430,6 +489,15 @@ void Bindless::set_texture(uint32_t id, const CgImage *img, const CgView *view) 
     if (id >= (1u << 20)) return;
     if (id >= tex.size()) tex.resize((size_t)id + 1 > tex.size() * 2 ? (size_t)id + 1 : tex.size() * 2);
     TexEntry &e = tex[id];
+    if constexpr (ps5_submit_optimizations) {
+        const size_t word = id / 64;
+        const uint64_t bit = 1ull << (id % 64);
+        if (img && live_tex.size() <= word) live_tex.resize(word + 1);
+        if (word < live_tex.size()) {
+            if (img) live_tex[word] |= bit;
+            else live_tex[word] &= ~bit;
+        }
+    }
     if (!e.queued) e.queued = 1, dirty_tex.push_back(id);
     if (!img) {
         e.valid = 0, e.gen++;

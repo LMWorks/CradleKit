@@ -7,6 +7,7 @@
 namespace cg {
 
 struct Vk;
+struct PoolBuf;
 
 // Sorted, disjoint guest ranges and their bytes at the encoding handoff.
 struct GuestSnapshot {
@@ -24,6 +25,6 @@ struct GuestSnapshot {
 };
 
 // Only the ordered encoder uses this view. The inline path reads live guest memory.
-const uint8_t *vk_encode_bytes(Vk *v, uint64_t addr, uint64_t size);
+const uint8_t *vk_encode_bytes(Vk *v, uint64_t addr, uint64_t size, const PoolBuf *pool = nullptr);
 
 }

@@ -721,6 +721,8 @@ static void require_cpu(void) {
 int hos_main(int argc, char **argv) {
     require_cpu();
 #ifdef __PROSPERO__
+    if (argc == 2 && !strcmp(argv[1], "--ps5-graphics-selftest"))
+        cg_ps5_gpu_selftest();
     const uint64_t started_at = plat_now_ns();
 #endif
     // Load the settings file first so CLI --set overrides take precedence over it.

@@ -14,8 +14,15 @@
 
 #include "cradlegfx/core.h"
 #include "platform.h"
+#include "ps5_cpu_profile.h"
 
 namespace cg {
+
+#ifdef __PROSPERO__
+inline constexpr bool ps5_submit_optimizations = true;
+#else
+inline constexpr bool ps5_submit_optimizations = false;
+#endif
 
 // The slots a program keeps (Program::st): its stages, then the header-only stage NVN 2 binds with a mesh stage
 // (CG_STAGE_MESH_PRIMITIVES: never translated, its program header read by the mesh stage's translation)
@@ -59,7 +66,9 @@ void deswizzle(const CgImage *img, const LevelLayout &L, const uint8_t *src, uin
 void swizzle(const CgImage *img, const LevelLayout &L, uint8_t *dst, uint32_t z0, uint32_t nz, const uint8_t *src,
              uint64_t row_pitch, uint64_t slice_pitch);
 int image_writeback_texels(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r,
-                           uint8_t *src, uint64_t row, uint64_t slice);
+                           uint8_t *src, uint64_t row, uint64_t slice, bool marks = true);
+int image_visit_texels(const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *lin,
+                       uint64_t row, uint64_t slice, CgTexelSpanFn visit, void *user);
 
 // ---- byte ranges (blocklinear.cpp): a set of [lo, hi) intervals, sorted and merged, of fixed capacity. When it is
 // full the two closest neighbours merge (over the gap between them: never "everything"; the first such pair when gaps
@@ -103,6 +112,7 @@ struct SampEntry {
 };
 struct Bindless {
     std::vector<TexEntry> tex;
+    std::vector<uint64_t> live_tex;   // occupied texture ids, one bit per slot
     std::vector<SampEntry> samp;
     uint64_t patches = 0;   // entries written (each a patch of the back end's table)
     // Entries changed since the back end last took them (it mirrors them into its pool arrays), each once
@@ -263,6 +273,8 @@ struct BuildEnv {
     SubmitSample *profile = nullptr;
     bool (*prepare_scratch)(void *user) = nullptr;
     void *scratch_user = nullptr;
+    bool (*cpu_handle_range)(void *user, uint64_t addr, uint64_t size, CgRange &range) = nullptr;
+    uint64_t *handle_words = nullptr;
 };
 struct Schedule {
     std::vector<Pass> passes;
@@ -347,6 +359,9 @@ enum SubmitMetric {
     SM_BEGIN_VIEW_REPEAT,
     SM_GS_PRESTEP_SCANNED, SM_GS_PRESTEP_SKIPPED, SM_GS_PRESTEP_CANDIDATE,
     SM_ENCODER_MIRROR_SCRATCH_GROWTHS, SM_ENCODER_ATTACHMENT_SCRATCH_GROWTHS, SM_READBACK_SCRATCH_GROWTHS,
+    SM_POOL_RECORDER_READY, SM_POOL_RECORDER_BYPASS, SM_POOL_RECORDER_WAIT, SM_POOL_RECORDER_FULL_WAIT, SM_POOL_ROTATION_WAIT,
+    SM_RB_GPU_RUNS, SM_RB_GPU_BYTES, SM_RB_EXACT_PAGES, SM_RB_PART_WAIT, SM_RB_BATCH_WAIT, SM_RB_CPU_WAIT,
+    SM_RB_CHANGED, SM_RB_UNORDERED, SM_RB_COARSE,
     SM_COUNT
 };
 struct WaitEvent {
@@ -377,6 +392,10 @@ struct SubmitSample {
     std::vector<WaitEvent> waits;
     uint64_t dropped_waits = 0;
     UploadCost upload[UD_COUNT] = {};
+    bool handle_search = false;
+    uint64_t watch_upload_batches = 0, watch_upload_pools = 0, watch_upload_bytes = 0;
+    CgRange readback_wait_range{}, readback_gpu_range{};
+    uint64_t readback_wait_batch = 0, readback_wait_part = 0;
     uint64_t upload_total(uint64_t now) const {
         return value[SM_UPLOAD] + (phase == SM_UPLOAD ? now - since : 0);
     }
@@ -386,7 +405,6 @@ struct SubmitSample {
     }
     // Profile-only state for the sequence of work within a submitted batch.
     uint64_t previous_handle_pool = UINT64_MAX;
-    bool handle_search = false;
     std::vector<size_t> pool_scan_lengths;
     uint32_t cut_work[3] = {};
     uint32_t part_work = 0;
@@ -428,12 +446,14 @@ struct WaitTiming {
     SubmitSample *sample;
     WaitEvent event;
     uint64_t start;
+    Ps5CpuScope cpu;
     WaitTiming(const char *site, uint64_t target = 0, uint64_t newest = 0,
-               uint64_t observed = 0, uint64_t part = 0)
+               uint64_t observed = 0, uint64_t part = 0, bool blocking = false)
         : sample(wait_profile_enabled ? (submit_sample ? submit_sample : present_wait_sample) : nullptr),
           event{site, 0, target, newest, observed, part, sample && submit_sample ? sample->phase : SM_COUNT},
-          start(sample ? plat_now_ns() : 0) {}
+          start(sample ? plat_now_ns() : 0), cpu(blocking ? PS5_CPU_WAIT : 0) {}
     void stop() {
+        cpu.stop();
         if (!sample) return;
         event.ns = plat_now_ns() - start;
         sample->wait(event);
@@ -460,6 +480,36 @@ struct UploadTiming {
 };
 
 struct SubmitTrace;
+enum TextureRefreshCause : uint8_t {
+    TEX_OTHER, TEX_SHADER, TEX_CPU_MARK, TEX_GPU_WRITE, TEX_WRITEBACK, TEX_MERGE, TEX_CAUSE_COUNT
+};
+struct TextureRefresh {
+    uint64_t count, bytes;
+};
+enum ImportFrameMetric {
+    IF_ENCODE, IF_HASH, IF_IMAGE_SCAN, IF_MARKS, IF_WRITER_WAIT, IF_POOL_USE,
+    IF_HASH_MIPS, IF_SPECULATIVE_MIPS, IF_SCAN_SLOTS, IF_MARK_RANGES, IF_PARTS,
+    IF_IMAGE_CUTS, IF_SHADER_RANGES, IF_GLOBAL_PARTS, IF_DYNAMIC_TEXEL_PARTS,
+    IF_IMAGE_GAP_HITS, IF_IMAGE_SEARCHES, IF_IMAGE_CANDIDATES, IF_INTERVAL_MOVED, IF_INTERVAL_SEALED,
+    IF_HANDLE_READS, IF_HANDLE_CACHE_HITS, IF_DESCRIPTOR_READS, IF_DESCRIPTOR_CACHE_HITS, IF_BATCHES,
+    IF_RECORDS, IF_SAMPLED_RECORDS, IF_DRAW_RECORD, IF_WRITE_RECORD, IF_FETCH_RECORD,
+    IF_CMD_END, IF_QUEUE_LOCK, IF_QUEUE_ISSUE, IF_RETIRE, IF_MARK_DETAIL, IF_DIAGNOSTICS, IF_IMAGE_DETAIL,
+    IF_WRITES, IF_WRITES_SAMPLED, IF_INTERVAL_SORT, IF_INTERVAL_BYTES, IF_INDEX_TIME, IF_INDEX_SAMPLES,
+    IF_INDEX_NODES, IF_INDEX_BYTES, IF_DESCRIPTOR_INLINE, IF_SORT_ENTRIES, IF_INDEX_REBUILDS,
+    IF_INDEX_GROWTH, IF_LEDGER_SCRATCH, IF_WORD_CACHE_HIT, IF_WORD_CACHE_MISS, IF_GPU_IMAGE_COPIES, IF_GPU_HARVEST_PARTS, IF_GPU_HARVEST_EARLIER, IF_SHADER_REPEAT, IF_OWNER_CHECK, IF_OWNER_PROBES, IF_OWNER_TEXEL_PROBES,
+    IF_INDIRECT_NORMALIZE, IF_INDIRECT_CHECKS, IF_SUBMIT_FRONT, IF_BUILD_PASSES, IF_ATTACH_PREP,
+    IF_EVICT_SCAN, IF_EVICT_SCANS, IF_EVICT_VISITED, IF_EVICT_CANDIDATES, IF_EVICT_CANDIDATE_BYTES,
+    IF_EVICT_DRAIN, IF_EVICT_DRAINS, IF_PASS_EDGES, IF_STATE_APPLY, IF_STATE_RECORDS, IF_STATE_SAMPLES,
+    IF_CMD_BEGIN, IF_PASS_HANDLE_WORDS, IF_POOL_VERSION, IF_POOL_DESCRIPTORS,
+    IF_VIEW_CHECKS, IF_VIEW_UNKNOWN, IF_VIEW_DIRTY, IF_COUNT
+};
+struct ImportFrameTimer {
+    uint64_t *ns;
+    uint64_t start;
+    explicit ImportFrameTimer(uint64_t *ns) : ns(ns), start(ns ? plat_now_ns() : 0) {}
+    ~ImportFrameTimer() { if (ns) *ns += plat_now_ns() - start; }
+};
+struct ImportDetailScope;
 struct Batch {
     Schedule *s;
     Bindless *bt;            // the back end takes its changed entries (dirty_tex, dirty_samp) into its pools
@@ -467,9 +517,18 @@ struct Batch {
     Manifest *manifest;      // the draws' states are recorded there (NULL: none)
     int sync;                // build programs not ready on this thread instead of skipping their draws
     int trace;               // log every draw's state (the frame dump's frame)
+    unsigned queue_observers;
     uint64_t fence;          // the value the batch signals
     // counts the back end adds
-    uint64_t draws_skipped, upload_bytes, upload_pages, texture_uploads, texture_upload_bytes;
+    uint64_t draws_skipped, dispatches_skipped, upload_bytes, upload_pages, texture_uploads, texture_upload_bytes;
+    TextureRefresh texture_refresh[TEX_CAUSE_COUNT];
+    uint64_t texture_unchanged;
+    bool strict_texture_refresh;
+    bool profile_import, sample_import_record;
+    ImportDetailScope *import_scope;
+    uint64_t import_frame[IF_COUNT];
+    uint64_t *import_time(ImportFrameMetric site) { return profile_import ? &import_frame[site] : nullptr; }
+    void import_count(ImportFrameMetric site, uint64_t n = 1) { if (profile_import) import_frame[site] += n; }
     uint64_t barriers, barriers_saved;   // full barriers the encoder put between items, and those narrowing left out
     uint64_t astc_uploads;               // ASTC levels transcoded on upload (a device without ASTC)
     uint64_t astc_bc_uploads, astc_cache_hits, astc_cache_misses, astc_upload_ns;
@@ -492,6 +551,27 @@ struct PoolRetireStats {
 bool residency_enabled(const CgCoreConfig &cfg, CgMemMode mode);
 std::string residency_usage_path(const CgCoreConfig &cfg, const char *device);
 
+// Time is charged to the innermost scope. A wait or driver call reached by a
+// sampled record is still counted with waits or submission, not recording.
+struct ImportDetailScope {
+    Batch *batch;
+    ImportFrameMetric metric;
+    ImportDetailScope *parent;
+    uint64_t start, children = 0;
+    ImportDetailScope(Batch *b, ImportFrameMetric site, bool record_only = false)
+        : batch(b && b->profile_import && (!record_only || b->sample_import_record) ? b : nullptr),
+          metric(site), parent(batch ? batch->import_scope : nullptr), start(batch ? plat_now_ns() : 0) {
+        if (batch) batch->import_scope = this;
+    }
+    ~ImportDetailScope() {
+        if (!batch) return;
+        const uint64_t elapsed = plat_now_ns() - start;
+        batch->import_frame[metric] += elapsed - children;
+        if (parent) parent->children += elapsed;
+        batch->import_scope = parent;
+    }
+};
+
 struct Backend {
     const char *name;
     void *self;
@@ -508,6 +588,8 @@ struct Backend {
     void (*present_acquire)(void *self, CgCorePresentTiming *timing);   // the next present's waits (cg_core_present_acquire); NULL: none
     int (*read_image)(void *self, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
                       uint64_t row_bytes, uint64_t img_bytes);
+    bool (*write_virtual_image)(void *self, const CgImage *img, const CgView *view, const CgRegion *r,
+                                const uint8_t *src, uint64_t row_bytes, uint64_t img_bytes);
     void (*pool_add)(void *self, uint64_t addr, uint64_t size, uint32_t flags, void *prepared);   // prepared: NULL or pool_prepare's
     bool (*scratch_prepare)(void *self, uint64_t address, uint64_t size);
     void *(*pool_prepare)(void *self, uint64_t addr, uint64_t size, uint32_t flags);   // NULL: none
@@ -518,13 +600,20 @@ struct Backend {
     void (*mirror_stats)(void *self, uint64_t *ranges, uint64_t *untracked);
     void (*memory_changing)(void *self, uint64_t addr, uint64_t size);   // NULL: nothing kept over guest pages
     void (*write_back)(void *self, uint64_t addr, uint64_t size);
+    bool (*may_access_import)(void *self, uint64_t addr, uint64_t size);
+    uint64_t (*import_begin)(void *self);
+    void (*import_end)(void *self, uint64_t epoch);
+    int (*import_probe)(void *self, uint64_t epoch, uint64_t addr, uint64_t size);
+    bool (*import_cpu_access)(void *self, uint64_t addr, uint64_t size, bool write);
     uint64_t (*gpu_images)(void *self, CgCoreImageFn fn, void *u, uint64_t *skipped);   // NULL: none
     int (*restore_image)(void *self, const CgImage *img, uint32_t levels, const uint8_t *texels, uint64_t n);
     uint64_t (*gpu_pools)(void *self, CgCorePoolFn fn, void *u);   // NULL: none
     int (*pool_restore)(void *self, uint64_t pool, uint64_t offset, const uint8_t *bytes, uint64_t n);
     int (*may_write_back)(void *self, uint64_t addr, uint64_t size);   // NULL: always 1 (any thread, no lock)
+    bool (*import_copy_hazard)(void *self, uint64_t addr, uint64_t size);
+    void (*import_copy_write_back)(void *self, uint64_t addr, uint64_t size, CgRange *owned);
     bool (*may_readback)(void *self, uint64_t addr, uint64_t size);    // published buffer readbacks (any thread)
-    void (*quiesce)(void *self);   // drain backend work before releasing program objects after a failure
+    bool (*quiesce)(void *self);   // drain backend work before releasing program objects after a failure
     void (*destroy)(void *self);
     const char *(*device_name)(void *self);
     // on the core's build thread (or the submitting one when it waits): the program's object from its translations
@@ -532,6 +621,7 @@ struct Backend {
     int (*vulkan)(void *self, CgCoreVulkan *out);   // NULL: not a Vulkan back end
     void (*queue_lock)(void *self, int lock);
     void (*program_release)(void *self, Program *p);
+    bool (*cpu_handle_range)(void *self, uint64_t addr, uint64_t size, CgRange &range);
     int (*cpu_visible)(void *self, uint64_t addr, uint64_t size);   // [addr, addr + size) is guest memory the CPU sees
     int emulate_geometry;   // geometry stages through the emulation (programs_new): the device has none, or asked for
     int standins;           // stand-in pipelines: programs also translate the vertex stage's pulling form

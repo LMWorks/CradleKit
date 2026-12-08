@@ -927,4 +927,10 @@ NVN_API(nvnQueuePresentTexture) {
     vi_history_present(slot);   // ov_gfx.c: nn::vi's frame history (Switch 2 games read it)
     rt_present_crop(o->crop);
     rt_frame_presented(t, o->presents);
+    if (hos_hitch_enabled) {
+        const uint64_t frame = o->presents;
+        hos_hitch_event("present_core_begin", __func__, frame, 0);
+        kern_core_back(&nvn_away_);
+        hos_hitch_event("present_end", __func__, frame, 0);
+    }
 }

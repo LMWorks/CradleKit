@@ -31,6 +31,7 @@
 // a texture or indirect buffer in an extent, a transfer that reads an extent, a write that meets an attachment or
 // crosses an extent's edge, scratch or the extent table full.
 // The switches (BuildEnv no_*) turn rules 1, 2, 4, 6 and 9 and versions off for the A/B.
+#include <bit>
 #include <cstdlib>
 
 #include "core_int.h"
@@ -95,7 +96,7 @@ struct Targets {
 
 int targets_empty(const Targets &t) { return !t.ncolor && !t.has_depth; }
 
-int same_targets(const Targets &a, const Targets &b) {
+int same_targets(const Pass &a, const Targets &b) {
     if (a.ncolor != b.ncolor || a.has_depth != b.has_depth) return 0;
     for (uint32_t i = 0; i < a.ncolor; i++)
         if (a.has_color[i] != b.has_color[i] || (a.has_color[i] && !same_attach(a.color[i], b.color[i]))) return 0;
@@ -113,8 +114,46 @@ static const uint64_t SHADOW_MAX = 64 << 10;   // extents up to this keep a CPU 
 static const int MAX_ALIAS = 64;
 static const uint64_t VERSION_MAX = 4ull << 20;   // a bound range larger than this is not taken as an extent
 
-// Keep this list in sync with the Builder::run cases that call transfer().
-bool writes_transfer(uint32_t op) {
+static CgRange buffer_image_range(const CgRecCopyBufImage &c) {
+    return {c.buf, buffer_image_footprint(c, format_info(c.img.format)).bytes};
+}
+
+// The range that transfer() will test against earlier draw reads.
+static bool transfer_destination(const CgRecHdr *h, CgRange &w) {
+    const void *a = h + 1;
+    switch (h->op) {
+    case CG_REC_UPDATE: {
+        const auto &u = *static_cast<const CgRecUpdate *>(a);
+        w = {u.dst, u.size};
+        return true;
+    }
+    case CG_REC_COPY_BUF: {
+        const auto &c = *static_cast<const CgRecCopyBuf *>(a);
+        w = {c.dst, c.size};
+        return true;
+    }
+    case CG_REC_FILL_BUF: {
+        const auto &f = *static_cast<const CgRecFillBuf *>(a);
+        w = {f.dst, f.size};
+        return true;
+    }
+    case CG_REC_COPY_B2I: case CG_REC_COPY_I2I: case CG_REC_CLEAR_IMAGE: case CG_REC_UPSCALE: {
+        const CgImage &d = h->op == CG_REC_COPY_B2I ? static_cast<const CgRecCopyBufImage *>(a)->img
+                         : h->op == CG_REC_COPY_I2I ? static_cast<const CgRecCopyImage *>(a)->dst
+                         : h->op == CG_REC_CLEAR_IMAGE ? static_cast<const CgRecClearImage *>(a)->img
+                         : static_cast<const CgRecUpscale *>(a)->out;
+        w = {d.addr, d.size};
+        return true;
+    }
+    case CG_REC_COPY_I2B:
+        w = buffer_image_range(*static_cast<const CgRecCopyBufImage *>(a));
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool writes_transfer(uint32_t op) {
     switch (op) {
     case CG_REC_UPDATE: case CG_REC_COPY_BUF: case CG_REC_FILL_BUF: case CG_REC_COPY_B2I:
     case CG_REC_COPY_I2B: case CG_REC_COPY_I2I: case CG_REC_CLEAR_IMAGE: case CG_REC_UPSCALE:
@@ -124,10 +163,14 @@ bool writes_transfer(uint32_t op) {
     }
 }
 
+static constexpr bool filter_draw_reads = ps5_submit_optimizations;
+
 struct Builder {
     const BuildEnv &env;
     Schedule &s;
     Targets cur = {};          // the targets the next work draws into
+    const CgRecTargets *last_targets = nullptr;
+    Targets decoded_targets;
     int open = -1;             // the pass whose items are being written; -1 none
     size_t open_begin = 0;     // index of its IT_BEGIN in s.items
     int open_has_work = 0;     // a draw or an in-pass clear went into it
@@ -140,6 +183,7 @@ struct Builder {
     uint8_t next_met = 0;
     uint64_t next_addr = 0, next_size = 0;
     bool collect_draw_reads = true;
+    const RangeSet *transfer_writes = nullptr;
     RangeSet reads, writes;    // of the open pass: what its draws read, its attachments
     // rule 9: attachments that clear-only passes cleared, waiting for a later pass to take the clear
     struct Cleared {
@@ -162,6 +206,7 @@ struct Builder {
     BuildState &st;
     // Only Builder::transfer mutates gpu_written during this build. A new builder starts with no cached gap.
     uint64_t uniform_gap_begin = 0, uniform_gap_end = 0;
+    CgRange uniform_cpu_range{};
     int nalias = 0;
     uint64_t scr;                                  // next free scratch byte
     uint64_t vb_cur[CG_MAX_VERTEX] = {};           // what the back end has bound: 0 the real range, else a version
@@ -492,7 +537,10 @@ struct Builder {
         uint64_t size = hi - lo, at = ((scr + 255) & ~255ull) + (lo & 255);   // the extent's alignment mod 256 kept
         if (at + size > env.scratch_hi) return s.version_full++, 0;
         if (!s.scratch_used && env.prepare_scratch) {
-            if (!scratch_failed) scratch_failed = !env.prepare_scratch(env.scratch_user);
+            if (!scratch_failed) {
+                uniform_cpu_range = {};   // scratch registration can change pool ordering
+                scratch_failed = !env.prepare_scratch(env.scratch_user);
+            }
             if (scratch_failed) return s.version_full++, 0;
         }
         const CgRecHdr *w = mk_patched(h, dst_off, at + (a - lo));
@@ -571,12 +619,24 @@ struct Builder {
                 : !st.gpu_written.overlaps(a, end);
             if (!clean) return 0;
         }
-        if (profile) profile->handle_search = true;
-        const uint8_t *p = env.cpu_bytes(env.cpu_user, a, 4);
-        if (profile) profile->handle_search = false;
+        const uint8_t *p;
+        if (ps5_submit_optimizations && env.cpu_handle_range) {
+            const uint64_t offset = a - uniform_cpu_range.addr;
+            if (offset >= uniform_cpu_range.size || 4 > uniform_cpu_range.size - offset) {
+                if (!env.cpu_handle_range(env.cpu_user, a, 4, uniform_cpu_range)) return 0;
+            } else if (profile) {
+                profile->value[SM_HANDLE_LOCAL]++;
+            }
+            p = reinterpret_cast<const uint8_t *>(a);
+        } else {
+            if (profile) profile->handle_search = true;
+            p = env.cpu_bytes(env.cpu_user, a, 4);
+            if (profile) profile->handle_search = false;
+        }
         if (!p) return 0;
         memcpy(v, p, 4);
         if (profile) profile->value[SM_HANDLE_WORDS]++;
+        if (env.handle_words) ++*env.handle_words;
         return 1;
     }
     // The textures stage sg reads through its handle refs, added as reads; 0: some handle is not known
@@ -604,11 +664,22 @@ struct Builder {
             if (sz && *n < max) out[(*n)++] = Read{CgRange{a, sz}, kind, (uint8_t)x, (uint8_t)y};
         };
         *vertex_known = ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE);
-        uint32_t inputs = *vertex_known ? ps->st[CG_STAGE_VS].inputs : 0xffff;
+        uint32_t inputs = *vertex_known ? ps->st[CG_STAGE_VS].inputs : UINT32_MAX;
         if (h->op == CG_REC_DRAW_MESH) inputs = 0;   // (no vertex input: the mesh stage makes its vertices)
         uint32_t streams = 0;
-        for (int i = 0; i < CG_MAX_VERTEX; i++)
-            if ((inputs >> i & 1) && vattr[i].format && vattr[i].stream < CG_MAX_VERTEX) streams |= 1u << vattr[i].stream;
+        uint64_t attr_end[CG_MAX_VERTEX] = {};
+        if (filter_draw_reads) {
+            for (uint32_t mask = inputs; mask; mask &= mask - 1) {
+                const auto &a = vattr[std::countr_zero(mask)];
+                if (!a.format || a.stream >= CG_MAX_VERTEX) continue;
+                streams |= 1u << a.stream;
+                const FormatInfo f = format_info(a.format);
+                attr_end[a.stream] = std::max(attr_end[a.stream], (uint64_t)a.offset + (f.bpb ? f.bpb : 16));
+            }
+        } else {
+            for (int i = 0; i < CG_MAX_VERTEX; i++)
+                if ((inputs >> i & 1) && vattr[i].format && vattr[i].stream < CG_MAX_VERTEX) streams |= 1u << vattr[i].stream;
+        }
         // the vertices used: [first, first + count) of a draw; of an indexed draw, its indices' range when the builder
         // knows the index bytes (a version's, or CPU bytes the GPU did not write)
         int64_t v0 = 0, v1 = -1;
@@ -636,8 +707,8 @@ struct Builder {
         }
         for (int i = 0; i < CG_MAX_VERTEX; i++) {
             if (!(streams >> i & 1)) continue;
-            uint64_t lo = vbuf[i].addr, hi = vbuf[i].addr + vbuf[i].size, end = 0;
-            for (int j = 0; j < CG_MAX_VERTEX; j++)   // the last byte an attribute of this stream reads in a vertex
+            uint64_t lo = vbuf[i].addr, hi = vbuf[i].addr + vbuf[i].size, end = attr_end[i];
+            for (int j = 0; !filter_draw_reads && j < CG_MAX_VERTEX; j++)   // the last byte an attribute of this stream reads in a vertex
                 if ((inputs >> j & 1) && vattr[j].format && vattr[j].stream == (uint32_t)i) {
                     FormatInfo f = format_info(vattr[j].format);
                     uint64_t e = (uint64_t)vattr[j].offset + (f.bpb ? f.bpb : 16);
@@ -737,7 +808,8 @@ struct Builder {
         // versions: every read of a versioned extent takes its latest version, or the pass ends (its versions go back)
         uint64_t to[sizeof rd / sizeof *rd];
         int redirected = 0;
-        for (int i = 0; i < nrd; i++) {
+        const bool check_versions = !filter_draw_reads || nalias != 0;
+        for (int i = 0; check_versions && i < nrd; i++) {
             to[i] = 0;
             int t = target(rd[i].r.addr, rd[i].r.size, &to[i]);
             if (t < 0 && rd[i].kind != RD_OTHER && grow(rd[i].r.addr, rd[i].r.addr + rd[i].r.size))
@@ -771,30 +843,37 @@ struct Builder {
         int fb = 0;
         for (int i = 0; i < nrd && !fb; i++) fb = writes.overlaps(rd[i].r.addr, rd[i].r.addr + rd[i].r.size);
         if (fb) s.feedback_draws++;
-        if (env.profile) {
-            env.profile->value[collect_draw_reads ? SM_READSET_ADDS : SM_READSET_SKIPPED] += nrd;
-            if (!collect_draw_reads) env.profile->value[SM_READSET_ELIGIBLE]++;
-        }
+        uint64_t added = 0;
         if (collect_draw_reads)
             for (int i = 0; i < nrd; i++) {
-                uint64_t a = to[i] ? to[i] : rd[i].r.addr;
-                reads.add(a, a + rd[i].r.size);
+                const uint64_t a = check_versions && to[i] ? to[i] : rd[i].r.addr;
+                const uint64_t end = a + rd[i].r.size;
+                if (!filter_draw_reads || !transfer_writes || transfer_writes->overlaps(a, end)) {
+                    reads.add(a, end);
+                    ++added;
+                }
             }
+        if (env.profile) {
+            env.profile->value[SM_READSET_ADDS] += added;
+            env.profile->value[SM_READSET_SKIPPED] += nrd - added;
+            if (!collect_draw_reads) env.profile->value[SM_READSET_ELIGIBLE]++;
+        }
         // bind what the draw reads: versions, or the real ranges again where a version was bound before
         uint32_t vertex_streams = 0;
         for (int i = 0; i < nrd; i++)
             if (rd[i].kind == RD_VB && !(vertex_streams >> rd[i].a & 1)) {
                 int sl = rd[i].a;
                 vertex_streams |= 1u << sl;
+                if (!check_versions) continue;
                 uint64_t base = to[i] ? to[i] - (rd[i].r.addr - vbuf[sl].addr) : 0;   // the binding's start, mapped
                 if (vb_cur[sl] != base)
                     item(IT_REC, (uint32_t)open, mk_vbuf(sl, base ? CgRange{base, vbuf[sl].size} : vbuf[sl])), vb_cur[sl] = base;
-            } else if (rd[i].kind == RD_UBO) {
+            } else if (check_versions && rd[i].kind == RD_UBO) {
                 int st = rd[i].a, u = rd[i].b;
                 if (ubo_cur[st][u] != to[i])
                     item(IT_REC, (uint32_t)open, mk_ubo(st, u, to[i] ? CgRange{to[i], ubo[st][u].size} : ubo[st][u])),
                         ubo_cur[st][u] = to[i];
-            } else if (rd[i].kind == RD_IBUF && to[i]) {
+            } else if (check_versions && rd[i].kind == RD_IBUF && to[i]) {
                 h = mk_patched(h, offsetof(CgRecDrawIdx, ibuf), to[i]);
             }
         if (redirected) s.version_draws++;
@@ -858,15 +937,20 @@ struct Builder {
 
     void targets(const CgRecHdr *h) {
         const CgRecTargets *t = (const CgRecTargets *)(h + 1);
-        Targets n;
-        memset(&n, 0, sizeof n);
-        for (uint32_t i = 0; i < t->ncolor && i < CG_MAX_COLOR; i++)
-            if (t->has_color[i]) {
-                n.has_color[i] = 1;
-                make_attach(&t->color[i], &t->color_view[i], &n.color[i]);
-                n.ncolor = i + 1;   // trailing empty slots do not count
-            }
-        if (t->has_depth) n.has_depth = 1, make_attach(&t->depth, &t->depth_view, &n.depth);
+        Targets local;
+        constexpr bool reuse = ps5_submit_optimizations;
+        Targets &n = reuse ? decoded_targets : local;
+        if (!reuse || !last_targets || memcmp(t, last_targets, sizeof *t) != 0) {
+            memset(&n, 0, sizeof n);
+            for (uint32_t i = 0; i < t->ncolor && i < CG_MAX_COLOR; i++)
+                if (t->has_color[i]) {
+                    n.has_color[i] = 1;
+                    make_attach(&t->color[i], &t->color_view[i], &n.color[i]);
+                    n.ncolor = i + 1;   // trailing empty slots do not count
+                }
+            if (t->has_depth) n.has_depth = 1, make_attach(&t->depth, &t->depth_view, &n.depth);
+        }
+        if (reuse) last_targets = t;
         s.target_binds++;
         if (open >= 0 && !env.no_target_merge) {
             if (targets_empty(n)) {   // pending: decided by the next binding or the next work
@@ -875,13 +959,7 @@ struct Builder {
                 return;
             }
             const Pass &p = s.passes[(size_t)open];
-            Targets o;
-            memset(&o, 0, sizeof o);
-            o.ncolor = p.ncolor, o.has_depth = p.has_depth;
-            memcpy(o.has_color, p.has_color, sizeof o.has_color);
-            for (uint32_t i = 0; i < p.ncolor; i++) o.color[i] = p.color[i];
-            o.depth = p.depth;
-            if (same_targets(o, n)) {
+            if (same_targets(p, n)) {
                 pending_empty = 0;
                 cur = n;
                 s.target_merges++;
@@ -920,55 +998,38 @@ struct Builder {
         case CG_REC_CLEAR_COLOR: case CG_REC_CLEAR_DS: clear(h); return;
         case CG_REC_DRAW: case CG_REC_DRAW_IDX: case CG_REC_DRAW_IDX_IND: case CG_REC_DRAW_INDIRECT: case CG_REC_DRAW_MESH: draw(h); return;
         case CG_REC_BARRIER: barrier(h); return;
-        case CG_REC_UPDATE: {
-            const CgRecUpdate *u = (const CgRecUpdate *)a;
-            CgRange w = {u->dst, u->size};
+        case CG_REC_UPDATE: case CG_REC_FILL_BUF: case CG_REC_CLEAR_IMAGE: {
+            CgRange w;
+            transfer_destination(h, w);
             transfer(h, nullptr, 0, &w, 1);
             return;
         }
         case CG_REC_COPY_BUF: {
             const CgRecCopyBuf *c = (const CgRecCopyBuf *)a;
-            CgRange r = {c->src, c->size}, w = {c->dst, c->size};
+            CgRange r = {c->src, c->size}, w;
+            transfer_destination(h, w);
             transfer(h, &r, 1, &w, 1);
-            return;
-        }
-        case CG_REC_FILL_BUF: {
-            const CgRecFillBuf *f = (const CgRecFillBuf *)a;
-            CgRange w = {f->dst, f->size};
-            transfer(h, nullptr, 0, &w, 1);
             return;
         }
         case CG_REC_COPY_B2I: {
             const CgRecCopyBufImage *c = (const CgRecCopyBufImage *)a;
-            CgRange w = {c->img.addr, c->img.size};
-            // the source rows: row stride by rows, or the image's size when the stride is unknown
-            uint64_t rows = (uint64_t)(c->r.h > 0 ? c->r.h : 1) * (c->r.d > 0 ? c->r.d : 1);
-            FormatInfo f = format_info(c->img.format);
-            uint64_t rb = c->row_stride > 0 ? (uint64_t)c->row_stride : (uint64_t)(c->r.w > 0 ? c->r.w : 1) * f.bpb;
-            CgRange r = {c->buf, rb * ((rows + f.bh - 1) / f.bh)};
+            CgRange r = buffer_image_range(*c), w;
+            transfer_destination(h, w);
             transfer(h, &r, 1, &w, 1);
             return;
         }
         case CG_REC_COPY_I2B: {
             const CgRecCopyBufImage *c = (const CgRecCopyBufImage *)a;
-            CgRange r = {c->img.addr, c->img.size};
-            uint64_t rows = (uint64_t)(c->r.h > 0 ? c->r.h : 1) * (c->r.d > 0 ? c->r.d : 1);
-            FormatInfo f = format_info(c->img.format);
-            uint64_t rb = c->row_stride > 0 ? (uint64_t)c->row_stride : (uint64_t)(c->r.w > 0 ? c->r.w : 1) * f.bpb;
-            CgRange w = {c->buf, rb * ((rows + f.bh - 1) / f.bh)};
+            CgRange r = {c->img.addr, c->img.size}, w;
+            transfer_destination(h, w);
             transfer(h, &r, 1, &w, 1);
             return;
         }
         case CG_REC_COPY_I2I: {
             const CgRecCopyImage *c = (const CgRecCopyImage *)a;
-            CgRange r = {c->src.addr, c->src.size}, w = {c->dst.addr, c->dst.size};
+            CgRange r = {c->src.addr, c->src.size}, w;
+            transfer_destination(h, w);
             transfer(h, &r, 1, &w, 1);
-            return;
-        }
-        case CG_REC_CLEAR_IMAGE: {
-            const CgRecClearImage *c = (const CgRecClearImage *)a;
-            CgRange w = {c->img.addr, c->img.size};
-            transfer(h, nullptr, 0, &w, 1);
             return;
         }
         case CG_REC_UPSCALE: {   // (outside passes, like a copy: it reads its inputs and writes the output)
@@ -977,7 +1038,8 @@ struct Builder {
             int nr = 0;
             for (const CgImage *im : {&u->color, &u->depth, &u->motion, &u->exposure, &u->bias})
                 if (im->addr) r[nr++] = CgRange{im->addr, im->size};
-            CgRange w = {u->out.addr, u->out.size};
+            CgRange w;
+            transfer_destination(h, w);
             transfer(h, r, nr, &w, 1);
             return;
         }
@@ -1081,18 +1143,25 @@ void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, 
     }();
     int last_recording = -1;
     const CgRecHdr *last_transfer = nullptr;
-    // Scan headers from the last recording back. A transfer in a later input can still query an earlier draw's reads.
-    if (skip_dead_reads)
-        for (int r = n; r-- > 0 && !last_transfer;) {
+    RangeSet transfer_writes;
+    // Build a conservative union of transfer destinations across all recordings.
+    if (skip_dead_reads || filter_draw_reads)
+        for (int r = n; r-- > 0 && (filter_draw_reads || !last_transfer);) {
             const uint8_t *p = (const uint8_t *)recs[r], *end = p + bytes[r];
             while (p + sizeof(CgRecHdr) <= end) {
                 const CgRecHdr *h = (const CgRecHdr *)p;
                 if (h->op == CG_REC_END || h->size < sizeof *h) break;
-                if (writes_transfer(h->op)) last_transfer = h, last_recording = r;
+                CgRange w;
+                if (filter_draw_reads ? transfer_destination(h, w) : writes_transfer(h->op)) {
+                    if (r >= last_recording) last_transfer = h, last_recording = r;
+                    if (filter_draw_reads) transfer_writes.add(w.addr, w.addr + w.size);
+                }
                 p += h->size;
             }
         }
     b.collect_draw_reads = !skip_dead_reads || last_transfer != nullptr;
+    if (!skip_dead_reads) last_transfer = nullptr;
+    if (filter_draw_reads) b.transfer_writes = &transfer_writes;
     const uint64_t gpu_merges = st->gpu_written.merges;
     for (int r = 0; r < n; r++) {
         const uint8_t *p = (const uint8_t *)recs[r], *end = p + bytes[r];

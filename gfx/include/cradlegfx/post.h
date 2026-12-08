@@ -110,6 +110,7 @@ typedef struct CgPostDeviceDesc {
     const CgLibraryLoader *loader;                 // part 2; may be NULL
     void (*log)(void *user, const char *message);  // one line, no newline; may be NULL
     void *log_user;
+    int cache_only;                                // requires pipelineCreationCacheControl enabled
 } CgPostDeviceDesc;
 
 typedef struct CgPostContext CgPostContext;

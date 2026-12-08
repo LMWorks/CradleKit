@@ -12,6 +12,7 @@
 #include <map>
 #include <list>
 #include <set>
+#include <span>
 #include <unordered_map>
 #include <string>
 #include <string_view>
@@ -23,6 +24,9 @@
 #include "../manifest.h"
 #include "../pipeline.h"
 #include "platform.h"
+#ifdef __PROSPERO__
+#include "vk_wb_pages.h"
+#endif
 #include "../program.h"
 
 namespace cg {
@@ -118,6 +122,15 @@ struct Alloc {
 // buffer use unless the guest page table needs it at once), or (CG_MEM_IMPORT) the guest pages themselves, made at
 // pool_add
 enum { POOL_COPY = 0, POOL_IMPORTED, POOL_PLACED };
+enum ImportWaitSite {
+    IMPORT_WAIT_CPU_READ, IMPORT_WAIT_CPU_WRITE, IMPORT_WAIT_ENCODE, IMPORT_WAIT_ENCODE_SPAN,
+    IMPORT_WAIT_VISIBILITY, IMPORT_WAIT_HANDLE, IMPORT_WAIT_SNAPSHOT,
+    IMPORT_WAIT_IMAGE_SHADER, IMPORT_WAIT_IMAGE_EXACT, IMPORT_WAIT_IMAGE_MIXED, IMPORT_WAIT_IMAGE_OWNER,
+    IMPORT_WAIT_CPU_INVALIDATE,
+    IMPORT_WAIT_COUNT
+};
+struct ImportTiming { uint64_t calls = 0, ns = 0, cuts = 0; };
+
 struct PoolBuf {
     uint64_t addr = 0, size = 0;
     int cpu_visible = 0;
@@ -129,6 +142,15 @@ struct PoolBuf {
     int need_full = 0;   // every page goes up once buf is materialized (a copy only)
     int kind = POOL_COPY;     // POOL_*: a copy, or the guest pages (imported, or a placed map over them)
     PlatDiscardPin *discard_pin = nullptr;  // held through retirement and spare caching
+    void (*gpu_unpin)(uint64_t addr, uint64_t size, uint64_t payload, uint64_t bytes) = nullptr;
+    const char *import_rejection = nullptr, *placed_rejection = nullptr;
+    mutable uint64_t import_write_seq = 0;
+    uint64_t import_used = 0, import_saved_per_batch = 0, import_saved_bytes = 0;
+    mutable std::vector<CgRange> copy_gpu_writes;
+    uint64_t diag_import_lo = 0, diag_import_size = 0;
+    uint64_t diag_initial_bytes = 0, diag_mirror_bytes = 0, diag_wait_ns = 0, diag_waits = 0;
+    uint64_t diag_last_mirror_bytes = 0, diag_last_wait_ns = 0;
+    bool diag_changed = false;
     uint64_t lo = 0, hi = 0;  // imported or placed: the host pages [lo, hi) the memory covers (buf bound at addr - lo)
     // Its copy could not be made at Vk::mem_free_gen == fail_gen - 1 (0: never failed): not tried again until memory
     // is freed (an image destroyed, a pool removed, device memory returned), so a pool that does not fit does not
@@ -136,6 +158,7 @@ struct PoolBuf {
     uint64_t fail_gen = 0;
     uint64_t watch_id = 0;
     bool mirror_tracked = false;
+    bool watch_full_pending = false;   // a whole-range watch result whose refresh failed
     mutable std::vector<CgRange> mirror_gpu_ranges;
 };
 
@@ -147,8 +170,23 @@ struct SparePool {
 };
 
 // An image the core made for a CgImage (vk_img.cpp)
+enum WatchMetric { WATCH_QUERY, WATCH_QUERY_BYTES, WATCH_HASH,
+                   WATCH_MIRROR_UPLOAD_BYTES, WATCH_IMAGE_UPLOAD_BYTES, WATCH_METRIC_COUNT };
+struct WatchRangeStats {
+    uint64_t size = 0, updates = 0, count[WATCH_METRIC_COUNT]{};
+    uint32_t width = 0, height = 0, format = 0, levels = 0, gpu_levels = 0;
+    double interval = 0.0;
+};
+
 struct Img {
+    struct Run { uint64_t offset, addr, size; };
+    struct Owned {
+        uint32_t level, layer;
+        uint64_t order, fence;
+        std::unique_ptr<std::vector<CgRange>> changed;   // physical bytes changed after this render
+    };
     CgImage d;
+    std::unique_ptr<std::vector<Run>> runs;   // physical runs of a virtual image, empty while unmapped
     uint64_t key;
     VkImage img = VK_NULL_HANDLE;
     Alloc a;
@@ -157,14 +195,21 @@ struct Img {
     uint32_t layers;
     int dirty;           // its storage was written by the CPU: upload before use
     uint32_t dirty_levels = 0;   // dirty 1: only these levels (bits), 0 every level
+    uint32_t uncertain_levels = 0, raw_hash_valid = 0;
+    std::unique_ptr<uint64_t[]> raw_level_hash;   // strict IMPORT guest-layer contents last staged
+    std::vector<uint64_t> diag_level_hash;
+    uint64_t diag_updates = 0, diag_first_update = 0, diag_last_update = 0;
     int gpu_written = 0; // drawn into or copied into by the GPU
     uint32_t gpu_levels = 0;     // the levels the GPU wrote (bits; storage writes: all)
     // its storage is older than what the GPU drew (vk_img_write_back's to copy; cleared once copied, or when the CPU
     // writes the storage, whose bytes are then the newest), and the batch that last drew it
     uint8_t wb_stale = 0, wb_indexed = 0;
+    uint8_t refresh_causes = 0;
     uint64_t wb_fence = 0;
+    std::unique_ptr<std::vector<Owned>> owned;   // GPU-only copies of guest-backed color subresources
     uint64_t last_frame = 0;   // Vk::frame_seq when last referenced (for idle eviction)
     uint64_t pool_view_serial = 0;  // identity of this image's Vulkan views, assigned on first pool registration
+    std::vector<uint32_t> pool_slots;   // reverse links for the dirty image worklist
     uint32_t pool_ref = 0;     // number of descriptor-pool slots currently pointing to this image
     uint8_t astc_bw = 0, astc_bh = 0, astc_srgb = 0;   // ASTC transcoded (the device has no ASTC): the block size
     uint8_t astc_bc = 0;                               // ... kept as BC3 (3) or BC7 (7); 0: as RGBA8
@@ -196,6 +241,7 @@ struct VkProg {
     int set_of[CG_STAGES];   // 0 for a stage the program has (every stage is in set 0), -1 none
     int use_desc_set = 0;    // 1 when set 0 exceeds maxPushDescriptors and uses per-frame VkDescriptorSet allocation
     bool mirror_storage_writes = false, mirror_global_writes = false, mirror_texel_writes = false;
+    bool cpu_buffer_inputs = false;
     MirrorStageWrites mirror_stage[CG_STAGES];
     std::vector<uint32_t> readonly_storage[CG_STAGES];
     struct MirrorTexelWrite { const CgShaderResource *resource; int stage; };
@@ -299,13 +345,49 @@ struct WatchSpan {
     bool checked_indirect = false;
 };
 
+// Exact allocation sizes let the IMPORT cap include both allocations during growth.
+struct ImportRanges {
+    std::unique_ptr<CgRange[]> data;
+    size_t count = 0, reserved = 0;
+
+    CgRange *begin() { return data.get(); }
+    CgRange *end() { return count ? data.get() + count : data.get(); }
+    const CgRange *begin() const { return data.get(); }
+    const CgRange *end() const { return count ? data.get() + count : data.get(); }
+    size_t size() const { return count; }
+    size_t capacity() const { return reserved; }
+    bool empty() const { return !count; }
+    void clear() { count = 0; }
+    CgRange &back() { return data[count - 1]; }
+    const CgRange &operator[](size_t i) const { return data[i]; }
+    operator std::span<const CgRange>() const { return {data.get(), count}; }
+};
+
+struct ImportPromotion {
+    uint64_t addr = 0, through = 0;
+    VkBuffer buffer = VK_NULL_HANDLE;
+};
+enum ImageObserver { IMG_OBS_FENCE, IMG_OBS_EVENT, IMG_OBS_REPORT, IMG_OBS_CPU, IMG_OBS_GPU, IMG_OBS_COUNT };
+struct ImageObservation {
+    uint64_t points = 0, truncated = 0;
+    uint64_t jobs[3]{}, bytes[3]{};
+};
+struct ImportLedgerStats {
+    uint64_t ready = 0, pending = 0, comparisons = 0, broader = 0, possible_extra_cuts = 0;
+    uint64_t waits = 0, cuts = 0, promotions = 0, demotions = 0, cap_hits = 0, sealed = 0, sort_ns = 0;
+    size_t peak = 0;
+};
+
 struct Cmd {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE;
     VkQueryPool qp = VK_NULL_HANDLE;   // two timestamps: the part's GPU time
     uint64_t seq = 0;                  // the value its submit signals on seq_tl (0: not submitted since begun)
+    ImportRanges import_writes;
+    bool import_global_write = false;
     uint64_t fence = 0;                // the batch it belongs to
     uint64_t staging_start = 0, staging_end = 0;   // the staging ring's bytes it reads: [start, end) of the head count
+    uint32_t pool_bindings = 0;
     uint8_t timed = 0;                 // qp holds its timestamps, not read yet
     VkCommandBuffer layout_repair = VK_NULL_HANDLE;
     std::vector<VkImageMemoryBarrier2> initial_layouts;   // transitions needed even if the part is dropped
@@ -415,7 +497,7 @@ struct Vk {
     VkPipelineCache pcache = VK_NULL_HANDLE;
     bool residency = false;
     std::string pipeline_store, pipeline_binary_key;
-    bool pipeline_binary = false, residency_report = false;
+    bool pipeline_binary = false, residency_report = false, cache_only = false;
     std::list<std::string> pipeline_usage;   // oldest observation first
     std::unordered_map<std::string_view, std::list<std::string>::iterator> pipeline_history;
     std::unordered_set<uint64_t> pipeline_usage_seen;
@@ -457,6 +539,9 @@ struct Vk {
     int64_t prof_open = -1;
     std::unordered_map<uint32_t, ProfAcc> prof_acc;
     SubmitRecorder *submit_recorder = nullptr;
+    std::atomic<uint64_t> import_issue_count{0}, import_issue_ns{0};
+    std::atomic<uint64_t> issued_fence{0};   // strict IMPORT: last logical fence accepted by the driver
+    std::atomic<uint64_t> issued_part{0};   // latest part processed by the CPU submit path
     bool async_parts = false, async_encode = false;
     EncodeJob *encode_job = nullptr;
     const GuestSnapshot *encode_bytes = nullptr, *encode_words = nullptr;
@@ -468,6 +553,10 @@ struct Vk {
     std::atomic<uint64_t> completed{0};
     std::atomic<VkResult> submit_error{VK_SUCCESS};
     std::atomic<bool> device_lost{false};
+    uint64_t retire_timeout_ns = UINT64_C(2000000000);
+    bool shutdown_idle = false;
+    bool quarantine = false;
+    PlatMutex history_lock = PLAT_MUTEX_INIT;
     PlatMutex qlock;             // the queue: submits, presents, device idle waits and the build thread's c1 uploads
     // A GPU write into a CPU-visible pool's copy (MIRROR) on its way to the guest pages (vk_mem.cpp, "readbacks"): the
     // bytes (map: the staging ring's, or fill's value), and snap, the guest's bytes when the batch was recorded: a guest
@@ -483,9 +572,10 @@ struct Vk {
         uint64_t watch_pool_id = 0, watch_offset = 0;
         VkBuffer watch_buffer = VK_NULL_HANDLE;
         std::vector<CgRange> pending;    // after a partial merge, only these guest bytes remain
+        VkBuffer dst_buffer = VK_NULL_HANDLE;
     };
     struct ReadbackIndex {
-        struct Range { uint64_t dst, end, fence; };
+        struct Range { uint64_t dst, end; };
         std::vector<Range> ranges;
         uint64_t max_size = 0, first_fence = 0, first_seq = 0;
     };
@@ -495,6 +585,7 @@ struct Vk {
     bool rb_owned = false;
     std::shared_ptr<const ReadbackIndex> rb_index;
     std::atomic<uint64_t> rb_invalidate_mask{0};   // coarse overlapping-address precheck without taking ownership
+    bool readback_gpu_order = false;
     std::vector<Readback> readbacks;   // ordered by batch and part, under ReadbackOwner
     std::vector<CgRange> rb_ready_scratch, rb_waiting_scratch;   // under ReadbackOwner
     std::vector<std::vector<uint8_t>> snap_free;   // snapshots' buffers for reuse (under rblock)
@@ -510,6 +601,12 @@ struct Vk {
     uint64_t flush_gen = 0;        // incremented by flush_midbatch so vk_execute re-binds dynamic/pipeline state
     // memory
     std::vector<PoolBuf> pools;   // by address
+    // The core and encoder serialize pool metadata access.
+    uint64_t pool_generation = 0;
+    struct PoolHint {
+        PoolBuf *pool = nullptr;
+        uint64_t generation = 0, begin = 0, end = 0;
+    } pool_hints[2];   // ordinary bindings and reflected handles
     struct RetiredPool {
         PoolBuf pool;
         uint64_t fence;
@@ -532,6 +629,52 @@ struct Vk {
     // imports (has_host_import, their pointer and size alignment) and placed maps (has_placed, theirs)
     int mem_mode = CG_MEM_MIRROR;
     int has_host_import = 0, has_placed = 0;
+    bool strict_import = false, import_direct_overlap = false, import_images_pending = false, import_merge_pending = false;
+    bool import_geometry_pending() const { return strict_import && import_images_pending; }
+    uint64_t import_write_seq = 0, import_global_write_seq = 0, import_cpu_done = 0, import_write_epoch = 0;
+    uint64_t import_range_seq = 0, import_global_broad_seq = 0;
+    uint64_t import_texel_seq = 0, import_texel_epoch = 0;
+    // Sorted, coalesced runs followed by a small unsorted tail in this vector.
+    ImportRanges import_write_ranges;
+    bool desktop_rebind_inputs = false;
+    uint32_t *desktop_pushed_gen = nullptr;   // Only live during desktop recording.
+    CgRange import_inputs_watch{};   // Physical span of the encoder's last clean inputs.
+    static constexpr size_t IMPORT_WRITE_RUN = 256, IMPORT_WRITE_RUNS = 16;
+    size_t import_run_ends[IMPORT_WRITE_RUNS] = {};
+    size_t import_run_count = 0;
+    ImportRanges import_merge_scratch;
+    static constexpr size_t IMPORT_LEDGER_CAP = 3u << 20;
+    bool coarse_ledger = false;
+    size_t import_ledger_bytes = 0;
+    uint64_t import_exact_seq = 0, import_global_coarse_seq = 0;
+    ImportPromotion import_promotions[128]{};
+    ImportLedgerStats import_ledger_stats;
+    size_t import_ledger_cap = IMPORT_LEDGER_CAP;
+    // Cache visibility of live words, never their contents. A bit indexes the word's page modulo 64.
+    uint64_t import_word_pages = 0, import_word_seq = 0, import_word_pool_gen = 0;
+    uint64_t import_ready_words[64][4] = {};
+    uint64_t import_tail_begin = UINT64_MAX, import_tail_end = 0;
+    uint64_t readback_write_epoch = 0, readback_recording_seq = 0;
+    uint64_t copy_gpu_write_epoch = 0, copy_global_marked = 0, copy_texel_marked = 0;
+    struct ImportAccess {
+        std::atomic<uint64_t> readers{0};
+        uint64_t mask = 0;
+        std::vector<CgRange> ranges;
+    } import_access[2];
+    std::atomic<uint64_t> import_epoch{0};
+    bool import_stats = false;
+    bool observe_images = false;
+    ImageObservation image_observations[IMG_OBS_COUNT]{};
+    ImportTiming import_cpu_stats[IMPORT_WAIT_COUNT]{}, import_cpu_frame[IMPORT_WAIT_COUNT]{};
+    uint64_t import_detile_mips = 0, import_detile_bytes = 0;
+    uint64_t import_detile_padded = 0, import_detile_exact = 0;
+    bool diag_pools = false;
+    bool diag_watch_ranges = false;
+    uint64_t watch_diag_present = 0, watch_diag_range_dropped = 0;
+    uint64_t watch_diag_totals[6][WATCH_METRIC_COUNT]{};
+    std::map<std::tuple<uint64_t, uint64_t, unsigned>, WatchRangeStats> watch_diag_ranges;
+    std::atomic<uint64_t> pool_dedicated{0}, pool_dedicated_peak{0}, pool_imported_bytes{0}, pool_imported_span{0};
+    uint64_t diag_pool_batches = 0, diag_pool_wait_lines = 0;
     uint64_t import_align = 0, placed_align = 0;
     PFN_vkGetMemoryHostPointerPropertiesEXT host_props = nullptr;
     PFN_vkMapMemory2KHR map2 = nullptr;
@@ -560,24 +703,34 @@ struct Vk {
     VkCommandBuffer cur_cb = VK_NULL_HANDLE;       // the batch being encoded (cmds[cur_cmd].cb)
     int cur_in_pass = 0;                           // inside dynamic rendering: no mid-batch flush possible
     std::vector<uint64_t> pages;   // written pages from the host's query
+    unsigned fail_readback_staging = 0; // tests: reject this many transfer readbacks
     unsigned fail_mirror_staging = 0;   // tests: reject this many MIRROR staging reservations
     std::vector<uint8_t> mirror_tags;   // provenance paired with this pool's dirty-page query
     std::vector<uint8_t> mirror_publish_bytes;   // aligned update chunks captured before a first GPU write
     VkBuffer mirror_publish_scratch = VK_NULL_HANDLE;   // byte copies around a native writer's unaligned edges
     Alloc mirror_publish_alloc;
-    std::set<uint64_t> span_pending;   // reset by a span and not yet delivered to a pool
+    std::set<uint64_t> span_pending;   // reset watch pages pending staging or image invalidation
     std::vector<uint64_t> span_pages;   // a span's written pages (vk_mem_upload: one query for neighbouring pools)
     std::vector<CgRange> host_written;   // cg_core_written since the last batch
     std::vector<CgRange> host_texels;    // mark images whose exact writes are tracked separately
     // ASTC on a device without it (vk_img.cpp): gfx/post's transcoder decodes the blocks to RGBA8 in astc_out
     void *transcoder = nullptr;   // AstcTranscoder (vk_astc.h)
-    int transcoder_failed = 0;
+    bool transcoder_unsupported = false;
+    bool transcoder_retry_logged = false;
+    uint64_t transcoder_retry_frame = UINT64_MAX;
     VkBuffer astc_out = VK_NULL_HANDLE;
     Alloc astc_out_a;
     uint64_t astc_out_size = 0;
     VkBuffer astc_bc = VK_NULL_HANDLE;   // the BC blocks before their copy into the image
     Alloc astc_bc_a;
     uint64_t astc_bc_size = 0;
+    VkPipeline import_detile_pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout import_detile_layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout import_detile_set = VK_NULL_HANDLE;
+    bool import_detile_init = false, import_gpu_detile = true;
+    VkBuffer import_detile_buf = VK_NULL_HANDLE;
+    Alloc import_detile_a;
+    uint64_t import_detile_size = 0;
     int astc_policy = -1;                // Grapnel's policy (vk_img.cpp): 1 every large texture as BC (a small VRAM budget)
     int bc_ok = -1;                      // the device samples BC3 and BC7
     int no_d24 = 0;                      // no 24-bit depth attachments (Apple GPUs): D32 float in their place
@@ -594,7 +747,24 @@ struct Vk {
     // (an image added or removed). img_span_max: the largest image, how far before an address a start may lie
     struct ImgSpan { uint64_t addr; Img *im; };
     std::vector<ImgSpan> img_spans;
+    struct ImgRunSpan { const Img::Run *run; Img *im; };
+    std::vector<ImgRunSpan> img_run_spans;
+    uint64_t img_run_max = 0;
+    uint64_t img_write_order = 0;
+    std::vector<CgRange> img_mark_ranges;
+    uint64_t img_mark_gen = 0, img_mark_pool_gen = 0;
     uint64_t imgs_gen = 1, img_spans_gen = 0, img_span_max = 0;
+    uint64_t img_gap_gen = 0;
+    CgRange img_gaps[4] = {};
+    unsigned img_gap_next = 0;
+    uint64_t img_shader_index_gen = 0;
+    std::vector<uint64_t> img_span_ends, img_run_ends;   // subtree maximum physical ends
+    uint64_t img_refresh_gen = 0, img_owner_gen = 1;
+    struct ImportWriteMemo { uint64_t stamp; CgRange range; };
+    ImportWriteMemo import_write_memo[256] = {};
+    uint64_t import_memo_stamp = 0, import_memo_part = 0, import_memo_images = 0, import_memo_refresh = 0;
+    uint64_t import_texel_images_gen = 0, import_texel_refresh_gen = 0;
+    uint64_t import_global_images_gen = 0, import_global_refresh_gen = 0;
     std::unordered_map<uint64_t, VkSampler> samplers;
     // the window
     VkSurfaceKHR surface = VK_NULL_HANDLE;
@@ -618,6 +788,10 @@ struct Vk {
     int sc_acquired = 0;
     int present_pending = 0;   // a successful submit owns present_fence (under the same lock as sc_acquired)
     VkFence present_fence = VK_NULL_HANDLE;
+    // Separate staging lifetime: the present fence, rather than the batch timeline, protects these bytes.
+    VkBuffer present_staging = VK_NULL_HANDLE;
+    Alloc present_staging_alloc = {};
+    uint64_t present_staging_size = 0;
     VkImage present_src = VK_NULL_HANDLE;   // protected by present_fence, independent of the batch timeline
     int window = 0;
     // the last present, for reading back
@@ -650,6 +824,7 @@ struct Vk {
     struct PoolSet {
         VkDescriptorSet set = VK_NULL_HANDLE;
         uint64_t applied = 0, fence = 0;
+        uint64_t recorder_use = 0;
         // An untouched page, or a zero entry in a page, holds that binding's initial stand-in.
         std::vector<std::unique_ptr<PoolValue[]>> values[CG_SHADER_POOL_BINDINGS];
     };
@@ -671,8 +846,10 @@ struct Vk {
     PoolValue pool_defaults[CG_SHADER_POOL_BINDINGS];
     uint64_t pool_view_serial = 0;
     std::vector<PoolSet> pool_sets;
+    bool pool_targeted_drain = false;
     uint32_t pool_cur = 0;
     std::vector<PoolLogW> pool_log;
+    std::vector<uint32_t> pool_live_bindings;   // latest enqueued non-stand-in bindings by texture slot
     bool pool_reset_pending = false;
     uint64_t pool_log_base = 0, pool_switches = 0;
     // Purges may append and replay outside a profiled submission. Carry those counts into the next pool sync.
@@ -703,9 +880,11 @@ struct Vk {
             return (size_t)(h ^ (h >> 32));
         }
     };
-    std::vector<Img *> pool_img;                 // the image of each texture id written (prepared every batch)
+    std::vector<Img *> pool_img;                 // the image of each texture id written
+    std::vector<uint64_t> pool_live_slots;        // image and buffer texture slots occupied by the backend
     std::vector<uint64_t> pool_texel_addr;       // guest address of buffer texture id written (0 if none)
     std::vector<uint64_t> pool_texel_size;       // byte size of buffer texture id written
+    std::vector<VkBuffer> pool_texel_write_buffer; // backing named by each storage view
     std::vector<uint64_t> pool_texel_write_size; // actual storage view range, zero when bound to the dummy
     // buffer texture ids written and the range their addresses span (vk_pool_purge_range skips a pool outside it)
     uint64_t pool_texel_count = 0, pool_texel_lo = UINT64_MAX, pool_texel_hi = 0;
@@ -715,11 +894,19 @@ struct Vk {
     // (pool_entry_key; 0 the stand-ins), sampler id's VkSampler (NULL the stand-in)
     std::vector<uint8_t> texel_classes;   // class + 1 of a live sampled buffer view
     std::vector<uint64_t> pool_tex_key;
+    std::set<uint32_t> pool_dirty_images;   // dirty or awaiting a retry, in descriptor order
+    std::vector<uint64_t> pool_writable_texels;
+    struct WritableTexelRange { CgRange physical; VkBuffer buffer; uint64_t max_end = 0; };
+    std::vector<WritableTexelRange> import_writable_texels;
+    uint64_t import_writable_texel_epoch = 0;
+    std::unordered_set<uint32_t> pool_unready;   // image slots currently bound to stand-ins after an upload failed
     VkSampler pool_samp_cur[4096] = {};
     int pool_sync_all = 0;   // every change of the table waits for the GPU (KosmicKrisp), not only a live one's
     struct TexelView {
         VkBufferView view = VK_NULL_HANDLE;
         uint64_t serial = 0;   // the lifetime of this view, distinct even if Vulkan recycles the handle
+        VkBuffer buffer = VK_NULL_HANDLE;
+        uint64_t size = 0;
     };
     std::unordered_map<TexelViewKey, TexelView, TexelViewHash> texel_views;
     uint64_t pool_writes = 0, pool_overflow = 0, pool_unsupported = 0;
@@ -774,21 +961,32 @@ struct Vk {
     std::vector<MemBlock> mem_blocks;
     uint64_t mem_allocated = 0, mem_used = 0, mem_allocs = 0, mem_peak_allocs = 0;
     uint64_t img_bytes = 0, img_budget = 0, img_evicted = 0, img_evicted_bytes = 0;
+    bool img_evict_batching = false;
+    uint64_t img_next_evict = 0;
     // Memory freed so far (an image destroyed, a pool removed, a VkDeviceMemory returned): an allocation that failed
     // is tried again only once this moved (PoolBuf::fail_gen, img_failed: image key -> mem_free_gen + 1 at failure)
     uint64_t mem_free_gen = 0, alloc_retries_skipped = 0;
     std::unordered_map<uint64_t, uint64_t> img_failed;
     int fail_pool_upload = 0;   // (tests: CG_VK_FAIL_POOL_UPLOAD=1, a copy's first upload buffer cannot be made)
     uint64_t frame_seq = 0;   // incremented each batch for image LRU tracking
-    // Where an image the GPU wrote and the CPU may read back lies (vk_img_write_back's candidates), in 1 MiB granules of
-    // the guest's first TiB, set before each batch is submitted and never cleared: a CPU read outside them needs no
-    // write-back and no lock (vk_may_write_back)
-    static constexpr uint32_t WB_SHIFT = 20;
+    // Coarse CPU writeback filter. Granules without a candidate need no writeback or submit lock.
     static constexpr uint64_t WB_LIMIT = 1ull << 40;
+#ifdef __PROSPERO__
+    static constexpr uint32_t WB_SHIFT = WritebackPages::shift;
+#else
+    static constexpr uint32_t WB_SHIFT = 20;
+#endif
     uint64_t wb_bits[(WB_LIMIT >> WB_SHIFT) / 64] = {};
-    uint64_t wb_next[(WB_LIMIT >> WB_SHIFT) / 64] = {};   // (vk_img_write_back_mark builds the next wb_bits here)
+#ifdef __PROSPERO__
+    std::vector<uint64_t> wb_next;   // fallback storage for the non-incremental mode
+#else
+    uint64_t wb_next[(WB_LIMIT >> WB_SHIFT) / 64] = {};
+#endif
     bool incremental_writeback = true;
     std::multimap<uint64_t, Img *> wb_stale_images;
+#ifdef __PROSPERO__
+    WritebackPages wb_cpu_pages;
+#endif
     std::unordered_map<uint64_t, size_t> wb_refs;
     std::set<uint64_t> wb_hints;
     int wb_any = 0;                                       // a bit of wb_bits is set
@@ -798,10 +996,13 @@ struct Vk {
 
 // vk_dev.cpp
 int vk_dev_init(Vk *v, const char **why);
-void vk_dev_destroy(Vk *v);
+void vk_dev_destroy(Vk *v, bool idle = false);
 void vk_log(Vk *v, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 // The pipeline path (vk_pipe.cpp)
 int vk_pipe_init(Vk *v);
+bool vk_indirect_init(Vk *v);
+bool vk_import_detile_init(Vk *v, bool prebuild);
+VkResult vk_create_builtin_pipeline(Vk *v, const char *name, const VkComputePipelineCreateInfo &info, VkPipeline *out);
 void vk_pipe_free(Vk *v);
 void vk_pipeline_store_init(Vk *v);
 void vk_pipeline_usage_load(Vk *v);
@@ -855,7 +1056,7 @@ struct ReadbackOwner {
 
 // A command buffer of its own, submitted and waited for (uploads off the batch path: c1 constants, readbacks)
 VkCommandBuffer vk_once_begin(Vk *v, VkCommandPool *pool);
-VkResult vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb);
+VkResult vk_once_end(Vk *v, VkCommandPool pool, VkCommandBuffer cb, ImportWaitSite site = IMPORT_WAIT_COUNT);
 enum Checkpoint { CP_PART = 1, CP_MIRROR, CP_POOL, CP_PREPARE, CP_PASS, CP_COMPUTE, CP_TRANSFER, CP_END, CP_DRAW, CP_INDIRECT, CP_MESH, CP_COMPUTE_INDIRECT };
 inline void vk_checkpoint(Vk *v, Checkpoint kind, uint32_t detail = 0) {
     if (!v->checkpoint || !v->batch) return;
@@ -863,13 +1064,18 @@ inline void vk_checkpoint(Vk *v, Checkpoint kind, uint32_t detail = 0) {
     v->checkpoint(v->cur_cb, reinterpret_cast<const void *>((uintptr_t)marker));
 }
 void vk_device_lost(Vk *v, VkResult result);
+bool vk_sync_failed(Vk *v, VkResult result, const char *site = "Vulkan wait");
+VkResult vk_wait_retirement(Vk *v, const VkSemaphoreWaitInfo &wi);
+int vk_fence_wait(Vk *v, uint64_t value, uint64_t timeout_ns);
 void vk_log_shader_program(Vk *v, const Program *p);
 enum class ReadbackScope { CompletedParts, ThroughBatch };
 VkResult vk_wait(Vk *v, uint64_t value, const char *site, uint64_t observed = 0, bool retired_mapping = false,
                  ReadbackScope scope = ReadbackScope::CompletedParts);   // true: the upload's poll found it pending
-VkResult vk_wait_seq(Vk *v, uint64_t seq, const char *site, uint64_t batch = 0, uint64_t observed = 0);   // the parts up to seq (seq_tl) done, then their readbacks land
-void vk_wait_all(Vk *v, const char *site);                 // every batch and part submitted done
-void vk_idle(Vk *v, const char *site);   // vkDeviceWaitIdle under qlock (external sync of every queue), then the readbacks land
+VkResult vk_wait_seq(Vk *v, uint64_t seq, const char *site, uint64_t batch = 0, uint64_t observed = 0,
+                     bool through_part = false);
+VkResult vk_wait_all(Vk *v, const char *site);                 // every batch and part submitted done
+VkResult vk_queue_idle(Vk *v, VkQueue queue);   // caller holds qlock for a shared queue
+VkResult vk_idle(Vk *v, const char *site);
 void vk_barrier_all(VkCommandBuffer cb);   // every earlier command before every later one, memory included
 void vk_present_acquire(Vk *v, CgCorePresentTiming *timing = nullptr);   // the present's waits (fence, swapchain image), outside the submit lock
 void vk_present_feedback(Vk *v);
@@ -881,26 +1087,27 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
 PoolBuf *vk_mem_pool_prepare(Vk *v, uint64_t addr, uint64_t size, uint32_t flags);
 void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence);   // fence UINT64_MAX: all work submitted
 const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size);
-const PoolBuf *vk_mem_handle_pool(Vk *v, uint64_t addr, uint64_t size, SubmitSample &profile);   // metadata lookup only (never allocates VkBuffer)
+const PoolBuf *vk_mem_handle_pool(Vk *v, uint64_t addr, uint64_t size, SubmitSample *profile, CgRange *range = nullptr);   // metadata lookup only (never allocates VkBuffer)
 const PoolBuf *vk_mem_buf(Vk *v, uint64_t addr, uint64_t size);    // buffer lookup (materializes VkBuffer on first use)
 // staging bytes for this batch, n bytes aligned 16: the mapped pointer and the offset in v->staging
 inline VkResult vk_timeline_poll(VkDevice dev, VkSemaphore sem, uint64_t *value) {
     submit_count(SM_POLLS);
     return vkGetSemaphoreCounterValue(dev, sem, value);
 }
-uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller);
+uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller, bool allow_flush = true);
 // Submit what the current command buffer has recorded so far (outside a pass), wait for idle, and restart the same
 // command buffer (callers may hold it): the staging ring's way out when this batch alone fills it
 int vk_mem_flush_midbatch(Vk *v);
 // Submit the part recorded so far (outside a pass) without waiting, and record on in a command buffer of its own
 // (Vk::cur_cb changes: only for vk_execute, which takes it again)
-int vk_mem_split(Vk *v);
+int vk_mem_split(Vk *v, bool keep_staging = false);
 // The pass profiler (Vk::prof): the label of the work about to be recorded (its ordinal in the frame) and its
 // description, then the interval's start and end in the command buffer being recorded
 uint32_t vk_prof_label(Vk *v);
 void vk_prof_desc(Vk *v, uint32_t label, const char *desc);
-void vk_prof_begin(Vk *v, uint32_t label);
-void vk_prof_end(Vk *v);
+void vk_prof_begin(Vk *v, uint32_t label, VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT);
+void vk_prof_end(Vk *v, VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
+constexpr uint32_t VK_PROF_IMPORT_DETILE = UINT32_MAX;
 // The parts: a command buffer for the next part begun (cur_cmd, cur_cb), and the current one ended and submitted,
 // signalling seq_tl and, fence non-zero, the batch's fence (the last part)
 void vk_cmd_begin(Vk *v);
@@ -922,17 +1129,25 @@ void vk_watch_write(Vk *v, const PoolBuf &pool, WatchWriteKind kind, uint64_t of
                     const uint8_t *upload = nullptr);
 void vk_submit_start(Vk *v);
 void vk_submit_stop(Vk *v);
-void vk_submit_drain(Vk *v);
+VkResult vk_submit_drain(Vk *v);
+VkResult vk_submit_wait_issue(Vk *v, uint64_t value, bool fence, uint64_t timeout_ns = UINT64_MAX);
+VkResult vk_submit_drain_pool(Vk *v, const Vk::PoolSet &set);
 void vk_submit_encode(Vk *v, void (*run)(Vk *, void *), void *job);
 VkResult vk_submit_part(Vk *v, Cmd &cmd, uint64_t fence, bool inline_part);
 void vk_initial_layout(Vk *v, VkCommandBuffer cb, const VkImageMemoryBarrier2 &barrier);
 bool vk_submit_failed(Vk *v, uint64_t batch);
+void vk_submit_reject(Vk *v, uint64_t batch);
 bool vk_submit_part_failed(Vk *v, uint64_t batch, uint64_t seq);
 uint64_t vk_submit_completed(Vk *v, uint64_t done);
 bool vk_submit_terminal(Vk *v);
 void vk_submit_reclaim(Vk *v);
 // the pages the CPU wrote go up (start of a batch); the images over them are marked dirty
-void vk_mem_upload(Vk *v, VkCommandBuffer cb);
+// A null mask uses the full refresh. A mask is indexed by the current sorted pool table.
+bool vk_mem_upload(Vk *v, VkCommandBuffer cb);
+enum class ImageWatch { Unneeded, Failed, Refreshed };
+void vk_mem_collect_image_marks(Vk *v, uint64_t addr, uint64_t size);
+void vk_img_collect_marks(Vk *v);
+ImageWatch vk_mem_refresh_image_watch(Vk *v, const CgImage &img);
 struct MirrorPublish {
     VkBuffer buffer;
     uint64_t addr, offset, size, watch_id;
@@ -945,7 +1160,7 @@ inline bool vk_mem_mirror_mapped_pending(const Vk *v, const VkProg *vp) {
     return vp->mirror_global_writes && v->gpages && v->mirror_global_epoch != v->mirror_pool_epoch;
 }
 void vk_mem_mirror_queue_mapped(Vk *v, const Program *program, const VkProg *vp, std::vector<MirrorPublish> &ranges);
-void vk_mem_mirror_queue_texel(Vk *v, int32_t id, MirrorSource source, std::vector<MirrorPublish> &ranges);
+void vk_mem_mirror_queue_texel(Vk *v, int32_t id, MirrorSource source, std::vector<MirrorPublish> &ranges, bool recording = false);
 void vk_mem_mirror_watch_uniform(Vk *v, uint64_t addr);
 void vk_mem_mirror_seed_uniforms(Vk *v, VkCommandBuffer cb, Frame &frame);
 void vk_mem_mirror_reap_uniforms(Vk *v, Frame &frame, bool complete);
@@ -954,41 +1169,93 @@ void vk_mem_mirror_report(Vk *v);
 void vk_mem_mirror_collect(Vk *v, std::vector<MirrorPublish> &ranges, std::vector<MirrorPublish> &uploads);
 void vk_mem_mirror_publish(Vk *v, VkCommandBuffer cb, std::vector<MirrorPublish> &uploads);
 // GPU writes into cpu_visible pools copied back to guest RAM once their fence completes
-void vk_mem_readback_copy(Vk *v, VkCommandBuffer cb, VkBuffer src, uint64_t src_off, uint64_t dst_addr, uint64_t size,
-                          uint64_t fence);
-void vk_mem_readback_staged(Vk *v, uint64_t dst_addr, void *map, uint64_t size, uint64_t fence);
-void vk_mem_readback_fill(Vk *v, uint64_t dst_addr, uint64_t size, uint32_t val, uint64_t fence);
+void vk_mem_readback_copy(Vk *v, VkBuffer src, uint64_t src_off, uint64_t addr, uint64_t size, uint64_t fence,
+                          const PoolBuf *recorded = nullptr);
+void vk_mem_readback_staged(Vk *v, uint64_t dst_addr, void *map, uint64_t size, uint64_t fence,
+                            VkBuffer dst_buffer = VK_NULL_HANDLE);
+void vk_mem_readback_fill(Vk *v, uint64_t dst_addr, uint64_t size, uint32_t val, uint64_t fence,
+                          VkBuffer dst_buffer = VK_NULL_HANDLE);
 void vk_mem_readback_drain(Vk *v, uint64_t done, ReadbackScope scope = ReadbackScope::CompletedParts);
+void vk_mem_readback_drain_part(Vk *v, uint64_t seq);
+bool vk_mem_readback_cpu(Vk *v, uint64_t addr, uint64_t size, CgRange *readable = nullptr);
 bool vk_mem_may_readback(Vk *v, uint64_t addr, uint64_t size);
-void vk_mem_readback_invalidate(Vk *v, uint64_t addr, uint64_t size);
+bool vk_mem_readback_pending(Vk *v, uint64_t addr, uint64_t size);   // overlap check without waiting
+bool vk_mem_readback_invalidate(Vk *v, uint64_t addr, uint64_t size);
 void vk_mem_reclaim_pools(Vk *v, uint64_t done, bool edit_pending = true);
 // A GPU write into a CPU-visible pool that will not reach the guest pages (no buffer for the pool, no staging bytes):
 // counted (CgCoreFrameStats.readbacks_dropped) and logged
-void vk_mem_readback_dropped(Vk *v, uint64_t dst, uint64_t size, const char *why);
+void vk_mem_readback_dropped(Vk *v, uint64_t dst, uint64_t size, const char *why, const PoolBuf *recorded = nullptr);
 // IMPORT: the batch's writes made available to the host (the CPU reads the guest pages after the fence)
 void vk_mem_host_barrier(Vk *v, VkCommandBuffer cb);
+void vk_mem_import_written(Vk *v, const PoolBuf *p, uint64_t addr = 0, uint64_t size = 0, bool possible = false);
+void vk_mem_copy_gpu_written(Vk *v, const PoolBuf &p, uint64_t addr, uint64_t size);
+void vk_mem_copy_global_written(Vk *v);
+bool vk_mem_copy_cpu_stale(const PoolBuf &p, uint64_t addr, uint64_t size);
+bool vk_mem_copy_cpu_stale(Vk *v, uint64_t addr, uint64_t size);
+uint64_t vk_mem_readback_recording(Vk *v, uint64_t addr, uint64_t size);
+std::span<const Vk::WritableTexelRange> vk_mem_import_texel_ranges(Vk *v);
+void vk_mem_import_texel_written(Vk *v, int32_t id);
+bool vk_mem_import_word_ready(Vk *v, const PoolBuf &p, uint64_t addr);
+inline bool vk_mem_import_pending(const Vk *v, const PoolBuf *p) {
+    return v->import_write_seq > v->import_cpu_done &&
+        (!p || v->import_direct_overlap || p->import_write_seq > v->import_cpu_done ||
+         v->import_global_write_seq > v->import_cpu_done || v->import_global_coarse_seq > v->import_cpu_done);
+}
+uint64_t vk_mem_import_writer(Vk *v, uint64_t addr, uint64_t size, const PoolBuf *p = nullptr);
+bool vk_mem_wait_image_writer(Vk *v, uint64_t writer, ImportWaitSite site);
+bool vk_mem_import_cpu(Vk *v, uint64_t writer, ImportWaitSite site);
+void vk_mem_import_stats_present(Vk *v, uint64_t present);
+void vk_mem_import_record_wait(Vk *v, ImportWaitSite site, uint64_t elapsed);
+void vk_mem_import_batch_usage(Vk *v, const std::vector<uint8_t> *used);
+uint64_t vk_mem_import_begin(Vk *v);
+void vk_mem_import_end(Vk *v, uint64_t epoch);
+int vk_mem_import_probe(const Vk *v, uint64_t epoch, uint64_t addr, uint64_t size);
+bool vk_mem_may_access_import(Vk *v, uint64_t addr, uint64_t size);
+void vk_mem_import_drain_cpu(Vk *v);
+bool vk_mem_import_cpu_access(Vk *v, uint64_t addr, uint64_t size, bool write, ImportWaitSite read_site = IMPORT_WAIT_CPU_READ);
 void vk_mem_spares_drop(Vk *v, uint64_t addr, uint64_t size, const char *why);   // any thread: those over the range
 void vk_mem_spares_age(Vk *v);   // the ones kept too long
+void vk_mem_pool_diag(Vk *v);
 void vk_mem_free(Vk *v);   // every pool (the device is idle): placed maps undone
 // The guest page table's entries of virtual pages [vaddr, vaddr + size) as m maps them now: each mapped page the device
 // address of the page it maps (its pool's copy made first unless the virtual pool is texture-only), else 0
-void vk_mem_virt_map(Vk *v, const VirtMap *m, uint64_t vaddr, uint64_t size);
+bool vk_mem_virt_map(Vk *v, const VirtMap *m, uint64_t vaddr, uint64_t size);
 // An address the GPU found in memory (a storage buffer's in uniform data), in a virtual pool's mapped page: the page it
 // maps, *size (0: unknown) cut to the run; otherwise addr
 uint64_t vk_mem_virt_resolve(Vk *v, uint64_t addr, uint32_t *size);
+
+void vk_watch_account(Vk *v, uint64_t addr, uint64_t size, WatchMetric metric, uint64_t count, const Img *img = nullptr);
+void vk_watch_account_image_upload(Vk *v, Img *im, uint64_t bytes, bool changed);
+void vk_watch_diag_present(Vk *v, uint64_t present);
 
 // vk_img.cpp
 Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment);   // made (and uploaded) on first use; NULL unsupported
 VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment);
 uint32_t vk_img_view_layers(const Img *im, const CgView *view, int attachment);
 VkSampler vk_sampler(Vk *v, const CgSampler *s);
-void vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im);   // upload when dirty
+bool vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im, bool pool_walk = false);   // upload when dirty
+void vk_img_prepare_overwrite(Vk *v, VkCommandBuffer cb, Img *im);
+void vk_img_retire_upload(Vk *v, Img *im, uint32_t level);
+inline bool vk_img_upload_pending(const Img *im, uint32_t level) {
+    return im->dirty && (im->dirty == 2 || !im->dirty_levels || (level < 32 && (im->dirty_levels >> level & 1)));
+}
+bool vk_img_prepare_present(Vk *v, VkCommandBuffer cb, Img *im);
 // the CPU wrote [addr, addr + size): images there are uploaded again before use; of one the GPU wrote, the levels the
 // GPU did not write (every level when host)
 void vk_img_mark_written(Vk *v, uint64_t addr, uint64_t size, int host);
+bool vk_img_mark_storage(Vk *v, uint64_t addr, uint64_t size, TextureRefreshCause cause, const Img *skip = nullptr);
+bool vk_img_merge_pending(Vk *v);
 // The images over [addr, addr + size), through the address index (appended to out)
 void vk_img_in_range(Vk *v, uint64_t addr, uint64_t size, std::vector<Img *> &out);
-int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, uint8_t *dst, uint64_t row, uint64_t img);
+bool vk_img_import_has_owner(Vk *v, uint64_t addr, uint64_t size);
+void vk_img_observe(Vk *v, unsigned observers, uint64_t addr = 0, uint64_t size = 0, const Img *skip = nullptr);
+void vk_img_import_texel_owners(Vk *v, std::vector<CgRange> &hits);
+bool vk_img_import_seed(Vk *v, std::vector<CgRange> ranges);
+bool vk_img_remap(Vk *v, uint64_t addr, uint64_t size);
+void vk_img_collect_image_marks(Vk *v, const Img *im);
+bool vk_img_virtual_texels(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, uint8_t *lin,
+                           uint64_t row, uint64_t slice, bool write);
+int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, uint8_t *dst, uint64_t row, uint64_t img, bool refresh_watch = false, bool backing_writeback = false);
 void vk_img_destroy_all(Vk *v);
 void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<Img *> *retired);
 void vk_img_destroy(Vk *v, Img *im);
@@ -998,16 +1265,23 @@ uint64_t vk_img_evict(Vk *v, uint64_t target_bytes, int aggressive);   // evict 
 void vk_img_write_back_add(Vk *v, Img *im);
 void vk_img_write_back_forget(Vk *v, Img *im);
 void vk_img_write_back_pools_changed(Vk *v, uint64_t lo, uint64_t hi);
-inline void vk_img_gpu_wrote(Vk *v, Img *im, int level = -1) {
+void vk_img_own_storage(Vk *v, Img *im, int level, uint32_t first, uint32_t count);
+inline void vk_img_gpu_wrote(Vk *v, Img *im, int level = -1, uint32_t first = 0, uint32_t count = UINT32_MAX) {
     im->gpu_written = 1;
     if (!im->wb_stale) vk_img_write_back_add(v, im);
     im->gpu_levels |= level < 0 || level > 31 ? ~0u : 1u << level;
     if (v->batch) im->wb_fence = v->batch->fence;
+    if (v->strict_import) {
+        if (level >= 0 && level < 32) im->raw_hash_valid &= ~(1u << level);
+        else im->raw_hash_valid = 0;
+        vk_img_own_storage(v, im, level, first, count);
+    }
 }
 void vk_img_write_back_hint(Vk *v, const CgImage &img);   // before handing a potential writer to the encoder
 void vk_img_write_back_mark(Vk *v);                            // the images vk_img_write_back may copy, into wb_bits
-int vk_may_write_back(const Vk *v, uint64_t addr, uint64_t size);   // 0: no such image there (any thread, no lock)
-void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size);   // GPU-written colour images into their storage
+int vk_may_write_back(const Vk *v, uint64_t addr, uint64_t size);
+bool vk_img_native_copy_hazard(const Vk *v, uint64_t addr, uint64_t size);   // 0: no such image there (any thread, no lock)
+void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size, CgRange *owned = nullptr);   // GPU-written colour images into their storage
 // cg_core_gpu_images and cg_core_restore_image
 uint64_t vk_img_gpu_images(Vk *v, CgCoreImageFn fn, void *u, uint64_t *skipped);
 int vk_img_restore(Vk *v, const CgImage *d, uint32_t levels, const uint8_t *texels, uint64_t n);
@@ -1050,16 +1324,20 @@ void vk_program_release(void *self, Program *p);
 int vk_pool_init(Vk *v, const char **why);   // the layout and the set (device creation)
 // At a batch's start, outside any pass: the stand-ins (first batch), the changed entries of the table written, every
 // registered texture's image made and its texels uploaded when its storage changed
-void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt);
-void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<VkBufferView> *retired);
+void vk_pool_queue_dirty(Vk *v, const Img *im);
+void vk_pool_clear_dirty(Vk *v, const Img *im);
+void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt, const std::vector<uint32_t> *sampled = nullptr);
+bool vk_pool_restore(Vk *v, Bindless &bt);
+void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<VkBufferView> *retired,
+                         std::vector<uint32_t> *rebind = nullptr);
 void vk_pool_free(Vk *v);
-void pool_apply(Vk *v, uint32_t s);
+bool pool_apply(Vk *v, uint32_t s);
 
 // vk_exec.cpp
 bool vk_execute(Vk *v, Batch &b);
 void vk_exec_free(Vk *v);
 void vk_exec_pass_frame(void *self, uint64_t frame);
 IndirectDraws vk_normalize_indirect(Vk *v, VkCommandBuffer cb, uint64_t args, uint32_t draws, uint32_t stride,
-                                   uint32_t bytes, uint64_t count);
+                                   uint32_t bytes, uint64_t count, uint32_t index_limit = 0, bool dispatch = false);
 
 }   // namespace cg

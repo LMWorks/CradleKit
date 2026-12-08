@@ -265,6 +265,11 @@ uint64_t cg_image_key(const CgImage *img);   // FNV-1a over the description
 // CPU texel access to an image's storage in host-addressable memory (base: where its first byte is): a region of the
 // view's level (its first layer plus the region's z) from or to tightly packed rows of row_bytes, images of img_bytes,
 // through the block-linear layout. 0 when the format or region is not one it can address.
+// Bounding storage offsets, and the exact read/write chunks of a CPU texel transfer.
+int cg_image_texel_storage_span(const CgImage *img, const CgView *view, const CgRegion *r, CgRange *span);
+typedef int (*CgTexelSpanFn)(void *user, uint64_t dst, uint64_t src, uint64_t size);
+int cg_image_visit_write_spans(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r,
+                               const uint8_t *src, uint64_t row, uint64_t slice, CgTexelSpanFn visit, void *user);
 int cg_image_write_texels(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r, const uint8_t *src,
                           uint64_t row_bytes, uint64_t img_bytes);
 int cg_image_read_texels(const uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *dst,
@@ -443,6 +448,11 @@ int cg_core_pool_map(CgCore *c, const CgPoolMapping *m, int n);
 // The address the GPU reaches for [addr, addr + size): in a virtual pool's mapped pages, the other pool's address when
 // the whole range maps to one contiguous run of it; addr otherwise. Any thread.
 uint64_t cg_core_pool_resolve(CgCore *c, uint64_t addr, uint64_t size);
+#ifdef __PROSPERO__
+// Write guest-backed texels through a virtual image's mappings. The caller holds submit ordering.
+int cg_core_write_virtual_image(CgCore *c, const CgImage *img, const CgView *view, const CgRegion *r,
+                                const uint8_t *src, uint64_t row_bytes, uint64_t img_bytes);
+#endif
 
 // The descriptor pools (gfx/core/README.md, "Descriptor pools"): NVN's texture and sampler pools, by id, mirrored into
 // the back end's pool arrays as they are registered (patched per entry). A stage indexes them with the handle it loads
@@ -463,9 +473,17 @@ void cg_core_depth_mode(CgCore *c, int near_is_zero);
 // record bytes on return, even when issuing the encoded GPU commands is deferred.
 uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes, int n);
 // Like cg_core_submit, with an optional producer timestamp on the platform's monotonic clock.
+// Effects observable when the next submission completes. Diagnostic metadata only.
+enum { CG_QUEUE_EVENT = 1, CG_QUEUE_REPORT = 2 };
+void cg_core_queue_observers(CgCore *c, unsigned effects);
 uint64_t cg_core_submit_at(CgCore *c, const void *const *recs, const size_t *bytes, int n, uint64_t admission_ns);
 // A nonzero ticket can fail individually, even if a later ticket completes. Zero asks about terminal failure.
 int cg_core_fence_failed(CgCore *c, uint64_t value);
+#ifndef __PROSPERO__
+// Legacy desktop recorder poll. Desktop IMPORT issues its submissions inline.
+int cg_core_fence_issue_pending(CgCore *c, uint64_t value);
+#endif
+// Whether asynchronous submit profiling is enabled.
 int cg_core_async_profile_enabled(void);
 typedef enum CgCoreGuestTiming {
     CG_GUEST_SUBMIT, CG_GUEST_SYNC, CG_GUEST_READBACK, CG_GUEST_ACQUIRE, CG_SURFACE_ACQUIRE
@@ -476,7 +494,8 @@ void cg_core_effects_published(CgCore *c, uint64_t value);
 // Latest observed successful ticket. Check an individual ticket for failure before treating it as complete.
 uint64_t cg_core_fence_done(CgCore *c);
 int cg_core_fence_wait(CgCore *c, uint64_t value, uint64_t timeout_ns);   // 1 reached
-void cg_core_finish(CgCore *c);   // all submitted work done
+void cg_core_finish(CgCore *c);
+int cg_core_finish_checked(CgCore *c);   // 1 when all submitted work is done
 // The values of the CG_COUNTER_REPORT records of the batch whose fence is given, in recording order, once that batch is
 // done: up to max of them into out. Returns how many the batch had; 0 when it had none, or when they are not known
 // (no device, or a batch whose results were dropped: the core keeps the last 256 batches'). Ask in fence order: asking
@@ -501,6 +520,8 @@ typedef struct {
     uint64_t prior_blit_ns, acquire_image_ns, queue_present_ns;
     uint64_t present_id, queue_ns;
     uint32_t swapchain_generation;
+    int timings_only;  // skip display-feedback registration
+    uint64_t submit_drain_ns;
 } CgCorePresentTiming;
 void cg_core_present_acquire_timed(CgCore *c, CgCorePresentTiming *timing);
 void cg_core_present_timed(CgCore *c, const CgImage *img, const int crop[4], CgCorePresentTiming *timing);
@@ -516,7 +537,23 @@ void cg_core_present_feedback(CgCore *c);
 // capture's start): merge pending buffer transfers and write back GPU-written colour images of known layout,
 // waiting for the applicable GPU work first.
 void cg_core_write_back(CgCore *c, uint64_t addr, uint64_t size);
-// Whether the range may have an image write-back. Used before an implicit CPU read, on any thread.
+// Possible overlap with imported memory, on any thread.
+int cg_core_may_access_import(CgCore *c, uint64_t addr, uint64_t size);
+// Pin an immutable import snapshot across a CPU access that misses it. Release before taking submit ordering.
+uint64_t cg_core_import_begin(CgCore *c);
+void cg_core_import_end(CgCore *c, uint64_t epoch);
+enum { CG_IMPORT_MASK_HIT = 1, CG_IMPORT_OVERLAP = 2 };
+int cg_core_import_probe(CgCore *c, uint64_t epoch, uint64_t addr, uint64_t size);
+// Wait before a kit-managed CPU access to imported memory. Hold submit ordering through the access.
+// Returns zero if completion could not be established.
+int cg_core_import_access_enabled(const CgCore *c);   // effective after backend startup
+// Renderer-managed backing (image writeback or copied-buffer readback) needs submit ordering.
+// Returns -1 when the backend requires the conservative access path.
+int cg_core_import_copy_hazard(const CgCore *c, uint64_t addr, uint64_t size);
+// Resolve renderer-owned contents for a guest-synchronized native copy. Under submit ordering.
+void cg_core_import_copy_write_back(CgCore *c, uint64_t addr, uint64_t size, CgRange *owned);
+int cg_core_import_cpu_access(CgCore *c, uint64_t addr, uint64_t size, int write);
+// Whether the range may need an image write-back or an imported writer wait. Used before an implicit CPU read.
 int cg_core_may_write_back(CgCore *c, uint64_t addr, uint64_t size);
 // Whether explicit invalidation may need a write-back or readback, including work still being encoded. Any thread.
 int cg_core_may_invalidate(CgCore *c, uint64_t addr, uint64_t size);

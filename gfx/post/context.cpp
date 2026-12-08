@@ -167,6 +167,7 @@ VkPipeline cg_pipeline(CgPostContext *ctx, CgLayout layout, const uint32_t *code
     ci.stage.pName = "main";
     ci.layout = ctx->layout[layout];
     VkPipeline p = VK_NULL_HANDLE;
+    if (ctx->desc.cache_only) ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
     if (ctx->vk.vkCreateComputePipelines(ctx->device, ctx->desc.pipeline_cache, 1, &ci, ctx->desc.host_allocator, &p) !=
         VK_SUCCESS)
         p = VK_NULL_HANDLE;

@@ -38,6 +38,7 @@ private:
     uint64_t gpu_done = 0, effects_done = 0, presented = 0, last_present = 0, frames = 0;
     uint64_t posted_parts = 0, inline_parts = 0, failed_parts = 0, early_returns = 0;
     unsigned peak_depth = 0;
+    uint64_t recorder_block_ns = 0;
     uint64_t encode_jobs = 0, encode_bytes = 0, encode_fallback = 0;
     std::vector<size_t> encode_sizes;
     uint64_t encode_restricted = 0, encode_capacity = 0;

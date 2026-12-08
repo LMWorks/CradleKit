@@ -262,8 +262,7 @@ int vk_dlss_evaluate(Vk *v, VkCommandBuffer cb, const CgRecUpscale *u) {
     for (int k = 0; k < 6; k++) {
         if (!in[k].d->addr) continue;
         in[k].im = vk_img_get(v, in[k].d, 0);
-        if (!in[k].im) return 0;
-        vk_img_prepare(v, cb, in[k].im);
+        if (!in[k].im || !vk_img_prepare(v, cb, in[k].im)) return 0;
         in[k].view = vk_img_view(v, in[k].im, &whole, k == 3 ? 2 : 0);   // (the output: a storage view)
         if (!in[k].view) return 0;
     }

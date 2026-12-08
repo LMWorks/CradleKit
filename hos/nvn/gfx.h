@@ -187,6 +187,7 @@ typedef struct {
     // submitted_ticks is the front end's immutable entry tick, including 0; it is not GPU execution time.
     uint64_t (*submit)(const uint64_t *handles, int n, uint64_t submitted_ticks); // returns this submission's fence
     int  (*fence_wait)(uint64_t value, uint64_t timeout_ns);   // 1 reached; caller has given its core up
+    void (*sync_wait_pending)(const sync_t *sync);           // optional watchdog before a command fence signals
     int (*fence_failed)(uint64_t value);                  // 0 asks whether the queue has a terminal failure
     void (*guest_timing)(GfxGuestTiming kind, uint64_t ns, uint64_t fence);
     uint64_t (*fence_done)(void);                          // highest value whose side effects are written
@@ -237,6 +238,9 @@ typedef struct {
     void (*cap_snapshot)(GfxCapSink *sink);
     int  (*cap_pool_write)(uint64_t pool, uint64_t off, const void *p, uint64_t n);
     int  (*cap_resource_write)(const void *key, uint32_t key_len, const void *p, uint64_t n);
+    // Returns 0 to use the ordinary memcpy override.
+    int (*guest_memcpy)(uint64_t dst, uint64_t src, uint64_t size, uint64_t caller,
+                         void (*copy)(uint64_t dst, uint64_t src, uint64_t size));
 } GfxBackend;
 extern const GfxBackend gfx_null_backend;
 #if defined(_WIN32) && defined(__x86_64__)

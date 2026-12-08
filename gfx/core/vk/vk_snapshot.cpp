@@ -46,8 +46,9 @@ bool GuestSnapshot::overlaps(uint64_t addr, uint64_t size) const {
     return it != spans.end() && (it->addr <= addr || it->addr - addr < size);
 }
 
-const uint8_t *vk_encode_bytes(Vk *v, uint64_t addr, uint64_t size) {
-    if (!v->encode_bytes) return (const uint8_t *)(uintptr_t)addr;
+const uint8_t *vk_encode_bytes(Vk *v, uint64_t addr, uint64_t size, const PoolBuf *pool) {
+    if (!v->encode_bytes)
+        return vk_mem_import_cpu(v, vk_mem_import_writer(v, addr, size, pool), IMPORT_WAIT_SNAPSHOT) && vk_mem_readback_cpu(v, addr, size) ? (const uint8_t *)(uintptr_t)addr : nullptr;
     if (const uint8_t *p = v->encode_words->find(addr, size)) return p;
     if (const uint8_t *p = v->encode_bytes->find(addr, size)) return p;
     vk_log(v, "core: missing encode snapshot at %#llx (%llu bytes)", (unsigned long long)addr, (unsigned long long)size);

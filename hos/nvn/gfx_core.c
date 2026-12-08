@@ -18,6 +18,7 @@
 // A/B), CORE_MEM_PLACED=0 (import: host-pointer imports only, no placed maps),
 // CORE_LOG_EVERY=<frames> (the core's counter line), CORE_DUMP_FRAME=<n> and CORE_DUMP_DIR=<dir> (the passes of frame
 // n as images, cradlegfx/core.h), CORE_OCCLUSION=0 (samples-passed reports say 2^20 again instead of the GPU's count).
+// CORE_FENCE_STALL_MS=<positive ms> (PS5, 2000 by default): GPU fence wait budget without completion progress.
 // The CPU-visible side effects of a batch (gfx_fx.c): its events and its counter reports happen once the GPU has done
 // the batch: a completion thread waits for each batch's fence, and a guest that waits for a fence or asks whether one
 // is done finds the effects of every batch up to it applied first. Its uniform updates, buffer copies and fills reach
@@ -36,6 +37,7 @@
 #include "cradleio/cio_window.h"
 #include "cradlegfx/shader.h"
 #include "platform.h"
+#include "ps5_cpu_profile.h"
 #include "gfx.h"
 #include "gfx_upscale.h"
 #include "hitch_trace.h"
@@ -47,16 +49,26 @@
 #include "nvn_hmap.h"
 #include "nvn_tex.h"
 #include "mark_scan.h"
+#include "mirror_watch.h"
 #include "nvn2_c0.h"
 #include "gfx_c0.h"
 
+#if defined(__PROSPERO__) || defined(HOS_TEST_IMPORT_ACCESS)
+static int import_stats_enabled;
+#else
+static const int import_stats_enabled;
+#endif
+static unsigned import_report_every = 60;
 static CgCore *core;
 static PlatMutex core_lock = PLAT_MUTEX_INIT;
 static PlatCond core_cond = PLAT_COND_INIT;
 static unsigned core_users;
-#define INVALIDATE_CLOSING (1u << 31)
-static unsigned invalidate_refs;   // low bits count explicit invalidators; high bit closes admission
+#define CORE_REF_CLOSING (1u << 31)
+static unsigned core_fast_refs;   // low bits count lock-free users; high bit closes admission
 static int core_closing, core_closed;
+enum { IMPORT_UNAVAILABLE, IMPORT_PENDING, IMPORT_ENABLED };
+static int import_access;
+static int core_retired;
 static CgCore *core_acquire(int create);
 static void core_release(CgCore **c);
 
@@ -65,6 +77,10 @@ _Static_assert(NVN_MESH_DIRECT == CG_MESH_DIRECT && NVN_MESH_DIRECT_3D == CG_MES
                NVN_MESH_INDIRECT == CG_MESH_INDIRECT && NVN_MESH_INDIRECT_3D == CG_MESH_INDIRECT_3D, "mesh draw kinds");
 _Static_assert(CG_PROGRAM_TASK == 1u << CG_STAGE_TASK && CG_PROGRAM_MESH == 1u << CG_STAGE_MESH, "stage bits");
 static int device_none;
+#ifdef __PROSPERO__
+static uint64_t fence_stall_ns = UINT64_C(2000000000);
+static uint64_t fence_progress_at;   // under done_lock, zero until a waiter observes pending work
+#endif
 
 static uint64_t host_written(void *u, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) {
     (void)u;
@@ -112,7 +128,8 @@ static int core_upscale_sizes(int method, uint32_t w, uint32_t h, uint32_t out[6
 // The guest's memory under a removed pool's spare is about to change (kernel/memory.c): the core lets it go first
 static void core_mem_changing(uint64_t a, uint64_t n) {
     CORE_REF(c, 0);
-    if (c) cg_core_memory_changing(c, a, n);
+    if (!c) return;
+    cg_core_memory_changing(c, a, n);
 }
 
 static CgCore *core_acquire(int create) {
@@ -170,9 +187,21 @@ static CgCore *core_acquire(int create) {
         }
         cc.no_object_cache = setting_off("CORE_OBJECT_CACHE");
         cc.no_translation_cache = !cfg_bool("CORE_TRANSLATION_CACHE");
+#ifdef __PROSPERO__
+        cc.mem_mode = CG_MEM_IMPORT;
+        cc.mem_no_placed = 1;
+        const char *stall = cfg_get("CORE_FENCE_STALL_MS");
+        if (stall) {
+            char *end;
+            const uint64_t ms = strtoull(stall, &end, 10);
+            if (*stall >= '0' && *stall <= '9' && !*end && ms && ms <= UINT32_MAX)
+                fence_stall_ns = ms * UINT64_C(1000000);
+        }
+#else
         const char *mem = cfg_get("CORE_MEM");
         cc.mem_mode = mem && !strcmp(mem, "mirror") ? CG_MEM_MIRROR : mem && !strcmp(mem, "import") ? CG_MEM_IMPORT : CG_MEM_AUTO;
         cc.mem_no_placed = setting_off("CORE_MEM_PLACED");
+#endif
         const char *gap = cfg_value("CORE_SPAN_GAP_MB");
         char *end;
         uint64_t gap_mb = strtoull(gap, &end, 10);
@@ -187,6 +216,7 @@ static CgCore *core_acquire(int create) {
             else rt_log("gfx: invalid CORE_ASYNC_SNAPSHOT_MB value; using the kit snapshot budget");
         }
         cc.log_every = every ? atoi(every) : 0;
+        import_report_every = cc.log_every ? cc.log_every : 60;
         // two-level 4 KiB guest page table covering [0, 1 TiB) (heap, alias region, GPU-only pools). CORE_GUEST_PAGES=0: none
         cc.guest_pages = !setting_off("CORE_GUEST_PAGES");
         const char *df = cfg_get("CORE_DUMP_FRAME");
@@ -217,6 +247,9 @@ static CgCore *core_acquire(int create) {
             rt_log("gfx: translation profile %s: %s", profile,
                    cg_core_write_translation_profile(made, profile) ? "written" : "cannot write");
         __atomic_store_n(&core, made, __ATOMIC_RELEASE);
+        if (import_access == IMPORT_PENDING)
+            __atomic_store_n(&import_access, cg_core_import_access_enabled(made) ? IMPORT_ENABLED : IMPORT_UNAVAILABLE,
+                             __ATOMIC_RELEASE);
         mem_map_hook(core_mem_changing);
         if (cg_core_upscaler(made)) {   // the core's DLSS stands in for NVN 2's DLSS (gfx_upscale.h)
             static const GfxUpscaler up = {"NVIDIA DLSS", NULL, core_upscale};
@@ -235,6 +268,32 @@ static void core_release(CgCore **c) {
     plat_mutex_lock(&core_lock);
     if (!--core_users && core_closing) plat_cond_broadcast(&core_cond);
     plat_mutex_unlock(&core_lock);
+}
+
+static int core_fast_enter(void) {
+    unsigned refs = __atomic_load_n(&core_fast_refs, __ATOMIC_RELAXED);
+    do {
+        if (refs & CORE_REF_CLOSING) return 0;
+    } while (!__atomic_compare_exchange_n(&core_fast_refs, &refs, refs + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+    return 1;
+}
+
+static void core_fast_leave(int *admitted) {
+    if (!*admitted) return;
+    if (__atomic_sub_fetch(&core_fast_refs, 1, __ATOMIC_ACQ_REL) == CORE_REF_CLOSING) {
+        plat_mutex_lock(&core_lock);
+        plat_cond_broadcast(&core_cond);
+        plat_mutex_unlock(&core_lock);
+    }
+}
+
+// Admission is closed. Let teardown establish whether CPU access is safe again.
+static int core_import_retired(void) {
+    plat_mutex_lock(&core_lock);
+    while (!core_closed) plat_cond_wait(&core_cond, &core_lock);
+    const int safe = core_retired;
+    plat_mutex_unlock(&core_lock);
+    return safe;
 }
 
 // ---- resources by value
@@ -579,8 +638,12 @@ static void *cpu_addr(uint64_t addr, uint64_t size) {
 static PlatMutex done_lock = PLAT_MUTEX_INIT;   // fx_submitted and fx_drain
 static PlatCond done_cond = PLAT_COND_INIT;
 static int done_thread, gpu_order = -1;
+static uint64_t observe_fence_polls, observe_fence_waits;
+static unsigned queue_observers;  // the current walk, under submit_lock
 static uint64_t fx_waits_applied;   // batches whose signals a waiter applied (the save line)
 static void fx_add(uint32_t op, const void *payload, size_t n, const void *extra, size_t extra_n) {
+    if (op == OP_SIGNAL_EVENT) queue_observers |= CG_QUEUE_EVENT;
+    else if (op == OP_REPORT_COUNTER) queue_observers |= CG_QUEUE_REPORT;
     fx_record(op, payload, n, extra, extra_n);
 }
 
@@ -1082,6 +1145,7 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             break;
         }
         case OP_COPY_STRIDE: copy_row_stride = ((const p_copy_stride *)a)->stride; break;
+        case OP_COPY_IMAGE_STRIDE: copy_img_stride = ((const p_copy_stride *)a)->stride; break;
         case OP_COPY_B2T: case OP_COPY_T2B: {
             const p_copy_b2t *s = a;
             if (!copy_on) {
@@ -1170,9 +1234,15 @@ static uint64_t publish_effects(CgCore *c, uint64_t done) {
         else break;
     }
     if (done > effects_done) {
+#ifdef __PROSPERO__
+        if (fence_progress_at) fence_progress_at = plat_now_ns();
+#endif
         effects_done = done;
         cg_core_effects_published(c, done);
     }
+#ifdef __PROSPERO__
+    if (effects_done >= ready) fence_progress_at = 0;
+#endif
     return effects_done;
 }
 
@@ -1229,6 +1299,56 @@ static uint64_t fx_catch_up(CgCore *c) {
     plat_mutex_unlock(&done_lock);
     return done;
 }
+
+#ifdef __PROSPERO__
+// Called with done_lock held. A command sync with no known producer uses the outstanding queue as its target.
+static int fence_watch_pending(uint64_t pending, uint64_t submitted, const sync_t *sync) {
+    return effects_done < pending && pending <= submitted &&
+           !__atomic_load_n(&core_closing, __ATOMIC_ACQUIRE) &&
+           (!sync || !__atomic_load_n(&sync->fenced, __ATOMIC_ACQUIRE));
+}
+
+// Waiters share the completion watermark so repeated short guest waits keep the same progress clock.
+static int core_check_fence_progress(CgCore *c, uint64_t target, const sync_t *sync, const char *site) {
+    const uint64_t observed = cg_core_fence_done(c);
+    plat_mutex_lock(&done_lock);
+    uint64_t done = publish_effects(c, observed);
+    const uint64_t submitted = __atomic_load_n(&last_submit, __ATOMIC_ACQUIRE);
+    const uint64_t pending = sync ? submitted : target;
+    const uint64_t now = plat_now_ns();
+    if (!fence_watch_pending(pending, submitted, sync)) {
+        plat_mutex_unlock(&done_lock);
+        return target && done >= target;
+    }
+    if (!fence_progress_at) fence_progress_at = now;
+    const uint64_t progress_at = fence_progress_at;
+    const uint64_t progress_ticket = done;
+    plat_mutex_unlock(&done_lock);
+    if (now - progress_at < fence_stall_ns) return 0;
+
+    // The first poll can predate the stall by a scheduler delay. Confirm outside done_lock.
+    const uint64_t confirm_at = plat_now_ns();
+    const uint64_t confirmed = cg_core_fence_done(c);
+    plat_mutex_lock(&done_lock);
+    done = publish_effects(c, confirmed);
+    const uint64_t current_submit = __atomic_load_n(&last_submit, __ATOMIC_ACQUIRE);
+    const int stalled = done == progress_ticket && fence_progress_at == progress_at &&
+                        (!sync || current_submit == pending) && fence_watch_pending(pending, current_submit, sync);
+    plat_mutex_unlock(&done_lock);
+    if (stalled) {
+        rt_log("[RED] gfx: %s stalled at fence %llu waiting for %llu (%llu ms without GPU progress); retaining GPU state",
+               site, (unsigned long long)done, (unsigned long long)pending,
+               (unsigned long long)((confirm_at - progress_at) / 1000000));
+        plat_exit(EXIT_FAILURE);
+    }
+    return target && done >= target;
+}
+
+static void core_sync_wait_pending(const sync_t *sync) {
+    CORE_REF(c, 0);
+    if (c) core_check_fence_progress(c, 0, sync, "nvnSyncWait (command fence)");
+}
+#endif
 
 // ---- the state that lasts across submits. NVN's GPU state (viewports, blend states, bindings...) stays as the last
 // command buffer left it; a capture that starts mid-game finds it only on the GPU (Unity sets its viewport once, in a
@@ -1475,22 +1595,35 @@ static int core_cap_resource_write(const void *key, uint32_t key_len, const void
 // TRACE=perf: the time submits took (the lock taken, the command buffers walked, the core's recording and submit)
 _Atomic uint64_t nvn_perf_submit_ns, nvn_perf_walk_ns, nvn_perf_lock_ns, nvn_perf_submits;
 
+// Protected by submit_lock. Only reporting frames take timestamps.
+typedef struct { uint64_t lock, pending, walk, core, tail; } ImportSubmitTimes;
+static ImportSubmitTimes import_submit_times;
+
+static int import_measure_frame(uint64_t frame) {
+    return import_stats_enabled && frame % import_report_every == 0;
+}
+
 static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_ticks) {
     (void)submitted_ticks;
     int profile = cg_core_async_profile_enabled();
     const int perf = (rt_trace & RT_TRACE_PERF) != 0;
-    const uint64_t t_lock = (perf || profile) ? plat_now_ns() : 0;
+    const int measure = import_stats_enabled &&
+        import_measure_frame(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED));
+    const uint64_t t_lock = (perf || profile || measure) ? plat_now_ns() : 0;
     CORE_REF(c, 1);
     if (!c) return 0;
     submit_take(__func__);
-    const uint64_t t_pending = perf ? plat_now_ns() : 0;
+    const int stats = import_stats_enabled &&
+        import_measure_frame(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED));
+    const uint64_t t_pending = perf || stats ? plat_now_ns() : 0;
     pend_apply();
     if (__atomic_load_n(&core_closing, __ATOMIC_ACQUIRE)) {
         submit_release(__func__);
         return 0;
     }
     HITCH("walk_begin", __func__, n, 0);
-    const uint64_t t_walk = t_lock ? plat_now_ns() : 0;
+    const unsigned cpu_phase = ps5_cpu_enter(PS5_CPU_WALK);
+    const uint64_t t_walk = t_lock || stats ? plat_now_ns() : 0;
     const int compute_was = compute_on, copy_was = copy_on;   // (a walk made again starts from the same state)
     static int track_carry = -1;
     if (track_carry < 0) {
@@ -1508,6 +1641,7 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
         if (profile_walk) memset(&walk_attempt, 0, sizeof walk_attempt);
         w = (CgRecWriter){arena, arena_cap, 0, 0};
         fx_reset();
+        queue_observers = 0;
         compute_on = compute_was, copy_on = copy_was, n_walk_writes = 0;
         samples_reports = 0;
         if (occlusion < 0) occlusion = !setting_off("CORE_OCCLUSION");
@@ -1533,11 +1667,13 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     const size_t bytes[1] = {w.used};
     arena = NULL;
     w = (CgRecWriter){0};
+    ps5_cpu_leave(cpu_phase);
     HITCH("encode_begin", __func__, bytes[0], 0);
-    const uint64_t t_core = t_lock ? plat_now_ns() : 0;
+    const uint64_t t_core = t_lock || stats ? plat_now_ns() : 0;
+    cg_core_queue_observers(c, queue_observers);
     uint64_t f = cg_core_submit_at(c, recs, bytes, 1, profile ? t_lock : 0);
     HITCH("encode_end", __func__, bytes[0], f);
-    const uint64_t t_end = perf ? plat_now_ns() : 0;
+    const uint64_t t_end = perf || stats ? plat_now_ns() : 0;
     if (resolution_frame) resolution_scan(owned, bytes[0]);
     // Publish exactly the state of the successful translation, after the core has consumed it.
     if (attempt) carry = attempt;
@@ -1551,6 +1687,13 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     }
     fx_submitted_core(c, f);
     arena = owned;   // recycle after the inline consumer has finished with the bytes
+    if (stats) {
+        if (t_lock) import_submit_times.lock += t_pending - t_lock;
+        import_submit_times.pending += t_walk - t_pending;
+        import_submit_times.walk += t_core - t_walk;
+        import_submit_times.core += t_end - t_core;
+        import_submit_times.tail += plat_now_ns() - t_end;
+    }
     submit_release(__func__);
     if (perf) {
         const uint64_t tail = plat_now_ns() - t_end;
@@ -1575,7 +1718,7 @@ static uint64_t core_submit_sampled(const uint64_t *handles, int n, uint64_t sub
 
 // ---- the rest of the back-end interface
 
-static int core_wait_ticket(CgCore *c, uint64_t value, uint64_t timeout_ns);
+static int core_wait_ticket(CgCore *c, uint64_t value, uint64_t timeout_ns, const char *site);
 
 static int core_pool_init(pool_t *p) {
     // GPU_NO_ACCESS (non-physical CPU-only staging/command pools) is never GPU-read. SHADER_CODE only says a pool MAY
@@ -1583,7 +1726,9 @@ static int core_pool_init(pool_t *p) {
     // (flags 0x64), so those are given to the core like any other.
     if ((p->flags & NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS) && !(p->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) return 1;
     CORE_REF(c, 1);
-    if (!c) return 0;
+    // A loader thread can make a pool while the process exits (a present cap, plat_exit). Refusing it makes the SDK
+    // abort and turns a clean exit into a crash, so the pool is accepted without the core: nothing draws from it again.
+    if (!c) return __atomic_load_n(&core_closing, __ATOMIC_ACQUIRE) ? 1 : 0;
     uint32_t flags = 0;
     if (!nvn_gpu_only((uint64_t)(uintptr_t)p->mem)) flags |= CG_POOL_CPU_VISIBLE;
     // CPU_NO_ACCESS: the game does not write the pool once it is made (nvnMemoryPoolMap gives it no pointer), so the
@@ -1651,7 +1796,7 @@ static void core_pool_fini(pool_t *p) {
     if (fence) {
         // Wait for the submitted backlog outside the lock. Removal checks for submissions that raced the wait.
         submit_release(__func__);
-        if (!core_wait_ticket(c, fence, UINT64_MAX) && __atomic_load_n(&core_closing, __ATOMIC_ACQUIRE)) return;
+        if (!core_wait_ticket(c, fence, UINT64_MAX, __func__) && __atomic_load_n(&core_closing, __ATOMIC_ACQUIRE)) return;
         submit_lock(__func__);
     }
     cg_core_pool_remove(c, addr);
@@ -1751,23 +1896,32 @@ static void core_sampler_register(const dpool_ref *pool, int id, const samp_par 
 }
 static void core_texture_release(const tex_t *t) { (void)t; }
 static void core_program_release(const prog_t *p) { (void)p; }   // the core keeps programs: recordings in flight name them
-static int core_wait_ticket(CgCore *c, uint64_t value, uint64_t timeout_ns) {
+static int core_wait_ticket(CgCore *c, uint64_t value, uint64_t timeout_ns, const char *site) {
+    (void)site;
     const uint64_t start = timeout_ns == UINT64_MAX ? 0 : plat_now_ns();
     while (!__atomic_load_n(&core_closing, __ATOMIC_ACQUIRE)) {
         const uint64_t elapsed = timeout_ns == UINT64_MAX ? 0 : plat_now_ns() - start;
         const uint64_t remaining = elapsed < timeout_ns ? timeout_ns - elapsed : 0;
         const uint64_t slice = remaining < 10000000 ? remaining : 10000000;
         if (cg_core_fence_wait(c, value, slice)) return 1;
+#ifdef __PROSPERO__
+        if (cg_core_fence_failed(c, value)) break;
+        if (core_check_fence_progress(c, value, NULL, site)) return 1;
+        if (slice == remaining) break;
+#else
         if (slice == remaining || cg_core_fence_failed(c, value)) break;
+#endif
     }
     return 0;
 }
 
 static int core_fence_wait(uint64_t value, uint64_t timeout_ns) {
+    if (import_stats_enabled && __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) % 240 == 239)
+        __atomic_fetch_add(&observe_fence_waits, 1, __ATOMIC_RELAXED);
     CORE_REF(c, 1);
     if (!c) return 0;
     const uint64_t start = nvn_sync_gpu_begin();
-    const int ready = core_wait_ticket(c, value, timeout_ns);
+    const int ready = core_wait_ticket(c, value, timeout_ns, "NVN fence wait");
     nvn_sync_gpu_end(start);
     if (!ready)
         return fx_catch_up(c) >= value && !cg_core_fence_failed(c, value);
@@ -1788,6 +1942,8 @@ static void core_guest_timing(GfxGuestTiming kind, uint64_t ns, uint64_t fence) 
     cg_core_guest_timing(c, metrics[kind], ns);
 }
 static uint64_t core_fence_done(void) {
+    if (import_stats_enabled && __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) % 240 == 239)
+        __atomic_fetch_add(&observe_fence_polls, 1, __ATOMIC_RELAXED);
     CORE_REF(c, 1);
     return c ? fx_catch_up(c) : 0;
 }
@@ -1798,31 +1954,152 @@ static void core_present_feedback(void) {
         plat_mutex_unlock(&present_mu);
     }
 }
+enum { IMPORT_MEMCPY, IMPORT_TEXELS, IMPORT_CALL_KINDS };
+typedef struct {
+    uint64_t src, dst, size;
+    CgRange src_owned, dst_owned;
+    int hazards;
+} ImportCopySample;
+typedef struct {
+    uint64_t start, check_ns, wait_ns, caller, lock_ns;
+    int kind, probe, waited;
+    const ImportCopySample *copy;
+} ImportCall;
+typedef struct { uint64_t calls[4], ns[4]; } ImportCallTotals;
+static PlatMutex import_stats_mu = PLAT_MUTEX_INIT;
+static ImportCallTotals import_stats[IMPORT_CALL_KINDS];
+// Sample memcpy so diagnostics do not serialize millions of otherwise independent copies.
+#ifdef HOS_TEST_IMPORT_ACCESS
+enum { IMPORT_MEMCPY_SAMPLE = 1 };
+#else
+enum { IMPORT_MEMCPY_SAMPLE = 64 };
+#endif
+enum { IMPORT_CALLERS = 32 };
+typedef struct {
+    uint64_t pc, locked, wait, worst;
+    uint32_t thread;
+    ImportCopySample copy;
+} ImportCaller;
+static ImportCaller import_callers[IMPORT_CALLERS];
+static _Thread_local unsigned import_memcpy_sample;
+static _Thread_local uint32_t import_memcpy_thread;
+static uint64_t import_lock_window_count, import_lock_window_ns;
+static uint64_t import_lock_frame, import_lock_frame_count, import_lock_frame_ns;
+
+
+static void import_call_end(ImportCall *call) {
+    if (!call->start) return;
+    const uint64_t elapsed = plat_now_ns() - call->start;
+    plat_mutex_lock(&import_stats_mu);
+    ImportCallTotals *t = &import_stats[call->kind];
+    ++t->calls[0], t->ns[0] += elapsed;
+    if (call->probe & CG_IMPORT_MASK_HIT) ++t->calls[1], t->ns[1] += call->check_ns;
+    if (call->probe & CG_IMPORT_OVERLAP) ++t->calls[2], t->ns[2] += call->check_ns;
+    if (call->waited) ++t->calls[3], t->ns[3] += call->wait_ns;
+    if (call->kind == IMPORT_MEMCPY && call->lock_ns) {
+        ++import_lock_window_count;
+        import_lock_window_ns += call->lock_ns;
+        const uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+        if (import_lock_frame != frame) {
+            import_lock_frame = frame;
+            import_lock_frame_count = import_lock_frame_ns = 0;
+        }
+        ++import_lock_frame_count;
+        import_lock_frame_ns += call->lock_ns;
+        if (!import_memcpy_thread) import_memcpy_thread = plat_thread_id();
+        ImportCaller *slot = import_callers;
+        for (unsigned i = 0; i < IMPORT_CALLERS; ++i) {
+            ImportCaller *candidate = &import_callers[i];
+            if (candidate->thread == import_memcpy_thread && candidate->pc == call->caller) {
+                slot = candidate;
+                break;
+            }
+            if (candidate->wait < slot->wait) slot = candidate;
+        }
+        if (slot->thread != import_memcpy_thread || slot->pc != call->caller)
+            *slot = (ImportCaller){.pc = call->caller, .thread = import_memcpy_thread};
+        ++slot->locked;
+        slot->wait += call->lock_ns;
+        if (call->copy && call->lock_ns > slot->worst) {
+            slot->worst = call->lock_ns;
+            slot->copy = *call->copy;
+        }
+    }
+    plat_mutex_unlock(&import_stats_mu);
+}
+
+static void import_stats_present(uint64_t frame) {
+    if (!import_stats_enabled || frame % 600) return;
+    ImportCallTotals totals[IMPORT_CALL_KINDS];
+    ImportCaller callers[IMPORT_CALLERS];
+    plat_mutex_lock(&import_stats_mu);
+    const uint64_t lock_count = import_lock_window_count, lock_ns = import_lock_window_ns;
+    import_lock_window_count = import_lock_window_ns = 0;
+    memcpy(totals, import_stats, sizeof totals);
+    memcpy(callers, import_callers, sizeof callers);
+    memset(import_stats, 0, sizeof import_stats);
+    memset(import_callers, 0, sizeof import_callers);
+    plat_mutex_unlock(&import_stats_mu);
+    for (int i = 0; i < IMPORT_CALL_KINDS; ++i) {
+        const ImportCallTotals *t = &totals[i];
+        rt_log("core: import stats frame=%llu %s sample=%u calls=%llu ns=%llu mask-hits=%llu mask-check-ns=%llu "
+               "overlaps=%llu overlap-check-ns=%llu waits=%llu wait-ns=%llu",
+               (unsigned long long)frame, i == IMPORT_MEMCPY ? "memcpy" : "WriteTexels",
+               i == IMPORT_MEMCPY ? IMPORT_MEMCPY_SAMPLE : 1, (unsigned long long)t->calls[0], (unsigned long long)t->ns[0],
+               (unsigned long long)t->calls[1], (unsigned long long)t->ns[1],
+               (unsigned long long)t->calls[2], (unsigned long long)t->ns[2],
+               (unsigned long long)t->calls[3], (unsigned long long)t->ns[3]);
+    }
+    rt_log("core: memcpy submit-lock through frame=%llu sample=%u calls=%llu lock-ns=%llu",
+           (unsigned long long)frame, IMPORT_MEMCPY_SAMPLE, (unsigned long long)lock_count, (unsigned long long)lock_ns);
+    for (unsigned i = 0; i < 6; ++i) {
+        ImportCaller *top = callers;
+        for (unsigned j = 1; j < IMPORT_CALLERS; ++j)
+            if (callers[j].wait > top->wait) top = &callers[j];
+        if (!top->wait) break;
+        rt_log("core: memcpy caller frame=%llu thread=%u guest-lr=%#llx locked-samples=%llu lock-ns=%llu",
+               (unsigned long long)frame, top->thread, (unsigned long long)top->pc,
+               (unsigned long long)top->locked, (unsigned long long)top->wait);
+        if (top->worst)
+            rt_log("core: memcpy locked sample lr=%#llx src=%#llx dst=%#llx bytes=%llu ns=%llu hazards=%d "
+                   "src-owned=%#llx/+%llu dst-owned=%#llx/+%llu",
+                   (unsigned long long)top->pc, (unsigned long long)top->copy.src, (unsigned long long)top->copy.dst,
+                   (unsigned long long)top->copy.size, (unsigned long long)top->worst, top->copy.hazards,
+                   (unsigned long long)top->copy.src_owned.addr, (unsigned long long)top->copy.src_owned.size,
+                   (unsigned long long)top->copy.dst_owned.addr, (unsigned long long)top->copy.dst_owned.size);
+        top->wait = 0;
+    }
+
+}
+
 static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     CgImage img;
     if (t) image_of(t, &img);
     CORE_REF(c, 1);
     if (!c) return;
     const int perf = (rt_trace & RT_TRACE_PERF) != 0;
-    const uint64_t start = perf ? plat_now_ns() : 0;
-    CgCorePresentTiming timing = {0};
+    const int stats = import_stats_enabled &&
+        import_measure_frame(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED));
+    const int timed = perf || stats;
+    const uint64_t start = timed ? plat_now_ns() : 0;
+    CgCorePresentTiming timing = {.timings_only = !perf};
     plat_mutex_lock(&present_mu);
     HITCH("present_lock_owner", __func__, 0, 0);
-    const uint64_t acquire = perf ? plat_now_ns() : 0;
+    const uint64_t acquire = timed ? plat_now_ns() : 0;
     if (t) {
         const int profile = cg_core_async_profile_enabled();
         const uint64_t t0 = profile ? plat_now_ns() : 0;
-        cg_core_present_acquire_timed(c, perf ? &timing : NULL);
+        cg_core_present_acquire_timed(c, timed ? &timing : NULL);
         if (profile) cg_core_guest_timing(c, CG_SURFACE_ACQUIRE, plat_now_ns() - t0);
     }
-    const uint64_t lock = perf ? plat_now_ns() : 0;
+    const uint64_t lock = timed ? plat_now_ns() : 0;
     submit_take(__func__);
-    const uint64_t pending = perf ? plat_now_ns() : 0;
+    const uint64_t pending = timed ? plat_now_ns() : 0;
     pend_apply();
-    const uint64_t present = perf ? plat_now_ns() : 0;
+    const uint64_t present = timed ? plat_now_ns() : 0;
     const CgCorePresentRequest request = {at_ns, __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1};
-    cg_core_present_requested(c, t ? &img : NULL, crop, &request, perf ? &timing : NULL);
-    const uint64_t bookkeeping = perf ? plat_now_ns() : 0;
+    cg_core_present_requested(c, t ? &img : NULL, crop, &request, timed ? &timing : NULL);
+    const uint64_t bookkeeping = timed ? plat_now_ns() : 0;
     CgCoreFrameStats total;   // (the run summary's skipped draws: the core's count, kept current)
     cg_core_stats(c, NULL, &total);
     __atomic_store_n(&gfx_counters.draws_skipped, total.draws_skipped, __ATOMIC_RELAXED);
@@ -1843,8 +2120,39 @@ static void core_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
             rt_log("nvn: resolution frame %llu: %s", (unsigned long long)next_frame, resolution_rows[i]);
         resolution_count = resolution_dropped = resolution_evals = 0;
     }
+    uint64_t sampled_locks = 0, sampled_ns = 0;
+    ImportSubmitTimes submit_times;
+    if (stats) plat_mutex_lock(&import_stats_mu);
     uint64_t frame = __atomic_add_fetch(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
+    if (stats) {
+        if (import_lock_frame == frame - 1) {
+            sampled_locks = import_lock_frame_count;
+            sampled_ns = import_lock_frame_ns;
+        }
+        plat_mutex_unlock(&import_stats_mu);
+        submit_times = import_submit_times;
+        import_submit_times = (ImportSubmitTimes){0};
+    }
+    const uint64_t ended = stats ? plat_now_ns() : 0;
     submit_release(__func__);
+    if (stats) {
+        rt_log("core: import host frame=%llu submit-lock=%.3f pend=%.3f walk=%.3f core=%.3f tail=%.3f ms "
+               "present-mutex=%.3f acquire=%.3f prior-blit=%.3f acquire-image=%.3f present-lock=%.3f "
+               "present-pend=%.3f present-core=%.3f drain=%.3f queue-present=%.3f present-tail=%.3f ms "
+               "memcpy-lock-sample=%llu/%llu ns (1/%u)",
+               (unsigned long long)frame, submit_times.lock / 1e6, submit_times.pending / 1e6,
+               submit_times.walk / 1e6, submit_times.core / 1e6, submit_times.tail / 1e6,
+               (acquire - start) / 1e6, (lock - acquire) / 1e6, timing.prior_blit_ns / 1e6,
+               timing.acquire_image_ns / 1e6, (pending - lock) / 1e6, (present - pending) / 1e6,
+               (bookkeeping - present) / 1e6, timing.submit_drain_ns / 1e6, timing.queue_present_ns / 1e6,
+               (ended - bookkeeping) / 1e6, (unsigned long long)sampled_locks,
+               (unsigned long long)sampled_ns, IMPORT_MEMCPY_SAMPLE);
+    }
+    import_stats_present(frame);
+    if (import_stats_enabled && frame % 240 == 0)
+        rt_log("core: eager observe frame=%llu fence polls=%llu waits=%llu",
+               (unsigned long long)frame, (unsigned long long)__atomic_exchange_n(&observe_fence_polls, 0, __ATOMIC_RELAXED),
+               (unsigned long long)__atomic_exchange_n(&observe_fence_waits, 0, __ATOMIC_RELAXED));
     if (nvn_sync_profile_enabled()) nvn_sync_profile_frame(frame);
     plat_mutex_unlock(&present_mu);
     if (perf && timing.present_id)
@@ -1915,12 +2223,31 @@ static void core_finish(void) {
     CORE_REF(c, 1);
     if (!c) return;
     const uint64_t ticket = __atomic_load_n(&last_submit, __ATOMIC_ACQUIRE);
-    if (!core_wait_ticket(c, ticket, UINT64_MAX) && !__atomic_load_n(&core_closing, __ATOMIC_ACQUIRE))
+    if (!core_wait_ticket(c, ticket, UINT64_MAX, __func__) && !__atomic_load_n(&core_closing, __ATOMIC_ACQUIRE))
         cg_core_finish(c);
     fx_catch_up(c);
 }
-static void core_read_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint8_t *dst, uint64_t row,
-                             uint64_t img) {
+// The last slice and row end at the last block, except that the readback fallback zeros whole rows.
+static int texel_cpu_span(const tex_t *t, const CgRegion *r, uint64_t row, uint64_t img, uintptr_t addr,
+                          int padded, uint64_t *size) {
+    int bw, bh;
+    const int bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+    if (!bpb || r->w <= 0) return 0;
+    const uint64_t cols = ((uint64_t)r->w + bw - 1) / bw;
+    const uint64_t rows = ((uint64_t)(r->h > 0 ? r->h : 1) + bh - 1) / bh;
+    const uint64_t slices = r->d > 0 ? r->d : 1;
+    const uint64_t block_row = cols * bpb;
+    const uint64_t tail = padded && row > block_row ? row : block_row;
+    uint64_t last_slice, last_row, end;
+    return !__builtin_mul_overflow(slices - 1, img, &last_slice) &&
+           !__builtin_mul_overflow(rows - 1, row, &last_row) &&
+           !__builtin_add_overflow(last_slice, last_row, &end) &&
+           !__builtin_add_overflow(end, tail, size) && *size <= UINTPTR_MAX - addr;
+}
+
+static inline __attribute__((always_inline)) void
+core_read_texels_impl(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint8_t *dst, uint64_t row,
+                      uint64_t img, int check_import) {
     CgImage i;
     CgView vw;
     image_of(t, &i);
@@ -1928,44 +2255,192 @@ static void core_read_texels(const tex_t *t, const view_t *v, const NVNcopyRegio
     CgRegion rg = {r->xoffset, r->yoffset, r->zoffset, r->width, r->height, r->depth};
     CORE_REF(c, 1);
     if (!c) return;
+    const int ordered = check_import && cg_core_import_access_enabled(c);
+    uint64_t size = 0;
+    if (ordered && !texel_cpu_span(t, &rg, row, img, (uintptr_t)dst, 1, &size)) return;
     const uint64_t start = cg_core_async_profile_enabled() ? plat_now_ns() : 0;
-    submit_lock(__func__);
-    HITCH("readback_begin", __func__, i.addr, i.size);
-    int ok = cg_core_read_image(c, &i, &vw, &rg, dst, row, img);
-    HITCH("readback_end", __func__, i.addr, i.size);
-    submit_release(__func__);
-    if (!ok) {
+    const char *site = "core_read_texels";
+    submit_lock(site);
+    HITCH("readback_begin", site, i.addr, i.size);
+    const int readable = !ordered || (cg_core_import_cpu_access(c, i.addr, i.size, 0) &&
+                                      cg_core_import_cpu_access(c, (uintptr_t)dst, size, 1));
+    int ok = readable && cg_core_read_image(c, &i, &vw, &rg, dst, row, img);
+    HITCH("readback_end", site, i.addr, i.size);
+    if (!ordered) submit_release(site);
+    if (!ok && (!ordered || (readable && !cg_core_fence_failed(c, 0)))) {
         const uint8_t *base = cpu_addr(i.addr, i.size);   // never on the GPU: what its storage holds
-        if (base) cg_image_read_texels(base, &i, &vw, &rg, dst, row, img);
+        if (base && (!ordered || cg_core_import_cpu_access(c, (uintptr_t)base, i.size, 0)))
+            ok = cg_image_read_texels(base, &i, &vw, &rg, dst, row, img);
     }
+#ifdef __PROSPERO__
+    if (ok && (size || texel_cpu_span(t, &rg, row, img, (uintptr_t)dst, 1, &size)))
+        hos_mark_guest_write((uintptr_t)dst, size);
+#endif
+    if (ordered) submit_release(site);
     if (start) cg_core_guest_timing(c, CG_GUEST_READBACK, plat_now_ns() - start);
 }
-// WriteTexels: the CPU writes the texels into the texture's storage (block-linear, as the GPU reads it); the core
-// takes those bytes as written and sends them up with the next submit
-static void core_write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, const uint8_t *src,
-                              uint64_t row, uint64_t img) {
+
+static void core_read_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint8_t *dst, uint64_t row,
+                             uint64_t img) {
+    core_read_texels_impl(t, v, r, dst, row, img, 0);
+}
+
+static void core_read_texels_import(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint8_t *dst,
+                                    uint64_t row, uint64_t img) {
+    core_read_texels_impl(t, v, r, dst, row, img, 1);
+}
+
+static void write_texel_bytes(uint8_t *base, const CgImage *i, const CgView *vw, const CgRegion *rg,
+                              const uint8_t *src, uint64_t row, uint64_t img) {
+    if (!cg_image_write_texels(base, i, vw, rg, src, row, img)) {
+        rt_log("gfx: WriteTexels: format %#x region %dx%dx%d at %d,%d,%d not addressable", i->format, rg->w, rg->h,
+               rg->d, rg->x, rg->y, rg->z);
+        return;
+    }
+#ifdef __PROSPERO__
+    CgRange written;
+    if (cg_image_texel_storage_span(i, vw, rg, &written))
+        hos_mark_guest_write((uintptr_t)base + written.addr, written.size);
+#endif
+}
+
+static void queue_texels_written(const CgImage *img) {
+    PendOp o = {0};
+    o.kind = PEND_TEXELS_WRITTEN;
+    o.u.range.addr = img->addr, o.u.range.size = img->size;
+    pend_push(&o);
+}
+
+typedef struct {
+    CgCore *core;
+    uint64_t epoch;
+    int overlap;
+} TexelImportCheck;
+
+static int probe_texel_chunk(void *user, uint64_t dst, uint64_t src, uint64_t size) {
+    TexelImportCheck *check = user;
+    check->overlap = (cg_core_import_probe(check->core, check->epoch, src, size) |
+                      cg_core_import_probe(check->core, check->epoch, dst, size)) & CG_IMPORT_OVERLAP;
+    return !check->overlap;
+}
+
+static int wait_texel_chunk(void *user, uint64_t dst, uint64_t src, uint64_t size) {
+    CgCore *c = user;
+    return cg_core_import_cpu_access(c, src, size, 0) && cg_core_import_cpu_access(c, dst, size, 1);
+}
+
+// WriteTexels writes the texture's storage; the core picks up the dirty bytes at the next submit.
+static inline __attribute__((always_inline)) int core_write_texels_impl(const tex_t *t, const view_t *v, const NVNcopyRegion *r, const uint8_t *src,
+                                   uint64_t row, uint64_t img, CgCore *c, ImportCall *call) {
     CgImage i;
     CgView vw;
     image_of(t, &i);
     view_of(v, v != NULL, &vw);
     CgRegion rg = {r->xoffset, r->yoffset, r->zoffset, r->width, r->height, r->depth};
-    uint8_t *base = cpu_addr(i.addr, i.size);
+    uint64_t size = 0;
+    if (c && !texel_cpu_span(t, &rg, row, img, (uintptr_t)src, 0, &size)) return 0;
+    // Virtual destinations must resolve under the same ordering as mapping changes.
+    const int virtual = c && nvn_gpu_only(i.addr);
+    uint8_t *base = virtual ? NULL : cpu_addr(i.addr, i.size);
+    if (c && !virtual && base) {
+        CgRange storage;
+        if (!cg_image_texel_storage_span(&i, &vw, &rg, &storage)) {
+            rt_log("gfx: WriteTexels: region outside image storage");
+            return 0;
+        }
+        const uint64_t epoch = cg_core_import_begin(c);
+        const uint64_t at = call->start ? plat_now_ns() : 0;
+        const int probe = cg_core_import_probe(c, epoch, (uintptr_t)src, size) |
+                          cg_core_import_probe(c, epoch, (uintptr_t)base + storage.addr, storage.size);
+        TexelImportCheck check = {c, epoch, 0};
+        if (probe & CG_IMPORT_OVERLAP)
+            cg_image_visit_write_spans(base, &i, &vw, &rg, src, row, img, probe_texel_chunk, &check);
+#ifdef __PROSPERO__
+        if (cg_core_may_invalidate(c, (uintptr_t)base + storage.addr, storage.size))
+            check.overlap = CG_IMPORT_OVERLAP;
+#endif
+        call->probe = (probe & CG_IMPORT_MASK_HIT) | check.overlap;
+        if (at) call->check_ns = plat_now_ns() - at;
+        if (!check.overlap) {
+            write_texel_bytes(base, &i, &vw, &rg, src, row, img);
+            queue_texels_written(&i);
+            cg_core_import_end(c, epoch);
+            return 1;
+        }
+        cg_core_import_end(c, epoch);
+    }
+    const uint64_t wait = c && call->start ? plat_now_ns() : 0;
+    if (c && (base || virtual)) submit_lock(__func__);
+    if (virtual) base = cpu_addr(i.addr, i.size);
+#ifdef __PROSPERO__
+    if (virtual && !base && cg_core_import_cpu_access(c, (uintptr_t)src, size, 0) &&
+        cg_core_write_virtual_image(c, &i, &vw, &rg, src, row, img)) {
+        submit_release(__func__);
+        return 1;
+    }
+#endif
+    int writable = base && (!c ||
+        cg_image_visit_write_spans(base, &i, &vw, &rg, src, row, img, wait_texel_chunk, c));
+#ifdef __PROSPERO__
+    if (writable && c) {
+        CgRange storage;
+        writable = cg_image_texel_storage_span(&i, &vw, &rg, &storage);
+        if (writable && cg_core_may_invalidate(c, (uintptr_t)base + storage.addr, storage.size))
+            cg_core_write_back(c, (uintptr_t)base + storage.addr, storage.size);
+    }
+#endif
+    if (wait && (call->probe & CG_IMPORT_OVERLAP)) {
+        call->waited = 1;
+        call->wait_ns = plat_now_ns() - wait;
+    }
     if (!base) {
         static int told;
-        if (!told++) rt_log("gfx: WriteTexels into a texture the CPU cannot see (%#llx): not written", (unsigned long long)i.addr);
+        if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED))
+            rt_log("gfx: WriteTexels into a texture the CPU cannot see (%#llx): not written", (unsigned long long)i.addr);
+    } else if (writable) {
+        write_texel_bytes(base, &i, &vw, &rg, src, row, img);
+        if (c) cg_core_texels_written(c, i.addr, i.size);
+    }
+    if (c && (base || virtual)) submit_release(__func__);
+    return writable;
+}
+
+static void core_write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, const uint8_t *src,
+                              uint64_t row, uint64_t img) {
+    ImportCall call __attribute__((cleanup(import_call_end))) = {
+        .start = import_stats_enabled ? plat_now_ns() : 0, .kind = IMPORT_TEXELS,
+    };
+    if (!core_write_texels_impl(t, v, r, src, row, img, NULL, NULL)) return;
+    CORE_REF(active, 1);
+    if (active) {
+        CgImage i;
+        image_of(t, &i);
+        queue_texels_written(&i);
+    }
+}
+
+static void core_write_texels_import(const tex_t *t, const view_t *v, const NVNcopyRegion *r, const uint8_t *src,
+                                     uint64_t row, uint64_t img) {
+    int access = __atomic_load_n(&import_access, __ATOMIC_ACQUIRE);
+    if (access == IMPORT_PENDING) {
+        CORE_REF(started, 1);
+        access = __atomic_load_n(&import_access, __ATOMIC_ACQUIRE);
+    }
+    if (access != IMPORT_ENABLED) {
+        core_write_texels(t, v, r, src, row, img);
         return;
     }
-    if (!cg_image_write_texels(base, &i, &vw, &rg, src, row, img))
-        rt_log("gfx: WriteTexels: format %#x region %dx%dx%d at %d,%d,%d not addressable", i.format, rg.w, rg.h, rg.d,
-               rg.x, rg.y, rg.z);
-    CORE_REF(c, 1);
-    if (!c) return;
-    PendOp o;
-    memset(&o, 0, sizeof o);
-    o.kind = PEND_TEXELS_WRITTEN, o.id = 0;
-    o.u.range.addr = i.addr, o.u.range.size = i.size;
-    pend_push(&o);
+    ImportCall call __attribute__((cleanup(import_call_end))) = {
+        .start = import_stats_enabled ? plat_now_ns() : 0, .kind = IMPORT_TEXELS,
+    };
+    int admitted __attribute__((cleanup(core_fast_leave))) = core_fast_enter();
+    if (admitted) {
+        core_write_texels_impl(t, v, r, src, row, img, __atomic_load_n(&core, __ATOMIC_ACQUIRE), &call);
+    } else if (core_import_retired()) {
+        core_write_texels_impl(t, v, r, src, row, img, NULL, &call);
+    }
 }
+
 static void core_guest_written(uint64_t addr, uint64_t size) {
     CORE_REF(c, 1);
     if (!c) return;
@@ -1993,22 +2468,120 @@ static void core_guest_read(uint64_t addr, uint64_t size) {
     if (c && cg_core_may_write_back(c, addr, size)) core_write_back_range(c, addr, size, __func__);
 }
 
+static int core_guest_memcpy(uint64_t dst, uint64_t src, uint64_t size, uint64_t caller,
+                             void (*copy)(uint64_t dst, uint64_t src, uint64_t size)) {
+    const int sample = import_stats_enabled &&
+        (++import_memcpy_sample * 0x9e3779b9u) < UINT32_MAX / IMPORT_MEMCPY_SAMPLE;
+    ImportCopySample detail;
+    ImportCall call __attribute__((cleanup(import_call_end))) = {
+        .start = sample ? plat_now_ns() : 0, .kind = IMPORT_MEMCPY, .caller = caller,
+    };
+    int access = __atomic_load_n(&import_access, __ATOMIC_ACQUIRE);
+    if (access == IMPORT_PENDING) {
+        plat_mutex_lock(&core_lock);
+        access = import_access;
+        // No pools can be published until startup takes core_lock.
+        if (access == IMPORT_PENDING) copy(dst, src, size);
+        plat_mutex_unlock(&core_lock);
+        if (access == IMPORT_PENDING) return 1;
+    }
+    if (access != IMPORT_ENABLED) return 0;
+    if (!size || size > UINTPTR_MAX - src || size > UINTPTR_MAX - dst) return 1;
+    int away __attribute__((cleanup(kern_core_back))) = 0;
+    int admitted __attribute__((cleanup(core_fast_leave))) = core_fast_enter();
+    if (!admitted) {
+        away = kern_core_away();
+        if (core_import_retired()) copy(dst, src, size);
+        return 1;
+    }
+    CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
+    {
+        // Guest fences protect direct buffers. Only renderer-owned contents require this
+        // HLE to join submit ordering. The epoch covers copies that race hazard publication.
+        const uint64_t epoch = cg_core_import_begin(c);
+        const int src_hazard = cg_core_import_copy_hazard(c, src, size);
+        if (src_hazard >= 0) {
+            const uint64_t check = call.start ? plat_now_ns() : 0;
+            if (check) {
+                call.probe = cg_core_import_probe(c, epoch, src, size) | cg_core_import_probe(c, epoch, dst, size);
+                call.check_ns = plat_now_ns() - check;
+            }
+            if (!src_hazard && !cg_core_import_copy_hazard(c, dst, size)) {
+                copy(dst, src, size);
+                cg_core_import_end(c, epoch);
+                return 1;
+            }
+            cg_core_import_end(c, epoch);
+            const uint64_t wait = call.start ? plat_now_ns() : 0;
+            if (wait) {
+                detail = (ImportCopySample){.src = src, .dst = dst, .size = size};
+                call.copy = &detail;
+            }
+            away = kern_core_away();
+            const uint64_t lock_start = wait ? plat_now_ns() : 0;
+            submit_lock(__func__);
+            if (lock_start) call.lock_ns = plat_now_ns() - lock_start;
+            if (cg_core_import_copy_hazard(c, src, size)) {
+                cg_core_import_copy_write_back(c, src, size, wait ? &detail.src_owned : NULL);
+                if (wait) detail.hazards |= 1;
+            }
+            if (cg_core_import_copy_hazard(c, dst, size)) {
+                cg_core_import_copy_write_back(c, dst, size, wait ? &detail.dst_owned : NULL);
+                if (wait) detail.hazards |= 2;
+            }
+            if (wait) {
+                call.waited = 1;
+                call.wait_ns = plat_now_ns() - wait;
+            }
+            if (!cg_core_fence_failed(c, 0)) copy(dst, src, size);
+            submit_release(__func__);
+            return 1;
+        }
+        cg_core_import_end(c, epoch);
+    }
+    {
+        const uint64_t epoch = cg_core_import_begin(c);
+        const uint64_t check = call.start ? plat_now_ns() : 0;
+        call.probe = cg_core_import_probe(c, epoch, src, size) | cg_core_import_probe(c, epoch, dst, size);
+#ifdef __PROSPERO__
+        if (cg_core_may_invalidate(c, dst, size)) call.probe |= CG_IMPORT_OVERLAP;
+#endif
+        if (check) call.check_ns = plat_now_ns() - check;
+        if (!(call.probe & CG_IMPORT_OVERLAP) &&
+            (size < 1024 || !cg_core_may_write_back(c, src, size))) {
+            copy(dst, src, size);
+            cg_core_import_end(c, epoch);
+            return 1;
+        }
+        cg_core_import_end(c, epoch);
+    }
+    const uint64_t wait = call.start ? plat_now_ns() : 0;
+    away = kern_core_away();
+    const uint64_t lock_start = wait ? plat_now_ns() : 0;
+    submit_lock(__func__);
+    if (lock_start) call.lock_ns = plat_now_ns() - lock_start;
+    const int ready = cg_core_import_cpu_access(c, src, size, 0) && cg_core_import_cpu_access(c, dst, size, 1);
+#ifdef __PROSPERO__
+    if (ready && cg_core_may_invalidate(c, dst, size)) cg_core_write_back(c, dst, size);
+#endif
+    if (ready && size >= 1024 && cg_core_may_write_back(c, src, size)) cg_core_write_back(c, src, size);
+    if (wait && (call.probe & CG_IMPORT_OVERLAP)) {
+        call.waited = 1;
+        call.wait_ns = plat_now_ns() - wait;
+    }
+    if (ready) copy(dst, src, size);
+    submit_release(__func__);
+    return 1;
+}
+
 // Explicit invalidation also covers buffer transfers an encoder has yet to publish.
 static void core_guest_invalidate(uint64_t addr, uint64_t size) {
-    // Pin the core through the precheck without taking its lifetime mutex.
-    unsigned refs = __atomic_load_n(&invalidate_refs, __ATOMIC_RELAXED);
-    do {
-        if (refs & INVALIDATE_CLOSING) return;
-    } while (!__atomic_compare_exchange_n(&invalidate_refs, &refs, refs + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+    int admitted __attribute__((cleanup(core_fast_leave))) = core_fast_enter();
+    if (!admitted) return;
     HITCH("invalidate_begin", __func__, addr, size);
     CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
     if (c && cg_core_may_invalidate(c, addr, size)) core_write_back_range(c, addr, size, __func__);
     HITCH("invalidate_end", __func__, addr, size);
-    if (__atomic_sub_fetch(&invalidate_refs, 1, __ATOMIC_ACQ_REL) == INVALIDATE_CLOSING) {
-        plat_mutex_lock(&core_lock);
-        plat_cond_broadcast(&core_cond);
-        plat_mutex_unlock(&core_lock);
-    }
 }
 static void core_cpu_synced(uint64_t fence) { (void)fence; }
 static void core_nothing(void) {}
@@ -2044,30 +2617,99 @@ static void core_save(void) {
                (unsigned long long)t.gs_draws, (unsigned long long)t.gs_batched, (unsigned long long)t.gs_primitives,
                (unsigned long long)t.gs_skipped);
 }
+#ifdef __PROSPERO__
+#define CORE_EXIT_WAIT_NS UINT64_C(2000000000)
+
+static uint64_t exit_wait_remaining(uint64_t deadline, const char *site) {
+    const uint64_t now = plat_now_ns();
+    if (now >= deadline) {
+        rt_log("[RED] gfx: teardown timed out waiting for %s; retaining GPU state", site);
+        plat_exit(EXIT_FAILURE);
+    }
+    return deadline - now;
+}
+
+static void exit_take_lock(PlatMutex *lock, uint64_t deadline, const char *site) {
+    for (;;) {
+        exit_wait_remaining(deadline, site);
+        if (plat_mutex_trylock(lock)) return;
+        plat_sleep_ms(1);
+    }
+}
+
+// A timed condition wait still has to reacquire core_lock before returning.
+static void exit_wait_core(uint64_t deadline, const char *site) {
+    plat_mutex_unlock(&core_lock);
+    exit_wait_remaining(deadline, site);
+    plat_sleep_ms(1);
+    exit_take_lock(&core_lock, deadline, site);
+}
+#endif
+
 static void core_exit_release(void) {
+#ifdef __PROSPERO__
+    const uint64_t deadline = plat_now_ns() + CORE_EXIT_WAIT_NS;
+    exit_take_lock(&core_lock, deadline, "core lock");
+#else
     plat_mutex_lock(&core_lock);
+#endif
     if (core_closing) {
-        while (!core_closed) plat_cond_wait(&core_cond, &core_lock);
+        while (!core_closed) {
+#ifdef __PROSPERO__
+            exit_wait_core(deadline, "graphics teardown");
+#else
+            plat_cond_wait(&core_cond, &core_lock);
+#endif
+        }
         plat_mutex_unlock(&core_lock);
         return;
     }
     __atomic_store_n(&core_closing, 1, __ATOMIC_RELEASE);
-    __atomic_fetch_or(&invalidate_refs, INVALIDATE_CLOSING, __ATOMIC_ACQ_REL);
+    __atomic_fetch_or(&core_fast_refs, CORE_REF_CLOSING, __ATOMIC_ACQ_REL);
+#ifndef __PROSPERO__
     plat_mirror_enable(0);
+#endif
     // Drain admitted calls, including fence and memory users, before stopping completion.
-    while (core_users || __atomic_load_n(&invalidate_refs, __ATOMIC_ACQUIRE) != INVALIDATE_CLOSING)
+    while (core_users || __atomic_load_n(&core_fast_refs, __ATOMIC_ACQUIRE) != CORE_REF_CLOSING) {
+#ifdef __PROSPERO__
+        exit_wait_core(deadline, "admitted graphics users");
+#else
         plat_cond_wait(&core_cond, &core_lock);
+#endif
+    }
     CgCore *c = core;
     plat_mutex_unlock(&core_lock);
 
+#ifdef __PROSPERO__
+    exit_take_lock(&done_lock, deadline, "completion lock");
+#else
     plat_mutex_lock(&done_lock);
+#endif
     done_quit = 1;
     plat_cond_broadcast(&done_cond);
     plat_mutex_unlock(&done_lock);
-    if (done_thr) plat_thread_join(done_thr);
+    if (done_thr) {
+#ifdef __PROSPERO__
+        if (!plat_thread_join_ns(done_thr, exit_wait_remaining(deadline, "completion thread"))) {
+            rt_log("[RED] gfx: teardown timed out waiting for completion thread; retaining GPU state");
+            plat_exit(EXIT_FAILURE);
+        }
+#else
+        plat_thread_join(done_thr);
+#endif
+    }
+#ifdef __PROSPERO__
+    // The try operation keeps the journal lock through disable, so no writer can take it between the check and update.
+    for (;;) {
+        exit_wait_remaining(deadline, "MIRROR disable");
+        if (plat_mirror_try_disable()) break;
+        plat_sleep_ms(1);
+    }
+#endif
+    int retired = 1;
     if (c) {
         submit_lock(__func__);   // apply pending operations, including ownership of prepared pools
-        cg_core_finish(c);
+        retired = cg_core_finish_checked(c);
         fx_catch_up(c);
         fx_discard();
         __atomic_store_n(&core, NULL, __ATOMIC_RELEASE);
@@ -2075,7 +2717,12 @@ static void core_exit_release(void) {
         submit_release(__func__);
     }
 
+#ifdef __PROSPERO__
+    exit_take_lock(&core_lock, plat_now_ns() + CORE_EXIT_WAIT_NS, "core lock after graphics teardown");
+#else
     plat_mutex_lock(&core_lock);
+#endif
+    core_retired = retired;
     core_closed = 1;
     plat_cond_broadcast(&core_cond);
     plat_mutex_unlock(&core_lock);
@@ -2118,6 +2765,9 @@ const GfxBackend gfx_core_backend = {
     .program_release = core_program_release,
     .submit = core_submit,
     .fence_wait = core_fence_wait,
+#ifdef __PROSPERO__
+    .sync_wait_pending = core_sync_wait_pending,
+#endif
     .fence_done = core_fence_done,
     .fence_failed = core_fence_failed,
     .guest_timing = core_guest_timing,
@@ -2155,7 +2805,7 @@ const GfxBackend gfx_core_backend = {
 #if defined(_WIN32) && defined(__x86_64__)
 static void core_native_sample_enable(void) {
     static GfxBackend sampled;
-    sampled = gfx_core_backend;
+    sampled = *gfx_vulkan_backend_ptr;
     sampled.submit = core_submit_sampled;
     gfx_vulkan_backend_ptr = &sampled;
 }
@@ -2163,6 +2813,18 @@ static void core_native_sample_enable(void) {
 
 __attribute__((constructor)) static void core_install(void) {
     gfx_vulkan_backend_ptr = &gfx_core_backend;
+#if defined(__PROSPERO__) || defined(HOS_TEST_IMPORT_ACCESS)
+    const char *stats = getenv("CG_VK_IMPORT_STATS");
+    import_stats_enabled = stats && !strcmp(stats, "1");
+    static GfxBackend ordered;
+    ordered = gfx_core_backend;
+    ordered.read_texels = core_read_texels_import;
+    ordered.write_texels = core_write_texels_import;
+    ordered.guest_memcpy = core_guest_memcpy;
+    gfx_vulkan_backend_ptr = &ordered;
+    nvn_install_import_memcpy();
+    import_access = IMPORT_PENDING;
+#endif
 #if defined(_WIN32) && defined(__x86_64__)
     gfx_vulkan_native_sample_enable = core_native_sample_enable;
 #endif

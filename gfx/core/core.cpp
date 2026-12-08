@@ -11,6 +11,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #ifdef __APPLE__
 #include <malloc/malloc.h>
@@ -29,6 +30,12 @@
 #include "submit_trace.h"
 
 using namespace cg;
+
+static const bool import_stats_enabled = [] {
+    if constexpr (!ps5_submit_optimizations) return false;
+    const char *s = getenv("CG_VK_IMPORT_STATS");
+    return s && !strcmp(s, "1");
+}();
 
 const bool cg::submit_profile_enabled = [] {
     const char *s = getenv("CG_CORE_SUBMIT_PROFILE");
@@ -58,12 +65,19 @@ struct CgCore {
     uint64_t summary_revision = 0;
     Schedule sched;
     Batch batch{};
+    unsigned queue_observers = 0;
     std::atomic<bool> encoding{false};
     BuildState bstate;
     Backend *be = nullptr;
     std::atomic<uint64_t> fence{0}, fence_cpu{0};   // admitted ticket and null-device completion
     CgCoreFrameStats frame, last, total;
+    TextureRefresh texture_refresh[TEX_CAUSE_COUNT] = {};
+    uint64_t texture_unchanged = 0;
+    bool strict_texture_refresh = false, profile_import = false;
+    uint64_t import_frame[IF_COUNT] = {};
+    uint64_t gap_current = 0;
     uint64_t frame_t0 = 0;
+    uint64_t skipped_draws = 0, skipped_dispatches = 0;
     // present to present on the host, over the counter line's window: the frame time a player sees, and its hitches
     uint64_t present_ns = 0, gap_sum = 0, gap_max = 0, gap_n = 0, gap_long = 0, run_long = 0;
     char name[128] = "";
@@ -468,9 +482,17 @@ static void prebuild_thread(void *arg) {
     prebuild_run(c, c->prebuild_path.c_str(), c->prebuild_opening);
 }
 
+extern "C" {
 static int start_prebuild(CgCore *c, const char *path, int wait, CgCorePrebuildStats *out, bool opening);
+}
 
 static void manifest_log(const char *line) { core_log(log_core, "%s", line); }
+
+// The pass builder can reuse the CPU-visible portion of the selected registration.
+static bool cpu_handle_range(void *user, uint64_t addr, uint64_t size, CgRange &range) {
+    Backend *be = static_cast<Backend *>(user);
+    return be->cpu_handle_range(be->self, addr, size, range);
+}
 
 // The pass builder's CPU bytes (BuildEnv.cpu_bytes): a CPU-visible pool's guest memory is at the GPU address
 static const uint8_t *cpu_bytes(void *user, uint64_t addr, uint64_t size) {
@@ -542,9 +564,27 @@ static void dump_passes(CgCore *c, uint64_t batch) {
 const Bindless &cg::core_bindless(CgCore *c) { return c->bt; }
 VirtStats cg::core_virt_stats(CgCore *c) { return c->virt_st; }
 
-static void add_batch_stats(CgCoreFrameStats &f, const Batch &b) {
+static void add_batch_stats(CgCore *c, const Batch &b) {
+    c->skipped_draws += b.draws_skipped;
+    c->skipped_dispatches += b.dispatches_skipped;
+    CgCoreFrameStats &f = c->frame;
     f.draws_skipped += b.draws_skipped, f.upload_bytes += b.upload_bytes, f.upload_pages += b.upload_pages;
     f.texture_uploads += b.texture_uploads, f.texture_upload_bytes += b.texture_upload_bytes;
+    if (b.strict_texture_refresh) {
+        c->strict_texture_refresh = true;
+        c->texture_unchanged += b.texture_unchanged;
+        for (unsigned i = 0; i < TEX_CAUSE_COUNT; ++i) {
+            c->texture_refresh[i].count += b.texture_refresh[i].count;
+            c->texture_refresh[i].bytes += b.texture_refresh[i].bytes;
+        }
+    }
+    if (b.profile_import) {
+        c->profile_import = true;
+        for (unsigned i = 0; i < IF_COUNT; ++i)
+            if (i == IF_INTERVAL_BYTES || i == IF_INDEX_BYTES || i == IF_LEDGER_SCRATCH)
+                c->import_frame[i] = std::max(c->import_frame[i], b.import_frame[i]);
+            else c->import_frame[i] += b.import_frame[i];
+    }
     f.barriers += b.barriers, f.barriers_saved += b.barriers_saved, f.gpu_ns += b.gpu_ns;
     f.astc_uploads += b.astc_uploads, f.astc_bc_uploads += b.astc_bc_uploads, f.astc_cache_hits += b.astc_cache_hits;
     f.astc_cache_misses += b.astc_cache_misses, f.astc_upload_ns += b.astc_upload_ns;
@@ -561,7 +601,7 @@ static void add_batch_stats(CgCoreFrameStats &f, const Batch &b) {
 static void core_drain_encode(CgCore *c) {
     if (!c->encoding.load(std::memory_order_acquire)) return;
     c->be->drain_encode(c->be->self);
-    add_batch_stats(c->frame, c->batch);
+    add_batch_stats(c, c->batch);
     c->encoding.store(false, std::memory_order_release);
 }
 
@@ -691,7 +731,7 @@ void cg_core_destroy(CgCore *c) {
 static void virt_note(CgCore *c) {
     VirtStats &s = c->virt_st, &t = c->virt_told;
     if (s.images_split != t.images_split && t.images_split < 8)
-        core_log(c, "core: virtual pools: %llu images across pages mapped apart (left in no pool)",
+        core_log(c, "core: virtual pools: %llu images across noncontiguous mappings",
                  (unsigned long long)s.images_split);
     if (s.ranges_cut != t.ranges_cut && t.ranges_cut < 8)
         core_log(c, "core: virtual pools: %llu bound ranges cut to their run", (unsigned long long)s.ranges_cut);
@@ -803,7 +843,21 @@ void cg_core_written(CgCore *c, uint64_t addr, uint64_t size) {
 }
 
 void cg_core_texels_written(CgCore *c, uint64_t addr, uint64_t size) {
-    if (c->be) c->be->written(c->be->self, addr, size, true);
+    if (!c->be) return;
+#ifdef __PROSPERO__
+    plat_mutex_lock_shared(&c->virt.lock);
+    for (uint64_t done = 0; done < size;) {
+        uint64_t physical, len;
+        const int state = c->virt.segment(addr + done, size - done, &physical, &len);
+        if (!len) break;
+        if (state != VirtMap::SEG_UNMAPPED)
+            c->be->written(c->be->self, state == VirtMap::SEG_MAPPED ? physical : addr + done, len, true);
+        done += len;
+    }
+    plat_mutex_unlock_shared(&c->virt.lock);
+#else
+    c->be->written(c->be->self, addr, size, true);
+#endif
 }
 void cg_core_mirror_stats(CgCore *c, uint64_t *ranges, uint64_t *untracked) {
     core_drain_encode(c);
@@ -817,6 +871,35 @@ void cg_core_memory_changing(CgCore *c, uint64_t addr, uint64_t size) {
 void cg_core_write_back(CgCore *c, uint64_t addr, uint64_t size) {
     core_drain_encode(c);
     if (c->be && c->be->write_back) c->be->write_back(c->be->self, addr, size);
+}
+
+int cg_core_may_access_import(CgCore *c, uint64_t addr, uint64_t size) {
+    return c->be && c->be->may_access_import && c->be->may_access_import(c->be->self, addr, size);
+}
+
+uint64_t cg_core_import_begin(CgCore *c) {
+    return c->be && c->be->import_begin ? c->be->import_begin(c->be->self) : 0;
+}
+void cg_core_import_end(CgCore *c, uint64_t epoch) {
+    if (c->be && c->be->import_end) c->be->import_end(c->be->self, epoch);
+}
+int cg_core_import_probe(CgCore *c, uint64_t epoch, uint64_t addr, uint64_t size) {
+    return c->be && c->be->import_probe ? c->be->import_probe(c->be->self, epoch, addr, size) : 0;
+}
+
+int cg_core_import_access_enabled(const CgCore *c) {
+    return c->be && c->be->import_cpu_access;
+}
+int cg_core_import_copy_hazard(const CgCore *c, uint64_t addr, uint64_t size) {
+    return c->be && c->be->import_copy_hazard ? c->be->import_copy_hazard(c->be->self, addr, size) : -1;
+}
+
+void cg_core_import_copy_write_back(CgCore *c, uint64_t addr, uint64_t size, CgRange *owned) {
+    if (c->be && c->be->import_copy_write_back) c->be->import_copy_write_back(c->be->self, addr, size, owned);
+}
+
+int cg_core_import_cpu_access(CgCore *c, uint64_t addr, uint64_t size, int write) {
+    return !c->be || !c->be->import_cpu_access || c->be->import_cpu_access(c->be->self, addr, size, write != 0);
 }
 
 uint64_t cg_core_gpu_images(CgCore *c, CgCoreImageFn fn, void *u, uint64_t *skipped) {
@@ -884,9 +967,15 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes,
     return cg_core_submit_at(c, recs, bytes, n, 0);
 }
 
+void cg_core_queue_observers(CgCore *c, unsigned effects) { c->queue_observers = effects; }
+
 uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *bytes_in, int n, uint64_t admission_ns) {
+    const bool measure = import_stats_enabled && c->total.frames % (uint64_t)c->cfg.log_every == 0;
+    const uint64_t start = measure ? plat_now_ns() : 0;
     core_drain_encode(c);
+    Ps5CpuScope cpu(PS5_CPU_ENCODE);
     const uint64_t v = ++c->fence;
+    const unsigned observers = ps5_submit_optimizations ? std::exchange(c->queue_observers, 0) : 0;
     if (c->ticket_trace) {
         const uint64_t now = plat_now_ns();
         c->ticket_trace->admit(v, admission_ns ? admission_ns : now, now);
@@ -915,6 +1004,7 @@ uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *
     }
     BuildEnv env = {&c->bt, c->batch_programs.data(), c->batch_programs.size(), c->cfg.no_target_merge, c->cfg.no_hoist, c->cfg.no_clear_load,
                     c->cfg.no_version, 0, 0, c->be ? cpu_bytes : nullptr, c->be, c->cfg.no_clear_fold, c->cfg.no_handles, submit_profiler()};
+    if (ps5_submit_optimizations && c->be && c->be->cpu_handle_range) env.cpu_handle_range = cpu_handle_range;
     int slot = c->scratch_slot;
     if (c->scratch) {   // this batch's scratch window, once the batch that had it last is done
         if (!c->lazy_scratch && c->scratch_fence[slot]) {
@@ -945,7 +1035,10 @@ uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *
     } else if (!c->be && !c->cfg.no_version) {   // no device: the schedule is still formed with versions
         env.scratch_lo = SCRATCH_BASE, env.scratch_hi = SCRATCH_BASE + SCRATCH_SLOT_BYTES;
     }
+    uint64_t pass_ns = 0, handle_words = 0;
+    if (measure) env.handle_words = &handle_words;
     {
+        ImportFrameTimer timer(measure ? &pass_ns : nullptr);
         SubmitPhase phase(SM_PASS);
         build_passes(env, &c->bstate, recs, bytes, n, &c->sched);
     }
@@ -968,11 +1061,18 @@ uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *
         Batch &b = c->batch;
         b = {};
         b.s = &s, b.bt = &c->bt, b.progs = c->progs, b.manifest = c->manifest, b.sync = c->cfg.sync_pipelines, b.fence = v;
+        b.queue_observers = observers;
+        b.profile_import = measure;
+        if (measure) {
+            b.import_frame[IF_SUBMIT_FRONT] = plat_now_ns() - start;
+            b.import_frame[IF_BUILD_PASSES] = pass_ns;
+            b.import_frame[IF_PASS_HANDLE_WORDS] = handle_words;
+        }
         b.trace = c->cfg.dump_frame && c->cfg.dump_frame == c->total.frames + 1;
         c->encoding.store(true, std::memory_order_release);
         if (!c->be->execute(c->be->self, b)) {
             if (b.trace) dump_passes(c, f.submits);
-            add_batch_stats(c->frame, b);
+            add_batch_stats(c, b);
             c->encoding.store(false, std::memory_order_release);
         }
     } else {
@@ -998,6 +1098,9 @@ uint64_t cg_core_fence_done(CgCore *c) {
 int cg_core_fence_wait(CgCore *c, uint64_t value, uint64_t timeout_ns) {
     return c->be ? c->be->fence_wait(c->be->self, value, timeout_ns) : value <= cg_core_fence_done(c);
 }
+#ifndef __PROSPERO__
+int cg_core_fence_issue_pending(CgCore *, uint64_t) { return 0; }
+#endif
 int cg_core_fence_failed(CgCore *c, uint64_t value) {
     return c->be && c->be->fence_failed && c->be->fence_failed(c->be->self, value);
 }
@@ -1011,9 +1114,12 @@ void cg_core_submit_returned(CgCore *c, uint64_t value) {
 void cg_core_effects_published(CgCore *c, uint64_t value) {
     if (c->ticket_trace) c->ticket_trace->effects(value);
 }
-void cg_core_finish(CgCore *c) {
-    if (c->be && c->be->quiesce) c->be->quiesce(c->be->self);
+void cg_core_finish(CgCore *c) { cg_core_finish_checked(c); }
+
+int cg_core_finish_checked(CgCore *c) {
+    const bool retired = !c->be || !c->be->quiesce || c->be->quiesce(c->be->self);
     cg_core_fence_done(c);
+    return retired;
 }
 uint32_t cg_core_counter_results(CgCore *c, uint64_t fence, uint64_t *out, uint32_t max) {
     return c->be && c->be->counter_results ? c->be->counter_results(c->be->self, fence, out, max) : 0;
@@ -1098,15 +1204,27 @@ static void submit_profile_frame(CgCore *c) {
         for (unsigned i = 0; i < UD_COUNT; ++i)
             used += snprintf(line + used, sizeof line - used, " %s,%llu,%llu", sites[i],
                              (unsigned long long)f.upload[i].count, (unsigned long long)f.upload[i].ns);
-        core_log(c, "core: upload detail frame %llu: phases %llu,%llu,%llu,%llu,%llu,%llu bytes %llu runs %llu%s",
+        core_log(c, "core: upload detail frame %llu: phases %llu,%llu,%llu,%llu,%llu,%llu bytes %llu runs %llu%s "
+                 "watch_upload_batches %llu watch_pools_queried %llu watch_upload_bytes %llu",
                  (unsigned long long)(c->total.frames + 1), (unsigned long long)f.value[SM_PASS],
                  (unsigned long long)f.value[SM_WATCH], (unsigned long long)f.value[SM_UPLOAD],
                  (unsigned long long)f.value[SM_PREPARE], (unsigned long long)f.value[SM_ENCODE],
                  (unsigned long long)f.value[SM_SUBMIT], (unsigned long long)f.value[SM_COPY_BYTES],
-                 (unsigned long long)f.value[SM_UPLOAD_RUNS], line);
+                 (unsigned long long)f.value[SM_UPLOAD_RUNS], line, (unsigned long long)f.watch_upload_batches,
+                 (unsigned long long)f.watch_upload_pools, (unsigned long long)f.watch_upload_bytes);
     }
     if (++w.count != SubmitWindow::N) return;
     sink_profile(c, w);
+    uint64_t watch_batches = 0, watch_pools = 0, watch_bytes = 0;
+    for (const SubmitSample &frame : w.frames) {
+        watch_batches += frame.watch_upload_batches;
+        watch_pools += frame.watch_upload_pools;
+        watch_bytes += frame.watch_upload_bytes;
+    }
+    core_log(c, "core: watch upload frames %llu-%llu: batches %llu pools_queried %llu pools_per_batch %.2f bytes %llu",
+             (unsigned long long)(c->total.frames + 2 - w.count), (unsigned long long)(c->total.frames + 1),
+             (unsigned long long)watch_batches, (unsigned long long)watch_pools,
+             watch_batches ? (double)watch_pools / watch_batches : 0.0, (unsigned long long)watch_bytes);
     static const char *const names[] = {
         "pass_ms", "write_watch_ms", "upload_ms", "prepare_ms", "encode_ms", "submit_wait_other_ms",
         "stage_inline", "stage_emu", "stage_emu_sink", "stage_emu_pull", "stage_emu_gs",
@@ -1143,8 +1261,8 @@ static void submit_profile_frame(CgCore *c) {
         "gs_prestep_passes_scanned", "gs_prestep_passes_skipped", "gs_prestep_passes_with_emulation",
         "encode_mirror_scratch_buffers_grown", "encode_attachment_scratch_buffers_grown", "readback_scratch_buffers_grown",
     };
-    static_assert(sizeof names / sizeof *names == SM_COUNT);
-    for (int m = 0; m < SM_COUNT; m++) {
+    static_assert(sizeof names / sizeof *names == SM_POOL_RECORDER_READY);
+    for (int m = 0; m < SM_POOL_RECORDER_READY; m++) {
         uint64_t samples[SubmitWindow::N], sum = 0;
         for (int i = 0; i < w.count; i++) sum += (samples[i] = w.frames[i].value[m]);
         std::sort(samples, samples + w.count);
@@ -1156,6 +1274,31 @@ static void submit_profile_frame(CgCore *c) {
                  names[m], sum / unit / w.count, (samples[59] / unit + samples[60] / unit) / 2,
                  samples[113] / unit, samples[119] / unit);
     }
+    uint64_t counts[SM_COUNT - SM_POOL_RECORDER_READY] = {};
+    const SubmitSample *wait_sample = nullptr, *gpu_sample = nullptr;
+    for (const SubmitSample &frame : w.frames) {
+        for (int m = SM_POOL_RECORDER_READY; m < SM_COUNT; ++m)
+            counts[m - SM_POOL_RECORDER_READY] += frame.value[m];
+        if (!wait_sample && frame.readback_wait_range.size) wait_sample = &frame;
+        if (!gpu_sample && frame.readback_gpu_range.size) gpu_sample = &frame;
+    }
+    auto count = [&](SubmitMetric metric) { return (unsigned long long)counts[metric - SM_POOL_RECORDER_READY]; };
+    const auto last_frame = (unsigned long long)(c->total.frames + 1);
+    core_log(c, "core: descriptor waits through frame %llu: recorder_ready %llu recorder_bypassed %llu "
+                "set_waits %llu fifo_waits %llu rotation_waits %llu",
+             last_frame, count(SM_POOL_RECORDER_READY), count(SM_POOL_RECORDER_BYPASS), count(SM_POOL_RECORDER_WAIT),
+             count(SM_POOL_RECORDER_FULL_WAIT), count(SM_POOL_ROTATION_WAIT));
+    const CgRange gpu_range = gpu_sample ? gpu_sample->readback_gpu_range : CgRange{};
+    const CgRange wait_range = wait_sample ? wait_sample->readback_wait_range : CgRange{};
+    core_log(c, "core: readback overlap through frame %llu: gpu_runs %llu gpu_bytes %llu exact_pages %llu "
+                "part_waits %llu batch_waits %llu cpu_read_waits %llu changed %llu unordered %llu coarse %llu "
+                "gpu_sample %#llx+%#llx wait_sample %#llx+%#llx batch %llu part %llu",
+             last_frame, count(SM_RB_GPU_RUNS), count(SM_RB_GPU_BYTES), count(SM_RB_EXACT_PAGES),
+             count(SM_RB_PART_WAIT), count(SM_RB_BATCH_WAIT), count(SM_RB_CPU_WAIT), count(SM_RB_CHANGED),
+             count(SM_RB_UNORDERED), count(SM_RB_COARSE), (unsigned long long)gpu_range.addr,
+             (unsigned long long)gpu_range.size, (unsigned long long)wait_range.addr, (unsigned long long)wait_range.size,
+             (unsigned long long)(wait_sample ? wait_sample->readback_wait_batch : 0),
+             (unsigned long long)(wait_sample ? wait_sample->readback_wait_part : 0));
     pool_scan_profile(c, w);
     for (unsigned copy = 0; copy < POOL_SET_LIMIT; copy++) {
         uint64_t replayed = 0;
@@ -1236,6 +1379,7 @@ void cg_core_present_requested(CgCore *c, const CgImage *img, const int crop[4],
     uint64_t now = plat_now_ns();
     if (c->present_ns) {
         uint64_t gap = now - c->present_ns;
+        c->gap_current = gap;
         c->gap_sum += gap, c->gap_n++, c->gap_max = gap > c->gap_max ? gap : c->gap_max;
         if (gap > 25000000) c->gap_long++, c->run_long++;   // a frame over 25 ms: a missed 60 Hz refresh at least
     }
@@ -1246,14 +1390,31 @@ void cg_core_present_requested(CgCore *c, const CgImage *img, const int crop[4],
     uint64_t ready = f.pipelines_ready, pending = f.pipelines_pending, failed = f.shaders_failed;
     f.pipelines_ready = f.pipelines_pending = f.shaders_failed = 0;
     add_stats(&c->total, f);
+    if (c->be && c->total.frames % 600 == 0) {
+        core_log(c, "core: last 600 frames: %llu draws skipped, %llu dispatches skipped",
+                 (unsigned long long)c->skipped_draws, (unsigned long long)c->skipped_dispatches);
+        c->skipped_draws = c->skipped_dispatches = 0;
+    }
     c->total.pipelines_ready = ready, c->total.pipelines_pending = pending, c->total.shaders_failed = failed;
     if (c->total.frames % (uint64_t)c->cfg.log_every == 1 || c->cfg.log_every == 1) {
         const CgCoreFrameStats &l = c->last;
+        char refresh[320] = {};
+        if (c->strict_texture_refresh) {
+            static const char *labels[] = {"other", "shader", "cpu-mark", "gpu-write", "writeback", "merge"};
+            static_assert(std::size(labels) == TEX_CAUSE_COUNT);
+            int at = snprintf(refresh, sizeof refresh, " texture refresh (count/MiB):");
+            for (unsigned i = 0; i < TEX_CAUSE_COUNT; ++i) {
+                const auto &r = c->texture_refresh[i];
+                at += snprintf(refresh + at, sizeof refresh - at, " %s=%llu/%.2f", labels[i],
+                               (unsigned long long)r.count, r.bytes / 1048576.0);
+            }
+            snprintf(refresh + at, sizeof refresh - at, " unchanged-mips=%llu;", (unsigned long long)c->texture_unchanged);
+        }
         core_log(c,
                  "core: frame %llu: %llu passes, %llu draws (%llu skipped), %llu set-targets (%llu merged), %llu "
                  "transfers (%llu hoisted), splits %llu dep %llu barrier %llu other, handles read for %llu draws (%llu not), %llu feedback draws, clears %llu as load %llu "
                  "in pass %llu folded, versions %llu (%llu draws, %llu grown, %llu back, %.2f MiB, %llu refused: scratch full), %llu draws bounded by their indices, attachments %.2f MiB loaded %.2f MiB stored (%llu kept: %.2f MiB not stored), barriers %llu (%llu left out), GPU %.3f ms, uploads %.2f MiB (%llu pages, %llu textures "
-                 "%.2f MiB, %llu ASTC levels transcoded: %llu as BC, %llu from the cache, %.2f ms), pipelines: %llu draws waited, "
+                 "%.2f MiB, %llu ASTC levels transcoded: %llu as BC, %llu from the cache, %.2f ms),%s pipelines: %llu draws waited, "
                  "%llu drawn by a stand-in, %.2f ms getting them, geometry emulated: %llu draws (%llu primitives, %llu not made), programs %llu ready %llu pending %llu failed, %llu submits; presents %.2f ms apart on "
                  "average, %.2f ms the longest, %llu over 25 ms (%llu in the run)",
                  (unsigned long long)c->total.frames, (unsigned long long)l.passes, (unsigned long long)l.draws,
@@ -1270,14 +1431,74 @@ void cg_core_present_requested(CgCore *c, const CgImage *img, const int crop[4],
                  (unsigned long long)l.barriers, (unsigned long long)l.barriers_saved, l.gpu_ns / 1e6,
                  l.upload_bytes / 1048576.0, (unsigned long long)l.upload_pages, (unsigned long long)l.texture_uploads,
                  l.texture_upload_bytes / 1048576.0, (unsigned long long)l.astc_uploads, (unsigned long long)l.astc_bc_uploads,
-                 (unsigned long long)l.astc_cache_hits, l.astc_upload_ns / 1e6, (unsigned long long)l.pipeline_waits,
+                 (unsigned long long)l.astc_cache_hits, l.astc_upload_ns / 1e6, refresh, (unsigned long long)l.pipeline_waits,
                  (unsigned long long)l.standin_draws, l.pipeline_wait_ns / 1e6, (unsigned long long)l.gs_draws, (unsigned long long)l.gs_primitives,
                  (unsigned long long)l.gs_skipped, (unsigned long long)ready, (unsigned long long)pending,
                  (unsigned long long)failed, (unsigned long long)l.submits,
                  c->gap_n ? c->gap_sum / 1e6 / (double)c->gap_n : 0.0, c->gap_max / 1e6, (unsigned long long)c->gap_long,
                  (unsigned long long)c->run_long);
+        if (c->profile_import) {
+            const auto &m = c->import_frame;
+            core_log(c, "core: import CPU frame %llu: encode %.3f ms, image-scan %.3f ms/%llu slots, "
+                        "hash %.3f ms/%llu mips (%llu speculative), writer-wait %.3f ms, "
+                        "marks %.3f ms/%llu ranges, pool-use %.3f ms, %llu parts (%llu image cuts), "
+                        "%llu shader writes (%llu repeats skipped), %llu global parts, %llu dynamic texel parts",
+                     (unsigned long long)c->total.frames, m[IF_ENCODE] / 1e6,
+                     m[IF_IMAGE_SCAN] / 1e6, (unsigned long long)m[IF_SCAN_SLOTS],
+                     m[IF_HASH] / 1e6, (unsigned long long)m[IF_HASH_MIPS],
+                     (unsigned long long)m[IF_SPECULATIVE_MIPS], m[IF_WRITER_WAIT] / 1e6,
+                     m[IF_MARKS] / 1e6, (unsigned long long)m[IF_MARK_RANGES], m[IF_POOL_USE] / 1e6,
+                     (unsigned long long)m[IF_PARTS], (unsigned long long)m[IF_IMAGE_CUTS],
+                     (unsigned long long)m[IF_SHADER_RANGES], (unsigned long long)m[IF_SHADER_REPEAT],
+                     (unsigned long long)m[IF_GLOBAL_PARTS],
+                     (unsigned long long)m[IF_DYNAMIC_TEXEL_PARTS]);
+            core_log(c, "core: import CPU detail frame %llu: record-sample %llu/%llu, draw/desc %.3f ms, "
+                        "handle/desc fetch %.3f ms; command-end %.3f ms, queue-lock %.3f ms, "
+                        "driver-issue %.3f ms, retirement %.3f ms, marks %.3f ms, diagnostics %.3f ms, image-sync %.3f ms",
+                     (unsigned long long)c->total.frames, (unsigned long long)m[IF_SAMPLED_RECORDS],
+                     (unsigned long long)m[IF_RECORDS], m[IF_DRAW_RECORD] / 1e6,
+                     m[IF_FETCH_RECORD] / 1e6, m[IF_CMD_END] / 1e6, m[IF_QUEUE_LOCK] / 1e6, m[IF_QUEUE_ISSUE] / 1e6,
+                     m[IF_RETIRE] / 1e6, m[IF_MARK_DETAIL] / 1e6, m[IF_DIAGNOSTICS] / 1e6, m[IF_IMAGE_DETAIL] / 1e6);
+            core_log(c, "core: import draw preflight frame %llu: ownership-sample %.3f ms, buffer probes=%llu, "
+                        "texel owner spans=%llu, indirect normalization %.3f ms/%llu calls",
+                     (unsigned long long)c->total.frames, m[IF_OWNER_CHECK] / 1e6,
+                     (unsigned long long)m[IF_OWNER_PROBES], (unsigned long long)m[IF_OWNER_TEXEL_PROBES],
+                     m[IF_INDIRECT_NORMALIZE] / 1e6, (unsigned long long)m[IF_INDIRECT_CHECKS]);
+            core_log(c, "core: import work frame %llu: image-index searches=%llu candidates=%llu gap-hits=%llu, "
+                        "nodes=%llu, intervals moved=%llu sealed=%llu, handle reads=%llu pool-hint-hits=%llu, "
+                        "descriptor reads=%llu inline=%llu cache-hits=%llu, parts=%llu batches=%llu",
+                     (unsigned long long)c->total.frames, (unsigned long long)m[IF_IMAGE_SEARCHES],
+                     (unsigned long long)m[IF_IMAGE_CANDIDATES], (unsigned long long)m[IF_IMAGE_GAP_HITS],
+                     (unsigned long long)m[IF_INDEX_NODES], (unsigned long long)m[IF_INTERVAL_MOVED], (unsigned long long)m[IF_INTERVAL_SEALED],
+                     (unsigned long long)m[IF_HANDLE_READS], (unsigned long long)m[IF_HANDLE_CACHE_HITS],
+                     (unsigned long long)m[IF_DESCRIPTOR_READS], (unsigned long long)m[IF_DESCRIPTOR_INLINE],
+                     (unsigned long long)m[IF_DESCRIPTOR_CACHE_HITS],
+                     (unsigned long long)m[IF_PARTS], (unsigned long long)m[IF_BATCHES]);
+            core_log(c, "core: import view preflight frame=%llu checks=%llu unresolved=%llu dirty=%llu",
+                     (unsigned long long)c->total.frames, (unsigned long long)m[IF_VIEW_CHECKS],
+                     (unsigned long long)m[IF_VIEW_UNKNOWN], (unsigned long long)m[IF_VIEW_DIRTY]);
+            core_log(c, "core: import writer frame %llu: write-sample %llu/%llu %.3f ms, "
+                        "index-sample %llu/%llu %.3f ms, sort/merge %.3f ms (%llu sorted), "
+                        "interval/scratch/index capacity %llu/%llu/%llu bytes, index rebuild/grow %llu/%llu, "
+                        "word-cache hit/miss %llu/%llu, GPU pitch copies %llu, timing parts %llu (%llu from earlier batches)",
+                     (unsigned long long)c->total.frames, (unsigned long long)m[IF_WRITES_SAMPLED],
+                     (unsigned long long)m[IF_WRITES], m[IF_WRITE_RECORD] / 1e6,
+                     (unsigned long long)m[IF_INDEX_SAMPLES], (unsigned long long)m[IF_IMAGE_SEARCHES],
+                     m[IF_INDEX_TIME] / 1e6, m[IF_INTERVAL_SORT] / 1e6,
+                     (unsigned long long)m[IF_SORT_ENTRIES], (unsigned long long)m[IF_INTERVAL_BYTES],
+                     (unsigned long long)m[IF_LEDGER_SCRATCH], (unsigned long long)m[IF_INDEX_BYTES],
+                     (unsigned long long)m[IF_INDEX_REBUILDS], (unsigned long long)m[IF_INDEX_GROWTH],
+                     (unsigned long long)m[IF_WORD_CACHE_HIT], (unsigned long long)m[IF_WORD_CACHE_MISS],
+                     (unsigned long long)m[IF_GPU_IMAGE_COPIES], (unsigned long long)m[IF_GPU_HARVEST_PARTS],
+                     (unsigned long long)m[IF_GPU_HARVEST_EARLIER]);
+        }
         c->gap_sum = c->gap_max = c->gap_n = c->gap_long = 0;
     }
+    memset(c->texture_refresh, 0, sizeof c->texture_refresh);
+    c->strict_texture_refresh = false;
+    c->texture_unchanged = 0;
+    c->profile_import = false;
+    memset(c->import_frame, 0, sizeof c->import_frame);
     memset(&c->frame, 0, sizeof c->frame);
 }
 
@@ -1305,6 +1526,18 @@ int cg_core_read_image(CgCore *c, const CgImage *img, const CgView *view, const 
     }
     return 0;
 }
+
+#ifdef __PROSPERO__
+int cg_core_write_virtual_image(CgCore *c, const CgImage *img, const CgView *view, const CgRegion *r,
+                                const uint8_t *src, uint64_t row, uint64_t slice) {
+    core_drain_encode(c);
+    if (!c->be || !c->be->write_virtual_image) return 0;
+    plat_mutex_lock_shared(&c->virt.lock);
+    const bool ok = c->be->write_virtual_image(c->be->self, img, view, r, src, row, slice);
+    plat_mutex_unlock_shared(&c->virt.lock);
+    return ok;
+}
+#endif
 
 void cg_core_stats(CgCore *c, CgCoreFrameStats *last, CgCoreFrameStats *total) {
     if (last) *last = c->last;

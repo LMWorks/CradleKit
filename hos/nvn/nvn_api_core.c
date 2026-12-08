@@ -61,20 +61,37 @@ void nvn_guest_written(uint64_t addr, uint64_t size) {
     if (size) gfx_backend()->guest_written(addr, size);
 }
 
-// memcpy of pool storage the GPU rendered into must copy what the GPU wrote: TotK moves its generated grass maps
-// between pools with memcpy. Copies below 1 KiB skip the check; the copy itself is memmove, as overlapping
-// arguments are undefined for memcpy anyway.
-static void ov_memcpy(Cpu *c) {
-    uint64_t dst = arg_x(c, 0), src = arg_x(c, 1), n = arg_x(c, 2);
-    if (n >= 1024) gfx_backend()->guest_read(src, n);
+static inline __attribute__((always_inline)) void guest_memmove(uint64_t dst, uint64_t src, uint64_t n) {
     void *out = (void *)(uintptr_t)dst;
     const int token = plat_mirror_prewrite(out, n);
     memmove(out, (const void *)(uintptr_t)src, n);
     if (token || __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE))
         plat_mirror_native_end(token, out, n);
+    else hos_mark_output(out, n);
+}
+
+// The ordinary override checks large reads for GPU-rendered images.
+static void ov_memcpy(Cpu *c) {
+    uint64_t dst = arg_x(c, 0), src = arg_x(c, 1), n = arg_x(c, 2);
+    if (n >= 1024) gfx_backend()->guest_read(src, n);
+    guest_memmove(dst, src, n);
     ret_x(c, dst);
 }
 HOST_OVERRIDE("memcpy", ov_memcpy);
+
+static void ov_memcpy_import(Cpu *c) {
+    const GfxBackend *b = gfx_backend();
+    uint64_t dst = arg_x(c, 0), src = arg_x(c, 1), n = arg_x(c, 2);
+    if (!b->guest_memcpy || !b->guest_memcpy(dst, src, n, c->x[30], guest_memmove)) {
+        ov_memcpy(c);
+        return;
+    }
+    ret_x(c, dst);
+}
+
+void nvn_install_import_memcpy(void) {
+    hostfn_add_override("memcpy", ov_memcpy_import);
+}
 
 __attribute__((weak)) void nvn_submit_prepare(const uint64_t *handles, int n) { (void)handles, (void)n; }
 __attribute__((weak)) void nvn_submit_prepare_async(const uint64_t *handles, uint64_t *out, int n) {
@@ -224,6 +241,7 @@ NVN_API(nvnDeviceGetInteger) {
     if (hos_game.generation == HOS_SWITCH2) {   // the generation's own table, API version 231.39 included
         if (w >= sizeof devinfo_nvn2 / sizeof *devinfo_nvn2) rt_fatal("nvn: unsupported NVN 2 device property %#x", w);
         *out = devinfo_nvn2[w];
+        hos_mark_output(out, sizeof *out);
         NVN_LOG("DeviceGetInteger %#x -> %d", w, *out);
         return;
     }
@@ -232,6 +250,7 @@ NVN_API(nvnDeviceGetInteger) {
     // NVN 1's API version: 53.313 (what SDKs up to 10 build against; Raging Loop's SDK 7.3 checks it)
     if (w == NVN_DEVICE_INFO_API_MAJOR_VERSION) *out = 53;
     if (w == NVN_DEVICE_INFO_API_MINOR_VERSION) *out = 313;
+    hos_mark_output(out, sizeof *out);
     // Entries the table leaves at 0 are defaults, not measured values; list each asked enum once.
     static volatile uint32_t zero_seen[4];
     if (!devinfo[w] && !(__atomic_fetch_or(&zero_seen[w / 32], 1u << (w % 32), __ATOMIC_RELAXED) & (1u << (w % 32))))
@@ -516,6 +535,7 @@ NVN_API(nvnQueueFenceSync) {
     sync_t *s = arg_p(c, 1);
     __atomic_store_n(&s->fence, nvn_fence_last(), __ATOMIC_RELAXED);
     __atomic_store_n(&s->fenced, SYNC_QUEUED, __ATOMIC_RELEASE);
+    hos_mark_output(s, sizeof *s);
 }
 // void nvnQueueWaitSync(NVNqueue *q, const NVNsync *s): later commands of q wait on the GPU for the sync. Every sync
 // is a fence of the one host queue (QueueFenceSync) or a window acquire, both of work submitted before: the queue
@@ -646,6 +666,7 @@ static void sync_wait(Cpu *c, SyncSample *sample) {
         // A sync a command buffer fences (nvnCommandBufferFenceSync) is set when its batch completes: wait for that,
         // up to the timeout, in 100 us steps; one never fenced times out
         NVN_BLOCKING();
+        uint64_t next_check = 0;
         while (!(state = __atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE))) {
             if (b->fence_failed && b->fence_failed(0)) {
                 b->fence_done();   // publish work already known complete before reporting terminal failure
@@ -656,6 +677,16 @@ static void sync_wait(Cpu *c, SyncSample *sample) {
             }
             uint64_t elapsed = t0 ? kern_now_ns() - t0 : 0;
             if (elapsed >= timeout) { ret_x(c, NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); return; }
+            if (b->sync_wait_pending) {
+                const uint64_t now = plat_now_ns();
+                if (now >= next_check) {
+                    b->sync_wait_pending(s);
+                    next_check = now + 10000000;
+                    if (__atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE)) continue;
+                    elapsed = t0 ? kern_now_ns() - t0 : 0;
+                    if (elapsed >= timeout) { ret_x(c, NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); return; }
+                }
+            }
             uint64_t remaining = timeout - elapsed;
             plat_sleep_ns(remaining < 100000 ? remaining : 100000);
         }
@@ -723,6 +754,7 @@ NVN_API(nvnEventSignal) {
     uint32_t v = (uint32_t)arg_x(c, 2);
     if ((uint32_t)arg_x(c, 1) == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_fetch_add(e->val, v, __ATOMIC_RELEASE);
     else __atomic_store_n(e->val, v, __ATOMIC_RELEASE);
+    hos_mark_output((const void *)(uintptr_t)e->val, sizeof *e->val);
 }
 
 // ---------- Queue
@@ -771,11 +803,12 @@ NVN_API(nvnQueueFinalize) { ((queue_t *)arg_p(c, 0))->magic = 0; }
 NVN_API(nvnQueueGetError) {
     NVNqueueErrorInfo *info = arg_p(c, 1);
     if (info) memset(info, 0, sizeof *info);
+    hos_mark_output(info, sizeof *info);
     const GfxBackend *b = gfx_backend();
     ret_x(c, b->fence_failed && b->fence_failed(0) ? NVN_QUEUE_GET_ERROR_RESULT_GPU_ERROR_UNKNOWN
                                                    : NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR);
 }
-// void nvnQueueFlush(NVNqueue *q): submits are already handed to the back end
+// void nvnQueueFlush(NVNqueue *q): posting a submit already wakes the worker
 NVN_API(nvnQueueFlush) { (void)c; }
 // void nvnQueueFinish(NVNqueue *q)
 NVN_API(nvnQueueFinish) {

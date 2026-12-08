@@ -10,7 +10,7 @@ namespace cg {
 struct AstcTranscoder;
 // NULL with *why set when the device cannot run it
 AstcTranscoder *vk_astc_create(VkInstance inst, VkPhysicalDevice pd, VkDevice dev, uint32_t family,
-                               PFN_vkGetInstanceProcAddr gipa, const char **why);
+                               PFN_vkGetInstanceProcAddr gipa, VkPipelineCache cache, bool cache_only, const char **why, bool *permanent);
 void vk_astc_destroy(AstcTranscoder *a);   // after the GPU is idle
 // Records the decode of w x h x slices texels of bw x bh blocks (tight rows of blocks at src_off) into dst at 0
 int vk_astc_decode(AstcTranscoder *a, VkCommandBuffer cb, VkBuffer src, uint64_t src_off, uint64_t src_bytes, VkBuffer dst,

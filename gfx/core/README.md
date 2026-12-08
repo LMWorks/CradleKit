@@ -149,8 +149,8 @@ Three modes in the interface (`CgMemMode`, `CgCoreConfig.mem_mode`), chosen per 
 
 The readbacks (MIRROR, and IMPORT's pools that got a copy): a readback lands at the first observation of a fence at
 or past its batch's: `vk_wait`, `cg_core_fence_wait` and `cg_core_fence_done` (from whichever thread asks: hos's
-completion thread and the guest's waits), a staging ring allocation, a batch's start, an upload of pages it covers
-(which waits for it first, so the page goes up with the GPU's bytes in it) and a pool's removal. Newer CPU writes win:
+completion thread and the guest's waits), a staging ring allocation, a batch's start, an upload that needs the
+GPU bytes in guest memory, and a pool's removal. Newer CPU writes win:
 the guest's bytes under a readback are kept when it is recorded, and a byte that differs from them when the readback
 lands was stored by the CPU after the batch was recorded (the game wrote it without waiting for the batch, so in its
 order after the GPU's write) and keeps the CPU's value; the other bytes get the GPU's. Each guest word is merged with
@@ -162,13 +162,26 @@ counted (`CgCoreFrameStats.readbacks_dropped`) and logged. IMPORT's imported and
 GPU writes the guest pages; a CPU store after the submit and the GPU's write meet in the GPU's order, as on the
 console). hos/nvn copies a transfer into guest memory itself only with no GPU (`CORE_DEVICE=none`, gfx_fx.c); with
 one the core's readbacks or the guest pages carry it. A shader's stores into storage buffers in a CPU-visible copy are
-not read back.
+not read back into guest memory. When the encoder needs indices for geometry emulation or a storage descriptor
+from a stale copy, it stages the required bytes from that backing and waits for the part marker. A stale image
+handle used for write tracking is treated as unknown. A recorded CPU upload clears stale marks over its
+overwritten bytes.
 
-`CG_VK_READBACK_FAST` defaults to 1. Uploads look up pending writers by address and wait through the
-newest overlapping batch. The ordered readback owner keeps entries visible in the address index until
+The core logs the counts of skipped draws and dispatches once per 600 presented frames, across all submits in
+that window.
+
+`CG_VK_READBACK_FAST` defaults to 1. Uploads look up pending writers by address. When guest bytes
+are needed, the wait uses the newest part writing the intersecting bytes, or the batch marker when a
+part marker is unavailable. The ordered readback owner keeps entries visible in the address index until
 their guest bytes are merged. Fence observers and staging reuse still drain the covered entries before
 publishing completion or releasing their staging bytes. Full words use a byte mask and atomic
 compare-and-swap. Set `CG_VK_READBACK_FAST=0` to use the serialized scan and byte-by-byte merge.
+
+PS5 strict IMPORT can omit a copy-backed dirty run when successful queue submissions cover the
+whole run in the same buffer and guest bytes still match their readback baselines. Partial
+coverage merges and stages the entire run. A CPU fetch synchronizes with the newest overlapping
+readback. The exact-write journal has its own byte-range upload path. Desktop retains CPU
+merge before staging an overlap.
 
 `CG_VK_WRITEBACK_INCREMENTAL` defaults to 1. Stale color images in CPU-readable pools contribute to
 the write-back bitmap until write-back, restore, or removal. Pool edits recheck the affected images,
@@ -181,7 +194,7 @@ falls back to the OS collector. Use `--set WRITE_WATCH=os` to select it explicit
 `MARK_BITMAP=1` (the default) limits lifted marks to pages covered by GPU mappings and their preceding page. Bits stay set through
 unmaps. Pool registration publishes them before its first upload, which reads existing contents. Set
 `MARK_BITMAP=0` to mark every lifted store. Native code that writes GPU-visible guest memory must go through
-[hostmark](../../tools/softwatch/README.md) or publish explicit marks. Write-watch queries default to one per pool. Set
+[hostmark](../../tools/softwatch/README.md) or publish explicit marks. Set
 `CgCoreConfig.written_span_gap_bytes` (HOS `CORE_SPAN_GAP_MB`, in MiB, default 0) to combine nearby pools
 when the host collector supports span queries. A span query journals pages in pool gaps until a pool consumes them.
 
@@ -195,6 +208,11 @@ reports per-frame statistics in 120-frame windows. This includes submit phase ti
 OS and software collector calls and range bytes (excluding the two audit-only queries), vertex layout rebuilds,
 resolved and changed streams, and Vulkan vertex bind calls. It samples Windows CPU time for the guest main thread
 and the sum of live guest threads every 120 presents.
+
+Submit profiling also reports Vulkan upload batches, pools queried by those batches, and bytes staged from
+watch results over the 120-present profile window. With `CG_WAIT_PROFILE=1` the existing per-present upload
+detail line includes the same counters. A shared query counts each covered pool once in its batch. Initial,
+untracked fallback and explicit uploads are excluded from watch-result bytes.
 
 The submit profile attributes program mutex acquisitions to their lookup or lock site. Layout rebuild causes
 are exclusive in precedence order: reset, shader input mask, changed vertex state, identical state record,
@@ -220,7 +238,6 @@ completion observation is a part sequence. An unavailable field is zero. Phases 
 upload, prepare, encode and submit respectively. The phase outside a core submit is listed separately.
 The upload records list counts and total nanoseconds for each site inside the exclusive upload phase.
 The readback merge can occur within staging allocation, so its time can also appear there.
-
 HOS `nvn: sync detail` wait records (`W`) contain the NVNsync address, start and elapsed time, timeout,
 target, newest and completed tickets, guest thread handle and entry, guest return address, initial and
 final sync states, result, and time to observe publication, observe the fence, wait through the back end,
@@ -232,8 +249,8 @@ Set-0 statistics count all buffer writes, repeats of the previous payload at the
 current command buffer, and whole pushes or allocated sets that match. Update statistics cover scheduled
 `CG_REC_UPDATE` copies and staged readbacks. A group is eligible when consecutive copies share one destination
 buffer, staging lap and command buffer and no barrier intervenes. The handle counts cover word loads and physical
-pool searches for scheduler and encoder handle reads. A same-pool hit is a search returning the same pool as the
-preceding handle search in that phase of the batch.
+binary pool searches for scheduler and encoder handle reads. A same-pool observation counts a lookup returning
+the same pool as the preceding handle lookup in that phase, including cached range hits.
 
 Part statistics include recorded work and the largest part's work and encode time in each frame. A work unit is a
 successful draw or dispatch, as used by the split policy. The profiler counts cuts between passes, restarts within
@@ -242,8 +259,9 @@ and leave staging flushes in place. First-queue time measures from the start of 
 first queue submit. GPU gaps use the existing timestamps for adjacent parts of the same batch where available.
 
 `CG_VK_PUSH_SET0_DELTA` defaults to 1. For graphics push descriptors, set 0 updates keep
-matching single-buffer bindings within a command buffer and pipeline layout. The encoder still
-resolves descriptors and stages their data before comparing payloads. The submit profile reports the
+matching single-buffer bindings within a command buffer and pipeline layout. The encoder resolves payloads
+and stages data before comparing them. On PS5 it builds Vulkan writes only for
+the surviving bindings and reuses validated guest uniform buffer ranges. The submit profile reports the
 original push count and write count alongside `set0_pushes_emitted` and `set0_push_writes_emitted`.
 Set the switch to 0 to record full updates.
 
@@ -256,14 +274,13 @@ and `stage_emu_gs` divide successful temporary allocations by caller. The profil
 classification, shared bindings, actual zeroed bytes and the top misses by program, stage, bank and offset.
 
 The staging allocation fast path (`CG_VK_STAGING_FAST`) and batched mirror copies (`CG_VK_MIRROR_BATCH`) are on
-by default. Set either to `0` to disable that optimization. Both `CG_VK_SUBMIT_FAST_PATH` and
-`CG_VK_VERTEX_BINDING_CACHE` default to 0. Set `CG_VK_SUBMIT_FAST_PATH=1` to reuse resolved programs during
-submit and use masks for uniform buffer alignment. Command-buffer high-water logging uses the reuse poll with
-`CG_CORE_SUBMIT_PROFILE` or `CG_VK_WAIT_STATS` enabled (both off by default). Set `CG_VK_VERTEX_BINDING_CACHE=1`
-to group adjacent changed stream bindings and cache vertex input limit checks. With it off, buffer changes
-rebuild the vertex layout, limit checks run on every draw and active streams are bound individually when binding
-is needed. Program changes with the same vertex input mask still reuse the current layout when vertex state
-is unchanged.
+by default. Set either to `0` to disable that optimization. Command-buffer high-water logging uses the reuse poll
+with `CG_CORE_SUBMIT_PROFILE` or `CG_VK_WAIT_STATS` enabled (both off by default).
+
+PS5 filters draw reads for transfer hoisting, reuses decoded attachment records and keeps
+vertex binding, program and pool lookup state within its existing lifetimes. Strict IMPORT
+prepares dirty image slots on demand and replays only the descriptor bindings affected by
+a slot change. The submit profile counts the work these paths avoided.
 
 `CG_CORE_ASYNC_PROFILE=1` reports submission ticket timing and guest submit, sync, readback and acquire
 latencies every 120 presents. It defaults to off. GPU completion is timed at the first CPU observation of the
@@ -272,12 +289,52 @@ timeline. The profile records command-buffer end and driver submit separately.
 Command-buffer end and queue submission use one FIFO worker by default in MIRROR mode.
 Set `CG_VK_ASYNC_SUBMIT=0` to submit inline.
 NVN translation, guest-memory reads, uploads and Vulkan command encoding still run on the submitting thread.
-Presents and direct queue users wait until the earlier commands have been submitted. The FIFO bounds CPU
-handoff to eight pending parts. Command and staging retirement use GPU completion markers, as do batch descriptor
-pools and versioned guest mappings. The async profile reports age at worker pickup and time waiting for a full FIFO
-or draining it. The submit-phase profile attributes driver time and first queue entry for inline parts only.
+PS5 strict IMPORT records inline and issues parts asynchronously by default.
+
+NVN queue submission makes work eligible to execute. It gives the CPU no completion or snapshot of buffer
+contents. A guest that needs the old value must keep those bytes available until the GPU has consumed them,
+typically by waiting for an NVN sync or by using a different range. CPU-cached guest mappings still follow
+NVN's mapped-range flush and invalidate rules. The worker acquires the posted part after the producer's
+release. Vulkan submission orders those earlier host writes before device access. Access through the original
+imported pointer relies on the platform's coherence for that mapping. An unsynchronized overwrite can change
+what the GPU sees with either submission path. Delaying issue
+can make such a race easier to hit. Raw CPU loads of GPU-written bytes also require guest synchronization.
+
+`nvnQueueFlush` returns immediately because posting work already wakes the worker. Presents and direct
+queue users wait for earlier work to reach the queue. PS5 copies against direct imported buffers
+follow the guest's NVN fence ordering. The memcpy fast path checks for renderer-managed image
+writebacks and copied-buffer readbacks. These accesses take submit ordering. A fast copy holds an
+epoch until its bytes and software marks are published. Image writeback drains copies from before
+ownership became visible, then collects marks before merging guest and GPU pixels. Strict IMPORT
+keeps the image ownership index incremental so fast copies can see it during recording.
+Texture transfers keep their range checks and virtual texture mappings resolve under submit ordering.
+Buffer bindings and backing still live through GPU completion.
+
+Imported GPU writes retain their physical ranges through command completion. CPU payload reads
+wait for the latest intersecting writer, and image preparation checks the mip and layer ranges it
+will read. Owned image writeback submits a recording writer when necessary and orders its copy and
+host write under the readback fence. Guest-synchronized memcpy resolves renderer-owned images and
+pending readbacks directly, while explicit CPU invalidation also waits for imported buffer writers.
+With `CG_VK_IMPORT_STATS=1`, memcpy totals sample one in 64 calls and report guest return addresses ranked by sampled wait time. The slowest locked sample for each reports the copy spans and the first
+intersecting image-owned physical span for each operand when available.
+
+`CG_VK_ASYNC_SUBMIT_DEPTH` sets the PS5 strict IMPORT CPU FIFO depth from 1 through 24, including work the worker is issuing.
+The default is 8. Command and staging retirement use GPU completion markers, as do batch descriptor pools
+and versioned guest mappings. The async profile reports age at worker pickup, separate full and drain
+waits, and their combined producer time in total and per present. The submit-phase profile attributes driver time and first queue entry for inline parts only.
+PS5 strict IMPORT descriptor writes drain the FIFO through the last queued part that bound the destination
+set. Desktop drains the full FIFO before descriptor replay. The submit profile reports
+targeted and full recorder waits, bypassed FIFO work, GPU rotation waits, and the number and reason of
+readback overlaps every 120 presents. `CG_WAIT_PROFILE=1` includes individual wait timings. For
+recorder drains, the target, latest, and completed fields are FIFO work indices.
 Diagnostic frame dumps, staging flushes that immediately need queue idle, and HOS with `CORE_GPU_ORDER=0`
-use inline submission. Imported guest memory also uses inline submission.
+use inline submission. Strict IMPORT on PS5 issues parts asynchronously by default. Set
+`CG_VK_ASYNC_IMPORT_PARTS=0` to issue inline. Other platforms retain their existing defaults.
+Encoding stays inline. The worker uses the same ordered FIFO and publishes issue only after the
+driver accepts a part. Guest waits and resource reuse still require the GPU markers. The retirement
+deadline (`CG_VK_RETIRE_TIMEOUT_MS`, default 2000) also bounds lack of progress in the strict IMPORT
+issue FIFO. A stalled worker or rejected submission leaves its live resources quarantined. Strict
+IMPORT issue-worker counts and wall time are in the periodic `import reasons` line.
 
 `CG_VK_ASYNC_ENCODE=1` moves attachment preparation and encoding of eligible MIRROR batches onto the same
 ordered worker. It defaults to off and can be used independently of `CG_VK_ASYNC_SUBMIT`. The producer builds
@@ -333,6 +390,120 @@ with all four host and device bits) and lavapipe (a CPU device, one such heap) t
 (discrete, a heap of its own) keeps MIRROR. hos/nvn: `CORE_MEM=mirror|import` forces a mode (the A/B), `CORE_MEM_PLACED=0`
 (`CgCoreConfig.mem_no_placed`) keeps IMPORT to host-pointer imports. The core's start line names the mode and why;
 `cg_core_mem_info` gives it and the pools by kind.
+
+PS5 uses ordinary host-pointer IMPORT for CPU-visible buffer pools. Texture-only pools can remain
+image storage, and GPU-only pools retain device storage. The VM checks the pool payload and its
+aligned host span before RADV binds its pages. A failed eligible import stops submission and
+logs the range and cause.
+
+Imported buffer contents are read directly by the GPU. The independent image refresh merges
+physical page ranges and fans every consumed mark out to overlapping cached images. Buffer
+commands with known write ranges also invalidate affected subresources. When guest memory changes under
+a rendered mip and layer, writeback preserves marked guest pages and exact buffer-write ranges, copies
+the surviving GPU contents, then uploads the merged result. Imprecise shader writes only invalidate
+guest-owned storage. Writeback includes the closure of physical aliases and processes them in render
+order, including before a virtual remap. In-pass sampling refreshes dirty backing before the consuming draw.
+
+Possible storage-buffer writes use the bound byte range and the shader's proven index bounds.
+Storage texel writes use the resolved writable view. A dynamic handle can reach the registered
+writable texel views. Only an unbounded physical pointer write can reach every imported pool.
+A submission part appends physical writes to a bounded tail and coalesces sorted runs for
+visibility. Reads check those runs and the remaining tail, and submission seals one exact union.
+The recording directory holds up to 16 runs. Consolidation sorts only the bounded suffix, then
+merges it into the existing sorted union using up to 60 KiB of reusable scratch. A bounded cache
+skips repeated byte ranges within one part while the image layout, ownership and freshness
+generations match. Maximum-end trees prune contiguous and split image subtrees that cannot overlap. A small cache of physical address
+gaps skips image lookups while still publishing visibility ranges. Image creation, remap and
+eviction invalidate the gaps. Cached views validate speculative changes on demand after the writer
+completes. Strict IMPORT defers both newly registered and dirty images to their next possible
+reader. A resolved reader checks its pending views. An unresolved reader checks all candidates.
+Geometry pre-stepping defers to the ordinary draw path while images are pending. A handle word
+with a possible pending readback is unknown during no-wait preflight. The recording path closes
+and drains the applicable readback before resolving the handle outside rendering. Uploads drain
+overlapping copied-buffer readbacks before accessing guest backing. Shader buffer output that intersects
+owned texels first materializes the affected ownership records.
+Unchanged mip bytes skip staging. A single-level, single-layer pitch image can take an ordered
+Vulkan copy directly from its import when its writer is still recording and the image has
+no renderer-owned subresources. When a guest-backed, single-layer block-linear 2D mip has an
+in-flight writer, the built-in detile shader gathers GOB words into reusable device-local scratch.
+The ordered copy handles BC blocks and sub-word rows. Mips without pending writers still use the
+existing staging path. Renderer-owned mips retain their merge rules, and explicit CPU reads wait
+for visibility. Watch diagnostics leave the same GPU detile path active.
+The periodic frame line reports uploads by cause.
+
+Set `CG_VK_IMPORT_STATS=1` (default off) for periodic import and CPU wait totals. On strict IMPORT,
+use `CG_CORE_SUBMIT_PROFILE=1` as well to enable diagnostic pool-use estimation and per-pool totals.
+Reporting frames include the submit front half and its pass builder, present acquisition and queue
+issue, eviction scan and drain, and an estimate of time outside the named encode scopes. The HOS
+line reports a per-frame sample of mutex wait. Its 600-frame memcpy caller table ranks sampled
+mutex time by native thread ID and guest return address. The caller amounts are sampled and
+bounded by the table's capacity. They are thread time and can overlap the renderer's wall time.
+
+PS5 strict IMPORT uses coarse pool writer sequences by default. A periodically recorded exact probe
+promotes a pool when a read proves finer tracking could avoid a part cut. The earlier coarse sequence
+remains valid through its GPU completion. The ledger caps retained interval buffers and temporary
+growth at 3 MiB, falling back to a conservative sequence on pressure. Set `CG_VK_COARSE_LEDGER=0`
+for the uncapped exact ledger used by other configurations.
+
+PS5 strict IMPORT batches normal image eviction scans and waits until at least 1 MiB of idle
+images can be reclaimed before draining the queue. The budget and immediate allocation-pressure
+reclaim are unchanged. Set `CG_VK_IMPORT_EVICT_BATCHING=0` to use the original scan policy.
+
+IMPORT stats log ledger decisions every 240 presents. Pending dependencies can already be complete
+at the driver poll. The sampled possible extra cuts compare only fully tracked probes, and the cuts
+counter records the actual cuts. The same cadence reports one frame of eager-writeback observations.
+Fence rows sample the batch completion points, including the tails that publish events and reports.
+Explicit-read and GPU-alias rows sample observed backing accesses. Bytes are unique physical storage
+footprints at each point, including layout padding, and jobs are distinct owned mip and layer records.
+Direct, tiled, and CPU labels describe candidate copy routes. The observation issues no copies.
+The strict IMPORT CPU report includes backend wall time, image preparation, hashing and writer waits.
+The GPU total is harvested from completed command parts. The writer report counts timed parts,
+including those from earlier batches. `CG_VK_PASS_PROF` also times strict IMPORT detile and transfer.
+`import reasons` attributes cuts and actual waits to their caller on each reporting frame, including
+speculative, exact, mixed and ownership image paths. It also reports tiled mips, scratch bytes and
+capacity, and how many tiled mips used padded rows or came from exact invalidations.
+Its companion detail line charges time to the innermost measured category. Recording and descriptor
+fetches are timed on roughly one in sixteen draw and dispatch records of the logged frame. The
+writer line independently samples about one in 64 writer publications, including those outside the
+draw loop, and attributes nested image lookup and fan-out to a separate bucket. Run sort and merge,
+submission phases, waits, marks, image sync and pool-use estimation are timed across the logged
+frame. Capacity reports cover retained intervals, merge scratch and tree storage. Tree visits count
+search work. Trees only rebuild after the image index changes, and reuse capacity. The writer line
+reports tree rebuilds and capacity growth, entries passed to sorting, word visibility cache hits and
+misses, and direct image copies. The first image cut on a profiled frame identifies an upload or
+ownership writeback. The work line also reports exact interval growth copies and sealed entries,
+handle reads and pool hint hits, inline and total descriptor reads, recovered descriptor hits,
+and command parts and logical batches.
+
+CPU encoder fetches wait for covering part markers and for overlapping copy readbacks to merge.
+Transfers and bound storage writes track direct backing, including placed buffers and overlapping
+imports. Imported handles can read a uniform word if no pending GPU writer can reach it. The
+per-part cache stores that visibility decision. The encoder still reads the live bytes, and
+overlapping GPU write publication invalidates the decision. If an encoder fetch needs the recording
+part's results, it submits that part first.
+
+`CG_DIAG_POOLS=1` enables Vulkan pool diagnostics (default off). Each physical pool registration logs its
+guest address and size, requested and selected modes, buffer backing, and the host-import result or rejection reason.
+Virtual pools resolve through physical registrations. In MIRROR, `host-import=candidate` means the allocator's
+read-only eligibility checks, the host-pointer memory-type query and the external buffer's bind requirements passed.
+The check creates and destroys an unbound Vulkan buffer without device-memory allocation, GPU pinning, page protection
+changes or submission.
+
+Pool traffic reports carry cumulative byte and wait counters for that registration. Initial materialization copies have
+their own counter. `mirror-bytes` counts buffer refreshes, including exact writes. Overlap events name the upload pool
+and the pending readback's intersecting range. The wait counters cover CPU waits for those overlaps. GPU ordering
+that avoids a CPU wait leaves the counters unchanged. Every 120 batches and at shutdown, the report includes
+up to eight changed pools, prioritizing pools with overlap waits, then mirror bytes copied in that window.
+Individual overlap messages are limited to eight per window. Pool removal requests log final traffic. The totals count held imported
+pool bytes and rounded span bytes, including any spares, and current and peak dedicated allocations for imported or
+placed pools. The PS5 allocator reports the count of unique backing units held by live imports.
+
+`CG_DIAG_WATCH_RANGES=1` reports dirty queries and image upload activity every 120 presents.
+It prints class totals and up to eight ranges. Image cadence compares staged texels at each mip.
+The diagnostic is off by default.
+
+Sampling block-linear storage directly in translated shaders is a separate option. It would
+require handling filtering, mip selection, image formats and image operations for those descriptors.
 
 How a pool is backed (vk_mem.cpp), first that works:
 
@@ -607,7 +778,11 @@ what a prebuild can hand over. A program whose build took a process down is neve
   core then takes as its cache dir. `--ps5` applies the console's driver preset (`gfx/driver/preset_ps5.txt`: the
   driver switches, `MESA_SHADER_CACHE_DIR=<out-dir>/mesa-cache`, the 4 GB limit) and `MESA_DISK_CACHE_DATABASE=1`,
   the console's format. It runs the prebuild in a child process and starts it again when it dies, the fault tables
-  naming what it was building. `x_core_prebuild list` says what a manifest holds.
+  naming what it was building. A PS5 build with `--pipelines` also adds the indirect normalizer and IMPORT detiler
+  to the target cache. Use `--builtins-only --once` with `--pipelines` to refresh just these helpers in an existing
+  cache. Use the same residency setting and driver preset when preparing and using the cache. A second
+  `--builtins-only --once` run with `CG_VK_CACHE_ONLY=1` checks that the target driver can load both helpers
+  without compiling. `x_core_prebuild list` says what a manifest holds.
 - Stage files are checked against their keys when recorded, copied, and loaded. To make a clean copy of a
   recording, run `x_core_prebuild sanitize <manifest> <out-dir> [<stage-hash>...]`. It drops programs with
   missing or mismatching stages, programs referring to any explicitly listed stage hashes, and their draws.
@@ -894,11 +1069,13 @@ nonzero instance counts.
 Set the diagnostic to `2` for per-draw checkpoints.
 
 Set `CG_VK_SHADER_BOUNDS=1` before starting the process to enable additional shader storage, descriptor-index and
-guest-address alignment checks. It is off by default. It reserves the last pooled texture slot as a stand-in for out-of-range reads and drops
-out-of-range writes. With the checks enabled, `CG_VK_DEVICE_DIAG=1` or `CG_CORE_SUBMIT_PROFILE=1` also samples
-rejected accesses on devices with buffer device addresses and stage atomics. The first completed sample per class
-logs the shader, pass and address. Storage samples encode the shader's storage descriptor ordinal and byte offset. Counts are capped per
-batch, and an in-flight batch may be unavailable after a device loss.
+guest-address alignment checks on hosts other than PS5, where the checks are always enabled. The checks reserve the
+last pooled texture slot for out-of-range reads and drop out-of-range writes. PS5 samples rejected accesses
+with `CG_VK_SHADER_ACCESS_DIAG=1` (default off). On desktop, submit profiling or device diagnostics enable
+sampling with shader bounds checks. Sampling requires buffer device addresses and stage atomics and changes
+the shader translation profile and pipeline cache keys.
+The first completed sample per class logs the shader, pass and address. Storage samples encode the shader's storage
+descriptor ordinal and byte offset. Counts are capped per batch, and an in-flight batch may be unavailable after a device loss.
 
 `CG_VK_WAIT_STATS=1` reports calls to the recorder's Vulkan timeline wait every 60 presents, with elapsed time by
 reason. The counts include waits whose fences had already completed. The profiler is off by default.
@@ -1053,3 +1230,11 @@ extent, VkFormat, sample count, and the submitted Vulkan load/store enums. The w
 most 1,024 keys per reason and counts attachment events that exceeded this limit separately.
 The counters measure Vulkan command recording. Metal encoder transitions internal to the driver and
 physical memory traffic require a driver capture.
+
+### Vulkan retirement deadline
+
+`CG_VK_RETIRE_TIMEOUT_MS` sets the positive millisecond budget in PS5 strict IMPORT for a GPU completion
+marker to make progress. The default is 2000. Guest timed waits keep their original deadline.
+Recovery from a failed queued part waits for the previous part's marker before signaling the discarded part. A failed retirement wait marks the back end
+terminal and preserves work without proven completion. On PS5 the process logs
+the failure and exits with nonzero status.

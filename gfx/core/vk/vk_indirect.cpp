@@ -6,9 +6,12 @@
 
 namespace cg {
 
-struct IndirectParams { uint32_t offset, stride, words, draws, count_offset, has_count, write_count; };
+struct IndirectParams {
+    uint32_t offset, stride, words, draws, count_offset, has_count, write_count;
+    uint32_t check_index, index_limit, dispatch_x, dispatch_y, dispatch_z;
+};
 
-static bool indirect_init(Vk *v) {
+bool vk_indirect_init(Vk *v) {
     if (v->indirect_init) return v->indirect_pipeline != VK_NULL_HANDLE;
     v->indirect_init = true;
     VkDescriptorSetLayoutBinding bindings[3];
@@ -27,7 +30,7 @@ static bool indirect_init(Vk *v) {
     VkPipelineShaderStageCreateInfo stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
                                               VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr};
     VkComputePipelineCreateInfo pipeline = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0, stage, v->indirect_layout};
-    const VkResult result = vkCreateComputePipelines(v->dev, VK_NULL_HANDLE, 1, &pipeline, nullptr, &v->indirect_pipeline);
+    const VkResult result = vkCreateComputePipelines(v->dev, v->pcache, 1, &pipeline, nullptr, &v->indirect_pipeline);
     vkDestroyShaderModule(v->dev, mod, nullptr);
     return result == VK_SUCCESS;
 }
@@ -38,6 +41,7 @@ static bool input_range(Vk *v, uint64_t address, uint64_t bytes, VkDescriptorBuf
     const uint64_t offset = address - pool->addr, alignment = v->props.limits.minStorageBufferOffsetAlignment;
     const uint64_t start = offset & ~(alignment - 1), prefix = offset - start;
     if ((offset & 3) || prefix + bytes > v->props.limits.maxStorageBufferRange) return false;
+    if (v->observe_images) vk_img_observe(v, 1u << IMG_OBS_GPU, address, bytes);
     *word_offset = (uint32_t)(prefix / 4);
     *info = {pool->buf, start, prefix + bytes};
     return true;
@@ -55,14 +59,17 @@ static VkDescriptorBufferInfo indirect_output(Vk *v, VkDeviceSize bytes) {
     }
     Frame::IndirectBuffer b{};
     b.size = std::max<VkDeviceSize>(65536, bytes), b.used = bytes;
-    b.buf = vk_buffer(v, b.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+    b.buf = vk_buffer(v, b.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &b.allocation);
     if (b.buf) frame.indirect.push_back(b);
     return {b.buf, 0, bytes};
 }
 
 IndirectDraws vk_normalize_indirect(Vk *v, VkCommandBuffer cb, uint64_t args, uint32_t draws, uint32_t stride,
-                                   uint32_t bytes, uint64_t count) {
+                                   uint32_t bytes, uint64_t count, uint32_t index_limit, bool dispatch) {
+    ImportDetailScope timing(v->batch, IF_INDIRECT_NORMALIZE);
+    if (v->batch) v->batch->import_count(IF_INDIRECT_CHECKS);
     const uint64_t span = indirect_span(draws, stride, bytes);
     const uint32_t output_stride = std::max(bytes, 12u);
     const bool counted = count && v->has_draw_indirect_count &&
@@ -70,8 +77,18 @@ IndirectDraws vk_normalize_indirect(Vk *v, VkCommandBuffer cb, uint64_t args, ui
     const uint32_t count_bytes = counted ? sizeof(uint32_t) : 0;
     const uint64_t output_bytes = (uint64_t)draws * output_stride + count_bytes;
     if (!span || (draws > 1 && !v->multi_draw_indirect) || draws > v->props.limits.maxDrawIndirectCount ||
-        output_bytes > v->props.limits.maxStorageBufferRange || !indirect_init(v)) return {};
+        output_bytes > v->props.limits.maxStorageBufferRange || !vk_indirect_init(v)) return {};
     IndirectParams push = {0, (stride ? stride : bytes) / 4, bytes / 4, draws, 0, count != 0, counted};
+#ifdef __PROSPERO__
+    push.check_index = bytes == sizeof(VkDrawIndexedIndirectCommand);
+    push.index_limit = index_limit;
+#else
+    (void)index_limit;
+#endif
+    if (dispatch) {
+        const auto &limit = v->props.limits.maxComputeWorkGroupCount;
+        push.dispatch_x = limit[0], push.dispatch_y = limit[1], push.dispatch_z = limit[2];
+    }
     VkDescriptorBufferInfo info[3];
     if (!input_range(v, args, span, &info[0], &push.offset)) return {};
     info[1] = info[0];

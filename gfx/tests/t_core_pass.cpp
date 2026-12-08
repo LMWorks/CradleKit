@@ -214,6 +214,51 @@ void rule2_hoist() {
     T_EQ_U64(d.passes[1].load[0], LOAD_LOAD);
 }
 
+void unknown_vertex_input() {
+    CgImage a = image(RT, 64, 64);
+    start();
+    program(6);   // No reflection for this program.
+    targets(&a);
+    vertex_setup(RT2, 64, 4);
+    auto *attr = (CgRecVattr *)cg_rec_put(&w, CG_REC_VATTR, sizeof(CgRecVattr));
+    attr->first = 0, attr->n = 1;   // Leave stream zero used only by location 20.
+    attr = (CgRecVattr *)cg_rec_put(&w, CG_REC_VATTR, sizeof(CgRecVattr));
+    attr->first = 20, attr->n = 1, attr->a[0] = CgVattr{0x25, 0, 0};
+    draw();
+    update(RT2, 4);
+    draw();
+    Schedule s = run();
+    T_EQ_U64(s.hoisted, 0);
+    T_EQ_U64(s.splits_dep, 1);
+    T_EQ_U64(s.passes.size(), 2);
+}
+
+void buffer_image_slice_hazards() {
+    CgImage a = image(RT, 16, 1);
+    for (int64_t stride : {0, 4096, 4097}) {
+        const uint64_t next_slice = stride ? stride : 64;
+        for (bool to_image : {true, false}) {
+            start();
+            program();
+            targets(&a);
+            if (!to_image) ubo(RT2 + next_slice, 64);
+            draw();
+            auto *copy = (CgRecCopyBufImage *)cg_rec_put(&w, to_image ? CG_REC_COPY_B2I : CG_REC_COPY_I2B,
+                                                       sizeof(CgRecCopyBufImage));
+            copy->buf = to_image ? RT - next_slice : RT2;
+            copy->img = image(TEX, 32, 1, 0x41);
+            copy->img.layers = 2;
+            copy->r = CgRegion{0, 0, 0, 32, 1, 2};
+            copy->row_stride = 64, copy->img_stride = stride;
+            draw();
+            Schedule s = run();
+            T_EQ_U64(s.hoisted, 0);
+            T_EQ_U64(s.splits_dep, 1);
+            T_EQ_U64(s.passes.size(), 2);
+        }
+    }
+}
+
 // Rule 3: byte exactness. An update one byte past a read range is hoisted; one touching its last byte is not.
 void rule3_exact() {
     CgImage a = image(RT, 64, 64);
@@ -906,6 +951,8 @@ int main(void) {
     rule1_change();
     late_transfer();
     rule2_hoist();
+    unknown_vertex_input();
+    buffer_image_slice_hazards();
     rule3_exact();
     indirect_arguments();
     rule4_clear();

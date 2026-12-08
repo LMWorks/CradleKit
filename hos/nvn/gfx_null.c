@@ -211,7 +211,10 @@ const GfxBackend gfx_null_backend = {
     .dump_request = null_nothing,
 };
 
-// Without a window (no Vulkan back end linked): the display's rate, and nothing to release at exit. A window back end
-// replaces both (strong definitions).
+// A window back end can override display timing and coordinate its exit with the renderer.
 __attribute__((weak)) double gfx_window_refresh_hz(void) { return 60.0; }
-__attribute__((weak)) void gfx_exit_release(void) {}
+__attribute__((weak)) void gfx_exit_release(void) {
+    const GfxBackend *b = gfx_backend();
+    if (b->exit_wait) b->exit_wait();
+    if (b->exit_release) b->exit_release();
+}

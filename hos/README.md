@@ -185,6 +185,10 @@ overlapping threads. The payloads are hexadecimal:
 - Guest acquire, present, sync and submit entry events carry the lifted return
   address in `a`. Acquire deadline and wake carry the deadline in `a` and the
   image index in `b`. Acquire end follows re-entry to the guest core.
+- `present_core_begin` and `present_end` bracket reacquiring the guest core
+  after present callbacks. Both carry the guest frame number in `a`. On PS5,
+  `flip_wait_begin` carries the requested flip in `a`. `flip_wait_end` carries
+  the observed flip in `a` and the Vulkan result in `b`.
 - Match `submit_wait`, `submit_owner` and `submit_release` by host TID and
   site. Pending operation pairs carry bytes and resource ID. Encode end
   carries recording bytes and submit ticket. Readback and invalidation carry
@@ -193,6 +197,10 @@ overlapping threads. The payloads are hexadecimal:
   worker and waiting thread. File read pairs give offset and byte count
   requested or returned. Negative results appear as two's-complement values.
   RomFS request spans carry the logical handle and byte count.
+
+Set the title's prefixed `SVC_SLOW=1` to log guest SVCs taking at least
+100 ms. It is off by default. The line has timestamps on the hitch clock,
+both thread IDs, the guest call site, input registers x0–x3 and output x0.
 
 For gaps between recorded calls on Windows, use the host TIDs and timestamps
 with a scheduling, sampled-stack, file I/O and hard-fault ETW recording.
@@ -260,3 +268,11 @@ rectangles. For NVN2 evaluate calls they also show the scene color, depth, motio
 input/output rectangles with the selected upscale path. On a guest shader-based upscale path,
 NVN exposes the render targets and viewport state; it has no player or motion-vector labels for
 those shader resources.
+
+
+### PS5 guest memory
+
+PS5 HOS uses the shared platform window and requires a full zero-based lift with software store
+marks. `MARK_BITMAP` defaults to `1` and gates lifted marks on GPU-visible mappings. Set it to `0`
+to publish marks for every lifted store. Native HOS producers publish dirty ranges at completion.
+CPU-visible buffer pools use ordinary IMPORT.

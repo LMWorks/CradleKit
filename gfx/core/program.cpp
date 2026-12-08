@@ -621,23 +621,19 @@ void programs_summaries(Programs *ps, std::vector<const ProgramSummary *> &out, 
     plat_mutex_unlock(&ps->m);
 }
 
-Program *programs_get(Programs *ps, uint32_t id, SubmitMetric caller) {
+Program *programs_get(Programs *ps, uint32_t id, SubmitMetric caller, bool *retained) {
     program_lock(ps, caller);
     const uint32_t index = id & 0x7fffffffu;
     const auto &list = id & 0x80000000u ? ps->variants : ps->list;
     Program *p = index < list.size() ? list[index] : nullptr;
+    if (retained) *retained = p && id == index && ps->sums[index];
     plat_mutex_unlock(&ps->m);
     return p;
 }
 
-const bool submit_fast_path = [] {
-    const char *env = getenv("CG_VK_SUBMIT_FAST_PATH");
-    return env && atoi(env) != 0;
-}();
-
 int programs_ready(Programs *ps, Program *p, int sync) {
     if (!p) return 0;
-    if (!submit_fast_path) p = programs_get(ps, p->id, SM_LOOKUP_READY);
+    if (!ps5_submit_optimizations) p = programs_get(ps, p->id, SM_LOOKUP_READY);
     int st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
     if (st == PROG_READY) return 1;
     if (st == PROG_FAILED || (!sync && !p->temporary && !p->restore)) return 0;

@@ -17,17 +17,20 @@ struct AstcTranscoder {
 };
 
 AstcTranscoder *vk_astc_create(VkInstance inst, VkPhysicalDevice pd, VkDevice dev, uint32_t family,
-                               PFN_vkGetInstanceProcAddr gipa, const char **why) {
+                               PFN_vkGetInstanceProcAddr gipa, VkPipelineCache cache, bool cache_only, const char **why, bool *permanent) {
     CgPostDeviceDesc d;
     memset(&d, 0, sizeof d);
     d.instance = inst, d.physical_device = pd, d.device = dev, d.queue_family = family;
     d.get_instance_proc_addr = gipa, d.api_version = VK_API_VERSION_1_3;
+    d.pipeline_cache = cache;
+    d.cache_only = cache_only;
     CgPostContext *ctx = nullptr;
     CgTranscoder *t = nullptr;
     CgResult r = cg_post_context_create(&d, &ctx);
     if (r == CG_OK) r = cg_transcoder_create(ctx, &t);
     if (r != CG_OK) {
         *why = cg_result_name(r);
+        *permanent = r == CG_ERR_INVALID || r == CG_ERR_UNSUPPORTED;
         if (ctx) cg_post_context_destroy(ctx);
         return nullptr;
     }

@@ -11,6 +11,7 @@
 #include "vk_vertex.h"
 #include "vk_snapshot.h"
 #include <algorithm>
+#include <numeric>
 #include <atomic>
 #include <bit>
 #include <memory>
@@ -2949,39 +2950,52 @@ void transfer(Enc &e, const CgRecHdr *h) {
         Img *im = vk_img_get(v, &c->img, 0);
         VkBuffer b;
         VkDeviceSize off;
-        FormatInfo f = format_info(c->img.format);
-        if (!im || im->astc_bw || !f.bpb || c->r.w <= 0 || !buf_of(v, c->buf, 1, &b, &off)) {
+        const FormatInfo f = format_info(c->img.format);
+        const auto footprint = buffer_image_footprint(*c, f);
+        if (!im || im->astc_bw || !footprint.bytes || !buf_of(v, c->buf, footprint.bytes, &b, &off)) {
             e.unsupported++;
             break;
         }
+        const uint32_t level = c->view.base_level, slices = std::max(1, c->r.d);
+        const int is3d = c->img.target == 2;
+        const uint32_t first = (is3d ? 0 : c->view.base_layer) + (uint32_t)c->r.z;
         vk_img_prepare(v, e.cb, im);
-        uint32_t layer0 = c->view.base_layer, level = c->view.base_level;
-        int is3d = c->img.target == 2;
-        uint32_t rowlen = c->row_stride > 0 ? (uint32_t)(c->row_stride / f.bpb * f.bw) : 0;
-        uint32_t imgh = c->img_stride > 0 && c->row_stride > 0 ? (uint32_t)(c->img_stride / c->row_stride * f.bh) : 0;
-        if (off % 4 || off % f.bpb) {
-            // Vulkan wants the source offset a multiple of the texel (block) size, NVN does not (Unity's texture
-            // uploads start at any byte of its ring): the rows go through the staging ring first
-            uint64_t rb = c->row_stride > 0 ? (uint64_t)c->row_stride : (uint64_t)((c->r.w + f.bw - 1) / f.bw) * f.bpb;
-            uint64_t slice_rows = (uint64_t)((c->r.h > 0 ? c->r.h : 1) + f.bh - 1) / f.bh;
-            uint64_t depth = (uint64_t)(c->r.d > 0 ? c->r.d : 1);
-            uint64_t bytes = c->img_stride > 0 && depth > 1 ? (uint64_t)c->img_stride * (depth - 1) + rb * slice_rows
-                                                            : rb * slice_rows * depth;
-            VkDeviceSize so;
-            if (!bytes || !vk_staging(v, bytes, &so, SM_STAGE_REALIGN)) {
+        uint64_t pitch = footprint.split_stride;
+        if (off % 4 || off % f.bpb || pitch % 4 || pitch % f.bpb) {
+            // An NVN byte offset need not meet Vulkan's buffer-image alignment.
+            const uint64_t align = std::lcm(4u, (uint32_t)f.bpb);
+            const uint64_t bytes = footprint.bytes - pitch * (slices - 1);
+            if (bytes > UINT64_MAX - align || footprint.bytes > UINT64_MAX - align * slices) {
                 e.unsupported++;
                 break;
             }
-            VkBufferCopy bc = {off, so, bytes};
-            vkCmdCopyBuffer(e.cb, b, v->staging, 1, &bc);
+            const uint64_t aligned_pitch = pitch ? (bytes + align - 1) / align * align : 0;
+            VkDeviceSize so;
+            if (!vk_staging(v, bytes + aligned_pitch * (slices - 1) + align - 1, &so, SM_STAGE_REALIGN)) {
+                e.unsupported++;
+                break;
+            }
+            sync_flush(e);
+            so = (so + align - 1) / align * align;
+            for (uint32_t i = 0; i < (pitch ? slices : 1); ++i) {
+                VkBufferCopy bc = {off + pitch * i, so + aligned_pitch * i, bytes};
+                vkCmdCopyBuffer(e.cb, b, v->staging, 1, &bc);
+            }
             vk_barrier_all(e.cb);
-            b = v->staging, off = so;
+            b = v->staging, off = so, pitch = aligned_pitch;
         }
-        VkBufferImageCopy r = {off, rowlen, imgh, {im->aspects, level, is3d ? 0 : layer0 + (uint32_t)c->r.z, is3d ? 1 : (uint32_t)(c->r.d > 0 ? c->r.d : 1)},
+        const uint32_t count = pitch ? 1 : slices;
+        VkBufferImageCopy r = {off, footprint.row_length, footprint.image_height,
+                               {im->aspects, level, is3d ? 0 : first, is3d ? 1 : count},
                                {c->r.x, c->r.y, is3d ? c->r.z : 0},
-                               {(uint32_t)c->r.w, (uint32_t)(c->r.h > 0 ? c->r.h : 1), is3d ? (uint32_t)c->r.d : 1}};
-        vkCmdCopyBufferToImage(e.cb, b, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
-        vk_img_gpu_wrote(e.v, im, (int)level);
+                               {(uint32_t)c->r.w, (uint32_t)std::max(1, c->r.h), is3d ? count : 1}};
+        for (uint32_t i = 0; i < slices; i += count) {
+            r.bufferOffset = off + pitch * i;
+            if (is3d) r.imageOffset.z = c->r.z + (int32_t)i;
+            else r.imageSubresource.baseArrayLayer = first + i;
+            vkCmdCopyBufferToImage(e.cb, b, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+        }
+        vk_img_gpu_wrote(v, im, (int)level);
         break;
     }
     case CG_REC_COPY_I2I: {

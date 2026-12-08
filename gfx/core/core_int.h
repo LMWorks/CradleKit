@@ -28,6 +28,12 @@ struct FormatInfo {
     uint8_t kind;          // FMT_*
 };
 FormatInfo format_info(uint32_t nvn_format);
+struct BufferImageFootprint {
+    uint64_t bytes;
+    uint32_t row_length, image_height;   // in texels; 0 is tight
+    uint64_t split_stride;   // byte pitch when Vulkan needs a region per slice
+};
+BufferImageFootprint buffer_image_footprint(const CgRecCopyBufImage &c, FormatInfo f);
 // What a pixel stage's output is to a colour target of this format, as the translation names it (cradlegfx/shader.h
 // CG_SHADER_TYPE_*): 0 float (every format that is not FMT_COLOR_INT), 1 a signed integer, 2 an unsigned one
 int format_color_type(uint32_t nvn_format);

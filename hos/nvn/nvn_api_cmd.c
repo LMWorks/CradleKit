@@ -2371,6 +2371,9 @@ NVN_API(nvnCommandBufferDownsample) {
     if (o->dst) o->dr = (NVNcopyRegion){0, 0, 0, (int)o->dst->d.width, (int)o->dst->d.height, 1};
     o->flags = NVN_COPY_FLAGS_LINEAR_FILTER_BIT;
 }
+// void nvnCommandBufferSetCopyImageStride(NVNcommandBuffer *cmd, ptrdiff_t stride)
+NVN_API(nvnCommandBufferSetCopyImageStride) { REC(cmd_of(c), OP_COPY_IMAGE_STRIDE, p_copy_stride)->stride = (int64_t)arg_x(c, 1); }
+
 // void nvnCommandBufferSetCopyRowStride(NVNcommandBuffer *cmd, ptrdiff_t stride)
 NVN_API(nvnCommandBufferSetCopyRowStride) { REC(cmd_of(c), OP_COPY_STRIDE, p_copy_stride)->stride = (int64_t)arg_x(c, 1); }
 // void nvnCommandBufferSetBlendColor(NVNcommandBuffer *cmd, const float *rgba)
@@ -2660,7 +2663,7 @@ const char *nvn_op_name(uint32_t op) {
         "COPY_T2B", "BIND_IMG", "COPY_T2T", "RESET_COUNTER", "CLEAR_TEX", "DEPTH_CLAMP", "RENDER_ENABLE",
         "RASTER_DISCARD", "RENDER_COND", "PRIM_RESTART", "DRAW_IDX_IND", "DISPATCH_IND", "CLEAR_BUF", "PUSH_CONST", "WAIT_SYNC",
         "DRAW_MESH",
-        "WORK_ENABLE", "DLSS", "FENCE_SYNC", "DRAW_INDIRECT",
+        "WORK_ENABLE", "DLSS", "FENCE_SYNC", "DRAW_INDIRECT", "COPY_IMAGE_STRIDE",
     };
     _Static_assert(sizeof names / sizeof *names == OP_COUNT_, "one name per op");
     return op < OP_COUNT_ ? names[op] : "?";

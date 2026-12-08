@@ -324,7 +324,7 @@ void rewrite(const VirtMap &m, const CgRecHdr *h, Out &o, VirtStats *st) {
     case CG_REC_FILL_BUF: addr(m, &((CgRecFillBuf *)d)->dst, 1, st); break;
     case CG_REC_COPY_B2I: case CG_REC_COPY_I2B: {
         CgRecCopyBufImage *x = (CgRecCopyBufImage *)d;
-        addr(m, &x->buf, 1, st), image(m, &x->img, st);
+        addr(m, &x->buf, buffer_image_footprint(*x, format_info(x->img.format)).bytes, st), image(m, &x->img, st);
         break;
     }
     case CG_REC_COPY_I2I: image(m, &((CgRecCopyImage *)d)->src, st), image(m, &((CgRecCopyImage *)d)->dst, st); break;

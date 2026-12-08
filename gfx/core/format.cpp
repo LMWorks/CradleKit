@@ -48,6 +48,21 @@ FormatInfo format_info(uint32_t f) {
     return r;
 }
 
+BufferImageFootprint buffer_image_footprint(const CgRecCopyBufImage &c, FormatInfo f) {
+    if (!f.bpb || c.r.w <= 0) return {};
+    const uint64_t w = c.r.w, h = c.r.h > 0 ? c.r.h : 1, slices = c.r.d > 0 ? c.r.d : 1;
+    const uint64_t rows = (h + f.bh - 1) / f.bh, tight = (w + f.bw - 1) / f.bw * f.bpb;
+    const uint64_t row = c.row_stride > 0 ? (uint64_t)c.row_stride : tight;
+    if (row < tight || row % f.bpb || row / f.bpb > UINT32_MAX / f.bw || row > UINT64_MAX / rows) return {};
+    const uint64_t slice = c.img_stride > 0 && slices > 1 ? (uint64_t)c.img_stride : row * rows;
+    const uint64_t last = row * (rows - 1) + tight;
+    if (slice < last || slices - 1 > (UINT64_MAX - last) / slice) return {};
+    const bool pitched = c.img_stride > 0 && slices > 1;
+    const bool split = pitched && (slice % row || slice / row > UINT32_MAX / f.bh);
+    return {slice * (slices - 1) + last, c.row_stride > 0 ? (uint32_t)(row / f.bpb * f.bw) : 0,
+            pitched && !split ? (uint32_t)(slice / row * f.bh) : 0, split ? slice : 0};
+}
+
 int format_color_type(uint32_t f) {
     if (format_info(f).kind != FMT_COLOR_INT) return 0;
     // the I suffixes (R8I ... RGBA32I, RGB10A2I, RGBX8I, RGBX16I, RGBX32I); the others are the UI ones

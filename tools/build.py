@@ -32,8 +32,11 @@ the runtimes (CRT, SDK platform library, signing), which a library has no busine
 """
 import argparse
 import concurrent.futures
+import json
 import os
 import platform
+import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -88,7 +91,38 @@ def run(cmd):
     return p.returncode == 0, ' '.join(cmd) + '\n' + p.stdout if p.returncode else p.stdout
 
 
-def compile_all(jobs, t):
+def compile_cached(cmd, obj, incremental):
+    dep = obj.with_suffix('.d')
+    stamp = obj.with_suffix('.cmd')
+    if not incremental:
+        stamp.unlink(missing_ok=True)
+        return run(cmd)
+    # Include compiler identity and environment paths that can affect implicit headers.
+    compiler = Path(shutil.which(cmd[0]) or cmd[0]).resolve()
+    try:
+        compiler_mtime = compiler.stat().st_mtime_ns
+    except OSError:
+        return run(cmd)
+    key = json.dumps([cmd, str(compiler), compiler_mtime,
+                      [os.environ.get(k) for k in ('SDKROOT', 'DEVELOPER_DIR', 'CPATH', 'C_INCLUDE_PATH',
+                                                  'CPLUS_INCLUDE_PATH', 'MACOSX_DEPLOYMENT_TARGET')]])
+    try:
+        if stamp.read_text() == key:
+            deps = dep.read_text().replace('\\\n', '').partition(': ')[2]
+            paths = shlex.split(deps.replace('$$', '$'))
+            built = obj.stat().st_mtime_ns
+            if paths and all(Path(f).stat().st_mtime_ns <= built for f in paths):
+                return True, ''
+    except (OSError, ValueError):
+        pass
+    stamp.unlink(missing_ok=True)
+    ok, out = run(cmd + ['-MD', '-MF', str(dep), '-MT', 'object'])
+    if ok:
+        stamp.write_text(key)
+    return ok, out
+
+
+def compile_all(jobs, t, workers, incremental=False):
     """jobs: [(source, object)] or [(source, object, extra flags)]. Compiles in parallel; exits on the first failure
     after all have finished."""
     def one(job):
@@ -96,10 +130,11 @@ def compile_all(jobs, t):
         extra = job[2] if len(job) > 2 else []
         obj.parent.mkdir(parents=True, exist_ok=True)
         cc = t['cxx'] if src.suffix == '.cpp' else t['cc']
-        return src, run(cc + t['flags'] + COMMON_FLAGS + LANG_FLAGS[src.suffix] + t['inc'] + extra +
-                        ['-c', str(src), '-o', str(obj)])
+        cmd = (cc + t['flags'] + COMMON_FLAGS + LANG_FLAGS[src.suffix] + t['inc'] + extra +
+               ['-c', str(src), '-o', str(obj)])
+        return src, compile_cached(cmd, obj, incremental)
     failed = False
-    with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         for src, (ok, out) in pool.map(one, jobs):
             if out.strip():
                 print(out.rstrip(), file=sys.stderr)
@@ -115,13 +150,23 @@ def main():
     ap.add_argument('--target', required=True, choices=sorted(TARGETS))
     ap.add_argument('--lib', default='kit', choices=('kit', 'gfx', 'io', 'hos'),
                     help='the OS layer (default), the graphics library, the host input/output library or the HOS library')
-    ap.add_argument('--tests', action='store_true', help='also build tests/t_*.c')
+    ap.add_argument('--jobs', type=int, default=os.cpu_count() or 4, help='maximum concurrent compile jobs')
+    ap.add_argument('--incremental', action='store_true', help='reuse objects with unchanged compiler arguments and headers')
+    ap.add_argument('--tests', action='store_true', help='also build the tests')
+    ap.add_argument('--test', metavar='NAME', help='build just this test, by its filename stem')
+    ap.add_argument('--test-arg', action='append', default=[], help='argument for the selected test (repeatable)')
     ap.add_argument('--run', action='store_true', help='build the tests and run them (target must be this host)')
     ap.add_argument('--bench', action='store_true', help='build the tests and run the b_* benchmarks (this host)')
     ap.add_argument('--media', default='all', help='io/media: codecs and containers to build (comma list, all, none)')
     ap.add_argument('--media-deps', default=None, help='io/media: the FFmpeg prefix (include/, lib/)')
     ap.add_argument('--gen', type=Path, default=None, help="hos: the lifted output whose rt_abi.h to build for")
     args = ap.parse_args()
+    if args.jobs < 1:
+        ap.error('--jobs must be positive')
+    if args.test_arg and not (args.test and args.run):
+        ap.error('--test-arg requires --test and --run')
+    if args.test:
+        args.tests = True
     if args.bench:
         args.run = True
     if args.run:
@@ -138,7 +183,7 @@ def main():
     srcs = [ROOT / 'src' / 'common.c', ROOT / 'src' / 'window.c', ROOT / 'src' / 'window_table.c', ROOT / 'src' / 'soft_watch.c'] + \
         sorted((ROOT / 'src' / name).glob('*.c'))
     objs = [out / 'obj' / s.relative_to(ROOT / 'src').with_suffix('.o') for s in srcs]
-    compile_all(list(zip(srcs, objs)), t)
+    compile_all(list(zip(srcs, objs)), t, args.jobs, args.incremental)
     lib = out / 'libcradlekit.a'
     lib.unlink(missing_ok=True)   # ar rcs would keep the members of deleted sources
     ok, msg = run(t['ar'] + [str(lib)] + [str(o) for o in objs])
@@ -149,11 +194,12 @@ def main():
         return
 
     tests = sorted((ROOT / 'tests').glob('t_*.c')) + sorted((ROOT / 'tests').glob('b_*.c'))
+    tests = select_tests(tests, args.test)
     cfg_src = ROOT / 'tests' / 'test_config.c'
     tsrcs = [cfg_src] + tests
     tobjs = [out / 'tests' / 'obj' / (s.stem + '.o') for s in tsrcs]
     t['inc'] = t['inc'] + ['-I', str(ROOT / 'tests')]
-    compile_all(list(zip(tsrcs, tobjs)), t)
+    compile_all(list(zip(tsrcs, tobjs)), t, args.jobs, args.incremental)
     # What a program linking the backend must add (system libraries, frameworks, -static): one flag per line of
     # src/<target>/link.txt, kept beside the backend that needs them
     link_txt = ROOT / 'src' / args.target / 'link.txt'
@@ -171,17 +217,26 @@ def main():
         exes.append(exe)
     print(f'build: {len(exes)} tests in {(out / "tests").relative_to(ROOT)}')
     if args.run:
-        run_tests(exes, args.bench)
+        run_tests(exes, args.bench, args.test_arg)
 
 
-def run_tests(exes, bench):
+def select_tests(tests, name):
+    if not name:
+        return tests
+    selected = [test for test in tests if test.stem == name]
+    if len(selected) != 1:
+        sys.exit(f'build: expected one test named {name!r}, found {len(selected)}')
+    return selected
+
+
+def run_tests(exes, bench, args=()):
     """Runs the t_* executables (b_* with bench); exits 1 when one failed."""
     failed = 0
     sys.stdout.flush()
     for exe in exes:
         if exe.name.startswith('x_') or exe.name.startswith('b_') != bench:
             continue
-        code = subprocess.run([str(exe)]).returncode
+        code = subprocess.run([str(exe), *args]).returncode
         print(f'{exe.name}: {"ok" if code == 0 else f"FAILED ({code})"}', flush=True)
         failed += code != 0
     sys.exit(1 if failed else 0)
@@ -297,7 +352,10 @@ def build_component_lib(args, which):
     elif which == 'hos':   # (its tests of the media services run io/media: its decoders' libraries, --media-deps)
         media_link = media_setup(args)[1]
     kit = out / 'libcradlekit.a'
-    sub = subprocess.run([sys.executable, str(Path(__file__)), '--target', name])
+    kit_cmd = [sys.executable, str(Path(__file__)), '--target', name, '--jobs', str(args.jobs)]
+    if args.incremental:
+        kit_cmd.append('--incremental')
+    sub = subprocess.run(kit_cmd)
     if sub.returncode:
         sys.exit(sub.returncode)
     comps = sorted(d for d in gfx.iterdir() if d.is_dir() and d.name not in ('include', 'tests', 'tools', 'shaders', 'third_party', 'engines'))
@@ -312,7 +370,7 @@ def build_component_lib(args, which):
         extras += [cfg['include'] + cfg['flags']] * len(own) + \
             [cfg['include'] + cfg['flags'] + cfg['vendored_flags']] * len(vendored)
     objs = [out / which / 'obj' / s.relative_to(gfx).with_suffix('.o') for s in srcs]
-    compile_all(list(zip(srcs, objs, extras)), t)
+    compile_all(list(zip(srcs, objs, extras)), t, args.jobs, args.incremental)
     lib = out / COMPONENT_LIBS[which]
     lib.unlink(missing_ok=True)
     if objs:
@@ -325,6 +383,7 @@ def build_component_lib(args, which):
     tdir = gfx / 'tests'
     # (x_*: command-line tools linked like the tests and never run by --run, e.g. x_shader_tool)
     tests = sorted(p for p in tdir.glob('*') if p.suffix in ('.c', '.cpp') and p.name[:2] in ('t_', 'b_', 'x_'))
+    tests = select_tests(tests, args.test)
     cfg_src = ROOT / 'tests' / 'test_config.c'
     # Per-target test support linked into every test (<lib>/tests/support_<target>.*: io's SDL3 stand-in where the
     # sysroot has no SDL3) and the flags of <lib>/tests/link_<target>.txt (io: SDL3 and system libraries)
@@ -332,7 +391,7 @@ def build_component_lib(args, which):
     tsrcs = [cfg_src] + support + tests
     tobjs = [out / which / 'tests' / 'obj' / (s.stem + '.o') for s in tsrcs]
     t['inc'] = t['inc'] + ['-I', str(ROOT / 'tests'), '-I', str(tdir)]
-    compile_all(list(zip(tsrcs, tobjs)), t)
+    compile_all(list(zip(tsrcs, tobjs)), t, args.jobs, args.incremental)
     extra = []
     for link_txt in (ROOT / 'src' / name / 'link.txt', tdir / f'link_{name}.txt'):
         if link_txt.exists():
@@ -351,10 +410,15 @@ def build_component_lib(args, which):
                       [str(o) for o in tobjs[1:1 + len(support)]] + libs + media_link + t['link'] + extra)
         if not ok:
             sys.exit(msg)
+        if name == 'win32' and which == 'gfx' and src.stem == 't_driver_preset':
+            for fixture in ('driver/preset_ps5.txt', 'driver/ps5/env.default.txt'):
+                dest = exe.parent / fixture
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(gfx / fixture, dest)
         exes.append(exe)
     print(f'build: {len(exes)} {which} tests in {(out / which / "tests").relative_to(ROOT)}')
     if args.run:
-        run_tests(exes, args.bench)
+        run_tests(exes, args.bench, args.test_arg)
 
 
 if __name__ == '__main__':

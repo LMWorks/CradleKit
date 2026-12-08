@@ -9,22 +9,37 @@
 #include "t.h"
 #include "cradlegfx/driver.h"
 
-// A file beside this test's source, relative to the gfx folder ("driver/preset_ps5.txt"); NULL when unreadable.
-static char *read_src(const char *rel, size_t *len) {
-    char path[1024];
-    snprintf(path, sizeof path, "%s", __FILE__);
-    for (char *c = path; *c; c++)   // (Windows' __FILE__ has backslashes)
-        if (*c == '\\') *c = '/';
-    char *cut = strstr(path, "tests/t_driver_preset.c");
-    if (!cut) return NULL;
-    snprintf(cut, sizeof path - (size_t)(cut - path), "%s", rel);
+// Read the source fixture staged beside a cross-built test, or from the source tree for a local build.
+static char *read_src(const char *rel) {
+    char path[PLAT_PATH_MAX];
     uint64_t n = 0;
-    uint8_t *d = plat_file_read(path, &n);
+    uint8_t *d = NULL;
+#ifdef _WIN32
+    if (plat_exe_path(path, sizeof path)) {
+        for (char *c = path; *c; c++) if (*c == '\\') *c = '/';
+        char *dir_end = strrchr(path, '/');
+        if (dir_end) {
+            size_t left = sizeof path - (size_t)(++dir_end - path);
+            if (strlen(rel) < left) {
+                strcpy(dir_end, rel);
+                d = plat_file_read(path, &n);
+            }
+        }
+    }
+#endif
+    if (!d) {
+        snprintf(path, sizeof path, "%s", __FILE__);
+        for (char *c = path; *c; c++) if (*c == '\\') *c = '/';
+        char *cut = strstr(path, "tests/t_driver_preset.c");
+        if (!cut || strlen(rel) >= sizeof path - (size_t)(cut - path)) return NULL;
+        strcpy(cut, rel);
+        d = plat_file_read(path, &n);
+    }
     if (!d) return NULL;
-    char *s = realloc(d, n + 1);
-    s[n] = 0;
-    *len = (size_t)n;
-    return s;
+    char *text = realloc(d, n + 1);
+    if (!text) { free(d); return NULL; }
+    text[n] = 0;
+    return text;
 }
 
 // ---- a fake environment for cg_preset_apply
@@ -65,19 +80,18 @@ int main(void) {
     cg_driver_log_hook(quiet);
 
     // The embedded table is the source file, byte for byte (tools/preset.py embed was run).
-    size_t n = 0;
-    char *src = read_src("driver/preset_ps5.txt", &n);
+    char *src = read_src("driver/preset_ps5.txt");
     T_CHECK(src != NULL);
     T_CHECK(src && !strcmp(src, cg_preset_ps5_text()));
     free(src);
 
     const CgPreset *p = cg_preset_ps5();
     T_CHECK(p != NULL);
-    T_EQ_U64(cg_preset_count(p), 30);
+    T_EQ_U64(cg_preset_count(p), 29);
 
     // The hang-class switches: exactly these, and each set by the preset.
     const char *const hang[] = {"RADV_DEBUG", "RADV_PS5_SYNC_CS", "RADV_PS5_LATE_ALLOC", "cg.submit_batch_max",
-                                "cg.mesh_as_compute", "cg.zero_upload", "cg.write_watch_on_imports"};
+                                "cg.mesh_as_compute", "cg.zero_upload"};
     int nhang = 0;
     for (int i = 0; i < cg_preset_count(p); i++) {
         const CgSwitch *s = cg_preset_at(p, i);
@@ -99,13 +113,13 @@ int main(void) {
     T_CHECK(!strcmp(cg_preset_value(p, "RADV_PS5_SYNC_PS", "unset"), "unset"));   // a diag switch: never set
     T_CHECK(cg_preset_value(p, "NO_SUCH", NULL) == NULL);
     T_EQ_U64(cg_preset_int(p, "cg.display_size", -7), (uint64_t)-7);              // "-": the fallback
-    T_CHECK(cg_preset_at(p, -1) == NULL && cg_preset_at(p, 30) == NULL);
+    T_CHECK(cg_preset_at(p, -1) == NULL && cg_preset_at(p, 29) == NULL);
 
     // The env text is tools/preset.py's, byte for byte.
     size_t need = cg_preset_env_text(p, NULL, NULL, 0);
     char *text = malloc(need + 1);
     T_EQ_U64(cg_preset_env_text(p, NULL, text, need + 1), need);
-    char *golden = read_src("driver/ps5/env.default.txt", &n);
+    char *golden = read_src("driver/ps5/env.default.txt");
     T_CHECK(golden && !strcmp(golden, text));
     T_CHECK(strstr(text, "\nRADV_DEBUG=syncshaders\n") && strstr(text, "\nRADV_PS5_SYNC_CS=1\n"));
     T_CHECK(!strstr(text, "\nRADV_PS5_SYNC_PS="));   // experiments only as comments
@@ -143,6 +157,8 @@ int main(void) {
     cg_env_list_merge(" a , ,b", "b,c", m, sizeof m);
     T_CHECK(!strcmp(m, "a,b,c"));
     T_EQ_U64(cg_env_list_merge("", "", m, sizeof m), 0);
+    cg_env_list_merge("-syncshaders,nocache", "syncshaders", m, sizeof m);
+    T_CHECK(!strcmp(m, "-syncshaders,nocache,syncshaders"));
 
     // Applying: an empty environment gets every driver switch with a value; ${DATA} filled in.
     CgEnvOps ops = {fake_get, fake_set, NULL};
@@ -170,5 +186,23 @@ int main(void) {
     T_CHECK(!strcmp(fake_get(NULL, "MESA_SHADER_CACHE_MAX_SIZE"), "1G"));
     T_CHECK(fake_get(NULL, "MESA_SHADER_CACHE_DIR") == NULL);   // no data folder: left to the driver's default
     T_CHECK(r.merged == 1 && r.kept == 2 && r.hang_overridden == 1 && r.set == 2);
+
+    fake_reset();
+    fake_set(NULL, "RADV_DEBUG", "-syncshaders,nocache");
+    cg_preset_apply(p, &ops, "/data/t", &r);
+    T_CHECK(!strcmp(fake_get(NULL, "RADV_DEBUG"), "nocache"));
+    T_EQ_U64(r.hang_overridden, 1);
+
+    const char *builtin_text = cg_preset_ps5_text();
+    CgPreset *custom = cg_preset_parse(builtin_text, strlen(builtin_text), err, sizeof err);
+    T_CHECK(custom);
+    if (custom) {
+        fake_reset();
+        fake_set(NULL, "RADV_DEBUG", "-syncshaders,nocache");
+        T_EQ_U64(cg_preset_apply(custom, &ops, "/data/t", &r), 0);
+        T_CHECK(!strcmp(fake_get(NULL, "RADV_DEBUG"), "-syncshaders,nocache,syncshaders"));
+        T_EQ_U64(r.hang_overridden, 0);
+        cg_preset_free(custom);
+    }
     return T_DONE();
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The offline tool in fresh processes, using a synthetic NVN 2 compute stage.
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -9,7 +10,6 @@
 #ifdef _WIN32
 #include <process.h>
 #else
-#include <cerrno>
 #include <spawn.h>
 #include <sys/wait.h>
 extern char **environ;
@@ -94,7 +94,9 @@ int run(const std::string &exe, std::initializer_list<std::string> args) {
     for (auto &s : strings) argv.push_back(s.data());
     argv.push_back(nullptr);
 #ifdef _WIN32
-    return (int)_spawnv(_P_WAIT, exe.c_str(), argv.data());
+    const int result = (int)_spawnv(_P_WAIT, exe.c_str(), argv.data());
+    if (result == -1) fprintf(stderr, "t_core_prebuild_tool: cannot launch %s: %s\n", exe.c_str(), strerror(errno));
+    return result;
 #else
     pid_t pid;
     if (posix_spawn(&pid, exe.c_str(), nullptr, nullptr, argv.data(), environ)) return -1;
@@ -284,7 +286,13 @@ int main(int argc, char **argv) {
         return check_hit(argv[2], argv[3], argc == 5 ? CG_SHADER_CONTROL_SIZE : 0xc0);
 
     const auto exe = fs::absolute(argv[0]);
-    const std::string tool = (exe.parent_path() / ("x_core_prebuild" + exe.extension().string())).string();
+    const auto tool_path = exe.parent_path() / ("x_core_prebuild" + exe.extension().string());
+    std::error_code tool_error;
+    if (!fs::is_regular_file(tool_path, tool_error)) {
+        fprintf(stderr, "t_core_prebuild_tool: missing companion executable %s\n", tool_path.string().c_str());
+        return 1;
+    }
+    const std::string tool = tool_path.string();
     const char *tmp = getenv("TMPDIR");
     const std::string root = std::string(tmp ? tmp : ".") + "/cradle-bank-test-" +
                              std::to_string(plat_process_id()) + "-" + std::to_string(plat_now_ns());

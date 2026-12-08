@@ -12,6 +12,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner  # noqa: E402
 import sample  # noqa: E402
 
+from cradlelift.gen import Emitter  # noqa: E402
+from cradlelift.lifter import Insn, Lifter  # noqa: E402
+from cradlelift.options import Options  # noqa: E402
+
+
+class GroupBoundaries(unittest.TestCase):
+    def test_group_stops_at_unclassified_calls(self):
+        opt = Options(dirty_marks=True, dirty_marks_skip='none', dirty_marks_group=True, setjmp='none')
+        emit = Emitter(type('Module', (), {'name': 'main'})(), set(), opt=opt)
+        lift = Lifter(0, options=opt)
+        first = lift.ldst_reg(0xf9000001)  # str x1, [x0]
+        last = lift.ldst_reg(0xf9000401)   # str x1, [x0, #8]
+        # L[DS,DU]{MAX,MIN}L x2, x3, [x4].
+        atomics = [lift.atomic(0xf8620083 | (opc << 12)) for opc in range(4, 8)]
+        pure = Insn('op', 'c->x[5] = LD64(c->x[6]);')
+        self.assertTrue(emit.dirty_marks_plan([first, pure, last], 0, 12, set(), {}))
+        for barrier in [*atomics, Insn('op', 'unknown_helper (c);')]:
+            with self.subTest(code=barrier.code):
+                self.assertFalse(emit.dirty_marks_plan([first, barrier, last], 0, 12, set(), {}))
+
+
 SRC = r"""
     .text
     .p2align 2

@@ -77,14 +77,16 @@ FRAME_SET = re.compile(r'^c->x\[29\] = \(uint64_t\)\(c->sp \+ 0x[0-9a-f]+ull\);$
 # host's flush mode, which a region changes, and none may write memory, the Cpu's FP state or the flags).
 FF_SCALAR = re.compile(r'\b(fp_op_s|op_s)\(c, (FOP_ADD|FOP_SUB|FOP_MUL|FOP_DIV|FOP_SQRT|FOP_MADD),|\bfp_fma_s\(c, ')
 FF_VECTOR = re.compile(r'\bSV_FOP_S\((FOP_ADD|FOP_SUB|FOP_MUL),')
-FF_CALL = re.compile(r'\b([A-Za-z_]\w*)\s*\(')
+C_CALL = re.compile(r'\b([A-Za-z_]\w*)\s*\(')
 FF_PURE = frozenset({'fp_op_s', 'op_s', 'fp_fma_s', 'SV_FOP_S', 'VSF32', 'VS32', 'VS64', 'VS16', 'VS8', 'VSF64',
                      'FP_SETS', 'VW', 'VQ', 'VREG', 'VHI64', 'fb_s', 'fv_s', 'neg_s', 'vneg_s', 'vsplat_s', 'SHUF',
                      '__builtin_shufflevector', 'LD8', 'LD16', 'LD32', 'LD64', 'LD128', 'ROR32', 'ROR64'})
 FF_BAD = ('c->fpsr', 'c->fpcr', 'c->nzcv', 'c->pc', 'goto', 'return', 'ST8', 'ST16', 'ST32', 'ST64', 'ST128',
           'RT_MARK', 'RT_PRESTORE', '__atomic', 'c->excl')
 FF_REG = re.compile(r'c->x\[(\d+)\]|c->sp\b')
-MARK_SYNC = re.compile(r'__atomic|\b(?:stl|stx|ldx|lda)\w*\(|\brt_\w+\(|\bexcl_|memset\(')
+# Only these calls can occur between grouped marks. Atomics and unclassified helpers end the group.
+MARK_GROUP_CALLS = frozenset({'RT_PRESTORE', 'RT_MARK', 'LD8', 'LD16', 'LD32', 'LD64', 'LD128',
+                              'ST8', 'ST16', 'ST32', 'ST64', 'ST128', 'VS8', 'VS16', 'VS32', 'VS64'})
 V0 = 100
 
 
@@ -750,7 +752,7 @@ class Emitter:
             c = out.get(i, code.get(i, ''))
             if not c:
                 continue
-            if MARK_SYNC.search(c):
+            if any(call not in MARK_GROUP_CALLS for call in C_CALL.findall(c)):
                 flush_all()
                 continue
             w = written_all(c)
@@ -783,9 +785,9 @@ class Emitter:
             c = ins.code or ''
             ok = (ins.kind == 'op' and c and a not in self.patched and a not in guards and
                   not any(s <= a < e for s, (_, e) in self.spanned.items()) and flags.effect(c) == (False, None) and
-                  not any(b in c for b in FF_BAD) and all(f in FF_PURE for f in FF_CALL.findall(c)) and
+                  not any(b in c for b in FF_BAD) and all(f in FF_PURE for f in C_CALL.findall(c)) and
                   # every FP operation of it one the fast copy makes a host instruction
-                  sum(f in ('fp_op_s', 'op_s', 'fp_fma_s', 'SV_FOP_S') for f in FF_CALL.findall(c)) ==
+                  sum(f in ('fp_op_s', 'op_s', 'fp_fma_s', 'SV_FOP_S') for f in C_CALL.findall(c)) ==
                   len(FF_SCALAR.findall(c)) + len(FF_VECTOR.findall(c)))
             if not ok or (a in labels and run):
                 flush()

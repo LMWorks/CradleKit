@@ -147,6 +147,15 @@ struct GsDraw {
     StagingRange emu[4] = {};
 };
 
+// Larger batches give eager speculative copies more opportunities to serve a reader.
+static bool allow_speculative_eager_detile(const Vk *v, const Batch &b) {
+    static const size_t min_passes = [] {
+        const char *setting = getenv("CG_VK_EAGER_SPECULATIVE_MIN_PASSES");
+        return static_cast<size_t>(setting ? std::max(0, atoi(setting)) : 1);
+    }();
+    return v->strict_import && b.s && b.s->passes.size() >= min_passes;
+}
+
 static constexpr bool vertex_binding_cache = ps5_submit_optimizations;
 
 static constexpr bool vertex_stream_cache = ps5_submit_optimizations;
@@ -186,8 +195,11 @@ struct Writes {
 struct Set0History {
     BufferBinding writes[Writes::CAP];
     VkPipelineLayout layout = VK_NULL_HANDLE;
+    const VkProg *program = nullptr;
     uint64_t generation = 0;
     uint32_t count = 0;
+    uint16_t stage_begin[CG_STAGES] = {};
+    uint16_t stage_count[CG_STAGES] = {};
 };
 
 struct Enc {
@@ -214,13 +226,29 @@ struct Enc {
     bool fits_valid = false, fits = false;
     bool profile_layout_reset = true, profile_layout_changed = false;
     uint32_t bound_program = 0;
-    Program *program_cache[64] = {};
+    Program *program_cache[256] = {};
     uint32_t pushed_gen[CG_STAGES];
     std::vector<const PoolBuf *> import_storage_writes[2];
     std::vector<CgRange> import_storage_ranges[2];
+    std::vector<const PoolBuf *> stage_storage_writes[CG_STAGES];
+    std::vector<CgRange> stage_storage_ranges[CG_STAGES];
+    bool storage_inputs_ready = false;
+    const VkProg *storage_inputs_program = nullptr;
+    VkBuffer bound_ibuf = VK_NULL_HANDLE;
+    VkDeviceSize bound_ioff = UINT64_MAX;
+    VkIndexType bound_itype = VK_INDEX_TYPE_MAX_ENUM;
+    VkShaderStageFlags push_const_stages = 0;
+    uint32_t push_const_bytes = 0, push_const_limit = 0;
+    uint64_t push_const_gpages = 0, push_const_gen = UINT64_MAX;
+    VkPipelineLayout push_const_layout = VK_NULL_HANDLE;
+    bool const_dynamic_set = false;
+    uint64_t emitted_chmask = UINT64_MAX;
+    uint32_t emitted_samples = 0;
+    uint32_t emitted_int_attachments = UINT32_MAX;
     struct { const VkProg *program = nullptr; uint64_t owners = 0, images = 0, texels = 0; } import_outputs[2];
     uint64_t checked_texel_owners = 0, checked_texel_images = 0, checked_texel_epoch = 0;
     std::vector<uint32_t> import_sampled;
+    uint64_t eager_sweep_dirty_gen = 0, eager_sweep_cpu_done = 0;
     uint64_t import_descriptors_seq = 0;
     const VkProg *import_inputs_program = nullptr;
     uint64_t readback_inputs_epoch = 0, readback_descriptors_epoch = 0;
@@ -232,6 +260,11 @@ struct Enc {
     bool pass_storage_only = false;
     std::vector<MirrorPublish> mirror_publications, mirror_uploads;
     const Pass *pass = nullptr;
+#ifdef __PROSPERO__
+    PipeCompactFront *compact_pipe_front = nullptr;
+    const Pass *pipe_format_pass = nullptr;
+    PipeFormats pipe_pass_formats;
+#endif
     uint32_t pass_layers = 1;
     int pass_oneshot = 0;          // a layered target drawn in few batches yet (must_draw)
     uint32_t nviewports = 1;       // viewports and scissors set (viewport_count)
@@ -373,7 +406,20 @@ static void reset_bindings(Enc &e) {
     e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
     forget_vertex(e);
     e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;
-    if (e.set0_history) e.set0_history[0].layout = e.set0_history[1].layout = VK_NULL_HANDLE;
+    if (e.set0_history) {
+        e.set0_history[0].layout = e.set0_history[1].layout = VK_NULL_HANDLE;
+        e.set0_history[0].program = e.set0_history[1].program = nullptr;
+    }
+    e.bound_ibuf = VK_NULL_HANDLE;
+    e.bound_ioff = UINT64_MAX;
+    e.bound_itype = VK_INDEX_TYPE_MAX_ENUM;
+    e.push_const_stages = 0, e.push_const_bytes = 0, e.push_const_gen = UINT64_MAX, e.push_const_layout = VK_NULL_HANDLE;
+    e.const_dynamic_set = false;
+    e.emitted_chmask = UINT64_MAX;
+    e.emitted_samples = 0;
+    e.emitted_int_attachments = UINT32_MAX;
+    e.storage_inputs_ready = false;
+    e.storage_inputs_program = nullptr;
     e.s.prim = -1;
     memset(e.pushed_gen, 0, sizeof e.pushed_gen);
 }
@@ -536,34 +582,70 @@ void apply(Enc &e, const CgRecHdr *h) {
     switch (h->op) {
     case CG_REC_VIEWPORTS: {
         const CgRecViewports *r = (const CgRecViewports *)a;
+        bool changed = false;
         if (r->first >= 0 && r->n > 0)
-            for (int i = 0; i < r->n && i < 16 && r->first + i < 16; i++) memcpy(s.vp[r->first + i], r->v[i], 16);
-        e.dirty |= D_VIEWPORT;
+            for (int i = 0; i < r->n && i < 16 && r->first + i < 16; i++) {
+                if (memcmp(s.vp[r->first + i], r->v[i], 16)) {
+                    memcpy(s.vp[r->first + i], r->v[i], 16);
+                    changed = true;
+                }
+            }
+        if (changed) e.dirty |= D_VIEWPORT;
         break;
     }
     case CG_REC_SCISSORS: {
         const CgRecScissors *r = (const CgRecScissors *)a;
+        bool changed = false;
         if (r->first >= 0 && r->n > 0)
-            for (int i = 0; i < r->n && i < 16 && r->first + i < 16; i++) memcpy(s.sc[r->first + i], r->r[i], 16);
-        e.dirty |= D_SCISSOR;
+            for (int i = 0; i < r->n && i < 16 && r->first + i < 16; i++) {
+                if (memcmp(s.sc[r->first + i], r->r[i], 16)) {
+                    memcpy(s.sc[r->first + i], r->r[i], 16);
+                    changed = true;
+                }
+            }
+        if (changed) e.dirty |= D_SCISSOR;
         break;
     }
     case CG_REC_DEPTH_RANGES: {
         const CgRecDepthRanges *r = (const CgRecDepthRanges *)a;
+        bool changed = false;
         if (r->first >= 0 && r->n > 0)
-            for (int i = 0; i < r->n && i < 16 && r->first + i < 16; i++) memcpy(s.dr[r->first + i], r->r[i], 8);
-        e.dirty |= D_VIEWPORT;
+            for (int i = 0; i < r->n && i < 16 && r->first + i < 16; i++) {
+                if (memcmp(s.dr[r->first + i], r->r[i], 8)) {
+                    memcpy(s.dr[r->first + i], r->r[i], 8);
+                    changed = true;
+                }
+            }
+        if (changed) e.dirty |= D_VIEWPORT;
         break;
     }
     case CG_REC_STATE: {
         const CgRecState *r = (const CgRecState *)a;
         switch (r->kind) {
-        case CG_STATE_BLEND: if (r->v[0] < 8) memcpy(s.blend[r->v[0]], r->v, 28); e.dirty |= D_BLEND; break;
-        case CG_STATE_COLOR: s.blend_en = r->v[0], s.logic_op = r->v[1], s.alpha_func = r->v[2]; e.dirty |= D_BLEND; break;
-        case CG_STATE_CHMASK: s.chmask = r->v[0]; e.dirty |= D_MASK; break;
-        case CG_STATE_MS: memcpy(s.ms, r->v, 20); e.dirty |= D_MISC; break;
-        case CG_STATE_POLY: memcpy(s.poly, r->v, 16); e.dirty |= D_POLY; break;
-        case CG_STATE_DS: memcpy(s.ds, r->v, 48); e.dirty |= D_DS; break;
+        case CG_STATE_BLEND:
+            if (r->v[0] < 8 && memcmp(s.blend[r->v[0]], r->v, 28)) {
+                memcpy(s.blend[r->v[0]], r->v, 28);
+                e.dirty |= D_BLEND;
+            }
+            break;
+        case CG_STATE_COLOR:
+            if (s.blend_en != r->v[0] || s.logic_op != r->v[1] || s.alpha_func != r->v[2]) {
+                s.blend_en = r->v[0], s.logic_op = r->v[1], s.alpha_func = r->v[2];
+                e.dirty |= D_BLEND;
+            }
+            break;
+        case CG_STATE_CHMASK:
+            if (s.chmask != r->v[0]) s.chmask = r->v[0], e.dirty |= D_MASK;
+            break;
+        case CG_STATE_MS:
+            if (memcmp(s.ms, r->v, 20)) memcpy(s.ms, r->v, 20), e.dirty |= D_MISC;
+            break;
+        case CG_STATE_POLY:
+            if (memcmp(s.poly, r->v, 16)) memcpy(s.poly, r->v, 16), e.dirty |= D_POLY;
+            break;
+        case CG_STATE_DS:
+            if (memcmp(s.ds, r->v, 48)) memcpy(s.ds, r->v, 48), e.dirty |= D_DS;
+            break;
         default: break;
         }
         break;
@@ -618,30 +700,60 @@ void apply(Enc &e, const CgRecHdr *h) {
     }
     case CG_REC_STENCIL: {
         const CgRecStencil *r = (const CgRecStencil *)a;
+        bool changed = false;
         for (int f = 0; f < 2; f++)
             if (r->face >> f & 1) {
                 uint32_t *t = r->which == 0 ? s.st_vmask : r->which == 1 ? s.st_wmask : s.st_ref;
-                t[f] = (uint32_t)r->value;
+                if (t[f] != (uint32_t)r->value) {
+                    t[f] = (uint32_t)r->value;
+                    changed = true;
+                }
             }
-        e.dirty |= D_STENCIL;
+        if (changed) e.dirty |= D_STENCIL;
         break;
     }
     case CG_REC_POLY_OFFSET: {
         const CgRecPolyOffset *r = (const CgRecPolyOffset *)a;
-        s.poly_offset[0] = r->factor, s.poly_offset[1] = r->units, s.poly_offset[2] = r->clamp;
-        e.dirty |= D_POLY;
+        if (s.poly_offset[0] != r->factor || s.poly_offset[1] != r->units || s.poly_offset[2] != r->clamp) {
+            s.poly_offset[0] = r->factor, s.poly_offset[1] = r->units, s.poly_offset[2] = r->clamp;
+            e.dirty |= D_POLY;
+        }
         break;
     }
     case CG_REC_COUNTER: vk_query_op(e.v, ((const CgRecCounter *)a)->op); break;
-    case CG_REC_BLEND_COLOR: memcpy(s.blend_color, ((const CgRecBlendColor *)a)->rgba, 16); e.dirty |= D_BLEND; break;
+    case CG_REC_BLEND_COLOR:
+        if (memcmp(s.blend_color, ((const CgRecBlendColor *)a)->rgba, 16)) {
+            memcpy(s.blend_color, ((const CgRecBlendColor *)a)->rgba, 16);
+            e.dirty |= D_BLEND;
+        }
+        break;
     case CG_REC_FLAG: {
         const CgRecFlag *r = (const CgRecFlag *)a;
-        if ((unsigned)r->flag < CG_FLAGS) s.flags[r->flag] = r->value;
-        e.dirty |= D_MISC | D_VIEWPORT;
+        if ((unsigned)r->flag < CG_FLAGS && s.flags[r->flag] != r->value) {
+            s.flags[r->flag] = r->value;
+            e.dirty |= r->flag == CG_FLAG_ORIGIN_UPPER_LEFT ? D_VIEWPORT : D_MISC;
+        }
         break;
     }
-    case CG_REC_PRIM_RESTART: s.restart = ((const CgRecPrimRestart *)a)->enable; e.dirty |= D_TOPOLOGY; break;
-    case CG_REC_PROGRAM: case CG_REC_UBO: case CG_REC_CONST: apply_bindings(s, h); break;
+    case CG_REC_PRIM_RESTART:
+        if (s.restart != ((const CgRecPrimRestart *)a)->enable) {
+            s.restart = ((const CgRecPrimRestart *)a)->enable;
+            e.dirty |= D_TOPOLOGY;
+        }
+        break;
+    case CG_REC_UBO:
+        if (e.v->strict_import) {
+            const CgRecBuf *r = (const CgRecBuf *)a;
+            if ((unsigned)r->stage < CG_STAGES && (unsigned)r->index < CG_MAX_UBO) {
+                CgRange &cur = s.ubo[r->stage][r->index];
+                if (cur.addr != r->r.addr || cur.size != r->r.size)
+                    cur = r->r, s.gen[r->stage]++;
+            }
+            break;
+        }
+        apply_bindings(s, h);
+        break;
+    case CG_REC_PROGRAM: case CG_REC_CONST: apply_bindings(s, h); break;
     default: break;
     }
 }
@@ -651,9 +763,13 @@ void set_dynamic(Enc &e, const Program *p = nullptr) {
     VkCommandBuffer cb = e.cb;
     State &s = e.s;
     uint32_t d = e.dirty;
-    if (d & (D_VIEWPORT | D_SCISSOR)) {
+    if (!e.const_dynamic_set) {
+        vkCmdSetDepthBoundsTestEnable(cb, VK_FALSE);
+        vkCmdSetLineWidth(cb, 1.0f);
+        e.const_dynamic_set = true;
+    }
+    if (d & D_VIEWPORT) {
         VkViewport vps[16];
-        VkRect2D scs[16];
         const uint32_t n = e.nviewports <= 16 ? e.nviewports : 16;
         for (uint32_t i = 0; i < n; i++) {
             VkViewport &vp = vps[i];
@@ -661,6 +777,13 @@ void set_dynamic(Enc &e, const Program *p = nullptr) {
             if (vp.width <= 0) vp.width = 1;
             if (vp.height == 0) vp.height = 1;
             if (s.flags[CG_FLAG_ORIGIN_UPPER_LEFT]) vp.y += vp.height, vp.height = -vp.height;   // clip +y up, row 0 on top
+        }
+        vkCmdSetViewportWithCount(cb, n, vps);
+    }
+    if (d & D_SCISSOR) {
+        VkRect2D scs[16];
+        const uint32_t n = e.nviewports <= 16 ? e.nviewports : 16;
+        for (uint32_t i = 0; i < n; i++) {
             int64_t x = s.sc[i][0], y = s.sc[i][1], w = s.sc[i][2], h = s.sc[i][3];
             if (x < 0) w += x, x = 0;
             if (y < 0) h += y, y = 0;
@@ -670,7 +793,6 @@ void set_dynamic(Enc &e, const Program *p = nullptr) {
             if (y + h > 0x7fffffff) h = 0x7fffffff - y;
             scs[i] = {{(int32_t)x, (int32_t)y}, {(uint32_t)w, (uint32_t)h}};
         }
-        vkCmdSetViewportWithCount(cb, n, vps);
         vkCmdSetScissorWithCount(cb, n, scs);
     }
     if (d & D_BLEND) {
@@ -683,6 +805,7 @@ void set_dynamic(Enc &e, const Program *p = nullptr) {
                     const Attach &a = e.pass->color[i];
                     if (format_color_type(a.view.format ? a.view.format : a.img.format)) ints |= 1u << i;
                 }
+        e.emitted_int_attachments = ints;
         for (int i = 0; i < 8; i++) {
             en[i] = (s.blend_en >> i & 1) && !(ints >> i & 1);
             const uint32_t *b = s.blend[i];
@@ -700,16 +823,18 @@ void set_dynamic(Enc &e, const Program *p = nullptr) {
         // (within the components the program's pixel stage writes: Vulkan leaves the others undefined, NVN keeps them)
         if (!p || !ps5_submit_optimizations) p = encode_program(e, e.s.program, SM_LOOKUP_DYNAMIC);
         const uint32_t chmask = s.chmask & program_colors(p ? &p->sum : nullptr);
-        VkColorComponentFlags m[8];
-        for (int i = 0; i < 8; i++) m[i] = chmask >> (4 * i) & 0xf;
-        if (!(v->statics & PS_WRITE_MASK)) vkCmdSetColorWriteMaskEXT(cb, 0, 8, m);
+        if (chmask != e.emitted_chmask) {
+            e.emitted_chmask = chmask;
+            VkColorComponentFlags m[8];
+            for (int i = 0; i < 8; i++) m[i] = chmask >> (4 * i) & 0xf;
+            if (!(v->statics & PS_WRITE_MASK)) vkCmdSetColorWriteMaskEXT(cb, 0, 8, m);
+        }
     }
     if (d & D_DS) {
         static const int no_depth = getenv("CG_DIAG_NO_DEPTH") != nullptr;   // (diagnosis: depth tests off)
         vkCmdSetDepthTestEnable(cb, no_depth ? 0 : s.ds[0]);
         vkCmdSetDepthWriteEnable(cb, s.ds[1]);
         vkCmdSetDepthCompareOp(cb, cmp(s.ds[2]));
-        vkCmdSetDepthBoundsTestEnable(cb, VK_FALSE);
         vkCmdSetStencilTestEnable(cb, s.ds[3]);
         vkCmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_BIT, sop(s.ds[6]), sop(s.ds[8]), sop(s.ds[7]), cmp(s.ds[4]));
         vkCmdSetStencilOp(cb, VK_STENCIL_FACE_BACK_BIT, sop(s.ds[9]), sop(s.ds[11]), sop(s.ds[10]), cmp(s.ds[5]));
@@ -730,7 +855,6 @@ void set_dynamic(Enc &e, const Program *p = nullptr) {
         uint32_t bit = s.poly[2] == 0 ? 1 : s.poly[2] == 1 ? 2 : 4;
         vkCmdSetDepthBiasEnable(cb, (s.poly[3] & bit) ? VK_TRUE : VK_FALSE);
         vkCmdSetDepthBias(cb, s.poly_offset[1], s.poly_offset[2], s.poly_offset[0]);
-        vkCmdSetLineWidth(cb, 1.0f);
     }
     if (d & D_MISC) {
         vkCmdSetRasterizerDiscardEnable(cb, s.flags[CG_FLAG_RASTER_DISCARD] ? VK_TRUE : VK_FALSE);
@@ -738,6 +862,7 @@ void set_dynamic(Enc &e, const Program *p = nullptr) {
         uint32_t samples = e.pass && e.pass->ncolor && e.pass->has_color[0] && e.pass->color[0].img.samples > 1
                                ? e.pass->color[0].img.samples
                                : e.pass && e.pass->has_depth && e.pass->depth.img.samples > 1 ? e.pass->depth.img.samples : 1;
+        e.emitted_samples = samples;
         if (!(v->statics & PS_SAMPLES)) {
             vkCmdSetRasterizationSamplesEXT(cb, (VkSampleCountFlagBits)samples);
             VkSampleMask mask = 0xffffffffu;
@@ -787,8 +912,9 @@ void set_vertex_layout(Enc &e, uint32_t inputs) {
     VkVertexInputAttributeDescription2EXT at[CG_MAX_VERTEX];
     VkVertexInputBindingDescription2EXT bd[CG_MAX_VERTEX];
     uint32_t na = 0, nb = 0, streams = 0;
-    for (uint32_t i = 0; i < CG_MAX_VERTEX; i++) {
-        if (!(inputs >> i & 1) || !s.va[i].format || s.va[i].stream >= CG_MAX_VERTEX) continue;
+    for (uint32_t m = inputs; m; m &= m - 1) {
+        const uint32_t i = std::countr_zero(m);
+        if (!s.va[i].format || s.va[i].stream >= CG_MAX_VERTEX) continue;
         if (i >= e.v->props.limits.maxVertexInputAttributes || s.va[i].stream >= e.v->props.limits.maxVertexInputBindings) {
             e.unsupported++;   // (vertex_fits skipped such a draw already)
             continue;
@@ -801,13 +927,13 @@ void set_vertex_layout(Enc &e, uint32_t inputs) {
         at[na++] = {VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, nullptr, i, s.va[i].stream, f, s.va[i].offset};
         streams |= 1u << s.va[i].stream;
     }
-    for (uint32_t i = 0; i < CG_MAX_VERTEX; i++)
-        if (streams >> i & 1) {
-            // (a divisor above 1 needs the device's divisor feature; without it the stream advances every instance)
-            uint32_t div = s.divisor[i] > 1 && !e.v->has_divisor ? 1 : s.divisor[i] ? s.divisor[i] : 1;
-            bd[nb++] = {VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, nullptr, i, s.stride[i],
-                        s.divisor[i] ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX, div};
-        }
+    for (uint32_t m = streams; m; m &= m - 1) {
+        const uint32_t i = std::countr_zero(m);
+        // (a divisor above 1 needs the device's divisor feature; without it the stream advances every instance)
+        uint32_t div = s.divisor[i] > 1 && !e.v->has_divisor ? 1 : s.divisor[i] ? s.divisor[i] : 1;
+        bd[nb++] = {VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, nullptr, i, s.stride[i],
+                    s.divisor[i] ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX, div};
+    }
     if (!(e.v->statics & PS_VERTEX)) vkCmdSetVertexInputEXT(e.cb, nb, bd, na, at);   // (else in the pipeline)
     e.vertex_inputs = inputs;
     e.vertex_streams = streams;
@@ -895,7 +1021,7 @@ template<bool Strict>
 static const uint8_t *texel_word(Enc &e, const StageBin &bin, int stage, uint32_t bank, uint32_t offset,
                                  const CgRecDispatch *dispatch, uint64_t *ubo_word = nullptr,
                                  bool allow_updated = true) {
-    ImportDetailScope timing(Strict ? e.b : nullptr, IF_FETCH_RECORD, true);
+    ImportFetchScope timing(Strict ? e.b : nullptr, IF_FETCH_TEXEL);
     const uint64_t end = (uint64_t)offset + 4;
     if (bank == 1 && bin.c1_size)
         return end <= bin.c1_size ? bin.code.data() + bin.c1_off + offset : nullptr;
@@ -971,7 +1097,8 @@ static uint64_t storage_address(Vk *v, const uint8_t *word, uint32_t &size, uint
     memcpy(&size, word + 8, 4);
     if (addr >> 45) size = (uint32_t)((addr >> 45) << 4), addr = (addr & ((1ull << 45) - 1)) << 4;
     if (guest_addr) *guest_addr = addr;
-    if (addr && v->virt) addr = vk_mem_virt_resolve(v, addr, &size);
+    if (addr && v->virt && addr - v->virt->lo < v->virt->hi - v->virt->lo)
+        addr = vk_mem_virt_resolve(v, addr, &size);
     return addr;
 }
 
@@ -980,10 +1107,13 @@ template<bool Strict>
 static const PoolBuf *storage_binding(Vk *v, const State &s, int ss, const CgShaderResource &res,
                                       VkDescriptorBufferInfo &out, uint64_t &addr, uint32_t &size, bool mirror_plan,
                                       StorageMiss *miss = nullptr, uint64_t *guest_addr = nullptr,
-                                      const Enc *encoder = nullptr) {
-    ImportDetailScope timing(Strict ? v->batch : nullptr, IF_FETCH_RECORD, true);
+                                      Enc *encoder = nullptr, const VkProg *vp = nullptr) {
+    ImportFetchScope timing(Strict ? v->batch : nullptr, IF_FETCH_STORAGE_BIND);
+    if (Strict && encoder && encoder->storage_inputs_program != vp) encoder->storage_inputs_ready = false;
     const State::Inline *k = inline_bank(s, ss, res.bank);
-    const uint8_t *word;
+    const uint8_t *word = nullptr;
+    const PoolBuf *source = nullptr;
+    uint64_t source_addr = 0;
     const uint64_t need = (uint64_t)res.offset + 12;
     auto missing = [&](StorageMiss reason) -> const PoolBuf * {
         if (miss) *miss = reason;
@@ -997,38 +1127,53 @@ static const PoolBuf *storage_binding(Vk *v, const State &s, int ss, const CgSha
         const CgRange &u = s.ubo[ss][res.bank - 3];
         if (!u.size) return missing(StorageMiss::MissingBank);
         if (need > u.size) return missing(StorageMiss::ShortBank);
-        const PoolBuf *pb = vk_mem_find(v, u.addr + res.offset, 12);
-        if (!pb || !pb->cpu_visible || (mirror_plan && vk_mem_copy_cpu_stale(*pb, u.addr + res.offset, 12)))
+        source_addr = u.addr + res.offset;
+        source = Strict ? vk_mem_descriptor_pool(v, source_addr, 12) : vk_mem_find(v, source_addr, 12);
+        if (!source || !source->cpu_visible || (mirror_plan && vk_mem_copy_cpu_stale(*source, source_addr, 12)))
             return missing(StorageMiss::UnreadableBank);
-        word = nullptr;
         if (encoder && !encoder->recovered_descriptors.empty()) {
-            const auto it = encoder->recovered_descriptors.find(u.addr + res.offset);
+            const auto it = encoder->recovered_descriptors.find(source_addr);
             if (it != encoder->recovered_descriptors.end()) {
                 word = it->second.data();
                 if constexpr (Strict) encoder->b->import_count(IF_DESCRIPTOR_CACHE_HITS);
             }
         }
-        if (!word) word = vk_encode_bytes(v, u.addr + res.offset, 12, pb);
-        if (!word) return missing(StorageMiss::UnreadableBank);
     } else {
         return missing(StorageMiss::UnsupportedBank);
     }
-    if (Strict && encoder) {
-        encoder->b->import_count(IF_DESCRIPTOR_READS);
-        if (k) encoder->b->import_count(IF_DESCRIPTOR_INLINE);
-    }
     uint64_t guest;
-    addr = storage_address(v, word, size, &guest);
+    {
+        const bool live = Strict && !word && !v->encode_bytes;
+        ImportDetailScope fetch(live ? v->batch : nullptr, IF_STORAGE_FETCH, true);
+        if (!word) {
+            if (Strict && encoder && encoder->storage_inputs_ready && encoder->storage_inputs_program == vp &&
+                source && source->kind != POOL_COPY)
+                word = (const uint8_t *)(uintptr_t)source_addr;
+            else
+                word = vk_encode_bytes(v, source_addr, 12, source);
+        }
+        if (!word) return missing(StorageMiss::UnreadableBank);
+        if constexpr (Strict) {
+            if (live && v->batch) v->batch->import_count(IF_STORAGE_LIVE_READS);
+            if (encoder) {
+                encoder->b->import_count(IF_DESCRIPTOR_READS);
+                if (k) encoder->b->import_count(IF_DESCRIPTOR_INLINE);
+            }
+        }
+        addr = storage_address(v, word, size, &guest);
+    }
     if (guest_addr) *guest_addr = guest;
     if (!addr) return missing(guest ? StorageMiss::VirtualUnmapped : StorageMiss::NullAddress);
     if (mirror_plan) {
         const PoolBuf *pb = vk_mem_find(v, addr, 1);
         if (!pb || !pb->cpu_visible || pb->kind != POOL_COPY || pb->texture_only) return nullptr;
     }
-    const PoolBuf *pb = vk_mem_buf(v, addr, 1);
+    const PoolBuf *pb = Strict && v->fast_descriptor_inputs ? vk_mem_storage_buf(v, addr, 1) : vk_mem_buf(v, addr, 1);
     if (!pb) return missing(StorageMiss::NoBuffer);
     const uint64_t align = v->props.limits.minStorageBufferOffsetAlignment ? v->props.limits.minStorageBufferOffsetAlignment : 16;
-    const uint64_t off = addr - pb->addr, base = off / align * align, room = pb->size - base;
+    const uint64_t off = addr - pb->addr;
+    const uint64_t base = (align & (align - 1)) == 0 ? off & ~(align - 1) : off / align * align;
+    const uint64_t room = pb->size - base;
     uint64_t want = size ? size + (off - base) : room;   // (a size of 0: to the pool's end)
     if (want > room) want = room;
     if (want > v->props.limits.maxStorageBufferRange) want = v->props.limits.maxStorageBufferRange / 4 * 4;
@@ -1071,12 +1216,14 @@ static int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDe
                                const Program *program, const VkProg *vp, int slot, StorageMiss &miss, uint64_t &guest_addr, Writes &wr) {
     uint64_t addr;
     uint32_t size;
-    const PoolBuf *pb = storage_binding<Strict>(e.v, e.s, ss, res, *out, addr, size, false, &miss, &guest_addr, &e);
+    const PoolBuf *pb = storage_binding<Strict>(e.v, e.s, ss, res, *out, addr, size, false, &miss, &guest_addr, &e, vp);
     if (!pb) return 0;
     const uint64_t base = out->offset, want = out->range;
     if (e.v->observe_images) vk_img_observe(e.v, 1u << IMG_OBS_GPU, pb->addr + base, want);
     const auto &writes = vp->mirror_stage[slot];
-    const auto write = writes.bindings.find(res.binding);
+    auto write = writes.bindings.end();
+    if (!Strict || !e.v->fast_descriptor_inputs || (vp->storage_write_mask[slot] >> (res.binding % 64) & 1))
+        write = writes.bindings.find(res.binding);
     if (pb->kind != POOL_COPY &&
         (write != writes.bindings.end() || (!writes.complete && (res.flags & CG_SHADER_RES_WRITTEN)))) {
         if (!e.v->strict_import) wr.import_writes.push_back(pb);
@@ -1156,6 +1303,7 @@ static uint32_t record_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, co
 
 template<bool Strict>
 void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr) {
+    ImportDetailScope timing(Strict ? e.b : nullptr, IF_DESC_PREP_RECORD, true);
     Vk *v = e.v;
     (void)p;
     const StageBin &sb = *vp->bin[st];
@@ -1295,9 +1443,7 @@ int must_draw(const Enc &e) { return e.b->sync || (e.pass && e.pass_layers > 1 &
 // The viewports a draw with stage set vp sets: all the state's (up to the device's) when a stage before the rasteriser
 // writes ViewportIndex and the device has several, else one (D_VIEWPORT made dirty when it changes)
 void viewport_count(Enc &e, const VkProg *vp) {
-    uint32_t n = 1;
-    for (int st : {CG_STAGE_VS, CG_STAGE_TES, CG_STAGE_GS, CG_STAGE_MESH})
-        if (vp && vp->bin[st] && vp->bin[st]->refl && (vp->bin[st]->refl->builtins & CG_SHADER_BI_VIEWPORT)) n = 16;
+    uint32_t n = vp ? vp->viewports : 1u;
     if (n > 1 && !e.v->has_multi_viewport) {
         static int told;
         if (!told++) vk_log(e.v, "core: a stage writes ViewportIndex, the device has one viewport: viewport 0 only (logged once)");
@@ -1499,6 +1645,34 @@ VkPipeline standin_get(Enc &e, const Program *p, const PipeDesc &d) {
     return pl;
 }
 
+static bool compact_pipeline_keys(const Enc &e) {
+#ifdef __PROSPERO__
+    return e.compact_pipe_front != nullptr;
+#else
+    (void)e;
+    return false;
+#endif
+}
+
+static VkPipeline draw_pipe(Enc &e, const Program *p, const DrawKey *key,
+                            int topology, int variant, uint32_t inputs, bool standin = false) {
+#ifdef __PROSPERO__
+    if (!key) {
+        if (e.pipe_format_pass != e.pass) {
+            e.pipe_pass_formats = pipe_formats(*e.pass);
+            e.pipe_format_pass = e.pass;
+        }
+        Pipelines *ps = standin ? e.v->standin_pipes : e.v->pipes;
+        const bool sync = (standin ? e.b->sync || e.v->cfg->standin_only : must_draw(e)) || p->restore;
+        // The enclosing draw scope samples lookup time on reporting frames.
+        return (VkPipeline)pipelines_get_compact(ps, *e.compact_pipe_front, e.pipe_pass_formats,
+                                                  p->id, topology, variant, standin, sync, &e.b->pipeline_wait_ns);
+    }
+#endif
+    const PipeDesc desc = desc_of(e.v, p, *key, topology, variant, inputs, standin);
+    return standin ? standin_get(e, p, desc) : pipe_get(e, p, desc);
+}
+
 // The real pipeline is asked for unless only stand-ins are (CgCoreConfig.standin_only) and the program has one
 int want_real(const Enc &e, const Program *p) { return !(e.v->cfg->standin_only && ((const VkProg *)p->be)->pull); }
 
@@ -1580,12 +1754,21 @@ void push_consts(Enc &e, const VkProg *vp, const Program *program) {
             work.push_back({e.access_pass, program});
     }
     if (!vp->push_bytes || !vp->push_stages) return;
+    const uint32_t n = vp->push_bytes < 256 ? vp->push_bytes : 256;
+    const uint32_t limit = e.v->shader_bounds ? e.v->pool_guest_limit : 0u;
+    const bool has_access = n >= CG_SHADER_PUSH_ACCESS_LOG + 16 && e.v->shader_access_address && e.v->cur_frame >= 0;
+    if (!has_access && e.push_const_gen == e.v->push_const_gen &&
+        e.push_const_stages == vp->push_stages && e.push_const_bytes == vp->push_bytes &&
+        e.push_const_gpages == e.v->gpages_addr && e.push_const_limit == limit &&
+        (e.push_const_layout == vp->layout ||
+         (e.v->strict_import &&
+          (vp->push_stages & VK_SHADER_STAGE_ALL_GRAPHICS) == VK_SHADER_STAGE_ALL_GRAPHICS)))
+        return;
     uint8_t b[256] = {};
-    uint32_t n = vp->push_bytes < 256 ? vp->push_bytes : 256;
     if (n >= CG_SHADER_PUSH_GUEST_PAGES + 8) memcpy(b + CG_SHADER_PUSH_GUEST_PAGES, &e.v->gpages_addr, 8);
     if (e.v->shader_bounds && n >= CG_SHADER_PUSH_POOL_LIMIT + 4)
         memcpy(b + CG_SHADER_PUSH_POOL_LIMIT, &e.v->pool_guest_limit, 4);
-    if (n >= CG_SHADER_PUSH_ACCESS_LOG + 16 && e.v->shader_access_address && e.v->cur_frame >= 0) {
+    if (has_access) {
         const uint64_t address = e.v->shader_access_address +
             sizeof(ShaderAccessRecord) * CG_SHADER_ACCESS_KINDS * e.v->cur_frame;
         memcpy(b + CG_SHADER_PUSH_ACCESS_LOG, &address, 8);
@@ -1593,6 +1776,16 @@ void push_consts(Enc &e, const VkProg *vp, const Program *program) {
         memcpy(b + CG_SHADER_PUSH_ACCESS_LOG + 12, &e.access_pass, 4);
     }
     vkCmdPushConstants(e.cb, vp->layout, vp->push_stages, 0, n, b);
+    if (!has_access) {
+        e.push_const_stages = vp->push_stages;
+        e.push_const_bytes = vp->push_bytes;
+        e.push_const_gpages = e.v->gpages_addr;
+        e.push_const_limit = limit;
+        e.push_const_gen = e.v->push_const_gen;
+        e.push_const_layout = vp->layout;
+    } else {
+        e.push_const_stages = 0;
+    }
 }
 
 // Allocate a per-frame descriptor set for a program whose set 0 exceeds maxPushDescriptors (reset on frame reuse/flush)
@@ -1682,8 +1875,10 @@ static bool recover_cpu_inputs(Enc &e, std::span<const EncoderRead> reads) {
 
 template<bool Strict>
 static bool prepare_cpu_inputs(Enc &e, const VkProg *vp, bool graphics) {
-    ImportDetailScope timing(Strict ? e.b : nullptr, IF_FETCH_RECORD, true);
+    ImportFetchScope timing(Strict ? e.b : nullptr, IF_FETCH_INPUTS);
     Vk *v = e.v;
+    e.storage_inputs_ready = false;
+    e.storage_inputs_program = nullptr;
     if constexpr (!Strict) {
         if (graphics) v->desktop_rebind_inputs = false;
     }
@@ -1699,22 +1894,60 @@ static bool prepare_cpu_inputs(Enc &e, const VkProg *vp, bool graphics) {
         e.import_inputs_program = nullptr;
         return true;
     }
-    if constexpr (Strict)
-        if (!v->import_write_seq && !v->readback_write_epoch && !v->copy_gpu_write_epoch) return true;
+    auto mark_ready = [&]() {
+        if constexpr (Strict) {
+            if (!v->encode_bytes && !__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) {
+                e.storage_inputs_ready = true;
+                e.storage_inputs_program = vp;
+            }
+        }
+    };
+    const bool clean_copy_inputs = Strict && v->fast_descriptor_inputs && !v->copy_gpu_write_epoch &&
+                                   !__atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE);
+    if constexpr (Strict) {
+        const bool no_writers = !v->import_write_seq && !v->readback_write_epoch && !v->copy_gpu_write_epoch;
+        // A completed writer can still require a graphics descriptor repush.
+        const bool descriptors_current = !graphics || (e.readback_descriptors_epoch == v->readback_write_epoch &&
+            (!v->import_write_seq || e.import_descriptors_seq >= v->import_cpu_done));
+        if (no_writers || (clean_copy_inputs && v->import_write_seq <= v->import_cpu_done && descriptors_current)) {
+            mark_ready();
+            return true;
+        }
+    }
     if (e.import_inputs_epoch == v->import_write_epoch && e.readback_inputs_epoch == v->readback_write_epoch &&
         e.copy_inputs_epoch == v->copy_gpu_write_epoch &&
         e.import_inputs_program == vp &&
-        !memcmp(e.import_inputs_gen, e.s.gen, sizeof e.import_inputs_gen)) return true;
+        !memcmp(e.import_inputs_gen, e.s.gen, sizeof e.import_inputs_gen)) {
+        mark_ready();
+        return true;
+    }
     uint64_t descriptors = 0, handles = 0;
     uint64_t watch_begin = UINT64_MAX, watch_end = 0;
     bool buffer_descriptors = false;
     std::vector<EncoderRead> reads;
     for (int st = 0; st < CG_STAGES; ++st) {
         if (vp->set_of[st] < 0 || !vp->bin[st] || !vp->bin[st]->refl) continue;
+        if (vp->storage_resources[st].empty() && !vp->has_storage_image_writes) continue;
         const auto &refl = *vp->bin[st]->refl;
         const int stage = vp->state_of[st];
+        uint32_t clean_banks = 0;
+        if constexpr (Strict) {
+            if (clean_copy_inputs && !vp->has_storage_image_writes)
+                for (uint32_t mask = vp->storage_bank_mask[st]; mask; mask &= mask - 1) {
+                    const uint32_t slot = std::countr_zero(mask);
+                    if (inline_bank(e, stage, slot + 3)) continue;
+                    const CgRange &u = e.s.ubo[stage][slot];
+                    if (!u.size) continue;
+                    CgRange span{};
+                    const PoolBuf *pool = vk_mem_descriptor_pool(v, u.addr, u.size, &span);
+                    if (pool && u.addr >= span.addr && u.addr - span.addr < span.size &&
+                        u.size <= span.size - (u.addr - span.addr) && !vk_mem_import_pending(v, pool))
+                        clean_banks |= 1u << slot;
+                }
+        }
         auto writer = [&](uint32_t bank, uint64_t offset, uint64_t size, bool required) -> uint64_t {
             if (bank < 3 || bank - 3 >= CG_MAX_UBO || inline_bank(e, stage, bank)) return 0;
+            buffer_descriptors |= required;
             const CgRange &u = e.s.ubo[stage][bank - 3];
             if (u.size < offset + size) return 0;
             const uint64_t addr = u.addr + offset;
@@ -1722,7 +1955,14 @@ static bool prepare_cpu_inputs(Enc &e, const VkProg *vp, bool graphics) {
                 watch_begin = std::min(watch_begin, addr);
                 watch_end = std::max(watch_end, addr + size);
             }
-            const PoolBuf *pool = (Strict || v->copy_gpu_write_epoch) ? vk_mem_find(v, addr, size) : nullptr;
+            // Keep descriptor generations and the watched byte span identical to the per-resource path.
+            if constexpr (Strict)
+                if (clean_banks >> (bank - 3) & 1) return v->import_write_seq ? v->import_cpu_done : 0;
+            const PoolBuf *pool = nullptr;
+            if constexpr (Strict)
+                pool = required ? vk_mem_descriptor_pool(v, addr, size) : vk_mem_find(v, addr, size);
+            else if (v->copy_gpu_write_epoch)
+                pool = vk_mem_find(v, addr, size);
             if (v->copy_gpu_write_epoch && pool && vk_mem_copy_cpu_stale(*pool, addr, size)) {
                 if (required) {
                     auto [it, added] = e.recovered_descriptors.try_emplace(addr);
@@ -1733,19 +1973,18 @@ static bool prepare_cpu_inputs(Enc &e, const VkProg *vp, bool graphics) {
             return std::max(vk_mem_import_writer(v, addr, size, pool),
                             vk_mem_readback_recording(v, addr, size));
         };
-        for (const auto &res : std::span(refl.resources, refl.resource_count))
-            if (res.kind == CG_SHADER_RES_STORAGE) {
-                buffer_descriptors |= res.bank >= 3 && res.bank - 3 < CG_MAX_UBO && !inline_bank(e, stage, res.bank);
-                descriptors = std::max(descriptors, writer(res.bank, res.offset, 12, true));
-            }
-        for (const auto &res : std::span(refl.pooled, refl.pooled_count)) {
-            if (res.kind != CG_SHADER_RES_IMAGE || !(res.flags & CG_SHADER_RES_WRITTEN) ||
-                (res.flags & CG_SHADER_RES_PER_DRAW) || res.count > 64) continue;
-            for (uint64_t k = 0; k < std::max(1u, res.count); ++k) {
-                const uint64_t stride = k << res.size_shift;
-                handles = std::max(handles, writer(res.bank, res.offset + stride, 4, false));
-                if (res.flags & CG_SHADER_RES_SECONDARY)
-                    handles = std::max(handles, writer(res.bank2, res.offset2 + stride, 4, false));
+        for (const CgShaderResource *res : vp->storage_resources[st])
+            descriptors = std::max(descriptors, writer(res->bank, res->offset, 12, true));
+        if (vp->has_storage_image_writes) {
+            for (const auto &res : std::span(refl.pooled, refl.pooled_count)) {
+                if (res.kind != CG_SHADER_RES_IMAGE || !(res.flags & CG_SHADER_RES_WRITTEN) ||
+                    (res.flags & CG_SHADER_RES_PER_DRAW) || res.count > 64) continue;
+                for (uint64_t k = 0; k < std::max(1u, res.count); ++k) {
+                    const uint64_t stride = k << res.size_shift;
+                    handles = std::max(handles, writer(res.bank, res.offset + stride, 4, false));
+                    if (res.flags & CG_SHADER_RES_SECONDARY)
+                        handles = std::max(handles, writer(res.bank2, res.offset2 + stride, 4, false));
+                }
             }
         }
     }
@@ -1764,6 +2003,7 @@ static bool prepare_cpu_inputs(Enc &e, const VkProg *vp, bool graphics) {
     e.readback_inputs_epoch = v->readback_write_epoch;
     e.copy_inputs_epoch = v->copy_gpu_write_epoch;
     memcpy(e.import_inputs_gen, e.s.gen, sizeof e.import_inputs_gen);
+    mark_ready();
     return true;
 }
 
@@ -1961,12 +2201,22 @@ static bool publish_mapped_epoch(Enc &e, const Program *p, const VkProg *vp, con
 // Binding generations do not track pools lazily materialized by index or indirect argument lookup,
 // or a storage texel handle supplied through a uniform-buffer update.
 static inline bool publish_mapped_writes(Enc &e, const Program *p, const VkProg *vp, const CgRecDispatch *dispatch = nullptr) {
+    if (e.v->strict_import && !__atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE)) return true;
     return !(vp->mirror_texel_writes || vk_mem_mirror_mapped_pending(e.v, vp)) || publish_mapped_epoch(e, p, vp, dispatch);
+}
+
+static void profile_push_set0(Enc &e, uint32_t count, uint32_t total) {
+    if (!e.profile) return;
+    e.profile->value[SM_PUSH_EMITTED] += count != 0;
+    e.profile->value[SM_PUSH_EMITTED_WRITES] += count;
+    e.profile->value[SM_PUSH_SKIPPED] += !count && total != 0;
 }
 
 // 0: set 0 could not be given in full (the caller must not draw or dispatch with it: the shaders would read an unbound
 // or partly undefined set, which a GPU may fault on)
+template<bool Strict>
 int bind_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, Writes &wr) {
+    if constexpr (Strict) e.b->import_count(IF_SET0_BUILDS);
     static int told;
     if (wr.bad) {
         if (told++ < 8) vk_log(e.v, "core: set 0 left incomplete (%u bindings written): the command is skipped", wr.n);
@@ -1985,6 +2235,8 @@ int bind_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, Writes &wr) {
     }
     if (!e.mirror_publications.empty()) [[unlikely]]
         if (!publish_mirror_writes_pending(e)) return 0;
+    ImportDetailScope timing(Strict ? e.b : nullptr, IF_DESC_EMIT_RECORD, true);
+    if (e.set0_history) e.set0_history[at == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0].program = nullptr;
     if (!vp->use_desc_set) {
         uint32_t count = wr.n;
         const VkWriteDescriptorSet *writes = wr.w;
@@ -1996,11 +2248,11 @@ int bind_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, Writes &wr) {
         } else if (e.profile) {
             record_set0(e, vp, at, wr);
         }
-        if (count) vkCmdPushDescriptorSetKHR(e.cb, at, vp->layout, 0, count, writes);
-        if (e.profile) {
-            e.profile->value[SM_PUSH_EMITTED] += count != 0;
-            e.profile->value[SM_PUSH_EMITTED_WRITES] += count;
+        if (count) {
+            vkCmdPushDescriptorSetKHR(e.cb, at, vp->layout, 0, count, writes);
+            if constexpr (Strict) e.b->import_count(IF_SET0_WRITES, count);
         }
+        profile_push_set0(e, count, wr.n);
         return 1;
     }
     VkDescriptorSet ds = alloc_set0(e.v, vp->set[0]);
@@ -2009,7 +2261,10 @@ int bind_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, Writes &wr) {
         return 0;
     }
     for (uint32_t i = 0; i < wr.n; i++) wr.w[i].dstSet = ds;
-    if (wr.n) vkUpdateDescriptorSets(e.v->dev, wr.n, wr.w, 0, nullptr);
+    if (wr.n) {
+        vkUpdateDescriptorSets(e.v->dev, wr.n, wr.w, 0, nullptr);
+        if constexpr (Strict) e.b->import_count(IF_SET0_WRITES, wr.n);
+    }
     vkCmdBindDescriptorSets(e.cb, at, vp->layout, 0, 1, &ds, 0, nullptr);
     if (e.profile) record_set0(e, vp, at, wr);
     else if (e.set0_history) e.set0_history[at == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0].layout = VK_NULL_HANDLE;
@@ -2031,7 +2286,7 @@ int push_set(Enc &e, const Program *p, const VkProg *vp, VkPipelineBindPoint at)
         // A cut retires staging already referenced by this set. The caller can retry with fresh bindings.
         return 0;
     }
-    if (!bind_set0(e, vp, at, wr)) return 0;
+    if (!bind_set0<Strict>(e, vp, at, wr)) return 0;
     e.pools_bound[at == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0] = VK_NULL_HANDLE;   // (a push may have disturbed it)
     bind_pools(e, vp->layout, at);
     push_consts(e, vp, p);
@@ -2092,7 +2347,9 @@ static void issue_arrays_indirect(Enc &e, VkBuffer buf, VkDeviceSize off) {
     query_draw(e, 1);
 }
 
+template<bool Strict>
 int issue(Enc &e, const CgRecHdr *h, const Program *p, const VkProg *vp) {
+    ImportDetailScope timing(Strict ? e.b : nullptr, IF_DRAW_COMMAND, true);
     if (h->op == CG_REC_DRAW) {
         const auto &d = *(const CgRecDraw *)(h + 1);
         if (d.count <= 0 || d.instances <= 0) return 0;
@@ -2116,6 +2373,7 @@ int issue(Enc &e, const CgRecHdr *h, const Program *p, const VkProg *vp) {
     }
     const int type = direct ? direct->index_type : indirect.index_type;
     const bool indexed = direct || h->op == CG_REC_DRAW_IDX_IND || type >= 0;
+    uint32_t first_index = 0;
     if (indexed) {
         VkIndexType index = type == 2 ? VK_INDEX_TYPE_UINT32 : type == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT8_EXT;
         if (index == VK_INDEX_TYPE_UINT8_EXT && !e.v->has_uint8_index) {
@@ -2128,12 +2386,24 @@ int issue(Enc &e, const CgRecHdr *h, const Program *p, const VkProg *vp) {
         const uint64_t ibuf = direct ? direct->ibuf : indirect.ibuf;
         const uint64_t element = type >= 0 && type <= 2 ? 1u << type : 0;
         const uint64_t span = direct ? (uint64_t)direct->count * element : element;
-        if (!element || !buf_of(e.v, ibuf, span, &buf, &off) || off % element) {
+        const PoolBuf *pb = element ? (Strict ? vk_mem_index_buf(e.v, ibuf, span ? span : 1)
+                                              : vk_mem_buf(e.v, ibuf, span ? span : 1)) : nullptr;
+        if (!pb || (ibuf - pb->addr) % element) {
             no_pool(e.v, "index buffer", ibuf);
             e.b->draws_skipped++;
             return 0;
         }
-        vkCmdBindIndexBuffer(e.cb, buf, off, index);
+        if (e.v->observe_images) vk_img_observe(e.v, 1u << IMG_OBS_GPU, ibuf, span ? span : 1);
+        buf = pb->buf, off = ibuf - pb->addr;
+        VkDeviceSize bind_off = off;
+        if (direct && (off / element) + (uint64_t)direct->count <= UINT32_MAX) {
+            first_index = (uint32_t)(off / element);
+            bind_off = 0;
+        }
+        if (buf != e.bound_ibuf || bind_off != e.bound_ioff || index != e.bound_itype) {
+            vkCmdBindIndexBuffer(e.cb, buf, bind_off, index);
+            e.bound_ibuf = buf, e.bound_ioff = bind_off, e.bound_itype = index;
+        }
     }
     if (direct) {
         if (!publish_mapped_writes(e, p, vp)) [[unlikely]] {
@@ -2141,7 +2411,7 @@ int issue(Enc &e, const CgRecHdr *h, const Program *p, const VkProg *vp) {
             return 0;
         }
         query_draw(e, 0);
-        vkCmdDrawIndexed(e.cb, (uint32_t)direct->count, (uint32_t)direct->instances, 0, direct->base_vertex,
+        vkCmdDrawIndexed(e.cb, (uint32_t)direct->count, (uint32_t)direct->instances, first_index, direct->base_vertex,
                          (uint32_t)direct->base_instance);
         query_draw(e, 1);
         return 1;
@@ -2283,13 +2553,16 @@ int gs_prepare(Enc &e, const CgRecHdr *h, Program *p, int prim, GsDraw &g) {
     int lc = topo == 0 ? 0 : topo == 1 ? 1 : 2;
     int standin = 0;   // the storing draw through the stand-in (its vertex stage pulling)
     if (v->pipe_mode) {
-        const DrawKey k = draw_key(e, p, prim, store_restart);
-        record(e, p, prim, store_restart, &k);
+        ImportDetailScope timing(Strict ? e.b : nullptr, IF_PIPELINE_RECORD, true);
+        DrawKey k;
+        const DrawKey *key = nullptr;
+        if (!compact_pipeline_keys(e)) k = draw_key(e, p, prim, store_restart), key = &k;
+        record(e, p, prim, store_restart, key);
         const uint32_t in = p->sum.st[CG_STAGE_VS].inputs;
-        store = want_real(e, p) ? pipe_get(e, p, desc_of(v, p, k, topo_class(store_prim), 0, in, 0)) : VK_NULL_HANDLE;
+        store = want_real(e, p) ? draw_pipe(e, p, key, topo_class(store_prim), 0, in) : VK_NULL_HANDLE;
         if (!store && v->standins && vp->pull)
-            store = standin_get(e, p, desc_of(v, p, k, topo_class(store_prim), 0, in, 1)), standin = store != VK_NULL_HANDLE;
-        drawp = store ? pipe_get(e, p, desc_of(v, p, k, lc, 1 + t, 0, 0)) : VK_NULL_HANDLE;
+            store = draw_pipe(e, p, key, topo_class(store_prim), 0, in, true), standin = store != VK_NULL_HANDLE;
+        drawp = store ? draw_pipe(e, p, key, lc, 1 + t, 0) : VK_NULL_HANDLE;
         if (!store || !drawp) {
             e.b->draws_skipped++, e.b->pipeline_waits++;
             return 0;
@@ -2355,7 +2628,7 @@ int gs_store(Enc &e, const GsDraw &g, bool rebound = false) {
     const ImportOutputs outputs = bound ? prepare_import_outputs<Strict>(e, vp, 0) : ImportOutputs::Failed;
     if (outputs == ImportOutputs::Rebind && !rebound) return gs_store<Strict>(e, g, true);
     if (outputs == ImportOutputs::Ready) vkCmdSetRasterizerDiscardEnable(e.cb, VK_TRUE);
-    if (outputs != ImportOutputs::Ready || !issue(e, g.h, g.p, vp)) {
+    if (outputs != ImportOutputs::Ready || !issue<Strict>(e, g.h, g.p, vp)) {
         if (outputs != ImportOutputs::Ready) e.b->draws_skipped++;
         memset(e.emu, 0, sizeof e.emu);
         reset_bindings(e);
@@ -2661,7 +2934,7 @@ struct HandleOf {
 };
 template<bool Strict>
 static int64_t handle_word(const HandleOf &h, uint32_t bank, uint64_t off) {
-    ImportDetailScope timing(Strict && !h.view_preflight ? h.e->b : nullptr, IF_FETCH_RECORD, true);
+    ImportFetchScope timing(Strict && !h.view_preflight ? h.e->b : nullptr, IF_FETCH_HANDLE);
     uint32_t w = 0;
     if (const State::Inline *k = inline_bank(*h.e, h.ss, bank)) {
         if (off + 4 > k->size) return -1;
@@ -2675,6 +2948,7 @@ static int64_t handle_word(const HandleOf &h, uint32_t bank, uint64_t off) {
     if (u.size < off + 4) return -1;
     Vk *v = h.e->v;
     const uint64_t addr = u.addr + off;
+    ImportDetailScope live_fetch(Strict && h.view_preflight ? h.e->b : nullptr, IF_VIEW_FETCH, true);
     // The imported word can be a copied readback destination even when its
     // buffer has no pending direct writer. Resolve it outside rendering.
     if (Strict && h.view_preflight && vk_mem_readback_pending(v, addr, 4) &&
@@ -2693,7 +2967,10 @@ static int64_t handle_word(const HandleOf &h, uint32_t bank, uint64_t off) {
     } else bytes = vk_encode_bytes(v, addr, 4);
     if (!bytes) return -1;
     memcpy(&w, bytes, 4);
-    if constexpr (Strict) h.e->b->import_count(IF_HANDLE_READS);
+    if constexpr (Strict) {
+        h.e->b->import_count(IF_HANDLE_READS);
+        if (h.view_preflight) h.e->b->import_count(IF_VIEW_WORDS);
+    }
     if (h.e->profile) h.e->profile->value[SM_HANDLE_WORDS]++;
     return w;
 }
@@ -2708,11 +2985,15 @@ static int64_t pooled_handle(void *u, const CgShaderResource &res, uint32_t k) {
     return b < 0 ? -1 : (int64_t)(((uint64_t)a << res.shift | (uint64_t)b << res.shift2) & 0xffffffffull);
 }
 
+static void import_dirty_view(Enc &e, uint32_t id) {
+    if (id < e.v->pool_img.size())
+        if (Img *im = e.v->pool_img[id]; im && im->dirty) e.import_sampled.push_back(id);
+}
+
 // Gather the dirty views the next program may use. An unresolved handle requires full validation.
 static bool import_program_views(Enc &e, bool compute, bool without_wait) {
-    ImportDetailScope timing(e.b, IF_FETCH_RECORD, true);
-    auto &views = e.import_sampled;
-    views.clear();
+    ImportFetchScope timing(e.b, IF_FETCH_VIEWS);
+    e.import_sampled.clear();
     const Program *p = encode_program(e, compute ? e.s.cprogram : e.s.program, SM_LOOKUP_BIND);
     if (!p || __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) != PROG_READY || !p->be || p->emulated)
         return false;
@@ -2743,8 +3024,7 @@ static bool import_program_views(Enc &e, bool compute, bool without_wait) {
                     : pooled_handle<true>(&h, r, k);
                 if (handle < 0) return false;
                 const uint32_t id = handle_tex((uint64_t)handle);
-                if (id >= e.v->pool_img.size()) continue;
-                if (Img *im = e.v->pool_img[id]; im && im->dirty) views.push_back(id);
+                import_dirty_view(e, id);
             }
         }
     }
@@ -2766,11 +3046,16 @@ static void refresh_import_images(Enc &e, bool resolve, bool compute, bool handl
     vk_pool_sync(v, e.cb, *e.b->bt, known ? &e.import_sampled : nullptr);
     if (!sync_flush(e) || vk_submit_terminal(v)) return;
     if (copy != v->pool_cur) reset_bindings(e);
+    else {
+        e.pools_bound[1] = VK_NULL_HANDLE;
+        if (e.set0_history) e.set0_history[1].layout = VK_NULL_HANDLE;
+    }
     if (resume) begin_rendering(e, *e.pass, load);
 }
 
 template<bool Strict>
 static void mark_storage_writes(Enc &e, const VkProg *vp) {
+    if (!vp->has_storage_image_writes) return;
     for (int st = 0; st < CG_STAGES; st++)
         if (vp->set_of[st] >= 0 && vp->bin[st] && vp->bin[st]->refl && vp->bin[st]->refl->pooled_count) {
             HandleOf h = {&e, vp->state_of[st]};
@@ -2940,13 +3225,16 @@ void draw(Enc &e, const CgRecHdr *h, bool rebound = false) {
     int standin = 0;   // drawn by the stand-in: its set, the vertex stage pulling
     VkPipeline pl = VK_NULL_HANDLE;
     if (e.v->pipe_mode) {   // the pipeline of this program and the state the device cannot set dynamically
-        const DrawKey k = draw_key(e, p, prim, store_restart);
-        record(e, p, prim, store_restart, &k);
+        ImportDetailScope timing(Strict ? e.b : nullptr, IF_PIPELINE_RECORD, true);
+        DrawKey k;
+        const DrawKey *key = nullptr;
+        if (!compact_pipeline_keys(e)) k = draw_key(e, p, prim, store_restart), key = &k;
+        record(e, p, prim, store_restart, key);
         const uint32_t in = p->sum.st[CG_STAGE_VS].inputs;
-        pl = want_real(e, p) ? pipe_get(e, p, desc_of(e.v, p, k, topo_class(prim), variant, in, 0)) : VK_NULL_HANDLE;
+        pl = want_real(e, p) ? draw_pipe(e, p, key, topo_class(prim), variant, in) : VK_NULL_HANDLE;
         VkProg *pull = ((VkProg *)p->be)->pull;
         if (!pl && !variant && e.v->standins && pull) {   // the real one being built: its stand-in while it is
-            pl = standin_get(e, p, desc_of(e.v, p, k, topo_class(prim), 0, in, 1));
+            pl = draw_pipe(e, p, key, topo_class(prim), 0, in, true);
             if (pl) standin = 1, vp = pull;
         }
         if (!pl) {   // being built (or failed): the draw waits for a later frame
@@ -2962,7 +3250,8 @@ void draw(Enc &e, const CgRecHdr *h, bool rebound = false) {
             return;
         }
     }
-    if (vp != e.bound_set) for (uint32_t &g : e.pushed_gen) g = 0;   // (another layout)
+    const bool same_set = vp == e.bound_set;
+    if (!same_set) for (uint32_t &g : e.pushed_gen) g = 0;   // (another layout)
     int changed = standin;
     for (int st = 0; st < CG_STAGES; st++) changed |= vp->set_of[st] >= 0 && e.pushed_gen[st] != e.s.gen[st];
     if constexpr (!Strict) {
@@ -2971,52 +3260,157 @@ void draw(Enc &e, const CgRecHdr *h, bool rebound = false) {
             return;
         }
     }
-    bind_set(e, vp);
-    e.bound_set = vp;
-    if (pl && pl != e.bound_pipe) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl), e.bound_pipe = pl;
-    if (prim != e.s.prim) vkCmdSetPrimitiveTopology(e.cb, topo), e.s.prim = prim;
-    viewport_count(e, vp);
-    set_dynamic(e, base);
-    if (standin) {   // no vertex input: the stage pulls its attributes from the streams as storage buffers
-        if (!pull_bind(e, p)) {
-            e.b->draws_skipped++;
-            return;
-        }
-        if (!(e.v->statics & PS_VERTEX)) vkCmdSetVertexInputEXT(e.cb, 0, nullptr, 0, nullptr);
-        forget_vertex(e);
-        e.b->standin_draws++;
-    } else {
-        set_vertex(e, p);
-    }
+    {
+        ImportDetailScope timing(Strict ? e.b : nullptr, IF_DYNAMIC_RECORD, true);
+        bind_set(e, vp);
+        e.bound_set = vp;
+        if (pl && pl != e.bound_pipe) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl), e.bound_pipe = pl;
+        if (prim != e.s.prim) vkCmdSetPrimitiveTopology(e.cb, topo), e.s.prim = prim;
+        viewport_count(e, vp);
+        set_dynamic(e, base);
+        if (standin) {   // no vertex input: the stage pulls its attributes from the streams as storage buffers
+            if (!pull_bind(e, p)) {
+                e.b->draws_skipped++;
+                return;
+            }
+            if (!(e.v->statics & PS_VERTEX)) vkCmdSetVertexInputEXT(e.cb, 0, nullptr, 0, nullptr);
+            forget_vertex(e);
+            e.b->standin_draws++;
+        } else {
+            set_vertex(e, p);
+        }    }
+
     // one push of every stage's descriptors (one push-descriptor set a layout) when any stage's bindings changed; a
     // stand-in's every draw (its layout block is the draw's)
     if (changed) {
         static thread_local Writes wr;
-        wr.reset(compact_set0_writes && e.v->push_set0_delta && !vp->use_desc_set && !e.b->trace);
-        for (int st = 0; st < CG_STAGES; st++)
-            if (vp->set_of[st] >= 0) {
+        const bool partial = Strict && compact_set0_writes && same_set && !standin && !vp->use_desc_set && !e.b->trace &&
+                             e.v->push_set0_delta && e.set0_history &&
+                             e.set0_history[0].program == vp && e.set0_history[0].layout == vp->layout &&
+                             e.set0_history[0].generation == e.v->flush_gen;
+        bool partial_ok = false;
+        if (partial) {
+            Set0History &last = e.set0_history[0];
+            static thread_local VkWriteDescriptorSet delta[Writes::CAP];
+            uint32_t delta_n = 0;
+            uint32_t next_gen[CG_STAGES];
+            memcpy(next_gen, e.pushed_gen, sizeof next_gen);
+            bool ok = true;
+            for (int st = 0; st < CG_STAGES; st++) {
+                if (vp->set_of[st] < 0 || e.pushed_gen[st] == e.s.gen[st]) continue;
+                wr.reset(true);
                 push_stage<Strict>(e, p, vp, st, wr);
-                e.pushed_gen[st] = e.s.gen[st];
+                if (wr.bad || e.v->flush_gen != last.generation || wr.n != last.stage_count[st]) {
+                    ok = false;
+                    break;
+                }
+                const uint32_t base_idx = last.stage_begin[st];
+                for (uint32_t i = 0; i < wr.n; ++i) {
+                    const BufferBinding &next = wr.bindings[i];
+                    BufferBinding &prev = last.writes[base_idx + i];
+                    if (prev.matches(next)) continue;
+                    prev = next;
+                    delta[delta_n++] = prev.write();
+                }
+                if (vp->mirror_storage_writes) {
+                    e.stage_storage_writes[st] = wr.import_writes;
+                    e.stage_storage_ranges[st] = wr.import_ranges;
+                }
+                next_gen[st] = e.s.gen[st];
             }
-        if (e.b->trace)
-            for (uint32_t i = 0; i < wr.n; i++)
-                vk_log(e.v, "core:   push binding %u type %d buffer %p+%llu range %llu image %p sampler %p", wr.w[i].dstBinding,
-                       (int)wr.w[i].descriptorType, wr.w[i].pBufferInfo ? (void *)wr.w[i].pBufferInfo->buffer : nullptr,
-                       wr.w[i].pBufferInfo ? (unsigned long long)wr.w[i].pBufferInfo->offset : 0ull,
-                       wr.w[i].pBufferInfo ? (unsigned long long)wr.w[i].pBufferInfo->range : 0ull,
-                       wr.w[i].pImageInfo ? (void *)wr.w[i].pImageInfo->imageView : nullptr,
-                       wr.w[i].pImageInfo ? (void *)wr.w[i].pImageInfo->sampler : nullptr);
-        if (!bind_set0(e, vp, VK_PIPELINE_BIND_POINT_GRAPHICS, wr)) {
-            for (uint32_t &g : e.pushed_gen) g = 0;   // (the next draw tries again)
-            if (standin) pull_unbind(e);
-            e.b->draws_skipped++;
-            return;
+            if (ok) {
+                memcpy(e.pushed_gen, next_gen, sizeof e.pushed_gen);
+                if constexpr (Strict) e.b->import_count(IF_SET0_BUILDS);
+                if (vp->mirror_storage_writes) {
+                    e.import_storage_writes[0].clear();
+                    e.import_storage_ranges[0].clear();
+                    for (int st = 0; st < CG_STAGES; st++) {
+                        if (vp->set_of[st] < 0) continue;
+                        e.import_storage_writes[0].insert(e.import_storage_writes[0].end(),
+                                                          e.stage_storage_writes[st].begin(),
+                                                          e.stage_storage_writes[st].end());
+                        e.import_storage_ranges[0].insert(e.import_storage_ranges[0].end(),
+                                                          e.stage_storage_ranges[st].begin(),
+                                                          e.stage_storage_ranges[st].end());
+                    }
+                    e.import_outputs[0].program = nullptr;
+                }
+                if (!e.mirror_publications.empty()) [[unlikely]]
+                    if (!publish_mirror_writes_pending(e)) {
+                        for (uint32_t &g : e.pushed_gen) g = 0;
+                        last.layout = VK_NULL_HANDLE, last.program = nullptr;
+                        e.b->draws_skipped++;
+                        return;
+                    }
+                if (delta_n) {
+                    ImportDetailScope timing(Strict ? e.b : nullptr, IF_DESC_EMIT_RECORD, true);
+                    vkCmdPushDescriptorSetKHR(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vp->layout, 0, delta_n, delta);
+                    if constexpr (Strict) e.b->import_count(IF_SET0_WRITES, delta_n);
+                }
+                if (e.profile && last.count) {
+                    e.profile->value[SM_PUSH_SETS]++;
+                    e.profile->value[SM_PUSH_WRITES] += last.count;
+                    e.profile->value[SM_PUSH_REPEATED] += last.count - delta_n;
+                    e.profile->value[SM_PUSH_ELIDABLE] += delta_n == 0;
+                }
+                profile_push_set0(e, delta_n, last.count);
+                if (e.pools_bound[0] != vp->layout) {
+                    e.pools_bound[0] = VK_NULL_HANDLE;
+                    bind_pools(e, vp->layout, VK_PIPELINE_BIND_POINT_GRAPHICS);
+                }
+                partial_ok = true;
+            } else {
+                last.layout = VK_NULL_HANDLE, last.program = nullptr;
+                for (uint32_t &g : e.pushed_gen) g = 0;
+            }
         }
-        if (e.pools_bound[0] != vp->layout) e.pools_bound[0] = VK_NULL_HANDLE;
-        bind_pools(e, vp->layout, VK_PIPELINE_BIND_POINT_GRAPHICS);
-        if (standin) {
-            pull_unbind(e);
-            for (uint32_t &g : e.pushed_gen) g = 0;   // (the next draw pushes its own)
+        if (!partial_ok) {
+            wr.reset(compact_set0_writes && e.v->push_set0_delta && !vp->use_desc_set && !e.b->trace);
+            uint16_t stage_begin[CG_STAGES] = {}, stage_count[CG_STAGES] = {};
+            for (int st = 0; st < CG_STAGES; st++)
+                if (vp->set_of[st] >= 0) {
+                    stage_begin[st] = (uint16_t)wr.n;
+                    const size_t w0 = wr.import_writes.size();
+                    const size_t r0 = wr.import_ranges.size();
+                    push_stage<Strict>(e, p, vp, st, wr);
+                    stage_count[st] = (uint16_t)(wr.n - stage_begin[st]);
+                    if constexpr (Strict) {
+                        if (vp->mirror_storage_writes) {
+                            e.stage_storage_writes[st].assign(wr.import_writes.begin() + w0, wr.import_writes.end());
+                            e.stage_storage_ranges[st].assign(wr.import_ranges.begin() + r0, wr.import_ranges.end());
+                        }
+                    }
+                    e.pushed_gen[st] = e.s.gen[st];
+                }
+            if (e.b->trace)
+                for (uint32_t i = 0; i < wr.n; i++)
+                    vk_log(e.v, "core:   push binding %u type %d buffer %p+%llu range %llu image %p sampler %p", wr.w[i].dstBinding,
+                           (int)wr.w[i].descriptorType, wr.w[i].pBufferInfo ? (void *)wr.w[i].pBufferInfo->buffer : nullptr,
+                           wr.w[i].pBufferInfo ? (unsigned long long)wr.w[i].pBufferInfo->offset : 0ull,
+                           wr.w[i].pBufferInfo ? (unsigned long long)wr.w[i].pBufferInfo->range : 0ull,
+                           wr.w[i].pImageInfo ? (void *)wr.w[i].pImageInfo->imageView : nullptr,
+                           wr.w[i].pImageInfo ? (void *)wr.w[i].pImageInfo->sampler : nullptr);
+            if (!bind_set0<Strict>(e, vp, VK_PIPELINE_BIND_POINT_GRAPHICS, wr)) {
+                for (uint32_t &g : e.pushed_gen) g = 0;   // (the next draw tries again)
+                if (e.set0_history) e.set0_history[0].program = nullptr;
+                if (standin) pull_unbind(e);
+                e.b->draws_skipped++;
+                return;
+            }
+            if (Strict && e.set0_history && !standin && !vp->use_desc_set && !e.b->trace &&
+                e.set0_history[0].layout == vp->layout && e.set0_history[0].generation == e.v->flush_gen) {
+                e.set0_history[0].program = vp;
+                memcpy(e.set0_history[0].stage_begin, stage_begin, sizeof stage_begin);
+                memcpy(e.set0_history[0].stage_count, stage_count, sizeof stage_count);
+            } else if (e.set0_history) {
+                e.set0_history[0].program = nullptr;
+            }
+            if (e.pools_bound[0] != vp->layout) e.pools_bound[0] = VK_NULL_HANDLE;
+            bind_pools(e, vp->layout, VK_PIPELINE_BIND_POINT_GRAPHICS);
+            if (standin) {
+                pull_unbind(e);
+                for (uint32_t &g : e.pushed_gen) g = 0;   // (the next draw pushes its own)
+            }
         }
     }
     const ImportOutputs outputs = prepare_import_outputs<Strict>(e, vp, 0);
@@ -3115,7 +3509,7 @@ void draw(Enc &e, const CgRecHdr *h, bool rebound = false) {
                 }
             }
     }
-    if (issue(e, h, p, vp)) {
+    if (issue<Strict>(e, h, p, vp)) {
         watch_draw(e, h, p);
         remember_draw(e, p, prim, store_restart);
         mark_storage_writes<Strict>(e, vp);
@@ -3232,9 +3626,12 @@ void draw_mesh(Enc &e, const CgRecHdr *h, bool rebound = false) {
     }
     VkPipeline pl = VK_NULL_HANDLE;
     if (v->pipe_mode) {
-        const DrawKey k = draw_key(e, p, PIPE_PRIM_MESH, 0);
-        record(e, p, PIPE_PRIM_MESH, 0, &k);
-        pl = pipe_get(e, p, desc_of(v, p, k, 2, PIPE_VARIANT_MESH, 0, 0));
+        ImportDetailScope timing(Strict ? e.b : nullptr, IF_PIPELINE_RECORD, true);
+        DrawKey k;
+        const DrawKey *key = nullptr;
+        if (!compact_pipeline_keys(e)) k = draw_key(e, p, PIPE_PRIM_MESH, 0), key = &k;
+        record(e, p, PIPE_PRIM_MESH, 0, key);
+        pl = draw_pipe(e, p, key, 2, PIPE_VARIANT_MESH, 0);
         if (!pl) {   // being built (or failed): the draw waits for a later frame
             e.b->draws_skipped++, e.b->pipeline_waits++;
             return;
@@ -3257,17 +3654,20 @@ void draw_mesh(Enc &e, const CgRecHdr *h, bool rebound = false) {
             return;
         }
     }
-    bind_set(e, vp);
-    e.bound_set = vp;
-    if (pl && pl != e.bound_pipe) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl), e.bound_pipe = pl;
-    viewport_count(e, vp);
-    set_dynamic(e, base);
+    {
+        ImportDetailScope timing(Strict ? e.b : nullptr, IF_DYNAMIC_RECORD, true);
+        bind_set(e, vp);
+        e.bound_set = vp;
+        if (pl && pl != e.bound_pipe) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl), e.bound_pipe = pl;
+        viewport_count(e, vp);
+        set_dynamic(e, base);
+    }
     if (changed) {
         static thread_local Writes wr;
         wr.reset(compact_set0_writes && e.v->push_set0_delta && !vp->use_desc_set && !e.b->trace);
         for (int st = 0; st < CG_STAGES; st++)
             if (vp->set_of[st] >= 0) push_stage<Strict>(e, p, vp, st, wr), e.pushed_gen[st] = e.s.gen[st];
-        if (!bind_set0(e, vp, VK_PIPELINE_BIND_POINT_GRAPHICS, wr)) {
+        if (!bind_set0<Strict>(e, vp, VK_PIPELINE_BIND_POINT_GRAPHICS, wr)) {
             for (uint32_t &x : e.pushed_gen) x = 0;   // (the next draw tries again)
             e.b->draws_skipped++, e.b->mesh_skipped++;
             return;
@@ -3286,16 +3686,19 @@ void draw_mesh(Enc &e, const CgRecHdr *h, bool rebound = false) {
     if (e.b->trace)
         vk_log(v, "core: draw op DRAW_MESH kind %d prog %u: %u %u %u, indirect %#llx (%u, stride %u) count %#llx", d->kind,
                e.s.program, d->x, d->y, d->z, (unsigned long long)d->ind, d->draws, d->stride, (unsigned long long)d->count);
-    vk_query_draw(v, e.cb, 0);
-    if (v->trace_draws) shader_checkpoint(e, p, CP_MESH);
-    if (v->watch_thread)
-        vk_watch_work(v, {p, h->op, {(uint32_t)d->kind, d->x, d->y, d->z, d->draws, d->stride}, d->ind, 0, d->count});
-    if (d->kind == CG_MESH_DIRECT || d->kind == CG_MESH_DIRECT_3D) vkCmdDrawMeshTasksEXT(e.cb, g[0], g[1], g[2]);
-    else if (args.counted)
-        vkCmdDrawMeshTasksIndirectCountEXT(e.cb, args.buffer, args.offset, args.buffer, args.offset - sizeof(uint32_t),
-                                         args.draws, args.stride);
-    else vkCmdDrawMeshTasksIndirectEXT(e.cb, args.buffer, args.offset, args.draws, args.stride);
-    vk_query_draw(v, e.cb, 1);
+    {
+        ImportDetailScope timing(Strict ? e.b : nullptr, IF_DRAW_COMMAND, true);
+        vk_query_draw(v, e.cb, 0);
+        if (v->trace_draws) shader_checkpoint(e, p, CP_MESH);
+        if (v->watch_thread)
+            vk_watch_work(v, {p, h->op, {(uint32_t)d->kind, d->x, d->y, d->z, d->draws, d->stride}, d->ind, 0, d->count});
+        if (d->kind == CG_MESH_DIRECT || d->kind == CG_MESH_DIRECT_3D) vkCmdDrawMeshTasksEXT(e.cb, g[0], g[1], g[2]);
+        else if (args.counted)
+            vkCmdDrawMeshTasksIndirectCountEXT(e.cb, args.buffer, args.offset, args.buffer, args.offset - sizeof(uint32_t),
+                                             args.draws, args.stride);
+        else vkCmdDrawMeshTasksIndirectEXT(e.cb, args.buffer, args.offset, args.draws, args.stride);
+        vk_query_draw(v, e.cb, 1);
+    }
     remember_draw(e, p, PIPE_PRIM_MESH, 0);
     e.b->mesh_draws++;
     // (a mesh pipeline has no vertex input, topology or restart state: a vertex draw after it sets them again)
@@ -3453,7 +3856,19 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
     }
     e.in_pass = 1, e.pass = &p, e.pass_layers = layers, e.rec_gen++;
     e.pass_storage_only = load == 2;
-    e.dirty |= D_MISC | D_BLEND;   // rasterization samples may differ from the previous pass, and which attachments blend
+    {
+        const uint32_t samples = p.ncolor && p.has_color[0] && p.color[0].img.samples > 1
+                                     ? p.color[0].img.samples
+                                     : p.has_depth && p.depth.img.samples > 1 ? p.depth.img.samples : 1;
+        uint32_t ints = 0;
+        for (uint32_t i = 0; i < p.ncolor && i < 8; i++)
+            if (p.has_color[i]) {
+                const Attach &a = p.color[i];
+                if (format_color_type(a.view.format ? a.view.format : a.img.format)) ints |= 1u << i;
+            }
+        if (samples != e.emitted_samples) e.dirty |= D_MISC;
+        if (ints != e.emitted_int_attachments) e.dirty |= D_BLEND;
+    }
     v->cur_in_pass = 1;
 }
 static void watch_pass(Enc &e, const Pass &p, const std::vector<Item> &items, size_t first) {
@@ -4724,6 +5139,11 @@ static std::vector<uint8_t> *batch_refresh_pools(Enc &e) {
     return &used;
 }
 
+static bool image_eviction_pressure(const Vk *v) {
+    return v->img_budget && (v->img_bytes > v->img_budget ||
+                            (v->mem_allocated > v->img_budget * 3 && v->img_bytes > v->img_budget / 2));
+}
+
 bool vk_execute(Vk *v, Batch &b) {
     b.strict_texture_refresh = v->strict_import;
     b.profile_import &= v->strict_import && v->import_stats;
@@ -4795,6 +5215,16 @@ bool vk_execute(Vk *v, Batch &b) {
     };
     Enc e;
     e.v = v, e.b = &b, e.cb = v->cur_cb, e.fgen = v->flush_gen;
+#ifdef __PROSPERO__
+    static const bool compact_keys = [] {
+        const char *setting = getenv("CG_VK_COMPACT_PIPELINE_KEYS");
+        return !setting || atoi(setting);
+    }();
+    if (compact_keys && v->strict_import && v->pipe_mode && !v->statics && !b.manifest && !v->residency) {
+        if (!v->compact_pipe_front) v->compact_pipe_front = std::make_unique<PipeCompactFront>();
+        e.compact_pipe_front = v->compact_pipe_front.get();
+    }
+#endif
     e.profile = submit_profiler();
     if (e.profile) {
         for (uint32_t &work : e.profile->cut_work) work = 0;
@@ -4845,6 +5275,12 @@ bool vk_execute(Vk *v, Batch &b) {
         watch_batch_inputs(v, *b.s);
         vk_watch_mirror(v, false);
     }
+    const bool has_gpu_work = !b.s || b.s->draws || b.s->dispatches || b.s->transfers || !b.s->passes.empty();
+    static const bool skip_idle_marks = [] {
+        const char *setting = getenv("CG_VK_SKIP_IDLE_MARKS");
+        return !setting || atoi(setting) != 0;
+    }();
+    const bool collect_marks = !skip_idle_marks || !v->strict_import || has_gpu_work;
     {
         SubmitPhase upload(SM_UPLOAD);
         vk_checkpoint(v, CP_MIRROR);
@@ -4856,9 +5292,9 @@ bool vk_execute(Vk *v, Batch &b) {
                 ImportDetailScope diagnostics(&b, IF_DIAGNOSTICS);
                 e.import_used = batch_refresh_pools(e);
             }
-            if (!vk_mem_upload(v, e.cb) && !vk_submit_terminal(v)) {
+            if (!vk_mem_upload(v, e.cb, collect_marks) && !vk_submit_terminal(v)) {
                 if (!sync_flush(e)) return abandon();
-                if (!vk_mem_upload(v, e.cb) && !vk_submit_terminal(v)) {
+                if (!vk_mem_upload(v, e.cb, collect_marks) && !vk_submit_terminal(v)) {
                     vk_log(v, "core: memory pool upload failed on retry, batch %llu", (unsigned long long)b.fence);
                     VkResult expected = VK_SUCCESS;
                     v->submit_error.compare_exchange_strong(expected, VK_ERROR_OUT_OF_DEVICE_MEMORY,
@@ -4872,16 +5308,26 @@ bool vk_execute(Vk *v, Batch &b) {
     vk_barrier_all(e.cb);
     if (!v->mirror_uniform_candidates.empty()) vk_mem_mirror_seed_uniforms(v, e.cb, f);
     if (v->watch_thread) vk_watch_mirror(v, true);
-    if (v->img_budget && (v->img_bytes > v->img_budget ||
-                          (v->mem_allocated > v->img_budget * 3 && v->img_bytes > v->img_budget / 2))) {
-        const uint64_t target_keep = v->img_bytes > v->img_budget ? (v->img_budget * 3 / 4) : (v->img_budget / 2);
-        vk_img_evict(v, v->img_bytes - target_keep, 0);   // (waits for the GPU only when it has something to evict)
-    }
     vk_checkpoint(v, CP_POOL, v->pool_cur);
     if (vk_submit_terminal(v)) return abandon();
     static const std::vector<uint32_t> no_samples;
-    vk_pool_sync(v, e.cb, *b.bt, v->strict_import ? &no_samples : nullptr);
+    const bool allow_eager = b.s && b.s->draws > 0;
+    static const bool defer_idle_pool_sync = [] {
+        const char *setting = getenv("CG_VK_DEFER_IDLE_POOL_SYNC");
+        return !setting || atoi(setting) != 0;
+    }();
+    const bool defer_pool = defer_idle_pool_sync && v->strict_import && !has_gpu_work &&
+                            v->pool_unready.empty() && !image_eviction_pressure(v);
+    if (!defer_pool)
+        vk_pool_sync(v, e.cb, *b.bt, v->strict_import ? &no_samples : nullptr, allow_eager,
+                     allow_speculative_eager_detile(v, b));
     if (!sync_flush(e) || vk_submit_terminal(v)) return abandon();
+    // Pending unbinds release image references before the eviction scan.
+    if (image_eviction_pressure(v)) {
+        const uint64_t target_keep = v->img_bytes > v->img_budget ? (v->img_budget * 3 / 4) : (v->img_budget / 2);
+        vk_img_evict(v, v->img_bytes - target_keep, 0);
+        if (vk_submit_terminal(v)) return abandon();
+    }
     if (v->async_encode) {
         const uint64_t start = v->submit_trace ? plat_now_ns() : 0;
         const auto outcome = defer_encode(e);
@@ -5076,6 +5522,10 @@ static void encode_batch_impl(Enc &e) {
     // Draw paths nest writer and fetch scopes only for selected records. Exact
     // submission, wait, and mark scopes use the full reporting frame.
     uint32_t work_sample = 0;
+    if constexpr (Strict) {
+        e.eager_sweep_dirty_gen = v->pool_dirty_gen;
+        e.eager_sweep_cpu_done = v->import_cpu_done;
+    }
     for (const Item &it : b.s->items) {
         if constexpr (Strict) {
             if (vk_submit_terminal(v)) break;
@@ -5113,6 +5563,17 @@ static void encode_batch_impl(Enc &e) {
             }
         }
         if (it.kind == IT_BEGIN) {
+            if constexpr (Strict) {
+                if (v->eager_ready_images && v->import_images_pending && !v->import_merge_pending &&
+                    !v->pool_dirty_images.empty() && b.s->draws > 0 &&
+                    (e.eager_sweep_dirty_gen != v->pool_dirty_gen || e.eager_sweep_cpu_done != v->import_cpu_done)) {
+                    e.eager_sweep_dirty_gen = v->pool_dirty_gen;
+                    e.eager_sweep_cpu_done = v->import_cpu_done;
+                    vk_pool_sweep_ready(v, e.cb, *b.bt, allow_speculative_eager_detile(v, b));
+                    e.pools_bound[1] = VK_NULL_HANDLE;
+                    if (e.set0_history) e.set0_history[1].layout = VK_NULL_HANDLE;
+                }
+            }
             ImportDetailScope timing(Strict ? &b : nullptr, IF_PASS_EDGES);
             e.access_pass = it.pass;
             if (v->trace_loss) v->recording.passes++;
@@ -5519,6 +5980,9 @@ void vk_pipe_free(Vk *v) {
     v->standin_pipes = nullptr;
     pipe_front_free(v->pipe_front), pipe_front_free(v->standin_front);
     v->pipe_front = v->standin_front = nullptr;
+#ifdef __PROSPERO__
+    v->compact_pipe_front.reset();
+#endif
     if (v->pcache) vkDestroyPipelineCache(v->dev, v->pcache, nullptr);
     v->pcache = VK_NULL_HANDLE;
 }

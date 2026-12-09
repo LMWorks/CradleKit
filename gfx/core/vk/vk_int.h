@@ -241,8 +241,13 @@ struct VkProg {
     int set_of[CG_STAGES];   // 0 for a stage the program has (every stage is in set 0), -1 none
     int use_desc_set = 0;    // 1 when set 0 exceeds maxPushDescriptors and uses per-frame VkDescriptorSet allocation
     bool mirror_storage_writes = false, mirror_global_writes = false, mirror_texel_writes = false;
-    bool cpu_buffer_inputs = false;
+    uint32_t storage_bank_mask[CG_STAGES] = {};
+    bool cpu_buffer_inputs = false, has_storage_image_writes = false, owns_layouts = true;
+    uint8_t viewports = 1;
+    std::vector<const CgShaderResource *> storage_resources[CG_STAGES];
     MirrorStageWrites mirror_stage[CG_STAGES];
+    // A missing bit rules out an analyzed write. Collisions still query the map.
+    uint64_t storage_write_mask[CG_STAGES] = {};
     std::vector<uint32_t> readonly_storage[CG_STAGES];
     struct MirrorTexelWrite { const CgShaderResource *resource; int stage; };
     std::vector<MirrorTexelWrite> mirror_texels;
@@ -480,6 +485,9 @@ struct Vk {
     uint32_t statics = 0;
     Pipelines *pipes = nullptr;
     PipeFront *pipe_front = nullptr, *standin_front = nullptr;   // the drawing thread's (vk_exec.cpp pipe_get)
+#ifdef __PROSPERO__
+    std::unique_ptr<PipeCompactFront> compact_pipe_front;
+#endif
     // Stand-ins (gfx/core/README.md, "Stand-in pipelines"): the pipeline path with the vertex layout in the key, and
     // shaderDrawParameters (and vertexPipelineStoresAndAtomics: vk_dev.cpp); their own Pipelines and build thread
     int standins = 0, has_draw_params = 0;
@@ -606,7 +614,9 @@ struct Vk {
     struct PoolHint {
         PoolBuf *pool = nullptr;
         uint64_t generation = 0, begin = 0, end = 0;
-    } pool_hints[2];   // ordinary bindings and reflected handles
+    } pool_hints[4];   // ordinary bindings, reflected handles, storage descriptor sources, index buffers
+    PoolHint storage_hints[4];
+    bool fast_descriptor_inputs = false, eager_ready_images = false, fast_texel_writes = false;
     struct RetiredPool {
         PoolBuf pool;
         uint64_t fence;
@@ -621,6 +631,28 @@ struct Vk {
     // spare_n read without it. Counted: kept, taken again, dropped
     PlatMutex spare_lock;
     PlatMutex typed_lock;        // every VkProg::fs_typed (pipeline builds run on the build thread and, sync, the drawing one)
+    PlatMutex layout_lock;       // interned set-0 and pipeline layouts
+    bool layout_lock_ready = false;
+    struct InternedBinding {
+        uint32_t binding, count;
+        VkDescriptorType type;
+        VkShaderStageFlags stages;
+        bool operator==(const InternedBinding &) const = default;
+    };
+    struct InternedSetLayout {
+        int use_desc_set = 0;
+        std::vector<InternedBinding> bindings;
+        VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+    };
+    struct InternedPipeLayout {
+        VkDescriptorSetLayout set0 = VK_NULL_HANDLE;
+        VkShaderStageFlags push_stages = 0;
+        uint32_t push_bytes = 0;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+    };
+    std::vector<InternedSetLayout> interned_set_layouts;
+    std::vector<InternedPipeLayout> interned_pipe_layouts;
+    uint64_t push_const_gen = 0;
     std::vector<SparePool> spares;
     uint64_t spare_bytes = 0, spare_kept = 0, spare_hits = 0, spare_dropped = 0;
     int spare_n = 0, no_spares = 0, spare_ready = 0;   // (spare_ready: spare_lock made)
@@ -895,10 +927,25 @@ struct Vk {
     std::vector<uint8_t> texel_classes;   // class + 1 of a live sampled buffer view
     std::vector<uint64_t> pool_tex_key;
     std::set<uint32_t> pool_dirty_images;   // dirty or awaiting a retry, in descriptor order
+    uint64_t pool_dirty_gen = 0;
     std::vector<uint64_t> pool_writable_texels;
     struct WritableTexelRange { CgRange physical; VkBuffer buffer; uint64_t max_end = 0; };
+    struct TexelPoolCache {
+        size_t pool_index = 0;
+        CgRange bounds{};
+        uint32_t range_begin = 0, range_count = 0;
+    };
+    struct TexelImageOverlap {
+        Img *im = nullptr;
+        uint64_t logical_addr = 0, size = 0, physical_addr = 0;
+    };
     std::vector<WritableTexelRange> import_writable_texels;
     uint64_t import_writable_texel_epoch = 0;
+    std::vector<TexelPoolCache> import_texel_pools;
+    std::vector<CgRange> import_texel_pool_ranges;
+    std::vector<CgRange> import_texel_unmatched;
+    std::vector<TexelImageOverlap> import_texel_overlaps;
+    uint64_t import_texel_cache_epoch = UINT64_MAX, import_texel_cache_imgs_gen = 0, import_texel_cache_pool_gen = 0;
     std::unordered_set<uint32_t> pool_unready;   // image slots currently bound to stand-ins after an upload failed
     VkSampler pool_samp_cur[4096] = {};
     int pool_sync_all = 0;   // every change of the table waits for the GPU (KosmicKrisp), not only a live one's
@@ -1087,14 +1134,18 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
 PoolBuf *vk_mem_pool_prepare(Vk *v, uint64_t addr, uint64_t size, uint32_t flags);
 void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence);   // fence UINT64_MAX: all work submitted
 const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size);
+const PoolBuf *vk_mem_descriptor_pool(Vk *v, uint64_t addr, uint64_t size, CgRange *range = nullptr);
 const PoolBuf *vk_mem_handle_pool(Vk *v, uint64_t addr, uint64_t size, SubmitSample *profile, CgRange *range = nullptr);   // metadata lookup only (never allocates VkBuffer)
+const PoolBuf *vk_mem_storage_buf(Vk *v, uint64_t addr, uint64_t size);
 const PoolBuf *vk_mem_buf(Vk *v, uint64_t addr, uint64_t size);    // buffer lookup (materializes VkBuffer on first use)
+const PoolBuf *vk_mem_index_buf(Vk *v, uint64_t addr, uint64_t size);
 // staging bytes for this batch, n bytes aligned 16: the mapped pointer and the offset in v->staging
 inline VkResult vk_timeline_poll(VkDevice dev, VkSemaphore sem, uint64_t *value) {
     submit_count(SM_POLLS);
     return vkGetSemaphoreCounterValue(dev, sem, value);
 }
 uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller, bool allow_flush = true);
+uint64_t vk_mem_staging_free(const Vk *v);
 // Submit what the current command buffer has recorded so far (outside a pass), wait for idle, and restart the same
 // command buffer (callers may hold it): the staging ring's way out when this batch alone fills it
 int vk_mem_flush_midbatch(Vk *v);
@@ -1143,7 +1194,7 @@ bool vk_submit_terminal(Vk *v);
 void vk_submit_reclaim(Vk *v);
 // the pages the CPU wrote go up (start of a batch); the images over them are marked dirty
 // A null mask uses the full refresh. A mask is indexed by the current sorted pool table.
-bool vk_mem_upload(Vk *v, VkCommandBuffer cb);
+bool vk_mem_upload(Vk *v, VkCommandBuffer cb, bool collect_marks = true);
 enum class ImageWatch { Unneeded, Failed, Refreshed };
 void vk_mem_collect_image_marks(Vk *v, uint64_t addr, uint64_t size);
 void vk_img_collect_marks(Vk *v);
@@ -1234,6 +1285,36 @@ VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment);
 uint32_t vk_img_view_layers(const Img *im, const CgView *view, int attachment);
 VkSampler vk_sampler(Vk *v, const CgSampler *s);
 bool vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im, bool pool_walk = false);   // upload when dirty
+struct DetileSource {
+    VkDescriptorBufferInfo desc;
+    uint32_t word, row_bytes, row_length;
+};
+
+class DetileBatch {
+public:
+    uint64_t append(Vk *v, VkCommandBuffer cb, Img *im, uint32_t level, uint32_t layer,
+                    const LevelLayout &layout, const DetileSource &src, bool speculative);
+    void finish(Vk *v, VkCommandBuffer cb);
+private:
+    struct Job {
+        Img *im;
+        uint32_t level, layer;
+        LevelLayout layout;
+        DetileSource src;
+        uint64_t scratch_off, bytes;
+        bool speculative;
+    };
+    std::vector<Job> jobs;
+    std::vector<VkBufferImageCopy> regions;
+    uint64_t scratch_used = 0;
+
+    void flush(Vk *v, VkCommandBuffer cb);
+};
+
+bool vk_img_prepare_ready(Vk *v, VkCommandBuffer cb, Img *im, uint64_t *budget_bytes,
+                          bool allow_speculative_detile = true, DetileBatch *detiles = nullptr);
+void vk_img_collect_shader_overlaps(Vk *v, std::span<const CgRange> ranges, std::vector<Vk::TexelImageOverlap> &out);
+bool vk_img_mark_shader_overlaps(Vk *v, std::span<const Vk::TexelImageOverlap> overlaps);
 void vk_img_prepare_overwrite(Vk *v, VkCommandBuffer cb, Img *im);
 void vk_img_retire_upload(Vk *v, Img *im, uint32_t level);
 inline bool vk_img_upload_pending(const Img *im, uint32_t level) {
@@ -1326,7 +1407,10 @@ int vk_pool_init(Vk *v, const char **why);   // the layout and the set (device c
 // registered texture's image made and its texels uploaded when its storage changed
 void vk_pool_queue_dirty(Vk *v, const Img *im);
 void vk_pool_clear_dirty(Vk *v, const Img *im);
-void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt, const std::vector<uint32_t> *sampled = nullptr);
+void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt, const std::vector<uint32_t> *sampled = nullptr,
+                  bool allow_eager = true, bool allow_speculative_detile = true);
+void vk_pool_sweep_ready(Vk *v, VkCommandBuffer cb, Bindless &bt, bool allow_speculative_detile = true);
+void vk_prog_free_layouts(Vk *v);
 bool vk_pool_restore(Vk *v, Bindless &bt);
 void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<VkBufferView> *retired,
                          std::vector<uint32_t> *rebind = nullptr);

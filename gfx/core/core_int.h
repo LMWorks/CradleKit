@@ -113,6 +113,7 @@ struct SampEntry {
 struct Bindless {
     std::vector<TexEntry> tex;
     std::vector<uint64_t> live_tex;   // occupied texture ids, one bit per slot
+    uint64_t live_tex_lo = UINT64_MAX, live_tex_hi = 0;
     std::vector<SampEntry> samp;
     uint64_t patches = 0;   // entries written (each a patch of the back end's table)
     // Entries changed since the back end last took them (it mirrors them into its pool arrays), each once
@@ -181,6 +182,7 @@ struct HandleRef {
 static const int MAX_HANDLE_REFS = 24;
 struct StageSummary {
     uint8_t present;
+    uint8_t mem_write;   // may write storage buffers or through global pointers
     uint32_t ubo_mask;   // user uniform slots read (bit i: NVN uniform slot i = constant bank i + 3)
     uint32_t tex_mask;   // textures read through handles in bank 2's slot words (bit i: the word at 0x20 + 8 i; NVN 1)
     uint8_t tex_dynamic; // textures read through handles from elsewhere (NVN 2's uniform data): refs, which the builder
@@ -275,6 +277,8 @@ struct BuildEnv {
     void *scratch_user = nullptr;
     bool (*cpu_handle_range)(void *user, uint64_t addr, uint64_t size, CgRange &range) = nullptr;
     uint64_t *handle_words = nullptr;
+    int skip_feedback_count = 0;
+    const VirtMap *virt = nullptr;   // active mappings, held shared by the caller
 };
 struct Schedule {
     std::vector<Pass> passes;
@@ -336,7 +340,7 @@ enum SubmitMetric {
     SM_STAGE_MIRROR, SM_STAGE_READBACK, SM_STAGE_FAST, SM_POLLS, SM_UPLOAD_RUNS, SM_COPY_CALLS,
     SM_COPY_REGIONS, SM_COPY_BYTES, SM_WATCH_CALLS, SM_WATCH_BYTES, SM_PROGRAM_LOCKS,
     SM_VERTEX_LAYOUTS, SM_VERTEX_RESOLVED, SM_VERTEX_CHANGED, SM_VERTEX_BINDS,
-    SM_PUSH_SETS, SM_PUSH_WRITES, SM_PUSH_REPEATED, SM_PUSH_ELIDABLE, SM_PUSH_EMITTED, SM_PUSH_EMITTED_WRITES,
+    SM_PUSH_SETS, SM_PUSH_WRITES, SM_PUSH_REPEATED, SM_PUSH_ELIDABLE, SM_PUSH_EMITTED, SM_PUSH_EMITTED_WRITES, SM_PUSH_SKIPPED,
     SM_POOL_LOG_APPENDED, SM_POOL_LOG_REPLAYED, SM_POOL_REPLAY_UNIQUE, SM_POOL_REPLAY_DEFAULT_SKIPS,
     SM_POOL_REPLAY_SAME, SM_POOL_REPLAY_ELEMENTS, SM_POOL_REPLAY_WRITES, SM_POOL_ROTATIONS, SM_POOL_UPDATE_NS,
     SM_ALLOC_SETS, SM_ALLOC_WRITES, SM_ALLOC_REPEATED, SM_ALLOC_IDENTICAL,
@@ -492,7 +496,11 @@ enum ImportFrameMetric {
     IF_IMAGE_CUTS, IF_SHADER_RANGES, IF_GLOBAL_PARTS, IF_DYNAMIC_TEXEL_PARTS,
     IF_IMAGE_GAP_HITS, IF_IMAGE_SEARCHES, IF_IMAGE_CANDIDATES, IF_INTERVAL_MOVED, IF_INTERVAL_SEALED,
     IF_HANDLE_READS, IF_HANDLE_CACHE_HITS, IF_DESCRIPTOR_READS, IF_DESCRIPTOR_CACHE_HITS, IF_BATCHES,
-    IF_RECORDS, IF_SAMPLED_RECORDS, IF_DRAW_RECORD, IF_WRITE_RECORD, IF_FETCH_RECORD,
+    IF_RECORDS, IF_SAMPLED_RECORDS, IF_DRAW_RECORD, IF_WRITE_RECORD,
+    // Fetch timing of sampled records by function; each *_CALLS follows its time metric by IF_FETCH_KINDS.
+    IF_FETCH_TEXEL, IF_FETCH_STORAGE_BIND, IF_FETCH_INPUTS, IF_FETCH_HANDLE, IF_FETCH_VIEWS,
+    IF_FETCH_TEXEL_CALLS, IF_FETCH_STORAGE_BIND_CALLS, IF_FETCH_INPUTS_CALLS, IF_FETCH_HANDLE_CALLS,
+    IF_FETCH_VIEWS_CALLS,
     IF_CMD_END, IF_QUEUE_LOCK, IF_QUEUE_ISSUE, IF_RETIRE, IF_MARK_DETAIL, IF_DIAGNOSTICS, IF_IMAGE_DETAIL,
     IF_WRITES, IF_WRITES_SAMPLED, IF_INTERVAL_SORT, IF_INTERVAL_BYTES, IF_INDEX_TIME, IF_INDEX_SAMPLES,
     IF_INDEX_NODES, IF_INDEX_BYTES, IF_DESCRIPTOR_INLINE, IF_SORT_ENTRIES, IF_INDEX_REBUILDS,
@@ -501,7 +509,10 @@ enum ImportFrameMetric {
     IF_EVICT_SCAN, IF_EVICT_SCANS, IF_EVICT_VISITED, IF_EVICT_CANDIDATES, IF_EVICT_CANDIDATE_BYTES,
     IF_EVICT_DRAIN, IF_EVICT_DRAINS, IF_PASS_EDGES, IF_STATE_APPLY, IF_STATE_RECORDS, IF_STATE_SAMPLES,
     IF_CMD_BEGIN, IF_PASS_HANDLE_WORDS, IF_POOL_VERSION, IF_POOL_DESCRIPTORS,
-    IF_VIEW_CHECKS, IF_VIEW_UNKNOWN, IF_VIEW_DIRTY, IF_COUNT
+    IF_VIEW_CHECKS, IF_VIEW_UNKNOWN, IF_VIEW_DIRTY,
+    IF_PIPELINE_RECORD, IF_DESC_PREP_RECORD, IF_DESC_EMIT_RECORD, IF_DYNAMIC_RECORD, IF_DRAW_COMMAND,
+    IF_VIEW_FETCH, IF_STORAGE_FETCH, IF_VIEW_WORDS, IF_STORAGE_LIVE_READS, IF_SET0_BUILDS, IF_SET0_WRITES,
+    IF_COUNT
 };
 struct ImportFrameTimer {
     uint64_t *ns;
@@ -571,6 +582,18 @@ struct ImportDetailScope {
         batch->import_scope = parent;
     }
 };
+constexpr int IF_FETCH_KINDS = IF_FETCH_TEXEL_CALLS - IF_FETCH_TEXEL;
+// A fetch scope also counts the sampled calls it times.
+struct ImportFetchScope : ImportDetailScope {
+    ImportFetchScope(Batch *b, ImportFrameMetric site) : ImportDetailScope(b, site, true) {
+        if (batch) batch->import_frame[site + IF_FETCH_KINDS]++;
+    }
+};
+inline uint64_t import_fetch_ns(const uint64_t *m) {
+    uint64_t n = 0;
+    for (int i = 0; i < IF_FETCH_KINDS; ++i) n += m[IF_FETCH_TEXEL + i];
+    return n;
+}
 
 struct Backend {
     const char *name;

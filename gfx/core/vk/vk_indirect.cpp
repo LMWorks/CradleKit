@@ -104,6 +104,7 @@ IndirectDraws vk_normalize_indirect(Vk *v, VkCommandBuffer cb, uint64_t args, ui
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, v->indirect_pipeline);
     vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_COMPUTE, v->indirect_layout, 0, 3, writes);
     vkCmdPushConstants(cb, v->indirect_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+    ++v->push_const_gen;
     vkCmdDispatch(cb, std::min((draws + 63) / 64, v->props.limits.maxComputeWorkGroupCount[0]), 1, 1);
     return {info[2].buffer, info[2].offset + count_bytes, draws, output_stride, counted};
 }

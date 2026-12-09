@@ -40,6 +40,8 @@ and a schedule (`Item`: pass begin, pass end, record) that the back end encodes 
 2. Non-draw work (uniform updates, buffer copies and fills, texture copies and clears) does not end the pass unless
    its bytes meet the pass's: it is hoisted in front of the pass's begin. Barriers inside a pass are dropped (the
    builder's own tracking orders the work), kept between passes. Compute between draws still ends the pass.
+   A transfer with a read or write range ends a pass with a split virtual attachment because it may touch one of
+   the attachment's physical backing runs.
 3. Byte-exact dependencies: a draw reads the vertex streams its program's attributes use, the index range, the
    uniform ranges and the texture images whose handles bank 2's slot words hold (NVN 1: the reflection's pooled
    textures traced to `c2[0x20 + 8 i]`, `ProgramSummary`, and the bank's bytes from `CG_REC_CONST`); a pass
@@ -58,7 +60,8 @@ and a schedule (`Item`: pass begin, pass end, record) that the back end encodes 
    reads or writes its bytes (a draw's reads, a draw with textures the builder cannot name, a transfer, any dispatch,
    another pass over them) and both passes cover it whole (one layer; the attachment as large as each pass's render
    area, which a load action clears). A pass whose clears all went is left out (`Pass.elided`, no begin or end in the
-   schedule). Unreal clears its G-buffer targets one binding at a time and then binds them together: on Orbitals'
+   schedule). Passes with split virtual attachments keep their clears in place.
+   Unreal clears its G-buffer targets one binding at a time and then binds them together: on Orbitals'
    cutscene 6 of 101 passes a frame. nxnative's lazy clears do the same on Metal (`lc_push`, "Lazy clears folded into
    the next pass").
 6. A game barrier inside a pass does not end it by itself; it is pending. The next draw of the pass that may sample
@@ -68,8 +71,9 @@ and a schedule (`Item`: pass begin, pass end, record) that the back end encodes 
    uniform bank's word, or two ORed) from the bound uniform range: a version's bytes when the builder knows them, else
    CPU bytes no transfer wrote (`BuildEnv.cpu_bytes`; compute is not taken to write handles, which games write on the
    CPU: nxnative reads them so too). Handles it cannot read (another bank, computed per draw, a
-   written image, bytes the GPU wrote) leave the draw's textures unknown, as does a program not translated yet; after
-   the barrier the next transfer then ends the pass too, as it may write what such a draw read. Counters: draws whose
+   written image, bytes the GPU wrote) leave the draw's textures unknown, as does a program not translated yet. After
+   the barrier the next transfer also ends the pass if a draw used unknown textures or could write storage buffers
+   or global memory. Counters: draws whose
    handles were all read and those that were not. nxnative does the same on Metal for its continued passes (its
    `draw_samples_rt`, which resolves vertex and fragment uniform handles; Orbitals' issue 2806).
 
@@ -129,6 +133,12 @@ for 9.8 draws and 6 render target bindings a frame. Most frames: 8 passes, 3 of 
 hoisted, 7 passes split by a dependency. Unity's frame has about 12 buffer copies (`CopyBufferToBuffer`) and 5
 `UpdateUniformBuffer` calls for its 6 draws; the splits are those that write bytes an earlier draw of the same pass
 read; versions (above) took them out, see the Vulkan back end's measurements.
+
+PS5 builds visit the active reflected bindings directly and reject draw ranges
+outside the tracked address extent before searching its intervals.
+`CG_PASS_SKIP_FEEDBACK` defaults to 1 on PS5 and 0 elsewhere. It skips the feedback statistic
+and omits draw-read scans when the remaining transfers, barriers, clears and active versions do not
+need them.
 
 ## Memory
 
@@ -258,6 +268,14 @@ passes and staging flushes. The 240, 512 and 1,024 estimates replay the split po
 and leave staging flushes in place. First-queue time measures from the start of batch recording to entry into the
 first queue submit. GPU gaps use the existing timestamps for adjacent parts of the same batch where available.
 
+On PS5 strict IMPORT, `CG_VK_COMPACT_PIPELINE_KEYS` defaults to 1. With all
+pipeline state dynamic and manifest and residency tracking off, the renderer
+takes the attachment formats once per pass and looks up ready pipelines with
+the remaining active fields. A miss uses the existing normalized descriptor
+and pipeline backing table. Set it to 0 to use the full front cache.
+The sampled pipeline scope covers compact lookups. The legacy per-lookup
+wall-time total covers full lookups.
+
 `CG_VK_PUSH_SET0_DELTA` defaults to 1. For graphics push descriptors, set 0 updates keep
 matching single-buffer bindings within a command buffer and pipeline layout. The encoder resolves payloads
 and stages data before comparing them. On PS5 it builds Vulkan writes only for
@@ -272,6 +290,11 @@ beyond missing banks and explicit null addresses. Set `CG_VK_SHARED_STORAGE_ZERO
 to use isolated staging for every storage fallback. With submit profiling, `stage_emu_sink`, `stage_emu_pull`
 and `stage_emu_gs` divide successful temporary allocations by caller. The profile also reports fallback
 classification, shared bindings, actual zeroed bytes and the top misses by program, stage, bank and offset.
+
+`CG_VK_FAST_DESCRIPTOR_INPUTS` defaults to 1 for PS5 strict IMPORT. It uses generation-checked
+pool hints for descriptor sources and a four-entry cache for storage buffers. CPU input checks
+skip writer lookups for clean banks, and per-stage masks skip map lookups for bindings with no
+analyzed writes. Set it to 0 to use the ordinary pool, writer and write-map lookups.
 
 The staging allocation fast path (`CG_VK_STAGING_FAST`) and batched mirror copies (`CG_VK_MIRROR_BATCH`) are on
 by default. Set either to `0` to disable that optimization. Command-buffer high-water logging uses the reuse poll
@@ -415,8 +438,27 @@ skips repeated byte ranges within one part while the image layout, ownership and
 generations match. Maximum-end trees prune contiguous and split image subtrees that cannot overlap. A small cache of physical address
 gaps skips image lookups while still publishing visibility ranges. Image creation, remap and
 eviction invalidate the gaps. Cached views validate speculative changes on demand after the writer
-completes. Strict IMPORT defers both newly registered and dirty images to their next possible
-reader. A resolved reader checks its pending views. An unresolved reader checks all candidates.
+completes. Strict IMPORT defers dirty images that would require waiting or cutting to their next possible
+reader. With `CG_VK_EAGER_READY_IMAGES` (default 1 on PS5 strict IMPORT, 0 disables it), batch-start
+pool sync and pass boundaries opportunistically upload small sets of already CPU-ready or
+GPU-detilable dirty images when they fit in free staging without waiting or cutting; clearing all
+dirty images skips per-draw view preflight. A resolved reader checks its pending views, and an
+unresolved reader checks all candidates. `CG_VK_EAGER_SPECULATIVE_MIN_PASSES` defaults to 1.
+It sets the minimum scheduled pass count for speculative detiles in an eager sweep.
+
+`CG_VK_BATCH_IMPORT_DETILE` defaults to 1 for strict IMPORT. Detile jobs share 1 MiB scratch
+chunks, with larger jobs taking a chunk of their own. The sweep groups consecutive mip and layer
+copies to the same image. `CG_VK_SKIP_IDLE_MARKS` defaults to 1 for strict IMPORT and defers
+polling image marks on submits with no draws, dispatches, transfers or passes. Explicit host writes
+and pending image merges still run. `CG_VK_DEFER_IDLE_POOL_SYNC` defaults to 1 for strict IMPORT
+and holds queued bindless changes during submits without draws, dispatches, transfers or passes,
+while no image slots need recovery and image eviction pressure is absent.
+`CG_MARK_SCAN_AVX2` defaults to 1 in AVX2 builds and vectorizes the clean-block test. Individual
+bytes are still consumed atomically.
+
+With `CG_VK_FAST_TEXEL_WRITES` (default 1 on PS5 strict
+IMPORT, 0 disables it), dynamic writable-texel parts cache deduplicated pool spans and pre-intersected
+image overlaps across unchanged texel, image, and pool generations.
 Geometry pre-stepping defers to the ordinary draw path while images are pending. A handle word
 with a possible pending readback is unknown during no-wait preflight. The recording path closes
 and drains the applicable readback before resolving the handle outside rendering. Uploads drain
@@ -424,8 +466,9 @@ overlapping copied-buffer readbacks before accessing guest backing. Shader buffe
 owned texels first materializes the affected ownership records.
 Unchanged mip bytes skip staging. A single-level, single-layer pitch image can take an ordered
 Vulkan copy directly from its import when its writer is still recording and the image has
-no renderer-owned subresources. When a guest-backed, single-layer block-linear 2D mip has an
-in-flight writer, the built-in detile shader gathers GOB words into reusable device-local scratch.
+no renderer-owned subresources. When a guest-backed block-linear 2D, 2D-array, or cube mip has an
+in-flight writer, the built-in detile shader gathers each guest layer's GOB words into reusable
+device-local scratch.
 The ordered copy handles BC blocks and sub-word rows. Mips without pending writers still use the
 existing staging path. Renderer-owned mips retain their merge rules, and explicit CPU reads wait
 for visibility. Watch diagnostics leave the same GPU detile path active.
@@ -434,8 +477,10 @@ The periodic frame line reports uploads by cause.
 Set `CG_VK_IMPORT_STATS=1` (default off) for periodic import and CPU wait totals. On strict IMPORT,
 use `CG_CORE_SUBMIT_PROFILE=1` as well to enable diagnostic pool-use estimation and per-pool totals.
 Reporting frames include the submit front half and its pass builder, present acquisition and queue
-issue, eviction scan and drain, and an estimate of time outside the named encode scopes. The HOS
-line reports a per-frame sample of mutex wait. Its 600-frame memcpy caller table ranks sampled
+issue, eviction scan and drain, and an estimate of time outside the named encode scopes. Sampled
+record timing includes pipeline and descriptor work, draw commands, and guest input fetches for
+storage, texels, handles, and program views. The HOS line reports a per-frame sample of mutex wait.
+Its 600-frame memcpy caller table ranks sampled
 mutex time by native thread ID and guest return address. The caller amounts are sampled and
 bounded by the table's capacity. They are thread time and can overlap the renderer's wall time.
 

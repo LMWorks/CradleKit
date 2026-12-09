@@ -172,6 +172,11 @@ CgShaderResult *stage_typed(const StageBin &src, const uint8_t color_types[8], u
 // where their handles come from: bank 2's slot words (NVN 1), or anywhere else (or-ed in)
 static void summarise(StageSummary &ss, const CgShaderReflection *r) {
     ss.present = 1;
+    ss.mem_write |= (r->features & CG_SHADER_F_GLOBAL_MEMORY) != 0;
+    for (uint32_t i = 0; i < r->resource_count && !ss.mem_write; i++) {
+        const CgShaderResource &x = r->resources[i];
+        ss.mem_write = x.kind == CG_SHADER_RES_STORAGE && (x.flags & CG_SHADER_RES_WRITTEN);
+    }
     ss.ubo_mask |= r->constant_buffers >> 3;
     if (r->stage == CG_SHADER_FRAGMENT)
         for (int i = 0; i < 8; i++) ss.colors |= (uint32_t)(r->color_components[i] & 0xf) << (4 * i);

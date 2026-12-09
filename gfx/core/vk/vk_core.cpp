@@ -237,6 +237,7 @@ static void be_destroy(void *self) {
         vk_img_destroy_all(v);
         vk_img_transcoder_destroy(v);
         vk_pipe_free(v);   // (before the programs go: the pipelines hold their modules)
+        vk_prog_free_layouts(v);
         vk_exec_free(v);
         vk_query_free(v);
         vk_mem_free(v);   // (placed maps undone: the guest pages outlive the core)

@@ -260,6 +260,70 @@ void front(const char *dir) {
     pipelines_free(ps);
 }
 
+void compact_front() {
+    uintptr_t serial = 0x2000;
+    PipeBackend be{&serial, [](void *user, const PipeDesc &, int *) -> void * {
+        return (void *)++*static_cast<uintptr_t *>(user);
+    }, fake_destroy, nullptr};
+    Pipelines *ps = pipelines_new(be, nullptr, "test-compact", quiet);
+    Pipelines *standins = pipelines_new(be, nullptr, "test-compact-standins", quiet);
+    PipeFront *full = pipe_front_new();
+    PipeFront *full_standins = pipe_front_new();
+    PipeCompactFront compact;
+    Pass pass{};
+    pass.ncolor = 2, pass.has_color[0] = pass.has_color[1] = 1;
+    pass.color[0].img.format = 0x22, pass.color[0].view.format = 0x25;
+    pass.color[1].img.format = 0x25;
+    PipeDesc d = base();
+    const auto lookup = [&](bool standin = false) {
+        PipeDesc legacy = d;
+        if (standin) pipe_standin(&legacy);
+        pipe_normalize(&legacy, 0, 3);
+        Pipelines *set = standin ? standins : ps;
+        PipeFront *front = standin ? full_standins : full;
+        const PipeFormats formats = pipe_formats(pass);
+        uint64_t wait_ns = 0;
+        void *actual = pipelines_get_compact(set, compact, formats, d.program, d.topo_class, d.variant, standin, 1, &wait_ns);
+        T_CHECK(actual);
+        T_CHECK(actual == pipelines_get_front(set, front, legacy, 1));
+        const uint64_t before_hit = wait_ns;
+        T_CHECK(actual == pipelines_get_compact(set, compact, formats, d.program, d.topo_class, d.variant, standin, 1, &wait_ns));
+        T_EQ_U64(wait_ns, before_hit);
+        return actual;
+    };
+    void *initial = lookup();
+    d.a2c = 1, d.depth_clamp = 1, d.stride[0] = 64;
+    T_CHECK(lookup() == initial);   // dynamic state leaves the same descriptor
+    pass.color[1].img.format = d.color_fmt[1] = 0x22;
+    void *color = lookup();         // same compact slot index, different key
+    T_CHECK(color != initial);
+    pass.has_color[1] = 0, d.color_fmt[1] = 0;
+    void *hole = lookup();
+    T_CHECK(hole != color);
+    pass.ncolor = d.ncolor = 1;
+    void *count = lookup();
+    T_CHECK(count != hole);
+    pass.has_depth = 1, pass.depth.img.format = 0x2a, pass.depth.view.format = d.depth_fmt = 0x2b;
+    void *depth = lookup();
+    T_CHECK(depth != count);
+    d.topo_class = 1;
+    void *topo = lookup();
+    T_CHECK(topo != depth);
+    d.variant = PIPE_VARIANT_MESH;
+    void *variant = lookup();
+    T_CHECK(variant != topo);
+    d.program += 1;
+    void *program = lookup();
+    T_CHECK(program != variant);
+    T_CHECK(lookup(true) != program);
+    pipelines_drop_program(ps, d.program);
+    T_CHECK(lookup() != program);
+    pipe_front_free(full_standins);
+    pipe_front_free(full);
+    pipelines_free(standins);
+    pipelines_free(ps);
+}
+
 }   // namespace
 
 int main(void) {
@@ -270,6 +334,7 @@ int main(void) {
     cache_and_faults(dir);
     standins(dir);
     front(dir);
+    compact_front();
     clear(dir);
     rmdir(dir);
     return T_DONE();

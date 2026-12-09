@@ -504,6 +504,8 @@ void Bindless::set_texture(uint32_t id, const CgImage *img, const CgView *view) 
         patches++;
         return;
     }
+    live_tex_lo = std::min(live_tex_lo, img->addr);
+    live_tex_hi = std::max(live_tex_hi, img->addr + std::min(img->size, UINT64_MAX - img->addr));
     e.img = *img;
     if (view) e.view = *view;
     else memset(&e.view, 0, sizeof e.view), e.view.target = 0xff;

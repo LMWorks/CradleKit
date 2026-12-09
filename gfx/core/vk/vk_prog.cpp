@@ -395,16 +395,20 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
             if (analyze_mirror) {
                 vp->mirror_global_writes |= writes.physical;
                 vp->mirror_storage_writes |= !writes.bindings.empty();
+                if (v->fast_descriptor_inputs)
+                    for (const auto &entry : writes.bindings) vp->storage_write_mask[s] |= 1ull << (entry.first % 64);
                 vp->mirror_stage[s] = std::move(writes);
             }
         }
         vp->mirror_storage_writes |= storage;
         auto buffer_bank = [](uint32_t bank) { return bank >= 3 && bank - 3 < CG_MAX_UBO; };
         for (const auto &res : std::span(r.pooled, r.pooled_count)) {
-            if (res.kind == CG_SHADER_RES_IMAGE && (res.flags & CG_SHADER_RES_WRITTEN) &&
-                !(res.flags & CG_SHADER_RES_PER_DRAW) && res.count <= 64)
-                vp->cpu_buffer_inputs |= buffer_bank(res.bank) ||
-                                         ((res.flags & CG_SHADER_RES_SECONDARY) && buffer_bank(res.bank2));
+            if (res.kind == CG_SHADER_RES_IMAGE && (res.flags & CG_SHADER_RES_WRITTEN)) {
+                vp->has_storage_image_writes = true;
+                if (!(res.flags & CG_SHADER_RES_PER_DRAW) && res.count <= 64)
+                    vp->cpu_buffer_inputs |= buffer_bank(res.bank) ||
+                                             ((res.flags & CG_SHADER_RES_SECONDARY) && buffer_bank(res.bank2));
+            }
             if (res.kind == CG_SHADER_RES_IMAGE_BUFFER && (res.flags & CG_SHADER_RES_WRITTEN)) {
                 vp->mirror_texels.push_back({&res, s});
                 if (res.count <= 1 && !(res.flags & CG_SHADER_RES_PER_DRAW) && res.bank >= 3 && res.bank - 3 < CG_MAX_UBO)
@@ -417,11 +421,20 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
         uint32_t top = 0;
         for (uint32_t i = 0; i < b.refl->resource_count; i++) {
             const CgShaderResource &r = b.refl->resources[i];
-            vp->cpu_buffer_inputs |= r.kind == CG_SHADER_RES_STORAGE && buffer_bank(r.bank);
+            if (r.kind == CG_SHADER_RES_STORAGE) {
+                vp->storage_resources[s].push_back(&r);
+                if (buffer_bank(r.bank)) {
+                    vp->cpu_buffer_inputs = true;
+                    vp->storage_bank_mask[s] |= 1u << (r.bank - 3);
+                }
+            }
             uint32_t cnt = r.count ? r.count : 1;
             bl.push_back({base + r.binding, desc_type(r.kind), cnt, (VkShaderStageFlags)stage_bit(s), nullptr});
             if (r.binding + cnt > top) top = r.binding + cnt;
         }
+        if ((s == CG_STAGE_VS || s == CG_STAGE_TES || s == CG_STAGE_GS || s == CG_STAGE_MESH) &&
+            (b.refl->builtins & CG_SHADER_BI_VIEWPORT))
+            vp->viewports = 16;
         if (b.refl->bindings > top) top = b.refl->bindings;
         base += top;
         vp->set_of[s] = 0;
@@ -436,30 +449,85 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
         if (bins[s] && bins[s]->refl && bins[s]->refl->storage_table_cut)
             vk_log(v, "core: program %u stage %d: %u storage table entries not bound (the device's storage buffers)", p->id, s,
                    bins[s]->refl->storage_table_cut);
+    if (v->strict_import && !bins[CG_STAGE_CS] && vp->push_bytes > 0) {
+        const uint32_t canon = std::max<uint32_t>(vp->push_bytes, CG_SHADER_PUSH_POOL_LIMIT + 4);
+        if (canon <= v->props.limits.maxPushConstantsSize) {
+            vp->push_bytes = canon;
+            vp->push_stages = VK_SHADER_STAGE_ALL_GRAPHICS |
+                (vp->push_stages & (VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT));
+            push[0].stageFlags = vp->push_stages;
+            push[0].size = vp->push_bytes;
+        }
+    }
     uint32_t total_desc = 0;
     for (const VkDescriptorSetLayoutBinding &b : bl) total_desc += b.descriptorCount;
     vp->use_desc_set = (v->force_desc_set || total_desc > v->max_push_descriptors) ? 1 : 0;
-    VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
-                                          vp->use_desc_set ? 0u : (VkDescriptorSetLayoutCreateFlags)VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
-                                          (uint32_t)bl.size(), bl.data()};
-    if (vkCreateDescriptorSetLayout(v->dev, &li, nullptr, &vp->set[0])) {
-        snprintf(p->why, sizeof p->why, "no descriptor set layout for %zu bindings", bl.size());
-        return 0;
+    const bool intern = v->strict_import && v->layout_lock_ready;
+    if (intern) {
+        std::vector<Vk::InternedBinding> key;
+        key.reserve(bl.size());
+        for (const auto &b : bl) key.push_back({b.binding, b.descriptorCount, b.descriptorType, b.stageFlags});
+        plat_mutex_lock(&v->layout_lock);
+        for (const auto &entry : v->interned_set_layouts)
+            if (entry.use_desc_set == vp->use_desc_set && entry.bindings == key) {
+                vp->set[0] = entry.layout;
+                break;
+            }
+        if (!vp->set[0]) {
+            VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
+                                                  vp->use_desc_set ? 0u : (VkDescriptorSetLayoutCreateFlags)VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+                                                  (uint32_t)bl.size(), bl.data()};
+            if (vkCreateDescriptorSetLayout(v->dev, &li, nullptr, &vp->set[0])) {
+                plat_mutex_unlock(&v->layout_lock);
+                snprintf(p->why, sizeof p->why, "no descriptor set layout for %zu bindings", bl.size());
+                return 0;
+            }
+            v->interned_set_layouts.push_back({vp->use_desc_set, std::move(key), vp->set[0]});
+        }
+        vp->owns_layouts = false;
+        sets.push_back(vp->set[0]);
+        sets.push_back(v->pool_layout);   // (CG_SHADER_POOL_SET: the descriptor pools, every program's)
+        const VkShaderStageFlags ps = push.empty() ? 0 : push[0].stageFlags;
+        const uint32_t pb = push.empty() ? 0 : push[0].size;
+        for (const auto &entry : v->interned_pipe_layouts)
+            if (entry.set0 == vp->set[0] && entry.push_stages == ps && entry.push_bytes == pb) {
+                vp->layout = entry.layout;
+                break;
+            }
+        if (!vp->layout) {
+            VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, (uint32_t)sets.size(),
+                                             sets.data(), (uint32_t)push.size(), push.data()};
+            if (vkCreatePipelineLayout(v->dev, &pl, nullptr, &vp->layout)) {
+                plat_mutex_unlock(&v->layout_lock);
+                snprintf(p->why, sizeof p->why, "vkCreatePipelineLayout failed");
+                return 0;
+            }
+            v->interned_pipe_layouts.push_back({vp->set[0], ps, pb, vp->layout});
+        }
+        plat_mutex_unlock(&v->layout_lock);
+    } else {
+        VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
+                                              vp->use_desc_set ? 0u : (VkDescriptorSetLayoutCreateFlags)VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+                                              (uint32_t)bl.size(), bl.data()};
+        if (vkCreateDescriptorSetLayout(v->dev, &li, nullptr, &vp->set[0])) {
+            snprintf(p->why, sizeof p->why, "no descriptor set layout for %zu bindings", bl.size());
+            return 0;
+        }
+        sets.push_back(vp->set[0]);
+        sets.push_back(v->pool_layout);   // (CG_SHADER_POOL_SET: the descriptor pools, every program's)
+        VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, (uint32_t)sets.size(),
+                                         sets.data(), (uint32_t)push.size(), push.data()};
+        if (vkCreatePipelineLayout(v->dev, &pl, nullptr, &vp->layout)) {
+            snprintf(p->why, sizeof p->why, "vkCreatePipelineLayout failed");
+            return 0;
+        }
     }
-    sets.push_back(vp->set[0]);
-    sets.push_back(v->pool_layout);   // (CG_SHADER_POOL_SET: the descriptor pools, every program's)
     for (int s = 0; s < CG_STAGES; s++)   // the constant banks given inline (CG_REC_CONST) it reads
         if (bins[s] && bins[s]->refl)
             for (uint32_t i = 0; i < bins[s]->refl->resource_count; i++) {
                 const CgShaderResource &r = bins[s]->refl->resources[i];
                 if (r.kind == CG_SHADER_RES_UNIFORM && (r.bank == 0 || r.bank == 2)) vp->inline_banks[s] |= 1u << r.bank;
             }
-    VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, (uint32_t)sets.size(),
-                                     sets.data(), (uint32_t)push.size(), push.data()};
-    if (vkCreatePipelineLayout(v->dev, &pl, nullptr, &vp->layout)) {
-        snprintf(p->why, sizeof p->why, "vkCreatePipelineLayout failed");
-        return 0;
-    }
     // the shader objects, linked when there is more than one graphics stage
     std::vector<std::vector<uint32_t>> code;
     std::vector<VkShaderCreateInfoEXT> ci;
@@ -550,9 +618,11 @@ static void release_set(Vk *v, VkProg *vp) {
         if (m) vkDestroyShaderModule(v->dev, m, nullptr);
     for (auto &t : vp->fs_typed)
         if (t.second) vkDestroyShaderModule(v->dev, t.second, nullptr);
-    for (VkDescriptorSetLayout l : vp->set)
-        if (l) vkDestroyDescriptorSetLayout(v->dev, l, nullptr);
-    if (vp->layout) vkDestroyPipelineLayout(v->dev, vp->layout, nullptr);
+    if (vp->owns_layouts) {
+        for (VkDescriptorSetLayout l : vp->set)
+            if (l) vkDestroyDescriptorSetLayout(v->dev, l, nullptr);
+        if (vp->layout) vkDestroyPipelineLayout(v->dev, vp->layout, nullptr);
+    }
     if (vp->cs_pipe) vkDestroyPipeline(v->dev, vp->cs_pipe, nullptr);
     if (vp->c1) vkDestroyBuffer(v->dev, vp->c1, nullptr), vk_free(v, &vp->c1a);
     for (VkProg *x : vp->topo) release_set(v, x);
@@ -722,6 +792,18 @@ VkShaderModule vk_fs_typed(Vk *v, Program *p, VkProg *set, const uint32_t color_
     set->fs_typed.push_back({key, mod});
     plat_mutex_unlock(&v->typed_lock);
     return mod ? mod : base;
+}
+
+void vk_prog_free_layouts(Vk *v) {
+    if (!v->layout_lock_ready) return;
+    plat_mutex_lock(&v->layout_lock);
+    for (const auto &entry : v->interned_pipe_layouts)
+        if (entry.layout) vkDestroyPipelineLayout(v->dev, entry.layout, nullptr);
+    for (const auto &entry : v->interned_set_layouts)
+        if (entry.layout) vkDestroyDescriptorSetLayout(v->dev, entry.layout, nullptr);
+    v->interned_pipe_layouts.clear();
+    v->interned_set_layouts.clear();
+    plat_mutex_unlock(&v->layout_lock);
 }
 
 void vk_program_release(void *self, Program *p) {

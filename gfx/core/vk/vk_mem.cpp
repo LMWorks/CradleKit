@@ -1145,15 +1145,18 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
     vk_img_write_back_pools_changed(v, addr, next != v->pools.end() ? next->addr : UINT64_MAX);
 }
 
+enum PoolLookup { POOL_BINDING_HINT, POOL_HANDLE_HINT, POOL_DESCRIPTOR_HINT, POOL_INDEX_HINT };
+
 static PoolBuf *pool_locate(Vk *v, uint64_t addr, uint64_t size, SubmitSample *profile = nullptr,
-                            bool handle = false, CgRange *range = nullptr) {
+                            PoolLookup lookup = POOL_BINDING_HINT, CgRange *range = nullptr,
+                            Vk::PoolHint *hint = nullptr) {
     auto contains = [addr, size](PoolBuf &p) -> PoolBuf * {
         const uint64_t offset = addr - p.addr;
         return offset < p.size && size <= p.size - offset ? &p : nullptr;
     };
-    Vk::PoolHint *hint = v->strict_import ? &v->pool_hints[handle] : nullptr;
+    if (!hint && v->strict_import) hint = &v->pool_hints[lookup];
     if (hint && hint->generation == v->pool_generation && addr >= hint->begin && addr < hint->end) {
-        if (handle && v->strict_import && v->batch) v->batch->import_count(IF_HANDLE_CACHE_HITS);
+        if (lookup == POOL_HANDLE_HINT && v->batch) v->batch->import_count(IF_HANDLE_CACHE_HITS);
         if (range) *range = {hint->begin, std::min(hint->pool->size, hint->end - hint->begin)};
         return contains(*hint->pool);
     }
@@ -1176,6 +1179,10 @@ static PoolBuf *pool_locate(Vk *v, uint64_t addr, uint64_t size, SubmitSample *p
 }
 
 const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size) { return pool_locate(v, addr, size); }
+
+const PoolBuf *vk_mem_descriptor_pool(Vk *v, uint64_t addr, uint64_t size, CgRange *range) {
+    return pool_locate(v, addr, size, nullptr, v->fast_descriptor_inputs ? POOL_DESCRIPTOR_HINT : POOL_BINDING_HINT, range);
+}
 
 // Force the next desktop descriptor push only when a writer can change the observed bytes.
 static void invalidate_desktop_inputs(Vk *v, uint64_t addr, uint64_t size) {
@@ -1495,7 +1502,7 @@ void vk_mem_mirror_publish(Vk *v, VkCommandBuffer cb, std::vector<MirrorPublish>
 }
 
 const PoolBuf *vk_mem_handle_pool(Vk *v, uint64_t addr, uint64_t size, SubmitSample *profile, CgRange *range) {
-    const PoolBuf *p = pool_locate(v, addr, size, profile, true, range);
+    const PoolBuf *p = pool_locate(v, addr, size, profile, POOL_HANDLE_HINT, range);
     if (profile) {
         if (p && p->addr == profile->previous_handle_pool) profile->value[SM_HANDLE_LOCAL]++;
         profile->previous_handle_pool = p ? p->addr : UINT64_MAX;
@@ -1505,6 +1512,35 @@ const PoolBuf *vk_mem_handle_pool(Vk *v, uint64_t addr, uint64_t size, SubmitSam
 
 const PoolBuf *vk_mem_buf(Vk *v, uint64_t addr, uint64_t size) {
     PoolBuf *p = pool_locate(v, addr, size);
+    if (!p) return nullptr;
+    if (!p->buf && !materialize_pool(v, *p)) return nullptr;
+    return p;
+}
+
+const PoolBuf *vk_mem_storage_buf(Vk *v, uint64_t addr, uint64_t size) {
+    auto &hints = v->storage_hints;
+    auto promote = [&](size_t slot, Vk::PoolHint hint) {
+        for (; slot; --slot) hints[slot] = hints[slot - 1];
+        hints[0] = hint;
+    };
+    for (size_t i = 0; i < std::size(hints); ++i) {
+        const auto &hint = hints[i];
+        if (hint.generation != v->pool_generation || addr < hint.begin || addr >= hint.end) continue;
+        PoolBuf *p = hint.pool;
+        const uint64_t offset = addr - p->addr;
+        if (offset >= p->size || size > p->size - offset) return nullptr;
+        if (i) promote(i, hint);
+        return p;
+    }
+    Vk::PoolHint hint;
+    PoolBuf *p = pool_locate(v, addr, size, nullptr, POOL_BINDING_HINT, nullptr, &hint);
+    if (!p || (!p->buf && !materialize_pool(v, *p))) return nullptr;
+    promote(std::size(hints) - 1, hint);
+    return p;
+}
+
+const PoolBuf *vk_mem_index_buf(Vk *v, uint64_t addr, uint64_t size) {
+    PoolBuf *p = pool_locate(v, addr, size, nullptr, v->fast_descriptor_inputs ? POOL_INDEX_HINT : POOL_BINDING_HINT);
     if (!p) return nullptr;
     if (!p->buf && !materialize_pool(v, *p)) return nullptr;
     return p;
@@ -2441,35 +2477,8 @@ static void import_invalidate_words(Vk *v, uint64_t addr, uint64_t size) {
     }
 }
 
-// Visibility coverage and image freshness have different lifetimes. A clear,
-// remap or writeback can retire image dirtiness within the same command part.
-static void import_write_range(Vk *v, uint64_t seq, uint64_t addr, uint64_t size, bool possible, bool exact) {
-    if (!size || size > UINT64_MAX - addr) return;
-    const CgRange observed = v->import_inputs_watch;
-    if (observed.size && addr < observed.addr + observed.size && observed.addr < addr + size) {
-        ++v->import_write_epoch;
-        v->import_inputs_watch = {};
-    }
-    if (possible) {
-        if (v->batch) v->batch->import_count(IF_SHADER_RANGES);
-        if (v->import_memo_part != seq || v->import_memo_images != v->imgs_gen ||
-            v->import_memo_refresh != v->img_refresh_gen) {
-            v->import_memo_part = seq;
-            v->import_memo_images = v->imgs_gen;
-            v->import_memo_refresh = v->img_refresh_gen;
-            ++v->import_memo_stamp;
-        }
-        const uint64_t index = (addr >> 4) ^ (addr >> 12) ^ (addr >> 24) ^ (size >> 2);
-        auto &memo = v->import_write_memo[index & (std::size(v->import_write_memo) - 1)];
-        if (memo.stamp == v->import_memo_stamp && memo.range.addr == addr && memo.range.size == size) {
-            if (v->batch) v->batch->import_count(IF_SHADER_REPEAT);
-            return;
-        }
-        memo = {v->import_memo_stamp, {addr, size}};
-        v->import_images_pending |= vk_img_mark_storage(v, addr, size, TEX_SHADER);
-    }
-    import_invalidate_words(v, addr, size);
-    if (!exact || (v->coarse_ledger && v->import_global_coarse_seq == seq)) return;
+static void import_record_exact_range(Vk *v, uint64_t seq, uint64_t addr, uint64_t size) {
+    if (!size || size > UINT64_MAX - addr || (v->coarse_ledger && v->import_global_coarse_seq == seq)) return;
     v->import_exact_seq = seq;
     auto &ranges = v->import_write_ranges;
     if (v->import_range_seq != seq) {
@@ -2512,6 +2521,38 @@ static void import_write_range(Vk *v, uint64_t seq, uint64_t addr, uint64_t size
         v->import_run_ends[v->import_run_count++] = ranges.size();
         v->import_tail_begin = UINT64_MAX, v->import_tail_end = 0;
     }
+}
+
+// Visibility coverage and image freshness have different lifetimes. A clear,
+// remap or writeback can retire image dirtiness within the same command part.
+static void import_write_range(Vk *v, uint64_t seq, uint64_t addr, uint64_t size, bool possible, bool exact) {
+    if (!size || size > UINT64_MAX - addr) return;
+    const CgRange observed = v->import_inputs_watch;
+    if (observed.size && addr < observed.addr + observed.size && observed.addr < addr + size) {
+        ++v->import_write_epoch;
+        v->import_inputs_watch = {};
+    }
+    if (possible) {
+        if (v->batch) v->batch->import_count(IF_SHADER_RANGES);
+        if (v->import_memo_part != seq || v->import_memo_images != v->imgs_gen ||
+            v->import_memo_refresh != v->img_refresh_gen) {
+            v->import_memo_part = seq;
+            v->import_memo_images = v->imgs_gen;
+            v->import_memo_refresh = v->img_refresh_gen;
+            ++v->import_memo_stamp;
+        }
+        const uint64_t index = (addr >> 4) ^ (addr >> 12) ^ (addr >> 24) ^ (size >> 2);
+        auto &memo = v->import_write_memo[index & (std::size(v->import_write_memo) - 1)];
+        if (memo.stamp == v->import_memo_stamp && memo.range.addr == addr && memo.range.size == size) {
+            if (v->batch) v->batch->import_count(IF_SHADER_REPEAT);
+            return;
+        }
+        memo = {v->import_memo_stamp, {addr, size}};
+        v->import_images_pending |= vk_img_mark_storage(v, addr, size, TEX_SHADER);
+    }
+    import_invalidate_words(v, addr, size);
+    if (!exact) return;
+    import_record_exact_range(v, seq, addr, size);
 }
 
 // Imported writes need the part marker even when no copy-backed readback was recorded.
@@ -2598,6 +2639,85 @@ std::span<const Vk::WritableTexelRange> vk_mem_import_texel_ranges(Vk *v) {
     return ranges;
 }
 
+static void sync_import_texel_cache(Vk *v) {
+    if (v->import_texel_cache_epoch == v->mirror_texel_epoch &&
+        v->import_texel_cache_imgs_gen == v->imgs_gen &&
+        v->import_texel_cache_pool_gen == v->pool_generation) return;
+    v->import_texel_cache_epoch = v->mirror_texel_epoch;
+    v->import_texel_cache_imgs_gen = v->imgs_gen;
+    v->import_texel_cache_pool_gen = v->pool_generation;
+    v->import_texel_pools.clear();
+    v->import_texel_pool_ranges.clear();
+    v->import_texel_unmatched.clear();
+    v->import_texel_overlaps.clear();
+    const auto ranges = vk_mem_import_texel_ranges(v);
+    if (ranges.empty()) return;
+    struct TaggedRange { size_t pool_index; CgRange range; };
+    std::vector<TaggedRange> matched;
+    matched.reserve(ranges.size());
+    std::vector<CgRange> visible_ranges;
+    for (const auto &r : ranges) {
+        if (!r.buffer || !r.physical.size || r.physical.size > UINT64_MAX - r.physical.addr) continue;
+        const PoolBuf *p = pool_locate(v, r.physical.addr, r.physical.size);
+        if (!p || p->buf != r.buffer) {
+            const auto found = std::find_if(v->pools.begin(), v->pools.end(),
+                                            [b = r.buffer](const PoolBuf &pool) { return pool.buf == b; });
+            p = found != v->pools.end() ? &*found : nullptr;
+        }
+        if (p && (r.physical.addr < p->addr || r.physical.addr - p->addr >= p->size ||
+                  r.physical.size > p->size - (r.physical.addr - p->addr)))
+            p = nullptr;
+        if (!p) {
+            v->import_texel_unmatched.push_back(r.physical);
+            continue;
+        }
+        if (p->kind == POOL_COPY) continue;
+        const size_t idx = (size_t)(p - v->pools.data());
+        matched.push_back({idx, r.physical});
+        if (p->cpu_visible) visible_ranges.push_back(r.physical);
+    }
+    std::sort(matched.begin(), matched.end(), [](const TaggedRange &a, const TaggedRange &b) {
+        return a.pool_index != b.pool_index ? a.pool_index < b.pool_index : a.range.addr < b.range.addr;
+    });
+    v->import_texel_pool_ranges.reserve(matched.size());
+    for (size_t i = 0; i < matched.size();) {
+        const size_t idx = matched[i].pool_index;
+        const uint32_t begin = (uint32_t)v->import_texel_pool_ranges.size();
+        uint64_t min_addr = matched[i].range.addr, max_end = min_addr + matched[i].range.size;
+        while (i < matched.size() && matched[i].pool_index == idx) {
+            const CgRange &cur = matched[i].range;
+            max_end = std::max(max_end, cur.addr + cur.size);
+            if (v->import_texel_pool_ranges.size() > begin) {
+                CgRange &last = v->import_texel_pool_ranges.back();
+                if (cur.addr <= last.addr + last.size) {
+                    last.size = std::max(last.addr + last.size, cur.addr + cur.size) - last.addr;
+                    ++i;
+                    continue;
+                }
+            }
+            v->import_texel_pool_ranges.push_back(cur);
+            ++i;
+        }
+        const uint32_t count = (uint32_t)v->import_texel_pool_ranges.size() - begin;
+        v->import_texel_pools.push_back({idx, {min_addr, max_end - min_addr}, begin, count});
+    }
+    if (!visible_ranges.empty()) {
+        std::sort(visible_ranges.begin(), visible_ranges.end(),
+                  [](const CgRange &a, const CgRange &b) { return a.addr < b.addr; });
+        size_t merged = 0;
+        for (const CgRange &cur : visible_ranges) {
+            if (merged && cur.addr <= visible_ranges[merged - 1].addr + visible_ranges[merged - 1].size) {
+                CgRange &last = visible_ranges[merged - 1];
+                last.size = std::max(last.addr + last.size, cur.addr + cur.size) - last.addr;
+                continue;
+            }
+            visible_ranges[merged++] = cur;
+        }
+        visible_ranges.resize(merged);
+        vk_img_collect_shader_overlaps(v, visible_ranges, v->import_texel_overlaps);
+    }
+}
+
 void vk_mem_import_texel_written(Vk *v, int32_t id) {
     auto record = [&](uint64_t addr, uint64_t size, VkBuffer backing) {
         if (!backing) return;
@@ -2627,6 +2747,51 @@ void vk_mem_import_texel_written(Vk *v, int32_t id) {
     v->import_texel_epoch = v->mirror_texel_epoch;
     v->import_texel_images_gen = v->imgs_gen;
     v->import_texel_refresh_gen = v->img_refresh_gen;
+    if (v->mem_mode == CG_MEM_IMPORT && v->strict_import && v->coarse_ledger && v->fast_texel_writes) {
+        sync_import_texel_cache(v);
+        if (v->import_texel_pools.empty() && v->import_texel_unmatched.empty() && v->import_texel_overlaps.empty())
+            return;
+        v->import_write_seq = seq;
+        for (const auto &tp : v->import_texel_pools) {
+            PoolBuf &p = v->pools[tp.pool_index];
+            if (p.kind == POOL_COPY) continue;
+            if (p.import_write_seq != seq) {
+                ++v->import_write_epoch;
+                p.import_write_seq = seq;
+            }
+            if (!p.cpu_visible) continue;
+            const auto sub = std::span(v->import_texel_pool_ranges).subspan(tp.range_begin, tp.range_count);
+            const CgRange observed = v->import_inputs_watch;
+            if (observed.size && tp.bounds.addr < observed.addr + observed.size &&
+                observed.addr < tp.bounds.addr + tp.bounds.size) {
+                for (const CgRange &r : sub) {
+                    if (r.addr < observed.addr + observed.size && observed.addr < r.addr + r.size) {
+                        ++v->import_write_epoch;
+                        v->import_inputs_watch = {};
+                        break;
+                    }
+                }
+            }
+            if (v->import_word_pages) {
+                for (const CgRange &r : sub) {
+                    import_invalidate_words(v, r.addr, r.size);
+                    if (!v->import_word_pages) break;
+                }
+            }
+            const bool exact = seq % 64 == 1 || import_promoted(import_promotion(v, p.addr), p);
+            if (exact && v->import_global_coarse_seq != seq) {
+                for (const CgRange &r : sub) {
+                    import_record_exact_range(v, seq, r.addr, r.size);
+                    if (v->import_global_coarse_seq == seq) break;
+                }
+            }
+        }
+        for (const CgRange &r : v->import_texel_unmatched)
+            vk_mem_import_written(v, nullptr, r.addr, r.size, true);
+        if (!v->import_texel_overlaps.empty())
+            v->import_images_pending |= vk_img_mark_shader_overlaps(v, v->import_texel_overlaps);
+        return;
+    }
     for (const auto &r : vk_mem_import_texel_ranges(v))
         record(r.physical.addr, r.physical.size, r.buffer);
 }
@@ -2820,6 +2985,23 @@ bool vk_mem_import_cpu(Vk *v, uint64_t writer, ImportWaitSite site) {
 }
 
 static void rb_drain(Vk *v, uint64_t done, uint64_t sdone, bool try_only = false);
+
+uint64_t vk_mem_staging_free(const Vk *v) {
+    if (vk_submit_terminal(const_cast<Vk *>(v)) || !v->staging_size) return 0;
+    if (v->staging_fast && v->staging_limit > v->staging_head)
+        return v->staging_limit - v->staging_head;
+    const uint64_t head = v->staging_head;
+    const uint64_t base = head - head % v->staging_size;
+    const uint64_t sdone = seq_done(const_cast<Vk *>(v));
+    uint64_t live = v->batch_start;
+    bool has_live = false;
+    for (const Cmd &c : v->cmds)
+        if (c.seq > sdone && c.staging_end > c.staging_start && c.staging_start < live)
+            live = c.staging_start, has_live = true;
+    if (!has_live && v->batch_start == head) return v->staging_size - (head - base);
+    const uint64_t limit = std::min(base, live) + v->staging_size;
+    return limit > head ? limit - head : 0;
+}
 
 uint8_t *vk_staging(Vk *v, uint64_t n, uint64_t *off, SubmitMetric caller, bool allow_flush) {
     if (caller == SM_STAGE_MIRROR && v->fail_mirror_staging) { --v->fail_mirror_staging; return nullptr; }
@@ -3949,7 +4131,7 @@ ImageWatch vk_mem_refresh_image_watch(Vk *v, const CgImage &img) {
     return ImageWatch::Refreshed;
 }
 
-bool vk_mem_upload(Vk *v, VkCommandBuffer cb) {
+bool vk_mem_upload(Vk *v, VkCommandBuffer cb, bool collect_marks) {
     uint64_t done = 0;
     if (vk_sync_failed(v, vk_timeline_poll(v->dev, v->timeline, &done))) return false;
     for (Frame &frame : v->frames)
@@ -3976,7 +4158,7 @@ bool vk_mem_upload(Vk *v, VkCommandBuffer cb) {
         vk_mem_spares_age(v);
     }
     if (v->strict_import) {
-        vk_img_collect_marks(v);
+        if (collect_marks) vk_img_collect_marks(v);
         for (const CgRange &r : v->host_written) {
             PoolBuf *p = pool_locate(v, r.addr, r.size);
             const uint64_t end = r.addr + r.size;

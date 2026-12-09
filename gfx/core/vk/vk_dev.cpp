@@ -596,6 +596,9 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     mem_mode_pick(v, ex, &placedf);
     if (v->strict_import) retirement_timeout(v);
     v->coarse_ledger = v->strict_import && setting("CG_VK_COARSE_LEDGER", true);
+    v->fast_descriptor_inputs = v->strict_import && setting("CG_VK_FAST_DESCRIPTOR_INPUTS", true);
+    v->eager_ready_images = v->strict_import && setting("CG_VK_EAGER_READY_IMAGES", true);
+    v->fast_texel_writes = v->strict_import && setting("CG_VK_FAST_TEXEL_WRITES", true);
 #ifdef __PROSPERO__
     v->readback_gpu_order = v->pool_targeted_drain = v->strict_import;
     v->img_evict_batching = v->strict_import && setting("CG_VK_IMPORT_EVICT_BATCHING", true);
@@ -847,6 +850,8 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     v->mem_lock_init = 1;
     plat_mutex_init(&v->spare_lock);
     plat_mutex_init(&v->typed_lock);
+    plat_mutex_init(&v->layout_lock);
+    v->layout_lock_ready = true;
 #ifdef __PROSPERO__
     v->no_spares = 1;
 #else

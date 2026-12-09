@@ -4,6 +4,7 @@
 #include "t.h"
 #include "core/core_int.h"
 
+#include <algorithm>
 #include <vector>
 
 using namespace cg;
@@ -19,7 +20,8 @@ ProgramSummary prog_h; // program 3: NVN 2's way: its fragment stage reads a tex
                        // (bank 3) at 0, ORed with a sampler word at 8
 ProgramSummary prog_u; // program 4: as 3, with a handle the builder cannot read (computed per draw)
 ProgramSummary prog_c; // program 5: as 1, its pixel stage writing colour target 0 only (its output map)
-const ProgramSummary *progs[6] = {nullptr, &prog, &prog_v, &prog_h, &prog_u, &prog_c};
+ProgramSummary prog_w; // program 6: fragment storage-buffer writes with no unknown textures
+const ProgramSummary *progs[] = {nullptr, &prog, &prog_v, &prog_h, &prog_u, &prog_c, &prog_w};
 uint8_t cpu_mem[4096];  // CPU-visible bytes at CPU_AT (index data)
 const uint64_t CPU_AT = 0x6000000;
 const uint8_t *cpu_bytes(void *user, uint64_t a, uint64_t n) {
@@ -97,15 +99,21 @@ void scissor(int x, int y, int ww, int hh) {
 
 const uint64_t SCR = 0x8000000, SCR_BYTES = 1 << 20;
 
-Schedule run(int no_merge = 0, int no_hoist = 0, int no_clear = 0, int versions = 0, int no_handles = 0, int no_fold = 0) {
+Schedule run(int no_merge = 0, int no_hoist = 0, int no_clear = 0, int versions = 0, int no_handles = 0, int no_fold = 0,
+             int skip_feedback = 0, const VirtMap *virt = nullptr) {
     cg_rec_end(&w);
     T_CHECK(cg_rec_valid(buf, w.used));
-    BuildEnv env = {&bt, progs, 6, no_merge, no_hoist, no_clear, 0, versions ? SCR : 0, versions ? SCR + SCR_BYTES : 0,
+    BuildEnv env = {&bt, progs, std::size(progs), no_merge, no_hoist, no_clear, 0, versions ? SCR : 0, versions ? SCR + SCR_BYTES : 0,
                     cpu_bytes, nullptr, no_fold, no_handles};
+    env.skip_feedback_count = skip_feedback;
+    env.virt = virt;
     Schedule s;
     BuildState st;   // each program starts from NVN's defaults
     const void *r[1] = {buf};
     size_t n[1] = {w.used};
+    std::vector<std::vector<uint64_t>> resolved;
+    VirtStats stats{};
+    if (virt) virt_resolve_recs(*virt, r, n, 1, &resolved, &stats);
     build_passes(env, &st, r, n, 1, &s);
     return s;
 }
@@ -217,7 +225,7 @@ void rule2_hoist() {
 void unknown_vertex_input() {
     CgImage a = image(RT, 64, 64);
     start();
-    program(6);   // No reflection for this program.
+    program(7);   // No reflection for this program.
     targets(&a);
     vertex_setup(RT2, 64, 4);
     auto *attr = (CgRecVattr *)cg_rec_put(&w, CG_REC_VATTR, sizeof(CgRecVattr));
@@ -295,9 +303,9 @@ void rule3_exact() {
 void indirect_arguments() {
     CgImage a = image(RT, 64, 64);
     const uint64_t args = UB + 0x1000, draw_count = UB + 0x2000, indices = UB + 0x3000;
-    for (int kind = 0; kind < 5; kind++) {
+    for (int kind = 0; kind < 7; kind++) {
         auto draw_indirect = [&] {
-            if (kind == 0) {
+            if (kind == 0 || kind == 5) {
                 auto *d = (CgRecDrawIdxInd *)cg_rec_put(&w, CG_REC_DRAW_IDX_IND, sizeof(CgRecDrawIdxInd));
                 *d = {4, 1, indices, args};
             } else if (kind < 3) {
@@ -305,10 +313,11 @@ void indirect_arguments() {
                 *d = {CG_MESH_INDIRECT_3D, 0, 0, 0, 2, 16, args, draw_count};
             } else {
                 auto *d = (CgRecDrawIndirect *)cg_rec_put(&w, CG_REC_DRAW_INDIRECT, sizeof(CgRecDrawIndirect));
-                *d = {4, -1, 2, 24, 0, args, draw_count};
+                *d = {4, kind == 6 ? 1 : -1, 2, 24, indices, args, draw_count};
             }
         };
-        const uint64_t overwritten = kind == 2 || kind == 4 ? draw_count : kind == 3 ? args + 36 : args + 16;
+        const uint64_t overwritten = kind >= 5 ? indices + 64 :
+            kind == 2 || kind == 4 ? draw_count : kind == 3 ? args + 36 : args + 16;
         for (int versions = 0; versions <= 1; versions++) {
             start();
             program();
@@ -932,6 +941,211 @@ void gs_prestep_hint() {
     prog_v.emulated = 0;
 }
 
+void skip_feedback_equivalence() {
+    CgImage a = image(RT, 64, 64), b = image(RT2, 64, 64), sampled = image(TEX, 64, 64);
+    CgView view = whole();
+    bt.set_texture(65, &sampled, &view);
+    auto compare = [&](int version, int no_handles = 0) {
+        const auto saved = w;
+        Schedule full = run(0, 0, 0, version, no_handles);
+        w = saved;
+        Schedule fast = run(0, 0, 0, version, no_handles, 0, 1);
+        T_EQ_U64(fast.hoisted, full.hoisted);
+        T_EQ_U64(fast.splits_dep, full.splits_dep);
+        T_EQ_U64(fast.splits_barrier, full.splits_barrier);
+        T_EQ_U64(fast.clears_folded, full.clears_folded);
+        T_EQ_U64(fast.versions, full.versions);
+        T_EQ_U64(fast.version_draws, full.version_draws);
+        T_EQ_U64(fast.passes.size(), full.passes.size());
+        for (size_t i = 0; i < std::min(fast.passes.size(), full.passes.size()); ++i) {
+            T_EQ_U64(fast.passes[i].load[0], full.passes[i].load[0]);
+            T_EQ_U64(fast.passes[i].elided, full.passes[i].elided);
+            T_EQ_U64(fast.passes[i].draws, full.passes[i].draws);
+        }
+        T_EQ_U64(fast.items.size(), full.items.size());
+        for (size_t i = 0; i < std::min(fast.items.size(), full.items.size()); ++i) {
+            const auto &x = fast.items[i], &y = full.items[i];
+            T_EQ_U64(x.kind, y.kind);
+            T_EQ_U64(x.pass, y.pass);
+            T_EQ_U64(x.vertex_streams, y.vertex_streams);
+            if (x.kind == IT_REC && y.kind == IT_REC) {
+                T_EQ_U64(x.rec->size, y.rec->size);
+                T_CHECK(x.rec->size == y.rec->size && !memcmp(x.rec, y.rec, x.rec->size));
+            }
+        }
+        return fast;
+    };
+
+    for (uint64_t dst : {TEX, TEX + sampled.size, UB}) {
+        start();
+        program(2);
+        targets(&a);
+        vertex_setup(CPU_AT + 512, 256, 16);
+        ubo(UB, 64);
+        tex(65);
+        draw();
+        update(dst, 16);
+        draw();
+        const auto fast = compare(dst == UB);
+        T_EQ_U64(fast.hoisted, dst == TEX + sampled.size);
+        T_EQ_U64(fast.versions, dst == UB);
+    }
+
+    start();
+    program();
+    targets(&a), clear_color(0);
+    targets(&b), draw();
+    targets(&a), draw();
+    bt.set_texture(65, &a, &view);
+    tex(65);
+    barrier();
+    draw();
+    const auto fast = compare(0);
+    T_EQ_U64(fast.clears_folded, 1);
+    T_EQ_U64(fast.splits_barrier, 1);
+
+    start();
+    program(4);
+    targets(&b), draw();
+    barrier();
+    draw();
+    T_EQ_U64(compare(0, 1).splits_barrier, 1);
+
+    // A transfer can cross an unresolved sampled handle when it misses every live texture.
+    for (uint64_t dst : {RT, TEX + 0x200000}) {
+        start();
+        program(3);
+        targets(&b), draw();
+        barrier();
+        update(dst, 16);
+        program(), draw();
+        const auto s = run(0, 0, 0, 0, 0, 0, 1);
+        T_EQ_U64(s.splits_barrier, dst == RT);
+        T_EQ_U64(s.hoisted, dst != RT);
+    }
+    // Draws with only waiting clears still check matching vertex, uniform and texture reads.
+    const uint32_t handle = 65;
+    memset(cpu_mem, 0, 12);
+    memcpy(cpu_mem, &handle, sizeof handle);
+    for (int reader = 0; reader < 4; ++reader) {
+        bt.set_texture(65, reader == 3 ? &a : &sampled, &view);
+        start();
+        program(reader == 1 ? 2 : 3);
+        targets(&a), clear_color(0);
+        targets(&b);
+        ubo(reader == 2 ? a.addr : CPU_AT, 32);
+        if (reader == 1) vertex_setup(a.addr, 64, 16);
+        draw();
+        targets(&a), draw();
+        T_EQ_U64(compare(0).clears_folded, reader == 0);
+    }
+    bt.set_texture(65, nullptr, nullptr);
+}
+
+void skipped_texture_reads_ordering() {
+    const CgImage target = image(RT, 64, 64), texture = image(TEX, 64, 64);
+    const CgView view = whole();
+    bt.set_texture(65, &texture, &view);
+    auto barrier = [] { cg_rec_put(&w, CG_REC_BARRIER, sizeof(CgRecBarrier)); };
+
+    for (uint32_t writer : {0u, 4u}) {
+        start();
+        program(writer);
+        targets(&target), draw();
+        barrier();
+        auto *copy = (CgRecCopyBuf *)cg_rec_put(&w, CG_REC_COPY_BUF, sizeof(CgRecCopyBuf));
+        *copy = {texture.addr, UB, 16};
+        draw();
+        const auto s = run(0, 0, 0, 0, 0, 0, 1);
+        T_EQ_U64(s.hoisted, 0);
+        T_EQ_U64(s.splits_barrier, 1);
+    }
+
+    // The virtual texture's reported address misses its physical backing.
+    VirtMap virt;
+    virt.pool_add(TEX, texture.size, CG_POOL_VIRTUAL);
+    virt.map({TEX, TEX + 0x200000, 4096});
+    for (bool mapped : {false, true}) {
+        start();
+        program(3);
+        targets(&target), draw();
+        barrier();
+        update(TEX + 0x200000, 16);
+        program(), draw();
+        const auto s = run(0, 0, 0, 0, 0, 0, 1, mapped ? &virt : nullptr);
+        T_EQ_U64(s.hoisted, !mapped);
+        T_EQ_U64(s.splits_barrier, mapped);
+    }
+    bt.set_texture(65, nullptr, nullptr);
+}
+
+void shader_memory_write_ordering() {
+    const CgImage target = image(RT, 64, 64);
+    for (int skip_feedback : {0, 1}) {
+        start();
+        program(6);
+        targets(&target), draw();
+        cg_rec_put(&w, CG_REC_BARRIER, sizeof(CgRecBarrier));
+        auto *copy = (CgRecCopyBuf *)cg_rec_put(&w, CG_REC_COPY_BUF, sizeof(CgRecCopyBuf));
+        *copy = {UB, TEX, 16};
+        draw();
+        const auto s = run(0, 0, 0, 0, 0, 0, skip_feedback);
+        T_EQ_U64(s.hoisted, 0);
+        T_EQ_U64(s.splits_barrier, 1);
+        T_EQ_U64(s.passes.size(), 2);
+    }
+}
+
+void split_virtual_target_ordering() {
+    const CgImage target = image(RT, 64, 64), physical = image(RT2, 64, 64);
+    VirtMap virt;
+    virt.pool_add(target.addr, target.size, CG_POOL_VIRTUAL);
+    virt.map({target.addr, TEX, 4096});
+    virt.map({target.addr + 4096, TEX + 8192, target.size - 4096});
+    T_EQ_U64(virt.resolve(target.addr, target.size), target.addr);
+    for (const CgImage *bound : {&target, &physical})
+        for (bool write_backing : {false, true}) {
+            start();
+            program();
+            targets(bound), draw();
+            cg_rec_put(&w, CG_REC_BARRIER, sizeof(CgRecBarrier));
+            auto *copy = (CgRecCopyBuf *)cg_rec_put(&w, CG_REC_COPY_BUF, sizeof(CgRecCopyBuf));
+            *copy = write_backing ? CgRecCopyBuf{UB, TEX + 8192, 16} : CgRecCopyBuf{TEX + 8192, UB, 16};
+            draw();
+            const auto s = run(0, 0, 0, 1, 0, 0, 1, &virt);
+            T_EQ_U64(s.hoisted, bound == &physical);
+            T_EQ_U64(s.splits_dep, bound == &target);
+            T_EQ_U64(s.passes.size(), bound == &target ? 2 : 1);
+        }
+    // Physical target drawn, then split virtual image backed by it copied to an unrelated buffer.
+    const CgImage backing = image(TEX, 64, 64);
+    start();
+    program();
+    targets(&backing), draw();
+    cg_rec_put(&w, CG_REC_BARRIER, sizeof(CgRecBarrier));
+    auto *i2b = (CgRecCopyBufImage *)cg_rec_put(&w, CG_REC_COPY_I2B, sizeof(CgRecCopyBufImage));
+    i2b->buf = UB, i2b->img = target, i2b->r = {0, 0, 0, 64, 64, 1};
+    draw();
+    {
+        const auto s = run(0, 0, 0, 1, 0, 0, 1, &virt);
+        T_EQ_U64(s.hoisted, 0);
+        T_EQ_U64(s.splits_dep, 1);
+        T_EQ_U64(s.passes.size(), 2);
+    }
+    // Pending physical clear must not fold across a clear of its split virtual alias.
+    start();
+    targets(&backing), clear_color(0);
+    targets(&target), clear_color(0);
+    targets(&backing), program(), draw();
+    {
+        const auto s = run(0, 0, 0, 1, 0, 0, 1, &virt);
+        T_EQ_U64(s.clears_folded, 0);
+        T_EQ_U64(s.passes_elided, 0);
+        T_EQ_U64(s.passes.size(), 3);
+        T_EQ_U64(s.passes[2].load[0], LOAD_LOAD);
+    }
+}
+
 int main(void) {
     memset(&prog, 0, sizeof prog);
     prog.ready = 1;
@@ -945,6 +1159,9 @@ int main(void) {
     prog_h.st[CG_STAGE_FS].refs[0] = HandleRef{3, 3, 0, 0, 1, 0, 1, 0, 8};
     prog_u = prog_h;
     prog_u.st[CG_STAGE_FS].tex_unknown = 1, prog_u.st[CG_STAGE_FS].nrefs = 0;
+    prog_w = prog;
+    prog_w.st[CG_STAGE_FS].tex_mask = 0;
+    prog_w.st[CG_STAGE_FS].mem_write = 1;
     prog_c = prog;
     prog_c.st[CG_STAGE_FS].colors = 0xf;
     rule1_rebind();
@@ -959,6 +1176,10 @@ int main(void) {
     rule5_feedback();
     gs_prestep_hint();
     rule6_barrier();
+    skip_feedback_equivalence();
+    shader_memory_write_ordering();
+    split_virtual_target_ordering();
+    skipped_texture_reads_ordering();
     rule9_fold();
     versions();
     index_bounds();

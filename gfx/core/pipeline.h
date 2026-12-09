@@ -103,6 +103,28 @@ void *pipelines_get_front(Pipelines *ps, PipeFront *f, const PipeDesc &d, int sy
                           const uint8_t *shader_key = nullptr);
 // A program's pipelines go (it is released)
 void pipelines_drop_program(Pipelines *ps, uint32_t program);
+
+// All attachment fields that survive normalization with no static state.
+struct PipeFormats {
+    std::array<uint32_t, CG_MAX_COLOR> color{};
+    uint32_t depth = 0, count = 0;
+    bool operator==(const PipeFormats &) const = default;
+};
+PipeFormats pipe_formats(const Pass &pass);
+
+// Ready entries only. The caller owns the cache on the recording thread.
+struct PipeCompactFront {
+    static constexpr unsigned N = 512;
+    struct Slot {
+        PipeFormats formats;
+        Pipelines *owner = nullptr;
+        void *pipe = nullptr;
+        uint32_t generation = 0, program = 0, kind = 0;
+    } slots[N];
+};
+void *pipelines_get_compact(Pipelines *ps, PipeCompactFront &front, const PipeFormats &formats,
+                            uint32_t program, uint8_t topology, uint8_t variant, bool standin, int sync,
+                            uint64_t *wait_ns = nullptr);
 // The cache bytes a previous run saved (NULL, 0: none); the back end makes its cache from them before the first build
 const void *pipelines_cache_data(Pipelines *ps, size_t *size);
 void pipelines_cache_consumed(Pipelines *ps);

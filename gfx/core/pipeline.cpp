@@ -549,6 +549,45 @@ void *pipelines_get_front(Pipelines *ps, PipeFront *f, const PipeDesc &d, int sy
     return entry ? entry->pipe : nullptr;
 }
 
+PipeFormats pipe_formats(const Pass &pass) {
+    PipeFormats formats;
+    formats.count = pass.ncolor;
+    for (uint32_t i = 0; i < pass.ncolor; ++i)
+        if (pass.has_color[i])
+            formats.color[i] = pass.color[i].view.format ? pass.color[i].view.format : pass.color[i].img.format;
+    if (pass.has_depth) formats.depth = pass.depth.view.format ? pass.depth.view.format : pass.depth.img.format;
+    return formats;
+}
+
+void *pipelines_get_compact(Pipelines *ps, PipeCompactFront &front, const PipeFormats &formats,
+                            uint32_t program, uint8_t topology, uint8_t variant, bool standin, int sync,
+                            uint64_t *wait_ns) {
+    const uint32_t kind = topology | (uint32_t(variant) << 8) | (uint32_t(standin) << 16);
+    uint32_t hash = program * 0x9e3779b9u ^ kind * 0x85ebca6bu ^
+                    formats.color[0] * 0xc2b2ae35u ^ formats.depth * 0x27d4eb2fu;
+    hash ^= hash >> 16;
+    auto &slot = front.slots[hash % PipeCompactFront::N];
+    const uint32_t generation = __atomic_load_n(&ps->gen, __ATOMIC_ACQUIRE);
+    if (slot.pipe && slot.owner == ps && slot.generation == generation &&
+        slot.program == program && slot.kind == kind && slot.formats == formats) {
+        __atomic_add_fetch(&ps->st.hits, 1, __ATOMIC_RELAXED);
+        return slot.pipe;
+    }
+
+    const uint64_t t0 = wait_ns ? plat_now_ns() : 0;
+    PipeDesc d;
+    memset(&d, 0, sizeof d);
+    d.program = program, d.topo_class = topology, d.variant = variant, d.standin = standin;
+    d.ncolor = uint8_t(formats.count), d.depth_fmt = formats.depth;
+    std::copy(formats.color.begin(), formats.color.end(), d.color_fmt);
+    Entry *entry = get(ps, d, sync, nullptr);
+    if (wait_ns) *wait_ns += plat_now_ns() - t0;
+    // The backing table uses the full hash. Never return a different descriptor on collision.
+    if (!entry || memcmp(&entry->d, &d, sizeof d)) return nullptr;
+    slot = {formats, ps, entry->pipe, generation, program, kind};
+    return slot.pipe;
+}
+
 void pipelines_drop_program(Pipelines *ps, uint32_t program) {
     plat_mutex_lock(&ps->m);
     for (auto it = ps->map.begin(); it != ps->map.end();) {

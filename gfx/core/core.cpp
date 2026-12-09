@@ -987,23 +987,17 @@ uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *
     }
     if (c->residency && c->be && c->be->checkpoint_usage && v % 128 == 0)
         c->be->checkpoint_usage(c->be->self);
-    const void *const *recs = recs_in;
-    const size_t *bytes = bytes_in;
-    if (!c->virt.pools.empty()) {   // the addresses in virtual pools resolved (copies of the recordings that have any)
-        WaitTiming timing("virtual_resolve");
-        c->virt_recs.assign(recs_in, recs_in + n), c->virt_bytes.assign(bytes_in, bytes_in + n);
-        plat_mutex_lock_shared(&c->virt.lock);
-        virt_resolve_recs(c->virt, c->virt_recs.data(), c->virt_bytes.data(), n, &c->virt_bufs, &c->virt_st);
-        plat_mutex_unlock_shared(&c->virt.lock);
-        recs = c->virt_recs.data(), bytes = c->virt_bytes.data();
-        virt_note(c);
-    }
     {
         WaitTiming timing("program_summaries");
         programs_summaries(c->progs, c->batch_programs, c->summary_revision);
     }
     BuildEnv env = {&c->bt, c->batch_programs.data(), c->batch_programs.size(), c->cfg.no_target_merge, c->cfg.no_hoist, c->cfg.no_clear_load,
                     c->cfg.no_version, 0, 0, c->be ? cpu_bytes : nullptr, c->be, c->cfg.no_clear_fold, c->cfg.no_handles, submit_profiler()};
+    static const bool skip_feedback_count = [] {
+        const char *setting = getenv("CG_PASS_SKIP_FEEDBACK");
+        return setting ? atoi(setting) != 0 : ps5_submit_optimizations;
+    }();
+    env.skip_feedback_count = skip_feedback_count;
     if (ps5_submit_optimizations && c->be && c->be->cpu_handle_range) env.cpu_handle_range = cpu_handle_range;
     int slot = c->scratch_slot;
     if (c->scratch) {   // this batch's scratch window, once the batch that had it last is done
@@ -1035,12 +1029,29 @@ uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *
     } else if (!c->be && !c->cfg.no_version) {   // no device: the schedule is still formed with versions
         env.scratch_lo = SCRATCH_BASE, env.scratch_hi = SCRATCH_BASE + SCRATCH_SLOT_BYTES;
     }
+    const void *const *recs = recs_in;
+    const size_t *bytes = bytes_in;
+    const bool virtual_pools = __atomic_load_n(&c->virt_on, __ATOMIC_ACQUIRE);
+    if (virtual_pools) {
+        WaitTiming timing("virtual_resolve");
+        plat_mutex_lock_shared(&c->virt.lock);
+        if (!c->virt.pools.empty()) {
+            c->virt_recs.assign(recs_in, recs_in + n), c->virt_bytes.assign(bytes_in, bytes_in + n);
+            virt_resolve_recs(c->virt, c->virt_recs.data(), c->virt_bytes.data(), n, &c->virt_bufs, &c->virt_st);
+            recs = c->virt_recs.data(), bytes = c->virt_bytes.data();
+            if (!c->virt.runs.empty()) env.virt = &c->virt;
+        }
+    }
     uint64_t pass_ns = 0, handle_words = 0;
     if (measure) env.handle_words = &handle_words;
     {
         ImportFrameTimer timer(measure ? &pass_ns : nullptr);
         SubmitPhase phase(SM_PASS);
         build_passes(env, &c->bstate, recs, bytes, n, &c->sched);
+    }
+    if (virtual_pools) {
+        plat_mutex_unlock_shared(&c->virt.lock);
+        virt_note(c);
     }
     Schedule &s = c->sched;
     CgCoreFrameStats &f = c->frame;
@@ -1235,7 +1246,7 @@ static void submit_profile_frame(CgCore *c) {
         "mirror_regions", "mirror_bytes", "watch_calls", "watch_MiB", "program_locks",
         "vertex_layout_rebuilds", "vertex_streams_resolved", "vertex_streams_changed", "vertex_bind_calls",
         "set0_pushes", "set0_push_writes", "set0_push_repeated_writes", "set0_pushes_elidable",
-        "set0_pushes_emitted", "set0_push_writes_emitted",
+        "set0_pushes_emitted", "set0_push_writes_emitted", "set0_pushes_skipped",
         "pool_log_appended", "pool_log_replayed", "pool_replay_unique", "pool_replay_default_skips",
         "pool_replay_same", "pool_replay_elements", "pool_replay_writes", "pool_set_rotations", "pool_driver_update_ms",
         "set0_allocated", "set0_allocated_writes", "set0_allocated_repeated_writes", "set0_allocated_identical",
@@ -1439,6 +1450,9 @@ void cg_core_present_requested(CgCore *c, const CgImage *img, const int crop[4],
                  (unsigned long long)c->run_long);
         if (c->profile_import) {
             const auto &m = c->import_frame;
+            const uint64_t draw_record = m[IF_DRAW_RECORD] + m[IF_PIPELINE_RECORD] + m[IF_DESC_PREP_RECORD] +
+                m[IF_DESC_EMIT_RECORD] + m[IF_DYNAMIC_RECORD] + m[IF_DRAW_COMMAND];
+            const uint64_t fetch_record = import_fetch_ns(m) + m[IF_VIEW_FETCH] + m[IF_STORAGE_FETCH];
             core_log(c, "core: import CPU frame %llu: encode %.3f ms, image-scan %.3f ms/%llu slots, "
                         "hash %.3f ms/%llu mips (%llu speculative), writer-wait %.3f ms, "
                         "marks %.3f ms/%llu ranges, pool-use %.3f ms, %llu parts (%llu image cuts), "
@@ -1456,13 +1470,13 @@ void cg_core_present_requested(CgCore *c, const CgImage *img, const int crop[4],
                         "handle/desc fetch %.3f ms; command-end %.3f ms, queue-lock %.3f ms, "
                         "driver-issue %.3f ms, retirement %.3f ms, marks %.3f ms, diagnostics %.3f ms, image-sync %.3f ms",
                      (unsigned long long)c->total.frames, (unsigned long long)m[IF_SAMPLED_RECORDS],
-                     (unsigned long long)m[IF_RECORDS], m[IF_DRAW_RECORD] / 1e6,
-                     m[IF_FETCH_RECORD] / 1e6, m[IF_CMD_END] / 1e6, m[IF_QUEUE_LOCK] / 1e6, m[IF_QUEUE_ISSUE] / 1e6,
+                     (unsigned long long)m[IF_RECORDS], draw_record / 1e6,
+                     fetch_record / 1e6, m[IF_CMD_END] / 1e6, m[IF_QUEUE_LOCK] / 1e6, m[IF_QUEUE_ISSUE] / 1e6,
                      m[IF_RETIRE] / 1e6, m[IF_MARK_DETAIL] / 1e6, m[IF_DIAGNOSTICS] / 1e6, m[IF_IMAGE_DETAIL] / 1e6);
             const double scale = m[IF_SAMPLED_RECORDS] ? double(m[IF_RECORDS]) / m[IF_SAMPLED_RECORDS] : 0;
             const double state = m[IF_STATE_SAMPLES]
                 ? double(m[IF_STATE_APPLY]) * m[IF_STATE_RECORDS] / m[IF_STATE_SAMPLES] : 0;
-            const double sampled = scale * (m[IF_DRAW_RECORD] + m[IF_FETCH_RECORD] + m[IF_OWNER_CHECK]) + state;
+            const double sampled = scale * (draw_record + fetch_record + m[IF_OWNER_CHECK]) + state;
             // Writer/index samples overlap recording. Child timings such as image scan and hash overlap image-sync.
             const uint64_t exact = m[IF_CMD_END] + m[IF_QUEUE_LOCK] + m[IF_QUEUE_ISSUE] + m[IF_RETIRE] +
                 m[IF_MARK_DETAIL] + m[IF_DIAGNOSTICS] + m[IF_IMAGE_DETAIL] + m[IF_INTERVAL_SORT] +

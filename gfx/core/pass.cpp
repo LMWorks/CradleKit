@@ -31,6 +31,7 @@
 // a texture or indirect buffer in an extent, a transfer that reads an extent, a write that meets an attachment or
 // crosses an extent's edge, scratch or the extent table full.
 // The switches (BuildEnv no_*) turn rules 1, 2, 4, 6 and 9 and versions off for the A/B.
+#include <algorithm>
 #include <bit>
 #include <cstdlib>
 
@@ -94,6 +95,26 @@ struct Targets {
     Attach color[CG_MAX_COLOR], depth;
 };
 
+void copy_targets(Targets &dst, const Targets &src) {
+    dst.ncolor = src.ncolor;
+    dst.has_depth = src.has_depth;
+    for (uint32_t i = 0; i < src.ncolor; ++i) {
+        dst.has_color[i] = src.has_color[i];
+        if (src.has_color[i]) dst.color[i] = src.color[i];
+    }
+    if (src.has_depth) dst.depth = src.depth;
+}
+
+bool same_target_record(const CgRecTargets &a, const CgRecTargets &b) {
+    if (a.ncolor != b.ncolor || a.has_depth != b.has_depth) return false;
+    for (uint32_t i = 0; i < std::min<uint32_t>(a.ncolor, CG_MAX_COLOR); ++i)
+        if (a.has_color[i] != b.has_color[i] ||
+            (a.has_color[i] && (memcmp(&a.color[i], &b.color[i], sizeof a.color[i]) ||
+                                memcmp(&a.color_view[i], &b.color_view[i], sizeof a.color_view[i])))) return false;
+    return !a.has_depth || (!memcmp(&a.depth, &b.depth, sizeof a.depth) &&
+                            !memcmp(&a.depth_view, &b.depth_view, sizeof a.depth_view));
+}
+
 int targets_empty(const Targets &t) { return !t.ncolor && !t.has_depth; }
 
 int same_targets(const Pass &a, const Targets &b) {
@@ -104,7 +125,7 @@ int same_targets(const Pass &a, const Targets &b) {
 }
 
 // One read of a draw and where it comes from, so that a version can be bound in its place
-enum { RD_VB, RD_UBO, RD_IBUF, RD_OTHER };
+enum { RD_VB, RD_UBO, RD_IBUF, RD_OTHER, RD_INDIRECT_INDEX };
 struct Read {
     CgRange r;            // the bytes read (RD_VB: the vertices the draw uses, when known)
     uint8_t kind, a, b;   // RD_VB: stream a; RD_UBO: stage a, slot b
@@ -164,6 +185,34 @@ static bool writes_transfer(uint32_t op) {
 }
 
 static constexpr bool filter_draw_reads = ps5_submit_optimizations;
+static constexpr bool fast_draw_reads = filter_draw_reads;
+
+static bool draw_overlap(const RangeSet &set, uint64_t a, uint64_t b) {
+    if constexpr (fast_draw_reads) {
+        // A range outside the set's extent cannot meet any of its intervals.
+        if (!set.n || a >= b || b <= set.lo[0] || a >= set.hi[set.n - 1]) return false;
+        if (set.n == 1) return true;
+    }
+    return set.overlaps(a, b);
+}
+
+template<class Overlaps>
+bool hits_live_texture(const BuildEnv &env, Overlaps overlaps) {
+    if (env.virt || !env.bt) return true;
+    const Bindless &bt = *env.bt;
+    if (bt.live_tex_lo >= bt.live_tex_hi || !overlaps(bt.live_tex_lo, bt.live_tex_hi)) return false;
+    auto hits = [&](const TexEntry &entry) {
+        return entry.valid && overlaps(entry.img.addr, entry.img.addr + entry.img.size);
+    };
+    if constexpr (ps5_submit_optimizations)
+        for (size_t i = 0; i < bt.live_tex.size(); ++i) {
+            for (uint64_t mask = bt.live_tex[i]; mask; mask &= mask - 1)
+                if (hits(bt.tex[i * 64 + std::countr_zero(mask)])) return true;
+        }
+    else
+        return std::any_of(bt.tex.begin(), bt.tex.end(), hits);
+    return false;
+}
 
 struct Builder {
     const BuildEnv &env;
@@ -175,6 +224,8 @@ struct Builder {
     size_t open_begin = 0;     // index of its IT_BEGIN in s.items
     int open_has_work = 0;     // a draw or an in-pass clear went into it
     int open_dynamic_tex = 0;  // a draw in it reads textures through handles the builder could not read (rule 6)
+    bool open_mem_write = false;     // a draw may write bytes outside the attachment write set
+    bool open_virtual_target = false;
     bool indirect_barrier = false;
     int barrier_pending = 0;   // a game barrier came after some of its draws (rule 6)
     int pending_empty = 0;     // an empty binding came after the open pass's targets
@@ -182,7 +233,7 @@ struct Builder {
     uint16_t next_op = 0;      // SPLIT_DEP: what met the pass, for the next pass's record
     uint8_t next_met = 0;
     uint64_t next_addr = 0, next_size = 0;
-    bool collect_draw_reads = true;
+    bool collect_draw_reads = true, transfer_hits_tex = true;
     const RangeSet *transfer_writes = nullptr;
     RangeSet reads, writes;    // of the open pass: what its draws read, its attachments
     // rule 9: attachments that clear-only passes cleared, waiting for a later pass to take the clear
@@ -191,6 +242,23 @@ struct Builder {
         Attach a;
     };
     std::vector<Cleared> cleared;
+    uint64_t cleared_lo = UINT64_MAX, cleared_hi = 0;
+    bool cleared_hits_tex = false;
+
+    void sync_cleared_bounds(bool added = false) {
+        cleared_lo = UINT64_MAX, cleared_hi = 0;
+        for (const Cleared &c : cleared) {
+            cleared_lo = std::min(cleared_lo, c.a.lo);
+            cleared_hi = std::max(cleared_hi, c.a.hi);
+        }
+        if (cleared.empty()) cleared_hits_tex = false;
+        else if (added && env.skip_feedback_count && !cleared_hits_tex)
+            cleared_hits_tex = hits_live_texture(env, [&](uint64_t a, uint64_t b) {
+                if (a >= cleared_hi || cleared_lo >= b || a >= b) return false;
+                return std::any_of(cleared.begin(), cleared.end(),
+                                   [&](const Cleared &c) { return a < c.a.hi && c.a.lo < b; });
+            });
+    }
     // bound state the dependency rules read (carried over batches)
     uint32_t &program;
     CgVattr (&vattr)[CG_MAX_VERTEX];
@@ -321,7 +389,8 @@ struct Builder {
             else s.store_bytes += b;
         }
         s.items.push_back({IT_END, (uint32_t)open, nullptr, 0, why});
-        if (!env.no_clear_fold && !p.draws && !p.clears_in_pass) {   // rule 9: its clears may go to a later pass
+        if (!env.no_clear_fold && !open_virtual_target && !p.draws && !p.clears_in_pass) {   // rule 9
+            const size_t before = cleared.size();
             auto whole = [&](const Attach &a) {
                 return a.w == p.w && a.h == p.h && a.img.depth <= 1 && (a.img.layers <= 1 || a.view.layers == 1);
             };
@@ -330,6 +399,7 @@ struct Builder {
                     cleared.push_back(Cleared{(uint32_t)open, i, p.color[i]});
             if (p.has_depth && p.load_depth == LOAD_CLEAR && p.load_stencil == LOAD_CLEAR && whole(p.depth) && cleared.size() < 64)
                 cleared.push_back(Cleared{(uint32_t)open, CG_MAX_COLOR, p.depth});
+            if (cleared.size() != before) sync_cleared_bounds(true);
         }
         for (int i = 0; i < nalias; i++) {   // the extents' last versions back to the real bytes
             item(IT_REC, 0, mk_copy(alias[i].s, alias[i].lo, alias[i].hi - alias[i].lo));
@@ -348,6 +418,7 @@ struct Builder {
         s.range_merges += reads.merges + writes.merges;
         reads.merges = writes.merges = 0;
         open = -1, open_has_work = 0, open_dynamic_tex = 0, barrier_pending = 0, pending_empty = 0;
+        open_mem_write = open_virtual_target = false;
         indirect_barrier = false;
         next_reason = why;
     }
@@ -355,11 +426,10 @@ struct Builder {
     // The open pass, begun for the current targets when there is none
     Pass &begin() {
         if (open >= 0) return s.passes[(size_t)open];
-        Pass p;
-        memset(&p, 0, sizeof p);
+        Pass &p = s.passes.emplace_back();
         p.gs_scan_unneeded = 1;
         p.ncolor = cur.ncolor;
-        memcpy(p.has_color, cur.has_color, sizeof p.has_color);
+        memcpy(p.has_color, cur.has_color, cur.ncolor);
         p.has_depth = cur.has_depth;
         uint32_t w = 0x7fffffff, h = 0x7fffffff;
         for (uint32_t i = 0; i < cur.ncolor; i++)
@@ -377,7 +447,6 @@ struct Builder {
         p.begun_by = next_reason;
         p.split_op = next_op, p.split_met = next_met, p.split_addr = next_addr, p.split_size = next_size;
         next_op = 0, next_met = 0, next_addr = next_size = 0;
-        s.passes.push_back(p);
         open = (int)s.passes.size() - 1;
         open_begin = s.items.size();
         item(IT_BEGIN, (uint32_t)open, nullptr);
@@ -385,18 +454,27 @@ struct Builder {
         for (uint32_t i = 0; i < cur.ncolor; i++)
             if (cur.has_color[i]) writes.add(cur.color[i].lo, cur.color[i].hi);
         if (cur.has_depth) writes.add(cur.depth.lo, cur.depth.hi);
+        if (env.virt) {
+            open_virtual_target = cur.has_depth && env.virt->has(cur.depth.img.addr);
+            for (uint32_t i = 0; i < cur.ncolor && !open_virtual_target; i++)
+                open_virtual_target = cur.has_color[i] && env.virt->has(cur.color[i].img.addr);
+        }
         if (env.profile) {
             env.profile->value[SM_WRITESET_ADDS] += cur.has_depth;
             for (uint32_t i = 0; i < cur.ncolor; i++)
                 env.profile->value[SM_WRITESET_ADDS] += cur.has_color[i];
         }
-        if (!cleared.empty()) take_clears(s.passes[(size_t)open]);
-        return s.passes[(size_t)open];
+        if (!cleared.empty()) {
+            if (open_virtual_target) cleared.clear(), sync_cleared_bounds(false);
+            else take_clears(p);
+        }
+        return p;
     }
 
     // Rule 9: the waiting clears of the new pass q's attachments become its load actions; a waiting clear whose bytes
     // q attaches otherwise stays where it is
     void take_clears(Pass &q) {
+        const size_t before = cleared.size();
         for (size_t k = 0; k < cleared.size();) {
             const Cleared &c = cleared[k];
             int slot = -1, other = 0;
@@ -433,12 +511,16 @@ struct Builder {
             }
             cleared.erase(cleared.begin() + (ptrdiff_t)k);
         }
+        if (before != cleared.size()) sync_cleared_bounds();
     }
     // Rule 9: bytes [a, b) read or written: a waiting clear over them must happen where it is
     void touch_cleared(uint64_t a, uint64_t b) {
+        if (a >= cleared_hi || b <= cleared_lo) return;
+        const size_t before = cleared.size();
         for (size_t k = 0; k < cleared.size();)
             if (a < cleared[k].a.hi && cleared[k].a.lo < b) cleared.erase(cleared.begin() + (ptrdiff_t)k);
             else k++;
+        if (before != cleared.size()) sync_cleared_bounds();
     }
 
     // Work that is not a draw: before the open pass when its bytes do not meet the pass's (rule 2), else the pass
@@ -452,25 +534,45 @@ struct Builder {
         for (int i = 0; i < nwr; i++) st.gpu_written.add(wr[i].addr, wr[i].addr + wr[i].size);
         // (rule 9: a waiting clear over its bytes happens where it is; again after the open pass closes here, as a pass
         // that only clears gives its clears to later passes when it closes)
+        bool virtual_transfer = false;
+        if (env.virt && !env.virt->pools.empty()) {
+            auto hits_virtual = [&](const CgRange &r) {
+                if (!r.size || r.addr >= env.virt->hi || r.addr + r.size <= env.virt->lo) return false;
+                for (const VirtMap::Pool &vp : env.virt->pools)
+                    if (r.addr < vp.addr + vp.size && vp.addr < r.addr + r.size) return true;
+                return false;
+            };
+            for (int i = 0; i < nrd && !virtual_transfer; i++) virtual_transfer = hits_virtual(rd[i]);
+            for (int i = 0; i < nwr && !virtual_transfer; i++) virtual_transfer = hits_virtual(wr[i]);
+        }
         auto touch = [&] {
             if (cleared.empty()) return;
+            if (virtual_transfer) {
+                cleared.clear();
+                sync_cleared_bounds(false);
+                return;
+            }
             for (int i = 0; i < nrd; i++) touch_cleared(rd[i].addr, rd[i].addr + rd[i].size);
             for (int i = 0; i < nwr; i++) touch_cleared(wr[i].addr, wr[i].addr + wr[i].size);
         };
         if (env.profile) env.profile->value[SM_GPU_WRITESET_ADDS] += nwr;
         touch();
-        if (open >= 0 && barrier_pending && open_dynamic_tex) {   // (rule 6: it may write what those draws read)
-            Targets keep = cur;
+        if (open >= 0 && barrier_pending && (open_dynamic_tex || open_mem_write)) {
             close(SPLIT_BARRIER);
             touch();
-            cur = keep;
             s.splits_barrier++;
         }
         if (open < 0) {
             item(IT_REC, 0, h);
             return;
         }
-        int conflict = env.no_hoist;
+        // Split targets or virtual transfers may alias physical backing ranges not matched by virtual intervals.
+        const bool virtual_conflict = (open_virtual_target || virtual_transfer) && (nrd || nwr);
+        int conflict = virtual_conflict ? (nwr ? 2 : 3) : env.no_hoist;
+        if (virtual_conflict) {
+            const CgRange &range = nwr ? wr[0] : rd[0];
+            next_addr = range.addr, next_size = range.size;
+        }
         for (int i = 0; i < nwr && !conflict; i++) {
             if (reads.overlaps(wr[i].addr, wr[i].addr + wr[i].size)) conflict = 1;
             else if (writes.overlaps(wr[i].addr, wr[i].addr + wr[i].size)) conflict = 2;
@@ -491,13 +593,11 @@ struct Builder {
         if (!conflict) conflict = 1, next_addr = nwr ? wr[0].addr : rd[0].addr, next_size = nwr ? wr[0].size : rd[0].size;
         if (env.no_hoist) s.splits_other++;
         else s.splits_dep++;
-        Targets keep = cur;
         uint8_t met = (uint8_t)conflict;
         uint64_t a = next_addr, z = next_size;
         close(env.no_hoist ? SPLIT_OTHER : SPLIT_DEP);
         touch();
         next_op = h->op, next_met = met, next_addr = a, next_size = z;
-        cur = keep;
         item(IT_REC, 0, h);
     }
 
@@ -650,28 +750,32 @@ struct Builder {
                 if (r.two && !uniform_word(sg, r.bank2, r.offset2, &w1)) return 0;
                 uint64_t hd = (uint64_t)w0 << r.shift | (r.two ? (uint64_t)w1 << r.shift2 : 0);
                 const TexEntry *t = env.bt ? env.bt->texture(handle_tex(hd)) : nullptr;
-                if (t) add(t->img.addr, t->img.size);
+                if (t && !add(t->img.addr, t->img.size)) return 1;
             }
         }
         return 1;
     }
 
-    // What a draw reads, by the program's summary: unknown programs read every bound range of the stages it has.
-    // *unknown: it reads textures through handles the builder could not read (or a program not translated yet)
-    void draw_reads(Read *out, int *n, int max, const CgRecHdr *h, int *unknown, bool *vertex_known) {
-        const ProgramSummary *ps = program < env.nprogs ? env.progs[program] : nullptr;
-        auto add = [&](uint64_t a, uint64_t sz, uint8_t kind = RD_OTHER, int x = 0, int y = 0) {
-            if (sz && *n < max) out[(*n)++] = Read{CgRange{a, sz}, kind, (uint8_t)x, (uint8_t)y};
+    template<bool ClearsOnly = false, class Add>
+    void draw_buffer_reads(const CgRecHdr *h, const ProgramSummary *ps, uint32_t inputs,
+                           uint32_t &vertex_streams, Add add) {
+        auto index_indirect = [&](uint64_t ibuf, int type) {
+            // firstIndex and indexCount are both 32-bit GPU arguments.
+            const uint64_t element = type == 2 ? 4 : type == 1 ? 2 : 1;
+            add(ibuf, std::min(uint64_t{2} * UINT32_MAX * element, UINT64_MAX - ibuf), RD_INDIRECT_INDEX);
         };
-        *vertex_known = ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE);
-        uint32_t inputs = *vertex_known ? ps->st[CG_STAGE_VS].inputs : UINT32_MAX;
-        if (h->op == CG_REC_DRAW_MESH) inputs = 0;   // (no vertex input: the mesh stage makes its vertices)
         uint32_t streams = 0;
         uint64_t attr_end[CG_MAX_VERTEX] = {};
-        if (filter_draw_reads) {
+        if constexpr (ClearsOnly || filter_draw_reads) {
             for (uint32_t mask = inputs; mask; mask &= mask - 1) {
                 const auto &a = vattr[std::countr_zero(mask)];
                 if (!a.format || a.stream >= CG_MAX_VERTEX) continue;
+                if constexpr (ClearsOnly) {
+                    const auto &v = vbuf[a.stream];
+                    if (!v.size) continue;
+                    vertex_streams |= 1u << a.stream;
+                    if (v.addr >= cleared_hi || v.addr + v.size <= cleared_lo) continue;
+                }
                 streams |= 1u << a.stream;
                 const FormatInfo f = format_info(a.format);
                 attr_end[a.stream] = std::max(attr_end[a.stream], (uint64_t)a.offset + (f.bpb ? f.bpb : 16));
@@ -683,10 +787,10 @@ struct Builder {
         // the vertices used: [first, first + count) of a draw; of an indexed draw, its indices' range when the builder
         // knows the index bytes (a version's, or CPU bytes the GPU did not write)
         int64_t v0 = 0, v1 = -1;
-        if (h->op == CG_REC_DRAW) {
+        if ((!ClearsOnly || streams) && h->op == CG_REC_DRAW) {
             const CgRecDraw *d = (const CgRecDraw *)(h + 1);
             if (d->count > 0 && d->first >= 0) v0 = d->first, v1 = (int64_t)d->first + d->count;
-        } else if (h->op == CG_REC_DRAW_IDX) {
+        } else if ((!ClearsOnly || streams) && h->op == CG_REC_DRAW_IDX) {
             const CgRecDrawIdx *d = (const CgRecDrawIdx *)(h + 1);
             uint32_t isz = d->index_type == 2 ? 4 : d->index_type == 1 ? 2 : 1;
             uint64_t ib = d->ibuf, n = (uint64_t)(d->count > 0 ? d->count : 0) * isz;
@@ -705,10 +809,10 @@ struct Builder {
                     v0 = (int64_t)mn + d->base_vertex, v1 = (int64_t)mx + d->base_vertex + 1, s.index_bounds++;
             }
         }
-        for (int i = 0; i < CG_MAX_VERTEX; i++) {
-            if (!(streams >> i & 1)) continue;
+        for (uint32_t mask = streams; mask; mask &= mask - 1) {
+            const int i = std::countr_zero(mask);
             uint64_t lo = vbuf[i].addr, hi = vbuf[i].addr + vbuf[i].size, end = attr_end[i];
-            for (int j = 0; !filter_draw_reads && j < CG_MAX_VERTEX; j++)   // the last byte an attribute of this stream reads in a vertex
+            for (int j = 0; !ClearsOnly && !filter_draw_reads && j < CG_MAX_VERTEX; j++)   // the last byte an attribute of this stream reads in a vertex
                 if ((inputs >> j & 1) && vattr[j].format && vattr[j].stream == (uint32_t)i) {
                     FormatInfo f = format_info(vattr[j].format);
                     uint64_t e = (uint64_t)vattr[j].offset + (f.bpb ? f.bpb : 16);
@@ -725,16 +829,15 @@ struct Builder {
             const CgRecDrawIdx *d = (const CgRecDrawIdx *)(h + 1);
             uint32_t isz = d->index_type == 2 ? 4 : d->index_type == 1 ? 2 : 1;
             // (the geometry emulation reads the indices on the CPU: a version cannot stand in for them)
-            int has_gs = ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE) && ps->st[CG_STAGE_GS].present &&
-                         ps->emulated;
+            int has_gs = ps && ps->st[CG_STAGE_GS].present && ps->emulated;
             add(d->ibuf, (uint64_t)(d->count > 0 ? d->count : 0) * isz, has_gs ? RD_OTHER : RD_IBUF);
         } else if (h->op == CG_REC_DRAW_IDX_IND) {
             const CgRecDrawIdxInd *d = (const CgRecDrawIdxInd *)(h + 1);
-            if (nalias) add(d->ibuf, 1);
+            index_indirect(d->ibuf, d->index_type);
             add(d->ind, 20);   // a later write must not be hoisted before this read
         } else if (h->op == CG_REC_DRAW_INDIRECT) {
             const auto &d = *(const CgRecDrawIndirect *)(h + 1);
-            if (nalias && d.index_type >= 0) add(d.ibuf, 1);
+            if (d.index_type >= 0) index_indirect(d.ibuf, d.index_type);
             add(d.ind, indirect_span(d.draws, d.stride, d.index_type >= 0 ? 20 : 16));
             if (d.count) add(d.count, 4);
         } else if (h->op == CG_REC_DRAW_MESH) {
@@ -744,50 +847,135 @@ struct Builder {
                 if (d->count) add(d->count, 4);
             }
         }
+    }
+
+    // What a draw reads, by the program's summary. Pending programs can read every bound range.
+    void draw_reads(Read *out, int *n, int max, const CgRecHdr *h, int *unknown, const ProgramSummary *ps,
+                    uint32_t inputs, bool need_tex_reads, uint32_t &vertex_streams) {
+        auto add = [&](uint64_t a, uint64_t sz, uint8_t kind = RD_OTHER, int x = 0, int y = 0) {
+            if (sz && *n < max) {
+                out[(*n)++] = Read{CgRange{a, sz}, kind, (uint8_t)x, (uint8_t)y};
+                if constexpr (fast_draw_reads)
+                    if (kind == RD_VB) vertex_streams |= 1u << x;
+            }
+        };
+        draw_buffer_reads(h, ps, inputs, vertex_streams, add);
         for (int st = 0; st < CG_STAGES; st++) {
             if (st == CG_STAGE_CS) continue;
-            int ps_ready = ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE);
-            const StageSummary *ss = ps_ready ? &ps->st[st] : nullptr;
-            if (ps_ready && !ss->present) continue;
-            uint32_t um = ss ? ss->ubo_mask : 0x3ffff, tm = ss ? ss->tex_mask : 0xffffffffu;
-            for (int u = 0; u < CG_MAX_UBO; u++)
-                if (um >> u & 1) add(ubo[st][u].addr, ubo[st][u].size, RD_UBO, st, u);
-            for (int t = 0; t < CG_MAX_TEX; t++)
-                if ((tm >> t & 1) && tex[st][t]) {
-                    const TexEntry *e = env.bt ? env.bt->texture(handle_tex(tex[st][t])) : nullptr;
-                    if (e) add(e->img.addr, e->img.size);
+            const StageSummary *ss = ps ? &ps->st[st] : nullptr;
+            if (ss && !ss->present) continue;
+            const uint32_t um = ss ? ss->ubo_mask : 0x3ffff;
+            const uint32_t tm = !need_tex_reads ? 0 : ss ? ss->tex_mask : UINT32_MAX;
+            auto texture_read = [&](int t) {
+                if (!tex[st][t]) return;
+                const TexEntry *e = env.bt ? env.bt->texture(handle_tex(tex[st][t])) : nullptr;
+                if (e) {
+                    add(e->img.addr, e->img.size);
+                    if (env.virt) *unknown = 1;
                 }
-            if (!ss) *unknown = 1;
+            };
+            if constexpr (fast_draw_reads) {
+                for (uint32_t mask = um & ((1u << CG_MAX_UBO) - 1); mask; mask &= mask - 1) {
+                    const int u = std::countr_zero(mask);
+                    add(ubo[st][u].addr, ubo[st][u].size, RD_UBO, st, u);
+                }
+                for (uint32_t mask = tm; mask; mask &= mask - 1) texture_read(std::countr_zero(mask));
+            } else {
+                for (int u = 0; u < CG_MAX_UBO; u++)
+                    if (um >> u & 1) add(ubo[st][u].addr, ubo[st][u].size, RD_UBO, st, u);
+                if (tm)
+                    for (int t = 0; t < CG_MAX_TEX; t++)
+                        if (tm >> t & 1) texture_read(t);
+            }
+            if (!need_tex_reads) continue;
+            if (!ss || ss->tex_unknown) *unknown = 1;
             else if (ss->tex_dynamic) {
                 int had = *n;
-                if (env.no_handles || !read_handles(st, *ss, [&](uint64_t a, uint64_t sz) { add(a, sz); }))
+                if (env.no_handles || !read_handles(st, *ss, [&](uint64_t a, uint64_t sz) {
+                        add(a, sz);
+                        if (env.virt) *unknown = 1;
+                        return true;
+                    }))
                     *unknown = 1, *n = had;   // (the reads it did name are dropped with the rest: unknown is all)
             }
+        }
+    }
+
+    void draw_cleared_reads(const CgRecHdr *h, const ProgramSummary *ps, uint32_t inputs,
+                            int &unknown, uint32_t &vertex_streams) {
+        auto touch = [&](uint64_t addr, uint64_t size) {
+            if (size) touch_cleared(addr, addr + size);
+        };
+        draw_buffer_reads<true>(h, ps, inputs, vertex_streams,
+                                [&](uint64_t addr, uint64_t size, auto...) { touch(addr, size); });
+        for (int st = 0; st < CG_STAGES && !cleared.empty() && !unknown; ++st) {
+            if (st == CG_STAGE_CS) continue;
+            const StageSummary *ss = ps ? &ps->st[st] : nullptr;
+            if (ss && !ss->present) continue;
+            constexpr uint32_t all_ubos = (1u << CG_MAX_UBO) - 1;
+            for (uint32_t mask = ss ? ss->ubo_mask & all_ubos : all_ubos; mask && !cleared.empty(); mask &= mask - 1) {
+                const auto &u = ubo[st][std::countr_zero(mask)];
+                touch(u.addr, u.size);
+            }
+            if (!cleared_hits_tex) continue;
+            if (!ss || ss->tex_unknown) {
+                unknown = 1;
+                break;
+            }
+            auto texture = [&](uint64_t addr, uint64_t size) {
+                if (env.virt) unknown = 1;
+                touch(addr, size);
+                return !cleared.empty() && !unknown;
+            };
+            for (uint32_t mask = ss->tex_mask; mask && !cleared.empty() && !unknown; mask &= mask - 1)
+                if (const uint64_t handle = tex[st][std::countr_zero(mask)])
+                    if (const TexEntry *t = env.bt ? env.bt->texture(handle_tex(handle)) : nullptr)
+                        texture(t->img.addr, t->img.size);
+            if (ss->tex_dynamic && !cleared.empty() && !unknown && !read_handles(st, *ss, texture)) unknown = 1;
         }
     }
 
     void draw(const CgRecHdr *h) {
         s.draws++;
         if (pending_empty) {   // the empty binding stands: the pass before it is over
-            Targets keep = cur;
             close(SPLIT_TARGETS);
-            cur = keep;
         }
         Read rd[CG_MAX_VERTEX + 3 + 5 * (CG_MAX_UBO + CG_MAX_TEX) + 64];
-        int nrd = 0, unknown = 0, has_handles = 0;
-        bool program_non_emulated = false;
-        bool vertex_known;
-        draw_reads(rd, &nrd, (int)(sizeof rd / sizeof *rd), h, &unknown, &vertex_known);
-        {
-            const ProgramSummary *ps = program < env.nprogs ? env.progs[program] : nullptr;
-            if (ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE)) {
-                program_non_emulated = !ps->emulated;
-                for (int sg = 0; sg < CG_STAGES; sg++) has_handles |= ps->st[sg].present && ps->st[sg].tex_dynamic;
+        int nrd = 0, unknown = 0;
+        const ProgramSummary *ps = program < env.nprogs ? env.progs[program] : nullptr;
+        const bool ps_ready = ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE);
+        const bool program_non_emulated = ps_ready && !ps->emulated;
+        // With no handles, even the first draw must tell a later barrier about unknown textures.
+        const bool need_tex_reads = !cleared.empty() || (open >= 0 && barrier_pending) || nalias != 0 ||
+                                    (collect_draw_reads && transfer_hits_tex) || !env.skip_feedback_count ||
+                                    env.no_handles;
+        const bool cleared_only = !collect_draw_reads && !(open >= 0 && barrier_pending) && !nalias &&
+                                  !cleared.empty() && env.skip_feedback_count && !env.no_handles;
+        const bool need_any_reads = (need_tex_reads || collect_draw_reads) && !cleared_only;
+        const uint32_t inputs = h->op == CG_REC_DRAW_MESH ? 0 : ps_ready ? ps->st[CG_STAGE_VS].inputs : UINT32_MAX;
+        uint32_t vertex_streams = 0;
+        if (cleared_only) {
+            draw_cleared_reads(h, ps_ready ? ps : nullptr, inputs, unknown, vertex_streams);
+        } else if (need_any_reads) {
+            draw_reads(rd, &nrd, (int)(sizeof rd / sizeof *rd), h, &unknown, ps_ready ? ps : nullptr,
+                       inputs, need_tex_reads, vertex_streams);
+        } else if (ps_ready) {
+            for (uint32_t mask = inputs; mask; mask &= mask - 1) {
+                const auto &a = vattr[std::countr_zero(mask)];
+                if (a.format && a.stream < CG_MAX_VERTEX && vbuf[a.stream].size) vertex_streams |= 1u << a.stream;
             }
+        }
+        // The clear-only scan can stop before it has checked every handle.
+        if (need_tex_reads && !cleared_only && ps_ready) {
+            bool has_handles = false;
+            for (int sg = 0; sg < CG_STAGES; sg++) has_handles |= ps->st[sg].present && ps->st[sg].tex_dynamic;
             if (has_handles) unknown ? s.handle_unknown++ : s.handle_draws++;
         }
         if (!cleared.empty()) {   // (rule 9: what the draw reads, or anything when it reads unknown textures)
-            if (unknown) cleared.clear();
+            if (unknown) {
+                cleared.clear();
+                sync_cleared_bounds();
+            }
             for (int i = 0; i < nrd && !cleared.empty(); i++) touch_cleared(rd[i].r.addr, rd[i].r.addr + rd[i].r.size);
         }
         bool indirect = h->op == CG_REC_DRAW_INDIRECT || h->op == CG_REC_DRAW_IDX_IND;
@@ -797,11 +985,9 @@ struct Builder {
         }
         if (open >= 0 && (barrier_pending || (indirect && indirect_barrier))) {   // rule 6: after a barrier, a draw that may sample what the pass drew
             int meet = unknown || (indirect && indirect_barrier);
-            for (int i = 0; i < nrd && !meet; i++) meet = writes.overlaps(rd[i].r.addr, rd[i].r.addr + rd[i].r.size);
+            for (int i = 0; i < nrd && !meet; i++) meet = draw_overlap(writes, rd[i].r.addr, rd[i].r.addr + rd[i].r.size);
             if (meet) {
-                Targets keep = cur;
                 close(SPLIT_BARRIER);
-                cur = keep;
                 s.splits_barrier++;
             }
         }
@@ -812,18 +998,16 @@ struct Builder {
         for (int i = 0; check_versions && i < nrd; i++) {
             to[i] = 0;
             int t = target(rd[i].r.addr, rd[i].r.size, &to[i]);
-            if (t < 0 && rd[i].kind != RD_OTHER && grow(rd[i].r.addr, rd[i].r.addr + rd[i].r.size))
+            if (t < 0 && rd[i].kind != RD_OTHER && rd[i].kind != RD_INDIRECT_INDEX && grow(rd[i].r.addr, rd[i].r.addr + rd[i].r.size))
                 t = target(rd[i].r.addr, rd[i].r.size, &to[i]);
             // a vertex binding is bound at its start: mapped below scratch, the extent takes the bytes before the read
             if (t > 0 && rd[i].kind == RD_VB && to[i] - env.scratch_lo < rd[i].r.addr - vbuf[rd[i].a].addr) {
                 t = grow(vbuf[rd[i].a].addr, rd[i].r.addr + rd[i].r.size) ? target(rd[i].r.addr, rd[i].r.size, &to[i]) : -1;
                 if (t > 0 && to[i] - env.scratch_lo < rd[i].r.addr - vbuf[rd[i].a].addr) t = -1;
             }
-            if (t < 0 || (t > 0 && rd[i].kind == RD_OTHER)) {
-                Targets keep = cur;
+            if (t < 0 || (t > 0 && (rd[i].kind == RD_OTHER || rd[i].kind == RD_INDIRECT_INDEX))) {
                 close(SPLIT_DEP);
                 next_op = h->op, next_met = 1, next_addr = rd[i].r.addr, next_size = rd[i].r.size;
-                cur = keep;
                 s.splits_dep++;
                 for (int j = 0; j < nrd; j++) to[j] = 0;
                 redirected = 0;
@@ -841,14 +1025,16 @@ struct Builder {
         }
         if (h->op == CG_REC_DRAW_MESH && indirect) p.indirect |= PASS_INDIRECT_NORMALIZE;
         int fb = 0;
-        for (int i = 0; i < nrd && !fb; i++) fb = writes.overlaps(rd[i].r.addr, rd[i].r.addr + rd[i].r.size);
+        // The indirect index extent is an ordering bound, not an observed feedback read.
+        for (int i = 0; !env.skip_feedback_count && i < nrd && !fb; i++)
+            if (rd[i].kind != RD_INDIRECT_INDEX) fb = draw_overlap(writes, rd[i].r.addr, rd[i].r.addr + rd[i].r.size);
         if (fb) s.feedback_draws++;
         uint64_t added = 0;
         if (collect_draw_reads)
             for (int i = 0; i < nrd; i++) {
                 const uint64_t a = check_versions && to[i] ? to[i] : rd[i].r.addr;
                 const uint64_t end = a + rd[i].r.size;
-                if (!filter_draw_reads || !transfer_writes || transfer_writes->overlaps(a, end)) {
+                if (!filter_draw_reads || !transfer_writes || draw_overlap(*transfer_writes, a, end)) {
                     reads.add(a, end);
                     ++added;
                 }
@@ -859,8 +1045,9 @@ struct Builder {
             if (!collect_draw_reads) env.profile->value[SM_READSET_ELIGIBLE]++;
         }
         // bind what the draw reads: versions, or the real ranges again where a version was bound before
-        uint32_t vertex_streams = 0;
-        for (int i = 0; i < nrd; i++)
+        const bool scan_bindings = need_any_reads && (!fast_draw_reads || check_versions);
+        if (scan_bindings) vertex_streams = 0;
+        for (int i = 0; scan_bindings && i < nrd; i++)
             if (rd[i].kind == RD_VB && !(vertex_streams >> rd[i].a & 1)) {
                 int sl = rd[i].a;
                 vertex_streams |= 1u << sl;
@@ -877,13 +1064,29 @@ struct Builder {
                 h = mk_patched(h, offsetof(CgRecDrawIdx, ibuf), to[i]);
             }
         if (redirected) s.version_draws++;
-        if (!vertex_known) vertex_streams = UINT32_MAX;
+        if (!ps_ready) vertex_streams = UINT32_MAX;
         s.items.push_back({IT_REC, (uint32_t)open, h, vertex_streams});
         p.draws++;
         open_has_work = 1;
         mark_writes(p);
-        open_dynamic_tex |= unknown;   // (textures through handles the builder could not read; a program not
-                                       // translated yet may have them too)
+        if (!open_mem_write) {
+            open_mem_write = !ps_ready || ps->failed;
+            for (int sg = 0; ps_ready && !open_mem_write && sg < CG_STAGES; sg++)
+                open_mem_write = sg != CG_STAGE_CS && ps->st[sg].present && ps->st[sg].mem_write;
+        }
+        if (!open_dynamic_tex) {
+            open_dynamic_tex = unknown;
+            // Even if transfers miss all live textures, they may read from an image written by the shader.
+            if (!need_tex_reads) {
+                if (!ps_ready) open_dynamic_tex = 1;
+                else
+                    for (const StageSummary &ss : ps->st)
+                        if (ss.present && ss.tex_unknown) {
+                            open_dynamic_tex = 1;
+                            break;
+                        }
+            }
+        }
     }
 
     int scissor_covers(uint32_t w, uint32_t h) const {
@@ -893,9 +1096,7 @@ struct Builder {
 
     void clear(const CgRecHdr *h) {
         if (pending_empty) {
-            Targets keep = cur;
             close(SPLIT_TARGETS);
-            cur = keep;
         }
         if (targets_empty(cur)) return;   // nothing bound: NVN clears nothing
         Pass &p = begin();
@@ -940,11 +1141,10 @@ struct Builder {
         Targets local;
         constexpr bool reuse = ps5_submit_optimizations;
         Targets &n = reuse ? decoded_targets : local;
-        if (!reuse || !last_targets || memcmp(t, last_targets, sizeof *t) != 0) {
-            memset(&n, 0, sizeof n);
+        if (!reuse || !last_targets || !same_target_record(*t, *last_targets)) {
+            n.ncolor = 0, n.has_depth = 0;
             for (uint32_t i = 0; i < t->ncolor && i < CG_MAX_COLOR; i++)
-                if (t->has_color[i]) {
-                    n.has_color[i] = 1;
+                if ((n.has_color[i] = t->has_color[i] != 0)) {
                     make_attach(&t->color[i], &t->color_view[i], &n.color[i]);
                     n.ncolor = i + 1;   // trailing empty slots do not count
                 }
@@ -955,19 +1155,19 @@ struct Builder {
         if (open >= 0 && !env.no_target_merge) {
             if (targets_empty(n)) {   // pending: decided by the next binding or the next work
                 pending_empty = 1;
-                cur = n;
+                copy_targets(cur, n);
                 return;
             }
             const Pass &p = s.passes[(size_t)open];
             if (same_targets(p, n)) {
                 pending_empty = 0;
-                cur = n;
+                copy_targets(cur, n);
                 s.target_merges++;
                 return;
             }
         }
         close(SPLIT_TARGETS);
-        cur = n;
+        copy_targets(cur, n);
     }
 
     void barrier(const CgRecHdr *h) {
@@ -980,10 +1180,8 @@ struct Builder {
         // ends the pass at once when a draw of the pass read such textures
         if (open >= 0)
             indirect_barrier |= (((const CgRecBarrier *)(h + 1))->bits & CG_BARRIER_ORDER_INDIRECT_DATA) != 0;
-        if (open >= 0 && env.no_handles && open_dynamic_tex) {
-            Targets keep = cur;
+        if (open >= 0 && env.no_handles && (open_dynamic_tex || open_mem_write)) {
             close(SPLIT_BARRIER);
-            cur = keep;
             s.splits_barrier++;
         } else if (open >= 0 && !env.no_handles) {
             barrier_pending = 1;
@@ -1048,13 +1246,11 @@ struct Builder {
             // Compute between draws: not hoisted yet (its bindings would have to travel with it); it ends the pass.
             s.dispatches++;
             if (open >= 0) {
-                Targets keep = cur;
                 close(SPLIT_OTHER);
-                cur = keep;
                 s.splits_other++;
             }
-            cleared.clear();   // (nor are its reads and writes: rule 9's waiting clears stay before it, those of the
-                               // pass it closed too)
+            cleared.clear();   // Compute can use any waiting clear.
+            sync_cleared_bounds();
             item(IT_REC, 0, h);
             return;
         // state: tracked here for the rules, executed in place by the back end
@@ -1145,16 +1341,17 @@ void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, 
     const CgRecHdr *last_transfer = nullptr;
     RangeSet transfer_writes;
     // Build a conservative union of transfer destinations across all recordings.
-    if (skip_dead_reads || filter_draw_reads)
-        for (int r = n; r-- > 0 && (filter_draw_reads || !last_transfer);) {
+    const bool scan_transfer_ranges = filter_draw_reads || env.skip_feedback_count;
+    if (skip_dead_reads || scan_transfer_ranges)
+        for (int r = n; r-- > 0 && (scan_transfer_ranges || !last_transfer);) {
             const uint8_t *p = (const uint8_t *)recs[r], *end = p + bytes[r];
             while (p + sizeof(CgRecHdr) <= end) {
                 const CgRecHdr *h = (const CgRecHdr *)p;
                 if (h->op == CG_REC_END || h->size < sizeof *h) break;
                 CgRange w;
-                if (filter_draw_reads ? transfer_destination(h, w) : writes_transfer(h->op)) {
+                if (scan_transfer_ranges ? transfer_destination(h, w) : writes_transfer(h->op)) {
                     if (r >= last_recording) last_transfer = h, last_recording = r;
-                    if (filter_draw_reads) transfer_writes.add(w.addr, w.addr + w.size);
+                    if (scan_transfer_ranges) transfer_writes.add(w.addr, w.addr + w.size);
                 }
                 p += h->size;
             }
@@ -1162,6 +1359,10 @@ void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, 
     b.collect_draw_reads = !skip_dead_reads || last_transfer != nullptr;
     if (!skip_dead_reads) last_transfer = nullptr;
     if (filter_draw_reads) b.transfer_writes = &transfer_writes;
+    if (env.skip_feedback_count)
+        b.transfer_hits_tex = hits_live_texture(env, [&](uint64_t a, uint64_t z) {
+            return transfer_writes.n && draw_overlap(transfer_writes, a, z);
+        });
     const uint64_t gpu_merges = st->gpu_written.merges;
     for (int r = 0; r < n; r++) {
         const uint8_t *p = (const uint8_t *)recs[r], *end = p + bytes[r];
@@ -1176,10 +1377,14 @@ void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, 
     b.close(SPLIT_NONE);
     if (env.profile) env.profile->value[SM_GPU_WRITESET_CLOSEST] += st->gpu_written.merges - gpu_merges;
     if (out->passes_elided) {   // rule 9: the passes whose clears all went elsewhere are not begun
-        size_t k = 0;
-        for (const Item &it : out->items)
-            if (it.kind == IT_REC || !out->passes[it.pass].elided) out->items[k++] = it;
-        out->items.resize(k);
+        auto keep = [&](const Item &it) { return it.kind == IT_REC || !out->passes[it.pass].elided; };
+        auto &items = out->items;
+        auto dst = std::find_if_not(items.begin(), items.end(), keep);
+        if (dst != items.end()) {
+            for (auto src = dst + 1; src != items.end(); ++src)
+                if (keep(*src)) *dst++ = *src;
+            items.erase(dst, items.end());
+        }
     }
 }
 

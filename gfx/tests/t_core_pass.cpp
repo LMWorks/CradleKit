@@ -100,7 +100,8 @@ void scissor(int x, int y, int ww, int hh) {
 const uint64_t SCR = 0x8000000, SCR_BYTES = 1 << 20;
 
 Schedule run(int no_merge = 0, int no_hoist = 0, int no_clear = 0, int versions = 0, int no_handles = 0, int no_fold = 0,
-             int skip_feedback = 0, const VirtMap *virt = nullptr) {
+             int skip_feedback = 0, const VirtMap *virt = nullptr,
+             std::vector<std::vector<uint64_t>> *resolved_out = nullptr) {
     cg_rec_end(&w);
     T_CHECK(cg_rec_valid(buf, w.used));
     BuildEnv env = {&bt, progs, std::size(progs), no_merge, no_hoist, no_clear, 0, versions ? SCR : 0, versions ? SCR + SCR_BYTES : 0,
@@ -111,9 +112,10 @@ Schedule run(int no_merge = 0, int no_hoist = 0, int no_clear = 0, int versions 
     BuildState st;   // each program starts from NVN's defaults
     const void *r[1] = {buf};
     size_t n[1] = {w.used};
-    std::vector<std::vector<uint64_t>> resolved;
+    std::vector<std::vector<uint64_t>> local_resolved;
+    auto *resolved = resolved_out ? resolved_out : &local_resolved;
     VirtStats stats{};
-    if (virt) virt_resolve_recs(*virt, r, n, 1, &resolved, &stats);
+    if (virt) virt_resolve_recs(*virt, r, n, 1, resolved, &stats);
     build_passes(env, &st, r, n, 1, &s);
     return s;
 }
@@ -941,15 +943,63 @@ void gs_prestep_hint() {
     prog_v.emulated = 0;
 }
 
+void compact_records_and_query_segments() {
+    auto build = [](bool compact) {
+        start();
+        auto put = [&]<class T>(uint32_t op, size_t used) {
+            return (T *)cg_rec_put(&w, op, compact ? used : sizeof(T));
+        };
+        auto *vb = put.operator()<CgRecVbuf>(CG_REC_VBUF, offsetof(CgRecVbuf, r) + sizeof(CgRange));
+        vb->first = 0, vb->n = 1, vb->r[0] = {CPU_AT + 512, 256};
+        auto *va = put.operator()<CgRecVattr>(CG_REC_VATTR, offsetof(CgRecVattr, a) + sizeof(CgVattr));
+        va->first = 0, va->n = 1, va->a[0] = {0x25, 0, 0};
+        auto *vp = put.operator()<CgRecViewports>(CG_REC_VIEWPORTS, offsetof(CgRecViewports, v) + sizeof(float[4]));
+        vp->n = 1, vp->v[0][2] = 64, vp->v[0][3] = 64;
+        auto *sc = put.operator()<CgRecScissors>(CG_REC_SCISSORS, offsetof(CgRecScissors, r) + sizeof(int32_t[4]));
+        sc->n = 1, sc->r[0][2] = 64, sc->r[0][3] = 64;
+        auto *dr = put.operator()<CgRecDepthRanges>(CG_REC_DEPTH_RANGES, offsetof(CgRecDepthRanges, r) + sizeof(float[2]));
+        dr->n = 1, dr->r[0][1] = 1;
+        const CgImage a = image(RT, 64, 64);
+        targets(&a);
+        program(2);
+        auto counter = [](int op) { ((CgRecCounter *)cg_rec_put(&w, CG_REC_COUNTER, sizeof(CgRecCounter)))->op = op; };
+        counter(CG_COUNTER_RESET);
+        draw();
+        draw_idx(CPU_AT, 3);
+        counter(CG_COUNTER_REPORT);
+        counter(CG_COUNTER_RESET);
+        draw();
+        auto schedule = run();
+        T_CHECK(schedule.query_draws == (std::vector<uint32_t>{0, 2, 0, 1}));
+        T_CHECK(schedule.query_ops == (std::vector<int>{CG_COUNTER_RESET, CG_COUNTER_REPORT, CG_COUNTER_RESET}));
+        T_EQ_U64(schedule.draws, 3);
+        for (const auto &item : schedule.items)
+            if (item.kind == IT_REC && item.rec->op == CG_REC_DRAW) T_EQ_U64(item.vertex_streams, 1);
+        const size_t size = w.used;
+        vb->first = CG_MAX_VERTEX - 1, vb->n = 2;
+        T_CHECK(!cg_rec_valid(buf, size));
+        vb->first = 0;
+        T_EQ_U64(cg_rec_valid(buf, size), !compact);
+        vb->n = 1;
+        schedule.reset();
+        T_CHECK(schedule.query_draws == std::vector<uint32_t>{0});
+        T_CHECK(schedule.query_ops.empty());
+        return size;
+    };
+    const auto legacy = build(false);
+    T_CHECK(build(true) < legacy);
+}
+
 void skip_feedback_equivalence() {
     CgImage a = image(RT, 64, 64), b = image(RT2, 64, 64), sampled = image(TEX, 64, 64);
     CgView view = whole();
     bt.set_texture(65, &sampled, &view);
-    auto compare = [&](int version, int no_handles = 0) {
+    auto compare = [&](int version, int no_handles = 0, const VirtMap *virt = nullptr) {
         const auto saved = w;
-        Schedule full = run(0, 0, 0, version, no_handles);
+        std::vector<std::vector<uint64_t>> full_resolved, fast_resolved;
+        Schedule full = run(0, 0, 0, version, no_handles, 0, 0, virt, &full_resolved);
         w = saved;
-        Schedule fast = run(0, 0, 0, version, no_handles, 0, 1);
+        Schedule fast = run(0, 0, 0, version, no_handles, 0, 1, virt, &fast_resolved);
         T_EQ_U64(fast.hoisted, full.hoisted);
         T_EQ_U64(fast.splits_dep, full.splits_dep);
         T_EQ_U64(fast.splits_barrier, full.splits_barrier);
@@ -1010,6 +1060,87 @@ void skip_feedback_equivalence() {
     barrier();
     draw();
     T_EQ_U64(compare(0, 1).splits_barrier, 1);
+
+    // Compare the direct barrier scan with the complete read list.
+    for (uint32_t id : {0u, 1u, 2u, 3u, 4u, 6u}) {
+        bt.set_texture(65, &sampled, &view);
+        start();
+        program(id);
+        targets(&b), draw();
+        barrier();
+        tex(65);
+        draw();
+        T_EQ_U64(compare(0).splits_barrier, id == 0 || id == 3 || id == 4 || id == 6);
+    }
+    // A shader memory write followed by a barrier orders a later direct draw reading unrelated buffer addresses.
+    {
+        start();
+        program(6);
+        targets(&a), draw();
+        barrier();
+        program(2);
+        vertex_setup(UB, 256, 16);
+        draw();
+        T_EQ_U64(compare(0).splits_barrier, 1);
+    }
+    // A split virtual target followed by a barrier orders a later direct draw reading its physical backing as a buffer.
+    for (int no_handles : {0, 1}) {
+        VirtMap split_virt;
+        split_virt.pool_add(a.addr, a.size, CG_POOL_VIRTUAL);
+        split_virt.map({a.addr, TEX, 4096});
+        split_virt.map({a.addr + 4096, TEX + 8192, a.size - 4096});
+        start();
+        program(2);
+        targets(&a), draw();
+        barrier();
+        vertex_setup(TEX + 8192, 256, 16);
+        draw();
+        T_EQ_U64(compare(0, no_handles, &split_virt).splits_barrier, 1);
+    }
+    for (bool hits : {false, true}) {
+        start();
+        program(2);
+        targets(&a);
+        vertex_setup(hits ? RT : UB, 256, 16);
+        draw(), barrier(), draw();
+        T_EQ_U64(compare(0).splits_barrier, hits);
+    }
+    const uint32_t direct_handle = 65;
+    memset(cpu_mem, 0, 12);
+    memcpy(cpu_mem, &direct_handle, sizeof direct_handle);
+    for (bool hits : {false, true}) {
+        bt.set_texture(65, hits ? &a : &sampled, &view);
+        start();
+        program(3);
+        targets(&a);
+        ubo(CPU_AT, 12);
+        draw(), barrier(), draw();
+        T_EQ_U64(compare(0).splits_barrier, hits);
+
+        start();
+        program(1);
+        targets(&a);
+        ubo(hits ? RT : UB, 64);
+        draw(), barrier(), draw();
+        T_EQ_U64(compare(0).splits_barrier, hits);
+    }
+    bt.set_texture(65, &sampled, &view);
+    start();
+    program();
+    targets(&a), draw();
+    ((CgRecBarrier *)cg_rec_put(&w, CG_REC_BARRIER, sizeof(CgRecBarrier)))->bits = CG_BARRIER_ORDER_INDIRECT_DATA;
+    auto *ind = (CgRecDrawIndirect *)cg_rec_put(&w, CG_REC_DRAW_INDIRECT, sizeof(CgRecDrawIndirect));
+    ind->index_type = -1, ind->ind = CPU_AT, ind->draws = 1;
+    T_EQ_U64(compare(0).splits_barrier, 1);
+
+    // Virtual mode treats a known texture as an unknown dependency, even with disjoint address ranges.
+    VirtMap virt;
+    start();
+    program();
+    targets(&a), draw();
+    barrier();
+    tex(65), draw();
+    T_EQ_U64(compare(0, 0, &virt).splits_barrier, 1);
 
     // A transfer can cross an unresolved sampled handle when it misses every live texture.
     for (uint64_t dst : {RT, TEX + 0x200000}) {
@@ -1176,6 +1307,7 @@ int main(void) {
     rule5_feedback();
     gs_prestep_hint();
     rule6_barrier();
+    compact_records_and_query_segments();
     skip_feedback_equivalence();
     shader_memory_write_ordering();
     split_virtual_target_ordering();

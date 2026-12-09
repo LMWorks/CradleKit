@@ -111,6 +111,35 @@ int count(const void *rec, size_t bytes, uint32_t op) {
     return n;
 }
 
+void compact_vbuf_test() {
+    VirtMap m;
+    m.pool_add(V0, VSZ, CG_POOL_VIRTUAL);
+    m.map({V0, PA, P64});
+    for (bool compact : {false, true}) {
+        r.start();
+        const size_t payload = compact ? offsetof(CgRecVbuf, r) + sizeof(CgRange) : sizeof(CgRecVbuf);
+        auto *vb = (CgRecVbuf *)cg_rec_put(&r.w, CG_REC_VBUF, payload);
+        vb->first = CG_MAX_VERTEX - 1, vb->n = 1, vb->r[0] = {V0 + P64 - 16, 32};
+        cg_rec_end(&r.w);
+        const void *rec = r.buf;
+        size_t bytes = r.w.used;
+        T_CHECK(cg_rec_valid(rec, bytes));
+        std::vector<std::vector<uint64_t>> rewritten;
+        VirtStats stats{};
+        virt_resolve_recs(m, &rec, &bytes, 1, &rewritten, &stats);
+        T_CHECK(rec != r.buf && cg_rec_valid(rec, bytes));
+        T_EQ_U64(bytes, r.w.used);
+        const auto *out = find<CgRecVbuf>(rec, bytes, CG_REC_VBUF);
+        T_CHECK(out);
+        if (out) {
+            T_EQ_U64(out->first, CG_MAX_VERTEX - 1);
+            T_EQ_U64(out->n, 1);
+            T_EQ_U64(out->r[0].addr, PA + P64 - 16);
+            T_EQ_U64(out->r[0].size, 16);
+        }
+    }
+}
+
 void recs_test() {
     VirtMap m;
     m.pool_add(V0, VSZ, CG_POOL_VIRTUAL);
@@ -253,6 +282,7 @@ void core_test() {
 int main(void) {
     map_test();
     recs_test();
+    compact_vbuf_test();
     core_test();
     return T_DONE();
 }

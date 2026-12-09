@@ -87,7 +87,7 @@ struct PoolWrites {
                 l.texel = bv[x.at];
             else
                 l.view = ii[x.at].imageView, l.sampler = ii[x.at].sampler;
-            v->pool_log.push_back(l);
+            pool_append(v, l);
         }
         w.clear(), ii.clear(), bv.clear();
     }
@@ -100,23 +100,34 @@ struct PoolWrites {
 
 }   // namespace
 
-// Record what this copy will hold after the write. An absent entry represents pool_fill's initial value.
-static bool pool_value_changed(Vk *v, Vk::PoolSet &ps, const Vk::PoolLogW &l, bool &standin) {
+static uint64_t pool_log_end(const Vk *v) {
+    return v->pool_log_base + (v->pool_log.size() - v->pool_log_head);
+}
+
+void pool_append(Vk *v, const Vk::PoolLogW &entry) {
+    auto &pages = v->pool_latest_seq[entry.binding];
+    const uint32_t page = entry.element / Vk::POOL_VALUE_PAGE, slot = entry.element % Vk::POOL_VALUE_PAGE;
+    if (page >= pages.size()) pages.resize(page + 1);
+    if (!pages[page]) pages[page] = std::make_unique<uint64_t[]>(Vk::POOL_VALUE_PAGE);
+    pages[page][slot] = pool_log_end(v);
+    v->pool_log.push_back(entry);
+}
+
+// An absent entry represents pool_fill's initial value.
+static Vk::PoolValue pool_value(const Vk *v, const Vk::PoolSet &ps, const Vk::PoolLogW &l) {
+    const auto &pages = ps.values[l.binding];
+    const uint32_t page = l.element / Vk::POOL_VALUE_PAGE, slot = l.element % Vk::POOL_VALUE_PAGE;
+    if (page < pages.size() && pages[page] && pages[page][slot].handle) return pages[page][slot];
+    return v->pool_defaults[l.binding];
+}
+
+static void pool_store_value(Vk *v, Vk::PoolSet &ps, const Vk::PoolLogW &l) {
     auto &pages = ps.values[l.binding];
     const uint32_t page = l.element / Vk::POOL_VALUE_PAGE, slot = l.element % Vk::POOL_VALUE_PAGE;
-    Vk::PoolValue *values = page < pages.size() ? pages[page].get() : nullptr;
-    const auto fallback = v->pool_defaults[l.binding];
-    const auto applied = values && values[slot].handle ? values[slot] : fallback;
+    if (page >= pages.size()) pages.resize(page + 1);
+    if (!pages[page]) pages[page] = std::make_unique<Vk::PoolValue[]>(Vk::POOL_VALUE_PAGE);
     const auto value = l.value();
-    standin = value == fallback;
-    if (value == applied) return false;
-    if (!values) {
-        if (page >= pages.size()) pages.resize(page + 1);
-        pages[page] = std::make_unique<Vk::PoolValue[]>(Vk::POOL_VALUE_PAGE);
-        values = pages[page].get();
-    }
-    values[slot] = standin ? Vk::PoolValue{} : value;
-    return true;
+    pages[page][slot] = value == v->pool_defaults[l.binding] ? Vk::PoolValue{} : value;
 }
 
 static bool pool_replay_delta() {
@@ -133,9 +144,11 @@ static bool pool_replay_delta() {
 enum { POOL_LOG_MAX = 1 << 18 };
 bool pool_apply(Vk *v, uint32_t s) {
     Vk::PoolSet &ps = v->pool_sets[s];
-    const uint64_t end = v->pool_log_base + v->pool_log.size();
+    const uint64_t end = pool_log_end(v);
     if (ps.applied < end) {
         if (!v->pool_targeted_drain && vk_submit_drain(v) != VK_SUCCESS) return false;
+        Batch *const stats = v->batch && v->batch->profile_import ? v->batch : nullptr;
+        const uint64_t replay_start = stats ? plat_now_ns() : 0;
         // Only each element's last write: an earlier one may name a view destroyed since (its image went, and the
         // write after it put the stand-in back), which the driver must not be given
         static thread_local std::vector<VkWriteDescriptorSet> out;
@@ -147,7 +160,9 @@ bool pool_apply(Vk *v, uint32_t s) {
         const bool delta = pool_replay_delta();
         const size_t count = end - ps.applied;
         uint64_t unique = 0, same = 0, default_skips = 0;
-        ii.reserve(count);
+        auto entry_at = [&](uint64_t i) -> const Vk::PoolLogW & {
+            return v->pool_log[v->pool_log_head + (i - v->pool_log_base)];
+        };
         auto emit = [&](const Vk::PoolLogW &l, bool adjacent) {
             const bool texel = l.is_texel();
             if (texel && delta) bv.push_back(l.texel);
@@ -162,32 +177,33 @@ bool pool_apply(Vk *v, uint32_t s) {
             out.push_back(o);
         };
         if (delta) {
-            pending.reserve(count);
-            for (uint64_t i = ps.applied; i < end; i++) pending.push_back(&v->pool_log[i - v->pool_log_base]);
-            std::sort(pending.begin(), pending.end(), [](const auto *a, const auto *b) {
-                return a->key() != b->key() ? a->key() < b->key() : a > b;  // newest first at each element
-            });
-            bv.reserve(count);
-            uint64_t last = UINT64_MAX;
-            for (const auto *entry : pending) {
-                const auto &l = *entry;
-                if (l.key() == last) continue;
-                last = l.key();
+            for (uint64_t i = ps.applied; i < end; i++) {
+                const auto &l = entry_at(i);
+                const auto &pages = v->pool_latest_seq[l.binding];
+                if (pages[l.element / Vk::POOL_VALUE_PAGE][l.element % Vk::POOL_VALUE_PAGE] != i) continue;
                 unique++;
-                bool standin;
-                if (!pool_value_changed(v, ps, l, standin)) {
+                const auto value = l.value();
+                if (value == pool_value(v, ps, l)) {
                     same++;
-                    default_skips += standin;
+                    default_skips += value == v->pool_defaults[l.binding];
                     continue;
                 }
+                pending.push_back(&l);
+            }
+            std::sort(pending.begin(), pending.end(), [](const auto *a, const auto *b) { return a->key() < b->key(); });
+            ii.reserve(pending.size());
+            bv.reserve(pending.size());
+            for (const auto *entry : pending) {
+                const auto &l = *entry;
                 const bool adjacent = !out.empty() && out.back().dstBinding == l.binding &&
                     out.back().descriptorType == l.type && out.back().dstArrayElement + out.back().descriptorCount == l.element;
                 emit(l, adjacent);
             }
         } else {
+            ii.reserve(count);
             seen.clear();
             for (uint64_t i = end; i-- > ps.applied;) {
-                const auto &l = v->pool_log[i - v->pool_log_base];
+                const auto &l = entry_at(i);
                 if (!seen.insert(l.key()).second) continue;
                 unique++;
                 emit(l, false);
@@ -204,19 +220,34 @@ bool pool_apply(Vk *v, uint32_t s) {
             profile.elements += emitted;
             profile.writes += out.size();
         }
+        if (stats) {
+            stats->import_count(IF_POOL_REPLAYED, count);
+            stats->import_count(IF_POOL_UNIQUE, unique);
+            stats->import_count(IF_POOL_EMITTED, emitted);
+            stats->import_count(IF_POOL_REPLAY, plat_now_ns() - replay_start);
+        }
         if (!out.empty()) {
             // Serialize with queued driver work that references this copy.
             if (v->pool_targeted_drain && vk_submit_drain_pool(v, ps) != VK_SUCCESS) return false;
-            const uint64_t start = submit_profile_enabled ? plat_now_ns() : 0;
+            const uint64_t start = stats || submit_profile_enabled ? plat_now_ns() : 0;
             vkUpdateDescriptorSets(v->dev, (uint32_t)out.size(), out.data(), 0, nullptr);
-            if (submit_profile_enabled) v->pool_replay_profile.ns += plat_now_ns() - start;
+            if (start) {
+                const uint64_t elapsed = plat_now_ns() - start;
+                if (stats) stats->import_count(IF_POOL_DRIVER, elapsed);
+                if (submit_profile_enabled) v->pool_replay_profile.ns += elapsed;
+            }
+            if (delta) {
+                const uint64_t start_store = stats ? plat_now_ns() : 0;
+                for (const auto *entry : pending) pool_store_value(v, ps, *entry);
+                if (stats) stats->import_count(IF_POOL_REPLAY, plat_now_ns() - start_store);
+            }
         }
         ps.applied = end;
     }
     uint64_t lo = end;
     for (const Vk::PoolSet &q : v->pool_sets) lo = q.applied < lo ? q.applied : lo;
     // A descriptor version used earlier in the current batch has no submitted fence yet.
-    if (v->pool_log.size() - (lo - v->pool_log_base) > (size_t)POOL_LOG_MAX &&
+    if (end - lo > POOL_LOG_MAX &&
         std::none_of(v->pool_sets.begin(), v->pool_sets.end(), [v](const auto &set) { return set.fence > v->submitted; })) {
         for (uint32_t k = 0; k < (uint32_t)v->pool_sets.size(); k++)
             if (k != s && v->pool_sets[k].applied < end) {
@@ -226,8 +257,12 @@ bool pool_apply(Vk *v, uint32_t s) {
         lo = end;
     }
     if (lo > v->pool_log_base) {
-        v->pool_log.erase(v->pool_log.begin(), v->pool_log.begin() + (ptrdiff_t)(lo - v->pool_log_base));
+        v->pool_log_head += lo - v->pool_log_base;
         v->pool_log_base = lo;
+        if (v->pool_log_head >= 1024 && v->pool_log_head >= v->pool_log.size() - v->pool_log_head) {
+            v->pool_log.erase(v->pool_log.begin(), v->pool_log.begin() + (ptrdiff_t)v->pool_log_head);
+            v->pool_log_head = 0;
+        }
     }
     return true;
 }
@@ -452,15 +487,18 @@ static void pool_fill(Vk *v, VkCommandBuffer cb, PoolWrites &wr) {
 static void pool_reset_bindings(Vk *v, uint32_t id, PoolWrites &wr, uint32_t bindings) {
     if (!bindings) return;
     auto has = [&](uint32_t binding) { return (bindings >> binding) & 1; };
-    for (int k = 0; k < CG_SHADER_POOL_VIEWS; k++)
-        if (v->pool_dummy[k]) {
-            if (has(CG_SHADER_POOL_SAMPLED + k))
-                wr.image(v, CG_SHADER_POOL_SAMPLED + k, id, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                         vk_img_view(v, v->pool_dummy[k], nullptr, 0), VK_NULL_HANDLE);
-            if (k < 5 && has(CG_SHADER_POOL_STORAGE + k))
-                wr.image(v, CG_SHADER_POOL_STORAGE + k, id, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                         vk_img_view(v, v->pool_dummy[k], nullptr, 2), VK_NULL_HANDLE);
-        }
+    {
+        ImportFrameTimer timing(v->batch ? v->batch->import_time(IF_POOL_VIEWS) : nullptr);
+        for (int k = 0; k < CG_SHADER_POOL_VIEWS; k++)
+            if (v->pool_dummy[k]) {
+                if (has(CG_SHADER_POOL_SAMPLED + k))
+                    wr.image(v, CG_SHADER_POOL_SAMPLED + k, id, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                             vk_img_view(v, v->pool_dummy[k], nullptr, 0), VK_NULL_HANDLE);
+                if (k < 5 && has(CG_SHADER_POOL_STORAGE + k))
+                    wr.image(v, CG_SHADER_POOL_STORAGE + k, id, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                             vk_img_view(v, v->pool_dummy[k], nullptr, 2), VK_NULL_HANDLE);
+            }
+    }
     if (has(CG_SHADER_POOL_TEXEL_CLASS))
         wr.texel(v, CG_SHADER_POOL_TEXEL_CLASS, id, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, v->pool_tags[0]);
     if (has(CG_SHADER_POOL_TEXEL) && v->pool_dummy_texel)
@@ -491,7 +529,7 @@ static void pool_unlink_image(Vk *v, uint32_t id) {
         slots.pop_back();
         v->pool_dirty_images.erase(id);
     }
-    --im->pool_ref;
+    vk_img_set_pool_ref(v, im, -1);
     v->pool_img[id] = nullptr;
 }
 
@@ -614,7 +652,7 @@ static void pool_texture_views(Vk *v, VkCommandBuffer cb, const TexEntry *t, uin
     }
     v->pool_tex_key[id] = key;
     v->pool_img[id] = im;
-    im->pool_ref++;
+    vk_img_set_pool_ref(v, im, 1);
     if (!im->pool_view_serial) im->pool_view_serial = ++v->pool_view_serial;
     if (prepare) vk_img_prepare(v, cb, im);
     if (v->strict_import) {
@@ -632,6 +670,7 @@ static void pool_texture_views(Vk *v, VkCommandBuffer cb, const TexEntry *t, uin
     uint32_t layers = t->view.layers ? t->view.layers : im->layers;
     uint32_t target = t->view.target != 0xff ? t->view.target : t->img.target;
     int n = sampled_views(target, layers, has_cube_array, views, vo);
+    ImportFrameTimer timing(v->batch ? v->batch->import_time(IF_POOL_VIEWS) : nullptr);
     for (int i = 0; i < n; i++) {
         CgView cv = t->view;
         cv.target = vo[i].target;
@@ -774,6 +813,7 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt, const std::vector<uin
     // KosmicKrisp (Metal 4) any change waits: writing new MTLTexture/MTLBuffer views into an argument buffer in flight
     // can expose non-resident resources to the command buffers using it.
     textures.clear(), samp_ids.clear(), samp_new.clear();
+    if (v->batch) v->batch->import_count(IF_POOL_DIRTY_IDS, bt.dirty_tex.size() + bt.dirty_samp.size());
     int live = v->pool_reset_pending;
     v->pool_reset_pending = false;
     CgSampler ds;
@@ -802,6 +842,7 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt, const std::vector<uin
         }
         textures.emplace_back(id, key);
     }
+    if (v->batch) v->batch->import_count(IF_POOL_CHANGED_IDS, textures.size() + samp_ids.size());
     // Handles loaded through an import can select slots that still hold stand-ins.
     const bool version_all = v->pool_sync_all || v->strict_import;
     if (live || (version_all && (!samp_ids.empty() || !textures.empty()))) {
@@ -1057,7 +1098,8 @@ void vk_pool_free(Vk *v) {
     if (v->pool_pool) vkDestroyDescriptorPool(v->dev, v->pool_pool, nullptr);
     if (v->pool_layout) vkDestroyDescriptorSetLayout(v->dev, v->pool_layout, nullptr);
     v->pool_pool = VK_NULL_HANDLE, v->pool_layout = VK_NULL_HANDLE, v->pool_set = VK_NULL_HANDLE;
-    v->pool_sets.clear(), v->pool_cur = 0, v->pool_log.clear(), v->pool_log_base = 0;
+    v->pool_sets.clear(), v->pool_cur = 0, v->pool_log.clear(), v->pool_log_base = 0, v->pool_log_head = 0;
+    for (auto &pages : v->pool_latest_seq) pages.clear();
     for (auto &value : v->pool_defaults) value = {};
     v->pool_replay_profile = {};
     v->pool_img.clear();

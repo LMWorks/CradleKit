@@ -901,11 +901,11 @@ void pool_replay_test() {
     const auto saved_update = cg::vkUpdateDescriptorSets;
     cg::vkUpdateDescriptorSets = pool_replay_update;
     auto img = [&](unsigned slot, uintptr_t handle, uint64_t serial) {
-        v->pool_log.push_back({image, slot, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+        cg::pool_append(v.get(), {image, slot, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                                (VkImageView)handle, VK_NULL_HANDLE, VK_NULL_HANDLE, serial});
     };
     auto buf = [&](unsigned slot, uintptr_t handle, uint64_t serial) {
-        v->pool_log.push_back({texel, slot, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+        cg::pool_append(v.get(), {texel, slot, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
                                VK_NULL_HANDLE, VK_NULL_HANDLE, (VkBufferView)handle, serial});
     };
     img(1, 12, 1), img(2, 13, 2), img(3, 11, 0);
@@ -931,7 +931,26 @@ void pool_replay_test() {
     T_EQ_U64(probe.values[1][image][1], 12);
     T_EQ_U64(probe.values[1][image][2], 11);
     T_EQ_U64(probe.values[1][texel][2], 22);
-    T_CHECK(v->pool_log.empty());
+    T_EQ_U64(v->pool_log_head, v->pool_log.size());
+    T_EQ_U64(v->pool_log_base, 7);
+    // Keep a suffix while dropping a short prefix, then compact a long prefix with that suffix still live.
+    img(0, 14, 5);
+    T_CHECK(cg::pool_apply(v.get(), 0) && cg::pool_apply(v.get(), 1));
+    T_EQ_U64(v->pool_log_head, 8);
+    for (uint64_t serial = 6; serial < 1030; ++serial) img(0, 14, serial);
+    img(0, 11, 0);
+    probe.writes = probe.elements = 0;
+    T_CHECK(cg::pool_apply(v.get(), 0));
+    T_EQ_U64(probe.elements, 1);
+    T_EQ_U64(probe.values[0][image][0], 11);
+    img(0, 15, 1030);
+    T_CHECK(cg::pool_apply(v.get(), 1));
+    T_EQ_U64(probe.values[1][image][0], 15);
+    T_EQ_U64(v->pool_log_head, 0);
+    T_EQ_U64(v->pool_log.size(), 1);
+    T_CHECK(cg::pool_apply(v.get(), 0));
+    T_EQ_U64(probe.values[0][image][0], 15);
+    T_EQ_U64(v->pool_log_head, 1);
     cg::vkUpdateDescriptorSets = saved_update;
     pool_probe = nullptr;
 }
@@ -1896,7 +1915,7 @@ void nvn2_c1_test() {
 // A graphics stage's driver bank c0 given inline (hos/nvn gfx_c0_fill: the largest point size at 0x610, the pixel
 // stage's sample position rows at 0x620 / 0x630): a pixel stage reads c0 + 0x600, 0x610, 0x620 and 0x630 as its
 // colour, from the bytes given (the core stages only those up to the last it reads)
-void graphics_c0_test() {
+void graphics_c0_test(bool compact) {
     memset(mem, 0, MEM_BYTES);
     dirty = 1;
     CgCoreConfig cfg;
@@ -1925,14 +1944,23 @@ void graphics_c0_test() {
     targets();
     CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
     k->slot = 0, k->mask = 0xf;
-    CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+    CgRecViewports *vp = (CgRecViewports *)cg_rec_put(&r.w, CG_REC_VIEWPORTS,
+        compact ? offsetof(CgRecViewports, v) + sizeof(((CgRecViewports *)nullptr)->v[0]) : sizeof(CgRecViewports));
     vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
-    CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+    CgRecVattr *va = (CgRecVattr *)cg_rec_put(&r.w, CG_REC_VATTR,
+        compact ? offsetof(CgRecVattr, a) + sizeof(((CgRecVattr *)nullptr)->a[0]) : sizeof(CgRecVattr));
     va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
     CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
     vst->first = 0, vst->n = 1, vst->stride[0] = 16;
-    CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+    CgRecVbuf *vb = (CgRecVbuf *)cg_rec_put(&r.w, CG_REC_VBUF,
+        compact ? offsetof(CgRecVbuf, r) + sizeof(((CgRecVbuf *)nullptr)->r[0]) : sizeof(CgRecVbuf));
     vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+    auto *scissor = (CgRecScissors *)cg_rec_put(&r.w, CG_REC_SCISSORS,
+        compact ? offsetof(CgRecScissors, r) + sizeof(int32_t[4]) : sizeof(CgRecScissors));
+    scissor->n = 1, scissor->r[0][2] = scissor->r[0][3] = 64;
+    auto *dr = (CgRecDepthRanges *)cg_rec_put(&r.w, CG_REC_DEPTH_RANGES,
+        compact ? offsetof(CgRecDepthRanges, r) + sizeof(float[2]) : sizeof(CgRecDepthRanges));
+    dr->n = 1, dr->r[0][1] = 1;
     CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
     pr->program = prog, pr->stages = 1 | 2;
     CgRecConst *bank = r.put<CgRecConst>(CG_REC_CONST, 0x800);
@@ -7242,6 +7270,14 @@ void import_idle_eviction_test() {
     auto *im = cg::vk_img_get(v, &d, 0);
     T_CHECK(im && im->a.size && im->a.size < (1u << 20));
     if (im && im->a.size && im->a.size < (1u << 20)) {
+        T_CHECK(im->unpinned_idx >= 0 && v->unpinned_imgs[im->unpinned_idx] == im);
+        cg::vk_img_set_pool_ref(v, im, 1);
+        cg::vk_img_set_pool_ref(v, im, 1);
+        T_EQ_U64(std::count(v->unpinned_imgs.begin(), v->unpinned_imgs.end(), im), 0);
+        cg::vk_img_set_pool_ref(v, im, -1);
+        T_EQ_U64(std::count(v->unpinned_imgs.begin(), v->unpinned_imgs.end(), im), 0);
+        cg::vk_img_set_pool_ref(v, im, -1);
+        T_CHECK(im->unpinned_idx >= 0 && v->unpinned_imgs[im->unpinned_idx] == im);
         cg::Batch batch{};
         batch.profile_import = true;
         v->batch = &batch;
@@ -7262,6 +7298,19 @@ void import_idle_eviction_test() {
         T_EQ_U64(v->imgs.count(key), 0);
         printf("t_core_vk: IMPORT idle eviction held %llu bytes across normal scans and reclaimed on pressure\n",
                (unsigned long long)size);
+        T_CHECK(v->unpinned_imgs.empty());
+        auto *recreated = cg::vk_img_get(v, &d, 0);
+        T_CHECK(recreated);
+        if (recreated) {
+            cg::vk_img_set_pool_ref(v, recreated, 1);
+            v->frame_seq += 60;
+            T_EQ_U64(cg::vk_img_evict(v, size, 0), 0);
+            T_EQ_U64(v->imgs.count(key), 1);
+            cg::vk_img_set_pool_ref(v, recreated, -1);
+            cg::vk_img_purge_range(v, d.addr, d.size, nullptr);
+            T_EQ_U64(v->imgs.count(key), 0);
+            T_CHECK(v->unpinned_imgs.empty());
+        }
         v->batch = nullptr;
     }
     be->destroy(v);
@@ -10186,7 +10235,8 @@ int main(int argc, char **argv) {
         for (bool batch : {false, true}) staging_mirror_test(fast, batch);
     submit_profile_test();
     bindless_cbuf_test();
-    graphics_c0_test();
+    graphics_c0_test(false);
+    graphics_c0_test(true);
     integer_targets_test(0);
     integer_targets_test(1);
     position_invariant_test();

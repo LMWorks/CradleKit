@@ -119,6 +119,12 @@ fails when the rule is off). For versions it also runs both schedules on a model
 read the same bytes and that the real bytes end the same; `t_core_vk` does the same on a GPU, and runs narrow
 barriers both ways.
 
+The NVN producer emits compact active ranges for vertex buffers, vertex attributes, viewports, scissors,
+and depth ranges. The reader also accepts full-size records from earlier captures. By default,
+`CG_NV_DEDUP_STATE=1` skips repeated binds when every affected slot already holds the same value.
+Set it to `0` to emit repeated binds. With `CG_NV_CARRY_DURING_WALK=0`, the producer tracks state
+after the walk and emits every bind.
+
 ### Measured (Raging Loop, the M1 capture, 900 frames from the second present through the publisher logo)
 
 `ragingloop.exe --replay first.cgcap` with `CORE_DEVICE=none` (no GPU: the core forms and counts the passes), per
@@ -477,9 +483,11 @@ The periodic frame line reports uploads by cause.
 Set `CG_VK_IMPORT_STATS=1` (default off) for periodic import and CPU wait totals. On strict IMPORT,
 use `CG_CORE_SUBMIT_PROFILE=1` as well to enable diagnostic pool-use estimation and per-pool totals.
 Reporting frames include the submit front half and its pass builder, present acquisition and queue
-issue, eviction scan and drain, and an estimate of time outside the named encode scopes. Sampled
-record timing includes pipeline and descriptor work, draw commands, and guest input fetches for
-storage, texels, handles, and program views. The HOS line reports a per-frame sample of mutex wait.
+issue, eviction scan and drain, and an estimate of time outside the named encode scopes.
+The `core: import pool` line reports dirty and changed texture and sampler IDs, descriptor elements
+replayed, unique and emitted, and time preparing views, replay CPU work and
+`vkUpdateDescriptorSets`. Sampled record timing includes pipeline and descriptor work, draw commands,
+and guest input fetches for storage, texels, handles, and program views. The HOS line reports a per-frame sample of mutex wait.
 Its 600-frame memcpy caller table ranks sampled
 mutex time by native thread ID and guest return address. The caller amounts are sampled and
 bounded by the table's capacity. They are thread time and can overlap the renderer's wall time.

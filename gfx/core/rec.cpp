@@ -28,45 +28,53 @@ static const char *const names[CG_REC_OP_COUNT] = {
 const char *cg_rec_op_name(uint32_t op) { return op < CG_REC_OP_COUNT ? names[op] : "?"; }
 
 static const size_t min_payload[CG_REC_OP_COUNT] = {
-    0,                          // CG_REC_END
-    sizeof(CgRecTargets),       // CG_REC_TARGETS
-    sizeof(CgRecClearColor),    // CG_REC_CLEAR_COLOR
-    sizeof(CgRecClearDs),       // CG_REC_CLEAR_DS
-    sizeof(CgRecViewports),     // CG_REC_VIEWPORTS
-    sizeof(CgRecScissors),      // CG_REC_SCISSORS
-    sizeof(CgRecDepthRanges),   // CG_REC_DEPTH_RANGES
-    sizeof(CgRecProgram),       // CG_REC_PROGRAM
-    sizeof(CgRecState),         // CG_REC_STATE
-    sizeof(CgRecVattr),         // CG_REC_VATTR
-    sizeof(CgRecVstream),       // CG_REC_VSTREAM
-    sizeof(CgRecStencil),       // CG_REC_STENCIL
-    sizeof(CgRecPolyOffset),    // CG_REC_POLY_OFFSET
-    sizeof(CgRecBlendColor),    // CG_REC_BLEND_COLOR
-    sizeof(CgRecFlag),          // CG_REC_FLAG
-    sizeof(CgRecPrimRestart),   // CG_REC_PRIM_RESTART
-    sizeof(CgRecVbuf),          // CG_REC_VBUF
-    sizeof(CgRecBuf),           // CG_REC_UBO
-    sizeof(CgRecBuf),           // CG_REC_SSBO
-    sizeof(CgRecConst),         // CG_REC_CONST
-    sizeof(CgRecPool),          // CG_REC_TEX_POOL
-    sizeof(CgRecPool),          // CG_REC_SAMP_POOL
-    sizeof(CgRecDraw),          // CG_REC_DRAW
-    sizeof(CgRecDrawIdx),       // CG_REC_DRAW_IDX
-    sizeof(CgRecDrawIdxInd),    // CG_REC_DRAW_IDX_IND
-    sizeof(CgRecDispatch),      // CG_REC_DISPATCH
-    sizeof(CgRecBarrier),       // CG_REC_BARRIER
-    sizeof(CgRecUpdate),        // CG_REC_UPDATE
-    sizeof(CgRecCopyBuf),       // CG_REC_COPY_BUF
-    sizeof(CgRecFillBuf),       // CG_REC_FILL_BUF
-    sizeof(CgRecCopyBufImage),  // CG_REC_COPY_B2I
-    sizeof(CgRecCopyBufImage),  // CG_REC_COPY_I2B
-    sizeof(CgRecCopyImage),     // CG_REC_COPY_I2I
-    sizeof(CgRecClearImage),    // CG_REC_CLEAR_IMAGE
-    sizeof(CgRecDrawMesh),      // CG_REC_DRAW_MESH
-    sizeof(CgRecCounter),       // CG_REC_COUNTER
-    sizeof(CgRecUpscale),       // CG_REC_UPSCALE
-    sizeof(CgRecDrawIndirect),  // CG_REC_DRAW_INDIRECT
+    0,                              // CG_REC_END
+    sizeof(CgRecTargets),           // CG_REC_TARGETS
+    sizeof(CgRecClearColor),        // CG_REC_CLEAR_COLOR
+    sizeof(CgRecClearDs),           // CG_REC_CLEAR_DS
+    offsetof(CgRecViewports, v),    // CG_REC_VIEWPORTS
+    offsetof(CgRecScissors, r),     // CG_REC_SCISSORS
+    offsetof(CgRecDepthRanges, r),  // CG_REC_DEPTH_RANGES
+    sizeof(CgRecProgram),           // CG_REC_PROGRAM
+    sizeof(CgRecState),             // CG_REC_STATE
+    offsetof(CgRecVattr, a),        // CG_REC_VATTR
+    sizeof(CgRecVstream),           // CG_REC_VSTREAM
+    sizeof(CgRecStencil),           // CG_REC_STENCIL
+    sizeof(CgRecPolyOffset),        // CG_REC_POLY_OFFSET
+    sizeof(CgRecBlendColor),        // CG_REC_BLEND_COLOR
+    sizeof(CgRecFlag),              // CG_REC_FLAG
+    sizeof(CgRecPrimRestart),       // CG_REC_PRIM_RESTART
+    offsetof(CgRecVbuf, r),         // CG_REC_VBUF
+    sizeof(CgRecBuf),               // CG_REC_UBO
+    sizeof(CgRecBuf),               // CG_REC_SSBO
+    sizeof(CgRecConst),             // CG_REC_CONST
+    sizeof(CgRecPool),              // CG_REC_TEX_POOL
+    sizeof(CgRecPool),              // CG_REC_SAMP_POOL
+    sizeof(CgRecDraw),              // CG_REC_DRAW
+    sizeof(CgRecDrawIdx),           // CG_REC_DRAW_IDX
+    sizeof(CgRecDrawIdxInd),        // CG_REC_DRAW_IDX_IND
+    sizeof(CgRecDispatch),          // CG_REC_DISPATCH
+    sizeof(CgRecBarrier),           // CG_REC_BARRIER
+    sizeof(CgRecUpdate),            // CG_REC_UPDATE
+    sizeof(CgRecCopyBuf),           // CG_REC_COPY_BUF
+    sizeof(CgRecFillBuf),           // CG_REC_FILL_BUF
+    sizeof(CgRecCopyBufImage),      // CG_REC_COPY_B2I
+    sizeof(CgRecCopyBufImage),      // CG_REC_COPY_I2B
+    sizeof(CgRecCopyImage),         // CG_REC_COPY_I2I
+    sizeof(CgRecClearImage),        // CG_REC_CLEAR_IMAGE
+    sizeof(CgRecDrawMesh),          // CG_REC_DRAW_MESH
+    sizeof(CgRecCounter),           // CG_REC_COUNTER
+    sizeof(CgRecUpscale),           // CG_REC_UPSCALE
+    sizeof(CgRecDrawIndirect),      // CG_REC_DRAW_INDIRECT
 };
+
+template<class T, class E, size_t N>
+static bool active_prefix_valid(const CgRecHdr *h, E (T::*tail)[N], size_t offset) {
+    const auto *r = (const T *)(h + 1);
+    return r->n <= 0 ||
+           (r->first >= 0 && (size_t)r->n <= N && (size_t)r->first <= N - (size_t)r->n &&
+            h->size >= sizeof *h + offset + (size_t)r->n * sizeof((r->*tail)[0]));
+}
 
 int cg_rec_valid(const void *rec, size_t bytes) {
     const uint8_t *p = (const uint8_t *)rec, *end = p + bytes;
@@ -75,6 +83,24 @@ int cg_rec_valid(const void *rec, size_t bytes) {
         const CgRecHdr *h = (const CgRecHdr *)p;
         if (h->size < sizeof *h || h->size % 8 || h->size > (size_t)(end - p) || h->op >= CG_REC_OP_COUNT) return 0;
         if (h->size < sizeof *h + min_payload[h->op]) return 0;
+        switch (h->op) {
+        case CG_REC_VIEWPORTS:
+            if (!active_prefix_valid(h, &CgRecViewports::v, offsetof(CgRecViewports, v))) return 0;
+            break;
+        case CG_REC_SCISSORS:
+            if (!active_prefix_valid(h, &CgRecScissors::r, offsetof(CgRecScissors, r))) return 0;
+            break;
+        case CG_REC_DEPTH_RANGES:
+            if (!active_prefix_valid(h, &CgRecDepthRanges::r, offsetof(CgRecDepthRanges, r))) return 0;
+            break;
+        case CG_REC_VATTR:
+            if (!active_prefix_valid(h, &CgRecVattr::a, offsetof(CgRecVattr, a))) return 0;
+            break;
+        case CG_REC_VBUF:
+            if (!active_prefix_valid(h, &CgRecVbuf::r, offsetof(CgRecVbuf, r))) return 0;
+            break;
+        default: break;
+        }
         if (h->op == CG_REC_UPDATE) {
             const CgRecUpdate *u = (const CgRecUpdate *)(h + 1);
             if (u->size > h->size - sizeof *h - sizeof *u) return 0;

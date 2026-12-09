@@ -210,12 +210,15 @@ struct Img {
     uint64_t last_frame = 0;   // Vk::frame_seq when last referenced (for idle eviction)
     uint64_t pool_view_serial = 0;  // identity of this image's Vulkan views, assigned on first pool registration
     std::vector<uint32_t> pool_slots;   // reverse links for the dirty image worklist
+    int32_t unpinned_idx = -1;
     uint32_t pool_ref = 0;     // number of descriptor-pool slots currently pointing to this image
     uint8_t astc_bw = 0, astc_bh = 0, astc_srgb = 0;   // ASTC transcoded (the device has no ASTC): the block size
     uint8_t astc_bc = 0;                               // ... kept as BC3 (3) or BC7 (7); 0: as RGBA8
     uint8_t storage = 0;                               // usable as a storage image (its format, single-sampled)
     VkImageUsageFlags usage = 0;                       // what it was made for
     std::unordered_map<uint64_t, VkImageView> views;
+    CgView cached_view_key[2];
+    VkImageView cached_view[2] = {};   // sampled, storage
 };
 
 struct MirrorBindingWrite { std::vector<CgRange> ranges; bool whole = false; };
@@ -775,6 +778,7 @@ struct Vk {
     Alloc zero_a;
     // images
     std::unordered_map<uint64_t, Img *> imgs;
+    std::vector<Img *> unpinned_imgs;
     // imgs by guest address, for the write tracking's lookups (vk_img_mark_written): rebuilt when imgs_gen moves
     // (an image added or removed). img_span_max: the largest image, how far before an address a start may lie
     struct ImgSpan { uint64_t addr; Img *im; };
@@ -881,6 +885,8 @@ struct Vk {
     bool pool_targeted_drain = false;
     uint32_t pool_cur = 0;
     std::vector<PoolLogW> pool_log;
+    size_t pool_log_head = 0;
+    std::vector<std::unique_ptr<uint64_t[]>> pool_latest_seq[CG_SHADER_POOL_BINDINGS];
     std::vector<uint32_t> pool_live_bindings;   // latest enqueued non-stand-in bindings by texture slot
     bool pool_reset_pending = false;
     uint64_t pool_log_base = 0, pool_switches = 0;
@@ -1340,6 +1346,7 @@ int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, 
 void vk_img_destroy_all(Vk *v);
 void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<Img *> *retired);
 void vk_img_destroy(Vk *v, Img *im);
+void vk_img_set_pool_ref(Vk *v, Img *im, int delta);
 uint64_t vk_img_evict(Vk *v, uint64_t target_bytes, int aggressive);   // evict idle mirrored images to reclaim VRAM
 // The GPU draws or copies into level of im (-1: any level) in the batch being recorded: vk_img_write_back copies it
 // into its storage before the CPU reads there (after that batch)
@@ -1415,6 +1422,7 @@ bool vk_pool_restore(Vk *v, Bindless &bt);
 void vk_pool_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<VkBufferView> *retired,
                          std::vector<uint32_t> *rebind = nullptr);
 void vk_pool_free(Vk *v);
+void pool_append(Vk *v, const Vk::PoolLogW &entry);
 bool pool_apply(Vk *v, uint32_t s);
 
 // vk_exec.cpp

@@ -41,6 +41,8 @@ namespace cg {
 
 void Schedule::reset() {
     passes.clear(), items.clear();
+    query_draws.assign(1, 0);
+    query_ops.clear();
     draws = clears_load = clears_in_pass = dispatches = transfers = target_binds = target_merges = hoisted = 0;
     splits_dep = splits_feedback = splits_barrier = splits_other = feedback_draws = load_bytes = store_bytes = 0;
     stores_kept = store_kept_bytes = 0;
@@ -174,14 +176,8 @@ static bool transfer_destination(const CgRecHdr *h, CgRange &w) {
     }
 }
 
-static bool writes_transfer(uint32_t op) {
-    switch (op) {
-    case CG_REC_UPDATE: case CG_REC_COPY_BUF: case CG_REC_FILL_BUF: case CG_REC_COPY_B2I:
-    case CG_REC_COPY_I2B: case CG_REC_COPY_I2I: case CG_REC_CLEAR_IMAGE: case CG_REC_UPSCALE:
-        return true;
-    default:
-        return false;
-    }
+static bool is_transfer_op(uint32_t op) {
+    return op - CG_REC_UPDATE <= CG_REC_CLEAR_IMAGE - CG_REC_UPDATE || op == CG_REC_UPSCALE;
 }
 
 static constexpr bool filter_draw_reads = ps5_submit_optimizations;
@@ -227,6 +223,8 @@ struct Builder {
     bool open_mem_write = false;     // a draw may write bytes outside the attachment write set
     bool open_virtual_target = false;
     bool indirect_barrier = false;
+    bool barrier_mem_write = false;  // a barrier arrived after a draw in this pass could write outside attachments
+    bool writes_hits_tex = false;
     int barrier_pending = 0;   // a game barrier came after some of its draws (rule 6)
     int pending_empty = 0;     // an empty binding came after the open pass's targets
     uint8_t next_reason = SPLIT_NONE;
@@ -419,7 +417,7 @@ struct Builder {
         reads.merges = writes.merges = 0;
         open = -1, open_has_work = 0, open_dynamic_tex = 0, barrier_pending = 0, pending_empty = 0;
         open_mem_write = open_virtual_target = false;
-        indirect_barrier = false;
+        indirect_barrier = barrier_mem_write = writes_hits_tex = false;
         next_reason = why;
     }
 
@@ -740,7 +738,7 @@ struct Builder {
         return 1;
     }
     // The textures stage sg reads through its handle refs, added as reads; 0: some handle is not known
-    template <class Add> int read_handles(int sg, const StageSummary &ss, Add add) {
+    template <class Add> int read_handles(int sg, const StageSummary &ss, Add add, bool resolve_textures = true) {
         if (ss.tex_unknown) return 0;
         for (int i = 0; i < ss.nrefs; i++) {
             const HandleRef &r = ss.refs[i];
@@ -748,6 +746,7 @@ struct Builder {
                 uint32_t w0 = 0, w1 = 0;
                 if (!uniform_word(sg, r.bank, r.offset + ((uint64_t)e << r.size_shift), &w0)) return 0;
                 if (r.two && !uniform_word(sg, r.bank2, r.offset2, &w1)) return 0;
+                if (!resolve_textures) continue;
                 uint64_t hd = (uint64_t)w0 << r.shift | (r.two ? (uint64_t)w1 << r.shift2 : 0);
                 const TexEntry *t = env.bt ? env.bt->texture(handle_tex(hd)) : nullptr;
                 if (t && !add(t->img.addr, t->img.size)) return 1;
@@ -935,8 +934,53 @@ struct Builder {
         }
     }
 
+    bool draw_barrier_reads(const CgRecHdr *h, const ProgramSummary *ps, uint32_t inputs,
+                            int &unknown, uint32_t &vertex_streams) {
+        bool meet = !ps;
+        auto overlaps = [&](uint64_t addr, uint64_t size) {
+            return size && draw_overlap(writes, addr, addr + size);
+        };
+        draw_buffer_reads(h, ps, inputs, vertex_streams, [&](uint64_t addr, uint64_t size, uint8_t kind = RD_OTHER,
+                                                            int stream = 0) {
+            if (size && kind == RD_VB) vertex_streams |= 1u << stream;
+            if (!meet) meet = size && (open_virtual_target || overlaps(addr, size));
+        });
+        if (!ps) unknown = 1;
+        if (meet) return true;
+
+        constexpr uint32_t all_ubos = (1u << CG_MAX_UBO) - 1;
+        for (int st = 0; st < CG_STAGES; ++st) {
+            const StageSummary &ss = ps->st[st];
+            if (st == CG_STAGE_CS || !ss.present) continue;
+            if (ss.tex_unknown) {
+                unknown = 1;
+                return true;
+            }
+            for (uint32_t mask = ss.ubo_mask & all_ubos; mask; mask &= mask - 1) {
+                const auto &u = ubo[st][std::countr_zero(mask)];
+                if (u.size && (open_virtual_target || overlaps(u.addr, u.size))) return true;
+            }
+            auto texture = [&](uint64_t addr, uint64_t size) {
+                if (env.virt) unknown = 1;
+                meet = unknown || overlaps(addr, size);
+                return !meet;
+            };
+            if (writes_hits_tex || env.virt) {
+                for (uint32_t mask = ss.tex_mask; mask; mask &= mask - 1)
+                    if (const uint64_t handle = tex[st][std::countr_zero(mask)])
+                        if (const TexEntry *t = env.bt ? env.bt->texture(handle_tex(handle)) : nullptr)
+                            if (!texture(t->img.addr, t->img.size)) return true;
+            }
+            // A texture range can be rejected before lookup, but an unreadable handle still orders the draw.
+            if (ss.tex_dynamic && !read_handles(st, ss, texture, writes_hits_tex || env.virt)) unknown = 1;
+            if (unknown || meet) return true;
+        }
+        return false;
+    }
+
     void draw(const CgRecHdr *h) {
         s.draws++;
+        s.query_draws.back()++;
         if (pending_empty) {   // the empty binding stands: the pass before it is over
             close(SPLIT_TARGETS);
         }
@@ -951,10 +995,15 @@ struct Builder {
                                     env.no_handles;
         const bool cleared_only = !collect_draw_reads && !(open >= 0 && barrier_pending) && !nalias &&
                                   !cleared.empty() && env.skip_feedback_count && !env.no_handles;
-        const bool need_any_reads = (need_tex_reads || collect_draw_reads) && !cleared_only;
+        const bool barrier_only = !collect_draw_reads && open >= 0 && barrier_pending && !nalias &&
+                                  cleared.empty() && env.skip_feedback_count && !env.no_handles;
+        const bool need_any_reads = (need_tex_reads || collect_draw_reads) && !cleared_only && !barrier_only;
         const uint32_t inputs = h->op == CG_REC_DRAW_MESH ? 0 : ps_ready ? ps->st[CG_STAGE_VS].inputs : UINT32_MAX;
         uint32_t vertex_streams = 0;
-        if (cleared_only) {
+        bool barrier_hit = false;
+        if (barrier_only) {
+            barrier_hit = draw_barrier_reads(h, ps_ready ? ps : nullptr, inputs, unknown, vertex_streams);
+        } else if (cleared_only) {
             draw_cleared_reads(h, ps_ready ? ps : nullptr, inputs, unknown, vertex_streams);
         } else if (need_any_reads) {
             draw_reads(rd, &nrd, (int)(sizeof rd / sizeof *rd), h, &unknown, ps_ready ? ps : nullptr,
@@ -965,8 +1014,8 @@ struct Builder {
                 if (a.format && a.stream < CG_MAX_VERTEX && vbuf[a.stream].size) vertex_streams |= 1u << a.stream;
             }
         }
-        // The clear-only scan can stop before it has checked every handle.
-        if (need_tex_reads && !cleared_only && ps_ready) {
+        // The direct scans can stop before they have checked every handle.
+        if (need_tex_reads && !cleared_only && !(barrier_only && barrier_hit && !unknown) && ps_ready) {
             bool has_handles = false;
             for (int sg = 0; sg < CG_STAGES; sg++) has_handles |= ps->st[sg].present && ps->st[sg].tex_dynamic;
             if (has_handles) unknown ? s.handle_unknown++ : s.handle_draws++;
@@ -984,7 +1033,8 @@ struct Builder {
             indirect = kind == CG_MESH_INDIRECT || kind == CG_MESH_INDIRECT_3D;
         }
         if (open >= 0 && (barrier_pending || (indirect && indirect_barrier))) {   // rule 6: after a barrier, a draw that may sample what the pass drew
-            int meet = unknown || (indirect && indirect_barrier);
+            int meet = (barrier_pending && (barrier_mem_write || (open_virtual_target && nrd > 0))) ||
+                       barrier_hit || unknown || (indirect && indirect_barrier);
             for (int i = 0; i < nrd && !meet; i++) meet = draw_overlap(writes, rd[i].r.addr, rd[i].r.addr + rd[i].r.size);
             if (meet) {
                 close(SPLIT_BARRIER);
@@ -1180,11 +1230,17 @@ struct Builder {
         // ends the pass at once when a draw of the pass read such textures
         if (open >= 0)
             indirect_barrier |= (((const CgRecBarrier *)(h + 1))->bits & CG_BARRIER_ORDER_INDIRECT_DATA) != 0;
-        if (open >= 0 && env.no_handles && (open_dynamic_tex || open_mem_write)) {
+        if (open >= 0 && env.no_handles && (open_dynamic_tex || open_mem_write || open_virtual_target)) {
             close(SPLIT_BARRIER);
             s.splits_barrier++;
         } else if (open >= 0 && !env.no_handles) {
-            barrier_pending = 1;
+            if (open_mem_write) barrier_mem_write = true;
+            if (!barrier_pending) {
+                writes_hits_tex = env.skip_feedback_count && writes.n && hits_live_texture(env, [&](uint64_t a, uint64_t b) {
+                    return draw_overlap(writes, a, b);
+                });
+                barrier_pending = 1;
+            }
         }
         if (open < 0) item(IT_REC, 0, h);
     }
@@ -1321,6 +1377,10 @@ struct Builder {
             if (c->first == 0 && c->n > 0) memcpy(scissor, c->r[0], sizeof scissor);
             break;
         }
+        case CG_REC_COUNTER:
+            s.query_ops.push_back(((const CgRecCounter *)a)->op);
+            s.query_draws.push_back(0);
+            break;
         default: break;
         }
         // state goes where it was recorded: into the open pass, or between passes
@@ -1348,10 +1408,12 @@ void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, 
             while (p + sizeof(CgRecHdr) <= end) {
                 const CgRecHdr *h = (const CgRecHdr *)p;
                 if (h->op == CG_REC_END || h->size < sizeof *h) break;
-                CgRange w;
-                if (scan_transfer_ranges ? transfer_destination(h, w) : writes_transfer(h->op)) {
+                if (is_transfer_op(h->op)) {
                     if (r >= last_recording) last_transfer = h, last_recording = r;
-                    if (scan_transfer_ranges) transfer_writes.add(w.addr, w.addr + w.size);
+                    if (scan_transfer_ranges) {
+                        CgRange w;
+                        if (transfer_destination(h, w)) transfer_writes.add(w.addr, w.addr + w.size);
+                    }
                 }
                 p += h->size;
             }

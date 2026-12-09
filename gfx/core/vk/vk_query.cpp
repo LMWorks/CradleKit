@@ -120,22 +120,10 @@ VkQueryPool pool_get(Vk *v, Queries *q, uint32_t need, uint32_t *cap) {   // (un
 }   // namespace
 
 void vk_query_batch_begin(Vk *v, const Schedule &s, VkCommandBuffer cb) {
-    if (!v->queries) {   // nothing to count until the first counter record
-        int any = 0;
-        for (const Item &it : s.items) any |= it.kind == IT_REC && it.rec->op == CG_REC_COUNTER;
-        if (!any) return;
-    }
+    if (!v->queries && s.query_ops.empty()) return;
     Queries *q = qs(v);
-    // the segments between the batch's counter records: their draws, and whether a report reads them
-    std::vector<uint32_t> draws(1, 0);
-    std::vector<int> next;
-    for (const Item &it : s.items) {
-        if (it.kind != IT_REC) continue;
-        if (it.rec->op == CG_REC_DRAW || it.rec->op == CG_REC_DRAW_IDX || it.rec->op == CG_REC_DRAW_IDX_IND ||
-            it.rec->op == CG_REC_DRAW_MESH || it.rec->op == CG_REC_DRAW_INDIRECT)
-            draws.back()++;
-        else if (it.rec->op == CG_REC_COUNTER) next.push_back(((const CgRecCounter *)(it.rec + 1))->op), draws.push_back(0);
-    }
+    const auto &draws = s.query_draws;
+    const auto &next = s.query_ops;
     // a report the batch begins with, no reset before it, after trailing draws an earlier batch did not count: that
     // report is unknown, and from now on trailing draws are counted
     int started = q->started;

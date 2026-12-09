@@ -134,6 +134,28 @@ template <class F> static bool image_storage(const Img *im, uint64_t off, uint64
     return !n;
 }
 
+static void img_track_unpinned(Vk *v, Img *im) {
+    im->unpinned_idx = (int32_t)v->unpinned_imgs.size();
+    v->unpinned_imgs.push_back(im);
+}
+
+static void img_untrack_unpinned(Vk *v, Img *im) {
+    if (im->unpinned_idx < 0) return;
+    auto &images = v->unpinned_imgs;
+    Img *last = images.back();
+    images[im->unpinned_idx] = last;
+    last->unpinned_idx = im->unpinned_idx;
+    images.pop_back();
+    im->unpinned_idx = -1;
+}
+
+void vk_img_set_pool_ref(Vk *v, Img *im, int delta) {
+    const bool was_pinned = im->pool_ref != 0;
+    im->pool_ref += delta;
+    if (!was_pinned && im->pool_ref) img_untrack_unpinned(v, im);
+    else if (was_pinned && !im->pool_ref) img_track_unpinned(v, im);
+}
+
 Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
     uint64_t key = cg_image_key(d);
     auto it = v->imgs.find(key);
@@ -245,6 +267,7 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
     }
     im->dirty = 2;   // 2: new (a layout to set), then its texels
     v->imgs[key] = im;
+    img_track_unpinned(v, im);
     v->imgs_gen++;
     return im;
 }
@@ -1513,9 +1536,19 @@ VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment) {
     } else {
         vw.target = 0xff;
     }
+    const int slot = attachment / 2;
+    if (attachment != 1 && im->cached_view[slot] && !memcmp(&vw, &im->cached_view_key[slot], sizeof vw))
+        return im->cached_view[slot];
     uint64_t k = fnv(&vw, sizeof vw, (uint64_t)attachment + 1);
+    auto cache_view = [&](VkImageView handle) {
+        if (attachment != 1) {
+            im->cached_view_key[slot] = vw;
+            im->cached_view[slot] = handle;
+        }
+        return handle;
+    };
     auto it = im->views.find(k);
-    if (it != im->views.end()) return it->second;
+    if (it != im->views.end()) return cache_view(it->second);
     uint32_t target = vw.target != 0xff ? vw.target : im->d.target;
     uint32_t levels = im->d.levels ? im->d.levels : 1;
     uint32_t base_level = vw.base_level < levels ? vw.base_level : levels - 1;
@@ -1554,7 +1587,7 @@ VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment) {
         return VK_NULL_HANDLE;
     }
     im->views.emplace(k, out);
-    return out;
+    return cache_view(out);
 }
 
 VkSampler vk_sampler(Vk *v, const CgSampler *s) {
@@ -2406,6 +2439,7 @@ void vk_img_destroy(Vk *v, Img *im) {
         if (vk_sync_failed(v, r, "retire present source")) return;
         v->present_src = VK_NULL_HANDLE;
     }
+    img_untrack_unpinned(v, im);
     for (auto &vv : im->views) vkDestroyImageView(v->dev, vv.second, nullptr);
     vkDestroyImage(v->dev, im->img, nullptr);
     if (v->img_bytes >= im->a.size) v->img_bytes -= im->a.size;
@@ -2423,6 +2457,7 @@ void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<Img *> 
         const uint64_t iend = im->d.size > UINT64_MAX - im->d.addr ? UINT64_MAX : im->d.addr + im->d.size;
         if (!is_dummy_img(v, im) && im->d.addr < end && addr < iend) {
             if (retired) {
+                img_untrack_unpinned(v, im);
                 vk_img_write_back_forget(v, im);
                 retired->push_back(im);
             } else vk_img_destroy(v, im);
@@ -2454,16 +2489,19 @@ uint64_t vk_img_evict(Vk *v, uint64_t target_bytes, int aggressive) {
         const bool profile = v->batch && v->batch->profile_import;
         if (profile) {
             v->batch->import_count(IF_EVICT_SCANS);
-            v->batch->import_count(IF_EVICT_VISITED, v->imgs.size());
+            v->batch->import_count(IF_EVICT_VISITED, aggressive ? v->imgs.size() : v->unpinned_imgs.size());
         }
-        for (auto &kv : v->imgs) {
-            Img *im = kv.second;
-            if (is_dummy_img(v, im) || im->gpu_written || im->pool_ref > 0) continue;
-            if (v->frame_seq < im->last_frame || v->frame_seq - im->last_frame < min_age) continue;
-            if ((!im->runs || !im->runs->empty()) && !image_guest_storage(v, im)) continue;
+        auto consider = [&](Img *im) {
+            if (is_dummy_img(v, im) || im->gpu_written || im->pool_ref > 0) return;
+            if (v->frame_seq < im->last_frame || v->frame_seq - im->last_frame < min_age) return;
+            if ((!im->runs || !im->runs->empty()) && !image_guest_storage(v, im)) return;
             cands.push_back(im);
             candidate_bytes += im->a.size;
-        }
+        };
+        if (aggressive)
+            for (const auto &kv : v->imgs) consider(kv.second);
+        else
+            for (Img *im : v->unpinned_imgs) consider(im);
         if (profile) {
             v->batch->import_count(IF_EVICT_CANDIDATES, cands.size());
             v->batch->import_count(IF_EVICT_CANDIDATE_BYTES, candidate_bytes);

@@ -1495,6 +1495,12 @@ void cg_core_present_requested(CgCore *c, const CgImage *img, const int crop[4],
                      (unsigned long long)m[IF_EVICT_VISITED], (unsigned long long)m[IF_EVICT_CANDIDATES],
                      (unsigned long long)m[IF_EVICT_CANDIDATE_BYTES], m[IF_EVICT_DRAIN] / 1e6,
                      (unsigned long long)m[IF_EVICT_DRAINS], (double(m[IF_ENCODE]) - exact - sampled) / 1e6);
+            core_log(c, "core: import pool frame %llu: dirty IDs=%llu changed IDs=%llu, replayed=%llu unique=%llu "
+                        "emitted=%llu, views %.3f ms, replay %.3f ms, vkUpdateDescriptorSets %.3f ms",
+                     (unsigned long long)c->total.frames, (unsigned long long)m[IF_POOL_DIRTY_IDS],
+                     (unsigned long long)m[IF_POOL_CHANGED_IDS], (unsigned long long)m[IF_POOL_REPLAYED],
+                     (unsigned long long)m[IF_POOL_UNIQUE], (unsigned long long)m[IF_POOL_EMITTED],
+                     m[IF_POOL_VIEWS] / 1e6, m[IF_POOL_REPLAY] / 1e6, m[IF_POOL_DRIVER] / 1e6);
             core_log(c, "core: import draw preflight frame %llu: ownership-sample %.3f ms, buffer probes=%llu, "
                         "texel owner spans=%llu, indirect normalization %.3f ms/%llu calls",
                      (unsigned long long)c->total.frames, m[IF_OWNER_CHECK] / 1e6,

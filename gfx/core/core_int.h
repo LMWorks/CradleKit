@@ -283,6 +283,8 @@ struct BuildEnv {
 struct Schedule {
     std::vector<Pass> passes;
     std::vector<Item> items;
+    std::vector<uint32_t> query_draws = {0};
+    std::vector<int> query_ops;
     // counts of this batch (added to the frame's)
     uint64_t draws, clears_load, clears_in_pass, dispatches, transfers, target_binds, target_merges, hoisted;
     uint64_t splits_dep, splits_feedback, splits_barrier, splits_other, feedback_draws, load_bytes, store_bytes;
@@ -509,6 +511,8 @@ enum ImportFrameMetric {
     IF_EVICT_SCAN, IF_EVICT_SCANS, IF_EVICT_VISITED, IF_EVICT_CANDIDATES, IF_EVICT_CANDIDATE_BYTES,
     IF_EVICT_DRAIN, IF_EVICT_DRAINS, IF_PASS_EDGES, IF_STATE_APPLY, IF_STATE_RECORDS, IF_STATE_SAMPLES,
     IF_CMD_BEGIN, IF_PASS_HANDLE_WORDS, IF_POOL_VERSION, IF_POOL_DESCRIPTORS,
+    IF_POOL_DIRTY_IDS, IF_POOL_CHANGED_IDS, IF_POOL_REPLAYED, IF_POOL_UNIQUE, IF_POOL_EMITTED,
+    IF_POOL_VIEWS, IF_POOL_REPLAY, IF_POOL_DRIVER,
     IF_VIEW_CHECKS, IF_VIEW_UNKNOWN, IF_VIEW_DIRTY,
     IF_PIPELINE_RECORD, IF_DESC_PREP_RECORD, IF_DESC_EMIT_RECORD, IF_DYNAMIC_RECORD, IF_DRAW_COMMAND,
     IF_VIEW_FETCH, IF_STORAGE_FETCH, IF_VIEW_WORDS, IF_STORAGE_LIVE_READS, IF_SET0_BUILDS, IF_SET0_WRITES,

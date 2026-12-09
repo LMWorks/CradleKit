@@ -17,9 +17,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 
 uint64_t plat_mark_host_limit;
 static int mark_scan_profile;
+#ifdef __AVX2__
+static int mark_scan_avx2;
+#endif
 static PlatMarkScanStats mark_scan;
 
 PlatMarkScanStats plat_mark_scan_stats(void) {
@@ -71,6 +77,10 @@ void plat_mark_host_enable(uint64_t span) {
         plat_win_dirty_mask = plat_win_dirty_table_bytes - 1;
         const char *profile = getenv("CG_CORE_SUBMIT_PROFILE");
         __atomic_store_n(&mark_scan_profile, profile && !strcmp(profile, "1"), __ATOMIC_RELAXED);
+#ifdef __AVX2__
+        const char *avx2 = getenv("CG_MARK_SCAN_AVX2");
+        __atomic_store_n(&mark_scan_avx2, !avx2 || atoi(avx2) != 0, __ATOMIC_RELAXED);
+#endif
         __atomic_store_n(&plat_mark_host_limit, span, __ATOMIC_RELEASE);
     }
 }
@@ -853,6 +863,23 @@ void plat_mirror_measure(PlatMirrorStats *out) {
 
 typedef uint64_t MarkWord __attribute__((may_alias));
 
+#ifdef __AVX2__
+static inline __m256i mark_load32(const uint8_t *p) {
+    __m256i value;
+    // Read coherent x86 bytes without a C vector access racing byte stores.
+    // A snapshot of the entire chunk is unnecessary: only byte exchanges consume marks.
+    __asm__ volatile("vmovdqu %1, %0" : "=x"(value) : "m"(*(const uint8_t (*)[32])p));
+    return value;
+}
+
+static inline int marks_clean256(const uint8_t *p) {
+    __m256i bits = mark_load32(p);
+    for (unsigned i = 32; i < 256; i += 32)
+        bits = _mm256_or_si256(bits, mark_load32(p + i));
+    return _mm256_testz_si256(bits, bits);
+}
+#endif
+
 uint64_t plat_mark_collect_tagged(uint64_t a, uint64_t size, uint64_t *pages, uint8_t *tags, uint64_t max, int reset) {
     if (!size || !max) return 0;
     uint64_t end = __atomic_load_n(&plat_mark_host_limit, __ATOMIC_ACQUIRE);
@@ -860,16 +887,29 @@ uint64_t plat_mark_collect_tagged(uint64_t a, uint64_t size, uint64_t *pages, ui
     uint64_t p = a >> 12, hi = ((a + size - 1) >> 12) + 1, got = 0;
     uint64_t words_loaded = 0, clean_pages = 0;
     const int profile = __atomic_load_n(&mark_scan_profile, __ATOMIC_RELAXED);
+#ifdef __AVX2__
+    const int avx2 = __atomic_load_n(&mark_scan_avx2, __ATOMIC_RELAXED);
+#endif
     while (p < hi && got < max) {
         // The clean test never clears a neighbouring byte. Only a single-byte exchange consumes a store.
         if (!(p & 7) && hi - p >= 8) {
-            uint64_t n = !(p & 255) && hi - p >= 256 ? 256 : 8, bits = 0;
-            // PLAT_WIN_DIRTY_TABLE page-aligns the base, and this block starts at a word boundary.
-            const MarkWord *words = __builtin_assume_aligned(plat_win_dirty_table + p, sizeof(MarkWord));
-            for (uint64_t i = 0; i < n / sizeof *words; i++)
-                bits |= __atomic_load_n(words + i, __ATOMIC_RELAXED);
-            if (profile) words_loaded += n / sizeof *words;
-            if (!bits) {
+            const uint64_t n = !(p & 255) && hi - p >= 256 ? 256 : 8;
+            int clean;
+#ifdef __AVX2__
+            if (avx2 && n == 256) {
+                clean = marks_clean256(plat_win_dirty_table + p);
+            } else
+#endif
+            {
+                uint64_t bits = 0;
+                // PLAT_WIN_DIRTY_TABLE page-aligns the base.
+                const MarkWord *words = __builtin_assume_aligned(plat_win_dirty_table + p, sizeof(MarkWord));
+                for (uint64_t i = 0; i < n / sizeof *words; i++)
+                    bits |= __atomic_load_n(words + i, __ATOMIC_RELAXED);
+                clean = !bits;
+            }
+            if (profile) words_loaded += n / sizeof(MarkWord);
+            if (clean) {
                 if (profile) clean_pages += n;
                 p += n;
                 continue;

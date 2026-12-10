@@ -266,6 +266,10 @@ Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment) {
                    (unsigned long long)v->astc_images[1], v->astc_bytes[1] / 1048576.0);
     }
     im->dirty = 2;   // 2: new (a layout to set), then its texels
+    if (v->strict_import && v->host.written) {
+        vk_mem_import_drain_cpu(v);
+        vk_img_collect_image_marks(v, im);
+    }
     v->imgs[key] = im;
     img_track_unpinned(v, im);
     v->imgs_gen++;
@@ -303,8 +307,9 @@ template <class F> static void each_run_in_range(Vk *v, uint64_t addr, uint64_t 
                                [](const Vk::ImgRunSpan &s, uint64_t a) { return s.run->addr < a; });
     for (; it != v->img_run_spans.end() && it->run->addr < end; ++it) {
         const auto &r = *it->run;
-        const uint64_t a = std::max(addr, r.addr), e = std::min(end, r.addr + r.size);
-        if (a < e) fn(it->im, it->im->d.addr + r.offset + a - r.addr, e - a, a);
+        const uint64_t run_end = r.size > UINT64_MAX - r.addr ? UINT64_MAX : r.addr + r.size;
+        const uint64_t a = std::max(addr, r.addr), e = std::min(end, run_end);
+        if (a < e) fn(it->im, it->im->d.addr + r.offset + (a - r.addr), e - a, a, &r);
     }
 }
 
@@ -362,7 +367,7 @@ void vk_img_collect_image_marks(Vk *v, const Img *im) {
 
 void vk_img_in_range(Vk *v, uint64_t addr, uint64_t size, std::vector<Img *> &out) {
     each_in_range(v, addr, size, [&](Img *im) { out.push_back(im); });
-    each_run_in_range(v, addr, addr + size, [&](Img *im, uint64_t, uint64_t, uint64_t) {
+    each_run_in_range(v, addr, addr + size, [&](Img *im, uint64_t, uint64_t, uint64_t, const Img::Run *) {
         if (std::find(out.begin(), out.end(), im) == out.end()) out.push_back(im);
     });
 }
@@ -395,6 +400,17 @@ static const Img::Owned *find_owned(const Img *im, uint32_t level, uint32_t laye
 
 static bool owns_layer(const Img *im, uint32_t level, uint32_t layer) {
     return find_owned(im, level, layer) != nullptr;
+}
+
+bool vk_img_owns_all(const Img *im, uint32_t level, uint32_t first, uint32_t count) {
+    if (!count) return true;
+    if (im->d.target == 2) return owns_layer(im, level, 0);
+    if (count == 1) return owns_layer(im, level, first);
+    if (!im->owned || im->owned->size() < count) return false;
+    uint32_t found = 0;
+    for (const Img::Owned &sub : *im->owned)
+        if (sub.level == level && sub.layer >= first && sub.layer - first < count && ++found == count) return true;
+    return false;
 }
 
 static uint32_t storage_levels_in(const Img *im, uint64_t addr, uint64_t size) {
@@ -581,7 +597,8 @@ bool vk_img_mark_shader_overlaps(Vk *v, std::span<const Vk::TexelImageOverlap> o
     return sampled;
 }
 
-bool vk_img_mark_storage(Vk *v, uint64_t addr, uint64_t size, TextureRefreshCause cause, const Img *skip) {
+bool vk_img_mark_storage(Vk *v, uint64_t addr, uint64_t size, TextureRefreshCause cause, const Img *skip,
+                         bool page_granularity) {
     if (!size || size > UINT64_MAX - addr) return false;
     const uint64_t end = addr + size;
     const bool shader = v->strict_import && cause == TEX_SHADER;
@@ -593,17 +610,37 @@ bool vk_img_mark_storage(Vk *v, uint64_t addr, uint64_t size, TextureRefreshCaus
         }
     }
     bool sampled = false;
-    auto mark = [&](Img *im, uint64_t a, uint64_t n, uint64_t physical) {
+    auto mark = [&](Img *im, uint64_t a, uint64_t n, uint64_t physical, const Img::Run *run) {
         if (im == skip) return;
         uint32_t levels = storage_levels_in(im, a, n);
         if ((cause == TEX_CPU_MARK || cause == TEX_GPU_WRITE) && im->owned) {
             for (Img::Owned &own : *im->owned) {
                 LevelLayout L;
                 if (!level_layout(&im->d, own.level, &L)) continue;
-                const uint64_t sub = im->d.addr + (uint64_t)own.layer * im->d.layer_size + L.offset;
+                const uint64_t off = (uint64_t)own.layer * im->d.layer_size + L.offset;
+                const uint64_t sub = im->d.addr + off;
                 const uint64_t lo = std::max(sub, a), hi = std::min(sub + L.size, a + n);
                 if (lo >= hi) continue;
-                remember_storage_write(own, physical + lo - a, hi - lo);
+                if (cause == TEX_CPU_MARK && page_granularity) {
+                    // Record only wholly interior 4 KiB pages so neighbor writes on shared
+                    // boundary pages preserve GPU pixels. HOS texel writes materialize owners
+                    // first. Exact GPU buffer writes use TEX_GPU_WRITE without page granularity.
+                    uint64_t pa = sub, pn = L.size;
+                    if (run) {
+                        const uint64_t run_lo = std::max(off, run->offset);
+                        const uint64_t run_hi = std::min(off + L.size, run->offset + run->size);
+                        pa = run->addr + (run_lo - run->offset), pn = run_hi - run_lo;
+                    }
+                    const uint64_t pe = pn > UINT64_MAX - pa ? UINT64_MAX : pa + pn;
+                    const uint64_t full_lo = pa > UINT64_MAX - 4095ull ? UINT64_MAX : (pa + 4095ull) & ~4095ull;
+                    const uint64_t full_hi = pe & ~4095ull;
+                    const uint64_t mark_lo = std::max(full_lo, physical);
+                    const uint64_t mark_hi = std::min(full_hi, physical + n);
+                    if (mark_lo >= mark_hi) continue;
+                    remember_storage_write(own, mark_lo, mark_hi - mark_lo);
+                } else {
+                    remember_storage_write(own, physical + (lo - a), hi - lo);
+                }
                 if (!v->import_merge_pending) ++v->pool_dirty_gen;
                 v->import_merge_pending = sampled = true;
                 if (v->strict_import) v->import_images_pending = true;
@@ -634,10 +671,10 @@ bool vk_img_mark_storage(Vk *v, uint64_t addr, uint64_t size, TextureRefreshCaus
         const auto run_address = [](const Vk::ImgRunSpan &s) { return s.run->addr; };
         uint64_t lo = 0, hi = UINT64_MAX, candidates = 0, nodes = 0;
         const bool direct = shader_image_search(v->img_spans, v->img_span_ends, addr, end, lo, hi, candidates, nodes,
-            span_address, [&](const Vk::ImgSpan &s, uint64_t a, uint64_t b) { mark(s.im, a, b - a, a); });
+            span_address, [&](const Vk::ImgSpan &s, uint64_t a, uint64_t b) { mark(s.im, a, b - a, a, nullptr); });
         const bool split = shader_image_search(v->img_run_spans, v->img_run_ends, addr, end, lo, hi, candidates, nodes,
             run_address, [&](const Vk::ImgRunSpan &s, uint64_t a, uint64_t b) {
-                mark(s.im, s.im->d.addr + s.run->offset + a - s.run->addr, b - a, a);
+                mark(s.im, s.im->d.addr + s.run->offset + (a - s.run->addr), b - a, a, s.run);
             });
         if (!direct && !split) {
             if (v->img_gap_gen != v->imgs_gen) {
@@ -657,7 +694,7 @@ bool vk_img_mark_storage(Vk *v, uint64_t addr, uint64_t size, TextureRefreshCaus
             }
         }
     } else {
-        each_in_range(v, addr, size, [&](Img *im) { mark(im, addr, size, addr); });
+        each_in_range(v, addr, size, [&](Img *im) { mark(im, addr, size, addr, nullptr); });
         each_run_in_range(v, addr, end, mark);
     }
     return sampled;
@@ -937,17 +974,46 @@ static bool image_guest_storage(Vk *v, const Img *im, bool writeback = false) {
     });
 }
 
+bool vk_img_has_writable_storage(Vk *v, const Img *im) {
+    return image_guest_storage(v, im, true);
+}
+
 void vk_img_own_storage(Vk *v, Img *im, int level, uint32_t first, uint32_t count) {
     if (im->aspects != VK_IMAGE_ASPECT_COLOR_BIT || im->astc_bw || im->d.samples > 1 ||
-        (!im->owned && !image_guest_storage(v, im, true))) return;
+        (!im->owned && !vk_img_has_writable_storage(v, im))) return;
     const uint32_t levels = im->d.levels ? im->d.levels : 1;
     const uint32_t layers = im->d.target == 2 ? 1 : im->layers;
     if (first >= layers || (level >= 0 && (uint32_t)level >= levels)) return;
     const uint32_t last = first + std::min(count, layers - first);
+    const uint32_t level_first = level < 0 ? 0 : (uint32_t)level;
+    const uint32_t level_end = level < 0 ? levels : (uint32_t)level + 1;
+    if (v->strict_import && v->host.written) {
+        bool drained = false;
+        for (uint32_t l = level_first; l < level_end; ++l) {
+            LevelLayout L;
+            const bool have_layout = level_layout(&im->d, l, &L);
+            for (uint32_t layer = first; layer < last; ++layer) {
+                if (owns_layer(im, l, layer)) continue;
+                if (!drained) {
+                    // The image hazard blocks new fast-path copies. Drain copies admitted
+                    // in the previous epoch before consuming marks and installing owners.
+                    vk_mem_import_drain_cpu(v);
+                    drained = true;
+                }
+                if (!have_layout) continue;
+                const uint64_t off = (uint64_t)layer * im->d.layer_size + L.offset;
+                image_storage(im, off, L.size, [&](uint64_t a, uint64_t n) {
+                    const PoolBuf *p = vk_mem_find(v, a, n);
+                    if (p && p->cpu_visible && !p->no_cpu_write) vk_mem_collect_image_marks(v, a, n);
+                    return true;
+                });
+            }
+        }
+    }
     if (!im->owned) im->owned = std::make_unique<std::vector<Img::Owned>>();
     const uint64_t order = ++v->img_write_order;
     std::vector<Img *> hits;
-    for (uint32_t l = level < 0 ? 0 : (uint32_t)level; l < (level < 0 ? levels : (uint32_t)level + 1); ++l) {
+    for (uint32_t l = level_first; l < level_end; ++l) {
         LevelLayout L;
         const bool have_layout = v->strict_import && level_layout(&im->d, l, &L);
         for (uint32_t layer = first; layer < last; ++layer) {
@@ -2257,9 +2323,9 @@ void vk_img_import_texel_owners(Vk *v, std::vector<CgRange> &hits) {
 }
 
 bool vk_img_import_seed(Vk *v, std::vector<CgRange> ranges) {
-    // Unknown shader byte masks are safe once the full owned footprint is current.
+    // Raw buffer access needs current bytes from the full owned footprint.
     if (write_owned_storage(v, std::move(ranges))) return true;
-    vk_sync_failed(v, VK_ERROR_INITIALIZATION_FAILED, "imported shader output ownership");
+    vk_sync_failed(v, VK_ERROR_INITIALIZATION_FAILED, "imported image ownership seed");
     return false;
 }
 
@@ -2285,15 +2351,12 @@ bool vk_img_merge_pending(Vk *v) {
     }
 }
 
-// The CPU reads [addr, addr + size): every stale colour image there is copied into its storage, after the batch that
-// last drew it (not the whole queue), and is not stale any more. An image whose storage the CPU wrote since keeps the
-// CPU's bytes, which are newer (the earlier Orbitals port's vk_be_guest_read: TotK reused a grass map's storage for new
-// data and memcpy'd that on; copying the old image back first handed the copy stale bytes).
-void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size, CgRange *owned) {
+// Materialize stale colour images after their last GPU writer, preserving newer CPU bytes.
+bool vk_img_write_back(Vk *v, uint64_t addr, uint64_t size, CgRange *owned) {
     if (v->strict_import) {
-        if (!write_owned_storage(v, {{addr, size}}, true, owned))
-            vk_sync_failed(v, VK_ERROR_INITIALIZATION_FAILED, "image writeback");
-        return;
+        if (write_owned_storage(v, {{addr, size}}, true, owned)) return true;
+        vk_sync_failed(v, VK_ERROR_INITIALIZATION_FAILED, "image writeback");
+        return false;
     }
     std::vector<Img *> todo;
     uint64_t fence = 0;
@@ -2310,16 +2373,20 @@ void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size, CgRange *owned) {
         todo.push_back(im);
         if (im->wb_fence > fence) fence = im->wb_fence;
     }
-    if (todo.empty()) return;
-    if (vk_wait(v, fence, "image_writeback") != VK_SUCCESS) return;   // the newest batch that drew one of them
+    if (todo.empty()) return true;
+    if (vk_wait(v, fence, "image_writeback") != VK_SUCCESS) return false;
     std::vector<uint8_t> tmp;
+    bool success = true;
     for (Img *im : todo) {
         FormatInfo f = format_info(im->d.format);
         int is3d = im->d.target == 2, ok = 1;
         for (uint32_t l = 0; l < (im->d.levels ? im->d.levels : 1) && ok; l++) {
             if (l < 32 && !(im->gpu_levels >> l & 1)) continue;   // (a level the GPU never wrote is the storage's)
             LevelLayout L;
-            if (!level_layout(&im->d, l, &L)) break;
+            if (!level_layout(&im->d, l, &L)) {
+                ok = 0;
+                break;
+            }
             uint32_t nz = is3d ? L.d : im->layers;
             uint64_t row = (uint64_t)L.w * f.bpb, slice = row * L.h;
             tmp.resize(slice * nz);
@@ -2333,7 +2400,9 @@ void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size, CgRange *owned) {
                                              tmp.data(), row, slice);
         }
         if (ok) vk_img_write_back_forget(v, im);
+        else success = false;
     }
+    return success;
 }
 
 // The levels of an image (bits) whose texels cg_core_gpu_images gives and cg_core_restore_image takes, and their

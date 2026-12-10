@@ -1180,7 +1180,7 @@ uint64_t submit_nowait(CgCore *c);
 
 uint64_t execute_records(cg::Backend *be, cg::Bindless &bindless, uint64_t fence, cg::Programs *programs = nullptr,
                          cg::Batch *stats = nullptr, bool profile_import = false,
-                         VkResult expected = VK_SUCCESS);
+                         VkResult expected = VK_SUCCESS, const cg::VirtMap *virt = nullptr, bool *deferred = nullptr);
 
 enum class GeometryFailure { None, DescriptorStaging, IndexRecovery };
 
@@ -2732,12 +2732,19 @@ void shared_watch_attribution_test() {
     be->destroy(v);
 }
 
-uint64_t execute_records(cg::Backend *be, cg::Bindless &bindless, uint64_t fence, cg::Programs *programs, cg::Batch *stats, bool profile_import, VkResult expected) {
+uint64_t execute_records(cg::Backend *be, cg::Bindless &bindless, uint64_t fence, cg::Programs *programs,
+                         cg::Batch *stats, bool profile_import, VkResult expected, const cg::VirtMap *virt, bool *deferred) {
     cg_rec_end(&r.w);
     const void *recs[] = {r.buf};
-    const size_t sizes[] = {r.w.used};
+    size_t sizes[] = {r.w.used};
     cg::BuildEnv env{};
     env.bt = &bindless, env.no_hoist = 1, env.no_clear_fold = 1;
+    std::vector<std::vector<uint64_t>> rewritten;
+    if (virt) {
+        cg::VirtStats st{};
+        cg::virt_resolve_recs(*virt, recs, sizes, 1, &rewritten, &st);
+        env.virt = virt;
+    }
     std::vector<const cg::ProgramSummary *> summaries;
     uint64_t revision = 0;
     if (programs) {
@@ -2750,7 +2757,9 @@ uint64_t execute_records(cg::Backend *be, cg::Bindless &bindless, uint64_t fence
     cg::Batch batch{};
     batch.s = &schedule, batch.bt = &bindless, batch.fence = fence, batch.progs = programs;
     batch.sync = stats != nullptr, batch.profile_import = profile_import;
-    if (be->execute(be->self, batch)) be->drain_encode(be->self);
+    const bool queued = be->execute(be->self, batch);
+    if (queued) be->drain_encode(be->self);
+    if (deferred) *deferred = queued;
     T_EQ_U64(cg::vk_wait(static_cast<cg::Vk *>(be->self), fence, "test_records"), expected);
     if (stats) *stats = batch;
     return batch.draws_skipped;
@@ -7617,6 +7626,27 @@ void import_split_image_test() {
         T_EQ_U64(verify.texture_unchanged, 1);
         T_EQ_U64(cg::vk_cmd_submit(v, fence, true), VK_SUCCESS);
         v->batch = nullptr;
+
+        // A subresource can start mid-page in one run and own a full page in the next.
+        CgImage boundary = d;
+        boundary.addr += 8192 - 512;
+        boundary.height = 18;
+        boundary.size = boundary.layer_size = (uint64_t)boundary.stride * boundary.height;
+        auto *edge_owner = cg::vk_img_get(v, &boundary, 0);
+        T_CHECK(edge_owner && edge_owner->runs && edge_owner->runs->size() == 2);
+        if (edge_owner) {
+            T_CHECK(cg::vk_img_restore(v, &boundary, 1, px, boundary.size));
+            cg::vk_img_gpu_wrote(v, edge_owner, 0);
+            mark = A(4096);
+            cg::vk_mem_collect_image_marks(v, A(8192 - 512), 512);
+            T_CHECK(!mark && !v->import_merge_pending);
+            memset(mem + 32768, 0x68, 4096);
+            mark = A(32768);
+            T_CHECK(cg::vk_mem_upload(v, VK_NULL_HANDLE));
+            T_CHECK(!mark && !v->import_merge_pending && edge_owner->owned && edge_owner->owned->empty());
+            T_CHECK(!memcmp(mem + 8192 - 512, px, 512));
+            T_CHECK(std::all_of(mem + 32768, mem + 32768 + 4096, [](uint8_t b) { return b == 0x68; }));
+        }
     }
 
     CgImage astc{};
@@ -10366,6 +10396,630 @@ void vertex_binding_test() {
 
 }   // namespace
 
+namespace {
+
+struct StrictImageTest {
+    CgCoreConfig cfg{};
+    std::set<uint64_t> pages;
+    cg::Backend *be = nullptr;
+    cg::Vk *v = nullptr;
+    uint64_t fence = 0;
+
+    bool init(uint64_t addr = A(0), uint64_t size = MEM_BYTES) {
+        cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+        const CgCoreHost host{&pages, [](void *user, uint64_t addr, uint64_t size, uint64_t *out, uint64_t max) {
+            auto &marks = *static_cast<std::set<uint64_t> *>(user);
+            uint64_t n = 0;
+            for (auto it = marks.lower_bound(addr); it != marks.end() && *it < addr + size && n < max;)
+                out[n++] = *it, it = marks.erase(it);
+            return n;
+        }, quiet};
+        const char *why = nullptr;
+        be = cg::vk_backend_new(&cfg, &host, &why);
+        T_CHECK(be);
+        if (!be) return false;
+        v = static_cast<cg::Vk *>(be->self);
+        be->pool_add(v, addr, size, CG_POOL_CPU_VISIBLE, nullptr);
+        if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED) {
+            puts("t_core_vk: strict image ownership skipped (no host import)");
+            return false;
+        }
+        v->strict_import = v->incremental_writeback = true;
+        return true;
+    }
+
+    ~StrictImageTest() { if (be) be->destroy(v); }
+
+    void submit() {
+        T_EQ_U64(cg::vk_cmd_submit(v, ++fence, true), VK_SUCCESS);
+        T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+    }
+
+    void prepare(cg::Img *im) {
+        cg::vk_cmd_begin(v);
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im));
+        submit();
+    }
+
+    void clear(cg::Img *im, uint32_t level) {
+        cg::vk_cmd_begin(v);
+        const VkClearColorValue color{{1, 1, 1, 1}};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, 1};
+        cg::vkCmdClearColorImage(v->cur_cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &color, 1, &range);
+        cg::vk_img_gpu_wrote(v, im, level);
+        submit();
+    }
+};
+
+CgImage strict_linear_image(uint64_t addr, uint32_t width, uint32_t height, uint32_t depth = 1) {
+    CgImage d = image();
+    d.addr = addr, d.width = width, d.height = height, d.depth = depth, d.target = depth > 1 ? 2 : 1;
+    d.stride = width * 4, d.size = d.layer_size = (uint64_t)d.stride * height * depth;
+    return d;
+}
+
+uint8_t strict_image_pixel(cg::Vk *v, const CgImage &d, uint32_t level = 0, int z = 0) {
+    CgView view = whole();
+    view.base_level = level;
+    const CgRegion region{0, 0, z, 1, 1, 1};
+    uint8_t pixel[4]{};
+    T_CHECK(cg::vk_img_read(v, &d, &view, &region, pixel, 4, 4));
+    return pixel[0];
+}
+
+void core_read_into_owned_backing_test() {
+    T_EQ_U64(cg_core_write_back(nullptr, A(IMG_OFF), 4), 1);
+    CgCore *c = make(0, 0, CG_MEM_MIRROR);
+    T_CHECK(c);
+    if (!c) return;
+    const CgView view = whole();
+    const CgImage src = strict_linear_image(A(IMG_OFF), 8, 8);
+    for (bool interior : {false, true}) {
+        const CgImage dst = strict_linear_image(A(IMG_OFF + (interior ? 2 : 1) * 65536), 64, interior ? 48 : 2);
+        const uint64_t offset = interior ? 4096 : 0;
+        auto *out = (uint8_t *)(uintptr_t)(dst.addr + offset);
+        memset((void *)(uintptr_t)dst.addr, 0, dst.size);
+        r.start();
+        for (const CgImage &d : {src, dst}) {
+            auto *clear = r.put<CgRecClearImage>(CG_REC_CLEAR_IMAGE);
+            clear->img = d, clear->view = view, clear->r = {0, 0, 0, (int)d.width, (int)d.height, 1};
+            clear->mask = 0xf;
+            clear->c.f[d.addr == src.addr ? 0 : 1] = 1;
+            clear->c.f[3] = 1;
+        }
+        submit(c);
+        T_EQ_U64(out[5], 0);
+#ifndef __PROSPERO__
+        const auto create_buffer = cg::vkCreateBuffer;
+        cg::vkCreateBuffer = [](VkDevice, const VkBufferCreateInfo *, const VkAllocationCallbacks *, VkBuffer *) {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        const int failed = cg_core_write_back(c, dst.addr + offset, 4);
+        cg::vkCreateBuffer = create_buffer;
+        T_EQ_U64(failed, 0);
+        T_CHECK(!cg_core_fence_failed(c, 0));
+#endif
+        T_EQ_U64(cg_core_write_back(c, dst.addr + offset, 4), 1);
+        const CgRegion pixel{0, 0, 0, 1, 1, 1};
+        T_CHECK(cg_core_read_image(c, &src, &view, &pixel, out, 4, 4));
+        cg_core_written(c, dst.addr + offset, 4);
+        T_EQ_U64(cg_core_write_back(c, dst.addr, dst.size), 1);
+        const uint8_t expected[]{255, 0, 0, 255, 0, 255, 0, 255};
+        T_CHECK(!memcmp(out, expected, sizeof expected));
+    }
+    cg_core_destroy(c);
+}
+
+void strict_writeback_result_test() {
+    StrictImageTest t;
+    if (!t.init()) return;
+    const CgImage d = strict_linear_image(A(IMG_OFF), 8, 8);
+    auto *im = cg::vk_img_get(t.v, &d, 0);
+    T_CHECK(im);
+    if (!im) return;
+    t.prepare(im);
+    t.clear(im, 0);
+    T_CHECK(cg::vk_img_write_back(t.v, d.addr, 4));
+    T_CHECK(!cg::vk_img_import_has_owner(t.v, d.addr, d.size));
+
+    // A readback in a recording pass cannot cut its writer until the pass ends.
+    cg::vk_cmd_begin(t.v);
+    cg::vk_mem_readback_fill(t.v, d.addr, 4, 0x32323232, t.fence + 1);
+    t.v->cur_in_pass = true;
+    T_EQ_U64(t.be->write_back(t.v, d.addr, 4), 0);
+    T_CHECK(!cg::vk_submit_terminal(t.v));
+    t.v->cur_in_pass = false;
+    t.submit();
+    T_EQ_U64(t.be->write_back(t.v, d.addr, 4), 1);
+    T_EQ_U64(*(const uint8_t *)(uintptr_t)d.addr, 0x32);
+}
+
+void strict_attachment_load_drain_test(bool partial_clear) {
+    StrictImageTest t;
+    if (!t.init()) return;
+    const CgImage d = strict_linear_image(A(IMG_OFF), 64, partial_clear ? 64 : 16);
+    const CgImage small = strict_linear_image(A(IMG_OFF + 65536), 32, 32);
+    const int preserved_x = partial_clear ? 32 : 1;
+    auto *bytes = (uint8_t *)(uintptr_t)d.addr;
+    memset(bytes, 0, d.size);
+    auto *im = cg::vk_img_get(t.v, &d, 1);
+    T_CHECK(im);
+    if (!im) return;
+    t.prepare(im);
+    T_CHECK(!im->dirty && !im->wb_stale && !im->owned);
+    if (partial_clear) {
+        // Image creation itself drains CPU copies, so prepare both attachments before admitting one.
+        memset((void *)(uintptr_t)small.addr, 0, small.size);
+        auto *other = cg::vk_img_get(t.v, &small, 1);
+        T_CHECK(other);
+        if (!other) return;
+        t.prepare(other);
+    }
+
+    // Initialize the encoder's fallback image before the test copy enters its epoch.
+    cg::Bindless bt;
+    cg::Batch warmup{};
+    r.start();
+    T_EQ_U64(execute_records(t.be, bt, ++t.fence, nullptr, &warmup), 0);
+
+    r.start();
+    const CgView view = whole();
+    auto *target = r.put<CgRecTargets>(CG_REC_TARGETS);
+    target->ncolor = 1, target->has_color[0] = 1, target->color[0] = d, target->color_view[0] = view;
+    if (partial_clear) {
+        target->ncolor = 2, target->has_color[1] = 1;
+        target->color[1] = small;
+        target->color_view[1] = view;
+    }
+    auto *scissor = r.put<CgRecScissors>(CG_REC_SCISSORS);
+    scissor->n = 1, scissor->r[0][2] = partial_clear ? d.width : 1, scissor->r[0][3] = partial_clear ? d.height : 1;
+    auto *clear = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    clear->mask = 0xf, clear->c.f[0] = clear->c.f[3] = 1;
+
+    cg_rec_end(&r.w);
+    const void *recs[] = {r.buf};
+    const size_t sizes[] = {r.w.used};
+    cg::BuildEnv env{};
+    env.bt = &bt, env.no_hoist = 1, env.no_clear_fold = 1;
+    cg::BuildState state;
+    cg::Schedule schedule;
+    cg::build_passes(env, &state, recs, sizes, 1, &schedule);
+    T_EQ_U64(schedule.passes.size(), 1);
+    if (schedule.passes.size() != 1) return;
+    T_EQ_U64(schedule.passes[0].load[0], partial_clear ? cg::LOAD_CLEAR : cg::LOAD_LOAD);
+    if (partial_clear) {
+        T_EQ_U64(schedule.passes[0].w, 32);
+        T_EQ_U64(schedule.passes[0].h, 32);
+    }
+
+    // Hold a CPU copy in the previous epoch until the attachment publishes its hazard.
+    const uint64_t epoch = cg::vk_mem_import_begin(t.v);
+    std::atomic<bool> finished{false};
+    std::thread cpu([&] {
+        while (t.v->import_epoch.load() == epoch && !finished.load()) plat_yield();
+        if (!finished.load()) {
+            memset(bytes + preserved_x * 4, 0x65, 4);
+            t.pages.insert(d.addr);
+        }
+        cg::vk_mem_import_end(t.v, epoch);
+    });
+    cg::Batch batch{};
+    batch.s = &schedule, batch.bt = &bt, batch.fence = ++t.fence, batch.sync = 1;
+    if (t.be->execute(t.v, batch)) t.be->drain_encode(t.v);
+    T_EQ_U64(cg::vk_wait(t.v, t.fence, "test_attachment_load_drain"), VK_SUCCESS);
+    T_EQ_U64(batch.draws_skipped, 0);
+    finished = true;
+    cpu.join();
+    T_CHECK(t.pages.empty() && cg::vk_img_owns_all(im, 0, 0, 1));
+    uint8_t pixels[8]{};
+    const CgRegion pair{preserved_x - 1, 0, 0, 2, 1, 1};
+    T_CHECK(cg::vk_img_read(t.v, &d, &view, &pair, pixels, sizeof pixels, sizeof pixels));
+    const uint8_t expected[]{255, 0, 0, 255, 0x65, 0x65, 0x65, 0x65};
+    T_CHECK(!memcmp(pixels, expected, sizeof pixels));
+}
+
+void strict_pre_own_dirty_mark_test() {
+    StrictImageTest t;
+    if (!t.init()) return;
+    for (uint32_t depth : {1u, 4u}) {
+        // The first page is fully within the new owner. Its last page is shared.
+        const CgImage d = strict_linear_image(A(IMG_OFF + depth * 65536), 64, 17, depth);
+        const uint64_t shared = (d.addr + d.size) & ~4095ull;
+        const CgImage neighbor = strict_linear_image(d.addr + d.size, 4, 4);
+        memset((void *)(uintptr_t)d.addr, 0, d.size);
+        memset((void *)(uintptr_t)neighbor.addr, 0, neighbor.size);
+        auto *other = cg::vk_img_get(t.v, &neighbor, 0);
+        T_CHECK(other);
+        if (!other) return;
+        t.prepare(other);
+
+        memset((void *)(uintptr_t)neighbor.addr, 0x51, neighbor.size);
+        t.pages = {d.addr, shared};
+        auto *im = cg::vk_img_get(t.v, &d, 0);
+        T_CHECK(im && t.pages.empty() && other->dirty);
+        if (!im) return;
+        t.prepare(other);
+        t.prepare(im);
+
+        memset((void *)(uintptr_t)neighbor.addr, 0x72, neighbor.size);
+        t.pages = {d.addr, shared};
+        t.clear(im, 0);
+        T_CHECK(t.pages.empty() && other->dirty);
+        T_CHECK(cg::vk_mem_upload(t.v, VK_NULL_HANDLE));
+        T_CHECK(im->owned && im->owned->size() == 1 && !im->owned->front().changed);
+        T_EQ_U64(strict_image_pixel(t.v, d, 0, depth - 1), 255);
+        T_CHECK(*(uint8_t *)(uintptr_t)d.addr == 0);
+        t.prepare(other);
+        T_EQ_U64(strict_image_pixel(t.v, neighbor), 0x72);
+    }
+}
+
+void strict_shared_page_cpu_mark_test() {
+    StrictImageTest t;
+    if (!t.init()) return;
+    cg::Vk *v = t.v;
+    const uint64_t page = A(IMG_OFF);
+    CgImage small = strict_linear_image(page, 1, 1);
+    small.linear = 0, small.format = 0x2e, small.size = small.layer_size = 512;   // RGBA32F
+    const CgImage neighbor = strict_linear_image(page + small.size, 4, 4);
+    memset((void *)(uintptr_t)page, 0, 4096);
+    auto *im = cg::vk_img_get(v, &small, 0);
+    auto *other = cg::vk_img_get(v, &neighbor, 0);
+    T_CHECK(im && other);
+    if (!im || !other) return;
+    t.prepare(im);
+    t.prepare(other);
+    t.clear(im, 0);
+    memset((void *)(uintptr_t)neighbor.addr, 0x67, neighbor.size);
+    t.pages.insert(page);
+    cg::vk_mem_collect_image_marks(v, neighbor.addr, neighbor.size);
+    T_CHECK(other->dirty && !im->dirty && !v->import_merge_pending);
+    T_CHECK(im->owned && im->owned->size() == 1 && !im->owned->front().changed);
+    T_CHECK(cg::vk_mem_upload(v, VK_NULL_HANDLE));
+    t.prepare(other);
+    T_EQ_U64(strict_image_pixel(v, neighbor), 0x67);
+
+    const CgView view = whole();
+    const CgRegion pixel{0, 0, 0, 1, 1, 1};
+    float rgba[4]{};
+    T_CHECK(cg::vk_img_read(v, &small, &view, &pixel, (uint8_t *)rgba, sizeof rgba, sizeof rgba));
+    T_CHECK(rgba[0] == 1 && rgba[3] == 1);
+
+    // Flush and texel-span notifications can cover bytes the CPU did not write.
+    for (bool texels : {false, true}) {
+        t.clear(im, 0);
+        const float red = 0.25f;
+        memcpy((void *)(uintptr_t)page, &red, sizeof red);
+        if (texels) v->host_texels.push_back({page, small.size});
+        else t.be->written(v, page, small.size, false);
+        T_CHECK(cg::vk_mem_upload(v, VK_NULL_HANDLE));
+        T_CHECK(im->owned && im->owned->size() == 1 && !im->owned->front().changed);
+        T_CHECK(!v->import_merge_pending);
+        T_CHECK(cg::vk_img_read(v, &small, &view, &pixel, (uint8_t *)rgba, sizeof rgba, sizeof rgba));
+        T_CHECK(rgba[0] == 1 && rgba[1] == 1 && rgba[2] == 1 && rgba[3] == 1);
+    }
+
+    // Exact buffer writes merge only the bytes supplied by the writer.
+    for (auto cause : {cg::TEX_GPU_WRITE, cg::TEX_CPU_MARK}) {
+        t.clear(im, 0);
+        const float red = 0.25f;
+        memcpy((void *)(uintptr_t)page, &red, sizeof red);
+        T_CHECK(cg::vk_img_mark_storage(v, page, sizeof red, cause, nullptr, false));
+        T_CHECK(im->owned && !im->owned->empty() && im->owned->front().changed);
+        if (im->owned && !im->owned->empty()) {
+            const auto &changed = im->owned->front().changed;
+            T_CHECK(changed && changed->size() == 1 && changed->front().addr == page &&
+                    changed->front().size == sizeof red);
+        }
+        T_CHECK(cg::vk_mem_upload(v, VK_NULL_HANDLE));
+        T_CHECK(im->owned && im->owned->empty() && !v->import_merge_pending);
+        memcpy(rgba, (void *)(uintptr_t)page, sizeof rgba);
+        T_CHECK(rgba[0] == red && rgba[1] == 1 && rgba[2] == 1 && rgba[3] == 1);
+    }
+
+    CgImage mips = strict_linear_image(page + 65536, 16, 16);
+    mips.linear = 0, mips.levels = 3;
+    cg::LevelLayout top{}, tail{};
+    T_CHECK(cg::level_layout(&mips, 0, &top) && cg::level_layout(&mips, 2, &tail));
+    mips.size = mips.layer_size = tail.offset + tail.size;
+    T_CHECK(mips.size <= 4096);
+    memset((void *)(uintptr_t)mips.addr, 0, mips.size);
+    auto *mip_im = cg::vk_img_get(v, &mips, 0);
+    T_CHECK(mip_im);
+    if (!mip_im) return;
+    t.prepare(mip_im);
+    t.clear(mip_im, 1);
+    t.clear(mip_im, 2);
+    memset((void *)(uintptr_t)mips.addr, 0x49, top.size);
+    t.pages.insert(mips.addr);
+    T_CHECK(cg::vk_mem_upload(v, VK_NULL_HANDLE));
+    T_EQ_U64(mip_im->dirty_levels, 1);
+    T_CHECK(mip_im->owned && mip_im->owned->size() == 2);
+    t.prepare(mip_im);
+    T_EQ_U64(strict_image_pixel(v, mips), 0x49);
+    T_EQ_U64(strict_image_pixel(v, mips, 1), 255);
+    T_EQ_U64(strict_image_pixel(v, mips, 2), 255);
+
+    for (uint64_t offset : {0u, 512u}) {
+        const uint64_t base = page + (offset ? 3 : 2) * 65536;
+        const CgImage large = strict_linear_image(base + offset, 64, 48);
+        auto *bytes = (uint8_t *)(uintptr_t)large.addr;
+        memset(bytes, 0, large.size);
+        auto *owner = cg::vk_img_get(v, &large, 0);
+        T_CHECK(owner);
+        if (!owner) return;
+        t.prepare(owner);
+        t.clear(owner, 0);
+        if (offset) {
+            t.pages.insert(base);
+            cg::vk_mem_collect_image_marks(v, large.addr, large.size);
+            T_CHECK(!v->import_merge_pending && owner->owned && !owner->owned->empty() &&
+                    !owner->owned->front().changed);
+        }
+        memset((void *)(uintptr_t)(base + 4096), 0x83, 4096);
+        t.pages.insert(base + 4096);
+        cg::vk_mem_collect_image_marks(v, large.addr, large.size);
+        T_CHECK(v->import_merge_pending && owner->owned && owner->owned->size() == 1);
+        if (owner->owned && !owner->owned->empty()) {
+            const auto &changed = owner->owned->front().changed;
+            T_CHECK(changed && changed->size() == 1 && changed->front().addr == base + 4096 &&
+                    changed->front().size == 4096);
+        }
+        T_CHECK(cg::vk_mem_upload(v, VK_NULL_HANDLE));
+        T_CHECK(!v->import_merge_pending && owner->owned && owner->owned->empty());
+        const uint8_t *start = bytes, *interior = start + 4096 - offset;
+        T_CHECK(std::all_of(start, interior, [](uint8_t b) { return b == 0xff; }));
+        T_CHECK(std::all_of(interior, interior + 4096, [](uint8_t b) { return b == 0x83; }));
+        T_CHECK(std::all_of(interior + 4096, start + large.size, [](uint8_t b) { return b == 0xff; }));
+    }
+}
+
+void strict_image_range_limits_test() {
+    StrictImageTest t;
+    if (!t.init()) return;
+    const uint64_t last_page = UINT64_MAX & ~4095ull;
+    t.pages = {last_page - 4096, last_page};
+    cg::vk_mem_collect_image_marks(t.v, last_page - 8192, 16384);
+    T_EQ_U64(t.pages.size(), 2);
+    cg::vk_mem_collect_image_marks(t.v, last_page - (2 << 20), (2 << 20) + 64);
+    T_CHECK(t.pages.empty());
+
+    const CgImage d = strict_linear_image(A(IMG_OFF), 8, 8);
+    auto *im = cg::vk_img_get(t.v, &d, 0);
+    T_CHECK(im);
+    if (!im) return;
+    t.prepare(im);
+    t.clear(im, 0);
+    const uint64_t high = cg::Vk::WB_LIMIT;
+    // Move the indexed image above the bitmap limit to test the owner lookup.
+    im->d.addr = high;
+    ++t.v->imgs_gen;
+    T_CHECK(!cg::vk_may_write_back(t.v, high, d.size));
+    T_CHECK(cg::vk_img_import_has_owner(t.v, high, d.size));
+    T_CHECK(!cg::vk_img_import_has_owner(t.v, high, UINT64_MAX));
+    im->d.addr = d.addr;
+    ++t.v->imgs_gen;
+}
+
+void strict_partial_copy_drain_test(bool image_source) {
+    StrictImageTest t;
+    if (!t.init()) return;
+    const CgImage source = strict_linear_image(A(IMG_OFF), 8, 8);
+    const CgImage d = strict_linear_image(source.addr + (image_source ? source.size : 0), 8, 8);
+    auto *bytes = (uint8_t *)(uintptr_t)d.addr;
+    memset(bytes, 0, d.size);
+    auto *im = cg::vk_img_get(t.v, &d, 0);
+    T_CHECK(im);
+    if (!im) return;
+    t.prepare(im);
+    cg::Img *si = nullptr;
+    if (image_source) {
+        memset((void *)(uintptr_t)source.addr, 0, source.size);
+        si = cg::vk_img_get(t.v, &source, 0);
+        T_CHECK(si);
+        if (!si) return;
+        t.prepare(si);
+    }
+
+    cg::Bindless bt;
+    cg::Batch batch{};
+    r.start();
+    execute_records(t.be, bt, ++t.fence, nullptr, &batch);
+    T_CHECK(!im->dirty && !im->wb_stale && !im->owned);
+    if (si) T_CHECK(!si->dirty && !si->wb_stale && !si->owned);
+
+    const CgView view = whole();
+    const uint8_t red[]{255, 0, 0, 255};
+    r.start();
+    if (image_source) {
+        auto *copy = r.put<CgRecCopyImage>(CG_REC_COPY_I2I);
+        copy->src = source, copy->sv = view, copy->sr = {7, 7, 0, 1, 1, 1};
+        copy->dst = d, copy->dv = view, copy->dr = {0, 0, 0, 1, 1, 1};
+    } else {
+        const uint64_t src = A(IMG_OFF + 65536);
+        memcpy((void *)(uintptr_t)src, red, sizeof red);
+        auto *copy = r.put<CgRecCopyBufImage>(CG_REC_COPY_B2I);
+        copy->img = d, copy->view = view, copy->r = {0, 0, 0, 1, 1, 1}, copy->buf = src;
+    }
+
+    // Release the admitted CPU copy when the destination drains its epoch.
+    const uint64_t epoch = cg::vk_mem_import_begin(t.v);
+    std::atomic<bool> finished{false};
+    std::thread cpu([&] {
+        while (t.v->import_epoch.load() == epoch && !finished.load()) plat_yield();
+        if (!finished.load()) {
+            if (image_source) {
+                const uint8_t update[]{255, 0, 0, 255, 0x53, 0x53, 0x53, 0x53, 0x65, 0x65, 0x65, 0x65};
+                memcpy(bytes - sizeof red, update, sizeof update);
+            } else {
+                memset(bytes + 4, 0x65, 4);
+            }
+            t.pages.insert(d.addr & ~4095ull);
+        }
+        cg::vk_mem_import_end(t.v, epoch);
+    });
+    execute_records(t.be, bt, ++t.fence, nullptr, &batch);
+    finished = true;
+    cpu.join();
+    T_CHECK(t.pages.empty() && cg::vk_img_owns_all(im, 0, 0, 1));
+    uint8_t pixels[8]{};
+    const CgRegion pair{0, 0, 0, 2, 1, 1};
+    T_CHECK(cg::vk_img_read(t.v, &d, &view, &pair, pixels, sizeof pixels, sizeof pixels));
+    const uint8_t expected[]{255, 0, 0, 255, 0x65, 0x65, 0x65, 0x65};
+    T_CHECK(!memcmp(pixels, expected, sizeof pixels));
+}
+
+void strict_copy_source_seed_test() {
+    cg::VirtMap map;
+    StrictImageTest t;
+    const uint64_t base = (uintptr_t)mirror_guest_memory(65536);
+    if (!base || !t.init(base, 65536)) return;
+    const CgImage src = strict_linear_image(base, 8, 8);
+    const CgImage dst = strict_linear_image(base + 8192, 8, 8);
+    const CgRegion region{0, 0, 0, 8, 8, 1};
+    cg::Bindless bt;
+    for (bool to_image : {false, true}) {
+        memset((void *)(uintptr_t)base, 0, 65536);
+        r.start();
+        auto *clear = r.put<CgRecClearImage>(CG_REC_CLEAR_IMAGE);
+        clear->img = src, clear->view = whole(), clear->r = region, clear->mask = 0xf;
+        for (float &value : clear->c.f) value = 1;
+        if (to_image) {
+            auto *copy = r.put<CgRecCopyBufImage>(CG_REC_COPY_B2I);
+            copy->img = dst, copy->view = whole(), copy->r = region;
+            copy->buf = src.addr, copy->row_stride = src.stride, copy->img_stride = src.size;
+        } else {
+            auto *copy = r.put<CgRecCopyBuf>(CG_REC_COPY_BUF);
+            copy->src = src.addr, copy->dst = dst.addr, copy->size = src.size;
+        }
+        cg::Batch batch{};
+        execute_records(t.be, bt, ++t.fence, nullptr, &batch);
+        const std::vector<uint8_t> expected(src.size, 255);
+        T_CHECK(!memcmp((void *)(uintptr_t)src.addr, expected.data(), expected.size()));
+        if (to_image) {
+            const CgView view = whole();
+            std::vector<uint8_t> pixels(dst.size);
+            T_CHECK(cg::vk_img_read(t.v, &dst, &view, &region, pixels.data(), dst.stride, dst.size));
+            T_CHECK(pixels == expected);
+        } else {
+            T_CHECK(cg::vk_mem_import_cpu_access(t.v, dst.addr, dst.size, false));
+            T_CHECK(!memcmp((void *)(uintptr_t)dst.addr, expected.data(), expected.size()));
+        }
+    }
+
+    constexpr uint64_t va = 0x6f00000000ull;
+    const CgImage first = strict_linear_image(base, 64, 16);
+    const CgImage second = strict_linear_image(base + 16384, 64, 16);
+    const CgImage target = strict_linear_image(base + 32768, 64, 32);
+    map.pool_add(va, target.size, CG_POOL_VIRTUAL);
+    map.map({va, first.addr, first.size});
+    map.map({va + first.size, second.addr, second.size});
+    t.be->pool_map(t.v, &map, va, target.size);
+    memset((void *)(uintptr_t)base, 0, 65536);
+    auto *target_image = cg::vk_img_get(t.v, &target, 0);
+    T_CHECK(target_image);
+    if (!target_image) return;
+    t.prepare(target_image);
+    const CgImage sources[]{first, second};
+    const uint8_t colors[][4]{{255, 0, 0, 255}, {0, 255, 0, 255}};
+    r.start();
+    for (int i = 0; i < 2; ++i) {
+        auto *clear = r.put<CgRecClearImage>(CG_REC_CLEAR_IMAGE);
+        clear->img = sources[i], clear->view = whole(), clear->r = {0, 0, 0, 64, 16, 1}, clear->mask = 0xf;
+        clear->c.f[i] = clear->c.f[3] = 1;
+    }
+    auto *copy = r.put<CgRecCopyBufImage>(CG_REC_COPY_B2I);
+    copy->img = target, copy->view = whole(), copy->r = {0, 0, 0, 64, 32, 1};
+    copy->buf = va, copy->row_stride = target.stride, copy->img_stride = target.size;
+    cg::Batch batch{};
+    execute_records(t.be, bt, ++t.fence, nullptr, &batch, false, VK_SUCCESS, &map);
+    T_CHECK(cg::vk_img_import_has_owner(t.v, target.addr, target.size));
+    const CgView view = whole();
+    for (int i = 0; i < 2; ++i) {
+        const CgImage &src = sources[i];
+        const auto *bytes = (const uint8_t *)(uintptr_t)src.addr;
+        T_CHECK(!cg::vk_img_import_has_owner(t.v, src.addr, src.size));
+        std::vector<uint8_t> expected(src.size);
+        for (size_t off = 0; off < expected.size(); off += sizeof colors[i])
+            memcpy(expected.data() + off, colors[i], sizeof colors[i]);
+        T_CHECK(!memcmp(bytes, expected.data(), expected.size()));
+        uint8_t pixel[4]{};
+        const CgRegion region{0, i * 16, 0, 1, 1, 1};
+        T_CHECK(cg::vk_img_read(t.v, &target, &view, &region, pixel, sizeof pixel, sizeof pixel));
+        T_CHECK(!memcmp(pixel, colors[i], sizeof pixel));
+    }
+}
+
+#ifndef __PROSPERO__
+void deferred_split_copy_test(bool adjacent) {
+    constexpr uint64_t va = 0x6f00000000ull, page = 4096, ring = 1024;
+    constexpr uint32_t width = 32, height = 32, layers = 2, tight = width * 4;
+    constexpr uint32_t row = tight + 4, slice = row * height + 1;
+    const uint64_t second_off = adjacent ? page : 2 * page;
+    const uint64_t second = A(second_off);
+    cg::VirtMap map;
+    map.pool_add(va, 3 * page, CG_POOL_VIRTUAL);
+    map.map({va, A(0), page});
+    map.map({va + page, second, 2 * page});
+    if (adjacent) T_EQ_U64(map.resolve(va, 3 * page), A(0));
+
+    const char *env = getenv("CG_VK_ASYNC_ENCODE");
+    const bool had_env = env != nullptr;
+    const std::string saved = had_env ? env : "";
+    set_env("CG_VK_ASYNC_ENCODE", "1");
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
+    const CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    set_env("CG_VK_ASYNC_ENCODE", had_env ? saved.c_str() : nullptr);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    T_CHECK(v->async_encode);
+    std::vector<uint8_t> expected(layers * height * tight);
+    for (uint32_t z = 0; z < layers; ++z) {
+        for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t x = 0; x < tight; ++x) {
+                const uint64_t offset = z * slice + y * row + x;
+                const uint8_t value = (uint8_t)(83 * z + 11 * y + x);
+                expected[(z * height + y) * tight + x] = value;
+                mem[offset < page ? offset : second_off + offset - page] = value;
+            }
+        }
+    }
+    be->pool_add(v, A(0), page, CG_POOL_CPU_VISIBLE, nullptr);
+    be->pool_add(v, second, 2 * page, CG_POOL_CPU_VISIBLE, nullptr);
+    be->pool_map(v, &map, va, 3 * page);
+    for (const uint64_t addr : {A(0), second}) {
+        const cg::PoolBuf *p = cg::vk_mem_find(v, addr, 1);
+        T_CHECK(p && p->cpu_visible && !p->buf && p->need_full);
+    }
+
+    v->staging_size = ring;
+    v->staging_fast = false;
+    CgImage d = strict_linear_image(A(IMG_OFF), width, height);
+    d.target = 4, d.depth = d.layers = layers, d.size *= layers;
+    const CgView view = whole();
+    const CgRegion region{0, 0, 0, width, height, layers};
+    r.start();
+    auto *copy = r.put<CgRecCopyBufImage>(CG_REC_COPY_B2I);
+    copy->img = d, copy->view = view, copy->r = region;
+    copy->buf = va, copy->row_stride = row, copy->img_stride = slice;
+    T_CHECK(cg::buffer_image_footprint(*copy, cg::format_info(d.format)).bytes > ring);
+    cg::Bindless bt;
+    bool deferred = false;
+    execute_records(be, bt, 1, nullptr, nullptr, false, VK_SUCCESS, &map, &deferred);
+    T_CHECK(deferred);
+    std::vector<uint8_t> pixels(expected.size());
+    T_CHECK(cg::vk_img_read(v, &d, &view, &region, pixels.data(), tight, height * tight));
+    T_CHECK(pixels == expected);
+    be->destroy(v);
+}
+#endif
+
+}   // namespace
+
 void import_eager_ready_sweep_test() {
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
@@ -10598,6 +11252,7 @@ void import_bc_writeback_full_extent_test() {
 
 void import_pending_and_merge_rearm_test() {
     struct CascadeWritten {
+        cg::Vk *v = nullptr;
         uint64_t trigger_addr = 0;
         uint64_t cascade_addr = 0;
         bool armed = false;
@@ -10609,9 +11264,13 @@ void import_pending_and_merge_rearm_test() {
         [](void *u, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) -> uint64_t {
             auto *c = static_cast<CascadeWritten *>(u);
             if (!c->armed || !max) return 0;
-            if (addr <= c->trigger_addr && c->trigger_addr < addr + size) {
+            const uint64_t page = c->cascade_addr & ~4095ull;
+            if (addr <= c->trigger_addr && c->trigger_addr - addr < size && page >= addr && page - addr < size) {
                 c->armed = false;
-                pages[0] = c->cascade_addr & ~4095ull;
+                // Simulate an exact write to the other owner alongside the shared-page mark.
+                memset((void *)(uintptr_t)c->cascade_addr, 0x88, 16);
+                cg::vk_img_mark_storage(c->v, c->cascade_addr, 16, cg::TEX_CPU_MARK);
+                pages[0] = page;
                 return 1;
             }
             return 0;
@@ -10629,6 +11288,7 @@ void import_pending_and_merge_rearm_test() {
     }
     v->strict_import = v->incremental_writeback = true;
     v->eager_ready_images = false;
+    cascade.v = v;
     CgImage img = image(), img2 = image(), alias2 = image();
     img.addr += 2 * 65536;
     img.width = img.height = 16, img.stride = 64, img.size = img.layer_size = 1024;
@@ -11310,6 +11970,20 @@ int main(int argc, char **argv) {
         import_async_order_test();
         writeback_granules_test();
         import_image_mark_fanout_test();
+        core_read_into_owned_backing_test();
+        strict_writeback_result_test();
+        strict_attachment_load_drain_test(false);
+        strict_attachment_load_drain_test(true);
+        strict_pre_own_dirty_mark_test();
+        strict_shared_page_cpu_mark_test();
+        strict_image_range_limits_test();
+        strict_partial_copy_drain_test(false);
+        strict_partial_copy_drain_test(true);
+#ifndef __PROSPERO__
+        deferred_split_copy_test(false);
+        deferred_split_copy_test(true);
+#endif
+        strict_copy_source_seed_test();
         import_standin_descriptor_test();
         import_copy_coverage_test();
         import_coarse_ledger_test();
@@ -11476,6 +12150,20 @@ int main(int argc, char **argv) {
     invalidate_readback_part_test();
     writeback_granules_test();
     import_image_mark_fanout_test();
+    core_read_into_owned_backing_test();
+    strict_writeback_result_test();
+    strict_attachment_load_drain_test(false);
+    strict_attachment_load_drain_test(true);
+    strict_pre_own_dirty_mark_test();
+    strict_shared_page_cpu_mark_test();
+    strict_image_range_limits_test();
+    strict_partial_copy_drain_test(false);
+    strict_partial_copy_drain_test(true);
+#ifndef __PROSPERO__
+    deferred_split_copy_test(false);
+    deferred_split_copy_test(true);
+#endif
+    strict_copy_source_seed_test();
     import_standin_descriptor_test();
     import_copy_coverage_test();
     import_coarse_ledger_test();

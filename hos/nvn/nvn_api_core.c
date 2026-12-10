@@ -20,6 +20,7 @@
 #include "hitch_trace.h"
 #include "host.h"
 #include "nvn_api.h"
+#include "nvn_int.h"
 #include "nvn_pool_index.h"
 #include "platform.h"
 
@@ -59,6 +60,23 @@ int nvn_origin_upper_left(void) { return __atomic_load_n(&origin_upper_left, __A
 
 void nvn_guest_written(uint64_t addr, uint64_t size) {
     if (size) gfx_backend()->guest_written(addr, size);
+}
+
+void nvn_copy_guest_storage(void *dst, const void *src, uint64_t size) {
+    const int token = plat_mirror_prewrite(dst, size);
+    memcpy(dst, src, (size_t)size);
+    if (token || __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE))
+        plat_mirror_native_end(token, dst, size);
+    else hos_mark_guest_write((uintptr_t)dst, size);
+}
+
+int nvn_guest_copy_bytes(void *dst, const void *src, uint64_t size) {
+    if (!size) return 1;
+    const GfxBackend *b = gfx_backend();
+    if (b->guest_copy_bytes) return b->guest_copy_bytes(dst, src, size);
+    nvn_copy_guest_storage(dst, src, size);
+    nvn_guest_written((uintptr_t)dst, size);
+    return 1;
 }
 
 static inline __attribute__((always_inline)) void guest_memmove(uint64_t dst, uint64_t src, uint64_t n) {

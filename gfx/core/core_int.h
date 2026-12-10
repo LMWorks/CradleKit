@@ -631,7 +631,7 @@ struct Backend {
     void (*written)(void *self, uint64_t addr, uint64_t size, bool texels);
     void (*mirror_stats)(void *self, uint64_t *ranges, uint64_t *untracked);
     void (*memory_changing)(void *self, uint64_t addr, uint64_t size);   // NULL: nothing kept over guest pages
-    void (*write_back)(void *self, uint64_t addr, uint64_t size);
+    int (*write_back)(void *self, uint64_t addr, uint64_t size);
     bool (*may_access_import)(void *self, uint64_t addr, uint64_t size);
     uint64_t (*import_begin)(void *self);
     void (*import_end)(void *self, uint64_t epoch);

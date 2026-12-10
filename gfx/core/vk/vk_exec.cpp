@@ -3929,13 +3929,23 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
     VkRenderingAttachmentInfo ca[CG_MAX_COLOR], da, sa;
     Img *colors[CG_MAX_COLOR] = {}, *depth = nullptr;
     uint32_t cleared_colors = 0;
-    const auto ready = [&](Img *im, const Attach &att, bool clear, uint32_t layers, uint32_t slot, bool &prepared) {
+    const auto ready = [&](Img *im, const Attach &att, bool clear, bool keep, uint32_t layers, uint32_t slot,
+                           bool &prepared) {
         const uint32_t level = att.view.base_level;
         if (slot < CG_MAX_COLOR && (cleared_colors >> slot & 1)) return true;
-        if (!vk_img_upload_pending(im, level)) return true;
         const auto mip = [level](uint32_t dim) { return level < 32 ? std::max(1u, dim >> level) : 1u; };
         const uint32_t total = im->d.target == 2 ? mip(im->d.depth) : im->layers;
-        if (clear && !att.view.base_layer && layers == total && p.w == mip(im->d.width) && p.h == mip(im->d.height)) {
+        const bool full_clear = clear && !att.view.base_layer && layers == total &&
+                                p.w == mip(im->d.width) && p.h == mip(im->d.height);
+        if (v->strict_import && v->host.written && !full_clear && !keep && im->aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
+            !vk_img_owns_all(im, level, att.view.base_layer, layers) && vk_img_has_writable_storage(v, im)) {
+            // Publish the hazard before draining copies admitted before this attachment load.
+            if (!im->wb_stale) vk_img_write_back_add(v, im);
+            vk_mem_import_drain_cpu(v);
+            vk_img_collect_image_marks(v, im);
+        }
+        if (!vk_img_upload_pending(im, level)) return true;
+        if (full_clear) {
             vk_img_prepare_overwrite(v, e.cb, im);
             if (slot < CG_MAX_COLOR) cleared_colors |= 1u << slot;
             return true;
@@ -4010,12 +4020,13 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
     for (uint32_t round = 0; round <= nc + 1; ++round) {
         bool prepared = false;
         for (uint32_t i = 0; i < nc; i++) {
-            if (colors[i] && !ready(colors[i], p.color[i], ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR, layers, i, prepared)) {
+            if (colors[i] && !ready(colors[i], p.color[i], ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                    !(color_stores >> i & 1), layers, i, prepared)) {
                 e.unsupported++;
                 return;
             }
         }
-        if (depth && !ready(depth, p.depth, false, layers, CG_MAX_COLOR, prepared)) {
+        if (depth && !ready(depth, p.depth, false, keeps(CG_MAX_COLOR), layers, CG_MAX_COLOR, prepared)) {
             e.unsupported++;
             return;
         }
@@ -4220,13 +4231,23 @@ static bool overwrites_level(const Img *im, uint32_t level, const CgRegion &r, u
            (uint32_t)std::max(1, r.h) == height && slices == depth;
 }
 
-static bool prepare_copy_image(Enc &e, Img *im, uint32_t level, bool overwrite = false) {
+static bool prepare_copy_image(Enc &e, Img *im, uint32_t level, bool overwrite = false,
+                               bool dst = false, uint32_t first = 0, uint32_t layers = UINT32_MAX) {
+    Vk *v = e.v;
+    if (dst && !overwrite && v->strict_import && v->host.written && im->aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
+        !vk_img_owns_all(im, level, first, layers) && vk_img_has_writable_storage(v, im)) {
+        // Preserve writes admitted before the destination became a GPU write hazard.
+        if (!im->wb_stale) vk_img_write_back_add(v, im);
+        vk_mem_import_drain_cpu(v);
+        vk_img_collect_image_marks(v, im);
+    }
     if (!vk_img_upload_pending(im, level)) return true;
     if (overwrite) {
         vk_img_prepare_overwrite(e.v, e.cb, im);
         return true;
     }
-    vk_img_prepare(e.v, e.cb, im);
+    vk_img_prepare(v, e.cb, im);
+    if (!im->dirty) vk_pool_clear_dirty(v, im);
     return restore_pools(e) && !vk_img_upload_pending(im, level);
 }
 
@@ -4282,6 +4303,20 @@ int msaa_to_one(Enc &e, const CgRecCopyImage *c, Img *s, Img *d, uint32_t s_laye
 
 // A buffer write the GPU does not make (or whose bytes cannot come back): when it is into CPU-visible memory the guest
 // never sees it (vk_mem_readback_dropped)
+// Split a physical range across adjacent backing pools so merged virtual runs resolve cleanly.
+static bool append_pool_runs(Vk *v, uint64_t addr, uint64_t size, std::vector<CgRange> &out) {
+    uint64_t left = size;
+    while (left) {
+        const PoolBuf *p = vk_mem_find(v, addr, 1);
+        if (!p) return false;
+        const uint64_t chunk = std::min(left, p->addr + p->size - addr);
+        out.push_back({addr, chunk});
+        addr += chunk;
+        left -= chunk;
+    }
+    return true;
+}
+
 static void dropped(Vk *v, uint64_t dst, uint64_t size, const char *why) {
     const PoolBuf *p = vk_mem_find(v, dst, size);
     if (p && p->cpu_visible && p->kind == POOL_COPY) vk_mem_readback_dropped(v, dst, size, why);
@@ -4355,6 +4390,8 @@ void transfer(Enc &e, const CgRecHdr *h) {
     }
     case CG_REC_COPY_BUF: {
         const CgRecCopyBuf *c = (const CgRecCopyBuf *)a;
+        if (v->strict_import && vk_img_import_has_owner(v, c->src, c->size) &&
+            (!vk_img_import_seed(v, {{c->src, c->size}}) || !sync_flush(e, true))) return;
         VkBuffer sb;
         VkDeviceSize so;
         const PoolBuf *dp = c->size ? vk_mem_buf(v, c->dst, c->size) : nullptr;
@@ -4398,12 +4435,63 @@ void transfer(Enc &e, const CgRecHdr *h) {
     }
     case CG_REC_COPY_B2I: {
         const CgRecCopyBufImage *c = (const CgRecCopyBufImage *)a;
-        Img *im = vk_img_get(v, &c->img, 0);
-        VkBuffer b;
-        VkDeviceSize off;
         const FormatInfo f = format_info(c->img.format);
         const auto footprint = buffer_image_footprint(*c, f);
-        if (!im || im->astc_bw || !footprint.bytes || !buf_of(v, c->buf, footprint.bytes, &b, &off)) {
+        if (!footprint.bytes || footprint.bytes > UINT64_MAX - c->buf) {
+            e.unsupported++;
+            break;
+        }
+        Img *im = vk_img_get(v, &c->img, 0);
+        if (!im || im->astc_bw) {
+            e.unsupported++;
+            break;
+        }
+        const bool virtual_source = v->virt && v->virt->has(c->buf);
+        const uint64_t src = virtual_source ? v->virt->resolve(c->buf, footprint.bytes) : c->buf;
+        const bool gather = (virtual_source && src == c->buf) || !vk_mem_find(v, src, footprint.bytes);
+        std::vector<CgRange> runs;
+        if (gather) {
+            if (virtual_source) {
+                const uint64_t end = c->buf + footprint.bytes;
+                uint64_t cursor = c->buf;
+                while (cursor < end) {
+                    uint64_t pa, size;
+                    if (v->virt->segment(cursor, end - cursor, &pa, &size) != VirtMap::SEG_MAPPED) break;
+                    if (!append_pool_runs(v, pa, size, runs)) break;
+                    cursor += size;
+                }
+                if (cursor != end) {
+                    e.unsupported++;
+                    break;
+                }
+            } else if (!append_pool_runs(v, src, footprint.bytes, runs)) {
+                e.unsupported++;
+                break;
+            }
+        }
+        if (v->strict_import && v->owned_subresources) {
+            std::vector<CgRange> owners;
+            if (gather) {
+                for (const CgRange &run : runs)
+                    if (vk_img_import_has_owner(v, run.addr, run.size)) owners.push_back(run);
+            } else if (vk_img_import_has_owner(v, src, footprint.bytes)) {
+                owners.push_back({src, footprint.bytes});
+            }
+            if (!owners.empty() && !vk_img_import_seed(v, std::move(owners))) return;
+            if (!sync_flush(e, true)) return;
+        }
+        struct RunCopy { VkBuffer buf; VkBufferCopy copy; };
+        std::vector<RunCopy> copies;
+        VkBuffer b = VK_NULL_HANDLE;
+        VkDeviceSize off = 0, gathered = 0;
+        for (const CgRange &run : runs) {
+            VkBuffer rb;
+            VkDeviceSize roff;
+            if (!buf_of(v, run.addr, run.size, &rb, &roff)) break;
+            copies.push_back({rb, {roff, gathered, run.size}});
+            gathered += run.size;
+        }
+        if (gather ? gathered != footprint.bytes : !buf_of(v, src, footprint.bytes, &b, &off)) {
             e.unsupported++;
             break;
         }
@@ -4411,44 +4499,75 @@ void transfer(Enc &e, const CgRecHdr *h) {
         const int is3d = c->img.target == 2;
         const uint32_t first = (is3d ? 0 : c->view.base_layer) + (uint32_t)c->r.z;
         const bool overwrite = overwrites_level(im, level, c->r, first, slices);
-        if (!prepare_copy_image(e, im, level, overwrite)) {
+        const uint32_t h = std::max(1, c->r.h);
+        const uint64_t pitch = footprint.split_stride;
+        const uint64_t align = std::lcm(4u, (uint32_t)f.bpb);
+        const uint64_t padding = align - 1;
+        const bool staged = gather || off % align || pitch % align;
+        const uint64_t row_bytes = ((uint64_t)c->r.w + f.bw - 1) / f.bw * f.bpb;
+        const uint64_t capacity = v->staging_size & ~15ull;
+        if (staged && row_bytes + padding > capacity) {
             e.unsupported++;
             break;
         }
-        uint64_t pitch = footprint.split_stride;
-        if (off % 4 || off % f.bpb || pitch % 4 || pitch % f.bpb) {
-            // An NVN byte offset need not meet Vulkan's buffer-image alignment.
-            const uint64_t align = std::lcm(4u, (uint32_t)f.bpb);
-            const uint64_t bytes = footprint.bytes - pitch * (slices - 1);
-            if (bytes > UINT64_MAX - align || footprint.bytes > UINT64_MAX - align * slices) {
-                e.unsupported++;
-                break;
-            }
-            const uint64_t aligned_pitch = pitch ? (bytes + align - 1) / align * align : 0;
-            VkDeviceSize so;
-            if (!vk_staging(v, bytes + aligned_pitch * (slices - 1) + align - 1, &so, SM_STAGE_REALIGN)) {
-                e.unsupported++;
-                break;
-            }
-            if (!sync_flush(e)) return;
-            so = (so + align - 1) / align * align;
-            for (uint32_t i = 0; i < (pitch ? slices : 1); ++i) {
-                VkBufferCopy bc = {off + pitch * i, so + aligned_pitch * i, bytes};
-                vkCmdCopyBuffer(e.cb, b, v->staging, 1, &bc);
-            }
-            vk_barrier_all(e.cb);
-            b = v->staging, off = so, pitch = aligned_pitch;
+        if (!prepare_copy_image(e, im, level, overwrite, true, first, slices)) {
+            e.unsupported++;
+            break;
         }
-        const uint32_t count = pitch ? 1 : slices;
-        VkBufferImageCopy r = {off, footprint.row_length, footprint.image_height,
-                               {im->aspects, level, is3d ? 0 : first, is3d ? 1 : count},
-                               {c->r.x, c->r.y, is3d ? c->r.z : 0},
-                               {(uint32_t)c->r.w, (uint32_t)std::max(1, c->r.h), is3d ? count : 1}};
-        for (uint32_t i = 0; i < slices; i += count) {
-            r.bufferOffset = off + pitch * i;
-            if (is3d) r.imageOffset.z = c->r.z + (int32_t)i;
-            else r.imageSubresource.baseArrayLayer = first + i;
-            vkCmdCopyBufferToImage(e.cb, b, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+        if (staged) {
+            const uint64_t row = footprint.row_length ? (uint64_t)(footprint.row_length / f.bw) * f.bpb : row_bytes;
+            const uint32_t rows = (h + f.bh - 1) / f.bh;
+            const uint64_t slice = pitch ? pitch : row * (footprint.image_height ? footprint.image_height / f.bh : rows);
+            const uint64_t budget = std::min(capacity - padding, std::max(row_bytes, capacity / 2));
+            const uint64_t strip_rows = 1 + (budget - row_bytes) / row;
+            if (!gather) copies.push_back({b, {off, 0, footprint.bytes}});
+
+            // Each strip starts at an aligned staging offset and covers one layer or depth slice.
+            size_t run = 0;
+            for (uint32_t i = 0; i < slices; ++i) {
+                for (uint32_t y = 0; y < rows;) {
+                    const uint32_t blocks = std::min<uint64_t>(strip_rows, rows - y);
+                    const uint64_t start = slice * i + row * y;
+                    const uint64_t bytes = row * (blocks - 1) + row_bytes;
+                    const uint64_t end = start + bytes;
+                    VkDeviceSize so;
+                    if (!vk_staging(v, bytes + padding, &so, SM_STAGE_REALIGN)) {
+                        e.unsupported++;
+                        return;
+                    }
+                    if (!sync_flush(e)) return;
+                    so = (so + padding) / align * align;
+                    for (; run < copies.size(); ++run) {
+                        const RunCopy &r = copies[run];
+                        const uint64_t run_start = r.copy.dstOffset, run_end = run_start + r.copy.size;
+                        if (run_end <= start) continue;
+                        const uint64_t lo = std::max(start, run_start), hi = std::min(end, run_end);
+                        const VkBufferCopy part{r.copy.srcOffset + (lo - run_start), so + (lo - start), hi - lo};
+                        vkCmdCopyBuffer(e.cb, r.buf, v->staging, 1, &part);
+                        if (run_end >= end) break;
+                    }
+                    vk_barrier_all(e.cb);
+                    const uint32_t y_px = y * f.bh;
+                    const VkBufferImageCopy r = {so, footprint.row_length, 0,
+                        {im->aspects, level, is3d ? 0 : first + i, 1},
+                        {c->r.x, c->r.y + (int32_t)y_px, is3d ? c->r.z + (int32_t)i : 0},
+                        {(uint32_t)c->r.w, std::min(blocks * f.bh, h - y_px), 1}};
+                    vkCmdCopyBufferToImage(e.cb, v->staging, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+                    y += blocks;
+                }
+            }
+        } else {
+            const uint32_t count = pitch ? 1 : slices;
+            VkBufferImageCopy r = {off, footprint.row_length, footprint.image_height,
+                                   {im->aspects, level, is3d ? 0 : first, is3d ? 1 : count},
+                                   {c->r.x, c->r.y, is3d ? c->r.z : 0},
+                                   {(uint32_t)c->r.w, h, is3d ? count : 1}};
+            for (uint32_t i = 0; i < slices; i += count) {
+                r.bufferOffset = off + pitch * i;
+                if (is3d) r.imageOffset.z = c->r.z + (int32_t)i;
+                else r.imageSubresource.baseArrayLayer = first + i;
+                vkCmdCopyBufferToImage(e.cb, b, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+            }
         }
         copy_wrote(e, im, level, overwrite, first, slices);
         break;
@@ -4481,7 +4600,9 @@ void transfer(Enc &e, const CgRecHdr *h) {
             break;
         }
         auto target_ready = [&](bool overwrite) {
-            if (prepare_copy_image(e, d, level, overwrite)) return true;
+            // A destination pre-drain can also dirty the source through a shared guest page.
+            if (prepare_copy_image(e, d, level, overwrite, true, d_layer, n) &&
+                prepare_copy_image(e, s, c->sv.base_level)) return true;
             e.unsupported++;
             return false;
         };
@@ -4557,7 +4678,7 @@ void transfer(Enc &e, const CgRecHdr *h) {
         }
         const uint32_t level = c->view.base_level;
         const bool overwrite = im->d.target == 2 || im->layers == 1;
-        if (!prepare_copy_image(e, im, level, overwrite)) {
+        if (!prepare_copy_image(e, im, level, overwrite, true, c->view.base_layer, 1)) {
             e.unsupported++;
             break;
         }
@@ -4934,7 +5055,35 @@ static EncodeAdmission defer_encode(Enc &e) {
         case CG_REC_COPY_B2I: {
             const auto &r = *static_cast<const CgRecCopyBufImage *>(data);
             if (!snapshot_texels(v, job, r.img)) return EncodeAdmission::Restricted;
-            snapshot_buffer(v, job, r.buf, buffer_image_footprint(r, format_info(r.img.format)).bytes);
+            const uint64_t bytes = buffer_image_footprint(r, format_info(r.img.format)).bytes;
+            if (bytes && v->virt && v->virt->has(r.buf)) {
+                if (bytes > UINT64_MAX - r.buf) return EncodeAdmission::Restricted;
+                const uint64_t src = v->virt->resolve(r.buf, bytes);
+                if (src != r.buf && vk_mem_find(v, src, bytes)) {
+                    snapshot_buffer(v, job, src, bytes);
+                } else {
+                    // Pool mapping changes drain the encoder before changing the runs.
+                    const uint64_t end = r.buf + bytes;
+                    std::vector<CgRange> runs;
+                    for (uint64_t cursor = r.buf; cursor < end;) {
+                        uint64_t pa, size;
+                        if (v->virt->segment(cursor, end - cursor, &pa, &size) != VirtMap::SEG_MAPPED)
+                            return EncodeAdmission::Restricted;
+                        runs.clear();
+                        if (!append_pool_runs(v, pa, size, runs)) return EncodeAdmission::Restricted;
+                        for (const CgRange &run : runs) snapshot_buffer(v, job, run.addr, run.size);
+                        cursor += size;
+                    }
+                }
+            } else if (bytes && !vk_mem_find(v, r.buf, bytes)) {
+                if (bytes > UINT64_MAX - r.buf) return EncodeAdmission::Restricted;
+                std::vector<CgRange> runs;
+                if (append_pool_runs(v, r.buf, bytes, runs)) {
+                    for (const CgRange &run : runs) snapshot_buffer(v, job, run.addr, run.size);
+                }
+            } else {
+                snapshot_buffer(v, job, r.buf, bytes);
+            }
             job.image_writes.push_back(&r.img);
             break;
         }
@@ -5304,7 +5453,19 @@ static std::vector<uint8_t> *batch_refresh_pools(Enc &e) {
         }
         case CG_REC_COPY_B2I: case CG_REC_COPY_I2B: {
             const auto &r = *static_cast<const CgRecCopyBufImage *>(data);
-            mark(r.buf, buffer_image_footprint(r, format_info(r.img.format)).bytes);
+            const uint64_t bytes = buffer_image_footprint(r, format_info(r.img.format)).bytes;
+            if (bytes && v->virt && v->virt->has(r.buf)) {
+                const uint64_t end = r.buf + std::min(bytes, UINT64_MAX - r.buf);
+                for (uint64_t cursor = r.buf; cursor < end;) {
+                    uint64_t pa, size;
+                    if (v->virt->segment(cursor, end - cursor, &pa, &size) == VirtMap::SEG_MAPPED)
+                        mark(pa, size);
+                    if (!size) break;
+                    cursor += size;
+                }
+            } else {
+                mark(r.buf, bytes);
+            }
             image(r.img);
             break;
         }

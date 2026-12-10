@@ -868,9 +868,10 @@ void cg_core_memory_changing(CgCore *c, uint64_t addr, uint64_t size) {
     if (c && c->be && c->be->memory_changing) c->be->memory_changing(c->be->self, addr, size);
 }
 
-void cg_core_write_back(CgCore *c, uint64_t addr, uint64_t size) {
+int cg_core_write_back(CgCore *c, uint64_t addr, uint64_t size) {
+    if (!size || !c || !c->be || !c->be->write_back) return 1;
     core_drain_encode(c);
-    if (c->be && c->be->write_back) c->be->write_back(c->be->self, addr, size);
+    return c->be->write_back(c->be->self, addr, size);
 }
 
 int cg_core_may_access_import(CgCore *c, uint64_t addr, uint64_t size) {

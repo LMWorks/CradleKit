@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Link as for t_hos_gfx_exit with dead stripping. Pass "available" to model a backend with import access.
+// Link as for t_hos_gfx_exit with dead stripping. Pass "available" to model import access or "null" to test GPU=null.
 #define HOS_TEST_IMPORT_ACCESS 1
 #define cg_core_import_access_enabled mock_import_access_enabled
 #define cg_core_finish_checked mock_finish
@@ -224,6 +224,19 @@ static void check_closing_access(GuestFn copy, Cpu write) {
 int main(int argc, char **argv) {
     cfg_set("CORE_DEVICE", "none");
     cfg_set("CORE_MANIFEST", "0");
+    if (argc == 2 && !strcmp(argv[1], "null")) {
+        // Standalone tests skip hos_main, which normally initializes the runtime config.
+        ((RtConfig *)rt_config())->gpu = "null";
+        T_CHECK(gfx_backend() == &gfx_null_backend);
+        T_EQ_U64(import_access, IMPORT_PENDING);
+        T_CHECK(!core);
+        const uint8_t source[] = {0x29, 0x62, 0x17};
+        T_CHECK(nvn_guest_copy_bytes(ordinary, source, sizeof source));
+        T_CHECK(!memcmp(ordinary, source, sizeof source));
+        T_EQ_U64(import_access, IMPORT_PENDING);
+        T_CHECK(!core);
+        return T_DONE();
+    }
     const GfxBackend *b = gfx_backend();
     retirement_failed = argc == 2 && !strcmp(argv[1], "unretired");
     backend_available = retirement_failed || (argc == 2 && !strcmp(argv[1], "available"));

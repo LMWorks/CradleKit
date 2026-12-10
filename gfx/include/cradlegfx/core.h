@@ -541,8 +541,8 @@ void cg_core_present_requested(CgCore *c, const CgImage *img, const int crop[4],
 void cg_core_present_feedback(CgCore *c);
 // The CPU is about to read [addr, addr + size) of a CPU-visible pool (NVN's MemoryPoolInvalidateMappedRange, a
 // capture's start): merge pending buffer transfers and write back GPU-written colour images of known layout,
-// waiting for the applicable GPU work first.
-void cg_core_write_back(CgCore *c, uint64_t addr, uint64_t size);
+// waiting for the applicable GPU work first. Returns 1 on success or when there is no work, 0 on failure.
+int cg_core_write_back(CgCore *c, uint64_t addr, uint64_t size);
 // Possible overlap with imported memory, on any thread.
 int cg_core_may_access_import(CgCore *c, uint64_t addr, uint64_t size);
 // Pin an immutable import snapshot across a CPU access that misses it. Release before taking submit ordering.

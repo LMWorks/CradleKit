@@ -22,6 +22,7 @@
 #include "nvn_api.h"
 #include "nvn_hmap.h"
 #include "nvn_geometry_control.h"
+#include "nvn_int.h"
 #include "nvn_tex.h"
 #include "platform.h"
 
@@ -243,11 +244,11 @@ NVN_API(nvnTextureInitialize) {
     if (s->pkg_data) {
         if (!o->mem || nvn_gpu_only((uintptr_t)o->mem))
             rt_fatal("nvn: packaged texture data without CPU-visible storage");
-        const int token = plat_mirror_prewrite(o->mem, o->L.size);
-        memcpy(o->mem, s->pkg_data, (size_t)o->L.size);
-        if (token || __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE))
-            plat_mirror_native_end(token, o->mem, o->L.size);
-        nvn_guest_written((uintptr_t)o->mem, o->L.size);
+        if (!nvn_guest_copy_bytes(o->mem, s->pkg_data, o->L.size)) {
+            o->magic = 0;
+            ret_x(c, 0);
+            return;
+        }
     }
     o->serial = nvn_new_serial();
     live_put(o);

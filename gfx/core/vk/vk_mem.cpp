@@ -4105,18 +4105,24 @@ void vk_mem_import_stats_present(Vk *v, uint64_t present) {
 }
 
 void vk_mem_collect_image_marks(Vk *v, uint64_t addr, uint64_t size) {
+    if (!size || size > UINT64_MAX - addr) return;
     uint64_t pages[512];
     const uint64_t end = addr + size;
-    for (uint64_t lo = addr & ~4095ull; lo < end;) {
-        const uint64_t hi = std::min<uint64_t>((end + 4095) & ~4095ull, lo + std::size(pages) * 4096);
+    const uint64_t rounded_end = end > UINT64_MAX - 4095ull ? UINT64_MAX : (end + 4095ull) & ~4095ull;
+    for (uint64_t lo = addr & ~4095ull; lo < rounded_end;) {
+        const uint64_t hi = lo + std::min<uint64_t>(rounded_end - lo, std::size(pages) * 4096);
         const uint64_t got = v->host.written ? written(v, lo, hi - lo, pages, std::size(pages)) : UINT64_MAX;
         if (got == UINT64_MAX) {
             vk_img_mark_storage(v, lo, hi - lo, TEX_OTHER);
         } else {
             for (uint64_t i = 0; i < got;) {
-                uint64_t first = pages[i++], last = first + 4096;
-                while (i < got && pages[i] == last) ++i, last += 4096;
-                vk_img_mark_storage(v, first, last - first, TEX_CPU_MARK);
+                const uint64_t first = pages[i++];
+                uint64_t last = first + std::min<uint64_t>(UINT64_MAX - first, 4096);
+                while (i < got && last != UINT64_MAX && pages[i] == last) {
+                    ++i;
+                    last += std::min<uint64_t>(UINT64_MAX - last, 4096);
+                }
+                vk_img_mark_storage(v, first, last - first, TEX_CPU_MARK, nullptr, true);
             }
         }
         lo = hi;

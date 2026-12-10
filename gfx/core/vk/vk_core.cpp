@@ -120,14 +120,14 @@ static void be_written(void *self, uint64_t addr, uint64_t size, bool texels) {
 static void be_memory_changing(void *self, uint64_t addr, uint64_t size) {
     vk_mem_spares_drop(V(self), addr, size, "the guest's memory under it changes");
 }
-static void be_write_back(void *self, uint64_t addr, uint64_t size) {
+static int be_write_back(void *self, uint64_t addr, uint64_t size) {
     Vk *v = V(self);
-    vk_mem_readback_invalidate(v, addr, size);
-    vk_img_write_back(v, addr, size);
+    return !vk_submit_terminal(v) && vk_mem_readback_invalidate(v, addr, size) &&
+           vk_img_write_back(v, addr, size);
 }
-static void be_write_back_import(void *self, uint64_t addr, uint64_t size) {
-    if (vk_mem_import_cpu_access(V(self), addr, size, false, IMPORT_WAIT_CPU_INVALIDATE))
-        be_write_back(self, addr, size);
+static int be_write_back_import(void *self, uint64_t addr, uint64_t size) {
+    return vk_mem_import_cpu_access(V(self), addr, size, false, IMPORT_WAIT_CPU_INVALIDATE) &&
+           be_write_back(self, addr, size);
 }
 static void be_import_copy_write_back(void *self, uint64_t addr, uint64_t size, CgRange *owned) {
     Vk *v = V(self);

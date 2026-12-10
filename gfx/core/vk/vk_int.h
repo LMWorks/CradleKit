@@ -1336,7 +1336,8 @@ bool vk_img_prepare_present(Vk *v, VkCommandBuffer cb, Img *im);
 // the CPU wrote [addr, addr + size): images there are uploaded again before use; of one the GPU wrote, the levels the
 // GPU did not write (every level when host)
 void vk_img_mark_written(Vk *v, uint64_t addr, uint64_t size, int host);
-bool vk_img_mark_storage(Vk *v, uint64_t addr, uint64_t size, TextureRefreshCause cause, const Img *skip = nullptr);
+bool vk_img_mark_storage(Vk *v, uint64_t addr, uint64_t size, TextureRefreshCause cause, const Img *skip = nullptr,
+                         bool page_granularity = false);
 bool vk_img_merge_pending(Vk *v);
 // The images over [addr, addr + size), through the address index (appended to out)
 void vk_img_in_range(Vk *v, uint64_t addr, uint64_t size, std::vector<Img *> &out);
@@ -1375,7 +1376,9 @@ void vk_img_write_back_hint(Vk *v, const CgImage &img);   // before handing a po
 void vk_img_write_back_mark(Vk *v);                            // the images vk_img_write_back may copy, into wb_bits
 int vk_may_write_back(const Vk *v, uint64_t addr, uint64_t size);
 bool vk_img_native_copy_hazard(const Vk *v, uint64_t addr, uint64_t size);   // 0: no such image there (any thread, no lock)
-void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size, CgRange *owned = nullptr);   // GPU-written colour images into their storage
+bool vk_img_owns_all(const Img *im, uint32_t level, uint32_t first, uint32_t count);
+bool vk_img_has_writable_storage(Vk *v, const Img *im);
+bool vk_img_write_back(Vk *v, uint64_t addr, uint64_t size, CgRange *owned = nullptr);   // GPU-written colour images into their storage
 // cg_core_gpu_images and cg_core_restore_image
 uint64_t vk_img_gpu_images(Vk *v, CgCoreImageFn fn, void *u, uint64_t *skipped);
 int vk_img_restore(Vk *v, const CgImage *d, uint32_t levels, const uint8_t *texels, uint64_t n);

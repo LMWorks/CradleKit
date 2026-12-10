@@ -45,6 +45,7 @@
 #include "hot_sample.h"
 #include "native_sample.h"
 #include "nvn_api.h"
+#include "nvn_int.h"
 #include "gfx_fx.h"
 #include "nvn_hmap.h"
 #include "nvn_tex.h"
@@ -2501,15 +2502,22 @@ core_read_texels_impl(const tex_t *t, const view_t *v, const NVNcopyRegion *r, u
     const char *site = "core_read_texels";
     submit_lock(site);
     HITCH("readback_begin", site, i.addr, i.size);
-    const int readable = !ordered || (cg_core_import_cpu_access(c, i.addr, i.size, 0) &&
-                                      cg_core_import_cpu_access(c, (uintptr_t)dst, size, 1));
+    int readable = !ordered || (cg_core_import_cpu_access(c, i.addr, i.size, 0) &&
+                                cg_core_import_cpu_access(c, (uintptr_t)dst, size, 1));
+    if (ordered && readable && size && cg_core_may_invalidate(c, (uintptr_t)dst, size))
+        readable = cg_core_write_back(c, (uintptr_t)dst, size);
     int ok = readable && cg_core_read_image(c, &i, &vw, &rg, dst, row, img);
     HITCH("readback_end", site, i.addr, i.size);
     if (!ordered) submit_release(site);
     if (!ok && (!ordered || (readable && !cg_core_fence_failed(c, 0)))) {
         const uint8_t *base = cpu_addr(i.addr, i.size);   // never on the GPU: what its storage holds
-        if (base && (!ordered || cg_core_import_cpu_access(c, (uintptr_t)base, i.size, 0)))
-            ok = cg_image_read_texels(base, &i, &vw, &rg, dst, row, img);
+        if (base && (!ordered || cg_core_import_cpu_access(c, (uintptr_t)base, i.size, 0))) {
+            int wb_ok = 1;
+            if (ordered && cg_core_may_invalidate(c, (uintptr_t)base, i.size))
+                wb_ok = cg_core_write_back(c, (uintptr_t)base, i.size);
+            if (!ordered || (wb_ok && !cg_core_fence_failed(c, 0)))
+                ok = cg_image_read_texels(base, &i, &vw, &rg, dst, row, img);
+        }
     }
 #ifdef __PROSPERO__
     if (ok && (size || texel_cpu_span(t, &rg, row, img, (uintptr_t)dst, 1, &size)))
@@ -2543,10 +2551,10 @@ static void write_texel_bytes(uint8_t *base, const CgImage *i, const CgView *vw,
 #endif
 }
 
-static void queue_texels_written(const CgImage *img) {
+static void queue_texels_written(uint64_t addr, uint64_t size) {
     PendOp o = {0};
     o.kind = PEND_TEXELS_WRITTEN;
-    o.u.range.addr = img->addr, o.u.range.size = img->size;
+    o.u.range.addr = addr, o.u.range.size = size;
     pend_push(&o);
 }
 
@@ -2581,8 +2589,8 @@ static inline __attribute__((always_inline)) int core_write_texels_impl(const te
     // Virtual destinations must resolve under the same ordering as mapping changes.
     const int virtual = c && nvn_gpu_only(i.addr);
     uint8_t *base = virtual ? NULL : cpu_addr(i.addr, i.size);
+    CgRange storage = {0, i.size};
     if (c && !virtual && base) {
-        CgRange storage;
         if (!cg_image_texel_storage_span(&i, &vw, &rg, &storage)) {
             rt_log("gfx: WriteTexels: region outside image storage");
             return 0;
@@ -2595,14 +2603,15 @@ static inline __attribute__((always_inline)) int core_write_texels_impl(const te
         if (probe & CG_IMPORT_OVERLAP)
             cg_image_visit_write_spans(base, &i, &vw, &rg, src, row, img, probe_texel_chunk, &check);
 #ifdef __PROSPERO__
-        if (cg_core_may_invalidate(c, (uintptr_t)base + storage.addr, storage.size))
+        if (cg_core_may_invalidate(c, (uintptr_t)base + storage.addr, storage.size) ||
+            cg_core_may_invalidate(c, (uintptr_t)src, size))
             check.overlap = CG_IMPORT_OVERLAP;
 #endif
         call->probe = (probe & CG_IMPORT_MASK_HIT) | check.overlap;
         if (at) call->check_ns = plat_now_ns() - at;
         if (!check.overlap) {
             write_texel_bytes(base, &i, &vw, &rg, src, row, img);
-            queue_texels_written(&i);
+            queue_texels_written(i.addr + storage.addr, storage.size);
             cg_core_import_end(c, epoch);
             return 1;
         }
@@ -2611,22 +2620,27 @@ static inline __attribute__((always_inline)) int core_write_texels_impl(const te
     const uint64_t wait = c && call->start ? plat_now_ns() : 0;
     if (c && (base || virtual)) submit_lock(__func__);
     if (virtual) base = cpu_addr(i.addr, i.size);
+    int writable = 1;
 #ifdef __PROSPERO__
-    if (virtual && !base && cg_core_import_cpu_access(c, (uintptr_t)src, size, 0) &&
+    if (c && (base || virtual) && cg_core_may_invalidate(c, (uintptr_t)src, size))
+        writable = cg_core_write_back(c, (uintptr_t)src, size);
+    if (writable && virtual && !base && cg_core_import_cpu_access(c, (uintptr_t)src, size, 0) &&
         cg_core_write_virtual_image(c, &i, &vw, &rg, src, row, img)) {
         submit_release(__func__);
         return 1;
     }
 #endif
-    int writable = base && (!c ||
+    writable = writable && base && (!c ||
         cg_image_visit_write_spans(base, &i, &vw, &rg, src, row, img, wait_texel_chunk, c));
 #ifdef __PROSPERO__
     if (writable && c) {
-        CgRange storage;
         writable = cg_image_texel_storage_span(&i, &vw, &rg, &storage);
         if (writable && cg_core_may_invalidate(c, (uintptr_t)base + storage.addr, storage.size))
-            cg_core_write_back(c, (uintptr_t)base + storage.addr, storage.size);
+            writable = cg_core_write_back(c, (uintptr_t)base + storage.addr, storage.size);
     }
+#else
+    if (writable && c && !cg_image_texel_storage_span(&i, &vw, &rg, &storage))
+        storage = (CgRange){0, i.size};
 #endif
     if (wait && (call->probe & CG_IMPORT_OVERLAP)) {
         call->waited = 1;
@@ -2638,7 +2652,7 @@ static inline __attribute__((always_inline)) int core_write_texels_impl(const te
             rt_log("gfx: WriteTexels into a texture the CPU cannot see (%#llx): not written", (unsigned long long)i.addr);
     } else if (writable) {
         write_texel_bytes(base, &i, &vw, &rg, src, row, img);
-        if (c) cg_core_texels_written(c, i.addr, i.size);
+        if (c) cg_core_texels_written(c, i.addr + storage.addr, storage.size);
     }
     if (c && (base || virtual)) submit_release(__func__);
     return writable;
@@ -2654,7 +2668,7 @@ static void core_write_texels(const tex_t *t, const view_t *v, const NVNcopyRegi
     if (active) {
         CgImage i;
         image_of(t, &i);
-        queue_texels_written(&i);
+        queue_texels_written(i.addr, i.size);
     }
 }
 
@@ -2678,6 +2692,38 @@ static void core_write_texels_import(const tex_t *t, const view_t *v, const NVNc
     } else if (core_import_retired()) {
         core_write_texels_impl(t, v, r, src, row, img, NULL, &call);
     }
+}
+
+static int core_guest_copy_bytes(void *dst, const void *src, uint64_t size) {
+    int access = __atomic_load_n(&import_access, __ATOMIC_ACQUIRE);
+    if (access == IMPORT_PENDING) {
+        CORE_REF(started, 1);
+        access = __atomic_load_n(&import_access, __ATOMIC_ACQUIRE);
+    }
+    if (access == IMPORT_ENABLED) {
+        int admitted __attribute__((cleanup(core_fast_leave))) = core_fast_enter();
+        if (admitted) {
+            CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
+            const uintptr_t from = (uintptr_t)src, to = (uintptr_t)dst;
+            submit_lock(__func__);
+            int ready = cg_core_import_cpu_access(c, from, size, 0) &&
+                        cg_core_import_cpu_access(c, to, size, 1);
+            if (ready && cg_core_may_invalidate(c, from, size))
+                ready = cg_core_write_back(c, from, size);
+            if (ready && cg_core_may_invalidate(c, to, size))
+                ready = cg_core_write_back(c, to, size);
+            if (ready) {
+                nvn_copy_guest_storage(dst, src, size);
+                cg_core_written(c, to, size);
+            }
+            submit_release(__func__);
+            return ready;
+        }
+        if (!core_import_retired()) return 0;
+    }
+    nvn_copy_guest_storage(dst, src, size);
+    nvn_guest_written((uintptr_t)dst, size);
+    return 1;
 }
 
 static void core_guest_written(uint64_t addr, uint64_t size) {
@@ -2799,11 +2845,11 @@ static int core_guest_memcpy(uint64_t dst, uint64_t src, uint64_t size, uint64_t
     const uint64_t lock_start = wait ? plat_now_ns() : 0;
     submit_lock(__func__);
     if (lock_start) call.lock_ns = plat_now_ns() - lock_start;
-    const int ready = cg_core_import_cpu_access(c, src, size, 0) && cg_core_import_cpu_access(c, dst, size, 1);
+    int ready = cg_core_import_cpu_access(c, src, size, 0) && cg_core_import_cpu_access(c, dst, size, 1);
 #ifdef __PROSPERO__
-    if (ready && cg_core_may_invalidate(c, dst, size)) cg_core_write_back(c, dst, size);
+    if (ready && cg_core_may_invalidate(c, dst, size)) ready = cg_core_write_back(c, dst, size);
 #endif
-    if (ready && size >= 1024 && cg_core_may_write_back(c, src, size)) cg_core_write_back(c, src, size);
+    if (ready && size >= 1024 && cg_core_may_write_back(c, src, size)) ready = cg_core_write_back(c, src, size);
     if (wait && (call.probe & CG_IMPORT_OVERLAP)) {
         call.waited = 1;
         call.wait_ns = plat_now_ns() - wait;
@@ -3022,6 +3068,7 @@ const GfxBackend gfx_core_backend = {
     .finish = core_finish,
     .read_texels = core_read_texels,
     .write_texels = core_write_texels,
+    .guest_copy_bytes = core_guest_copy_bytes,
     .guest_written = core_guest_written,
     .guest_read = core_guest_read,
     .guest_invalidate = core_guest_invalidate,

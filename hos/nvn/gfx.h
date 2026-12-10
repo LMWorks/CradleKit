@@ -198,6 +198,7 @@ typedef struct {
     void (*finish)(void);
     void (*read_texels)(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint8_t *dst, uint64_t row, uint64_t img);
     void (*write_texels)(const tex_t *t, const view_t *v, const NVNcopyRegion *r, const uint8_t *src, uint64_t row, uint64_t img);
+    int (*guest_copy_bytes)(void *dst, const void *src, uint64_t size);
     void (*guest_written)(uint64_t addr, uint64_t size);   // host wrote pool storage (3.2)
     void (*guest_read)(uint64_t addr, uint64_t size);      // implicit CPU access to potentially GPU-written pool storage
     void (*guest_invalidate)(uint64_t addr, uint64_t size); // explicit mapped-range invalidation

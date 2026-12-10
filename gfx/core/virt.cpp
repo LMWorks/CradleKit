@@ -322,7 +322,21 @@ void rewrite(const VirtMap &m, const CgRecHdr *h, Out &o, VirtStats *st) {
     case CG_REC_UPDATE: addr(m, &((CgRecUpdate *)d)->dst, 1, st); break;   // (the empty ones)
     case CG_REC_COPY_BUF: addr(m, &((CgRecCopyBuf *)d)->src, 1, st), addr(m, &((CgRecCopyBuf *)d)->dst, 1, st); break;
     case CG_REC_FILL_BUF: addr(m, &((CgRecFillBuf *)d)->dst, 1, st); break;
-    case CG_REC_COPY_B2I: case CG_REC_COPY_I2B: {
+    case CG_REC_COPY_B2I: {
+        auto &x = *(CgRecCopyBufImage *)d;
+        const uint64_t bytes = buffer_image_footprint(x, format_info(x.img.format)).bytes;
+        if (bytes && bytes <= UINT64_MAX - x.buf && m.has(x.buf)) {
+            int how;
+            x.buf = m.resolve(x.buf, bytes, &how);
+            // Keep split sources virtual so the encoder can see every physical run.
+            if (how == VirtMap::SEG_MAPPED) st->resolved++;
+            else if (how == VirtMap::SEG_UNMAPPED + 8) st->ranges_cut++;
+            else st->unmapped++;
+        }
+        image(m, &x.img, st);
+        break;
+    }
+    case CG_REC_COPY_I2B: {
         CgRecCopyBufImage *x = (CgRecCopyBufImage *)d;
         addr(m, &x->buf, buffer_image_footprint(*x, format_info(x->img.format)).bytes, st), image(m, &x->img, st);
         break;

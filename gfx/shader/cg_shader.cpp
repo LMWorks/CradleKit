@@ -190,15 +190,16 @@ struct Frozen {
     std::vector<std::optional<std::string>> switches;
     uint8_t stamp[32];
     uint8_t disk_stamps[CG_SHADER_MESH + 1][32];
+    uint8_t geometry_compute_stamp[32], geometry_draw_stamp[32];
 };
 
-CgShaderHost disk_host(CgShaderHost host, int stage) {
+CgShaderHost disk_host(CgShaderHost host, int stage, int emitted_stage) {
     // The bank stores the declarations for all five of these toggles. Loading filters them for the target.
     host.position_invariant = 1;
     host.no_denorm_flush32 = host.no_denorm_preserve32 = host.no_signed_zero16 = host.no_signed_zero32 = 0;
     if (stage != CG_SHADER_FRAGMENT) host.nan_guard = host.broken_fragment_shuffle = 0;
     if (stage != CG_SHADER_GEOMETRY) host.no_geometry_stages = 0;
-    if ((host.pinned_stages >> stage & 1) || subgroup_of(host) <= 32) host.subgroup_size = 32;
+    if ((host.pinned_stages >> emitted_stage & 1) || subgroup_of(host) <= 32) host.subgroup_size = 32;
     host.pinned_stages = 0;   // the stage's effective width has already been selected
     return host;
 }
@@ -228,7 +229,11 @@ const Frozen& frozen() {
         z->switches = read_translation_switches();
         shader_description_stamp(host_desc, z->switches, z->stamp);
         for (int stage = 0; stage <= CG_SHADER_MESH; stage++)
-            shader_description_stamp(disk_host(host_desc, stage), z->switches, z->disk_stamps[stage]);
+            shader_description_stamp(disk_host(host_desc, stage, stage), z->switches, z->disk_stamps[stage]);
+        shader_description_stamp(disk_host(host_desc, CG_SHADER_GEOMETRY, CG_SHADER_COMPUTE),
+                                 z->switches, z->geometry_compute_stamp);
+        shader_description_stamp(disk_host(host_desc, CG_SHADER_GEOMETRY, CG_SHADER_VERTEX),
+                                 z->switches, z->geometry_draw_stamp);
         return z;
     }();
     return *f;
@@ -730,6 +735,13 @@ void cg_shader::shader_target(CgShaderHost &host, std::vector<std::optional<std:
 
 bool cg_shader::shader_has_hooks() { return frozen().hooks.ir != nullptr; }
 
+bool cg_shader::frozen_host(CgShaderHost *out) {
+    std::lock_guard lk(host_mu);
+    if (!host_frozen) return false;
+    *out = host_desc;
+    return true;
+}
+
 extern "C" {
 
 uint32_t cg_shader_vertex_format(uint32_t f) {
@@ -991,7 +1003,9 @@ static CgShaderStatus translate_stage(const CgShaderCode *code, const CgShaderSt
         }
         phase = "emitting";
         Shader::Backend::Bindings bindings{};
-        const bool pinned = (fz.h.pinned_stages >> st & 1) != 0;
+        const CgShaderStage emitted_stage = emulation == GeometryEmulation::Compute ? CG_SHADER_COMPUTE
+                                           : emulation == GeometryEmulation::Draw ? CG_SHADER_VERTEX : st;
+        const bool pinned = (fz.h.pinned_stages >> emitted_stage & 1) != 0;
         Shader::Profile profile = pinned ? fz.pinned : fz.profile;
         if (portable) {
             profile.position_invariant = true;
@@ -1006,7 +1020,7 @@ static CgShaderStatus translate_stage(const CgShaderCode *code, const CgShaderSt
                 rf.pulled_attributes |= 1u << ((d.cbuf_offset - 0x100) / 16);
         if (emulation == GeometryEmulation::Compute || emulation == GeometryEmulation::Draw) {
             const auto& layout = Shader::Optimization::g_gs_emulation_result;
-            rf.stage = emulation == GeometryEmulation::Compute ? CG_SHADER_COMPUTE : CG_SHADER_VERTEX;
+            rf.stage = emitted_stage;
             rf.geometry_output = static_cast<uint32_t>(program.output_topology);
             rf.geometry_max_vertices = program.output_vertices;
             rf.geometry_invocations = std::max<uint32_t>(program.invocations, 1);
@@ -1078,7 +1092,14 @@ const char* cg_shader_status_name(CgShaderStatus s) {
 
 void cg_shader::shader_disk_key(const uint8_t *stage_key, CgShaderStage stage, const CgShaderStageInfo *info,
                                 const CgShaderAnswer *answers, uint32_t count, uint8_t *key) {
-    variant_key(stage_key, frozen().disk_stamps[stage], info, answers, count, key);
+    const auto &fz = frozen();
+    const uint8_t *stamp = fz.disk_stamps[stage];
+    if (stage == CG_SHADER_GEOMETRY) {
+        const int emulation = info ? info->geometry_emulation : 0;
+        if (emulation == 2) stamp = fz.geometry_draw_stamp;
+        else if (emulation == 1 || fz.h.no_geometry_stages) stamp = fz.geometry_compute_stamp;
+    }
+    variant_key(stage_key, stamp, info, answers, count, key);
 }
 
 CgShaderStatus cg_shader::shader_disk_translate(const CgShaderCode *code, const CgShaderStageInfo *info,

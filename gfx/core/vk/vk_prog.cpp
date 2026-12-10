@@ -33,6 +33,109 @@ static VkShaderStageFlagBits stage_bit(int s) {
     }
 }
 
+static uint64_t workgroup_size(uint32_t x, uint32_t y, uint32_t z) {
+    const uint64_t xy = uint64_t(x) * y;
+    return z && xy > UINT64_MAX / z ? UINT64_MAX : xy * z;
+}
+
+static bool subgroup_builtin(uint32_t builtin) {
+    return (builtin >= 36 && builtin <= 41) || (builtin >= 4416 && builtin <= 4420);
+}
+
+static bool entry_model_matches(uint32_t model, int stage) {
+    switch (stage) {
+    case CG_STAGE_VS: return model == 0;
+    case CG_STAGE_TCS: return model == 1;
+    case CG_STAGE_TES: return model == 2;
+    case CG_STAGE_GS: return model == 3;
+    case CG_STAGE_FS: return model == 4;
+    case CG_STAGE_CS: return model == 5;
+    case CG_STAGE_TASK: return model == 5364 || model == 5267;
+    case CG_STAGE_MESH: return model == 5365 || model == 5268;
+    default: return true;
+    }
+}
+
+bool vk_spirv_uses_subgroup(const uint32_t *words, size_t count, uint64_t *local_size, int stage) {
+    if (local_size) *local_size = 0;
+    if (!words || count < 5 || words[0] != 0x07230203) return false;
+
+    bool uses_subgroup = false;
+    bool has_entry_point = false;
+    bool has_literal_size = false;
+    uint32_t main_id = 0, workgroup_id = 0;
+    uint64_t literal_size = 0;
+    const uint32_t *local_ids = nullptr, *workgroup_ids = nullptr;
+    std::unordered_set<uint32_t> int32_types, subgroup_scopes;
+    std::unordered_map<uint32_t, uint32_t> constants;
+    for (size_t i = 5; i < count;) {
+        const uint32_t *w = words + i;
+        const uint32_t length = w[0] >> 16, op = w[0] & 0xffff;
+        if (!length || length > count - i) break;
+        i += length;
+
+        if (local_size) {
+            if (op == 15 && length >= 4) {   // OpEntryPoint
+                has_entry_point = true;
+                if (length >= 5 && entry_model_matches(w[1], stage) && w[3] == 0x6e69616du && w[4] == 0u)
+                    main_id = w[2];
+            } else if (op == 16 && length == 6 && w[2] == 17) {   // OpExecutionMode LocalSize
+                if (!has_entry_point || (main_id && w[1] == main_id)) {
+                    literal_size = workgroup_size(w[3], w[4], w[5]);
+                    has_literal_size = true;
+                }
+            } else if (op == 331 && length == 6 && w[2] == 38) {   // OpExecutionModeId LocalSizeId
+                if (!has_entry_point || (main_id && w[1] == main_id)) local_ids = w + 3;
+            } else if (op == 71 && length == 4 && w[2] == 11 && w[3] == 25) {   // OpDecorate BuiltIn WorkgroupSize
+                workgroup_id = w[1];
+            } else if (op == 44 && length == 6 && workgroup_id && w[2] == workgroup_id) {   // OpConstantComposite
+                workgroup_ids = w + 3;
+            }
+        }
+        const bool need_constants = local_size && (local_ids || workgroup_id);
+        if (!uses_subgroup || need_constants) {
+            if (op == 21 && length == 4 && w[2] == 32) {   // OpTypeInt, signed or unsigned
+                int32_types.insert(w[1]);
+            } else if (op == 43 && length == 4 && int32_types.count(w[1])) {   // OpConstant
+                if (need_constants) constants.emplace(w[2], w[3]);
+                if (!uses_subgroup && w[3] == 3) subgroup_scopes.insert(w[2]);   // Scope::Subgroup
+            }
+        }
+        if (!uses_subgroup) {
+            if (op == 17 && length == 2) {   // OpCapability: group operations, legacy subgroup ops and cooperative matrix
+                const uint32_t cap = w[1];
+                uses_subgroup = (cap >= 61 && cap <= 68) || cap == 4423 || cap == 4431 ||
+                                cap == 5297 || cap == 5357 || cap == 6022 || cap == 6026;
+            } else if (op == 71 && length == 4 && w[2] == 11) {   // OpDecorate BuiltIn: subgroup IDs, sizes and masks
+                uses_subgroup = subgroup_builtin(w[3]);
+            } else if (op == 72 && length == 5 && w[3] == 11) {   // OpMemberDecorate BuiltIn
+                uses_subgroup = subgroup_builtin(w[4]);
+            } else if ((op >= 333 && op <= 370) || op == 383 || (op >= 4421 && op <= 4422) ||
+                       (op >= 4428 && op <= 4432) || op == 5110 || op == 5111 || op == 5296) {
+                uses_subgroup = true;
+            } else if (op == 224 && length == 4) {   // OpControlBarrier: execution and memory scopes
+                uses_subgroup = subgroup_scopes.count(w[1]) || subgroup_scopes.count(w[2]);
+            } else if (op == 225 && length == 3) {   // OpMemoryBarrier: memory scope
+                uses_subgroup = subgroup_scopes.count(w[1]) != 0;
+            }
+        }
+        if (uses_subgroup && (!local_size || op == 54)) break;   // OpFunction starts after all modes/decorations/constants
+    }
+    // Vulkan precedence: BuiltIn WorkgroupSize overrides LocalSizeId and LocalSize.
+    if (local_size) {
+        const auto resolve_ids = [&](const uint32_t *ids) {
+            if (!ids) return;
+            const auto x = constants.find(ids[0]), y = constants.find(ids[1]), z = constants.find(ids[2]);
+            if (x != constants.end() && y != constants.end() && z != constants.end())
+                *local_size = workgroup_size(x->second, y->second, z->second);
+        };
+        if (workgroup_id) resolve_ids(workgroup_ids);
+        else if (local_ids) resolve_ids(local_ids);
+        else if (has_literal_size) *local_size = literal_size;
+    }
+    return uses_subgroup;
+}
+
 // OpDecorate %x Binding b -> b + base for the variables of set 0 (the descriptor pools' set keeps its bindings)
 static std::vector<uint32_t> with_binding_base(const uint32_t *w, size_t n, uint32_t base) {
     std::vector<uint32_t> out(w, w + n);
@@ -62,12 +165,17 @@ static void lanes(uint64_t h[2], const void *p, size_t n) {
     const uint8_t *b = (const uint8_t *)p;
     for (size_t i = 0; i < n; i++) h[0] = (h[0] ^ b[i]) * 0x100000001b3ull, h[1] = (h[1] ^ b[i]) * 0x100000001b3ull;
 }
-static std::string sobin_path(Vk *v, const std::vector<VkShaderCreateInfoEXT> &ci,
-                              const std::vector<VkDescriptorSetLayoutBinding> &bl, const std::vector<VkPushConstantRange> &push) {
+std::string vk_sobin_path(const Vk *v, std::span<const VkShaderCreateInfoEXT> ci,
+                          std::span<const VkDescriptorSetLayoutBinding> bl, std::span<const VkPushConstantRange> push) {
     uint64_t h[2] = {0xcbf29ce484222325ull, 0x84222325cbf29ce4ull};
     for (const VkShaderCreateInfoEXT &c : ci) {
         uint32_t w[4] = {(uint32_t)c.stage, (uint32_t)c.nextStage, (uint32_t)c.flags, (uint32_t)c.codeSize};
         lanes(h, w, sizeof w), lanes(h, c.pCode, c.codeSize);
+        // Size 0 keeps the existing cache key. A pinned stage adds its required size.
+        if (c.pNext) {
+            const auto *subgroup = static_cast<const VkShaderRequiredSubgroupSizeCreateInfoEXT *>(c.pNext);
+            lanes(h, &subgroup->requiredSubgroupSize, sizeof subgroup->requiredSubgroupSize);
+        }
     }
     for (const VkDescriptorSetLayoutBinding &b : bl) {
         uint32_t w[4] = {b.binding, (uint32_t)b.descriptorType, b.descriptorCount, (uint32_t)b.stageFlags};
@@ -78,6 +186,18 @@ static std::string sobin_path(Vk *v, const std::vector<VkShaderCreateInfoEXT> &c
     char name[40];
     snprintf(name, sizeof name, "/%016llx%016llx.bin", (unsigned long long)h[0], (unsigned long long)h[1]);
     return v->sobin_dir + name;
+}
+
+VkPipelineShaderStageCreateInfo vk_pipeline_stage_info(VkShaderStageFlagBits bit, VkShaderModule mod, bool pin32) {
+    static constexpr VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave32 = {
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, 32};
+    return {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, pin32 ? &wave32 : nullptr, 0, bit, mod, "main", nullptr};
+}
+
+VkShaderCreateInfoEXT vk_shader_object_info(bool pin32) {
+    static constexpr VkShaderRequiredSubgroupSizeCreateInfoEXT wave32 = {
+        VK_STRUCTURE_TYPE_SHADER_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT, nullptr, 32};
+    return {VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT, pin32 ? &wave32 : nullptr};
 }
 // "CGSOBIN1", the count, per shader its stage and size, then the bytes; 1 when the shaders were made from it
 // The disk payload is packed; Vulkan requires 16-byte-aligned binary input and output pointers.
@@ -91,6 +211,7 @@ static int sobin_load(Vk *v, const std::string &path, const std::vector<VkShader
     uint32_t cnt = 0;
     int ok = n >= 12 && !memcmp(f, "CGSOBIN1", 8);
     if (ok) memcpy(&cnt, f + 8, 4), ok = cnt == ci.size() && n >= 12 + 8ull * cnt;
+    // Reload with the same subgroup requirement used to compile the binary.
     std::vector<VkShaderCreateInfoEXT> bi(ci);
     std::vector<std::vector<ShaderBinaryBlock>> code(ci.size());
     uint64_t at = 12 + 8ull * cnt;
@@ -559,6 +680,21 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
         int s = order[k];
         if (!bins[s] || !bins[s]->refl) continue;
         const StageBin &b = *bins[s];
+        if (v->pinned_stages >> s & 1) {
+            const bool workgroup = s == CG_STAGE_CS || s == CG_STAGE_TASK || s == CG_STAGE_MESH;
+            uint64_t local_size = 0;
+            if (vk_spirv_uses_subgroup(b.spirv, b.words, workgroup ? &local_size : nullptr, s)) {
+                if (workgroup && !local_size) {
+                    snprintf(p->why, sizeof p->why, "wave32 stage workgroup size could not be resolved");
+                    return 0;
+                }
+                if (workgroup && local_size > 32ull * v->max_compute_workgroup_subgroups) {
+                    snprintf(p->why, sizeof p->why, "wave32 stage workgroup size exceeds device subgroup limit");
+                    return 0;
+                }
+                vp->stage_pin32 |= 1u << s;
+            }
+        }
         code.push_back(with_binding_base(b.spirv, b.words, vp->binding_base[s]));
         if (const char *dir = getenv("CG_VK_DUMP_SPV")) {   // diagnosis: every stage's SPIR-V as the device gets it
             char path[512];
@@ -575,7 +711,7 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
                 next = stage_bit(order[j]);
                 break;
             }
-        VkShaderCreateInfoEXT c = {VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT};
+        VkShaderCreateInfoEXT c = vk_shader_object_info(!v->pipe_mode && !as_modules && (vp->stage_pin32 >> s & 1));
         c.flags = nstages > 1 && s != CG_STAGE_CS ? VK_SHADER_CREATE_LINK_STAGE_BIT_EXT : 0;
         if (s == CG_STAGE_MESH && !(bins[CG_STAGE_TASK] && bins[CG_STAGE_TASK]->refl))   // (drawn with no task stage bound)
             c.flags |= VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT;
@@ -599,7 +735,7 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
         }
     } else {
         std::vector<VkShaderEXT> out(ci.size());
-        std::string bin = v->sobin_dir.empty() || ci.empty() ? "" : sobin_path(v, ci, bl, push);
+        std::string bin = v->sobin_dir.empty() || ci.empty() ? "" : vk_sobin_path(v, ci, bl, push);
         VkResult r = VK_SUCCESS;
         if (bin.empty() || !sobin_load(v, bin, ci, out.data())) {
             r = ci.empty() ? VK_ERROR_UNKNOWN : vkCreateShadersEXT(v->dev, (uint32_t)ci.size(), ci.data(), nullptr, out.data());
@@ -707,8 +843,7 @@ int vk_program_build(void *self, Program *p) {
         int ok = build_set(v, p, bins, state, vp, 1);
         if (ok) {
             VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
-                        vp->mod[CG_STAGE_CS], "main", nullptr};
+            ci.stage = vk_pipeline_stage_info(VK_SHADER_STAGE_COMPUTE_BIT, vp->mod[CG_STAGE_CS], vp->stage_pin32 >> CG_STAGE_CS & 1);
             ci.layout = vp->layout;
             VkResult r = vk_create_cached_pipeline(v, p, ci, 0, &vp->cs_pipe);
             if (r) snprintf(p->why, sizeof p->why, "vkCreateComputePipelines failed (%d)", (int)r), ok = 0;
@@ -766,8 +901,8 @@ int vk_program_build(void *self, Program *p) {
         ok = build_set(v, p, db, ds, vp->topo[t], 0) && build_set(v, p, cb, cs, vp->emu_cs[t], 1);
         if (ok) {
             VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
-                        vp->emu_cs[t]->mod[CG_STAGE_CS], "main", nullptr};
+            ci.stage = vk_pipeline_stage_info(VK_SHADER_STAGE_COMPUTE_BIT, vp->emu_cs[t]->mod[CG_STAGE_CS],
+                                              vp->emu_cs[t]->stage_pin32 >> CG_STAGE_CS & 1);
             ci.layout = vp->emu_cs[t]->layout;
             VkResult r = vk_create_cached_pipeline(v, p, ci, 1 + t, &vp->emu_cs[t]->cs_pipe);
             if (r) snprintf(p->why, sizeof p->why, "geometry emulation: vkCreateComputePipelines failed (%d)", (int)r), ok = 0;

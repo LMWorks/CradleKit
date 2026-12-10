@@ -10108,6 +10108,263 @@ void mirror_journal_test() {
     be->destroy(v);
 }
 
+void subgroup_spirv_test() {
+    const std::vector<uint32_t> header{0x07230203, 0x00010300, 0, 16, 0};
+    auto words = header;
+    const auto emit = [&](uint32_t op, std::initializer_list<uint32_t> operands) {
+        words.push_back((uint32_t(operands.size() + 1) << 16) | op);
+        words.insert(words.end(), operands);
+    };
+    uint64_t local_size = 1;
+    const auto uses_subgroup = [&] {
+        return cg::vk_spirv_uses_subgroup(words.data(), words.size(), &local_size);
+    };
+    emit(17, {1});   // OpCapability Shader
+    emit(16, {1, 17, 8, 4, 2});   // OpExecutionMode LocalSize
+    T_CHECK(!uses_subgroup());
+    T_EQ_U64(local_size, 64);
+    emit(339, {5, 6, 7, 8});   // OpGroupNonUniformBallot
+    T_CHECK(uses_subgroup());
+    T_EQ_U64(local_size, 64);
+
+    for (uint32_t builtin : {41u, 4416u}) {   // SubgroupLocalInvocationId and SubgroupEqMask
+        words = header;
+        emit(71, {1, 11, builtin});
+        T_CHECK(uses_subgroup());
+        T_EQ_U64(local_size, 0);
+        words = header;
+        emit(72, {1, 0, 11, builtin});   // OpMemberDecorate BuiltIn
+        T_CHECK(uses_subgroup());
+    }
+    for (uint32_t cap : {61u, 68u, 4423u, 4431u, 5297u, 5357u, 6022u, 6026u}) {
+        words = header;
+        emit(17, {cap});
+        T_CHECK(uses_subgroup());
+        emit(16, {1, 17, 32, 1, 1});
+        T_CHECK(uses_subgroup());
+        T_EQ_U64(local_size, 32);
+    }
+    for (uint32_t mode : {0u, 16u, 331u}) {
+        words = header;
+        emit(17, {5357});   // OpCapability CooperativeMatrixNV
+        if (mode == 16) emit(16, {1, 17, 4, 1, 1});        // LocalSize
+        if (mode == 331) emit(331, {1, 38, 3, 3, 3});      // LocalSizeId
+        emit(71, {5, 11, 25});   // BuiltIn WorkgroupSize overrides both execution modes
+        emit(21, {2, 32, 0});
+        emit(43, {2, 3, 2});
+        emit(43, {2, 4, UINT32_MAX});
+        emit(44, {6, 5, 4, 4, 4});   // OpConstantComposite
+        T_CHECK(uses_subgroup());
+        T_EQ_U64(local_size, UINT64_MAX);
+    }
+    // Unresolved BuiltIn WorkgroupSize (OpSpecConstantComposite) overrides literal LocalSize and yields 0.
+    words = header;
+    emit(17, {61});
+    emit(16, {1, 17, 32, 1, 1});
+    emit(71, {5, 11, 25});
+    emit(21, {2, 32, 0});
+    emit(43, {2, 3, 4});
+    emit(51, {6, 5, 3, 3, 3});   // OpSpecConstantComposite
+    T_CHECK(uses_subgroup());
+    T_EQ_U64(local_size, 0);
+    // LocalSizeId resolves when BuiltIn WorkgroupSize is absent.
+    words = header;
+    emit(17, {61});
+    emit(331, {1, 38, 3, 3, 3});
+    emit(21, {2, 32, 0});
+    emit(43, {2, 3, 2});
+    T_CHECK(uses_subgroup());
+    T_EQ_U64(local_size, 8);
+    // Multi-entry-point module: match execution mode to the requested stage's "main" entry point
+    // (place the unrelated oversized mode after "main" to catch last-mode-wins regressions).
+    words = header;
+    emit(17, {61});
+    emit(15, {5, 10, 0x6568746f, 0x72});      // GLCompute "othe" + "r\0" (id 10)
+    emit(15, {5, 11, 0x6e69616d, 0});         // GLCompute "main\0" (id 11)
+    emit(16, {11, 17, 32, 1, 1});             // valid mode on main
+    emit(16, {10, 17, 4096, 1, 1});           // oversized mode on non-main entry point
+    T_CHECK(cg::vk_spirv_uses_subgroup(words.data(), words.size(), &local_size, CG_STAGE_CS));
+    T_EQ_U64(local_size, 32);
+    // Wrong execution model for "main" does not match CG_STAGE_TASK.
+    T_CHECK(cg::vk_spirv_uses_subgroup(words.data(), words.size(), &local_size, CG_STAGE_TASK));
+    T_EQ_U64(local_size, 0);
+    // Four-word OpEntryPoint ("foo\0" with no interface IDs) must not match "main".
+    words = header;
+    emit(17, {61});
+    emit(15, {5, 10, 0x006f6f66});            // GLCompute "foo\0" (4 words, id 10)
+    emit(16, {10, 17, 32, 1, 1});
+    T_CHECK(cg::vk_spirv_uses_subgroup(words.data(), words.size(), &local_size, CG_STAGE_CS));
+    T_EQ_U64(local_size, 0);
+    for (uint32_t signedness : {0u, 1u}) {
+        words = header;
+        emit(21, {1, 32, signedness});   // OpTypeInt
+        emit(43, {1, 3, 2});            // Workgroup scope with result ID 3
+        emit(43, {1, 4, 3});            // Subgroup scope with result ID 4
+        const auto constants_end = words.size();
+        emit(224, {3, 3, 4});   // Workgroup control barrier, subgroup ID in the semantics operand
+        emit(225, {3, 4});      // Workgroup memory barrier
+        T_CHECK(!uses_subgroup());
+        words.resize(constants_end);
+        emit(224, {4, 3, 5});
+        T_CHECK(uses_subgroup());
+        words.resize(constants_end);
+        emit(224, {3, 4, 5});
+        T_CHECK(uses_subgroup());
+        words.resize(constants_end);
+        emit(225, {4, 5});
+        T_CHECK(uses_subgroup());
+    }
+    words = header;
+    emit(22, {1, 32});   // OpTypeFloat
+    emit(43, {1, 4, 3});
+    emit(225, {4, 5});
+    T_CHECK(!uses_subgroup());
+    words = header;
+    words.push_back((4u << 16) | 224u);   // Truncated instruction
+    T_CHECK(!uses_subgroup());
+}
+
+void check_pipeline_subgroup_size(const VkPipelineShaderStageCreateInfo &stage, bool pin) {
+    const auto *rss = static_cast<const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *>(stage.pNext);
+    T_EQ_U64(rss != nullptr, pin);
+    if (rss) {
+        T_EQ_U64(rss->sType, VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO);
+        T_CHECK(!rss->pNext);
+        T_EQ_U64(rss->requiredSubgroupSize, 32);
+    }
+}
+
+PFN_vkCreateComputePipelines create_subgroup_compute;
+bool expect_wave32;
+uint32_t subgroup_compute_calls;
+
+VKAPI_ATTR VkResult VKAPI_CALL check_subgroup_compute(VkDevice dev, VkPipelineCache cache, uint32_t count,
+                                                     const VkComputePipelineCreateInfo *info,
+                                                     const VkAllocationCallbacks *alloc, VkPipeline *out) {
+    subgroup_compute_calls += count;
+    if (subgroup_compute_calls > 1) return VK_ERROR_UNKNOWN;
+    for (uint32_t i = 0; i < count; ++i) check_pipeline_subgroup_size(info[i].stage, expect_wave32);
+    return create_subgroup_compute(dev, cache, count, info, alloc, out);
+}
+
+void subgroup_pipeline_test() {
+    for (bool pin : {false, true})
+        check_pipeline_subgroup_size(cg::vk_pipeline_stage_info(VK_SHADER_STAGE_COMPUTE_BIT, VK_NULL_HANDLE, pin), pin);
+
+    VkShaderCreateInfoEXT unpinned = cg::vk_shader_object_info(false), pinned = cg::vk_shader_object_info(true);
+    T_CHECK(!unpinned.pNext);
+    const auto *rss = static_cast<const VkShaderRequiredSubgroupSizeCreateInfoEXT *>(pinned.pNext);
+    T_CHECK(rss);
+    if (rss) {
+        T_EQ_U64(rss->sType, VK_STRUCTURE_TYPE_SHADER_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT);
+        T_CHECK(!rss->pNext);
+        T_EQ_U64(rss->requiredSubgroupSize, 32);
+    }
+    const uint32_t code_word = 0x07230203;
+    pinned.stage = unpinned.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    pinned.codeSize = unpinned.codeSize = sizeof code_word;
+    pinned.pCode = unpinned.pCode = &code_word;
+
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    bool size_control_enabled = false;
+    CgCoreHost host{&size_control_enabled, written, [](void *user, const char *line) {
+        if (strstr(line, "core: subgroups ") && strstr(line, "size control on"))
+            *static_cast<bool *>(user) = true;
+    }};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be != nullptr);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    T_CHECK(cg::vk_sobin_path(v, {&unpinned, 1}, {}, {}) != cg::vk_sobin_path(v, {&pinned, 1}, {}, {}));
+    VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceFeatures2 features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13};
+    cg::vkGetPhysicalDeviceFeatures2(v->pd, &features);
+    T_EQ_U64(size_control_enabled, !!f13.subgroupSizeControl);
+    VkPhysicalDeviceVulkan13Properties p13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+    VkPhysicalDeviceVulkan11Properties p11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, &p13};
+    VkPhysicalDeviceProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p11};
+    cg::vkGetPhysicalDeviceProperties2(v->pd, &props);
+    if ((p11.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (p11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT)) {
+        // A compute entry point running OpGroupNonUniformElect in a 32-invocation workgroup.
+        constexpr uint32_t code[] = {
+            0x07230203, 0x00010300, 0, 9, 0,
+            (2u << 16) | 17, 1, (2u << 16) | 17, 61,
+            (3u << 16) | 14, 0, 1,
+            (5u << 16) | 15, 5, 1, 0x6e69616d, 0,
+            (6u << 16) | 16, 1, 17, 32, 1, 1,
+            (2u << 16) | 19, 2, (3u << 16) | 33, 3, 2,
+            (2u << 16) | 20, 4, (4u << 16) | 21, 5, 32, 0,
+            (4u << 16) | 43, 5, 6, 3,
+            (5u << 16) | 54, 2, 1, 0, 3, (2u << 16) | 248, 7,
+            (4u << 16) | 333, 4, 8, 6, (1u << 16) | 253, (1u << 16) | 56,
+        };
+        CgShaderReflection refl{};
+        refl.stage = CG_SHADER_COMPUTE;
+        cg::Program program{};
+        auto &stage = program.st[CG_STAGE_CS];
+        stage.present = true;
+        stage.stage = CG_STAGE_CS;
+        stage.spirv = code;
+        stage.words = std::size(code);
+        stage.refl = &refl;
+        const bool pin = f13.subgroupSizeControl && p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32 &&
+                         p13.minSubgroupSize != p13.maxSubgroupSize && p13.maxComputeWorkgroupSubgroups >= 32 &&
+                         (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
+        T_EQ_U64(v->max_compute_workgroup_subgroups, p13.maxComputeWorkgroupSubgroups);
+        T_EQ_U64(v->pinned_stages >> CG_STAGE_CS & 1, pin);
+        create_subgroup_compute = cg::vkCreateComputePipelines;
+        cg::vkCreateComputePipelines = check_subgroup_compute;
+        expect_wave32 = pin;
+        subgroup_compute_calls = 0;
+        const bool built = cg::vk_program_build(v, &program);
+        if (!built) fprintf(stderr, "t_core_vk: subgroup compute pipeline: %s\n", program.why);
+        T_CHECK(built);
+        if (built) {
+            const auto *vp = static_cast<const cg::VkProg *>(program.be);
+            T_CHECK(vp->cs_pipe != VK_NULL_HANDLE);
+            T_EQ_U64(vp->stage_pin32 >> CG_STAGE_CS & 1, pin);
+            cg::vk_program_release(v, &program);
+        }
+        T_EQ_U64(subgroup_compute_calls, 1);
+
+        // Force the pin for rejection checks even on devices that cannot run wave32.
+        const uint32_t saved_pins = v->pinned_stages;
+        v->pinned_stages |= 1u << CG_STAGE_CS;
+        std::vector<uint32_t> bad(std::begin(code), std::end(code));
+        auto mode = std::find(bad.begin() + 5, bad.end(), (6u << 16) | 16);
+        mode[3] = mode[4] = UINT32_MAX;
+        const auto rejects = [&](const char *why) {
+            stage.spirv = bad.data();
+            stage.words = bad.size();
+            const bool built = cg::vk_program_build(v, &program);
+            T_CHECK(!built);
+            if (strcmp(program.why, why))
+                fprintf(stderr, "t_core_vk: subgroup compute pipeline: expected '%s', got '%s'\n", why, program.why);
+            T_CHECK(!strcmp(program.why, why));
+            if (built) cg::vk_program_release(v, &program);
+        };
+        rejects("wave32 stage workgroup size exceeds device subgroup limit");
+        bad[1] = 0x00010600;
+        bad[3] = 11;
+        const uint32_t local_size_id[] = {(6u << 16) | 331, 1, 38, 9, 10, 10};
+        std::copy(std::begin(local_size_id), std::end(local_size_id), mode);
+        const auto function = std::find(mode + 6, bad.end(), (5u << 16) | 54);
+        bad.insert(function, {(4u << 16) | 50, 5, 9, 32, (4u << 16) | 43, 5, 10, 1});   // OpSpecConstant, OpConstant
+        rejects("wave32 stage workgroup size could not be resolved");
+        T_EQ_U64(subgroup_compute_calls, 1);
+        v->pinned_stages = saved_pins;
+        cg::vkCreateComputePipelines = create_subgroup_compute;
+        printf("t_core_vk: subgroup compute pipeline (%u..%u, wave32 pin %s)\n",
+               p13.minSubgroupSize, p13.maxSubgroupSize, pin ? "on" : "off");
+    } else {
+        printf("t_core_vk: subgroup compute pipeline skipped (%u..%u, size control %s)\n",
+               p13.minSubgroupSize, p13.maxSubgroupSize, f13.subgroupSizeControl ? "on" : "off");
+    }
+    be->destroy(v);
+}
+
 void mirror_spirv_ranges_test() {
     CgShaderReflection reflection{};
     reflection.features = CG_SHADER_F_GLOBAL_MEMORY;
@@ -13165,6 +13422,11 @@ void import_demand_prep_convergence_test() {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--subgroup-only")) {
+        subgroup_spirv_test();
+        subgroup_pipeline_test();
+        return T_DONE();
+    }
 #ifndef __PROSPERO__
     if (argc == 2 && !strcmp(argv[1], "--scoped-barriers-diag")) {
         mem = static_cast<uint8_t *>(mirror_guest_memory(MEM_BYTES));
@@ -13188,6 +13450,7 @@ int main(int argc, char **argv) {
     const char *shader_bounds = getenv("CG_VK_SHADER_BOUNDS");
     const bool bounds = shader_bounds && atoi(shader_bounds) != 0;
     if (!import_only) {
+        subgroup_spirv_test();
         vertex_binding_test();
         pool_mru_idle_test();
         pool_replay_test();
@@ -13216,6 +13479,7 @@ int main(int argc, char **argv) {
     set_env("CG_VK_GS_BATCH", nullptr);
 #endif
     printf("t_core_vk: on %s\n", cg_core_device_name(probe));
+    if (!import_only) subgroup_pipeline_test();
     storage_pool_mru_test();
     barrier_elide_test();
 #ifndef __PROSPERO__

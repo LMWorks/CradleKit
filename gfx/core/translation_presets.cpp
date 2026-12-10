@@ -18,7 +18,9 @@ constexpr CgShaderHost nvidia_ada{
 };
 
 constexpr CgShaderHost radv{
-    .subgroup_size = 32, .storage_alignment = 4,
+    .subgroup_size = 64,
+    .pinned_stages = (1u << CG_SHADER_COMPUTE) | (1u << CG_SHADER_FRAGMENT) | (1u << CG_SHADER_TASK) | (1u << CG_SHADER_MESH),
+    .storage_alignment = 4,
     .float16 = 1, .int8 = 1, .int16 = 1, .float64 = 1,
     .storage_image_nonuniform = 1, .uniform_texel_nonuniform = 1, .storage_texel_nonuniform = 1,
     .position_invariant = 1, .fetch_bounds = 1, .texture_pools = 1,
@@ -42,7 +44,9 @@ constexpr CgShaderHost apple_moltenvk = [] {
 }();
 
 constexpr CgShaderHost intel_anv_dg2{
-    .subgroup_size = 32, .storage_alignment = 4,
+    .subgroup_size = 32,
+    .pinned_stages = (1u << CG_SHADER_COMPUTE) | (1u << CG_SHADER_TASK) | (1u << CG_SHADER_MESH),
+    .storage_alignment = 4,
     .float16 = 1, .int8 = 1, .int16 = 1,
     .storage_image_nonuniform = 1, .uniform_texel_nonuniform = 1, .storage_texel_nonuniform = 1,
     .position_invariant = 1, .fetch_bounds = 1, .texture_pools = 1,
@@ -56,13 +60,13 @@ constexpr uint32_t metal = TRANSLATE_EMULATE_GEOMETRY | TRANSLATE_STANDINS | TRA
 // still shares entries with a matching live target. Prebuild policy selects variants with their own keys.
 constexpr TranslationPreset presets[] = {
     {"nvidia-ada", 1, "GeForce RTX 4060 desktop/laptop, NVIDIA proprietary driver", nvidia_ada, 0, TRANSLATE_PIPELINES},
-    {"radv-rdna2", 1, "RADV RDNA2; reference translation class from Van Gogh and gfx1013", radv, 0, TRANSLATE_PIPELINES},
-    {"radv-rdna3", 1, "Radeon RX 7900 XTX (Navi 31), RADV Mesa 26.0.6", radv, 0, TRANSLATE_PIPELINES},
-    {"steam-deck", 1, "Steam Deck (Van Gogh), RADV Mesa 26.2.0-devel", radv, 0, TRANSLATE_PIPELINES},
+    {"radv-rdna2", 2, "RADV RDNA2; reference translation class from Van Gogh and gfx1013", radv, 0, TRANSLATE_PIPELINES},
+    {"radv-rdna3", 2, "Radeon RX 7900 XTX (Navi 31), RADV Mesa 26.0.6", radv, 0, TRANSLATE_PIPELINES},
+    {"steam-deck", 2, "Steam Deck (Van Gogh), RADV Mesa 26.2.0-devel", radv, 0, TRANSLATE_PIPELINES},
     {"apple-kosmickrisp", 1, "Apple M4, KosmicKrisp (Metal 4)", apple_kosmickrisp, metal, metal},
     {"apple-moltenvk", 1, "Apple M4, MoltenVK 1.4.2 with Metal argument buffers", apple_moltenvk, metal, metal},
-    {"intel-anv-dg2", 1, "Intel Arc A770 (DG2), ANV Mesa 25.0.2", intel_anv_dg2, TRANSLATE_PIPELINES, TRANSLATE_PIPELINES},
-    {"ps5-radv", 1, "PS5 gfx1013 RADV host model, Mesa 26.2.0 (0f86253f67)", radv, 0, TRANSLATE_PIPELINES},
+    {"intel-anv-dg2", 2, "Intel Arc A770 (DG2), ANV Mesa 25.0.2", intel_anv_dg2, TRANSLATE_PIPELINES, TRANSLATE_PIPELINES},
+    {"ps5-radv", 2, "PS5 gfx1013 RADV host model, Mesa 26.2.0 (0f86253f67)", radv, 0, TRANSLATE_PIPELINES},
 };
 
 template<class T> std::string field_value(const T &value) {

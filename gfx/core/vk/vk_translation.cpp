@@ -7,7 +7,25 @@ TranslationProfile vk_translation_profile(const VkTranslationCaps &caps, const C
     TranslationProfile profile;
     CgShaderHost &sh = profile.host;
     const bool metal = caps.driver == VK_DRIVER_ID_MOLTENVK || caps.driver == VK_DRIVER_ID_MESA_KOSMICKRISP;
-    sh.subgroup_size = 32;
+    const bool has_range = caps.subgroup_size_control && caps.max_subgroup_size;
+    const uint32_t default_size = caps.subgroup_size ? caps.subgroup_size : 32;
+    const uint32_t min_sg = has_range ? (caps.min_subgroup_size ? caps.min_subgroup_size : default_size) : default_size;
+    const uint32_t max_sg = has_range ? caps.max_subgroup_size : default_size;
+    sh.subgroup_size = max_sg;
+    // Pin eligible requiredSubgroupSizeStages to 32. Wider unpinned stages use
+    // warp_size_potentially_larger_than_guest lowering. Sub-32 unpinnable stages (e.g. DG2 fragment)
+    // fall outside the translator's >= 32 warp model.
+    if (has_range && min_sg <= 32 && max_sg >= 32 && min_sg != max_sg) {
+        constexpr VkShaderStageFlagBits stages[] = {
+            VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
+            VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+            VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_TASK_BIT_EXT, VK_SHADER_STAGE_MESH_BIT_EXT,
+        };
+        // Keep wave32 valid for any supported guest workgroup of up to 1024 invocations.
+        const int count = caps.max_compute_workgroup_subgroups >= 32 ? CG_SHADER_MESH + 1 : CG_SHADER_COMPUTE;
+        for (int stage = 0; stage < count; ++stage)
+            if (caps.required_subgroup_size_stages & stages[stage]) sh.pinned_stages |= 1u << stage;
+    }
     sh.storage_alignment = caps.storage_alignment;
     sh.float16 = caps.float16, sh.int8 = caps.int8, sh.int16 = caps.int16, sh.float64 = caps.float64;
     sh.fragment_barycentric = caps.barycentric && caps.driver != VK_DRIVER_ID_MOLTENVK;

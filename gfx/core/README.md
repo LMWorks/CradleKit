@@ -1116,7 +1116,12 @@ submitting thread:
   encoder's bound state carry over batches, and `hos/nvn/gfx_core.c` hands the last state to captures.
 - The staging ring is 256 MiB; a batch that needs more (the first one sends every pool whole) is submitted in parts.
   Buffer-to-image copies whose source offset is not a multiple of the texel size go through it too.
-- The translator's host is set from the device (16-bit types, subgroup 32, storage alignment; gl_Position invariant on
+- The Vulkan backend uses the device's maximum subgroup width when size control is available and its default width
+  otherwise. It requests 32 lanes for subgroup-using stages that can be pinned. Compute, task, and mesh pinning must
+  accommodate 1024 invocations. A pinned shader fails to build if its workgroup size cannot be resolved or exceeds
+  the device's subgroup limit. Unpinned stages on devices with a maximum width above 32 use the translator's
+  wider-subgroup lowering. Sub-32 hardware widths on stages Vulkan cannot pin fall outside the translator's warp model.
+- The translator's host is set from the device (16-bit types, subgroup width, storage alignment; gl_Position invariant on
   every device but NVIDIA's, for depth-equal passes after a pre-pass with other vertex code; on Metal devices the NaN
   guard on float colour outputs, as Apple's blender stores a NaN colour under a zero blend weight where NVN's adds
   nothing). On the pipeline path the guard covers only the float targets a pipeline blends: pixel stages are

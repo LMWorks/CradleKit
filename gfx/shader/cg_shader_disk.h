@@ -14,6 +14,8 @@
 
 namespace cg_shader {
 
+bool frozen_host(CgShaderHost *out);
+
 // Files contain little-endian integers, with no struct padding, pointers or host-sized fields.
 struct DiskWriter {
     std::vector<uint8_t> bytes;

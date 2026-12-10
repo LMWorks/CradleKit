@@ -41,6 +41,43 @@ int main() {
         }
     }
 
+    constexpr uint32_t workgroup_pins = (1u << CG_SHADER_COMPUTE) | (1u << CG_SHADER_TASK) | (1u << CG_SHADER_MESH);
+    constexpr uint32_t fragment_pin = 1u << CG_SHADER_FRAGMENT;
+    auto host = vk_translation_profile(radv_rdna3, {}).host;
+    T_EQ_U64(host.subgroup_size, 64);
+    T_EQ_U64(host.pinned_stages, workgroup_pins | fragment_pin);
+    auto subgroup_caps = radv_rdna3;
+    subgroup_caps.max_compute_workgroup_subgroups = 31;
+    T_EQ_U64(vk_translation_profile(subgroup_caps, {}).host.pinned_stages, fragment_pin);
+    subgroup_caps.max_compute_workgroup_subgroups = 32;
+    subgroup_caps.required_subgroup_size_stages = VK_SHADER_STAGE_ALL;
+    T_EQ_U64(vk_translation_profile(subgroup_caps, {}).host.pinned_stages, (1u << CG_STAGES) - 1);
+    subgroup_caps.subgroup_size_control = false;
+    host = vk_translation_profile(subgroup_caps, {}).host;
+    T_EQ_U64(host.subgroup_size, 64);
+    T_EQ_U64(host.pinned_stages, 0);
+    subgroup_caps.subgroup_size_control = true;
+    subgroup_caps.min_subgroup_size = 64;
+    host = vk_translation_profile(subgroup_caps, {}).host;
+    T_EQ_U64(host.subgroup_size, 64);
+    T_EQ_U64(host.pinned_stages, 0);
+    host = vk_translation_profile(intel_dg2, {}).host;
+    T_EQ_U64(host.subgroup_size, 32);
+    T_EQ_U64(host.pinned_stages, workgroup_pins);
+    subgroup_caps = intel_dg2;
+    subgroup_caps.required_subgroup_size_stages = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    T_EQ_U64(vk_translation_profile(subgroup_caps, {}).host.pinned_stages, (1u << CG_SHADER_COMPUTE) | fragment_pin);
+    subgroup_caps.max_subgroup_size = 0;
+    subgroup_caps.subgroup_size = 0;
+    host = vk_translation_profile(subgroup_caps, {}).host;
+    T_EQ_U64(host.subgroup_size, 32);
+    T_EQ_U64(host.pinned_stages, 0);
+    subgroup_caps.min_subgroup_size = 0;
+    subgroup_caps.max_subgroup_size = 32;
+    host = vk_translation_profile(subgroup_caps, {}).host;
+    T_EQ_U64(host.subgroup_size, 32);
+    T_EQ_U64(host.pinned_stages, 0);
+
     const auto *preset = translation_preset("radv-rdna3");
     const auto expected = translation_preset_profile(*preset, {});
     auto changed = radv_rdna3;

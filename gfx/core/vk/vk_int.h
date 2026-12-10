@@ -260,6 +260,7 @@ struct VkProg {
     uint32_t storage_bank_hi[CG_STAGES][CG_MAX_UBO] = {};
     bool cpu_buffer_inputs = false, has_storage_image_writes = false, owns_layouts = true;
     uint8_t viewports = 1;
+    uint8_t stage_pin32 = 0;
     std::vector<const CgShaderResource *> storage_resources[CG_STAGES];
     MirrorStageWrites mirror_stage[CG_STAGES];
     // A missing bit rules out an analyzed write. Collisions still query the map.
@@ -501,6 +502,7 @@ struct Vk {
     // The pipeline path (pipeline.h, vk_pipe.cpp): no shader objects, or CgCoreConfig.pipelines. statics: the PS_* the
     // device cannot set dynamically (they are in the key)
     int pipe_mode = 0, has_portability = 0;
+    uint32_t pinned_stages = 0, max_compute_workgroup_subgroups = 0;
     int nan_guard_blend = 0;   // the NaN guard on the blended float targets only (vk_fs_typed): Metal, pipelines
     uint32_t statics = 0;
     Pipelines *pipes = nullptr;
@@ -1471,6 +1473,11 @@ int vk_dlss_sizes(Vk *v, int method, uint32_t w, uint32_t h, uint32_t out[6]);  
 const char *vk_dlss_name(Vk *v);                     // cg_core_upscaler
 
 // vk_prog.cpp
+bool vk_spirv_uses_subgroup(const uint32_t *words, size_t count, uint64_t *local_size = nullptr, int stage = -1);
+VkPipelineShaderStageCreateInfo vk_pipeline_stage_info(VkShaderStageFlagBits bit, VkShaderModule mod, bool pin32);
+VkShaderCreateInfoEXT vk_shader_object_info(bool pin32);
+std::string vk_sobin_path(const Vk *v, std::span<const VkShaderCreateInfoEXT> ci,
+                          std::span<const VkDescriptorSetLayoutBinding> bl, std::span<const VkPushConstantRange> push);
 int vk_program_build(void *self, Program *p);
 // The pipeline path: set's pixel stage as a module for a pass whose colour targets have these formats (NVN numbers,
 // 0: none): the set's own when every target is float (or it has no pixel stage), else the stage translated with the

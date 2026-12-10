@@ -20,6 +20,7 @@
 #endif
 #include "vk_int.h"
 #include "vk_translation.h"
+#include "shader/cg_shader_disk.h"
 
 #ifdef __PROSPERO__
 extern "C" PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance, const char *);
@@ -506,8 +507,10 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
         *why = "the device has no descriptor indexing for the pools (runtime arrays, partially bound, update after bind)";
         return 0;
     }
-    VkPhysicalDeviceVulkan12Properties p12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
-    VkPhysicalDeviceProperties2 pp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p12};
+    VkPhysicalDeviceVulkan13Properties p13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+    VkPhysicalDeviceVulkan12Properties p12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES, &p13};
+    VkPhysicalDeviceVulkan11Properties p11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, &p12};
+    VkPhysicalDeviceProperties2 pp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p11};
     vkGetPhysicalDeviceProperties2(v->pd, &pp2);
     const auto &limits = v->props.limits;
     const VkTranslationCaps caps{
@@ -529,6 +532,11 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
         .draw_parameters = !!f11_have.shaderDrawParameters, .shader_objects = !!has_ext(ex, "VK_EXT_shader_object"),
         .dynamic_vertex = !!vi_have.vertexInputDynamicState,
         .dynamic_blend = e3_have.extendedDynamicState3ColorBlendEnable && e3_have.extendedDynamicState3ColorBlendEquation,
+        .subgroup_size = p11.subgroupSize,
+        .min_subgroup_size = p13.minSubgroupSize, .max_subgroup_size = p13.maxSubgroupSize,
+        .max_compute_workgroup_subgroups = p13.maxComputeWorkgroupSubgroups,
+        .required_subgroup_size_stages = p13.requiredSubgroupSizeStages,
+        .subgroup_size_control = !!f13_have.subgroupSizeControl,
     };
     TranslationProfile translation = vk_translation_profile(caps, *v->cfg);
     CgShaderHost &sh = translation.host;
@@ -665,6 +673,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     }
     f13.pipelineCreationCacheControl = v->cache_only;
     f13.shaderDemoteToHelperInvocation = f13_have.shaderDemoteToHelperInvocation;
+    f13.subgroupSizeControl = f13_have.subgroupSizeControl;
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
     f12.drawIndirectCount = v->has_draw_indirect_count = f12_have.drawIndirectCount;
     // A single draw uses its index or vertex count as its predicate, which can be any uint32_t.
@@ -794,7 +803,30 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     vkGetPhysicalDeviceProperties2(v->pd, &push_props);
     vk_log(v, "core: storage buffers a stage: %u (%u a stage, %u push descriptors a set)", sh.max_storage_buffers,
            limits.maxPerStageDescriptorStorageBuffers, push.maxPushDescriptors);
-    cg_shader_set_host(&sh);
+    v->pinned_stages = sh.pinned_stages;
+    v->max_compute_workgroup_subgroups = caps.max_compute_workgroup_subgroups;
+    CgShaderHost active;
+    if (!cg_shader_set_host(&sh) && cg_shader::frozen_host(&active)) {
+        const uint32_t active_sg = active.subgroup_size ? active.subgroup_size : 32;
+        const uint32_t dev_sg = sh.subgroup_size ? sh.subgroup_size : 32;
+        const uint32_t default_sg = caps.subgroup_size ? caps.subgroup_size : 32;
+        const uint32_t min_sg = caps.subgroup_size_control && caps.max_subgroup_size
+                                    ? (caps.min_subgroup_size ? caps.min_subgroup_size : default_sg)
+                                    : default_sg;
+        for (int s = 0; s <= CG_SHADER_MESH; s++) {
+            const uint32_t bit = 1u << s;
+            const bool active_wave32 = (active.pinned_stages & bit) || active_sg <= 32;
+            if ((dev_sg > 32 && active_wave32 && !(sh.pinned_stages & bit)) ||
+                (!active_wave32 && dev_sg > active_sg)) {
+                *why = "frozen shader host subgroup profile is incompatible with this Vulkan device";
+                return 0;
+            }
+            if (!active_wave32 && min_sg >= 32) v->pinned_stages &= ~bit;
+        }
+    }
+    vk_log(v, "core: subgroups %u..%u (default %u, size control %s), wave32 stage mask %#x",
+           caps.min_subgroup_size, caps.max_subgroup_size, caps.subgroup_size,
+           f13.subgroupSizeControl ? "on" : "off", v->pinned_stages);
     vkGetDeviceQueue(v->dev, v->qfam, 0, &v->q);
     if (v->vfam != UINT32_MAX) vkGetDeviceQueue(v->dev, v->vfam, 0, &v->vq);
     vk_log(v, "core: device %s, video decode queue %s; fragment barycentrics %s, 64-bit shared atomics %s, 64-bit image "

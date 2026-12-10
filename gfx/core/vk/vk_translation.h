@@ -18,6 +18,12 @@ struct VkTranslationCaps {
     bool denorm_flush32 = false, denorm_preserve32 = false, signed_zero16 = false, signed_zero32 = false;
     bool geometry = false, vertex_stores = false, draw_parameters = false;
     bool shader_objects = false, dynamic_vertex = false, dynamic_blend = false;
+    uint32_t subgroup_size = 32;
+    uint32_t min_subgroup_size = 32;
+    uint32_t max_subgroup_size = 32;
+    uint32_t max_compute_workgroup_subgroups = 0;
+    VkShaderStageFlags required_subgroup_size_stages = 0;
+    bool subgroup_size_control = false;
 };
 
 struct VkTranslationTarget {

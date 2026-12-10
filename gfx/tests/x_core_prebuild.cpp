@@ -333,6 +333,8 @@ void print_capabilities(const cg::VkTranslationCaps &caps) {
     CAP(denorm_flush32); CAP(denorm_preserve32); CAP(signed_zero16); CAP(signed_zero32);
     CAP(geometry); CAP(vertex_stores); CAP(draw_parameters);
     CAP(shader_objects); CAP(dynamic_vertex); CAP(dynamic_blend);
+    CAP(subgroup_size); CAP(min_subgroup_size); CAP(max_subgroup_size);
+    CAP(max_compute_workgroup_subgroups); CAP(required_subgroup_size_stages); CAP(subgroup_size_control);
 #undef CAP
 }
 

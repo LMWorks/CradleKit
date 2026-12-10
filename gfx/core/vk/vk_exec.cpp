@@ -2034,6 +2034,8 @@ static void shader_written(Enc &e, const Program *p, const VkProg *vp, int point
     } else for (const PoolBuf *p : pools) vk_mem_import_written(v, p);
 }
 
+static bool import_program_views(Enc &e, bool compute, bool without_wait);
+
 // Check before an SSBO or storage texel can change imported bytes that still have a newer image copy.
 enum class ImportOutputs { Ready, Rebind, Failed };
 template<bool Strict>
@@ -2082,11 +2084,42 @@ static ImportOutputs prepare_import_outputs(Enc &e, const VkProg *vp, int point)
     const uint64_t generation = v->flush_gen;
     if (!vk_img_import_seed(v, std::move(hits))) return ImportOutputs::Failed;
     if (!sync_flush(e, true)) return ImportOutputs::Failed;
+    bool seeded_refresh = false;
+    const bool compute = point == 1;
+    const Program *cur = encode_program(e, compute ? e.state().cprogram : e.state().program, SM_LOOKUP_BIND);
+    const bool matches_cur = cur && __atomic_load_n(&cur->state, __ATOMIC_ACQUIRE) == PROG_READY &&
+                             !cur->emulated && (const VkProg *)cur->be == vp;
+    std::vector<uint32_t> prev_sampled;
+    for (;;) {
+        const bool merged = v->import_merge_pending;
+        if (merged) {
+            if (!vk_img_merge_pending(v) || !sync_flush(e, true) || vk_submit_terminal(v))
+                return ImportOutputs::Failed;
+            seeded_refresh = true;
+        }
+        if (!v->import_images_pending) break;
+        const bool known = matches_cur && import_program_views(e, compute, false);
+        if (!sync_flush(e, true) || vk_submit_terminal(v)) return ImportOutputs::Failed;
+        if (known && e.import_sampled.empty() && !v->import_merge_pending) break;
+        if (known && !merged && !prev_sampled.empty() && e.import_sampled == prev_sampled) break;
+        const uint32_t copy = v->pool_cur;
+        const uint64_t dirty_gen = v->pool_dirty_gen;
+        if (known) prev_sampled = e.import_sampled;
+        vk_pool_sync(v, e.cb, *e.b->bt, known ? &e.import_sampled : nullptr);
+        if (!sync_flush(e, true) || vk_submit_terminal(v)) return ImportOutputs::Failed;
+        seeded_refresh = true;
+        if (copy != v->pool_cur) reset_bindings(e);
+        else {
+            e.pools_bound[1] = VK_NULL_HANDLE;
+            if (e.set0_history) e.set0_history[1].layout = VK_NULL_HANDLE;
+        }
+        if (v->pool_dirty_gen == dirty_gen && !v->import_merge_pending) break;
+    }
     if (resume) {
         begin_rendering(e, *e.pass, load);
         if (!e.in_pass) return ImportOutputs::Failed;
     }
-    if (resume || generation != v->flush_gen) {
+    if (resume || seeded_refresh || generation != v->flush_gen) {
         reset_bindings(e);
         return ImportOutputs::Rebind;
     }
@@ -3040,16 +3073,36 @@ static void refresh_import_images(Enc &e, bool resolve, bool compute, bool handl
         end_rendering(e, PASS_PART_CUT);
         e.in_pass = 0, v->cur_in_pass = 0;
     }
-    // Handle words that a shader could have changed are read only after its recording part finishes.
-    const bool known = resolve && (handles_ready || import_program_views(e, compute, false));
-    if (!sync_flush(e) || vk_submit_terminal(v)) return;
-    const uint32_t copy = v->pool_cur;
-    vk_pool_sync(v, e.cb, *e.b->bt, known ? &e.import_sampled : nullptr);
-    if (!sync_flush(e) || vk_submit_terminal(v)) return;
-    if (copy != v->pool_cur) reset_bindings(e);
-    else {
-        e.pools_bound[1] = VK_NULL_HANDLE;
-        if (e.set0_history) e.set0_history[1].layout = VK_NULL_HANDLE;
+    // Converge merges, handle scanning, and demand pool sync: preparing one dirty view
+    // can materialize an alias owner and collect page-wide marks that dirty another view
+    // or arm another merge on the same operation.
+    std::vector<uint32_t> prev_sampled;
+    bool first_pass = true;
+    for (;;) {
+        const bool merged = v->import_merge_pending;
+        if (merged) {
+            if (!vk_img_merge_pending(v) || !sync_flush(e) || vk_submit_terminal(v)) return;
+            handles_ready = false;
+        }
+        // Handle words that a shader could have changed are read only after its recording part finishes.
+        const bool known = resolve && (handles_ready || import_program_views(e, compute, false));
+        if (!sync_flush(e) || vk_submit_terminal(v)) return;
+        if (!first_pass && known && !merged && (e.import_sampled.empty() || e.import_sampled == prev_sampled) &&
+            !v->import_merge_pending)
+            break;
+        const uint32_t copy = v->pool_cur;
+        const uint64_t dirty_gen = v->pool_dirty_gen;
+        if (known) prev_sampled = e.import_sampled;
+        vk_pool_sync(v, e.cb, *e.b->bt, known ? &e.import_sampled : nullptr);
+        if (!sync_flush(e) || vk_submit_terminal(v)) return;
+        if (copy != v->pool_cur) reset_bindings(e);
+        else {
+            e.pools_bound[1] = VK_NULL_HANDLE;
+            if (e.set0_history) e.set0_history[1].layout = VK_NULL_HANDLE;
+        }
+        if (v->pool_dirty_gen == dirty_gen && !v->import_merge_pending) break;
+        handles_ready = false;
+        first_pass = false;
     }
     if (resume) begin_rendering(e, *e.pass, load);
 }
@@ -3743,15 +3796,25 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
     };
     VkRenderingAttachmentInfo ca[CG_MAX_COLOR], da, sa;
     Img *colors[CG_MAX_COLOR] = {}, *depth = nullptr;
-    const auto ready = [&](Img *im, const Attach &att, bool clear, uint32_t layers) {
+    uint32_t cleared_colors = 0;
+    const auto ready = [&](Img *im, const Attach &att, bool clear, uint32_t layers, uint32_t slot, bool &prepared) {
         const uint32_t level = att.view.base_level;
+        if (slot < CG_MAX_COLOR && (cleared_colors >> slot & 1)) return true;
         if (!vk_img_upload_pending(im, level)) return true;
         const auto mip = [level](uint32_t dim) { return level < 32 ? std::max(1u, dim >> level) : 1u; };
         const uint32_t total = im->d.target == 2 ? mip(im->d.depth) : im->layers;
-        if (!clear || att.view.base_layer || layers != total || p.w != mip(im->d.width) || p.h != mip(im->d.height))
-            return false;
-        vk_img_prepare_overwrite(v, e.cb, im);
-        return true;
+        if (clear && !att.view.base_layer && layers == total && p.w == mip(im->d.width) && p.h == mip(im->d.height)) {
+            vk_img_prepare_overwrite(v, e.cb, im);
+            if (slot < CG_MAX_COLOR) cleared_colors |= 1u << slot;
+            return true;
+        }
+        if (v->strict_import && vk_img_prepare(v, e.cb, im)) {
+            if (!im->dirty) vk_pool_clear_dirty(v, im);
+            if (!sync_flush(e) || vk_submit_terminal(v)) return false;
+            prepared = true;
+            return !vk_img_upload_pending(im, level);
+        }
+        return false;
     };
     uint32_t nc = p.ncolor, layers = UINT32_MAX, color_stores = 0;
     for (uint32_t i = 0; i < nc; i++) {
@@ -3809,13 +3872,27 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
     }
     if (layers == UINT32_MAX || !layers) layers = 1;
     ri.layerCount = layers;
-    for (uint32_t i = 0; i < nc; i++) {
-        if (colors[i] && !ready(colors[i], p.color[i], ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR, layers)) {
+    // Re-check attachments if preparing a later attachment materialized an alias owner
+    // and collected a page-wide mark that dirtied an earlier LOAD attachment.
+    bool converged = false;
+    for (uint32_t round = 0; round <= nc + 1; ++round) {
+        bool prepared = false;
+        for (uint32_t i = 0; i < nc; i++) {
+            if (colors[i] && !ready(colors[i], p.color[i], ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR, layers, i, prepared)) {
+                e.unsupported++;
+                return;
+            }
+        }
+        if (depth && !ready(depth, p.depth, false, layers, CG_MAX_COLOR, prepared)) {
             e.unsupported++;
             return;
         }
+        if (!prepared) {
+            converged = true;
+            break;
+        }
     }
-    if (depth && !ready(depth, p.depth, false, layers)) {
+    if (!converged) {
         e.unsupported++;
         return;
     }
@@ -3825,7 +3902,7 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
         if (!(color_stores >> i & 1)) continue;
         const uint32_t level = p.color[i].view.base_level;
         // A still-pending level was admitted only for a full attachment clear.
-        if (vk_img_upload_pending(im, level)) {
+        if ((cleared_colors >> i & 1) && vk_img_upload_pending(im, level)) {
             vk_img_retire_upload(v, im, level);
             retired_upload = true;
         }

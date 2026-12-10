@@ -510,6 +510,7 @@ static void pool_reset_bindings(Vk *v, uint32_t id, PoolWrites &wr, uint32_t bin
 void vk_pool_queue_dirty(Vk *v, const Img *im) {
     if (v->strict_import) {
         for (uint32_t id : im->pool_slots) v->pool_dirty_images.insert(id);
+        if (!im->pool_slots.empty()) v->import_images_pending = true;
         ++v->pool_dirty_gen;
     }
 }
@@ -659,6 +660,7 @@ static void pool_texture_views(Vk *v, VkCommandBuffer cb, const TexEntry *t, uin
         im->pool_slots.push_back(id);
         if (im->dirty) {
             v->pool_dirty_images.insert(id);
+            v->import_images_pending = true;
             ++v->pool_dirty_gen;
         }
     }
@@ -804,7 +806,6 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt, const std::vector<uin
     static thread_local std::vector<uint32_t> samp_ids;
     static thread_local std::vector<VkSampler> samp_new;
     if (v->import_merge_pending && !vk_img_merge_pending(v)) return;
-    if (v->strict_import) v->import_images_pending = false;
     if (!v->pool_filled) pool_fill(v, cb, wr);
     // The entries that changed since they were last written (a game registering the same texture again every frame
     // writes nothing). Vulkan forbids updating an element an earlier batch still executing may use, update after bind
@@ -932,7 +933,7 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt, const std::vector<uin
                 if (!im->dirty) vk_pool_clear_dirty(v, im);
             }
             if (v->strict_import)
-                v->import_images_pending |= !v->pool_dirty_images.empty();
+                v->import_images_pending = !v->pool_dirty_images.empty() || v->import_merge_pending;
         } else if (sampled) {
             for (uint32_t id : *sampled)
                 if (Img *im = v->pool_img[id]; im && im->dirty) prepare_slot(id, im);

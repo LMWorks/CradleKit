@@ -386,11 +386,15 @@ static uint32_t levels_in(const Img *im, uint64_t addr, uint64_t size) {
     return bits;
 }
 
+static const Img::Owned *find_owned(const Img *im, uint32_t level, uint32_t layer) {
+    if (!im->owned) return nullptr;
+    for (const Img::Owned &s : *im->owned)
+        if (s.level == level && s.layer == layer) return &s;
+    return nullptr;
+}
+
 static bool owns_layer(const Img *im, uint32_t level, uint32_t layer) {
-    if (!im->owned) return false;
-    return std::any_of(im->owned->begin(), im->owned->end(), [&](const Img::Owned &s) {
-        return s.level == level && s.layer == layer;
-    });
+    return find_owned(im, level, layer) != nullptr;
 }
 
 static uint32_t storage_levels_in(const Img *im, uint64_t addr, uint64_t size) {
@@ -601,6 +605,7 @@ bool vk_img_mark_storage(Vk *v, uint64_t addr, uint64_t size, TextureRefreshCaus
                 if (lo >= hi) continue;
                 remember_storage_write(own, physical + lo - a, hi - lo);
                 v->import_merge_pending = sampled = true;
+                if (v->strict_import) v->import_images_pending = true;
                 if (own.level < 32) levels |= 1u << own.level;
             }
         }
@@ -940,7 +945,10 @@ void vk_img_own_storage(Vk *v, Img *im, int level, uint32_t first, uint32_t coun
     const uint32_t last = first + std::min(count, layers - first);
     if (!im->owned) im->owned = std::make_unique<std::vector<Img::Owned>>();
     const uint64_t order = ++v->img_write_order;
+    std::vector<Img *> hits;
     for (uint32_t l = level < 0 ? 0 : (uint32_t)level; l < (level < 0 ? levels : (uint32_t)level + 1); ++l) {
+        LevelLayout L;
+        const bool have_layout = v->strict_import && level_layout(&im->d, l, &L);
         for (uint32_t layer = first; layer < last; ++layer) {
             auto &list = *im->owned;
             auto it = std::find_if(list.begin(), list.end(), [&](const Img::Owned &s) {
@@ -949,9 +957,56 @@ void vk_img_own_storage(Vk *v, Img *im, int level, uint32_t first, uint32_t coun
             Img::Owned state{l, layer, order, im->wb_fence, nullptr};
             if (it == list.end()) {
                 list.push_back(std::move(state));
+                ++v->owned_subresources;
                 ++v->img_owner_gen;
             } else *it = std::move(state);
-            if (v->strict_import) ++v->img_refresh_gen;
+            if (v->strict_import) {
+                ++v->img_refresh_gen;
+                if (have_layout) {
+                    const uint64_t off = (uint64_t)layer * im->d.layer_size + L.offset;
+                    image_storage(im, off, L.size, [&](uint64_t a, uint64_t n) {
+                        v->import_images_pending |= vk_img_mark_storage(v, a, n, TEX_OTHER, im);
+                        // Older GPU-owned aliases overlapping [a, a + n) are skipped by storage_levels_in;
+                        // mark their superseded levels dirty so reading them materializes in write order.
+                        if (v->owned_subresources > im->owned->size()) {
+                            hits.clear();
+                            vk_img_in_range(v, a, n, hits);
+                            for (Img *other : hits) {
+                                if (other == im || !other->owned || other->owned->empty()) continue;
+                                uint32_t dirty_bits = 0;
+                                bool all_levels = false;
+                                for (const Img::Owned &sub : *other->owned) {
+                                    if (sub.order >= order) continue;
+                                    LevelLayout OL;
+                                    if (!level_layout(&other->d, sub.level, &OL)) continue;
+                                    const uint64_t ooff = (uint64_t)sub.layer * other->d.layer_size + OL.offset;
+                                    bool overlaps = false;
+                                    image_storage(other, ooff, OL.size, [&](uint64_t oa, uint64_t on) {
+                                        if (a < oa + on && oa < a + n) overlaps = true;
+                                        return !overlaps;
+                                    });
+                                    if (!overlaps) continue;
+                                    if (sub.level < 32) dirty_bits |= 1u << sub.level;
+                                    else all_levels = true;
+                                }
+                                if (!dirty_bits && !all_levels) continue;
+                                other->uncertain_levels &= all_levels ? 0u : ~dirty_bits;
+                                other->refresh_causes |= 1u << TEX_OTHER;
+                                if (!other->dirty) {
+                                    other->dirty = 1;
+                                    other->dirty_levels = all_levels ? 0 : dirty_bits;
+                                } else if (all_levels) {
+                                    other->dirty_levels = 0;
+                                } else if (other->dirty_levels) {
+                                    other->dirty_levels |= dirty_bits;
+                                }
+                                if (other->pool_ref) vk_pool_queue_dirty(v, other);
+                            }
+                        }
+                        return true;
+                    });
+                }
+            }
         }
     }
 }
@@ -1180,6 +1235,52 @@ void DetileBatch::finish(Vk *v, VkCommandBuffer cb) {
     vk_barrier_all(cb);   // publish the image copies before their readers
 }
 
+// Return true if another image owns physical storage that is newer than (or authoritative for)
+// any dirty subresource of im. When out is non-null, append the intersecting physical ranges.
+static bool find_alias_owners(Vk *v, const Img *im, uint32_t levels, uint32_t only, uint32_t nlayer,
+                              std::vector<CgRange> *out) {
+    if (!v->owned_subresources) return false;
+    std::vector<Img *> hits;
+    bool found = false;
+    for (uint32_t l = 0; l < levels; ++l) {
+        if (only && (l > 31 || !(only >> l & 1))) continue;
+        LevelLayout L;
+        if (!level_layout(&im->d, l, &L)) continue;
+        for (uint32_t layer = 0; layer < nlayer; ++layer) {
+            const Img::Owned *im_own = find_owned(im, l, layer);
+            const uint64_t off = (uint64_t)layer * im->d.layer_size + L.offset;
+            image_storage(im, off, L.size, [&](uint64_t a, uint64_t n) {
+                if (v->incremental_writeback && a < Vk::WB_LIMIT && n <= Vk::WB_LIMIT - a &&
+                    !vk_may_write_back(v, a, n))
+                    return true;
+                hits.clear();
+                vk_img_in_range(v, a, n, hits);
+                for (Img *other : hits) {
+                    if (other == im || !other->owned || other->owned->empty()) continue;
+                    for (const Img::Owned &sub : *other->owned) {
+                        if (im_own && sub.order <= im_own->order) continue;
+                        LevelLayout OL;
+                        if (!level_layout(&other->d, sub.level, &OL)) continue;
+                        const uint64_t ooff = (uint64_t)sub.layer * other->d.layer_size + OL.offset;
+                        image_storage(other, ooff, OL.size, [&](uint64_t oa, uint64_t on) {
+                            const uint64_t lo = std::max(a, oa), hi = std::min(a + n, oa + on);
+                            if (lo < hi) {
+                                found = true;
+                                if (out) out->push_back({lo, hi - lo});
+                            }
+                            return out != nullptr || !found;
+                        });
+                        if (!out && found) return false;
+                    }
+                }
+                return true;
+            });
+            if (!out && found) return true;
+        }
+    }
+    return found;
+}
+
 // Outside any pass: a new image gets its layout; a written one its texels from its storage
 static bool prepare_image(Vk *v, VkCommandBuffer cb, Img *im, bool present,
                           bool no_wait = false, uint64_t *budget_bytes = nullptr,
@@ -1203,8 +1304,17 @@ static bool prepare_image(Vk *v, VkCommandBuffer cb, Img *im, bool present,
     int color = im->aspects == VK_IMAGE_ASPECT_COLOR_BIT;
     const uint32_t levels = im->d.levels ? im->d.levels : 1;
     const bool is3d = im->d.target == 2;
-    const uint32_t only = im->dirty == 1 ? im->dirty_levels : 0;   // (0: every level)
+    uint32_t only = im->dirty == 1 ? im->dirty_levels : 0;   // (0: every level)
     const uint32_t nlayer = is3d ? 1 : im->layers;
+    if (v->strict_import && guest && color) {
+        std::vector<CgRange> alias_owners;
+        if (find_alias_owners(v, im, levels, only, nlayer, no_wait ? nullptr : &alias_owners)) {
+            if (no_wait) return false;
+            if (!write_owned_storage(v, std::move(alias_owners), true)) return false;
+            if (!im->dirty) return true;
+            only = im->dirty == 1 ? im->dirty_levels : 0;
+        }
+    }
     uint64_t direct_bytes = 0, detile_bytes = 0;
     uint32_t detile = 0;
     struct DetileLayer { DetileSource src; uint32_t layer; };
@@ -1644,6 +1754,15 @@ int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, 
                  vk_mem_refresh_image_watch(v, *d) == ImageWatch::Failed) return 0;
         if (!vk_img_merge_pending(v)) return 0;
     }
+    if (!backing_writeback && v->strict_import && vk_img_upload_pending(im, level) && image_guest_storage(v, im)) {
+        std::vector<CgRange> alias_owners;
+        const uint32_t levels = im->d.levels ? im->d.levels : 1;
+        const uint32_t nlayer = d->target == 2 ? 1 : im->layers;
+        const uint32_t only = level < 32 ? 1u << level : 0;
+        if (find_alias_owners(v, im, levels, only, nlayer, &alias_owners) &&
+            !write_owned_storage(v, std::move(alias_owners), true))
+            return 0;
+    }
     if (vk_img_upload_pending(im, level) && im->owned && d->target != 2 && r->d > 1) {
         const uint32_t first = layer + (uint32_t)r->z;
         bool gpu = false, cpu = false;
@@ -1768,10 +1887,10 @@ static void wb_ref_image(Vk *v, Img *im, bool mark) {
 
 void vk_img_write_back_add(Vk *v, Img *im) {
     im->wb_stale = 1;
-    if (!v->incremental_writeback || im->aspects != VK_IMAGE_ASPECT_COLOR_BIT || !im->d.size ||
-        (!im->runs && im->d.addr >= Vk::WB_LIMIT)) return;
+    if (!v->incremental_writeback || im->aspects != VK_IMAGE_ASPECT_COLOR_BIT || !im->d.size) return;
     v->wb_stale_images.emplace(im->d.addr, im);
-    wb_ref_image(v, im, im->runs ? image_guest_storage(v, im, true) : wb_eligible(v, im->d));
+    if (im->runs || im->d.addr < Vk::WB_LIMIT)
+        wb_ref_image(v, im, im->runs ? image_guest_storage(v, im, true) : wb_eligible(v, im->d));
 }
 
 void vk_img_write_back_forget(Vk *v, Img *im) {
@@ -1978,7 +2097,8 @@ static bool write_owned_storage(Vk *v, std::vector<CgRange> ranges, bool collect
         tmp.resize(slice * slices);
         CgView vw{};
         vw.base_level = (uint16_t)s.level, vw.base_layer = (uint16_t)s.layer, vw.target = 0xff;
-        CgRegion r = {0, 0, 0, (int)L.w, (int)L.h, (int)slices};
+        const int is1d = im->d.target == 0 || im->d.target == 3;
+        CgRegion r = {0, 0, 0, (int)mip_w(im->d.width, s.level), is1d ? 1 : (int)mip_w(im->d.height, s.level), (int)slices};
         // The readback submits on the graphics queue and waits for its fence. This
         // also completes every earlier part before we write the guest backing.
         if (!vk_img_read(v, &im->d, &vw, &r, tmp.data(), row, slice, false, true)) return false;
@@ -1991,7 +2111,8 @@ static bool write_owned_storage(Vk *v, std::vector<CgRange> ranges, bool collect
     images.erase(std::unique(images.begin(), images.end()), images.end());
     for (Img *im : images) {
         auto &owned = *im->owned;
-        std::erase_if(owned, [&](const Img::Owned &o) { return selected.count(&o) != 0; });
+        const size_t removed = std::erase_if(owned, [&](const Img::Owned &o) { return selected.count(&o) != 0; });
+        v->owned_subresources = v->owned_subresources >= removed ? v->owned_subresources - (uint32_t)removed : 0;
         im->gpu_levels = 0;
         for (const auto &left : owned)
             if (left.level < 32) im->gpu_levels |= 1u << left.level;
@@ -2001,7 +2122,8 @@ static bool write_owned_storage(Vk *v, std::vector<CgRange> ranges, bool collect
         }
     }
     for (size_t i = publish_begin; i < ranges.size(); ++i)
-        vk_img_mark_storage(v, ranges[i].addr, ranges[i].size, collect ? TEX_WRITEBACK : TEX_MERGE, unchanged);
+        v->import_images_pending |= vk_img_mark_storage(v, ranges[i].addr, ranges[i].size,
+                                                        collect ? TEX_WRITEBACK : TEX_MERGE, unchanged);
     return true;
 }
 
@@ -2084,8 +2206,10 @@ void vk_img_observe(Vk *v, unsigned observers, uint64_t addr, uint64_t size, con
 }
 
 bool vk_img_import_has_owner(Vk *v, uint64_t addr, uint64_t size) {
-    if (!size || size > UINT64_MAX - addr) return false;
-    if (v->incremental_writeback && !vk_may_write_back(v, addr, size)) return false;
+    if (!size || size > UINT64_MAX - addr || !v->owned_subresources) return false;
+    if (v->incremental_writeback && addr < Vk::WB_LIMIT && size <= Vk::WB_LIMIT - addr &&
+        !vk_may_write_back(v, addr, size))
+        return false;
     static thread_local std::vector<Img *> images;
     images.clear();
     vk_img_in_range(v, addr, size, images);
@@ -2106,7 +2230,7 @@ bool vk_img_import_has_owner(Vk *v, uint64_t addr, uint64_t size) {
 }
 
 void vk_img_import_texel_owners(Vk *v, std::vector<CgRange> &hits) {
-    if (v->incremental_writeback && !__atomic_load_n(&v->wb_any, __ATOMIC_RELAXED)) return;
+    if (!v->owned_subresources) return;
     const auto ranges = vk_mem_import_texel_ranges(v);
     if (ranges.empty()) return;
     auto visit = [&](const Img *im) {
@@ -2140,18 +2264,22 @@ bool vk_img_import_seed(Vk *v, std::vector<CgRange> ranges) {
 bool vk_img_merge_pending(Vk *v) {
     if (!v->import_merge_pending) return true;
     if (v->cur_in_pass) return false;
-    std::vector<CgRange> changed;
-    for (const auto &[key, im] : v->imgs) {
-        if (!im->owned) continue;
-        for (const auto &s : *im->owned)
-            if (s.changed) changed.insert(changed.end(), s.changed->begin(), s.changed->end());
+    for (;;) {
+        std::vector<CgRange> changed;
+        for (const auto &[key, im] : v->imgs) {
+            if (!im->owned) continue;
+            for (const auto &s : *im->owned)
+                if (s.changed) changed.insert(changed.end(), s.changed->begin(), s.changed->end());
+        }
+        if (changed.empty()) {
+            v->import_merge_pending = false;
+            return true;
+        }
+        if (!write_owned_storage(v, std::move(changed), false)) {
+            vk_sync_failed(v, VK_ERROR_INITIALIZATION_FAILED, "image backing merge");
+            return false;
+        }
     }
-    if (!write_owned_storage(v, std::move(changed), false)) {
-        vk_sync_failed(v, VK_ERROR_INITIALIZATION_FAILED, "image backing merge");
-        return false;
-    }
-    v->import_merge_pending = false;
-    return true;
 }
 
 // The CPU reads [addr, addr + size): every stale colour image there is copied into its storage, after the batch that
@@ -2175,7 +2303,7 @@ void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size, CgRange *owned) {
             continue;
         }
         FormatInfo f = format_info(im->d.format);
-        if (!image_guest_storage(v, im, true) || !f.bpb || f.bw != 1) continue;
+        if (!image_guest_storage(v, im, true) || !f.bpb || im->astc_bw || im->d.samples > 1 || im->runs) continue;
         todo.push_back(im);
         if (im->wb_fence > fence) fence = im->wb_fence;
     }
@@ -2195,7 +2323,8 @@ void vk_img_write_back(Vk *v, uint64_t addr, uint64_t size, CgRange *owned) {
             CgView vw;
             memset(&vw, 0, sizeof vw);
             vw.base_level = (uint16_t)l, vw.target = 0xff;
-            CgRegion r = {0, 0, 0, (int)L.w, (int)L.h, (int)nz};
+            const int is1d = im->d.target == 0 || im->d.target == 3;
+            CgRegion r = {0, 0, 0, (int)mip_w(im->d.width, l), is1d ? 1 : (int)mip_w(im->d.height, l), (int)nz};
             if (!vk_img_read(v, &im->d, &vw, &r, tmp.data(), row, slice)) ok = 0;
             else ok = image_writeback_texels((uint8_t *)(uintptr_t)im->d.addr, &im->d, &vw, &r,
                                              tmp.data(), row, slice);
@@ -2439,6 +2568,10 @@ void vk_img_destroy(Vk *v, Img *im) {
         if (vk_sync_failed(v, r, "retire present source")) return;
         v->present_src = VK_NULL_HANDLE;
     }
+    if (im->owned) {
+        const size_t n = im->owned->size();
+        v->owned_subresources = v->owned_subresources >= n ? v->owned_subresources - (uint32_t)n : 0;
+    }
     img_untrack_unpinned(v, im);
     for (auto &vv : im->views) vkDestroyImageView(v->dev, vv.second, nullptr);
     vkDestroyImage(v->dev, im->img, nullptr);
@@ -2457,6 +2590,11 @@ void vk_img_purge_range(Vk *v, uint64_t addr, uint64_t size, std::vector<Img *> 
         const uint64_t iend = im->d.size > UINT64_MAX - im->d.addr ? UINT64_MAX : im->d.addr + im->d.size;
         if (!is_dummy_img(v, im) && im->d.addr < end && addr < iend) {
             if (retired) {
+                if (im->owned) {
+                    const size_t n = im->owned->size();
+                    v->owned_subresources = v->owned_subresources >= n ? v->owned_subresources - (uint32_t)n : 0;
+                    im->owned->clear();
+                }
                 img_untrack_unpinned(v, im);
                 vk_img_write_back_forget(v, im);
                 retired->push_back(im);

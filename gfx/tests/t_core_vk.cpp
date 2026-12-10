@@ -10077,6 +10077,753 @@ void import_fast_texel_writes_test() {
     be->destroy(v);
 }
 
+void import_bc_writeback_full_extent_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    const CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED) {
+        be->destroy(v);
+        return;
+    }
+    v->strict_import = v->incremental_writeback = true;
+    CgImage d = image();
+    d.addr += 2 * 65536;
+    d.format = 0x45;   // BC1 RGBA (4x4 blocks -> 256x256 texels = 64x64 blocks)
+    d.linear = 0;
+    d.width = d.height = 256;
+    d.levels = 1;
+    d.tile_h = 3;
+    d.gob_order = CG_GOB_SWITCH2;
+    cg::LevelLayout L{};
+    T_CHECK(cg::level_layout(&d, 0, &L));
+    d.size = d.layer_size = L.size;
+    std::vector<uint8_t> want((size_t)L.row_bytes * L.h);
+    for (size_t i = 0; i < want.size(); ++i) want[i] = (uint8_t)(((i * 37 + (i >> 6) * 13) % 251) + 1);
+    cg::swizzle(&d, L, reinterpret_cast<uint8_t *>(uintptr_t(d.addr)), 0, 1, want.data(), L.row_bytes, want.size());
+
+    cg::Img *im = cg::vk_img_get(v, &d, 0);
+    T_CHECK(im);
+    if (!im) { be->destroy(v); return; }
+    cg::vk_cmd_begin(v);
+    T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im));
+    T_EQ_U64(cg::vk_cmd_submit(v, 1, true), VK_SUCCESS);
+    T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+
+    auto check_full_mip = [&](const char *label) {
+        std::vector<uint8_t> got(want.size(), 0);
+        cg::deswizzle(&d, L, reinterpret_cast<const uint8_t *>(uintptr_t(d.addr)), 0, 1,
+                      got.data(), L.row_bytes, got.size());
+        size_t bad = 0;
+        for (size_t i = 0; i < want.size(); ++i) bad += got[i] != want[i];
+        if (bad) printf("t_core_vk: bc_writeback %s: %zu/%zu mismatched bytes\n", label, bad, want.size());
+        T_EQ_U64(bad, 0);
+    };
+
+    // 1. Strict write_owned_storage path (vk_img_import_seed): full 256x256 BC1 extent must survive.
+    memset(reinterpret_cast<void *>(uintptr_t(d.addr)), 0, d.size);
+    cg::vk_img_gpu_wrote(v, im, 0);
+    T_CHECK(cg::vk_img_import_seed(v, {{d.addr, d.size}}));
+    check_full_mip("strict_seed");
+
+    // 2. Strict partial CPU write + vk_img_merge_pending: CPU bytes are preserved while full 256x256 GPU BC1 extent merges back.
+    memset(reinterpret_cast<void *>(uintptr_t(d.addr)), 0, d.size);
+    cg::vk_img_gpu_wrote(v, im, 0);
+    const uint64_t cpu_off = cg::bl_offset(L, 0, 0, 0);
+    uint8_t cpu_block[8] = {0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10};
+    memcpy(reinterpret_cast<uint8_t *>(uintptr_t(d.addr + cpu_off)), cpu_block, sizeof cpu_block);
+    std::vector<uint8_t> want_merge = want;
+    memcpy(want_merge.data(), cpu_block, sizeof cpu_block);
+    cg::vk_img_mark_storage(v, d.addr + cpu_off, sizeof cpu_block, cg::TEX_CPU_MARK);
+    T_CHECK(v->import_merge_pending);
+    T_CHECK(cg::vk_img_merge_pending(v));
+    {
+        std::vector<uint8_t> got(want_merge.size(), 0);
+        cg::deswizzle(&d, L, reinterpret_cast<const uint8_t *>(uintptr_t(d.addr)), 0, 1,
+                      got.data(), L.row_bytes, got.size());
+        T_CHECK(got == want_merge);
+    }
+
+    // 3. Non-strict vk_img_write_back path: directly readable BC1 must write back the full 256x256 extent.
+    v->strict_import = false;
+    cg::swizzle(&d, L, reinterpret_cast<uint8_t *>(uintptr_t(d.addr)), 0, 1, want.data(), L.row_bytes, want.size());
+    cg::vk_cmd_begin(v);
+    im->dirty = 1, im->dirty_levels = 1;
+    T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im));
+    T_EQ_U64(cg::vk_cmd_submit(v, 2, true), VK_SUCCESS);
+    T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+    memset(reinterpret_cast<void *>(uintptr_t(d.addr)), 0, d.size);
+    cg::vk_img_gpu_wrote(v, im, 0);
+    cg::vk_img_write_back_mark(v);
+    cg::vk_img_write_back(v, d.addr, d.size);
+    check_full_mip("nonstrict_writeback");
+
+    be->destroy(v);
+}
+
+void import_pending_and_merge_rearm_test() {
+    struct CascadeWritten {
+        uint64_t trigger_addr = 0;
+        uint64_t cascade_addr = 0;
+        bool armed = false;
+    } cascade;
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    const CgCoreHost host{
+        &cascade,
+        [](void *u, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) -> uint64_t {
+            auto *c = static_cast<CascadeWritten *>(u);
+            if (!c->armed || !max) return 0;
+            if (addr <= c->trigger_addr && c->trigger_addr < addr + size) {
+                c->armed = false;
+                pages[0] = c->cascade_addr & ~4095ull;
+                return 1;
+            }
+            return 0;
+        },
+        quiet};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED || v->pool_sets.empty()) {
+        be->destroy(v);
+        return;
+    }
+    v->strict_import = v->incremental_writeback = true;
+    v->eager_ready_images = false;
+    CgImage img = image(), img2 = image(), alias2 = image();
+    img.addr += 2 * 65536;
+    img.width = img.height = 16, img.stride = 64, img.size = img.layer_size = 1024;
+    img2.addr = img.addr + 2048;   // same 4096-byte page as img, disjoint storage
+    img2.width = img2.height = 16, img2.stride = 64, img2.size = img2.layer_size = 1024;
+    alias2 = img2;
+    alias2.format = 0x99;          // BGRA8_UNORM: distinct Img sharing img2's bytes only
+    memset(reinterpret_cast<void *>(uintptr_t(img.addr)), 0x33, img.size);
+    memset(reinterpret_cast<void *>(uintptr_t(img2.addr)), 0x44, img2.size);
+    const CgView view = whole();
+    cg::Bindless bt;
+    bt.set_texture(9, &img, &view);
+    bt.set_texture(10, &img2, &view);
+    bt.set_texture(11, &alias2, &view);
+    static const std::vector<uint32_t> empty, all = {9, 10, 11};
+
+    cg::vk_cmd_begin(v);
+    cg::vk_pool_sync(v, v->cur_cb, bt, &all);
+    T_CHECK(!v->import_images_pending);
+    T_CHECK(v->pool_dirty_images.empty());
+    T_EQ_U64(cg::vk_cmd_submit(v, 1, true), VK_SUCCESS);
+    T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+    cg::Img *im = v->pool_img[9], *im2 = v->pool_img[10], *im_alias2 = v->pool_img[11];
+    T_CHECK(im && im2 && im_alias2);
+    if (!im || !im2 || !im_alias2) { be->destroy(v); return; }
+
+    // 1. vk_pool_queue_dirty re-arms import_images_pending unconditionally.
+    v->import_images_pending = false;
+    cg::vk_pool_queue_dirty(v, im);
+    T_CHECK(v->import_images_pending);
+    cg::vk_pool_clear_dirty(v, im);
+    v->import_images_pending = false;
+
+    // 2. Registering a newly dirty texture keeps import_images_pending armed after a deferred sync.
+    CgImage img3 = image();
+    img3.addr += 6 * 65536;
+    memset(reinterpret_cast<void *>(uintptr_t(img3.addr)), 0x55, img3.size);
+    bt.set_texture(12, &img3, &view);
+    cg::vk_cmd_begin(v);
+    cg::vk_pool_sync(v, v->cur_cb, bt, &empty);
+    T_CHECK(v->import_images_pending);
+    T_CHECK(v->pool_dirty_images.count(12) != 0);
+    T_EQ_U64(cg::vk_cmd_submit(v, 2, true), VK_SUCCESS);
+    T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+    cg::vk_pool_clear_dirty(v, v->pool_img[12]);
+    v->pool_img[12]->dirty = 0;
+
+    // 3. Cascading 2-owner merge: owner1's merge collects a host mark touching owner2 (disjoint from owner1).
+    // vk_img_merge_pending must loop until owner2 is also drained and alias2 (clean before merge) is dirtied.
+    cg::vk_img_gpu_wrote(v, im, 0);
+    cg::vk_img_gpu_wrote(v, im2, 0);
+    // Clean alias2 so only owner2's cascaded merge can dirty it.
+    im_alias2->dirty = 0, im_alias2->dirty_levels = 0;
+    cg::vk_pool_clear_dirty(v, im_alias2);
+    v->import_images_pending = false;
+    memset(reinterpret_cast<void *>(uintptr_t(img.addr)), 0x77, 16);
+    cg::vk_img_mark_storage(v, img.addr, 16, cg::TEX_CPU_MARK);
+    T_CHECK(v->import_merge_pending);
+    T_CHECK(v->import_images_pending);
+    T_EQ_U64(im_alias2->dirty, 0);
+
+    cascade.trigger_addr = img.addr;
+    cascade.cascade_addr = img2.addr;
+    cascade.armed = true;
+    v->import_images_pending = false;
+    T_CHECK(cg::vk_img_merge_pending(v));
+    T_CHECK(!cascade.armed);
+    T_CHECK(!v->import_merge_pending);
+    T_CHECK(!im->owned || im->owned->empty());
+    T_CHECK(!im2->owned || im2->owned->empty());
+    T_CHECK(im_alias2->dirty != 0);
+    T_CHECK(v->import_images_pending);
+    be->destroy(v);
+}
+
+void import_alias_owner_authority_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    const CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED || v->pool_sets.empty()) {
+        be->destroy(v);
+        return;
+    }
+    v->strict_import = v->incremental_writeback = v->eager_ready_images = true;
+
+    // Two overlapping BC1 images with different dimensions sharing one physical allocation.
+    CgImage small = image(), big = image();
+    small.addr = big.addr = A(IMG_OFF + 4 * 65536);
+    small.format = big.format = 0x45;   // BC1 RGBA
+    small.linear = big.linear = 0;
+    small.width = small.height = 128;
+    big.width = big.height = 256;
+    small.levels = big.levels = 1;
+    small.tile_h = 2, big.tile_h = 3;
+    small.gob_order = big.gob_order = CG_GOB_SWITCH2;
+    cg::LevelLayout Ls{}, Lb{};
+    T_CHECK(cg::level_layout(&small, 0, &Ls));
+    T_CHECK(cg::level_layout(&big, 0, &Lb));
+    small.size = small.layer_size = Ls.size;
+    big.size = big.layer_size = Lb.size;
+
+    // 1. Register big FIRST with a distinct initial pattern (0x55) so we prove GPU texels actually update.
+    memset(reinterpret_cast<void *>(uintptr_t(big.addr)), 0x55, big.size);
+    const CgView view = whole();
+    cg::Bindless bt;
+    bt.set_texture(12, &big, &view);
+    static const std::vector<uint32_t> empty, slot12 = {12};
+    cg::vk_cmd_begin(v);
+    cg::vk_pool_sync(v, v->cur_cb, bt, &slot12);
+    T_EQ_U64(cg::vk_cmd_submit(v, 1, true), VK_SUCCESS);
+    T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+    cg::Img *im_big = v->pool_img[12];
+    T_CHECK(im_big && !im_big->dirty);
+    if (!im_big) { be->destroy(v); return; }
+
+    // Upload small with pattern small_want onto GPU.
+    std::vector<uint8_t> small_want((size_t)Ls.row_bytes * Ls.h);
+    for (size_t i = 0; i < small_want.size(); ++i) small_want[i] = (uint8_t)(((i * 29 + 7) % 240) + 1);
+    cg::swizzle(&small, Ls, reinterpret_cast<uint8_t *>(uintptr_t(small.addr)), 0, 1,
+                small_want.data(), Ls.row_bytes, small_want.size());
+    cg::Img *im_small = cg::vk_img_get(v, &small, 0);
+    T_CHECK(im_small);
+    if (!im_small) { be->destroy(v); return; }
+    cg::vk_cmd_begin(v);
+    T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im_small));
+    T_EQ_U64(cg::vk_cmd_submit(v, 2, true), VK_SUCCESS);
+    T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+
+    // Compute expected linear BC1 bytes of big after small's swizzled backing replaces [0, small.size).
+    std::vector<uint8_t> expected_backing(big.size, 0x55);
+    cg::swizzle(&small, Ls, expected_backing.data(), 0, 1, small_want.data(), Ls.row_bytes, small_want.size());
+    std::vector<uint8_t> big_want((size_t)Lb.row_bytes * Lb.h);
+    cg::deswizzle(&big, Lb, expected_backing.data(), 0, 1, big_want.data(), Lb.row_bytes, big_want.size());
+
+    // Clobber guest backing with stale 0xee and declare small GPU-owned: clean alias big must be dirtied.
+    memset(reinterpret_cast<void *>(uintptr_t(small.addr)), 0xee, small.size);
+    v->import_images_pending = false;
+    cg::vk_img_gpu_wrote(v, im_small, 0);
+    T_CHECK(im_big->dirty != 0);
+    T_CHECK(v->pool_dirty_images.count(12) != 0);
+    T_CHECK(v->import_images_pending);
+
+    // 2. Eager no-wait sweep must DEFER big with incremental_writeback enabled.
+    cg::vk_cmd_begin(v);
+    cg::vk_pool_sync(v, v->cur_cb, bt, &empty, true);
+    T_CHECK(im_big->dirty != 0);
+    T_CHECK(im_small->owned && !im_small->owned->empty());
+    T_CHECK(v->import_images_pending);
+    T_EQ_U64(cg::vk_cmd_submit(v, 3, true), VK_SUCCESS);
+    T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+
+    // 3. Demand prepare must materialize small first, then upload big's GPU texels from materialized bytes.
+    cg::vk_cmd_begin(v);
+    cg::vk_pool_sync(v, v->cur_cb, bt, &slot12, false);
+    T_CHECK(!im_big->dirty);
+    T_CHECK(!im_small->owned || im_small->owned->empty());
+    T_EQ_U64(cg::vk_cmd_submit(v, 4, true), VK_SUCCESS);
+    T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+
+    std::vector<uint8_t> big_gpu(big_want.size(), 0);
+    const CgRegion big_r{0, 0, 0, (int)big.width, (int)big.height, 1};
+    T_CHECK(cg::vk_img_read(v, &big, &view, &big_r, big_gpu.data(), Lb.row_bytes, big_gpu.size(), false));
+    T_CHECK(big_gpu == big_want);
+
+    // 3b. With incremental_writeback disabled from the start (empty wb bitmap), alias lookup must still defer.
+    v->incremental_writeback = false;
+    cg::vk_img_write_back_mark(v);
+    T_EQ_U64(__atomic_load_n(&v->wb_any, __ATOMIC_RELAXED), 0);
+    memset(reinterpret_cast<void *>(uintptr_t(small.addr)), 0xdd, small.size);
+    cg::vk_img_gpu_wrote(v, im_small, 0);
+    T_EQ_U64(__atomic_load_n(&v->wb_any, __ATOMIC_RELAXED), 0);
+    T_CHECK(im_big->dirty != 0);
+    cg::vk_cmd_begin(v);
+    cg::vk_pool_sync(v, v->cur_cb, bt, &empty, true);
+    T_CHECK(im_big->dirty != 0);
+    T_CHECK(im_small->owned && !im_small->owned->empty());
+    T_EQ_U64(cg::vk_cmd_submit(v, 5, true), VK_SUCCESS);
+    T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+    cg::vk_cmd_begin(v);
+    cg::vk_pool_sync(v, v->cur_cb, bt, &slot12, false);
+    T_CHECK(!im_big->dirty);
+    T_CHECK(!im_small->owned || im_small->owned->empty());
+    T_EQ_U64(cg::vk_cmd_submit(v, 6, true), VK_SUCCESS);
+    T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+    v->incremental_writeback = true;
+
+    // 4. Simultaneous GPU-owned aliases A (order 1) and B (order 2): sampling A must observe B's newer bytes.
+    CgImage img_a = image(), img_b = image();
+    img_a.addr = img_b.addr = A(IMG_OFF + 6 * 65536);
+    img_b.format = 0x99;   // BGRA8_UNORM alias over same physical bytes as RGBA8_UNORM img_a
+    bt.set_texture(13, &img_a, &view);
+    bt.set_texture(14, &img_b, &view);
+    static const std::vector<uint32_t> slot13 = {13}, both1314 = {13, 14};
+    memset(reinterpret_cast<void *>(uintptr_t(img_a.addr)), 0x11, img_a.size);
+    cg::vk_cmd_begin(v);
+    cg::vk_pool_sync(v, v->cur_cb, bt, &both1314, false);
+    T_EQ_U64(cg::vk_cmd_submit(v, 7, true), VK_SUCCESS);
+    T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+    cg::Img *im_a = v->pool_img[13], *im_b = v->pool_img[14];
+    T_CHECK(im_a && im_b);
+    if (!im_a || !im_b) { be->destroy(v); return; }
+    std::vector<uint8_t> aa_texels(img_a.size, 0xaa), bb_texels(img_b.size, 0xbb);
+    T_CHECK(cg::vk_img_restore(v, &img_a, 1, aa_texels.data(), aa_texels.size()));
+    T_CHECK(cg::vk_img_restore(v, &img_b, 1, bb_texels.data(), bb_texels.size()));
+    cg::vk_img_gpu_wrote(v, im_a, 0);   // A owns with order 1
+    v->import_images_pending = false;
+    cg::vk_img_gpu_wrote(v, im_b, 0);   // B owns with order 2 without retiring A first
+    T_CHECK(im_a->owned && !im_a->owned->empty());
+    T_CHECK(im_b->owned && !im_b->owned->empty());
+    T_CHECK(im_a->dirty != 0);
+    T_CHECK(v->pool_dirty_images.count(13) != 0);
+    T_CHECK(v->import_images_pending);
+
+    cg::vk_cmd_begin(v);
+    cg::vk_pool_sync(v, v->cur_cb, bt, &slot13, false);
+    T_CHECK(!im_a->dirty);
+    T_EQ_U64(cg::vk_cmd_submit(v, 8, true), VK_SUCCESS);
+    T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+    uint8_t px_a[4]{};
+    const CgRegion r1{0, 0, 0, 1, 1, 1};
+    T_CHECK(cg::vk_img_read(v, &img_a, &view, &r1, px_a, 4, 4, false));
+    T_EQ_U64(px_a[0], 0xbb);
+    T_EQ_U64(px_a[3], 0xbb);
+
+    // 5. Deferred pool retirement must not double-decrement owned_subresources and hide a surviving owner.
+    CgImage doomed = image(), keeper = image(), keeper_alias = image();
+    doomed.addr = A(IMG_OFF + 10 * 65536);
+    keeper.addr = keeper_alias.addr = A(IMG_OFF + 12 * 65536);
+    keeper_alias.format = 0x99;
+    memset(reinterpret_cast<void *>(uintptr_t(doomed.addr)), 0x22, doomed.size);
+    memset(reinterpret_cast<void *>(uintptr_t(keeper.addr)), 0x66, keeper.size);
+    bt.set_texture(15, &keeper_alias, &view);
+    static const std::vector<uint32_t> slot15 = {15};
+    cg::Img *im_doomed = cg::vk_img_get(v, &doomed, 0);
+    cg::Img *im_keeper = cg::vk_img_get(v, &keeper, 0);
+    T_CHECK(im_doomed && im_keeper);
+    if (im_doomed && im_keeper) {
+        cg::vk_cmd_begin(v);
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im_doomed));
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im_keeper));
+        cg::vk_pool_sync(v, v->cur_cb, bt, &slot15, false);
+        T_EQ_U64(cg::vk_cmd_submit(v, 9, true), VK_SUCCESS);
+        T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+        cg::vk_img_gpu_wrote(v, im_doomed, 0);
+        cg::vk_img_gpu_wrote(v, im_keeper, 0);
+        T_EQ_U64(v->owned_subresources, 2);
+        std::vector<cg::Img *> retired;
+        cg::vk_img_purge_range(v, doomed.addr, doomed.size, &retired);
+        T_EQ_U64(retired.size(), 1);
+        T_EQ_U64(v->owned_subresources, 1);
+        for (cg::Img *dead : retired) cg::vk_img_destroy(v, dead);
+        T_EQ_U64(v->owned_subresources, 1);   // must NOT drop to 0 on reclamation!
+        memset(reinterpret_cast<void *>(uintptr_t(keeper.addr)), 0xee, keeper.size);
+        cg::vk_cmd_begin(v);
+        cg::vk_pool_sync(v, v->cur_cb, bt, &empty, true);
+        T_CHECK(v->pool_img[15]->dirty != 0);
+        cg::vk_pool_sync(v, v->cur_cb, bt, &slot15, false);
+        T_CHECK(!v->pool_img[15]->dirty);
+        T_EQ_U64(cg::vk_cmd_submit(v, 10, true), VK_SUCCESS);
+        T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+        uint8_t px_k[4]{};
+        T_CHECK(cg::vk_img_read(v, &keeper_alias, &view, &r1, px_k, 4, 4, false));
+        T_EQ_U64(px_k[0], 0x66);
+    }
+    be->destroy(v);
+}
+
+void import_overlap_attachment_load_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    const CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED) {
+        be->destroy(v);
+        return;
+    }
+    v->strict_import = v->incremental_writeback = true;
+    // Two distinct render-target images sharing the same physical bytes (RGBA8_UNORM vs BGRA8_UNORM).
+    CgImage rt_a = image(), rt_b = image();
+    rt_a.addr = rt_b.addr = A(IMG_OFF + 8 * 65536);
+    rt_b.format = 0x99;
+    memset(reinterpret_cast<void *>(uintptr_t(rt_a.addr)), 0, rt_a.size);
+    const CgView vw = whole();
+
+    // Two passes in a single batch: Pass 1 clears A (taking GPU ownership and dirtying B);
+    // Pass 2 starts on B with LOAD (no clear) and scissored clear, verifying B is prepared rather than skipped.
+    r.start();
+    CgRecTargets *t1 = r.put<CgRecTargets>(CG_REC_TARGETS);
+    t1->ncolor = 1, t1->has_color[0] = 1, t1->color[0] = rt_a, t1->color_view[0] = vw;
+    CgRecClearColor *cl = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    cl->slot = 0, cl->mask = 0xf, cl->c.f[0] = 0.25f, cl->c.f[1] = 0.5f, cl->c.f[2] = 0.75f, cl->c.f[3] = 1.0f;
+
+    CgRecTargets *t2 = r.put<CgRecTargets>(CG_REC_TARGETS);
+    t2->ncolor = 1, t2->has_color[0] = 1, t2->color[0] = rt_b, t2->color_view[0] = vw;
+    CgRecScissors *sc = r.put<CgRecScissors>(CG_REC_SCISSORS);
+    sc->first = 0, sc->n = 1, sc->r[0][0] = 0, sc->r[0][1] = 0, sc->r[0][2] = 16, sc->r[0][3] = 16;
+    CgRecClearColor *cl2 = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    cl2->slot = 0, cl2->mask = 0xf, cl2->c.f[0] = 0.0f, cl2->c.f[1] = 0.0f, cl2->c.f[2] = 1.0f, cl2->c.f[3] = 1.0f;
+
+    cg::Bindless bt;
+    cg::Batch batch{};
+    T_EQ_U64(execute_records(be, bt, 1, nullptr, &batch, true), 0);
+    T_EQ_U64(batch.draws_skipped, 0);
+
+    std::vector<uint8_t> px(rt_b.size, 0);
+    const CgRegion all{0, 0, 0, 64, 64, 1};
+    T_CHECK(be->read_image(v, &rt_b, &vw, &all, px.data(), rt_b.stride, px.size()));
+    // Top-left (0,0) was cleared by Pass 2 on BGRA8 (B=255, G=0, R=0, A=255); outside scissor (32,32) retains Pass 1's bytes!
+    T_EQ_U64(px[0], 255);
+    T_EQ_U64(px[1], 0);
+    T_EQ_U64(px[2], 0);
+    const uint8_t *p32 = px.data() + (32 * 64 + 32) * 4;
+    T_CHECK(p32[0] >= 60 && p32[0] <= 68);    // byte 0 = 0.25 * 255 = 64
+    T_CHECK(p32[1] >= 124 && p32[1] <= 132);  // byte 1 = 0.50 * 255 = 128
+    T_CHECK(p32[2] >= 188 && p32[2] <= 196);  // byte 2 = 0.75 * 255 = 191
+    T_EQ_U64(p32[3], 255);
+
+    // 2. Two-attachment LOAD pass: attachment 0 (A) is clean when first checked; preparing attachment 1 (B)
+    // materializes B's alias owner on the same 4096-byte page and collects a page mark that dirties A.
+    // Re-checking attachments must refresh A rather than retiring A's upload and keeping stale pixels.
+    const uint64_t shared_page = A(IMG_OFF + 18 * 65536);
+    CgImage att_a = image(), att_b_owner = image(), att_b = image();
+    att_a.addr = shared_page;
+    att_a.width = att_a.height = 16, att_a.stride = 64, att_a.size = att_a.layer_size = 1024;
+    att_b_owner = att_a;
+    att_b_owner.addr = shared_page + 2048;   // same 4096-byte page, disjoint from att_a
+    att_b = att_b_owner;
+    att_b.format = 0x99;                     // alias sharing att_b_owner's physical bytes
+
+    // Prepare att_a (RED) and att_b_owner (BLUE) + att_b initially so att_a is clean on GPU.
+    for (uint32_t i = 0; i < 16 * 16; ++i) {
+        uint8_t *pa = reinterpret_cast<uint8_t *>(uintptr_t(att_a.addr)) + i * 4;
+        pa[0] = 255, pa[1] = 0, pa[2] = 0, pa[3] = 255;
+        uint8_t *pb = reinterpret_cast<uint8_t *>(uintptr_t(att_b_owner.addr)) + i * 4;
+        pb[0] = 0, pb[1] = 0, pb[2] = 255, pb[3] = 255;
+    }
+    cg::Img *im_att_a = cg::vk_img_get(v, &att_a, 0);
+    cg::Img *im_att_b_owner = cg::vk_img_get(v, &att_b_owner, 0);
+    cg::Img *im_att_b = cg::vk_img_get(v, &att_b, 0);
+    T_CHECK(im_att_a && im_att_b_owner && im_att_b);
+    if (im_att_a && im_att_b_owner && im_att_b) {
+        cg::vk_cmd_begin(v);
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im_att_a));
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im_att_b_owner));
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im_att_b));
+        T_EQ_U64(cg::vk_cmd_submit(v, 2, true), VK_SUCCESS);
+        T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+        T_EQ_U64(im_att_a->dirty, 0);
+        T_EQ_U64(im_att_b->dirty, 0);
+
+        // Leave att_a and att_b clean through batch-wide prepare_images; Pass 1's clear of att_b_owner
+        // creates the owner and dirties att_b right before Pass 2 begins!
+        // Update att_a's guest backing to GREEN; deliver the page mark only when Pass 2's begin_rendering
+        // prepares att_b (slot 1) after already checking clean att_a (slot 0).
+        for (uint32_t i = 0; i < 16 * 16; ++i) {
+            uint8_t *pa = reinterpret_cast<uint8_t *>(uintptr_t(att_a.addr)) + i * 4;
+            pa[0] = 0, pa[1] = 255, pa[2] = 0, pa[3] = 255;
+        }
+        // Pass 1 clears att_b_owner (making att_b dirty AFTER prepare_images, right before Pass 2);
+        // Pass 2 has 2 LOAD attachments: att_a (slot 0, clean at entry) and att_b (slot 1, dirty at entry).
+        // Scissored clear on slot 0 touches (0..4, 0..4) only so slot 0 is stored and pixel (12, 12) is untouched.
+        r.start();
+        CgRecTargets *tp1 = r.put<CgRecTargets>(CG_REC_TARGETS);
+        tp1->ncolor = 1, tp1->has_color[0] = 1, tp1->color[0] = att_b_owner, tp1->color_view[0] = vw;
+        CgRecClearColor *cp1 = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+        cp1->slot = 0, cp1->mask = 0xf, cp1->c.f[0] = 0.0f, cp1->c.f[1] = 0.0f, cp1->c.f[2] = 1.0f, cp1->c.f[3] = 1.0f;
+
+        CgRecTargets *tp2 = r.put<CgRecTargets>(CG_REC_TARGETS);
+        tp2->ncolor = 2;
+        tp2->has_color[0] = 1, tp2->color[0] = att_a, tp2->color_view[0] = vw;
+        tp2->has_color[1] = 1, tp2->color[1] = att_b, tp2->color_view[1] = vw;
+        CgRecScissors *sc3 = r.put<CgRecScissors>(CG_REC_SCISSORS);
+        sc3->first = 0, sc3->n = 1, sc3->r[0][0] = 0, sc3->r[0][1] = 0, sc3->r[0][2] = 4, sc3->r[0][3] = 4;
+        CgRecClearColor *cp2 = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+        cp2->slot = 0, cp2->mask = 0xf, cp2->c.f[0] = 0.0f, cp2->c.f[1] = 0.0f, cp2->c.f[2] = 1.0f, cp2->c.f[3] = 1.0f;
+
+        struct AttPageMark { uint64_t page; uint32_t seen; bool armed; } apm{shared_page, 0, true};
+        v->host.user = &apm;
+        v->host.written = [](void *u, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) -> uint64_t {
+            auto *m = static_cast<AttPageMark *>(u);
+            if (!m->armed || !max) return 0;
+            if (addr <= m->page && m->page < addr + size) {
+                if (++m->seen < 2) return 0;
+                m->armed = false;
+                pages[0] = m->page;
+                return 1;
+            }
+            return 0;
+        };
+        cg::Batch batch2{};
+        T_EQ_U64(execute_records(be, bt, 3, nullptr, &batch2, true), 0);
+        T_CHECK(!apm.armed);
+        uint8_t px_a[16 * 16 * 4]{};
+        const CgRegion r16{0, 0, 0, 16, 16, 1};
+        T_CHECK(be->read_image(v, &att_a, &vw, &r16, px_a, att_a.stride, sizeof px_a));
+        // Inside scissor (0, 0) must be BLUE (confirming Pass 2 executed); untouched (12, 12) must be GREEN!
+        T_EQ_U64(px_a[0], 0);
+        T_EQ_U64(px_a[1], 0);
+        T_EQ_U64(px_a[2], 255);
+        T_EQ_U64(px_a[3], 255);
+        const uint8_t *p12 = px_a + (12 * 16 + 12) * 4;
+        T_EQ_U64(p12[0], 0);
+        T_EQ_U64(p12[1], 255);
+        T_EQ_U64(p12[2], 0);
+        T_EQ_U64(p12[3], 255);
+    }
+    be->destroy(v);
+}
+
+void import_demand_prep_convergence_test() {
+    struct PageMark {
+        uint64_t page = 0;
+        bool armed = false;
+    } mark;
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1, cfg.sync_pipelines = 1;
+    const CgCoreHost host{
+        &mark,
+        [](void *u, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) -> uint64_t {
+            auto *m = static_cast<PageMark *>(u);
+            if (!m->armed || !max) return 0;
+            if (addr <= m->page && m->page < addr + size) {
+                m->armed = false;
+                pages[0] = m->page;
+                return 1;
+            }
+            return 0;
+        },
+        quiet};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED || v->pool_sets.empty()) {
+        be->destroy(v);
+        return;
+    }
+    v->strict_import = v->incremental_writeback = true;
+    v->eager_ready_images = false;
+    cg::ProgramsConfig pc{};
+    pc.sync = 1, pc.build = be->program_build, pc.release = be->program_release, pc.be_self = v;
+    cg::Programs *programs = cg::programs_new(pc);
+    be->set_programs(v, programs);
+
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x48] |= 0xf;
+    // Sample handle c[3][0] (dirty alias_a) into R4..R7, and c[3][4] (clean tex_b) into output R0..R3.
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {tld_c3(4, 0), tld_c3(0, 1)});
+    CgStageCode sc[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                         {CG_STAGE_FS, fs.ctl.data(), fs.code.data(), (uint32_t)fs.code.size(), (uint32_t)fs.ctl.size()}};
+    const uint32_t prog = cg::programs_add(programs, sc, 2);
+    T_CHECK(cg::programs_ready(programs, cg::programs_get(programs, prog), 1));
+
+    const uint64_t page = A(IMG_OFF + 14 * 65536);
+    CgImage owner_a = image(), alias_a = image(), tex_b = image(), rt = image();
+    owner_a.addr = alias_a.addr = page;
+    owner_a.width = owner_a.height = alias_a.width = alias_a.height = 16;
+    owner_a.stride = alias_a.stride = 64;
+    owner_a.size = owner_a.layer_size = alias_a.size = alias_a.layer_size = 1024;
+    alias_a.format = 0x99;
+    tex_b = owner_a;
+    tex_b.addr = page + 2048;   // same 4096-byte page as owner_a, disjoint bytes
+    rt.addr = A(IMG_OFF + 16 * 65536);
+
+    // Fill owner_a with blue and tex_b with RED initially; prepare all three so tex_b is clean on GPU.
+    for (uint32_t i = 0; i < 16 * 16; ++i) {
+        uint8_t *pa = reinterpret_cast<uint8_t *>(uintptr_t(owner_a.addr)) + i * 4;
+        pa[0] = 0, pa[1] = 0, pa[2] = 255, pa[3] = 255;
+        uint8_t *pb = reinterpret_cast<uint8_t *>(uintptr_t(tex_b.addr)) + i * 4;
+        pb[0] = 255, pb[1] = 0, pb[2] = 0, pb[3] = 255;
+    }
+    const CgView vw = whole();
+    cg::Bindless bt;
+    // Put initially clean tex_b in LOWER slot (19) and dirty alias_a in HIGHER slot (20) so full-pool
+    // ascending-order walks also verify re-walking when preparing slot 20 dirties lower slot 19.
+    constexpr uint32_t slot_b = 19, slot_a = 20;
+    bt.set_texture(slot_b, &tex_b, &vw);
+    bt.set_texture(slot_a, &alias_a, &vw);
+    static const std::vector<uint32_t> both = {slot_b, slot_a};
+    cg::Img *im_owner_a = cg::vk_img_get(v, &owner_a, 0);
+    T_CHECK(im_owner_a);
+    if (!im_owner_a) { cg::programs_stop(programs); cg::programs_free(programs); be->destroy(v); return; }
+    cg::vk_cmd_begin(v);
+    T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im_owner_a));
+    cg::vk_pool_sync(v, v->cur_cb, bt, &both, false);
+    T_EQ_U64(cg::vk_cmd_submit(v, 1, true), VK_SUCCESS);
+    T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+    T_CHECK(!v->pool_img[slot_a]->dirty && !v->pool_img[slot_b]->dirty);
+
+    // Give owner_a GPU ownership -> dirties alias_a (slot_a), while tex_b (slot_b) stays clean.
+    cg::vk_img_gpu_wrote(v, im_owner_a, 0);
+    T_CHECK(v->pool_img[slot_a]->dirty != 0);
+    T_EQ_U64(v->pool_img[slot_b]->dirty, 0);
+
+    // Update tex_b to GREEN in guest RAM; the page mark will only be delivered during owner_a's writeback!
+    for (uint32_t i = 0; i < 16 * 16; ++i) {
+        uint8_t *pb = reinterpret_cast<uint8_t *>(uintptr_t(tex_b.addr)) + i * 4;
+        pb[0] = 0, pb[1] = 255, pb[2] = 0, pb[3] = 255;
+    }
+    const uint64_t VB = 3 << 20, UB = (3 << 20) + 4096;
+    const float verts[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    memcpy(mem + VB, verts, sizeof verts);
+    const uint32_t handles[2] = {slot_a, slot_b};
+    memcpy(mem + UB, handles, sizeof handles);
+
+    r.start();
+    CgRecTargets *t = r.put<CgRecTargets>(CG_REC_TARGETS);
+    t->ncolor = 1, t->has_color[0] = 1, t->color[0] = rt, t->color_view[0] = vw;
+    CgRecClearColor *cl = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    cl->slot = 0, cl->mask = 0xf;
+    CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+    vp->first = 0, vp->n = 1, vp->v[0][2] = vp->v[0][3] = 64;
+    CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+    va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+    CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+    vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+    CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+    vb->first = 0, vb->n = 1, vb->r[0] = {A(VB), sizeof verts};
+    CgRecBuf *ub = r.put<CgRecBuf>(CG_REC_UBO);
+    ub->stage = CG_STAGE_FS, ub->index = 0, ub->r = {A(UB), 256};
+    CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    pr->program = prog, pr->stages = 1 | 2;
+    draw();
+
+    // Arm the page mark ONLY for demand writeback inside execute_records (suppress initial vk_img_collect_marks).
+    mark.page = page;
+    mark.armed = false;
+    // Note: execute_records runs vk_img_collect_marks at submit start; arm via a write-back mark on owner_a's page
+    // after preparing rt? Instead, check direct refresh by arming mark right after owner_a's page is skipped at start:
+    // Use a separate page check: vk_img_collect_marks queries the coalesced image range starting at page,
+    // whereas write_owned_storage queries exact [owner_a.addr, owner_a.addr + owner_a.size) with size == 1024!
+    cg::Batch batch{};
+    // Skip the batch-start vk_img_collect_marks query on `page` (call 1), then report `page`
+    // on call 2 when demand preparation of alias_a runs write_owned_storage inside the draw.
+    struct ExactWritebackMark {
+        uint64_t page;
+        uint32_t seen;
+        bool armed;
+    } exact{page, 0, true};
+    v->host.user = &exact;
+    v->host.written = [](void *u, uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) -> uint64_t {
+        auto *m = static_cast<ExactWritebackMark *>(u);
+        if (!m->armed || !max) return 0;
+        if (addr <= m->page && m->page < addr + size) {
+            if (++m->seen < 2) return 0;
+            m->armed = false;
+            pages[0] = m->page;
+            return 1;
+        }
+        return 0;
+    };
+    T_EQ_U64(execute_records(be, bt, 2, programs, &batch, true), 0);
+    T_CHECK(!exact.armed);
+    uint8_t px[4]{};
+    const CgRegion r1{32, 32, 0, 1, 1, 1};
+    T_CHECK(be->read_image(v, &rt, &vw, &r1, px, 4, 4));
+    // Same draw MUST have converged and sampled GREEN (0, 255, 0, 255) from tex_b, NOT stale RED!
+    T_EQ_U64(px[0], 0);
+    T_EQ_U64(px[1], 255);
+    T_EQ_U64(px[2], 0);
+    T_EQ_U64(px[3], 255);
+
+    // 2. Unresolved-handle (!known) full-pool walk: mark the program as having storage writes so
+    // import_program_views returns false (!known); preparing higher slot 20 triggers write_owned_storage
+    // and dirties lower slot 19 (tex_b -> YELLOW), so full-pool walk must re-walk before the draw.
+    cg::vk_img_gpu_wrote(v, im_owner_a, 0);
+    T_CHECK(v->pool_img[slot_a]->dirty != 0);
+    T_EQ_U64(v->pool_img[slot_b]->dirty, 0);
+    for (uint32_t i = 0; i < 16 * 16; ++i) {
+        uint8_t *pb = reinterpret_cast<uint8_t *>(uintptr_t(tex_b.addr)) + i * 4;
+        pb[0] = 255, pb[1] = 255, pb[2] = 0, pb[3] = 255;   // YELLOW
+    }
+    r.start();
+    CgRecTargets *t2 = r.put<CgRecTargets>(CG_REC_TARGETS);
+    t2->ncolor = 1, t2->has_color[0] = 1, t2->color[0] = rt, t2->color_view[0] = vw;
+    CgRecClearColor *cl2 = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    cl2->slot = 0, cl2->mask = 0xf;
+    CgRecViewports *vp2 = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+    vp2->first = 0, vp2->n = 1, vp2->v[0][2] = vp2->v[0][3] = 64;
+    CgRecVattr *va2 = r.put<CgRecVattr>(CG_REC_VATTR);
+    va2->first = 0, va2->n = 1, va2->a[0] = CgVattr{0x2e, 0, 0};
+    CgRecVstream *vst2 = r.put<CgRecVstream>(CG_REC_VSTREAM);
+    vst2->first = 0, vst2->n = 1, vst2->stride[0] = 16;
+    CgRecVbuf *vb2 = r.put<CgRecVbuf>(CG_REC_VBUF);
+    vb2->first = 0, vb2->n = 1, vb2->r[0] = {A(VB), sizeof verts};
+    CgRecBuf *ub2 = r.put<CgRecBuf>(CG_REC_UBO);
+    ub2->stage = CG_STAGE_FS, ub2->index = 0, ub2->r = {A(UB), 256};
+    CgRecProgram *pr2 = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    pr2->program = prog, pr2->stages = 1 | 2;
+    draw();
+
+    exact = {page, 0, true};
+    auto *vp_obj = static_cast<cg::VkProg *>(cg::programs_get(programs, prog)->be);
+    vp_obj->mirror_storage_writes = 1;
+    cg::Batch batch2{};
+    T_EQ_U64(execute_records(be, bt, 3, programs, &batch2, true), 0);
+    vp_obj->mirror_storage_writes = 0;
+    T_CHECK(!exact.armed);
+    T_CHECK(be->read_image(v, &rt, &vw, &r1, px, 4, 4));
+    // Full-pool walk (!known) MUST re-walk after slot 20 dirtied lower slot 19 and render YELLOW (255, 255, 0, 255)!
+    T_EQ_U64(px[0], 255);
+    T_EQ_U64(px[1], 255);
+    T_EQ_U64(px[2], 0);
+    T_EQ_U64(px[3], 255);
+    cg::programs_stop(programs);
+    cg::programs_free(programs);
+    be->destroy(v);
+}
+
 int main(int argc, char **argv) {
     const bool import_only = argc == 2 && !strcmp(argv[1], "--ps5-import-only");
 #ifndef __PROSPERO__
@@ -10148,6 +10895,11 @@ int main(int argc, char **argv) {
         import_handle_readback_test();
         import_eager_ready_sweep_test();
         import_fast_texel_writes_test();
+        import_bc_writeback_full_extent_test();
+        import_pending_and_merge_rearm_test();
+        import_alias_owner_authority_test();
+        import_overlap_attachment_load_test();
+        import_demand_prep_convergence_test();
         import_split_image_test();
         import_idle_eviction_test();
         import_idle_pool_sync_test();
@@ -10300,6 +11052,11 @@ int main(int argc, char **argv) {
     import_texture_consumer_test();
     import_descriptor_coverage_test();
     import_handle_readback_test();
+    import_bc_writeback_full_extent_test();
+    import_pending_and_merge_rearm_test();
+    import_alias_owner_authority_test();
+    import_overlap_attachment_load_test();
+    import_demand_prep_convergence_test();
     import_split_image_test();
     import_idle_eviction_test();
     import_idle_pool_sync_test();

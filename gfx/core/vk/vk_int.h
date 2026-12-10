@@ -796,6 +796,7 @@ struct Vk {
     uint64_t img_shader_index_gen = 0;
     std::vector<uint64_t> img_span_ends, img_run_ends;   // subtree maximum physical ends
     uint64_t img_refresh_gen = 0, img_owner_gen = 1;
+    uint32_t owned_subresources = 0;
     struct ImportWriteMemo { uint64_t stamp; CgRange range; };
     ImportWriteMemo import_write_memo[256] = {};
     uint64_t import_memo_stamp = 0, import_memo_part = 0, import_memo_images = 0, import_memo_refresh = 0;

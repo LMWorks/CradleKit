@@ -252,6 +252,8 @@ struct VkProg {
     VkShaderStageFlagBits bits[CG_STAGES] = {};
     VkDescriptorSetLayout set[CG_STAGES] = {};
     int set_of[CG_STAGES];   // 0 for a stage the program has (every stage is in set 0), -1 none
+    uint8_t active_stages = 0;
+    static_assert(CG_STAGES <= 8);
     int use_desc_set = 0;    // 1 when set 0 exceeds maxPushDescriptors and uses per-frame VkDescriptorSet allocation
     bool has_shader_writes = false;
     bool mirror_storage_writes = false, mirror_global_writes = false, mirror_texel_writes = false;

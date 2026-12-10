@@ -581,6 +581,7 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
         if (b.refl->bindings > top) top = b.refl->bindings;
         base += top;
         vp->set_of[s] = 0;
+        vp->active_stages |= uint8_t(1u << s);
         if (b.refl->push_constant_bytes) {
             if (b.refl->push_constant_bytes > vp->push_bytes) vp->push_bytes = b.refl->push_constant_bytes;
             vp->push_stages |= (VkShaderStageFlags)stage_bit(s);

@@ -373,11 +373,23 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
     std::vector<VkDescriptorSetLayoutBinding> bl;
     int nstages = 0;
     uint32_t base = 0;
+    const auto shader_writes = [](const CgShaderResource &res) {
+        return (res.flags & CG_SHADER_RES_WRITTEN) &&
+               (res.kind == CG_SHADER_RES_STORAGE || res.kind == CG_SHADER_RES_IMAGE || res.kind == CG_SHADER_RES_IMAGE_BUFFER);
+    };
     for (int s : order) {
-        if (!bins[s] || !bins[s]->refl) continue;
+        if (!bins[s]) continue;
+        if (!bins[s]->refl) {
+            vp->has_shader_writes = true;
+            continue;
+        }
         const StageBin &b = *bins[s];
         const auto &r = *b.refl;
         const auto resources = std::span(r.resources, r.resource_count);
+        const auto pooled = std::span(r.pooled, r.pooled_count);
+        vp->has_shader_writes |= (r.features & CG_SHADER_F_GLOBAL_MEMORY) ||
+                                 std::any_of(resources.begin(), resources.end(), shader_writes) ||
+                                 std::any_of(pooled.begin(), pooled.end(), shader_writes);
         const bool has_readonly = std::any_of(resources.begin(), resources.end(), storage_readonly_reflection);
         const bool storage = std::any_of(resources.begin(), resources.end(), [](const CgShaderResource &res) {
             return res.kind == CG_SHADER_RES_STORAGE && (res.flags & CG_SHADER_RES_WRITTEN);
@@ -391,7 +403,7 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
         }
         vp->mirror_storage_writes |= storage;
         auto buffer_bank = [](uint32_t bank) { return bank >= 3 && bank - 3 < CG_MAX_UBO; };
-        for (const auto &res : std::span(r.pooled, r.pooled_count)) {
+        for (const auto &res : pooled) {
             if (res.kind == CG_SHADER_RES_IMAGE && (res.flags & CG_SHADER_RES_WRITTEN)) {
                 vp->has_storage_image_writes = true;
                 if (!(res.flags & CG_SHADER_RES_PER_DRAW) && res.count <= 64)
@@ -405,6 +417,8 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
             }
         }
         vp->mirror_texel_writes = !vp->mirror_texels.empty();
+        vp->has_shader_writes |= vp->mirror_storage_writes || vp->mirror_global_writes ||
+                                 vp->mirror_texel_writes || vp->has_storage_image_writes;
         nstages++;
         vp->binding_base[s] = base;
         // Keep pointers into the program's immutable write analysis.

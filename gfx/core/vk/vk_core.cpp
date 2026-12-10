@@ -437,7 +437,11 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
             return vk_mem_import_probe(V(self), epoch, addr, size);
         };
         b->import_copy_hazard = [](void *self, uint64_t addr, uint64_t size) {
-            return vk_img_native_copy_hazard(V(self), addr, size) || vk_mem_may_readback(V(self), addr, size);
+            if (const int reason = vk_img_native_copy_hazard(V(self), addr, size, false)) return reason;
+            return vk_mem_may_readback(V(self), addr, size) ? 4 : 0;
+        };
+        b->import_copy_hazard_detail = [](void *self, uint64_t addr, uint64_t size) {
+            return vk_img_native_copy_hazard(V(self), addr, size, true) | (vk_mem_may_readback(V(self), addr, size) ? 4 : 0);
         };
         b->write_back = be_write_back_import;
         b->import_copy_write_back = be_import_copy_write_back;

@@ -556,6 +556,8 @@ int cg_core_import_access_enabled(const CgCore *c);   // effective after backend
 // Renderer-managed backing (image writeback or copied-buffer readback) needs submit ordering.
 // Returns -1 when the backend requires the conservative access path.
 int cg_core_import_copy_hazard(const CgCore *c, uint64_t addr, uint64_t size);
+// Sample all hazard reasons: 1 for tracked image pages, 2 for coarse image coverage, 4 for buffer readback.
+int cg_core_import_copy_hazard_detail(const CgCore *c, uint64_t addr, uint64_t size);
 // Resolve renderer-owned contents for a guest-synchronized native copy. Under submit ordering.
 void cg_core_import_copy_write_back(CgCore *c, uint64_t addr, uint64_t size, CgRange *owned);
 int cg_core_import_cpu_access(CgCore *c, uint64_t addr, uint64_t size, int write);

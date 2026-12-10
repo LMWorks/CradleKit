@@ -164,20 +164,23 @@ void vk_query_op(Vk *v, int op) {
     q->reports += op == CG_COUNTER_REPORT;
 }
 
-void vk_query_draw(Vk *v, VkCommandBuffer cb, int end) {
+bool vk_query_draw(Vk *v, VkCommandBuffer cb, int end) {
     Queries *q = (Queries *)v->queries;
-    if (!q || q->seg >= q->live.size() || !q->live[q->seg]) return;
+    if (!q || q->seg >= q->live.size() || !q->live[q->seg]) return false;
     if (end) {
-        if (q->active) vkCmdEndQuery(cb, q->cur.qp, q->cur.used - 1), q->active = 0;
-        return;
+        if (!q->active) return false;
+        vkCmdEndQuery(cb, q->cur.qp, q->cur.used - 1);
+        q->active = 0;
+        return true;
     }
     if (!q->cur.qp || q->cur.used >= q->cur.cap) {
         q->cur.ev.push_back(EV_UNKNOWN);
-        return;
+        return false;
     }
     vkCmdBeginQuery(cb, q->cur.qp, q->cur.used, v->has_precise_occlusion ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     q->cur.ev.push_back((int64_t)q->cur.used++);
     q->active = 1;
+    return true;
 }
 
 void vk_query_batch_end(Vk *v, uint64_t fence) {

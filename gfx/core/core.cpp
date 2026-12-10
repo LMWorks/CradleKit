@@ -894,6 +894,10 @@ int cg_core_import_access_enabled(const CgCore *c) {
 int cg_core_import_copy_hazard(const CgCore *c, uint64_t addr, uint64_t size) {
     return c->be && c->be->import_copy_hazard ? c->be->import_copy_hazard(c->be->self, addr, size) : -1;
 }
+int cg_core_import_copy_hazard_detail(const CgCore *c, uint64_t addr, uint64_t size) {
+    return c->be && c->be->import_copy_hazard_detail ? c->be->import_copy_hazard_detail(c->be->self, addr, size)
+                                                     : cg_core_import_copy_hazard(c, addr, size);
+}
 
 void cg_core_import_copy_write_back(CgCore *c, uint64_t addr, uint64_t size, CgRange *owned) {
     if (c->be && c->be->import_copy_write_back) c->be->import_copy_write_back(c->be->self, addr, size, owned);

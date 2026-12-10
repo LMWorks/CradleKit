@@ -2064,19 +2064,16 @@ int vk_may_write_back(const Vk *v, uint64_t addr, uint64_t size) {
     return 0;
 }
 
-bool vk_img_native_copy_hazard(const Vk *v, uint64_t addr, uint64_t size) {
+int vk_img_native_copy_hazard(const Vk *v, uint64_t addr, uint64_t size, [[maybe_unused]] bool detailed) {
 #ifdef __PROSPERO__
     if (v->incremental_writeback) {
-        if (!size || addr >= Vk::WB_LIMIT || !__atomic_load_n(&v->wb_any, __ATOMIC_ACQUIRE)) return false;
+        if (!size || addr >= Vk::WB_LIMIT || !__atomic_load_n(&v->wb_any, __ATOMIC_ACQUIRE)) return 0;
         const uint64_t end = addr + std::min(size, Vk::WB_LIMIT - addr);
-        for (uint64_t g = addr >> Vk::WB_SHIFT; g <= (end - 1) >> Vk::WB_SHIFT; ++g) {
-            if (!(__atomic_load_n(v->wb_bits + g / 64, __ATOMIC_ACQUIRE) >> (g % 64) & 1)) continue;
-            if (v->wb_cpu_pages.hits(g, addr, end)) return true;
-        }
-        return false;
+        return detailed ? v->wb_cpu_pages.probe_range<true>(v->wb_bits, addr, end)
+                        : v->wb_cpu_pages.probe_range<false>(v->wb_bits, addr, end);
     }
 #endif
-    return vk_may_write_back(v, addr, size);
+    return vk_may_write_back(v, addr, size) ? 2 : 0;
 }
 
 static bool write_owned_storage(Vk *v, std::vector<CgRange> ranges, bool collect, CgRange *owned) {

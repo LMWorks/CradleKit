@@ -545,7 +545,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
 #ifdef __PROSPERO__
     const bool access_diagnostics = setting("CG_VK_SHADER_ACCESS_DIAG", false);
 #else
-    const bool access_diagnostics = diagnostics || submit_profile_enabled;
+    const bool access_diagnostics = setting("CG_VK_SHADER_ACCESS_DIAG", diagnostics || submit_profile_enabled);
 #endif
     if (sh.access_bounds && shader_bda && access_diagnostics)
         sh.access_diagnostics = 1u | (have.features.fragmentStoresAndAtomics ? 2u : 0u) |
@@ -598,6 +598,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     v->coarse_ledger = v->strict_import && setting("CG_VK_COARSE_LEDGER", true);
     v->dynamic_diff = setting("CG_VK_DYNAMIC_DIFF", true);
     v->barrier_elide = setting("CG_VK_BARRIER_ELIDE", true);
+    v->scoped_barriers = setting("CG_VK_SCOPED_BARRIERS", true);
     v->fast_descriptor_inputs = v->strict_import && setting("CG_VK_FAST_DESCRIPTOR_INPUTS", true);
     v->eager_ready_images = v->strict_import && setting("CG_VK_EAGER_READY_IMAGES", true);
     v->fast_texel_writes = v->strict_import && setting("CG_VK_FAST_TEXEL_WRITES", true);
@@ -946,10 +947,10 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
 int vk_dev_init(Vk *v, const char **why) { return dev_init(v, why, nullptr); }
 
 bool vk_query_translation(const CgCoreConfig &cfg, VkTranslationTarget &target, const char **why) {
-    Vk v{};
-    v.cfg = &cfg;
-    const bool ok = dev_init(&v, why, &target);
-    vk_dev_destroy(&v);
+    auto v = std::make_unique<Vk>();
+    v->cfg = &cfg;
+    const bool ok = dev_init(v.get(), why, &target);
+    vk_dev_destroy(v.get());
     return ok;
 }
 
@@ -1521,10 +1522,14 @@ VkResult vk_wait_all(Vk *v, const char *site) {
 }
 
 void vk_barrier_all(VkCommandBuffer cb) {
+    vk_barrier_scoped(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+}
+
+void vk_barrier_scoped(VkCommandBuffer cb, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access) {
     // The indirect command read named although MEMORY_READ covers it: Intel's Windows driver (31.0.101.4502, Iris Xe)
     // otherwise lets a later vkCmdDrawIndirect read its arguments before a shader's writes to them land
-    VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                           VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+    VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, src_stage, src_access,
+                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT};
     VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &mb, 0, nullptr, 0, nullptr};
     vkCmdPipelineBarrier2(cb, &di);
@@ -1543,26 +1548,26 @@ static void image_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, V
 // Run before enabling guest rendering, media, or the window.
 extern "C" [[noreturn]] void cg_ps5_gpu_selftest(void) {
     const CgCoreConfig config{.device = CG_DEVICE_VULKAN, .mem_mode = CG_MEM_MIRROR};
-    Vk v{};
-    v.cfg = &config;
+    auto v = std::make_unique<Vk>();
+    v->cfg = &config;
     const char *why = nullptr;
-    vk_log(&v, "core: GPU selftest: starting offscreen clear and readback");
-    if (!dev_init(&v, &why, nullptr, true)) {
-        vk_log(&v, "[RED] core: GPU selftest: failed to initialize (%s)", why ? why : "unknown");
+    vk_log(v.get(), "core: GPU selftest: starting offscreen clear and readback");
+    if (!dev_init(v.get(), &why, nullptr, true)) {
+        vk_log(v.get(), "[RED] core: GPU selftest: failed to initialize (%s)", why ? why : "unknown");
         plat_exit(EXIT_FAILURE);
     }
 
     // Keep the callback owner and submitted resources alive through the failure exit.
     const auto fail = [&](const char *site, VkResult result) {
-        vk_log(&v, "[RED] core: GPU selftest: %s failed (%d)", site, int(result));
+        vk_log(v.get(), "[RED] core: GPU selftest: %s failed (%d)", site, int(result));
         plat_exit(EXIT_FAILURE);
     };
 #define CHECK_SELFTEST(call) do { const VkResult r = (call); if (r != VK_SUCCESS) fail(#call, r); } while (0)
     const auto allocate = [&](VkMemoryRequirements req, VkMemoryPropertyFlags flags, VkDeviceMemory *memory) {
-        for (uint32_t i = 0; i < v.mp.memoryTypeCount; i++) {
-            if ((req.memoryTypeBits & (1u << i)) && (v.mp.memoryTypes[i].propertyFlags & flags) == flags) {
+        for (uint32_t i = 0; i < v->mp.memoryTypeCount; i++) {
+            if ((req.memoryTypeBits & (1u << i)) && (v->mp.memoryTypes[i].propertyFlags & flags) == flags) {
                 VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, i};
-                return vkAllocateMemory(v.dev, &ai, nullptr, memory);
+                return vkAllocateMemory(v->dev, &ai, nullptr, memory);
             }
         }
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -1576,33 +1581,33 @@ extern "C" [[noreturn]] void cg_ps5_gpu_selftest(void) {
         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE,
         0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED
     };
-    CHECK_SELFTEST(vkCreateImage(v.dev, &image_info, nullptr, &image));
+    CHECK_SELFTEST(vkCreateImage(v->dev, &image_info, nullptr, &image));
     VkMemoryRequirements req;
     VkDeviceMemory image_memory;
-    vkGetImageMemoryRequirements(v.dev, image, &req);
+    vkGetImageMemoryRequirements(v->dev, image, &req);
     CHECK_SELFTEST(allocate(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &image_memory));
-    CHECK_SELFTEST(vkBindImageMemory(v.dev, image, image_memory, 0));
+    CHECK_SELFTEST(vkBindImageMemory(v->dev, image, image_memory, 0));
 
     VkBuffer buffer;
     const VkBufferCreateInfo buffer_info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bytes,
                                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
-    CHECK_SELFTEST(vkCreateBuffer(v.dev, &buffer_info, nullptr, &buffer));
+    CHECK_SELFTEST(vkCreateBuffer(v->dev, &buffer_info, nullptr, &buffer));
     VkDeviceMemory buffer_memory;
-    vkGetBufferMemoryRequirements(v.dev, buffer, &req);
+    vkGetBufferMemoryRequirements(v->dev, buffer, &req);
     CHECK_SELFTEST(allocate(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &buffer_memory));
-    CHECK_SELFTEST(vkBindBufferMemory(v.dev, buffer, buffer_memory, 0));
+    CHECK_SELFTEST(vkBindBufferMemory(v->dev, buffer, buffer_memory, 0));
     void *map;
-    CHECK_SELFTEST(vkMapMemory(v.dev, buffer_memory, 0, bytes, 0, &map));
+    CHECK_SELFTEST(vkMapMemory(v->dev, buffer_memory, 0, bytes, 0, &map));
     memset(map, 0x5a, bytes);
 
     VkCommandPool pool;
-    const VkCommandPoolCreateInfo pool_info = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, v.qfam};
-    CHECK_SELFTEST(vkCreateCommandPool(v.dev, &pool_info, nullptr, &pool));
+    const VkCommandPoolCreateInfo pool_info = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, v->qfam};
+    CHECK_SELFTEST(vkCreateCommandPool(v->dev, &pool_info, nullptr, &pool));
     VkCommandBuffer cb;
     const VkCommandBufferAllocateInfo cb_info = {
         VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1
     };
-    CHECK_SELFTEST(vkAllocateCommandBuffers(v.dev, &cb_info, &cb));
+    CHECK_SELFTEST(vkAllocateCommandBuffers(v->dev, &cb_info, &cb));
     const VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                             VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     CHECK_SELFTEST(vkBeginCommandBuffer(cb, &begin));
@@ -1621,31 +1626,31 @@ extern "C" [[noreturn]] void cg_ps5_gpu_selftest(void) {
 
     VkFence fence;
     const VkFenceCreateInfo fence_info = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    CHECK_SELFTEST(vkCreateFence(v.dev, &fence_info, nullptr, &fence));
+    CHECK_SELFTEST(vkCreateFence(v->dev, &fence_info, nullptr, &fence));
     const VkCommandBufferSubmitInfo command = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cb, 0};
     const VkSubmitInfo2 submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 0, nullptr, 1, &command};
-    CHECK_SELFTEST(vkQueueSubmit2(v.q, 1, &submit, fence));
-    CHECK_SELFTEST(vkWaitForFences(v.dev, 1, &fence, VK_TRUE, v.retire_timeout_ns));
+    CHECK_SELFTEST(vkQueueSubmit2(v->q, 1, &submit, fence));
+    CHECK_SELFTEST(vkWaitForFences(v->dev, 1, &fence, VK_TRUE, v->retire_timeout_ns));
 #undef CHECK_SELFTEST
 
     constexpr uint8_t pixel[] = {255, 0, 255, 255};
     for (uint32_t offset = 0; offset < bytes; offset += sizeof pixel) {
         const auto *sample = static_cast<const uint8_t *>(map) + offset;
         if (memcmp(sample, pixel, sizeof pixel)) {
-            vk_log(&v, "[RED] core: GPU selftest: readback mismatch at pixel %u (%u %u %u %u)",
+            vk_log(v.get(), "[RED] core: GPU selftest: readback mismatch at pixel %u (%u %u %u %u)",
                    offset / 4, sample[0], sample[1], sample[2], sample[3]);
             plat_exit(EXIT_FAILURE);
         }
     }
-    vkDestroyFence(v.dev, fence, nullptr);
-    vkDestroyCommandPool(v.dev, pool, nullptr);
-    vkDestroyImage(v.dev, image, nullptr);
-    vkFreeMemory(v.dev, image_memory, nullptr);
-    vkUnmapMemory(v.dev, buffer_memory);
-    vkDestroyBuffer(v.dev, buffer, nullptr);
-    vkFreeMemory(v.dev, buffer_memory, nullptr);
-    vk_dev_destroy(&v, true);
-    vk_log(&v, "core: GPU selftest: PASS (256 bytes verified after fence completion)");
+    vkDestroyFence(v->dev, fence, nullptr);
+    vkDestroyCommandPool(v->dev, pool, nullptr);
+    vkDestroyImage(v->dev, image, nullptr);
+    vkFreeMemory(v->dev, image_memory, nullptr);
+    vkUnmapMemory(v->dev, buffer_memory);
+    vkDestroyBuffer(v->dev, buffer, nullptr);
+    vkFreeMemory(v->dev, buffer_memory, nullptr);
+    vk_dev_destroy(v.get(), true);
+    vk_log(v.get(), "core: GPU selftest: PASS (256 bytes verified after fence completion)");
     plat_exit(EXIT_SUCCESS);
 }
 #endif

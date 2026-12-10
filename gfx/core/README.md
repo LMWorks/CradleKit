@@ -312,9 +312,12 @@ virtual targets. Pool registrations invalidate both caches.
 vertex-input, primitive-restart, and single-viewport or single-scissor commands within a command buffer.
 Set it to 0 to emit these states whenever their group is dirty.
 
-`CG_VK_BARRIER_ELIDE` defaults to 1. It skips a full barrier when no GPU work has been recorded
-since the previous full barrier in the same command buffer and counts it in `barriers_saved`.
+`CG_VK_BARRIER_ELIDE` defaults to 1. It skips a barrier when no GPU work has been recorded
+since the previous barrier in the same command buffer and counts it in `barriers_saved`.
 Set it to 0 to disable this elision.
+
+`CG_VK_SCOPED_BARRIERS` defaults to 1. It limits the source of a global barrier to known preceding
+GPU work and keeps the destination scope broad. Set it to 0 to use full barriers.
 
 The staging allocation fast path (`CG_VK_STAGING_FAST`) and batched mirror copies (`CG_VK_MIRROR_BATCH`) are on
 by default. Set either to `0` to disable that optimization. Command-buffer high-water logging uses the reuse poll
@@ -358,8 +361,9 @@ wait for the latest intersecting writer, and image preparation checks the mip an
 will read. Owned image writeback submits a recording writer when necessary and orders its copy and
 host write under the readback fence. Guest-synchronized memcpy resolves renderer-owned images and
 pending readbacks directly, while explicit CPU invalidation also waits for imported buffer writers.
-With `CG_VK_IMPORT_STATS=1`, memcpy totals sample one in 64 calls and report guest return addresses ranked by sampled wait time. The slowest locked sample for each reports the copy spans and the first
-intersecting image-owned physical span for each operand when available.
+With `CG_VK_IMPORT_STATS=1`, memcpy totals sample one in 64 calls and report guest return addresses ranked by
+sampled wait time. The slowest locked sample for each reports the copy spans, the first intersecting image-owned
+physical span for each operand when available, and the combined hazard bits before and under submit ordering.
 
 `CG_VK_ASYNC_SUBMIT_DEPTH` sets the PS5 strict IMPORT CPU FIFO depth from 1 through 24, including work the worker is issuing.
 The default is 8. Command and staging retirement use GPU completion markers, as do batch descriptor pools
@@ -1140,10 +1144,10 @@ Set the diagnostic to `2` for per-draw checkpoints.
 
 Set `CG_VK_SHADER_BOUNDS=1` before starting the process to enable additional shader storage, descriptor-index and
 guest-address alignment checks on hosts other than PS5, where the checks are always enabled. The checks reserve the
-last pooled texture slot for out-of-range reads and drop out-of-range writes. PS5 samples rejected accesses
-with `CG_VK_SHADER_ACCESS_DIAG=1` (default off). On desktop, submit profiling or device diagnostics enable
-sampling with shader bounds checks. Sampling requires buffer device addresses and stage atomics and changes
-the shader translation profile and pipeline cache keys.
+last pooled texture slot for out-of-range reads and drop out-of-range writes. Set `CG_VK_SHADER_ACCESS_DIAG=1`
+to sample rejected accesses. Sampling defaults to off on PS5. On desktop it defaults to on with submit profiling
+or device diagnostics when shader bounds checks are enabled. Sampling requires buffer device addresses and
+stage atomics and changes the shader translation profile and pipeline cache keys.
 The first completed sample per class logs the shader, pass and address. Storage samples encode the shader's storage
 descriptor ordinal and byte offset. Counts are capped per batch, and an in-flight batch may be unavailable after a device loss.
 

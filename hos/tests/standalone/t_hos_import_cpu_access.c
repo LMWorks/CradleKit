@@ -6,6 +6,7 @@
 #define cg_core_import_probe mock_import_probe
 #define cg_core_import_cpu_access mock_import_access
 #define cg_core_import_copy_hazard mock_copy_hazard
+#define cg_core_import_copy_hazard_detail mock_copy_hazard_detail
 #define cg_core_import_copy_write_back mock_copy_write_back
 #define cg_core_read_image mock_read_image
 #define cg_core_fence_failed mock_fence_failed
@@ -16,6 +17,7 @@
 #undef cg_core_import_probe
 #undef cg_core_import_cpu_access
 #undef cg_core_import_copy_hazard
+#undef cg_core_import_copy_hazard_detail
 #undef cg_core_import_copy_write_back
 #undef cg_core_read_image
 #undef cg_core_fence_failed
@@ -40,7 +42,7 @@ static uint8_t *pending_byte;
 static uint8_t gpu_value;
 static PlatEvent requested, completed;
 static int check_copy_lock, direct_copy;
-static int copy_lock_checks, copy_writebacks;
+static int copy_lock_checks, copy_writebacks, copy_detail_checks;
 static int backend_available, delay_retirement, retirement_failed;
 static PlatEvent finishing, retire_now;
 static uint8_t gpu_copy_dst, gpu_texel_dst;
@@ -87,6 +89,12 @@ int mock_copy_hazard(const CgCore *c, uint64_t addr, uint64_t size) {
     (void)c;
     if (!direct_copy) return -1;
     return direct_copy == 2 && (mock_import_probe(NULL, 0, addr, size) & CG_IMPORT_OVERLAP);
+}
+
+int mock_copy_hazard_detail(const CgCore *c, uint64_t addr, uint64_t size) {
+    ++copy_detail_checks;
+    const int hazard = mock_copy_hazard(c, addr, size);
+    return hazard > 0 ? 7 : hazard;
 }
 
 void mock_copy_write_back(CgCore *c, uint64_t addr, uint64_t size, CgRange *owned) {
@@ -341,16 +349,19 @@ int main(int argc, char **argv) {
     }
     if (enabled) {
         const int access_count = reads + writes;
+        const int detail_before = copy_detail_checks;
         check_copy_lock = -1;
         direct_copy = 1;
         ordinary[0] = 0xaa;
         T_CHECK(b->guest_memcpy((uintptr_t)imported, (uintptr_t)ordinary, 1, 0x1234, checked_memmove));
         T_EQ_U64(imported[0], 0xaa);
+        T_EQ_U64(copy_detail_checks - detail_before, import_stats_enabled ? 2 : 0);
         check_copy_lock = 1;
         direct_copy = 2;
         T_CHECK(b->guest_memcpy((uintptr_t)ordinary, (uintptr_t)imported, 1, 0x1234, checked_memmove));
         T_EQ_U64(ordinary[0], 0xcb);
         T_EQ_U64(copy_writebacks, 1);
+        T_EQ_U64(copy_detail_checks - detail_before, import_stats_enabled ? 6 : 0);
         T_EQ_U64(reads + writes, access_count);
         T_EQ_U64(copy_lock_checks, 3);
         direct_copy = 0;

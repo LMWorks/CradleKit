@@ -2265,6 +2265,7 @@ typedef struct {
     uint64_t src, dst, size;
     CgRange src_owned, dst_owned;
     int hazards;
+    int init_src, init_dst, lock_src, lock_dst;
 } ImportCopySample;
 typedef struct {
     uint64_t start, check_ns, wait_ns, caller, lock_ns;
@@ -2368,11 +2369,12 @@ static void import_stats_present(uint64_t frame) {
                (unsigned long long)top->locked, (unsigned long long)top->wait);
         if (top->worst)
             rt_log("core: memcpy locked sample lr=%#llx src=%#llx dst=%#llx bytes=%llu ns=%llu hazards=%d "
-                   "src-owned=%#llx/+%llu dst-owned=%#llx/+%llu",
+                   "src-owned=%#llx/+%llu dst-owned=%#llx/+%llu reasons=init(%d,%d) lock(%d,%d)",
                    (unsigned long long)top->pc, (unsigned long long)top->copy.src, (unsigned long long)top->copy.dst,
                    (unsigned long long)top->copy.size, (unsigned long long)top->worst, top->copy.hazards,
                    (unsigned long long)top->copy.src_owned.addr, (unsigned long long)top->copy.src_owned.size,
-                   (unsigned long long)top->copy.dst_owned.addr, (unsigned long long)top->copy.dst_owned.size);
+                   (unsigned long long)top->copy.dst_owned.addr, (unsigned long long)top->copy.dst_owned.size,
+                   top->copy.init_src, top->copy.init_dst, top->copy.lock_src, top->copy.lock_dst);
         top->wait = 0;
     }
 
@@ -2850,14 +2852,17 @@ static int core_guest_memcpy(uint64_t dst, uint64_t src, uint64_t size, uint64_t
         // Guest fences protect direct buffers. Only renderer-owned contents require this
         // HLE to join submit ordering. The epoch covers copies that race hazard publication.
         const uint64_t epoch = cg_core_import_begin(c);
-        const int src_hazard = cg_core_import_copy_hazard(c, src, size);
+        const int src_hazard = call.start ? cg_core_import_copy_hazard_detail(c, src, size)
+                                          : cg_core_import_copy_hazard(c, src, size);
         if (src_hazard >= 0) {
             const uint64_t check = call.start ? plat_now_ns() : 0;
             if (check) {
                 call.probe = cg_core_import_probe(c, epoch, src, size) | cg_core_import_probe(c, epoch, dst, size);
                 call.check_ns = plat_now_ns() - check;
             }
-            if (!src_hazard && !cg_core_import_copy_hazard(c, dst, size)) {
+            const int dst_hazard = call.start ? cg_core_import_copy_hazard_detail(c, dst, size)
+                                              : (src_hazard ? 0 : cg_core_import_copy_hazard(c, dst, size));
+            if (!src_hazard && !dst_hazard) {
                 copy(dst, src, size);
                 cg_core_import_end(c, epoch);
                 return 1;
@@ -2865,22 +2870,32 @@ static int core_guest_memcpy(uint64_t dst, uint64_t src, uint64_t size, uint64_t
             cg_core_import_end(c, epoch);
             const uint64_t wait = call.start ? plat_now_ns() : 0;
             if (wait) {
-                detail = (ImportCopySample){.src = src, .dst = dst, .size = size};
+                detail = (ImportCopySample){
+                    .src = src, .dst = dst, .size = size,
+                    .init_src = src_hazard,
+                    .init_dst = dst_hazard,
+                };
                 call.copy = &detail;
             }
             away = kern_core_away();
             const uint64_t lock_start = wait ? plat_now_ns() : 0;
             submit_lock(__func__);
             if (lock_start) call.lock_ns = plat_now_ns() - lock_start;
-            if (cg_core_import_copy_hazard(c, src, size)) {
+            const int lock_src = wait ? cg_core_import_copy_hazard_detail(c, src, size)
+                                      : cg_core_import_copy_hazard(c, src, size);
+            if (lock_src) {
                 cg_core_import_copy_write_back(c, src, size, wait ? &detail.src_owned : NULL);
                 if (wait) detail.hazards |= 1;
             }
-            if (cg_core_import_copy_hazard(c, dst, size)) {
+            const int lock_dst = wait ? cg_core_import_copy_hazard_detail(c, dst, size)
+                                      : cg_core_import_copy_hazard(c, dst, size);
+            if (lock_dst) {
                 cg_core_import_copy_write_back(c, dst, size, wait ? &detail.dst_owned : NULL);
                 if (wait) detail.hazards |= 2;
             }
             if (wait) {
+                detail.lock_src = lock_src;
+                detail.lock_dst = lock_dst;
                 call.waited = 1;
                 call.wait_ns = plat_now_ns() - wait;
             }

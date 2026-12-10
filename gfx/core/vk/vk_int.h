@@ -253,6 +253,7 @@ struct VkProg {
     VkDescriptorSetLayout set[CG_STAGES] = {};
     int set_of[CG_STAGES];   // 0 for a stage the program has (every stage is in set 0), -1 none
     int use_desc_set = 0;    // 1 when set 0 exceeds maxPushDescriptors and uses per-frame VkDescriptorSet allocation
+    bool has_shader_writes = false;
     bool mirror_storage_writes = false, mirror_global_writes = false, mirror_texel_writes = false;
     uint32_t storage_bank_mask[CG_STAGES] = {};
     uint32_t storage_bank_lo[CG_STAGES][CG_MAX_UBO] = {};
@@ -637,6 +638,7 @@ struct Vk {
     PoolHint storage_hints[4];
     bool dynamic_diff = true;
     bool barrier_elide = true;
+    bool scoped_barriers = true;
     bool fast_descriptor_inputs = false, eager_ready_images = false, fast_texel_writes = false;
     struct RetiredPool {
         PoolBuf pool;
@@ -1149,6 +1151,7 @@ VkResult vk_wait_seq(Vk *v, uint64_t seq, const char *site, uint64_t batch = 0, 
 VkResult vk_wait_all(Vk *v, const char *site);                 // every batch and part submitted done
 VkResult vk_queue_idle(Vk *v, VkQueue queue);   // caller holds qlock for a shared queue
 VkResult vk_idle(Vk *v, const char *site);
+void vk_barrier_scoped(VkCommandBuffer cb, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access);
 void vk_barrier_all(VkCommandBuffer cb);   // every earlier command before every later one, memory included
 void vk_present_acquire(Vk *v, CgCorePresentTiming *timing = nullptr);   // the present's waits (fence, swapchain image), outside the submit lock
 void vk_present_feedback(Vk *v);
@@ -1434,7 +1437,8 @@ inline void vk_img_gpu_wrote(Vk *v, Img *im, int level = -1, uint32_t first = 0,
 void vk_img_write_back_hint(Vk *v, const CgImage &img);   // before handing a potential writer to the encoder
 void vk_img_write_back_mark(Vk *v);                            // the images vk_img_write_back may copy, into wb_bits
 int vk_may_write_back(const Vk *v, uint64_t addr, uint64_t size);
-bool vk_img_native_copy_hazard(const Vk *v, uint64_t addr, uint64_t size);   // 0: no such image there (any thread, no lock)
+// 1: tracked writeback page, 2: coarse writeback hit. Callable without a lock.
+int vk_img_native_copy_hazard(const Vk *v, uint64_t addr, uint64_t size, bool detailed = false);
 bool vk_img_owns_all(const Img *im, uint32_t level, uint32_t first, uint32_t count);
 bool vk_img_has_writable_storage(Vk *v, const Img *im);
 bool vk_img_write_back(Vk *v, uint64_t addr, uint64_t size, CgRange *owned = nullptr);   // GPU-written colour images into their storage
@@ -1454,7 +1458,7 @@ void vk_img_storage_writes(Vk *v, const CgShaderReflection *r, int64_t (*handle)
 // vk_query.cpp: the samples-passed counter (CG_REC_COUNTER) through occlusion queries, one around each counted draw
 void vk_query_batch_begin(Vk *v, const Schedule &s, VkCommandBuffer cb);   // the batch's first commands (outside a pass)
 void vk_query_op(Vk *v, int op);                                         // a CG_REC_COUNTER, in command order
-void vk_query_draw(Vk *v, VkCommandBuffer cb, int end);                  // right before (0) and after (1) a draw
+bool vk_query_draw(Vk *v, VkCommandBuffer cb, int end);                  // right before (0) and after (1) a draw
 void vk_query_batch_end(Vk *v, uint64_t fence);                          // after the batch's submit
 uint32_t vk_query_results(Vk *v, uint64_t fence, uint64_t *out, uint32_t max);   // cg_core_counter_results
 void vk_query_free(Vk *v);                                               // (the device idle)

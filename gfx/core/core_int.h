@@ -644,7 +644,8 @@ struct Backend {
     uint64_t (*gpu_pools)(void *self, CgCorePoolFn fn, void *u);   // NULL: none
     int (*pool_restore)(void *self, uint64_t pool, uint64_t offset, const uint8_t *bytes, uint64_t n);
     int (*may_write_back)(void *self, uint64_t addr, uint64_t size);   // NULL: always 1 (any thread, no lock)
-    bool (*import_copy_hazard)(void *self, uint64_t addr, uint64_t size);
+    int (*import_copy_hazard)(void *self, uint64_t addr, uint64_t size);
+    int (*import_copy_hazard_detail)(void *self, uint64_t addr, uint64_t size);   // optional sampled reason mask
     void (*import_copy_write_back)(void *self, uint64_t addr, uint64_t size, CgRange *owned);
     bool (*may_readback)(void *self, uint64_t addr, uint64_t size);    // published buffer readbacks (any thread)
     bool (*quiesce)(void *self);   // drain backend work before releasing program objects after a failure

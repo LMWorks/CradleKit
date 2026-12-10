@@ -122,7 +122,8 @@ barriers both ways.
 The NVN producer emits compact active ranges for vertex buffers, vertex attributes, viewports, scissors,
 and depth ranges. The reader also accepts full-size records from earlier captures. By default,
 `CG_NV_DEDUP_STATE=1` skips repeated binds when every affected slot already holds the same value.
-Set it to `0` to emit repeated binds. With `CG_NV_CARRY_DURING_WALK=0`, the producer tracks state
+Set it to `0` to emit repeated binds. Identical render-target binds are also skipped within a submit
+when target merging is enabled. With `CG_NV_CARRY_DURING_WALK=0`, the producer tracks state
 after the walk and emits every bind.
 
 ### Measured (Raging Loop, the M1 capture, 900 frames from the second present through the publisher logo)
@@ -300,9 +301,16 @@ and `stage_emu_gs` divide successful temporary allocations by caller. The profil
 classification, shared bindings, actual zeroed bytes and the top misses by program, stage, bank and offset.
 
 `CG_VK_FAST_DESCRIPTOR_INPUTS` defaults to 1 for PS5 strict IMPORT. It uses generation-checked
-pool hints for descriptor sources and a four-entry cache for storage buffers. CPU input checks
-skip writer lookups for clean banks, and per-stage masks skip map lookups for bindings with no
-analyzed writes. Set it to 0 to use the ordinary pool, writer and write-map lookups.
+pool hints for descriptor sources and a four-entry pool lookup cache for storage buffers. CPU input checks
+preflight the descriptor span of each bank and skip per-resource writer lookups when all banks in a stage
+are clean and covered. Per-stage masks skip map lookups for bindings with no analyzed writes. Set it to
+0 to use the ordinary pool, writer and write-map lookups. Strict IMPORT also caches descriptor source
+spans by uniform slot and decoded storage targets by their 12-byte handle within each batch, including
+virtual targets. Pool registrations invalidate both caches.
+
+`CG_VK_DYNAMIC_DIFF` defaults to 1. It skips redundant polygon, blend, multisample, rasterization,
+primitive-restart, and single-viewport or single-scissor commands within a command buffer. Set it to
+0 to emit these states whenever their group is dirty.
 
 The staging allocation fast path (`CG_VK_STAGING_FAST`) and batched mirror copies (`CG_VK_MIRROR_BATCH`) are on
 by default. Set either to `0` to disable that optimization. Command-buffer high-water logging uses the reuse poll

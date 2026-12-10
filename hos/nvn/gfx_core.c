@@ -77,7 +77,7 @@ static void core_release(CgCore **c);
 _Static_assert(NVN_MESH_DIRECT == CG_MESH_DIRECT && NVN_MESH_DIRECT_3D == CG_MESH_DIRECT_3D &&
                NVN_MESH_INDIRECT == CG_MESH_INDIRECT && NVN_MESH_INDIRECT_3D == CG_MESH_INDIRECT_3D, "mesh draw kinds");
 _Static_assert(CG_PROGRAM_TASK == 1u << CG_STAGE_TASK && CG_PROGRAM_MESH == 1u << CG_STAGE_MESH, "stage bits");
-static int device_none;
+static int device_none, merge_targets;
 #ifdef __PROSPERO__
 static uint64_t fence_stall_ns = UINT64_C(2000000000);
 static uint64_t fence_progress_at;   // under done_lock, zero until a waiter observes pending work
@@ -152,7 +152,8 @@ static CgCore *core_acquire(int create) {
         cc.display_trace = (rt_trace & RT_TRACE_PERF) != 0;
         cc.sync_pipelines = sync && !strcmp(sync, "1");
         cc.no_async_submit = setting_off("CORE_GPU_ORDER");
-        cc.no_target_merge = setting_off("CORE_TARGET_MERGE");
+        merge_targets = !setting_off("CORE_TARGET_MERGE");
+        cc.no_target_merge = !merge_targets;
         cc.no_hoist = setting_off("CORE_HOIST");
         cc.no_clear_load = setting_off("CORE_CLEAR_LOAD");
         cc.no_version = setting_off("CORE_VERSION");
@@ -752,7 +753,17 @@ static void report(uint64_t type, uint64_t addr, uint64_t fence, uint32_t nth) {
     memcpy(d, rec, sizeof rec);
 }
 
+typedef struct {
+    const tex_t *tex;
+    uint64_t serial;
+    view_t view;
+    uint8_t has_view;
+} RtBinding;
+
 struct CarryState {
+    RtBinding rt_color[CG_MAX_COLOR], rt_depth;
+    uint32_t rt_ncolor;
+    int rt_valid;
     CgRecViewports vp;
     CgRecScissors sc;
     CgRecDepthRanges dr;
@@ -784,6 +795,21 @@ static void carry_invalidate_buffers(void) {
     // The core resolves a bind's address when it sees the record.
     carry->vb_rebind = carry->vb_valid;
     memcpy(carry->ubo_rebind, carry->ubo_valid, sizeof carry->ubo_rebind);
+}
+
+static int rt_matches(const RtBinding *old, const tex_t *tex, unsigned has_view, const view_t *view) {
+    // Initialize assigns a fresh serial to the texture and its immutable image description.
+    return old->tex == tex && (!tex || (tex->serial && old->serial == tex->serial &&
+        old->has_view == has_view && (!has_view || !memcmp(&old->view, view, sizeof *view))));
+}
+
+static void rt_remember(RtBinding *binding, const tex_t *tex, unsigned has_view, const view_t *view) {
+    binding->tex = tex;
+    if (tex) {
+        binding->serial = tex->serial;
+        binding->has_view = has_view;
+        if (has_view) binding->view = *view;
+    }
 }
 
 static uint32_t carry_mask(int first, int n, int capacity) {
@@ -1051,9 +1077,17 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             const tex_t *first = s->n > 0 && s->color[0] ? s->color[0] : s->depth;
             const uint32_t samples = first && first->d.samples > 1 ? (uint32_t)first->d.samples : 1;
             if (samples != gfx_samples) gfx_samples = samples, gfx_c0_dirty |= 1u << CG_STAGE_FS;
+            const uint32_t ncolor = s->n > 0 ? (uint32_t)(s->n < CG_MAX_COLOR ? s->n : CG_MAX_COLOR) : 0;
+            CarryState *rt = merge_targets ? dedup_carry : NULL;
+            if (rt && rt->rt_valid && rt->rt_ncolor == ncolor &&
+                rt_matches(&rt->rt_depth, s->depth, s->has_dview, &s->dview)) {
+                uint32_t i = 0;
+                while (i < ncolor && rt_matches(&rt->rt_color[i], s->color[i], s->has_cview[i], &s->cview[i])) i++;
+                if (i == ncolor) break;
+            }
             CgRecTargets *r = PUT(CG_REC_TARGETS, CgRecTargets);
             if (!r) break;
-            r->ncolor = s->n > 0 ? (uint32_t)(s->n < CG_MAX_COLOR ? s->n : CG_MAX_COLOR) : 0;
+            r->ncolor = ncolor;
             for (uint32_t i = 0; i < r->ncolor; i++)
                 if (s->color[i]) {
                     r->has_color[i] = 1;
@@ -1064,6 +1098,13 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
                 r->has_depth = 1;
                 image_of(s->depth, &r->depth);
                 view_of(&s->dview, s->has_dview, &r->depth_view);
+            }
+            if (rt) {
+                rt->rt_valid = 1;
+                rt->rt_ncolor = ncolor;
+                for (uint32_t i = 0; i < ncolor; i++)
+                    rt_remember(&rt->rt_color[i], s->color[i], s->has_cview[i], &s->cview[i]);
+                rt_remember(&rt->rt_depth, s->depth, s->has_dview, &s->dview);
             }
             break;
         }
@@ -1852,6 +1893,7 @@ static int core_cap_resource_write(const void *key, uint32_t key_len, const void
     memset(raw_state, 0, sizeof raw_state);
     carry_walk(copy, n, walk_profile_enabled() ? &walk_counts.restored : NULL, 1);
     carry->has_prog[0] = carry->has_prog[1] = 0;
+    carry->rt_valid = 0;
     uint64_t ticket = cg_core_submit(c, recs, bytes, 1);
     plat_mutex_lock(&done_lock);
     __atomic_store_n(&last_submit, ticket, __ATOMIC_RELEASE);   // the restore has no guest effects
@@ -1906,6 +1948,7 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     resolution_frame = frame % RESOLUTION_SAMPLE_PERIOD == 0 ? frame : 0;
     walk_carry = track_carry ? carry : NULL;
     dedup_carry = track_carry && dedup_state ? carry : NULL;
+    carry->rt_valid = 0;
     if (!dedup_carry) memset(raw_state, 0, sizeof raw_state);
     walk_transfer_count = 0;
     if (profile_walk) memset(&walk_attempt, 0, sizeof walk_attempt);

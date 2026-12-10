@@ -109,10 +109,13 @@ void copy_targets(Targets &dst, const Targets &src) {
 
 bool same_target_record(const CgRecTargets &a, const CgRecTargets &b) {
     if (a.ncolor != b.ncolor || a.has_depth != b.has_depth) return false;
-    for (uint32_t i = 0; i < std::min<uint32_t>(a.ncolor, CG_MAX_COLOR); ++i)
-        if (a.has_color[i] != b.has_color[i] ||
-            (a.has_color[i] && (memcmp(&a.color[i], &b.color[i], sizeof a.color[i]) ||
-                                memcmp(&a.color_view[i], &b.color_view[i], sizeof a.color_view[i])))) return false;
+    const uint32_t ncolor = std::min<uint32_t>(a.ncolor, CG_MAX_COLOR);
+    if (ncolor && a.has_color[0] && b.has_color[0] && a.color[0].addr != b.color[0].addr) return false;
+    if (a.has_depth && a.depth.addr != b.depth.addr) return false;
+    if (memcmp(a.has_color, b.has_color, ncolor * sizeof a.has_color[0])) return false;
+    for (uint32_t i = 0; i < ncolor; ++i)
+        if (a.has_color[i] && (memcmp(&a.color[i], &b.color[i], sizeof a.color[i]) ||
+                               memcmp(&a.color_view[i], &b.color_view[i], sizeof a.color_view[i]))) return false;
     return !a.has_depth || (!memcmp(&a.depth, &b.depth, sizeof a.depth) &&
                             !memcmp(&a.depth_view, &b.depth_view, sizeof a.depth_view));
 }
@@ -221,8 +224,8 @@ struct Builder {
     struct TargetEntry {
         const CgRecTargets *record = nullptr;   // the recording is immutable during the build
         Targets decoded;
-    } target_cache[4];
-    uint8_t target_mru[4] = {0, 1, 2, 3};
+    } target_cache[8];
+    uint8_t target_mru[8] = {0, 1, 2, 3, 4, 5, 6, 7};
     const CgRecTargets *cur_target_record = nullptr;
     struct VertexLayout {
         uint32_t gen = 0, inputs = 0, streams = 0;
@@ -786,9 +789,13 @@ struct Builder {
             const uint64_t offset = u.addr - uniform_cpu_range.addr;
             const uint64_t end = u.addr + u.size;
             if (offset < uniform_cpu_range.size && u.size <= uniform_cpu_range.size - offset &&
-                end > u.addr && (!nalias || alias_meeting(u.addr, end) == -1) &&
-                !st.gpu_written.overlaps(u.addr, end))
-                base = {u.addr, u.size, uniform_epoch, reinterpret_cast<const uint8_t *>(u.addr)};
+                end > u.addr && (!nalias || alias_meeting(u.addr, end) == -1)) {
+                const bool in_gap = uniform_gap_cache_enabled && uniform_gap_end &&
+                                    u.addr >= uniform_gap_begin && end <= uniform_gap_end;
+                if (!in_gap && profile) profile->value[SM_UNIFORM_OVERLAP_SEARCH]++;
+                if (in_gap || !st.gpu_written.overlaps(u.addr, end))
+                    base = {u.addr, u.size, uniform_epoch, reinterpret_cast<const uint8_t *>(u.addr)};
+            }
         }
         return read_cpu(p);
     }

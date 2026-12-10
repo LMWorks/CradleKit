@@ -201,8 +201,14 @@ static struct {
     uint8_t fs_bank[GFX_C0_BYTES];
 } observed_c0;
 
+static tex_t *reinitialize_on_c0;
+
 static void observe_c0_emit(int stage, const uint8_t *bank, uint32_t size) {
     if (stage != CG_STAGE_FS) return;
+    if (reinitialize_on_c0) {
+        reinitialize_on_c0->serial = nvn_new_serial();
+        reinitialize_on_c0 = NULL;
+    }
     observed_c0.fs_emits++;
     observed_c0.fs_size = size;
     if (size <= sizeof observed_c0.fs_bank) memcpy(observed_c0.fs_bank, bank, size);
@@ -335,6 +341,50 @@ static uint64_t test_graphics_banks(const GfxBackend *b) {
         __atomic_store_n(&gfx_counters.frames, (i + 1) * 120 - 1, __ATOMIC_RELAXED);
         b->present(NULL, NULL, 0);
     }
+    // Compare recorded targets within a submit, then repeat the final binding across a submit boundary.
+    const unsigned target_frame = sizeof constants / sizeof constants[0] + 1;
+    tex_t color_a = {.serial = nvn_new_serial(), .d = {.width = 32, .height = 32, .samples = 4}};
+    tex_t color_b = color_a, depth = color_a;   // Same serial, distinct objects.
+    p_set_rt rt = {.n = 1, .color = {&color_a}};
+    _Alignas(8) uint8_t rt_commands[8192];
+    const uint64_t rt_handle = (uintptr_t)rt_commands;
+    uint8_t *at = command(rt_commands, OP_BEGIN, NULL, 0);
+    const p_bind_program bind = {&prog, (1u << CG_STAGE_VS) | (1u << CG_STAGE_FS)};
+    at = command(at, OP_BIND_PROGRAM, &bind, sizeof bind);
+    for (unsigned i = 0; i < 8; ++i) {
+        if (i == 1) rt.has_cview[0] = 1, rt.cview[0].set_layers = 1, rt.cview[0].nlayers = 1;
+        if (i == 2) rt.cview[0].nlayers = 2;
+        if (i == 3) rt.color[0] = &color_b;
+        if (i == 4) rt.n = 2;
+        if (i == 5) rt.depth = &depth;
+        if (i == 6) rt.has_dview = 1, rt.dview.set_levels = 1, rt.dview.nlevels = 1;
+        if (i == 7) rt.dview.nlevels = 2;
+        at = command(at, OP_SET_RT, &rt, sizeof rt);
+        at = command(at, OP_SET_RT, &rt, sizeof rt);
+    }
+    at = command(at, OP_DRAW, &draw, sizeof draw);
+    at = command(at, OP_SET_RT, &rt, sizeof rt);
+    at = command(at, OP_SET_RT, &rt, sizeof rt);
+    command(at, OP_END, NULL, 0);
+    reinitialize_on_c0 = &color_b;
+    ticket = b->submit(&rt_handle, 1, 0);
+    T_CHECK(ticket && b->fence_wait(ticket, UINT64_MAX));
+    T_CHECK(!reinitialize_on_c0 && color_b.serial != color_a.serial);
+    reinitialize_on_c0 = NULL;
+    __atomic_store_n(&gfx_counters.frames, target_frame * 120 - 1, __ATOMIC_RELAXED);
+    b->present(NULL, NULL, 0);
+
+    at = command(rt_commands, OP_BEGIN, NULL, 0);
+    at = command(at, OP_SET_RT, &rt, sizeof rt);
+    at = command(at, OP_SET_RT, &rt, sizeof rt);
+    const p_bind_program unbind = {NULL, (1u << CG_STAGE_VS) | (1u << CG_STAGE_FS)};
+    at = command(at, OP_BIND_PROGRAM, &unbind, sizeof unbind);
+    command(at, OP_END, NULL, 0);
+    ticket = b->submit(&rt_handle, 1, 0);
+    T_CHECK(ticket && b->fence_wait(ticket, UINT64_MAX));
+    __atomic_store_n(&gfx_counters.frames, (target_frame + 1) * 120 - 1, __ATOMIC_RELAXED);
+    b->present(NULL, NULL, 0);
+
     gfx_c0_emit_hook = NULL;
     fflush(stderr);
     const int restored_stderr = dup2(saved_stderr, stderr_fd);
@@ -344,15 +394,20 @@ static uint64_t test_graphics_banks(const GfxBackend *b) {
     unsigned observed_const[sizeof constants / sizeof constants[0]] = {0};
     unsigned observed_ssbo[sizeof storage / sizeof storage[0]] = {0};
     char line[512], op[32];
-    unsigned frame, count;
+    unsigned frame, count, observed_rt[2] = {0};
     while (fgets(line, sizeof line, log)) {
         if (sscanf(line, "[host] core: NVN walk through frame %u: %31s %u records", &frame, op, &count) != 3 ||
-            !frame || frame % 120 || frame / 120 > sizeof constants / sizeof constants[0]) continue;
+            !frame || frame % 120) continue;
+        if (frame / 120 >= target_frame && frame / 120 <= target_frame + 1 &&
+            !strcmp(op, cg_rec_op_name(CG_REC_TARGETS))) observed_rt[frame / 120 - target_frame] = count;
+        if (frame / 120 > sizeof constants / sizeof constants[0]) continue;
         if (!strcmp(op, cg_rec_op_name(CG_REC_CONST))) observed_const[frame / 120 - 1] = count;
         if (!strcmp(op, cg_rec_op_name(CG_REC_SSBO))) observed_ssbo[frame / 120 - 1] = count;
     }
     fclose(log);
     remove(log_path);
+    T_EQ_U64(observed_rt[0], 9);
+    T_EQ_U64(observed_rt[1], 1);
     for (unsigned i = 0; i < sizeof constants / sizeof constants[0]; i++) {
         T_EQ_U64(observed_const[i], constants[i]);
         T_EQ_U64(observed_ssbo[i], storage[i]);

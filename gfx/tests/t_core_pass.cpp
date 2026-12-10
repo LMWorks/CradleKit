@@ -1495,7 +1495,7 @@ void cached_uniform_words() {
     update(addr, 4);
     draw();
     ubo(addr + 32, 16);
-    draw();
+    draw(), draw();
     cg_rec_end(&w);
     const void *recs[] = {buf};
     const size_t sizes[] = {w.used};
@@ -1518,8 +1518,13 @@ void cached_uniform_words() {
         range = {reinterpret_cast<uint64_t>(m.bytes), sizeof m.bytes};
         return true;
     };
+    SubmitSample profile{};
+    env.profile = &profile;
     build_passes(env, &b, recs, sizes, 1, &cached);
-    T_EQ_U64(cached.handle_draws, 3);
+    // One search per clean base and one for the write. Repeated reads take the base-pointer path.
+    T_EQ_U64(profile.value[SM_UNIFORM_OVERLAP_SEARCH], uniform_gap_cache_enabled ? 3 : 5);
+    T_EQ_U64(profile.value[SM_HANDLE_LOCAL], 1);
+    T_EQ_U64(cached.handle_draws, 4);
     T_EQ_U64(cached.handle_unknown, 1);
     T_EQ_U64(cached.handle_draws, uncached.handle_draws);
     T_EQ_U64(cached.handle_unknown, uncached.handle_unknown);
@@ -1529,11 +1534,13 @@ void cached_uniform_words() {
 }
 
 void cached_vertex_streams_and_targets() {
-    const CgImage images[] = {image(RT, 64, 64), image(RT2, 32, 32), image(TEX, 16, 16), image(UB, 8, 8)};
+    CgImage images[8];
+    for (unsigned i = 0; i < std::size(images); ++i) images[i] = image(RT + i * 0x10000, 64 - i * 4, 64);
     start();
     program(2);
     vertex_setup(CPU_AT, 256, 16);
-    for (int i : {0, 1, 2, 3, 0}) {
+    const unsigned order[] = {0, 1, 2, 3, 4, 5, 6, 7, 0};
+    for (unsigned i : order) {
         targets(&images[i]), draw();
         targets(nullptr);
         targets(&images[i]), draw();
@@ -1545,12 +1552,19 @@ void cached_vertex_streams_and_targets() {
     binding->first = 1, binding->n = 1, binding->r[0] = {CPU_AT + 512, 256};
     draw();
     const auto schedule = run(0, 0, 0, 0, 0, 0, 1);
-    T_EQ_U64(schedule.passes.size(), 5);
-    T_EQ_U64(schedule.target_merges, 5);
+    T_EQ_U64(schedule.passes.size(), std::size(order));
+    T_EQ_U64(schedule.target_merges, std::size(order));
+    for (unsigned i = 0; i < schedule.passes.size() && i < std::size(order); ++i) {
+        T_EQ_U64(schedule.passes[i].color[0].img.addr, images[order[i]].addr);
+        T_EQ_U64(schedule.passes[i].w, images[order[i]].width);
+    }
     std::vector<uint32_t> streams;
     for (const Item &it : schedule.items)
         if (it.kind == IT_REC && it.rec->op == CG_REC_DRAW) streams.push_back(it.vertex_streams);
-    T_CHECK(streams == (std::vector<uint32_t>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 2}));
+    std::vector<uint32_t> expected(2 * std::size(order), 1);
+    expected.push_back(0);
+    expected.push_back(2);
+    T_CHECK(streams == expected);
 }
 
 int main(void) {

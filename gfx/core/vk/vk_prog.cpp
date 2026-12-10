@@ -426,7 +426,13 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
                 vp->storage_resources[s].push_back(&r);
                 if (buffer_bank(r.bank)) {
                     vp->cpu_buffer_inputs = true;
-                    vp->storage_bank_mask[s] |= 1u << (r.bank - 3);
+                    const uint32_t slot = r.bank - 3, bit = 1u << slot;
+                    uint32_t &lo = vp->storage_bank_lo[s][slot], &hi = vp->storage_bank_hi[s][slot];
+                    const bool first = !(vp->storage_bank_mask[s] & bit);
+                    lo = first ? r.offset : std::min(lo, r.offset);
+                    // A zero end disables the preflight for a bank whose bounds cannot be represented.
+                    if (first || hi) hi = r.offset <= UINT32_MAX - 12 ? std::max(hi, r.offset + 12) : 0;
+                    vp->storage_bank_mask[s] |= bit;
                 }
             }
             uint32_t cnt = r.count ? r.count : 1;

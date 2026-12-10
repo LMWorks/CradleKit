@@ -255,6 +255,8 @@ struct VkProg {
     int use_desc_set = 0;    // 1 when set 0 exceeds maxPushDescriptors and uses per-frame VkDescriptorSet allocation
     bool mirror_storage_writes = false, mirror_global_writes = false, mirror_texel_writes = false;
     uint32_t storage_bank_mask[CG_STAGES] = {};
+    uint32_t storage_bank_lo[CG_STAGES][CG_MAX_UBO] = {};
+    uint32_t storage_bank_hi[CG_STAGES][CG_MAX_UBO] = {};
     bool cpu_buffer_inputs = false, has_storage_image_writes = false, owns_layouts = true;
     uint8_t viewports = 1;
     std::vector<const CgShaderResource *> storage_resources[CG_STAGES];
@@ -633,6 +635,7 @@ struct Vk {
         uint64_t generation = 0, begin = 0, end = 0;
     } pool_hints[4];   // ordinary bindings, reflected handles, storage descriptor sources, index buffers
     PoolHint storage_hints[4];
+    bool dynamic_diff = true;
     bool fast_descriptor_inputs = false, eager_ready_images = false, fast_texel_writes = false;
     struct RetiredPool {
         PoolBuf pool;
@@ -1157,6 +1160,35 @@ PoolBuf *vk_mem_pool_prepare(Vk *v, uint64_t addr, uint64_t size, uint32_t flags
 void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence);   // fence UINT64_MAX: all work submitted
 const PoolBuf *vk_mem_find(Vk *v, uint64_t addr, uint64_t size);
 const PoolBuf *vk_mem_descriptor_pool(Vk *v, uint64_t addr, uint64_t size, CgRange *range = nullptr);
+struct StorageDescriptorCache {
+    struct UboDescPool {
+        uint64_t addr = 0, size = 0;
+        const PoolBuf *pool = nullptr;
+        bool covers(uint64_t a, uint64_t n) const {
+            return pool && size && a >= addr && n <= size && a - addr <= size - n;
+        }
+    } ubo_desc_pool[CG_STAGES][CG_MAX_UBO]{};
+    uint64_t ubo_desc_pool_gen = 0;
+    struct StorageTarget {
+        uint64_t raw0 = 0, addr = 0, guest = 0;
+        uint32_t raw1 = 0, size = 0;
+        const PoolBuf *pool = nullptr;
+        VkDescriptorBufferInfo info{};
+    } storage_targets[256]{};
+    uint64_t storage_target_valid[4] = {}, storage_cache_generation = 0;
+
+    void check_storage_generation(uint64_t pool_generation) {
+        if (storage_cache_generation == pool_generation) return;
+        storage_cache_generation = pool_generation;
+        memset(storage_target_valid, 0, sizeof storage_target_valid);
+    }
+
+    const PoolBuf *descriptor_pool(Vk *v, int stage, uint32_t slot, uint64_t addr, uint64_t size);
+};
+
+const PoolBuf *vk_storage_target(Vk *v, const uint8_t *word, bool fast, bool mirror_plan, StorageDescriptorCache *cache,
+                                 VkDescriptorBufferInfo &out, uint64_t &addr, uint32_t &size,
+                                 StorageMiss *miss = nullptr, uint64_t *guest_addr = nullptr);
 const PoolBuf *vk_mem_handle_pool(Vk *v, uint64_t addr, uint64_t size, SubmitSample *profile, CgRange *range = nullptr);   // metadata lookup only (never allocates VkBuffer)
 const PoolBuf *vk_mem_storage_buf(Vk *v, uint64_t addr, uint64_t size);
 const PoolBuf *vk_mem_buf(Vk *v, uint64_t addr, uint64_t size);    // buffer lookup (materializes VkBuffer on first use)

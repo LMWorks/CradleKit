@@ -335,9 +335,11 @@ static void view_of(const view_t *v, int has, CgView *o) {
 // stage's header-only stage (CG_STAGE_MESH_PRIMITIVES: NVN 2's per-primitive output map, a graphics program header and
 // no code), bound and unbound with the mesh stage's bit
 #define PROG_SLOTS (CG_STAGES + 1)
+#define GFX_GRAPHICS_STAGES (((1u << (CG_STAGES < GFX_C0_STAGE_MESH + 1 ? CG_STAGES : GFX_C0_STAGE_MESH + 1)) - 1) & ~(1u << CG_STAGE_CS))
 typedef struct { const uint8_t *control, *code; uint32_t end; int present; ProgShaderStorage *storage; } StageSrc;
 static uint64_t bound_serial[PROG_SLOTS];
 static StageSrc bound_stage[PROG_SLOTS];
+static uint32_t bound_graphics_stages;
 typedef struct { uint64_t serial[PROG_SLOTS], depth_zero; } ComboKey;
 static nvn_hmap combos = {.klen = sizeof(ComboKey)};   // stage serials and depth mode -> program id + 1
 // Only accessed under submit_mu.
@@ -351,6 +353,7 @@ static PlatMutex prog_lock = PLAT_MUTEX_INIT;
 // BindProgram: the program's stages among the bits replace the bound ones; a bit whose stage the program lacks unbinds
 // that stage
 static void bind_program(const prog_t *p, uint32_t bits) {
+    bound_graphics_stages &= ~bits;
     for (int st = 0; st < PROG_SLOTS; st++) {
         if (!(bits & (1u << (st == CG_STAGE_MESH_PRIMITIVES ? CG_STAGE_MESH : st)))) continue;
         bound_serial[st] = 0;
@@ -375,6 +378,7 @@ static void bind_program(const prog_t *p, uint32_t bits) {
         nvn_program_storage_retain(p->shaders);
         nvn_program_storage_release(bound_stage[slot].storage);
         bound_stage[slot] = (StageSrc){ctl, code, end, 1, p->shaders};
+        bound_graphics_stages |= (1u << slot) & GFX_GRAPHICS_STAGES;
     }
 }
 
@@ -645,25 +649,26 @@ static int put_c0(const int32_t dispatch[3]) {
 // across submits as the core's state does
 // (Called before every kind of draw; the graphics stages are every core stage up to NVN 2's mesh stage but compute: a
 // core with task and mesh stages, CG_STAGE numbers 6 and 7 as gfx_c0_fill's, gets their tables at 0x670 / 0x770)
-#define GFX_GRAPHICS_STAGES ((((1u << (CG_STAGES < GFX_C0_STAGE_MESH + 1 ? CG_STAGES : GFX_C0_STAGE_MESH + 1)) - 1)) & ~(1u << CG_STAGE_CS))
 _Static_assert(GFX_C0_STAGE_TASK == CG_STAGE_TASK && GFX_C0_STAGE_MESH == CG_STAGE_MESH, "task and mesh stage numbers");
 static p_bind_buf gfx_ssbo[CG_STAGES][16];
 static uint32_t gfx_samples = 1, gfx_c0_dirty = GFX_GRAPHICS_STAGES;
+static uint32_t gfx_c0_restored;
 static void put_graphics_c0(void) {
-    if (!gfx_c0_dirty) return;
     static uint8_t bank[GFX_C0_BYTES];
     static const p_bind_buf none[16];
     const uint32_t zero[3] = {0, 0, 0};
-    for (int st = 0; st < CG_STAGES; st++) {
-        if (!(GFX_GRAPHICS_STAGES >> st & 1) || !(gfx_c0_dirty >> st & 1) || !bound_stage[st].present) continue;
+    for (uint32_t pending = gfx_c0_dirty & bound_graphics_stages; pending; pending &= pending - 1) {
+        const int st = __builtin_ctz(pending);
         const uint32_t size = st >= GFX_C0_STAGE_TASK ? GFX_C0_BYTES : GFX_C0_GRAPHICS_BYTES;   // (task, mesh: 0x670.. tables)
         CgRecConst *r = walk_put_raw(CG_REC_CONST, sizeof *r + size);
         if (!r) return;
         gfx_c0_dirty &= ~(1u << st);
+        gfx_c0_restored &= ~(1u << st);
         gfx_c0_fill(bank, st, gfx_ssbo[st], none, zero, 0, NULL, NULL, gfx_samples,
                     hos_game.generation == HOS_SWITCH2 ? 2 : 1);
         r->stage = st, r->bank = 0, r->size = size, r->pad_ = 0;
         memcpy(r + 1, bank, size);
+        if (gfx_c0_emit_hook) gfx_c0_emit_hook(st, (const uint8_t *)(r + 1), size);
     }
 }
 
@@ -676,9 +681,8 @@ static void put_graphics_c0(void) {
 static uint32_t gfx_push[NVN2_ROOT_TABLES][NVN2_ROOT_WORDS];
 static uint32_t gfx_push_blocks, gfx_push_dirty;   // blocks given (the highest pushed + 1); stages to give them to
 static void put_graphics_push(void) {
-    if (!gfx_push_dirty) return;
-    for (int st = 0; st < CG_STAGES; st++) {
-        if (!(gfx_push_dirty >> st & 1) || !bound_stage[st].present) continue;
+    for (uint32_t pending = gfx_push_dirty & bound_graphics_stages; pending; pending &= pending - 1) {
+        const int st = __builtin_ctz(pending);
         const uint32_t size = gfx_push_blocks * GFX_PUSH_BLOCK;
         CgRecConst *r = walk_put_raw(CG_REC_CONST, sizeof *r + size);
         if (!r) return;
@@ -1169,8 +1173,9 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             }
             if (s->stage == CG_STAGE_CS && (unsigned)s->index < 16) (h->op == OP_BIND_UBO ? cs_ubo : cs_ssbo)[s->index] = *s;
             if (h->op == OP_BIND_SSBO && (unsigned)s->stage < CG_STAGES && (GFX_GRAPHICS_STAGES >> s->stage & 1) &&
-                (unsigned)s->index < 16)
-                gfx_ssbo[s->stage][s->index] = *s, gfx_c0_dirty |= 1u << s->stage;
+                (gfx_c0_bind_ssbo(gfx_ssbo[s->stage], s) ||
+                 ((gfx_c0_restored >> s->stage & 1) && gfx_c0_ssbo_valid(s))))
+                gfx_c0_dirty |= 1u << s->stage;
             break;
         }
         case OP_BIND_TEX: case OP_BIND_IMG: case OP_BIND_SAMP: {
@@ -1670,12 +1675,30 @@ static void carry_record(CarryState *state, const CgRecHdr *h) {
     }
 }
 
-static void carry_walk(const uint8_t *p, size_t n, uint64_t *scanned) {
+static void carry_walk(const uint8_t *p, size_t n, uint64_t *scanned, int restoring) {
     uint64_t count = 0;
     for (const uint8_t *end = p + n; p + sizeof(CgRecHdr) <= end;) {
         const CgRecHdr *h = (const CgRecHdr *)p;
         if (h->op == CG_REC_END || h->size < sizeof *h) break;
         carry_record(carry, h);
+        if (restoring && h->op == CG_REC_CONST && h->size >= sizeof *h + sizeof(CgRecConst)) {
+            const CgRecConst *r = (const CgRecConst *)(h + 1);
+            if (r->bank == 0 && (unsigned)r->stage < CG_STAGES && (GFX_GRAPHICS_STAGES >> r->stage & 1) &&
+                r->size <= h->size - sizeof *h - sizeof *r) {
+                // Keep the restored bank until a new bind changes the stage's state, and preserve restored slots.
+                int full = gfx_c0_unpack_ssbo(gfx_ssbo[r->stage], r->stage, (const uint8_t *)(r + 1), r->size);
+                if (r->stage == CG_STAGE_FS) {
+                    uint32_t restored_samples = 1;
+                    if (gfx_c0_unpack_samples((const uint8_t *)(r + 1), r->size, &restored_samples))
+                        gfx_samples = restored_samples;
+                    else
+                        gfx_samples = 0, full = 0;   // force the next OP_SET_RT to regenerate FS sample rows
+                }
+                if (full) gfx_c0_restored &= ~(1u << r->stage);
+                else gfx_c0_restored |= 1u << r->stage;
+                gfx_c0_dirty &= ~(1u << r->stage);
+            }
+        }
         count++;
         p += h->size;
     }
@@ -1827,7 +1850,7 @@ static int core_cap_resource_write(const void *key, uint32_t key_len, const void
         return 0;
     }
     memset(raw_state, 0, sizeof raw_state);
-    carry_walk(copy, n, walk_profile_enabled() ? &walk_counts.restored : NULL);
+    carry_walk(copy, n, walk_profile_enabled() ? &walk_counts.restored : NULL, 1);
     carry->has_prog[0] = carry->has_prog[1] = 0;
     uint64_t ticket = cg_core_submit(c, recs, bytes, 1);
     plat_mutex_lock(&done_lock);
@@ -1915,7 +1938,7 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     HITCH("encode_end", __func__, bytes[0], f);
     const uint64_t t_end = perf || stats ? plat_now_ns() : 0;
     if (resolution_frame) resolution_scan(owned, bytes[0]);
-    if (!track_carry) carry_walk(owned, bytes[0], profile_walk ? &walk_counts.scanned : NULL);
+    if (!track_carry) carry_walk(owned, bytes[0], profile_walk ? &walk_counts.scanned : NULL, 0);
     if (profile_walk) {
         walk_counts.tracked += walk_attempt.tracked;
         for (unsigned op = 0; op < CG_REC_OP_COUNT; op++) {

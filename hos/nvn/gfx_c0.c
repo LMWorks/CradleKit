@@ -12,6 +12,62 @@
 enum { NVN_STAGE_VS = NVN_SHADER_STAGE_VERTEX, NVN_STAGE_FS = NVN_SHADER_STAGE_FRAGMENT,
        NVN_STAGE_GS = NVN_SHADER_STAGE_GEOMETRY, NVN_STAGE_CS = NVN_SHADER_STAGE_COMPUTE };
 
+static int c0_ssbo_base(int stage) {
+    return stage == NVN_STAGE_VS ? 0x110 : stage == NVN_STAGE_FS ? 0x510 : stage == NVN_STAGE_CS ? 0x310 :
+           stage == NVN_STAGE_GS ? 0x410 : stage == GFX_C0_STAGE_TASK ? 0x670 : stage == GFX_C0_STAGE_MESH ? 0x770 : -1;
+}
+
+static unsigned c0_ssbo_slots(int base) {
+    return base < 0 ? 0 : base + 0x100 <= (int)GFX_C0_BYTES ? 16 : ((int)GFX_C0_BYTES - base) / 16;
+}
+
+void (*gfx_c0_emit_hook)(int stage, const uint8_t *bank, uint32_t size);
+
+int gfx_c0_ssbo_valid(const p_bind_buf *binding) {
+    return (unsigned)binding->index < c0_ssbo_slots(c0_ssbo_base(binding->stage));
+}
+
+int gfx_c0_bind_ssbo(p_bind_buf table[16], const p_bind_buf *binding) {
+    if (!gfx_c0_ssbo_valid(binding)) return 0;
+    p_bind_buf *entry = &table[binding->index];
+    const uint32_t size = (uint32_t)binding->size;
+    if (entry->addr == binding->addr && (uint32_t)entry->size == size) return 0;
+    entry->addr = binding->addr;
+    entry->size = size;
+    return 1;
+}
+
+int gfx_c0_unpack_ssbo(p_bind_buf table[16], int stage, const uint8_t *bank, uint32_t size) {
+    const int base = c0_ssbo_base(stage);
+    if (base < 0) return 1;
+    const unsigned slots = c0_ssbo_slots(base);
+    const unsigned avail = size > (uint32_t)base ? (size - (uint32_t)base) / 16 : 0;
+    const unsigned n = avail < slots ? avail : slots;
+    for (unsigned r = 0; r < n; r++) {
+        uint64_t a = 0;
+        uint32_t len = 0;
+        memcpy(&a, bank + base + 16 * r, 8);
+        memcpy(&len, bank + base + 16 * r + 8, 4);
+        table[r].addr = a;
+        table[r].size = len;
+    }
+    for (unsigned r = n; r < slots; r++) {
+        table[r].addr = 0;
+        table[r].size = 0;
+    }
+    return n == slots;
+}
+
+int gfx_c0_unpack_samples(const uint8_t *bank, uint32_t size, uint32_t *samples) {
+    if (size < 0x638) return 0;
+    uint32_t info[2];
+    memcpy(info, bank + 0x630, sizeof info);
+    const uint32_t n = info[0] + 1;
+    if ((n != 1 && n != 2 && n != 4 && n != 8 && n != 16) || info[1] != (unsigned)__builtin_ctz(n)) return 0;
+    *samples = n;
+    return 1;
+}
+
 static void c0_table(uint8_t *at, const p_bind_buf b[16], int slots) {
     for (int r = 0; r < slots; r++) {
         uint64_t a = b[r].addr;
@@ -62,10 +118,9 @@ int gfx_c0_fill(uint8_t bank[GFX_C0_BYTES], int stage, const p_bind_buf ssbo[16]
         return nvn2_c0_pack(bank, GFX_C0_BYTES, layout, &in);
     }
     memset(bank, 0, GFX_C0_BYTES);
-    int base = stage == NVN_STAGE_VS ? 0x110 : stage == NVN_STAGE_FS ? 0x510 : stage == NVN_STAGE_CS ? 0x310 :
-               stage == NVN_STAGE_GS ? 0x410 : stage == GFX_C0_STAGE_TASK ? 0x670 : stage == GFX_C0_STAGE_MESH ? 0x770 : -1;
+    int base = c0_ssbo_base(stage);
     if (base < 0) return 1;
-    c0_table(bank + base, ssbo, base + 0x100 <= (int)GFX_C0_BYTES ? 16 : ((int)GFX_C0_BYTES - base) / 16);
+    c0_table(bank + base, ssbo, c0_ssbo_slots(base));
     if (stage == NVN_STAGE_CS) {
         memcpy(bank + 0x200, dispatch, 12);
         c0_table(bank + 0x210, ubo, 16);

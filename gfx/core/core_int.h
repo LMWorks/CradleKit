@@ -57,6 +57,8 @@ struct LevelLayout {
 };
 // The level's place and shape; 0 when the format is unknown or the level is past the image's
 int level_layout(const CgImage *img, uint32_t level, LevelLayout *out);
+// Fill the first count levels in storage order.
+int level_layouts(const CgImage *img, uint32_t count, LevelLayout *out);
 // Byte offset of block (x, y, z) of a level, x in bytes, inside the level
 uint64_t bl_offset(const LevelLayout &L, uint32_t xb, uint32_t y, uint32_t z);
 // The level's slices z0 .. z0 + nz - 1 between block-linear (src: the level's first byte, size L.size) and tight

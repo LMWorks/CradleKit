@@ -186,6 +186,8 @@ struct Img {
         std::unique_ptr<std::vector<CgRange>> changed;   // physical bytes changed after this render
     };
     CgImage d;
+    mutable std::unique_ptr<LevelLayout[]> level_layout_cache;
+    mutable uint32_t level_layout_count = 0;
     std::unique_ptr<std::vector<Run>> runs;   // physical runs of a virtual image, empty while unmapped
     uint64_t key;
     VkImage img = VK_NULL_HANDLE;
@@ -220,6 +222,14 @@ struct Img {
     CgView cached_view_key[2];
     VkImageView cached_view[2] = {};   // sampled, storage
 };
+
+void img_cache_layouts(const Img *im);
+inline bool img_level_layout(const Img *im, uint32_t level, LevelLayout *out) {
+    if (!im->level_layout_count) img_cache_layouts(im);
+    if (level >= im->level_layout_count || !im->level_layout_cache) return false;
+    *out = im->level_layout_cache[level];
+    return true;
+}
 
 struct MirrorBindingWrite { std::vector<CgRange> ranges; bool whole = false; };
 struct MirrorStageWrites {
@@ -1150,7 +1160,23 @@ const PoolBuf *vk_mem_descriptor_pool(Vk *v, uint64_t addr, uint64_t size, CgRan
 const PoolBuf *vk_mem_handle_pool(Vk *v, uint64_t addr, uint64_t size, SubmitSample *profile, CgRange *range = nullptr);   // metadata lookup only (never allocates VkBuffer)
 const PoolBuf *vk_mem_storage_buf(Vk *v, uint64_t addr, uint64_t size);
 const PoolBuf *vk_mem_buf(Vk *v, uint64_t addr, uint64_t size);    // buffer lookup (materializes VkBuffer on first use)
-const PoolBuf *vk_mem_index_buf(Vk *v, uint64_t addr, uint64_t size);
+const PoolBuf *vk_mem_index_buf(Vk *v, uint64_t addr, uint64_t size, CgRange *pool_span = nullptr);
+struct IndexPoolSpan {
+    uint64_t generation = 0, begin = 0, end = 0;
+    const PoolBuf *pool = nullptr;
+
+    const PoolBuf *find(Vk *v, uint64_t addr, uint64_t size) {
+        if (generation == v->pool_generation && addr >= begin && addr < end && size <= end - addr) return pool;
+        // The reusable span ends where another pool can shadow this one.
+        CgRange span{};
+        const PoolBuf *found = vk_mem_index_buf(v, addr, size, &span);
+        if (found) {
+            generation = v->pool_generation, begin = span.addr, end = span.addr + span.size;
+            pool = found;
+        }
+        return found;
+    }
+};
 // staging bytes for this batch, n bytes aligned 16: the mapped pointer and the offset in v->staging
 inline VkResult vk_timeline_poll(VkDevice dev, VkSemaphore sem, uint64_t *value) {
     submit_count(SM_POLLS);

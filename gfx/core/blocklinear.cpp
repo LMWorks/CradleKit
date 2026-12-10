@@ -59,7 +59,8 @@ static uint32_t sparse_shape_h(const CgImage *img, uint32_t dpl, uint32_t bpb) {
     return img->tile_h;
 }
 
-int level_layout(const CgImage *img, uint32_t level, LevelLayout *o) {
+template<bool Table>
+static int level_layout_through(const CgImage *img, uint32_t level, LevelLayout *o) {
     FormatInfo f = format_info(img->format);
     uint32_t dpl;
     if (!f.bpb || !dims(img, &dpl) || level >= (img->levels ? img->levels : 1)) return 0;
@@ -90,12 +91,19 @@ int level_layout(const CgImage *img, uint32_t level, LevelLayout *o) {
             uint32_t by = (gy + (1u << L.th) - 1) >> L.th, bz = (L.d + (1u << L.td) - 1) >> L.td;
             L.offset = off, L.size = (uint64_t)gx * by * bz << (9 + L.th + L.td);
         }
-        if (l == level) {
-            *o = L;
-            return 1;
-        }
+        if constexpr (Table) o[l] = L;
+        else if (l == level) *o = L;
+        if (l == level) return 1;
         off += L.size;
     }
+}
+
+int level_layout(const CgImage *img, uint32_t level, LevelLayout *out) {
+    return level_layout_through<false>(img, level, out);
+}
+
+int level_layouts(const CgImage *img, uint32_t count, LevelLayout *out) {
+    return count && level_layout_through<true>(img, count - 1, out);
 }
 
 uint64_t bl_offset(const LevelLayout &L, uint32_t x, uint32_t y, uint32_t z) {

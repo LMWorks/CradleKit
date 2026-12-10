@@ -1539,8 +1539,9 @@ const PoolBuf *vk_mem_storage_buf(Vk *v, uint64_t addr, uint64_t size) {
     return p;
 }
 
-const PoolBuf *vk_mem_index_buf(Vk *v, uint64_t addr, uint64_t size) {
-    PoolBuf *p = pool_locate(v, addr, size, nullptr, v->fast_descriptor_inputs ? POOL_INDEX_HINT : POOL_BINDING_HINT);
+const PoolBuf *vk_mem_index_buf(Vk *v, uint64_t addr, uint64_t size, CgRange *pool_span) {
+    PoolBuf *p = pool_locate(v, addr, size, nullptr,
+                             v->fast_descriptor_inputs ? POOL_INDEX_HINT : POOL_BINDING_HINT, pool_span);
     if (!p) return nullptr;
     if (!p->buf && !materialize_pool(v, *p)) return nullptr;
     return p;

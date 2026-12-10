@@ -1,14 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Offscreen HOS on the real graphics core. Link with the kit, gfx, io and hos
 // libraries, the io link dependencies, lift/rt/excl.c and lift/rt/dispatch.c.
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <io.h>
+#define dup _dup
+#define dup2 _dup2
+#define close _close
+#define fileno _fileno
+#define fdopen _fdopen
+#else
+#include <unistd.h>
+#endif
 
 #include "cfg.h"
 #include "cradlegfx/core.h"
+#include "cradlegfx/shader.h"
 #include "cradlehos/hos.h"
 #include "dispatch.h"
 #include "gfx.h"
+#include "gfx_c0.h"
 #include "nvn_api.h"
 #include "platform.h"
 #include "t.h"
@@ -125,10 +141,232 @@ static uint64_t test_state_dedup(const GfxBackend *b) {
     return ticket;
 }
 
+static uint8_t *command(uint8_t *at, uint32_t op, const void *payload, size_t size) {
+    const op_hdr h = {op, (sizeof h + size + 7) & ~(size_t)7};
+    memset(at, 0, h.size);
+    memcpy(at, &h, sizeof h);
+    if (size) memcpy(at + sizeof h, payload, size);
+    return at + h.size;
+}
+
+static void restore_graphics_c0(const GfxBackend *b, p_bind_buf storage, uint32_t samples, uint32_t size) {
+    p_bind_buf ssbo[16] = {0}, ubo[16] = {0};
+    const uint32_t dispatch[3] = {0};
+    uint8_t bank[GFX_C0_BYTES];
+    ssbo[storage.index] = storage;
+    T_CHECK(gfx_c0_fill(bank, storage.stage, ssbo, ubo, dispatch, 0, NULL, NULL, samples, 1));
+    _Alignas(8) uint8_t bytes[2 * sizeof(CgRecHdr) + sizeof(CgRecConst) + GFX_C0_GRAPHICS_BYTES];
+    CgRecWriter writer = {bytes, sizeof bytes, 0, 0};
+    CgRecConst *r = cg_rec_put(&writer, CG_REC_CONST, sizeof *r + size);
+    *r = (CgRecConst){.stage = storage.stage, .bank = 0, .size = size};
+    memcpy(r + 1, bank, r->size);
+    cg_rec_end(&writer);
+    T_CHECK(b->cap_resource_write(CG_REC_SAVED_KEY, sizeof CG_REC_SAVED_KEY - 1, bytes, writer.used));
+}
+
+static FILE *open_temp_log(char *path, size_t path_size) {
+    const char *dir = getenv("TMPDIR");
+#ifdef _WIN32
+    if (!dir || !*dir) dir = getenv("TEMP");
+    if (!dir || !*dir) dir = getenv("TMP");
+    if (!dir || !*dir) dir = ".";
+#else
+    if (!dir || !*dir) dir = "/tmp";
+#endif
+    const unsigned pid = (unsigned)plat_process_id();
+    for (unsigned attempt = 0; attempt < 64; attempt++) {
+        const int n = snprintf(path, path_size, "%s/t_hos_gfx_exit_%u_%u.log", dir, pid, attempt);
+        if (n <= 0 || (size_t)n >= path_size) return NULL;
+#ifdef _WIN32
+        const int fd = _open(path, _O_RDWR | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+        const int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+#endif
+        if (fd >= 0) {
+            FILE *f = fdopen(fd, "w+b");
+            if (!f) {
+                close(fd);
+                remove(path);
+            }
+            return f;
+        }
+        if (errno != EEXIST) return NULL;
+    }
+    return NULL;
+}
+
+static struct {
+    unsigned fs_emits;
+    uint32_t fs_size;
+    uint8_t fs_bank[GFX_C0_BYTES];
+} observed_c0;
+
+static void observe_c0_emit(int stage, const uint8_t *bank, uint32_t size) {
+    if (stage != CG_STAGE_FS) return;
+    observed_c0.fs_emits++;
+    observed_c0.fs_size = size;
+    if (size <= sizeof observed_c0.fs_bank) memcpy(observed_c0.fs_bank, bank, size);
+}
+
+static uint64_t c0_u64(const uint8_t *bank, uint32_t offset) {
+    uint64_t v = 0;
+    memcpy(&v, bank + offset, sizeof v);
+    return v;
+}
+
+static uint32_t c0_u32(const uint8_t *bank, uint32_t offset) {
+    uint32_t v = 0;
+    memcpy(&v, bank + offset, sizeof v);
+    return v;
+}
+
+static uint64_t test_graphics_banks(const GfxBackend *b) {
+    uint32_t ctl[2][CG_SHADER_CONTROL_SIZE / 4] = {{0}};
+    uint64_t code[2][(CG_SHADER_HEADER_SIZE + 32) / 8] = {{0}};
+    prog_t prog = {.nstage = 2, .serial = 1};
+    for (unsigned st = 0; st < 2; st++) {
+        ctl[st][0] = 0x98761234, ctl[st][1] = 0xc9;
+        ctl[st][0x38 / 4] = ctl[st][0x40 / 4] = ctl[st][0x44 / 4] = sizeof code[st];
+        ctl[st][0x54 / 4] = st << 16;
+        uint64_t *insn = code[st] + CG_SHADER_HEADER_SIZE / 8;
+        code[st][0] = st ? 0x1462 : 0x461;   // Fragment and vertex program headers.
+        insn[0] = 0x794d, insn[1] = 7u << 23;   // EXIT
+        insn[2] = 0xfffffff000007947ull, insn[3] = 0x0383ffff;   // BRA self
+        prog.sd[st].control = (const uint8_t *)ctl[st];
+        prog.sd[st].data = (uintptr_t)code[st];
+    }
+    _Alignas(8) uint8_t cmds[2048];
+    const uint64_t handle = (uintptr_t)cmds;
+    p_bind_buf ssbo = {CG_STAGE_FS, 1, 0x10000, 4};
+    const p_bind_buf slot0_bind = {CG_STAGE_FS, 0, 0x20000, 12};
+    p_bind_buf restored_slot1 = {0};
+    const p_set_rt rt_1x = {0};
+    p_push_const push = {.bytes = 4, .w = {1}};
+    const p_draw draw = {.prim = 4, .count = 3, .instances = 1};
+    uint64_t ticket = 0;
+    char log_path[512];
+    FILE *log = open_temp_log(log_path, sizeof log_path);
+    T_CHECK(log != NULL);
+    if (!log) return b->fence_done();
+    const int stderr_fd = fileno(stderr);
+    const int saved_stderr = dup(stderr_fd);
+    const int redirected = saved_stderr >= 0 && dup2(fileno(log), stderr_fd) >= 0;
+    T_CHECK(redirected);
+    if (!redirected) {
+        fclose(log);
+        remove(log_path);
+        if (saved_stderr >= 0) close(saved_stderr);
+        return b->fence_done();
+    }
+    memset(&observed_c0, 0, sizeof observed_c0);
+    gfx_c0_emit_hook = observe_c0_emit;
+    enum { RESTORE_C0 = 9, INVALID_SLOT, BIND_SLOT0, REPAIR_SLOT1, REPEAT_BIND, SET_RT_1X, RESTORE_THEN_1X, SHORT_THEN_1X };
+    // Restoring 4x FS C0 with slot 1 = B preserves both slot 1 and 4x sample rows through a draw, invalid bind,
+    // binding slot 0 = C, and rebinding slot 1 = A; setting a 1x target (after binds, after restoring a 4x bank,
+    // and after restoring a truncated FS bank lacking sample rows) updates the cached sample count and emits 1x rows.
+    const unsigned constants[] = {2, 0, 2, 0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 1, 1, 1};
+    const unsigned storage[] = {1, 1, 0, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 0};
+    for (unsigned i = 0; i < sizeof constants / sizeof constants[0]; i++) {
+        observed_c0.fs_emits = 0;
+        uint8_t *at = command(cmds, OP_BEGIN, NULL, 0);
+        if (i == 0 || i == 2 || i == 7 || i == 8) {
+            const p_bind_program bind = {i == 7 ? NULL : &prog, 1u << (i == 0 ? CG_STAGE_VS : CG_STAGE_FS)};
+            at = command(at, OP_BIND_PROGRAM, &bind, sizeof bind);
+        }
+        if (i == 0) at = command(at, OP_PUSH_CONST, &push, sizeof push);
+        if (i == RESTORE_C0 || i == RESTORE_THEN_1X || i == SHORT_THEN_1X) {
+            restored_slot1 = ssbo;
+            restored_slot1.addr += i == SHORT_THEN_1X ? 32 : 16;
+            restore_graphics_c0(b, restored_slot1, 4, i == SHORT_THEN_1X ? 0x530 : GFX_C0_GRAPHICS_BYTES);
+        }
+        if (i == SET_RT_1X || i == RESTORE_THEN_1X || i == SHORT_THEN_1X)
+            at = command(at, OP_SET_RT, &rt_1x, sizeof rt_1x);
+        if (storage[i]) {
+            if (i == 4) ssbo.size += UINT64_C(1) << 32;   // outside the packed size field
+            if (i == 5) ssbo.size++;
+            if (i == 6 || i == 7) ssbo.addr += 16;
+            p_bind_buf bind = i == BIND_SLOT0 ? slot0_bind : ssbo;
+            if (i == INVALID_SLOT) bind.index = 16;
+            at = command(at, OP_BIND_SSBO, &bind, sizeof bind);
+        }
+        at = command(at, OP_DRAW, &draw, sizeof draw);
+        if (i == SHORT_THEN_1X) {
+            const p_bind_program unbind = {NULL, (1u << CG_STAGE_VS) | (1u << CG_STAGE_FS)};
+            at = command(at, OP_BIND_PROGRAM, &unbind, sizeof unbind);
+        }
+        command(at, OP_END, NULL, 0);
+        ticket = b->submit(&handle, 1, 0);
+        T_CHECK(ticket && b->fence_wait(ticket, UINT64_MAX));
+        if (i == RESTORE_C0 || i == INVALID_SLOT || i == REPEAT_BIND) {
+            T_EQ_U64(observed_c0.fs_emits, 0);
+        } else if (i == BIND_SLOT0) {
+            T_EQ_U64(observed_c0.fs_emits, 1);
+            T_EQ_U64(observed_c0.fs_size, GFX_C0_GRAPHICS_BYTES);
+            T_EQ_U64(c0_u64(observed_c0.fs_bank, 0x510), slot0_bind.addr);
+            T_EQ_U64(c0_u32(observed_c0.fs_bank, 0x518), (uint32_t)slot0_bind.size);
+            T_EQ_U64(c0_u64(observed_c0.fs_bank, 0x520), restored_slot1.addr);
+            T_EQ_U64(c0_u32(observed_c0.fs_bank, 0x528), (uint32_t)restored_slot1.size);
+            T_EQ_U64(observed_c0.fs_bank[0x620], 0x26);
+            T_EQ_U64(c0_u32(observed_c0.fs_bank, 0x630), 3);
+            T_EQ_U64(c0_u32(observed_c0.fs_bank, 0x634), 2);
+        } else if (i == REPAIR_SLOT1) {
+            T_EQ_U64(observed_c0.fs_emits, 1);
+            T_EQ_U64(observed_c0.fs_size, GFX_C0_GRAPHICS_BYTES);
+            T_EQ_U64(c0_u64(observed_c0.fs_bank, 0x510), slot0_bind.addr);
+            T_EQ_U64(c0_u32(observed_c0.fs_bank, 0x518), (uint32_t)slot0_bind.size);
+            T_EQ_U64(c0_u64(observed_c0.fs_bank, 0x520), ssbo.addr);
+            T_EQ_U64(c0_u32(observed_c0.fs_bank, 0x528), (uint32_t)ssbo.size);
+            T_EQ_U64(c0_u32(observed_c0.fs_bank, 0x630), 3);
+        } else if (i == SET_RT_1X) {
+            T_EQ_U64(observed_c0.fs_emits, 1);
+            T_EQ_U64(observed_c0.fs_bank[0x620], 0x88);
+            T_EQ_U64(c0_u32(observed_c0.fs_bank, 0x630), 0);
+            T_EQ_U64(c0_u32(observed_c0.fs_bank, 0x634), 0);
+        } else if (i == RESTORE_THEN_1X || i == SHORT_THEN_1X) {
+            T_EQ_U64(observed_c0.fs_emits, 1);
+            T_EQ_U64(c0_u64(observed_c0.fs_bank, 0x510), 0);
+            T_EQ_U64(c0_u64(observed_c0.fs_bank, 0x520), restored_slot1.addr);
+            T_EQ_U64(c0_u32(observed_c0.fs_bank, 0x528), (uint32_t)restored_slot1.size);
+            T_EQ_U64(observed_c0.fs_bank[0x620], 0x88);
+            T_EQ_U64(c0_u32(observed_c0.fs_bank, 0x630), 0);
+            T_EQ_U64(c0_u32(observed_c0.fs_bank, 0x634), 0);
+        }
+        // Print and reset the existing walk counters after each submission.
+        __atomic_store_n(&gfx_counters.frames, (i + 1) * 120 - 1, __ATOMIC_RELAXED);
+        b->present(NULL, NULL, 0);
+    }
+    gfx_c0_emit_hook = NULL;
+    fflush(stderr);
+    const int restored_stderr = dup2(saved_stderr, stderr_fd);
+    T_CHECK(restored_stderr >= 0);
+    close(saved_stderr);
+    rewind(log);
+    unsigned observed_const[sizeof constants / sizeof constants[0]] = {0};
+    unsigned observed_ssbo[sizeof storage / sizeof storage[0]] = {0};
+    char line[512], op[32];
+    unsigned frame, count;
+    while (fgets(line, sizeof line, log)) {
+        if (sscanf(line, "[host] core: NVN walk through frame %u: %31s %u records", &frame, op, &count) != 3 ||
+            !frame || frame % 120 || frame / 120 > sizeof constants / sizeof constants[0]) continue;
+        if (!strcmp(op, cg_rec_op_name(CG_REC_CONST))) observed_const[frame / 120 - 1] = count;
+        if (!strcmp(op, cg_rec_op_name(CG_REC_SSBO))) observed_ssbo[frame / 120 - 1] = count;
+    }
+    fclose(log);
+    remove(log_path);
+    for (unsigned i = 0; i < sizeof constants / sizeof constants[0]; i++) {
+        T_EQ_U64(observed_const[i], constants[i]);
+        T_EQ_U64(observed_ssbo[i], storage[i]);
+    }
+    return ticket;
+}
+
 int main(void) {
+    T_CHECK(plat_setenv("CG_CORE_SUBMIT_PROFILE", "1"));
+    T_CHECK(plat_setenv("CG_VK_PREBUILD_RESIDENCY", "0"));
     cfg_set("CORE_DEVICE", "none");
     cfg_set("CORE_MANIFEST", "0");
     cfg_set("CORE_PREBUILD", "0");
+    cfg_set("CORE_TRANSLATION_CACHE", "0");
     const GfxBackend *b = &gfx_core_backend;
     T_CHECK(gfx_backend() == b);
 
@@ -164,7 +402,8 @@ int main(void) {
     T_EQ_U64(__atomic_load_n(&command_sync.fenced, __ATOMIC_ACQUIRE), SYNC_SIGNALED);
 
     // An unissued ticket has no signal to wake the waiter. Exit must release it.
-    const uint64_t last = test_state_dedup(b);
+    test_state_dedup(b);
+    const uint64_t last = test_graphics_banks(b);
     Wait pending = {.ticket = last + 1, .result = -1};
     plat_event_init(&pending.entered, 1, 0);
     PlatThread *waiter = plat_thread_new(wait_for_ticket, &pending, "test-fence");

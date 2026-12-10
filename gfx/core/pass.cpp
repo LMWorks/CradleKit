@@ -183,6 +183,10 @@ static bool is_transfer_op(uint32_t op) {
 static constexpr bool filter_draw_reads = ps5_submit_optimizations;
 static constexpr bool fast_draw_reads = filter_draw_reads;
 
+static uint64_t range_end(uint64_t addr, uint64_t size) {
+    return size > UINT64_MAX - addr ? UINT64_MAX : addr + size;
+}
+
 static bool draw_overlap(const RangeSet &set, uint64_t a, uint64_t b) {
     if constexpr (fast_draw_reads) {
         // A range outside the set's extent cannot meet any of its intervals.
@@ -806,7 +810,7 @@ struct Builder {
         return 1;
     }
 
-    template<bool ClearsOnly = false, class Add>
+    template<bool ClearsOnly = false, bool BarrierOnly = false, class Add>
     void draw_buffer_reads(const CgRecHdr *h, const ProgramSummary *ps, uint32_t inputs,
                            uint32_t &vertex_streams, Add add) {
         auto index_indirect = [&](uint64_t ibuf, int type) {
@@ -820,7 +824,24 @@ struct Builder {
             vertex_streams |= streams;
             for (uint32_t mask = streams; mask; mask &= mask - 1) {
                 const auto &v = vbuf[std::countr_zero(mask)];
-                if (v.addr >= cleared_hi || v.addr + v.size <= cleared_lo) streams &= ~(1u << std::countr_zero(mask));
+                if (v.addr >= cleared_hi || range_end(v.addr, v.size) <= cleared_lo)
+                    streams &= ~(1u << std::countr_zero(mask));
+            }
+        }
+        uint32_t narrow = streams;
+        if constexpr (BarrierOnly) {
+            vertex_streams |= streams;
+            narrow = 0;
+            if (ps && !open_virtual_target) {
+                for (uint32_t mask = streams; mask; mask &= mask - 1) {
+                    const int i = std::countr_zero(mask);
+                    const uint32_t bit = 1u << i;
+                    const auto &v = vbuf[i];
+                    if (!draw_overlap(writes, v.addr, range_end(v.addr, v.size)))
+                        streams &= ~bit;
+                    else if (st.vstride[i] && !st.vdivisor[i])
+                        narrow |= bit;
+                }
             }
         }
         // the vertices used: [first, first + count) of a draw; of an indexed draw, its indices' range when the builder
@@ -829,7 +850,7 @@ struct Builder {
         if ((!ClearsOnly || streams) && h->op == CG_REC_DRAW) {
             const CgRecDraw *d = (const CgRecDraw *)(h + 1);
             if (d->count > 0 && d->first >= 0) v0 = d->first, v1 = (int64_t)d->first + d->count;
-        } else if ((!ClearsOnly || streams) && h->op == CG_REC_DRAW_IDX) {
+        } else if (((!ClearsOnly && !BarrierOnly) || narrow) && h->op == CG_REC_DRAW_IDX) {
             const CgRecDrawIdx *d = (const CgRecDrawIdx *)(h + 1);
             uint32_t isz = d->index_type == 2 ? 4 : d->index_type == 1 ? 2 : 1;
             uint64_t ib = d->ibuf, n = (uint64_t)(d->count > 0 ? d->count : 0) * isz;
@@ -840,7 +861,17 @@ struct Builder {
             if (ix) {
                 uint32_t mn = UINT32_MAX, mx = 0, all = isz == 4 ? UINT32_MAX : isz == 2 ? 0xffff : 0xff;
                 for (int32_t i = 0; i < d->count; i++) {
-                    uint32_t x = isz == 4 ? ((const uint32_t *)(const void *)ix)[i] : isz == 2 ? ((const uint16_t *)(const void *)ix)[i] : ix[i];
+                    const uint8_t *element = ix + (uint64_t)i * isz;
+                    uint32_t x;
+                    if (isz == 4) {
+                        memcpy(&x, element, sizeof x);
+                    } else if (isz == 2) {
+                        uint16_t value;
+                        memcpy(&value, element, sizeof value);
+                        x = value;
+                    } else {
+                        x = *element;
+                    }
                     if (st.restart && x == (st.restart_index & all)) continue;
                     mn = x < mn ? x : mn, mx = x > mx ? x : mx;
                 }
@@ -850,11 +881,18 @@ struct Builder {
         }
         for (uint32_t mask = streams; mask; mask &= mask - 1) {
             const int i = std::countr_zero(mask);
-            uint64_t lo = vbuf[i].addr, hi = vbuf[i].addr + vbuf[i].size, end = layout.end[i];
+            uint64_t lo = vbuf[i].addr, hi = range_end(lo, vbuf[i].size);
             uint32_t stride = st.vstride[i];
             if (v1 > v0 && stride && !st.vdivisor[i]) {
-                uint64_t a = vbuf[i].addr + (uint64_t)v0 * stride, b = vbuf[i].addr + (uint64_t)(v1 - 1) * stride + end;
-                if (a < hi) lo = a, hi = b < hi ? b : hi;
+                auto vertex_addr = [lo, stride](uint64_t vertex) {
+                    uint64_t offset;
+                    return __builtin_mul_overflow(vertex, stride, &offset) ? UINT64_MAX : range_end(lo, offset);
+                };
+                const uint64_t a = vertex_addr(v0);
+                if (a < hi) {
+                    lo = a;
+                    hi = std::min(hi, range_end(vertex_addr(v1 - 1), layout.end[i]));
+                }
             }
             add(lo, hi - lo, RD_VB, i);
         }
@@ -974,9 +1012,8 @@ struct Builder {
         auto overlaps = [&](uint64_t addr, uint64_t size) {
             return size && draw_overlap(writes, addr, addr + size);
         };
-        draw_buffer_reads(h, ps, inputs, vertex_streams, [&](uint64_t addr, uint64_t size, uint8_t kind = RD_OTHER,
-                                                            int stream = 0) {
-            if (size && kind == RD_VB) vertex_streams |= 1u << stream;
+        draw_buffer_reads<false, true>(h, ps, inputs, vertex_streams, [&](uint64_t addr, uint64_t size,
+                                                                        uint8_t = RD_OTHER, int = 0) {
             if (!meet) meet = size && (open_virtual_target || overlaps(addr, size));
         });
         if (!ps) unknown = 1;

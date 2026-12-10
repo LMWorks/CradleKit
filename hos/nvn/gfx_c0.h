@@ -12,6 +12,16 @@
 #define GFX_C0_BYTES NVN2_C0_BYTES
 #define GFX_C0_STAGE_TASK 6   // NVN 2's task and mesh stages (the translator's CG_SHADER_TASK / CG_SHADER_MESH)
 #define GFX_C0_STAGE_MESH 7
+
+// Update a table entry and report whether its packed bytes changed.
+int gfx_c0_bind_ssbo(p_bind_buf table[16], const p_bind_buf *binding);
+int gfx_c0_ssbo_valid(const p_bind_buf *binding);
+// Unpack a stage's SSBO table from restored c0 bytes. Returns 1 when every slot was covered.
+int gfx_c0_unpack_ssbo(p_bind_buf table[16], int stage, const uint8_t *bank, uint32_t size);
+// Unpack the fragment stage's sample count from restored c0 bytes. Returns 1 when valid.
+int gfx_c0_unpack_samples(const uint8_t *bank, uint32_t size, uint32_t *samples);
+// Optional test observer invoked with emitted graphics c0 payload bytes.
+extern void (*gfx_c0_emit_hook)(int stage, const uint8_t *bank, uint32_t size);
 // The bytes of a graphics stage's bank the front end gives (gfx_core.c): the tables and words below 0x640, where the
 // translator's replaced draw parameters start (base vertex, base instance, draw index)
 #define GFX_C0_GRAPHICS_BYTES 0x640u

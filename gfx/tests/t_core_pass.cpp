@@ -22,7 +22,7 @@ ProgramSummary prog_u; // program 4: as 3, with a handle the builder cannot read
 ProgramSummary prog_c; // program 5: as 1, its pixel stage writing colour target 0 only (its output map)
 ProgramSummary prog_w; // program 6: fragment storage-buffer writes with no unknown textures
 const ProgramSummary *progs[] = {nullptr, &prog, &prog_v, &prog_h, &prog_u, &prog_c, &prog_w};
-uint8_t cpu_mem[4096];  // CPU-visible bytes at CPU_AT (index data)
+alignas(4) uint8_t cpu_mem[4096];  // CPU-visible bytes at CPU_AT (index data)
 const uint64_t CPU_AT = 0x6000000;
 const uint8_t *cpu_bytes(void *user, uint64_t a, uint64_t n) {
     (void)user;
@@ -1105,6 +1105,63 @@ void skip_feedback_equivalence() {
         draw(), barrier(), draw();
         T_EQ_U64(compare(0).splits_barrier, hits);
     }
+    start();
+    program(2);
+    targets(&a), draw();
+    barrier();
+    vertex_setup(RT - 16, UINT64_MAX, 16);
+    draw();
+    const auto wrapping = compare(0);
+    T_EQ_U64(wrapping.splits_barrier, 1);
+    T_EQ_U64(wrapping.passes.size(), 2);
+
+    // The bound range can intersect the target even when the indexed vertices miss it.
+    auto indexed_barrier = [&](uint64_t vb, uint64_t ib, uint32_t stride, uint32_t divisor, uint16_t last,
+                               bool restart, uint32_t id, const VirtMap *virt, unsigned splits, unsigned scans) {
+        const uint16_t ix[] = {0, 1, 2, last};
+        if (ib >= CPU_AT && ib - CPU_AT <= sizeof cpu_mem - sizeof ix)
+            memcpy(cpu_mem + (ib - CPU_AT), ix, sizeof ix);
+        start();
+        program(id);
+        targets(&a), draw();
+        vertex_setup(vb, 256, stride);
+        auto *attr = static_cast<CgRecVattr *>(cg_rec_put(&w, CG_REC_VATTR, sizeof(CgRecVattr)));
+        attr->first = 1, attr->n = 1, attr->a[0] = {0x25, 0, 1};
+        auto *binding = static_cast<CgRecVbuf *>(cg_rec_put(&w, CG_REC_VBUF, sizeof(CgRecVbuf)));
+        binding->first = 1, binding->n = 1, binding->r[0] = {UB + 512, 256};
+        auto *stream = static_cast<CgRecVstream *>(cg_rec_put(&w, CG_REC_VSTREAM, sizeof(CgRecVstream)));
+        stream->n = 1, stream->stride[0] = stride, stream->divisor[0] = divisor;
+        auto *pr = static_cast<CgRecPrimRestart *>(cg_rec_put(&w, CG_REC_PRIM_RESTART, sizeof(CgRecPrimRestart)));
+        pr->enable = restart, pr->index = UINT16_MAX;
+        barrier();
+        draw_idx(ib, std::size(ix));
+        const Schedule s = compare(0, 0, virt);
+        T_EQ_U64(s.splits_barrier, splits);
+        T_EQ_U64(s.index_bounds, scans);
+        for (const Item &item : s.items)
+            if (item.kind == IT_REC && item.rec->op == CG_REC_DRAW_IDX)
+                T_EQ_U64(item.vertex_streams, id ? 3 : UINT32_MAX);
+    };
+    prog_v.st[CG_STAGE_VS].inputs = 3;
+    indexed_barrier(UB, CPU_AT, 16, 0, 3, false, 2, nullptr, 0, 0);
+    indexed_barrier(UB, RT, 16, 0, 3, false, 2, nullptr, 1, 0);
+    indexed_barrier(RT - 128, CPU_AT, 16, 0, 3, false, 2, nullptr, 0, 1);
+    indexed_barrier(RT - 128, CPU_AT, 16, 0, 8, false, 2, nullptr, 1, 1);
+    indexed_barrier(RT - 128, CPU_AT + 1, 16, 0, 3, false, 2, nullptr, 0, 1);
+    indexed_barrier(RT - 128, CPU_AT, 16, 0, UINT16_MAX, true, 2, nullptr, 0, 1);
+    indexed_barrier(RT - 128, TEX, 16, 0, 3, false, 2, nullptr, 1, 0);
+    indexed_barrier(RT - 128, CPU_AT, 0, 0, 3, false, 2, nullptr, 1, 0);
+    indexed_barrier(RT - 128, CPU_AT, 16, 1, 3, false, 2, nullptr, 1, 0);
+    indexed_barrier(UB, CPU_AT, 16, 0, 3, false, 0, nullptr, 1, 0);
+    prog_v.st[CG_STAGE_FS].tex_unknown = 1;
+    indexed_barrier(UB, CPU_AT, 16, 0, 3, false, 2, nullptr, 1, 0);
+    prog_v.st[CG_STAGE_FS].tex_unknown = 0;
+    VirtMap indexed_virt;
+    indexed_virt.pool_add(a.addr, a.size, CG_POOL_VIRTUAL);
+    indexed_virt.map({a.addr, TEX, 4096});
+    indexed_virt.map({a.addr + 4096, TEX + 8192, a.size - 4096});
+    indexed_barrier(TEX + 8192, CPU_AT, 16, 0, 3, false, 2, &indexed_virt, 1, 0);
+    prog_v.st[CG_STAGE_VS].inputs = 1;
     const uint32_t direct_handle = 65;
     memset(cpu_mem, 0, 12);
     memcpy(cpu_mem, &direct_handle, sizeof direct_handle);
@@ -1158,14 +1215,15 @@ void skip_feedback_equivalence() {
     const uint32_t handle = 65;
     memset(cpu_mem, 0, 12);
     memcpy(cpu_mem, &handle, sizeof handle);
-    for (int reader = 0; reader < 4; ++reader) {
+    for (int reader = 0; reader < 5; ++reader) {
         bt.set_texture(65, reader == 3 ? &a : &sampled, &view);
         start();
-        program(reader == 1 ? 2 : 3);
+        program(reader == 1 || reader == 4 ? 2 : 3);
         targets(&a), clear_color(0);
         targets(&b);
         ubo(reader == 2 ? a.addr : CPU_AT, 32);
         if (reader == 1) vertex_setup(a.addr, 64, 16);
+        if (reader == 4) vertex_setup(a.addr, UINT64_MAX, 16);
         draw();
         targets(&a), draw();
         T_EQ_U64(compare(0).clears_folded, reader == 0);

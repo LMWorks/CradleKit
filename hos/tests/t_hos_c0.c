@@ -111,6 +111,36 @@ static void graphics(void) {
     T_EQ_U64(u64_at(bank, 0x780), 0x5000);
     memcpy(&f, bank + 0x610, 4);
     T_CHECK(f == 2047.0f);
+
+    // Unpack restored FS bank 0, update slot 0, and verify slot 1 is preserved in the repacked bytes.
+    p_bind_buf restored[16], unpacked[16];
+    memset(restored, 0, sizeof restored), memset(unpacked, 0, sizeof unpacked);
+    restored[1] = (p_bind_buf){NVN_SHADER_STAGE_FRAGMENT, 1, 0x9000, 0x40};
+    T_CHECK(gfx_c0_fill(bank, NVN_SHADER_STAGE_FRAGMENT, restored, ubo, none, 0, NULL, NULL, 1, 1));
+    unpacked[1] = (p_bind_buf){NVN_SHADER_STAGE_FRAGMENT, 1, 0x1000, 0x20};
+    T_EQ_U64(gfx_c0_unpack_ssbo(unpacked, NVN_SHADER_STAGE_FRAGMENT, bank, GFX_C0_GRAPHICS_BYTES), 1);
+    T_EQ_U64(unpacked[0].addr, 0);
+    T_EQ_U64(unpacked[1].addr, 0x9000);
+    T_EQ_U64(unpacked[1].size, 0x40);
+    const p_bind_buf slot0 = {NVN_SHADER_STAGE_FRAGMENT, 0, 0x7000, 0x80};
+    T_EQ_U64(gfx_c0_bind_ssbo(unpacked, &slot0), 1);
+    T_EQ_U64(gfx_c0_bind_ssbo(unpacked, &slot0), 0);
+    T_CHECK(gfx_c0_fill(bank, NVN_SHADER_STAGE_FRAGMENT, unpacked, ubo, none, 0, NULL, NULL, 1, 1));
+    T_EQ_U64(u64_at(bank, 0x510), 0x7000);
+    T_EQ_U64(u32_at(bank, 0x518), 0x80);
+    T_EQ_U64(u64_at(bank, 0x520), 0x9000);
+    T_EQ_U64(u32_at(bank, 0x528), 0x40);
+    // A truncated bank unpacks available slots, zeroes the remainder, and reports incomplete coverage.
+    T_EQ_U64(gfx_c0_unpack_ssbo(unpacked, NVN_SHADER_STAGE_FRAGMENT, bank, 0x520), 0);
+    T_EQ_U64(unpacked[0].addr, 0x7000);
+    T_EQ_U64(unpacked[0].size, 0x80);
+    T_EQ_U64(unpacked[1].addr, 0);
+    T_EQ_U64(unpacked[1].size, 0);
+    uint32_t unpacked_samples = 0;
+    T_CHECK(gfx_c0_fill(bank, NVN_SHADER_STAGE_FRAGMENT, unpacked, ubo, none, 0, NULL, NULL, 4, 1));
+    T_EQ_U64(gfx_c0_unpack_samples(bank, GFX_C0_GRAPHICS_BYTES, &unpacked_samples), 1);
+    T_EQ_U64(unpacked_samples, 4);
+    T_EQ_U64(gfx_c0_unpack_samples(bank, 0x630, &unpacked_samples), 0);
 }
 
 int main(void) {

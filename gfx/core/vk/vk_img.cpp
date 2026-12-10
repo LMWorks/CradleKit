@@ -16,6 +16,14 @@
 
 namespace cg {
 
+void img_cache_layouts(const Img *im) {
+    const uint32_t count = std::clamp(im->d.levels, 1u, 32u);
+    std::unique_ptr<LevelLayout[]> table(new LevelLayout[count]);
+    if (level_layouts(&im->d, count, table.get()))
+        im->level_layout_cache = std::move(table);
+    im->level_layout_count = count;
+}
+
 static uint64_t fnv(const void *p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
     const uint8_t *b = (const uint8_t *)p;
     for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001b3ull;
@@ -379,7 +387,7 @@ static uint32_t levels_in(const Img *im, uint64_t addr, uint64_t size) {
     uint32_t bits = 0;
     for (uint32_t l = 0; l < levels && l < 32; l++) {
         LevelLayout L;
-        if (!level_layout(&im->d, l, &L)) return bits | ~0u << l;   // (unknown: the rest)
+        if (!img_level_layout(im, l, &L)) return bits | ~0u << l;   // (unknown: the rest)
         for (uint32_t layer = 0; layer < nlayer; layer++) {
             const uint64_t a = im->d.addr + (uint64_t)layer * im->d.layer_size + L.offset;
             if (a < addr + size && addr < a + L.size) {
@@ -422,7 +430,7 @@ static uint32_t storage_levels_in(const Img *im, uint64_t addr, uint64_t size) {
     uint32_t bits = 0;
     for (uint32_t l = 0; l < levels && l < 32; ++l) {
         LevelLayout L;
-        if (!level_layout(&im->d, l, &L)) break;
+        if (!img_level_layout(im, l, &L)) break;
         for (uint32_t layer = 0; layer < layers; ++layer) {
             const uint64_t a = im->d.addr + (uint64_t)layer * im->d.layer_size + L.offset;
             if (a < addr + size && addr < a + L.size && !owns_layer(im, l, layer)) {
@@ -616,7 +624,7 @@ bool vk_img_mark_storage(Vk *v, uint64_t addr, uint64_t size, TextureRefreshCaus
         if ((cause == TEX_CPU_MARK || cause == TEX_GPU_WRITE) && im->owned) {
             for (Img::Owned &own : *im->owned) {
                 LevelLayout L;
-                if (!level_layout(&im->d, own.level, &L)) continue;
+                if (!img_level_layout(im, own.level, &L)) continue;
                 const uint64_t off = (uint64_t)own.layer * im->d.layer_size + L.offset;
                 const uint64_t sub = im->d.addr + off;
                 const uint64_t lo = std::max(sub, a), hi = std::min(sub + L.size, a + n);
@@ -991,7 +999,7 @@ void vk_img_own_storage(Vk *v, Img *im, int level, uint32_t first, uint32_t coun
         bool drained = false;
         for (uint32_t l = level_first; l < level_end; ++l) {
             LevelLayout L;
-            const bool have_layout = level_layout(&im->d, l, &L);
+            const bool have_layout = img_level_layout(im, l, &L);
             for (uint32_t layer = first; layer < last; ++layer) {
                 if (owns_layer(im, l, layer)) continue;
                 if (!drained) {
@@ -1015,7 +1023,7 @@ void vk_img_own_storage(Vk *v, Img *im, int level, uint32_t first, uint32_t coun
     std::vector<Img *> hits;
     for (uint32_t l = level_first; l < level_end; ++l) {
         LevelLayout L;
-        const bool have_layout = v->strict_import && level_layout(&im->d, l, &L);
+        const bool have_layout = v->strict_import && img_level_layout(im, l, &L);
         for (uint32_t layer = first; layer < last; ++layer) {
             auto &list = *im->owned;
             auto it = std::find_if(list.begin(), list.end(), [&](const Img::Owned &s) {
@@ -1045,7 +1053,7 @@ void vk_img_own_storage(Vk *v, Img *im, int level, uint32_t first, uint32_t coun
                                 for (const Img::Owned &sub : *other->owned) {
                                     if (sub.order >= order) continue;
                                     LevelLayout OL;
-                                    if (!level_layout(&other->d, sub.level, &OL)) continue;
+                                    if (!img_level_layout(other, sub.level, &OL)) continue;
                                     const uint64_t ooff = (uint64_t)sub.layer * other->d.layer_size + OL.offset;
                                     bool overlaps = false;
                                     image_storage(other, ooff, OL.size, [&](uint64_t oa, uint64_t on) {
@@ -1312,7 +1320,7 @@ static bool find_alias_owners(Vk *v, const Img *im, uint32_t levels, uint32_t on
     for (uint32_t l = 0; l < levels; ++l) {
         if (only && (l > 31 || !(only >> l & 1))) continue;
         LevelLayout L;
-        if (!level_layout(&im->d, l, &L)) continue;
+        if (!img_level_layout(im, l, &L)) continue;
         for (uint32_t layer = 0; layer < nlayer; ++layer) {
             const Img::Owned *im_own = find_owned(im, l, layer);
             const uint64_t off = (uint64_t)layer * im->d.layer_size + L.offset;
@@ -1327,7 +1335,7 @@ static bool find_alias_owners(Vk *v, const Img *im, uint32_t levels, uint32_t on
                     for (const Img::Owned &sub : *other->owned) {
                         if (im_own && sub.order <= im_own->order) continue;
                         LevelLayout OL;
-                        if (!level_layout(&other->d, sub.level, &OL)) continue;
+                        if (!img_level_layout(other, sub.level, &OL)) continue;
                         const uint64_t ooff = (uint64_t)sub.layer * other->d.layer_size + OL.offset;
                         image_storage(other, ooff, OL.size, [&](uint64_t oa, uint64_t on) {
                             const uint64_t lo = std::max(a, oa), hi = std::min(a + n, oa + on);
@@ -1397,7 +1405,7 @@ static bool prepare_image(Vk *v, VkCommandBuffer cb, Img *im, bool present,
         for (uint32_t l = 0; l < levels; ++l) {
             if (only && (l > 31 || !(only >> l & 1))) continue;
             LevelLayout L;
-            if (!level_layout(&im->d, l, &L)) return false;
+            if (!img_level_layout(im, l, &L)) return false;
             uint64_t mip_writer = 0;
             if (!guest_layers(im, l, nlayer, [&](uint32_t first, uint32_t count) {
                 for (uint32_t layer = first; layer < first + count; ++layer) {
@@ -1461,7 +1469,7 @@ static bool prepare_image(Vk *v, VkCommandBuffer cb, Img *im, bool present,
             const uint32_t bit = l < 32 ? 1u << l : 0;
             if (detile & bit) continue;
             LevelLayout L;
-            if (!level_layout(&im->d, l, &L)) return false;
+            if (!img_level_layout(im, l, &L)) return false;
             const uint32_t nz = is3d ? L.d : 1;
             const uint64_t slice = (uint64_t)L.row_bytes * L.h;
             guest_layers(im, l, nlayer, [&](uint32_t, uint32_t count) {
@@ -1488,7 +1496,7 @@ static bool prepare_image(Vk *v, VkCommandBuffer cb, Img *im, bool present,
         for (uint32_t l = 0; l < levels; ++l) {
             if (only && (l > 31 || !(only >> l & 1))) continue;
             LevelLayout L;
-            if (!level_layout(&im->d, l, &L)) return false;
+            if (!img_level_layout(im, l, &L)) return false;
             guest_layers(im, l, nlayer, [&](uint32_t, uint32_t count) {
                 size += ((uint64_t)L.row_bytes * L.h * (is3d ? L.d : 1) * count + 15) & ~15ull;
                 return true;
@@ -1542,7 +1550,7 @@ static bool prepare_image(Vk *v, VkCommandBuffer cb, Img *im, bool present,
     for (uint32_t l = 0; !direct_bytes && l < levels; l++) {
         if (only && (l > 31 || !(only >> l & 1))) continue;
         LevelLayout L;
-        if (!level_layout(&im->d, l, &L)) {
+        if (!img_level_layout(im, l, &L)) {
             ok = false;
             break;
         }
@@ -2087,7 +2095,7 @@ static bool write_owned_storage(Vk *v, std::vector<CgRange> ranges, bool collect
             for (const auto &sub : *im->owned) {
                 if (selected.count(&sub)) continue;
                 LevelLayout L;
-                if (!level_layout(&im->d, sub.level, &L)) return false;
+                if (!img_level_layout(im, sub.level, &L)) return false;
                 const uint64_t off = (uint64_t)sub.layer * im->d.layer_size + L.offset;
                 bool overlaps = false;
                 if (!image_storage(im, off, L.size, [&](uint64_t a, uint64_t n) {
@@ -2207,7 +2215,7 @@ void vk_img_observe(Vk *v, unsigned observers, uint64_t addr, uint64_t size, con
         if (im == skip || !im->owned || truncated) return;
         for (const auto &sub : *im->owned) {
             LevelLayout l;
-            if (!level_layout(&im->d, sub.level, &l)) continue;
+            if (!img_level_layout(im, sub.level, &l)) continue;
             const uint64_t offset = (uint64_t)sub.layer * im->d.layer_size + l.offset;
             const size_t first = spans.size();
             const bool supported = image_storage(im, offset, l.size, [&](uint64_t a, uint64_t n) {
@@ -2285,7 +2293,7 @@ bool vk_img_import_has_owner(Vk *v, uint64_t addr, uint64_t size) {
         if (!im->owned) continue;
         for (const Img::Owned &sub : *im->owned) {
             LevelLayout l;
-            if (!level_layout(&im->d, sub.level, &l)) continue;
+            if (!img_level_layout(im, sub.level, &l)) continue;
             bool hit = false;
             image_storage(im, (uint64_t)sub.layer * im->d.layer_size + l.offset, l.size, [&](uint64_t a, uint64_t n) {
                 hit |= a < addr + size && addr < a + n;
@@ -2305,7 +2313,7 @@ void vk_img_import_texel_owners(Vk *v, std::vector<CgRange> &hits) {
         if (!im->owned) return;
         for (const Img::Owned &sub : *im->owned) {
             LevelLayout l;
-            if (!level_layout(&im->d, sub.level, &l)) continue;
+            if (!img_level_layout(im, sub.level, &l)) continue;
             image_storage(im, (uint64_t)sub.layer * im->d.layer_size + l.offset, l.size, [&](uint64_t a, uint64_t n) {
                 if (v->batch) v->batch->import_count(IF_OWNER_TEXEL_PROBES);
                 const auto i = std::lower_bound(ranges.begin(), ranges.end(), a,
@@ -2383,7 +2391,7 @@ bool vk_img_write_back(Vk *v, uint64_t addr, uint64_t size, CgRange *owned) {
         for (uint32_t l = 0; l < (im->d.levels ? im->d.levels : 1) && ok; l++) {
             if (l < 32 && !(im->gpu_levels >> l & 1)) continue;   // (a level the GPU never wrote is the storage's)
             LevelLayout L;
-            if (!level_layout(&im->d, l, &L)) {
+            if (!img_level_layout(im, l, &L)) {
                 ok = 0;
                 break;
             }
@@ -2448,7 +2456,7 @@ static void ds_copy(Vk *v, Img *im, uint32_t levels, VkBuffer b, int to_image) {
     for (uint32_t l = 0; l < 32; l++) {
         if (!(levels >> l & 1)) continue;
         LevelLayout L;
-        level_layout(&im->d, l, &L);
+        img_level_layout(im, l, &L);
         const uint32_t nz = is3d ? L.d : im->layers, w = mip_w(im->d.width, l), h = mip_w(im->d.height, l);
         for (VkImageAspectFlagBits a : DS_ASPECTS) {
             if (!(im->aspects & a)) continue;
@@ -2499,7 +2507,7 @@ uint64_t vk_img_gpu_images(Vk *v, CgCoreImageFn fn, void *u, uint64_t *skipped) 
         for (uint32_t l = 0; l < 32 && ok; l++) {
             if (!(bits >> l & 1)) continue;
             LevelLayout L;
-            level_layout(&im->d, l, &L);
+            img_level_layout(im, l, &L);
             const uint32_t nz = im->d.target == 2 ? L.d : im->layers;
             const uint64_t row = (uint64_t)L.w * f.bpb, slice = row * L.h;
             CgView vw;

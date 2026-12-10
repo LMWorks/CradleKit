@@ -12,6 +12,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <bit>
 #include <initializer_list>
 #include <set>
 #include <utility>
@@ -94,10 +95,11 @@ struct Rec {
 };
 Rec r;
 
-void targets() {
+CgRecTargets *targets() {
     CgRecTargets *t = r.put<CgRecTargets>(CG_REC_TARGETS);
     CgImage i = image();
     t->ncolor = 1, t->has_color[0] = 1, t->color[0] = i, t->color_view[0] = whole();
+    return t;
 }
 void update(uint64_t off, uint64_t n, uint8_t fill) {
     CgRecUpdate *u = r.put<CgRecUpdate>(CG_REC_UPDATE, (n + 7) & ~7ull);
@@ -876,7 +878,9 @@ VKAPI_ATTR void VKAPI_CALL pool_replay_update(VkDevice, uint32_t n, const VkWrit
         pool_probe->elements += x.descriptorCount;
         for (uint32_t j = 0; j < x.descriptorCount; j++) {
             auto &value = pool_probe->values[copy][x.dstBinding][x.dstArrayElement + j];
-            value = x.pTexelBufferView ? (uintptr_t)x.pTexelBufferView[j] : (uintptr_t)x.pImageInfo[j].imageView;
+            value = x.pTexelBufferView ? (uintptr_t)x.pTexelBufferView[j] :
+                    x.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ? (uintptr_t)x.pImageInfo[j].sampler :
+                    (uintptr_t)x.pImageInfo[j].imageView;
         }
     }
 }
@@ -981,6 +985,26 @@ void pool_replay_test() {
     T_CHECK(v->pool_log.empty());
     T_EQ_U64(probe.values[0][image][0], 16);
     T_EQ_U64(probe.values[1][image][0], 16);
+    const uint32_t sampler = CG_SHADER_POOL_SAMPLERS;
+    v->pool_defaults[sampler] = {31, 0};
+    auto samp = [&](uintptr_t handle) {
+        cg::pool_append(v.get(), {sampler, 1, VK_DESCRIPTOR_TYPE_SAMPLER, VK_NULL_HANDLE,
+                                 (VkSampler)handle, VK_NULL_HANDLE, 0});
+    };
+    samp(32);
+    buf(2, 21, 0);
+    img(0, 16, 1040 + (1u << 18));   // Same view handle, new serial.
+    probe.elements = 0;
+    T_CHECK(cg::pool_apply(v.get(), 0));
+    T_EQ_U64(probe.elements, 3);
+    T_EQ_U64(probe.values[0][sampler][1], 32);
+    T_EQ_U64(probe.values[0][texel][2], 21);
+    samp(31);
+    probe.values[1][sampler][1] = 31;
+    T_CHECK(cg::pool_apply(v.get(), 0) && cg::pool_apply(v.get(), 1));
+    T_EQ_U64(probe.values[0][sampler][1], 31);
+    T_EQ_U64(probe.values[1][sampler][1], 31);
+    T_EQ_U64(probe.values[1][texel][2], 21);
     cg::vkUpdateDescriptorSets = saved_update;
     pool_probe = nullptr;
 }
@@ -3516,6 +3540,77 @@ void import_descriptor_pool_hint_test() {
     T_CHECK(v.pool_hints[0].pool == &v.pools[0]);
 }
 
+void index_pool_span_test() {
+    auto v = std::make_unique<cg::Vk>();
+    v->strict_import = v->fast_descriptor_inputs = true;
+    auto pool = [](uint64_t addr, uint64_t size, uintptr_t handle) {
+        cg::PoolBuf p{};
+        p.addr = addr, p.size = size, p.buf = (VkBuffer)handle;
+        return p;
+    };
+    v->pools = {pool(0x10000, 8192, 1), pool(0x20000, 4096, 2)};
+    cg::IndexPoolSpan span;
+    T_CHECK(span.find(v.get(), 0x10000, 6) == &v->pools[0]);
+    v->pool_hints[3] = {};
+    T_CHECK(span.find(v.get(), 0x10002, 6) == &v->pools[0]);
+    T_CHECK(!v->pool_hints[3].pool);   // no backend lookup on the second draw
+
+    v->pools.insert(v->pools.begin() + 1, pool(0x11000, 16, 3));
+    ++v->pool_generation;
+    T_CHECK(span.find(v.get(), 0x11000, 6) == &v->pools[1]);
+    T_CHECK(!span.find(v.get(), 0x1100e, 6));
+    T_CHECK(span.find(v.get(), 0x10000, 6) == &v->pools[0]);
+    T_EQ_U64(span.end, 0x11000);
+    T_CHECK(span.find(v.get(), 0x11000, 6) == &v->pools[1]);
+    T_CHECK(!span.find(v.get(), 0x11010, 6));
+    v->pools.erase(v->pools.begin() + 1);
+    ++v->pool_generation;
+    T_CHECK(span.find(v.get(), 0x11000, 6) == &v->pools[0]);
+    T_EQ_U64(span.generation, v->pool_generation);
+}
+
+void image_level_layout_cache_test() {
+    for (uint32_t kind = 0; kind < 9; ++kind) {
+        cg::Img im{};
+        im.d = image();
+        im.d.width = 513, im.d.height = 259, im.d.depth = 17;
+        im.d.levels = 10, im.d.tile_h = 4, im.d.tile_d = 2;
+        im.d.target = kind == 0 ? 0 : kind == 1 ? 2 : kind == 7 ? 10 : 1;
+        im.d.linear = kind == 2 || kind == 3;
+        im.d.stride = kind == 2 ? 4096 : 0;
+        if (kind == 4) {
+            im.d.flags = 0x20, im.d.tile_d = 0, im.d.gob_order = CG_GOB_SWITCH2;
+        } else if (kind == 5) {
+            im.d.format = 0x42;   // BC1
+        } else if (kind == 6) {
+            im.d.levels = 0, im.d.samples = 4;
+        } else if (kind == 8) {
+            im.d.format = UINT32_MAX;
+        }
+        T_CHECK(!im.level_layout_cache);
+        const uint32_t count = im.d.levels ? im.d.levels : 1;
+        for (uint32_t l = count + 1; l-- > 0;) {
+            cg::LevelLayout ref{}, cached{};
+            const bool valid = cg::level_layout(&im.d, l, &ref);
+            T_EQ_U64(cg::img_level_layout(&im, l, &cached), valid);
+            T_EQ_U64(valid, kind < 7 && l < count);
+            T_EQ_U64(ref.offset, cached.offset);
+            T_EQ_U64(ref.size, cached.size);
+            T_EQ_U64(ref.w, cached.w);
+            T_EQ_U64(ref.h, cached.h);
+            T_EQ_U64(ref.d, cached.d);
+            T_EQ_U64(ref.row_bytes, cached.row_bytes);
+            T_EQ_U64(ref.gx, cached.gx);
+            T_EQ_U64(ref.th, cached.th);
+            T_EQ_U64(ref.td, cached.td);
+            T_EQ_U64(ref.bpb, cached.bpb);
+            T_EQ_U64(ref.gob, cached.gob);
+        }
+        T_EQ_U64(im.level_layout_count, count);
+        T_CHECK(bool(im.level_layout_cache) == (kind < 7));
+    }
+}
+
 void storage_pool_mru_test() {
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
@@ -4758,6 +4853,40 @@ PFN_vkCmdSetBlendConstants original_blend_constants;
 PFN_vkCmdSetColorBlendEquationEXT original_blend_equation;
 unsigned blend_constant_calls, blend_equation_calls;
 
+#define TRACK_DYNAMIC(name, params, args) \
+    PFN_vkCmdSet##name original_##name; \
+    unsigned calls_##name; \
+    VKAPI_ATTR void VKAPI_CALL track_##name params { \
+        ++calls_##name; \
+        original_##name args; \
+    }
+TRACK_DYNAMIC(DepthTestEnable, (VkCommandBuffer cb, VkBool32 value), (cb, value))
+TRACK_DYNAMIC(DepthWriteEnable, (VkCommandBuffer cb, VkBool32 value), (cb, value))
+TRACK_DYNAMIC(DepthCompareOp, (VkCommandBuffer cb, VkCompareOp value), (cb, value))
+TRACK_DYNAMIC(StencilTestEnable, (VkCommandBuffer cb, VkBool32 value), (cb, value))
+TRACK_DYNAMIC(StencilOp, (VkCommandBuffer cb, VkStencilFaceFlags face, VkStencilOp fail,
+                         VkStencilOp pass, VkStencilOp depth_fail, VkCompareOp cmp),
+                        (cb, face, fail, pass, depth_fail, cmp))
+TRACK_DYNAMIC(StencilCompareMask, (VkCommandBuffer cb, VkStencilFaceFlags face, uint32_t value), (cb, face, value))
+TRACK_DYNAMIC(StencilWriteMask, (VkCommandBuffer cb, VkStencilFaceFlags face, uint32_t value), (cb, face, value))
+TRACK_DYNAMIC(StencilReference, (VkCommandBuffer cb, VkStencilFaceFlags face, uint32_t value), (cb, face, value))
+#undef TRACK_DYNAMIC
+
+void track_depth_stencil(bool enable) {
+#define HOOK_DYNAMIC(name) \
+    if (enable) { original_##name = cg::vkCmdSet##name; cg::vkCmdSet##name = track_##name; calls_##name = 0; } \
+    else cg::vkCmdSet##name = original_##name;
+    HOOK_DYNAMIC(DepthTestEnable)
+    HOOK_DYNAMIC(DepthWriteEnable)
+    HOOK_DYNAMIC(DepthCompareOp)
+    HOOK_DYNAMIC(StencilTestEnable)
+    HOOK_DYNAMIC(StencilOp)
+    HOOK_DYNAMIC(StencilCompareMask)
+    HOOK_DYNAMIC(StencilWriteMask)
+    HOOK_DYNAMIC(StencilReference)
+#undef HOOK_DYNAMIC
+}
+
 VKAPI_ATTR void VKAPI_CALL track_blend_constants(VkCommandBuffer cb, const float value[4]) {
     ++blend_constant_calls;
     original_blend_constants(cb, value);
@@ -4769,7 +4898,40 @@ VKAPI_ATTR void VKAPI_CALL track_blend_equation(VkCommandBuffer cb, uint32_t fir
     original_blend_equation(cb, first, count, equations);
 }
 
+cg::Vk *pool_generation_probe;
+PFN_vkCmdDraw original_generation_draw;
+
+VKAPI_ATTR void VKAPI_CALL bump_pool_generation_draw(VkCommandBuffer cb, uint32_t count, uint32_t instances,
+                                                     uint32_t first, uint32_t base_instance) {
+    original_generation_draw(cb, count, instances, first, base_instance);
+    if (pool_generation_probe) {
+        ++pool_generation_probe->pool_generation;
+        pool_generation_probe = nullptr;
+    }
+}
+
+static void *import_guest_memory(size_t size) {
+    constexpr uint64_t alignment = 64 << 10;
+    constexpr uint64_t capacity = (16 << 20) + alignment;
+    constexpr uint64_t descriptor_limit = 1ull << 45;
+    static uint64_t addr;
+    const uint64_t lo = plat_win_base() ? plat_win_base() : (1ull << 36);
+    const uint64_t hi = plat_win_limit() ? std::min(plat_win_limit(), descriptor_limit) : descriptor_limit;
+    if (!addr && !plat_mem_reserve_in(lo, hi, capacity, alignment, 0, &addr)) {
+        T_CHECK(addr != 0);
+        return nullptr;
+    }
+    const size_t bytes = (size + alignment - 1) & ~(alignment - 1);
+    const bool ready = bytes <= capacity && plat_mem_commit(addr, bytes);
+    T_CHECK(ready);
+    if (!ready) return nullptr;
+    return memset(reinterpret_cast<void *>(addr), 0, size);
+}
+
 void import_set0_banks_test() {
+    auto *const guest = static_cast<uint8_t *>(import_guest_memory(MEM_BYTES));
+    if (!guest) return;
+    const auto address = [guest](uint64_t offset) { return reinterpret_cast<uint64_t>(guest + offset); };
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1, cfg.sync_pipelines = 1;
     const CgCoreHost host{nullptr, nullptr, quiet};
@@ -4778,7 +4940,7 @@ void import_set0_banks_test() {
     T_CHECK(be);
     if (!be) return;
     auto *v = static_cast<cg::Vk *>(be->self);
-    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    be->pool_add(v, address(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
     if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED || !cg::vkCmdPushDescriptorSetKHR) {
         puts("t_core_vk: IMPORT set 0 banks skipped (requires host import and push descriptors)");
         be->destroy(v);
@@ -4793,7 +4955,10 @@ void import_set0_banks_test() {
     vh.vtg_in(0), vh.vtg_pos_out();
     ph.b[0x18] = 0x55, ph.b[0x48] |= 0xf;
     Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
-    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {ldc(0, 3, 0, 0), ldc(1, 3, 4, 0), ldc(2, 5, 0, 0), ldc(3, 4, 0, 0)});
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {
+        ldc(0, 3, 0, 0), ldc(1, 3, 4, 0), ldc(4, 5, 0, 1),
+        {0x381ull | G7 | 2ull << 16 | 4ull << 24, 1ull << 8 | 4ull << 9},   // LDG.E R2, [R4.64]
+        ldc(3, 4, 0, 0)});
     const CgStageCode code[] = {code_of(CG_STAGE_VS, vs), code_of(CG_STAGE_FS, fs)};
     const uint32_t program = cg::programs_add(programs, code, 2);
     auto *p = cg::programs_get(programs, program);
@@ -4811,17 +4976,44 @@ void import_set0_banks_test() {
         return;
     }
 
+    const auto &resources = vp->storage_resources[CG_STAGE_FS];
+    T_CHECK(resources.size() == 1 && resources[0]->bank == 5);
+    T_CHECK(std::any_of(vp->binding_meta[CG_STAGE_FS].begin(), vp->binding_meta[CG_STAGE_FS].end(),
+                        [](const auto &binding) { return binding.readonly; }));
     const float verts[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
-    const float red[2] = {1, 0}, green[2] = {0, 1}, blue = 0.5f;
-    memcpy(mem, verts, sizeof verts);
-    memcpy(mem + 4096, red, sizeof red), memcpy(mem + 8192, green, sizeof green);
-    memcpy(mem + 12288, &blue, sizeof blue);
+    const float red[2] = {1, 0}, green[2] = {0, 1}, blue = 0.5f, brighter = 0.75f;
+    memcpy(guest, verts, sizeof verts);
+    memcpy(guest + 4096, red, sizeof red), memcpy(guest + 8192, green, sizeof green);
+    memcpy(guest + 12288, &blue, sizeof blue);
+    memcpy(guest + 16384, &brighter, sizeof brighter);
+    constexpr uint64_t live_bank = 20480;
+    const uint64_t blue_address = address(12288), brighter_address = address(16384);
+    const uint32_t storage_bytes = 4;
+    CgImage target = image();
+    target.addr = address(IMG_OFF);
     cg::Bindless bt;
-    static uint8_t pixels[2][64 * 64 * 4];
-    for (unsigned delta : {0u, 1u}) {
-        v->push_set0_delta = delta != 0;
+    static uint8_t pixels[5][64 * 64 * 4];
+    const char *split = getenv("CG_VK_SPLIT_DRAWS");
+    const bool had_split = split != nullptr;
+    const std::string saved_split = split ? split : "";
+    for (unsigned mode : {0u, 1u, 2u, 3u, 4u}) {
+        const bool delta = mode != 0, cut = mode == 2, live = mode == 3, remap = mode == 4;
+        memcpy(guest + live_bank, &blue_address, 8);
+        memcpy(guest + live_bank + 8, &storage_bytes, 4);
+        v->push_set0_delta = delta;
+        set_env("CG_VK_SPLIT_DRAWS", cut ? "1" : "0");
         r.start();
-        targets();
+        auto *attachments = targets();
+        attachments->color[0] = target;
+        attachments->has_depth = 1, attachments->depth = target, attachments->depth_view = whole();
+        attachments->depth.addr += 65536, attachments->depth.format = 0x36;
+        attachments->depth.stride = 512;
+        attachments->depth.size = attachments->depth.layer_size = 64 * 64 * 8;
+        auto *ds_clear = r.put<CgRecClearDs>(CG_REC_CLEAR_DS);
+        ds_clear->depth = 1.0f, ds_clear->depth_mask = 1, ds_clear->stencil_mask = 0xff;
+        const CgRecState ds_state = {CG_STATE_DS, 0, {{1, 1, 8, 1, 8, 8, 1, 1, 3, 1, 1, 3}}};
+        *r.put<CgRecState>(CG_REC_STATE) = ds_state;
+        *r.put<CgRecStencil>(CG_REC_STENCIL) = {3, 2, 0, 0};
         auto *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
         pr->program = program, pr->stages = 1 | 2;
         auto *viewports = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
@@ -4831,17 +5023,30 @@ void import_set0_banks_test() {
         auto *streams = r.put<CgRecVstream>(CG_REC_VSTREAM);
         streams->n = 1, streams->stride[0] = sizeof verts[0];
         auto *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
-        vb->n = 1, vb->r[0] = {A(0), sizeof verts};
+        vb->n = 1, vb->r[0] = {address(0), sizeof verts};
         auto ubo = [&](int bank, uint64_t off) {
             auto *u = r.put<CgRecBuf>(CG_REC_UBO);
-            u->stage = CG_STAGE_FS, u->index = bank - 3, u->r = {A(off), 16};
+            u->stage = CG_STAGE_FS, u->index = bank - 3, u->r = {address(off), 16};
         };
         auto alpha = [&](float value) {
             auto *k = r.put<CgRecConst>(CG_REC_CONST, 16);
             k->stage = CG_STAGE_FS, k->bank = 4, k->size = 16;
             memcpy(k + 1, &value, sizeof value);
         };
-        ubo(5, 12288), alpha(1);
+        auto storage = [&](uint64_t addr) {
+            auto *k = r.put<CgRecConst>(CG_REC_CONST, 16);
+            k->stage = CG_STAGE_FS, k->bank = 5, k->size = 16;
+            memcpy(k + 1, &addr, 8);
+            memcpy(reinterpret_cast<uint8_t *>(k + 1) + 8, &storage_bytes, 4);
+        };
+        alpha(1);
+        if (live) {
+            auto *evict = r.put<CgRecConst>(CG_REC_CONST, 16);
+            evict->stage = CG_STAGE_FS, evict->bank = 6, evict->size = 16;
+            ubo(5, live_bank);
+        } else {
+            storage(blue_address);
+        }
         r.put<CgRecBlendColor>(CG_REC_BLEND_COLOR)->rgba[0] = 0;
         auto *initial_blend = r.put<CgRecState>(CG_REC_STATE);
         initial_blend->kind = CG_STATE_BLEND;
@@ -4854,13 +5059,25 @@ void import_set0_banks_test() {
             if (column == 1) {
                 ubo(3, 8192);
                 r.put<CgRecBlendColor>(CG_REC_BLEND_COLOR)->rgba[0] = 0.5f;
+                *r.put<CgRecStencil>(CG_REC_STENCIL) = {3, 2, 7, 0};
             }
             if (column == 2) {
                 alpha(0.5f);
+                if (!live) storage(brighter_address);
                 auto *blend = r.put<CgRecState>(CG_REC_STATE);
                 blend->kind = CG_STATE_BLEND, blend->v[1] = 0x61;
             }
-            if (column == 3) ubo(3, 4096);
+            if (column == 3) {
+                if (live) {
+                    auto *overwrite = r.put<CgRecUpdate>(CG_REC_UPDATE, sizeof brighter_address);
+                    overwrite->dst = address(live_bank), overwrite->size = sizeof brighter_address;
+                    memcpy(overwrite + 1, &brighter_address, sizeof brighter_address);
+                }
+                ubo(3, 4096);
+                auto *ds = r.put<CgRecState>(CG_REC_STATE);
+                *ds = ds_state;
+                ds->v[1] = 0;
+            }
             draw();
         }
         original_push_set = cg::vkCmdPushDescriptorSetKHR;
@@ -4871,27 +5088,87 @@ void import_set0_banks_test() {
         cg::vkCmdPushDescriptorSetKHR = track_graphics_push;
         cg::vkCmdSetBlendConstants = track_blend_constants;
         if (original_blend_equation) cg::vkCmdSetColorBlendEquationEXT = track_blend_equation;
+        track_depth_stencil(true);
+        if (remap) {
+            pool_generation_probe = v;
+            original_generation_draw = cg::vkCmdDraw;
+            cg::vkCmdDraw = bump_pool_generation_draw;
+        }
         cg::Batch stats{};
-        T_EQ_U64(execute_records(be, bt, delta + 1, programs, &stats, true), 0);
+        T_EQ_U64(execute_records(be, bt, mode + 1, programs, &stats, true), 0);
+        if (remap) {
+            cg::vkCmdDraw = original_generation_draw;
+            T_CHECK(!pool_generation_probe);
+        }
+        track_depth_stencil(false);
         cg::vkCmdPushDescriptorSetKHR = original_push_set;
         cg::vkCmdSetBlendConstants = original_blend_constants;
         cg::vkCmdSetColorBlendEquationEXT = original_blend_equation;
-        T_EQ_U64(blend_constant_calls, 2);
-        if (original_blend_equation && !(v->statics & cg::PS_BLEND)) T_EQ_U64(blend_equation_calls, 2);
-        T_CHECK(graphics_push_sizes == (delta ? std::vector<uint32_t>{3, 1, 1, 1} : std::vector<uint32_t>{3, 3, 3, 3}));
+        if (!live) {
+            const unsigned initial = cut ? 2 : 1;
+            T_EQ_U64(calls_DepthTestEnable, initial);
+            T_EQ_U64(calls_DepthWriteEnable, initial + 1);
+            T_EQ_U64(calls_DepthCompareOp, initial);
+            T_EQ_U64(calls_StencilTestEnable, initial);
+            T_EQ_U64(calls_StencilOp, 2 * initial);
+            T_EQ_U64(calls_StencilCompareMask, 2 * initial);
+            T_EQ_U64(calls_StencilWriteMask, 2 * initial);
+            T_EQ_U64(calls_StencilReference, 2 * initial + 2);
+            T_EQ_U64(blend_constant_calls, 2 + cut);
+            if (original_blend_equation && !(v->statics & cg::PS_BLEND)) T_EQ_U64(blend_equation_calls, 2);
+            const auto expected_pushes = cut ? std::vector<uint32_t>{4, 1, 4, 1} :
+                                         delta ? std::vector<uint32_t>{4, 1, 3, 1} : std::vector<uint32_t>{4, 4, 4, 4};
+            if (graphics_push_sizes != expected_pushes) {
+                fprintf(stderr, "t_core_vk: set 0 mode %u pushes:", mode);
+                for (uint32_t size : graphics_push_sizes) fprintf(stderr, " %u", size);
+                fputc('\n', stderr);
+            }
+            T_CHECK(graphics_push_sizes == expected_pushes);
+            T_EQ_U64(stats.import_frame[cg::IF_DESCRIPTOR_INLINE], !delta ? 4 : remap ? 3 : 2);
+        } else {
+            T_CHECK(stats.import_frame[cg::IF_STORAGE_LIVE_READS] > 0);
+            T_EQ_U64(stats.import_frame[cg::IF_DESCRIPTOR_INLINE], 0);
+        }
         T_CHECK(stats.import_frame[cg::IF_MEM_UPLOAD] > 0);
         T_CHECK(stats.import_frame[cg::IF_BATCH_TAIL] > 0);
-        CgImage target = image();
         CgView view = whole();
         CgRegion region{0, 0, 0, 64, 64, 1};
-        T_CHECK(be->read_image(v, &target, &view, &region, pixels[delta], 256, sizeof pixels[delta]));
+        T_CHECK(be->read_image(v, &target, &view, &region, pixels[mode], 256, sizeof pixels[mode]));
+        if (!live && !remap) {
+            struct DepthStencilReadback { uint64_t addr; bool seen = false; } readback{attachments->depth.addr};
+            auto check_depth_stencil = [](void *user, const CgImage *img, uint32_t levels,
+                                          const uint8_t *bytes, uint64_t size) {
+                auto &out = *static_cast<DepthStencilReadback *>(user);
+                if (img->addr != out.addr) return;
+                out.seen = true;
+                T_EQ_U64(levels, 1);
+                T_EQ_U64(size, 64 * 64 * 5);
+                if (size != 64 * 64 * 5) return;
+                for (unsigned column = 0; column < 4; ++column) {
+                    const unsigned texel = 32 * 64 + column * 16 + 8;
+                    float depth;
+                    memcpy(&depth, bytes + texel * sizeof depth, sizeof depth);
+                    // Guest clip-space Z of zero maps to the middle of the depth range.
+                    T_EQ_U64(std::bit_cast<uint32_t>(depth),
+                             std::bit_cast<uint32_t>(column == 3 || getenv("CG_DIAG_NO_DEPTH") ? 1.0f : 0.5f));
+                    T_EQ_U64(bytes[64 * 64 * 4 + texel], column == 0 ? 0 : 7);
+                }
+            };
+            be->gpu_images(v, check_depth_stencil, &readback, nullptr);
+            T_CHECK(readback.seen);
+        }
     }
+    set_env("CG_VK_SPLIT_DRAWS", had_split ? saved_split.c_str() : nullptr);
     T_CHECK(!memcmp(pixels[0], pixels[1], sizeof pixels[0]));
+    T_CHECK(!memcmp(pixels[0], pixels[2], sizeof pixels[0]));
+    T_CHECK(!memcmp(pixels[0], pixels[4], sizeof pixels[0]));
     for (int col = 0; col < 4; ++col) {
         const uint8_t *px = pixels[1] + (32 * 64 + col * 16 + 8) * 4;
         T_EQ_U64(px[0], col == 0 || col == 3 ? 255 : 0);
         T_EQ_U64(px[1], col == 1 || col == 2 ? 255 : 0);
-        T_EQ_U64(px[2], 128);
+        T_EQ_U64(px[2], col < 2 ? 128 : 191);
+        const uint8_t *live_px = pixels[3] + (32 * 64 + col * 16 + 8) * 4;
+        T_EQ_U64(live_px[2], col < 3 ? 128 : 191);
         T_EQ_U64(px[3], col < 2 ? 255 : 128);
     }
     cg::programs_free(programs);
@@ -11916,6 +12193,12 @@ void import_demand_prep_convergence_test() {
 
 int main(int argc, char **argv) {
     const bool import_only = argc == 2 && !strcmp(argv[1], "--ps5-import-only");
+    if (argc == 2 && !strcmp(argv[1], "--pool-replay-only")) {
+        pool_replay_test();
+        return T_DONE();
+    }
+    index_pool_span_test();
+    image_level_layout_cache_test();
 #ifndef __PROSPERO__
     command_slot_failure_test();
     if (!import_only) retirement_failure_test();

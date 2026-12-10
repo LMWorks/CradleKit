@@ -284,9 +284,10 @@ wall-time total covers full lookups.
 
 `CG_VK_PUSH_SET0_DELTA` defaults to 1. For graphics push descriptors, set 0 updates keep
 matching single-buffer bindings within a command buffer and pipeline layout. Strict IMPORT retains unchanged
-uniform banks across stage updates and reuses inline slices for the life of the command buffer.
-Storage descriptors still read the current 12 bytes after the required visibility checks. The encoder can
-reuse the decoded target for identical bytes while the pool registrations stay unchanged. The submit profile reports the
+uniform banks and resolved read-only storage descriptors from unchanged inline banks across stage updates.
+It reuses inline uniform slices for the life of the command buffer. Storage descriptors sourced from UBOs
+still read the current 12 bytes after the required visibility checks. The encoder can reuse the decoded target
+for identical bytes while the pool registrations stay unchanged. The submit profile reports the
 original push count and write count alongside `set0_pushes_emitted` and `set0_push_writes_emitted`.
 Set the switch to 0 to record full updates.
 

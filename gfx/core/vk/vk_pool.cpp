@@ -63,33 +63,21 @@ CgImage dummy_desc(int view) {
     return d;
 }
 
-// One batch's writes into the pool set (the infos kept by index until the vectors stop growing)
+// One batch's writes into the pool set.
 struct PoolWrites {
-    struct W { uint32_t binding, element; VkDescriptorType type; size_t at; uint64_t serial; };
-    std::vector<W> w;
-    std::vector<VkDescriptorImageInfo> ii;
-    std::vector<VkBufferView> bv;
+    std::vector<Vk::PoolLogW> w;
     void image(Vk *, uint32_t binding, uint32_t element, VkDescriptorType type, VkImageView view, VkSampler s,
                uint64_t serial = 0) {
-        ii.push_back({s, view, VK_IMAGE_LAYOUT_GENERAL});
-        w.push_back({binding, element, type, ii.size() - 1, serial});
+        w.push_back({binding, element, type, view, s, VK_NULL_HANDLE, serial});
     }
     void texel(Vk *, uint32_t binding, uint32_t element, VkDescriptorType type, VkBufferView view, uint64_t serial = 0) {
         if (!view) return;
-        bv.push_back(view);
-        w.push_back({binding, element, type, bv.size() - 1, serial});
+        w.push_back({binding, element, type, VK_NULL_HANDLE, VK_NULL_HANDLE, view, serial});
     }
     void enqueue(Vk *v) {
         if (submit_profile_enabled) v->pool_replay_profile.appended += w.size();
-        for (const W &x : w) {
-            Vk::PoolLogW l = {x.binding, x.element, x.type, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, x.serial};
-            if (l.is_texel())
-                l.texel = bv[x.at];
-            else
-                l.view = ii[x.at].imageView, l.sampler = ii[x.at].sampler;
-            pool_append(v, l);
-        }
-        w.clear(), ii.clear(), bv.clear();
+        for (const auto &entry : w) pool_append(v, entry);
+        w.clear();
     }
     // Apply the log to the current copy of the set, including the writes it missed.
     bool flush(Vk *v) {

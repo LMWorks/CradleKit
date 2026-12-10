@@ -169,6 +169,7 @@ struct BufferBinding {
     VkDescriptorBufferInfo info;
     uint32_t binding;
     VkDescriptorType type;
+    bool inline_descriptor;
 
     bool matches(const BufferBinding &other) const {
         return binding == other.binding && type == other.type && info.buffer == other.info.buffer &&
@@ -281,6 +282,7 @@ struct Enc {
     std::vector<CgRange> stage_storage_ranges[CG_STAGES];
     bool storage_inputs_ready = false;
     const VkProg *storage_inputs_program = nullptr;
+    IndexPoolSpan ibuf_pool;
     VkBuffer bound_ibuf = VK_NULL_HANDLE;
     VkDeviceSize bound_ioff = UINT64_MAX;
     VkIndexType bound_itype = VK_INDEX_TYPE_MAX_ENUM;
@@ -292,6 +294,21 @@ struct Enc {
     uint64_t emitted_chmask = UINT64_MAX;
     uint32_t emitted_samples = 0;
     uint32_t emitted_int_attachments = UINT32_MAX;
+    struct StencilOps {
+        VkStencilOp fail, pass, depth_fail;
+        VkCompareOp compare;
+        bool operator==(const StencilOps &) const = default;
+    };
+    struct DepthStencil {
+        bool valid = false;
+        VkBool32 depth_test, depth_write, stencil_test;
+        VkCompareOp compare;
+        StencilOps ops[2];
+    } emitted_ds;
+    struct StencilMasks {
+        bool valid = false;
+        uint32_t compare[2], write[2], ref[2];
+    } emitted_stencil;
     struct { const VkProg *program = nullptr; uint64_t owners = 0, images = 0, texels = 0; } import_outputs[2];
     uint64_t checked_texel_owners = 0, checked_texel_images = 0, checked_texel_epoch = 0;
     std::vector<uint32_t> import_sampled;
@@ -470,6 +487,7 @@ static void reset_bindings(Enc &e) {
     e.emitted_chmask = UINT64_MAX;
     e.emitted_samples = 0;
     e.emitted_int_attachments = UINT32_MAX;
+    e.emitted_ds.valid = e.emitted_stencil.valid = false;
     e.storage_inputs_ready = false;
     e.storage_inputs_program = nullptr;
     e.state().prim = -1;
@@ -888,20 +906,32 @@ void set_dynamic(Enc &e, const Program *p = nullptr) {
     }
     if (d & D_DS) {
         static const int no_depth = getenv("CG_DIAG_NO_DEPTH") != nullptr;   // (diagnosis: depth tests off)
-        vkCmdSetDepthTestEnable(cb, no_depth ? 0 : s.ds[0]);
-        vkCmdSetDepthWriteEnable(cb, s.ds[1]);
-        vkCmdSetDepthCompareOp(cb, cmp(s.ds[2]));
-        vkCmdSetStencilTestEnable(cb, s.ds[3]);
-        vkCmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_BIT, sop(s.ds[6]), sop(s.ds[8]), sop(s.ds[7]), cmp(s.ds[4]));
-        vkCmdSetStencilOp(cb, VK_STENCIL_FACE_BACK_BIT, sop(s.ds[9]), sop(s.ds[11]), sop(s.ds[10]), cmp(s.ds[5]));
+        const Enc::DepthStencil next{true, no_depth ? 0u : s.ds[0], s.ds[1], s.ds[3], cmp(s.ds[2]),
+            {{sop(s.ds[6]), sop(s.ds[8]), sop(s.ds[7]), cmp(s.ds[4])},
+             {sop(s.ds[9]), sop(s.ds[11]), sop(s.ds[10]), cmp(s.ds[5])}}};
+        auto &last = e.emitted_ds;
+        if (!last.valid || last.depth_test != next.depth_test) vkCmdSetDepthTestEnable(cb, next.depth_test);
+        if (!last.valid || last.depth_write != next.depth_write) vkCmdSetDepthWriteEnable(cb, next.depth_write);
+        if (!last.valid || last.compare != next.compare) vkCmdSetDepthCompareOp(cb, next.compare);
+        if (!last.valid || last.stencil_test != next.stencil_test) vkCmdSetStencilTestEnable(cb, next.stencil_test);
+        for (int f = 0; f < 2; ++f) {
+            const auto &op = next.ops[f];
+            if (!last.valid || last.ops[f] != op)
+                vkCmdSetStencilOp(cb, f ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT,
+                                  op.fail, op.pass, op.depth_fail, op.compare);
+        }
+        last = next;
     }
     if (d & D_STENCIL) {
+        auto &last = e.emitted_stencil;
         for (int f = 0; f < 2; f++) {
             VkStencilFaceFlags face = f ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
-            vkCmdSetStencilCompareMask(cb, face, s.st_vmask[f]);
-            vkCmdSetStencilWriteMask(cb, face, s.st_wmask[f]);
-            vkCmdSetStencilReference(cb, face, s.st_ref[f]);
+            if (!last.valid || last.compare[f] != s.st_vmask[f]) vkCmdSetStencilCompareMask(cb, face, s.st_vmask[f]);
+            if (!last.valid || last.write[f] != s.st_wmask[f]) vkCmdSetStencilWriteMask(cb, face, s.st_wmask[f]);
+            if (!last.valid || last.ref[f] != s.st_ref[f]) vkCmdSetStencilReference(cb, face, s.st_ref[f]);
+            last.compare[f] = s.st_vmask[f], last.write[f] = s.st_wmask[f], last.ref[f] = s.st_ref[f];
         }
+        last.valid = true;
     }
     if (d & D_POLY) {
         vkCmdSetCullMode(cb, (VkCullModeFlags)(s.poly[0] & 3));
@@ -1361,6 +1391,7 @@ static uint32_t record_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, co
     for (uint32_t i = 0; i < wr.n; i++) {
         const BufferBinding &next = wr.bindings[i];
         if (compatible && i < last.count && last.writes[i].matches(next)) {
+            last.writes[i].inline_descriptor = next.inline_descriptor;
             ++repeated;
             continue;
         }
@@ -1395,7 +1426,8 @@ static uint32_t record_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, co
 }
 
 template<bool Strict>
-void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr, std::bitset<Writes::CAP> *retained = nullptr) {
+void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr,
+                std::bitset<Writes::CAP> *retained = nullptr, const BufferBinding *previous = nullptr) {
     ImportDetailScope timing(Strict ? e.b : nullptr, IF_DESC_PREP_RECORD, true);
     Vk *v = e.v;
     (void)p;
@@ -1403,6 +1435,9 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr, 
     const CgShaderReflection *r = sb.refl;
     const int ss = vp->state_of[st];   // whose bindings (the emulation's slots read the geometry stage's)
     uint32_t &n = wr.n;
+    const bool same_inline = retained && !v->observe_images && e.pushed_inline_gen[st] == e.state().inline_gen[ss];
+    const bool inline_storage = Strict && wr.compact && ss == st && st != CG_STAGE_CS && !v->observe_images &&
+                                !v->watch_thread && !e.b->trace && e.recovered_descriptors.empty();
     // Vulkan guarantees a power-of-two uniform buffer offset alignment.
     uint64_t maxu = v->props.limits.maxUniformBufferRange, align = v->props.limits.minUniformBufferOffsetAlignment;
     for (uint32_t i = 0; i < r->resource_count; i++) {
@@ -1414,19 +1449,20 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr, 
         BufferBinding &x = wr.bindings[n];
         VkDescriptorBufferInfo &info = x.info;
         const auto &meta = vp->binding_meta[st][i];
+        x.inline_descriptor = false;
         if (res.kind == CG_SHADER_RES_UNIFORM) {
             const uint32_t bank = res.bank;
+            const State::Inline *k = inline_bank(e, ss, bank);
             if (retained && !v->observe_images && ((bank == 1 && vp->c1 && sb.c1_size) ||
+                (same_inline && st != CG_STAGE_CS && bank < 18 && k && k->size && previous[n].inline_descriptor) ||
                 (bank >= 3 && bank - 3 < CG_MAX_UBO && !(e.pushed_ubo_fallback[st] & (1u << (bank - 3))) &&
-                 e.pushed_inline_gen[st] == e.state().inline_gen[ss] &&
-                 e.pushed_ubo_gen[st][bank - 3] == e.state().ubo_gen[ss][bank - 3] && !inline_bank(e, ss, bank)))) {
+                 same_inline && e.pushed_ubo_gen[st][bank - 3] == e.state().ubo_gen[ss][bank - 3] && !k))) {
                 retained->set(n);
                 ++n;
                 continue;
             }
             VkDescriptorBufferInfo &b = info;
             b = {v->zero, 0, 65536 < maxu ? 65536 : maxu};
-            const State::Inline *k = inline_bank(e, ss, bank);
             if (bank == 1 && vp->c1 && sb.c1_size) {
                 b = {vp->c1, vp->c1_off[st], sb.c1_size};
             } else if (k && k->size) {   // given inline (CG_REC_CONST): its bytes through the staging ring, those the
@@ -1451,6 +1487,7 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr, 
                         if (reuse) cache = {v->flush_gen, generation, k->bank, size, b};
                     }
                 }
+                x.inline_descriptor = b.buffer == v->staging;
                 if (st == CG_STAGE_CS && bank == 0 && b.buffer == v->staging)
                     e.cs_c0_buf = b.buffer, e.cs_c0_off = b.offset, e.cs_c0_size = (uint32_t)b.range;
             } else if (bank >= 3 && bank - 3 < CG_MAX_UBO) {
@@ -1496,9 +1533,20 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr, 
         } else if (res.kind == CG_SHADER_RES_STORAGE) {
             // A storage descriptor whose address is in the stage's constant bank.
             x.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            const bool inline_readonly = inline_storage && meta.readonly && !meta.writable &&
+                                         res.bank < 18 && inline_bank(e, ss, res.bank);
+            if (same_inline && inline_readonly && previous[n].inline_descriptor) {
+                retained->set(n);
+                ++n;
+                continue;
+            }
             StorageMiss miss = StorageMiss::UnsupportedBank;
             uint64_t guest_addr = 0;
-            if (!storage_from_inline<Strict>(e, ss, res, &info, p, vp, st, meta, miss, guest_addr, wr)) {
+            if (storage_from_inline<Strict>(e, ss, res, &info, p, vp, st, meta, miss, guest_addr, wr)) {
+                // Virtual remaps drain the encoder. Only physical descriptors qualify within this batch.
+                x.inline_descriptor = inline_readonly &&
+                    (!v->virt || guest_addr - v->virt->lo >= v->virt->hi - v->virt->lo);
+            } else {
                 constexpr uint64_t sink_size = 65536;
                 static const bool shared_zero = [] {
                     const char *env = getenv("CG_VK_SHARED_STORAGE_ZERO");
@@ -2534,8 +2582,9 @@ int issue(Enc &e, const CgRecHdr *h, const Program *p, const VkProg *vp) {
         const uint64_t ibuf = direct ? direct->ibuf : indirect.ibuf;
         const uint64_t element = type >= 0 && type <= 2 ? 1u << type : 0;
         const uint64_t span = direct ? (uint64_t)direct->count * element : element;
-        const PoolBuf *pb = element ? (Strict ? vk_mem_index_buf(e.v, ibuf, span ? span : 1)
-                                              : vk_mem_buf(e.v, ibuf, span ? span : 1)) : nullptr;
+        const uint64_t bytes = span ? span : 1;
+        const PoolBuf *pb = element ? (Strict ? e.ibuf_pool.find(e.v, ibuf, bytes)
+                                              : vk_mem_buf(e.v, ibuf, bytes)) : nullptr;
         if (!pb || (ibuf - pb->addr) % element) {
             no_pool(e.v, "index buffer", ibuf);
             e.b->draws_skipped++;
@@ -3485,7 +3534,8 @@ void draw(Enc &e, const CgRecHdr *h, bool rebound = false) {
                 const uint32_t base_idx = last.stage_begin[st];
                 const bool complete = e.pushed_gen[st] && last.stage_count[st] == vp->binding_meta[st].size();
                 std::bitset<Writes::CAP> retained;
-                push_stage<Strict>(e, p, vp, st, wr, complete ? &retained : nullptr);
+                push_stage<Strict>(e, p, vp, st, wr, complete ? &retained : nullptr,
+                                   complete ? last.writes + base_idx : nullptr);
                 if (wr.bad || e.v->flush_gen != last.generation || e.v->pool_generation != last.pool_generation ||
                     wr.n != last.stage_count[st]) {
                     ok = false;
@@ -3495,7 +3545,10 @@ void draw(Enc &e, const CgRecHdr *h, bool rebound = false) {
                     if (retained[i]) continue;
                     const BufferBinding &next = wr.bindings[i];
                     BufferBinding &prev = last.writes[base_idx + i];
-                    if (prev.matches(next)) continue;
+                    if (prev.matches(next)) {
+                        prev.inline_descriptor = next.inline_descriptor;
+                        continue;
+                    }
                     prev = next;
                     delta[delta_n++] = prev.write();
                 }

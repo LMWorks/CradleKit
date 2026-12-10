@@ -636,6 +636,7 @@ struct Vk {
     } pool_hints[4];   // ordinary bindings, reflected handles, storage descriptor sources, index buffers
     PoolHint storage_hints[4];
     bool dynamic_diff = true;
+    bool barrier_elide = true;
     bool fast_descriptor_inputs = false, eager_ready_images = false, fast_texel_writes = false;
     struct RetiredPool {
         PoolBuf pool;

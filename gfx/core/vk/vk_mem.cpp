@@ -1540,8 +1540,10 @@ const PoolBuf *vk_mem_storage_buf(Vk *v, uint64_t addr, uint64_t size) {
 }
 
 const PoolBuf *vk_mem_index_buf(Vk *v, uint64_t addr, uint64_t size, CgRange *pool_span) {
+    Vk::PoolHint local{};
     PoolBuf *p = pool_locate(v, addr, size, nullptr,
-                             v->fast_descriptor_inputs ? POOL_INDEX_HINT : POOL_BINDING_HINT, pool_span);
+                             v->fast_descriptor_inputs ? POOL_INDEX_HINT : POOL_BINDING_HINT, pool_span,
+                             pool_span && !v->strict_import ? &local : nullptr);
     if (!p) return nullptr;
     if (!p->buf && !materialize_pool(v, *p)) return nullptr;
     return p;

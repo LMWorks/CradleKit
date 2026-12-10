@@ -109,13 +109,22 @@ static Vk::PoolValue pool_value(const Vk *v, const Vk::PoolSet &ps, const Vk::Po
     return v->pool_defaults[l.binding];
 }
 
-static void pool_store_value(Vk *v, Vk::PoolSet &ps, const Vk::PoolLogW &l) {
-    auto &pages = ps.values[l.binding];
-    const uint32_t page = l.element / Vk::POOL_VALUE_PAGE, slot = l.element % Vk::POOL_VALUE_PAGE;
-    if (page >= pages.size()) pages.resize(page + 1);
-    if (!pages[page]) pages[page] = std::make_unique<Vk::PoolValue[]>(Vk::POOL_VALUE_PAGE);
-    const auto value = l.value();
-    pages[page][slot] = value == v->pool_defaults[l.binding] ? Vk::PoolValue{} : value;
+static void pool_store_values(const Vk *v, Vk::PoolSet &ps, const std::vector<const Vk::PoolLogW *> &pending) {
+    uint64_t last_page = UINT64_MAX;
+    Vk::PoolValue *values = nullptr;
+    for (const auto *entry : pending) {
+        const auto &l = *entry;
+        const uint32_t page = l.element / Vk::POOL_VALUE_PAGE;
+        const uint64_t page_key = (uint64_t)l.binding << 32 | page;
+        if (page_key != last_page) {
+            auto &pages = ps.values[l.binding];
+            if (page >= pages.size()) pages.resize(page + 1);
+            if (!pages[page]) pages[page] = std::make_unique<Vk::PoolValue[]>(Vk::POOL_VALUE_PAGE);
+            last_page = page_key, values = pages[page].get();
+        }
+        const auto value = l.value();
+        values[l.element % Vk::POOL_VALUE_PAGE] = value == v->pool_defaults[l.binding] ? Vk::PoolValue{} : value;
+    }
 }
 
 static bool pool_replay_delta() {
@@ -164,6 +173,8 @@ bool pool_apply(Vk *v, uint32_t s) {
             out.push_back(o);
         };
         if (delta) {
+            bool sorted = true;
+            uint64_t prev_key = 0;
             for (uint64_t i = ps.applied; i < end; i++) {
                 const auto &l = entry_at(i);
                 const auto &pages = v->pool_latest_seq[l.binding];
@@ -175,9 +186,12 @@ bool pool_apply(Vk *v, uint32_t s) {
                     default_skips += value == v->pool_defaults[l.binding];
                     continue;
                 }
+                const uint64_t key = l.key();
+                sorted &= key >= prev_key;
+                prev_key = key;
                 pending.push_back(&l);
             }
-            if (pending.size() > 1)
+            if (!sorted)
                 std::sort(pending.begin(), pending.end(), [](const auto *a, const auto *b) { return a->key() < b->key(); });
             ii.reserve(pending.size());
             bv.reserve(pending.size());
@@ -227,7 +241,7 @@ bool pool_apply(Vk *v, uint32_t s) {
             }
             if (delta) {
                 const uint64_t start_store = stats ? plat_now_ns() : 0;
-                for (const auto *entry : pending) pool_store_value(v, ps, *entry);
+                pool_store_values(v, ps, pending);
                 if (stats) stats->import_count(IF_POOL_REPLAY, plat_now_ns() - start_store);
             }
         }

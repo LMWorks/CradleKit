@@ -597,6 +597,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     if (v->strict_import) retirement_timeout(v);
     v->coarse_ledger = v->strict_import && setting("CG_VK_COARSE_LEDGER", true);
     v->dynamic_diff = setting("CG_VK_DYNAMIC_DIFF", true);
+    v->barrier_elide = setting("CG_VK_BARRIER_ELIDE", true);
     v->fast_descriptor_inputs = v->strict_import && setting("CG_VK_FAST_DESCRIPTOR_INPUTS", true);
     v->eager_ready_images = v->strict_import && setting("CG_VK_EAGER_READY_IMAGES", true);
     v->fast_texel_writes = v->strict_import && setting("CG_VK_FAST_TEXEL_WRITES", true);

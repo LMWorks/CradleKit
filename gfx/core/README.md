@@ -309,8 +309,12 @@ spans by uniform slot and decoded storage targets by their 12-byte handle within
 virtual targets. Pool registrations invalidate both caches.
 
 `CG_VK_DYNAMIC_DIFF` defaults to 1. It skips redundant polygon, blend, multisample, rasterization,
-primitive-restart, and single-viewport or single-scissor commands within a command buffer. Set it to
-0 to emit these states whenever their group is dirty.
+vertex-input, primitive-restart, and single-viewport or single-scissor commands within a command buffer.
+Set it to 0 to emit these states whenever their group is dirty.
+
+`CG_VK_BARRIER_ELIDE` defaults to 1. It skips a full barrier when no GPU work has been recorded
+since the previous full barrier in the same command buffer and counts it in `barriers_saved`.
+Set it to 0 to disable this elision.
 
 The staging allocation fast path (`CG_VK_STAGING_FAST`) and batched mirror copies (`CG_VK_MIRROR_BATCH`) are on
 by default. Set either to `0` to disable that optimization. Command-buffer high-water logging uses the reuse poll

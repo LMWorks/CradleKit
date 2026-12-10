@@ -682,6 +682,11 @@ static int materialize_pool(Vk *v, PoolBuf &p, bool edit = false, bool publish =
             memcpy(ta.map, bytes, part);
             VkCommandPool pool;
             VkCommandBuffer cb = vk_once_begin(v, &pool);
+            if (!cb) {
+                vkDestroyBuffer(v->dev, tb, nullptr), vk_free(v, &ta);
+                vkDestroyBuffer(v->dev, pb, nullptr), vk_free(v, &pa);
+                return 0;
+            }
             VkBufferCopy c = {0, off, part};
             vkCmdCopyBuffer(cb, tb, pb, 1, &c);
             vk_barrier_all(cb);
@@ -753,6 +758,10 @@ uint64_t vk_mem_gpu_pools(Vk *v, CgCorePoolFn fn, void *u) {
             const uint64_t part = p.size - off < GPU_POOL_PIECE ? p.size - off : GPU_POOL_PIECE;
             VkCommandPool pool;
             VkCommandBuffer cb = vk_once_begin(v, &pool);
+            if (!cb) {
+                vkDestroyBuffer(v->dev, tb, nullptr), vk_free(v, &ta);
+                return bytes;
+            }
             vk_barrier_all(cb);
             VkBufferCopy c = {off, 0, part};
             vkCmdCopyBuffer(cb, p.buf, tb, 1, &c);
@@ -781,6 +790,10 @@ int vk_mem_pool_restore(Vk *v, uint64_t pool, uint64_t offset, const uint8_t *by
         memcpy(ta.map, bytes + at, part);
         VkCommandPool cp;
         VkCommandBuffer cb = vk_once_begin(v, &cp);
+        if (!cb) {
+            vkDestroyBuffer(v->dev, tb, nullptr), vk_free(v, &ta);
+            return 0;
+        }
         vk_barrier_all(cb);
         VkBufferCopy c = {0, offset + at, part};
         vkCmdCopyBuffer(cb, tb, p->buf, 1, &c);
@@ -4133,12 +4146,29 @@ void vk_mem_collect_image_marks(Vk *v, uint64_t addr, uint64_t size) {
 }
 
 ImageWatch vk_mem_refresh_image_watch(Vk *v, const CgImage &img) {
-    const PoolBuf *p = vk_mem_find(v, img.addr, img.size);
-    if (!p || !p->cpu_visible || p->no_cpu_write || !img.size) return ImageWatch::Unneeded;
+    if (!img.size || img.size > UINT64_MAX - img.addr) return ImageWatch::Unneeded;
+    const uint64_t end = img.addr + img.size;
+    const auto &pools = v->pools;
+    auto next = std::upper_bound(pools.begin(), pools.end(), img.addr,
+                                 [](uint64_t a, const PoolBuf &p) { return a < p.addr; });
+    bool refreshed = false;
     // A present can follow queue submission without waiting for the corresponding readbacks.
-    if (!drain_overlapping(v, img.addr, img.addr + img.size, 0, nullptr)) return ImageWatch::Failed;
-    vk_mem_collect_image_marks(v, img.addr, img.size);
-    return ImageWatch::Refreshed;
+    for (uint64_t a = img.addr; a < end;) {
+        const uint64_t stop = next == pools.end() ? end : std::min(end, next->addr);
+        if (next != pools.begin()) {
+            const PoolBuf &prev = *(next - 1);
+            const uint64_t offset = a - prev.addr;
+            if (prev.cpu_visible && !prev.no_cpu_write && offset < prev.size) {
+                const uint64_t covered = std::min(stop - a, prev.size - offset);
+                if (!drain_overlapping(v, a, a + covered, 0, nullptr)) return ImageWatch::Failed;
+                vk_mem_collect_image_marks(v, a, covered);
+                refreshed = true;
+            }
+        }
+        a = stop;
+        while (next != pools.end() && next->addr == a) ++next;
+    }
+    return refreshed ? ImageWatch::Refreshed : ImageWatch::Unneeded;
 }
 
 bool vk_mem_upload(Vk *v, VkCommandBuffer cb, bool collect_marks) {

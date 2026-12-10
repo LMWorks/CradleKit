@@ -74,6 +74,7 @@ struct PipeBackend {
     // the back end's binary cache as bytes (saved while running and at exit; out null: its size), and loaded from
     // them at the start
     size_t (*cache_save)(void *self, void *out, size_t max);
+    void (*log)(void *self, const char *line) = nullptr;
 };
 
 struct Pipelines;

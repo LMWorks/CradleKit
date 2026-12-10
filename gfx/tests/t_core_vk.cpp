@@ -12,6 +12,7 @@
 #elif !defined(__PROSPERO__)
 #include <errno.h>
 #include <spawn.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #endif
 #include <string.h>
@@ -19,6 +20,7 @@
 
 #include <bit>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <set>
 #include <utility>
@@ -7995,6 +7997,19 @@ static void import_copy_coverage_test() {
     T_CHECK(!pages->hits(fifth, base, base + 1));
     T_EQ_U64(pages->probe(fifth, base + 4096, base + 4097), 1);
 
+    constexpr uint64_t page = 4096;
+    const auto probe_page = [&](unsigned p) { return pages->probe(fifth, base + p * page, base + p * page + 1); };
+    // A full bucket falls back to the coarse bit until a complete mask can be inserted.
+    pages->set_mask(fifth, 0);
+    pages->set_mask(granules[0], 1);
+    pages->set_mask(fifth, 3);
+    T_EQ_U64(probe_page(0), 2);
+    pages->set_mask(granules[0], 0);
+    pages->set_mask(fifth, 3);
+    T_EQ_U64(probe_page(0), 1);
+    T_EQ_U64(probe_page(1), 1);
+    T_EQ_U64(probe_page(2), 0);
+
     constexpr uint64_t boundary = 1ull << cg::WritebackPages::shift;
     const uint64_t marked = 3;
     for (uint64_t tracked : {0, 1}) {
@@ -8003,6 +8018,30 @@ static void import_copy_coverage_test() {
         T_EQ_U64(pages->probe_range<true>(&marked, boundary - 1, boundary + 1), 3);
         pages->clear(tracked);
     }
+
+    constexpr uint64_t tracked = 7, start = tracked * boundary;
+    const auto probe = [&](unsigned p) { return pages->probe(tracked, start + p * page, start + (p + 1) * page); };
+    cg::WritebackGranule tracker;
+    uint64_t bits = 0;
+    tracker.ref_image(pages.get(), &bits, tracked, start, start + 2 * page, true);
+    tracker.ref_image(pages.get(), &bits, tracked, start + page, start + 3 * page, true);
+    T_EQ_U64(bits, 1ull << tracked);
+    T_EQ_U64(probe(0), 1);
+    T_EQ_U64(probe(1), 1);
+    T_EQ_U64(probe(2), 1);
+    tracker.ref_image(pages.get(), &bits, tracked, start, start + 2 * page, false);
+    T_EQ_U64(probe(0), 0);
+    T_EQ_U64(probe(1), 1);
+    T_EQ_U64(probe(2), 1);
+    tracker.add_hint(pages.get(), &bits, tracked, start + 3 * page, start + 4 * page);
+    T_EQ_U64(probe(3), 1);
+    tracker.clear_hint(pages.get(), &bits, tracked);
+    T_EQ_U64(probe(3), 0);
+    T_EQ_U64(probe(1), 1);
+    T_EQ_U64(probe(2), 1);
+    tracker.ref_image(pages.get(), &bits, tracked, start + page, start + 3 * page, false);
+    T_EQ_U64(bits, 0);
+    T_EQ_U64(probe(1), 2);
 }
 
 static void import_coarse_ledger_test() {
@@ -9796,6 +9835,7 @@ void writeback_granules_test() {
     if (!be) return;
     auto *v = static_cast<cg::Vk *>(be->self);
     if (!v->incremental_writeback) { be->destroy(v); return; }
+    v->strict_import = false;
     const uint64_t base = 0x20000000, granule = 1ull << cg::Vk::WB_SHIFT;
     constexpr uint32_t flags = CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY;
     be->pool_add(v, base, 3 * granule, flags, nullptr);
@@ -9817,7 +9857,6 @@ void writeback_granules_test() {
     cg::vk_img_write_back_forget(v, &a);
     T_CHECK(!cg::vk_may_write_back(v, base, 1));
     T_CHECK(cg::vk_may_write_back(v, b.d.addr, 1));
-
     be->pool_add(v, b.d.addr, 4096, flags | CG_POOL_NO_CPU_WRITE, nullptr);
     T_CHECK(!cg::vk_may_write_back(v, b.d.addr, 1));
     T_CHECK(!cg::vk_mem_find(v, b.d.addr + 4096, 1));
@@ -9825,7 +9864,205 @@ void writeback_granules_test() {
     T_CHECK(cg::vk_may_write_back(v, b.d.addr, 1));
     cg::vk_img_write_back_forget(v, &b);
     T_CHECK(!cg::vk_may_write_back(v, b.d.addr, 1));
+
+    cg::Img virt{};
+    virt.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+    virt.d = b.d;
+    virt.d.addr = base - granule;
+    virt.d.size = 3072;
+    virt.runs = std::make_unique<std::vector<cg::Img::Run>>();
+    virt.runs->push_back({0, b.d.addr, 1024});
+    virt.runs->push_back({1024, b.d.addr + 2048, 2048});
+    be->pool_add(v, b.d.addr, b.d.size, flags | CG_POOL_NO_CPU_WRITE, nullptr);
+    cg::vk_img_gpu_wrote(v, &virt);
+    T_CHECK(!cg::vk_may_write_back(v, b.d.addr, 1));
+    be->pool_remove(v, b.d.addr, 0);
+    T_CHECK(cg::vk_may_write_back(v, b.d.addr, 1));
+    T_CHECK(!cg::vk_may_write_back(v, virt.d.addr, 1));
+    be->pool_add(v, b.d.addr, b.d.size, flags | CG_POOL_NO_CPU_WRITE, nullptr);
+    T_CHECK(!cg::vk_may_write_back(v, b.d.addr, 1));
+    cg::vk_img_write_back_forget(v, &virt);
+    be->pool_remove(v, b.d.addr, 0);
+    T_CHECK(!cg::vk_may_write_back(v, b.d.addr, 1));
+
+    v->strict_import = true;
+    const uint64_t run_a = base, run_b = base + 2 * granule;
+    cg::Img split{};
+    split.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+    split.d = image();
+    split.d.addr = base - granule;
+    split.d.target = 4, split.d.layers = split.layers = 2;
+    split.d.layer_size = granule, split.d.size = 2 * granule;
+    split.runs = std::make_unique<std::vector<cg::Img::Run>>(
+        std::initializer_list<cg::Img::Run>{{0, run_a, granule}, {granule, run_b, granule}});
+    cg::vk_img_gpu_wrote(v, &split, 0, 0, 1);
+    const auto check_spans = [&] {
+        T_CHECK(split.wb_indexed);
+        T_CHECK(cg::vk_may_write_back(v, run_a, 1));
+        T_CHECK(!cg::vk_may_write_back(v, run_b, 1));
+        T_EQ_U64(v->wb_granules.size(), 1);
+        const auto it = v->wb_granules.find(run_a >> cg::Vk::WB_SHIFT);
+        T_CHECK(it != v->wb_granules.end() && it->second.image_refs == 1);
+    };
+    check_spans();
+    be->pool_add(v, run_b, granule, flags | CG_POOL_NO_CPU_WRITE, nullptr);
+    const auto *shadow = cg::vk_mem_find(v, run_b, granule);
+    T_CHECK(shadow && shadow->no_cpu_write);
+    check_spans();
+    cg::vk_img_write_back_hint_subresource(v, &split, 0, 0, 2);
+    const auto hinted = v->wb_granules.find(run_a >> cg::Vk::WB_SHIFT);
+    T_CHECK(hinted != v->wb_granules.end() && hinted->second.hint_mask);
+    check_spans();
+    cg::vk_img_write_back_mark(v);
+
+    // Register the synthetic image for the rebuild, which scans the image cache.
+    v->imgs.emplace(split.d.addr, &split);
+    v->incremental_writeback = false;
+    cg::vk_img_write_back_mark(v);
+    check_spans();
+    v->incremental_writeback = true;
+    v->imgs.erase(split.d.addr);
+    be->pool_remove(v, run_b, 0);
+    check_spans();
+    cg::vk_img_write_back_forget(v, &split);
+    T_CHECK(split.wb_tracked.empty() && !split.wb_indexed);
+    T_CHECK(v->wb_granules.empty() && !v->wb_any);
+    v->owned_subresources -= (uint32_t)split.owned->size();
+
+    const uint64_t layer1 = base + granule;
+    for (bool virtual_image : {false, true}) {
+        cg::Img im{};
+        im.d = image();
+        im.d.addr = virtual_image ? base - granule : base;
+        im.d.target = 4, im.d.layers = im.layers = 2;
+        im.d.layer_size = granule, im.d.size = 2 * granule;
+        im.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+        if (virtual_image) {
+            im.runs = std::make_unique<std::vector<cg::Img::Run>>();
+            im.runs->push_back({0, base, im.d.size});
+        }
+        T_CHECK(cg::vk_img_has_writable_subresource(v, &im, 0, 0, 1));
+        T_CHECK(cg::vk_img_has_writable_subresource(v, &im, 0, 1, 1));
+        cg::vk_img_gpu_wrote(v, &im, 0, 0, 1);
+        for (int cycle = 0; cycle < 2; ++cycle) {
+            be->pool_add(v, layer1, granule, flags | CG_POOL_NO_CPU_WRITE, nullptr);
+            T_CHECK(!cg::vk_img_has_writable_subresource(v, &im, 0, 1, 1));
+            T_CHECK(!cg::vk_may_write_back(v, layer1, 1));
+            cg::vk_img_gpu_wrote(v, &im, 0, 1, 1);
+            T_CHECK(im.owned && im.owned->size() == 2);
+            T_CHECK(cg::vk_may_write_back(v, base, 1));
+            T_CHECK(!cg::vk_may_write_back(v, layer1, 1));
+            T_EQ_U64(v->wb_granules.size(), 1);
+
+            be->pool_remove(v, layer1, 0);
+            T_CHECK(cg::vk_may_write_back(v, base, 1));
+            T_CHECK(cg::vk_may_write_back(v, layer1, 1));
+            T_EQ_U64(v->wb_granules.size(), 2);
+            for (const auto &[g, ref] : v->wb_granules) T_EQ_U64(ref.image_refs, 1);
+        }
+        cg::vk_img_write_back_forget(v, &im);
+        T_CHECK(v->wb_granules.empty() && !v->wb_any);
+        if (im.owned) v->owned_subresources -= (uint32_t)im.owned->size();
+    }
     be->destroy(v);
+}
+
+void writeback_capability_test() {
+    auto v = std::make_unique<cg::Vk>();
+    v->incremental_writeback = true;
+    cg::Img im{};
+    im.d = image();
+    im.d.addr = 1ull << cg::Vk::WB_SHIFT;
+    im.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+    im.layers = 1;
+    v->pools.emplace_back();
+    auto &pool = v->pools.back();
+    pool.addr = im.d.addr, pool.size = im.d.size, pool.cpu_visible = 1;
+    const auto bit_word = (im.d.addr >> cg::Vk::WB_SHIFT) / 64;
+    const auto check_untracked = [&] {
+        T_CHECK(!im.wb_stale && !im.wb_indexed && !im.owned);
+        T_CHECK(v->wb_granules.empty());
+        T_EQ_U64(v->wb_bits[bit_word], 0);
+        T_EQ_U64(v->wb_any, 0);
+    };
+    for (bool strict : {false, true}) {
+        v->strict_import = strict;
+        for (bool astc : {false, true}) {
+            im.astc_bw = astc ? 4 : 0;
+            im.d.samples = astc ? 1 : 4;
+            cg::vk_img_gpu_wrote(v.get(), &im, 0);
+            check_untracked();
+            cg::vk_img_write_back_add(v.get(), &im);
+            check_untracked();
+            cg::vk_img_write_back_hint_subresource(v.get(), &im, 0, 0, 1);
+            if (!astc) cg::vk_img_write_back_hint(v.get(), im.d);
+            check_untracked();
+        }
+    }
+}
+
+void strict_writeback_pool_reindex_test() {
+    auto v = std::make_unique<cg::Vk>();
+    v->strict_import = v->incremental_writeback = true;
+    constexpr uint64_t granule = 1ull << cg::Vk::WB_SHIFT, base = 4 * granule;
+    constexpr uint64_t split = 4096, second_run = base + 2 * granule;
+    v->pools.emplace_back();
+    auto &pool = v->pools.back();
+    pool.addr = base, pool.size = 4 * granule, pool.cpu_visible = 1;
+    for (bool runs : {false, true}) {
+        cg::Img im{};
+        im.d = image();
+        im.d.addr = runs ? base - granule : base;
+        im.d.layer_size = granule;
+        im.d.size = 2 * granule;
+        im.d.target = 4, im.d.layers = im.layers = 2;
+        im.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+        if (runs) im.runs = std::make_unique<std::vector<cg::Img::Run>>(
+            std::initializer_list<cg::Img::Run>{{0, base, split}, {split, second_run, im.d.size - split}});
+        // Use the first whole granule after the owned bytes on the second run.
+        const uint64_t unowned_page = (runs ? second_run : base) + granule;
+        const auto check_index = [&] {
+            T_CHECK(im.wb_stale && im.wb_indexed);
+            T_EQ_U64(v->wb_granules.size(), runs ? 2 : 1);
+            for (const auto &[g, ref] : v->wb_granules) T_EQ_U64(ref.image_refs, 1);
+            T_CHECK(cg::vk_may_write_back(v.get(), base, 1));
+            T_CHECK(!cg::vk_may_write_back(v.get(), unowned_page, 1));
+            if (runs) {
+                T_CHECK(cg::vk_may_write_back(v.get(), second_run, 1));
+                T_CHECK(!cg::vk_may_write_back(v.get(), im.d.addr, 1));
+            }
+        };
+        cg::vk_img_gpu_wrote(v.get(), &im, 0, 0, 1);
+        cg::vk_img_gpu_wrote(v.get(), &im, 0, 0, 1);
+        check_index();
+#ifdef __PROSPERO__
+        if (!runs) {
+            CgImage hint = image();
+            hint.addr = base + hint.size, hint.size = 4096;
+            T_EQ_U64(cg::vk_img_native_copy_hazard(v.get(), base, 1), 1);
+            T_EQ_U64(cg::vk_img_native_copy_hazard(v.get(), hint.addr, 1), 0);
+            cg::vk_img_write_back_hint(v.get(), hint);
+            T_EQ_U64(cg::vk_img_native_copy_hazard(v.get(), hint.addr, 1), 1);
+            cg::vk_img_write_back_mark(v.get());
+            T_EQ_U64(cg::vk_img_native_copy_hazard(v.get(), hint.addr, 1), 0);
+            T_EQ_U64(cg::vk_img_native_copy_hazard(v.get(), base, 1), 1);
+        }
+#endif
+        for (int cycle = 0; cycle < 2; ++cycle) {
+            pool.no_cpu_write = 1;
+            cg::vk_img_write_back_pools_changed(v.get(), base, base + pool.size);
+            T_CHECK(im.wb_stale && !im.wb_indexed);
+            T_CHECK(v->wb_granules.empty() && !v->wb_any);
+            T_CHECK(!cg::vk_may_write_back(v.get(), base, 1));
+            pool.no_cpu_write = 0;
+            cg::vk_img_write_back_pools_changed(v.get(), base, base + pool.size);
+            check_index();
+        }
+        cg::vk_img_write_back_forget(v.get(), &im);
+        T_CHECK(!im.wb_stale && !im.wb_indexed);
+        T_CHECK(v->wb_granules.empty() && !v->wb_any);
+        v->owned_subresources -= (uint32_t)im.owned->size();
+    }
 }
 
 PFN_vkQueueSubmit2 real_queue_submit;
@@ -11948,13 +12185,19 @@ struct StrictImageTest {
         submit();
     }
 
-    void clear(cg::Img *im, uint32_t level) {
+    void clear(cg::Img *im, uint32_t level, uint32_t layer = 0) {
         cg::vk_cmd_begin(v);
         const VkClearColorValue color{{1, 1, 1, 1}};
-        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, 1};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, level, 1, layer, 1};
         cg::vkCmdClearColorImage(v->cur_cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &color, 1, &range);
-        cg::vk_img_gpu_wrote(v, im, level);
+        cg::vk_img_gpu_wrote(v, im, level, layer, 1);
         submit();
+    }
+
+    void check_no_owners() const {
+        T_EQ_U64(v->owned_subresources, 0);
+        T_CHECK(v->owner_granules.empty());
+        T_CHECK(std::all_of(std::begin(v->owner_bits), std::end(v->owner_bits), [](uint64_t bits) { return !bits; }));
     }
 };
 
@@ -12039,6 +12282,565 @@ void strict_writeback_result_test() {
     t.submit();
     T_EQ_U64(t.be->write_back(t.v, d.addr, 4), 1);
     T_EQ_U64(*(const uint8_t *)(uintptr_t)d.addr, 0x32);
+}
+
+void strict_writeback_mixed_pools_test() {
+    constexpr uint64_t granule = 1ull << cg::Vk::WB_SHIFT;
+    auto *guest = mirror_guest_memory(3 * granule);
+    if (!guest) return;
+    const uint64_t base = ((uint64_t)(uintptr_t)guest + granule - 1) & ~(granule - 1);
+    StrictImageTest t;
+    if (!t.init(base, granule)) return;
+    const uint64_t layer1 = base + granule;
+    t.be->pool_add(t.v, layer1, granule, CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY | CG_POOL_NO_CPU_WRITE, nullptr);
+    CgImage d = strict_linear_image(base, 64, 64);
+    d.target = 4, d.layers = 2;
+    d.layer_size = granule, d.size = 2 * granule;
+    auto *im = cg::vk_img_get(t.v, &d, 0);
+    T_CHECK(im);
+    if (!im) return;
+    T_CHECK(!cg::vk_img_has_writable_storage(t.v, im));
+    T_CHECK(cg::vk_img_has_writable_subresource(t.v, im, 0, 0, 1));
+    T_CHECK(!cg::vk_img_has_writable_subresource(t.v, im, 0, 1, 1));
+    t.prepare(im);
+    T_CHECK(!im->owned);
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        t.clear(im, 0, 0);
+        T_CHECK(im->owned && im->owned->size() == 1 && im->owned->front().layer == 0);
+        T_CHECK(cg::vk_may_write_back(t.v, base, 1));
+        T_CHECK(!cg::vk_may_write_back(t.v, layer1, 1));
+        T_CHECK(cg::vk_img_write_back(t.v, base, 1));
+        T_CHECK(im->owned && im->owned->empty());
+        T_CHECK(!cg::vk_may_write_back(t.v, base, 1));
+        T_EQ_U64(*(const uint8_t *)(uintptr_t)base, 255);
+    }
+
+    if (t.v->pool_sets.empty()) return;
+    const CgImage alias = strict_linear_image(layer1, d.width, d.height);
+    constexpr uint32_t slot = 9;
+    cg::Bindless bt;
+    const CgView view = whole();
+    bt.set_texture(slot, &alias, &view);
+    const std::vector<uint32_t> sampled{slot};
+    cg::vk_cmd_begin(t.v);
+    cg::vk_pool_sync(t.v, t.v->cur_cb, bt, &sampled);
+    t.submit();
+    T_CHECK(t.v->pool_img[slot] && !t.v->pool_img[slot]->dirty);
+
+    t.clear(im, 0, 0);
+    t.clear(im, 0, 1);
+    T_CHECK(cg::vk_may_write_back(t.v, base, 1));
+    T_CHECK(!cg::vk_may_write_back(t.v, layer1, 1));
+    T_CHECK(cg::vk_img_import_has_owner(t.v, layer1, 1));
+    const auto &observation = t.v->image_observations[cg::IMG_OBS_GPU];
+    const uint64_t jobs = observation.jobs[2];
+    cg::vk_img_observe(t.v, 1u << cg::IMG_OBS_GPU, layer1, 1);
+    T_EQ_U64(observation.jobs[2], jobs + 1);
+    T_EQ_U64(*(const uint8_t *)(uintptr_t)layer1, 0);
+
+    cg::vk_cmd_begin(t.v);
+    cg::vk_pool_sync(t.v, t.v->cur_cb, bt, &sampled);
+    t.submit();
+    T_CHECK(im->owned && im->owned->size() == 1 && im->owned->front().layer == 0);
+    T_CHECK(!cg::vk_img_import_has_owner(t.v, layer1, 1));
+    T_EQ_U64(*(const uint8_t *)(uintptr_t)layer1, 255);
+    T_EQ_U64(strict_image_pixel(t.v, alias), 255);
+    T_CHECK(cg::vk_img_write_back(t.v, base, 1));
+    T_CHECK(t.v->wb_granules.empty() && !t.v->wb_any);
+    t.check_no_owners();
+}
+
+void strict_writeback_gpu_only_run_test() {
+    constexpr uint64_t granule = 1ull << cg::Vk::WB_SHIFT;
+    constexpr uint64_t run_size = 64 << 10, run_b = 0x20000000, virt_addr = 0x8000000000ull;
+    auto *guest = mirror_guest_memory(2 * granule);
+    if (!guest) return;
+    const uint64_t run_a = ((uint64_t)(uintptr_t)guest + granule - 1) & ~(granule - 1);
+    cg::VirtMap virt{};
+    StrictImageTest t;
+    if (!t.init(run_a, granule)) return;
+    t.be->pool_add(t.v, run_b, run_size, 0, nullptr);
+    const auto *gpu_only = cg::vk_mem_find(t.v, run_b, run_size);
+    T_CHECK(gpu_only && !gpu_only->cpu_visible);
+    virt.pool_add(virt_addr, 2 * run_size, CG_POOL_VIRTUAL | CG_POOL_TEXTURE_ONLY);
+    virt.map({virt_addr, run_a, run_size});
+    virt.map({virt_addr + run_size, run_b, run_size});
+    T_CHECK(cg::vk_mem_virt_map(t.v, &virt, virt_addr, 2 * run_size));
+    const CgImage d = strict_linear_image(virt_addr, 4096, 8);
+    auto *im = cg::vk_img_get(t.v, &d, 0);
+    T_CHECK(im && im->runs && im->runs->size() == 2);
+    if (!im) return;
+    t.prepare(im);
+    auto *bytes = reinterpret_cast<uint8_t *>(uintptr_t(run_a));
+    cg::Bindless bt;
+    for (bool shadowed : {false, true}) {
+        if (shadowed) {
+            r.start();
+            *r.put<CgRecFillBuf>(CG_REC_FILL_BUF) = {run_b, run_size, 0, 0};
+            execute_records(t.be, bt, ++t.fence);
+            // The short shadow hides the earlier pool through the gap before the next pool.
+            t.be->pool_add(t.v, run_a + 4096, 4096, 0, nullptr);
+            t.be->pool_add(t.v, run_a + 12288, run_size, CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY, nullptr);
+        }
+        memset(bytes, 0, run_size);
+        t.clear(im, 0);
+        T_CHECK(im->owned && im->owned->size() == 1 && im->owned->front().level == 0);
+        T_CHECK(cg::vk_may_write_back(t.v, run_a, 1));
+        T_CHECK(!cg::vk_may_write_back(t.v, run_b, 1));
+        T_EQ_U64(t.v->wb_granules.size(), 1);
+        T_CHECK(cg::vk_img_import_has_owner(t.v, run_b, 1));
+#ifndef __PROSPERO__
+        if (!shadowed && im->owned && !im->owned->empty()) {
+            const auto order = im->owned->front().order;
+            const auto owners = t.v->owner_granules;
+            const auto wb_granule = run_a >> cg::Vk::WB_SHIFT;
+            static PFN_vkCreateCommandPool create_pool;
+            static unsigned setup_calls;
+            create_pool = cg::vkCreateCommandPool;
+            setup_calls = 0;
+            cg::vkCreateCommandPool = +[](VkDevice dev, const VkCommandPoolCreateInfo *info,
+                                         const VkAllocationCallbacks *alloc, VkCommandPool *pool) -> VkResult {
+                // The first setup reads the image. The second writes the GPU-only run.
+                if (++setup_calls == 2) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                return create_pool(dev, info, alloc, pool);
+            };
+            const bool written = cg::vk_img_write_back(t.v, run_a, 1);
+            cg::vkCreateCommandPool = create_pool;
+            T_CHECK(!written);
+            T_EQ_U64(setup_calls, 2);
+            VkResult expected = VK_ERROR_INITIALIZATION_FAILED;
+            T_CHECK(t.v->submit_error.compare_exchange_strong(expected, VK_SUCCESS));
+            T_CHECK(!cg::vk_submit_terminal(t.v));
+            T_CHECK(im->owned && im->owned->size() == 1 && im->owned->front().order == order);
+            T_EQ_U64(t.v->owned_subresources, 1);
+            T_CHECK(!owners.empty() && t.v->owner_granules == owners);
+            T_EQ_U64(t.v->wb_granules.size(), 1);
+            T_CHECK(t.v->wb_granules.count(wb_granule) && cg::vk_may_write_back(t.v, run_a, 1));
+        }
+#endif
+        T_CHECK(cg::vk_img_write_back(t.v, run_a, 1));
+        T_CHECK(im->owned && im->owned->empty());
+        T_CHECK(t.v->wb_granules.empty() && !t.v->wb_any);
+        const uint64_t g = run_a >> cg::Vk::WB_SHIFT;
+        T_EQ_U64(t.v->wb_bits[g / 64] >> (g % 64) & 1, 0);
+        t.check_no_owners();
+        T_EQ_U64(bytes[0], 255);
+        T_EQ_U64(bytes[4096], shadowed ? 0 : 255);
+        T_EQ_U64(bytes[8192], shadowed ? 0 : 255);
+        T_EQ_U64(bytes[12288], 255);
+        T_EQ_U64(bytes[run_size - 1], 255);
+
+        if (shadowed) {
+            t.be->pool_remove(t.v, run_a + 4096, 0);
+            t.be->pool_remove(t.v, run_a + 12288, 0);
+        }
+        memset(bytes, 0, run_size);
+        r.start();
+        *r.put<CgRecCopyBuf>(CG_REC_COPY_BUF) = {run_b, run_a, run_size};
+        execute_records(t.be, bt, ++t.fence);
+        T_CHECK(cg::vk_mem_import_cpu(t.v, t.v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+        T_CHECK(std::all_of(bytes, bytes + run_size, [](uint8_t b) { return b == 255; }));
+    }
+}
+
+void strict_writeback_gap_start_test() {
+    constexpr uint64_t granule = 1ull << cg::Vk::WB_SHIFT, virt_addr = 0x8000000000ull;
+    constexpr uint64_t page = 4096;
+    auto *guest = mirror_guest_memory(3 * granule);
+    if (!guest) return;
+    const uint64_t base = ((uint64_t)(uintptr_t)guest + granule - 1) & ~(granule - 1);
+    const uint64_t suffix = base + granule, gap = suffix - page;
+    cg::VirtMap virt{};
+    StrictImageTest t;
+    if (!t.init(base, 2 * granule)) return;
+    t.be->pool_add(t.v, gap - page, page, 0, nullptr);
+    t.be->pool_add(t.v, suffix, page, CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY, nullptr);
+    T_CHECK(!cg::vk_mem_find(t.v, gap, 1));
+    auto *bytes = reinterpret_cast<uint8_t *>(uintptr_t(gap));
+    memset(bytes, 0x33, page);
+
+    virt.pool_add(virt_addr, 2 * page, CG_POOL_VIRTUAL | CG_POOL_TEXTURE_ONLY);
+    virt.map({virt_addr, gap, 2 * page});
+    T_CHECK(cg::vk_mem_virt_map(t.v, &virt, virt_addr, 2 * page));
+    constexpr uint8_t pattern = 0x5a;
+    for (bool split : {true, false}) {
+        const CgImage d = strict_linear_image(split ? virt_addr : gap, page / 4, 2);
+        auto *im = cg::vk_img_get(t.v, &d, 0);
+        T_CHECK(im && (split ? im->runs && im->runs->size() == 2 : !im->runs));
+        if (!im || (split && (!im->runs || im->runs->size() != 2))) return;
+        if (split) {
+            const auto &prefix_run = (*im->runs)[0], &suffix_run = (*im->runs)[1];
+            T_CHECK(prefix_run.offset == 0 && prefix_run.addr == gap && prefix_run.size == page);
+            T_CHECK(suffix_run.offset == page && suffix_run.addr == suffix && suffix_run.size == page);
+        }
+        T_CHECK(!cg::vk_img_has_writable_storage(t.v, im));
+        T_CHECK(cg::vk_img_has_writable_subresource(t.v, im, 0, 0, 1));
+        memset(bytes + page, pattern, page);
+        const CgView view = whole();
+        const CgRegion region{0, 0, 0, int(d.width), int(d.height), 1};
+        std::vector<uint8_t> read(2 * page);
+        const auto check_texels = [&](uint8_t expected) {
+            T_CHECK(std::all_of(read.begin(), read.begin() + page, [](uint8_t b) { return b == 0; }));
+            T_CHECK(std::all_of(read.begin() + page, read.end(), [=](uint8_t b) { return b == expected; }));
+        };
+        if (split) {
+            std::fill(read.begin(), read.end(), 0xff);
+            T_CHECK(cg::vk_img_virtual_texels(t.v, &d, &view, &region, read.data(), page, 2 * page, false));
+            check_texels(pattern);
+            std::fill(read.begin(), read.end(), 0xff);
+            T_CHECK(!cg::vk_img_virtual_texels(t.v, &d, &view, &region, read.data(), page, 2 * page, true));
+        }
+        const auto read_texels = [&](uint8_t expected, bool refresh_watch = false) {
+            std::fill(read.begin(), read.end(), 0xff);
+            T_CHECK(cg::vk_img_read(t.v, &d, &view, &region, read.data(), page, 2 * page, refresh_watch));
+            check_texels(expected);
+        };
+        read_texels(pattern);
+        t.prepare(im);
+        T_CHECK(!im->dirty && (im->raw_hash_valid & 1));
+        read_texels(pattern);
+        if (!split) {
+            memset(bytes + page, 0x7c, page);
+            t.pages.insert(suffix);
+            read_texels(0x7c, true);
+            T_CHECK(t.pages.empty());
+        }
+        t.clear(im, 0);
+        T_CHECK(im->owned && im->owned->size() == 1);
+        T_CHECK(!cg::vk_may_write_back(t.v, gap, page));
+        T_CHECK(cg::vk_may_write_back(t.v, suffix, page));
+        T_CHECK(im->wb_tracked.size() == 1 && im->wb_tracked.front().addr == suffix &&
+                im->wb_tracked.front().size == page);
+        T_CHECK(cg::vk_img_write_back(t.v, suffix, page));
+        T_CHECK(im->owned && im->owned->empty());
+        t.check_no_owners();
+        T_CHECK(t.v->wb_granules.empty() && !t.v->wb_any);
+        T_CHECK(std::all_of(bytes, bytes + page, [](uint8_t b) { return b == 0x33; }));
+        T_CHECK(std::all_of(bytes + page, bytes + 2 * page, [](uint8_t b) { return b == 255; }));
+    }
+}
+
+void encode_split_texels_test() {
+    set_env("CG_VK_ASYNC_ENCODE", "1");
+    set_env("CG_VK_ASYNC_SUBMIT", "0");
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
+    const CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = nullptr;
+    auto *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    T_CHECK(v->async_encode);
+    constexpr uint64_t page = 4096;
+    cg::Bindless bt;
+    uint64_t fence = 0;
+    for (bool shadowed : {false, true}) {
+        const uint64_t offset = IMG_OFF + (shadowed ? 64 << 10 : 0);
+        const CgImage src = strict_linear_image(A(offset), page / 4, 2);
+        const CgImage dst = strict_linear_image(src.addr + 2 * page, src.width, src.height);
+        memset(mem + offset, 0x33, page);
+        memset(mem + offset + page, 0x5a, page);
+        if (shadowed) be->pool_add(v, src.addr, src.size, 0, nullptr);
+        be->pool_add(v, src.addr + page, page, CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY | CG_POOL_NO_CPU_WRITE, nullptr);
+        be->pool_add(v, dst.addr, dst.size, 0, nullptr);
+        const auto *pool = cg::vk_mem_find(v, src.addr, src.size);
+        T_CHECK(shadowed ? pool && !pool->cpu_visible : !pool);
+        auto *im = cg::vk_img_get(v, &src, 0);
+        T_CHECK(im && im->dirty && !im->runs);
+        if (!im) break;
+        const CgView view = whole();
+        const CgRegion region{0, 0, 0, int(src.width), int(src.height), 1};
+        for (bool clean : {false, true}) {
+            r.start();
+            auto *copy = r.put<CgRecCopyImage>(CG_REC_COPY_I2I);
+            copy->src = src, copy->dst = dst, copy->sv = copy->dv = view;
+            copy->sr = copy->dr = region;
+            bool deferred = false;
+            execute_records(be, bt, ++fence, nullptr, nullptr, false, VK_SUCCESS, nullptr, &deferred);
+            T_CHECK(deferred == clean);
+            T_CHECK(!im->dirty);
+            std::vector<uint8_t> read(dst.size, 0xff);
+            T_CHECK(cg::vk_img_read(v, &dst, &view, &region, read.data(), page, dst.size));
+            T_CHECK(std::all_of(read.begin(), read.begin() + page, [](uint8_t b) { return b == 0; }));
+            T_CHECK(std::all_of(read.begin() + page, read.end(), [](uint8_t b) { return b == 0x5a; }));
+        }
+    }
+    be->destroy(v);
+}
+
+void astc_split_storage_cache_test(const char *cache) {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR, cfg.astc = 1, cfg.cache_dir = cache;
+    const CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = nullptr;
+    auto *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    constexpr uint64_t page = 4096;
+    CgImage src = strict_linear_image(A(0), 64, 128);
+    src.format = 0x79, src.size = src.layer_size = 2 * page;
+    const CgImage dst = strict_linear_image(A(IMG_OFF), src.width, src.height);
+    be->pool_add(v, src.addr + page, page, CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY, nullptr);
+    be->pool_add(v, dst.addr, dst.size, 0, nullptr);
+    T_CHECK(!cg::vk_mem_find(v, src.addr, 1));
+    constexpr uint8_t block[] = {0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff};
+    for (uint64_t i = page; i < src.size; i += sizeof block) memcpy(mem + i, block, sizeof block);
+    astc_format_properties = cg::vkGetPhysicalDeviceFormatProperties;
+    cg::vkGetPhysicalDeviceFormatProperties = force_astc_transcode;
+    auto *im = cg::vk_img_get(v, &src, 0);
+    cg::vkGetPhysicalDeviceFormatProperties = astc_format_properties;
+    T_CHECK(im && im->astc_bw == 4 && !im->runs);
+    if (im && im->astc_bw) {
+        const CgView view = whole();
+        const CgRegion region{0, 0, 0, int(src.width), int(src.height), 1};
+        cg::Bindless bt;
+        for (int pass = 0; pass < 2; ++pass) {
+            memset(mem, pass ? 0x77 : 0x33, page);
+            cg::vk_img_mark_written(v, src.addr + page, page, 1);
+            r.start();
+            auto *copy = r.put<CgRecCopyImage>(CG_REC_COPY_I2I);
+            copy->src = src, copy->dst = dst, copy->sv = copy->dv = view;
+            copy->sr = copy->dr = region;
+            cg::Batch stats{};
+            execute_records(be, bt, pass + 1, nullptr, &stats);
+            T_EQ_U64(stats.astc_uploads, 1);
+            T_EQ_U64(stats.astc_cache_misses, !pass);
+            T_EQ_U64(stats.astc_cache_hits, pass);
+            cg::vk_img_astc_poll(v, 1);
+            const CgRegion suffix{0, int(src.height / 2), 0, 1, 1, 1};
+            uint8_t pixel[4]{};
+            T_CHECK(cg::vk_img_read(v, &dst, &view, &suffix, pixel, sizeof pixel, sizeof pixel));
+            T_CHECK(pixel[0] == 0 && pixel[1] == 255 && pixel[2] == 0 && pixel[3] == 255);
+        }
+    }
+    be->destroy(v);
+}
+
+void strict_writeback_writable_suffix_test() {
+    constexpr uint64_t granule = 1ull << cg::Vk::WB_SHIFT, virt_addr = 0x8000000000ull;
+    constexpr uint32_t flags = CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY;
+    auto *guest = mirror_guest_memory(5 * granule);
+    if (!guest) return;
+    const uint64_t base = ((uint64_t)(uintptr_t)guest + granule - 1) & ~(granule - 1);
+    for (bool split : {false, true}) {
+        const uint64_t prefix = base + granule, suffix = prefix + (split ? 2 : 1) * granule;
+        cg::VirtMap virt{};
+        StrictImageTest t;
+        if (!t.init(base, 4 * granule)) return;
+        t.be->pool_add(t.v, prefix, granule * (split ? 1 : 2), flags | CG_POOL_NO_CPU_WRITE, nullptr);
+        t.be->pool_add(t.v, suffix, granule, flags, nullptr);
+        memset((void *)(uintptr_t)prefix, 0, granule);
+        auto *bytes = reinterpret_cast<uint8_t *>(uintptr_t(suffix));
+        memset(bytes, 0, granule);
+        virt.pool_add(virt_addr, 2 * granule, CG_POOL_VIRTUAL | CG_POOL_TEXTURE_ONLY);
+        if (split) {
+            virt.map({virt_addr, prefix, granule});
+            virt.map({virt_addr + granule, suffix, granule});
+        } else {
+            virt.map({virt_addr, prefix, 2 * granule});
+        }
+        T_CHECK(cg::vk_mem_virt_map(t.v, &virt, virt_addr, 2 * granule));
+        const CgImage d = strict_linear_image(virt_addr, 4096, 2 * granule / (4096 * 4));
+        auto *im = cg::vk_img_get(t.v, &d, 0);
+        T_CHECK(im && im->runs && im->runs->size() == 2);
+        if (!im) return;
+        t.prepare(im);
+        T_CHECK(cg::vk_img_has_writable_subresource(t.v, im, 0, 0, 1));
+        const auto check_hazard = [&] {
+            T_CHECK(!cg::vk_may_write_back(t.v, prefix, 1));
+            T_CHECK(cg::vk_may_write_back(t.v, suffix, 1));
+        };
+        cg::vk_img_write_back_hint(t.v, d);
+        check_hazard();
+        cg::vk_img_write_back_mark(t.v);
+        cg::vk_img_write_back_hint_subresource(t.v, im, 0, 0, 1);
+        check_hazard();
+        cg::vk_img_write_back_mark(t.v);
+
+        t.pages = {prefix, suffix};
+        t.clear(im, 0);
+        T_CHECK(im->owned && im->owned->size() == 1);
+        T_CHECK(t.pages.size() == 1 && t.pages.count(prefix));
+        check_hazard();
+        T_CHECK(im->wb_tracked.size() == 1);
+        if (im->wb_tracked.size() == 1) {
+            T_EQ_U64(im->wb_tracked[0].addr, suffix);
+            T_EQ_U64(im->wb_tracked[0].size, granule);
+        }
+        T_CHECK(cg::vk_img_write_back(t.v, suffix, 1));
+        T_CHECK(std::all_of(bytes, bytes + granule, [](uint8_t b) { return b == 255; }));
+        T_CHECK(!cg::vk_may_write_back(t.v, suffix, 1));
+        t.check_no_owners();
+    }
+}
+
+void non_strict_writeback_interior_shadow_test() {
+    constexpr uint64_t page = 4096;
+    constexpr uint32_t flags = CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY;
+    auto *bytes = static_cast<uint8_t *>(mirror_guest_memory(5 * page));
+    if (!bytes) return;
+    const uint64_t base = (uintptr_t)bytes;
+    for (bool restricted : {false, true}) {
+        StrictImageTest t;
+        if (!t.init(base, restricted ? 5 * page : page)) return;
+        t.v->strict_import = false;
+        t.be->pool_add(t.v, base + page, 2 * page, flags | (restricted ? CG_POOL_NO_CPU_WRITE : 0), nullptr);
+        t.be->pool_add(t.v, base + 3 * page, 2 * page, flags, nullptr);
+        const CgImage d = strict_linear_image(base, 1600, 3);
+        auto *im = cg::vk_img_get(t.v, &d, 0);
+        T_CHECK(im);
+        if (!im) return;
+        memset(bytes, 0x32, d.size);
+        t.prepare(im);
+        t.clear(im, 0);
+        T_CHECK(im->wb_stale);
+
+        plat_mark_host_enable(PLAT_WIN_DEFAULT_SPAN);
+        plat_mirror_enable(1);
+        T_CHECK(plat_mirror_gpu_write(base, 5 * page));
+        for (uint64_t offset : std::array<uint64_t, 3>{0, page + 1, 3 * page + 1}) {
+            const int token = plat_mirror_native_begin(bytes + offset, 1);
+            T_CHECK(token);
+            bytes[offset] = 0x73;
+            plat_mirror_native_end(token, bytes + offset, 1);
+        }
+        T_CHECK(cg::vk_img_write_back(t.v, base, 1));
+        T_CHECK(!im->wb_stale);
+        T_EQ_U64(bytes[0], 0x73);
+        T_EQ_U64(bytes[1], 255);
+        T_EQ_U64(bytes[page + 1], 0x73);
+        T_EQ_U64(bytes[page], restricted ? 0x32 : 255);
+        T_EQ_U64(bytes[3 * page - 1], restricted ? 0x32 : 255);
+        T_EQ_U64(bytes[3 * page], 255);
+        T_EQ_U64(bytes[3 * page + 1], 0x73);
+        T_EQ_U64(bytes[d.size - 1], 255);
+        plat_mirror_forget(base, 5 * page);
+        plat_mirror_enable(0);
+    }
+}
+
+void virtual_texels_gpu_only_shadow_test() {
+    constexpr uint64_t size = 64 << 10, virt_addr = 0x8000000000ull;
+    auto *bytes = static_cast<uint8_t *>(mirror_guest_memory(size));
+    if (!bytes) return;
+    const uint64_t base = (uintptr_t)bytes;
+    cg::VirtMap virt{};
+    StrictImageTest t;
+    if (!t.init(base, size)) return;
+    t.be->pool_add(t.v, base + size / 2, size / 2, 0, nullptr);
+    virt.pool_add(virt_addr, size, CG_POOL_VIRTUAL | CG_POOL_TEXTURE_ONLY);
+    virt.map({virt_addr, base, size});
+    T_CHECK(cg::vk_mem_virt_map(t.v, &virt, virt_addr, size));
+    const CgImage d = strict_linear_image(virt_addr, 4096, 4);
+    const CgView view = whole();
+    const CgRegion region{0, 0, 0, (int)d.width, (int)d.height, 1};
+    std::vector<uint8_t> texels(size, 0x73);
+    T_CHECK(!cg::vk_img_virtual_texels(t.v, &d, &view, &region, texels.data(), d.stride, size, true));
+    T_CHECK(std::all_of(bytes, bytes + size, [](uint8_t b) { return b == 0; }));
+    memset(bytes, 0x5a, size / 2);
+    memset(bytes + size / 2, 0x33, size / 2);
+    T_CHECK(cg::vk_img_virtual_texels(t.v, &d, &view, &region, texels.data(), d.stride, size, false));
+    T_CHECK(std::all_of(texels.begin(), texels.begin() + size / 2, [](uint8_t b) { return b == 0x5a; }));
+    T_CHECK(std::all_of(texels.begin() + size / 2, texels.end(), [](uint8_t b) { return b == 0; }));
+    const CgRegion gpu_only{0, 2, 0, int(d.width), 2, 1};
+    T_CHECK(!cg::vk_img_virtual_texels(t.v, &d, &view, &gpu_only, texels.data(), d.stride, size / 2, false));
+}
+
+void strict_writeback_subresources_test() {
+    constexpr uint64_t granule = 1ull << cg::Vk::WB_SHIFT;
+    auto *guest = mirror_guest_memory(MEM_BYTES + granule);
+    if (!guest) return;
+    const uint64_t base = ((uint64_t)(uintptr_t)guest + granule - 1) & ~(granule - 1);
+    StrictImageTest t;
+    if (!t.init(base)) return;
+    CgImage d = image();
+    d.addr = base, d.width = d.height = 512, d.levels = d.layers = 2;
+    d.target = 4, d.linear = 0, d.stride = 0;
+    d.layer_size = MEM_BYTES / d.layers, d.size = MEM_BYTES;
+    auto *im = cg::vk_img_get(t.v, &d, 0);
+    T_CHECK(im);
+    if (!im) return;
+    cg::LevelLayout mip1;
+    const bool have_layout = cg::img_level_layout(im, 1, &mip1);
+    T_CHECK(have_layout);
+    if (!have_layout) return;
+    const uint64_t mip0_layer1 = base + d.layer_size;
+    const uint64_t mip1_layer0 = base + mip1.offset, mip1_layer1 = mip0_layer1 + mip1.offset;
+    const auto marked = [&](uint64_t addr) { return cg::vk_may_write_back(t.v, addr, 1); };
+    const auto no_marks = [&] {
+        t.check_no_owners();
+        T_CHECK(!im->wb_stale && !im->wb_indexed);
+        T_CHECK(t.v->wb_granules.empty() && t.v->wb_hinted_granules.empty());
+        T_EQ_U64(t.v->wb_any, 0);
+        for (uint64_t a = base; a < base + d.size; a += granule) {
+            const uint64_t g = a >> cg::Vk::WB_SHIFT;
+            T_EQ_U64(t.v->wb_bits[g / 64] >> (g % 64) & 1, 0);
+        }
+    };
+    const auto hint = [&] { cg::vk_img_write_back_hint_subresource(t.v, im, 1, 1, 1); };
+    hint();
+    T_CHECK(marked(mip1_layer1));
+    T_CHECK(!marked(base) && !marked(mip1_layer0) && !marked(mip0_layer1));
+    T_CHECK(!im->wb_stale);
+    cg::vk_img_write_back_mark(t.v);
+    no_marks();
+
+    t.prepare(im);
+    t.clear(im, 0);
+    T_CHECK(marked(base));
+    T_CHECK(!marked(mip1_layer0) && !marked(mip0_layer1) && !marked(mip1_layer1));
+    hint();
+    cg::vk_img_write_back_mark(t.v);
+    T_CHECK(marked(base) && !marked(mip1_layer1));
+    hint();
+    t.clear(im, 1, 1);
+    cg::vk_img_write_back_mark(t.v);
+    T_CHECK(marked(base) && marked(mip1_layer1));
+    T_CHECK(!marked(mip1_layer0) && !marked(mip0_layer1));
+
+    T_CHECK(cg::vk_img_write_back(t.v, base, 1));
+    T_CHECK(!marked(base) && marked(mip1_layer1) && im->wb_stale);
+    T_EQ_U64(t.v->owned_subresources, 1);
+    T_EQ_U64(*(const uint8_t *)(uintptr_t)base, 255);
+    T_CHECK(cg::vk_img_write_back(t.v, mip1_layer1, 1));
+    T_EQ_U64(*(const uint8_t *)(uintptr_t)mip1_layer1, 255);
+    T_EQ_U64(t.v->owned_subresources, 0);
+    no_marks();
+
+    t.v->incremental_writeback = false;
+    t.clear(im, 1, 1);
+    T_EQ_U64(t.v->wb_any, 1);
+    T_CHECK(marked(mip1_layer1));
+    T_CHECK(cg::vk_img_import_has_owner(t.v, mip1_layer1, 1));
+    T_CHECK(!marked(base));
+    const std::vector<uint64_t> before(std::begin(t.v->wb_bits), std::end(t.v->wb_bits));
+    cg::vk_img_write_back_mark(t.v);
+    T_EQ_U64(t.v->wb_any, 1);
+    T_CHECK(std::equal(before.begin(), before.end(), std::begin(t.v->wb_bits)));
+    T_CHECK(marked(mip1_layer1));
+    T_CHECK(!marked(base) && !marked(mip1_layer0) && !marked(mip0_layer1));
+    T_CHECK(cg::vk_img_write_back(t.v, mip1_layer1, 1));
+    cg::vk_img_write_back_mark(t.v);
+    no_marks();
+    t.v->incremental_writeback = true;
+
+    t.clear(im, 1, 1);
+    const std::vector<uint8_t> restored((size_t)mip1.row_bytes * mip1.h * d.layers, 0);
+    T_CHECK(cg::vk_img_restore(t.v, &d, 1u << 1, restored.data(), restored.size()));
+    T_EQ_U64(t.v->owned_subresources, 0);
+    T_CHECK(im->owned && im->owned->empty());
+    no_marks();
+
+    t.clear(im, 1, 1);
+    T_CHECK(marked(mip1_layer1) && t.v->owned_subresources == 1);
+    std::vector<cg::Img *> retired;
+    cg::vk_img_purge_range(t.v, d.addr, d.size, &retired);
+    T_EQ_U64(retired.size(), 1);
+    T_EQ_U64(t.v->owned_subresources, 0);
+    no_marks();
+    for (auto *image : retired) cg::vk_img_destroy(t.v, image);
 }
 
 void strict_attachment_load_drain_test(bool partial_clear) {
@@ -12307,6 +13109,41 @@ void strict_image_range_limits_test() {
     im->d.addr = d.addr;
     ++t.v->imgs_gen;
 }
+
+#if !defined(_WIN32) && !defined(__PROSPERO__)
+void strict_writeback_above_bitmap_test() {
+    constexpr uint64_t alignment = 64 << 10;
+    constexpr size_t mapped_bytes = 3 * alignment;
+    // The platform reservation API is limited to the guest window.
+    void *mapped = mmap((void *)(uintptr_t)cg::Vk::WB_LIMIT, mapped_bytes, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    T_CHECK(mapped != MAP_FAILED);
+    if (mapped == MAP_FAILED) return;
+    const std::unique_ptr<void, decltype([](void *p) { munmap(p, mapped_bytes); })> mapping(mapped);
+    const uint64_t base = ((uint64_t)(uintptr_t)mapped + alignment - 1) & ~(alignment - 1);
+    T_CHECK(base >= cg::Vk::WB_LIMIT);
+    if (base < cg::Vk::WB_LIMIT) return;
+
+    StrictImageTest t;
+    if (!t.init(base, 2 * alignment)) return;
+    const CgImage d = strict_linear_image(base + alignment, 8, 8);
+    auto *im = cg::vk_img_get(t.v, &d, 0);
+    T_CHECK(im);
+    if (!im) return;
+    t.prepare(im);
+    T_CHECK(!im->owned);
+    T_CHECK(cg::vk_img_has_writable_subresource(t.v, im, 0, 0, 1));
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        t.clear(im, 0);
+        T_CHECK(cg::vk_img_owns_all(im, 0, 0, 1));
+        T_CHECK(t.v->wb_any == 0 && t.v->wb_granules.empty());
+        T_CHECK(cg::vk_img_write_back(t.v, d.addr, d.size));
+        T_CHECK(im->owned && im->owned->empty());
+    }
+    t.be->pool_add(t.v, d.addr, alignment, CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY | CG_POOL_NO_CPU_WRITE, nullptr);
+    T_CHECK(!cg::vk_img_has_writable_subresource(t.v, im, 0, 0, 1));
+}
+#endif
 
 void strict_partial_copy_drain_test(bool image_source) {
     StrictImageTest t;
@@ -12966,13 +13803,15 @@ void import_alias_owner_authority_test() {
     T_CHECK(cg::vk_img_read(v, &big, &view, &big_r, big_gpu.data(), Lb.row_bytes, big_gpu.size(), false));
     T_CHECK(big_gpu == big_want);
 
-    // 3b. With incremental_writeback disabled from the start (empty wb bitmap), alias lookup must still defer.
+    // 3b. The coarse hazard publishes immediately. Alias lookup must still defer with wb_any forced to zero.
     v->incremental_writeback = false;
     cg::vk_img_write_back_mark(v);
     T_EQ_U64(__atomic_load_n(&v->wb_any, __ATOMIC_RELAXED), 0);
     memset(reinterpret_cast<void *>(uintptr_t(small.addr)), 0xdd, small.size);
     cg::vk_img_gpu_wrote(v, im_small, 0);
-    T_EQ_U64(__atomic_load_n(&v->wb_any, __ATOMIC_RELAXED), 0);
+    T_EQ_U64(__atomic_load_n(&v->wb_any, __ATOMIC_RELAXED), 1);
+    T_CHECK(cg::vk_may_write_back(v, small.addr, 1));
+    __atomic_store_n(&v->wb_any, 0, __ATOMIC_RELAXED);
     T_CHECK(im_big->dirty != 0);
     cg::vk_cmd_begin(v);
     cg::vk_pool_sync(v, v->cur_cb, bt, &empty, true);
@@ -13443,6 +14282,9 @@ int main(int argc, char **argv) {
     vertex_pool_span_test();
     storage_descriptor_cache_test();
     image_level_layout_cache_test();
+    writeback_capability_test();
+    strict_writeback_pool_reindex_test();
+    import_copy_coverage_test();
 #ifndef __PROSPERO__
     command_slot_failure_test();
     if (!import_only) retirement_failure_test();
@@ -13507,6 +14349,12 @@ int main(int argc, char **argv) {
         import_image_mark_fanout_test();
         core_read_into_owned_backing_test();
         strict_writeback_result_test();
+        strict_writeback_mixed_pools_test();
+        strict_writeback_gpu_only_run_test();
+        strict_writeback_gap_start_test();
+        strict_writeback_writable_suffix_test();
+        virtual_texels_gpu_only_shadow_test();
+        strict_writeback_subresources_test();
         strict_attachment_load_drain_test(false);
         strict_attachment_load_drain_test(true);
         strict_pre_own_dirty_mark_test();
@@ -13520,7 +14368,6 @@ int main(int argc, char **argv) {
 #endif
         strict_copy_source_seed_test();
         import_standin_descriptor_test();
-        import_copy_coverage_test();
         import_coarse_ledger_test();
         import_scaled_writer_test();
         import_shader_image_gap_test();
@@ -13583,6 +14430,7 @@ int main(int argc, char **argv) {
     encode_snapshot_test(false);
     encode_snapshot_test(true);
     encode_snapshot_test(true, true);
+    encode_split_texels_test();
     set_env("CG_VK_ASYNC_ENCODE", saved_encode.empty() ? nullptr : saved_encode.c_str());
     set_env("CG_VK_ASYNC_SUBMIT", saved_async.empty() ? nullptr : saved_async.c_str());
     memset(mem, 0, MEM_BYTES);
@@ -13688,11 +14536,21 @@ int main(int argc, char **argv) {
     import_image_mark_fanout_test();
     core_read_into_owned_backing_test();
     strict_writeback_result_test();
+    strict_writeback_mixed_pools_test();
+    strict_writeback_gpu_only_run_test();
+    strict_writeback_gap_start_test();
+    strict_writeback_writable_suffix_test();
+    non_strict_writeback_interior_shadow_test();
+    virtual_texels_gpu_only_shadow_test();
+    strict_writeback_subresources_test();
     strict_attachment_load_drain_test(false);
     strict_attachment_load_drain_test(true);
     strict_pre_own_dirty_mark_test();
     strict_shared_page_cpu_mark_test();
     strict_image_range_limits_test();
+#if !defined(_WIN32) && !defined(__PROSPERO__)
+    strict_writeback_above_bitmap_test();
+#endif
     strict_partial_copy_drain_test(false);
     strict_partial_copy_drain_test(true);
 #ifndef __PROSPERO__
@@ -13701,7 +14559,6 @@ int main(int argc, char **argv) {
 #endif
     strict_copy_source_seed_test();
     import_standin_descriptor_test();
-    import_copy_coverage_test();
     import_coarse_ledger_test();
     import_scaled_writer_test();
     import_shader_image_gap_test();
@@ -13743,6 +14600,7 @@ int main(int argc, char **argv) {
         snprintf(dir, sizeof dir, "%s/t_core_vk_cache_%d_%llx", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid(),
                  run_id());
         if (!astc_native) astc_bc(0, dir), astc_bc(1, dir);
+        astc_split_storage_cache_test(dir);
     }
     return T_DONE();
 }

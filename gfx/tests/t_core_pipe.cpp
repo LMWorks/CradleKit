@@ -139,6 +139,78 @@ void cache_and_faults(const char *dir) {
     pipelines_free(ps);
 }
 
+void log_routing(const char *dir) {
+    std::string first_log, second_log;
+    auto record = [](void *self, const char *line) { static_cast<std::string *>(self)->append(line).append("\n"); };
+    auto fail_build = [](void *, const PipeDesc &, int *) -> void * { return nullptr; };
+    const PipeBackend first_be = {&first_log, fail_build, fake_destroy, fake_save, record};
+    const PipeBackend second_be = {&second_log, fail_build, fake_destroy, fake_save, record};
+    Pipelines *first = pipelines_new(first_be, dir, "test-log-first", nullptr);
+    Pipelines *second = pipelines_new(second_be, dir, "test-log-second", nullptr);
+    T_CHECK(first_log.find("(test-log-first)") != std::string::npos);
+    T_CHECK(second_log.find("(test-log-second)") != std::string::npos);
+    first_log.clear();
+    second_log.clear();
+
+    PipeDesc d = base();
+    d.program = 31;
+    T_CHECK(pipelines_get(first, d, 1) == nullptr);
+    T_CHECK(first_log.find("of program 31 could not be made") != std::string::npos);
+    T_CHECK(second_log.empty());
+    first_log.clear();
+
+    d.program = 32;
+    T_CHECK(pipelines_get(second, d, 1) == nullptr);
+    T_CHECK(second_log.find("of program 32 could not be made") != std::string::npos);
+    T_CHECK(first_log.empty());
+    second_log.clear();
+
+    pipelines_free(first);
+    T_CHECK(first_log.find("pipelines (at the end)") != std::string::npos);
+    T_CHECK(first_log.find("13 bytes of the driver's cache saved") != std::string::npos);
+    T_CHECK(second_log.empty());
+    first_log.clear();
+
+    d.program = 33;
+    T_CHECK(pipelines_get(second, d, 1) == nullptr);
+    T_CHECK(second_log.find("of program 33 could not be made") != std::string::npos);
+    pipelines_free(second);
+    T_CHECK(second_log.find("pipelines (at the end)") != std::string::npos);
+    T_CHECK(second_log.find("13 bytes of the driver's cache saved") != std::string::npos);
+    T_CHECK(first_log.empty());
+
+    const std::string path = std::string(dir) + "/pipeline-stderr.txt";
+    FILE *capture = fopen(path.c_str(), "w+");
+    T_CHECK(capture != nullptr);
+    if (!capture) return;
+    fflush(stderr);
+    const int saved_stderr = dup(STDERR_FILENO);
+    T_CHECK(saved_stderr >= 0);
+    if (saved_stderr >= 0) {
+        const int redirected = dup2(fileno(capture), STDERR_FILENO);
+        T_CHECK(redirected >= 0);
+        if (redirected >= 0) {
+            const PipeBackend be = {nullptr, fail_build, fake_destroy, fake_save};
+            Pipelines *ps = pipelines_new(be, dir, "test-log-stderr", nullptr);
+            d.program = 34;
+            void *result = pipelines_get(ps, d, 1);
+            pipelines_free(ps);
+            fflush(stderr);
+            T_CHECK(dup2(saved_stderr, STDERR_FILENO) >= 0);
+
+            rewind(capture);
+            char buf[2048];
+            buf[fread(buf, 1, sizeof buf - 1, capture)] = '\0';
+            T_CHECK(result == nullptr);
+            T_CHECK(strstr(buf, "of program 34 could not be made") != nullptr);
+            T_CHECK(strstr(buf, "pipelines (at the end)") != nullptr);
+        }
+        close(saved_stderr);
+    }
+    fclose(capture);
+    remove(path.c_str());
+}
+
 // Stand-ins: every vertex layout of a key has one stand-in, which is not the real pipeline of any layout; their
 // Pipelines builds on its own thread, keeps no cache file and its counts go into the real one's log line
 std::string lines;
@@ -332,6 +404,7 @@ int main(void) {
     snprintf(dir, sizeof dir, "%s/t_core_pipe_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
     clear(dir);
     cache_and_faults(dir);
+    log_routing(dir);
     standins(dir);
     front(dir);
     compact_front();

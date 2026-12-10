@@ -67,8 +67,10 @@ void deswizzle(const CgImage *img, const LevelLayout &L, const uint8_t *src, uin
                uint64_t row_pitch, uint64_t slice_pitch);
 void swizzle(const CgImage *img, const LevelLayout &L, uint8_t *dst, uint32_t z0, uint32_t nz, const uint8_t *src,
              uint64_t row_pitch, uint64_t slice_pitch);
+// Allowed writeback ranges, when present, are sorted, disjoint guest addresses.
 int image_writeback_texels(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r,
-                           uint8_t *src, uint64_t row, uint64_t slice, bool marks = true);
+                           uint8_t *src, uint64_t row, uint64_t slice, bool marks = true,
+                           const CgRange *allowed = nullptr, size_t allowed_count = 0);
 int image_visit_texels(const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *lin,
                        uint64_t row, uint64_t slice, CgTexelSpanFn visit, void *user);
 

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 
@@ -46,6 +47,24 @@ struct WritebackPages {
             empty->store((tag << 16) | coverage(granule, addr, end), std::memory_order_release);
     }
 
+    void set_mask(uint64_t granule, uint16_t mask) {
+        if (!mask) {
+            clear(granule);
+            return;
+        }
+        const uint64_t tag = granule + 1;
+        std::atomic<uint64_t> *empty = nullptr;
+        for (auto &slot : pages[bucket(granule)]) {
+            const uint64_t prior = slot.load(std::memory_order_relaxed);
+            if ((prior >> 16) == tag) {
+                if ((prior & 0xffffu) != mask) slot.store((tag << 16) | mask, std::memory_order_release);
+                return;
+            }
+            if (!prior && !empty) empty = &slot;
+        }
+        if (empty) empty->store((tag << 16) | mask, std::memory_order_release);
+    }
+
     // Called after clearing the coarse bit, when no image still covers the granule.
     void clear(uint64_t granule) {
         for (auto &slot : pages[bucket(granule)]) {
@@ -84,6 +103,53 @@ struct WritebackPages {
 
 private:
     std::atomic<uint64_t> pages[sets][ways] = {};
+};
+
+inline void writeback_publish_bit(uint64_t *bits, uint64_t granule, bool live) {
+    uint64_t *word = bits + granule / 64;
+    const uint64_t bit = 1ull << (granule % 64);
+    if (!live) __atomic_fetch_and(word, ~bit, __ATOMIC_RELEASE);
+    else if (!(__atomic_load_n(word, __ATOMIC_RELAXED) & bit))
+        __atomic_fetch_or(word, bit, __ATOMIC_RELEASE);
+}
+
+struct WritebackGranule {
+    uint32_t image_refs = 0;
+    uint16_t hint_mask = 0;
+
+    void ref_image(WritebackPages *pages, uint64_t *bits, uint64_t granule, uint64_t addr, uint64_t end, bool mark) {
+        if (mark) ++image_refs;
+        else --image_refs;
+        for (uint64_t cov = WritebackPages::coverage(granule, addr, end); cov; cov &= cov - 1) {
+            auto &refs = page_refs[std::countr_zero(cov)];
+            if (mark) ++refs;
+            else --refs;
+        }
+        publish(pages, bits, granule);
+    }
+
+    void add_hint(WritebackPages *pages, uint64_t *bits, uint64_t granule, uint64_t addr, uint64_t end) {
+        hint_mask |= uint16_t(WritebackPages::coverage(granule, addr, end));
+        publish(pages, bits, granule);
+    }
+
+    void clear_hint(WritebackPages *pages, uint64_t *bits, uint64_t granule) {
+        hint_mask = 0;
+        publish(pages, bits, granule);
+    }
+
+private:
+    uint32_t page_refs[16] = {};
+
+    void publish(WritebackPages *pages, uint64_t *bits, uint64_t granule) const {
+        uint16_t mask = hint_mask;
+        for (unsigned p = 0; p < 16; ++p)
+            if (page_refs[p]) mask |= uint16_t(1u << p);
+        // Publish refinement before setting the coarse bit and clear it after clearing the bit.
+        if (pages && mask) pages->set_mask(granule, mask);
+        writeback_publish_bit(bits, granule, mask != 0);
+        if (pages && !mask) pages->clear(granule);
+    }
 };
 
 }   // namespace cg

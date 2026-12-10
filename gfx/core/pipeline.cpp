@@ -122,13 +122,15 @@ struct Pipelines {
 
 static void plog(Pipelines *ps, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void plog(Pipelines *ps, const char *fmt, ...) {
-    char b[512];
+    if (!ps) return;
+    char buf[512];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(b, sizeof b, fmt, ap);
+    vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
-    if (ps->log) ps->log(b);
-    else fprintf(stderr, "%s\n", b);
+    if (ps->be.log) ps->be.log(ps->be.self, buf);
+    else if (ps->log) ps->log(buf);
+    else fprintf(stderr, "%s\n", buf);
 }
 
 static std::string path_of(Pipelines *ps, const char *what) { return ps->dir + "/" + what + "-" + ps->id + ".txt"; }

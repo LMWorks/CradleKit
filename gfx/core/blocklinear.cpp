@@ -254,31 +254,55 @@ int image_visit_texels(const CgImage *img, const CgView *view, const CgRegion *r
 
 template <int TO_STORAGE, bool MARKS = true>
 static int texels(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r, uint8_t *lin,
-                  uint64_t row_bytes, uint64_t img_bytes, bool writeback = false) {
+                  uint64_t row_bytes, uint64_t img_bytes, bool writeback = false,
+                  const CgRange *allowed = nullptr, size_t allowed_count = 0) {
+    const auto visit = [&](const auto &transfer) {
+        return texel_spans<TO_STORAGE>(base, img, view, r, lin, row_bytes, img_bytes,
+            [&](uint8_t *dst, const uint8_t *src, size_t bytes) {
+                if (!allowed) return transfer(dst, src, bytes);
+                const uint64_t addr = (uintptr_t)dst, end = addr + bytes;
+                auto it = std::lower_bound(allowed, allowed + allowed_count, addr,
+                    [](const CgRange &range, uint64_t a) { return range.addr + range.size <= a; });
+                for (; it != allowed + allowed_count && it->addr < end; ++it) {
+                    const uint64_t lo = std::max(addr, it->addr), hi = std::min(end, it->addr + it->size);
+                    if (lo < hi && !transfer(dst + (lo - addr), src + (lo - addr), hi - lo)) return false;
+                }
+                return true;
+            });
+    };
     const uint8_t *bits = __atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE);
     if (!bits)
-        return texel_spans<TO_STORAGE>(base, img, view, r, lin, row_bytes, img_bytes,
+        return visit(
             [](uint8_t *dst, const uint8_t *src, size_t bytes) {
                 memcpy(dst, src, bytes);
                 if constexpr (MARKS) plat_mark_host_write(dst, bytes);
                 return true;
             });
 
+    const auto mirror_test = [&] {
+        if (!allowed) return plat_mirror_test(bits, (uintptr_t)base, img->size) != 0;
+        bool hit = false;
+        visit([&](uint8_t *dst, const uint8_t *, size_t bytes) {
+            hit = plat_mirror_test(bits, (uintptr_t)dst, bytes);
+            return !hit;
+        });
+        return hit;
+    };
     bool copied = false;
-    if (TO_STORAGE && img->size && !plat_mirror_test(bits, (uintptr_t)base, img->size)) {
-        const int ok = texel_spans<TO_STORAGE>(base, img, view, r, lin, row_bytes, img_bytes,
+    if (TO_STORAGE && img->size && !mirror_test()) {
+        const int ok = visit(
             [](uint8_t *dst, const uint8_t *src, size_t bytes) {
                 memcpy(dst, src, bytes);
                 plat_mirror_mark_native(dst, bytes);
                 return true;
             });
         plat_mirror_store_barrier();
-        if (!plat_mirror_test(bits, (uintptr_t)base, img->size)) return ok;
+        if (!mirror_test()) return ok;
         copied = true;   // first publication raced the copy; send its exact spans through the late path
     }
 
     std::vector<PlatMirrorSpan> spans;
-    if (!texel_spans<TO_STORAGE>(base, img, view, r, lin, row_bytes, img_bytes,
+    if (!visit(
         [&](uint8_t *dst, const uint8_t *, size_t bytes) {
             if (!spans.empty() && (uintptr_t)spans.back().addr + spans.back().size == (uintptr_t)dst)
                 spans.back().size += bytes;
@@ -299,23 +323,24 @@ static int texels(uint8_t *base, const CgImage *img, const CgView *view, const C
             [&](const auto &span) { return plat_mirror_test(bits, (uintptr_t)span.addr, span.size); })) {
         // Writeback must keep CPU bytes journaled before the merge. Keep the gate until the merged ranges are marked.
         if (!plat_mirror_writeback_begin(spans.data(), count)) return 0;
-        const int ok = texel_spans<TO_STORAGE>(base, img, view, r, lin, row_bytes, img_bytes,
+        const int ok = visit(
             [](uint8_t *dst, const uint8_t *src, size_t bytes) { merge_texel_span(dst, src, bytes); return true; });
         for (size_t i = 0; i < count; ++i) plat_mirror_record_locked((uintptr_t)spans[i].addr, spans[i].size);
         plat_mirror_unlock();
         return ok;
     }
     const int token = copied ? 0 : plat_mirror_native_begin_many(spans.data(), count);
-    const int ok = copied || texel_spans<TO_STORAGE>(base, img, view, r, lin, row_bytes, img_bytes,
+    const int ok = copied || visit(
         [](uint8_t *dst, const uint8_t *src, size_t bytes) { memcpy(dst, src, bytes); return true; });
     plat_mirror_native_end_many(token, spans.data(), count);
     return ok;
 }
 
 int image_writeback_texels(uint8_t *base, const CgImage *img, const CgView *view, const CgRegion *r,
-                           uint8_t *src, uint64_t row, uint64_t slice, bool marks) {
-    return marks ? texels<1>(base, img, view, r, src, row, slice, true)
-                 : texels<1, false>(base, img, view, r, src, row, slice, true);
+                           uint8_t *src, uint64_t row, uint64_t slice, bool marks,
+                           const CgRange *allowed, size_t allowed_count) {
+    return marks ? texels<1>(base, img, view, r, src, row, slice, true, allowed, allowed_count)
+                 : texels<1, false>(base, img, view, r, src, row, slice, true, allowed, allowed_count);
 }
 
 }   // namespace cg

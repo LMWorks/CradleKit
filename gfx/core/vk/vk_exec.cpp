@@ -4166,9 +4166,11 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
         const bool full_clear = clear && !att.view.base_layer && layers == total &&
                                 p.w == mip(im->d.width) && p.h == mip(im->d.height);
         if (v->strict_import && v->host.written && !full_clear && !keep && im->aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
-            !vk_img_owns_all(im, level, att.view.base_layer, layers) && vk_img_has_writable_storage(v, im)) {
+            !im->astc_bw && im->d.samples <= 1 &&
+            !vk_img_owns_all(im, level, att.view.base_layer, layers) &&
+            vk_img_has_writable_subresource(v, im, level, im->d.target == 2 ? 0 : att.view.base_layer, layers)) {
             // Publish the hazard before draining copies admitted before this attachment load.
-            if (!im->wb_stale) vk_img_write_back_add(v, im);
+            vk_img_write_back_hint_subresource(v, im, level, im->d.target == 2 ? 0 : att.view.base_layer, layers);
             vk_mem_import_drain_cpu(v);
             vk_img_collect_image_marks(v, im);
         }
@@ -4480,9 +4482,11 @@ static bool prepare_copy_image(Enc &e, Img *im, uint32_t level, bool overwrite =
                                bool dst = false, uint32_t first = 0, uint32_t layers = UINT32_MAX) {
     Vk *v = e.v;
     if (dst && !overwrite && v->strict_import && v->host.written && im->aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
-        !vk_img_owns_all(im, level, first, layers) && vk_img_has_writable_storage(v, im)) {
+        !im->astc_bw && im->d.samples <= 1 &&
+        !vk_img_owns_all(im, level, first, layers) &&
+        vk_img_has_writable_subresource(v, im, level, im->d.target == 2 ? 0 : first, layers)) {
         // Preserve writes admitted before the destination became a GPU write hazard.
-        if (!im->wb_stale) vk_img_write_back_add(v, im);
+        vk_img_write_back_hint_subresource(v, im, level, im->d.target == 2 ? 0 : first, layers);
         vk_mem_import_drain_cpu(v);
         vk_img_collect_image_marks(v, im);
     }
@@ -5137,13 +5141,18 @@ static bool snapshot_bindings(Vk *v, EncodeJob &job, const SnapshotProgram &plan
 }
 
 static bool snapshot_texels(Vk *v, EncodeJob &job, const CgImage &img) {
+    if (vk_aspects(img.format) != VK_IMAGE_ASPECT_COLOR_BIT || !img.size) return true;
     const PoolBuf *p = vk_mem_find(v, img.addr, img.size);
-    if (!p || !p->cpu_visible || vk_aspects(img.format) != VK_IMAGE_ASPECT_COLOR_BIT) return true;
+    const bool unshadowed = p && (p + 1 == v->pools.data() + v->pools.size() ||
+                                  img.size <= (p + 1)->addr - img.addr);
+    if (unshadowed && !p->cpu_visible) return true;
     auto old = v->imgs.find(cg_image_key(&img));
     if (old != v->imgs.end() && !old->second->dirty) {
         job.pin_images.push_back(old->second);
         return true;
     }
+    // Mixed storage needs a synchronous upload if any texels come from guest memory.
+    if (!unshadowed) return !vk_img_has_any_guest_storage(v, img.addr, img.size);
     uint64_t layers = img.target == 2 ? 1 : img.target == 3 ? img.height : img.layers;
     layers = std::max<uint64_t>(layers, 1);
     if (img.layer_size && layers - 1 > img.size / img.layer_size) return false;
@@ -5397,7 +5406,7 @@ static EncodeAdmission defer_encode(Enc &e) {
             if (p.has_color[i]) vk_img_write_back_hint(v, p.color[i].img);
     if (image_storage)
         for (const Img *im : v->pool_img)
-            if (im) vk_img_write_back_hint(v, im->d);
+            if (im && im->storage && !im->astc_bw && im->d.samples <= 1) vk_img_write_back_hint(v, im->d);
     for (const CgImage *im : job.image_writes) vk_img_write_back_hint(v, *im);
 
     job.records.resize((record_bytes + 7) / 8);
@@ -6426,12 +6435,17 @@ recording_done:
             if (!buf_of(v, a, nb, &src, &off)) continue;
             Alloc al;
             VkBuffer dst = vk_buffer(v, nb, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &al);
+            if (!dst) continue;
             VkCommandPool pool;
             VkCommandBuffer cb = vk_once_begin(v, &pool);
+            if (!cb) {
+                vkDestroyBuffer(v->dev, dst, nullptr), vk_free(v, &al);
+                continue;
+            }
             VkBufferCopy c = {off, 0, nb};
             vkCmdCopyBuffer(cb, src, dst, 1, &c);
             vk_barrier_all(cb);
-            vk_once_end(v, pool, cb);
+            if (vk_once_end(v, pool, cb) != VK_SUCCESS) break;
             const float *g = (const float *)al.map;
             vk_log(v, "core: GPU copy at %#llx: %g %g %g %g %g %g %g %g", (unsigned long long)a, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7]);
             if (const char *dir = getenv("CG_VK_SNAP_DIR")) {   // (the 2 KiB, for a closer look)
@@ -6583,18 +6597,16 @@ static size_t pipe_cache_save(void *self, void *out, size_t max) {
     if (vkGetPipelineCacheData(v->dev, v->pcache, &n, out) != VK_SUCCESS) return 0;   // (grown since: next time)
     return n;
 }
-static Vk *pipe_log_v;
-static void pipe_log(const char *line) { vk_log(pipe_log_v, "%s", line); }
+static void pipe_log(void *self, const char *line) { vk_log(static_cast<Vk *>(self), "%s", line); }
 
 int vk_pipe_init(Vk *v) {
     if (!v->pipe_mode || v->pipes) return 1;
-    pipe_log_v = v;
-    PipeBackend be = {v, pipe_build, pipe_destroy, pipe_cache_save};
-    v->pipes = pipelines_new(be, v->cfg->cache_dir, v->device_id, pipe_log, v->residency);
+    PipeBackend be = {v, pipe_build, pipe_destroy, pipe_cache_save, pipe_log};
+    v->pipes = pipelines_new(be, v->cfg->cache_dir, v->device_id, nullptr, v->residency);
     v->pipe_front = pipe_front_new(), v->standin_front = pipe_front_new();
     if (v->standins) {   // (their own thread and fault table; the driver's cache object is shared, saved by the above)
         std::string id = std::string(v->device_id) + "-standins";
-        v->standin_pipes = pipelines_new(be, v->cfg->cache_dir, id.c_str(), pipe_log, 1, false);
+        v->standin_pipes = pipelines_new(be, v->cfg->cache_dir, id.c_str(), nullptr, 1, false);
         pipelines_set_standins(v->pipes, v->standin_pipes);
     }
     if (v->residency) return 1;

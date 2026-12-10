@@ -24,9 +24,7 @@
 #include "../manifest.h"
 #include "../pipeline.h"
 #include "platform.h"
-#ifdef __PROSPERO__
 #include "vk_wb_pages.h"
-#endif
 #include "../program.h"
 
 namespace cg {
@@ -206,6 +204,8 @@ struct Img {
     // its storage is older than what the GPU drew (vk_img_write_back's to copy; cleared once copied, or when the CPU
     // writes the storage, whose bytes are then the newest), and the batch that last drew it
     uint8_t wb_stale = 0, wb_indexed = 0;
+    std::vector<CgRange> wb_tracked;   // physical spans currently referenced in wb_granules
+    std::vector<CgRange> owner_tracked;
     uint8_t refresh_causes = 0;
     uint64_t wb_fence = 0;
     std::unique_ptr<std::vector<Owned>> owned;   // GPU-only copies of guest-backed color subresources
@@ -1048,6 +1048,9 @@ struct Vk {
     uint64_t frame_seq = 0;   // incremented each batch for image LRU tracking
     // Coarse CPU writeback filter. Granules without a candidate need no writeback or submit lock.
     static constexpr uint64_t WB_LIMIT = 1ull << 40;
+    static constexpr uint32_t OWNER_SHIFT = 20;   // 1 MiB granules (128 KiB bitmap)
+    uint64_t owner_bits[(WB_LIMIT >> OWNER_SHIFT) / 64] = {};
+    std::unordered_map<uint64_t, uint32_t> owner_granules;
 #ifdef __PROSPERO__
     static constexpr uint32_t WB_SHIFT = WritebackPages::shift;
 #else
@@ -1061,11 +1064,18 @@ struct Vk {
 #endif
     bool incremental_writeback = true;
     std::multimap<uint64_t, Img *> wb_stale_images;
+    std::unordered_set<Img *> wb_stale_virtual_images;
 #ifdef __PROSPERO__
     WritebackPages wb_cpu_pages;
+    using WbGranule = WritebackGranule;
+#else
+    struct WbGranule {
+        uint32_t image_refs = 0;
+        uint16_t hint_mask = 0;
+    };
 #endif
-    std::unordered_map<uint64_t, size_t> wb_refs;
-    std::set<uint64_t> wb_hints;
+    std::unordered_map<uint64_t, WbGranule> wb_granules;
+    std::vector<uint64_t> wb_hinted_granules;
     int wb_any = 0;                                       // a bit of wb_bits is set
     std::set<uint64_t> traced_pages;   // (diagnosis: the pages uploaded at the traced batch's start)
     VkDebugUtilsMessengerEXT dbg_messenger = VK_NULL_HANDLE;
@@ -1427,7 +1437,7 @@ void vk_img_write_back_pools_changed(Vk *v, uint64_t lo, uint64_t hi);
 void vk_img_own_storage(Vk *v, Img *im, int level, uint32_t first, uint32_t count);
 inline void vk_img_gpu_wrote(Vk *v, Img *im, int level = -1, uint32_t first = 0, uint32_t count = UINT32_MAX) {
     im->gpu_written = 1;
-    if (!im->wb_stale) vk_img_write_back_add(v, im);
+    if (!v->strict_import && !im->wb_stale) vk_img_write_back_add(v, im);
     im->gpu_levels |= level < 0 || level > 31 ? ~0u : 1u << level;
     if (v->batch) im->wb_fence = v->batch->fence;
     if (v->strict_import) {
@@ -1437,12 +1447,15 @@ inline void vk_img_gpu_wrote(Vk *v, Img *im, int level = -1, uint32_t first = 0,
     }
 }
 void vk_img_write_back_hint(Vk *v, const CgImage &img);   // before handing a potential writer to the encoder
+void vk_img_write_back_hint_subresource(Vk *v, const Img *im, uint32_t level, uint32_t first, uint32_t count);
 void vk_img_write_back_mark(Vk *v);                            // the images vk_img_write_back may copy, into wb_bits
 int vk_may_write_back(const Vk *v, uint64_t addr, uint64_t size);
 // 1: tracked writeback page, 2: coarse writeback hit. Callable without a lock.
 int vk_img_native_copy_hazard(const Vk *v, uint64_t addr, uint64_t size, bool detailed = false);
 bool vk_img_owns_all(const Img *im, uint32_t level, uint32_t first, uint32_t count);
 bool vk_img_has_writable_storage(Vk *v, const Img *im);
+bool vk_img_has_any_guest_storage(const Vk *v, uint64_t addr, uint64_t size);
+bool vk_img_has_writable_subresource(Vk *v, const Img *im, uint32_t level, uint32_t first, uint32_t count);
 bool vk_img_write_back(Vk *v, uint64_t addr, uint64_t size, CgRange *owned = nullptr);   // GPU-written colour images into their storage
 // cg_core_gpu_images and cg_core_restore_image
 uint64_t vk_img_gpu_images(Vk *v, CgCoreImageFn fn, void *u, uint64_t *skipped);

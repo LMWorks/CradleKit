@@ -1255,12 +1255,19 @@ VkBuffer vk_buffer(Vk *v, uint64_t size, VkBufferUsageFlags usage, VkMemoryPrope
 
 VkCommandBuffer vk_once_begin(Vk *v, VkCommandPool *pool) {
     VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, v->qfam};
-    vkCreateCommandPool(v->dev, &pci, nullptr, pool);
+    if (vkCreateCommandPool(v->dev, &pci, nullptr, pool) != VK_SUCCESS) {
+        *pool = VK_NULL_HANDLE;
+        return VK_NULL_HANDLE;
+    }
     VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, *pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
     VkCommandBuffer cb;
-    vkAllocateCommandBuffers(v->dev, &ai, &cb);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    vkBeginCommandBuffer(cb, &bi);
+    if (vkAllocateCommandBuffers(v->dev, &ai, &cb) != VK_SUCCESS ||
+        vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) {
+        vkDestroyCommandPool(v->dev, *pool, nullptr);
+        *pool = VK_NULL_HANDLE;
+        return VK_NULL_HANDLE;
+    }
     return cb;
 }
 

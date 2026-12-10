@@ -279,6 +279,8 @@ struct BuildEnv {
     uint64_t *handle_words = nullptr;
     int skip_feedback_count = 0;
     const VirtMap *virt = nullptr;   // active mappings, held shared by the caller
+    const size_t *const *transfer_offsets = nullptr;
+    const size_t *transfer_counts = nullptr;
 };
 struct Schedule {
     std::vector<Pass> passes;
@@ -323,6 +325,8 @@ struct BuildState {
     int ds_known = 0, raster_discard = 0;
 };
 // Forms the passes of n recordings run in order as one batch. The schedule's items point into the recordings.
+size_t rec_min_payload(uint32_t op);
+bool rec_record_valid(const CgRecHdr *h, size_t avail);
 void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, const size_t *bytes, int n, Schedule *out);
 // Bytes of one attachment's level (load and store traffic)
 uint64_t attach_bytes(const Attach &a);
@@ -516,6 +520,7 @@ enum ImportFrameMetric {
     IF_VIEW_CHECKS, IF_VIEW_UNKNOWN, IF_VIEW_DIRTY,
     IF_PIPELINE_RECORD, IF_DESC_PREP_RECORD, IF_DESC_EMIT_RECORD, IF_DYNAMIC_RECORD, IF_DRAW_COMMAND,
     IF_VIEW_FETCH, IF_STORAGE_FETCH, IF_VIEW_WORDS, IF_STORAGE_LIVE_READS, IF_SET0_BUILDS, IF_SET0_WRITES,
+    IF_MEM_UPLOAD, IF_BATCH_TAIL,
     IF_COUNT
 };
 struct ImportFrameTimer {

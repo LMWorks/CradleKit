@@ -604,6 +604,7 @@ bool vk_img_mark_storage(Vk *v, uint64_t addr, uint64_t size, TextureRefreshCaus
                 const uint64_t lo = std::max(sub, a), hi = std::min(sub + L.size, a + n);
                 if (lo >= hi) continue;
                 remember_storage_write(own, physical + lo - a, hi - lo);
+                if (!v->import_merge_pending) ++v->pool_dirty_gen;
                 v->import_merge_pending = sampled = true;
                 if (v->strict_import) v->import_images_pending = true;
                 if (own.level < 32) levels |= 1u << own.level;
@@ -2044,6 +2045,7 @@ static bool write_owned_storage(Vk *v, std::vector<CgRange> ranges, bool collect
     }
     if (todo.empty()) return true;
     ++v->img_refresh_gen;
+    ++v->import_write_gen;
     vk_mem_import_drain_cpu(v);
     uint64_t writer = 0;
     for (auto &job : todo) {
@@ -2273,6 +2275,7 @@ bool vk_img_merge_pending(Vk *v) {
         }
         if (changed.empty()) {
             v->import_merge_pending = false;
+            ++v->pool_dirty_gen;
             return true;
         }
         if (!write_owned_storage(v, std::move(changed), false)) {

@@ -250,8 +250,12 @@ struct VkProg {
     std::vector<const CgShaderResource *> storage_resources[CG_STAGES];
     MirrorStageWrites mirror_stage[CG_STAGES];
     // A missing bit rules out an analyzed write. Collisions still query the map.
-    uint64_t storage_write_mask[CG_STAGES] = {};
-    std::vector<uint32_t> readonly_storage[CG_STAGES];
+    struct BindingMeta {
+        const MirrorBindingWrite *write;
+        uint32_t binding;
+        bool readonly, writable;
+    };
+    std::vector<BindingMeta> binding_meta[CG_STAGES];
     struct MirrorTexelWrite { const CgShaderResource *resource; int stage; };
     std::vector<MirrorTexelWrite> mirror_texels;
     uint32_t binding_base[CG_STAGES] = {};   // where the stage's bindings start in set 0
@@ -666,7 +670,8 @@ struct Vk {
     int has_host_import = 0, has_placed = 0;
     bool strict_import = false, import_direct_overlap = false, import_images_pending = false, import_merge_pending = false;
     bool import_geometry_pending() const { return strict_import && import_images_pending; }
-    uint64_t import_write_seq = 0, import_global_write_seq = 0, import_cpu_done = 0, import_write_epoch = 0;
+    uint64_t import_write_seq = 0, import_global_write_seq = 0, import_cpu_done = 0, import_write_epoch = 0,
+             import_write_gen = 0;
     uint64_t import_range_seq = 0, import_global_broad_seq = 0;
     uint64_t import_texel_seq = 0, import_texel_epoch = 0;
     // Sorted, coalesced runs followed by a small unsorted tail in this vector.
@@ -934,7 +939,7 @@ struct Vk {
     std::vector<uint8_t> texel_classes;   // class + 1 of a live sampled buffer view
     std::vector<uint64_t> pool_tex_key;
     std::set<uint32_t> pool_dirty_images;   // dirty or awaiting a retry, in descriptor order
-    uint64_t pool_dirty_gen = 0;
+    uint64_t pool_dirty_gen = 0, pool_dirty_add_gen = 0;
     std::vector<uint64_t> pool_writable_texels;
     struct WritableTexelRange { CgRange physical; VkBuffer buffer; uint64_t max_end = 0; };
     struct TexelPoolCache {
@@ -1413,6 +1418,7 @@ void vk_program_release(void *self, Program *p);
 int vk_pool_init(Vk *v, const char **why);   // the layout and the set (device creation)
 // At a batch's start, outside any pass: the stand-ins (first batch), the changed entries of the table written, every
 // registered texture's image made and its texels uploaded when its storage changed
+uint32_t vk_pool_update_copy(const std::vector<Vk::PoolSet> &sets, uint32_t current, uint64_t batch, uint64_t done);
 void vk_pool_queue_dirty(Vk *v, const Img *im);
 void vk_pool_clear_dirty(Vk *v, const Img *im);
 void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt, const std::vector<uint32_t> *sampled = nullptr,

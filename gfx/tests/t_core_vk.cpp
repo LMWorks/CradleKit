@@ -881,6 +881,26 @@ VKAPI_ATTR void VKAPI_CALL pool_replay_update(VkDevice, uint32_t n, const VkWrit
     }
 }
 
+void pool_mru_idle_test() {
+    std::vector<cg::Vk::PoolSet> sets(8);
+    sets[0].applied = 10, sets[0].fence = 4;
+    sets[1].applied = 6, sets[1].fence = 1;
+    sets[2].applied = 9, sets[2].fence = 3;
+    sets[3].applied = 9, sets[3].fence = 2;
+    sets[4].applied = 11, sets[4].fence = 5;
+    T_EQ_U64(cg::vk_pool_update_copy(sets, 0, 0, 4), 0);
+    T_EQ_U64(cg::vk_pool_update_copy(sets, 4, 0, 3), 3);
+    T_EQ_U64(cg::vk_pool_update_copy(sets, 0, 4, 4), 3);
+    sets[3].fence = 6, sets[3].applied = 12;
+    T_EQ_U64(cg::vk_pool_update_copy(sets, 3, 6, 3), 2);
+    sets[2].fence = 6, sets[2].applied = 13;
+    T_EQ_U64(cg::vk_pool_update_copy(sets, 2, 6, 3), 1);
+    for (uint32_t i = 0; i < sets.size(); ++i) sets[i].fence = 10 + i;
+    T_EQ_U64(cg::vk_pool_update_copy(sets, 6, 0, 9), 0);
+    for (auto &set : sets) set.fence = 20;
+    T_EQ_U64(cg::vk_pool_update_copy(sets, 6, 20, 19), 7);
+}
+
 void pool_replay_test() {
     const char *switch_value = getenv("CG_VK_POOL_REPLAY_DELTA");
     const bool delta = !switch_value || atoi(switch_value);
@@ -951,6 +971,16 @@ void pool_replay_test() {
     T_CHECK(cg::pool_apply(v.get(), 0));
     T_EQ_U64(probe.values[0][image][0], 15);
     T_EQ_U64(v->pool_log_head, 1);
+    for (uint64_t serial = 0; serial <= (1u << 18); ++serial) img(0, 16, 1031 + serial);
+    const uint64_t end = v->pool_log_base + v->pool_log.size() - v->pool_log_head;
+    T_CHECK(cg::pool_apply(v.get(), 0));
+    T_EQ_U64(v->pool_sets[0].applied, end);
+    T_EQ_U64(v->pool_sets[1].applied, end);
+    T_EQ_U64(v->pool_log_base, end);
+    T_EQ_U64(v->pool_log_head, 0);
+    T_CHECK(v->pool_log.empty());
+    T_EQ_U64(probe.values[0][image][0], 16);
+    T_EQ_U64(probe.values[1][image][0], 16);
     cg::vkUpdateDescriptorSets = saved_update;
     pool_probe = nullptr;
 }
@@ -2475,6 +2505,7 @@ void handles_case(int no_handles, int split, uint8_t *px, uint64_t *passes, uint
         if (be) {
             use(1), handles(0), scissor(0), draw();
             use(0), scissor(32), draw();
+            if (frame == 1) draw(), draw();
         } else if (!split) {
             use(0), handles(0), scissor(0), draw();
             r.put<CgRecBarrier>(CG_REC_BARRIER)->bits = 0xf;
@@ -2490,11 +2521,13 @@ void handles_case(int no_handles, int split, uint8_t *px, uint64_t *passes, uint
             T_CHECK(bt.dirty_tex.empty());
             const auto &m = batch.import_frame;
             view_words += m[cg::IF_VIEW_WORDS];
-            T_EQ_U64(m[cg::IF_RECORDS], 2);
+            T_EQ_U64(m[cg::IF_RECORDS], frame == 1 ? 4 : 2);
             T_EQ_U64(m[cg::IF_SAMPLED_RECORDS], 1);
             T_CHECK(m[cg::IF_SET0_BUILDS] > 0 && m[cg::IF_SET0_WRITES] > 0);
             T_CHECK(vk->import_write_seq && vk->seq_submitted > 1);
             if (frame == 1) {
+                T_CHECK(m[cg::IF_VIEW_CHECKS] >= 3);
+                T_CHECK(m[cg::IF_VIEW_WORDS] > 0 && m[cg::IF_VIEW_WORDS] <= 2);
                 printf("t_core_vk: unchanged imported texture after unrelated shader store: %llu uploads, %llu bytes, %llu validated mips\n",
                        (unsigned long long)batch.texture_uploads, (unsigned long long)batch.texture_upload_bytes,
                        (unsigned long long)batch.texture_unchanged);
@@ -3535,8 +3568,13 @@ void import_descriptor_coverage_test() {
     const auto &vp = *static_cast<const cg::VkProg *>(program->be);
     const auto &writes = vp.mirror_stage[CG_STAGE_CS].bindings;
     T_CHECK(!writes.empty());
-    for (const auto &entry : writes)
-        T_CHECK(vp.storage_write_mask[CG_STAGE_CS] & (1ull << (entry.first % 64)));
+    for (const auto &entry : writes) {
+        const auto &bindings = vp.binding_meta[CG_STAGE_CS];
+        const auto meta = std::find_if(bindings.begin(), bindings.end(), [&](const auto &binding) {
+            return binding.binding == vp.binding_base[CG_STAGE_CS] + entry.first;
+        });
+        T_CHECK(meta != bindings.end() && meta->write == &entry.second && meta->writable && !meta->readonly);
+    }
     cg::Bindless bt;
     constexpr uint64_t desc = 4096, first = 8192, second = 12288, unrelated = 16384;
     for (uint64_t frame = 1; frame <= 2; ++frame) {
@@ -3564,6 +3602,7 @@ void import_descriptor_coverage_test() {
         };
         update(unrelated, 4, 0xa5);
         dispatch();
+        dispatch();   // Same live descriptor bytes, before the recorded update changes the target.
         auto *u = r.put<CgRecUpdate>(CG_REC_UPDATE, sizeof replacement);
         u->dst = A(desc), u->size = sizeof replacement;
         memcpy(u + 1, &replacement, sizeof replacement);
@@ -3678,6 +3717,253 @@ void import_handle_readback_test() {
     T_EQ_U64(rgba[0], 0x41);
     T_CHECK(cg::vk_img_read(v, &after, &view, &pixel, rgba, 4, 4));
     T_EQ_U64(rgba[0], 0x82);
+    cg::programs_stop(programs);
+    cg::programs_free(programs);
+    be->destroy(v);
+}
+
+// A second GPU write to an already-dirty pool in the same command part does not advance import_write_epoch,
+// but can widen the written span over a texture-handle UBO and must invalidate the clean-view cache.
+void import_clean_views_same_part_write_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    const CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED) {
+        be->destroy(v);
+        return;
+    }
+    v->strict_import = v->import_stats = true;
+    v->coarse_ledger = false;
+    cg::ProgramsConfig pc{};
+    pc.sync = 1, pc.build = be->program_build, pc.release = be->program_release, pc.be_self = v;
+    auto *programs = cg::programs_new(pc);
+    be->set_programs(v, programs);
+    Sph vh(CG_SHADER_VERTEX), ph(CG_SHADER_FRAGMENT);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    ph.b[0x48] |= 0xf;
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {tld_c3(0, 0)});
+    const CgStageCode codes[] = {code_of(CG_STAGE_VS, vs), code_of(CG_STAGE_FS, fs)};
+    const uint32_t prog = cg::programs_add(programs, codes, 2);
+    T_CHECK(cg::programs_ready(programs, cg::programs_get(programs, prog), 1));
+    const CgView view = whole();
+    CgImage before = image(), after = image(), first = image(), second = image();
+    after.addr += 65536, first.addr += 2 * 65536, second.addr += 3 * 65536;
+    cg::Bindless bt;
+    constexpr uint32_t slot = 21;
+    bt.set_texture(slot, &first, &view);
+    bt.set_texture(slot + 1, &second, &view);
+    memset(reinterpret_cast<void *>(first.addr), 0x41, first.size);
+    memset(reinterpret_cast<void *>(second.addr), 0x82, second.size);
+    const float verts[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    memcpy(mem, verts, sizeof verts);
+    memcpy(mem + 256, &slot, sizeof slot);
+
+    auto setup = [&] {
+        r.start();
+        auto *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+        vp->first = 0, vp->n = 1, vp->v[0][2] = vp->v[0][3] = 64;
+        auto *va = r.put<CgRecVattr>(CG_REC_VATTR);
+        va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+        auto *vsb = r.put<CgRecVstream>(CG_REC_VSTREAM);
+        vsb->first = 0, vsb->n = 1, vsb->stride[0] = 16;
+        auto *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+        vb->first = 0, vb->n = 1, vb->r[0] = {A(0), sizeof verts};
+        auto *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = prog, pr->stages = 1 | 2;
+        auto *ub = r.put<CgRecBuf>(CG_REC_UBO);
+        ub->stage = CG_STAGE_FS, ub->index = 0, ub->r = {A(256), 256};
+    };
+    auto targets = [&](const CgImage &d) {
+        auto *t = r.put<CgRecTargets>(CG_REC_TARGETS);
+        t->ncolor = 1, t->has_color[0] = 1, t->color[0] = d, t->color_view[0] = view;
+    };
+    // Seed first as clean while leaving second dirty so import_images_pending stays active.
+    setup();
+    targets(before);
+    draw();
+    cg::Batch seed_stats{};
+    T_EQ_U64(execute_records(be, bt, 1, programs, &seed_stats, true), 0);
+
+    // Mark second dirty, record an unrelated write on the same pool on draw 1, then widen that pool's written span
+    // over A(256) on draw 2 in the same command part without bumping import_write_epoch. Draw 3 must not reuse
+    // clean_views and must observe slot+1 (0x82).
+    memset(reinterpret_cast<void *>(second.addr), 0x82, second.size);
+    cg::vk_img_mark_storage(v, second.addr, second.size, cg::TEX_CPU_MARK);
+    setup();
+    targets(before);
+    draw();
+    draw();
+    targets(after);
+    draw();
+    static cg::Vk *device;
+    static PFN_vkCmdDraw real_draw;
+    static PFN_vkCmdEndRendering real_end;
+    static uint32_t draws;
+    static bool filled;
+    static uint64_t epoch_before, gen_before;
+    device = v, draws = 0, filled = false, epoch_before = 0, gen_before = 0;
+    real_draw = cg::vkCmdDraw;
+    real_end = cg::vkCmdEndRendering;
+    cg::vkCmdDraw = +[](VkCommandBuffer cb, uint32_t vertices, uint32_t instances,
+                        uint32_t first_v, uint32_t first_instance) {
+        real_draw(cb, vertices, instances, first_v, first_instance);
+        if (++draws == 1) {
+            cg::vk_mem_import_written(device, &device->pools[0], A(4 * 65536), 16, true);
+            epoch_before = device->import_write_epoch;
+            gen_before = device->import_write_gen;
+        }
+    };
+    cg::vkCmdEndRendering = +[](VkCommandBuffer cb) {
+        real_end(cb);
+        if (!filled && draws == 2) {
+            filled = true;
+            VkMemoryBarrier2 war = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                    0, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0};
+            VkDependencyInfo war_di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &war};
+            cg::vkCmdPipelineBarrier2(cb, &war_di);
+            cg::vkCmdFillBuffer(cb, device->pools[0].buf, 256, 4, slot + 1);
+            VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                   VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                   VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
+            VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &mb};
+            cg::vkCmdPipelineBarrier2(cb, &di);
+            cg::vk_mem_import_written(device, &device->pools[0], A(256), 4, true);
+            T_EQ_U64(device->import_write_epoch, epoch_before);
+            T_CHECK(device->import_write_gen > gen_before);
+        }
+    };
+    cg::Batch stats{};
+    const uint64_t skipped = execute_records(be, bt, 2, programs, &stats, true);
+    cg::vkCmdDraw = real_draw;
+    cg::vkCmdEndRendering = real_end;
+    T_CHECK(filled);
+    T_EQ_U64(draws, 3);
+    T_EQ_U64(skipped, 0);
+    T_EQ_U64(stats.import_frame[cg::IF_VIEW_UNKNOWN], 1);
+    const CgRegion pixel{32, 32, 0, 1, 1, 1};
+    uint8_t rgba[4]{};
+    T_CHECK(cg::vk_img_read(v, &before, &view, &pixel, rgba, 4, 4));
+    T_EQ_U64(rgba[0], 0x41);
+    T_CHECK(cg::vk_img_read(v, &after, &view, &pixel, rgba, 4, 4));
+    T_EQ_U64(rgba[0], 0x82);
+
+    // 2. Ownership writeback into guest backing (e.g., from LOAD attachment preparation of an unpooled alias
+    // whose owner's writer was already submitted) must invalidate clean_views via import_write_gen even with
+    // no recording flush, no pool_dirty_gen change, and no import_write_epoch change.
+    const uint64_t ubo_page = A(IMG_OFF + 6 * 65536);
+    CgImage h_owner = image(), h_att = image();
+    h_owner.addr = h_att.addr = ubo_page;
+    h_owner.width = h_owner.height = h_att.width = h_att.height = 16;
+    h_owner.stride = h_att.stride = 64;
+    h_owner.size = h_owner.layer_size = h_att.size = h_att.layer_size = 1024;
+    h_att.format = 0x99;   // unpooled alias sharing ubo_page
+    memset(reinterpret_cast<void *>(uintptr_t(ubo_page)), 0, h_owner.size);
+    const uint32_t next_slot = slot + 1;
+    memcpy(reinterpret_cast<void *>(uintptr_t(ubo_page)), &next_slot, sizeof next_slot);
+    cg::Img *im_h_owner = cg::vk_img_get(v, &h_owner, 0);
+    cg::Img *im_h_att = cg::vk_img_get(v, &h_att, 0);
+    T_CHECK(im_h_owner && im_h_att);
+    if (im_h_owner && im_h_att) {
+        // Upload h_owner (containing next_slot in pixel 0) and h_att in a completed prior batch.
+        cg::vk_cmd_begin(v);
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im_h_owner));
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im_h_att));
+        T_EQ_U64(cg::vk_cmd_submit(v, 3, true), VK_SUCCESS);
+        T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+        im_h_owner->wb_fence = 3;
+
+        // Place clean `slot` in guest ubo_page and dirty `second` (slot+1) with 0x93.
+        // Disable eager sweep and use a no-op host.written so `first` stays clean (priming clean_views
+        // on Pass 1 without cutting) while `second` stays dirty across Pass 2 with pool_dirty_gen unchanged.
+        v->eager_ready_images = false;
+        v->host.written = [](void *, uint64_t, uint64_t, uint64_t *, uint64_t) -> uint64_t { return 0; };
+        memcpy(reinterpret_cast<void *>(uintptr_t(ubo_page)), &slot, sizeof slot);
+        memset(reinterpret_cast<void *>(second.addr), 0x93, second.size);
+        cg::vk_img_mark_storage(v, second.addr, second.size, cg::TEX_CPU_MARK);
+
+        r.start();
+        auto *vp2 = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+        vp2->first = 0, vp2->n = 1, vp2->v[0][2] = vp2->v[0][3] = 64;
+        auto *va2 = r.put<CgRecVattr>(CG_REC_VATTR);
+        va2->first = 0, va2->n = 1, va2->a[0] = CgVattr{0x2e, 0, 0};
+        auto *vsb2 = r.put<CgRecVstream>(CG_REC_VSTREAM);
+        vsb2->first = 0, vsb2->n = 1, vsb2->stride[0] = 16;
+        auto *vb2 = r.put<CgRecVbuf>(CG_REC_VBUF);
+        vb2->first = 0, vb2->n = 1, vb2->r[0] = {A(0), sizeof verts};
+        auto *pr2 = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr2->program = prog, pr2->stages = 1 | 2;
+        auto *ub2 = r.put<CgRecBuf>(CG_REC_UBO);
+        ub2->stage = CG_STAGE_FS, ub2->index = 0, ub2->r = {ubo_page, 256};
+        targets(before);
+        draw();   // primes clean_views with clean `slot` (0x41) while `second` (slot+1) is dirty
+        targets(h_att);   // Pass 2: LOAD unpooled h_att -> prepares h_att -> writes next_slot to ubo_page!
+        auto *sc2 = r.put<CgRecScissors>(CG_REC_SCISSORS);
+        sc2->first = 0, sc2->n = 1, sc2->r[0][0] = 8, sc2->r[0][1] = 8, sc2->r[0][2] = 4, sc2->r[0][3] = 4;
+        auto *cl2 = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+        cl2->slot = 0, cl2->mask = 0xf;
+        targets(after);   // Pass 3: same program & UBO, must NOT reuse clean_views -> samples updated second (0x93)!
+        auto *sc3 = r.put<CgRecScissors>(CG_REC_SCISSORS);
+        sc3->first = 0, sc3->n = 1, sc3->r[0][0] = 0, sc3->r[0][1] = 0, sc3->r[0][2] = 64, sc3->r[0][3] = 64;
+        draw();
+
+        static cg::Img *hook_owner;
+        static uint64_t flush_before, dirty_before, epoch_b, wgen_b, flush_at_p2, dirty_at_p2;
+        static uint32_t p2_w;
+        static bool armed_wb, check_p2;
+        static PFN_vkCmdBeginRendering real_begin;
+        hook_owner = im_h_owner;
+        armed_wb = true, check_p2 = false, p2_w = 0;
+        real_end = cg::vkCmdEndRendering;
+        real_begin = cg::vkCmdBeginRendering;
+        cg::vkCmdEndRendering = +[](VkCommandBuffer cb) {
+            real_end(cb);
+            if (armed_wb) {
+                armed_wb = false;
+                check_p2 = true;
+                flush_before = device->flush_gen;
+                dirty_before = device->pool_dirty_gen;
+                epoch_b = device->import_write_epoch;
+                wgen_b = device->import_write_gen;
+                cg::vk_img_gpu_wrote(device, hook_owner, 0);
+                // Keep the owner's writer in the already-submitted batch (fence 3) so write_owned_storage
+                // completes without cutting/flushing the current recording batch.
+                hook_owner->wb_fence = 3;
+                if (hook_owner->owned && !hook_owner->owned->empty()) hook_owner->owned->back().fence = 3;
+            }
+        };
+        cg::vkCmdBeginRendering = +[](VkCommandBuffer cb, const VkRenderingInfo *info) {
+            if (check_p2) {
+                check_p2 = false;
+                flush_at_p2 = device->flush_gen;
+                dirty_at_p2 = device->pool_dirty_gen;
+                p2_w = info->renderArea.extent.width;
+            }
+            real_begin(cb, info);
+        };
+        cg::Batch wb_stats{};
+        const uint64_t wb_skipped = execute_records(be, bt, 4, programs, &wb_stats, true);
+        cg::vkCmdEndRendering = real_end;
+        cg::vkCmdBeginRendering = real_begin;
+        T_CHECK(!armed_wb && !check_p2);
+        T_EQ_U64(wb_skipped, 0);
+        T_EQ_U64(p2_w, 16);
+        T_EQ_U64(wb_stats.import_frame[cg::IF_VIEW_CHECKS], 2);
+        T_EQ_U64(wb_stats.import_frame[cg::IF_VIEW_UNKNOWN], 0);
+        T_EQ_U64(wb_stats.import_frame[cg::IF_VIEW_DIRTY], 1);
+        T_EQ_U64(flush_at_p2, flush_before);
+        T_EQ_U64(dirty_at_p2, dirty_before);
+        T_EQ_U64(v->import_write_epoch, epoch_b);
+        T_CHECK(v->import_write_gen > wgen_b);
+        T_CHECK(cg::vk_img_read(v, &after, &view, &pixel, rgba, 4, 4));
+        T_EQ_U64(rgba[0], 0x93);
+    }
     cg::programs_stop(programs);
     cg::programs_free(programs);
     be->destroy(v);
@@ -4457,6 +4743,150 @@ void desc_set_fallback_test() {
         for (int ch = 0; ch < 4; ch++) T_EQ_U64(px[ch], cols[s][ch]);
     }
     printf("t_core_vk: set 0 full pushes, deltas and allocated sets match\n");
+}
+
+PFN_vkCmdSetBlendConstants original_blend_constants;
+PFN_vkCmdSetColorBlendEquationEXT original_blend_equation;
+unsigned blend_constant_calls, blend_equation_calls;
+
+VKAPI_ATTR void VKAPI_CALL track_blend_constants(VkCommandBuffer cb, const float value[4]) {
+    ++blend_constant_calls;
+    original_blend_constants(cb, value);
+}
+
+VKAPI_ATTR void VKAPI_CALL track_blend_equation(VkCommandBuffer cb, uint32_t first, uint32_t count,
+                                                const VkColorBlendEquationEXT *equations) {
+    ++blend_equation_calls;
+    original_blend_equation(cb, first, count, equations);
+}
+
+void import_set0_banks_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1, cfg.sync_pipelines = 1;
+    const CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED || !cg::vkCmdPushDescriptorSetKHR) {
+        puts("t_core_vk: IMPORT set 0 banks skipped (requires host import and push descriptors)");
+        be->destroy(v);
+        return;
+    }
+    v->strict_import = v->fast_descriptor_inputs = v->import_stats = true;
+    cg::ProgramsConfig pc{};
+    pc.sync = 1, pc.build = be->program_build, pc.release = be->program_release, pc.be_self = v;
+    auto *programs = cg::programs_new(pc);
+    be->set_programs(v, programs);
+    Sph vh(CG_SHADER_VERTEX), ph(CG_SHADER_FRAGMENT);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    ph.b[0x18] = 0x55, ph.b[0x48] |= 0xf;
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {ldc(0, 3, 0, 0), ldc(1, 3, 4, 0), ldc(2, 5, 0, 0), ldc(3, 4, 0, 0)});
+    const CgStageCode code[] = {code_of(CG_STAGE_VS, vs), code_of(CG_STAGE_FS, fs)};
+    const uint32_t program = cg::programs_add(programs, code, 2);
+    auto *p = cg::programs_get(programs, program);
+    if (!cg::programs_ready(programs, p, 1)) {
+        T_CHECK(false);
+        cg::programs_free(programs);
+        be->destroy(v);
+        return;
+    }
+    const auto *vp = static_cast<const cg::VkProg *>(p->be);
+    if (vp->use_desc_set) {
+        puts("t_core_vk: IMPORT set 0 banks skipped (program uses allocated descriptors)");
+        cg::programs_free(programs);
+        be->destroy(v);
+        return;
+    }
+
+    const float verts[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    const float red[2] = {1, 0}, green[2] = {0, 1}, blue = 0.5f;
+    memcpy(mem, verts, sizeof verts);
+    memcpy(mem + 4096, red, sizeof red), memcpy(mem + 8192, green, sizeof green);
+    memcpy(mem + 12288, &blue, sizeof blue);
+    cg::Bindless bt;
+    static uint8_t pixels[2][64 * 64 * 4];
+    for (unsigned delta : {0u, 1u}) {
+        v->push_set0_delta = delta != 0;
+        r.start();
+        targets();
+        auto *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = program, pr->stages = 1 | 2;
+        auto *viewports = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+        viewports->n = 1, viewports->v[0][2] = 64, viewports->v[0][3] = 64;
+        auto *va = r.put<CgRecVattr>(CG_REC_VATTR);
+        va->n = 1, va->a[0] = {0x2e, 0, 0};
+        auto *streams = r.put<CgRecVstream>(CG_REC_VSTREAM);
+        streams->n = 1, streams->stride[0] = sizeof verts[0];
+        auto *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+        vb->n = 1, vb->r[0] = {A(0), sizeof verts};
+        auto ubo = [&](int bank, uint64_t off) {
+            auto *u = r.put<CgRecBuf>(CG_REC_UBO);
+            u->stage = CG_STAGE_FS, u->index = bank - 3, u->r = {A(off), 16};
+        };
+        auto alpha = [&](float value) {
+            auto *k = r.put<CgRecConst>(CG_REC_CONST, 16);
+            k->stage = CG_STAGE_FS, k->bank = 4, k->size = 16;
+            memcpy(k + 1, &value, sizeof value);
+        };
+        ubo(5, 12288), alpha(1);
+        r.put<CgRecBlendColor>(CG_REC_BLEND_COLOR)->rgba[0] = 0;
+        auto *initial_blend = r.put<CgRecState>(CG_REC_STATE);
+        initial_blend->kind = CG_STATE_BLEND;
+        initial_blend->v[1] = 2;
+        for (int column = 0; column < 4; ++column) {
+            auto *scissor = r.put<CgRecScissors>(CG_REC_SCISSORS);
+            scissor->n = 1;
+            scissor->r[0][0] = column * 16, scissor->r[0][2] = 16, scissor->r[0][3] = 64;
+            if (column == 0) ubo(3, 4096);
+            if (column == 1) {
+                ubo(3, 8192);
+                r.put<CgRecBlendColor>(CG_REC_BLEND_COLOR)->rgba[0] = 0.5f;
+            }
+            if (column == 2) {
+                alpha(0.5f);
+                auto *blend = r.put<CgRecState>(CG_REC_STATE);
+                blend->kind = CG_STATE_BLEND, blend->v[1] = 0x61;
+            }
+            if (column == 3) ubo(3, 4096);
+            draw();
+        }
+        original_push_set = cg::vkCmdPushDescriptorSetKHR;
+        original_blend_constants = cg::vkCmdSetBlendConstants;
+        original_blend_equation = cg::vkCmdSetColorBlendEquationEXT;
+        graphics_push_sizes.clear();
+        blend_constant_calls = blend_equation_calls = 0;
+        cg::vkCmdPushDescriptorSetKHR = track_graphics_push;
+        cg::vkCmdSetBlendConstants = track_blend_constants;
+        if (original_blend_equation) cg::vkCmdSetColorBlendEquationEXT = track_blend_equation;
+        cg::Batch stats{};
+        T_EQ_U64(execute_records(be, bt, delta + 1, programs, &stats, true), 0);
+        cg::vkCmdPushDescriptorSetKHR = original_push_set;
+        cg::vkCmdSetBlendConstants = original_blend_constants;
+        cg::vkCmdSetColorBlendEquationEXT = original_blend_equation;
+        T_EQ_U64(blend_constant_calls, 2);
+        if (original_blend_equation && !(v->statics & cg::PS_BLEND)) T_EQ_U64(blend_equation_calls, 2);
+        T_CHECK(graphics_push_sizes == (delta ? std::vector<uint32_t>{3, 1, 1, 1} : std::vector<uint32_t>{3, 3, 3, 3}));
+        T_CHECK(stats.import_frame[cg::IF_MEM_UPLOAD] > 0);
+        T_CHECK(stats.import_frame[cg::IF_BATCH_TAIL] > 0);
+        CgImage target = image();
+        CgView view = whole();
+        CgRegion region{0, 0, 0, 64, 64, 1};
+        T_CHECK(be->read_image(v, &target, &view, &region, pixels[delta], 256, sizeof pixels[delta]));
+    }
+    T_CHECK(!memcmp(pixels[0], pixels[1], sizeof pixels[0]));
+    for (int col = 0; col < 4; ++col) {
+        const uint8_t *px = pixels[1] + (32 * 64 + col * 16 + 8) * 4;
+        T_EQ_U64(px[0], col == 0 || col == 3 ? 255 : 0);
+        T_EQ_U64(px[1], col == 1 || col == 2 ? 255 : 0);
+        T_EQ_U64(px[2], 128);
+        T_EQ_U64(px[3], col < 2 ? 255 : 128);
+    }
+    cg::programs_free(programs);
+    be->destroy(v);
 }
 
 // Lazy pool materialization: a texture-only pool tracks CPU image writes without backing a VkBuffer, and a lazy
@@ -10834,6 +11264,7 @@ int main(int argc, char **argv) {
     const bool bounds = shader_bounds && atoi(shader_bounds) != 0;
     if (!import_only) {
         vertex_binding_test();
+        pool_mru_idle_test();
         pool_replay_test();
     }
     setvbuf(stdout, nullptr, _IONBF, 0);   // (a run that hangs still shows how far it got)
@@ -10892,7 +11323,9 @@ int main(int argc, char **argv) {
         handles_case(0, 0, pixels, &passes, &splits, true);
         import_descriptor_pool_hint_test();
         import_descriptor_coverage_test();
+        import_set0_banks_test();
         import_handle_readback_test();
+        import_clean_views_same_part_write_test();
         import_eager_ready_sweep_test();
         import_fast_texel_writes_test();
         import_bc_writeback_full_extent_test();
@@ -11006,6 +11439,7 @@ int main(int argc, char **argv) {
     split_batch_test();
     suballoc_and_evict_test();
     desc_set_fallback_test();
+    import_set0_banks_test();
     lazy_pool_test();
     set_env("CG_VK_LAZY_POOLS", "0");   // (the eager copies: made at pool_add)
     lazy_pool_test();

@@ -146,7 +146,6 @@ bool pool_apply(Vk *v, uint32_t s) {
     Vk::PoolSet &ps = v->pool_sets[s];
     const uint64_t end = pool_log_end(v);
     if (ps.applied < end) {
-        if (!v->pool_targeted_drain && vk_submit_drain(v) != VK_SUCCESS) return false;
         Batch *const stats = v->batch && v->batch->profile_import ? v->batch : nullptr;
         const uint64_t replay_start = stats ? plat_now_ns() : 0;
         // Only each element's last write: an earlier one may name a view destroyed since (its image went, and the
@@ -190,7 +189,8 @@ bool pool_apply(Vk *v, uint32_t s) {
                 }
                 pending.push_back(&l);
             }
-            std::sort(pending.begin(), pending.end(), [](const auto *a, const auto *b) { return a->key() < b->key(); });
+            if (pending.size() > 1)
+                std::sort(pending.begin(), pending.end(), [](const auto *a, const auto *b) { return a->key() < b->key(); });
             ii.reserve(pending.size());
             bv.reserve(pending.size());
             for (const auto *entry : pending) {
@@ -228,7 +228,8 @@ bool pool_apply(Vk *v, uint32_t s) {
         }
         if (!out.empty()) {
             // Serialize with queued driver work that references this copy.
-            if (v->pool_targeted_drain && vk_submit_drain_pool(v, ps) != VK_SUCCESS) return false;
+            const VkResult drained = v->pool_targeted_drain ? vk_submit_drain_pool(v, ps) : vk_submit_drain(v);
+            if (drained != VK_SUCCESS) return false;
             const uint64_t start = stats || submit_profile_enabled ? plat_now_ns() : 0;
             vkUpdateDescriptorSets(v->dev, (uint32_t)out.size(), out.data(), 0, nullptr);
             if (start) {
@@ -249,9 +250,12 @@ bool pool_apply(Vk *v, uint32_t s) {
     // A descriptor version used earlier in the current batch has no submitted fence yet.
     if (end - lo > POOL_LOG_MAX &&
         std::none_of(v->pool_sets.begin(), v->pool_sets.end(), [v](const auto &set) { return set.fence > v->submitted; })) {
+        uint64_t done = 0;
+        if (v->submitted && vk_sync_failed(v, vk_timeline_poll(v->dev, v->timeline, &done))) return false;
         for (uint32_t k = 0; k < (uint32_t)v->pool_sets.size(); k++)
             if (k != s && v->pool_sets[k].applied < end) {
-                if (vk_wait(v, v->pool_sets[k].fence, "descriptor_log_catchup") != VK_SUCCESS ||
+                const uint64_t fence = v->pool_sets[k].fence;
+                if ((fence > done && vk_wait(v, fence, "descriptor_log_catchup", done) != VK_SUCCESS) ||
                     !pool_apply(v, k)) return false;
             }
         lo = end;
@@ -512,12 +516,13 @@ void vk_pool_queue_dirty(Vk *v, const Img *im) {
         for (uint32_t id : im->pool_slots) v->pool_dirty_images.insert(id);
         if (!im->pool_slots.empty()) v->import_images_pending = true;
         ++v->pool_dirty_gen;
+        ++v->pool_dirty_add_gen;
     }
 }
 
 void vk_pool_clear_dirty(Vk *v, const Img *im) {
     if (v->strict_import && !v->pool_dirty_images.empty())
-        for (uint32_t id : im->pool_slots) v->pool_dirty_images.erase(id);
+        for (uint32_t id : im->pool_slots) v->pool_dirty_gen += v->pool_dirty_images.erase(id);
 }
 
 static void pool_unlink_image(Vk *v, uint32_t id) {
@@ -528,7 +533,7 @@ static void pool_unlink_image(Vk *v, uint32_t id) {
         auto it = std::find(slots.begin(), slots.end(), id);
         *it = slots.back();
         slots.pop_back();
-        v->pool_dirty_images.erase(id);
+        v->pool_dirty_gen += v->pool_dirty_images.erase(id);
     }
     vk_img_set_pool_ref(v, im, -1);
     v->pool_img[id] = nullptr;
@@ -553,7 +558,7 @@ static void pool_reset_slot(Vk *v, uint32_t id, PoolWrites &wr) {
 
 // A table entry's identity: its image and view (never 0, which stands for the stand-ins)
 static uint64_t pool_entry_key(const TexEntry *t) {
-    uint64_t h = cg_image_key(&t->img) ^ 0x9e3779b97f4a7c15ull;
+    uint64_t h = t->key ^ 0x9e3779b97f4a7c15ull;
     const uint8_t *b = (const uint8_t *)&t->view;
     for (size_t i = 0; i < offsetof(CgView, pad_); i++) h = (h ^ b[i]) * 0x100000001b3ull;
     return h ? h : 1;
@@ -662,6 +667,7 @@ static void pool_texture_views(Vk *v, VkCommandBuffer cb, const TexEntry *t, uin
             v->pool_dirty_images.insert(id);
             v->import_images_pending = true;
             ++v->pool_dirty_gen;
+            ++v->pool_dirty_add_gen;
         }
     }
     // Initial registration installs the view. Its consumer prepares the image before access.
@@ -714,24 +720,42 @@ static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint64_t 
     v->pool_live_bindings[id] = live;
 }
 
+uint32_t vk_pool_update_copy(const std::vector<Vk::PoolSet> &sets, uint32_t current, uint64_t batch, uint64_t done) {
+    auto idle = [batch, done](const Vk::PoolSet &set) {
+        return set.fence <= done && (!batch || set.fence != batch);
+    };
+    if (idle(sets[current])) return current;
+    const uint32_t copies = (uint32_t)sets.size();
+    uint32_t oldest = (current + 1) % copies, freshest = copies;
+    for (uint32_t i = 1; i < copies; ++i) {
+        const uint32_t at = (current + i) % copies;
+        const auto &q = sets[at];
+        if (q.fence < sets[oldest].fence) oldest = at;
+        if (!idle(q)) continue;
+        if (freshest == copies || q.applied > sets[freshest].applied ||
+            (q.applied == sets[freshest].applied && q.fence < sets[freshest].fence))
+            freshest = at;
+    }
+    return freshest == copies ? oldest : freshest;
+}
+
 static bool pool_wait_update(Vk *v, VkCommandBuffer *recording = nullptr) {
     if (vk_submit_terminal(v)) return false;
-    const uint64_t batch = v->strict_import && v->batch ? v->batch->fence : 0;
+    const uint64_t batch = v->batch ? v->batch->fence : 0;
     const bool current_reader = batch && v->pool_sets[v->pool_cur].fence == batch;
     if (!current_reader && !v->submitted && !v->seq_submitted) return true;
     v->wait_why = Vk::WAIT_POOL;
-    if (v->pool_sets.size() > 1) {   // the next copy (after its batches: by then, normally, long done)
-        const uint32_t copies = (uint32_t)v->pool_sets.size();
-        uint32_t next = (v->pool_cur + 1) % copies;
+    if (v->pool_sets.size() > 1) {
         uint64_t done = 0;
         const VkResult status = vk_timeline_poll(v->dev, v->timeline, &done);
         if (vk_sync_failed(v, status)) {
             v->wait_why = Vk::WAIT_OTHER;
             return false;
         }
-        for (uint32_t i = 2; i < copies && v->pool_sets[next].fence > done; i++) {
-            const uint32_t candidate = (v->pool_cur + i) % copies;
-            if (v->pool_sets[candidate].fence < v->pool_sets[next].fence) next = candidate;
+        const uint32_t next = vk_pool_update_copy(v->pool_sets, v->pool_cur, batch, done);
+        if (next == v->pool_cur) {
+            v->wait_why = Vk::WAIT_OTHER;
+            return true;
         }
         if (batch && v->pool_sets[next].fence == batch) {
             // The batch cannot complete until recording ends. Retire its recorded readers by part instead.
@@ -781,7 +805,10 @@ static void sweep_ready_dirty_images(Vk *v, VkCommandBuffer cb, bool allow_specu
         const uint32_t id = *it;
         Img *im = v->pool_img[id];
         if (im->dirty) vk_img_prepare_ready(v, cb, im, &budget, allow_speculative_detile, &detiles);
-        if (!im->dirty) it = pending.erase(it);
+        if (!im->dirty) {
+            it = pending.erase(it);
+            ++v->pool_dirty_gen;
+        }
         else ++it;
     }
     detiles.finish(v, cb);
@@ -919,7 +946,10 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt, const std::vector<uin
                     const uint32_t id = *it;
                     Img *im = v->pool_img[id];
                     if (im->dirty) prepare_slot(id, im);
-                    if (!im->dirty) it = pending.erase(it);
+                    if (!im->dirty) {
+                        it = pending.erase(it);
+                        ++v->pool_dirty_gen;
+                    }
                     else ++it;
                 }
             };
@@ -1105,6 +1135,7 @@ void vk_pool_free(Vk *v) {
     v->pool_replay_profile = {};
     v->pool_img.clear();
     v->pool_live_slots.clear();
+    if (!v->pool_dirty_images.empty()) ++v->pool_dirty_gen;
     v->pool_dirty_images.clear();
     v->pool_writable_texels.clear();
     v->import_writable_texels.clear();

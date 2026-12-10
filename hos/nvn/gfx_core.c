@@ -420,6 +420,21 @@ static uint32_t bound_program(CgCore *c, int compute) {
 static CgRecWriter w;
 static uint8_t *arena;
 static size_t arena_cap;
+static size_t *walk_transfers;
+static size_t walk_transfer_count, walk_transfer_cap;
+
+static inline void walk_transfer(uint32_t op, size_t offset) {
+    if (!(op - CG_REC_UPDATE <= CG_REC_CLEAR_IMAGE - CG_REC_UPDATE || op == CG_REC_UPSCALE)) return;
+    if (walk_transfer_count == walk_transfer_cap) {
+        if (walk_transfer_cap > SIZE_MAX / (2 * sizeof *walk_transfers))
+            rt_fatal("gfx: too many transfer records");
+        const size_t cap = walk_transfer_cap ? walk_transfer_cap * 2 : 32;
+        size_t *grown = realloc(walk_transfers, cap * sizeof *grown);
+        if (!grown) rt_fatal("gfx: out of memory for transfer offsets");
+        walk_transfers = grown, walk_transfer_cap = cap;
+    }
+    walk_transfers[walk_transfer_count++] = offset;
+}
 // submit_mu guards the committed carry state and the walk counters.
 typedef struct CarryState CarryState;
 static CarryState *walk_carry, *dedup_carry;
@@ -463,13 +478,20 @@ static void arena_reserve(size_t extra) {
     w.cap = arena_cap;
 }
 
-static inline void *walk_put(uint32_t op, size_t payload) {
+static inline void *walk_put_impl(uint32_t op, size_t payload, int raw) {
     const size_t need = (sizeof(CgRecHdr) + payload + 7) & ~(size_t)7;
     if (need > w.cap - w.used) arena_reserve(need);
-    void *p = cg_rec_put(&w, op, payload);
-    if (walk_profile > 0 && p) walk_count((const CgRecHdr *)p - 1);
+    const size_t offset = w.used;
+    void *p = raw ? cg_rec_put_raw(&w, op, payload) : cg_rec_put(&w, op, payload);
+    if (p) {
+        walk_transfer(op, offset);
+        if (walk_profile > 0) walk_count((const CgRecHdr *)p - 1);
+    }
     return p;
 }
+
+static inline void *walk_put(uint32_t op, size_t payload) { return walk_put_impl(op, payload, 0); }
+static inline void *walk_put_raw(uint32_t op, size_t payload) { return walk_put_impl(op, payload, 1); }
 
 static void carry_record(CarryState *state, const CgRecHdr *h);
 
@@ -584,9 +606,10 @@ static uint32_t cs_roots[NVN2_ROOT_TABLES][NVN2_ROOT_WORDS];
 #define BANK2_BYTES (0x20 + 8 * CG_MAX_TEX)
 
 static void put_bank2(int stage) {
-    CgRecConst *r = walk_put(CG_REC_CONST, sizeof *r + BANK2_BYTES);   // (zeroed)
+    CgRecConst *r = walk_put_raw(CG_REC_CONST, sizeof *r + BANK2_BYTES);
     if (!r) return;
-    r->stage = stage, r->bank = 2, r->size = BANK2_BYTES;
+    r->stage = stage, r->bank = 2, r->size = BANK2_BYTES, r->pad_ = 0;
+    memset(r + 1, 0, 0x20);
     for (int i = 0; i < CG_MAX_TEX; i++) memcpy((uint8_t *)(r + 1) + 0x20 + 8 * i, &slot_tex[stage][i], 8);
     carry_emitted(r);
 }
@@ -605,9 +628,9 @@ static int put_c0(const int32_t dispatch[3]) {
         return 0;
     }
     uint32_t size = (l.end + 15) & ~15u;
-    CgRecConst *r = walk_put(CG_REC_CONST, sizeof *r + size);
+    CgRecConst *r = walk_put_raw(CG_REC_CONST, sizeof *r + size);
     if (!r) return 0;
-    r->stage = CG_STAGE_CS, r->bank = 0, r->size = size;
+    r->stage = CG_STAGE_CS, r->bank = 0, r->size = size, r->pad_ = 0;
     Nvn2C0Input in = {{(uint32_t)dispatch[0], (uint32_t)dispatch[1], (uint32_t)dispatch[2]},
                       (const uint32_t (*)[NVN2_ROOT_WORDS])cs_roots, cs_ubo, cs_ssbo, slot_tex[CG_STAGE_CS], cs_septex,
                       cs_samp, slot_img[CG_STAGE_CS]};
@@ -633,12 +656,12 @@ static void put_graphics_c0(void) {
     for (int st = 0; st < CG_STAGES; st++) {
         if (!(GFX_GRAPHICS_STAGES >> st & 1) || !(gfx_c0_dirty >> st & 1) || !bound_stage[st].present) continue;
         const uint32_t size = st >= GFX_C0_STAGE_TASK ? GFX_C0_BYTES : GFX_C0_GRAPHICS_BYTES;   // (task, mesh: 0x670.. tables)
-        CgRecConst *r = walk_put(CG_REC_CONST, sizeof *r + size);
+        CgRecConst *r = walk_put_raw(CG_REC_CONST, sizeof *r + size);
         if (!r) return;
         gfx_c0_dirty &= ~(1u << st);
         gfx_c0_fill(bank, st, gfx_ssbo[st], none, zero, 0, NULL, NULL, gfx_samples,
                     hos_game.generation == HOS_SWITCH2 ? 2 : 1);
-        r->stage = st, r->bank = 0, r->size = size;
+        r->stage = st, r->bank = 0, r->size = size, r->pad_ = 0;
         memcpy(r + 1, bank, size);
     }
 }
@@ -656,10 +679,10 @@ static void put_graphics_push(void) {
     for (int st = 0; st < CG_STAGES; st++) {
         if (!(gfx_push_dirty >> st & 1) || !bound_stage[st].present) continue;
         const uint32_t size = gfx_push_blocks * GFX_PUSH_BLOCK;
-        CgRecConst *r = walk_put(CG_REC_CONST, sizeof *r + size);
+        CgRecConst *r = walk_put_raw(CG_REC_CONST, sizeof *r + size);
         if (!r) return;
         gfx_push_dirty &= ~(1u << st);
-        r->stage = st, r->bank = GFX_PUSH_BANK, r->size = size;
+        r->stage = st, r->bank = GFX_PUSH_BANK, r->size = size, r->pad_ = 0;
         memcpy(r + 1, gfx_push, size);
     }
 }
@@ -667,6 +690,7 @@ static void put_graphics_push(void) {
 static int64_t copy_row_stride, copy_img_stride;   // SetCopyRowStride / SetCopyImageStride, in command order
 
 #define PUT(op, T) ((T *)walk_put((op), sizeof(T)))
+#define PUT_RAW(op, T) ((T *)walk_put_raw((op), sizeof(T)))
 
 static void *cpu_addr(uint64_t addr, uint64_t size) {
     if (size && nvn_gpu_only(addr) && core) {   // a virtual pool's page mapped to a CPU-visible physical pool's
@@ -770,7 +794,7 @@ static int carry_range_matches(const uint8_t *before, const uint8_t *values, int
 }
 
 static inline void emit_state(uint32_t op, const void *value, size_t size) {
-    void *r = walk_put(op, size);
+    void *r = walk_put_raw(op, size);
     if (r) memcpy(r, value, size);
     carry_emitted(r);
 }
@@ -782,9 +806,10 @@ static inline void emit_range(uint32_t op, int32_t first, int32_t n, int capacit
     if (mask && (valid & mask) == mask &&
         carry_range_matches((const uint8_t *)bound + (size_t)first * element, values, n, element, stride)) return;
 
-    int32_t *r = walk_put(op, offset + (size_t)n * element);
+    int32_t *r = walk_put_raw(op, offset + (size_t)n * element);
     if (!r) return;
     r[0] = first, r[1] = n;
+    if (offset > 2 * sizeof *r) memset(r + 2, 0, offset - 2 * sizeof *r);
     uint8_t *tail = (uint8_t *)r + offset;
     if (element == stride) memcpy(tail, values, (size_t)n * element);
     else for (int i = 0; i < n; i++) memcpy(tail + (size_t)i * element, (const uint8_t *)values + (size_t)i * stride, element);
@@ -802,7 +827,21 @@ static inline void emit_range(uint32_t op, int32_t first, int32_t n, int capacit
                offsetof(T, tail), sizeof(((T *)0)->tail[0]), (values), (stride), \
                dedup_carry ? dedup_carry->field.tail : NULL, dedup_carry ? (valid) : 0)
 
+static struct {
+    uint8_t bytes[sizeof(((p_bind_state *)0)->bytes)];
+    int valid;
+} raw_state[15];   // eight blend targets and seven other state packet kinds
+
 static void state_record(const p_bind_state *s) {
+    static const size_t sizes[] = {sizeof(blend_st), sizeof(color_st), sizeof(chmask_st), sizeof(ms_st),
+                                   sizeof(poly_st), sizeof(ds_st), sizeof(float), sizeof(float)};
+    if (dedup_carry && (unsigned)s->kind < sizeof sizes / sizeof sizes[0]) {
+        const unsigned slot = s->kind ? 7 + s->kind : s->bytes[0] & 7;
+        const size_t size = sizes[s->kind];
+        if (raw_state[slot].valid && !memcmp(raw_state[slot].bytes, s->bytes, size)) return;
+        memcpy(raw_state[slot].bytes, s->bytes, size);
+        raw_state[slot].valid = 1;
+    }
     CgRecState value = {0}, *r = &value;
     switch (s->kind) {
     case 0: {
@@ -1065,14 +1104,25 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
         case OP_BIND_VATTR: {
             const p_bind_vattr *s = a;
             if (s->n < 0 || s->n > CG_MAX_VERTEX) break;
+            const uint32_t mask = carry_mask(s->first, s->n, CG_MAX_VERTEX);
+            if (dedup_carry && mask && (dedup_carry->va_valid & mask) == mask) {
+                int i = 0;
+                for (; i < s->n; ++i) {
+                    va_st v;
+                    memcpy(&v, &s->st[i], sizeof v);
+                    const CgVattr *old = &dedup_carry->va.a[s->first + i];
+                    if (old->format != v.fmt || old->offset != v.offset || old->stream != v.stream) break;
+                }
+                if (i == s->n) break;
+            }
             CgVattr attrs[CG_MAX_VERTEX];
             for (int i = 0; i < s->n; i++) {
                 va_st v;
                 memcpy(&v, &s->st[i], sizeof v);
                 attrs[i] = (CgVattr){v.fmt, v.offset, v.stream};
             }
-            EMIT_RANGE(CG_REC_VATTR, va, CgRecVattr, a, s->first, s->n, attrs, sizeof attrs[0],
-                       dedup_carry->va_valid);
+            emit_range(CG_REC_VATTR, s->first, s->n, CG_MAX_VERTEX, offsetof(CgRecVattr, a),
+                       sizeof attrs[0], attrs, sizeof attrs[0], NULL, 0);
             break;
         }
         case OP_BIND_VSTREAM: {
@@ -1203,7 +1253,7 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             put_graphics_c0();
             put_graphics_push();
             const p_draw *s = a;
-            CgRecDraw *r = PUT(CG_REC_DRAW, CgRecDraw);
+            CgRecDraw *r = PUT_RAW(CG_REC_DRAW, CgRecDraw);
             if (r) *r = (CgRecDraw){s->prim, s->first, s->count, s->base_instance, s->instances ? s->instances : 1, 0};
             break;
         }
@@ -1211,7 +1261,7 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             put_graphics_c0();
             put_graphics_push();
             const p_draw_idx *s = a;
-            CgRecDrawIdx *r = PUT(CG_REC_DRAW_IDX, CgRecDrawIdx);
+            CgRecDrawIdx *r = PUT_RAW(CG_REC_DRAW_IDX, CgRecDrawIdx);
             if (r)
                 *r = (CgRecDrawIdx){s->prim, s->itype, s->count, s->base_vertex, s->base_instance,
                                     s->instances ? s->instances : 1, s->ibuf};
@@ -1221,7 +1271,7 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             put_graphics_c0();
             put_graphics_push();
             const p_draw_idx_ind *s = a;
-            CgRecDrawIdxInd *r = PUT(CG_REC_DRAW_IDX_IND, CgRecDrawIdxInd);
+            CgRecDrawIdxInd *r = PUT_RAW(CG_REC_DRAW_IDX_IND, CgRecDrawIdxInd);
             if (r) *r = (CgRecDrawIdxInd){s->prim, s->itype, s->ibuf, s->ind};
             break;
         }
@@ -1229,7 +1279,7 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             put_graphics_c0();
             put_graphics_push();
             const p_draw_indirect *s = a;
-            CgRecDrawIndirect *r = PUT(CG_REC_DRAW_INDIRECT, CgRecDrawIndirect);
+            CgRecDrawIndirect *r = PUT_RAW(CG_REC_DRAW_INDIRECT, CgRecDrawIndirect);
             if (r) *r = (CgRecDrawIndirect){s->prim, s->itype, s->draws, s->stride, s->ibuf, s->ind, s->count};
             break;
         }
@@ -1237,7 +1287,7 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
             put_graphics_c0();
             put_graphics_push();
             const p_draw_mesh *s = a;
-            CgRecDrawMesh *r = PUT(CG_REC_DRAW_MESH, CgRecDrawMesh);
+            CgRecDrawMesh *r = PUT_RAW(CG_REC_DRAW_MESH, CgRecDrawMesh);
             if (r) *r = (CgRecDrawMesh){s->kind, s->x, s->y, s->z, s->draws, s->stride, s->ind, s->count};
             break;
         }
@@ -1267,7 +1317,7 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
         case OP_UPDATE_UB: {
             const p_update_ub *s = a;
             walk_wrote(s->dst, s->size);
-            CgRecUpdate *r = walk_put(CG_REC_UPDATE, sizeof *r + s->size);
+            CgRecUpdate *r = walk_put_raw(CG_REC_UPDATE, sizeof *r + s->size);
             if (r) r->dst = s->dst, r->size = s->size, memcpy(r + 1, s->data, s->size);
             fx_add(OP_UPDATE_UB, s, sizeof *s, s->data, s->size);   // (kept with no GPU only: fx_cpu_transfers)
             break;
@@ -1279,7 +1329,7 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
                 break;
             }
             walk_wrote(s->dst, s->size);
-            CgRecCopyBuf *r = PUT(CG_REC_COPY_BUF, CgRecCopyBuf);
+            CgRecCopyBuf *r = PUT_RAW(CG_REC_COPY_BUF, CgRecCopyBuf);
             if (r) *r = (CgRecCopyBuf){s->src, s->dst, s->size};
             fx_add(OP_COPY_B2B, s, sizeof *s, NULL, 0);
             break;
@@ -1287,8 +1337,8 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
         case OP_CLEAR_BUF: {
             const p_clear_buf *s = a;
             walk_wrote(s->addr, s->size);
-            CgRecFillBuf *r = PUT(CG_REC_FILL_BUF, CgRecFillBuf);
-            if (r) r->dst = s->addr, r->size = s->size, r->value = s->value;
+            CgRecFillBuf *r = PUT_RAW(CG_REC_FILL_BUF, CgRecFillBuf);
+            if (r) r->dst = s->addr, r->size = s->size, r->value = s->value, r->pad_ = 0;
             fx_add(OP_CLEAR_BUF, s, sizeof *s, NULL, 0);
             break;
         }
@@ -1355,12 +1405,12 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
                                            : "no record");
             }
             // The upscaler can emit its own upscaler or copy records through the same writer.
-            if (walk_profile > 0)
-                for (size_t at = start; at < w.used;) {
-                    const CgRecHdr *record = (const CgRecHdr *)(w.buf + at);
-                    walk_count(record);
-                    at += record->size;
-                }
+            for (size_t at = start; at < w.used;) {
+                const CgRecHdr *record = (const CgRecHdr *)(w.buf + at);
+                walk_transfer(record->op, at);
+                if (walk_profile > 0) walk_count(record);
+                at += record->size;
+            }
             break;
         }
         case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: {
@@ -1747,6 +1797,7 @@ static int core_cap_resource_write(const void *key, uint32_t key_len, const void
         CORE_REF(c, 1);
         if (!c) return 0;
         submit_lock(__func__);
+        memset(raw_state, 0, sizeof raw_state);
         int ok = cg_core_restore_image(c, &k.img, k.levels, p, n);
         submit_release(__func__);
         return ok;
@@ -1774,6 +1825,7 @@ static int core_cap_resource_write(const void *key, uint32_t key_len, const void
         submit_release(__func__);
         return 0;
     }
+    memset(raw_state, 0, sizeof raw_state);
     carry_walk(copy, n, walk_profile_enabled() ? &walk_counts.restored : NULL);
     carry->has_prog[0] = carry->has_prog[1] = 0;
     uint64_t ticket = cg_core_submit(c, recs, bytes, 1);
@@ -1830,6 +1882,8 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     resolution_frame = frame % RESOLUTION_SAMPLE_PERIOD == 0 ? frame : 0;
     walk_carry = track_carry ? carry : NULL;
     dedup_carry = track_carry && dedup_state ? carry : NULL;
+    if (!dedup_carry) memset(raw_state, 0, sizeof raw_state);
+    walk_transfer_count = 0;
     if (profile_walk) memset(&walk_attempt, 0, sizeof walk_attempt);
     w = (CgRecWriter){arena, arena_cap, 0, 0};
     fx_reset();
@@ -1855,7 +1909,8 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     HITCH("encode_begin", __func__, bytes[0], 0);
     const uint64_t t_core = t_lock || stats ? plat_now_ns() : 0;
     cg_core_queue_observers(c, queue_observers);
-    uint64_t f = cg_core_submit_at(c, recs, bytes, 1, profile ? t_lock : 0);
+    const size_t *offsets[] = {walk_transfers};
+    uint64_t f = cg_core_submit_at_hint(c, recs, bytes, 1, profile ? t_lock : 0, offsets, &walk_transfer_count);
     HITCH("encode_end", __func__, bytes[0], f);
     const uint64_t t_end = perf || stats ? plat_now_ns() : 0;
     if (resolution_frame) resolution_scan(owned, bytes[0]);
@@ -2898,6 +2953,10 @@ static void core_exit_release(void) {
         fx_discard();
         __atomic_store_n(&core, NULL, __ATOMIC_RELEASE);
         memset(carry, 0, sizeof *carry);
+        memset(raw_state, 0, sizeof raw_state);
+        free(walk_transfers);
+        walk_transfers = NULL;
+        walk_transfer_count = walk_transfer_cap = 0;
         last_graphics_combo.core = NULL;
         nvn_hm_clear(&combos, NULL);
         cg_core_destroy(c);

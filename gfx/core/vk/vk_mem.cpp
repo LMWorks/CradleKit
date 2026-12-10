@@ -2566,6 +2566,7 @@ void vk_mem_import_written(Vk *v, const PoolBuf *p, uint64_t addr, uint64_t size
     ImportDetailScope timing(sample ? batch : nullptr, IF_WRITE_RECORD);
     const uint64_t seq = v->seq_submitted + 1;
     v->import_write_seq = seq;
+    ++v->import_write_gen;
     uint64_t &writer = p ? p->import_write_seq : v->import_global_write_seq;
     if (writer != seq) {
         ++v->import_write_epoch;

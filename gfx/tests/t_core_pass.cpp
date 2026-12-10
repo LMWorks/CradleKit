@@ -1277,6 +1277,224 @@ void split_virtual_target_ordering() {
     }
 }
 
+void raw_record_writer() {
+    alignas(8) uint8_t plain[64], raw[64];
+    for (size_t payload = 16; payload < 24; ++payload) {
+        memset(plain, 0x5a, sizeof plain);
+        memset(raw, 0x5a, sizeof raw);
+        CgRecWriter a{plain, 32, 0, 0}, b{raw, 32, 0, 0};
+        auto *x = static_cast<uint8_t *>(cg_rec_put(&a, CG_REC_UPDATE, payload));
+        auto *y = static_cast<uint8_t *>(cg_rec_put_raw(&b, CG_REC_UPDATE, payload));
+        T_CHECK(x && y);
+        for (size_t i = 0; i < payload; ++i) {
+            T_EQ_U64(x[i], 0);
+            T_EQ_U64(y[i], 0x5a);
+            x[i] = y[i] = uint8_t(i);
+        }
+        T_EQ_U64(a.used, b.used);
+        T_CHECK(!memcmp(plain, raw, sizeof raw));
+        T_CHECK(!cg_rec_put(&a, CG_REC_END, 8) && !cg_rec_put_raw(&b, CG_REC_END, 8));
+        T_CHECK(!cg_rec_put(&a, CG_REC_END, 0) && !cg_rec_put_raw(&b, CG_REC_END, 0));
+        T_EQ_U64(a.need, b.need);
+        T_EQ_U64(a.used, b.used);
+    }
+}
+
+void transfer_hints() {
+    const CgImage target = image(RT, 64, 64);
+    for (int mode = 0; mode < 5; ++mode) {
+        start();
+        program(2);
+        targets(&target);
+        vertex_setup(CPU_AT, 256, 16);
+        ubo(UB, 256);
+        draw();
+        const size_t first = w.used;
+        if (mode) update(UB + 16, 16);
+        draw();
+        const size_t second = w.used;
+        if (mode) update(TEX, 16);
+        draw();
+        cg_rec_end(&w);
+        const size_t split = w.used;
+        const size_t third = w.used - split;
+        if (mode >= 2) update(CPU_AT + 16, 16);
+        draw();
+        cg_rec_end(&w);
+        const void *recs[] = {buf, buf + split};
+        size_t bytes[] = {split, w.used - split};
+        const int count = mode >= 2 ? 2 : 1;
+        const size_t offsets0[] = {first, mode == 3 ? split : second};
+        const size_t offsets1[] = {third};
+        const size_t *offsets[] = {offsets0, offsets1};
+        const size_t counts[] = {mode ? 2u : 0u, 1};
+        VirtMap virt;
+        std::vector<std::vector<uint64_t>> resolved;
+        BuildEnv env{};
+        env.bt = &bt, env.progs = progs, env.nprogs = std::size(progs);
+        env.skip_feedback_count = 1;
+        env.scratch_lo = SCR, env.scratch_hi = SCR + SCR_BYTES;
+        if (mode == 4) {
+            // One virtual update expands to two records, shifting every later offset.
+            virt.pool_add(UB, 64, CG_POOL_VIRTUAL);
+            virt.map({UB, UB + 0x10000, 24});
+            virt.map({UB + 24, UB + 0x20000, 40});
+            VirtStats stats{};
+            virt_resolve_recs(virt, recs, bytes, count, &resolved, &stats);
+            T_EQ_U64(stats.records_split, 1);
+            T_CHECK(recs[0] != buf);
+            env.virt = &virt;
+        }
+        Schedule scanned, hinted;
+        BuildState a, b;
+        build_passes(env, &a, recs, bytes, count, &scanned);
+        env.transfer_offsets = offsets, env.transfer_counts = counts;
+        build_passes(env, &b, recs, bytes, count, &hinted);
+        T_EQ_U64(scanned.transfers, hinted.transfers);
+        T_EQ_U64(scanned.hoisted, hinted.hoisted);
+        T_EQ_U64(scanned.splits_dep, hinted.splits_dep);
+        T_EQ_U64(scanned.versions, hinted.versions);
+        T_EQ_U64(scanned.draws, hinted.draws);
+        T_EQ_U64(scanned.passes.size(), hinted.passes.size());
+        T_CHECK(scanned.query_draws == hinted.query_draws);
+        T_EQ_U64(scanned.items.size(), hinted.items.size());
+        for (size_t i = 0; i < std::min(scanned.items.size(), hinted.items.size()); ++i) {
+            const auto &x = scanned.items[i], &y = hinted.items[i];
+            T_EQ_U64(x.kind, y.kind);
+            T_EQ_U64(x.pass, y.pass);
+            T_EQ_U64(x.vertex_streams, y.vertex_streams);
+            T_EQ_U64(x.end_reason, y.end_reason);
+            if (x.rec && y.rec) T_CHECK(x.rec->size == y.rec->size && !memcmp(x.rec, y.rec, x.rec->size));
+            else T_CHECK(x.rec == y.rec);
+        }
+    }
+    // A truncated trailing transfer record must not be read past the recording byte bound.
+    start();
+    targets(&target);
+    draw();
+    const size_t cut_off = w.used;
+    update(UB + 16, 16);
+    const size_t full_used = w.used;
+    const void *trunc_recs[] = {buf};
+    const size_t trunc_bytes[] = {full_used - 4};
+    const size_t trunc_offsets0[] = {cut_off};
+    const size_t *trunc_offsets[] = {trunc_offsets0};
+    const size_t trunc_counts[] = {1};
+    BuildEnv trunc_env{};
+    trunc_env.bt = &bt, trunc_env.progs = progs, trunc_env.nprogs = std::size(progs);
+    trunc_env.skip_feedback_count = 1;
+    Schedule trunc_scanned, trunc_hinted;
+    BuildState ta, tb;
+    build_passes(trunc_env, &ta, trunc_recs, trunc_bytes, 1, &trunc_scanned);
+    trunc_env.transfer_offsets = trunc_offsets, trunc_env.transfer_counts = trunc_counts;
+    build_passes(trunc_env, &tb, trunc_recs, trunc_bytes, 1, &trunc_hinted);
+    T_EQ_U64(trunc_scanned.draws, 1);
+    T_EQ_U64(trunc_scanned.transfers, 0);
+    T_EQ_U64(trunc_hinted.draws, 1);
+    T_EQ_U64(trunc_hinted.transfers, 0);
+
+    // An UPDATE whose declared inline byte count exceeds its record size must be rejected with and without hints.
+    start();
+    targets(&target);
+    draw();
+    const size_t bad_off = w.used;
+    auto *bad = static_cast<CgRecUpdate *>(cg_rec_put(&w, CG_REC_UPDATE, sizeof(CgRecUpdate) + 8));
+    bad->dst = UB + 16, bad->size = 64;
+    cg_rec_end(&w);
+    const void *bad_recs[] = {buf};
+    const size_t bad_bytes[] = {w.used};
+    const size_t bad_offsets0[] = {bad_off};
+    const size_t *bad_offsets[] = {bad_offsets0};
+    BuildEnv bad_env{};
+    bad_env.bt = &bt, bad_env.progs = progs, bad_env.nprogs = std::size(progs);
+    bad_env.skip_feedback_count = 1;
+    Schedule bad_scanned, bad_hinted;
+    BuildState ba, bb;
+    build_passes(bad_env, &ba, bad_recs, bad_bytes, 1, &bad_scanned);
+    bad_env.transfer_offsets = bad_offsets, bad_env.transfer_counts = trunc_counts;
+    build_passes(bad_env, &bb, bad_recs, bad_bytes, 1, &bad_hinted);
+    T_EQ_U64(bad_scanned.draws, 1);
+    T_EQ_U64(bad_scanned.transfers, 0);
+    T_EQ_U64(bad_hinted.draws, 1);
+    T_EQ_U64(bad_hinted.transfers, 0);
+}
+
+void cached_uniform_words() {
+    struct Input {
+        uint8_t bytes[64] = {};
+        unsigned lookups = 0;
+    } input;
+    const auto addr = reinterpret_cast<uint64_t>(input.bytes);
+    const CgImage target = image(RT, 64, 64);
+    uint32_t id = 65;
+    memcpy(input.bytes, &id, sizeof id);
+    memcpy(input.bytes + 32, &id, sizeof id);
+    start();
+    program(3);
+    targets(&target);
+    ubo(addr, 16);
+    draw(), draw();
+    update(addr, 4);
+    draw();
+    ubo(addr + 32, 16);
+    draw();
+    cg_rec_end(&w);
+    const void *recs[] = {buf};
+    const size_t sizes[] = {w.used};
+    BuildEnv env{};
+    env.bt = &bt, env.progs = progs, env.nprogs = std::size(progs);
+    env.no_version = 1, env.cpu_user = &input;
+    env.cpu_bytes = [](void *user, uint64_t a, uint64_t size) -> const uint8_t * {
+        const auto &m = *static_cast<Input *>(user);
+        const uint64_t off = a - reinterpret_cast<uint64_t>(m.bytes);
+        return off < sizeof m.bytes && size <= sizeof m.bytes - off ? m.bytes + off : nullptr;
+    };
+    BuildState a, b;
+    Schedule uncached, cached;
+    build_passes(env, &a, recs, sizes, 1, &uncached);
+    env.cpu_handle_range = [](void *user, uint64_t a, uint64_t size, CgRange &range) {
+        auto &m = *static_cast<Input *>(user);
+        ++m.lookups;
+        const uint64_t off = a - reinterpret_cast<uint64_t>(m.bytes);
+        if (off >= sizeof m.bytes || size > sizeof m.bytes - off) return false;
+        range = {reinterpret_cast<uint64_t>(m.bytes), sizeof m.bytes};
+        return true;
+    };
+    build_passes(env, &b, recs, sizes, 1, &cached);
+    T_EQ_U64(cached.handle_draws, 3);
+    T_EQ_U64(cached.handle_unknown, 1);
+    T_EQ_U64(cached.handle_draws, uncached.handle_draws);
+    T_EQ_U64(cached.handle_unknown, uncached.handle_unknown);
+    T_EQ_U64(cached.splits_dep, uncached.splits_dep);
+    T_EQ_U64(cached.items.size(), uncached.items.size());
+    T_EQ_U64(input.lookups, 1);
+}
+
+void cached_vertex_streams_and_targets() {
+    const CgImage images[] = {image(RT, 64, 64), image(RT2, 32, 32), image(TEX, 16, 16), image(UB, 8, 8)};
+    start();
+    program(2);
+    vertex_setup(CPU_AT, 256, 16);
+    for (int i : {0, 1, 2, 3, 0}) {
+        targets(&images[i]), draw();
+        targets(nullptr);
+        targets(&images[i]), draw();
+    }
+    auto *attr = static_cast<CgRecVattr *>(cg_rec_put(&w, CG_REC_VATTR, sizeof(CgRecVattr)));
+    attr->first = 0, attr->n = 1, attr->a[0] = {0x25, 4, 1};
+    draw();
+    auto *binding = static_cast<CgRecVbuf *>(cg_rec_put(&w, CG_REC_VBUF, sizeof(CgRecVbuf)));
+    binding->first = 1, binding->n = 1, binding->r[0] = {CPU_AT + 512, 256};
+    draw();
+    const auto schedule = run(0, 0, 0, 0, 0, 0, 1);
+    T_EQ_U64(schedule.passes.size(), 5);
+    T_EQ_U64(schedule.target_merges, 5);
+    std::vector<uint32_t> streams;
+    for (const Item &it : schedule.items)
+        if (it.kind == IT_REC && it.rec->op == CG_REC_DRAW) streams.push_back(it.vertex_streams);
+    T_CHECK(streams == (std::vector<uint32_t>{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 2}));
+}
+
 int main(void) {
     memset(&prog, 0, sizeof prog);
     prog.ready = 1;
@@ -1298,6 +1516,10 @@ int main(void) {
     rule1_rebind();
     rule1_change();
     late_transfer();
+    transfer_hints();
+    cached_vertex_streams_and_targets();
+    cached_uniform_words();
+    raw_record_writer();
     rule2_hoist();
     unknown_vertex_input();
     buffer_image_slice_hazards();

@@ -5,17 +5,32 @@
 
 #include "cradlegfx/core.h"
 
-void *cg_rec_put(CgRecWriter *w, uint32_t op, size_t payload) {
-    size_t sz = (sizeof(CgRecHdr) + payload + 7) & ~(size_t)7;
-    int failed = w->need != w->used || w->used + sz > w->cap;   // full once: stays failed, need keeps counting
-    w->need += sz;
+template<bool Raw>
+static void *rec_put(CgRecWriter *w, uint32_t op, size_t payload) {
+    constexpr size_t max_payload = (UINT32_MAX & ~size_t(7)) - sizeof(CgRecHdr);
+    if (payload > max_payload) {
+        w->need = SIZE_MAX;
+        return nullptr;
+    }
+    const size_t sz = (sizeof(CgRecHdr) + payload + 7) & ~(size_t)7;
+    const bool failed = w->need != w->used || w->used > w->cap || sz > w->cap - w->used;   // full once: stays failed, need keeps counting
+    w->need = sz > SIZE_MAX - w->need ? SIZE_MAX : w->need + sz;
     if (failed) return nullptr;
     CgRecHdr *h = (CgRecHdr *)(w->buf + w->used);
     h->op = op, h->size = (uint32_t)sz;
-    memset(h + 1, 0, sz - sizeof *h);
+    if constexpr (Raw) {
+        const size_t padding = sz - sizeof *h - payload;
+        if (padding) memset((uint8_t *)(h + 1) + payload, 0, padding);
+    } else {
+        memset(h + 1, 0, sz - sizeof *h);
+    }
     w->used += sz;
     return h + 1;
 }
+
+void *cg_rec_put(CgRecWriter *w, uint32_t op, size_t payload) { return rec_put<false>(w, op, payload); }
+
+void *cg_rec_put_raw(CgRecWriter *w, uint32_t op, size_t payload) { return rec_put<true>(w, op, payload); }
 
 void cg_rec_end(CgRecWriter *w) { cg_rec_put(w, CG_REC_END, 0); }
 
@@ -76,41 +91,51 @@ static bool active_prefix_valid(const CgRecHdr *h, E (T::*tail)[N], size_t offse
             h->size >= sizeof *h + offset + (size_t)r->n * sizeof((r->*tail)[0]));
 }
 
+namespace cg {
+size_t rec_min_payload(uint32_t op) { return min_payload[op]; }
+
+bool rec_record_valid(const CgRecHdr *h, size_t avail) {
+    if (avail < sizeof(CgRecHdr) || h->size < sizeof *h || h->size % 8 || h->size > avail || h->op >= CG_REC_OP_COUNT)
+        return false;
+    if (h->size < sizeof *h + min_payload[h->op]) return false;
+    switch (h->op) {
+    case CG_REC_VIEWPORTS:
+        if (!active_prefix_valid(h, &CgRecViewports::v, offsetof(CgRecViewports, v))) return false;
+        break;
+    case CG_REC_SCISSORS:
+        if (!active_prefix_valid(h, &CgRecScissors::r, offsetof(CgRecScissors, r))) return false;
+        break;
+    case CG_REC_DEPTH_RANGES:
+        if (!active_prefix_valid(h, &CgRecDepthRanges::r, offsetof(CgRecDepthRanges, r))) return false;
+        break;
+    case CG_REC_VATTR:
+        if (!active_prefix_valid(h, &CgRecVattr::a, offsetof(CgRecVattr, a))) return false;
+        break;
+    case CG_REC_VBUF:
+        if (!active_prefix_valid(h, &CgRecVbuf::r, offsetof(CgRecVbuf, r))) return false;
+        break;
+    default: break;
+    }
+    if (h->op == CG_REC_UPDATE) {
+        const CgRecUpdate *u = (const CgRecUpdate *)(h + 1);
+        if (u->size > h->size - sizeof *h - sizeof *u) return false;
+    }
+    if (h->op == CG_REC_CONST) {
+        const CgRecConst *k = (const CgRecConst *)(h + 1);
+        if (k->size > h->size - sizeof *h - sizeof *k || k->size > CG_CONST_MAX || k->stage < 0 ||
+            k->stage >= CG_STAGES || k->bank < 0 || k->bank >= 18)
+            return false;
+    }
+    return true;
+}
+}
+
 int cg_rec_valid(const void *rec, size_t bytes) {
     const uint8_t *p = (const uint8_t *)rec, *end = p + bytes;
     if ((uintptr_t)p % 8) return 0;
     while (p + sizeof(CgRecHdr) <= end) {
         const CgRecHdr *h = (const CgRecHdr *)p;
-        if (h->size < sizeof *h || h->size % 8 || h->size > (size_t)(end - p) || h->op >= CG_REC_OP_COUNT) return 0;
-        if (h->size < sizeof *h + min_payload[h->op]) return 0;
-        switch (h->op) {
-        case CG_REC_VIEWPORTS:
-            if (!active_prefix_valid(h, &CgRecViewports::v, offsetof(CgRecViewports, v))) return 0;
-            break;
-        case CG_REC_SCISSORS:
-            if (!active_prefix_valid(h, &CgRecScissors::r, offsetof(CgRecScissors, r))) return 0;
-            break;
-        case CG_REC_DEPTH_RANGES:
-            if (!active_prefix_valid(h, &CgRecDepthRanges::r, offsetof(CgRecDepthRanges, r))) return 0;
-            break;
-        case CG_REC_VATTR:
-            if (!active_prefix_valid(h, &CgRecVattr::a, offsetof(CgRecVattr, a))) return 0;
-            break;
-        case CG_REC_VBUF:
-            if (!active_prefix_valid(h, &CgRecVbuf::r, offsetof(CgRecVbuf, r))) return 0;
-            break;
-        default: break;
-        }
-        if (h->op == CG_REC_UPDATE) {
-            const CgRecUpdate *u = (const CgRecUpdate *)(h + 1);
-            if (u->size > h->size - sizeof *h - sizeof *u) return 0;
-        }
-        if (h->op == CG_REC_CONST) {
-            const CgRecConst *k = (const CgRecConst *)(h + 1);
-            if (k->size > h->size - sizeof *h - sizeof *k || k->size > CG_CONST_MAX || k->stage < 0 ||
-                k->stage >= CG_STAGES || k->bank < 0 || k->bank >= 18)
-                return 0;
-        }
+        if (!cg::rec_record_valid(h, (size_t)(end - p))) return 0;
         if (h->op == CG_REC_END) return 1;
         p += h->size;
     }

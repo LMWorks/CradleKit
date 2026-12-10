@@ -249,6 +249,8 @@ typedef struct CgRecUpscale {
 // (the writer then keeps failing and cg_rec_bytes says how much it needed).
 typedef struct CgRecWriter { uint8_t *buf; size_t cap, used, need; } CgRecWriter;
 void *cg_rec_put(CgRecWriter *w, uint32_t op, size_t payload);
+// The caller initializes every payload byte. Alignment padding is still zeroed.
+void *cg_rec_put_raw(CgRecWriter *w, uint32_t op, size_t payload);
 void cg_rec_end(CgRecWriter *w);   // CG_REC_END
 // Checks a recording: every size in range and aligned, ops known, END last. 1 when valid.
 int cg_rec_valid(const void *rec, size_t bytes);
@@ -477,6 +479,10 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes,
 enum { CG_QUEUE_EVENT = 1, CG_QUEUE_REPORT = 2 };
 void cg_core_queue_observers(CgCore *c, unsigned effects);
 uint64_t cg_core_submit_at(CgCore *c, const void *const *recs, const size_t *bytes, int n, uint64_t admission_ns);
+// Optional complete, ascending byte offsets of the transfer records in each recording.
+// Each array has n entries. A recording with zero transfers may have a NULL offsets entry.
+uint64_t cg_core_submit_at_hint(CgCore *c, const void *const *recs, const size_t *bytes, int n, uint64_t admission_ns,
+                                const size_t *const *transfer_offsets, const size_t *transfer_counts);
 // A nonzero ticket can fail individually, even if a later ticket completes. Zero asks about terminal failure.
 int cg_core_fence_failed(CgCore *c, uint64_t value);
 #ifndef __PROSPERO__

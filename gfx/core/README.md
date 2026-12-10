@@ -283,9 +283,10 @@ The sampled pipeline scope covers compact lookups. The legacy per-lookup
 wall-time total covers full lookups.
 
 `CG_VK_PUSH_SET0_DELTA` defaults to 1. For graphics push descriptors, set 0 updates keep
-matching single-buffer bindings within a command buffer and pipeline layout. The encoder resolves payloads
-and stages data before comparing them. On PS5 it builds Vulkan writes only for
-the surviving bindings and reuses validated guest uniform buffer ranges. The submit profile reports the
+matching single-buffer bindings within a command buffer and pipeline layout. Strict IMPORT retains unchanged
+uniform banks across stage updates and reuses inline slices for the life of the command buffer.
+Storage descriptors still read the current 12 bytes after the required visibility checks. The encoder can
+reuse the decoded target for identical bytes while the pool registrations stay unchanged. The submit profile reports the
 original push count and write count alongside `set0_pushes_emitted` and `set0_push_writes_emitted`.
 Set the switch to 0 to record full updates.
 
@@ -484,6 +485,9 @@ Set `CG_VK_IMPORT_STATS=1` (default off) for periodic import and CPU wait totals
 use `CG_CORE_SUBMIT_PROFILE=1` as well to enable diagnostic pool-use estimation and per-pool totals.
 Reporting frames include the submit front half and its pass builder, present acquisition and queue
 issue, eviction scan and drain, and an estimate of time outside the named encode scopes.
+The `core: import encode split` line reports sampled pipeline, descriptor, dynamic state, draw command,
+and input fetch costs. It also reports full memory upload time excluding mark collection and the
+command-buffer tail before submission.
 The `core: import pool` line reports dirty and changed texture and sampler IDs, descriptor elements
 replayed, unique and emitted, and time preparing views, replay CPU work and
 `vkUpdateDescriptorSets`. Sampled record timing includes pipeline and descriptor work, draw commands,

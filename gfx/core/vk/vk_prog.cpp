@@ -383,22 +383,11 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
             return res.kind == CG_SHADER_RES_STORAGE && (res.flags & CG_SHADER_RES_WRITTEN);
         });
         const bool analyze_mirror = storage || (r.features & CG_SHADER_F_GLOBAL_MEMORY);
-        if (analyze_mirror || has_readonly) {
-            auto writes = vk_mirror_stage_writes(b);
-            // Require both reflection and complete analysis of the actual selected SPIR-V stage.
-            if (has_readonly && writes.complete) {
-                auto &readonly = vp->readonly_storage[s];
-                for (const auto &res : resources)
-                    if (vk_storage_readonly(res, writes)) readonly.push_back(res.binding);
-                std::sort(readonly.begin(), readonly.end());
-            }
-            if (analyze_mirror) {
-                vp->mirror_global_writes |= writes.physical;
-                vp->mirror_storage_writes |= !writes.bindings.empty();
-                if (v->fast_descriptor_inputs)
-                    for (const auto &entry : writes.bindings) vp->storage_write_mask[s] |= 1ull << (entry.first % 64);
-                vp->mirror_stage[s] = std::move(writes);
-            }
+        MirrorStageWrites writes;
+        if (analyze_mirror || has_readonly) writes = vk_mirror_stage_writes(b);
+        if (analyze_mirror) {
+            vp->mirror_global_writes |= writes.physical;
+            vp->mirror_storage_writes |= !writes.bindings.empty();
         }
         vp->mirror_storage_writes |= storage;
         auto buffer_bank = [](uint32_t bank) { return bank >= 3 && bank - 3 < CG_MAX_UBO; };
@@ -418,10 +407,22 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
         vp->mirror_texel_writes = !vp->mirror_texels.empty();
         nstages++;
         vp->binding_base[s] = base;
+        // Keep pointers into the program's immutable write analysis.
+        if (analyze_mirror) vp->mirror_stage[s] = std::move(writes);
+        const auto &analysis = analyze_mirror ? vp->mirror_stage[s] : writes;
+        auto &metadata = vp->binding_meta[s];
+        metadata.reserve(resources.size());
         uint32_t top = 0;
         for (uint32_t i = 0; i < b.refl->resource_count; i++) {
             const CgShaderResource &r = b.refl->resources[i];
+            VkProg::BindingMeta meta{nullptr, base + r.binding, false, false};
             if (r.kind == CG_SHADER_RES_STORAGE) {
+                meta.readonly = has_readonly && vk_storage_readonly(r, analysis);
+                if (analyze_mirror) {
+                    const auto write = analysis.bindings.find(r.binding);
+                    if (write != analysis.bindings.end()) meta.write = &write->second;
+                }
+                meta.writable = meta.write || (!vp->mirror_stage[s].complete && (r.flags & CG_SHADER_RES_WRITTEN));
                 vp->storage_resources[s].push_back(&r);
                 if (buffer_bank(r.bank)) {
                     vp->cpu_buffer_inputs = true;
@@ -429,7 +430,8 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
                 }
             }
             uint32_t cnt = r.count ? r.count : 1;
-            bl.push_back({base + r.binding, desc_type(r.kind), cnt, (VkShaderStageFlags)stage_bit(s), nullptr});
+            metadata.push_back(meta);
+            bl.push_back({meta.binding, desc_type(r.kind), cnt, (VkShaderStageFlags)stage_bit(s), nullptr});
             if (r.binding + cnt > top) top = r.binding + cnt;
         }
         if ((s == CG_STAGE_VS || s == CG_STAGE_TES || s == CG_STAGE_GS || s == CG_STAGE_MESH) &&

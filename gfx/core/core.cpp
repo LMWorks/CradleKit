@@ -969,7 +969,12 @@ uint64_t cg_core_submit(CgCore *c, const void *const *recs, const size_t *bytes,
 
 void cg_core_queue_observers(CgCore *c, unsigned effects) { c->queue_observers = effects; }
 
-uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *bytes_in, int n, uint64_t admission_ns) {
+uint64_t cg_core_submit_at(CgCore *c, const void *const *recs, const size_t *bytes, int n, uint64_t admission_ns) {
+    return cg_core_submit_at_hint(c, recs, bytes, n, admission_ns, nullptr, nullptr);
+}
+
+uint64_t cg_core_submit_at_hint(CgCore *c, const void *const *recs_in, const size_t *bytes_in, int n, uint64_t admission_ns,
+                                const size_t *const *transfer_offsets, const size_t *transfer_counts) {
     const bool measure = import_stats_enabled && c->total.frames % (uint64_t)c->cfg.log_every == 0;
     const uint64_t start = measure ? plat_now_ns() : 0;
     core_drain_encode(c);
@@ -998,6 +1003,8 @@ uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *
         return setting ? atoi(setting) != 0 : ps5_submit_optimizations;
     }();
     env.skip_feedback_count = skip_feedback_count;
+    env.transfer_offsets = transfer_offsets;
+    env.transfer_counts = transfer_counts;
     if (ps5_submit_optimizations && c->be && c->be->cpu_handle_range) env.cpu_handle_range = cpu_handle_range;
     int slot = c->scratch_slot;
     if (c->scratch) {   // this batch's scratch window, once the batch that had it last is done
@@ -1039,6 +1046,7 @@ uint64_t cg_core_submit_at(CgCore *c, const void *const *recs_in, const size_t *
             c->virt_recs.assign(recs_in, recs_in + n), c->virt_bytes.assign(bytes_in, bytes_in + n);
             virt_resolve_recs(c->virt, c->virt_recs.data(), c->virt_bytes.data(), n, &c->virt_bufs, &c->virt_st);
             recs = c->virt_recs.data(), bytes = c->virt_bytes.data();
+            env.transfer_offsets = nullptr;
             if (!c->virt.runs.empty()) env.virt = &c->virt;
         }
     }
@@ -1473,6 +1481,12 @@ void cg_core_present_requested(CgCore *c, const CgImage *img, const int crop[4],
                      (unsigned long long)m[IF_RECORDS], draw_record / 1e6,
                      fetch_record / 1e6, m[IF_CMD_END] / 1e6, m[IF_QUEUE_LOCK] / 1e6, m[IF_QUEUE_ISSUE] / 1e6,
                      m[IF_RETIRE] / 1e6, m[IF_MARK_DETAIL] / 1e6, m[IF_DIAGNOSTICS] / 1e6, m[IF_IMAGE_DETAIL] / 1e6);
+            core_log(c, "core: import encode split frame %llu: pipeline=%.3f desc-prep=%.3f desc-emit=%.3f "
+                        "dynamic=%.3f draw-cmd=%.3f view-fetch=%.3f storage-fetch=%.3f ms (sampled), "
+                        "mem-upload=%.3f batch-tail=%.3f ms",
+                     (unsigned long long)c->total.frames, m[IF_PIPELINE_RECORD] / 1e6, m[IF_DESC_PREP_RECORD] / 1e6,
+                     m[IF_DESC_EMIT_RECORD] / 1e6, m[IF_DYNAMIC_RECORD] / 1e6, m[IF_DRAW_COMMAND] / 1e6,
+                     m[IF_VIEW_FETCH] / 1e6, m[IF_STORAGE_FETCH] / 1e6, m[IF_MEM_UPLOAD] / 1e6, m[IF_BATCH_TAIL] / 1e6);
             const double scale = m[IF_SAMPLED_RECORDS] ? double(m[IF_RECORDS]) / m[IF_SAMPLED_RECORDS] : 0;
             const double state = m[IF_STATE_SAMPLES]
                 ? double(m[IF_STATE_APPLY]) * m[IF_STATE_RECORDS] / m[IF_STATE_SAMPLES] : 0;
@@ -1481,7 +1495,8 @@ void cg_core_present_requested(CgCore *c, const CgImage *img, const int crop[4],
             const uint64_t exact = m[IF_CMD_END] + m[IF_QUEUE_LOCK] + m[IF_QUEUE_ISSUE] + m[IF_RETIRE] +
                 m[IF_MARK_DETAIL] + m[IF_DIAGNOSTICS] + m[IF_IMAGE_DETAIL] + m[IF_INTERVAL_SORT] +
                 m[IF_INDIRECT_NORMALIZE] + m[IF_EVICT_SCAN] + m[IF_EVICT_DRAIN] + m[IF_ATTACH_PREP] +
-                m[IF_PASS_EDGES] + m[IF_CMD_BEGIN] + m[IF_POOL_VERSION] + m[IF_POOL_DESCRIPTORS];
+                m[IF_PASS_EDGES] + m[IF_CMD_BEGIN] + m[IF_POOL_VERSION] + m[IF_POOL_DESCRIPTORS] +
+                m[IF_MEM_UPLOAD] + m[IF_BATCH_TAIL];
             core_log(c, "core: import frame timing frame=%llu interval=%.3f ms core-front=%.3f ms "
                         "build-passes=%.3f ms (handle-words=%llu draws=%llu unknown=%llu) attach-prepare=%.3f ms "
                         "pass-edges=%.3f state-est=%.3f cmd-begin=%.3f pool-version=%.3f pool-descriptors=%.3f ms "

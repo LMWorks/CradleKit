@@ -2,8 +2,10 @@
 // Offscreen HOS on the real graphics core. Link with the kit, gfx, io and hos
 // libraries, the io link dependencies, lift/rt/excl.c and lift/rt/dispatch.c.
 #include <stdio.h>
+#include <string.h>
 
 #include "cfg.h"
+#include "cradlegfx/core.h"
 #include "cradlehos/hos.h"
 #include "dispatch.h"
 #include "gfx.h"
@@ -35,6 +37,92 @@ static void wait_for_ticket(void *arg) {
 static void release_core(void *arg) {
     (void)arg;
     gfx_core_backend.exit_release();
+}
+
+typedef struct {
+    uint32_t blends, attributes;
+    CgRecState blend;
+    CgVattr attr;
+} CapturedBindings;
+
+static void capture_bindings(void *user, const void *key, uint32_t key_len, const void *data, uint64_t bytes) {
+    if (key_len != sizeof CG_REC_SAVED_KEY - 1 || memcmp(key, CG_REC_SAVED_KEY, key_len)) return;
+    T_CHECK(cg_rec_valid(data, bytes));
+    CapturedBindings *out = user;
+    const uint8_t *p = data;
+    for (size_t offset = 0; offset < bytes;) {
+        const CgRecHdr *h = (const CgRecHdr *)(p + offset);
+        if (h->op == CG_REC_STATE) {
+            const CgRecState *state = (const CgRecState *)(h + 1);
+            if (state->kind == CG_STATE_BLEND && state->v[0] == 3) {
+                out->blend = *state;
+                out->blends++;
+            }
+        } else if (h->op == CG_REC_VATTR) {
+            const CgRecVattr *attrs = (const CgRecVattr *)(h + 1);
+            if (attrs->first <= 2 && attrs->first + attrs->n > 2) {
+                out->attr = attrs->a[2 - attrs->first];
+                out->attributes++;
+            }
+        }
+        offset += h->size;
+    }
+}
+
+static uint64_t test_state_dedup(const GfxBackend *b) {
+    struct {
+        op_hdr begin, blend_hdr;
+        p_bind_state blend;
+        uint32_t pad;
+        op_hdr attr_hdr;
+        p_bind_vattr attr;
+        op_hdr end;
+    } cmds = {
+        {OP_BEGIN, sizeof(op_hdr)}, {OP_BIND_STATE, sizeof(op_hdr) + sizeof(p_bind_state) + 4},
+        {0, {0}}, 0, {OP_BIND_VATTR, sizeof(op_hdr) + sizeof(p_bind_vattr)}, {2, 1, {0}},
+        {OP_END, sizeof(op_hdr)}
+    };
+    const blend_st blend = {.target = 3, .src_rgb = 0x61, .dst_rgb = 1};
+    const va_st attr = {.fmt = NVN_FORMAT_RGBA8, .offset = 12, .stream = 5};
+    memcpy(cmds.blend.bytes, &blend, sizeof blend);
+    memcpy(cmds.attr.st, &attr, sizeof attr);
+    const uint64_t handle = (uintptr_t)&cmds;
+    const uint64_t first = b->submit(&handle, 1, 0);
+    const uint64_t repeated = b->submit(&handle, 1, 0);
+    T_CHECK(first && repeated > first && b->fence_wait(repeated, UINT64_MAX));
+    CapturedBindings before = {0};
+    GfxCapSink sink = {.u = &before, .res = capture_bindings};
+    b->cap_snapshot(&sink);
+    T_EQ_U64(before.blends, 1);
+    T_EQ_U64(before.attributes, 1);
+    T_EQ_U64(before.blend.v[1], blend.src_rgb);
+    T_EQ_U64(before.attr.stream, attr.stream);
+
+    _Alignas(8) uint8_t bytes[128];
+    CgRecWriter writer = {bytes, sizeof bytes, 0, 0};
+    CgRecState *state = cg_rec_put(&writer, CG_REC_STATE, sizeof *state);
+    *state = before.blend;
+    state->v[1] = 2;
+    CgRecVattr *v = cg_rec_put(&writer, CG_REC_VATTR, offsetof(CgRecVattr, a) + sizeof(CgVattr));
+    v->first = 2, v->n = 1, v->a[0] = before.attr, v->a[0].stream = 1;
+    cg_rec_end(&writer);
+    T_CHECK(b->cap_resource_write(CG_REC_SAVED_KEY, sizeof CG_REC_SAVED_KEY - 1, bytes, writer.used));
+    CapturedBindings restored = {0};
+    sink.u = &restored;
+    b->cap_snapshot(&sink);
+    T_EQ_U64(restored.blend.v[1], 2);
+    T_EQ_U64(restored.attr.stream, 1);
+
+    const uint64_t ticket = b->submit(&handle, 1, 0);
+    T_CHECK(ticket && b->fence_wait(ticket, UINT64_MAX));
+    CapturedBindings after = {0};
+    sink.u = &after;
+    b->cap_snapshot(&sink);
+    T_EQ_U64(after.blends, 1);
+    T_EQ_U64(after.attributes, 1);
+    T_CHECK(!memcmp(&after.blend, &before.blend, sizeof after.blend));
+    T_CHECK(!memcmp(&after.attr, &before.attr, sizeof after.attr));
+    return ticket;
 }
 
 int main(void) {
@@ -76,7 +164,8 @@ int main(void) {
     T_EQ_U64(__atomic_load_n(&command_sync.fenced, __ATOMIC_ACQUIRE), SYNC_SIGNALED);
 
     // An unissued ticket has no signal to wake the waiter. Exit must release it.
-    Wait pending = {.ticket = ticket + 1, .result = -1};
+    const uint64_t last = test_state_dedup(b);
+    Wait pending = {.ticket = last + 1, .result = -1};
     plat_event_init(&pending.entered, 1, 0);
     PlatThread *waiter = plat_thread_new(wait_for_ticket, &pending, "test-fence");
     if (!waiter || !plat_event_wait_ns(&pending.entered, 1000000000)) return 1;

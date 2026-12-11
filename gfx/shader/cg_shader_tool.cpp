@@ -154,7 +154,7 @@ bool load(Input& in, std::vector<Stage>& stages, size_t index, std::string& err)
         Stage s;
         s.input = index, s.name = std::move(name), s.control = ctl, s.code = code, s.code_size = bytes;
         // (NVN 2: at most its control section's size; NVN 1: 0, its own length (CgShaderCode.control_size))
-        s.control_size = nvn2_control(ctl) ? std::min<uint32_t>(csize, CG_SHADER_CONTROL_SIZE) : 0;
+        s.control_size = nvn2_control(ctl) ? std::min<uint32_t>(csize, cg_shader_nvn2_control_size(ctl)) : 0;
         stages.push_back(s);
     };
     if (is_dir(in.path)) {

@@ -282,7 +282,7 @@ const char* read_control(const CgShaderCode* c, Control* out) {
     if (magic != kMagic) return "not an NVN control section (magic)";
     if (word_at(c->control, 4) == kNvn2Version) {
         out->generation = 2;
-        out->size = c->control_size ? c->control_size : CG_SHADER_CONTROL_SIZE;
+        out->size = c->control_size ? c->control_size : cg_shader_nvn2_control_size(c->control);
         if (out->size < 0xc0 || out->size > CG_SHADER_CONTROL_SIZE) return "control section size out of range";
         out->len = word_at(c->control, 0x38);
         out->c1o = word_at(c->control, 0x40);

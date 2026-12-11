@@ -508,7 +508,9 @@ static int prog_set_shaders(prog_t *o, int n, const NVNshaderData *sd) {
         const int nvn2 = gfx_shader_is_nvn2(ctl);
         uint32_t length = CG_SHADER_NVN1_CONTROL_SIZE;
         if (nvn2) {
-            length = mem_guest_ok((uint64_t)(uintptr_t)ctl, CG_SHADER_CONTROL_SIZE) ? CG_SHADER_CONTROL_SIZE : 0xc0;
+            // (its own size: past a 0xd0 section lies the guest's next object, often a pointer)
+            length = cg_shader_nvn2_control_size(ctl);
+            if (!mem_guest_ok((uint64_t)(uintptr_t)ctl, length)) length = 0xc0;
         } else if (memcmp(ctl + NVN_GEOMETRY_CONTROL_OFFSET, "TKGSMETA", 8)) {
             uint32_t field;
             memcpy(&field, ctl + 0x20, 4);

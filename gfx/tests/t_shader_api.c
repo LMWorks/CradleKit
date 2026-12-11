@@ -715,6 +715,15 @@ int main(void) {
     uint8_t key[32], key2[32];
     T_CHECK(cg_shader_key(&c, key));
     T_CHECK(cg_shader_key(&c, key2) && !memcmp(key, key2, 32));
+    // a 0xd0 section (+0x30): the key leaves out what lies past it; a 0xd8 one keeps its last 8 bytes
+    put32(ctl, 0x30, 0xd0);
+    T_CHECK(cg_shader_key(&c, key));
+    memset(ctl + 0xd0, 0xa5, 8);
+    T_CHECK(cg_shader_key(&c, key2) && !memcmp(key, key2, 32));
+    put32(ctl, 0x30, 0xd8);
+    T_CHECK(cg_shader_key(&c, key2) && memcmp(key, key2, 32));
+    make_compute(ctl, exit_bra, 2, code);
+    T_CHECK(cg_shader_key(&c, key));
 
     CgShaderResult *r = NULL;
     const CgShaderStatus st = cg_shader_translate(&c, NULL, NULL, 0, &r);

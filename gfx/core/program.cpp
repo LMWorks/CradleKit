@@ -73,7 +73,7 @@ static uint32_t u32_at(const std::vector<uint8_t> &v, size_t off) {
 static CgShaderCode shader_code(const StageBin &bin) {
     uint32_t size = (uint32_t)bin.control.size();
     if (u32_at(bin.control, 4) == 0xc9) {
-        size = std::min(size, uint32_t(CG_SHADER_CONTROL_SIZE));
+        if (size > 0x30) size = std::min(size, cg_shader_nvn2_control_size(bin.control.data()));
     } else {
         const uint32_t declared = u32_at(bin.control, 0x20);
         if (declared >= 0x760 && declared < CG_SHADER_NVN1_CONTROL_SIZE) size = std::min(size, declared);

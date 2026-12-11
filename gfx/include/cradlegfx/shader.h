@@ -36,7 +36,7 @@
 extern "C" {
 #endif
 
-#define CG_SHADER_CONTROL_SIZE 0xd8   // an NVN 2 control section, the larger of its two sizes
+#define CG_SHADER_CONTROL_SIZE 0xd8   // an NVN 2 control section's bytes the key and the translation read
 #define CG_SHADER_HEADER_SIZE 0x80    // the program header (SPH) an NVN 2 graphics stage's code area starts with
 #define CG_SHADER_NVN1_CONTROL_SIZE 0x880   // an NVN 1 control section (SDK 10's are 0x850: their +0x20 says so)
 #define CG_SHADER_KEY_SIZE 32
@@ -73,9 +73,19 @@ typedef struct CgShaderCode {
     const uint8_t *code;
     uint32_t code_size;       // bytes readable at code; less than the control section's end is CG_SHADER_TRUNCATED
     uint32_t control_size;    // the control section's bytes as the shader file's stage record gives them. NVN 2: 0xd8,
-                              // or 0xd0 for some of Bananza's; 0 is 0xd8; at least 0xc0. NVN 1: 0 is its own length
-                              // (+0x20 when 0x760..0x87f, else 0x880); 0x760..0x880
+                              // or 0xd0 for some of Bananza's; 0 is its own size (cg_shader_nvn2_control_size); at
+                              // least 0xc0. NVN 1: 0 is its own length (+0x20 when 0x760..0x87f, else 0x880); 0x760..0x880
 } CgShaderCode;
+
+// An NVN 2 control section's size by its +0x30: 0xd0 (some of Bananza's), 0xd8, or larger (Ocarina of Time's and
+// Orbitals': a table of code offsets from 0xe0 on, which nothing here reads, so at most CG_SHADER_CONTROL_SIZE). 0 or
+// out of range is CG_SHADER_CONTROL_SIZE. A fixed 0xd8 read past a 0xd0 section into what follows it in the guest
+// (often a relocated pointer), which made such a stage's key differ from run to run
+static inline uint32_t cg_shader_nvn2_control_size(const uint8_t *control) {
+    const uint32_t size = (uint32_t)control[0x30] | (uint32_t)control[0x31] << 8 | (uint32_t)control[0x32] << 16 |
+                          (uint32_t)control[0x33] << 24;
+    return size >= 0xc0 && size < CG_SHADER_CONTROL_SIZE ? size : CG_SHADER_CONTROL_SIZE;
+}
 
 // Vertex attribute and colour target types (CgShaderStageInfo): what the bound format makes the data
 enum { CG_SHADER_TYPE_FLOAT = 0, CG_SHADER_TYPE_SINT, CG_SHADER_TYPE_UINT, CG_SHADER_TYPE_SSCALED, CG_SHADER_TYPE_USCALED,

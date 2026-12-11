@@ -2769,10 +2769,13 @@ std::span<const Vk::WritableTexelRange> vk_mem_import_texel_ranges(Vk *v) {
             if (size && size <= UINT64_MAX - addr)
                 ranges.push_back({{addr, size}, v->pool_texel_write_buffer[slot]});
         }
-    // Keep the covering buffer so an unrelated pool's CPU reads retain their fast path.
-    std::sort(ranges.begin(), ranges.end(), [](const auto &a, const auto &b) {
-        return a.buffer == b.buffer ? a.physical.addr < b.physical.addr : std::less<VkBuffer>{}(a.buffer, b.buffer);
-    });
+    // Sorted by address once, which is the order every lookup needs. Grouping by buffer first and sorting again
+    // afterwards cost two passes over tens of thousands of slots a frame; neighbours that share a buffer still
+    // merge here, and a pair the old order would have merged and this one leaves apart covers the same bytes in
+    // two entries instead of one. Merging never crosses buffers, so an unrelated pool's CPU reads keep their
+    // fast path either way.
+    std::sort(ranges.begin(), ranges.end(),
+              [](const auto &a, const auto &b) { return a.physical.addr < b.physical.addr; });
     size_t count = 0;
     for (const auto &range : ranges) {
         const auto [addr, size] = range.physical;
@@ -2786,8 +2789,6 @@ std::span<const Vk::WritableTexelRange> vk_mem_import_texel_ranges(Vk *v) {
         ranges[count++] = range;
     }
     ranges.resize(count);
-    if (!std::is_sorted(ranges.begin(), ranges.end(), [](const auto &a, const auto &b) { return a.physical.addr < b.physical.addr; }))
-        std::sort(ranges.begin(), ranges.end(), [](const auto &a, const auto &b) { return a.physical.addr < b.physical.addr; });
     uint64_t max_end = 0;
     for (auto &r : ranges) r.max_end = max_end = std::max(max_end, r.physical.addr + r.physical.size);
     return ranges;

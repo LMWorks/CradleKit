@@ -73,6 +73,10 @@ Queries *qs(Vk *v) {
     }
     return (Queries *)v->queries;
 }
+void sync_query_live(Vk *v) {
+    Queries *q = (Queries *)v->queries;
+    v->query_live = q && q->seg < q->live.size() && q->live[q->seg] ? 1 : 0;
+}
 
 void resolve(Vk *v, Queries *q, uint64_t done) {   // (under q->lock)
     struct Stamp { uint64_t tick, available; };
@@ -179,6 +183,7 @@ VkQueryPool pool_get(Vk *v, std::vector<FreePool> &pools, VkQueryType type, uint
 }   // namespace
 
 void vk_query_batch_begin(Vk *v, const Schedule &s, VkCommandBuffer cb) {
+    v->query_live = 0;
     if (!v->queries && s.query_ops.empty() && !s.timestamp_count) return;
     Queries *q = qs(v);
     const auto &draws = s.query_draws;
@@ -237,6 +242,7 @@ void vk_query_batch_begin(Vk *v, const Schedule &s, VkCommandBuffer cb) {
     plat_mutex_unlock(&q->lock);
     if (q->cur.clock) vkCmdResetQueryPool(cb, q->cur.clock, q->cur.clock_base, s.timestamp_count);
     if (q->cur.qp) vkCmdResetQueryPool(cb, q->cur.qp, 0, q->cur.cap);
+    sync_query_live(v);
 }
 
 void vk_query_op(Vk *v, VkCommandBuffer cb, int op, bool repeat) {
@@ -259,11 +265,12 @@ void vk_query_op(Vk *v, VkCommandBuffer cb, int op, bool repeat) {
     q->started = 1;
     q->cur.ev.push_back(op == CG_COUNTER_RESET ? EV_RESET : EV_REPORT);
     q->reports += op == CG_COUNTER_REPORT;
+    sync_query_live(v);
 }
 
 bool vk_query_draw(Vk *v, VkCommandBuffer cb, int end) {
     Queries *q = (Queries *)v->queries;
-    if (!q || q->seg >= q->live.size() || !q->live[q->seg]) return false;
+    if (!v->query_live) return false;
     if (end) {
         if (!q->active) return false;
         vkCmdEndQuery(cb, q->cur.qp, q->cur.used - 1);
@@ -281,6 +288,7 @@ bool vk_query_draw(Vk *v, VkCommandBuffer cb, int end) {
 }
 
 void vk_query_batch_end(Vk *v, uint64_t fence) {
+    v->query_live = 0;
     Queries *q = (Queries *)v->queries;
     if (!q) return;
     q->live.clear(), q->seg = 0, q->active = 0;
@@ -313,6 +321,7 @@ uint32_t vk_query_results(Vk *v, uint64_t fence, uint64_t *out, uint32_t max) {
 }
 
 void vk_query_free(Vk *v) {   // (the device idle)
+    v->query_live = 0;
     Queries *q = (Queries *)v->queries;
     if (!q) return;
     if (q->reports) vk_log(v, "core: samples-passed counter: %llu reports, %llu unknown", (unsigned long long)q->reports,

@@ -21,7 +21,11 @@ ProgramSummary prog_h; // program 3: NVN 2's way: its fragment stage reads a tex
 ProgramSummary prog_u; // program 4: as 3, with a handle the builder cannot read (computed per draw)
 ProgramSummary prog_c; // program 5: as 1, its pixel stage writing colour target 0 only (its output map)
 ProgramSummary prog_w; // program 6: fragment storage-buffer writes with no unknown textures
-const ProgramSummary *progs[] = {nullptr, &prog, &prog_v, &prog_h, &prog_u, &prog_c, &prog_w};
+ProgramSummary prog_cs; // program 9: ready, compute stage only (no graphics stage: a zero graphics mask)
+ProgramSummary prog_nr; // program 10: as 9 but not ready yet (the builder must assume every graphics read)
+// (programs 7 and 8 have no reflection)
+const ProgramSummary *progs[] = {nullptr, &prog, &prog_v, &prog_h, &prog_u, &prog_c, &prog_w, nullptr, nullptr,
+                                 &prog_cs, &prog_nr};
 alignas(4) uint8_t cpu_mem[4096];  // CPU-visible bytes at CPU_AT (index data)
 const uint64_t CPU_AT = 0x6000000;
 const uint8_t *cpu_bytes(void *user, uint64_t a, uint64_t n) {
@@ -1177,8 +1181,10 @@ void skip_feedback_equivalence() {
     indexed_barrier(RT - 128, CPU_AT, 16, 1, 3, false, 2, nullptr, 1, 0);
     indexed_barrier(UB, CPU_AT, 16, 0, 3, false, 0, nullptr, 1, 0);
     prog_v.st[CG_STAGE_FS].tex_unknown = 1;
+    finalize_program_summary(prog_v);
     indexed_barrier(UB, CPU_AT, 16, 0, 3, false, 2, nullptr, 1, 0);
     prog_v.st[CG_STAGE_FS].tex_unknown = 0;
+    finalize_program_summary(prog_v);
     VirtMap indexed_virt;
     indexed_virt.pool_add(a.addr, a.size, CG_POOL_VIRTUAL);
     indexed_virt.map({a.addr, TEX, 4096});
@@ -1302,6 +1308,7 @@ void readonly_vertex_barrier() {
         for (int scenario = ReadOnly; scenario <= DepthOnly; ++scenario) {
             prog_v.vertex_global_readonly = scenario != Unproven;
             prog_v.st[CG_STAGE_FS].mem_write = scenario == FragmentStore;
+            finalize_program_summary(prog_v);   // (the builder reads the derived flags)
             start();
             auto *ds = (CgRecState *)cg_rec_put(&w, CG_REC_STATE, sizeof(CgRecState));
             *ds = {};
@@ -1628,7 +1635,58 @@ void cached_vertex_streams_and_targets() {
     T_CHECK(streams == expected);
 }
 
+// The derived summary flags keep the builder's predicates: graphics stages (task and mesh too) for stage scans and
+// memory writes, every present stage (compute too) for dynamic and unknown textures; finalizing again resets them.
+// A ready summary with no graphics stage reads nothing through its stages on any of the three draw scans (reads,
+// clear folding, barrier); an unready one is conservative and reads every graphics UBO.
+static void zero_graphics_mask() {
+    CgImage a = image(RT, 64, 64), b = image(RT2, 64, 64);
+    auto fold = [&](uint32_t id, int skip_feedback) {
+        start();
+        program();
+        targets(&a), clear_color(0);
+        targets(&b), ubo(RT, 256), program(id), draw();
+        targets(&a), ubo(UB, 256), program(), draw();
+        return run(0, 0, 0, 0, 0, 0, skip_feedback);
+    };
+    for (int skip_feedback : {0, 1}) {
+        T_EQ_U64(fold(9, skip_feedback).clears_folded, 1);
+        T_EQ_U64(fold(10, skip_feedback).clears_folded, 0);
+    }
+    auto split = [&](uint32_t id) {
+        start();
+        program();
+        targets(&a), draw();
+        barrier();
+        ubo(RT, 256), program(id), draw();
+        return run(0, 0, 0, 0, 0, 0, 1);
+    };
+    T_EQ_U64(split(9).passes.size(), 1);
+    T_EQ_U64(split(10).passes.size(), 2);
+}
+
+static void summary_flags() {
+    ProgramSummary sum{};
+    sum.st[CG_STAGE_VS].present = 1;
+    sum.st[CG_STAGE_MESH].present = 1;
+    sum.st[CG_STAGE_CS].present = 1;
+    sum.st[CG_STAGE_CS].tex_dynamic = sum.st[CG_STAGE_CS].tex_unknown = sum.st[CG_STAGE_CS].mem_write = 1;
+    sum.st[CG_STAGE_FS].mem_write = 1;   // (not present: ignored)
+    finalize_program_summary(sum);
+    T_EQ_U64(sum.gfx_stage_mask, (1u << CG_STAGE_VS) | (1u << CG_STAGE_MESH));
+    T_EQ_U64(sum.gfx_mem_write, 0);
+    T_EQ_U64(sum.any_tex_dynamic, 1);
+    T_EQ_U64(sum.any_tex_unknown, 1);
+    sum.st[CG_STAGE_CS].present = 0;
+    sum.st[CG_STAGE_MESH].mem_write = 1;
+    finalize_program_summary(sum);
+    T_EQ_U64(sum.gfx_mem_write, 1);
+    T_EQ_U64(sum.any_tex_dynamic, 0);
+    T_EQ_U64(sum.any_tex_unknown, 0);
+}
+
 int main(void) {
+    summary_flags();
     memset(&prog, 0, sizeof prog);
     prog.ready = 1;
     prog.st[CG_STAGE_VS].present = 1;
@@ -1646,6 +1704,18 @@ int main(void) {
     prog_w.st[CG_STAGE_FS].mem_write = 1;
     prog_c = prog;
     prog_c.st[CG_STAGE_FS].colors = 0xf;
+    finalize_program_summary(prog);
+    finalize_program_summary(prog_v);
+    finalize_program_summary(prog_h);
+    finalize_program_summary(prog_u);
+    finalize_program_summary(prog_c);
+    finalize_program_summary(prog_w);
+    prog_cs.ready = 1;
+    prog_cs.st[CG_STAGE_CS].present = 1, prog_cs.st[CG_STAGE_CS].ubo_mask = 1;
+    finalize_program_summary(prog_cs);
+    prog_nr = prog_cs;
+    prog_nr.ready = 0;
+    zero_graphics_mask();
     rule1_rebind();
     rule1_change();
     late_transfer();

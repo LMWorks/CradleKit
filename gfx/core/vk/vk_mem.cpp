@@ -4729,6 +4729,7 @@ static bool virt_map_apply(Vk *v, const VirtMap *m, uint64_t vaddr, uint64_t siz
 
 bool vk_mem_virt_map(Vk *v, const VirtMap *m, uint64_t vaddr, uint64_t size) {
     v->virt = m;
+    ++v->virt_generation;
     return virt_map_apply(v, m, vaddr, size);
 }
 

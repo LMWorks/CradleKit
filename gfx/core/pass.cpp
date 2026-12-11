@@ -209,18 +209,20 @@ bool hits_live_texture(const BuildEnv &env, Overlaps overlaps) {
     return false;
 }
 
+constexpr uint32_t all_gfx_stages = ((1u << CG_STAGES) - 1) & ~(1u << CG_STAGE_CS);
+
 struct Builder {
     const BuildEnv &env;
     Schedule &s;
-    Targets cur = {};          // the targets the next work draws into
+    Targets cur;               // the targets the next work draws into
     struct TargetEntry {
-        const CgRecTargets *record = nullptr;   // the recording is immutable during the build
+        const CgRecTargets *record;   // the recording is immutable during the build
         Targets decoded;
     } target_cache[8];
     uint8_t target_mru[8] = {0, 1, 2, 3, 4, 5, 6, 7};
     const CgRecTargets *cur_target_record = nullptr;
     struct VertexLayout {
-        uint32_t gen = 0, inputs = 0, streams = 0;
+        uint32_t gen, inputs, streams;
         uint64_t end[CG_MAX_VERTEX];
     } vertex_layouts[8];
     uint32_t vattr_gen = 1, vbuf_nonzero_mask = 0;
@@ -252,13 +254,10 @@ struct Builder {
                 return read_mask & (1u << i);
         return destination_count || reads.overlaps(w.addr, w.addr + w.size);
     }
-    RangeSet reads, writes;    // of the open pass: what its draws read, its attachments
+    RangeSet &reads, &writes;  // of the open pass: what its draws read, its attachments
     // rule 9: attachments that clear-only passes cleared, waiting for a later pass to take the clear
-    struct Cleared {
-        uint32_t pass, slot;   // slot CG_MAX_COLOR: depth and stencil
-        Attach a;
-    };
-    std::vector<Cleared> cleared;
+    using Cleared = BuildScratch::Cleared;
+    std::vector<Cleared> &cleared;
     uint64_t cleared_lo = UINT64_MAX, cleared_hi = 0;
     bool cleared_hits_tex = false;
 
@@ -295,7 +294,7 @@ struct Builder {
     struct UniformBase {
         uint64_t addr, size, epoch;
         const uint8_t *ptr;
-    } uniform_bases[CG_STAGES][CG_MAX_UBO] = {};
+    } uniform_bases[CG_STAGES][CG_MAX_UBO];
     uint64_t uniform_epoch = 1;
     int nalias = 0;
     uint64_t scr;                                  // next free scratch byte
@@ -303,8 +302,14 @@ struct Builder {
     uint64_t ubo_cur[CG_STAGES][CG_MAX_UBO] = {};
 
     Builder(const BuildEnv &e, BuildState &st, Schedule &o)
-        : env(e), s(o), program(st.program), vattr(st.vattr), vbuf(st.vbuf), ubo(st.ubo), tex(st.tex),
-          scissor(st.scissor), st(st), scr(e.scratch_lo) {
+        : env(e), s(o), reads(st.scratch.reads), writes(st.scratch.writes), cleared(st.scratch.cleared),
+          program(st.program), vattr(st.vattr), vbuf(st.vbuf), ubo(st.ubo), tex(st.tex), scissor(st.scissor),
+          st(st), scr(e.scratch_lo) {
+        cur.ncolor = 0, cur.has_depth = 0;
+        for (auto &entry : target_cache) entry.record = nullptr;
+        for (auto &layout : vertex_layouts) layout.gen = 0;
+        for (auto &stage : uniform_bases)
+            for (auto &base : stage) base.epoch = 0;
         for (int i = 0; i < CG_MAX_VERTEX; ++i)
             if (vbuf[i].size) vbuf_nonzero_mask |= 1u << i;
     }
@@ -941,10 +946,10 @@ struct Builder {
             }
         };
         draw_buffer_reads(h, ps, inputs, vertex_streams, add);
-        for (int st = 0; st < CG_STAGES; st++) {
-            if (st == CG_STAGE_CS) continue;
+        // ps is passed only once ready: its mask stands even when zero; without it every graphics stage counts
+        for (uint32_t stage_mask = ps ? ps->gfx_stage_mask : all_gfx_stages; stage_mask; stage_mask &= stage_mask - 1) {
+            const int st = std::countr_zero(stage_mask);
             const StageSummary *ss = ps ? &ps->st[st] : nullptr;
-            if (ss && !ss->present) continue;
             const uint32_t um = ss ? ss->ubo_mask : 0x3ffff;
             const uint32_t tm = !need_tex_reads ? 0 : ss ? ss->tex_mask : UINT32_MAX;
             auto texture_read = [&](int t) {
@@ -981,10 +986,10 @@ struct Builder {
         };
         draw_buffer_reads<true>(h, ps, inputs, vertex_streams,
                                 [&](uint64_t addr, uint64_t size, auto...) { touch(addr, size); });
-        for (int st = 0; st < CG_STAGES && !cleared.empty() && !unknown; ++st) {
-            if (st == CG_STAGE_CS) continue;
+        for (uint32_t stage_mask = ps ? ps->gfx_stage_mask : all_gfx_stages;
+             stage_mask && !cleared.empty() && !unknown; stage_mask &= stage_mask - 1) {
+            const int st = std::countr_zero(stage_mask);
             const StageSummary *ss = ps ? &ps->st[st] : nullptr;
-            if (ss && !ss->present) continue;
             constexpr uint32_t all_ubos = (1u << CG_MAX_UBO) - 1;
             for (uint32_t mask = ss ? ss->ubo_mask & all_ubos : all_ubos; mask && !cleared.empty(); mask &= mask - 1) {
                 const auto &u = ubo[st][std::countr_zero(mask)];
@@ -1022,9 +1027,9 @@ struct Builder {
         if (meet) return true;
 
         constexpr uint32_t all_ubos = (1u << CG_MAX_UBO) - 1;
-        for (int st = 0; st < CG_STAGES; ++st) {
+        for (uint32_t stage_mask = ps->gfx_stage_mask; stage_mask; stage_mask &= stage_mask - 1) {   // (ps ready here)
+            const int st = std::countr_zero(stage_mask);
             const StageSummary &ss = ps->st[st];
-            if (st == CG_STAGE_CS || !ss.present) continue;
             if (ss.tex_unknown) {
                 unknown = 1;
                 return true;
@@ -1086,9 +1091,7 @@ struct Builder {
         }
         // The direct scans can stop before they have checked every handle.
         if (need_tex_reads && !cleared_only && !(barrier_only && barrier_hit && !unknown) && ps_ready) {
-            bool has_handles = false;
-            for (int sg = 0; sg < CG_STAGES; sg++) has_handles |= ps->st[sg].present && ps->st[sg].tex_dynamic;
-            if (has_handles) unknown ? s.handle_unknown++ : s.handle_draws++;
+            if (ps->any_tex_dynamic) unknown ? s.handle_unknown++ : s.handle_draws++;
         }
         if (!cleared.empty()) {   // (rule 9: what the draw reads, or anything when it reads unknown textures)
             if (unknown) {
@@ -1107,6 +1110,7 @@ struct Builder {
                                  !(st.ds[0] && st.ds[1]);
         auto may_write = [&] {
             if (!ps_ready || ps->failed) return true;
+            if (!ps->gfx_mem_write || !global_read) return ps->gfx_mem_write != 0;   // (the summary's union of stages)
             for (int sg = 0; sg < CG_STAGES; sg++)
                 if (sg != CG_STAGE_CS && !(sg == CG_STAGE_VS && global_read) && ps->st[sg].present && ps->st[sg].mem_write)
                     return true;
@@ -1215,19 +1219,8 @@ struct Builder {
         mark_writes(p);
         open_global_read |= global_read;
         if (!open_mem_write) open_mem_write = may_write();
-        if (!open_dynamic_tex) {
-            open_dynamic_tex = unknown;
-            // Even if transfers miss all live textures, they may read from an image written by the shader.
-            if (!need_tex_reads) {
-                if (!ps_ready) open_dynamic_tex = 1;
-                else
-                    for (const StageSummary &ss : ps->st)
-                        if (ss.present && ss.tex_unknown) {
-                            open_dynamic_tex = 1;
-                            break;
-                        }
-            }
-        }
+        // Even if transfers miss all live textures, they may read from an image written by the shader.
+        open_dynamic_tex |= unknown || (!need_tex_reads && (!ps_ready || ps->any_tex_unknown));
     }
 
     int scissor_covers(uint32_t w, uint32_t h) const {
@@ -1293,19 +1286,20 @@ struct Builder {
             ++slot;
         }
         if (slot == std::size(target_mru)) {
-            Targets local;
-            local.ncolor = 0, local.has_depth = 0;
-            for (uint32_t i = 0; i < t->ncolor && i < CG_MAX_COLOR; i++)
-                if ((local.has_color[i] = t->has_color[i] != 0)) {
-                    make_attach(&t->color[i], &t->color_view[i], &local.color[i]);
-                    local.ncolor = i + 1;
-                }
-            if (t->has_depth) local.has_depth = 1, make_attach(&t->depth, &t->depth_view, &local.depth);
-            if (!targets_empty(local)) {
+            const bool active = t->has_depth || std::any_of(t->has_color, t->has_color + std::min<uint32_t>(t->ncolor, CG_MAX_COLOR),
+                                                             [](uint8_t x) { return x != 0; });
+            if (active) {
                 auto &entry = target_cache[target_mru[--slot]];
                 entry.record = t;
-                copy_targets(entry.decoded, local);
-                decoded = &entry.decoded;
+                Targets &decoded_entry = entry.decoded;
+                decoded_entry.ncolor = 0, decoded_entry.has_depth = 0;
+                for (uint32_t i = 0; i < t->ncolor && i < CG_MAX_COLOR; i++)
+                    if ((decoded_entry.has_color[i] = t->has_color[i] != 0)) {
+                        make_attach(&t->color[i], &t->color_view[i], &decoded_entry.color[i]);
+                        decoded_entry.ncolor = i + 1;
+                    }
+                if (t->has_depth) decoded_entry.has_depth = 1, make_attach(&t->depth, &t->depth_view, &decoded_entry.depth);
+                decoded = &decoded_entry;
             }
         }
         if (decoded != &empty) {
@@ -1430,7 +1424,10 @@ struct Builder {
             if (((const CgRecProgram *)a)->stages != CG_PROGRAM_COMPUTE) program = ((const CgRecProgram *)a)->program;
             break;
         case CG_REC_VATTR: {
-            ++vattr_gen;
+            if (++vattr_gen == 0) {   // (wrapped: 0 marks a layout slot invalid, so restart the versions)
+                for (auto &layout : vertex_layouts) layout.gen = 0;
+                vattr_gen = 1;
+            }
             const CgRecVattr *v = (const CgRecVattr *)a;
             if (v->first >= 0 && v->n > 0)
                 for (int i = 0; i < v->n && i < CG_MAX_VERTEX && v->first + i < CG_MAX_VERTEX; i++) vattr[v->first + i] = v->a[i];
@@ -1462,8 +1459,13 @@ struct Builder {
         case CG_REC_UBO: {
             const CgRecBuf *b = (const CgRecBuf *)a;
             if ((unsigned)b->stage < CG_STAGES && (unsigned)b->index < CG_MAX_UBO) {
-                ubo[b->stage][b->index] = b->r, ubo_cur[b->stage][b->index] = 0;
-                uniform_bases[b->stage][b->index].epoch = 0;
+                CgRange &bound = ubo[b->stage][b->index];
+                uint64_t &version = ubo_cur[b->stage][b->index];
+                if (bound.addr != b->r.addr || bound.size != b->r.size || version) {
+                    bound = b->r;
+                    version = 0;
+                    uniform_bases[b->stage][b->index].epoch = 0;
+                }
             }
             break;
         }
@@ -1522,6 +1524,7 @@ struct Builder {
 
 void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, const size_t *bytes, int n, Schedule *out) {
     out->reset();
+    st->scratch.clear();
     Builder b(env, *st, *out);
     static const bool skip_dead_reads = [] {
         const char *setting = std::getenv("CG_CORE_SKIP_DEAD_READS");
@@ -1529,7 +1532,7 @@ void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, 
     }();
     int last_recording = -1;
     const CgRecHdr *last_transfer = nullptr;
-    RangeSet transfer_writes;
+    RangeSet &transfer_writes = st->scratch.transfer_writes;
     static const bool direct_reads = [] {
         const char *setting = std::getenv("CG_CORE_DIRECT_TRANSFER_READS");
         return !setting || std::atoi(setting);
@@ -1550,7 +1553,7 @@ void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, 
         } else b.destinations[b.destination_count++] = w;
     };
     auto rec_fits = [](const CgRecHdr *h, size_t avail) {
-        return avail >= sizeof(CgRecHdr) && h->op != CG_REC_END && rec_record_valid(h, avail);
+        return avail >= sizeof(CgRecHdr) && h->op != CG_REC_END && rec_record_valid_inline(h, avail);
     };
     {
         bool hinted = env.transfer_offsets && env.transfer_counts && !env.virt;
@@ -1581,7 +1584,7 @@ void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, 
             }
         }
         if (!hinted) {
-            last_recording = -1, last_transfer = nullptr, transfer_writes = {};
+            last_recording = -1, last_transfer = nullptr, transfer_writes.clear();
             direct = direct_reads;
             b.destination_count = 0;
             for (int r = n; r-- > 0;) {
@@ -1614,6 +1617,7 @@ void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, 
         }
     }
     b.close(SPLIT_NONE);
+    st->scratch.clear();
     if (env.profile) env.profile->value[SM_GPU_WRITESET_CLOSEST] += st->gpu_written.merges - gpu_merges;
     if (out->passes_elided) {   // rule 9: the passes whose clears all went elsewhere are not begun
         auto keep = [&](const Item &it) { return it.kind == IT_REC || !out->passes[it.pass].elided; };

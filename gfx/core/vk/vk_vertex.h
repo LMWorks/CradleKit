@@ -25,10 +25,17 @@ struct VertexBuffers {
         return true;
     }
 
-    template<class Bind> void bind(uint32_t changed, bool group, Bind emit) const {
+    // bridge: unchanged slots whose emitted binding may be sent again as it is, so that one call can span a single
+    // such slot between two changed runs (a repeated binding is the same state; one call instead of two).
+    template<class Bind> void bind(uint32_t changed, bool group, Bind emit, uint32_t bridge = 0) const {
+        bridge &= valid & ~changed;
         while (changed) {
             const uint32_t first = std::countr_zero(changed);
-            const uint32_t count = group ? std::countr_one(changed >> first) : 1;
+            uint32_t count = group ? std::countr_one(changed >> first) : 1;
+            for (uint32_t next = first + count; group && next + 1 < CG_MAX_VERTEX && (bridge >> next & 1) &&
+                                                (changed >> (next + 1) & 1);
+                 next = first + count)
+                count += 1 + std::countr_one(changed >> (next + 1));
             emit(first, count, buffers + first, offsets + first, sizes + first);
             changed &= ~((UINT32_MAX >> (32 - count)) << first);
         }

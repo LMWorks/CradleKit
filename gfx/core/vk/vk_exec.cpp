@@ -43,8 +43,8 @@ static uint64_t storage_address(Vk *v, const uint8_t *word, uint32_t &size, uint
 }
 
 const PoolBuf *StorageDescriptorCache::descriptor_pool(Vk *v, int stage, uint32_t slot, uint64_t addr, uint64_t size) {
-    if (ubo_desc_pool_gen != v->pool_generation) {
-        ubo_desc_pool_gen = v->pool_generation;
+    if (ubo_desc_pool_gen != v->pool_generation || ubo_desc_virt_gen != v->virt_generation) {
+        ubo_desc_pool_gen = v->pool_generation, ubo_desc_virt_gen = v->virt_generation;
         for (auto &row : ubo_desc_pool)
             for (auto &entry : row) entry = {};
     }
@@ -62,23 +62,19 @@ const PoolBuf *vk_storage_target(Vk *v, const uint8_t *word, bool fast, bool mir
                                  StorageMiss *miss, uint64_t *guest_addr) {
     uint64_t guest, raw0 = 0, bit = 0;
     uint32_t raw1 = 0, slot = 0;
-    uint8_t raw[12];
     if (cache) {
         // Cache only the decoded target. The descriptor bytes are read anew at each lookup.
         memcpy(&raw0, word, sizeof raw0);
         memcpy(&raw1, word + sizeof raw0, sizeof raw1);
         slot = (raw0 ^ (raw0 >> 12) ^ (raw0 >> 24) ^ (raw0 >> 42) ^ raw1) & 255;
-        bit = 1ull << (slot % 64);
-        cache->check_storage_generation(v->pool_generation);
+        bit = 1ull << (slot & 63);
+        cache->check_storage_generation(v->pool_generation, v->virt_generation);
         const auto &entry = cache->storage_targets[slot];
-        if ((cache->storage_target_valid[slot / 64] & bit) && entry.raw0 == raw0 && entry.raw1 == raw1) {
+        if ((cache->storage_target_valid[slot >> 6] & bit) && entry.raw0 == raw0 && entry.raw1 == raw1) {
             addr = entry.addr, size = entry.size, out = entry.info;
             if (guest_addr) *guest_addr = entry.guest;
             return entry.pool;
         }
-        memcpy(raw, &raw0, sizeof raw0);
-        memcpy(raw + sizeof raw0, &raw1, sizeof raw1);
-        word = raw;
     }
     addr = storage_address(v, word, size, &guest);
     if (guest_addr) *guest_addr = guest;
@@ -105,7 +101,7 @@ const PoolBuf *vk_storage_target(Vk *v, const uint8_t *word, bool fast, bool mir
     out = {pb->buf, base, want};
     if (cache) {
         cache->storage_targets[slot] = {raw0, addr, guest, raw1, size, pb, out};
-        cache->storage_target_valid[slot / 64] |= bit;
+        cache->storage_target_valid[slot >> 6] |= bit;
     }
     return pb;
 }
@@ -204,6 +200,7 @@ struct PassCauses {
 
 // What the encoder keeps over batches (Vk::exec_state).
 struct ExecState {
+    StorageDescriptorCache storage_cache;
     std::vector<uint8_t> refresh_pools;
     std::vector<uint64_t> refresh_pool_ends;
     State s;
@@ -369,7 +366,7 @@ struct Enc {
         uint32_t size;
         VkDescriptorBufferInfo info;
     } inline_bindings[CG_STAGES][2] = {};
-    StorageDescriptorCache storage_cache;
+    StorageDescriptorCache &storage_cache() const { return xs->storage_cache; }
     std::vector<const PoolBuf *> import_storage_writes[2];
     std::vector<CgRange> import_storage_ranges[2];
     std::vector<const PoolBuf *> stage_storage_writes[CG_STAGES];
@@ -487,7 +484,7 @@ struct Enc {
     uint32_t used_program = 0;
     int used_prim = -1, used_restart = 0;
     uint32_t recorded_prog = 0;
-    int recorded_prim = -1;
+    int recorded_prim = -1, recorded_restart = 0;
     // The descriptor pools' set (CG_SHADER_POOL_SET) as bound at each bind point (graphics, compute), by the layout it
     // was bound with: bound again after a push with another layout (sets of different layouts disturb each other)
     VkPipelineLayout pools_bound[2] = {};
@@ -823,12 +820,16 @@ void apply_bindings(State &s, const CgRecHdr *h, bool dedup_ubo = false) {
 void apply(Enc &e, const CgRecHdr *h) {
     State &s = e.state();
     const void *a = h + 1;
-    switch (h->op) {   // (what a pipeline key reads: the manifest's draw state may have changed)
-    case CG_REC_PROGRAM: case CG_REC_STATE: case CG_REC_VATTR: case CG_REC_VSTREAM: case CG_REC_FLAG:
-    case CG_REC_PRIM_RESTART: e.rec_gen++; break;
-    default: break;
-    }
     switch (h->op) {
+    case CG_REC_PROGRAM: {
+        const auto *r = (const CgRecProgram *)a;
+        uint32_t &bound = r->stages == CG_PROGRAM_COMPUTE ? s.cprogram : s.program;
+        if (bound != r->program) {
+            bound = r->program;
+            ++e.rec_gen;
+        }
+        break;
+    }
     case CG_REC_VIEWPORTS: {
         const CgRecViewports *r = (const CgRecViewports *)a;
         bool changed = false;
@@ -875,25 +876,27 @@ void apply(Enc &e, const CgRecHdr *h) {
             if (r->v[0] < 8 && memcmp(s.blend[r->v[0]], r->v, 28)) {
                 memcpy(s.blend[r->v[0]], r->v, 28);
                 e.dirty |= D_BLEND_EQ;
+                ++e.rec_gen;
             }
             break;
         case CG_STATE_COLOR:
             if (s.blend_en != r->v[0] || s.logic_op != r->v[1] || s.alpha_func != r->v[2]) {
                 s.blend_en = r->v[0], s.logic_op = r->v[1], s.alpha_func = r->v[2];
                 e.dirty |= D_BLEND_EQ;
+                ++e.rec_gen;
             }
             break;
         case CG_STATE_CHMASK:
-            if (s.chmask != r->v[0]) s.chmask = r->v[0], e.dirty |= D_MASK;
+            if (s.chmask != r->v[0]) s.chmask = r->v[0], e.dirty |= D_MASK, ++e.rec_gen;
             break;
         case CG_STATE_MS:
-            if (memcmp(s.ms, r->v, 20)) memcpy(s.ms, r->v, 20), e.dirty |= D_MISC;
+            if (memcmp(s.ms, r->v, 20)) memcpy(s.ms, r->v, 20), e.dirty |= D_MISC, ++e.rec_gen;
             break;
         case CG_STATE_POLY:
-            if (memcmp(s.poly, r->v, 16)) memcpy(s.poly, r->v, 16), e.dirty |= D_POLY;
+            if (memcmp(s.poly, r->v, 16)) memcpy(s.poly, r->v, 16), e.dirty |= D_POLY, ++e.rec_gen;
             break;
         case CG_STATE_DS:
-            if (memcmp(s.ds, r->v, 48)) memcpy(s.ds, r->v, 48), e.dirty |= D_DS;
+            if (memcmp(s.ds, r->v, 48)) memcpy(s.ds, r->v, 48), e.dirty |= D_DS, ++e.rec_gen;
             break;
         default: break;
         }
@@ -909,6 +912,7 @@ void apply(Enc &e, const CgRecHdr *h) {
                            attr.offset != r->a[i].offset || attr.stream != r->a[i].stream;
                 attr = r->a[i];
             }
+        if (changed) ++e.rec_gen;
         if (e.profile) {
             e.profile->value[changed ? SM_VATTR_CHANGED : SM_VATTR_SAME]++;
             e.profile_layout_changed |= changed;
@@ -928,6 +932,7 @@ void apply(Enc &e, const CgRecHdr *h) {
                 changed |= s.stride[at] != r->stride[i] || s.divisor[at] != r->divisor[i];
                 s.stride[at] = r->stride[i], s.divisor[at] = r->divisor[i];
             }
+        if (changed) ++e.rec_gen;
         if (e.profile) {
             e.profile->value[changed ? SM_VSTREAM_CHANGED : SM_VSTREAM_SAME]++;
             e.profile_layout_changed |= changed;
@@ -937,13 +942,17 @@ void apply(Enc &e, const CgRecHdr *h) {
     }
     case CG_REC_VBUF: {
         const auto *r = (const CgRecVbuf *)a;
+        uint32_t changed = 0;
         if (r->first >= 0 && r->first < CG_MAX_VERTEX)
             for (int i = 0; i < r->n && r->first + i < CG_MAX_VERTEX; ++i) {
-                const auto &old = s.vb[r->first + i];
-                if (old.addr != r->r[i].addr || old.size != r->r[i].size)
-                    e.vertex_changed |= 1u << (r->first + i);
+                const int slot = r->first + i;
+                auto &bound = s.vb[slot];
+                if (bound.addr != r->r[i].addr || bound.size != r->r[i].size) {
+                    bound = r->r[i];
+                    changed |= 1u << slot;
+                }
             }
-        apply_bindings(s, h);
+        e.vertex_changed |= changed;
         break;
     }
     case CG_REC_STENCIL: {
@@ -978,6 +987,7 @@ void apply(Enc &e, const CgRecHdr *h) {
         const CgRecFlag *r = (const CgRecFlag *)a;
         if ((unsigned)r->flag < CG_FLAGS && s.flags[r->flag] != r->value) {
             s.flags[r->flag] = r->value;
+            ++e.rec_gen;
             e.dirty |= r->flag == CG_FLAG_ORIGIN_UPPER_LEFT ? D_VIEWPORT : D_MISC;
         }
         break;
@@ -986,10 +996,10 @@ void apply(Enc &e, const CgRecHdr *h) {
         if (s.restart != ((const CgRecPrimRestart *)a)->enable) {
             s.restart = ((const CgRecPrimRestart *)a)->enable;
             e.dirty |= D_TOPOLOGY;
+            ++e.rec_gen;
         }
         break;
-    case CG_REC_UBO:
-    case CG_REC_PROGRAM: case CG_REC_CONST:
+    case CG_REC_UBO: case CG_REC_CONST:
         apply_bindings(s, h, e.v->push_set0_delta || e.v->strict_import);
         break;
     default: break;
@@ -1279,11 +1289,13 @@ void bind_vertex_buffers(Enc &e, uint32_t resolve) {
         e.profile->value[SM_VERTEX_RESOLVED] += std::popcount(resolve);
         e.profile->value[SM_VERTEX_CHANGED] += std::popcount(changed);
     }
+    // Only a stream of the current layout whose binding resolved and is still emitted may be bridged.
+    const uint32_t bridge = e.vertex_streams & ~e.vertex_unresolved;
     e.vertex.bind(changed, true, [&](uint32_t first, uint32_t count, const VkBuffer *buffers,
                                     const VkDeviceSize *offsets, const VkDeviceSize *sizes) {
         vkCmdBindVertexBuffers2(e.cb, first, count, buffers, offsets, sizes, nullptr);
         if (e.profile) e.profile->value[SM_VERTEX_BINDS]++;
-    });
+    }, bridge);
 }
 
 void set_vertex(Enc &e, const Program *p) {
@@ -1401,7 +1413,7 @@ static Program *texel_program(Enc &e, Program *base, const CgRecDispatch *dispat
 }
 
 static const PoolBuf *ubo_descriptor_pool(Enc &e, int stage, uint32_t slot, uint64_t addr, uint64_t size) {
-    return e.storage_cache.descriptor_pool(e.v, stage, slot, addr, size);
+    return e.storage_cache().descriptor_pool(e.v, stage, slot, addr, size);
 }
 
 // Resolve the storage address and descriptor range from the same banks for planning and binding.
@@ -1471,7 +1483,7 @@ static const PoolBuf *storage_binding(Vk *v, const State &s, int ss, const CgSha
     }
     const bool fast_pool = Strict ? v->fast_descriptor_inputs : cache;
     return vk_storage_target(v, raw, fast_pool, mirror_plan,
-                             cache ? &encoder->storage_cache : nullptr, out, addr, size, miss, guest_addr);
+                             cache ? &encoder->storage_cache() : nullptr, out, addr, size, miss, guest_addr);
 }
 
 // An empty span means the write may reach the full bound descriptor.
@@ -1962,9 +1974,10 @@ void record(Enc &e, const Program *p, int prim, int store_restart, const DrawKey
         if (e.profile) e.profile->value[SM_MANIFEST_DRAW_DISABLED]++;
         return;
     }
-    if (e.recorded_gen == e.rec_gen && e.recorded_prog == p->id && e.recorded_prim == prim) return;
+    if (e.recorded_gen == e.rec_gen && e.recorded_prog == p->id && e.recorded_prim == prim &&
+        e.recorded_restart == store_restart) return;
     if (e.profile) e.profile->value[SM_MANIFEST_DRAW_CHECKS]++;
-    e.recorded_gen = e.rec_gen, e.recorded_prog = p->id, e.recorded_prim = prim;
+    e.recorded_gen = e.rec_gen, e.recorded_prog = p->id, e.recorded_prim = prim, e.recorded_restart = store_restart;
     if (k) manifest_draw(e.b->manifest, p->hash, *k);
     else manifest_draw(e.b->manifest, p->hash, draw_key(e, p, prim, store_restart));
 }
@@ -2283,7 +2296,7 @@ static bool prepare_cpu_inputs(Enc &e, const VkProg *vp, bool graphics) {
                         break;
                     const PoolBuf *pool = ubo_descriptor_pool(e, stage, slot, u.addr, u.size);
                     // Lookups can return a pool for a range crossing a shadow boundary.
-                    if (!e.storage_cache.ubo_desc_pool[stage][slot].covers(u.addr, u.size) || vk_mem_import_pending(v, pool))
+                    if (!e.storage_cache().ubo_desc_pool[stage][slot].covers(u.addr, u.size) || vk_mem_import_pending(v, pool))
                         break;
                     begin = std::min(begin, u.addr + lo);
                     end = std::max(end, u.addr + hi);
@@ -2710,7 +2723,7 @@ static void watch_draw(Enc &e, const CgRecHdr *h, const Program *p) {
 // The draw command itself (its index buffer bound); 0: not made (counted as skipped)
 // A draw's occlusion query work (vk_query_draw), but for draws of the encoder's own (Enc::no_query)
 static void query_draw(Enc &e, int end) {
-    if (!e.no_query && vk_query_draw(e.v, e.cb, end)) e.mark_dirty(WORK_ALL);
+    if (e.v->query_live && !e.no_query && vk_query_draw(e.v, e.cb, end)) e.mark_dirty(WORK_ALL);
 }
 
 static IndirectDraws prepared_indirect(const Enc &e, const CgRecHdr *h) {
@@ -2776,11 +2789,13 @@ int issue(Enc &e, const CgRecHdr *h, const Program *p, const VkProg *vp, bool st
         VkBuffer buf;
         VkDeviceSize off;
         const uint64_t ibuf = direct ? direct->ibuf : indirect.ibuf;
-        const uint64_t element = type >= 0 && type <= 2 ? 1u << type : 0;
+        const bool valid_type = (unsigned)type <= 2;
+        const uint32_t shift = valid_type ? (uint32_t)type : 0u;
+        const uint64_t element = valid_type ? (1ull << shift) : 0ull;
         const uint64_t span = direct ? (uint64_t)direct->count * element : element;
         const uint64_t bytes = span ? span : 1;
         const PoolBuf *pb = element ? e.ibuf_pool.find(e.v, ibuf, bytes) : nullptr;
-        if (!pb || (ibuf - pb->addr) % element) {
+        if (!pb || ((ibuf - pb->addr) & (element - 1))) {
             no_pool(e.v, "index buffer", ibuf);
             e.b->draws_skipped++;
             return 0;
@@ -2788,8 +2803,8 @@ int issue(Enc &e, const CgRecHdr *h, const Program *p, const VkProg *vp, bool st
         if (e.v->observe_images) vk_img_observe(e.v, 1u << IMG_OBS_GPU, ibuf, span ? span : 1);
         buf = pb->buf, off = ibuf - pb->addr;
         VkDeviceSize bind_off = off;
-        if (direct && (off / element) + (uint64_t)direct->count <= UINT32_MAX) {
-            first_index = (uint32_t)(off / element);
+        if (direct && (off >> shift) + (uint64_t)direct->count <= UINT32_MAX) {
+            first_index = (uint32_t)(off >> shift);
             bind_off = 0;
         }
         if (buf != e.bound_ibuf || bind_off != e.bound_ioff || index != e.bound_itype) {

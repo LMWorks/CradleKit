@@ -4773,6 +4773,46 @@ void storage_descriptor_cache_test(bool strict) {
         target(guest, 4096, 4080, (VkBuffer)1, false);
         target(guest, 4096, 4080, (VkBuffer)1, true);
     }
+    // The cache outlives a batch. The same twelve descriptor bytes must follow every virtual map edit made through
+    // the production entry (vk_mem_virt_map): a remap to another pool, a shortened run and an unmap.
+    T_CHECK(cache.descriptor_pool(v.get(), CG_STAGE_FS, 1, physical, 12) == &v->pools[0]);
+    constexpr uint64_t other = 0x20000;
+    v->pools.push_back(pool(other, 8192, 5));
+    ++v->pool_generation;
+    auto resolve = [&](uint64_t guest, uint32_t bytes, VkDescriptorBufferInfo &info) {
+        for (auto &hint : v->storage_hints) hint = {};
+        uint8_t word[12];
+        memcpy(word, &guest, 8);
+        memcpy(word + 8, &bytes, 4);
+        uint64_t addr = 0;
+        uint32_t size = 0;
+        info = {};
+        return cg::vk_storage_target(v.get(), word, true, false, &cache, info, addr, size);
+    };
+    VkDescriptorBufferInfo info{};
+    T_CHECK(resolve(virtual_base + 16, 4096, info) == &v->pools[0]);
+    T_CHECK(info.buffer == (VkBuffer)1 && info.offset == 16 && info.range == 4080);
+    T_CHECK(cache.descriptor_pool(v.get(), CG_STAGE_FS, 1, physical, 12) == &v->pools[0]);
+    virt.runs[virtual_base] = {virtual_base + 4096, other};
+    T_CHECK(cg::vk_mem_virt_map(v.get(), &virt, virtual_base, 4096));
+    T_CHECK(cache.descriptor_pool(v.get(), CG_STAGE_FS, 0, physical, 12) == &v->pools[0]);   // (another slot)
+    T_CHECK(!cache.ubo_desc_pool[CG_STAGE_FS][1].pool);   // the warmed span went with the map edit
+    T_CHECK(resolve(virtual_base + 16, 4096, info) == &v->pools[2]);
+    T_CHECK(info.buffer == (VkBuffer)5 && info.offset == 16 && info.range == 4080);
+    virt.runs[virtual_base] = {virtual_base + 2048, other};
+    T_CHECK(cg::vk_mem_virt_map(v.get(), &virt, virtual_base, 4096));
+    T_CHECK(resolve(virtual_base + 16, 4096, info) == &v->pools[2]);
+    T_CHECK(info.buffer == (VkBuffer)5 && info.offset == 16 && info.range == 2032);
+    virt.runs.erase(virtual_base);
+    T_CHECK(cg::vk_mem_virt_map(v.get(), &virt, virtual_base, 4096));
+    const auto *gone = resolve(virtual_base + 16, 4096, info);
+    T_CHECK(gone != &v->pools[2] && info.buffer != (VkBuffer)5);
+    virt.runs[virtual_base] = {virtual_base + 4096, physical};
+    T_CHECK(cg::vk_mem_virt_map(v.get(), &virt, virtual_base, 4096));
+    T_CHECK(resolve(virtual_base + 16, 4096, info) == &v->pools[0]);
+    T_CHECK(info.buffer == (VkBuffer)1 && info.offset == 16 && info.range == 4080);
+    v->pools.pop_back();
+    ++v->pool_generation;
     // Same hash, distinct size. Cache entries must compare all twelve bytes.
     target(physical + 16, 288, 288, (VkBuffer)1, false);
     target(physical + 16, 32, 32, (VkBuffer)1, false);
@@ -13202,6 +13242,45 @@ void vertex_binding_test() {
             T_EQ_U64(grouped[i].offset, separate[i].offset);
             T_EQ_U64(grouped[i].size, separate[i].size);
         }
+    }
+
+    // Bridging: one call spans a single valid unchanged slot between two changed runs, and the bridged slot is sent
+    // with its emitted binding; an invalid, unchanged-but-not-bridgeable or two-slot gap splits the call.
+    struct Case { uint32_t valid, changed, bridge, calls; } cases[] = {
+        {0x7u, 0x5u, 0x2u, 1},          // 0 and 2 change, 1 bridged
+        {0x5u, 0x5u, 0x2u, 2},          // 1 never bound: not valid
+        {0x7u, 0x5u, 0x0u, 2},          // 1 not in the current streams / unresolved
+        {0xfu, 0x9u, 0x6u, 2},          // two-slot gap
+        {0x1fu, 0x15u, 0xau, 1},        // 0, 2, 4 with 1 and 3 bridged
+        {0xc0000001u, 0x80000001u, 0x40000000u, 2},   // 30 bridged into 31, 0 alone
+        {0x7u, 0x7u, 0x2u, 1},          // a changed slot is never a bridge
+        {0xe0000000u, 0xa0000000u, 0x40000000u, 1},   // 29 and 31 change, 30 bridged up to the last slot
+    };
+    for (const Case &k : cases) {
+        cg::VertexBuffers vb;
+        vb.valid = k.valid;
+        for (uint32_t i = 0; i < CG_MAX_VERTEX; i++)
+            vb.buffers[i] = (VkBuffer)(uintptr_t)(100 + i), vb.offsets[i] = 8 * i, vb.sizes[i] = 64 + i;
+        uint32_t calls = 0, sent = 0;
+        vb.bind(k.changed, true, [&](uint32_t first, uint32_t count, const VkBuffer *buffers,
+                                     const VkDeviceSize *offsets, const VkDeviceSize *sizes) {
+            calls++;
+            for (uint32_t i = 0; i < count; i++) {
+                const uint32_t slot = first + i;
+                sent |= 1u << slot;
+                T_EQ_U64((uintptr_t)buffers[i], 100 + slot);
+                T_EQ_U64(offsets[i], 8 * slot);
+                T_EQ_U64(sizes[i], 64 + slot);
+                T_CHECK((k.changed >> slot & 1) || ((k.bridge & k.valid) >> slot & 1));
+            }
+        }, k.bridge);
+        T_EQ_U64(calls, k.calls);
+        T_CHECK((sent & k.changed) == k.changed);
+        if (k.changed == 0xa0000000u) T_EQ_U64(sent, 0xe0000000u);   // one call: first 29, count 3
+        uint32_t separate = 0;
+        vb.bind(k.changed, false, [&](uint32_t, uint32_t, const VkBuffer *, const VkDeviceSize *,
+                                      const VkDeviceSize *) { separate++; }, k.bridge);
+        T_EQ_U64(separate, (uint64_t)std::popcount(k.changed));   // without grouping nothing is bridged
     }
 }
 

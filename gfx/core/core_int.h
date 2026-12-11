@@ -201,9 +201,24 @@ struct StageSummary {
 struct ProgramSummary {
     uint8_t ready, failed;
     uint8_t emulated;   // its geometry stage runs through the emulation (which reads the indices on the CPU)
-    uint8_t vertex_global_readonly;   // all vertex variants proved free of buffer stores
+    uint8_t vertex_global_readonly = 0;   // all vertex variants proved free of buffer stores
+    // Derived by finalize_program_summary before the summary is published: the graphics stages (all but CS), whether
+    // a graphics stage writes memory, and, over every present stage (CS included), dynamic and unknown textures
+    uint8_t gfx_stage_mask = 0, gfx_mem_write = 0, any_tex_dynamic = 0, any_tex_unknown = 0;
     StageSummary st[CG_STAGES];
 };
+inline void finalize_program_summary(ProgramSummary &sum) {
+    sum.gfx_stage_mask = sum.gfx_mem_write = sum.any_tex_dynamic = sum.any_tex_unknown = 0;
+    for (int sg = 0; sg < CG_STAGES; ++sg) {
+        const StageSummary &ss = sum.st[sg];
+        if (!ss.present) continue;
+        sum.any_tex_dynamic |= uint8_t(ss.tex_dynamic != 0);
+        sum.any_tex_unknown |= uint8_t(ss.tex_unknown != 0);
+        if (sg == CG_STAGE_CS) continue;
+        sum.gfx_stage_mask |= uint8_t(1u << sg);
+        sum.gfx_mem_write |= uint8_t(ss.mem_write != 0);
+    }
+}
 // The colour components (4 bits a target, as a channel mask) a draw of the program may write: those its pixel stage
 // writes, none without a pixel stage, all while it is not translated. NVN writes only the output map's components
 // and keeps the target's value elsewhere; Vulkan leaves an attachment component the stage has no output for undefined
@@ -311,7 +326,24 @@ struct Schedule {
     size_t chunk = 0, chunk_used = 0;
 };
 // The bound state the rules read; NVN's state lasts across command buffers and submits, so it carries over batches
+struct BuildScratch {
+    struct Cleared {
+        uint32_t pass, slot;   // slot CG_MAX_COLOR: depth and stencil
+        Attach a;
+    };
+    RangeSet reads, writes, transfer_writes;
+    std::vector<Cleared> cleared;
+
+    void clear() {
+        reads.clear();
+        writes.clear();
+        transfer_writes.clear();
+        cleared.clear();
+        reads.merges = writes.merges = transfer_writes.merges = 0;
+    }
+};
 struct BuildState {
+    BuildScratch scratch;
     uint32_t program = 0;
     CgVattr vattr[CG_MAX_VERTEX] = {};
     CgRange vbuf[CG_MAX_VERTEX] = {};
@@ -332,6 +364,19 @@ struct BuildState {
 };
 // Forms the passes of n recordings run in order as one batch. The schedule's items point into the recordings.
 size_t rec_min_payload(uint32_t op);
+extern const size_t rec_min_payload_table[CG_REC_OP_COUNT];
+bool rec_record_valid_complex(const CgRecHdr *h);
+inline bool rec_record_valid_inline(const CgRecHdr *h, size_t avail) {
+    if (avail < sizeof(CgRecHdr) || h->size < sizeof *h || (h->size & 7) || h->size > avail || h->op >= CG_REC_OP_COUNT)
+        return false;
+    if (h->size < sizeof *h + rec_min_payload_table[h->op]) return false;
+    switch (h->op) {
+    case CG_REC_VIEWPORTS: case CG_REC_SCISSORS: case CG_REC_DEPTH_RANGES:
+    case CG_REC_VATTR: case CG_REC_VBUF: case CG_REC_UPDATE: case CG_REC_CONST:
+        return rec_record_valid_complex(h);
+    default: return true;
+    }
+}
 bool rec_record_valid(const CgRecHdr *h, size_t avail);
 void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, const size_t *bytes, int n, Schedule *out);
 // Bytes of one attachment's level (load and store traffic)

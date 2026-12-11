@@ -469,6 +469,7 @@ struct Vk {
     VkDevice dev = VK_NULL_HANDLE;
     VkQueue q = VK_NULL_HANDLE;
     bool staging_fast = true, mirror_batch = true, pending_transfers = false;
+    uint8_t query_live = 0;
     PFN_vkCmdSetCheckpointNV checkpoint = nullptr;
     PFN_vkGetQueueCheckpointDataNV checkpoint_data = nullptr;
     PFN_vkGetDeviceFaultInfoEXT fault_info = nullptr;
@@ -1067,6 +1068,7 @@ struct Vk {
     std::unordered_map<uint32_t, GPagesL2> gpages_l2;
     uint64_t gpages_generation = 0, gpages_old_readers = 0, gpages_done = 0;
     const VirtMap *virt = nullptr;   // the core's virtual pools (vk_mem_virt_map): their pages in the table too
+    uint64_t virt_generation = 0;    // advanced by each vk_mem_virt_map (map, unmap or range change)
     // Block sub-allocator (vk_dev.cpp) and image memory budget / eviction stats (vk_img.cpp)
     struct MemSpan { uint64_t off, size; };
     struct MemBlock {
@@ -1240,18 +1242,19 @@ struct StorageDescriptorCache {
             return pool && size && a >= addr && n <= size && a - addr <= size - n;
         }
     } ubo_desc_pool[CG_STAGES][CG_MAX_UBO]{};
-    uint64_t ubo_desc_pool_gen = 0;
+    uint64_t ubo_desc_pool_gen = 0, ubo_desc_virt_gen = 0;
     struct StorageTarget {
         uint64_t raw0 = 0, addr = 0, guest = 0;
         uint32_t raw1 = 0, size = 0;
         const PoolBuf *pool = nullptr;
         VkDescriptorBufferInfo info{};
     } storage_targets[256]{};
-    uint64_t storage_target_valid[4] = {}, storage_cache_generation = 0;
+    uint64_t storage_target_valid[4] = {}, storage_cache_generation = 0, storage_cache_virt_generation = 0;
 
-    void check_storage_generation(uint64_t pool_generation) {
-        if (storage_cache_generation == pool_generation) return;
-        storage_cache_generation = pool_generation;
+    // The cache lives over batches (ExecState): physical pool changes and virtual map edits both invalidate it
+    void check_storage_generation(uint64_t pool_generation, uint64_t virt_generation) {
+        if (storage_cache_generation == pool_generation && storage_cache_virt_generation == virt_generation) return;
+        storage_cache_generation = pool_generation, storage_cache_virt_generation = virt_generation;
         memset(storage_target_valid, 0, sizeof storage_target_valid);
     }
 

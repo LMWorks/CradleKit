@@ -333,6 +333,7 @@ static void build_one(Programs *ps, Program *p) {
         __atomic_store_n(&p->state, PROG_FAILED, __ATOMIC_RELEASE);
         return;
     }
+    finalize_program_summary(p->sum);
     __atomic_store_n(&p->sum.ready, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&p->state, PROG_READY, __ATOMIC_RELEASE);
 }

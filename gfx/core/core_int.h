@@ -567,6 +567,9 @@ struct Batch {
     uint64_t alloc_retries_skipped;
     uint64_t mesh_draws, mesh_skipped;   // (CgCoreFrameStats)
     uint64_t gpu_ns;                     // GPU time of batches found done (an earlier batch's, not this one's)
+    // The idle between those parts: within a batch, and over a batch boundary. A frame whose GPU idles waited for
+    // the recorder, and one whose GPU does not is bound by the GPU itself.
+    uint64_t gpu_gap_ns, gpu_batch_gap_ns, gpu_gaps, gpu_batch_gaps;
 };
 struct PoolRetireStats {
     uint64_t mapping_waits = 0, mapping_wait_ns = 0;

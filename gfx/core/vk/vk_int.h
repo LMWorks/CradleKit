@@ -570,12 +570,19 @@ struct Vk {
     uint64_t cmd_waits = 0, cmd_peak = 0;
     uint64_t gpu_acc = 0, gpu_acc_fence = 0;
     uint64_t prof_part_seq = 0, prof_part_end = 0;
+    // The GPU's idle between consecutive parts: inside one batch, and across a batch boundary (gpu_batch_*).
+    // Always gathered, from timestamps retirement already reads: a starved GPU is what tells a recording-bound
+    // frame from a GPU-bound one, and the submit profile cannot be on while that is measured.
+    uint64_t gpu_gap_ns = 0, gpu_gaps = 0, gpu_batch_gap_ns = 0, gpu_batch_gaps = 0;
     uint64_t last_batch_ns = 0;   // GPU duration of the most recent timed batch (adaptive in-flight throttle)
     // The pass profiler (diagnosis, CG_VK_PASS_PROF=<seconds between reports>, 0 off): each pass and dispatch is timed
     // on the GPU and counted under its place in the frame (prof_ord: the work's ordinal since the last present), the
     // totals logged per frame, most costly first. prof_open: the label of the interval open (-1 none), opened again
     // in the next part when a part is submitted with it open
-    struct ProfAcc { uint64_t ns = 0, n = 0, bad = 0; std::string desc; };
+    // lead_ns: the GPU's time between the end of the interval timed before this one and this one's start, in the
+    // same command buffer. A frame's whole lead is the GPU work no pass is timing (copies, layout changes, clears,
+    // the waits at a barrier), reported against the interval that follows it, which says where to look to name it.
+    struct ProfAcc { uint64_t ns = 0, n = 0, bad = 0, lead_ns = 0, leads = 0; std::string desc; };
     int prof = 0;
     uint32_t prof_ord = 0;
     uint32_t pass_causes_every = 0, upscale_paths_seen = 0;

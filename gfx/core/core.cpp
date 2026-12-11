@@ -627,6 +627,8 @@ static void add_batch_stats(CgCore *c, const Batch &b) {
             else c->import_frame[i] += b.import_frame[i];
     }
     f.barriers += b.barriers, f.barriers_saved += b.barriers_saved, f.gpu_ns += b.gpu_ns;
+    f.gpu_gap_ns += b.gpu_gap_ns, f.gpu_batch_gap_ns += b.gpu_batch_gap_ns;
+    f.gpu_gaps += b.gpu_gaps, f.gpu_batch_gaps += b.gpu_batch_gaps;
     f.astc_uploads += b.astc_uploads, f.astc_bc_uploads += b.astc_bc_uploads, f.astc_cache_hits += b.astc_cache_hits;
     f.astc_cache_misses += b.astc_cache_misses, f.astc_upload_ns += b.astc_upload_ns;
     f.pipeline_waits += b.pipeline_waits, f.pipeline_wait_ns += b.pipeline_wait_ns;
@@ -1527,6 +1529,12 @@ void cg_core_present_requested(CgCore *c, const CgImage *img, const int crop[4],
                  (unsigned long long)failed, (unsigned long long)l.submits,
                  c->gap_n ? c->gap_sum / 1e6 / (double)c->gap_n : 0.0, c->gap_max / 1e6, (unsigned long long)c->gap_long,
                  (unsigned long long)c->run_long);
+        // Its own line: whether the GPU waited (idle between parts) or was itself the limit. Needs no profile,
+        // because switching one on moves the issuing thread and changes the very thing being measured.
+        core_log(c, "core: frame %llu GPU idle: %.3f ms over %llu part boundaries, %.3f ms over %llu submission "
+                    "boundaries (GPU busy %.3f ms)",
+                 (unsigned long long)c->total.frames, l.gpu_gap_ns / 1e6, (unsigned long long)l.gpu_gaps,
+                 l.gpu_batch_gap_ns / 1e6, (unsigned long long)l.gpu_batch_gaps, l.gpu_ns / 1e6);
         if (c->profile_import) {
             const auto &m = c->import_frame;
             const uint64_t draw_record = m[IF_DRAW_RECORD] + m[IF_PIPELINE_RECORD] + m[IF_DESC_PREP_RECORD] +

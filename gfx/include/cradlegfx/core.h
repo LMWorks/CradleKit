@@ -608,6 +608,10 @@ typedef struct CgCoreFrameStats {
     uint64_t upload_bytes, upload_pages, texture_uploads, texture_upload_bytes;
     uint64_t pipelines_ready, pipelines_pending, shaders_failed, range_merges;
     uint64_t gpu_ns;                               // GPU time of the frame's submissions, 0 unknown
+    uint64_t gpu_gap_ns, gpu_batch_gap_ns;         // of the interval between those submissions' parts, the GPU's idle
+                                                   // within one submission and over a submission boundary: a frame
+                                                   // whose GPU idles waited for the recorder
+    uint64_t gpu_gaps, gpu_batch_gaps;             // part boundaries each was measured over
     uint64_t versions, version_draws, version_writebacks, version_bytes;   // transfers written as versions, draws
                                                    // bound to versions, extents copied back, bytes copied for them
     uint64_t version_grows;                        // extents grown for a read across their edge

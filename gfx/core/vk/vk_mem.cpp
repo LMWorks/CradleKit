@@ -2206,17 +2206,26 @@ static void cmd_harvest(Vk *v, uint64_t sdone) {
         if (!vkGetQueryPoolResults(v->dev, v->part_times, c->time_base, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] >= ts[0]) {
             const double period = v->props.limits.timestampPeriod;
             ns = (uint64_t)((ts[1] - ts[0]) * period);
-            if (submit_profile_enabled) {
-                if (v->prof_part_seq && v->prof_part_seq + 1 == c->seq) {
-                    const bool same_batch = v->gpu_acc_fence == c->fence;
-                    if (ts[0] > v->prof_part_end)
-                        submit_count(same_batch ? SM_GPU_GAP_NS : SM_GPU_BATCH_GAP_NS,
-                                     (uint64_t)((ts[0] - v->prof_part_end) * period));
+            // The GPU's idle between consecutive parts, which says whether it waits for the recorder. The submit
+            // profile changes the issuing thread, so this is kept out of its switch: it is two timestamps the
+            // retirement already read, and the batch carries the sums to the frame line.
+            if (v->prof_part_seq && v->prof_part_seq + 1 == c->seq) {
+                const bool same_batch = v->gpu_acc_fence == c->fence;
+                const uint64_t gap = ts[0] > v->prof_part_end ? (uint64_t)((ts[0] - v->prof_part_end) * period) : 0;
+                if (same_batch) v->gpu_gap_ns += gap, ++v->gpu_gaps;
+                else v->gpu_batch_gap_ns += gap, ++v->gpu_batch_gaps;
+                if (v->batch) {
+                    v->batch->gpu_gap_ns += same_batch ? gap : 0;
+                    v->batch->gpu_batch_gap_ns += same_batch ? 0 : gap;
+                    v->batch->gpu_gaps += same_batch ? 1 : 0, v->batch->gpu_batch_gaps += same_batch ? 0 : 1;
+                }
+                if (submit_profile_enabled) {
+                    if (gap) submit_count(same_batch ? SM_GPU_GAP_NS : SM_GPU_BATCH_GAP_NS, gap);
                     submit_count(same_batch ? SM_GPU_GAPS : SM_GPU_BATCH_GAPS);
                 }
-                v->prof_part_seq = c->seq;
-                v->prof_part_end = ts[1];
             }
+            v->prof_part_seq = c->seq;
+            v->prof_part_end = ts[1];
         }
         if (v->trace_loss && ns >= 250000000) {
             const auto &p = v->recent[c->seq % 64];

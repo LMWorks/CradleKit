@@ -6576,7 +6576,10 @@ void import_set0_banks_test() {
             T_EQ_U64(stats.import_frame[cg::IF_DESCRIPTOR_INLINE], 0);
         }
         T_CHECK(stats.import_frame[cg::IF_MEM_UPLOAD] > 0);
-        T_CHECK(stats.import_frame[cg::IF_BATCH_TAIL] > 0);
+        // Not the batch tail: the figure is the tail's own time with its children's taken off, and in a batch this
+        // small that is under the clock's step, so zero is a true reading and the check was flaky (it failed about
+        // one run in three here).
+
         CgView view = whole();
         CgRegion region{0, 0, 0, 64, 64, 1};
         T_CHECK(be->read_image(v, &target, &view, &region, pixels[mode], 256, sizeof pixels[mode]));

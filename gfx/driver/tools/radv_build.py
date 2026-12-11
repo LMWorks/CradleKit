@@ -48,13 +48,14 @@ LLVM = Path(os.environ.get('LLVM_BIN', '/opt/homebrew/opt/llvm@21/bin'))
 # ---- the recipe (gfx/driver/README.md "Driver source recipe")
 UPSTREAM = 'https://github.com/mihawk-99/PS5_Mesa.git'
 BASE_REV = '0f86253f674c425052948eb3cb116c81e646a734'   # PS5_Mesa main, 2026-11-10
-# The current console tree extends the eleven-patch tree (0616fc60) with GPU safety fixes.
-TREE = 'e12dca2bce832531f87120f47825a692ed8177d0'
-HOST_TREE = '5df2e95fef04a119aa4be952fa1c30362268bb9b'   # the console tree plus mesa-patches/host
-PATCH_COUNT = 17
+# The current console tree extends the eleven-patch tree (0616fc60) with GPU safety fixes, the waits log (0018) and the
+# submission-end drain on by default (0019).
+TREE = 'f7d996816ce70f377fc50772df73c25f8dbad483'
+HOST_TREE = '8bab333c7d8a75ad4fc7ddb930cac467d2e3d54f'   # the console tree plus mesa-patches/host
+PATCH_COUNT = 19
 HOST_PATCH_COUNT = 6
 BUILD_ID = 'b6df0e3830fbc17704a845c47cfeda643d2e75e0'   # the shader cache key; the host model builds use the same
-RELOCATED_ARCHIVE_SHA256 = 'bb9b2e56dfb9894820bd066741a9f0e6d6b5f9a2269bdde01d350bb1cd524647'
+RELOCATED_ARCHIVE_SHA256 = '3f60dd1918953d03a0858f623aed6ac6fb9ac7b7e94feb906a66bad603404bf0'
 # The prebuilt archive `fetch` takes: the previous recipe's (2026-11-28, ten patches, tree ARCHIVE_TREE), the one DKB
 # and Orbitals ran on the console. It does NOT yet contain 0006-0011; run `radv_build.py build` to produce an archive
 # with the GPU-hang fixes until one built from TREE has been verified on the console.

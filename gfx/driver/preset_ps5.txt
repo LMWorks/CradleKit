@@ -29,30 +29,6 @@
 
 # ======================================================================== driver: required to avoid hangs
 
-[RADV_DEBUG]
-layer = driver
-class = hang
-value = syncshaders
-merge = list
-needs = base (a stock RADV flag)
-dkb = syncshaders (tools/ps5/env.txt:8)
-orbitals = syncshaders (tools/build/ps5/env.txt:10)
-grapnel = unset (ps5/hookshot_env.default.txt has the three switches below instead; host/hos_main.c:623 still calls syncshaders "the one that keeps the GPU from stopping")
-conflict = Grapnel ships without syncshaders, replaced by RADV_PS5_SYNC_CS=1 + one recording a submission + RADV_PS5_LATE_ALLOC=off, a combination proven with Grapnel's replay only. DKB and Orbitals have never run on the console without it (every DKB soak and Orbitals' stage 4 had it on). The preset keeps it: dropping it is a per-runtime performance experiment, made on the console with a plan the user approved.
-what = Every draw and dispatch waits for the shaders of the one before (PS_PARTIAL_FLUSH and CS_PARTIAL_FLUSH, PFP_SYNC_ME): the blunt form of the waits below. Changes no compiled shader and no cache key.
-evidence = Grapnel patch 0005: a title stopped the GPU in the first submission after the one holding the frame's compute passes, and ran with syncshaders. DKB: three ~5 min soaks and the first tunnel at ~57 fps with no hang (docs/ps5.md, 2026-11-28). Orbitals: stage 4, 901 presents, no hang (2026-11-29). Cost: pipelines compiled in play stall 100-400 ms (Orbitals docs/ps5.md), hence the Mac-warmed cache.
-
-[RADV_PS5_SYNC_CS]
-layer = driver
-class = hang
-value = 1
-needs = patch 0004
-dkb = 1 (tools/ps5/env.txt:9)
-orbitals = 1 (tools/build/ps5/env.txt:11)
-grapnel = 1 (ps5/hookshot_env.default.txt:55)
-what = The driver waits for the compute engine (CS_PARTIAL_FLUSH) after each dispatch: the compute half of syncshaders.
-evidence = Grapnel: part of "the combination that runs without GPU hangs on this console" (hookshot_env.default.txt:52-57). DKB: every submission waits for the GPU with it; part submits cost 2-4 ms of the recording thread (memory note dkb-ps5-port, trace of 2026-11-28).
-
 [RADV_PS5_LATE_ALLOC]
 layer = driver
 class = hang
@@ -108,6 +84,31 @@ what = Ignored on the console: Mesa uses emulated timelines there, hence deferre
 
 # ======================================================================== driver: experiments, off unless set
 
+[RADV_PS5_SYNC_CS]
+layer = driver
+class = diag
+value = -
+needs = patch 0004
+dkb = 1 (tools/ps5/env.txt:9)
+orbitals = 1 (tools/build/ps5/env.txt:11)
+grapnel = 1 (ps5/hookshot_env.default.txt:55)
+conflict = The three projects set it; the preset no longer does (the user's decision, 2026-12-12). It guarded the next AGC submission's preamble against the previous submission's compute waves, which patch 0019 drains once a submission; within a submission the application's barriers order a dispatch's writes before their readers.
+what = 1: the driver waits for the compute engine (CS_PARTIAL_FLUSH) after each dispatch, the compute half of syncshaders. Unset: no wait.
+evidence = Orbitals on the console (2026-12-12, c99 on radv-x, C route, 16000 presents with a cold load and a scene change): unset, two runs, no hang, scene GPU 22.14 / 22.17 ms against 23.13 / 23.02 ms with 1; frame time equal (the recording thread bounds it). Before: Grapnel's hang-free combination (hookshot_env.default.txt:52-57).
+
+[RADV_DEBUG]
+layer = driver
+class = diag
+value = -
+merge = list
+needs = base (a stock RADV flag)
+dkb = syncshaders (tools/ps5/env.txt:8)
+orbitals = syncshaders (tools/build/ps5/env.txt:10)
+grapnel = unset (ps5/hookshot_env.default.txt has the three switches below instead; host/hos_main.c:623 still calls syncshaders "the one that keeps the GPU from stopping")
+conflict = DKB and Orbitals still set syncshaders in their own env.txt; the preset no longer does (the user's decision, 2026-12-12: do not use syncshaders). What it guarded against is the next AGC submission's preamble resetting state and writing CU masks, scratch and rings under the previous submission's waves; patch 0019 drains the pipe there once a submission instead.
+what = syncshaders: every draw and dispatch waits for the shaders of the one before (PS_PARTIAL_FLUSH and CS_PARTIAL_FLUSH, PFP_SYNC_ME). Changes no compiled shader and no cache key. Not to be used.
+evidence = Orbitals on the console (2026-12-12, c99 title on radv-x = patches 0001-0019, C route, 16000 presents each, a cold load and the scene change at ~12700): with syncshaders scene GPU 48.77 ms, frame 49.16 ms; without it (RADV_PS5_SYNC_PS unset = none, RADV_PS5_SYNC_CS=1) two runs 23.13 / 23.02 ms GPU, no hang; with RADV_PS5_SYNC_CS unset too (the preset) two runs 22.14 / 22.17 ms, no hang. Earlier: Grapnel patch 0005 (a hang in the first submission after the frame's compute passes, gone with syncshaders), DKB soaks and Orbitals stage 4 ran with it.
+
 [RADV_PS5_SYNC_PS]
 layer = driver
 class = diag
@@ -120,16 +121,17 @@ evidence = An experiment of Grapnel's lot 57; never part of a hang-free combinat
 layer = driver
 class = diag
 value = -
-needs = patches 0004, 0011
-what = Each AGC submission ends with PS_PARTIAL_FLUSH and CS_PARTIAL_FLUSH before its completion (patch 0011 already emits CS_PARTIAL_FLUSH at every AGC submission boundary by default; set RADV_PS5_SUBMIT_CS_FLUSH=0 to disable). An experiment.
+needs = patches 0004, 0011, 0019
+what = Unset or 1 (the default since patch 0019): each AGC submission ends with PS_PARTIAL_FLUSH and CS_PARTIAL_FLUSH before its completion, so the next submission's preamble (which resets the graphics state and writes CU masks, scratch and rings) never runs under the previous submission's waves, as the SDK requires; 0 leaves only RADV_PS5_SUBMIT_CS_FLUSH's compute drain.
+evidence = Orbitals on the console (2026-12-12, C route, 16000 presents each with a cold load and a scene change): on radv-a with RADV_PS5_SUBMIT_IDLE=1, syncshaders off and RADV_PS5_SYNC_PS=none, no hang, scene GPU 26.26 -> 23.07 ms; on radv-x (this default, no env) two more such runs (23.13 / 23.02 ms) and two with RADV_PS5_SYNC_CS=0 (22.14 / 22.17 ms), none hung.
 
 [RADV_PS5_SUBMIT_CS_FLUSH]
 layer = driver
 class = diag
 value = -
 needs = patch 0011
-what = Unset or 1: each AGC submission waits for its compute waves (CS_PARTIAL_FLUSH) before its completion and the next submission, which starts from reset GPU state; 0 turns it off. RADV_PS5_SUBMIT_IDLE=1 covers it.
-evidence = Not run on the console yet. With RADV_PS5_SYNC_CS=1 (the preset) every dispatch already waits, so it adds one wait a submission.
+what = Unset or 1: with RADV_PS5_SUBMIT_IDLE=0, each AGC submission waits for its compute waves (CS_PARTIAL_FLUSH) before its completion and the next submission's preamble; 0 turns it off. RADV_PS5_SUBMIT_IDLE (on by default) covers it.
+evidence = Not run on the console yet.
 
 [RADV_PS5_SUSPEND_POINT]
 layer = driver
@@ -196,7 +198,7 @@ value = 1
 dkb = no switch: a part and its prologue a submission (runtime/vk_sync.c:818)
 orbitals = no switch
 grapnel = RX_VK_BATCH_MAX=1 (ps5/hookshot_env.default.txt:56; default 32, gpu/vk/vk_replay.cpp:984)
-conflict = Only Grapnel bounds it. One recording a submission alone made the hang ten times sooner (patch 0004's message); it is safe only together with RADV_PS5_SYNC_CS=1 and RADV_PS5_LATE_ALLOC=off. DKB's two command buffers a submission (prologue and part) under syncshaders have had no hang.
+conflict = Only Grapnel bounds it. One recording a submission alone made the hang ten times sooner (patch 0004's message); that was before patch 0019 drained the pipe at each submission's end, and the preset keeps the bound. DKB's two command buffers a submission (prologue and part) under syncshaders have had no hang.
 what = Command buffers held per vkQueueSubmit at most.
 evidence = Grapnel's hang-free combination.
 

@@ -90,8 +90,7 @@ int main(void) {
     T_EQ_U64(cg_preset_count(p), 29);
 
     // The hang-class switches: exactly these, and each set by the preset.
-    const char *const hang[] = {"RADV_DEBUG", "RADV_PS5_SYNC_CS", "RADV_PS5_LATE_ALLOC", "cg.submit_batch_max",
-                                "cg.mesh_as_compute", "cg.zero_upload"};
+    const char *const hang[] = {"RADV_PS5_LATE_ALLOC", "cg.submit_batch_max", "cg.mesh_as_compute", "cg.zero_upload"};
     int nhang = 0;
     for (int i = 0; i < cg_preset_count(p); i++) {
         const CgSwitch *s = cg_preset_at(p, i);
@@ -104,8 +103,8 @@ int main(void) {
         T_CHECK(*s->what && *s->evidence);
     }
     T_EQ_U64(nhang, sizeof hang / sizeof *hang);
-    T_CHECK(!strcmp(cg_preset_value(p, "RADV_DEBUG", ""), "syncshaders"));
-    T_CHECK(!strcmp(cg_preset_value(p, "RADV_PS5_SYNC_CS", ""), "1"));
+    T_CHECK(!strcmp(cg_preset_value(p, "RADV_DEBUG", "unset"), "unset"));   // syncshaders: not used
+    T_CHECK(!strcmp(cg_preset_value(p, "RADV_PS5_SYNC_CS", "unset"), "unset"));
     T_CHECK(!strcmp(cg_preset_value(p, "RADV_PS5_LATE_ALLOC", ""), "off"));
     T_EQ_U64(cg_preset_int(p, "cg.submit_batch_max", 0), 1);
     T_EQ_U64(cg_preset_int(p, "cg.compile_stack_mib", 0), 8);
@@ -121,8 +120,8 @@ int main(void) {
     T_EQ_U64(cg_preset_env_text(p, NULL, text, need + 1), need);
     char *golden = read_src("driver/ps5/env.default.txt");
     T_CHECK(golden && !strcmp(golden, text));
-    T_CHECK(strstr(text, "\nRADV_DEBUG=syncshaders\n") && strstr(text, "\nRADV_PS5_SYNC_CS=1\n"));
-    T_CHECK(!strstr(text, "\nRADV_PS5_SYNC_PS="));   // experiments only as comments
+    T_CHECK(strstr(text, "\nRADV_PS5_LATE_ALLOC=off\n"));
+    T_CHECK(!strstr(text, "\nRADV_PS5_SYNC_PS=") && !strstr(text, "\nRADV_PS5_SYNC_CS=") && !strstr(text, "\nRADV_DEBUG="));   // diagnostics only as comments
     free(golden);
     free(text);
     char small[16];
@@ -165,9 +164,9 @@ int main(void) {
     CgApplyReport r;
     fake_reset();
     T_EQ_U64(cg_preset_apply(p, &ops, "/data/t", &r), 0);
-    T_EQ_U64(r.set, 6);
+    T_EQ_U64(r.set, 4);
     T_CHECK(r.merged == 0 && r.kept == 0 && r.failed == 0);
-    T_CHECK(!strcmp(fake_get(NULL, "RADV_DEBUG"), "syncshaders"));
+    T_CHECK(fake_get(NULL, "RADV_DEBUG") == NULL);
     T_CHECK(!strcmp(fake_get(NULL, "MESA_SHADER_CACHE_DIR"), "/data/t/mesa-cache"));
     T_CHECK(fake_get(NULL, "RADV_PS5_SYNC_PS") == NULL);
     // Again: nothing to do.
@@ -175,28 +174,27 @@ int main(void) {
     cg_preset_apply(p, &ops, "/data/t", &r);
     T_CHECK(r.set == 0 && r.merged == 0 && r.kept == 0 && env_sets == 0);
 
-    // env.txt's values win; a hang switch overridden is counted; RADV_DEBUG gets syncshaders added.
+    // env.txt's values win; a hang switch overridden is counted; a diagnostic the preset leaves unset is untouched.
     fake_reset();
     fake_set(NULL, "RADV_DEBUG", "nocache");
-    fake_set(NULL, "RADV_PS5_SYNC_CS", "0");
+    fake_set(NULL, "RADV_PS5_LATE_ALLOC", "gfx10");
     fake_set(NULL, "MESA_SHADER_CACHE_MAX_SIZE", "1G");
     T_EQ_U64(cg_preset_apply(p, &ops, NULL, &r), 1);
-    T_CHECK(!strcmp(fake_get(NULL, "RADV_DEBUG"), "nocache,syncshaders"));
-    T_CHECK(!strcmp(fake_get(NULL, "RADV_PS5_SYNC_CS"), "0"));
+    T_CHECK(!strcmp(fake_get(NULL, "RADV_DEBUG"), "nocache"));
+    T_CHECK(!strcmp(fake_get(NULL, "RADV_PS5_LATE_ALLOC"), "gfx10"));
     T_CHECK(!strcmp(fake_get(NULL, "MESA_SHADER_CACHE_MAX_SIZE"), "1G"));
     T_CHECK(fake_get(NULL, "MESA_SHADER_CACHE_DIR") == NULL);   // no data folder: left to the driver's default
-    T_CHECK(r.merged == 1 && r.kept == 2 && r.hang_overridden == 1 && r.set == 2);
+    T_CHECK(r.merged == 0 && r.kept == 2 && r.hang_overridden == 1 && r.set == 1);
 
-    fake_reset();
-    fake_set(NULL, "RADV_DEBUG", "-syncshaders,nocache");
-    cg_preset_apply(p, &ops, "/data/t", &r);
-    T_CHECK(!strcmp(fake_get(NULL, "RADV_DEBUG"), "nocache"));
-    T_EQ_U64(r.hang_overridden, 1);
-
-    const char *builtin_text = cg_preset_ps5_text();
-    CgPreset *custom = cg_preset_parse(builtin_text, strlen(builtin_text), err, sizeof err);
+    // A list switch (another preset's): the preset's words are added to env.txt's; "-word" stays, as written.
+    static const char list_text[] = "[RADV_DEBUG]\nlayer = driver\nclass = hang\nvalue = syncshaders\nmerge = list\n";
+    CgPreset *custom = cg_preset_parse(list_text, sizeof list_text - 1, err, sizeof err);
     T_CHECK(custom);
     if (custom) {
+        fake_reset();
+        fake_set(NULL, "RADV_DEBUG", "nocache");
+        T_EQ_U64(cg_preset_apply(custom, &ops, "/data/t", &r), 0);
+        T_CHECK(!strcmp(fake_get(NULL, "RADV_DEBUG"), "nocache,syncshaders") && r.merged == 1);
         fake_reset();
         fake_set(NULL, "RADV_DEBUG", "-syncshaders,nocache");
         T_EQ_U64(cg_preset_apply(custom, &ops, "/data/t", &r), 0);

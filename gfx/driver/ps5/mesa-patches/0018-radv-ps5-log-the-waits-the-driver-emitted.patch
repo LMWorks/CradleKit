@@ -1,0 +1,62 @@
+Subject: [PATCH 18/18] radv/ps5: log the waits the driver emitted
+
+The submissions line printed the switches (submit_idle=, cs_flush=), not what
+ran: with RADV_PS5_SUBMIT_IDLE=1 it still said cs_flush=1, and nothing logged
+RADV_PS5_SYNC_PS or RADV_PS5_SYNC_CS, because no title calls
+radv_ps5_waits_settings(). The driver now says it itself: once, after draws
+have run, a "radv/ps5 waits:" line with the switches as it parsed them
+(radv_ps5_waits_settings) and the drain that ends each AGC submission; and on
+every 10 s submissions line, end= (ps+cs, cs or none, as radv_ps5_cs_submit
+chooses it) and the window's draws, dispatches and wait counts
+(radv_ps5_waits_stats deltas). No shader, cache key or GPU command changes.
+
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -14,6 +14,7 @@
+ #include "util/os_time.h"
+ #include "util/u_atomic.h"
+ #include "util/u_math.h"
++#include "radv_ps5_waits.h"
+ #include "sid.h"
+ 
+ /* Command streams. The console faults a PM4 INDIRECT_BUFFER into title memory
+@@ -585,12 +586,34 @@
+       return;
+    uint64_t times[3];
+    radv_ps5_submit_times(times);
++
++   /* The waits the driver actually emitted in this window: the end of each AGC
++    * submission as radv_ps5_cs_submit chooses it, and the command buffers'
++    * wait counts (radv_ps5_waits.h; a command buffer's counts arrive when it
++    * ends), so a log shows what ran rather than what the switches say. */
++   static uint64_t last_waits[RADV_PS5_WAITS_STAT_COUNT];
++   static bool settings_logged;
++   uint64_t waits[RADV_PS5_WAITS_STAT_COUNT] = {0};
++   radv_ps5_waits_stats(waits, RADV_PS5_WAITS_STAT_COUNT);
++   uint64_t d[RADV_PS5_WAITS_STAT_COUNT];
++   for (unsigned i = 0; i < RADV_PS5_WAITS_STAT_COUNT; i++)
++      d[i] = waits[i] - last_waits[i], last_waits[i] = waits[i];
++   const char *const end = radv_ps5_submit_idle()       ? "ps+cs"
++                           : radv_ps5_submit_cs_flush() ? "cs"
++                                                        : "none";
++   if (!settings_logged) {
++      /* Once, after draws have run, so the syncshaders state is known. */
++      fprintf(stderr, "radv/ps5 waits: %s; submission end drain: %s\n", radv_ps5_waits_settings(), end);
++      settings_logged = true;
++   }
+    fprintf(stderr,
+            "radv/ps5 submissions: window count=%" PRIu64 " kwords=%" PRIu64 " claim_ms=%.1f copy_ms=%.1f flush_ms=%.1f"
+-           " agc_ms=%.1f suspend_ms=%.1f submit_idle=%u cs_flush=%u\n",
++           " agc_ms=%.1f suspend_ms=%.1f end=%s draws=%" PRIu64 " dispatches=%" PRIu64 " ps_waits=%" PRIu64
++           " program_waits=%" PRIu64 "+%" PRIu64 "+%" PRIu64 " vs_waits=%" PRIu64 " cs_waits=%" PRIu64 "\n",
+            radv_ps5_submit_window.count, radv_ps5_submit_window.words / 1024, radv_ps5_submit_window.claim_ns / 1e6,
+-           radv_ps5_submit_window.copy_ns / 1e6, times[0] / 1e6, times[1] / 1e6, times[2] / 1e6,
+-           (unsigned)radv_ps5_submit_idle(), (unsigned)radv_ps5_submit_cs_flush());
++           radv_ps5_submit_window.copy_ns / 1e6, times[0] / 1e6, times[1] / 1e6, times[2] / 1e6, end,
++           d[RADV_PS5_WAITS_DRAWS], d[RADV_PS5_WAITS_DISPATCHES], d[RADV_PS5_WAITS_EACH], d[RADV_PS5_WAITS_PROGRAM],
++           d[RADV_PS5_WAITS_FIRST], d[RADV_PS5_WAITS_DISPATCH], d[RADV_PS5_WAITS_VERTEX], d[RADV_PS5_WAITS_COMPUTE]);
+    memset(&radv_ps5_submit_window, 0, sizeof(radv_ps5_submit_window));
+    radv_ps5_submit_window.window_start = now;
+ }

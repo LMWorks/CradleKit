@@ -78,6 +78,8 @@ The console driver (`ps5/mesa-patches/`). Patches 0001–0011 produce tree `0616
 The current build extends it with bounded queue completion (0012), checked tessellation state
 (0013), VideoOut fence failure handling (0014), bounded final scanout and worker
 teardown (0015), and a shared two-second deadline for submit-side ring and tessellation waits (0016).
+Patch 0018 makes the driver log the waits it emitted, and 0019 drains the pipe at the end of every AGC submission by
+default (below).
 An empty fenced submit tracks the last submitted marker without changing tessellation state. The PS5 diagnostics API exposes the displayed FIFO flip ID and the
 teardown result to titles using the static driver. The linked ICD resolves its entry
 points on graphics use.
@@ -87,7 +89,7 @@ points on graphics use.
 | 0001 | radv/ps5: an emulated indirect task draw costs what its count buffer draws | Emulated indirect task draws recorded every chunk `maxTaskWorkGroupTotalCount` could need for every draw slot: draws go in groups, chunks take the group's workgroups one draw after the other, a prepass writes the table (`RADV_PS5_TASK_WORKGROUPS` budget) | Grapnel, on the console: count@64 took 9.2 ms and count@4096 586 ms for a count of 1; ~148-311 us of GPU a draw slot |
 | 0002 | ac/nir/ngg_mesh: a mesh shader that never sets its outputs emits nothing | A mesh shader returning before `SetMeshOutputsEXT` sent `GS_ALLOC_REQ` with whatever m0 held: the GPU waited for ~a million primitives until the device was lost (**a hang**). Counts start at 0 | Grapnel pipeline 67: `m0 = 0xffffe002`, device lost; with the fix it compiles to the hand-fixed variant's binary, which the console drew with no hang; 24 repro binaries bit-identical |
 | 0003 | radv/ps5: the command processor skips an emulated indirect task draw's empty chunks | Flat `COND_EXEC` blocks skip empty chunks (~0.8 us each). `RADV_PS5_TASK_COND_EXEC=0` turns it off | Grapnel: a nested first version drew right, then the console stopped answering a minute after the title ended; the flat blocks did not |
-| 0004 | radv/ps5: three experiments on waiting for the shaders | `RADV_PS5_SYNC_CS`, `RADV_PS5_SYNC_PS`, `RADV_PS5_SUBMIT_IDLE`: the halves of `syncshaders` and an end-of-submission flush. **`RADV_PS5_SYNC_CS=1` is in all three presets**. (Grapnel's 0005; its submission log line no longer prints Grapnel 0004's large-allocation counters) | Grapnel: a title stopped the GPU in the first submission after the frame's compute passes (ten times sooner with one command buffer a submission) and ran with `syncshaders` |
+| 0004 | radv/ps5: three experiments on waiting for the shaders | `RADV_PS5_SYNC_CS`, `RADV_PS5_SYNC_PS`, `RADV_PS5_SUBMIT_IDLE`: the halves of `syncshaders` and an end-of-submission flush. **`RADV_PS5_SYNC_CS=1` is in all three projects' env.txt; the kit preset leaves it unset since 2026-12-12**. (Grapnel's 0005; its submission log line no longer prints Grapnel 0004's large-allocation counters) | Grapnel: a title stopped the GPU in the first submission after the frame's compute passes (ten times sooner with one command buffer a submission) and ran with `syncshaders` |
 | 0005 | radv/ps5: narrower waits between draws, late allocation and shader culling switches | `RADV_PS5_SYNC_PS=program/vertex`, `RADV_PS5_LATE_ALLOC=off/gfx10`, `RADV_PS5_NGGC=0`, counters for the log. **`RADV_PS5_LATE_ALLOC=off` is in all three presets** (Grapnel's 0006) | Grapnel lot 57; off is in its hang-free combination |
 | 0006 | radv/ps5: the queue's marker and the GPU clock are written past the GL2 | Sets `CACHE_POLICY = kBypass` (`3u << 25`) on completion and GPU-clock `RELEASE_MEM` packets so CPU-polled writes reach memory immediately instead of sitting dirty in GL2 | amdgpu GFX10 fences; previously waits stalled until the next GL2 writeback / suspendPoint |
 | 0007 | radv/ps5: suspend points in order with the submissions, once a frame, and one every 50 ms when none come | Serializes `sceAgcSuspendPoint()` and `sceAgcDriverSubmitDcb()` under one lock; one suspend point a frame, when a present is queued, and one every 50 ms while idle, without waiting for the previous one (the system blocks the call while one is in flight). `RADV_PS5_SUSPEND_POINT=submit` restores one after each submission | DKB on the console, same route: 52.7 fps over it and 46.7 in the mining tunnel once a frame, against 42.2 and 31.4 after each submission; console `klog.log` (`### suspendPoint timeout 200msec` before power-offs, which is also what a GPU hang leaves) |
@@ -95,6 +97,8 @@ points on graphics use.
 | 0009 | radv/ps5: enable `spi_cu_en` and GC 10.1.3 GFX10 hang workarounds | Initializes `info->spi_cu_en = ~0u` so `SPI_SHADER_PGM_RSRC3_*` and `COMPUTE_STATIC_THREAD_MGMT_SE*` CU masks are not zeroed, and inherits `has_zero_index_buffer_bug` and `has_two_planes_iterate256_bug` from `CHIP_GFX1013` | `ac_gpu_info.c` (`set_custom_cu_en_mask`, GFX10 VGT zero-index-buffer hang, GFX10 4x MSAA D/S DB hang); none touches `compiler_info` or shader cache keys |
 | 0010 | radv/ps5: use `TIME_UTC` (`CLOCK_REALTIME`) for `cnd_timedwait` deadlines | Converts the relative wait from monotonic `os_time_get_nano()` onto `timespec_get(&until, TIME_UTC)` so `cnd_timedwait()` actually sleeps instead of immediately returning `ETIMEDOUT` and spinning under `sync_lock` | `radv_ps5_sync.c` previously passed monotonic timestamps to `pthread_cond_timedwait` (realtime default), risking `SCHED_FIFO` starvation on the console |
 | 0011 | radv/ps5: drain compute waves at each AGC submission boundary | Emits `PKT3_EVENT_WRITE(CS_PARTIAL_FLUSH)` before every AGC submission boundary / completion by default (`RADV_PS5_SUBMIT_CS_FLUSH=0` disables; skipped if `RADV_PS5_SUBMIT_IDLE=1` already emits PS+CS flushes) | Each AGC submission starts from reset GPU state (`PKT3_CLEAR_STATE` / `suspendPoint`), and `RELEASE_MEM` alone does not drain in-flight compute waves on GFX10 |
+| 0018 | radv/ps5: log the waits the driver emitted | Once, after draws have run, a `radv/ps5 waits:` line with the switches as the driver parsed them (`radv_ps5_waits_settings`: `RADV_PS5_SYNC_PS`, `RADV_PS5_SYNC_CS`, syncshaders, late alloc, NGG culling) and the drain that ends each AGC submission; every 10 s submissions line carries `end=` (`ps+cs`, `cs` or `none`, as `radv_ps5_cs_submit` chooses it; it replaces `submit_idle=`/`cs_flush=`, which echoed the switches) and the window's `draws=`, `dispatches=`, `ps_waits=`, `program_waits=` (program+first+dispatch), `vs_waits=`, `cs_waits=` | Orbitals' 2026-12-12 SUBMIT_IDLE console runs: nothing logged SYNC_PS/SYNC_CS, and `cs_flush=1` was printed while the submission ended with PS+CS; no GPU command, shader or cache key changes |
+| 0019 | radv/ps5: drain the pipe at each AGC submission's end by default | `RADV_PS5_SUBMIT_IDLE` (PS_PARTIAL_FLUSH + CS_PARTIAL_FLUSH before each submission's completion) is on unless 0. The next submission starts with RADV's preamble, which waits only for the vertex stages before it resets the graphics state and writes CU masks, scratch and rings; the SDK allows a default-state reset only with the graphics pipe idle ("may cause the GPU to hang") and the shader control registers only after waiting for idle. The winsys comments that said AGC resets state at every submission now say it does so only at a suspend point | Orbitals on the console, 2026-12-12, one run each: syncshaders off + `RADV_PS5_SYNC_PS=none` + this drain, no hang, scene GPU 26.26 -> 23.07 ms (22.13 with `RADV_PS5_SYNC_CS=0`); then two runs each on radv-x (23.13 / 23.02 and 22.14 / 22.17 ms, cold load and scene change included), none hung; the preset dropped `syncshaders` and `RADV_PS5_SYNC_CS` |
 
 The shader-preparation driver (`ps5/mesa-patches/host/`, on top of the console series): the same driver
 built for a computer on the PS5 winsys's host model, with the same build id, so the cache it fills is the console's.
@@ -204,8 +208,6 @@ the preset; a hang-class switch it overrides gets a WARNING line and is counted.
 
 | Switch | Preset | DKB | Orbitals | Grapnel |
 |---|---|---|---|---|
-| `RADV_DEBUG` | `syncshaders` | `syncshaders` | `syncshaders` | unset (**conflict**) |
-| `RADV_PS5_SYNC_CS` | `1` | `1` | `1` | `1` |
 | `RADV_PS5_LATE_ALLOC` | `off` | `off` | `off` | `off` |
 | `cg.submit_batch_max` | `1` | no switch: a part + prologue a submission (**conflict**) | no switch | `RX_VK_BATCH_MAX=1` |
 | `cg.mesh_as_compute` | `1` | no mesh shaders recorded | `ORBITALS_MESH_COMPUTE` on for RADV | `RX_VK_FORCE_MESH_FALLBACK=1` |
@@ -218,13 +220,17 @@ Safety: `cg.pipeline_cache_file=0`,
 `RADV_PS5_TASK_WORKGROUPS=65536`, `cg.evict_keep_free_mib=1200`, `cg.display_size` (**conflict**: Grapnel 2560x1440,
 the others the largest mode; left to the runtime), `cg.replay_threads` (each replay its own). Workarounds:
 `cg.compile_stack_mib=8`, `cg.vram_mirror=0`, `cg.display_refresh_mhz=59940`, `RADV_PS5_TASK_COND_EXEC` (default on).
-Diagnostics, never set: `RADV_PS5_SYNC_PS`, `RADV_PS5_SUBMIT_IDLE`, `RADV_PS5_NGGC`,
+Diagnostics, never set: `RADV_DEBUG` (no `syncshaders`: below), `RADV_PS5_SYNC_CS`, `RADV_PS5_SYNC_PS`, `RADV_PS5_SUBMIT_IDLE` (on in the driver by default since patch 0019), `RADV_PS5_NGGC`,
 `MESA_VK_ENABLE_SUBMIT_THREAD` (ignored on the console), and the three switches of later branch commits.
 
-The conflicts, resolved: `syncshaders` stays on because DKB and Orbitals have never run without it and Grapnel's
-replacement combination was proven with Grapnel's replay only; one command buffer a submission is the preset's value
-because it is part of the only combination proven without `syncshaders`, but patch 0004's message says that alone it
-made the hang ten times sooner, so a runtime that keeps `syncshaders` may keep its own batching. The disk cache is
+The conflicts, resolved: `syncshaders` is not used (the user's decision, 2026-12-12). It waited after every draw and
+dispatch; what it guarded against is the next AGC submission's preamble resetting state under the previous
+submission's waves, which patch 0019 now drains once a submission. Orbitals on the console (c99 title on radv-x, C route,
+16000 presents with a cold load and a scene change, every run hang-free): scene GPU 48.77 ms with it, 23.13 / 23.02 ms
+without it but with `RADV_PS5_SYNC_CS=1`, 22.14 / 22.17 ms with neither (the preset: no per-draw or per-dispatch wait).
+DKB and Orbitals still set both in their own env.txt. One command buffer a submission stays the preset's value: patch
+0004's message says that without the waits it made the hang ten times sooner, before patch 0019 drained each
+submission's end. The disk cache is
 writable (the read-only switch left the recipe on 2026-11-30); it is prepared off the console by the host driver. `python3 gfx/driver/tools/preset.py table` prints the whole table.
 
 ## 4. The shared code (driver.h, driver_ps5.h)

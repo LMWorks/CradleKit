@@ -1,0 +1,82 @@
+Subject: [PATCH 19/19] radv/ps5: drain the pipe at each AGC submission's end by default
+
+Every AGC submission starts with RADV's initial preamble, which waits only for
+the vertex stages before it resets the graphics state and writes the CU masks,
+scratch and rings again. The SDK allows resetting the default hardware state
+only when the graphics pipeline is idle ("may cause the GPU to hang") and the
+shader control registers only after waiting for idle. Patch 0011 drained the
+compute waves there; the pixel waves of the previous submission could still
+run. RADV_PS5_SUBMIT_IDLE (patch 0004: PS_PARTIAL_FLUSH and CS_PARTIAL_FLUSH
+before each submission's completion) is now on unless set to 0.
+
+This is what RADV_DEBUG=syncshaders achieved as a side effect, with one wait a
+submission instead of one after every draw: Orbitals on the console
+(2026-12-12, C route, one run each) with syncshaders off, RADV_PS5_SYNC_PS=none
+and this drain did not hang, scene GPU time 26.26 -> 23.07 ms (22.13 ms with
+RADV_PS5_SYNC_CS=0 too). The comments that said AGC resets the state at every
+submission now say what the SDK does: it keeps it, and resets it only at a
+suspend point. No shader or cache key changes.
+
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -35,12 +35,16 @@
+  * draws in one command buffer). */
+ #define RADV_PS5_SUBMIT_MAX_DW ((1u << 20) - 64)
+ 
+-/* Each AGC submission starts from reset GPU state: the same 131,000 draws split
+- * into two submissions drew only the first part. So a submission is split
+- * only where the GPU state is the preamble's -- where a stream starts, and at
+- * a split RADV asked for (cs_split), after which it re-emits its state -- and
+- * every part after the first starts with the preamble again. A stream asks for
+- * a split once it holds this many words past the last one. */
++/* Every AGC submission starts with RADV's initial preamble, which resets the
++ * graphics state (radv_init_graphics_state) and writes the queue's rings,
++ * scratch and CU masks again; AGC itself keeps state between submissions and
++ * resets it only at a suspend point. (The same 131,000 draws split into two
++ * submissions drew only the first part; that was seen while a suspend point
++ * still followed every submission.) So a submission is split only where the GPU state is the
++ * preamble's -- where a stream starts, and at a split RADV asked for
++ * (cs_split), after which it re-emits its state -- and every part after the
++ * first starts with the preamble again. A stream asks for a split once it
++ * holds this many words past the last one. */
+ #define RADV_PS5_SPLIT_DUE_DW (512u * 1024)
+ 
+ static bool
+@@ -330,12 +334,20 @@
+  * but these packets writes them on the GPU. */
+ #define RADV_PS5_RELEASE_MEM_BYPASS (3u << 25)
+ 
+-/* Each AGC submission starts from reset GPU state (AGC's preamble /
+- * suspendPoint), and RELEASE_MEM(CACHE_FLUSH_AND_INV_TS_EVENT) does not wait
+- * for in-flight compute wavefronts on GFX10 without CS_PARTIAL_FLUSH.
+- * Drain compute waves before every AGC submission boundary by default
+- * (RADV_PS5_SUBMIT_CS_FLUSH=0 disables it); RADV_PS5_SUBMIT_IDLE=1 adds
+- * PS_PARTIAL_FLUSH as well. */
++/* Each AGC submission ends with the pipe drained (PS_PARTIAL_FLUSH and
++ * CS_PARTIAL_FLUSH), because the next one starts with RADV's preamble (see
++ * RADV_PS5_SPLIT_DUE_DW), which only waits for the vertex stages before it
++ * resets the graphics state and writes the CU masks, scratch and rings: the
++ * SDK allows resetting the default hardware state "only when the graphics
++ * pipeline is idle" (it "may cause the GPU to hang" otherwise) and the shader
++ * control (CU mask) registers only after waiting for idle. The waves of the
++ * previous submission would otherwise still run; RELEASE_MEM
++ * (CACHE_FLUSH_AND_INV_TS_EVENT) does not wait for them on GFX10. This is
++ * what RADV_DEBUG=syncshaders achieved as a side effect, at a wait after every
++ * draw instead of one per submission (Orbitals, 2026-12-12: no hang, scene GPU
++ * time 26.3 -> 23.1 ms with the per-draw waits replaced by this).
++ * RADV_PS5_SUBMIT_IDLE=0 drains only the compute waves (the older behaviour,
++ * RADV_PS5_SUBMIT_CS_FLUSH, on unless 0), or nothing with both 0. */
+ #define RADV_PS5_IDLE_WORDS 4
+ #define RADV_PS5_CS_FLUSH_WORDS 2
+ 
+@@ -345,7 +357,7 @@
+    static int on = -1;
+    if (on < 0) {
+       const char *const setting = getenv("RADV_PS5_SUBMIT_IDLE");
+-      on = setting && atoi(setting) != 0;
++      on = !setting || atoi(setting) != 0;
+    }
+    return on != 0;
+ }

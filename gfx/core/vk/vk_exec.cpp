@@ -428,8 +428,17 @@ struct Enc {
     std::vector<uint32_t> import_sampled;
     struct CleanViews {
         const Program *program = nullptr;
+        const VkProg *set = nullptr;   // the set the scan read: a geometry-stage program's is its topology's
         uint64_t dirty, writes, write_gen, copy_writes, readback_writes, pools, flush;
         uint32_t gen[CG_STAGES];
+        // The recorded conclusion still stands: the same program, the same set of it (another set reads other
+        // bindings), and nothing the scan read has changed since.
+        bool hit(const Program *p, const VkProg *vp, const Vk *v, const uint32_t *state_gen) const {
+            return program == p && set == vp && dirty == v->pool_dirty_gen && writes == v->import_write_epoch &&
+                   write_gen == v->import_write_gen && copy_writes == v->copy_gpu_write_epoch &&
+                   readback_writes == v->readback_write_epoch && pools == v->pool_generation &&
+                   flush == v->flush_gen && !memcmp(gen, state_gen, sizeof gen);
+        }
     } clean_views[2][2];
     uint64_t eager_sweep_dirty_gen = 0, eager_sweep_cpu_done = 0;
     uint64_t import_descriptors_seq = 0;
@@ -2376,7 +2385,7 @@ static void shader_written(Enc &e, const Program *p, const VkProg *vp, int point
     } else for (const PoolBuf *p : pools) vk_mem_import_written(v, p);
 }
 
-static bool import_program_views(Enc &e, bool compute, bool without_wait);
+static bool import_program_views(Enc &e, bool compute, bool without_wait, int prim = -1);
 
 // Check before an SSBO or storage texel can change imported bytes that still have a newer image copy.
 enum class ImportOutputs { Ready, Rebind, Failed };
@@ -3402,20 +3411,19 @@ static void import_dirty_view(Enc &e, uint32_t id) {
 }
 
 // Gather the dirty views the next program may use. An unresolved handle requires full validation.
-static bool import_program_views(Enc &e, bool compute, bool without_wait) {
+// prim: the draw's primitive (-1: none), which picks a geometry-stage program's set.
+static bool import_program_views(Enc &e, bool compute, bool without_wait, int prim) {
     ImportFetchScope timing(e.b, IF_FETCH_VIEWS);
     e.import_sampled.clear();
     const Program *p = encode_program(e, compute ? e.state().cprogram : e.state().program, SM_LOOKUP_BIND);
     if (!p || __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) != PROG_READY || !p->be || p->emulated)
         return false;
-    const auto *vp = (const VkProg *)p->be;
+    const VkProg *vp = vk_precheck_set(p, compute, prim);
+    if (!vp) return false;
     Vk *v = e.v;
     auto &clean = e.clean_views[compute][without_wait];
     const bool cache = !v->virt && !e.b->trace;
-    if (cache && clean.program == p && clean.dirty == v->pool_dirty_gen && clean.writes == v->import_write_epoch &&
-        clean.write_gen == v->import_write_gen && clean.copy_writes == v->copy_gpu_write_epoch &&
-        clean.readback_writes == v->readback_write_epoch && clean.pools == v->pool_generation &&
-        clean.flush == v->flush_gen && !memcmp(clean.gen, e.state().gen, sizeof clean.gen)) return true;
+    if (cache && clean.hit(p, vp, v, e.state().gen)) return true;
     clean.program = nullptr;
     for (uint32_t m = vp->active_stages; m; m &= m - 1) {
         const int st = std::countr_zero(m);
@@ -3449,14 +3457,14 @@ static bool import_program_views(Enc &e, bool compute, bool without_wait) {
         }
     }
     if (cache && e.import_sampled.empty()) {
-        clean = {p, v->pool_dirty_gen, v->import_write_epoch, v->import_write_gen, v->copy_gpu_write_epoch,
+        clean = {p, vp, v->pool_dirty_gen, v->import_write_epoch, v->import_write_gen, v->copy_gpu_write_epoch,
                  v->readback_write_epoch, v->pool_generation, v->flush_gen, {}};
         memcpy(clean.gen, e.state().gen, sizeof clean.gen);
     }
     return true;
 }
 
-static void refresh_import_images(Enc &e, bool resolve, bool compute, bool handles_ready) {
+static void refresh_import_images(Enc &e, bool resolve, bool compute, bool handles_ready, int prim) {
     Vk *v = e.v;
     const bool resume = e.in_pass;
     const int load = e.pass_storage_only ? 2 : 1;
@@ -3477,7 +3485,7 @@ static void refresh_import_images(Enc &e, bool resolve, bool compute, bool handl
             handles_ready = false;
         }
         // Handle words that a shader could have changed are read only after its recording part finishes.
-        const bool known = resolve && (handles_ready || import_program_views(e, compute, false));
+        const bool known = resolve && (handles_ready || import_program_views(e, compute, false, prim));
         if (!sync_flush(e) || vk_submit_terminal(v)) return;
         if (!first_pass && known && !merged && (e.import_sampled.empty() || e.import_sampled == prev_sampled) &&
             !v->import_merge_pending)
@@ -5064,6 +5072,35 @@ bool prepare_images(Enc &e, const Schedule &s) {
 
 }   // namespace
 
+// The set a draw of p with primitive prim binds (draw()): a native geometry-stage program draws with the set of its
+// input topology, which holds the geometry stage the base set leaves out. Null when that cannot be known before the
+// work: a texel specialization not chosen yet (texel_program), a graphics draw that may fall back to its stand-in's
+// set while the real pipeline is built, or a geometry-stage program without a draw record.
+const VkProg *vk_precheck_set(const Program *p, bool compute, int prim) {
+    const auto *vp = (const VkProg *)p->be;
+    if (!p->texel_slots.empty()) return nullptr;
+    if (compute) return vp;
+    if (vp->pull) return nullptr;   // (only built with stand-ins on)
+    if (!p->st[CG_STAGE_GS].present) return vp;
+    if (prim < 0) return nullptr;
+    const int t = gs_input(prim);
+    return t >= 0 ? vp->topo[t] : nullptr;
+}
+
+// Test hook (gfx/tests/t_core_vk.cpp): the cache key of the clean-scan record (import_program_views), with every
+// generation it reads taken from v as it stands. True: a scan recorded for `stored` is reused when `asked` comes up.
+bool vk_clean_views_reused(const Program *p, const VkProg *stored, const VkProg *asked, const Vk *v) {
+    Enc::CleanViews clean{};
+    clean.program = p, clean.set = stored;
+    clean.dirty = v->pool_dirty_gen, clean.writes = v->import_write_epoch, clean.write_gen = v->import_write_gen;
+    clean.copy_writes = v->copy_gpu_write_epoch, clean.readback_writes = v->readback_write_epoch;
+    clean.pools = v->pool_generation, clean.flush = v->flush_gen;
+    memset(clean.gen, 0, sizeof clean.gen);
+    static const uint32_t unchanged[CG_STAGES] = {};
+    return clean.hit(p, asked, v, unchanged);
+}
+
+
 void vk_pipeline_usage_load(Vk *v) { load_usage(v); }
 void vk_pipeline_usage_save(Vk *v) { save_usage(v); }
 
@@ -6269,12 +6306,13 @@ static void encode_batch_impl(Enc &e) {
             const bool compute = !e.in_pass && op == CG_REC_DISPATCH;
             const bool resolve = draw || compute;
             if (resolve) b.import_count(IF_VIEW_CHECKS);
-            const bool known = resolve && import_program_views(e, compute, true);
+            const int prim = draw ? *(const int32_t *)(it.rec + 1) : -1;   // (each draw record starts with it)
+            const bool known = resolve && import_program_views(e, compute, true, prim);
             if (resolve && !known) b.import_count(IF_VIEW_UNKNOWN);
             if (known && !e.import_sampled.empty()) b.import_count(IF_VIEW_DIRTY);
             if ((resolve && (!known || !e.import_sampled.empty() || v->import_merge_pending)) ||
                 (e.in_pass && op == CG_REC_DRAW_MESH)) {
-                refresh_import_images(e, resolve, compute, known);
+                refresh_import_images(e, resolve, compute, known, prim);
                 if (vk_submit_terminal(v)) break;
             }
         }

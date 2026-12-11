@@ -1393,6 +1393,9 @@ void vk_mem_free(Vk *v);   // every pool (the device is idle): placed maps undon
 // The guest page table's entries of virtual pages [vaddr, vaddr + size) as m maps them now: each mapped page the device
 // address of the page it maps (its pool's copy made first unless the virtual pool is texture-only), else 0
 bool vk_mem_virt_map(Vk *v, const VirtMap *m, uint64_t vaddr, uint64_t size);
+const VkProg *vk_precheck_set(const Program *p, bool compute, int prim);   // vk_exec.cpp: the set a draw binds
+// vk_exec.cpp: whether a clean-scan record of `stored` is reused for `asked` (a test hook for its cache key)
+bool vk_clean_views_reused(const Program *p, const VkProg *stored, const VkProg *asked, const Vk *v);
 // An address the GPU found in memory (a storage buffer's in uniform data), in a virtual pool's mapped page: the page it
 // maps, *size (0: unknown) cut to the run; otherwise addr
 uint64_t vk_mem_virt_resolve(Vk *v, uint64_t addr, uint32_t *size);

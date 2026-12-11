@@ -12941,6 +12941,224 @@ void watch_range_report_test() {
     cg_core_destroy(core);
 }
 
+// The clean-scan record of the strict import precheck is keyed on the set it was taken from, not only on the program:
+// each topology set of a geometry-stage program reads its own stage's bindings. Needs no imported pool and no native
+// geometry stages, so the key is checked wherever a Vulkan device builds the program.
+void precheck_clean_key_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.geometry_emulation = 1;
+    const CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    cg::ProgramsConfig pc{};
+    pc.sync = 1, pc.build = be->program_build, pc.release = be->program_release, pc.be_self = v;
+    pc.emulate_geometry = v->emulate_gs;
+    auto *programs = cg::programs_new(pc);
+    be->set_programs(v, programs);
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Sph gh(CG_SHADER_GEOMETRY);
+    gh.vtg_pos_in(), gh.vtg_pos_out();
+    gh.word(3, 7u << 24), gh.word(4, 3);
+    std::vector<Insn> kg;
+    for (uint32_t i = 0; i < 3; i++)
+        kg.insert(kg.end(), {mov_int(16, i), ald(4, 0x70, 4, 16), ast(0x70, 4, 4), out(1)});
+    kg.push_back(out(2));
+    Stage gs = make_stage(CG_SHADER_GEOMETRY, gh.b, kg);
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x18] = 0x55, ph.b[0x48] |= 0xf;
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {mov_imm(0, 1.0f)});
+    const CgStageCode sc[3] = {code_of(CG_STAGE_VS, vs), code_of(CG_STAGE_GS, gs), code_of(CG_STAGE_FS, fs)};
+    const uint32_t id = cg::programs_add(programs, sc, 3);
+    auto *p = cg::programs_get(programs, id);
+    if (p && cg::programs_ready(programs, p, 1) && p->be) {
+        const auto *base = static_cast<const cg::VkProg *>(p->be);
+        const cg::VkProg *first = nullptr, *second = nullptr;
+        for (int t = 0; t < 5 && !second; t++)
+            if (const cg::VkProg *q = base->topo[t]) (first ? second : first) = q;
+        T_CHECK(first && second);
+        if (first && second) {
+            T_CHECK(cg::vk_clean_views_reused(p, first, first, v));    // the same set: reused
+            T_CHECK(!cg::vk_clean_views_reused(p, first, second, v));  // another topology of the same program
+            T_CHECK(!cg::vk_clean_views_reused(p, first, base, v));    // the base set, without the geometry stage
+        }
+    }
+    cg::programs_stop(programs), cg::programs_free(programs);
+    be->destroy(v);
+}
+
+// A texture only the geometry stage samples. The base set is built without that stage, so a precheck that scans the
+// base set finds no candidate and the draw samples whatever the image last held; the draw must bind and scan the
+// topology set instead. Needs a device with native geometry stages (emulation moves the sampling elsewhere).
+void gs_sampled_refresh_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1, cfg.sync_pipelines = 1;
+    const CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED || v->pool_sets.empty() || v->emulate_gs ||
+        !v->has_geometry) {
+        puts("t_core_vk: GS sampled refresh skipped (needs host import and native geometry stages)");
+        be->destroy(v);
+        return;
+    }
+    v->strict_import = v->incremental_writeback = true;
+    cg::ProgramsConfig pc{};
+    pc.sync = 1, pc.build = be->program_build, pc.release = be->program_release, pc.be_self = v;
+    auto *programs = cg::programs_new(pc);
+    be->set_programs(v, programs);
+
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Sph gh(CG_SHADER_GEOMETRY);
+    gh.vtg_pos_in(), gh.vtg_pos_out(), gh.vtg_out(0);
+    gh.word(3, 7u << 24), gh.word(4, 3);
+    // The geometry stage alone samples c[3][0] into R20..R23 and passes it on as the only varying.
+    std::vector<Insn> kg = {tld_c3(20, 0)};
+    for (uint32_t i = 0; i < 3; i++)
+        kg.insert(kg.end(), {mov_int(16, i), ald(4, 0x70, 4, 16), ast(0x70, 4, 4), ast(0x80, 20, 4), out(1)});
+    kg.push_back(out(2));
+    Stage gs = make_stage(CG_SHADER_GEOMETRY, gh.b, kg);
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x18] = 0x55, ph.b[0x48] |= 0xf;
+    Stage fs = make_stage(CG_SHADER_FRAGMENT, ph.b, {ipa(0, 0x80), ipa(1, 0x84), ipa(2, 0x88), ipa(3, 0x8c)});
+    const CgStageCode sc[3] = {code_of(CG_STAGE_VS, vs), code_of(CG_STAGE_GS, gs), code_of(CG_STAGE_FS, fs)};
+    const uint32_t prog = cg::programs_add(programs, sc, 3);
+    auto *p = cg::programs_get(programs, prog);
+    T_CHECK(cg::programs_ready(programs, p, 1));
+    if (!p || p->emulated) {   // the program was emulated after all: nothing native to check
+        puts("t_core_vk: GS sampled refresh skipped (the geometry stage was emulated)");
+        cg::programs_stop(programs), cg::programs_free(programs);
+        be->destroy(v);
+        return;
+    }
+
+    constexpr uint32_t slot_a = 24, slot_b = 25;
+    const uint64_t VB = 3 << 20, UB = (3 << 20) + 4096;
+    const CgView vw = whole();
+    CgImage tex_a = image(), tex_b = image(), rt = image();
+    tex_a.addr = A(IMG_OFF + 20 * 65536), tex_b.addr = A(IMG_OFF + 21 * 65536);
+    rt.addr = A(IMG_OFF + 22 * 65536);
+    cg::Bindless bt;
+    bt.set_texture(slot_a, &tex_a, &vw);
+    bt.set_texture(slot_b, &tex_b, &vw);
+    const auto fill = [](const CgImage &im, uint8_t r8, uint8_t g8, uint8_t b8) {
+        auto *px = reinterpret_cast<uint8_t *>(uintptr_t(im.addr));
+        for (uint32_t i = 0; i < 64 * 64; i++) px[i * 4] = r8, px[i * 4 + 1] = g8, px[i * 4 + 2] = b8,
+                                              px[i * 4 + 3] = 255;
+    };
+    // Six vertices: the first three cover the target, and with adjacency input (another topology set) the geometry
+    // stage still reads vertices 0, 1 and 2 of its primitive.
+    const float verts[6][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1},
+                               {-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    memcpy(mem + VB, verts, sizeof verts);
+
+    // The sampled colour the draw must see, after the image was dirtied and guest RAM rewritten.
+    uint64_t fence = 0;
+    const auto run = [&](uint32_t slot, uint8_t r8, uint8_t g8, uint8_t b8, int prim, int count) {
+        const uint32_t handle = slot;
+        memcpy(mem + UB, &handle, sizeof handle);
+        r.start();
+        auto *tg = r.put<CgRecTargets>(CG_REC_TARGETS);
+        tg->ncolor = 1, tg->has_color[0] = 1, tg->color[0] = rt, tg->color_view[0] = vw;
+        auto *cl = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+        cl->slot = 0, cl->mask = 0xf;
+        auto *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+        vp->n = 1, vp->v[0][2] = vp->v[0][3] = 64;
+        auto *va = r.put<CgRecVattr>(CG_REC_VATTR);
+        va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+        auto *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+        vst->n = 1, vst->stride[0] = 16;
+        auto *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+        vb->n = 1, vb->r[0] = {A(VB), sizeof verts};
+        auto *ub = r.put<CgRecBuf>(CG_REC_UBO);
+        ub->stage = CG_STAGE_GS, ub->index = 0, ub->r = {A(UB), 256};
+        auto *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+        pr->program = prog, pr->stages = 1 | 2 | 4;
+        auto *d = r.put<CgRecDraw>(CG_REC_DRAW);
+        d->prim = prim, d->count = count, d->instances = 1;
+        cg::Batch batch{};
+        T_EQ_U64(execute_records(be, bt, ++fence, programs, &batch, true), 0);
+        T_EQ_U64(batch.draws_skipped, 0);
+        uint8_t px[4]{};
+        const CgRegion one{32, 32, 0, 1, 1, 1};
+        T_CHECK(be->read_image(v, &rt, &vw, &one, px, 4, 4));
+        const int ok = abs((int)px[0] - r8) <= 1 && abs((int)px[1] - g8) <= 1 && abs((int)px[2] - b8) <= 1;
+        if (!ok)
+            printf("t_core_vk: GS sampled refresh slot %u prim %d: got %d %d %d, want %d %d %d\n", slot, prim,
+                   px[0], px[1], px[2], r8, g8, b8);
+        T_CHECK(ok);
+    };
+    // Make both images known to the device, then take their bytes back to the GPU so a later CPU write dirties them.
+    fill(tex_a, 255, 0, 0), fill(tex_b, 255, 0, 0);
+    cg::vk_cmd_begin(v);
+    static const std::vector<uint32_t> both = {slot_a, slot_b};
+    cg::vk_pool_sync(v, v->cur_cb, bt, &both, false);
+    T_EQ_U64(cg::vk_cmd_submit(v, ++fence, true), VK_SUCCESS);
+    T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+    T_CHECK(!v->pool_img[slot_a]->dirty && !v->pool_img[slot_b]->dirty);
+
+    // 1. Cold cache: the first draw of this program samples a dirty image from its geometry stage alone.
+    cg::vk_mem_import_written(v, &v->pools[0], tex_b.addr, tex_b.size, false);
+    fill(tex_b, 0, 255, 0);
+    T_CHECK(v->pool_img[slot_b]->dirty != 0);
+    run(slot_b, 0, 255, 0, 4, 3);
+
+    // 2. Warm on one topology, then another: the cached clean scan belongs to the set it was taken from.
+    run(slot_a, 255, 0, 0, 4, 3);
+    cg::vk_mem_import_written(v, &v->pools[0], tex_b.addr, tex_b.size, false);
+    fill(tex_b, 0, 0, 255);
+    T_CHECK(v->pool_img[slot_b]->dirty != 0);
+    run(slot_b, 0, 0, 255, 12, 6);   // triangles with adjacency: another topology, so another set
+
+    cg::programs_stop(programs), cg::programs_free(programs);
+    be->destroy(v);
+}
+
+// The strict import precheck scans the set the draw will bind: a native geometry-stage program's topology set (the
+// base set has no geometry stage), and nothing it can stand behind when the draw's choice is not known yet.
+void precheck_set_test() {
+    cg::VkProg base{}, topo[5]{};
+    for (int t = 0; t < 5; t++) base.topo[t] = &topo[t];
+    cg::Program p{};
+    p.be = &base;
+    T_CHECK(cg::vk_precheck_set(&p, false, 4) == &base);   // no geometry stage: the base set
+    T_CHECK(cg::vk_precheck_set(&p, true, -1) == &base);
+    {   // without a geometry stage: a pending texel specialization or a possible stand-in leaves the set unknown
+        p.texel_slots.resize(1);
+        T_CHECK(cg::vk_precheck_set(&p, false, 4) == nullptr);   // graphics
+        T_CHECK(cg::vk_precheck_set(&p, true, -1) == nullptr);   // compute
+        p.texel_slots.clear();
+        cg::VkProg pull{};
+        base.pull = &pull;
+        T_CHECK(cg::vk_precheck_set(&p, false, 4) == nullptr);   // the draw may bind the stand-in's set
+        T_CHECK(cg::vk_precheck_set(&p, true, -1) == &base);     // (a dispatch has no stand-in)
+        base.pull = nullptr;
+    }
+    p.st[CG_STAGE_GS].present = 1;
+    for (int prim : {0, 1, 4, 10}) {   // points, lines, triangles, triangles with adjacency
+        const int t = cg::gs_input(prim);
+        T_CHECK(cg::vk_precheck_set(&p, false, prim) == (t >= 0 ? &topo[t] : nullptr));
+    }
+    T_CHECK(cg::vk_precheck_set(&p, false, 4) != &base);
+    T_CHECK(cg::vk_precheck_set(&p, false, -1) == nullptr);   // no draw record: unknown
+    T_CHECK(cg::vk_precheck_set(&p, true, -1) == &base);      // (a dispatch has no geometry stage)
+    base.topo[cg::gs_input(4)] = nullptr;
+    T_CHECK(cg::vk_precheck_set(&p, false, 4) == nullptr);    // a topology the program has no set for
+    base.topo[cg::gs_input(4)] = &topo[cg::gs_input(4)];
+    p.texel_slots.resize(1);                                  // a texel specialization not chosen yet
+    T_CHECK(cg::vk_precheck_set(&p, false, 4) == nullptr);
+    p.be = nullptr;
+}
+
 void vertex_binding_test() {
     struct Binding { VkBuffer buffer; VkDeviceSize offset, size; };
     Binding separate[CG_MAX_VERTEX] = {}, grouped[CG_MAX_VERTEX] = {}, desired[CG_MAX_VERTEX] = {};
@@ -15142,6 +15360,8 @@ int main(int argc, char **argv) {
     if (!import_only) {
         subgroup_spirv_test();
         vertex_binding_test();
+        precheck_set_test();
+        precheck_clean_key_test();
         pool_mru_idle_test();
         pool_replay_test();
     }
@@ -15243,6 +15463,7 @@ int main(int argc, char **argv) {
         import_alias_owner_authority_test();
         import_overlap_attachment_load_test();
         import_demand_prep_convergence_test();
+        gs_sampled_refresh_test();
         import_split_image_test();
         import_idle_eviction_test();
         idle_pool_sync_test(CG_MEM_IMPORT, true);
@@ -15431,6 +15652,7 @@ int main(int argc, char **argv) {
     import_alias_owner_authority_test();
     import_overlap_attachment_load_test();
     import_demand_prep_convergence_test();
+    gs_sampled_refresh_test();
     import_split_image_test();
     import_idle_eviction_test();
     idle_pool_sync_test(CG_MEM_IMPORT, true);

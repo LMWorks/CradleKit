@@ -2692,12 +2692,22 @@ void vk_img_import_texel_owners(Vk *v, std::vector<CgRange> &hits) {
             });
         }
     };
-    if (v->incremental_writeback) {
-        for (const auto &[addr, im] : v->wb_stale_images) visit(im);
-        for (const Img *im : v->wb_stale_virtual_images) visit(im);
-    } else {
-        for (const auto &[key, im] : v->imgs) visit(im);
+    // Only an image the index puts inside one of the writable ranges can hold a span that meets one, and a frame
+    // has hundreds of images against a handful of ranges, so let the index pick them instead of walking them all.
+    // The index carries both the images that have an address and the ones that have runs, and the cheap summary
+    // below WB_LIMIT answers for a range no owner can be in at all.
+    static thread_local std::vector<Img *> cands;
+    cands.clear();
+    for (const auto &r : ranges) {
+        const uint64_t addr = r.physical.addr, size = r.physical.size;
+        if (!size || size > UINT64_MAX - addr) continue;
+        if (addr < Vk::WB_LIMIT && size <= Vk::WB_LIMIT - addr && !vk_may_have_owner(v, addr, size)) continue;
+        vk_img_in_range(v, addr, size, cands);
     }
+    std::sort(cands.begin(), cands.end());
+    cands.erase(std::unique(cands.begin(), cands.end()), cands.end());
+    for (Img *im : cands)
+        if (!v->incremental_writeback || im->wb_stale) visit(im);
 }
 
 bool vk_img_import_seed(Vk *v, std::vector<CgRange> ranges) {

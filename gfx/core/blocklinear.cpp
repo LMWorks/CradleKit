@@ -522,7 +522,7 @@ void Bindless::set_texture(uint32_t id, const CgImage *img, const CgView *view) 
     if (id >= (1u << 20)) return;
     if (id >= tex.size()) tex.resize((size_t)id + 1 > tex.size() * 2 ? (size_t)id + 1 : tex.size() * 2);
     TexEntry &e = tex[id];
-    if constexpr (ps5_submit_optimizations) {
+    {
         const size_t word = id / 64;
         const uint64_t bit = 1ull << (id % 64);
         if (img && live_tex.size() <= word) live_tex.resize(word + 1);

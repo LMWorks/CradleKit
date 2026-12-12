@@ -4271,9 +4271,9 @@ void import_descriptor_pool_hint_test() {
     T_CHECK(v.pool_hints[0].pool == &v.pools[0]);
 }
 
-void storage_descriptor_cache_test() {
+void storage_descriptor_cache_test(bool strict) {
     auto v = std::make_unique<cg::Vk>();
-    v->strict_import = v->fast_descriptor_inputs = true;
+    v->strict_import = v->fast_descriptor_inputs = strict;
     v->props.limits.maxStorageBufferRange = 65536;
     constexpr uint64_t physical = 0x10000, shadow = physical + 4096, virtual_base = 0x40000;
     auto pool = [](uint64_t addr, uint64_t size, uintptr_t handle) {
@@ -4285,6 +4285,7 @@ void storage_descriptor_cache_test() {
     cg::StorageDescriptorCache cache;
     auto descriptor = [&](uint64_t addr, uint64_t n) { return cache.descriptor_pool(v.get(), CG_STAGE_FS, 0, addr, n); };
     T_CHECK(descriptor(shadow, 12) == &v->pools[0]);
+    T_CHECK(cache.ubo_desc_pool[CG_STAGE_FS][0].covers(physical + 16, 12));
     v->pool_hints[2] = {};
     T_CHECK(descriptor(physical + 16, 12) == &v->pools[0]);
     T_CHECK(!v->pool_hints[2].pool);
@@ -4342,9 +4343,9 @@ void storage_descriptor_cache_test() {
     T_CHECK(descriptor(shadow + 32, 12) == &v->pools[0]);
 }
 
-void index_pool_span_test() {
+void index_pool_span_test(bool strict) {
     auto v = std::make_unique<cg::Vk>();
-    v->strict_import = v->fast_descriptor_inputs = true;
+    v->strict_import = v->fast_descriptor_inputs = strict;
     auto pool = [](uint64_t addr, uint64_t size, uintptr_t handle) {
         cg::PoolBuf p{};
         p.addr = addr, p.size = size, p.buf = (VkBuffer)handle;
@@ -4353,6 +4354,7 @@ void index_pool_span_test() {
     v->pools = {pool(0x10000, 8192, 1), pool(0x20000, 4096, 2)};
     cg::IndexPoolSpan span;
     T_CHECK(span.find(v.get(), 0x10000, 6) == &v->pools[0]);
+    T_EQ_U64(span.end, 0x12000);
     v->pool_hints[3] = {};
     T_CHECK(span.find(v.get(), 0x10002, 6) == &v->pools[0]);
     T_CHECK(!v->pool_hints[3].pool);   // no backend lookup on the second draw
@@ -5681,8 +5683,18 @@ VKAPI_ATTR void VKAPI_CALL track_graphics_push(VkCommandBuffer cb, VkPipelineBin
     original_push_set(cb, point, layout, set, count, writes);
 }
 
+PFN_vkCmdBindVertexBuffers2 original_vertex_bind;
+unsigned vertex_bind_calls;
+
+VKAPI_ATTR void VKAPI_CALL track_vertex_bind(VkCommandBuffer cb, uint32_t first, uint32_t count,
+                                             const VkBuffer *buffers, const VkDeviceSize *offsets,
+                                             const VkDeviceSize *sizes, const VkDeviceSize *strides) {
+    ++vertex_bind_calls;
+    original_vertex_bind(cb, first, count, buffers, offsets, sizes, strides);
+}
+
 // Compare full, changed-only, and allocated set 0 updates across layout changes and command-buffer splits.
-void desc_set_fallback_test() {
+void desc_set_fallback_test(CgMemMode mode) {
     static uint8_t ref[64 * 64 * 4], delta[64 * 64 * 4], dset[64 * 64 * 4];
     constexpr uint64_t VB = 3 << 20, UBO = 2 << 20, BANK = 4096;
     static const uint8_t cols[6][4] = {{220, 40, 40, 255}, {40, 220, 40, 255}, {40, 40, 220, 255},
@@ -5711,7 +5723,7 @@ void desc_set_fallback_test() {
         memcpy(mem + UBO + BANK * 7, &alternate_blue, sizeof alternate_blue);
         dirty = 1;
         CgCoreConfig cfg{};
-        cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1;
+        cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.mem_mode = mode;
         CgCoreHost ch = {nullptr, written, quiet};
         const char *why = "";
         CgCore *c = cg_core_create(&cfg, &ch, &why);
@@ -5745,8 +5757,6 @@ void desc_set_fallback_test() {
         va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
         CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
         vst->first = 0, vst->n = 1, vst->stride[0] = sizeof vtx[0];
-        CgRecVbuf *vbr = r.put<CgRecVbuf>(CG_REC_VBUF);
-        vbr->first = 0, vbr->n = 1, vbr->r[0] = CgRange{A(VB), sizeof vtx};
         auto uniform = [&](int bank, int slot) {
             CgRecBuf *u = r.put<CgRecBuf>(CG_REC_UBO);
             u->stage = CG_STAGE_FS, u->index = bank - 3, u->r = CgRange{A(UBO + BANK * slot), 16};
@@ -5756,6 +5766,8 @@ void desc_set_fallback_test() {
         for (int s : {0, 0, 1, 2, 2, 3, 4, 5}) {
             CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
             pr->program = prog[s == 3], pr->stages = 1 | 2;
+            auto *vbr = r.put<CgRecVbuf>(CG_REC_VBUF);
+            vbr->first = 0, vbr->n = 1, vbr->r[0] = CgRange{A(VB), sizeof vtx};
             uniform(3, s);
             CgRecDraw *d = r.put<CgRecDraw>(CG_REC_DRAW);
             d->prim = 4, d->first = s * 6, d->count = 6, d->instances = 1;
@@ -5763,7 +5775,12 @@ void desc_set_fallback_test() {
         graphics_push_sizes.clear();
         original_push_set = cg::vkCmdPushDescriptorSetKHR;
         cg::vkCmdPushDescriptorSetKHR = track_graphics_push;
+        vertex_bind_calls = 0;
+        original_vertex_bind = cg::vkCmdBindVertexBuffers2;
+        cg::vkCmdBindVertexBuffers2 = track_vertex_bind;
         submit(c);
+        cg::vkCmdBindVertexBuffers2 = original_vertex_bind;
+        T_EQ_U64(vertex_bind_calls, 2);   // One bind per command buffer across eight identical records.
         cg::vkCmdPushDescriptorSetKHR = original_push_set;
         auto sizes = graphics_push_sizes;
         CgImage im = image();
@@ -9759,6 +9776,10 @@ void cpu_readback_newest_writer_test() {
     const cg::PoolBuf *p = cg::vk_mem_buf(v, A(0), 8192);
     T_CHECK(p && p->buf);
     if (!p || !p->buf) { be->destroy(v); return; }
+    CgRange clean{};
+    T_CHECK(be->cpu_handle_range(v, A(4096), 4, clean));
+    T_EQ_U64(clean.addr, A(0));
+    T_EQ_U64(clean.size, 8192);
     for (uint64_t fence = 1; fence <= 2; ++fence) {
         cg::vk_cmd_begin(v);
         const uint32_t value = fence == 1 ? 0x11111111 : 0x22222222;
@@ -14280,9 +14301,11 @@ int main(int argc, char **argv) {
         pool_replay_test();
         return T_DONE();
     }
-    index_pool_span_test();
+    for (bool strict : {false, true}) {
+        index_pool_span_test(strict);
+        storage_descriptor_cache_test(strict);
+    }
     vertex_pool_span_test();
-    storage_descriptor_cache_test();
     image_level_layout_cache_test();
     writeback_capability_test();
     strict_writeback_pool_reindex_test();
@@ -14498,7 +14521,8 @@ int main(int argc, char **argv) {
     texel_view_cache_identity_test();
     split_batch_test();
     suballoc_and_evict_test();
-    desc_set_fallback_test();
+    desc_set_fallback_test(CG_MEM_MIRROR);
+    desc_set_fallback_test(CG_MEM_IMPORT);
     import_set0_banks_test();
     lazy_pool_test();
     set_env("CG_VK_LAZY_POOLS", "0");   // (the eager copies: made at pool_add)

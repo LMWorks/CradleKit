@@ -183,19 +183,14 @@ static bool is_transfer_op(uint32_t op) {
     return op - CG_REC_UPDATE <= CG_REC_CLEAR_IMAGE - CG_REC_UPDATE || op == CG_REC_UPSCALE;
 }
 
-static constexpr bool filter_draw_reads = ps5_submit_optimizations;
-static constexpr bool fast_draw_reads = filter_draw_reads;
-
 static uint64_t range_end(uint64_t addr, uint64_t size) {
     return size > UINT64_MAX - addr ? UINT64_MAX : addr + size;
 }
 
 static bool draw_overlap(const RangeSet &set, uint64_t a, uint64_t b) {
-    if constexpr (fast_draw_reads) {
-        // A range outside the set's extent cannot meet any of its intervals.
-        if (!set.n || a >= b || b <= set.lo[0] || a >= set.hi[set.n - 1]) return false;
-        if (set.n == 1) return true;
-    }
+    // A range outside the set's extent cannot meet any of its intervals.
+    if (!set.n || a >= b || b <= set.lo[0] || a >= set.hi[set.n - 1]) return false;
+    if (set.n == 1) return true;
     return set.overlaps(a, b);
 }
 
@@ -207,13 +202,9 @@ bool hits_live_texture(const BuildEnv &env, Overlaps overlaps) {
     auto hits = [&](const TexEntry &entry) {
         return entry.valid && overlaps(entry.img.addr, entry.img.addr + entry.img.size);
     };
-    if constexpr (ps5_submit_optimizations)
-        for (size_t i = 0; i < bt.live_tex.size(); ++i) {
-            for (uint64_t mask = bt.live_tex[i]; mask; mask &= mask - 1)
-                if (hits(bt.tex[i * 64 + std::countr_zero(mask)])) return true;
-        }
-    else
-        return std::any_of(bt.tex.begin(), bt.tex.end(), hits);
+    for (size_t i = 0; i < bt.live_tex.size(); ++i)
+        for (uint64_t mask = bt.live_tex[i]; mask; mask &= mask - 1)
+            if (hits(bt.tex[i * 64 + std::countr_zero(mask)])) return true;
     return false;
 }
 
@@ -933,8 +924,7 @@ struct Builder {
         auto add = [&](uint64_t a, uint64_t sz, uint8_t kind = RD_OTHER, int x = 0, int y = 0) {
             if (sz && *n < max) {
                 out[(*n)++] = Read{CgRange{a, sz}, kind, (uint8_t)x, (uint8_t)y};
-                if constexpr (fast_draw_reads)
-                    if (kind == RD_VB) vertex_streams |= 1u << x;
+                if (kind == RD_VB) vertex_streams |= 1u << x;
             }
         };
         draw_buffer_reads(h, ps, inputs, vertex_streams, add);
@@ -952,19 +942,11 @@ struct Builder {
                     if (env.virt) *unknown = 1;
                 }
             };
-            if constexpr (fast_draw_reads) {
-                for (uint32_t mask = um & ((1u << CG_MAX_UBO) - 1); mask; mask &= mask - 1) {
-                    const int u = std::countr_zero(mask);
-                    add(ubo[st][u].addr, ubo[st][u].size, RD_UBO, st, u);
-                }
-                for (uint32_t mask = tm; mask; mask &= mask - 1) texture_read(std::countr_zero(mask));
-            } else {
-                for (int u = 0; u < CG_MAX_UBO; u++)
-                    if (um >> u & 1) add(ubo[st][u].addr, ubo[st][u].size, RD_UBO, st, u);
-                if (tm)
-                    for (int t = 0; t < CG_MAX_TEX; t++)
-                        if (tm >> t & 1) texture_read(t);
+            for (uint32_t mask = um & ((1u << CG_MAX_UBO) - 1); mask; mask &= mask - 1) {
+                const int u = std::countr_zero(mask);
+                add(ubo[st][u].addr, ubo[st][u].size, RD_UBO, st, u);
             }
+            for (uint32_t mask = tm; mask; mask &= mask - 1) texture_read(std::countr_zero(mask));
             if (!need_tex_reads) continue;
             if (!ss || ss->tex_unknown) *unknown = 1;
             else if (ss->tex_dynamic) {
@@ -1119,7 +1101,7 @@ struct Builder {
         // versions: every read of a versioned extent takes its latest version, or the pass ends (its versions go back)
         uint64_t to[sizeof rd / sizeof *rd];
         int redirected = 0;
-        const bool check_versions = !filter_draw_reads || nalias != 0;
+        const bool check_versions = nalias != 0;
         for (int i = 0; check_versions && i < nrd; i++) {
             to[i] = 0;
             int t = target(rd[i].r.addr, rd[i].r.size, &to[i]);
@@ -1159,7 +1141,7 @@ struct Builder {
             for (int i = 0; i < nrd; i++) {
                 const uint64_t a = check_versions && to[i] ? to[i] : rd[i].r.addr;
                 const uint64_t end = a + rd[i].r.size;
-                if (!filter_draw_reads || !transfer_writes || draw_overlap(*transfer_writes, a, end)) {
+                if (!transfer_writes || draw_overlap(*transfer_writes, a, end)) {
                     reads.add(a, end);
                     ++added;
                 }
@@ -1170,22 +1152,21 @@ struct Builder {
             if (!collect_draw_reads) env.profile->value[SM_READSET_ELIGIBLE]++;
         }
         // bind what the draw reads: versions, or the real ranges again where a version was bound before
-        const bool scan_bindings = need_any_reads && (!fast_draw_reads || check_versions);
+        const bool scan_bindings = need_any_reads && check_versions;
         if (scan_bindings) vertex_streams = 0;
         for (int i = 0; scan_bindings && i < nrd; i++)
             if (rd[i].kind == RD_VB && !(vertex_streams >> rd[i].a & 1)) {
                 int sl = rd[i].a;
                 vertex_streams |= 1u << sl;
-                if (!check_versions) continue;
                 uint64_t base = to[i] ? to[i] - (rd[i].r.addr - vbuf[sl].addr) : 0;   // the binding's start, mapped
                 if (vb_cur[sl] != base)
                     item(IT_REC, (uint32_t)open, mk_vbuf(sl, base ? CgRange{base, vbuf[sl].size} : vbuf[sl])), vb_cur[sl] = base;
-            } else if (check_versions && rd[i].kind == RD_UBO) {
+            } else if (rd[i].kind == RD_UBO) {
                 int st = rd[i].a, u = rd[i].b;
                 if (ubo_cur[st][u] != to[i])
                     item(IT_REC, (uint32_t)open, mk_ubo(st, u, to[i] ? CgRange{to[i], ubo[st][u].size} : ubo[st][u])),
                         ubo_cur[st][u] = to[i];
-            } else if (check_versions && rd[i].kind == RD_IBUF && to[i]) {
+            } else if (rd[i].kind == RD_IBUF && to[i]) {
                 h = mk_patched(h, offsetof(CgRecDrawIdx, ibuf), to[i]);
             }
         if (redirected) s.version_draws++;
@@ -1510,21 +1491,18 @@ void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, 
     const CgRecHdr *last_transfer = nullptr;
     RangeSet transfer_writes;
     // Build a conservative union of transfer destinations across all recordings.
-    const bool scan_transfer_ranges = filter_draw_reads || env.skip_feedback_count;
     auto note_transfer = [&](const CgRecHdr *h, int r) {
         if (r >= last_recording) last_transfer = h, last_recording = r;
-        if (scan_transfer_ranges) {
-            CgRange w;
-            if (transfer_destination(h, w)) transfer_writes.add(w.addr, w.addr + w.size);
-        }
+        CgRange w;
+        if (transfer_destination(h, w)) transfer_writes.add(w.addr, range_end(w.addr, w.size));
     };
     auto rec_fits = [](const CgRecHdr *h, size_t avail) {
         return avail >= sizeof(CgRecHdr) && h->op != CG_REC_END && rec_record_valid(h, avail);
     };
-    if (skip_dead_reads || scan_transfer_ranges) {
+    {
         bool hinted = env.transfer_offsets && env.transfer_counts && !env.virt;
         if (hinted) {
-            for (int r = n; r-- > 0 && hinted && (scan_transfer_ranges || !last_transfer);) {
+            for (int r = n; r-- > 0 && hinted;) {
                 const auto *p = static_cast<const uint8_t *>(recs[r]);
                 const auto *offsets = env.transfer_offsets[r];
                 const size_t count = env.transfer_counts[r];
@@ -1551,7 +1529,7 @@ void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, 
         }
         if (!hinted) {
             last_recording = -1, last_transfer = nullptr, transfer_writes = {};
-            for (int r = n; r-- > 0 && (scan_transfer_ranges || !last_transfer);) {
+            for (int r = n; r-- > 0;) {
                 const uint8_t *p = (const uint8_t *)recs[r], *end = p + bytes[r];
                 while ((size_t)(end - p) >= sizeof(CgRecHdr)) {
                     const auto *h = reinterpret_cast<const CgRecHdr *>(p);
@@ -1564,7 +1542,7 @@ void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, 
     }
     b.collect_draw_reads = !skip_dead_reads || last_transfer != nullptr;
     if (!skip_dead_reads) last_transfer = nullptr;
-    if (filter_draw_reads) b.transfer_writes = &transfer_writes;
+    b.transfer_writes = &transfer_writes;
     if (env.skip_feedback_count)
         b.transfer_hits_tex = hits_live_texture(env, [&](uint64_t a, uint64_t z) {
             return transfer_writes.n && draw_overlap(transfer_writes, a, z);

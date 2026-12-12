@@ -1010,7 +1010,7 @@ uint64_t cg_core_submit_at_hint(CgCore *c, const void *const *recs_in, const siz
     env.skip_feedback_count = skip_feedback_count;
     env.transfer_offsets = transfer_offsets;
     env.transfer_counts = transfer_counts;
-    if (ps5_submit_optimizations && c->be && c->be->cpu_handle_range) env.cpu_handle_range = cpu_handle_range;
+    if (c->be && c->be->cpu_handle_range) env.cpu_handle_range = cpu_handle_range;
     int slot = c->scratch_slot;
     if (c->scratch) {   // this batch's scratch window, once the batch that had it last is done
         if (!c->lazy_scratch && c->scratch_fence[slot]) {

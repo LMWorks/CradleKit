@@ -606,7 +606,7 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
     uint32_t total_desc = 0;
     for (const VkDescriptorSetLayoutBinding &b : bl) total_desc += b.descriptorCount;
     vp->use_desc_set = (v->force_desc_set || total_desc > v->max_push_descriptors) ? 1 : 0;
-    const bool intern = v->strict_import && v->layout_lock_ready;
+    const bool intern = v->layout_lock_ready;
     if (intern) {
         std::vector<Vk::InternedBinding> key;
         key.reserve(bl.size());

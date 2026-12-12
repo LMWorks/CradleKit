@@ -638,7 +638,6 @@ Program *programs_get(Programs *ps, uint32_t id, SubmitMetric caller, bool *reta
 
 int programs_ready(Programs *ps, Program *p, int sync) {
     if (!p) return 0;
-    if (!ps5_submit_optimizations) p = programs_get(ps, p->id, SM_LOOKUP_READY);
     int st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
     if (st == PROG_READY) return 1;
     if (st == PROG_FAILED || (!sync && !p->temporary && !p->restore)) return 0;

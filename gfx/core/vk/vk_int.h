@@ -509,9 +509,7 @@ struct Vk {
     uint32_t statics = 0;
     Pipelines *pipes = nullptr;
     PipeFront *pipe_front = nullptr, *standin_front = nullptr;   // the drawing thread's (vk_exec.cpp pipe_get)
-#ifdef __PROSPERO__
     std::unique_ptr<PipeCompactFront> compact_pipe_front;
-#endif
     // Stand-ins (gfx/core/README.md, "Stand-in pipelines"): the pipeline path with the vertex layout in the key, and
     // shaderDrawParameters (and vertexPipelineStoresAndAtomics: vk_dev.cpp); their own Pipelines and build thread
     int standins = 0, has_draw_params = 0;

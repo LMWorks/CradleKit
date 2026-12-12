@@ -114,8 +114,8 @@ namespace {
 
 enum {
     D_VIEWPORT = 1 << 0, D_SCISSOR = 1 << 1, D_BLEND_EQ = 1 << 2, D_MASK = 1 << 3, D_DS = 1 << 4, D_POLY = 1 << 5,
-    D_STENCIL = 1 << 6, D_VERTEX = 1 << 7, D_TOPOLOGY = 1 << 8, D_MISC = 1 << 9, D_VBUF = 1 << 10,
-    D_BLEND_CONST = 1 << 11, D_ALL = (1 << 12) - 1
+    D_STENCIL = 1 << 6, D_VERTEX = 1 << 7, D_TOPOLOGY = 1 << 8, D_MISC = 1 << 9,
+    D_BLEND_CONST = 1 << 10, D_ALL = (1 << 11) - 1
 };
 
 struct State {
@@ -239,12 +239,6 @@ static bool allow_speculative_eager_detile(const Vk *v, const Batch &b) {
     }();
     return v->strict_import && b.s && b.s->passes.size() >= min_passes;
 }
-
-static constexpr bool vertex_binding_cache = ps5_submit_optimizations;
-
-static constexpr bool vertex_stream_cache = ps5_submit_optimizations;
-
-static constexpr bool compact_set0_writes = ps5_submit_optimizations;
 
 struct PoolSpanCache {
     uint64_t generation = 0, begin = 0, end = 0;
@@ -448,11 +442,9 @@ struct Enc {
     bool pass_storage_only = false;
     std::vector<MirrorPublish> mirror_publications, mirror_uploads;
     const Pass *pass = nullptr;
-#ifdef __PROSPERO__
     PipeCompactFront *compact_pipe_front = nullptr;
     const Pass *pipe_format_pass = nullptr;
     PipeFormats pipe_pass_formats;
-#endif
     uint32_t pass_layers = 1;
     int pass_oneshot = 0;          // a layered target drawn in few batches yet (must_draw)
     uint32_t nviewports = 1;       // viewports and scissors set (viewport_count)
@@ -514,7 +506,6 @@ struct Enc {
 
 // Only programs published to the pass builder are kept until core destruction.
 static Program *encode_program(Enc &e, uint32_t id, SubmitMetric caller) {
-    if (!ps5_submit_optimizations) return programs_get(e.b->progs, id, caller);
     Program *&cached = e.program_cache[id % std::size(e.program_cache)];
     if (cached && cached->id == id) return cached;
     bool retained = false;
@@ -588,7 +579,7 @@ static void forget_vertex(Enc &e) {
     e.vertex.valid = 0;
     e.emitted_vertex_input.valid = false;
     e.fits_valid = false;
-    e.dirty |= D_VERTEX | D_VBUF;
+    e.dirty |= D_VERTEX;
 }
 
 static void reset_bindings(Enc &e) {
@@ -774,7 +765,7 @@ int buf_of(Vk *v, uint64_t addr, uint64_t size, VkBuffer *b, VkDeviceSize *off) 
 }
 
 // The binding state replayed by both the snapshot planner and the encoder.
-void apply_bindings(State &s, const CgRecHdr *h) {
+void apply_bindings(State &s, const CgRecHdr *h, bool dedup_ubo = false) {
     const void *a = h + 1;
     switch (h->op) {
     case CG_REC_PROGRAM:   // (a compute program's binding leaves the draws' bound, and the other way round)
@@ -789,7 +780,11 @@ void apply_bindings(State &s, const CgRecHdr *h) {
     }
     case CG_REC_UBO: {
         const CgRecBuf *r = (const CgRecBuf *)a;
-        if ((unsigned)r->stage < CG_STAGES && (unsigned)r->index < CG_MAX_UBO) s.ubo[r->stage][r->index] = r->r, s.gen[r->stage]++, s.ubo_gen[r->stage][r->index]++;
+        if ((unsigned)r->stage < CG_STAGES && (unsigned)r->index < CG_MAX_UBO) {
+            CgRange &cur = s.ubo[r->stage][r->index];
+            if (!dedup_ubo || cur.addr != r->r.addr || cur.size != r->r.size)
+                cur = r->r, s.gen[r->stage]++, s.ubo_gen[r->stage][r->index]++;
+        }
         break;
     }
     case CG_REC_CONST: {
@@ -899,15 +894,15 @@ void apply(Enc &e, const CgRecHdr *h) {
         if (r->first >= 0 && r->n > 0)
             for (int i = 0; i < r->n && i < CG_MAX_VERTEX && r->first + i < CG_MAX_VERTEX; i++) {
                 CgVattr &attr = s.va[r->first + i];
-                if (vertex_binding_cache || e.profile) changed |= attr.format != r->a[i].format ||
-                                          attr.offset != r->a[i].offset || attr.stream != r->a[i].stream;
+                changed |= attr.format != r->a[i].format ||
+                           attr.offset != r->a[i].offset || attr.stream != r->a[i].stream;
                 attr = r->a[i];
             }
         if (e.profile) {
             e.profile->value[changed ? SM_VATTR_CHANGED : SM_VATTR_SAME]++;
             e.profile_layout_changed |= changed;
         }
-        if (!vertex_binding_cache || changed) {
+        if (changed) {
             e.fits_valid = false;
             e.dirty |= D_VERTEX;
         }
@@ -919,26 +914,25 @@ void apply(Enc &e, const CgRecHdr *h) {
         if (r->first >= 0 && r->n > 0)
             for (int i = 0; i < r->n && i < CG_MAX_VERTEX && r->first + i < CG_MAX_VERTEX; i++) {
                 const int at = r->first + i;
-                if (vertex_binding_cache || e.profile) changed |= s.stride[at] != r->stride[i] || s.divisor[at] != r->divisor[i];
+                changed |= s.stride[at] != r->stride[i] || s.divisor[at] != r->divisor[i];
                 s.stride[at] = r->stride[i], s.divisor[at] = r->divisor[i];
             }
         if (e.profile) {
             e.profile->value[changed ? SM_VSTREAM_CHANGED : SM_VSTREAM_SAME]++;
             e.profile_layout_changed |= changed;
         }
-        if (!vertex_binding_cache || changed) e.dirty |= D_VERTEX;
+        if (changed) e.dirty |= D_VERTEX;
         break;
     }
     case CG_REC_VBUF: {
         const auto *r = (const CgRecVbuf *)a;
-        if (vertex_binding_cache && vertex_stream_cache && r->first >= 0 && r->first < CG_MAX_VERTEX)
+        if (r->first >= 0 && r->first < CG_MAX_VERTEX)
             for (int i = 0; i < r->n && r->first + i < CG_MAX_VERTEX; ++i) {
                 const auto &old = s.vb[r->first + i];
                 if (old.addr != r->r[i].addr || old.size != r->r[i].size)
                     e.vertex_changed |= 1u << (r->first + i);
             }
         apply_bindings(s, h);
-        e.dirty |= D_VBUF;
         break;
     }
     case CG_REC_STENCIL: {
@@ -985,18 +979,9 @@ void apply(Enc &e, const CgRecHdr *h) {
         }
         break;
     case CG_REC_UBO:
-        if (e.v->strict_import) {
-            const CgRecBuf *r = (const CgRecBuf *)a;
-            if ((unsigned)r->stage < CG_STAGES && (unsigned)r->index < CG_MAX_UBO) {
-                CgRange &cur = s.ubo[r->stage][r->index];
-                if (cur.addr != r->r.addr || cur.size != r->r.size)
-                    cur = r->r, s.gen[r->stage]++, s.ubo_gen[r->stage][r->index]++;
-            }
-            break;
-        }
-        apply_bindings(s, h);
+    case CG_REC_PROGRAM: case CG_REC_CONST:
+        apply_bindings(s, h, e.v->push_set0_delta || e.v->strict_import);
         break;
-    case CG_REC_PROGRAM: case CG_REC_CONST: apply_bindings(s, h); break;
     default: break;
     }
 }
@@ -1080,7 +1065,7 @@ static void record_dynamic(Enc &e, const Program *p, uint32_t d) {
     }
     if (d & D_MASK) {
         // (within the components the program's pixel stage writes: Vulkan leaves the others undefined, NVN keeps them)
-        if (!p || !ps5_submit_optimizations) p = encode_program(e, e.state().program, SM_LOOKUP_DYNAMIC);
+        if (!p) p = encode_program(e, e.state().program, SM_LOOKUP_DYNAMIC);
         const uint32_t chmask = s.chmask & program_colors(p ? &p->sum : nullptr);
         if (chmask != e.emitted_chmask) {
             e.emitted_chmask = chmask;
@@ -1196,7 +1181,6 @@ bool check_vertex_fits(Enc &e, const Program *p) {
 }
 
 bool vertex_fits(Enc &e, const Program *p) {
-    if (!vertex_binding_cache) return check_vertex_fits(e, p);
     const uint32_t inputs = p->sum.st[CG_STAGE_VS].inputs;
     if (!e.fits_valid || e.fits_inputs != inputs) {
         e.fits = check_vertex_fits(e, p);
@@ -1279,14 +1263,14 @@ void bind_vertex_buffers(Enc &e, uint32_t resolve) {
         const VkDeviceSize off = pb ? r.addr - pb->addr : 0;
         const VkDeviceSize size = pb ? std::min(r.size, pb->size - off) : 65536;
         const bool needs_bind = e.vertex.update(i, pb ? pb->buf : e.v->zero, off, size);
-        if (needs_bind || !vertex_binding_cache) changed |= 1u << i;
+        if (needs_bind) changed |= 1u << i;
     }
     if (e.profile) {
         e.profile->value[SM_VERTEX_RESOLVED] += std::popcount(resolve);
         e.profile->value[SM_VERTEX_CHANGED] += std::popcount(changed);
     }
-    e.vertex.bind(changed, vertex_binding_cache, [&](uint32_t first, uint32_t count, const VkBuffer *buffers,
-                                                     const VkDeviceSize *offsets, const VkDeviceSize *sizes) {
+    e.vertex.bind(changed, true, [&](uint32_t first, uint32_t count, const VkBuffer *buffers,
+                                    const VkDeviceSize *offsets, const VkDeviceSize *sizes) {
         vkCmdBindVertexBuffers2(e.cb, first, count, buffers, offsets, sizes, nullptr);
         if (e.profile) e.profile->value[SM_VERTEX_BINDS]++;
     });
@@ -1294,8 +1278,7 @@ void bind_vertex_buffers(Enc &e, uint32_t resolve) {
 
 void set_vertex(Enc &e, const Program *p) {
     const uint32_t inputs = p->sum.st[CG_STAGE_VS].inputs;
-    const bool layout = (e.dirty & D_VERTEX) || e.vertex_inputs != inputs ||
-                        (!vertex_binding_cache && (e.dirty & D_VBUF));
+    const bool layout = (e.dirty & D_VERTEX) || e.vertex_inputs != inputs;
     if (layout) {
         if (e.profile) {
             const SubmitMetric cause = e.profile_layout_reset ? SM_LAYOUT_RESET
@@ -1308,20 +1291,14 @@ void set_vertex(Enc &e, const Program *p) {
         set_vertex_layout(e, inputs);
     }
     // A failed lookup may become usable on a later draw with the same bindings.
-    if (!vertex_binding_cache || !vertex_stream_cache) e.vertex_unresolved &= e.vertex_streams;
-    uint32_t resolve;
-    if (vertex_binding_cache && vertex_stream_cache) {
-        if (e.vertex_pool_generation != e.v->pool_generation) {
-            e.vertex_pool_generation = e.v->pool_generation;
-            e.vertex.valid = 0;
-        }
-        resolve = e.vertex_streams & (e.vertex_changed | ~e.vertex.valid | e.vertex_unresolved);
-        e.vertex_changed &= ~resolve;
-    } else {
-        resolve = layout || (e.dirty & D_VBUF) ? e.vertex_streams : e.vertex_unresolved;
+    if (e.vertex_pool_generation != e.v->pool_generation) {
+        e.vertex_pool_generation = e.v->pool_generation;
+        e.vertex.valid = 0;
     }
+    const uint32_t resolve = e.vertex_streams & (e.vertex_changed | ~e.vertex.valid | e.vertex_unresolved);
+    e.vertex_changed &= ~resolve;
     if (resolve) bind_vertex_buffers(e, resolve);
-    e.dirty &= ~(uint32_t)(D_VERTEX | D_VBUF);
+    e.dirty &= ~(uint32_t)D_VERTEX;
 }
 
 uint8_t *emu_alloc(Enc &e, uint64_t n, Enc::EmuBuf *out, int zero, SubmitMetric caller);
@@ -1443,7 +1420,7 @@ static const PoolBuf *storage_binding(Vk *v, const State &s, int ss, const CgSha
         if (!u.size) return missing(StorageMiss::MissingBank);
         if (need > u.size || need > UINT64_MAX - u.addr) return missing(StorageMiss::ShortBank);
         source_addr = u.addr + res.offset;
-        if (Strict && encoder)
+        if (encoder)
             source = ubo_descriptor_pool(*encoder, ss, res.bank - 3, source_addr, 12);
         else
             source = Strict ? vk_mem_descriptor_pool(v, source_addr, 12) : vk_mem_find(v, source_addr, 12);
@@ -1459,7 +1436,7 @@ static const PoolBuf *storage_binding(Vk *v, const State &s, int ss, const CgSha
     } else {
         return missing(StorageMiss::UnsupportedBank);
     }
-    const bool cache = Strict && encoder && !mirror_plan && !v->observe_images &&
+    const bool cache = encoder && !mirror_plan && !v->observe_images &&
                        !v->watch_thread && !encoder->b->trace;
     uint8_t raw[12];
     {
@@ -1482,7 +1459,8 @@ static const PoolBuf *storage_binding(Vk *v, const State &s, int ss, const CgSha
             }
         }
     }
-    return vk_storage_target(v, raw, Strict && v->fast_descriptor_inputs, mirror_plan,
+    const bool fast_pool = Strict ? v->fast_descriptor_inputs : cache;
+    return vk_storage_target(v, raw, fast_pool, mirror_plan,
                              cache ? &encoder->storage_cache : nullptr, out, addr, size, miss, guest_addr);
 }
 
@@ -1612,7 +1590,7 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr,
     const int ss = vp->state_of[st];   // whose bindings (the emulation's slots read the geometry stage's)
     uint32_t &n = wr.n;
     const bool same_inline = retained && !v->observe_images && e.pushed_inline_gen[st] == e.state().inline_gen[ss];
-    const bool inline_storage = Strict && wr.compact && ss == st && st != CG_STAGE_CS && !v->observe_images &&
+    const bool inline_storage = wr.compact && ss == st && st != CG_STAGE_CS && !v->observe_images &&
                                 !v->watch_thread && !e.b->trace && e.recovered_descriptors.empty();
     // Vulkan guarantees a power-of-two uniform buffer offset alignment.
     uint64_t maxu = v->props.limits.maxUniformBufferRange, align = v->props.limits.minUniformBufferOffsetAlignment;
@@ -1649,7 +1627,7 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr,
                     size = std::min(k->size, (r->constant_buffer_sizes[bank] + 15) & ~15u);
                 auto &cache = e.inline_bindings[ss][k - e.state().cbank[ss]];
                 const uint32_t generation = e.state().inline_gen[ss];
-                const bool reuse = Strict && wr.compact;
+                const bool reuse = wr.compact;
                 if (reuse && cache.size == size && cache.bank == k->bank && cache.inline_gen == generation &&
                     cache.flush_gen == v->flush_gen) {
                     b = cache.info;
@@ -1657,7 +1635,7 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr,
                     uint8_t *m = vk_staging(v, size + ua, &so, SM_STAGE_INLINE);
                     if (!m && (!v->cur_cb || !sb.answers.empty() || vp->mirror_texel_writes)) { wr.bad = 1; return; }
                     if (m) {
-                        uint64_t at = ps5_submit_optimizations ? (so + ua - 1) & ~(ua - 1) : (so + ua - 1) / ua * ua;
+                        uint64_t at = (so + ua - 1) & ~(ua - 1);
                         memcpy(m + (at - so), k->data, size);
                         b = {v->staging, at, size};
                         if (reuse) cache = {v->flush_gen, generation, k->bank, size, b};
@@ -1682,7 +1660,7 @@ void push_stage(Enc &e, const Program *p, const VkProg *vp, int st, Writes &wr,
                            pb && pb->buf) {
                     if (v->observe_images) vk_img_observe(v, 1u << IMG_OBS_GPU, u.addr, u.size);
                     const VkDeviceSize off = u.addr - pb->addr;
-                    if (ps5_submit_optimizations ? off & (align - 1) : off % align) {
+                    if (off & (align - 1)) {
                         e.unsupported++;
                         e.pushed_ubo_fallback[st] |= bit;
                     } else {
@@ -1807,7 +1785,7 @@ int bind_program(Enc &e, Program **out) {
     }
     if (e.bound_program != e.state().program) {   // (its stages are bound at the draw: the set depends on the primitive)
         e.bound_program = e.state().program;
-        e.dirty |= D_VBUF | D_MASK;   // (the write mask: within its pixel stage's outputs)
+        e.dirty |= D_MASK;   // (the write mask: within its pixel stage's outputs)
     }
     *out = p;
     return 1;
@@ -1986,17 +1964,11 @@ VkPipeline standin_get(Enc &e, const Program *p, const PipeDesc &d) {
 }
 
 static bool compact_pipeline_keys(const Enc &e) {
-#ifdef __PROSPERO__
     return e.compact_pipe_front != nullptr;
-#else
-    (void)e;
-    return false;
-#endif
 }
 
 static VkPipeline draw_pipe(Enc &e, const Program *p, const DrawKey *key,
                             int topology, int variant, uint32_t inputs, bool standin = false) {
-#ifdef __PROSPERO__
     if (!key) {
         if (e.pipe_format_pass != e.pass) {
             e.pipe_pass_formats = pipe_formats(*e.pass);
@@ -2008,7 +1980,6 @@ static VkPipeline draw_pipe(Enc &e, const Program *p, const DrawKey *key,
         return (VkPipeline)pipelines_get_compact(ps, *e.compact_pipe_front, e.pipe_pass_formats,
                                                   p->id, topology, variant, standin, sync, &e.b->pipeline_wait_ns);
     }
-#endif
     const PipeDesc desc = desc_of(e.v, p, *key, topology, variant, inputs, standin);
     return standin ? standin_get(e, p, desc) : pipe_get(e, p, desc);
 }
@@ -2311,10 +2282,8 @@ static bool prepare_cpu_inputs(Enc &e, const VkProg *vp, bool graphics) {
                 watch_end = std::max(watch_end, addr + size);
             }
             const PoolBuf *pool = nullptr;
-            if constexpr (Strict)
+            if (Strict || v->copy_gpu_write_epoch)
                 pool = required ? ubo_descriptor_pool(e, stage, bank - 3, addr, size) : vk_mem_find(v, addr, size);
-            else if (v->copy_gpu_write_epoch)
-                pool = vk_mem_find(v, addr, size);
             if (v->copy_gpu_write_epoch && pool && vk_mem_copy_cpu_stale(*pool, addr, size)) {
                 if (required) {
                     auto [it, added] = e.recovered_descriptors.try_emplace(addr);
@@ -2663,7 +2632,7 @@ int bind_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, Writes &wr) {
 template<bool Strict>
 int push_set(Enc &e, const Program *p, const VkProg *vp, VkPipelineBindPoint at) {
     static thread_local Writes wr;
-    wr.reset(compact_set0_writes && e.v->push_set0_delta && !vp->use_desc_set && !e.b->trace &&
+    wr.reset(e.v->push_set0_delta && !vp->use_desc_set && !e.b->trace &&
              at == VK_PIPELINE_BIND_POINT_GRAPHICS);
     uint64_t gen = e.v->flush_gen;
     for (uint32_t m = vp->active_stages; m; m &= m - 1) {
@@ -2779,8 +2748,7 @@ int issue(Enc &e, const CgRecHdr *h, const Program *p, const VkProg *vp, bool st
         const uint64_t element = type >= 0 && type <= 2 ? 1u << type : 0;
         const uint64_t span = direct ? (uint64_t)direct->count * element : element;
         const uint64_t bytes = span ? span : 1;
-        const PoolBuf *pb = element ? (Strict ? e.ibuf_pool.find(e.v, ibuf, bytes)
-                                              : vk_mem_buf(e.v, ibuf, bytes)) : nullptr;
+        const PoolBuf *pb = element ? e.ibuf_pool.find(e.v, ibuf, bytes) : nullptr;
         if (!pb || (ibuf - pb->addr) % element) {
             no_pool(e.v, "index buffer", ibuf);
             e.b->draws_skipped++;
@@ -3186,7 +3154,7 @@ static bool shader_may_write_guest(const Vk *v, const VkProg *vp) {
 template<bool Strict>
 int gs_prestep(Enc &e, const std::vector<Item> &items, size_t begin, const Pass &pass) {
     e.gs_pre.clear(), e.gs_next = 0;
-    if (ps5_submit_optimizations && pass.gs_scan_unneeded) {
+    if (pass.gs_scan_unneeded) {
         submit_count(SM_GS_PRESTEP_SKIPPED);
         return 0;
     }
@@ -3694,9 +3662,8 @@ void draw(Enc &e, const CgRecHdr *h, bool rebound = false) {
     const bool same_set = vp == e.bound_set;
     if (!same_set) e.reset_pushed();   // (another layout)
     int changed = standin;
-    if constexpr (Strict)
-        changed |= e.set0_history && e.set0_history[0].program == vp &&
-                   e.set0_history[0].pool_generation != e.v->pool_generation;
+    changed |= e.set0_history && e.set0_history[0].program == vp &&
+               e.set0_history[0].pool_generation != e.v->pool_generation;
     for (uint32_t m = vp->active_stages; m; m &= m - 1) {
         const int st = std::countr_zero(m);
         changed |= e.pushed_gen[st] != e.state().gen[vp->state_of[st]];
@@ -3731,7 +3698,9 @@ void draw(Enc &e, const CgRecHdr *h, bool rebound = false) {
     // stand-in's every draw (its layout block is the draw's)
     if (changed) {
         static thread_local Writes wr;
-        const bool partial = Strict && same_set && !standin && !vp->use_desc_set && !e.b->trace &&
+        // Desktop writers and CPU-sourced handles need the full publication and invalidation path.
+        const bool reuse_stages = Strict || (!vp->has_shader_writes && !vp->cpu_buffer_inputs);
+        const bool partial = reuse_stages && same_set && !standin && !vp->use_desc_set && !e.b->trace &&
                              e.v->push_set0_delta && e.set0_history &&
                              e.set0_history[0].program == vp && e.set0_history[0].layout == vp->layout &&
                              e.set0_history[0].generation == e.v->flush_gen &&
@@ -3819,7 +3788,7 @@ void draw(Enc &e, const CgRecHdr *h, bool rebound = false) {
             }
         }
         if (!partial_ok) {
-            wr.reset((Strict || compact_set0_writes) && e.v->push_set0_delta && !standin && !vp->use_desc_set && !e.b->trace);
+            wr.reset(e.v->push_set0_delta && !standin && !vp->use_desc_set && !e.b->trace);
             uint16_t stage_begin[CG_STAGES] = {}, stage_count[CG_STAGES] = {};
             for (uint32_t m = vp->active_stages; m; m &= m - 1) {
                 const int st = std::countr_zero(m);
@@ -3851,7 +3820,7 @@ void draw(Enc &e, const CgRecHdr *h, bool rebound = false) {
                 e.b->draws_skipped++;
                 return;
             }
-            if (Strict && e.set0_history && !standin && !vp->use_desc_set && !e.b->trace &&
+            if (reuse_stages && e.set0_history && !standin && !vp->use_desc_set && !e.b->trace &&
                 e.set0_history[0].layout == vp->layout && e.set0_history[0].generation == e.v->flush_gen) {
                 e.set0_history[0].program = vp;
                 memcpy(e.set0_history[0].stage_begin, stage_begin, sizeof stage_begin);
@@ -4059,7 +4028,7 @@ void draw_mesh(Enc &e, const CgRecHdr *h, bool rebound = false) {
     VkProg *vp = p->be ? ((VkProg *)p->be)->mesh : nullptr;
     if (!p->st[CG_STAGE_MESH].present) return skip("its program has no mesh stage");
     if (!vp) return skip(p->st[CG_STAGE_TASK].present && !v->has_task ? "the device has no task stages" : "no mesh set");
-    if (e.bound_program != e.state().program) e.bound_program = e.state().program, e.dirty |= D_VBUF | D_MASK;
+    if (e.bound_program != e.state().program) e.bound_program = e.state().program, e.dirty |= D_MASK;
     IndirectDraws args;
     if (d->kind == CG_MESH_INDIRECT || d->kind == CG_MESH_INDIRECT_3D) {
         if (!d->draws) return;
@@ -4121,7 +4090,7 @@ void draw_mesh(Enc &e, const CgRecHdr *h, bool rebound = false) {
     }
     if (changed) {
         static thread_local Writes wr;
-        wr.reset(compact_set0_writes && e.v->push_set0_delta && !vp->use_desc_set && !e.b->trace);
+        wr.reset(e.v->push_set0_delta && !vp->use_desc_set && !e.b->trace);
         for (uint32_t m = vp->active_stages; m; m &= m - 1) {
             const int st = std::countr_zero(m);
             push_stage<Strict>(e, p, vp, st, wr);
@@ -5801,24 +5770,24 @@ static std::vector<uint8_t> *batch_refresh_pools(Enc &e) {
         }
     }
     // Descriptor indexing can select any registered texture, including a buffer texture.
-    if (pooled && ps5_submit_optimizations && v->strict_import) {
+    if (pooled) {
         auto visit_slots = [](const std::vector<uint64_t> &slots, auto visit) {
             for (size_t i = 0; i < slots.size(); ++i)
                 for (uint64_t bits = slots[i]; bits; bits &= bits - 1)
                     visit(i * 64 + std::countr_zero(bits));
         };
         visit_slots(e.b->bt->live_tex, [&](size_t id) { image(e.b->bt->tex[id].img); });
-        visit_slots(v->pool_live_slots, [&](size_t id) {
-            if (const Img *im = v->pool_img[id]) image(im->d);
-            else mark(v->pool_texel_addr[id], 1);
-        });
-    } else if (pooled) {
-        for (const TexEntry &t : e.b->bt->tex)
-            if (t.valid) image(t.img);
-        for (const Img *im : v->pool_img)
-            if (im) image(im->d);
-        for (uint64_t addr : v->pool_texel_addr)
-            if (addr) mark(addr, 1);
+        if (v->strict_import) {
+            visit_slots(v->pool_live_slots, [&](size_t id) {
+                if (const Img *im = v->pool_img[id]) image(im->d);
+                else mark(v->pool_texel_addr[id], 1);
+            });
+        } else {
+            for (const Img *im : v->pool_img)
+                if (im) image(im->d);
+            for (uint64_t addr : v->pool_texel_addr)
+                if (addr) mark(addr, 1);
+        }
     }
     for (const CgRange &r : v->host_written) range(r);
     for (const CgRange &r : v->host_texels) range(r);
@@ -5901,16 +5870,14 @@ bool vk_execute(Vk *v, Batch &b) {
     };
     Enc e;
     e.v = v, e.b = &b, e.cb = v->cur_cb, e.fgen = v->flush_gen;
-#ifdef __PROSPERO__
     static const bool compact_keys = [] {
         const char *setting = getenv("CG_VK_COMPACT_PIPELINE_KEYS");
         return !setting || atoi(setting);
     }();
-    if (compact_keys && v->strict_import && v->pipe_mode && !v->statics && !b.manifest && !v->residency) {
+    if (compact_keys && v->pipe_mode && !v->statics && !b.manifest && !v->residency) {
         if (!v->compact_pipe_front) v->compact_pipe_front = std::make_unique<PipeCompactFront>();
         e.compact_pipe_front = v->compact_pipe_front.get();
     }
-#endif
     e.profile = submit_profiler();
     if (e.profile) {
         for (uint32_t &work : e.profile->cut_work) work = 0;
@@ -6682,9 +6649,7 @@ void vk_pipe_free(Vk *v) {
     v->standin_pipes = nullptr;
     pipe_front_free(v->pipe_front), pipe_front_free(v->standin_front);
     v->pipe_front = v->standin_front = nullptr;
-#ifdef __PROSPERO__
     v->compact_pipe_front.reset();
-#endif
     if (v->pcache) vkDestroyPipelineCache(v->dev, v->pcache, nullptr);
     v->pcache = VK_NULL_HANDLE;
 }

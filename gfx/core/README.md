@@ -141,7 +141,7 @@ hoisted, 7 passes split by a dependency. Unity's frame has about 12 buffer copie
 `UpdateUniformBuffer` calls for its 6 draws; the splits are those that write bytes an earlier draw of the same pass
 read; versions (above) took them out, see the Vulkan back end's measurements.
 
-PS5 builds visit the active reflected bindings directly and reject draw ranges
+All back ends visit the active reflected bindings directly and reject draw ranges
 outside the tracked address extent before searching its intervals.
 `CG_PASS_SKIP_FEEDBACK` defaults to 1 on PS5 and 0 elsewhere. It skips the feedback statistic
 and omits draw-read scans when the remaining transfers, barriers, clears and active versions do not
@@ -275,7 +275,7 @@ passes and staging flushes. The 240, 512 and 1,024 estimates replay the split po
 and leave staging flushes in place. First-queue time measures from the start of batch recording to entry into the
 first queue submit. GPU gaps use the existing timestamps for adjacent parts of the same batch where available.
 
-On PS5 strict IMPORT, `CG_VK_COMPACT_PIPELINE_KEYS` defaults to 1. With all
+`CG_VK_COMPACT_PIPELINE_KEYS` defaults to 1 in every memory mode. With all
 pipeline state dynamic and manifest and residency tracking off, the renderer
 takes the attachment formats once per pass and looks up ready pipelines with
 the remaining active fields. A miss uses the existing normalized descriptor
@@ -284,9 +284,11 @@ The sampled pipeline scope covers compact lookups. The legacy per-lookup
 wall-time total covers full lookups.
 
 `CG_VK_PUSH_SET0_DELTA` defaults to 1. For graphics push descriptors, set 0 updates keep
-matching single-buffer bindings within a command buffer and pipeline layout. Strict IMPORT retains unchanged
-uniform banks and resolved read-only storage descriptors from unchanged inline banks across stage updates.
-It reuses inline uniform slices for the life of the command buffer. Storage descriptors sourced from UBOs
+matching single-buffer bindings within a command buffer and pipeline layout. All modes reuse inline
+uniform slices within a command buffer and skip repeated UBO bindings. Stage updates can retain unchanged
+uniform banks and resolved read-only storage descriptors from unchanged inline banks. Outside strict IMPORT,
+this stage reuse requires a program without shader writes or CPU buffer inputs, so writes still publish
+their ranges and invalidate watched descriptors. Storage descriptors sourced from UBOs
 still read the current 12 bytes after the required visibility checks. The encoder can reuse the decoded target
 for identical bytes while the pool registrations stay unchanged. The submit profile reports the
 original push count and write count alongside `set0_pushes_emitted` and `set0_push_writes_emitted`.
@@ -304,7 +306,7 @@ classification, shared bindings, actual zeroed bytes and the top misses by progr
 pool hints for descriptor sources and a four-entry pool lookup cache for storage buffers. CPU input checks
 preflight the descriptor span of each bank and skip per-resource writer lookups when all banks in a stage
 are clean and covered. Per-stage masks skip map lookups for bindings with no analyzed writes. Set it to
-0 to use the ordinary pool, writer and write-map lookups. Strict IMPORT also caches descriptor source
+0 to use the ordinary pool, writer and write-map lookups. All modes cache descriptor source
 spans by uniform slot and decoded storage targets by their 12-byte handle within each batch, including
 virtual targets. Pool registrations invalidate both caches.
 
@@ -323,8 +325,11 @@ The staging allocation fast path (`CG_VK_STAGING_FAST`) and batched mirror copie
 by default. Set either to `0` to disable that optimization. Command-buffer high-water logging uses the reuse poll
 with `CG_CORE_SUBMIT_PROFILE` or `CG_VK_WAIT_STATS` enabled (both off by default).
 
-PS5 filters draw reads for transfer hoisting, reuses decoded attachment records and keeps
-vertex binding, program and pool lookup state within its existing lifetimes. Strict IMPORT
+All modes filter draw reads against transfer destinations and track live texture slots. CPU handle
+reads reuse only visible ranges bounded by pool registrations and pending writes. The Vulkan back end
+shares matching descriptor set and pipeline layouts per device, caches registered programs while
+recording a submission and reuses vertex bindings within each command buffer. Vertex, index and
+uniform buffer lookups cache spans until pool registrations change. Strict IMPORT
 prepares dirty image slots on demand and replays only the descriptor bindings affected by
 a slot change. The submit profile counts the work these paths avoided.
 

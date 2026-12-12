@@ -1187,7 +1187,7 @@ static PoolBuf *pool_locate(Vk *v, uint64_t addr, uint64_t size, SubmitSample *p
     // A later registration shadows this one starting at its base, even if it is smaller.
     const uint64_t end = l == pools.size() ? UINT64_MAX : pools[l].addr;
     if (hint) *hint = {&pool, v->pool_generation, pool.addr, end};
-    if (range && hint) *range = {pool.addr, std::min(pool.size, end - pool.addr)};
+    if (range) *range = {pool.addr, std::min(pool.size, end - pool.addr)};
     return contains(pool);
 }
 
@@ -1553,10 +1553,8 @@ const PoolBuf *vk_mem_storage_buf(Vk *v, uint64_t addr, uint64_t size) {
 }
 
 const PoolBuf *vk_mem_index_buf(Vk *v, uint64_t addr, uint64_t size, CgRange *pool_span) {
-    Vk::PoolHint local{};
     PoolBuf *p = pool_locate(v, addr, size, nullptr,
-                             v->fast_descriptor_inputs ? POOL_INDEX_HINT : POOL_BINDING_HINT, pool_span,
-                             pool_span && !v->strict_import ? &local : nullptr);
+                             v->fast_descriptor_inputs ? POOL_INDEX_HINT : POOL_BINDING_HINT, pool_span);
     if (!p) return nullptr;
     if (!p->buf && !materialize_pool(v, *p)) return nullptr;
     return p;
@@ -3902,7 +3900,8 @@ bool vk_mem_readback_cpu(Vk *v, uint64_t addr, uint64_t size, CgRange *readable)
             else lo = addr, hi = end;
         }
     }
-    if (reusable) *readable = {lo, hi - lo};
+    // A word recovered from a pending copy does not establish a reusable CPU range.
+    if (reusable) *readable = target.fence || target.part ? CgRange{} : CgRange{lo, hi - lo};
     if (!rb_wait_target(v, target, 0, "cpu_readback", true)) return false;
     if (target.fence || target.part) rb_finish_overlap(v, addr, end, target.fence, target.part);
     return true;

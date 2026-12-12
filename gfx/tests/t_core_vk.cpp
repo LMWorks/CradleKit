@@ -26,6 +26,8 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
+#include <tuple>
 #include <utility>
 #include <thread>
 #include <type_traits>
@@ -14487,6 +14489,121 @@ void import_eager_ready_sweep_test() {
     be->destroy(v);
 }
 
+// The writable-texel table's address order, at a scale that reaches the counting passes (the fixture above holds
+// three slots, far below the threshold where they take over from the comparison sort). The order itself is not the
+// contract: what the consumers read is the per-buffer coverage and the prefix maximum, so this compares those
+// against a reference built in the test, and against the comparison sort on the same slots.
+void import_texel_order_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    const CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    v->strict_import = true;
+
+    // Two buffer identities, so the merge has somewhere it must not cross, and a slot layout whose addresses are
+    // deliberately unrelated to the slot order.
+    auto handle = [](uintptr_t n) { return (VkBuffer)(void *)(n * 64 + 64); };
+    const size_t slots = 4096;
+    struct Ref { uint64_t addr, size; VkBuffer buf; };
+    std::vector<Ref> want;
+    auto fill = [&](uint64_t base, uint64_t span, bool ascending) {
+        want.clear();
+        v->pool_writable_texels.assign((slots + 63) / 64, 0);
+        v->pool_texel_addr.assign(slots, 0);
+        v->pool_texel_write_size.assign(slots, 0);
+        v->pool_texel_write_buffer.assign(slots, VK_NULL_HANDLE);
+        uint64_t state = 0x9e3779b97f4a7c15ull;
+        for (size_t i = 0; i < slots; ++i) {
+            state = state * 6364136223846793005ull + 1442695040888963407ull;
+            const uint64_t off = ascending ? span / slots * i : (state >> 11) % span;
+            const uint64_t addr = base + (off & ~63ull);
+            uint64_t size = (i % 97 == 0) ? 0 : (uint64_t)((state >> 3) % 8192 + 1);   // some slots carry nothing
+            VkBuffer buf = handle(i % 2);
+            if (i % 521 == 0) { size = UINT64_MAX; }                                   // addr + size overflows
+            v->pool_writable_texels[i / 64] |= 1ull << (i % 64);
+            v->pool_texel_addr[i] = addr;
+            v->pool_texel_write_size[i] = size;
+            v->pool_texel_write_buffer[i] = buf;
+            if (size && size <= UINT64_MAX - addr) want.push_back({addr, size, buf});
+        }
+        ++v->mirror_texel_epoch;
+    };
+    // Canonical coverage: the union of the byte ranges each buffer is written through, independent of how the
+    // table happened to group them.
+    auto coverage = [](std::vector<Ref> r) {
+        std::sort(r.begin(), r.end(), [](const Ref &a, const Ref &b) {
+            return std::tuple((uintptr_t)a.buf, a.addr, a.size) < std::tuple((uintptr_t)b.buf, b.addr, b.size);
+        });
+        std::vector<Ref> out;
+        for (const Ref &x : r) {
+            if (!out.empty() && out.back().buf == x.buf && x.addr <= out.back().addr + out.back().size) {
+                out.back().size = std::max(out.back().addr + out.back().size, x.addr + x.size) - out.back().addr;
+                continue;
+            }
+            out.push_back(x);
+        }
+        return out;
+    };
+    auto table_coverage = [&](std::span<const cg::Vk::WritableTexelRange> t) {
+        std::vector<Ref> r;
+        for (const auto &e : t) r.push_back({e.physical.addr, e.physical.size, e.buffer});
+        return coverage(std::move(r));
+    };
+    auto same = [](const std::vector<Ref> &a, const std::vector<Ref> &b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (a[i].addr != b[i].addr || a[i].size != b[i].size || a[i].buf != b[i].buf) return false;
+        return true;
+    };
+    auto check_table = [&](const char *what) {
+        v->import_writable_texel_epoch = 0;
+        ++v->mirror_texel_epoch;
+        const auto table = cg::vk_mem_import_texel_ranges(v);
+        T_CHECK(!table.empty());
+        uint64_t prefix = 0;
+        bool sorted = true, prefix_ok = true;
+        for (size_t i = 0; i < table.size(); ++i) {
+            if (i && table[i].physical.addr < table[i - 1].physical.addr) sorted = false;
+            prefix = std::max(prefix, table[i].physical.addr + table[i].physical.size);
+            if (table[i].max_end != prefix) prefix_ok = false;
+        }
+        T_CHECK(sorted);
+        T_CHECK(prefix_ok);
+        const bool covered = same(table_coverage(table), coverage(want));
+        T_CHECK(covered);
+        if (!sorted || !prefix_ok || !covered)
+            printf("t_core_vk: texel order %s: %zu entries, sorted=%d prefix=%d covered=%d\n", what, table.size(),
+                   (int)sorted, (int)prefix_ok, (int)covered);
+        return std::vector<Ref>(table_coverage(table));
+    };
+
+    // Scattered inside a 4 MiB span: three counting passes.
+    fill(1ull << 24, 4ull << 20, false);
+    const auto counted = check_table("scattered");
+    v->texel_radix_order = false;
+    const auto compared = check_table("scattered, comparison sort");
+    T_CHECK(same(counted, compared));
+    v->texel_radix_order = true;
+
+    // Already in order: the walk's own order is kept, and nothing is moved.
+    fill(1ull << 24, 4ull << 20, true);
+    check_table("ascending");
+
+    // A span wider than the counting passes cover, which must fall back to the comparison sort.
+    fill(0, ~0ull >> 1, false);
+    check_table("wide span");
+
+    v->pool_writable_texels.clear();
+    v->pool_texel_addr.clear();
+    v->pool_texel_write_size.clear();
+    v->pool_texel_write_buffer.clear();
+    be->destroy(v);
+}
+
 void import_fast_texel_writes_test() {
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
@@ -15354,6 +15471,7 @@ int main(int argc, char **argv) {
     strict_writeback_pool_reindex_test();
     import_copy_coverage_test();
     desktop_import_ranges_test();
+    import_texel_order_test();   // needs no imported pool: it drives the slot arrays directly
 #ifndef __PROSPERO__
     command_slot_failure_test();
     if (!import_only) retirement_failure_test();

@@ -37,6 +37,7 @@
 #include <memory>
 #include <set>
 #include <span>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include <string.h>
@@ -2757,25 +2758,100 @@ void vk_mem_import_written(Vk *v, const PoolBuf *p, uint64_t addr, uint64_t size
     }
 }
 
+// Address order for the writable-texel table. The comparator reads one 8-byte field, so a comparison sort pays
+// log(n) passes over the whole 32-byte record to get an order that counting passes produce in a fixed few: at the
+// measured 19.4k entries the table is 620 KB against a core's 512 KB of L2, and the sort was 1.12 ms of the
+// 1.36 ms build. The slot walk already learns the lowest and highest address and whether it ever stepped
+// backwards, so a table that came out in order is left alone, and the rest spend one counting pass per byte the
+// span actually varies in. Entries move whole, which keeps every write sequential inside its bucket; ordering
+// narrow keys and gathering the records afterwards measured a little faster on a host with a far larger cache,
+// and would put 19.4k random reads where this has none.
+static constexpr size_t TEXEL_ORDER_MIN = 512;        // below this the histogram costs more than the comparisons
+static constexpr unsigned TEXEL_ORDER_MAX_PASSES = 5; // a span wider than 2^40 is not worth counting bytes for
+
+static void texel_order(Vk *v, std::vector<Vk::WritableTexelRange> &ranges, uint64_t lo, uint64_t hi) {
+    const size_t n = ranges.size();
+    unsigned passes = 0;
+    for (uint64_t span = hi - lo; span; span >>= 8) ++passes;
+    if (!v->texel_radix_order || n < TEXEL_ORDER_MIN || passes > TEXEL_ORDER_MAX_PASSES) {
+        std::sort(ranges.begin(), ranges.end(),
+                  [](const auto &a, const auto &b) { return a.physical.addr < b.physical.addr; });
+        return;
+    }
+    auto &scratch = v->import_writable_texels_scratch;
+    scratch.resize(n);
+    Vk::WritableTexelRange *from = ranges.data(), *to = scratch.data();
+    for (unsigned pass = 0; pass < passes; ++pass) {
+        const unsigned shift = pass * 8;
+        size_t count[257] = {};
+        for (size_t i = 0; i < n; ++i) ++count[(((from[i].physical.addr - lo) >> shift) & 255) + 1];
+        for (size_t i = 0; i < 256; ++i) count[i + 1] += count[i];
+        for (size_t i = 0; i < n; ++i) to[count[((from[i].physical.addr - lo) >> shift) & 255]++] = from[i];
+        std::swap(from, to);
+    }
+    if (from != ranges.data()) ranges.swap(scratch);
+}
+
+// Proves the order against the comparison sort on a live console: the entries must be a permutation of the same
+// multiset, which is stronger than checking they are sorted, and holds whichever of the two produced them (the
+// counting passes are stable, std::sort is not, so only the multiset is comparable).
+static void texel_order_verify(Vk *v, const std::vector<Vk::WritableTexelRange> &ranges,
+                               std::vector<Vk::WritableTexelRange> expect) {
+    auto key = [](const Vk::WritableTexelRange &r) {
+        return std::tuple(r.physical.addr, r.physical.size, (const void *)r.buffer);
+    };
+    for (size_t i = 1; i < ranges.size(); ++i)
+        if (ranges[i].physical.addr < ranges[i - 1].physical.addr) {
+            vk_log(v, "core: writable texels out of order at %zu (%llx after %llx)", i,
+                   (unsigned long long)ranges[i].physical.addr, (unsigned long long)ranges[i - 1].physical.addr);
+            return;
+        }
+    std::sort(expect.begin(), expect.end(), [&](const auto &a, const auto &b) { return key(a) < key(b); });
+    auto got = ranges;
+    std::sort(got.begin(), got.end(), [&](const auto &a, const auto &b) { return key(a) < key(b); });
+    if (got.size() != expect.size()) {
+        vk_log(v, "core: writable texels %zu entries, the comparison sort gives %zu", got.size(), expect.size());
+        return;
+    }
+    for (size_t i = 0; i < got.size(); ++i)
+        if (key(got[i]) != key(expect[i])) {
+            vk_log(v, "core: writable texel %zu is %llx+%llx, the comparison sort gives %llx+%llx", i,
+                   (unsigned long long)got[i].physical.addr, (unsigned long long)got[i].physical.size,
+                   (unsigned long long)expect[i].physical.addr, (unsigned long long)expect[i].physical.size);
+            return;
+        }
+}
+
 std::span<const Vk::WritableTexelRange> vk_mem_import_texel_ranges(Vk *v) {
     auto &ranges = v->import_writable_texels;
     if (v->import_writable_texel_epoch == v->mirror_texel_epoch) return ranges;
     v->import_writable_texel_epoch = v->mirror_texel_epoch;
     ranges.clear();
+    uint64_t lo = UINT64_MAX, hi = 0;
+    bool ordered = true;
     for (size_t i = 0; i < v->pool_writable_texels.size(); ++i)
         for (uint64_t bits = v->pool_writable_texels[i]; bits; bits &= bits - 1) {
             const size_t slot = i * 64 + std::countr_zero(bits);
             const uint64_t addr = v->pool_texel_addr[slot], size = v->pool_texel_write_size[slot];
-            if (size && size <= UINT64_MAX - addr)
+            if (size && size <= UINT64_MAX - addr) {
+                ordered = ordered && (ranges.empty() || ranges.back().physical.addr <= addr);
+                lo = std::min(lo, addr), hi = std::max(hi, addr);
                 ranges.push_back({{addr, size}, v->pool_texel_write_buffer[slot]});
+            }
         }
     // Sorted by address once, which is the order every lookup needs. Grouping by buffer first and sorting again
     // afterwards cost two passes over tens of thousands of slots a frame; neighbours that share a buffer still
     // merge here, and a pair the old order would have merged and this one leaves apart covers the same bytes in
     // two entries instead of one. Merging never crosses buffers, so an unrelated pool's CPU reads keep their
     // fast path either way.
-    std::sort(ranges.begin(), ranges.end(),
-              [](const auto &a, const auto &b) { return a.physical.addr < b.physical.addr; });
+    std::vector<Vk::WritableTexelRange> expect;
+    if (v->texel_order_check) expect = ranges;
+    if (!ordered) texel_order(v, ranges, lo, hi);
+    if (v->texel_order_check) {
+        std::sort(expect.begin(), expect.end(),
+                  [](const auto &a, const auto &b) { return a.physical.addr < b.physical.addr; });
+        texel_order_verify(v, ranges, std::move(expect));
+    }
     size_t count = 0;
     for (const auto &range : ranges) {
         const auto [addr, size] = range.physical;

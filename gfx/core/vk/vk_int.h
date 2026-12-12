@@ -666,6 +666,7 @@ struct Vk {
     // Which way the writable texels and the shader image index are matched: a query a range (the index's own
     // interval walk) or one sweep of both, which are sorted the same way and differ in length by 6 to 1.
     bool sweep_shader_overlaps = false, sweep_overlaps_check = false;
+    bool texel_radix_order = false, texel_order_check = false;
     struct RetiredPool {
         PoolBuf pool;
         uint64_t fence;
@@ -1004,6 +1005,7 @@ struct Vk {
         uint64_t logical_addr = 0, size = 0, physical_addr = 0;
     };
     std::vector<WritableTexelRange> import_writable_texels;
+    std::vector<WritableTexelRange> import_writable_texels_scratch;   // the counting sort's other half
     uint64_t import_writable_texel_epoch = 0;
     std::vector<TexelPoolCache> import_texel_pools;
     std::vector<CgRange> import_texel_pool_ranges;

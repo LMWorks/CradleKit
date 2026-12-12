@@ -163,7 +163,7 @@ static inline void hostfn_invoke(Cpu *c, GuestFn fn) {
     ps5_cpu_leave(previous);
 }
 
-// kern_host_track: the call counted in the thread's host depth. Not a tail call, so the host stack holds this frame
+// Count the call in the thread's host depth. The host stack keeps this frame
 // while fn runs; longjmp out of fn (ExitThread) leaves the depth raised on a thread that ends.
 __attribute__((noinline)) static void hostfn_tracked(Cpu *c, GuestFn fn) {
     void *t = c->thread;
@@ -172,7 +172,7 @@ __attribute__((noinline)) static void hostfn_tracked(Cpu *c, GuestFn fn) {
     hostfn_invoke(c, fn);
     int n = *d - 1;
     __atomic_store_n(d, n, __ATOMIC_RELAXED);
-    if (!n && kern_preempt_pending(t)) kern_host_left(t);
+    if (!n && kern_host_pending(t)) kern_host_left(t);
 }
 
 // nn::fs: the call waits for the disk and the OS, and on the Switch it is an IPC request that blocks its thread, so
@@ -180,7 +180,7 @@ __attribute__((noinline)) static void hostfn_tracked(Cpu *c, GuestFn fn) {
 // a core through CloseFile and CreateCacheStorage while job workers and better threads waited 2-6 ms for it.
 __attribute__((noinline)) static void hostfn_blocking(Cpu *c, GuestFn fn) {
     int away = kern_core_away();
-    if (kern_host_track && c->thread) hostfn_tracked(c, fn);
+    if (c->thread) hostfn_tracked(c, fn);
     else hostfn_invoke(c, fn);
     kern_core_back(&away);
 }
@@ -198,7 +198,7 @@ static void hostfn_entry(Cpu *c) {
         hostfn_blocking(c, s->fn);
         return;
     }
-    if (__builtin_expect(kern_host_track && c->thread, 0)) {
+    if (c->thread) {
         hostfn_tracked(c, s->fn);
         return;
     }
@@ -230,7 +230,7 @@ __attribute__((noinline, cold)) static void hostfn_trace_count(Cpu *c, uint64_t 
 
 // Fast host-function dispatch (HOSTFN_FAST=1): reads the read-only hot_slots[] table, counts calls in a
 // thread-private cache line (falling back to per-slot atomics only when TRACE=host is on), and inlines the
-// common kern_host_track depth update instead of calling out-of-line hostfn_tracked.
+// common host depth update instead of calling out-of-line hostfn_tracked.
 static void hostfn_entry_fast(Cpu *c) {
     uint64_t i = (c->pc - RT_HOSTFN_BASE) >> 4;
     if (__builtin_expect((c->pc & 15) || i >= (uint64_t)nslots, 0)) bad_entry(c);
@@ -247,13 +247,13 @@ static void hostfn_entry_fast(Cpu *c) {
         return;
     }
     void *t = c->thread;
-    if (__builtin_expect(kern_host_track && t != NULL, 1)) {
+    if (__builtin_expect(t != NULL, 1)) {
         int *d = kern_host_depth(t);
         __atomic_store_n(d, *d + 1, __ATOMIC_RELAXED);
         hostfn_invoke(c, s.fn);
         int n = *d - 1;
         __atomic_store_n(d, n, __ATOMIC_RELAXED);
-        if (__builtin_expect(!n && kern_preempt_pending(t), 0)) kern_host_left(t);
+        if (__builtin_expect(!n && kern_host_pending(t), 0)) kern_host_left(t);
         return;
     }
 #ifdef __PROSPERO__
@@ -376,8 +376,8 @@ enum { ENV_X30 = 0x58, ENV_SP = 0x68, ENV_D8 = 0x70 };
 // The armed setjmps, by Cpu and the sp and return address the guest setjmp stores, so a longjmp finds its setjmp
 // through a copy of env as well. Not thread-local: a guest fiber may resume on another host thread. An arm drops the
 // Cpu's entries below its sp (frames that have returned), so only setjmps that are still live take slots; a longjmp
-// to a setjmp whose function returned is undefined in C too. depth is the thread's host depth at the setjmp
-// (kern_host_track), which ov_longjmp restores, since the hostfn_tracked frames it unwinds never lower it.
+// to a setjmp whose function returned is undefined in C too. depth is the thread's host depth at the setjmp.
+// ov_longjmp restores it because the hostfn_tracked frames it unwinds never lower it.
 // ponytail: one lock and a scan of 64 entries per setjmp; per-Cpu lists if setjmp ever shows up in a profile.
 #define JMP_SLOTS 64
 static struct { Cpu *c; uint64_t sp, lr; void *jb; int depth; } jmps[JMP_SLOTS];
@@ -391,7 +391,7 @@ static PlatMutex jmp_lock = PLAT_MUTEX_INIT;
 #define RT_LONGJMP _longjmp
 #endif
 
-static int *host_depth(Cpu *c) { return kern_host_track && c->thread ? kern_host_depth(c->thread) : NULL; }
+static int *host_depth(Cpu *c) { return c->thread ? kern_host_depth(c->thread) : NULL; }
 
 void hostfn_clear_cpu(Cpu *c) {
     if (!c) return;
@@ -450,7 +450,7 @@ static void ov_longjmp(Cpu *c) {
     c->x[0] = val ? val : 1;
     if (d) {
         __atomic_store_n(d, depth, __ATOMIC_RELAXED);   // what hostfn_tracked's return would have done
-        if (!depth && kern_preempt_pending(c->thread)) kern_host_left(c->thread);
+        if (!depth && kern_host_pending(c->thread)) kern_host_left(c->thread);
     }
     ps5_cpu_enter(PS5_CPU_GUEST);
     RT_LONGJMP(*(jmp_buf *)jb, 1);

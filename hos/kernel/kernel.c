@@ -82,7 +82,7 @@ enum { CW_WORSE_GAME, CW_WORSE_HOST, CW_EQ, CW_BETTER, CW_NOCORE, CW_WAKE, CW_LO
 struct RtThread {
     int preempt;               // first member: rt_dispatch reads it (host.h kern_preempt_pending); also set to send a
                                // paused thread (act_pause) to its next checkpoint
-    int host_depth;            // second member: host calls and SVCs in progress, while kern_host_track (host.h)
+    int host_depth;            // second member: host calls and SVCs in progress, including nested calls (host.h)
     uint32_t handle;
     uint64_t id;
     Cpu *cpu;                  // the thread's own context
@@ -91,6 +91,7 @@ struct RtThread {
     int prio, core;
     uint64_t mask;
     int started, exited, closed, cancel, is_main;
+    int stopped, sleeping, parked;   // process exit, under G
     PlatCond cv;
     // SetThreadActivity (holding G): act_pause asks the thread to stop at its next safe point; act_safe counts the
     // safe points it is in (an SVC, a park), where its Cpu holds every register (kern_act_park)
@@ -174,6 +175,10 @@ static _Thread_local RtThread *tcur;
 _Static_assert(offsetof(RtThread, preempt) == 0, "host.h kern_preempt_pending reads the first int");
 _Static_assert(offsetof(RtThread, host_depth) == sizeof(int), "host.h kern_host_depth reads the second int");
 static RtThread *g_all, *g_wait, *g_main;
+int kern_exit_started;
+static PlatCond exit_cv = PLAT_COND_INIT;
+static void stop_locked(RtThread *t) __attribute__((noreturn));
+
 static uint64_t g_next_id = 0x51, g_wseq, g_created;
 static uint64_t g_main_stack;
 
@@ -396,6 +401,7 @@ static uint32_t block_inner(RtThread *t, int kind, int64_t ns) {
         uint64_t ms = (deadline - now + 999999) / 1000000;
         plat_cond_wait_ms(&t->cv, &G, ms > 0xFFFFFFF0u ? 0xFFFFFFF0u : (uint32_t)ms);
     }
+    if (kern_terminating()) stop_locked(t);
     if (t->wake_at) {
         uint64_t d = kern_now_ns() - t->wake_at;
         t->lw_ns += d;
@@ -769,7 +775,6 @@ static void ap_init(void) {
         } else {
             g_gen_lo = lo;
             g_gen_hi = hi;
-            kern_host_track = 1;
         }
         g_ap_safe_mode = rt_knob("AP_SAFE", "1");
         if (g_ap_safe_mode != 1)
@@ -1282,7 +1287,6 @@ static const uint64_t dg_edge[DG_NB - 1] = {50000, 250000, 1000000, 2000000, 400
 #define DG_LONG_LINES 400
 #define DG_SAMPLES 600
 #define DG_OWN 32
-int kern_host_track;
 static int g_diag = -1;
 typedef struct {
     uint64_t ns[DG_N], n[DG_N], hist[DG_N][DG_NB];                    // this window
@@ -1298,7 +1302,6 @@ static void diag_init(void) {
     const char *e = cfg_get("CORE_DIAG");
     g_diag = e && *e && strcmp(e, "0");
     if (g_diag) {
-        kern_host_track = 1;
         rt_log("core-diag: on (CORE_DIAG)");
     }
 }
@@ -1308,6 +1311,10 @@ int kern_core_diag_on(void) { return g_diag > 0; }
 // A tracked host call or SVC returned to depth 0 with a preempt request pending (host.h); on the thread itself.
 void kern_host_left(void *thread) {
     RtThread *t = thread;
+    if (kern_terminating() && t == tcur) {
+        lock();
+        stop_locked(t);
+    }
     if (g_diag > 0 && t->dg_kick && t->dg_host_kick && !t->dg_host_end) t->dg_host_end = kern_now_ns();
 }
 
@@ -1684,7 +1691,7 @@ static int core_release(RtThread *t) {
         t->dg_host_kick = 0;
     }
     __atomic_store_n(&t->cur_core, -1, __ATOMIC_RELEASE);
-    t->preempt = 0;
+    t->preempt = kern_terminating();
     g_core_owner[c] = NULL;
     for (RtThread *w = g_core_wait; w; w = w->cnext)
         if (w->target == t) w->target = NULL;
@@ -1694,6 +1701,53 @@ static int core_release(RtThread *t) {
 static void core_put(RtThread *t) {
     int c = core_release(t);
     if (c >= 0) core_grant(c);
+}
+
+// Only stop after host calls have released their locks and graphics references. The OS
+// reclaims parked stacks (including guest fibers) with the process. Never unwind across a host call.
+static void stop_locked(RtThread *t) {
+    core_put(t);
+    t->stopped = 1;
+    plat_cond_signal(&exit_cv);
+    for (;;) plat_cond_wait(&t->cv, &G);
+}
+
+// A sleeping or blocked SVC cannot resume guest code past its outer return. Leave its
+// wait intact rather than inventing a guest-visible error or unlocking a guest mutex.
+static RtThread *running_peer(void) {
+    for (RtThread *t = g_all; t; t = t->all)
+        if (t != tcur && t->started && !t->exited && !t->stopped && !t->sleeping && !t->wkind &&
+            !t->parked) return t;
+    return NULL;
+}
+
+int kern_begin_exit(void) {
+    lock();
+    if (kern_terminating()) {
+        if (tcur) stop_locked(tcur);
+        unlock();
+        return 0;   // keep the window loop responsive to the exit owner
+    }
+    __atomic_store_n(&kern_exit_started, 1, __ATOMIC_RELEASE);
+    for (RtThread *t = g_all; t; t = t->all)
+        if (t != tcur) __atomic_store_n(&t->preempt, 1, __ATOMIC_RELEASE);
+    if (tcur) {
+        core_put(tcur);
+        tcur->preempt = 0;
+    }
+    const uint64_t deadline = kern_now_ns() + 2000000000ull;
+    RtThread *peer;
+    while ((peer = running_peer())) {
+        uint64_t now = kern_now_ns();
+        if (now >= deadline) {
+            uint32_t h = peer->handle;
+            unlock();
+            rt_fatal("kernel: thread %#x did not stop for process exit, retaining host resources", h);
+        }
+        plat_cond_wait_ms(&exit_cv, &G, 5);
+    }
+    unlock();
+    return 1;
 }
 
 // Whether a waiter better than t may run on core c.
@@ -2032,6 +2086,7 @@ void rt_spin_gate(Cpu *c, uint64_t head) {
     plat_pause();
     RtThread *t = tcur;
     if (!t) return;
+    if (__builtin_expect(kern_terminating() && !t->host_depth, 0)) kern_checkpoint();
     if (g_spin_on < 0) {
         const char *e = cfg_get("SPIN_HANDOFF_US");
         g_spin_handoff_ns = (uint64_t)(e && *e ? atoll(e) : 50) * 1000;
@@ -2074,7 +2129,10 @@ static void act_park_locked(RtThread *t) {
     if (had) core_put(t);
     g_act_parks++;
     plat_cond_broadcast(&g_act_cv);
+    t->parked = 1;
     while (t->act_pause) plat_cond_wait(&t->cv, &G);
+    if (kern_terminating()) stop_locked(t);
+    t->parked = 0;
     if (had) core_take(t);
 }
 
@@ -2186,6 +2244,7 @@ void kern_checkpoint(void) {
     if (!t || !__atomic_load_n(&t->preempt, __ATOMIC_RELAXED)) return;
     if (__atomic_load_n(&t->act_pause, __ATOMIC_ACQUIRE)) act_park(t);
     lock();
+    if (kern_terminating() && !t->host_depth) stop_locked(t);
     if (g_diag > 0 && t->cur) {
         t->dg_pc = t->cur->pc;
         t->dg_lr = t->cur->x[30];
@@ -2218,6 +2277,7 @@ void kern_ap_yield(void) {
     RtThread *t = tcur;
     lock();
     t->ap_pending = 0;
+    if (kern_terminating() && !t->host_depth) stop_locked(t);
     t->ap_ret_rip = t->ap_rip;
     g_ap_reached++;
     if (t->preempt && t->cur_core >= 0 && !ap_disabled(t) && core_better_waiter(t, t->cur_core)) {
@@ -2611,6 +2671,7 @@ static void thread_finish(RtThread *t) {
     if (t->hthr) plat_intr_free(t->hthr);   // no waiter interrupts a thread without a core
     t->hthr = NULL;
     t->exited = 1;
+    if (kern_terminating()) plat_cond_signal(&exit_cv);
     wake_sync_waiters();
     if (t->closed) thr_free(t);
     unlock();
@@ -2645,6 +2706,7 @@ static void thread_main(void *p) {
     t->mport = pthread_mach_thread_np(pthread_self());
 #endif
     while (!t->started) plat_cond_wait(&t->cv, &G);
+    if (kern_terminating()) stop_locked(t);
     core_take(t);
     unlock();
     Cpu *c = t->cpu;
@@ -2707,6 +2769,7 @@ uint32_t kern_main_thread(Cpu **cpu) {
     t->mport = pthread_mach_thread_np(pthread_self());
 #endif
     thr_link(t);
+    if (kern_terminating()) stop_locked(t);
     g_main = t;
     g_main_stack = stack;
     core_take(t);
@@ -2852,6 +2915,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
         t->arg = x[2];
         t->stack_top = x[3] & ~15ull;
         lock();
+        if (kern_terminating()) stop_locked(t);
         thr_link(t);
         unlock();
         if (!plat_thread_spawn(thread_main, t, "guest", HOST_STACK)) rt_fatal("kernel: cannot start a guest thread");
@@ -2866,6 +2930,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
     }
     case 0x09: {   // StartThread(w0)
         lock();
+        if (kern_terminating()) stop_locked(cur(imm));
         RtThread *t = h_get((uint32_t)x[0], O_THREAD);
         if (t) {
             t->started = 1;
@@ -2894,6 +2959,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
             lock();
             core_put(t);
             acct(t, S_SLEEP);
+            t->sleeping = 1;
             t->wobj = (uint64_t)ns;
             t->nblk++;
             unlock();
@@ -2901,6 +2967,8 @@ int kern_svc(Cpu *c, uint32_t imm) {
             sleep_ns(t, ns);
             uint64_t took = kern_now_ns() - t0;
             lock();
+            if (kern_terminating()) stop_locked(t);
+            t->sleeping = 0;
             t->sl_n++;
             t->sl_req += (uint64_t)ns;
             t->sl_act += took;

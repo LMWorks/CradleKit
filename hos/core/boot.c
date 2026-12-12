@@ -136,6 +136,7 @@ void rt_boot_event(const char *what, Cpu *c, const char *detail) {
         if (!plat_cas32(&checkpoint_seen, 0, 0)) rt_log("boot: first NVN call before the SetFocusHandlingMode checkpoint");
         rt_logf("boot: first NVN call nvnBootstrapLoader(\"%s\") from %s\n", detail, at);
         if (rt_config()->seconds) return;   // --seconds: the run goes on into the world
+        if (!kern_begin_exit()) return;
         if (rt_trace & RT_TRACE_HOSTCALL) hostfn_report();
         rt_stats_line();
         hos_run_exit_hooks();
@@ -309,8 +310,9 @@ static void window_focus(void *user, int in) {
 
 // The player closed the window (the close button, Cmd-Q): end the process the way ExitProcess does (kernel/svc.c):
 // saves written, the exit hooks run, logs flushed
-static void window_closed(void *user) {
+static void window_exit(void *user) {
     (void)user;
+    if (!kern_begin_exit()) return;
     rt_log("boot: the window was closed; exiting");
     window_size_flush();
     fs_save_flush();
@@ -318,6 +320,12 @@ static void window_closed(void *user) {
     gfx_exit_release();
     fflush(NULL);
     plat_exit(0);
+}
+
+// Keep the window thread available while a guest finishes a synchronous window request.
+static void window_closed(void *user) {
+    if (!kern_terminating() && !plat_thread_spawn(window_exit, user, "window exit", PLAT_STACK_DEFAULT))
+        rt_fatal("boot: cannot start the window exit thread");
 }
 
 // The window's configuration from the settings

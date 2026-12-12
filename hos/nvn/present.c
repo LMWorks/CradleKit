@@ -436,7 +436,7 @@ void rt_frame_presented(const tex_t *t, uint64_t n) {
         rt_log("boot: final VideoOut drain passed");
     }
 #endif
-    if (!stop) return;
+    if (!stop || !kern_begin_exit()) return;
     if (cfg->shot) save_shot(t, cfg->shot);
     GfxStats g = gfx_stats();
     rt_logf("boot: frames %llu presented (nvn calls %llu, distinct %llu, unimplemented %llu, validation errors %llu, "

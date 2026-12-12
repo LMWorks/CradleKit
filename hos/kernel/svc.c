@@ -177,12 +177,12 @@ void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
     uint64_t args[4];
     if (tm) memcpy(args, c->x, sizeof args);
     kern_checkpoint();
-    if (__builtin_expect(!kern_host_track || !c->thread, 1)) {
+    if (!c->thread) {
         kern_act_svc(1, pc);   // a safe point while it runs: SetThreadActivity's reader may read the Cpu
         svc_body(c, imm, pc);
         kern_act_svc(-1, pc);
     } else {
-        void *t = c->thread;   // kern_host_track: the SVC counted in the thread's host depth (hostfn.c hostfn_tracked)
+        void *t = c->thread;   // the SVC counted in the thread's host depth (hostfn.c hostfn_tracked)
         int *d = kern_host_depth(t);
         __atomic_store_n(d, *d + 1, __ATOMIC_RELAXED);
         kern_act_svc(1, pc);
@@ -190,7 +190,7 @@ void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
         kern_act_svc(-1, pc);
         const int n = *d - 1;
         __atomic_store_n(d, n, __ATOMIC_RELAXED);
-        if (!n && kern_preempt_pending(t)) kern_host_left(t);
+        if (!n && kern_host_pending(t)) kern_host_left(t);
     }
     if (__atomic_load_n(&kern_sched_handoff, __ATOMIC_RELAXED)) kern_svc_return();
     if (tm) svc_slow_note(imm, pc, t0, args, c->x[0]);
@@ -274,6 +274,7 @@ static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
     case 0x29: get_info(c, pc); return;
     case 0x07: {   // ExitProcess: saves written, the exit hooks run (caches), logs flushed, exit code 0
         char at[160];
+        if (!svc_test_exit_hook && !kern_begin_exit()) return;
         rt_log("guest ExitProcess at %s; exiting", ldr_describe(pc, at, sizeof at));
         fs_save_flush();
         hos_run_exit_hooks();

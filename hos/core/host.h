@@ -275,6 +275,10 @@ void kern_main_stack(uint64_t *base, uint64_t *size);      // the main thread's 
 void kern_run_on_guest_main(void (*fn)(Cpu *c));           // start the guest main host thread, run fn there, join
 int kern_core_away(void);                                  // give the virtual core up around a blocking host wait
 void kern_core_back(int *away);
+// One terminal exit owner. Other guests stop at the outermost host boundary until process exit.
+int kern_begin_exit(void);
+extern int kern_exit_started;
+static inline int kern_terminating(void) { return __atomic_load_n(&kern_exit_started, __ATOMIC_ACQUIRE); }
 void kern_checkpoint(void);                                // preemption point, at every SVC and indirect call
 void kern_act_svc(int n, uint64_t pc);                     // rt_svc: +1 entering, -1 leaving an SVC (a safe point for
                                                            // SetThreadActivity; leaving parks a paused thread)
@@ -284,11 +288,10 @@ extern int kern_sched_handoff;
 void kern_svc_return(void);
 // A preempt request is pending for the thread (Cpu.thread): its RtThread starts with the flag (kernel.c).
 static inline int kern_preempt_pending(const void *thread) { return __atomic_load_n((const int *)thread, __ATOMIC_RELAXED); }
-// Set once before guest threads start (CORE_DIAG, ASYNC_PREEMPT): host calls (hostfn.c) and SVCs (svc.c) count their depth in
-// the thread's second int, so the kernel knows whether a core owner runs game code at the top level.
-extern int kern_host_track;
+// Track nested host calls even without asynchronous preemption. Only the outer return can stop a guest.
 static inline int *kern_host_depth(void *thread) { return (int *)thread + 1; }
-void kern_host_left(void *thread);                         // back at depth 0 with a preempt request pending
+void kern_host_left(void *thread);
+static inline int kern_host_pending(const void *thread) { return kern_preempt_pending(thread) || kern_terminating(); }
 int kern_core_diag_on(void);                               // CORE_DIAG
 void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns);   // present.c rt_frame_presented, every present (also logs the
                                                            // asynchronous preemption counters)

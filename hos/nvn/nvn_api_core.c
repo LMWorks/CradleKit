@@ -686,6 +686,8 @@ static void sync_wait(Cpu *c, SyncSample *sample) {
         NVN_BLOCKING();
         uint64_t next_check = 0;
         while (!(state = __atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE))) {
+            // The process is stopping. Unwind the host wait before the kernel parks this thread.
+            if (kern_terminating()) { ret_x(c, NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); return; }
             if (b->fence_failed && b->fence_failed(0)) {
                 b->fence_done();   // publish work already known complete before reporting terminal failure
                 state = __atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE);
@@ -733,7 +735,17 @@ static void sync_wait(Cpu *c, SyncSample *sample) {
     {
         NVN_BLOCKING();
         const uint64_t start = sample ? plat_now_ns() : 0;
-        ok = b->fence_wait(fence, timeout);
+        // The producer can stop before publishing a ticket during process exit.
+        for (;;) {
+            const uint64_t slice = timeout < 10000000 ? timeout : 10000000;
+            ok = b->fence_wait(fence, slice);
+            if (ok || slice == timeout || kern_terminating() || (b->fence_failed && b->fence_failed(fence))) break;
+            if (t0) {
+                const uint64_t elapsed = kern_now_ns() - t0;
+                if (elapsed >= arg_x(c, 1)) break;
+                timeout = arg_x(c, 1) - elapsed;
+            }
+        }
         if (sample) sample->backend = plat_now_ns() - start;
     }
     if (ok) b->cpu_synced(fence);

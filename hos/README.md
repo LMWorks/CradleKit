@@ -9,6 +9,20 @@ behaviour of TotK and the Switch 2 behaviour of Donkey Kong Bananza are both kep
 run time (`HosGame.generation`), never by a build switch or a game-version constant. Raging Loop (Switch 1, SDK 7.3.2,
 Unity 2018.3) is its first user; Orbitals (Switch 2, SDK 21.4.2, Unreal Engine) its first Switch 2 one.
 
+## Process exit
+
+Guest `ExitProcess`, window close, the bootstrap checkpoint and a timed stop share one exit
+owner. Before flushing saves or releasing graphics resources, `kern_begin_exit` requests a
+stop at guest checkpoints and outermost host returns. The window loop stays available for
+synchronous requests. A blocked kernel wait, sleep or activity pause cannot return to guest
+code after the stop. NVN sync waits check for termination while waiting, so a stopped
+producer cannot strand the exit owner. Normal GPU failures still reach a running guest.
+
+The OS reclaims the parked threads when the process exits. If an active guest fails to
+reach a safe point within two seconds, the runtime reports its handle and aborts before
+tearing down resources it might still use. This is process termination, without an applet
+exit request or a guest cleanup callback.
+
 ## What a game provides
 
 One definition of `hos_game` (`include/cradlehos/hos.h`) and `plat_config` (`platform.h`), and its module glue: a

@@ -31,6 +31,7 @@
 #include <atomic>
 #include <bit>
 #include <cerrno>
+#include <cstdlib>
 #include <iterator>
 #include <map>
 #include <memory>

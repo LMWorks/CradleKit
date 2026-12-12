@@ -126,7 +126,59 @@ static int load_loader(Vk *v, bool runtime) {
     return vkCreateInstance != nullptr;
 }
 
+#ifdef _WIN32
+// One target per device. Resize and teardown have already waited for the queue.
+static void free_gdi_target(Vk *v) {
+    if (v->gdi_pixels) {
+        vkDestroyBuffer(v->dev, v->gdi_pixels, nullptr);
+        vk_free(v, &v->gdi_pixels_alloc);
+        v->gdi_pixels = VK_NULL_HANDLE;
+    }
+    if (v->gdi_image) {
+        vkDestroyImage(v->dev, v->gdi_image, nullptr);
+        if (v->gdi_image_alloc.mem) vk_free(v, &v->gdi_image_alloc);
+        v->gdi_image = VK_NULL_HANDLE;
+        v->sc_images.clear();
+    }
+}
+
+static bool create_gdi_target(Vk *v, VkExtent2D ext) {
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = VK_FORMAT_B8G8R8A8_UNORM;
+    ci.extent = {ext.width, ext.height, 1};
+    ci.mipLevels = ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkFormatProperties props;
+    vkGetPhysicalDeviceFormatProperties(v->pd, ci.format, &props);
+    if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) return false;
+    VkImage image;
+    if (vkCreateImage(v->dev, &ci, nullptr, &image) != VK_SUCCESS) return false;
+    v->gdi_image = image;
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(v->dev, v->gdi_image, &req);
+    Alloc &a = v->gdi_image_alloc;
+    if (!vk_alloc(v, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &a, 0, 1) ||
+        vkBindImageMemory(v->dev, v->gdi_image, a.mem, a.off) != VK_SUCCESS) return false;
+    const uint64_t bytes = uint64_t(ext.width) * ext.height * 4;
+    const auto host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    v->gdi_pixels = vk_buffer(v, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                              &v->gdi_pixels_alloc);
+    if (!v->gdi_pixels) v->gdi_pixels = vk_buffer(v, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host, &v->gdi_pixels_alloc);
+    if (!v->gdi_pixels) return false;
+    v->sc_images = {v->gdi_image};
+    v->sc_extent = ext;
+    v->sc_format = ci.format;
+    vk_log(v, "core: Windows GDI present %ux%u", ext.width, ext.height);
+    return true;
+}
+#endif
+
 static int create_swapchain(Vk *v) {
+#ifdef _WIN32
+    free_gdi_target(v);
+#endif
     VkSurfaceCapabilitiesKHR caps;
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(v->pd, v->surface, &caps)) return 0;
     uint32_t n = 0;
@@ -157,6 +209,14 @@ static int create_swapchain(Vk *v) {
                    caps.currentExtent.height, caps.maxImageExtent.width, caps.maxImageExtent.height, w, h);
     }
     if (!ext.width || !ext.height) return 0;
+#ifdef _WIN32
+    if (v->gdi_present) {
+        if (create_gdi_target(v, ext)) return 1;
+        free_gdi_target(v);
+        v->gdi_present = false;
+        vk_log(v, "core: GDI target unavailable, using the Vulkan swapchain");
+    }
+#endif
     uint32_t count = caps.minImageCount + 1;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     VkSwapchainCreateInfoKHR ci = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
@@ -420,6 +480,9 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
         return value ? atoi(value) != 0 : fallback;
     };
     v->staging_fast = setting("CG_VK_STAGING_FAST", true);
+#ifdef _WIN32
+    v->gdi_present = v->window && setting("CG_VK_GDI_PRESENT", false);
+#endif
     v->push_set0_delta = setting("CG_VK_PUSH_SET0_DELTA", true);
     v->mirror_batch = setting("CG_VK_MIRROR_BATCH", true);
     v->incremental_writeback = setting("CG_VK_WRITEBACK_INCREMENTAL", true);
@@ -1000,6 +1063,9 @@ void vk_dev_destroy(Vk *v, bool idle) {
             vk_log(v, "core: device idle failed during teardown; retaining Vulkan resources");
             return;
         }
+#endif
+#ifdef _WIN32
+        free_gdi_target(v);
 #endif
         if (v->swapchain) {
             vkDestroySwapchainKHR(v->dev, v->swapchain, nullptr);
@@ -1700,7 +1766,11 @@ extern "C" [[noreturn]] void cg_ps5_gpu_selftest(void) {
 // that uses it (a second call before that waits for nothing). Calls to it and vk_present must not overlap.
 void vk_present_acquire(Vk *v, CgCorePresentTiming *perf) {
     if (!v->window || v->sc_acquired || vk_submit_terminal(v)) return;
-    if (cio_window_take_dirty() || !v->swapchain) {
+    bool ready = v->swapchain != VK_NULL_HANDLE;
+#ifdef _WIN32
+    ready |= v->gdi_image != VK_NULL_HANDLE;
+#endif
+    if (cio_window_take_dirty() || !ready) {
         if (vk_idle(v, "swapchain_recreate") != VK_SUCCESS) return;
         if (!create_swapchain(v)) return;
     }
@@ -1715,6 +1785,12 @@ void vk_present_acquire(Vk *v, CgCorePresentTiming *perf) {
         v->present_pending = 0;
     }
     int slot = (v->present_slot + 1) % Vk::NFRAMES;
+#ifdef _WIN32
+    if (v->gdi_image) {
+        v->present_slot = slot, v->sc_index = 0, v->sc_acquired = 1;
+        return;
+    }
+#endif
     uint32_t idx;
     WaitTiming timing("acquire_image", 0, 0, 0, 0, true);
     const uint64_t start = perf ? plat_now_ns() : 0;
@@ -1837,12 +1913,29 @@ void vk_present(Vk *v, Img *src, const int crop[4], const CgCorePresentRequest *
                          {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{dx, dy, 0}, {dx + dw, dy + dh, 1}}};
         vkCmdBlitImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
     }
-    image_barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_ASPECT_COLOR_BIT);
+    bool readback = false;
+#ifdef _WIN32
+    readback = v->gdi_image != VK_NULL_HANDLE;
+    if (readback) {
+        image_barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+        VkBufferImageCopy copy = {};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {v->sc_extent.width, v->sc_extent.height, 1};
+        vkCmdCopyImageToBuffer(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, v->gdi_pixels, 1, &copy);
+        VkMemoryBarrier2 host = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                 VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT};
+        VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 1, &host};
+        vkCmdPipelineBarrier2(cb, &dep);
+    }
+#endif
+    if (!readback)
+        image_barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_ASPECT_COLOR_BIT);
     vkEndCommandBuffer(cb);
     VkSemaphoreSubmitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, v->sc_acquire[slot], 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
     VkSemaphoreSubmitInfo sig = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, v->sc_release[idx % 8], 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
     VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cb, 0};
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, nullptr, 0, 1, &wait, 1, &cbi, 1, &sig};
+    if (readback) si.waitSemaphoreInfoCount = si.signalSemaphoreInfoCount = 0;
     plat_mutex_lock(&v->qlock);
     VkResult r = vk_submit_terminal(v) ? VK_ERROR_DEVICE_LOST : vkResetFences(v->dev, 1, &v->present_fence);
     if (r == VK_SUCCESS) {
@@ -1859,6 +1952,28 @@ void vk_present(Vk *v, Img *src, const int crop[4], const CgCorePresentRequest *
     v->present_pending = 1;
     if (wait_profile_enabled) v->prof_present_batch = v->submitted;
     v->sc_acquired = 0;
+#ifdef _WIN32
+    if (readback) {
+        plat_mutex_unlock(&v->qlock);
+        const uint64_t start = perf ? plat_now_ns() : 0;
+        WaitTiming timing("gdi_present_fence", v->prof_present_batch, 0, 0, 0, true);
+        r = vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, v->strict_import ? v->retire_timeout_ns : UINT64_MAX);
+        timing.stop();
+        if (vk_sync_failed(v, r, "GDI present fence")) return;
+        v->present_pending = 0;
+        v->present_src = VK_NULL_HANDLE;
+        if (cio_window_blit_bgra(v->gdi_pixels_alloc.map, v->sc_extent.width, v->sc_extent.height)) {
+            cio_window_presented();
+            __atomic_add_fetch(&v->prof_presents, 1, __ATOMIC_RELAXED);
+        } else {
+            vk_log(v, "core: GDI present failed, using the Vulkan swapchain");
+            v->gdi_present = false;
+            cio_window_mark_dirty();
+        }
+        if (perf) perf->queue_present_ns += plat_now_ns() - start;
+        return;
+    }
+#endif
     const uint64_t id = perf && !perf->timings_only && request ? ++v->present_id : 0;
     VkPresentIdKHR present_id = {VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &id};
     VkPresentTimeGOOGLE when = {uint32_t(id), 0};

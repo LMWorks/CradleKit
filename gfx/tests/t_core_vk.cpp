@@ -3023,6 +3023,39 @@ void clear_after_failed_upload_test(bool attachment) {
     T_EQ_U64(im->dirty, 0);
     T_CHECK(cg::vk_img_read(v, &d, &view, &region, pixel, sizeof pixel, sizeof pixel));
     T_CHECK(pixel[0] == 255 && pixel[1] == 0 && pixel[2] == 0 && pixel[3] == 255);
+#ifdef _WIN32
+    // Exercise the Windows readback path without a real window or a swapchain.
+    if (attachment) {
+        auto caps = cg::vkGetPhysicalDeviceSurfaceCapabilitiesKHR;
+        auto formats = cg::vkGetPhysicalDeviceSurfaceFormatsKHR;
+        cg::vkGetPhysicalDeviceSurfaceCapabilitiesKHR = [](VkPhysicalDevice, VkSurfaceKHR, VkSurfaceCapabilitiesKHR *out) {
+            *out = {};
+            out->currentExtent = {64, 64};
+            return VK_SUCCESS;
+        };
+        cg::vkGetPhysicalDeviceSurfaceFormatsKHR = [](VkPhysicalDevice, VkSurfaceKHR, uint32_t *n, VkSurfaceFormatKHR *) {
+            *n = 0;
+            return VK_SUCCESS;
+        };
+        static int blits;
+        blits = 0;
+        window_test_blit = [](const void *pixels, int w, int h) {
+            const auto *bgra = static_cast<const uint8_t *>(pixels);
+            T_CHECK(w == 64 && h == 64 && bgra[0] == 0 && bgra[1] == 0 && bgra[2] == 255);
+            return ++blits == 1 ? 1 : 0;
+        };
+        VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        T_EQ_U64(cg::vkCreateFence(v->dev, &fi, nullptr, &v->present_fence), VK_SUCCESS);
+        v->window = v->gdi_present = true;
+        cg::vk_present(v, im, nullptr, nullptr, nullptr);
+        T_CHECK(blits == 1 && v->gdi_present && !v->present_pending && !v->sc_acquired);
+        cg::vk_present(v, im, nullptr, nullptr, nullptr);
+        T_CHECK(blits == 2 && !v->gdi_present && !v->present_pending && !v->sc_acquired);
+        window_test_blit = nullptr;
+        cg::vkGetPhysicalDeviceSurfaceCapabilitiesKHR = caps;
+        cg::vkGetPhysicalDeviceSurfaceFormatsKHR = formats;
+    }
+#endif
     be->destroy(v);
 }
 

@@ -14,6 +14,21 @@
 
 namespace cio::window {
 
+int win32_blit_bgra(void *hwnd, const void *pixels, int width, int height) {
+    if (!hwnd || !pixels || width <= 0 || height <= 0) return 0;
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;   // top down
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    HDC dc = GetDC((HWND)hwnd);
+    if (!dc) return 0;
+    int lines = SetDIBitsToDevice(dc, 0, 0, width, height, 0, 0, 0, height, pixels, &info, DIB_RGB_COLORS);
+    ReleaseDC((HWND)hwnd, dc);
+    return lines != 0;
+}
+
 double win32_refresh_hz(void *hwnd) {
     if (!hwnd) return 0;
     MONITORINFOEXW mi = {};

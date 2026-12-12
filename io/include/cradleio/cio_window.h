@@ -91,6 +91,10 @@ double cio_window_refresh_hz(void);            // the window's monitor, 0 unknow
 unsigned cio_window_dpi(void);                 // the display scale as DPI, 96 at 100 %
 double cio_window_density(void);               // pixels per window unit (mouse positions in units)
 void *cio_window_native(void);                 // SDL_Window* on the desktop, NULL elsewhere
+#ifdef _WIN32
+// Synchronous SDR fallback for stalled swapchains. Top-down, tightly packed BGRA8.
+int cio_window_blit_bgra(const void *pixels, int width, int height);
+#endif
 
 // ---- the swapchain's staleness and focus
 void cio_window_mark_dirty(void);              // the swapchain is stale (size, display, HDR changed)

@@ -829,6 +829,12 @@ struct Vk {
     // the window
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+#ifdef _WIN32
+    bool gdi_present = false;
+    VkImage gdi_image = VK_NULL_HANDLE;
+    VkBuffer gdi_pixels = VK_NULL_HANDLE;
+    Alloc gdi_image_alloc, gdi_pixels_alloc;
+#endif
     VkFormat sc_format = VK_FORMAT_UNDEFINED;
     VkExtent2D sc_extent = {0, 0};
     std::vector<VkImage> sc_images;

@@ -48,6 +48,7 @@ void note_applied(int w, int h, int mode);
 
 // Windows helpers the SDL back end uses (win32/window_win32.cpp; no-ops elsewhere).
 double win32_refresh_hz(void *hwnd);               // exact rational rate (QueryDisplayConfig), 0 unknown
+int win32_blit_bgra(void *hwnd, const void *pixels, int width, int height);
 void win32_to_bottom(void *hwnd);                  // behind every other window, without activating it
 void win32_detach_ime(void *hwnd);                 // no IME composes over the game's window
 void win32_keep_awake(int on);                     // window thread: the display and the system stay on

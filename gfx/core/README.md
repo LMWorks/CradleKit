@@ -1072,6 +1072,14 @@ arguments live until the batch fence, including draws that resume in another com
 
 ## The Vulkan back end
 
+On Windows, `CG_VK_GDI_PRESENT=1` is an SDR workaround for recurring stalls in windowed
+swapchain presentation. The default (`0`) uses the Vulkan FIFO swapchain. Rendering stays
+on the selected Vulkan device in either case. The workaround crops and scales into a BGRA8
+image, waits for the present fence, then copies the result to the window through GDI.
+It adds a full-frame readback and CPU copy, and provides neither FIFO pacing nor swapchain
+display timing. Use a frame limiter. The log reports `Windows GDI present` and the target
+size. If allocation or the window blit fails, the backend returns to the swapchain.
+
 Vulkan 1.3 (dynamic rendering, synchronization2, a timeline semaphore for fences) with `VK_KHR_push_descriptor`; a
 device without it is refused. `VK_EXT_shader_object` where the device has it, pipelines otherwise (above); portability
 devices (MoltenVK, KosmicKrisp) are enumerated. A device without 24-bit depth attachments (Apple's GPUs) gets 32-bit

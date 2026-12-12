@@ -598,6 +598,11 @@ const Backend backend_sdl = {s_init, s_main_thread, s_vk_extensions, s_vk_presen
 }
 
 extern "C" void *cio_window_native(void) { return g_win; }
+#ifdef _WIN32
+extern "C" int cio_window_blit_bgra(const void *pixels, int width, int height) {
+    return win32_blit_bgra(hwnd(), pixels, width, height);
+}
+#endif
 
 #else   // !CIO_SDL
 #include "window/window_int.h"
@@ -606,4 +611,7 @@ static int no_sdl(const CioWindowConfig *) { return 0; }
 const Backend backend_sdl = {no_sdl};
 }  // namespace cio::window
 extern "C" void *cio_window_native(void) { return NULL; }
+#ifdef _WIN32
+extern "C" int cio_window_blit_bgra(const void *, int, int) { return 0; }
+#endif
 #endif

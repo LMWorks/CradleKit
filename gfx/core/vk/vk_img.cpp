@@ -675,6 +675,27 @@ static void sweep_overlaps(const Spans &spans, const std::vector<uint64_t> &ends
     }
 }
 
+// The owner preflight asks a different question from the shader marks above: it only needs to know which images
+// can meet a writable range at all, because the visitor then measures each owned subresource against the whole
+// table itself. So this reports existence, not pairs -- at most one candidate a span, no inner loop over the
+// ranges, and the walk stops outright once the ranges are spent, since no later span can start earlier. It also
+// needs less of its input than the pair sweep: the ranges have to start in order, but they may overlap and their
+// ends need not be sorted.
+template <typename Spans, typename Address, typename Emit>
+static void sweep_candidates(const Spans &spans, const std::vector<uint64_t> &ends,
+                             std::span<const CgRange> ranges, Address address, Emit emit) {
+    if (spans.empty() || ends.empty() || ranges.empty()) return;
+    const size_t base = ends.size() / 2;
+    size_t first = 0;
+    for (size_t i = 0; i < spans.size(); ++i) {
+        const uint64_t addr = address(spans[i]), end = base + i < ends.size() ? ends[base + i] : 0;
+        if (end <= addr) continue;
+        while (first < ranges.size() && ranges[first].addr + ranges[first].size <= addr) ++first;
+        if (first == ranges.size()) return;
+        if (ranges[first].addr < end) emit(spans[i]);
+    }
+}
+
 void vk_img_collect_shader_overlaps(Vk *v, std::span<const CgRange> ranges, std::vector<Vk::TexelImageOverlap> &out) {
     out.clear();
     if (ranges.empty()) return;
@@ -2773,13 +2794,14 @@ void vk_img_import_texel_owners(Vk *v, std::vector<CgRange> &hits) {
         if (addr < Vk::WB_LIMIT && size <= Vk::WB_LIMIT - addr && !vk_may_have_owner(v, addr, size)) continue;
         probe.push_back({addr, size});
     }
+    if (probe.empty()) return;
     if (v->sweep_owner_images) {
         sync_shader_image_index(v);
-        sweep_overlaps(v->img_spans, v->img_span_ends, probe, [](const Vk::ImgSpan &s) { return s.addr; },
-                       [&](const Vk::ImgSpan &s, uint64_t, uint64_t) { cands.push_back(s.im); });
-        sweep_overlaps(v->img_run_spans, v->img_run_ends, probe,
-                       [](const Vk::ImgRunSpan &s) { return s.run->addr; },
-                       [&](const Vk::ImgRunSpan &s, uint64_t, uint64_t) { cands.push_back(s.im); });
+        sweep_candidates(v->img_spans, v->img_span_ends, probe, [](const Vk::ImgSpan &s) { return s.addr; },
+                         [&](const Vk::ImgSpan &s) { cands.push_back(s.im); });
+        sweep_candidates(v->img_run_spans, v->img_run_ends, probe,
+                         [](const Vk::ImgRunSpan &s) { return s.run->addr; },
+                         [&](const Vk::ImgRunSpan &s) { cands.push_back(s.im); });
     } else {
         for (const CgRange &r : probe) vk_img_in_range(v, r.addr, r.size, cands);
     }

@@ -631,24 +631,25 @@ static void sync_shader_image_index(Vk *v) {
     }
 }
 
-// Ask the shader image index which images each writable range reaches. The index is an interval tree, so one
-// query a range costs a walk of it; the ranges and the index are both sorted by address, so the same pairs
-// come out of a single sweep of the two, which is where the sweep below comes from.
-static void collect_overlaps_by_range(Vk *v, std::span<const CgRange> ranges,
-                                      std::vector<Vk::TexelImageOverlap> &out) {
+// Use an index query when its search work fits in one visit per span. Shader overlap
+// queries also walk the tree after the binary search. A single range spanning all
+// starts can visit every leaf, so use the linear sweep in that case.
+template <typename Spans, typename Address>
+static bool prefer_texel_query(const Spans &spans, std::span<const CgRange> ranges,
+                               Address address, size_t searches) {
+    const size_t levels = std::bit_width(spans.size());
+    if (!levels || ranges.size() > spans.size() / (searches * levels)) return false;
+    const CgRange &r = ranges.front();
+    return ranges.size() != 1 || r.addr > address(spans.front()) || address(spans.back()) - r.addr >= r.size;
+}
+
+template <typename Spans, typename Address, typename Emit>
+static void query_overlaps(const Spans &spans, const std::vector<uint64_t> &ends,
+                           std::span<const CgRange> ranges, Address address, Emit emit) {
     for (const CgRange &r : ranges) {
         if (!r.size || r.size > UINT64_MAX - r.addr) continue;
-        const uint64_t end = r.addr + r.size;
         uint64_t lo = 0, hi = UINT64_MAX, candidates = 0, nodes = 0;
-        shader_image_search(v->img_spans, v->img_span_ends, r.addr, end, lo, hi, candidates, nodes,
-            [](const Vk::ImgSpan &s) { return s.addr; }, [&](const Vk::ImgSpan &s, uint64_t a, uint64_t b) {
-                out.push_back({s.im, a, b - a, a});
-            });
-        shader_image_search(v->img_run_spans, v->img_run_ends, r.addr, end, lo, hi, candidates, nodes,
-            [](const Vk::ImgRunSpan &s) { return s.run->addr; },
-            [&](const Vk::ImgRunSpan &s, uint64_t a, uint64_t b) {
-                out.push_back({s.im, s.im->d.addr + s.run->offset + a - s.run->addr, b - a, a});
-            });
+        shader_image_search(spans, ends, r.addr, r.addr + r.size, lo, hi, candidates, nodes, address, emit);
     }
 }
 
@@ -700,17 +701,23 @@ void vk_img_collect_shader_overlaps(Vk *v, std::span<const CgRange> ranges, std:
     out.clear();
     if (ranges.empty()) return;
     sync_shader_image_index(v);
-    if (!v->sweep_shader_overlaps) {
-        collect_overlaps_by_range(v, ranges, out);
-        return;
-    }
-    sweep_overlaps(v->img_spans, v->img_span_ends, ranges, [](const Vk::ImgSpan &s) { return s.addr; },
-                   [&](const Vk::ImgSpan &s, uint64_t a, uint64_t b) { out.push_back({s.im, a, b - a, a}); });
-    sweep_overlaps(v->img_run_spans, v->img_run_ends, ranges,
-                   [](const Vk::ImgRunSpan &s) { return s.run->addr; },
-                   [&](const Vk::ImgRunSpan &s, uint64_t a, uint64_t b) {
-                       out.push_back({s.im, s.im->d.addr + s.run->offset + a - s.run->addr, b - a, a});
-                   });
+    // reference: the other path of each choice, for CG_VK_SWEEP_CHECK
+    auto collect = [&](auto &result, bool reference) {
+        auto select = [&](const auto &spans, const auto &ends, auto address, auto emit) {
+            if (spans.empty()) return;
+            const bool query = !v->sweep_shader_overlaps ||
+                               (v->adapt_texel_overlaps && prefer_texel_query(spans, ranges, address, 2));
+            if (query != reference) query_overlaps(spans, ends, ranges, address, emit);
+            else sweep_overlaps(spans, ends, ranges, address, emit);
+        };
+        select(v->img_spans, v->img_span_ends, [](const Vk::ImgSpan &s) { return s.addr; },
+               [&](const Vk::ImgSpan &s, uint64_t a, uint64_t b) { result.push_back({s.im, a, b - a, a}); });
+        select(v->img_run_spans, v->img_run_ends, [](const Vk::ImgRunSpan &s) { return s.run->addr; },
+               [&](const Vk::ImgRunSpan &s, uint64_t a, uint64_t b) {
+                   result.push_back({s.im, s.im->d.addr + s.run->offset + a - s.run->addr, b - a, a});
+               });
+    };
+    collect(out, false);
     if (!v->sweep_overlaps_check) return;
     // Report the pair that differs, not a count: a set that matches except in order is not a difference.
     const auto key = [](const Vk::TexelImageOverlap &o) {
@@ -720,16 +727,16 @@ void vk_img_collect_shader_overlaps(Vk *v, std::span<const CgRange> ranges, std:
         return key(a) < key(b);
     };
     std::vector<Vk::TexelImageOverlap> swept = out, walked;
-    collect_overlaps_by_range(v, ranges, walked);
+    collect(walked, true);
     std::sort(swept.begin(), swept.end(), order);
     std::sort(walked.begin(), walked.end(), order);
     if (swept.size() != walked.size()) {
-        vk_log(v, "core: sweep overlaps check: the sweep found %zu pairs, the walk %zu", swept.size(), walked.size());
+        vk_log(v, "core: sweep overlaps check: selected path found %zu pairs, reference %zu", swept.size(), walked.size());
         return;
     }
     for (size_t i = 0; i < swept.size(); ++i)
         if (key(swept[i]) != key(walked[i])) {
-            vk_log(v, "core: sweep overlaps check: pair %zu sweep %p %llx+%llx walk %p %llx+%llx", i,
+            vk_log(v, "core: sweep overlaps check: pair %zu selected %p %llx+%llx reference %p %llx+%llx", i,
                    (void *)swept[i].im, (unsigned long long)swept[i].logical_addr,
                    (unsigned long long)swept[i].size, (void *)walked[i].im,
                    (unsigned long long)walked[i].logical_addr, (unsigned long long)walked[i].size);
@@ -2759,6 +2766,32 @@ bool vk_img_import_has_owner(Vk *v, uint64_t addr, uint64_t size) {
     return false;
 }
 
+// The legacy lookup starts at addr - max_span, so a long span can cause many
+// unrelated spans to be examined. Share a span-count budget across all ranges,
+// including the binary searches when there is more than one range.
+template <typename Spans, typename Address>
+static bool query_owner_candidates(const Spans &spans, const std::vector<uint64_t> &ends,
+                                   uint64_t max_span, std::span<const CgRange> ranges,
+                                   Address address, std::vector<Img *> &out) {
+    size_t remaining = spans.size();
+    if (ranges.size() > 1) remaining -= ranges.size() * std::bit_width(spans.size());
+    const size_t base = ends.size() / 2;
+    for (const auto &r : ranges) {
+        const uint64_t end = r.addr + r.size;
+        const uint64_t from = r.addr > max_span ? r.addr - max_span : 0;
+        const auto first = std::lower_bound(spans.begin(), spans.end(), from,
+                                           [&](const auto &s, uint64_t a) { return address(s) < a; });
+        if (remaining < size_t(spans.end() - first) && address(first[remaining]) < end) return false;
+        auto it = first;
+        for (; it != spans.end() && address(*it) < end; ++it) {
+            const uint64_t start = address(*it), span_end = ends[base + (it - spans.begin())];
+            if (start < span_end && r.addr < span_end) out.push_back(it->im);
+        }
+        remaining -= it - first;
+    }
+    return true;
+}
+
 void vk_img_import_texel_owners(Vk *v, std::vector<CgRange> &hits) {
     if (!v->owned_subresources) return;
     const auto ranges = vk_mem_import_texel_ranges(v);
@@ -2778,12 +2811,8 @@ void vk_img_import_texel_owners(Vk *v, std::vector<CgRange> &hits) {
             });
         }
     };
-    // Only an image whose storage meets one of the writable ranges can hold an owned span that meets one, and the
-    // cheap summary below WB_LIMIT answers for a range no owner can be in at all. The comment this replaces said a
-    // frame holds hundreds of images against a handful of ranges and asked the index once a range; the route
-    // measures 19.4k ranges against 20 images, and the two queries behind that ask walk the same two
-    // address-sorted arrays the sweep below walks once. Both arrays carry a span's own image, so the pairs are the
-    // same; duplicates do not matter, the set is uniqued either way.
+    // Only images whose storage meets a writable range can own subresources
+    // that meet it. The summary below WB_LIMIT rejects ranges with no owner.
     static thread_local std::vector<Img *> cands;
     static thread_local std::vector<CgRange> probe;
     cands.clear();
@@ -2797,12 +2826,19 @@ void vk_img_import_texel_owners(Vk *v, std::vector<CgRange> &hits) {
     if (probe.empty()) return;
     if (v->sweep_owner_images) {
         sync_shader_image_index(v);
-        sweep_candidates(v->img_spans, v->img_span_ends, probe, [](const Vk::ImgSpan &s) { return s.addr; },
-                         [&](const Vk::ImgSpan &s) { cands.push_back(s.im); });
-        sweep_candidates(v->img_run_spans, v->img_run_ends, probe,
-                         [](const Vk::ImgRunSpan &s) { return s.run->addr; },
-                         [&](const Vk::ImgRunSpan &s) { cands.push_back(s.im); });
+        auto select = [&](const auto &spans, const auto &ends, uint64_t max_span, auto address) {
+            if (spans.empty()) return;
+            if (v->adapt_texel_owners && prefer_texel_query(spans, probe, address, 1)) {
+                const size_t begin = cands.size();
+                if (query_owner_candidates(spans, ends, max_span, probe, address, cands)) return;
+                cands.resize(begin);   // over its budget: the sweep instead
+            }
+            sweep_candidates(spans, ends, probe, address, [&](const auto &s) { cands.push_back(s.im); });
+        };
+        select(v->img_spans, v->img_span_ends, v->img_span_max, [](const Vk::ImgSpan &s) { return s.addr; });
+        select(v->img_run_spans, v->img_run_ends, v->img_run_max, [](const Vk::ImgRunSpan &s) { return s.run->addr; });
     } else {
+        spans_sync(v);
         for (const CgRange &r : probe) vk_img_in_range(v, r.addr, r.size, cands);
     }
     std::sort(cands.begin(), cands.end());
@@ -2813,7 +2849,7 @@ void vk_img_import_texel_owners(Vk *v, std::vector<CgRange> &hits) {
         std::sort(expect.begin(), expect.end());
         expect.erase(std::unique(expect.begin(), expect.end()), expect.end());
         if (expect != cands) {
-            vk_log(v, "core: owner candidates differ: the sweep gives %zu, the per-range queries %zu",
+            vk_log(v, "core: owner candidates differ: the selected path gives %zu, the per-range queries %zu",
                    cands.size(), expect.size());
             for (size_t i = 0; i < std::max(cands.size(), expect.size()); ++i)
                 if (i >= cands.size() || i >= expect.size() || cands[i] != expect[i]) {

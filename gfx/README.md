@@ -61,3 +61,10 @@ to select an explicit ICD if the system default lacks host memory imports.
 provided by the writable-texel table. Set it to `0` to use the comparison
 sort. `CG_VK_TEXEL_ORDER_CHECK=1` also checks that the visibility filter
 preserves address order.
+
+`CG_VK_ADAPT_TEXEL_OVERLAPS=1` and `CG_VK_ADAPT_TEXEL_OWNERS=1` (defaults)
+choose queries or a sweep independently for direct image spans and split
+image runs. Set either to `0` to use a fixed sweep for that operation.
+`CG_VK_SWEEP_OVERLAPS=0` or `CG_VK_SWEEP_OWNERS=0` takes precedence and
+forces range queries. An owner query that exceeds its candidate budget falls
+back to the sweep.

@@ -14642,6 +14642,53 @@ void import_texel_order_test() {
     be->destroy(v);
 }
 
+// One long run makes the second per-range lookup exceed the work budget.
+void import_texel_index_selection_test() {
+    constexpr uint64_t base = cg::Vk::WB_LIMIT;
+    constexpr uint64_t direct_addr = base + 0x10080;
+    constexpr uint64_t long_run = 0x20000;
+    auto v = std::make_unique<cg::Vk>();
+    std::vector<cg::Img> images(65);
+    v->owned_subresources = images.size();
+    for (size_t i = 0; i < images.size(); ++i) {
+        auto &im = images[i];
+        const uint64_t size = i == 1 ? long_run : 64;
+        im.d.addr = i ? base + long_run + i * long_run : direct_addr;
+        im.d.size = size;
+        if (i) {
+            im.runs = std::make_unique<std::vector<cg::Img::Run>>();
+            im.runs->push_back({0, base + (i - 1) * 256, size});
+        }
+        im.owned = std::make_unique<std::vector<cg::Img::Owned>>(1);
+        im.level_layout_count = 1;
+        im.level_layout_cache = std::make_unique<cg::LevelLayout[]>(1);
+        im.level_layout_cache[0].size = size;
+        v->imgs.emplace(i, &im);
+    }
+    const CgRange ranges[] = {{base + 32, 8}, {direct_addr, 8}};
+    for (const auto &r : ranges) {
+        v->import_writable_texels.push_back({r, VK_NULL_HANDLE});
+        v->import_writable_texel_ends.push_back(r.addr + r.size);
+    }
+    v->import_writable_texel_epoch = v->mirror_texel_epoch;
+    v->incremental_writeback = false;
+    v->sweep_shader_overlaps = v->sweep_owner_images = true;
+    v->sweep_overlaps_check = v->sweep_owners_check = true;
+    unsigned mismatches = 0;
+    v->host.user = &mismatches;
+    v->host.log = [](void *user, const char *) { ++*static_cast<unsigned *>(user); };
+    // The checks run each choice's other path too and log any difference (mismatches).
+    std::vector<cg::Vk::TexelImageOverlap> pairs;
+    cg::vk_img_collect_shader_overlaps(v.get(), ranges, pairs);
+    T_EQ_U64(pairs.size(), 3);
+    std::vector<CgRange> hits;
+    cg::vk_img_import_texel_owners(v.get(), hits);
+    T_EQ_U64(hits.size(), 2);
+    T_CHECK(std::any_of(hits.begin(), hits.end(), [](const auto &r) { return r.addr == direct_addr && r.size == 64; }));
+    T_CHECK(std::any_of(hits.begin(), hits.end(), [](const auto &r) { return r.addr == base && r.size == long_run; }));
+    T_EQ_U64(mismatches, 0);
+}
+
 void import_fast_texel_writes_test() {
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
@@ -15510,6 +15557,7 @@ int main(int argc, char **argv) {
     import_copy_coverage_test();
     desktop_import_ranges_test();
     import_texel_order_test();   // needs no imported pool: it drives the slot arrays directly
+    import_texel_index_selection_test();
 #ifndef __PROSPERO__
     command_slot_failure_test();
     if (!import_only) retirement_failure_test();

@@ -92,6 +92,8 @@ unsigned cio_window_dpi(void);                 // the display scale as DPI, 96 a
 double cio_window_density(void);               // pixels per window unit (mouse positions in units)
 void *cio_window_native(void);                 // SDL_Window* on the desktop, NULL elsewhere
 #ifdef _WIN32
+// Renew display activity after a successful native present on affected hybrid systems.
+void cio_window_display_keepalive(void);
 // Synchronous SDR fallback for stalled swapchains. Top-down, tightly packed BGRA8.
 int cio_window_blit_bgra(const void *pixels, int width, int height);
 #endif

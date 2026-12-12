@@ -300,12 +300,34 @@ void video_init(void) {
     plat_event_set(&g_video_ready);
 }
 
+#ifdef _WIN32
+uint64_t g_display_until_ms;
+uint64_t g_display_next_ms;
+
+int display_timeout(void) {
+    if (!g_win || !__atomic_load_n(&g_display_until_ms, __ATOMIC_RELAXED)) return 100;
+    uint64_t now = SDL_GetTicks();
+    if (now >= __atomic_load_n(&g_display_until_ms, __ATOMIC_RELAXED) ||
+        (SDL_GetWindowFlags(g_win) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN))) return 100;
+    // Keep a steady cadence even at low frame rates or under a flood of input events.
+    if (now >= g_display_next_ms) {
+        win32_display_keepalive(hwnd());
+        g_display_next_ms = now + 16;
+    }
+    return (int)(g_display_next_ms - now);
+}
+#endif
+
 // The event loop. A close request does not end it: the application is told and ends the process itself.
 void window_loop(void) {
     if (!g_video_ok) return;
     for (;;) {
         SDL_Event e;
-        if (SDL_WaitEventTimeout(&e, 100)) handle(&e);
+        int timeout = 100;
+#ifdef _WIN32
+        timeout = display_timeout();
+#endif
+        if (SDL_WaitEventTimeout(&e, timeout)) handle(&e);
         else if (g_cursor_pending) cursor_apply();
     }
 }
@@ -599,6 +621,12 @@ const Backend backend_sdl = {s_init, s_main_thread, s_vk_extensions, s_vk_presen
 
 extern "C" void *cio_window_native(void) { return g_win; }
 #ifdef _WIN32
+extern "C" void cio_window_display_keepalive(void) {
+    // Stop shortly after rendering pauses. Only wake an idle event loop on resume.
+    uint64_t now = SDL_GetTicks();
+    if (__atomic_exchange_n(&g_display_until_ms, now + 250, __ATOMIC_RELAXED) <= now) wake(EV_WAKE);
+}
+
 extern "C" int cio_window_blit_bgra(const void *pixels, int width, int height) {
     return win32_blit_bgra(hwnd(), pixels, width, height);
 }
@@ -612,6 +640,7 @@ const Backend backend_sdl = {no_sdl};
 }  // namespace cio::window
 extern "C" void *cio_window_native(void) { return NULL; }
 #ifdef _WIN32
+extern "C" void cio_window_display_keepalive(void) {}
 extern "C" int cio_window_blit_bgra(const void *, int, int) { return 0; }
 #endif
 #endif

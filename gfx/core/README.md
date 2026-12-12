@@ -1072,6 +1072,14 @@ arguments live until the batch fence, including draws that resume in another com
 
 ## The Vulkan back end
 
+On Windows hybrid graphics systems, try `CG_VK_DISPLAY_KEEPALIVE=1` if repeated half-second
+stalls coincide with D3 requests on the adapter driving the display. This keeps the native
+Vulkan swapchain and the selected rendering device. The window thread issues a 1x1 GDI
+destination-preserving raster operation about every 16 ms, without reading back pixels.
+It skips hidden or minimized windows and stops 250 ms after the last successful native
+present. This driver-dependent workaround is off by default (`0`) because it can increase
+power consumption. It applies across memory modes and does not run for GDI presents.
+
 On Windows, `CG_VK_GDI_PRESENT=1` is an SDR workaround for recurring stalls in windowed
 swapchain presentation. The default (`0`) uses the Vulkan FIFO swapchain. Rendering stays
 on the selected Vulkan device in either case. The workaround crops and scales into a BGRA8

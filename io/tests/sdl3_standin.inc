@@ -72,6 +72,7 @@ void *SDL_GetRenderScale(void) { return NULL; }
 void *SDL_GetRenderViewport(void) { return NULL; }
 void *SDL_GetRendererName(void) { return NULL; }
 void *SDL_GetVersion(void) { return NULL; }
+unsigned long long SDL_GetTicks(void) { return 0; }
 float SDL_GetWindowDisplayScale(void) { return 0.0f; }
 void *SDL_GetWindowFlags(void) { return NULL; }
 void *SDL_GetWindowFromID(void) { return NULL; }

@@ -830,6 +830,7 @@ struct Vk {
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
 #ifdef _WIN32
+    bool display_keepalive = false;
     bool gdi_present = false;
     VkImage gdi_image = VK_NULL_HANDLE;
     VkBuffer gdi_pixels = VK_NULL_HANDLE;

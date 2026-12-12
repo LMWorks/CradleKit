@@ -14,6 +14,16 @@
 
 namespace cio::window {
 
+void win32_display_keepalive(void *hwnd) {
+    if (!hwnd) return;
+    HDC dc = GetDC((HWND)hwnd);
+    if (!dc) return;
+    // DSTCOPY leaves the destination unchanged but still issues display work on some hybrid drivers.
+    PatBlt(dc, 0, 0, 1, 1, 0x00AA0029);
+    ReleaseDC((HWND)hwnd, dc);
+    GdiFlush();
+}
+
 int win32_blit_bgra(void *hwnd, const void *pixels, int width, int height) {
     if (!hwnd || !pixels || width <= 0 || height <= 0) return 0;
     BITMAPINFO info = {};

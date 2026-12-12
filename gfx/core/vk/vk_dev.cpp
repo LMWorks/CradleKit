@@ -481,6 +481,8 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     };
     v->staging_fast = setting("CG_VK_STAGING_FAST", true);
 #ifdef _WIN32
+    v->display_keepalive = v->window && setting("CG_VK_DISPLAY_KEEPALIVE", false);
+    if (v->display_keepalive) vk_log(v, "core: Win32 display keepalive enabled for Vulkan swapchains");
     v->gdi_present = v->window && setting("CG_VK_GDI_PRESENT", false);
 #endif
     v->push_set0_delta = setting("CG_VK_PUSH_SET0_DELTA", true);
@@ -1998,7 +2000,12 @@ void vk_present(Vk *v, Img *src, const int crop[4], const CgCorePresentRequest *
     plat_mutex_unlock(&v->qlock);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) cio_window_mark_dirty();
     else vk_sync_failed(v, r, "queue present");
-    if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) cio_window_presented();
+    if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
+#ifdef _WIN32
+        if (v->display_keepalive) cio_window_display_keepalive();
+#endif
+        cio_window_presented();
+    }
 }
 
 }   // namespace cg

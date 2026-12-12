@@ -23,6 +23,8 @@ CG_WINDOW_STUB void cio_window_mark_dirty(void) {}
 CG_WINDOW_STUB int cio_window_take_dirty(void) { return 0; }
 CG_WINDOW_STUB void cio_window_presented(void) {}
 #ifdef _WIN32
+static int window_test_keepalives;
+CG_WINDOW_STUB void cio_window_display_keepalive(void) { ++window_test_keepalives; }
 static int (*window_test_blit)(const void *, int, int);
 CG_WINDOW_STUB int cio_window_blit_bgra(const void *pixels, int w, int h) {
     return window_test_blit && window_test_blit(pixels, w, h);

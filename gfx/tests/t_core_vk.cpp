@@ -3046,11 +3046,13 @@ void clear_after_failed_upload_test(bool attachment) {
         };
         VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         T_EQ_U64(cg::vkCreateFence(v->dev, &fi, nullptr, &v->present_fence), VK_SUCCESS);
-        v->window = v->gdi_present = true;
+        window_test_keepalives = 0;
+        v->window = v->gdi_present = v->display_keepalive = true;
         cg::vk_present(v, im, nullptr, nullptr, nullptr);
         T_CHECK(blits == 1 && v->gdi_present && !v->present_pending && !v->sc_acquired);
         cg::vk_present(v, im, nullptr, nullptr, nullptr);
         T_CHECK(blits == 2 && !v->gdi_present && !v->present_pending && !v->sc_acquired);
+        T_CHECK(window_test_keepalives == 0);   // neither blit presented through a swapchain
         window_test_blit = nullptr;
         cg::vkGetPhysicalDeviceSurfaceCapabilitiesKHR = caps;
         cg::vkGetPhysicalDeviceSurfaceFormatsKHR = formats;

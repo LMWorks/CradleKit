@@ -2757,20 +2757,51 @@ void vk_img_import_texel_owners(Vk *v, std::vector<CgRange> &hits) {
             });
         }
     };
-    // Only an image the index puts inside one of the writable ranges can hold a span that meets one, and a frame
-    // has hundreds of images against a handful of ranges, so let the index pick them instead of walking them all.
-    // The index carries both the images that have an address and the ones that have runs, and the cheap summary
-    // below WB_LIMIT answers for a range no owner can be in at all.
+    // Only an image whose storage meets one of the writable ranges can hold an owned span that meets one, and the
+    // cheap summary below WB_LIMIT answers for a range no owner can be in at all. The comment this replaces said a
+    // frame holds hundreds of images against a handful of ranges and asked the index once a range; the route
+    // measures 19.4k ranges against 20 images, and the two queries behind that ask walk the same two
+    // address-sorted arrays the sweep below walks once. Both arrays carry a span's own image, so the pairs are the
+    // same; duplicates do not matter, the set is uniqued either way.
     static thread_local std::vector<Img *> cands;
+    static thread_local std::vector<CgRange> probe;
     cands.clear();
+    probe.clear();
     for (const auto &r : ranges) {
         const uint64_t addr = r.physical.addr, size = r.physical.size;
         if (!size || size > UINT64_MAX - addr) continue;
         if (addr < Vk::WB_LIMIT && size <= Vk::WB_LIMIT - addr && !vk_may_have_owner(v, addr, size)) continue;
-        vk_img_in_range(v, addr, size, cands);
+        probe.push_back({addr, size});
+    }
+    if (v->sweep_owner_images) {
+        sync_shader_image_index(v);
+        sweep_overlaps(v->img_spans, v->img_span_ends, probe, [](const Vk::ImgSpan &s) { return s.addr; },
+                       [&](const Vk::ImgSpan &s, uint64_t, uint64_t) { cands.push_back(s.im); });
+        sweep_overlaps(v->img_run_spans, v->img_run_ends, probe,
+                       [](const Vk::ImgRunSpan &s) { return s.run->addr; },
+                       [&](const Vk::ImgRunSpan &s, uint64_t, uint64_t) { cands.push_back(s.im); });
+    } else {
+        for (const CgRange &r : probe) vk_img_in_range(v, r.addr, r.size, cands);
     }
     std::sort(cands.begin(), cands.end());
     cands.erase(std::unique(cands.begin(), cands.end()), cands.end());
+    if (v->sweep_owners_check) {
+        std::vector<Img *> expect;
+        for (const CgRange &r : probe) vk_img_in_range(v, r.addr, r.size, expect);
+        std::sort(expect.begin(), expect.end());
+        expect.erase(std::unique(expect.begin(), expect.end()), expect.end());
+        if (expect != cands) {
+            vk_log(v, "core: owner candidates differ: the sweep gives %zu, the per-range queries %zu",
+                   cands.size(), expect.size());
+            for (size_t i = 0; i < std::max(cands.size(), expect.size()); ++i)
+                if (i >= cands.size() || i >= expect.size() || cands[i] != expect[i]) {
+                    vk_log(v, "core: owner candidate %zu is %p, the per-range queries give %p", i,
+                           i < cands.size() ? (void *)cands[i] : nullptr,
+                           i < expect.size() ? (void *)expect[i] : nullptr);
+                    break;
+                }
+        }
+    }
     for (Img *im : cands)
         if (!v->incremental_writeback || im->wb_stale) visit(im);
 }

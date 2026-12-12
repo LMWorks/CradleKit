@@ -700,6 +700,8 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     v->sweep_overlaps_check = setting("CG_VK_SWEEP_CHECK", false);
     v->texel_radix_order = setting("CG_VK_TEXEL_RADIX", true);
     v->texel_order_check = setting("CG_VK_TEXEL_ORDER_CHECK", false);
+    v->sweep_owner_images = setting("CG_VK_SWEEP_OWNERS", true);
+    v->sweep_owners_check = setting("CG_VK_SWEEP_OWNERS_CHECK", false);
 #ifdef __PROSPERO__
     v->readback_gpu_order = v->pool_targeted_drain = v->strict_import;
     v->img_evict_batching = v->strict_import && setting("CG_VK_IMPORT_EVICT_BATCHING", true);

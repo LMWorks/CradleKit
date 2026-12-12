@@ -631,25 +631,89 @@ static void sync_shader_image_index(Vk *v) {
     }
 }
 
-void vk_img_collect_shader_overlaps(Vk *v, std::span<const CgRange> ranges, std::vector<Vk::TexelImageOverlap> &out) {
-    out.clear();
-    if (ranges.empty()) return;
-    sync_shader_image_index(v);
-    const auto span_address = [](const Vk::ImgSpan &s) { return s.addr; };
-    const auto run_address = [](const Vk::ImgRunSpan &s) { return s.run->addr; };
+// Ask the shader image index which images each writable range reaches. The index is an interval tree, so one
+// query a range costs a walk of it; the ranges and the index are both sorted by address, so the same pairs
+// come out of a single sweep of the two, which is where the sweep below comes from.
+static void collect_overlaps_by_range(Vk *v, std::span<const CgRange> ranges,
+                                      std::vector<Vk::TexelImageOverlap> &out) {
     for (const CgRange &r : ranges) {
         if (!r.size || r.size > UINT64_MAX - r.addr) continue;
         const uint64_t end = r.addr + r.size;
         uint64_t lo = 0, hi = UINT64_MAX, candidates = 0, nodes = 0;
         shader_image_search(v->img_spans, v->img_span_ends, r.addr, end, lo, hi, candidates, nodes,
-            span_address, [&](const Vk::ImgSpan &s, uint64_t a, uint64_t b) {
+            [](const Vk::ImgSpan &s) { return s.addr; }, [&](const Vk::ImgSpan &s, uint64_t a, uint64_t b) {
                 out.push_back({s.im, a, b - a, a});
             });
         shader_image_search(v->img_run_spans, v->img_run_ends, r.addr, end, lo, hi, candidates, nodes,
-            run_address, [&](const Vk::ImgRunSpan &s, uint64_t a, uint64_t b) {
+            [](const Vk::ImgRunSpan &s) { return s.run->addr; },
+            [&](const Vk::ImgRunSpan &s, uint64_t a, uint64_t b) {
                 out.push_back({s.im, s.im->d.addr + s.run->offset + a - s.run->addr, b - a, a});
             });
     }
+}
+
+// The ranges arrive sorted and merged, so they are disjoint and ascending, and each index is sorted by address
+// too. One walk of an index against them visits exactly the overlapping pairs the query above visits, in image
+// order instead of range order. The marks do not tell the two apart: a mark only unions levels into the image
+// it names, and for one image the union is the same whichever pair lands first. The ends come from the array
+// the index builds its tree over, so a pair's bounds are identical either way.
+template <typename Spans, typename Address, typename Emit>
+static void sweep_overlaps(const Spans &spans, const std::vector<uint64_t> &ends,
+                           std::span<const CgRange> ranges, Address address, Emit emit) {
+    if (spans.empty() || ends.empty()) return;
+    const size_t base = ends.size() / 2;
+    size_t first = 0;
+    for (size_t i = 0; i < spans.size(); ++i) {
+        const uint64_t addr = address(spans[i]), end = base + i < ends.size() ? ends[base + i] : 0;
+        if (end <= addr) continue;
+        while (first < ranges.size() && ranges[first].addr + ranges[first].size <= addr) ++first;
+        for (size_t j = first; j < ranges.size() && ranges[j].addr < end; ++j) {
+            const uint64_t a = std::max(ranges[j].addr, addr);
+            const uint64_t b = std::min(ranges[j].addr + ranges[j].size, end);
+            if (a < b) emit(spans[i], a, b);
+        }
+    }
+}
+
+void vk_img_collect_shader_overlaps(Vk *v, std::span<const CgRange> ranges, std::vector<Vk::TexelImageOverlap> &out) {
+    out.clear();
+    if (ranges.empty()) return;
+    sync_shader_image_index(v);
+    if (!v->sweep_shader_overlaps) {
+        collect_overlaps_by_range(v, ranges, out);
+        return;
+    }
+    sweep_overlaps(v->img_spans, v->img_span_ends, ranges, [](const Vk::ImgSpan &s) { return s.addr; },
+                   [&](const Vk::ImgSpan &s, uint64_t a, uint64_t b) { out.push_back({s.im, a, b - a, a}); });
+    sweep_overlaps(v->img_run_spans, v->img_run_ends, ranges,
+                   [](const Vk::ImgRunSpan &s) { return s.run->addr; },
+                   [&](const Vk::ImgRunSpan &s, uint64_t a, uint64_t b) {
+                       out.push_back({s.im, s.im->d.addr + s.run->offset + a - s.run->addr, b - a, a});
+                   });
+    if (!v->sweep_overlaps_check) return;
+    // Report the pair that differs, not a count: a set that matches except in order is not a difference.
+    const auto key = [](const Vk::TexelImageOverlap &o) {
+        return std::tuple((const void *)o.im, o.logical_addr, o.size, o.physical_addr);
+    };
+    const auto order = [&](const Vk::TexelImageOverlap &a, const Vk::TexelImageOverlap &b) {
+        return key(a) < key(b);
+    };
+    std::vector<Vk::TexelImageOverlap> swept = out, walked;
+    collect_overlaps_by_range(v, ranges, walked);
+    std::sort(swept.begin(), swept.end(), order);
+    std::sort(walked.begin(), walked.end(), order);
+    if (swept.size() != walked.size()) {
+        vk_log(v, "core: sweep overlaps check: the sweep found %zu pairs, the walk %zu", swept.size(), walked.size());
+        return;
+    }
+    for (size_t i = 0; i < swept.size(); ++i)
+        if (key(swept[i]) != key(walked[i])) {
+            vk_log(v, "core: sweep overlaps check: pair %zu sweep %p %llx+%llx walk %p %llx+%llx", i,
+                   (void *)swept[i].im, (unsigned long long)swept[i].logical_addr,
+                   (unsigned long long)swept[i].size, (void *)walked[i].im,
+                   (unsigned long long)walked[i].logical_addr, (unsigned long long)walked[i].size);
+            return;
+        }
 }
 
 bool vk_img_mark_shader_overlaps(Vk *v, std::span<const Vk::TexelImageOverlap> overlaps) {

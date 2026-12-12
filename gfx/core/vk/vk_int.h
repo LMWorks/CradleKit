@@ -663,6 +663,9 @@ struct Vk {
     bool barrier_elide = true;
     bool scoped_barriers = true;
     bool fast_descriptor_inputs = false, eager_ready_images = false, fast_texel_writes = false;
+    // Which way the writable texels and the shader image index are matched: a query a range (the index's own
+    // interval walk) or one sweep of both, which are sorted the same way and differ in length by 6 to 1.
+    bool sweep_shader_overlaps = false, sweep_overlaps_check = false;
     struct RetiredPool {
         PoolBuf pool;
         uint64_t fence;

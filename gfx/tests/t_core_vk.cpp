@@ -5926,7 +5926,9 @@ void import_set0_banks_test() {
     T_CHECK(std::any_of(vp->binding_meta[CG_STAGE_FS].begin(), vp->binding_meta[CG_STAGE_FS].end(),
                         [](const auto &binding) { return binding.readonly; }));
     const float verts[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
-    const float red[2] = {1, 0}, green[2] = {0, 1}, blue = 0.5f, brighter = 0.75f;
+    // Avoid the UNORM8 rounding tie at 0.5 while checking exact descriptor results.
+    constexpr float mid = 128.0f / 255.0f;
+    const float red[2] = {1, 0}, green[2] = {0, 1}, blue = mid, brighter = 0.75f;
     memcpy(guest, verts, sizeof verts);
     memcpy(guest + 4096, red, sizeof red), memcpy(guest + 8192, green, sizeof green);
     memcpy(guest + 12288, &blue, sizeof blue);
@@ -6007,7 +6009,7 @@ void import_set0_banks_test() {
                 *r.put<CgRecStencil>(CG_REC_STENCIL) = {3, 2, 7, 0};
             }
             if (column == 2) {
-                alpha(0.5f);
+                alpha(mid);
                 if (!live) storage(brighter_address);
                 auto *blend = r.put<CgRecState>(CG_REC_STATE);
                 blend->kind = CG_STATE_BLEND, blend->v[1] = 0x61;

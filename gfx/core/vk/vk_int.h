@@ -994,7 +994,7 @@ struct Vk {
     std::set<uint32_t> pool_dirty_images;   // dirty or awaiting a retry, in descriptor order
     uint64_t pool_dirty_gen = 0, pool_dirty_add_gen = 0;
     std::vector<uint64_t> pool_writable_texels;
-    struct WritableTexelRange { CgRange physical; VkBuffer buffer; uint64_t max_end = 0; };
+    struct WritableTexelRange { CgRange physical; VkBuffer buffer; };
     struct TexelPoolCache {
         size_t pool_index = 0;
         CgRange bounds{};
@@ -1006,6 +1006,10 @@ struct Vk {
     };
     std::vector<WritableTexelRange> import_writable_texels;
     std::vector<WritableTexelRange> import_writable_texels_scratch;   // the counting sort's other half
+    // The running greatest end over the table, which only the ownership probe reads. Keeping it beside the
+    // table instead of inside each entry takes a quarter off every byte the ordering passes move, and
+    // leaves that probe binary-searching 8 bytes an entry instead of striding over 24.
+    std::vector<uint64_t> import_writable_texel_ends;
     uint64_t import_writable_texel_epoch = 0;
     std::vector<TexelPoolCache> import_texel_pools;
     std::vector<CgRange> import_texel_pool_ranges;

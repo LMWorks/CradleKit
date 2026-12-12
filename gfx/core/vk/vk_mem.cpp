@@ -2852,6 +2852,8 @@ std::span<const Vk::WritableTexelRange> vk_mem_import_texel_ranges(Vk *v) {
                   [](const auto &a, const auto &b) { return a.physical.addr < b.physical.addr; });
         texel_order_verify(v, ranges, std::move(expect));
     }
+    auto &ends = v->import_writable_texel_ends;
+    ends.resize(ranges.size());
     size_t count = 0;
     for (const auto &range : ranges) {
         const auto [addr, size] = range.physical;
@@ -2859,14 +2861,15 @@ std::span<const Vk::WritableTexelRange> vk_mem_import_texel_ranges(Vk *v) {
             CgRange &last = ranges[count - 1].physical;
             if (addr <= last.addr + last.size) {
                 last.size = std::max(last.addr + last.size, addr + size) - last.addr;
+                ends[count - 1] = std::max(ends[count - 1], addr + size);
                 continue;
             }
         }
+        ends[count] = std::max(count ? ends[count - 1] : 0, addr + size);
         ranges[count++] = range;
     }
     ranges.resize(count);
-    uint64_t max_end = 0;
-    for (auto &r : ranges) r.max_end = max_end = std::max(max_end, r.physical.addr + r.physical.size);
+    ends.resize(count);
     return ranges;
 }
 

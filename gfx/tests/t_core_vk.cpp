@@ -14566,11 +14566,13 @@ void import_texel_order_test() {
         T_CHECK(!table.empty());
         uint64_t prefix = 0;
         bool sorted = true, prefix_ok = true;
+        const bool ends_sized = v->import_writable_texel_ends.size() == table.size();
         for (size_t i = 0; i < table.size(); ++i) {
             if (i && table[i].physical.addr < table[i - 1].physical.addr) sorted = false;
             prefix = std::max(prefix, table[i].physical.addr + table[i].physical.size);
-            if (table[i].max_end != prefix) prefix_ok = false;
+            if (ends_sized && v->import_writable_texel_ends[i] != prefix) prefix_ok = false;
         }
+        prefix_ok = prefix_ok && ends_sized;
         T_CHECK(sorted);
         T_CHECK(prefix_ok);
         const bool covered = same(table_coverage(table), coverage(want));

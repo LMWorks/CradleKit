@@ -2749,9 +2749,10 @@ void vk_img_import_texel_owners(Vk *v, std::vector<CgRange> &hits) {
             if (!img_level_layout(im, sub.level, &l)) continue;
             image_storage(im, (uint64_t)sub.layer * im->d.layer_size + l.offset, l.size, [&](uint64_t a, uint64_t n) {
                 if (v->batch) v->batch->import_count(IF_OWNER_TEXEL_PROBES);
-                const auto i = std::lower_bound(ranges.begin(), ranges.end(), a,
-                    [](const auto &r, uint64_t addr) { return r.max_end <= addr; });
-                if (i != ranges.end() && i->physical.addr < a + n) hits.push_back({a, n});
+                const auto &ends = v->import_writable_texel_ends;
+                const size_t i = std::lower_bound(ends.begin(), ends.end(), a,
+                    [](uint64_t end, uint64_t addr) { return end <= addr; }) - ends.begin();
+                if (i < ranges.size() && ranges[i].physical.addr < a + n) hits.push_back({a, n});
                 return true;
             });
         }

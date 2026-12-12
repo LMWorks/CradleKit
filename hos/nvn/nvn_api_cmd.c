@@ -106,6 +106,20 @@ _Static_assert(offsetof(nvn_range_list, n) == 0 && offsetof(nvn_range_list, r) =
                "inline uniform list matches nvn_range_list layout");
 typedef struct copy_prefix copy_prefix;
 typedef struct rec_track rec_track;
+enum { WAIT_INDEX_CAP = 32 };
+typedef struct {
+    unsigned count;
+    const sync_t *syncs[];
+} wait_list;
+
+static int wait_index_on = 1, wait_index_check;
+NvnWaitCounts *nvn_wait_counts;
+__attribute__((constructor)) static void wait_index_init(void) {
+    const char *enabled = getenv("CG_NV_WAIT_INDEX");
+    const char *check = getenv("CG_NV_WAIT_INDEX_CHECK");
+    wait_index_on = !enabled || atoi(enabled);
+    wait_index_check = check && atoi(check);
+}
 struct copy_prefix {
     uint64_t magic, bytes, made_at, used_at, deferred, block;
     uint32_t refs;
@@ -118,6 +132,7 @@ struct copy_prefix {
         copy_prefix **callees;        // COPY_MAGIC with COPY_CALLEES and ncallees > 4: heap array
         copy_prefix *callee_inl[4];   // COPY_MAGIC with COPY_CALLEES and ncallees <= 4: inline storage
     } u;
+    wait_list *waits;
     ubo_inline_list ubo_inl;
 };
 _Static_assert(sizeof(copy_prefix) % 8 == 0, "records stay 8-byte aligned");
@@ -479,6 +494,8 @@ struct rec_track {
     uint32_t ncallees, cap_callees;
     const copy_prefix *last_cp;
     uint16_t flags, depth;
+    uint8_t nwaits, wait_fallback;
+    const sync_t *waits[WAIT_INDEX_CAP];
     uint8_t valid, ubo_ok, deferred, seen_on;
     uint32_t gen;
     uint32_t seen_gen[1u << UBO_SEEN_BITS];
@@ -505,6 +522,7 @@ static void rec_track_begin(cmd_t *o) {
     if (!tr) tr = pf->u.track = rec_track_new();
     tr->nubos = 0;
     tr->ncallees = 0;
+    tr->nwaits = tr->wait_fallback = 0;
     tr->last_cp = NULL;
     tr->flags = 0;
     tr->depth = 0;
@@ -518,6 +536,16 @@ static inline rec_track *rec_track_of(const cmd_t *o) {
     if (!cmd_track_fast() || !o->recording || !rec_owned(o)) return NULL;
     rec_track *tr = ((const copy_prefix *)o->seg - 1)->u.track;
     return (tr && tr->valid) ? tr : NULL;
+}
+
+static inline void track_waits(rec_track *tr, const copy_prefix *pf) {
+    if (!(pf->flags & COPY_WAITS) || !wait_index_on || tr->wait_fallback) return;
+    if (!pf->waits || pf->waits->count > WAIT_INDEX_CAP - tr->nwaits) {
+        tr->wait_fallback = 1;
+        return;
+    }
+    memcpy(tr->waits + tr->nwaits, pf->waits->syncs, pf->waits->count * sizeof *tr->waits);
+    tr->nwaits += pf->waits->count;
 }
 
 static inline void track_ubo_add(rec_track *tr, nvn_range r) {
@@ -870,10 +898,13 @@ static void copy_calls_adjust(const copy_prefix *pf, int delta) {
 
 // A released copy or a clone, with its uniform list (copy_lock held; no OP_CALL record names pf any more). A recording
 // buffer has no list: rec_buffer_free.
+static void wait_list_free(wait_list *index) { free(index); }
+
 static void copy_free(copy_prefix *pf) {
     if (pf->flags & COPY_CALLS) copy_calls_adjust(pf, -1);
     if ((pf->flags & COPY_CALLEES) && pf->ncallees > 4) free(pf->u.callees);
     free(pf->def_list);
+    wait_list_free(pf->waits);
     ubo_list_free(pf);
     copy_block_free(pf);
 }
@@ -912,6 +943,7 @@ static void flush_deferred_frees(uint32_t npf, uint32_t nptr) {
         copy_prefix *pf = tl_free_pf[i];
         if ((pf->flags & COPY_CALLEES) && pf->ncallees > 4) free(pf->u.callees);
         free(pf->def_list);
+        wait_list_free(pf->waits);
         nvn_range_list *l = pf->ubo;
         if (l && l != &ubo_empty && l != &pf->ubo_inl.hdr) {
             free(l);
@@ -1127,7 +1159,7 @@ static __attribute__((noinline)) uint8_t *take_recording_slow(cmd_t *o, int on) 
     // With CALL_REF the deferred records are known from here on (inline_recording needs it before any submit).
     *pf = (copy_prefix){COPY_MAGIC, n, 0, 0, call_ref() ? (uint64_t)(deferred ? 2 : 1) : 0, block, 0,
                         (uint16_t)((calls ? COPY_CALLS : 0) | (waits ? COPY_WAITS : 0)), (uint16_t)depth, NULL, NULL,
-                        0, 0, {NULL}, {{0}}};
+                        0, 0, {NULL}, NULL, {{0}}};
     if (ubo_ok) ubo_list_set(pf, tl_ubo_buf, nubo);
     return (uint8_t *)(pf + 1);
 }
@@ -1163,7 +1195,7 @@ static uint8_t *take_recording(cmd_t *o) {
         uint32_t nc = tr->ncallees;
         *pf = (copy_prefix){COPY_MAGIC, n, 0, 0, call_ref() ? (uint64_t)(tr->deferred ? 2 : 1) : 0, block, 0,
                             (uint16_t)((tr->flags & (COPY_CALLS | COPY_WAITS)) | COPY_CALLEES), tr->depth, NULL, NULL,
-                            nc, 0, {NULL}, {{0}}};
+                            nc, 0, {NULL}, NULL, {{0}}};
         if (nc <= 4) {
             if (nc) memcpy(pf->u.callee_inl, tr->callees, nc * sizeof *pf->u.callee_inl);
         } else {
@@ -1171,6 +1203,15 @@ static uint8_t *take_recording(cmd_t *o) {
             if (!v) rt_fatal("nvn: out of memory (recording callees)");
             memcpy(v, tr->callees, nc * sizeof *v);
             pf->u.callees = v;
+        }
+        if (wait_index_on && tr->nwaits && !tr->wait_fallback && tr->depth < 16) {
+            const size_t bytes = tr->nwaits * sizeof *tr->waits;
+            wait_list *waits = malloc(sizeof(wait_list) + bytes);
+            if (waits) {
+                waits->count = tr->nwaits;
+                memcpy(waits->syncs, tr->waits, bytes);
+                pf->waits = waits;
+            }
         }
         if (tr->ubo_ok) ubo_list_set_fast(pf, tr->ubos, tr->nubos, 0);
         tr->valid = 0;
@@ -1317,7 +1358,7 @@ scan_done:
     }
     *pf = (copy_prefix){COPY_MAGIC, n, 0, 0, cref ? (uint64_t)(deferred ? 2 : 1) : 0, block, 0,
                         (uint16_t)((calls ? COPY_CALLS : 0) | (waits ? COPY_WAITS : 0)), (uint16_t)depth, NULL, dl,
-                        0, 0, {NULL}, {{0}}};
+                        0, 0, {NULL}, NULL, {{0}}};
     if (ubo_ok) ubo_list_set_fast(pf, ubo_buf, nubo, single_callee);
     return (uint8_t *)(pf + 1);
 }
@@ -1565,6 +1606,7 @@ static void inline_recording(cmd_t *o, uint64_t handle, const char *what) {
             rec_track *tr = rec_track_of(o);
             if (tr) {
                 tr->flags |= (uint16_t)(COPY_CALLS | (pf->flags & COPY_WAITS));
+                track_waits(tr, pf);
                 uint16_t d = (uint16_t)(pf->depth + 1);
                 if (d > tr->depth) tr->depth = d;
                 track_callee_add(tr, pf);
@@ -1604,6 +1646,7 @@ static void inline_recording(cmd_t *o, uint64_t handle, const char *what) {
             }
             if (tr) {
                 tr->flags |= (uint16_t)(pf->flags & COPY_WAITS);
+                track_waits(tr, pf);
                 if (pf->deferred == 2) tr->deferred = 1;
                 else if (pf->deferred == 0) tr->valid = 0;
                 if (tr->valid) track_compose_ubo(tr, pf);
@@ -1625,6 +1668,7 @@ static void inline_recording(cmd_t *o, uint64_t handle, const char *what) {
     if (tr) {
         const copy_prefix *pf = (const copy_prefix *)(uintptr_t)handle - 1;
         tr->flags |= (uint16_t)(pf->flags & COPY_WAITS);
+        track_waits(tr, pf);
         track_compose_ubo(tr, pf);
     }
     o->cur += body;
@@ -1678,6 +1722,7 @@ static void call_commands_fast(cmd_t *o, const uint64_t *h, int n, const char *w
                 o->last_rec = 0;
                 if (tr) {
                     tr->flags |= (uint16_t)(COPY_CALLS | (pf->flags & COPY_WAITS));
+                    track_waits(tr, pf);
                     uint16_t d = (uint16_t)(pf->depth + 1);
                     if (d > tr->depth) tr->depth = d;
                     track_callee_add(tr, pf);
@@ -1708,6 +1753,7 @@ static void call_commands_fast(cmd_t *o, const uint64_t *h, int n, const char *w
                     }
                     if (tr) {
                         tr->flags |= (uint16_t)(pf->flags & COPY_WAITS);
+                        track_waits(tr, pf);
                         if (pf->deferred == 2) tr->deferred = 1;
                         else if (pf->deferred == 0) tr->valid = 0, tr = NULL;
                         if (tr) track_compose_ubo(tr, pf);
@@ -2387,9 +2433,16 @@ NVN_API(nvnCommandBufferSetBlendColor) {
 // time and reads the sync's current producer at submit. Preparation fulfils the wait before consumer CPU snapshots.
 NVN_API(nvnCommandBufferWaitSync) {
     cmd_t *o = cmd_of(c);
-    REC(o, OP_WAIT_SYNC, p_wait_sync)->sync = arg_p(c, 1);
+    const sync_t *source = arg_p(c, 1);
+    REC(o, OP_WAIT_SYNC, p_wait_sync)->sync = source;
     rec_track *tr = rec_track_of(o);
-    if (tr) tr->flags |= COPY_WAITS;
+    if (tr) {
+        tr->flags |= COPY_WAITS;
+        if (wait_index_on && !tr->wait_fallback) {
+            if (tr->nwaits < WAIT_INDEX_CAP) tr->waits[tr->nwaits++] = source;
+            else tr->wait_fallback = 1;
+        }
+    }
     hw_fix(o, 0);   // the SDK records a CPU control entry here; GPU wait commands are emitted at submit
 }
 // Commands without an effect on this replay (hle_nvn.c g_nops). WaitEvent still relies on in-order replay; shader
@@ -2411,7 +2464,21 @@ static uint64_t def_reads, def_changed, n_clones;
 // already queued (or complete). Recorded FenceSync and imported/external producers remain unimplemented.
 // Waiting for their maximum before the whole batch is conservative: it orders CPU completion callbacks as well
 // as GPU work before *any* deferred read or backend snapshot, including those before a wait in another handle.
-static uint64_t wait_target(const uint8_t *p, int depth) {
+typedef struct {
+    const wait_list *index;
+    unsigned count;
+    int mismatch;
+} wait_index_verify;
+
+static uint64_t sync_wait_value(const sync_t *source) {
+    if (!source) rt_fatal("nvn: CommandBufferWaitSync with a null sync");
+    const uint32_t state = __atomic_load_n(&source->fenced, __ATOMIC_ACQUIRE);
+    if (source->magic != MAGIC('S', 'Y', 'N', 'C') || state > SYNC_SIGNALED)
+        rt_fatal("nvn: CommandBufferWaitSync with an invalid sync state");
+    return state == SYNC_QUEUED ? __atomic_load_n(&source->fence, __ATOMIC_RELAXED) : 0;
+}
+
+static uint64_t wait_target(const uint8_t *p, int depth, wait_index_verify *verify) {
     uint64_t target = 0;
     for (;;) {
         op_hdr h;
@@ -2431,15 +2498,13 @@ static uint64_t wait_target(const uint8_t *p, int depth) {
             memcpy(&called, p + 8, 8);
             if (depth >= 16) rt_fatal("nvn: WaitSync preparation: call depth over 16");
             if (((const copy_prefix *)(uintptr_t)called - 1)->flags & COPY_WAITS)
-                value = wait_target((const uint8_t *)(uintptr_t)called, depth + 1);
+                value = wait_target((const uint8_t *)(uintptr_t)called, depth + 1, verify);
         } else if (h.op == OP_WAIT_SYNC) {
             if (h.size < 8 + sizeof(p_wait_sync)) rt_fatal("nvn: short WaitSync record at %p", (const void *)p);
             const sync_t *source = ((const p_wait_sync *)(const void *)(p + 8))->sync;
-            if (!source) rt_fatal("nvn: CommandBufferWaitSync with a null sync");
-            const uint32_t state = __atomic_load_n(&source->fenced, __ATOMIC_ACQUIRE);
-            if (source->magic != MAGIC('S', 'Y', 'N', 'C') || state > SYNC_SIGNALED)
-                rt_fatal("nvn: CommandBufferWaitSync with an invalid sync state");
-            if (state == SYNC_QUEUED) value = __atomic_load_n(&source->fence, __ATOMIC_RELAXED);
+            if (!verify) value = sync_wait_value(source);
+            else if (verify->count >= verify->index->count || verify->index->syncs[verify->count++] != source)
+                verify->mismatch = 1;
         }
         if (value > target) target = value;
         p += h.size;
@@ -2447,11 +2512,32 @@ static uint64_t wait_target(const uint8_t *p, int depth) {
 }
 
 static void wait_submission(const uint64_t *handles, int n) {
+    NvnWaitCounts *counts = nvn_wait_counts;
     uint64_t target = 0;
     for (int i = 0; i < n; i++) {
-        if (!(((const copy_prefix *)(uintptr_t)handles[i] - 1)->flags & COPY_WAITS)) continue;   // no WaitSync in it
-        uint64_t value = wait_target((const uint8_t *)(uintptr_t)handles[i], 0);
-        if (value > target) target = value;
+        copy_prefix *pf = (copy_prefix *)(uintptr_t)handles[i] - 1;
+        if (!(pf->flags & COPY_WAITS)) continue;
+        const uint8_t *records = (const uint8_t *)(pf + 1);
+        const wait_list *index = wait_index_on ? pf->waits : NULL;
+        if (counts) ++counts->handles;
+        if (index && wait_index_check) {
+            wait_index_verify verify = {.index = index};
+            wait_target(records, 0, &verify);
+            if (verify.mismatch || verify.count != index->count) {
+                rt_log("nvn: WaitSync index mismatch");
+                index = NULL;
+            } else if (counts) ++counts->checked;
+        }
+        if (index) {
+            if (counts) ++counts->indexed, counts->refs += index->count;
+            for (unsigned j = 0; j < index->count; j++) {
+                const uint64_t value = sync_wait_value(index->syncs[j]);
+                if (value > target) target = value;
+            }
+        } else {
+            const uint64_t value = wait_target(records, 0, NULL);
+            if (value > target) target = value;
+        }
     }
     if (!target) return;
     const GfxBackend *b = gfx_backend();
@@ -2461,6 +2547,7 @@ static void wait_submission(const uint64_t *handles, int n) {
     if (b->fence_done() < target && !b->fence_wait(target, UINT64_MAX) &&
         !(b->fence_failed && b->fence_failed(target)))
         rt_fatal("nvn: CommandBufferWaitSync could not reach producer fence %llu", (unsigned long long)target);
+    if (counts) counts->target = target;
 }
 
 static int resolve_deferred(const uint8_t *p, int depth) {   // returns the number of deferred binds and pushes
@@ -2629,6 +2716,7 @@ void nvn_submit_prepare_async(const uint64_t *handles, uint64_t *out, int n) {
             }
             cl->ubo = NULL;   // the list stays the original's: the replay walks the clone's records
             cl->def_list = NULL;
+            cl->waits = NULL;
             cl->used_at = now;
             zombie_add(cl);
             out[i] = (uintptr_t)(cl + 1);

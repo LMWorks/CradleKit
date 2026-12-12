@@ -66,6 +66,11 @@ void nvn_submit_prepare(const uint64_t *handles, int n);   // weak no-op; the co
 // Asynchronous replay: as nvn_submit_prepare, writing the handles to replay to out (a clone where a still queued
 // submission uses the same recording with other deferred binds)
 void nvn_submit_prepare_async(const uint64_t *handles, uint64_t *out, int n);
+// The WaitSync work of nvn_submit_prepare while a test points this at its record (NULL otherwise): the handles holding
+// waits, those resolved through their index of sync objects and the objects it named, the indexes CG_NV_WAIT_INDEX_CHECK
+// confirmed against the records, and the fence value waited for.
+typedef struct { unsigned handles, indexed, refs, checked; uint64_t target; } NvnWaitCounts;
+extern NvnWaitCounts *nvn_wait_counts;
 int gfx_replay_async(void);                                // 1: the back end replays submissions on its own thread
 uint64_t gfx_replayed_submits(void);                       // newest submit number (nvn_submit_count) replayed
 #define NVN_HANDLE_TEX(h) ((int)((h) & 0xfffff))           // combined texture handle = texture id | sampler id << 20

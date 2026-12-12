@@ -193,6 +193,14 @@ clang -O1 -Wl,-dead_strip -Ihos/core -Ihos/include -Ilift/rt -Iinclude -Itests \
 ```
 
 
+### NVN WaitSync index
+
+`CG_NV_WAIT_INDEX=0` keeps the original WaitSync record scan. With the default
+`1`, the recording tracker can store a bounded sequence of sync objects in a
+finished command copy. The producer's current state and fence are still read
+at submit time. Untracked or over-capacity recordings and async clones use the
+original scan. `CG_NV_WAIT_INDEX_CHECK=1` checks the sequence against the
+recording before resolving any fence.
 ### Hitch trace
 
 Set `HOS_HITCH_MS=75` to dump an event window when the interval between guest

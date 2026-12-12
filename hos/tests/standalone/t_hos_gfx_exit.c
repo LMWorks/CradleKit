@@ -37,6 +37,78 @@ void nvnp_nvnQueueSubmitCommands(Cpu *c);
 void nvnp_nvnQueueFenceSync(Cpu *c);
 void nvnp_nvnSyncWait(Cpu *c);
 extern const GfxBackend gfx_core_backend;
+void nvnp_nvnCommandBufferInitialize(Cpu *c);
+void nvnp_nvnCommandBufferFinalize(Cpu *c);
+void nvnp_nvnCommandBufferBeginRecording(Cpu *c);
+void nvnp_nvnCommandBufferEndRecording(Cpu *c);
+void nvnp_nvnCommandBufferWaitSync(Cpu *c);
+void nvnp_nvnCommandBufferCallCommands(Cpu *c);
+void nvnp_nvnCommandBufferCopyCommands(Cpu *c);
+
+static uint64_t record_waits(cmd_t *cmd, const sync_t *syncs, unsigned count, uint64_t call) {
+    Cpu c = {0};
+    c.x[0] = (uintptr_t)cmd;
+    nvnp_nvnCommandBufferInitialize(&c);
+    cmd->game_size = cmd->ctl_size = 65536;
+    c.x[0] = (uintptr_t)cmd;
+    nvnp_nvnCommandBufferBeginRecording(&c);
+    if (call) {
+        c.x[1] = 1;
+        c.x[2] = (uintptr_t)&call;
+        nvnp_nvnCommandBufferCallCommands(&c);
+        nvnp_nvnCommandBufferCopyCommands(&c);
+    }
+    for (unsigned i = 0; i < count; i++) {
+        c.x[0] = (uintptr_t)cmd;
+        c.x[1] = (uintptr_t)&syncs[i & 1];
+        nvnp_nvnCommandBufferWaitSync(&c);
+    }
+    c.x[0] = (uintptr_t)cmd;
+    nvnp_nvnCommandBufferEndRecording(&c);
+    return c.x[0];
+}
+
+static void check_wait_index(uint64_t handle, uint64_t target, unsigned indexed, unsigned refs) {
+    NvnWaitCounts counts = {0};
+    nvn_wait_counts = &counts;
+    nvn_submit_prepare(&handle, 1);
+    nvn_wait_counts = NULL;
+    T_EQ_U64(counts.handles, 1);
+    T_EQ_U64(counts.target, target);
+    T_EQ_U64(counts.indexed, indexed);
+    T_EQ_U64(counts.refs, refs);
+    const char *check = getenv("CG_NV_WAIT_INDEX_CHECK");
+    if (check && atoi(check)) T_EQ_U64(counts.checked, indexed);
+}
+
+static void test_wait_index(uint64_t last) {
+    T_CHECK(last > 1);
+    const char *opt = getenv("CG_NV_WAIT_INDEX");
+    const unsigned indexed = !(opt && atoi(opt) == 0) && !getenv("TEST_WAIT_UNTRACKED");
+    sync_t syncs[2] = {
+        {.magic = MAGIC('S', 'Y', 'N', 'C'), .fenced = SYNC_QUEUED, .fence = 1},
+        {.magic = MAGIC('S', 'Y', 'N', 'C'), .fenced = SYNC_QUEUED, .fence = 1},
+    };
+    cmd_t child = {0}, parent = {0}, cap = {0}, overflow = {0};
+    uint64_t nested = record_waits(&child, syncs, 2, 0);
+    uint64_t repeated = record_waits(&parent, syncs, 1, nested);
+    uint64_t at_cap = record_waits(&cap, syncs, 32, 0);
+    uint64_t over_cap = record_waits(&overflow, syncs, 33, 0);
+    check_wait_index(repeated, 1, indexed, indexed ? 5 : 0);
+    __atomic_store_n(&syncs[1].fence, last, __ATOMIC_RELEASE);
+    check_wait_index(repeated, last, indexed, indexed ? 5 : 0);
+    check_wait_index(at_cap, last, indexed, indexed ? 32 : 0);
+    check_wait_index(over_cap, last, 0, 0);
+    __atomic_store_n(&syncs[1].fenced, SYNC_SIGNALED, __ATOMIC_RELEASE);
+    check_wait_index(repeated, 1, indexed, indexed ? 5 : 0);
+    cmd_t *order[] = {&parent, &child, &cap, &overflow};
+    for (unsigned i = 0; i < sizeof order / sizeof *order; i++) {
+        Cpu c = {0};
+        c.x[0] = (uintptr_t)order[i];
+        nvnp_nvnCommandBufferFinalize(&c);
+    }
+}
+
 
 typedef struct {
     uint64_t ticket;
@@ -419,6 +491,8 @@ int main(void) {
     T_CHECK(plat_setenv("CG_CORE_SUBMIT_PROFILE", "1"));
     T_CHECK(plat_setenv("CG_VK_PREBUILD_RESIDENCY", "0"));
     cfg_set("CORE_DEVICE", "none");
+    if (getenv("TEST_WAIT_UNTRACKED")) cfg_set("CMD_TRACK_FAST", "0");
+    cfg_set("CALL_REF", getenv("TEST_WAIT_NO_CALL_REF") ? "0" : "1");
     cfg_set("CORE_MANIFEST", "0");
     cfg_set("CORE_PREBUILD", "0");
     cfg_set("CORE_TRANSLATION_CACHE", "0");
@@ -459,6 +533,7 @@ int main(void) {
     // An unissued ticket has no signal to wake the waiter. Exit must release it.
     test_state_dedup(b);
     const uint64_t last = test_graphics_banks(b);
+    test_wait_index(last);
     Wait pending = {.ticket = last + 1, .result = -1};
     plat_event_init(&pending.entered, 1, 0);
     PlatThread *waiter = plat_thread_new(wait_for_ticket, &pending, "test-fence");

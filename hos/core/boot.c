@@ -312,6 +312,7 @@ static void window_focus(void *user, int in) {
 // saves written, the exit hooks run, logs flushed
 static void window_exit(void *user) {
     (void)user;
+    oe_wait_exit();
     if (!kern_begin_exit()) return;
     rt_log("boot: the window was closed; exiting");
     window_size_flush();
@@ -324,7 +325,7 @@ static void window_exit(void *user) {
 
 // Keep the window thread available while a guest finishes a synchronous window request.
 static void window_closed(void *user) {
-    if (!kern_terminating() && !plat_thread_spawn(window_exit, user, "window exit", PLAT_STACK_DEFAULT))
+    if (!kern_terminating() && oe_request_exit() && !plat_thread_spawn(window_exit, user, "window exit", PLAT_STACK_DEFAULT))
         rt_fatal("boot: cannot start the window exit thread");
 }
 

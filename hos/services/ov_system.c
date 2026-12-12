@@ -26,6 +26,7 @@
 #include "host.h"
 #include "ov.h"
 #include "platform.h"
+#include "oe_messages.h"
 
 #define NFP_R_DEVICE_NOT_FOUND 0x8073u     // nfp: no NFC reader on the host
 #define ACCOUNT_R_INVALID 0x7c67u          // MacNativeGames' result for an unknown user handle or uid
@@ -227,20 +228,16 @@ static void ov_performance_enabled(Cpu *c) { plat_xchg32(&notify_performance, (i
 
 // ==== nn::oe, applet, am, prepo, nfp, err (applet_host.c)
 static PlatMutex lock = PLAT_MUTEX_INIT;
-static PlatCond message_cv = PLAT_COND_INIT;
-static uint32_t messages[32];
-static unsigned head, tail;
+static OeMessages notifications;
 static float balance[2] = {1.0f, 1.0f};
 static uint64_t start_ticks;
 __attribute__((constructor)) static void started(void) { start_ticks = rt_ticks(); }
 
-void oe_push_message(uint32_t message) {
-    plat_mutex_lock(&lock);
-    if (tail - head < 32) {
-        messages[tail++ % 32] = message;
-        plat_cond_broadcast(&message_cv);
-    }
-    plat_mutex_unlock(&lock);
+void oe_push_message(uint32_t message) { oe_enqueue(&notifications, message); }
+int oe_request_exit(void) { return oe_request_close(&notifications); }
+void oe_wait_exit(void) {
+    if (!oe_wait_close(&notifications, 15000000000ull) && !kern_terminating())
+        rt_log("oe: exit handling timed out after 15 seconds");
 }
 
 // void GetExpectedVolumeBalance(float *left, float *right)
@@ -287,24 +284,20 @@ static void ov_launch_parameter(Cpu *c) {
 // bool TryPopNotificationMessage(Message *out)
 static void ov_try_pop(Cpu *c) {
     uint32_t *out = arg_p(c, 0);
-    plat_mutex_lock(&lock);
-    int ok = head != tail;
-    if (ok) {
-        uint32_t m = messages[head++ % 32];
-        if (out) *out = m;
+    uint32_t m;
+    int ok = oe_receive(&notifications, &m, 0);
+    if (ok && out) {
+        *out = m;
         hos_mark_output(out, sizeof *out);
     }
-    plat_mutex_unlock(&lock);
     ret_x(c, (uint64_t)ok);
 }
 
 // Message PopNotificationMessage(): blocks like a Horizon wait, so the thread gives its virtual core up meanwhile
 static void ov_pop(Cpu *c) {
     int away = kern_core_away();
-    plat_mutex_lock(&lock);
-    while (head == tail) plat_cond_wait(&message_cv, &lock);
-    uint32_t m = messages[head++ % 32];
-    plat_mutex_unlock(&lock);
+    uint32_t m = 0;
+    oe_receive(&notifications, &m, 1);
     kern_core_back(&away);
     ret_x(c, m);
 }
@@ -927,14 +920,14 @@ static void ov_graphics_scale(Cpu *c) {
 static void ov_graphics_scale_notify(Cpu *c) { (void)c; }
 // void nn::oe::SetAlbumImageOrientation(album::ImageOrientation): there is no capture album
 static void ov_album_orientation(Cpu *c) { (void)c; }
-// void nn::oe::{Enter,Leave}ExitRequestHandlingSection(): no exit request ever arrives from a host system applet
-static void ov_exit_section(Cpu *c) { (void)c; }
+static void ov_enter_exit(Cpu *c) { (void)c; oe_section(&notifications, 1); }
+static void ov_leave_exit(Cpu *c) { (void)c; oe_section(&notifications, 0); }
 
 HOST_OVERRIDE("_ZN2nn2oe23GetCurrentGraphicsScaleEv", ov_graphics_scale);
 HOST_OVERRIDE("_ZN2nn2oe42SetGraphicsScaleChangedNotificationEnabledEb", ov_graphics_scale_notify);
 HOST_OVERRIDE("_ZN2nn2oe24SetAlbumImageOrientationENS_5album16ImageOrientationE", ov_album_orientation);
-HOST_OVERRIDE("_ZN2nn2oe31EnterExitRequestHandlingSectionEv", ov_exit_section);
-HOST_OVERRIDE("_ZN2nn2oe31LeaveExitRequestHandlingSectionEv", ov_exit_section);
+HOST_OVERRIDE("_ZN2nn2oe31EnterExitRequestHandlingSectionEv", ov_enter_exit);
+HOST_OVERRIDE("_ZN2nn2oe31LeaveExitRequestHandlingSectionEv", ov_leave_exit);
 
 HOST_OVERRIDE("_ZN2nn2oe10InitializeEv", ov_oe_initialize);
 HOST_OVERRIDE("_ZN2nn2oe17GetDisplayVersionEPNS0_14DisplayVersionE", ov_display_version);

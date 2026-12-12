@@ -11,6 +11,11 @@ Unity 2018.3) is its first user; Orbitals (Switch 2, SDK 21.4.2, Unreal Engine) 
 
 ## Process exit
 
+Closing the window while the guest holds an `nn::oe` exit handling section posts one
+`ExitRequest` (4), even if the notification queue is full. The window exit worker waits
+up to 15 seconds for the outermost section to be released. Without a section, the
+worker proceeds immediately. Scripted stops bypass the applet request.
+
 Guest `ExitProcess`, window close, the bootstrap checkpoint and a timed stop share one exit
 owner. Before flushing saves or releasing graphics resources, `kern_begin_exit` requests a
 stop at guest checkpoints and outermost host returns. The window loop stays available for
@@ -20,8 +25,7 @@ producer cannot strand the exit owner. Normal GPU failures still reach a running
 
 The OS reclaims the parked threads when the process exits. If an active guest fails to
 reach a safe point within two seconds, the runtime reports its handle and aborts before
-tearing down resources it might still use. This is process termination, without an applet
-exit request or a guest cleanup callback.
+tearing down resources it might still use.
 
 ## What a game provides
 

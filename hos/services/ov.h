@@ -7,7 +7,9 @@
 
 
 // The applet message queue and the focus state (ov_system.c); the window posts focus changes.
-enum { OE_MSG_FOCUS_STATE_CHANGED = 15, OE_MSG_OPERATION_MODE_CHANGED = 30, OE_MSG_PERFORMANCE_MODE_CHANGED = 31 };
+enum { OE_MSG_EXIT_REQUEST = 4, OE_MSG_FOCUS_STATE_CHANGED = 15, OE_MSG_OPERATION_MODE_CHANGED = 30, OE_MSG_PERFORMANCE_MODE_CHANGED = 31 };
+int oe_request_exit(void);   // first window close
+void oe_wait_exit(void);      // window exit worker only
 void oe_push_message(uint32_t message);
 int oe_set_focus(int in_focus);   // 1 when the state the game reads changed (push OE_MSG_FOCUS_STATE_CHANGED)
 

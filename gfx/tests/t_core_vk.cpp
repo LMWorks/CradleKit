@@ -14599,6 +14599,42 @@ void import_texel_order_test() {
     fill(0, ~0ull >> 1, false);
     check_table("wide span");
 
+    // CPU-visible ranges from adjacent backing buffers must merge in address order.
+    // Synthetic pool handles suffice because this path only records CPU-side metadata.
+    v->mem_mode = CG_MEM_IMPORT;
+    v->coarse_ledger = v->fast_texel_writes = v->texel_order_check = true;
+    v->seq_submitted = 2;
+    v->pools.resize(3);
+    const uint64_t base = 1ull << 24;
+    for (size_t i = 0; i < v->pools.size(); ++i) {
+        auto &p = v->pools[i];
+        p.addr = base + (i == 0 ? 0 : 64 + (i - 1) * 256);
+        p.size = i == 0 ? 64 : 256;
+        p.buf = handle(i);
+        p.kind = cg::POOL_IMPORTED;
+        p.cpu_visible = i < 2;
+    }
+    v->pool_writable_texels = {15};
+    v->pool_texel_addr = {base + 256, base + 64, base, base + 320};
+    v->pool_texel_write_size = {32, 64, 64, 32};
+    v->pool_texel_write_buffer = {handle(1), handle(1), handle(0), handle(2)};
+    // Skipping the sort gives the same per-pool ranges as sorting (the order check logs any visible range out of order).
+    std::vector<CgRange> sorted_ranges;
+    for (bool skip_sort : {false, true}) {
+        v->skip_visible_texel_sort = skip_sort;
+        ++v->mirror_texel_epoch;
+        cg::vk_mem_import_texel_written(v, -1);
+        T_EQ_U64(v->import_texel_pools.size(), 3);
+        if (!skip_sort) sorted_ranges = v->import_texel_pool_ranges;
+        else {
+            T_EQ_U64(v->import_texel_pool_ranges.size(), sorted_ranges.size());
+            for (size_t i = 0; i < sorted_ranges.size() && i < v->import_texel_pool_ranges.size(); ++i)
+                T_CHECK(v->import_texel_pool_ranges[i].addr == sorted_ranges[i].addr &&
+                        v->import_texel_pool_ranges[i].size == sorted_ranges[i].size);
+        }
+    }
+    v->pools.clear();
+
     v->pool_writable_texels.clear();
     v->pool_texel_addr.clear();
     v->pool_texel_write_size.clear();

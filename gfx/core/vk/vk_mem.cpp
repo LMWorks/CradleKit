@@ -2936,8 +2936,12 @@ static void sync_import_texel_cache(Vk *v) {
         v->import_texel_pools.push_back({idx, {min_addr, max_end - min_addr}, begin, count});
     }
     if (!visible_ranges.empty()) {
-        std::sort(visible_ranges.begin(), visible_ranges.end(),
-                  [](const CgRange &a, const CgRange &b) { return a.addr < b.addr; });
+        // The visibility filter preserves the address order of the writable-texel table.
+        const auto by_address = [](const CgRange &a, const CgRange &b) { return a.addr < b.addr; };
+        if (v->texel_order_check && !std::is_sorted(visible_ranges.begin(), visible_ranges.end(), by_address))
+            vk_log(v, "core: texel order check: CPU-visible ranges are out of address order");
+        if (!v->skip_visible_texel_sort)
+            std::sort(visible_ranges.begin(), visible_ranges.end(), by_address);
         size_t merged = 0;
         for (const CgRange &cur : visible_ranges) {
             if (merged && cur.addr <= visible_ranges[merged - 1].addr + visible_ranges[merged - 1].size) {

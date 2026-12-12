@@ -56,3 +56,8 @@ Use `python3 tools/check_ps5_import.py --full` for the merge gate. This
 rebuilds the libraries, runs all host graphics tests and cross-builds the
 Linux and Windows OS, graphics and HOS libraries. Set `VK_DRIVER_FILES`
 to select an explicit ICD if the system default lacks host memory imports.
+
+`CG_VK_SKIP_VISIBLE_TEXEL_SORT=1` (default) uses the address order already
+provided by the writable-texel table. Set it to `0` to use the comparison
+sort. `CG_VK_TEXEL_ORDER_CHECK=1` also checks that the visibility filter
+preserves address order.

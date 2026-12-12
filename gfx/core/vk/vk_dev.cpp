@@ -698,6 +698,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     v->fast_texel_writes = setting("CG_VK_FAST_TEXEL_WRITES", true);
     v->sweep_shader_overlaps = setting("CG_VK_SWEEP_OVERLAPS", true);
     v->sweep_overlaps_check = setting("CG_VK_SWEEP_CHECK", false);
+    v->skip_visible_texel_sort = setting("CG_VK_SKIP_VISIBLE_TEXEL_SORT", true);
     v->texel_radix_order = setting("CG_VK_TEXEL_RADIX", true);
     v->texel_order_check = setting("CG_VK_TEXEL_ORDER_CHECK", false);
     v->sweep_owner_images = setting("CG_VK_SWEEP_OWNERS", true);

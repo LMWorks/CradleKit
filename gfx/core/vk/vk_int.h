@@ -666,6 +666,7 @@ struct Vk {
     // Which way the writable texels and the shader image index are matched: a query a range (the index's own
     // interval walk) or one sweep of both, which are sorted the same way and differ in length by 6 to 1.
     bool sweep_shader_overlaps = false, sweep_overlaps_check = false;
+    bool skip_visible_texel_sort = true;
     bool texel_radix_order = false, texel_order_check = false;
     bool sweep_owner_images = false, sweep_owners_check = false;
     struct RetiredPool {

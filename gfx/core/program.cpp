@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Programs and their background build: each stage through gfx/shader, then the back end's object. One build thread
-// takes programs in the order they were added; the submitting thread never translates or builds unless the core was
-// made with sync_pipelines (then it builds the program it waits for itself, as a replay or a shot wants).
+// Programs and their background build: each stage through gfx/shader, then the back end's object. Workers
+// claim programs in registration order. A synchronous caller can claim a pending program itself.
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,7 +26,7 @@ struct Programs {
     size_t qhead = 0;
     PlatMutex m;
     PlatCond cv, built;
-    PlatThread *thread = nullptr;
+    std::vector<PlatThread *> workers;
     volatile int quit = 0;
     ProgramsConfig cfg;
     int depth_zero;                                      // the current depth mode (programs added take it)
@@ -367,15 +366,11 @@ static void worker(void *arg) {
         const uint32_t id = ps->queue[ps->qhead++];
         Program *p = id & 0x80000000u ? ps->variants[id & 0x7fffffffu] : ps->list[id];
         if (ps->qhead == ps->queue.size()) ps->queue.clear(), ps->qhead = 0;
+        // Claim under the same lock as programs_ready. A sync caller may have taken this id already.
+        const bool mine = p && __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROG_PENDING;
+        if (mine) __atomic_store_n(&p->state, -1, __ATOMIC_RELAXED);
         plat_mutex_unlock(&ps->m);
-        if (p && __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROG_PENDING) {
-            // claimed by the worker: a sync waiter takes the lock to build it, so build under it
-            program_lock(ps);
-            int mine = p->state == PROG_PENDING;
-            if (mine) p->state = -1;   // building
-            plat_mutex_unlock(&ps->m);
-            if (mine) finish_one(ps, p);
-        }
+        if (mine) finish_one(ps, p);
     }
 }
 
@@ -388,7 +383,15 @@ Programs *programs_new(const ProgramsConfig &cfg) {
     if (cfg.residency_dir) plat_file_mkdir_p((std::string(cfg.residency_dir) + "/stages").c_str());
     ps->list.push_back(nullptr);
     ps->sums.push_back(nullptr);
-    ps->thread = plat_thread_new(worker, ps, "cg-build");
+    const unsigned count = std::clamp(cfg.workers, 1u, 8u);
+    ps->workers.reserve(count);
+    for (unsigned i = 0; i < count; ++i) {
+        auto *thread = plat_thread_new(worker, ps, "cg-build");
+        if (!thread) break;
+        ps->workers.push_back(thread);
+    }
+    if (count > 1 || ps->workers.empty())
+        logf(ps, "core: %u background shader program workers", (unsigned)ps->workers.size());
     return ps;
 }
 
@@ -397,8 +400,8 @@ void programs_stop(Programs *ps) {
     ps->quit = 1;
     plat_cond_broadcast(&ps->cv);
     plat_mutex_unlock(&ps->m);
-    if (ps->thread) plat_thread_join(ps->thread);
-    ps->thread = nullptr;
+    for (auto *thread : ps->workers) plat_thread_join(thread);
+    ps->workers.clear();
 }
 
 static void free_program(Programs *ps, Program *p) {
@@ -557,7 +560,9 @@ uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_
     ps->by_hash[hk] = p->id;
     ps->list.push_back(p);
     ps->sums.push_back(&p->sum);
-    if (!replay_ms) {
+    const bool inline_build = !replay_ms && !ps->quit && ps->workers.empty();
+    if (inline_build) p->state = -1;
+    else if (!replay_ms) {
         if (p->restore && !p->st[CG_STAGE_CS].present) {
             p->state = PROG_DEFERRED;
             ps->deferred++;
@@ -567,6 +572,7 @@ uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_
         }
     }
     plat_mutex_unlock(&ps->m);
+    if (inline_build) finish_one(ps, p);
     return p->id;
 }
 

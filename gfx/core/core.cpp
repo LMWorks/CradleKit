@@ -675,6 +675,13 @@ static CgCore *core_create(const CgCoreConfig *cfg, const CgCoreHost *host, cons
                          !!(c->translation_policy & TRANSLATE_STANDINS),
                          !!(c->translation_policy & TRANSLATE_MASK_NAN_GUARD), bf, rf, bs, prog_log,
                          c->translation_cache.get(), c->manifest, c->residency ? c->cfg.cache_dir : nullptr};
+    if (c->be && !pc.sync) {
+#ifndef __PROSPERO__
+        pc.workers = std::clamp(plat_cpu_usable() / 4, 1u, 4u);
+#endif
+        if (const char *n = getenv("CG_CORE_PROGRAM_WORKERS"))
+            pc.workers = std::clamp(atoi(n), 1, 8);
+    }
     c->progs = programs_new(pc);
     if (c->be && c->be->set_programs) c->be->set_programs(c->be->self, c->progs);
     core_log(c, "core: made: device %s, memory %s, passes: target merge %s, hoist %s, clear as load %s, versions %s, "

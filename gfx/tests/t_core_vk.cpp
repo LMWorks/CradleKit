@@ -1604,6 +1604,50 @@ CgStageCode code_of(uint32_t stage, const Stage &s) {
     return CgStageCode{stage, s.ctl.data(), s.code.data(), (uint32_t)s.code.size(), (uint32_t)s.ctl.size()};
 }
 
+// Hold two independent builds while a synchronous draw claims the third queued program.
+void program_workers_test() {
+    struct State {
+        PlatEvent entered[2], release;
+        int32_t calls[4]{};
+    } state{};
+    for (auto &event : state.entered) plat_event_init(&event, 1, 0);
+    plat_event_init(&state.release, 1, 0);
+    cg::ProgramsConfig cfg{};
+    cfg.workers = 2;
+    cfg.be_self = &state;
+    cfg.build = +[](void *user, cg::Program *p) -> int {
+        auto &s = *static_cast<State *>(user);
+        if (!p->id || p->id > 4) return 0;
+        plat_inc32(&s.calls[p->id - 1]);
+        if (p->id <= 2) {
+            plat_event_set(&s.entered[p->id - 1]);
+            if (!plat_event_wait_ns(&s.release, 10000000000ull)) return 0;
+        }
+        return 1;
+    };
+    auto *ps = cg::programs_new(cfg);
+    auto add = [&](uint32_t word) {
+        auto cs = make_compute({mov_int(0, word)}, 0);
+        const auto code = code_of(CG_STAGE_CS, cs);
+        return cg::programs_add(ps, &code, 1);
+    };
+    for (unsigned id = 1; id <= 3; ++id) T_EQ_U64(add(id), id);
+    for (auto &event : state.entered) T_CHECK(plat_event_wait_ns(&event, 2000000000ull));
+    T_EQ_U64(add(1), 1);
+    T_CHECK(!cg::programs_ready(ps, cg::programs_get(ps, 1), 0));
+    T_CHECK(cg::programs_ready(ps, cg::programs_get(ps, 3), 1));
+    plat_event_set(&state.release);
+    T_EQ_U64(add(4), 4);
+    for (unsigned id = 1; id <= 4; ++id)
+        T_CHECK(cg::programs_ready(ps, cg::programs_get(ps, id), 1));
+    cg::programs_stop(ps);
+    uint64_t ready, pending, failed;
+    cg::programs_counts(ps, &ready, &pending, &failed);
+    T_CHECK(ready == 4 && !pending && !failed);
+    for (auto calls : state.calls) T_EQ_U64(calls, 1);
+    cg::programs_free(ps);
+}
+
 // One mesh draw into the 64x64 target cleared blue; out: its middle pixel
 void mesh_scene(CgCore *c, uint32_t prog, const CgRecDrawMesh &d, uint8_t out[4]) {
     r.start();
@@ -14404,7 +14448,10 @@ int main(int argc, char **argv) {
     set_env("CG_VK_GS_BATCH", nullptr);
 #endif
     printf("t_core_vk: on %s\n", cg_core_device_name(probe));
-    if (!import_only) subgroup_pipeline_test();
+    if (!import_only) {
+        program_workers_test();   // Translation freezes the host profile, so create the device first.
+        subgroup_pipeline_test();
+    }
     storage_pool_mru_test();
     barrier_elide_test();
 #ifndef __PROSPERO__

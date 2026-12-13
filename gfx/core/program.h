@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Programs: an NVN program's stages, their translations (gfx/shader) and the back end's built object, made on the
-// core's build thread (program.cpp). The submitting thread only reads `state`: a program not ready is a skipped draw.
+// core's build workers (program.cpp). The submitting thread only reads `state`: a program not ready is a skipped draw.
 #pragma once
 #include <string>
 
@@ -84,7 +84,7 @@ FragmentVariant fragment_variant(const StageBin &stage, const uint32_t formats[C
 CgShaderResult *stage_typed(const StageBin &src, const uint8_t color_types[8], uint8_t guard_targets, char *why,
                             size_t why_size);
 
-// The back end's part of a program build, on the build thread; 0 fails the program
+// The back end's part of a program build, on a build worker or a sync caller; 0 fails the program
 typedef int (*BuildFn)(void *be_self, Program *p);
 typedef void (*ReleaseFn)(void *be_self, Program *p);
 
@@ -103,6 +103,7 @@ struct ProgramsConfig {
     cg_shader::TranslationCache *cache;
     Manifest *manifest;      // each program is recorded there before its build (NULL: none)
     const char *residency_dir = nullptr;
+    unsigned workers = 1;
 };
 struct Programs;
 Program *programs_texel_variant(Programs *ps, Program *base, const std::string &classes);
@@ -114,7 +115,7 @@ Program *programs_prebuild(Programs *ps, const CgStageCode *stages, int n, int d
 void programs_end_prebuild(Programs *ps, Program *p);
 uint64_t programs_restored(Programs *ps);
 // A program of these stages: the one already added with the same stages and depth mode (programs are kept until the
-// core goes), else a new one queued for the build thread. depth_zero < 0: the current depth mode
+// core goes), else a new one queued for the build workers. depth_zero < 0: the current depth mode
 uint32_t programs_add(Programs *ps, const CgStageCode *stages, int n, int depth_zero = -1,
                       const uint64_t *replay_ms = nullptr);
 void programs_release(Programs *ps, uint32_t id);

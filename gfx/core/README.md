@@ -732,14 +732,22 @@ mappings.
 
 ## Programs and pipelines
 
-`cg_core_program` copies the stages; a build thread translates them (`gfx/shader`, depth mode from
-`cg_core_depth_mode` as it was when the program was added) and lets the back end build its object. A program is known
+`cg_core_program` copies the stages. Background workers translate them (`gfx/shader`, depth mode from
+`cg_core_depth_mode` as it was when the program was added) and ask the back end to build the program object. A program is known
 by a hash of its stages' keys (`cg_shader_key`) and its depth mode: the same stages added again are the same program,
 translated once. Where the device has shader objects
 (`VK_EXT_shader_object`) with every state dynamic, that object is the whole pipeline: its key is the stages' keys and
 nothing else. A draw whose program is not ready is skipped and counted; `sync_pipelines` builds on the submitting
 thread instead (replays, shots). A vertex stage that tessellation or geometry follows is translated without a point
 size (`CgShaderStageInfo.point_size < 0`; MoltenVK reads the control stage's inputs from the wrong place otherwise).
+
+For asynchronous Vulkan builds, `CG_CORE_PROGRAM_WORKERS` sets the number of
+background workers (1 to 8). The desktop default is one per four usable logical
+processors, rounded down and limited to 1 through 4. PS5 defaults to one. Set it
+to 1 for serial background builds. Synchronous cores retain a single worker.
+Workers claim queued programs in registration order. A synchronous request can
+take an unclaimed program or wait for its owner. The renderer joins the workers
+before releasing program objects. If no worker starts, registration builds inline.
 
 Devices without shader objects (KosmicKrisp and MoltenVK on the Mac; Metal later) take pipelines (`pipeline.h`,
 plan 2.5 and 2.9), and so does any device with `CgCoreConfig.pipelines` (hos `CORE_PIPELINES=1`, the A/B):
@@ -847,7 +855,7 @@ appended to, never rewritten, deduplicated within and across runs, versioned (`c
 taking the union of entries (`manifest_merge`, `x_core_prebuild merge`). A `#first-ms <ms> <entry>` comment
 records milliseconds since the manifest opened, at guest program registration or first draw-state use. Only a new
 minimum is appended. Older readers ignore the comments. Untimed entries acquire times when observed in play.
-Replay preserves the recorded times, including unknown ones. Programs are written by the build thread,
+Replay preserves the recorded times, including unknown ones. Programs are written by the build workers,
 draw states by the drawing thread when the bound state changed (a lookup), written at a present at most once a second.
 `CgCoreConfig.no_manifest` disables collection for a direct core caller. HOS collects by default. Set `CORE_MANIFEST=0` to disable collection.
 Prebuild can still read an existing manifest. The translation and shader object caches operate independently. The submit profile counts draw-key checks and draw sites with collection disabled.

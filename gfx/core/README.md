@@ -887,6 +887,13 @@ through a cache (`radv_shader_object.c`), so with shader objects Mesa's disk cac
 what a prebuild can hand over. A program whose build took a process down is never built again on that driver
 (`prebuild-building-<device>.txt`, `prebuild-faults-<device>.txt`), pipelines have their fault table as ever.
 
+Shader objects cover graphics stages only. Compute programs and geometry emulation still create compute pipelines.
+With a cache directory and shader objects, the core keeps these pipelines in the same per-device, per-shader store
+as IMPORT. Without residency, compute uses a per-pipeline `VkPipelineCache` and `no_object_cache` disables this
+store. With residency, a driver that accepts captured binaries but still requests compilation falls back to
+the per-pipeline cache instead of repeatedly capturing the same binaries. Pipeline mode without residency
+continues to use the shared driver cache.
+
 - Offline (the point of it): `gfx/tests/x_core_prebuild build <manifest> <out-dir> [--icd <json> | --driver <library>]
   [--ps5] [--pipelines]` makes the core's device on the chosen driver and prebuilds into `<out-dir>`, which the title's
   core then takes as its cache dir. `--ps5` applies the console's driver preset (`gfx/driver/preset_ps5.txt`: the

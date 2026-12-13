@@ -6887,6 +6887,17 @@ static void residency_default_test() {
     plat_setenv("CG_VK_PREBUILD_RESIDENCY", "");
     T_CHECK(cg::residency_enabled(cfg, CG_MEM_IMPORT));
     T_CHECK(!cg::residency_enabled(cfg, CG_MEM_MIRROR));
+    auto vk = std::make_unique<cg::Vk>();
+    vk->cfg = &cfg;
+    vk->mem_mode = CG_MEM_MIRROR;
+    T_CHECK(cg::vk_pipeline_store_enabled(vk.get()));
+    cfg.no_object_cache = 1;
+    T_CHECK(!cg::vk_pipeline_store_enabled(vk.get()));
+    cfg.no_object_cache = 0;
+    vk->pipe_mode = 1;
+    T_CHECK(!cg::vk_pipeline_store_enabled(vk.get()));
+    vk->mem_mode = CG_MEM_IMPORT;
+    T_CHECK(cg::vk_pipeline_store_enabled(vk.get()));
     plat_setenv("CG_VK_PREBUILD_RESIDENCY", "1");
     T_CHECK(cg::residency_enabled(cfg, CG_MEM_MIRROR));
     plat_setenv("CG_VK_PREBUILD_RESIDENCY", "0");
@@ -6894,6 +6905,8 @@ static void residency_default_test() {
     plat_setenv("CG_VK_PREBUILD_RESIDENCY", "");
     cfg.cache_dir = nullptr;
     T_CHECK(!cg::residency_enabled(cfg, CG_MEM_IMPORT));
+    vk->pipe_mode = 0;
+    T_CHECK(!cg::vk_pipeline_store_enabled(vk.get()));
 }
 
 void residency_tests(int pipelines) {
@@ -10613,12 +10626,25 @@ void check_pipeline_subgroup_size(const VkPipelineShaderStageCreateInfo &stage, 
 }
 
 PFN_vkCreateComputePipelines create_subgroup_compute;
-bool expect_wave32;
+PFN_vkCreatePipelineCache create_compute_cache;
+bool expect_wave32, expect_compute_cache;
+size_t compute_seed_size;
+
+VKAPI_ATTR VkResult VKAPI_CALL check_compute_seed(VkDevice dev, const VkPipelineCacheCreateInfo *info,
+                                                 const VkAllocationCallbacks *alloc, VkPipelineCache *out) {
+    compute_seed_size = info->initialDataSize;
+    return create_compute_cache(dev, info, alloc, out);
+}
 uint32_t subgroup_compute_calls;
 
 VKAPI_ATTR VkResult VKAPI_CALL check_subgroup_compute(VkDevice dev, VkPipelineCache cache, uint32_t count,
                                                      const VkComputePipelineCreateInfo *info,
                                                      const VkAllocationCallbacks *alloc, VkPipeline *out) {
+    if (expect_compute_cache) {
+        T_CHECK(cache != VK_NULL_HANDLE);
+        T_CHECK(info->pNext && static_cast<const VkBaseInStructure *>(info->pNext)->sType ==
+                                  VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO);
+    }
     subgroup_compute_calls += count;
     if (subgroup_compute_calls > 1) return VK_ERROR_UNKNOWN;
     for (uint32_t i = 0; i < count; ++i) check_pipeline_subgroup_size(info[i].stage, expect_wave32);
@@ -10645,6 +10671,11 @@ void subgroup_pipeline_test() {
 
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN;
+    char dir[256];
+    snprintf(dir, sizeof dir, "%s/t_core_vk_compute_%d_%llx", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp",
+             (int)getpid(), run_id());
+    cfg.mem_mode = CG_MEM_MIRROR;
+    cfg.cache_dir = dir;
     bool size_control_enabled = false;
     CgCoreHost host{&size_control_enabled, written, [](void *user, const char *line) {
         if (strstr(line, "core: subgroups ") && strstr(line, "size control on"))
@@ -10655,6 +10686,9 @@ void subgroup_pipeline_test() {
     T_CHECK(be != nullptr);
     if (!be) return;
     auto *v = static_cast<cg::Vk *>(be->self);
+    be->set_programs(v, nullptr);
+    expect_compute_cache = !v->pipe_mode && !v->residency;
+    if (expect_compute_cache) T_CHECK(!v->pipeline_store.empty() && !v->pcache && !v->pipes);
     T_CHECK(cg::vk_sobin_path(v, {&unpinned, 1}, {}, {}) != cg::vk_sobin_path(v, {&pinned, 1}, {}, {}));
     VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceFeatures2 features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13};
@@ -10706,6 +10740,22 @@ void subgroup_pipeline_test() {
             cg::vk_program_release(v, &program);
         }
         T_EQ_U64(subgroup_compute_calls, 1);
+
+        // Drivers that export more than the header must seed the next compute build from the store.
+        if (built && expect_compute_cache) {
+            const std::string zero(32, '0');
+            const auto bytes = size_of(v->pipeline_store + "/" + zero + "-" + zero + "-c0.bin");
+            subgroup_compute_calls = 0;
+            compute_seed_size = 0;
+            create_compute_cache = cg::vkCreatePipelineCache;
+            cg::vkCreatePipelineCache = check_compute_seed;
+            const bool restored = cg::vk_program_build(v, &program);
+            cg::vkCreatePipelineCache = create_compute_cache;
+            T_CHECK(restored);
+            if (restored) cg::vk_program_release(v, &program);
+            T_EQ_U64(subgroup_compute_calls, 1);
+            if (bytes > 0) T_CHECK(compute_seed_size > 32);
+        }
 
         // Force the pin for rejection checks even on devices that cannot run wave32.
         const uint32_t saved_pins = v->pinned_stages;

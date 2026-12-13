@@ -292,10 +292,8 @@ static void be_set_programs(void *self, Programs *ps) {
         const std::string path = residency_usage_path(*v->cfg, v->device_id);
         plat_file_atomic_cleanup(path.c_str());
     }
-    if (v->residency) {
-        vk_pipeline_store_init(v);
-        vk_pipeline_usage_load(v);
-    }
+    if (vk_pipeline_store_enabled(v)) vk_pipeline_store_init(v);
+    if (v->residency) vk_pipeline_usage_load(v);
     if (v->pipe_mode) vk_pipe_init(v);   // (before a prebuild asks for pipelines ahead of the first batch)
 }
 static int be_vulkan(void *self, CgCoreVulkan *o) {

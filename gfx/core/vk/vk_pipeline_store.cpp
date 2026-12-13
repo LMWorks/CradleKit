@@ -159,31 +159,32 @@ VkResult create_cached(Vk *v, const Info &info, Create create, const std::string
         VkPipelineBinaryKeyKHR key{VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
         if (vkGetPipelineKeyKHR(v->dev, &wrap, &key) == VK_SUCCESS && key.keySize) {
             const std::string path = stem + "-" + v->pipeline_binary_key + "-" + hex_key(key) + ".vkbin";
-            {
-                Binaries b(v);
-                if (load_binaries(b, path)) {
-                    auto ci = info;
-                    VkPipelineBinaryInfoKHR binaries{VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR, ci.pNext,
-                                                     b.list.pipelineBinaryCount, b.handles};
-                    ci.pNext = &binaries;
-                    if (create(v->dev, VK_NULL_HANDLE, 1, &ci, nullptr, out) == VK_SUCCESS) {
-                        if (hit) *hit = 1;
-                        return VK_SUCCESS;
-                    }
+            Binaries b(v);
+            if (load_binaries(b, path)) {
+                auto ci = info;
+                VkPipelineBinaryInfoKHR binaries{VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR, ci.pNext,
+                                                 b.list.pipelineBinaryCount, b.handles};
+                ci.pNext = &binaries;
+                if (create(v->dev, VK_NULL_HANDLE, 1, &ci, nullptr, out) == VK_SUCCESS) {
+                    if (hit) *hit = 1;
+                    return VK_SUCCESS;
                 }
-            }
-            auto ci = info;
-            VkPipelineCreateFlags2CreateInfoKHR flags{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR,
-                ci.pNext, VkPipelineCreateFlags2KHR(ci.flags) | VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR};
-            ci.flags = 0;
-            ci.pNext = &flags;
-            if (create(v->dev, VK_NULL_HANDLE, 1, &ci, nullptr, out) == VK_SUCCESS) {
-                save_binaries(v, *out, path);
-                VkReleaseCapturedPipelineDataInfoKHR release{VK_STRUCTURE_TYPE_RELEASE_CAPTURED_PIPELINE_DATA_INFO_KHR,
-                                                             nullptr, *out};
-                vkReleaseCapturedPipelineDataKHR(v->dev, &release, nullptr);
-                if (hit) *hit = 0;
-                return VK_SUCCESS;
+                // A driver may accept the handles but still require compilation. Use the cache below
+                // instead of capturing the same unusable binaries on every run.
+            } else {
+                auto ci = info;
+                VkPipelineCreateFlags2CreateInfoKHR flags{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR,
+                    ci.pNext, VkPipelineCreateFlags2KHR(ci.flags) | VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR};
+                ci.flags = 0;
+                ci.pNext = &flags;
+                if (create(v->dev, VK_NULL_HANDLE, 1, &ci, nullptr, out) == VK_SUCCESS) {
+                    save_binaries(v, *out, path);
+                    VkReleaseCapturedPipelineDataInfoKHR release{VK_STRUCTURE_TYPE_RELEASE_CAPTURED_PIPELINE_DATA_INFO_KHR,
+                                                                 nullptr, *out};
+                    vkReleaseCapturedPipelineDataKHR(v->dev, &release, nullptr);
+                    if (hit) *hit = 0;
+                    return VK_SUCCESS;
+                }
             }
         }
     }
@@ -303,8 +304,15 @@ VkResult vk_create_cached_pipeline(Vk *v, const Program *p, const VkGraphicsPipe
 
 VkResult vk_create_cached_pipeline(Vk *v, const Program *p, const VkComputePipelineCreateInfo &ci,
                                    unsigned variant, VkPipeline *out) {
-    if (!v->residency) return create_pipeline(v, ci, vkCreateComputePipelines, v->pcache, out);
-    return create_cached(v, ci, vkCreateComputePipelines, program_stem(v, p) + "-c" + std::to_string(variant), out, nullptr);
+    if (v->pipeline_store.empty()) return create_pipeline(v, ci, vkCreateComputePipelines, v->pcache, out);
+    // A per-pipeline cache also covers compute pipelines that need several driver binaries.
+    VkPipelineCreationFeedback feedback{};
+    VkPipelineCreationFeedbackCreateInfo fbi{VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+                                             ci.pNext, &feedback, 0, nullptr};
+    auto info = ci;
+    info.pNext = &fbi;
+    return create_cached(v, info, vkCreateComputePipelines, program_stem(v, p) + "-c" + std::to_string(variant),
+                         out, nullptr, v->residency);
 }
 
 VkResult vk_create_builtin_pipeline(Vk *v, const char *name, const VkComputePipelineCreateInfo &info,
@@ -312,7 +320,7 @@ VkResult vk_create_builtin_pipeline(Vk *v, const char *name, const VkComputePipe
     auto ci = info;
     if (v->cache_only) ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
     // Cache-only creation uses the same Vulkan pipeline cache blob as the offline build.
-    if (v->residency)
+    if (!v->pipeline_store.empty())
         return create_cached(v, ci, vkCreateComputePipelines, v->pipeline_store + "/builtin-" + name, out, nullptr, false);
     return vkCreateComputePipelines(v->dev, v->pcache, 1, &ci, nullptr, out);
 }

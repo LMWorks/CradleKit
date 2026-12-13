@@ -1100,6 +1100,11 @@ bool vk_indirect_init(Vk *v);
 bool vk_import_detile_init(Vk *v, bool prebuild);
 VkResult vk_create_builtin_pipeline(Vk *v, const char *name, const VkComputePipelineCreateInfo &info, VkPipeline *out);
 void vk_pipe_free(Vk *v);
+// Shader objects replace graphics pipelines only. Compute still needs a cache when there is no shared blob.
+inline bool vk_pipeline_store_enabled(const Vk *v) {
+    return residency_enabled(*v->cfg, CgMemMode(v->mem_mode)) ||
+           (!v->pipe_mode && v->cfg->cache_dir && *v->cfg->cache_dir && !v->cfg->no_object_cache);
+}
 void vk_pipeline_store_init(Vk *v);
 void vk_pipeline_usage_load(Vk *v);
 void vk_pipeline_usage_save(Vk *v);

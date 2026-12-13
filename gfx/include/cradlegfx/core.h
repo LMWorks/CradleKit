@@ -359,7 +359,7 @@ typedef struct CgCoreConfig {
     int no_manifest;
     int prebuild;   // CgPrebuildMode
     // Shader objects' binaries kept in <cache_dir>/shaders-<driver>/ and made again from them (gfx/core/README.md,
-    // "Offline prebuild"); no_object_cache: not (the A/B)
+    // "Offline prebuild"). no_object_cache disables this and the compute store on that path without residency.
     int no_object_cache;
     // The descriptor pools' texture arrays: elements of each (0: 65536), at most the device's limit.
     // CG_VK_SHADER_BOUNDS reserves the last slot for its stand-in. Registrations past the guest limit are logged.

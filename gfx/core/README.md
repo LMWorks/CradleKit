@@ -1215,6 +1215,8 @@ submitting thread:
 - Guest timestamps use a separate pool with one slice per in-flight submission. Each slice is released after
   its fence completes and its results have been read. Larger requests and overflow use dedicated pools.
   Sharing limits pressure on drivers with few timestamp heaps (32 pools of up to 4096 slots on the tested M4).
+- Adjacent timestamp reports at the same stage in a submission share one timestamp by default. Each report
+  retains its place in the result stream. Set `CG_VK_REUSE_TIMESTAMPS=0` to issue each timestamp separately.
 - Images are made on first use and get their texels from their storage, block-linear decoded on the
   CPU; again when the CPU writes their pages (`cg_core_written`, or the write tracking for images the GPU never wrote).
   `cg_core_write_back` puts GPU-written colour images back into their storage (a capture's start).

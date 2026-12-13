@@ -957,12 +957,6 @@ void apply(Enc &e, const CgRecHdr *h) {
         }
         break;
     }
-    case CG_REC_COUNTER: {
-        const int op = ((const CgRecCounter *)a)->op;
-        if (op == CG_COUNTER_TIMESTAMP || op == CG_COUNTER_TIMESTAMP_TOP) e.mark_dirty(WORK_ALL);
-        vk_query_op(e.v, e.cb, op);
-        break;
-    }
     case CG_REC_BLEND_COLOR:
         if (memcmp(s.blend_color, ((const CgRecBlendColor *)a)->rgba, 16)) {
             memcpy(s.blend_color, ((const CgRecBlendColor *)a)->rgba, 16);
@@ -6217,7 +6211,13 @@ static void encode_batch_impl(Enc &e) {
         e.eager_sweep_dirty_gen = v->pool_dirty_gen;
         e.eager_sweep_cpu_done = v->import_cpu_done;
     }
-    for (const Item &it : b.s->items) {
+    static const bool reuse_time = [] {
+        const char *env = getenv("CG_VK_REUSE_TIMESTAMPS");
+        return !env || atoi(env) != 0;
+    }();
+    const auto &items = b.s->items;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const Item &it = items[i];
         if constexpr (Strict) {
             if (vk_submit_terminal(v)) break;
             if (b.profile_import) {
@@ -6334,6 +6334,20 @@ static void encode_batch_impl(Enc &e) {
         }
         const CgRecHdr *h = it.rec;
         switch (h->op) {
+        case CG_REC_COUNTER: {
+            const int op = ((const CgRecCounter *)(h + 1))->op;
+            bool repeat = false;
+            if (op == CG_COUNTER_TIMESTAMP || op == CG_COUNTER_TIMESTAMP_TOP) {
+                // Only adjacent reports at the same stage share a GPU boundary.
+                if (reuse_time && i && items[i - 1].kind == IT_REC) {
+                    const CgRecHdr *prev = items[i - 1].rec;
+                    repeat = prev->op == CG_REC_COUNTER && ((const CgRecCounter *)(prev + 1))->op == op;
+                }
+                if (!repeat) e.mark_dirty(WORK_ALL);
+            }
+            vk_query_op(v, e.cb, op, repeat);
+            break;
+        }
         case CG_REC_DRAW: case CG_REC_DRAW_IDX: case CG_REC_DRAW_IDX_IND: case CG_REC_DRAW_INDIRECT: {
             const uint64_t prev_skip = e.b->draws_skipped;
             if (!e.prof_prog) e.prof_prog = e.state().program;

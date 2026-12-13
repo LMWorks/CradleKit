@@ -5427,6 +5427,14 @@ void occlusion_test() {
         if (mixed[0] != U && mixed[1] != U && mixed[3] != U)
             T_CHECK(mixed[0] <= mixed[1] && mixed[1] <= mixed[3]);
     }
+    auto times = batch(0, "TTttt");
+    T_EQ_U64(times.size(), 5);
+    const char *reuse = getenv("CG_VK_REUSE_TIMESTAMPS");
+    if (times.size() == 5 && (!reuse || atoi(reuse))) {
+        T_EQ_U64(times[0], times[1]);
+        T_EQ_U64(times[2], times[3]);
+        T_EQ_U64(times[3], times[4]);
+    }
     auto carry = batch(0, "tp");
     T_CHECK(carry.size() == 2 && carry[1] != U && carry[1] && (!exact || carry[1] == 2 * S));
     // Wrap the submission ring before reading back. Include a request larger than a shared slice.

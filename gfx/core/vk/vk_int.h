@@ -1497,7 +1497,7 @@ void vk_img_storage_writes(Vk *v, const CgShaderReflection *r, int64_t (*handle)
 
 // vk_query.cpp: CG_REC_COUNTER reports through occlusion and timestamp queries
 void vk_query_batch_begin(Vk *v, const Schedule &s, VkCommandBuffer cb);   // the batch's first commands (outside a pass)
-void vk_query_op(Vk *v, VkCommandBuffer cb, int op);                     // a CG_REC_COUNTER, in command order
+void vk_query_op(Vk *v, VkCommandBuffer cb, int op, bool repeat);        // a CG_REC_COUNTER, in command order
 bool vk_query_draw(Vk *v, VkCommandBuffer cb, int end);                  // right before (0) and after (1) a draw
 void vk_query_batch_end(Vk *v, uint64_t fence);                          // after the batch's submit
 uint32_t vk_query_results(Vk *v, uint64_t fence, uint64_t *out, uint32_t max);   // cg_core_counter_results

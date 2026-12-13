@@ -18,7 +18,7 @@ namespace cg {
 
 namespace {
 
-enum : int64_t { EV_RESET = -1, EV_REPORT = -2, EV_UNKNOWN = -3, EV_TIME = -4 };   // events; >= 0: a query slot's samples
+enum : int64_t { EV_RESET = -1, EV_REPORT = -2, EV_UNKNOWN = -3, EV_TIME = -4, EV_REPEAT_TIME = -5 };   // events; >= 0: a query slot's samples
 struct Pending {
     uint64_t fence;
     VkQueryPool qp;
@@ -120,6 +120,9 @@ void resolve(Vk *v, Queries *q, uint64_t done) {   // (under q->lock)
             if (e >= 0) {
                 if (ok) q->carry += r[(size_t)e];
                 else q->carry_unknown = 1;   // (its batch was dropped)
+            } else if (e == EV_REPEAT_TIME) {
+                // Only emitted after a timestamp in this submission. Preserve unavailable reports too.
+                out.v.push_back(out.v.back());
             } else if (e == EV_TIME) {
                 uint64_t value = CG_COUNTER_UNKNOWN;
                 if (at < count && ticks[at].available) {
@@ -236,10 +239,14 @@ void vk_query_batch_begin(Vk *v, const Schedule &s, VkCommandBuffer cb) {
     if (q->cur.qp) vkCmdResetQueryPool(cb, q->cur.qp, 0, q->cur.cap);
 }
 
-void vk_query_op(Vk *v, VkCommandBuffer cb, int op) {
+void vk_query_op(Vk *v, VkCommandBuffer cb, int op, bool repeat) {
     Queries *q = qs(v);
     if (op == CG_COUNTER_TIMESTAMP || op == CG_COUNTER_TIMESTAMP_TOP) {
         Pending &p = q->cur;
+        if (repeat && !p.ev.empty() && (p.ev.back() == EV_TIME || p.ev.back() == EV_REPEAT_TIME)) {
+            p.ev.push_back(EV_REPEAT_TIME);
+            return;
+        }
         if (p.clock && p.stamps < p.clock_cap) {
             const auto stage = op == CG_COUNTER_TIMESTAMP_TOP ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
                                                               : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;

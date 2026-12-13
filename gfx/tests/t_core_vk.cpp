@@ -2941,7 +2941,16 @@ void pool_image_retry_alias_test() {
     auto submit_empty = [&](uint64_t fence) {
         r.start();
         r.put<CgRecBarrier>(CG_REC_BARRIER);
+        cg::SubmitSample sample{};
+        auto *previous = cg::submit_sample;
+        if (cg::submit_profile_enabled) cg::submit_sample = &sample;
         execute_records(be, bt, fence);
+        cg::submit_sample = previous;
+        if (cg::submit_profile_enabled) {
+            // Admission prepares both aliases. On failure both need attention, then only the survivor.
+            const uint64_t dirty_slots = fence == 1 ? 0 : fence == 2 ? 2 : 1;
+            T_EQ_U64(sample.value[cg::SM_POOL_SCAN_SLOTS], v->sparse_pool ? dirty_slots : alias + 1);
+        }
     };
     submit_empty(1);
     auto *im = v->pool_img[first];
@@ -2955,12 +2964,20 @@ void pool_image_retry_alias_test() {
     v->staging_size = 0;
     memset(mem + IMG_OFF, 0x9b, d.size);
     cg::vk_img_mark_written(v, d.addr, d.size, 0);
+    if (v->sparse_pool) {
+        T_CHECK(v->pool_dirty_images.count(first) && v->pool_dirty_images.count(alias));
+        T_CHECK(v->pool_live_bindings[first] && v->pool_live_bindings[alias]);
+    }
     submit_empty(2);
     T_CHECK(im->dirty && v->pool_unready.count(first) && v->pool_unready.count(alias));
 
     v->staging_size = staging_size;
     bt.set_texture(first, nullptr, nullptr);
     submit_empty(3);
+    if (v->sparse_pool) {
+        T_CHECK(v->pool_dirty_images.empty());
+        T_CHECK(!v->pool_live_bindings[first] && v->pool_live_bindings[alias]);
+    }
     T_CHECK(!im->dirty && !v->pool_img[first] && v->pool_img[alias] == im && v->pool_unready.empty());
     const CgRegion region{0, 0, 0, 1, 1, 1};
     uint8_t pixel[4]{};
@@ -4275,10 +4292,11 @@ void dynamic_emit_diff_test() {
     be->destroy(v);
 }
 
-void import_descriptor_pool_hint_test() {
+void descriptor_pool_hint_test(bool strict) {
     auto v_owner = std::make_unique<cg::Vk>();
     cg::Vk &v = *v_owner;
-    v.strict_import = v.fast_descriptor_inputs = true;
+    v.strict_import = strict;
+    v.fast_descriptor_inputs = true;
     constexpr uint64_t source = 0x10000, target = 0x30000, shadow = source + 4096;
     auto pool = [](uint64_t addr, uint64_t size) {
         cg::PoolBuf p{};
@@ -4303,7 +4321,8 @@ void import_descriptor_pool_hint_test() {
     T_CHECK(cg::vk_mem_descriptor_pool(&v, shadow + 16, 12) == &v.pools[0]);
     v.fast_descriptor_inputs = false;
     T_CHECK(cg::vk_mem_descriptor_pool(&v, shadow + 16, 12) == &v.pools[0]);
-    T_CHECK(v.pool_hints[0].pool == &v.pools[0]);
+    if (strict) T_CHECK(v.pool_hints[0].pool == &v.pools[0]);
+    else T_CHECK(v.pool_hints[0].generation != v.pool_generation);
 }
 
 void storage_descriptor_cache_test(bool strict) {
@@ -8443,7 +8462,7 @@ void import_shader_image_gap_test() {
 }
 
 #ifndef __PROSPERO__
-void import_layout_failure_test() {
+void layout_failure_test(bool strict) {
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN;
     CgCoreHost host{nullptr, nullptr, quiet};
@@ -8452,7 +8471,8 @@ void import_layout_failure_test() {
     T_CHECK(be);
     if (!be) return;
     auto *v = static_cast<cg::Vk *>(be->self);
-    v->strict_import = true;
+    v->strict_import = strict;
+    v->push_range_reuse = true;
     v->has_mesh = v->has_task = true;
     cg::Program p{};
     CgShaderReflection refl{};
@@ -9119,16 +9139,16 @@ void import_idle_eviction_test() {
     be->destroy(v);
 }
 
-void import_idle_pool_sync_test() {
+void idle_pool_sync_test(CgMemMode memory, bool strict) {
     CgCoreConfig cfg{};
-    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = memory, cfg.mem_no_placed = 1;
     CgCoreHost host{nullptr, nullptr, quiet};
     const char *why = nullptr;
     cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
     T_CHECK(be);
     if (!be) return;
     auto *v = static_cast<cg::Vk *>(be->self);
-    v->strict_import = true;
+    v->strict_import = strict;
     be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
     const uint64_t budget = v->img_budget;
     const CgImage d = image();
@@ -9158,11 +9178,13 @@ void import_idle_pool_sync_test() {
         } else {
             // A genuinely idle submit may leave the unbind queued.
             const char *defer = getenv("CG_VK_DEFER_IDLE_POOL_SYNC");
-            if (!defer || atoi(defer)) {
-                execute_records(be, bt, fence++, nullptr, nullptr, false, VK_SUCCESS);
+            execute_records(be, bt, fence++, nullptr, nullptr, false, VK_SUCCESS);
+            if (strict && (!defer || atoi(defer))) {
                 T_CHECK(v->pool_img[slot] == im && im->pool_ref == 1);
-                r.start();
+            } else {
+                T_CHECK(!v->pool_img[slot] && bt.dirty_tex.empty());
             }
+            r.start();
             if (mode == CLEAR) {
                 auto *t = r.put<CgRecTargets>(CG_REC_TARGETS);
                 t->ncolor = t->has_color[0] = 1;
@@ -14337,6 +14359,7 @@ int main(int argc, char **argv) {
         return T_DONE();
     }
     for (bool strict : {false, true}) {
+        descriptor_pool_hint_test(strict);
         index_pool_span_test(strict);
         storage_descriptor_cache_test(strict);
     }
@@ -14390,7 +14413,8 @@ int main(int argc, char **argv) {
 #endif
     dynamic_emit_diff_test();
 #ifndef __PROSPERO__
-    import_layout_failure_test();
+    layout_failure_test(false);
+    layout_failure_test(true);
 #endif
     if (import_only) {
         CgCoreMemInfo info{};
@@ -14437,7 +14461,6 @@ int main(int argc, char **argv) {
         uint8_t pixels[64 * 64 * 4];
         uint64_t passes, splits;
         handles_case(0, 0, pixels, &passes, &splits, true);
-        import_descriptor_pool_hint_test();
         import_storage_bank_preflight_test();
         import_descriptor_coverage_test();
         import_set0_banks_test();
@@ -14452,7 +14475,7 @@ int main(int argc, char **argv) {
         import_demand_prep_convergence_test();
         import_split_image_test();
         import_idle_eviction_test();
-        import_idle_pool_sync_test();
+        idle_pool_sync_test(CG_MEM_IMPORT, true);
         import_pool_remove_after_test();
         import_texel_refresh_test();
         return T_DONE();
@@ -14635,7 +14658,9 @@ int main(int argc, char **argv) {
     import_demand_prep_convergence_test();
     import_split_image_test();
     import_idle_eviction_test();
-    import_idle_pool_sync_test();
+    idle_pool_sync_test(CG_MEM_IMPORT, true);
+    idle_pool_sync_test(CG_MEM_IMPORT, false);
+    idle_pool_sync_test(CG_MEM_MIRROR, false);
     import_pool_remove_after_test();
     pool_fail_test();
     storage_writes_test();

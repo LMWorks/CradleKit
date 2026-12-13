@@ -1168,7 +1168,7 @@ static PoolBuf *pool_locate(Vk *v, uint64_t addr, uint64_t size, SubmitSample *p
         const uint64_t offset = addr - p.addr;
         return offset < p.size && size <= p.size - offset ? &p : nullptr;
     };
-    if (!hint && v->strict_import) hint = &v->pool_hints[lookup];
+    if (!hint && (v->fast_descriptor_inputs || v->strict_import)) hint = &v->pool_hints[lookup];
     if (hint && hint->generation == v->pool_generation && addr >= hint->begin && addr < hint->end) {
         if (lookup == POOL_HANDLE_HINT && v->batch) v->batch->import_count(IF_HANDLE_CACHE_HITS);
         if (range) *range = {hint->begin, std::min(hint->pool->size, hint->end - hint->begin)};

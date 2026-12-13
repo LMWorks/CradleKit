@@ -517,6 +517,8 @@ struct Vk {
     Pipelines *standin_pipes = nullptr;
     uint32_t max_push_descriptors = 32;
     bool push_set0_delta = true;
+    bool push_range_reuse = true;
+    bool sparse_pool = true;
     int force_desc_set = 0;   // CG_VK_NO_PUSH_DESC=1: use per-frame VkDescriptorSets for set 0 even below maxPushDescriptors
     Programs *progs_ref = nullptr;      // the core's programs (the pipeline builds look their modules up)
     // Shader objects' binaries (vk_prog.cpp): <cache_dir>/shaders-<shaderBinaryUUID>-<version>/, the driver's own

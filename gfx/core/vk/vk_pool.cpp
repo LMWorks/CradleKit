@@ -513,24 +513,27 @@ static void pool_reset_bindings(Vk *v, uint32_t id, PoolWrites &wr, uint32_t bin
         wr.texel(v, CG_SHADER_POOL_STORAGE_TEXEL, id, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, v->pool_dummy_storage_texel);
 }
 
+// Strict IMPORT also needs reverse links for demand preparation during a draw.
+static bool sparse_pool(const Vk *v) { return v->strict_import || v->sparse_pool; }
+
 void vk_pool_queue_dirty(Vk *v, const Img *im) {
-    if (v->strict_import) {
+    if (sparse_pool(v)) {
         for (uint32_t id : im->pool_slots) v->pool_dirty_images.insert(id);
-        if (!im->pool_slots.empty()) v->import_images_pending = true;
+        if (v->strict_import && !im->pool_slots.empty()) v->import_images_pending = true;
         ++v->pool_dirty_gen;
         ++v->pool_dirty_add_gen;
     }
 }
 
 void vk_pool_clear_dirty(Vk *v, const Img *im) {
-    if (v->strict_import && !v->pool_dirty_images.empty())
+    if (sparse_pool(v) && !v->pool_dirty_images.empty())
         for (uint32_t id : im->pool_slots) v->pool_dirty_gen += v->pool_dirty_images.erase(id);
 }
 
 static void pool_unlink_image(Vk *v, uint32_t id) {
     Img *im = v->pool_img[id];
     if (!im) return;
-    if (v->strict_import) {
+    if (sparse_pool(v)) {
         auto &slots = im->pool_slots;
         auto it = std::find(slots.begin(), slots.end(), id);
         *it = slots.back();
@@ -550,7 +553,7 @@ static void pool_clear_slot_metadata(Vk *v, uint32_t id) {
 
 static void pool_reset_slot(Vk *v, uint32_t id, PoolWrites &wr) {
     pool_clear_slot_metadata(v, id);
-    if (!v->strict_import) {
+    if (!sparse_pool(v)) {
         pool_reset_bindings(v, id, wr, UINT32_MAX);
     } else if (id < v->pool_live_bindings.size()) {
         pool_reset_bindings(v, id, wr, v->pool_live_bindings[id]);
@@ -663,11 +666,11 @@ static void pool_texture_views(Vk *v, VkCommandBuffer cb, const TexEntry *t, uin
     vk_img_set_pool_ref(v, im, 1);
     if (!im->pool_view_serial) im->pool_view_serial = ++v->pool_view_serial;
     if (prepare) vk_img_prepare(v, cb, im);
-    if (v->strict_import) {
+    if (sparse_pool(v)) {
         im->pool_slots.push_back(id);
         if (im->dirty) {
             v->pool_dirty_images.insert(id);
-            v->import_images_pending = true;
+            if (v->strict_import) v->import_images_pending = true;
             ++v->pool_dirty_gen;
             ++v->pool_dirty_add_gen;
         }
@@ -702,7 +705,7 @@ static void pool_texture_views(Vk *v, VkCommandBuffer cb, const TexEntry *t, uin
 
 static void pool_texture(Vk *v, VkCommandBuffer cb, const TexEntry *t, uint64_t key, uint32_t id, PoolWrites &wr,
                          bool prepare, bool defer = false) {
-    const bool compact = v->strict_import && id < v->pool_guest_limit;
+    const bool compact = sparse_pool(v) && id < v->pool_guest_limit;
     if (compact) pool_clear_slot_metadata(v, id);
     else if (id < v->pool_guest_limit) pool_reset_slot(v, id, wr);
     const size_t first = wr.w.size();
@@ -917,7 +920,7 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt, const std::vector<uin
         profile->value[SM_POOL_ROTATIONS] += counts.rotations;
         profile->value[SM_POOL_UPDATE_NS] += counts.ns;
         counts = {};
-        const size_t slots = v->strict_import
+        const size_t slots = sparse_pool(v)
             ? (sampled ? sampled->size() : v->pool_dirty_images.size())
             : v->pool_img.size();
         profile->pool_scan_lengths.push_back(slots);
@@ -930,7 +933,7 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt, const std::vector<uin
         WaitTiming timing("pool_image_prepare", v->batch ? v->batch->fence : 0);
         ImportFrameTimer scan(v->batch ? v->batch->import_time(IF_IMAGE_SCAN) : nullptr);
         if (v->batch)
-            v->batch->import_count(IF_SCAN_SLOTS, v->strict_import
+            v->batch->import_count(IF_SCAN_SLOTS, sparse_pool(v)
                 ? (sampled ? (sampled->empty() && allow_eager && v->eager_ready_images ? v->pool_dirty_images.size() : sampled->size())
                            : v->pool_dirty_images.size())
                 : v->pool_img.size());
@@ -942,7 +945,7 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt, const std::vector<uin
             const TexEntry *t = bt.texture(id);
             if (t && !pool_view_ready(im, t->view)) retry_ids.push_back(id);
         };
-        if (v->strict_import) {
+        if (sparse_pool(v)) {
             auto visit = [&](std::set<uint32_t> &pending) {
                 for (auto it = pending.begin(); it != pending.end();) {
                     const uint32_t id = *it;
@@ -975,7 +978,6 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt, const std::vector<uin
             for (uint32_t id = 0; id < v->pool_img.size(); ++id)
                 if (Img *im = v->pool_img[id]; im && im->dirty) {
                     prepare_slot(id, im);
-                    if (v->strict_import) v->import_images_pending |= im->dirty != 0;
                 }
         }
         // A later alias of an image can finish preparing the levels an earlier slot needs.

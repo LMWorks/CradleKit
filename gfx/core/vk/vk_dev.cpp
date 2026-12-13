@@ -672,7 +672,9 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     v->dynamic_diff = setting("CG_VK_DYNAMIC_DIFF", true);
     v->barrier_elide = setting("CG_VK_BARRIER_ELIDE", true);
     v->scoped_barriers = setting("CG_VK_SCOPED_BARRIERS", true);
-    v->fast_descriptor_inputs = v->strict_import && setting("CG_VK_FAST_DESCRIPTOR_INPUTS", true);
+    v->sparse_pool = setting("CG_VK_SPARSE_POOL", true);
+    v->push_range_reuse = setting("CG_VK_PUSH_RANGE_REUSE", true);
+    v->fast_descriptor_inputs = setting("CG_VK_FAST_DESCRIPTOR_INPUTS", true);
     v->eager_ready_images = v->strict_import && setting("CG_VK_EAGER_READY_IMAGES", true);
     v->fast_texel_writes = v->strict_import && setting("CG_VK_FAST_TEXEL_WRITES", true);
 #ifdef __PROSPERO__

@@ -593,7 +593,7 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
         if (bins[s] && bins[s]->refl && bins[s]->refl->storage_table_cut)
             vk_log(v, "core: program %u stage %d: %u storage table entries not bound (the device's storage buffers)", p->id, s,
                    bins[s]->refl->storage_table_cut);
-    if (v->strict_import && !bins[CG_STAGE_CS] && vp->push_bytes > 0) {
+    if (v->push_range_reuse && !bins[CG_STAGE_CS] && vp->push_bytes > 0) {
         const uint32_t canon = std::max<uint32_t>(vp->push_bytes, CG_SHADER_PUSH_POOL_LIMIT + 4);
         if (canon <= v->props.limits.maxPushConstantsSize) {
             vp->push_bytes = canon;

@@ -283,6 +283,14 @@ and pipeline backing table. Set it to 0 to use the full front cache.
 The sampled pipeline scope covers compact lookups. The legacy per-lookup
 wall-time total covers full lookups.
 
+`CG_VK_PUSH_RANGE_REUSE` defaults to 1 in every memory mode. Graphics programs share
+a push constant range when the device limit permits. The command buffer can keep the
+values across pipeline layouts with identical ranges, stage masks and data. Access
+logging still pushes the program and pass for each draw. Set to 0 to retain each
+program's reflected range and reuse values only within the same layout. The shader
+object cache key includes these ranges. A changed range requires a new binary on
+first use or during prebuild.
+
 `CG_VK_PUSH_SET0_DELTA` defaults to 1. For graphics push descriptors, set 0 updates keep
 matching single-buffer bindings within a command buffer and pipeline layout. All modes reuse inline
 uniform slices within a command buffer and skip repeated UBO bindings. Stage updates can retain unchanged
@@ -302,11 +310,15 @@ to use isolated staging for every storage fallback. With submit profiling, `stag
 and `stage_emu_gs` divide successful temporary allocations by caller. The profile also reports fallback
 classification, shared bindings, actual zeroed bytes and the top misses by program, stage, bank and offset.
 
-`CG_VK_FAST_DESCRIPTOR_INPUTS` defaults to 1 for PS5 strict IMPORT. It uses generation-checked
-pool hints for descriptor sources and a four-entry pool lookup cache for storage buffers. CPU input checks
+`CG_VK_FAST_DESCRIPTOR_INPUTS` defaults to 1 in every memory mode. It keeps separate
+generation-checked pool hints for bindings, handles, descriptor sources and index buffers.
+Set to 0 to disable these hints outside strict IMPORT. Strict IMPORT retains a shared
+binding hint and a handle hint with the switch off. Strict IMPORT uses the four-entry
+storage buffer cache with this switch on. Other modes use this cache while reusing
+storage descriptors. Strict IMPORT's CPU input checks
 preflight the descriptor span of each bank and skip per-resource writer lookups when all banks in a stage
-are clean and covered. Per-stage masks skip map lookups for bindings with no analyzed writes. Set it to
-0 to use the ordinary pool, writer and write-map lookups. All modes cache descriptor source
+are clean and covered. Per-stage masks skip map lookups for bindings with no analyzed writes.
+All modes cache descriptor source
 spans by uniform slot and decoded storage targets by their 12-byte handle within each batch, including
 virtual targets. Pool registrations invalidate both caches.
 
@@ -329,9 +341,14 @@ All modes filter draw reads against transfer destinations and track live texture
 reads reuse only visible ranges bounded by pool registrations and pending writes. The Vulkan back end
 shares matching descriptor set and pipeline layouts per device, caches registered programs while
 recording a submission and reuses vertex bindings within each command buffer. Vertex, index and
-uniform buffer lookups cache spans until pool registrations change. Strict IMPORT
-prepares dirty image slots on demand and replays only the descriptor bindings affected by
-a slot change. The submit profile counts the work these paths avoided.
+uniform buffer lookups cache spans until pool registrations change.
+
+`CG_VK_SPARSE_POOL` defaults to 1. Images track all slots referencing them. Pool sync
+visits dirty slots in descriptor order and restores stand-ins only for bindings that
+lost a view. Set to 0 outside strict IMPORT to scan the full table and reset all bindings.
+Strict IMPORT always tracks these slots for on-demand preparation. Other modes still
+apply registrations on idle submits so a later overlapping pool cannot change the
+buffer selected for an earlier texel view.
 
 `CG_CORE_ASYNC_PROFILE=1` reports submission ticket timing and guest submit, sync, readback and acquire
 latencies every 120 presents. It defaults to off. GPU completion is timed at the first CPU observation of the

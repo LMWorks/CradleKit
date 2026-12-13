@@ -2073,7 +2073,8 @@ void push_consts(Enc &e, const VkProg *vp, const Program *program) {
         e.push_const_stages == vp->push_stages && e.push_const_bytes == vp->push_bytes &&
         e.push_const_gpages == e.v->gpages_addr && e.push_const_limit == limit &&
         (e.push_const_layout == vp->layout ||
-         (e.v->strict_import &&
+         // Graphics layouts have one range at offset zero. Stage mask and size match above.
+         (e.v->push_range_reuse &&
           (vp->push_stages & VK_SHADER_STAGE_ALL_GRAPHICS) == VK_SHADER_STAGE_ALL_GRAPHICS)))
         return;
     uint8_t b[256] = {};

@@ -676,7 +676,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     v->push_range_reuse = setting("CG_VK_PUSH_RANGE_REUSE", true);
     v->fast_descriptor_inputs = setting("CG_VK_FAST_DESCRIPTOR_INPUTS", true);
     v->eager_ready_images = v->strict_import && setting("CG_VK_EAGER_READY_IMAGES", true);
-    v->fast_texel_writes = v->strict_import && setting("CG_VK_FAST_TEXEL_WRITES", true);
+    v->fast_texel_writes = setting("CG_VK_FAST_TEXEL_WRITES", true);
 #ifdef __PROSPERO__
     v->readback_gpu_order = v->pool_targeted_drain = v->strict_import;
     v->img_evict_batching = v->strict_import && setting("CG_VK_IMPORT_EVICT_BATCHING", true);

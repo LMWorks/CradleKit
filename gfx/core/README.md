@@ -503,9 +503,12 @@ dirty images, pending merges or resets. Recovery and eviction pressure always fo
 `CG_MARK_SCAN_AVX2` defaults to 1 in AVX2 builds and vectorizes the clean-block test. Individual
 bytes are still consumed atomically.
 
-With `CG_VK_FAST_TEXEL_WRITES` (default 1 on PS5 strict
-IMPORT, 0 disables it), dynamic writable-texel parts cache deduplicated pool spans and pre-intersected
-image overlaps across unchanged texel, image, and pool generations.
+`CG_VK_FAST_TEXEL_WRITES` defaults to 1 in all modes. Strict IMPORT caches deduplicated pool
+spans and pre-intersected image overlaps across unchanged texel, image and pool generations.
+Other modes visit writable slots in descriptor order for dynamic handles. Once those writes
+cover all live views, exact handles still invalidate watched descriptor inputs but skip redundant
+range tracking. CPU uploads that restore any tracked bytes rearm copy tracking. Set to 0 to
+use the full slot scan and track each exact handle separately outside strict IMPORT.
 Geometry pre-stepping defers to the ordinary draw path while images are pending. A handle word
 with a possible pending readback is unknown during no-wait preflight. The recording path closes
 and drains the applicable readback before resolving the handle outside rendering. Uploads drain

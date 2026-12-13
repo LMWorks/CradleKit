@@ -581,7 +581,7 @@ static bool pool_view_ready(const Img *im, const CgView &view) {
 }
 
 static void pool_writable_texel(Vk *v, uint32_t id, bool writable) {
-    if (!v->strict_import) return;
+    if (!v->strict_import && !v->fast_texel_writes) return;
     auto &bits = v->pool_writable_texels;
     const uint64_t bit = 1ull << (id % 64);
     if (writable && bits.size() <= id / 64) bits.resize(id / 64 + 1);

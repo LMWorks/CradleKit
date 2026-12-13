@@ -1324,17 +1324,30 @@ void vk_mem_mirror_queue_texel(Vk *v, int32_t id, MirrorSource source, std::vect
         if (publish) vk_mem_gpu_written(v, *pool, addr, size, ranges, source);
         if (track_copy) vk_mem_copy_gpu_written(v, *pool, addr, size);
     };
+    const bool publish = v->mirror_texel_marked != v->mirror_texel_epoch;
+    const bool track_copy = recording && v->copy_texel_marked != v->mirror_texel_epoch;
     if (id >= 0) {
-        if ((uint32_t)id < v->pool_guest_limit && (size_t)id < v->pool_texel_addr.size()) mark(id, true, recording);
+        if ((uint32_t)id >= v->pool_guest_limit || (size_t)id >= v->pool_texel_addr.size()) return;
+        // A dynamic write already covered every live view. CPU uploads rearm copy tracking.
+        if (v->fast_texel_writes && !publish && !track_copy) {
+            if (recording && v->pool_texel_write_buffer[id])
+                invalidate_desktop_inputs(v, v->pool_texel_addr[id], v->pool_texel_write_size[id]);
+            return;
+        }
+        mark(id, true, recording);
     } else {
         ++v->mirror_texel_dynamic_uses;
-        const bool publish = v->mirror_texel_marked != v->mirror_texel_epoch;
-        const bool track_copy = recording && v->copy_texel_marked != v->mirror_texel_epoch;
         if (!publish && !track_copy) {
             if (recording) invalidate_desktop_inputs(v, 0, 0);
             return;
         }
-        for (size_t slot = 0; slot < v->pool_texel_addr.size(); ++slot) mark(slot, publish, track_copy);
+        if (v->fast_texel_writes) {
+            for (size_t i = 0; i < v->pool_writable_texels.size(); ++i)
+                for (uint64_t bits = v->pool_writable_texels[i]; bits; bits &= bits - 1)
+                    mark(i * 64 + std::countr_zero(bits), publish, track_copy);
+        } else {
+            for (size_t slot = 0; slot < v->pool_texel_addr.size(); ++slot) mark(slot, publish, track_copy);
+        }
         if (publish) v->mirror_texel_marked = v->mirror_texel_epoch;
         if (track_copy) v->copy_texel_marked = v->mirror_texel_epoch;
     }

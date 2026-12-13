@@ -1383,6 +1383,9 @@ int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws, int st
         const VkBuffer backing = cg::vk_mem_find(vk, A(index), 16)->buf;
         T_CHECK(backing && vk->pool_texel_write_buffer.size() > slot &&
                 vk->pool_texel_write_buffer[slot] == backing);
+        if (vk->fast_texel_writes)
+            T_CHECK(vk->pool_writable_texels.size() > slot / 64 &&
+                    (vk->pool_writable_texels[slot / 64] & (1ull << (slot % 64))));
         add_pool(A(index), 4096, CG_POOL_CPU_VISIBLE);
         const auto *overlay = cg::vk_mem_buf(vk, A(index), 16);
         T_CHECK(overlay && overlay->buf && overlay->buf != backing);
@@ -11357,6 +11360,7 @@ void mirror_mapped_epochs_test() {
     T_CHECK(texel_pool);
     v->pool_texel_write_buffer = {texel_pool->buf, texel_pool->buf};
     v->pool_texel_write_size = {4, 4};
+    v->pool_writable_texels = {3};
     auto texel = [&](int id, cg::MirrorWriteKind kind) {
         cg::vk_mem_mirror_queue_texel(v, id, {kind}, ranges);
         cg::vk_mem_mirror_collect(v, ranges, uploads);
@@ -11372,6 +11376,20 @@ void mirror_mapped_epochs_test() {
     texel(-1, cg::MW_TEXEL_DYNAMIC);
     T_EQ_U64(v->mirror_published[cg::MW_TEXEL_DYNAMIC].pages, 1);
     T_EQ_U64(v->mirror_texel_dynamic_uses, 2);
+
+    // Publishing pages alone does not cover the recorder's byte-level copy tracking.
+    cg::vk_mem_mirror_queue_texel(v, -1, {cg::MW_TEXEL_DYNAMIC}, ranges, true);
+    T_CHECK(cg::vk_mem_copy_cpu_stale(*texel_pool, addr + 3 * page, 4));
+    T_CHECK(!cg::vk_mem_copy_cpu_stale(*texel_pool, addr + 3 * page + 4, 4));
+    uint32_t pushed[CG_STAGES] = {1};
+    v->desktop_pushed_gen = pushed;
+    v->import_inputs_watch = {addr + 3 * page, 4};
+    cg::vk_mem_mirror_queue_texel(v, 0, {cg::MW_TEXEL}, ranges, true);
+    T_EQ_U64(pushed[0], 1);
+    cg::vk_mem_mirror_queue_texel(v, 1, {cg::MW_TEXEL}, ranges, true);
+    if constexpr (!cg::ps5_submit_optimizations) T_EQ_U64(pushed[0], 0);
+    v->desktop_pushed_gen = nullptr;
+    v->import_inputs_watch = {};
 
     v->pool_texel_addr[1] = addr + 4 * page;
     ++v->mirror_texel_epoch;

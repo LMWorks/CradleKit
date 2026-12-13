@@ -21,7 +21,32 @@ static CgImage img2d(uint32_t w, uint32_t h, uint32_t fmt, uint8_t th, uint32_t 
     return i;
 }
 
+// Compare both directions with individual byte addresses, including padding and untouched depth slices.
+static void gob_strips() {
+    for (int order : {CG_GOB_TX1, CG_GOB_SWITCH2})
+        for (unsigned width : {1u, 15u, 16u, 17u, 31u, 32u, 49u, 135u})
+            for (unsigned height : {7u, 8u, 9u, 31u, 64u, 71u}) {
+                CgImage img = img2d(width, height, 0x25, 2);
+                img.target = 2, img.depth = 7, img.tile_d = 2, img.gob_order = order;
+                LevelLayout level{};
+                T_CHECK(level_layout(&img, 0, &level));
+                const uint64_t pitch = level.row_bytes + 13, slice = pitch * height + 7;
+                std::vector<uint8_t> src(5 * slice, 0x55), dst(src), tiled(level.size, 0xaa), expected(tiled);
+                for (unsigned z = 0; z < 5; ++z)
+                    for (unsigned y = 0; y < height; ++y)
+                        for (unsigned x = 0; x < level.row_bytes; ++x) {
+                            const uint64_t i = z * slice + y * pitch + x;
+                            expected[bl_offset(level, x, y, z + 1)] = src[i] = uint8_t(i * 2654435761u >> 13);
+                        }
+                swizzle(&img, level, tiled.data(), 1, 5, src.data(), pitch, slice);
+                T_CHECK(tiled == expected);
+                deswizzle(&img, level, expected.data(), 1, 5, dst.data(), pitch, slice);
+                T_CHECK(dst == src);
+            }
+}
+
 int main(void) {
+    gob_strips();
     // One GOB: 64 bytes by 8 rows. Byte (x, y) goes to (x&32)<<3 | (y&6)<<5 | (x&16)<<1 | (y&1)<<4 | (x&15).
     CgImage g = img2d(16, 8, 0x25, 0);   // 16 RGBA8 texels = 64 bytes a row
     LevelLayout L;

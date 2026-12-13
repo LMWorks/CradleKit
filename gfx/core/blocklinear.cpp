@@ -121,7 +121,30 @@ uint64_t bl_offset(const LevelLayout &L, uint32_t x, uint32_t y, uint32_t z) {
     return (block << (9 + L.th + L.td)) + (gob_in_block << 9) + in_gob;
 }
 
-// Both directions; 16-byte runs are contiguous in a GOB, so rows go in 16-byte pieces.
+// A full GOB contains eight 64-byte rows. Keep the eight rows hot while crossing block columns,
+// and compute the block address once per strip. The last partial column and rows use bl_offset.
+template <bool ToLinear, bool Switch2>
+static void copy_gobs(uint8_t *bl, uint8_t *lin, uint64_t pitch, uint32_t width, uint64_t step) {
+    for (uint32_t x = 0; x < width; x += 64) {
+        uint8_t *gob = bl + (x >> 6) * step;
+        for (unsigned row = 0; row < 8; ++row) {
+            const unsigned off = Switch2 ? (row & 4) * 32 + (row & 3) * 16 : (row & 6) * 32 + (row & 1) * 16;
+            uint8_t *b = gob + off, *l = lin + row * pitch + x;
+            constexpr unsigned second = Switch2 ? 64 : 32;
+            if constexpr (ToLinear) {
+                memcpy(l, b, 16);
+                memcpy(l + 16, b + second, 16);
+                memcpy(l + 32, b + 256, 16);
+                memcpy(l + 48, b + 256 + second, 16);
+            } else {
+                memcpy(b, l, 16);
+                memcpy(b + second, l + 16, 16);
+                memcpy(b + 256, l + 32, 16);
+                memcpy(b + 256 + second, l + 48, 16);
+            }
+        }
+    }
+}
 template <int TO_LINEAR>
 static void walk(const CgImage *img, const LevelLayout &L, uint8_t *bl, uint32_t z0, uint32_t nz, uint8_t *lin,
                  uint64_t row_pitch, uint64_t slice_pitch) {
@@ -135,10 +158,20 @@ static void walk(const CgImage *img, const LevelLayout &L, uint8_t *bl, uint32_t
             }
         return;
     }
-    for (uint32_t z = 0; z < nz; z++)
-        for (uint32_t y = 0; y < L.h; y++) {
+    const uint32_t width = L.row_bytes & ~63u, height = L.h & ~7u;
+    const uint64_t step = 512ull << (L.th + L.td);
+    for (uint32_t z = 0; z < nz; z++) {
+        if (width) {
+            for (uint32_t y = 0; y < height; y += 8) {
+                uint8_t *b = bl + bl_offset(L, 0, y, z0 + z);
+                uint8_t *l = lin + z * slice_pitch + y * row_pitch;
+                if (L.gob == CG_GOB_SWITCH2) copy_gobs<TO_LINEAR, true>(b, l, row_pitch, width, step);
+                else copy_gobs<TO_LINEAR, false>(b, l, row_pitch, width, step);
+            }
+        }
+        for (uint32_t y = width == L.row_bytes ? height : 0; y < L.h; y++) {
             uint8_t *l = lin + z * slice_pitch + y * row_pitch;
-            uint32_t x = 0;
+            uint32_t x = y < height ? width : 0;
             for (; x + 16 <= L.row_bytes; x += 16) {
                 uint8_t *b = bl + bl_offset(L, x, y, z0 + z);
                 if (TO_LINEAR) memcpy(l + x, b, 16);
@@ -150,6 +183,7 @@ static void walk(const CgImage *img, const LevelLayout &L, uint8_t *bl, uint32_t
                 else memcpy(b, l + x, L.row_bytes - x);
             }
         }
+    }
 }
 
 void deswizzle(const CgImage *img, const LevelLayout &L, const uint8_t *src, uint32_t z0, uint32_t nz, uint8_t *dst,

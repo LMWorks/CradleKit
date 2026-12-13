@@ -8276,6 +8276,86 @@ static void import_copy_coverage_test() {
     T_EQ_U64(probe(1), 2);
 }
 
+static void desktop_import_ranges_test() {
+    auto holder = std::make_unique<cg::Vk>();
+    auto *v = holder.get();
+    v->mem_mode = CG_MEM_IMPORT;
+    v->desktop_import_ranges = v->import_stats = true;
+    v->pools.resize(2);
+    auto &p = v->pools[0], &alias = v->pools[1];
+    p.addr = 0x20000, p.size = 0x20000, p.kind = cg::POOL_IMPORTED, p.cpu_visible = true;
+    alias.addr = 0x30000, alias.size = 0x20000, alias.kind = cg::POOL_IMPORTED, alias.cpu_visible = true;
+    v->import_direct_overlap = true;
+    cg::vk_mem_import_written(v, &p, alias.addr + 8, 4, true);
+    T_EQ_U64(cg::vk_mem_import_writer(v, alias.addr, 8, &alias), 0);
+    T_EQ_U64(cg::vk_mem_import_writer(v, alias.addr, 9, &alias), 1);
+    T_CHECK(cg::vk_mem_import_word_ready(v, alias, alias.addr + 12));
+    T_CHECK(!cg::vk_mem_import_word_ready(v, alias, alias.addr + 11));
+
+    p.buf = (VkBuffer)(uintptr_t)1;
+    v->pool_writable_texels = {1};
+    v->pool_texel_addr = {p.addr + 64};
+    v->pool_texel_write_size = {16};
+    v->pool_texel_write_buffer = {p.buf};
+    cg::vk_mem_import_texel_written(v, -1);
+    T_EQ_U64(cg::vk_mem_import_writer(v, p.addr + 79, 4), 1);
+    T_EQ_U64(cg::vk_mem_import_writer(v, p.addr + 80, 4), 0);
+    cg::vk_mem_import_written(v, nullptr);
+    T_EQ_U64(cg::vk_mem_import_writer(v, p.addr + 80, 4), 1);
+
+    v->seq_submitted = v->import_cpu_done = 1;
+    T_EQ_U64(cg::vk_mem_import_writer(v, p.addr + 80, 4), 0);
+    v->import_ledger_cap = 1;
+    for (unsigned i = 0; i < 16; ++i) cg::vk_mem_import_written(v, &p, p.addr + i * 16, 4);
+    T_CHECK(v->import_ledger_stats.cap_hits);
+    T_CHECK(!cg::vk_mem_import_word_ready(v, alias, alias.addr + 128));
+    v->seq_submitted = v->import_cpu_done = 2;
+    v->desktop_import_ranges = false;
+    cg::vk_mem_import_written(v, &p, p.addr, 4);
+    T_EQ_U64(cg::vk_mem_import_writer(v, p.addr + 80, 4), 3);
+}
+
+#ifndef __PROSPERO__
+static void desktop_import_submit_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    CgCoreHost host{nullptr, nullptr, quiet};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED) {
+        puts("t_core_vk: desktop IMPORT submission skipped (no host import)");
+        be->destroy(v);
+        return;
+    }
+    const auto &p = v->pools[0];
+    const char *setting = getenv("CG_VK_IMPORT_RANGES");
+    T_CHECK(v->desktop_import_ranges == (setting && atoi(setting) != 0));
+    v->desktop_import_ranges = true;
+    const uint64_t word = A(0x4000);
+    uint8_t saved[4];
+    memcpy(saved, mem + 0x4000, sizeof saved);
+    for (uint64_t fence = 1; fence <= 2; ++fence) {
+        cg::vk_cmd_begin(v);
+        const uint64_t seq = v->seq_submitted + 1;
+        if (fence == 2) v->import_ledger_cap = 1;
+        cg::vkCmdFillBuffer(v->cur_cb, p.buf, word - p.addr, 4, (uint32_t)fence * 0x01010101);
+        cg::vk_mem_import_written(v, &p, word, 4);
+        T_EQ_U64(cg::vk_cmd_submit(v, fence, true), VK_SUCCESS);
+        T_EQ_U64(cg::vk_mem_import_writer(v, word, 4), seq);
+        T_EQ_U64(cg::vk_mem_import_writer(v, word + 4, 4), fence == 1 ? 0 : seq);
+        T_CHECK(cg::vk_mem_import_cpu(v, seq, cg::IMPORT_WAIT_ENCODE));
+        T_EQ_U64(mem[0x4000], fence);
+        T_CHECK(cg::vk_mem_import_word_ready(v, p, word));
+    }
+    be->destroy(v);
+    memcpy(mem + 0x4000, saved, sizeof saved);
+}
+#endif
+
 static void import_coarse_ledger_test() {
     auto holder = std::make_unique<cg::Vk>();
     auto *v = holder.get();
@@ -14666,6 +14746,7 @@ int main(int argc, char **argv) {
     writeback_capability_test();
     strict_writeback_pool_reindex_test();
     import_copy_coverage_test();
+    desktop_import_ranges_test();
 #ifndef __PROSPERO__
     command_slot_failure_test();
     if (!import_only) retirement_failure_test();
@@ -14715,6 +14796,7 @@ int main(int argc, char **argv) {
 #endif
     dynamic_emit_diff_test();
 #ifndef __PROSPERO__
+    desktop_import_submit_test();
     layout_failure_test(false);
     layout_failure_test(true);
 #endif

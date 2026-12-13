@@ -2195,7 +2195,7 @@ void vk_prof_end(Vk *v, VkPipelineStageFlags2 stage) {
 // (its parts') for the throttle once its last part is read
 static void cmd_harvest(Vk *v, uint64_t sdone) {
     // Part completion makes direct writes visible. Copied readbacks have a separate drain.
-    if (v->strict_import) v->import_cpu_done = std::max(v->import_cpu_done, sdone);
+    if (v->track_import_ranges()) v->import_cpu_done = std::max(v->import_cpu_done, sdone);
     for (;;) {
         Cmd *c = nullptr;
         for (Cmd &k : v->cmds)
@@ -2386,7 +2386,7 @@ static bool import_reserve(Vk *v, ImportRanges &ranges, size_t count) {
     const size_t capacity = std::max(count, 2 * ranges.capacity());
     const size_t fixed = import_ledger_fixed(v);
     const size_t growth = capacity * sizeof(CgRange);
-    if (v->coarse_ledger && fixed + v->import_ledger_bytes + growth > v->import_ledger_cap) {
+    if (v->limit_import_ranges() && fixed + v->import_ledger_bytes + growth > v->import_ledger_cap) {
         if (v->import_stats) ++v->import_ledger_stats.cap_hits;
         for (Cmd &cmd : v->cmds) {
             if (cmd.seq > v->import_cpu_done) continue;
@@ -2397,7 +2397,7 @@ static bool import_reserve(Vk *v, ImportRanges &ranges, size_t count) {
     }
     std::unique_ptr<CgRange[]> data(new (std::nothrow) CgRange[capacity]);
     if (!data) {
-        if (!v->coarse_ledger) std::abort();
+        if (!v->limit_import_ranges()) std::abort();
         if (v->import_stats) ++v->import_ledger_stats.cap_hits;
         return false;
     }
@@ -2512,7 +2512,7 @@ VkResult vk_cmd_submit(Vk *v, uint64_t fence, bool inline_part) {
     prof_write(v, c, 1);
     if (c.qp) vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c.qp, 1), c.timed = 1;
     c.seq = ++v->seq_submitted, c.last = fence != 0;
-    if (v->strict_import) {
+    if (v->track_import_ranges()) {
         import_seal_writes(v, c);
         // An unbounded address can also reach a registration whose backing is retiring.
         c.import_global_write = v->import_global_broad_seq == c.seq;
@@ -2629,7 +2629,8 @@ static void import_record_exact_range(Vk *v, uint64_t seq, uint64_t addr, uint64
         v->batch->import_count(IF_INTERVAL_MOVED, ranges.size());
     if (!import_reserve(v, ranges, ranges.size() + 1)) {
         // Publish coverage before discarding any part of the current ledger.
-        v->import_global_coarse_seq = seq;
+        if (v->strict_import) v->import_global_coarse_seq = seq;
+        else v->import_global_broad_seq = seq;
         v->import_word_pages = 0;
         ranges.clear();
         v->import_range_seq = 0;
@@ -2699,7 +2700,18 @@ void vk_mem_import_written(Vk *v, const PoolBuf *p, uint64_t addr, uint64_t size
     }
     writer = seq;
     if (!v->strict_import) {
-        invalidate_desktop_inputs(v, size || !p ? addr : p->addr, size || !p ? size : p->size);
+        if (!size && p) addr = p->addr, size = p->size;
+        if (v->desktop_import_ranges) {
+            // Keep CPU visibility separate from strict IMPORT image ownership.
+            if (!size || size > UINT64_MAX - addr ||
+                (p && (addr < p->addr || size > p->size || addr - p->addr > p->size - size))) {
+                v->import_global_broad_seq = seq;
+                size = 0;
+            } else if (v->import_global_broad_seq != seq) {
+                import_record_exact_range(v, seq, addr, size);
+            }
+        }
+        invalidate_desktop_inputs(v, addr, size);
         return;
     }
     if (p && !p->cpu_visible) return;
@@ -3019,6 +3031,11 @@ uint64_t vk_mem_import_writer(Vk *v, uint64_t addr, uint64_t size, const PoolBuf
         }
         return writer;
     }
+    if (v->desktop_import_ranges) {
+        if (v->import_write_seq <= v->import_cpu_done) return 0;
+        const uint64_t writer = import_exact_writer(v, addr, size, v->import_cpu_done);
+        return writer > v->import_cpu_done ? writer : 0;
+    }
     if (!v->import_direct_overlap) {
         const PoolBuf *p = pool_locate(v, addr, size);
         return p && p->kind != POOL_COPY ? std::max(p->import_write_seq, v->import_global_write_seq) : 0;
@@ -3034,7 +3051,8 @@ uint64_t vk_mem_import_writer(Vk *v, uint64_t addr, uint64_t size, const PoolBuf
 }
 
 bool vk_mem_import_word_ready(Vk *v, const PoolBuf &p, uint64_t addr) {
-    if (v->coarse_ledger) return vk_mem_import_writer(v, addr, 4, &p) <= v->import_cpu_done;
+    if (v->coarse_ledger || (!v->strict_import && v->desktop_import_ranges))
+        return vk_mem_import_writer(v, addr, 4, &p) <= v->import_cpu_done;
     if (p.import_write_seq <= v->import_cpu_done && v->import_global_write_seq <= v->import_cpu_done &&
         !v->import_direct_overlap) {
         if (v->strict_import && v->import_stats) ++v->import_ledger_stats.ready;
@@ -4203,6 +4221,14 @@ void vk_mem_import_stats_present(Vk *v, uint64_t present) {
         v->import_detile_mips = v->import_detile_bytes = v->import_detile_padded = v->import_detile_exact = 0;
     }
     if (present % 600) return;
+    if (!v->strict_import && v->desktop_import_ranges) {
+        const auto &s = v->import_ledger_stats;
+        vk_log(v, "core: import ranges frame=%llu sealed=%llu sort-ms=%.3f peak=%llu cap-hits=%llu cuts=%llu",
+               (unsigned long long)present, (unsigned long long)s.sealed, s.sort_ns / 1e6,
+               (unsigned long long)s.peak, (unsigned long long)s.cap_hits, (unsigned long long)s.cuts);
+        v->import_ledger_stats = {};
+        v->import_ledger_stats.peak = v->import_ledger_bytes + import_ledger_fixed(v);
+    }
     size_t at = 0;
     for (unsigned i = 0; i < IMPORT_WAIT_COUNT; ++i) {
         const ImportTiming t = v->import_cpu_stats[i];

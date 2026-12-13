@@ -705,6 +705,9 @@ struct Vk {
     ImportRanges import_merge_scratch;
     static constexpr size_t IMPORT_LEDGER_CAP = 3u << 20;
     bool coarse_ledger = false;
+    bool desktop_import_ranges = false;
+    bool track_import_ranges() const { return strict_import || desktop_import_ranges; }
+    bool limit_import_ranges() const { return strict_import ? coarse_ledger : desktop_import_ranges; }
     size_t import_ledger_bytes = 0;
     uint64_t import_exact_seq = 0, import_global_coarse_seq = 0;
     ImportPromotion import_promotions[128]{};

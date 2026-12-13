@@ -558,6 +558,15 @@ Its 600-frame memcpy caller table ranks sampled
 mutex time by native thread ID and guest return address. The caller amounts are sampled and
 bounded by the table's capacity. They are thread time and can overlap the renderer's wall time.
 
+Ordinary IMPORT uses pool and global dependencies by default. Set `CG_VK_IMPORT_RANGES=1`
+to track pending GPU writes by physical byte range. This can reduce CPU waits but increase
+frame-time variation under GPU load. CPU descriptor and index reads check the current
+recording and unretired submissions. Storage buffers use proven
+shader write ranges or the full bound view. Storage texels cover all writable views, or use a
+global dependency with `CG_VK_FAST_TEXEL_WRITES=0`. An unbounded write or pressure on the 3 MiB
+ledger budget covers the whole command part conservatively. With `CG_VK_IMPORT_STATS=1`
+the range counts, sort time, peak bytes, budget hits and cuts are reported every 600 presents.
+
 PS5 strict IMPORT uses coarse pool writer sequences by default. A periodically recorded exact probe
 promotes a pool when a read proves finer tracking could avoid a part cut. The earlier coarse sequence
 remains valid through its GPU completion. The ledger caps retained interval buffers and temporary

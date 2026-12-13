@@ -671,6 +671,8 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     mem_mode_pick(v, ex, &placedf);
     if (v->strict_import) retirement_timeout(v);
     v->coarse_ledger = v->strict_import && setting("CG_VK_COARSE_LEDGER", true);
+    v->desktop_import_ranges = !v->strict_import && v->mem_mode == CG_MEM_IMPORT &&
+                               setting("CG_VK_IMPORT_RANGES", false);
     v->dynamic_diff = setting("CG_VK_DYNAMIC_DIFF", true);
     v->barrier_elide = setting("CG_VK_BARRIER_ELIDE", true);
     v->scoped_barriers = setting("CG_VK_SCOPED_BARRIERS", true);

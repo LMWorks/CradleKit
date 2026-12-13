@@ -1503,7 +1503,7 @@ static int storage_from_inline(Enc &e, int ss, const CgShaderResource &res, VkDe
     if (e.v->observe_images) vk_img_observe(e.v, 1u << IMG_OBS_GPU, pb->addr + base, want);
     const auto &writes = vp->mirror_stage[slot];
     if (pb->kind != POOL_COPY && meta.writable) {
-        if (!e.v->strict_import) wr.import_writes.push_back(pb);
+        if (!e.v->track_import_ranges()) wr.import_writes.push_back(pb);
         else {
             const auto ranges = meta.write ? bounded_storage_write(writes, *meta.write, want) : std::span<const CgRange>{};
             if (ranges.empty()) {
@@ -2318,7 +2318,8 @@ static bool prepare_cpu_inputs(Enc &e, const VkProg *vp, bool graphics) {
         e.reset_pushed();
         e.import_descriptors_seq = v->seq_submitted;
     }
-    e.import_inputs_program = vp;
+    // Desktop compute inputs do not install a watch for later writes within this part.
+    e.import_inputs_program = !Strict && !graphics && v->desktop_import_ranges ? nullptr : vp;
     if (Strict || graphics)
         v->import_inputs_watch = watch_end > watch_begin ? CgRange{watch_begin, watch_end - watch_begin} : CgRange{};
     e.import_inputs_epoch = v->import_write_epoch;
@@ -2342,13 +2343,16 @@ static void shader_written(Enc &e, const Program *p, const VkProg *vp, int point
     const bool global = vp->mirror_global_writes && v->gpages, texel = vp->mirror_texel_writes;
     if (global) vk_mem_copy_global_written(v);
     if (v->mem_mode != CG_MEM_IMPORT || (!v->has_host_import && !v->has_placed)) return;
-    if (global || (texel && !Strict)) {
+    if (global || (texel && !Strict && (!v->desktop_import_ranges || !v->fast_texel_writes))) {
         vk_mem_import_written(v, nullptr);
         return;
     }
     const auto &pools = e.import_storage_writes[point];
-    if constexpr (Strict) {
-        if (texel) queue_texel_writes<true>(e, p, vp, dispatch);
+    if (Strict || v->desktop_import_ranges) {
+        if (texel) {
+            if constexpr (Strict) queue_texel_writes<true>(e, p, vp, dispatch);
+            else vk_mem_import_texel_written(v, -1);   // All writable views, including dynamic handles.
+        }
         const auto &ranges = e.import_storage_ranges[point];
         for (size_t i = 0; i < pools.size(); ++i)
             vk_mem_import_written(v, pools[i], ranges[i].addr, ranges[i].size, true);
@@ -2585,7 +2589,7 @@ int bind_set0(Enc &e, const VkProg *vp, VkPipelineBindPoint at, Writes &wr) {
         e.v->desktop_rebind_inputs && e.v->desktop_pushed_gen)
         e.reset_pushed();
     e.import_storage_writes[at == VK_PIPELINE_BIND_POINT_COMPUTE] = wr.import_writes;
-    if (e.v->strict_import) {
+    if (e.v->track_import_ranges()) {
         const int point = at == VK_PIPELINE_BIND_POINT_COMPUTE;
         e.import_storage_ranges[point] = wr.import_ranges;
         e.import_outputs[point].program = nullptr;

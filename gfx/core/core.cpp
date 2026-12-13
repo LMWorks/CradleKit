@@ -852,6 +852,12 @@ int cg_core_pool_add_prepared(CgCore *c, uint64_t addr, uint64_t size, uint32_t 
     c->pool_size[addr] = size;
     plat_mutex_unlock(&c->virt.lock);
     if (c->be) c->be->pool_add(c->be->self, addr, size, flags, prepared);
+    if (c->cfg.mem_mode == CG_MEM_IMPORT_STRICT && cg_core_fence_failed(c, 0)) {
+        plat_mutex_lock(&c->virt.lock);
+        c->pool_size.erase(addr);
+        plat_mutex_unlock(&c->virt.lock);
+        return 0;
+    }
     return 1;
 }
 size_t cg_core_pool_add_group(CgCore *c, const CgRange *ranges, size_t count, uint32_t flags) {

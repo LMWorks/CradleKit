@@ -7194,10 +7194,34 @@ void mem_modes() {
     if (!c) return;
     CgCoreMemInfo mi;
     cg_core_mem_info(c, &mi);
+    const bool host_import = device_ext(c, "VK_EXT_external_memory_host");
     int expect = auto_expect_import(c);
     T_EQ_U64(mi.mode, expect ? CG_MEM_IMPORT : CG_MEM_MIRROR);
     printf("t_core_vk: memory: AUTO is %s on this device\n", mi.mode == CG_MEM_IMPORT ? "import" : "mirror");
     cg_core_destroy(c);
+
+    // Explicit strict import must publish CPU access from the first pool and never fall back.
+    c = make_mem(CG_MEM_IMPORT_STRICT, 0, written);
+    T_CHECK((c != nullptr) == host_import);
+    if (c) {
+        T_CHECK(cg_core_import_access_enabled(c));
+        T_CHECK(cg_core_pool_add(c, A(0), MEM_BYTES, 1));
+        cg_core_mem_info(c, &mi);
+        T_EQ_U64(mi.mode, CG_MEM_IMPORT);
+        T_EQ_U64(mi.pools_imported, 1);
+        T_EQ_U64(mi.pools_placed + mi.pools_copied, 0);
+        T_CHECK(cg_core_may_access_import(c, A(0), 4));
+        int uploads = 0;
+        T_CHECK(round_trip(c, mem, &uploads));
+        T_EQ_U64(uploads, 0);
+        cg_core_pool_remove(c, A(0));
+        T_CHECK(!cg_core_may_access_import(c, A(0), 4));
+        T_CHECK(!cg_core_pool_add(c, UINT64_MAX - 15, 32, 1));
+        T_CHECK(cg_core_fence_failed(c, 0));
+        cg_core_mem_info(c, &mi);
+        T_EQ_U64(mi.pools_copied, 0);
+        cg_core_destroy(c);
+    }
 
     // MIRROR asked for (the override): a copy; the CPU's writes go up, the GPU's come back through the readbacks
     c = make_mem(CG_MEM_MIRROR, 0, written);
@@ -7213,6 +7237,7 @@ void mem_modes() {
 
     // IMPORT asked for: heap memory (not the platform's) is imported, never placed
     c = make_mem(CG_MEM_IMPORT, 0, written);
+    T_CHECK(!cg_core_import_access_enabled(c));
     cg_core_mem_info(c, &mi);
     if (mi.mode != CG_MEM_IMPORT) {
         printf("t_core_vk: memory: no import on this device (mirror taken)\n");
@@ -7272,15 +7297,19 @@ void mem_modes() {
     memset(g, 0x22, PN);
     uint64_t pg[8];
     watch_drain(at, PN);   // (the watch armed over all of it)
-    for (int no_placed = 0; no_placed < 2; no_placed++) {
+    for (int policy = 0; policy < (host_import ? 3 : 2); ++policy) {
+        const bool strict = policy == 2;
         watch_drain(at, PN);   // (every page armed, read-only, when the pool comes: an import must still see GPU writes)
-        c = make_mem(CG_MEM_IMPORT, no_placed, watched_written);
-        cg_core_pool_add(c, at, PN, 1);
+        c = make_mem(strict ? CG_MEM_IMPORT_STRICT : CG_MEM_IMPORT, policy == 1, watched_written);
+        T_CHECK(c != nullptr);
+        if (!c) continue;
+        T_CHECK(cg_core_pool_add(c, at, PN, 1));
         cg_core_mem_info(c, &mi);
 #ifdef __APPLE__
-        if (device_ext(c, "VK_EXT_map_memory_placed")) T_EQ_U64(mi.pools_placed, no_placed ? 0 : 1);
+        if (device_ext(c, "VK_EXT_map_memory_placed")) T_EQ_U64(mi.pools_placed, policy == 0 ? 1 : 0);
 #endif
         T_EQ_U64(mi.pools_placed + mi.pools_imported, 1);
+        T_EQ_U64(cg_core_may_access_import(c, at, 4), strict);
         T_EQ_U64(g[PN - 1], 0x22);   // (the bytes moved into the placed memory)
         T_EQ_U64(round_trip(c, g, &up), 1);   // (the image test needs the watch to see the CPU's writes)
         T_EQ_U64(up, 0);

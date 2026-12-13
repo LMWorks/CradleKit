@@ -28,6 +28,9 @@ GfxStats gfx_stats(void) {
 }
 
 // The Vulkan back end, when it is linked, sets this from a constructor.
+#ifdef __APPLE__
+void (*gfx_vulkan_configure_import)(void);
+#endif
 const GfxBackend *gfx_vulkan_backend_ptr;
 #if defined(_WIN32) && defined(__x86_64__)
 void (*gfx_vulkan_native_sample_enable)(void);

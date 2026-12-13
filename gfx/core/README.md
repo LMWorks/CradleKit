@@ -479,7 +479,18 @@ with all four host and device bits) and lavapipe (a CPU device, one such heap) t
 (`CgCoreConfig.mem_no_placed`) keeps IMPORT to host-pointer imports. The core's start line names the mode and why;
 `cg_core_mem_info` gives it and the pools by kind.
 
-PS5 uses ordinary host-pointer IMPORT for CPU-visible buffer pools. Texture-only pools can remain
+On macOS, set `CORE_MEM=strict` before guest boot to request `CG_MEM_IMPORT_STRICT`.
+The HOS loader installs ordered guest memcpy and texel access before loading modules.
+The backend uses host-pointer imports only, including on devices that support placed maps.
+It requires `VK_EXT_external_memory_host` and stops submission if an eligible pool cannot
+be imported or its GPU address cannot be published. Texture-only and GPU-only pools remain
+eligible for their usual backing. The effective mode is `CG_MEM_IMPORT`;
+`cg_core_import_access_enabled` distinguishes strict access. Core callers must order guest
+CPU accesses through the import callbacks. Submission runs inline by default on macOS.
+`CG_VK_ASYNC_IMPORT_PARTS=1` enables asynchronous submission of recorded command buffers.
+Automatic selection and `CORE_MEM=import` retain ordinary IMPORT with fallback.
+
+PS5 uses strict host-pointer IMPORT for CPU-visible buffer pools. Texture-only pools can remain
 image storage, and GPU-only pools retain device storage. The VM checks the pool payload and its
 aligned host span before RADV binds its pages. A failed eligible import stops submission and
 logs the range and cause.

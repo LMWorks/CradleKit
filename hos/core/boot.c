@@ -362,6 +362,10 @@ int rt_window_start(void) {
 }
 
 void rt_boot(void) {
+#ifdef __APPLE__
+    // Settings are final. Install guest overrides before the loader resolves imports.
+    if (gfx_vulkan_configure_import) gfx_vulkan_configure_import();
+#endif
     // The window library is set up here, before the game's thread exists, so the graphics core finds it ready and the
     // player's close ends the process (window_closed); the core's own cio_window_init then returns this one's result.
     // macOS runs AppKit, and with it SDL's video and the window's events, on the process's main thread only: the boot

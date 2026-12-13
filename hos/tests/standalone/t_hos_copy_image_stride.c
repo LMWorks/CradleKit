@@ -30,12 +30,17 @@ void nvnp_nvnCommandBufferCopyBufferToTexture(Cpu *c);
 void nvnp_nvnTextureReadTexelsStrided(Cpu *c);
 extern CgCore *gfx_core_current(void);
 
-int main(void) {
+int main(int argc, char **argv) {
+    const char *mode = argc == 2 ? argv[1] : "mirror";
     cfg_set("CORE_DEVICE", "vulkan");
     cfg_set("CORE_WINDOW", "0");
-    cfg_set("CORE_MEM", "mirror");
+    cfg_set("CORE_MEM", mode);
     cfg_set("CORE_MANIFEST", "0");
     cfg_set("CORE_PREBUILD", "0");
+#ifdef __APPLE__
+    T_CHECK(gfx_vulkan_configure_import != NULL);
+    if (gfx_vulkan_configure_import) gfx_vulkan_configure_import();
+#endif
     const GfxBackend *b = gfx_backend();
     static uint8_t bytes[4 * 4096] __attribute__((aligned(4096)));
     static uint8_t control[4096] __attribute__((aligned(8)));
@@ -50,6 +55,12 @@ int main(void) {
         return 1;
     }
 
+#ifdef __APPLE__
+    const int strict = !strcmp(mode, "strict");
+    T_EQ_U64(b->guest_memcpy != NULL, strict);
+    T_EQ_U64(cg_core_import_access_enabled(core), strict);
+    T_EQ_U64(cg_core_may_access_import(core, (uintptr_t)bytes, 4), strict);
+#endif
     memset(bytes, 0x11, 64);
     memset(bytes + 64, 0x22, 64);
     memset(bytes + 4096, 0x33, 64);
@@ -97,6 +108,7 @@ int main(void) {
     nvnp_nvnCommandBufferFinalize(&cpu);
     cpu.x[0] = (uintptr_t)&pool;
     nvnp_nvnMemoryPoolFinalize(&cpu);
+    T_CHECK(!cg_core_may_access_import(core, (uintptr_t)bytes, 4));
     b->exit_release();
     return T_DONE();
 }

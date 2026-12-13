@@ -286,7 +286,8 @@ static void mem_mode_pick(Vk *v, const std::vector<VkExtensionProperties> &ex, V
     v->has_host_import = has_ext(ex, "VK_EXT_external_memory_host");
 #ifdef __APPLE__
     VkPhysicalDeviceMapMemoryPlacedFeaturesEXT pl = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
-    if (!v->cfg->mem_no_placed && has_ext(ex, "VK_EXT_map_memory_placed") && has_ext(ex, "VK_KHR_map_memory2")) {
+    if (want != CG_MEM_IMPORT_STRICT && !v->cfg->mem_no_placed &&
+        has_ext(ex, "VK_EXT_map_memory_placed") && has_ext(ex, "VK_KHR_map_memory2")) {
         VkPhysicalDeviceFeatures2 q = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &pl};
         vkGetPhysicalDeviceFeatures2(v->pd, &q);
         v->has_placed = pl.memoryMapPlaced && pl.memoryUnmapReserve;
@@ -304,7 +305,14 @@ static void mem_mode_pick(Vk *v, const std::vector<VkExtensionProperties> &ex, V
     v->incremental_writeback = true;
     why = "PS5 guest backing";
 #else
-    if (want == CG_MEM_IMPORT && !can) want = CG_MEM_MIRROR, why = "import asked for: the device has no import or placed maps";
+    if (want == CG_MEM_IMPORT_STRICT) {
+        want = CG_MEM_IMPORT;
+        v->strict_import = v->incremental_writeback = true;
+        why = "strict host-pointer import requested";
+    } else if (want == CG_MEM_IMPORT && !can) {
+        want = CG_MEM_MIRROR;
+        why = "import asked for: the device has no import or placed maps";
+    }
 #endif
     if (want != CG_MEM_IMPORT) {
         want = CG_MEM_MIRROR;
@@ -856,12 +864,11 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
         v->unmap2 = (PFN_vkUnmapMemory2KHR)vkGetDeviceProcAddr(v->dev, "vkUnmapMemory2KHR");
     }
     v->has_host_import = v->has_host_import && v->host_props;
-#ifdef __PROSPERO__
-    if (!v->has_host_import) {
-        vk_log(v, "core: PS5 requires VK_EXT_external_memory_host");
+    if (v->strict_import && !v->has_host_import) {
+        *why = "strict IMPORT requires VK_EXT_external_memory_host";
+        vk_log(v, "core: %s", *why);
         return 0;
     }
-#endif
     v->has_placed = v->has_placed && v->map2 && v->unmap2;
     v->nan_guard_blend = !!(translation.policy & TRANSLATE_MASK_NAN_GUARD);
     // the throttle's pass count (vk_execute): Metal's watchdog only; elsewhere a batch of 68+ passes is an ordinary

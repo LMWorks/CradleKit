@@ -838,6 +838,7 @@ static const char *mem_mode_name(int mode) {
     switch (mode) {
     case CG_MEM_AUTO: return "auto";
     case CG_MEM_IMPORT: return "import";
+    case CG_MEM_IMPORT_STRICT: return "strict";
     case CG_MEM_SHADOW: return "shadow";
     default: return "mirror";
     }
@@ -992,14 +993,12 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
     }
     const bool eligible = p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT;
     bool backed = p.buf || (!was_prepared && eligible && (back_placed(v, p) || back_imported(v, p)));
-#ifdef __PROSPERO__
-    if (eligible && !backed) {
+    if (v->strict_import && eligible && !backed) {
         vk_log(v, "core: import pool [%#llx,+%#llx) failed: %s", (unsigned long long)addr,
                (unsigned long long)size, p.import_rejection ? p.import_rejection : "missing backing");
         vk_sync_failed(v, VK_ERROR_INITIALIZATION_FAILED, "pool import");
         return;
     }
-#endif
     if (backed) p.need_full = 0;
     size_t i = 0;
     while (i < v->pools.size() && v->pools[i].addr < addr) i++;
@@ -1034,16 +1033,16 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
     const bool uploaded = was_prepared && p.kind == POOL_COPY;
     if (backed && !pool_publish(v, v->pools[i], uploaded)) {
         PoolBuf &q = v->pools[i];
-#ifdef __PROSPERO__
-        vk_log(v, "core: import pool [%#llx,+%#llx) could not publish its GPU address",
-               (unsigned long long)addr, (unsigned long long)size);
-        if (!vk_submit_terminal(v)) {
-            pool_release(v, q);
-            v->pools.erase(v->pools.begin() + i);
+        if (v->strict_import) {
+            vk_log(v, "core: import pool [%#llx,+%#llx) could not publish its GPU address",
+                   (unsigned long long)addr, (unsigned long long)size);
+            if (!vk_submit_terminal(v)) {
+                pool_release(v, q);
+                v->pools.erase(v->pools.begin() + i);
+            }
+            vk_sync_failed(v, VK_ERROR_INITIALIZATION_FAILED, "pool import publication");
+            return;
         }
-        vk_sync_failed(v, VK_ERROR_INITIALIZATION_FAILED, "pool import publication");
-        return;
-#else
         if (vk_submit_terminal(v)) return;
         pool_release(v, q);
         q.kind = POOL_COPY;
@@ -1052,7 +1051,6 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
         q.lo = q.hi = 0;
         q.import_rejection = "page-table-allocation";
         backed = 0;
-#endif
     }
     if (backed && uploaded) ++v->mirror_pool_epoch;
     if (backed && p.kind == POOL_IMPORTED) {

@@ -293,6 +293,7 @@ typedef enum CgMemMode {
                        // taken as MIRROR)
     CG_MEM_IMPORT,     // the guest pages themselves are the pool's memory (placed maps or host-pointer imports): no
                        // buffer uploads; images over written pages are still uploaded again
+    CG_MEM_IMPORT_STRICT, // Require host-pointer imports and ordered CPU access. Reports CG_MEM_IMPORT when active.
 } CgMemMode;
 
 typedef struct CgCoreHost {

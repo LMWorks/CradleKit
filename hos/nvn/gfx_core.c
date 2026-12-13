@@ -15,7 +15,7 @@
 // or programs (skip draw states), CORE_PREBUILD=0 (disable background prebuild), CORE_PREBUILD=opening
 // (prebuild entries first used before CORE_PREBUILD_UNTIL_S), CORE_OBJECT_CACHE=0 (no shader object binaries),
 // CORE_MEM=mirror|import (the memory mode, gfx/core/README.md "Memory"; default auto: import on unified memory, for the
-// A/B), CORE_MEM_PLACED=0 (import: host-pointer imports only, no placed maps),
+// A/B), CORE_MEM=strict (macOS guest boot, ordered host-pointer imports), CORE_MEM_PLACED=0 (import: host-pointer imports only, no placed maps),
 // CORE_LOG_EVERY=<frames> (the core's counter line), CORE_DUMP_FRAME=<n> and CORE_DUMP_DIR=<dir> (the passes of frame
 // n as images, cradlegfx/core.h), CORE_OCCLUSION=0 (samples-passed reports say 2^20 again instead of the GPU's count).
 // CORE_FENCE_STALL_MS=<positive ms> (PS5, 2000 by default): GPU fence wait budget without completion progress.
@@ -54,7 +54,7 @@
 #include "nvn2_c0.h"
 #include "gfx_c0.h"
 
-#if defined(__PROSPERO__) || defined(HOS_TEST_IMPORT_ACCESS)
+#if defined(__PROSPERO__) || defined(HOS_TEST_IMPORT_ACCESS) || defined(__APPLE__)
 static int import_stats_enabled;
 #else
 static const int import_stats_enabled;
@@ -205,6 +205,9 @@ static CgCore *core_acquire(int create) {
         const char *mem = cfg_get("CORE_MEM");
         cc.mem_mode = mem && !strcmp(mem, "mirror") ? CG_MEM_MIRROR : mem && !strcmp(mem, "import") ? CG_MEM_IMPORT : CG_MEM_AUTO;
         cc.mem_no_placed = setting_off("CORE_MEM_PLACED");
+#ifdef __APPLE__
+        if (import_access == IMPORT_PENDING && !device_none) cc.mem_mode = CG_MEM_IMPORT_STRICT;
+#endif
 #endif
         const char *gap = cfg_value("CORE_SPAN_GAP_MB");
         char *end;
@@ -2109,9 +2112,9 @@ static int core_pool_init(pool_t *p) {
         }
         if (mode == CG_MEM_IMPORT && !(prepared = cg_core_pool_prepare(c, (uint64_t)(uintptr_t)p->mem, p->size, flags))) {
             submit_lock(__func__);
-            cg_core_pool_add_flags(c, (uint64_t)(uintptr_t)p->mem, p->size, flags);
+            int added = cg_core_pool_add_flags(c, (uint64_t)(uintptr_t)p->mem, p->size, flags);
             submit_release(__func__);
-            return 1;
+            return added;
         }
     }
     // Queued, as the game's movie threads make pools every frame while a submit holds the lock; its finalize, the next
@@ -3219,9 +3222,12 @@ static void core_native_sample_enable(void) {
 }
 #endif
 
-__attribute__((constructor)) static void core_install(void) {
-    gfx_vulkan_backend_ptr = &gfx_core_backend;
-#if defined(__PROSPERO__) || defined(HOS_TEST_IMPORT_ACCESS)
+#if defined(__PROSPERO__) || defined(HOS_TEST_IMPORT_ACCESS) || defined(__APPLE__)
+static void core_install_import(void) {
+#if defined(__APPLE__) && !defined(HOS_TEST_IMPORT_ACCESS)
+    const char *mem = cfg_get("CORE_MEM");
+    if (!mem || strcmp(mem, "strict")) return;
+#endif
     const char *stats = getenv("CG_VK_IMPORT_STATS");
     import_stats_enabled = stats && !strcmp(stats, "1");
     static GfxBackend ordered;
@@ -3232,6 +3238,15 @@ __attribute__((constructor)) static void core_install(void) {
     gfx_vulkan_backend_ptr = &ordered;
     nvn_install_import_memcpy();
     import_access = IMPORT_PENDING;
+}
+#endif
+
+__attribute__((constructor)) static void core_install(void) {
+    gfx_vulkan_backend_ptr = &gfx_core_backend;
+#if defined(__PROSPERO__) || defined(HOS_TEST_IMPORT_ACCESS)
+    core_install_import();
+#elif defined(__APPLE__)
+    gfx_vulkan_configure_import = core_install_import;
 #endif
 #if defined(_WIN32) && defined(__x86_64__)
     gfx_vulkan_native_sample_enable = core_native_sample_enable;

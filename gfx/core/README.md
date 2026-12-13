@@ -1100,6 +1100,9 @@ reports, sets the translator's `no_geometry_stages` and takes the emulation; `Cg
   emulated draw's storing draw made with the state at it, then one barrier, every draw's dispatch (with its state),
   one barrier, and the bound state as it was. The pass then makes only their third step, unbroken; a draw not made
   there (or after a mid-batch flush or a split, whose staging bytes are no longer the part's) goes the per-draw way.
+  Both import modes can use this path with outstanding buffer writes if the CPU inputs are independent of them.
+  Indexed draws then require CPU-visible imported indices with no pending writer or recorded readback for their
+  range. Pool-level tracking may conservatively reject disjoint indices in the same pool.
 - Not yet (counted as skipped draws and `gs_skipped`): instanced and indirect draws, indices only the GPU has (a
   version in scratch), more than 64 MiB of B0 or B2.
 - Counters: `gs_draws`, `gs_primitives`, `gs_skipped` (the log line's "geometry emulated"), `gs_batched` (of

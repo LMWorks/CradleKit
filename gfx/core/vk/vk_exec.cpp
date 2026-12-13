@@ -3171,9 +3171,15 @@ int gs_prestep(Enc &e, const std::vector<Item> &items, size_t begin, const Pass 
     submit_count(SM_GS_PRESTEP_SCANNED);
     Vk *v = e.v;
     const bool imports = v->mem_mode == CG_MEM_IMPORT && (v->has_host_import || v->has_placed);
-    if (v->import_geometry_pending() ||
-        (imports && v->import_write_seq > v->import_cpu_done) ||
-        v->readback_recording_seq > v->seq_submitted) return 0;
+    const bool pending = imports && v->import_write_seq > v->import_cpu_done;
+    if (v->import_geometry_pending() || v->readback_recording_seq > v->seq_submitted ||
+        (pending && v->virt)) return 0;
+    // A pending import write need not cover this pass. Only precompute draws whose CPU inputs
+    // are independent of it. GPU vertex reads stay after the pass-entry barrier.
+    auto unsafe = [&](const VkProg *set) {
+        return shader_may_write_guest(v, set) ||
+               (pending && set && (set->cpu_buffer_inputs || set->has_storage_image_writes));
+    };
     const uint32_t pi = items[begin].pass;
     size_t end = begin + 1;
     bool any = false;
@@ -3195,13 +3201,24 @@ int gs_prestep(Enc &e, const std::vector<Item> &items, size_t begin, const Pass 
             // Prestepping could fetch indices or descriptors before an earlier draw writes them.
             if (!programs_ready(e.b->progs, p, must_draw(e)) || !p->be) return 0;
             const auto *vp = static_cast<const VkProg *>(p->be);
+            if (pending && !p->texel_slots.empty()) return 0;
             const VkProg *sets[] = {vp, vp->mesh, vp->pull};
             for (const VkProg *set : sets)
-                if (shader_may_write_guest(v, set)) return 0;
+                if (unsafe(set)) return 0;
             for (int t = 0; t < 5; ++t)
                 for (const VkProg *set : {vp->topo[t], vp->emu_cs[t]})
-                    if (shader_may_write_guest(v, set)) return 0;
+                    if (unsafe(set)) return 0;
             checked_program = prog;
+        }
+        if (pending && p && p->emulated && h->op == CG_REC_DRAW_IDX) {
+            const auto *d = (const CgRecDrawIdx *)(h + 1);
+            if (d->count <= 0 || (unsigned)d->index_type > 2) return 0;
+            const uint64_t bytes = (uint64_t)d->count << d->index_type;
+            if (bytes > UINT64_MAX - d->ibuf) return 0;
+            const PoolBuf *pb = vk_mem_find(v, d->ibuf, bytes);
+            if (!pb || !pb->cpu_visible || pb->kind == POOL_COPY ||
+                vk_mem_import_writer(v, d->ibuf, bytes, pb) > v->import_cpu_done ||
+                vk_mem_readback_recording(v, d->ibuf, bytes)) return 0;
         }
         any |= direct && p && p->emulated;
     }

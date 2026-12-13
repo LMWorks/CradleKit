@@ -1267,9 +1267,14 @@ int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws, int st
     const bool shader_indices = import_indices == 4;
     const bool dropped_readback = import_indices == 5, texel_indices = import_indices == 6;
     const bool direct_backend = dropped_readback || texel_indices || fail_reopen || cold_mirror;
-    const bool copy_indices = import_indices >= 3;
+    // 7: disjoint in the same pool. 8: strict overlap. 9/10: different pool (strict/ordinary).
+    const bool strict_indices = import_indices == 8 || import_indices == 9;
+    const bool other_pool = import_indices == 9 || import_indices == 10;
+    const bool disjoint = import_indices == 7 || other_pool;
+    const bool copy_indices = import_indices >= 3 && import_indices <= 6;
     if (import_indices || direct_backend)
         cfg.mem_mode = shader_indices || direct_backend ? CG_MEM_MIRROR : CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    if (strict_indices) cfg.mem_mode = CG_MEM_IMPORT_STRICT;
     const uint64_t VB = 3 << 20, IB = VB + (import_indices ? 65536 : 4096);
     CgCoreHost hst = {nullptr, written, quiet};
     const char *why = "";
@@ -1347,7 +1352,7 @@ int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws, int st
     const float vtx[5][4] = {{0, 0, 0, 1}, {0, -1, 0, 1}, {1, -1, 0, 1}, {0, 1, 0, 1}, {1, 1, 0, 1}};
     memcpy(mem + VB, vtx, sizeof vtx);
     const uint16_t idx[4] = {0, 1, 2, 3};
-    if (!import_indices) memcpy(mem + IB, idx, sizeof idx);
+    if (!import_indices || disjoint) memcpy(mem + IB, idx, sizeof idx);
     const uint64_t index = IB + (texel_indices ? 4096 : 0);
     if (shader_indices || texel_indices) memcpy(mem + index + 4, idx + 2, 4);
     if (dropped_readback) memcpy(mem + IB + 4096, idx, sizeof idx);
@@ -1408,7 +1413,9 @@ int geometry(int emulate, int pipelines, uint8_t *px, uint64_t *gs_draws, int st
         r.start();
     } else if (import_indices) {
         auto *update = r.put<CgRecUpdate>(CG_REC_UPDATE, sizeof idx);
-        update->dst = A(IB), update->size = sizeof idx;
+        // Both import modes may track writes at pool granularity.
+        const uint64_t base = other_pool ? VB : IB;
+        update->dst = A(base + (disjoint ? 4096 : 0)), update->size = sizeof idx;
         memcpy(update + 1, idx, sizeof idx);
         if (import_indices == 2) {
             T_CHECK(submit_nowait(c));
@@ -1830,7 +1837,7 @@ void geometry_tests(int pipelines) {
         T_EQ_U64(b_single, 0);
         T_CHECK(memcmp(single, emul, sizeof emul) == 0);
     }
-    for (int producer : {1, 2}) {
+    for (int producer : {1, 2, 7, 8, 9, 10}) {
         static uint8_t imported[64 * 256];
         uint64_t draws = 0, prep = 0;
         if (!geometry(1, pipelines, imported, &draws, 0, nullptr, 0, nullptr, &prep, producer)) {
@@ -1838,7 +1845,9 @@ void geometry_tests(int pipelines) {
             break;
         }
         T_EQ_U64(draws, 2);
-        T_EQ_U64(prep, 0);
+        const char *ranges = getenv("CG_VK_IMPORT_RANGES");
+        const bool independent = producer == 9 || producer == 10 || (producer == 7 && ranges && atoi(ranges));
+        T_EQ_U64(prep, independent ? 2 : 0);
         T_CHECK(memcmp(imported, emul, sizeof imported) == 0);
     }
     {

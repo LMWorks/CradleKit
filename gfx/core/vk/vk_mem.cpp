@@ -3835,6 +3835,8 @@ static void readbacks_retire(Vk *v, VkBuffer buffer, uint64_t done) {
 // A readback queued: the guest's bytes at dst now (the batch is being recorded) kept with it
 static void rb_push(Vk *v, uint64_t dst, uint64_t size, uint64_t fence, void *map, uint32_t fill, int is_fill,
                     VkBuffer dst_buffer) {
+    // A copied write can overlap a texture already uploaded by the eager sweep.
+    if (v->strict_import) v->import_images_pending |= vk_img_mark_storage(v, dst, size, TEX_GPU_WRITE);
     if (v->trace_loss && v->cur_cb) v->recording.readbacks++;
     ReadbackOwner owner(v);
     // (recorded into the part being recorded: due when that part is done, the seq_tl value its submit signals)

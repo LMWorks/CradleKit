@@ -6215,7 +6215,9 @@ static void encode_batch_impl(Enc &e) {
             if (op == CG_REC_BARRIER) e.cs_game = 1;
             else if (op != CG_REC_DISPATCH && !(it.kind == IT_REC && op < CG_REC_DRAW)) barrier(e), e.cs_open = 0;
         }
-        if constexpr (Strict) if (v->import_images_pending && it.kind == IT_REC) {
+        // A pending readback can replace a handle even when every texture is ready.
+        if constexpr (Strict) if (it.kind == IT_REC &&
+            (v->import_images_pending || __atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE))) {
             const uint32_t op = it.rec->op;
             const bool draw = e.in_pass && (op == CG_REC_DRAW || op == CG_REC_DRAW_IDX ||
                                             op == CG_REC_DRAW_IDX_IND || op == CG_REC_DRAW_INDIRECT);

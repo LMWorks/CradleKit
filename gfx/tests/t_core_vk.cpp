@@ -4810,7 +4810,7 @@ void import_storage_bank_preflight_test() {
     be->destroy(v);
 }
 
-void import_handle_readback_test() {
+void import_handle_readback_test(bool eager) {
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
     const CgCoreHost host{nullptr, nullptr, quiet};
@@ -4826,6 +4826,7 @@ void import_handle_readback_test() {
         return;
     }
     v->strict_import = v->coarse_ledger = v->import_stats = true;
+    v->eager_ready_images = eager;
     cg::ProgramsConfig pc{};
     pc.sync = 1, pc.build = be->program_build, pc.release = be->program_release, pc.be_self = v;
     auto *programs = cg::programs_new(pc);
@@ -4896,9 +4897,9 @@ void import_handle_readback_test() {
     cg::vkCmdDraw = real_draw;
     T_EQ_U64(draws, 3);
     T_EQ_U64(skipped, 0);
-    T_EQ_U64(stats.import_frame[cg::IF_VIEW_CHECKS], 3);
+    T_EQ_U64(stats.import_frame[cg::IF_VIEW_CHECKS], eager ? 1 : 3);
     T_EQ_U64(stats.import_frame[cg::IF_VIEW_UNKNOWN], 1);
-    T_EQ_U64(stats.import_frame[cg::IF_VIEW_DIRTY], 1);
+    T_EQ_U64(stats.import_frame[cg::IF_VIEW_DIRTY], eager ? 0 : 1);
     T_EQ_U64(stats.import_frame[cg::IF_IMAGE_CUTS], 1);
     const CgRegion pixel{32, 32, 0, 1, 1, 1};
     uint8_t rgba[4]{};
@@ -4929,6 +4930,7 @@ void import_clean_views_same_part_write_test() {
     }
     v->strict_import = v->import_stats = true;
     v->coarse_ledger = false;
+    v->eager_ready_images = false;  // Keep a deferred view for preflight.
     cg::ProgramsConfig pc{};
     pc.sync = 1, pc.build = be->program_build, pc.release = be->program_release, pc.be_self = v;
     auto *programs = cg::programs_new(pc);
@@ -8623,6 +8625,7 @@ void import_shader_image_gap_test() {
         return;
     }
     v->strict_import = true;
+    v->coarse_ledger = false;  // Check exact byte ranges.
     const auto *pool = &v->pools[0];
     auto write = [&](uint64_t addr) { cg::vk_mem_import_written(v, pool, addr, 4, true); };
     auto *first = [&] {
@@ -9022,7 +9025,7 @@ void import_tiled_image_refresh_test() {
     be->destroy(v);
 }
 
-void import_texture_consumer_test() {
+void import_texture_consumer_test(bool eager) {
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN;
     cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
@@ -9039,6 +9042,7 @@ void import_texture_consumer_test() {
         return;
     }
     v->strict_import = v->incremental_writeback = true;
+    v->eager_ready_images = eager;
     auto d = image(), unused = d;
     unused.addr += 65536;
     memset(mem + IMG_OFF, 0x17, d.size);
@@ -9056,13 +9060,15 @@ void import_texture_consumer_test() {
     auto *im = v->pool_img[12], *other = v->pool_img[13];
     T_CHECK(im && other);
     if (im && other) {
-        T_CHECK(im->dirty == 2 && other->dirty == 2);
+        const int initial = eager ? 0 : 2;
+        T_CHECK(im->dirty == initial && other->dirty == initial);
         T_CHECK(v->pool_unready.empty());
-        T_CHECK(v->import_geometry_pending());  // no unretired GPU writer is needed to defer the pre-step
+        T_CHECK(!!v->import_geometry_pending() == !eager);
         memset(mem + IMG_OFF + 65536, 0x72, unused.size / 2);
         cg::vk_mem_readback_fill(v, d.addr, 4, 0x42424242, batch.fence);
+        T_CHECK(im->dirty && v->import_images_pending);
         cg::vk_pool_sync(v, v->cur_cb, bt, &selected);
-        T_CHECK(!im->dirty && other->dirty == 2);
+        T_CHECK(!im->dirty && other->dirty == initial);
         T_EQ_U64(v->seq_submitted, 1);  // finish the readback in the part that produced it
     }
     T_EQ_U64(cg::vk_cmd_submit(v, batch.fence, true), VK_SUCCESS);
@@ -11142,6 +11148,7 @@ void import_texel_refresh_test() {
         return;
     }
     v->strict_import = true;
+    v->coarse_ledger = false;  // Check exact byte ranges.
     cg::ProgramsConfig pc{};
     pc.sync = 1, pc.build = be->program_build, pc.release = be->program_release, pc.be_self = v;
     auto *programs = cg::programs_new(pc);
@@ -14841,14 +14848,14 @@ int main(int argc, char **argv) {
         import_shader_image_gap_test();
         import_ordered_image_copy_test();
         import_tiled_image_refresh_test();
-        import_texture_consumer_test();
+        for (bool eager : {false, true}) import_texture_consumer_test(eager);
         uint8_t pixels[64 * 64 * 4];
         uint64_t passes, splits;
         handles_case(0, 0, pixels, &passes, &splits, true);
         import_storage_bank_preflight_test();
         import_descriptor_coverage_test();
         import_set0_banks_test();
-        import_handle_readback_test();
+        for (bool eager : {false, true}) import_handle_readback_test(eager);
         import_clean_views_same_part_write_test();
         import_eager_ready_sweep_test();
         import_fast_texel_writes_test();
@@ -15036,9 +15043,9 @@ int main(int argc, char **argv) {
     import_shader_image_gap_test();
     import_ordered_image_copy_test();
     import_tiled_image_refresh_test();
-    import_texture_consumer_test();
+    for (bool eager : {false, true}) import_texture_consumer_test(eager);
     import_descriptor_coverage_test();
-    import_handle_readback_test();
+    for (bool eager : {false, true}) import_handle_readback_test(eager);
     import_bc_writeback_full_extent_test();
     import_pending_and_merge_rearm_test();
     import_alias_owner_authority_test();

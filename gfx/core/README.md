@@ -457,6 +457,12 @@ that does not fit (above), and the pool stays without one, its images still foll
 buffer's device address enters the guest page table only after the GPU finished the work submitted before (KosmicKrisp
 gives a command buffer the residency set of its submission time, without buffers made since).
 
+MIRROR and IMPORT pools that use device-local copies share one initial-upload staging buffer per device.
+It grows on demand up to 16 MiB. Each copy still waits for its standalone fence before the next chunk or pool
+can overwrite those bytes. This keeps initial uploads independent of the frame staging ring. A failed device-local
+pool allocation releases the idle buffer before retrying. Set `CG_VK_REUSE_POOL_UPLOAD=0` to allocate and free
+the staging buffer for each pool. Direct imports and placed mappings do not use it.
+
 `CG_MEM_AUTO` (the default) takes IMPORT on a unified-memory device that can import, MIRROR otherwise. Unified memory:
 the device type is `INTEGRATED_GPU`, or the device has a single memory heap, device-local, with a memory type that is
 `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`. Can import: `VK_EXT_external_memory_host`, or (macOS)

@@ -11908,6 +11908,46 @@ void page_table_retirement_test() {
     be->destroy(v);
 }
 
+void pool_upload_reuse_test(bool reuse) {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
+    CgCoreHost host = {nullptr, sparse_pages, quiet};
+    const char *why = "";
+    auto *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be != nullptr);
+    if (!be) return;
+    auto *v = (cg::Vk *)be->self;
+    v->reuse_pool_upload = reuse;
+    constexpr unsigned stride = 64 << 10;
+    const unsigned sizes[] = {4096, stride, 8192, stride};
+    VkBuffer buffers[4]{}, large = VK_NULL_HANDLE;
+    for (unsigned i = 0; i < 4; ++i) {
+        memset(mem + i * stride, 0x30 + i, sizes[i]);
+        be->pool_add(v, A(i * stride), sizes[i], CG_POOL_CPU_VISIBLE, nullptr);
+        const auto *p = cg::vk_mem_buf(v, A(i * stride), sizes[i]);
+        T_CHECK(p && p->buf);
+        if (!p || !p->buf) { be->destroy(v); return; }
+        buffers[i] = p->buf;
+        T_CHECK(!!v->pool_upload.buf == reuse);
+        if (reuse) {
+            if (i == 1) large = v->pool_upload.buf;
+            if (i >= 2) T_CHECK(v->pool_upload.buf == large);
+            T_EQ_U64(v->pool_upload.capacity, i ? stride : sizes[0]);
+        }
+    }
+    // Read every device copy after reusing the same staging bytes for different contents.
+    memset(mem + 4 * stride, 0, 4 * stride);
+    cg::vk_cmd_begin(v);
+    for (unsigned i = 0; i < 4; ++i)
+        cg::vk_mem_readback_copy(v, buffers[i], 0, A((i + 4) * stride), sizes[i], 1);
+    T_EQ_U64(cg::vk_cmd_submit(v, 1, true), VK_SUCCESS);
+    T_EQ_U64(cg::vkQueueWaitIdle(v->q), VK_SUCCESS);
+    cg::vk_mem_readback_drain(v, UINT64_MAX);
+    for (unsigned i = 0; i < 4; ++i)
+        T_CHECK(!memcmp(mem + i * stride, mem + (i + 4) * stride, sizes[i]));
+    be->destroy(v);
+}
+
 void staging_mirror_test(bool fast, bool batch) {
     constexpr int page = 4096, bytes = 8 * page;
     CgCoreConfig cfg{};
@@ -14786,6 +14826,8 @@ int main(int argc, char **argv) {
     astc_creation_retry_test(true);
     astc_guest_push_constants_test();
     computed_pooled_refresh_test();
+    pool_upload_reuse_test(false);
+    pool_upload_reuse_test(true);
     for (bool fast : {false, true})
         for (bool batch : {false, true}) staging_mirror_test(fast, batch);
     submit_profile_test();

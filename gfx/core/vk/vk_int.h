@@ -1053,6 +1053,12 @@ struct Vk {
     // is tried again only once this moved (PoolBuf::fail_gen, img_failed: image key -> mem_free_gen + 1 at failure)
     uint64_t mem_free_gen = 0, alloc_retries_skipped = 0;
     std::unordered_map<uint64_t, uint64_t> img_failed;
+    struct PoolUpload {
+        VkBuffer buf = VK_NULL_HANDLE;
+        Alloc alloc;
+        uint64_t capacity = 0;
+    } pool_upload;   // idle only, returned after the standalone fence
+    bool reuse_pool_upload = true;
     int fail_pool_upload = 0;   // (tests: CG_VK_FAIL_POOL_UPLOAD=1, a copy's first upload buffer cannot be made)
     uint64_t frame_seq = 0;   // incremented each batch for image LRU tracking
     // Coarse CPU writeback filter. Granules without a candidate need no writeback or submit lock.

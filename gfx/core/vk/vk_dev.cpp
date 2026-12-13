@@ -486,6 +486,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     v->gdi_present = v->window && setting("CG_VK_GDI_PRESENT", false);
 #endif
     v->push_set0_delta = setting("CG_VK_PUSH_SET0_DELTA", true);
+    v->reuse_pool_upload = setting("CG_VK_REUSE_POOL_UPLOAD", true);
     v->mirror_batch = setting("CG_VK_MIRROR_BATCH", true);
     v->incremental_writeback = setting("CG_VK_WRITEBACK_INCREMENTAL", true);
     v->fast_readback = setting("CG_VK_READBACK_FAST", true);

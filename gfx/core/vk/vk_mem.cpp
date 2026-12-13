@@ -591,6 +591,37 @@ void vk_mem_mirror_reap_uniforms(Vk *v, Frame &frame, bool complete) {
     frame.mirror_uniform_pending.clear();
 }
 
+static void drop_pool_upload(Vk *v) {
+    auto &u = v->pool_upload;
+    if (!u.buf) return;
+    vkDestroyBuffer(v->dev, u.buf, nullptr);
+    vk_free(v, &u.alloc);
+    u = {};
+}
+
+// The caller owns the buffer until every copy completes. Never cache an unproven submission.
+static Vk::PoolUpload take_pool_upload(Vk *v, uint64_t size) {
+    if (v->fail_pool_upload > 0) {
+        --v->fail_pool_upload;
+        return {};
+    }
+    if (v->reuse_pool_upload && v->pool_upload.capacity >= size) {
+        auto u = v->pool_upload;
+        v->pool_upload = {};
+        return u;
+    }
+    drop_pool_upload(v);
+    Vk::PoolUpload u;
+    u.capacity = size;
+    constexpr auto flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    u.buf = vk_buffer(v, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, flags, &u.alloc);
+    if (!u.buf && size > (1ull << 20)) {
+        u.capacity = 1ull << 20;
+        u.buf = vk_buffer(v, u.capacity, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, flags, &u.alloc);
+    }
+    return u;
+}
+
 // The device-local copy of pool p, made on first buffer use (or at pool_add, CG_VK_LAZY_POOLS=0 or the guest page
 // table): a CPU-visible pool's bytes go up at once through a command buffer of its own, and only then is the copy
 // published (its buffer set, its pages in the guest page table): no command ever sees it without its bytes. A copy
@@ -628,6 +659,10 @@ static int materialize_pool(Vk *v, PoolBuf &p, bool edit = false, bool publish =
     const VkBufferUsageFlags u = pool_usage(v);
     Alloc pa;
     VkBuffer pb = vk_buffer(v, p.size, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &pa);
+    if (!pb && v->pool_upload.buf) {
+        drop_pool_upload(v);
+        pb = vk_buffer(v, p.size, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &pa);
+    }
     if (!pb && !v->retired_pools.empty()) {
         uint64_t done = 0;
         const VkResult status = vk_timeline_poll(v->dev, v->timeline, &done);
@@ -654,18 +689,10 @@ static int materialize_pool(Vk *v, PoolBuf &p, bool edit = false, bool publish =
         // Upload initial guest bytes via a self-contained one-shot command buffer so materialization never touches
         // v->cur_cb or triggers vk_mem_flush_midbatch() while a batch or render pass is mid-record.
         uint64_t chunk = p.size < (16ull << 20) ? p.size : (16ull << 20);
-        Alloc ta;
-        VkBuffer tb = VK_NULL_HANDLE;
-        if (v->fail_pool_upload > 0) v->fail_pool_upload--;   // (tests: as if no memory for it)
-        else {
-            tb = vk_buffer(v, chunk, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &ta);
-            if (!tb && chunk > (1ull << 20)) {
-                chunk = 1ull << 20;
-                tb = vk_buffer(v, chunk, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &ta);
-            }
-        }
+        auto upload = take_pool_upload(v, chunk);
+        VkBuffer tb = upload.buf;
+        Alloc &ta = upload.alloc;
+        if (tb) chunk = std::min(chunk, upload.capacity);
         if (!tb) {   // its bytes cannot go up: not published (its contents would be undefined for the batch)
             vkDestroyBuffer(v->dev, pb, nullptr), vk_free(v, &pa);
             p.fail_gen = v->mem_free_gen + 1;
@@ -706,7 +733,8 @@ static int materialize_pool(Vk *v, PoolBuf &p, bool edit = false, bool publish =
                                UINT32_MAX, 0, 0, 0, 0, 0, (const uint8_t *)ta.map);
             }
         }
-        vkDestroyBuffer(v->dev, tb, nullptr), vk_free(v, &ta);
+        if (v->reuse_pool_upload && !v->pool_upload.buf) v->pool_upload = upload;
+        else vkDestroyBuffer(v->dev, tb, nullptr), vk_free(v, &ta);
         p.need_full = 0;
         uploaded = 1;
     }
@@ -1017,6 +1045,7 @@ static void pool_release(Vk *v, PoolBuf &p) {
 }
 
 void vk_mem_free(Vk *v) {
+    drop_pool_upload(v);
     if (v->spare_kept)
         vk_log(v, "core: spare pools: %llu kept, %llu taken again, %llu dropped", (unsigned long long)v->spare_kept,
                (unsigned long long)v->spare_hits, (unsigned long long)v->spare_dropped);

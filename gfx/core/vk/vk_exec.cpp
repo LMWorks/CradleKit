@@ -5972,8 +5972,14 @@ bool vk_execute(Vk *v, Batch &b) {
         const char *setting = getenv("CG_VK_DEFER_IDLE_POOL_SYNC");
         return !setting || atoi(setting) != 0;
     }();
-    const bool defer_pool = defer_idle_pool_sync && v->strict_import && !has_gpu_work &&
-                            v->pool_unready.empty() && !image_eviction_pressure(v);
+    // Outside strict IMPORT even an idle registration can select a backing buffer.
+    // Skip only a provably empty sparse sync, including image preparation and resets.
+    const bool defer_pool = defer_idle_pool_sync && !has_gpu_work && v->pool_unready.empty() &&
+                            !image_eviction_pressure(v) &&
+                            (v->strict_import ||
+                             (v->sparse_pool && v->pool_filled && !v->pool_reset_pending &&
+                              !v->import_merge_pending && v->pool_dirty_images.empty() &&
+                              b.bt->dirty_tex.empty() && b.bt->dirty_samp.empty()));
     if (!defer_pool)
         vk_pool_sync(v, e.work_cb(), *b.bt, v->strict_import ? &no_samples : nullptr, allow_eager,
                      allow_speculative_eager_detile(v, b));

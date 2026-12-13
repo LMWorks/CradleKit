@@ -496,9 +496,10 @@ It sets the minimum scheduled pass count for speculative detiles in an eager swe
 chunks, with larger jobs taking a chunk of their own. The sweep groups consecutive mip and layer
 copies to the same image. `CG_VK_SKIP_IDLE_MARKS` defaults to 1 for strict IMPORT and defers
 polling image marks on submits with no draws, dispatches, transfers or passes. Explicit host writes
-and pending image merges still run. `CG_VK_DEFER_IDLE_POOL_SYNC` defaults to 1 for strict IMPORT
-and holds queued bindless changes during submits without draws, dispatches, transfers or passes,
-while no image slots need recovery and image eviction pressure is absent.
+and pending image merges still run. `CG_VK_DEFER_IDLE_POOL_SYNC` defaults to 1 in all modes.
+On submits without draws, dispatches, transfers or passes, strict IMPORT can hold queued
+bindless changes. Other modes skip only an initialized sparse pool with no queued changes,
+dirty images, pending merges or resets. Recovery and eviction pressure always force a sync.
 `CG_MARK_SCAN_AVX2` defaults to 1 in AVX2 builds and vectorizes the clean-block test. Individual
 bytes are still consumed atomically.
 

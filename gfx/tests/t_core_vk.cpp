@@ -9187,6 +9187,8 @@ void idle_pool_sync_test(CgMemMode memory, bool strict) {
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = memory, cfg.mem_no_placed = 1;
     CgCoreHost host{nullptr, nullptr, quiet};
+    // Without write tracking every CPU-visible page is conservatively dirty on every submit.
+    host.written = [](void *, uint64_t, uint64_t, uint64_t *, uint64_t) -> uint64_t { return 0; };
     const char *why = nullptr;
     cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
     T_CHECK(be);
@@ -9212,6 +9214,19 @@ void idle_pool_sync_test(CgMemMode memory, bool strict) {
         T_CHECK(im && im->pool_ref == 1);
         if (!im) break;
 
+        // A clean idle submit can skip the scan even when registrations cannot be deferred.
+        const char *defer = getenv("CG_VK_DEFER_IDLE_POOL_SYNC");
+        const bool enabled = !defer || atoi(defer);
+        cg::SubmitSample sample{};
+        auto *previous = cg::submit_sample;
+        if (cg::submit_profile_enabled) cg::submit_sample = &sample;
+        r.start();
+        execute_records(be, bt, fence++, nullptr, nullptr, false, VK_SUCCESS);
+        cg::submit_sample = previous;
+        if (cg::submit_profile_enabled)
+            T_EQ_U64(sample.value[cg::SM_POOL_SCAN_SUBMITS], enabled && (strict || v->sparse_pool) ? 0 : 1);
+        T_CHECK(v->pool_img[slot] == im && im->pool_ref == 1);
+
         bt.set_texture(slot, nullptr, nullptr);
         r.start();
         if (mode == IMAGE_PRESSURE || mode == ALLOCATION_PRESSURE) {
@@ -9221,9 +9236,8 @@ void idle_pool_sync_test(CgMemMode memory, bool strict) {
             v->frame_seq += 60;   // old enough for the normal eviction scan
         } else {
             // A genuinely idle submit may leave the unbind queued.
-            const char *defer = getenv("CG_VK_DEFER_IDLE_POOL_SYNC");
             execute_records(be, bt, fence++, nullptr, nullptr, false, VK_SUCCESS);
-            if (strict && (!defer || atoi(defer))) {
+            if (strict && enabled) {
                 T_CHECK(v->pool_img[slot] == im && im->pool_ref == 1);
             } else {
                 T_CHECK(!v->pool_img[slot] && bt.dirty_tex.empty());

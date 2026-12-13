@@ -1108,11 +1108,11 @@ void vk_dev_destroy(Vk *v, bool idle) {
         }
         for (Cmd &c : v->cmds) {
             if (c.pool) vkDestroyCommandPool(v->dev, c.pool, nullptr);
-            if (c.qp) vkDestroyQueryPool(v->dev, c.qp, nullptr);
             if (c.pq) vkDestroyQueryPool(v->dev, c.pq, nullptr);
             if (c.watch_queries) vkDestroyQueryPool(v->dev, c.watch_queries, nullptr);
             if (c.watch_args) vkDestroyBuffer(v->dev, c.watch_args, nullptr), vk_free(v, &c.watch_alloc);
         }
+        if (v->part_times) vkDestroyQueryPool(v->dev, v->part_times, nullptr);
         v->cmds.clear(), v->cur_cmd = -1;
         if (v->cmd_peak)
             vk_log(v, "core: parts: at most %llu command buffers in flight, %llu waits for a free one",

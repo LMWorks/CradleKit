@@ -1210,7 +1210,12 @@ submitting thread:
   with BC3 (alpha 45–61 dB), 38–56 dB with BC7 (alpha 30–50 dB); small mip levels 21–30 dB with either. The cache
   took all 45 levels on the second run; recording them cost 28.5 ms against 26.1 ms transcoding (the key hashes the
   guest bytes), and the GPU's transcode work goes. Raging Loop has no ASTC texture.
-- Each batch's GPU time comes from two timestamps (`gpu_ns`, counted when the batch is found done, so one batch late). Images are made on first use and get their texels from their storage, block-linear decoded on the
+- Each command part has a pair of timestamps in a shared pool. The recorder harvests completed parts before
+  reusing their slots. The resulting `gpu_ns` can include work from earlier submissions.
+- Guest timestamps use a separate pool with one slice per in-flight submission. Each slice is released after
+  its fence completes and its results have been read. Larger requests and overflow use dedicated pools.
+  Sharing limits pressure on drivers with few timestamp heaps (32 pools of up to 4096 slots on the tested M4).
+- Images are made on first use and get their texels from their storage, block-linear decoded on the
   CPU; again when the CPU writes their pages (`cg_core_written`, or the write tracking for images the GPU never wrote).
   `cg_core_write_back` puts GPU-written colour images back into their storage (a capture's start).
 - All state is dynamic; a draw sets only what changed since the last one. A program is one set of linked shader

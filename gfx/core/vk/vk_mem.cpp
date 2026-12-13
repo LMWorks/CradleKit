@@ -2203,7 +2203,7 @@ static void cmd_harvest(Vk *v, uint64_t sdone) {
         watch_retire(v, *c);
         if (vk_submit_part_failed(v, c->fence, c->seq)) continue;
         uint64_t ts[2], ns = 0;
-        if (!vkGetQueryPoolResults(v->dev, c->qp, 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] >= ts[0]) {
+        if (!vkGetQueryPoolResults(v->dev, v->part_times, c->time_base, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) && ts[1] >= ts[0]) {
             const double period = v->props.limits.timestampPeriod;
             ns = (uint64_t)((ts[1] - ts[0]) * period);
             if (submit_profile_enabled) {
@@ -2276,9 +2276,9 @@ static void cmd_start(Vk *v, Cmd &c) {
     if (c.watch_args) memset(c.watch_alloc.map, 0, WATCH_STAMPS_BYTES);
     c.initial_layouts.clear();
     if (c.watch_queries && c.watch_args) vkCmdResetQueryPool(c.cb, c.watch_queries, 0, WATCH_SPANS * 2);
-    if (c.qp) {
-        vkCmdResetQueryPool(c.cb, c.qp, 0, 2);
-        vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c.qp, 0);
+    if (v->part_times) {
+        vkCmdResetQueryPool(c.cb, v->part_times, c.time_base, 2);
+        vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, v->part_times, c.time_base);
     }
     if (c.pq) {
         vkCmdResetQueryPool(c.cb, c.pq, 0, PROF_PAIRS * 2);
@@ -2332,8 +2332,13 @@ void vk_cmd_begin(Vk *v) {
         }
         if (!cmd_open(v, c, true)) return;
         if (v->has_timestamps) {
-            c.qp = cmd_queries(v, 2);
-            if (v->prof) c.pq = cmd_queries(v, PROF_PAIRS * 2);
+            // Command slots are stable, and cmd_harvest runs before a slot is reused.
+            if (v->cmds.empty()) {
+                v->part_times = cmd_queries(v, 2 * Vk::CMD_MAX);
+                if (!v->part_times) vk_log(v, "core: command part timestamps unavailable");
+            }
+            c.time_base = 2 * (uint32_t)v->cmds.size();
+            if (v->prof && v->part_times) c.pq = cmd_queries(v, PROF_PAIRS * 2);
         }
         if (v->watch_thread) {
             c.watch_queries = cmd_queries(v, WATCH_SPANS * 2);
@@ -2508,7 +2513,10 @@ VkResult vk_cmd_submit(Vk *v, uint64_t fence, bool inline_part) {
     if ((v->mem_mode == CG_MEM_IMPORT && (fence || v->import_write_seq > v->seq_submitted)) ||
         v->readback_recording_seq > v->seq_submitted) vk_mem_host_barrier(v, c.cb);
     prof_write(v, c, 1);
-    if (c.qp) vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c.qp, 1), c.timed = 1;
+    if (v->part_times) {
+        vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, v->part_times, c.time_base + 1);
+        c.timed = 1;
+    }
     c.seq = ++v->seq_submitted, c.last = fence != 0;
     if (v->track_import_ranges()) {
         import_seal_writes(v, c);

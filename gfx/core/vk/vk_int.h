@@ -409,14 +409,14 @@ struct ImportLedgerStats {
 struct Cmd {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE;
-    VkQueryPool qp = VK_NULL_HANDLE;   // two timestamps: the part's GPU time
+    uint32_t time_base = 0;            // exclusive pair in part_times until seq completes
     uint64_t seq = 0;                  // the value its submit signals on seq_tl (0: not submitted since begun)
     ImportRanges import_writes;
     bool import_global_write = false;
     uint64_t fence = 0;                // the batch it belongs to
     uint64_t staging_start = 0, staging_end = 0;   // the staging ring's bytes it reads: [start, end) of the head count
     uint32_t pool_bindings = 0;
-    uint8_t timed = 0;                 // qp holds its timestamps, not read yet
+    uint8_t timed = 0;                 // part_times holds its timestamps, not read yet
     VkCommandBuffer layout_repair = VK_NULL_HANDLE;
     std::vector<VkImageMemoryBarrier2> initial_layouts;   // transitions needed even if the part is dropped
     uint8_t last = 0;                  // the batch's last part (it signals the batch's fence)
@@ -553,6 +553,7 @@ struct Vk {
     VkSemaphore seq_tl = VK_NULL_HANDLE;
     uint64_t seq_submitted = 0;
     std::vector<Cmd> cmds;
+    VkQueryPool part_times = VK_NULL_HANDLE;
     int cur_cmd = -1;
     int has_timestamps = 0;
     uint64_t cmd_waits = 0, cmd_peak = 0;

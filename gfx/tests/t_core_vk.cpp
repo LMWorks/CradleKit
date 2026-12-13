@@ -5429,6 +5429,25 @@ void occlusion_test() {
     }
     auto carry = batch(0, "tp");
     T_CHECK(carry.size() == 2 && carry[1] != U && carry[1] && (!exact || carry[1] == 2 * S));
+    // Wrap the submission ring before reading back. Include a request larger than a shared slice.
+    std::vector<uint64_t> tickets;
+    for (int i = 0; i < 40; ++i) {
+        r.start();
+        counter(CG_COUNTER_RESET);
+        const int count = i == 17 ? 257 : 2 + i % 7;
+        for (int j = 0; j < count; ++j)
+            counter(j & 1 ? CG_COUNTER_TIMESTAMP : CG_COUNTER_TIMESTAMP_TOP);
+        counter(CG_COUNTER_REPORT);
+        tickets.push_back(submit_nowait(c));
+    }
+    cg_core_finish(c);
+    for (size_t i = 0; i < tickets.size(); ++i) {
+        std::vector<uint64_t> results(i == 17 ? 258 : 3 + i % 7, U);
+        T_EQ_U64(cg_core_counter_results(c, tickets[i], results.data(), (uint32_t)results.size()), results.size());
+        T_EQ_U64(results.back(), 0);
+        for (size_t j = 1; j + 1 < results.size(); ++j)
+            if (results[j - 1] != U && results[j] != U) T_CHECK(results[j - 1] <= results[j]);
+    }
     cg_core_destroy(c);
 }
 

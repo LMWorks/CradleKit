@@ -61,6 +61,8 @@ int main(void) {
     plat_file_mkdir_p(dir);
 
     // rows: the game's default over the library's, the game's own key, untouched library rows
+    T_CHECK(!strcmp(cfg_value("CORE_MANIFEST"), "1"));
+    T_CHECK(!strcmp(cfg_meta("CORE_MANIFEST")->values, "0|1|programs"));
     T_CHECK(!strcmp(cfg_value("MOUSE_CAMERA"), "2"));
     T_CHECK(!strcmp(cfg_meta("MOUSE_CAMERA")->values, "0..10"));
     T_CHECK(cfg_meta("GAME_SPEED") && !strcmp(cfg_value("GAME_SPEED"), "1"));

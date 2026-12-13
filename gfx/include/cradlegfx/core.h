@@ -389,6 +389,7 @@ typedef struct CgCoreConfig {
     int no_translation_cache;   // disable persistent SPIR-V and reflection caching
     int no_async_submit;         // this front end needs Vulkan submission before cg_core_submit returns
     uint64_t async_snapshot_bytes;   // MIRROR encode handoff budget in bytes (0: kit default)
+    int no_draw_manifest;   // collect programs only; existing draw states still replay
 } CgCoreConfig;
 enum { CG_UPSCALER_AUTO = 0, CG_UPSCALER_OFF, CG_UPSCALER_DLSS };
 

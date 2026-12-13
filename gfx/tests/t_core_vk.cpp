@@ -6631,12 +6631,14 @@ void pull_scene(CgCore *c, uint32_t prog, PullMode mode = PULL_DIRECT) {
 }
 
 CgCore *pull_core(int pipelines, int only, int sync, const char *cache,
-                  CgPrebuildMode prebuild = CG_PREBUILD_DEFAULT, uint64_t until_ms = 0, bool collect_manifest = true) {
+                  CgPrebuildMode prebuild = CG_PREBUILD_DEFAULT, uint64_t until_ms = 0, bool collect_manifest = true,
+                  bool collect_draws = true) {
     CgCoreConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = sync, cfg.pipelines = pipelines, cfg.standin_only = only;
     cfg.cache_dir = cache;
     cfg.no_manifest = !collect_manifest;
+    cfg.no_draw_manifest = !collect_draws;
     cfg.prebuild = prebuild, cfg.prebuild_until_ms = until_ms;
     CgCoreHost hst = {nullptr, written, quiet};
     const char *why = "";
@@ -6807,6 +6809,35 @@ void prebuild_tests(int pipelines) {
         const auto stats = wait_for_prebuild(c);
         T_CHECK(stats.done && stats.programs_built == 1 && stats.draws == 2);
         cg_core_destroy(c);
+    }
+    // A fresh programs-only run seeds the next startup without collecting a draw key.
+    const std::string programs = std::string(base) + "/programs";
+    for (int pass = 0; pass < 2; ++pass) {
+        c = pull_core(pipelines, 0, 1, programs.c_str(), CG_PREBUILD_DEFAULT, 0, true, false);
+        T_CHECK(c != nullptr);
+        if (!c) break;
+        if (pass) {
+            const auto stats = wait_for_prebuild(c);
+            T_CHECK(stats.done && stats.programs_built == 1 && !stats.draws);
+        }
+        T_CHECK(pull_run(c, last, &st));
+        T_CHECK(!memcmp(first, last, sizeof first));
+        cg_core_destroy(c);
+        cg::ManifestData recorded;
+        T_EQ_U64(cg::manifest_read((programs + "/manifest.txt").c_str(), &recorded), 1);
+        T_CHECK(recorded.programs.size() == 1 && recorded.draws.empty());
+    }
+    // Existing draw states still replay, without being copied to a programs-only destination.
+    c = pull_core(pipelines, 0, 1, programs.c_str(), CG_PREBUILD_OFF, 0, true, false);
+    T_CHECK(c != nullptr);
+    if (c) {
+        CgCorePrebuildStats stats{};
+        T_CHECK(cg_core_prebuild(c, (run + "/manifest.txt").c_str(), 1, &stats));
+        T_CHECK(stats.done && stats.draws == 2);
+        cg_core_destroy(c);
+        cg::ManifestData recorded;
+        T_EQ_U64(cg::manifest_read((programs + "/manifest.txt").c_str(), &recorded), 1);
+        T_CHECK(recorded.programs.size() == 1 && recorded.draws.empty());
     }
     // Add an untimed legacy state. The background opening replay uses only the two observed layouts.
     if (md.draws.size() == 2 && md.programs.size() == 1) {

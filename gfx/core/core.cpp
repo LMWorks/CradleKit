@@ -87,6 +87,7 @@ struct CgCore {
     bool lazy_scratch = false;
     uint64_t scratch_fence[4] = {};
     Manifest *manifest = nullptr;
+    Manifest *draw_manifest = nullptr;   // aliases manifest only when collecting draw states
     std::string cache_dir;
     std::unique_ptr<cg_shader::TranslationCache> translation_cache;
     uint32_t translation_policy = 0;
@@ -322,7 +323,7 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
             prebuild_add(c, &CgCorePrebuildStats::skipped);
             return;
         }
-        manifest_import_draw(c->manifest, p->hash, d.k, d.first_ms);   // (this cache dir's manifest holds what it was built from)
+        manifest_import_draw(c->draw_manifest, p->hash, d.k, d.first_ms);   // (this cache dir's manifest holds what it was built from)
         if (c->translate_only && (c->translation_policy & TRANSLATE_PIPELINES)) {
             const StageBin &fs = p->st[CG_STAGE_FS];
             if (fs.refl) {
@@ -670,6 +671,7 @@ static CgCore *core_create(const CgCoreConfig *cfg, const CgCoreHost *host, cons
     if (!cfg->no_translation_cache && !c->cache_dir.empty())
         c->translation_cache = std::make_unique<cg_shader::TranslationCache>(c->cache_dir);
     if (!cfg->no_manifest) c->manifest = manifest_open(c->cfg.cache_dir, manifest_log);
+    if (!cfg->no_draw_manifest) c->draw_manifest = c->manifest;
     ProgramsConfig pc = {cfg->depth_mode_zero, cfg->sync_pipelines,
                          !!(c->translation_policy & TRANSLATE_EMULATE_GEOMETRY),
                          !!(c->translation_policy & TRANSLATE_STANDINS),
@@ -1091,7 +1093,7 @@ uint64_t cg_core_submit_at_hint(CgCore *c, const void *const *recs_in, const siz
     if (c->be) {
         Batch &b = c->batch;
         b = {};
-        b.s = &s, b.bt = &c->bt, b.progs = c->progs, b.manifest = c->manifest, b.sync = c->cfg.sync_pipelines, b.fence = v;
+        b.s = &s, b.bt = &c->bt, b.progs = c->progs, b.manifest = c->draw_manifest, b.sync = c->cfg.sync_pipelines, b.fence = v;
         b.queue_observers = observers;
         b.profile_import = measure;
         if (measure) {

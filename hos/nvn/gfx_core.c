@@ -11,8 +11,8 @@
 // CORE_GEOMETRY_EMULATION=1 (geometry stages through the emulation where the device has them, for the A/B),
 // CORE_MESH=0 (NVN 2's mesh draws skipped and counted as on a device without VK_EXT_mesh_shader, for the A/B),
 // CORE_STANDIN=0 (no stand-in pipelines: a draw whose pipeline is being built skips, for the A/B) or only (the real
-// pipelines never asked for: every draw with a stand-in takes it, diagnosis), CORE_MANIFEST=0 (no manifest of the
-// programs and draw states in the cache dir), CORE_PREBUILD=0 (disable background prebuild), CORE_PREBUILD=opening
+// pipelines never asked for: every draw with a stand-in takes it, diagnosis), CORE_MANIFEST=0 (no collection)
+// or programs (skip draw states), CORE_PREBUILD=0 (disable background prebuild), CORE_PREBUILD=opening
 // (prebuild entries first used before CORE_PREBUILD_UNTIL_S), CORE_OBJECT_CACHE=0 (no shader object binaries),
 // CORE_MEM=mirror|import (the memory mode, gfx/core/README.md "Memory"; default auto: import on unified memory, for the
 // A/B), CORE_MEM_PLACED=0 (import: host-pointer imports only, no placed maps),
@@ -174,7 +174,9 @@ static CgCore *core_acquire(int create) {
         const char *standin = cfg_get("CORE_STANDIN");
         cc.no_standins = standin && !strcmp(standin, "0");
         cc.standin_only = standin && !strcmp(standin, "only");
-        cc.no_manifest = setting_off("CORE_MANIFEST");
+        const char *manifest = cfg_value("CORE_MANIFEST");
+        cc.no_manifest = !strcmp(manifest, "0");
+        cc.no_draw_manifest = !strcmp(manifest, "programs");
         const char *prebuild = cfg_value("CORE_PREBUILD");
         cc.prebuild = CG_PREBUILD_OFF;
         if (!strcmp(prebuild, "1")) cc.prebuild = CG_PREBUILD_FULL;

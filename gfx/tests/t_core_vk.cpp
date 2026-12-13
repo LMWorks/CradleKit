@@ -11147,7 +11147,15 @@ void mirror_spirv_ranges_test() {
     T_CHECK(dynamic != bounded.bindings.end() && dynamic->second.whole);
 
     w.insert(w.begin() + (ptrdiff_t)call, {(4u << 16) | 57u, 1, 33, 30});
-    T_CHECK(analyze().physical);
+    T_CHECK(!cg::vk_no_buffer_stores(bounded));   // writes through descriptors
+    auto reachable = analyze();
+    T_CHECK(reachable.physical);
+    T_CHECK(!cg::vk_no_buffer_stores(reachable));
+    auto readonly = bounded;
+    readonly.bindings.clear();
+    T_CHECK(cg::vk_no_buffer_stores(readonly));
+    readonly.complete = false;
+    T_CHECK(!cg::vk_no_buffer_stores(readonly));
 }
 
 void typeless_storage_texels_test() {

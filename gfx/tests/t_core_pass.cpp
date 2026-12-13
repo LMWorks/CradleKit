@@ -1291,6 +1291,44 @@ void skipped_texture_reads_ordering() {
     bt.set_texture(65, nullptr, nullptr);
 }
 
+void readonly_vertex_barrier() {
+    const CgImage target = image(RT, 64, 64);
+    CgView view = whole();
+    bt.set_texture(66, &target, &view);
+    const auto saved = prog_v;
+    prog_v.st[CG_STAGE_VS].mem_write = 1;
+    for (int skip : {0, 1}) {
+        enum { ReadOnly, Unproven, FragmentStore, Transfer, NextStore, Feedback, NoHandles, DepthWrite, DepthOnly };
+        for (int scenario = ReadOnly; scenario <= DepthOnly; ++scenario) {
+            prog_v.vertex_global_readonly = scenario != Unproven;
+            prog_v.st[CG_STAGE_FS].mem_write = scenario == FragmentStore;
+            start();
+            auto *ds = (CgRecState *)cg_rec_put(&w, CG_REC_STATE, sizeof(CgRecState));
+            *ds = {};
+            ds->kind = CG_STATE_DS;
+            ds->v[0] = 1;
+            ds->v[1] = scenario == DepthWrite;
+            program(2);
+            auto *rt = (CgRecTargets *)cg_rec_put(&w, CG_REC_TARGETS, sizeof(CgRecTargets));
+            *rt = {};
+            rt->has_depth = 1, rt->depth = image(RT2, 64, 64, 0x33), rt->depth_view = whole();
+            if (scenario != DepthOnly)
+                rt->ncolor = rt->has_color[0] = 1, rt->color[0] = target, rt->color_view[0] = whole();
+            draw();
+            barrier();
+            if (scenario == Transfer) update(UB, 16);
+            if (scenario == NextStore) program(6);
+            if (scenario == Feedback) tex(66);
+            draw();
+            const auto s = run(0, 0, 0, 0, scenario == NoHandles, 0, skip);
+            T_EQ_U64(s.splits_barrier, scenario != ReadOnly);
+            T_EQ_U64(s.hoisted, 0);
+        }
+    }
+    prog_v = saved;
+    bt.set_texture(66, nullptr, nullptr);
+}
+
 void shader_memory_write_ordering() {
     const CgImage target = image(RT, 64, 64);
     for (int skip_feedback : {0, 1}) {
@@ -1626,6 +1664,7 @@ int main(void) {
     rule6_barrier();
     compact_records_and_query_segments();
     skip_feedback_equivalence();
+    readonly_vertex_barrier();
     shader_memory_write_ordering();
     split_virtual_target_ordering();
     skipped_texture_reads_ordering();

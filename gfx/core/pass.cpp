@@ -228,6 +228,7 @@ struct Builder {
     size_t open_begin = 0;     // index of its IT_BEGIN in s.items
     int open_has_work = 0;     // a draw or an in-pass clear went into it
     int open_dynamic_tex = 0;  // a draw in it reads textures through handles the builder could not read (rule 6)
+    bool open_global_read = false;   // unbounded vertex reads must still precede transfers and shader writes
     bool open_mem_write = false;     // a draw may write bytes outside the attachment write set
     bool open_virtual_target = false;
     bool indirect_barrier = false;
@@ -458,7 +459,7 @@ struct Builder {
         s.range_merges += reads.merges + writes.merges;
         reads.merges = writes.merges = 0;
         open = -1, open_has_work = 0, open_dynamic_tex = 0, barrier_pending = 0, pending_empty = 0;
-        open_mem_write = open_virtual_target = false;
+        open_global_read = open_mem_write = open_virtual_target = false;
         indirect_barrier = barrier_mem_write = writes_hits_tex = false;
         next_reason = why;
     }
@@ -599,7 +600,7 @@ struct Builder {
         };
         if (env.profile) env.profile->value[SM_GPU_WRITESET_ADDS] += nwr;
         touch();
-        if (open >= 0 && barrier_pending && (open_dynamic_tex || open_mem_write)) {
+        if (open >= 0 && barrier_pending && (open_dynamic_tex || open_mem_write || open_global_read)) {
             close(SPLIT_BARRIER);
             touch();
             s.splits_barrier++;
@@ -1101,8 +1102,20 @@ struct Builder {
             const int kind = ((const CgRecDrawMesh *)(h + 1))->kind;
             indirect = kind == CG_MESH_INDIRECT || kind == CG_MESH_INDIRECT_3D;
         }
+        // A pointer read can alias depth written earlier. Keep depth-producing passes conservative.
+        const bool global_read = ps_ready && ps->vertex_global_readonly && cur.ncolor && st.ds_known &&
+                                 !(st.ds[0] && st.ds[1]);
+        auto may_write = [&] {
+            if (!ps_ready || ps->failed) return true;
+            for (int sg = 0; sg < CG_STAGES; sg++)
+                if (sg != CG_STAGE_CS && !(sg == CG_STAGE_VS && global_read) && ps->st[sg].present && ps->st[sg].mem_write)
+                    return true;
+            return false;
+        };
         if (open >= 0 && (barrier_pending || (indirect && indirect_barrier))) {   // rule 6: after a barrier, a draw that may sample what the pass drew
-            int meet = (barrier_pending && (barrier_mem_write || (open_virtual_target && nrd > 0))) ||
+            const Pass &pass = s.passes[open];
+            const bool order_global = open_global_read && (may_write() || pass.wrote_depth || pass.load_depth == LOAD_CLEAR);
+            int meet = (barrier_pending && (barrier_mem_write || order_global || (open_virtual_target && nrd > 0))) ||
                        barrier_hit || unknown || (indirect && indirect_barrier);
             for (int i = 0; i < nrd && !meet; i++) meet = draw_overlap(writes, rd[i].r.addr, rd[i].r.addr + rd[i].r.size);
             if (meet) {
@@ -1200,11 +1213,8 @@ struct Builder {
         p.draws++;
         open_has_work = 1;
         mark_writes(p);
-        if (!open_mem_write) {
-            open_mem_write = !ps_ready || ps->failed;
-            for (int sg = 0; ps_ready && !open_mem_write && sg < CG_STAGES; sg++)
-                open_mem_write = sg != CG_STAGE_CS && ps->st[sg].present && ps->st[sg].mem_write;
-        }
+        open_global_read |= global_read;
+        if (!open_mem_write) open_mem_write = may_write();
         if (!open_dynamic_tex) {
             open_dynamic_tex = unknown;
             // Even if transfers miss all live textures, they may read from an image written by the shader.
@@ -1336,7 +1346,7 @@ struct Builder {
         // ends the pass at once when a draw of the pass read such textures
         if (open >= 0)
             indirect_barrier |= (((const CgRecBarrier *)(h + 1))->bits & CG_BARRIER_ORDER_INDIRECT_DATA) != 0;
-        if (open >= 0 && env.no_handles && (open_dynamic_tex || open_mem_write || open_virtual_target)) {
+        if (open >= 0 && env.no_handles && (open_dynamic_tex || open_mem_write || open_global_read || open_virtual_target)) {
             close(SPLIT_BARRIER);
             s.splits_barrier++;
         } else if (open >= 0 && !env.no_handles) {

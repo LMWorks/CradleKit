@@ -201,6 +201,7 @@ struct StageSummary {
 struct ProgramSummary {
     uint8_t ready, failed;
     uint8_t emulated;   // its geometry stage runs through the emulation (which reads the indices on the CPU)
+    uint8_t vertex_global_readonly;   // all vertex variants proved free of buffer stores
     StageSummary st[CG_STAGES];
 };
 // The colour components (4 bits a target, as a channel mask) a draw of the program may write: those its pixel stage

@@ -913,6 +913,16 @@ int vk_program_build(void *self, Program *p) {
         release_set(v, vp);
         return 0;
     }
+    // Publish the proof with the program summary. A pulling stand-in can replace the vertex module at draw time.
+    static const bool readonly_vertex = [] {
+        const char *setting = getenv("CG_VK_READONLY_VERTEX_GLOBALS");
+        return setting && atoi(setting);
+    }();
+    const StageBin &vs = p->st[CG_STAGE_VS];
+    if (readonly_vertex && !has_mesh && !p->st[CG_STAGE_GS].present && vs.refl &&
+        (vs.refl->features & CG_SHADER_F_GLOBAL_MEMORY) && vk_no_buffer_stores(vp->mirror_stage[CG_STAGE_VS]) &&
+        (!vp->pull || vk_no_buffer_stores(vp->pull->mirror_stage[CG_STAGE_VS])))
+        p->sum.vertex_global_readonly = 1;
     p->be = vp;
     return 1;
 }

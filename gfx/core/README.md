@@ -73,7 +73,11 @@ and a schedule (`Item`: pass begin, pass end, record) that the back end encodes 
    CPU: nxnative reads them so too). Handles it cannot read (another bank, computed per draw, a
    written image, bytes the GPU wrote) leave the draw's textures unknown, as does a program not translated yet. After
    the barrier the next transfer also ends the pass if a draw used unknown textures or could write storage buffers
-   or global memory. Counters: draws whose
+   or global memory. Experimental `CG_VK_READONLY_VERTEX_GLOBALS=1` uses complete SPIR-V write analysis for the
+   vertex stage and any pulling stand-in in programs without geometry or mesh stages. In color passes without
+   depth writes, global pointer reads alone do not force a split before another read. Transfers and possible
+   buffer writes after a barrier still end the pass. Defaults to 0 because global addresses may alias attachment
+   memory even when the vertex shader only reads them. Counters: draws whose
    handles were all read and those that were not. nxnative does the same on Metal for its continued passes (its
    `draw_samples_rt`, which resolves vertex and fragment uniform handles; Orbitals' issue 2806).
 

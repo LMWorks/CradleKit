@@ -237,6 +237,9 @@ struct MirrorStageWrites {
     bool complete = false, physical = false;
 };
 MirrorStageWrites vk_mirror_stage_writes(const StageBin &stage);
+inline bool vk_no_buffer_stores(const MirrorStageWrites &writes) {
+    return writes.complete && !writes.physical && writes.bindings.empty();
+}
 inline bool storage_readonly_reflection(const CgShaderResource &res) {
     return res.kind == CG_SHADER_RES_STORAGE && res.count == 1 &&
            (res.flags & CG_SHADER_RES_READ) && !(res.flags & CG_SHADER_RES_WRITTEN);

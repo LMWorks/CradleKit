@@ -240,6 +240,16 @@ struct Builder {
     uint64_t next_addr = 0, next_size = 0;
     bool collect_draw_reads = true, transfer_hits_tex = true;
     const RangeSet *transfer_writes = nullptr;
+    // Only transfer destinations query the open pass's reads. Keep distinct destinations
+    // separate even when their union is contiguous. Zero selects the general range set.
+    CgRange destinations[8];
+    unsigned destination_count = 0, read_mask = 0;
+    bool read_before_write(CgRange w) const {
+        for (unsigned i = 0; i < destination_count; ++i)
+            if (destinations[i].addr == w.addr && destinations[i].size == w.size)
+                return read_mask & (1u << i);
+        return destination_count || reads.overlaps(w.addr, w.addr + w.size);
+    }
     RangeSet reads, writes;    // of the open pass: what its draws read, its attachments
     // rule 9: attachments that clear-only passes cleared, waiting for a later pass to take the clear
     struct Cleared {
@@ -480,6 +490,7 @@ struct Builder {
         open_begin = s.items.size();
         item(IT_BEGIN, (uint32_t)open, nullptr);
         reads.clear(), writes.clear();
+        read_mask = 0;
         for (uint32_t i = 0; i < cur.ncolor; i++)
             if (cur.has_color[i]) writes.add(cur.color[i].lo, cur.color[i].hi);
         if (cur.has_depth) writes.add(cur.depth.lo, cur.depth.hi);
@@ -604,7 +615,7 @@ struct Builder {
             next_addr = range.addr, next_size = range.size;
         }
         for (int i = 0; i < nwr && !conflict; i++) {
-            if (reads.overlaps(wr[i].addr, wr[i].addr + wr[i].size)) conflict = 1;
+            if (read_before_write(wr[i])) conflict = 1;
             else if (writes.overlaps(wr[i].addr, wr[i].addr + wr[i].size)) conflict = 2;
             if (conflict) next_addr = wr[i].addr, next_size = wr[i].size;
         }
@@ -1137,7 +1148,20 @@ struct Builder {
             if (rd[i].kind != RD_INDIRECT_INDEX) fb = draw_overlap(writes, rd[i].r.addr, rd[i].r.addr + rd[i].r.size);
         if (fb) s.feedback_draws++;
         uint64_t added = 0;
-        if (collect_draw_reads)
+        if (collect_draw_reads && destination_count) {
+            for (unsigned j = 0; j < destination_count; ++j) {
+                if (read_mask & (1u << j)) continue;
+                const auto &dst = destinations[j];
+                for (int i = 0; i < nrd; ++i) {
+                    const uint64_t a = check_versions && to[i] ? to[i] : rd[i].r.addr;
+                    const uint64_t end = a + rd[i].r.size;
+                    if (a < end && a < dst.addr + dst.size && dst.addr < end) {
+                        read_mask |= 1u << j;
+                        break;
+                    }
+                }
+            }
+        } else if (collect_draw_reads)
             for (int i = 0; i < nrd; i++) {
                 const uint64_t a = check_versions && to[i] ? to[i] : rd[i].r.addr;
                 const uint64_t end = a + rd[i].r.size;
@@ -1490,11 +1514,24 @@ void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, 
     int last_recording = -1;
     const CgRecHdr *last_transfer = nullptr;
     RangeSet transfer_writes;
+    static const bool direct_reads = [] {
+        const char *setting = std::getenv("CG_CORE_DIRECT_TRANSFER_READS");
+        return !setting || std::atoi(setting);
+    }();
+    bool direct = direct_reads;
     // Build a conservative union of transfer destinations across all recordings.
     auto note_transfer = [&](const CgRecHdr *h, int r) {
         if (r >= last_recording) last_transfer = h, last_recording = r;
         CgRange w;
-        if (transfer_destination(h, w)) transfer_writes.add(w.addr, range_end(w.addr, w.size));
+        if (!transfer_destination(h, w)) return;
+        transfer_writes.add(w.addr, range_end(w.addr, w.size));
+        if (!direct) return;
+        for (unsigned i = 0; i < b.destination_count; ++i)
+            if (b.destinations[i].addr == w.addr && b.destinations[i].size == w.size) return;
+        if (b.destination_count == std::size(b.destinations) || !w.size || w.size > UINT64_MAX - w.addr) {
+            direct = false;
+            b.destination_count = 0;
+        } else b.destinations[b.destination_count++] = w;
     };
     auto rec_fits = [](const CgRecHdr *h, size_t avail) {
         return avail >= sizeof(CgRecHdr) && h->op != CG_REC_END && rec_record_valid(h, avail);
@@ -1529,6 +1566,8 @@ void build_passes(const BuildEnv &env, BuildState *st, const void *const *recs, 
         }
         if (!hinted) {
             last_recording = -1, last_transfer = nullptr, transfer_writes = {};
+            direct = direct_reads;
+            b.destination_count = 0;
             for (int r = n; r-- > 0;) {
                 const uint8_t *p = (const uint8_t *)recs[r], *end = p + bytes[r];
                 while ((size_t)(end - p) >= sizeof(CgRecHdr)) {

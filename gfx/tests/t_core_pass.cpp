@@ -272,6 +272,25 @@ void buffer_image_slice_hazards() {
 // Rule 3: byte exactness. An update one byte past a read range is hoisted; one touching its last byte is not.
 void rule3_exact() {
     CgImage a = image(RT, 64, 64);
+    // Touching destinations must stay distinct. The first conflict closes the pass,
+    // so writing the same bytes again after a disjoint draw can be hoisted.
+    for (int count : {2, 8, 9}) {
+        start();
+        program();
+        targets(&a);
+        ubo(UB, 256);
+        draw();
+        for (int i = 1; i < count; ++i) update(UB + i * 256, 256);
+        update(UB, 256);
+        ubo(UB + 4096, 256);
+        draw();
+        update(UB, 256);
+        draw();
+        const auto result = run();
+        T_EQ_U64(result.passes.size(), 2);
+        T_EQ_U64(result.hoisted, count);
+        T_EQ_U64(result.splits_dep, 1);
+    }
     for (int k = 0; k < 2; k++) {
         start();
         program();

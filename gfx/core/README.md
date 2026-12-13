@@ -337,9 +337,15 @@ The staging allocation fast path (`CG_VK_STAGING_FAST`) and batched mirror copie
 by default. Set either to `0` to disable that optimization. Command-buffer high-water logging uses the reuse poll
 with `CG_CORE_SUBMIT_PROFILE` or `CG_VK_WAIT_STATS` enabled (both off by default).
 
-All modes filter draw reads against transfer destinations and track live texture slots. CPU handle
-reads reuse only visible ranges bounded by pool registrations and pending writes. The Vulkan back end
-shares matching descriptor set and pipeline layouts per device, caches registered programs while
+All modes filter draw reads against transfer destinations and track live texture slots.
+`CG_CORE_DIRECT_TRANSFER_READS` defaults to 1. For up to eight distinct nonempty transfer
+destinations in a submission, each pass records a bit per destination when a draw reads any
+of its bytes. Adjacent and overlapping destinations retain independent bits. Larger sets and
+`CG_CORE_DIRECT_TRANSFER_READS=0` use the general read range set. The submit profile counts
+reads that bypass range insertion as `pass_readset_skipped`.
+
+CPU handle reads reuse only visible ranges bounded by pool registrations and pending writes.
+The Vulkan back end shares matching descriptor set and pipeline layouts per device, caches registered programs while
 recording a submission and reuses vertex bindings within each command buffer. Vertex, index and
 uniform buffer lookups cache spans until pool registrations change.
 

@@ -224,10 +224,10 @@ static void prebuild_add(CgCore *c, uint64_t CgCorePrebuildStats::*f, uint64_t n
     plat_mutex_unlock(&c->prebuild_m);
 }
 
-// The manifest's programs, then its draw states' pipelines, on this thread. A program whose build took a process down
+// Coordinate program and draw replay. A program whose serial build took a process down
 // (its hash left in <cache_dir>/prebuild-building-<device>.txt) goes into prebuild-faults-<device>.txt and is never
 // built again on that driver; the pipelines have their own fault table (pipeline.cpp).
-static int prebuild_run(CgCore *c, const char *path, bool opening) {
+static int prebuild_run(CgCore *c, const char *path, bool opening, bool background) {
     const char *mem_report = getenv("CG_VK_RESIDENCY_REPORT");
     const size_t heap_begin = mem_report && !strcmp(mem_report, "1") ? prebuild_heap_bytes() : 0;
     uint64_t t0 = plat_now_ns();
@@ -251,10 +251,15 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
     plat_mutex_lock(&c->prebuild_m);
     c->prebuild.programs = plan.size() - draws, c->prebuild.draws = draws;
     plat_mutex_unlock(&c->prebuild_m);
-    std::string marker, faults;
+    std::string marker, faults, parallel_marker;
+    bool retry_serial = false, parallel = false;
     std::unordered_map<std::string, int> faulted;
     if (c->be && !c->cache_dir.empty()) {
         marker = c->cache_dir + "/prebuild-building-" + id + ".txt", faults = c->cache_dir + "/prebuild-faults-" + id + ".txt";
+        // A crash with several builds in flight cannot identify the culprit. Retry serially
+        // with the normal per-program markers before adding anything to the fault table.
+        parallel_marker = c->cache_dir + "/prebuild-parallel-" + id + ".txt";
+        retry_serial = plat_file_exists(parallel_marker.c_str());
         uint64_t n = 0;
         if (uint8_t *t = plat_file_read(marker.c_str(), &n)) {   // a program build the last run did not come back from
             if (FILE *f = fopen(faults.c_str(), "a")) fprintf(f, "%.32s\n", (const char *)t), fclose(f);
@@ -273,6 +278,18 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
             free(t);
         }
     }
+    auto replay = [&](size_t count, const auto &build) {
+        if (count < 2 || opening || !background || retry_serial || parallel_marker.empty() ||
+            programs_worker_count(c->progs) < 2 || cg_shader::shader_has_hooks()) return false;
+        if (!plat_file_write(parallel_marker.c_str(), "1", 1)) return false;
+        parallel = true;
+        programs_replay(c->progs, count, [&](size_t i) {
+            if (!c->prebuild_quit) build(i);
+        });
+        parallel = false;
+        plat_file_delete(parallel_marker.c_str());
+        return true;
+    };
     PipeStats r0 = {}, s0 = {};
     if (c->be && c->be->pipe_stats) c->be->pipe_stats(c->be->self, &r0, &s0);
     uint64_t oc0 = 0, om0 = 0;
@@ -303,12 +320,12 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
             prebuild_add(c, &CgCorePrebuildStats::programs_missing);
             return nullptr;
         }
-        if (!marker.empty())
+        if (!parallel && !marker.empty())
             if (FILE *f = fopen(marker.c_str(), "w")) fprintf(f, "%s\n", h.c_str()), fclose(f);
         bool already_warmed = false;
         Program *p = programs_prebuild(c->progs, sc, n, mp.depth_zero, mp.first_ms, cold,
                                        has_draws ? nullptr : &already_warmed);
-        if (!marker.empty()) plat_file_delete(marker.c_str());
+        if (!parallel && !marker.empty()) plat_file_delete(marker.c_str());
         if (p && memcmp(p->hash, mp.hash, 16))   // (another translator version keys its stages otherwise)
             core_log(c, "core: prebuild: program %s came back as %s", h.c_str(), hex16(p->hash).c_str());
         const bool ok = p && __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROG_READY;
@@ -347,7 +364,18 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
         if (c->be->prebuild_draw(c->be->self, p, d.k, 1, cold)) draws_ready++;
     };
     if (!residency) {
-        for (const ManifestItem &item : plan) {
+        // Full replay puts all programs before draws. Publish IDs in plan order after the workers drain.
+        const size_t count = plan.size() - draws;
+        std::vector<Program *> built(draws && !opening ? count : 0);
+        const bool replayed = replay(count, [&](size_t i) {
+            Program *p = build_program(md.programs[plan[i].index], false, path, true);
+            if (draws) built[i] = p;
+        });
+        if (replayed && draws)
+            for (size_t i = 0; i < count; ++i)
+                if (built[i]) ids[hex16(md.programs[plan[i].index].hash)] = built[i]->id;
+        for (size_t i = replayed ? count : 0; i < plan.size(); ++i) {
+            const auto &item = plan[i];
             if (c->prebuild_quit) break;
             if (item.draw) {
                 const auto &d = md.draws[item.index];
@@ -408,7 +436,15 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
             }
             return retain_history;
         };
-        for (const auto &candidate : group) {
+        // Compute entries are always retained. Speculative graphics and their draw decisions stay ordered.
+        size_t first = 0;
+        while (first < group.size() && (group[first].program->present & (1u << CG_STAGE_CS)) &&
+               !draws_by_program.count(hex16(group[first].program->hash))) ++first;
+        const bool replayed = replay(first, [&](size_t i) {
+            build_program(*group[i].program, false, group[i].source, false);
+        });
+        for (size_t i = replayed ? first : 0; i < group.size(); ++i) {
+            const auto &candidate = group[i];
             const ManifestProgram *mp = candidate.program;
             if (c->prebuild_quit) break;
             const std::string hash = hex16(mp->hash);
@@ -431,6 +467,7 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
         for (const auto &entry : draws_by_program)
             prebuild_add(c, &CgCorePrebuildStats::skipped, entry.second.size());
     }
+    if (retry_serial && !opening && !c->prebuild_quit) plat_file_delete(parallel_marker.c_str());
     PipeStats r1 = {}, s1 = {};
     if (c->be && c->be->pipe_stats) c->be->pipe_stats(c->be->self, &r1, &s1);
     uint64_t oc1 = 0, om1 = 0;
@@ -480,7 +517,7 @@ static int prebuild_run(CgCore *c, const char *path, bool opening) {
 static void prebuild_thread(void *arg) {
     CgCore *c = (CgCore *)arg;
     plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
-    prebuild_run(c, c->prebuild_path.c_str(), c->prebuild_opening);
+    prebuild_run(c, c->prebuild_path.c_str(), c->prebuild_opening, true);
 }
 
 extern "C" {
@@ -1636,7 +1673,7 @@ static int start_prebuild(CgCore *c, const char *manifest_path, int wait, CgCore
         c->prebuild_thread = plat_thread_new_ex(prebuild_thread, c, "cg-prebuild", 8u << 20);
         return c->prebuild_thread != nullptr;
     }
-    int ok = prebuild_run(c, manifest_path, opening);
+    int ok = prebuild_run(c, manifest_path, opening, false);
     if (out) cg_core_prebuild_stats(c, out);
     return ok;
 }

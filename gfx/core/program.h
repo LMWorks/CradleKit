@@ -2,6 +2,7 @@
 // Programs: an NVN program's stages, their translations (gfx/shader) and the back end's built object, made on the
 // core's build workers (program.cpp). The submitting thread only reads `state`: a program not ready is a skipped draw.
 #pragma once
+#include <functional>
 #include <string>
 
 #include "core_int.h"
@@ -109,6 +110,10 @@ struct Programs;
 Program *programs_texel_variant(Programs *ps, Program *base, const std::string &classes);
 Programs *programs_new(const ProgramsConfig &cfg);
 void programs_stop(Programs *ps);
+unsigned programs_worker_count(const Programs *ps);
+// Only the prebuild coordinator calls this. It waits for all callbacks and must join before programs_stop.
+// Workers take queued guest work before claiming another replay index.
+void programs_replay(Programs *ps, size_t count, const std::function<void(size_t)> &build);
 void programs_free(Programs *ps);
 Program *programs_prebuild(Programs *ps, const CgStageCode *stages, int n, int depth_zero, uint64_t first_ms,
                            bool speculative, bool *already_warmed = nullptr);

@@ -881,14 +881,24 @@ until the directory is removed. It is safe to remove while the game is closed. S
 bypass the cache because the hooks can depend on game state.
 
 `cg_core_prebuild` builds a manifest's programs (translated with this device's host answers) and, for each draw state,
-the pipelines and stand-ins this device's draw would ask for (normalised for it: `vk_prebuild_draw`), each on the
-calling thread, so that the caches hold them: the core's `pipelines-<device>.bin`, the driver's disk cache, and on a
+the pipelines and stand-ins this device's draw would ask for (normalised for it: `vk_prebuild_draw`). The results
+populate the core's `pipelines-<device>.bin`, the driver's disk cache, and on a
 device with shader objects the binaries the driver compiled them into: `<cache_dir>/shaders-<shaderBinaryUUID>-<version>/`
 (`vkGetShaderBinaryDataEXT`; the core makes shader objects from them when it finds them, else from the SPIR-V and keeps
 the result; `no_object_cache`, hos `CORE_OBJECT_CACHE=0`). That last one matters for RADV: its shader objects never go
 through a cache (`radv_shader_object.c`), so with shader objects Mesa's disk cache stays empty and the binaries are
 what a prebuild can hand over. A program whose build took a process down is never built again on that driver
 (`prebuild-building-<device>.txt`, `prebuild-faults-<device>.txt`), pipelines have their fault table as ever.
+
+Full background replay shares the program workers with live builds. Each worker checks the guest queue before
+taking another manifest program. Draw states replay in order after the programs are ready. With residency enabled,
+only the initial retained compute programs run in parallel, keeping speculative graphics lifetimes and memory
+checks ordered. Opening replay, blocking calls, custom shader hooks and single-worker configurations stay serial.
+Set `CG_CORE_PROGRAM_WORKERS=1` to compare with serial replay.
+
+Parallel replay requires a writable `prebuild-parallel-<device>.txt` marker in the cache directory. If a process
+exits during parallel builds, the next full replay runs serially with per-program markers. This avoids blaming
+every in-flight program for a single crash. A completed serial retry clears the parallel marker.
 
 Shader objects cover graphics stages only. Compute programs and geometry emulation still create compute pipelines.
 With a cache directory and shader objects, the core keeps these pipelines in the same per-device, per-shader store

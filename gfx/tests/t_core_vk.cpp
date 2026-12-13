@@ -1651,6 +1651,43 @@ void program_workers_test() {
     cg::programs_free(ps);
 }
 
+void program_replay_test() {
+    struct State {
+        PlatEvent second, guest;
+        std::atomic<bool> started{false}, failed{false};
+    } state{};
+    plat_event_init(&state.second, 1, 0);
+    plat_event_init(&state.guest, 1, 0);
+    cg::ProgramsConfig cfg{};
+    cfg.workers = 2;
+    cfg.be_self = &state;
+    cfg.build = +[](void *user, cg::Program *) -> int {
+        auto &s = *static_cast<State *>(user);
+        s.started = true;
+        plat_event_set(&s.guest);
+        return 1;
+    };
+    auto *ps = cg::programs_new(cfg);
+    auto cs = make_compute({mov_int(0, 77)}, 0);
+    const auto code = code_of(CG_STAGE_CS, cs);
+    int32_t calls[8]{};
+    cg::programs_replay(ps, 8, [&](size_t i) {
+        plat_inc32(&calls[i]);
+        if (i == 0) {
+            if (!plat_event_wait_ns(&state.second, 2000000000ull)) state.failed = true;
+            cg::programs_add(ps, &code, 1);
+        } else if (i == 1) {
+            // Leave only the first worker free to choose between the guest and index 2.
+            plat_event_set(&state.second);
+            if (!plat_event_wait_ns(&state.guest, 5000000000ull)) state.failed = true;
+        } else if (!state.started) state.failed = true;
+    });
+    T_CHECK(state.started && !state.failed);
+    cg::programs_replay(ps, 8, [&](size_t i) { plat_inc32(&calls[i]); });
+    for (auto count : calls) T_EQ_U64(count, 2);
+    cg::programs_free(ps);
+}
+
 // One mesh draw into the 64x64 target cleared blue; out: its middle pixel
 void mesh_scene(CgCore *c, uint32_t prog, const CgRecDrawMesh &d, uint8_t out[4]) {
     r.start();
@@ -6803,6 +6840,37 @@ void prebuild_tests(int pipelines) {
         }
         return stats;
     };
+    // Replay a mixed manifest, including recovery after an interrupted parallel run.
+    const std::string multi = std::string(base) + "/parallel", source = run + "/manifest.txt";
+    const char *input = source.c_str();
+    T_EQ_U64(cg::manifest_merge(multi.c_str(), &input, 1, nullptr), 3);
+    cg::ProgramsConfig cfg{};
+    cfg.manifest = cg::manifest_open(multi.c_str(), nullptr);
+    auto *ps = cg::programs_new(cfg);
+    for (int i = 1; i <= 8; ++i) {
+        auto cs = make_compute({mov_int(0, i)}, 0);
+        const auto code = code_of(CG_STAGE_CS, cs);
+        T_CHECK(cg::programs_prebuild(ps, &code, 1, 0, i, false));
+    }
+    cg::programs_free(ps);
+    cg::manifest_close(cfg.manifest);
+    const std::string marker = multi + "/prebuild-parallel-" + id + ".txt";
+    const char *workers = getenv("CG_CORE_PROGRAM_WORKERS");
+    const std::string saved = workers ? workers : "";
+    plat_setenv("CG_CORE_PROGRAM_WORKERS", "2");
+    for (int pass = 0; pass < 3; ++pass) {
+        if (pass == 1) T_CHECK(plat_file_write(marker.c_str(), "1", 1));
+        if (pass == 2) plat_setenv("CG_VK_PREBUILD_RESIDENCY", "1");
+        c = pull_core(pipelines, 0, 0, multi.c_str(), CG_PREBUILD_DEFAULT, 0, false);
+        T_CHECK(c != nullptr);
+        if (!c) break;
+        const auto stats = wait_for_prebuild(c);
+        T_CHECK(stats.done && stats.programs_built == 9 && stats.draws == 2);
+        T_CHECK(!stats.programs_failed && !stats.programs_faulted && !plat_file_exists(marker.c_str()));
+        cg_core_destroy(c);
+    }
+    plat_setenv("CG_VK_PREBUILD_RESIDENCY", "0");
+    plat_setenv("CG_CORE_PROGRAM_WORKERS", saved.c_str());
     c = pull_core(pipelines, 0, 1, run.c_str(), CG_PREBUILD_DEFAULT, 0, false);
     T_CHECK(c != nullptr);
     if (c) {
@@ -14563,6 +14631,7 @@ int main(int argc, char **argv) {
     printf("t_core_vk: on %s\n", cg_core_device_name(probe));
     if (!import_only) {
         program_workers_test();   // Translation freezes the host profile, so create the device first.
+        program_replay_test();
         subgroup_pipeline_test();
     }
     storage_pool_mru_test();

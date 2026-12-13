@@ -24,6 +24,8 @@ struct Programs {
     std::unordered_map<std::string, Program *> variants_by_key;
     std::vector<uint32_t> queue;
     size_t qhead = 0;
+    const std::function<void(size_t)> *replay = nullptr;
+    size_t next = 0, end = 0, active = 0;
     PlatMutex m;
     PlatCond cv, built;
     std::vector<PlatThread *> workers;
@@ -358,10 +360,22 @@ static void worker(void *arg) {
     Programs *ps = (Programs *)arg;
     for (;;) {
         program_lock(ps);
-        while (!ps->quit && ps->qhead == ps->queue.size()) plat_cond_wait(&ps->cv, &ps->m);
+        while (!ps->quit && ps->qhead == ps->queue.size() && ps->next == ps->end)
+            plat_cond_wait(&ps->cv, &ps->m);
         if (ps->quit) {
             plat_mutex_unlock(&ps->m);
             return;
+        }
+        if (ps->qhead == ps->queue.size()) {
+            const size_t index = ps->next++;
+            const auto *replay = ps->replay;
+            ++ps->active;
+            plat_mutex_unlock(&ps->m);
+            (*replay)(index);
+            program_lock(ps);
+            if (!--ps->active && ps->next == ps->end) plat_cond_broadcast(&ps->built);
+            plat_mutex_unlock(&ps->m);
+            continue;
         }
         const uint32_t id = ps->queue[ps->qhead++];
         Program *p = id & 0x80000000u ? ps->variants[id & 0x7fffffffu] : ps->list[id];
@@ -393,6 +407,23 @@ Programs *programs_new(const ProgramsConfig &cfg) {
     if (count > 1 || ps->workers.empty())
         logf(ps, "core: %u background shader program workers", (unsigned)ps->workers.size());
     return ps;
+}
+
+unsigned programs_worker_count(const Programs *ps) { return (unsigned)ps->workers.size(); }
+
+void programs_replay(Programs *ps, size_t count, const std::function<void(size_t)> &build) {
+    if (ps->workers.size() < 2) {
+        for (size_t i = 0; i < count; ++i) build(i);
+        return;
+    }
+    program_lock(ps);
+    ps->replay = &build;
+    ps->next = 0;
+    ps->end = count;
+    plat_cond_broadcast(&ps->cv);
+    while (ps->next != ps->end || ps->active) plat_cond_wait(&ps->built, &ps->m);
+    ps->replay = nullptr;
+    plat_mutex_unlock(&ps->m);
 }
 
 void programs_stop(Programs *ps) {

@@ -761,12 +761,12 @@ static void fx_add(uint32_t op, const void *payload, size_t n, const void *extra
 // done. A count the core does not know (no device, CORE_OCCLUSION=0, effects at submit, draws it did not count) is a
 // number no occlusion test fails, as before the queries: Unreal culls whatever its queries report 0 samples for, so a
 // made-up 0 would leave Orbitals' scenes without their base pass.
-static int occlusion = -1;
-static uint32_t samples_reports;   // the batch being recorded: its samples-passed reports so far
-static uint64_t samples_of(uint64_t fence, uint32_t nth) {
+static int occlusion = -1, gpu_timestamps;
+static uint32_t counter_reports;   // the batch being recorded: its counter results so far
+static uint64_t counter_of(uint64_t fence, uint32_t nth) {
     static uint64_t *vals, cached_fence;
     static uint32_t n, cap;
-    if (nth == UINT32_MAX || !fence) return 1u << 20;
+    if (nth == UINT32_MAX || !fence) return CG_COUNTER_UNKNOWN;
     if (fence != cached_fence) {
         cached_fence = fence;
         CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
@@ -778,15 +778,25 @@ static uint64_t samples_of(uint64_t fence, uint32_t nth) {
             if (n > cap) n = cap;
         }
     }
-    return nth < n && vals[nth] != CG_COUNTER_UNKNOWN ? vals[nth] : 1u << 20;
+    return nth < n ? vals[nth] : CG_COUNTER_UNKNOWN;
 }
 // NVNcounterData {counter, timestamp}: timestamps in guest ticks (NVN 1) or nanoseconds (NVN 2, rt_report_time);
-// samples passed as above; every other counter 0 (the core counts no pipeline statistics)
+// samples passed as above; every other counter 0 (the core counts no pipeline statistics).
+// Explicit timestamp reports use GPU time. Unsupported devices and submit-time effects use the guest clock.
 static void report(uint64_t type, uint64_t addr, uint64_t fence, uint32_t nth) {
     NVNcounterData *d = cpu_addr(addr, sizeof *d);
     if (!d) return;
-    uint64_t rec[2] = {type == NVN_COUNTER_TYPE_SAMPLES_PASSED ? samples_of(fence, nth) : 0,
-                       rt_report_time(rt_ns_to_ticks(kern_now_ns()))};
+    const uint64_t value = counter_of(fence, nth);
+    const int samples = type == NVN_COUNTER_TYPE_SAMPLES_PASSED;
+    uint64_t ns = !samples && value != CG_COUNTER_UNKNOWN ? value : kern_now_ns();
+    if (!samples && nth != UINT32_MAX) {
+        // Serialized by done_lock. A fallback to the host clock may precede the next GPU result.
+        static uint64_t last_ns;
+        if (ns < last_ns) ns = last_ns;
+        last_ns = ns;
+    }
+    uint64_t rec[2] = {samples ? (value == CG_COUNTER_UNKNOWN ? 1u << 20 : value) : 0,
+                       rt_report_time(rt_ns_to_ticks(ns))};
     memcpy(d, rec, sizeof rec);
 }
 
@@ -1097,11 +1107,16 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
         case OP_REPORT_COUNTER: case OP_RESET_COUNTER: {
             // (both payloads start with the type)
             uint32_t type = h->op == OP_REPORT_COUNTER ? ((const p_report_counter *)a)->type : ((const p_reset_counter *)a)->type;
-            uint32_t nth = UINT32_MAX;   // the report's place among the batch's samples-passed reports
+            uint32_t nth = UINT32_MAX;   // the report's place among the batch's counter results
             if (type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occlusion) {
                 CgRecCounter *r = PUT(CG_REC_COUNTER, CgRecCounter);
                 if (r) r->op = h->op == OP_REPORT_COUNTER ? CG_COUNTER_REPORT : CG_COUNTER_RESET;
-                if (h->op == OP_REPORT_COUNTER) nth = samples_reports++;
+                if (h->op == OP_REPORT_COUNTER) nth = counter_reports++;
+            } else if (gpu_timestamps && h->op == OP_REPORT_COUNTER &&
+                       (type == NVN_COUNTER_TYPE_TIMESTAMP || type == NVN_COUNTER_TYPE_TIMESTAMP_TOP)) {
+                CgRecCounter *r = PUT(CG_REC_COUNTER, CgRecCounter);
+                if (r) r->op = type == NVN_COUNTER_TYPE_TIMESTAMP_TOP ? CG_COUNTER_TIMESTAMP_TOP : CG_COUNTER_TIMESTAMP;
+                nth = counter_reports++;
             }
             if (h->op == OP_REPORT_COUNTER) {
                 fx_add(OP_REPORT_COUNTER, a, sizeof(p_report_counter), &nth, sizeof nth);
@@ -1993,8 +2008,11 @@ static uint64_t core_submit(const uint64_t *handles, int n, uint64_t submitted_t
     fx_reset();
     queue_observers = 0;
     n_walk_writes = 0;
-    samples_reports = 0;
-    if (occlusion < 0) occlusion = !setting_off("CORE_OCCLUSION");
+    counter_reports = 0;
+    if (occlusion < 0) {
+        occlusion = !setting_off("CORE_OCCLUSION");
+        gpu_timestamps = !setting_off("CORE_GPU_ORDER");
+    }
     CgRecFlag *o = PUT(CG_REC_FLAG, CgRecFlag);   // the device's window origin, for every batch
     if (o) o->flag = CG_FLAG_ORIGIN_UPPER_LEFT, o->value = nvn_origin_upper_left();
     carry_emitted(o);

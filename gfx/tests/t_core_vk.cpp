@@ -5377,6 +5377,8 @@ void occlusion_test() {
         }
         for (const char *o = ops; *o; o++)
             if (*o == 'd') draw();
+            else if (*o == 't') counter(CG_COUNTER_TIMESTAMP);
+            else if (*o == 'T') counter(CG_COUNTER_TIMESTAMP_TOP);
             else counter(*o == 'r' ? CG_COUNTER_RESET : CG_COUNTER_REPORT);
         cg_rec_end(&r.w);
         const void *recs[1] = {r.buf};
@@ -5407,6 +5409,17 @@ void occlusion_test() {
     }
     T_CHECK(ok);
     if (!exact) printf("t_core_vk: occlusion: counts not exact (no precise occlusion queries?)\n");
+    // Timestamp reports interleaved with draws leave both the count and its carry intact.
+    auto mixed = batch(0, "rTdtpdtp");
+    T_CHECK(mixed.size() == 5);
+    if (mixed.size() == 5) {
+        T_CHECK(mixed[2] != U && mixed[2] && mixed[4] != U && mixed[4]);
+        if (exact) T_CHECK(mixed[2] == S && mixed[4] == 2 * S);
+        if (mixed[0] != U && mixed[1] != U && mixed[3] != U)
+            T_CHECK(mixed[0] <= mixed[1] && mixed[1] <= mixed[3]);
+    }
+    auto carry = batch(0, "tp");
+    T_CHECK(carry.size() == 2 && carry[1] != U && carry[1] && (!exact || carry[1] == 2 * S));
     cg_core_destroy(c);
 }
 

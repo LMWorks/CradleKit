@@ -291,6 +291,7 @@ struct Schedule {
     std::vector<Item> items;
     std::vector<uint32_t> query_draws = {0};
     std::vector<int> query_ops;
+    uint32_t timestamp_count = 0;
     // counts of this batch (added to the frame's)
     uint64_t draws, clears_load, clears_in_pass, dispatches, transfers, target_binds, target_merges, hoisted;
     uint64_t splits_dep, splits_feedback, splits_barrier, splits_other, feedback_draws, load_bytes, store_bytes;
@@ -680,7 +681,7 @@ struct Backend {
     // Virtual pools: [vaddr, vaddr + size) of m (the core's, which outlives the back end's use of it) changed its
     // mapping; the guest page table follows. NULL: none
     void (*pool_map)(void *self, const VirtMap *m, uint64_t vaddr, uint64_t size);
-    // cg_core_counter_results (any thread); NULL: no samples-passed queries
+    // cg_core_counter_results (any thread); NULL: no counter results
     uint32_t (*counter_results)(void *self, uint64_t fence, uint64_t *out, uint32_t max);
     // cg_core_upscaler, cg_core_upscale_sizes; NULL: no upscaler
     const char *(*upscaler)(void *self);

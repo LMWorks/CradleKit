@@ -43,6 +43,7 @@ void Schedule::reset() {
     passes.clear(), items.clear();
     query_draws.assign(1, 0);
     query_ops.clear();
+    timestamp_count = 0;
     draws = clears_load = clears_in_pass = dispatches = transfers = target_binds = target_merges = hoisted = 0;
     splits_dep = splits_feedback = splits_barrier = splits_other = feedback_draws = load_bytes = store_bytes = 0;
     stores_kept = store_kept_bytes = 0;
@@ -1491,10 +1492,15 @@ struct Builder {
             if (c->first == 0 && c->n > 0) memcpy(scissor, c->r[0], sizeof scissor);
             break;
         }
-        case CG_REC_COUNTER:
-            s.query_ops.push_back(((const CgRecCounter *)a)->op);
-            s.query_draws.push_back(0);
+        case CG_REC_COUNTER: {
+            const int op = ((const CgRecCounter *)a)->op;
+            if (op == CG_COUNTER_TIMESTAMP || op == CG_COUNTER_TIMESTAMP_TOP) s.timestamp_count++;
+            else {
+                s.query_ops.push_back(op);
+                s.query_draws.push_back(0);
+            }
             break;
+        }
         default: break;
         }
         // state goes where it was recorded: into the open pass, or between passes

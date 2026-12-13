@@ -118,7 +118,7 @@ typedef enum CgRecOp {
     CG_REC_COPY_I2I,       // CgRecCopyImage
     CG_REC_CLEAR_IMAGE,    // CgRecClearImage
     CG_REC_DRAW_MESH,      // CgRecDrawMesh: NVN 2's DrawMeshTasks* (the task and mesh stages of the bound program)
-    CG_REC_COUNTER,        // CgRecCounter: the samples-passed counter (cg_core_counter_results)
+    CG_REC_COUNTER,        // CgRecCounter: occlusion and timestamp reports (cg_core_counter_results)
     CG_REC_UPSCALE,        // CgRecUpscale: NVN 2's DLSS evaluation (CgCoreConfig.upscaler)
     CG_REC_DRAW_INDIRECT,  // CgRecDrawIndirect
     CG_REC_OP_COUNT
@@ -226,9 +226,11 @@ typedef struct CgRecDrawMesh {
 // The samples-passed counter (NVN's SAMPLES_PASSED): the samples the draws since the last CG_COUNTER_RESET passed.
 // It counts from the first CG_REC_COUNTER on (draws before any are not counted, as no one reads them); a report
 // takes its value at that point in command order, given by cg_core_counter_results once the batch is done.
-enum { CG_COUNTER_RESET, CG_COUNTER_REPORT };
+// TIMESTAMP and TIMESTAMP_TOP report GPU time in host monotonic ns (estimated origin), or CG_COUNTER_UNKNOWN.
+// These records share the report order but never reset or advance the samples-passed counter.
+enum { CG_COUNTER_RESET, CG_COUNTER_REPORT, CG_COUNTER_TIMESTAMP, CG_COUNTER_TIMESTAMP_TOP };
 typedef struct CgRecCounter { int32_t op, pad_; } CgRecCounter;
-#define CG_COUNTER_UNKNOWN UINT64_MAX   // a report whose count the core does not know (draws it did not count)
+#define CG_COUNTER_UNKNOWN UINT64_MAX   // an unavailable sample count or timestamp
 // A temporal upscale (NVN 2's nvnCommandBufferEvaluateDlss) of the input colour's rectangle in onto the output's dst,
 // with the depth and motion vectors at the input's size from their bases, the jitter (input pixels), the motion
 // vector scale (to input pixels), the pre-exposure, a history reset, and NVN's network flags (taken to be NGX's DLSS
@@ -507,7 +509,7 @@ uint64_t cg_core_fence_done(CgCore *c);
 int cg_core_fence_wait(CgCore *c, uint64_t value, uint64_t timeout_ns);   // 1 reached
 void cg_core_finish(CgCore *c);
 int cg_core_finish_checked(CgCore *c);   // 1 when all submitted work is done
-// The values of the CG_COUNTER_REPORT records of the batch whose fence is given, in recording order, once that batch is
+// The values of the report and timestamp records of the batch whose fence is given, in recording order, once that batch is
 // done: up to max of them into out. Returns how many the batch had; 0 when it had none, or when they are not known
 // (no device, or a batch whose results were dropped: the core keeps the last 256 batches'). Ask in fence order: asking
 // for a batch drops the results of the batches before it (the same batch may be asked again). Any thread.

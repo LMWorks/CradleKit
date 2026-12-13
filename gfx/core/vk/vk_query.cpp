@@ -7,6 +7,8 @@
 // after a batch's last counter record are counted only when the game reports without resetting first: the first such
 // report (or one past draws a full query pool left out) is unknown (CG_COUNTER_UNKNOWN), which the front end answers
 // as it did before (a count no occlusion test fails), and the trailing draws are counted from then on.
+// Timestamp records use a separate pool and share only the ordered result stream with occlusion reports.
+// Resolve them after the same fence so reading guest counters never waits on an additional GPU submission.
 #include <deque>
 #include <vector>
 
@@ -16,11 +18,13 @@ namespace cg {
 
 namespace {
 
-enum : int64_t { EV_RESET = -1, EV_REPORT = -2, EV_UNKNOWN = -3 };   // events; >= 0: a query slot's samples
+enum : int64_t { EV_RESET = -1, EV_REPORT = -2, EV_UNKNOWN = -3, EV_TIME = -4 };   // events; >= 0: a query slot's samples
 struct Pending {
     uint64_t fence;
     VkQueryPool qp;
     uint32_t cap, used;
+    VkQueryPool clock;
+    uint32_t clock_cap, stamps;
     std::vector<int64_t> ev;
 };
 struct Resolved {
@@ -36,11 +40,12 @@ struct Queries {
     PlatMutex lock;   // pending, resolved, carry, free pools: the submit thread and cg_core_counter_results' callers
     std::deque<Pending> pending;     // by fence
     std::deque<Resolved> resolved;   // by fence, the last 256
-    std::vector<FreePool> free_pools;
+    std::vector<FreePool> free_pools, free_clocks;
+    uint64_t last_tick = 0, last_ns = 0;
     uint64_t carry = 0;
     int carry_unknown = 0;
     // the submit thread's: the batch being encoded
-    Pending cur;
+    Pending cur{};
     std::vector<uint8_t> live;   // a segment between counter records: its draws counted
     size_t seg = 0;
     int active = 0;              // a query begun (inside a draw's issue)
@@ -61,11 +66,14 @@ Queries *qs(Vk *v) {
 }
 
 void resolve(Vk *v, Queries *q, uint64_t done) {   // (under q->lock)
+    struct Stamp { uint64_t tick, available; };
     std::vector<uint64_t> r;
+    std::vector<Stamp> ticks;
     while (!q->pending.empty() && q->pending.front().fence <= done) {
         Pending &p = q->pending.front();
         if (vk_submit_part_failed(v, p.fence, UINT64_MAX)) {
             if (p.qp) q->free_pools.push_back(FreePool{p.qp, p.cap});
+            if (p.clock) q->free_clocks.push_back({p.clock, p.clock_cap});
             q->carry_unknown = 1;
             q->pending.pop_front();
             continue;
@@ -73,12 +81,49 @@ void resolve(Vk *v, Queries *q, uint64_t done) {   // (under q->lock)
         r.assign(p.used, 0);
         int ok = !p.used || (p.qp && vkGetQueryPoolResults(v->dev, p.qp, 0, p.used, r.size() * 8, r.data(), 8,
                                                            VK_QUERY_RESULT_64_BIT) == VK_SUCCESS);
+        ticks.assign(p.stamps, {});
+        size_t count = p.stamps;
+        if (count) {
+            const VkResult status = vkGetQueryPoolResults(v->dev, p.clock, 0, p.stamps, ticks.size() * sizeof(Stamp),
+                                                          ticks.data(), sizeof(Stamp),
+                                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+            if (status != VK_SUCCESS && status != VK_NOT_READY) count = 0;
+            while (count && !ticks[count - 1].available) count--;
+        }
+        const bool timed = count != 0;
+        const uint64_t last = timed ? ticks[count - 1].tick : 0;
+        // Anchor the first range at completion. Continue on the device clock across submissions, including
+        // wrap on queues with fewer than 64 valid bits. A late poll must not make a report lie in the future.
+        const uint64_t mask = timed ? UINT64_MAX >> (64 - v->timestamp_bits) : 0;
+        const double period = v->props.limits.timestampPeriod;
+        uint64_t end = 0;
+        if (timed) {
+            end = plat_now_ns();
+            const double delta = ((last - q->last_tick) & mask) * period;
+            if (q->last_ns && end >= q->last_ns && delta < (double)(end - q->last_ns))
+                end = q->last_ns + (uint64_t)delta;
+        }
+        uint64_t previous = q->last_ns;
+        uint32_t at = 0;
         Resolved out;
         out.fence = p.fence;
         for (int64_t e : p.ev) {
             if (e >= 0) {
                 if (ok) q->carry += r[(size_t)e];
                 else q->carry_unknown = 1;   // (its batch was dropped)
+            } else if (e == EV_TIME) {
+                uint64_t value = CG_COUNTER_UNKNOWN;
+                if (at < count && ticks[at].available) {
+                    const double back = ((last - ticks[at].tick) & mask) * period;
+                    // Some drivers leave a stale slot between valid stamps. Keep that report at the
+                    // preceding boundary instead of returning a negative interval to the guest.
+                    if (back <= (double)end) value = end - (uint64_t)back;
+                    if (value == CG_COUNTER_UNKNOWN || value < previous) value = previous ? previous : CG_COUNTER_UNKNOWN;
+                }
+                if (value == CG_COUNTER_UNKNOWN && timed) value = previous ? previous : end;
+                if (value != CG_COUNTER_UNKNOWN) previous = value;
+                out.v.push_back(value);
+                at++;
             } else if (e == EV_RESET) {
                 q->carry = 0, q->carry_unknown = 0;
             } else if (e == EV_UNKNOWN) {
@@ -92,6 +137,8 @@ void resolve(Vk *v, Queries *q, uint64_t done) {   // (under q->lock)
             }
         }
         if (p.qp) q->free_pools.push_back(FreePool{p.qp, p.cap});
+        if (p.clock) q->free_clocks.push_back({p.clock, p.clock_cap});
+        if (timed) q->last_tick = last, q->last_ns = end;
         if (!out.v.empty()) {
             q->resolved.push_back(std::move(out));
             if (q->resolved.size() > 256) q->resolved.pop_front();
@@ -100,17 +147,17 @@ void resolve(Vk *v, Queries *q, uint64_t done) {   // (under q->lock)
     }
 }
 
-VkQueryPool pool_get(Vk *v, Queries *q, uint32_t need, uint32_t *cap) {   // (under q->lock)
-    for (size_t i = 0; i < q->free_pools.size(); i++)
-        if (q->free_pools[i].cap >= need) {
-            VkQueryPool p = q->free_pools[i].qp;
-            *cap = q->free_pools[i].cap;
-            q->free_pools[i] = q->free_pools.back(), q->free_pools.pop_back();
+VkQueryPool pool_get(Vk *v, std::vector<FreePool> &pools, VkQueryType type, uint32_t need, uint32_t *cap) {   // (under q->lock)
+    for (size_t i = 0; i < pools.size(); i++)
+        if (pools[i].cap >= need) {
+            VkQueryPool p = pools[i].qp;
+            *cap = pools[i].cap;
+            pools[i] = pools.back(), pools.pop_back();
             return p;
         }
-    uint32_t n = 256;
+    uint32_t n = type == VK_QUERY_TYPE_TIMESTAMP ? 16 : 256;
     while (n < need) n *= 2;
-    VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_OCCLUSION, n, 0};
+    VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, type, n, 0};
     VkQueryPool p = VK_NULL_HANDLE;
     if (vkCreateQueryPool(v->dev, &ci, nullptr, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
     *cap = n;
@@ -120,7 +167,7 @@ VkQueryPool pool_get(Vk *v, Queries *q, uint32_t need, uint32_t *cap) {   // (un
 }   // namespace
 
 void vk_query_batch_begin(Vk *v, const Schedule &s, VkCommandBuffer cb) {
-    if (!v->queries && s.query_ops.empty()) return;
+    if (!v->queries && s.query_ops.empty() && !s.timestamp_count) return;
     Queries *q = qs(v);
     const auto &draws = s.query_draws;
     const auto &next = s.query_ops;
@@ -150,14 +197,27 @@ void vk_query_batch_begin(Vk *v, const Schedule &s, VkCommandBuffer cb) {
     resolve(v, q, done);
     if (need) {
         need *= 2;   // (a geometry-emulated draw issues twice)
-        q->cur.qp = pool_get(v, q, need, &q->cur.cap);
+        q->cur.qp = pool_get(v, q->free_pools, VK_QUERY_TYPE_OCCLUSION, need, &q->cur.cap);
     }
+    if (s.timestamp_count && v->has_timestamps)
+        q->cur.clock = pool_get(v, q->free_clocks, VK_QUERY_TYPE_TIMESTAMP, s.timestamp_count, &q->cur.clock_cap);
     plat_mutex_unlock(&q->lock);
+    if (q->cur.clock) vkCmdResetQueryPool(cb, q->cur.clock, 0, q->cur.clock_cap);
     if (q->cur.qp) vkCmdResetQueryPool(cb, q->cur.qp, 0, q->cur.cap);
 }
 
-void vk_query_op(Vk *v, int op) {
+void vk_query_op(Vk *v, VkCommandBuffer cb, int op) {
     Queries *q = qs(v);
+    if (op == CG_COUNTER_TIMESTAMP || op == CG_COUNTER_TIMESTAMP_TOP) {
+        Pending &p = q->cur;
+        if (p.clock && p.stamps < p.clock_cap) {
+            const auto stage = op == CG_COUNTER_TIMESTAMP_TOP ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
+                                                              : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            vkCmdWriteTimestamp2(cb, stage, p.clock, p.stamps++);
+        }
+        p.ev.push_back(EV_TIME);
+        return;
+    }
     if (q->seg + 1 < q->live.size()) q->seg++;
     q->started = 1;
     q->cur.ev.push_back(op == CG_COUNTER_RESET ? EV_RESET : EV_REPORT);
@@ -188,14 +248,7 @@ void vk_query_batch_end(Vk *v, uint64_t fence) {
     if (!q) return;
     q->live.clear(), q->seg = 0, q->active = 0;
     if (q->tail_unknown) q->cur.ev.push_back(EV_UNKNOWN), q->tail_unknown = 0;
-    if (q->cur.ev.empty()) {
-        if (q->cur.qp) {
-            plat_mutex_lock(&q->lock);
-            q->free_pools.push_back(FreePool{q->cur.qp, q->cur.cap});
-            plat_mutex_unlock(&q->lock);
-        }
-        return;
-    }
+    if (q->cur.ev.empty() && !q->cur.clock && !q->cur.qp) return;
     q->cur.fence = fence;
     plat_mutex_lock(&q->lock);
     q->pending.push_back(std::move(q->cur));
@@ -231,6 +284,10 @@ void vk_query_free(Vk *v) {   // (the device idle)
         if (p.qp) vkDestroyQueryPool(v->dev, p.qp, nullptr);
     if (q->cur.qp) vkDestroyQueryPool(v->dev, q->cur.qp, nullptr);
     for (const FreePool &p : q->free_pools) vkDestroyQueryPool(v->dev, p.qp, nullptr);
+    for (const Pending &p : q->pending)
+        if (p.clock) vkDestroyQueryPool(v->dev, p.clock, nullptr);
+    if (q->cur.clock) vkDestroyQueryPool(v->dev, q->cur.clock, nullptr);
+    for (const FreePool &p : q->free_clocks) vkDestroyQueryPool(v->dev, p.qp, nullptr);
     delete q;
     v->queries = nullptr;
 }

@@ -983,12 +983,15 @@ void compact_records_and_query_segments() {
         program(2);
         auto counter = [](int op) { ((CgRecCounter *)cg_rec_put(&w, CG_REC_COUNTER, sizeof(CgRecCounter)))->op = op; };
         counter(CG_COUNTER_RESET);
+        counter(CG_COUNTER_TIMESTAMP_TOP);
         draw();
+        counter(CG_COUNTER_TIMESTAMP);
         draw_idx(CPU_AT, 3);
         counter(CG_COUNTER_REPORT);
         counter(CG_COUNTER_RESET);
         draw();
         auto schedule = run();
+        T_EQ_U64(schedule.timestamp_count, 2);
         T_CHECK(schedule.query_draws == (std::vector<uint32_t>{0, 2, 0, 1}));
         T_CHECK(schedule.query_ops == (std::vector<int>{CG_COUNTER_RESET, CG_COUNTER_REPORT, CG_COUNTER_RESET}));
         T_EQ_U64(schedule.draws, 3);
@@ -1003,6 +1006,7 @@ void compact_records_and_query_segments() {
         schedule.reset();
         T_CHECK(schedule.query_draws == std::vector<uint32_t>{0});
         T_CHECK(schedule.query_ops.empty());
+        T_EQ_U64(schedule.timestamp_count, 0);
         return size;
     };
     const auto legacy = build(false);

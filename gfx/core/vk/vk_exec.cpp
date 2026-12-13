@@ -957,7 +957,12 @@ void apply(Enc &e, const CgRecHdr *h) {
         }
         break;
     }
-    case CG_REC_COUNTER: vk_query_op(e.v, ((const CgRecCounter *)a)->op); break;   // CPU query bookkeeping
+    case CG_REC_COUNTER: {
+        const int op = ((const CgRecCounter *)a)->op;
+        if (op == CG_COUNTER_TIMESTAMP || op == CG_COUNTER_TIMESTAMP_TOP) e.mark_dirty(WORK_ALL);
+        vk_query_op(e.v, e.cb, op);
+        break;
+    }
     case CG_REC_BLEND_COLOR:
         if (memcmp(s.blend_color, ((const CgRecBlendColor *)a)->rgba, 16)) {
             memcpy(s.blend_color, ((const CgRecBlendColor *)a)->rgba, 16);

@@ -463,6 +463,13 @@ can overwrite those bytes. This keeps initial uploads independent of the frame s
 pool allocation releases the idle buffer before retrying. Set `CG_VK_REUSE_POOL_UPLOAD=0` to allocate and free
 the staging buffer for each pool. Direct imports and placed mappings do not use it.
 
+For eager MIRROR copies, `cg_core_pool_add_group` can register up to 32 independent, page-aligned pools
+with the same flags and at most 16 MiB combined. Each destination has its own range in the upload buffer.
+One command buffer copies the group and one fence covers all copies before any GPU address is published.
+The NVN queue can group across descriptor edits, stopping at writes, prepared imports and virtual pools.
+Overlapping ranges, lazy copies and allocation failures retain the individual registration path.
+Set `CG_VK_GROUP_POOL_UPLOAD=0` to disable grouping independently of staging buffer reuse.
+
 `CG_MEM_AUTO` (the default) takes IMPORT on a unified-memory device that can import, MIRROR otherwise. Unified memory:
 the device type is `INTEGRATED_GPU`, or the device has a single memory heap, device-local, with a memory type that is
 `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`. Can import: `VK_EXT_external_memory_host`, or (macOS)

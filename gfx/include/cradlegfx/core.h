@@ -429,6 +429,9 @@ int cg_core_pool_add_flags(CgCore *c, uint64_t addr, uint64_t size, uint32_t fla
 // for a new pool's storage: preparing over a live pool's pages replaces its map.
 void *cg_core_pool_prepare(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags);
 int cg_core_pool_add_prepared(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags, void *prepared);
+// Try registering a prefix of new CPU-visible pools with common flags in one transfer. Returns
+// the number consumed (zero if unavailable). Register the remainder normally, in order.
+size_t cg_core_pool_add_group(CgCore *c, const CgRange *ranges, size_t count, uint32_t flags);
 // Under the submit lock: a submitted fence to wait for before removing this pool, or 0 for deferred removal.
 uint64_t cg_core_pool_remove_fence(CgCore *c, uint64_t addr);
 void cg_core_pool_remove(CgCore *c, uint64_t addr);

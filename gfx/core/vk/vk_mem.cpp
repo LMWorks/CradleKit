@@ -629,6 +629,7 @@ static Vk::PoolUpload take_pool_upload(Vk *v, uint64_t size) {
 // eviction) until memory is freed (Vk::mem_free_gen)
 static int materialize_pool(Vk *v, PoolBuf &p, bool edit = false, bool publish = true) {
     if (p.buf) return 1;
+    if (vk_submit_terminal(v)) return 0;
     if (v->strict_import && p.cpu_visible) {
         if (!back_imported(v, p) || (publish && !pool_publish(v, p, false, edit))) {
             vk_log(v, "core: buffer use of pool [%#llx,+%#llx) could not import backing: %s",
@@ -893,6 +894,72 @@ void vk_mem_pool_diag(Vk *v) {
            (unsigned long long)v->pool_dedicated_peak.load(std::memory_order_relaxed));
 }
 
+// Copy an independent prefix with one fence. Nothing enters the pool table until it completes.
+size_t vk_mem_pool_add_group(Vk *v, const CgRange *ranges, size_t count, uint32_t flags) {
+    if (count < 2 || v->mem_mode != CG_MEM_MIRROR || !v->group_pool_upload || (v->lazy_pools && !v->gpages) ||
+        !(flags & CG_POOL_CPU_VISIBLE) || (flags & (CG_POOL_VIRTUAL | CG_POOL_TEXTURE_ONLY)) ||
+        v->fail_pool_upload || v->diag_pools || v->diag_watch_ranges || v->watch_thread || vk_submit_terminal(v))
+        return 0;
+    uint64_t bytes = 0;
+    size_t n = 0;
+    for (; n < count && n < 32; ++n) {
+        const auto [addr, size] = ranges[n];
+        if (!size || ((addr | size) & 4095) || size > (16ull << 20) - bytes || addr > UINT64_MAX - size) break;
+        auto overlaps = [&](const auto &r) { return r.addr < addr + size && addr < r.addr + r.size; };
+        if (std::any_of(ranges, ranges + n, overlaps) || std::any_of(v->pools.begin(), v->pools.end(), overlaps)) break;
+        bytes += size;
+    }
+    if (n < 2) return 0;
+
+    auto upload = take_pool_upload(v, bytes);
+    if (!upload.buf) return 0;
+    std::vector<std::unique_ptr<PoolBuf>> copies;
+    auto cancel = [&]() {
+        for (auto &p : copies) pool_release(v, *p);
+        vkDestroyBuffer(v->dev, upload.buf, nullptr);
+        vk_free(v, &upload.alloc);
+        return size_t{0};
+    };
+    if (upload.capacity < bytes) return cancel();
+    copies.reserve(n);
+    auto *mapped = static_cast<uint8_t *>(upload.alloc.map);
+    uint64_t offset = 0;
+    for (size_t i = 0; i < n; ++i) {
+        auto p = std::make_unique<PoolBuf>();
+        p->addr = ranges[i].addr, p->size = ranges[i].size, p->cpu_visible = 1;
+        const auto *src = vk_encode_bytes(v, p->addr, p->size);
+        if (!src) return cancel();
+        p->buf = vk_buffer(v, p->size, pool_usage(v), VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &p->a);
+        if (!p->buf) return cancel();
+        memcpy(mapped + offset, src, p->size);
+        offset += p->size;
+        copies.push_back(std::move(p));
+    }
+    VkCommandPool pool;
+    VkCommandBuffer cb = vk_once_begin(v, &pool);
+    if (!cb) return cancel();
+    offset = 0;
+    for (const auto &p : copies) {
+        VkBufferCopy copy = {offset, 0, p->size};
+        vkCmdCopyBuffer(cb, upload.buf, p->buf, 1, &copy);
+        offset += p->size;
+    }
+    vk_barrier_all(cb);
+    // As for a single upload, retain unproven device allocations on terminal failure.
+    if (vk_once_end(v, pool, cb) != VK_SUCCESS) return n;
+    offset = 0;
+    for (auto &p : copies) {
+        const uint64_t addr = p->addr, size = p->size;
+        vk_mem_pool_add(v, addr, size, flags, p.release());
+        if (const auto *added = vk_mem_find(v, addr, size); added && added->buf)
+            mirror_capture_uniform(v, *added, 0, mapped + offset, size);
+        offset += size;
+    }
+    if (v->reuse_pool_upload && !v->pool_upload.buf) v->pool_upload = upload;
+    else vkDestroyBuffer(v->dev, upload.buf, nullptr), vk_free(v, &upload.alloc);
+    return n;
+}
+
 void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBuf *prepared) {
     for (const PoolBuf &p : v->pools)
         if (p.addr == addr) {
@@ -964,7 +1031,8 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
     v->pools.insert(v->pools.begin() + (ptrdiff_t)i, p);
     ++v->pool_generation;
     vk_img_write_back_pools_changed(v, addr, i + 1 < v->pools.size() ? v->pools[i + 1].addr : UINT64_MAX);
-    if (backed && !pool_publish(v, v->pools[i], 0)) {
+    const bool uploaded = was_prepared && p.kind == POOL_COPY;
+    if (backed && !pool_publish(v, v->pools[i], uploaded)) {
         PoolBuf &q = v->pools[i];
 #ifdef __PROSPERO__
         vk_log(v, "core: import pool [%#llx,+%#llx) could not publish its GPU address",
@@ -986,6 +1054,7 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
         backed = 0;
 #endif
     }
+    if (backed && uploaded) ++v->mirror_pool_epoch;
     if (backed && p.kind == POOL_IMPORTED) {
         if (v->import_stats) v->pools[i].import_saved_per_batch = p.size;
         import_access_publish(v);

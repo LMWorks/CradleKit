@@ -77,7 +77,7 @@ static void core_release(CgCore **c);
 _Static_assert(NVN_MESH_DIRECT == CG_MESH_DIRECT && NVN_MESH_DIRECT_3D == CG_MESH_DIRECT_3D &&
                NVN_MESH_INDIRECT == CG_MESH_INDIRECT && NVN_MESH_INDIRECT_3D == CG_MESH_INDIRECT_3D, "mesh draw kinds");
 _Static_assert(CG_PROGRAM_TASK == 1u << CG_STAGE_TASK && CG_PROGRAM_MESH == 1u << CG_STAGE_MESH, "stage bits");
-static int device_none, merge_targets;
+static int device_none, merge_targets, mirror_pools;
 #ifdef __PROSPERO__
 static uint64_t fence_stall_ns = UINT64_C(2000000000);
 static uint64_t fence_progress_at;   // under done_lock, zero until a waiter observes pending work
@@ -241,7 +241,8 @@ static CgCore *core_acquire(int create) {
 #if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
         CgCoreMemInfo mirror_info;
         cg_core_mem_info(made, &mirror_info);
-        if (mirror_info.mode == CG_MEM_MIRROR && cc.device == CG_DEVICE_VULKAN) {
+        mirror_pools = mirror_info.mode == CG_MEM_MIRROR && cc.device == CG_DEVICE_VULKAN;
+        if (mirror_pools) {
             if (mem_mirror_ready()) plat_mirror_enable(1);
             else rt_log("gfx: MIRROR exact writes require full software marks in a zero-based guest arena");
         }
@@ -570,8 +571,39 @@ static void pend_apply(void) {
     __atomic_store_n(&pend_any, 0, __ATOMIC_RELEASE);
     plat_mutex_unlock(&pend_mu);
     CgCore *c = __atomic_load_n(&core, __ATOMIC_ACQUIRE);
+    size_t grouped = 0;
     for (size_t i = 0; i < n && c; i++) {
         const PendOp *o = &q[i];
+        if (o->kind == PEND_POOL && grouped) {
+            --grouped;
+            continue;
+        }
+        // Physical pool registration is independent of descriptor edits. Stop before any
+        // write notification, virtual mapping or prepared import that could observe storage.
+        if (mirror_pools && o->kind == PEND_POOL && !o->u.range.prepared && (o->u.range.flags & CG_POOL_CPU_VISIBLE) &&
+            !(o->u.range.flags & (CG_POOL_TEXTURE_ONLY | CG_POOL_VIRTUAL))) {
+            CgRange ranges[32];
+            size_t count = 0;
+            for (size_t j = i; j < n && count < 32; ++j) {
+                const PendOp *p = &q[j];
+                if (p->kind == PEND_TEXTURE || p->kind == PEND_TEXTURE_GONE || p->kind == PEND_SAMPLER) continue;
+                if (p->kind != PEND_POOL || p->u.range.prepared || p->u.range.flags != o->u.range.flags) break;
+                ranges[count++] = (CgRange){p->u.range.addr, p->u.range.size};
+            }
+            if (count > 1) {
+                HITCH("pending_begin", "pool_group", 0, count);
+                size_t used = cg_core_pool_add_group(c, ranges, count, o->u.range.flags);
+                if (hos_hitch_enabled) {
+                    uint64_t total = 0;
+                    for (size_t j = 0; j < used; ++j) total += ranges[j].size;
+                    HITCH("pending_end", "pool_group", total, used);
+                }
+                if (used) {
+                    grouped = used - 1;
+                    continue;
+                }
+            }
+        }
         const uint64_t bytes = !hos_hitch_enabled ? 0 : o->kind == PEND_TEXTURE ? o->u.tex.img.size
                                : o->kind >= PEND_WRITTEN ? o->u.range.size : 0;
         static const char *const kinds[] = {

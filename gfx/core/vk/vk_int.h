@@ -1058,7 +1058,7 @@ struct Vk {
         Alloc alloc;
         uint64_t capacity = 0;
     } pool_upload;   // idle only, returned after the standalone fence
-    bool reuse_pool_upload = true;
+    bool reuse_pool_upload = true, group_pool_upload = true;
     int fail_pool_upload = 0;   // (tests: CG_VK_FAIL_POOL_UPLOAD=1, a copy's first upload buffer cannot be made)
     uint64_t frame_seq = 0;   // incremented each batch for image LRU tracking
     // Coarse CPU writeback filter. Granules without a candidate need no writeback or submit lock.
@@ -1190,6 +1190,7 @@ void vk_present_feedback(Vk *v);
 void vk_present(Vk *v, Img *src, const int crop[4], const CgCorePresentRequest *request, CgCorePresentTiming *timing);
 
 // vk_mem.cpp
+size_t vk_mem_pool_add_group(Vk *v, const CgRange *ranges, size_t count, uint32_t flags);
 void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBuf *prepared = nullptr);
 // A CPU-visible pool's guest pages placed or imported ahead of its add (any thread; NULL: nothing to do ahead)
 PoolBuf *vk_mem_pool_prepare(Vk *v, uint64_t addr, uint64_t size, uint32_t flags);

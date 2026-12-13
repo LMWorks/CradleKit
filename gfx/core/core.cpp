@@ -854,6 +854,17 @@ int cg_core_pool_add_prepared(CgCore *c, uint64_t addr, uint64_t size, uint32_t 
     if (c->be) c->be->pool_add(c->be->self, addr, size, flags, prepared);
     return 1;
 }
+size_t cg_core_pool_add_group(CgCore *c, const CgRange *ranges, size_t count, uint32_t flags) {
+    if (!c->be || !c->be->pool_add_group || count < 2 || !c->virt.pools.empty()) return 0;
+    core_drain_encode(c);
+    size_t n = c->be->pool_add_group(c->be->self, ranges, count, flags);
+    if (n) {
+        plat_mutex_lock(&c->virt.lock);
+        for (size_t i = 0; i < n; ++i) c->pool_size[ranges[i].addr] = ranges[i].size;
+        plat_mutex_unlock(&c->virt.lock);
+    }
+    return n;
+}
 int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible) {
     return cg_core_pool_add_flags(c, addr, size, cpu_visible ? CG_POOL_CPU_VISIBLE : 0u);
 }

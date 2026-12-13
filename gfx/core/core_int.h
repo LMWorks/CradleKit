@@ -627,6 +627,7 @@ struct Backend {
     bool (*write_virtual_image)(void *self, const CgImage *img, const CgView *view, const CgRegion *r,
                                 const uint8_t *src, uint64_t row_bytes, uint64_t img_bytes);
     void (*pool_add)(void *self, uint64_t addr, uint64_t size, uint32_t flags, void *prepared);   // prepared: NULL or pool_prepare's
+    size_t (*pool_add_group)(void *self, const CgRange *ranges, size_t count, uint32_t flags);
     bool (*scratch_prepare)(void *self, uint64_t address, uint64_t size);
     void *(*pool_prepare)(void *self, uint64_t addr, uint64_t size, uint32_t flags);   // NULL: none
     uint64_t (*pool_remove_fence)(void *self, uint64_t addr);

@@ -11908,7 +11908,7 @@ void page_table_retirement_test() {
     be->destroy(v);
 }
 
-void pool_upload_reuse_test(bool reuse) {
+void pool_upload_reuse_test(bool reuse, bool group = false) {
     CgCoreConfig cfg{};
     cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR;
     CgCoreHost host = {nullptr, sparse_pages, quiet};
@@ -11921,9 +11921,42 @@ void pool_upload_reuse_test(bool reuse) {
     constexpr unsigned stride = 64 << 10;
     const unsigned sizes[] = {4096, stride, 8192, stride};
     VkBuffer buffers[4]{}, large = VK_NULL_HANDLE;
+    CgRange ranges[5]{};
     for (unsigned i = 0; i < 4; ++i) {
         memset(mem + i * stride, 0x30 + i, sizes[i]);
-        be->pool_add(v, A(i * stride), sizes[i], CG_POOL_CPU_VISIBLE, nullptr);
+        ranges[i] = {A(i * stride), sizes[i]};
+    }
+    if (group) {
+        v->lazy_pools = false;
+        v->group_pool_upload = true;
+        ranges[4] = {A(stride + 4096), 4096};   // overlaps the second pool
+        const auto before = v->pools.size();
+        static PFN_vkCreateBuffer create;
+        static unsigned allocations, waits;
+        create = cg::vkCreateBuffer;
+        allocations = waits = 0;
+        cg::vkCreateBuffer = [](VkDevice d, const VkBufferCreateInfo *info, const VkAllocationCallbacks *a, VkBuffer *b) {
+            if ((info->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) && ++allocations == 2)
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            return create(d, info, a, b);
+        };
+        T_EQ_U64(cg::vk_mem_pool_add_group(v, ranges, 5, CG_POOL_CPU_VISIBLE), 0);
+        cg::vkCreateBuffer = create;
+        T_EQ_U64(allocations, 2);
+        T_EQ_U64(v->pools.size(), before);
+        saved_fence_wait = cg::vkWaitForFences;
+        cg::vkWaitForFences = [](VkDevice d, uint32_t count, const VkFence *f, VkBool32 all, uint64_t ns) {
+            ++waits;
+            return saved_fence_wait(d, count, f, all, ns);
+        };
+        T_EQ_U64(cg::vk_mem_pool_add_group(v, ranges, 5, CG_POOL_CPU_VISIBLE), 4);
+        cg::vkWaitForFences = saved_fence_wait;
+        T_EQ_U64(waits, 1);
+        T_EQ_U64(cg::vk_mem_pool_add_group(v, ranges, 4, CG_POOL_CPU_VISIBLE), 0);
+        T_EQ_U64(v->pools.size(), before + 4);
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        if (!group) be->pool_add(v, A(i * stride), sizes[i], CG_POOL_CPU_VISIBLE, nullptr);
         const auto *p = cg::vk_mem_buf(v, A(i * stride), sizes[i]);
         T_CHECK(p && p->buf);
         if (!p || !p->buf) { be->destroy(v); return; }
@@ -11932,7 +11965,7 @@ void pool_upload_reuse_test(bool reuse) {
         if (reuse) {
             if (i == 1) large = v->pool_upload.buf;
             if (i >= 2) T_CHECK(v->pool_upload.buf == large);
-            T_EQ_U64(v->pool_upload.capacity, i ? stride : sizes[0]);
+            T_EQ_U64(v->pool_upload.capacity, group ? 2 * stride + 12288 : (i ? stride : sizes[0]));
         }
     }
     // Read every device copy after reusing the same staging bytes for different contents.
@@ -14828,6 +14861,8 @@ int main(int argc, char **argv) {
     computed_pooled_refresh_test();
     pool_upload_reuse_test(false);
     pool_upload_reuse_test(true);
+    pool_upload_reuse_test(true, true);
+    pool_upload_reuse_test(false, true);
     for (bool fast : {false, true})
         for (bool batch : {false, true}) staging_mirror_test(fast, batch);
     submit_profile_test();

@@ -367,6 +367,10 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
         return vk_mem_buf(v, address, size) != nullptr;
     };
     b->pool_prepare = be_pool_prepare;
+    if (v->mem_mode == CG_MEM_MIRROR && v->group_pool_upload)
+        b->pool_add_group = [](void *self, const CgRange *ranges, size_t count, uint32_t flags) {
+            return vk_mem_pool_add_group(V(self), ranges, count, flags);
+        };
     b->write_back = be_write_back;
     b->gpu_images = be_gpu_images, b->restore_image = be_restore_image;
     b->gpu_pools = be_gpu_pools, b->pool_restore = be_pool_restore;

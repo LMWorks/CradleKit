@@ -925,7 +925,8 @@ NVN_API(nvnQueuePresentTexture) {
         const uint64_t times[NV_PERF_COLUMNS] = {movie_ns, slot - now};
         nvn_perf_record(NV_PERF_PACE, times, movie, 0);
     }
-    hos_hitch_frame(o->presents);
+    if (hos_hitch_enabled)
+        hos_hitch_frame(o->presents, __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED));
     frame_step_present(slot, o->interval);   // frame_rate.c: the real-time step follows the display times
     vi_history_present(slot);   // ov_gfx.c: nn::vi's frame history (Switch 2 games read it)
     rt_present_crop(o->crop);

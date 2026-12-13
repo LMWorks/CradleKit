@@ -193,13 +193,18 @@ presents exceeds 75 ms. The default `0` disables tracing. The timed interval is
 measured after each guest present returns from the graphics backend. A bounded
 32,768-event ring keeps timestamps without writing during ordinary frames. A
 background thread dumps the long frame, 50 ms of lead-in and 30 ms of follow-up.
-The header gives the time of the oldest retained event and the writer reports
+The header gives the oldest retained timestamp, the per-window present count
+(`frame`) and the cumulative backend count (`total_frame`). Use the latter to
+match `nvn: perf frame` across window recreation. The writer reports
 dropped windows if its 16-window queue fills.
 
 Each event is `ns,host_tid,guest_tid,event,site,a,b`. Timestamps are host
 monotonic nanoseconds and Windows uses QPC. Sort by timestamp when correlating
 overlapping threads. The payloads are hexadecimal:
 
+- `key_signal` records the signaling thread for a condition wait of at least
+  10 ms. Its payload is the key and the selected guest thread handle. The
+  selected thread may still need to reacquire the mutex before it resumes.
 - Guest acquire, present, sync and submit entry events carry the lifted return
   address in `a`. Acquire deadline and wake carry the deadline in `a` and the
   image index in `b`. Acquire end follows re-entry to the guest core.

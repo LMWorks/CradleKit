@@ -18,7 +18,7 @@ typedef struct {
     const char *event, *site;
 } HitchEvent;
 
-typedef struct { uint64_t frame, previous, ns; } HitchWindow;
+typedef struct { uint64_t frame, total_frame, previous, ns; } HitchWindow;
 
 int hos_hitch_enabled;
 static uint64_t threshold_ns;
@@ -41,7 +41,7 @@ void hos_hitch_event(const char *event, const char *site, uint64_t a, uint64_t b
     plat_mutex_unlock(&mu);
 }
 
-void hos_hitch_frame(uint64_t frame) {
+void hos_hitch_frame(uint64_t frame, uint64_t total_frame) {
     if (!hos_hitch_enabled) return;
     uint64_t entry;
     const uint32_t tid = plat_thread_id(), guest = kern_thread_identity(&entry);
@@ -50,7 +50,7 @@ void hos_hitch_frame(uint64_t frame) {
     push((HitchEvent){now, frame, previous ? now - previous : 0, tid, guest, "frame", "guest_present"});
     if (!stop && previous && now - previous > threshold_ns) {
         if (requested - copied < HITCH_WINDOWS) {
-            windows[requested++ % HITCH_WINDOWS] = (HitchWindow){frame, previous, now};
+            windows[requested++ % HITCH_WINDOWS] = (HitchWindow){frame, total_frame, previous, now};
             plat_cond_signal(&changed);
         } else ++dropped;
     }
@@ -59,9 +59,9 @@ void hos_hitch_frame(uint64_t frame) {
 }
 
 static void print_window(HitchWindow w, uint64_t start, uint64_t oldest, unsigned count) {
-    rt_log("hitch: frame %llu interval_ns %llu end_ns %llu window_start_ns %llu ring_oldest_ns %llu events %u",
+    rt_log("hitch: frame %llu interval_ns %llu end_ns %llu window_start_ns %llu ring_oldest_ns %llu events %u total_frame %llu",
            (unsigned long long)w.frame, (unsigned long long)(w.ns - w.previous), (unsigned long long)w.ns,
-           (unsigned long long)start, (unsigned long long)oldest, count);
+           (unsigned long long)start, (unsigned long long)oldest, count, (unsigned long long)w.total_frame);
     char line[1536];
     size_t at = 0;
     for (unsigned i = 0; i < count; ++i) {

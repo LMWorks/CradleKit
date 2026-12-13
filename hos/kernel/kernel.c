@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "hitch_trace.h"
 #include "host.h"
 #include "hot_sample.h"
 #include "kernel.h"
@@ -99,7 +100,7 @@ struct RtThread {
     uint64_t act_pc;           // the guest pc of the SVC or call the thread is stopped at
     // current wait
     int wkind, woke;
-    uint64_t waddr, wkey;
+    uint64_t waddr, wkey, cv_trace_start;
     uint32_t wtag, wres;
     uint64_t wseq;             // registration order: equal priority wakes first come first
     RtThread *next;            // wait list
@@ -3132,6 +3133,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
             t->waddr = addr;
             t->wtag = (uint32_t)x[2];
         }
+        if (hos_hitch_enabled) t->cv_trace_start = plat_now_ns();
         t->wobj = key;
         uint32_t r = block(t, W_CONDVAR, (int64_t)x[3]);   // on timeout user mode takes the lock itself
         unlock();
@@ -3143,7 +3145,12 @@ int kern_svc(Cpu *c, uint32_t imm) {
         if (guest_u32_check(key)) return 1;   // (no result in Horizon: a bad key signals nobody)
         int cnt = (int)x[1], n = 0;
         lock();
-        for (RtThread *w; (cnt <= 0 || n < cnt) && (w = pick(W_CONDVAR, key)); n++) lock_acquire_for(w, w->waddr, w->wtag);
+        for (RtThread *w; (cnt <= 0 || n < cnt) && (w = pick(W_CONDVAR, key)); n++) {
+            // Keep frequent short waits out of the bounded hitch ring.
+            if (hos_hitch_enabled && plat_now_ns() - w->cv_trace_start >= 10000000ull)
+                hos_hitch_event("key_signal", "SignalProcessWideKey", key, w->handle);
+            lock_acquire_for(w, w->waddr, w->wtag);
+        }
         int left = 0;
         for (RtThread *w = g_wait; w && !left; w = w->next) left = w->wkind == W_CONDVAR && w->wkey == key;
         if (!left) st32(key, 0);

@@ -6,7 +6,7 @@
 
 extern int hos_hitch_enabled;
 void hos_hitch_init(void);
-void hos_hitch_frame(uint64_t frame);
+void hos_hitch_frame(uint64_t frame, uint64_t total_frame);
 void hos_hitch_event(const char *event, const char *site, uint64_t a, uint64_t b);
 
 // Event and site must have static storage. Payload expressions are evaluated only when enabled.

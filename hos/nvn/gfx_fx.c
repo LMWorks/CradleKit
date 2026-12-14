@@ -87,7 +87,7 @@ static void apply(const uint8_t *p, size_t bytes, const Done *later, uint64_t fe
         case OP_FENCE_SYNC: {
             sync_t *s = ((const p_fence_sync *)a)->sync;
             if (host.sync_signaled) host.sync_signaled(s, fence);
-            __atomic_store_n(&s->fenced, SYNC_SIGNALED, __ATOMIC_RELEASE);
+            nvn_sync_publish(s, SYNC_SIGNALED);
             break;
         }
         case OP_SIGNAL_EVENT: {
@@ -167,7 +167,7 @@ static void fail_syncs(const uint8_t *p, size_t bytes) {
         const FxHdr *h = (const FxHdr *)p;
         if (h->op == OP_FENCE_SYNC) {
             const p_fence_sync *f = (const void *)(h + 1);
-            __atomic_store_n(&f->sync->fenced, SYNC_FAILED, __ATOMIC_RELEASE);
+            nvn_sync_publish(f->sync, SYNC_FAILED);
         }
         p += h->bytes;
     }

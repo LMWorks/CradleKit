@@ -11,6 +11,9 @@
 #include "host.h"
 #include "nvn_obj.h"
 
+void nvn_sync_park(const sync_t *s, uint64_t t0, uint64_t timeout);
+void nvn_sync_publish(sync_t *s, uint32_t state);
+
 // NVN_API(nvnX) { body }: the strong nvnp_nvnX(Cpu *c); counts the call in gfx_counters, TRACE=gfx logs the first.
 #define NVN_API(n)                                                                                                   \
     static void nvn_impl_##n(Cpu *c);                                                                                \

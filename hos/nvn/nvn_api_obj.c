@@ -878,7 +878,7 @@ NVN_API(nvnWindowAcquireTexture) {
     if (s) {
         __atomic_store_n(&s->fence, 0, __ATOMIC_RELAXED);
         if (nvn_sync_profile_enabled()) nvn_sync_profile_signal(s, 0, 1);
-        __atomic_store_n(&s->fenced, SYNC_SIGNALED, __ATOMIC_RELEASE);
+        nvn_sync_publish(s, SYNC_SIGNALED);
         hos_mark_output(s, sizeof *s);
     }
     if (perf) {

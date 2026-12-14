@@ -552,15 +552,14 @@ NVN_API(nvnSyncFinalize) { ((sync_t *)arg_p(c, 0))->magic = 0; }
 NVN_API(nvnQueueFenceSync) {
     sync_t *s = arg_p(c, 1);
     __atomic_store_n(&s->fence, nvn_fence_last(), __ATOMIC_RELAXED);
-    __atomic_store_n(&s->fenced, SYNC_QUEUED, __ATOMIC_RELEASE);
+    nvn_sync_publish(s, SYNC_QUEUED);
     hos_mark_output(s, sizeof *s);
 }
 // void nvnQueueWaitSync(NVNqueue *q, const NVNsync *s): later commands of q wait on the GPU for the sync. Every sync
 // is a fence of the one host queue (QueueFenceSync) or a window acquire, both of work submitted before: the queue
 // executes in submit order, so the wait is satisfied already.
 NVN_API(nvnQueueWaitSync) { (void)c; }
-// NVNsyncWaitResult nvnSyncWait(const NVNsync *s, uint64_t timeout_ns): a sync never fenced reports a timeout at once;
-// a fenced one is released only after the back end completed that fence value
+// nvnSyncWait waits for publication and then backend completion within one timeout.
 _Atomic uint64_t nvn_perf_sync_ns, nvn_perf_syncs;   // TRACE=perf: nvnSyncWait's blocked time and count
 typedef struct {
     uintptr_t object;
@@ -681,9 +680,9 @@ static void sync_wait(Cpu *c, SyncSample *sample) {
     uint32_t state = __atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE);
     if (sample) sample->initial = state;
     if (!state) {
-        // A sync a command buffer fences (nvnCommandBufferFenceSync) is set when its batch completes: wait for that,
-        // up to the timeout, in 100 us steps; one never fenced times out
+        // Command-buffer fences publish on completion. Keep the short poll for sub-millisecond requests.
         NVN_BLOCKING();
+        const int park = timeout >= 1000000 && rt_knob("NVN_SYNC_PARK", "1");
         uint64_t next_check = 0;
         while (!(state = __atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE))) {
             // The process is stopping. Unwind the host wait before the kernel parks this thread.
@@ -707,8 +706,12 @@ static void sync_wait(Cpu *c, SyncSample *sample) {
                     if (elapsed >= timeout) { ret_x(c, NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); return; }
                 }
             }
-            uint64_t remaining = timeout - elapsed;
-            plat_sleep_ns(remaining < 100000 ? remaining : 100000);
+            if (park) {
+                nvn_sync_park(s, t0, timeout);
+            } else {
+                uint64_t remaining = timeout - elapsed;
+                plat_sleep_ns(remaining < 100000 ? remaining : 100000);
+            }
         }
     }
     const uint64_t fence = __atomic_load_n(&s->fence, __ATOMIC_RELAXED);

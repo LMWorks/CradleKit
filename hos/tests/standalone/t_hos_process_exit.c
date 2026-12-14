@@ -24,6 +24,27 @@ static void second_exit(void *arg) {
     duplicate = kern_begin_exit();
 }
 
+typedef struct { sync_t target, other; uint32_t state; } Publication;
+
+static void publish(void *arg) {
+    Publication *p = arg;
+    plat_event_wait(&entered);
+    plat_sleep_ms(2);
+    nvn_sync_publish(&p->other, SYNC_FAILED);
+    plat_sleep_ms(2);
+    nvn_sync_publish(&p->target, p->state);
+}
+
+static void test_publication(Cpu *c, uint32_t state, uint32_t expected) {
+    Publication p = {.state = state};
+    plat_event_reset(&entered);
+    PlatThread *thread = plat_thread_new(publish, &p, "publish sync");
+    T_CHECK(thread != NULL);
+    if (!thread) return;
+    T_EQ_U64(rt_call(c, wait_fn, 2, (uint64_t)(uintptr_t)&p.target, (uint64_t)1000000000), expected);
+    plat_thread_join(thread);
+}
+
 static void nested_wait(Cpu *c) {
     rt_call(c, wait_fn, 2, (uint64_t)(uintptr_t)&pending, UINT64_MAX);
     __atomic_store_n(&unwound, 1, __ATOMIC_RELEASE);
@@ -85,6 +106,11 @@ int main(void) {
     sync_t failed = {.fenced = SYNC_FAILED};
     T_EQ_U64(rt_call(c, wait_fn, 2, (uint64_t)(uintptr_t)&failed, UINT64_MAX), NVN_SYNC_WAIT_RESULT_FAILED);
     T_EQ_U64(rt_call(c, wait_fn, 2, (uint64_t)(uintptr_t)&pending, (uint64_t)0), NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+    uint64_t before = plat_now_ns();
+    T_EQ_U64(rt_call(c, wait_fn, 2, (uint64_t)(uintptr_t)&pending, (uint64_t)2500000), NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+    T_CHECK(plat_now_ns() - before >= 2500000);
+    test_publication(c, SYNC_SIGNALED, NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED);
+    test_publication(c, SYNC_FAILED, NVN_SYNC_WAIT_RESULT_FAILED);
     plat_event_reset(&entered);
     uint32_t blocked = start(c, 1);
     for (int i = 0; i < 1000 && kern_thread_state(blocked) != KERN_WAIT_SYNC; ++i) plat_sleep_ms(1);

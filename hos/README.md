@@ -101,6 +101,11 @@ window. A game names its own rows, regroups or hides the library's and changes t
 focus from the person at the machine sets SDL's `SDL_WINDOW_ACTIVATE_WHEN_SHOWN=0` and, on macOS, `SDL_MAC_BACKGROUND_APP=1`
 (both windows then open without activating the process).
 
+`NVN_SYNC_PARK` (default 1) lets `nvnSyncWait` sleep until the sync is published, with a 1 ms wake
+interval to check shutdown and device loss. Requests shorter than 1 ms keep polling to avoid rounding
+up on hosts with millisecond timers. Set it to 0 to poll all unpublished syncs. Once a fence is
+published the backend handles completion as usual.
+
 With `TRACE=perf`, `nvn: perf frame` reports the presenting guest thread, requested interval, wall time
 between present returns, and time between requested display slots. The activity records contain the group,
 guest thread handle, guest entry address, call count, and six durations in milliseconds. Calls are charged

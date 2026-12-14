@@ -28,6 +28,8 @@ class Options:
     # 58.8 fps, six alternating 60 s runs); 6 came from 300 hot TotK functions (fewest instructions at 4-6). Orbitals
     # still uses 6, unmeasured at 10.
     reg_locals: int = 10
+    # SIMD leaf functions can keep vector registers live across guest loads and stores.
+    restrict_simd_leaf: bool = False
     # Reload X19-X29 and SP after a call too (False), instead of trusting AAPCS64 (True). False is slower and only for
     # telling a broken callee from a generator bug.
     callee_saved_trust: bool = True

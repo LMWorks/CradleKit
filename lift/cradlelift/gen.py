@@ -1272,6 +1272,11 @@ class Loops:
         return scope == 'call_free' or bool(self.why(i, ins))
 
 
+# A host call can reach Cpu through thread state. Keep the ordinary ABI spelling across those boundaries.
+LEAF_ESCAPE = re.compile(r'\b(?:f_[0-9a-f]+|rt_(?!udf\()\w+|hos_\w+)\s*\(')
+LEAF_MEMORY = re.compile(r'\b(?:LD|ST)(?:8|16|32|64|128)\(')
+
+
 def chunk_text(name, number, emitter, fns, *, hot=False):
     """C text of one chunk. fns: [(entry, end)]."""
     body, refs = [], set()
@@ -1283,6 +1288,10 @@ def chunk_text(name, number, emitter, fns, *, hot=False):
     for entry, end in fns:
         lines, r = emitter.function(entry, end)
         text = '\n'.join(lines)
+        if (opt.restrict_simd_leaf and not emitter.pin and not r and 'c->v[' in text
+                and text.startswith(f'void {fname(entry)}(Cpu *c) {{') and LEAF_MEMORY.search(text)
+                and not LEAF_ESCAPE.search(text, text.index('{'))):
+            text = text.replace('(Cpu *c)', '(Cpu *__restrict c)', 1)
         if outline and entry - emitter.mod.base not in emitter.inline_keep:
             # In this mode every mark is inside its reservation, including those for coalesced stores.
             text = text.replace('RT_PRESTORE(', f'RT_PRESTORE_OUTLINED_AT({hx(entry)}, ')

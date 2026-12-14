@@ -150,6 +150,7 @@ are the fixes; a game's real choices are set in its profile.
 
 | Option | Default | DKB now | Orbitals now | What it is |
 |---|---|---|---|---|
+| `restrict_simd_leaf` | false | | | In the C backend, qualify the CPU pointer with `__restrict` for SIMD leaves accessing guest memory. Guest memory and profiler callbacks must not alias the active CPU state. Disable for runtimes that expose that state. Calls, runtime transitions and the pinned ABI keep their ordinary signatures. |
 | `reg_locals` | 10 | 10 | Game profile | Register budget for C locals, optionally restricted by a played-function list |
 | `callee_saved_trust` | true | true | true | Trust AAPCS64 across calls (false: debugging) |
 | `stlr` | `seq_cst` | `release` | `seq_cst` | STLR as a seq_cst store (XCHG on x86) so STLR;LDAR stays ordered as on ARM. A fix DKB lacks |

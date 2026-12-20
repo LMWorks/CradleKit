@@ -1204,6 +1204,18 @@ extern "C" int cio_input_rumble_hd(int player, const float v[2][4], uint32_t ms)
     return ok;
 }
 
+// The order is what a device can play, richest first: the waveform carries both bands and their frequencies, an HD
+// packet carries them to a Switch pad, and the two motors carry what is left of them -- each band's stronger side,
+// through the caller's curve. A haptic pad answers 0 here until its first streamed value has started the waveform,
+// which is why the motors still run for that one value.
+extern "C" int cio_input_rumble_value(int player, const float v[2][4], uint32_t ms, float curve, float strength) {
+    if (!v) return 0;
+    if (cio_input_rumble_stream(player, v)) return 1;
+    if (cio_input_rumble_hd(player, v, ms)) return 1;
+    const float lo = v[0][0] > v[1][0] ? v[0][0] : v[1][0], hi = v[0][2] > v[1][2] ? v[0][2] : v[1][2];
+    return cio_input_rumble(player, cio_rumble_motor(lo, curve, strength), cio_rumble_motor(hi, curve, strength), ms);
+}
+
 extern "C" int cio_input_rumble_stream(int player, const float v[2][4]) {
     cio::Lock l(&g_lock);
     Device *e = rumble_dev(player);

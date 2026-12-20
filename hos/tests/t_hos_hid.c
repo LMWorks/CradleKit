@@ -5,6 +5,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "ov_hid.c"
 #include "t.h"
@@ -56,7 +57,25 @@ void cio_input_poll(int player, int flags, CioPoll *out) {
 CioMotion *cio_input_motion(int player) { (void)player; return NULL; }
 int cio_motion_read(CioMotion *m, CioSixAxis *out, int max, uint64_t now_ns) { (void)m, (void)out, (void)max, (void)now_ns; return 0; }
 void cio_input_motion_start(void) {}
-int cio_input_rumble(int player, uint16_t low, uint16_t high, uint32_t ms) { (void)player, (void)low, (void)high, (void)ms; return 1; }
+static int rumble_calls, stream_calls, rumble_player, stream_player;
+static uint16_t rumble_low, rumble_high;
+static uint32_t rumble_ms;
+static float stream_v[2][4];
+static float stream_curve, stream_strength;
+int cio_input_rumble(int player, uint16_t low, uint16_t high, uint32_t ms) {
+    rumble_calls++, rumble_player = player, rumble_low = low, rumble_high = high, rumble_ms = ms;
+    return 1;
+}
+// the library's one entry point: the test stands in for it and records what the service handed over
+int cio_input_rumble_value(int player, const float v[2][4], uint32_t ms, float curve, float strength) {
+    stream_calls++, stream_player = player, stream_curve = curve, stream_strength = strength;
+    memcpy(stream_v, v, sizeof stream_v);
+    rumble_calls++, rumble_ms = ms;
+    rumble_low = cio_rumble_motor(v[0][0] > v[1][0] ? v[0][0] : v[1][0], curve, strength);
+    rumble_high = cio_rumble_motor(v[0][2] > v[1][2] ? v[0][2] : v[1][2], curve, strength);
+    rumble_player = player;
+    return 1;
+}
 uint16_t cio_rumble_motor(float a, float curve, float strength) { (void)curve, (void)strength; return (uint16_t)(a * 65535); }
 
 // ---- calling the overrides
@@ -176,6 +195,38 @@ int main(void) {
     T_EQ_U64(call(ov_led, ptr(&idh), 0, 0), 0x1);
     uint32_t other = 0x10;
     T_EQ_U64(call(ov_led, ptr(&other), 0, 0), 0);
+
+    // vibration: every value the game sets reaches the waveform stream with its two frequencies intact, while the two
+    // motors keep taking the stronger side's amplitudes. Amplitudes are clamped, frequencies passed as they came.
+    mask = 3;
+    players_cfg = "2";
+    start_once(NULL);
+    uint32_t vid = 1;                                       // player 2's npad id
+    uint32_t hl = handle_of(vid, 0), hr = handle_of(vid, 1);
+    VibrationValue left = {0.5f, 180.0f, 0.25f, 400.0f};
+    call(ov_vib_send, ptr(&hl), ptr(&left), 0);
+    T_CHECK(stream_calls == 1 && rumble_calls == 1 && stream_player == 1 && rumble_player == 1);
+    T_CHECK(stream_curve == 0.6f && stream_strength == 1.3f);   // the Switch feel, passed down, not applied here
+    T_CHECK(stream_v[0][0] == 0.5f && stream_v[0][1] == 180.0f && stream_v[0][2] == 0.25f && stream_v[0][3] == 400.0f);
+    T_CHECK(stream_v[1][0] == 0 && stream_v[1][2] == 0);    // the right side untouched
+    T_EQ_U64(rumble_low, (uint16_t)(0.5f * 65535));
+    T_EQ_U64(rumble_high, (uint16_t)(0.25f * 65535));
+    T_EQ_U64(rumble_ms, 250);
+
+    VibrationValue right = {1.5f, 90.0f, 0.125f, 1000.0f};  // an amplitude past full scale
+    call(ov_vib_send, ptr(&hr), ptr(&right), 0);
+    T_CHECK(stream_calls == 2 && stream_v[1][0] == 1.0f && stream_v[1][1] == 90.0f);
+    T_CHECK(stream_v[1][2] == 0.125f && stream_v[1][3] == 1000.0f);
+    T_CHECK(stream_v[0][0] == 0.5f && stream_v[0][3] == 400.0f);   // the left side still there
+    T_EQ_U64(rumble_low, (uint16_t)(1.0f * 65535));         // the stronger side drives each motor
+    T_EQ_U64(rumble_high, (uint16_t)(0.25f * 65535));
+
+    VibrationValue off = {0, 160.0f, 0, 320.0f};            // both sides silent: the motors stop, the stream fades
+    call(ov_vib_send, ptr(&hl), ptr(&off), 0);
+    call(ov_vib_send, ptr(&hr), ptr(&off), 0);
+    T_CHECK(stream_calls == 4 && rumble_calls == 4);
+    T_EQ_U64(rumble_ms, 0);
+    T_CHECK(stream_v[0][0] == 0 && stream_v[1][0] == 0 && stream_v[0][1] == 160.0f);
 
     return T_DONE();
 }

@@ -451,11 +451,17 @@ static void ov_vib_info(Cpu *c) {
     hos_mark_output(out, sizeof *out);
 }
 
+#define RUMBLE_CURVE 0.6f      // a Switch amplitude is felt further up the motors' range
+#define RUMBLE_STRENGTH 1.3f
+
 static VibrationValue vib_last[CIO_MAX_PLAYERS][2];
 static float clamp01(float v) { return v > 0 ? (v < 1 ? v : 1) : 0; }   // NaN -> 0
 
-// The two sides onto the heavy (low band) and light (high band) motor, the stronger side driving each; every send lasts
-// 250 ms, renewed while the game keeps sending, so the pad stops by itself when it stops.
+// Both sides as the game set them, then the two motors: a pad with voice-coil actuators (a DualSense) plays the two
+// bands as a waveform and leaves its motors alone, while every other pad -- and that one until its stream starts, or
+// once it fails or rumble_haptics goes off -- takes the heavy (low band) and light (high band) motor, the stronger
+// side driving each. Only the motor call carries a duration: every send lasts 250 ms, renewed while the game keeps
+// sending, so the pad stops by itself when it stops; the waveform fades on its own once no value arrives.
 static void vib_send(Cpu *c) {
     const uint32_t *h = arg_p(c, 0);
     const VibrationValue *v = arg_p(c, 1);
@@ -465,11 +471,16 @@ static void vib_send(Cpu *c) {
     int side = *h >> 16 & 1;
     plat_mutex_lock(&lock);
     vib_last[player][side] = *v;
-    float lo = fmaxf(clamp01(vib_last[player][0].amp_low), clamp01(vib_last[player][1].amp_low));
-    float hi = fmaxf(clamp01(vib_last[player][0].amp_high), clamp01(vib_last[player][1].amp_high));
+    const VibrationValue both[2] = {vib_last[player][0], vib_last[player][1]};
     plat_mutex_unlock(&lock);
+    const float stream[2][4] = {
+        {clamp01(both[0].amp_low), both[0].freq_low, clamp01(both[0].amp_high), both[0].freq_high},
+        {clamp01(both[1].amp_low), both[1].freq_low, clamp01(both[1].amp_high), both[1].freq_high}};
+    const int on = stream[0][0] > 0 || stream[1][0] > 0 || stream[0][2] > 0 || stream[1][2] > 0;
     start();
-    cio_input_rumble(player, cio_rumble_motor(lo, 0.6f, 1.3f), cio_rumble_motor(hi, 0.6f, 1.3f), lo > 0 || hi > 0 ? 250 : 0);
+    // RUMBLE_CURVE and RUMBLE_STRENGTH shape what a Switch amplitude feels like on a two-motor pad; which device
+    // plays the value, and how, is the input library's to decide.
+    cio_input_rumble_value(player, stream, on ? 250 : 0, RUMBLE_CURVE, RUMBLE_STRENGTH);
 }
 static void ov_vib_send(Cpu *c) { vib_send(c); }
 // void GetActualVibrationValue(VibrationValue *out, const VibrationDeviceHandle &): the last value sent

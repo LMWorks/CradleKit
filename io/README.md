@@ -142,8 +142,10 @@ to 200 Hz is 0.025 (bound 0.031; a phase reset at each value gives 0.97), over t
 takes the two motors until its first streamed value starts the waveform, then the stream alone (`cio_input_rumble`
 returns 0 for it), and the motors again once its stream failed or `rumble_haptics` (default 1) was turned off. Switch 2
 pads have no `stream_active` and stream always, as before. `CioDeviceInfo.haptics` marks the pads that can. The library
-streams for every player; the runtimes must call `cio_input_rumble_stream` for every player too (DKB Recomp's
-`ov_input.c` calls it for player 0 only).
+streams for every player. A runtime that holds a full HD value calls `cio_input_rumble_value` for every player and
+nothing else: it tries the waveform, then a Switch pad's HD packet, then the two motors with each band's stronger
+side through the caller's curve, so the chain lives here and not in every runtime (DKB Recomp's `ov_input.c` still
+drives the three calls itself, for player 0 only).
 
 **PS5** (`input/ps5/haptics_ps5.cpp`, `input/ps5/input_ps5.cpp`). Facts used (the console's AudioOut2 interface, all
 declared by hand in `core/ps5_sce.h`; the payload SDK's `libSceAudioOut` stubs export the names, and a title link that

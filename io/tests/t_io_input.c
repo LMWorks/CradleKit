@@ -205,6 +205,22 @@ int main(void) {
     T_CHECK(cio_input_rumble_stream(1, v) == 0 && cio_input_rumble(1, 7000, 8000, 100) == 1);
     cio_input_virtual_rumble(pc, &lo, &hi, NULL, NULL);
     T_CHECK(lo == 7000 && hi == 8000 && cio_input_virtual_stream(pc, -1) == 3);
+
+    // one value, every device: the same call reaches the waveform on this pad, the HD packet on the Switch pad and
+    // the motors on the plain one, so a runtime needs no chain of its own. With the stream still failing here, the
+    // value falls through to the motors, each band's stronger side through the curve.
+    static const float two[2][4] = {{0.25f, 200, 0.5f, 400}, {0.75f, 180, 0.125f, 900}};
+    T_CHECK(cio_input_rumble_value(1, two, 100, 0.6f, 1.3f) == 1);
+    cio_input_virtual_rumble(pc, &lo, &hi, NULL, NULL);
+    T_CHECK(lo == cio_rumble_motor(0.75f, 0.6f, 1.3f) && hi == cio_rumble_motor(0.5f, 0.6f, 1.3f));
+    cio_input_virtual_stream(pc, 0);   // the stream works again: it takes the whole value, the motors stop
+    cio_input_rumble(1, 0, 0, 0);
+    int before = cio_input_virtual_stream(pc, -1);
+    T_CHECK(cio_input_rumble_value(1, two, 100, 0.6f, 1.3f) == 1);
+    T_CHECK(cio_input_virtual_stream(pc, -1) == before + 1);
+    cio_input_virtual_rumble(pc, &lo, &hi, NULL, NULL);
+    T_CHECK(lo == 0 && hi == 0);
+    T_CHECK(cio_input_rumble_value(1, NULL, 100, 0.6f, 1.3f) == 0);
     cio_input_virtual_detach(pc);
     poll_(0);
     T_CHECK(cio_input_player_mask() == 1);

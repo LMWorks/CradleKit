@@ -323,6 +323,12 @@ int cio_input_guest_pads(void);         // players on devices the filter called 
 // Each returns 1 if the player's device took it; a device takes one kind at a time. Call _stream for every player
 // with every value and the two-motor call too: a haptic pad takes the stream once it has started it and the motors
 // until then, and again after its stream failed or rumble_haptics was turned off.
+// One value, every device: the library plays it the best way the player's device can, so a runtime that has a full
+// HD value needs this call alone. The waveform takes the whole value (voice coils, Switch 2 BLE), else a Switch pad
+// takes an HD packet, else the two motors do, the stronger side driving each band through curve and strength (as
+// cio_rumble_motor applies them). Returns 1 if any of them took it. The three calls below stay for runtimes that
+// have motor values of their own, or that drive one path on purpose.
+int cio_input_rumble_value(int player, const float v[2][4], uint32_t ms, float curve, float strength);
 int cio_input_rumble(int player, uint16_t low, uint16_t high, uint32_t ms);
 int cio_input_rumble_hd(int player, const float v[2][4], uint32_t ms);
 int cio_input_rumble_stream(int player, const float v[2][4]);

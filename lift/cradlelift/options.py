@@ -8,7 +8,7 @@ README.md has the table of which game needs which value.
 
 Three kinds of option:
 - real choices (stlr, cntfrq, setjmp, reg_locals, lazy_fcmp, ...): both values are correct for some runtime;
-- fixes and coverage one lifter had and the other did not (loop_barrier, adrp_clobber_check, padded_prologues, pacga,
+- fixes and coverage one lifter had and the other did not (loop_barrier, adrp_clobber_check, padded_starts, pacga,
   fp16_sign, pac_branches): the default is the fix, for every game; the old value exists only so that the
   original output can be reproduced (tools/equiv.py) and a hunk of a diff can be traced to the fix that made it;
 - Grapnel's (loop_poll, mem_base, dirty_marks, fpsr, fast_fp and their variants; shared-platform-plan.md 3.4, 3.5,
@@ -71,9 +71,9 @@ class Options:
     # ADRP+ADD pairing in discovery stops at an instruction that writes the ADRP's register in between (Orbitals issue
     # #40: a false function start split a switch). DKB lacks it.
     adrp_clobber_check: bool = True
-    # A PACIBSP, PACIASP or BTI c right after a zero word (the linker's padding) is a function start (Orbitals: a
-    # function reached only through a C++ member-function pointer). DKB lacks it.
-    padded_prologues: bool = True
+    # Any instruction right after a zero word (the linker's padding) is a function start (Orbitals: functions reached
+    # only through C++ member-function pointers, with or without a PAC prologue). DKB lacks it.
+    padded_starts: bool = True
     # PAC branches: 'all' lifts BRA{A,B}[Z], BLRA{A,B}[Z] and RETA{A,B} as BR, BLR and RET (DKB); 'ret' only RETAA and
     # RETAB (Orbitals), the others becoming traps.
     pac_branches: str = 'all'

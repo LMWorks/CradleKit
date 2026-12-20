@@ -45,9 +45,13 @@ callee2:
 far:
     ret
     .word 0                     // the linker's padding (udf #0) ...
-padded:                         // ... then PACIBSP: a start only with options.padded_prologues
+padded:                         // ... then PACIBSP: a start only with options.padded_starts
     .inst 0xd503237f
     ret
+    .word 0
+thunk:                          // no prologue after padding (Orbitals main+0x4101cb0, a thunk): a start too
+    ldr x0, [x0]                // (a tail call by B: a BR here would make by_adr's ADR a jump-table anchor)
+    b far
 """
 
 JUMPTABLE = r"""
@@ -140,14 +144,14 @@ class Discovery(unittest.TestCase):
 
     def test_default(self):
         got, stats = self.starts(Options())
-        self.assertEqual(got, {'main_fn', 'callee', 'by_adr', 'by_adrp', 'far', 'padded'})
-        self.assertEqual(stats['padded_prologues_new'], 1)
+        self.assertEqual(got, {'main_fn', 'callee', 'by_adr', 'by_adrp', 'far', 'padded', 'thunk'})
+        self.assertEqual(stats['padded_starts_new'], 2)
 
     def test_legacy_dkb(self):
         # DKB's discovery: no ADRP clobber check, no padded prologues
-        got, stats = self.starts(Options(adrp_clobber_check=False, padded_prologues=False))
+        got, stats = self.starts(Options(adrp_clobber_check=False, padded_starts=False))
         self.assertEqual(got, {'main_fn', 'callee', 'clobbered', 'by_adr', 'by_adrp', 'far'})
-        self.assertNotIn('padded_prologues', stats)
+        self.assertNotIn('padded_starts', stats)
 
 
 @unittest.skipUnless(sample.available(), 'needs clang with the AArch64 target, ld.lld and llvm-objcopy')

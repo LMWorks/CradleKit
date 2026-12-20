@@ -17,8 +17,8 @@ Output, under --out:
 Function discovery runs in this process, vectorised over the module's .text words. Function starts are the module
 seeds (.eh_frame_hdr, exported FUNC symbols, RELATIVE relocation targets), every BL target, code addresses
 materialised by ADR or ADRP+ADD (except an ADR that anchors a jump table: one with a `br` in the next 16
-instructions, or one an ADD register form uses as its base right after), and (options.padded_prologues) a PAC or BTI
-prologue right after padding. A function is [start, next start). A direct branch whose target lies outside its
+instructions, or one an ADD register form uses as its base right after), and (options.padded_starts) any instruction
+right after padding. A function is [start, next start). A direct branch whose target lies outside its
 function makes the target a new start, until no new start appears.
 
 Emission runs in worker processes, one chunk per task. Each worker loads the modules itself, lifts one function at a
@@ -380,23 +380,24 @@ def discover(mod, opt=None):
 
     bl_tgt = bl_tgt[(bl_tgt >= 0) & (bl_tgt < n)]
     found_starts = [seeds, bl_tgt, mat]
-    if opt.padded_prologues:
-        # A prologue right after padding: PACIBSP, PACIASP or BTI c with a zero word (`udf #0`, the linker's fill
-        # between functions) before it. Code never falls through a `udf`, so the prologue is only entered by a jump to
-        # it: a function whose address the steps above do not see. Orbitals (Unreal) calls main+0x4137a50 through a C++
-        # member-function pointer `{ptr, adj}` it reads from an object (`blr` at main+0x122b98c): "no function at guest
-        # pc main+0x4137a50: not a function start".
-        prologue = (w == 0xD503237F) | (w == 0xD503233F) | (w == 0xD503245F)
-        prologue[1:] &= w[:-1] == 0
-        prologue[0] = False
-        pro = idx(prologue)
+    if opt.padded_starts:
+        # An instruction right after padding (a zero word, `udf #0`, the linker's fill between functions): code never
+        # falls through a `udf`, so the word after it is only entered by a jump to it, a function whose address the
+        # steps above do not see. Orbitals (Unreal) calls such functions through C++ member-function pointers
+        # `{ptr, adj}` it reads from objects (`blr` at main+0x122b98c): main+0x4137a50 (a PACIBSP prologue) and
+        # main+0x4101cb0 (a leaf thunk, `ldr; ldr; ldr; br x1`, no prologue at all), each "no function at guest pc
+        # ...: not a function start" until found here. In Orbitals' main every such word is 16-byte aligned.
+        pad = (w != 0)
+        pad[1:] &= w[:-1] == 0
+        pad[0] = False
+        pro = idx(pad)
         found_starts.append(pro)
     starts = np.unique(np.concatenate(found_starts))
     stats = {'seeds': int(len(seeds)), 'bl_targets': int(len(np.unique(bl_tgt))),
              'materialised_targets': int(len(np.unique(mat)))}
-    if opt.padded_prologues:
-        stats['padded_prologues'] = int(len(pro))
-        stats['padded_prologues_new'] = int(len(np.setdiff1d(pro, np.concatenate([seeds, bl_tgt, mat]))))
+    if opt.padded_starts:
+        stats['padded_starts'] = int(len(pro))
+        stats['padded_starts_new'] = int(len(np.setdiff1d(pro, np.concatenate([seeds, bl_tgt, mat]))))
     stats['initial_starts'] = int(len(starts))
 
     rounds = 0

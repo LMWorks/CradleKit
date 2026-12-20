@@ -478,6 +478,96 @@ MirrorStageWrites vk_mirror_stage_writes(const StageBin &stage) {
     return result;
 }
 
+// Builds shader objects (or modules when make_modules is set) for a stage set's bins.
+// fs_code_override, when non-null, replaces the fragment stage's SPIR-V (already binding-based).
+static int create_set_shaders(Vk *v, const Program *p, const VkProg *vp,
+                              const std::vector<VkDescriptorSetLayoutBinding> &bl,
+                              const std::vector<VkDescriptorSetLayout> &sets,
+                              const std::vector<VkPushConstantRange> &push,
+                              const std::vector<uint32_t> *fs_code_override, uint64_t variant_key,
+                              bool make_modules, VkShaderEXT out_sh[CG_STAGES], VkShaderModule out_mod[CG_STAGES],
+                              VkShaderStageFlagBits *out_bits, char *why, size_t why_size) {
+    static const int order[] = {CG_STAGE_TASK, CG_STAGE_MESH, CG_STAGE_VS,  CG_STAGE_TCS,
+                                CG_STAGE_TES,  CG_STAGE_GS,   CG_STAGE_FS,  CG_STAGE_CS};
+    const int ngraphics = 7;   // order[0 .. 6]
+    int nstages = 0;
+    for (int s : order)
+        if (vp->bin[s] && vp->bin[s]->refl) nstages++;
+    std::vector<std::vector<uint32_t>> code;
+    std::vector<VkShaderCreateInfoEXT> ci;
+    std::vector<int> which;
+    code.reserve(CG_STAGES);
+    for (int k = 0; k < CG_STAGES; k++) {
+        int s = order[k];
+        if (!vp->bin[s] || !vp->bin[s]->refl) continue;
+        const StageBin &b = *vp->bin[s];
+        if (fs_code_override && s == CG_STAGE_FS) code.push_back(*fs_code_override);
+        else code.push_back(with_binding_base(b.spirv, b.words, vp->binding_base[s]));
+        if (const char *dir = getenv("CG_VK_DUMP_SPV")) {   // diagnosis: every stage's SPIR-V as the device gets it
+            char path[512];
+            if (fs_code_override && s == CG_STAGE_FS)
+                snprintf(path, sizeof path, "%s/p%u-s%d-t%llx.spv", dir, p->id, s, (unsigned long long)variant_key);
+            else
+                snprintf(path, sizeof path, "%s/p%u-s%d.spv", dir, p->id, s);
+            if (FILE *f = fopen(path, "wb")) fwrite(code.back().data(), 4, code.back().size(), f), fclose(f);
+            if (!fs_code_override) {
+                snprintf(path, sizeof path, "%s/p%u-s%d.ctl", dir, p->id, s);
+                if (FILE *f = fopen(path, "wb")) fwrite(b.control.data(), 1, b.control.size(), f), fclose(f);
+                snprintf(path, sizeof path, "%s/p%u-s%d.code", dir, p->id, s);
+                if (FILE *f = fopen(path, "wb")) fwrite(b.code.data(), 1, b.code.size(), f), fclose(f);
+            }
+        }
+        VkShaderStageFlags next = 0;
+        for (int j = k + 1; j < ngraphics; j++)
+            if (vp->bin[order[j]] && vp->bin[order[j]]->refl) {
+                next = stage_bit(order[j]);
+                break;
+            }
+        VkShaderCreateInfoEXT c = vk_shader_object_info(!make_modules && (vp->stage_pin32 >> s & 1));
+        c.flags = nstages > 1 && s != CG_STAGE_CS ? VK_SHADER_CREATE_LINK_STAGE_BIT_EXT : 0;
+        if (s == CG_STAGE_MESH && !(vp->bin[CG_STAGE_TASK] && vp->bin[CG_STAGE_TASK]->refl))   // (drawn with no task stage bound)
+            c.flags |= VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT;
+        c.stage = stage_bit(s), c.nextStage = next, c.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
+        c.codeSize = code.back().size() * 4, c.pCode = code.back().data(), c.pName = "main";
+        c.setLayoutCount = (uint32_t)sets.size(), c.pSetLayouts = sets.data();
+        c.pushConstantRangeCount = (uint32_t)push.size(), c.pPushConstantRanges = push.data();
+        ci.push_back(c);
+        which.push_back(s);
+    }
+    if (make_modules) {   // the pipeline path or compute: modules, made into pipelines per key (vk_exec.cpp)
+        for (size_t i = 0; i < which.size(); i++) {
+            VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, ci[i].codeSize,
+                                           (const uint32_t *)ci[i].pCode};
+            VkResult r = vkCreateShaderModule(v->dev, &mi, nullptr, &out_mod[which[i]]);
+            if (r) {
+                snprintf(why, why_size, "vkCreateShaderModule failed (%d)", (int)r);
+                return 0;
+            }
+            if (out_bits) out_bits[which[i]] = stage_bit(which[i]);
+        }
+    } else {
+        std::vector<VkShaderEXT> out(ci.size(), VK_NULL_HANDLE);
+        std::string bin = v->sobin_dir.empty() || ci.empty() ? "" : vk_sobin_path(v, ci, bl, push);
+        VkResult r = VK_SUCCESS;
+        if (bin.empty() || !sobin_load(v, bin, ci, out.data())) {
+            r = ci.empty() ? VK_ERROR_UNKNOWN : vkCreateShadersEXT(v->dev, (uint32_t)ci.size(), ci.data(), nullptr, out.data());
+            if (!r) __atomic_fetch_add(&v->sobin_compiled, ci.size(), __ATOMIC_RELAXED);
+            if (!r && !bin.empty()) sobin_store(v, bin, ci, out.data());
+        }
+        if (r) {
+            for (VkShaderEXT s : out)
+                if (s) vkDestroyShaderEXT(v->dev, s, nullptr);
+            snprintf(why, why_size, "vkCreateShadersEXT failed (%d)", (int)r);
+            return 0;
+        }
+        for (size_t i = 0; i < which.size(); i++) {
+            out_sh[which[i]] = out[i];
+            if (out_bits) out_bits[which[i]] = stage_bit(which[i]);
+        }
+    }
+    return 1;
+}
+
 // One set of stages (bins by stage slot; state: whose bound state each slot reads) into vp: its push-descriptor set
 // layout, pipeline layout, compiler constants and shader objects, or modules on the pipeline path or with as_modules
 // (a compute set: its pipeline is made from the module). 0 with p->why set when it fails; vp is released by the caller
@@ -673,12 +763,7 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
                 if (r.kind == CG_SHADER_RES_UNIFORM && (r.bank == 0 || r.bank == 2)) vp->inline_banks[s] |= 1u << r.bank;
             }
     // the shader objects, linked when there is more than one graphics stage
-    std::vector<std::vector<uint32_t>> code;
-    std::vector<VkShaderCreateInfoEXT> ci;
-    std::vector<int> which;
-    code.reserve(CG_STAGES);
-    for (int k = 0; k < CG_STAGES; k++) {
-        int s = order[k];
+    for (int s : order) {
         if (!bins[s] || !bins[s]->refl) continue;
         const StageBin &b = *bins[s];
         if (v->pinned_stages >> s & 1) {
@@ -696,59 +781,12 @@ static int build_set(Vk *v, Program *p, const StageBin *const bins[CG_STAGES], c
                 vp->stage_pin32 |= 1u << s;
             }
         }
-        code.push_back(with_binding_base(b.spirv, b.words, vp->binding_base[s]));
-        if (const char *dir = getenv("CG_VK_DUMP_SPV")) {   // diagnosis: every stage's SPIR-V as the device gets it
-            char path[512];
-            snprintf(path, sizeof path, "%s/p%u-s%d.spv", dir, p->id, s);
-            if (FILE *f = fopen(path, "wb")) fwrite(code.back().data(), 4, code.back().size(), f), fclose(f);
-            snprintf(path, sizeof path, "%s/p%u-s%d.ctl", dir, p->id, s);
-            if (FILE *f = fopen(path, "wb")) fwrite(b.control.data(), 1, b.control.size(), f), fclose(f);
-            snprintf(path, sizeof path, "%s/p%u-s%d.code", dir, p->id, s);
-            if (FILE *f = fopen(path, "wb")) fwrite(b.code.data(), 1, b.code.size(), f), fclose(f);
-        }
-        VkShaderStageFlags next = 0;
-        for (int j = k + 1; j < ngraphics; j++)
-            if (bins[order[j]] && bins[order[j]]->refl) {
-                next = stage_bit(order[j]);
-                break;
-            }
-        VkShaderCreateInfoEXT c = vk_shader_object_info(!v->pipe_mode && !as_modules && (vp->stage_pin32 >> s & 1));
-        c.flags = nstages > 1 && s != CG_STAGE_CS ? VK_SHADER_CREATE_LINK_STAGE_BIT_EXT : 0;
-        if (s == CG_STAGE_MESH && !(bins[CG_STAGE_TASK] && bins[CG_STAGE_TASK]->refl))   // (drawn with no task stage bound)
-            c.flags |= VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT;
-        c.stage = stage_bit(s), c.nextStage = next, c.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
-        c.codeSize = code.back().size() * 4, c.pCode = code.back().data(), c.pName = "main";
-        c.setLayoutCount = (uint32_t)sets.size(), c.pSetLayouts = sets.data();
-        c.pushConstantRangeCount = (uint32_t)push.size(), c.pPushConstantRanges = push.data();
-        ci.push_back(c);
-        which.push_back(s);
     }
-    if (v->pipe_mode || as_modules) {   // the pipeline path: modules, made into pipelines per key (vk_exec.cpp)
-        for (size_t i = 0; i < which.size(); i++) {
-            VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, ci[i].codeSize,
-                                           (const uint32_t *)ci[i].pCode};
-            VkResult r = vkCreateShaderModule(v->dev, &mi, nullptr, &vp->mod[which[i]]);
-            if (r) {
-                snprintf(p->why, sizeof p->why, "vkCreateShaderModule failed (%d)", (int)r);
-                return 0;
-            }
-            vp->bits[which[i]] = stage_bit(which[i]);
-        }
-    } else {
-        std::vector<VkShaderEXT> out(ci.size());
-        std::string bin = v->sobin_dir.empty() || ci.empty() ? "" : vk_sobin_path(v, ci, bl, push);
-        VkResult r = VK_SUCCESS;
-        if (bin.empty() || !sobin_load(v, bin, ci, out.data())) {
-            r = ci.empty() ? VK_ERROR_UNKNOWN : vkCreateShadersEXT(v->dev, (uint32_t)ci.size(), ci.data(), nullptr, out.data());
-            if (!r) __atomic_fetch_add(&v->sobin_compiled, ci.size(), __ATOMIC_RELAXED);
-            if (!r && !bin.empty()) sobin_store(v, bin, ci, out.data());
-        }
-        if (r) {
-            snprintf(p->why, sizeof p->why, "vkCreateShadersEXT failed (%d)", (int)r);
-            return 0;
-        }
-        for (size_t i = 0; i < which.size(); i++) vp->sh[which[i]] = out[i], vp->bits[which[i]] = stage_bit(which[i]);
-    }
+    (void)nstages;
+    (void)ngraphics;
+    if (!create_set_shaders(v, p, vp, bl, sets, push, nullptr, 0, v->pipe_mode || as_modules, vp->sh, vp->mod, vp->bits,
+                            p->why, sizeof p->why))
+        return 0;
     // compiler constants
     uint64_t align = v->props.limits.minUniformBufferOffsetAlignment, total = 0;
     for (int s = 0; s < CG_STAGES; s++) {
@@ -777,6 +815,9 @@ static void release_set(Vk *v, VkProg *vp) {
         if (m) vkDestroyShaderModule(v->dev, m, nullptr);
     for (auto &t : vp->fs_typed)
         if (t.second) vkDestroyShaderModule(v->dev, t.second, nullptr);
+    for (auto &t : vp->sh_typed)
+        for (VkShaderEXT s : t.sh)
+            if (s) vkDestroyShaderEXT(v->dev, s, nullptr);
     if (vp->owns_layouts) {
         for (VkDescriptorSetLayout l : vp->set)
             if (l) vkDestroyDescriptorSetLayout(v->dev, l, nullptr);
@@ -944,15 +985,12 @@ VkShaderModule vk_fs_typed(Vk *v, Program *p, VkProg *set, const uint32_t color_
     // (made under the lock: a few per game, and two builds asking for the same one wait for it)
     VkShaderModule mod = VK_NULL_HANDLE;
     char why[200] = "";
-    CgShaderResult *res = stage_typed(*fs, variant.types, variant.guard, why, sizeof why);
-    if (res) {
-        size_t words = 0;
-        const uint32_t *spirv = cg_shader_spirv(res, &words);
-        std::vector<uint32_t> code = with_binding_base(spirv, words, set->binding_base[CG_STAGE_FS]);
+    std::vector<uint32_t> raw;
+    if (stage_typed_spirv(*fs, variant, raw, why, sizeof why)) {
+        std::vector<uint32_t> code = with_binding_base(raw.data(), raw.size(), set->binding_base[CG_STAGE_FS]);
         VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, code.size() * 4, code.data()};
         VkResult r = vkCreateShaderModule(v->dev, &mi, nullptr, &mod);
         if (r) snprintf(why, sizeof why, "vkCreateShaderModule failed (%d)", (int)r), mod = VK_NULL_HANDLE;
-        cg_shader_free(res);
     }
     if (!mod)
         vk_log(v, "core: program %u: no pixel stage for its targets' classes and NaN guard (%#llx): %s; drawn with the base one",
@@ -960,6 +998,57 @@ VkShaderModule vk_fs_typed(Vk *v, Program *p, VkProg *set, const uint32_t color_
     set->fs_typed.push_back({key, mod});
     plat_mutex_unlock(&v->typed_lock);
     return mod ? mod : base;
+}
+
+bool vk_sh_typed(Vk *v, Program *p, VkProg *set, const uint32_t color_fmt[CG_MAX_COLOR], uint32_t blend_en,
+                 VkShaderEXT out[CG_STAGES]) {
+    const StageBin *fs = set ? set->bin[CG_STAGE_FS] : nullptr;
+    if (!set || !set->sh[CG_STAGE_FS] || !fs || !fs->refl) return false;
+    const auto variant = fragment_variant(*fs, color_fmt, blend_en, false);
+    const uint64_t key = variant.key;
+    if (!key) {
+        memcpy(out, set->sh, sizeof set->sh);
+        return true;
+    }
+    plat_mutex_lock(&v->typed_lock);
+    for (const auto &t : set->sh_typed)
+        if (t.key == key) {
+            if (t.ok) memcpy(out, t.sh, sizeof t.sh);
+            plat_mutex_unlock(&v->typed_lock);
+            return t.ok;
+        }
+    VkProg::ShTyped entry;
+    entry.key = key;
+    char why[200] = "";
+    std::vector<uint32_t> raw;
+    if (stage_typed_spirv(*fs, variant, raw, why, sizeof why)) {
+        std::vector<uint32_t> fs_code = with_binding_base(raw.data(), raw.size(), set->binding_base[CG_STAGE_FS]);
+        static const int order[] = {CG_STAGE_TASK, CG_STAGE_MESH, CG_STAGE_VS,  CG_STAGE_TCS,
+                                    CG_STAGE_TES,  CG_STAGE_GS,   CG_STAGE_FS,  CG_STAGE_CS};
+        std::vector<VkDescriptorSetLayoutBinding> bl;
+        for (int s : order) {
+            if (!set->bin[s] || !set->bin[s]->refl) continue;
+            const CgShaderReflection &r = *set->bin[s]->refl;
+            for (uint32_t i = 0; i < r.resource_count; i++) {
+                const CgShaderResource &res = r.resources[i];
+                uint32_t cnt = res.count ? res.count : 1;
+                bl.push_back({set->binding_base[s] + res.binding, desc_type(res.kind), cnt,
+                              (VkShaderStageFlags)stage_bit(s), nullptr});
+            }
+        }
+        std::vector<VkDescriptorSetLayout> sets = {set->set[0], v->pool_layout};
+        std::vector<VkPushConstantRange> push;
+        if (set->push_bytes) push.push_back({set->push_stages, 0, set->push_bytes});
+        entry.ok = create_set_shaders(v, p, set, bl, sets, push, &fs_code, key, false, entry.sh, nullptr, nullptr,
+                                      why, sizeof why) != 0;
+    }
+    if (!entry.ok)
+        vk_log(v, "core: program %u: no pixel shader object for its targets' classes (%#llx): %s; drawn with the base one",
+               p->id, (unsigned long long)key, why);
+    set->sh_typed.push_back(entry);
+    if (entry.ok) memcpy(out, entry.sh, sizeof entry.sh);
+    plat_mutex_unlock(&v->typed_lock);
+    return entry.ok;
 }
 
 void vk_prog_free_layouts(Vk *v) {

@@ -481,7 +481,14 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
         }
     // shader objects where the device has them (and the pipelines are not asked for), else the pipeline path with what
     // dynamic state the device has (pipeline.h: the rest goes into the key)
-    v->pipe_mode = !has_ext(ex, "VK_EXT_shader_object") || v->cfg->pipelines;
+    bool has_shader_objects = false;
+    if (has_ext(ex, "VK_EXT_shader_object")) {
+        VkPhysicalDeviceShaderObjectFeaturesEXT so_have = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT};
+        VkPhysicalDeviceFeatures2 q = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &so_have};
+        vkGetPhysicalDeviceFeatures2(v->pd, &q);
+        has_shader_objects = !!so_have.shaderObject;
+    }
+    v->pipe_mode = !has_shader_objects || v->cfg->pipelines;
     std::vector<const char *> dext = {"VK_KHR_push_descriptor"};
     auto setting = [](const char *name, bool fallback) {
         const char *value = getenv(name);
@@ -604,7 +611,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
         .denorm_flush32 = !!p12.shaderDenormFlushToZeroFloat32, .denorm_preserve32 = !!p12.shaderDenormPreserveFloat32,
         .signed_zero16 = !!p12.shaderSignedZeroInfNanPreserveFloat16, .signed_zero32 = !!p12.shaderSignedZeroInfNanPreserveFloat32,
         .geometry = !!have.features.geometryShader, .vertex_stores = !!have.features.vertexPipelineStoresAndAtomics,
-        .draw_parameters = !!f11_have.shaderDrawParameters, .shader_objects = !!has_ext(ex, "VK_EXT_shader_object"),
+        .draw_parameters = !!f11_have.shaderDrawParameters, .shader_objects = has_shader_objects,
         .dynamic_vertex = !!vi_have.vertexInputDynamicState,
         .dynamic_blend = e3_have.extendedDynamicState3ColorBlendEnable && e3_have.extendedDynamicState3ColorBlendEquation,
         .subgroup_size = p11.subgroupSize,

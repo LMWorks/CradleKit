@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <string>
+#include <vector>
 
 #include "cradlegfx/shader.h"
 
@@ -39,5 +40,8 @@ void shader_disk_key(const uint8_t *stage_key, CgShaderStage stage, const CgShad
 CgShaderStatus shader_disk_translate(const CgShaderCode *code, const CgShaderStageInfo *info,
                                      const CgShaderAnswer *answers, uint32_t count, CgShaderResult **out);
 bool shader_materialize(CgShaderResult &result);
+bool shader_host_nan_guard();
+bool rewrite_int_outputs(const uint32_t *spirv, size_t words, const uint8_t color_types[8],
+                         std::vector<uint32_t> &out);
 
 } // namespace cg_shader

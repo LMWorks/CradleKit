@@ -84,6 +84,10 @@ FragmentVariant fragment_variant(const StageBin &stage, const uint32_t formats[C
 // (cg_shader_free); NULL with why set when the translation fails
 CgShaderResult *stage_typed(const StageBin &src, const uint8_t color_types[8], uint8_t guard_targets, char *why,
                             size_t why_size);
+// Derives the typed fragment SPIR-V by rewriting src's base float SPIR-V when no NaN guard is needed, falling back
+// to stage_typed otherwise. Set CG_SHADER_NO_INT_REWRITE=1 to force full retranslation.
+bool stage_typed_spirv(const StageBin &src, const FragmentVariant &variant, std::vector<uint32_t> &out,
+                       char *why, size_t why_size, bool *rewritten = nullptr);
 
 // The back end's part of a program build, on a build worker or a sync caller; 0 fails the program
 typedef int (*BuildFn)(void *be_self, Program *p);

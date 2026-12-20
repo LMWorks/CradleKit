@@ -304,6 +304,14 @@ struct VkProg {
     // The pixel stage translated for colour targets of other classes than float (vk_fs_typed), by the classes'
     // key; a null module: that translation failed (not tried again). Under Vk::typed_lock
     std::vector<std::pair<uint64_t, VkShaderModule>> fs_typed;
+    // Shader objects: the linked stage set rebuilt with a typed pixel stage (vk_sh_typed), by the same key. Under
+    // Vk::typed_lock
+    struct ShTyped {
+        uint64_t key = 0;
+        bool ok = false;
+        VkShaderEXT sh[CG_STAGES] = {};
+    };
+    std::vector<ShTyped> sh_typed;
 };
 
 struct Frame {   // one batch in flight: what lives until its fence (its command buffers are Vk::cmds')
@@ -1526,6 +1534,11 @@ int vk_program_build(void *self, Program *p);
 // an integer target whatever the stage computed; a float output into an integer attachment is undefined in Vulkan
 // (KosmicKrisp writes zeros). A translation that fails is logged and draws with the set's own stage
 VkShaderModule vk_fs_typed(Vk *v, Program *p, VkProg *set, const uint32_t color_fmt[CG_MAX_COLOR], uint32_t blend_en);
+// The shader-object path: the linked stage set for these colour targets (set's own when every target is float),
+// rebuilt with a typed pixel stage on first use and cached on set. False when it fails (logged once).
+bool vk_sh_typed(Vk *v, Program *p, VkProg *set, const uint32_t color_fmt[CG_MAX_COLOR], uint32_t blend_en,
+                 VkShaderEXT out[CG_STAGES]);
+bool vk_prebuild_shader_draw(void *self, Program *p, const DrawKey &k);
 void vk_program_release(void *self, Program *p);
 
 // vk_pool.cpp: the descriptor pools

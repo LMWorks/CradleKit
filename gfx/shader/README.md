@@ -82,9 +82,9 @@ used (`CgShaderReflection.questions`), so a renderer checks them against the bou
 | `CG_SHADER_Q_STORAGE_POINTER` (bank, offset of 8 bytes) | the storage buffer pass meets a global access through a constant buffer address | compute c0's uniform and storage buffer table entries, as the control section lays them out (+0xa9..+0xb0, +0xb1, +0xb2; `cradlegfx/nvn2_layout.h`); nothing else (Grapnel asked the memory pools; its offline seed answered this way) |
 | `CG_SHADER_Q_CBUF_WORD` | a jump table or bound outside c1 | 0 |
 
-Draw-state inputs that are not questions are the stage info's: Grapnel's per-draw ones (vertex attribute types, colour
-target types) become rewrites of the base SPIR-V in the next milestone, as Orbitals' `gfx_spirv_io.c` /
-`gfx_spirv_img.c` do, or variants by key.
+Draw-state inputs that are not questions are the stage info's: fragment integer colour target types are derived from
+the base float SPIR-V by `cg_shader_int_outputs` (`CG_SHADER_NO_INT_REWRITE=1` disables the rewrite in the core and
+forces full retranslation); vertex attribute types and image types remain for a later milestone.
 
 **Nothing partial is reported translated.** The control section's end past the code area, or the front end reading an
 instruction past the control section's code length (`Env::ReadInstruction`) are `CG_SHADER_TRUNCATED`; an instruction

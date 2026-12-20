@@ -12,6 +12,8 @@
 
 #include "t.h"
 #include "core/pipeline.h"
+#include "core/program.h"
+#include "core_window_stubs.h"
 #include "platform.h"
 
 using namespace cg;
@@ -396,10 +398,28 @@ void compact_front() {
     pipelines_free(ps);
 }
 
+void fragment_variant_key() {
+    StageBin stage;
+    stage.info.nan_guard_masked = 1;
+    uint32_t fmt_a[CG_MAX_COLOR] = {0x25, 0, 0, 0, 0, 0, 0, 0x03};   // slot 0 float, slot 7 R8UI
+    uint32_t fmt_b[CG_MAX_COLOR] = {0x25, 0x25, 0, 0, 0, 0, 0, 0};   // slots 0 and 1 float
+    const FragmentVariant a = fragment_variant(stage, fmt_a, 0, false);   // guard = 1, types[7] = 2
+    const FragmentVariant b = fragment_variant(stage, fmt_b, 0, false);   // guard = 3, types[7] = 0
+    T_CHECK(a.guard == 1 && a.types[7] == 2);
+    T_CHECK(b.guard == 3 && b.types[7] == 0);
+    T_CHECK(a.key != 0 && b.key != 0 && a.key != b.key);
+    // Also check signed int on slot 7 (types[7] = 1, guard = 2) vs float slots 0 and 1 (types[7] = 0, guard = 3).
+    uint32_t fmt_c[CG_MAX_COLOR] = {0, 0x25, 0, 0, 0, 0, 0, 0x0c};
+    const FragmentVariant c = fragment_variant(stage, fmt_c, 0, false);
+    T_CHECK(c.guard == 2 && c.types[7] == 1);
+    T_CHECK(c.key != b.key && c.key != a.key);
+}
+
 }   // namespace
 
 int main(void) {
     key();
+    fragment_variant_key();
     char dir[256];
     snprintf(dir, sizeof dir, "%s/t_core_pipe_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
     clear(dir);

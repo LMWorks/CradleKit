@@ -815,9 +815,11 @@ plan 2.5 and 2.9), and so does any device with `CgCoreConfig.pipelines` (hos `CO
 - Integer colour targets: NVN writes a pixel stage's register bits to an integer target whatever the stage computed,
   and the translation's outputs are float by default, which Vulkan leaves undefined into an integer attachment
   (KosmicKrisp wrote zeros: Orbitals' lighting channels, an R8UI copy of the stencil, stayed 0 and no deferred light
-  lit anything). A pipeline whose key has integer colour formats takes the pixel stage translated again with those
-  outputs typed (`stage_typed`, `vk_fs_typed`: one module per set of classes, made on first use; `format_color_type`
-  gives a format's class). Not on the shader-object path yet (Not done).
+  lit anything). Both the pipeline path (`vk_fs_typed`) and the shader-object path (`vk_sh_typed`, rebuilding the
+  linked `VkShaderEXT` set per colour-type mask and caching it in `sobin`, warmed by prebuild) derive the typed pixel
+  SPIR-V by rewriting the base float SPIR-V (`cg_shader_int_outputs`, disabled by `CG_SHADER_NO_INT_REWRITE=1`) and
+  fall back to `stage_typed` when NaN guards or unsupported forms require full translation (`format_color_type` gives
+  a format's class).
 - `gfx/tests/t_core_pipe.cpp` checks the policy without a GPU: normalisation, the asynchronous and synchronous
   builds, the cache blob, the fault table, the stand-ins' key and their Pipelines.
 - The log line also says how many pipelines the driver found in its cache and how many it compiled (Vulkan 1.3's
@@ -1415,8 +1417,7 @@ shadow memory mode, the import on the PS5 (its RADV's imports, GPU protection of
 CPU polls: plan 3.12), ASTC kept compressed (BC re-encode), depth and stencil uploads, texture
 arrays, quads and line loops, the fixed-function alpha test, finer barriers and layouts, parallel replay, the
 submission scheduler, the Metal back end; a parallel offline prebuild (it builds one program at a time); stand-ins for
-a native geometry stage; typed pixel stages for integer colour targets on the shader-object path (its linked stages
-are made once, with float outputs: an integer target takes what the driver makes of them); integer sampled images and storage images whose type depends on the bound format.
+a native geometry stage; integer sampled images and storage images whose type depends on the bound format.
 Pooled sampled texel buffers use the runtime class tag. `CG_SHADER_TEXEL_SPECIALIZE=1` enables the off-by-default
 specialization on known constant-bank words at draw or dispatch time.
 GPU-computed handles and buffer contents without a known upload use the pool class tag. A hoisted (not versioned) index write keeps no copy

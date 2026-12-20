@@ -390,6 +390,7 @@ struct Enc {
     uint64_t emitted_chmask = UINT64_MAX;
     uint32_t emitted_samples = 0;
     uint32_t pass_int_attachments = 0, emitted_int_attachments = UINT32_MAX;
+    uint32_t pass_color_fmt[CG_MAX_COLOR] = {};
     uint32_t emitted_dynamic = 0;
     VkViewport emitted_viewport{};
     VkRect2D emitted_scissor{};
@@ -455,6 +456,7 @@ struct Enc {
     // GPU-normalized indirect records for the open pass, kept through any command-buffer cuts.
     std::vector<std::pair<const CgRecHdr *, IndirectDraws>> indirect;
     const VkProg *bound_set = nullptr;        // shader objects: the stage set bound
+    uint64_t bound_sh_key = 0;                // shader objects: typed pixel variant key bound
     // the geometry emulation's buffers B0-B3 for the draw being made (in the staging ring), 0 size: none
     typedef StagingRange EmuBuf;
     EmuBuf emu[4] = {};
@@ -584,7 +586,7 @@ static void forget_vertex(Enc &e) {
 
 static void reset_bindings(Enc &e) {
     e.mark_dirty(WORK_ALL);
-    e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_program = 0;
+    e.dirty = D_ALL, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_sh_key = 0, e.bound_program = 0;
     forget_vertex(e);
     e.pools_bound[0] = e.pools_bound[1] = VK_NULL_HANDLE;
     if (e.set0_history) {
@@ -1790,19 +1792,34 @@ int bind_program(Enc &e, Program **out) {
     return 1;
 }
 
+uint64_t set_sh_key(const Enc &e, const VkProg *set) {
+    if (e.v->pipe_mode || !e.in_pass || !e.pass_int_attachments || !set->sh[CG_STAGE_FS] || !set->bin[CG_STAGE_FS] ||
+        !set->bin[CG_STAGE_FS]->refl)
+        return 0;
+    return fragment_variant(*set->bin[CG_STAGE_FS], e.pass_color_fmt, e.state().blend_en, false).key;
+}
+
 // Shader objects: a stage set's stages bound (only the stages the device has enabled may be named: tessellation is
 // not); its descriptors pushed again
-void bind_set(Enc &e, const VkProg *set) {
-    if (e.v->pipe_mode || set == e.bound_set) return;
+void bind_set(Enc &e, Program *p, VkProg *set, uint64_t sh_key) {
+    if (e.v->pipe_mode || (set == e.bound_set && sh_key == e.bound_sh_key)) return;
+    VkShaderEXT typed[CG_STAGES];
+    const VkShaderEXT *src = set->sh;
+    if (sh_key) {
+        if (vk_sh_typed(e.v, p, set, e.pass_color_fmt, e.state().blend_en, typed)) src = typed;
+        else sh_key = 0;
+    }
+    if (set == e.bound_set && sh_key == e.bound_sh_key) return;
     // (with mesh shaders on the device the task and mesh stages are named too: null for a vertex set, the vertex and
     // geometry stages null for a mesh set)
     VkShaderStageFlagBits st[5] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_GEOMETRY_BIT};
-    VkShaderEXT sh[5] = {set->sh[CG_STAGE_VS], set->sh[CG_STAGE_FS], set->sh[CG_STAGE_GS]};
+    VkShaderEXT sh[5] = {src[CG_STAGE_VS], src[CG_STAGE_FS], src[CG_STAGE_GS]};
     uint32_t n = e.v->has_geometry ? 3 : 2;
-    if (e.v->has_mesh) st[n] = VK_SHADER_STAGE_MESH_BIT_EXT, sh[n++] = set->sh[CG_STAGE_MESH];
-    if (e.v->has_task) st[n] = VK_SHADER_STAGE_TASK_BIT_EXT, sh[n++] = set->sh[CG_STAGE_TASK];
+    if (e.v->has_mesh) st[n] = VK_SHADER_STAGE_MESH_BIT_EXT, sh[n++] = src[CG_STAGE_MESH];
+    if (e.v->has_task) st[n] = VK_SHADER_STAGE_TASK_BIT_EXT, sh[n++] = src[CG_STAGE_TASK];
     vkCmdBindShadersEXT(e.cb, n, st, sh);
     e.bound_set = set;
+    e.bound_sh_key = sh_key;
     e.reset_pushed();
 }
 
@@ -2973,7 +2990,7 @@ int gs_store(Enc &e, const GsDraw &g, bool rebound = false) {
         return 0;
     }
     if (v->pipe_mode) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.store);
-    else bind_set(e, g.vp);   // (the vertex stage alone: no pixel stage, no geometry stage)
+    else bind_set(e, g.p, g.vp, 0);   // (the vertex stage alone: no pixel stage, no geometry stage)
     int ok;
     if (g.store_prim != e.state().prim) vkCmdSetPrimitiveTopology(e.cb, topology(g.store_prim, &ok)), e.state().prim = g.store_prim;
     viewport_count(e, g.vp);
@@ -3032,7 +3049,7 @@ template<bool Strict>
 void gs_draw(Enc &e, const GsDraw &g, bool rebound = false) {
     Vk *v = e.v;
     if (v->pipe_mode) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.drawp);
-    else bind_set(e, g.ds);
+    else bind_set(e, g.p, g.ds, set_sh_key(e, g.ds));
     viewport_count(e, g.ds);
     set_dynamic(e);
     e.emitted_misc.raster_discard = e.state().flags[CG_FLAG_RASTER_DISCARD] ? VK_TRUE : VK_FALSE;
@@ -3052,7 +3069,7 @@ void gs_draw(Enc &e, const GsDraw &g, bool rebound = false) {
         shader_written<Strict>(e, g.p, g.ds, 0);
     } else e.b->draws_skipped++;
     memset(e.emu, 0, sizeof e.emu);
-    e.state().prim = -1, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr;
+    e.state().prim = -1, e.bound_program = 0, e.bound_pipe = VK_NULL_HANDLE, e.bound_set = nullptr, e.bound_sh_key = 0;
     forget_vertex(e);
     e.dirty |= D_TOPOLOGY | D_MISC;
     e.reset_pushed();
@@ -3680,8 +3697,9 @@ void draw(Enc &e, const CgRecHdr *h, bool rebound = false) {
             return;
         }
     }
-    const bool same_set = vp == e.bound_set;
-    if (!same_set) e.reset_pushed();   // (another layout)
+    const uint64_t sh_key = set_sh_key(e, vp);
+    const bool same_set = vp == e.bound_set && sh_key == e.bound_sh_key;
+    if (!same_set) e.reset_pushed();   // (another layout or shader set)
     int changed = standin;
     changed |= e.set0_history && e.set0_history[0].program == vp &&
                e.set0_history[0].pool_generation != e.v->pool_generation;
@@ -3697,8 +3715,8 @@ void draw(Enc &e, const CgRecHdr *h, bool rebound = false) {
     }
     {
         ImportDetailScope timing(Strict ? e.b : nullptr, IF_DYNAMIC_RECORD, true);
-        bind_set(e, vp);
-        e.bound_set = vp;
+        bind_set(e, p, vp, sh_key);
+        if (e.v->pipe_mode) e.bound_set = vp;
         if (pl && pl != e.bound_pipe) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl), e.bound_pipe = pl;
         if (prim != e.state().prim) vkCmdSetPrimitiveTopology(e.cb, topo), e.state().prim = prim;
         viewport_count(e, vp);
@@ -4089,7 +4107,8 @@ void draw_mesh(Enc &e, const CgRecHdr *h, bool rebound = false) {
             return;
         }
     }
-    if (vp != e.bound_set) e.reset_pushed();   // (another layout)
+    const uint64_t sh_key = set_sh_key(e, vp);
+    if (vp != e.bound_set || sh_key != e.bound_sh_key) e.reset_pushed();   // (another layout or shader set)
     int changed = 0;
     for (uint32_t m = vp->active_stages; m; m &= m - 1) {
         const int st = std::countr_zero(m);
@@ -4103,8 +4122,8 @@ void draw_mesh(Enc &e, const CgRecHdr *h, bool rebound = false) {
     }
     {
         ImportDetailScope timing(Strict ? e.b : nullptr, IF_DYNAMIC_RECORD, true);
-        bind_set(e, vp);
-        e.bound_set = vp;
+        bind_set(e, p, vp, sh_key);
+        if (v->pipe_mode) e.bound_set = vp;
         if (pl && pl != e.bound_pipe) vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl), e.bound_pipe = pl;
         viewport_count(e, vp);
         set_dynamic(e, base);
@@ -4361,10 +4380,13 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
                                      ? p.color[0].img.samples
                                      : p.has_depth && p.depth.img.samples > 1 ? p.depth.img.samples : 1;
         uint32_t ints = 0;
+        memset(e.pass_color_fmt, 0, sizeof e.pass_color_fmt);
         for (uint32_t i = 0; i < p.ncolor && i < 8; i++)
             if (p.has_color[i]) {
                 const Attach &a = p.color[i];
-                if (format_color_type(a.view.format ? a.view.format : a.img.format)) ints |= 1u << i;
+                const uint32_t fmt = a.view.format ? a.view.format : a.img.format;
+                e.pass_color_fmt[i] = fmt;
+                if (format_color_type(fmt)) ints |= 1u << i;
             }
         if (samples != e.emitted_samples) e.dirty |= D_MISC;
         e.pass_int_attachments = ints;
@@ -6286,6 +6308,7 @@ static void encode_batch_impl(Enc &e) {
             e.access_pass = UINT32_MAX;
             end_watch(e);
             e.in_pass = 0, e.pass = nullptr, e.pass_int_attachments = 0;
+            memset(e.pass_color_fmt, 0, sizeof e.pass_color_fmt);
             v->cur_in_pass = 0;
             barrier(e);
             const Pass &ps = b.s->passes[it.pass];
@@ -6773,6 +6796,23 @@ bool vk_prebuild_draw(void *self, Program *p, const DrawKey &k, int sync, bool c
     if (real) get(desc_of(v, p, k, topo_class(prim), 0, in, 0));
     if (prebuild_standin) get(desc_of(v, p, k, topo_class(prim), 0, in, 1));
     return requested && ready;
+}
+
+bool vk_prebuild_shader_draw(void *self, Program *p, const DrawKey &k) {
+    Vk *v = (Vk *)self;
+    VkProg *vp = p ? (VkProg *)p->be : nullptr;
+    if (!vp) return false;
+    VkProg *set = vp;
+    if (k.prim == PIPE_PRIM_MESH) set = vp->mesh;
+    else if (p->st[CG_STAGE_GS].present) {
+        int t = gs_input(k.prim);
+        set = t >= 0 ? vp->topo[t] : nullptr;
+    }
+    if (!set || !set->sh[CG_STAGE_FS] || !set->bin[CG_STAGE_FS] || !set->bin[CG_STAGE_FS]->refl) return false;
+    const auto variant = fragment_variant(*set->bin[CG_STAGE_FS], k.d.color_fmt, k.d.blend_en, false);
+    if (!variant.key) return false;
+    VkShaderEXT sh[CG_STAGES];
+    return vk_sh_typed(v, p, set, k.d.color_fmt, k.d.blend_en, sh);
 }
 
 void vk_pipe_stats(void *self, PipeStats *real, PipeStats *standins) {

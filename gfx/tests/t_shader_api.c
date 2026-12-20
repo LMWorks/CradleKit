@@ -697,6 +697,259 @@ static void compare_ftz_test(void) {
     }
 }
 
+// Returns the output variable ID with Location `want_loc`, or 0 when absent.
+static uint32_t find_output_var(const uint32_t *spv, size_t words, uint32_t want_loc) {
+    for (size_t at = 5; at < words;) {
+        const uint32_t n = spv[at] >> 16, op = spv[at] & 0xffff;
+        if (op == 54 /* OpFunction */ || !n) break;
+        if (op == 71 /* OpDecorate */ && n == 4 && spv[at + 2] == 30 /* Location */ && spv[at + 3] == want_loc) {
+            const uint32_t id = spv[at + 1];
+            for (size_t j = 5; j < words;) {
+                const uint32_t jn = spv[j] >> 16, jop = spv[j] & 0xffff;
+                if (jop == 54 || !jn) break;
+                if (jop == 59 /* OpVariable */ && jn == 4 && spv[j + 2] == id && spv[j + 3] == 3 /* Output */)
+                    return id;
+                j += jn;
+            }
+        }
+        at += n;
+    }
+    return 0;
+}
+
+static uint32_t find_scalar_const(const uint32_t *spv, size_t words, uint32_t f32_id) {
+    for (size_t at = 5; at < words;) {
+        const uint32_t n = spv[at] >> 16, op = spv[at] & 0xffff;
+        if (op == 54 || !n) break;
+        if (op == 43 /* OpConstant */ && n == 4 && spv[at + 1] == f32_id) return spv[at + 2];
+        at += n;
+    }
+    return 0;
+}
+
+static uint32_t find_type_float32(const uint32_t *spv, size_t words) {
+    for (size_t at = 5; at < words;) {
+        const uint32_t n = spv[at] >> 16, op = spv[at] & 0xffff;
+        if (op == 54 || !n) break;
+        if (op == 22 /* OpTypeFloat */ && n == 3 && spv[at + 2] == 32) return spv[at + 1];
+        at += n;
+    }
+    return 0;
+}
+
+static uint32_t find_type_vec4(const uint32_t *spv, size_t words, uint32_t elem_id) {
+    for (size_t at = 5; at < words;) {
+        const uint32_t n = spv[at] >> 16, op = spv[at] & 0xffff;
+        if (op == 54 || !n) break;
+        if (op == 23 /* OpTypeVector */ && n == 4 && spv[at + 2] == elem_id && spv[at + 3] == 4) return spv[at + 1];
+        at += n;
+    }
+    return 0;
+}
+
+// Returns the pointee type ID of an Output OpVariable id, or 0.
+static uint32_t output_var_pointee(const uint32_t *spv, size_t words, uint32_t var_id) {
+    uint32_t ptr_id = 0;
+    for (size_t at = 5; at < words;) {
+        const uint32_t n = spv[at] >> 16, op = spv[at] & 0xffff;
+        if (op == 54 || !n) break;
+        if (op == 59 /* OpVariable */ && n == 4 && spv[at + 2] == var_id) ptr_id = spv[at + 1];
+        at += n;
+    }
+    if (!ptr_id) return 0;
+    for (size_t at = 5; at < words;) {
+        const uint32_t n = spv[at] >> 16, op = spv[at] & 0xffff;
+        if (op == 54 || !n) break;
+        if (op == 32 /* OpTypePointer */ && n == 4 && spv[at + 1] == ptr_id) return spv[at + 3];
+        at += n;
+    }
+    return 0;
+}
+
+static int is_vec4_float_or_int(const uint32_t *spv, size_t words, uint32_t vec_id, uint8_t want_type) {
+    uint32_t elem = 0;
+    for (size_t at = 5; at < words;) {
+        const uint32_t n = spv[at] >> 16, op = spv[at] & 0xffff;
+        if (op == 54 || !n) break;
+        if (op == 23 /* OpTypeVector */ && n == 4 && spv[at + 1] == vec_id && spv[at + 3] == 4) elem = spv[at + 2];
+        at += n;
+    }
+    if (!elem) return 0;
+    for (size_t at = 5; at < words;) {
+        const uint32_t n = spv[at] >> 16, op = spv[at] & 0xffff;
+        if (op == 54 || !n) break;
+        if (want_type == CG_SHADER_TYPE_FLOAT && op == 22 /* OpTypeFloat */ && n == 3 && spv[at + 1] == elem &&
+            spv[at + 2] == 32)
+            return 1;
+        if (want_type == CG_SHADER_TYPE_UINT && op == 21 /* OpTypeInt */ && n == 4 && spv[at + 1] == elem &&
+            spv[at + 2] == 32 && spv[at + 3] == 0)
+            return 1;
+        if (want_type == CG_SHADER_TYPE_SINT && op == 21 /* OpTypeInt */ && n == 4 && spv[at + 1] == elem &&
+            spv[at + 2] == 32 && spv[at + 3] == 1)
+            return 1;
+        at += n;
+    }
+    return 0;
+}
+
+static size_t find_first_op(const uint32_t *spv, size_t words, uint32_t want_op) {
+    for (size_t at = 5; at < words;) {
+        const uint32_t n = spv[at] >> 16, op = spv[at] & 0xffff;
+        if (op == want_op) return at;
+        if (!n) break;
+        at += n;
+    }
+    return words;
+}
+
+static void insert_words(uint32_t *dst, const uint32_t *src, size_t src_words, size_t at,
+                         const uint32_t *ins, size_t ins_words) {
+    memcpy(dst, src, at * sizeof(uint32_t));
+    memcpy(dst + at, ins, ins_words * sizeof(uint32_t));
+    memcpy(dst + at + ins_words, src + at, (src_words - at) * sizeof(uint32_t));
+}
+
+// Rewrites a 2-target fragment stage's base float SPIR-V to integer outputs without retranslating, checks equivalence
+// against cg_shader_translate, checks no-op paths, and checks whitelist rejections and literal immunity.
+static void int_outputs_rewrite_test(void) {
+    const uint32_t insns[10][4] = {
+        INSN(0x802ull | G7 | 0ull << 16 | 0x3f800000ull << 32, 0xfull << 8),
+        INSN(0x802ull | G7 | 1ull << 16 | 0x00000000ull << 32, 0xfull << 8),
+        INSN(0x802ull | G7 | 2ull << 16 | 0xbf800000ull << 32, 0xfull << 8),
+        INSN(0x802ull | G7 | 3ull << 16 | 0x3f000000ull << 32, 0xfull << 8),
+        INSN(0x802ull | G7 | 4ull << 16 | 0xd5ull << 32, 0xfull << 8),
+        INSN(0x802ull | G7 | 5ull << 16 | 0x86ull << 32, 0xfull << 8),
+        INSN(0x802ull | G7 | 6ull << 16 | 0x07ull << 32, 0xfull << 8),
+        INSN(0x802ull | G7 | 7ull << 16 | 0xfe000001ull << 32, 0xfull << 8),
+        INSN(0x94dull | G7, 7ull << 23),
+        {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+    uint8_t ctl[CG_SHADER_CONTROL_SIZE], code[0x80 + 160];
+    const uint32_t bytes = make_graphics(ctl, CG_SHADER_FRAGMENT, insns, 10, code);
+    code[0x48] = 0xff;   // targets 0 and 1, all 4 components
+    CgShaderCode c = {ctl, code, bytes, 0};
+    CgShaderResult *base = NULL;
+    T_EQ_U64(cg_shader_translate(&c, NULL, NULL, 0, &base), CG_SHADER_OK);
+    size_t bwords = 0;
+    const uint32_t *bspv = cg_shader_spirv(base, &bwords);
+    T_CHECK(bspv && bwords > 5);
+    dump_spv("int_rw_base", bspv, bwords);
+
+    const uint8_t cases[2][8] = {
+        {CG_SHADER_TYPE_FLOAT, CG_SHADER_TYPE_UINT, 0, 0, 0, 0, 0, 0},
+        {CG_SHADER_TYPE_SINT, CG_SHADER_TYPE_UINT, 0, 0, 0, 0, 0, 0},
+    };
+    const char *names[2] = {"int_rw_fu", "int_rw_su"};
+    for (int k = 0; k < 2; k++) {
+        const size_t need = cg_shader_int_outputs(bspv, bwords, cases[k], NULL, 0);
+        T_CHECK(need > bwords);
+        uint32_t *buf = (uint32_t *)malloc(need * sizeof(uint32_t));
+        T_CHECK(buf != NULL);
+        T_EQ_U64(cg_shader_int_outputs(bspv, bwords, cases[k], buf, need - 1), 0);
+        T_EQ_U64(cg_shader_int_outputs(bspv, bwords, cases[k], buf, need), need);
+        dump_spv(names[k], buf, need);
+
+        const uint32_t var0 = find_output_var(buf, need, 0);
+        const uint32_t var1 = find_output_var(buf, need, 1);
+        T_CHECK(var0 && var1);
+        T_CHECK(is_vec4_float_or_int(buf, need, output_var_pointee(buf, need, var0), cases[k][0]));
+        T_CHECK(is_vec4_float_or_int(buf, need, output_var_pointee(buf, need, var1), cases[k][1]));
+
+        CgShaderStageInfo info;
+        memset(&info, 0, sizeof info);
+        memcpy(info.color_types, cases[k], 8);
+        CgShaderResult *direct = NULL;
+        T_EQ_U64(cg_shader_translate(&c, &info, NULL, 0, &direct), CG_SHADER_OK);
+        size_t dwords = 0;
+        const uint32_t *dspv = cg_shader_spirv(direct, &dwords);
+        T_CHECK(dspv && dwords > 5);
+        T_EQ_U64(count_op(buf, need, 59 /* OpVariable */), count_op(dspv, dwords, 59));
+        T_EQ_U64(count_op(buf, need, 65 /* OpAccessChain */), count_op(dspv, dwords, 65));
+        T_EQ_U64(count_op(buf, need, 124 /* OpBitcast */), count_op(dspv, dwords, 124));
+        T_EQ_U64(count_op(buf, need, 62 /* OpStore */), count_op(dspv, dwords, 62));
+        cg_shader_free(direct);
+        free(buf);
+    }
+
+    // No-op: all float, or integer type on an undeclared target slot 2.
+    const uint8_t all_float[8] = {0};
+    const uint8_t undeclared[8] = {0, 0, CG_SHADER_TYPE_UINT, 0, 0, 0, 0, 0};
+    uint32_t *same = (uint32_t *)malloc(bwords * sizeof(uint32_t));
+    T_CHECK(same != NULL);
+    T_EQ_U64(cg_shader_int_outputs(bspv, bwords, all_float, same, bwords), bwords);
+    T_CHECK(!memcmp(same, bspv, bwords * sizeof(uint32_t)));
+    T_EQ_U64(cg_shader_int_outputs(bspv, bwords, undeclared, same, bwords), bwords);
+    T_CHECK(!memcmp(same, bspv, bwords * sizeof(uint32_t)));
+    free(same);
+
+    // Reject invalid color_types enum.
+    const uint8_t bad_type[8] = {CG_SHADER_TYPE_DISABLED, 0, 0, 0, 0, 0, 0, 0};
+    T_EQ_U64(cg_shader_int_outputs(bspv, bwords, bad_type, NULL, 0), 0);
+
+    // Reject non-Fragment SPIR-V (compute stage).
+    {
+        static const uint32_t exit_bra[2][4] = {{0x0000794d, 0x00000000, 0x03800000, 0x000fea00},
+                                                {0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}};
+        uint8_t cctl[CG_SHADER_CONTROL_SIZE], ccode[64];
+        make_compute(cctl, exit_bra, 2, ccode);
+        CgShaderCode cc = {cctl, ccode, 32, 0};
+        CgShaderResult *cr = NULL;
+        T_EQ_U64(cg_shader_translate(&cc, NULL, NULL, 0, &cr), CG_SHADER_OK);
+        size_t cw = 0;
+        const uint32_t *cs = cg_shader_spirv(cr, &cw);
+        T_EQ_U64(cg_shader_int_outputs(cs, cw, cases[1], NULL, 0), 0);
+        cg_shader_free(cr);
+    }
+
+    // Synthetic rejection and literal-immunity cases built from base SPIR-V.
+    const uint32_t var0 = find_output_var(bspv, bwords, 0);
+    const uint32_t f32 = find_type_float32(bspv, bwords);
+    const uint32_t v4f = find_type_vec4(bspv, bwords, f32);
+    const uint32_t fconst = find_scalar_const(bspv, bwords, f32);
+    const size_t fn_at = find_first_op(bspv, bwords, 54 /* OpFunction */);
+    const size_t label_at = find_first_op(bspv, bwords, 248 /* OpLabel */);
+    const size_t mm_at = find_first_op(bspv, bwords, 14 /* OpMemoryModel */);
+    T_CHECK(var0 && f32 && v4f && fconst && fn_at < bwords && label_at < bwords && mm_at < bwords);
+    uint32_t *mod = (uint32_t *)malloc((bwords + 32) * sizeof(uint32_t));
+    T_CHECK(mod != NULL);
+
+    // Reject OpDecorate %var0 Index 0 (dual-source blend).
+    {
+        const uint32_t dec_index[4] = {(4u << 16) | 71, var0, 31 /* Index */, 0};
+        insert_words(mod, bspv, bwords, fn_at, dec_index, 4);
+        T_EQ_U64(cg_shader_int_outputs(mod, bwords + 4, cases[1], NULL, 0), 0);
+    }
+    // Reject OpDecorate %var0 RelaxedPrecision.
+    {
+        const uint32_t dec_rp[3] = {(3u << 16) | 71, var0, 0 /* RelaxedPrecision */};
+        insert_words(mod, bspv, bwords, fn_at, dec_rp, 3);
+        T_EQ_U64(cg_shader_int_outputs(mod, bwords + 3, cases[1], NULL, 0), 0);
+    }
+    // Reject OpLoad from %var0 (AlphaTest).
+    {
+        const uint32_t load_v[4] = {(4u << 16) | 61, v4f, bspv[3], var0};
+        insert_words(mod, bspv, bwords, label_at + (bspv[label_at] >> 16), load_v, 4);
+        mod[3] = bspv[3] + 1;
+        T_EQ_U64(cg_shader_int_outputs(mod, bwords + 4, cases[1], NULL, 0), 0);
+    }
+    // Do not reject when an OpExtInst literal instruction number equals var0's ID.
+    {
+        const uint32_t ext_id = bspv[3];
+        const uint32_t res_id = bspv[3] + 1;
+        const uint32_t ext_imp[6] = {(6u << 16) | 11, ext_id, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u};
+        const uint32_t ext_ins[6] = {(6u << 16) | 12, f32, res_id, ext_id, var0, fconst};
+        uint32_t *tmp = (uint32_t *)malloc((bwords + 16) * sizeof(uint32_t));
+        T_CHECK(tmp != NULL);
+        insert_words(tmp, bspv, bwords, mm_at, ext_imp, 6);
+        const size_t new_label = label_at + 6;
+        insert_words(mod, tmp, bwords + 6, new_label + (tmp[new_label] >> 16), ext_ins, 6);
+        mod[3] = bspv[3] + 2;
+        T_CHECK(cg_shader_int_outputs(mod, bwords + 12, cases[1], NULL, 0) > bwords + 12);
+        free(tmp);
+    }
+    free(mod);
+    cg_shader_free(base);
+}
+
 int main(void) {
     // The host: every optional feature these translations need (LDTRAM's fragment barycentrics; the 64-bit atomics'
     // are run by t_gpu_ampere_orin on a device that has them)
@@ -792,5 +1045,6 @@ int main(void) {
     txq_two_word_test();
     early_fragment_tests_test();
     compare_ftz_test();
+    int_outputs_rewrite_test();
     return T_DONE();
 }

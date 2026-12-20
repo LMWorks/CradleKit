@@ -19,6 +19,9 @@
 #include <unistd.h>
 
 #include <bit>
+#ifndef __PROSPERO__
+#include <filesystem>
+#endif
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -30,6 +33,7 @@
 
 #include "t.h"
 #include "core/manifest.h"
+#include "shader/cg_shader_cache.h"
 #include "core/vk/vk_int.h"   // (storage_writes_test: the back end's images, white-box)
 #include "core/vk/vk_wb_pages.h"
 #include "core/vk/vk_vertex.h"
@@ -2165,74 +2169,205 @@ void graphics_c0_test(bool compact) {
 // pass's targets' classes for such a pass: a float output into an integer attachment is undefined in Vulkan (Metal
 // left Orbitals' lighting channels, an R8UI copy of the stencil, at zero, and every deferred light unlit). A stage
 // writing 5, 6, 7, 8 as integers into R8UI, RGBA8UI and R32I targets, then as floats' bits into RGBA8.
+static size_t count_translation_entries(const std::string &dir) {
+    size_t count = 0;
+    plat_file_list((dir + "/" + cg_shader::translation_bank_dir).c_str(), ".bin", [](const char *, void *user) {
+        ++*static_cast<size_t *>(user);
+        return 1;
+    }, &count);
+    return count;
+}
+
+static void remove_dir_tree(const char *path) {
+#ifndef __PROSPERO__
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+#else
+    (void)path;
+#endif
+}
+
 void integer_targets_test(int pipelines) {
-    memset(mem, 0, MEM_BYTES);
-    dirty = 1;
-    CgCoreConfig cfg;
-    memset(&cfg, 0, sizeof cfg);
-    cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.pipelines = pipelines;
-    CgCoreHost hst = {nullptr, written, quiet};
-    const char *why = "";
-    CgCore *c = cg_core_create(&cfg, &hst, &why);
-    if (!c) return;
-    cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+    const char *tmp = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+    const unsigned long long id = (unsigned long long)plat_now_ns();
+    char rec_rw[256], rec_fb[256], pre_dir[256];
+    snprintf(rec_rw, sizeof rec_rw, "%s/t_core_vk_int_rw_%d_%d_%llx", tmp, pipelines, (int)getpid(), id);
+    snprintf(rec_fb, sizeof rec_fb, "%s/t_core_vk_int_fb_%d_%d_%llx", tmp, pipelines, (int)getpid(), id);
+    snprintf(pre_dir, sizeof pre_dir, "%s/t_core_vk_int_pre_%d_%d_%llx", tmp, pipelines, (int)getpid(), id);
+    remove_dir_tree(rec_rw), remove_dir_tree(rec_fb), remove_dir_tree(pre_dir);
+
     Sph vh(CG_SHADER_VERTEX);
     vh.vtg_in(0), vh.vtg_pos_out();
     Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
     Sph ph(CG_SHADER_FRAGMENT);
     ph.b[0x48] |= 0xf;
-    Stage fi = make_stage(CG_SHADER_FRAGMENT, ph.b, {mov_int(0, 5), mov_int(1, 6), mov_int(2, 7), mov_int(3, 8)});
+    // Use >127 byte values and -5 (0xfffffffb) so signed/unsigned mismatches and dropped retypes cannot pass.
+    Stage fi_u = make_stage(CG_SHADER_FRAGMENT, ph.b, {mov_int(0, 0xd5u), mov_int(1, 0x86u), mov_int(2, 0x07u), mov_int(3, 0xfeu)});
+    Stage fi_s = make_stage(CG_SHADER_FRAGMENT, ph.b, {mov_int(0, 0xfffffffbu), mov_int(1, 0), mov_int(2, 0), mov_int(3, 0)});
     Stage ff = make_stage(CG_SHADER_FRAGMENT, ph.b, {mov_imm(0, 1.0f), mov_imm(1, 0.0f), mov_imm(2, 1.0f), mov_imm(3, 1.0f)});
-    CgStageCode si[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
-                         {CG_STAGE_FS, fi.ctl.data(), fi.code.data(), (uint32_t)fi.code.size(), (uint32_t)fi.ctl.size()}};
-    CgStageCode sf[2] = {si[0], {CG_STAGE_FS, ff.ctl.data(), ff.code.data(), (uint32_t)ff.code.size(), (uint32_t)ff.ctl.size()}};
-    const uint32_t prog_i = cg_core_program(c, si, 2), prog_f = cg_core_program(c, sf, 2);
-    const uint64_t VB = 3 << 20;
-    const float vtx[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
-    memcpy(mem + VB, vtx, sizeof vtx);
-    dirty = 1;
-    // (the same program into each format in turn: one translation of the pixel stage per set of classes)
-    static const struct { uint32_t format, bpp, prog_int; } cases[] = {{0x03, 1, 1}, {0x27, 4, 1}, {0x0c, 4, 1}, {0x25, 4, 0}};
-    uint32_t got[4] = {};
-    for (int k = 0; k < 4; k++) {
-        CgImage im = image();
-        im.addr = A(IMG_OFF + (uint64_t)k * 0x10000), im.format = cases[k].format;
-        im.stride = 64 * cases[k].bpp, im.size = 64 * im.stride, im.layer_size = im.size;
-        r.start();
-        CgRecTargets *t = r.put<CgRecTargets>(CG_REC_TARGETS);
-        t->ncolor = 1, t->has_color[0] = 1, t->color[0] = im, t->color_view[0] = whole();
-        CgRecClearColor *cl = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
-        cl->slot = 0, cl->mask = 0xf, cl->is_int = cases[k].prog_int;
-        cl->c.u[0] = cl->c.u[1] = cl->c.u[2] = cl->c.u[3] = cases[k].prog_int ? 0x33 : 0;
-        CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
-        vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
-        CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
-        va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
-        CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
-        vst->first = 0, vst->n = 1, vst->stride[0] = 16;
-        CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
-        vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
-        CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
-        pr->program = cases[k].prog_int ? prog_i : prog_f, pr->stages = 1 | 2;
-        draw();
-        submit(c);
-        CgCoreFrameStats last;
-        cg_core_stats(c, &last, nullptr);
-        T_EQ_U64(last.draws_skipped, 0);
-        static uint8_t px[64 * 64 * 4];
-        memset(px, 0xee, sizeof px);
-        CgView vw = whole();
-        CgRegion rg = {0, 0, 0, 64, 64, 1};
-        T_CHECK(cg_core_read_image(c, &im, &vw, &rg, px, im.stride, sizeof px));
-        memcpy(&got[k], px + (32 * 64 + 32) * cases[k].bpp, cases[k].bpp);
+    Sph ph2(CG_SHADER_FRAGMENT);
+    ph2.b[0x48] |= 0xff;
+    Stage fm = make_stage(CG_SHADER_FRAGMENT, ph2.b,
+                          {mov_imm(0, 1.0f), mov_imm(1, 0.0f), mov_imm(2, 1.0f), mov_imm(3, 1.0f),
+                           mov_int(4, 0xd5u), mov_int(5, 0), mov_int(6, 0), mov_int(7, 0)});
+
+    auto run_once = [&](const char *cache_dir) -> bool {
+        memset(mem, 0, MEM_BYTES);
+        dirty = 1;
+        CgCoreConfig cfg;
+        memset(&cfg, 0, sizeof cfg);
+        cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.pipelines = pipelines, cfg.no_standins = 1, cfg.cache_dir = cache_dir;
+        CgCoreHost hst = {nullptr, written, quiet};
+        const char *why = "";
+        CgCore *c = cg_core_create(&cfg, &hst, &why);
+        if (!c) return false;
+        cg_core_pool_add(c, A(0), MEM_BYTES, 1);
+        CgStageCode su[2] = {{CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+                             {CG_STAGE_FS, fi_u.ctl.data(), fi_u.code.data(), (uint32_t)fi_u.code.size(), (uint32_t)fi_u.ctl.size()}};
+        CgStageCode ss[2] = {su[0], {CG_STAGE_FS, fi_s.ctl.data(), fi_s.code.data(), (uint32_t)fi_s.code.size(), (uint32_t)fi_s.ctl.size()}};
+        CgStageCode sf[2] = {su[0], {CG_STAGE_FS, ff.ctl.data(), ff.code.data(), (uint32_t)ff.code.size(), (uint32_t)ff.ctl.size()}};
+        CgStageCode sm[2] = {su[0], {CG_STAGE_FS, fm.ctl.data(), fm.code.data(), (uint32_t)fm.code.size(), (uint32_t)fm.ctl.size()}};
+        const uint32_t prog_u = cg_core_program(c, su, 2), prog_s = cg_core_program(c, ss, 2);
+        const uint32_t prog_f = cg_core_program(c, sf, 2), prog_m = cg_core_program(c, sm, 2);
+        const uint64_t VB = 3 << 20;
+        const float vtx[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+        memcpy(mem + VB, vtx, sizeof vtx);
+        dirty = 1;
+
+        static const struct { uint32_t format, bpp, is_int, kind; } cases[] = {
+            {0x03, 1, 1, 0}, {0x27, 4, 1, 0}, {0x0c, 4, 1, 1}, {0x25, 4, 0, 2}};
+        uint32_t got[4] = {};
+        for (int k = 0; k < 4; k++) {
+            CgImage im = image();
+            im.addr = A(IMG_OFF + (uint64_t)k * 0x10000), im.format = cases[k].format;
+            im.stride = 64 * cases[k].bpp, im.size = 64 * im.stride, im.layer_size = im.size;
+            r.start();
+            CgRecTargets *t = r.put<CgRecTargets>(CG_REC_TARGETS);
+            t->ncolor = 1, t->has_color[0] = 1, t->color[0] = im, t->color_view[0] = whole();
+            CgRecClearColor *cl = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+            cl->slot = 0, cl->mask = 0xf, cl->is_int = cases[k].is_int;
+            cl->c.u[0] = cl->c.u[1] = cl->c.u[2] = cl->c.u[3] = cases[k].is_int ? 0x33 : 0;
+            CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+            vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
+            CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+            va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+            CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+            vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+            CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+            vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+            CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+            pr->program = cases[k].kind == 0 ? prog_u : cases[k].kind == 1 ? prog_s : prog_f, pr->stages = 1 | 2;
+            draw();
+            submit(c);
+            CgCoreFrameStats last;
+            cg_core_stats(c, &last, nullptr);
+            T_EQ_U64(last.draws_skipped, 0);
+            static uint8_t px[64 * 64 * 4];
+            memset(px, 0xee, sizeof px);
+            CgView vw = whole();
+            CgRegion rg = {0, 0, 0, 64, 64, 1};
+            T_CHECK(cg_core_read_image(c, &im, &vw, &rg, px, im.stride, sizeof px));
+            memcpy(&got[k], px + (32 * 64 + 32) * cases[k].bpp, cases[k].bpp);
+        }
+        T_EQ_U64(got[0], 0xd5u);          // R8UI: >127 byte value
+        T_EQ_U64(got[1], 0xfe0786d5u);    // RGBA8UI: four registers' bits
+        T_EQ_U64(got[2], 0xfffffffbu);    // R32I: -5
+        T_EQ_U64(got[3], 0xffff00ffu);    // RGBA8: floats as before
+
+        // Mixed MRT (RGBA8 float + R8UI uint), then the same program back into pure float (verifies shader-object rebind).
+        uint32_t mrt0 = 0, mrt1 = 0, pure0 = 0;
+        for (int pass = 0; pass < 2; pass++) {
+            CgImage im0 = image(), im1 = image();
+            im0.addr = A(IMG_OFF + (uint64_t)(4 + pass * 2) * 0x10000), im0.format = 0x25;
+            im0.stride = 64 * 4, im0.size = 64 * im0.stride, im0.layer_size = im0.size;
+            im1.addr = A(IMG_OFF + (uint64_t)(5 + pass * 2) * 0x10000), im1.format = pass == 0 ? 0x03 : 0x25;
+            const uint32_t bpp1 = pass == 0 ? 1 : 4;
+            im1.stride = 64 * bpp1, im1.size = 64 * im1.stride, im1.layer_size = im1.size;
+            r.start();
+            CgRecTargets *t = r.put<CgRecTargets>(CG_REC_TARGETS);
+            t->ncolor = 2, t->has_color[0] = t->has_color[1] = 1;
+            t->color[0] = im0, t->color_view[0] = whole();
+            t->color[1] = im1, t->color_view[1] = whole();
+            for (int slot = 0; slot < 2; slot++) {
+                CgRecClearColor *cl = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+                cl->slot = slot, cl->mask = 0xf, cl->is_int = pass == 0 && slot == 1;
+                cl->c.u[0] = cl->c.u[1] = cl->c.u[2] = cl->c.u[3] = cl->is_int ? 0x33 : 0;
+            }
+            CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+            vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
+            CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+            va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+            CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+            vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+            CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+            vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+            CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+            pr->program = prog_m, pr->stages = 1 | 2;
+            draw();
+            submit(c);
+            CgCoreFrameStats last;
+            cg_core_stats(c, &last, nullptr);
+            T_EQ_U64(last.draws_skipped, 0);
+            static uint8_t px[64 * 64 * 4];
+            CgView vw = whole();
+            CgRegion rg = {0, 0, 0, 64, 64, 1};
+            memset(px, 0xee, sizeof px);
+            T_CHECK(cg_core_read_image(c, &im0, &vw, &rg, px, im0.stride, sizeof px));
+            memcpy(pass == 0 ? &mrt0 : &pure0, px + (32 * 64 + 32) * 4, 4);
+            if (pass == 0) {
+                memset(px, 0xee, sizeof px);
+                T_CHECK(cg_core_read_image(c, &im1, &vw, &rg, px, im1.stride, sizeof px));
+                memcpy(&mrt1, px + (32 * 64 + 32) * bpp1, bpp1);
+            }
+        }
+        T_EQ_U64(mrt0, 0xffff00ffu);
+        T_EQ_U64(mrt1, 0xd5u);
+        T_EQ_U64(pure0, 0xffff00ffu);
+        if (cache_dir == rec_rw)
+            printf("t_core_vk: integer_targets%s: R8UI %#x, RGBA8UI %#x, R32I %#x, RGBA8 %#x, MRT %#x+%#x\n",
+                   pipelines ? " (pipelines)" : "", got[0], got[1], got[2], got[3], mrt0, mrt1);
+        cg_core_destroy(c);
+        return true;
+    };
+
+    set_env("CG_SHADER_NO_INT_REWRITE", nullptr);
+    if (!run_once(rec_rw)) return;
+    const size_t rw_entries = count_translation_entries(rec_rw);
+    T_EQ_U64(rw_entries, 5);   // 5 base stages only: VS, fi_u, fi_s, ff, fm (no typed retranslations)
+
+    set_env("CG_SHADER_NO_INT_REWRITE", "1");
+    T_CHECK(run_once(rec_fb));
+    set_env("CG_SHADER_NO_INT_REWRITE", nullptr);
+    const size_t fb_entries = count_translation_entries(rec_fb);
+    T_EQ_U64(fb_entries, 8);   // +3 retranslated variants: fi_u(uint), fi_s(sint), fm(float+uint)
+
+    // Prebuild shader-object integer draws into sobin and verify the second prebuild compiles nothing.
+    if (!pipelines) {
+        CgCoreConfig cfg{};
+        cfg.device = CG_DEVICE_VULKAN, cfg.sync_pipelines = 1, cfg.pipelines = 0, cfg.cache_dir = pre_dir;
+        CgCoreHost hst = {nullptr, written, quiet};
+        const char *why = "";
+        CgCore *c = cg_core_create(&cfg, &hst, &why);
+        if (c) {
+            CgCorePrebuildStats p1{}, p2{};
+            const std::string manifest = std::string(rec_rw) + "/manifest.txt";
+            T_CHECK(cg_core_prebuild(c, manifest.c_str(), 1, &p1));
+            cg_core_destroy(c);
+            if (p1.objects_compiled > 0) {
+                T_EQ_U64(p1.draws, 6);
+                T_EQ_U64(p1.skipped, 2);   // only the 2 pure-float draws skip; 4 integer draws warm typed shader objects
+                c = cg_core_create(&cfg, &hst, &why);
+                T_CHECK(c != nullptr);
+                if (c) {
+                    T_CHECK(cg_core_prebuild(c, manifest.c_str(), 1, &p2));
+                    cg_core_destroy(c);
+                    T_EQ_U64(p2.objects_compiled, 0);
+                    T_EQ_U64(p2.objects_cached, p1.objects_compiled);
+                }
+            }
+        }
     }
-    T_EQ_U64(got[0], 5);            // R8UI: the red register's bits
-    T_EQ_U64(got[1], 0x08070605);   // RGBA8UI: the four registers'
-    T_EQ_U64(got[2], 5);            // R32I
-    T_EQ_U64(got[3], 0xffff00ff);   // RGBA8: floats as before
-    printf("t_core_vk: integer_targets%s: R8UI %u, RGBA8UI %#x, R32I %u, RGBA8 %#x\n", pipelines ? " (pipelines)" : "", got[0],
-           got[1], got[2], got[3]);
-    cg_core_destroy(c);
+    remove_dir_tree(rec_rw), remove_dir_tree(rec_fb), remove_dir_tree(pre_dir);
 }
 
 // Colour outputs outside the pixel stage's output map are not written (nxnative's rendering.md, "No writes to colour

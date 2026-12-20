@@ -492,6 +492,13 @@ uint64_t cg_shader_time_ns(const CgShaderResult *r);
 void cg_shader_free(CgShaderResult *r);
 const char *cg_shader_status_name(CgShaderStatus s);
 
+// Derives a fragment stage's SPIR-V for integer colour targets (color_types: CG_SHADER_TYPE_FLOAT, _SINT or _UINT
+// per target 0..7) from its base float SPIR-V without retranslating. Writes the rewritten module when out has at
+// least capacity words (out NULL: returns the words needed without writing) and returns its word count; 0 when the
+// module has a form that needs a full translation instead.
+size_t cg_shader_int_outputs(const uint32_t *spirv, size_t words, const uint8_t color_types[8],
+                             uint32_t *out, size_t capacity);
+
 // The cooperative matrix order probe (CgShaderHost.mma_order_*): a compute stage of 32 lanes (local size 32, run
 // with exactly 32 lanes a subgroup) over one storage buffer at set 0, binding 0, of CG_SHADER_MMA_PROBE_WORDS words,
 // which cg_shader_mma_probe_input fills before the dispatch of one workgroup. cg_shader_mma_probe writes the SPIR-V

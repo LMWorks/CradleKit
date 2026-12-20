@@ -1110,3 +1110,7 @@ CgShaderStatus cg_shader::shader_disk_translate(const CgShaderCode *code, const 
 bool cg_shader::shader_materialize(CgShaderResult &result) {
     return materialize(result.spirv, frozen().h);
 }
+
+bool cg_shader::shader_host_nan_guard() {
+    return frozen().h.nan_guard != 0;
+}

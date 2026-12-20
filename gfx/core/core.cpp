@@ -341,23 +341,26 @@ static int prebuild_run(CgCore *c, const char *path, bool opening, bool backgrou
             return;
         }
         manifest_import_draw(c->draw_manifest, p->hash, d.k, d.first_ms);   // (this cache dir's manifest holds what it was built from)
-        if (c->translate_only && (c->translation_policy & TRANSLATE_PIPELINES)) {
+        if (c->translate_only) {
             const StageBin &fs = p->st[CG_STAGE_FS];
             if (fs.refl) {
                 const auto variant = fragment_variant(fs, d.k.d.color_fmt, d.k.d.blend_en,
                                                       c->translation_policy & TRANSLATE_STATIC_BLEND);
                 if (variant.key && (p->temporary || translated_draws.emplace(p->id, variant.key).second)) {
                     char why[160] = "";
-                    auto *result = stage_typed(fs, variant.types, variant.guard, why, sizeof why);
-                    if (!result) {
+                    std::vector<uint32_t> spirv;
+                    if (!stage_typed_spirv(fs, variant, spirv, why, sizeof why)) {
                         core_log(c, "core: %s", why);
                         prebuild_add(c, &CgCorePrebuildStats::translation_variants_failed);
                     }
-                    cg_shader_free(result);
                 }
             }
         }
         if (!c->be || !c->be->prebuild_draw) {
+            if (c->be && c->be->prebuild_shader_draw && c->be->prebuild_shader_draw(c->be->self, p, d.k)) {
+                draws_ready++;
+                return;
+            }
             prebuild_add(c, &CgCorePrebuildStats::skipped);
             return;
         }

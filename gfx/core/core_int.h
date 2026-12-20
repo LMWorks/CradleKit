@@ -671,6 +671,7 @@ struct Backend {
     // or queued; counted into the stats. NULL: a back end without pipelines
     bool (*prebuild_builtins)(void *self);
     bool (*prebuild_draw)(void *self, Program *p, const DrawKey &k, int sync, bool cold);
+    bool (*prebuild_shader_draw)(void *self, Program *p, const DrawKey &k);
     void (*pipe_stats)(void *self, PipeStats *real, PipeStats *standins);   // zeros where there are none
     const char *(*device_id)(void *self);   // the device and driver in cache file names
     void (*set_programs)(void *self, Programs *ps);   // the core's programs (the pipeline builds look them up)

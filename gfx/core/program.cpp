@@ -145,11 +145,11 @@ FragmentVariant fragment_variant(const StageBin &stage, const uint32_t formats[C
     FragmentVariant v;
     for (int i = 0; i < CG_MAX_COLOR; i++) {
         v.types[i] = (uint8_t)format_color_type(formats[i]);
-        v.key |= uint64_t(v.types[i]) << (8 * i);
+        v.key |= uint64_t(v.types[i] & 0xf) << (4 * i);
         if (stage.info.nan_guard_masked && formats[i] && !v.types[i] && (!static_blend || (blend_en >> i & 1)))
             v.guard |= 1u << i;
     }
-    v.key |= uint64_t(v.guard) << 56 | uint64_t(v.guard != 0) << 55;
+    v.key |= uint64_t(v.guard) << 32;
     return v;
 }
 
@@ -167,6 +167,32 @@ CgShaderResult *stage_typed(const StageBin &src, const uint8_t color_types[8], u
     snprintf(why, why_size, "typed pixel stage: %s: %s", cg_shader_status_name(st), cg_shader_reason(res));
     if (res) cg_shader_free(res);
     return nullptr;
+}
+
+bool stage_typed_spirv(const StageBin &src, const FragmentVariant &variant, std::vector<uint32_t> &out,
+                       char *why, size_t why_size, bool *rewritten) {
+    const char *no_rw = getenv("CG_SHADER_NO_INT_REWRITE");
+    const bool allow_rw = !(no_rw && atoi(no_rw));
+    if (allow_rw && src.spirv && src.words && !variant.guard &&
+        (src.info.nan_guard_masked || !cg_shader::shader_host_nan_guard())) {
+        if (cg_shader::rewrite_int_outputs(src.spirv, src.words, variant.types, out)) {
+            if (rewritten) *rewritten = true;
+            return true;
+        }
+    }
+    CgShaderResult *res = stage_typed(src, variant.types, variant.guard, why, why_size);
+    if (!res) return false;
+    size_t words = 0;
+    const uint32_t *spirv = cg_shader_spirv(res, &words);
+    if (!spirv || !words) {
+        snprintf(why, why_size, "typed pixel stage returned no SPIR-V");
+        cg_shader_free(res);
+        return false;
+    }
+    out.assign(spirv, spirv + words);
+    cg_shader_free(res);
+    if (rewritten) *rewritten = false;
+    return true;
 }
 
 // What the pass builder needs of a stage: the uniform banks it reads, and the textures it reads through the pools by

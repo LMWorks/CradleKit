@@ -165,6 +165,23 @@ int main(void) {
     T_CHECK(p.connected && p.buttons == bit(CIO_B_A) && cio_input_player_mask() == 3);
     cio_input_remote_detach(rp);
 
+    // keep off (a single-player game): a new pad takes player 1 over and pad B moves to player 2; keep on again (the
+    // game asks for two players): the next arrival joins as player 2 and player 1 keeps its pad
+    cio_input_set_player1_keep(0);
+    uint32_t c2 = cio_input_virtual_attach("Pad C", 0x045e, 0x0b12, 0);
+    poll_(0);
+    T_CHECK(cio_input_device_of(0, &info) && info.id == c2 && cio_input_device_of(1, &info) && info.id == b);
+    cio_input_virtual_detach(c2);
+    poll_(0);
+    T_CHECK(cio_input_device_of(0, &info) && info.id == b && cio_input_player_mask() == 1);
+    cio_input_set_player1_keep(1);
+    c2 = cio_input_virtual_attach("Pad C", 0x045e, 0x0b12, 0);
+    poll_(0);
+    T_CHECK(cio_input_device_of(0, &info) && info.id == b && cio_input_device_of(1, &info) && info.id == c2);
+    cio_input_virtual_detach(c2);
+    poll_(0);
+    T_CHECK(cio_input_player_mask() == 1);
+
     // the script on the test's clock: X for player 1 from tick 1000, then the left stick
     ticks = 1000;
     p = poll_(0);

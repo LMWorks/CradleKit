@@ -44,7 +44,9 @@ uint64_t frame_step_ticks(void) { return 0; }
 int64_t frame_step_world_us(void) { return -1; }
 
 void cio_set_hooks(const CioHooks *h) { (void)h; }
-int cio_input_start(const CioInputConfig *cfg) { started_max = cfg->max_players; return 1; }
+static int keep = -1;                     // cio_input_set_player1_keep's last value
+int cio_input_start(const CioInputConfig *cfg) { started_max = cfg->max_players, keep = cfg->player1_keep; return 1; }
+void cio_input_set_player1_keep(int k) { keep = k; }
 void cio_input_options_default(CioInputOptions *o) { memset(o, 0, sizeof *o); }
 void cio_input_set_options(const CioInputOptions *o) { (void)o; }
 uint32_t cio_input_player_mask(void) { return mask; }
@@ -97,8 +99,9 @@ static uint64_t buttons_of(uint32_t id, int hh) {
 }
 
 int main(void) {
-    // docked, one controller: full-key on No.1
+    // docked, one controller: full-key on No.1; one player, so a newly connected controller may take player 1 over
     T_EQ_U64(style_of(0), STYLE_FULL_KEY);
+    T_CHECK(keep == 0);
     T_EQ_U64(style_of(1), 0);
     pressed[0] = 1;
     T_EQ_U64(buttons_of(0, 0), 1);
@@ -121,7 +124,7 @@ int main(void) {
     int8_t arg[8] = {1, 1};
     uint8_t res[8];
     call(ov_controller_support, ptr(res), ptr(arg), 0);   // the applet reconnects No.2
-    T_CHECK(res[0] == 1 && signals == 3);
+    T_CHECK(res[0] == 1 && signals == 3 && keep == 0);
     call(ov_controller_support, ptr(res), ptr(arg), 0);   // nothing changes
     T_EQ_U64(signals, 3);
 
@@ -167,6 +170,7 @@ int main(void) {
     int8_t four[8] = {1, 4};
     call(ov_controller_support, ptr(res), ptr(four), 0);
     T_CHECK(res[0] == 2 && *(uint32_t *)(res + 4) == 0 && signals == sig + 1);
+    T_CHECK(keep == 1);   // player 1 keeps its controller: the next one joins as player 2
     T_EQ_U64(style_of(ID_HANDHELD), 0);
     T_EQ_U64(style_of(0), STYLE_FULL_KEY);
     T_EQ_U64(style_of(1), STYLE_FULL_KEY);
@@ -174,6 +178,7 @@ int main(void) {
     // single mode again: back to one player on the handheld id
     call(ov_controller_support, ptr(res), ptr(single), 0);
     T_CHECK(res[0] == 1 && *(uint32_t *)(res + 4) == ID_HANDHELD && signals == sig + 2);
+    T_CHECK(keep == 0);
     T_EQ_U64(style_of(1), 0);
     handheld = 0;
     T_EQ_U64(style_of(1), 0);
@@ -181,13 +186,25 @@ int main(void) {
     players_cfg = "9";
     start_once(NULL);
     T_EQ_U64(style_of(1), 0);
+    T_CHECK(keep == 0);
     players_cfg = "2";
     start_once(NULL);
     T_CHECK(started_max == CIO_MAX_PLAYERS);
     T_EQ_U64(style_of(1), STYLE_FULL_KEY);
     T_EQ_U64(style_of(2), 0);
+    T_CHECK(keep == 1);
     mask = 1;
     T_EQ_U64(style_of(1), 0);   // its gamepad left
+    // a game that waits for its second player (Orbitals: the applet for 2-2 players with one connected, granted none)
+    // keeps player 1's controller already, so the second one to connect joins as player 2
+    players_cfg = NULL;
+    start_once(NULL);
+    T_CHECK(keep == 0);
+    int8_t two[8] = {2, 2};
+    call(ov_controller_support, ptr(res), ptr(two), 0);
+    T_CHECK(res[0] == 0 && keep == 1);
+    players_cfg = "2";
+    start_once(NULL);
 
     // player LEDs, bit 0 the first: 1, 1-2, 1-3, 1-4, then 1+4, 1+3, 1+3+4, 2+3; handheld as player 1
     static const uint64_t led[8] = {0x1, 0x3, 0x7, 0xf, 0x9, 0x5, 0xd, 0x6};

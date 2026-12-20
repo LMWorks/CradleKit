@@ -219,9 +219,11 @@ typedef struct {
     uint32_t backends;            // CIO_INPUT_* [SDL on desktop, PS5 on the console]
     int max_players;              // 1..8 [1]
     // Player 1's device: 1 = DKB Recomp's hot swap (a new arrival takes over, the saved preference wins), 0 = the
-    // first connected keeps it (Orbitals). Players 2.. take the next devices in connection order either way.
+    // first connected keeps it. Players 2.. take the next devices in connection order either way.
     int player1_hot_swap;
-    int player1_keep;             // with hot swap: arrivals become player 2 while player 1's device is there (coop)
+    // With hot swap: arrivals become player 2 while player 1's device is there (co-op). The start value;
+    // cio_input_set_player1_keep changes it while the game runs (a game that asks for more players).
+    int player1_keep;
     const char *preferred_device; // CioDeviceInfo.key of the saved choice ["" none]
     const CioInputMap *defaults;  // [cio_input_map_standard]
     int switch2;                  // Switch 2 over Bluetooth: 0 off, 1 on, 2 on and log every advertisement
@@ -265,6 +267,9 @@ void cio_input_options_default(CioInputOptions *o);
 
 int cio_input_start(const CioInputConfig *cfg);   // once; 1 when any back end runs (keyboard only otherwise)
 void cio_input_set_options(const CioInputOptions *o);
+// CioInputConfig.player1_keep from now on (taking effect at the next device scan): a runtime whose game can see more
+// than one player keeps player 1's device, so a second controller joins as player 2 instead of taking player 1 over.
+void cio_input_set_player1_keep(int keep);
 // The bind lines in effect (CIO_ACTION_COUNT strings, NULL or "" for the defaults): rebuilds the tables when any
 // changed since the last call.
 void cio_input_set_binds(const char *const lines[CIO_ACTION_COUNT]);

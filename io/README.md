@@ -64,8 +64,8 @@ on the main thread.
 **Input.** `cio_input_start(&cfg)` once, `cio_input_set_options(&opt)` and `cio_input_set_binds(lines)` whenever the
 runtime's settings change, then `cio_input_poll(player, flags, &poll)`: Switch button bits (stick directions included),
 stick axes, and the shortcuts that fired (`CIO_ACT_MENU`, `_FULLSCREEN`, `_OVERLAY`) for the runtime to act on.
-Player 0 has the keyboard, the mouse camera and the script; every player has a device (hot swap and co-op as DKB
-Recomp, connection order as Orbitals), a remote keyboard or script lines `p<N>`. Rumble: `cio_input_rumble` (two
+Player 0 has the keyboard, the mouse camera and the script; every player has a device (hot swap as DKB Recomp, or
+co-op: `player1_keep`, switched with `cio_input_set_player1_keep` when the game asks for more players), a remote keyboard or script lines `p<N>`. Rumble: `cio_input_rumble` (two
 motors), `_hd` (Switch Pro / Joy-Con HD packets), `_stream` (every HD value: Switch 2 over Bluetooth, and the
 DualSense's waveform haptics on the PS5); the runtime calls all three for every player, and each device takes one kind
 at a time (see "DualSense haptics"). Motion:
@@ -105,7 +105,7 @@ Tests (checks passing on darwin, linux on the Linux VM 192.168.51.189, win32 on 
 | `t_io_input_map` | tables, bind lines, remapping, sticks, mouse, rumble values, gates, hot-swap choice | 60 |
 | `t_io_script` | parser (players, timed, waits), scheduler, clocks shifted by waits, summary | 27 |
 | `t_io_motion` | fusion at rest, a known turn, gravity pull, restart, staleness, SDL axes, HD rumble bytes | 15 |
-| `t_io_input` | the system with virtual pads: layouts, dead zone, keyboard, chord, block release, players, hot swap, rumble paths (a haptic stream, `rumble_haptics` off, its fallback), two-player script (a scripted player 2 leaving when its lines end, none past `max_players`), recording, remote keyboard, motion thread | 55 |
+| `t_io_input` | the system with virtual pads: layouts, dead zone, keyboard, chord, block release, players, hot swap (player 1 kept or taken over, switched at run time), rumble paths (a haptic stream, `rumble_haptics` off, its fallback), two-player script (a scripted player 2 leaving when its lines end, none past `max_players`), recording, remote keyboard, motion thread | 65 |
 | `t_io_haptics` | the HD rumble synthesizer: silence, band frequencies (Goertzel), clamps, continuity at value changes, stale fade, stereo separation, gain, s16 into channels 3/4 of four, the hand-over under a concurrent writer | 27 |
 | `t_io_effects` | delay, reverb, compressor, 3D reverb against reference outputs of both runtimes' code | 7 |
 | `t_io_audren` | a hand-built RequestUpdate (voice, submix, buffer-mix effect, sink): output status, mixed values, volume, stop | 18 |

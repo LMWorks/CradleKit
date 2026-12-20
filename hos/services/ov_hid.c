@@ -15,6 +15,10 @@
 // single-player game sees one controller whatever is plugged in, as before multiple players. The ask is the controller
 // applet (ShowControllerSupport: its player_count_max, 1 in single mode) or INPUT_PLAYERS=N (1..8, default 1). When the
 // applet grants two or more players player 1 moves from the handheld id to No.1, as on the console.
+// Player 1's controller: a single-player game lets a newly connected one take player 1 over (io's hot swap); once the
+// game or the settings ask for more than one player, player 1 keeps its controller and the next one joins as player 2
+// (cio_input_set_player1_keep), so the controllers keep their players in the order they connected. Without that the
+// PS5's second signed-in user took player 1 and the first user's pad moved to player 2.
 // Configuration calls (hold type, assignment modes, communication mode, fusion parameters) are recorded where a getter
 // reads them back and are otherwise accepted.
 #include <math.h>
@@ -91,9 +95,16 @@ static int64_t script_world_us(void *user) {
 static void start_once(void *arg) {
     (void)arg;
     hos_io_hooks();
+    const char *n = cfg_get("INPUT_PLAYERS");
+    int cap = n ? atoi(n) : 1;
+    if (cap < 1 || cap > CIO_MAX_PLAYERS) {
+        if (n) rt_log("hid: INPUT_PLAYERS=%s is not 1..%d: 1 player", n, CIO_MAX_PLAYERS);
+        cap = 1;
+    }
     CioInputConfig cfg = {0};
     cfg.max_players = CIO_MAX_PLAYERS;   // the input system keeps every player; players_cap decides what the game sees
     cfg.player1_hot_swap = 1;
+    cfg.player1_keep = cap > 1;          // more players asked for: a second controller joins as player 2
     cfg.script_path = cfg_get("INPUT_SCRIPT");
     cfg.clock_ticks = script_ticks, cfg.clock_world_us = script_world_us;   // game time: scripts replay the same
     int real = cio_input_start(&cfg);
@@ -106,12 +117,6 @@ static void start_once(void *arg) {
     o.mouse_sens = (float)cfg_double("MOUSE_CAMERA");
     o.pad_background = cfg_bool("PAD_BACKGROUND");   // out of focus a controller's presses go to the other window
     cio_input_set_options(&o);
-    const char *n = cfg_get("INPUT_PLAYERS");
-    int cap = n ? atoi(n) : 1;
-    if (cap < 1 || cap > CIO_MAX_PLAYERS) {
-        if (n) rt_log("hid: INPUT_PLAYERS=%s is not 1..%d: 1 player", n, CIO_MAX_PLAYERS);
-        cap = 1;
-    }
     plat_mutex_lock(&lock);
     players_cap = cap;
     plat_mutex_unlock(&lock);
@@ -340,6 +345,8 @@ static void controller_support(Cpu *c, uint8_t *out, const int8_t *arg) {
     }
     uint32_t id = pad_id();
     plat_mutex_unlock(&lock);
+    // the ask itself, granted or not: a game waiting for its second player must not lose player 1 to that controller
+    cio_input_set_player1_keep(hi > 1);
     if (changed) styles_changed();
     rt_log("hid: controller applet asks for %d-%d players%s, %d connected -> %d players", lo, hi,
            single ? " (single mode)" : "", have, players);

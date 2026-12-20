@@ -759,6 +759,11 @@ extern "C" int cio_input_start(const CioInputConfig *cfg) {
 
 static int g_cursor_opt;   // g_opt.mouse_sens > 0 && !g_opt.disabled, for cio_input_cursor_allowed
 
+extern "C" void cio_input_set_player1_keep(int keep) {
+    cio::Lock l(&g_lock);
+    g_cfg.player1_keep = keep != 0;   // assign() reads it at every scan
+}
+
 extern "C" void cio_input_set_options(const CioInputOptions *o) {
     {
         cio::Lock l(&g_lock);

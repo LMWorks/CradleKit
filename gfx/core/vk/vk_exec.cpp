@@ -1820,6 +1820,7 @@ void bind_set(Enc &e, Program *p, VkProg *set, uint64_t sh_key) {
     vkCmdBindShadersEXT(e.cb, n, st, sh);
     e.bound_set = set;
     e.bound_sh_key = sh_key;
+    e.push_const_stages = 0;   // RADV vkCmdBindShadersEXT does not dirty push_constant_stages on shader switches
     e.reset_pushed();
 }
 

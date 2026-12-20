@@ -3554,6 +3554,164 @@ void astc_guest_push_constants_test() {
     be->destroy(v);
 }
 
+void shader_object_push_constants_test() {
+    memset(mem, 0, MEM_BYTES);
+    dirty = 1;
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR, cfg.guest_pages = 1, cfg.sync_pipelines = 1;
+    const CgCoreHost host{nullptr, written, quiet};
+    const char *why = nullptr;
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    if (v->pipe_mode || !v->gpages_addr) {
+        puts("t_core_vk: shader-object push constants skipped (pipeline mode or no guest page table)");
+        be->destroy(v);
+        return;
+    }
+    v->push_range_reuse = true;
+
+    const uint64_t VB = 3 << 20, UBO = VB + 4096, COL_A = UBO + 4096, COL_B = COL_A + 4096;
+    const uint64_t PTR_A = COL_B + 4096, PTR_B = PTR_A + 4096;
+    const float vtx[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    const float col_a[4] = {1.0f, 0.25f, 0.5f, 1.0f};
+    const float col_b[4] = {0.25f, 0.75f, 1.0f, 1.0f};
+    const uint64_t ptr_a = A(COL_A), ptr_b = A(COL_B);
+    const uint64_t ubo_words[4] = {A(PTR_A), 0, A(PTR_B), 0};
+    memcpy(mem + VB, vtx, sizeof vtx);
+    memcpy(mem + COL_A, col_a, sizeof col_a);
+    memcpy(mem + COL_B, col_b, sizeof col_b);
+    memcpy(mem + PTR_A, &ptr_a, sizeof ptr_a);
+    memcpy(mem + PTR_B, &ptr_b, sizeof ptr_b);
+    memcpy(mem + UBO, ubo_words, sizeof ubo_words);
+    dirty = 1;
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+
+    Sph vh(CG_SHADER_VERTEX);
+    vh.vtg_in(0), vh.vtg_pos_out();
+    Stage vs = make_stage(CG_SHADER_VERTEX, vh.b, {ald(0, 0x80, 4), ast(0x70, 0, 4)});
+    Sph ph(CG_SHADER_FRAGMENT);
+    ph.b[0x48] |= 0xf;
+    // Two hops (c3 -> pointer -> color) force global-memory lookup through the guest page-table push constant.
+    auto make_fs = [&](uint64_t off) {
+        return make_stage(CG_SHADER_FRAGMENT, ph.b, {
+            {0xb82ull | G7 | 4ull << 16 | RZ << 24 | off << 38 | 3ull << 54, 5ull << 9},
+            {0x381ull | G7 | 4ull << 16 | 4ull << 24, 1ull << 8 | 5ull << 9},
+            {0x381ull | G7 | 0ull << 16 | 4ull << 24, 1ull << 8 | 6ull << 9},
+        });
+    };
+    Stage fs_a = make_fs(0x0), fs_b = make_fs(0x10);
+
+    cg::ProgramsConfig pc{};
+    pc.sync = 1, pc.build = be->program_build, pc.release = be->program_release, pc.be_self = v;
+    auto *programs = cg::programs_new(pc);
+    be->set_programs(v, programs);
+    const CgStageCode sc_a[2] = {
+        {CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+        {CG_STAGE_FS, fs_a.ctl.data(), fs_a.code.data(), (uint32_t)fs_a.code.size(), (uint32_t)fs_a.ctl.size()},
+    };
+    const CgStageCode sc_b[2] = {
+        {CG_STAGE_VS, vs.ctl.data(), vs.code.data(), (uint32_t)vs.code.size(), (uint32_t)vs.ctl.size()},
+        {CG_STAGE_FS, fs_b.ctl.data(), fs_b.code.data(), (uint32_t)fs_b.code.size(), (uint32_t)fs_b.ctl.size()},
+    };
+    const uint32_t id_a = cg::programs_add(programs, sc_a, 2);
+    const uint32_t id_b = cg::programs_add(programs, sc_b, 2);
+    T_CHECK(id_a != id_b);
+    auto *prog_a = cg::programs_get(programs, id_a);
+    auto *prog_b = cg::programs_get(programs, id_b);
+    const bool ready_a = cg::programs_ready(programs, prog_a, 1);
+    const bool ready_b = cg::programs_ready(programs, prog_b, 1);
+    T_CHECK(ready_a && ready_b);
+    if (!ready_a || !ready_b) {
+        cg::programs_free(programs);
+        be->destroy(v);
+        return;
+    }
+    const auto &vp_a = *static_cast<const cg::VkProg *>(prog_a->be);
+    const auto &vp_b = *static_cast<const cg::VkProg *>(prog_b->be);
+    T_CHECK(vp_a.push_bytes >= CG_SHADER_PUSH_GUEST_PAGES + 8);
+    T_EQ_U64(vp_a.push_bytes, vp_b.push_bytes);
+    T_EQ_U64(vp_a.push_stages, vp_b.push_stages);
+    T_CHECK((vp_a.push_stages & VK_SHADER_STAGE_ALL_GRAPHICS) == VK_SHADER_STAGE_ALL_GRAPHICS);
+
+    struct Event {
+        char kind;
+        VkCommandBuffer cb;
+    };
+    static std::vector<Event> events;
+    static PFN_vkCmdBindShadersEXT real_bind;
+    static PFN_vkCmdPushConstants real_push;
+    static PFN_vkCmdDraw real_draw;
+    events.clear();
+    real_bind = cg::vkCmdBindShadersEXT;
+    real_push = cg::vkCmdPushConstants;
+    real_draw = cg::vkCmdDraw;
+    cg::vkCmdBindShadersEXT = +[](VkCommandBuffer cb, uint32_t count, const VkShaderStageFlagBits *stages,
+                                   const VkShaderEXT *shaders) {
+        events.push_back({'B', cb});
+        real_bind(cb, count, stages, shaders);
+    };
+    cg::vkCmdPushConstants = +[](VkCommandBuffer cb, VkPipelineLayout layout, VkShaderStageFlags stages,
+                                 uint32_t offset, uint32_t size, const void *values) {
+        events.push_back({'P', cb});
+        real_push(cb, layout, stages, offset, size, values);
+    };
+    cg::vkCmdDraw = +[](VkCommandBuffer cb, uint32_t count, uint32_t instances, uint32_t first, uint32_t base) {
+        events.push_back({'D', cb});
+        real_draw(cb, count, instances, first, base);
+    };
+
+    r.start();
+    targets();
+    CgRecClearColor *k = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);
+    k->slot = 0, k->mask = 0xf, k->c.f[0] = 0.0f, k->c.f[1] = 0.0f, k->c.f[2] = 0.0f, k->c.f[3] = 1.0f;
+    CgRecViewports *vp = r.put<CgRecViewports>(CG_REC_VIEWPORTS);
+    vp->first = 0, vp->n = 1, vp->v[0][0] = 0, vp->v[0][1] = 0, vp->v[0][2] = 64, vp->v[0][3] = 64;
+    CgRecVattr *va = r.put<CgRecVattr>(CG_REC_VATTR);
+    va->first = 0, va->n = 1, va->a[0] = CgVattr{0x2e, 0, 0};
+    CgRecVstream *vst = r.put<CgRecVstream>(CG_REC_VSTREAM);
+    vst->first = 0, vst->n = 1, vst->stride[0] = 16;
+    CgRecVbuf *vb = r.put<CgRecVbuf>(CG_REC_VBUF);
+    vb->first = 0, vb->n = 1, vb->r[0] = CgRange{A(VB), sizeof vtx};
+    CgRecBuf *ub = r.put<CgRecBuf>(CG_REC_UBO);
+    ub->stage = CG_STAGE_FS, ub->index = 0, ub->r = CgRange{A(UBO), 256};
+    CgRecProgram *pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    pr->program = id_a, pr->stages = 1 | 2;
+    draw();
+    draw();
+    pr = r.put<CgRecProgram>(CG_REC_PROGRAM);
+    pr->program = id_b, pr->stages = 1 | 2;
+    draw();
+
+    cg::Bindless bt;
+    cg::Batch batch{};
+    execute_records(be, bt, 1, programs, &batch, false, VK_SUCCESS);
+    cg::vkCmdDraw = real_draw;
+    cg::vkCmdPushConstants = real_push;
+    cg::vkCmdBindShadersEXT = real_bind;
+
+    T_EQ_U64(batch.draws_skipped, 0);
+    T_CHECK(!events.empty());
+    std::string order;
+    for (const auto &event : events) {
+        order += event.kind;
+        T_CHECK(event.cb == events.front().cb);
+    }
+    T_CHECK(order == "BPDDBPD");
+
+    static uint8_t px[64 * 64 * 4];
+    CgImage im = image();
+    CgView vw = whole();
+    CgRegion rg = {0, 0, 0, 64, 64, 1};
+    T_CHECK(be->read_image(v, &im, &vw, &rg, px, 256, sizeof px));
+    const uint8_t *p = px + (32 * 64 + 32) * 4;
+    T_CHECK(abs((int)p[0] - 64) <= 1 && abs((int)p[1] - 191) <= 1 && abs((int)p[2] - 255) <= 1 && p[3] == 255);
+
+    cg::programs_free(programs);
+    be->destroy(v);
+}
+
 // The reflected bank-2 word is 7, but the instruction evaluates 7 + 1.
 void computed_pooled_refresh_test() {
     constexpr uint64_t bank = 0x20, vertex = 0, rt_off = IMG_OFF, tex_a = 2 << 20, tex_b = 3 << 20;
@@ -15168,6 +15326,7 @@ int main(int argc, char **argv) {
     astc_creation_retry_test(false);
     astc_creation_retry_test(true);
     astc_guest_push_constants_test();
+    shader_object_push_constants_test();
     computed_pooled_refresh_test();
     pool_upload_reuse_test(false);
     pool_upload_reuse_test(true);

@@ -29,6 +29,7 @@ namespace {
 
 FILE *g_log;
 uint64_t g_t0;
+const CioAo2Api *A;   // cio_ps5_ao2(), resolved in by_hand
 
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void say(const char *fmt, ...) {
@@ -103,9 +104,9 @@ int play(CioAo2Context ctx, CioAo2Port port, uint64_t deadline) {
             CioAo2Pcm p = {b};
             CioAo2Attribute attrs[2] = {{CIO_AO2_ATTR_GAIN, 0, gain, sizeof gain}, {CIO_AO2_ATTR_PCM, 0, &p, sizeof p}};
             uint64_t t = plat_now_ns();
-            int rs = sceAudioOut2PortSetAttributes(port, attrs, 2);
-            int ra = sceAudioOut2ContextAdvance(ctx);
-            int rp = sceAudioOut2ContextPush(ctx, CIO_AO2_PUSH_BLOCKING);
+            int rs = A->PortSetAttributes(port, attrs, 2);
+            int ra = A->ContextAdvance(ctx);
+            int rp = A->ContextPush(ctx, CIO_AO2_PUSH_BLOCKING);
             uint64_t dt = plat_now_ns() - t;
             worst = dt > worst ? dt : worst;
             if (rs < 0 || ra < 0 || rp < 0) {
@@ -123,10 +124,14 @@ int play(CioAo2Context ctx, CioAo2Port port, uint64_t deadline) {
 }
 
 void by_hand(int32_t user, uint64_t deadline) {
-    say("sceAudioOut2Initialize %#x", (unsigned)sceAudioOut2Initialize());
+    if (!(A = cio_ps5_ao2())) {
+        say("AudioOut2: not resolved from libSceAudioOut (see the log)");
+        return;
+    }
+    say("sceAudioOut2Initialize %#x", (unsigned)A->Initialize());
     CioAo2ContextParam cp;
     memset(&cp, 0xEE, sizeof cp);
-    int r = sceAudioOut2ContextResetParam(&cp);
+    int r = A->ContextResetParam(&cp);
     const uint32_t *w = (const uint32_t *)&cp;
     say("ContextResetParam %#x: defaults %u %u %u %u %u %#x, reserved %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
         (unsigned)r, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14],
@@ -134,7 +139,7 @@ void by_hand(int32_t user, uint64_t deadline) {
     cp.max_ports = 2, cp.max_object_ports = 0, cp.guarantee_object_ports = 0;
     cp.queue_depth = 1, cp.num_grains = HAPTICS_GRAIN, cp.flags = CIO_AO2_CONTEXT_FLAG_MAIN;
     size_t size = 0;
-    r = sceAudioOut2ContextQueryMemory(&cp, &size);
+    r = A->ContextQueryMemory(&cp, &size);
     say("ContextQueryMemory %#x: %zu bytes", (unsigned)r, size);
     if (r < 0 || !size) return;
     size_t alloc = (size + 16383) / 16384 * 16384;
@@ -142,11 +147,11 @@ void by_hand(int32_t user, uint64_t deadline) {
     if (!mem) return say("no memory");
     memset(mem, 0, alloc);
     CioAo2Context ctx = ~0ull;
-    r = sceAudioOut2ContextCreate(&cp, mem, alloc, &ctx);
+    r = A->ContextCreate(&cp, mem, alloc, &ctx);
     say("ContextCreate %#x: context %#llx", (unsigned)r, (unsigned long long)ctx);
     if (r >= 0) {
         CioAo2User u = (CioAo2User)~0ull;
-        r = sceAudioOut2UserCreate((uint32_t)user, &u);
+        r = A->UserCreate((uint32_t)user, &u);
         say("UserCreate(%d) %#x: user %#llx", (int)user, (unsigned)r, (unsigned long long)u);
         if (r >= 0) {
             CioAo2PortParam pp;
@@ -156,15 +161,15 @@ void by_hand(int32_t user, uint64_t deadline) {
             pp.sampling_freq = HAPTICS_RATE;
             pp.user = u;
             CioAo2Port port = ~0ull;
-            r = sceAudioOut2PortCreate(ctx, &pp, &port);
+            r = A->PortCreate(ctx, &pp, &port);
             say("PortCreate(vibration, s16 stereo, 48000) %#x: port %#llx", (unsigned)r, (unsigned long long)port);
             if (r >= 0) {
                 say("pattern: %d grains failed", play(ctx, port, deadline));
-                say("PortDestroy %#x", (unsigned)sceAudioOut2PortDestroy(port));
+                say("PortDestroy %#x", (unsigned)A->PortDestroy(port));
             }
-            say("UserDestroy %#x", (unsigned)sceAudioOut2UserDestroy(u));
+            say("UserDestroy %#x", (unsigned)A->UserDestroy(u));
         }
-        say("ContextDestroy %#x", (unsigned)sceAudioOut2ContextDestroy(ctx));
+        say("ContextDestroy %#x", (unsigned)A->ContextDestroy(ctx));
     }
     free(mem);
 }

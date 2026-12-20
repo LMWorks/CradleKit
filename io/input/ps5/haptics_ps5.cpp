@@ -7,11 +7,12 @@
 // - a feeder thread: per grain, the synthesizer's 256 frames, the port's GAIN (1.0 per channel) and PCM attributes,
 //   ContextAdvance, then a blocking ContextPush, which paces the loop at one grain (5.33 ms).
 // The pad stays in its ADVANCED vibration mode while the port plays (the two-motor COMPATIBLE mode is what turns the
-// waveform off); input_ps5.cpp sets the mode and owns the fallback. Not yet run on a console: every return code is
-// logged so the first run tells what the console accepts.
+// waveform off); input_ps5.cpp sets the mode and owns the fallback. The functions come from cio_ps5_ao2 (below), not
+// from imports: ps5_sce.h says why. Every return code is logged so a run tells what the console accepts.
 #ifdef __PROSPERO__
 #include "input/ps5/haptics_ps5.h"
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -26,6 +27,7 @@ enum { BUFFERS = 4, FAIL_LIMIT = 40, MEM_ALIGN = 16384 };   // buffers kept aliv
 const uint64_t INVALID = ~0ull;
 
 int g_init_rc = 1;   // sceAudioOut2Initialize's result, 1 before the first call
+const CioAo2Api *ao2;  // set before any Haptics exists (haptics_start)
 }  // namespace
 
 struct Haptics {
@@ -54,9 +56,9 @@ void feeder(void *arg) {
         cio_hsynth_render_s16(&h->synth, buf, HAPTICS_GRAIN, HAPTICS_CHANNELS, 0, 1);
         CioAo2Pcm pcm = {buf};
         CioAo2Attribute attrs[2] = {{CIO_AO2_ATTR_GAIN, 0, gain, sizeof gain}, {CIO_AO2_ATTR_PCM, 0, &pcm, sizeof pcm}};
-        int rs = sceAudioOut2PortSetAttributes(h->port, attrs, 2);
-        int ra = sceAudioOut2ContextAdvance(h->ctx);
-        int rp = sceAudioOut2ContextPush(h->ctx, CIO_AO2_PUSH_BLOCKING);
+        int rs = ao2->PortSetAttributes(h->port, attrs, 2);
+        int ra = ao2->ContextAdvance(h->ctx);
+        int rp = ao2->ContextPush(h->ctx, CIO_AO2_PUSH_BLOCKING);
         if (rs < 0 || ra < 0 || rp < 0) {
             h->failures++;
             if (!said) {
@@ -79,15 +81,15 @@ void feeder(void *arg) {
 
 void undo(Haptics *h) {
     if (h->port != INVALID) {
-        int r = sceAudioOut2PortDestroy(h->port);
+        int r = ao2->PortDestroy(h->port);
         if (r < 0) cio::log("input: PS5 pad %d haptics: port destroy %#x", h->pad + 1, (unsigned)r);
     }
     if (h->user != (CioAo2User)INVALID) {
-        int r = sceAudioOut2UserDestroy(h->user);
+        int r = ao2->UserDestroy(h->user);
         if (r < 0) cio::log("input: PS5 pad %d haptics: user destroy %#x", h->pad + 1, (unsigned)r);
     }
     if (h->ctx != INVALID) {
-        int r = sceAudioOut2ContextDestroy(h->ctx);
+        int r = ao2->ContextDestroy(h->ctx);
         if (r < 0) cio::log("input: PS5 pad %d haptics: context destroy %#x", h->pad + 1, (unsigned)r);
     }
     free(h->mem);
@@ -97,8 +99,12 @@ void undo(Haptics *h) {
 }  // namespace
 
 Haptics *haptics_start(int32_t user_id, int pad) {
+    if (!ao2 && !(ao2 = cio_ps5_ao2())) {
+        cio::log("input: PS5 pad %d haptics: no AudioOut2 functions", pad + 1);
+        return NULL;
+    }
     if (g_init_rc == 1) {
-        g_init_rc = sceAudioOut2Initialize();
+        g_init_rc = ao2->Initialize();
         cio::log("input: PS5 AudioOut2 initialise %#x", (unsigned)g_init_rc);
     }
     if (g_init_rc < 0 && g_init_rc != CIO_AO2_ERROR_ALREADY_INITIALISED && g_init_rc != CIO_AO2_ERROR_NOT_READY) {
@@ -114,11 +120,11 @@ Haptics *haptics_start(int32_t user_id, int pad) {
 
     CioAo2ContextParam cp;
     memset(&cp, 0, sizeof cp);
-    int r = sceAudioOut2ContextResetParam(&cp);
+    int r = ao2->ContextResetParam(&cp);
     cp.max_ports = 2, cp.max_object_ports = 0, cp.guarantee_object_ports = 0;
     cp.queue_depth = 1, cp.num_grains = HAPTICS_GRAIN, cp.flags = CIO_AO2_CONTEXT_FLAG_MAIN;
     size_t size = 0;
-    int rq = r < 0 ? r : sceAudioOut2ContextQueryMemory(&cp, &size);
+    int rq = r < 0 ? r : ao2->ContextQueryMemory(&cp, &size);
     if (r < 0 || rq < 0 || !size) {
         cio::log("input: PS5 pad %d haptics: context parameters (reset %#x, query %#x, %zu bytes)", pad + 1,
                  (unsigned)r, (unsigned)rq, size);
@@ -133,14 +139,14 @@ Haptics *haptics_start(int32_t user_id, int pad) {
         return NULL;
     }
     memset(h->mem, 0, alloc);
-    r = sceAudioOut2ContextCreate(&cp, h->mem, alloc, &h->ctx);
+    r = ao2->ContextCreate(&cp, h->mem, alloc, &h->ctx);
     if (r < 0) {
         cio::log("input: PS5 pad %d haptics: context create %#x (%zu bytes)", pad + 1, (unsigned)r, alloc);
         h->ctx = INVALID;
         undo(h);
         return NULL;
     }
-    r = sceAudioOut2UserCreate((uint32_t)user_id, &h->user);
+    r = ao2->UserCreate((uint32_t)user_id, &h->user);
     if (r < 0) {
         cio::log("input: PS5 pad %d haptics: user create for user %d %#x", pad + 1, (int)user_id, (unsigned)r);
         h->user = (CioAo2User)INVALID;
@@ -154,7 +160,7 @@ Haptics *haptics_start(int32_t user_id, int pad) {
     pp.sampling_freq = HAPTICS_RATE;
     pp.flags = 0;
     pp.user = h->user;
-    r = sceAudioOut2PortCreate(h->ctx, &pp, &h->port);
+    r = ao2->PortCreate(h->ctx, &pp, &h->port);
     if (r < 0) {
         cio::log("input: PS5 pad %d haptics: vibration port create %#x", pad + 1, (unsigned)r);
         h->port = INVALID;
@@ -193,4 +199,38 @@ void haptics_stop(Haptics *h) {
 }
 
 }  // namespace cio::input::ps5
+
+extern "C" const CioAo2Api *cio_ps5_ao2(void) {
+    static PlatMutex mu = PLAT_MUTEX_INIT;
+    static CioAo2Api api;
+    static int state;   // 0 not tried, 1 resolved, -1 missing
+    cio::Lock l(&mu);
+    if (state) return state > 0 ? &api : NULL;
+    state = -1;
+    const int h = cio_ps5_system_module("libSceAudioOut.sprx");   // the title's own import: only its handle
+    if (h < 0) {
+        cio::log("input: PS5 AudioOut2: no handle for libSceAudioOut (%#x)", (unsigned)h);
+        return NULL;
+    }
+    static const struct { const char *name; size_t at; } members[] = {
+#define M(n) {"sceAudioOut2" #n, offsetof(CioAo2Api, n)}
+        M(Initialize), M(ContextResetParam), M(ContextQueryMemory), M(ContextCreate), M(ContextDestroy),
+        M(ContextAdvance), M(ContextPush), M(UserCreate), M(UserDestroy), M(PortCreate), M(PortDestroy),
+        M(PortSetAttributes),
+#undef M
+    };
+    CioAo2Api got;
+    for (const auto &m : members) {
+        void *p = NULL;
+        const int r = sceKernelDlsym(h, m.name, &p);
+        if (r < 0 || !p) {
+            cio::log("input: PS5 AudioOut2: %s not found in libSceAudioOut (%#x)", m.name, (unsigned)r);
+            return NULL;
+        }
+        memcpy((char *)&got + m.at, &p, sizeof p);
+    }
+    api = got, state = 1;
+    cio::log("input: PS5 AudioOut2 resolved from libSceAudioOut (handle %#x)", (unsigned)h);
+    return &api;
+}
 #endif   // __PROSPERO__

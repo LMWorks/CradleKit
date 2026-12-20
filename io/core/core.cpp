@@ -76,3 +76,21 @@ extern "C" void cio_fatal_c(const char *fmt, ...) {
     va_end(ap);
     cio::fatal("%s", buf);
 }
+
+#ifdef __PROSPERO__
+#include "core/ps5_sce.h"
+
+extern "C" int cio_ps5_system_module(const char *file) {
+    const char *word = sceKernelGetFsSandboxRandomWord();
+    if (!word || !*word) {
+        cio::log("ps5: no sandbox word for %s", file);
+        return -1;
+    }
+    char path[128];
+    snprintf(path, sizeof path, "/%s/common/lib/%s", word, file);
+    int res = 0;
+    const int h = sceKernelLoadStartModule(path, 0, NULL, 0, NULL, &res);
+    if (h < 0) cio::log("ps5: %s: %#x", path, (unsigned)h);
+    return h;
+}
+#endif

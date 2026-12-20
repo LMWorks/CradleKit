@@ -148,8 +148,11 @@ side through the caller's curve, so the chain lives here and not in every runtim
 drives the three calls itself, for player 0 only).
 
 **PS5** (`input/ps5/haptics_ps5.cpp`, `input/ps5/input_ps5.cpp`). Facts used (the console's AudioOut2 interface, all
-declared by hand in `core/ps5_sce.h`; the payload SDK's `libSceAudioOut` stubs export the names, and a title link that
-passes every SDK stub library, as the runtimes' `link-ps5.sh` does, needs no other flag):
+declared by hand in `core/ps5_sce.h`). The functions are not imported: libSceAudioOut exports them under its library
+`libSceAudioOut2`, and the title link names every import of a module after the module, so an import resolves to 0
+(the first console run, 2026-12-21, jumped to address 0 on `sceAudioOut2Initialize`). `cio_ps5_ao2` takes the module's
+handle (`cio_ps5_system_module`: `sceKernelLoadStartModule` on /<sandbox word>/common/lib, where a game sees /system; already loaded by the title) and resolves the twelve by name with `sceKernelDlsym`;
+a name that is missing is logged and the pads keep two motors.
 - `sceAudioOut2Initialize()` once: success, "already initialised" (0x80268004) and "not ready" (0x80268008) all go on.
 - A context per pad: parameters are six u32 (max ports, max object ports, guaranteed object ports, queue depth, grains,
   flags) and ten reserved u32, reset by `sceAudioOut2ContextResetParam`; here 2 ports, no object ports, queue depth 1,
@@ -169,7 +172,7 @@ Fallback per pad: if the ADVANCED mode, any AudioOut2 step or the feeder fails (
 logged once, everything made is undone, and that pad uses the two-motor COMPATIBLE path for good (until it is opened
 again); there is no other haptics route. While the waveform plays `d_rumble` and the rumble expiry do nothing. The
 port goes (after a fade of one ramp) when the pad's player lets it go, its user signs out, `rumble_haptics` is turned
-off, and at `cio_input_shutdown` (the back end's stop). Not run on a console yet.
+off, and at `cio_input_shutdown` (the back end's stop). Not played on a console yet.
 
 **Probe** (`tests/x_ps5_haptics.cpp`, compiled with `--target ps5 --lib io --tests`): the first pad, AudioOut2 by hand
 with every return code (the context parameters' defaults dumped), a 14 s pattern capped at 0.4 of full scale (160 Hz,

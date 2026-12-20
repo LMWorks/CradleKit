@@ -22,14 +22,13 @@
 #include <string.h>
 #include <sys/types.h>
 
+#include "core/ps5_sce.h"
 #include "media/media_int.h"
 
 using namespace cio::media;
 
 extern "C" {
 int sceSysmoduleLoadModule(uint16_t id);
-int sceKernelLoadStartModule(const char *path, size_t args, const void *argp, uint32_t flags, void *opt, int *res);
-int sceKernelDlsym(int handle, const char *name, void **address);
 int sceKernelAllocateMainDirectMemory(size_t len, size_t alignment, int type, off_t *start);
 int sceKernelMapDirectMemory(void **addr, size_t len, int prot, int flags, off_t start, size_t alignment);
 int sceKernelReleaseDirectMemory(off_t start, size_t len);
@@ -77,13 +76,11 @@ static void dmem_free(Dmem *m) {
     memset(m, 0, sizeof *m);
 }
 
-static int module_open(uint16_t id, const char *path) {
+static int module_open(uint16_t id, const char *file) {
     int r = sceSysmoduleLoadModule(id);
     if (r) { cio::log("media/ps5: sceSysmoduleLoadModule(%#x): %#x", id, (unsigned)r); return -1; }
-    int res = 0;
-    int h = sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, &res);
-    if (h < 0) { cio::log("media/ps5: %s: %#x", path, (unsigned)h); return -1; }
-    return h;
+    int h = cio_ps5_system_module(file);
+    return h < 0 ? -1 : h;
 }
 
 // ---- libSceVideodec2 (declarations from the interface's facts)
@@ -197,7 +194,7 @@ static bool videodec_ready() {
     cio::Lock l(&g_vmu);
     if (V.state) return V.state > 0;
     V.state = -1;
-    int h = module_open(0xcf, "/system/common/lib/libSceVideodec2.sprx");
+    int h = module_open(0xcf, "libSceVideodec2.sprx");
     if (h < 0) return false;
     if (!sym(h, "sceVideodec2QueryComputeMemoryInfo", &V.query_compute) ||
         !sym(h, "sceVideodec2AllocateComputeQueue", &V.alloc_compute) ||
@@ -456,7 +453,7 @@ static bool audiodec_ready() {
     cio::Lock l(&g_vmu);
     if (A.state) return A.state > 0;
     A.state = -1;
-    int h = module_open(0x88, "/system/common/lib/libSceAudiodec.sprx");
+    int h = module_open(0x88, "libSceAudiodec.sprx");
     if (h < 0) return false;
     if (!sym(h, "sceAudiodecInitLibrary", &A.init) || !sym(h, "sceAudiodecCreateDecoder", &A.create) ||
         !sym(h, "sceAudiodecDeleteDecoder", &A.destroy) || !sym(h, "sceAudiodecDecode", &A.decode) ||

@@ -114,7 +114,7 @@ a hardware VP9 path (D3D11VA, the PS5's) still needs a picture and speed compari
 ### PS5
 
 Video: the firmware's video decoder library (libSceVideodec2), loaded at run time with `sceSysmoduleLoadModule(0xcf)`
-and `sceKernelLoadStartModule("/system/common/lib/libSceVideodec2.sprx")` + `sceKernelDlsym` (the homebrew SDK has no
+and `sceKernelLoadStartModule("/<sandbox word>/common/lib/libSceVideodec2.sprx")` (`cio_ps5_system_module`: a game sees /system under its sandbox word) + `sceKernelDlsym` (the homebrew SDK has no
 stub library for it; a title that plays no movie does not import it). Facts used (from the console SDK's interface,
 declared here by hand): a compute queue of the decoder's own (pipe 2, queue 2 by default; `ps5_compute_pipe` /
 `_queue` choose others), three memories it asks for (heap; direct memory type C; type C shared, mapped CPU + GPU),

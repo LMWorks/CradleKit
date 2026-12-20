@@ -30,7 +30,9 @@ Manifest *manifest_open(const char *cache_dir, void (*log)(const char *line));
 void manifest_close(Manifest *m);   // writes what is pending
 // Records a program (its stage binaries and its line): the build thread, before its translation
 uint64_t manifest_elapsed_ms(const Manifest *m);
-void manifest_program(Manifest *m, const Program *p, uint64_t first_ms);
+bool manifest_program(Manifest *m, const Program *p, uint64_t first_ms);
+// Records a program built from raw stages (its stage binaries and its line) without translating it.
+bool manifest_record_program(Manifest *m, const CgStageCode *stages, int n, int depth_zero);
 bool manifest_store_stages(const char *dir, const Program *p, void (*log)(const char *));
 std::string manifest_program_text(const Program *p);
 // Records a draw state of the program with this hash (the drawing thread: a lookup; new lines wait for a flush)

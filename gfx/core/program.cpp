@@ -520,6 +520,16 @@ static Program *make_program(Programs *ps, const CgStageCode *stages, int n, int
     return p;
 }
 
+bool manifest_record_program(Manifest *m, const CgStageCode *stages, int n, int depth_zero) {
+    if (!m || !stages || n <= 0) return false;
+    Program *p = make_program(nullptr, stages, n, depth_zero ? 1 : 0);
+    bool any = false;
+    for (int s = 0; s < CG_PROG_SLOTS; ++s) any |= p->st[s].present != 0;
+    const bool ok = any && manifest_program(m, p, UINT64_MAX);
+    delete p;
+    return ok;
+}
+
 Program *programs_prebuild(Programs *ps, const CgStageCode *stages, int n, int depth_zero, uint64_t first_ms,
                            bool speculative, bool *already_warmed) {
     if (!speculative) {

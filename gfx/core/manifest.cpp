@@ -346,12 +346,13 @@ std::string manifest_program_text(const Program *p) {
     return line;
 }
 
-void manifest_program(Manifest *m, const Program *p, uint64_t first_ms) {
-    if (!m || !manifest_store_stages(m->dir.c_str(), p, m->log)) return;
+bool manifest_program(Manifest *m, const Program *p, uint64_t first_ms) {
+    if (!m || !manifest_store_stages(m->dir.c_str(), p, m->log)) return false;
     std::string line = manifest_program_text(p);
     plat_mutex_lock(&m->m);
     m->programs += remember(m->lines, line, first_ms, &m->pending);
     plat_mutex_unlock(&m->m);
+    return true;
 }
 
 static void record_draw(Manifest *m, const uint8_t program[16], const DrawKey &k, uint64_t ms) {

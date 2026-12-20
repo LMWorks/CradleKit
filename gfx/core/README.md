@@ -1035,6 +1035,25 @@ controls and position decoration. The older `translations-v1/` directory can be 
 Copy the manifest and its `stages/` as well if the target needs a manifest for startup prebuild. Besides the HOS
 switch, `x_core_prebuild build --no-translation-cache` runs the same build with the translation cache disabled.
 
+### Translating standalone stages and UE5 IoStore archives
+
+When individual NVN 2 shader stages are available in a game package (for example, Unreal Engine IoStore
+`.utoc`/`.ucas` shader libraries inside a `.nup` package), you can warm `translations-v2/` and a compute-only
+manifest without playing the game first:
+
+```text
+python3 gfx/tools/ue_shaders.py extract <game.nup | romfs-dir | file.utoc> --out <stages-dir>
+x_core_prebuild translate-stages <stages-dir> <cache-dir> --host <preset | query | profile> \
+    [--depth-mode zero | minus-one-to-one] [--shader-bounds] [--compute-manifest <cs-dir>]
+x_core_prebuild build <cs-dir>/manifest.txt <cache-dir> [--driver <library> | --icd <json>] [--ps5]
+```
+
+`gfx/tools/ue_shaders.py` handles unencrypted IoStore containers (`None`, `Zlib`, and Oodle-compressed blocks or
+shader groups via the standalone `gfx/tests/x_oodle_batch` tool backed by `third_party/ooz`). `--shader-bounds`
+matches backends compiled with bounds checks enabled (for example, `--ps5` enables `CG_VK_SHADER_BOUNDS=1` and
+`CG_VK_SHADER_ACCESS_DIAG=0` unless already overridden). Standalone stage archives do not record runtime VS+PS
+pairings or draw states, so linked graphics shader objects and pipelines still come from a recorded `manifest.txt`.
+
 ### Preparing the PS5 driver cache on macOS
 
 Use a macOS host-model build of the target RADV revision with the same effective GPU capabilities, driver preset,

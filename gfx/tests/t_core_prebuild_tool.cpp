@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The offline tool in fresh processes, using a synthetic NVN 2 compute stage.
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -278,6 +279,81 @@ void reject_invalid_stage(const std::string &tool, const std::string &root, cons
     }
 }
 
+void write_stage_pair(const std::string &dir, const std::string &name, uint16_t stage_id, uint32_t sph0,
+                      uint32_t sph_out) {
+    std::vector<uint8_t> code;
+    if (stage_id != CG_SHADER_COMPUTE) {
+        code.resize(CG_SHADER_HEADER_SIZE, 0);
+        memcpy(code.data(), &sph0, 4);
+        if (sph_out) memcpy(code.data() + 0x48, &sph_out, 4);
+    }
+    const auto *inst_bytes = reinterpret_cast<const uint8_t *>(instructions);
+    code.insert(code.end(), inst_bytes, inst_bytes + sizeof instructions);
+    std::vector<uint8_t> ctl(CG_SHADER_CONTROL_SIZE, 0);
+    auto word = [&](size_t off, uint32_t n) { memcpy(ctl.data() + off, &n, sizeof n); };
+    word(0, 0x98761234), word(4, 0xc9), word(0x30, CG_SHADER_CONTROL_SIZE);
+    word(0x38, uint32_t(code.size())), word(0x40, uint32_t(code.size())), word(0x44, uint32_t(code.size()));
+    memcpy(ctl.data() + 0x56, &stage_id, sizeof stage_id);
+    if (stage_id == CG_SHADER_COMPUTE) word(0x58, 32), word(0x5c, 1), word(0x60, 1);
+    T_CHECK(plat_file_write((dir + "/" + name + ".ctl").c_str(), ctl.data(), ctl.size()));
+    T_CHECK(plat_file_write((dir + "/" + name + ".code").c_str(), code.data(), code.size()));
+}
+
+void translate_stages_tests(const std::string &tool, const std::string &root, const std::string &profile_a) {
+    const std::string raw = root + "/raw-stages", bank = root + "/stages-bank", cs_dir = root + "/cs-manifest";
+    const std::string bounds_bank = root + "/ps5-bounds-bank", plain_bank = root + "/ps5-plain-bank";
+    plat_file_mkdir_p(raw.c_str());
+    write_stage_pair(raw, "cs0", CG_SHADER_COMPUTE, 0, 0);
+    write_stage_pair(raw, "vs0", CG_SHADER_VERTEX, 0x0481u, 0);
+    write_stage_pair(raw, "fs0", CG_SHADER_FRAGMENT, 0x1482u, 0xfu);
+
+    T_EQ_U64(run(tool, {"translate-stages", raw, bank, "--host", profile_a, "--depth-mode", "zero",
+                        "--jobs", "2", "--compute-manifest", cs_dir}), 0);
+    T_EQ_U64(entries(bank), 3);
+
+    const std::string cs_manifest = cs_dir + "/manifest.txt";
+    cg::ManifestData md;
+    T_CHECK(cg::manifest_read(cs_manifest.c_str(), &md) == 1);
+    T_EQ_U64(md.programs.size(), 1);
+    T_EQ_U64(md.draws.size(), 0);
+    if (md.programs.size() == 1) {
+        T_EQ_U64(md.programs[0].depth_zero, 1);
+        T_EQ_U64(md.programs[0].present, 1u << CG_STAGE_CS);
+        uint32_t st = 0;
+        std::vector<uint8_t> ctl, code;
+        T_CHECK(cg::manifest_stage_load(cs_manifest.c_str(), md.programs[0].stage_hash[CG_STAGE_CS], &st, &ctl, &code));
+        T_EQ_U64(st, CG_STAGE_CS);
+    }
+    T_EQ_U64(run(tool, {"translate", cs_manifest, bank, "--host", profile_a}), 0);
+    T_EQ_U64(entries(bank), 3);
+
+    T_EQ_U64(run(tool, {"translate-stages", raw, plain_bank, "--host", "ps5-radv", "--depth-mode", "zero", "--jobs", "2"}), 0);
+    T_EQ_U64(run(tool, {"translate-stages", raw, bounds_bank, "--host", "ps5-radv", "--shader-bounds",
+                        "--depth-mode", "zero", "--jobs", "2"}), 0);
+    T_EQ_U64(entries(plain_bank), 3);
+    T_EQ_U64(entries(bounds_bank), 3);
+    auto names_of = [](const std::string &dir) {
+        std::vector<std::string> names;
+        plat_file_list((dir + "/" + translation_bank_dir).c_str(), ".bin", [](const char *name, void *user) {
+            static_cast<std::vector<std::string> *>(user)->emplace_back(name);
+            return 1;
+        }, &names);
+        std::sort(names.begin(), names.end());
+        return names;
+    };
+    const auto plain_names = names_of(plain_bank), bounds_names = names_of(bounds_bank);
+    T_CHECK(plain_names != bounds_names);
+
+    if (getenv("VK_DRIVER_FILES")) {
+        const std::string gpu_cache = root + "/stages-gpu-cache";
+        T_EQ_U64(run(tool, {"translate-stages", raw, gpu_cache, "--host", "query", "--depth-mode", "zero", "--jobs", "2"}), 0);
+        const auto before = entries(gpu_cache);
+        T_EQ_U64(before, 3);
+        T_EQ_U64(run(tool, {"build", cs_manifest, gpu_cache, "--once"}), 0);
+        T_EQ_U64(entries(gpu_cache), before);
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -323,6 +399,7 @@ int main(int argc, char **argv) {
     T_EQ_U64(entries(runtime), 3);
 
     reject_invalid_stage(tool, root, fixture(root + "/tampered", 0xc0), a);
+    translate_stages_tests(tool, root, a);
     const std::string recorded = root + "/recorded", exported = root + "/exported";
     first_use_residency(root + "/first-use");
     T_CHECK(!record_after_guest_overwrite(recorded).empty());

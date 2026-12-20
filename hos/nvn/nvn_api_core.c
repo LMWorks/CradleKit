@@ -344,6 +344,7 @@ NVN_API(nvnMemoryPoolInitialize) {
     NVN_BLOCKING();
     pool_t *o = arg_p(c, 0);
     const pool_builder_t *s = arg_p(c, 1);
+    uint64_t diag_i0 = plat_now_ns();
     memset(o, 0, sizeof *o);
     o->magic = NVN_POOL_MAGIC;
     o->flags = s->flags;
@@ -369,6 +370,7 @@ NVN_API(nvnMemoryPoolInitialize) {
         if (nvn_gpu_only((uintptr_t)o->mem)) gva_free((uintptr_t)o->mem);
         o->magic = 0;
     }
+    if (getenv("DIAG_POOL_LOG")) rt_log("pooldiag: init t=%.3f size %#llx flags %#x mem %p lr %#llx took %.3f ms%s", kern_now_ns() / 1e9, (unsigned long long)o->size, o->flags, (void *)o->mem, (unsigned long long)c->x[30], (plat_now_ns() - diag_i0) / 1e6, ok ? "" : " failed");
     NVN_LOG("MemoryPool %p mem %p size %#llx flags %#x storage %p%s", (void *)o, (void *)o->mem,
             (unsigned long long)o->size, o->flags, (void *)o->game_mem, ok ? "" : " failed");
     ret_x(c, ok);
@@ -378,10 +380,12 @@ NVN_API(nvnMemoryPoolFinalize) {
     NVN_BLOCKING();   // as nvnMemoryPoolInitialize
     pool_t *o = arg_p(c, 0);
     if (o->magic != NVN_POOL_MAGIC) return;
+    uint64_t diag_t0 = getenv("DIAG_POOL_LOG") ? plat_now_ns() : 0;
     if (pool_gpu_visible(o)) index_del(o);
     gfx_backend()->pool_fini(o);
     plat_mem_discard_unpin(o->discard_pin);
     if (nvn_gpu_only((uintptr_t)o->mem)) gva_free((uintptr_t)o->mem);
+    if (diag_t0) rt_log("pooldiag: fini t=%.3f size %#llx flags %#x mem %p lr %#llx took %.3f ms", kern_now_ns() / 1e9, (unsigned long long)o->size, o->flags, (void *)o->mem, (unsigned long long)c->x[30], (plat_now_ns() - diag_t0) / 1e6);
     o->mem = o->game_mem;
     o->span = 0;
     o->magic = 0;

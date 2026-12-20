@@ -106,6 +106,8 @@ interval to check shutdown and device loss. Requests shorter than 1 ms keep poll
 up on hosts with millisecond timers. Set it to 0 to poll all unpublished syncs. Once a fence is
 published the backend handles completion as usual.
 
+`DIAG_POOL_LOG` (unset by default) logs `pooldiag: init` and `pooldiag: fini` lines with pool size, flags, address, guest caller and host duration in milliseconds for `nvnMemoryPoolInitialize` and `nvnMemoryPoolFinalize`.
+
 With `TRACE=perf`, `nvn: perf frame` reports the presenting guest thread, requested interval, wall time
 between present returns, and time between requested display slots. The activity records contain the group,
 guest thread handle, guest entry address, call count, and six durations in milliseconds. Calls are charged

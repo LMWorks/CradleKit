@@ -555,19 +555,25 @@ static bool owned_changed_contains(const Img::Owned &own, uint64_t addr, uint64_
     return it != ranges.end() && it->addr <= addr && it->addr + it->size >= addr + size;
 }
 
-// Snapshot partial 4 KiB head/tail slices of an owned subresource so page-granularity CPU
-// marks can tell whether the subresource itself changed or only a neighbor on the same page.
+static inline uint64_t vk_written_grain(const Vk *v) {
+    const uint64_t g = v->host.written_grain;
+    return g >= 4096ull && !(g & (g - 1)) ? g : 4096ull;
+}
+
+// Snapshot partial write-watch head/tail slices of an owned subresource so page-granularity CPU
+// marks can tell whether the subresource itself changed or only a neighbor on the same watch unit.
 static void capture_owned_boundaries(const Vk *v, const Img *im, uint32_t level, uint32_t layer, Img::Owned &own) {
     own.boundaries.reset();
     LevelLayout L;
     if (!img_level_layout(im, level, &L)) return;
+    const uint64_t grain = vk_written_grain(v), mask = grain - 1;
     const uint64_t off = (uint64_t)layer * im->d.layer_size + L.offset;
     image_storage(im, off, L.size, [&](uint64_t a, uint64_t n) {
         return each_writable_span(v, a, n, false, [&](uint64_t pa, uint64_t pn) {
             if (!pn) return true;
             const uint64_t pe = pn > UINT64_MAX - pa ? UINT64_MAX : pa + pn;
-            const uint64_t full_lo = pa > UINT64_MAX - 4095ull ? UINT64_MAX : (pa + 4095ull) & ~4095ull;
-            const uint64_t full_hi = pe & ~4095ull;
+            const uint64_t full_lo = pa > UINT64_MAX - mask ? UINT64_MAX : (pa + mask) & ~mask;
+            const uint64_t full_hi = pe & ~mask;
             auto add = [&](uint64_t ba, uint64_t bn, bool crosses_hi, bool crosses_lo) {
                 if (!bn) return;
                 if (!own.boundaries) own.boundaries = std::make_unique<std::vector<Img::Owned::Boundary>>();
@@ -845,7 +851,7 @@ bool vk_img_mark_storage(Vk *v, uint64_t addr, uint64_t size, TextureRefreshCaus
                 const uint64_t lo = std::max(sub, a), hi = std::min(sub + L.size, a + n);
                 if (lo >= hi) continue;
                 if (cause == TEX_CPU_MARK && page_granularity) {
-                    // Record wholly interior 4 KiB pages, and partial boundary slices only when
+                    // Record wholly interior watch units, and partial boundary slices only when
                     // their bytes changed or a contiguous dirty run crossed into the subresource.
                     uint64_t pa = sub, pn = L.size;
                     if (run) {
@@ -853,9 +859,10 @@ bool vk_img_mark_storage(Vk *v, uint64_t addr, uint64_t size, TextureRefreshCaus
                         const uint64_t run_hi = std::min(off + L.size, run->offset + run->size);
                         pa = run->addr + (run_lo - run->offset), pn = run_hi - run_lo;
                     }
+                    const uint64_t grain = vk_written_grain(v), mask = grain - 1;
                     const uint64_t pe = pn > UINT64_MAX - pa ? UINT64_MAX : pa + pn;
-                    const uint64_t full_lo = pa > UINT64_MAX - 4095ull ? UINT64_MAX : (pa + 4095ull) & ~4095ull;
-                    const uint64_t full_hi = pe & ~4095ull;
+                    const uint64_t full_lo = pa > UINT64_MAX - mask ? UINT64_MAX : (pa + mask) & ~mask;
+                    const uint64_t full_hi = pe & ~mask;
                     const uint64_t mark_lo = std::max(full_lo, physical);
                     const uint64_t mark_hi = std::min(full_hi, physical + n);
                     bool recorded = false;

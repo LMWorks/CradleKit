@@ -13,6 +13,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__) || defined(__linux__)
+#include <unistd.h>
+#endif
 
 #include "cfg.h"
 #include "host.h"
@@ -1265,6 +1268,15 @@ int mem_mirror_tracking(uint64_t addr, uint64_t size) {
 }
 
 int mem_written_spans_ok(void) { return !soft_watch && __atomic_load_n(&mem_cap_merge, __ATOMIC_ACQUIRE) == NULL; }
+
+uint64_t mem_written_grain(void) {
+    if (soft_watch) return PAGE;
+#if defined(__APPLE__) || defined(__linux__)
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps > (long)PAGE && !(ps & (ps - 1))) return (uint64_t)ps;
+#endif
+    return PAGE;
+}
 
 uint64_t mem_written_peek(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max) {
     return written_pages(addr, size, pages, max, 0);

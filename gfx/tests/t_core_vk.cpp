@@ -13583,7 +13583,7 @@ struct StrictImageTest {
     cg::Vk *v = nullptr;
     uint64_t fence = 0;
 
-    bool init(uint64_t addr = A(0), uint64_t size = MEM_BYTES) {
+    bool init(uint64_t addr = A(0), uint64_t size = MEM_BYTES, uint64_t written_grain = 0) {
         cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
         const CgCoreHost host{&pages, [](void *user, uint64_t addr, uint64_t size, uint64_t *out, uint64_t max) {
             auto &marks = *static_cast<std::set<uint64_t> *>(user);
@@ -13591,7 +13591,7 @@ struct StrictImageTest {
             for (auto it = marks.lower_bound(addr); it != marks.end() && *it < addr + size && n < max;)
                 out[n++] = *it, it = marks.erase(it);
             return n;
-        }, quiet};
+        }, quiet, nullptr, nullptr, nullptr, written_grain};
         const char *why = nullptr;
         be = cg::vk_backend_new(&cfg, &host, &why);
         T_CHECK(be);
@@ -14582,6 +14582,57 @@ void strict_unaligned_boundary_overwrite_test() {
     T_CHECK(cg::vk_img_import_seed(v, {{small.addr, small.size}}));
     T_CHECK(im3->owned && im3->owned->empty());
     T_CHECK(std::all_of(b3, b3 + small.size, [](uint8_t b) { return b == 0x3c; }));
+}
+
+void strict_host_grain_boundary_test() {
+    StrictImageTest t;
+    if (!t.init(A(0), MEM_BYTES, 16384)) return;
+    cg::Vk *v = t.v;
+    const uint64_t base = (A(IMG_OFF) + 6 * 65536) & ~16383ull;
+
+    // 1. Live 4 KiB-aligned texture inside a 16 KiB host watch unit must survive a neighbor fault.
+    const CgImage inside = strict_linear_image(base + 4096, 64, 32);   // 8 KiB: [base+4K, base+12K)
+    auto *bytes = (uint8_t *)(uintptr_t)inside.addr;
+    memset((void *)(uintptr_t)base, 0, 16384);
+    auto *owner = cg::vk_img_get(v, &inside, 0);
+    T_CHECK(owner);
+    if (!owner) return;
+    t.prepare(owner);
+    t.clear(owner, 0);   // GPU owns 0xff; neighbor at [base, base+4K) writes and faults the 16 KiB page.
+    memset((void *)(uintptr_t)base, 0x2a, 4096);
+    for (uint64_t p = base; p < base + 16384; p += 4096) t.pages.insert(p);
+    cg::vk_mem_collect_image_marks(v, base, 16384);
+    T_CHECK(!v->import_merge_pending && owner->owned && owner->owned->size() == 1 && !owner->owned->front().changed);
+    T_EQ_U64(strict_image_pixel(v, inside), 0xff);
+
+    // CPU reusing the same 8 KiB range changes its bytes and preserves them across upload.
+    memset(bytes, 0x7d, inside.size);
+    for (uint64_t p = base; p < base + 16384; p += 4096) t.pages.insert(p);
+    T_CHECK(cg::vk_mem_upload(v, VK_NULL_HANDLE));
+    T_CHECK(!v->import_merge_pending && owner->owned && owner->owned->empty());
+    T_CHECK(std::all_of(bytes, bytes + inside.size, [](uint8_t b) { return b == 0x7d; }));
+
+    // 2. 32 KiB texture spanning head [4K, 16K), interior [16K, 32K), tail [32K, 36K) under 16 KiB grain.
+    const uint64_t base2 = base + 65536;
+    const CgImage span = strict_linear_image(base2 + 4096, 64, 128);   // 32 KiB: [base2+4K, base2+36K)
+    auto *b2 = (uint8_t *)(uintptr_t)span.addr;
+    memset((void *)(uintptr_t)base2, 0, 49152);
+    auto *im2 = cg::vk_img_get(v, &span, 0);
+    T_CHECK(im2);
+    if (!im2) return;
+    t.prepare(im2);
+    t.clear(im2, 0);
+    // Neighbor write faults only the first 16 KiB page [0, 16K) -> head [4K, 16K) stays untouched.
+    memset((void *)(uintptr_t)base2, 0x4b, 4096);
+    for (uint64_t p = base2; p < base2 + 16384; p += 4096) t.pages.insert(p);
+    cg::vk_mem_collect_image_marks(v, base2, 49152);
+    T_CHECK(!v->import_merge_pending && im2->owned && im2->owned->size() == 1 && !im2->owned->front().changed);
+    // Contiguous zero-over-zero CPU overwrite across all three 16 KiB host pages preserves zeros everywhere.
+    memset(b2, 0, span.size);
+    for (uint64_t p = base2; p < base2 + 49152; p += 4096) t.pages.insert(p);
+    T_CHECK(cg::vk_mem_upload(v, VK_NULL_HANDLE));
+    T_CHECK(!v->import_merge_pending && im2->owned && im2->owned->empty());
+    T_CHECK(std::all_of(b2, b2 + span.size, [](uint8_t b) { return b == 0; }));
 }
 
 void strict_image_range_limits_test() {
@@ -16269,6 +16320,7 @@ int main(int argc, char **argv) {
     strict_pre_own_dirty_mark_test();
     strict_shared_page_cpu_mark_test();
     strict_unaligned_boundary_overwrite_test();
+    strict_host_grain_boundary_test();
     strict_image_range_limits_test();
 #if !defined(_WIN32) && !defined(__PROSPERO__)
     strict_writeback_above_bitmap_test();

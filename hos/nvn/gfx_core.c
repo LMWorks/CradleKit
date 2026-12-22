@@ -237,7 +237,7 @@ static CgCore *core_acquire(int create) {
                       : dlss && (!strcmp(dlss, "on") || !strcmp(dlss, "1")) ? CG_UPSCALER_DLSS : CG_UPSCALER_AUTO;
         cc.upscaler_dir = cfg_get("CORE_DLSS_DIR");
         CgCoreHost h = {NULL, host_written, host_log, host_written_spans, host_mirror_tracking,
-                        hos_native_sampling() ? hos_native_recorder : NULL};
+                        hos_native_sampling() ? hos_native_recorder : NULL, mem_written_grain()};
         const char *why = "";
         CgCore *made = cg_core_create(&cc, &h, &why);
         if (!made) rt_fatal("gfx: the graphics core could not start: %s", why);

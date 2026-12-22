@@ -312,6 +312,9 @@ typedef struct CgCoreHost {
     int (*mirror_tracking)(void *user, uint64_t addr, uint64_t size);
     // Optional notification from the Vulkan recorder thread at entry (1) and exit (0).
     void (*recorder_thread)(void *user, int enter);
+    // Minimum byte granularity of write-watch marks reported by `written` (power of two >= 4096; 0 means 4096).
+    // Hardware page-fault trackers on larger host pages (e.g. 16 KiB on Apple Silicon) set this to the host page size.
+    uint64_t written_grain;
 } CgCoreHost;
 
 typedef enum CgPrebuildMode {

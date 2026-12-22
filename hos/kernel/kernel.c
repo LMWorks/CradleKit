@@ -1692,7 +1692,7 @@ static int core_release(RtThread *t) {
         t->dg_host_kick = 0;
     }
     __atomic_store_n(&t->cur_core, -1, __ATOMIC_RELEASE);
-    t->preempt = kern_terminating();
+    t->preempt = kern_terminating() || t->act_pause;   // a pause request outlives the core
     g_core_owner[c] = NULL;
     for (RtThread *w = g_core_wait; w; w = w->cnext)
         if (w->target == t) w->target = NULL;
@@ -1757,6 +1757,12 @@ static int core_better_waiter(const RtThread *t, int c) {
     for (const RtThread *w = g_core_wait; w; w = w->cnext)
         if (core_allowed(w, c) && prio_of(w) < tp) return 1;
     return 0;
+}
+
+// Whether t, which holds a core, has to give it up: SetThreadCoreMask took the core from its mask, or a better thread
+// waits for it.
+static int core_must_leave(const RtThread *t) {
+    return !core_allowed(t, t->cur_core) || core_better_waiter(t, t->cur_core);
 }
 
 // Asks holders to give their cores up, one holder per waiter: waiters best first, each claims the worst holder worse
@@ -2112,7 +2118,8 @@ void rt_spin_gate(Cpu *c, uint64_t head) {
 }
 
 // A pending preempt request, at an SVC or an indirect call. The core goes over only if a better thread still waits
-// for it, so core_put grants it to a waiter better than t; a stale request (that waiter got another core) is dropped.
+// for it, so core_put grants it to a waiter better than t, or if t may no longer run on it (SetThreadCoreMask); a stale
+// request (that waiter got another core) is dropped.
 // ---- SetThreadActivity / GetThreadContext3: a thread paused by another (Boehm GC's stop-the-world in IL2CPP games)
 // The lifted code keeps registers in C locals and stores them into the Cpu only before calls, SVCs and exits, so
 // another thread can read a guest thread's registers only while it stands at such a point: inside an SVC, or at a
@@ -2194,7 +2201,7 @@ static uint32_t set_thread_activity(uint32_t h, uint32_t act) {
 
 static uint32_t get_thread_context(uint64_t out, uint32_t h) {
     KThreadContext *k = (KThreadContext *)(uintptr_t)out;
-    if (!k || !plat_mem_readable(out, sizeof *k)) return R_BAD_STATE;
+    if (!k || !mem_guest_ok(out, sizeof *k)) return R_BAD_STATE;
     int away = kern_core_away();
     lock();
     RtThread *t = h_get(h, O_THREAD);
@@ -2250,18 +2257,19 @@ void kern_checkpoint(void) {
         t->dg_pc = t->cur->pc;
         t->dg_lr = t->cur->x[30];
     }
-    int better = t->cur_core >= 0 && core_better_waiter(t, t->cur_core);
-    if (better && ap_disabled(t)) {   // preemption disabled: the switch comes at SVC 0x36
+    int leave = t->cur_core >= 0 && core_must_leave(t);
+    // A pause asked for since act_park keeps its request: the next checkpoint parks the thread.
+    if (leave && ap_disabled(t)) {   // preemption disabled: the switch comes at SVC 0x36
         ap_tlr(t)[1] = 1;
-        t->preempt = 0;
+        t->preempt = t->act_pause;
         g_ap_deferred++;
-    } else if (better) {
+    } else if (leave) {
         g_put_why = CW_REL_CHECKPOINT;
         core_put(t);   // clears preempt (after the sched trace reads it)
         g_put_why = CW_REL_YIELD;
         core_take(t);
     } else {
-        t->preempt = 0;
+        t->preempt = t->act_pause;
         t->pre_since = 0;
         t->dg_kick = t->dg_host_end = 0;
         t->dg_host_kick = 0;
@@ -2281,7 +2289,7 @@ void kern_ap_yield(void) {
     if (kern_terminating() && !t->host_depth) stop_locked(t);
     t->ap_ret_rip = t->ap_rip;
     g_ap_reached++;
-    if (t->preempt && t->cur_core >= 0 && !ap_disabled(t) && core_better_waiter(t, t->cur_core)) {
+    if (t->preempt && t->cur_core >= 0 && !ap_disabled(t) && core_must_leave(t)) {
         if (g_diag > 0) {   // the guest pc is the one of the last dispatch: the interrupted host rip says where it was
             t->dg_pc = 0;
             t->dg_hrip = t->ap_rip;
@@ -2313,7 +2321,7 @@ static void kern_ap_fault(uint64_t *rip) {
         if (ap_disabled(t)) {
             ap_tlr(t)[1] = 1;
             g_ap_deferred++;
-        } else if (core_better_waiter(t, t->cur_core)) {
+        } else if (core_must_leave(t)) {
             t->ap_rip = r;
             t->ap_pending = 1;
             t->ap_sent_at = kern_now_ns();
@@ -2328,7 +2336,7 @@ static void kern_ap_fault(uint64_t *rip) {
 // SVC 0x36 SynchronizePreemptionState: a preemption deferred by disable_count happens here.
 static void ap_sync(RtThread *t) {
     lock();
-    if (g_ap > 0 && t->cur_core >= 0 && core_better_waiter(t, t->cur_core)) {
+    if (g_ap > 0 && t->cur_core >= 0 && core_must_leave(t)) {
         g_put_why = CW_REL_CHECKPOINT;
         core_put(t);
         g_put_why = CW_REL_YIELD;
@@ -2846,6 +2854,17 @@ int kern_thread_state(uint32_t h) {
     return r;
 }
 
+// System events of host services (kern_bind_system_event below), holding G: the guest's SystemEventType and the
+// writable handle the SDK made for it, 0 once the game destroyed the event. That entry stays, so a service that still
+// signals the event does nothing until it is bound again.
+static struct { uint64_t ev; uint32_t wh; } g_se[512];
+static int g_nse;
+
+static void se_closed(uint32_t wh) {
+    for (int i = 0; i < g_nse; i++)
+        if (g_se[i].wh == wh) g_se[i].wh = 0;
+}
+
 // CloseHandle: an event goes with its last end; a thread object once it has also exited.
 static uint32_t handle_close(uint32_t h) {
     unsigned i = h - 0x1000;
@@ -2858,6 +2877,7 @@ static uint32_t handle_close(uint32_t h) {
         if (type == O_EVENT_R || type == O_EVENT_W) {
             Event *e = o;
             if (--e->refs == 0) free(e);
+            if (type == O_EVENT_W) se_closed(h);
             ok = 1;
         } else if (type == O_SESSION || type == O_TMEM) {
             kind = type;
@@ -3052,6 +3072,9 @@ int kern_svc(Cpu *c, uint32_t imm) {
             } else if (t != tcur && t->cur_core >= 0 && !core_allowed(t, t->cur_core)) {
                 __atomic_store_n(&t->preempt, 1, __ATOMIC_RELEASE);
             }
+            // A thread queued for a core sleeps until one is granted: grant the free cores its new mask allows.
+            for (int i = 0; i < NCORE; i++)
+                if (core_allowed(t, i) && !g_core_owner[i]) core_grant(i);
             core_kick();
         }
         x[0] = t ? R_OK : R_BAD_HANDLE;
@@ -3391,18 +3414,24 @@ void kern_event_signal(uint32_t hw) {
 }
 
 // System events of host services: the SDK's own nn::os::CreateSystemEvent creates the kernel event (SVC 0x45) on a
-// guest thread; the writable handle is kept, so any thread (host audio tick included) can signal it later.
-static struct { uint64_t ev; uint32_t wh; } g_se[512];
-static int g_nse;
-static PlatMutex g_se_lock = PLAT_MUTEX_INIT;
+// guest thread; the writable handle is kept (g_se), so any thread (host audio tick included) can signal it later.
+static int se_find(uint64_t ev) {   // the event's entry, -1 when it was never bound (holding G)
+    for (int i = 0; i < g_nse; i++)
+        if (g_se[i].ev == ev) return i;
+    return -1;
+}
 
-static uint32_t se_find(uint64_t ev) {
-    plat_mutex_lock_shared(&g_se_lock);
-    uint32_t wh = 0;
-    for (int i = 0; i < g_nse && !wh; i++)
-        if (g_se[i].ev == ev) wh = g_se[i].wh;
-    plat_mutex_unlock_shared(&g_se_lock);
-    return wh;
+// Sets or clears a bound event; one the game has destroyed is left alone. 0 when it was never bound.
+static int se_set(uint64_t ev, int signaled) {
+    lock();
+    int i = se_find(ev);
+    Event *e = i >= 0 && g_se[i].wh ? h_peek(g_se[i].wh, O_EVENT_W) : NULL;
+    if (e) {
+        e->signaled = signaled;
+        if (signaled) wake_sync_waiters();
+    }
+    unlock();
+    return i >= 0;
 }
 
 static uint64_t g_se_create, g_se_getw;
@@ -3415,43 +3444,41 @@ static void se_syms_init(void *arg) {
 }
 
 void kern_bind_system_event(Cpu *c, uint64_t ev, int autoclear) {
-    if (se_find(ev)) return;
+    lock();
+    int i = se_find(ev);
+    int bound = i >= 0 && g_se[i].wh;
+    unlock();
+    if (bound) return;
     if (!tcur || !c) rt_fatal("kern_bind_system_event(%#llx) on a host thread", (unsigned long long)ev);
     plat_once(&g_se_once, se_syms_init, NULL);
     uint32_t r = (uint32_t)rt_call(c, g_se_create, 3, ev, (uint64_t)(autoclear ? 1 : 0), (uint64_t)1);
     if (r) rt_fatal("kern_bind_system_event: CreateSystemEvent(%#llx) failed %#x", (unsigned long long)ev, r);
     uint32_t wh = (uint32_t)rt_call(c, g_se_getw, 1, ev);
-    plat_mutex_lock(&g_se_lock);
-    for (int i = 0; i < g_nse; i++)
-        if (g_se[i].ev == ev) {
-            g_se[i].wh = wh;
-            plat_mutex_unlock(&g_se_lock);
-            return;
-        }
-    if (g_nse == (int)(sizeof g_se / sizeof *g_se)) rt_fatal("kern_bind_system_event: table full");
-    g_se[g_nse].ev = ev;
-    g_se[g_nse++].wh = wh;
-    plat_mutex_unlock(&g_se_lock);
+    if (!wh) rt_fatal("kern_bind_system_event: %#llx has no writable handle", (unsigned long long)ev);
+    const int cap = (int)(sizeof g_se / sizeof *g_se);
+    lock();
+    i = se_find(ev);
+    if (i < 0 && g_nse < cap) i = g_nse++;
+    for (int k = 0; i < 0 && k < cap; k++)   // full: the entry of a destroyed event
+        if (!g_se[k].wh) i = k;
+    if (i >= 0) {
+        g_se[i].ev = ev;
+        g_se[i].wh = wh;
+    }
+    unlock();
+    if (i < 0) rt_fatal("kern_bind_system_event: table full");
 }
 
 // An event not bound yet is bound on the spot with manual clear, which needs a guest thread.
 void kern_signal_system_event(uint64_t ev) {
-    uint32_t wh = se_find(ev);
-    if (!wh) {
-        kern_bind_system_event(kern_cpu(), ev, 0);
-        wh = se_find(ev);
-    }
-    kern_event_signal(wh);
+    if (se_set(ev, 1)) return;
+    kern_bind_system_event(kern_cpu(), ev, 0);
+    se_set(ev, 1);
 }
 
 // The host side of nn::os::ClearSystemEvent, for an event bound before (any thread); an unbound one is left alone.
 void kern_clear_system_event(uint64_t ev) {
-    uint32_t wh = se_find(ev);
-    if (!wh) return;
-    lock();
-    Event *e = h_peek(wh, O_EVENT_W);
-    if (e) e->signaled = 0;
-    unlock();
+    se_set(ev, 0);
 }
 
 // ---- fibers
@@ -3481,9 +3508,16 @@ static Fiber *fiber_find(uint64_t addr) {
 
 static void fiber_switch_to(RtThread *t, const Cpu *from, Fiber *to);
 
+// tcur after a host fiber switch, which may resume a context on another thread: out of line, as the compiler may keep
+// the address of a thread-local across the switch.
+__attribute__((noinline)) static RtThread *fiber_thread(void) {
+    __asm__ volatile("" ::: "memory");
+    return tcur;
+}
+
 // After a host fiber switch: release the context left behind, and finish an ExitThread issued on a fiber.
 static void fiber_resumed(void) {
-    RtThread *t = tcur;
+    RtThread *t = fiber_thread();
     rt_fpcr_sync(t->cur);   // the host fiber resumes with its own MXCSR (platform.h fibers switch it)
     if (t->leaving) {
         __atomic_store_n(&t->leaving->running, 0, __ATOMIC_RELEASE);
@@ -3503,7 +3537,7 @@ static void fiber_main(void *p) {
     if (next && !(n = fiber_find(next)))
         rt_fatal("fiber %#llx returned %#llx, which is not an initialized fiber", (unsigned long long)f->addr,
                  (unsigned long long)next);
-    fiber_switch_to(tcur, c, n);   // NULL: back to the thread's own context
+    fiber_switch_to(fiber_thread(), c, n);   // NULL: back to the thread's own context
     rt_fatal("fiber %#llx resumed after it finished", (unsigned long long)f->addr);
 }
 
@@ -3534,7 +3568,7 @@ static void fiber_switch_to(RtThread *t, const Cpu *from, Fiber *to) {
     t->cur = dst;
     int depth = t->host_depth;
     plat_fiber_switch(to ? to->host : t->base_fiber);
-    t->host_depth = depth;
+    fiber_thread()->host_depth = depth;   // the depth is this context's, whichever thread runs it now
     fiber_resumed();
 }
 

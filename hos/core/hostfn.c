@@ -170,6 +170,8 @@ __attribute__((noinline)) static void hostfn_tracked(Cpu *c, GuestFn fn) {
     int *d = kern_host_depth(t);
     __atomic_store_n(d, *d + 1, __ATOMIC_RELAXED);
     hostfn_invoke(c, fn);
+    t = c->thread;   // SwitchToFiber may have come back on another thread
+    d = kern_host_depth(t);
     int n = *d - 1;
     __atomic_store_n(d, n, __ATOMIC_RELAXED);
     if (!n && kern_host_pending(t)) kern_host_left(t);
@@ -251,6 +253,8 @@ static void hostfn_entry_fast(Cpu *c) {
         int *d = kern_host_depth(t);
         __atomic_store_n(d, *d + 1, __ATOMIC_RELAXED);
         hostfn_invoke(c, s.fn);
+        t = c->thread;   // as in hostfn_tracked
+        d = kern_host_depth(t);
         int n = *d - 1;
         __atomic_store_n(d, n, __ATOMIC_RELAXED);
         if (__builtin_expect(!n && kern_host_pending(t), 0)) kern_host_left(t);

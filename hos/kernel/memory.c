@@ -86,6 +86,7 @@ enum { ATTR_PERMISSION_LOCKED = 16 };
 #define R_OK 0u
 #define R_INVALID_ADDRESS 0xcc01u   // misaligned address
 #define R_INVALID_SIZE 0xca01u
+#define R_OUT_OF_MEMORY 0xd001u
 #define R_INVALID_NEW_PERM 0xd801u
 #define R_INVALID_STATE 0xd401u     // InvalidCurrentMemory
 #define R_INVALID_REGION 0xdc01u
@@ -1590,15 +1591,20 @@ static void heap_lazy_chunk_init(void) {
 uint32_t mem_set_heap_size(uint64_t size, uint64_t *addr) {
     int op = plat_op_begin(PLAT_OP_HEAP_SIZE, L.heap.base, size);
     plat_mutex_lock(&lock);
-    int blocked_by_stack = 0;
+    uint32_t r = R_OK;
     if (size < heap_size)
         for (unsigned i = 0; i < nstack_maps; i++)
             if (overlaps(L.heap.base + size, heap_size - size, stack_maps[i].src, stack_maps[i].size))
-                blocked_by_stack = 1;
-    if (size > HEAP_CAP || size % 0x200000 || blocked_by_stack || size + image_bytes() + alias_bytes > L.pool) {
+                r = R_INVALID_STATE;
+    // The results of mesosphere's SetHeapSize: the SDK maps OutOfMemory and LimitReached to its recoverable
+    // out-of-memory result, and no other.
+    if (size % 0x200000) r = R_INVALID_SIZE;
+    else if (size > HEAP_CAP) r = R_OUT_OF_MEMORY;
+    else if (!r && size + image_bytes() + alias_bytes > L.pool) r = R_LIMIT_REACHED;
+    if (r) {
         plat_mutex_unlock(&lock);
         plat_op_end(op, 0);
-        return R_INVALID_STATE;
+        return r;
     }
     // TRACE=perf: each change after the first, the first 64 (a shrink decommits, and thaws the frozen regions it
     // covers)
@@ -1973,6 +1979,7 @@ int mem_guest_readable(uint64_t a, uint64_t n) {
 // A guest pointer the kernel reads or writes: the guest's map when it knows the range (no system call, and a lazily
 // committed heap page counts), the platform elsewhere.
 int mem_guest_ok(uint64_t a, uint64_t n) {
+    if (a + (n ? n : 1) < a) return 0;   // wraps past the end of the address space
     int known = mem_guest_readable(a, n);
     return known > 0 || (known < 0 && plat_mem_readable(a, n ? n : 1));
 }

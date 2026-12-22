@@ -109,7 +109,9 @@ struct CgCore {
     struct VirtTex { CgImage img; CgView view; int has_view; };
     std::unordered_map<uint32_t, VirtTex> virt_tex;
     VirtStats virt_st = {}, virt_told = {};
-    std::unordered_map<uint64_t, uint64_t> pool_size;   // every other pool's size by address (under virt.lock)
+    // every other pool by address (under virt.lock); a pool registered again is one pool until its last owner goes
+    struct PoolReg { uint64_t size; uint32_t flags, owners; };
+    std::unordered_map<uint64_t, PoolReg> pools;
     int virt_on = 0;                                     // a virtual pool was added (cg_core_pool_resolve, any thread)
 };
 static const uint64_t SCRATCH_BASE = 1ull << 56, SCRATCH_SLOT_BYTES = 128ull << 20;
@@ -119,7 +121,7 @@ static CgCore *log_core;   // the log of the core being made, for the program bu
 
 static void core_log(CgCore *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void core_log(CgCore *c, const char *fmt, ...) {
-    char b[1024];
+    char b[2048];   // (the frame line is over 1 KiB)
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(b, sizeof b, fmt, ap);
@@ -197,12 +199,13 @@ struct PreviousUse {
 static PreviousUse previous_use(const std::string &path) {
     PreviousUse out;
     manifest_read(path.c_str(), &out.data);
-    if (FILE *f = fopen(path.c_str(), "r")) {
-        char line[4096];
+    uint64_t size = 0;
+    if (uint8_t *text = plat_file_read(path.c_str(), &size)) {
         size_t order = 0;
-        while (fgets(line, sizeof line, f)) {
+        for (const char *line = (const char *)text, *next; *line; line = next) {
             const size_t len = strcspn(line, "\r\n");
-            if (len == sizeof line - 1) break;
+            next = line + len + strspn(line + len, "\r\n");
+            if (len >= 4095) break;
             if (len < 34 || line[1] != ' ') continue;
             const std::string hash(line + 2, 32);
             if (line[0] == 'P') out.rank[hash] = SIZE_MAX - ++order;
@@ -211,7 +214,7 @@ static PreviousUse previous_use(const std::string &path) {
                 out.draws.emplace(line + 2, len - 2);
             }
         }
-        fclose(f);
+        free(text);
     }
     return out;
 }
@@ -224,9 +227,11 @@ static void prebuild_add(CgCore *c, uint64_t CgCorePrebuildStats::*f, uint64_t n
     plat_mutex_unlock(&c->prebuild_m);
 }
 
-// Coordinate program and draw replay. A program whose serial build took a process down
-// (its hash left in <cache_dir>/prebuild-building-<device>.txt) goes into prebuild-faults-<device>.txt and is never
-// built again on that driver; the pipelines have their own fault table (pipeline.cpp).
+// Coordinate program and draw replay. A program whose serial build a run did not come back from (its hash left in
+// <cache_dir>/prebuild-building-<device>.txt: a driver crash, or the game closed meanwhile) is a suspect
+// (prebuild-suspects-<device>.txt) until a build of it returns; left over a second time it goes into
+// prebuild-faults-<device>.txt and is never built again on that driver. The pipelines have their own fault table
+// (pipeline.cpp).
 static int prebuild_run(CgCore *c, const char *path, bool opening, bool background) {
     const char *mem_report = getenv("CG_VK_RESIDENCY_REPORT");
     const size_t heap_begin = mem_report && !strcmp(mem_report, "1") ? prebuild_heap_bytes() : 0;
@@ -251,32 +256,50 @@ static int prebuild_run(CgCore *c, const char *path, bool opening, bool backgrou
     plat_mutex_lock(&c->prebuild_m);
     c->prebuild.programs = plan.size() - draws, c->prebuild.draws = draws;
     plat_mutex_unlock(&c->prebuild_m);
-    std::string marker, faults, parallel_marker;
+    std::string marker, faults, suspects_path, parallel_marker;
     bool retry_serial = false, parallel = false;
     std::unordered_map<std::string, int> faulted;
+    std::set<std::string> suspects;
+    const auto read_hashes = [](const std::string &file, const auto &each) {
+        uint64_t n = 0;
+        uint8_t *t = plat_file_read(file.c_str(), &n);
+        if (!t) return;
+        for (const char *s = (const char *)t; *s;) {
+            const char *nl = strchr(s, '\n');
+            std::string line(s, nl ? (size_t)(nl - s) : strlen(s));
+            if (line.size() >= 32) each(line.substr(0, 32));
+            s = nl ? nl + 1 : s + strlen(s);
+        }
+        free(t);
+    };
+    const auto write_suspects = [&] {
+        std::string text;
+        for (const std::string &h : suspects) text += h + "\n";
+        if (text.empty()) plat_file_delete(suspects_path.c_str());
+        else plat_file_write_cache(suspects_path.c_str(), text.data(), text.size());
+    };
     if (c->be && !c->cache_dir.empty()) {
         marker = c->cache_dir + "/prebuild-building-" + id + ".txt", faults = c->cache_dir + "/prebuild-faults-" + id + ".txt";
+        suspects_path = c->cache_dir + "/prebuild-suspects-" + id + ".txt";
         // A crash with several builds in flight cannot identify the culprit. Retry serially
         // with the normal per-program markers before adding anything to the fault table.
         parallel_marker = c->cache_dir + "/prebuild-parallel-" + id + ".txt";
         retry_serial = plat_file_exists(parallel_marker.c_str());
-        uint64_t n = 0;
-        if (uint8_t *t = plat_file_read(marker.c_str(), &n)) {   // a program build the last run did not come back from
-            if (FILE *f = fopen(faults.c_str(), "a")) fprintf(f, "%.32s\n", (const char *)t), fclose(f);
-            core_log(c, "core: prebuild: program %.32s brought the last run down while it was built: never again on this driver",
-                     (const char *)t);
-            free(t);
-            plat_file_delete(marker.c_str());
-        }
-        if (uint8_t *t = plat_file_read(faults.c_str(), &n)) {
-            for (const char *s = (const char *)t; *s;) {
-                const char *nl = strchr(s, '\n');
-                std::string line(s, nl ? (size_t)(nl - s) : strlen(s));
-                if (line.size() >= 32) faulted[line.substr(0, 32)] = 1;
-                s = nl ? nl + 1 : s + strlen(s);
+        read_hashes(suspects_path, [&](const std::string &h) { suspects.insert(h); });
+        read_hashes(marker, [&](const std::string &h) {   // a program build the last run did not come back from
+            if (suspects.erase(h)) {
+                const std::string line = h + "\n";
+                file_append(faults.c_str(), line.data(), line.size());
+                core_log(c, "core: prebuild: two runs ended while program %s was built: never again on this driver", h.c_str());
+            } else {
+                suspects.insert(h);
+                core_log(c, "core: prebuild: the last run ended while program %s was built; again, and it is not built any more",
+                         h.c_str());
             }
-            free(t);
-        }
+            write_suspects();
+        });
+        plat_file_delete(marker.c_str());
+        read_hashes(faults, [&](const std::string &h) { faulted[h] = 1; });
     }
     auto replay = [&](size_t count, const auto &build) {
         if (count < 2 || opening || !background || retry_serial || parallel_marker.empty() ||
@@ -320,12 +343,14 @@ static int prebuild_run(CgCore *c, const char *path, bool opening, bool backgrou
             prebuild_add(c, &CgCorePrebuildStats::programs_missing);
             return nullptr;
         }
-        if (!parallel && !marker.empty())
-            if (FILE *f = fopen(marker.c_str(), "w")) fprintf(f, "%s\n", h.c_str()), fclose(f);
+        if (!parallel && !marker.empty()) plat_file_write(marker.c_str(), (h + "\n").data(), h.size() + 1);
         bool already_warmed = false;
         Program *p = programs_prebuild(c->progs, sc, n, mp.depth_zero, mp.first_ms, cold,
                                        has_draws ? nullptr : &already_warmed);
-        if (!parallel && !marker.empty()) plat_file_delete(marker.c_str());
+        if (!parallel && !marker.empty()) {
+            plat_file_delete(marker.c_str());
+            if (suspects.erase(h)) write_suspects();   // (it returned: it did not bring the run down)
+        }
         if (p && memcmp(p->hash, mp.hash, 16))   // (another translator version keys its stages otherwise)
             core_log(c, "core: prebuild: program %s came back as %s", h.c_str(), hex16(p->hash).c_str());
         const bool ok = p && __atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == PROG_READY;
@@ -842,24 +867,39 @@ int cg_core_pool_add_flags(CgCore *c, uint64_t addr, uint64_t size, uint32_t fla
 }
 void *cg_core_pool_prepare(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags) {
     if ((flags & CG_POOL_VIRTUAL) || !c || !c->be || !c->be->pool_prepare) return nullptr;
+    plat_mutex_lock_shared(&c->virt.lock);
+    const bool live = c->pools.count(addr) != 0;   // (preparing would replace the live pool's map)
+    plat_mutex_unlock_shared(&c->virt.lock);
+    if (live) return nullptr;
     return c->be->pool_prepare(c->be->self, addr, size, flags);
 }
 int cg_core_pool_add_prepared(CgCore *c, uint64_t addr, uint64_t size, uint32_t flags, void *prepared) {
     core_drain_encode(c);
     if (flags & CG_POOL_VIRTUAL) {   // no memory of its own: the core's map alone
         plat_mutex_lock(&c->virt.lock);
-        c->virt.pool_add(addr, size, flags);
+        const bool same = c->virt.pool_add(addr, size, flags);
         plat_mutex_unlock(&c->virt.lock);
+        if (!same)
+            core_log(c, "core: virtual pool [%#llx,+%#llx) flags %#x: another one is registered at its base and stays as it is",
+                     (unsigned long long)addr, (unsigned long long)size, flags);
         __atomic_store_n(&c->virt_on, 1, __ATOMIC_RELEASE);
         return 1;
     }
     plat_mutex_lock(&c->virt.lock);
-    c->pool_size[addr] = size;
+    const auto [it, fresh] = c->pools.try_emplace(addr, CgCore::PoolReg{size, flags, 0});
+    const CgCore::PoolReg reg = it->second;
+    it->second.owners++;
     plat_mutex_unlock(&c->virt.lock);
-    if (c->be) c->be->pool_add(c->be->self, addr, size, flags, prepared);
+    // (the back end keeps a live pool's entry and only releases what was prepared)
+    if (c->be && (fresh || prepared)) c->be->pool_add(c->be->self, addr, size, flags, prepared);
+    // Not made again with the new range: the live pool's images and device copy would go with the old entry. The pool
+    // stays as its first owner made it, until the last one is removed.
+    if (reg.size != size || reg.flags != flags)
+        core_log(c, "core: pool [%#llx,+%#llx) flags %#x: [+%#llx) flags %#x is registered at its base and stays as it is",
+                 (unsigned long long)addr, (unsigned long long)size, flags, (unsigned long long)reg.size, reg.flags);
     if (c->cfg.mem_mode == CG_MEM_IMPORT_STRICT && cg_core_fence_failed(c, 0)) {
         plat_mutex_lock(&c->virt.lock);
-        c->pool_size.erase(addr);
+        if (auto failed = c->pools.find(addr); failed != c->pools.end() && !--failed->second.owners) c->pools.erase(failed);
         plat_mutex_unlock(&c->virt.lock);
         return 0;
     }
@@ -871,7 +911,11 @@ size_t cg_core_pool_add_group(CgCore *c, const CgRange *ranges, size_t count, ui
     size_t n = c->be->pool_add_group(c->be->self, ranges, count, flags);
     if (n) {
         plat_mutex_lock(&c->virt.lock);
-        for (size_t i = 0; i < n; ++i) c->pool_size[ranges[i].addr] = ranges[i].size;
+        for (size_t i = 0; i < n; ++i) {
+            CgCore::PoolReg &reg = c->pools[ranges[i].addr];
+            if (!reg.owners) reg = {ranges[i].size, flags, 0};
+            reg.owners++;
+        }
         plat_mutex_unlock(&c->virt.lock);
     }
     return n;
@@ -881,6 +925,11 @@ int cg_core_pool_add(CgCore *c, uint64_t addr, uint64_t size, int cpu_visible) {
 }
 uint64_t cg_core_pool_remove_fence(CgCore *c, uint64_t addr) {
     core_drain_encode(c);
+    plat_mutex_lock_shared(&c->virt.lock);
+    const auto it = c->pools.find(addr);
+    const bool shared = it != c->pools.end() && it->second.owners > 1;   // (the removal leaves it to its other owners)
+    plat_mutex_unlock_shared(&c->virt.lock);
+    if (shared) return 0;
     return c->be && c->be->pool_remove_fence ? c->be->pool_remove_fence(c->be->self, addr) : 0;
 }
 void cg_core_pool_remove(CgCore *c, uint64_t addr) { cg_core_pool_remove_after(c, addr, UINT64_MAX); }
@@ -890,17 +939,21 @@ void cg_core_pool_remove_after(CgCore *c, uint64_t addr, uint64_t fence) {
     plat_mutex_lock(&c->virt.lock);
     if (const VirtMap::Pool *v = c->virt.pool_of(addr); v && v->addr == addr) {   // a virtual pool: its pages unmapped
         rs.push_back(CgRange{v->addr, v->size});
-        c->virt.pool_remove(addr);
+        const bool gone = c->virt.pool_remove(addr);
         plat_mutex_unlock(&c->virt.lock);
-        virt_changed(c, rs);
+        if (gone) virt_changed(c, rs);
         return;
     }
-    // virtual pages mapped to the pool go first (the game unmaps them before; if not, they reach nothing, not freed
-    // memory)
-    auto sz = c->pool_size.find(addr);
-    if (sz != c->pool_size.end()) {
-        if (!c->virt.runs.empty()) c->virt.unmap_target(addr, addr + sz->second, &rs);
-        c->pool_size.erase(sz);
+    auto reg = c->pools.find(addr);
+    if (reg != c->pools.end()) {
+        if (--reg->second.owners) {
+            plat_mutex_unlock(&c->virt.lock);
+            return;
+        }
+        // virtual pages mapped to the pool go first (the game unmaps them before; if not, they reach nothing, not freed
+        // memory)
+        if (!c->virt.runs.empty()) c->virt.unmap_target(addr, addr + reg->second.size, &rs);
+        c->pools.erase(reg);
     }
     plat_mutex_unlock(&c->virt.lock);
     if (!rs.empty()) virt_changed(c, rs);
@@ -1008,6 +1061,7 @@ int cg_core_may_invalidate(CgCore *c, uint64_t addr, uint64_t size) {
 void cg_core_texture(CgCore *c, uint32_t id, const CgImage *img, const CgView *view) {
     core_drain_encode(c);
     if (c->virt.pools.empty()) {
+        if (!c->virt_tex.empty()) c->virt_tex.erase(id);   // (an entry of a virtual pool that is gone)
         c->bt.set_texture(id, img, view);
         return;
     }

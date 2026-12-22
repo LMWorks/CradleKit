@@ -306,9 +306,18 @@ def cmd_build(a, out):
     env = dict(os.environ, PATH=f'{clc}{os.pathsep}{os.environ["PATH"]}')
     if 'LLVM_CONFIG' not in env:
         env['LLVM_CONFIG'] = str(sdk_llvm(out))
-    if not (bld / 'build.ninja').exists():
-        run(['meson', 'setup', bld, src, *MESON_OPTIONS, f'--cross-file={consts}',
-             f'--cross-file={vk / "tooling" / "radv" / "ps5-cross.ini"}'], env=env)
+    cross = vk / 'tooling' / 'radv' / 'ps5-cross.ini'
+    args_stamp = bld / 'meson-args.stamp'
+    want_args = '\0'.join([*MESON_OPTIONS, consts.read_text(), str(cross), cross.read_text()])
+    have = (bld / 'build.ninja').exists()
+    changed = have and args_stamp.exists() and args_stamp.read_text() != want_args
+    if not have or changed or not args_stamp.exists():
+        # changed options or cross files: configured from nothing. A directory from before the stamp is only configured
+        # again, which keeps the objects nothing changed for.
+        how = ['--wipe'] if changed else ['--reconfigure'] if have else []
+        run(['meson', 'setup', *how, bld, src, *MESON_OPTIONS, f'--cross-file={consts}', f'--cross-file={cross}'],
+            env=env)
+        args_stamp.write_text(want_args)
     run(['ninja', '-C', bld, '-j', str(a.jobs), 'src/amd/vulkan/libvulkan_radeon.a'], env=env)
     return bld / 'src' / 'amd' / 'vulkan' / 'libvulkan_radeon.a'
 

@@ -107,38 +107,53 @@ void cache_and_faults(const char *dir) {
     T_CHECK(plat_file_write(tmp.c_str(), "stale", 5));
     pipelines_free(ps);
     T_CHECK(!plat_file_exists(tmp.c_str()));
-    // a run that went down while it built program 11's pipeline (its marker left behind)
+    // A run that went down while it built c: its marker is left behind, with the key of the shaders and the state.
     PipeDesc c = a;
     c.program = 11;
-    char marker[512];
-    snprintf(marker, sizeof marker, "%s/pipeline-building-test-driver.txt", dir);
-    FILE *f = fopen(marker, "w");
-    fprintf(f, "%016llx\n", (unsigned long long)pipe_hash(c));
-    fclose(f);
+    uint8_t stages[32] = {};
+    const auto stable = pipeline_key(c, stages);
+    const unsigned long long fault = stable[0] ^ stable.back();
+    char marker[512], old_marker[512];
+    snprintf(marker, sizeof marker, "%s/pipeline-building-test-driver.t77.txt", dir);
+    snprintf(old_marker, sizeof old_marker, "%s/pipeline-building-test-driver.txt", dir);
+    auto leave = [&](const char *path, const char *format) {
+        FILE *f = fopen(path, "w");
+        fprintf(f, format, fault, fault);
+        fclose(f);
+    };
+    // Once (here in the form of older versions, the run-local key first): a suspect, built again, and no suspect
+    // any more once the build returned.
+    leave(old_marker, "0123456789abcdef %016llx\n");
     builds = 0;
     ps = pipelines_new(be, dir, "test-driver", quiet);
     T_CHECK(pipelines_cache_data(ps, &n) != nullptr && n == 13);   // the last run's cache bytes
-    T_CHECK(pipelines_get(ps, c, 1) == nullptr);                   // never built again
-    uint8_t stages[32] = {};
+    T_CHECK(access(old_marker, F_OK) != 0);
+    T_CHECK(pipelines_get(ps, c, 1, stages) != nullptr);
+    T_EQ_U64(pipelines_stats(ps).faulted, 0);
+    pipelines_free(ps);
+    leave(marker, "%016llx\n");
+    ps = pipelines_new(be, dir, "test-driver", quiet);
+    T_CHECK(pipelines_get(ps, c, 1, stages) != nullptr);
+    pipelines_free(ps);
+    // Twice with no build of it returning between: never built again, whatever id its program has in a run.
+    leave(marker, "%016llx\n");
+    pipelines_free(pipelines_new(be, dir, "test-driver", quiet));
+    leave(marker, "%016llx\n");
+    builds = 0;
+    ps = pipelines_new(be, dir, "test-driver", quiet);
+    T_CHECK(access(marker, F_OK) != 0);
+    c.program++;
+    T_CHECK(pipelines_get(ps, c, 1, stages) == nullptr);
     T_CHECK(pipelines_cold_begin(ps, pipeline_key(c, stages), c) == PrebuildPipeline::Faulted);
-    st = pipelines_stats(ps);
-    T_EQ_U64(st.faulted, 2);
+    T_EQ_U64(pipelines_stats(ps).faulted, 2);
     T_EQ_U64(builds, 0);
     T_CHECK(pipelines_get(ps, a, 1) != nullptr);
     pipelines_free(ps);
-    T_CHECK(access(marker, F_OK) != 0);
-
-    // A live residency build writes a stable marker, so changing program IDs cannot hide its fault.
-    const auto stable = pipeline_key(c, stages);
-    f = fopen(marker, "w");
-    fprintf(f, "%016llx %016llx\n", (unsigned long long)pipe_hash(c),
-            (unsigned long long)(stable[0] ^ stable.back()));
-    fclose(f);
-    c.program++;
-    ps = pipelines_new(be, dir, "test-driver", quiet, 1);
-    T_CHECK(pipelines_cold_begin(ps, pipeline_key(c, stages), c) == PrebuildPipeline::Faulted);
-    T_CHECK(pipelines_get(ps, c, 1, stages) == nullptr);
-    pipelines_free(ps);
+    for (const char *name : {"pipeline-cold-faults-test-driver.txt", "pipeline-suspects-test-driver.txt"}) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/%s", dir, name);
+        remove(path);
+    }
 }
 
 void log_routing(const char *dir) {

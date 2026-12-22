@@ -46,24 +46,30 @@ uint64_t VirtMap::resolve(uint64_t a, uint64_t n, int *how) const {
     return k == SEG_MAPPED && len == (n ? n : 1) ? pa : a;
 }
 
-void VirtMap::pool_add(uint64_t addr, uint64_t size, uint32_t flags) {
+bool VirtMap::pool_add(uint64_t addr, uint64_t size, uint32_t flags) {
     size_t i = 0;
     while (i < pools.size() && pools[i].addr < addr) i++;
-    if (i < pools.size() && pools[i].addr == addr) return;
-    pools.insert(pools.begin() + (ptrdiff_t)i, Pool{addr, size, flags});
+    if (i < pools.size() && pools[i].addr == addr) {
+        pools[i].owners++;
+        return pools[i].size == size && pools[i].flags == flags;
+    }
+    pools.insert(pools.begin() + (ptrdiff_t)i, Pool{addr, size, flags, 1});
     lo = UINT64_MAX, hi = 0;
     for (const Pool &p : pools) lo = p.addr < lo ? p.addr : lo, hi = p.addr + p.size > hi ? p.addr + p.size : hi;
+    return true;
 }
 
-void VirtMap::pool_remove(uint64_t addr) {
+bool VirtMap::pool_remove(uint64_t addr) {
     for (size_t i = 0; i < pools.size(); i++)
         if (pools[i].addr == addr) {
+            if (--pools[i].owners) return false;
             cut(addr, addr + pools[i].size);
             pools.erase(pools.begin() + (ptrdiff_t)i);
             break;
         }
     lo = UINT64_MAX, hi = 0;
     for (const Pool &p : pools) lo = p.addr < lo ? p.addr : lo, hi = p.addr + p.size > hi ? p.addr + p.size : hi;
+    return true;
 }
 
 int VirtMap::check(const CgPoolMapping *m, int n) const {
@@ -213,6 +219,12 @@ int touches(const VirtMap &m, const CgRecHdr *h) {
         return m.has(((const CgRecCopyBufImage *)a)->buf) || m.has(((const CgRecCopyBufImage *)a)->img.addr);
     case CG_REC_COPY_I2I: return m.has(((const CgRecCopyImage *)a)->src.addr) || m.has(((const CgRecCopyImage *)a)->dst.addr);
     case CG_REC_CLEAR_IMAGE: return m.has(((const CgRecClearImage *)a)->img.addr);
+    case CG_REC_UPSCALE: {
+        const auto &u = *(const CgRecUpscale *)a;
+        for (const CgImage *im : {&u.color, &u.depth, &u.motion, &u.exposure, &u.bias, &u.out})
+            if (m.has(im->addr)) return 1;   // (an image it lacks: address 0, in no pool)
+        return 0;
+    }
     default: return 0;
     }
 }
@@ -343,6 +355,11 @@ void rewrite(const VirtMap &m, const CgRecHdr *h, Out &o, VirtStats *st) {
     }
     case CG_REC_COPY_I2I: image(m, &((CgRecCopyImage *)d)->src, st), image(m, &((CgRecCopyImage *)d)->dst, st); break;
     case CG_REC_CLEAR_IMAGE: image(m, &((CgRecClearImage *)d)->img, st); break;
+    case CG_REC_UPSCALE: {
+        auto &u = *(CgRecUpscale *)d;
+        for (CgImage *im : {&u.color, &u.depth, &u.motion, &u.exposure, &u.bias, &u.out}) image(m, im, st);
+        break;
+    }
     default: break;
     }
 }

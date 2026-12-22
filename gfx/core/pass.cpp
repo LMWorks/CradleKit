@@ -301,6 +301,25 @@ struct Builder {
     uint64_t vb_cur[CG_MAX_VERTEX] = {};           // what the back end has bound: 0 the real range, else a version
     uint64_t ubo_cur[CG_STAGES][CG_MAX_UBO] = {};
 
+    // A draw's reads and the versions they take: the fixed arrays, or larger ones once a draw had more (a stage's
+    // handle refs can name up to 64 textures each)
+    struct DrawReads {
+        static constexpr int N = CG_MAX_VERTEX + 3 + 5 * (CG_MAX_UBO + CG_MAX_TEX) + 64;
+        Read fixed[N];
+        uint64_t fixed_to[N];
+        std::vector<Read> more;
+        std::vector<uint64_t> more_to;
+        Read *rd = fixed;
+        uint64_t *to = fixed_to;
+        int cap = N;
+        void enlarge() {
+            std::vector<Read> larger((size_t)cap * 2);
+            std::copy_n(rd, cap, larger.begin());
+            more.swap(larger), more_to.resize(more.size());
+            rd = more.data(), to = more_to.data(), cap *= 2;
+        }
+    } draw_list;
+
     Builder(const BuildEnv &e, BuildState &st, Schedule &o)
         : env(e), s(o), reads(st.scratch.reads), writes(st.scratch.writes), cleared(st.scratch.cleared),
           program(st.program), vattr(st.vattr), vbuf(st.vbuf), ubo(st.ubo), tex(st.tex), scissor(st.scissor),
@@ -936,12 +955,13 @@ struct Builder {
         }
     }
 
-    // What a draw reads, by the program's summary. Pending programs can read every bound range.
-    void draw_reads(Read *out, int *n, int max, const CgRecHdr *h, int *unknown, const ProgramSummary *ps,
-                    uint32_t inputs, bool need_tex_reads, uint32_t &vertex_streams) {
+    // What a draw reads, by the program's summary, into draw_list, *n of them. Pending programs can read every bound range.
+    void draw_reads(int *n, const CgRecHdr *h, int *unknown, const ProgramSummary *ps, uint32_t inputs,
+                    bool need_tex_reads, uint32_t &vertex_streams) {
         auto add = [&](uint64_t a, uint64_t sz, uint8_t kind = RD_OTHER, int x = 0, int y = 0) {
-            if (sz && *n < max) {
-                out[(*n)++] = Read{CgRange{a, sz}, kind, (uint8_t)x, (uint8_t)y};
+            if (sz) {
+                if (*n == draw_list.cap) draw_list.enlarge();
+                draw_list.rd[(*n)++] = Read{CgRange{a, sz}, kind, (uint8_t)x, (uint8_t)y};
                 if (kind == RD_VB) vertex_streams |= 1u << x;
             }
         };
@@ -1062,7 +1082,6 @@ struct Builder {
         if (pending_empty) {   // the empty binding stands: the pass before it is over
             close(SPLIT_TARGETS);
         }
-        Read rd[CG_MAX_VERTEX + 3 + 5 * (CG_MAX_UBO + CG_MAX_TEX) + 64];
         int nrd = 0, unknown = 0;
         const ProgramSummary *ps = program < env.nprogs ? env.progs[program] : nullptr;
         const bool ps_ready = ps && __atomic_load_n(&ps->ready, __ATOMIC_ACQUIRE);
@@ -1084,11 +1103,12 @@ struct Builder {
         } else if (cleared_only) {
             draw_cleared_reads(h, ps_ready ? ps : nullptr, inputs, unknown, vertex_streams);
         } else if (need_any_reads) {
-            draw_reads(rd, &nrd, (int)(sizeof rd / sizeof *rd), h, &unknown, ps_ready ? ps : nullptr,
-                       inputs, need_tex_reads, vertex_streams);
+            draw_reads(&nrd, h, &unknown, ps_ready ? ps : nullptr, inputs, need_tex_reads, vertex_streams);
         } else if (ps_ready) {
             vertex_streams = vertex_layout(inputs).streams & vbuf_nonzero_mask;
         }
+        const Read *const rd = draw_list.rd;   // (after draw_reads: it can move them)
+        uint64_t *const to = draw_list.to;
         // The direct scans can stop before they have checked every handle.
         if (need_tex_reads && !cleared_only && !(barrier_only && barrier_hit && !unknown) && ps_ready) {
             if (ps->any_tex_dynamic) unknown ? s.handle_unknown++ : s.handle_draws++;
@@ -1128,7 +1148,6 @@ struct Builder {
             }
         }
         // versions: every read of a versioned extent takes its latest version, or the pass ends (its versions go back)
-        uint64_t to[sizeof rd / sizeof *rd];
         int redirected = 0;
         const bool check_versions = nalias != 0;
         for (int i = 0; check_versions && i < nrd; i++) {

@@ -269,7 +269,7 @@ void manifest_flush(Manifest *m, int now) {
     out.swap(m->pending);
     m->flushed_ns = t;
     plat_mutex_unlock(&m->m);
-    if (FILE *f = fopen(m->path.c_str(), "ab")) fwrite(out.data(), 1, out.size(), f), fclose(f);
+    file_append(m->path.c_str(), out.data(), out.size());
 }
 
 void manifest_close(Manifest *m) {
@@ -573,13 +573,10 @@ long manifest_merge(const char *out_dir, const char *const *in, int n, std::stri
         if (!ok && why) *why += std::string(*why->c_str() ? "; " : "") + in[i] + ": not a manifest of this version";
     }
     if (!add.empty()) {
-        FILE *f = fopen(op.c_str(), "ab");
-        if (!f || fwrite(add.data(), 1, add.size(), f) != add.size()) {
-            if (f) fclose(f);
+        if (!file_append(op.c_str(), add.data(), add.size())) {
             if (why) *why = "cannot append to " + op;
             return -1;
         }
-        fclose(f);
     }
     if (why && rejected) *why += (why->empty() ? "" : "; ") + std::to_string(rejected) + " programs rejected";
     return added;

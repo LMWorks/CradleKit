@@ -4,7 +4,7 @@
 // device cannot make dynamic (PipeStatic), normalised so equivalent pipelines hash the same. Pipelines are built on a
 // background thread and never on the drawing thread in play (a draw whose pipeline is not ready draws with its
 // stand-in when it has one, else is skipped and counted); sync (replays, shots) builds on the drawing thread. The back
-// end's binary cache is kept on disk per device and driver, and a pipeline whose build brought the process down is
+// end's binary cache is kept on disk per device and driver, and a pipeline two runs did not come back from building is
 // written to a per-driver fault table and never built again (Grapnel's way).
 //
 // Stand-ins (gfx/core/README.md, "Stand-in pipelines"): on a device that keeps the vertex layout in the key, a second
@@ -87,9 +87,13 @@ void pipelines_stop(Pipelines *ps);   // the build thread ends (a queued build i
 void pipelines_free(Pipelines *ps);   // after the device is idle: stops, destroys every pipeline, saves the cache
 // The stand-ins' Pipelines: its counters go into this one's log line (set once, before the first build)
 void pipelines_set_standins(Pipelines *ps, Pipelines *standins);
+// Whether a keyed request is matched with the cold prebuilds (pipelines_cold_begin); on at the start. Off, for a set
+// nothing prebuilds, the key only names the pipeline in the fault table.
+void pipelines_set_prebuild(Pipelines *ps, bool on);
 void pipelines_standin_draws(Pipelines *ps, uint64_t n);   // draws a stand-in drew (counted in the log line)
 // The pipeline for d (normalised), or NULL: then it is being built (or failed, or in the fault table) and the draw is
-// skipped. sync: built here and now when it is missing.
+// skipped. sync: built here and now when it is missing. shader_key: the program's (Program::pair_key), which names the
+// pipeline in the fault table across runs; without it the table does not cover the pipeline.
 void *pipelines_get(Pipelines *ps, const PipeDesc &d, int sync, const uint8_t *shader_key = nullptr);
 // One thread's cache in front of pipelines_get for the drawing path: a key it found ready before is found again by a
 // word-wise hash and a compare of the whole key, without pipe_hash's byte-wise FNV (about 1 us for this ~900-byte key,
@@ -125,7 +129,7 @@ struct PipeCompactFront {
 };
 void *pipelines_get_compact(Pipelines *ps, PipeCompactFront &front, const PipeFormats &formats,
                             uint32_t program, uint8_t topology, uint8_t variant, bool standin, int sync,
-                            uint64_t *wait_ns = nullptr);
+                            uint64_t *wait_ns = nullptr, const uint8_t *shader_key = nullptr);
 // The cache bytes a previous run saved (NULL, 0: none); the back end makes its cache from them before the first build
 const void *pipelines_cache_data(Pipelines *ps, size_t *size);
 void pipelines_cache_consumed(Pipelines *ps);

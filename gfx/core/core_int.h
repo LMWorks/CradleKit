@@ -4,6 +4,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <map>
@@ -23,6 +24,30 @@ inline constexpr bool ps5_submit_optimizations = true;
 #else
 inline constexpr bool ps5_submit_optimizations = false;
 #endif
+
+// Appends n bytes to a cache file (created when missing), its path UTF-8 as for plat_file_*; false: not all landed
+inline bool file_append(const char *path, const void *data, size_t n) {
+#if defined(_WIN32) || defined(__PROSPERO__)   // (fopen takes no UTF-8 path there, or misses the PS5's files in RAM)
+    PlatFile *f = plat_fs_open(path, 1, nullptr);
+    const int64_t end = f ? plat_file_size(path) : 0;
+    if (!f) f = plat_fs_create(path, nullptr);
+    if (!f) return false;
+    size_t put = 0;
+    while (end >= 0 && put < n) {
+        const uint32_t part = (uint32_t)(n - put < (1u << 30) ? n - put : 1u << 30);
+        const int64_t k = plat_file_pwrite(f, (const uint8_t *)data + put, part, (uint64_t)end + put);
+        if (k <= 0) break;
+        put += (size_t)k;
+    }
+    plat_file_close(f);
+    return put == n;
+#else   // (O_APPEND: whole against another process's appends)
+    FILE *f = fopen(path, "ab");
+    if (!f) return false;
+    const bool ok = fwrite(data, 1, n, f) == n;
+    return fclose(f) == 0 && ok;
+#endif
+}
 
 // The slots a program keeps (Program::st): its stages, then the header-only stage NVN 2 binds with a mesh stage
 // (CG_STAGE_MESH_PRIMITIVES: never translated, its program header read by the mesh stage's translation)
@@ -135,7 +160,8 @@ static inline uint32_t handle_samp(uint64_t h) { return (uint32_t)((h >> 20) & 0
 // everything below (the pass builder, the back end's pools, images, write tracking and write-backs) sees the pages'
 // own addresses; the back end's guest page table maps the virtual pages too (Backend.pool_map).
 struct VirtMap {
-    struct Pool { uint64_t addr, size; uint32_t flags; };   // CG_POOL_* (CG_POOL_VIRTUAL among them)
+    struct Pool { uint64_t addr, size; uint32_t flags, owners; };   // CG_POOL_* (CG_POOL_VIRTUAL among them); how
+                                                            // many registrations of the same range hold it
     struct Run { uint64_t vhi, plo; };                      // [vlo, vhi) -> [plo, plo + vhi - vlo)
     std::vector<Pool> pools;                                // by address
     std::map<uint64_t, Run> runs;                           // by vlo; neighbours that continue each other are merged
@@ -152,8 +178,10 @@ struct VirtMap {
     // (optional) the SEG_* of its first segment, SEG_MAPPED with the run shorter than n counted as SEG_UNMAPPED + 8
     uint64_t resolve(uint64_t a, uint64_t n, int *how = nullptr) const;
     // (no locking below: the caller holds lock exclusively)
-    void pool_add(uint64_t addr, uint64_t size, uint32_t flags);
-    void pool_remove(uint64_t addr);                        // its pages unmapped
+    // A pool registered again is one pool until its last owner goes; false: it keeps the size and flags it had, which
+    // are not these
+    bool pool_add(uint64_t addr, uint64_t size, uint32_t flags);
+    bool pool_remove(uint64_t addr);                        // true: the last owner's, its pages unmapped
     int check(const CgPoolMapping *m, int n) const;         // 1: every mapping inside a virtual pool, 4 KiB aligned
     void map(const CgPoolMapping &m);
     // Unmaps the virtual pages mapped into [plo, phi) of other pools (a pool removed); the virtual ranges into out

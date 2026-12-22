@@ -209,9 +209,11 @@ the write-back bitmap until write-back, restore, or removal. Pool edits recheck 
 and temporary encoder hints cover potential writes until the batch records its actual writes. Set
 `CG_VK_WRITEBACK_INCREMENTAL=0` to rebuild the bitmap from the live images at every submit.
 
-A fully marked Windows HOS build uses `WRITE_WATCH=soft` by default for private physical allocations in the alias
-reservation. The low heap and stack retain Windows write watch. An unmarked build, capture or fixed-layout replay
-falls back to the OS collector. Use `--set WRITE_WATCH=os` to select it explicitly. With software tracking,
+HOS picks the write tracking with `WRITE_WATCH=auto` by default: software marks on Windows, and on Linux without
+`uffd-wp`, when the build has the marks; OS tracking on Linux 6.7+ and macOS ([hos](../../hos/README.md)). On Windows
+the marks cover private physical allocations in the alias reservation; the low heap and stack retain Windows write
+watch. An unmarked build, capture or fixed-layout replay falls back to the OS collector. Use `--set WRITE_WATCH=soft`
+or `--set WRITE_WATCH=os` to select one explicitly. With software tracking,
 `MARK_BITMAP=1` (the default) limits lifted marks to pages covered by GPU mappings and their preceding page. Bits stay set through
 unmaps. Pool registration publishes them before its first upload, which reads existing contents. Set
 `MARK_BITMAP=0` to mark every lifted store. Native code that writes GPU-visible guest memory must go through
@@ -770,6 +772,8 @@ dependencies, the back end's pools and images, the write tracking, the uploads, 
 see the physical pages' addresses, and a texture in a virtual pool is an image over the physical pool's CPU-visible
 pages: the CPU's writes there upload it again, as for any image. Two virtual addresses of one page are one address.
 
+- A virtual or physical pool registered again at the same base is one pool until its last owner is removed. It keeps
+  the size and flags of its first registration; another size or flags is logged.
 - A bound range (vertex, uniform, storage buffer) is cut to its run; an update, copy or fill over several runs becomes
   one record per run. An image across runs mapped apart, and any address in pages not mapped, keeps its virtual
   address: it is in no pool (as on the console, where nothing is there), counted and logged once.
@@ -815,9 +819,13 @@ plan 2.5 and 2.9), and so does any device with `CgCoreConfig.pipelines` (hos `CO
   `pipeline_waits`, `pipeline_wait_ns`) while its pipeline is being built, or with `sync_pipelines` builds it itself.
 - The driver's pipeline cache is kept in `<cache_dir>/pipelines-<device>.bin` (vendor, device, driver version and the
   cache UUID in the name), written within 10 s of new builds and at the end, read at the start.
-- The fault table: each build writes its key to `pipeline-building-<device>.txt` first and removes it after; a file
-  left at the start names a build that took the process down, which goes into `pipeline-faults-<device>.txt` and is
-  never built again on that driver (the draws skip).
+- The fault table: each build writes its key (the program's stage keys and the state, not the run's program id) to
+  `pipeline-building-<device>.t<thread>.txt` first and removes it after. A file left at the start names a build the
+  last run did not come back from: a driver crash, or the game closed meanwhile. The key goes into
+  `pipeline-suspects-<device>.txt` until a build of it returns; left a second time, it goes into
+  `pipeline-cold-faults-<device>.txt` and is never built again on that driver (the draws skip). A build asked for
+  without the program's key is not covered, and older versions' `pipeline-faults-<device>.txt` (keys with run-local
+  ids) is not read.
 - The log line `core: pipelines (...)` counts the built, failed, faulted and waited-for ones and the build times.
 - Stand-ins (below) draw while a pipeline builds when the device keeps the vertex layout in the key.
 - Integer colour targets: NVN writes a pixel stage's register bits to an integer target whatever the stage computed,
@@ -934,8 +942,9 @@ device with shader objects the binaries the driver compiled them into: `<cache_d
 (`vkGetShaderBinaryDataEXT`; the core makes shader objects from them when it finds them, else from the SPIR-V and keeps
 the result; `no_object_cache`, hos `CORE_OBJECT_CACHE=0`). That last one matters for RADV: its shader objects never go
 through a cache (`radv_shader_object.c`), so with shader objects Mesa's disk cache stays empty and the binaries are
-what a prebuild can hand over. A program whose build took a process down is never built again on that driver
-(`prebuild-building-<device>.txt`, `prebuild-faults-<device>.txt`), pipelines have their fault table as ever.
+what a prebuild can hand over. A program whose build two runs did not come back from is never built again on that
+driver (`prebuild-building-<device>.txt`, then `prebuild-suspects-<device>.txt` and `prebuild-faults-<device>.txt`: once
+may be the game closed meanwhile), pipelines have their fault table as ever.
 
 Full background replay shares the program workers with live builds. Each worker checks the guest queue before
 taking another manifest program. Draw states replay in order after the programs are ready. With residency enabled,

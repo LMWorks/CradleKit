@@ -152,11 +152,12 @@ class HostMarkBuild:
 
     def ninja_rules(self):
         clang = ninja_arg(self.clang)
+        rpath = f' -Wl,-rpath,{ninja_arg(self.dll.parent)}' if os.name != 'nt' else ''
         command = ' '.join(ninja_arg(word) for word in (Path(sys.executable), SCRIPT, 'mark-object', self.marker))
         return [
             'rule hostmark',
             f'  command = {clang} -O2 -I {ninja_arg(self.include)} -MD -MF $out.d -MQ $out '
-            f'$in {ninja_arg(self.dll)} -o $out',
+            f'$in {ninja_arg(self.dll)}{rpath} -o $out',
             '  deps = gcc',
             '  depfile = $out.d',
             '  description = HOSTMARK $out',
@@ -173,9 +174,56 @@ class HostMarkBuild:
         ]
 
 
+def _llvm_config_path(clang, major, flag, env):
+    candidates = [clang.parent / f'llvm-config-{major}', clang.parent / 'llvm-config']
+    for name in (f'llvm-config-{major}', 'llvm-config'):
+        found = shutil.which(name)
+        if found:
+            candidates.append(Path(found))
+    for tool in candidates:
+        if not tool.is_file():
+            continue
+        res = subprocess.run([str(tool), flag], capture_output=True, text=True, env=env)
+        if res.returncode == 0 and res.stdout.strip():
+            return Path(res.stdout.strip())
+    return None
+
+
+def _find_posix_llvm_lib(clang, major, deps, env):
+    dirs = []
+    libdir = _llvm_config_path(clang, major, '--libdir', env)
+    if libdir:
+        dirs.append(libdir)
+    dirs.extend([clang.parent.parent / 'lib', clang.parent.parent / 'lib64'])
+    if deps:
+        dirs.append(deps / 'lib')
+    seen = set()
+    for d in dirs:
+        try:
+            key = d.resolve()
+        except OSError:
+            continue
+        if key in seen or not d.is_dir():
+            continue
+        seen.add(key)
+        if sys.platform == 'darwin':
+            names = [d / 'libLLVM.dylib']
+        else:
+            names = [d / f'libLLVM-{major}.so', d / f'libLLVM.so.{major}']
+            names.extend(sorted(d.glob(f'libLLVM.so.{major}.*')))
+            names.append(d / 'libLLVM.so')
+        for lib in names:
+            if lib.is_file():
+                return lib
+    return None
+
+
 def prepare_hostmark(gen, clang, out, *, deps=None, llvm_include=None, env=None, game_sources=()):
-    """Validate a marked Windows lift and find the compiler's LLVM C API for Ninja."""
-    abi = gen / 'rt_abi.h'
+    """Validate a marked lift and find the compiler's LLVM C API for Ninja."""
+    clang = Path(clang)
+    out = Path(out)
+    deps = Path(deps) if deps else None
+    abi = Path(gen) / 'rt_abi.h'
     if not abi.is_file() or not re.search(r'^#define RT_SOFT_WATCH_MARKS 1\b',
                                          abi.read_text(encoding='utf-8'), re.M):
         raise ValueError('software write watch needs a compatible lift; regenerate with dirty_marks = true, '
@@ -184,16 +232,31 @@ def prepare_hostmark(gen, clang, out, *, deps=None, llvm_include=None, env=None,
     major = version.stdout.strip().partition('.')[0]
     if version.returncode or not major.isdigit():
         raise ValueError(f'cannot determine the LLVM version of {clang}')
-    dll = clang.parent / f'libLLVM-{major}.dll'
-    if not dll.is_file():
-        raise ValueError(f'{dll} not found; hostmark needs the LLVM DLL matching {clang.name}')
-    candidates = [llvm_include.resolve()] if llvm_include else [clang.parent.parent / 'include']
+    if os.name == 'nt':
+        dll = clang.parent / f'libLLVM-{major}.dll'
+        if not dll.is_file():
+            raise ValueError(f'{dll} not found; hostmark needs the LLVM DLL matching {clang.name}')
+        marker = out / 'hostmark.exe'
+        inc_candidates = [Path(llvm_include).resolve()] if llvm_include else [clang.parent.parent / 'include']
+    else:
+        dll = _find_posix_llvm_lib(clang, major, deps, env)
+        if dll is None:
+            raise ValueError(f'LLVM {major} shared library not found; hostmark needs libLLVM matching {clang.name}')
+        marker = out / 'hostmark'
+        if llvm_include:
+            inc_candidates = [Path(llvm_include).resolve()]
+        else:
+            inc_candidates = []
+            cfg_inc = _llvm_config_path(clang, major, '--includedir', env)
+            if cfg_inc:
+                inc_candidates.append(cfg_inc)
+            inc_candidates.append(clang.parent.parent / 'include')
     if not llvm_include and deps:
-        candidates.append(deps / 'include')
+        inc_candidates.append(deps / 'include')
     headers = ('Core.h', 'BitReader.h', 'BitWriter.h', 'Target.h')
-    for include in candidates:
+    for include in inc_candidates:
         if all((include / 'llvm-c' / name).is_file() for name in headers):
-            return HostMarkBuild(clang, include, dll, out / 'hostmark.exe',
+            return HostMarkBuild(clang, include, dll, marker,
                                  frozenset(Path(source).resolve() for source in game_sources))
     raise ValueError(f'LLVM {major} C headers not found; provide the matching LLVM include folder')
 

@@ -102,8 +102,12 @@ static void load(void) {
     plat_cpu_load(l, &tot, &proc, &temp);
     T_CHECK(tot == -1 && proc == -1);   // the first call has nothing to compare with
     for (volatile int i = 0; i < 20000000; i++) {}
-    plat_sleep_ms(20);
-    plat_cpu_load(l, &tot, &proc, &temp);
+    // macOS rate-limits the host's tick counters: after a few reads they stand still for about a second, and a load
+    // over no ticks is -1
+    for (int i = 0; i < 40 && tot < 0; i++) {
+        plat_sleep_ms(50);
+        plat_cpu_load(l, &tot, &proc, &temp);
+    }
     T_CHECK(tot >= 0 && tot <= 100.5f && proc >= 0);
     plat_gpu_load(l, &gpu, &vram);
     T_CHECK(gpu == -1 && vram == -1);

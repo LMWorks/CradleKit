@@ -179,11 +179,16 @@ static void compact(CapJournal *j) {
         if (it->second->dead) it = j->keys.erase(it);
         else ++it;
     size_t k = 0;
-    for (CapJEntry *e : j->order)
-        if (e->dead) delete e;
-        else j->order[k++] = e;
-    j->order.resize(k);
     j->ndead = 0;
+    for (CapJEntry *e : j->order) {
+        if (e->dead && !e->running) {
+            delete e;
+            continue;
+        }
+        j->ndead += e->dead;   // its call still runs on another thread: a later compact() frees it
+        j->order[k++] = e;
+    }
+    j->order.resize(k);
 }
 
 static void add_ref(CapJournal *j, CapJEntry *e, uint32_t id) {
@@ -366,7 +371,7 @@ CapJEntry *cap_journal_call(CapJournal *j, uint32_t sig, const CgCapRegs *r, con
             key = setter_key(s, r, in, nin, obj, sig, epoch), exact = 1;
     }
     CapJEntry *e = new CapJEntry;
-    e->seq = seq, e->parent = parent, e->ret = 0, e->sig = sig, e->tid = tid, e->depth = depth, e->dead = 0;
+    e->seq = seq, e->parent = parent, e->ret = 0, e->sig = sig, e->tid = tid, e->depth = depth, e->dead = 0, e->running = 1;
     e->regs = *r;
     e->epoch = epoch, e->key = key;
     size_t total = 0;
@@ -429,7 +434,7 @@ CapJEntry *cap_journal_call(CapJournal *j, uint32_t sig, const CgCapRegs *r, con
 }
 
 void cap_journal_ret(CapJournal *j, CapJEntry *e, uint32_t sig, const CgCapRegs *before, uint64_t x0) {
-    if (e) e->ret = x0;
+    if (e) e->ret = x0, e->running = 0;
     const CapSig *s = cap_sig(sig);
     if (!s || !(s->p->flags & CG_CAP_F_ENDREC)) return;
     auto rt = j->cur_rec.find(before->x[0]);

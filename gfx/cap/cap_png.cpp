@@ -104,7 +104,7 @@ void chunk(std::vector<uint8_t> &png, const char *type, const uint8_t *data, siz
 }   // namespace
 
 int cap_png_encode(const CgCapImage *img, uint8_t **out, size_t *n) {
-    if (!img || !img->pixels || !img->width || !img->height || img->stride < img->width * 4) return 0;
+    if (!img || !img->pixels || !img->width || !img->height || !cap_image_fits(img)) return 0;
     int bgra = img->format == CG_CAP_IMG_BGRA8;
     size_t row = (size_t)img->width * 3 + 1;
     std::vector<uint8_t> raw(row * img->height);
@@ -146,7 +146,9 @@ int cg_cap_png_write(const char *path, const CgCapImage *img) {
 
 int cg_cap_image_diff(const CgCapImage *a, const CgCapImage *b, int threshold, CgCapDiff *d) {
     memset(d, 0, sizeof *d);
-    if (!a || !b || !a->pixels || !b->pixels || a->width != b->width || a->height != b->height) return 0;
+    if (!a || !b || !a->pixels || !b->pixels || a->width != b->width || a->height != b->height ||
+        !cap_image_fits(a) || !cap_image_fits(b))
+        return 0;
     int sa = a->format == CG_CAP_IMG_BGRA8, sb = b->format == CG_CAP_IMG_BGRA8;
     uint64_t sum = 0;
     for (uint32_t y = 0; y < a->height; y++) {

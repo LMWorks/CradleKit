@@ -153,8 +153,16 @@ bool load(Input& in, std::vector<Stage>& stages, size_t index, std::string& err)
         if (csize < 0xc0) return;
         Stage s;
         s.input = index, s.name = std::move(name), s.control = ctl, s.code = code, s.code_size = bytes;
-        // (NVN 2: at most its control section's size; NVN 1: 0, its own length (CgShaderCode.control_size))
-        s.control_size = nvn2_control(ctl) ? std::min<uint32_t>(csize, cg_shader_nvn2_control_size(ctl)) : 0;
+        // (NVN 2: at most its control section's size; NVN 1: 0, its own length (CgShaderCode.control_size), or the
+        // bytes there are when they are fewer: the translator refuses a section too short)
+        if (nvn2_control(ctl)) {
+            s.control_size = std::min<uint32_t>(csize, cg_shader_nvn2_control_size(ctl));
+        } else {
+            uint32_t own;
+            std::memcpy(&own, ctl + 0x20, 4);
+            if (own < 0x760 || own > CG_SHADER_NVN1_CONTROL_SIZE) own = CG_SHADER_NVN1_CONTROL_SIZE;
+            s.control_size = csize < own ? csize : 0;
+        }
         stages.push_back(s);
     };
     if (is_dir(in.path)) {
@@ -194,10 +202,10 @@ bool load(Input& in, std::vector<Stage>& stages, size_t index, std::string& err)
         for (uint32_t i = 0; i < n; i++) {
             if (at + 12 > b.size()) return err = "DKB seed cut short", false;
             const uint32_t csize = u32_at(b, at + 4), bytes = u32_at(b, at + 8);
-            const size_t ctl = at + 12, code = ctl + ((csize + 3) & ~3u);
+            const size_t ctl = at + 12, code = ctl + ((size_t{csize} + 3) & ~size_t{3});
             if (code + bytes > b.size()) return err = "DKB seed cut short", false;
             add(b.data() + ctl, csize, b.data() + code, bytes, "");
-            at = code + ((bytes + 3) & ~3u);
+            at = code + ((size_t{bytes} + 3) & ~size_t{3});
         }
         in.count = stages.size() - in.first;
         return true;

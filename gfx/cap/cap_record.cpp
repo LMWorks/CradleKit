@@ -22,7 +22,7 @@ constexpr uint32_t MAX_SLOTS = 1536;
 constexpr uint64_t PAGE = PLAT_WIN_PAGE;
 constexpr uint64_t CHUNK_PAGES = 512;                // page hashes are kept per 2 MiB
 constexpr uint32_t BATCH_PAGES = 256;                // pages per PAGES record
-constexpr size_t PREV_MAX = 131072;                  // pages kept for PDELTA (512 MiB)
+constexpr size_t PREV_MAX = CAP_PREV_PAGES;          // pages kept for PDELTA (512 MiB)
 
 struct Slot {
     uint32_t sig;
@@ -571,6 +571,9 @@ uint64_t mem_sync(int full) {
             for (const Run &r : R->runs)
                 if (r.state == PLAT_WIN_COMMITTED && (r.prot & PLAT_WIN_R) && r.addr < x.second && x.first < r.end)
                     n += pages_all(std::max(r.addr, x.first), std::min(r.end, x.second));
+    // The walk below visits these pages again, and another thread may have written one meanwhile: what was recorded of
+    // them goes out first, so that a delta follows the version it is made against.
+    if (!R->scope_new.empty()) flush_mem();
     R->scope_new.clear();
     for (const Run &r : R->runs) {
         if (r.state != PLAT_WIN_COMMITTED || !(r.prot & PLAT_WIN_R)) continue;

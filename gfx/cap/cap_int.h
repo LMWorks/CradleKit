@@ -115,6 +115,7 @@ typedef struct { uint64_t addr, len; uint32_t state, prot; } CapRRegion;
 typedef struct { uint64_t addr; uint32_t npages, pad; uint64_t first_blob; } CapRPages;   // + npages * 4096
 // CAP_R_PDELTA: a CapRPages head (first_blob 0) + npages * 4096 bytes, each page XOR the last version of that page the
 // file holds since the capture's frames began (PAGES, REFS, ZERO or PDELTA after JOURNAL end and the GPU state)
+#define CAP_PREV_PAGES 131072u   // page versions the recorder keeps for them (512 MiB): only those pages get deltas
 typedef struct { uint64_t addr, blob; } CapRRef;                                  // CAP_R_REFS: u64 n, then n of these
 typedef struct { uint64_t addr, len; } CapRZero;
 typedef struct { uint64_t addr, size; uint32_t type, kind; } CapRLive;            // CAP_R_LIVE: u64 n, then these
@@ -238,6 +239,11 @@ int cap_mem_region(uint64_t addr, uint64_t len, uint32_t state, uint32_t prot);
 
 // ---- PNG and images (cap_png.cpp)
 int cap_png_encode(const CgCapImage *img, uint8_t **out, size_t *n);   // malloc'd
+#define CAP_MAX_IMAGE 16384u   // a larger width or height is refused
+// The size is in range and a row fits its stride (the fields may come from a file).
+static inline int cap_image_fits(const CgCapImage *img) {
+    return img->width <= CAP_MAX_IMAGE && img->height <= CAP_MAX_IMAGE && (uint64_t)img->width * 4 <= img->stride;
+}
 
 // ---- misc
 uint64_t cap_now_ns(void);

@@ -91,6 +91,9 @@ struct CgCapReplay {
     int delta_on = 0;
     std::unordered_map<uint64_t, uint32_t> prev;
     std::vector<uint8_t> prev_mem;
+    // past CAP_PREV_PAGES kept pages, only where a page's last version is, by page of the guest memory (LATE_PAGES per
+    // element, made when used): 0 none, 1 zeros, else its blob + 2
+    std::vector<std::vector<uint32_t>> late;
 };
 
 namespace {
@@ -395,7 +398,40 @@ void exec_ret(CgCapReplay *r, const uint8_t *p, uint32_t len) {
     }
 }
 
-// The file's last version of the page at a (PDELTA's base), made when missing.
+// The bytes of page blob id, read back from the file; NULL with the error set.
+const uint8_t *blob_page(CgCapReplay *r, uint64_t id) {
+    if (id >= r->blobs.size()) {
+        fail(r, "a page refers to blob %llu of %llu", id, r->blobs.size());
+        return nullptr;
+    }
+    const Blob &b = r->blobs[id];
+    uint32_t blen = 0;
+    const uint8_t *bp = cap_r_at(r->rd, b.chunk_off, b.rec_off, &blen);
+    if (!bp || blen < sizeof(CapRPages) + (uint64_t)(b.idx + 1) * PLAT_WIN_PAGE) {
+        snprintf(r->err, sizeof r->err, "cannot read page blob %llu: %s", (unsigned long long)id,
+                 cap_r_error(r->rd) ? cap_r_error(r->rd) : "?");
+        return nullptr;
+    }
+    return bp + sizeof(CapRPages) + (size_t)b.idx * PLAT_WIN_PAGE;
+}
+
+constexpr uint64_t LATE_PAGES = 4096;
+// Where the last version of the page at a is noted (late); NULL outside the guest memory, or when not made yet.
+uint32_t *late_slot(CgCapReplay *r, uint64_t a, int make) {
+    if (a < cap_m_base() || a - cap_m_base() >= cap_m_size()) return nullptr;
+    uint64_t i = (a - cap_m_base()) / PLAT_WIN_PAGE, c = i / LATE_PAGES;
+    if (c >= r->late.size()) {
+        if (!make) return nullptr;
+        r->late.resize(c + 1);
+    }
+    if (r->late[c].empty()) {
+        if (!make) return nullptr;
+        r->late[c].resize(LATE_PAGES);
+    }
+    return &r->late[c][i % LATE_PAGES];
+}
+
+// The kept version of the page at a (PDELTA's base), made when missing.
 uint8_t *prev_page(CgCapReplay *r, uint64_t a) {
     auto it = r->prev.find(a);
     uint32_t slot;
@@ -408,11 +444,32 @@ uint8_t *prev_page(CgCapReplay *r, uint64_t a) {
     }
     return &r->prev_mem[(size_t)slot * PLAT_WIN_PAGE];
 }
-void keep_page(CgCapReplay *r, uint64_t a, const uint8_t *src) {
+// The file's version of the page at a is now src, blob id (NULL: zeros). The first CAP_PREV_PAGES pages are kept whole,
+// of the others only where to find them. Refusing them as the recorder does would lose some of its bases: a sync's
+// records are not in the order it chose its pages in.
+void keep_page(CgCapReplay *r, uint64_t a, const uint8_t *src, uint64_t id) {
     if (!r->delta_on) return;
+    if (r->prev.size() >= CAP_PREV_PAGES && !r->prev.count(a)) {
+        if (uint32_t *l = late_slot(r, a, 1)) *l = src ? (uint32_t)(id + 2) : 1;
+        return;
+    }
     uint8_t *p = prev_page(r, a);
     if (src) memcpy(p, src, PLAT_WIN_PAGE);
     else memset(p, 0, PLAT_WIN_PAGE);
+}
+// The version of the page at a that a delta applies to; NULL when the file gave none (or with the error set). The
+// recorder makes deltas of at most CAP_PREV_PAGES pages, so no capture of its needs more than that many late ones.
+uint8_t *delta_base(CgCapReplay *r, uint64_t a) {
+    if (!r->delta_on) return nullptr;
+    if (r->prev.count(a)) return prev_page(r, a);
+    const uint32_t *l = late_slot(r, a, 0);
+    if (!l || !*l || r->prev.size() >= 2 * (size_t)CAP_PREV_PAGES) return nullptr;
+    const uint8_t *src = nullptr;
+    if (*l > 1 && !(src = blob_page(r, *l - 2))) return nullptr;
+    uint8_t *p = prev_page(r, a);
+    if (src) memcpy(p, src, PLAT_WIN_PAGE);
+    else memset(p, 0, PLAT_WIN_PAGE);
+    return p;
 }
 
 // Records that only change replay state; 1 handled, 0 not this kind, -1 error.
@@ -472,12 +529,13 @@ int exec_state(CgCapReplay *r, const Item &it) {
         if (len < sizeof h) return fail(r, "damaged PAGES record");
         memcpy(&h, p, sizeof h);
         if ((uint64_t)h.npages * PLAT_WIN_PAGE + sizeof h > len) return fail(r, "damaged PAGES record (%llu pages)", h.npages);
+        if (h.addr % PLAT_WIN_PAGE) return fail(r, "damaged PAGES record (page at %#llx)", h.addr);
         if (h.first_blob != r->blobs.size()) return fail(r, "page blobs out of order (%llu, expected %llu)", h.first_blob, r->blobs.size());
         for (uint32_t i = 0; i < h.npages; i++) {
             r->blobs.push_back(Blob{it.chunk_off, it.rec_off, i});
             cap_mem_restore(r->track, h.addr + (uint64_t)i * PLAT_WIN_PAGE, p + sizeof h + (size_t)i * PLAT_WIN_PAGE,
                             PLAT_WIN_PAGE, 0);
-            keep_page(r, h.addr + (uint64_t)i * PLAT_WIN_PAGE, p + sizeof h + (size_t)i * PLAT_WIN_PAGE);
+            keep_page(r, h.addr + (uint64_t)i * PLAT_WIN_PAGE, p + sizeof h + (size_t)i * PLAT_WIN_PAGE, h.first_blob + i);
         }
         r->fs.mem_bytes += (uint64_t)h.npages * PLAT_WIN_PAGE;
         r->st.mem_bytes += (uint64_t)h.npages * PLAT_WIN_PAGE;
@@ -491,17 +549,11 @@ int exec_state(CgCapReplay *r, const Item &it) {
         for (uint64_t i = 0; i < n; i++) {
             CapRRef ref;
             memcpy(&ref, p + 8 + i * sizeof ref, sizeof ref);
-            if (ref.blob >= r->blobs.size()) return fail(r, "a page refers to blob %llu of %llu", ref.blob, r->blobs.size());
-            const Blob &b = r->blobs[ref.blob];
-            uint32_t blen = 0;
-            const uint8_t *bp = cap_r_at(r->rd, b.chunk_off, b.rec_off, &blen);
-            if (!bp || blen < sizeof(CapRPages) + (uint64_t)(b.idx + 1) * PLAT_WIN_PAGE) {
-                snprintf(r->err, sizeof r->err, "cannot read page blob %llu: %s", (unsigned long long)ref.blob,
-                         cap_r_error(r->rd) ? cap_r_error(r->rd) : "?");
-                return -1;
-            }
-            cap_mem_restore(r->track, ref.addr, bp + sizeof(CapRPages) + (size_t)b.idx * PLAT_WIN_PAGE, PLAT_WIN_PAGE, 0);
-            keep_page(r, ref.addr, bp + sizeof(CapRPages) + (size_t)b.idx * PLAT_WIN_PAGE);
+            if (ref.addr % PLAT_WIN_PAGE) return fail(r, "damaged REFS record (page at %#llx)", ref.addr);
+            const uint8_t *bp = blob_page(r, ref.blob);
+            if (!bp) return -1;
+            cap_mem_restore(r->track, ref.addr, bp, PLAT_WIN_PAGE, 0);
+            keep_page(r, ref.addr, bp, ref.blob);
             r->fs.mem_bytes += PLAT_WIN_PAGE, r->st.mem_bytes += PLAT_WIN_PAGE;
         }
         return 1;
@@ -510,11 +562,12 @@ int exec_state(CgCapReplay *r, const Item &it) {
         CapRZero z;
         if (len < sizeof z) return fail(r, "damaged ZERO record");
         memcpy(&z, p, sizeof z);
-        if (z.len > cap_m_size() || z.addr < cap_m_base() || z.addr - cap_m_base() > cap_m_size() - z.len)
+        if (z.len > cap_m_size() || z.addr < cap_m_base() || z.addr - cap_m_base() > cap_m_size() - z.len ||
+            z.addr % PLAT_WIN_PAGE || z.len % PLAT_WIN_PAGE)
             return fail(r, "damaged ZERO record (%#llx+%#llx)", z.addr, z.len);
         cap_mem_restore(r->track, z.addr, nullptr, z.len, 1);
         for (uint64_t a = 0; r->delta_on && a < z.len; a += PLAT_WIN_PAGE) {
-            keep_page(r, z.addr + a, nullptr);
+            keep_page(r, z.addr + a, nullptr, 0);
             if (z.len - a <= PLAT_WIN_PAGE) break;
         }
         return 1;
@@ -524,10 +577,11 @@ int exec_state(CgCapReplay *r, const Item &it) {
         if (len < sizeof h) return fail(r, "damaged PDELTA record");
         memcpy(&h, p, sizeof h);
         if ((uint64_t)h.npages * PLAT_WIN_PAGE + sizeof h > len) return fail(r, "damaged PDELTA record (%llu pages)", h.npages);
+        if (h.addr % PLAT_WIN_PAGE) return fail(r, "damaged PDELTA record (page at %#llx)", h.addr);
         for (uint32_t i = 0; i < h.npages; i++) {
             uint64_t a = h.addr + (uint64_t)i * PLAT_WIN_PAGE;
-            if (!r->delta_on || !r->prev.count(a)) return fail(r, "a page delta at %#llx has no page to apply to", a);
-            uint8_t *base = prev_page(r, a);
+            uint8_t *base = delta_base(r, a);
+            if (!base) return r->err[0] ? -1 : fail(r, "a page delta at %#llx has no page to apply to", a);
             const uint8_t *d = p + sizeof h + (size_t)i * PLAT_WIN_PAGE;
             for (size_t k = 0; k < PLAT_WIN_PAGE; k++) base[k] ^= d[k];
             cap_mem_restore(r->track, a, base, PLAT_WIN_PAGE, 0);
@@ -683,6 +737,7 @@ void finish_image(CgCapReplay *r, const Item &it) {
     CgCapImage a = {r->img_w, r->img_h, r->img_w * 4, CG_CAP_IMG_RGBA8, r->image.data()};
     std::vector<uint8_t> orig;
     CgCapImage b = {h.width, h.height, h.stride, h.format, it.data.data() + sizeof h};
+    if (!cap_image_fits(&b)) return;
     if (h.format == CG_CAP_IMG_BGRA8) {
         orig.assign(it.data.begin() + sizeof h, it.data.end());
         for (size_t i = 0; i + 3 < orig.size(); i += 4) {
@@ -763,7 +818,9 @@ void pt_run(Pt *pt, uint64_t i) {
     while (pt->prefix < x.wait) plat_cond_wait(&pt->c, &pt->m);
     plat_mutex_unlock(&pt->m);
     CgCapReplay *r = pt->r;
-    if (x.it.type == CAP_R_CALL) {
+    // Only serial items set the error, and this item waited for those before it: after one, nothing more runs.
+    if (r->err[0]) {
+    } else if (x.it.type == CAP_R_CALL) {
         exec_call(r, x.it, pt->fast);
     } else if (x.it.type == CAP_R_RET) {
         plat_mutex_lock(&r->lock);
@@ -977,7 +1034,7 @@ static int replay_frame_pt(CgCapReplay *r, CgCapFrameStats *st, int fast) {
     r->pt_mode = 0;
     for (Item &im : images)
         if (!fast) finish_image(r, im);
-    return got;
+    return r->err[0] ? -1 : got;
 }
 
 void cg_cap_replay_stats(CgCapReplay *r, CgCapReplayStats *s) { *s = r->st; }

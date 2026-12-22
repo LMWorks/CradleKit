@@ -78,8 +78,9 @@ before each sync call it stores the pages whose 128-bit hash changed. Which page
 Pages are read with `plat_win_read` (an untouched first-touch page reads zero and stays untouched), 64 at a time.
 A page whose bytes were stored before goes as a reference to that blob (`REFS`), across the snapshot and the frames;
 zero pages as runs (`ZERO`, no bytes); once the frames run, a page stored before that changes again goes as its XOR
-with the version the file holds (`PDELTA`: the uniform and vertex pages a game rewrites differ in a few bytes; up to
-512 MiB of such versions are kept, on both sides).
+with the version the file holds (`PDELTA`: the uniform and vertex pages a game rewrites differ in a few bytes; the
+recorder keeps up to 512 MiB of such versions; the replay keeps as much, and of further pages only where the file has
+their last version, read back when a delta needs it).
 
 NVN objects live in guest memory but their bytes are each renderer's private representation, often holding host
 pointers; memory handed to the driver (command, control, queue memory) is the driver's. `cap_track.cpp` follows them

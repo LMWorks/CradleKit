@@ -20,7 +20,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-FN = re.compile(rb'(?:^|\n)(?:static )?void (f_[0-9a-f]+)\(Cpu \*c\) \{')
+# A function's definition under either convention (options.abi)
+FN = re.compile(rb'(?:^|\n)(?:(?:static )?void (f_[0-9a-f]+)\(Cpu \*c\)|RT_PIN_FN\((f_[0-9a-f]+)\)) \{')
 VOLATILE = {'timings', 'seconds', 'chunks_written', 'stale_chunks_removed', 'profile', 'options'}
 LIFT_STAMP = Path('lift-stamp.json')
 
@@ -53,7 +54,7 @@ def functions(moddir):
             if i:   # the first part is the header and prototypes
                 m = FN.search(part)
                 if m:
-                    out[m.group(1).decode()] = (hashlib.sha256(part).digest(), p, off, len(part))
+                    out[(m.group(1) or m.group(2)).decode()] = (hashlib.sha256(part).digest(), p, off, len(part))
             off += len(part) + 2
     return out
 

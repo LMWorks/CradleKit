@@ -33,7 +33,7 @@ def main() -> int:
 
     nso = Nso(str(path))
     img = nso.image
-    t_off, _, t_size = nso.text
+    t_off, t_size = nso.text
     if len(args.spans) % 2:
         args.spans.append(hex(int(args.spans[-1], 16) + 0x40))
     for i in range(0, len(args.spans), 2):
@@ -42,7 +42,7 @@ def main() -> int:
         end = min(end, t_size)
         for a in range(start, end, 4):
             w = int.from_bytes(img[t_off + a:t_off + a + 4], 'little')
-            print(f'main+{a:#x} {w:08x}')
+            print(f'{args.module}+{a:#x} {w:08x}')
     return 0
 
 

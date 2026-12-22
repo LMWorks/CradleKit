@@ -10,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 
+import equiv  # noqa: E402
 import sample  # noqa: E402
 import self_loops  # noqa: E402
 
@@ -69,6 +70,18 @@ class SelfLoops(unittest.TestCase):
         self.assertEqual(self.host, {'f_10': 6, 'f_30': 2})
         self.assertEqual(dict(self.guest), {'f_10': 1})
         self.assertEqual(self_loops.extras(self.host, self.guest), {'f_10': 5, 'f_30': 2})
+
+    def test_pinned(self):
+        # options.abi = 'pinned'; the loop is in the static fb_ of the second function
+        gen = self.work / 'pinned'
+        (gen / 'main').mkdir(parents=True)
+        loop = 'L_10:;\n    goto L_10;\n}\n'
+        (gen / 'main' / 'main_0000.c').write_text(
+            '// header\n\nRT_PIN_FN(f_10) {\n' + loop
+            + '\nstatic RT_PIN_FN(fb_20);\nRT_PIN_FN(f_20) {\n}\nstatic RT_PIN_FN(fb_20) {\n' + loop)
+        self.assertEqual(dict(self_loops.guest_counts(gen)), {'f_10': 1, 'f_20': 1})
+        self.assertEqual(self_loops.host_name('_fb_20.cold'), 'f_20')
+        self.assertEqual(sorted(equiv.functions(gen / 'main')), ['f_10', 'f_20'])
 
     def test_baseline(self):
         extra = self_loops.extras(self.host, self.guest)

@@ -83,10 +83,30 @@ PAGE = 0x1000
 # DKB's runtime/patches.c rt_guard_ptr, rt_guard_vcall, rt_guard_edge, rt_guard_load
 GUARD_KINDS = ('ptr', 'vcall', 'edge', 'load', 'positive32')
 REG = re.compile(r'x([0-9]|[12][0-9]|30)')
+# What header_text writes into patches.h as C text
+SET_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*')
+ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+MODULE_NAME = re.compile(r'[A-Za-z0-9_]+')
 
 
 class PatchError(ValueError):
     pass
+
+
+def _check_set(where, name, env):
+    if not isinstance(name, str) or not SET_NAME.fullmatch(name):
+        raise PatchError(f'{where}: invalid set name {name!r}')
+    if not isinstance(env, str) or not ENV_NAME.fullmatch(env):
+        raise PatchError(f'{where}: invalid env switch {env!r}')
+
+
+def _replacement(where, w):
+    """A replacement word of a site: an instruction word, or ('page', register) for @page:x<n>."""
+    if isinstance(w, str) and w.startswith('@page:'):
+        if not REG.fullmatch(w[6:]):
+            raise PatchError(f'{where}: {w!r}: the page register must be x0 to x30')
+        return 'page', int(w[7:])
+    return int(w, 16)
 
 
 def adrp(pc, target, rd):
@@ -152,6 +172,7 @@ def load(path, mods):
         if f[0] == 'set' and len(f) == 4:
             if f[1] in index:
                 raise PatchError(f'{where}: set {f[1]} defined twice')
+            _check_set(where, f[1], f[2])
             index[f[1]] = len(sets)
             sets.append((f[1], f[2], int(f[3])))
         elif f[0] == 'site' and len(f) >= 6:
@@ -160,12 +181,7 @@ def load(path, mods):
             if f[2] not in bases:
                 raise PatchError(f'{where}: module {f[2]} not in the layout')
             off, orig = int(f[3], 16), int(f[4], 16)
-            repl = []
-            for w in f[5:]:
-                if w.startswith('@page:x'):
-                    repl.append(('page', int(w[7:])))
-                else:
-                    repl.append(int(w, 16))
+            repl = [_replacement(where, w) for w in f[5:]]
             mod = sites.setdefault(f[2], {})
             if off in mod:
                 raise PatchError(f'{where}: {f[2]}+{off:#x} patched twice')
@@ -381,6 +397,7 @@ def load_mods(table, mods_dir, bases, env_prefix='ORBITALS_'):
                 for k in ("set", "env", "module", "off", "words"):
                     if k not in sp:
                         raise PatchError(f'{where}: span misses "{k}"')
+                _check_set(where, sp["set"], sp["env"])
                 if not sp["env"].startswith(env_prefix):
                     raise PatchError(f'{where}: env switch {sp["env"]} needs its {env_prefix} prefix')
                 if sp["set"] in index:
@@ -415,6 +432,7 @@ def load_mods(table, mods_dir, bases, env_prefix='ORBITALS_'):
             for k in ("set", "env", "module", "off", "orig", "repl"):
                 if k not in st:
                     raise PatchError(f'{where}: site misses "{k}"')
+            _check_set(where, st["set"], st["env"])
             if not st["env"].startswith(env_prefix):
                 raise PatchError(f'{where}: env switch {st["env"]} needs its {env_prefix} prefix')
             if st["set"] in index:
@@ -427,9 +445,9 @@ def load_mods(table, mods_dir, bases, env_prefix='ORBITALS_'):
                 raise PatchError(f'{where}: module {st["module"]} not in the layout')
             try:
                 off, orig = int(st["off"], 16), int(st["orig"], 16)
-                repl = []
-                for w in st["repl"]:
-                    repl.append(("page", int(w[7:])) if isinstance(w, str) and w.startswith("@page:x") else int(w, 16))
+                repl = [_replacement(where, w) for w in st["repl"]]
+            except PatchError:
+                raise
             except ValueError:
                 raise PatchError(f'{where}: site {st["set"]} has non-hex words')
             other = clash(st["module"], off, 1)
@@ -493,6 +511,8 @@ def load_image(table, path):
     owner, out = {}, {}
     for p in json.loads(Path(path).read_text(encoding="utf-8")):
         m, off, data = p["module"], int(p["off"], 16), bytes.fromhex(p["bytes"])
+        if not isinstance(m, str) or not MODULE_NAME.fullmatch(m):
+            raise PatchError(f'{path}: invalid module name {m!r}')
         for a in range(off, off + len(data)):
             other = owner.setdefault((m, a), p.get("mod", "?"))
             if other != p.get("mod", "?"):

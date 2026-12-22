@@ -29,13 +29,15 @@ FUNC = re.compile(r"^[0-9a-f]+ <(.+)>:$")
 INSN = re.compile(r"^\s*([0-9a-f]+):\s+([a-z][a-z0-9.]*)\s+(.*)$")
 TARGET = re.compile(r"(?:0x)?([0-9a-f]+)(?:\s+<[^>]*>)?\s*$")
 BRANCH = re.compile(r"^(?:jmp|j[a-z]{1,3}|b|b\.[a-z]{2}|cbn?z|tbn?z)$")
-C_FUNC = re.compile(r"^void (f_[0-9a-f]+)\(Cpu \*c\) \{")
+# A function's definition under either convention (options.abi); its body may be in the static fb_ after it
+C_FUNC = re.compile(r"^(?:void (f_[0-9a-f]+)\(Cpu \*c\)|RT_PIN_FN\((f_[0-9a-f]+)\)) \{")
 C_LABEL = re.compile(r"^L_([0-9a-f]+):;")
 
 
 def host_name(sym: str) -> str:
-    """The generated function a host symbol belongs to: no Mach-O underscore, no clang suffix (.cold, +0x10)."""
-    return re.sub(r"[+.].*", "", sym).lstrip("_")
+    """The generated function a host symbol belongs to: no Mach-O underscore, no clang suffix (.cold, +0x10), and
+    f_ for its fb_ and fbc_ parts."""
+    return re.sub(r"^fbc?_(?=[0-9a-f]+$)", "f_", re.sub(r"[+.].*", "", sym).lstrip("_"))
 
 
 def host_counts(binary: Path) -> Counter:
@@ -62,7 +64,7 @@ def guest_counts(gen: Path) -> Counter:
         prev = None
         for line in src.read_text().splitlines():
             if m := C_FUNC.match(line):
-                fn = m.group(1)
+                fn = m.group(1) or m.group(2)
             if prev and "if (" not in line and re.search(rf"goto L_{prev};\s*$", line):
                 out[fn] += 1
             m = C_LABEL.match(line)

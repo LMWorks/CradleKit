@@ -9,6 +9,8 @@ from collections import Counter
 from .exefs import read as read_file   # a loose file, or "GAME.nup::exefs/NAME" read in place
 from .lz4block import decompress as lz4_decompress
 
+MAX_IMAGE = 1 << 32   # NSO offsets are 32 bits and ADRP reaches 4 GiB: a larger image cannot be a module
+LZ4_MAX_RATIO = 255   # one LZ4 length byte adds at most 255 bytes
 ZBIC = 0x80   # NSO flags: compressed segments are ZBIC, not LZ4 (Grapnel nx2/zbic.py, nx2/unpack.py)
 
 
@@ -37,12 +39,20 @@ class Nso:
         assert raw[:4] == b'NSO0', path
         flags = struct.unpack_from('<I', raw, 0xC)[0]
         self.build_id = raw[0x40:0x60].rstrip(b'\0').hex()
-        segs = []
+        self.bss_size = struct.unpack_from('<I', raw, 0x3C)[0]
+        segs, end = [], 0
         for i in range(3):
             file_off, mem_off, dec_size = struct.unpack_from('<III', raw, 0x10 + i * 0x10)
             comp_size = struct.unpack_from('<I', raw, 0x60 + i * 4)[0]
             data = raw[file_off:file_off + comp_size]
+            if mem_off < end:
+                raise ValueError(f'{path}: segment {i} at {mem_off:#x} overlaps the one before it')
+            end = mem_off + dec_size
+            if end + self.bss_size > MAX_IMAGE:
+                raise ValueError(f'{path}: segment {i} ends at {end:#x}, past the largest module image')
             if flags & (1 << i):
+                if not flags & ZBIC and dec_size > len(data) * LZ4_MAX_RATIO:
+                    raise ValueError(f'{path}: segment {i} cannot hold the {dec_size} bytes its header says')
                 # flags bit 7: the segments are ZBIC (firmware 22.0.0+'s zstd variant: OoT's main), else LZ4
                 data = zbic_decompress(data, dec_size, path) if flags & ZBIC else lz4_decompress(data, dec_size)
             if len(data) != dec_size:
@@ -50,12 +60,10 @@ class Nso:
             if flags & (8 << i) and hashlib.sha256(data).digest() != raw[0xA0 + 0x20 * i:0xC0 + 0x20 * i]:
                 raise ValueError(f'{path}: segment {i} does not match its SHA-256')
             segs.append((mem_off, data))
-        self.bss_size = struct.unpack_from('<I', raw, 0x3C)[0]
         self.text = (segs[0][0], len(segs[0][1]))
         self.rodata = (segs[1][0], len(segs[1][1]))
         self.data = (segs[2][0], len(segs[2][1]))
-        end = segs[2][0] + len(segs[2][1]) + self.bss_size
-        self.size = (end + 0xFFF) & ~0xFFF
+        self.size = (end + self.bss_size + 0xFFF) & ~0xFFF
         img = bytearray(self.size)
         for off, d in segs:
             img[off:off + len(d)] = d

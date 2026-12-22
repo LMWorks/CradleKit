@@ -352,6 +352,8 @@ static inline __attribute__((always_inline)) void rt_outline_plain_mark(uint64_t
 #define ST64(a, v) (*(u64u *)RT_HOST(a) = (uint64_t)(v))
 
 // ---- exclusive monitor
+// LDAR and LDAXR (lda*, ldx*) are seq_cst loads: ARM keeps an earlier STLR before them (RCsc), while clang compiles an
+// acquire load to LDAPR (RCpc) where the CPU has it, which may pass an earlier STLR. On x86-64 both are a plain mov.
 // A load exclusive remembers the address, the value and the version of the address's 16-byte reservation granule
 // (cpu_excl_ver). A store exclusive succeeds only if no store exclusive to that granule succeeded since, on any thread
 // (the version is unchanged), and the memory still holds the remembered value (compare-and-swap). The version makes
@@ -400,7 +402,7 @@ uint64_t cpu_excl_ver[EXCL_SLOTS] __attribute__((aligned(64)));
     EXCL_STORE(N, T)                                                                       \
     static inline uint64_t ldx##N(Cpu *c, uint64_t a) {                                    \
         c->excl_ver = excl_load_ver(a);                                                    \
-        T v = __atomic_load_n((T *)RT_HOST(a), __ATOMIC_ACQUIRE);                        \
+        T v = __atomic_load_n((T *)RT_HOST(a), __ATOMIC_SEQ_CST);                        \
         c->excl_addr = a;                                                                  \
         c->excl_val = v;                                                                   \
         return v;                                                                          \
@@ -412,7 +414,7 @@ uint64_t cpu_excl_ver[EXCL_SLOTS] __attribute__((aligned(64)));
         return excl_store##N(a, c->excl_ver, c->excl_val, v);                              \
     }                                                                                      \
     static inline uint64_t lda##N(uint64_t a) {                                            \
-        return __atomic_load_n((T *)RT_HOST(a), __ATOMIC_ACQUIRE);                       \
+        return __atomic_load_n((T *)RT_HOST(a), __ATOMIC_SEQ_CST);                       \
     }                                                                                      \
     static inline void stl##N(uint64_t a, uint64_t v) {                                    \
         __atomic_store_n((T *)RT_HOST(a), (T)v, __ATOMIC_RELEASE);                       \
@@ -441,7 +443,7 @@ uint32_t excl_store128(uint64_t a, uint64_t ver, uint64_t old_lo, uint64_t old_h
 #endif
 static inline __uint128_t ldxp128(Cpu *c, uint64_t a) {
     c->excl_ver = excl_load_ver(a);
-    __uint128_t v = __atomic_load_n((__uint128_t *)RT_HOST(a), __ATOMIC_ACQUIRE);
+    __uint128_t v = __atomic_load_n((__uint128_t *)RT_HOST(a), __ATOMIC_SEQ_CST);
     c->excl_addr = a;
     c->excl_val = (uint64_t)v;
     c->excl_val_hi = (uint64_t)(v >> 64);
@@ -457,7 +459,7 @@ static inline uint32_t stxp128(Cpu *c, uint64_t a, uint64_t lo, uint64_t hi) {
         // change and change back (ABA) between the load and the store exclusive goes unseen.
 #define EXCL(N, T)                                                                         \
     static inline uint64_t ldx##N(Cpu *c, uint64_t a) {                                    \
-        T v = __atomic_load_n((T *)RT_HOST(a), __ATOMIC_ACQUIRE);                        \
+        T v = __atomic_load_n((T *)RT_HOST(a), __ATOMIC_SEQ_CST);                        \
         c->excl_addr = a;                                                                  \
         c->excl_val = v;                                                                   \
         return v;                                                                          \
@@ -471,7 +473,7 @@ static inline uint32_t stxp128(Cpu *c, uint64_t a, uint64_t lo, uint64_t hi) {
                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);           \
     }                                                                                      \
     static inline uint64_t lda##N(uint64_t a) {                                            \
-        return __atomic_load_n((T *)RT_HOST(a), __ATOMIC_ACQUIRE);                       \
+        return __atomic_load_n((T *)RT_HOST(a), __ATOMIC_SEQ_CST);                       \
     }                                                                                      \
     static inline void stl##N(uint64_t a, uint64_t v) {                                    \
         __atomic_store_n((T *)RT_HOST(a), (T)v, __ATOMIC_RELEASE);                       \
@@ -481,7 +483,7 @@ EXCL(16, uint16_t)
 EXCL(32, uint32_t)
 EXCL(64, uint64_t)
 static inline __uint128_t ldxp128(Cpu *c, uint64_t a) {
-    __uint128_t v = __atomic_load_n((__uint128_t *)RT_HOST(a), __ATOMIC_ACQUIRE);
+    __uint128_t v = __atomic_load_n((__uint128_t *)RT_HOST(a), __ATOMIC_SEQ_CST);
     c->excl_addr = a;
     c->excl_val = (uint64_t)v;
     c->excl_val_hi = (uint64_t)(v >> 64);

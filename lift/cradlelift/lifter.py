@@ -628,7 +628,10 @@ class Lifter:
         imm7, rt2, rn, rt = sext(bits(w, 15, 7), 7), bits(w, 10, 5), bits(w, 5, 5), bits(w, 0, 5)
         if opc == 3:
             raise Unsupported('pair opc 3')
-        scale = 3 if opc == 2 else 2
+        stgp = opc == 1 and not L   # STGP: a pair of X registers, offset in 16-byte granules; no MTE, as in stg()
+        if stgp and mode == 0:
+            raise Unsupported('pair opc 1 without a mode')
+        scale = 4 if stgp else 3 if opc == 2 else 2
         off = imm7 << scale
         base = XS(rn)
         post = mode == 1
@@ -643,7 +646,7 @@ class Lifter:
                 la, lb = Load(8 * n, ea), Load(8 * n, Bin('+', ea, dec(n)))
             lines.append(Decl('uint64_t', [(a, la), (b, lb)]))
         else:
-            if opc == 2:
+            if opc == 2 or stgp:
                 lines += [guard_store(self.mark(ea, 16, rn), Store(64, ea, X(rt)), Store(64, Bin('+', ea, dec(8)), X(rt2)))]
             else:
                 lines += [guard_store(self.mark(ea, 8, rn), Store(32, ea, W(rt)), Store(32, Bin('+', ea, dec(4)), W(rt2)))]

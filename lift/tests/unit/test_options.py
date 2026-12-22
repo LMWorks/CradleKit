@@ -115,6 +115,12 @@ class Emitted(unittest.TestCase):
         with self.assertRaises(Exception):
             Lifter(0, 'c', Options(pac_branches='ret')).lift(self.BRAA, PC)
 
+    def test_stgp(self):
+        # stgp x0, x1, [sp, #32] and [sp, #-32]!: two X registers, the offset in 16-byte granules
+        self.assertEqual(lift(0x690107E0).code,
+                         '{ uint64_t ea = c->sp + 32; ST64(ea, c->x[0]); ST64(ea + 8, c->x[1]); }')
+        self.assertIn('ea = c->sp - 32;', lift(0x69BF07E0).code)
+
     def test_mem_base(self):
         # options.mem_base: the accesses the lifter spells itself go through RT_HOST; LD/ST macros add it in rt/cpu.h
         CAS, LDADD, DCZVA = 0xC8A07C41, 0xF8200041, 0xD50B7420   # casal x0, x1, [x2]; ldadd x0, x1, [x2]; dc zva, x0

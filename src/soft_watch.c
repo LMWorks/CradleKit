@@ -96,11 +96,7 @@ static void mark_range(uint64_t a, uint64_t size, uint8_t value) {
 #endif
 }
 
-static void mirror_note_untracked(uint64_t addr, uint64_t size, int on);
-void plat_mark_host_write(const void *dst, uint64_t size) {
-    mirror_note_untracked((uintptr_t)dst, size, 1);
-    mark_range((uintptr_t)dst, size, 1);
-}
+static int mirror_note_untracked(uint64_t addr, uint64_t size, int on);
 void plat_mark_discard(uint64_t addr, uint64_t size) {
     mirror_note_untracked(addr, size, 0);
     mark_range(addr, size, 0);
@@ -387,10 +383,33 @@ static int mirror_valid(uint64_t addr, uint64_t size) {
     return size && addr < PLAT_WIN_DEFAULT_SPAN && size <= PLAT_WIN_DEFAULT_SPAN - addr;
 }
 
-static void mirror_note_untracked(uint64_t addr, uint64_t size, int on) {
-    if (!__atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE) || !mirror_valid(addr, size)) return;
+// Returns whether a page of the range is published.
+static int mirror_note_untracked(uint64_t addr, uint64_t size, int on) {
+    int published = 0;
+    if (!__atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE) || !mirror_valid(addr, size)) return 0;
     for (uint64_t page = addr >> 12, last = (addr + size - 1) >> 12; page <= last; ++page)
-        if (mirror_bit(mirror_gpu, page)) mirror_set(mirror_untracked, page, on);
+        if (mirror_bit(mirror_gpu, page)) mirror_set(mirror_untracked, page, on), published = 1;
+    return published;
+}
+
+void plat_mark_host_write(const void *dst, uint64_t size) {
+    uint64_t addr = (uintptr_t)dst;
+    if (!__atomic_load_n(&plat_mirror_write_bitmap, __ATOMIC_ACQUIRE) || !mirror_valid(addr, size)) {
+        mark_range(addr, size, 1);
+        return;
+    }
+    for (const uint64_t end = addr + size; addr < end;) {
+        const uint64_t left = end - addr, page = 4096 - (addr & 4095), n = left < page ? left : page;
+        const int published = mirror_note_untracked(addr, n, 1);
+        mark_range(addr, n, 1);
+        if (!published) {
+            // A first publication either finds this mark or is found here. It may have missed the mark, and an exact
+            // store can replace it.
+            plat_mirror_store_barrier();
+            if (mirror_note_untracked(addr, n, 1)) mark_range(addr, n, 1);
+        }
+        addr += n;
+    }
 }
 
 void plat_mirror_retry(uint64_t page, uint8_t mark) {

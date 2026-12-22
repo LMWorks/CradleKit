@@ -760,7 +760,7 @@ void plat_crash_hook(void (*fn)(const PlatCrash *c)) {
     crash_fn = fn;
     static volatile LONG done;
     if (InterlockedExchange(&done, 1)) return;   // the handlers once; fn may change
-    HMODULE dbg = LoadLibraryW(L"dbghelp.dll");
+    HMODULE dbg = LoadLibraryExW(L"dbghelp.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     dump_write = dbg ? (MiniDumpWriteDumpFn)(void *)GetProcAddress(dbg, "MiniDumpWriteDump") : NULL;
     prune_crash_dumps();
     AddVectoredExceptionHandler(0, crash_veh);
@@ -777,7 +777,9 @@ void plat_reexec(void) {
     STARTUPINFOW si = {.cb = sizeof si};
     PROCESS_INFORMATION pi;
     wchar_t *cmd = _wcsdup(GetCommandLineW());   // CreateProcessW may write its command line
-    if (!cmd || !CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+    wchar_t exe[WPATH];   // this executable by its path: the command line's first word may name another
+    DWORD len = GetModuleFileNameW(NULL, exe, WPATH);
+    if (!cmd || !len || len >= WPATH || !CreateProcessW(exe, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
         fprintf(stderr, "FATAL: re-running the process failed (error %lu)\n", GetLastError());
         ExitProcess(70);
     }
@@ -796,6 +798,7 @@ int plat_mem_read(uint64_t addr, void *out, size_t n) {
 }
 
 int plat_mem_readable(uint64_t addr, uint64_t n) {
+    if (n > UINT64_MAX - addr) return 0;
     for (uint64_t a = addr, end = addr + n; a < end || a == addr;) {
         MEMORY_BASIC_INFORMATION mbi;
         if (!vm_query(a, &mbi, PLAT_VM_READABLE)) return 0;

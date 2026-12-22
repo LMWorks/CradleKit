@@ -64,7 +64,9 @@ void plat_sleep_ms(uint32_t ms) {
 // bit 31: a writer holds it; bit 30: some thread sleeps on the word; bits 0-29: readers holding it.
 // A thread that cannot take the lock sets the sleeper bit and waits on the futex; every release that finds the bit
 // clears it and wakes all sleepers, which retry (and set it again if they still cannot get in). Readers do not enter
-// while the sleeper bit is set, so a waiting writer is not starved by a stream of readers.
+// while the sleeper bit is set, so a waiting writer is not starved by a stream of readers. The bit goes in the write
+// that frees the lock: another thread may take the lock and free its memory right after, so a release never writes the
+// word again (the wake only names its address).
 
 #define LK_W 0x80000000u
 #define LK_S 0x40000000u
@@ -81,11 +83,6 @@ static inline volatile uint32_t *lk(PlatMutex *m) { return (volatile uint32_t *)
 static void lk_sleep(volatile uint32_t *w, uint32_t s) {
     if (!(s & LK_S) && !__atomic_compare_exchange_n(w, &s, s | LK_S, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
     futex(w, FUTEX_WAIT, s | LK_S, NULL);
-}
-
-static void lk_wake(volatile uint32_t *w) {
-    __atomic_fetch_and(w, ~LK_S, __ATOMIC_RELAXED);
-    futex(w, FUTEX_WAKE, INT_MAX, NULL);
 }
 
 void plat_mutex_init(PlatMutex *m) { m->p = 0; }
@@ -216,9 +213,9 @@ void plat_mutex_lock(PlatMutex *m) { plat_mutex_lock_from(m, (uintptr_t)__builti
 
 void plat_mutex_unlock(PlatMutex *m) {
     volatile uint32_t *w = lk(m);
-    uint32_t s = __atomic_fetch_and(w, ~LK_W, __ATOMIC_RELEASE);
+    uint32_t s = __atomic_fetch_and(w, ~(LK_W | LK_S), __ATOMIC_RELEASE);
     if (lp_on > 0) lh_pop(m, (s & LK_S) != 0);
-    if (s & LK_S) lk_wake(w);
+    if (s & LK_S) futex(w, FUTEX_WAKE, INT_MAX, NULL);
 }
 
 int plat_mutex_trylock_shared(PlatMutex *m) {
@@ -250,8 +247,10 @@ void plat_mutex_lock_shared(PlatMutex *m) {
 
 void plat_mutex_unlock_shared(PlatMutex *m) {
     volatile uint32_t *w = lk(m);
-    uint32_t s = __atomic_sub_fetch(w, 1, __ATOMIC_RELEASE);
-    if (!(s & LK_R) && (s & LK_S)) lk_wake(w);
+    uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED), left;
+    do left = (s & LK_R) == 1 ? 0 : s - 1;   // the last reader clears the sleeper bit too
+    while (!__atomic_compare_exchange_n(w, &s, left, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    if (!left && (s & LK_S)) futex(w, FUTEX_WAKE, INT_MAX, NULL);
 }
 
 // ---- condition variables: a sequence number in the first 32 bits and the count of waiting threads in the second. A

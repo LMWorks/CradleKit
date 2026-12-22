@@ -965,7 +965,8 @@ int plat_open_folder(const char *path);                   // shows the folder in
 int plat_desktop_shortcut(const char *name, const char *exe, const char *dir, char *out, size_t cap);
 
 // ---- dynamic libraries: a library some machines lack (a GPU vendor's), loaded at run time. A bare name is searched
-// in the system directories only. NULL when missing.
+// in the system directories only (macOS: the application's rpaths and the executable's folder first), never in the
+// current directory. NULL when missing.
 void *plat_lib_open(const char *name);
 void *plat_lib_sym(void *lib, const char *name);
 // The process's signal handlers before a library that may install its own crash handler starts (Steam's client at

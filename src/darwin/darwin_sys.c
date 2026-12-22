@@ -431,7 +431,22 @@ int plat_open_folder(const char *path) {
 
 // ---- dynamic libraries
 
-void *plat_lib_open(const char *name) { return dlopen(name, RTLD_NOW | RTLD_LOCAL); }
+// dlopen looks for a bare name in the current directory too, so it only ever gets a path here: a library shipped with
+// the application first (its rpaths, then the executable's folder), then the system's.
+void *plat_lib_open(const char *name) {
+    if (strchr(name, '/')) return dlopen(name, RTLD_NOW | RTLD_LOCAL);
+    char path[PATH_MAX];
+    void *lib = NULL;
+    if (snprintf(path, sizeof path, "@rpath/%s", name) < (int)sizeof path) lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    char *leaf = !lib && plat_exe_path(path, sizeof path) ? strrchr(path, '/') : NULL;
+    if (leaf) {
+        size_t cap = sizeof path - (size_t)(++leaf - path);
+        if (snprintf(leaf, cap, "%s", name) < (int)cap) lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!lib && snprintf(path, sizeof path, "/usr/lib/%s", name) < (int)sizeof path)
+        lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    return lib;
+}
 void *plat_lib_sym(void *lib, const char *name) { return lib ? dlsym(lib, name) : NULL; }
 
 // The faults darwin_mem.c handles and every other signal, so whichever a library takes is given back.

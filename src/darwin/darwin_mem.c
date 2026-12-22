@@ -249,6 +249,8 @@ int plat_mem_commit(uint64_t addr, size_t n) {
     return ok;
 }
 
+static void ww_disarm_locked(uint64_t addr, uint64_t n);
+
 // Whole host pages inside the range get a fresh allocation in one call (VM_FLAGS_OVERWRITE replaces the mapping with
 // no moment in which the range is unmapped and another thread's mapping could land there); the guest pages of the
 // partly covered host pages at the ends keep their neighbours, so they are zeroed in place. vm_lock held.
@@ -262,8 +264,11 @@ static int zero_range(uint64_t addr, uint64_t n) {
         for (uint64_t h = h0; h < h1; h += HPG) wstate[h / PG] &= (uint8_t)~W_REUSABLE;
     }
     if (addr >= h0 && end <= h1) return 1;
-    // The edge host pages: writable for the memset, ps_apply sets their protection back afterwards.
+    // The edge host pages: writable for the memset, ps_apply sets their protection back afterwards. Another thread's
+    // write to a neighbour takes no fault meanwhile, so an armed edge counts its committed pages written first.
     uint64_t e0 = addr & ~(HPG - 1), e1 = (end + HPG - 1) & ~(HPG - 1);
+    if (addr < h0) ww_disarm_locked(e0, HPG);
+    if (end > h1 && h1 >= h0) ww_disarm_locked(e1 - HPG, HPG);
     if (addr < h0 && mach_vm_protect(mach_task_self(), e0, HPG, FALSE, VM_PROT_READ | VM_PROT_WRITE)) return 0;
     if (end > h1 && h1 >= h0 && mach_vm_protect(mach_task_self(), e1 - HPG, HPG, FALSE, VM_PROT_READ | VM_PROT_WRITE))
         return 0;
@@ -650,7 +655,9 @@ int plat_mem_read(uint64_t addr, void *out, size_t n) {
 
 int plat_mem_readable(uint64_t addr, uint64_t n) {
     uint8_t b;
-    uint64_t end = addr + (n ? n : 1);
+    if (!n) n = 1;
+    if (n > UINT64_MAX - addr) return 0;
+    uint64_t end = addr + n;
     for (uint64_t a = addr; a < end; a = (a | (PG - 1)) + 1)
         if (!plat_mem_read(a, &b, 1)) return 0;
     return 1;

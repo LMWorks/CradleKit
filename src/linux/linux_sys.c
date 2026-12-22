@@ -764,13 +764,25 @@ static void desktop_dir(char *out, size_t cap) {
     fclose(f);
 }
 
+// No control characters: a line break would start another key of the entry.
+static int one_line(const char *s) {
+    for (; *s; s++)
+        if ((unsigned char)*s < 0x20 || *s == 0x7f) return 0;
+    return 1;
+}
+
 static int write_desktop_entry(const char *path, const char *name, const char *exe, const char *dir) {
+    // Exec quotes the path (a folder with spaces); a quote or backslash in it would need escaping and is refused
+    if (strpbrk(exe, "\"\\`$") || !one_line(name) || !one_line(exe) || !one_line(dir)) return 0;
     FILE *f = fopen(path, "w");
     if (!f) return 0;
-    // Exec quotes the path (a folder with spaces); a quote or backslash in it would need escaping and is refused
-    int ok = !strpbrk(exe, "\"\\`$") &&
-             fprintf(f, "[Desktop Entry]\nType=Application\nName=%s\nExec=\"%s\"\nPath=%s\nIcon=applications-games\n"
-                        "Terminal=false\nCategories=Game;\n", name, exe, dir) > 0;
+    fprintf(f, "[Desktop Entry]\nType=Application\nName=%s\nExec=\"", name);
+    for (const char *p = exe; *p; p++) {
+        if (*p == '%') fputc('%', f);   // a lone % starts a field code
+        fputc(*p, f);
+    }
+    fprintf(f, "\"\nPath=%s\nIcon=applications-games\nTerminal=false\nCategories=Game;\n", dir);
+    int ok = !ferror(f);
     ok = !fclose(f) && ok;
     if (!ok) unlink(path);
     return ok && !chmod(path, 0755);

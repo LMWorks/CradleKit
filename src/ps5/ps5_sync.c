@@ -106,6 +106,8 @@ void plat_sleep_ms(uint32_t ms) {
 
 // ---- locks: a reader-writer lock in one 32-bit word, zero when free (darwin_sync.c's).
 // bit 31: a writer holds it; bit 30: some thread sleeps on the word; bits 0-29: readers holding it.
+// The write that frees the lock clears bit 30 too: another thread may take the lock and free its memory right after, so
+// a release never writes the word again (the wake only names its address).
 
 #define LK_W 0x80000000u
 #define LK_S 0x40000000u
@@ -148,11 +150,6 @@ static inline __attribute__((always_inline)) void lk_sleep(volatile uint32_t *w,
     if (!(s & LK_S) && !__atomic_compare_exchange_n(w, &s, s | LK_S, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
     if (profile) sync_wait(w, s | LK_S);
     else umtx_wait_raw(w, s | LK_S, NULL);
-}
-
-static void lk_wake(volatile uint32_t *w) {
-    __atomic_fetch_and(w, ~LK_S, __ATOMIC_RELAXED);
-    sync_wake_all(w);
 }
 
 void plat_mutex_init(PlatMutex *m) { m->p = 0; }
@@ -257,9 +254,9 @@ void ps5_fault_mutex_lock(PlatMutex *m) { lock_at(m, 0, 0); }
 
 static inline __attribute__((always_inline)) void unlock(PlatMutex *m, int profile) {
     volatile uint32_t *w = lk(m);
-    uint32_t s = __atomic_fetch_and(w, ~LK_W, __ATOMIC_RELEASE);
+    uint32_t s = __atomic_fetch_and(w, ~(LK_W | LK_S), __ATOMIC_RELEASE);
     if (profile && lp_on > 0) lh_pop(m, (s & LK_S) != 0);
-    if (s & LK_S) lk_wake(w);
+    if (s & LK_S) sync_wake_all(w);
 }
 
 void plat_mutex_unlock(PlatMutex *m) { unlock(m, 1); }
@@ -293,8 +290,10 @@ void plat_mutex_lock_shared(PlatMutex *m) {
 
 void plat_mutex_unlock_shared(PlatMutex *m) {
     volatile uint32_t *w = lk(m);
-    uint32_t s = __atomic_sub_fetch(w, 1, __ATOMIC_RELEASE);
-    if (!(s & LK_R) && (s & LK_S)) lk_wake(w);
+    uint32_t s = __atomic_load_n(w, __ATOMIC_RELAXED), left;
+    do left = (s & LK_R) == 1 ? 0 : s - 1;   // the last reader clears the sleeper bit too
+    while (!__atomic_compare_exchange_n(w, &s, left, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    if (!left && (s & LK_S)) sync_wake_all(w);
 }
 
 // ---- condition variables: a sequence number in the first 32 bits and the count of waiters in the next 32. A waiter

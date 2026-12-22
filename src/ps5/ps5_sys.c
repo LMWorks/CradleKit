@@ -11,6 +11,7 @@
 // data root instead).
 #define _BSD_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <pthread_np.h>
@@ -78,7 +79,7 @@ static char klog_ring[KLOG_RING];
 static uint64_t klog_head, klog_tail, klog_lost;   // klog_mu: bytes written and sent, total; bytes given up
 static PlatMutex klog_mu;
 static PlatCond klog_cv;
-static volatile int klog_pipe_w = -1, klog_pipe_done, klog_out_done;
+static volatile int klog_pipe_w = -1, klog_pipe_end, klog_pipe_done, klog_out_done;
 
 int ps5_klog_ring_on(void) { return klog_pipe_w >= 0; }
 
@@ -136,8 +137,12 @@ static void klog_pipe_main(void *arg) {
     char buf[4096];
     for (;;) {
         ssize_t k = read(fd, buf, sizeof buf);
-        if (k > 0) klog_put(buf, (size_t)k);
-        else if (k == 0 || errno != EINTR) break;
+        if (k > 0) {
+            klog_put(buf, (size_t)k);
+            // the process exits: what the pipe still holds, then EAGAIN ends the loop (at once where the pipe cannot
+            // be made non-blocking: the exit waits for this thread, not for the rest)
+            if (__atomic_load_n(&klog_pipe_end, __ATOMIC_ACQUIRE) && fcntl(fd, F_SETFL, O_NONBLOCK)) break;
+        } else if (k == 0 || errno != EINTR) break;
     }
     plat_mutex_lock(&klog_mu);
     __atomic_store_n(&klog_pipe_done, 1, __ATOMIC_RELEASE);
@@ -146,8 +151,11 @@ static void klog_pipe_main(void *arg) {
 }
 
 // ---- exits: every way out of the process passes here first (the link wraps exit, _Exit and _exit): stdout and
-// stderr flushed, the stderr pipe closed and given up to 300 ms to reach the ring and 2 s for the ring to reach the
-// kernel log (about 45 KB at its pace), and the exit code said there.
+// stderr flushed, the stderr pipe ended and given up to 300 ms to reach the ring and 2 s for the ring to reach the
+// kernel log (about 45 KB at its pace), and the exit code said there. The pipe stays open: other threads still run and
+// write to stderr, and a file one of them opened meanwhile would get the closed descriptor's number and their lines
+// (nor a dup2 over it: Grapnel measured EPERM for a title's dup2 over a file). A line break wakes the reader instead,
+// and the writing end no longer blocks, as nobody reads it afterwards.
 static void exit_drain(int code, const char *how, int do_flush) {
     static volatile int once;
     if (__atomic_exchange_n(&once, 1, __ATOMIC_ACQ_REL)) return;
@@ -158,7 +166,9 @@ static void exit_drain(int code, const char *how, int do_flush) {
     int w = klog_pipe_w;
     if (w >= 0) {
         klog_pipe_w = -1;
-        close(w);
+        fcntl(w, F_SETFL, O_NONBLOCK);
+        __atomic_store_n(&klog_pipe_end, 1, __ATOMIC_RELEASE);
+        (void)!write(w, "\n", 1);   // a full pipe refuses it, and wakes the reader by itself
         for (int i = 0; i < 300 && !__atomic_load_n(&klog_pipe_done, __ATOMIC_ACQUIRE); i++) usleep(1000);
         for (int i = 0; i < 2000 && __atomic_load_n(&klog_pipe_done, __ATOMIC_ACQUIRE) &&
                         !__atomic_load_n(&klog_out_done, __ATOMIC_ACQUIRE); i++)

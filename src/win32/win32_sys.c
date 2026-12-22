@@ -145,7 +145,9 @@ int plat_run_self(const char *env_name_, const char *env_value, char *out, size_
     HANDLE rd, wr;
     wchar_t *cmdline = _wcsdup(GetCommandLineW());
     wchar_t *env = env_block_with(env_name_, env_value);
-    if (!cmdline || !env) {
+    wchar_t exe[WPATH];   // this executable by its path: the command line's first word may name another
+    DWORD len_exe = GetModuleFileNameW(NULL, exe, WPATH);
+    if (!cmdline || !env || !len_exe || len_exe >= WPATH) {
         free(cmdline), free(env);
         return -1;
     }
@@ -159,7 +161,7 @@ int plat_run_self(const char *env_name_, const char *env_value, char *out, size_
     STARTUPINFOW si = {.cb = sizeof si, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = GetStdHandle(STD_INPUT_HANDLE),
                        .hStdOutput = wr, .hStdError = wr};
     PROCESS_INFORMATION pi;
-    BOOL ok = CreateProcessW(NULL, cmdline, NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT, env, NULL, &si, &pi);
+    BOOL ok = CreateProcessW(exe, cmdline, NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT, env, NULL, &si, &pi);
     CloseHandle(wr);
     ReleaseSRWLockExclusive(&g_spawn_lock);
     free(cmdline);

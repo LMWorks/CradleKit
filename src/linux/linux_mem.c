@@ -84,7 +84,8 @@ struct pm_scan_arg {
 enum { PS_FREE, PS_RESERVED, PS_NONE, PS_READ, PS_RW };   // PS_NONE.. are committed: PLAT_PROT_* + PS_NONE
 static uint8_t *pstate;
 static int ww_fd = -1, pm_fd = -1;   // userfaultfd and /proc/self/pagemap; -1 when write watch is unavailable
-static int ww_probed;
+static int ww_probed, ww_errno, ww_said;   // probed; why it is unavailable; that was said
+static const char *ww_lacks;               // what the probe could not get
 static PlatMutex vm_lock = PLAT_MUTEX_INIT;
 
 static void ps_set(uint64_t addr, uint64_t n, uint8_t v) {
@@ -94,20 +95,20 @@ static void ps_set(uint64_t addr, uint64_t n, uint8_t v) {
     }
 }
 
-static void ww_open(int quiet) {
+// Says nothing itself: plat_mem_reserve does when a watched reservation goes untracked. vm_lock held.
+static void ww_open(void) {
     ww_probed = 1;
     int fd = (int)syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
     struct uffdio_api api = {.api = UFFD_API,
                              .features = UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED};
     if (fd < 0 || ioctl(fd, UFFDIO_API, &api)) {
-        if (!quiet)
-            fprintf(stderr, "%s: no asynchronous userfaultfd write protection (%s): written memory is not tracked\n",
-                    plat_config.app_name ? plat_config.app_name : "platform", strerror(errno));
+        ww_errno = errno, ww_lacks = "asynchronous userfaultfd write protection";
         if (fd >= 0) close(fd);
         return;
     }
     pm_fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
     if (pm_fd < 0) {
+        ww_errno = errno, ww_lacks = "/proc/self/pagemap";
         close(fd);
         return;
     }
@@ -120,7 +121,7 @@ int plat_mem_reserve(uint64_t addr, uint64_t n, int watch) {
         void *p = mmap(NULL, PS_LIMIT / PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         pstate = p == MAP_FAILED ? NULL : p;
     }
-    if (watch && !ww_probed) ww_open(0);
+    if (watch && !ww_probed) ww_open();
     void *p = pstate && addr + n <= PS_LIMIT
                   ? mmap((void *)(uintptr_t)addr, n, PROT_NONE,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0)
@@ -129,6 +130,11 @@ int plat_mem_reserve(uint64_t addr, uint64_t n, int watch) {
     if (p != MAP_FAILED && !ok) munmap(p, n);   // a kernel without MAP_FIXED_NOREPLACE put it elsewhere
     if (ok) {
         ps_set(addr, n, PS_RESERVED);
+        if (watch && ww_fd < 0 && !ww_said) {
+            ww_said = 1;
+            fprintf(stderr, "%s: no %s (%s): written memory is not tracked\n",
+                    plat_config.app_name ? plat_config.app_name : "platform", ww_lacks, strerror(ww_errno));
+        }
         // Transparent huge pages would populate (and count as written) 2 MiB at the first write of one page; writes are
         // tracked per 4 KiB page, as on Windows.
         if (watch) madvise(p, n, MADV_NOHUGEPAGE);
@@ -265,7 +271,7 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
 
 int plat_mem_has_write_watch(void) {
     plat_mutex_lock(&vm_lock);
-    if (!ww_probed) ww_open(1);
+    if (!ww_probed) ww_open();
     int ok = ww_fd >= 0 && pm_fd >= 0;
     plat_mutex_unlock(&vm_lock);
     return ok;
@@ -429,7 +435,7 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
         c.module = !in_module ? "no module" : ours_exe ? NULL : ours_game ? plat_config.game_module
                  : at.dli_fname ? at.dli_fname : "unknown module";
 #if defined(__aarch64__)
-        if (!in_module) c.ret = (uintptr_t)UC_RET(u);   // a wild call left its return address in x30
+        if (!in_module) c.ret = (uintptr_t)uc_ret(u, addr);   // a wild call left its return address in x30
 #else
         uintptr_t sp = (uintptr_t)UC_SP(u);   // a wild call left its return address there
         if (!in_module && sp && !(sp & 7) && plat_mem_readable(sp, 8)) c.ret = *(const uintptr_t *)sp;
@@ -525,7 +531,9 @@ int plat_mem_read(uint64_t addr, void *out, size_t n) {
 
 int plat_mem_readable(uint64_t addr, uint64_t n) {
     uint8_t b;
-    uint64_t end = addr + (n ? n : 1);
+    if (!n) n = 1;
+    if (n > UINT64_MAX - addr) return 0;
+    uint64_t end = addr + n;
     for (uint64_t a = addr; a < end; a = (a | 4095) + 1)
         if (!plat_mem_read(a, &b, 1)) return 0;
     return 1;

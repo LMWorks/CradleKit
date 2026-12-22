@@ -175,6 +175,7 @@ class HostMarkBuild:
 
 
 def _llvm_config_path(clang, major, flag, env):
+    """The directory an llvm-config of the compiler's major version answers to flag, or None."""
     candidates = [clang.parent / f'llvm-config-{major}', clang.parent / 'llvm-config']
     for name in (f'llvm-config-{major}', 'llvm-config'):
         found = shutil.which(name)
@@ -183,6 +184,9 @@ def _llvm_config_path(clang, major, flag, env):
     for tool in candidates:
         if not tool.is_file():
             continue
+        res = subprocess.run([str(tool), '--version'], capture_output=True, text=True, env=env)
+        if res.returncode or res.stdout.strip().partition('.')[0] != major:
+            continue
         res = subprocess.run([str(tool), flag], capture_output=True, text=True, env=env)
         if res.returncode == 0 and res.stdout.strip():
             return Path(res.stdout.strip())
@@ -190,15 +194,15 @@ def _llvm_config_path(clang, major, flag, env):
 
 
 def _find_posix_llvm_lib(clang, major, deps, env):
-    dirs = []
+    dirs = []   # (folder, whether its unversioned libLLVM is known to be the compiler's)
     libdir = _llvm_config_path(clang, major, '--libdir', env)
     if libdir:
-        dirs.append(libdir)
-    dirs.extend([clang.parent.parent / 'lib', clang.parent.parent / 'lib64'])
+        dirs.append((libdir, True))
+    dirs.extend([(clang.parent.parent / 'lib', True), (clang.parent.parent / 'lib64', True)])
     if deps:
-        dirs.append(deps / 'lib')
+        dirs.append((deps / 'lib', False))
     seen = set()
-    for d in dirs:
+    for d, matches in dirs:
         try:
             key = d.resolve()
         except OSError:
@@ -207,11 +211,13 @@ def _find_posix_llvm_lib(clang, major, deps, env):
             continue
         seen.add(key)
         if sys.platform == 'darwin':
-            names = [d / 'libLLVM.dylib']
+            names = [d / 'libLLVM.dylib'] if matches else []
+            names.append(d / f'libLLVM-{major}.dylib')
         else:
             names = [d / f'libLLVM-{major}.so', d / f'libLLVM.so.{major}']
             names.extend(sorted(d.glob(f'libLLVM.so.{major}.*')))
-            names.append(d / 'libLLVM.so')
+            if matches:
+                names.append(d / 'libLLVM.so')
         for lib in names:
             if lib.is_file():
                 return lib
@@ -239,6 +245,11 @@ def prepare_hostmark(gen, clang, out, *, deps=None, llvm_include=None, env=None,
         marker = out / 'hostmark.exe'
         inc_candidates = [Path(llvm_include).resolve()] if llvm_include else [clang.parent.parent / 'include']
     else:
+        # Apple numbers its clang by Xcode release, so its major names no LLVM version.
+        banner = subprocess.run([str(clang), '--version'], capture_output=True, text=True, env=env)
+        if 'Apple clang' in banner.stdout:
+            raise ValueError(f'{clang} is Apple clang; hostmark needs an LLVM toolchain whose libLLVM matches the '
+                             'compiler (for example Homebrew llvm)')
         dll = _find_posix_llvm_lib(clang, major, deps, env)
         if dll is None:
             raise ValueError(f'LLVM {major} shared library not found; hostmark needs libLLVM matching {clang.name}')

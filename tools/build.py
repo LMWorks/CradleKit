@@ -32,6 +32,7 @@ the runtimes (CRT, SDK platform library, signing), which a library has no busine
 """
 import argparse
 import concurrent.futures
+import contextlib
 import json
 import os
 import platform
@@ -39,6 +40,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -85,6 +87,53 @@ TARGETS = {
 HOST = {'Darwin': 'darwin', 'Linux': 'linux', 'Windows': 'win32'}.get(platform.system())
 
 
+LOCK_HELD = 'CRADLEKIT_BUILD_LOCK_HELD'   # set for the kit build a component build starts under its own lock
+
+
+@contextlib.contextmanager
+def target_lock(target):
+    """One build of a target at a time: they share build/<target>. The OS drops the lock when the process ends."""
+    if os.environ.get(LOCK_HELD) == target:
+        yield
+        return
+    path = ROOT / 'build' / target / '.build-lock'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, 'a+b') as f:
+        if os.name == 'nt':
+            import msvcrt
+
+            def acquire():
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            def acquire():
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        waiting = False
+        while True:
+            try:
+                acquire()
+                break
+            except (BlockingIOError, PermissionError):
+                if not waiting:
+                    print(f'build: waiting for another {target} build', file=sys.stderr, flush=True)
+                    waiting = True
+                time.sleep(0.2)
+        yield
+
+
+def archive(t, lib, objs):
+    """Writes lib from objs, complete or not at all. A new file: ar rcs would keep the members of deleted sources."""
+    pending = lib.with_name(lib.name + '.tmp')
+    pending.unlink(missing_ok=True)
+    ok, msg = run(t['ar'] + [str(pending)] + [str(o) for o in objs])
+    if not ok:
+        pending.unlink(missing_ok=True)
+        sys.exit(msg)
+    pending.replace(lib)
+
+
 def run(cmd):
     """Runs cmd; returns (ok, output)."""
     p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -103,22 +152,27 @@ def compile_cached(cmd, obj, incremental):
         compiler_mtime = compiler.stat().st_mtime_ns
     except OSError:
         return run(cmd)
-    key = json.dumps([cmd, str(compiler), compiler_mtime,
+    key = json.dumps(['start-time', cmd, str(compiler), compiler_mtime,
                       [os.environ.get(k) for k in ('SDKROOT', 'DEVELOPER_DIR', 'CPATH', 'C_INCLUDE_PATH',
                                                   'CPLUS_INCLUDE_PATH', 'MACOSX_DEPLOYMENT_TARGET')]])
     try:
         if stamp.read_text() == key:
             deps = dep.read_text().replace('\\\n', '').partition(': ')[2]
             paths = shlex.split(deps.replace('$$', '$'))
-            built = obj.stat().st_mtime_ns
-            if paths and all(Path(f).stat().st_mtime_ns <= built for f in paths):
+            started = stamp.stat().st_mtime_ns
+            if obj.exists() and paths and all(Path(f).stat().st_mtime_ns < started for f in paths):
                 return True, ''
     except (OSError, ValueError):
         pass
-    stamp.unlink(missing_ok=True)
+    # The stamp keeps the time the compile started, on the file system's clock: a header saved while it ran is newer.
+    stamp.write_text('')
+    started = stamp.stat().st_mtime_ns
     ok, out = run(cmd + ['-MD', '-MF', str(dep), '-MT', 'object'])
     if ok:
-        stamp.write_text(key)
+        pending = obj.with_suffix('.cmd.tmp')
+        pending.write_text(key)
+        os.utime(pending, ns=(started, started))
+        pending.replace(stamp)
     return ok, out
 
 
@@ -174,8 +228,14 @@ def main():
         if args.target != HOST:
             sys.exit(f'build: --run needs --target {HOST}, the host')
 
-    if args.lib != 'kit':
-        return build_component_lib(args, args.lib)
+    with target_lock(args.target):
+        if args.lib != 'kit':
+            build_component_lib(args, args.lib)
+        else:
+            build_kit(args)
+
+
+def build_kit(args):
     name = args.target
     t = dict(TARGETS[name])
     t['inc'] = ['-I', str(ROOT / 'include'), '-I', str(ROOT / 'src' / name), '-I', str(ROOT / 'src')]
@@ -185,10 +245,7 @@ def main():
     objs = [out / 'obj' / s.relative_to(ROOT / 'src').with_suffix('.o') for s in srcs]
     compile_all(list(zip(srcs, objs)), t, args.jobs, args.incremental)
     lib = out / 'libcradlekit.a'
-    lib.unlink(missing_ok=True)   # ar rcs would keep the members of deleted sources
-    ok, msg = run(t['ar'] + [str(lib)] + [str(o) for o in objs])
-    if not ok:
-        sys.exit(msg)
+    archive(t, lib, objs)
     print(f'build: {lib.relative_to(ROOT)} ({len(objs)} objects)')
     if not args.tests:
         return
@@ -355,7 +412,7 @@ def build_component_lib(args, which):
     kit_cmd = [sys.executable, str(Path(__file__)), '--target', name, '--jobs', str(args.jobs)]
     if args.incremental:
         kit_cmd.append('--incremental')
-    sub = subprocess.run(kit_cmd)
+    sub = subprocess.run(kit_cmd, env=dict(os.environ, **{LOCK_HELD: name}))
     if sub.returncode:
         sys.exit(sub.returncode)
     comps = sorted(d for d in gfx.iterdir() if d.is_dir() and d.name not in ('include', 'tests', 'tools', 'shaders', 'third_party', 'engines'))
@@ -372,11 +429,10 @@ def build_component_lib(args, which):
     objs = [out / which / 'obj' / s.relative_to(gfx).with_suffix('.o') for s in srcs]
     compile_all(list(zip(srcs, objs, extras)), t, args.jobs, args.incremental)
     lib = out / COMPONENT_LIBS[which]
-    lib.unlink(missing_ok=True)
     if objs:
-        ok, msg = run(t['ar'] + [str(lib)] + [str(o) for o in objs])
-        if not ok:
-            sys.exit(msg)
+        archive(t, lib, objs)
+    else:
+        lib.unlink(missing_ok=True)
     print(f'build: {lib.relative_to(ROOT)} ({len(objs)} objects from {len(comps)} components)')
     if not args.tests:
         return

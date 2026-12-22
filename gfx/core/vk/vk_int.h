@@ -107,6 +107,10 @@ struct SubmitRecorder;
 struct GuestSnapshot;
 struct EncodeJob;
 VkFormat vk_format_dev(const Vk *v, uint32_t nvn_format);   // vk_format with the device's stand-ins (no D24 on Apple)
+void vk_format_init(Vk *v, bool maintenance5);              // picks the 16-bit packed formats' stand-ins (Vk::packed16)
+// The component order of vk_format_dev's format when it is not NVN's: the format's component that holds NVN's R, G, B, A
+// (NVN swizzle numbers: 2 R .. 5 A). nullptr: NVN's own order
+const uint8_t *vk_format_order(const Vk *v, uint32_t nvn_format);
 
 // ---- device memory (sub-allocated from per-kind blocks in vk_dev.cpp, dedicated above threshold)
 struct Alloc {
@@ -229,6 +233,9 @@ struct Img {
     std::unordered_map<uint64_t, VkImageView> views;
     CgView cached_view_key[2];
     VkImageView cached_view[2] = {};   // sampled, storage
+    // A 16-bit stand-in format (vk_format_order) the GPU wrote to: its components hold what the shader or the clear
+    // gave them, so it is sampled as it is. One filled from the guest's bytes is sampled through the order.
+    bool drawn_order = false;
 };
 
 void img_cache_layouts(const Img *im);
@@ -518,6 +525,7 @@ struct Vk {
     // Mesh draws (CG_REC_DRAW_MESH): VK_EXT_mesh_shader's mesh stage (has_mesh) and task stage (has_task), not taken with
     // CgCoreConfig.no_mesh_shaders; the workgroup limits of a direct draw (x with a task stage, x without, the totals)
     int has_mesh = 0, has_task = 0;
+    int has_tess = 0;        // tessellation stages: the pipeline path with tessellationShader
     int has_load_none = 0;   // VK_KHR/EXT_load_store_op_none: LOAD_OP_NONE
     uint32_t mesh_max_task_x = 0, mesh_max_task_total = 0, mesh_max_mesh_x = 0, mesh_max_mesh_total = 0;
     int emulate_gs = 0;                  // geometry stages through the emulation (CgCoreConfig.geometry_emulation)
@@ -838,6 +846,8 @@ struct Vk {
     int astc_policy = -1;                // Grapnel's policy (vk_img.cpp): 1 every large texture as BC (a small VRAM budget)
     int bc_ok = -1;                      // the device samples BC3 and BC7
     int no_d24 = 0;                      // no 24-bit depth attachments (Apple GPUs): D32 float in their place
+    struct PackedFormat { VkFormat fmt = VK_FORMAT_UNDEFINED; uint8_t order[4] = {}; };
+    PackedFormat packed16[4];            // RGBA4, RGB5, RGB5A1, RGB565 on this device (vk_format_init); order 0: NVN's
     uint64_t astc_bytes[2] = {};         // image memory of transcoded ASTC: as RGBA8, as BC
     uint64_t astc_images[2] = {};
     std::string astc_cache;              // <cache_dir>/astc, empty: no disk cache
@@ -1448,6 +1458,7 @@ void vk_watch_diag_present(Vk *v, uint64_t present);
 // vk_img.cpp
 Img *vk_img_get(Vk *v, const CgImage *d, int for_attachment);   // made (and uploaded) on first use; NULL unsupported
 VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment);
+void vk_img_drawn(Vk *v, Img *im, uint32_t nvn_format);   // the GPU writes it in that format (Img::drawn_order)
 uint32_t vk_img_view_layers(const Img *im, const CgView *view, int attachment);
 VkSampler vk_sampler(Vk *v, const CgSampler *s);
 bool vk_img_prepare(Vk *v, VkCommandBuffer cb, Img *im, bool pool_walk = false);   // upload when dirty
@@ -1564,6 +1575,7 @@ void vk_dlss_device(Vk *v);                          // after the device: v->dls
 int vk_dlss_evaluate(Vk *v, VkCommandBuffer cb, const CgRecUpscale *u);   // outside passes; 1 recorded, 0 not (copy)
 int vk_dlss_sizes(Vk *v, int method, uint32_t w, uint32_t h, uint32_t out[6]);   // cg_core_upscale_sizes
 const char *vk_dlss_name(Vk *v);                     // cg_core_upscaler
+void vk_dlss_forget(Vk *v);                          // v goes: Streamline's lines no longer go to it
 
 // vk_prog.cpp
 bool vk_spirv_uses_subgroup(const uint32_t *words, size_t count, uint64_t *local_size = nullptr, int stage = -1);

@@ -42,9 +42,10 @@ std::wstring widen(const char *s) {
     return w;
 }
 std::string narrow(const std::wstring &w) {
-    char b[1024];
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, b, sizeof b, nullptr, nullptr);
-    return b;
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    std::string s((size_t)(n > 0 ? n - 1 : 0), '\0');
+    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
+    return s;
 }
 int exists(const std::wstring &p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
@@ -77,7 +78,7 @@ struct Sl {
     PFun_slDLSSSetOptions *set_options = nullptr;
     PFun_slDLSSGetOptimalSettings *optimal = nullptr;
     std::wstring dir;
-    Vk *log_to = nullptr;   // (Streamline's lines go to the core that started it)
+    Vk *log_to = nullptr;   // (Streamline's lines go to the core that started it, then to the next made; log_lock)
     struct View { sl::DLSSMode mode = sl::DLSSMode::eCount; uint32_t w = 0, h = 0; float pre = -1; uint32_t flags = ~0u; };
     std::unordered_map<uint32_t, View> views;   // by viewport (a network each)
     uint64_t evaluations = 0;
@@ -85,12 +86,21 @@ struct Sl {
 };
 Sl sl_state;
 PlatMutex sl_lock = PLAT_MUTEX_INIT;   // (vk_dlss_preinit: cores made on several threads)
+PlatMutex log_lock = PLAT_MUTEX_INIT;  // (log_to: Streamline logs from its own threads and inside calls under sl_lock)
 
 void on_log(sl::LogType type, const char *msg) {
-    if (type == sl::LogType::eInfo || !sl_state.log_to) return;
+    if (type == sl::LogType::eInfo) return;
     std::string m = msg ? msg : "";
     while (!m.empty() && (m.back() == '\n' || m.back() == '\r')) m.pop_back();
-    vk_log(sl_state.log_to, "core: streamline: %s", m.c_str());
+    plat_mutex_lock(&log_lock);
+    if (sl_state.log_to) vk_log(sl_state.log_to, "core: streamline: %s", m.c_str());
+    plat_mutex_unlock(&log_lock);
+}
+// v takes Streamline's lines when no live core does
+void log_adopt(Vk *v) {
+    plat_mutex_lock(&log_lock);
+    if (!sl_state.log_to) sl_state.log_to = v;
+    plat_mutex_unlock(&log_lock);
 }
 
 // NVN's method (0: input 1/2, 1: 1/3, 2: 1/1) as DLSS's mode
@@ -150,6 +160,7 @@ PFN_vkGetInstanceProcAddr vk_dlss_preinit(Vk *v, PFN_vkGetInstanceProcAddr loade
     Sl &s = sl_state;
     if (s.tried) {
         PFN_vkGetInstanceProcAddr g = s.started ? s.gipa : nullptr;
+        if (g) log_adopt(v);
         plat_mutex_unlock(&sl_lock);
         return g;
     }
@@ -197,7 +208,7 @@ PFN_vkGetInstanceProcAddr vk_dlss_preinit(Vk *v, PFN_vkGetInstanceProcAddr loade
     pref.engineVersion = "1.0";
     pref.projectId = "3c5d2a8e-6b1f-4f0a-9e72-1d4b8c6a5f39";
     pref.renderAPI = sl::RenderAPI::eVulkan;
-    s.log_to = v;
+    log_adopt(v);
     sl::Result r = init(pref, sl::kSDKVersion);
     if (r != sl::Result::eOk) {
         char b[64];
@@ -353,6 +364,12 @@ fail:
 
 const char *vk_dlss_name(Vk *v) { return v->dlss && !sl_state.failed ? "DLSS" : nullptr; }
 
+void vk_dlss_forget(Vk *v) {
+    plat_mutex_lock(&log_lock);
+    if (sl_state.log_to == v) sl_state.log_to = nullptr;
+    plat_mutex_unlock(&log_lock);
+}
+
 #else   // (Streamline is Windows-only)
 
 PFN_vkGetInstanceProcAddr vk_dlss_preinit(Vk *v, PFN_vkGetInstanceProcAddr loader) {
@@ -364,6 +381,7 @@ void vk_dlss_device(Vk *v) { v->dlss = 0; }
 int vk_dlss_sizes(Vk *v, int method, uint32_t w, uint32_t h, uint32_t out[6]) { return (void)v, (void)method, (void)w, (void)h, (void)out, 0; }
 int vk_dlss_evaluate(Vk *v, VkCommandBuffer cb, const CgRecUpscale *u) { return (void)v, (void)cb, (void)u, 0; }
 const char *vk_dlss_name(Vk *v) { return (void)v, nullptr; }
+void vk_dlss_forget(Vk *v) { (void)v; }
 
 #endif
 

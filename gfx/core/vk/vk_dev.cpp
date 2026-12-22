@@ -743,17 +743,29 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
         e3.pNext = opt, opt = &e3;
     }
     if (v->pipe_mode && vi_have.vertexInputDynamicState) vi.pNext = opt, opt = &vi;
-    VkPhysicalDevicePipelineBinaryFeaturesKHR binaries{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR};
+    // maintenance5: the A1B5G5R5 format (vk_format_init), and what pipeline binaries need
     VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
-    if (residency_enabled(*v->cfg, CgMemMode(v->mem_mode)) && has_ext(ex, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) &&
-        has_ext(ex, VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
-        binaries.pNext = &maintenance5;
+#ifdef __PROSPERO__   // (the console's driver keeps the features it has run with: for pipeline binaries only)
+    const bool want_maintenance5 = residency_enabled(*v->cfg, CgMemMode(v->mem_mode)) &&
+                                   has_ext(ex, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+#else
+    const bool want_maintenance5 = true;
+#endif
+    if (want_maintenance5 && has_ext(ex, VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &maintenance5};
+        vkGetPhysicalDeviceFeatures2(v->pd, &q);
+        if (maintenance5.maintenance5) {
+            maintenance5.pNext = opt, opt = &maintenance5;
+            dext.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+        }
+    }
+    VkPhysicalDevicePipelineBinaryFeaturesKHR binaries{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR};
+    if (maintenance5.maintenance5 && residency_enabled(*v->cfg, CgMemMode(v->mem_mode)) &&
+        has_ext(ex, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &binaries};
         vkGetPhysicalDeviceFeatures2(v->pd, &q);
-        if (binaries.pipelineBinaries && maintenance5.maintenance5) {
-            maintenance5.pNext = opt;
-            opt = &binaries;
-            dext.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+        if (binaries.pipelineBinaries) {
+            binaries.pNext = opt, opt = &binaries;
             dext.push_back(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
             v->pipeline_binary = true;
         }
@@ -827,6 +839,10 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     f2.features.multiViewport = have.features.multiViewport;
     v->has_multi_viewport = have.features.multiViewport;
     v->has_geometry = have.features.geometryShader;
+    // Pipelines only: with the feature on, every shader-object draw must bind the two stages, and vk_exec.cpp's
+    // bind_set does not
+    f2.features.tessellationShader = v->pipe_mode ? have.features.tessellationShader : VK_FALSE;
+    v->has_tess = f2.features.tessellationShader;
     v->has_anisotropy = have.features.samplerAnisotropy;
     // the geometry emulation's vertex stage stores its outputs (gfx/shader/README.md, "Geometry emulation")
     f2.features.vertexPipelineStoresAndAtomics = have.features.vertexPipelineStoresAndAtomics;
@@ -939,6 +955,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     vkGetPhysicalDeviceFormatProperties(v->pd, VK_FORMAT_D24_UNORM_S8_UINT, &d24);
     v->no_d24 = !(d24.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
     if (v->no_d24) vk_log(v, "core: no 24-bit depth attachments; 32-bit float depth in their place");
+    vk_format_init(v, maintenance5.maintenance5);
     // the device and driver in cache file names (the pipeline cache, the fault tables, the prebuild's)
     snprintf(v->device_id, sizeof v->device_id, "%04x-%04x-%08x-", v->props.vendorID, v->props.deviceID,
              v->props.driverVersion);
@@ -1096,6 +1113,7 @@ void vk_dev_destroy(Vk *v, bool idle) {
 #else
         if (!idle && vkDeviceWaitIdle(v->dev) != VK_SUCCESS) {
             vk_log(v, "core: device idle failed during teardown; retaining Vulkan resources");
+            vk_dlss_forget(v);
             return;
         }
 #endif
@@ -1158,6 +1176,7 @@ void vk_dev_destroy(Vk *v, bool idle) {
         vkDestroyDebugUtilsMessengerEXT(v->inst, v->dbg_messenger, nullptr), v->dbg_messenger = VK_NULL_HANDLE;
     if (v->surface && v->inst) vkDestroySurfaceKHR(v->inst, v->surface, nullptr), v->surface = VK_NULL_HANDLE;
     if (v->inst) instance_put(v), v->inst = VK_NULL_HANDLE;
+    vk_dlss_forget(v);
 }
 
 PFN_vkGetInstanceProcAddr vk_gipa(void) { return gipa; }
@@ -1939,8 +1958,11 @@ void vk_present(Vk *v, Img *src, const int crop[4], const CgCorePresentRequest *
     vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
     if (source_ready) {
         vk_barrier_all(cb);
-        int cx = crop ? crop[0] : 0, cy = crop ? crop[1] : 0;
-        int cw = crop && crop[2] > 0 ? crop[2] : (int)src->d.width, ch = crop && crop[3] > 0 ? crop[3] : (int)src->d.height;
+        // the guest's crop where it lies inside the texture, else the whole texture (as hos/nvn/present.c's crop_of)
+        int cx = 0, cy = 0, cw = (int)src->d.width, ch = (int)src->d.height;
+        if (crop && crop[0] >= 0 && crop[1] >= 0 && crop[2] > 0 && crop[3] > 0 &&
+            (int64_t)crop[0] + crop[2] <= cw && (int64_t)crop[1] + crop[3] <= ch)
+            cx = crop[0], cy = crop[1], cw = crop[2], ch = crop[3];
         // fit the picture into the window, keeping its aspect
         double sx = (double)v->sc_extent.width / cw, sy = (double)v->sc_extent.height / ch, s = sx < sy ? sx : sy;
         int dw = (int)(cw * s), dh = (int)(ch * s), dx = ((int)v->sc_extent.width - dw) / 2, dy = ((int)v->sc_extent.height - dh) / 2;

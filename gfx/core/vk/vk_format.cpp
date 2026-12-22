@@ -50,10 +50,11 @@ VkFormat vk_format(uint32_t f) {
     case 0x36: return VK_FORMAT_D32_SFLOAT_S8_UINT;
     case 0x37: return VK_FORMAT_R8G8B8A8_SRGB;
     case 0x38: return VK_FORMAT_R8G8B8A8_SRGB;
-    case 0x39: return VK_FORMAT_R4G4B4A4_UNORM_PACK16;
-    case 0x3a: return VK_FORMAT_R5G5B5A1_UNORM_PACK16;
-    case 0x3b: return VK_FORMAT_R5G5B5A1_UNORM_PACK16;
-    case 0x3c: return VK_FORMAT_R5G6B5_UNORM_PACK16;
+    // NVN names packed components from the least significant bit (R in the low bits), Vulkan from the most significant
+    case 0x39: return VK_FORMAT_A4B4G4R4_UNORM_PACK16;
+    case 0x3a: return VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR;   // (needs maintenance5: vk_format_dev for images)
+    case 0x3b: return VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR;
+    case 0x3c: return VK_FORMAT_B5G6R5_UNORM_PACK16;
     case 0x3d: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
     case 0x3e: return VK_FORMAT_A2B10G10R10_UINT_PACK32;
     case 0x3f: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
@@ -142,9 +143,46 @@ VkFormat vk_vertex_format(uint32_t f) {
     }
 }
 
+// RGBA4, RGB5, RGB5A1 and RGB565 (0x39-0x3c): the Vulkan format of the same bits where the device samples and renders
+// it, else one with the components in other places, which the sampled view's swizzle puts right (vk_img_view). Vulkan
+// 1.3 leaves A4B4G4R4 and B5G6R5 optional, and Metal has only the other orders.
+void vk_format_init(Vk *v, bool maintenance5) {
+    enum : uint8_t { R = 2, G, B, A };
+    struct Row { uint32_t nvn; VkFormat fmt; uint8_t order[4]; bool maintenance5; };
+    static const Row rows[] = {
+        {0x39, VK_FORMAT_A4B4G4R4_UNORM_PACK16, {}, false},
+        {0x39, VK_FORMAT_B4G4R4A4_UNORM_PACK16, {A, R, G, B}, false},
+        {0x39, VK_FORMAT_R4G4B4A4_UNORM_PACK16, {A, B, G, R}, false},
+        {0x3a, VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR, {}, true},
+        {0x3a, VK_FORMAT_A1R5G5B5_UNORM_PACK16, {B, G, R, A}, false},
+        {0x3b, VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR, {}, true},
+        {0x3b, VK_FORMAT_A1R5G5B5_UNORM_PACK16, {B, G, R, A}, false},
+        {0x3c, VK_FORMAT_B5G6R5_UNORM_PACK16, {}, false},
+        {0x3c, VK_FORMAT_R5G6B5_UNORM_PACK16, {B, G, R, A}, false},
+    };
+    const VkFormatFeatureFlags sampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    for (VkFormatFeatureFlags need : {sampled | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, sampled})
+        for (const Row &row : rows) {
+            Vk::PackedFormat &p = v->packed16[row.nvn - 0x39];
+            if (p.fmt != VK_FORMAT_UNDEFINED || (row.maintenance5 && !maintenance5)) continue;
+            VkFormatProperties fp;
+            vkGetPhysicalDeviceFormatProperties(v->pd, row.fmt, &fp);
+            if ((fp.optimalTilingFeatures & need) != need) continue;
+            p.fmt = row.fmt;
+            memcpy(p.order, row.order, sizeof p.order);
+        }
+}
+
+const uint8_t *vk_format_order(const Vk *v, uint32_t f) {
+    if (f < 0x39 || f > 0x3c) return nullptr;
+    const Vk::PackedFormat &p = v->packed16[f - 0x39];
+    return p.fmt != VK_FORMAT_UNDEFINED && p.order[0] ? p.order : nullptr;
+}
+
 // Depth images never leave the GPU (vk_img_prepare, vk_img_write_back), so a device without 24-bit depth attachments
 // takes 32-bit float depth in their place: the same values to sampling and testing, the depth bias's unit aside
 VkFormat vk_format_dev(const Vk *v, uint32_t f) {
+    if (f >= 0x39 && f <= 0x3c) return v->packed16[f - 0x39].fmt;
     VkFormat r = vk_format(f);
     if (v->no_d24 && r == VK_FORMAT_X8_D24_UNORM_PACK32) return VK_FORMAT_D32_SFLOAT;
     if (v->no_d24 && r == VK_FORMAT_D24_UNORM_S8_UINT) return VK_FORMAT_D32_SFLOAT_S8_UINT;

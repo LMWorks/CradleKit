@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "vk_int.h"
+#include "vk_mirror_hash.h"
 
 namespace cg {
 
@@ -199,7 +200,11 @@ VkShaderCreateInfoEXT vk_shader_object_info(bool pin32) {
         VK_STRUCTURE_TYPE_SHADER_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT, nullptr, 32};
     return {VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT, pin32 ? &wave32 : nullptr};
 }
-// "CGSOBIN1", the count, per shader its stage and size, then the bytes; 1 when the shaders were made from it
+// "CGSOBIN2", the hash of all after it, the count, per shader its stage and size, then the bytes; 1 when the shaders
+// were made from it. The driver takes the bytes as they are, so a file that does not match its hash (a power loss can
+// leave one: plat_file_write_cache) is compiled and written again. "CGSOBIN1" is the same without the hash: files from
+// before it, still taken.
+constexpr size_t SOBIN_HASHED = 16, SOBIN_HEADER = 20;
 // The disk payload is packed; Vulkan requires 16-byte-aligned binary input and output pointers.
 struct alignas(16) ShaderBinaryBlock { uint8_t bytes[16]; };
 
@@ -209,15 +214,19 @@ static int sobin_load(Vk *v, const std::string &path, const std::vector<VkShader
     uint8_t *f = plat_file_read(path.c_str(), &n);
     if (!f) return 0;
     uint32_t cnt = 0;
-    int ok = n >= 12 && !memcmp(f, "CGSOBIN1", 8);
-    if (ok) memcpy(&cnt, f + 8, 4), ok = cnt == ci.size() && n >= 12 + 8ull * cnt;
+    uint64_t hash = 0;
+    const bool old = n >= 12 && !memcmp(f, "CGSOBIN1", 8);
+    const size_t head = old ? 12 : SOBIN_HEADER;   // where the table of stages and sizes starts
+    int ok = old || (n >= SOBIN_HEADER && !memcmp(f, "CGSOBIN2", 8));
+    if (ok && !old) memcpy(&hash, f + 8, 8), ok = hash == vk_mirror_page_hash(f + SOBIN_HASHED, n - SOBIN_HASHED);
+    if (ok) memcpy(&cnt, f + head - 4, 4), ok = cnt == ci.size() && n >= head + 8ull * cnt;
     // Reload with the same subgroup requirement used to compile the binary.
     std::vector<VkShaderCreateInfoEXT> bi(ci);
     std::vector<std::vector<ShaderBinaryBlock>> code(ci.size());
-    uint64_t at = 12 + 8ull * cnt;
+    uint64_t at = head + 8ull * cnt;
     for (uint32_t i = 0; ok && i < cnt; i++) {
         uint32_t w[2];
-        memcpy(w, f + 12 + 8 * i, 8);
+        memcpy(w, f + head + 8 * i, 8);
         ok = w[0] == (uint32_t)ci[i].stage && w[1] && w[1] <= n - at;
         if (!ok) break;
         code[i].resize((uint64_t(w[1]) + 15) / 16);
@@ -244,10 +253,10 @@ static int sobin_load(Vk *v, const std::string &path, const std::vector<VkShader
     return 0;
 }
 static void sobin_store(Vk *v, const std::string &path, const std::vector<VkShaderCreateInfoEXT> &ci, const VkShaderEXT *sh) {
-    std::vector<uint8_t> f(12 + 8 * ci.size());
-    memcpy(f.data(), "CGSOBIN1", 8);
+    std::vector<uint8_t> f(SOBIN_HEADER + 8 * ci.size());
+    memcpy(f.data(), "CGSOBIN2", 8);
     uint32_t cnt = (uint32_t)ci.size();
-    memcpy(f.data() + 8, &cnt, 4);
+    memcpy(f.data() + SOBIN_HASHED, &cnt, 4);
     std::vector<ShaderBinaryBlock> code;
     for (uint32_t i = 0; i < cnt; i++) {
         size_t n = 0;
@@ -258,8 +267,10 @@ static void sobin_store(Vk *v, const std::string &path, const std::vector<VkShad
         f.resize(at + n);
         memcpy(f.data() + at, code.data(), n);
         uint32_t w[2] = {(uint32_t)ci[i].stage, (uint32_t)n};
-        memcpy(f.data() + 12 + 8 * i, w, 8);
+        memcpy(f.data() + SOBIN_HEADER + 8 * i, w, 8);
     }
+    const uint64_t hash = vk_mirror_page_hash(f.data() + SOBIN_HASHED, f.size() - SOBIN_HASHED);
+    memcpy(f.data() + 8, &hash, 8);
     if (plat_file_write_cache(path.c_str(), f.data(), f.size())) __atomic_fetch_add(&v->sobin_written, 1, __ATOMIC_RELAXED);
 }
 
@@ -899,6 +910,11 @@ int vk_program_build(void *self, Program *p) {
     }
     if (p->st[CG_STAGE_GS].present && !p->emulated && !v->has_geometry) {   // (no vertex stage stores either: vk_dev.cpp)
         snprintf(p->why, sizeof p->why, "a geometry stage: the device has none and cannot emulate them");
+        return 0;
+    }
+    if ((p->st[CG_STAGE_TCS].present || p->st[CG_STAGE_TES].present) && !v->has_tess) {
+        snprintf(p->why, sizeof p->why, "a tessellation stage: %s",
+                 v->pipe_mode ? "the device has none" : "not drawn with shader objects");
         return 0;
     }
     VkProg *vp = new VkProg;

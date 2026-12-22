@@ -5,6 +5,8 @@
 // GPU writer's storage directly into a transfer buffer, in queue order. Depth and stencil
 // images are not uploaded (their packed console layouts are not decoded yet); images in GPU-only memory start cleared.
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <numeric>
 
@@ -1021,7 +1023,11 @@ static int ensure_buf(Vk *v, VkBuffer *b, Alloc *a, uint64_t *size, uint64_t nee
 // The disk cache of transcoded levels (CgCoreConfig.cache_dir, no_astc_cache): <cache_dir>/astc/<key>.bin holds a
 // level's RGBA8 texels or BC blocks as the transcoder made them; the key hashes the level's ASTC bytes as the guest
 // keeps them (all its layers), its size, block size, GOB order, sRGB, the output and the transcoder's version (its
-// shaders), so a changed texture or a changed transcoder misses. Written when the GPU is done (vk_img_astc_poll).
+// shaders), so a changed texture or a changed transcoder misses. Written when the GPU is done (vk_img_astc_poll):
+// "CGASTC01", the hash of the bytes, the bytes. A file of the bytes alone is one from before the header and still a hit;
+// any other is transcoded and written again.
+constexpr char ASTC_MAGIC[] = "CGASTC01";
+constexpr size_t ASTC_HEADER = 16;
 static std::string astc_key(Vk *v, const Img *im, uint32_t level, const LevelLayout &L, uint32_t nlayer, uint32_t depth,
                             uint64_t so, uint64_t bytes, bool split_storage, bool present) {
     uint64_t h1 = 0xcbf29ce484222325ull, h2 = 0x84222325cbf29ce4ull;
@@ -1073,13 +1079,11 @@ void vk_img_astc_poll(Vk *v, int wait) {
         }
         const bool ready = w.fence <= done || vk_wait(v, w.fence, "astc_cache_read", done) == VK_SUCCESS;
         if (ready && !vk_submit_part_failed(v, w.fence, w.seq)) {
-            std::string tmp = w.path + ".tmp";
-            if (FILE *f = fopen(tmp.c_str(), "wb")) {
-                size_t n = fwrite(w.a.map, 1, w.bytes, f);
-                fclose(f);
-                if (n == w.bytes) rename(tmp.c_str(), w.path.c_str());
-                else remove(tmp.c_str());
-            }
+            std::vector<uint8_t> f(ASTC_HEADER + w.bytes);
+            memcpy(f.data() + ASTC_HEADER, w.a.map, w.bytes);
+            const uint64_t hash = vk_mirror_page_hash(f.data() + ASTC_HEADER, w.bytes);
+            memcpy(f.data(), ASTC_MAGIC, 8), memcpy(f.data() + 8, &hash, 8);
+            plat_file_write_cache(w.path.c_str(), f.data(), f.size());
         }
         vkDestroyBuffer(v->dev, w.buf, nullptr), vk_free(v, &w.a);
     }
@@ -1102,13 +1106,20 @@ static int upload_astc(Vk *v, VkCommandBuffer cb, Img *im, uint32_t level, uint3
     if (!present && !v->astc_cache.empty()) {
         path = astc_key(v, im, level, L, layers, depth, so, bytes, split_storage, present);
         if (path.empty()) return 0;
-        if (FILE *f = fopen(path.c_str(), "rb")) {   // a hit: the cached bytes through the staging ring
-            uint64_t o;
-            uint8_t *dst = vk_staging(v, out, &o, SM_STAGE_ASTC);
-            size_t n = dst ? fread(dst, 1, out, f) : 0;
-            int extra = fgetc(f) != EOF;
-            fclose(f);
-            if (n == out && !extra) {
+        uint64_t n = 0;
+        if (uint8_t *f = plat_file_read(path.c_str(), &n)) {   // a hit: the cached bytes through the staging ring
+            uint64_t o = 0, hash = 0;
+            uint8_t *dst = nullptr;
+            const uint8_t *texels = nullptr;
+            if (n == ASTC_HEADER + out && !memcmp(f, ASTC_MAGIC, 8)) {
+                memcpy(&hash, f + 8, 8);
+                if (hash == vk_mirror_page_hash(f + ASTC_HEADER, out)) texels = f + ASTC_HEADER;
+            } else if (n == out) {
+                texels = f;
+            }
+            if (texels && (dst = vk_staging(v, out, &o, SM_STAGE_ASTC))) memcpy(dst, texels, out);
+            free(f);
+            if (dst) {
                 c.bufferOffset = o;
                 vkCmdCopyBufferToImage(cb, v->staging, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
                 v->batch->astc_uploads++, v->batch->astc_cache_hits++, v->batch->astc_bc_uploads += im->astc_bc != 0;
@@ -1846,7 +1857,8 @@ static bool prepare_image(Vk *v, VkCommandBuffer cb, Img *im, bool present,
     if (im->runs && im->runs->empty()) return false;
     const bool full_guest = image_guest_storage(v, im);
     const bool split_storage = im->runs != nullptr || !full_guest;
-    const bool guest = im->d.size && (full_guest || image_any_guest_storage(v, im));
+    // (a multisampled image never takes its storage: a buffer copy wants a single-sampled image)
+    const bool guest = im->d.size && im->d.samples <= 1 && (full_guest || image_any_guest_storage(v, im));
     if (v->strict_import && guest && __atomic_load_n(&v->has_readbacks, __ATOMIC_ACQUIRE)) {
         if (!image_storage(im, 0, im->d.size, [&](uint64_t a, uint64_t n) {
             return each_pool_span(v, a, n, [&](uint64_t sa, uint64_t sn, const PoolBuf *p) {
@@ -2151,7 +2163,7 @@ bool vk_img_prepare_ready(Vk *v, VkCommandBuffer cb, Img *im, uint64_t *budget_b
 
 void vk_img_prepare_overwrite(Vk *v, VkCommandBuffer cb, Img *im) {
     if (im->dirty != 2) return;
-    if (!image_guest_storage(v, im) || im->aspects != VK_IMAGE_ASPECT_COLOR_BIT) {
+    if (im->d.samples > 1 || !image_guest_storage(v, im) || im->aspects != VK_IMAGE_ASPECT_COLOR_BIT) {
         vk_img_prepare(v, cb, im);
         return;
     }
@@ -2196,6 +2208,16 @@ uint32_t vk_img_view_layers(const Img *im, const CgView *view, int attachment) {
 
 // attachment: 1 a render target's view (one level, 2D or 2D array), 2 a storage image's (one level, no swizzle; none
 // for a format without storage), 0 a sampled one
+void vk_img_drawn(Vk *v, Img *im, uint32_t nvn_format) {
+    if (im->drawn_order || !vk_format_order(v, nvn_format)) return;
+    im->drawn_order = true;
+    im->cached_view[0] = VK_NULL_HANDLE;   // (its sampled views are others from here on)
+    static std::atomic<bool> told{false};
+    if (!told.exchange(true))
+        vk_log(v, "core: NVN format %#x is drawn to as Vulkan %d, whose components are in other places: texels the guest "
+               "writes there or reads back have their channels exchanged", nvn_format, (int)vk_format_dev(v, nvn_format));
+}
+
 VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment) {
     if (attachment == 2 && !im->storage) return VK_NULL_HANDLE;
     CgView vw;
@@ -2209,7 +2231,8 @@ VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment) {
     const int slot = attachment / 2;
     if (attachment != 1 && im->cached_view[slot] && !memcmp(&vw, &im->cached_view_key[slot], sizeof vw))
         return im->cached_view[slot];
-    uint64_t k = fnv(&vw, sizeof vw, (uint64_t)attachment + 1);
+    if (attachment == 1 || attachment == 2) vk_img_drawn(v, im, vw.format ? vw.format : im->d.format);
+    uint64_t k = fnv(&vw, sizeof vw, (uint64_t)attachment + 1 + (im->drawn_order ? 8 : 0));
     auto cache_view = [&](VkImageView handle) {
         if (attachment != 1) {
             im->cached_view_key[slot] = vw;
@@ -2242,10 +2265,20 @@ VkImageView vk_img_view(Vk *v, Img *im, const CgView *view, int attachment) {
     static const VkComponentSwizzle sw[6] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R,
                                              VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
     int ident = !vw.swizzle[0] && !vw.swizzle[1] && !vw.swizzle[2] && !vw.swizzle[3];
-    if (attachment != 1 && attachment != 2 && !ident)
-        ci.components = {sw[vw.swizzle[0] % 6], sw[vw.swizzle[1] % 6], sw[vw.swizzle[2] % 6], sw[vw.swizzle[3] % 6]};
+    // (a 16-bit packed format's stand-in: its components are in other places)
+    const bool own_format = vw.format && !im->astc_bw && vk_format_dev(v, vw.format) != VK_FORMAT_UNDEFINED;
+    const uint8_t *order = im->drawn_order ? nullptr : vk_format_order(v, own_format ? vw.format : im->d.format);
+    if (attachment != 1 && attachment != 2 && (!ident || order)) {
+        VkComponentSwizzle c[4];
+        for (uint32_t i = 0; i < 4; i++) {
+            uint32_t s = ident ? 2 + i : vw.swizzle[i] % 6u;
+            if (order && s >= 2) s = order[s - 2];
+            c[i] = sw[s];
+        }
+        ci.components = {c[0], c[1], c[2], c[3]};
+    }
     uint32_t f = vw.format ? vw.format : im->d.format;
-    if (attachment != 1 && attachment != 2 && (f == 0x6d || f == 0x71 || f == 0x76 || f == 0x37 || f == 0x99 || f == 0x9b))   // RGBX: alpha one
+    if (attachment != 1 && attachment != 2 && (f == 0x6d || f == 0x71 || f == 0x76 || f == 0x37 || f == 0x3a || f == 0x99 || f == 0x9b))   // RGBX, RGB5: alpha one
         ci.components.a = VK_COMPONENT_SWIZZLE_ONE;
     VkImageAspectFlags asp = im->aspects;
     if (!attachment && asp == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
@@ -2304,11 +2337,12 @@ int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, 
     auto it = v->imgs.find(cg_image_key(d));
     if (it == v->imgs.end()) return vk_img_virtual_texels(v, d, view, r, dst, row, img, false);
     Img *im = it->second;
+    if (d->samples > 1) return 0;   // (no copy to a buffer from a multisampled image)
     if (im->astc_bw) return im->runs && vk_img_virtual_texels(v, d, view, r, dst, row, img, false);
     FormatInfo f = format_info(d->format);
     if (!f.bpb || im->aspects != VK_IMAGE_ASPECT_COLOR_BIT) return 0;
     uint32_t level = view ? view->base_level : 0, layer = view ? view->base_layer : 0;
-    if (refresh_watch && d->samples <= 1) {
+    if (refresh_watch) {
         if (im->runs) vk_img_collect_image_marks(v, im);
         else if (v->strict_import &&
                  vk_mem_refresh_image_watch(v, *d) == ImageWatch::Failed) return 0;
@@ -2339,7 +2373,7 @@ int vk_img_read(Vk *v, const CgImage *d, const CgView *view, const CgRegion *r, 
         }
     }
     if (vk_img_upload_pending(im, level) && !owns_layer(im, level, d->target == 2 ? 0 : layer + (uint32_t)r->z)) {
-        if (!image_any_guest_storage(v, im) || d->samples > 1) return 0;
+        if (!image_any_guest_storage(v, im)) return 0;
         if (im->runs || !image_guest_storage(v, im))
             return split_texels(v, im, view, r, dst, row, img, false);
         return cg_image_read_texels((const uint8_t *)(uintptr_t)d->addr, d, view, r, dst, row, img);
@@ -3276,26 +3310,37 @@ static uint32_t snap_levels(const Img *im, uint32_t want, uint64_t *bytes) {
     return bits;
 }
 
+// Each aspect of levels (bits): fn(level, slices, aspect, its offset in the snapshot, its offset in the device buffer,
+// its bytes). The snapshot is packed; a buffer copy of depth or stencil starts at a multiple of 4. The buffer's size.
+template <class F> static uint64_t ds_each(Img *im, uint32_t levels, const F &fn) {
+    uint64_t packed = 0, at = 0;
+    for (uint32_t l = 0; l < 32; l++) {
+        if (!(levels >> l & 1)) continue;
+        LevelLayout L;
+        img_level_layout(im, l, &L);
+        const uint32_t nz = im->d.target == 2 ? L.d : im->layers;
+        for (VkImageAspectFlagBits a : DS_ASPECTS) {
+            if (!(im->aspects & a)) continue;
+            const uint64_t n = (uint64_t)mip_w(im->d.width, l) * mip_w(im->d.height, l) * nz * ds_bytes(im, a);
+            fn(l, nz, a, packed, at, n);
+            packed += n, at = (at + n + 3) & ~3ull;
+        }
+    }
+    return at;
+}
+
 // The depth and stencil texels of levels (bits) between im and a buffer (to_image: into the image), on a command
 // buffer of their own, the GPU idle before
 static void ds_copy(Vk *v, VkCommandBuffer cb, Img *im, uint32_t levels, VkBuffer b, int to_image) {
     if (to_image && im->dirty == 2) barrier_img(v, cb, im, VK_IMAGE_LAYOUT_UNDEFINED);
     else vk_barrier_all(cb);
     const int is3d = im->d.target == 2;
-    uint64_t at = 0;
-    for (uint32_t l = 0; l < 32; l++) {
-        if (!(levels >> l & 1)) continue;
-        LevelLayout L;
-        img_level_layout(im, l, &L);
-        const uint32_t nz = is3d ? L.d : im->layers, w = mip_w(im->d.width, l), h = mip_w(im->d.height, l);
-        for (VkImageAspectFlagBits a : DS_ASPECTS) {
-            if (!(im->aspects & a)) continue;
-            VkBufferImageCopy c = {at, 0, 0, {(VkImageAspectFlags)a, l, 0, is3d ? 1 : nz}, {0, 0, 0}, {w, h, is3d ? nz : 1}};
-            if (to_image) vkCmdCopyBufferToImage(cb, b, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
-            else vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, b, 1, &c);
-            at += (uint64_t)w * h * nz * ds_bytes(im, a);
-        }
-    }
+    ds_each(im, levels, [&](uint32_t l, uint32_t nz, VkImageAspectFlagBits a, uint64_t, uint64_t at, uint64_t) {
+        VkBufferImageCopy c = {at, 0, 0, {(VkImageAspectFlags)a, l, 0, is3d ? 1 : nz}, {0, 0, 0},
+                               {mip_w(im->d.width, l), mip_w(im->d.height, l), is3d ? nz : 1}};
+        if (to_image) vkCmdCopyBufferToImage(cb, b, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        else vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, b, 1, &c);
+    });
     vk_barrier_all(cb);
 }
 
@@ -3317,7 +3362,8 @@ uint64_t vk_img_gpu_images(Vk *v, CgCoreImageFn fn, void *u, uint64_t *skipped) 
         }
         if (im->aspects != VK_IMAGE_ASPECT_COLOR_BIT) {   // depth, stencil: through a host buffer
             Alloc a;
-            VkBuffer b = vk_buffer(v, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            const uint64_t size = ds_each(im, bits, [](uint32_t, uint32_t, VkImageAspectFlagBits, uint64_t, uint64_t, uint64_t) {});
+            VkBuffer b = vk_buffer(v, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &a);
             if (!b) {
                 skip++;
@@ -3335,7 +3381,11 @@ uint64_t vk_img_gpu_images(Vk *v, CgCoreImageFn fn, void *u, uint64_t *skipped) 
                 skip++;
                 break;
             }
-            fn(u, &im->d, bits, (const uint8_t *)a.map, bytes);
+            buf.resize(bytes);
+            ds_each(im, bits, [&](uint32_t, uint32_t, VkImageAspectFlagBits, uint64_t packed, uint64_t at, uint64_t n) {
+                memcpy(buf.data() + packed, (const uint8_t *)a.map + at, n);
+            });
+            fn(u, &im->d, bits, buf.data(), bytes);
             vkDestroyBuffer(v->dev, b, nullptr), vk_free(v, &a);
             got++;
             continue;
@@ -3374,11 +3424,18 @@ int vk_img_restore(Vk *v, const CgImage *d, uint32_t levels, const uint8_t *texe
     if (!im) return 0;
     uint64_t bytes;
     if (snap_levels(im, levels, &bytes) != levels || !levels || bytes != n) return 0;
+    const bool ds = im->aspects != VK_IMAGE_ASPECT_COLOR_BIT;
+    const uint64_t size = ds
+        ? ds_each(im, levels, [](uint32_t, uint32_t, VkImageAspectFlagBits, uint64_t, uint64_t, uint64_t) {}) : n;
     Alloc a;
-    VkBuffer b = vk_buffer(v, n, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    VkBuffer b = vk_buffer(v, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &a);
     if (!b) return 0;
-    memcpy(a.map, texels, n);
+    if (ds)
+        ds_each(im, levels, [&](uint32_t, uint32_t, VkImageAspectFlagBits, uint64_t packed, uint64_t at, uint64_t bytes) {
+            memcpy((uint8_t *)a.map + at, texels + packed, bytes);
+        });
+    else memcpy(a.map, texels, n);
     VkCommandPool pool;
     VkCommandBuffer cb = vk_once_begin(v, &pool);
     if (!cb) {
@@ -3386,7 +3443,7 @@ int vk_img_restore(Vk *v, const CgImage *d, uint32_t levels, const uint8_t *texe
         vk_free(v, &a);
         return 0;
     }
-    if (im->aspects != VK_IMAGE_ASPECT_COLOR_BIT) {
+    if (ds) {
         ds_copy(v, cb, im, levels, b, 1);
         if (vk_once_end(v, pool, cb) != VK_SUCCESS) return 0;
         vkDestroyBuffer(v->dev, b, nullptr);

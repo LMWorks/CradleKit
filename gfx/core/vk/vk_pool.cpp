@@ -274,10 +274,12 @@ bool pool_apply(Vk *v, uint32_t s) {
 }
 
 // The view of a buffer texture's texels (NVN_TEXTURE_TARGET_BUFFER) as a texel buffer (storage: a storage texel
-// buffer, NULL when the format cannot be one); kept for the device's life, by address, size, format and kind
-static Vk::TexelView texel_view(Vk *v, const CgImage &img, int storage) {
+// buffer, NULL when the format cannot be one); kept for the device's life, by address, size, format and kind.
+// retry: set, and nothing kept, when there is no view only for want of a backing pool or of memory
+static Vk::TexelView texel_view(Vk *v, const CgImage &img, int storage, bool *retry) {
     FormatInfo f = format_info(img.format);
-    VkFormat fmt = vk_format(img.format);
+    // (the device's format; a stand-in with its components in other places has no buffer view: views have no swizzle)
+    VkFormat fmt = vk_format_order(v, img.format) ? VK_FORMAT_UNDEFINED : vk_format_dev(v, img.format);
     uint64_t bytes = (uint64_t)img.width * (f.bpb ? f.bpb : 4);
     if (fmt == VK_FORMAT_UNDEFINED || !bytes) return {};
     const Vk::TexelViewKey key{img.addr, bytes, img.format, storage != 0};
@@ -304,15 +306,33 @@ static Vk::TexelView texel_view(Vk *v, const CgImage &img, int storage) {
                      : (fp.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT) != 0;
     const uint64_t offset = pb ? img.addr - pb->addr : 0;
     uint64_t range = 0;
+    if (ok && !pb && img.addr) {
+        *retry = true;
+        return {};
+    }
     if (ok && pb && offset % align == 0) {
         uint64_t maxb = (uint64_t)v->props.limits.maxTexelBufferElements * (f.bpb ? f.bpb : 4);
         range = std::min(bytes, maxb);
         VkBufferViewCreateInfo ci = {VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, nullptr, 0, pb->buf, fmt, offset, range};
-        if (vkCreateBufferView(v->dev, &ci, nullptr, &bv) != VK_SUCCESS) bv = VK_NULL_HANDLE;
+        const VkResult made = vkCreateBufferView(v->dev, &ci, nullptr, &bv);
+        if (made != VK_SUCCESS) bv = VK_NULL_HANDLE;
+        if (made == VK_ERROR_OUT_OF_HOST_MEMORY || made == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+            *retry = true;
+            return {};
+        }
     }
     const Vk::TexelView view = bv ? Vk::TexelView{bv, ++v->pool_view_serial, pb->buf, range} : Vk::TexelView{};
     v->texel_views.emplace(key, view);
     return view;
+}
+
+// A buffer texture whose pool is not registered or could not get its copy yet (vk_mem_buf tries again once memory
+// was freed)
+static bool texel_unbacked(Vk *v, const CgImage &img) {
+    const FormatInfo f = format_info(img.format);
+    const uint64_t bytes = (uint64_t)img.width * (f.bpb ? f.bpb : 4);
+    return img.addr && bytes && !vk_format_order(v, img.format) && vk_format_dev(v, img.format) != VK_FORMAT_UNDEFINED &&
+           !vk_mem_buf(v, img.addr, bytes);
 }
 
 int vk_pool_init(Vk *v, const char **why) {
@@ -623,7 +643,13 @@ static void pool_texture_views(Vk *v, VkCommandBuffer cb, const TexEntry *t, uin
     }
     if (t->img.target == 10) {   // a buffer texture: its texels as a texel buffer and, where the format can be, a storage one
         FormatInfo f = format_info(t->img.format);
-        const auto tv = texel_view(v, t->img, 0), sv = texel_view(v, t->img, 1);
+        bool retry = false;
+        const auto tv = texel_view(v, t->img, 0, &retry), sv = texel_view(v, t->img, 1, &retry);
+        if (retry && !tv.view && !sv.view) {   // the stand-ins, with no key: vk_pool_sync tries again
+            if (old_write_buf) ++v->mirror_texel_epoch;
+            v->pool_unsupported++;
+            return;
+        }
         const uint64_t bpb = f.bpb ? f.bpb : 4;
         v->pool_texel_addr[id] = t->img.addr;
         v->pool_texel_size[id] = t->img.width * bpb;
@@ -837,6 +863,7 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt, const std::vector<uin
     static thread_local std::vector<std::pair<uint32_t, uint64_t>> textures;
     static thread_local std::vector<uint32_t> samp_ids;
     static thread_local std::vector<VkSampler> samp_new;
+    static thread_local std::vector<uint32_t> texel_retry;   // buffer textures left on the stand-ins for now
     if (v->import_merge_pending && !vk_img_merge_pending(v)) return;
     if (!v->pool_filled) pool_fill(v, cb, wr);
     // The entries that changed since they were last written (a game registering the same texture again every frame
@@ -845,7 +872,7 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt, const std::vector<uin
     // the GPU first; an element on its stand-in is not used and is written at once (update unused while pending). On
     // KosmicKrisp (Metal 4) any change waits: writing new MTLTexture/MTLBuffer views into an argument buffer in flight
     // can expose non-resident resources to the command buffers using it.
-    textures.clear(), samp_ids.clear(), samp_new.clear();
+    textures.clear(), samp_ids.clear(), samp_new.clear(), texel_retry.clear();
     if (v->batch) v->batch->import_count(IF_POOL_DIRTY_IDS, bt.dirty_tex.size() + bt.dirty_samp.size());
     int live = v->pool_reset_pending;
     v->pool_reset_pending = false;
@@ -871,6 +898,10 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt, const std::vector<uin
             const uint64_t cur = id < v->pool_tex_key.size() ? v->pool_tex_key[id] : 0;
             const int used = id < v->pool_used_tex.size() && v->pool_used_tex[id];
             if (key == cur && (key || !used)) continue;   // (unchanged; the stand-ins where it was never written)
+            if (t && !cur && !used && t->img.target == 10 && texel_unbacked(v, t->img)) {
+                texel_retry.push_back(id);
+                continue;
+            }
             live |= used;
         }
         textures.emplace_back(id, key);
@@ -897,9 +928,11 @@ void vk_pool_sync(Vk *v, VkCommandBuffer cb, Bindless &bt, const std::vector<uin
             if (id < v->pool_guest_limit) {   // (live: what was written is more than the stand-ins)
                 if (v->pool_used_tex.size() <= id) v->pool_used_tex.resize((size_t)id + 1, 0);
                 v->pool_used_tex[id] = v->pool_tex_key[id] != 0;
+                if (t && t->img.target == 10 && !v->pool_tex_key[id]) texel_retry.push_back(id);
             }
         }
         bt.dirty_tex.clear();
+        for (uint32_t id : texel_retry) bt.tex[id].queued = 1, bt.dirty_tex.push_back(id);
         if (!wr.flush(v)) return;
     }
     // every registered texture's texels as its storage has them now (the CPU wrote its pages since): any stage may

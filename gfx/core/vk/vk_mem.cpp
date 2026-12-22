@@ -229,6 +229,40 @@ static bool pages_map(Vk *v, uint64_t addr, uint64_t size, VkBuffer buf, VkBuffe
     return true;
 }
 
+// Clears a leaving pool's entries, then gives the pages it shadowed back to the live pools over them: the highest
+// base first, as pool_locate looks them up. Only empty entries are filled, so a newer registration keeps its own.
+static bool pages_unmap(Vk *v, const PoolBuf &p, bool edit = false) {
+    if (!pages_map(v, p.addr, p.size, VK_NULL_HANDLE, p.buf, edit)) return false;
+    if (!v->gpages || p.addr >= Vk::GPAGES_LIMIT) return true;
+    const uint64_t end = p.size > Vk::GPAGES_LIMIT - p.addr ? Vk::GPAGES_LIMIT : p.addr + p.size;
+    for (size_t i = v->pools.size(); i--;) {
+        const PoolBuf &q = v->pools[i];
+        if (!q.buf || q.buf == p.buf || q.addr >= end || (q.addr < p.addr && q.size <= p.addr - q.addr)) continue;
+        const uint64_t lo = (std::max(p.addr, q.addr) + 4095) & ~4095ull;
+        const uint64_t hi = (q.size > end - q.addr ? end : q.addr + q.size) & ~4095ull;
+        if (lo >= hi) continue;
+        VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, q.buf};
+        const uint64_t dev = vkGetBufferDeviceAddress(v->dev, &ai);
+        if (!dev) return false;
+        for (uint64_t a = lo; a < hi;) {
+            const uint32_t l1_idx = (uint32_t)(a >> 22);
+            const uint64_t chunk_end = std::min(hi, (uint64_t)(l1_idx + 1) << 22);
+            uint64_t *shadow = nullptr;
+            uint64_t *l2 = gpages_l2_get(v, l1_idx, true, edit, &shadow);
+            if (!l2) return false;
+            for (; a < chunk_end; a += 4096) {
+                const uint32_t l2_idx = (uint32_t)((a >> 12) & 0x3ffu);
+                if (shadow ? shadow[l2_idx] : l2[l2_idx]) continue;
+                const uint64_t val = dev + (a - q.addr);
+                v->gpages_mapped++;
+                if (shadow) shadow[l2_idx] = val;
+                __atomic_store_n(&l2[l2_idx], val, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    return true;
+}
+
 // Whether any whole 4 KiB page of [addr, addr + size) has a guest page table entry (what work in flight may read)
 static int pages_any(Vk *v, uint64_t addr, uint64_t size) {
     if (!v->gpages || addr >= Vk::GPAGES_LIMIT || !size) return 0;
@@ -1265,7 +1299,7 @@ void vk_mem_reclaim_pools(Vk *v, uint64_t done, bool edit_pending) {
         Vk::RetiredPool &r = retired[i];
         if (r.fence > done || (r.seq && r.seq > sdone)) continue;
         if (r.mapped) {
-            if (!edit_pending || !gpages_begin_edit(v) || !pages_map(v, r.pool.addr, r.pool.size, VK_NULL_HANDLE, r.pool.buf, true))
+            if (!edit_pending || !gpages_begin_edit(v) || !pages_unmap(v, r.pool, true))
                 continue;
             r.mapped = false;
         }
@@ -1343,7 +1377,7 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
     if (defer) {
         const bool mapped = p.buf && pages_any(v, addr, p.size);
         pending_clear = mapped &&
-            (!gpages_begin_edit(v) || !pages_map(v, addr, p.size, VK_NULL_HANDLE, p.buf, true));
+            (!gpages_begin_edit(v) || !pages_unmap(v, p, true));
         // Never defer a POOL_IMPORTED with a live page-table mapping; mapping-change drains cannot unmap without submit_lock.
         if (pending_clear && p.kind == POOL_IMPORTED) defer = false;
     }
@@ -1385,7 +1419,7 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
         if (vk_submit_terminal(v)) return;
         vk_img_purge_range(v, addr, p.size, nullptr);
         if (p.buf) {
-            if (!pages_map(v, addr, p.size, VK_NULL_HANDLE, p.buf) && v->strict_import) {
+            if (!pages_unmap(v, p) && v->strict_import) {
                 vk_sync_failed(v, VK_ERROR_OUT_OF_DEVICE_MEMORY, "retire imported GPU addresses");
                 return;
             }

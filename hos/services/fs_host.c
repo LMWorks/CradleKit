@@ -13,6 +13,7 @@
 //   <profile>/save-backup/<time>/      the three committed saves before the current one
 //   <profile>/temp/                    emptied at start
 //   <profile>/cache/<index>/           cache storage
+//   <profile>/instance.lock            locked while a process uses the folder (lock_profile)
 //
 // The save mount is journaled as on Horizon: changes go to a working copy and become the committed save atomically at
 // Commit; a crash or an Unmount before Commit leaves the previous committed save. Commit returns at once and the copy
@@ -131,23 +132,28 @@ static void make_dirs(const char *p) {
     if (!make_dir(buf)) rt_fatal("fs: cannot create directory %s", buf);
 }
 
+// Everything in a directory, not the directory itself. 0 on success.
+static int remove_tree(const char *path);
+static int remove_entries(const char *dir) {
+    int bad = 0;
+    Listing l;
+    list_dir(dir, &l);
+    for (int i = 0; i < l.n; i++) {
+        char *child = join(dir, l.e[i].name);
+        bad |= remove_tree(child);
+        free(child);
+    }
+    listing_free(l.e, l.n);
+    return bad;
+}
+
 // Remove a directory tree; a link (reparse point, symbolic link) is removed as a link, never followed. 0 also when
 // nothing is there.
 static int remove_tree(const char *path) {
     int kind = plat_fs_kind(path);
     if (kind == PLAT_FS_MISSING) return 0;
     if (kind == PLAT_FS_FILE) return plat_fs_unlink(path) ? -1 : 0;
-    int bad = 0;
-    if (kind == PLAT_FS_DIR) {
-        Listing l;
-        list_dir(path, &l);
-        for (int i = 0; i < l.n; i++) {
-            char *child = join(path, l.e[i].name);
-            bad |= remove_tree(child);
-            free(child);
-        }
-        listing_free(l.e, l.n);
-    }
+    int bad = kind == PLAT_FS_DIR ? remove_entries(path) : 0;
     return bad | (plat_fs_rmdir(path) ? -1 : 0);
 }
 
@@ -385,6 +391,14 @@ static void rotate_backup(void) {
 // The newest save: the finished commit waiting to be swapped in, else the committed save.
 static const char *newest_save(void) { return *ready_root ? ready_root : save_root; }
 
+// Points the read-only save mounts at the newest save again after ready_root changed (tx_lock held).
+static void ro_mounts_follow(void) {
+    plat_mutex_lock(&lock);
+    for (int i = 0; i < NMOUNTS; i++)
+        if (mounts[i].kind == M_SAVE_RO) snprintf(mounts[i].root, sizeof mounts[i].root, "%s", newest_save());
+    plat_mutex_unlock(&lock);
+}
+
 // Steps (3) to (5): swap the finished commit ready_root in for the committed save. 0 on success; on failure
 // ready_root stays the newest save. (3) is tried for 200 ms only: the commit is safe in ready_root, the next Commit
 // or start tries again, and the game's next change to its save data waits for this one.
@@ -406,6 +420,7 @@ static int swap_in(void) {
         return -1;
     }
     *ready_root = 0;
+    ro_mounts_follow();
     if (crashed()) return -1;
     rotate_backup();
     return 0;
@@ -514,6 +529,7 @@ static uint32_t save_commit_locked(void) {
     ready_seq++;
     if (*ready_root) remove_tree(ready_root);   // superseded: the working copy it was made from held all of it
     snprintf(ready_root, sizeof ready_root, "%s", ready);
+    ro_mounts_follow();
     plat_xchg32(&save_dirty, 0);
     if (crashed()) return FS_R_INVALID_ARGUMENT;
     int waits = swap_in();
@@ -589,6 +605,20 @@ static uint32_t save_commit(void) {
 }
 
 // ---- storage roots
+// One process per profile folder: a second one's recovery and working copy would replace this one's under save-tx, and
+// its commits would be lost. The lock lives as long as the process; a previous run still ending gets 3 s to let go.
+static void lock_profile(void) {
+    char p[PATH_CAP];
+    need(snprintf(p, sizeof p, "%s/instance.lock", profile) < (int)sizeof p, "profile path");
+    int got = plat_file_lock(p);
+    for (int i = 0; !got && i < 30; i++) {
+        plat_sleep_ms(100);
+        got = plat_file_lock(p);
+    }
+    if (!got) rt_fatal("fs: another instance of the game is using the profile folder %s; close it first", profile);
+    if (got < 0) rt_log("fs: cannot lock %s; a second instance on this profile would not be noticed", p);
+}
+
 static void storage_init(void *param) {
     (void)param;
     if (!*profile)
@@ -596,6 +626,7 @@ static void storage_init(void *param) {
     uint64_t uid[2];
     char p[PATH_CAP];
     make_dirs(profile);
+    lock_profile();   // before anything in the folder is made, recovered or deleted
     account_uid(uid);
     snprintf(p, sizeof p, "%s/save", profile);
     make_dirs(p);
@@ -755,13 +786,37 @@ static uint8_t save_exists(uint64_t application, const uint64_t *uid) {
     return application == APPLICATION_ID && my_uid(uid);
 }
 
-// Other titles' save data (data-link bonuses) is not present on this host.
+// Other titles' save data (data-link bonuses) is not present on this host. The mount shows the newest save, also while
+// a finished commit waits in save-tx (ro_mounts_follow).
 static uint32_t mount_save_ro(const char *name, uint64_t application, const uint64_t *uid) {
     if (!save_exists(application, uid)) return FS_R_TARGET_NOT_FOUND;
     HITCH("save_mount_begin", __func__, 0, 0);
-    const uint32_t r = mount_add(name, M_SAVE_RO, save_root);
+    save_wait_commit();
+    plat_mutex_lock(&tx_lock);
+    const uint32_t r = mount_add(name, M_SAVE_RO, newest_save());
+    plat_mutex_unlock(&tx_lock);
     HITCH("save_mount_end", __func__, r, 0);
     return r;
+}
+
+// Around an open or a lookup by path: on a read-only save mount, waits for a queued Commit and keeps the next one from
+// renaming the save in between. 1 when save_ro_release has to follow.
+static int save_ro_hold(const char *path) {
+    const char *colon = path ? strchr(path, ':') : NULL;
+    if (!colon) return 0;
+    size_t n = (size_t)(colon - path);
+    int ro = 0;
+    plat_mutex_lock_shared(&lock);
+    for (int i = 0; i < NMOUNTS; i++)
+        if (mounts[i].kind == M_SAVE_RO && strlen(mounts[i].name) == n && !strncmp(mounts[i].name, path, n)) ro = 1;
+    plat_mutex_unlock_shared(&lock);
+    if (!ro) return 0;
+    save_wait_commit();
+    plat_mutex_lock(&tx_lock);
+    return 1;
+}
+static void save_ro_release(int held) {
+    if (held) plat_mutex_unlock(&tx_lock);
 }
 
 static uint32_t mount_temp(const char *name) {
@@ -1153,7 +1208,10 @@ static uint32_t delete_recursive(const char *path) {
     uint32_t r = save_change_path(path, p, sizeof p);
     if (r) return r;
     if (plat_fs_kind(p) != PLAT_FS_DIR) return FS_R_PATH_NOT_FOUND;
-    return remove_tree(p) ? FS_R_INVALID_ARGUMENT : 0;
+    // "save:/": the mount's root is emptied and stays, or later creates and the next Commit would find no directory
+    const char *rest = strchr(path, ':') + 1;
+    int is_root = !rest[strspn(rest, "/")];
+    return (is_root ? remove_entries(p) : remove_tree(p)) ? FS_R_INVALID_ARGUMENT : 0;
 }
 
 static uint32_t open_directory(uint64_t *out, const char *path, int mode) {
@@ -1255,10 +1313,20 @@ static void close_directory(uint64_t h) {
 // and ApplicationId are 8-byte structs passed in one register; Uid, ReadOption and WriteOption by reference.
 #define I32(i) ((int32_t)arg_x(c, i))
 #define I64(i) ((int64_t)arg_x(c, i))
-static void ov_open_file(Cpu *c) { ret_x(c, open_file(arg_p(c, 0), arg_p(c, 1), I32(2))); }
+static void ov_open_file(Cpu *c) {
+    int held = save_ro_hold(arg_p(c, 1));
+    uint32_t r = open_file(arg_p(c, 0), arg_p(c, 1), I32(2));
+    save_ro_release(held);
+    ret_x(c, r);
+}
 static void ov_file_size(Cpu *c) { ret_x(c, file_size(arg_p(c, 0), arg_x(c, 1))); }
 static void ov_close_file(Cpu *c) { close_file(arg_x(c, 0)); }
-static void ov_entry_type(Cpu *c) { ret_x(c, entry_type(arg_p(c, 0), arg_p(c, 1))); }
+static void ov_entry_type(Cpu *c) {
+    int held = save_ro_hold(arg_p(c, 1));
+    uint32_t r = entry_type(arg_p(c, 0), arg_p(c, 1));
+    save_ro_release(held);
+    ret_x(c, r);
+}
 static void ov_read_file(Cpu *c) { ret_x(c, read_file(arg_p(c, 0), arg_x(c, 1), I64(2), arg_p(c, 3), arg_x(c, 4))); }
 static void ov_read_options(Cpu *c) { ret_x(c, read_file(arg_p(c, 0), arg_x(c, 1), I64(2), arg_p(c, 3), arg_x(c, 4))); }
 static void ov_read_exact(Cpu *c) { ret_x(c, read_exact(arg_x(c, 0), I64(1), arg_p(c, 2), arg_x(c, 3))); }
@@ -1270,7 +1338,12 @@ static void ov_delete_file(Cpu *c) { ret_x(c, delete_file(arg_p(c, 0))); }
 static void ov_rename_file(Cpu *c) { ret_x(c, rename_file(arg_p(c, 0), arg_p(c, 1))); }
 static void ov_create_directory(Cpu *c) { ret_x(c, create_directory(arg_p(c, 0))); }
 static void ov_delete_recursive(Cpu *c) { ret_x(c, delete_recursive(arg_p(c, 0))); }
-static void ov_open_directory(Cpu *c) { ret_x(c, open_directory(arg_p(c, 0), arg_p(c, 1), I32(2))); }
+static void ov_open_directory(Cpu *c) {
+    int held = save_ro_hold(arg_p(c, 1));
+    uint32_t r = open_directory(arg_p(c, 0), arg_p(c, 1), I32(2));
+    save_ro_release(held);
+    ret_x(c, r);
+}
 static void ov_read_directory(Cpu *c) { ret_x(c, read_directory(arg_p(c, 0), arg_p(c, 1), arg_x(c, 2), I64(3))); }
 static void ov_close_directory(Cpu *c) { close_directory(arg_x(c, 0)); }
 static void ov_entry_count(Cpu *c) { ret_x(c, directory_entry_count(arg_p(c, 0), arg_x(c, 1))); }

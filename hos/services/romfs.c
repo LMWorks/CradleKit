@@ -64,11 +64,14 @@ static void nup_walk(const uint8_t *t, uint64_t tsize, uint64_t ndirs, uint64_t 
     typedef struct { uint32_t dir; char *prefix; } Item;
     size_t sn = 0, scap = 16;
     Item *stack = malloc(scap * sizeof *stack);
-    if (!stack) rt_fatal("RomFS: out of memory reading %s", root);
+    uint8_t *seen = calloc(ndirs / 8 + 1, 1);   // a directory has one parent: a second visit is a cycle
+    if (!stack || !seen) rt_fatal("RomFS: out of memory reading %s", root);
     stack[sn++] = (Item){top, strdup("")};
     while (sn) {
         Item it = stack[--sn];
         if (it.dir >= ndirs || dirs + (uint64_t)it.dir * 24 + 24 > tsize) rt_fatal("RomFS: %s: bad directory record", root);
+        if (seen[it.dir / 8] >> (it.dir % 8) & 1) rt_fatal("RomFS: %s: directory %u is listed twice", root, it.dir);
+        seen[it.dir / 8] |= (uint8_t)(1u << (it.dir % 8));
         const uint8_t *d = t + dirs + (uint64_t)it.dir * 24;
         uint32_t first = rd32(d + 8), count = rd32(d + 12);   // after the name (offset, length)
         for (uint64_t k = first; k < (uint64_t)first + count; k++) {
@@ -100,6 +103,7 @@ static void nup_walk(const uint8_t *t, uint64_t tsize, uint64_t ndirs, uint64_t 
         }
         free(it.prefix);
     }
+    free(seen);
     free(stack);
 }
 
@@ -113,12 +117,17 @@ static void nup_load(void) {
     if (memcmp(th, "TOC\x01", 4)) rt_fatal("RomFS: %s has no table of contents", root);
     uint32_t nt = rd32(th + 4);
     uint64_t ndirs = rd64(th + 8), nfiles = rd64(th + 16), pool = rd64(th + 24), pool_size = rd64(th + 32);
+    const uint64_t most = 1ull << 31;   // each field alone first, so that no sum or product below wraps
+    if (pool > most || pool_size > most - pool || ndirs > most / 24 || nfiles > most / 80)
+        rt_fatal("RomFS: %s: table of contents too large (%llu + %llu bytes, %llu folders, %llu files)", root,
+                 (unsigned long long)pool, (unsigned long long)pool_size, (unsigned long long)ndirs,
+                 (unsigned long long)nfiles);
     uint64_t tsize = pool + pool_size;
-    if (tsize > (1ull << 31)) rt_fatal("RomFS: %s: table of contents of %llu bytes", root, (unsigned long long)tsize);
+    uint64_t dirs = 0x30 + (uint64_t)nt * 0x40, files = dirs + ndirs * 24, children = files + nfiles * 80;
+    if (children > tsize) rt_fatal("RomFS: %s: the records do not fit its table of contents", root);
     uint8_t *t = malloc(tsize);
     if (!t) rt_fatal("RomFS: out of memory reading %s", root);
     nup_read_at(t, tsize, toc);
-    uint64_t dirs = 0x30 + (uint64_t)nt * 0x40, files = dirs + ndirs * 24, children = files + nfiles * 80;
     size_t cap = 0;
     for (uint32_t i = 0; i < nt; i++) {   // base (kind 0) and update (kind 1) records; add-on content (2) is not the game
         const uint8_t *r = t + 0x30 + (uint64_t)i * 0x40;
@@ -379,12 +388,24 @@ uint32_t romfs_host_path(const char *path, char *out, size_t cap) {
     return host_path(out, cap, p) ? 0 : FS_R_PATH_NOT_FOUND;
 }
 
+// path without its trailing separators ("rom:/Orbitals/Content/Paks/", Unreal's pak search, names the directory itself;
+// the root keeps its one) in out. 0 when there is no path or it does not fit.
+static int path_trim(const char *path, char *out, size_t cap) {
+    size_t n = path ? strlen(path) : 0;
+    if (!path || n >= cap) return 0;
+    memcpy(out, path, n + 1);
+    while (n > 1 && out[n - 1] == '/' && out[n - 2] != ':') out[--n] = 0;
+    return 1;
+}
+
 uint32_t romfs_entry_type(int *out, const char *path) {
     if (!out) return FS_R_INVALID;
-    const char *p = romfs_path_relative(mount_name, path);
+    char trimmed[PLAT_PATH_MAX * 2];
+    if (!path_trim(path, trimmed, sizeof trimmed)) return FS_R_PATH_NOT_FOUND;
+    const char *p = romfs_path_relative(mount_name, trimmed);
+    if (!p && romfs_is_root(trimmed)) p = "";
+    if (!p) return FS_R_PATH_NOT_FOUND;
     if (nup) {
-        if (!p) p = romfs_is_root(path) ? "" : NULL;
-        if (!p) return FS_R_PATH_NOT_FOUND;
         if (*p && nup_find(p)) *out = FS_ENTRY_FILE;
         else if (nup_is_dir(p)) *out = FS_ENTRY_DIRECTORY;
         else return FS_R_PATH_NOT_FOUND;
@@ -392,7 +413,8 @@ uint32_t romfs_entry_type(int *out, const char *path) {
         return 0;
     }
     char hp[PLAT_PATH_MAX * 3];
-    if (!p || !host_path(hp, sizeof hp, p)) return FS_R_PATH_NOT_FOUND;
+    if (!(*p ? host_path(hp, sizeof hp, p) : snprintf(hp, sizeof hp, "%s", root) < (int)sizeof hp))
+        return FS_R_PATH_NOT_FOUND;
     if (plat_file_exists(hp)) *out = FS_ENTRY_FILE;
     else if (plat_dir_exists(hp)) *out = FS_ENTRY_DIRECTORY;
     else return FS_R_PATH_NOT_FOUND;
@@ -403,14 +425,9 @@ uint32_t romfs_entry_type(int *out, const char *path) {
 // The directory's entries, each once through add (name, PLAT_FS_FILE or PLAT_FS_DIR, size): the folder's own listing,
 // or the package's files and folders one level under the path. 0, or FS_R_PATH_NOT_FOUND when it is no directory.
 uint32_t romfs_list(const char *path, int (*add)(const char *name, int kind, uint64_t size, void *ctx), void *ctx) {
-    // "rom:/Orbitals/Content/Paks/": a directory named with its trailing separators (Unreal's pak search) is the
-    // directory itself
     char trimmed[PLAT_PATH_MAX * 2];
-    size_t tl = path ? strlen(path) : 0;
-    if (tl >= sizeof trimmed) return FS_R_PATH_NOT_FOUND;
-    if (path) memcpy(trimmed, path, tl + 1);
-    while (tl > 1 && trimmed[tl - 1] == '/' && trimmed[tl - 2] != ':') trimmed[--tl] = 0;
-    path = path ? trimmed : NULL;
+    if (!path_trim(path, trimmed, sizeof trimmed)) return FS_R_PATH_NOT_FOUND;
+    path = trimmed;
     if (!nup) {
         char hp[PLAT_PATH_MAX * 3];
         uint32_t r = romfs_host_path(path, hp, sizeof hp);

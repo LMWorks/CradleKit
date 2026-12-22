@@ -441,7 +441,7 @@ static void frame_to_slot(Dec *d, CioMediaFrame *f, Slot *s) {
 // packet; counts the events due in sig_in / sig_out
 static void pump_job(void *arg) {
     Dec *d = arg;
-    int again_eos = 0;
+    int again_eos = 0, bad_eos = 0;
     for (;;) {
         plat_mutex_lock(&d->mu);
         int k = -1;
@@ -457,6 +457,7 @@ static void pump_job(void *arg) {
             uint64_t t0 = plat_now_ns();
             int r = cio_media_receive(d->s, &f);
             if (r == CIO_MEDIA_OK) {
+                bad_eos = 0;
                 uint64_t dt = plat_now_ns() - t0;
                 d->dec_ns += dt;
                 if (dt > d->dec_max) d->dec_max = dt;
@@ -481,6 +482,12 @@ static void pump_job(void *arg) {
                 continue;
             }
             if (r < 0 && !d->red++) rt_log("movie: [RED] cio_media_receive: %s", cio_media_status_name(r));
+            if (r < 0 && d->eos_sent && !d->drained) {
+                // broken data at the end of the stream: on to the frames behind it, and the end-of-stream output comes
+                // even from a decoder that only fails, or a player waiting for it with no output held would hang
+                if (bad_eos++ < 64) continue;
+                goto eos_out;
+            }
         } else if (d->eos_sent && !d->drained) {
             goto eos_out;
         }

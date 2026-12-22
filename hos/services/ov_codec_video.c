@@ -171,23 +171,41 @@ static uint64_t gsym(const char *name) {
 
 // A guest SystemEventType (manual clear) standing for the game object at `key`: the same one for the same object, so
 // decoder after decoder (and movie after movie) reuses its event instead of filling the kernel's table of bound
-// events, and nothing the game clears or reuses in its own memory is bound. Guest thread only; leaves x0-x2 changed.
+// events, and nothing the game clears or reuses in its own memory is bound. A finalized decoder's or destroyed sync
+// point event's stays its object's until the table is full; then the one given up longest ago goes to the new object,
+// cleared. Guest thread only; leaves x0-x2 changed.
+static struct { uint64_t key, ev, freed; } g_evt[CV_EVENTS];   // freed: 0 in use, else the order it was given up in
+static int g_nevt;
+static uint64_t g_evt_frees;
+static PlatMutex g_evt_lock = PLAT_MUTEX_INIT;   // never held with g_mu
+
 static uint64_t event_for(Cpu *c, uint64_t key) {
-    static struct { uint64_t key, ev; } tab[CV_EVENTS];
-    static int n;
-    static PlatMutex tlock = PLAT_MUTEX_INIT;
-    plat_mutex_lock(&tlock);
-    uint64_t ev = 0;
-    for (int i = 0; i < n && !ev; i++)
-        if (tab[i].key == key) ev = tab[i].ev;
-    if (!ev) {
-        if (n == CV_EVENTS) rt_fatal("codec: more than %d decoder and sync point event objects", CV_EVENTS);
-        ev = (uint64_t)(uintptr_t)mem_kernel_alloc(0x100, 16);
-        tab[n].key = key, tab[n++].ev = ev;
+    plat_mutex_lock(&g_evt_lock);
+    int k = -1, oldest = -1, taken = 0;
+    for (int i = 0; i < g_nevt && k < 0; i++) {
+        if (g_evt[i].key == key) k = i;
+        else if (g_evt[i].freed && (oldest < 0 || g_evt[i].freed < g_evt[oldest].freed)) oldest = i;
     }
-    plat_mutex_unlock(&tlock);
+    if (k < 0 && g_nevt < CV_EVENTS) {
+        k = g_nevt++;
+        g_evt[k].ev = (uint64_t)(uintptr_t)mem_kernel_alloc(0x100, 16);
+    } else if (k < 0) {
+        if (oldest < 0) rt_fatal("codec: more than %d decoder and sync point event objects", CV_EVENTS);
+        k = oldest, taken = 1;
+    }
+    g_evt[k].key = key, g_evt[k].freed = 0;
+    uint64_t ev = g_evt[k].ev;
+    plat_mutex_unlock(&g_evt_lock);
     kern_bind_system_event(c, ev, 0);   // once per event
+    if (taken) kern_clear_system_event(ev);
     return ev;
+}
+// The object at key is gone: its event may go to another one (event_for).
+static void event_release(uint64_t key) {
+    plat_mutex_lock(&g_evt_lock);
+    for (int i = 0; i < g_nevt; i++)
+        if (g_evt[i].key == key && !g_evt[i].freed) g_evt[i].freed = ++g_evt_frees;
+    plat_mutex_unlock(&g_evt_lock);
 }
 
 // ---- sync handles and sync point events
@@ -545,6 +563,7 @@ static int dec_free(uint64_t t) {
     for (uint32_t k = 0; k < d->qcount; k++) free(d->q[(d->qhead + k) % CV_HOLD].data);
     free(d->csd);
     ST32(t, 0);
+    event_release(t);   // after the join: the thread signalled it
     rt_log("codec: %s decoder %u finalized: %llu packets, %llu pictures", k_name[d->codec], d->id,
            (unsigned long long)d->submits, (unsigned long long)d->pictures);
     free(d);
@@ -996,12 +1015,14 @@ static void ov_sp_cancel(Cpu *c) {
     plat_mutex_unlock(&g_mu);
     kern_clear_system_event(ev);
 }
-// void DestroySyncPointEvent(SyncPointEventType *): unarmed; the event stays bound for the next Create on the object
+// void DestroySyncPointEvent(SyncPointEventType *): unarmed; the event stays bound for the next Create on the object,
+// or for another object when the table is full
 static void ov_sp_destroy(Cpu *c) {
-    uint64_t ev = event_for(c, arg_x(c, 0));
+    uint64_t e = arg_x(c, 0), ev = event_for(c, e);
     lock_guest();
     spt_unarm(ev);
     plat_mutex_unlock(&g_mu);
+    event_release(e);
 }
 // bool TryWaitSyncPoint(const SyncPointHandle &) and bool nn::gs::TryWaitNativeSync(const NativeSyncHandle &): a
 // decoder's handle answers from its buffer, any other goes to the SDK's own function (signalled where it has none)

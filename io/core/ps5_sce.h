@@ -88,10 +88,9 @@ int sceAudioOutOutput(int32_t port, const void *samples);   // blocks while the 
 int sceAudioOutClose(int32_t port);
 
 // ---- libSceAudioOut: AudioOut2 (the pad's vibration port; input/ps5/haptics_ps5.cpp). Declared here from the
-// interface's facts (io/README.md, "DualSense haptics"). The module exports these under a library of their own,
-// libSceAudioOut2, while a title link names every import of a module after the module (the payload SDK's stub has no
-// library names): a direct import binds libSceAudioOut, which the loader leaves unresolved, and the first call jumps
-// to address 0. They are resolved by name from the loaded module instead (cio_ps5_ao2).
+// interface's facts (io/README.md, "DualSense haptics"). The module libSceAudioOut.sprx exports these under its
+// separate library libSceAudioOut2; the title link binds them there (DT_SCE_IMPORT_LIB). cio_ps5_ao2 verifies that
+// every entry resolved non-NULL before use so an older link tool falls back to two motors instead of jumping to 0.
 #define SCE_PAD_VIBRATION_MODE_ADVANCED 1   // the pad's default: audio reaches the actuators
 enum {
     CIO_AO2_CONTEXT_FLAG_MAIN = 1,
@@ -124,6 +123,18 @@ typedef struct { const void *data; } CioAo2Pcm;   // the PCM attribute's value: 
 _Static_assert(sizeof(CioAo2ContextParam) == 64, "AudioOut2 context parameters are 64 bytes");
 _Static_assert(sizeof(CioAo2PortParam) == 64 && offsetof(CioAo2PortParam, user) == 0x10, "port parameters: 64 bytes");
 _Static_assert(sizeof(CioAo2Attribute) == 24, "AudioOut2 attributes are 24 bytes");
+int sceAudioOut2Initialize(void);
+int sceAudioOut2ContextResetParam(CioAo2ContextParam *param);
+int sceAudioOut2ContextQueryMemory(const CioAo2ContextParam *param, size_t *size);
+int sceAudioOut2ContextCreate(const CioAo2ContextParam *param, void *memory, size_t size, CioAo2Context *ctx);
+int sceAudioOut2ContextDestroy(CioAo2Context ctx);
+int sceAudioOut2ContextAdvance(CioAo2Context ctx);
+int sceAudioOut2ContextPush(CioAo2Context ctx, uint32_t blocking);
+int sceAudioOut2UserCreate(uint32_t user_id, CioAo2User *user);
+int sceAudioOut2UserDestroy(CioAo2User user);
+int sceAudioOut2PortCreate(CioAo2Context ctx, const CioAo2PortParam *param, CioAo2Port *port);
+int sceAudioOut2PortDestroy(CioAo2Port port);
+int sceAudioOut2PortSetAttributes(CioAo2Port port, const CioAo2Attribute *attrs, uint32_t count);
 typedef struct {   // each member: sceAudioOut2<Name>
     int (*Initialize)(void);
     int (*ContextResetParam)(CioAo2ContextParam *param);
@@ -138,7 +149,7 @@ typedef struct {   // each member: sceAudioOut2<Name>
     int (*PortDestroy)(CioAo2Port port);
     int (*PortSetAttributes)(CioAo2Port port, const CioAo2Attribute *attrs, uint32_t count);
 } CioAo2Api;
-// Resolved once from libSceAudioOut (haptics_ps5.cpp); NULL, logged once, when the module or any member is missing.
+// Returns the directly imported libSceAudioOut2 table once all 12 entries are verified non-NULL; else NULL, logged once.
 const CioAo2Api *cio_ps5_ao2(void);
 
 #ifdef __cplusplus

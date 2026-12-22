@@ -65,7 +65,7 @@ on the main thread.
 runtime's settings change, then `cio_input_poll(player, flags, &poll)`: Switch button bits (stick directions included),
 stick axes, and the shortcuts that fired (`CIO_ACT_MENU`, `_FULLSCREEN`, `_OVERLAY`) for the runtime to act on.
 Player 0 has the keyboard, the mouse camera and the script; every player has a device (hot swap as DKB Recomp, or
-co-op: `player1_keep`, switched with `cio_input_set_player1_keep` when the game asks for more players), a remote keyboard or script lines `p<N>`. Rumble: `cio_input_rumble` (two
+co-op: `player1_keep`, switched with `cio_input_set_player1_keep` when the game asks for more players), a remote keyboard or script lines `p<N>`. On PS5, connected DualSense pads are ordered by the console's `sceUserServiceGetLoginUserIdList` (1P–4P login slot order) and removed after the grace window when offline so disconnected pads do not occupy player slots. Rumble: `cio_input_rumble` (two
 motors), `_hd` (Switch Pro / Joy-Con HD packets), `_stream` (every HD value: Switch 2 over Bluetooth, and the
 DualSense's waveform haptics on the PS5); the runtime calls all three for every player, and each device takes one kind
 at a time (see "DualSense haptics"). Motion:
@@ -148,11 +148,12 @@ side through the caller's curve, so the chain lives here and not in every runtim
 drives the three calls itself, for player 0 only).
 
 **PS5** (`input/ps5/haptics_ps5.cpp`, `input/ps5/input_ps5.cpp`). Facts used (the console's AudioOut2 interface, all
-declared by hand in `core/ps5_sce.h`). The functions are not imported: libSceAudioOut exports them under its library
-`libSceAudioOut2`, and the title link names every import of a module after the module, so an import resolves to 0
-(the first console run, 2026-12-21, jumped to address 0 on `sceAudioOut2Initialize`). `cio_ps5_ao2` takes the module's
-handle (`cio_ps5_system_module`: `sceKernelLoadStartModule` on /<sandbox word>/common/lib, where a game sees /system; already loaded by the title) and resolves the twelve by name with `sceKernelDlsym`;
-a name that is missing is logged and the pads keep two motors.
+declared by hand in `core/ps5_sce.h`). `libSceAudioOut.sprx` exports these twelve functions under its separate library
+`libSceAudioOut2`, not under the module-named library `libSceAudioOut`, so `sceKernelDlsym` returns `0x80020003` and a
+single-library title link leaves them unresolved (0). The title link (`ps5-native-tool`) emits a second
+`DT_SCE_IMPORT_LIB` entry for `libSceAudioOut2` under `libSceAudioOut.sprx` and binds `sceAudioOut2*` to it directly.
+`cio_ps5_ao2` verifies that all twelve imported pointers resolved non-NULL (through a volatile load) before use; if an
+older link tool leaves any entry unresolved, it logs once and the pads keep two motors.
 - `sceAudioOut2Initialize()` once: success, "already initialised" (0x80268004) and "not ready" (0x80268008) all go on.
 - A context per pad: parameters are six u32 (max ports, max object ports, guaranteed object ports, queue depth, grains,
   flags) and ten reserved u32, reset by `sceAudioOut2ContextResetParam`; here 2 ports, no object ports, queue depth 1,

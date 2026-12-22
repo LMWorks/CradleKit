@@ -11,6 +11,7 @@
 // Threads: every public call takes g_lock for the registry and the players; scripts have their own lock. The motion
 // thread reads sensors under g_lock at 250 Hz. Nothing allocates per poll: the registry, the players and the poll
 // buffers are fixed arrays.
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -269,6 +270,41 @@ void assign(void) {
         if (r < 0) continue;   // too early to tell: a later scan decides
         e->decided = 1, e->accept = r > 0, e->guest = guest;
         (void)guests;
+    }
+    bool has_system_slots = false;
+    if (!g_pref[0]) {
+        for (int i = 0; i < g_ndevs; i++)
+            if (eligible(&g_devs[i]) && g_devs[i].d.system_slot > 0) has_system_slots = true;
+    }
+    if (has_system_slots) {
+        Device *ordered[MAX_DEVICES];
+        int n = 0;
+        for (int i = 0; i < g_ndevs && n < MAX_DEVICES; i++)
+            if (eligible(&g_devs[i])) ordered[n++] = &g_devs[i];
+        // Sort by system_slot ascending (0/unset last), tie-break by arrival seq.
+        for (int i = 1; i < n; i++) {
+            Device *cur = ordered[i];
+            int cs = cur->d.system_slot > 0 ? cur->d.system_slot : INT_MAX;
+            int j = i;
+            while (j > 0) {
+                int ps = ordered[j - 1]->d.system_slot > 0 ? ordered[j - 1]->d.system_slot : INT_MAX;
+                if (ps < cs || (ps == cs && ordered[j - 1]->seq <= cur->seq)) break;
+                ordered[j] = ordered[j - 1];
+                j--;
+            }
+            ordered[j] = cur;
+        }
+        uint32_t want[CIO_MAX_PLAYERS] = {};
+        int k = 0;
+        for (int p = 0; p < g_max_players; p++) {
+            if (p > 0 && g_players[p].remote) continue;
+            if (k < n) want[p] = ordered[k++]->id;
+        }
+        for (int p = 0; p < g_max_players; p++)
+            if (g_players[p].dev && g_players[p].dev != want[p]) player_release(p, 0);
+        for (int p = 0; p < g_max_players; p++)
+            if (want[p] && g_players[p].dev != want[p]) player_take(p, dev_by_id(want[p]));
+        return;
     }
     Player *p0 = &g_players[0];
     if (g_cfg.player1_hot_swap) {

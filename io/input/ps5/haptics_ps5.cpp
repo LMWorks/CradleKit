@@ -207,30 +207,36 @@ extern "C" const CioAo2Api *cio_ps5_ao2(void) {
     cio::Lock l(&mu);
     if (state) return state > 0 ? &api : NULL;
     state = -1;
-    const int h = cio_ps5_system_module("libSceAudioOut.sprx");   // the title's own import: only its handle
-    if (h < 0) {
-        cio::log("input: PS5 AudioOut2: no handle for libSceAudioOut (%#x)", (unsigned)h);
-        return NULL;
-    }
-    static const struct { const char *name; size_t at; } members[] = {
-#define M(n) {"sceAudioOut2" #n, offsetof(CioAo2Api, n)}
+    static const struct { const char *name; uintptr_t fn; } members[] = {
+#define M(n) {"sceAudioOut2" #n, (uintptr_t)&sceAudioOut2##n}
         M(Initialize), M(ContextResetParam), M(ContextQueryMemory), M(ContextCreate), M(ContextDestroy),
         M(ContextAdvance), M(ContextPush), M(UserCreate), M(UserDestroy), M(PortCreate), M(PortDestroy),
         M(PortSetAttributes),
 #undef M
     };
-    CioAo2Api got;
     for (const auto &m : members) {
-        void *p = NULL;
-        const int r = sceKernelDlsym(h, m.name, &p);
-        if (r < 0 || !p) {
-            cio::log("input: PS5 AudioOut2: %s not found in libSceAudioOut (%#x)", m.name, (unsigned)r);
+        volatile uintptr_t p = m.fn;
+        if (!p) {
+            cio::log("input: PS5 AudioOut2: %s unresolved (title link needs libSceAudioOut2)", m.name);
             return NULL;
         }
-        memcpy((char *)&got + m.at, &p, sizeof p);
     }
-    api = got, state = 1;
-    cio::log("input: PS5 AudioOut2 resolved from libSceAudioOut (handle %#x)", (unsigned)h);
+    api = {
+        sceAudioOut2Initialize,
+        sceAudioOut2ContextResetParam,
+        sceAudioOut2ContextQueryMemory,
+        sceAudioOut2ContextCreate,
+        sceAudioOut2ContextDestroy,
+        sceAudioOut2ContextAdvance,
+        sceAudioOut2ContextPush,
+        sceAudioOut2UserCreate,
+        sceAudioOut2UserDestroy,
+        sceAudioOut2PortCreate,
+        sceAudioOut2PortDestroy,
+        sceAudioOut2PortSetAttributes,
+    };
+    state = 1;
+    cio::log("input: PS5 AudioOut2 imported from libSceAudioOut2");
     return &api;
 }
 #endif   // __PROSPERO__

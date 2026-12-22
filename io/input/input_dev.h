@@ -44,6 +44,7 @@ struct DeviceDesc {
     int east_labelled_a;    // the east face button is labelled A (Nintendo layout under "auto")
     int labels[4];          // CIO_PAD_LABEL_* of south, east, west, north
     int switch1_hd;         // takes Switch 1 HD rumble packets (Switch Pro Controller, Joy-Con; not Switch 2 pads)
+    int system_slot;        // 1..N when the OS assigns player order (e.g. PS5 login slot + 1); 0 unset
 };
 
 // Registry (input.cpp). dev_add returns the new device's id; dev_gone marks it disconnected (its player lets it go at

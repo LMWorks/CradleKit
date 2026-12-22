@@ -41,6 +41,7 @@ const float GRAVITY = 9.80665f;
 
 struct Pad {
     int32_t user, handle;
+    int login_slot;            // 0..3 index in SceUserServiceLoginUserIdList, -1 unknown
     uint32_t id;               // registry id, 0 none
     uint64_t seen_ns;          // the last sample that said connected
     ScePadData last;
@@ -60,14 +61,17 @@ int present(const Pad *p) { return p->handle >= 0 && p->seen_ns && plat_now_ns()
 void rest(Pad *p) {
     *p = Pad{};
     p->user = p->handle = -1;
+    p->login_slot = -1;
     p->last.left_x = p->last.left_y = p->last.right_x = p->last.right_y = 128;
 }
+
+int pad_slot(const Pad *p) { return p->login_slot >= 0 ? p->login_slot : (int)(p - g_pads); }
 
 int set_mode(Pad *p, int mode) {
     if (p->mode == mode) return 0;
     int r = scePadSetVibrationMode(p->handle, mode);
     if (r >= 0) p->mode = mode;
-    cio::log("input: PS5 pad %d vibration mode %s: %#x", (int)(p - g_pads) + 1,
+    cio::log("input: PS5 pad %d vibration mode %s: %#x", pad_slot(p) + 1,
              mode == SCE_PAD_VIBRATION_MODE_ADVANCED ? "advanced (waveform)" : "compatible (two motors)", (unsigned)r);
     return r;
 }
@@ -84,11 +88,11 @@ void vibrate(Pad *p, uint8_t large, uint8_t small) {
 int haptics_on(Pad *p) {
     vibrate(p, 0, 0);
     p->rumble_until_ns = 0;
-    int i = (int)(p - g_pads), r = set_mode(p, SCE_PAD_VIBRATION_MODE_ADVANCED);
-    if (r >= 0) p->haptics = cio::input::ps5::haptics_start(p->user, i);
+    int slot = pad_slot(p), r = set_mode(p, SCE_PAD_VIBRATION_MODE_ADVANCED);
+    if (r >= 0) p->haptics = cio::input::ps5::haptics_start(p->user, slot);
     if (!p->haptics) {
         p->haptics_failed = 1;
-        cio::log("input: PS5 pad %d: no waveform haptics (%s), two motors instead", i + 1,
+        cio::log("input: PS5 pad %d: no waveform haptics (%s), two motors instead", slot + 1,
                  r < 0 ? "the advanced vibration mode was refused" : "the vibration port could not be set up");
     }
     return p->haptics != NULL;
@@ -180,18 +184,20 @@ int d_stream_active(void *ctx, int allowed) {
     Pad *p = (Pad *)ctx;
     if (p->haptics && (!allowed || cio::input::ps5::haptics_failed(p->haptics))) {
         haptics_off(p, allowed);
-        if (!allowed) cio::log("input: PS5 pad %d: waveform haptics turned off, two motors", (int)(p - g_pads) + 1);
+        if (!allowed) cio::log("input: PS5 pad %d: waveform haptics turned off, two motors", pad_slot(p) + 1);
     }
     return p->haptics != NULL;
 }
 const DeviceOps ops = {d_open, d_close, d_read, d_sensors_on, d_sensor_read, d_rumble, NULL, NULL, d_stream, NULL, NULL,
                        d_stream_active};
 
-void list(Pad *p, int index) {
+void list(Pad *p) {
+    const int slot = pad_slot(p);
     DeviceDesc d = {};
     d.ops = &ops;
     d.ctx = p;
-    snprintf(d.info.name, sizeof d.info.name, "DualSense (player %d)", index + 1);
+    d.system_slot = slot + 1;
+    snprintf(d.info.name, sizeof d.info.name, "DualSense (player %d)", slot + 1);
     snprintf(d.info.key, sizeof d.info.key, "ps5:user%d", (int)p->user);
     d.info.vendor = 0x054C, d.info.product = 0x0CE6, d.info.type = CIO_PAD_TYPE_PS5;
     d.info.rumble = d.info.sensors = d.info.haptics = 1;
@@ -200,7 +206,25 @@ void list(Pad *p, int index) {
     p->id = dev_add(d, 0);
 }
 
-int open_user(int i, int32_t user, int tries) {
+void sync_devices(void) {
+    for (auto &p : g_pads) {
+        if (p.handle < 0) continue;
+        const int online = present(&p);
+        if (online && !p.id) {
+            cio::log("input: PS5 pad %d online (user %d)", pad_slot(&p) + 1, (int)p.user);
+            list(&p);
+        } else if (!online && p.id) {
+            cio::log("input: PS5 pad %d offline (user %d)", pad_slot(&p) + 1, (int)p.user);
+            dev_gone(p.id, 0);
+            p.id = 0;
+            haptics_off(&p, 0);
+            vibrate(&p, 0, 0);
+            p.rumble_until_ns = 0;
+        }
+    }
+}
+
+int open_user(int i, int32_t user, int login_slot, int tries) {
     Pad *p = &g_pads[i];
     rest(p);
     int32_t h = -1;
@@ -215,10 +239,10 @@ int open_user(int i, int32_t user, int tries) {
         return 0;
     }
     p->user = user, p->handle = h;
+    p->login_slot = login_slot;
     // (the vibration mode is left alone here: the waveform needs the default ADVANCED one, the two motors set
     // COMPATIBLE when they are first driven)
-    cio::log("input: PS5 pad %d opened for user %d (handle %d)", i + 1, (int)user, (int)h);
-    list(p, i);
+    cio::log("input: PS5 pad opened for user %d (handle %d, login slot %d)", (int)user, (int)h, pad_slot(p) + 1);
     return 1;
 }
 
@@ -249,36 +273,51 @@ void read_all(void) {
             p.rumble_until_ns = 0;
         }
     }
+    sync_devices();
 }
 
-// The signed-in users again: the first device stays the initial user's, a user who signed out is let go (the handle
-// closed), a new one takes the first free slot.
+// Reconcile signed-in users and their login slots (sceUserServiceGetLoginUserIdList: index 0..3).
+// Handles stay open while a user stays signed in; sync_devices() exposes only connected pads.
 void scan(void) {
     if (plat_now_ns() < g_next_scan) return;
     g_next_scan = plat_now_ns() + SCAN_NS;
     SceUserServiceLoginUserIdList ul = {{-1, -1, -1, -1}};
     if (sceUserServiceGetLoginUserIdList(&ul) < 0) return;
-    for (int i = 1; i < PLAYERS; i++) {
+    for (int i = 0; i < PLAYERS; i++) {
         Pad *p = &g_pads[i];
         if (p->handle < 0) continue;
-        int in = 0;
-        for (int k = 0; k < 4; k++) in |= ul.user_id[k] >= 0 && ul.user_id[k] == p->user;
-        if (!in) {
-            cio::log("input: PS5 pad %d let go (user %d signed out)", i + 1, (int)p->user);
-            dev_gone(p->id, 0);
+        int slot = -1;
+        for (int k = 0; k < 4; k++) {
+            if (ul.user_id[k] >= 0 && ul.user_id[k] == p->user) {
+                slot = k;
+                break;
+            }
+        }
+        if (slot < 0) {
+            cio::log("input: PS5 pad %d let go (user %d signed out)", pad_slot(p) + 1, (int)p->user);
+            if (p->id) dev_gone(p->id, 0);
             haptics_off(p, 0);
             scePadClose(p->handle);
             rest(p);
+            continue;
+        }
+        if (slot != p->login_slot) {
+            cio::log("input: PS5 user %d login slot changed %d -> %d", (int)p->user, p->login_slot + 1, slot + 1);
+            p->login_slot = slot;
+            if (p->id) {
+                dev_gone(p->id, 0);
+                p->id = 0;
+            }
         }
     }
-    if (g_pads[0].handle < 0 && g_initial >= 0) open_user(0, g_initial, 1);
     for (int k = 0; k < 4; k++) {
         int32_t user = ul.user_id[k];
-        int known = user < 0 || user == g_initial;
+        if (user < 0) continue;
+        int known = 0;
         for (int i = 0; i < PLAYERS && !known; i++) known = g_pads[i].handle >= 0 && g_pads[i].user == user;
-        for (int i = 1; i < PLAYERS && !known; i++)
+        for (int i = 0; i < PLAYERS && !known; i++)
             if (g_pads[i].handle < 0) {
-                open_user(i, user, 1);
+                open_user(i, user, k, 1);
                 break;
             }
     }
@@ -287,14 +326,37 @@ void scan(void) {
 int start(const CioInputConfig *cfg) {
     for (auto &p : g_pads) rest(&p);
     if (cfg->ps5_pad_grace_ms > 0) g_grace_ns = (uint64_t)cfg->ps5_pad_grace_ms * 1000000ull;
-    (void)sceUserServiceInitialize(NULL);
+    int u_init = sceUserServiceInitialize(NULL);
     int u = sceUserServiceGetInitialUser(&g_initial), s = scePadInit();
     if (u < 0 || s < 0) {
         cio::log("input: PS5 pads: no user (%#x) or no pad service (%#x)", (unsigned)u, (unsigned)s);
         return 0;
     }
-    open_user(0, g_initial, 10);
-    scan();
+    SceUserServiceLoginUserIdList ul = {{-1, -1, -1, -1}};
+    int ul_r = sceUserServiceGetLoginUserIdList(&ul);
+    cio::log("input: PS5 users init=%#x initial=%d list=%#x [%d, %d, %d, %d]", (unsigned)u_init, (int)g_initial,
+             (unsigned)ul_r, (int)ul.user_id[0], (int)ul.user_id[1], (int)ul.user_id[2], (int)ul.user_id[3]);
+    int init_found = 0;
+    if (ul_r >= 0) {
+        for (int k = 0; k < 4; k++) {
+            int32_t user = ul.user_id[k];
+            if (user < 0) continue;
+            if (user == g_initial) init_found = 1;
+            for (int i = 0; i < PLAYERS; i++)
+                if (g_pads[i].handle < 0) {
+                    open_user(i, user, k, user == g_initial ? 10 : 1);
+                    break;
+                }
+        }
+    }
+    if (g_initial >= 0 && !init_found) {
+        for (int i = 0; i < PLAYERS; i++)
+            if (g_pads[i].handle < 0) {
+                open_user(i, g_initial, 0, 10);
+                break;
+            }
+    }
+    g_next_scan = plat_now_ns() + SCAN_NS;
     read_all();
     return 1;
 }

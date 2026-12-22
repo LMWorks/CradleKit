@@ -75,10 +75,11 @@ static const char *ram_dir_env;
 const char *ps5_root(void) { return root_dir; }
 int ps5_readonly(void) { return 1; }
 static int syscall_writes;
-void ps5_back_for_syscall(const void *buf, size_t n, int write) {
+int ps5_back_for_syscall(const void *buf, size_t n, int write) {
     (void)buf;
     (void)n;
     syscall_writes = write;
+    return 1;
 }
 const char *ps5_getenv(const char *suffix) { return strcmp(suffix, "PS5_RAM_DIR") ? NULL : ram_dir_env; }
 const char *ps5_app(void) { return "cradlekit-test"; }

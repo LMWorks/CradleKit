@@ -26,8 +26,9 @@ int gs_vertices(const CgRecHdr *h, const void *indices, int restart, std::vector
     if (h->op == CG_REC_DRAW) {
         const CgRecDraw *d = (const CgRecDraw *)(h + 1);
         if (d->count <= 0) return 0;
-        for (int32_t i = 0; i < d->count; i++) vx.push_back((uint32_t)(d->first + i));
-        hi = (uint32_t)(d->first + d->count - 1);
+        const uint32_t first = (uint32_t)d->first, count = (uint32_t)d->count;
+        for (uint32_t i = 0; i < count; i++) vx.push_back(first + i);
+        hi = count - 1 > UINT32_MAX - first ? UINT32_MAX : first + count - 1;   // (a range that wraps holds the last index)
     } else if (h->op == CG_REC_DRAW_IDX && indices) {
         const CgRecDrawIdx *d = (const CgRecDrawIdx *)(h + 1);
         if (d->count <= 0) return 0;

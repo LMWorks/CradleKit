@@ -18,6 +18,7 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -198,6 +199,60 @@ struct PassCauses {
     PassEnd pending = PASS_END_COUNT;
 };
 
+// A clear that writes only some channels (clear_rect, clear_in_pass): a triangle over the rectangle, its pixel stage
+// writing the push constant's four components. The vertex stage's source:
+//   void main() { gl_Position = vec4(gl_VertexIndex == 1 ? 3.0 : -1.0, gl_VertexIndex == 2 ? 3.0 : -1.0, 0.0, 1.0); }
+// and the pixel stage's, between whose halves goes its component type (float, int or uint, as the target's format):
+//   layout(push_constant) uniform P { vec4 v; }; layout(location = 0) out vec4 o; void main() { o = v; }
+static const uint32_t CLEAR_VS[] = {
+    0x07230203, 0x00010300, 0x0008000b, 0x00000022, 0x00000000, 0x00020011, 0x00000001, 0x0006000b, 0x00000001,
+    0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0007000f, 0x00000000,
+    0x00000004, 0x6e69616d, 0x00000000, 0x0000000d, 0x00000011, 0x00030047, 0x0000000b, 0x00000002, 0x00050048,
+    0x0000000b, 0x00000000, 0x0000000b, 0x00000000, 0x00050048, 0x0000000b, 0x00000001, 0x0000000b, 0x00000001,
+    0x00050048, 0x0000000b, 0x00000002, 0x0000000b, 0x00000003, 0x00050048, 0x0000000b, 0x00000003, 0x0000000b,
+    0x00000004, 0x00040047, 0x00000011, 0x0000000b, 0x0000002a, 0x00020013, 0x00000002, 0x00030021, 0x00000003,
+    0x00000002, 0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000004, 0x00040015,
+    0x00000008, 0x00000020, 0x00000000, 0x0004002b, 0x00000008, 0x00000009, 0x00000001, 0x0004001c, 0x0000000a,
+    0x00000006, 0x00000009, 0x0006001e, 0x0000000b, 0x00000007, 0x00000006, 0x0000000a, 0x0000000a, 0x00040020,
+    0x0000000c, 0x00000003, 0x0000000b, 0x0004003b, 0x0000000c, 0x0000000d, 0x00000003, 0x00040015, 0x0000000e,
+    0x00000020, 0x00000001, 0x0004002b, 0x0000000e, 0x0000000f, 0x00000000, 0x00040020, 0x00000010, 0x00000001,
+    0x0000000e, 0x0004003b, 0x00000010, 0x00000011, 0x00000001, 0x0004002b, 0x0000000e, 0x00000013, 0x00000001,
+    0x00020014, 0x00000014, 0x0004002b, 0x00000006, 0x00000016, 0x40400000, 0x0004002b, 0x00000006, 0x00000017,
+    0xbf800000, 0x0004002b, 0x0000000e, 0x0000001a, 0x00000002, 0x0004002b, 0x00000006, 0x0000001d, 0x00000000,
+    0x0004002b, 0x00000006, 0x0000001e, 0x3f800000, 0x00040020, 0x00000020, 0x00000003, 0x00000007, 0x00050036,
+    0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003d, 0x0000000e, 0x00000012,
+    0x00000011, 0x000500aa, 0x00000014, 0x00000015, 0x00000012, 0x00000013, 0x000600a9, 0x00000006, 0x00000018,
+    0x00000015, 0x00000016, 0x00000017, 0x000500aa, 0x00000014, 0x0000001b, 0x00000012, 0x0000001a, 0x000600a9,
+    0x00000006, 0x0000001c, 0x0000001b, 0x00000016, 0x00000017, 0x00070050, 0x00000007, 0x0000001f, 0x00000018,
+    0x0000001c, 0x0000001d, 0x0000001e, 0x00050041, 0x00000020, 0x00000021, 0x0000000d, 0x0000000f, 0x0003003e,
+    0x00000021, 0x0000001f, 0x000100fd, 0x00010038,
+};
+static const uint32_t CLEAR_FS_HEAD[] = {
+    0x07230203, 0x00010300, 0x00070000, 0x0000000e, 0x00000000, 0x00020011, 0x00000001, 0x0003000e, 0x00000000,
+    0x00000001, 0x0006000f, 0x00000004, 0x00000001, 0x6e69616d, 0x00000000, 0x00000002, 0x00030010, 0x00000001,
+    0x00000007, 0x00040047, 0x00000002, 0x0000001e, 0x00000000, 0x00030047, 0x00000003, 0x00000002, 0x00050048,
+    0x00000003, 0x00000000, 0x00000023, 0x00000000, 0x00020013, 0x00000004, 0x00030021, 0x00000005, 0x00000004,
+};
+static const uint32_t CLEAR_FS_TAIL[] = {
+    0x00040017, 0x00000007, 0x00000006, 0x00000004, 0x00040020, 0x00000008, 0x00000003, 0x00000007, 0x0004003b,
+    0x00000008, 0x00000002, 0x00000003, 0x0003001e, 0x00000003, 0x00000007, 0x00040020, 0x00000009, 0x00000009,
+    0x00000003, 0x0004003b, 0x00000009, 0x0000000a, 0x00000009, 0x00050036, 0x00000004, 0x00000001, 0x00000000,
+    0x00000005, 0x000200f8, 0x0000000b, 0x0004003d, 0x00000003, 0x0000000c, 0x0000000a, 0x00050051, 0x00000007,
+    0x0000000d, 0x0000000c, 0x00000000, 0x0003003e, 0x00000002, 0x0000000d, 0x000100fd, 0x00010038,
+};
+// What such a clear's pipeline is made for: the pass's attachment formats, the colour attachment cleared (slot), its
+// component type (CG_SHADER_TYPE_*) and the channels written. Zeroed before it is filled: its bytes are the key.
+struct ClearTargets {
+    VkFormat color[CG_MAX_COLOR], depth, stencil;
+    uint32_t ncolor, slot, samples, type, mask;
+};
+struct ClearPipes {
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    std::unordered_map<std::string, VkPipeline> pipes;   // by ClearTargets
+};
+static uint32_t format_channels(uint32_t f);
+static VkPipeline clear_pipeline(Vk *v, ClearPipes &c, const ClearTargets &t);
+
 // What the encoder keeps over batches (Vk::exec_state).
 struct ExecState {
     StorageDescriptorCache storage_cache;
@@ -206,6 +261,7 @@ struct ExecState {
     State s;
     std::unique_ptr<State> mirror_bindings;
     std::vector<Scratch> scratch, retired;
+    ClearPipes clear_pipes;
     std::vector<MirrorPublish> mirror_publications, mirror_uploads;
     AttachmentLookups attachment_lookups;
     std::unique_ptr<PassCauses> pass_causes;
@@ -1916,17 +1972,21 @@ static void remember_usage_line(Vk *v, std::string line) {
 
 static void load_usage(Vk *v) {
     const std::string path = residency_usage_path(*v->cfg, v->device_id);
-    if (FILE *file = fopen(path.c_str(), "r")) {
-        char line[4096];
-        if (fgets(line, sizeof(line), file) && !strcmp(line, usage_header)) {
-            while (fgets(line, sizeof(line), file)) {
-                const size_t n = strcspn(line, "\r\n");
-                if (n == sizeof(line) - 1) break;
-                if (n >= 34 && line[1] == ' ' && (line[0] == 'P' || line[0] == 'D'))
-                    remember_usage_line(v, std::string(line, n));
+    uint64_t size = 0;
+    if (uint8_t *file = plat_file_read(path.c_str(), &size)) {   // (the platform's file calls: any path, any console)
+        const std::string_view text((const char *)file, (size_t)size);
+        const size_t head = strlen(usage_header);
+        if (text.substr(0, head) == usage_header)
+            for (size_t at = head; at < text.size();) {
+                const size_t end = std::min(text.find('\n', at), text.size());
+                size_t n = end - at;
+                if (n && text[at + n - 1] == '\r') n--;
+                if (n >= 4095) break;
+                if (n >= 34 && text[at + 1] == ' ' && (text[at] == 'P' || text[at] == 'D'))
+                    remember_usage_line(v, std::string(text.substr(at, n)));
+                at = end + 1;
             }
-        }
-        fclose(file);
+        free(file);
     }
     v->pipeline_usage_dirty = false;
 }
@@ -1987,7 +2047,7 @@ VkPipeline pipe_get(Enc &e, const Program *p, const PipeDesc &d) {
     uint64_t t0 = plat_now_ns();
     const bool wait = must_draw(e) || p->restore;
     VkPipeline pl = (VkPipeline)pipelines_get_front(e.v->pipes, e.v->pipe_front, d, wait,
-                                                    e.v->residency ? p->pair_key : nullptr);
+                                                    p->pair_key);
     e.b->pipeline_wait_ns += plat_now_ns() - t0;
     return pl;
 }
@@ -1997,7 +2057,7 @@ VkPipeline standin_get(Enc &e, const Program *p, const PipeDesc &d) {
     VkPipeline pl = (VkPipeline)pipelines_get_front(e.v->standin_pipes, e.v->standin_front, d,
                                                     e.b->sync || e.v->cfg->standin_only ||
                                                         p->restore,
-                                                    e.v->residency ? p->pair_key : nullptr);
+                                                    p->pair_key);
     e.b->pipeline_wait_ns += plat_now_ns() - t0;
     return pl;
 }
@@ -2017,7 +2077,8 @@ static VkPipeline draw_pipe(Enc &e, const Program *p, const DrawKey *key,
         const bool sync = (standin ? e.b->sync || e.v->cfg->standin_only : must_draw(e)) || p->restore;
         // The enclosing draw scope samples lookup time on reporting frames.
         return (VkPipeline)pipelines_get_compact(ps, *e.compact_pipe_front, e.pipe_pass_formats,
-                                                  p->id, topology, variant, standin, sync, &e.b->pipeline_wait_ns);
+                                                  p->id, topology, variant, standin, sync, &e.b->pipeline_wait_ns,
+                                                  p->pair_key);
     }
     const PipeDesc desc = desc_of(e.v, p, *key, topology, variant, inputs, standin);
     return standin ? standin_get(e, p, desc) : pipe_get(e, p, desc);
@@ -2931,6 +2992,11 @@ int gs_prepare(Enc &e, const CgRecHdr *h, Program *p, int prim, GsDraw &g) {
             return 0;
         }
     }
+    // (B0 holds 1024 bytes a vertex: a draw past its limit below, skipped before its lists are made)
+    if (h->op == CG_REC_DRAW && ((const CgRecDraw *)(h + 1))->count > (64 << 20) / 1024) {
+        e.unsupported++, e.b->draws_skipped++, e.b->gs_skipped++;
+        return 0;
+    }
     uint32_t top = 0;
     if (!gs_vertices(h, indices, e.state().restart, vx, &top) || !gs_assemble(prim, vx.data(), vx.size(), list, e.state().restart) ||
         list.empty())
@@ -3583,9 +3649,9 @@ int dispatch(Enc &e, const CgRecHdr *h) {   // 1: work recorded
     // the work after the last of a run waits for it (the loop's flush). CG_VK_CS_BARRIERS=1: a full barrier on each
     // side of every dispatch, as before
     static const int cs_full = getenv("CG_VK_CS_BARRIERS") && atoi(getenv("CG_VK_CS_BARRIERS"));
-    if (!e.cs_open || e.cs_game || cs_full) barrier(e);
-    else e.b->barriers_saved++;
-    e.cs_open = 0, e.cs_game = 0;
+    if (!e.cs_open || e.cs_game || cs_full) barrier(e), e.cs_open = 0;
+    else e.b->barriers_saved++;   // (still open: the dispatch before is waited for even when this one is skipped)
+    e.cs_game = 0;
 #ifdef __PROSPERO__
     if (d->ind) {
         const auto checked = vk_normalize_indirect(v, e.work_cb(), d->ind, 1, 0, 12, 0, 0, true);
@@ -4487,11 +4553,48 @@ static void prof_pass_end(Enc &e, const Pass &p) {
     vk_prof_desc(e.v, e.prof_label, d);
 }
 
+// A colour clear of some of the format's channels inside the pass: vkCmdClearAttachments writes them all, so a
+// triangle is drawn over the rectangle. False: not possible, nothing recorded
+static bool clear_masked_in_pass(Enc &e, const Pass &p, const CgRecClearColor *c, const VkRect2D &rect, uint32_t fmt, uint32_t mask) {
+    Vk *v = e.v;
+    if (e.pass_layers != 1) return false;   // (the triangle reaches the first layer only)
+    ClearTargets t;
+    memset(&t, 0, sizeof t);
+    t.ncolor = p.ncolor, t.slot = (uint32_t)c->slot, t.type = (uint32_t)format_color_type(fmt), t.mask = mask;
+    t.samples = p.color[t.slot].img.samples > 1 ? p.color[t.slot].img.samples : 1;
+    for (uint32_t i = 0; i < p.ncolor; i++)   // (as pipe_build_for names a pass's formats)
+        if (p.has_color[i]) t.color[i] = vk_format_dev(v, p.color[i].view.format ? p.color[i].view.format : p.color[i].img.format);
+    if (p.has_depth) {
+        const uint32_t df = p.depth.view.format ? p.depth.view.format : p.depth.img.format;
+        const VkImageAspectFlags aspects = vk_aspects(df);
+        if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) t.depth = vk_format_dev(v, df);
+        if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) t.stencil = vk_format_dev(v, df);
+    }
+    const VkPipeline pipe = clear_pipeline(v, e.xs->clear_pipes, t);
+    if (!pipe) return false;
+    const VkCommandBuffer cb = e.work_cb(WORK_GFX_READ | WORK_COLOR_WRITE);
+    const VkViewport vp = {(float)rect.offset.x, (float)rect.offset.y, (float)rect.extent.width, (float)rect.extent.height, 0.0f, 1.0f};
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdSetViewportWithCount(cb, 1, &vp);
+    vkCmdSetScissorWithCount(cb, 1, &rect);
+    vkCmdPushConstants(cb, e.xs->clear_pipes.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, c->c.u);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    ++v->push_const_gen;
+    reset_bindings(e);
+    return true;
+}
+
 void clear_in_pass(Enc &e, const CgRecHdr *h) {
     const Pass &p = *e.pass;
     VkClearAttachment ca;
+    uint32_t color_fmt = 0, color_mask = 0;   // a colour clear's format, and its channels when they are not all of them
     if (h->op == CG_REC_CLEAR_COLOR) {
         const CgRecClearColor *c = (const CgRecClearColor *)(h + 1);
+        if ((uint32_t)c->slot >= p.ncolor || !p.has_color[c->slot]) return;
+        color_fmt = p.color[c->slot].view.format ? p.color[c->slot].view.format : p.color[c->slot].img.format;
+        const uint32_t channels = format_channels(color_fmt), mask = (uint32_t)c->mask & channels;
+        if (!mask) return;   // (no channel of the format: nothing is written)
+        if (mask != channels) color_mask = mask;
         ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, ca.colorAttachment = (uint32_t)c->slot;
         memcpy(ca.clearValue.color.uint32, c->c.u, 16);
     } else {
@@ -4511,6 +4614,10 @@ void clear_in_pass(Enc &e, const CgRecHdr *h) {
     if (y + hh > p.h) hh = (int64_t)p.h - y;
     if (w <= 0 || hh <= 0) return;
     VkClearRect r = {{{(int32_t)x, (int32_t)y}, {(uint32_t)w, (uint32_t)hh}}, 0, e.pass_layers};
+    if (color_mask) {
+        if (clear_masked_in_pass(e, p, (const CgRecClearColor *)(h + 1), r.rect, color_fmt, color_mask)) return;
+        e.unsupported++;   // (every channel is cleared, as before)
+    }
     uint32_t mask = WORK_GFX_READ;
     if (ca.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) mask |= WORK_COLOR_WRITE;
     if (ca.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) mask |= WORK_DEPTH_WRITE;
@@ -4567,6 +4674,20 @@ static bool overwrites_level(const Img *im, uint32_t level, const CgRegion &r, u
            (uint32_t)std::max(1, r.h) == height && slices == depth;
 }
 
+// Whether level of im holds the rectangle r and count layers (a 3D image's slices) from first. A block-compressed
+// level ends at a whole block.
+static bool region_fits(const Img *im, uint32_t level, const CgRegion &r, int64_t first, uint32_t count) {
+    if (level >= (im->d.levels ? im->d.levels : 1) || level >= 32 || r.x < 0 || r.y < 0 || r.w <= 0 || first < 0) return false;
+    const auto mip = [level](uint32_t size) { return std::max(1u, size >> level); };
+    const FormatInfo f = format_info(im->d.format);
+    const uint64_t bw = !im->astc_bw ? f.bw : im->astc_bc ? 4 : 1, bh = !im->astc_bw ? f.bh : im->astc_bc ? 4 : 1;
+    const uint64_t width = (mip(im->d.width) + bw - 1) / bw * bw;
+    const uint64_t height = im->d.target == 0 || im->d.target == 3 ? 1 : (mip(im->d.height) + bh - 1) / bh * bh;
+    const uint64_t depth = im->d.target == 2 ? mip(im->d.depth) : im->layers;
+    return (uint64_t)r.x + (uint64_t)r.w <= width && (uint64_t)r.y + (uint64_t)std::max(1, r.h) <= height &&
+           (uint64_t)first + count <= depth;
+}
+
 static bool prepare_copy_image(Enc &e, Img *im, uint32_t level, bool overwrite = false,
                                bool dst = false, uint32_t first = 0, uint32_t layers = UINT32_MAX) {
     Vk *v = e.v;
@@ -4597,6 +4718,138 @@ static void copy_wrote(Enc &e, Img *im, uint32_t level, bool overwrite, uint32_t
         vk_img_retire_upload(e.v, im, level);
         restore_pools(e);
     }
+}
+
+// The channels (NVN's clear mask bits, R 1 to A 8) a colour format has
+static uint32_t format_channels(uint32_t f) {
+    if (f >= 0x01 && f <= 0x0c) return 0x1;   // R
+    if (f >= 0x0d && f <= 0x18) return 0x3;   // RG
+    if ((f >= 0x19 && f <= 0x24) || f == 0x3c || f == 0x3f || f == 0x40) return 0x7;   // RGB, RGB565, R11G11B10F, RGB9E5F
+    return 0xf;
+}
+
+// The pipeline of a channel-masked clear of t's attachment
+static VkPipeline clear_pipeline(Vk *v, ClearPipes &c, const ClearTargets &t) {
+    const std::string key((const char *)&t, sizeof t);
+    if (auto it = c.pipes.find(key); it != c.pipes.end()) return it->second;
+    if (!c.layout) {
+        const VkPushConstantRange push = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+        const VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr, 1, &push};
+        if (vkCreatePipelineLayout(v->dev, &li, nullptr, &c.layout) != VK_SUCCESS) {
+            c.layout = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
+    }
+    std::vector<uint32_t> fs(std::begin(CLEAR_FS_HEAD), std::end(CLEAR_FS_HEAD));
+    for (size_t i = 0; i + 3 < fs.size(); i++)   // OpDecorate %2 Location: the attachment written
+        if (fs[i] == 0x00040047u && fs[i + 1] == 2 && fs[i + 2] == 0x1e) fs[i + 3] = t.slot;
+    if (t.type) fs.insert(fs.end(), {0x00040015u, 6u, 32u, t.type == 1 ? 1u : 0u});   // %6 = OpTypeInt 32, signed or not
+    else fs.insert(fs.end(), {0x00030016u, 6u, 32u});                                // %6 = OpTypeFloat 32
+    fs.insert(fs.end(), std::begin(CLEAR_FS_TAIL), std::end(CLEAR_FS_TAIL));
+    const VkShaderModuleCreateInfo mi[2] = {
+        {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof CLEAR_VS, CLEAR_VS},
+        {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, fs.size() * sizeof(uint32_t), fs.data()}};
+    VkShaderModule mod[2] = {};
+    VkPipeline out = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(v->dev, &mi[0], nullptr, &mod[0]) == VK_SUCCESS &&
+        vkCreateShaderModule(v->dev, &mi[1], nullptr, &mod[1]) == VK_SUCCESS) {
+        const VkPipelineShaderStageCreateInfo st[2] = {
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, mod[0], "main", nullptr},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, mod[1], "main", nullptr}};
+        const VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        const VkPipelineViewportStateCreateInfo vps = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL, rs.cullMode = VK_CULL_MODE_NONE, rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = (VkSampleCountFlagBits)t.samples;
+        // (no depth or stencil test, nothing written there)
+        const VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        VkPipelineColorBlendAttachmentState cba[CG_MAX_COLOR] = {};
+        cba[t.slot].colorWriteMask = (VkColorComponentFlags)t.mask;   // (the same bits; the other attachments: none)
+        VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cb.attachmentCount = t.ncolor, cb.pAttachments = cba;
+        const VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT};
+        const VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2, dyn};
+        VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        ri.colorAttachmentCount = t.ncolor, ri.pColorAttachmentFormats = t.color;
+        ri.depthAttachmentFormat = t.depth, ri.stencilAttachmentFormat = t.stencil;
+        VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
+        gi.stageCount = 2, gi.pStages = st, gi.pVertexInputState = &vi, gi.pInputAssemblyState = &ia;
+        gi.pViewportState = &vps, gi.pRasterizationState = &rs, gi.pMultisampleState = &ms, gi.pDepthStencilState = &ds;
+        gi.pColorBlendState = &cb, gi.pDynamicState = &dy, gi.layout = c.layout, gi.basePipelineIndex = -1;
+        if (vkCreateGraphicsPipelines(v->dev, v->pcache, 1, &gi, nullptr, &out) != VK_SUCCESS) out = VK_NULL_HANDLE;
+    }
+    for (VkShaderModule m : mod)
+        if (m) vkDestroyShaderModule(v->dev, m, nullptr);
+    if (out) c.pipes.emplace(key, out);
+    return out;
+}
+
+// The rectangle and channels of a texture clear, in count layers (a 3D image's slices) from first, as an attachment in
+// the view's format. False: not possible, nothing recorded
+static bool clear_rect(Enc &e, Img *im, const CgRecClearImage *c, uint32_t first, uint32_t count, uint32_t fmt, uint32_t mask) {
+    Vk *v = e.v;
+    const FormatInfo f = format_info(fmt), own = format_info(im->d.format);
+    if (im->astc_bw || im->d.target == 0 || im->d.target == 3 || !(im->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+        own.kind == FMT_COMPRESSED || f.bpb != own.bpb || (f.kind != FMT_COLOR_FLOAT && f.kind != FMT_COLOR_INT)) return false;
+    const VkFormat vf = fmt == im->d.format ? im->fmt : vk_format_dev(v, fmt);
+    if (vf == VK_FORMAT_UNDEFINED) return false;
+    VkFormatProperties fp;
+    vkGetPhysicalDeviceFormatProperties(v->pd, vf, &fp);
+    if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return false;
+    const uint32_t samples = im->d.samples > 1 ? im->d.samples : 1;
+    // vkCmdClearAttachments writes every channel: a partial mask is a draw, a layer at a time
+    const bool masked = mask != format_channels(fmt);
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (masked) {
+        ClearTargets t;
+        memset(&t, 0, sizeof t);
+        t.color[0] = vf, t.ncolor = 1, t.samples = samples, t.type = (uint32_t)format_color_type(fmt), t.mask = mask;
+        if (!(pipe = clear_pipeline(v, e.xs->clear_pipes, t))) return false;
+    }
+    const uint32_t step = masked ? 1 : count;
+    CgView view;
+    memset(&view, 0, sizeof view);
+    view.target = 0xff, view.format = fmt == im->d.format ? 0 : fmt;
+    view.base_level = c->view.base_level, view.levels = 1, view.layers = step;
+    std::vector<VkImageView> views;
+    for (uint32_t i = 0; i < count; i += step) {
+        view.base_layer = first + i;
+        views.push_back(vk_img_view(v, im, &view, 1));
+        if (!views.back()) return false;
+    }
+    const VkRect2D rect = {{c->r.x, c->r.y}, {(uint32_t)c->r.w, (uint32_t)std::max(1, c->r.h)}};
+    VkClearAttachment ca = {};
+    ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    memcpy(ca.clearValue.color.uint32, c->c.u, 16);
+    for (VkImageView target : views) {
+        VkRenderingAttachmentInfo at = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        at.imageView = target, at.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        at.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = rect, ri.layerCount = step, ri.colorAttachmentCount = 1, ri.pColorAttachments = &at;
+        vkCmdBeginRendering(e.work_cb(), &ri);
+        if (masked) {
+            const VkViewport vp = {(float)rect.offset.x, (float)rect.offset.y, (float)rect.extent.width,
+                                   (float)rect.extent.height, 0.0f, 1.0f};
+            vkCmdBindPipeline(e.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            vkCmdSetViewportWithCount(e.cb, 1, &vp);
+            vkCmdSetScissorWithCount(e.cb, 1, &rect);
+            vkCmdPushConstants(e.cb, e.xs->clear_pipes.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, c->c.u);
+            vkCmdDraw(e.cb, 3, 1, 0, 0);
+        } else {
+            const VkClearRect cr = {rect, 0, step};
+            vkCmdClearAttachments(e.cb, 1, &ca, 1, &cr);
+        }
+        vkCmdEndRendering(e.cb);
+    }
+    if (masked) {
+        ++v->push_const_gen;
+        reset_bindings(e);
+    }
+    return true;
 }
 
 // A multisampled colour image into a single-sampled one of another format or size (vkCmdResolveImage wants both
@@ -4848,6 +5101,12 @@ void transfer(Enc &e, const CgRecHdr *h) {
         const uint32_t level = c->view.base_level, slices = std::max(1, c->r.d);
         const int is3d = c->img.target == 2;
         const uint32_t first = (is3d ? 0 : c->view.base_layer) + (uint32_t)c->r.z;
+        // (a copy names one aspect: the buffer's packed depth and stencil has no Vulkan copy)
+        if (!region_fits(im, level, c->r, (int64_t)(is3d ? 0 : c->view.base_layer) + c->r.z, slices) ||
+            (im->aspects & (im->aspects - 1))) {
+            e.unsupported++;
+            break;
+        }
         const bool overwrite = overwrites_level(im, level, c->r, first, slices);
         const uint32_t h = std::max(1, c->r.h);
         const uint64_t pitch = footprint.split_stride;
@@ -4938,7 +5197,10 @@ void transfer(Enc &e, const CgRecHdr *h) {
         const uint32_t n = sd < dd ? sd : dd;
         uint32_t s_layer = s3d ? 0u : c->sv.base_layer + (uint32_t)(c->sr.z > 0 ? c->sr.z : 0);
         uint32_t d_layer = d3d ? 0u : c->dv.base_layer + (uint32_t)(c->dr.z > 0 ? c->dr.z : 0);
-        if ((!s3d && s_layer + n > s->layers) || (!d3d && d_layer + n > d->layers)) {
+        const int64_t s_first = s3d ? c->sr.z : (int64_t)c->sv.base_layer + std::max(0, c->sr.z);
+        const int64_t d_first = d3d ? c->dr.z : (int64_t)c->dv.base_layer + std::max(0, c->dr.z);
+        if (!region_fits(s, c->sv.base_level, c->sr, s_first, s3d && d3d ? sd : n) ||
+            !region_fits(d, c->dv.base_level, c->dr, d_first, s3d && d3d ? dd : n)) {
             e.unsupported++;
             break;
         }
@@ -5026,18 +5288,37 @@ void transfer(Enc &e, const CgRecHdr *h) {
             e.unsupported++;
             break;
         }
-        const uint32_t level = c->view.base_level;
-        const bool overwrite = im->d.target == 2 || im->layers == 1;
-        if (!prepare_copy_image(e, im, level, overwrite, true, c->view.base_layer, 1)) {
+        const uint32_t level = c->view.base_level, count = (uint32_t)std::max(1, c->r.d);
+        const bool is3d = im->d.target == 2;
+        const int64_t start = (int64_t)(is3d ? 0 : c->view.base_layer) + c->r.z;
+        if (!region_fits(im, level, c->r, start, count)) {
+            e.unsupported++;
+            break;
+        }
+        const uint32_t first = (uint32_t)start, fmt = c->view.format ? c->view.format : im->d.format;
+        const uint32_t channels = format_channels(fmt), mask = (uint32_t)c->mask & channels;
+        if (!mask) break;   // (no channel of the format: nothing is written)
+        // whole: every texel and channel of the layers (vkCmdClearColorImage: a 3D image's slices all at once)
+        const bool whole = mask == channels && overwrites_level(im, level, c->r, is3d ? first : 0, is3d ? count : im->layers);
+        const bool overwrite = whole && (is3d || (!first && count == im->layers));
+        if (!prepare_copy_image(e, im, level, overwrite, true, first, count)) {
+            e.unsupported++;
+            break;
+        }
+        if ((!whole || fmt != im->d.format) && clear_rect(e, im, c, first, count, fmt, mask)) {
+            copy_wrote(e, im, level, overwrite, first, count);
+            break;
+        }
+        if (!whole) {
             e.unsupported++;
             break;
         }
         VkClearColorValue cv;
         memcpy(cv.uint32, c->c.u, 16);
-        VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, c->view.base_level, 1,
-                                      im->d.target == 2 ? 0u : c->view.base_layer, 1};
+        vk_img_drawn(v, im, fmt);
+        VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, is3d ? 0u : first, is3d ? 1u : count};
         vkCmdClearColorImage(e.work_cb(WORK_TRANSFER), im->img, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &rg);
-        copy_wrote(e, im, level, overwrite, c->view.base_layer, 1);
+        copy_wrote(e, im, level, overwrite, first, count);
         break;
     }
     case CG_REC_UPSCALE: {
@@ -5089,7 +5370,7 @@ bool prepare_images(Enc &e, const Schedule &s) {
             if (p.has_color[i] && !prepare(p.color[i], p.elided)) return false;
         if (p.has_depth && !prepare(p.depth, p.elided)) return false;
     }
-    vk_img_prepare(v, e.work_cb(), e.dummy);
+    if (e.dummy) vk_img_prepare(v, e.work_cb(), e.dummy);
     return sync_flush(e);
 }
 
@@ -5603,6 +5884,8 @@ void vk_exec_free(Vk *v) {   // (the device idle)
     if (xs) {
         for (std::vector<Scratch> *l : {&xs->scratch, &xs->retired})
             for (Scratch &t : *l) vkDestroyImage(v->dev, t.img, nullptr), vk_free(v, &t.a);
+        for (const auto &pipe : xs->clear_pipes.pipes) vkDestroyPipeline(v->dev, pipe.second, nullptr);
+        if (xs->clear_pipes.layout) vkDestroyPipelineLayout(v->dev, xs->clear_pipes.layout, nullptr);
     }
     delete xs;
     v->exec_state = nullptr;
@@ -6757,10 +7040,12 @@ int vk_pipe_init(Vk *v) {
     if (!v->pipe_mode || v->pipes) return 1;
     PipeBackend be = {v, pipe_build, pipe_destroy, pipe_cache_save, pipe_log};
     v->pipes = pipelines_new(be, v->cfg->cache_dir, v->device_id, nullptr, v->residency);
+    pipelines_set_prebuild(v->pipes, v->residency);   // (elsewhere a program's key only names it in the fault table)
     v->pipe_front = pipe_front_new(), v->standin_front = pipe_front_new();
     if (v->standins) {   // (their own thread and fault table; the driver's cache object is shared, saved by the above)
         std::string id = std::string(v->device_id) + "-standins";
         v->standin_pipes = pipelines_new(be, v->cfg->cache_dir, id.c_str(), nullptr, 1, false);
+        pipelines_set_prebuild(v->standin_pipes, v->residency);
         pipelines_set_standins(v->pipes, v->standin_pipes);
     }
     if (v->residency) return 1;
@@ -6835,7 +7120,7 @@ bool vk_prebuild_draw(void *self, Program *p, const DrawKey &k, int sync, bool c
 #else
             (void)released;
 #endif
-        } else if (!pipelines_get(pipes, d, sync, v->residency ? p->pair_key : nullptr)) ready = false;
+        } else if (!pipelines_get(pipes, d, sync, p->pair_key)) ready = false;
     };
     if (prim == PIPE_PRIM_MESH) {   // a mesh draw's (draw_mesh)
         if (vp->mesh) get(desc_of(v, p, k, 2, PIPE_VARIANT_MESH, 0, 0));

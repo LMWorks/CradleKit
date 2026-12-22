@@ -3216,6 +3216,46 @@ void pool_image_retry_alias_test() {
     be->destroy(v);
 }
 
+// ClearTexture and ClearColor write only the rectangle and the channels asked for.
+void clear_region_mask_test(bool pipelines) {
+    CgCoreHost host{nullptr, nullptr, quiet};
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN, cfg.mem_mode = CG_MEM_MIRROR, cfg.sync_pipelines = 1, cfg.pipelines = pipelines;
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    const CgImage d = image();
+    memset(mem + IMG_OFF, 0, d.size);
+    be->pool_add(v, d.addr, d.size, CG_POOL_CPU_VISIBLE | CG_POOL_TEXTURE_ONLY, nullptr);
+    r.start();
+    auto *all = r.put<CgRecClearImage>(CG_REC_CLEAR_IMAGE);   // every texel red
+    all->img = d, all->view = whole(), all->r = {0, 0, 0, (int)d.width, (int)d.height, 1}, all->mask = 0xf;
+    all->c.f[0] = all->c.f[3] = 1;
+    auto *part = r.put<CgRecClearImage>(CG_REC_CLEAR_IMAGE);  // a rectangle's green
+    part->img = d, part->view = whole(), part->r = {4, 4, 0, 8, 8, 1}, part->mask = 0x2, part->c.f[1] = 1;
+    targets();
+    auto *scissor = r.put<CgRecScissors>(CG_REC_SCISSORS);
+    scissor->first = 0, scissor->n = 1, scissor->r[0][0] = 32, scissor->r[0][2] = 32, scissor->r[0][3] = 64;
+    auto *half = r.put<CgRecClearColor>(CG_REC_CLEAR_COLOR);  // inside a pass: the right half's blue
+    half->slot = 0, half->mask = 0x4, half->c.f[2] = 1;
+    cg::Bindless bindless;
+    execute_records(be, bindless, 1);
+    const CgView view = whole();
+    const struct { int x, y; uint8_t want[4]; } probes[] = {
+        {0, 0, {255, 0, 0, 255}}, {4, 4, {255, 255, 0, 255}}, {11, 11, {255, 255, 0, 255}}, {12, 12, {255, 0, 0, 255}},
+        {31, 5, {255, 0, 0, 255}}, {32, 5, {255, 0, 255, 255}}, {63, 63, {255, 0, 255, 255}},
+    };
+    for (const auto &probe : probes) {
+        const CgRegion region{probe.x, probe.y, 0, 1, 1, 1};
+        uint8_t pixel[4]{};
+        T_CHECK(be->read_image(v, &d, &view, &region, pixel, 4, 4));
+        T_CHECK(!memcmp(pixel, probe.want, 4));
+    }
+    be->destroy(v);
+}
+
 void clear_after_failed_upload_test(bool attachment) {
     CgCoreHost host{nullptr, nullptr, quiet};
     CgCoreConfig cfg{};
@@ -3259,6 +3299,7 @@ void clear_after_failed_upload_test(bool attachment) {
     } else {
         auto *clear = r.put<CgRecClearImage>(CG_REC_CLEAR_IMAGE);
         clear->img = d, clear->view = whole(), clear->c.f[0] = clear->c.f[3] = 1;
+        clear->r = {0, 0, 0, (int)d.width, (int)d.height, 1}, clear->mask = 0xf;
     }
     cg::Bindless bindless;
     execute_records(be, bindless, 1);
@@ -5572,6 +5613,7 @@ void pool_restore_after_clear_test() {
     draw_to(before);
     auto *clear = r.put<CgRecClearImage>(CG_REC_CLEAR_IMAGE);
     clear->img = tx, clear->view = view, clear->c.f[1] = clear->c.f[3] = 1;
+    clear->r = {0, 0, 0, (int)tx.width, (int)tx.height, 1}, clear->mask = 0xf;
     draw_to(after);
     T_EQ_U64(execute_records(be, bindless, 1, programs), 0);
     v->staging_size = staging_size;
@@ -16232,6 +16274,8 @@ int main(int argc, char **argv) {
     span_staging_retry_test(true);
     shared_watch_attribution_test();
     pool_image_retry_alias_test();
+    clear_region_mask_test(false);
+    clear_region_mask_test(true);
     clear_after_failed_upload_test(false);
     clear_after_failed_upload_test(true);
     attachment_retry_test();

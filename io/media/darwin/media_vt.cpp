@@ -20,15 +20,18 @@ using namespace cio::media;
 
 namespace {
 
-enum { kQueue = 32 };
+enum { kQueue = 32, kMaxPs = 264 };   // kMaxPs: one SPS and H.264's 256 PPS ids, with room for unreadable ones
 struct Pic { CVPixelBufferRef pb; int64_t pts; uint64_t user; };
 
 struct Vt {
     VTDecompressionSessionRef vs;
     CMVideoFormatDescriptionRef fd;
     CMVideoCodecType type;
-    Bytes ps[3];       // H.264: SPS, PPS; HEVC: VPS, SPS, PPS (first of each kind, without start codes)
+    Bytes ps[3];       // H.264: SPS, PPS; HEVC: VPS, SPS, PPS: the last of each id, without start codes (PsHead)
+    Bytes sel[3];      // the ones a session needs (select_ps)
     Bytes ps_live[3];  // what the session was made with
+    int sps_id;        // the SPS the pictures use, -1 before the first slice
+    int ps_changed;    // ps or sps_id changed since the session was last checked against them
     Bytes av1c;        // AV1: the av1C record
     Bytes sample;
     int w, h;          // AV1: the size for the format description
@@ -72,29 +75,6 @@ static int ps_kind(CioCodec c, const uint8_t *nal) {
     }
     int t = nal[0] >> 1 & 63;
     return t == 32 ? 0 : t == 33 ? 1 : t == 34 ? 2 : t == 35 ? -2 : -1;
-}
-
-static void keep_ps(Vt *v, CioCodec c, const uint8_t *p, size_t n) {
-    each_nal(p, n, [&](const uint8_t *nal, size_t len) {
-        int k = ps_kind(c, nal);
-        if (k < 0) return;
-        v->ps[k].clear();
-        v->ps[k].append(nal, len);
-    });
-}
-
-// The NAL units that are not parameter sets, with 4-byte lengths, into v->sample
-static int make_sample(Vt *v, CioCodec c, const uint8_t *p, size_t n) {
-    v->sample.clear();
-    int ok = 1;
-    each_nal(p, n, [&](const uint8_t *nal, size_t len) {
-        int k = ps_kind(c, nal);
-        if (k >= 0) { v->ps[k].clear(); v->ps[k].append(nal, len); return; }
-        if (k == -2) return;
-        uint8_t be[4] = {(uint8_t)(len >> 24), (uint8_t)(len >> 16), (uint8_t)(len >> 8), (uint8_t)len};
-        if (!v->sample.append(be, 4) || !v->sample.append(nal, len)) ok = 0;
-    });
-    return ok;
 }
 
 // ---- AV1: an av1C record from the sequence header OBU (AV1 spec 5.5; ISO BMFF binding 2.3). 8-bit 4:2:0 is assumed
@@ -239,17 +219,21 @@ static int h264_reorder(const uint8_t *sps, size_t len) {
     (void)refs;
     return n > 16 ? 16 : n;
 }
+// profile_tier_level (7.3.3) with sub + 1 temporal sub-layers
+static void hevc_ptl(Rbsp &r, int sub) {
+    r.u(32); r.u(32); r.u(32);   // general profile, tier, flags, level: 96 bits
+    int pp[8] = {0}, lp[8] = {0};
+    for (int i = 0; i < sub; i++) { pp[i] = (int)r.u(1); lp[i] = (int)r.u(1); }
+    if (sub > 0) for (int i = sub; i < 8; i++) r.u(2);
+    for (int i = 0; i < sub; i++) { if (pp[i]) { r.u(32); r.u(32); r.u(24); } if (lp[i]) r.u(8); }
+}
 static int hevc_reorder(const uint8_t *sps, size_t len) {
     if (len < 4) return 4;
     Rbsp r(sps + 2, len - 2);
     r.u(4);
     int sub = (int)r.u(3);
     r.u(1);
-    r.u(32); r.u(32); r.u(32);   // general profile, tier, flags, level: 96 bits
-    int pp[8] = {0}, lp[8] = {0};
-    for (int i = 0; i < sub; i++) { pp[i] = (int)r.u(1); lp[i] = (int)r.u(1); }
-    if (sub > 0) for (int i = sub; i < 8; i++) r.u(2);
-    for (int i = 0; i < sub; i++) { if (pp[i]) { r.u(32); r.u(32); r.u(24); } if (lp[i]) r.u(8); }
+    hevc_ptl(r, sub);
     r.ue();
     if (r.ue() == 3) r.u(1);
     r.ue(); r.ue();
@@ -259,6 +243,127 @@ static int hevc_reorder(const uint8_t *sps, size_t len) {
     uint32_t reorder = 0;
     for (int i = all ? 0 : sub; i <= sub; i++) { r.ue(); reorder = r.ue(); r.ue(); }
     return r.bad ? 4 : (int)(reorder > 16 ? 16 : reorder);
+}
+
+// ---- the parameter sets received, by id
+
+struct PsHead { uint32_t len; int32_t id, refs; };   // before each set's bytes in Vt.ps; refs: a PPS's SPS id; -1 unreadable
+
+static PsHead ps_head(CioCodec c, int k, const uint8_t *nal, size_t len) {
+    PsHead h = {(uint32_t)len, -1, -1};
+    size_t skip = c == CIO_CODEC_H264 ? 1 : 2;
+    if (len <= skip) return h;
+    Rbsp r(nal + skip, len - skip);
+    uint32_t id, refs = 0, ids, sps_ids = c == CIO_CODEC_H264 ? 32 : 16;
+    if (c == CIO_CODEC_H264) {
+        if (k == 0) { r.u(24); id = r.ue(); ids = 32; }
+        else { id = r.ue(); refs = r.ue(); ids = 256; }
+    } else if (k == 0) { id = r.u(4); ids = 16; }
+    else if (k == 1) { r.u(4); int sub = (int)r.u(3); r.u(1); hevc_ptl(r, sub); id = r.ue(); ids = 16; }
+    else { id = r.ue(); refs = r.ue(); ids = 64; }
+    if (r.bad || id >= ids || refs >= sps_ids) return h;
+    h.id = (int32_t)id;
+    h.refs = (int32_t)refs;
+    return h;
+}
+
+template <class F> static void each_ps(const Bytes &b, F fn) {
+    for (size_t at = 0; at < b.n;) {
+        PsHead h;
+        memcpy(&h, b.p + at, sizeof h);
+        fn(h, b.p + at + sizeof h, at);
+        at += sizeof h + h.len;
+    }
+}
+
+static bool put_ps(Bytes *b, const PsHead &h, const uint8_t *nal) {
+    size_t mark = b->n;
+    if (b->append(&h, sizeof h) && b->append(nal, h.len)) return true;
+    b->n = mark;
+    return false;
+}
+
+// A parameter set as received: in the place of the one with its id
+static bool keep_ps(Vt *v, CioCodec c, int k, const uint8_t *nal, size_t len) {
+    Bytes *b = &v->ps[k];
+    PsHead n = ps_head(c, k, nal, len);
+    size_t old = 0, size = 0;
+    bool same = false;
+    each_ps(*b, [&](const PsHead &h, const uint8_t *p, size_t at) {
+        if (h.id != n.id) return;
+        old = at;
+        size = sizeof h + h.len;
+        same = h.len == n.len && !memcmp(p, nal, len);
+    });
+    if (same) return true;
+    v->ps_changed = 1;
+    if (size) {
+        memmove(b->p + old, b->p + old + size, b->n - old - size);
+        b->n -= size;
+    }
+    return put_ps(b, n, nal);
+}
+
+static void keep_config(Vt *v, CioCodec c, const uint8_t *p, size_t n) {
+    each_nal(p, n, [&](const uint8_t *nal, size_t len) {
+        int k = ps_kind(c, nal);
+        if (k >= 0) keep_ps(v, c, k, nal, len);
+    });
+}
+
+// The SPS a slice's picture uses, through its PPS; -1 when it is no slice or its PPS is not here
+static int slice_sps(Vt *v, CioCodec c, const uint8_t *nal, size_t len) {
+    size_t skip = c == CIO_CODEC_H264 ? 1 : 2;
+    int t = c == CIO_CODEC_H264 ? nal[0] & 31 : nal[0] >> 1 & 63;
+    if (len <= skip || (c == CIO_CODEC_H264 ? t != 1 && t != 2 && t != 5 : t > 31)) return -1;
+    Rbsp r(nal + skip, len - skip < 32 ? len - skip : 32);
+    if (c == CIO_CODEC_H264) { r.ue(); r.ue(); }        // first_mb_in_slice, slice_type
+    else { r.u(1); if (t >= 16 && t <= 23) r.u(1); }    // first_slice_segment_in_pic_flag, no_output_of_prior_pics_flag
+    uint32_t id = r.ue();
+    int sps = -1;
+    if (!r.bad)
+        each_ps(v->ps[c == CIO_CODEC_H264 ? 1 : 2], [&](const PsHead &h, const uint8_t *, size_t) {
+            if (h.id >= 0 && (uint32_t)h.id == id) sps = h.refs;
+        });
+    return sps;
+}
+
+// The sets for a session into v->sel: the SPS the pictures use (the last received before the first slice), every PPS
+// of that SPS, every VPS
+static bool select_ps(Vt *v, CioCodec c) {
+    int ks = c == CIO_CODEC_H264 ? 0 : 1;
+    PsHead sps = {0, -1, -1};
+    const uint8_t *nal = nullptr;
+    bool found = false, ok = true;
+    each_ps(v->ps[ks], [&](const PsHead &h, const uint8_t *p, size_t) {
+        if (found) return;
+        sps = h;
+        nal = p;
+        found = v->sps_id >= 0 && h.id == v->sps_id;
+    });
+    for (Bytes &b : v->sel) b.clear();
+    if (nal) ok = put_ps(&v->sel[ks], sps, nal);
+    each_ps(v->ps[ks + 1], [&](const PsHead &h, const uint8_t *p, size_t) {
+        if (h.refs == sps.id || h.refs < 0 || sps.id < 0) ok = put_ps(&v->sel[ks + 1], h, p) && ok;
+    });
+    if (ks) each_ps(v->ps[0], [&](const PsHead &h, const uint8_t *p, size_t) { ok = put_ps(&v->sel[0], h, p) && ok; });
+    return ok;
+}
+
+// The NAL units that are not parameter sets, with 4-byte lengths, into v->sample
+static int make_sample(Vt *v, CioCodec c, const uint8_t *p, size_t n) {
+    v->sample.clear();
+    int ok = 1, sps = -1;
+    each_nal(p, n, [&](const uint8_t *nal, size_t len) {
+        int k = ps_kind(c, nal);
+        if (k >= 0) { if (!keep_ps(v, c, k, nal, len)) ok = 0; return; }
+        if (k == -2) return;
+        if (sps < 0) sps = slice_sps(v, c, nal, len);
+        uint8_t be[4] = {(uint8_t)(len >> 24), (uint8_t)(len >> 16), (uint8_t)(len >> 8), (uint8_t)len};
+        if (!v->sample.append(be, 4) || !v->sample.append(nal, len)) ok = 0;
+    });
+    if (sps >= 0 && sps != v->sps_id) v->sps_id = sps, v->ps_changed = 1;
+    return ok;
 }
 
 // ---- the session
@@ -275,7 +380,7 @@ static void on_frame(void *ref, void *src, OSStatus st, VTDecodeInfoFlags, CVIma
         memmove(v->q, v->q + 1, sizeof(Pic) * --v->nq);
     }
     int64_t t = INT64_MIN;
-    if (CMTIME_IS_VALID(pts) && pts.timescale) t = pts.value * v->tb_den / ((int64_t)pts.timescale * v->tb_num);
+    if (CMTIME_IS_VALID(pts) && pts.timescale) t = mul_div(pts.value, v->tb_den, (int64_t)pts.timescale * v->tb_num);
     // VideoToolbox hands pictures out in decode order (temporal processing does not reorder them): kept sorted by time,
     // receive takes the first once more than `depth` wait
     int k = v->nq;
@@ -294,9 +399,13 @@ static void close_session(Vt *v) {
     if (v->fd) { CFRelease(v->fd); v->fd = nullptr; }
 }
 
-static bool same_ps(Vt *v) {
+// Whether the session was made with the sets the pictures now need
+static bool same_ps(Vt *v, CioCodec c) {
+    if (!v->ps_changed) return true;
+    if (!select_ps(v, c)) return false;
     for (int i = 0; i < 3; i++)
-        if (v->ps[i].n != v->ps_live[i].n || (v->ps[i].n && memcmp(v->ps[i].p, v->ps_live[i].p, v->ps[i].n))) return false;
+        if (v->sel[i].n != v->ps_live[i].n || (v->sel[i].n && memcmp(v->sel[i].p, v->ps_live[i].p, v->sel[i].n))) return false;
+    v->ps_changed = 0;
     return true;
 }
 
@@ -304,16 +413,19 @@ static int open_session(Stream *s, Vt *v) {
     close_session(v);
     OSStatus st;
     CioCodec c = s->cfg.codec;
-    if (c == CIO_CODEC_H264) {
-        if (!v->ps[0].n || !v->ps[1].n) return 0;
-        const uint8_t *ps[2] = {v->ps[0].p, v->ps[1].p};
-        size_t sz[2] = {v->ps[0].n, v->ps[1].n};
-        st = CMVideoFormatDescriptionCreateFromH264ParameterSets(nullptr, 2, ps, sz, 4, &v->fd);
-    } else if (c == CIO_CODEC_HEVC) {
-        if (!v->ps[0].n || !v->ps[1].n || !v->ps[2].n) return 0;
-        const uint8_t *ps[3] = {v->ps[0].p, v->ps[1].p, v->ps[2].p};
-        size_t sz[3] = {v->ps[0].n, v->ps[1].n, v->ps[2].n};
-        st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(nullptr, 3, ps, sz, 4, nullptr, &v->fd);
+    if (c != CIO_CODEC_AV1) {
+        int kinds = c == CIO_CODEC_H264 ? 2 : 3;
+        if (!select_ps(v, c)) return -1;
+        for (int i = 0; i < kinds; i++)
+            if (!v->sel[i].n) return 0;
+        const uint8_t *ps[kMaxPs];
+        size_t sz[kMaxPs], np = 0;
+        for (int i = 0; i < kinds; i++)
+            each_ps(v->sel[i], [&](const PsHead &h, const uint8_t *p, size_t) {
+                if (np < kMaxPs) { ps[np] = p; sz[np++] = h.len; }
+            });
+        st = c == CIO_CODEC_H264 ? CMVideoFormatDescriptionCreateFromH264ParameterSets(nullptr, np, ps, sz, 4, &v->fd)
+                                 : CMVideoFormatDescriptionCreateFromHEVCParameterSets(nullptr, np, ps, sz, 4, nullptr, &v->fd);
     } else {
         if (!v->av1c.n || !v->w || !v->h) return 0;
         CFDataRef rec = CFDataCreate(nullptr, v->av1c.p, (CFIndex)v->av1c.n);
@@ -355,8 +467,13 @@ static int open_session(Stream *s, Vt *v) {
         return -1;
     }
     if (s->cfg.flags & CIO_MEDIA_REALTIME) VTSessionSetProperty(v->vs, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
-    v->depth = c == CIO_CODEC_H264 ? h264_reorder(v->ps[0].p, v->ps[0].n) : c == CIO_CODEC_HEVC ? hevc_reorder(v->ps[1].p, v->ps[1].n) : 0;
-    for (int i = 0; i < 3; i++) { v->ps_live[i].clear(); v->ps_live[i].append(v->ps[i].p, v->ps[i].n); }
+    v->depth = 0;
+    if (c != CIO_CODEC_AV1)
+        each_ps(v->sel[c == CIO_CODEC_H264 ? 0 : 1], [&](const PsHead &h, const uint8_t *p, size_t) {
+            v->depth = c == CIO_CODEC_H264 ? h264_reorder(p, h.len) : hevc_reorder(p, h.len);
+        });
+    for (int i = 0; i < 3; i++) { v->ps_live[i].clear(); v->ps_live[i].append(v->sel[i].p, v->sel[i].n); }
+    v->ps_changed = 0;
     return 1;
 }
 
@@ -365,7 +482,7 @@ static void vt_close(Stream *s) {
     if (!v) return;
     close_session(v);
     for (int i = 0; i < v->nq; i++) CVPixelBufferRelease(v->q[i].pb);
-    for (int i = 0; i < 3; i++) { v->ps[i].free_all(); v->ps_live[i].free_all(); }
+    for (int i = 0; i < 3; i++) { v->ps[i].free_all(); v->sel[i].free_all(); v->ps_live[i].free_all(); }
     v->av1c.free_all();
     v->sample.free_all();
     free(v);
@@ -386,10 +503,11 @@ static int vt_open(Stream *s) {
     v->tb_den = (int32_t)s->cfg.time_base_den;
     v->w = s->cfg.width;
     v->h = s->cfg.height;
+    v->sps_id = -1;
     if (c == CIO_CODEC_AV1) {
         if (s->extra.n >= 4 && s->extra.p[0] == 0x81) v->av1c.append(s->extra.p, s->extra.n);
     } else if (s->extra.n) {
-        keep_ps(v, c, s->extra.p, s->extra.n);
+        keep_config(v, c, s->extra.p, s->extra.n);
     }
     // A session now when the configuration is complete: a refused profile shows at open (else at the first packet)
     if ((c == CIO_CODEC_H264 && v->ps[0].n && v->ps[1].n) || (c == CIO_CODEC_HEVC && v->ps[0].n && v->ps[1].n && v->ps[2].n) ||
@@ -425,7 +543,7 @@ static int vt_send(Stream *s, const CioMediaPacket *p) {
         data = v->sample.p;
         size = v->sample.n;
     }
-    if (!v->vs || (c != CIO_CODEC_AV1 && !same_ps(v))) {
+    if (!v->vs || (c != CIO_CODEC_AV1 && !same_ps(v, c))) {
         if (v->vs) VTDecompressionSessionWaitForAsynchronousFrames(v->vs);   // the old session's pictures first
         int o = open_session(s, v);
         if (o < 0) return CIO_MEDIA_ERR_DECODE;

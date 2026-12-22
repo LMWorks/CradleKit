@@ -28,10 +28,9 @@ enum { BUS_SYSTEM = 1, T_INVALID = 0, T_ARRAY = 'a', T_DICT = 'e', T_VARIANT = '
 static struct {
     DBusConnection *(*bus_get_private)(int, DBusError *);
     void (*error_init)(DBusError *);
-    unsigned (*error_is_set)(const DBusError *);
+    unsigned (*error_from)(DBusError *, DBusMessage *);
     void (*error_free)(DBusError *);
     DBusMessage *(*new_method_call)(const char *, const char *, const char *, const char *);
-    DBusMessage *(*send_block)(DBusConnection *, DBusMessage *, int, DBusError *);
     unsigned (*send)(DBusConnection *, DBusMessage *, uint32_t *);
     void (*unref)(DBusMessage *);
     void (*add_match)(DBusConnection *, const char *, DBusError *);
@@ -39,6 +38,8 @@ static struct {
     DBusMessage *(*pop)(DBusConnection *);
     unsigned (*is_signal)(DBusMessage *, const char *, const char *);
     const char *(*get_path)(DBusMessage *);
+    const char *(*get_sender)(DBusMessage *);
+    uint32_t (*reply_serial)(DBusMessage *);
     void (*init_append)(DBusMessage *, DBusMessageIter *);
     unsigned (*append_basic)(DBusMessageIter *, int, const void *);
     unsigned (*open)(DBusMessageIter *, int, const char *, DBusMessageIter *);
@@ -50,21 +51,22 @@ static struct {
     void (*recurse)(DBusMessageIter *, DBusMessageIter *);
     unsigned (*next)(DBusMessageIter *);
     void (*get_fixed)(DBusMessageIter *, void *, int *);
-    void (*flush)(DBusConnection *);
+    void (*exit_on_disconnect)(DBusConnection *, unsigned);
 } D;
 
 static int load_dbus(void) {
     void *h = dlopen("libdbus-1.so.3", RTLD_NOW | RTLD_LOCAL);
     if (!h) return 0;
     static const char *const names[] = {
-        "dbus_bus_get_private", "dbus_error_init", "dbus_error_is_set", "dbus_error_free",
-        "dbus_message_new_method_call", "dbus_connection_send_with_reply_and_block", "dbus_connection_send",
+        "dbus_bus_get_private", "dbus_error_init", "dbus_set_error_from_message", "dbus_error_free",
+        "dbus_message_new_method_call", "dbus_connection_send",
         "dbus_message_unref", "dbus_bus_add_match", "dbus_connection_read_write", "dbus_connection_pop_message",
-        "dbus_message_is_signal", "dbus_message_get_path", "dbus_message_iter_init_append",
+        "dbus_message_is_signal", "dbus_message_get_path", "dbus_message_get_sender",
+        "dbus_message_get_reply_serial", "dbus_message_iter_init_append",
         "dbus_message_iter_append_basic", "dbus_message_iter_open_container", "dbus_message_iter_close_container",
         "dbus_message_iter_append_fixed_array", "dbus_message_iter_init", "dbus_message_iter_get_arg_type",
         "dbus_message_iter_get_basic", "dbus_message_iter_recurse", "dbus_message_iter_next",
-        "dbus_message_iter_get_fixed_array", "dbus_connection_flush",
+        "dbus_message_iter_get_fixed_array", "dbus_connection_set_exit_on_disconnect",
     };
     void **slot = (void **)&D;
     for (size_t i = 0; i < sizeof names / sizeof *names; i++)
@@ -73,6 +75,10 @@ static int load_dbus(void) {
 }
 
 static DBusConnection *bus;
+static int lost;           // the bus closed the connection: nothing more comes
+static char bluez[256];    // BlueZ's unique bus name, from its replies: signals of others are ignored
+static uint32_t waiting;   // the serial of the call whose reply pump keeps in reply, 0 none
+static DBusMessage *reply;
 static char adapter[128];
 static uint8_t host[6];   // the adapter's address, little endian (what the controllers wake toward)
 
@@ -80,11 +86,11 @@ struct S2Link {
     char dev[160], cmd[200], rsp[200], input[200], vib[200], rate[240];   // rate: the report-rate descriptor, if any
     uint16_t pid;
     int use;
-    int gone;   // disconnected while its handshake ran: dropped once that returns
+    int gone;   // disconnected while it was being connected: dropped once that returns
     S2Session *s;
     struct S2Link *next;
 };
-static S2Link *busy;   // the link whose handshake is running (its replies come through pump)
+static S2Link *busy;   // the link being connected (its replies come through pump)
 static int trace;      // switch2 level 2
 static S2Link *links;
 
@@ -96,15 +102,29 @@ static struct { char path[160]; uint64_t until; } failed[MAX_PENDING];
 
 // ---- calls
 
+static void pump(int ms);
+
+// Sends m to BlueZ and waits up to ms for its reply, the other links' events and ticks going on
 static DBusMessage *call(DBusMessage *m, int ms) {
+    uint32_t serial = 0;
+    int sent = !lost && D.send(bus, m, &serial);
+    D.unref(m);
+    if (!sent) return NULL;
+    waiting = serial;
+    for (uint64_t end = switch2_now_ns() + (uint64_t)ms * 1000000; !reply && !lost && switch2_now_ns() < end;) pump(10);
+    DBusMessage *r = reply;
+    waiting = 0, reply = NULL;
+    if (!r) return s2_log("input: Switch 2 (BlueZ): %s", lost ? "the system bus is gone" : "no reply"), NULL;
     DBusError e;
     D.error_init(&e);
-    DBusMessage *r = D.send_block(bus, m, ms, &e);
-    D.unref(m);
-    if (D.error_is_set(&e)) {
+    if (D.error_from(&e, r)) {
         s2_log("input: Switch 2 (BlueZ): %s", e.message ? e.message : e.name);
         D.error_free(&e);
+        D.unref(r);
+        return NULL;
     }
+    const char *from = D.get_sender(r);
+    if (from) snprintf(bluez, sizeof bluez, "%s", from);
     return r;
 }
 
@@ -141,7 +161,7 @@ static int write_value(const char *path, const uint8_t *d, size_t n) {
     const char *type = "command";   // write without response
     dict_entry(&opts, "type", T_STRING, &type);
     D.close(&it, &opts);
-    int ok = D.send(bus, m, NULL) != 0;
+    int ok = !lost && D.send(bus, m, NULL) != 0;
     D.unref(m);
     return ok;
 }
@@ -174,10 +194,17 @@ static int link_start_input(S2Link *l) {
     write_rate_desc(l);
     return call_void(l->input, "org.bluez.GattCharacteristic1", "StartNotify", 5000);
 }
-static void pump(int ms);
 static const S2LinkOps ops = {link_write_cmd, link_write_vib, link_start_input, pump};
 
 // ---- reading replies and signals
+
+// The string or object path at it
+static int text(DBusMessageIter *it, const char **s) {
+    int t = D.arg_type(it);
+    if (t != T_STRING && t != T_PATH) return 0;
+    D.get_basic(it, s);
+    return 1;
+}
 
 // The variant at *v: its first value's iterator in *in
 static int variant(DBusMessageIter *v, DBusMessageIter *in) {
@@ -242,7 +269,7 @@ static void device_props(const char *path, DBusMessageIter *props) {
         DBusMessageIter e, v, m;
         const char *key;
         D.recurse(props, &e);
-        D.get_basic(&e, &key);
+        if (!text(&e, &key)) return;
         D.next(&e);
         if (!strcmp(key, "Connected")) {
             unsigned on = 1;
@@ -261,6 +288,7 @@ static void device_props(const char *path, DBusMessageIter *props) {
             int n;
             s2_advert a;
             D.recurse(&m, &me);
+            if (D.arg_type(&me) != T_UINT16) break;
             D.get_basic(&me, &company);
             D.next(&me);
             if (!variant(&me, &mv) || !bytes(&mv, &d, &n)) continue;
@@ -283,10 +311,11 @@ static void device_props(const char *path, DBusMessageIter *props) {
 
 static void on_signal(DBusMessage *m) {
     DBusMessageIter it, sub;
-    const char *iface, *path = D.get_path(m);
-    if (!path || !D.iter_init(m, &it)) return;
+    const char *iface, *path = D.get_path(m), *from = D.get_sender(m);
+    // (a signal sent to this connection alone passes the match rules, whoever sent it)
+    if (!path || !from || strcmp(from, bluez) || !D.iter_init(m, &it)) return;
     if (D.is_signal(m, "org.freedesktop.DBus.Properties", "PropertiesChanged")) {
-        D.get_basic(&it, &iface);
+        if (!text(&it, &iface)) return;
         D.next(&it);
         if (D.arg_type(&it) != T_ARRAY) return;
         D.recurse(&it, &sub);
@@ -299,7 +328,7 @@ static void on_signal(DBusMessage *m) {
             const uint8_t *d;
             int n;
             D.recurse(&sub, &e);
-            D.get_basic(&e, &key);
+            if (!text(&e, &key)) return;
             D.next(&e);
             if (strcmp(key, "Value") || !variant(&e, &v) || !bytes(&v, &d, &n)) continue;
             if (!l->s) continue;
@@ -308,14 +337,14 @@ static void on_signal(DBusMessage *m) {
         }
     } else if (D.is_signal(m, "org.freedesktop.DBus.ObjectManager", "InterfacesAdded")) {
         const char *obj;
-        D.get_basic(&it, &obj);
+        if (!text(&it, &obj)) return;
         D.next(&it);
         if (D.arg_type(&it) != T_ARRAY) return;
         D.recurse(&it, &sub);
         for (; D.arg_type(&sub) == T_DICT; D.next(&sub)) {
             DBusMessageIter e, props;
             D.recurse(&sub, &e);
-            D.get_basic(&e, &iface);
+            if (!text(&e, &iface)) return;
             D.next(&e);
             if (!strcmp(iface, "org.bluez.Device1") && D.arg_type(&e) == T_ARRAY) {
                 D.recurse(&e, &props);
@@ -326,8 +355,20 @@ static void on_signal(DBusMessage *m) {
 }
 
 static void pump(int ms) {
-    D.read_write(bus, ms);
-    for (DBusMessage *m; (m = D.pop(bus)); D.unref(m)) on_signal(m);
+    static uint64_t next_tick;
+    static int more;   // messages were left in the queue behind a reply
+    uint64_t now = switch2_now_ns();
+    if (now >= next_tick) switch2_tick(), next_tick = now + 15000000;
+    if (lost) return plat_sleep_ms((uint32_t)ms);
+    if (!D.read_write(bus, more ? 0 : ms)) lost = 1;
+    more = 0;
+    for (DBusMessage *m; (m = D.pop(bus)); D.unref(m)) {
+        if (waiting && D.reply_serial(m) == waiting) {   // what came after it is read once the caller has seen it
+            reply = m, waiting = 0, more = 1;
+            return;
+        }
+        on_signal(m);
+    }
 }
 
 // ---- objects: BlueZ's GetManagedObjects (a{oa{sa{sv}}}), each interface's properties handed to fn
@@ -342,12 +383,13 @@ static int managed(ObjectFn fn, void *ctx) {
         for (D.recurse(&it, &objs); D.arg_type(&objs) == T_DICT; D.next(&objs)) {
             const char *path, *name;
             D.recurse(&objs, &obj);
-            D.get_basic(&obj, &path);
+            if (!text(&obj, &path)) break;
             D.next(&obj);
             for (D.recurse(&obj, &ifaces); D.arg_type(&ifaces) == T_DICT; D.next(&ifaces)) {
                 D.recurse(&ifaces, &iface);
-                D.get_basic(&iface, &name);
+                if (!text(&iface, &name)) break;
                 D.next(&iface);
+                if (D.arg_type(&iface) != T_ARRAY) break;
                 D.recurse(&iface, &props);
                 fn(path, name, &props, ctx);
             }
@@ -362,7 +404,7 @@ static const char *prop_string(DBusMessageIter *props, const char *key) {
         DBusMessageIter e, v;
         const char *k, *s;
         D.recurse(props, &e);
-        D.get_basic(&e, &k);
+        if (!text(&e, &k)) return NULL;
         D.next(&e);
         if (strcmp(k, key) || !variant(&e, &v) || D.arg_type(&v) != T_STRING) continue;
         D.get_basic(&v, &s);
@@ -397,7 +439,7 @@ static void find_chars(const char *path, const char *iface, DBusMessageIter *pro
 
 // Device1.ServicesResolved of path, pumping events while BlueZ reads the controller's GATT table
 static int services_resolved(const char *path, int ms) {
-    for (uint64_t end = switch2_now_ns() + (uint64_t)ms * 1000000; switch2_now_ns() < end; pump(100)) {
+    for (uint64_t end = switch2_now_ns() + (uint64_t)ms * 1000000; switch2_now_ns() < end;) {
         DBusMessage *m = D.new_method_call("org.bluez", path, "org.freedesktop.DBus.Properties", "Get");
         DBusMessageIter it, v;
         const char *iface = "org.bluez.Device1", *name = "ServicesResolved";
@@ -410,40 +452,50 @@ static int services_resolved(const char *path, int ms) {
         if (D.iter_init(r, &it) && variant(&it, &v) && D.arg_type(&v) == T_BOOL) D.get_basic(&v, &on);
         D.unref(r);
         if (on) return 1;
+        for (int i = 0; i < 10; i++) pump(10);
     }
     return 0;
 }
 
 static void give_up(const char *path, const char *why) {
     s2_log("input: Switch 2 controller %s: %s", path, why);
-    call_void(path, "org.bluez.Device1", "Disconnect", 5000);
     int slot = 0;
     for (int i = 1; i < MAX_PENDING; i++)
         if (failed[i].until < failed[slot].until) slot = i;
     snprintf(failed[slot].path, sizeof failed[slot].path, "%s", path);
     failed[slot].until = switch2_now_ns() + 10000000000ull;
+    call_void(path, "org.bluez.Device1", "Disconnect", 5000);   // (after the entry: advertisements are read meanwhile)
 }
 
 static void connect_one(const char *path, uint16_t pid, int use) {
     s2_log("input: Switch 2 controller %s (product 0x%04x) %s, connecting", path, pid,
            use == S2_ADV_PAIR ? "in Sync" : "woke toward this PC");
-    if (!call_void(path, "org.bluez.Device1", "Connect", 20000)) return give_up(path, "the connection failed");
-    if (!services_resolved(path, 10000)) return give_up(path, "its services were not read");
     S2Link *l = calloc(1, sizeof *l);
     if (!l) return give_up(path, "out of memory");
     snprintf(l->dev, sizeof l->dev, "%s", path);
     l->pid = pid, l->use = use;
-    managed(find_chars, l);
-    if (!l->cmd[0] || !l->rsp[0] || !l->input[0]) return free(l), give_up(path, "not the GATT service of a Switch 2 controller");
-    if (!call_void(l->rsp, "org.bluez.GattCharacteristic1", "StartNotify", 5000)) return free(l), give_up(path, "no replies");
+    // Listed before the first wait: its advertisements are not tried again and its disconnection is noted
     l->next = links, links = l;
-    l->s = switch2_new(l, &ops, pid, use, host);
     busy = l;
-    int ok = l->s && switch2_handshake(l->s);
+    const char *why = NULL;
+    int connected = call_void(path, "org.bluez.Device1", "Connect", 20000);
+    l->gone = 0;   // what was read before that reply is older than the connection
+    if (!connected) why = "the connection failed";
+    else if (!services_resolved(path, 10000)) why = "its services were not read";
+    else {
+        managed(find_chars, l);
+        if (!l->cmd[0] || !l->rsp[0] || !l->input[0]) why = "not the GATT service of a Switch 2 controller";
+        else if (!call_void(l->rsp, "org.bluez.GattCharacteristic1", "StartNotify", 5000)) why = "no replies";
+        else {
+            l->s = switch2_new(l, &ops, pid, use, host);
+            if (!l->s || !switch2_handshake(l->s)) why = "the handshake failed";
+            else if (l->gone) why = "it disconnected during the handshake";
+        }
+    }
     busy = NULL;
-    if (ok && !l->gone) return;
+    if (!why) return;
     drop(l);
-    give_up(path, ok ? "it disconnected during the handshake" : "the handshake failed");
+    give_up(path, why);
 }
 
 static void bt_main(void *arg) {
@@ -456,6 +508,7 @@ static void bt_main(void *arg) {
         s2_log("input: Switch 2 controllers off: no system bus (%s)", e.message ? e.message : "?");
         return D.error_free(&e);
     }
+    D.exit_on_disconnect(bus, 0);   // on by default for a bus connection: libdbus would end the process
     if (!managed(find_adapter, NULL) || !adapter[0]) return s2_log("input: Switch 2 controllers off: no Bluetooth adapter (BlueZ)");
     D.add_match(bus, "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'", NULL);
     D.add_match(bus, "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'", NULL);
@@ -475,10 +528,8 @@ static void bt_main(void *arg) {
         return s2_log("input: Switch 2 controllers off: discovery refused on %s (is Bluetooth on?)", adapter);
     s2_log("input: Switch 2 controllers: looking for them on %s (%02X:%02X:%02X:%02X:%02X:%02X); hold Sync on one to pair it",
            adapter, host[5], host[4], host[3], host[2], host[1], host[0]);
-    for (uint64_t next_tick = 0;;) {
+    while (!lost) {
         pump(5);
-        uint64_t now = switch2_now_ns();
-        if (now >= next_tick) switch2_tick(), next_tick = now + 15000000;
         if (!npending) continue;
         char path[160];
         snprintf(path, sizeof path, "%s", pending[0].path);
@@ -487,6 +538,8 @@ static void bt_main(void *arg) {
         memmove(pending, pending + 1, sizeof *pending * (size_t)--npending);
         connect_one(path, pid, use);
     }
+    s2_log("input: Switch 2 controllers off: the system bus closed the connection");
+    while (links) drop(links);
 }
 
 void switch2_transport_start(int level) {

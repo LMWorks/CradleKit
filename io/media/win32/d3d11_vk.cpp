@@ -73,7 +73,6 @@ struct Bridge {
     PFN_vkCreateSemaphore CreateSemaphore;
     PFN_vkDestroySemaphore DestroySemaphore;
     PFN_vkImportSemaphoreWin32HandleKHR ImportSemaphoreWin32Handle;
-    PFN_vkDeviceWaitIdle DeviceWaitIdle;
 };
 
 void *const kNoBridge = (void *)1;   // Stream.bridge when this stream cannot have one
@@ -99,7 +98,28 @@ bool has_ext(const CioMediaVulkan &v, const char *name) {
     return false;
 }
 
+// Waits until the GPU is done with the slot's last frame: the consumer's work signals its + 1, D3D11 for an unused one.
+// (vkDeviceWaitIdle would need every queue of the renderer locked.)
+bool slot_idle(Bridge *b, Slot *s) {
+    if (!s->fence) return true;
+    uint64_t until = !__atomic_load_n(&s->busy, __ATOMIC_ACQUIRE) ? s->value : s->used ? s->wait + 1 : s->wait;
+    if (s->fence->GetCompletedValue() >= until) return true;
+    if (b->mt) b->mt->Enter();
+    b->ctx->Flush();   // D3D11's own signal may still be in the context
+    if (b->mt) b->mt->Leave();
+    for (int ms = 0; ms < 2000; ms++) {
+        if (s->fence->GetCompletedValue() >= until) return true;
+        Sleep(1);
+    }
+    return false;
+}
+
 void free_slot(Bridge *b, Slot *s) {
+    if (!slot_idle(b, s)) {   // (a hung GPU: its objects are left rather than freed under it)
+        cio::log("media/d3d11-vk: a frame is still in use after 2 s: its images are not freed");
+        memset(s, 0, sizeof *s);
+        return;
+    }
     for (Plane &p : s->p) {
         if (p.img) b->DestroyImage(b->vkdev, p.img, nullptr);
         if (p.mem) b->FreeMemory(b->vkdev, p.mem, nullptr);
@@ -211,7 +231,6 @@ bool make_stage(Bridge *b) {
 }
 
 void close_bridge(Bridge *b) {
-    if (b->vkdev && b->DeviceWaitIdle) b->DeviceWaitIdle(b->vkdev);
     for (int i = 0; i < kSlots; i++) free_slot(b, &b->slot[i]);
     free_stage(b);
     if (b->cs) b->cs->Release();
@@ -224,7 +243,8 @@ void close_bridge(Bridge *b) {
 }
 
 ID3D11ComputeShader *compile(ID3D11Device *dev) {
-    HMODULE lib = LoadLibraryA("d3dcompiler_47.dll");
+    // (the system's copy: a bare name would be looked for in the application's and the current directory first)
+    HMODULE lib = LoadLibraryExA("d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     pD3DCompile fn = lib ? (pD3DCompile)(void (*)(void))GetProcAddress(lib, "D3DCompile") : nullptr;
     if (!fn) { cio::log("media/d3d11-vk: no d3dcompiler_47.dll"); return nullptr; }
     ID3DBlob *code = nullptr, *err = nullptr;
@@ -271,7 +291,6 @@ Bridge *open_bridge(Stream *s, ID3D11Device *dev) {
     DFN(CreateSemaphore, vkCreateSemaphore);
     DFN(DestroySemaphore, vkDestroySemaphore);
     DFN(ImportSemaphoreWin32Handle, vkImportSemaphoreWin32HandleKHR);
-    DFN(DeviceWaitIdle, vkDeviceWaitIdle);
 #undef DFN
     if (!b->GetMemoryWin32HandleProperties || !b->ImportSemaphoreWin32Handle) { close_bridge(b); return nullptr; }
     return b;
@@ -318,7 +337,7 @@ int cio::media::bridge_take(Stream *s, CioMediaFrame *f) {
     if (b->failed) return 0;
     D3D11_TEXTURE2D_DESC sd;
     src->GetDesc(&sd);
-    if (sd.Width != b->w || sd.Height != b->h || sd.Format != b->fmt) {   // a new size: a new ring (idle slots now)
+    if (sd.Width != b->w || sd.Height != b->h || sd.Format != b->fmt) {   // a new size: a new ring (slots not handed out now)
         for (int i = 0; i < kSlots; i++)
             if (!__atomic_load_n(&b->slot[i].busy, __ATOMIC_ACQUIRE)) free_slot(b, &b->slot[i]);
         free_stage(b);

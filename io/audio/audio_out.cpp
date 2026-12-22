@@ -32,7 +32,8 @@
 
 namespace {
 
-enum { RING_FRAMES = 16384, OUT_MAX = 6, QUEUE_SLACK_MS = 40, STALL_MS = 50 };
+// RING_FRAMES holds the longest prefill (500 ms at 48 kHz) and what the producer keeps above it (two device periods)
+enum { RING_FRAMES = 32768, TARGET_MAX = RING_FRAMES / 4 * 3, OUT_MAX = 6, QUEUE_SLACK_MS = 40, STALL_MS = 50 };
 
 CioAudioConfig g_cfg = {CIO_AUDIO_OUT_AUTO, 0, 20, 0, NULL, 0};
 char g_raw[512];
@@ -148,7 +149,8 @@ void ring_pull(CioAudioStream *m, float *out, uint32_t frames) {
         m->rd.store(wr, std::memory_order_release);
         return;
     }
-    uint64_t prefill = (uint64_t)m->prefill_frames;
+    // never above the target: the producer stops a little over it, so a longer prefill would not be reached
+    uint64_t prefill = (uint64_t)(m->prefill_frames < m->target ? m->prefill_frames : m->target);
     if (prefill < frames) prefill = frames;
     if (prefill > RING_FRAMES) prefill = RING_FRAMES;
     if (!m->ready) {
@@ -186,7 +188,7 @@ void ring_pull(CioAudioStream *m, float *out, uint32_t frames) {
 void pacing(CioAudioStream *m, int period) {
     m->period = period > 0 ? period : m->block;
     m->target = m->prefill_frames > 2 * m->period ? m->prefill_frames : 2 * m->period;
-    if (m->target > RING_FRAMES / 2) m->target = RING_FRAMES / 2;
+    if (m->target > TARGET_MAX) m->target = TARGET_MAX;
     uint64_t period_ns = (uint64_t)m->period * 1000000000ull / (uint64_t)m->rate;
     m->stall_ns = 4 * period_ns > STALL_MS * 1000000ull ? 4 * period_ns : STALL_MS * 1000000ull;
 }

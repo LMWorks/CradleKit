@@ -53,7 +53,7 @@ int main(void) {
     // a stall: no request for longer than the stall time, the producer keeps its own time
     T_CHECK(!cio_audio_stream_fill(s, plat_now_ns() + 1000000000ull, &have, &target, &period));
     // overrun: a full ring drops the block
-    for (int i = 0; i < 80; i++) write_block(s, 0.8f);
+    for (int i = 0; i < 160; i++) write_block(s, 0.8f);
     cio_audio_stream_stats(s, &st);
     T_CHECK(st.overruns > 0);
     cio_audio_stream_close(s);

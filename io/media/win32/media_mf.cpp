@@ -124,9 +124,9 @@ static const GUID *subtype(CioCodec c) {
 }
 
 static int64_t to_100ns(Stream *s, int64_t t) {
-    return t == INT64_MIN ? 0 : t * s->cfg.time_base_num * 10000000 / s->cfg.time_base_den;
+    return t == INT64_MIN ? 0 : mul_div(t, s->cfg.time_base_num * 10000000, s->cfg.time_base_den);
 }
-static int64_t from_100ns(Stream *s, int64_t t) { return t * s->cfg.time_base_den / (s->cfg.time_base_num * 10000000); }
+static int64_t from_100ns(Stream *s, int64_t t) { return mul_div(t, s->cfg.time_base_den, s->cfg.time_base_num * 10000000); }
 
 static bool set_output(Mf *m) {
     for (DWORD i = 0;; i++) {

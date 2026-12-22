@@ -181,7 +181,16 @@ static HANDLE q_ready;
 
 static void post(const Event *e) {
     EnterCriticalSection(&q_lock);
-    if (q_count < QUEUE_LEN) queue[(q_head + q_count++) % QUEUE_LEN] = *e;   // full: dropped, as a lost notification
+    if (q_count < QUEUE_LEN) queue[(q_head + q_count++) % QUEUE_LEN] = *e;
+    else if (e->kind == EV_GONE) {   // full, and never dropped: once per link, in the newest other event's place
+        int at = -1;
+        for (int i = 0; i < q_count; i++) {
+            Event *q = &queue[(q_head + i) % QUEUE_LEN];
+            if (q->kind != EV_GONE) at = i;
+            else if (q->link == e->link) { at = -1; break; }   // already queued
+        }
+        if (at >= 0) queue[(q_head + at) % QUEUE_LEN] = *e;
+    }   // another event is dropped, as a lost notification
     LeaveCriticalSection(&q_lock);
     SetEvent(q_ready);
 }
@@ -259,14 +268,16 @@ static HRESULT factory(const wchar_t *cls, const IID *iid, void **out) {
     return FAILED(hr) ? hr : RoGetActivationFactory(s, iid, out);
 }
 
-// Waits up to ms for an IAsyncOperation (any): 1 when it completed
+static void pump(int ms);
+
+// Waits up to ms for an IAsyncOperation (any), the other links' events and ticks going on: 1 when it completed
 static int wait_async(void *op, int ms) {
     IAsyncInfo *info = NULL;
     AsyncStatus st = Started;
     if (!op || FAILED(IUnknown_QueryInterface((IUnknown *)op, &IID_IAsyncInfo, (void **)&info))) return 0;
     for (uint64_t end = switch2_now_ns() + (uint64_t)ms * 1000000; st == Started && switch2_now_ns() < end;) {
         if (FAILED(IAsyncInfo_get_Status(info, &st))) break;
-        if (st == Started) Sleep(5);
+        if (st == Started) pump(5);
     }
     if (st == Started) IAsyncInfo_Cancel(info);
     IAsyncInfo_Release(info);
@@ -301,7 +312,7 @@ struct S2Link {
     WinObj *fast;   // the preferred connection parameters request (prefer_fast), held for the link's life
     uint16_t pid;
     int use;
-    int gone;   // disconnected while its handshake ran: dropped once that returns
+    int gone;   // disconnected while it was being connected: dropped once that returns
     S2Session *s;
     struct S2Link *next;
 };
@@ -378,7 +389,6 @@ static int link_start_input(S2Link *l) {
     write_rate_desc(l);
     return subscribe(l->input, l->id, 1, &l->t_input);
 }
-static void pump(int ms);
 static void link_log(S2Link *l) { log_conn(l->dev, l->addr, "5 s into its reports"); }
 static const S2LinkOps ops = {link_write_cmd, link_write_vib, link_start_input, pump, link_log};
 
@@ -470,6 +480,9 @@ static void advert(const Event *e) {
 }
 
 static void pump(int ms) {
+    static uint64_t next_tick;
+    uint64_t now = switch2_now_ns();
+    if (now >= next_tick) switch2_tick(), next_tick = now + 15000000;
     WaitForSingleObject(q_ready, (DWORD)ms);
     for (;;) {
         Event e;
@@ -575,25 +588,33 @@ static void connect_one(IBluetoothLEDeviceStatics *devs, const GUID want[7], uin
     __FIAsyncOperation_1_Windows__CDevices__CBluetooth__CBluetoothLEDevice *op = NULL;
     if (!l) return give_up(addr, "out of memory");
     l->id = next_id++, l->addr = addr, l->pid = pid, l->use = use;
+    // Listed before the first wait: its advertisements are not tried again and its disconnection is noted
+    l->next = links, links = l;
+    busy = l;
+    const char *why = NULL;
     if (SUCCEEDED(IBluetoothLEDeviceStatics_FromBluetoothAddressAsync(devs, addr, &op)) && wait_async(op, 10000))
         __FIAsyncOperation_1_Windows__CDevices__CBluetooth__CBluetoothLEDevice_GetResults(op, &l->dev);
     if (op) __FIAsyncOperation_1_Windows__CDevices__CBluetooth__CBluetoothLEDevice_Release(op);
-    if (!l->dev) return free_link(l), give_up(addr, "Windows did not open it");
-    Handler *h = handler(&IID___FITypedEventHandler_2_Windows__CDevices__CBluetooth__CBluetoothLEDevice_IInspectable, on_status, l->id, 0);
-    if (h) IBluetoothLEDevice_add_ConnectionStatusChanged(l->dev, (void *)h, &l->t_status), h_release(h);
-    if (!find_services(l, want)) return free_link(l), give_up(addr, "its services were not read (the connection failed)");
-    if (!l->cmd || !l->rsp || !l->input) return free_link(l), give_up(addr, "not the GATT service of a Switch 2 controller");
-    if (!subscribe(l->rsp, l->id, 0, &l->t_rsp)) return free_link(l), give_up(addr, "no replies");
-    log_conn(l->dev, addr, "before");
-    l->fast = prefer_fast(l->dev, addr);
-    l->next = links, links = l;
-    l->s = switch2_new(l, &ops, pid, use, host);
-    busy = l;
-    int ok = l->s && switch2_handshake(l->s);
+    if (l->dev) {
+        Handler *h = handler(&IID___FITypedEventHandler_2_Windows__CDevices__CBluetooth__CBluetoothLEDevice_IInspectable, on_status, l->id, 0);
+        if (h) IBluetoothLEDevice_add_ConnectionStatusChanged(l->dev, (void *)h, &l->t_status), h_release(h);
+    }
+    if (!l->dev) why = "Windows did not open it";
+    else if (!find_services(l, want)) why = "its services were not read (the connection failed)";
+    else if (!l->cmd || !l->rsp || !l->input) why = "not the GATT service of a Switch 2 controller";
+    else if (!subscribe(l->rsp, l->id, 0, &l->t_rsp)) why = "no replies";
+    else {
+        l->gone = 0;   // Windows reconnects by itself while it reads the services: a break before this reply is over
+        log_conn(l->dev, addr, "before");
+        l->fast = prefer_fast(l->dev, addr);
+        l->s = switch2_new(l, &ops, pid, use, host);
+        if (!l->s || !switch2_handshake(l->s)) why = "the handshake failed";
+        else if (l->gone) why = "it disconnected during the handshake";
+    }
     busy = NULL;
-    if (ok && !l->gone) return log_conn(l->dev, addr, "after the handshake");
+    if (!why) return log_conn(l->dev, addr, "after the handshake");
     drop(l);
-    give_up(addr, ok ? "it disconnected during the handshake" : "the handshake failed");
+    give_up(addr, why);
 }
 
 // The default adapter's address (host), and whether it does LE
@@ -651,10 +672,8 @@ static void bt_main(void *arg) {
     h_release(h);
     s2_log("input: Switch 2 controllers: looking for them (adapter %02X:%02X:%02X:%02X:%02X:%02X); hold Sync on one to pair it",
            host[5], host[4], host[3], host[2], host[1], host[0]);
-    for (uint64_t next_tick = 0;;) {
+    for (;;) {
         pump(5);
-        uint64_t now = switch2_now_ns();
-        if (now >= next_tick) switch2_tick(), next_tick = now + 15000000;
         if (!npending) continue;
         uint64_t addr = pending[0].addr;
         uint16_t pid = pending[0].pid;

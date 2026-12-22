@@ -158,7 +158,7 @@ int d_read(void *ctx, RawPad *out) {
     cio::Lock l(&g_s2);
     if (!s2_pad_input(&p->st, &b, st)) {
         *out = RawPad{};
-        return 1;   // connected, no report yet
+        return 1;   // no controller in it any more
     }
     static const struct { int bit, pad; } map[] = {   // A east, as on a Switch Pro Controller
         {CIO_B_A, CIO_PAD_EAST}, {CIO_B_B, CIO_PAD_SOUTH}, {CIO_B_X, CIO_PAD_NORTH}, {CIO_B_Y, CIO_PAD_WEST},
@@ -214,6 +214,18 @@ const DeviceOps ops = {d_open, d_close, d_read, d_sensors_on, d_sensor_read, d_r
 
 s2_dev *dev_of(S2Pad *p, uint16_t pid) {
     return pid == S2_PID_PRO ? &p->st.pro : pid == S2_PID_JOYCON_L ? &p->st.left : &p->st.right;
+}
+
+// The sticks at their centres until the first report arrives (raw 0 is full left and down)
+void neutral(s2_dev *d) {
+    uint16_t x[2], y[2];
+    for (int i = 0; i < 2; i++) {
+        s2_cal c = d->cal[i];
+        if (!c.valid) s2_cal_default(&c);   // as s2_cal_apply
+        x[i] = (uint16_t)c.cx, y[i] = (uint16_t)c.cy;
+    }
+    int right = d->pid == S2_PID_PRO;   // a Joy-Con's only stick has the first calibration
+    d->r.lx = x[0], d->r.ly = y[0], d->r.rx = x[right], d->r.ry = y[right];
 }
 
 // A Joy-Con joins a pad that holds the other one alone; anything else starts a pad (mkw-neo's s2_pad_for). g_s2 held.
@@ -349,6 +361,7 @@ extern "C" int switch2_handshake(S2Session *s) {
         s2_dev *d = dev_of(p, s->pid);
         memset(d, 0, sizeof *d);
         d->have = 1, d->pid = s->pid, d->cal[0] = s->cal[0], d->cal[1] = s->cal[1];
+        neutral(d);
         s->pad = p;
     }
     if (fresh) {
@@ -371,7 +384,9 @@ extern "C" void switch2_report(S2Session *s, const uint8_t *d, size_t n, uint64_
         cio::Lock l(&g_s2);
         S2Pad *p = s->pad;
         s2_dev *dev = p ? dev_of(p, s->pid) : NULL;
-        if (!dev || !s2_report_parse(d, n, &dev->r)) return;
+        s2_report r;   // parsed aside: a notification that is no report leaves the last one in place
+        if (!dev || !s2_report_parse(d, n, &r)) return;
+        dev->r = r;
         if (!s->rate_t0) s->rate_t0 = at, s->rate_c0 = dev->r.clock_ms;
         else if (!s->rate_done && at - s->rate_t0 >= 5000000000ull) {
             s->rate_done = 1;

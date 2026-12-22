@@ -126,6 +126,10 @@ void conv_give(Stream *s, int slot);
 // Converts planes of an 8-bit frame into the requested layout in a conversion buffer (f's planes are replaced).
 int convert_planes(Stream *s, CioMediaFrame *f, CioPixFormat want, int *slot);
 
+// v * num / den, truncated toward zero, without overflow on the way (nanosecond timestamps times 10^9 pass 64 bits
+// after 9 seconds). num and den fit 64 bits, the result is assumed to.
+static inline int64_t mul_div(int64_t v, int64_t num, int64_t den) { return (int64_t)((__int128)v * num / den); }
+
 // ---- Bitstream helpers (bitstream.cpp)
 // avcC / hvcC to Annex B parameter sets (appended to out); the NAL length size into *nal_len. 0 when it is not one.
 int avcc_to_annexb(const uint8_t *p, size_t n, Bytes *out, int *nal_len);

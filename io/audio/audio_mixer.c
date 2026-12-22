@@ -343,7 +343,10 @@ static float sample_at(Walk *w, int ch) {
     case FMT_PCM16: { int16_t s; memcpy(&s, p, 2); return s / 32768.0f; }
     case FMT_PCM24: {uint32_t word=(uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16;return ((int32_t)(word<<8)>>8)/8388608.f;}
     case FMT_PCM32: { int32_t s; memcpy(&s, p, 4); return (float)(s / 2147483648.0); }
-    default: { float s; memcpy(&s, p, 4); return s; }
+    default: {   /* a NaN or an infinity would stay in the filters' and effects' state for good */
+        uint32_t word; float s; memcpy(&word, p, 4); memcpy(&s, p, 4);
+        return (word & 0x7f800000u) == 0x7f800000u ? 0 : s;
+    }
     }
 }
 static void walk_skip_empty(Walk *w) {   /* the same as skip_empty in audio_renderer.c: no samples, played on arrival */

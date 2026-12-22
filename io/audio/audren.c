@@ -49,6 +49,7 @@ static AudioRenderer *renderer_new(const AudrenParameter *p) {
     r->effects = calloc((size_t)(p->effect_count ? p->effect_count : 1), sizeof *r->effects);
     r->channels = calloc((size_t)p->voice_count * 6, sizeof *r->channels);
     need(r->voices && r->pools && r->mixes && r->sinks && r->effects && r->channels, "renderer tables");
+    for (int i = 0; i < p->voice_count; i++) r->voices[i].adpcm.buffer = -1;   // as voice_reset
     plat_mutex_init(&r->lock);
     r->state = 1;   // stopped
     return r;
@@ -89,6 +90,7 @@ static void voice_reset(ServerVoice *v) {
     v->consumed = 0;
     v->loops_done = 0;
     memset(&v->adpcm, 0, sizeof v->adpcm);
+    v->adpcm.buffer = -1;   // none decoded yet: the first buffer starts from its own context
     memset(v->biquad_state, 0, sizeof v->biquad_state);
 }
 

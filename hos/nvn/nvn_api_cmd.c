@@ -284,27 +284,30 @@ static void copy_view(view_t *dst, uint8_t *has, const NVNtextureView *v) {
 
 // ---------- texture pins
 // Recordings refer to textures by pointer, but the game may finalize or reuse an NVNtexture after recording and before
-// the submit (NVN itself captured only GPU state). Records therefore point at an immutable host copy per texture
-// initialization (tex_t.serial). The copies are kept for the whole run (MacNativeGames sweeps them for long sessions).
+// the submit (NVN itself captured only GPU state). Records therefore point at an immutable host copy. The copies are
+// kept for the whole run, as a recording may be submitted again at any time, so they are shared by content: a transient
+// texture initialized again every frame with the same description and storage takes the copy it had, although its
+// serial is new (the copy holds the first one).
+#define PIN_KEY offsetof(tex_t, serial)
+_Static_assert(PIN_KEY + sizeof(uint64_t) == sizeof(tex_t), "the serial is all of tex_t that the pin key leaves out");
 static PlatMutex pin_lock = PLAT_MUTEX_INIT;
-static nvn_hmap pins = {.klen = 8};         // serial -> tex_t copy
+static nvn_hmap pins = {.klen = PIN_KEY};   // tex_t up to its serial -> tex_t copy
 
 static const tex_t *tex_pin(const NVNtexture *nt) {
     const tex_t *t = (const tex_t *)nt;
     if (!t) return NULL;
-    uint64_t serial = t->serial;
-    if (!serial) rt_fatal("nvn: a recording references the uninitialized texture object %p", (const void *)t);
+    if (!t->serial) rt_fatal("nvn: a recording references the uninitialized texture object %p", (const void *)t);
     plat_mutex_lock_shared(&pin_lock);
-    const tex_t *r = nvn_hm_get(&pins, &serial);
+    const tex_t *r = nvn_hm_get(&pins, t);
     plat_mutex_unlock_shared(&pin_lock);
     if (r) return r;
     plat_mutex_lock(&pin_lock);
-    r = nvn_hm_get(&pins, &serial);
+    r = nvn_hm_get(&pins, t);
     if (!r) {
         tex_t *copy = malloc(sizeof *copy);
         if (!copy) rt_fatal("nvn: texture pin copy");
-        *copy = *t;
-        nvn_hm_put(&pins, &serial, copy);
+        memcpy(copy, t, sizeof *copy);   // (the key's padding too)
+        nvn_hm_put(&pins, copy, copy);
         r = copy;
     }
     plat_mutex_unlock(&pin_lock);
@@ -1880,7 +1883,7 @@ NVN_API(nvnCommandBufferClearDepthStencil) {
     *REC(cmd_of(c), OP_CLEAR_DS, p_clear_ds) = (p_clear_ds){arg_s(c, 0), nvn_arg_bool(c, 1), (int)arg_x(c, 2), (int)arg_x(c, 3)};
 }
 static void set_viewports(cmd_t *o, int first, int n, const float *v) {
-    if (first < 0 || n < 0 || first + n > 16) {
+    if (first < 0 || n < 0 || first > 16 || n > 16 - first) {
         rt_log("nvn: SetViewports first %d n %d", first, n);
         return;
     }
@@ -1910,7 +1913,7 @@ NVN_API(nvnCommandBufferSetScissor) {
 NVN_API(nvnCommandBufferSetScissors) {
     int first = (int)arg_x(c, 1), n = (int)arg_x(c, 2);
     const int *r = arg_p(c, 3);
-    if (first < 0 || n < 0 || first + n > 16) rt_fatal("nvn: SetScissors first %d n %d", first, n);
+    if (first < 0 || n < 0 || first > 16 || n > 16 - first) rt_fatal("nvn: SetScissors first %d n %d", first, n);
     for (int i = 1; i < n; i++)
         if (memcmp(r + 4 * i, r, 16)) {
             static int once;
@@ -1925,7 +1928,7 @@ NVN_API(nvnCommandBufferSetDepthRange) { set_depth_range(cmd_of(c), arg_s(c, 0),
 NVN_API(nvnCommandBufferSetDepthRanges) {
     int first = (int)arg_x(c, 1), n = (int)arg_x(c, 2);
     const float *r = arg_p(c, 3);
-    if (first < 0 || n < 0 || first + n > 16) rt_fatal("nvn: SetDepthRanges first %d n %d", first, n);
+    if (first < 0 || n < 0 || first > 16 || n > 16 - first) rt_fatal("nvn: SetDepthRanges first %d n %d", first, n);
     for (int i = 1; i < n; i++)
         if (memcmp(r + 2 * i, r, 8)) {
             static int once;
@@ -2055,7 +2058,7 @@ NVN_API(nvnCommandBufferBindVertexStreamState) {
     hw_gen(o, 4 * (16 + (size_t)n), at_least(24, 4 * (2 * (size_t)n + 2)));
 }
 static void bind_vertex_buffers(cmd_t *o, int first, int n, const NVNbufferRange *rg) {
-    if (first < 0 || n < 0 || first + n > 32) { rt_log("nvn: BindVertexBuffers first %d n %d", first, n); return; }
+    if (first < 0 || n < 0 || first > 32 || n > 32 - first) { rt_log("nvn: BindVertexBuffers first %d n %d", first, n); return; }
     p_bind_vbuf *r = RECN(o, OP_BIND_VBUF, p_bind_vbuf, r, n);
     r->first = first;
     r->n = n;
@@ -2446,13 +2449,20 @@ NVN_API(nvnCommandBufferWaitSync) {
     hw_fix(o, 0);   // the SDK records a CPU control entry here; GPU wait commands are emitted at submit
 }
 // Commands without an effect on this replay (hle_nvn.c g_nops). WaitEvent still relies on in-order replay; shader
-// scratch memory and the tessellation patch size have no host counterpart the replay needs.
+// scratch memory has no host counterpart the replay needs.
 // void nvnCommandBufferWaitEvent(cmd, const NVNevent *event,
 // NVNeventWaitMode mode, uint32_t value), SetShaderScratchMemory(cmd, const NVNmemoryPool *pool, ptrdiff_t offset,
-// size_t size), SetPatchSize(cmd, int size)
+// size_t size)
 NVN_API(nvnCommandBufferWaitEvent) { (void)c; }
 NVN_API(nvnCommandBufferSetShaderScratchMemory) { (void)c; }
-NVN_API(nvnCommandBufferSetPatchSize) { (void)c; }
+// void nvnCommandBufferSetPatchSize(cmd, int size): not carried to the core, whose tessellation pipelines take patches
+// of three control points
+NVN_API(nvnCommandBufferSetPatchSize) {
+    static int told;
+    const int size = (int)arg_x(c, 1);
+    if (size != 3 && !__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED))
+        rt_log("nvn: SetPatchSize(%d): tessellation patches are drawn with 3 control points", size);
+}
 
 // ---------- submit
 // What the console reads at the submit call is read here, on the game thread: every handle must be a live recording,

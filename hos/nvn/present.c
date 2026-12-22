@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The present side of the NVN implementation that is not the back end's: the frame limit the pacer holds frames to,
-// the game clocks (frame_step_*), the end of a --seconds run with its shot (rt_frame_presented), and the 60 Hz vsync
-// clock of a build without a window (gfx_vsync_bind). From DKB Recomp runtime/boot.c and frame_rate.c @ 465a0f1, the
-// latter from MacNativeGames games/totk/runtime/game_patches.c @ ebe621d (MIT, Copyright (c) 2026 MacNativeGames
-// contributors); TotK's and Bananza's frame-rate patch sets are not carried: the game paces itself, the pacer follows
-// the interval it asks for, FRAME_LIMIT (FPS_LIMIT) caps it at 60 or below.
+// The present side of the NVN implementation that is not the back end's: the frame limit (held with a real-time frame
+// step only), the game clocks (frame_step_*), the end of a --seconds run with its shot (rt_frame_presented), and the
+// 60 Hz vsync clock of a build without a window (gfx_vsync_bind). From DKB Recomp runtime/boot.c and frame_rate.c
+// @ 465a0f1, the latter from MacNativeGames games/totk/runtime/game_patches.c @ ebe621d (MIT, Copyright (c) 2026
+// MacNativeGames contributors); TotK's and Bananza's frame-rate patch sets are not carried: the game paces itself, the
+// pacer follows the interval it asks for. Such a game steps by its interval at each present, so holding its presents
+// longer slows it down: as in DKB Recomp, FPS_LIMIT is not held without the real-time step, which nothing here turns on.
 #ifdef __PROSPERO__
 #include "cradlegfx/diagnostics_ps5.h"
 #endif
@@ -56,10 +57,8 @@ static void frame_limit_live(void) {
     int hz = limit_parse();
     if (hz == limit_hz) return;
     limit_hz = hz;
-    if (hz == LIMIT_NONE || hz > 60) rt_log("frame rate: the game paces itself at 60 fps at most; limit %s ignored above 60",
-                                            hz == LIMIT_NONE ? "unlimited" : "above 60");
-    else if (hz) rt_log("frame rate: limit %d fps", hz);
-    else rt_log("frame rate: limit at the monitor's refresh rate");
+    if (frame_step_realtime() || hz == 60) return;
+    rt_log("frame rate: FPS_LIMIT is not held: the game paces itself by the present interval it asks for");
 }
 
 uint64_t frame_step_cap_ns(void) {

@@ -1004,6 +1004,9 @@ static void walk_wrote(uint64_t addr, uint64_t size) {
     if (n_walk_writes < WALK_WRITES) walk_writes[n_walk_writes] = (CgRange){addr, size};
     if (n_walk_writes <= WALK_WRITES) n_walk_writes++;
 }
+// A command whose writes are not worked out here: a compute shader's stores, a copy without its extent. Draws are taken
+// not to write counters: marking each would leave no enable known in a batch that draws.
+static void walk_wrote_unknown(void) { n_walk_writes = WALK_WRITES + 1; }
 static int work_cond_on(CgCore *c, const p_work_enable *s) {
     const uint64_t *v = cpu_addr(s->addr, 32);
     int known = v && n_walk_writes <= WALK_WRITES && cg_core_fence_done(c) >= __atomic_load_n(&last_submit, __ATOMIC_ACQUIRE);
@@ -1395,6 +1398,7 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
                 work_skipped[0]++;
                 break;
             }
+            walk_wrote_unknown();
             const p_dispatch *s = h->op == OP_DISPATCH ? a : NULL;
             const int32_t counts[3] = {s ? s->x : 0, s ? s->y : 0, s ? s->z : 0};
             const int c0 = put_c0(counts);
@@ -1449,7 +1453,7 @@ static void walk(CgCore *c, uint64_t handle, int depth) {
                 work_skipped[1]++;
                 break;
             }
-            if (h->op == OP_COPY_T2B) n_walk_writes = WALK_WRITES + 1;   // (its buffer extent is not worked out here)
+            if (h->op == OP_COPY_T2B) walk_wrote_unknown();   // (its buffer extent is not worked out here)
             CgRecCopyBufImage *r = PUT(h->op == OP_COPY_B2T ? CG_REC_COPY_B2I : CG_REC_COPY_I2B, CgRecCopyBufImage);
             if (!r || !s->tex) break;
             r->buf = s->src, r->row_stride = copy_row_stride, r->img_stride = copy_img_stride;

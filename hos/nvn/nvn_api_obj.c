@@ -816,8 +816,9 @@ NVN_API(nvnWindowSetCrop) {
 }
 
 // ---------- Present pacing
-// The vsync thread ticks at a fixed 60 Hz whatever the monitor does, so one game frame lasts `interval` ticks. With
-// the real-time frame step (frame_rate.c) game speed does not depend on the interval, so a frame is shown when it is
+// The vsync thread ticks at a fixed 60 Hz whatever the monitor does, so one game frame lasts `interval` ticks: the game
+// steps by them, and a longer period (FPS_LIMIT) would slow it down. With a real-time frame step (present.c
+// frame_step_realtime, off in the kit) game speed does not depend on the interval, so a frame is shown when it is
 // ready, at most at the frame limit (FPS_LIMIT: 30 to 360 per second or the monitor's rate): holding it to the
 // 2nd or 3rd tick would only add latency and 50 ms frames.
 #define VSYNC_HZ 60ull

@@ -54,8 +54,6 @@ static const LibRow lib_rows[] = {
      NULL, HOS_SETTING_BASIC, CIO_UI_TOGGLE, OS_DESKTOP},
     {"MUTE_BACKGROUND", "Audio", "Mute in the background", "No sound while another window is in front.", NULL,
      HOS_SETTING_BASIC, CIO_UI_TOGGLE, OS_DESKTOP},
-    {"FPS_LIMIT", "Performance", "Frame rate limit", "The game's own timing is kept; this caps how often a picture is shown.",
-     "30=30|60=60|120=120|display=The display's refresh rate|unlimited=Unlimited", HOS_SETTING_BASIC, CIO_UI_CHOICE, OS_DESKTOP},
     {"METAL_HUD", "Performance", "Metal performance HUD", "Apple's overlay with the frame rate and frame times.", NULL,
      HOS_SETTING_BASIC, CIO_UI_TOGGLE, OS_MAC},
     {"ASSUME_FOCUS", "Game", "In the background", "Pausing tells the game it lost the focus, as a Switch does; some "

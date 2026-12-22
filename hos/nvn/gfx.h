@@ -268,7 +268,7 @@ int rt_present_rgba(uint8_t *out, uint32_t w, uint32_t h, uint32_t *fw, uint32_t
 // ---- present pacing and the game clocks (present.c)
 void frame_step_init(void);
 int frame_step_realtime(void);                             // 0: the game paces itself (no real-time step patch)
-uint64_t frame_step_cap_ns(void);                          // the shortest frame the limit allows
+uint64_t frame_step_cap_ns(void);                          // with the real-time step: the shortest frame
 double frame_step_limit_hz(void);
 int64_t frame_step_world_us(void);                         // game time since the first present, -1 before
 uint64_t frame_step_ticks(void);                           // the same in 60 Hz ticks

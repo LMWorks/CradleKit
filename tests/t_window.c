@@ -270,6 +270,7 @@ static void marks(void) {
     T_CHECK(plat_win_release(m, 4 * MB));
 }
 
+#if !defined(__PROSPERO__)   // the PS5 window has no PROTECT source; its pins are imports (t_ps5_window.c)
 // The pages a PROTECT fault at a marks written: every writable guest page of its host page
 static uint64_t host_pages_of(uint64_t a, uint64_t *out) {
     uint64_t h = a & ~(HP - 1), n = 0;
@@ -342,6 +343,7 @@ static void protect_source(void) {
     T_EQ_U64(at(p + MB)[0], 0);
     T_CHECK(plat_win_release(p, 4 * MB));
 }
+#endif
 
 // Writers racing the query: every page a thread wrote (and marked) shows up in some query, with the value it wrote
 // visible once reported. Four threads each write their quarter of a range page by page, several passes; the main thread
@@ -485,9 +487,11 @@ int main(void) {
     touch(64 * KB, 1 * MB + 5);
     touch(1 * MB, 3 * MB + 4 * PG + 7);
     marks();
-    protect_source();
     race(PLAT_WIN_SRC_MARKS);
+#if !defined(__PROSPERO__)
+    protect_source();
     race(PLAT_WIN_SRC_PROTECT);
+#endif
     table_cost();
     old_api();
     crash();

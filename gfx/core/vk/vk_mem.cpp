@@ -124,7 +124,9 @@ static bool gpages_begin_edit(Vk *v) {
         VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, root.buf};
         root.dev = vkGetBufferDeviceAddress(v->dev, &ai);
     }
-    memcpy(root.a.map, v->gpages_a.map, Vk::GPAGES_L1_BYTES);
+    const void *l1_src = v->gpages_l1_shadow.size() == Vk::GPAGES_L1_ENTRIES
+        ? (const void *)v->gpages_l1_shadow.data() : v->gpages_a.map;
+    memcpy(root.a.map, l1_src, Vk::GPAGES_L1_BYTES);
     v->gpages_old_roots.push_back({v->gpages, v->gpages_a, v->gpages_addr, fence});
     v->gpages = root.buf;
     v->gpages_a = root.a;
@@ -138,25 +140,40 @@ static bool gpages_begin_edit(Vk *v) {
     return true;
 }
 
-static uint64_t *gpages_l2_get(Vk *v, uint32_t l1_idx, bool create, bool edit = false) {
+static uint64_t *gpages_l2_get(Vk *v, uint32_t l1_idx, bool create, bool edit = false, uint64_t **out_shadow = nullptr) {
     auto it = v->gpages_l2.find(l1_idx);
     if (it != v->gpages_l2.end()) {
         auto &old = it->second;
+        auto sit = v->gpages_l2_shadow.find(l1_idx);
+        uint64_t *shadow = sit != v->gpages_l2_shadow.end() ? sit->second.get() : nullptr;
+        if (out_shadow) *out_shadow = shadow;
         if (!edit || old.generation == v->gpages_generation || v->gpages_old_readers <= v->gpages_done) return old.cpu;
         Vk::GPagesL2 page = gpages_l2_alloc(v);
         if (!page.cpu) return gpages_wait_readers(v, v->gpages_old_readers) ? old.cpu : nullptr;
-        memcpy(page.cpu, old.cpu, Vk::GPAGES_L2_BYTES);
+        memcpy(page.cpu, shadow ? (const void *)shadow : (const void *)old.cpu, Vk::GPAGES_L2_BYTES);
         v->gpages_old_l2.push_back({old, v->gpages_old_readers});
         old = page;
+        if (v->gpages_l1_shadow.size() == Vk::GPAGES_L1_ENTRIES) v->gpages_l1_shadow[l1_idx] = page.dev;
         __atomic_store_n((uint64_t *)v->gpages_a.map + l1_idx, page.dev, __ATOMIC_RELEASE);
         return page.cpu;
     }
-    if (!create) return nullptr;
+    if (!create) {
+        if (out_shadow) *out_shadow = nullptr;
+        return nullptr;
+    }
     Vk::GPagesL2 page = gpages_l2_alloc(v);
-    if (!page.cpu) return nullptr;
+    if (!page.cpu) {
+        if (out_shadow) *out_shadow = nullptr;
+        return nullptr;
+    }
     memset(page.cpu, 0, Vk::GPAGES_L2_BYTES);
+    auto shadow = std::make_unique<uint64_t[]>(Vk::GPAGES_L2_ENTRIES);
+    uint64_t *shadow_ptr = shadow.get();
     v->gpages_l2.emplace(l1_idx, page);
+    v->gpages_l2_shadow.emplace(l1_idx, std::move(shadow));
+    if (v->gpages_l1_shadow.size() == Vk::GPAGES_L1_ENTRIES) v->gpages_l1_shadow[l1_idx] = page.dev;
     __atomic_store_n((uint64_t *)v->gpages_a.map + l1_idx, page.dev, __ATOMIC_RELEASE);
+    if (out_shadow) *out_shadow = shadow_ptr;
     return page.cpu;
 }
 
@@ -188,18 +205,21 @@ static bool pages_map(Vk *v, uint64_t addr, uint64_t size, VkBuffer buf, VkBuffe
         const uint32_t l1_idx = (uint32_t)(a >> 22);
         const uint64_t chunk_end = (uint64_t)(l1_idx + 1) << 22;
         const uint64_t end = hi < chunk_end ? hi : chunk_end;
-        uint64_t *l2 = gpages_l2_get(v, l1_idx, buf && !unmap);
+        uint64_t *shadow = nullptr;
+        uint64_t *l2 = gpages_l2_get(v, l1_idx, buf && !unmap, false, &shadow);
         if (l2 && edit) {
-            l2 = gpages_l2_get(v, l1_idx, false, true);
+            l2 = gpages_l2_get(v, l1_idx, false, true, &shadow);
             if (!l2) return false;
         }
         if (l2) {
             for (; a < end; a += 4096) {
                 const uint32_t l2_idx = (uint32_t)((a >> 12) & 0x3ffu);
-                if (unmap && l2[l2_idx] != old_dev + (a - addr)) continue;
+                const uint64_t cur = shadow ? shadow[l2_idx] : l2[l2_idx];
+                if (unmap && cur != old_dev + (a - addr)) continue;
                 const uint64_t val = buf ? dev + (a - addr) : 0;
-                if (val && !l2[l2_idx]) v->gpages_mapped++;
-                else if (!val && l2[l2_idx]) v->gpages_mapped--;
+                if (val && !cur) v->gpages_mapped++;
+                else if (!val && cur) v->gpages_mapped--;
+                if (shadow) shadow[l2_idx] = val;
                 __atomic_store_n(&l2[l2_idx], val, __ATOMIC_RELEASE);
             }
         } else {
@@ -218,9 +238,15 @@ static int pages_any(Vk *v, uint64_t addr, uint64_t size) {
     for (uint64_t a = lo; a < hi;) {
         const uint32_t l1_idx = (uint32_t)(a >> 22);
         const uint64_t chunk_end = (uint64_t)(l1_idx + 1) << 22, end = hi < chunk_end ? hi : chunk_end;
-        if (const uint64_t *l2 = gpages_l2_get(v, l1_idx, 0))
+        auto it = v->gpages_l2_shadow.find(l1_idx);
+        if (it != v->gpages_l2_shadow.end()) {
+            const uint64_t *shadow = it->second.get();
+            for (; a < end; a += 4096)
+                if (shadow[(a >> 12) & 0x3ffu]) return 1;
+        } else if (const uint64_t *l2 = gpages_l2_get(v, l1_idx, 0)) {
             for (; a < end; a += 4096)
                 if (__atomic_load_n(&l2[(a >> 12) & 0x3ffu], __ATOMIC_ACQUIRE)) return 1;
+        }
         a = end;
     }
     return 0;
@@ -975,13 +1001,42 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
     p.need_full = p.cpu_visible;
     // IMPORT: a CPU-visible pool backed by its guest pages now, while the game does not use it yet (a placed map
     // copies the bytes, then maps over them). Texture-only pools stay lazy copies.
+    const bool eligible = p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT;
     PoolBuf sp;
-    const int spared = !prepared && p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT &&
-                       spare_take(v, addr, size, p, &sp);
+    const int spared = !prepared && eligible && spare_take(v, addr, size, p, &sp);
     if (spared) {
         p = sp;
         p.diag_initial_bytes = p.diag_mirror_bytes = p.diag_wait_ns = p.diag_waits = 0;
         p.diag_last_mirror_bytes = p.diag_last_wait_ns = 0;
+    }
+    if (!prepared && !spared && eligible && __atomic_load_n(&v->retired_imported_n, __ATOMIC_ACQUIRE)) {
+        PoolBuf reused{};
+        bool found = false;
+        plat_mutex_lock(&v->retired_lock);
+        for (size_t ri = v->retired_pools.size(); ri--;) {
+            Vk::RetiredPool &r = v->retired_pools[ri];
+            if (r.pool.buf && r.pool.kind == POOL_IMPORTED &&
+                r.pool.addr == addr && r.pool.size == size &&
+                r.pool.cpu_visible == p.cpu_visible && r.pool.texture_only == p.texture_only) {
+                reused = r.pool;
+                r.pool.buf = VK_NULL_HANDLE;
+                r.pool.kind = POOL_COPY;
+                __atomic_fetch_sub(&v->retired_imported_n, 1, __ATOMIC_RELEASE);
+                found = true;
+                break;
+            }
+        }
+        plat_mutex_unlock(&v->retired_lock);
+        if (found) {
+            p = reused;
+            // Preserve import_write_seq so pending GPU writes remain tracked.
+            p.diag_initial_bytes = p.diag_mirror_bytes = p.diag_wait_ns = p.diag_waits = 0;
+            p.diag_last_mirror_bytes = p.diag_last_wait_ns = 0;
+        } else if (v->has_host_import) {
+            VkHostImport import{};
+            if (vk_host_import_span(addr, size, v->import_align, import))
+                vk_mem_retire_memory_changing(v, import.lo, import.size);
+        }
     }
     const bool was_prepared = prepared != nullptr;
     if (prepared) p = *prepared, p.texture_only = (flags & CG_POOL_TEXTURE_ONLY) != 0, delete prepared;
@@ -992,7 +1047,6 @@ void vk_mem_pool_add(Vk *v, uint64_t addr, uint64_t size, uint32_t flags, PoolBu
         v->watch_pool_ranges[addr] = size;
         plat_mutex_unlock(&v->watch_history_lock);
     }
-    const bool eligible = p.cpu_visible && !p.texture_only && v->mem_mode == CG_MEM_IMPORT;
     bool backed = p.buf || (!was_prepared && eligible && (back_placed(v, p) || back_imported(v, p)));
     if (v->strict_import && eligible && !backed) {
         vk_log(v, "core: import pool [%#llx,+%#llx) failed: %s", (unsigned long long)addr,
@@ -1134,33 +1188,130 @@ void vk_mem_host_barrier(Vk *v, VkCommandBuffer cb) {
     vkCmdPipelineBarrier2(cb, &di);
 }
 
+static uint64_t seq_done(Vk *v);
+
+// Callable without submit_lock; does not touch v->batch, submit_sample, or v->wait_stats.
+static bool wait_retired_timeline(Vk *v, uint64_t fence, uint64_t seq) {
+    if (vk_submit_terminal(v)) return false;
+    if (fence) {
+        const VkResult issued = vk_submit_wait_issue(v, fence, true);
+        if (vk_sync_failed(v, issued, "pool_retire_mapping")) return false;
+        VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->timeline, &fence};
+        if (vk_sync_failed(v, vk_wait_retirement(v, wi), "pool_retire_mapping")) return false;
+        vk_submit_completed(v, fence);
+    }
+    if (seq && v->seq_tl) {
+        const VkResult issued = vk_submit_wait_issue(v, seq, false);
+        if (vk_sync_failed(v, issued, "pool_retire_mapping_parts")) return false;
+        VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &v->seq_tl, &seq};
+        if (vk_sync_failed(v, vk_wait_retirement(v, wi), "pool_retire_mapping_parts")) return false;
+    }
+    return true;
+}
+
+void vk_mem_retire_memory_changing(Vk *v, uint64_t addr, uint64_t size) {
+    if (!__atomic_load_n(&v->retired_lock_ready, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&v->retired_imported_n, __ATOMIC_ACQUIRE))
+        return;
+    const uint64_t end = size > UINT64_MAX - addr ? UINT64_MAX : addr + size;
+    for (;;) {
+        uint64_t need_fence = 0, need_seq = 0;
+        bool any = false, polled = false;
+        uint64_t done = 0, sdone = 0;
+        plat_mutex_lock(&v->retired_lock);
+        for (Vk::RetiredPool &r : v->retired_pools) {
+            if (!r.pool.buf || r.pool.kind != POOL_IMPORTED || r.pool.lo >= end || addr >= r.pool.hi) continue;
+            any = true;
+            if (!polled) {
+                if (vk_submit_terminal(v)) {
+                    plat_mutex_unlock(&v->retired_lock);
+                    return;
+                }
+                const VkResult status = vk_timeline_poll(v->dev, v->timeline, &done);
+                if (vk_sync_failed(v, status)) {
+                    plat_mutex_unlock(&v->retired_lock);
+                    return;
+                }
+                sdone = seq_done(v);
+                if (vk_submit_terminal(v)) {
+                    plat_mutex_unlock(&v->retired_lock);
+                    return;
+                }
+                polled = true;
+            }
+            if (r.fence <= done && (!r.seq || r.seq <= sdone)) {
+                pool_release(v, r.pool);
+                r.pool.kind = POOL_COPY;
+                __atomic_fetch_sub(&v->retired_imported_n, 1, __ATOMIC_RELEASE);
+            } else {
+                need_fence = std::max(need_fence, r.fence);
+                need_seq = std::max(need_seq, r.seq);
+            }
+        }
+        plat_mutex_unlock(&v->retired_lock);
+        if (!any || (!need_fence && !need_seq)) return;
+        if (!wait_retired_timeline(v, need_fence, need_seq)) return;
+    }
+}
+
 void vk_mem_reclaim_pools(Vk *v, uint64_t done, bool edit_pending) {
     if (vk_submit_terminal(v)) return;
     v->gpages_done = std::max(v->gpages_done, done);
+    const uint64_t sdone = done == UINT64_MAX ? UINT64_MAX : seq_done(v);
     auto &retired = v->retired_pools;
-    auto released = std::remove_if(retired.begin(), retired.end(), [&](Vk::RetiredPool &r) {
-        if (r.fence > done) return false;
+    std::vector<uint8_t> ready(retired.size(), 0);
+    bool any_ready = false;
+    for (size_t i = 0; i < retired.size(); ++i) {
+        Vk::RetiredPool &r = retired[i];
+        if (r.fence > done || (r.seq && r.seq > sdone)) continue;
         if (r.mapped) {
             if (!edit_pending || !gpages_begin_edit(v) || !pages_map(v, r.pool.addr, r.pool.size, VK_NULL_HANDLE, r.pool.buf, true))
-                return false;
+                continue;
             r.mapped = false;
         }
+        bool present_busy = false;
         for (const Img *im : r.images)
             if (im->img == v->present_src && v->present_fence) {
                 const VkResult status = vkWaitForFences(v->dev, 1, &v->present_fence, VK_TRUE, 0);
                 if (status != VK_SUCCESS) {
                     if (status != VK_TIMEOUT) vk_sync_failed(v, status, "check retired present source");
-                    return false;
+                    present_busy = true;
+                    break;
                 }
                 v->present_src = VK_NULL_HANDLE;
             }
+        if (present_busy) continue;
         for (VkBufferView view : r.views) vkDestroyBufferView(v->dev, view, nullptr);
         for (Img *im : r.images) vk_img_destroy(v, im);
-        if (r.pool.buf) pool_release(v, r.pool), v->mem_free_gen++;
-        return true;
-    });
-    retired.erase(released, retired.end());
+        ready[i] = 1;
+        any_ready = true;
+    }
+    if (!any_ready) return;
+    const bool use_lock = __atomic_load_n(&v->retired_lock_ready, __ATOMIC_ACQUIRE) != 0;
+    if (use_lock) plat_mutex_lock(&v->retired_lock);
+    size_t keep = 0;
+    for (size_t i = 0; i < retired.size(); ++i) {
+        Vk::RetiredPool &r = retired[i];
+        if (!ready[i]) {
+            if (keep != i) retired[keep] = std::move(r);
+            ++keep;
+            continue;
+        }
+        if (r.pool.buf) {
+            if (r.pool.kind == POOL_IMPORTED) {
+                if (!spare_keep(v, r.pool)) pool_release(v, r.pool);
+                else r.pool.buf = VK_NULL_HANDLE;
+                r.pool.kind = POOL_COPY;
+                __atomic_fetch_sub(&v->retired_imported_n, 1, __ATOMIC_RELEASE);
+            } else {
+                pool_release(v, r.pool);
+            }
+            v->mem_free_gen++;
+        }
+    }
+    retired.erase(retired.begin() + (ptrdiff_t)keep, retired.end());
     v->pool_retire_stats.pending = retired.size();
+    if (use_lock) plat_mutex_unlock(&v->retired_lock);
 }
 
 static ImportPromotion &import_promotion(Vk *v, uint64_t addr);
@@ -1187,20 +1338,32 @@ void vk_mem_pool_remove(Vk *v, uint64_t addr, uint64_t fence) {
     if (vk_sync_failed(v, status)) return;
     v->gpages_done = std::max(v->gpages_done, done);
     // A retired buffer cannot be sampled by the upload path again.
-    if (p.kind == POOL_COPY && v->defer_pool_retire) {
-        readbacks_retire(v, p.buf, done);
+    bool defer = v->defer_pool_retire && p.kind != POOL_PLACED;
+    bool pending_clear = false;
+    if (defer) {
         const bool mapped = p.buf && pages_any(v, addr, p.size);
-        const bool pending_clear = mapped &&
+        pending_clear = mapped &&
             (!gpages_begin_edit(v) || !pages_map(v, addr, p.size, VK_NULL_HANDLE, p.buf, true));
-        Vk::RetiredPool r{p, fence, pending_clear, {}, {}};
+        // Never defer a POOL_IMPORTED with a live page-table mapping; mapping-change drains cannot unmap without submit_lock.
+        if (pending_clear && p.kind == POOL_IMPORTED) defer = false;
+    }
+    if (defer) {
+        readbacks_retire(v, p.buf, done);
+        const uint64_t seq = p.kind == POOL_IMPORTED ? v->seq_submitted : 0;
+        Vk::RetiredPool r{p, fence, seq, pending_clear, {}, {}};
         vk_pool_purge_range(v, addr, p.size, &r.views);
         vk_img_purge_range(v, addr, p.size, &r.images);
         if (p.buf || !r.views.empty() || !r.images.empty()) {
+            const bool imported_retired = r.pool.buf && r.pool.kind == POOL_IMPORTED;
+            const bool use_lock = __atomic_load_n(&v->retired_lock_ready, __ATOMIC_ACQUIRE) != 0;
+            if (use_lock) plat_mutex_lock(&v->retired_lock);
             v->retired_pools.push_back(std::move(r));
+            if (imported_retired) __atomic_fetch_add(&v->retired_imported_n, 1, __ATOMIC_RELEASE);
             auto &stats = v->pool_retire_stats;
             stats.deferred++;
             stats.pending = v->retired_pools.size();
             stats.peak = std::max(stats.peak, stats.pending);
+            if (use_lock) plat_mutex_unlock(&v->retired_lock);
         } else {
             v->mem_free_gen++;   // a removed registration can unblock a retry even if it never acquired backing
         }
@@ -2699,7 +2862,7 @@ static void import_write_range(Vk *v, uint64_t seq, uint64_t addr, uint64_t size
 }
 
 // Imported writes need the part marker even when no copy-backed readback was recorded.
-void vk_mem_import_written(Vk *v, const PoolBuf *p, uint64_t addr, uint64_t size, bool possible) {
+void vk_mem_import_written(Vk *v, const PoolBuf *p, uint64_t addr, uint64_t size, bool possible, bool mark_images) {
     if (v->mem_mode != CG_MEM_IMPORT || (p && p->kind == POOL_COPY)) return;
     if (v->coarse_ledger && p && size && (addr < p->addr || addr - p->addr >= p->size || size > p->size - (addr - p->addr))) p = nullptr;
     Batch *batch = v->strict_import ? v->batch : nullptr;
@@ -2739,7 +2902,7 @@ void vk_mem_import_written(Vk *v, const PoolBuf *p, uint64_t addr, uint64_t size
     // On one part in 64, preserve all ranges to prove where precision can avoid a cut.
     const bool exact = !v->coarse_ledger || (p && (seq % 64 == 1 || import_promoted(import_promotion(v, p->addr), *p)));
     if (size && !possible) {
-        v->import_images_pending |= vk_img_mark_storage(v, addr, size, TEX_GPU_WRITE);
+        if (mark_images) v->import_images_pending |= vk_img_mark_storage(v, addr, size, TEX_GPU_WRITE);
         import_write_range(v, seq, addr, size, false, exact);
     } else if (p) {
         import_write_range(v, seq, size ? addr : p->addr, size ? size : p->size, true, exact);
@@ -4363,24 +4526,34 @@ void vk_mem_collect_image_marks(Vk *v, uint64_t addr, uint64_t size) {
     uint64_t pages[512];
     const uint64_t end = addr + size;
     const uint64_t rounded_end = end > UINT64_MAX - 4095ull ? UINT64_MAX : (end + 4095ull) & ~4095ull;
+    uint64_t run_first = 0, run_last = 0;
+    auto flush_run = [&]() {
+        if (run_first < run_last) {
+            vk_img_mark_storage(v, run_first, run_last - run_first, TEX_CPU_MARK, nullptr, true);
+            run_first = run_last = 0;
+        }
+    };
     for (uint64_t lo = addr & ~4095ull; lo < rounded_end;) {
         const uint64_t hi = lo + std::min<uint64_t>(rounded_end - lo, std::size(pages) * 4096);
         const uint64_t got = v->host.written ? written(v, lo, hi - lo, pages, std::size(pages)) : UINT64_MAX;
         if (got == UINT64_MAX) {
+            flush_run();
             vk_img_mark_storage(v, lo, hi - lo, TEX_OTHER);
         } else {
-            for (uint64_t i = 0; i < got;) {
-                const uint64_t first = pages[i++];
-                uint64_t last = first + std::min<uint64_t>(UINT64_MAX - first, 4096);
-                while (i < got && last != UINT64_MAX && pages[i] == last) {
-                    ++i;
-                    last += std::min<uint64_t>(UINT64_MAX - last, 4096);
+            for (uint64_t i = 0; i < got; ++i) {
+                const uint64_t page = pages[i];
+                const uint64_t page_end = page + std::min<uint64_t>(UINT64_MAX - page, 4096);
+                if (run_first < run_last && page == run_last) {
+                    run_last = page_end;
+                } else {
+                    flush_run();
+                    run_first = page, run_last = page_end;
                 }
-                vk_img_mark_storage(v, first, last - first, TEX_CPU_MARK, nullptr, true);
             }
         }
         lo = hi;
     }
+    flush_run();
 }
 
 ImageWatch vk_mem_refresh_image_watch(Vk *v, const CgImage &img) {
@@ -4686,24 +4859,32 @@ static bool virt_run(Vk *v, uint64_t a, uint64_t pa, uint64_t n, int make, bool 
             for (uint64_t k = 0; k < len; k += 4096) {
                 const uint64_t va = a + k;
                 if (va >= Vk::GPAGES_LIMIT) break;
-                uint64_t *l2 = gpages_l2_get(v, (uint32_t)(va >> 22), true, edit);
+                uint64_t *shadow = nullptr;
+                uint64_t *l2 = gpages_l2_get(v, (uint32_t)(va >> 22), true, edit, &shadow);
                 if (!l2) return false;
-                uint64_t &e = l2[(va >> 12) & 0x3ffu];
-                if (!e) v->gpages_mapped++;
+                const uint32_t l2_idx = (uint32_t)((va >> 12) & 0x3ffu);
+                uint64_t &e = l2[l2_idx];
+                const uint64_t cur = shadow ? shadow[l2_idx] : e;
+                if (!cur) v->gpages_mapped++;
+                if (shadow) shadow[l2_idx] = dev + k;
                 __atomic_store_n(&e, dev + k, __ATOMIC_RELEASE);
             }
         } else {
             for (uint64_t k = 0; k < len; k += 4096) {
                 const uint64_t va = a + k;
                 if (va >= Vk::GPAGES_LIMIT) break;
-                uint64_t *l2 = gpages_l2_get(v, (uint32_t)(va >> 22), false, edit);
+                uint64_t *shadow = nullptr;
+                uint64_t *l2 = gpages_l2_get(v, (uint32_t)(va >> 22), false, edit, &shadow);
                 if (!l2) {
                     if (v->gpages_l2.count((uint32_t)(va >> 22))) return false;
                     k = ((va >> 22) + 1) * (4ull << 20) - a - 4096;
                     continue;
                 }
-                uint64_t &e = l2[(va >> 12) & 0x3ffu];
-                if (e) v->gpages_mapped--;
+                const uint32_t l2_idx = (uint32_t)((va >> 12) & 0x3ffu);
+                uint64_t &e = l2[l2_idx];
+                const uint64_t cur = shadow ? shadow[l2_idx] : e;
+                if (cur) v->gpages_mapped--;
+                if (shadow) shadow[l2_idx] = 0;
                 __atomic_store_n(&e, 0, __ATOMIC_RELEASE);
             }
         }

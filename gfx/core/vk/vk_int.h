@@ -179,9 +179,17 @@ struct WatchRangeStats {
 struct Img {
     struct Run { uint64_t offset, addr, size; };
     struct Owned {
+        struct Boundary {
+            uint64_t addr;
+            uint32_t size;
+            uint64_t hash;
+            bool crosses_hi;
+            bool crosses_lo;
+        };
         uint32_t level, layer;
         uint64_t order, fence;
         std::unique_ptr<std::vector<CgRange>> changed;   // physical bytes changed after this render
+        std::unique_ptr<std::vector<Boundary>> boundaries;   // partial 4 KiB boundary slices (null when page-aligned)
     };
     CgImage d;
     mutable std::unique_ptr<LevelLayout[]> level_layout_cache;
@@ -675,11 +683,14 @@ struct Vk {
     struct RetiredPool {
         PoolBuf pool;
         uint64_t fence;
+        uint64_t seq = 0;
         bool mapped;
         std::vector<VkBufferView> views;
         std::vector<Img *> images;
     };
     std::vector<RetiredPool> retired_pools;
+    PlatMutex retired_lock;
+    int retired_lock_ready = 0, retired_imported_n = 0;
     PoolRetireStats pool_retire_stats{};
     bool defer_pool_retire = true;
     // spare pools (vk_mem.cpp): under spare_lock, as the guest's mapping changes reach them from any thread;
@@ -816,9 +827,11 @@ struct Vk {
     Alloc astc_bc_a;
     uint64_t astc_bc_size = 0;
     VkPipeline import_detile_pipeline = VK_NULL_HANDLE;
+    VkPipeline import_retile_pipeline = VK_NULL_HANDLE;
     VkPipelineLayout import_detile_layout = VK_NULL_HANDLE;
     VkDescriptorSetLayout import_detile_set = VK_NULL_HANDLE;
     bool import_detile_init = false, import_gpu_detile = true;
+    bool import_retile_init = false, import_gpu_retile = true;
     VkBuffer import_detile_buf = VK_NULL_HANDLE;
     Alloc import_detile_a;
     uint64_t import_detile_size = 0;
@@ -1066,6 +1079,8 @@ struct Vk {
     std::vector<GPagesRoot> gpages_old_roots;
     std::vector<GPagesOldL2> gpages_old_l2;
     std::unordered_map<uint32_t, GPagesL2> gpages_l2;
+    std::vector<uint64_t> gpages_l1_shadow;
+    std::unordered_map<uint32_t, std::unique_ptr<uint64_t[]>> gpages_l2_shadow;
     uint64_t gpages_generation = 0, gpages_old_readers = 0, gpages_done = 0;
     const VirtMap *virt = nullptr;   // the core's virtual pools (vk_mem_virt_map): their pages in the table too
     uint64_t virt_generation = 0;    // advanced by each vk_mem_virt_map (map, unmap or range change)
@@ -1141,6 +1156,7 @@ void vk_log(Vk *v, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 int vk_pipe_init(Vk *v);
 bool vk_indirect_init(Vk *v);
 bool vk_import_detile_init(Vk *v, bool prebuild);
+bool vk_import_retile_init(Vk *v, bool prebuild);
 VkResult vk_create_builtin_pipeline(Vk *v, const char *name, const VkComputePipelineCreateInfo &info, VkPipeline *out);
 void vk_pipe_free(Vk *v);
 // Shader objects replace graphics pipelines only. Compute still needs a cache when there is no shared blob.
@@ -1383,7 +1399,8 @@ void vk_mem_reclaim_pools(Vk *v, uint64_t done, bool edit_pending = true);
 void vk_mem_readback_dropped(Vk *v, uint64_t dst, uint64_t size, const char *why, const PoolBuf *recorded = nullptr);
 // IMPORT: the batch's writes made available to the host (the CPU reads the guest pages after the fence)
 void vk_mem_host_barrier(Vk *v, VkCommandBuffer cb);
-void vk_mem_import_written(Vk *v, const PoolBuf *p, uint64_t addr = 0, uint64_t size = 0, bool possible = false);
+void vk_mem_import_written(Vk *v, const PoolBuf *p, uint64_t addr = 0, uint64_t size = 0, bool possible = false,
+                           bool mark_images = true);
 void vk_mem_copy_gpu_written(Vk *v, const PoolBuf &p, uint64_t addr, uint64_t size);
 void vk_mem_copy_global_written(Vk *v);
 bool vk_mem_copy_cpu_stale(const PoolBuf &p, uint64_t addr, uint64_t size);
@@ -1410,6 +1427,7 @@ bool vk_mem_may_access_import(Vk *v, uint64_t addr, uint64_t size);
 void vk_mem_import_drain_cpu(Vk *v);
 bool vk_mem_import_cpu_access(Vk *v, uint64_t addr, uint64_t size, bool write, ImportWaitSite read_site = IMPORT_WAIT_CPU_READ);
 void vk_mem_spares_drop(Vk *v, uint64_t addr, uint64_t size, const char *why);   // any thread: those over the range
+void vk_mem_retire_memory_changing(Vk *v, uint64_t addr, uint64_t size);   // any thread: drain retired imports over the range
 void vk_mem_spares_age(Vk *v);   // the ones kept too long
 void vk_mem_pool_diag(Vk *v);
 void vk_mem_free(Vk *v);   // every pool (the device is idle): placed maps undone

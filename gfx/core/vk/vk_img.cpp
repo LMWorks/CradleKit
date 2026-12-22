@@ -13,6 +13,7 @@
 #include "vk_mirror_hash.h"
 #include "vk_astc.h"
 #include "shaders/import_detile_spv.h"
+#include "shaders/import_retile_spv.h"
 
 namespace cg {
 
@@ -130,7 +131,8 @@ static void resolve_runs(Vk *v, Img *im) {
     }
 }
 
-static bool write_owned_storage(Vk *v, std::vector<CgRange> ranges, bool collect = true, CgRange *owned = nullptr);
+static bool write_owned_storage(Vk *v, std::vector<CgRange> ranges, bool collect = true, CgRange *owned = nullptr,
+                                VkCommandBuffer gpu_cb = VK_NULL_HANDLE);
 
 bool vk_img_remap(Vk *v, uint64_t addr, uint64_t size) {
     std::vector<CgRange> old;
@@ -545,6 +547,73 @@ static void remember_storage_write(Img::Owned &own, uint64_t addr, uint64_t size
     }
 }
 
+static bool owned_changed_contains(const Img::Owned &own, uint64_t addr, uint64_t size) {
+    if (!own.changed || !size || size > UINT64_MAX - addr) return false;
+    const auto &ranges = *own.changed;
+    const auto it = std::lower_bound(ranges.begin(), ranges.end(), addr,
+                                     [](const CgRange &r, uint64_t p) { return r.addr + r.size <= p; });
+    return it != ranges.end() && it->addr <= addr && it->addr + it->size >= addr + size;
+}
+
+// Snapshot partial 4 KiB head/tail slices of an owned subresource so page-granularity CPU
+// marks can tell whether the subresource itself changed or only a neighbor on the same page.
+static void capture_owned_boundaries(const Vk *v, const Img *im, uint32_t level, uint32_t layer, Img::Owned &own) {
+    own.boundaries.reset();
+    LevelLayout L;
+    if (!img_level_layout(im, level, &L)) return;
+    const uint64_t off = (uint64_t)layer * im->d.layer_size + L.offset;
+    image_storage(im, off, L.size, [&](uint64_t a, uint64_t n) {
+        return each_writable_span(v, a, n, false, [&](uint64_t pa, uint64_t pn) {
+            if (!pn) return true;
+            const uint64_t pe = pn > UINT64_MAX - pa ? UINT64_MAX : pa + pn;
+            const uint64_t full_lo = pa > UINT64_MAX - 4095ull ? UINT64_MAX : (pa + 4095ull) & ~4095ull;
+            const uint64_t full_hi = pe & ~4095ull;
+            auto add = [&](uint64_t ba, uint64_t bn, bool crosses_hi, bool crosses_lo) {
+                if (!bn) return;
+                if (!own.boundaries) own.boundaries = std::make_unique<std::vector<Img::Owned::Boundary>>();
+                const uint64_t hash = vk_mirror_page_hash(reinterpret_cast<const void *>(uintptr_t(ba)), bn);
+                own.boundaries->push_back({ba, (uint32_t)bn, hash, crosses_hi, crosses_lo});
+            };
+            if (pa < full_lo) {
+                const uint64_t end = std::min(pe, full_lo);
+                add(pa, end - pa, pe > full_lo, false);
+            }
+            if (pe > full_hi && full_hi >= full_lo) add(full_hi, pe - full_hi, false, pa < full_hi);
+            return true;
+        });
+    });
+}
+
+static bool mark_owned_boundaries(const Vk *v, Img::Owned &own, uint64_t physical, uint64_t n) {
+    if (!own.boundaries) return false;
+    const uint64_t phys_end = n > UINT64_MAX - physical ? UINT64_MAX : physical + n;
+    bool recorded = false;
+    for (const Img::Owned::Boundary &b : *own.boundaries) {
+        if (owned_changed_contains(own, b.addr, b.size)) continue;
+        if (!(physical < b.addr + b.size && b.addr < phys_end)) continue;
+        const bool crossed_hi = b.crosses_hi && phys_end > b.addr + b.size;
+        const bool crossed_lo = b.crosses_lo && physical < b.addr;
+        if (crossed_hi || crossed_lo ||
+            (all_cpu_visible(v, b.addr, b.size) &&
+             vk_mirror_page_hash(reinterpret_cast<const void *>(uintptr_t(b.addr)), b.size) != b.hash)) {
+            remember_storage_write(own, b.addr, b.size);
+            recorded = true;
+        }
+    }
+    return recorded;
+}
+
+static void recheck_owned_boundaries(const Vk *v, Img::Owned &own) {
+    if (!own.boundaries) return;
+    for (const Img::Owned::Boundary &b : *own.boundaries) {
+        if (owned_changed_contains(own, b.addr, b.size)) continue;
+        if (all_cpu_visible(v, b.addr, b.size) &&
+            vk_mirror_page_hash(reinterpret_cast<const void *>(uintptr_t(b.addr)), b.size) != b.hash) {
+            remember_storage_write(own, b.addr, b.size);
+        }
+    }
+}
+
 // A flat segment tree over the sorted spans. A subtree whose maximum end is
 // before the query contributes to the gap boundary without visiting its spans.
 template <class Span, class Address, class Size>
@@ -776,9 +845,8 @@ bool vk_img_mark_storage(Vk *v, uint64_t addr, uint64_t size, TextureRefreshCaus
                 const uint64_t lo = std::max(sub, a), hi = std::min(sub + L.size, a + n);
                 if (lo >= hi) continue;
                 if (cause == TEX_CPU_MARK && page_granularity) {
-                    // Record only wholly interior 4 KiB pages so neighbor writes on shared
-                    // boundary pages preserve GPU pixels. HOS texel writes materialize owners
-                    // first. Exact GPU buffer writes use TEX_GPU_WRITE without page granularity.
+                    // Record wholly interior 4 KiB pages, and partial boundary slices only when
+                    // their bytes changed or a contiguous dirty run crossed into the subresource.
                     uint64_t pa = sub, pn = L.size;
                     if (run) {
                         const uint64_t run_lo = std::max(off, run->offset);
@@ -790,8 +858,13 @@ bool vk_img_mark_storage(Vk *v, uint64_t addr, uint64_t size, TextureRefreshCaus
                     const uint64_t full_hi = pe & ~4095ull;
                     const uint64_t mark_lo = std::max(full_lo, physical);
                     const uint64_t mark_hi = std::min(full_hi, physical + n);
-                    if (mark_lo >= mark_hi) continue;
-                    remember_storage_write(own, mark_lo, mark_hi - mark_lo);
+                    bool recorded = false;
+                    if (mark_lo < mark_hi) {
+                        remember_storage_write(own, mark_lo, mark_hi - mark_lo);
+                        recorded = true;
+                    }
+                    recorded |= mark_owned_boundaries(v, own, physical, n);
+                    if (!recorded) continue;
                 } else {
                     remember_storage_write(own, physical + (lo - a), hi - lo);
                 }
@@ -900,6 +973,7 @@ void vk_img_transcoder_destroy(Vk *v) {
                v->astc_bytes[0] / 1048576.0, (unsigned long long)v->astc_images[1], v->astc_bytes[1] / 1048576.0);
     vk_astc_destroy((AstcTranscoder *)v->transcoder);
     if (v->import_detile_pipeline) vkDestroyPipeline(v->dev, v->import_detile_pipeline, nullptr);
+    if (v->import_retile_pipeline) vkDestroyPipeline(v->dev, v->import_retile_pipeline, nullptr);
     if (v->import_detile_layout) vkDestroyPipelineLayout(v->dev, v->import_detile_layout, nullptr);
     if (v->import_detile_set) vkDestroyDescriptorSetLayout(v->dev, v->import_detile_set, nullptr);
     if (v->import_detile_buf)
@@ -1396,7 +1470,8 @@ void vk_img_own_storage(Vk *v, Img *im, int level, uint32_t first, uint32_t coun
             auto it = std::find_if(list.begin(), list.end(), [&](const Img::Owned &s) {
                 return s.level == l && s.layer == layer;
             });
-            Img::Owned state{l, layer, order, im->wb_fence, nullptr};
+            Img::Owned state{l, layer, order, im->wb_fence, nullptr, nullptr};
+            if (v->strict_import) capture_owned_boundaries(v, im, l, layer, state);
             if (it == list.end()) {
                 list.push_back(std::move(state));
                 ++v->owned_subresources;
@@ -1551,36 +1626,54 @@ struct DetileParams {
     uint32_t source_word, row_bytes, rows, columns, block_height, switch2;
 };
 
-bool vk_import_detile_init(Vk *v, bool prebuild) {
-    if (v->import_detile_init) return v->import_detile_pipeline != VK_NULL_HANDLE;
-    v->import_detile_init = true;
+static bool ensure_import_tile_layout(Vk *v) {
+    if (v->import_detile_layout) return true;
     const VkDescriptorSetLayoutBinding bindings[] = {
         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
     };
     const VkDescriptorSetLayoutCreateInfo set = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
         VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, 2, bindings};
-    if (vkCreateDescriptorSetLayout(v->dev, &set, nullptr, &v->import_detile_set) != VK_SUCCESS) return false;
+    if (!v->import_detile_set &&
+        vkCreateDescriptorSetLayout(v->dev, &set, nullptr, &v->import_detile_set) != VK_SUCCESS) return false;
     const VkPushConstantRange push = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(DetileParams)};
     const VkPipelineLayoutCreateInfo layout = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1,
                                                &v->import_detile_set, 1, &push};
-    if (vkCreatePipelineLayout(v->dev, &layout, nullptr, &v->import_detile_layout) != VK_SUCCESS) return false;
-    const VkShaderModuleCreateInfo shader = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
-                                            sizeof(import_detile_spv), import_detile_spv};
+    return vkCreatePipelineLayout(v->dev, &layout, nullptr, &v->import_detile_layout) == VK_SUCCESS;
+}
+
+static bool create_import_tile_pipeline(Vk *v, const char *name, const uint32_t *code, size_t code_bytes,
+                                        bool prebuild, VkPipeline *out) {
+    if (!ensure_import_tile_layout(v)) return false;
+    const VkShaderModuleCreateInfo shader = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, code_bytes, code};
     VkShaderModule mod = VK_NULL_HANDLE;
     if (vkCreateShaderModule(v->dev, &shader, nullptr, &mod) != VK_SUCCESS) return false;
     const VkPipelineShaderStageCreateInfo stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
                                                    VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr};
     const VkComputePipelineCreateInfo pipe = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
-                                             stage, v->import_detile_layout};
+                                              stage, v->import_detile_layout};
 #ifdef __PROSPERO__
     prebuild = true;
 #endif
-    const VkResult result = prebuild ? vk_create_builtin_pipeline(v, "import-detile", pipe, &v->import_detile_pipeline)
-        : vkCreateComputePipelines(v->dev, v->pcache, 1, &pipe, nullptr, &v->import_detile_pipeline);
+    const VkResult result = prebuild ? vk_create_builtin_pipeline(v, name, pipe, out)
+        : vkCreateComputePipelines(v->dev, v->pcache, 1, &pipe, nullptr, out);
     vkDestroyShaderModule(v->dev, mod, nullptr);
-    if (result != VK_SUCCESS) vk_log(v, "core: IMPORT detile pipeline creation failed (%d)", (int)result);
+    if (result != VK_SUCCESS) vk_log(v, "core: %s pipeline creation failed (%d)", name, (int)result);
     return result == VK_SUCCESS;
+}
+
+bool vk_import_detile_init(Vk *v, bool prebuild) {
+    if (v->import_detile_init) return v->import_detile_pipeline != VK_NULL_HANDLE;
+    v->import_detile_init = true;
+    return create_import_tile_pipeline(v, "import-detile", import_detile_spv, sizeof(import_detile_spv),
+                                       prebuild, &v->import_detile_pipeline);
+}
+
+bool vk_import_retile_init(Vk *v, bool prebuild) {
+    if (v->import_retile_init) return v->import_retile_pipeline != VK_NULL_HANDLE;
+    v->import_retile_init = true;
+    return create_import_tile_pipeline(v, "import-retile", import_retile_spv, sizeof(import_retile_spv),
+                                       prebuild, &v->import_retile_pipeline);
 }
 
 static constexpr uint64_t detile_chunk_bytes = 1ull << 20;
@@ -1606,7 +1699,8 @@ static bool plan_import_detile(Vk *v, const Img *im, const LevelLayout &l, uint3
     const uint64_t start = offset & ~(alignment - 1), prefix = offset - start;
     if ((offset & 3) || prefix + l.size > limits.maxStorageBufferRange || prefix + l.size > UINT32_MAX) return false;
     if (!vk_import_detile_init(v, false)) return false;
-    constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                         VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     // Reserve before queuing. A failed larger allocation can still use a smaller scratch buffer.
     if (bytes > v->import_detile_size &&
         !ensure_buf(v, &v->import_detile_buf, &v->import_detile_a, &v->import_detile_size, bytes, usage, detile_chunk_bytes) &&
@@ -1763,7 +1857,10 @@ static bool prepare_image(Vk *v, VkCommandBuffer cb, Img *im, bool present,
         std::vector<CgRange> alias_owners;
         if (find_alias_owners(v, im, levels, only, nlayer, no_wait ? nullptr : &alias_owners)) {
             if (no_wait) return false;
-            if (!write_owned_storage(v, std::move(alias_owners), true)) return false;
+            if (detiles) detiles->finish(v, cb);
+            const VkCommandBuffer gpu_cb = (!present && !v->cur_in_pass && v->cur_cb == cb && v->cur_frame >= 0)
+                ? cb : VK_NULL_HANDLE;
+            if (!write_owned_storage(v, std::move(alias_owners), true, nullptr, gpu_cb)) return false;
             if (!im->dirty) return true;
             only = im->dirty == 1 ? im->dirty_levels : 0;
         }
@@ -2525,8 +2622,84 @@ int vk_img_native_copy_hazard(const Vk *v, uint64_t addr, uint64_t size, [[maybe
     return vk_may_write_back(v, addr, size) ? 2 : 0;
 }
 
-static bool write_owned_storage(Vk *v, std::vector<CgRange> ranges, bool collect, CgRange *owned) {
-    struct Job { Img *im; const Img::Owned *sub; LevelLayout layout; bool read = false; };
+struct RetilePlan {
+    bool linear = false;
+    const PoolBuf *pool = nullptr;
+    uint64_t addr = 0, size = 0;
+    uint64_t offset = 0;
+    uint32_t row_length = 0;
+    VkExtent3D extent = {};
+    VkDescriptorBufferInfo dst = {};
+    uint32_t word = 0, row_bytes = 0, rows = 0, columns = 0, block_height = 0, switch2 = 0;
+    uint64_t bytes = 0;
+};
+
+static bool plan_import_retile(Vk *v, const Img *im, const LevelLayout &l, uint32_t level, uint32_t layer,
+                               RetilePlan &plan) {
+    if (im->aspects != VK_IMAGE_ASPECT_COLOR_BIT || im->astc_bw || im->d.samples > 1 ||
+        im->d.target == 2 || im->runs || !l.bpb || !l.size) return false;
+    if (layer && im->d.layer_size > UINT64_MAX / layer) return false;
+    const uint64_t layer_base = (uint64_t)layer * im->d.layer_size;
+    if (layer_base > im->d.size || l.offset > im->d.size - layer_base ||
+        l.size > im->d.size - layer_base - l.offset) return false;
+    const uint64_t addr = im->d.addr + layer_base + l.offset;
+    if (addr < im->d.addr) return false;
+    const PoolBuf *pool = vk_mem_find(v, addr, l.size);
+    if (!pool || pool->kind != POOL_IMPORTED || !pool->buf) return false;
+    const uint64_t offset = addr - pool->addr;
+    const bool is1d = im->d.target == 0 || im->d.target == 3;
+    const VkExtent3D extent = {mip_w(im->d.width, level), is1d ? 1u : mip_w(im->d.height, level), 1u};
+    if (im->d.linear) {
+        const FormatInfo f = format_info(im->d.format);
+        if (f.bw != 1 || f.bh != 1) return false;
+        const uint32_t stride = im->d.stride ? im->d.stride : l.row_bytes;
+        const uint64_t linear_bytes = (uint64_t)(extent.height - 1) * stride + (uint64_t)extent.width * l.bpb;
+        if (stride < l.row_bytes || (stride % l.bpb) || (offset & 3) || (offset % l.bpb) ||
+            linear_bytes > l.size) return false;
+        plan = {};
+        plan.linear = true;
+        plan.pool = pool;
+        plan.addr = addr;
+        plan.size = l.size;
+        plan.offset = offset;
+        plan.row_length = stride / l.bpb;
+        plan.extent = extent;
+        return true;
+    }
+    const auto &limits = v->props.limits;
+    const uint64_t bytes = (uint64_t)l.row_bytes * l.h;
+    if (l.td || !bytes || (l.row_bytes & 3) || bytes > limits.maxStorageBufferRange || bytes > UINT32_MAX ||
+        (l.row_bytes + 63ull) / 64 > limits.maxComputeWorkGroupCount[0] ||
+        (l.h + 3ull) / 4 > limits.maxComputeWorkGroupCount[1]) return false;
+    const uint64_t alignment = limits.minStorageBufferOffsetAlignment;
+    const uint64_t start = offset & ~(alignment - 1), prefix = offset - start;
+    if ((offset & 3) || prefix + l.size > limits.maxStorageBufferRange || prefix + l.size > UINT32_MAX) return false;
+    if (!vk_import_retile_init(v, false)) return false;
+    constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                         VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (bytes > v->import_detile_size &&
+        !ensure_buf(v, &v->import_detile_buf, &v->import_detile_a, &v->import_detile_size, bytes, usage, detile_chunk_bytes) &&
+        !ensure_buf(v, &v->import_detile_buf, &v->import_detile_a, &v->import_detile_size, bytes, usage, 64ull << 10))
+        return false;
+    plan = {};
+    plan.pool = pool;
+    plan.addr = addr;
+    plan.size = l.size;
+    plan.extent = extent;
+    plan.dst = {pool->buf, start, prefix + l.size};
+    plan.word = (uint32_t)(prefix / 4);
+    plan.row_bytes = l.row_bytes;
+    plan.rows = l.h;
+    plan.columns = l.gx;
+    plan.block_height = l.th;
+    plan.switch2 = l.gob == CG_GOB_SWITCH2;
+    plan.bytes = bytes;
+    return true;
+}
+
+static bool write_owned_storage(Vk *v, std::vector<CgRange> ranges, bool collect, CgRange *owned,
+                                VkCommandBuffer gpu_cb) {
+    struct Job { Img *im; Img::Owned *sub; LevelLayout layout; bool read = false; };
     std::vector<Job> todo;
     std::unordered_set<const Img::Owned *> selected;
     std::vector<Img *> hits, images;
@@ -2538,7 +2711,7 @@ static bool write_owned_storage(Vk *v, std::vector<CgRange> ranges, bool collect
         vk_img_in_range(v, range.addr, range.size, hits);
         for (Img *im : hits) {
             if (!im->owned || im->owned->empty()) continue;
-            for (const auto &sub : *im->owned) {
+            for (auto &sub : *im->owned) {
                 if (selected.count(&sub)) continue;
                 LevelLayout L;
                 if (!img_level_layout(im, sub.level, &L)) return false;
@@ -2582,6 +2755,7 @@ static bool write_owned_storage(Vk *v, std::vector<CgRange> ranges, bool collect
         });
     }
     for (auto &job : todo) {
+        recheck_owned_boundaries(v, *job.sub);
         const auto &s = *job.sub;
         const auto &L = job.layout;
         image_storage(job.im, (uint64_t)s.layer * job.im->d.layer_size + L.offset, L.size, [&](uint64_t a, uint64_t n) {
@@ -2596,47 +2770,149 @@ static bool write_owned_storage(Vk *v, std::vector<CgRange> ranges, bool collect
         if (!job.read) continue;
         if (v->batch && s.fence == v->batch->fence && v->cur_cb) writer = v->seq_submitted + 1;
     }
-    // Close a recording writer on the current command buffer. The ordered copy
-    // already waits for submitted writers and readers of its imported destination.
-    if (writer > v->seq_submitted) {
-        if (v->batch && v->batch->profile_import && !v->batch->import_frame[IF_IMAGE_CUTS])
-            vk_log(v, "core: import image ownership writeback cut subresources=%llu writer-part=%llu",
-                   (unsigned long long)todo.size(), (unsigned long long)writer);
-        if (!vk_mem_wait_image_writer(v, writer, IMPORT_WAIT_IMAGE_OWNER)) return false;
-    }
     std::sort(todo.begin(), todo.end(), [](const Job &a, const Job &b) { return a.sub->order < b.sub->order; });
-    std::vector<uint8_t> tmp;
     const size_t publish_begin = ranges.size();
     const Img *unchanged = todo.size() == 1 && !todo.front().sub->changed ? todo.front().im : nullptr;
-    GpuWriteBatch gpu_writes;
-    for (const Job &job : todo) {
-        Img *im = job.im;
-        const auto &s = *job.sub;
-        const auto &L = job.layout;
-        const uint64_t off = (uint64_t)s.layer * im->d.layer_size + L.offset;
-        image_storage(im, off, L.size, [&](uint64_t a, uint64_t n) {
-            ranges.push_back({a, n});
-            return true;
-        });
-        if (!job.read) continue;
-        const uint32_t slices = im->d.target == 2 ? L.d : 1;
-        const uint64_t row = L.row_bytes, slice = row * L.h;
-        tmp.resize(slice * slices);
-        CgView vw{};
-        vw.base_level = (uint16_t)s.level, vw.base_layer = (uint16_t)s.layer, vw.target = 0xff;
-        const int is1d = im->d.target == 0 || im->d.target == 3;
-        CgRegion r = {0, 0, 0, (int)mip_w(im->d.width, s.level), is1d ? 1 : (int)mip_w(im->d.height, s.level), (int)slices};
-        // The readback submits on the graphics queue and waits for its fence. This
-        // also completes every earlier part before we write the guest backing.
-        if (!vk_img_read(v, &im->d, &vw, &r, tmp.data(), row, slice, false, true)) return false;
-        const uint64_t addr = im->d.addr + off;
-        const bool full_host = !im->runs && !s.changed && all_cpu_visible(v, addr, L.size);
-        const bool ok = full_host
-            ? image_writeback_texels((uint8_t *)(uintptr_t)im->d.addr, &im->d, &vw, &r, tmp.data(), row, slice, false)
-            : split_texels(v, im, &vw, &r, tmp.data(), row, slice, true, s.changed.get(), &gpu_writes);
-        if (!ok) return false;
+    bool gpu_ordered = gpu_cb && v->strict_import && v->import_gpu_retile &&
+                       v->cur_frame >= 0 && !v->cur_in_pass && v->cur_cb == gpu_cb;
+    std::vector<RetilePlan> plans;
+    if (gpu_ordered) {
+        plans.resize(todo.size());
+        for (size_t i = 0; i < todo.size(); ++i) {
+            const Job &job = todo[i];
+            if (!job.read) continue;
+            if (job.sub->changed ||
+                !plan_import_retile(v, job.im, job.layout, job.sub->level, job.sub->layer, plans[i])) {
+                gpu_ordered = false;
+                break;
+            }
+        }
     }
-    if (!gpu_writes.flush(v)) return false;
+    if (gpu_ordered) {
+        bool any_copy = false;
+        for (size_t i = 0; i < todo.size(); ++i) {
+            const Job &job = todo[i];
+            const auto &s = *job.sub;
+            const auto &L = job.layout;
+            const uint64_t off = (uint64_t)s.layer * job.im->d.layer_size + L.offset;
+            image_storage(job.im, off, L.size, [&](uint64_t a, uint64_t n) {
+                ranges.push_back({a, n});
+                return true;
+            });
+            if (!job.read) continue;
+            if (!any_copy) {
+                vk_barrier_all(gpu_cb);
+                any_copy = true;
+            }
+            const RetilePlan &plan = plans[i];
+            if (plan.linear) {
+                const VkBufferImageCopy copy = {plan.offset, plan.row_length, 0,
+                                                {job.im->aspects, s.level, s.layer, 1},
+                                                {0, 0, 0}, plan.extent};
+                vkCmdCopyImageToBuffer(gpu_cb, job.im->img, VK_IMAGE_LAYOUT_GENERAL, plan.pool->buf, 1, &copy);
+                vk_barrier_all(gpu_cb);
+            } else {
+                const VkBufferImageCopy copy = {0, 0, 0,
+                                                {job.im->aspects, s.level, s.layer, 1},
+                                                {0, 0, 0}, plan.extent};
+                vkCmdCopyImageToBuffer(gpu_cb, job.im->img, VK_IMAGE_LAYOUT_GENERAL, v->import_detile_buf, 1, &copy);
+                vk_barrier_all(gpu_cb);
+                vkCmdBindPipeline(gpu_cb, VK_PIPELINE_BIND_POINT_COMPUTE, v->import_retile_pipeline);
+                const VkDescriptorBufferInfo src = {v->import_detile_buf, 0, plan.bytes};
+                const VkWriteDescriptorSet writes[] = {
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1,
+                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &src},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1,
+                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &plan.dst},
+                };
+                const DetileParams push = {plan.word, plan.row_bytes, plan.rows, plan.columns,
+                                           plan.block_height, plan.switch2};
+                vkCmdPushDescriptorSetKHR(gpu_cb, VK_PIPELINE_BIND_POINT_COMPUTE, v->import_detile_layout, 0, 2, writes);
+                vkCmdPushConstants(gpu_cb, v->import_detile_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+                vkCmdDispatch(gpu_cb, (plan.row_bytes + 63) / 64, (plan.rows + 3) / 4, 1);
+                ++v->push_const_gen;
+                vk_barrier_all(gpu_cb);
+            }
+            vk_mem_import_written(v, plan.pool, plan.addr, plan.size, false, false);
+        }
+    } else {
+        // Close a recording writer on the current command buffer. The ordered copy
+        // already waits for submitted writers and readers of its imported destination.
+        if (writer > v->seq_submitted) {
+            if (v->batch && v->batch->profile_import && !v->batch->import_frame[IF_IMAGE_CUTS])
+                vk_log(v, "core: import image ownership writeback cut subresources=%llu writer-part=%llu",
+                       (unsigned long long)todo.size(), (unsigned long long)writer);
+            if (!vk_mem_wait_image_writer(v, writer, IMPORT_WAIT_IMAGE_OWNER)) return false;
+        }
+        std::vector<uint8_t> tmp;
+        std::vector<uint64_t> pre_hashes;
+        GpuWriteBatch gpu_writes;
+        bool wrote_guest = false;
+        for (const Job &job : todo) {
+            Img *im = job.im;
+            const auto &s = *job.sub;
+            const auto &L = job.layout;
+            const uint64_t off = (uint64_t)s.layer * im->d.layer_size + L.offset;
+            image_storage(im, off, L.size, [&](uint64_t a, uint64_t n) {
+                ranges.push_back({a, n});
+                return true;
+            });
+            if (!job.read) continue;
+            const uint32_t slices = im->d.target == 2 ? L.d : 1;
+            const uint64_t row = L.row_bytes, slice = row * L.h;
+            tmp.resize(slice * slices);
+            CgView vw{};
+            vw.base_level = (uint16_t)s.level, vw.base_layer = (uint16_t)s.layer, vw.target = 0xff;
+            const int is1d = im->d.target == 0 || im->d.target == 3;
+            CgRegion r = {0, 0, 0, (int)mip_w(im->d.width, s.level), is1d ? 1 : (int)mip_w(im->d.height, s.level), (int)slices};
+            const uint64_t addr = im->d.addr + off;
+            pre_hashes.clear();
+            if (s.boundaries) {
+                pre_hashes.reserve(s.boundaries->size());
+                for (const Img::Owned::Boundary &b : *s.boundaries)
+                    pre_hashes.push_back(all_cpu_visible(v, b.addr, b.size)
+                        ? vk_mirror_page_hash(reinterpret_cast<const void *>(uintptr_t(b.addr)), b.size)
+                        : b.hash);
+            }
+            // The readback submits on the graphics queue and waits for its fence. This
+            // also completes every earlier part before we write the guest backing.
+            if (!vk_img_read(v, &im->d, &vw, &r, tmp.data(), row, slice, false, true)) return false;
+            // Re-collect CPU writes that landed while waiting on the GPU readback fence
+            // (skip page marks once an earlier job in this batch has written guest memory).
+            if (!wrote_guest && v->host.written) {
+                image_storage(im, off, L.size, [&](uint64_t a, uint64_t n) {
+                    each_writable_span(v, a, n, false, [&](uint64_t sa, uint64_t sn) {
+                        vk_mem_collect_image_marks(v, sa, sn);
+                        return true;
+                    });
+                    return true;
+                });
+            }
+            if (s.boundaries) {
+                for (size_t bi = 0; bi < s.boundaries->size(); ++bi) {
+                    const Img::Owned::Boundary &b = (*s.boundaries)[bi];
+                    if (owned_changed_contains(s, b.addr, b.size)) continue;
+                    if (all_cpu_visible(v, b.addr, b.size) &&
+                        vk_mirror_page_hash(reinterpret_cast<const void *>(uintptr_t(b.addr)), b.size) != pre_hashes[bi])
+                        remember_storage_write(*job.sub, b.addr, b.size);
+                }
+            }
+            bool still_needed = false;
+            image_storage(im, off, L.size, [&](uint64_t a, uint64_t n) {
+                if (!s.changed) still_needed = true;
+                else still_needed |= !owned_changed_contains(s, a, n);
+                return true;
+            });
+            if (!still_needed) continue;
+            const bool full_host = !im->runs && !s.changed && all_cpu_visible(v, addr, L.size);
+            const bool ok = full_host
+                ? image_writeback_texels((uint8_t *)(uintptr_t)im->d.addr, &im->d, &vw, &r, tmp.data(), row, slice, false)
+                : split_texels(v, im, &vw, &r, tmp.data(), row, slice, true, s.changed.get(), &gpu_writes);
+            if (!ok) return false;
+            wrote_guest = true;
+        }
+        if (!gpu_writes.flush(v)) return false;
+    }
     std::sort(images.begin(), images.end(), std::less<Img *>{});
     images.erase(std::unique(images.begin(), images.end()), images.end());
     for (Img *im : images) {
@@ -2866,7 +3142,8 @@ void vk_img_import_texel_owners(Vk *v, std::vector<CgRange> &hits) {
 
 bool vk_img_import_seed(Vk *v, std::vector<CgRange> ranges) {
     // Raw buffer access needs current bytes from the full owned footprint.
-    if (write_owned_storage(v, std::move(ranges))) return true;
+    const VkCommandBuffer gpu_cb = (!v->cur_in_pass && v->cur_cb && v->cur_frame >= 0) ? v->cur_cb : VK_NULL_HANDLE;
+    if (write_owned_storage(v, std::move(ranges), true, nullptr, gpu_cb)) return true;
     vk_sync_failed(v, VK_ERROR_INITIALIZATION_FAILED, "imported image ownership seed");
     return false;
 }

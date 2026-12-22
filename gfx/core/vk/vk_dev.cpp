@@ -705,6 +705,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     v->sweep_owner_images = setting("CG_VK_SWEEP_OWNERS", true);
     v->adapt_texel_owners = setting("CG_VK_ADAPT_TEXEL_OWNERS", true);
     v->sweep_owners_check = setting("CG_VK_SWEEP_OWNERS_CHECK", false);
+    v->import_gpu_retile = setting("CG_VK_IMPORT_GPU_RETILE", true);
 #ifdef __PROSPERO__
     v->readback_gpu_order = v->pool_targeted_drain = v->strict_import;
     v->img_evict_batching = v->strict_import && setting("CG_VK_IMPORT_EVICT_BATCHING", true);
@@ -978,6 +979,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     plat_mutex_init(&v->mem_lock);
     v->mem_lock_init = 1;
     plat_mutex_init(&v->spare_lock);
+    plat_mutex_init(&v->retired_lock);
     plat_mutex_init(&v->typed_lock);
     plat_mutex_init(&v->layout_lock);
     v->layout_lock_ready = true;
@@ -987,6 +989,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
     v->no_spares = !(getenv("CG_VK_POOL_SPARES") && atoi(getenv("CG_VK_POOL_SPARES")));   // (off unless asked for)
 #endif
     __atomic_store_n(&v->spare_ready, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&v->retired_lock_ready, 1, __ATOMIC_RELEASE);
     if (const char *s = getenv("CG_VK_DEFER_POOL_RETIRE")) v->defer_pool_retire = atoi(s) != 0;
     v->lazy_pools = !(getenv("CG_VK_LAZY_POOLS") && !atoi(getenv("CG_VK_LAZY_POOLS")));
     if (const char *fu = getenv("CG_VK_FAIL_POOL_UPLOAD")) v->fail_pool_upload = atoi(fu);   // (tests)
@@ -1052,6 +1055,7 @@ static int dev_init(Vk *v, const char **why, VkTranslationTarget *query, bool se
                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &v->gpages_a);
         if (v->gpages) {
             memset(v->gpages_a.map, 0, Vk::GPAGES_L1_BYTES);
+            v->gpages_l1_shadow.assign(Vk::GPAGES_L1_ENTRIES, 0);
             VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, v->gpages};
             v->gpages_addr = vkGetBufferDeviceAddress(v->dev, &ai);
         }

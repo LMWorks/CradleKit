@@ -93,7 +93,7 @@ static void *be_pool_prepare(void *self, uint64_t addr, uint64_t size, uint32_t 
 static uint64_t be_pool_remove_fence(void *self, uint64_t addr) {
     Vk *v = V(self);
     const PoolBuf *p = vk_mem_find(v, addr, 1);
-    return p && p->addr == addr && (p->kind != POOL_COPY || !v->defer_pool_retire) ? v->submitted : 0;
+    return p && p->addr == addr && (p->kind == POOL_PLACED || !v->defer_pool_retire) ? v->submitted : 0;
 }
 static void be_pool_remove(void *self, uint64_t addr, uint64_t fence) { vk_mem_pool_remove(V(self), addr, fence); }
 static void be_pool_map(void *self, const VirtMap *m, uint64_t vaddr, uint64_t size) {
@@ -119,6 +119,7 @@ static void be_written(void *self, uint64_t addr, uint64_t size, bool texels) {
 }
 static void be_memory_changing(void *self, uint64_t addr, uint64_t size) {
     vk_mem_spares_drop(V(self), addr, size, "the guest's memory under it changes");
+    vk_mem_retire_memory_changing(V(self), addr, size);
 }
 static int be_write_back(void *self, uint64_t addr, uint64_t size) {
     Vk *v = V(self);
@@ -244,6 +245,8 @@ static void be_destroy(void *self) {
         for (Vk::GPagesSlab &s : v->gpages_slabs) vkDestroyBuffer(v->dev, s.buf, nullptr), vk_free(v, &s.a);
         v->gpages_slabs.clear();
         v->gpages_l2.clear();
+        v->gpages_l2_shadow.clear();
+        v->gpages_l1_shadow.clear();
         for (const auto &root : v->gpages_old_roots) {
             vkDestroyBuffer(v->dev, root.buf, nullptr);
             Alloc allocation = root.a;
@@ -389,7 +392,8 @@ Backend *vk_backend_new(const CgCoreConfig *cfg, const CgCoreHost *host, const c
         Vk *v = V(self);
         const bool indirect = vk_indirect_init(v);
         const bool detile = vk_import_detile_init(v, true);
-        return indirect && detile;
+        const bool retile = vk_import_retile_init(v, true);
+        return indirect && detile && retile;
     };
     b->prebuild_draw = v->pipe_mode ? vk_prebuild_draw : nullptr;
     b->prebuild_shader_draw = v->pipe_mode ? nullptr : vk_prebuild_shader_draw;

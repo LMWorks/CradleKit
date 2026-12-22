@@ -2449,7 +2449,7 @@ static ImportOutputs prepare_import_outputs(Enc &e, const VkProg *vp, int point)
     e.mark_dirty(WORK_ALL);
     if (!vk_img_import_seed(v, std::move(hits))) return ImportOutputs::Failed;
     if (!sync_flush(e, true)) return ImportOutputs::Failed;
-    bool seeded_refresh = false;
+    bool seeded_refresh = true;
     const bool compute = point == 1;
     const Program *cur = encode_program(e, compute ? e.state().cprogram : e.state().program, SM_LOOKUP_BIND);
     const bool matches_cur = cur && __atomic_load_n(&cur->state, __ATOMIC_ACQUIRE) == PROG_READY &&
@@ -4265,6 +4265,8 @@ void begin_rendering(Enc &e, const Pass &p, int load) {
             return true;
         }
         if (v->strict_import && vk_img_prepare(v, e.work_cb(), im)) {
+            e.pools_bound[1] = VK_NULL_HANDLE;
+            if (e.set0_history) e.set0_history[1].layout = VK_NULL_HANDLE;
             if (!im->dirty) vk_pool_clear_dirty(v, im);
             if (!sync_flush(e) || vk_submit_terminal(v)) return false;
             prepared = true;
@@ -4583,6 +4585,8 @@ static bool prepare_copy_image(Enc &e, Img *im, uint32_t level, bool overwrite =
         return true;
     }
     vk_img_prepare(v, e.work_cb(), im);
+    e.pools_bound[1] = VK_NULL_HANDLE;
+    if (e.set0_history) e.set0_history[1].layout = VK_NULL_HANDLE;
     if (!im->dirty) vk_pool_clear_dirty(v, im);
     return restore_pools(e) && !vk_img_upload_pending(im, level);
 }
@@ -4729,6 +4733,8 @@ void transfer(Enc &e, const CgRecHdr *h) {
         if (v->strict_import && vk_img_import_has_owner(v, c->src, c->size)) {
             e.mark_dirty(WORK_ALL);
             if (!vk_img_import_seed(v, {{c->src, c->size}}) || !sync_flush(e, true)) return;
+            e.pools_bound[1] = VK_NULL_HANDLE;
+            if (e.set0_history) e.set0_history[1].layout = VK_NULL_HANDLE;
         }
         VkBuffer sb;
         VkDeviceSize so;
@@ -4819,6 +4825,8 @@ void transfer(Enc &e, const CgRecHdr *h) {
             if (!owners.empty()) {
                 e.mark_dirty(WORK_ALL);
                 if (!vk_img_import_seed(v, std::move(owners))) return;
+                e.pools_bound[1] = VK_NULL_HANDLE;
+                if (e.set0_history) e.set0_history[1].layout = VK_NULL_HANDLE;
             }
             if (!sync_flush(e, true)) return;
         }

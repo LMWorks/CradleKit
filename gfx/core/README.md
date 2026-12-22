@@ -592,6 +592,11 @@ PS5 strict IMPORT batches normal image eviction scans and waits until at least 1
 images can be reclaimed before draining the queue. The budget and immediate allocation-pressure
 reclaim are unchanged. Set `CG_VK_IMPORT_EVICT_BATCHING=0` to use the original scan policy.
 
+Strict IMPORT writes back eligible owned color images directly on the active command buffer
+(linear image-to-buffer copy or `import_retile.comp` compute retile) instead of stalling for a
+CPU readback when no CPU-changed subrange merge is pending. Set `CG_VK_IMPORT_GPU_RETILE=0` to
+force the CPU writeback path.
+
 IMPORT stats log ledger decisions every 240 presents. Pending dependencies can already be complete
 at the driver poll. The sampled possible extra cuts compare only fully tracked probes, and the cuts
 counter records the actual cuts. The same cadence reports one frame of eager-writeback observations.
@@ -681,11 +686,14 @@ storage and retired pools are reusable after their completion marker. A failed s
 falls back to waiting for the last already-submitted reader. Completed readbacks land in order.
 Pending readbacks into the removed range are canceled when its guest storage is returned.
 
-Imported buffers and placed maps wait for the fence before returning the guest pages. Undoing a placed map
-restores the pool's last bytes to fresh guest pages. `CG_VK_DEFER_POOL_RETIRE` defaults to 1. Set it to 0 to
-wait at removal for device copies as well. The fence coverage applies in either case. With
-`CG_CORE_SUBMIT_PROFILE=1`, the submit profile includes cumulative blocking retirement waits and their time,
-cumulative deferred retirements, the current and peak retirement list length, and cumulative
+Placed maps wait for the fence before returning the guest pages; undoing a placed map restores the pool's last
+bytes to fresh guest pages. `CG_VK_DEFER_POOL_RETIRE` defaults to 1 and defers retirement for both device copies
+and imported pools. A deferred imported pool is re-adopted without waiting when re-added at the exact same
+address, size, and flags while its guest pages are unchanged, and is drained and released before guest mapping
+changes (`commit`, `decommit`, `protect`) or non-matching overlapping re-imports proceed. Set
+`CG_VK_DEFER_POOL_RETIRE=0` to wait at removal for device copies and imported pools as well. The fence coverage
+applies in either case. With `CG_CORE_SUBMIT_PROFILE=1`, the submit profile includes cumulative blocking retirement
+waits and their time, cumulative deferred retirements, the current and peak retirement list length, and cumulative
 GPU page-table snapshot fallback and upload retry waits.
 
 Measured (M4, KosmicKrisp, 2026-12-01, a 64 MiB GPU copy, best of 5): from imported pages 1.87 ms, from placed memory

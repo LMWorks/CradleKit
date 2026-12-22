@@ -7652,8 +7652,8 @@ void mem_modes() {
     T_EQ_U64(mi.pools_copied, copied0);
     cg_core_pool_remove(c, A(MEM_BYTES * 7 / 8));
     cg_core_pool_remove(c, 0x7000000000ull);
-    // release: a pool removed while the GPU still works in it waits for the GPU (main's order: idle, readbacks, purge,
-    // unmap, free); when the call returns its pages hold what the GPU wrote last
+    // release: a deferred imported pool removed while the GPU still works in it drains before guest mapping changes;
+    // once drained, its pages hold what the GPU wrote last
     cg_core_pool_remove(c, A(0));
     uint8_t *big = mem + MEM_BYTES / 2 + 4096;
     r.start();
@@ -7666,6 +7666,7 @@ void mem_modes() {
     size_t nb[1] = {r.w.used};
     uint64_t fence = cg_core_submit(c, recs, nb, 1);
     cg_core_pool_remove(c, (uint64_t)(uintptr_t)big);
+    cg_core_memory_changing(c, (uint64_t)(uintptr_t)big, MEM_BYTES / 4);
     T_CHECK(cg_core_fence_done(c) >= fence);
     T_EQ_U64(big[0], 64);
     T_EQ_U64(big[MEM_BYTES / 4 - 1], 64);
@@ -7741,6 +7742,7 @@ void spare_pools() {
         return;
     }
     plat_setenv("CG_VK_POOL_SPARES", "1");   // (off by default; the cores below read it when they are made)
+    plat_setenv("CG_VK_DEFER_POOL_RETIRE", "0");
     uint8_t *g = (uint8_t *)(uintptr_t)at;
     for (int no_placed = 0; no_placed < 2; no_placed++) {
         memset(g, 0x22, PN);
@@ -7809,6 +7811,7 @@ void spare_pools() {
                no_placed ? "imported" : "placed");
     }
     plat_setenv("CG_VK_POOL_SPARES", "");
+    plat_setenv("CG_VK_DEFER_POOL_RETIRE", "");
 }
 
 
@@ -7995,6 +7998,7 @@ void retirement_failure_test() {
         cg::Vk &v = *v_owner;
         v.submitted = 1;
         v.strict_import = true;
+        v.defer_pool_retire = false;
         v.retire_timeout_ns = UINT64_C(25000000);
         const uint64_t free_gen = v.mem_free_gen;
         cg::PoolBuf pool{};
@@ -8002,7 +8006,7 @@ void retirement_failure_test() {
         pool.buf = (VkBuffer)(uintptr_t)1;
         pool.discard_pin = (PlatDiscardPin *)(uintptr_t)1;
         v.pools.push_back(pool);
-        v.retired_pools.push_back({pool, 1, false, {}, {}});
+        v.retired_pools.push_back({pool, 1, 0, false, {}, {}});
         v.cur_cb = (VkCommandBuffer)(uintptr_t)1;
         v.cur_cmd = 0;
         retirement_wait_result = result;
@@ -8174,7 +8178,7 @@ void import_async_failure_test() {
         pool.buf = (VkBuffer)(uintptr_t)1;
         pool.discard_pin = (PlatDiscardPin *)(uintptr_t)1;
         v.pools.push_back(pool);
-        v.retired_pools.push_back({pool, 1, false, {}, {}});
+        v.retired_pools.push_back({pool, 1, 0, false, {}, {}});
         plat_event_reset(&import_issue_entered);
         plat_event_reset(&import_issue_release);
         import_issue_entries = 0;
@@ -9882,6 +9886,7 @@ void idle_pool_sync_test(CgMemMode memory, bool strict) {
     be->destroy(v);
 }
 
+// Placed maps wait during removal; deferred imported pools drain before guest mapping changes.
 void import_pool_remove_after_test() {
     CgCore *c = make_mem(CG_MEM_IMPORT, 0, written);
     T_CHECK(c != nullptr);
@@ -9901,6 +9906,7 @@ void import_pool_remove_after_test() {
     update(4096, 64, 0x6b);
     uint64_t f = submit_nowait(c);
     cg_core_pool_remove_after(c, A(0), f);
+    if (mi.pools_imported) cg_core_memory_changing(c, A(0), 64 << 10);
     int ok = 1;
     for (int i = 0; i < 64; i++) ok &= mem[4096 + i] == 0x6b;
     T_CHECK(ok);
@@ -12346,6 +12352,276 @@ void wait_stats_test() {
     be->destroy(v);
 }
 
+void import_gpu_retile_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.mem_mode = CG_MEM_IMPORT, cfg.mem_no_placed = 1;
+    CgCoreHost host{nullptr, written, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be);
+    if (!be) return;
+    auto *v = static_cast<cg::Vk *>(be->self);
+    be->pool_add(v, A(0), MEM_BYTES, CG_POOL_CPU_VISIBLE, nullptr);
+    if (v->pools.empty() || v->pools[0].kind != cg::POOL_IMPORTED) {
+        puts("t_core_vk: import gpu retile skipped (no host import)");
+        be->destroy(v);
+        return;
+    }
+    v->strict_import = v->import_stats = v->import_gpu_retile = v->import_gpu_detile = true;
+    v->cur_frame = 0;
+
+    uint64_t fence = 1;
+    struct Case { uint32_t offset, linear, width, height, levels, stride, tile_h, gob; };
+    const Case cases[] = {
+        {0, 1, 37, 19, 1, 0, 0, CG_GOB_TX1},
+        {64 * 1024, 1, 37, 19, 1, 64 * 4, 0, CG_GOB_TX1},
+        {128 * 1024, 0, 37, 19, 3, 0, 2, CG_GOB_TX1},
+        {256 * 1024 + 12, 0, 37, 19, 3, 0, 3, CG_GOB_SWITCH2},
+    };
+    for (const Case &c : cases) {
+        CgImage d = image();
+        d.addr = A(c.offset);
+        d.format = 0x25;   // RGBA8
+        d.linear = c.linear;
+        d.width = c.width;
+        d.height = c.height;
+        d.levels = c.levels;
+        d.stride = c.stride;
+        d.tile_h = c.tile_h;
+        d.gob_order = c.gob;
+        cg::LevelLayout layout[4]{};
+        std::vector<uint8_t> src_texels[4];
+        d.size = 0;
+        for (uint32_t l = 0; l < d.levels; ++l) {
+            T_CHECK(cg::level_layout(&d, l, &layout[l]));
+            const auto &L = layout[l];
+            d.size = std::max(d.size, L.offset + L.size);
+            src_texels[l].resize((size_t)L.row_bytes * L.h);
+            for (size_t i = 0; i < src_texels[l].size(); ++i)
+                src_texels[l][i] = (uint8_t)((i * 53 + l * 29 + c.offset + 7) & 0xff);
+        }
+        d.layer_size = d.size;
+        std::vector<uint8_t> ref(d.size, 0x5a);
+        uint8_t *guest = (uint8_t *)(uintptr_t)d.addr;
+        memset(guest, 0x5a, d.size);
+        for (uint32_t l = 0; l < d.levels; ++l) {
+            const auto &L = layout[l];
+            CgView vw = whole();
+            vw.base_level = l;
+            CgRegion r = {0, 0, 0, (int)L.w, (int)L.h, 1};
+            T_CHECK(cg_image_write_texels(guest, &d, &vw, &r, src_texels[l].data(), L.row_bytes, src_texels[l].size()));
+            T_CHECK(cg_image_write_texels(ref.data(), &d, &vw, &r, src_texels[l].data(), L.row_bytes, src_texels[l].size()));
+        }
+        cg::Img *im = cg::vk_img_get(v, &d, 0);
+        T_CHECK(im);
+        if (!im) continue;
+        cg::vk_cmd_begin(v);
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im));
+        T_EQ_U64(cg::vk_cmd_submit(v, fence++, true), VK_SUCCESS);
+        T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+
+        memset(guest, 0x5a, d.size);
+        const uint64_t owner_before = v->import_cpu_frame[cg::IMPORT_WAIT_IMAGE_OWNER].calls;
+        cg::vk_cmd_begin(v);
+        const uint64_t start = v->seq_submitted;
+        for (uint32_t l = 0; l < d.levels; ++l) cg::vk_img_gpu_wrote(v, im, l);
+        T_CHECK(cg::vk_img_import_seed(v, {{d.addr, d.size}}));
+        T_EQ_U64(v->seq_submitted, start);
+        T_EQ_U64(v->import_cpu_frame[cg::IMPORT_WAIT_IMAGE_OWNER].calls, owner_before);
+        T_EQ_U64(cg::vk_cmd_submit(v, fence++, true), VK_SUCCESS);
+        T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+        T_CHECK(!memcmp(guest, ref.data(), d.size));
+    }
+
+    // CPU-changed subrange must fall back and preserve the CPU bytes.
+    {
+        CgImage d = image();
+        d.addr = A(512 * 1024);
+        d.format = 0x25;
+        d.linear = 0;
+        d.width = d.height = 16;
+        d.levels = 1;
+        d.tile_h = 1;
+        d.gob_order = CG_GOB_SWITCH2;
+        cg::LevelLayout L{};
+        T_CHECK(cg::level_layout(&d, 0, &L));
+        d.size = d.layer_size = L.size;
+        uint8_t *guest = (uint8_t *)(uintptr_t)d.addr;
+        std::vector<uint8_t> init(L.row_bytes * L.h, 0x33);
+        CgView vw = whole();
+        CgRegion r = {0, 0, 0, 16, 16, 1};
+        memset(guest, 0x5a, d.size);
+        T_CHECK(cg_image_write_texels(guest, &d, &vw, &r, init.data(), L.row_bytes, init.size()));
+        cg::Img *im = cg::vk_img_get(v, &d, 0);
+        T_CHECK(im);
+        cg::vk_cmd_begin(v);
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, im));
+        T_EQ_U64(cg::vk_cmd_submit(v, fence++, true), VK_SUCCESS);
+        T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+        cg::vk_cmd_begin(v);
+        cg::vk_img_gpu_wrote(v, im, 0);
+        const uint8_t cpu_bytes[4] = {0xde, 0xad, 0xbe, 0xef};
+        memcpy(guest, cpu_bytes, 4);
+        cg::vk_img_mark_storage(v, d.addr, 4, cg::TEX_CPU_MARK);
+        T_CHECK(cg::vk_img_import_seed(v, {{d.addr, d.size}}));
+        T_EQ_U64(cg::vk_cmd_submit(v, fence++, true), VK_SUCCESS);
+        T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+        T_CHECK(!memcmp(guest, cpu_bytes, 4));
+    }
+
+    // prepare_image alias-owner writeback + GPU detile with zero IMAGE_OWNER waits.
+    {
+        CgImage da = image();
+        da.addr = A(768 * 1024);
+        da.format = 0x25;   // RGBA8
+        da.linear = 0;
+        da.width = da.height = 32;
+        da.levels = 1;
+        da.tile_h = 2;
+        da.gob_order = CG_GOB_SWITCH2;
+        cg::LevelLayout L{};
+        T_CHECK(cg::level_layout(&da, 0, &L));
+        da.size = da.layer_size = L.size;
+        CgImage db = da;
+        db.format = 0x38;   // RGBA8_SRGB alias with same byte layout
+        std::vector<uint8_t> want(L.row_bytes * L.h);
+        for (size_t i = 0; i < want.size(); ++i) want[i] = (uint8_t)((i * 37 + 11) & 0xff);
+        uint8_t *guest = (uint8_t *)(uintptr_t)da.addr;
+        memset(guest, 0x5a, da.size);
+        CgView vw = whole();
+        CgRegion r = {0, 0, 0, 32, 32, 1};
+        T_CHECK(cg_image_write_texels(guest, &da, &vw, &r, want.data(), L.row_bytes, want.size()));
+        cg::Img *ia = cg::vk_img_get(v, &da, 0);
+        cg::Img *ib = cg::vk_img_get(v, &db, 0);
+        T_CHECK(ia && ib && ia != ib);
+        cg::vk_cmd_begin(v);
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, ia));
+        T_EQ_U64(cg::vk_cmd_submit(v, fence++, true), VK_SUCCESS);
+        T_CHECK(cg::vk_mem_import_cpu(v, v->seq_submitted, cg::IMPORT_WAIT_CPU_READ));
+        memset(guest, 0x5a, da.size);
+        const uint64_t owner_before = v->import_cpu_frame[cg::IMPORT_WAIT_IMAGE_OWNER].calls;
+        cg::vk_cmd_begin(v);
+        const uint64_t start = v->seq_submitted;
+        cg::vk_img_gpu_wrote(v, ia, 0);
+        T_CHECK(cg::vk_img_prepare(v, v->cur_cb, ib));
+        T_EQ_U64(v->seq_submitted, start);
+        T_EQ_U64(v->import_cpu_frame[cg::IMPORT_WAIT_IMAGE_OWNER].calls, owner_before);
+        T_EQ_U64(cg::vk_cmd_submit(v, fence++, true), VK_SUCCESS);
+        std::vector<uint8_t> got(want.size());
+        T_CHECK(cg::vk_img_read(v, &db, &vw, &r, got.data(), L.row_bytes, got.size(), false));
+        T_CHECK(got == want);
+    }
+
+    be->destroy(v);
+}
+
+void imported_pool_deferred_retire_test() {
+    CgCoreConfig cfg{};
+    cfg.device = CG_DEVICE_VULKAN;
+    cfg.mem_mode = CG_MEM_IMPORT;
+    cfg.guest_pages = 1;
+    CgCoreHost host = {nullptr, nullptr, quiet};
+    const char *why = "";
+    cg::Backend *be = cg::vk_backend_new(&cfg, &host, &why);
+    T_CHECK(be != nullptr);
+    if (!be) return;
+    auto *v = (cg::Vk *)be->self;
+    if (!v->has_host_import || v->mem_mode != CG_MEM_IMPORT) {
+        printf("t_core_vk: imported_pool_deferred_retire: skipped (no host import)\n");
+        be->destroy(v);
+        return;
+    }
+    constexpr uint64_t kSize = 512u << 10;
+    const uint64_t kAlign = std::max<uint64_t>(v->import_align, 65536);
+#ifdef _WIN32
+    auto *raw = (uint8_t *)_aligned_malloc(kSize, kAlign);
+#else
+    auto *raw = (uint8_t *)aligned_alloc(kAlign, kSize);
+#endif
+    T_CHECK(raw != nullptr);
+    if (!raw) { be->destroy(v); return; }
+    memset(raw, 0, kSize);
+    const uint64_t addr = (uint64_t)(uintptr_t)raw;
+    v->defer_pool_retire = true;
+    v->no_spares = 1;
+    be->pool_add(v, addr, kSize, CG_POOL_CPU_VISIBLE, nullptr);
+    const cg::PoolBuf *p0 = cg::vk_mem_find(v, addr, 1);
+    if (!p0 || p0->kind != cg::POOL_IMPORTED || !p0->buf) {
+        printf("t_core_vk: imported_pool_deferred_retire: skipped (pool not imported)\n");
+        be->destroy(v);
+#ifdef _WIN32
+        _aligned_free(raw);
+#else
+        free(raw);
+#endif
+        return;
+    }
+    const VkBuffer orig_buf = p0->buf;
+    cg::vk_cmd_begin(v);
+    T_EQ_U64(cg::vk_cmd_submit(v, 1, true), VK_SUCCESS);
+    v->submitted = 1;
+    T_EQ_U64(cg::vkQueueWaitIdle(v->q), VK_SUCCESS);
+    T_CHECK(v->submitted > 0);
+
+    // 1. Deferred removal skips synchronous fence wait and keeps entry in retired_pools.
+    T_EQ_U64(be->pool_remove_fence(v, addr), 0);
+    const uint64_t waits_before = v->pool_retire_stats.waits;
+    const uint64_t deferred_before = v->pool_retire_stats.deferred;
+    be->pool_remove(v, addr, v->submitted);
+    T_EQ_U64(v->retired_imported_n, 1);
+    T_CHECK(v->retired_pools.size() == 1);
+    T_CHECK(v->pool_retire_stats.deferred >= deferred_before + 1);
+    T_EQ_U64(v->pool_retire_stats.waits, waits_before);
+
+    // 2. Exact-match re-add while fence is uncompleted re-adopts the original buffer.
+    v->retired_pools.back().fence = v->submitted + 100;
+    be->pool_add(v, addr, kSize, CG_POOL_CPU_VISIBLE, nullptr);
+    const cg::PoolBuf *p1 = cg::vk_mem_find(v, addr, 1);
+    T_CHECK(p1 && p1->kind == cg::POOL_IMPORTED && p1->buf == orig_buf);
+    T_EQ_U64(v->retired_imported_n, 0);
+    T_EQ_U64(v->pool_retire_stats.waits, waits_before);
+    // Clean out the empty retired shell from step 1.
+    cg::vk_mem_reclaim_pools(v, v->submitted + 100);
+    T_CHECK(v->retired_pools.empty());
+
+    // 3. memory_changing ignores non-overlapping ranges and drains overlapping retired imports.
+    be->pool_remove(v, addr, v->submitted);
+    T_EQ_U64(v->retired_imported_n, 1);
+    be->memory_changing(v, addr + kSize + (1u << 20), 4096);
+    T_EQ_U64(v->retired_imported_n, 1);
+    be->memory_changing(v, addr, 4096);
+    T_EQ_U64(v->retired_imported_n, 0);
+    cg::vk_mem_reclaim_pools(v, v->submitted);
+    T_CHECK(v->retired_pools.empty());
+
+    // 4. Reclaim drains completed retired imports.
+    be->pool_add(v, addr, kSize, CG_POOL_CPU_VISIBLE, nullptr);
+    const cg::PoolBuf *p2 = cg::vk_mem_find(v, addr, 1);
+    T_CHECK(p2 && p2->kind == cg::POOL_IMPORTED && p2->buf);
+    be->pool_remove(v, addr, v->submitted);
+    T_EQ_U64(v->retired_imported_n, 1);
+    cg::vk_mem_reclaim_pools(v, v->submitted);
+    T_EQ_U64(v->retired_imported_n, 0);
+    T_CHECK(v->retired_pools.empty());
+
+    // 5. defer_pool_retire = false restores synchronous removal fence.
+    be->pool_add(v, addr, kSize, CG_POOL_CPU_VISIBLE, nullptr);
+    const cg::PoolBuf *p3 = cg::vk_mem_find(v, addr, 1);
+    T_CHECK(p3 && p3->kind == cg::POOL_IMPORTED && p3->buf);
+    v->defer_pool_retire = false;
+    T_EQ_U64(be->pool_remove_fence(v, addr), v->submitted);
+    be->pool_remove(v, addr, v->submitted);
+    T_EQ_U64(v->retired_imported_n, 0);
+
+    be->destroy(v);
+#ifdef _WIN32
+    _aligned_free(raw);
+#else
+    free(raw);
+#endif
+}
+
 void page_table_retirement_test() {
     constexpr uint64_t page = 4096, address = 0x10000000, alias = 0x10400000;
     CgCoreConfig cfg{};
@@ -12372,6 +12648,12 @@ void page_table_retirement_test() {
     const uint64_t retired = old_phy.cpu[0], neighbor = old_phy.cpu[1];
     T_CHECK(retired && neighbor);
     T_EQ_U64(old_virt.cpu[0], retired);
+    T_EQ_U64(v->gpages_l1_shadow.size(), cg::Vk::GPAGES_L1_ENTRIES);
+    T_EQ_U64(v->gpages_l1_shadow[address >> 22], old_phy.dev);
+    T_EQ_U64(v->gpages_l1_shadow[alias >> 22], old_virt.dev);
+    T_EQ_U64(v->gpages_l2_shadow.at(address >> 22)[0], retired);
+    T_EQ_U64(v->gpages_l2_shadow.at(address >> 22)[1], neighbor);
+    T_EQ_U64(v->gpages_l2_shadow.at(alias >> 22)[0], retired);
     cg::vk_cmd_begin(v);
     T_EQ_U64(cg::vk_cmd_submit(v, 2, true), VK_SUCCESS);
     v->submitted = 2;
@@ -12401,11 +12683,17 @@ void page_table_retirement_test() {
     T_EQ_U64(new_phy.cpu[0], 0);
     T_EQ_U64(new_phy.cpu[1], neighbor);
     T_EQ_U64(v->gpages_l2.at(alias >> 22).cpu[0], neighbor);
+    T_EQ_U64(v->gpages_l1_shadow[address >> 22], new_phy.dev);
+    T_EQ_U64(v->gpages_l1_shadow[alias >> 22], v->gpages_l2.at(alias >> 22).dev);
+    T_EQ_U64(v->gpages_l2_shadow.at(address >> 22)[0], 0);
+    T_EQ_U64(v->gpages_l2_shadow.at(address >> 22)[1], neighbor);
+    T_EQ_U64(v->gpages_l2_shadow.at(alias >> 22)[0], neighbor);
     T_EQ_U64(v->retired_pools.size(), 1);
     be->pool_add(v, address, page, 0, nullptr);
     const uint64_t replacement = new_phy.cpu[0];
     T_CHECK(replacement && replacement != retired);
     T_EQ_U64(old_phy.cpu[0], retired);
+    T_EQ_U64(v->gpages_l2_shadow.at(address >> 22)[0], replacement);
 
     cg::vk_cmd_begin(v);
     cg::vk_mem_upload(v, v->cur_cb);
@@ -14229,6 +14517,73 @@ void strict_shared_page_cpu_mark_test() {
     }
 }
 
+void strict_unaligned_boundary_overwrite_test() {
+    StrictImageTest t;
+    if (!t.init()) return;
+    cg::Vk *v = t.v;
+    const uint64_t base = A(IMG_OFF) + 4 * 65536;
+
+    // 1. Unaligned owned subresource (partial head + full interior + partial tail) reused on CPU.
+    const CgImage unaligned = strict_linear_image(base + 512, 64, 48);   // 12288 bytes: [base+512, base+12800)
+    auto *bytes = (uint8_t *)(uintptr_t)unaligned.addr;
+    memset(bytes, 0, unaligned.size);
+    auto *owner = cg::vk_img_get(v, &unaligned, 0);
+    T_CHECK(owner);
+    if (!owner) return;
+    t.prepare(owner);
+    t.clear(owner, 0);   // GPU owns 0xff everywhere; guest backing is still 0x00.
+
+    // CPU overwrites the entire unaligned footprint with live buffer data (including boundary slices).
+    for (uint64_t i = 0; i < unaligned.size; ++i) bytes[i] = (uint8_t)((i * 37 + 11) & 0xff);
+    for (uint64_t p = base; p < base + 16384; p += 4096) t.pages.insert(p);
+    T_CHECK(cg::vk_mem_upload(v, VK_NULL_HANDLE));
+    T_CHECK(!v->import_merge_pending && owner->owned && owner->owned->empty());
+    for (uint64_t i = 0; i < unaligned.size; ++i)
+        T_EQ_U64(bytes[i], (uint8_t)((i * 37 + 11) & 0xff));
+
+    // 2. Contiguous zero-over-zero CPU overwrite across head + interior + tail preserves zeros.
+    memset(bytes, 0, unaligned.size);
+    t.clear(owner, 0);   // GPU owns 0xff again while backing is 0x00.
+    memset(bytes, 0, unaligned.size);
+    for (uint64_t p = base; p < base + 16384; p += 4096) t.pages.insert(p);
+    T_CHECK(cg::vk_mem_upload(v, VK_NULL_HANDLE));
+    T_CHECK(!v->import_merge_pending && owner->owned && owner->owned->empty());
+    T_CHECK(std::all_of(bytes, bytes + unaligned.size, [](uint8_t b) { return b == 0; }));
+
+    // 3. Unaligned 4 KiB subresource spanning 2 partial pages (zero interior pages) reused on CPU.
+    const uint64_t base2 = base + 65536;
+    const CgImage two_half = strict_linear_image(base2 + 512, 64, 16);   // 4096 bytes: [base2+512, base2+4608)
+    auto *b2 = (uint8_t *)(uintptr_t)two_half.addr;
+    memset(b2, 0, two_half.size);
+    auto *im2 = cg::vk_img_get(v, &two_half, 0);
+    T_CHECK(im2);
+    if (!im2) return;
+    t.prepare(im2);
+    t.clear(im2, 0);
+    memset(b2, 0x5a, two_half.size);
+    t.pages.insert(base2);
+    t.pages.insert(base2 + 4096);
+    T_CHECK(cg::vk_img_import_seed(v, {{two_half.addr, two_half.size}}));
+    T_CHECK(im2->owned && im2->owned->empty());
+    T_CHECK(std::all_of(b2, b2 + two_half.size, [](uint8_t b) { return b == 0x5a; }));
+
+    // 4. Sub-4KiB owned subresource inside a single page overwritten on CPU (not neighbor).
+    const uint64_t base3 = base2 + 65536;
+    const CgImage small = strict_linear_image(base3 + 512, 16, 8);   // 512 bytes: [base3+512, base3+1024)
+    auto *b3 = (uint8_t *)(uintptr_t)small.addr;
+    memset(b3, 0, small.size);
+    auto *im3 = cg::vk_img_get(v, &small, 0);
+    T_CHECK(im3);
+    if (!im3) return;
+    t.prepare(im3);
+    t.clear(im3, 0);
+    memset(b3, 0x3c, small.size);
+    t.pages.insert(base3);
+    T_CHECK(cg::vk_img_import_seed(v, {{small.addr, small.size}}));
+    T_CHECK(im3->owned && im3->owned->empty());
+    T_CHECK(std::all_of(b3, b3 + small.size, [](uint8_t b) { return b == 0x3c; }));
+}
+
 void strict_image_range_limits_test() {
     StrictImageTest t;
     if (!t.init()) return;
@@ -15913,6 +16268,7 @@ int main(int argc, char **argv) {
     strict_attachment_load_drain_test(true);
     strict_pre_own_dirty_mark_test();
     strict_shared_page_cpu_mark_test();
+    strict_unaligned_boundary_overwrite_test();
     strict_image_range_limits_test();
 #if !defined(_WIN32) && !defined(__PROSPERO__)
     strict_writeback_above_bitmap_test();
@@ -15964,6 +16320,8 @@ int main(int argc, char **argv) {
     mirror_native_progress_test();
     mirror_publication_batch_test();
     wait_stats_test();
+    import_gpu_retile_test();
+    imported_pool_deferred_retire_test();
     {   // a fresh cache folder per run
         char dir[256];
         snprintf(dir, sizeof dir, "%s/t_core_vk_cache_%d_%llx", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid(),

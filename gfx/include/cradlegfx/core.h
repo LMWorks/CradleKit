@@ -443,8 +443,8 @@ void cg_core_pool_remove(CgCore *c, uint64_t addr);
 void cg_core_pool_remove_after(CgCore *c, uint64_t addr, uint64_t fence);
 void cg_core_written(CgCore *c, uint64_t addr, uint64_t size);   // the host wrote these bytes of a pool
 void cg_core_texels_written(CgCore *c, uint64_t addr, uint64_t size);   // texel stores already carry exact dirty marks
-// The host is about to commit or decommit the guest pages of [addr, addr + size): what the core still holds over them
-// for a removed pool (a spare's map or import) goes first. Any thread, any lock but the core's.
+// The host is about to change the guest pages of [addr, addr + size) (commit, decommit, or protect): any spare pool
+// or deferred retired import covering them is drained and released first. Any thread, any lock but the core's.
 void cg_core_memory_changing(CgCore *c, uint64_t addr, uint64_t size);
 
 // Virtual pools' page mappings (NVN's MemoryPoolMapVirtual; gfx/core/README.md, "Virtual pools"): from the call on,

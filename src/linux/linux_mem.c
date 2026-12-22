@@ -84,6 +84,7 @@ struct pm_scan_arg {
 enum { PS_FREE, PS_RESERVED, PS_NONE, PS_READ, PS_RW };   // PS_NONE.. are committed: PLAT_PROT_* + PS_NONE
 static uint8_t *pstate;
 static int ww_fd = -1, pm_fd = -1;   // userfaultfd and /proc/self/pagemap; -1 when write watch is unavailable
+static int ww_probed;
 static PlatMutex vm_lock = PLAT_MUTEX_INIT;
 
 static void ps_set(uint64_t addr, uint64_t n, uint8_t v) {
@@ -93,13 +94,15 @@ static void ps_set(uint64_t addr, uint64_t n, uint8_t v) {
     }
 }
 
-static void ww_open(void) {
+static void ww_open(int quiet) {
+    ww_probed = 1;
     int fd = (int)syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
     struct uffdio_api api = {.api = UFFD_API,
                              .features = UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED};
     if (fd < 0 || ioctl(fd, UFFDIO_API, &api)) {
-        fprintf(stderr, "%s: no asynchronous userfaultfd write protection (%s): written memory is not tracked\n",
-                plat_config.app_name ? plat_config.app_name : "platform", strerror(errno));
+        if (!quiet)
+            fprintf(stderr, "%s: no asynchronous userfaultfd write protection (%s): written memory is not tracked\n",
+                    plat_config.app_name ? plat_config.app_name : "platform", strerror(errno));
         if (fd >= 0) close(fd);
         return;
     }
@@ -117,7 +120,7 @@ int plat_mem_reserve(uint64_t addr, uint64_t n, int watch) {
         void *p = mmap(NULL, PS_LIMIT / PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         pstate = p == MAP_FAILED ? NULL : p;
     }
-    if (watch && ww_fd < 0 && pm_fd < 0) ww_open();
+    if (watch && !ww_probed) ww_open(0);
     void *p = pstate && addr + n <= PS_LIMIT
                   ? mmap((void *)(uintptr_t)addr, n, PROT_NONE,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0)
@@ -258,6 +261,14 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
         at = arg.walk_end;
     }
     return got;
+}
+
+int plat_mem_has_write_watch(void) {
+    plat_mutex_lock(&vm_lock);
+    if (!ww_probed) ww_open(1);
+    int ok = ww_fd >= 0 && pm_fd >= 0;
+    plat_mutex_unlock(&vm_lock);
+    return ok;
 }
 
 void plat_mem_prewrite(uint64_t addr, uint64_t n) {

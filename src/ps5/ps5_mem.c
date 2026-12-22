@@ -84,6 +84,8 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
     return plat_win_written(addr, n, pages, max, reset ? 0 : PLAT_WIN_PEEK);
 }
 
+int plat_mem_has_write_watch(void) { return 0; }
+
 uint64_t plat_mem_populated(uint64_t addr, uint64_t n, uint64_t (*runs)[2], uint64_t max) {
     (void)addr; (void)n; (void)runs; (void)max;
     return UINT64_MAX;

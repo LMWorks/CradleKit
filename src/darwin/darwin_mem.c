@@ -441,6 +441,8 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
     return got;
 }
 
+int plat_mem_has_write_watch(void) { return 1; }
+
 // mincore per host page: resident or compressed/swapped out holds data. macOS has no shared zero page for anonymous
 // memory, so a page that was only read counts too. Runs are host pages clipped to the range.
 uint64_t plat_mem_populated(uint64_t addr, uint64_t n, uint64_t (*runs)[2], uint64_t max) {

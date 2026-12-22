@@ -311,6 +311,8 @@ int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end);
 // The pages of a watched reservation written since the last reset, up to max page addresses into pages, in address
 // order; reset: those reported start over as unwritten. UINT64_MAX when writes to the range are not tracked.
 uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset);
+// 1 when OS write tracking is available for plat_mem_written, 0 otherwise (e.g. Linux < 6.7 without uffd-wp, or PS5).
+int plat_mem_has_write_watch(void);
 // Before the host itself writes many pages of a watched reservation: marks [addr, addr+n) written at once, so the
 // writes that follow take no fault each (Linux: one ioctl instead of a write-protection fault per page). The pages
 // report as written at the next plat_mem_written, as they would after the writes. A no-op where a watched write

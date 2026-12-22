@@ -1,7 +1,9 @@
-# Native store marks for Windows HOS
+# Native store marks for Windows and Linux HOS
 
 A game build that uses software write tracking needs instrumented native writers and a compatible lifted ABI.
-Generate with `dirty_marks = true`, `dirty_marks_group = false`, a zero memory base, and
+Under `WRITE_WATCH=auto` (the default), Windows and Linux without `userfaultfd` asynchronous write protection
+(kernels older than 6.7) select software marks when built with them; Linux 6.7+ and macOS default to OS tracking
+with `WRITE_WATCH=soft` as opt-in. Generate with `dirty_marks = true`, `dirty_marks_group = false`, a zero memory base, and
 `dirty_marks_skip = "none"` or `"frame"`. Use `"frame"` only when the GPU never accesses the guest stack.
 It omits marks on constant-offset SP and proven frame-pointer stores. Indexed stores retain their marks.
 Both modes advertise `RT_SOFT_WATCH_MARKS` in `rt_abi.h`.

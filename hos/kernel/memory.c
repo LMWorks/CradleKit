@@ -949,10 +949,20 @@ void mem_init(void) {
     plat_gpu_mark_init(cfg_bool("MARK_BITMAP"));
     rt_log("mem: software marks, GPU page bitmap %s", plat_gpu_mark_bitmap ? "on" : "off");
 #endif
-#ifdef _WIN32
+#ifndef __PROSPERO__
     const char *mode = cfg_value("WRITE_WATCH");
     const char *profile = getenv("CG_CORE_SUBMIT_PROFILE");
     profile_watch = profile && atoi(profile);
+    const int os_watch = plat_mem_has_write_watch();
+    int want_soft = 0;
+    if (mode && !strcmp(mode, "soft")) want_soft = 1;
+    else if (!mode || !strcmp(mode, "auto")) {
+#ifdef _WIN32
+        want_soft = 1;
+#elif defined(__linux__)
+        want_soft = !os_watch;
+#endif
+    }
 #if defined(RT_SOFT_WATCH_MARKS) && defined(RT_HOST_STORES_MARKED) && RT_MEM_BASE == 0
     if (plat_win_dirty_table_bytes != (RT_ADDRESS_LIMIT >> 12)) rt_fatal("memory: wrong dirty table size");
     plat_mark_host_enable(RT_ADDRESS_LIMIT);
@@ -960,13 +970,16 @@ void mem_init(void) {
     rt_log("mem: GPU page bitmap %s", plat_gpu_mark_bitmap ? "on" : "off");
     // The low heap and stacks can be handed to native libraries. Private NVN physical allocations in the alias
     // reservation have lifted and instrumented HOS writers. Capture/replay retains its independent OS consumer.
-    soft_watch = mode && !strcmp(mode, "soft") && !cfg_get("CAPTURE") && !getenv("MEM_AT");
-    if (soft_watch && cfg_get("WATCH_VERIFY_FRAME"))
+    soft_watch = want_soft && !cfg_get("CAPTURE") && !getenv("MEM_AT");
+    if (soft_watch && os_watch && cfg_get("WATCH_VERIFY_FRAME"))
         verify_frame = strtoull(cfg_get("WATCH_VERIFY_FRAME"), NULL, 0);
 #else
-    if (cfg_is_set("WRITE_WATCH") && mode && !strcmp(mode, "soft")) rt_log("mem: software marks unavailable in this build, using Windows write watch");
+    if (want_soft && (cfg_is_set("WRITE_WATCH") || !os_watch))
+        rt_log("mem: software marks unavailable in this build, using OS write watch");
 #endif
-    rt_log("mem: write tracking: %s", soft_watch ? (verify_frame ? "software with OS audit" : "software") : "OS");
+    rt_log("mem: write tracking: %s",
+           soft_watch ? (verify_frame ? "software with OS audit" : "software")
+                      : (os_watch ? "OS" : "OS (unavailable)"));
 #endif
     const char *ran = cfg_get("REEXEC");
     if (ran && *ran && atoi(ran)) rt_log("mem: re-ran the process %d time%s for a free address space", atoi(ran),
@@ -1013,7 +1026,8 @@ void mem_init(void) {
     uint64_t room = (RT_ADDRESS_LIMIT - align_up(RT_HOSTFN_BASE + RT_HOSTFN_SIZE, ALIAS_ALIGN)) & ~(uint64_t)(ALIAS_ALIGN - 1);
     asize = 0;
     for (uint64_t s = room < ALIAS_SIZE ? room : ALIAS_SIZE; s >= ALIAS_MIN && !asize; s = (s - 1) & ~(GiB - 1))
-        if (plat_mem_reserve_in(RT_HOSTFN_BASE + RT_HOSTFN_SIZE, RT_ADDRESS_LIMIT, s, ALIAS_ALIGN, 1, &alias)) asize = s;
+        if (plat_mem_reserve_in(RT_HOSTFN_BASE + RT_HOSTFN_SIZE, RT_ADDRESS_LIMIT, s, ALIAS_ALIGN,
+                                !soft_watch || verify_frame, &alias)) asize = s;
     if (!asize) reexec_or_fail("a 10 GiB alias region above the modules");
     if (asize != (room < ALIAS_SIZE ? room : ALIAS_SIZE))
         rt_log("mem: alias region %llu MiB: the holes above the modules hold no %llu MiB one",

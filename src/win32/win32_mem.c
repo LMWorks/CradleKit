@@ -150,6 +150,8 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
     return r ? UINT64_MAX : got;
 }
 
+int plat_mem_has_write_watch(void) { return 1; }
+
 // ---- the lazy heap (DKB)
 
 // The lazily committed heap range (memory.c mem_set_heap_size, <env_prefix>HEAP_LAZY): read by fault_veh without a lock.

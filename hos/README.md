@@ -314,3 +314,8 @@ PS5 HOS uses the shared platform window and requires a full zero-based lift with
 marks. `MARK_BITMAP` defaults to `1` and gates lifted marks on GPU-visible mappings. Set it to `0`
 to publish marks for every lifted store. Native HOS producers publish dirty ranges at completion.
 CPU-visible buffer pools use ordinary IMPORT.
+
+On desktop hosts, `WRITE_WATCH` accepts `auto` (default), `soft`, or `os`. With `auto`, Windows and
+Linux without `uffd-wp` / `PAGEMAP_SCAN` (kernels older than 6.7) use software marks when the build
+includes `RT_SOFT_WATCH_MARKS` and `RT_HOST_STORES_MARKED`; Linux 6.7+ and macOS default to OS write
+tracking with `WRITE_WATCH=soft` available as opt-in.
